@@ -205,20 +205,13 @@ fn f64_is_nan_bits(b: u64) -> bool {
     (b & 0x7FF0000000000000) == 0x7FF0000000000000 && (b & 0x000FFFFFFFFFFFFF) != 0
 }
 
-fn f32_canon_nan(v: f32) -> u32 {
-    let b = binary::bits_of_f32(v);
-    if f32_is_nan_bits(b) { return CANON_F32_NAN; }
-    return b;
-}
-
-fn f64_canon_nan(v: f64) -> u64 {
-    let b = binary::bits_of_f64(v);
-    if f64_is_nan_bits(b) { return CANON_F64_NAN; }
-    return b;
-}
+// Rounding quiets signaling NaNs but retains the sign and payload.
+// Min and max have separate canonical NaN rules.
+fn f32_quiet_nan(bits: u32) -> u32 { bits | 0x00400000 }
+fn f64_quiet_nan(bits: u64) -> u64 { bits | 0x0008000000000000 }
 
 fn f32_nearest_bits(bits: u32) -> u32 {
-    if f32_is_nan_bits(bits) { return CANON_F32_NAN; }
+    if f32_is_nan_bits(bits) { return f32_quiet_nan(bits); }
     let x = binary::f32_of_bits(bits);
     if !is_finite(x) { return bits; }
     if x == 0.0 { return bits; }
@@ -238,7 +231,7 @@ fn f32_nearest_bits(bits: u32) -> u32 {
 }
 
 fn f64_nearest_bits(bits: u64) -> u64 {
-    if f64_is_nan_bits(bits) { return CANON_F64_NAN; }
+    if f64_is_nan_bits(bits) { return f64_quiet_nan(bits); }
     let x = binary::f64_of_bits(bits);
     if !is_finite(x) { return bits; }
     if x == 0.0 { return bits; }

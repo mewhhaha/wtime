@@ -860,6 +860,27 @@ fn mem_effective_addr(base: u64, offset: u64, is_mem64: bool) -> u64, bool {
     return sum, true;
 }
 
+// Private notify uses ordinary memory bounds. All other admitted atomic
+// operations use shared-memory access rules, even on private storage.
+fn check_atomic_range(s: const Store&, mem_addr: u32, ea: u64, ok: bool, width: u64, sub: u32) -> wtype::Error {
+    let shared = s.mems[mem_addr].ty.shared;
+    if (sub == 1 || sub == 2) && !shared {
+        return wtype::err_trap(wtype::TrapCode.Other, "atomic wait needs shared memory");
+    }
+    if !ok { return wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "address overflow"); }
+    let private_notify = sub == 0 && !shared;
+    if (ea & (width - 1)) != 0 {
+        if private_notify { return wtype::err_trap(wtype::TrapCode.UnalignedAtomic, "unaligned atomic"); }
+        return wtype::err_trap(wtype::TrapCode.UnalignedAtomic, "unaligned atomic memory access");
+    }
+    if !mem_check_range(s, mem_addr, ea, width) {
+        if private_notify { return wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds"); }
+        if ea + width < ea { return wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "memory address overflow"); }
+        return wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds shared memory access");
+    }
+    return wtype::err_ok();
+}
+
 fn mem_read_u8(s: const Store&, mem_addr: u32, ea: u64) -> u8 {
     if s.mems[mem_addr].view_base != 0 {
         return view_io(3,s.mems[mem_addr].view_base,ea as i64,0) as! u8;
@@ -901,14 +922,14 @@ fn mem_write_u8(s: Store&, mem_addr: u32, ea: u64, val: u8) {
 
 fn mem_load_u8(s: const Store&, mem_addr: u32, ea: u64) -> u8, wtype::Error {
     if !mem_check_range(s, mem_addr, ea, 1) {
-        return 0, wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds memory access");
+        return 0, wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds");
     }
     return mem_read_u8(s, mem_addr, ea), wtype::err_ok();
 }
 
 fn mem_load_u16(s: const Store&, mem_addr: u32, ea: u64) -> u16, wtype::Error {
     if !mem_check_range(s, mem_addr, ea, 2) {
-        return 0, wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds memory access");
+        return 0, wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds");
     }
     let b0: u16 = mem_read_u8(s, mem_addr, ea);
     let b1: u16 = mem_read_u8(s, mem_addr, ea + 1);
@@ -917,7 +938,7 @@ fn mem_load_u16(s: const Store&, mem_addr: u32, ea: u64) -> u16, wtype::Error {
 
 fn mem_load_u32(s: const Store&, mem_addr: u32, ea: u64) -> u32, wtype::Error {
     if !mem_check_range(s, mem_addr, ea, 4) {
-        return 0, wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds memory access");
+        return 0, wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds");
     }
     if mem_addr == 0 && s.mems[0].is_flat0 {
         let wi = (ea >> 2) as i64;
@@ -949,7 +970,7 @@ fn mem_load_u32(s: const Store&, mem_addr: u32, ea: u64) -> u32, wtype::Error {
 
 fn mem_load_u64(s: const Store&, mem_addr: u32, ea: u64) -> u64, wtype::Error {
     if !mem_check_range(s, mem_addr, ea, 8) {
-        return 0, wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds memory access");
+        return 0, wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds");
     }
     if mem_addr == 0 && s.mems[0].is_flat0 && (ea & 3) == 0 {
         let wi = (ea >> 2) as i64;
@@ -964,7 +985,7 @@ fn mem_load_u64(s: const Store&, mem_addr: u32, ea: u64) -> u64, wtype::Error {
 
 fn mem_store_u8(s: Store&, mem_addr: u32, ea: u64, v: u8) -> wtype::Error {
     if !mem_check_range(s, mem_addr, ea, 1) {
-        return wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds memory access");
+        return wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds");
     }
     mem_write_u8(s, mem_addr, ea, v);
     return wtype::err_ok();
@@ -972,7 +993,7 @@ fn mem_store_u8(s: Store&, mem_addr: u32, ea: u64, v: u8) -> wtype::Error {
 
 fn mem_store_u16(s: Store&, mem_addr: u32, ea: u64, v: u16) -> wtype::Error {
     if !mem_check_range(s, mem_addr, ea, 2) {
-        return wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds memory access");
+        return wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds");
     }
     mem_write_u8(s, mem_addr, ea, v as! u8);
     mem_write_u8(s, mem_addr, ea + 1, (v >> 8) as! u8);
@@ -981,7 +1002,7 @@ fn mem_store_u16(s: Store&, mem_addr: u32, ea: u64, v: u16) -> wtype::Error {
 
 fn mem_store_u32(s: Store&, mem_addr: u32, ea: u64, v: u32) -> wtype::Error {
     if !mem_check_range(s, mem_addr, ea, 4) {
-        return wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds memory access");
+        return wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds");
     }
     if mem_addr == 0 && s.mems[0].is_flat0 {
         let wi = (ea >> 2) as i64;
@@ -1016,7 +1037,7 @@ fn mem_store_u32(s: Store&, mem_addr: u32, ea: u64, v: u32) -> wtype::Error {
 
 fn mem_store_u64(s: Store&, mem_addr: u32, ea: u64, v: u64) -> wtype::Error {
     if !mem_check_range(s, mem_addr, ea, 8) {
-        return wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds memory access");
+        return wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds");
     }
     if mem_addr == 0 && s.mems[0].is_flat0 && (ea & 3) == 0 {
         let wi = (ea >> 2) as i64;
@@ -1031,7 +1052,7 @@ fn mem_store_u64(s: Store&, mem_addr: u32, ea: u64, v: u64) -> wtype::Error {
 
 fn mem_read_slice(s: const Store&, mem_addr: u32, ea: u64, len: u64, out: u8[>..]&) -> wtype::Error {
     if !mem_check_range(s, mem_addr, ea, len) {
-        return wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds memory access");
+        return wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds");
     }
     var i: u64 = 0;
     while i < len {
@@ -1044,7 +1065,7 @@ fn mem_read_slice(s: const Store&, mem_addr: u32, ea: u64, len: u64, out: u8[>..
 fn mem_write_slice(s: Store&, mem_addr: u32, ea: u64, data: const u8[:]) -> wtype::Error {
     let len: u64 = data.len as u64;
     if !mem_check_range(s, mem_addr, ea, len) {
-        return wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds memory access");
+        return wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds");
     }
     for i in data.len {
         mem_write_u8(s, mem_addr, ea + (i as u64), data[i]);

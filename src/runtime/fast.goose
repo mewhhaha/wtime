@@ -1145,7 +1145,7 @@ fn fast_slice(eng: Engine&, s: Store&, inst_id: i64, g_bi: i64, cursor: FastCurs
             // FOP_ADD_I32_STORE_MEM0: mem0[a] = (c + b) as u32
             let ea: u64 = if mem0_is64 { s.fast_regs[fp + a] } else { s.fast_regs[fp + a] & 0xFFFFFFFF };
             if ea > mem0_bytes || 4 > mem0_bytes - ea {
-                return fast_trap(eng, s, inst_id, ip, csp, wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds memory access"));
+                return fast_trap(eng, s, inst_id, ip, csp, wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds"));
             }
             let v = (s.fast_regs[fp + c] as! u32) + (s.fast_regs[fp + b] as! u32);
             let wi = (ea >> 2) as i64;
@@ -1163,7 +1163,7 @@ fn fast_slice(eng: Engine&, s: Store&, inst_id: i64, g_bi: i64, cursor: FastCurs
             // FOP_LOAD_I32_ADD_MEM0: regs[a] = regs[c] + mem0[b]
             let ea: u64 = if mem0_is64 { s.fast_regs[fp + b] } else { s.fast_regs[fp + b] & 0xFFFFFFFF };
             if ea > mem0_bytes || 4 > mem0_bytes - ea {
-                return fast_trap(eng, s, inst_id, ip, csp, wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds memory access"));
+                return fast_trap(eng, s, inst_id, ip, csp, wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds"));
             }
             let wi = (ea >> 2) as i64;
             var loaded: u32 = 0;
@@ -1353,11 +1353,11 @@ fn fast_slice(eng: Engine&, s: Store&, inst_id: i64, g_bi: i64, cursor: FastCurs
                 var ea: u64 = if mem0_is64 { s.fast_regs[fp + b] } else { s.fast_regs[fp + b] & 0xFFFFFFFF };
                 if c != 0 {
                     let sum = ea + eng.fast_consts[aux];
-                    if sum < ea { return fast_trap(eng, s, inst_id, ip, csp, wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds memory access")); }
+                    if sum < ea { return fast_trap(eng, s, inst_id, ip, csp, wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "address overflow")); }
                     ea = sum;
                 }
                 if ea > mem0_bytes || 4 > mem0_bytes - ea {
-                    return fast_trap(eng, s, inst_id, ip, csp, wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds memory access"));
+                    return fast_trap(eng, s, inst_id, ip, csp, wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds"));
                 }
                 let wi = (ea >> 2) as i64;
                 if (ea & 3) == 0 {
@@ -1372,11 +1372,11 @@ fn fast_slice(eng: Engine&, s: Store&, inst_id: i64, g_bi: i64, cursor: FastCurs
                 var ea: u64 = if mem0_is64 { s.fast_regs[fp + b] } else { s.fast_regs[fp + b] & 0xFFFFFFFF };
                 if c != 0 {
                     let sum = ea + eng.fast_consts[aux];
-                    if sum < ea { return fast_trap(eng, s, inst_id, ip, csp, wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds memory access")); }
+                    if sum < ea { return fast_trap(eng, s, inst_id, ip, csp, wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "address overflow")); }
                     ea = sum;
                 }
                 if ea > mem0_bytes || 8 > mem0_bytes - ea {
-                    return fast_trap(eng, s, inst_id, ip, csp, wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds memory access"));
+                    return fast_trap(eng, s, inst_id, ip, csp, wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds"));
                 }
                 if (ea & 3) == 0 {
                     let wi = (ea >> 2) as i64;
@@ -1392,7 +1392,7 @@ fn fast_slice(eng: Engine&, s: Store&, inst_id: i64, g_bi: i64, cursor: FastCurs
                 var ea: u64 = if mem0_is64 { s.fast_regs[fp + b] } else { s.fast_regs[fp + b] & 0xFFFFFFFF };
                 if (c & 0x10) != 0 {
                     let sum = ea + eng.fast_consts[aux];
-                    if sum < ea { return fast_trap(eng, s, inst_id, ip, csp, wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds memory access")); }
+                    if sum < ea { return fast_trap(eng, s, inst_id, ip, csp, wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "address overflow")); }
                     ea = sum;
                 }
                 var te = wtype::err_ok();
@@ -1415,11 +1415,11 @@ fn fast_slice(eng: Engine&, s: Store&, inst_id: i64, g_bi: i64, cursor: FastCurs
                 var ea: u64 = if mem0_is64 { s.fast_regs[fp + a] } else { s.fast_regs[fp + a] & 0xFFFFFFFF };
                 if c != 0 {
                     let sum = ea + eng.fast_consts[aux];
-                    if sum < ea { return fast_trap(eng, s, inst_id, ip, csp, wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds memory access")); }
+                    if sum < ea { return fast_trap(eng, s, inst_id, ip, csp, wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "address overflow")); }
                     ea = sum;
                 }
                 if ea > mem0_bytes || 4 > mem0_bytes - ea {
-                    return fast_trap(eng, s, inst_id, ip, csp, wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds memory access"));
+                    return fast_trap(eng, s, inst_id, ip, csp, wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds"));
                 }
                 let v = s.fast_regs[fp + b] as! u32;
                 let wi = (ea >> 2) as i64;
@@ -1437,11 +1437,11 @@ fn fast_slice(eng: Engine&, s: Store&, inst_id: i64, g_bi: i64, cursor: FastCurs
                 var ea: u64 = if mem0_is64 { s.fast_regs[fp + a] } else { s.fast_regs[fp + a] & 0xFFFFFFFF };
                 if c != 0 {
                     let sum = ea + eng.fast_consts[aux];
-                    if sum < ea { return fast_trap(eng, s, inst_id, ip, csp, wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds memory access")); }
+                    if sum < ea { return fast_trap(eng, s, inst_id, ip, csp, wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "address overflow")); }
                     ea = sum;
                 }
                 if ea > mem0_bytes || 8 > mem0_bytes - ea {
-                    return fast_trap(eng, s, inst_id, ip, csp, wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds memory access"));
+                    return fast_trap(eng, s, inst_id, ip, csp, wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds"));
                 }
                 let v = s.fast_regs[fp + b];
                 if (ea & 3) == 0 {
@@ -1457,7 +1457,7 @@ fn fast_slice(eng: Engine&, s: Store&, inst_id: i64, g_bi: i64, cursor: FastCurs
                 var ea: u64 = if mem0_is64 { s.fast_regs[fp + a] } else { s.fast_regs[fp + a] & 0xFFFFFFFF };
                 if (c & 0x10) != 0 {
                     let sum = ea + eng.fast_consts[aux];
-                    if sum < ea { return fast_trap(eng, s, inst_id, ip, csp, wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds memory access")); }
+                    if sum < ea { return fast_trap(eng, s, inst_id, ip, csp, wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "address overflow")); }
                     ea = sum;
                 }
                 let v = s.fast_regs[fp + b];

@@ -118,7 +118,7 @@ fn eval_simd_unary(op: u16, a_lo: u64, a_hi: u64) -> u64, u64 {
         for i in 2 {
             let f = binary::f64_of_bits(v128_get_u64(a_lo, a_hi, i));
             let f32v = f as! f32;
-            v128_set_u32(rlo, rhi, i, f32_canon_nan(f32v));
+            v128_set_u32(rlo, rhi, i, binary::bits_of_f32(f32v));
         }
         return rlo, rhi;
     }
@@ -126,7 +126,7 @@ fn eval_simd_unary(op: u16, a_lo: u64, a_hi: u64) -> u64, u64 {
         // f64x2.promote_low_f32x4
         for i in 2 {
             let f: f64 = binary::f32_of_bits(v128_get_u32(a_lo, a_hi, i));
-            v128_set_u64(rlo, rhi, i, f64_canon_nan(f));
+            v128_set_u64(rlo, rhi, i, binary::bits_of_f64(f));
         }
         return rlo, rhi;
     }
@@ -160,12 +160,12 @@ fn eval_simd_unary(op: u16, a_lo: u64, a_hi: u64) -> u64, u64 {
         for i in 4 {
             let b = v128_get_u32(a_lo, a_hi, i);
             var rb = b;
-            if f32_is_nan_bits(b) { rb = CANON_F32_NAN; }
+            if f32_is_nan_bits(b) { rb = f32_quiet_nan(b); }
             else {
                 let x = binary::f32_of_bits(b);
-                if sub == 103 { rb = f32_canon_nan(ceil(x)); }
-                else if sub == 104 { rb = f32_canon_nan(floor(x)); }
-                else if sub == 105 { rb = f32_canon_nan(trunc(x)); }
+                if sub == 103 { rb = binary::bits_of_f32(ceil(x)); }
+                else if sub == 104 { rb = binary::bits_of_f32(floor(x)); }
+                else if sub == 105 { rb = binary::bits_of_f32(trunc(x)); }
                 else { rb = f32_nearest_bits(b); }
             }
             v128_set_u32(rlo, rhi, i, rb);
@@ -177,12 +177,12 @@ fn eval_simd_unary(op: u16, a_lo: u64, a_hi: u64) -> u64, u64 {
         for i in 2 {
             let b = v128_get_u64(a_lo, a_hi, i);
             var rb = b;
-            if f64_is_nan_bits(b) { rb = CANON_F64_NAN; }
+            if f64_is_nan_bits(b) { rb = f64_quiet_nan(b); }
             else {
                 let x = binary::f64_of_bits(b);
-                if sub == 116 { rb = f64_canon_nan(ceil(x)); }
-                else if sub == 117 { rb = f64_canon_nan(floor(x)); }
-                else if sub == 122 { rb = f64_canon_nan(trunc(x)); }
+                if sub == 116 { rb = binary::bits_of_f64(ceil(x)); }
+                else if sub == 117 { rb = binary::bits_of_f64(floor(x)); }
+                else if sub == 122 { rb = binary::bits_of_f64(trunc(x)); }
                 else { rb = f64_nearest_bits(b); }
             }
             v128_set_u64(rlo, rhi, i, rb);
@@ -282,7 +282,7 @@ fn eval_simd_unary(op: u16, a_lo: u64, a_hi: u64) -> u64, u64 {
             var rb = b;
             if sub == 224 { rb = b & 0x7FFFFFFF; }
             else if sub == 225 { rb = b ^ 0x80000000; }
-            else { rb = f32_canon_nan(sqrt(binary::f32_of_bits(b))); }
+            else { rb = binary::bits_of_f32(sqrt(binary::f32_of_bits(b))); }
             v128_set_u32(rlo, rhi, i, rb);
         }
         return rlo, rhi;
@@ -294,7 +294,7 @@ fn eval_simd_unary(op: u16, a_lo: u64, a_hi: u64) -> u64, u64 {
             var rb = b;
             if sub == 236 { rb = b & 0x7FFFFFFFFFFFFFFF; }
             else if sub == 237 { rb = b ^ 0x8000000000000000; }
-            else { rb = f64_canon_nan(sqrt(binary::f64_of_bits(b))); }
+            else { rb = binary::bits_of_f64(sqrt(binary::f64_of_bits(b))); }
             v128_set_u64(rlo, rhi, i, rb);
         }
         return rlo, rhi;
@@ -680,10 +680,10 @@ fn eval_simd_binary(op: u16, a_lo: u64, a_hi: u64, b_lo: u64, b_hi: u64) -> u64,
             let fa = binary::f32_of_bits(ab);
             let fb = binary::f32_of_bits(bb);
             var rb: u32 = 0;
-            if sub == 228 { rb = f32_canon_nan(fa + fb); }
-            else if sub == 229 { rb = f32_canon_nan(fa - fb); }
-            else if sub == 230 { rb = f32_canon_nan(fa * fb); }
-            else if sub == 231 { rb = f32_canon_nan(fa / fb); }
+            if sub == 228 { rb = binary::bits_of_f32(fa + fb); }
+            else if sub == 229 { rb = binary::bits_of_f32(fa - fb); }
+            else if sub == 230 { rb = binary::bits_of_f32(fa * fb); }
+            else if sub == 231 { rb = binary::bits_of_f32(fa / fb); }
             else if sub == 232 { rb = f32_min_bits(ab, bb); }
             else if sub == 233 { rb = f32_max_bits(ab, bb); }
             else if sub == 234 { rb = if fb < fa { bb } else { ab }; }
@@ -700,10 +700,10 @@ fn eval_simd_binary(op: u16, a_lo: u64, a_hi: u64, b_lo: u64, b_hi: u64) -> u64,
             let fa = binary::f64_of_bits(ab);
             let fb = binary::f64_of_bits(bb);
             var rb: u64 = 0;
-            if sub == 240 { rb = f64_canon_nan(fa + fb); }
-            else if sub == 241 { rb = f64_canon_nan(fa - fb); }
-            else if sub == 242 { rb = f64_canon_nan(fa * fb); }
-            else if sub == 243 { rb = f64_canon_nan(fa / fb); }
+            if sub == 240 { rb = binary::bits_of_f64(fa + fb); }
+            else if sub == 241 { rb = binary::bits_of_f64(fa - fb); }
+            else if sub == 242 { rb = binary::bits_of_f64(fa * fb); }
+            else if sub == 243 { rb = binary::bits_of_f64(fa / fb); }
             else if sub == 244 { rb = f64_min_bits(ab, bb); }
             else if sub == 245 { rb = f64_max_bits(ab, bb); }
             else if sub == 246 { rb = if fb < fa { bb } else { ab }; }
@@ -774,7 +774,7 @@ fn eval_simd_ternary(op: u16, a_lo: u64, a_hi: u64, b_lo: u64, b_hi: u64, c_lo: 
             let fb = binary::f32_of_bits(v128_get_u32(b_lo, b_hi, i));
             let fc = binary::f32_of_bits(v128_get_u32(c_lo, c_hi, i));
             let r = if sub == 5 { fa * fb + fc } else { -(fa * fb) + fc };
-            v128_set_u32(rlo, rhi, i, f32_canon_nan(r));
+            v128_set_u32(rlo, rhi, i, binary::bits_of_f32(r));
         }
         return rlo, rhi;
     }
@@ -785,7 +785,7 @@ fn eval_simd_ternary(op: u16, a_lo: u64, a_hi: u64, b_lo: u64, b_hi: u64, c_lo: 
             let fb = binary::f64_of_bits(v128_get_u64(b_lo, b_hi, i));
             let fc = binary::f64_of_bits(v128_get_u64(c_lo, c_hi, i));
             let r = if sub == 7 { fa * fb + fc } else { -(fa * fb) + fc };
-            v128_set_u64(rlo, rhi, i, f64_canon_nan(r));
+            v128_set_u64(rlo, rhi, i, binary::bits_of_f64(r));
         }
         return rlo, rhi;
     }

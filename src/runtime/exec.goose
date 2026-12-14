@@ -1221,7 +1221,7 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
             let base: u64 = if is64 { wtype::val_as_u64(base_v) } else { wtype::val_as_u32(base_v) };
             let ea, ok = mem_effective_addr(base, ins.u64_val, is64);
             if !ok {
-                step_err = wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds memory access");
+                step_err = wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "address overflow");
             } else if op == 0x28 {
                 let v, e = mem_load_u32(s, mem_addr, ea);
                 step_err = e;
@@ -1288,7 +1288,7 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
             let base: u64 = if is64 { wtype::val_as_u64(base_v) } else { wtype::val_as_u32(base_v) };
             let ea, ok = mem_effective_addr(base, ins.u64_val, is64);
             if !ok {
-                step_err = wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds memory access");
+                step_err = wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "address overflow");
             } else if op == 0x36 || op == 0x38 || op == 0x3E {
                 step_err = mem_store_u32(s, mem_addr, ea, wtype::val_as_u32(val));
             } else if op == 0x37 || op == 0x39 {
@@ -1452,20 +1452,20 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
                 var rb = ab;
                 if op == 0x8B { rb = ab & 0x7FFFFFFF; }
                 else if op == 0x8C { rb = ab ^ 0x80000000; }
-                else if op == 0x8D { rb = if f32_is_nan_bits(ab) { CANON_F32_NAN } else { f32_canon_nan(ceil(binary::f32_of_bits(ab))) }; }
-                else if op == 0x8E { rb = if f32_is_nan_bits(ab) { CANON_F32_NAN } else { f32_canon_nan(floor(binary::f32_of_bits(ab))) }; }
-                else if op == 0x8F { rb = if f32_is_nan_bits(ab) { CANON_F32_NAN } else { f32_canon_nan(trunc(binary::f32_of_bits(ab))) }; }
+                else if op == 0x8D { rb = if f32_is_nan_bits(ab) { f32_quiet_nan(ab) } else { binary::bits_of_f32(ceil(binary::f32_of_bits(ab))) }; }
+                else if op == 0x8E { rb = if f32_is_nan_bits(ab) { f32_quiet_nan(ab) } else { binary::bits_of_f32(floor(binary::f32_of_bits(ab))) }; }
+                else if op == 0x8F { rb = if f32_is_nan_bits(ab) { f32_quiet_nan(ab) } else { binary::bits_of_f32(trunc(binary::f32_of_bits(ab))) }; }
                 else if op == 0x90 { rb = f32_nearest_bits(ab); }
-                else { rb = f32_canon_nan(sqrt(binary::f32_of_bits(ab))); }
+                else { rb = binary::bits_of_f32(sqrt(binary::f32_of_bits(ab))); }
                 s.stack.push(wtype::val_f32_bits(rb));
             } else {
                 let bb = wtype::val_as_f32_bits(s.stack.pop());
                 let ab = wtype::val_as_f32_bits(s.stack.pop());
                 var rb: u32 = 0;
-                if op == 0x92 { rb = f32_canon_nan(binary::f32_of_bits(ab) + binary::f32_of_bits(bb)); }
-                else if op == 0x93 { rb = f32_canon_nan(binary::f32_of_bits(ab) - binary::f32_of_bits(bb)); }
-                else if op == 0x94 { rb = f32_canon_nan(binary::f32_of_bits(ab) * binary::f32_of_bits(bb)); }
-                else if op == 0x95 { rb = f32_canon_nan(binary::f32_of_bits(ab) / binary::f32_of_bits(bb)); }
+                if op == 0x92 { rb = binary::bits_of_f32(binary::f32_of_bits(ab) + binary::f32_of_bits(bb)); }
+                else if op == 0x93 { rb = binary::bits_of_f32(binary::f32_of_bits(ab) - binary::f32_of_bits(bb)); }
+                else if op == 0x94 { rb = binary::bits_of_f32(binary::f32_of_bits(ab) * binary::f32_of_bits(bb)); }
+                else if op == 0x95 { rb = binary::bits_of_f32(binary::f32_of_bits(ab) / binary::f32_of_bits(bb)); }
                 else if op == 0x96 { rb = f32_min_bits(ab, bb); }
                 else if op == 0x97 { rb = f32_max_bits(ab, bb); }
                 else { rb = (ab & 0x7FFFFFFF) | (bb & 0x80000000); }
@@ -1478,20 +1478,20 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
                 var rb = ab;
                 if op == 0x99 { rb = ab & 0x7FFFFFFFFFFFFFFF; }
                 else if op == 0x9A { rb = ab ^ 0x8000000000000000; }
-                else if op == 0x9B { rb = if f64_is_nan_bits(ab) { CANON_F64_NAN } else { f64_canon_nan(ceil(binary::f64_of_bits(ab))) }; }
-                else if op == 0x9C { rb = if f64_is_nan_bits(ab) { CANON_F64_NAN } else { f64_canon_nan(floor(binary::f64_of_bits(ab))) }; }
-                else if op == 0x9D { rb = if f64_is_nan_bits(ab) { CANON_F64_NAN } else { f64_canon_nan(trunc(binary::f64_of_bits(ab))) }; }
+                else if op == 0x9B { rb = if f64_is_nan_bits(ab) { f64_quiet_nan(ab) } else { binary::bits_of_f64(ceil(binary::f64_of_bits(ab))) }; }
+                else if op == 0x9C { rb = if f64_is_nan_bits(ab) { f64_quiet_nan(ab) } else { binary::bits_of_f64(floor(binary::f64_of_bits(ab))) }; }
+                else if op == 0x9D { rb = if f64_is_nan_bits(ab) { f64_quiet_nan(ab) } else { binary::bits_of_f64(trunc(binary::f64_of_bits(ab))) }; }
                 else if op == 0x9E { rb = f64_nearest_bits(ab); }
-                else { rb = f64_canon_nan(sqrt(binary::f64_of_bits(ab))); }
+                else { rb = binary::bits_of_f64(sqrt(binary::f64_of_bits(ab))); }
                 s.stack.push(wtype::val_f64_bits(rb));
             } else {
                 let bb = wtype::val_as_f64_bits(s.stack.pop());
                 let ab = wtype::val_as_f64_bits(s.stack.pop());
                 var rb: u64 = 0;
-                if op == 0xA0 { rb = f64_canon_nan(binary::f64_of_bits(ab) + binary::f64_of_bits(bb)); }
-                else if op == 0xA1 { rb = f64_canon_nan(binary::f64_of_bits(ab) - binary::f64_of_bits(bb)); }
-                else if op == 0xA2 { rb = f64_canon_nan(binary::f64_of_bits(ab) * binary::f64_of_bits(bb)); }
-                else if op == 0xA3 { rb = f64_canon_nan(binary::f64_of_bits(ab) / binary::f64_of_bits(bb)); }
+                if op == 0xA0 { rb = binary::bits_of_f64(binary::f64_of_bits(ab) + binary::f64_of_bits(bb)); }
+                else if op == 0xA1 { rb = binary::bits_of_f64(binary::f64_of_bits(ab) - binary::f64_of_bits(bb)); }
+                else if op == 0xA2 { rb = binary::bits_of_f64(binary::f64_of_bits(ab) * binary::f64_of_bits(bb)); }
+                else if op == 0xA3 { rb = binary::bits_of_f64(binary::f64_of_bits(ab) / binary::f64_of_bits(bb)); }
                 else if op == 0xA4 { rb = f64_min_bits(ab, bb); }
                 else if op == 0xA5 { rb = f64_max_bits(ab, bb); }
                 else { rb = (ab & 0x7FFFFFFFFFFFFFFF) | (bb & 0x8000000000000000); }
@@ -1515,12 +1515,12 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
             else if op == 0xB3 { s.stack.push(wtype::val_f32_bits(binary::bits_of_f32(wtype::val_as_u32(v) as! f32))); }
             else if op == 0xB4 { s.stack.push(wtype::val_f32_bits(binary::bits_of_f32(wtype::val_as_i64(v) as! f32))); }
             else if op == 0xB5 { s.stack.push(wtype::val_f32_bits(binary::bits_of_f32(wtype::val_as_u64(v) as! f32))); }
-            else if op == 0xB6 { s.stack.push(wtype::val_f32_bits(f32_canon_nan(binary::f64_of_bits(wtype::val_as_f64_bits(v)) as! f32))); }
+            else if op == 0xB6 { s.stack.push(wtype::val_f32_bits(binary::bits_of_f32(binary::f64_of_bits(wtype::val_as_f64_bits(v)) as! f32))); }
             else if op == 0xB7 { let f: f64 = wtype::val_as_i32(v); s.stack.push(wtype::val_f64_bits(binary::bits_of_f64(f))); }
             else if op == 0xB8 { let f: f64 = wtype::val_as_u32(v); s.stack.push(wtype::val_f64_bits(binary::bits_of_f64(f))); }
             else if op == 0xB9 { let f: f64 = wtype::val_as_i64(v); s.stack.push(wtype::val_f64_bits(binary::bits_of_f64(f))); }
             else if op == 0xBA { let f: f64 = wtype::val_as_u64(v); s.stack.push(wtype::val_f64_bits(binary::bits_of_f64(f))); }
-            else if op == 0xBB { let f: f64 = binary::f32_of_bits(wtype::val_as_f32_bits(v)); s.stack.push(wtype::val_f64_bits(f64_canon_nan(f))); }
+            else if op == 0xBB { let f: f64 = binary::f32_of_bits(wtype::val_as_f32_bits(v)); s.stack.push(wtype::val_f64_bits(binary::bits_of_f64(f))); }
             else if op == 0xBC { s.stack.push(wtype::val_u32(wtype::val_as_f32_bits(v))); }
             else if op == 0xBD { s.stack.push(wtype::val_u64(wtype::val_as_f64_bits(v))); }
             else if op == 0xBE { s.stack.push(wtype::val_f32_bits(wtype::val_as_u32(v))); }
@@ -1586,7 +1586,7 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
                 let d = s.datas[daddr];
                 let dlen: u64 = if d.dropped { 0 } else { wtype::span_len(d.span) as u64 };
                 if src > dlen || n > dlen - src || !mem_check_range(s, maddr, dst, n) {
-                    step_err = wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds memory.init");
+                    step_err = wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds");
                 } else if n > 0 {
                     let bytes = eng_mod_slice(eng, d.mod_id, d.span);
                     let s64 = src as i64;
@@ -1609,7 +1609,7 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
                 let src: u64 = if s64 { wtype::val_as_u64(src_v) } else { wtype::val_as_u32(src_v) };
                 let dst: u64 = if d64 { wtype::val_as_u64(dst_v) } else { wtype::val_as_u32(dst_v) };
                 if !mem_check_range(s, src_m, src, n) || !mem_check_range(s, dst_m, dst, n) {
-                    step_err = wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds memory.copy");
+                    step_err = wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds");
                 } else if dst <= src || dst_m != src_m {
                     var i: u64 = 0;
                     while i < n {
@@ -1635,7 +1635,7 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
                 let n: u64 = if is64 { wtype::val_as_u64(n_v) } else { wtype::val_as_u32(n_v) };
                 let dst: u64 = if is64 { wtype::val_as_u64(dst_v) } else { wtype::val_as_u32(dst_v) };
                 if !mem_check_range(s, maddr, dst, n) {
-                    step_err = wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds memory.fill");
+                    step_err = wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds");
                 } else {
                     var i: u64 = 0;
                     while i < n {
@@ -2013,9 +2013,9 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
                 if desc.kind == wtype::RefKind.Null {
                     step_err = wtype::err_trap(wtype::TrapCode.NullReference, "null descriptor");
                 } else if v.ref_val.kind == wtype::RefKind.Null {
-                    if sub == 35 { step_err = wtype::err_trap(wtype::TrapCode.Other, "descriptor cast failure"); }
+                    if sub == 35 { step_err = wtype::err_trap(wtype::TrapCode.Other, "descriptor cast failed"); }
                 } else if !descriptor_matches(s, v.ref_val, desc) {
-                    step_err = wtype::err_trap(wtype::TrapCode.Other, "descriptor cast failure");
+                    step_err = wtype::err_trap(wtype::TrapCode.Other, "descriptor cast failed");
                 }
             } else if sub == 37 || sub == 38 {
                 let desc = s.stack.pop().ref_val;
@@ -2042,7 +2042,7 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
                 let base: u64 = if is64 { wtype::val_as_u64(bv) } else { wtype::val_as_u32(bv) };
                 let ea, ok = mem_effective_addr(base, ins.u64_val, is64);
                 if !ok {
-                    step_err = wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds SIMD load");
+                    step_err = wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "address overflow");
                 } else if sub == 0 {
                     let lo, e1 = mem_load_u64(s, mem_addr, ea);
                     let hi, e2 = mem_load_u64(s, mem_addr, ea + 8);
@@ -2107,8 +2107,10 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
                 let bv = s.stack.pop();
                 let base: u64 = if is64 { wtype::val_as_u64(bv) } else { wtype::val_as_u32(bv) };
                 let ea, ok = mem_effective_addr(base, ins.u64_val, is64);
-                if !ok || !mem_check_range(s, mem_addr, ea, 16) {
-                    step_err = wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds v128.store");
+                if !ok {
+                    step_err = wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "address overflow");
+                } else if !mem_check_range(s, mem_addr, ea, 16) {
+                    step_err = wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds");
                 } else {
                     let _ = mem_store_u64(s, mem_addr, ea, v.lo);
                     let _ = mem_store_u64(s, mem_addr, ea + 8, v.hi);
@@ -2162,7 +2164,7 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
                 let base: u64 = if is64 { wtype::val_as_u64(bv) } else { wtype::val_as_u32(bv) };
                 let ea, ok = mem_effective_addr(base, ins.u64_val, is64);
                 let lane: i64 = ins.aux;
-                if !ok { step_err = wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds lane access"); }
+                if !ok { step_err = wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "address overflow"); }
                 else if sub == 84 { let x, e = mem_load_u8(s, mem_addr, ea); step_err = e; if wtype::err_is_ok(e) { v128_set_u8(vec.lo, vec.hi, lane, x); s.stack.push(vec); } }
                 else if sub == 85 { let x, e = mem_load_u16(s, mem_addr, ea); step_err = e; if wtype::err_is_ok(e) { v128_set_u16(vec.lo, vec.hi, lane, x); s.stack.push(vec); } }
                 else if sub == 86 { let x, e = mem_load_u32(s, mem_addr, ea); step_err = e; if wtype::err_is_ok(e) { v128_set_u32(vec.lo, vec.hi, lane, x); s.stack.push(vec); } }
@@ -2209,8 +2211,8 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
                     let bv = s.stack.pop();
                     let base: u64 = if is64 { wtype::val_as_u64(bv) } else { wtype::val_as_u32(bv) };
                     let ea, ok = mem_effective_addr(base, ins.u64_val, is64);
-                    if !ok || !mem_check_range(s, mem_addr, ea, 4) { step_err = wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds atomic.notify"); }
-                    else if (ea & 3) != 0 { step_err = wtype::err_trap(wtype::TrapCode.UnalignedAtomic, "unaligned atomic"); }
+                    let access = check_atomic_range(s, mem_addr, ea, ok, 4, sub);
+                    if !wtype::err_is_ok(access) { step_err = access; }
                     else if s.mems[mem_addr].concurrent {
                         let n = view_wait(s.mems[mem_addr].view_base,ea,0,count,0);
                         if n < 0 { step_err = wtype::err_new(wtype::ErrorKind.Host,"atomic notification failed"); }
@@ -2240,9 +2242,8 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
                     let base: u64 = if is64 { wtype::val_as_u64(bv) } else { wtype::val_as_u32(bv) };
                     let ea, ok = mem_effective_addr(base, ins.u64_val, is64);
                     let width: u64 = if sub == 1 { 4 } else { 8 };
-                    if !s.mems[mem_addr].ty.shared { step_err = wtype::err_trap(wtype::TrapCode.Other, "expected shared memory"); }
-                    else if !ok || !mem_check_range(s, mem_addr, ea, width) { step_err = wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds atomic.wait"); }
-                    else if (ea & (width - 1)) != 0 { step_err = wtype::err_trap(wtype::TrapCode.UnalignedAtomic, "unaligned atomic"); }
+                    let access = check_atomic_range(s, mem_addr, ea, ok, width, sub);
+                    if !wtype::err_is_ok(access) { step_err = access; }
                     else if s.mems[mem_addr].concurrent {
                         let value: u64 = if sub == 1 { wtype::val_as_u32(exp) } else { wtype::val_as_u64(exp) };
                         var limit = timeout;
@@ -2309,11 +2310,9 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
                     let bv = s.stack.pop();
                     let base: u64 = if is64 { wtype::val_as_u64(bv) } else { wtype::val_as_u32(bv) };
                     let ea, ok = mem_effective_addr(base, ins.u64_val, is64);
-                    if !ok || !mem_check_range(s, mem_addr, ea, width) {
-                        step_err = wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds atomic access");
-                    } else if (ea & (width - 1)) != 0 {
-                        step_err = wtype::err_trap(wtype::TrapCode.UnalignedAtomic, "unaligned atomic");
-                    } else if s.mems[mem_addr].view_base != 0 {
+                    let access = check_atomic_range(s, mem_addr, ea, ok, width, sub);
+                    if !wtype::err_is_ok(access) { step_err = access; }
+                    else if s.mems[mem_addr].view_base != 0 {
                         let old = view_atomic(s.mems[mem_addr].view_base,ea,width,kind,arg1,arg2);
                         if kind != 1 {
                             s.stack.push(if is_i64_res { wtype::val_u64(old) } else { wtype::val_u32(old as! u32) });

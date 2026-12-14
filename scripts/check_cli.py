@@ -21,6 +21,79 @@ def encode(oracle, path, source):
     subprocess.run([oracle / "wtime-conformance", "encode", wat, "-o", path], check=True)
 
 
+def execution_edges(oracle, tmp):
+    # Reinterpret the result before display. Printing the float would hide
+    # changes to the sign, quiet bit and payload of a NaN.
+    module = tmp / "bits.wasm"
+    functions = []
+    for width in (32, 64):
+        scalar = f"f{width}"
+        vector = f"{scalar}x{128 // width}"
+        integer = f"i{width}"
+        other = 96 - width
+        for flavor, value in (("quiet", "-nan:0x412345" if width == 32 else "-nan:0x8123456789abc"),
+                              ("signaling", "nan:0x12345")):
+            results, ops = [], []
+            x = f"({scalar}.const {value})"
+            y = f"({scalar}.const 2)"
+            for op in ("abs", "neg", "ceil", "floor", "trunc", "nearest", "sqrt",
+                       "add", "sub", "mul", "div", "min", "max"):
+                binary = op in ("add", "sub", "mul", "div", "min", "max")
+                for a, b in ([(x, y), (y, x)] if binary else [(x, None)]):
+                    scalar_op = f"({scalar}.{op} {a} {b or ''})"
+                    va = f"({vector}.splat {a})"
+                    vb = f"({vector}.splat {b})" if b else ""
+                    vector_op = f"({vector}.extract_lane 0 ({vector}.{op} {va} {vb}))"
+                    for expr in (scalar_op, vector_op):
+                        ops.append(f"({integer}.reinterpret_{scalar} {expr})")
+                        results.append(integer)
+            conv = "promote" if width == 32 else "demote"
+            ops.append(f"(i{other}.reinterpret_f{other} (f{other}.{conv}_{scalar} {x}))")
+            results.append(f"i{other}")
+            vc = "f64x2.promote_low_f32x4" if width == 32 else "f32x4.demote_f64x2_zero"
+            ops.append(f"(i{other}x{128 // other}.extract_lane 0 ({vc} ({vector}.splat {x})))")
+            results.append(f"i{other}")
+            functions.append(f'(func (export "bits{width}-{flavor}") (result {" ".join(results)}) {" ".join(ops)})')
+    encode(oracle, module, "(module " + "".join(functions) + ")")
+    for width in (32, 64):
+        for flavor in ("quiet", "signaling"):
+            yield ["run", module, f"bits{width}-{flavor}"]
+
+    # Distinguish addition overflow, alignment, range and sharing checks.
+    for shared in (False, True):
+        module = tmp / ("shared.wasm" if shared else "private.wasm")
+        bodies = []
+        accesses = {
+            "load": "i32.load",
+            "atomic": "i32.atomic.load",
+            "wait": "i32.const 0 i64.const 0 memory.atomic.wait32",
+            "notify": "i32.const 0 memory.atomic.notify",
+        }
+        addresses = {"unaligned": (1, 0), "end": (65536, 0), "both": (65537, 0),
+                     "overflow": (-1, 1), "extent": (-4, 0)}
+        for name, insn in accesses.items():
+            for label, (addr, offset) in addresses.items():
+                bodies.append(f'(func (export "{name}-{label}") (result i32) i64.const {addr} {insn} offset={offset})')
+        encode(oracle, module, f'(module (memory i64 1 1 {"shared" if shared else ""}) {" ".join(bodies)})')
+        for name in accesses:
+            for label in addresses:
+                yield ["--profile", "all-phase3-core", "run", module, f"{name}-{label}"]
+
+    module = tmp / "ranges.wasm"
+    ranges = {
+        "init-src": "i32.const 0 i32.const 1 i32.const 1 memory.init 0",
+        "init-dst": "i32.const 65536 i32.const 0 i32.const 1 memory.init 0",
+        "copy": "i32.const 1 i32.const 65535 i32.const 2 memory.copy",
+        "fill": "i32.const 65537 i32.const 0 i32.const 0 memory.fill",
+        "load": "i32.const 65521 v128.load drop",
+        "store": "i32.const 65521 i32.const 0 i32x4.splat v128.store",
+    }
+    bodies = "".join(f'(func (export "{name}") {insn})' for name, insn in ranges.items())
+    encode(oracle, module, f'(module (memory 1) (data "x") {bodies})')
+    for name in ranges:
+        yield ["run", module, name]
+
+
 def cases(oracle, tmp):
     module = tmp / "values.wasm"
     memory = ROOT / "examples/memory64-table64.wasm"
@@ -113,6 +186,8 @@ def cases(oracle, tmp):
                   ["--profile", "untrusted-worker", "--fuel", "1"]):
         yield [*flags, "run", module, "i32", "42"]
 
+    yield from execution_edges(oracle, tmp)
+
     # Test output independently of argument parsing, including subnormals,
     # NaN payloads, and ties between two shortest decimal representations.
     samples = tmp / "samples.wasm"
@@ -182,6 +257,9 @@ def main():
             if len(args) > 1 and args[1] == Path(directory) / "samples.wasm":
                 if rust.returncode or len(rust.stdout.splitlines()) != 64:
                     raise RuntimeError(f"Rust sample did not return 64 results for {args}")
+            if len(args) > 1 and args[1] == Path(directory) / "bits.wasm":
+                if rust.returncode or len(rust.stdout.splitlines()) != 40:
+                    raise RuntimeError(f"Rust bit comparison did not return 40 results for {args}")
             for key in ("returncode", "stdout", "stderr"):
                 if getattr(rust, key) != getattr(goose, key):
                     print(f"{args} {key} mismatch")

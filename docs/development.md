@@ -96,7 +96,7 @@ python3 -B scripts/test.py --rust-oracle /path/to/rust/target/release/wtime-cli
 python3 -B scripts/check_cli.py /path/to/rust/target/release
 ```
 
-The CLI comparison uses a single Rust-encoded module for both programs in each case. It compares stdout and stderr byte for byte as well as exit codes. The 209 comparisons include metadata on unlinked modules, implicit and explicit feature selection, fuel at startup, suspended and trapping starts, reference values, named frames, tail calls and 6,400 deterministic floating-point results. The CLI reports version `0.15.0` for compatibility.
+The CLI comparison uses a single Rust-encoded module for both programs in each case. It compares stdout and stderr byte for byte as well as exit codes. The 259 comparisons include metadata on unlinked modules, implicit and explicit feature selection, fuel at startup, suspended and trapping starts, reference values, named frames, tail calls and 6,400 deterministic floating-point results. Four more exports return 160 integer bit patterns for scalar and SIMD operations on quiet and signaling NaNs. Another 46 cases check memory access, including which trap wins when alignment, bounds, overflow and sharing checks overlap. The CLI reports version `0.15.0` for compatibility.
 
 On Linux x64, the public `wtime-cli` launcher uses `wtime-cli.host.elf` and ignores SIGPIPE so a closed output pipe can be handled as successful termination. The private Linux reader checks regular file size before allocating module storage. It reads at most the selected byte limit plus one from the same descriptor, including for streams and growing files. The [CLI comparison](../scripts/check_cli.py) adds 18 Linux checks for input path errors, sparse files, standard input, closed pipes and a full output device. The direct `wtime-cli.elf` bootstrap uses whole-file reads and checks the limit after reading. The previous compiler lacks a ranged file read import.
 
@@ -145,6 +145,12 @@ python3 -B tools/checks/differential.py --target build/wtime-probe --output buil
 
 The [profile harness](../src/test_profiles.goose) ports the 28 cases in Rust’s `feature_profiles.rs`. It checks individual proposal switches, dependencies, syntax-only uses, callback results under five feature configurations and typed indirect calls. CI runs these tests, both response digests and the 100 expected execution vectors without requiring a Rust toolchain.
 
+### Deterministic execution comparison
+
+Run `python3 -B scripts/check_tiers.py /path/to/rust-checkout` with the bootstrap tools on PATH. The [adapter](../scripts/check_tiers.py) runs Rust's original `multi_tier_fuzz` test with all features. It then builds a temporary copy that records the generated Wasm and decoded results while retaining the register, compact and reference comparisons. The [Goose harness](../src/test_tiers.goose) invokes the same binaries through the public Store API. It compares returned values, exception payloads, and error kinds, trap codes, messages and backtrace names.
+
+Rust seed `0x0400_5eed_cafe_beef` generates 20 modules each for scalar, SIMD, multiple memories, GC descriptors, exceptions and atomics. Each runs once without fuel limits and once with the generated budget of 3 to 47 units. Against `2fe6f48` on Linux x64, Goose matched 240 of 240 outcomes (86 returns, 148 errors and six exceptions). The first run matched 214. Of the differences, 25 were trap messages. The remaining SIMD case first diverged at `f64x2.sub` when Goose discarded a NaN payload later consumed by integer instructions. These results cover one fixed sequence and Goose's default execution path.
+
 ### Store ownership and core exceptions
 
 Import `runtime.invoke` to call core functions from an embedder. Use `store_export_func` to get a `FuncHandle`, then pass it to `invoke_handle` or `invoke_handle_with_outcome`. The latter accepts the same callback dispatcher as `invoke_func_with_outcome`. Both check the Store identity, slot and generation before dispatch. Use `store_export_handle` for other exports such as memories and tags.
@@ -184,7 +190,7 @@ On Linux x64, `cargo test --locked --workspace --all-features --no-fail-fast` in
 | wtime-cli | 6 | The Linux x64 CLI comparison includes bounded regular and streamed input, metadata-only exports, broken pipes, arguments and profiles. Other platforms and the direct bootstrap lack the full I/O coverage. |
 | wtime-conformance | 54 | All locked scripts, default suite reports and the three original annotation tests pass. Seven embedding cases have Goose ports. Optional instrumentation, additional text diagnostics and native thread parity remain open. |
 | wtime-decode | 27 | Both opt-in audits, seven reader and expression tests, and module replay with decoded field checks cover all 27 test names. |
-| wtime-runtime | 499 | All 28 feature profile cases pass. [Typed core functions](#typed-core-functions) cover guest calls, host state and the default execution policy. See the other host and type cases below. Ownership, cancellation and cross-instance behavior still need broader coverage. |
+| wtime-runtime | 499 | All 28 feature profile cases and [240 deterministic executions](#deterministic-execution-comparison) pass. [Typed core functions](#typed-core-functions) cover guest calls, host state and the default execution policy. See the other host and type cases below. Ownership, cancellation and cross-instance behavior still need broader coverage. |
 | wtime-types | 15 | [The type harness](../src/test_types.goose) covers the 14 feature, error and source type cases. The [parallel harness](../src/test_parallel.goose) covers the ordered map test on Linux x64. |
 | wtime-validate | 99 | 93 tests contribute calls to replay, including projection and function bounds checks. Two subtype tests and the deferred call test run separately. Three compile-fail checks cover the scoped validation API. The Linux x64 CLI uses [native validation workers](#parallel-validation-on-linux-x64). Persistent immutable certificates and parallel validation on other hosts remain open. |
 
