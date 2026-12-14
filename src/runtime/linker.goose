@@ -14,7 +14,7 @@ fn linker_define(l: Linker&, group: const u8[:], field: const u8[:], f: FuncHand
 }
 
 fn linker_instantiate_with_host<H>(l: const Linker&, eng: Engine&, s: Store&, m: ModuleHandle) -> InstanceHandle,wtype::Error {
-    if !module_handle_valid(eng,m) || l.pool != m.pool {
+    if !module_handle_valid(eng,m) || l.pool != eng.module_pool_id {
         return InstanceHandle {},wtype::err_new(wtype::ErrorKind.Link,"engine mismatch");
     }
     let index,e = instantiate_resolved(eng,s,m.index,l,false,H);

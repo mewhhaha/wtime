@@ -339,7 +339,7 @@ Default and optional plan charges matched Rust on all 160 runtime fixtures and f
 
 From `crates/wtime-runtime` in Rust `2fe6f48`, run `cargo test --locked --lib` and `cargo test --locked --lib --all-features`. All 153 default tests and 218 all-feature tests passed locally with zero ignored. Taking the union by full name gives 230 distinct tests, including 12 only in the default configuration.
 
-The following comparisons select 155 distinct library tests alongside Goose checks. The core calls group also runs four of the 22 GC controls and one of the 18 continuation controls. The table counts each test once. Some controls check private implementation details, so the counts alone do not establish parity.
+The following comparisons select 156 distinct library tests alongside Goose checks. The core calls group also runs four of the 22 GC controls and one of the 18 continuation controls. The table counts each test once. Some controls check private implementation details, so the counts alone do not establish parity.
 
 | Comparison | Distinct Rust library tests |
 | --- | ---: |
@@ -353,6 +353,7 @@ The following comparisons select 155 distinct library tests alongside Goose chec
 | [Backtraces](#trap-backtraces) | 3 |
 | [Linear memory](#sparse-linear-memory) and cancellation | 13 |
 | [Shared workers](#cross-store-memory-and-embedding-interactions) | 12 |
+| [Compiled modules in native workers](#compiled-modules-in-native-workers) | 1 |
 | [Reference reflection and collection](#reference-reflection-and-collection) | 18 |
 | [Continuations](#continuation-budgets-and-unwinding) | 17 |
 | [Canonical types and Store limits](#canonical-types-and-store-limits) | 17 |
@@ -360,7 +361,7 @@ The following comparisons select 155 distinct library tests alongside Goose chec
 | [Instruction results and diagnostics](#instruction-results-and-diagnostics) | 19 |
 | [Decoded instruction groups](#decoded-instruction-groups) | 6 |
 
-The remaining 75 names include 73 in `execution` and two threading tests. Some already have standalone Goose checks in the end-to-end suite. Mapping those checks to the original assertions and identifying missing behavior remains open.
+The remaining 74 names include 73 in `execution` and the Rust compile-time assertion that the default Store implements `Send + Sync`. Some already have standalone Goose checks in the end-to-end suite. Mapping those checks to the original assertions and identifying missing behavior remains open.
 
 #### Runtime integration targets
 
@@ -397,7 +398,7 @@ The default policy checks compare numeric results, multi-value returns, and the 
 The last 14 Rust controls cover optional execution policies. Goose exercises their guest workloads with the default engine. These checks leave several differences open.
 
 - p121 checks the numeric, GC, reference and long metadata inputs. The Rust checks inspect preparation limits, publication counts and source dispatches. Goose does not expose Compact preparation telemetry.
-- p134 checks fuel budgets 0 through 11, nested callbacks, cancellation and three consecutive suspensions for both ordinary and exact types. The [cursor harness](../src/test_cursors.goose) alternates 40 calls between two Stores using one compiled module. The [Linux worker harness](../src/test_shared_workers.goose) runs the same 40 calls concurrently with separate Engines. Both check isolated memory after each call. Rust also shares one compiled module across native threads. That combination remains unverified in Goose.
+- p134 checks fuel budgets 0 through 11, nested callbacks, cancellation and three consecutive suspensions for both ordinary and exact types. The [cursor harness](../src/test_cursors.goose) alternates 40 calls between two Stores using one compiled module. The [Linux worker harness](../src/test_shared_workers.goose) runs the same 40 calls concurrently with separate Engines. Both check isolated memory after each call. The [compiled module harness](#compiled-modules-in-native-workers) now also passes a parent module handle to two native threads and checks the same 40 calls with 100 fuel per call. The threads retain private execution caches. Rust checks shared register dispatch counters.
 - p138 and p144 revisit the first export after invoking 66 distinct bodies, check wraparound on the last body, and verify recovery from cancellation. Rust tests cache entry thresholds, eviction, activation capacity and counter reset during reentry. These diagnostics have no direct Goose counterpart. The tests provide no timing evidence.
 
 #### Runtime implementation notes
@@ -631,7 +632,7 @@ On Linux x64, run `python3 -B scripts/check_memory.py /path/to/rust-checkout`. T
 
 Two imports of one shared memory have separate Store addresses. Previously a 100,000-byte copy from offset zero to one produced 7 instead of 36 at offset two. The interpreter now checks both ranges before writing, chooses direction from the offsets and reads each shared chunk before writing it. Both handles see the expected 128 KiB image in both directions.
 
-The interpreter checks cancellation between 64 KiB chunks. The harness sets `bulk_cancel_after` to 65,536 on a fresh Store to trigger cancellation deterministically after a chunk commits. A fill leaves bytes 65,535 and 65,536 at 42 and 0. A separate Goose check verifies that a reverse copy commits the last chunk first. Both operations complete after resetting cancellation. This checks the state at a chunk boundary. Independent cross-thread cancellation of a running interpreter remains unverified.
+The interpreter checks cancellation between 64 KiB chunks. The harness sets `bulk_cancel_after` to 65,536 on a fresh Store to trigger cancellation deterministically after a chunk commits. A fill leaves bytes 65,535 and 65,536 at 42 and 0. A separate Goose check verifies that a reverse copy commits the last chunk first. Both operations complete after resetting cancellation. This checks the state at a chunk boundary. [T045](#cross-store-memory-and-embedding-interactions) also interrupts two running loops from another thread. Cancellation from another thread at a specific copy boundary remains unverified.
 
 ### Canonical types and Store limits
 
@@ -652,6 +653,16 @@ Run `python3 -B scripts/check_registry.py /path/to/rust-checkout` on Linux x64. 
 
 The two runtimes choose different times to switch storage layouts. Goose can start memory zero dense up to 1 MiB. Rust can promote a sparse memory up to 64 MiB. The checks compare contents after growth beyond both limits. Rust's page iterator, explicit promotion API and recoverable allocator failures have no direct equivalents here. The native Store comparison also runs 31 custom-page actions, including four traps, on both implementations.
 
+### Compiled modules in native workers
+
+On Linux x64, run `python3 -B scripts/check_shared_workers.py /path/to/rust-checkout` after building the reference conformance runner. The [module worker test](../src/test_module_workers.goose) covers the default T035 library test and the all-feature P134 shared module case. Both passed against Rust `2fe6f48`. Compiling the same empty module twice yields the same source length. Two native threads instantiate the first handle and observe empty exports. An unrelated engine with the same module index rejects it.
+
+The second case uses the original direct-call module, compiled after another copy to exercise nonzero pool offsets. The workers meet at a barrier and each make 20 calls with a 100-unit fuel allowance per invocation. Inputs 21 and 37 produce 66 and 114. Each worker reads its own input from private memory after every call. The test checks that foreign function handles fail, a worker-local compilation cannot extend the inherited handle range, and a failed worker discards partial results before a successful retry.
+
+Use [`runtime.module_workers`](../src/runtime/module_workers.goose) with the private Linux host linker and `parallel=True`. Call `dispatch_module_worker` at entry before the generic memory worker dispatch. The callback receives a local Engine, the parent module handle, a zero-based lane and the caller’s integer tag. It creates its own Store and returns a nonnegative result or a negative failure. `run_module_workers` joins every started thread and returns successful results in lane order.
+
+The parent retains an immutable image of the validated definition pools until all workers join. Each worker copies those arrays without reading the original file, decoding or validating again. The copies include the other modules in the pool to preserve absolute indices. This costs a copy per worker plus the parent image. Each thread builds its own control, Decoded and register caches. The test checks isolation and results, leaving shared cache publication and the Rust Store’s `Send + Sync` guarantee open.
+
 ### Cross-Store memory and embedding interactions
 
 On Linux x64, run `python3 -B scripts/check_interactions.py /path/to/rust-checkout`. The [adapter](../scripts/check_interactions.py) runs the seven original `interactions.rs` tests at `2fe6f48`, then records their 11 Wasm modules by instrumenting the Rust encoder in a temporary directory. The [Goose harness](../src/test_interactions.goose) uses these bytes for the corresponding Store assertions. They cover collection with constructor operands and suspended descriptors, exact compact imports through guest and host providers, continuation binding and consumption, prompt selection, exception unwinding, nominal suspension types and shared memory64 with one-byte pages. The host checks empty saved continuation buffers and zero live objects after collection. Rust checks its own continuation byte counter.
@@ -670,7 +681,7 @@ A Store initialized with `init_memory_worker` polls the native cancellation flag
 
 The private Linux x64 host linker provides `spawn_memory_worker`, `cancel_memory_worker` and `join_memory_worker` through [memory views](../src/runtime/memory_views.goose). Hosts call `dispatch_memory_worker` first in `main`. Workers initialize a separate Engine pool with the same configuration, call `init_memory_worker` and import up to two mappings by slot. The native entry initializes a fresh Goose instance for each thread. Atomic updates use an aligned 64-bit compare-exchange loop and mask the requested lane. Each blocked thread has one queue node. The same lock covers the value check, registration and notification. Linux futex waits check for cancellation at intervals of at most 5 ms. Bounds checks and `memory.size` consult the published length. Call `sync_shared_memory` to refresh the owner's local accounting after growth.
 
-The scoped API supports mappings up to 4 GiB. Keep the owner alive until all borrows finish. Close cancels pending waits and joins outstanding workers, so callers must arrange their own termination for other long-running work. Remapping requires all workers to have joined. Rust can keep an independent clone alive after the mapping owner is gone. The Goose host still supplies the worker configuration and compiles the worker's modules separately. The WAST and WASI schedulers continue to use cooperative execution.
+The scoped API supports mappings up to 4 GiB. Keep the owner alive until all borrows finish. Close cancels pending waits and joins outstanding workers, so callers must arrange their own termination for other long-running work. Remapping requires all workers to have joined. Rust can keep an independent clone alive after the mapping owner is gone. The memory worker API takes its configuration and compiles modules separately. The [module worker API](#compiled-modules-in-native-workers) supplies compiled definitions to threads with independent Stores. The WAST and WASI schedulers continue to use cooperative execution.
 
 These host ports exercise the interpreter Store. The [native collector](#native-gc-stack-maps-on-linux-x64) has separate tests.
 

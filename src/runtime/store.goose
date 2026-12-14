@@ -126,7 +126,8 @@ fn engine_compile_module(eng: Engine&, raw: const u8[:]) -> ModuleHandle, wtype:
 }
 
 fn module_handle_valid(eng: const Engine&, m: ModuleHandle) -> bool {
-    m.pool != 0 && m.pool == eng.module_pool_id && m.index >= 0 && m.index < eng.modules.len
+    m.pool != 0 && m.index >= 0 && m.index < eng.modules.len &&
+        (m.pool == eng.module_pool_id || (m.pool == eng.borrowed_module.pool && m.index == eng.borrowed_module.index))
 }
 
 // Only engine-local structures such as component plans and script bindings

@@ -132,6 +132,9 @@ root struct Engine {
     // Workers can import memory under a shared engine ID, but each has
     // its own module pool. Keep its original identity for module handles.
     module_pool_id: u64 = 0,
+    // A module worker may also use one handle from its parent. Its own
+    // newly compiled modules always have a distinct pool identity.
+    borrowed_module: ModuleHandle = ModuleHandle {},
     config: wtype::Config = wtype::Config {},
     modules: ModuleEntry[>..] = [],
     pool: wdec::Module&,
