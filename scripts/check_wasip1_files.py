@@ -214,7 +214,7 @@ def main():
         host = tmp / "p1.elf"
         build.build_linux_host(goosew, ["--target", "wasm-direct", "--wasm-memory64",
                                "--wasm-max-pages", "262144", "-O2", "-o", str(wasm)], "test_preview1_files.goose")
-        build.link_linux_host(goosew, bootstrap, build.digest(Path(bootstrap)), tmp, "-O2", wasm, host)
+        build.link_linux_host(goosew, bootstrap, build.tool_digest(bootstrap), tmp, "-O2", wasm, host)
         run_tests(args.reference, tmp, host)
 
 

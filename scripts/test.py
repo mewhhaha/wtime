@@ -50,7 +50,7 @@ def build_linux_test(tmp: Path, name: str, goosew: str, bootstrap: str) -> Path:
                            "--wasm-max-pages", "262144", "-O2", "-o", str(wasm)], f"test_{name}.goose")
     cache = tmp / "cache"
     cache.mkdir(exist_ok=True)
-    build.link_linux_host(goosew, bootstrap, build.digest(Path(bootstrap)), cache, "-O2", wasm, elf)
+    build.link_linux_host(goosew, bootstrap, build.tool_digest(bootstrap), cache, "-O2", wasm, elf)
     return elf
 
 

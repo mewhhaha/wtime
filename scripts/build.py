@@ -111,6 +111,14 @@ def display_path(path: Path) -> Path:
     return path.relative_to(ROOT) if path.is_relative_to(ROOT) else path
 
 
+def tool_digest(command: str) -> str:
+    """Hash the executable subprocess will run, including bare names on PATH."""
+    path = shutil.which(command)
+    if path is None:
+        raise SystemExit(f"error: executable not found: {command}")
+    return digest(Path(path))
+
+
 def digest(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
@@ -185,7 +193,7 @@ def build_linux_host(goosew: str, flags: list[str], entrypoint: str = "wtime_run
                 # Bind disk entries to the actual compiler sources, host and
                 # build configuration. Exclude ephemeral output and cache paths.
                 salt = hashlib.sha256()
-                salt.update(digest(Path(goosew)).encode())
+                salt.update(tool_digest(goosew).encode())
                 salt.update(entrypoint.encode())
                 for flag in flags:
                     if flag.startswith("-O"):
@@ -307,7 +315,7 @@ def main() -> int:
         return 0
 
     prev_aot = find_prev_wtime_aot(args.wtime_aot)
-    compiler_hash = digest(Path(prev_aot))
+    compiler_hash = tool_digest(prev_aot)
     out_dir.mkdir(parents=True, exist_ok=True)
     cache_dir = out_dir / "goosew-cache"
     cache_dir.mkdir(exist_ok=True)
