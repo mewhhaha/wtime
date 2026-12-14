@@ -50,6 +50,8 @@ root struct X64Asm {
     // Store ABI 5 return addresses and frame-relative root displacements.
     exceptions: bool = false,
     collect: i64 = -1,
+    cont_op: i64 = -1,
+    refill: i64 = -1,
     tail_args: i32 = 0,
     collect_return: i64 = -1,
     next_map: i64 = 0,

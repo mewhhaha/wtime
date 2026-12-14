@@ -15,6 +15,7 @@ root struct StorePlan {
     gc: bool = false,
     exceptions: bool = false,
     threads: bool = false,
+    continuations: bool = false,
     mapped: bool = false,
     elem_bytes: i64 = 0,
     elem_offsets: i64[>..] = [],
@@ -89,6 +90,13 @@ fn store_types(m: const wdec::Module&, plan: StorePlan&, types: u8[>..]&, sigs: 
                     plan.fields[at] = pos;
                     pos += width;
                 }
+                layouts.push(wtype::Span { offset,offset });
+                continue;
+            }
+            if ty.comp_kind == wtype::CompositeKind.Cont {
+                plan.continuations = true;
+                types.push(3);
+                binary::write_u32le(types,ty.cont_func);
                 layouts.push(wtype::Span { offset,offset });
                 continue;
             }
@@ -180,6 +188,7 @@ fn encode_store_metadata(m: const wdec::Module&, plan: StorePlan&, out: u8[>..]&
         if mt.shared { plan.threads = true; }
     }
     for ins in m.insns {
+        if ins.opcode >= 0xe0 && ins.opcode <= 0xe6 { plan.continuations = true; }
         if (ins.opcode>>8) == 0xfe { plan.threads = true; }
         if ins.opcode == 8 || ins.opcode == 10 || ins.opcode == 0x1f ||
             (ins.imm_kind == wdec::IMM_HEAP && store_exception_ref(wdec::heap_immediate(ins).kind)) { plan.exceptions = true; }
@@ -216,7 +225,8 @@ fn encode_store_metadata(m: const wdec::Module&, plan: StorePlan&, out: u8[>..]&
             if el.items_len > 0 { ranges += 1; }
         } else { plan.elem_offsets.push(-1); }
     }
-    plan.mapped = plan.gc && m.root_maps_complete;
+    plan.mapped = (plan.gc || plan.continuations) && m.root_maps_complete;
+    if plan.continuations && !plan.mapped { return false; }
     // Callback re-entry can trigger moving GC while the caller is
     // suspended. Only publish such calls with maps for the entire module.
     if plan.gc && !component && !plan.mapped && m.imports.len > 0 &&
@@ -307,7 +317,7 @@ fn encode_store_metadata(m: const wdec::Module&, plan: StorePlan&, out: u8[>..]&
         out.push(if g.ty.mutable { 1 } else { 0 });
         binary::write_u32le(out,if plan.vectors[idx] != 0 { plan.vectors[idx] } else { 256+8*idx });
         let traced = g.ty.value.kind == wtype::ValKind.Ref && !store_function_ref(m,g.ty.value.ref_type.heap) &&
-            !store_exception_ref(g.ty.value.ref_type.heap.kind);
+            !store_exception_ref(g.ty.value.ref_type.heap.kind) && !store_cont_ref(m,g.ty.value.ref_type.heap);
         out.push(if traced { 1 } else { 0 });
     }
     binary::write_u32le(out,m.memories.len as u32);
@@ -329,6 +339,7 @@ fn encode_store_metadata(m: const wdec::Module&, plan: StorePlan&, out: u8[>..]&
         if store_function_ref(m,t.element.heap) { out.append("\x01\x00"); }
         else if t.element.heap.kind == wtype::HeapKind.Extern || t.element.heap.kind == wtype::HeapKind.NoExtern { out.append("\x00\x01"); }
         else if store_exception_ref(t.element.heap.kind) { out.append("\x00\x03"); }
+        else if store_cont_ref(m,t.element.heap) { out.append("\x00\x04"); }
         else { out.append("\x00\x02"); } // traced references
         if !store_table_type(out,t) { return false; }
     }
@@ -357,7 +368,7 @@ fn encode_store_metadata(m: const wdec::Module&, plan: StorePlan&, out: u8[>..]&
             if v.kind == wtype::ValKind.Ref {
                 let k = v.ref_type.heap.kind;
                 if k == wtype::HeapKind.Extern || k == wtype::HeapKind.NoExtern { traced = 2; }
-                else if !store_function_ref(m,v.ref_type.heap) && !store_exception_ref(k) { traced = 1; }
+                else if !store_function_ref(m,v.ref_type.heap) && !store_exception_ref(k) && !store_cont_ref(m,v.ref_type.heap) { traced = 1; }
             }
             out.push(traced);
         }
@@ -414,6 +425,10 @@ fn encode_store_metadata(m: const wdec::Module&, plan: StorePlan&, out: u8[>..]&
         binary::write_u32le(out,pages.len as u32);
         out.append(pages);
         break;
+    }
+    if plan.continuations {
+        out.append("CT01");
+        binary::write_u32le(out,1);
     }
     return true;
 }

@@ -191,10 +191,10 @@ Both compilers now build all 474 modules plus all eight from the seven relaxed S
 
 ### Native GC stack maps on Linux x64
 
-The [Store comparison](../scripts/check_store_original.py) builds two original test binaries from Rust `2fe6f48`. It also builds copies with `Module::new` replaced by a call to Goose `wtime-run compile` and the Rust Store’s trusted image loader. Both runs use Rust’s collector, host API, snapshot implementation and assertions. Calls directly into Rust compiler internals, including the independent scheduler check, still use Rust. This measures the Goose compiler’s compatibility with that host.
+The [Store comparison](../scripts/check_store_original.py) builds three original test binaries from Rust `2fe6f48`. It also builds copies with `Module::new` replaced by a call to Goose `wtime-run compile` and the Rust Store’s trusted image loader. Both runs use Rust’s collector, host API, snapshot implementation and assertions. Calls directly into Rust compiler internals, including the independent scheduler check, still use Rust. This measures the Goose compiler’s compatibility with that host.
 
 ```sh
-python3 -B scripts/check_store_original.py "$RUST" --runner build/wtime-run
+python3 -B scripts/check_store_original.py "$RUST" --runner build/wtime-run --goosew "$GOOSEW" --wtime-aot "$WTIME_AOT_BIN"
 ```
 
 By default the comparison exits unsuccessfully with the two failures below. CI passes `--allow-known` to print those failures and require the expected diagnostic in each case. The other tests and the separate functional checks must pass.
@@ -202,6 +202,7 @@ By default the comparison exits unsuccessfully with the two failures below. CI p
 | Original Rust integration tests | Rust images | Goose images | Outside the comparison |
 | --- | ---: | ---: | ---: |
 | `gc_array_bulk.rs` | 2/2 | 2/2 | 0 |
+| `stack_switching.rs` | 28/28 | 28/28 | 1 opt-in benchmark |
 | `store_suite.rs` | 34/34 | 32/34 | 18 |
 
 Both array tests originally failed to compile for Goose. They check every element of i8, i16, i32, i64 and v128 arrays. Construction and fill cover lengths 0 through 35. Copy covers lengths 0 through 65 with overlapping ranges and distinct arrays. The [linked vector fixture](../tests/fixtures/precompiled/gc-vector.wat) also checks alignment, initialization and mutation of vector fields across two modules.
@@ -218,7 +219,17 @@ The Goose native host still allocates from a fixed 8 MiB heap and traps on exhau
 
 Run `python3 -B scripts/check_native_seeds.py "$RUST"` with a checkout of Rust `2fe6f48`. The [adapter](../scripts/check_native_seeds.py) runs the original `aot_diff_fuzz.rs` tests, including their Rust optimization profiles, tier comparison, negative controls and AArch64 compile checks. It adds a second execution on the Rust x64 Store with an image from the local Goose `wtime-run compile`. It compares the outcome, exported state and memory using the original comparator, including incremental collection checks where requested. The ignored batch driver remains separate. These checks cover the Goose compiler. They do not measure the Goose host or verify Goose AArch64 code.
 
-The first run matched 33 of 56 generated inputs. Wide arithmetic brought the count to 40. Preserving custom page sizes brought it to 48. All eight rounds match for each of the scalar, multi-memory, SIMD, GC descriptor, exception and atomic families. Three additional state checks match for a return, a trap and an exception. The eight `indirect_cont` inputs require native stack switching and still fail to compile. The default comparison fails on any omission. CI uses `--allow-known` to print and allow only those eight compiler rejections.
+The first run matched 33 of 56 generated inputs. Wide arithmetic brought the count to 40. Preserving custom page sizes brought it to 48. Native stack switching brought it to 56/56. All eight rounds match for each of the scalar, multi-memory, SIMD, GC descriptor, exception, atomic and continuation families. Three additional state checks match for a return, a trap and an exception. CI requires every input to compile and match. The continuation family checks that incremental mark and sweep both run during the call.
+
+### Compiling stack switching on Linux x64
+
+The [x64 compiler](../src/aot/store_cont.goose) emits the seven continuation instructions through the Store callback at offset 240. The payload starts with the suspended return address. The compiler saves registers in the order expected by the collector, records operand and local reference slots, and keeps each vector’s two words together. Resume handlers receive the global tag ID, carried values and a fresh continuation handle. A handle needs eight bytes in a managed object and must survive collection without being interpreted as a compressed object pointer.
+
+Run the [original Store comparison](#native-gc-stack-maps-on-linux-x64) to exercise these images on the Rust host. The initial result was 22/28. Correct handle widths and tracing fixed three failures involving globals, tables, structs and snapshots. Passing `--fuel` to compile both metered guests fixed one more. The second needed the Store’s fuel refill callback and a stack map for each suspended loop or function entry. The final test uses the [Goose embedding API](../src/test_store_compile.goose) to omit the module version string while retaining the engine compatibility hash. Its disabled-feature checks use Rust’s loader to reject Goose images. The default CLI retains the standard version string.
+
+All 28 non-benchmark cases pass with each producer, including nested suspension, multi-value results, handlers, switches, exceptions, cross-engine snapshots, host re-entry, async cancellation and moving collection. The opt-in throughput benchmark stays ignored. The native Goose host still rejects images requiring the continuation callback. Its interpreter implements stack switching independently.
+
+Run `python3 -B scripts/check_native_continuations.py --rust-store "$RUST"` with the same C libraries as the native memory comparison. Both compilers built all 47 modules in the four locked stack-switching scripts and rejected 65 invalid inputs. The [comparison](../scripts/check_native_continuations.py) uses a separate provider for the two spectest print functions. The synchronous Rust Store passed 26 returns, 11 traps, five uncaught exceptions and five unhandled suspensions with each compiler’s output. This API reports unhandled suspensions as “unhandled exception” and uses “null reference” for both null function and continuation handles.
 
 ### Native wide arithmetic and custom pages on Linux x64
 

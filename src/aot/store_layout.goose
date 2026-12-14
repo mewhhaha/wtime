@@ -27,6 +27,8 @@ fn store_heap_tag(k: wtype::HeapKind) -> u8 {
     if k == wtype::HeapKind.None { return 8; }
     if k == wtype::HeapKind.NoFunc { return 9; }
     if k == wtype::HeapKind.NoExtern { return 10; }
+    if k == wtype::HeapKind.Cont { return 12; }
+    if k == wtype::HeapKind.NoCont { return 13; }
     return 255;
 }
 
@@ -64,6 +66,13 @@ fn store_exception_ref(k: wtype::HeapKind) -> bool {
     return k == wtype::HeapKind.Exn || k == wtype::HeapKind.NoExn;
 }
 
+fn store_cont_ref(m: const wdec::Module&, h: wtype::HeapType) -> bool {
+    if store_indexed(h.kind) {
+        return h.idx < m.subtypes.len && m.subtypes[h.idx].comp_kind == wtype::CompositeKind.Cont;
+    }
+    return h.kind == wtype::HeapKind.Cont || h.kind == wtype::HeapKind.NoCont;
+}
+
 // Tag payloads use 8-byte scalar slots and naturally aligned vectors.
 // The first word contains the Store-wide tag ID and four reserved bytes.
 fn store_payload(m: const wdec::Module&, ty: wtype::SubTypeRec, offsets: i32[>..]&) -> i32 {
@@ -85,7 +94,8 @@ fn gc_width(m: const wdec::Module&, s: wtype::StorageType) -> u8 {
     let v = s.val_type;
     if v.kind == wtype::ValKind.V128 { return 16; }
     if v.kind == wtype::ValKind.I64 || v.kind == wtype::ValKind.F64 ||
-        (v.kind == wtype::ValKind.Ref && (store_function_ref(m,v.ref_type.heap) || store_exception_ref(v.ref_type.heap.kind))) { return 8; }
+        (v.kind == wtype::ValKind.Ref && (store_function_ref(m,v.ref_type.heap) || store_exception_ref(v.ref_type.heap.kind) ||
+            store_cont_ref(m,v.ref_type.heap))) { return 8; }
     return 4;
 }
 

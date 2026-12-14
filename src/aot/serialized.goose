@@ -43,7 +43,7 @@ fn version_tag(bytes: u8[>..]&, tag: const u8[:]) {
     bytes.append(tag);
 }
 
-fn store_compatibility(profile: StoreProfile) -> u64 {
+fn store_compatibility(profile: StoreProfile, omit_version: bool = false) -> u64 {
     var bytes: u8[>..] = [];
     version_tag(bytes,"x86_64");
     binary::write_u32le(bytes,5);
@@ -53,15 +53,15 @@ fn store_compatibility(profile: StoreProfile) -> u64 {
     bytes.push(if profile.fuel { 1 } else { 0 });
     if profile.fuel { version_tag(bytes,"store-fuel-v2"); }
     if profile.spectre { version_tag(bytes,"spectre-mitigations-v1"); }
-    bytes.push(0); // Default module version
+    bytes.push(if omit_version { 2 } else { 0 });
     var hash: u64 = 0xcbf29ce484222325;
     for b in bytes { hash = (hash ^ (b as u64)) * 1099511628211; }
     return hash;
 }
 
-fn store_version(profile: StoreProfile, out: u8[>..]&) {
-    binary::write_u64le(out,store_compatibility(profile));
-    out.append("wtime-store-x86_64-v5");
+fn store_version(profile: StoreProfile, out: u8[>..]&, omit_version: bool = false) {
+    binary::write_u64le(out,store_compatibility(profile,omit_version));
+    if !omit_version { out.append("wtime-store-x86_64-v5"); }
 }
 
 // A build identity is supplied by the embedding. Never infer compatibility

@@ -20,11 +20,6 @@ COMPILE = r'''
     let output = Command::new(env::var_os("GOOSE_RUN").unwrap())
         .arg("compile").arg(&src).arg("-o").arg(&dst).output().unwrap();
     if !output.status.success() {
-        let msg = String::from_utf8_lossy(&output.stderr);
-        if output.status.code() == Some(1) && msg.trim_end().ends_with(": unsupported x64 Store module") {
-            println!("GOOSE unsupported {label}");
-            return Ok(());
-        }
         return Err(format!("[{label}] Goose compiler failed: {output:?}"));
     }
     // Only deserialize a fresh image produced by our local compiler.
@@ -55,7 +50,7 @@ def add_goose(source):
     return source.replace(marker, marker + COMPILE + stress + '    println!("GOOSE passed {label}");\n') + "\n" + run
 
 
-def check(host, runner, tmp, allow_known):
+def check(host, runner, tmp):
     libs = dependencies(host)
     test = tmp / "seeds.rs"
     test.write_text(add_goose((host / "tests/aot_diff_fuzz.rs").read_text()))
@@ -70,30 +65,21 @@ def check(host, runner, tmp, allow_known):
                             timeout=300, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     print(result.stdout, flush=True)
     result.check_returncode()
-    rows = re.findall(r"GOOSE (passed|unsupported) (\S+)", result.stdout)
+    rows = re.findall(r"GOOSE passed (\S+)", result.stdout)
     families = ("scalar", "multi_memory", "simd", "gc_descriptors", "exceptions", "atomics", "indirect_cont")
     expected = {f"{family}:seed={i*0x1001}:round={r}" for i, family in enumerate(families, 1)
                 for r in range(8)}
     expected.update(("state_return", "state_trap", "state_exn"))
-    seen = Counter(label for _, label in rows)
+    seen = Counter(rows)
     assert seen == Counter(expected), (seen.keys() ^ expected, seen)
-    blocked = {label for status, label in rows if status == "unsupported"}
-    known = {label for label in expected if label.startswith("indirect_cont:")}
-    for label in sorted(blocked):
-        print(f"UNSUPPORTED: {label}")
-    passed = {label for status, label in rows if status == "passed"}
-    states = sum(label.startswith("state_") for label in passed)
-    print(f"{len(passed)-states}/56 generated Goose images and {states}/3 state checks matched")
-    if blocked and (not allow_known or not blocked <= known):
-        raise SystemExit("Goose did not compile every required seed")
+    print("56/56 generated Goose images and 3/3 state checks matched")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("rust_store", type=Path)
     parser.add_argument("--runner", type=Path, default=Path("build/wtime-run"))
-    parser.add_argument("--allow-known", action="store_true", help="allow the listed compile gaps")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as work:
         check(args.rust_store.resolve() / "tools/wtime-aot/host", args.runner.resolve(strict=True),
-              Path(work).resolve(), args.allow_known)
+              Path(work).resolve())

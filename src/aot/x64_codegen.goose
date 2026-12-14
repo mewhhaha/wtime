@@ -15,6 +15,7 @@ import aot.x64_asm;
 import aot.x64_simd;
 import aot.x64_host;
 import aot.store_calls;
+import aot.store_cont;
 import aot.store_exceptions;
 import aot.store_atomic;
 import aot.store_layout;
@@ -168,14 +169,6 @@ fn x64_emit_import_stub(
     return lbl;
 }
 
-fn x64_value_slots(m: const wdec::Module&, start: i64, count: i64) -> i64 {
-    var slots = count;
-    for j in count {
-        if m.val_types[start+j].kind == wtype::ValKind.V128 { slots += 1; }
-    }
-    return slots;
-}
-
 struct X64Traps {
     bounds: i64,
     overflow: i64,
@@ -318,6 +311,7 @@ fn x64_compile_func(
     });
 
     var skip_until: i64 = 0;
+    var fuel_map = wdec::RootMap { -1,0,0,0 };
     for ip in body.insns_start..body.insns_start + body.insns_len {
         if ip < skip_until { continue; }
         if optimize && m.insns[ip].opcode == 0x03 && frame_bytes == total_locs * 8 {
@@ -328,6 +322,26 @@ fn x64_compile_func(
         let op = ins.opcode;
         var call_padding: i32 = 0;
         var replaced: u32 = 0;
+
+        if fuel_trap >= 0 {
+            let pc = store_debit(a,costs[ip],fuel_trap,interrupt_exit);
+            if pc >= 0 {
+                let base = (frame_bytes as u32)+(control_bytes as u32)+8*fuel_map.words;
+                let start = a.roots.len;
+                for word in m.root_words[fuel_map.start..fuel_map.end] { a.roots.push(8*word); }
+                for j in local_roots.len { a.roots.push(base-local_roots[local_roots.len-1-j]); }
+                store_safepoint(a,pc,base+8,start);
+            }
+            // A loop debit follows its header or the initial exit test.
+            // Both paths retain the header's operand stack on fallthrough.
+            if op == 3 && a.refill >= 0 {
+                if a.next_map >= m.root_maps.len || m.root_maps[a.next_map].instruction != ip {
+                    return wtype::err_new(wtype::ErrorKind.ResourceLimit,"missing fuel root map");
+                }
+                fuel_map = m.root_maps[a.next_map];
+                a.next_map += 1;
+            }
+        }
 
         var memory: u32 = 0;
         var memory64 = primary64;
@@ -346,7 +360,6 @@ fn x64_compile_func(
             // A different Store may grow the memory while we are running.
             store_mem_regs(a);
         }
-        if fuel_trap >= 0 { store_debit(a,costs[ip],fuel_trap); }
         let save_slot = -frame_bytes - (blocks.len * 8) as i32;
         var arity: i64 = 0;
         var params: i64 = 0;
@@ -372,6 +385,19 @@ fn x64_compile_func(
             }
         } else if op == 0x01 {
             // nop
+        } else if op >= 0xe0 && op <= 0xe6 {
+            if !store || a.cont_op < 0 {
+                return wtype::err_new(wtype::ErrorKind.DisabledFeature,"stack switching requires a Store");
+            }
+            var targets: i64[>..] = [];
+            if op >= 0xe3 && op <= 0xe5 {
+                for h in m.resume_handlers[ins.pool_start..ins.pool_start+ins.pool_len] {
+                    if h.is_switch { targets.push(-1); continue; }
+                    let target = blocks[blocks.len-1-(h.label as i64)];
+                    targets.push(if target.is_loop { target.start_lbl } else { target.end_lbl });
+                }
+            }
+            call_padding = store_cont_call(a,m,ins,targets,handler,interrupt_exit,store_stack_trap);
         } else if store && (op == 8 || op == 10) {
             store_throw(a,m,ins,traps.bad_call,alloc_fail,handler);
         } else if store && op == 0x1f {

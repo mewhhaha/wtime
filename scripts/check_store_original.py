@@ -5,18 +5,31 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+from test import build_test
 
 # Change module construction alone. Leave the host's copying collector,
 # RootScope and element-by-element reads, writes and checks intact.
 ADAPTER = r"""
 fn compile_image(engine: &Engine, wasm: impl AsRef<[u8]>) -> wtime_aot_host::Result<Module> {
+    compile_profile(engine, wasm, false, false)
+}
+
+fn compile_profile(engine: &Engine, wasm: impl AsRef<[u8]>, fuel: bool, omit_version: bool)
+    -> wtime_aot_host::Result<Module> {
     let dir = std::path::PathBuf::from(std::env::var_os("IMAGE_DIR").unwrap());
     let src = dir.join("test.wasm");
     let dst = dir.join("test.cwasm");
     std::fs::write(&src, wasm).unwrap();
     if dst.exists() { std::fs::remove_file(&dst).unwrap(); }
-    let status = std::process::Command::new(std::env::var_os("GOOSE_RUN").unwrap())
-        .arg("compile").arg(&src).arg("-o").arg(&dst).status().unwrap();
+    let status = if omit_version {
+        std::process::Command::new(std::env::var_os("GOOSE_UNVERSIONED").unwrap())
+            .arg("--allow-files").arg(&dir).arg("--").arg(&src).arg(&dst).status().unwrap()
+    } else {
+        let mut cmd = std::process::Command::new(std::env::var_os("GOOSE_RUN").unwrap());
+        cmd.arg("compile");
+        if fuel { cmd.arg("--fuel"); }
+        cmd.arg(&src).arg("-o").arg(&dst).status().unwrap()
+    };
     assert!(status.success());
     // The test directory is private and the compiler is the local build.
     let bytes = std::fs::read(dst).unwrap();
@@ -154,7 +167,24 @@ def check_gaps(binary, host, env, allow_known):
         raise SystemExit(1)
 
 
-def compare(host, runner, tmp, suite, cases, allow_known=False):
+def stack_profiles(source):
+    """Keep the original engine options, including the two metered guests."""
+    assert source.count("#[test]") == 29 and source.count("#[ignore") == 1
+    none = "Module::new(&engine_on_none, &wasm)"
+    assert source.count(none) == 1
+    source = source.replace(none, "compile_profile(&engine_on_none, &wasm, false, true)")
+    for name in ("call_async_fuel_async_yield_interval_inside_continuation_and_cancellation_drop",
+                 "host_resumable_call_multi_yield_gc_relocation_and_fuel"):
+        start = source.index(f"fn {name}()")
+        end = source.index("\n}", start)
+        body = source[start:end]
+        ctor = "Module::new(&engine, &wasm)"
+        assert ".consume_fuel(true)" in body and body.count(ctor) == 1
+        source = source[:start] + body.replace(ctor, "compile_profile(&engine, &wasm, true, false)") + source[end:]
+    return source
+
+
+def compare(host, runner, tmp, suite, cases, allow_known=False, unversioned=None):
     result = subprocess.run(["cargo", "test", "--locked", "--test", suite,
                              "--message-format=json", "--no-run"], cwd=host,
                             check=True, stdout=subprocess.PIPE)
@@ -171,6 +201,8 @@ def compare(host, runner, tmp, suite, cases, allow_known=False):
     source = (host / f"tests/{suite}.rs").read_text()
     if suite == "gc_array_bulk":
         assert source.count("Module::new(") == source.count("#[test]") == 2
+    if suite == "stack_switching":
+        source = stack_profiles(source)
     for case in cases:
         assert f"fn {case}()" in source, case
     adapted = tmp / f"{suite}.rs"
@@ -190,11 +222,13 @@ def compare(host, runner, tmp, suite, cases, allow_known=False):
     binary = tmp / suite
     cmd = ["rustc", "--edition", "2024", "--test", adapted, "-L",
            f"dependency={libs['wtime_aot_host'].parent}", "-o", binary]
-    for name in ("wtime_aot_host", "wat", "wtime_aot"):
+    for name in ("wtime_aot_host", "wat", "wtime_aot", "sha2"):
         cmd += ["--extern", f"{name}={libs[name]}"]
     subprocess.run(cmd, check=True, cwd=host)
     fixture = Path(__file__).resolve().parents[1] / "tests/fixtures/c-api/gc-roots.wat"
     env = dict(os.environ, IMAGE_DIR=str(tmp), GOOSE_RUN=str(runner), ROOT_TEST=str(fixture))
+    if unversioned:
+        env["GOOSE_UNVERSIONED"] = str(unversioned)
     for label, exe in (("Rust", original), ("Goose", binary)):
         print(f"Running {suite}.rs with {label} images on the original Rust Store", flush=True)
         selected = cases if exe == original else [
@@ -217,6 +251,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("rust_store", type=Path)
     parser.add_argument("--runner", type=Path, default=Path("build/wtime-run"))
+    parser.add_argument("--goosew", default=os.environ.get("GOOSEW", "goosew"))
+    parser.add_argument("--wtime-aot", default=os.environ.get("WTIME_AOT_BIN", "wtime-aot"))
     parser.add_argument("--allow-known", action="store_true",
                         help="accept only the listed x64 compiler gaps after reporting all failures")
     args = parser.parse_args()
@@ -224,4 +260,6 @@ if __name__ == "__main__":
         host = args.rust_store.resolve() / "tools/wtime-aot/host"
         runner = args.runner.resolve(strict=True)
         compare(host, runner, Path(work).resolve(), "gc_array_bulk", ())
+        compiler = build_test(Path(work).resolve(), "store_compile", args.goosew, args.wtime_aot)
+        compare(host, runner, Path(work).resolve(), "stack_switching", (), unversioned=compiler)
         compare(host, runner, Path(work).resolve(), "store_suite", STORE_CASES, args.allow_known)

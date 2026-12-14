@@ -468,13 +468,28 @@ fn store_grow(a: X64Asm&, wide: bool, index: u32) {
     x64_push(a,RAX);
 }
 
-fn store_debit(a: X64Asm&, cost: u64, trap: i64) {
-    if cost == 0 { return; }
+fn store_debit(a: X64Asm&, cost: u64, trap: i64, exit: i64 = -1) -> i64 {
+    if cost == 0 { return -1; }
+    let retry = x64_new_label(a);
+    x64_bind(a,retry);
     x64_mov_rm(a,true,R10,R15,144);
     x64_mov_rm(a,true,RAX,R10,232);
     x64_sub_ri(a,true,RAX,cost as i32);
-    x64_jcc(a,CC_B,trap);
+    var pc: i64 = -1;
+    if a.refill >= 0 && exit >= 0 {
+        let enough = x64_new_label(a);
+        x64_jcc(a,CC_AE,enough);
+        x64_mov_ri64(a,RCX,cost);
+        x64_call(a,a.refill);
+        pc = a.code.len;
+        x64_test_rr(a,false,R11,R11);
+        x64_jcc(a,CC_NE,exit);
+        store_mem_regs(a);
+        x64_jmp(a,retry);
+        x64_bind(a,enough);
+    } else { x64_jcc(a,CC_B,trap); }
     x64_mov_mr(a,true,R10,232,RAX);
+    return pc;
 }
 
 // Only for Store modules compiled with the Spectre profile. Emit the

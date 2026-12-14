@@ -182,7 +182,8 @@ fn store_getter(a: X64Asm&, ctx_bytes: u64, flags: u32, first: i64, end: i64, in
     store_finish_table(a,e,exports.len);
     let entry = x64_new_label(a);
     x64_bind(a,entry);
-    x64_mov_ri64(a,RAX,5|((flags as u64)<<32));
+    let version: u64 = if (flags&16) != 0 { 0x10000005 } else { 5 };
+    x64_mov_ri64(a,RAX,version|((flags as u64)<<32));
     x64_mov_mr(a,true,RDI,0,RAX);
     x64_mov_ri64(a,RAX,ctx_bytes);
     x64_mov_mr(a,true,RDI,8,RAX);

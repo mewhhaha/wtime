@@ -80,10 +80,10 @@ fn module_entry(m: const wdec::Module&) -> ModuleEntry {
 // Single-module tools own a fresh engine for one invocation. Decode directly
 // into its pool so neither the bytes nor decoded instructions need copying.
 // On failure the caller discards the engine with its partially filled pool.
-fn engine_compile_single(eng: Engine&, raw: const u8[:], codegen: bool = false) -> i64, wtype::Error {
+fn engine_compile_single(eng: Engine&, raw: const u8[:], codegen: bool = false, fuel: bool = false) -> i64, wtype::Error {
     let ed = wdec::decode_module(raw, eng.config.features, eng.config.limits, eng.pool);
     if !wtype::err_is_ok(ed) { return -1, ed; }
-    let ev = if codegen { wval::validate_for_codegen(eng.pool,eng.config.features,eng.config.limits) }
+    let ev = if codegen { wval::validate_for_codegen(eng.pool,eng.config.features,eng.config.limits,fuel) }
         else { wval::validate_module(eng.pool, eng.config.features, eng.config.limits) };
     if !wtype::err_is_ok(ev) { return -1, ev; }
     let ec = intern_module_types(eng, eng.pool);

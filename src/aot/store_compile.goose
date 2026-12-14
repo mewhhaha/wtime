@@ -12,6 +12,7 @@ import aot.x64_asm;
 import aot.x64_codegen;
 import aot.pgo;
 import aot.store_calls;
+import aot.store_cont;
 import aot.store_tables;
 import aot.store_segments;
 import aot.store_encode;
@@ -64,7 +65,7 @@ fn store_supported(m: const wdec::Module&) -> bool {
             (op < 0x20 || op > 0x26) && (op < 0x28 || op > 0xc4) &&
             (op < 0xfa00 || op > 0xfa13) && (op < 0xfc00 || op > 0xfc11) &&
             (op < 0xfc13 || op > 0xfc16) && (op < 0xfd00 || op > 0xfdff) &&
-            (op < 0xd0 || op > 0xd6) && (op < 0xfb00 || op > 0xfb1e) &&
+            (op < 0xd0 || op > 0xd6) && (op < 0xe0 || op > 0xe6) && (op < 0xfb00 || op > 0xfb1e) &&
             (op < 0xfb20 || op > 0xfb26) && (op < 0xfe00 || op > 0xfe4e) { return false; }
     }
     return true;
@@ -127,7 +128,7 @@ fn store_init(a: X64Asm&, m: const wdec::Module&, labels: const i64[:], trap: i6
         x64_mov_rm(a,false,RAX,R15,224);
         x64_test_rr(a,false,RAX,RAX);
         x64_jcc(a,CC_NE,skip);
-        store_debit(a,start_debit,fuel_trap);
+        let _ = store_debit(a,start_debit,fuel_trap);
         // Start returns through the initializer's SysV status adapter,
         // so its incoming area must end below the Store entry frame.
         x64_sub_ri(a,true,RSP,a.tail_args+16);
@@ -154,6 +155,11 @@ fn store_emit(eng: const wrt::Engine&, profile: StoreProfile, elf: u8[>..]&, com
     plan.slots.append(eng.canonical_ids);
     if !store_supported(m) || !encode_store_metadata(m,plan,a.rodata,component) { return false; }
     a.exceptions = plan.exceptions;
+    if plan.continuations { a.cont_op = x64_new_label(a); }
+    if fuel && m.root_maps_complete {
+        plan.mapped = true;
+        a.refill = x64_new_label(a);
+    }
     let n = a.rodata.len;
     var segments: i64[>..] = [];
     if !store_segments(a,m,segments,plan) { return false; }
@@ -260,6 +266,8 @@ fn store_emit(eng: const wrt::Engine&, profile: StoreProfile, elf: u8[>..]&, com
     x64_mov_rr(a,true,RSP,RBX);
     store_restore(a);
     if a.collect >= 0 { store_collect_stub(a); }
+    if a.cont_op >= 0 { store_suspend_stub(a,a.cont_op,traps.unreachable,false); }
+    if a.refill >= 0 { store_suspend_stub(a,a.refill,fuel_trap,true); }
     x64_bind(a,end);
     for id in plan.signatures {
         let h = x64_new_label(a);
@@ -278,6 +286,7 @@ fn store_emit(eng: const wrt::Engine&, profile: StoreProfile, elf: u8[>..]&, com
     if plan.gc { flags = flags|1; }
     if plan.exceptions { flags = flags|2; }
     if plan.threads { flags = flags|4; }
+    if plan.continuations { flags = flags|16; }
     let getter = store_getter(a,plan.ctx_bytes,flags,first,end,init,n,defs,hosts,exports);
     return store_object(a,getter,elf);
 }
@@ -305,7 +314,7 @@ fn store_compile(raw: const u8[:], profile: StoreProfile, elf: u8[>..]&, error: 
     var pool = wdec::Module {};
     var eng = wrt::Engine { pool: pool, .. };
     let _ = wrt::engine_init(eng,wtype::config_all_phase3());
-    let _, err = wrt::engine_compile_single(eng,raw,true);
+    let _, err = wrt::engine_compile_single(eng,raw,true,profile.fuel);
     if !wtype::err_is_ok(err) { wtype::format_error(error,err); return false; }
     // ABI 5 has no exactness bit on function imports. Never weaken the
     // link requirement by serializing such a declaration as a plain import.
