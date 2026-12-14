@@ -1,0 +1,329 @@
+namespace wcapi;
+
+import std;
+import binary;
+import runtime.digest;
+import wasi.store_machine;
+import c_api.errors;
+import c_api.native;
+import c_api.modules;
+import c_api.handles;
+import c_api.instances;
+
+// StoreSnapshot V3. The native scalar Store has no managed references,
+// tables, elements or imported resources. Reject snapshots requiring
+// those relocations before copying any state into a destination.
+let SNAP_LIMIT: i64 = 268435456;
+let HEADER: u64 = 256;
+let EOF_TEXT = "StoreSnapshot unexpected EOF";
+let INVALID_LAYOUT = "StoreSnapshot invalid wire layout";
+let UNSUPPORTED = "unsupported StoreSnapshot resources";
+let LAYOUT_MISMATCH = "StoreSnapshot module/instance layout does not match destination Store";
+
+fn ordered_slots(s: u64, slots: u64[>..]&) {
+    var slot = load(s+INSTANCES);
+    while slot != 0 {
+        slots.push(slot);
+        slot = load(slot+PRIOR);
+    }
+    for i in slots.len/2 {
+        let j = slots.len-1-i;
+        let tmp = slots[j];
+        slots[j] = slots[i];
+        slots[i] = tmp;
+    }
+}
+
+fn append_native(out: u8[>..]&, ptr: u64, n: u64) {
+    let at = out.len;
+    out.resize(at+(n as i64),0);
+    if n > 0 { copy_in(ptr,out[at..]); }
+}
+
+// WTMODFP1 covers machine code and metadata from the checked ABI 5
+// descriptor. The producer's text sampling policy changes above 64 KiB.
+fn fingerprint(mod: u64, out: u8[>..]&) {
+    let desc = mod+DESCRIPTOR;
+    var material: u8[>..] = [];
+    material.append("WTMODFP1");
+    binary::write_u32le(material,5);
+    binary::write_u32le(material,6);
+    material.append("x86_64");
+    let start = load(desc+16);
+    let len = load(desc+24)-start;
+    binary::write_u64le(material,len);
+    if len <= 65536 { append_native(material,start,len); }
+    else {
+        append_native(material,start,16384);
+        append_native(material,start+(len-16384)/2,16384);
+        append_native(material,start+len-16384,16384);
+    }
+    let size = load(desc+56);
+    binary::write_u64le(material,size);
+    append_native(material,load(desc+48),size);
+    wrt::sha256(material,out);
+}
+
+fn snapshot_handle(data: const u8[:], err: u64) -> u64 {
+    let n = data.len as u64;
+    let handle = alloc(8+n);
+    if handle == 0 { return fail(err,"failed to allocate store snapshot"); }
+    save(handle,n);
+    copy_out(handle+8,data);
+    return handle;
+}
+
+fn all_zero(buf: const u8[:]) -> bool {
+    for b in buf { if b != 0 { return false; } }
+    return true;
+}
+
+export fn wtime_store_capture_snapshot(s: u64, err: u64) -> u64 {
+    if err != 0 { save(err,0); }
+    if s == 0 { return fail(err,"null wtime_store_t handle"); }
+    var slots: u64[>..] = [];
+    ordered_slots(s,slots);
+    var out: u8[>..] = [];
+    out.append("WTSN0001");
+    binary::write_u32le(out,3);
+    binary::write_u32le(out,5);
+    out.push(1); // x86_64
+    // Empty GC heap, old cards, GC offsets and function patches.
+    out.resize(out.len+24,0);
+    binary::write_u32le(out,slots.len as u32);
+    var memories: u32 = 0;
+    var next_type: u32 = 0;
+    for slot in slots {
+        if load(slot+BINDINGS) != 0 { return fail(err,UNSUPPORTED); }
+        let mod = load(slot+MODULE);
+        let ctx = load(mod+DESCRIPTOR+8);
+        let count = load(slot+CANON_COUNT) as u32;
+        if out.len > SNAP_LIMIT || ctx < HEADER || ctx+4*(count as u64)+64 > ((SNAP_LIMIT-out.len) as u64) {
+            return fail(err,"unsupported snapshot context size");
+        }
+        fingerprint(mod,out);
+        binary::write_u32le(out,count);
+        // Keep different modules' local IDs disjoint. Only scalar
+        // layouts are supported and there are no reference patches.
+        for i in count {
+            binary::write_u32le(out,next_type);
+            next_type += 1;
+        }
+        binary::write_u32le(out,ctx as u32);
+        binary::write_u32le(out,(ctx-HEADER) as u32);
+        append_native(out,load(slot+FRAME)+(wwasi::CTX as u64)+HEADER,ctx-HEADER);
+        // No GC globals, function patches or elements.
+        out.resize(out.len+20,0);
+        if load(slot+MEMORY) != 0 { memories += 1; }
+    }
+    binary::write_u32le(out,memories);
+    var page: u8[4096] = [0;4096];
+    for slot in slots {
+        let base = load(slot+MEMORY);
+        if base == 0 { continue; }
+        let size = load(load(slot+FRAME)+MEM_BYTES);
+        binary::write_u64le(out,size);
+        let at = out.len;
+        binary::write_u32le(out,0);
+        var count: u32 = 0;
+        var offset: u64 = 0;
+        while offset < size {
+            copy_in(base+offset,page);
+            if !all_zero(page) {
+                if out.len > SNAP_LIMIT-4104 { return fail(err,"snapshot exceeds embedding buffer limit"); }
+                binary::write_u64le(out,offset);
+                out.append(page);
+                count += 1;
+            }
+            offset += 4096;
+        }
+        wwasi::put32(out,at,count);
+    }
+    // Empty shared memories, tables, standalone globals, host types,
+    // weak references, ephemerons, extern arena, roots and continuations.
+    if out.len > SNAP_LIMIT-100 { return fail(err,"snapshot exceeds embedding buffer limit"); }
+    out.resize(out.len+68,0);
+    var digest: u8[>..] = [];
+    wrt::sha256(out,digest);
+    out.append(digest);
+    return snapshot_handle(out,err);
+}
+
+export fn wtime_snapshot_delete(handle: u64) { release(handle); }
+
+export fn wtime_snapshot_heap_bytes(handle: u64) -> u64 {
+    if handle == 0 { return 0; }
+    // The heap length follows the header and source base address.
+    return load(handle+8+25)&0xffffffff;
+}
+
+export fn wtime_snapshot_to_bytes(handle: u64, out: u64) -> u64 {
+    if out != 0 { save(out,0); save(out+8,0); }
+    if handle == 0 { return error("null wtime_snapshot_t handle"); }
+    if out == 0 { return error("null bytes_out pointer"); }
+    let n = load(handle);
+    let copy = alloc(n);
+    if copy == 0 { return error("failed to allocate snapshot bytes"); }
+    native_copy(copy,handle+8,n);
+    save(out,copy);
+    save(out+8,n);
+    return 0;
+}
+
+root struct SnapshotIndex {
+    instances: i64[>..] = [],
+    memories: i64[>..] = [],
+}
+
+fn index_snapshot(data: const u8[:], index: SnapshotIndex&) -> u64 {
+    if data.len == 0 { return error("empty store snapshot buffer"); }
+    if data.len < 49 { return error("StoreSnapshot bytes too short"); }
+    let end = data.len-32;
+    var digest: u8[>..] = [];
+    wrt::sha256(data[..end],digest);
+    if digest != data[end..] { return error("StoreSnapshot SHA-256 checksum mismatch"); }
+    if data[..8] != "WTSN0001" { return error("invalid StoreSnapshot magic"); }
+    let version = binary::u32le(data,8);
+    let abi = binary::u32le(data,12);
+    if version != 3 { return error(str("unsupported StoreSnapshot wire version ",version," (expected 3)")); }
+    if abi != 5 { return error(str("StoreSnapshot ABI version mismatch: got ",abi,", expected 5")); }
+    if data[16] != 1 { return error(str("StoreSnapshot target architecture mismatch: got ",data[16] as u32,", expected 1")); }
+    if end < 45 { return error(EOF_TEXT); }
+    if (data[17]&7) != 0 { return error(INVALID_LAYOUT); }
+    if !all_zero(data[25..41]) { return error(UNSUPPORTED); }
+    let count = binary::u32le(data,41);
+    var at: i64 = 45;
+    let excess = "StoreSnapshot count exceeds remaining payload";
+    if (count as i64)*32 > end-at { return error(excess); }
+    for i in count {
+        if end-at < 36 { return error(EOF_TEXT); }
+        index.instances.push(at);
+        at += 36+4*(binary::u32le(data,at+32) as i64);
+        if end-at < 8 { return error(EOF_TEXT); }
+        let ctx = binary::u32le(data,at) as i64;
+        let size = binary::u32le(data,at+4) as i64;
+        if ctx != size+(HEADER as i64) { return error(INVALID_LAYOUT); }
+        at += 8+size;
+        if end-at < 20 { return error(EOF_TEXT); }
+        if !all_zero(data[at..at+20]) { return error(UNSUPPORTED); }
+        at += 20;
+    }
+    if end-at < 4 { return error(EOF_TEXT); }
+    let memories = binary::u32le(data,at);
+    at += 4;
+    if (memories as i64)*12 > end-at { return error(excess); }
+    for i in memories {
+        if end-at < 12 { return error(EOF_TEXT); }
+        index.memories.push(at);
+        let len = binary::u64le(data,at);
+        let pages = binary::u32le(data,at+8);
+        at += 12;
+        if (pages as i64)*4104 > end-at { return error(excess); }
+        var previous: u64 = 0;
+        for j in pages {
+            let offset = binary::u64le(data,at);
+            if offset >= len || (offset&4095) != 0 || (j != 0 && offset <= previous) ||
+                (len-offset < 4096 && !all_zero(data[at+8+((len-offset) as i64)..at+4104])) {
+                return error("StoreSnapshot invalid relocation or page offset");
+            }
+            previous = offset;
+            at += 4104;
+        }
+    }
+    if end-at < 68 { return error(EOF_TEXT); }
+    if !all_zero(data[at..at+68]) { return error(UNSUPPORTED); }
+    if at+68 != end { return error("StoreSnapshot has unexpected trailing bytes"); }
+    return 0;
+}
+
+export fn wtime_snapshot_from_bytes(ptr: u64, n: u64, err: u64) -> u64 {
+    if err != 0 { save(err,0); }
+    var data: u8[>..] = [];
+    let e = read_slice(ptr,n,"bytes",data);
+    if e != 0 { return propagate(err,e); }
+    var index = SnapshotIndex {};
+    let invalid = index_snapshot(data,index);
+    if invalid != 0 { return propagate(err,invalid); }
+    return snapshot_handle(data,err);
+}
+
+export fn wtime_store_restore_snapshot(s: u64, handle: u64) -> u64 {
+    if s == 0 { return error("null wtime_store_t handle"); }
+    if handle == 0 { return error("null wtime_snapshot_t handle"); }
+    var data: u8[>..] = [];
+    append_native(data,handle+8,load(handle));
+    var index = SnapshotIndex {};
+    let e = index_snapshot(data,index);
+    if e != 0 { return e; }
+    var slots: u64[>..] = [];
+    var memories: u64[>..] = [];
+    ordered_slots(s,slots);
+    if slots.len != index.instances.len {
+        return error(str("StoreSnapshot instance count mismatch: expected ",index.instances.len,", got ",slots.len));
+    }
+    // Validate the entire destination layout before mutating any data.
+    for slot,i in slots {
+        if load(slot+BINDINGS) != 0 { return error(UNSUPPORTED); }
+        let start = index.instances[i];
+        let mod = load(slot+MODULE);
+        var digest: u8[>..] = [];
+        fingerprint(mod,digest);
+        let count = binary::u32le(data,start+32);
+        let tail = start+36+4*(count as i64);
+        if digest != data[start..start+32] || count != load(slot+CANON_COUNT) ||
+            binary::u32le(data,tail) != load(mod+DESCRIPTOR+8) { return error(LAYOUT_MISMATCH); }
+        if load(slot+MEMORY) != 0 { memories.push(slot); }
+    }
+    if memories.len != index.memories.len {
+        return error("StoreSnapshot resource count does not match destination Store");
+    }
+    for slot,i in memories {
+        let size = binary::u64le(data,index.memories[i]);
+        if (size&65535) != 0 {
+            return error("StoreSnapshot linear memory size is not aligned to destination page size");
+        }
+        if size > 4294967296 || (size>>16) > load(load(slot+FRAME)+MEM_MAX) {
+            return error("StoreSnapshot linear memory size exceeds destination StoreLimits");
+        }
+    }
+    // An existing private memory may grow but never shrinks. Keep
+    // resident pages writable only within the committed memory range.
+    for slot,i in memories {
+        let size = binary::u64le(data,index.memories[i]);
+        if size > load(load(slot+FRAME)+MEM_BYTES) && protect(load(slot+MEMORY),size,3) != 0 {
+            return error("StoreSnapshot linear memory size exceeds destination StoreLimits");
+        }
+    }
+    for slot,i in slots {
+        let start = index.instances[i];
+        let tail = start+44+4*(load(slot+CANON_COUNT) as i64);
+        let n = binary::u32le(data,tail-4) as i64;
+        if n > 0 { copy_out(load(slot+FRAME)+(wwasi::CTX as u64)+HEADER,data[tail..tail+n]); }
+    }
+    for slot,i in memories {
+        let at = index.memories[i];
+        let size = binary::u64le(data,at);
+        let frame = load(slot+FRAME);
+        if size > load(frame+MEM_BYTES) { save(frame+MEM_BYTES,size); }
+        let base = load(slot+MEMORY);
+        let pages = binary::u32le(data,at+8);
+        // A private anonymous mapping discarded with MADV_DONTNEED
+        // reads back as zero, including any pages above the saved size.
+        // Fall back to explicit clearing when the kernel declines.
+        let len = load(frame+MEM_BYTES);
+        if len != 0 && advise(base,len,4) != 0 {
+            var zero: u8[4096] = [0;4096];
+            var cursor: u64 = 0;
+            while cursor < len {
+                copy_out(base+cursor,zero);
+                cursor += 4096;
+            }
+        }
+        for j in pages {
+            let page = at+12+4104*j;
+            let offset = binary::u64le(data,page);
+            copy_out(base+offset,data[page+8..page+4104]);
+        }
+    }
+    return 0;
+}

@@ -1069,13 +1069,14 @@ def test_wtime_bindgen_and_c_api(build_dir: Path, tmp: Path, goosew: str) -> Non
          str(c_api_so), "-o", str(client)])
     actual = run([str(client)])
     assert actual.stdout == (fixture / "lifecycle.txt").read_text() and not actual.stderr, actual
-    module = tmp / "core.wasm"
-    run([conf, "encode", str(fixture / "core.wat"), "-o", str(module)])
-    core = tmp / "core"
-    run(["cc", "-std=c99", "-pthread", "-Wall", "-Wextra", "-Werror", "-Iinclude",
-         str(fixture / "core.c"), str(c_api_so), "-o", str(core)])
-    # The guest loops until the other thread advances the Engine epoch.
-    subprocess.run([core, module], check=True, timeout=30)
+    for name, guest in (("core", "core"), ("snapshot", "state"), ("callback", "callback")):
+        module = tmp / f"{guest}.wasm"
+        run([conf, "encode", str(fixture / f"{guest}.wat"), "-o", str(module)])
+        client = tmp / name
+        run(["cc", "-std=c99", "-pthread", "-Wall", "-Wextra", "-Werror", "-Iinclude",
+             str(fixture / f"{name}.c"), str(c_api_so), "-o", str(client)])
+        # The core guest loops until the other thread advances the Engine epoch.
+        subprocess.run([client, module], check=True, timeout=30)
     clib = ctypes.CDLL(str(c_api_so))
     clib.wtime_aot_abi_version.restype = ctypes.c_uint32
     clib.wtime_abi_version.restype = ctypes.c_int32

@@ -1268,18 +1268,25 @@ fn compile_x64_with_linker<Bind>(m: const wdec::Module&, cdylib: bool, guards: b
                 x64_push(a, R12); x64_push(a, R13); x64_push(a, R14); x64_push(a, R15);
                 if embedding {
                     x64_lea_rip(a,R15,3,0);
-                    // The shared Goose allocator and lazy initialization
-                    // must not be used by simultaneous C callers.
+                    // Serialize callers, permitting same-thread reentry
+                    // from a C callback (notably wtime_error_new).
                     let retry = x64_new_label(a);
                     let acquired = x64_new_label(a);
+                    x64_push(a,RCX);
+                    x64_mov_ri32(a,RAX,186); // Linux gettid
+                    x64_syscall(a);
+                    x64_pop(a,RCX);
+                    x64_mov_rr(a,false,R10,RAX);
                     x64_bind(a,retry);
-                    x64_mov_ri32(a,RAX,1);
-                    a.code.append([0x41,0x87,0x47,0x70]); // xchg eax,[r15+112]
-                    x64_test_rr(a,false,RAX,RAX);
+                    x64_xor_rr(a,false,RAX,RAX);
+                    a.code.append([0xf0,0x45,0x0f,0xb1,0x57,0x70]); // lock cmpxchg [r15+112],r10d
+                    x64_jcc(a,CC_E,acquired);
+                    x64_cmp_rr(a,false,RAX,R10);
                     x64_jcc(a,CC_E,acquired);
                     a.code.append([0xf3,0x90]); // pause
                     x64_jmp(a,retry);
                     x64_bind(a,acquired);
+                    a.code.append([0x41,0xff,0x47,0x74]); // inc dword [r15+116]
                 }
                 x64_call(a, init_lbl);
                 // Stack arguments start above the four saved registers
@@ -1301,8 +1308,12 @@ fn compile_x64_with_linker<Bind>(m: const wdec::Module&, cdylib: bool, guards: b
                 if ft.len2 >= 1 { x64_pop(a, RAX); }
                 else { x64_xor_rr(a, false, RAX, RAX); }
                 if embedding {
+                    let nested = x64_new_label(a);
+                    a.code.append([0x41,0xff,0x4f,0x74]); // dec dword [r15+116]
+                    x64_jcc(a,CC_NE,nested);
                     x64_xor_rr(a,false,R11,R11);
                     x64_mov_mr(a,false,R15,112,R11);
+                    x64_bind(a,nested);
                 }
                 x64_pop(a, R15); x64_pop(a, R14); x64_pop(a, R13); x64_pop(a, R12);
                 x64_ret(a);

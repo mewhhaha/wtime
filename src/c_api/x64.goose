@@ -56,12 +56,30 @@ fn c_binding(a: X64Asm&, m: const wdec::Module&, imp: wdec::ImportRec, fault: i6
     let st = m.subtypes[imp.type_idx];
     if name == "wt_c_map" { process_syscall(a,9,6,0); return lbl; }
     if name == "wt_c_protect" { process_syscall(a,10,3,0); return lbl; }
+    if name == "wt_c_advise" { process_syscall(a,28,3,0); return lbl; }
     if name == "wt_c_unmap" { process_syscall(a,11,2,0); return lbl; }
     if name == "wt_c_describe" { store_describe(a); return lbl; }
     if name == "wt_c_enter" { store_enter(a); return lbl; }
     if name == "wt_c_cpu" { store_cpu(a); return lbl; }
     if name == "wt_c_copy" { process_primitive(a,"store_copy",-1,true,fault); return lbl; }
-    if name == "wt_c_gate" {
+    if name == "wt_c_callback" || name == "wt_c_finalize" {
+        // SysV callback(user_data, params, nparams, results, nresults)
+        // or finalizer(user_data). A nested library call can grow the
+        // Goose heap, so synchronize its committed size on both sides.
+        let regs: u8[5] = [RDI,RSI,RDX,RCX,R8];
+        x64_mov_rm(a,true,RAX,RSP,(st.len1*8) as i32);
+        for i in st.len1-1 {
+            x64_mov_rm(a,true,regs[i],RSP,((st.len1-1-i)*8) as i32);
+        }
+        x64_mov_mr(a,true,R15,40,R13);
+        x64_push(a,RBP);
+        x64_mov_rr(a,true,RBP,RSP);
+        a.code.append([0x48,0x83,0xe4,0xf0]); // and rsp,-16
+        a.code.append([0xff,0xd0]); // call rax
+        x64_mov_rr(a,true,RSP,RBP);
+        x64_pop(a,RBP);
+        x64_mov_rm(a,true,R13,R15,40);
+    } else if name == "wt_c_gate" {
         x64_mov_rm(a,true,RDI,RSP,8);
         epoch_gate(a);
     } else if name == "wt_c_alloc" {

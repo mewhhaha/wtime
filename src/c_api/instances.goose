@@ -12,6 +12,7 @@ import c_api.errors;
 import c_api.handles;
 import c_api.layout;
 import c_api.modules;
+import c_api.linker;
 
 // The C handle is a pair (owning Store, instance slot). A slot is kept
 // until Store deletion even if the C wrapper is released earlier.
@@ -19,7 +20,9 @@ let PRIOR: u64 = 0;
 let MODULE: u64 = 8;
 let MEMORY: u64 = 16;
 let FRAME: u64 = 24;
-let SLOT_SIZE: u64 = 32;
+let CANON_COUNT: u64 = 32;
+let BINDINGS: u64 = 40;
+let SLOT_SIZE: u64 = 48;
 let RESERVATION: u64 = 4328521728;
 let MEM_BYTES: u64 = 360;
 let MEM_MAX: u64 = 368;
@@ -27,6 +30,7 @@ let MEM_MAX: u64 = 368;
 fn drop_slot(slot: u64) {
     let mem = load(slot+MEMORY);
     if mem != 0 { let _ = unmap(mem,RESERVATION); }
+    drop_bindings(load(slot+BINDINGS));
     release(load(slot+FRAME));
     wtime_module_delete(load(slot+MODULE));
     release(slot);
@@ -95,20 +99,26 @@ fn invoke(s: u64, slot: u64, entry: u64, func: u64, args: u64, results: u64, deb
         save(f+232,balance);
     }
     if arm_epoch(eng,s) { return error("execution interrupted"); }
+    var host_error: u64 = 0;
     var status = enter(f,0);
-    while status == -2 {
-        save(f+336,grow(f,load(slot+MEMORY)));
+    while status == -2 || status == -1 {
+        if status == -2 { save(f+336,grow(f,load(slot+MEMORY))); }
+        else {
+            host_error = call_host(f,load(slot+BINDINGS));
+            save(f+336,if host_error != 0 { 0x7fff0001 } else { 0 });
+        }
         status = enter(f,1);
     }
     if fuel {
         let left = load(f+232);
         save(s+BALANCE,if status == 0x7fff0004 || left > 0x7fffffffffffffff { 0 } else { excess+left });
     }
+    if host_error != 0 { return host_error; }
     if status != 0 { return error(wwasi::native_trap(status)); }
     return 0;
 }
 
-fn initialize_slot(s: u64, mod: u64, slot: u64) -> u64 {
+fn initialize_slot(s: u64, mod: u64, slot: u64, linker: u64) -> u64 {
     var m = wdec::Module {};
     var meta = waot::StoreMeta {};
     var code = waot::StoreCode {};
@@ -116,12 +126,20 @@ fn initialize_slot(s: u64, mod: u64, slot: u64) -> u64 {
     raw.resize(load(mod+RAW_SIZE) as i64,0);
     copy_in(load(mod+IMAGE)+load(mod+RAW_START),raw);
     if !descriptor(mod,raw,m,meta,code) { return error("invalid native Store descriptor"); }
-    if m.imports.len > 0 { return error("missing module imports"); }
+    if m.imports.len > 0 && linker == 0 { return error(str("import count mismatch: expected ",m.imports.len,", got 0")); }
     if m.tables.len != 0 || m.tags.len != 0 || m.memories.len > 1 || meta.ctx_bytes > 67108864 ||
         meta.gc || meta.exceptions || meta.threads || meta.continuations || meta.elem_bytes != 0 {
         return error("unsupported native Store features");
     }
+    save(slot+CANON_COUNT,meta.canon_count);
     var state = wrt::Store {};
+    if m.imports.len > 0 {
+        let bindings = alloc(8+8*(m.imports.len as u64));
+        if bindings == 0 { return error("failed to allocate callback table"); }
+        save(slot+BINDINGS,bindings);
+        let invalid = resolve_imports(linker,m,state,bindings);
+        if invalid != 0 { return invalid; }
+    }
     var memory: i64 = 0;
     if m.memories.len > 0 {
         let mt = m.memories[0];
@@ -151,10 +169,22 @@ fn initialize_slot(s: u64, mod: u64, slot: u64) -> u64 {
 }
 
 export fn wtime_instance_new(s: u64, mod: u64, err: u64) -> u64 {
+    return instantiate(s,mod,err,0);
+}
+
+export fn wtime_linker_instantiate(linker: u64, s: u64, mod: u64, err: u64) -> u64 {
+    if linker == 0 { return fail(err,"null wtime_linker_t handle"); }
+    return instantiate(s,mod,err,linker);
+}
+
+fn instantiate(s: u64, mod: u64, err: u64, linker: u64) -> u64 {
     if err != 0 { save(err,0); }
     if s == 0 { return fail(err,"null wtime_store_t handle"); }
     if mod == 0 { return fail(err,"null wtime_module_t handle"); }
     if load(s+STORE_ENGINE) != load(mod+MOD_ENGINE) { return fail(err,"module and store belong to different engines"); }
+    if linker != 0 && load(linker+LINK_ENGINE) != load(s+STORE_ENGINE) {
+        return fail(err,"linker and store belong to different engines");
+    }
     let slot = alloc(SLOT_SIZE);
     let handle = alloc(16);
     if slot == 0 || handle == 0 {
@@ -164,7 +194,7 @@ export fn wtime_instance_new(s: u64, mod: u64, err: u64) -> u64 {
     }
     retain_module(mod);
     save(slot+MODULE,mod);
-    let e = initialize_slot(s,mod,slot);
+    let e = initialize_slot(s,mod,slot,linker);
     if e != 0 {
         drop_slot(slot);
         release(handle);

@@ -36,20 +36,22 @@ fn store_hex(out: u8[>..]&, value: u64) {
     wtype::append_hex_padded(out,value,width);
 }
 
-fn native_params(m: const wdec::Module&, at: i64, n: i64, sig: wtype::Span) -> bool {
+fn native_params(m: const wdec::Module&, at: i64, n: i64, sig: wtype::Span, floats: bool = false) -> bool {
     if n != sig.end-sig.start { return false; }
     for i in n {
         let kind = m.val_types[at+i].kind;
         let code = m.bytes[sig.start+i];
         if kind == wtype::ValKind.I32 && code == 0 { continue; }
         if kind == wtype::ValKind.I64 && code == 1 { continue; }
+        if floats && kind == wtype::ValKind.F32 && code == 2 { continue; }
+        if floats && kind == wtype::ValKind.F64 && code == 3 { continue; }
         return false;
     }
     return true;
 }
 
 fn native_host_slot(m: const wdec::Module&, meta: const waot::StoreMeta&, ty: wtype::SubTypeRec,
-    s: const wrt::Store&, host: wrt::FuncInst) -> i64 {
+    s: const wrt::Store&, host: wrt::FuncInst, floats: bool) -> i64 {
     if !host.is_host || (host.host_kind != wrt::HOST_WASI && host.host_kind != wrt::HOST_COMPONENT &&
         host.host_kind != wrt::HOST_NATIVE) ||
         ty.len1 != host.host_params_len || ty.len2 != host.host_results_len { return -1; }
@@ -60,7 +62,7 @@ fn native_host_slot(m: const wdec::Module&, meta: const waot::StoreMeta&, ty: wt
         if m.val_types[ty.start2+i].kind != s.host_val_types[host.host_results_start+i].kind { return -1; }
     }
     for sig, i in meta.host_sigs {
-        if native_params(m,ty.start1,ty.len1,sig.params) && native_params(m,ty.start2,ty.len2,sig.results) { return i; }
+        if native_params(m,ty.start1,ty.len1,sig.params,floats) && native_params(m,ty.start2,ty.len2,sig.results,floats) { return i; }
     }
     return -1;
 }
@@ -153,7 +155,7 @@ fn native_layout(m: const wdec::Module&, meta: const waot::StoreMeta&, code: con
                 format(error,"unknown import \x60",group,"::",name,"\x60");
                 return false;
             }
-            let slot = native_host_slot(m,meta,m.subtypes[ty],s,s.funcs[ext.addr]);
+            let slot = native_host_slot(m,meta,m.subtypes[ty],s,s.funcs[ext.addr],external_frame != 0);
             if slot < 0 {
                 format(error,"incompatible function import #",i," (\x60",group,"::",name,"\x60)");
                 return false;

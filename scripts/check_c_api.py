@@ -55,16 +55,32 @@ def compare_core(tmp, source, libraries):
     fixture = tmp / "fixture.rs"
     fixture.write_text(
         'const CORE_WASM_HEADER: &[u8] = b"\\0asm\\x01\\0\\0\\0";\n'
-        + src[src.index("fn push_u32"):src.index("/// Core Wasm module importing")]
-        + 'fn main() { std::fs::write("math.wasm", build_core_math_wasm()).unwrap(); }\n'
+        + src[src.index("fn push_u32"):src.index("/// Minimal WASI Preview 2", src.index("fn build_core_host_import_wasm"))]
+        + 'fn main() { std::fs::write("math.wasm", build_core_math_wasm()).unwrap(); '
+        + 'std::fs::write("host.wasm", build_core_host_import_wasm()).unwrap(); }\n'
     )
     subprocess.run(["rustc", "--edition", "2024", fixture], cwd=tmp, check=True)
     subprocess.run([tmp / "fixture"], cwd=tmp, check=True)
     client = src.split('const C_SMOKE_PROGRAM: &str = r#"', 1)[1].split('"#;', 1)[0]
-    client = (client[:client.index("    /* 1b.")] +
-              client[client.index("    /* 1c."):client.index("    /* 2.")] +
-              "    return 0;\n}\n")
-    print("Selected C99 sections 0, 1 and 1c. Filtered snapshots and sections 2 onward.")
+    client = (client[:client.index("    /* 2.")] +
+              client[client.index("    /* 6."):client.index("    /* 7.")] +
+              client[client.index("    wtime_engine_delete(pool_engine);"):])
+    print("Selected C99 sections 0 through 1c and 6. Filtered WASI, components and HTTP.")
+    snapshot = "    wtime_snapshot_delete(snap);"
+    if client.count(snapshot) != 1:
+        raise RuntimeError("Unexpected snapshot fixture format")
+    client = client.replace(snapshot, snapshot + """
+    FILE *snap_file = fopen(argv[3], "wb");
+    assert(snap_file && fwrite(snap_bytes.data, 1, snap_bytes.len, snap_file) == snap_bytes.len);
+    assert(!fclose(snap_file));
+    if (strcmp(argv[4], "-") != 0) {
+        size_t n = 0;
+        uint8_t *foreign = read_file_all(argv[4], &n);
+        assert(n == snap_bytes.len && !memcmp(foreign, snap_bytes.data, n));
+        memcpy(snap_bytes.data, foreign, n);
+        free(foreign);
+    }
+""")
     load = "wtime_module_new(engine, core_bytes, core_len, &err)"
     emit = "assert(err == NULL && mod_cwasm.data != NULL && mod_cwasm.len > 0);"
     balance = "assert(err == NULL && fuel_after < fuel_before);"
@@ -83,9 +99,9 @@ def compare_core(tmp, source, libraries):
                             'puts(wtime_error_message(err)); wtime_error_delete(err);')
     (tmp / "core.c").write_text(client)
 
-    def exercise(label, path, output):
+    def exercise(label, path, output, other="-"):
         # Only pass native images just produced in this temporary directory.
-        result = subprocess.run([tmp / label, path, output, "-", "-", "-", "-"], cwd=tmp,
+        result = subprocess.run([tmp / label, path, output, label + ".snap", other, "host.wasm", "-"], cwd=tmp,
                                 check=True, text=True, capture_output=True, timeout=30)
         return result.stdout, result.stderr
 
@@ -94,6 +110,7 @@ def compare_core(tmp, source, libraries):
         subprocess.run(["cc", "-std=c99", "-Iinclude", "core.c", library, "-lm", "-o", label],
                        cwd=tmp, check=True)
         result = exercise(label, "math.wasm", label + ".cwasm")
+        (tmp / (label + ".snap")).rename(tmp / (label + ".original"))
         print(f"{label} raw module passed, {result[0].splitlines()[0]}")
         if reference is None:
             reference = result
@@ -101,10 +118,10 @@ def compare_core(tmp, source, libraries):
             raise RuntimeError(f"{label} raw module differs from Rust: {result} vs {reference}")
     for producer in libraries:
         for reader in libraries:
-            result = exercise(reader, producer + ".cwasm", "roundtrip.cwasm")
+            result = exercise(reader, producer + ".cwasm", "roundtrip.cwasm", producer + ".original")
             if result != reference:
                 raise RuntimeError(f"{producer} to {reader} differs from Rust: {result} vs {reference}")
-            print(f"{producer} to {reader} core module passed, {result[0].splitlines()[0]}")
+            print(f"{producer} to {reader} core module and identical snapshot passed, {result[0].splitlines()[0]}")
 
 
 def compare(tmp, checkout, candidate, core):
