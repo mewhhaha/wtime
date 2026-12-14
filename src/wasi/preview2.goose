@@ -1,6 +1,7 @@
 namespace wwasi;
 
 import std;
+import wasi.pool;
 import os;
 import dictionary;
 import wasi.clock;
@@ -300,9 +301,17 @@ fn uses_bridge(id: u32) -> bool {
     return id >= FS_FLAGS && id <= FS_SAME && id != FS_LIST && id != FS_NEXT;
 }
 
+fn take_bridge(ctx: Preview2&) -> bool {
+    if ctx.pool.limit == 0 || ctx.bridge_owned { return true; }
+    if take_slots(ctx.pool,SlotRequest { memories: 1,.. }) != 0 { return false; }
+    ctx.held.memories += 1;
+    ctx.bridge_owned = true;
+    return true;
+}
+
 fn bridge_limit(ctx: const Preview2&) -> wcomp::ComponentError {
     return wcomp::component_error(wcomp::ComponentErrorKind.Runtime,
-        str("maximum concurrent memories limit of ",ctx.pool_limit," reached"));
+        str("maximum concurrent memories limit of ",ctx.pool.limit," reached"));
 }
 
 fn p2_output(ctx: Preview2&, inst: wcomp::ComponentInstance&, id: u32, args: const wcomp::ComponentVal[:],
@@ -319,7 +328,7 @@ fn p2_output(ctx: Preview2&, inst: wcomp::ComponentInstance&, id: u32, args: con
     if entry {
         if id == P2_OUT_SUBSCRIBE && (entry.file.fd >= 0 || entry.http != 0) { return p2_handle(inst, result, ctx.pollable, ctx.own_poll, 0); }
         if id == P2_OUT_SUBSCRIBE { return p2_stdio_pollable(ctx, inst, result, entry.stream as u64); }
-        if ctx.bridge_full && entry.http == 0 { return bridge_limit(ctx); }
+        if entry.http == 0 && !take_bridge(ctx) { return bridge_limit(ctx); }
         if entry.http != 0 {
             let msg = ctx.messages.get(entry.http);
             if msg {
@@ -435,7 +444,7 @@ fn p2_read(ctx: Preview2&, s: wrt::Store&, inst: wcomp::ComponentInstance&, id: 
         if ctx.file_inputs.contains(key) || !s.wasi_inherit_stdin { return p2_handle(inst, result, ctx.pollable, ctx.own_poll, 0); }
         return p2_stdio_pollable(ctx, inst, result, 0);
     }
-    if ctx.bridge_full && !target && !ctx.http_inputs.contains(key) { return bridge_limit(ctx); }
+    if !target && !ctx.http_inputs.contains(key) && !take_bridge(ctx) { return bridge_limit(ctx); }
     let skip = id == P2_SKIP || id == P2_BLOCK_SKIP;
     let blocking = id == P2_BLOCK_READ || id == P2_BLOCK_SKIP;
     let ty = if skip { ctx.check_result } else { ctx.read_result };
@@ -602,7 +611,7 @@ fn p2_poll(ctx: Preview2&, s: wrt::Store&, inst: wcomp::ComponentInstance&, id: 
     }
     // Rust resolves every borrowed handle before it creates the bridge.
     // Preserve the canonical ABI error for an empty list above.
-    if ctx.bridge_full { return bridge_limit(ctx); }
+    if !take_bridge(ctx) { return bridge_limit(ctx); }
     let base = sockets.len;
     var now = wasi_peek_time(s, 1);
     var ready: i64 = 0;
@@ -714,7 +723,7 @@ fn preview2_dispatch(ctx: Preview2&, s: wrt::Store&, inst: wcomp::ComponentInsta
         return wcomp::ComponentError {};
     }
     let id = event.id;
-    if ctx.bridge_full && uses_bridge(id) { return bridge_limit(ctx); }
+    if uses_bridge(id) && !take_bridge(ctx) { return bridge_limit(ctx); }
     if id == P2_ERROR_DEBUG { return error_debug(ctx,inst,args[0],result); }
     if id == P2_SPLICE || id == P2_BLOCK_SPLICE { return p2_splice(ctx,s,inst,id == P2_BLOCK_SPLICE,args,result); }
     if id >= HTTP_ERR && id <= HTTP_HANDLE { return http_call(ctx, inst, id, args, result); }

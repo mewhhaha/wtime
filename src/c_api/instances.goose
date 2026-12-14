@@ -1,6 +1,7 @@
 namespace wcapi;
 
 import std;
+import wasi.pool;
 import types.types;
 import types.features;
 import types.error;
@@ -33,44 +34,29 @@ let BINDINGS: u64 = 40;
 let EXTRA_MEMORIES: u64 = 48;
 let MEM_SHIFT: u64 = 56;
 let FIBERS: u64 = 64;
-let SLOT_SIZE: u64 = 72;
+let HAS_RESOURCES: u64 = 72;
+let SLOT_SIZE: u64 = 80;
 let MEM_BYTES: u64 = 360;
 let MEM_MAX: u64 = 368;
 
-// Only the serialized C entrypoints update these counters. Acquiring
-// the Store slot is lazy, and survives a subsequent failed link.
+// The lazy Store reservation survives a subsequent failed link.
 fn acquire_instance(s: u64) -> u64 {
-    let eng = load(s+STORE_ENGINE);
-    if load(eng+POOL) == 0 { return 0; }
-    let limit = load(eng+POOL_LIMIT);
+    let pool = engine_pool(load(s+STORE_ENGINE));
+    if pool.limit == 0 { return 0; }
     if load(s+HAS_POOL_SLOT) == 0 {
-        let n = load(eng+ACTIVE_STORES);
-        if n >= limit { return error(str("maximum concurrent stores limit of ",limit," reached")); }
-        save(eng+ACTIVE_STORES,n+1);
+        let e = reserve_slots(pool,wwasi::SlotRequest { stores: 1,.. });
+        if e != 0 { return e; }
         save(s+HAS_POOL_SLOT,1);
     }
-    let n = load(eng+ACTIVE_INSTANCES);
-    if n >= limit { return error(str("maximum concurrent core instances limit of ",limit," reached")); }
-    save(eng+ACTIVE_INSTANCES,n+1);
-    return 0;
+    return reserve_slots(pool,wwasi::SlotRequest { instances: 1,.. });
 }
 
 fn release_instance(eng: u64) {
-    if load(eng+POOL) != 0 { save(eng+ACTIVE_INSTANCES,load(eng+ACTIVE_INSTANCES)-1); }
+    let _ = wwasi::return_slots(engine_pool(eng),wwasi::SlotRequest { instances: 1,.. });
 }
 
-// Imports are already owned by their providers. Check capacity after
-// resolving imports and charge only when the instance is published.
-fn check_resources(eng: u64, mod: u64) -> u64 {
-    if load(eng+POOL) == 0 { return 0; }
-    let limit = load(eng+POOL_LIMIT);
-    if load(mod+MOD_MEMORIES) > limit-load(eng+ACTIVE_MEMORIES) {
-        return error(str("maximum concurrent memories limit of ",limit," reached"));
-    }
-    if load(mod+MOD_TABLES) > limit-load(eng+ACTIVE_TABLES) {
-        return error(str("maximum concurrent tables limit of ",limit," reached"));
-    }
-    return 0;
+fn module_resources(mod: u64) -> wwasi::SlotRequest {
+    return wwasi::SlotRequest { memories: load(mod+MOD_MEMORIES) as i64, tables: load(mod+MOD_TABLES) as i64,.. };
 }
 
 fn acquire_memory(eng: u64) -> i64 {
@@ -125,6 +111,9 @@ fn drop_slot(slot: u64, eng: u64) {
         }
         release(frame);
     }
+    if load(slot+HAS_RESOURCES) != 0 {
+        let _ = wwasi::return_slots(engine_pool(eng),module_resources(load(slot+MODULE)));
+    }
     wtime_module_delete(load(slot+MODULE));
     release(slot);
 }
@@ -139,16 +128,13 @@ export fn wtime_store_delete(s: u64) {
         if mem != 0 && load(eng+POOL) != 0 && recycle_memory(eng,mem,load(load(slot+FRAME)+MEM_BYTES)) {
             save(slot+MEMORY,0);
         }
-        if load(eng+POOL) != 0 {
-            let mod = load(slot+MODULE);
-            save(eng+ACTIVE_MEMORIES,load(eng+ACTIVE_MEMORIES)-load(mod+MOD_MEMORIES));
-            save(eng+ACTIVE_TABLES,load(eng+ACTIVE_TABLES)-load(mod+MOD_TABLES));
-        }
         release_instance(eng);
         drop_slot(slot,eng);
         slot = prev;
     }
-    if load(s+HAS_POOL_SLOT) != 0 { save(eng+ACTIVE_STORES,load(eng+ACTIVE_STORES)-1); }
+    if load(s+HAS_POOL_SLOT) != 0 {
+        let _ = wwasi::return_slots(engine_pool(eng),wwasi::SlotRequest { stores: 1,.. });
+    }
     wtime_engine_delete(eng);
     release(s);
 }
@@ -430,8 +416,14 @@ fn initialize_slot(s: u64, mod: u64, slot: u64, linker: u64, published: bool&,
         let invalid = resolve_imports(linker,m,state,bindings);
         if invalid != 0 { return invalid; }
     }
-    let resources = check_resources(load(s+STORE_ENGINE),mod);
-    if resources != 0 { return resources; }
+    // Imports are already owned by their providers. Reserve definitions
+    // after resolving imports and release them on any pre-publication error.
+    let eng = load(s+STORE_ENGINE);
+    if load(eng+POOL) != 0 {
+        let e = reserve_slots(engine_pool(eng),module_resources(mod));
+        if e != 0 { return e; }
+        save(slot+HAS_RESOURCES,1);
+    }
     var memory: i64 = 0;
     if m.memories.len > 0 {
         let mt = m.memories[0];
@@ -463,14 +455,9 @@ fn initialize_slot(s: u64, mod: u64, slot: u64, linker: u64, published: bool&,
         let failed = extra_memories(slot,frame,m,meta);
         if failed != 0 { return failed; }
     }
-    let eng = load(s+STORE_ENGINE);
     save(frame+(wwasi::CTX as u64)+216,eng+INTERRUPT);
     // The guest can publish effects in its start function. A trap from
     // this point retains the slot, its bindings and its allocation.
-    if load(eng+POOL) != 0 {
-        save(eng+ACTIVE_MEMORIES,load(eng+ACTIVE_MEMORIES)+load(mod+MOD_MEMORIES));
-        save(eng+ACTIVE_TABLES,load(eng+ACTIVE_TABLES)+load(mod+MOD_TABLES));
-    }
     save(slot+PRIOR,load(s+INSTANCES));
     save(s+INSTANCES,slot);
     published = true;

@@ -1,6 +1,7 @@
 namespace wwasi;
 
 import std;
+import wasi.pool;
 import binary;
 import os;
 import types.features;
@@ -712,13 +713,17 @@ fn run_http_server<Make,H>(listener: i64, eng: wrt::Engine&, plan: wcomp::Compon
     var worker = HttpWorker { collect: observe || options.access_log, .. };
     var store = wrt::Store {};
     if options.pooling_max_instances > 0 {
-        // Every request runs the same component. Reserve its complete
-        // footprint at once so concurrent listeners cannot split a slot.
-        var demand = if plan.core_instances > 0 { plan.core_instances } else { 1 };
-        if plan.memories > demand { demand = plan.memories; worker.pool_kind = 1; }
-        if plan.tables > demand { demand = plan.tables; worker.pool_kind = 2; }
-        worker.pool_fd = native_pool(-1,(options.pooling_max_instances as i64)/demand);
-        if worker.pool_fd < 0 { return 1; }
+        if options.shared_pool.limit > 0 {
+            worker.shared_pool = options.shared_pool;
+            worker.demand = SlotRequest { stores: 1, instances: plan.core_instances, memories: plan.memories, tables: plan.tables };
+        } else {
+            // A standalone listener has one fixed component footprint.
+            var demand = if plan.core_instances > 0 { plan.core_instances } else { 1 };
+            if plan.memories > demand { demand = plan.memories; worker.pool_kind = 1; }
+            if plan.tables > demand { demand = plan.tables; worker.pool_kind = 2; }
+            worker.pool_fd = native_pool(-1,(options.pooling_max_instances as i64)/demand);
+            if worker.pool_fd < 0 { return 1; }
+        }
         // Keep a pristine backing allocation in the listener. Fork gives
         // each slot private copy-on-write pages, including after a trap.
         store.fast_mem0.resize(65536,0);

@@ -1,6 +1,8 @@
 namespace wcapi;
 
 import std;
+import wasi.native;
+import wasi.pool;
 import c_api.native;
 import c_api.errors;
 import c_api.layout;
@@ -90,6 +92,26 @@ export fn wtime_config_artifact_cache_dir(c: u64, ptr: u64) -> u64 {
     return 0;
 }
 
+fn engine_pool(eng: u64) -> wwasi::SlotPool {
+    var pool = wwasi::SlotPool {};
+    if eng != 0 && load(eng+POOL) != 0 {
+        pool.limit = load(eng+POOL_LIMIT) as i64;
+        for i in pool.fds.len { pool.fds[i] = load(eng+POOL_FDS+(i as u64)*8) as i64; }
+    }
+    return pool;
+}
+
+fn close_pool(eng: u64, count: i64) {
+    for i in count { let _ = wwasi::native_ctl(load(eng+POOL_FDS+(i as u64)*8) as i64,0,0); }
+}
+
+fn reserve_slots(pool: wwasi::SlotPool, needs: wwasi::SlotRequest) -> u64 {
+    let rc = wwasi::take_slots(pool,needs);
+    if rc < 0 { return error("failed to reserve pooling resources"); }
+    if rc > 0 { return error(str("maximum concurrent ",wwasi::slot_name(rc)," limit of ",pool.limit," reached")); }
+    return 0;
+}
+
 export fn wtime_engine_new(c: u64, err: u64) -> u64 {
     if err != 0 { save(err,0); }
     let eng = alloc(ENGINE_SIZE);
@@ -114,6 +136,18 @@ export fn wtime_engine_new(c: u64, err: u64) -> u64 {
         let size = load(eng+ASYNC_STACK);
         save(eng+CONT_STACK,if size < 2097152 { size } else { 2097152 });
     }
+    if load(eng+POOL) != 0 {
+        for i in 4 {
+            let fd = wwasi::native_pool(-1,load(eng+POOL_LIMIT) as i64);
+            if fd < 0 {
+                close_pool(eng,i);
+                release(load(eng+CACHE));
+                release(eng);
+                return fail(err,"failed to create Engine pool");
+            }
+            save(eng+POOL_FDS+(i as u64)*8,fd as u64);
+        }
+    }
     save(eng+REFS,1);
     return eng;
 }
@@ -133,6 +167,7 @@ export fn wtime_engine_delete(eng: u64) {
     if eng == 0 { return; }
     let n = load(eng+REFS)-1;
     if n == 0 {
+        if load(eng+POOL) != 0 { close_pool(eng,4); }
         var node = load(eng+WARM_MEMORY);
         while node != 0 {
             let next = load(node);

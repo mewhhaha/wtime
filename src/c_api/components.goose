@@ -151,12 +151,7 @@ fn component_command(eng: u64, handle: u64, cfg: u64, out: u64, preview: i64) ->
     var limits = wrt::ExecutionLimits {};
     let e = command_budget(eng,cfg,limits);
     if e != 0 { wwasi::close_files(ctx); return e; }
-    if load(eng+POOL) != 0 {
-        ctx.pool_limit = load(eng+POOL_LIMIT) as i64;
-        ctx.pool_used = load(eng+ACTIVE_INSTANCES) as i64;
-        ctx.pool_memories = load(eng+ACTIVE_MEMORIES) as i64;
-        ctx.pool_tables = load(eng+ACTIVE_TABLES) as i64;
-    }
+    ctx.pool = engine_pool(eng);
     let status, linked, result = wwasi::run_component_command(runtime,s,bundle,ctx,limits,true,false,preview);
     wwasi::close_files(ctx);
     if result.kind != wcomp::ComponentErrorKind.None {

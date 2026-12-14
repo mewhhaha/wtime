@@ -1,6 +1,7 @@
 namespace wwasi;
 
 import std;
+import wasi.pool;
 import dictionary;
 import component.linker;
 import component.resource;
@@ -283,11 +284,9 @@ struct CliStreams {
 }
 
 root struct Preview2 {
-    pool_limit: i64 = 0,
-    pool_used: i64 = 0,
-    pool_memories: i64 = 0,
-    pool_tables: i64 = 0,
-    bridge_full: bool = false,
+    pool: SlotPool = SlotPool {},
+    held: SlotRequest = SlotRequest {},
+    bridge_owned: bool = false,
     stdout_mode: u64 = 2,
     stderr_mode: u64 = 2,
     stdout: u8[>..] = [],

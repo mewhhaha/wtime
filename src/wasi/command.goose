@@ -2,6 +2,7 @@ namespace wwasi;
 
 import os;
 import std;
+import wasi.pool;
 import wasi.store_component;
 import component.native;
 import runtime.exec;
@@ -93,23 +94,25 @@ fn run_planned_command(eng: wrt::Engine&, s: wrt::Store&, ctx: Preview2&, limits
         host_call(ctx,s,inst,event,params,out)
     };
     if plan.native_images.len != 0 { wcomp::release_native(inst); }
+    let _ = return_slots(ctx.pool,ctx.held);
+    ctx.held = SlotRequest {};
+    ctx.bridge_owned = false;
     return status,linked,result;
 }
 
 fn execute_component_command<H>(eng: wrt::Engine&, s: wrt::Store&, ctx: Preview2&, l: wcomp::ComponentLinker&,
     inst: wcomp::ComponentInstance&, plan: wcomp::ComponentPre&) -> i32, bool, wcomp::ComponentError {
     var linked = wcomp::prelink_component(eng,l,plan);
-    if linked.kind == wcomp::ComponentErrorKind.None && ctx.pool_limit > 0 {
-        var name: const u8[:] = "";
-        if plan.core_instances > ctx.pool_limit-ctx.pool_used { name = "core instances"; }
-        else if plan.memories > ctx.pool_limit-ctx.pool_memories { name = "memories"; }
-        else if plan.tables > ctx.pool_limit-ctx.pool_tables { name = "tables"; }
-        if name.len != 0 {
+    if linked.kind == wcomp::ComponentErrorKind.None && ctx.pool.limit > 0 {
+        let needs = SlotRequest { stores: 1, instances: plan.core_instances, memories: plan.memories, tables: plan.tables };
+        let rc = take_slots(ctx.pool,needs);
+        if rc != 0 {
             close_sockets(ctx);
+            if rc < 0 { return 1,false,wcomp::component_error(wcomp::ComponentErrorKind.Runtime,"failed to reserve pooling resources"); }
             return 1,false,wcomp::component_error(wcomp::ComponentErrorKind.Runtime,
-                str("maximum concurrent ",name," limit of ",ctx.pool_limit," reached"));
+                str("maximum concurrent ",slot_name(rc)," limit of ",ctx.pool.limit," reached"));
         }
-        ctx.bridge_full = plan.memories == ctx.pool_limit-ctx.pool_memories;
+        ctx.held = needs;
     }
     if linked.kind == wcomp::ComponentErrorKind.None {
         linked = wcomp::instantiate_prepared(eng,s,plan,inst,H);

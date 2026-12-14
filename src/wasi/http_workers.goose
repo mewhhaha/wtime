@@ -1,6 +1,7 @@
 namespace wwasi;
 
 import std;
+import wasi.pool;
 import binary;
 import os;
 import runtime.store;
@@ -14,6 +15,7 @@ struct HttpServerConfig {
     enable_http2: bool = true,
     workers: u64 = 1,
     pooling_max_instances: u32 = 0,
+    shared_pool: SlotPool = SlotPool {},
     limits: wrt::ExecutionLimits = wrt::ExecutionLimits {},
     // A readable descriptor asks the listener to stop. The embedding owns it.
     shutdown_fd: i64 = -1,
@@ -78,6 +80,8 @@ struct HttpWorker {
     channel: i64 = -1,
     pool_fd: i64 = -1,
     pool_kind: i64 = 0,
+    shared_pool: SlotPool = SlotPool {},
+    demand: SlotRequest = SlotRequest {},
     collect: bool = false,
     capped: bool = false,
     served: i64 = 0,
@@ -98,10 +102,18 @@ let DRAIN: u8 = 5;
 let METRICS: u8 = 6;
 
 fn release_http_slot(w: HttpWorker&) {
+    if !return_slots(w.shared_pool,w.demand) { w.failed = true; }
     if w.pool_fd >= 0 && native_pool(w.pool_fd,1) != 0 { w.failed = true; }
 }
 
 fn acquire_http_slot(w: HttpWorker&, limit: u32, cause: u8[>..]&) -> bool {
+    if w.shared_pool.limit > 0 {
+        let rc = take_slots(w.shared_pool,w.demand);
+        if rc == 0 { return true; }
+        if rc < 0 { w.failed = true; return false; }
+        format(cause,"component error: maximum concurrent ",slot_name(rc)," limit of ",w.shared_pool.limit," reached");
+        return false;
+    }
     if w.pool_fd < 0 { return true; }
     let rc = native_pool(w.pool_fd,0);
     if rc == 0 { return true; }

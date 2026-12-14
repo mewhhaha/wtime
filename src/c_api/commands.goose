@@ -1,6 +1,7 @@
 namespace wcapi;
 
 import std;
+import wasi.pool;
 import types.types;
 import types.features;
 import types.error;
@@ -32,14 +33,6 @@ fn command_budget(eng: u64, cfg: u64, limits: wrt::ExecutionLimits&) -> u64 {
     let expired = arm_epoch(eng,store);
     wtime_store_delete(store);
     if expired { return error("execution interrupted"); }
-    // Commands use a temporary Store and cannot reenter the C linker.
-    // The library serializes these calls, so outstanding reservations
-    // remain stable throughout the command.
-    if load(eng+POOL) != 0 {
-        let n = load(eng+POOL_LIMIT);
-        if load(eng+ACTIVE_STORES) >= n { return error(str("maximum concurrent stores limit of ",n," reached")); }
-        if load(eng+ACTIVE_INSTANCES) >= n { return error(str("maximum concurrent core instances limit of ",n," reached")); }
-    }
     return 0;
 }
 
@@ -97,10 +90,15 @@ export fn wtime_run_wasi_p1(eng: u64, mod: u64, cfg: u64, out: u64) -> u64 {
     var limits = wrt::ExecutionLimits {};
     let e = command_budget(eng,cfg,limits);
     if e != 0 { wwasi::p1_close_all(files); return e; }
-    let resources = check_resources(eng,mod);
+    let slots = engine_pool(eng);
+    var needs = module_resources(mod);
+    needs.stores = 1;
+    needs.instances = 1;
+    let resources = reserve_slots(slots,needs);
     if resources != 0 { wwasi::p1_close_all(files); return resources; }
     var msg: u8[>..] = [];
     let status = wwasi::native_instance(m,meta,code,files,s,limits,msg,eng+INTERRUPT);
+    let _ = wwasi::return_slots(slots,needs);
     wwasi::p1_close_all(files);
     if msg.len != 0 {
         // The CLI adds phase prefixes and guest backtraces.
