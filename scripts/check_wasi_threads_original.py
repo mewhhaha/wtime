@@ -12,6 +12,8 @@ import tempfile
 
 from check_run_limits import execute
 from check_wasi_threads import SPAWN
+import build
+from test import build_linux_test
 
 OK = (0, b"", b"")
 # The original fixtures use offsets through 399. Keep the completion word
@@ -102,6 +104,21 @@ def cases(source, tmp):
            ["--ro-dir", f"{tmp}::/work"], OK)
 
 
+def embedding(args, tmp, source):
+    # Keep both guest modules unmodified. The host calls spawn_pair or
+    # spawn_one directly and supplies env.child_join and a Store initializer.
+    host = build_linux_test(tmp, "wasi_joins", build.find_goosew(args.goosew),
+                            build.find_prev_wtime_aot(args.wtime_aot), memory_views=True)
+    for prefix, flags in [("serialized_join", []), ("synchronous_startup", ["--retry"])]:
+        match = re.search(r"^fn wasi_threads_" + prefix + r'.*?r#"(.*?)"#', source, re.M | re.S)
+        assert match, prefix
+        text = tmp / f"{prefix}.wat"
+        wasm = text.with_suffix(".wasm")
+        text.write_text(match[1])
+        subprocess.run([args.conf, "encode", text, "-o", wasm], check=True)
+        subprocess.run([host, "--allow-files", tmp, "--", wasm, *flags], check=True, timeout=15)
+
+
 def run(args, tmp):
     source = (args.checkout / "tools/wtime-wasi-host/tests/wasi_threads.rs").read_text()
     hosts = [args.oracle, args.runner]
@@ -124,7 +141,7 @@ def run(args, tmp):
                 assert actual == expected, (name, host, producer, actual, expected)
         count += 1
     print(f"{count} guest cases from 12/13 Rust WASI thread tests passed on both hosts with source and both images")
-    print("Omitted serialized_join_all_and_child_join_no_deadlock, which imports the embedding's env.child_join")
+    embedding(args, tmp, source)
 
 
 if __name__ == "__main__":
@@ -133,6 +150,8 @@ if __name__ == "__main__":
     parser.add_argument("--runner", type=Path, default=Path("build/wtime-run"))
     parser.add_argument("--conf", type=Path, default=Path("build/wtime-conformance"))
     parser.add_argument("--oracle", type=Path, required=True)
+    parser.add_argument("--goosew")
+    parser.add_argument("--wtime-aot")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as folder:
         run(args, Path(folder))
