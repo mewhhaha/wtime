@@ -2661,17 +2661,734 @@ fn vs_vec_to_readonly(a: X64Asm&, vs: X64VState&, offsets: const i32[:], v: VVal
     return x, true;
 }
 
-fn vs_emit_sse_bin_vval(a: X64Asm&, vs: X64VState&, offsets: const i32[:], sse_op: u8, dst: u8, rhs: VVal) {
+fn vs_emit_sse_bin_vval(a: X64Asm&, vs: X64VState&, offsets: const i32[:], sse_op: u8, dst: u8, rhs: VVal, is38: bool = false) {
     let rx, own = vs_vec_to_readonly(a, vs, offsets, rhs, vs_reg_bit(dst));
-    x64_sse_op(a, 0x66, sse_op, dst, rx);
+    if is38 { x64_sse38_op(a, sse_op, dst, rx); }
+    else { x64_sse_op(a, 0x66, sse_op, dst, rx); }
     if own { vs_free_xmm(vs, rx); }
 }
 
 fn vs_add_v128_rodata(a: X64Asm&, lo: u64, hi: u64) -> i64 {
-    let off = a.rodata.len;
-    binary::write_u64le(a.rodata, lo);
-    binary::write_u64le(a.rodata, hi);
-    return off;
+    return x64_add_v128_rodata(a, lo, hi);
+}
+
+fn vs_free_vec_vval(vs: X64VState&, v: VVal) {
+    if v.kind == VK_XMM { vs_free_xmm(vs, v.reg); }
+}
+
+fn vs_invert_xmm(a: X64Asm&, vs: X64VState&, offsets: const i32[:], dst: u8) {
+    let ones = vs_alloc_xmm(a, vs, offsets, vs_reg_bit(dst));
+    x64_sse_op(a, 0x66, 0x76, ones, ones); // pcmpeqd ones, ones
+    x64_sse_op(a, 0x66, 0xEF, dst, ones);  // pxor dst, ones
+    vs_free_xmm(vs, ones);
+}
+
+fn vs_emit_vec_unpck(a: X64Asm&, vs: X64VState&, offsets: const i32[:], lhs: VVal, rhs: VVal, swap: bool, op: u8) -> u8 {
+    if !swap {
+        let rm = if rhs.kind == VK_XMM { vs_reg_bit(rhs.reg) } else { 0 };
+        let dst = vs_vec_to_writable(a, vs, offsets, lhs, rm);
+        let rx, rown = vs_vec_to_readonly(a, vs, offsets, rhs, vs_reg_bit(dst));
+        x64_sse_op(a, 0x66, op, dst, rx);
+        if rown { vs_free_xmm(vs, rx); }
+        return dst;
+    }
+    let lm = if lhs.kind == VK_XMM { vs_reg_bit(lhs.reg) } else { 0 };
+    let dst = vs_vec_to_writable(a, vs, offsets, rhs, lm);
+    let lx, lown = vs_vec_to_readonly(a, vs, offsets, lhs, vs_reg_bit(dst));
+    x64_sse_op(a, 0x66, op, dst, lx);
+    if lown { vs_free_xmm(vs, lx); }
+    return dst;
+}
+
+fn vs_vec_aliases_xmm(vs: const X64VState&, v: VVal, x: u8) -> bool {
+    return v.kind == VK_VLOCAL && vs.vlocal_reg[v.local_idx] == (x as i8);
+}
+
+fn vs_load_vec_into(a: X64Asm&, vs: X64VState&, offsets: const i32[:], v: VVal, dx: u8) {
+    if v.kind == VK_XMM {
+        if v.reg != dx { x64_sse_op(a, 0x66, 0x6F, dx, v.reg); }
+        vs_free_xmm(vs, v.reg);
+        return;
+    }
+    let xr = vs.vlocal_reg[v.local_idx];
+    if xr >= 0 {
+        if (xr as! u8) != dx { x64_sse_op(a, 0x66, 0x6F, dx, xr as! u8); }
+    } else {
+        let cx = vs_vcache_find(vs, v.local_idx);
+        if cx >= 0 {
+            if (cx as! u8) != dx { x64_sse_op(a, 0x66, 0x6F, dx, cx as! u8); }
+        } else {
+            x64_movdqu_rm(a, dx, RBP, vs_local_disp(offsets, v.local_idx));
+        }
+    }
+}
+
+fn vs_pinned_set_target(vs: const X64VState&, m: const wdec::Module&, next_ip: i64, ins_end: i64, offsets: const i32[:]) -> i8 {
+    if next_ip >= ins_end || m.insns[next_ip].opcode != 0x21 { return -1; }
+    let lid = m.insns[next_ip].a;
+    if !vs_is_v128_local(offsets, lid) || vs.vlocal_reg[lid] < 0 { return -1; }
+    if vs_vlocal_below(vs, lid, vs.stack.len) { return -1; }
+    return vs.vlocal_reg[lid];
+}
+
+fn vs_emit_shuffle(
+    a: X64Asm&,
+    vs: X64VState&,
+    offsets: const i32[:],
+    lo: u64,
+    hi: u64,
+    rhs_implicit_zero: bool = false,
+    m_opt: const wdec::Module&? = null,
+    next_ip: i64 = 0,
+    ins_end: i64 = 0,
+) -> bool {
+    var rhs = VVal { kind: VK_XMM, reg: 0, is64: true, .. };
+    var rm0: u32 = 0;
+    if !rhs_implicit_zero {
+        rhs = vs_pop_vec_raw(a, vs, offsets);
+        if rhs.kind == VK_XMM { rm0 = vs_reg_bit(rhs.reg); }
+    }
+    let lhs = vs_pop_vec_raw(a, vs, offsets, rm0);
+    var pin_dst: i8 = -1;
+    let mp = m_opt;
+    if mp { pin_dst = vs_pinned_set_target(vs, mp, next_ip, ins_end, offsets); }
+    var lanes: u8[16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    for j in 0..16 {
+        let word = if j < 8 { lo } else { hi };
+        lanes[j] = ((word >> (8 * (j & 7))) & 31) as! u8;
+    }
+    // Same-local shuffle(x, x, lanes) normalizes into a single-source shuffle.
+    if !rhs_implicit_zero && lhs.kind == VK_VLOCAL && rhs.kind == VK_VLOCAL && lhs.local_idx == rhs.local_idx {
+        for j in 0..16 { lanes[j] &= 15; }
+    }
+    let lhs_zero = lhs.kind == VK_XMM && lhs.is64;
+    let rhs_zero = rhs_implicit_zero || (rhs.kind == VK_XMM && rhs.is64);
+    var uses_a = false;
+    var uses_b = false;
+    for j in 0..16 {
+        if lanes[j] < 16 { uses_a = true; } else { uses_b = true; }
+    }
+    let eff_a = uses_a && !lhs_zero;
+    let eff_b = uses_b && !rhs_zero;
+    if !eff_a && !eff_b {
+        vs_free_vec_vval(vs, lhs);
+        if !rhs_implicit_zero { vs_free_vec_vval(vs, rhs); }
+        if pin_dst >= 0 {
+            let dx = pin_dst as! u8;
+            x64_sse_op(a, 0x66, 0xEF, dx, dx);
+            return true;
+        }
+        let dst = vs_alloc_xmm(a, vs, offsets);
+        x64_sse_op(a, 0x66, 0xEF, dst, dst);
+        vs.stack.push(VVal { kind: VK_XMM, reg: dst, is64: true, .. });
+        return false;
+    }
+
+    // 0. Identity moves
+    var id_a = true;
+    var id_b = !rhs_implicit_zero;
+    for j in 0..16 {
+        if lanes[j] != (j as! u8) { id_a = false; }
+        if lanes[j] != ((j + 16) as! u8) { id_b = false; }
+    }
+    if id_a {
+        if !rhs_implicit_zero { vs_free_vec_vval(vs, rhs); }
+        if pin_dst >= 0 { vs_load_vec_into(a, vs, offsets, lhs, pin_dst as! u8); return true; }
+        vs.stack.push(lhs);
+        return false;
+    }
+    if id_b {
+        vs_free_vec_vval(vs, lhs);
+        if pin_dst >= 0 { vs_load_vec_into(a, vs, offsets, rhs, pin_dst as! u8); return true; }
+        vs.stack.push(rhs);
+        return false;
+    }
+
+    // 1. Byte shifts (psrldq / pslldq) and zero-extensions (pmovzx*) when one operand is known-zero
+    if (rhs_zero && eff_a) || (lhs_zero && eff_b) {
+        let live = if eff_a { lhs } else { rhs };
+        let dead = if eff_a { rhs } else { lhs };
+        let dead_real = if eff_a { !rhs_implicit_zero } else { true };
+        let base: u8 = if eff_a { 0 } else { 16 };
+        let z_lo: u8 = if eff_a { 16 } else { 0 };
+        let z_hi: u8 = if eff_a { 32 } else { 16 };
+        if lanes[0] > base && lanes[0] < base + 16 {
+            let k = lanes[0] - base;
+            var ok_shr = true;
+            for j in 0..16 {
+                if j < 16 - (k as i64) {
+                    if lanes[j] != base + k + (j as! u8) { ok_shr = false; break; }
+                } else if lanes[j] < z_lo || lanes[j] >= z_hi {
+                    ok_shr = false; break;
+                }
+            }
+            if ok_shr {
+                if dead_real { vs_free_vec_vval(vs, dead); }
+                if pin_dst >= 0 {
+                    let dx = pin_dst as! u8;
+                    vs_load_vec_into(a, vs, offsets, live, dx);
+                    x64_sse_shift_imm(a, 0x73, 3, dx, k);
+                    return true;
+                }
+                let dst = vs_vec_to_writable(a, vs, offsets, live);
+                x64_sse_shift_imm(a, 0x73, 3, dst, k); // psrldq
+                vs.stack.push(VVal { kind: VK_XMM, reg: dst, .. });
+                return false;
+            }
+        }
+        var lead_z: i64 = 0;
+        while lead_z < 16 && lanes[lead_z] >= z_lo && lanes[lead_z] < z_hi { lead_z += 1; }
+        if lead_z >= 1 && lead_z <= 15 {
+            var ok_shl = true;
+            for j in lead_z..16 {
+                if lanes[j] != base + ((j - lead_z) as! u8) { ok_shl = false; break; }
+            }
+            if ok_shl {
+                if dead_real { vs_free_vec_vval(vs, dead); }
+                if pin_dst >= 0 {
+                    let dx = pin_dst as! u8;
+                    vs_load_vec_into(a, vs, offsets, live, dx);
+                    x64_sse_shift_imm(a, 0x73, 7, dx, lead_z as! u8);
+                    return true;
+                }
+                let dst = vs_vec_to_writable(a, vs, offsets, live);
+                x64_sse_shift_imm(a, 0x73, 7, dst, lead_z as! u8); // pslldq
+                vs.stack.push(VVal { kind: VK_XMM, reg: dst, .. });
+                return false;
+            }
+        }
+        var ok_bw = true;
+        for k in 0..8 {
+            if lanes[2 * k] != base + (k as! u8) || lanes[2 * k + 1] < z_lo || lanes[2 * k + 1] >= z_hi {
+                ok_bw = false; break;
+            }
+        }
+        var ok_wd = !ok_bw;
+        if ok_wd {
+            for k in 0..4 {
+                if lanes[4 * k] != base + ((2 * k) as! u8) || lanes[4 * k + 1] != base + ((2 * k + 1) as! u8)
+                    || lanes[4 * k + 2] < z_lo || lanes[4 * k + 2] >= z_hi
+                    || lanes[4 * k + 3] < z_lo || lanes[4 * k + 3] >= z_hi {
+                    ok_wd = false; break;
+                }
+            }
+        }
+        var ok_dq = !ok_bw && !ok_wd;
+        if ok_dq {
+            for k in 0..2 {
+                for b in 0..4 {
+                    if lanes[8 * k + b] != base + ((4 * k + b) as! u8) { ok_dq = false; break; }
+                    if lanes[8 * k + 4 + b] < z_lo || lanes[8 * k + 4 + b] >= z_hi { ok_dq = false; break; }
+                }
+            }
+        }
+        if ok_bw || ok_wd || ok_dq {
+            let zop: u8 = if ok_bw { 0x30 } else if ok_wd { 0x33 } else { 0x35 };
+            if dead_real { vs_free_vec_vval(vs, dead); }
+            let sx, sown = vs_vec_to_readonly(a, vs, offsets, live);
+            if pin_dst >= 0 {
+                x64_sse38_op(a, zop, pin_dst as! u8, sx);
+                if sown { vs_free_xmm(vs, sx); }
+                return true;
+            }
+            let dst = if sown { sx } else { vs_alloc_xmm(a, vs, offsets, vs_reg_bit(sx)) };
+            x64_sse38_op(a, zop, dst, sx);
+            vs.stack.push(VVal { kind: VK_XMM, reg: dst, .. });
+            return false;
+        }
+    }
+
+    // 2. 32-bit lane-aligned patterns (pshufd, punpck*dq, shufps)
+    var is_u32 = true;
+    for k in 0..4 {
+        let b0 = lanes[4 * k];
+        if (b0 & 3) != 0 || lanes[4 * k + 1] != b0 + 1 || lanes[4 * k + 2] != b0 + 2 || lanes[4 * k + 3] != b0 + 3 {
+            is_u32 = false; break;
+        }
+    }
+    if is_u32 {
+        let d0 = lanes[0] >> 2;
+        let d1 = lanes[4] >> 2;
+        let d2 = lanes[8] >> 2;
+        let d3 = lanes[12] >> 2;
+        if d0 < 4 && d1 < 4 && d2 < 4 && d3 < 4 {
+            let imm = d0 | (d1 << 2) | (d2 << 4) | (d3 << 6);
+            if !rhs_implicit_zero { vs_free_vec_vval(vs, rhs); }
+            let sx, sown = vs_vec_to_readonly(a, vs, offsets, lhs);
+            if pin_dst >= 0 {
+                x64_pshufd(a, pin_dst as! u8, sx, imm);
+                if sown { vs_free_xmm(vs, sx); }
+                return true;
+            }
+            let dst = if sown { sx } else { vs_alloc_xmm(a, vs, offsets, vs_reg_bit(sx)) };
+            x64_pshufd(a, dst, sx, imm);
+            vs.stack.push(VVal { kind: VK_XMM, reg: dst, .. });
+            return false;
+        }
+        if !rhs_implicit_zero && d0 >= 4 && d1 >= 4 && d2 >= 4 && d3 >= 4 {
+            let imm = (d0 - 4) | ((d1 - 4) << 2) | ((d2 - 4) << 4) | ((d3 - 4) << 6);
+            vs_free_vec_vval(vs, lhs);
+            let sx, sown = vs_vec_to_readonly(a, vs, offsets, rhs);
+            if pin_dst >= 0 {
+                x64_pshufd(a, pin_dst as! u8, sx, imm);
+                if sown { vs_free_xmm(vs, sx); }
+                return true;
+            }
+            let dst = if sown { sx } else { vs_alloc_xmm(a, vs, offsets, vs_reg_bit(sx)) };
+            x64_pshufd(a, dst, sx, imm);
+            vs.stack.push(VVal { kind: VK_XMM, reg: dst, .. });
+            return false;
+        }
+        if !rhs_implicit_zero {
+            var uop: u8 = 0;
+            var uswap = false;
+            if d0 == 0 && d1 == 4 && d2 == 1 && d3 == 5 { uop = 0x62; }
+            else if d0 == 4 && d1 == 0 && d2 == 5 && d3 == 1 { uop = 0x62; uswap = true; }
+            else if d0 == 2 && d1 == 6 && d2 == 3 && d3 == 7 { uop = 0x6A; }
+            else if d0 == 6 && d1 == 2 && d2 == 7 && d3 == 3 { uop = 0x6A; uswap = true; }
+            else if d0 == 0 && d1 == 1 && d2 == 4 && d3 == 5 { uop = 0x6C; }
+            else if d0 == 4 && d1 == 5 && d2 == 0 && d3 == 1 { uop = 0x6C; uswap = true; }
+            else if d0 == 2 && d1 == 3 && d2 == 6 && d3 == 7 { uop = 0x6D; }
+            else if d0 == 6 && d1 == 7 && d2 == 2 && d3 == 3 { uop = 0x6D; uswap = true; }
+            if uop != 0 {
+                let op1 = if uswap { rhs } else { lhs };
+                let op2 = if uswap { lhs } else { rhs };
+                if pin_dst >= 0 && !vs_vec_aliases_xmm(vs, op2, pin_dst as! u8) {
+                    let dx = pin_dst as! u8;
+                    vs_load_vec_into(a, vs, offsets, op1, dx);
+                    let r2, own2 = vs_vec_to_readonly(a, vs, offsets, op2);
+                    x64_sse_op(a, 0x66, uop, dx, r2);
+                    if own2 { vs_free_xmm(vs, r2); }
+                    return true;
+                }
+                let dst = vs_emit_vec_unpck(a, vs, offsets, lhs, rhs, uswap, uop);
+                vs.stack.push(VVal { kind: VK_XMM, reg: dst, .. });
+                return false;
+            }
+            if d0 < 4 && d1 < 4 && d2 >= 4 && d3 >= 4 {
+                let imm = d0 | (d1 << 2) | ((d2 - 4) << 4) | ((d3 - 4) << 6);
+                if pin_dst >= 0 && !vs_vec_aliases_xmm(vs, rhs, pin_dst as! u8) {
+                    let dx = pin_dst as! u8;
+                    vs_load_vec_into(a, vs, offsets, lhs, dx);
+                    let rx, rown = vs_vec_to_readonly(a, vs, offsets, rhs);
+                    x64_shufps(a, dx, rx, imm);
+                    if rown { vs_free_xmm(vs, rx); }
+                    return true;
+                }
+                let rm = if rhs.kind == VK_XMM { vs_reg_bit(rhs.reg) } else { 0 };
+                let dst = vs_vec_to_writable(a, vs, offsets, lhs, rm);
+                let rx, rown = vs_vec_to_readonly(a, vs, offsets, rhs, vs_reg_bit(dst));
+                x64_shufps(a, dst, rx, imm);
+                if rown { vs_free_xmm(vs, rx); }
+                vs.stack.push(VVal { kind: VK_XMM, reg: dst, .. });
+                return false;
+            }
+            if d0 >= 4 && d1 >= 4 && d2 < 4 && d3 < 4 {
+                let imm = (d0 - 4) | ((d1 - 4) << 2) | (d2 << 4) | (d3 << 6);
+                if pin_dst >= 0 && !vs_vec_aliases_xmm(vs, lhs, pin_dst as! u8) {
+                    let dx = pin_dst as! u8;
+                    vs_load_vec_into(a, vs, offsets, rhs, dx);
+                    let lx, lown = vs_vec_to_readonly(a, vs, offsets, lhs);
+                    x64_shufps(a, dx, lx, imm);
+                    if lown { vs_free_xmm(vs, lx); }
+                    return true;
+                }
+                let lm = if lhs.kind == VK_XMM { vs_reg_bit(lhs.reg) } else { 0 };
+                let dst = vs_vec_to_writable(a, vs, offsets, rhs, lm);
+                let lx, lown = vs_vec_to_readonly(a, vs, offsets, lhs, vs_reg_bit(dst));
+                x64_shufps(a, dst, lx, imm);
+                if lown { vs_free_xmm(vs, lx); }
+                vs.stack.push(VVal { kind: VK_XMM, reg: dst, .. });
+                return false;
+            }
+        }
+    }
+
+    // 3. Contiguous 16-byte slide / rotate (palignr)
+    let start = lanes[0];
+    if start > 0 && start < 16 {
+        var slide_ab = !rhs_implicit_zero;
+        var rot_a = true;
+        for j in 0..16 {
+            if lanes[j] != start + (j as! u8) { slide_ab = false; }
+            if lanes[j] != ((start + (j as! u8)) & 15) { rot_a = false; }
+        }
+        if slide_ab {
+            if pin_dst >= 0 && !vs_vec_aliases_xmm(vs, lhs, pin_dst as! u8) {
+                let dx = pin_dst as! u8;
+                vs_load_vec_into(a, vs, offsets, rhs, dx);
+                let lx, lown = vs_vec_to_readonly(a, vs, offsets, lhs);
+                x64_sse3a_op_imm(a, 0x0F, dx, lx, start);
+                if lown { vs_free_xmm(vs, lx); }
+                return true;
+            }
+            let lm = if lhs.kind == VK_XMM { vs_reg_bit(lhs.reg) } else { 0 };
+            let dst = vs_vec_to_writable(a, vs, offsets, rhs, lm);
+            let lx, lown = vs_vec_to_readonly(a, vs, offsets, lhs, vs_reg_bit(dst));
+            x64_sse3a_op_imm(a, 0x0F, dst, lx, start);
+            if lown { vs_free_xmm(vs, lx); }
+            vs.stack.push(VVal { kind: VK_XMM, reg: dst, .. });
+            return false;
+        }
+        if rot_a {
+            if !rhs_implicit_zero { vs_free_vec_vval(vs, rhs); }
+            if pin_dst >= 0 {
+                let dx = pin_dst as! u8;
+                vs_load_vec_into(a, vs, offsets, lhs, dx);
+                x64_sse3a_op_imm(a, 0x0F, dx, dx, start);
+                return true;
+            }
+            let dst = vs_vec_to_writable(a, vs, offsets, lhs);
+            x64_sse3a_op_imm(a, 0x0F, dst, dst, start);
+            vs.stack.push(VVal { kind: VK_XMM, reg: dst, .. });
+            return false;
+        }
+    } else if !rhs_implicit_zero && start > 16 {
+        let imm = start - 16;
+        var slide_ba = true;
+        var rot_b = true;
+        for j in 0..16 {
+            if lanes[j] != ((start + (j as! u8)) & 31) { slide_ba = false; }
+            if lanes[j] != (16 + ((imm + (j as! u8)) & 15)) { rot_b = false; }
+        }
+        if slide_ba {
+            if pin_dst >= 0 && !vs_vec_aliases_xmm(vs, rhs, pin_dst as! u8) {
+                let dx = pin_dst as! u8;
+                vs_load_vec_into(a, vs, offsets, lhs, dx);
+                let rx, rown = vs_vec_to_readonly(a, vs, offsets, rhs);
+                x64_sse3a_op_imm(a, 0x0F, dx, rx, imm);
+                if rown { vs_free_xmm(vs, rx); }
+                return true;
+            }
+            let rm = if rhs.kind == VK_XMM { vs_reg_bit(rhs.reg) } else { 0 };
+            let dst = vs_vec_to_writable(a, vs, offsets, lhs, rm);
+            let rx, rown = vs_vec_to_readonly(a, vs, offsets, rhs, vs_reg_bit(dst));
+            x64_sse3a_op_imm(a, 0x0F, dst, rx, imm);
+            if rown { vs_free_xmm(vs, rx); }
+            vs.stack.push(VVal { kind: VK_XMM, reg: dst, .. });
+            return false;
+        }
+        if rot_b {
+            vs_free_vec_vval(vs, lhs);
+            if pin_dst >= 0 {
+                let dx = pin_dst as! u8;
+                vs_load_vec_into(a, vs, offsets, rhs, dx);
+                x64_sse3a_op_imm(a, 0x0F, dx, dx, imm);
+                return true;
+            }
+            let dst = vs_vec_to_writable(a, vs, offsets, rhs);
+            x64_sse3a_op_imm(a, 0x0F, dst, dst, imm);
+            vs.stack.push(VVal { kind: VK_XMM, reg: dst, .. });
+            return false;
+        }
+    }
+
+    // 4. Exact byte / word interleaves (punpcklbw / hbw / lwd / hwd)
+    if !rhs_implicit_zero {
+        for half in 0..2 {
+            let lo_off: u8 = (half * 8) as! u8;
+            for sw in 0..2 {
+                let swap = sw == 1;
+                var ok_b = true;
+                for k in 0..8 {
+                    let x = lo_off + (k as! u8);
+                    let e0 = if swap { x + 16 } else { x };
+                    let e1 = if swap { x } else { x + 16 };
+                    if lanes[2 * k] != e0 || lanes[2 * k + 1] != e1 { ok_b = false; break; }
+                }
+                if ok_b {
+                    let uop: u8 = if half == 0 { 0x60 } else { 0x68 };
+                    let op1 = if swap { rhs } else { lhs };
+                    let op2 = if swap { lhs } else { rhs };
+                    if pin_dst >= 0 && !vs_vec_aliases_xmm(vs, op2, pin_dst as! u8) {
+                        let dx = pin_dst as! u8;
+                        vs_load_vec_into(a, vs, offsets, op1, dx);
+                        let r2, own2 = vs_vec_to_readonly(a, vs, offsets, op2);
+                        x64_sse_op(a, 0x66, uop, dx, r2);
+                        if own2 { vs_free_xmm(vs, r2); }
+                        return true;
+                    }
+                    let dst = vs_emit_vec_unpck(a, vs, offsets, lhs, rhs, swap, uop);
+                    vs.stack.push(VVal { kind: VK_XMM, reg: dst, .. });
+                    return false;
+                }
+                var ok_w = true;
+                for k in 0..4 {
+                    let x = lo_off + ((2 * k) as! u8);
+                    let e0 = if swap { x + 16 } else { x };
+                    let e1 = if swap { x } else { x + 16 };
+                    if lanes[4 * k] != e0 || lanes[4 * k + 1] != e0 + 1
+                        || lanes[4 * k + 2] != e1 || lanes[4 * k + 3] != e1 + 1 { ok_w = false; break; }
+                }
+                if ok_w {
+                    let uop: u8 = if half == 0 { 0x61 } else { 0x69 };
+                    let op1 = if swap { rhs } else { lhs };
+                    let op2 = if swap { lhs } else { rhs };
+                    if pin_dst >= 0 && !vs_vec_aliases_xmm(vs, op2, pin_dst as! u8) {
+                        let dx = pin_dst as! u8;
+                        vs_load_vec_into(a, vs, offsets, op1, dx);
+                        let r2, own2 = vs_vec_to_readonly(a, vs, offsets, op2);
+                        x64_sse_op(a, 0x66, uop, dx, r2);
+                        if own2 { vs_free_xmm(vs, r2); }
+                        return true;
+                    }
+                    let dst = vs_emit_vec_unpck(a, vs, offsets, lhs, rhs, swap, uop);
+                    vs.stack.push(VVal { kind: VK_XMM, reg: dst, .. });
+                    return false;
+                }
+            }
+        }
+    }
+
+    // 5. General byte shuffle (micro-fused 16-byte aligned pshufb dst, [rip + mask])
+    var ma_lo: u64 = 0x8080808080808080;
+    var ma_hi: u64 = 0x8080808080808080;
+    var mb_lo: u64 = 0x8080808080808080;
+    var mb_hi: u64 = 0x8080808080808080;
+    for j in 0..16 {
+        let idx = lanes[j] as u64;
+        let shift = 8 * (j & 7);
+        let clr: u64 = ~((0xFF as u64) << shift);
+        if idx < 16 {
+            if j < 8 { ma_lo = (ma_lo & clr) | (idx << shift); }
+            else { ma_hi = (ma_hi & clr) | (idx << shift); }
+        } else {
+            let bi = idx - 16;
+            if j < 8 { mb_lo = (mb_lo & clr) | (bi << shift); }
+            else { mb_hi = (mb_hi & clr) | (bi << shift); }
+        }
+    }
+    if !eff_b {
+        if !rhs_implicit_zero { vs_free_vec_vval(vs, rhs); }
+        let ro_a = x64_add_v128_rodata(a, ma_lo, ma_hi);
+        if pin_dst >= 0 {
+            let dx = pin_dst as! u8;
+            vs_load_vec_into(a, vs, offsets, lhs, dx);
+            x64_sse38_rip(a, 0x00, dx, ro_a);
+            return true;
+        }
+        let dst = vs_vec_to_writable(a, vs, offsets, lhs);
+        x64_sse38_rip(a, 0x00, dst, ro_a);
+        vs.stack.push(VVal { kind: VK_XMM, reg: dst, .. });
+        return false;
+    }
+    if !eff_a {
+        vs_free_vec_vval(vs, lhs);
+        let ro_b = x64_add_v128_rodata(a, mb_lo, mb_hi);
+        if pin_dst >= 0 {
+            let dx = pin_dst as! u8;
+            vs_load_vec_into(a, vs, offsets, rhs, dx);
+            x64_sse38_rip(a, 0x00, dx, ro_b);
+            return true;
+        }
+        let dst = vs_vec_to_writable(a, vs, offsets, rhs);
+        x64_sse38_rip(a, 0x00, dst, ro_b);
+        vs.stack.push(VVal { kind: VK_XMM, reg: dst, .. });
+        return false;
+    }
+    let ro_a = x64_add_v128_rodata(a, ma_lo, ma_hi);
+    let ro_b = x64_add_v128_rodata(a, mb_lo, mb_hi);
+    if pin_dst >= 0 && !vs_vec_aliases_xmm(vs, rhs, pin_dst as! u8) {
+        let dx = pin_dst as! u8;
+        vs_load_vec_into(a, vs, offsets, lhs, dx);
+        x64_sse38_rip(a, 0x00, dx, ro_a);
+        let db = vs_vec_to_writable(a, vs, offsets, rhs);
+        x64_sse38_rip(a, 0x00, db, ro_b);
+        x64_sse_op(a, 0x66, 0xEB, dx, db);
+        vs_free_xmm(vs, db);
+        return true;
+    }
+    if pin_dst >= 0 && !vs_vec_aliases_xmm(vs, lhs, pin_dst as! u8) {
+        let dx = pin_dst as! u8;
+        vs_load_vec_into(a, vs, offsets, rhs, dx);
+        x64_sse38_rip(a, 0x00, dx, ro_b);
+        let da = vs_vec_to_writable(a, vs, offsets, lhs);
+        x64_sse38_rip(a, 0x00, da, ro_a);
+        x64_sse_op(a, 0x66, 0xEB, dx, da);
+        vs_free_xmm(vs, da);
+        return true;
+    }
+    let rm = if rhs.kind == VK_XMM { vs_reg_bit(rhs.reg) } else { 0 };
+    let da = vs_vec_to_writable(a, vs, offsets, lhs, rm);
+    let db = vs_vec_to_writable(a, vs, offsets, rhs, vs_reg_bit(da));
+    x64_sse38_rip(a, 0x00, da, ro_a);
+    x64_sse38_rip(a, 0x00, db, ro_b);
+    x64_sse_op(a, 0x66, 0xEB, da, db); // por da, db
+    vs_free_xmm(vs, db);
+    vs.stack.push(VVal { kind: VK_XMM, reg: da, .. });
+    return false;
+}
+
+fn vs_emit_swizzle(a: X64Asm&, vs: X64VState&, offsets: const i32[:]) {
+    let idx = vs_pop_vec_raw(a, vs, offsets);
+    let im = if idx.kind == VK_XMM { vs_reg_bit(idx.reg) } else { 0 };
+    let tbl = vs_pop_vec_raw(a, vs, offsets, im);
+    let dst = vs_vec_to_writable(a, vs, offsets, tbl, im);
+    let ix = vs_vec_to_writable(a, vs, offsets, idx, vs_reg_bit(dst));
+    x64_sse_rip(a, 0xDC, ix, x64_add_v128_rodata(a, 0x7070707070707070, 0x7070707070707070)); // paddusb ix, [rip+0x70]
+    x64_sse38_op(a, 0x00, dst, ix); // pshufb dst, ix
+    vs_free_xmm(vs, ix);
+    vs.stack.push(VVal { kind: VK_XMM, reg: dst, .. });
+}
+
+fn vs_emit_bitselect(a: X64Asm&, vs: X64VState&, offsets: const i32[:]) {
+    let c = vs_pop_vec_raw(a, vs, offsets);
+    let cm = if c.kind == VK_XMM { vs_reg_bit(c.reg) } else { 0 };
+    let b = vs_pop_vec_raw(a, vs, offsets, cm);
+    let bm = if b.kind == VK_XMM { vs_reg_bit(b.reg) } else { 0 };
+    let va = vs_pop_vec_raw(a, vs, offsets, cm | bm);
+    // ((a ^ b) & c) ^ b
+    let dst = vs_vec_to_writable(a, vs, offsets, va, cm | bm);
+    let bx, bown = vs_vec_to_readonly(a, vs, offsets, b, cm | vs_reg_bit(dst));
+    x64_sse_op(a, 0x66, 0xEF, dst, bx); // pxor dst, bx
+    let cx, cown = vs_vec_to_readonly(a, vs, offsets, c, vs_reg_bit(dst) | vs_reg_bit(bx));
+    x64_sse_op(a, 0x66, 0xDB, dst, cx); // pand dst, cx
+    if cown { vs_free_xmm(vs, cx); }
+    x64_sse_op(a, 0x66, 0xEF, dst, bx); // pxor dst, bx
+    if bown { vs_free_xmm(vs, bx); }
+    vs.stack.push(VVal { kind: VK_XMM, reg: dst, .. });
+}
+
+fn vs_emit_vec_cmp(a: X64Asm&, vs: X64VState&, offsets: const i32[:], sub: u16) {
+    let rhs = vs_pop_vec_raw(a, vs, offsets);
+    let rm = if rhs.kind == VK_XMM { vs_reg_bit(rhs.reg) } else { 0 };
+    let lhs = vs_pop_vec_raw(a, vs, offsets, rm);
+    let lm = if lhs.kind == VK_XMM { vs_reg_bit(lhs.reg) } else { 0 };
+    var dst: u8 = 0;
+    if sub <= 64 {
+        let size = ((sub - 35) / 10) as u8;
+        let pred = (sub - 35) % 10;
+        if pred <= 1 {
+            if rhs.kind == VK_XMM && lhs.kind != VK_XMM {
+                dst = rhs.reg;
+                vs_emit_sse_bin_vval(a, vs, offsets, 0x74 + size, dst, lhs);
+            } else {
+                dst = vs_vec_to_writable(a, vs, offsets, lhs, rm);
+                vs_emit_sse_bin_vval(a, vs, offsets, 0x74 + size, dst, rhs);
+            }
+            if pred == 1 { vs_invert_xmm(a, vs, offsets, dst); }
+        } else if (pred & 1) == 0 {
+            let swap = pred == 2 || pred == 8;
+            if swap {
+                dst = vs_vec_to_writable(a, vs, offsets, rhs, lm);
+                vs_emit_sse_bin_vval(a, vs, offsets, 0x64 + size, dst, lhs);
+            } else {
+                dst = vs_vec_to_writable(a, vs, offsets, lhs, rm);
+                vs_emit_sse_bin_vval(a, vs, offsets, 0x64 + size, dst, rhs);
+            }
+            if pred >= 6 { vs_invert_xmm(a, vs, offsets, dst); }
+        } else {
+            let use_max = pred == 3 || pred == 9;
+            dst = vs_vec_to_writable(a, vs, offsets, rhs, lm);
+            let lx, lown = vs_vec_to_readonly(a, vs, offsets, lhs, vs_reg_bit(dst));
+            if size == 0 { x64_sse_op(a, 0x66, if use_max { 0xDE } else { 0xDA }, dst, lx); }
+            else if size == 1 { x64_sse38_op(a, if use_max { 0x3E } else { 0x3A }, dst, lx); }
+            else { x64_sse38_op(a, if use_max { 0x3F } else { 0x3B }, dst, lx); }
+            x64_sse_op(a, 0x66, 0x74 + size, dst, lx);
+            if lown { vs_free_xmm(vs, lx); }
+            if pred == 3 || pred == 5 { vs_invert_xmm(a, vs, offsets, dst); }
+        }
+    } else if sub <= 76 {
+        let prefix: u8 = if sub >= 71 { 0x66 } else { 0 };
+        let pred = (sub - 65) % 6;
+        let imms: u8[6] = [0, 4, 1, 1, 2, 2];
+        if pred == 3 || pred == 5 {
+            dst = vs_vec_to_writable(a, vs, offsets, rhs, lm);
+            let lx, lown = vs_vec_to_readonly(a, vs, offsets, lhs, vs_reg_bit(dst));
+            x64_sse_op(a, prefix, 0xC2, dst, lx);
+            a.code.push(imms[pred]);
+            if lown { vs_free_xmm(vs, lx); }
+        } else {
+            dst = vs_vec_to_writable(a, vs, offsets, lhs, rm);
+            let rx, rown = vs_vec_to_readonly(a, vs, offsets, rhs, vs_reg_bit(dst));
+            x64_sse_op(a, prefix, 0xC2, dst, rx);
+            a.code.push(imms[pred]);
+            if rown { vs_free_xmm(vs, rx); }
+        }
+    } else {
+        // i64x2 comparisons (214..219): pcmpeqq (0x29) / pcmpgtq (0x37)
+        let pred = sub - 214;
+        if pred <= 1 {
+            if rhs.kind == VK_XMM && lhs.kind != VK_XMM {
+                dst = rhs.reg;
+                vs_emit_sse_bin_vval(a, vs, offsets, 0x29, dst, lhs, true);
+            } else {
+                dst = vs_vec_to_writable(a, vs, offsets, lhs, rm);
+                vs_emit_sse_bin_vval(a, vs, offsets, 0x29, dst, rhs, true);
+            }
+            if pred == 1 { vs_invert_xmm(a, vs, offsets, dst); }
+        } else {
+            let swap = pred == 2 || pred == 5;
+            if swap {
+                dst = vs_vec_to_writable(a, vs, offsets, rhs, lm);
+                vs_emit_sse_bin_vval(a, vs, offsets, 0x37, dst, lhs, true);
+            } else {
+                dst = vs_vec_to_writable(a, vs, offsets, lhs, rm);
+                vs_emit_sse_bin_vval(a, vs, offsets, 0x37, dst, rhs, true);
+            }
+            if pred >= 4 { vs_invert_xmm(a, vs, offsets, dst); }
+        }
+    }
+    vs.stack.push(VVal { kind: VK_XMM, reg: dst, .. });
+}
+
+fn vs_emit_vec_shift(a: X64Asm&, vs: X64VState&, offsets: const i32[:], sub: u16) {
+    let amt = vs_pop_raw(a, vs, offsets);
+    let vec = vs_pop_vec_raw(a, vs, offsets);
+    if sub <= 109 {
+        let k = (amt.imm & 7) as! u8;
+        if k == 0 {
+            vs.stack.push(vec);
+            return;
+        }
+        var dst = vs_vec_to_writable(a, vs, offsets, vec);
+        if sub == 107 || sub == 109 {
+            x64_sse_shift_imm(a, 0x71, if sub == 107 { 6 } else { 2 }, dst, k);
+            let mb: u64 = if sub == 107 { ((0xFF << k) & 0xFF) as u64 } else { (0xFF >> k) as u64 };
+            let m = mb * 0x0101010101010101;
+            x64_sse_rip(a, 0xDB, dst, x64_add_v128_rodata(a, m, m));
+        } else {
+            let tmp = vs_alloc_xmm(a, vs, offsets, vs_reg_bit(dst));
+            x64_sse_op(a, 0x66, 0x6F, tmp, dst);
+            x64_sse_op(a, 0x66, 0x60, tmp, dst);
+            x64_sse_shift_imm(a, 0x71, 4, tmp, (8 + k) as! u8);
+            x64_sse_op(a, 0x66, 0x68, dst, dst);
+            x64_sse_shift_imm(a, 0x71, 4, dst, (8 + k) as! u8);
+            x64_sse_op(a, 0x66, 0x63, tmp, dst);
+            vs_free_xmm(vs, dst);
+            dst = tmp;
+        }
+        vs.stack.push(VVal { kind: VK_XMM, reg: dst, .. });
+        return;
+    }
+    let is16 = sub <= 141;
+    let is32 = sub >= 171 && sub <= 173;
+    let mask_c: i32 = if is16 { 15 } else if is32 { 31 } else { 63 };
+    let kind = ((sub - 96) % 32) - 11; // 0=shl, 1=shr_s, 2=shr_u
+    if amt.kind == VK_IMM {
+        let k = (amt.imm & (mask_c as u64)) as! u8;
+        if k == 0 {
+            vs.stack.push(vec);
+            return;
+        }
+        let dst = vs_vec_to_writable(a, vs, offsets, vec);
+        let sh_op: u8 = if is16 { 0x71 } else if is32 { 0x72 } else { 0x73 };
+        let ext: u8 = if kind == 0 { 6 } else if kind == 1 { 4 } else { 2 };
+        x64_sse_shift_imm(a, sh_op, ext, dst, k);
+        vs.stack.push(VVal { kind: VK_XMM, reg: dst, .. });
+        return;
+    }
+    let cr = vs_vval_to_writable(a, vs, offsets, amt, false);
+    x64_alu_ri(a, false, 4, cr, mask_c);
+    let dst = vs_vec_to_writable(a, vs, offsets, vec);
+    let cnt_x = vs_alloc_xmm(a, vs, offsets, vs_reg_bit(dst));
+    x64_movd_xmm_gpr(a, cnt_x, cr);
+    vs_free_reg(vs, cr);
+    let base_op: u8 = if kind == 0 { 0xF0 } else if kind == 1 { 0xE0 } else { 0xD0 };
+    let reg_op: u8 = base_op + (if is16 { 1 } else if is32 { 2 } else { 3 });
+    x64_sse_op(a, 0x66, reg_op, dst, cnt_x);
+    vs_free_xmm(vs, cnt_x);
+    vs.stack.push(VVal { kind: VK_XMM, reg: dst, .. });
 }
 
 fn vs_emit_extra_bounds(a: X64Asm&, vs: X64VState&, offsets: const i32[:],
@@ -5996,9 +6713,71 @@ fn vs_step(
         return true, ip + 1;
     }
 
+    // Relaxed SIMD fast paths (in-register swizzle and laneselect)
+    if op == 0xFA00 {
+        vs_emit_swizzle(a, vs, offsets);
+        return true, ip + 1;
+    }
+    if op >= 0xFA09 && op <= 0xFA0C {
+        vs_emit_bitselect(a, vs, offsets);
+        return true, ip + 1;
+    }
+
     // Register-allocated SIMD operations (zero [RSP] spills!)
     if op >= 0xFD00 && op <= 0xFDFF {
         let sub = op - 0xFD00;
+
+        // v128.load* (sub 1..10, 92, 93: loadNxM, load_splat, load32/64_zero)
+        if ((sub >= 1 && sub <= 10) || sub == 92 || sub == 93) && (memory == 0 || extra_off != 0) && !spectre {
+            let off = ins.u64_val;
+            let size: u64 = if sub <= 6 || sub == 93 { 8 } else if sub == 92 { 4 } else { (1 as u64) << (sub - 7) };
+            if off <= 0x7FFFFFFF && off + size <= 0x7FFFFFFF {
+                let addr = vs_pop_raw(a, vs, offsets);
+                var areg: u8 = 0;
+                var aown = false;
+                if memory64 {
+                    let r, own = vs_vval_to_readonly(a, vs, offsets, addr, true);
+                    areg = r; aown = own;
+                } else {
+                    areg = vs_vval_to_writable(a, vs, offsets, addr, false);
+                    aown = true;
+                    if addr.kind == VK_REG { x64_mov_rr(a, false, areg, areg); }
+                }
+                var base_reg: u8 = R12;
+                var bown = false;
+                if memory == 0 {
+                    vs_check_mem0_bounds(a, vs, offsets, memory64, off, size, areg, addr, 0, traps.bounds);
+                } else {
+                    vs_emit_extra_bounds(a, vs, offsets, memory64, off, size, areg, extra_off, 0, traps.bounds);
+                    base_reg = vs_alloc_reg(a, vs, offsets, vs_reg_bit(areg));
+                    bown = true;
+                    x64_mov_rm(a, true, base_reg, R15, extra_off);
+                }
+                let tmp = if bown && !(aown && vs.gp_cache[areg] < 0) { base_reg }
+                    else { vs_alloc_dst_or_reuse(a, vs, offsets, areg, aown) };
+                if size == 1 { x64_load_idx8_zx_d(a, tmp, base_reg, areg, off as! i32); }
+                else if size == 2 { x64_load_idx16_zx_d(a, tmp, base_reg, areg, off as! i32); }
+                else if size == 4 { x64_load_idx32_d(a, tmp, base_reg, areg, off as! i32); }
+                else { x64_load_idx64_d(a, tmp, base_reg, areg, off as! i32); }
+                if bown && base_reg != tmp { vs_free_reg(vs, base_reg); }
+                if aown && areg != tmp { vs_free_reg(vs, areg); }
+                let dst_x = vs_alloc_xmm(a, vs, offsets);
+                if size == 8 { x64_movq_xmm_gpr(a, dst_x, tmp); }
+                else { x64_movd_xmm_gpr(a, dst_x, tmp); }
+                vs_free_reg(vs, tmp);
+                if sub <= 6 {
+                    let ext_ops: u8[6] = [0x20, 0x30, 0x23, 0x33, 0x25, 0x35];
+                    x64_sse38_op(a, ext_ops[sub - 1], dst_x, dst_x);
+                } else if sub <= 10 {
+                    if size == 1 { x64_sse_op(a, 0x66, 0x60, dst_x, dst_x); }
+                    if size <= 2 { x64_sse_op(a, 0x66, 0x61, dst_x, dst_x); }
+                    if size <= 4 { x64_pshufd(a, dst_x, dst_x, 0); }
+                    else { x64_sse_op(a, 0x66, 0x6C, dst_x, dst_x); }
+                }
+                vs.stack.push(VVal { kind: VK_XMM, reg: dst_x, .. });
+                return true, ip + 1;
+            }
+        }
 
         // v128.load (memory 0 or extra_off != 0, !spectre)
         if sub == 0 && (memory == 0 || extra_off != 0) && !spectre {
@@ -6104,16 +6883,32 @@ fn vs_step(
             }
         }
 
-        // v128.const
+        // v128.const (with zero-rhs fusion into immediately following i8x16.shuffle!)
         if sub == 12 {
+            let is_zero = ins.u64_val == 0 && ins.u64_val2 == 0;
+            if is_zero && ip + 1 < ins_end && m.insns[ip + 1].opcode == 0xFD0D {
+                let sh = m.insns[ip + 1];
+                let fused = vs_emit_shuffle(a, vs, offsets, sh.u64_val, sh.u64_val2, true, m, ip + 2, ins_end);
+                return true, ip + (if fused { 3 } else { 2 });
+            }
             let dst_x = vs_alloc_xmm(a, vs, offsets);
-            if ins.u64_val == 0 && ins.u64_val2 == 0 {
+            if is_zero {
                 x64_sse_op(a, 0x66, 0xEF, dst_x, dst_x); // pxor
             } else {
                 let ro = vs_add_v128_rodata(a, ins.u64_val, ins.u64_val2);
                 x64_movdqu_rip(a, dst_x, ro);
             }
-            vs.stack.push(VVal { kind: VK_XMM, reg: dst_x, .. });
+            vs.stack.push(VVal { kind: VK_XMM, reg: dst_x, is64: is_zero, .. });
+            return true, ip + 1;
+        }
+
+        // i8x16.shuffle (13) / i8x16.swizzle (14) directly in XMM via pshufd / palignr / punpck / pshufb
+        if sub == 13 {
+            let fused = vs_emit_shuffle(a, vs, offsets, ins.u64_val, ins.u64_val2, false, m, ip + 1, ins_end);
+            return true, ip + (if fused { 2 } else { 1 });
+        }
+        if sub == 14 {
+            vs_emit_swizzle(a, vs, offsets);
             return true, ip + 1;
         }
 
@@ -6154,6 +6949,7 @@ fn vs_step(
             let w = widths[sub - 15];
             let src = vs_pop_raw(a, vs, offsets);
             let dst_x = vs_alloc_xmm(a, vs, offsets);
+            var is_zero = false;
             if src.kind == VK_IMM {
                 var lane: u64 = src.imm;
                 if w == 1 { lane = (lane & 0xFF) * 0x0101010101010101; }
@@ -6161,19 +6957,35 @@ fn vs_step(
                 else if w == 4 { lane = (lane & 0xFFFFFFFF) | ((lane & 0xFFFFFFFF) << 32); }
                 if lane == 0 {
                     x64_sse_op(a, 0x66, 0xEF, dst_x, dst_x);
+                    is_zero = true;
                 } else {
                     let ro = vs_add_v128_rodata(a, lane, lane);
                     x64_movdqu_rip(a, dst_x, ro);
                 }
             } else {
                 let sr, sown = vs_vval_to_readonly(a, vs, offsets, src, w == 8);
-                x64_movq_xmm_gpr(a, dst_x, sr);
+                if w == 8 { x64_movq_xmm_gpr(a, dst_x, sr); }
+                else { x64_movd_xmm_gpr(a, dst_x, sr); }
                 if sown { vs_free_reg(vs, sr); }
                 if w == 1 { x64_sse_op(a, 0x66, 0x60, dst_x, dst_x); }
                 if w <= 2 { x64_sse_op(a, 0x66, 0x61, dst_x, dst_x); }
-                if w <= 4 { x64_sse_op(a, 0x66, 0x62, dst_x, dst_x); }
-                x64_sse_op(a, 0x66, 0x6C, dst_x, dst_x);
+                if w <= 4 { x64_pshufd(a, dst_x, dst_x, 0); }
+                else { x64_sse_op(a, 0x66, 0x6C, dst_x, dst_x); }
             }
+            vs.stack.push(VVal { kind: VK_XMM, reg: dst_x, is64: is_zero, .. });
+            return true, ip + 1;
+        }
+
+        // i8x16/i16x8/i32x4/f32x4.replace_lane (23, 26, 28, 32) directly in XMM via pinsrb / pinsrw / pinsrd
+        if sub == 23 || sub == 26 || sub == 28 || sub == 32 {
+            let val = vs_pop_raw(a, vs, offsets);
+            let vec = vs_pop_vec_raw(a, vs, offsets);
+            let dst_x = vs_vec_to_writable(a, vs, offsets, vec);
+            let vr, vown = vs_vval_to_readonly(a, vs, offsets, val, false);
+            if sub == 23 { x64_sse3a_op_imm(a, 0x20, dst_x, vr, ins.a as! u8); }
+            else if sub == 26 { x64_pinsrw(a, dst_x, vr, ins.a as! u8); }
+            else { x64_sse3a_op_imm(a, 0x22, dst_x, vr, ins.a as! u8); }
+            if vown { vs_free_reg(vs, vr); }
             vs.stack.push(VVal { kind: VK_XMM, reg: dst_x, .. });
             return true, ip + 1;
         }
@@ -6255,59 +7067,28 @@ fn vs_step(
                 }
             }
             let dst = vs_alloc_reg(a, vs, offsets);
-            if size == 8 || size == 4 {
-                let sx, sown = vs_vec_to_readonly(a, vs, offsets, v);
-                if size == 8 {
-                    if byte_off == 0 { x64_movq_gpr_xmm(a, dst, sx); }
-                    else { x64_pextrq(a, dst, sx, lane as! u8); }
-                } else {
-                    if byte_off == 0 { x64_movd_gpr_xmm(a, dst, sx); }
-                    else { x64_pextrd(a, dst, sx, lane as! u8); }
-                }
-                if sown { vs_free_xmm(vs, sx); }
-            } else if byte_off == 0 {
-                let sx, sown = vs_vec_to_readonly(a, vs, offsets, v);
-                x64_movd_gpr_xmm(a, dst, sx);
-                if sown { vs_free_xmm(vs, sx); }
-            } else {
-                let wx = vs_vec_to_writable(a, vs, offsets, v);
-                x64_sse_shift_imm(a, 0x73, 3, wx, byte_off as! u8); // psrldq
-                x64_movd_gpr_xmm(a, dst, wx);
-                vs_free_xmm(vs, wx);
-            }
-            if size == 1 {
-                if signed { x64_movsx_r8(a, false, dst, dst); }
-                else { x64_movzx_r8(a, dst, dst); }
+            let sx, sown = vs_vec_to_readonly(a, vs, offsets, v);
+            if size == 8 {
+                if byte_off == 0 { x64_movq_gpr_xmm(a, dst, sx); }
+                else { x64_pextrq(a, dst, sx, lane as! u8); }
+            } else if size == 4 {
+                if byte_off == 0 { x64_movd_gpr_xmm(a, dst, sx); }
+                else { x64_pextrd(a, dst, sx, lane as! u8); }
             } else if size == 2 {
+                x64_pextrw(a, dst, sx, lane as! u8);
                 if signed { x64_movsx_r16(a, false, dst, dst); }
-                else { x64_alu_ri(a, false, 4, dst, 0xFFFF); }
+            } else {
+                x64_pextrb(a, dst, sx, lane as! u8);
+                if signed { x64_movsx_r8(a, false, dst, dst); }
             }
+            if sown { vs_free_xmm(vs, sx); }
             vs.stack.push(VVal { kind: VK_REG, reg: dst, .. });
             return true, ip + 1;
         }
 
-        // i8x16/i16x8/i32x4.eq / ne (sub 35,36,45,46,55,56)
-        if sub == 35 || sub == 36 || sub == 45 || sub == 46 || sub == 55 || sub == 56 {
-            let size = ((sub - 35) / 10) as u8;
-            let is_ne = ((sub - 35) % 10) == 1;
-            let rhs = vs_pop_vec_raw(a, vs, offsets);
-            let rm = if rhs.kind == VK_XMM { vs_reg_bit(rhs.reg) } else { 0 };
-            let lhs = vs_pop_vec_raw(a, vs, offsets, rm);
-            var dst: u8 = 0;
-            if rhs.kind == VK_XMM && lhs.kind != VK_XMM {
-                dst = rhs.reg;
-                vs_emit_sse_bin_vval(a, vs, offsets, 0x74 + size, dst, lhs);
-            } else {
-                dst = vs_vec_to_writable(a, vs, offsets, lhs, rm);
-                vs_emit_sse_bin_vval(a, vs, offsets, 0x74 + size, dst, rhs);
-            }
-            if is_ne {
-                let ones = vs_alloc_xmm(a, vs, offsets, vs_reg_bit(dst));
-                x64_sse_op(a, 0x66, 0x76, ones, ones); // pcmpeqd ones, ones
-                x64_sse_op(a, 0x66, 0xEF, dst, ones);  // pxor dst, ones
-                vs_free_xmm(vs, ones);
-            }
-            vs.stack.push(VVal { kind: VK_XMM, reg: dst, .. });
+        // All vector comparisons: i8x16/i16x8/i32x4 (35..64), f32x4/f64x2 (65..76), i64x2 (214..219)
+        if (sub >= 35 && sub <= 76) || (sub >= 214 && sub <= 219) {
+            vs_emit_vec_cmp(a, vs, offsets, sub);
             return true, ip + 1;
         }
 
@@ -6315,10 +7096,7 @@ fn vs_step(
         if sub == 77 {
             let v = vs_pop_vec_raw(a, vs, offsets);
             let dst = vs_vec_to_writable(a, vs, offsets, v);
-            let ones = vs_alloc_xmm(a, vs, offsets, vs_reg_bit(dst));
-            x64_sse_op(a, 0x66, 0x76, ones, ones);
-            x64_sse_op(a, 0x66, 0xEF, dst, ones);
-            vs_free_xmm(vs, ones);
+            vs_invert_xmm(a, vs, offsets, dst);
             vs.stack.push(VVal { kind: VK_XMM, reg: dst, .. });
             return true, ip + 1;
         }
@@ -6335,24 +7113,23 @@ fn vs_step(
             return true, ip + 1;
         }
 
-        // v128.any_true (83) + fused br_if / if
+        // v128.bitselect (82)
+        if sub == 82 {
+            vs_emit_bitselect(a, vs, offsets);
+            return true, ip + 1;
+        }
+
+        // v128.any_true (83) via SSE4.1 ptest + fused br_if / if
         if sub == 83 {
             let v = vs_pop_vec_raw(a, vs, offsets);
             let sx, sown = vs_vec_to_readonly(a, vs, offsets, v);
-            let tmp = vs_alloc_xmm(a, vs, offsets, vs_reg_bit(sx));
-            let dst = vs_alloc_reg(a, vs, offsets);
-            x64_sse_op(a, 0x66, 0xEF, tmp, tmp); // pxor tmp, tmp
-            x64_sse_op(a, 0x66, 0x74, tmp, sx);  // pcmpeqb tmp, sx
-            x64_pmovmskb(a, dst, tmp);
-            vs_free_xmm(vs, tmp);
-            if sown { vs_free_xmm(vs, sx); }
             if ip + 1 < ins_end {
                 let next = m.insns[ip + 1];
                 if next.opcode == 0x0D {
                     let target = blocks[blocks.len - 1 - (next.a as i64)];
                     vs_flush(a, vs, offsets);
-                    x64_cmp_ri(a, false, dst, 0xFFFF);
-                    vs_free_reg(vs, dst);
+                    x64_sse38_op(a, 0x17, sx, sx); // ptest sx, sx
+                    if sown { vs_free_xmm(vs, sx); }
                     x64_jcc(a, CC_NE, if target.is_loop { target.start_lbl } else { target.end_lbl });
                     return true, ip + 2;
                 }
@@ -6360,17 +7137,83 @@ fn vs_step(
                     let el = x64_new_label(a);
                     let els = x64_new_label(a);
                     vs_flush(a, vs, offsets);
-                    x64_cmp_ri(a, false, dst, 0xFFFF);
-                    vs_free_reg(vs, dst);
+                    x64_sse38_op(a, 0x17, sx, sx); // ptest sx, sx
+                    if sown { vs_free_xmm(vs, sx); }
                     x64_jcc(a, CC_E, els);
                     blocks.push(X64Block { opcode: 0x04, start_lbl: -1, else_lbl: els, end_lbl: el, arity: 0, is_loop: false });
                     return true, ip + 2;
                 }
             }
-            x64_cmp_ri(a, false, dst, 0xFFFF);
+            let dst = vs_alloc_reg(a, vs, offsets);
+            x64_sse38_op(a, 0x17, sx, sx); // ptest sx, sx
+            if sown { vs_free_xmm(vs, sx); }
             x64_setcc(a, CC_NE, dst);
             x64_movzx_r8(a, dst, dst);
             vs.stack.push(VVal { kind: VK_REG, reg: dst, .. });
+            return true, ip + 1;
+        }
+
+        // f32x4.demote_f64x2_zero (94) / f64x2.promote_low_f32x4 (95)
+        if sub == 94 || sub == 95 {
+            let v = vs_pop_vec_raw(a, vs, offsets);
+            let sx, sown = vs_vec_to_readonly(a, vs, offsets, v);
+            let dst = if sown { sx } else { vs_alloc_xmm(a, vs, offsets, vs_reg_bit(sx)) };
+            x64_sse_op(a, if sub == 94 { 0x66 } else { 0 }, 0x5A, dst, sx);
+            vs.stack.push(VVal { kind: VK_XMM, reg: dst, .. });
+            return true, ip + 1;
+        }
+
+        // i8x16/i16x8/i32x4.abs (96, 128, 160) via SSSE3 pabsb/w/d
+        if sub == 96 || sub == 128 || sub == 160 {
+            let v = vs_pop_vec_raw(a, vs, offsets);
+            let sx, sown = vs_vec_to_readonly(a, vs, offsets, v);
+            let dst = if sown { sx } else { vs_alloc_xmm(a, vs, offsets, vs_reg_bit(sx)) };
+            let abs_op: u8 = if sub == 96 { 0x1C } else if sub == 128 { 0x1D } else { 0x1E };
+            x64_sse38_op(a, abs_op, dst, sx);
+            vs.stack.push(VVal { kind: VK_XMM, reg: dst, .. });
+            return true, ip + 1;
+        }
+
+        // i8x16/i16x8/i32x4/i64x2.neg (97, 129, 161, 193)
+        if sub == 97 || sub == 129 || sub == 161 || sub == 193 {
+            let v = vs_pop_vec_raw(a, vs, offsets);
+            let sx, sown = vs_vec_to_readonly(a, vs, offsets, v);
+            let dst = vs_alloc_xmm(a, vs, offsets, vs_reg_bit(sx));
+            let sub_op: u8 = if sub == 97 { 0xF8 } else if sub == 129 { 0xF9 } else if sub == 161 { 0xFA } else { 0xFB };
+            x64_sse_op(a, 0x66, 0xEF, dst, dst);
+            x64_sse_op(a, 0x66, sub_op, dst, sx);
+            if sown { vs_free_xmm(vs, sx); }
+            vs.stack.push(VVal { kind: VK_XMM, reg: dst, .. });
+            return true, ip + 1;
+        }
+
+        // Integer vector shifts: i8x16 const (107..109), i16x8 (139..141), i32x4 (171..173), i64x2 shl/shr_u (203, 205)
+        if ((sub >= 107 && sub <= 109) && vs.stack.len > 0 && vs.stack[vs.stack.len - 1].kind == VK_IMM)
+            || (sub >= 139 && sub <= 141) || (sub >= 171 && sub <= 173) || sub == 203 || sub == 205 {
+            vs_emit_vec_shift(a, vs, offsets, sub);
+            return true, ip + 1;
+        }
+
+        // SSE4.1 extend_low / extend_high (135..138, 167..170, 199..202)
+        if (sub >= 135 && sub <= 138) || (sub >= 167 && sub <= 170) || (sub >= 199 && sub <= 202) {
+            let group = (sub - 96) / 32; // 1=i16x8, 2=i32x4, 3=i64x2
+            let lane_op = sub % 32;      // 7=low_s, 8=high_s, 9=low_u, 10=high_u
+            let high = (lane_op & 1) == 0;
+            let signed = lane_op < 9;
+            let pmov_op: u8 = (if signed { 0x20 } else { 0x30 })
+                + (if group == 1 { 0 } else if group == 2 { 3 } else { 5 });
+            let v = vs_pop_vec_raw(a, vs, offsets);
+            if !high {
+                let sx, sown = vs_vec_to_readonly(a, vs, offsets, v);
+                let dst = if sown { sx } else { vs_alloc_xmm(a, vs, offsets, vs_reg_bit(sx)) };
+                x64_sse38_op(a, pmov_op, dst, sx);
+                vs.stack.push(VVal { kind: VK_XMM, reg: dst, .. });
+            } else {
+                let dst = vs_vec_to_writable(a, vs, offsets, v);
+                x64_sse_shift_imm(a, 0x73, 3, dst, 8); // psrldq dst, 8
+                x64_sse38_op(a, pmov_op, dst, dst);
+                vs.stack.push(VVal { kind: VK_XMM, reg: dst, .. });
+            }
             return true, ip + 1;
         }
 
@@ -6461,12 +7304,70 @@ fn vs_step(
             return true, ip + 1;
         }
 
-        // General SSE2 binary vector ops (pand, por, pxor, padd*, psub*, pmullw, etc.)
+        // f32x4 / f64x2 arithmetic (abs, neg, sqrt, add, sub, mul, div, pmin, pmax)
+        if sub >= 224 && sub <= 247 && sub != 226 && sub != 238 {
+            let fop = (sub - 224) % 12;
+            if fop != 8 && fop != 9 {
+                let wide = sub >= 236;
+                let prefix: u8 = if wide { 0x66 } else { 0 };
+                if fop <= 1 {
+                    let v = vs_pop_vec_raw(a, vs, offsets);
+                    let dst = vs_vec_to_writable(a, vs, offsets, v);
+                    let sign: u64 = if wide { 0x8000000000000000 } else { 0x8000000080000000 };
+                    let pat = if fop == 0 { ~sign } else { sign };
+                    x64_sse_rip(a, if fop == 0 { 0xDB } else { 0xEF }, dst, x64_add_v128_rodata(a, pat, pat));
+                    vs.stack.push(VVal { kind: VK_XMM, reg: dst, .. });
+                    return true, ip + 1;
+                }
+                if fop == 3 {
+                    let v = vs_pop_vec_raw(a, vs, offsets);
+                    let sx, sown = vs_vec_to_readonly(a, vs, offsets, v);
+                    let dst = if sown { sx } else { vs_alloc_xmm(a, vs, offsets, vs_reg_bit(sx)) };
+                    x64_sse_op(a, prefix, 0x51, dst, sx);
+                    vs.stack.push(VVal { kind: VK_XMM, reg: dst, .. });
+                    return true, ip + 1;
+                }
+                let rhs = vs_pop_vec_raw(a, vs, offsets);
+                let rm = if rhs.kind == VK_XMM { vs_reg_bit(rhs.reg) } else { 0 };
+                let lhs = vs_pop_vec_raw(a, vs, offsets, rm);
+                let lm = if lhs.kind == VK_XMM { vs_reg_bit(lhs.reg) } else { 0 };
+                var dst: u8 = 0;
+                if fop >= 10 {
+                    // SSE minps/maxps keep the second operand on equal/unordered; pass (rhs, lhs).
+                    dst = vs_vec_to_writable(a, vs, offsets, rhs, lm);
+                    let lx, lown = vs_vec_to_readonly(a, vs, offsets, lhs, vs_reg_bit(dst));
+                    x64_sse_op(a, prefix, if fop == 10 { 0x5D } else { 0x5F }, dst, lx);
+                    if lown { vs_free_xmm(vs, lx); }
+                } else {
+                    let codes: u8[4] = [0x58, 0x5C, 0x59, 0x5E];
+                    let comm = fop == 4 || fop == 6;
+                    if comm && rhs.kind == VK_XMM && lhs.kind != VK_XMM {
+                        dst = rhs.reg;
+                        let lx, lown = vs_vec_to_readonly(a, vs, offsets, lhs, vs_reg_bit(dst));
+                        x64_sse_op(a, prefix, codes[fop - 4], dst, lx);
+                        if lown { vs_free_xmm(vs, lx); }
+                    } else {
+                        dst = vs_vec_to_writable(a, vs, offsets, lhs, rm);
+                        let rx, rown = vs_vec_to_readonly(a, vs, offsets, rhs, vs_reg_bit(dst));
+                        x64_sse_op(a, prefix, codes[fop - 4], dst, rx);
+                        if rown { vs_free_xmm(vs, rx); }
+                    }
+                }
+                vs.stack.push(VVal { kind: VK_XMM, reg: dst, .. });
+                return true, ip + 1;
+            }
+        }
+
+        // General SSE2 & SSE4.1 binary vector ops (pand, por, pxor, padd*, psub*, pmull*, pmin*, pmax*, pmaddwd, pack*)
         let bin_op = x64_vec_binary(sub);
-        if bin_op != 0 {
+        let op38 = if bin_op == 0 { x64_vec_sse38_binary(sub) } else { 0 };
+        if bin_op != 0 || op38 != 0 {
+            let is38 = bin_op == 0;
+            let op_code = if is38 { op38 } else { bin_op };
             let is_comm = sub == 78 || sub == 80 || sub == 81 || sub == 110 || sub == 111 || sub == 112
-                || sub == 123 || sub == 142 || sub == 143 || sub == 144 || sub == 149
-                || sub == 155 || sub == 174 || sub == 186 || sub == 206;
+                || (sub >= 118 && sub <= 121) || sub == 123 || sub == 142 || sub == 143 || sub == 144
+                || sub == 149 || (sub >= 150 && sub <= 153) || sub == 155 || sub == 174
+                || (sub >= 181 && sub <= 186) || sub == 206;
             let rhs = vs_pop_vec_raw(a, vs, offsets);
             let rm = if rhs.kind == VK_XMM { vs_reg_bit(rhs.reg) } else { 0 };
             let lhs = vs_pop_vec_raw(a, vs, offsets, rm);
@@ -6475,14 +7376,14 @@ fn vs_step(
                 && m.insns[ip + 1].opcode == 0x21 && m.insns[ip + 1].a == lhs.local_idx
                 && !vs_vlocal_below(vs, lhs.local_idx, vs.stack.len) {
                 let dx = vs.vlocal_reg[lhs.local_idx] as! u8;
-                vs_emit_sse_bin_vval(a, vs, offsets, bin_op, dx, rhs);
+                vs_emit_sse_bin_vval(a, vs, offsets, op_code, dx, rhs, is38);
                 return true, ip + 2;
             }
             if is_comm && rhs.kind == VK_VLOCAL && vs.vlocal_reg[rhs.local_idx] >= 0 && ip + 1 < ins_end
                 && m.insns[ip + 1].opcode == 0x21 && m.insns[ip + 1].a == rhs.local_idx
                 && !vs_vlocal_below(vs, rhs.local_idx, vs.stack.len) {
                 let dx = vs.vlocal_reg[rhs.local_idx] as! u8;
-                vs_emit_sse_bin_vval(a, vs, offsets, bin_op, dx, lhs);
+                vs_emit_sse_bin_vval(a, vs, offsets, op_code, dx, lhs, is38);
                 return true, ip + 2;
             }
             // Direct pinned destination fusion: local.get A; rhs; op; local.set B (B pinned, B != rhs)
@@ -6500,17 +7401,17 @@ fn vs_step(
                         if cx >= 0 { x64_sse_op(a, 0x66, 0x6F, dx, cx as! u8); }
                         else { x64_movdqu_rm(a, dx, RBP, vs_local_disp(offsets, lhs.local_idx)); }
                     }
-                    vs_emit_sse_bin_vval(a, vs, offsets, bin_op, dx, rhs);
+                    vs_emit_sse_bin_vval(a, vs, offsets, op_code, dx, rhs, is38);
                     return true, ip + 2;
                 }
             }
             var dst: u8 = 0;
             if is_comm && rhs.kind == VK_XMM && lhs.kind != VK_XMM {
                 dst = rhs.reg;
-                vs_emit_sse_bin_vval(a, vs, offsets, bin_op, dst, lhs);
+                vs_emit_sse_bin_vval(a, vs, offsets, op_code, dst, lhs, is38);
             } else {
                 dst = vs_vec_to_writable(a, vs, offsets, lhs, rm);
-                vs_emit_sse_bin_vval(a, vs, offsets, bin_op, dst, rhs);
+                vs_emit_sse_bin_vval(a, vs, offsets, op_code, dst, rhs, is38);
             }
             vs.stack.push(VVal { kind: VK_XMM, reg: dst, .. });
             return true, ip + 1;
@@ -6638,6 +7539,8 @@ fn vs_emit_hr_load(
     extra_off: i32,
     memory64: bool,
     addr_zext32: bool = false,
+    dst_vlocal: i32 = -1,
+    dst_vtee: bool = false,
 ) {
     let addr = vs_pop_raw(a, vs, offsets);
     var areg: u8 = 0;
@@ -6661,6 +7564,16 @@ fn vs_emit_hr_load(
     }
     let op = ins.opcode;
     if op == 0xfd00 {
+        if dst_vlocal >= 0 {
+            let tidx = dst_vlocal as u32;
+            if vs.stack.len > 0 { vs_detach_vlocal(a, vs, offsets, tidx); }
+            let txr = vs.vlocal_reg[tidx] as! u8;
+            x64_movdqu_idx_d(a, txr, base_reg, areg, disp);
+            vs_free_reg(vs, base_reg);
+            if aown { vs_free_reg(vs, areg); }
+            if dst_vtee { vs.stack.push(VVal { kind: VK_VLOCAL, local_idx: tidx, .. }); }
+            return;
+        }
         let dst_x = vs_alloc_xmm(a, vs, offsets);
         x64_movdqu_idx_d(a, dst_x, base_reg, areg, disp);
         vs_free_reg(vs, base_reg);

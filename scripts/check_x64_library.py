@@ -375,6 +375,125 @@ int main(int argc, char **argv) {
     print("Multi-cursor variable-step host_ro loop versioning and multi-exit slice-trap hoisting passed on both x64 and C producers", flush=True)
 
 
+def check_simd_shuffle_lowering(oracle, aot, tmp):
+    """Verify in-register x64 SIMD shuffle, swizzle, cmp, shift, mul and bitselect parity."""
+    def leb_u32(v):
+        out = bytearray()
+        while True:
+            b = v & 0x7F
+            v >>= 7
+            out.append(b | (0x80 if v else 0))
+            if not v:
+                return bytes(out)
+
+    def sec(sid, payload):
+        return bytes([sid]) + leb_u32(len(payload)) + payload
+
+    def vconst(bs):
+        assert len(bs) == 16
+        return bytes([0xFD, 0x0C]) + bytes(bs)
+
+    def shuf(lanes):
+        assert len(lanes) == 16
+        return bytes([0xFD, 0x0D]) + bytes(lanes)
+
+    # Locals: 0=len(i64), 1=pos(i32), 2=end(i32), 3=acc(i64),
+    #         4=v, 5=digits, 6=w0, 7=w1, 8=t0, 9=t1, 10=zero, 11=weights (all v128)
+    body = bytearray()
+    body += bytes([3, 2, 0x7F, 1, 0x7E, 8, 0x7B])
+    body += vconst([0] * 16) + bytes([0x21, 10])
+    body += vconst([100, 0, 10, 0, 1, 0, 0, 0, 100, 0, 10, 0, 1, 0, 0, 0]) + bytes([0x21, 11])
+    body += bytes([0x20, 0, 0xA7, 0x41, 16, 0x6B, 0x21, 2])  # end = wrap(len) - 16
+    body += bytes([0x02, 0x40, 0x03, 0x40])  # block; loop
+    body += bytes([0x20, 1, 0x20, 2, 0x4B, 0x0D, 1])  # br_if done (pos >u end)
+    body += bytes([0x20, 1, 0xFD, 0x00, 0x40, 1, 0, 0x21, 4])  # v = v128.load mem1(pos)
+    # 1. Single-source pshufb + i8x16.sub
+    body += bytes([0x20, 4, 0x20, 4]) + shuf([1, 2, 4, 5, 9, 10, 12, 13, 1, 2, 4, 5, 9, 10, 12, 13])
+    body += vconst([48] * 16) + bytes([0xFD, 0x71, 0x21, 5])  # digits
+    # 2. Zero-operand pshufb
+    body += bytes([0x20, 5]) + vconst([0] * 16) + shuf([0, 16, 1, 16, 2, 16, 16, 16, 4, 16, 5, 16, 6, 16, 16, 16]) + bytes([0x21, 6])
+    # 3. Zero-operand pmovzxbw + psrldq + pslldq
+    body += bytes([0x20, 5]) + vconst([0] * 16) + shuf([0, 16, 1, 16, 2, 16, 3, 16, 4, 16, 5, 16, 6, 16, 7, 16])
+    body += vconst([0] * 16) + shuf([3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 16, 16])
+    body += vconst([0] * 16) + shuf([16, 16, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13])
+    body += bytes([0x20, 6, 0xFD, 0xAE, 0x01, 0x21, 6])  # w0 += shifted
+    # 4. Two-source pshufb + pshufd + palignr
+    body += bytes([0x20, 4, 0x20, 5]) + shuf([0, 16, 8, 20, 1, 17, 9, 21, 2, 18, 10, 22, 4, 19, 12, 23]) + bytes([0x21, 7])
+    body += bytes([0x20, 7, 0x20, 7]) + shuf([4, 5, 6, 7, 0, 1, 2, 3, 12, 13, 14, 15, 8, 9, 10, 11]) + bytes([0x21, 7])
+    body += bytes([0x20, 7, 0x20, 6]) + shuf([3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]) + bytes([0x21, 7])
+    # 5. punpcklbw + pmaddwd x2
+    body += bytes([0x20, 5, 0x20, 10]) + shuf([0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23]) + bytes([0x21, 8])
+    body += bytes([0x20, 6, 0x20, 11, 0xFD, 0xBA, 0x01, 0x20, 8, 0x20, 11, 0xFD, 0xBA, 0x01, 0xFD, 0xAE, 0x01, 0x21, 6])
+    # 6. swizzle + i8x16.gt_s + bitselect + i32x4.mul + i32x4.shr_u
+    body += bytes([0x20, 4]) + vconst([1, 2, 4, 16, 9, 10, 12, 200, 0, 15, 3, 17, 5, 6, 7, 255]) + bytes([0xFD, 0x0E])
+    body += bytes([0x20, 7, 0x20, 4]) + vconst([48] * 16) + bytes([0xFD, 0x27, 0xFD, 0x52, 0x21, 9])
+    body += bytes([0x20, 9, 0x20, 11, 0xFD, 0xB5, 0x01, 0x41, 16, 0xFD, 0xAD, 0x01, 0x20, 6, 0xFD, 0xAE, 0x01, 0x21, 6])
+    # Accumulate all 4 i32 lanes into acc
+    body += bytes([0x20, 3, 0x20, 6, 0xFD, 0x1B, 0, 0x20, 6, 0xFD, 0x1B, 1, 0x6A,
+                   0x20, 6, 0xFD, 0x1B, 2, 0x20, 6, 0xFD, 0x1B, 3, 0x6A, 0x6A, 0xAC, 0x7C, 0x21, 3])
+    body += bytes([0x20, 1, 0x41, 16, 0x6A, 0x21, 1, 0x0C, 0, 0x0B, 0x0B, 0x20, 3, 0x0B])
+
+    ex = bytearray([2])
+    for name, kind, idx in (("parse_simd", 0x00, 0), ("squid:host_ro", 0x02, 1)):
+        nb = name.encode()
+        ex += leb_u32(len(nb)) + nb + bytes([kind]) + leb_u32(idx)
+    wasm = tmp / "simd_shuf.wasm"
+    wasm.write_bytes(
+        b"\0asm\x01\0\0\0"
+        + sec(1, bytes([1, 0x60, 1, 0x7E, 1, 0x7E]))
+        + sec(3, bytes([1, 0]))
+        + sec(5, bytes([2, 0x01, 1, 1, 0x01, 0, 16]))
+        + sec(7, bytes(ex))
+        + sec(10, bytes([1]) + leb_u32(len(body)) + body)
+    )
+    drv_c = tmp / "simd_shuf.c"
+    drv_c.write_text(r"""
+#include <dlfcn.h>
+#include <stdint.h>
+#include <stdio.h>
+typedef void *(*NewFn)(void *, void *, uint64_t, uint8_t *);
+typedef void (*DropFn)(void *);
+typedef int32_t (*BindRoFn)(void *, uint32_t, const uint8_t *, size_t);
+typedef int32_t (*UnbindRoFn)(void *, uint32_t);
+typedef int32_t (*CallFn)(void *, const uint8_t *, size_t, uint64_t, uint64_t *, uint8_t *);
+int main(int argc, char **argv) {
+    uint8_t buf[65536];
+    for (size_t i = 0; i < sizeof(buf); i++) buf[i] = (uint8_t)('0' + ((i * 17u + 3u) % 40u));
+    uint64_t first = 0;
+    for (int i = 1; i < argc; i++) {
+        void *dl = dlopen(argv[i], RTLD_NOW);
+        if (!dl) { fprintf(stderr, "dlopen %s: %s\n", argv[i], dlerror()); return 2; }
+        NewFn fnew = (NewFn)dlsym(dl, "wtime_aot_new");
+        DropFn fdrop = (DropFn)dlsym(dl, "wtime_aot_drop");
+        BindRoFn fbind = (BindRoFn)dlsym(dl, "wtime_aot_bind_ro_memory");
+        UnbindRoFn funbind = (UnbindRoFn)dlsym(dl, "wtime_aot_unbind_ro_memory");
+        CallFn fcall = (CallFn)dlsym(dl, "wtime_aot_call_export");
+        uint8_t trap = 0; uint64_t res = 0;
+        void *h = fnew(NULL, NULL, 0, &trap);
+        if (!h || fbind(h, 1, buf, sizeof(buf)) != 0) return 3;
+        if (fcall(h, (const uint8_t *)"parse_simd", 10, (uint64_t)sizeof(buf), &res, &trap) != 0) return 4;
+        if (i == 1) first = res;
+        else if (res != first) { fprintf(stderr, "mismatch %llu != %llu\n", (unsigned long long)res, (unsigned long long)first); return 5; }
+        funbind(h, 1); fdrop(h); dlclose(dl);
+    }
+    return 0;
+}
+""")
+    drv = tmp / "simd_shuf_drv"
+    subprocess.run(["cc", "-O1", "-o", drv, drv_c, "-ldl"], check=True, timeout=60)
+    sos = []
+    for label, compiler in (("oracle", oracle), ("goose", aot)):
+        so = tmp / f"simd_shuf_{label}.so"
+        subprocess.run([compiler, wasm, "--backend", "x64", "--cdylib", "-o", so], check=True, timeout=60)
+        sos.append(so)
+    subprocess.run([drv, *sos], check=True, timeout=60)
+    dis = subprocess.check_output(["objdump", "-d", sos[1]], text=True, env=dict(os.environ, LC_ALL="C"))
+    for mn in ("pshufb", "pshufd", "palignr", "punpcklbw", "pmovzxbw", "psrldq", "pslldq", "pmaddwd", "pmulld"):
+        if f"\t{mn}" not in dis:
+            raise AssertionError(f"missing expected in-register SIMD instruction {mn} in Goose x64 output")
+    print("In-register x64 SIMD shuffle/swizzle/shift/mul/bitselect parity and codegen checks passed", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("reference", type=Path)
@@ -389,6 +508,7 @@ def main():
         check(args.reference.resolve(), args.oracle.resolve(), args.aot.resolve(), tmp)
         check_views(args.reference.resolve(), args.oracle.resolve(), args.aot.resolve(), tmp)
         check_host_ro_var_step(args.reference.resolve(), args.oracle.resolve(), args.aot.resolve(), tmp)
+        check_simd_shuffle_lowering(args.oracle.resolve(), args.aot.resolve(), tmp)
         if args.runner:
             reference_runner = args.reference / "tools/wtime-component-host/target/debug/wtime-run"
             compare_rejection((reference_runner, args.runner), ["compile", tmp / "ok.wasm",

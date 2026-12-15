@@ -49,6 +49,8 @@ fn x64_vec_binary(sub: u16) -> u8 {
     if sub == 113 { return 0xf8; }
     if sub == 114 { return 0xe8; }
     if sub == 115 { return 0xd8; }
+    if sub == 119 { return 0xda; } // pminub
+    if sub == 121 { return 0xde; } // pmaxub
     if sub == 142 { return 0xfd; } // paddw
     if sub == 143 { return 0xed; }
     if sub == 144 { return 0xdd; }
@@ -56,10 +58,26 @@ fn x64_vec_binary(sub: u16) -> u8 {
     if sub == 146 { return 0xe9; }
     if sub == 147 { return 0xd9; }
     if sub == 149 { return 0xd5; } // pmullw
+    if sub == 150 { return 0xea; } // pminsw
+    if sub == 152 { return 0xee; } // pmaxsw
     if sub == 174 { return 0xfe; } // paddd
     if sub == 177 { return 0xfa; }
     if sub == 206 { return 0xd4; } // paddq
     if sub == 209 { return 0xfb; }
+    return 0;
+}
+
+fn x64_vec_sse38_binary(sub: u16) -> u8 {
+    if sub == 118 { return 0x38; } // pminsb
+    if sub == 120 { return 0x3c; } // pmaxsb
+    if sub == 134 { return 0x2b; } // packusdw
+    if sub == 151 { return 0x3a; } // pminuw
+    if sub == 153 { return 0x3e; } // pmaxuw
+    if sub == 181 { return 0x40; } // pmulld
+    if sub == 182 { return 0x39; } // pminsd
+    if sub == 183 { return 0x3b; } // pminud
+    if sub == 184 { return 0x3d; } // pmaxsd
+    if sub == 185 { return 0x3f; } // pmaxud
     return 0;
 }
 
@@ -93,7 +111,16 @@ fn x64_vector(a: X64Asm&, ins: wdec::Instruction, wide: bool, trap_lbl: i64, spe
         if sub >= 35 && sub <= 76 { vec_compare(a,sub); return true; }
         if vec_float(a,sub) { return true; }
         let op = x64_vec_binary(sub);
-        if op == 0 { return vec_integer(a,sub); }
+        if op == 0 {
+            let op38 = x64_vec_sse38_binary(sub);
+            if op38 == 0 { return vec_integer(a,sub); }
+            x64_vec_stack(a, false, 1, 0);
+            x64_vec_stack(a, false, 0, 16);
+            x64_add_ri(a, true, RSP, 16);
+            x64_sse38_op(a, op38, 0, 1);
+            x64_vec_stack(a, true, 0, 0);
+            return true;
+        }
         x64_vec_stack(a, false, 1, 0);
         x64_vec_stack(a, false, 0, 16);
         x64_add_ri(a, true, RSP, 16);
@@ -313,32 +340,51 @@ fn vec_memory(a: X64Asm&, ins: wdec::Instruction, wide: bool, trap: i64, spectre
     x64_vec_stack(a,true,0,0);
 }
 
-// Stage results below both operands because the same source byte may
-// be selected more than once. Out-of-range swizzle indices produce zero.
+// In-register SSSE3 pshufb shuffle/swizzle for non-vreg stack fallback.
 fn vec_shuffle(a: X64Asm&, ins: wdec::Instruction) {
-    x64_sub_ri(a,true,RSP,16);
-    for j in 16 {
-        let off = j as i32;
-        if ins.opcode == 0xfd0d {
+    x64_vec_stack(a, false, 1, 0);
+    x64_vec_stack(a, false, 0, 16);
+    x64_add_ri(a, true, RSP, 16);
+    if ins.opcode == 0xfd0d {
+        var ma_lo: u64 = 0x8080808080808080;
+        var ma_hi: u64 = 0x8080808080808080;
+        var mb_lo: u64 = 0x8080808080808080;
+        var mb_hi: u64 = 0x8080808080808080;
+        var uses_a = false;
+        var uses_b = false;
+        for j in 16 {
             let word = if j < 8 { ins.u64_val } else { ins.u64_val2 };
-            let index = ((word >> (8*(j%8)))&31) as i32;
-            vec_read(a,1,RAX,RSP,16+(index^16));
-        } else {
-            vec_read(a,1,RCX,RSP,16+off);
-            x64_mov_rr(a,false,RDX,RCX);
-            x64_mov_ri32(a,RAX,15);
-            x64_and_rr(a,false,RDX,RAX);
-            x64_add_ri(a,true,RDX,32);
-            x64_load_idx8_zx(a,RAX,RSP,RDX);
-            x64_cmp_ri(a,false,RCX,16);
-            a.code.append("\x19\xc9"); // sbb ecx,ecx
-            x64_and_rr(a,false,RAX,RCX);
+            let idx = (word >> (8 * (j & 7))) & 31;
+            let shift = 8 * (j & 7);
+            let clr = ~((0xFF as u64) << shift);
+            if idx < 16 {
+                uses_a = true;
+                if j < 8 { ma_lo = (ma_lo & clr) | (idx << shift); }
+                else { ma_hi = (ma_hi & clr) | (idx << shift); }
+            } else {
+                uses_b = true;
+                let bi = idx - 16;
+                if j < 8 { mb_lo = (mb_lo & clr) | (bi << shift); }
+                else { mb_hi = (mb_hi & clr) | (bi << shift); }
+            }
         }
-        vec_write(a,1,RSP,off,RAX);
+        if !uses_b {
+            x64_sse38_rip(a, 0x00, 0, x64_add_v128_rodata(a, ma_lo, ma_hi));
+            x64_vec_stack(a, true, 0, 0);
+        } else if !uses_a {
+            x64_sse38_rip(a, 0x00, 1, x64_add_v128_rodata(a, mb_lo, mb_hi));
+            x64_vec_stack(a, true, 1, 0);
+        } else {
+            x64_sse38_rip(a, 0x00, 0, x64_add_v128_rodata(a, ma_lo, ma_hi));
+            x64_sse38_rip(a, 0x00, 1, x64_add_v128_rodata(a, mb_lo, mb_hi));
+            x64_sse_op(a, 0x66, 0xEB, 0, 1);
+            x64_vec_stack(a, true, 0, 0);
+        }
+        return;
     }
-    x64_vec_stack(a,false,0,0);
-    x64_add_ri(a,true,RSP,32);
-    x64_vec_stack(a,true,0,0);
+    x64_sse_rip(a, 0xDC, 1, x64_add_v128_rodata(a, 0x7070707070707070, 0x7070707070707070));
+    x64_sse38_op(a, 0x00, 0, 1);
+    x64_vec_stack(a, true, 0, 0);
 }
 
 fn vec_reduce(a: X64Asm&, size: i32, mask: bool) {

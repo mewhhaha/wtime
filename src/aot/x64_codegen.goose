@@ -713,7 +713,19 @@ fn x64_compile_func_body(
                 let ridx = hr_find_read(hr, rel);
                 if ridx >= 0 {
                     let prev_add = ip > hr_base && m.insns[ip - 1].opcode == 0x6A && v_st.stack.len > 0;
-                    vs_emit_hr_load(a, v_st, offsets, ins, x64_extra_offset(a, hr.reads[ridx].memory), memory64, prev_add);
+                    var hr_dst_lid: i32 = -1;
+                    var hr_tee = false;
+                    if ins.opcode == 0xfd00 && ip + 1 < hr_end_ip {
+                        let n1 = m.insns[ip + 1];
+                        if (n1.opcode == 0x21 || n1.opcode == 0x22)
+                            && vs_is_v128_local(offsets, n1.a) && !v_st.local_forward[n1.a]
+                            && v_st.vlocal_reg[n1.a] >= 0 && (vs_insn_live(v_st, ip + 1) & IL_DEAD_DEF) == 0 {
+                            hr_dst_lid = n1.a as i32;
+                            hr_tee = n1.opcode == 0x22;
+                        }
+                    }
+                    vs_emit_hr_load(a, v_st, offsets, ins, x64_extra_offset(a, hr.reads[ridx].memory), memory64, prev_add, hr_dst_lid, hr_tee);
+                    if hr_dst_lid >= 0 { skip_until = ip + 2; }
                     continue;
                 }
             }
@@ -2517,6 +2529,7 @@ fn x64_merge_parallel_chunks(
         let nfixups = binary::u32le(chunk, 33) as i64;
 
         x64_align16(a);
+        while (a.rodata.len & 15) != 0 { a.rodata.push(0); }
         let code_base = a.code.len;
         let ro_base = a.rodata.len;
         let bodies_off: i64 = 37;
