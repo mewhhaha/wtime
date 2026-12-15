@@ -41,7 +41,11 @@ def capture(source, trace, work):
     gc.write_text(code.replace(needle, hook + needle))
     env = dict(os.environ, WTIME_TRACE_DIR=str(trace), WTIME_AOT_REQUIRE_NATIVE_TESTS="1",
                CARGO_TARGET_DIR=str(work / "target"))
-    subprocess.run(["cargo", "test", "--locked", "--lib", "x64::tests_oracle::"],
+    # Other tests spawning subprocesses can temporarily inherit the writer
+    # of gc_stress.bin between fork and exec, causing ETXTBSY at launch.
+    # Serialize the reference harness only. Keep the full oracle filter.
+    subprocess.run(["cargo", "test", "--locked", "--lib", "x64::tests_oracle::",
+                    "--", "--test-threads=1"],
                    cwd=crate, env=env, check=True, timeout=600)
 
 
