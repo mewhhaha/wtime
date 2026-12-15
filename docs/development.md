@@ -1294,7 +1294,9 @@ Use `get_typed_func` to check a parameter list and result type against an export
 | `leave` | `remediation_regressions.rs` | Rejected callbacks during allocation and post-return, then successful calls after both traps |
 | `typed` | `wasi_http_sockets_async.rs` | Exact type lookup and mismatches, interface calls, string and byte arguments, option, result and tuple values |
 
-These use the Goose interpreter and synchronous component API. The Rust host also tests native typed calls, allocation behavior and asynchronous calls. Wide flags and single-slot aggregate returns still need work.
+The same Goose client checks all 13 fixtures in the interpreter and on Linux x64 with native bundles from each compiler. Run `python3 -B scripts/test.py` for raw inputs and Goose bundles. Run `python3 -B scripts/check_precompiled.py "$RUST" --bin-dir build --wtime-aot "$WTIME_AOT_BIN"` for Rust bundles. The four negative cases require validation failures. The nine positive cases require a loaded native module when using a bundle. For the two forbidden callbacks in `leave`, the native error must name the failing frame (`cabi_realloc` or `post_ret`) and preserve the interpreter diagnostic. The native offsets differ between producers. A subsequent call must succeed after each trap.
+
+These calls use the synchronous component API. The Rust host also tests native typed calls, allocation behavior and asynchronous calls. Wide flags and single-slot aggregate returns still need work.
 
 On Linux x64 the [command runner](../src/wtime_run.goose) validates raw components and compiles their core modules into a single in-memory native plan. This needs no disk cache or temporary bundle. The direct bootstrap executable still uses the interpreter. This change applies to component commands, leaving HTTP serving and raw Preview 1 commands unchanged. External native images still require explicit trust.
 

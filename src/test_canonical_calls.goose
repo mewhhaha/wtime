@@ -16,6 +16,9 @@ import component.strings;
 import component.validation_canon;
 import component.instance;
 import component.error;
+import component.binary;
+import component.native;
+import wasi.store_component;
 
 fn check(ok: bool, label: const u8[:]) {
     if !ok { print("canonical ABI: ", label); exit(1); }
@@ -117,7 +120,7 @@ fn nested(inst: wcomp::ComponentInstance&) -> wcomp::ComponentVal {
         text(inst, "one"), text(inst, "two"), text(inst, "three"), text(inst, "four")]);
 }
 
-fn exercise(eng: wrt::Engine&, l: wcomp::ComponentLinker&, raw: const u8[:], test: const u8[:], rec: i64) {
+fn exercise(eng: wrt::Engine&, l: wcomp::ComponentLinker&, raw: const u8[:], test: const u8[:], rec: i64, native: bool) {
     var s = wrt::Store {};
     wrt::store_init(s, eng);
     var bindings = wcomp::ComponentLinker {};
@@ -125,16 +128,33 @@ fn exercise(eng: wrt::Engine&, l: wcomp::ComponentLinker&, raw: const u8[:], tes
     var inst = wcomp::ComponentInstance { bindings: bindings, resources: resources, .. };
     var limits = wcomp::ComponentLimits {};
     if starts_with(test, "rollback-") { limits.max_string_bytes = 4; }
-    let e = wcomp::instantiate_component(eng, s, l, raw, inst, limits) { event, params, out =>
-        let _ = event; let _ = params; let _ = out;
-        wcomp::link_error("unexpected start call")
-    };
+    var e = wcomp::ComponentError {};
+    var c = wcomp::Component {};
+    var imports = wcomp::ComponentLinker {};
+    var plan = wcomp::ComponentPre { component: c, host: imports, limits: limits, .. };
+    if native {
+        var msg: u8[>..] = [];
+        check(wwasi::load_trusted_component(eng,raw,wrt::ExecutionLimits {},false,plan,msg),msg);
+        e = wcomp::prelink_component(eng,l,plan);
+        if e.kind == wcomp::ComponentErrorKind.None {
+            e = wcomp::instantiate_prepared(eng,s,plan,inst) { event, params, out =>
+                wcomp::link_error("unexpected native start call")
+            };
+        }
+    } else {
+        e = wcomp::instantiate_component(eng, s, l, raw, inst, limits) { event, params, out =>
+            wcomp::link_error("unexpected start call")
+        };
+    }
     if starts_with(test, "bad-") {
         check(e.kind == wcomp::ComponentErrorKind.Validation, test);
+        if native { wcomp::release_native(inst); }
         return;
     }
     success(e);
+    if native { check(inst.native_modules.len > 0, "missing native instance"); }
     var calls: i64 = 0;
+    var leave_traps: i64 = 0;
     let none: wcomp::ComponentVal[0] = [];
     fn call(name: const u8[:], inputs: const wcomp::ComponentVal[:], blocked: bool = false, iface: const u8[:] = "") -> wcomp::ComponentVal {
         var result = wcomp::ComponentVal {};
@@ -153,7 +173,16 @@ fn exercise(eng: wrt::Engine&, l: wcomp::ComponentLinker&, raw: const u8[:], tes
             check(err.kind == wcomp::ComponentErrorKind.LimitExceeded, "oversized string");
         } else if blocked {
             check(err.kind == wcomp::ComponentErrorKind.CanonicalAbi, name);
-            if test == "leave" { check(err.message == "cannot leave component instance", name); }
+            if test == "leave" {
+                let message = "cannot leave component instance";
+                if native {
+                    let frame = if leave_traps == 0 { "func[1] `cabi_realloc`+" } else { "func[2] `post_ret`+" };
+                    check(wcomp::component_display_text(err.message) == message &&
+                        find(err.message,"\nwasm backtrace:\n    0: module[1]+") >= 0 &&
+                        find(err.message,frame) >= 0, err.message);
+                } else { check(err.message == message, name); }
+                leave_traps += 1;
+            }
         }
         else { success(err); }
         return result;
@@ -296,20 +325,26 @@ fn exercise(eng: wrt::Engine&, l: wcomp::ComponentLinker&, raw: const u8[:], tes
             let _ = call("set-modes", [zero,zero]);
             check(call("echo-len", [text(inst, "ok")]).bits == 102, "ping after trap");
         }
-        check(calls == 4, "forbidden callback ran");
+        check(leave_traps == 2 && calls == 4, "forbidden callback ran");
     } else { exit(2); }
+    if native {
+        check(!inst.native_poll.waiting && inst.native_depth == 0, "retained native call");
+        wcomp::release_native(inst);
+    }
 }
 
 fn main() {
     let argv = args();
+    let native = argv.len > 2 && argv[1] == "--allow-precompiled";
+    let at = if native { 2 } else { 1 };
     for test in ["spilled","strings","compact","nested","leave","primitive","typed","bad-lift","bad-post","bad-alloc","bad-lower","rollback-lift","rollback-lower"] {
-        if argv.len == 3 && argv[2] != test { continue; }
+        if argv.len == at+2 && argv[at+1] != test { continue; }
         var pool = wdec::Module {};
         var eng = wrt::Engine { pool: pool, .. };
         let _ = wrt::engine_init(eng, wtype::config_all_phase3());
         var l = wcomp::ComponentLinker {};
         var path: u8[>..] = [];
-        format(path, argv[1], "/", test, ".wasm");
+        format(path, argv[at], "/", test, if native { ".cwasm" } else { ".wasm" });
         var raw: u8[>..] = [];
         check(read_file(path, raw), test);
         var rec: i64 = 0;
@@ -331,8 +366,8 @@ fn main() {
             let params: i64[0] = [];
             success(wcomp::linker_func(l, 0, "ping", params, wcomp::U32, 2));
         }
-        exercise(eng, l, raw, test, rec);
-        if test == "strings" { exercise(eng, l, raw, "second", 0); }
+        exercise(eng, l, raw, test, rec, native);
+        if test == "strings" { exercise(eng, l, raw, "second", 0, native); }
         print("passed ", test);
     }
 }

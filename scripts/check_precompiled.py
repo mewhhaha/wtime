@@ -10,7 +10,7 @@ import subprocess
 import tempfile
 from unittest.mock import patch
 
-from test import ROOT, build_linux_test, build_test, check_native_async, stream_inputs
+from test import ROOT, build_linux_test, build_test, check_canonical_calls, check_native_async, stream_inputs
 
 INPUTS = ROOT / "tests/fixtures/precompiled"
 
@@ -1073,6 +1073,7 @@ if __name__ == "__main__":
             compare_cli(tmp, debug / "wtime-run", args.bin_dir / "wtime-run", args.bin_dir / "wtime-conformance", goose=True)
             from check_http import check_concurrent_command
             check_async_reference(tmp, debug.parent.parent)
+            check_canonical_calls(tmp, args.goosew, args.wtime_aot, debug / "wtime-run")
             check_native_async(tmp, build_linux_test(tmp, "component_async", args.goosew, args.wtime_aot),
                                debug / "wtime-run")
             check_concurrent_command(build_linux_test(tmp, "preview2_concurrent", args.goosew, args.wtime_aot),

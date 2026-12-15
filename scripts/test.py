@@ -1150,12 +1150,29 @@ def test_component_execution(tmp: Path, goosew: str, bootstrap: str) -> None:
     binary.write_bytes((ROOT / "tests/fixtures/conformance/spin.wasm").read_bytes())
     run([str(harness), "--allow-files", str(tmp), "--", str(binary), "spin"])
     print(f"  [PASS] {count+1} linking, invocation, fuel and resource scenarios on {len(cases)+1} Rust component binaries")
-    canonical = build_test(tmp, "canonical_calls", goosew, bootstrap)
+    check_canonical_calls(tmp, goosew, bootstrap)
+
+
+def check_canonical_calls(tmp: Path, goosew: str, bootstrap: str, runner: Path | None = None) -> None:
+    """Run identical Canonical ABI assertions on raw components or one producer's bundles."""
     fixtures = ROOT / "tests/fixtures/component"
-    result = run([str(canonical), "--allow-files", str(fixtures), "--", str(fixtures)])
-    passed = {line.removeprefix("passed ") for line in result.stdout.splitlines() if line.startswith("passed ")}
-    assert passed == {f.stem for f in fixtures.glob("*.wasm")}, result.stdout
-    print(f"  [PASS] {len(passed)} canonical ABI components with indirect calls, strings, signatures and rollback")
+    sources = sorted(fixtures.glob("*.wasm"))
+    inputs = fixtures
+    flags = []
+    mode = "interpreter"
+    if runner is not None:
+        inputs = tmp / "canonical-bundles"
+        inputs.mkdir()
+        flags = ["--allow-precompiled"]
+        mode = f"native bundles from {runner}"
+        for src in sources:
+            run([str(runner), "compile", str(src), "-o", str(inputs / (src.stem + ".cwasm"))])
+    builder = build_test if runner is None else build_linux_test
+    canonical = builder(tmp, "canonical_calls", goosew, bootstrap)
+    result = run([str(canonical), "--allow-files", str(inputs), "--", *flags, str(inputs)])
+    passed = sorted(line.removeprefix("passed ") for line in result.stdout.splitlines())
+    assert passed == sorted(src.stem for src in sources), result.stdout
+    print(f"  [PASS] {len(passed)} canonical ABI components with indirect calls, strings, signatures and rollback ({mode})")
 
 
 def test_wtime_wasi_and_run(build_dir: Path, tmp: Path) -> None:
@@ -1575,6 +1592,7 @@ def main() -> int:
         check_raw_async(tmp, async_calls)
         print("  [PASS] async lowering, callbacks, pending reads, host yields, nested handles and rollback")
         if native:
+            check_canonical_calls(tmp, goosew, bootstrap, build_dir / "wtime-run")
             check_native_async(tmp, async_calls, build_dir / "wtime-run")
         command = run([sys.executable, "-B", "scripts/check_component_commands.py",
                        "--runner", str(build_dir / "wtime-run"), *(["--native"] if native else [])])
