@@ -54,6 +54,53 @@ def check_serve_errors(runner):
         ), message
 
 
+def check_concurrent_command(harness):
+    def respond(conn, index):
+        with conn:
+            conn.settimeout(4)
+            data = bytearray()
+            while b"\r\n\r\n" not in data:
+                chunk = conn.recv(4096)
+                assert chunk and len(data) < 65536, data
+                data.extend(chunk)
+            assert data.startswith(b"GET /slow HTTP/1.1\r\n"), data
+            start = time.monotonic()
+            time.sleep(0.08)
+            conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\n"
+                         + f"async-ok-{index}".encode())
+            return start, time.monotonic()
+
+    with tempfile.TemporaryDirectory() as td, socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        listener.settimeout(5)
+        raw = (GUESTS / "http-command.wasm").read_bytes()
+        original, = re.findall(rb"127\.0\.0\.1:\d+", raw)
+        address = f"127.0.0.1:{listener.getsockname()[1]}".encode()
+        assert len(original) == len(address)
+        guest = Path(td) / "command.wasm"
+        guest.write_bytes(raw.replace(original, address))
+        with ThreadPoolExecutor(max_workers=4) as pool, subprocess.Popen(
+                [harness, "--allow-files", td, "--", guest], stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+            try:
+                requests = []
+                for i in range(4):
+                    if listener not in select.select([listener, proc.stdout, proc.stderr], [], [], 5)[0]:
+                        raise AssertionError((i, proc.communicate(timeout=1)))
+                    requests.append(pool.submit(respond, listener.accept()[0], i))
+                out, err = proc.communicate(timeout=5)
+                assert proc.returncode == 0 and not err, (out, err)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+            spans = [req.result() for req in requests]
+            peak = max(sum(a <= start < b for a, b in spans) for start, _ in spans)
+            elapsed, *payloads = out.splitlines()
+            assert sorted(payloads) == [f"async-ok-{i}".encode() for i in range(4)], out
+            assert peak >= 2 and int(elapsed) < 520, (peak, elapsed)
+            print(f"  [PASS] Four Preview 2 Stores on one thread, peak {peak}, {int(elapsed)} ms, no live handles")
+
+
 def check_command(runner):
     def respond(listener):
         with listener.accept()[0] as conn:

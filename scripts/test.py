@@ -74,6 +74,7 @@ def test_preview2_http(tmp: Path, goosew: str, bootstrap: str) -> None:
     check_http.check_many_clients(elf)
     check_http.check_client(elf)
     check_http.check_output_flush(build_linux_test(tmp, "http_flush", goosew, bootstrap))
+    check_http.check_concurrent_command(build_linux_test(tmp, "preview2_concurrent", goosew, bootstrap))
     root = ROOT / "tests/fixtures/wasi"
     cases = {
         "/plain": b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\nhello-plain",
@@ -1500,7 +1501,7 @@ def main() -> int:
         test_component_execution(tmp, goosew, bootstrap)
         async_calls = build_test(tmp, "component_async", goosew, bootstrap)
         component_guests = ROOT / "tests/fixtures/component/async"
-        calls = ("builtins", "callback", "rollback", "realloc", "nested", "wait")
+        calls = ("builtins", "callback", "rollback", "realloc", "nested", "wait", "double-inc")
         run([str(async_calls), "--allow-files", str(component_guests), "--",
              *(str(component_guests / f"{name}.wasm") for name in calls)])
         print("  [PASS] async lowering, callbacks, pending reads, host yields, nested handles and rollback")

@@ -40,8 +40,21 @@ fn poll_host<H>(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentInstance&, id:
 // A nonnegative deadline means the caller should poll this instance again.
 fn poll_interface<H>(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentInstance&, interface: const u8[:],
     name: const u8[:], args: const ComponentVal[:], result: ComponentVal&) -> i64, ComponentError {
+    return poll_lift(eng,s,inst,interface,name,args,result,false,H);
+}
+
+// Use the checked interpreter frames to suspend synchronous guests at
+// a host import. The ordinary blocking call_interface API is unchanged.
+fn poll_sync_interface<H>(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentInstance&, interface: const u8[:],
+    name: const u8[:], args: const ComponentVal[:], result: ComponentVal&) -> i64, ComponentError {
+    return poll_lift(eng,s,inst,interface,name,args,result,true,H);
+}
+
+fn poll_lift<H>(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentInstance&, interface: const u8[:],
+    name: const u8[:], args: const ComponentVal[:], result: ComponentVal&, sync: bool) -> i64, ComponentError {
     if s.store_id != inst.store_id || s.engine_id != eng.engine_id { return -1, link_error("component belongs to another Store"); }
     if inst.call_depth != 0 { return -1, canon_error("cannot poll a nested component call"); }
+    if inst.parked && sync != (inst.sync_lift >= 0) { return -1, canon_error("wrong poll mode for parked call"); }
     if !inst.parked {
         if s.frames.len != 0 || s.locals.len != 0 || s.labels.len != 0 || s.stack.len != 0 || s.quantum != 0 {
             return -1, canon_error("async call requires an idle Store");
@@ -49,16 +62,23 @@ fn poll_interface<H>(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentInstance&
         let id, err = get_func(inst, name, interface);
         if err.kind != ComponentErrorKind.None { return -1, err; }
         let f = inst.bindings.funcs[id];
-        if f.host && inst.bindings.types[f.signature-128].tag == 0x43 {
+        if !sync && f.host && inst.bindings.types[f.signature-128].tag == 0x43 {
             if inst.arguments.len != 0 { return -1, canon_error("async call requires idle arguments"); }
             for arg in args { inst.arguments.push(arg); }
             return poll_host(eng, s, inst, id, result, H);
         }
-        if !inst.bindings.funcs[id].options.asynchronous { return -1, canon_error("expected an async lift"); }
+        if sync {
+            if f.host || f.options.asynchronous || inst.native_modules.len != 0 {
+                return -1, canon_error("expected a synchronous interpreter lift");
+            }
+            inst.sync_lift = id;
+        } else if !f.options.asynchronous { return -1, canon_error("expected an async lift"); }
         inst.error = ComponentError {};
+        inst.wake_ns = -1;
         inst.cooperative = true;
         let e = invoke_component(eng, s, inst, id, args, result, H);
         inst.cooperative = false;
+        if sync && !inst.parked { inst.sync_lift = -1; inst.wake_ns = -1; }
         return inst.wake_ns, e;
     }
     if !s.cancelled && clock_ns() < inst.wake_ns { return inst.wake_ns, ComponentError {}; }
@@ -84,8 +104,13 @@ fn poll_interface<H>(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentInstance&
         s.stack.clear();
         inst.call_depth -= 1;
         inst.cooperative = false;
-        let task = inst.tasks.pop();
-        finish_transfers(inst, task.mark, false);
+        if sync {
+            finish_transfers(inst,inst.sync_mark,false);
+            inst.sync_lift = -1;
+        } else {
+            let task = inst.tasks.pop();
+            finish_transfers(inst, task.mark, false);
+        }
         return -1, failed;
     }
     if inst.wake_ns >= 0 {
@@ -98,9 +123,20 @@ fn poll_interface<H>(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentInstance&
     let out = wrt::run_active_frames(eng, s, 0, 0, 0, 0) { kind, addr =>
         wrt::stack_result(dispatch_component(eng, s, inst, kind, addr, H))
     };
-    inst.cooperative = false;
     inst.call_depth -= 1;
+    if sync {
+        inst.cooperative = false;
+        if out.kind == wrt::OutcomeKind.Paused && inst.lower.adapter >= 0 {
+            inst.parked = true;
+            return inst.wake_ns, ComponentError {};
+        }
+        let id = inst.sync_lift;
+        inst.sync_lift = -1;
+        inst.wake_ns = -1;
+        return -1, finish_sync(eng,s,inst,id,inst.sync_mark,out,result,H);
+    }
     let e = finish_task(inst, out, result);
+    inst.cooperative = false;
     return inst.wake_ns, e;
 }
 

@@ -24,7 +24,8 @@ fn u32_value(n: u64) -> wcomp::ComponentVal {
     return wcomp::ComponentVal { ty: wcomp::U32, bits: n, .. };
 }
 
-// Each guest is the binary passed to the native Rust host by component_async_03.rs.
+// The first six guests come from component_async_03.rs. The synchronous
+// double-inc lift comes from wasi_http_sockets_async.rs.
 fn exercise(eng: wrt::Engine&, path: const u8[:], mode: i64) {
     var s = wrt::Store {};
     wrt::store_init(s, eng);
@@ -41,6 +42,8 @@ fn exercise(eng: wrt::Engine&, path: const u8[:], mode: i64) {
     var yields: i64 = 0;
     if mode <= 1 {
         success(wcomp::linker_func(l, 0, "host-add", [wcomp::U32, wcomp::U32], wcomp::U32, 1, mode == 1));
+    } else if mode == 7 {
+        success(wcomp::linker_func(l, 0, "async-inc", [wcomp::U32], wcomp::U32, 7));
     } else if mode == 3 {
         success(wcomp::linker_resource(l, 0, "res", res, wcomp::ResourceDestructor { kind: wcomp::DestructorKind.Host, id: 5, .. }));
         own = wcomp::handle_type(l, res, true);
@@ -60,6 +63,15 @@ fn exercise(eng: wrt::Engine&, path: const u8[:], mode: i64) {
         } else if event.id == 5 {
             check(event.destructor.rep == 77, "wrong resource");
             dropped += 1;
+        } else if event.id == 7 {
+            if event.poll == 0 {
+                result.pending = true;
+                result.bits = params[0].bits + 10;
+                yields += 1;
+            } else {
+                check(event.poll == 1 && event.token == params[0].bits + 10, "missing scalar continuation");
+                result = u32_value(event.token);
+            }
         } else if event.id != 4 { check(false, "unexpected host call"); }
         return wcomp::ComponentError {};
     }
@@ -82,7 +94,19 @@ fn exercise(eng: wrt::Engine&, path: const u8[:], mode: i64) {
     fn drained() {
         check(inst.live_handles == 0 && inst.buffered_items == 0 && inst.debug_bytes.len == 0 && inst.tasks.len == 0, "async resources leaked");
     }
-    if mode == 1 {
+    if mode == 7 {
+        let _, typed = wcomp::get_typed_func(inst,"double-inc",[wcomp::U32],wcomp::U32);
+        success(typed);
+        for i in 3 {
+            let wake, e = wcomp::poll_sync_interface(eng,s,inst,"","double-inc",[u32_value(22)],result) { event, params, out =>
+                host(event,params,out)
+            };
+            success(e);
+            check((wake >= 0) == (i < 2), "expected two independent host yields");
+        }
+        check(result.ty == wcomp::U32 && result.bits == 42 && yields == 2, "double-inc result");
+        drained();
+    } else if mode == 1 {
         success(invoke("run-async", [u32_value(20)]));
         check(result.ty == wcomp::U32 && result.bits == 69 && inst.backpressure > 0, "async builtin sum");
         drained();
@@ -146,5 +170,5 @@ fn main() {
     let _ = wrt::engine_init(eng, wtype::config_all_phase3());
     let argv = args();
     exercise(eng, argv[1], 0);
-    for i in 1..7 { exercise(eng, argv[i], i); }
+    for i in 1..8 { exercise(eng, argv[i], i); }
 }

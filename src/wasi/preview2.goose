@@ -26,6 +26,42 @@ import wasi.sockets;
 import wasi.socket_io;
 import wasi.filesystem;
 
+// Reuse a prelinked Preview 2 component with a fresh context. Only the
+// type indices and resource identities belong to the shared linker.
+// Grants, limits, descriptors and live resources belong to each Store.
+fn copy_preview2_types(src: const Preview2&, dst: Preview2&) {
+    dst.http = src.http;
+    dst.net = src.net;
+    dst.descriptor = src.descriptor;
+    dst.dir_stream = src.dir_stream;
+    dst.fs_results = src.fs_results;
+    dst.fs_error_option = src.fs_error_option;
+    dst.input = src.input;
+    dst.own_input = src.own_input;
+    dst.error_id = src.error_id;
+    dst.own_error = src.own_error;
+    dst.stream_error = src.stream_error;
+    dst.bytes_ty = src.bytes_ty;
+    dst.seed_ty = src.seed_ty;
+    dst.read_result = src.read_result;
+    dst.output = src.output;
+    dst.own_output = src.own_output;
+    dst.stdio_wait = src.stdio_wait;
+    dst.pollable = src.pollable;
+    dst.own_poll = src.own_poll;
+    dst.indices = src.indices;
+    dst.environment = src.environment;
+    dst.arguments = src.arguments;
+    dst.datetime = src.datetime;
+    dst.terminal_in_id = src.terminal_in_id;
+    dst.terminal_out_id = src.terminal_out_id;
+    dst.terminal_in = src.terminal_in;
+    dst.terminal_out = src.terminal_out;
+    dst.check_result = src.check_result;
+    dst.write_result = src.write_result;
+    dst.unit_result = src.unit_result;
+}
+
 fn add_poll(l: wcomp::ComponentLinker&, ctx: Preview2&, streams: i64) -> wcomp::ComponentError {
     let group = wcomp::linker_instance(l, 0, "wasi:io/poll@0.2.0");
     let clock = wcomp::linker_instance(l, 0, "wasi:clocks/monotonic-clock@0.2.0");
@@ -599,7 +635,7 @@ struct Subscription {
 }
 
 fn p2_poll(ctx: Preview2&, s: wrt::Store&, inst: wcomp::ComponentInstance&, id: u32, arg: wcomp::ComponentVal,
-    result: wcomp::ComponentVal&) -> wcomp::ComponentError {
+    result: wcomp::ComponentVal&, cooperative: bool) -> wcomp::ComponentError {
     let count: i64 = if id == P2_POLL { arg.length } else { 1 };
     if count == 0 { return wcomp::canon_error("poll list must not be empty"); }
     var events: Subscription[>..] = [];
@@ -666,6 +702,8 @@ fn p2_poll(ctx: Preview2&, s: wrt::Store&, inst: wcomp::ComponentInstance&, id: 
             if left <= 0 { return epoch_error(); }
             if timeout*1000000 > left { timeout = (left-1)/1000000+1; }
         }
+        let delay = timeout;
+        if cooperative { timeout = 0; }
         if mask != 0 {
             ready = stdio_poll(mask, if sockets.len == 0 { timeout } else { 0 });
             if ready == -4 { now = wasi_peek_time(s, 1); continue; }
@@ -685,6 +723,15 @@ fn p2_poll(ctx: Preview2&, s: wrt::Store&, inst: wcomp::ComponentInstance&, id: 
         if !immediate && ready == 0 && s.wasi_virtual_clock && timer { wasi_advance(s, earliest-now); }
         now = wasi_peek_time(s, 1);
         if ready != 0 || id == P2_READY || (timer && now >= earliest) { break; }
+        if cooperative {
+            // Return to the embedding with lifted arguments still live.
+            // Recheck descriptors on the next tick and timers at their
+            // deadline, subject to the same epoch and cancellation checks.
+            let tick = if mask != 0 || sockets.len != 0 { 1 } else { delay };
+            inst.wake_ns = io_deadline(ctx,clock_ns()+tick*1000000);
+            result.pending = true;
+            return wcomp::ComponentError {};
+        }
     }
     if id == P2_READY {
         result.ty = wcomp::BOOL;
@@ -771,7 +818,7 @@ fn preview2_dispatch(ctx: Preview2&, s: wrt::Store&, inst: wcomp::ComponentInsta
     else if id == P2_ASYNC_FLUSH || id == P2_WRITE_FLUSH || id == P2_ZEROES || id == P2_ZEROES_FLUSH || (id >= P2_CHECK_WRITE && id <= P2_OUT_SUBSCRIBE) {
         return p2_output(ctx, inst, id, args, result);
     } else if id == P2_POLL || id == P2_BLOCK || id == P2_READY {
-        return p2_poll(ctx, s, inst, id, args[0], result);
+        return p2_poll(ctx, s, inst, id, args[0], result, inst.sync_lift >= 0 && event.poll >= 0);
     } else if id == P2_TIMER || id == P2_INSTANT {
         let deadline = if id == P2_TIMER { advance_ns(wasi_peek_time(s, 1), args[0].bits) } else { args[0].bits };
         return p2_handle(inst, result, ctx.pollable, ctx.own_poll, deadline);

@@ -277,6 +277,10 @@ root struct ComponentInstance {
     observe_return: bool = false,
     wake_ns: i64 = -1,
     parked: bool = false,
+    // A synchronous guest can wait for an asynchronous host import.
+    // Its result still uses normal lifting and post-return processing.
+    sync_lift: i64 = -1,
+    sync_mark: i64 = 0,
     host_func: i64 = -1,
     host_poll: i64 = 0,
     host_token: u64 = 0,

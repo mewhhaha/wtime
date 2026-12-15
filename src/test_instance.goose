@@ -95,6 +95,22 @@ recursive fn resources_host(state: HostState&, t: wcomp::ResourceTable&, event: 
     return wcomp::ComponentError {};
 }
 
+// Each closure specializes the entire component interpreter in goosew.
+// Share the host call sites across the resource lifetime scenarios.
+fn call_resource_host(eng: wrt::Engine&, s: wrt::Store&, inst: wcomp::ComponentInstance&, state: HostState&,
+    name: const u8[:], args: const wcomp::ComponentVal[:], result: wcomp::ComponentVal&) -> wcomp::ComponentError {
+    return wcomp::call_interface(eng,s,inst,"",name,args,result) { event, params, out =>
+        resources_host(state, inst.resources, event, params, out)
+    };
+}
+
+fn drop_with_host(eng: wrt::Engine&, s: wrt::Store&, inst: wcomp::ComponentInstance&, state: HostState&,
+    handle: wcomp::ResourceHandle) -> wcomp::ComponentError {
+    return wcomp::drop_resource(eng,s,inst,handle) { event, params, out =>
+        resources_host(state, inst.resources, event, params, out)
+    };
+}
+
 fn exercise_resources(eng: wrt::Engine&, s: wrt::Store&, inst: wcomp::ComponentInstance&, test: const u8[:], state: HostState&) {
     let none: wcomp::ComponentVal[0] = [];
     var result = wcomp::ComponentVal {};
@@ -107,15 +123,11 @@ fn exercise_resources(eng: wrt::Engine&, s: wrt::Store&, inst: wcomp::ComponentI
             success(child);
             state.sibling = sibling;
             if j == 0 {
-                let dropped = wcomp::drop_resource(eng, s, inst, parent) { event, params, out =>
-                    resources_host(state, inst.resources, event, params, out)
-                };
+                let dropped = drop_with_host(eng,s,inst,state,parent);
                 success(dropped);
             } else {
                 let argv: wcomp::ComponentVal[1] = [wcomp::ComponentVal { ty: state.own, bits: parent.table_id as u64, .. }];
-                let e = wcomp::call_interface(eng, s, inst, "", "drop-via-guest", argv, result) { event, params, out =>
-                    resources_host(state, inst.resources, event, params, out)
-                };
+                let e = call_resource_host(eng,s,inst,state,"drop-via-guest", argv,result);
                 success(e);
                 check(result.ty == 0, "resource drop returns no result");
             }
@@ -123,17 +135,13 @@ fn exercise_resources(eng: wrt::Engine&, s: wrt::Store&, inst: wcomp::ComponentI
         }
         let payload, made = wcomp::new_host_own(inst.resources, state.payload, 7, 777);
         success(made);
-        let release = wcomp::drop_resource(eng, s, inst, payload) { event, params, out =>
-            resources_host(state, inst.resources, event, params, out)
-        };
+        let release = drop_with_host(eng,s,inst,state,payload);
         success(release);
         check(state.drops == 5, "payload-only destructor");
     } else {
         for j in 2 {
             let name = if test == "token" { "go" } else if j == 0 { "test" } else { "last-dropped" };
-            let e = wcomp::call_interface(eng, s, inst, "", name, none, result) { event, params, out =>
-                resources_host(state, inst.resources, event, params, out)
-            };
+            let e = call_resource_host(eng,s,inst,state,name, none,result);
             success(e);
             check(result.ty == wcomp::U32 && result.bits == (if test == "token" { 99 } else { 555 }), "resource result");
             check(inst.resources.handles.count == 0, "resource lifetime");

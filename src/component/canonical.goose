@@ -831,6 +831,19 @@ recursive fn invoke_component<H>(eng: wrt::Engine&, s: wrt::Store&, inst: Compon
     }
     inst.call_depth -= 1;
     if f.options.asynchronous { return finish_task(inst, out, result); }
+    if inst.sync_lift == id && inst.call_depth == 0 && out.kind == wrt::OutcomeKind.Paused && inst.lower.adapter >= 0 {
+        inst.sync_mark = base;
+        inst.parked = true;
+        return ComponentError {};
+    }
+    return finish_sync(eng,s,inst,id,base,out,result,H);
+}
+
+recursive fn finish_sync<H>(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentInstance&, id: i64,
+    base: i64, out: wrt::RunOutcome, result: ComponentVal&) -> ComponentError {
+    let f = inst.bindings.funcs[id];
+    let sig = inst.bindings.types[f.signature-128];
+    var raw: wtype::Value[1] = [wtype::Value {}];
     finish_transfers(inst, base, false);
     if out.kind != wrt::OutcomeKind.Returned { return core_failure(inst, out); }
     let count: i64 = if sig.result == 0 { 0 } else { 1 };
@@ -1137,8 +1150,8 @@ recursive fn dispatch_component<H>(eng: wrt::Engine&, s: wrt::Store&, inst: Comp
 }
 
 // Keep the lifted arguments and transfers alive across Pending polls.
-// While parked, a checked i32 status occupies the core result slot.
-// The guest cannot see it until the host has committed the return value.
+// Async lowers use an i32 subtask status. A synchronous scalar lower
+// reserves a typed slot until it can deliver the real value on resume.
 recursive fn drive_lower<H>(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentInstance&, state: PendingLower) -> ComponentError {
     let adapter = inst.adapters[state.adapter];
     let f = inst.bindings.funcs[adapter.target];
@@ -1156,7 +1169,8 @@ recursive fn drive_lower<H>(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentIn
         }
         e = canon_error("execution cancelled");
     }
-    else if inst.cooperative && adapter.options.asynchronous && f.host && inst.call_depth == 1 {
+    else if inst.cooperative && f.host && inst.call_depth == 1 &&
+        (adapter.options.asynchronous || inst.sync_lift >= 0) {
         let event = ComponentHostCall { id: f.address, poll: state.poll, token: state.token, .. };
         e = H(event, inst.arguments[first..], &result);
         if e.kind == ComponentErrorKind.None && result.pending {
@@ -1165,7 +1179,10 @@ recursive fn drive_lower<H>(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentIn
             inst.lower.token = result.bits;
             if inst.wake_ns < 0 { inst.wake_ns = 0; }
             if state.poll == 0 {
-                s.stack.push(wtype::val_u32(2));
+                if adapter.options.asynchronous { s.stack.push(wtype::val_u32(2)); }
+                else if !adapter.indirect_result && sig.result != 0 {
+                    s.stack.push(wtype::Value { kind: core_type(sig.result).kind, .. });
+                }
                 s.pause_after_host = true;
             }
             return ComponentError {};
@@ -1185,8 +1202,8 @@ recursive fn drive_lower<H>(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentIn
     inst.bytes.resize(state.bytes, 0);
     inst.children.resize(state.children, ComponentVal {});
     if stored.kind != ComponentErrorKind.None { return stored; }
-    if state.poll > 0 { return ComponentError {}; }
     if adapter.options.asynchronous {
+        if state.poll > 0 { return ComponentError {}; }
         // SubtaskState::Returned. A timer may park the caller until
         // completion, with the status on its checked operand stack.
         s.stack.push(wtype::val_u32(2));
@@ -1194,6 +1211,7 @@ recursive fn drive_lower<H>(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentIn
         return ComponentError {};
     }
     if adapter.indirect_result { return ComponentError {}; }
+    if state.poll > 0 && sig.result != 0 { let _ = s.stack.pop(); }
     if handle_kind(inst.bindings, sig.result) != 0 {
         let value, moved = pass_handle(inst, sig.result, result.bits as! u32, true);
         if moved.kind != ComponentErrorKind.None { return moved; }
