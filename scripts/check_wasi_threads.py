@@ -2,7 +2,9 @@
 import argparse
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
+import time
 
 from check_run_limits import encode, execute
 
@@ -17,9 +19,28 @@ WAKE = 'i32.const 0 i32.const 1 i32.atomic.store i32.const 0 i32.const 1 memory.
 STATUS = 'i32.const 4 i32.atomic.load call $exit'
 
 
-def check(runner, conf, tmp):
+def check(runner, conf, tmp, producers=()):
+    raw_count = image_count = 0
+
+    def replay(wasm, *flags):
+        nonlocal raw_count, image_count
+        expected = execute(runner, wasm, *flags)
+        raw_count += 1
+        for producer in producers:
+            path = tmp / "thread.cwasm"
+            profile = []
+            if "--fuel" in flags:
+                profile.append("--fuel")
+            if "--epoch-ms" in flags:
+                profile.append("--epoch")
+            subprocess.run([producer, "compile", *profile, wasm, "-o", path], check=True, timeout=15)
+            actual = execute(runner, path, "--allow-precompiled", *flags)
+            assert actual == expected, (wasm.with_suffix(".wat").read_text(), producer, runner, actual, expected)
+            image_count += 1
+        return expected
+
     def run(prefix, body, *flags):
-        return execute(runner, encode(conf, tmp, prefix, body), *flags)
+        return replay(encode(conf, tmp, prefix, body), *flags)
 
     def threads(child, main, *flags, extra=""):
         prefix = f"{SPAWN} {SHARED} {EXIT} {EXPORT} {extra} {ENTRY}{child})"
@@ -76,8 +97,103 @@ def check(runner, conf, tmp):
             source = path.with_suffix(".wat")
             source.write_text(source.read_text().replace('"_start"', '"other"'))
             subprocess.run([conf, "encode", source, "-o", path], check=True)
-        assert execute(runner, path) == (1, b"", b"wtime-run: WASI Preview 1 execution failed: " + message + b"\n")
-    print(f"16 WASI threads command checks passed with {runner}")
+        assert replay(path) == (1, b"", b"wtime-run: WASI Preview 1 execution failed: " + message + b"\n")
+
+    grow = "i32.const 1 memory.grow i32.const 1 i32.ne if unreachable end"
+    write = "i32.const 65536 i32.const 61 i32.atomic.store"
+    read = "memory.size i32.const 2 i32.ne if unreachable end i32.const 65536 i32.atomic.load call $exit"
+    assert threads(f"{grow} {write} {WAKE}", f"{LAUNCH} {WAIT} {read}") == (61, b"", b"")
+    assert threads(read, f"{grow} {write} {LAUNCH}") == (61, b"", b"")
+    # Distinct shared imports must retain separate descriptors across instantiation.
+    second = '(import "env" "second" (memory 1 1 shared))'
+    prefix = f"{SPAWN} {SHARED} {second} {EXIT} {EXPORT} {ENTRY}i32.const 4 i32.const 42 i32.store 1 {WAKE})"
+    check_read = "i32.const 4 i32.load if unreachable end i32.const 4 i32.load 1 call $exit"
+    assert run(prefix, f"{LAUNCH} {WAIT} {check_read}") == (42, b"", b"")
+    # A worker inherits the command arguments and environment. These
+    # host writes must update the mapping seen by the waiting parent.
+    sizes = ('(import "wasi_snapshot_preview1" "args_sizes_get" (func $args (param i32 i32) (result i32))) '
+             '(import "wasi_snapshot_preview1" "environ_sizes_get" (func $env (param i32 i32) (result i32)))')
+    prefix = (f"{SPAWN} {SHARED} {EXIT} {sizes} {EXPORT} {ENTRY}"
+              "i32.const 4 i32.const 8 call $args drop i32.const 12 i32.const 16 call $env drop "
+              f"{WAKE})")
+    combine = "i32.const 4 i32.load i32.const 12 i32.load i32.add call $exit"
+    assert run(prefix, f"{LAUNCH} {WAIT} {combine}", "--env=K=v") == (2, b"", b"")
+    # No imported memory is required for spawn. The child can still exit
+    # the process and a start section can launch a child before _start.
+    assert run(f"{SPAWN} {EXIT} {ENTRY}local.get 1 call $exit)", LAUNCH) == (37, b"", b"")
+    init = ("(func $init i32.const 12 i32.const 1 i32.atomic.rmw.add i32.eqz if "
+            f"{LAUNCH} end) (start $init)")
+    assert threads(WAKE, WAIT, extra=init) == (0, b"", b"")
+    preopen = '(import "wasi_snapshot_preview1" "fd_prestat_get" (func $pre (param i32 i32) (result i32)))'
+    prefix = (f"{SPAWN} {SHARED} {EXIT} {preopen} {EXPORT} {ENTRY}"
+              "i32.const 3 i32.const 12 call $pre if unreachable end i32.const 16 i32.load call $exit)")
+    assert run(prefix, LAUNCH, "--dir", f"{tmp}::hello") == (5, b"", b"")
+    # Change the descriptor after spawn. Exercise both directions to
+    # distinguish a shared table from one copied at child startup.
+    close = '(import "wasi_snapshot_preview1" "fd_close" (func $close (param i32) (result i32)))'
+    move = '(import "wasi_snapshot_preview1" "fd_renumber" (func $move (param i32 i32) (result i32)))'
+    prefix = f"{SPAWN} {SHARED} {EXIT} {preopen} {close} {move} {EXPORT} {ENTRY}"
+    for action, query, result in [
+        ("i32.const 3 call $close", "i32.const 3 i32.const 16 call $pre call $exit", 8),
+        ("i32.const 3 i32.const 6 call $move",
+         "i32.const 6 i32.const 16 call $pre if unreachable end i32.const 20 i32.load call $exit", 5),
+    ]:
+        publish = f"{action} if unreachable end {WAKE}"
+        observe = f"{WAIT} {query}"
+        for child, parent in [(publish, observe), (observe, publish)]:
+            actual = run(f"{prefix}{child})", f"{LAUNCH} {parent}", "--dir", f"{tmp}::hello")
+            assert actual == (result, b"", b""), actual
+    # Reclaim the active slot as children finish. Retrying a refused
+    # spawn is necessary when the worker is still returning.
+    inc = "i32.const 4 i32.const 1 i32.atomic.rmw.add drop"
+    repeat = ("loop i32.const 8 call $spawn drop i32.const 4 i32.atomic.load "
+              "i32.const 24 i32.lt_u br_if 0 end")
+    assert threads(inc, repeat, "--max-threads=1") == (0, b"", b"")
+    assert threads("loop br 0 end", f"{LAUNCH} {WAIT}", "--fuel", "100") == (
+        1, b"", b"wtime-run: WASI thread 1 trapped: out of fuel\n")
+    assert threads("loop br 0 end", LAUNCH, "--epoch-ms", "250") == (
+        1, b"", b"wtime-run: WASI thread 1 trapped: execution interrupted\n")
+
+    print(f"{raw_count} raw and {image_count} precompiled WASI threads command checks passed with {runner}")
+    wasm = encode(conf, tmp, f"{SPAWN} {SHARED} {EXIT} {EXPORT} {ENTRY}i32.const 4 local.get 1 i32.atomic.store {WAKE})",
+                  f"{LAUNCH} {WAIT} {STATUS}")
+    with tempfile.TemporaryDirectory(dir=tmp) as cache:
+        for _ in range(2):
+            assert execute(runner, wasm, "--cache-dir", cache) == (37, b"", b"")
+    if sys.platform == "linux":
+        observe_workers(runner, conf, tmp, producers)
+
+
+def observe_workers(runner, conf, tmp, producers):
+    # Two children wait for the parent while it blocks on a pipe. Check
+    # the kernel task count before supplying a byte to release the group.
+    read = '(import "wasi_snapshot_preview1" "fd_read" (func $read (param i32 i32 i32 i32) (result i32)))'
+    prefix = f"{SPAWN} {SHARED} {read} {EXPORT} {ENTRY}{WAIT})"
+    body = (f"{LAUNCH} {LAUNCH} "
+            "i32.const 16 i32.const 32 i32.store i32.const 20 i32.const 1 i32.store "
+            "i32.const 0 i32.const 16 i32.const 1 i32.const 24 call $read if unreachable end "
+            "i32.const 32 i32.load8_u i32.const 42 i32.ne if unreachable end "
+            "i32.const 0 i32.const 1 i32.atomic.store i32.const 0 i32.const 2 memory.atomic.notify drop")
+    wasm = encode(conf, tmp, prefix, body)
+    for producer in [None, *producers]:
+        cmd = [runner, wasm]
+        if producer:
+            path = tmp / "blocking.cwasm"
+            subprocess.run([producer, "compile", wasm, "-o", path], check=True, timeout=15)
+            cmd = [runner, "--allow-precompiled", path]
+        with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as p:
+            tasks = Path(f"/proc/{p.pid}/task")
+            try:
+                deadline = time.monotonic() + 5
+                while p.poll() is None and len(list(tasks.iterdir())) < 3 and time.monotonic() < deadline:
+                    time.sleep(.005)
+                assert p.poll() is None and len(list(tasks.iterdir())) >= 3, cmd
+                streams = p.communicate(b"*", timeout=5)
+                assert p.returncode == 0 and streams == (b"", b""), (cmd, p.returncode, streams)
+            finally:
+                if p.poll() is None:
+                    p.kill()
+    print(f"Observed two Linux workers alongside the parent in {1 + len(producers)} commands")
 
 
 if __name__ == "__main__":
@@ -85,8 +201,9 @@ if __name__ == "__main__":
     parser.add_argument("--runner", type=Path, default=Path("build/wtime-run"))
     parser.add_argument("--conf", type=Path, default=Path("build/wtime-conformance"))
     parser.add_argument("--oracle", type=Path)
+    parser.add_argument("--images", action="store_true", help="replay each command with each compiler's image")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as td:
-        if args.oracle:
-            check(args.oracle, args.conf, Path(td))
-        check(args.runner, args.conf, Path(td))
+        tools = [args.oracle, args.runner] if args.oracle else [args.runner]
+        for tool in tools:
+            check(tool, args.conf, Path(td), tools if args.images else ())

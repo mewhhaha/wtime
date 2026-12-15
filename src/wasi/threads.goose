@@ -12,8 +12,6 @@ import runtime.budget;
 import wasi.preview1;
 import wasi.preview1_files;
 
-let WASI_THREAD_SPAWN: u32 = 24;
-
 struct Thread {
     tid: u32 = 0,
     arg: u32 = 0,

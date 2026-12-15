@@ -306,6 +306,7 @@ export fn wt_parallelism() -> i64 {
 }
 
 extern fn sys_getpid() -> i64;
+extern fn sys_exit_group(code: i64) -> i64;
 extern fn sys_getppid() -> i64;
 extern fn sys_prctl(op: i64, arg: i64, a: i64, b: i64, c: i64) -> i64;
 extern fn sys_wait4(pid: i64, status: i32[1]&, flags: i64, usage: i64) -> i64;
@@ -591,6 +592,7 @@ export fn wt_view(op: i64, base: i64, n: i64, arg: i64) -> i64 {
     if n < 0 || n > 4294967296 { return -22; }
     if op == 15 { return view_tid(); }
     if op == 18 { return sys_getpid(); }
+    if op == 23 { return sys_exit_group(arg); }
     if op == 19 {
         if store_pku() != 1 { return -38; }
         return store_pkey_alloc(0,0);
@@ -636,6 +638,28 @@ export fn wt_view(op: i64, base: i64, n: i64, arg: i64) -> i64 {
         return start+4096;
     }
     if base <= 4096 { return -22; }
+    // A native command owns the whole mapping. Its metadata page begins
+    // with an ABI 5 memory descriptor shared by all child Stores. Keep
+    // the growth lock separate from the descriptor and publish the new
+    // length only after the pages are accessible to every thread.
+    if op == 24 {
+        buffer_set(base-4096,base);
+        buffer_set(base-4080,n);
+        buffer_set(base-4072,arg);
+        return 0;
+    }
+    if op == 25 {
+        let lock = base-4064;
+        view_lock(lock);
+        let old = buffer_get(base-4088);
+        var result = old;
+        if old == arg && n > old {
+            if store_protect(base,n,3) != 0 { result = -12; }
+            else { buffer_set(base-4088,n); }
+        }
+        buffer_set(lock,0);
+        return result;
+    }
     if op == 1 {
         let key = buffer_get(base-4032);
         if n > 0 {

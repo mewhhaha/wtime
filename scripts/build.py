@@ -310,7 +310,9 @@ def build_c_library(goosew: str, prev_aot: str, opt: str, cache_dir: Path, dest:
         library = stage / "library.wasm"
         linker = stage / "linker"
         build_linux_host(goosew, flags(4194304, library), entrypoint)
-        build_goose(goosew, "src/c_api_link.goose", flags(262144, stage / "linker.wasm"))
+        # Like wtime-aot this linker decodes every instruction into a
+        # single pool before emitting the native library.
+        build_goose(goosew, "src/c_api_link.goose", flags(int(AOT_PAGES), stage / "linker.wasm"))
         run([prev_aot, str(stage / "linker.wasm"), "--backend", "x64", "-o", str(linker)])
         linker.chmod(0o700)
         run([str(linker), "--allow-files", "/", "--", str(library), str(dest)])
@@ -391,7 +393,7 @@ def main() -> int:
         if native_hosts:
             for name, src in selected:
                 if name in native_hosts:
-                    build_linux_host(goosew, ["--check"], Path(src).name, parallel=name == "wtime-cli")
+                    build_linux_host(goosew, ["--check"], Path(src).name, memory_views=name == "wtime-run", parallel=name == "wtime-cli")
             build_goose(goosew, "src/wtime_aot.goose", ["--check"], runner=True)
         print(f"checked {len(selected)} Goose targets cleanly with {goosew}")
         return 0
@@ -444,7 +446,7 @@ def main() -> int:
             host_pages = {"wtime-run": 8388608, "wtime-cli": 1048576}.get(name, 262144)
             build_linux_host(goosew, ["--target", "wasm-direct", "--wasm-memory64",
                              "--wasm-max-pages", str(host_pages), "--cache-dir", str(cache_dir),
-                             args.opt, "-o", str(host_wasm)], Path(src).name, parallel=name == "wtime-cli")
+                             args.opt, "-o", str(host_wasm)], Path(src).name, memory_views=name == "wtime-run", parallel=name == "wtime-cli")
             elf_path = out_dir / f"{name}.host.elf"
             rebuilt = link_linux_host(goosew, prev_aot, compiler_hash, cache_dir, args.opt, host_wasm, elf_path)
         if name == "wtime-cli" and linux_x64:

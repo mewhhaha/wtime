@@ -22,6 +22,8 @@ import wasi.cli_error;
 import wasi.preview1;
 import wasi.threads;
 import wasi.store_host;
+import runtime.view_io;
+import wasi.command_threads;
 import wasi.preview1_files;
 import wasi.command;
 import wasi.http_server;
@@ -61,6 +63,7 @@ fn write_command_output(path: const u8[:], data: const u8[:], msg: u8[>..]&) {
 }
 
 fn main() {
+    if wwasi::command_worker() { return; }
     let argv = args();
     if argv.len < 2 { usage_error("missing <module.wasm> argument"); return; }
     if argv[1] == "--help" || argv[1] == "-h" {
@@ -505,8 +508,9 @@ fn run_command(argv: u8[:][:]) {
     }
     if kind == waot::PrecompiledKind.CoreModule || generated.len != 0 {
         var error: u8[>..] = [];
-        let status = if generated.len != 0 { wwasi::run_core_image(generated,files,store,options.limits,error) }
-            else { wwasi::run_trusted_core(argv[path],raw,files,store,options.limits,spectre,error) };
+        let lane = wwasi::CommandLane { limit: threads.limit,explicit_limit: explicit_limit, .. };
+        let status = if generated.len != 0 { wwasi::run_core_image(eng,lane,generated,files,store,options.limits,error) }
+            else { wwasi::run_trusted_core(eng,lane,argv[path],raw,files,store,options.limits,spectre,error) };
         wwasi::p1_close_all(files);
         if error.len != 0 { write_stderr("wtime-run: "); write_stderr(error); write_stderr("\n"); }
         exit(status);
@@ -539,17 +543,19 @@ fn command_compile_error(path: const u8[:], message: const u8[:]) {
     exit(1);
 }
 
-// The cooperative thread scheduler owns shared imports and worker
-// lifetimes. Choose it before instantiation so a start is never retried.
+// Hosts without native workers choose the cooperative scheduler before
+// instantiation so a start is never retried.
 fn native_command(m: const wdec::Module&, explicit_limit: bool) -> bool {
-    if m.imported_funcs != m.imports.len { return false; }
+    let workers = wrt::view_io(15,0,0,0) > 0;
     for imp in m.imports {
-        if wdec::mod_slice(m,imp.module_span) == "wasi" && wdec::mod_slice(m,imp.name_span) == "thread-spawn" {
+        if imp.kind == wdec::ImportKindTag.Memory && workers && imp.mem_type.shared { continue; }
+        if imp.kind != wdec::ImportKindTag.Func { return false; }
+        if !workers && wdec::mod_slice(m,imp.module_span) == "wasi" && wdec::mod_slice(m,imp.name_span) == "thread-spawn" {
             return false;
         }
     }
     for ex in m.exports {
-        if explicit_limit && wdec::mod_slice(m,ex.name) == "wasi_thread_start" { return false; }
+        if !workers && explicit_limit && wdec::mod_slice(m,ex.name) == "wasi_thread_start" { return false; }
         if ex.kind == wtype::ExternalKind.Func && ex.index < m.imported_funcs && wdec::mod_slice(m,ex.name) == "_start" {
             return false;
         }

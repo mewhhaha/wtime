@@ -257,6 +257,7 @@ fn process_primitive(a: X64Asm&, name: const u8[:], reserve: i64, wide: bool, fa
     else if name == "sys_clone" { process_syscall(a, 56, 5, 0); }
     else if name == "sys_eventfd2" { process_syscall(a, 290, 2, 0); }
     else if name == "sys_affinity" { process_syscall(a, 204, 3, 4); }
+    else if name == "sys_exit_group" { process_syscall(a, 231, 1, 0); }
     else if name == "sys_getpid" { process_syscall(a, 39, 0, 0); }
     else if name == "sys_getppid" { process_syscall(a, 110, 0, 0); }
     else if name == "sys_prctl" { process_syscall(a, 157, 5, 0); }

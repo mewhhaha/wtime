@@ -6,6 +6,7 @@ import types.types;
 import types.error;
 import decode.module;
 import runtime.store;
+import runtime.view_io;
 import aot.serialized;
 import aot.store_metadata;
 import aot.store_layout;
@@ -393,11 +394,15 @@ fn native_layout(m: const wdec::Module&, meta: const waot::StoreMeta&, code: con
 // reserved together and never move while any module can observe them.
 struct NativeMemory {
     base: i64,
+    // A negative offset selects the command group's shared descriptor
+    // in the metadata page immediately below the linear memory.
     descriptor: i64,
 }
 
 fn release_memories(memories: NativeMemory[>..]&) {
-    for mem in memories { let _ = native_store_release(mem.base,4328521728); }
+    for mem in memories {
+        if mem.descriptor >= 0 { let _ = native_store_release(mem.base,4328521728); }
+    }
     memories.clear();
 }
 
@@ -455,7 +460,8 @@ fn map_definitions(m: const wdec::Module&, meta: const waot::StoreMeta&, s: wrt:
     }
     for addr,i in indices {
         let memory = memories[addr];
-        let ptr = base-(begin as u64)+(memory.descriptor as u64);
+        let ptr = if memory.descriptor < 0 { (memory.base-4096) as u64 }
+            else { base-(begin as u64)+(memory.descriptor as u64) };
         put64(f,at+8*i,ptr);
         if i == 0 {
             put64(f,CTX,memory.base as u64);
@@ -469,6 +475,12 @@ fn map_definitions(m: const wdec::Module&, meta: const waot::StoreMeta&, s: wrt:
 // A write to an imported memory can be observed by a later invocation.
 fn sync_memories(s: wrt::Store&, memories: const NativeMemory[:], write: i64) -> bool {
     for mem,i in memories {
+        if mem.descriptor < 0 {
+            // WASI accesses this mapping directly. Copying a mirror back
+            // after a host call would overwrite another thread's stores.
+            if !wrt::sync_view_length(s,i as u32) { return false; }
+            continue;
+        }
         if s.mems[i].is_flat0 {
             if native_store_sync(s.fast_mem0,mem.base,write) != 0 { return false; }
         } else {
@@ -552,6 +564,23 @@ fn native_grow(frames: u8[:], begin: i64, s: wrt::Store&, memories: const Native
     // A cross-module call can ask the active stack to grow any of
     // the Store's memories. Always use the defining module's limits.
     for mem,i in memories {
+        if mem.descriptor < 0 {
+            if target != (mem.base-4096) as u64 { continue; }
+            let shift = s.mems[i].ty.page_size_log2;
+            let max = wrt::view_atomic(mem.base-4096,16,8,0,0,0);
+            loop {
+                if !wrt::sync_memory_usage(s) { return fail; }
+                let old = s.mems[i].cur_pages;
+                let bytes = s.mems[i].byte_len;
+                if old > max || delta > max-old || delta > ((4294967296-bytes)>>shift) { return fail; }
+                let size = (old+delta)<<shift;
+                if size > s.limits.max_memory_bytes || size-bytes > s.limits.max_store_memory_bytes-s.total_mem_bytes ||
+                    old+delta > s.limits.max_memory_pages { return fail; }
+                let seen = wrt::view_io(25,mem.base,size as i64,bytes as i64);
+                if seen < 0 { return fail; }
+                if seen as u64 == bytes { return old; }
+            }
+        }
         if target != base+(mem.descriptor as u64) { continue; }
         let old = s.mems[i].cur_pages;
         let max = binary::u64le(frames,mem.descriptor+16);

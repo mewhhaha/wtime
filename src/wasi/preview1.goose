@@ -32,6 +32,7 @@ let WASI_PROC_EXIT: u32 = 20;
 let WASI_RANDOM_GET: u32 = 21;
 let WASI_SCHED_YIELD: u32 = 22;
 let WASI_FD_TELL: u32 = 23;
+let WASI_THREAD_SPAWN: u32 = 24;
 // Unsupported functions still participate in import type checking. Their
 // dispatch IDs encode how many operands to consume before returning ENOSYS.
 let WASI_NOSYS_BASE: u32 = 100;
