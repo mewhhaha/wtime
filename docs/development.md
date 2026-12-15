@@ -2035,22 +2035,32 @@ The script rotates execution order and discards two warmups. It reports median e
 * `check` and `exports` validate common bodies directly from the input using the leaf scanner (`sv_scan_fast`) with pre-packed call signatures and deterministic largest-first parallel scheduling (`sv_body_order`) across worker lanes. Unsupported bodies and failed checks go through the full decoder and validator. `hints` retains instruction offsets.
 * `wtime-cli run` executes small (`<= 4096` B), import-free, single-shot scalar/memory/table modules (including memory64/table64) through the zero-heap-region [direct_run](../src/runtime/direct_run.goose) path after strict validation, falling back to the full `Engine` + `Store` on any trap, fuel limit, error, or unsupported construct.
 * Single-module tools decode into the engine's own storage. Small first `i32` memories up to 1 MiB use flat storage and migrate to sparse pages on growth past that bound; `i64` memories stay sparse. Unthrottled register-bytecode execution runs in the zero-call `fast_exec_core` leaf loop and retires one-shot `FOP_CONTROL` metadata checks after first initialization.
-* The x64 compiler optimizes independent integer inductions and sums in counted loops, uses a private register convention for eligible unary recursive functions, emits `rep stosb` for `memory.fill` and register-preserving `x64_memmove` for same-memory `memory.copy`, places out-of-line guard stubs at the end of `.text`, defers optional `Pgo` / `StorePlan` / `GuestDebug` / `X64VState` allocations until needed, and maps private host linear memories with `MAP_NORESERVE`, boundary guard pages, and `MADV_NOHUGEPAGE`. The external ABI is unchanged.
+* The x64 compiler optimizes independent integer inductions and sums in counted loops, uses a private hybrid fast calling convention (up to 5 scalar parameters in GP registers, 6–12 on the stack, up to 4 `v128` parameters in `XMM0`–`XMM3`, and void/scalar/`v128`/two-scalar returns), runs unified backward liveness with write-back GP/XMM caches, SSE4.1 `pextrq`/`pextrd` lane extraction, non-wrapping bounds subsumption, short-circuited `cmp|or|if{trap}` chains, 16-byte standalone frame and loop alignment, and deduplicated out-of-line cold trap, guard, call, and `memory.copy` stubs at the end of `.text`. On Linux x64, large standalone modules (`>= 128 KiB`) compile across parallel worker processes in [x64_parallel.goose](../src/aot/x64_parallel.goose) with deterministic chunk merging. Standalone memory64 reservations support up to 256 GiB (`512 GiB` for private hosts) using `MAP_NORESERVE` + `PROT_NONE` with incremental `mprotect` on `memory.grow` to avoid THP zero-fault overhead. The external ABI is unchanged.
 * A normal build runs `goosew` with its input cache. It reuses the native executable only when the bootstrap compiler, backend, Wasm and executable contents match the previous build. Use a fresh output directory to time cold builds. An unchanged rebuild measures cache reuse. Edit a source file to measure the cost of recompiling changed code.
 
 Latest Linux x86-64 `scripts/compare.py --runs 9 --module build/wtime-cli.wasm` medians against Rust `2fe6f48` release binaries (all 10 rows faster on both wall and CPU time):
 
 | Benchmark | Rust wall (ms) | Goose wall (ms) | Wall ratio | Rust CPU (ms) | Goose CPU (ms) | CPU ratio |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `memory64` | 0.560 | 0.259 | 0.46x | 0.487 | 0.197 | 0.40x |
-| `check` | 15.216 | 13.461 | 0.88x | 47.055 | 38.906 | 0.83x |
-| `exports` | 14.635 | 12.823 | 0.88x | 46.183 | 38.796 | 0.84x |
-| `loop 1M` | 20.192 | 1.428 | 0.07x | 19.947 | 1.325 | 0.07x |
-| `fib(26)` | 43.097 | 17.810 | 0.41x | 42.532 | 17.626 | 0.41x |
-| `memory 10x64KiB` | 8.814 | 1.473 | 0.17x | 8.655 | 1.359 | 0.16x |
-| `compile loop 50M` | 0.989 | 0.858 | 0.87x | 0.847 | 0.776 | 0.92x |
-| `native loop 50M` | 11.462 | 0.134 | 0.01x | 11.252 | 0.076 | 0.01x |
-| `compile fib(36)` | 1.058 | 0.787 | 0.74x | 1.042 | 0.710 | 0.68x |
-| `native fib(36)` | 63.481 | 38.078 | 0.60x | 62.799 | 37.570 | 0.60x |
+| `memory64` | 3.420 | 2.568 | 0.75x | 0.693 | 0.257 | 0.37x |
+| `check` | 15.596 | 9.918 | 0.64x | 49.805 | 29.996 | 0.60x |
+| `exports` | 62.579 | 26.575 | 0.42x | 66.217 | 40.221 | 0.61x |
+| `loop 1M` | 19.863 | 1.289 | 0.06x | 19.555 | 1.203 | 0.06x |
+| `fib(26)` | 42.750 | 13.553 | 0.32x | 41.997 | 13.401 | 0.32x |
+| `memory 10x64KiB` | 8.541 | 1.281 | 0.15x | 8.408 | 1.206 | 0.14x |
+| `compile loop 50M` | 0.952 | 0.941 | 0.99x | 0.871 | 0.852 | 0.98x |
+| `native loop 50M` | 11.136 | 0.153 | 0.01x | 10.960 | 0.083 | 0.01x |
+| `compile fib(36)` | 1.014 | 0.973 | 0.96x | 0.981 | 0.859 | 0.88x |
+| `native fib(36)` | 63.562 | 35.069 | 0.55x | 63.005 | 34.755 | 0.55x |
 
-Cold build of all 11 Goose targets plus `libwtime_c_api.so` into a fresh output directory completed in `96.72s` (`wtime-cli` + `wtime-aot` incremental rebuild: `2.40s`). Non-reducible native x64 checks against Rust `2fe6f48` measured `0.98x` on a 50M LCG/xorshift loop (`55.39 ms` vs `56.53 ms`) and `1.00x` on a 20M memory64 array write/read pass (`7.16 ms` vs `7.18 ms`).
+End-to-end `goose-to-wasm` self-hosting benchmark (`selfhost/main.goose`, 75.2k LOC; 9.97 MiB input Wasm, 2,957 defined functions; 7 alternating runs on AMD Ryzen 7 7800X3D, bit-exact `-O2` output SHA-256 `6a3454a9f3fb3862...`):
+
+| Workload | Goose x64 (`x86-64-v2`) | Rust `2fe6f48` (`generic` v2) | Goose / Rust v2 | Rust `2fe6f48` (`native`) | Goose / Rust native |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| AOT compile (`9.97 MiB` Wasm) | 215.6 ms (2105.7 ms CPU) | 253.8 ms (2932.4 ms CPU) | 0.85x wall (0.72x CPU) | 256.9 ms | 0.84x wall |
+| `selfhost --check` | 1057.4 ms (1005.4 ms usr) | 1093.2 ms (1039.8 ms usr) | 0.97x wall (0.97x usr) | 1104.4 ms (1057.3 ms usr) | 0.96x wall (0.95x usr) |
+| `selfhost -O2` | 1615.3 ms (1537.4 ms usr) | 1614.7 ms (1538.7 ms usr) | 1.00x wall (1.00x usr) | 1604.4 ms (1539.7 ms usr) | 1.01x wall (1.00x usr) |
+| End-to-end (`AOT + --check`) | 1273.0 ms | 1347.0 ms | 0.95x | 1361.3 ms | 0.94x |
+| End-to-end (`AOT + -O2`) | 1830.9 ms | 1868.5 ms | 0.98x | 1861.3 ms | 0.98x |
+
+`wtime-aot` self-hosting (`--jobs 1`) reaches a bit-exact fixed point (`self1.elf == self2.elf`), and default parallel x64 compilations are bit-exact across repeated runs.

@@ -22,7 +22,7 @@ ROOT = Path(__file__).resolve().parent.parent
 # modules. goosew partitions address space among allocation regions. The
 # instruction array for the HTTP integration guest exceeds its 16 GiB build's
 # partition. Reserve 32 GiB virtually for the public and private AOT compilers.
-AOT_PAGES = "524288"
+AOT_PAGES = "1048576"
 
 TARGETS = [
     ("wtime-cli", "src/wtime_cli.goose"),
@@ -199,7 +199,7 @@ def build_conformance(goosew: str, src: str, flags: list[str], coverage: bool, c
         run([goosew, str(entry), *flags])
 
 
-def build_goose(goosew: str, src: str, flags: list[str], *, runner: bool = False) -> None:
+def build_goose(goosew: str, src: str, flags: list[str], *, runner: bool = False, parallel: bool = False) -> None:
     if src in ("src/wtime_run.goose", "src/wtime_c_api.goose"):
         build_host(goosew, flags, Path(src).name, linux=False)
         return
@@ -211,7 +211,12 @@ def build_goose(goosew: str, src: str, flags: list[str], *, runner: bool = False
     with tempfile.TemporaryDirectory(prefix="wtime-support-") as tmp:
         stage = Path(tmp)
         for directory in (ROOT / "src").iterdir():
-            if directory.is_dir():
+            if parallel and directory.name == "types":
+                (stage / directory.name).mkdir()
+                for source in directory.glob("*.goose"):
+                    selected = directory / "linux" / source.name
+                    (stage / directory.name / source.name).symlink_to(selected if selected.exists() else source)
+            elif directory.is_dir():
                 (stage / directory.name).symlink_to(directory, target_is_directory=True)
         entry = stage / Path(src).name
         shutil.copyfile(ROOT / src, entry)
@@ -363,7 +368,7 @@ def main() -> int:
         shutil.rmtree(out_dir)
 
     goosew = find_goosew(args.goosew)
-    native_hosts = {"wtime-cli", "wtime-wasi", "wtime-wasi-run", "wtime-run"}
+    native_hosts = {"wtime-cli", "wtime-aot", "wtime-wasi", "wtime-wasi-run", "wtime-run"}
     linux_x64 = args.backend == "x64" and sys.platform == "linux" and platform.machine() == "x86_64"
     if not linux_x64:
         native_hosts.clear()
@@ -372,7 +377,7 @@ def main() -> int:
     selected = TARGETS
     if args.target:
         wanted = set(args.target)
-        if native_hosts - {"wtime-cli"}:
+        if native_hosts - {"wtime-cli", "wtime-aot"}:
             wanted.add("wtime-aot")
         selected = [t for t in TARGETS if t[0] in wanted]
         if not selected:
@@ -395,7 +400,10 @@ def main() -> int:
         if native_hosts:
             for name, src in selected:
                 if name in native_hosts:
-                    build_linux_host(goosew, ["--check"], Path(src).name, memory_views=name == "wtime-run", parallel=name == "wtime-cli")
+                    if name == "wtime-aot":
+                        build_goose(goosew, src, ["--check"], parallel=True)
+                    else:
+                        build_linux_host(goosew, ["--check"], Path(src).name, memory_views=name == "wtime-run", parallel=name == "wtime-cli")
             build_goose(goosew, "src/wtime_aot.goose", ["--check"], runner=True)
         print(f"checked {len(selected)} Goose targets cleanly with {goosew}")
         return 0
@@ -442,15 +450,21 @@ def main() -> int:
         # readiness or descriptor imports, so Linux uses second-stage hosts.
         if name in native_hosts:
             host_wasm = out_dir / f"{name}.host.wasm"
-            # goosew partitions this sparse address space into fixed regions.
-            # Leave room for 10M decoded CLI instructions in one region and
-            # for the larger Store images used by the runner.
-            host_pages = {"wtime-run": 8388608, "wtime-wasi-run": 8388608, "wtime-cli": 1048576}.get(name, 262144)
-            build_linux_host(goosew, ["--target", "wasm-direct", "--wasm-memory64",
-                             "--wasm-max-pages", str(host_pages), "--cache-dir", str(cache_dir),
-                             args.opt, "-o", str(host_wasm)], Path(src).name, memory_views=name == "wtime-run", parallel=name == "wtime-cli")
+            if name == "wtime-aot":
+                build_goose(goosew, src, ["--target", "wasm-direct", "--wasm-memory64",
+                            "--wasm-max-pages", AOT_PAGES, "--cache-dir", str(cache_dir),
+                            args.opt, "-o", str(host_wasm)], parallel=True)
+            else:
+                # goosew partitions this sparse address space into fixed regions.
+                # Leave room for 10M decoded CLI instructions in one region and
+                # for the larger Store images used by the runner.
+                host_pages = {"wtime-run": 8388608, "wtime-wasi-run": 8388608, "wtime-cli": 1048576}.get(name, 262144)
+                build_linux_host(goosew, ["--target", "wasm-direct", "--wasm-memory64",
+                                 "--wasm-max-pages", str(host_pages), "--cache-dir", str(cache_dir),
+                                 args.opt, "-o", str(host_wasm)], Path(src).name, memory_views=name == "wtime-run", parallel=name == "wtime-cli")
             elf_path = out_dir / f"{name}.host.elf"
             rebuilt = link_linux_host(goosew, prev_aot, compiler_hash, cache_dir, args.opt, host_wasm, elf_path)
+            elf_path.chmod(elf_path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
         if name == "wtime-cli" and linux_x64:
             cli_out = out_dir / name
             if cli_out.exists() or cli_out.is_symlink():
@@ -458,7 +472,7 @@ def main() -> int:
             shutil.copyfile(elf_path, cli_out)
             cli_out.chmod(cli_out.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
         else:
-            write_launcher(out_dir / name, elf_path.name)
+            write_launcher(out_dir / name, "wtime-aot.elf" if name == "wtime-aot" else elf_path.name)
         dt = (time.monotonic() - t0) * 1000.0
         print(
             f"{'built' if rebuilt else 'reused'} {name} -> {display_path(elf_path)} "

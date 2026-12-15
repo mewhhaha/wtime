@@ -3,6 +3,8 @@
 # compiler's private staging files before renaming them into place.
 set -eu
 case "$0" in */*) DIR=${0%/*} ;; *) DIR=. ;; esac
+AOT_ELF="$DIR/wtime-aot.host.elf"
+[ -x "$AOT_ELF" ] || AOT_ELF="$DIR/wtime-aot.elf"
 # The bootstrap reads files by stat size, which is zero for procfs.
 if [ "${1-}" = build ] && [ -r /proc/cpuinfo ]; then
     WTIME_HOST_FLAGS=
@@ -26,7 +28,7 @@ unset WTIME_C_STAGE WTIME_C_TOOLCHAIN WTIME_RUST_STAGE WTIME_RUST_TOOLCHAIN
 # work. Its plan holds only flags and indices into the original argv.
 # Preserve trailing newlines in filenames through command substitution.
 compile() {
-    reply=$("$DIR/wtime-aot.elf" --allow-files / --allow-env '*' -- "$@" && printf .)
+    reply=$("$AOT_ELF" --allow-files / --allow-env '*' -- "$@" && printf .)
     reply=${reply%.}
 }
 input= cache= rt= jobs= toolchain=1.99.0 cpu=native limit=3600
@@ -142,7 +144,7 @@ if [ "${1-}" = build ] && [ -f "$input" ]; then
     fi
     if [ "$backend" = c ]; then
         cc_path=$(command -v cc)
-        WTIME_C_TOOLCHAIN=$(sha256sum < "$cc_path"; sha256sum < "$DIR/wtime-aot.elf"; cc --version; cc -dumpmachine
+        WTIME_C_TOOLCHAIN=$(sha256sum < "$cc_path"; sha256sum < "$AOT_ELF"; cc --version; cc -dumpmachine
             cc -march=native -dM -E -x c /dev/null | LC_ALL=C sort
             ld --version | head -1)
         WTIME_C_STAGE=$(mktemp -d)
@@ -153,7 +155,7 @@ if [ "${1-}" = build ] && [ -f "$input" ]; then
         WTIME_RUST_STAGE=$(realpath -- "$(mktemp -d)")
         trap 'rm -rf -- "$WTIME_RUST_STAGE"' EXIT
         WTIME_RUST_TOOLCHAIN=$(
-            sha256sum < "$DIR/wtime-aot.elf"
+            sha256sum < "$AOT_ELF"
             rust_tool rustc -Vv
             rust_tool cargo -V
             rust_tool rustc --print cfg -Ctarget-cpu="$cpu"
@@ -170,7 +172,7 @@ fi
 # Store immutable C objects by the preprocessed unit, compiler and flags.
 # The same Goose digest routine verifies small and large cache entries.
 digest() {
-    "$DIR/wtime-aot.elf" --allow-files / -- --host-digest "$1"
+    "$AOT_ELF" --allow-files / -- --host-digest "$1"
 }
 
 # Check both files before reusing a digest match. A mode change alone

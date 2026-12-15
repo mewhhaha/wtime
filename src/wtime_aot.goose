@@ -3,6 +3,7 @@ import os;
 import types.error;
 import types.features;
 import types.types;
+import types.parallel;
 import decode.module;
 import decode.decoder;
 import validate.validator;
@@ -12,6 +13,7 @@ import aot.options;
 import aot.pgo;
 import aot.elf;
 import aot.x64_codegen;
+import aot.x64_parallel;
 import aot.library;
 import aot.a64_codegen;
 import aot.c_codegen;
@@ -125,6 +127,37 @@ fn run_aot_compile(
     let spectre = options.spectre;
     var c_opt = c_opt_in;
     let validating = clock_ns();
+    if backend == "x64" && !cdylib && !options.debug && !spectre && !options.small
+        && options.generate == 0 && options.profile == 0 && raw.len >= 131072 {
+        var pm = wdec::Module {};
+        var partifact: u8[>..] = [];
+        let p_ok, p_err = waot::try_compile_x64_parallel(raw, options, argv, init_export, NUMBER_SUPPORT, PROCESS_SUPPORT, partifact, pm);
+        if p_ok {
+            if !wtype::err_is_ok(p_err) {
+                if p_err.kind == wtype::ErrorKind.Link { fail_aot(4, p_err.msg); }
+                var msg: u8[>..] = [];
+                wtype::format_error(msg, p_err);
+                fail_aot(2, msg);
+            }
+            waot::check_time(options, start);
+            let writing = clock_ns();
+            if !waot::publish(out_path, partifact, is_build, launcher) {
+                var msg: u8[>..] = [];
+                format(msg, "failed to write ", out_path);
+                fail_aot(1, msg);
+            }
+            let end = clock_ns();
+            raw.clear();
+            if env("WTIME_AOT_TIMINGS", raw) && raw == "1" {
+                var report: u8[>..] = [];
+                format(report, "wtime-aot: validate=0ns admit=0ns ssa_opt=n/a regalloc=n/a emit=",
+                    writing - validating, "ns link=included-in-emit write=", end - writing,
+                    "ns total=", end - start, "ns\n");
+                write_stderr(report);
+            }
+            exit(0);
+        }
+    }
     let feats = wtype::features_all_phase3_core();
     let lims = wtype::limits_default();
     var m = wdec::Module {};
@@ -320,7 +353,7 @@ fn run_with_cache(
     var key: u8[>..] = [];
     var tag: u8[>..] = [];
     // Native x64 owns a moving GC heap. ARM64 now emits scalar and vector numeric operations.
-    let revision = if backend == "x64" { "/20/" }
+    let revision = if backend == "x64" { "/21/" }
         else if backend == "aarch64" { "/21/" } else if backend=="c" { "/7/" } else { "/8/" };
     format(tag, WTIME_AOT_VERSION, revision, backend, "/", profile, "/", cdylib,
         "/", guards, "/", spectre, "/", flat, "/", init_export.len, "/", init_export, "/");
@@ -379,6 +412,7 @@ fn run_with_cache(
 }
 
 fn main() {
+    if wtype::dispatch_blob_worker(waot::x64_aot_worker) { return; }
     let start = clock_ns();
     var argv = args();
     if argv.len==3 && argv[1]=="--host-digest" {

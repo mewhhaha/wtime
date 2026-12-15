@@ -334,6 +334,8 @@ fn decode_one_insn(r: Reader&, m: Module&, depth: i64&, max_insns: i64) -> Instr
         || first == 0xE0 || first == 0xE2 {
         let idx, e = r_u32(r);
         if !wtype::err_is_ok(e) { return ins, e; }
+        if first == 0xE0 || first == 0xE2 { m.saw_cont_op = true; }
+        else if (first == 0x12 && idx < m.imported_funcs) || first == 0x15 { m.saw_host_tail = true; }
         ins.imm_kind = IMM_INDEX;
         ins.a = idx;
         return ins, wtype::err_ok();
@@ -344,6 +346,8 @@ fn decode_one_insn(r: Reader&, m: Module&, depth: i64&, max_insns: i64) -> Instr
         if !wtype::err_is_ok(e1) { return ins, e1; }
         let b, e2 = r_u32(r);
         if !wtype::err_is_ok(e2) { return ins, e2; }
+        if first == 0xE1 || first == 0xE6 { m.saw_cont_op = true; }
+        else if first == 0x13 { m.saw_host_tail = true; }
         ins.imm_kind = IMM_PAIR;
         ins.a = a;
         ins.b = b;
@@ -362,11 +366,15 @@ fn decode_one_insn(r: Reader&, m: Module&, depth: i64&, max_insns: i64) -> Instr
         if p == 0x63 || p == 0x64 {
             let vt, ev = decode_val_type(r);
             if !wtype::err_is_ok(ev) { return ins, ev; }
+            if vt.ref_type.heap.kind == wtype::HeapKind.Cont || vt.ref_type.heap.kind == wtype::HeapKind.NoCont {
+                m.saw_cont_op = true;
+            }
             ins.imm_kind = IMM_BLOCK_TYPE;
             set_block_ref(ins, vt.ref_type);
         } else {
             let bt, eb = r_signed(r, 33);
             if !wtype::err_is_ok(eb) { return ins, eb; }
+            if bt == -24 || bt == -11 { m.saw_cont_op = true; }
             ins.imm_kind = IMM_BLOCK;
             ins.u64_val = bt as! u64;
         }
@@ -376,6 +384,7 @@ fn decode_one_insn(r: Reader&, m: Module&, depth: i64&, max_insns: i64) -> Instr
     if first == 0xD0 {
         let h, eh = decode_heap_type(r);
         if !wtype::err_is_ok(eh) { return ins, eh; }
+        if h.kind == wtype::HeapKind.Cont || h.kind == wtype::HeapKind.NoCont { m.saw_cont_op = true; }
         ins.imm_kind = IMM_HEAP;
         set_heap(ins, h);
         return ins, wtype::err_ok();
@@ -421,11 +430,15 @@ fn decode_one_insn(r: Reader&, m: Module&, depth: i64&, max_insns: i64) -> Instr
         if p == 0x63 || p == 0x64 {
             let vt, ev = decode_val_type(r);
             if !wtype::err_is_ok(ev) { return ins, ev; }
+            if vt.ref_type.heap.kind == wtype::HeapKind.Cont || vt.ref_type.heap.kind == wtype::HeapKind.NoCont {
+                m.saw_cont_op = true;
+            }
             ins.aux = 1;
             set_block_ref(ins, vt.ref_type);
         } else {
             let bt, eb = r_signed(r, 33);
             if !wtype::err_is_ok(eb) { return ins, eb; }
+            if bt == -24 || bt == -11 { m.saw_cont_op = true; }
             ins.aux = 0;
             ins.u64_val = bt as! u64;
         }
@@ -455,6 +468,7 @@ fn decode_one_insn(r: Reader&, m: Module&, depth: i64&, max_insns: i64) -> Instr
     }
     // resume / resume_throw / resume_throw_ref (0xe3..0xe5)
     if first >= 0xE3 && first <= 0xE5 {
+        m.saw_cont_op = true;
         let ty, ety = r_u32(r);
         if !wtype::err_is_ok(ety) { return ins, ety; }
         var has_tag: u8 = 0;
@@ -526,6 +540,7 @@ fn decode_one_insn(r: Reader&, m: Module&, depth: i64&, max_insns: i64) -> Instr
         if sub > 38 || sub == 31 {
             return ins, r_err(r, "unknown GC opcode");
         }
+        m.saw_gc_op = true;
         ins.opcode = 0xFB00 | (sub as u16);
         if sub == 0 || sub == 1 || sub == 6 || sub == 7 || (sub >= 11 && sub <= 14) || sub == 16 || (sub >= 32 && sub <= 34) {
             let a, e1 = r_u32(r);
@@ -543,6 +558,7 @@ fn decode_one_insn(r: Reader&, m: Module&, depth: i64&, max_insns: i64) -> Instr
         } else if (sub >= 20 && sub <= 23) || sub == 35 || sub == 36 {
             let h, eh = decode_heap_type(r);
             if !wtype::err_is_ok(eh) { return ins, eh; }
+            if h.kind == wtype::HeapKind.Cont || h.kind == wtype::HeapKind.NoCont { m.saw_cont_op = true; }
             ins.imm_kind = IMM_HEAP;
             set_heap(ins, h);
         } else if sub == 24 || sub == 25 || sub == 37 || sub == 38 {
@@ -555,6 +571,10 @@ fn decode_one_insn(r: Reader&, m: Module&, depth: i64&, max_insns: i64) -> Instr
             if !wtype::err_is_ok(eh1) { return ins, eh1; }
             let h2, eh2 = decode_heap_type(r);
             if !wtype::err_is_ok(eh2) { return ins, eh2; }
+            if h1.kind == wtype::HeapKind.Cont || h1.kind == wtype::HeapKind.NoCont
+                || h2.kind == wtype::HeapKind.Cont || h2.kind == wtype::HeapKind.NoCont {
+                m.saw_cont_op = true;
+            }
             ins.imm_kind = IMM_CAST;
             ins.aux = flags;
             ins.a = lbl;
@@ -629,19 +649,365 @@ fn decode_one_insn(r: Reader&, m: Module&, depth: i64&, max_insns: i64) -> Instr
     return ins, r_err(r, "unknown opcode");
 }
 
+fn fast_u32(data: const u8[:], pos: i64&) -> u32, bool {
+    let p = pos;
+    if p >= data.len { return 0, false; }
+    let b0 = data[p];
+    if b0 < 0x80 {
+        pos = p + 1;
+        return b0, true;
+    }
+    var result: u64 = (b0 & 0x7F);
+    var shift: u32 = 7;
+    var i = p + 1;
+    while shift < 32 {
+        if i >= data.len { return 0, false; }
+        let b = data[i];
+        i += 1;
+        let low: u64 = b & 0x7F;
+        if shift + 7 > 32 && (low >> (32 - shift)) != 0 { return 0, false; }
+        result |= low << shift;
+        if (b & 0x80) == 0 {
+            pos = i;
+            return result as u32, true;
+        }
+        shift += 7;
+    }
+    return 0, false;
+}
+
+fn fast_u64(data: const u8[:], pos: i64&) -> u64, bool {
+    let p = pos;
+    if p >= data.len { return 0, false; }
+    let b0 = data[p];
+    if b0 < 0x80 {
+        pos = p + 1;
+        return b0, true;
+    }
+    var result: u64 = (b0 & 0x7F);
+    var shift: u32 = 7;
+    var i = p + 1;
+    while shift < 64 {
+        if i >= data.len { return 0, false; }
+        let b = data[i];
+        i += 1;
+        let low: u64 = b & 0x7F;
+        if shift + 7 > 64 && (low >> (64 - shift)) != 0 { return 0, false; }
+        result |= low << shift;
+        if (b & 0x80) == 0 {
+            pos = i;
+            return result, true;
+        }
+        shift += 7;
+    }
+    return 0, false;
+}
+
+fn fast_i32(data: const u8[:], pos: i64&) -> u32, bool {
+    let p = pos;
+    if p >= data.len { return 0, false; }
+    let b0 = data[p];
+    if b0 < 0x80 {
+        pos = p + 1;
+        var v: i64 = b0;
+        if (b0 & 0x40) != 0 { v -= 128; }
+        return (v as! i32) as! u32, true;
+    }
+    var result: u64 = (b0 & 0x7F);
+    var shift: u32 = 7;
+    var i = p + 1;
+    var b: u8 = b0;
+    while true {
+        if i >= data.len { return 0, false; }
+        b = data[i];
+        i += 1;
+        let low: u64 = b & 0x7F;
+        if shift + 7 >= 32 {
+            let rem = 32 - shift;
+            let sign_bit: u8 = (1 as u8) << (rem - 1);
+            let mask: u8 = (0x7F as u8) & ~(((1 as u8) << rem) - 1);
+            if (b & sign_bit) != 0 {
+                if (b & mask) != mask { return 0, false; }
+            } else {
+                if (b & mask) != 0 { return 0, false; }
+            }
+            if (b & 0x80) != 0 { return 0, false; }
+        }
+        result |= low << shift;
+        shift += 7;
+        if (b & 0x80) == 0 { break; }
+    }
+    if shift < 64 && (b & 0x40) != 0 {
+        result |= (~(0 as u64)) << shift;
+    }
+    pos = i;
+    return ((result as! i64) as! i32) as! u32, true;
+}
+
+fn fast_i64(data: const u8[:], pos: i64&) -> u64, bool {
+    let p = pos;
+    if p >= data.len { return 0, false; }
+    let b0 = data[p];
+    if b0 < 0x80 {
+        pos = p + 1;
+        var v: i64 = b0;
+        if (b0 & 0x40) != 0 { v -= 128; }
+        return v as! u64, true;
+    }
+    var result: u64 = (b0 & 0x7F);
+    var shift: u32 = 7;
+    var i = p + 1;
+    var b: u8 = b0;
+    while true {
+        if i >= data.len { return 0, false; }
+        b = data[i];
+        i += 1;
+        let low: u64 = b & 0x7F;
+        if shift + 7 >= 64 {
+            let rem = 64 - shift;
+            let sign_bit: u8 = (1 as u8) << (rem - 1);
+            let mask: u8 = (0x7F as u8) & ~(((1 as u8) << rem) - 1);
+            if (b & sign_bit) != 0 {
+                if (b & mask) != mask { return 0, false; }
+            } else {
+                if (b & mask) != 0 { return 0, false; }
+            }
+            if (b & 0x80) != 0 { return 0, false; }
+        }
+        if shift < 64 {
+            result |= low << shift;
+        }
+        shift += 7;
+        if (b & 0x80) == 0 { break; }
+    }
+    if shift < 64 && (b & 0x40) != 0 {
+        result |= (~(0 as u64)) << shift;
+    }
+    pos = i;
+    return result, true;
+}
+
+fn fast_u32le(data: const u8[:], p: i64) -> u32 {
+    return (data[p] as u32)
+        | ((data[p + 1] as u32) << 8)
+        | ((data[p + 2] as u32) << 16)
+        | ((data[p + 3] as u32) << 24);
+}
+
+fn fast_u64le(data: const u8[:], p: i64) -> u64 {
+    return (data[p] as u64)
+        | ((data[p + 1] as u64) << 8)
+        | ((data[p + 2] as u64) << 16)
+        | ((data[p + 3] as u64) << 24)
+        | ((data[p + 4] as u64) << 32)
+        | ((data[p + 5] as u64) << 40)
+        | ((data[p + 6] as u64) << 48)
+        | ((data[p + 7] as u64) << 56);
+}
+
 fn decode_expr(r: Reader&, m: Module&, max_insns: i64) -> ExprSpan, wtype::Error {
     let start = m.insns.len;
+    let data = r.data;
+    let len = data.len;
+    let base = r.base;
+    let mem64 = r.features.memory64;
+    var pos = r.pos;
     var depth: i64 = 1;
     while depth > 0 {
         let retain = account(m.budget, 1, 0, max_insns);
-        let off = r_offset(r) as u32;
-        let ins, e = decode_one_insn(r, m, depth, max_insns);
-        if !wtype::err_is_ok(e) { return ExprSpan {}, e; }
+        let pos0 = pos;
+        let off = (base + pos0) as u32;
+        var ins = Instruction {};
+        var fast_ok = false;
+        if pos < len {
+            let first = data[pos];
+            pos += 1;
+            ins.opcode = first;
+            if (first >= 0x45 && first <= 0xC4) || first == 0x05 || first == 0x1A
+                || first == 0x00 || first == 0x01 || first == 0x0F || first == 0x1B
+                || first == 0x0A || first == 0xD1 || first == 0xD3 || first == 0xD4 {
+                ins.imm_kind = IMM_NONE;
+                fast_ok = true;
+            } else if first == 0x0B {
+                depth -= 1;
+                ins.imm_kind = IMM_NONE;
+                fast_ok = true;
+            } else if (first >= 0x20 && first <= 0x26) || first == 0x0C || first == 0x0D
+                || first == 0x10 || first == 0x3F || first == 0x40 || first == 0x08
+                || first == 0x12 || first == 0x14 || first == 0x15
+                || first == 0xD2 || first == 0xD5 || first == 0xD6
+                || first == 0xE0 || first == 0xE2 {
+                let idx, ok = fast_u32(data, pos);
+                if ok {
+                    if first == 0xE0 || first == 0xE2 { m.saw_cont_op = true; }
+                    else if (first == 0x12 && idx < m.imported_funcs) || first == 0x15 { m.saw_host_tail = true; }
+                    ins.imm_kind = IMM_INDEX;
+                    ins.a = idx;
+                    fast_ok = true;
+                }
+            } else if first == 0x41 {
+                let v, ok = fast_i32(data, pos);
+                if ok {
+                    ins.imm_kind = IMM_I32;
+                    ins.a = v;
+                    fast_ok = true;
+                }
+            } else if first == 0x42 {
+                let v, ok = fast_i64(data, pos);
+                if ok {
+                    ins.imm_kind = IMM_I64;
+                    ins.u64_val = v;
+                    fast_ok = true;
+                }
+            } else if first >= 0x28 && first <= 0x3E {
+                let flags, ok1 = fast_u32(data, pos);
+                if ok1 && flags < 64 {
+                    var off_v: u64 = 0;
+                    var ok2 = false;
+                    if mem64 {
+                        let o64, o = fast_u64(data, pos);
+                        off_v = o64;
+                        ok2 = o;
+                    } else {
+                        let o32, o = fast_u32(data, pos);
+                        off_v = o32;
+                        ok2 = o;
+                    }
+                    if ok2 {
+                        ins.imm_kind = IMM_MEMARG;
+                        ins.a = flags;
+                        ins.b = 0;
+                        ins.u64_val = off_v;
+                        fast_ok = true;
+                    }
+                }
+            } else if first >= 0x02 && first <= 0x04 {
+                if pos < len {
+                    let b = data[pos];
+                    if b < 0x80 && b != 0x63 && b != 0x64 {
+                        pos += 1;
+                        depth += 1;
+                        var bt: i64 = b;
+                        if (b & 0x40) != 0 { bt -= 128; }
+                        if bt == -24 || bt == -11 { m.saw_cont_op = true; }
+                        ins.imm_kind = IMM_BLOCK;
+                        ins.u64_val = bt as! u64;
+                        fast_ok = true;
+                    }
+                }
+            } else if first == 0xFD {
+                let sub, ok1 = fast_u32(data, pos);
+                if ok1 && !is_reserved_simd(sub) {
+                    ins.opcode = if sub >= 256 { 0xFA00 | ((sub - 256) as u16) } else { 0xFD00 | (sub as u16) };
+                    if sub <= 11 || sub == 92 || sub == 93 {
+                        let flags, ok2 = fast_u32(data, pos);
+                        if ok2 && flags < 64 {
+                            var off_v: u64 = 0;
+                            var ok3 = false;
+                            if mem64 {
+                                let o64, o = fast_u64(data, pos);
+                                off_v = o64;
+                                ok3 = o;
+                            } else {
+                                let o32, o = fast_u32(data, pos);
+                                off_v = o32;
+                                ok3 = o;
+                            }
+                            if ok3 {
+                                ins.imm_kind = IMM_MEMARG;
+                                ins.a = flags;
+                                ins.b = 0;
+                                ins.u64_val = off_v;
+                                fast_ok = true;
+                            }
+                        }
+                    } else if sub == 12 || sub == 13 {
+                        if pos + 16 <= len {
+                            ins.imm_kind = IMM_BYTES16;
+                            ins.u64_val = fast_u64le(data, pos);
+                            ins.u64_val2 = fast_u64le(data, pos + 8);
+                            pos += 16;
+                            fast_ok = true;
+                        }
+                    } else if sub >= 21 && sub <= 34 {
+                        if pos < len {
+                            ins.imm_kind = IMM_INDEX;
+                            ins.a = data[pos];
+                            pos += 1;
+                            fast_ok = true;
+                        }
+                    } else if !(sub >= 84 && sub <= 91) {
+                        ins.imm_kind = IMM_NONE;
+                        fast_ok = true;
+                    }
+                }
+            } else if first == 0xFC {
+                let sub, ok1 = fast_u32(data, pos);
+                if ok1 && sub <= 22 && sub != 18 && sub != 8 && sub != 9 {
+                    ins.opcode = 0xFC00 | (sub as u16);
+                    if sub <= 7 || (sub >= 19 && sub <= 22) {
+                        ins.imm_kind = IMM_NONE;
+                        fast_ok = true;
+                    } else if sub == 10 || sub == 12 || sub == 14 {
+                        let a, ok2 = fast_u32(data, pos);
+                        if ok2 {
+                            let b, ok3 = fast_u32(data, pos);
+                            if ok3 {
+                                ins.imm_kind = IMM_PAIR;
+                                ins.a = a;
+                                ins.b = b;
+                                fast_ok = true;
+                            }
+                        }
+                    } else {
+                        let a, ok2 = fast_u32(data, pos);
+                        if ok2 {
+                            ins.imm_kind = IMM_INDEX;
+                            ins.a = a;
+                            fast_ok = true;
+                        }
+                    }
+                }
+            } else if first == 0x11 {
+                let a, ok1 = fast_u32(data, pos);
+                if ok1 {
+                    let b, ok2 = fast_u32(data, pos);
+                    if ok2 {
+                        ins.imm_kind = IMM_PAIR;
+                        ins.a = a;
+                        ins.b = b;
+                        fast_ok = true;
+                    }
+                }
+            } else if first == 0x43 {
+                if pos + 4 <= len {
+                    ins.imm_kind = IMM_F32;
+                    ins.a = fast_u32le(data, pos);
+                    pos += 4;
+                    fast_ok = true;
+                }
+            } else if first == 0x44 {
+                if pos + 8 <= len {
+                    ins.imm_kind = IMM_F64;
+                    ins.u64_val = fast_u64le(data, pos);
+                    pos += 8;
+                    fast_ok = true;
+                }
+            }
+        }
+        if !fast_ok {
+            r.pos = pos0;
+            let slow_ins, e = decode_one_insn(r, m, depth, max_insns);
+            if !wtype::err_is_ok(e) { return ExprSpan {}, e; }
+            ins = slow_ins;
+            pos = r.pos;
+        }
         if retain && !m.budget.over_instructions {
             m.insns.push(ins);
             m.insn_offsets.push(off);
         }
     }
+    r.pos = pos;
     return ExprSpan { start: start, len: m.insns.len - start }, wtype::err_ok();
 }
 

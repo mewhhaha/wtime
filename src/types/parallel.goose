@@ -7,6 +7,7 @@ import types.parallel_io;
 // cross Wasm instances. Each instance initializes its callback over the
 // same immutable input and writes indexed results to disjoint ranges.
 const MAP_JOB: i64 = 0x4d4150;
+const BLOB_JOB: i64 = 0x424c4f42;
 
 struct OrderedWork {
     queue: i64,
@@ -73,5 +74,54 @@ fn map_ordered<Map>(input: const u8[:], tag: i64, count: i64, threads: i64, out:
     }
     if ok { out.resize(count,0); }
     if map_close(out,queue) != 0 { out.clear(); return false; }
+    return ok;
+}
+
+// Worker entrypoint for variable-length blob jobs (slot 1..total-1).
+fn dispatch_blob_worker<Run>() -> bool {
+    if map_control(13, 0, 1, 0) != BLOB_JOB { return false; }
+    let layout = map_control(13, 0, 2, 0);
+    let handle = map_control(13, 0, 3, 0);
+    let tag = map_control(13, 0, 4, 0);
+    let slot = layout >> 16;
+    let total = layout & 0xffff;
+    var input: u8[>..] = [];
+    let size = blob_input(input, handle);
+    var result: i64 = -1;
+    if size >= 0 {
+        var out: u8[>..] = [];
+        if Run(slot, total, input, tag, out) && blob_put(out, handle, slot) == 0 {
+            result = 0;
+        }
+    }
+    let _ = map_control(13, 0, 5, result);
+    return true;
+}
+
+// Spawn workers for slots 1..lanes-1 while the caller runs slot 0 directly.
+// Returns (ok, handle) where caller takes slots 1..lanes-1 via blob_take and closes handle.
+fn spawn_blob_workers(input: const u8[:], tag: i64, lanes: i64, workers: i64[>..]&) -> i64 {
+    workers.clear();
+    if lanes < 2 { return -1; }
+    let handle = blob_open(input, lanes);
+    if handle <= 0 { return -1; }
+    for slot in 1..lanes {
+        let control = map_spawn(BLOB_JOB, (slot << 16) | lanes, handle, tag);
+        if control <= 0 {
+            for w in workers { let _ = map_join(w); }
+            workers.clear();
+            let _ = blob_close(handle);
+            return -1;
+        }
+        workers.push(control);
+    }
+    return handle;
+}
+
+fn join_blob_workers(workers: const i64[:]) -> bool {
+    var ok = true;
+    for w in workers {
+        if map_join(w) != 0 { ok = false; }
+    }
     return ok;
 }

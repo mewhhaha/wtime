@@ -375,15 +375,7 @@ fn needs_continuation_host(m: const wdec::Module&) -> bool {
     for g in m.globals { if continuation_value(g.ty.value) { return true; } }
     for t in m.tables { if continuation_heap(t.ty.element.heap.kind) { return true; } }
     for el in m.elements { if continuation_heap(el.ref_type.heap.kind) { return true; } }
-    for ins in m.insns {
-        if ins.opcode >= 0xe0 && ins.opcode <= 0xe6 { return true; }
-        if continuation_heap(ins.heap_kind) || continuation_heap(ins.cast_kind) { return true; }
-        if (ins.opcode >= 2 && ins.opcode <= 4) || ins.opcode == 0x1f {
-            let block_type = ins.u64_val as! i64;
-            if block_type == -24 || block_type == -11 { return true; }
-        }
-    }
-    return false;
+    return m.saw_cont_op;
 }
 
 // Rust shares the x64 admission pass (including its error prefix) with AArch64.

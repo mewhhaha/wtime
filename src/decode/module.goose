@@ -237,6 +237,9 @@ root struct Module {
     has_data_count: bool = false,
     data_count: u32 = 0,
     saw_data_count_op: bool = false,
+    saw_cont_op: bool = false,
+    saw_gc_op: bool = false,
+    saw_host_tail: bool = false,
 
     // Flat instruction & auxiliary pools
     insns: Instruction[>..] = [],

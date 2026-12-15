@@ -54,6 +54,10 @@ root struct FastValCtx {
     fn_type_idx: u32[>..] = [],
     fn_fast_sig: u64[>..] = [],
     sig_tags: u8[>..] = [],
+    needs_stack_restore: bool = false,
+    saw_tail: bool = false,
+    stack_peak: i64 = 0,
+    maximum_nesting: i64 = 1,
 }
 
 fn sv_val_tag(vt: wtype::ValType) -> u8, bool {
@@ -387,6 +391,9 @@ fn sv_scan_fast(
     cur_unreach: bool&,
     csp: i64&,
     body_insns: i64&,
+    needs_restore: bool&,
+    max_nest: i64&,
+    peak: i64&,
 ) -> bool {
     let n_locals = locals.len;
     let n_globals = glob_tag.len;
@@ -399,6 +406,9 @@ fn sv_scan_fast(
     var unreach = cur_unreach;
     var c = csp;
     var insns = body_insns;
+    var restore = needs_restore;
+    var cpeak = max_nest;
+    var vpeak = peak;
     var bad = false;
 
     while pc + 4 < end && top + 2 < capacity {
@@ -535,6 +545,7 @@ fn sv_scan_fast(
                     unreach: false,
                 };
                 c += 1;
+                if c > cpeak { cpeak = c; }
                 h = top;
                 pc += 2;
             },
@@ -551,6 +562,7 @@ fn sv_scan_fast(
                 if imm >= 128 || (imm as i64) >= c { break; }
                 let target = ctrls[c - 1 - (imm as i64)];
                 if (if target.op == 0x03 { target.p_len } else { target.r_len }) != 0 { break; }
+                if top > (target.height as i64) { restore = true; }
                 top = h;
                 unreach = true;
                 ctrls[c - 1].unreach = true;
@@ -562,6 +574,7 @@ fn sv_scan_fast(
                 let target = ctrls[c - 1 - (imm as i64)];
                 if (if target.op == 0x03 { target.p_len } else { target.r_len }) != 0 { break; }
                 top -= 1;
+                if top > (target.height as i64) { restore = true; }
                 pc += 2;
             },
             0x00 => {
@@ -713,6 +726,7 @@ fn sv_scan_fast(
             },
             _ => { break; },
         }
+        if top > vpeak { vpeak = top; }
         insns += 1;
     }
     pos = pc;
@@ -721,6 +735,9 @@ fn sv_scan_fast(
     cur_unreach = unreach;
     csp = c;
     body_insns = insns;
+    needs_restore = restore;
+    max_nest = cpeak;
+    peak = vpeak;
     return !bad;
 }
 
@@ -743,6 +760,10 @@ fn sv_validate_body(
 
     ctx.locals.clear();
     ctx.blk_types.clear();
+    ctx.needs_stack_restore = false;
+    ctx.saw_tail = false;
+    ctx.stack_peak = 0;
+    ctx.maximum_nesting = 1;
 
     let p_start: i64 = ctx.ty_p_start[tidx];
     let p_len: i64 = ctx.ty_p_len[tidx];
@@ -847,7 +868,8 @@ fn sv_validate_body(
         if !sv_scan_fast(
             bytes, end, locals, glob_tag, glob_mut, fn_fast_sig, ctx.vstack, ctx.ctrls,
             mem_tag, allow_bulk, allow_simd, max_ctrl,
-            pos, vsp, cur_h, cur_unreach, csp, body_insns,
+            pos, vsp, cur_h, cur_unreach, csp, body_insns, ctx.needs_stack_restore,
+            ctx.maximum_nesting, ctx.stack_peak,
         ) { return SV_FALLBACK; }
         if pos >= end { return SV_FALLBACK; }
         let op = bytes[pos];
@@ -887,6 +909,7 @@ fn sv_validate_body(
                 }
                 ctx.vstack[vsp] = tag;
                 vsp += 1;
+                if vsp > ctx.stack_peak { ctx.stack_peak = vsp; }
             }
             continue;
         }
@@ -905,6 +928,7 @@ fn sv_validate_body(
             }
             ctx.vstack[vsp] = if op == 0x41 { SV_I32 } else { SV_I64 };
             vsp += 1;
+            if vsp > ctx.stack_peak { ctx.stack_peak = vsp; }
             continue;
         }
 
@@ -997,6 +1021,7 @@ fn sv_validate_body(
                     unreach: false,
                 };
                 csp += 1;
+                if csp > ctx.maximum_nesting { ctx.maximum_nesting = csp; }
                 cur_h = nh;
                 cur_unreach = false;
                 if bpl > 0 {
@@ -1088,6 +1113,7 @@ fn sv_validate_body(
                         return SV_FALLBACK;
                     }
                 }
+                if vsp > (target.height as i64) { ctx.needs_stack_restore = true; }
                 if op == 0x0C {
                     vsp = cur_h;
                     cur_unreach = true;
@@ -1153,6 +1179,7 @@ fn sv_validate_body(
                     let tls: i64 = if lt.op == 0x03 { lt.p_start } else { lt.r_start };
                     let tll: i64 = if lt.op == 0x03 { lt.p_len } else { lt.r_len };
                     if tll != dll { return SV_FALLBACK; }
+                    if vsp > (lt.height as i64) + tll { ctx.needs_stack_restore = true; }
                     for ti in 0..dll {
                         if ctx.blk_types[tls + ti] != ctx.blk_types[dls + ti] {
                             return SV_FALLBACK;
@@ -1161,6 +1188,7 @@ fn sv_validate_body(
                     k += 1;
                 }
                 pos = end_pos;
+                if vsp > (def_t.height as i64) + dll { ctx.needs_stack_restore = true; }
                 if dll > 0 {
                     if !sv_pop_tags(ctx.vstack, vsp, cur_h, cur_unreach, ctx.blk_types, dls, dll) {
                         return SV_FALLBACK;
@@ -1182,8 +1210,9 @@ fn sv_validate_body(
                 ctx.ctrls[csp - 1].unreach = true;
             },
             0x10, 0x12 => {
-                if op == 0x12 && !allow_tail {
-                    return SV_FALLBACK;
+                if op == 0x12 {
+                    if !allow_tail { return SV_FALLBACK; }
+                    ctx.saw_tail = true;
                 }
                 if pos >= end { return SV_FALLBACK; }
                 let b0 = bytes[pos]; pos += 1;
@@ -1227,8 +1256,9 @@ fn sv_validate_body(
                 }
             },
             0x11, 0x13 => {
-                if op == 0x13 && !allow_tail {
-                    return SV_FALLBACK;
+                if op == 0x13 {
+                    if !allow_tail { return SV_FALLBACK; }
+                    ctx.saw_tail = true;
                 }
                 if pos >= end { return SV_FALLBACK; }
                 let b0 = bytes[pos]; pos += 1;
@@ -1721,6 +1751,7 @@ fn sv_validate_body(
                 return SV_FALLBACK;
             },
         }
+        if vsp > ctx.stack_peak { ctx.stack_peak = vsp; }
     }
     return SV_FALLBACK;
 }

@@ -42,6 +42,12 @@ struct X64Fixup {
     kind: u8 = 0,       // 0 = rel32 code label, 1 = imm64 rodata, 2 = rip-rel32 rodata, 3 = rip-rel32 bss, 4 = inline table, 5 = Store table
 }
 
+root struct X64ParallelBlobs {
+    data: u8[>..] = [],
+    starts: i64[>..] = [],
+    ends: i64[>..] = [],
+}
+
 struct X64Block {
     opcode: u16 = 0,
     start_lbl: i64 = 0,
@@ -50,6 +56,11 @@ struct X64Block {
     arity: i64 = 0,
     is_loop: bool = false,
     outer_handler: i64 = -1,
+    res_mode: u8 = 0, // 0=stack [RSP], 1=scalar in RAX, 2=v128 in XMM0
+    has_else_cache: bool = false,
+    restore_end_cache: bool = false,
+    else_gpc: i32[5] = [-1, -1, -1, -1, -1],
+    else_vc: i32[4] = [-1, -1, -1, -1],
 }
 
 struct X64Traps {
@@ -159,6 +170,24 @@ fn x64_bind(a: X64Asm&, lbl: i64) {
     a.labels[lbl] = a.code.len;
 }
 
+// Pad with canonical multi-byte NOPs so next instruction starts at a 16-byte boundary.
+fn x64_align16(a: X64Asm&) {
+    let rem = (16 - (a.code.len & 15)) & 15;
+    if rem == 0 { return; }
+    var left = rem;
+    while left >= 8 {
+        a.code.append("\x0f\x1f\x84\x00\x00\x00\x00\x00");
+        left -= 8;
+    }
+    if left == 7 { a.code.append("\x0f\x1f\x80\x00\x00\x00\x00"); }
+    else if left == 6 { a.code.append("\x66\x0f\x1f\x44\x00\x00"); }
+    else if left == 5 { a.code.append("\x0f\x1f\x44\x00\x00"); }
+    else if left == 4 { a.code.append("\x0f\x1f\x40\x00"); }
+    else if left == 3 { a.code.append("\x0f\x1f\x00"); }
+    else if left == 2 { a.code.append("\x66\x90"); }
+    else if left == 1 { a.code.push(0x90); }
+}
+
 fn x64_add_rodata(a: X64Asm&, bytes: const u8[:]) -> i64 {
     let off = a.rodata.len;
     a.rodata.append(bytes);
@@ -249,6 +278,12 @@ fn x64_pop(a: X64Asm&, r: u8) {
     a.code.push(0x58 | (r & 7));
 }
 
+fn x64_push_m(a: X64Asm&, base: u8, disp: i32) {
+    if (base & 8) != 0 { a.code.push(0x41); }
+    a.code.push(0xFF);
+    x64_modrm_disp(a, 6, base, disp);
+}
+
 // The address base must be independent of RSP. pop computes the
 // destination address after advancing the stack pointer.
 fn x64_stack_slot(a: X64Asm&, base: u8, disp: i32, push: bool) {
@@ -275,6 +310,24 @@ fn x64_lea_sib_w(a: X64Asm&, w64: bool, dst: u8, base: u8, idx: u8) {
     x64_modrm_sib(a, dst, base, idx);
 }
 
+fn x64_lea_sib_scale_w(a: X64Asm&, w64: bool, dst: u8, base: u8, idx: u8, scale: u8) {
+    // [base + idx * (1<<scale)]; idx must not be RSP (4)
+    x64_rex(a, w64, dst, idx, base);
+    a.code.push(0x8d);
+    let b7 = base & 7;
+    let i7 = idx & 7;
+    let r7 = (dst & 7) << 3;
+    let sib = (scale << 6) | (i7 << 3) | b7;
+    if b7 == 5 {
+        a.code.push(0x44 | r7);
+        a.code.push(sib);
+        a.code.push(0);
+    } else {
+        a.code.push(0x04 | r7);
+        a.code.push(sib);
+    }
+}
+
 fn x64_ret(a: X64Asm&) { a.code.push(0xC3); }
 fn x64_nop(a: X64Asm&) { a.code.push(0x90); }
 fn x64_ud2(a: X64Asm&) { a.code.push(0x0F); a.code.push(0x0B); }
@@ -283,11 +336,18 @@ fn x64_cdq(a: X64Asm&) { a.code.push(0x99); }
 fn x64_cqo(a: X64Asm&) { a.code.push(0x48); a.code.push(0x99); }
 
 fn x64_mov_rr(a: X64Asm&, w64: bool, dst: u8, src: u8) {
+    if w64 && dst == src { return; }
     let start = a.code.len;
     x64_rex(a, w64, src, 0, dst);
     a.code.push(0x89);
     x64_modrm_reg(a, src, dst);
     if a.outlining && dst != RSP && src != RSP { a.leaf_instructions.push(X64LeafInstruction { start: start,end: a.code.len, .. }); }
+}
+
+fn x64_xchg_rr(a: X64Asm&, r1: u8, r2: u8) {
+    x64_rex(a, true, r1, 0, r2);
+    a.code.push(0x87);
+    x64_modrm_reg(a, r1, r2);
 }
 
 fn x64_mov_ri64(a: X64Asm&, dst: u8, imm: u64) {
@@ -639,6 +699,26 @@ fn x64_alu_ri(a: X64Asm&, w64: bool, sub: u8, dst: u8, imm: i32) {
     }
 }
 
+fn x64_test_ri(a: X64Asm&, w64: bool, dst: u8, imm: i32) {
+    x64_rex(a, w64, 0, 0, dst);
+    a.code.push(0xF7);
+    x64_modrm_reg(a, 0, dst);
+    binary::write_i32le(a.code, imm);
+}
+
+fn x64_alu_mi(a: X64Asm&, w64: bool, sub: u8, base: u8, disp: i32, imm: i32) {
+    x64_rex(a, w64, 0, 0, base);
+    if imm >= -128 && imm <= 127 {
+        a.code.push(0x83);
+        x64_modrm_disp(a, sub, base, disp);
+        a.code.push(imm as! u8);
+    } else {
+        a.code.push(0x81);
+        x64_modrm_disp(a, sub, base, disp);
+        binary::write_i32le(a.code, imm);
+    }
+}
+
 fn x64_alu_rm(a: X64Asm&, w64: bool, op: u8, dst: u8, base: u8, disp: i32) {
     x64_rex(a, w64, dst, 0, base);
     a.code.push(op);
@@ -684,6 +764,19 @@ fn x64_imul_rr(a: X64Asm&, w64: bool, dst: u8, src: u8) {
     x64_rex(a, w64, dst, 0, src);
     a.code.push(0x0F); a.code.push(0xAF);
     x64_modrm_reg(a, dst, src);
+}
+
+fn x64_imul_rri(a: X64Asm&, w64: bool, dst: u8, src: u8, imm: i32) {
+    x64_rex(a, w64, dst, 0, src);
+    if imm >= -128 && imm <= 127 {
+        a.code.push(0x6B);
+        x64_modrm_reg(a, dst, src);
+        a.code.push(imm as! u8);
+    } else {
+        a.code.push(0x69);
+        x64_modrm_reg(a, dst, src);
+        binary::write_i32le(a.code, imm);
+    }
 }
 
 fn x64_idiv(a: X64Asm&, w64: bool, divisor: u8) {
@@ -757,12 +850,28 @@ fn x64_bsf(a: X64Asm&, w64: bool, dst: u8, src: u8) {
 
 // Jumps & calls
 fn x64_jmp(a: X64Asm&, lbl: i64) {
+    if !a.recording_layout && !a.splitting && !a.outlining && lbl >= 0 && lbl < a.labels.len && a.labels[lbl] >= 0 {
+        let d = a.labels[lbl] - (a.code.len + 2);
+        if d >= -128 && d <= 127 {
+            a.code.push(0xEB);
+            a.code.push((d as! i8) as! u8);
+            return;
+        }
+    }
     a.code.push(0xE9);
     a.fixups.push(X64Fixup { pos: a.code.len, label: lbl, kind: 0 });
     binary::write_i32le(a.code, 0);
 }
 
 fn x64_jcc(a: X64Asm&, cc: u8, lbl: i64) {
+    if !a.recording_layout && !a.splitting && !a.outlining && lbl >= 0 && lbl < a.labels.len && a.labels[lbl] >= 0 {
+        let d = a.labels[lbl] - (a.code.len + 2);
+        if d >= -128 && d <= 127 {
+            a.code.push(0x70 | cc);
+            a.code.push((d as! i8) as! u8);
+            return;
+        }
+    }
     a.code.push(0x0F);
     a.code.push(0x80 | cc);
     a.fixups.push(X64Fixup { pos: a.code.len, label: lbl, kind: 0 });
@@ -795,6 +904,24 @@ fn x64_movd_gpr_xmm(a: X64Asm&, gpr: u8, xmm: u8) {
     x64_rex(a, false, xmm, 0, gpr);
     a.code.push(0x0F); a.code.push(0x7E);
     x64_modrm_reg(a, xmm, gpr);
+}
+
+// SSE4.1 (x86-64-v2 baseline): pextrq gpr, xmm, lane
+fn x64_pextrq(a: X64Asm&, gpr: u8, xmm: u8, lane: u8) {
+    a.code.push(0x66);
+    x64_rex(a, true, xmm, 0, gpr);
+    a.code.push(0x0F); a.code.push(0x3A); a.code.push(0x16);
+    x64_modrm_reg(a, xmm, gpr);
+    a.code.push(lane);
+}
+
+// SSE4.1 (x86-64-v2 baseline): pextrd gpr, xmm, lane
+fn x64_pextrd(a: X64Asm&, gpr: u8, xmm: u8, lane: u8) {
+    a.code.push(0x66);
+    x64_rex(a, false, xmm, 0, gpr);
+    a.code.push(0x0F); a.code.push(0x3A); a.code.push(0x16);
+    x64_modrm_reg(a, xmm, gpr);
+    a.code.push(lane);
 }
 
 fn x64_pmovmskb(a: X64Asm&, gpr: u8, xmm: u8) {
@@ -874,6 +1001,14 @@ fn x64_sse_op(a: X64Asm&, prefix: u8, op: u8, dst: u8, src: u8) {
     x64_rex(a, false, dst, 0, src);
     a.code.push(0x0F); a.code.push(op);
     x64_modrm_reg(a, dst, src);
+}
+
+fn x64_pshufd(a: X64Asm&, dst: u8, src: u8, imm: u8) {
+    a.code.push(0x66);
+    x64_rex(a, false, dst, 0, src);
+    a.code.push(0x0F); a.code.push(0x70);
+    x64_modrm_reg(a, dst, src);
+    a.code.push(imm);
 }
 
 fn x64_ucomiss(a: X64Asm&, lhs: u8, rhs: u8) {

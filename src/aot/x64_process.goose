@@ -16,6 +16,7 @@ let SAVED_BASE: i32 = 280;
 
 fn process_import(name: const u8[:]) -> bool {
     return name == "wt_map_open" || name == "wt_map_input" || name == "wt_map_next" || name == "wt_map_close" ||
+        name == "wt_blob_open" || name == "wt_blob_input" || name == "wt_blob_put" || name == "wt_blob_take" || name == "wt_blob_close" ||
         name == "wt_view" || name == "wt_view_atomic" || name == "wt_view_wait" || name == "wt_view_group_wait" || name == "wt_view_spawn" || name == "wt_view_join" ||
         name == "wt_store_cpu" || name == "wt_store_image" || name == "wt_store_release" ||
         name == "wt_store_heap" || name == "wt_store_discard" || name == "wt_store_frame" || name == "wt_store_enter" || name == "wt_store_memory" ||
