@@ -24,7 +24,7 @@ import runtime.view_io;
 import wasi.command_threads;
 import wasi.preview1_files;
 import wasi.command;
-import wasi.http_server;
+import wasi.serve_command;
 import wasi.http_workers;
 import wasi.native;
 import wasi.context;
@@ -347,11 +347,7 @@ fn run_command(argv: u8[:][:]) {
     if serve {
         options.trusted_bundle = trusted && kind == waot::PrecompiledKind.Component;
         options.spectre = spectre;
-        options.shutdown_fd = wwasi::native_shutdown_fd();
-        if options.shutdown_fd < 0 { write_stderr("wtime-run: failed to install shutdown signal handler\n"); exit(1); }
-        options.log_shutdown = true;
-        let status = wwasi::http_listen(address,program,raw,ctx,store,options);
-        wwasi::close_file(options.shutdown_fd);
+        let status = wwasi::serve_command(address,program,raw,ctx,store,options);
         wwasi::close_files(ctx);
         exit(status);
     }

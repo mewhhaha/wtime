@@ -3,7 +3,10 @@ import argparse
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+import os
 import re
+import select
+import signal
 import socket
 import time
 
@@ -40,8 +43,14 @@ def check_deadlines(runner: Path):
         log = shutdown_log(b)
         assert log == [prefix + b"/slow status=200 bytes_in=58 bytes_out=66"], log
 
+    check_inflight(runner)
+
+
+def check_inflight(runner: Path, *, simultaneous=False, timeout=180):
+    flags = ("--workers", "1", "--access-log")
+    prefix = b"wtime-run: access worker=0 proto=HTTP/1.1 method=GET path="
     # No fuel or epoch limit. Only the shutdown signal can interrupt the loop.
-    with server_process(runner, "http-hang.wasm", flags=(*flags, "--shutdown-timeout-ms=180")) as (addr, proc):
+    with server_process(runner, "http-hang.wasm", flags=(*flags, f"--shutdown-timeout-ms={timeout}")) as (addr, proc):
         with socket.create_connection(addr, timeout=5) as conn, conn.makefile("rb") as stream:
             # The bind banner can precede prelinking. Confirm this connection
             # is being served before starting the shutdown clock.
@@ -50,13 +59,33 @@ def check_deadlines(runner: Path):
             while (line := stream.readline()) != b"\r\n":
                 assert line and b":" in line, line
             assert stream.read(7) == b"fast-ok"
-            request(conn, b"GET", b"/hang", b"Connection: close\r\n")
-            time.sleep(0.04)
-            start = time.monotonic()
-            proc.terminate()
+            # A worker can send the body before the listener has joined
+            # it. Start the upstream 40 ms delay only on a reusable peer.
+            assert select.select([proc.stderr], [], [], 5)[0], "missing /fast access log"
+            fast = proc.stderr.readline()
+            # For the Goose regression case, pause only this listener so
+            # that it observes both events in one poll. The Rust host can
+            # dispatch either event first, so compare it at the original delay.
+            if simultaneous:
+                proc.send_signal(signal.SIGSTOP)
+            try:
+                if simultaneous:
+                    _, status = os.waitpid(proc.pid, os.WUNTRACED)
+                    assert os.WIFSTOPPED(status)
+                request(conn, b"GET", b"/hang", b"Connection: close\r\n")
+                if not simultaneous:
+                    time.sleep(0.04)
+                start = time.monotonic()
+                proc.terminate()
+            finally:
+                if simultaneous:
+                    proc.send_signal(signal.SIGCONT)
             data = stream.read()
-            log = shutdown_log(proc)
+            log = shutdown_log(proc, fast)
             elapsed = time.monotonic() - start
+            if timeout == 0:
+                assert not data and log == [prefix + b"/fast status=200 bytes_in=63 bytes_out=69"], (data, log)
+                return
             assert 0.17 <= elapsed < 2 and data == (
                 b"HTTP/1.1 500 Internal Server Error\r\ncontent-type: text/plain\r\ncontent-length: 38\r\n"
                 b"connection: close\r\n\r\ncomponent error: execution interrupted"), (elapsed, data, log)
@@ -138,3 +167,6 @@ if __name__ == "__main__":
     if args.oracle:
         check(args.oracle)
     check(args.runner)
+    for timeout in (0, 180):
+        check_inflight(args.runner, simultaneous=True, timeout=timeout)
+    print("Goose handled simultaneous keep-alive input and shutdown with zero and 180 ms grace")

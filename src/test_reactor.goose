@@ -1,4 +1,8 @@
 import std;
+import component.channels;
+import component.linker;
+import component.resource;
+import component.error;
 import os;
 import binary;
 import runtime.memory_views;
@@ -506,9 +510,53 @@ fn library_cases() {
     print("unit registration_table_handles_unique_and_shared_tokens");
 }
 
+// Equivalent of the component async table test using real eventfds.
+// Different reactors distinguish cancellation from coalesced wakeups.
+fn buffer_waker_fires_when_buffered_space_frees() {
+    var l = wcomp::ComponentLinker {};
+    var table = wcomp::ResourceTable {};
+    var inst = wcomp::ComponentInstance { bindings: l, resources: table, .. };
+    l.fields.push(wcomp::TypeField { ty: wcomp::U8, .. });
+    let stream = wcomp::intern_type(l, wcomp::RuntimeType { tag: 0x66, end: 1, .. });
+    let i, created = wcomp::new_bounded_stream(inst, stream, 2);
+    assert(created.kind == wcomp::ComponentErrorKind.None);
+    fn unexpected(ev: wcomp::ComponentHostCall, args: const wcomp::ComponentVal[:], out: wcomp::ComponentVal&) -> wcomp::ComponentError {
+        return wcomp::canon_error("unexpected stream callback");
+    }
+    let code, e = wcomp::push_bytes(inst, i, [7,8]) { ev, args, out => unexpected(ev, args, out) };
+    assert(e.kind == wcomp::ComponentErrorKind.None && code == 32);
+    var a, ea = wwasi::reactor_new();
+    var b, eb = wwasi::reactor_new();
+    assert(ea == 0 && eb == 0);
+    var wa = wwasi::reactor_waker(a);
+    var wb = wwasi::reactor_waker(b);
+    let cancel = wcomp::register_buffer_waker(inst, wa);
+    let token = wcomp::register_buffer_waker(inst, wb);
+    assert(cancel != 0 && cancel != token);
+    wcomp::unregister_buffer_waker(inst, cancel);
+    wwasi::waker_close(wa);
+    wwasi::waker_close(wb);
+    var bytes: u8[>..] = [];
+    for n in 2 {
+        let rc, read = wcomp::pull_bytes(inst, i, 1, bytes) { ev, args, out => unexpected(ev, args, out) };
+        assert(rc == 16 && read.kind == wcomp::ComponentErrorKind.None);
+        assert(inst.buffered_items == 1-n);
+        assert(wwasi::reactor_load(a.address,80) == 0);
+        assert(wwasi::reactor_load(b.address,80) == (1-n) as u64);
+        quiet(b);
+    }
+    assert(inst.buffer_wakers.len == 0 && wwasi::reactor_load(b.address,24) == 0);
+    wcomp::close_endpoint(inst,i,true);
+    wcomp::close_endpoint(inst,i,false);
+    wwasi::reactor_close(a);
+    wwasi::reactor_close(b);
+    print("component buffer_waker_fires_when_buffered_space_frees");
+}
+
 fn main() {
     if wrt::dispatch_memory_worker(worker) { return; }
     batch();
+    buffer_waker_fires_when_buffered_space_frees();
     library_cases();
     run_case("waker_before_poll_does_not_miss_wakeup",waker_before_poll_does_not_miss_wakeup);
     run_case("waker_interrupts_blocked_poll_across_threads",waker_interrupts_blocked_poll_across_threads);

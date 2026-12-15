@@ -167,8 +167,11 @@ fn http_admission(w: HttpWorker&, claiming: bool) -> bool {
     return false;
 }
 
-fn claim_request(w: HttpWorker&, limit: i64) -> bool {
-    if w.stop_at >= 0 || w.capped { return false; }
+fn claim_request(w: HttpWorker&, limit: i64, already_readable: bool = false) -> bool {
+    if w.capped { return false; }
+    // A ready request can spend the last part of the grace period in
+    // parsing, or the host may have requested an immediate shutdown.
+    if w.stop_at >= 0 && (!already_readable || w.channel >= 0 || clock_ns() >= w.stop_at) { return false; }
     if limit < 0 { return true; }
     if w.channel >= 0 {
         if !send_packet(w.channel,[CLAIM]) { w.failed = true; return false; }

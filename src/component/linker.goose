@@ -4,6 +4,7 @@ import std;
 import runtime.store;
 import aot.store_elf;
 import wasi.store_machine;
+import wasi.reactor;
 import wasi.store_cont;
 import wasi.store_collect;
 import types.types;
@@ -163,6 +164,11 @@ struct AsyncObject {
     length: i64 = 0,
 }
 
+struct BufferWaker {
+    token: u64,
+    waker: wwasi::ReactorWaker,
+}
+
 struct Channel {
     scope: i64 = 0,
     read: WaitTarget = WaitTarget {},
@@ -171,6 +177,8 @@ struct Channel {
     reserved: bool = false,
     rendezvous: bool = false,
     capacity: i64 = 65536, // stream items
+    drop_hook: u32 = 0,
+    staged_owner: u32 = 0, // original handle for cancellation of a staged own<T>
     staged: i64 = 0, // bytes immediately after the readable slice
     ty: i64 = 0,
     reader: u32 = 0,
@@ -353,6 +361,8 @@ root struct ComponentInstance {
     next_channel: u64 = 1,
     live_handles: i64 = 0,
     buffered_items: i64 = 0,
+    next_buffer_token: u64 = 1,
+    buffer_wakers: BufferWaker[>..] = [],
     transfers: Transfer[>..] = [],
     arguments: ComponentVal[>..] = [],
     children: ComponentVal[>..] = [],
@@ -442,8 +452,8 @@ fn linker_instance(l: ComponentLinker&, parent: i64, name: const u8[:]) -> i64 {
     return group;
 }
 
-// Keep record/variant labels in the identity. Function parameter labels
-// are deliberately omitted because the component linker ignores them.
+// Preserve all labels for diagnostics. Function imports ignore parameter
+// labels in compatible_signature, while records and variants require them.
 fn intern_type(l: ComponentLinker&, ty: RuntimeType) -> i64 {
     for i in l.types.len {
         let old = l.types[i];
@@ -469,18 +479,24 @@ fn intern_type(l: ComponentLinker&, ty: RuntimeType) -> i64 {
     return 127+l.types.len;
 }
 
-fn function_type(l: ComponentLinker&, params: const i64[:], result: i64, asynchronous: bool = false) -> i64 {
+fn function_type(l: ComponentLinker&, params: const i64[:], result: i64, asynchronous: bool = false,
+    labels: const u8[:][:] = []) -> i64 {
     let start = l.fields.len;
-    for p in params { l.fields.push(TypeField { ty: p, .. }); }
+    for i in params.len {
+        var label = wtype::Span {};
+        if i < labels.len { label = save_name(l, labels[i]); }
+        l.fields.push(TypeField { name: label, ty: params[i] });
+    }
     return intern_type(l, RuntimeType { tag: if asynchronous { 0x43 } else { 0x40 },
         first: start, end: l.fields.len, result: result, .. });
 }
 
 fn linker_func(l: ComponentLinker&, group: i64, name: const u8[:], params: const i64[:], result: i64,
-    callback: u32, asynchronous: bool = false) -> ComponentError {
+    callback: u32, asynchronous: bool = false, labels: const u8[:][:] = []) -> ComponentError {
     if group < 0 || group > l.groups { return link_error("unknown parent instance"); }
     if binding_index(l, group, name, 0, false) >= 0 { return link_error("duplicate component definition"); }
-    let sig = function_type(l, params, result, asynchronous);
+    if labels.len != 0 && labels.len != params.len { return link_error("wrong number of parameter names"); }
+    let sig = function_type(l, params, result, asynchronous, labels);
     bind_member(l, group, name, 1, l.funcs.len);
     l.funcs.push(ComponentFunc { signature: sig, address: callback, host: true, .. });
     return ComponentError {};
@@ -546,7 +562,7 @@ fn abi_layout(l: const ComponentLinker&, ty: i64) -> AbiLayout {
     if ty == 0 { return AbiLayout {}; }
     if ty == STRING { return AbiLayout { size: 8, alignment: 4, flat: 2, .. }; }
     let size: i64 = if ty >= U8 { 1 } else if ty >= U16 { 2 }
-        else if ty >= F64 && ty <= S64 { 8 } else { 4 };
+        else if ty == F64 || ty == U64 || ty == S64 { 8 } else { 4 };
     return AbiLayout { size: size, alignment: size, flat: 1, .. };
 }
 
@@ -627,8 +643,7 @@ fn runtime_fields(l: ComponentLinker&, v: const CompState&, c: const Component&,
     let start = l.fields.len;
     for i in first..end {
         let f = c.fields[i];
-        var name = wtype::Span {};
-        if tag != 0x40 && tag != 0x43 { name = save_name(l, comp_name(c, f.name)); }
+        let name = save_name(l, comp_name(c, f.name));
         l.fields.push(TypeField { name: name, ty: runtime_valtype(v, f.value) });
     }
     return intern_type(l, RuntimeType { tag: tag, first: start, end: l.fields.len, result: result, .. });

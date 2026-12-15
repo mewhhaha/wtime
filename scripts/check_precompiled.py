@@ -10,7 +10,7 @@ import subprocess
 import tempfile
 from unittest.mock import patch
 
-from test import ROOT, build_linux_test, build_test, check_native_async
+from test import ROOT, build_linux_test, build_test, check_native_async, stream_inputs
 
 INPUTS = ROOT / "tests/fixtures/precompiled"
 
@@ -62,7 +62,7 @@ def check_async_reference(tmp, host):
     for name in ("wtime_runtime", "wtime_component", "wtime_aot_host", "wtime_component_host"):
         cmd += ["--extern", f"{name}={libs[name]}"]
     subprocess.run(cmd, check=True, cwd=host)
-    subprocess.run([binary], check=True, timeout=60)
+    subprocess.run([binary, *stream_inputs(tmp)], check=True, timeout=60)
 
 
 def nested_component():

@@ -28,29 +28,11 @@ fn core_type(ty: i64) -> wtype::ValType {
     return wtype::vt_i32();
 }
 
-fn scalar_bits(ty: i64, bits: u64) -> u64 {
-    if ty == BOOL { return if bits == 0 { 0 } else { 1 }; }
-    if ty == U8 || ty == S8 { return bits & 255; }
-    if ty == U16 || ty == S16 { return bits & 65535; }
-    if ty == U64 || ty == S64 || ty == F64 { return bits; }
-    return bits & 4294967295;
-}
-
 fn lower_scalar(v: ComponentVal) -> wtype::Value {
     var bits = scalar_bits(v.ty, v.bits);
     if v.ty == S8 && bits >= 128 { bits |= 0xffffff00; }
     if v.ty == S16 && bits >= 32768 { bits |= 0xffff0000; }
     return wtype::Value { kind: core_type(v.ty).kind, lo: bits, .. };
-}
-
-fn valid_char(bits: u64) -> bool {
-    return bits <= 0x10ffff && (bits < 0xd800 || bits > 0xdfff);
-}
-
-fn lifted_bits(ty: i64, bits: u64) -> u64 {
-    if ty == F32 && (bits & 0x7fffffff) > 0x7f800000 { return 0x7fc00000; }
-    if ty == F64 && (bits & 0x7fffffffffffffff) > 0x7ff0000000000000 { return 0x7ff8000000000000; }
-    return scalar_bits(ty, bits);
 }
 
 fn lift_scalar(l: const ComponentLinker&, ty: i64, core: wtype::Value) -> ComponentVal, ComponentError {
@@ -1074,6 +1056,10 @@ recursive fn discard_result<H>(eng: wrt::Engine&, s: wrt::Store&, inst: Componen
     if channel_type(inst.bindings, value.ty) {
         let i = find_channel(inst, value.ty, value.bits as! u32, true);
         if i >= 0 {
+            if ty.tag == 0x66 && inst.channels[i].drop_hook != 0 {
+                let _ = drop_stream_reader(inst, i, H);
+                return;
+            }
             close_endpoint(inst, i, true);
             if ty.tag == 0x66 && inst.channels[i].host != 0 { let _ = pump_stream(inst, i, 0, H); }
         }

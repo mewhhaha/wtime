@@ -9,6 +9,7 @@ import component.resource;
 import component.canonical;
 import component.instance;
 import component.channels;
+import component.channel_host;
 import component.tasks;
 import component.error;
 import component.native;
@@ -55,8 +56,10 @@ fn exercise(eng: wrt::Engine&, path: const u8[:], mode: i64, native: bool = fals
         success(wcomp::linker_func(l, 0, "ping", none, 0, 15));
     } else if mode == 17 {
         success(wcomp::linker_func(l, 0, "host-get", none, wcomp::U32, 4, true));
-    } else if mode <= 1 || mode == 18 {
-        success(wcomp::linker_func(l, 0, "host-add", [wcomp::U32, wcomp::U32], wcomp::U32, 1, mode != 0));
+    } else if mode == 0 {
+        success(wcomp::linker_func(l, 0, "host-add", [wcomp::U32, wcomp::U32], wcomp::U32, 1, false, ["a", "b"]));
+    } else if mode == 1 || mode >= 18 {
+        success(wcomp::linker_func(l, 0, "host-add", [wcomp::U32, wcomp::U32], wcomp::U32, 1, true));
     } else if mode == 7 {
         success(wcomp::linker_func(l, 0, "async-inc", [wcomp::U32], wcomp::U32, 7));
     } else if mode == 3 {
@@ -112,11 +115,11 @@ fn exercise(eng: wrt::Engine&, path: const u8[:], mode: i64, native: bool = fals
         linked = wcomp::instantiate_component(eng, s, l, raw, inst) { event, params, out => host(event, params, out) };
     }
     if mode == 15 {
-        check(linked.kind == wcomp::ComponentErrorKind.Link, "sync ping for async import");
+        check(linked.kind == wcomp::ComponentErrorKind.Link && linked.message == "function import 'ping' type mismatch: host provides ComponentFuncType { params: [], result: None, is_async: false }, component expects ComponentFuncType { params: [], result: None, is_async: true }", linked.message);
         return;
     }
     if mode == 0 {
-        check(linked.kind == wcomp::ComponentErrorKind.Link && linked.message == "function import async type mismatch", "mismatched import accepted");
+        check(linked.kind == wcomp::ComponentErrorKind.Link && linked.message == "function import 'host-add' type mismatch: host provides ComponentFuncType { params: [(\"a\", U32), (\"b\", U32)], result: Some(U32), is_async: false }, component expects ComponentFuncType { params: [(\"a\", U32), (\"b\", U32)], result: Some(U32), is_async: true }", linked.message);
         return;
     }
     success(linked);
@@ -125,8 +128,11 @@ fn exercise(eng: wrt::Engine&, path: const u8[:], mode: i64, native: bool = fals
     fn invoke(name: const u8[:], inputs: const wcomp::ComponentVal[:]) -> wcomp::ComponentError {
         return wcomp::call_interface(eng, s, inst, "", name, inputs, result) { event, params, out => host(event, params, out) };
     }
+    fn poll_call(name: const u8[:], inputs: const wcomp::ComponentVal[:]) -> i64, wcomp::ComponentError {
+        return wcomp::poll_interface(eng, s, inst, "", name, inputs, result) { event, params, out => host(event, params, out) };
+    }
     fn poll(name: const u8[:], arg: wcomp::ComponentVal) -> i64 {
-        let deadline, err = wcomp::poll_interface(eng, s, inst, "", name, [arg], result) { event, params, out => host(event, params, out) };
+        let deadline, err = poll_call(name,[arg]);
         success(err);
         return deadline;
     }
@@ -221,9 +227,16 @@ fn exercise(eng: wrt::Engine&, path: const u8[:], mode: i64, native: bool = fals
         let err = invoke("run", unit);
         import_error(err, if native { "non-void component function returned no value" }
             else { "non-void async lowered component function returned no value" });
-    } else if mode == 18 {
+    } else if mode == 24 {
+        let err = invoke("run-async", [u32_value(20)]);
+        import_error(err, "invalid Unicode scalar value 0xffffffff for char");
+        check(inst.buffered_items == 0 && inst.channel_bytes.len == 0, "partial char write");
+    } else if mode >= 18 {
+        // Original u32 stream, unit, bool, char, f32 and f64. The guest
+        // adds both words in the receive buffer to the other results.
+        let sums: u64[6] = [69, 62, 63, 69, 62+0x7fc00000, 62+0x7ff80000];
         success(invoke("run-async", [u32_value(20)]));
-        check(result.ty == wcomp::U32 && result.bits == 69 && inst.backpressure > 0, "async builtin sum");
+        check(result.ty == wcomp::U32 && result.bits == sums[mode-18] && inst.backpressure > 0, "async builtin sum");
         drained();
     } else if mode >= 11 {
         let id, e = wcomp::get_func(inst, "run-cb");
@@ -255,9 +268,7 @@ fn exercise(eng: wrt::Engine&, path: const u8[:], mode: i64, native: bool = fals
                 var e = wcomp::ComponentError {};
                 if attempt == 0 { e = invoke(name,unit); }
                 else {
-                    let wake,failed = wcomp::poll_interface(eng,s,inst,"",name,unit,result) { event, params, out =>
-                        host(event,params,out)
-                    };
+                    let wake,failed = poll_call(name,unit);
                     check(wake < 0,"failed task parked");
                     e = failed;
                 }
@@ -338,11 +349,13 @@ fn channel_tests(eng: wrt::Engine&) {
     }
     l.fields.push(wcomp::TypeField { ty: 0, .. });
     let unit = wcomp::intern_type(l, wcomp::RuntimeType { tag: 0x65, first: 2, end: 3, .. });
+    let units = wcomp::intern_type(l, wcomp::RuntimeType { tag: 0x66, first: 2, end: 3, .. });
     fn guest_call(op: u8, handle: u32, ptr: u32, n: u32, empty: bool = false) -> wcomp::ComponentError {
         s.stack.push(wtype::val_u32(handle));
         if op == 15 || op == 16 || op == 22 || op == 23 { s.stack.push(wtype::val_u32(ptr)); }
         if op == 15 || op == 16 { s.stack.push(wtype::val_u32(n)); }
-        let a = wcomp::Adapter { inputs: s.stack.len, op: op, address: 0, target: if empty { unit } else if op < 21 { stream } else { future },
+        let ty = if op < 21 { (if empty { units } else { stream }) } else { (if empty { unit } else { future }) };
+        let a = wcomp::Adapter { inputs: s.stack.len, op: op, address: 0, target: ty,
             options: wcomp::CanonOptions { memory: if empty { -1 } else { 0 }, .. }, .. };
         return wcomp::async_builtin(eng, s, inst, a) { ev, args, out => unexpected(ev, args, out) };
     }
@@ -372,7 +385,11 @@ fn channel_tests(eng: wrt::Engine&) {
     push(a, [1,2,3,4,5], 48);
     push(b, "abcd", 64);
     push(a, [4], wcomp::CHANNEL_BLOCKED);
-    pull(b, 2, "ab");
+    var vals: wcomp::ComponentVal[>..] = [];
+    let nr, got = wcomp::pull_items(inst, b, 2, vals);
+    success(got);
+    check(nr == 32 && vals.len == 2 && vals[0].ty == wcomp::U8 && vals[0].bits == 97 &&
+        vals[1].ty == wcomp::U8 && vals[1].bits == 98, "typed read from byte write");
     push(b, "efghij", 64);
     push(b, "kl", wcomp::CHANNEL_BLOCKED);
     check(inst.buffered_items == 12, "staged writes charged");
@@ -492,6 +509,21 @@ fn channel_tests(eng: wrt::Engine&) {
     check(inst.buffered_items == 0, "unit future delivery");
     drop_pair(u);
 
+    // Pending and immediate reads count units without accessing memory.
+    let us, eus = wcomp::new_channel(inst, units);
+    success(eus);
+    let us_reader = inst.channels[us].reader;
+    success(wcomp::join_waitable(inst, 0, us_reader, set));
+    success(guest_call(15, us_reader, 0xffffffff, 2, true));
+    check(s.stack.pop().lo == wcomp::CHANNEL_BLOCKED, "unit stream blocked");
+    success(guest_call(16, inst.channels[us].writer, 0xffffffff, 3, true));
+    check(s.stack.pop().lo == 48 && inst.buffered_items == 3, "unit stream write");
+    event(2, us_reader, 32);
+    check(inst.buffered_items == 1, "unit read event count");
+    success(guest_call(15, us_reader, 0xffffffff, 2, true));
+    check(s.stack.pop().lo == 16 && inst.buffered_items == 0, "unit suffix");
+    drop_pair(us);
+
     // Events are ordered across child and stream handles. A child
     // remains live until explicitly dropped, even after cancellation.
     let task, made = wcomp::new_subtask(inst, 0);
@@ -545,6 +577,82 @@ fn channel_tests(eng: wrt::Engine&) {
     check(inst.live_handles == 0 && inst.buffered_items == 0 && inst.channel_bytes.len == 0 && inst.events.len == 0, "async leaks");
 }
 
+// async_abi.rs checks the cleanup hook with own<T> and byte streams.
+// Also exercise failed transfers, staged cancellation and late registration.
+fn drop_hook_tests() {
+    var l = wcomp::ComponentLinker {};
+    var table = wcomp::ResourceTable {};
+    var inst = wcomp::ComponentInstance { bindings: l, resources: table, .. };
+    let res = wcomp::fresh_resource_type_id();
+    wcomp::register_type(table, res, "token", false);
+    let own = wcomp::handle_type(l, res, true);
+    l.fields.push(wcomp::TypeField { ty: own, .. });
+    let objects = wcomp::intern_type(l, wcomp::RuntimeType { tag: 0x66, end: 1, .. });
+    l.fields.push(wcomp::TypeField { ty: wcomp::U8, .. });
+    let bytes = wcomp::intern_type(l, wcomp::RuntimeType { tag: 0x66, first: 1, end: 2, .. });
+    var calls: i64 = 0;
+    fn cleanup(ev: wcomp::ComponentHostCall, items: const wcomp::ComponentVal[:], result: wcomp::ComponentVal&) -> wcomp::ComponentError {
+        calls += 1;
+        check(inst.buffered_items == 0 && inst.channels[ev.channel].reader == 0, "hook ran before close");
+        if ev.id == 1 {
+            check(items.len == 2, "wrong resource count");
+            for i in items.len {
+                let h = items[i].bits as u32;
+                let rep, e = wcomp::rep(table, res, h);
+                success(e);
+                check(items[i].ty == own && rep == ((i+1)*10) as u32, "resource order");
+                let _, drop = wcomp::drop_handle(table, res, h);
+                success(drop);
+            }
+        } else if ev.id == 2 {
+            check(items.len == 2 && items[0].bits == 112 && items[1].bits == 113, "byte drop contents");
+        } else { check(ev.id == 3 && items.len == 0, "late drop hook"); }
+        return wcomp::ComponentError {};
+    }
+    let ch, create = wcomp::new_bounded_stream(inst, objects, 2);
+    success(create);
+    success(wcomp::stream_set_on_readable_drop(inst, ch, 1, cleanup));
+    let one, e1 = wcomp::new_own(table, res, 10);
+    success(e1);
+    let two, e2 = wcomp::new_own(table, res, 20);
+    success(e2);
+    let _, absent = wcomp::push_owned(inst, ch, [one, table.next_handle]);
+    check(absent.kind == wcomp::ComponentErrorKind.Resource && inst.buffered_items == 0, "missing owner accepted");
+    let _, bad = wcomp::push_owned(inst, ch, [one, one]);
+    check(bad.kind == wcomp::ComponentErrorKind.Resource && inst.buffered_items == 0, "duplicate owner accepted");
+    let status, sent = wcomp::push_owned(inst, ch, [one, two]);
+    success(sent);
+    check(status == 32 && inst.buffered_items == 2, "owner count");
+    let _, moved = wcomp::rep(table, res, one);
+    check(moved.kind == wcomp::ComponentErrorKind.Resource, "owner not moved");
+    var store = wrt::Store {};
+    let third, e3 = wcomp::new_own(table, res, 30);
+    success(e3);
+    let blocked, staged = wcomp::push_owned(inst, ch, [third]);
+    success(staged);
+    check(blocked == wcomp::CHANNEL_BLOCKED, "staged owner");
+    let cancelled, cancel = wcomp::cancel_channel(store, inst, ch, false);
+    success(cancel);
+    check(cancelled == wcomp::CHANNEL_CANCELLED && inst.buffered_items == 2, "cancel staged owner");
+    let _, restored = wcomp::drop_handle(table, res, third);
+    success(restored);
+    success(wcomp::close_stream(inst, ch, true, cleanup));
+    check(calls == 1 && table.handles.count == 0, "missing owner cleanup");
+    success(wcomp::stream_set_on_readable_drop(inst, ch, 3, cleanup));
+    check(calls == 2, "missing immediate callback");
+    success(wcomp::close_stream(inst, ch, false, cleanup));
+
+    let b, make = wcomp::new_bounded_stream(inst, bytes, 6);
+    success(make);
+    success(wcomp::stream_set_on_readable_drop(inst, b, 2, cleanup));
+    let code, written = wcomp::push_bytes(inst, b, "pq", cleanup);
+    success(written);
+    check(code == 32, "byte count");
+    success(wcomp::close_stream(inst, b, true, cleanup));
+    success(wcomp::close_stream(inst, b, false, cleanup));
+    check(calls == 3 && inst.live_handles == 0 && inst.channel_bytes.len == 0, "stream cleanup");
+}
+
 fn main() {
     var pool = wdec::Module {};
     var eng = wrt::Engine { pool: pool, .. };
@@ -552,8 +660,8 @@ fn main() {
     let argv = args();
     let native = argv[1] == "--allow-precompiled";
     let offset = if native { 1 } else { 0 };
-    check(argv.len == 19+offset,"expected eighteen fixtures");
-    if !native { channel_tests(eng); }
+    check(argv.len == 25+offset,"expected twenty-four fixtures");
+    if !native { channel_tests(eng); drop_hook_tests(); }
     exercise(eng,argv[1+offset],0,native);
-    for i in 1..19 { exercise(eng,argv[i+offset],i,native); }
+    for i in 1..25 { exercise(eng,argv[i+offset],i,native); }
 }

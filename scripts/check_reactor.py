@@ -57,7 +57,9 @@ def main():
         matched = sorted(re.findall(r"^unit (\w+)$", result.stdout, re.MULTILINE))
         if matched != sorted(LINUX_CASES):
             raise AssertionError(f"Goose reactor library cases {matched}")
-        print("Linux reactor passed 14 integration cases, four library cases and the 513-entry poll check" +
+        if result.stdout.splitlines().count("component buffer_waker_fires_when_buffered_space_frees") != 1:
+            raise AssertionError("Missing component buffer wakeup check")
+        print("Linux reactor passed 14 integration cases, four library cases, component wakeup and the 513-entry poll check" +
               (" alongside 21 Rust tests (three platform helpers remain Rust-only)" if expected else ""))
 
 

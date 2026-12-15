@@ -18,6 +18,7 @@ import wasi.store_cont;
 import wasi.store_collect;
 import wasi.native;
 import component.linker;
+import component.channels;
 import component.error;
 import component.scope;
 
@@ -26,6 +27,7 @@ import component.scope;
 // the ordinary component linker so lowerings still use the canonical ABI.
 
 fn release_native(inst: ComponentInstance&) {
+    release_buffer_wakers(inst);
     if inst.native_modules.len == 0 { return; }
     inst.native_funcs.clear();
     // The byte buffers belong to this single-use ComponentInstance.

@@ -500,7 +500,7 @@ fn http_h2_event<H>(peer: HttpPeer&, options: HttpServerConfig, w: HttpWorker&) 
 // request in pending can advance even when poll reports no new input.
 fn http_peer_step<Make,H>(arena: Preview2&, peer: HttpPeer&, peers: const HttpPeer[:], listener: i64, template: HttpTemplate&, store: wrt::Store&,
     plan: const wcomp::ComponentPre&, config: const Preview2&,
-    env: const wrt::Store&, options: HttpServerConfig, w: HttpWorker&) -> bool {
+    env: const wrt::Store&, options: HttpServerConfig, w: HttpWorker&, already_readable: bool) -> bool {
     if peer.worker > 0 && peer.h2 { return http_h2_event(peer,options,w,H); }
     if peer.worker > 0 { return http_join_handler(arena,peer,options,w,H); }
     if peer.output.len != 0 {
@@ -574,9 +574,9 @@ fn http_peer_step<Make,H>(arena: Preview2&, peer: HttpPeer&, peers: const HttpPe
         peer.resume_read_deadline = peer.deadline;
         http_put(arena,peer.output,"HTTP/1.1 100 Continue\r\n\r\n");
     } else {
-        if !claim_request(w,options.max_requests) { return false; }
+        if !claim_request(w,options.max_requests,already_readable) { return false; }
         peer.requests += 1;
-        peer.keep = peer.requests < options.max_requests_per_connection && !w.capped;
+        peer.keep = peer.requests < options.max_requests_per_connection && !w.capped && w.stop_at < 0;
         var status: u64 = if rc == -2 || rc == -1 { 0 } else if rc == -4 { 417 } else if rc == 17 { 413 } else { 400 };
         var cause: u8[>..] = [];
         if status == 0 {
@@ -681,9 +681,14 @@ fn http_worker_loop<Make,H>(listener: i64, template: HttpTemplate&, store: wrt::
                 let _ = send_packet(peers[i].channel,stop);
                 peers[i].drain_sent = true;
             }
-            var live = peers[i].worker > 0 || (peers[i].deadline > now && !(draining && reading));
+            // The same poll can report a keep-alive request and local
+            // shutdown. Finish that one ready read before draining. Never
+            // wait for another fragment or override a coordinator's stop.
+            let already_readable = watch && w.channel < 0 && w.stop_at > now && !w.capped &&
+                peers[i].idle && (poll[i*8+6] & 1) != 0;
+            var live = peers[i].worker > 0 || (peers[i].deadline > now && (!draining || !reading || already_readable));
             if live && ((reading && peers[i].pending.len > 0) || poll[i*8+6] != 0 || poll[i*8+7] != 0) {
-                live = http_peer_step(arena,peers[i],peers,listener,template,store,plan,config,env,options,w,Make,H);
+                live = http_peer_step(arena,peers[i],peers,listener,template,store,plan,config,env,options,w,already_readable,Make,H);
             }
             // Join any completions already queued before cancelling a worker.
             if w.stop_at >= 0 && (now >= w.stop_at || (peers[i].worker == 0 && peers[i].output.len == 0)) { live = false; }

@@ -8,6 +8,24 @@ import component.linker;
 import component.error;
 import component.transfers;
 
+fn scalar_bits(ty: i64, bits: u64) -> u64 {
+    if ty == BOOL { return if bits == 0 { 0 } else { 1 }; }
+    if ty == U8 || ty == S8 { return bits & 255; }
+    if ty == U16 || ty == S16 { return bits & 65535; }
+    if ty == U64 || ty == S64 || ty == F64 { return bits; }
+    return bits & 4294967295;
+}
+
+fn valid_char(bits: u64) -> bool {
+    return bits <= 0x10ffff && (bits < 0xd800 || bits > 0xdfff);
+}
+
+fn lifted_bits(ty: i64, bits: u64) -> u64 {
+    if ty == F32 && (bits & 0x7fffffff) > 0x7f800000 { return 0x7fc00000; }
+    if ty == F64 && (bits & 0x7fffffffffffffff) > 0x7ff0000000000000 { return 0x7ff8000000000000; }
+    return scalar_bits(ty, bits);
+}
+
 fn append_address(out: u8[>..]&, value: u64) {
     var width: i64 = 1;
     var n = value;

@@ -71,9 +71,49 @@ ASYNC_COMPONENTS = [
 ]
 
 
+def stream_inputs(tmp: Path) -> list[Path]:
+    """Vary the stream in the original interpreter builtins guest."""
+    original = ASYNC_COMPONENTS[-1].read_bytes()
+    paths = []
+    for name, tag in (("unit", 0), ("bool", 0x7f), ("char", 0x74),
+                      ("f32", 0x76), ("f64", 0x75), ("bad-char", 0x74)):
+        data = original
+
+        def replace(old: str, new: str) -> None:
+            nonlocal data
+            if data.count(bytes.fromhex(old)) != 1:
+                raise ValueError(f"expected a unique {old} in interp-builtins")
+            data = data.replace(bytes.fromhex(old), bytes.fromhex(new))
+
+        if tag:
+            replace("66 01 79", f"66 01 {tag:02x}")
+        else:
+            # Remove the element and both memory options, adjusting the
+            # enclosing type and canonical section sizes.
+            replace("07 18 04 65 01 79 66 01 79", "07 17 04 65 01 79 66 00")
+            replace("08 40 14 15 00", "08 3c 14 15 00")
+            replace("10 01 01 03 00 0f 01 01 03 00", "10 01 00 0f 01 00")
+        if name in ("bad-char", "f32", "f64"):
+            # Store -1 in the second word to give an invalid scalar or
+            # a NaN with a noncanonical payload in either float width.
+            replace("41 24 41 04 36 02 00", "41 24 41 7f 36 02 00")
+        if name == "f32":
+            # 36 is four-byte aligned only. Read the NaN and a zero.
+            replace("20 03 41 20 41 02 10 06", "20 03 41 24 41 02 10 06")
+        path = tmp / f"stream-{name}.wasm"
+        path.write_bytes(data)
+        paths.append(path)
+    return paths
+
+
+def check_raw_async(tmp: Path, harness: Path) -> None:
+    guests = [shutil.copyfile(src, tmp / src.name) for src in ASYNC_COMPONENTS]
+    run([str(harness), "--allow-files", str(tmp), "--", *map(str, guests + stream_inputs(tmp))])
+
+
 def check_native_async(tmp: Path, harness: Path, runner: Path) -> None:
     bundles = []
-    for guest in ASYNC_COMPONENTS:
+    for guest in ASYNC_COMPONENTS + stream_inputs(tmp):
         bundle = tmp / f"async-{guest.stem}.cwasm"
         run([str(runner), "compile", str(guest), "-o", str(bundle)])
         bundles.append(str(bundle))
@@ -1123,6 +1163,13 @@ def test_wtime_wasi_and_run(build_dir: Path, tmp: Path) -> None:
     wrun = str(build_dir / "wtime-run")
     conf = str(build_dir / "wtime-conformance")
 
+    # The direct bootstrap lacks signal and socket imports. Exercise its
+    # command dispatch separately from the Linux launcher.
+    fixtures = ROOT / "tests/fixtures/wasi"
+    direct = [str(build_dir / "wtime-run.elf"), "--allow-files", str(fixtures), "--"]
+    result = run([*direct, "serve", str(fixtures / "p3-live.wasm")], expect=1)
+    assert not result.stdout and result.stderr == "wtime-run: failed to install shutdown signal handler\n"
+
     wasi_wat = tmp / "wasi_interp.wat"
     wasi_wat.write_text(
         """(module
@@ -1525,7 +1572,7 @@ def main() -> int:
         test_component_execution(tmp, goosew, bootstrap)
         native = sys.platform == "linux" and os.uname().machine == "x86_64"
         async_calls = (build_linux_test if native else build_test)(tmp, "component_async", goosew, bootstrap)
-        run([str(async_calls), "--allow-files", str(ROOT / "tests/fixtures"), "--", *map(str, ASYNC_COMPONENTS)])
+        check_raw_async(tmp, async_calls)
         print("  [PASS] async lowering, callbacks, pending reads, host yields, nested handles and rollback")
         if native:
             check_native_async(tmp, async_calls, build_dir / "wtime-run")

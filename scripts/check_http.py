@@ -180,11 +180,11 @@ def serve(runner, guest, mode=None, expected_stdout=None):
                 assert actual == expected_stdout, actual
 
 
-def shutdown_log(proc):
+def shutdown_log(proc, prior=b""):
     stdout, stderr = proc.communicate(timeout=5)
     assert proc.returncode == 0 and not stdout, (proc.returncode, stdout, stderr)
     shutdown = b"wtime-run: shutdown signal received, draining active connections..."
-    lines = stderr.splitlines()
+    lines = (prior + stderr).splitlines()
     assert lines.count(shutdown) == 1, stderr
     lines.remove(shutdown)
     # Durations vary. Require the exact field format and compare all other bytes.

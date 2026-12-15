@@ -5,6 +5,7 @@ import types.error;
 import types.types;
 import runtime.store;
 import component.linker;
+import component.resource;
 import component.channels;
 import component.indirect;
 import component.error;
@@ -212,10 +213,8 @@ fn commit_read(s: wrt::Store&, inst: ComponentInstance&, ev: WaitEvent) -> Compo
     } else if ev.payload != CHANNEL_DROPPED {
         let width = stream_width(inst, index);
         let size = ((ev.payload>>4) as i64)*width;
-        let range = check_range(s, read.memory, read.ptr, size as u64, width);
-        if range.kind != ComponentErrorKind.None { return range; }
-        let err = wrt::mem_write_slice(s, read.memory as u32, read.ptr, inst.channel_bytes[ch.first..ch.first+size]);
-        if !wtype::err_is_ok(err) { return runtime_error(err); }
+        let err = deliver_stream(s, inst, index, read.memory, read.ptr, size);
+        if err.kind != ComponentErrorKind.None { return err; }
         consume_bytes(inst, index, size);
     }
     inst.channels[index].delivered = false;
@@ -273,13 +272,20 @@ fn cancel_channel(s: wrt::Store&, inst: ComponentInstance&, index: i64, read: bo
         if ch.writer == 0 && !ch.ready && ch.length == 0 { return CHANNEL_DROPPED, ComponentError {}; }
     } else {
         if ch.staged > 0 {
+            if ch.staged_owner != 0 {
+                let elem = channel_element(inst, ch.ty);
+                let id = queued_bits(inst, ch.first+ch.length, 4) as u32;
+                if !rollback_transfer_own(inst.resources, inst.bindings.types[elem-128].resource, ch.staged_owner, id) {
+                    return 0, canon_error("cannot restore cancelled stream owner");
+                }
+            }
             discard_staged(inst, index);
             return CHANNEL_CANCELLED, ComponentError {};
         }
         if ch.rendezvous {
             inst.channels[index].rendezvous = false;
             inst.channels[index].ready = false;
-            inst.buffered_items -= 1;
+            free_buffered(inst, 1);
             return CHANNEL_CANCELLED, ComponentError {};
         }
         if future && (ch.ready || ch.consumed) { return 0, ComponentError {}; }

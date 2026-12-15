@@ -417,10 +417,6 @@ def main() -> int:
     for name, src in selected:
         t0 = time.monotonic()
         wasm_path = out_dir / f"{name}.wasm"
-        # At -O2 goosew inlines enough helpers in the direct runner
-        # to exceed the previous x64 compiler's 1M aggregate signature
-        # limit. The Linux host linked below keeps the requested level.
-        bootstrap_opt = "-O1" if name == "wtime-run" and args.backend == "x64" and args.opt == "-O2" else args.opt
         build_entry(
             src,
             [
@@ -434,7 +430,7 @@ def main() -> int:
                 "3072" if name == "wtime-probe" else AOT_PAGES if name == "wtime-aot" else "262144",
                 "--cache-dir",
                 str(cache_dir),
-                bootstrap_opt,
+                args.opt,
                 "-o",
                 str(wasm_path),
             ]

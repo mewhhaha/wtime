@@ -227,7 +227,7 @@ fn p3_accept(ctx: Preview2&, s: const wrt::Store&, inst: wcomp::ComponentInstanc
     if ch.reader == 0 {
         var kept: i64 = 0;
         for child in ctx.accepted {
-            if child.listener == ch.host_key { close_file(child.fd); inst.buffered_items -= 1; }
+            if child.listener == ch.host_key { close_file(child.fd); wcomp::free_buffered(inst, 1); }
             else { ctx.accepted[kept] = child; kept += 1; }
         }
         ctx.accepted.resize(kept, QueuedSocket { listener: 0, fd: -1 });
@@ -252,7 +252,7 @@ fn p3_accept(ctx: Preview2&, s: const wrt::Store&, inst: wcomp::ComponentInstanc
             let fd = ctx.accepted[n].fd;
             for k in n+1..ctx.accepted.len { ctx.accepted[k-1] = ctx.accepted[k]; }
             let _ = ctx.accepted.pop();
-            inst.buffered_items -= 1;
+            wcomp::free_buffered(inst, 1);
             let child = Socket { fd: fd, family: family, phase: S_CONNECTED, .. };
             return new_socket(ctx, inst, child, wcomp::channel_element(inst, ch.ty), out);
         }
