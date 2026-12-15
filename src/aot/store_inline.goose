@@ -93,10 +93,9 @@ fn prepare_inline(a: X64Asm&, m: const wdec::Module&, spec: CrossModuleInline, p
         return false;
     }
     var dispatch: i64[>..] = [];
-    var pgo = Pgo {};
     let base = a.leaf_code.len;
     let first = a.leaf_fixups.len;
-    let ce = x64_compile_func(a,leaf,bi,[],traps,false,dispatch,pgo,[],stack,-1,[],profile.spectre,
+    let ce = x64_compile_func(a,leaf,bi,[],traps,false,dispatch,null,[],stack,-1,[],profile.spectre,
                               done,[],[],0,-1,[],true);
     if !wtype::err_is_ok(ce) { wtype::format_error(error,ce); return false; }
     // Local control-flow displacements are invariant across copies.

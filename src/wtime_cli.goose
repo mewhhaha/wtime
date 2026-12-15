@@ -13,6 +13,7 @@ import validate.validator;
 import validate.streaming;
 import runtime.store;
 import runtime.canonical;
+import runtime.direct_run;
 import runtime.exec;
 import runtime.backtrace;
 
@@ -56,12 +57,8 @@ fn parse_cli_value(s: const u8[:]) -> wtype::Value, bool {
     for i in s.len {
         if s[i] == ':' { colon = i; break; }
     }
-    var kind: const u8[:] = "i32";
-    var data: const u8[:] = s;
-    if colon >= 0 {
-        kind = s[..colon];
-        data = s[colon + 1..];
-    }
+    let kind: const u8[:] = if colon >= 0 { s[..colon] } else { "i32" };
+    let data: const u8[:] = if colon >= 0 { s[colon + 1..] } else { s };
     if kind == "i32" {
         let v, ok = parse_int(data);
         if !ok || v < -2147483648 || v > 2147483647 { return wtype::Value {}, false; }
@@ -100,213 +97,142 @@ fn print_result(out: u8[>..]&, s: const wrt::Store&, v: wtype::Value, debug: boo
     wtype::format_value(out, val, debug);
 }
 
-fn main() {
-    if wtype::dispatch_ordered_worker(wval::validation_worker) { return; }
-    let argv = args();
-    if argv.len <= 1 {
-        cli_output(HELP_TEXT);
+fn write_fast_result(v: wtype::Value) {
+    var buf: u8[32] = [0; 32];
+    var n: i64 = 0;
+    buf[0] = 'I';
+    var neg = false;
+    var mag: u64 = 0;
+    if v.kind == wtype::ValKind.I32 {
+        buf[1] = '3'; buf[2] = '2'; buf[3] = '('; n = 4;
+        let x = wtype::val_as_i32(v);
+        if x < 0 { neg = true; mag = ((0 as u32) - (x as! u32)) as u64; }
+        else { mag = x as u64; }
+    } else {
+        buf[1] = '6'; buf[2] = '4'; buf[3] = '('; n = 4;
+        let x = wtype::val_as_i64(v);
+        if x < 0 { neg = true; mag = (0 as u64) - (x as! u64); }
+        else { mag = x as u64; }
+    }
+    if neg { buf[n] = '-'; n += 1; }
+    var digits: u8[24] = [0; 24];
+    var nd: i64 = 0;
+    if mag == 0 {
+        digits[0] = '0'; nd = 1;
+    } else {
+        while mag > 0 {
+            digits[nd] = (('0' as u64) + (mag % 10)) as! u8;
+            mag /= 10;
+            nd += 1;
+        }
+    }
+    while nd > 0 {
+        nd -= 1;
+        buf[n] = digits[nd];
+        n += 1;
+    }
+    buf[n] = ')'; n += 1;
+    buf[n] = '\n'; n += 1;
+    cli_output(buf[..n]);
+}
+
+fn parse_cli_arg_or_fail(arg: const u8[:]) -> wtype::Value {
+    let v, ok = parse_cli_value(arg);
+    if !ok {
+        var msg: u8[>..] = [];
+        let colon = find(arg, ":");
+        let ty = if colon < 0 { "i32" } else { arg[..colon] };
+        if ty == "i32" || ty == "i64" || ty == "f32" || ty == "f64" {
+            format(msg, "invalid ", ty, " argument");
+        } else {
+            format(msg, "unknown value type ", ty);
+        }
+        fail_cli(1, msg);
+    }
+    return v;
+}
+
+fn run_metadata(cfg: wtype::Config, cmd: const u8[:], raw: const u8[:]) {
+    var m = wdec::Module {};
+    if cmd == "hints" {
+        let ed = wdec::decode_module(raw, cfg.features, cfg.limits, m);
+        if !wtype::err_is_ok(ed) { fail_wtime(ed); }
+        let ev = wval::validate_decoded_input(m, cfg.features, cfg.limits);
+        if !wtype::err_is_ok(ev) { fail_wtime(ev); }
+    } else {
+        let ev = wval::validate_module_streaming(raw, cfg.features, cfg.limits, m);
+        if !wtype::err_is_ok(ev) { fail_wtime(ev); }
+    }
+
+    // Engine::compile also enforces canonical type budgets for
+    // metadata-only requests, without retaining function bodies here.
+    if !wrt::module_types_fit_simple(m, cfg.limits) {
+        var metadata = wrt::Engine { config: cfg, pool: m, .. };
+        let ec = wrt::intern_module_types(metadata, m);
+        if !wtype::err_is_ok(ec) { fail_wtime(ec); }
+    }
+
+    if cmd == "check" {
+        cli_output("valid\n");
         exit(0);
     }
-
-    var cfg = wtype::config_default();
-    var has_explicit_fuel = false;
-    var explicit_fuel: u64 = 0;
-    var pos_indices: i64[>..] = [];
-    var idx: i64 = 1;
-    var after_sep = false;
-
-    while idx < argv.len {
-        let a = argv[idx];
-        if !after_sep && a == "--" {
-            after_sep = true;
-            idx += 1;
-            continue;
+    if cmd == "hints" {
+        var bh = wdec::BranchHints {};
+        wdec::inspect_branch_hints(m, bh);
+        var out: u8[>..] = [];
+        for h in bh.hints {
+            let lk: const u8[:] = if h.likely { "Likely" } else { "Unlikely" };
+            format(out, "function=", h.function, " offset=", h.instruction_offset, " ", lk, "\n");
         }
-        if !after_sep && (a == "-h" || a == "--help") {
-            cli_output(HELP_TEXT);
-            exit(0);
+        cli_output(out);
+        for di in bh.diag_starts.len {
+            var derr: u8[>..] = [];
+            format(derr, "ignored optional metadata: ", bh.diag_bytes[bh.diag_starts[di]..bh.diag_ends[di]], "\n");
+            write_stderr(derr);
         }
-        if !after_sep && (a == "-V" || a == "--version") {
-            var vout: u8[>..] = [];
-            format(vout, "wtime-cli ", WTIME_VERSION, "\n");
-            cli_output(vout);
-            exit(0);
-        }
-        if !after_sep && pos_indices.len == 0 && a.len > 0 && a[0] == '-' {
-            if a == "--profile" {
-                if idx + 1 >= argv.len { fail_cli(1, "missing value for --profile"); }
-                let prof = argv[idx + 1];
-                if prof == "mvp" { cfg.features = wtype::features_mvp(); }
-                else if prof == "stable-core" { cfg.features = wtype::features_stable_core(); }
-                else if prof == "all-phase3-core" { cfg.features = wtype::features_all_phase3_core(); }
-                else if prof == "untrusted-worker" { cfg = wtype::config_untrusted_worker(); }
-                else {
-                    var msg: u8[>..] = [];
-                    format(msg, "unknown profile ", prof);
-                    fail_cli(1, msg);
-                }
-                idx += 2;
-                continue;
-            }
-            if a == "--fuel" {
-                if idx + 1 >= argv.len { fail_cli(1, "missing value for --fuel"); }
-                let fv, ok = parse_uint(argv[idx + 1]);
-                if !ok { fail_cli(1, "invalid fuel budget"); }
-                has_explicit_fuel = true;
-                explicit_fuel = fv;
-                idx += 2;
-                continue;
-            }
-            var msg: u8[>..] = [];
-            format(msg, "unknown option ", a);
-            fail_cli(1, msg);
-        }
-        pos_indices.push(idx);
-        idx += 1;
+        exit(0);
     }
-
-    if has_explicit_fuel {
-        cfg.limits.has_fuel = true;
-        cfg.limits.fuel = explicit_fuel;
-    }
-
-    if pos_indices.len < 2 {
-        fail_cli(1, "expected command and module path; see --help");
-    }
-
-    let cmd = argv[pos_indices[0]];
-    if cmd != "check" && cmd != "exports" && cmd != "hints" && cmd != "run" {
-        var msg: u8[>..] = [];
-        format(msg, "unknown command ", cmd);
-        fail_cli(1, msg);
-    }
-    let path = argv[pos_indices[1]];
-
-    if cmd != "run" && pos_indices.len > 2 {
-        var msg: u8[>..] = [];
-        format(msg, "unexpected argument to ", cmd);
-        fail_cli(1, msg);
-    }
-
-    var export_name: const u8[:] = "";
-    var run_args: wtype::Value[>..] = [];
-    if cmd == "run" {
-        if pos_indices.len < 3 { fail_cli(1, "run requires an export name"); }
-        export_name = argv[pos_indices[2]];
-        for pi in 3..pos_indices.len {
-            let v, ok = parse_cli_value(argv[pos_indices[pi]]);
-            if !ok {
-                var msg: u8[>..] = [];
-                let arg = argv[pos_indices[pi]];
-                let colon = find(arg, ":");
-                let ty = if colon < 0 { "i32" } else { arg[..colon] };
-                if ty == "i32" || ty == "i64" || ty == "f32" || ty == "f64" {
-                    format(msg, "invalid ", ty, " argument");
-                } else {
-                    format(msg, "unknown value type ", ty);
-                }
-                fail_cli(1, msg);
-            }
-            run_args.push(v);
-        }
-    }
-
-    var raw: u8[>..] = [];
-    let read = wwasi::cli_input(path,cfg.limits.max_module_bytes,raw);
-    if read < 0 && read != -27 {
-        var msg: u8[>..] = [];
-        format(msg,path,": ");
-        wwasi::cli_os_error(msg,read);
-        fail_cli(1, msg);
-    }
-    if read == -27 || raw.len > cfg.limits.max_module_bytes {
-        var msg: u8[>..] = [];
-        format(msg, "ResourceLimit: module exceeds max_module_bytes (", cfg.limits.max_module_bytes, ")");
-        fail_cli(5, msg);
-    }
-
-    // Metadata-only commands: fast streaming validate for check/exports, full decode for hints
-    if cmd == "check" || cmd == "exports" || cmd == "hints" {
-        var m = wdec::Module {};
-        if cmd == "hints" {
-            let ed = wdec::decode_module(raw, cfg.features, cfg.limits, m);
-            if !wtype::err_is_ok(ed) { fail_wtime(ed); }
-            let ev = wval::validate_decoded_input(m, cfg.features, cfg.limits);
-            if !wtype::err_is_ok(ev) { fail_wtime(ev); }
-        } else {
-            let ev = wval::validate_module_streaming(raw, cfg.features, cfg.limits, m);
-            if !wtype::err_is_ok(ev) { fail_wtime(ev); }
-        }
-
-        // Engine::compile also enforces canonical type budgets for
-        // metadata-only requests, without retaining function bodies here.
-        if !wrt::module_types_fit_simple(m, cfg.limits) {
-            var metadata = wrt::Engine { config: cfg, pool: m, .. };
-            let ec = wrt::intern_module_types(metadata, m);
-            if !wtype::err_is_ok(ec) { fail_wtime(ec); }
-        }
-
-        if cmd == "check" {
-            cli_output("valid\n");
-            exit(0);
-        }
-        if cmd == "hints" {
-            var bh = wdec::BranchHints {};
-            wdec::inspect_branch_hints(m, bh);
-            var out: u8[>..] = [];
-            for h in bh.hints {
-                let lk: const u8[:] = if h.likely { "Likely" } else { "Unlikely" };
-                format(out, "function=", h.function, " offset=", h.instruction_offset, " ", lk, "\n");
-            }
-            cli_output(out);
-            for di in bh.diag_starts.len {
-                var derr: u8[>..] = [];
-                format(derr, "ignored optional metadata: ", bh.diag_bytes[bh.diag_starts[di]..bh.diag_ends[di]], "\n");
-                write_stderr(derr);
-            }
-            exit(0);
-        }
-        // exports (sorted lexicographically)
-        var order: i64[>..] = [];
-        for i in m.exports.len { order.push(i); }
-        // Insertion sort by name bytes
-        for i in 1..order.len {
-            let key = order[i];
-            let kname = raw[m.exports[key].name.start..m.exports[key].name.end];
-            var j = i - 1;
-            while j >= 0 {
-                let jname = raw[m.exports[order[j]].name.start..m.exports[order[j]].name.end];
-                // Bytewise comparison
-                var less = false;
-                let min_l = if kname.len < jname.len { kname.len } else { jname.len };
-                var decided = false;
-                for c in 0..min_l {
-                    if kname[c] != jname[c] {
-                        less = kname[c] < jname[c];
-                        decided = true;
-                        break;
-                    }
-                }
-                if !decided { less = kname.len < jname.len; }
-                if less {
-                    order[j + 1] = order[j];
-                    j -= 1;
-                } else {
+    // exports (sorted lexicographically)
+    var order: i64[>..] = [];
+    for i in m.exports.len { order.push(i); }
+    // Insertion sort by name bytes
+    for i in 1..order.len {
+        let key = order[i];
+        let kname = raw[m.exports[key].name.start..m.exports[key].name.end];
+        var j = i - 1;
+        while j >= 0 {
+            let jname = raw[m.exports[order[j]].name.start..m.exports[order[j]].name.end];
+            // Bytewise comparison
+            var less = false;
+            let min_l = if kname.len < jname.len { kname.len } else { jname.len };
+            var decided = false;
+            for c in 0..min_l {
+                if kname[c] != jname[c] {
+                    less = kname[c] < jname[c];
+                    decided = true;
                     break;
                 }
             }
-            order[j + 1] = key;
+            if !decided { less = kname.len < jname.len; }
+            if less {
+                order[j + 1] = order[j];
+                j -= 1;
+            } else {
+                break;
+            }
         }
-        var out: u8[>..] = [];
-        for idx_e in order {
-            let ex = m.exports[idx_e];
-            format(out, raw[ex.name.start..ex.name.end], "\t", wtype::external_kind_name(ex.kind), "(", ex.index, ")\n");
-        }
-        cli_output(out);
-        exit(0);
+        order[j + 1] = key;
     }
+    var out: u8[>..] = [];
+    for idx_e in order {
+        let ex = m.exports[idx_e];
+        format(out, raw[ex.name.start..ex.name.end], "\t", wtype::external_kind_name(ex.kind), "(", ex.index, ")\n");
+    }
+    cli_output(out);
+    exit(0);
+}
 
-    // run command
+fn run_full(cfg: wtype::Config, raw: const u8[:], export_name: const u8[:], run_args: const wtype::Value[:]) {
     var module_pool = wdec::Module {};
     var eng = wrt::Engine { pool: module_pool, .. };
     let ei = wrt::engine_init(eng, cfg);
@@ -364,4 +290,209 @@ fn main() {
             fail_invocation(eng, store, outcome.err);
         },
     }
+}
+
+fn dispatch_cli(cfg: wtype::Config, argv: u8[:][:], pos_indices: const i64[:]) {
+    if pos_indices.len < 2 {
+        fail_cli(1, "expected command and module path; see --help");
+    }
+
+    let cmd = argv[pos_indices[0]];
+    if cmd != "check" && cmd != "exports" && cmd != "hints" && cmd != "run" {
+        var msg: u8[>..] = [];
+        format(msg, "unknown command ", cmd);
+        fail_cli(1, msg);
+    }
+    let path = argv[pos_indices[1]];
+
+    if cmd != "run" && pos_indices.len > 2 {
+        var msg: u8[>..] = [];
+        format(msg, "unexpected argument to ", cmd);
+        fail_cli(1, msg);
+    }
+
+    if cmd == "run" && pos_indices.len < 3 { fail_cli(1, "run requires an export name"); }
+    let export_name: const u8[:] = if cmd == "run" { argv[pos_indices[2]] } else { "" };
+    var arg_buf: wtype::Value[8] = [wtype::Value {}; 8];
+    var n_args: i64 = 0;
+    if cmd == "run" {
+        n_args = pos_indices.len - 3;
+        if n_args <= 8 {
+            for k in 0..n_args {
+                arg_buf[k] = parse_cli_arg_or_fail(argv[pos_indices[3 + k]]);
+            }
+        }
+    }
+
+    var raw: u8[>..] = [];
+    let read = wwasi::cli_input(path,cfg.limits.max_module_bytes,raw);
+    if read < 0 && read != -27 {
+        var msg: u8[>..] = [];
+        format(msg,path,": ");
+        wwasi::cli_os_error(msg,read);
+        fail_cli(1, msg);
+    }
+    if read == -27 || raw.len > cfg.limits.max_module_bytes {
+        var msg: u8[>..] = [];
+        format(msg, "ResourceLimit: module exceeds max_module_bytes (", cfg.limits.max_module_bytes, ")");
+        fail_cli(5, msg);
+    }
+
+    if cmd == "check" || cmd == "exports" || cmd == "hints" {
+        run_metadata(cfg, cmd, raw);
+        return;
+    }
+
+    if n_args <= 8 {
+        var has_res = false;
+        var res_val = wtype::Value {};
+        if wrt::dr_try_run(raw, cfg.features, cfg.limits, export_name, arg_buf[..n_args], has_res, res_val) {
+            if has_res { write_fast_result(res_val); }
+            exit(0);
+        }
+        run_full(cfg, raw, export_name, arg_buf[..n_args]);
+        return;
+    }
+
+    var run_args: wtype::Value[>..] = [];
+    for pi in 3..pos_indices.len {
+        run_args.push(parse_cli_arg_or_fail(argv[pos_indices[pi]]));
+    }
+    run_full(cfg, raw, export_name, run_args);
+}
+
+fn parse_and_dispatch_dynamic(argv: u8[:][:]) {
+    var cfg = wtype::config_default();
+    var has_explicit_fuel = false;
+    var explicit_fuel: u64 = 0;
+    var pos_indices: i64[>..] = [];
+    var idx: i64 = 1;
+    var after_sep = false;
+
+    while idx < argv.len {
+        let a = argv[idx];
+        if !after_sep && a == "--" { after_sep = true; idx += 1; continue; }
+        if !after_sep && (a == "-h" || a == "--help") { cli_output(HELP_TEXT); exit(0); }
+        if !after_sep && (a == "-V" || a == "--version") {
+            var vout: u8[>..] = [];
+            format(vout, "wtime-cli ", WTIME_VERSION, "\n");
+            cli_output(vout);
+            exit(0);
+        }
+        if !after_sep && pos_indices.len == 0 && a.len > 0 && a[0] == '-' {
+            if a == "--profile" {
+                if idx + 1 >= argv.len { fail_cli(1, "missing value for --profile"); }
+                let prof = argv[idx + 1];
+                if prof == "mvp" { cfg.features = wtype::features_mvp(); }
+                else if prof == "stable-core" { cfg.features = wtype::features_stable_core(); }
+                else if prof == "all-phase3-core" { cfg.features = wtype::features_all_phase3_core(); }
+                else if prof == "untrusted-worker" { cfg = wtype::config_untrusted_worker(); }
+                else {
+                    var msg: u8[>..] = [];
+                    format(msg, "unknown profile ", prof);
+                    fail_cli(1, msg);
+                }
+                idx += 2;
+                continue;
+            }
+            if a == "--fuel" {
+                if idx + 1 >= argv.len { fail_cli(1, "missing value for --fuel"); }
+                let fv, ok = parse_uint(argv[idx + 1]);
+                if !ok { fail_cli(1, "invalid fuel budget"); }
+                has_explicit_fuel = true;
+                explicit_fuel = fv;
+                idx += 2;
+                continue;
+            }
+            var msg: u8[>..] = [];
+            format(msg, "unknown option ", a);
+            fail_cli(1, msg);
+        }
+        pos_indices.push(idx);
+        idx += 1;
+    }
+
+    if has_explicit_fuel {
+        cfg.limits.has_fuel = true;
+        cfg.limits.fuel = explicit_fuel;
+    }
+    dispatch_cli(cfg, argv, pos_indices);
+}
+
+fn main() {
+    if wtype::dispatch_ordered_worker(wval::validation_worker) { return; }
+    let argv = args();
+    if argv.len <= 1 {
+        cli_output(HELP_TEXT);
+        exit(0);
+    }
+    if argv.len > 16 {
+        parse_and_dispatch_dynamic(argv);
+        return;
+    }
+
+    var cfg = wtype::config_default();
+    var has_explicit_fuel = false;
+    var explicit_fuel: u64 = 0;
+    var pos_buf: i64[16] = [0; 16];
+    var pos_len: i64 = 0;
+    var idx: i64 = 1;
+    var after_sep = false;
+
+    while idx < argv.len {
+        let a = argv[idx];
+        if !after_sep && a == "--" {
+            after_sep = true;
+            idx += 1;
+            continue;
+        }
+        if !after_sep && (a == "-h" || a == "--help") {
+            cli_output(HELP_TEXT);
+            exit(0);
+        }
+        if !after_sep && (a == "-V" || a == "--version") {
+            var vout: u8[>..] = [];
+            format(vout, "wtime-cli ", WTIME_VERSION, "\n");
+            cli_output(vout);
+            exit(0);
+        }
+        if !after_sep && pos_len == 0 && a.len > 0 && a[0] == '-' {
+            if a == "--profile" {
+                if idx + 1 >= argv.len { fail_cli(1, "missing value for --profile"); }
+                let prof = argv[idx + 1];
+                if prof == "mvp" { cfg.features = wtype::features_mvp(); }
+                else if prof == "stable-core" { cfg.features = wtype::features_stable_core(); }
+                else if prof == "all-phase3-core" { cfg.features = wtype::features_all_phase3_core(); }
+                else if prof == "untrusted-worker" { cfg = wtype::config_untrusted_worker(); }
+                else {
+                    var msg: u8[>..] = [];
+                    format(msg, "unknown profile ", prof);
+                    fail_cli(1, msg);
+                }
+                idx += 2;
+                continue;
+            }
+            if a == "--fuel" {
+                if idx + 1 >= argv.len { fail_cli(1, "missing value for --fuel"); }
+                let fv, ok = parse_uint(argv[idx + 1]);
+                if !ok { fail_cli(1, "invalid fuel budget"); }
+                has_explicit_fuel = true;
+                explicit_fuel = fv;
+                idx += 2;
+                continue;
+            }
+            var msg: u8[>..] = [];
+            format(msg, "unknown option ", a);
+            fail_cli(1, msg);
+        }
+        pos_buf[pos_len] = idx;
+        pos_len += 1;
+        idx += 1;
+    }
+
+    if has_explicit_fuel {
+        cfg.limits.has_fuel = true;
+        cfg.limits.fuel = explicit_fuel;
+    }
+    dispatch_cli(cfg, argv, pos_buf[..pos_len]);
 }

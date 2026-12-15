@@ -1438,7 +1438,9 @@ fn mem_alloc(s: Store&, mt: wtype::MemoryType) -> u32, wtype::Error {
     }
     let addr = s.mems.len as u32;
     var flat0 = false;
-    if addr == 0 && byte_len <= 1048576 && (byte_len & 3) == 0 {
+    // Eager dense allocation is reserved for small memory32 modules; memory64
+    // starts sparse (4 KiB demand chunks) to avoid zeroing unused 64 KiB pages.
+    if addr == 0 && mt.index_type == wtype::IndexType.I32 && byte_len <= 1048576 && (byte_len & 3) == 0 {
         flat0 = true;
         s.fast_mem0.resize((byte_len >> 2) as i64, 0);
     }

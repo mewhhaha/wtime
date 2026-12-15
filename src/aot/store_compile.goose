@@ -397,7 +397,7 @@ fn store_emit(session: StoreSession&, eng: wrt::Engine&, profile: StoreProfile, 
                 a.short_guards.clear();
                 a.outlining = true;
             }
-            let err = x64_compile_func(a,m,i,labels,traps,false,dispatch,pgo,plan.vectors,stack,fuel_trap,costs,profile.spectre,done,plan.slots,segments,plan.canon_count,alloc_fail,plan.fields);
+            let err = x64_compile_func(a,m,i,labels,traps,false,dispatch,&pgo,plan.vectors,stack,fuel_trap,costs,profile.spectre,done,plan.slots,segments,plan.canon_count,alloc_fail,plan.fields);
             if !wtype::err_is_ok(err) { return false; }
             if outline {
                 if a.outlining && !outline_body(a,outline.functions[pool.index[i]],pool,body,local_labels,

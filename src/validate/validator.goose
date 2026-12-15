@@ -2575,25 +2575,35 @@ fn validate_active(m: const wdec::Module&, features: const wtype::FeatureSet&, l
         if total > limits.max_total_locals { return wtype::err_new(wtype::ErrorKind.ResourceLimit, "too many module locals"); }
     }
 
-    var results: u64[>..] = [];
-    let parallel = fresh && map_validated_bodies(m,features,limits,st,results);
-    for bi in m.bodies.len {
-        if bi < cache.len && cache[bi].hit { continue; }
-        if parallel && results[bi] != 0 {
-            let item = results[bi];
-            let work = (item >> 40) as i64;
-            if work <= st.type_work_left {
-                st.type_work_left -= work;
-                if st.collect_bounds {
-                    st.bounds.push(FunctionBounds { (item & 0xfffff) as i64,((item>>20) & 0xfffff) as i64 });
+    if fresh {
+        var results: u64[>..] = [];
+        let parallel = map_validated_bodies(m,features,limits,st,results);
+        for bi in m.bodies.len {
+            if bi < cache.len && cache[bi].hit { continue; }
+            if parallel && results[bi] != 0 {
+                let item = results[bi];
+                let work = (item >> 40) as i64;
+                if work <= st.type_work_left {
+                    st.type_work_left -= work;
+                    if st.collect_bounds {
+                        st.bounds.push(FunctionBounds { (item & 0xfffff) as i64,((item>>20) & 0xfffff) as i64 });
+                    }
+                    continue;
                 }
-                continue;
             }
+            let eb = validate_function_body(m, features, limits, bi, st);
+            if !wtype::err_is_ok(eb) { return eb; }
+            if st.record_codegen && st.needs_stack_restore { st.restore_bodies.push(bi); }
+            if st.collect_bounds { st.bounds.push(st.current); }
         }
-        let eb = validate_function_body(m, features, limits, bi, st);
-        if !wtype::err_is_ok(eb) { return eb; }
-        if st.record_codegen && st.needs_stack_restore { st.restore_bodies.push(bi); }
-        if st.collect_bounds { st.bounds.push(st.current); }
+    } else {
+        for bi in m.bodies.len {
+            if bi < cache.len && cache[bi].hit { continue; }
+            let eb = validate_function_body(m, features, limits, bi, st);
+            if !wtype::err_is_ok(eb) { return eb; }
+            if st.record_codegen && st.needs_stack_restore { st.restore_bodies.push(bi); }
+            if st.collect_bounds { st.bounds.push(st.current); }
+        }
     }
 
     return wtype::err_ok();

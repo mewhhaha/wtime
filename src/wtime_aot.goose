@@ -52,13 +52,25 @@ fn fail_validation(backend: const u8[:], build: bool, err: const wtype::Error&) 
 // supplies stat information before that read and resolves input symlinks.
 fn read_module(input: const u8[:], native: bool, build: bool, launcher: bool, raw: u8[>..]&) {
     let limit: u64=if native { 67108864 } else { 268435456 };
+    if !launcher {
+        if !file_exists(input) || !read_file(input, raw) {
+            var msg: u8[>..] = [];
+            if build { msg.append("wtime-aot build: "); }
+            else if native { msg.append("wtime-aot: "); }
+            format(msg, "failed to read ", input, "\n");
+            write_stderr(msg);
+            exit(1);
+        }
+        if (raw.len as u64) > limit { fail_aot(if native { 4 } else { 1 }, "input size exceeds maximum module limit"); }
+        return;
+    }
     var path: u8[>..]=[];
-    if !launcher || !env("WTIME_INPUT_REAL",path) { path.append(input); }
+    if !env("WTIME_INPUT_REAL",path) { path.append(input); }
     var meta: u8[>..]=[];
     var msg: u8[>..]=[];
     if build { msg.append("wtime-aot build: "); }
     else if native { msg.append("wtime-aot: "); }
-    if launcher && env("WTIME_INPUT_SIZE",meta) {
+    if env("WTIME_INPUT_SIZE",meta) {
         if meta=="missing" {
             format(msg,input,": No such file or directory (os error 2)\n");
             write_stderr(msg);
@@ -90,145 +102,28 @@ fn read_module(input: const u8[:], native: bool, build: bool, launcher: bool, ra
     if (raw.len as u64)>limit { fail_aot(if native { 4 } else { 1 },"input size exceeds maximum module limit"); }
 }
 
-fn main() {
-    let start = clock_ns();
-    var argv = args();
-    if argv.len==3 && argv[1]=="--host-digest" {
-        var image: u8[>..]=[];
-        if !read_file(argv[2],image) { fail_aot(1,"failed to read linked library"); }
-        var digest: u8[>..]=[];
-        waot::sidecar_digest(image,digest);
-        digest.push('\n');
-        write_stdout(digest);
-        exit(0);
-    }
-    let plan=argv.len>1 && argv[1]=="--host-plan";
-    let launcher=argv.len>1 && argv[1]=="--host-publish";
-    var options=waot::Options {};
-    waot::parse_options(argv,if launcher || plan { 2 } else { 1 },options);
-    let is_build=options.build;
-    var profile_data: u8[>..]=[];
-    if options.profile!=0 {
-        var size: u8[>..]=[];
-        if (launcher || plan) && !env("WTIME_PGO_SIZE",size) && plan {
-            write_stdout("profile ");
-            write_stdout(argv[options.profile]);
-            exit(0);
-        }
-        waot::read_pgo_file(argv[options.profile],is_build,size,profile_data);
-    }
-    waot::check_target(options);
-    if is_build { waot::check_time(options,start); }
-    if plan { waot::launcher_plan(options); exit(0); }
-    let backend=options.backend[..];
-    let native=backend=="x64" || backend=="aarch64";
-    let input_path=argv[options.input];
-    var cache_dir: u8[>..]=[];
-    var out_path: u8[>..]=[];
-    if is_build { cache_dir.append(argv[options.cache]); }
-    else { out_path.append(argv[options.output]); }
-    var cpu: u8[>..]=[];
-    cpu.append(if options.cpu!=0 { argv[options.cpu] } else { "native" });
-    let cdylib=options.cdylib;
-    let flat=options.flat;
-    let guards=options.guards;
-    let spectre=options.spectre;
-    var c_opt: u8=if options.c_opt==0 { 'a' } else { options.c_opt };
-    var init_export: u8[>..]=[];
-    if options.init!=0 { init_export.append(argv[options.init]); }
-    var pgo=waot::Pgo {};
-    if options.generate!=0 { pgo.path.append(argv[options.generate]); }
-    pgo.small=options.small;
-    pgo.mixed=options.baseline && options.profile!=0;
-    var profile: i32=0;
-    if backend=="x64" && (is_build || cpu!="native") {
-        profile=waot::x64_profile(cpu);
-        if profile==0 {
-            var msg: u8[>..]=[];
-            msg.append("unsupported --target-cpu ");
-            waot::option_quote(msg,cpu);
-            msg.append(" for --backend x64 (expected native, x86-64-v2, generic, x86-64-v3, x86-64-v4, znver<N>, or haswell+)");
-            waot::option_error(is_build,1,msg);
-        }
-    }
-    var module_path: u8[>..]=[];
-    var rust_name: u8[>..]=[];
-    var rt: u8[>..]=[];
-    if backend=="rust" {
-        if options.train!=0 && cdylib { waot::option_error(true,1,"--train requires an executable guest"); }
-        if options.name!=0 { rust_name.append(argv[options.name]); }
-        if options.rt!=0 {
-            let path=argv[options.rt];
-            if path.len>0 && path[0]!='/' && env("PWD",rt) && rt.len>0 { rt.push('/'); }
-            rt.append(path);
-        }
-        if options.module_path!=0 { module_path.append(argv[options.module_path]); }
-        else {
-            var base: i64=0;
-            if is_build {
-                for b,i in input_path { if b=='/' { base=i+1; } }
-            }
-            module_path.append(input_path[base..]);
-        }
-    }
-
-    var raw: u8[>..] = [];
-    waot::check_time(options,start,input_path);
-    read_module(input_path,native,is_build,launcher,raw);
-    waot::check_time(options,start,input_path);
-    if backend=="c" && !cdylib { fail_aot(2,"--backend c currently requires --cdylib"); }
-
-    if is_build {
-        if cache_dir.len == 0 { fail_aot(1, "build requires --cache DIR"); }
-        var root: u8[>..]=[];
-        if launcher && env("WTIME_CACHE_ROOT",root) {
-            cache_dir.clear();
-            cache_dir.append(root);
-        }
-        if !make_dir(cache_dir) { fail_aot(1,"failed to create cache directory"); }
-        var key: u8[>..] = [];
-        var tag: u8[>..] = [];
-        // Native x64 owns a moving GC heap. ARM64 now emits scalar and vector numeric operations.
-        let revision = if backend == "x64" { "/20/" }
-            else if backend == "aarch64" { "/21/" } else if backend=="c" { "/7/" } else { "/8/" };
-        format(tag, WTIME_AOT_VERSION, revision, backend, "/", profile, "/", cdylib,
-            "/", guards, "/", spectre, "/", flat, "/", init_export.len, "/", init_export, "/");
-        format(tag, pgo.mixed, "/", pgo.path.len, "/", pgo.path, "/", profile_data.len, "/");
-        if backend=="c" {
-            var toolchain: u8[>..]=[];
-            if !launcher || !env("WTIME_C_TOOLCHAIN",toolchain) || toolchain.len==0 {
-                fail_aot(1,"C builds require the wtime-aot launcher and a C compiler");
-            }
-            tag.push(c_opt);
-            format(tag,"/",cpu.len,"/",cpu,"/",toolchain.len,"/",toolchain,"/");
-        }
-        if backend=="rust" {
-            var toolchain: u8[>..]=[];
-            if !launcher || !env("WTIME_RUST_TOOLCHAIN",toolchain) || toolchain.len==0 {
-                fail_aot(1,"Rust builds require the wtime-aot launcher and a Rust compiler");
-            }
-            format(tag,"/",cpu.len,"/",cpu,"/",toolchain.len,"/",toolchain,"/");
-            if !cdylib { format(tag,module_path.len,"/",module_path,"/",rt.len,"/",rt,"/"); }
-        }
-        tag.append(profile_data);
-        tag.append(raw);
-        wrt::sha256_hex(tag, key);
-        out_path.clear();
-        format(out_path, cache_dir, "/", key);
-        if !make_dir(out_path) { fail_aot(1,"failed to create cache entry"); }
-        out_path.append(if cdylib { "/library.so" } else { "/program" });
-        var refresh: u8[>..]=[];
-        waot::check_time(options,start);
-        if !(launcher && env("WTIME_CACHE_REFRESH",refresh)) && waot::cache_hit(out_path) {
-            waot::check_time(options,start);
-            if launcher { write_stdout("hit "); } else { out_path.push('\n'); }
-            write_stdout(out_path);
-            exit(0);
-        }
-    } else if out_path.len == 0 {
-        fail_aot(1, "missing -o output path");
-    }
-
+fn run_aot_compile(
+    options: const waot::Options&,
+    argv: u8[:][:],
+    start: i64,
+    backend: const u8[:],
+    native: bool,
+    is_build: bool,
+    launcher: bool,
+    input_path: const u8[:],
+    cpu: const u8[:],
+    c_opt_in: u8,
+    init_export: const u8[:],
+    raw: u8[>..]&,
+    out_path: const u8[:],
+    profile_data: const u8[:],
+    pgo: waot::Pgo&?,
+) {
+    let cdylib = options.cdylib;
+    let flat = options.flat;
+    let guards = options.guards;
+    let spectre = options.spectre;
+    var c_opt = c_opt_in;
     let validating = clock_ns();
     let feats = wtype::features_all_phase3_core();
     let lims = wtype::limits_default();
@@ -269,10 +164,13 @@ fn main() {
         }
     }
     if native && !cdylib { waot::check_entry(options,m); }
-    var profile_error: u8[>..] = [];
-    waot::bind_profile(pgo,m,raw,profile_data,profile_error);
-    if profile_error.len > 0 { waot::option_error(is_build,1,profile_error); }
-    if profile_data.len != 0 { waot::pgo_text_order(profile_data,pgo.order); }
+    let pg_bind = pgo;
+    if pg_bind && (pg_bind.path.len != 0 || profile_data.len != 0) {
+        var profile_error: u8[>..] = [];
+        waot::bind_profile(pg_bind,m,raw,profile_data,profile_error);
+        if profile_error.len > 0 { waot::option_error(is_build,1,profile_error); }
+        if profile_data.len != 0 { waot::pgo_text_order(profile_data,pg_bind.order); }
+    }
     waot::check_time(options,start);
     let emitting = clock_ns();
     var artifact: u8[>..] = [];
@@ -280,7 +178,13 @@ fn main() {
     if backend == "x64" {
         ce = waot::compile_x64_elf(m, cdylib, guards, NUMBER_SUPPORT, PROCESS_SUPPORT, pgo, artifact, spectre, options.debug, options.small);
     } else if backend == "aarch64" {
-        ce = waot::compile_aarch64_elf(m, cdylib, NUMBER_SUPPORT, PROCESS_SUPPORT, pgo, artifact, options.debug, options.small);
+        let pg_a64 = pgo;
+        if pg_a64 {
+            ce = waot::compile_aarch64_elf(m, cdylib, NUMBER_SUPPORT, PROCESS_SUPPORT, pg_a64, artifact, options.debug, options.small);
+        } else {
+            var empty_pgo = waot::Pgo { small: options.small, .. };
+            ce = waot::compile_aarch64_elf(m, cdylib, NUMBER_SUPPORT, PROCESS_SUPPORT, empty_pgo, artifact, options.debug, options.small);
+        }
     } else if backend == "c" {
         var dir: u8[>..]=[];
         if is_build {
@@ -310,6 +214,24 @@ fn main() {
         }
         exit(0);
     } else if backend == "rust" {
+        if options.train!=0 && cdylib { waot::option_error(true,1,"--train requires an executable guest"); }
+        var rust_name: u8[>..] = [];
+        if options.name != 0 { rust_name.append(argv[options.name]); }
+        var rt: u8[>..] = [];
+        if options.rt != 0 {
+            let path = argv[options.rt];
+            if path.len > 0 && path[0] != '/' && env("PWD", rt) && rt.len > 0 { rt.push('/'); }
+            rt.append(path);
+        }
+        var module_path: u8[>..] = [];
+        if options.module_path != 0 { module_path.append(argv[options.module_path]); }
+        else {
+            var base: i64 = 0;
+            if is_build {
+                for b, i in input_path { if b == '/' { base = i + 1; } }
+            }
+            module_path.append(input_path[base..]);
+        }
         var dir: u8[>..]=[];
         if is_build {
             if !env("WTIME_RUST_STAGE",dir) || dir.len==0 { fail_aot(1,"missing Rust staging directory"); }
@@ -350,17 +272,220 @@ fn main() {
         fail_aot(1, msg);
     }
     let end = clock_ns();
-    var timing: u8[>..] = [];
-    if env("WTIME_AOT_TIMINGS", timing) && timing == "1" {
+    raw.clear();
+    if env("WTIME_AOT_TIMINGS", raw) && raw == "1" {
         var report: u8[>..] = [];
         format(report, "wtime-aot: validate=", admitting - validating, "ns admit=", emitting - admitting,
             "ns ssa_opt=n/a regalloc=n/a emit=", writing - emitting, "ns link=included-in-emit write=",
             end - writing, "ns total=", end - start, "ns\n");
-        if pgo.mixed {
-            format(report, "x64: direct=", m.bodies.len - pgo.hot_count, "/", m.bodies.len,
-                " hot=", pgo.hot_count, " fallback=0\n");
+        let pg_end = pgo;
+        if pg_end && pg_end.mixed {
+            format(report, "x64: direct=", m.bodies.len - pg_end.hot_count, "/", m.bodies.len,
+                " hot=", pg_end.hot_count, " fallback=0\n");
         }
         write_stderr(report);
     }
     exit(0);
+}
+
+fn run_with_cache(
+    options: const waot::Options&,
+    argv: u8[:][:],
+    start: i64,
+    backend: const u8[:],
+    native: bool,
+    launcher: bool,
+    input_path: const u8[:],
+    cpu: const u8[:],
+    c_opt: u8,
+    init_export: const u8[:],
+    profile: i32,
+    raw: u8[>..]&,
+    profile_data: const u8[:],
+    pgo: waot::Pgo&?,
+) {
+    let cdylib = options.cdylib;
+    let flat = options.flat;
+    let guards = options.guards;
+    let spectre = options.spectre;
+    var cache_dir: u8[>..] = [];
+    cache_dir.append(argv[options.cache]);
+    if cache_dir.len == 0 { fail_aot(1, "build requires --cache DIR"); }
+    var root: u8[>..]=[];
+    if launcher && env("WTIME_CACHE_ROOT",root) {
+        cache_dir.clear();
+        cache_dir.append(root);
+    }
+    if !make_dir(cache_dir) { fail_aot(1,"failed to create cache directory"); }
+    var key: u8[>..] = [];
+    var tag: u8[>..] = [];
+    // Native x64 owns a moving GC heap. ARM64 now emits scalar and vector numeric operations.
+    let revision = if backend == "x64" { "/20/" }
+        else if backend == "aarch64" { "/21/" } else if backend=="c" { "/7/" } else { "/8/" };
+    format(tag, WTIME_AOT_VERSION, revision, backend, "/", profile, "/", cdylib,
+        "/", guards, "/", spectre, "/", flat, "/", init_export.len, "/", init_export, "/");
+    let pg = pgo;
+    if pg {
+        format(tag, pg.mixed, "/", pg.path.len, "/", pg.path, "/", profile_data.len, "/");
+    } else {
+        format(tag, false, "/0//", profile_data.len, "/");
+    }
+    if backend=="c" {
+        var toolchain: u8[>..]=[];
+        if !launcher || !env("WTIME_C_TOOLCHAIN",toolchain) || toolchain.len==0 {
+            fail_aot(1,"C builds require the wtime-aot launcher and a C compiler");
+        }
+        tag.push(c_opt);
+        format(tag,"/",cpu.len,"/",cpu,"/",toolchain.len,"/",toolchain,"/");
+    }
+    if backend=="rust" {
+        if options.train!=0 && cdylib { waot::option_error(true,1,"--train requires an executable guest"); }
+        var rt_tmp: u8[>..] = [];
+        if options.rt!=0 {
+            let path=argv[options.rt];
+            if path.len>0 && path[0]!='/' && env("PWD",rt_tmp) && rt_tmp.len>0 { rt_tmp.push('/'); }
+            rt_tmp.append(path);
+        }
+        var mp_tmp: u8[>..] = [];
+        if options.module_path!=0 { mp_tmp.append(argv[options.module_path]); }
+        else {
+            var base: i64=0;
+            for b,i in input_path { if b=='/' { base=i+1; } }
+            mp_tmp.append(input_path[base..]);
+        }
+        var toolchain: u8[>..]=[];
+        if !launcher || !env("WTIME_RUST_TOOLCHAIN",toolchain) || toolchain.len==0 {
+            fail_aot(1,"Rust builds require the wtime-aot launcher and a Rust compiler");
+        }
+        format(tag,"/",cpu.len,"/",cpu,"/",toolchain.len,"/",toolchain,"/");
+        if !cdylib { format(tag,mp_tmp.len,"/",mp_tmp,"/",rt_tmp.len,"/",rt_tmp,"/"); }
+    }
+    tag.append(profile_data);
+    tag.append(raw);
+    wrt::sha256_hex(tag, key);
+    var build_out_path: u8[>..] = [];
+    format(build_out_path, cache_dir, "/", key);
+    if !make_dir(build_out_path) { fail_aot(1,"failed to create cache entry"); }
+    build_out_path.append(if cdylib { "/library.so" } else { "/program" });
+    var refresh: u8[>..]=[];
+    waot::check_time(options,start);
+    if !(launcher && env("WTIME_CACHE_REFRESH",refresh)) && waot::cache_hit(build_out_path) {
+        waot::check_time(options,start);
+        if launcher { write_stdout("hit "); write_stdout(build_out_path); }
+        else { write_stdout(build_out_path); write_stdout("\n"); }
+        exit(0);
+    }
+    run_aot_compile(options, argv, start, backend, native, true, launcher, input_path, cpu, c_opt, init_export, raw, build_out_path, profile_data, pgo);
+}
+
+fn main() {
+    let start = clock_ns();
+    var argv = args();
+    if argv.len==3 && argv[1]=="--host-digest" {
+        var image: u8[>..]=[];
+        if !read_file(argv[2],image) { fail_aot(1,"failed to read linked library"); }
+        var digest: u8[>..]=[];
+        waot::sidecar_digest(image,digest);
+        digest.push('\n');
+        write_stdout(digest);
+        exit(0);
+    }
+    let plan=argv.len>1 && argv[1]=="--host-plan";
+    let launcher=argv.len>1 && argv[1]=="--host-publish";
+    var options=waot::Options {};
+    waot::parse_options(argv,if launcher || plan { 2 } else { 1 },options);
+    let is_build=options.build;
+    if options.profile == 0 {
+        waot::check_target(options);
+        if is_build { waot::check_time(options,start); }
+        if plan { waot::launcher_plan(options); exit(0); }
+        let backend=options.backend[..];
+        let native=backend=="x64" || backend=="aarch64";
+        let input_path=argv[options.input];
+        let cpu: const u8[:] = if options.cpu!=0 { argv[options.cpu] } else { "native" };
+        let c_opt: u8=if options.c_opt==0 { 'a' } else { options.c_opt };
+        let init_export: const u8[:] = if options.init!=0 { argv[options.init] } else { "" };
+        var profile: i32=0;
+        if backend=="x64" && (is_build || cpu!="native") {
+            profile=waot::x64_profile(cpu);
+            if profile==0 {
+                var msg: u8[>..]=[];
+                msg.append("unsupported --target-cpu ");
+                waot::option_quote(msg,cpu);
+                msg.append(" for --backend x64 (expected native, x86-64-v2, generic, x86-64-v3, x86-64-v4, znver<N>, or haswell+)");
+                waot::option_error(is_build,1,msg);
+            }
+        }
+        var raw: u8[>..] = [];
+        waot::check_time(options,start,input_path);
+        read_module(input_path,native,is_build,launcher,raw);
+        waot::check_time(options,start,input_path);
+        if backend=="c" && !options.cdylib { fail_aot(2,"--backend c currently requires --cdylib"); }
+        if options.generate != 0 {
+            var pgo = waot::Pgo {};
+            pgo.path.append(argv[options.generate]);
+            pgo.small = options.small;
+            if is_build {
+                run_with_cache(options, argv, start, backend, native, launcher, input_path, cpu, c_opt, init_export, profile, raw, [], &pgo);
+            } else {
+                let out_path: const u8[:] = if options.output != 0 { argv[options.output] } else { "" };
+                if out_path.len == 0 { fail_aot(1, "missing -o output path"); }
+                run_aot_compile(options, argv, start, backend, native, false, launcher, input_path, cpu, c_opt, init_export, raw, out_path, [], &pgo);
+            }
+            return;
+        }
+        if is_build {
+            run_with_cache(options, argv, start, backend, native, launcher, input_path, cpu, c_opt, init_export, profile, raw, [], null);
+        } else {
+            let out_path: const u8[:] = if options.output != 0 { argv[options.output] } else { "" };
+            if out_path.len == 0 { fail_aot(1, "missing -o output path"); }
+            run_aot_compile(options, argv, start, backend, native, false, launcher, input_path, cpu, c_opt, init_export, raw, out_path, [], null);
+        }
+        return;
+    }
+
+    var profile_data: u8[>..]=[];
+    var size: u8[>..]=[];
+    if (launcher || plan) && !env("WTIME_PGO_SIZE",size) && plan {
+        write_stdout("profile ");
+        write_stdout(argv[options.profile]);
+        exit(0);
+    }
+    waot::read_pgo_file(argv[options.profile],is_build,size,profile_data);
+    waot::check_target(options);
+    if is_build { waot::check_time(options,start); }
+    if plan { waot::launcher_plan(options); exit(0); }
+    let backend=options.backend[..];
+    let native=backend=="x64" || backend=="aarch64";
+    let input_path=argv[options.input];
+    let cpu: const u8[:] = if options.cpu!=0 { argv[options.cpu] } else { "native" };
+    let c_opt: u8=if options.c_opt==0 { 'a' } else { options.c_opt };
+    let init_export: const u8[:] = if options.init!=0 { argv[options.init] } else { "" };
+    var pgo=waot::Pgo {};
+    if options.generate!=0 { pgo.path.append(argv[options.generate]); }
+    pgo.small=options.small;
+    pgo.mixed=options.baseline && options.profile!=0;
+    var profile: i32=0;
+    if backend=="x64" && (is_build || cpu!="native") {
+        profile=waot::x64_profile(cpu);
+        if profile==0 {
+            var msg: u8[>..]=[];
+            msg.append("unsupported --target-cpu ");
+            waot::option_quote(msg,cpu);
+            msg.append(" for --backend x64 (expected native, x86-64-v2, generic, x86-64-v3, x86-64-v4, znver<N>, or haswell+)");
+            waot::option_error(is_build,1,msg);
+        }
+    }
+    var raw: u8[>..] = [];
+    waot::check_time(options,start,input_path);
+    read_module(input_path,native,is_build,launcher,raw);
+    waot::check_time(options,start,input_path);
+    if backend=="c" && !options.cdylib { fail_aot(2,"--backend c currently requires --cdylib"); }
+    if is_build {
+        run_with_cache(options, argv, start, backend, native, launcher, input_path, cpu, c_opt, init_export, profile, raw, profile_data, &pgo);
+    } else {
+        let out_path: const u8[:] = if options.output != 0 { argv[options.output] } else { "" };
+        if out_path.len == 0 { fail_aot(1, "missing -o output path"); }
+        run_aot_compile(options, argv, start, backend, native, false, launcher, input_path, cpu, c_opt, init_export, raw, out_path, profile_data, &pgo);
+    }
 }

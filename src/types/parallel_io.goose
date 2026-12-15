@@ -1,7 +1,7 @@
 namespace wtype;
 
 fn map_open(input: const u8[:], count: i64, batch: i64) -> i64 { return -38; }
-fn map_input(input: u8[:], queue: i64) -> i64 { return -38; }
+fn map_input(out: u8[>..]&, queue: i64) -> i64 { return -38; }
 fn map_next(data: const u64[:], queue: i64, start: i64) -> i64 { return -38; }
 fn map_close(out: u64[:], queue: i64) -> i64 { return -38; }
 fn map_control(op: i64, base: i64, n: i64, arg: i64) -> i64 { return -38; }

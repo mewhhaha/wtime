@@ -1211,12 +1211,322 @@ fn fast_slice(eng: Engine&, s: Store&, inst_id: i64, g_bi: i64, cursor: FastCurs
     return RunOutcome { kind: OutcomeKind.Returned, results_start: rstart, results_len: nres, .. }, true;
 }
 
-fn fast_exec_loop(eng: Engine&, s: Store&, inst_id: i64, cursor: FastCursor&,
-    remaining: i64&, ret_val: u64&, mem0_bytes: u64, mem0_is64: bool) -> RunOutcome, bool, i64 {
-    let max_depth = s.limits.max_call_depth - 1;
+// Zero-call, zero-fuel-check leaf interpreter loop for hot unthrottled execution.
+// Returns (status, grow_need):
+//   0 = normal return at csp == 0 (ret_val written)
+//   1 = fall back to full loop for slow/trapping op at cursor.ip
+//   2 = grow fast_regs / fast_ret stacks to grow_need
+//   3 = call depth exhausted
+fn fast_exec_core(
+    code: const u64[:],
+    consts: const u64[:],
+    regs: u64[:],
+    mem0: u32[:],
+    ret_ip: i64[:],
+    ret_fp: i64[:],
+    ret_dst: i64[:],
+    max_depth: i64,
+    mem0_bytes: u64,
+    mem0_is64: bool,
+    cursor: FastCursor&,
+    ret_val: u64&,
+) -> i32, i64 {
     var ip = cursor.ip;
     var fp = cursor.fp;
     var csp = cursor.csp;
+    let reg_lim = regs.len - 64;
+    let ret_lim = if max_depth < ret_ip.len { max_depth } else { ret_ip.len };
+
+    while true {
+        let w = code[ip];
+        ip += 1;
+        match (w & 0xFF) as! u8 {
+            0 => {},
+            1 => {
+                regs[fp + (((w >> 8) & 0xFFF) as i64)] = regs[fp + (((w >> 20) & 0xFFF) as i64)];
+            },
+            2 => {
+                let sv = ((w >> 44) & 0xFFFFF) as! i64;
+                regs[fp + (((w >> 8) & 0xFFF) as i64)] = (if (sv & 0x80000) != 0 { sv - 0x100000 } else { sv }) as! u64;
+            },
+            3 => {
+                regs[fp + (((w >> 8) & 0xFFF) as i64)] = consts[((w >> 44) & 0xFFFFF) as i64];
+            },
+            4 => { ip = ((w >> 44) & 0xFFFFF) as i64; },
+            5 => { if (regs[fp + (((w >> 8) & 0xFFF) as i64)] as! u32) != 0 { ip = ((w >> 44) & 0xFFFFF) as i64; } },
+            6 => { if (regs[fp + (((w >> 8) & 0xFFF) as i64)] as! u32) == 0 { ip = ((w >> 44) & 0xFFFFF) as i64; } },
+            7 => {
+                let s12 = ((w >> 32) & 0xFFF) as! i64;
+                let imm = (if (s12 & 0x800) != 0 { s12 - 0x1000 } else { s12 }) as! i32;
+                if (regs[fp + (((w >> 8) & 0xFFF) as i64)] as! i32) < imm { ip = ((w >> 44) & 0xFFFFF) as i64; }
+            },
+            8 => {
+                let s12 = ((w >> 32) & 0xFFF) as! i64;
+                let imm = (if (s12 & 0x800) != 0 { s12 - 0x1000 } else { s12 }) as! i32;
+                if (regs[fp + (((w >> 8) & 0xFFF) as i64)] as! i32) >= imm { ip = ((w >> 44) & 0xFFFFF) as i64; }
+            },
+            9 => {
+                if (regs[fp + (((w >> 8) & 0xFFF) as i64)] as! u32) < (consts[((w >> 20) & 0xFFF) as i64] as! u32) {
+                    ip = ((w >> 44) & 0xFFFFF) as i64;
+                }
+            },
+            10 => {
+                if regs[fp + (((w >> 8) & 0xFFF) as i64)] < consts[((w >> 20) & 0xFFF) as i64] {
+                    ip = ((w >> 44) & 0xFFFFF) as i64;
+                }
+            },
+            11 => {
+                if (regs[fp + (((w >> 8) & 0xFFF) as i64)] as! i64) < (consts[((w >> 20) & 0xFFF) as i64] as! i64) {
+                    ip = ((w >> 44) & 0xFFFFF) as i64;
+                }
+            },
+            12 => {
+                if (regs[fp + (((w >> 8) & 0xFFF) as i64)] as! i32) < (regs[fp + (((w >> 20) & 0xFFF) as i64)] as! i32) {
+                    ip = ((w >> 44) & 0xFFFFF) as i64;
+                }
+            },
+            13 => {
+                if (regs[fp + (((w >> 8) & 0xFFF) as i64)] as! i32) >= (regs[fp + (((w >> 20) & 0xFFF) as i64)] as! i32) {
+                    ip = ((w >> 44) & 0xFFFFF) as i64;
+                }
+            },
+            14 => {
+                if (regs[fp + (((w >> 8) & 0xFFF) as i64)] as! u32) < (regs[fp + (((w >> 20) & 0xFFF) as i64)] as! u32) {
+                    ip = ((w >> 44) & 0xFFFFF) as i64;
+                }
+            },
+            15 => {
+                if regs[fp + (((w >> 8) & 0xFFF) as i64)] < regs[fp + (((w >> 20) & 0xFFF) as i64)] {
+                    ip = ((w >> 44) & 0xFFFFF) as i64;
+                }
+            },
+            16 => {
+                if (regs[fp + (((w >> 8) & 0xFFF) as i64)] as! u32) == (regs[fp + (((w >> 20) & 0xFFF) as i64)] as! u32) {
+                    ip = ((w >> 44) & 0xFFFFF) as i64;
+                }
+            },
+            17 => {
+                if (regs[fp + (((w >> 8) & 0xFFF) as i64)] as! u32) != (regs[fp + (((w >> 20) & 0xFFF) as i64)] as! u32) {
+                    ip = ((w >> 44) & 0xFFFFF) as i64;
+                }
+            },
+            18 => {
+                if csp == 0 {
+                    cursor = FastCursor { ip: ip, fp: fp, csp: 0 };
+                    return 0, 0;
+                }
+                csp -= 1;
+                fp = ret_fp[csp];
+                ip = ret_ip[csp];
+            },
+            19 => {
+                let rv = regs[fp + (((w >> 8) & 0xFFF) as i64)];
+                if csp == 0 {
+                    ret_val = rv;
+                    cursor = FastCursor { ip: ip, fp: fp, csp: 0 };
+                    return 0, 0;
+                }
+                csp -= 1;
+                regs[ret_dst[csp]] = rv;
+                fp = ret_fp[csp];
+                ip = ret_ip[csp];
+            },
+            20 => {
+                let nfp = fp + (((w >> 32) & 0xFFF) as i64);
+                if csp >= ret_lim || nfp >= reg_lim {
+                    cursor = FastCursor { ip: ip - 1, fp: fp, csp: csp };
+                    if csp >= max_depth { return 3, 0; }
+                    return 2, nfp + 65;
+                }
+                regs[nfp] = regs[fp + (((w >> 20) & 0xFFF) as i64)];
+                ret_ip[csp] = ip;
+                ret_fp[csp] = fp;
+                ret_dst[csp] = fp + (((w >> 8) & 0xFFF) as i64);
+                csp += 1;
+                fp = nfp;
+                ip = ((w >> 44) & 0xFFFFF) as i64;
+            },
+            22 => {
+                regs[fp + (((w >> 8) & 0xFFF) as i64)] = ((regs[fp + (((w >> 20) & 0xFFF) as i64)] as! u32) + (regs[fp + (((w >> 32) & 0xFFF) as i64)] as! u32)) as u64;
+            },
+            23 => {
+                regs[fp + (((w >> 8) & 0xFFF) as i64)] = ((regs[fp + (((w >> 20) & 0xFFF) as i64)] as! u32) - (regs[fp + (((w >> 32) & 0xFFF) as i64)] as! u32)) as u64;
+            },
+            24 => {
+                regs[fp + (((w >> 8) & 0xFFF) as i64)] = ((regs[fp + (((w >> 20) & 0xFFF) as i64)] as! u32) * (regs[fp + (((w >> 32) & 0xFFF) as i64)] as! u32)) as u64;
+            },
+            25 => {
+                let sv = ((w >> 44) & 0xFFFFF) as! i64;
+                let imm = (if (sv & 0x80000) != 0 { sv - 0x100000 } else { sv }) as! u32;
+                regs[fp + (((w >> 8) & 0xFFF) as i64)] = ((regs[fp + (((w >> 20) & 0xFFF) as i64)] as! u32) + imm) as u64;
+            },
+            26 => {
+                let sv = ((w >> 44) & 0xFFFFF) as! i64;
+                let imm = (if (sv & 0x80000) != 0 { sv - 0x100000 } else { sv }) as! u32;
+                regs[fp + (((w >> 8) & 0xFFF) as i64)] = ((regs[fp + (((w >> 20) & 0xFFF) as i64)] as! u32) - imm) as u64;
+            },
+            27 => {
+                regs[fp + (((w >> 8) & 0xFFF) as i64)] = ((regs[fp + (((w >> 20) & 0xFFF) as i64)] as! u32) & (regs[fp + (((w >> 32) & 0xFFF) as i64)] as! u32)) as u64;
+            },
+            28 => {
+                regs[fp + (((w >> 8) & 0xFFF) as i64)] = ((regs[fp + (((w >> 20) & 0xFFF) as i64)] as! u32) | (regs[fp + (((w >> 32) & 0xFFF) as i64)] as! u32)) as u64;
+            },
+            29 => {
+                regs[fp + (((w >> 8) & 0xFFF) as i64)] = ((regs[fp + (((w >> 20) & 0xFFF) as i64)] as! u32) ^ (regs[fp + (((w >> 32) & 0xFFF) as i64)] as! u32)) as u64;
+            },
+            30 => {
+                regs[fp + (((w >> 8) & 0xFFF) as i64)] = ((regs[fp + (((w >> 20) & 0xFFF) as i64)] as! u32) << ((regs[fp + (((w >> 32) & 0xFFF) as i64)] as! u32) & 31)) as u64;
+            },
+            31 => {
+                regs[fp + (((w >> 8) & 0xFFF) as i64)] = (((regs[fp + (((w >> 20) & 0xFFF) as i64)] as! i32) >> ((regs[fp + (((w >> 32) & 0xFFF) as i64)] as! u32) & 31)) as! u32) as u64;
+            },
+            32 => {
+                regs[fp + (((w >> 8) & 0xFFF) as i64)] = ((regs[fp + (((w >> 20) & 0xFFF) as i64)] as! u32) >> ((regs[fp + (((w >> 32) & 0xFFF) as i64)] as! u32) & 31)) as u64;
+            },
+            35 => {
+                regs[fp + (((w >> 8) & 0xFFF) as i64)] = regs[fp + (((w >> 20) & 0xFFF) as i64)] + regs[fp + (((w >> 32) & 0xFFF) as i64)];
+            },
+            36 => {
+                regs[fp + (((w >> 8) & 0xFFF) as i64)] = regs[fp + (((w >> 20) & 0xFFF) as i64)] - regs[fp + (((w >> 32) & 0xFFF) as i64)];
+            },
+            37 => {
+                regs[fp + (((w >> 8) & 0xFFF) as i64)] = regs[fp + (((w >> 20) & 0xFFF) as i64)] * regs[fp + (((w >> 32) & 0xFFF) as i64)];
+            },
+            38 => {
+                let sv = ((w >> 44) & 0xFFFFF) as! i64;
+                let imm = (if (sv & 0x80000) != 0 { sv - 0x100000 } else { sv }) as! u64;
+                regs[fp + (((w >> 8) & 0xFFF) as i64)] = regs[fp + (((w >> 20) & 0xFFF) as i64)] + imm;
+            },
+            39 => {
+                let sv = ((w >> 44) & 0xFFFFF) as! i64;
+                let imm = (if (sv & 0x80000) != 0 { sv - 0x100000 } else { sv }) as! u64;
+                regs[fp + (((w >> 8) & 0xFFF) as i64)] = regs[fp + (((w >> 20) & 0xFFF) as i64)] - imm;
+            },
+            54 => {
+                let a = ((w >> 8) & 0xFFF) as i64;
+                let s12 = ((w >> 32) & 0xFFF) as! i64;
+                let imm = (if (s12 & 0x800) != 0 { s12 - 0x1000 } else { s12 }) as! u32;
+                let v = (regs[fp + a] as! u32) + imm;
+                regs[fp + a] = v as u64;
+                if v < (consts[((w >> 20) & 0xFFF) as i64] as! u32) { ip = ((w >> 44) & 0xFFFFF) as i64; }
+            },
+            55 => {
+                let a = ((w >> 8) & 0xFFF) as i64;
+                let s12 = ((w >> 32) & 0xFFF) as! i64;
+                let imm = (if (s12 & 0x800) != 0 { s12 - 0x1000 } else { s12 }) as! u64;
+                let v = regs[fp + a] + imm;
+                regs[fp + a] = v;
+                if v < consts[((w >> 20) & 0xFFF) as i64] { ip = ((w >> 44) & 0xFFFFF) as i64; }
+            },
+            63 => {
+                let a = ((w >> 8) & 0xFFF) as i64;
+                let b = ((w >> 20) & 0xFFF) as i64;
+                var acc = regs[fp + a];
+                var ctr = regs[fp + b];
+                let sv = ((w >> 44) & 0xFFFFF) as! i64;
+                let step = (if (sv & 0x80000) != 0 { sv - 0x100000 } else { sv }) as! u64;
+                let bound = consts[((w >> 32) & 0xFFF) as i64];
+                loop {
+                    acc += ctr;
+                    ctr += step;
+                    if ctr >= bound { break; }
+                }
+                regs[fp + a] = acc;
+                regs[fp + b] = ctr;
+            },
+            64 => {
+                let a = ((w >> 8) & 0xFFF) as i64;
+                var idx = regs[fp + a] as! u32;
+                let bv = regs[fp + (((w >> 20) & 0xFFF) as i64)] as! u32;
+                let bound = consts[((w >> 44) & 0xFFFFF) as i64] as! u32;
+                let bound_u64 = bound as u64;
+                if !mem0_is64 && (idx & 3) == 0 && idx < bound
+                    && bound_u64 <= 0xFFFFFFFC && ((bound_u64 + 3) & ~3) <= mem0_bytes {
+                    var wi = (idx >> 2) as i64;
+                    while idx < bound {
+                        mem0[wi] = idx + bv;
+                        idx += 4;
+                        wi += 1;
+                    }
+                    regs[fp + a] = idx as u64;
+                } else {
+                    cursor = FastCursor { ip: ip - 1, fp: fp, csp: csp };
+                    return 1, 0;
+                }
+            },
+            65 => {
+                let a = ((w >> 8) & 0xFFF) as i64;
+                let b = ((w >> 20) & 0xFFF) as i64;
+                var sum = regs[fp + a] as! u32;
+                var idx = regs[fp + b] as! u32;
+                let bound = consts[((w >> 44) & 0xFFFFF) as i64] as! u32;
+                let bound_u64 = bound as u64;
+                if !mem0_is64 && (idx & 3) == 0 && idx < bound
+                    && bound_u64 <= 0xFFFFFFFC && ((bound_u64 + 3) & ~3) <= mem0_bytes {
+                    var wi = (idx >> 2) as i64;
+                    while idx < bound {
+                        sum += mem0[wi];
+                        idx += 4;
+                        wi += 1;
+                    }
+                    regs[fp + a] = sum as u64;
+                    regs[fp + b] = idx as u64;
+                } else {
+                    cursor = FastCursor { ip: ip - 1, fp: fp, csp: csp };
+                    return 1, 0;
+                }
+            },
+            66 => {
+                let c = ((w >> 32) & 0xFFF) as i64;
+                let nfp = fp + (c & 63);
+                if csp >= ret_lim || nfp >= reg_lim {
+                    cursor = FastCursor { ip: ip - 1, fp: fp, csp: csp };
+                    if csp >= max_depth { return 3, 0; }
+                    return 2, nfp + 65;
+                }
+                regs[nfp] = ((regs[fp + (((w >> 20) & 0xFFF) as i64)] as! u32) - ((c >> 6) as! u32)) as u64;
+                ret_ip[csp] = ip + 1;
+                ret_fp[csp] = fp;
+                ret_dst[csp] = fp + (((w >> 8) & 0xFFF) as i64);
+                csp += 1;
+                fp = nfp;
+                ip = ((w >> 44) & 0xFFFFF) as i64;
+            },
+            _ => {
+                cursor = FastCursor { ip: ip - 1, fp: fp, csp: csp };
+                return 1, 0;
+            },
+        }
+    }
+    return 0, 0;
+}
+
+fn fast_exec_loop(eng: Engine&, s: Store&, inst_id: i64, cursor: FastCursor&,
+    remaining: i64&, ret_val: u64&, mem0_bytes: u64, mem0_is64: bool) -> RunOutcome, bool, i64 {
+    let max_depth = s.limits.max_call_depth - 1;
+
+    if remaining < 0 {
+        while true {
+            let status, grow = fast_exec_core(
+                eng.fast_code, eng.fast_consts, s.fast_regs, s.fast_mem0,
+                s.fast_ret_ip, s.fast_ret_fp, s.fast_ret_dst,
+                max_depth, mem0_bytes, mem0_is64, cursor, ret_val,
+            );
+            if status == 0 { return RunOutcome { kind: OutcomeKind.Returned, .. }, true, 0; }
+            if status == 2 { return RunOutcome {}, true, grow; }
+            if status == 3 {
+                return RunOutcome { kind: OutcomeKind.Error, err: wtype::err_new(wtype::ErrorKind.ResourceLimit, "call depth exhausted"), .. }, true, 0;
+            }
+            let w0 = eng.fast_code[cursor.ip];
+            if ((w0 & 0xFF) as! u8) == 60 {
+                ensure_controls(eng, ((w0 >> 44) & 0xFFFFF) as i64);
+                eng.fast_code[cursor.ip] = 0;
+                cursor.ip += 1;
+                continue;
+            }
+            break;
+        }
+    }
 
     // Bind local slice views so inner dispatch avoids Store/Engine struct reloads.
     let code: const u64[:] = eng.fast_code;
@@ -1226,6 +1536,10 @@ fn fast_exec_loop(eng: Engine&, s: Store&, inst_id: i64, cursor: FastCursor&,
     let ret_ip: i64[:] = s.fast_ret_ip;
     let ret_fp: i64[:] = s.fast_ret_fp;
     let ret_dst: i64[:] = s.fast_ret_dst;
+
+    var ip = cursor.ip;
+    var fp = cursor.fp;
+    var csp = cursor.csp;
 
     while true {
         if remaining >= 0 {
@@ -1244,6 +1558,10 @@ fn fast_exec_loop(eng: Engine&, s: Store&, inst_id: i64, cursor: FastCursor&,
         let aux = ((w >> 44) & 0xFFFFF) as i64;
 
         match op {
+            0 => {
+                // FOP_CONTROL already completed; consumes no guest quantum.
+                if remaining >= 0 { remaining += 1; }
+            },
             1 => { regs[fp + a] = regs[fp + b]; },
             2 => { regs[fp + a] = s20_of(w >> 44) as! u64; },
             3 => { regs[fp + a] = consts[aux]; },

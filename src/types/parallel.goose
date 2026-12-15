@@ -36,10 +36,7 @@ fn dispatch_ordered_worker<Run>() -> bool {
     var input: u8[>..] = [];
     let size = map_input(input,queue);
     var result: i64 = -1;
-    if size >= 0 {
-        input.resize(size,0);
-        if map_input(input,queue) == size && Run(work,input,tag) { result = 0; }
-    }
+    if size >= 0 && Run(work,input,tag) { result = 0; }
     let _ = map_control(13,0,5,result);
     return true;
 }
@@ -53,7 +50,9 @@ fn map_ordered<Map>(input: const u8[:], tag: i64, count: i64, threads: i64, out:
     var batch: i64 = 1;
     var queue: i64 = -1;
     if lanes > 1 {
-        batch = count/lanes/16;
+        // Keep batches small so largest-first scheduling balances giant bodies
+        // across workers without a single lane hoarding multiple large items.
+        batch = if count <= 2048 { 1 } else { count/lanes/64 };
         if batch < 1 { batch = 1; }
         if batch > 64 { batch = 64; }
         queue = map_open(input,count,batch);

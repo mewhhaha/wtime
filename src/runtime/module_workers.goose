@@ -55,8 +55,6 @@ fn worker_definitions(eng: Engine&, m: ModuleHandle, data: u8[>..]&) -> bool {
         let queue = wtype::map_control(13,0,3,0);
         let size = wtype::map_input(data,queue);
         if size <= 0 { return false; }
-        data.resize(size,0);
-        if wtype::map_input(data,queue) != size { return false; }
         pos = 0;
     }
     if !worker_array(data,pos,header) || header.len != 1 { return false; }

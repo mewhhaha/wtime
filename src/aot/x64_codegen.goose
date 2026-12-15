@@ -285,7 +285,7 @@ fn x64_region(a: X64Asm&, ordinal: i64, fallthrough: bool, last_guard: i64&) {
     a.regions.push(X64Region { start: a.code.len, ordinal: ordinal, .. });
 }
 
-fn x64_compile_func(
+fn x64_compile_func_body(
     a: X64Asm&,
     m: const wdec::Module&,
     body_idx: i64,
@@ -293,57 +293,43 @@ fn x64_compile_func(
     traps: X64Traps,
     guards: bool,
     dispatch: i64[>..]&,
-    pgo: Pgo&,
-    vector_globals: const u32[:] = [],
-    store_stack_trap: i64 = -1,
-    fuel_trap: i64 = -1,
-    costs: const u64[:] = [],
-    spectre: bool = false,
-    interrupt_exit: i64 = -1,
-    store_slots: const u32[:] = [],
-    segments: const i64[:] = [],
-    canon_count: u32 = 0,
-    alloc_fail: i64 = -1,
-    field_offsets: const u32[:] = [],
-    inline_body: bool = false,
-    library_stack_trap: i64 = -1,
-    debug_info: bool = false,
-    guard_funcs: const GuardFuncInfo[:] = [],
-    // Callers that did not inspect the whole module must allow host tail calls.
-    host_tail: bool = true,
+    pgo: Pgo&?,
+    vector_globals: const u32[:],
+    store_stack_trap: i64,
+    fuel_trap: i64,
+    costs: const u64[:],
+    spectre: bool,
+    interrupt_exit: i64,
+    store_slots: const u32[:],
+    segments: const i64[:],
+    canon_count: u32,
+    alloc_fail: i64,
+    field_offsets: const u32[:],
+    inline_body: bool,
+    library_stack_trap: i64,
+    debug_info: bool,
+    guard_funcs: const GuardFuncInfo[:],
+    cold_stubs: ColdGuardStub[>..]&?,
+    offsets: const i32[:],
+    local_roots: const u32[:],
+    vs: X64VState&?,
+    flow: ProfileFlow&?,
+    helpers: i64[>..]&?,
+    steps: const i64[:],
+    recording: bool,
+    optimize: bool,
+    store: bool,
+    checked: bool,
+    controls: bool,
+    primary64: bool,
+    fn_lbl: i64,
 ) -> wtype::Error {
     let trap_lbl = traps.bounds;
     let tidx = m.functions[body_idx];
     let fn_ty = m.subtypes[tidx];
     let body = m.bodies[body_idx];
     let total_locs = fn_ty.len1 + body.locals_len;
-
     let first_memory,_ = wdec::mod_memory_type(m,0);
-    let primary64 = first_memory.index_type == wtype::IndexType.I64;
-
-    let fn_lbl = if inline_body { x64_new_label(a) } else { func_lbls[(m.imported_funcs as i64) + body_idx] };
-    x64_bind(a, fn_lbl);
-    a.frame_push = -1;
-    let recording = pgo.path.len != 0;
-    let store = store_stack_trap >= 0;
-    let checked = store || library_stack_trap >= 0;
-    let managed = checked || a.exceptions || a.native_gc;
-    let controls = managed || body.needs_stack_restore;
-    let optimize = !managed && !recording && (!pgo.mixed || pgo.hot[body_idx]);
-    var flow = ProfileFlow {};
-    if recording { x64_count(a, 40 + body_idx * 8); }
-    // The recursive scalar lowering has multiple untracked stack frames.
-    if optimize && !debug_info && x64_try_scalar(a, m, body_idx) { return wtype::err_ok(); }
-
-    var offsets: i32[>..] = [];
-    var local_roots: u32[>..] = [];
-    offsets.push(0);
-    for i in total_locs {
-        let vt = if i < fn_ty.len1 { m.val_types[fn_ty.start1 + i] }
-            else { m.local_types[body.locals_start + i - fn_ty.len1] };
-        offsets.push(offsets[i] + (if vt.kind == wtype::ValKind.V128 { 16 } else { 8 }));
-        if (a.collect >= 0 || a.native_collect >= 0) && wval::traced_value(m,vt) { local_roots.push(offsets[i+1] as u32); }
-    }
     let frame_bytes = offsets[total_locs];
     let param_bytes = offsets[fn_ty.len1];
     let incoming = if a.tail_args > param_bytes { a.tail_args } else { param_bytes };
@@ -374,31 +360,34 @@ fn x64_compile_func(
             a.code.resize(start,0);
         }
     }
-    var vs = X64VState {};
-    if optimize && !debug_info && !inline_body {
-        let min_mem0: u64 = if m.memories.len > 0 && !first_memory.shared {
-            first_memory.limits.min << first_memory.page_size_log2
-        } else { 0 };
-        vs_init(vs, m, body_idx, total_locs, fn_ty.len1, offsets, min_mem0, !host_tail && !pgo.mixed && !recording);
-    }
 
     a.frame_push = a.code.len;
     // Prologue: save RBP, set RBP = RSP, allocate local slots + callee-saved reg slots
     x64_push(a, RBP);
     x64_mov_rr(a, true, RBP, RSP);
-    let save_bytes = (vs.saved_regs.len * 8) as! i32;
+    var save_bytes: i32 = 0;
+    var vs_active = false;
+    let v_init = vs;
+    if v_init {
+        save_bytes = (v_init.saved_regs.len * 8) as! i32;
+        vs_active = v_init.active;
+    }
     let alloc_bytes = frame_bytes + save_bytes;
     if alloc_bytes > 0 {
         x64_sub_ri(a, true, RSP, alloc_bytes);
     }
     if save_bytes > 0 {
-        vs.save_base_disp = 0 - (frame_bytes + 8);
-        vs_emit_save_callee(a, vs);
+        let v_save = vs;
+        if v_save {
+            v_save.save_base_disp = 0 - (frame_bytes + 8);
+            vs_emit_save_callee(a, v_save);
+        }
     }
     // Caller and local slots have the same ordering, including vector halves.
     // Expanded leaves save the caller's frame pointer but have no return PC.
     let arg_base: i32 = if inline_body { 8 } else { 16 };
-    if vs.active {
+    let v_pro = vs;
+    if v_pro && vs_active {
         for i in 0..fn_ty.len1 {
             if offsets[i + 1] - offsets[i] == 16 {
                 let d0 = offsets[i] + 8;
@@ -410,11 +399,11 @@ fn x64_compile_func(
             } else {
                 let src_disp = arg_base + incoming - offsets[i + 1];
                 let dst_disp = 0 - offsets[i + 1];
-                let lr = vs.local_reg[i];
+                let lr = v_pro.local_reg[i];
                 if lr >= 0 {
                     let r = lr as! u8;
                     x64_mov_rm(a, true, r, RBP, src_disp);
-                    if vs.has_clobbers && vs.local_ro[i] {
+                    if v_pro.has_clobbers && v_pro.local_ro[i] {
                         x64_mov_mr(a, true, RBP, dst_disp, r);
                     }
                 } else {
@@ -425,7 +414,7 @@ fn x64_compile_func(
         }
         var zeroed_rax = false;
         for i in fn_ty.len1..total_locs {
-            let lr = vs.local_reg[i];
+            let lr = v_pro.local_reg[i];
             if lr >= 0 {
                 x64_xor_rr(a, false, lr as! u8, lr as! u8);
             } else {
@@ -472,32 +461,30 @@ fn x64_compile_func(
     let cold = store && a.cold.len != 0 && a.cold[body_idx] != 0;
     let outline = store && a.optimize_store && a.collect_nested >= 0 &&
         (cold || many_fixed_sites(m,body_idx,if a.compact_store { 2 } else { 8 }));
-    var helpers: i64[>..] = [];
     var skip_until: i64 = 0;
     var last_guard: i64 = -1;
     var fuel_map = wdec::RootMap { -1,0,0,0 };
-    var steps: i64[>..] = [];
-    if recording && !pgo.small { pgo_unroll(m,body_idx,steps); }
     let count = if steps.len == 0 { body.insns_len } else { steps.len };
     for step in count {
         let ip = if steps.len == 0 { body.insns_start+step } else { steps[step] };
         if ip < skip_until { continue; }
         if optimize && m.insns[ip].opcode == 0x03 && frame_bytes == total_locs * 8 {
-            if vs.active { vs_flush(a, vs, offsets); }
+            let v_lp = vs;
+            if v_lp && vs_active { vs_flush(a, v_lp, offsets); }
             let code_mark = a.code.len;
-            if vs.active {
-                if vs.pinned_locals.len > 0 { vs_spill_caller(a, vs, offsets, true); }
+            if v_lp && vs_active {
+                if v_lp.pinned_locals.len > 0 { vs_spill_caller(a, v_lp, offsets, true); }
                 x64_push(a, R8); x64_push(a, R9); x64_push(a, R10);
             }
             skip_until = x64_try_counted_loop(a, m, ip, body.insns_start + body.insns_len);
             if skip_until > ip {
-                if vs.active {
+                if v_lp && vs_active {
                     x64_pop(a, R10); x64_pop(a, R9); x64_pop(a, R8);
-                    if vs.pinned_locals.len > 0 { vs_reload_caller(a, vs, offsets, true); }
+                    if v_lp.pinned_locals.len > 0 { vs_reload_caller(a, v_lp, offsets, true); }
                 }
                 continue;
             }
-            if vs.active { a.code.resize(code_mark, 0); }
+            if vs_active { a.code.resize(code_mark, 0); }
         }
         var ins = m.insns[ip];
         if steps.len > 0 && ins.opcode == 0x0d && step+1 < steps.len && steps[step+1] != ip+1 { ins.opcode = 0x1a; }
@@ -510,7 +497,11 @@ fn x64_compile_func(
         if a.native_collect >= 0 && !native_gc_map(a,m,ip,native_slot) {
             return wtype::err_new(wtype::ErrorKind.ResourceLimit,"missing native GC root map");
         }
-        if recording { profile_control(pgo,flow,body_idx,op,ins.a); }
+        if recording {
+            let pg = pgo;
+            let fl = flow;
+            if pg && fl { profile_control(pg,fl,body_idx,op,ins.a); }
+        }
         var call_padding: i32 = 0;
         var replaced: u32 = 0;
 
@@ -542,7 +533,8 @@ fn x64_compile_func(
             memory = ins.a;
         }
         if memory != 0 {
-            if vs.active { vs_flush(a, vs, offsets); }
+            let v_m = vs;
+            if v_m && vs_active { vs_flush(a, v_m, offsets); }
             let mt,_ = wdec::mod_memory_type(m,memory);
             memory64 = mt.index_type == wtype::IndexType.I64;
             if store { store_select_memory(a,memory); }
@@ -557,15 +549,16 @@ fn x64_compile_func(
             store_mem_regs(a);
         }
         var vs_reloaded = false;
-        if vs.active && steps.len == 0 {
-            let handled, next_ip = vs_step(a, vs, m, ip, body.insns_start + body.insns_len, offsets, blocks, traps, memory, memory64, spectre, vector_globals, INTEGER_CC, guard_funcs, func_lbls);
+        let v_st = vs;
+        if v_st && vs_active && steps.len == 0 {
+            let handled, next_ip = vs_step(a, v_st, m, ip, body.insns_start + body.insns_len, offsets, blocks, traps, memory, memory64, spectre, vector_globals, INTEGER_CC, guard_funcs, func_lbls, cold_stubs);
             if handled {
                 if next_ip > ip + 1 { skip_until = next_ip; }
                 continue;
             }
-            vs_flush(a, vs, offsets);
-            if vs.pinned_locals.len > 0 && vs_clobbers(ins, m.imported_funcs, vs.callee_saved_calls) {
-                vs_spill_caller(a, vs, offsets, false);
+            vs_flush(a, v_st, offsets);
+            if v_st.pinned_locals.len > 0 && vs_clobbers(ins, m.imported_funcs, v_st.callee_saved_calls) {
+                vs_spill_caller(a, v_st, offsets, false);
                 vs_reloaded = true;
             }
         }
@@ -650,12 +643,15 @@ fn x64_compile_func(
             if controls { store_save_height(a,save_slot,params); }
             x64_test_rr(a, false, RAX, RAX);
             if recording {
-                let yes = x64_new_label(a);
-                x64_jcc(a,CC_NE,yes);
-                x64_count(a,flow.skipped);
-                x64_jmp(a,els);
-                x64_bind(a,yes);
-                x64_count(a,flow.taken);
+                let fl = flow;
+                if fl {
+                    let yes = x64_new_label(a);
+                    x64_jcc(a,CC_NE,yes);
+                    x64_count(a,fl.skipped);
+                    x64_jmp(a,els);
+                    x64_bind(a,yes);
+                    x64_count(a,fl.taken);
+                } else { x64_jcc(a, CC_E, els); }
             } else { x64_jcc(a, CC_E, els); }
             blocks.push(X64Block { opcode: 0x04, start_lbl: -1, else_lbl: els, end_lbl: el, arity: arity, is_loop: false });
         } else if op == 0x05 {
@@ -683,12 +679,15 @@ fn x64_compile_func(
             x64_pop(a, RAX);
             x64_test_rr(a, false, RAX, RAX);
             if recording {
-                let fallthrough = x64_new_label(a);
-                x64_jcc(a, CC_E, fallthrough);
-                x64_count(a,flow.taken);
-                x64_jmp(a, if target.is_loop { target.start_lbl } else { target.end_lbl });
-                x64_bind(a, fallthrough);
-                x64_count(a,flow.skipped);
+                let fl = flow;
+                if fl {
+                    let fallthrough = x64_new_label(a);
+                    x64_jcc(a, CC_E, fallthrough);
+                    x64_count(a,fl.taken);
+                    x64_jmp(a, if target.is_loop { target.start_lbl } else { target.end_lbl });
+                    x64_bind(a, fallthrough);
+                    x64_count(a,fl.skipped);
+                } else { x64_jcc(a, CC_NE, if target.is_loop { target.start_lbl } else { target.end_lbl }); }
             } else { x64_jcc(a, CC_NE, if target.is_loop { target.start_lbl } else { target.end_lbl }); }
         } else if op == 0x0E {
             x64_pop(a, RAX);
@@ -733,7 +732,8 @@ fn x64_compile_func(
             }
             let argc = x64_value_slots(m,m.subtypes[target].start1,m.subtypes[target].len1);
             native_gc_leave(a,native_slot);
-            if vs.saved_regs.len > 0 { vs_emit_restore_callee(a, vs); }
+            let v_tc = vs;
+            if v_tc && v_tc.saved_regs.len > 0 { vs_emit_restore_callee(a, v_tc); }
             x64_tail_frame(a,argc,incoming);
             x64_jmp(a,func_lbls[ins.a]);
         } else if op == 0x10 {
@@ -774,7 +774,8 @@ fn x64_compile_func(
                 x64_mov_rr(a,true,RDI,RAX);
                 let ty = m.subtypes[ins.a];
                 native_gc_leave(a,native_slot);
-                if vs.saved_regs.len > 0 { vs_emit_restore_callee(a, vs); }
+                let v_ti = vs;
+                if v_ti && v_ti.saved_regs.len > 0 { vs_emit_restore_callee(a, v_ti); }
                 x64_tail_frame(a,x64_value_slots(m,ty.start1,ty.len1),incoming);
                 x64_mov_rr(a,true,RAX,RDI);
                 x64_jmp(a,dispatch[ins.a]);
@@ -782,10 +783,13 @@ fn x64_compile_func(
             }
             var likely: i64 = -1;
             if op == 0x11 || op == 0x14 {
-                let site = pgo.next_site;
-                pgo.next_site += 1;
-                if recording { x64_count_target(a, pgo.sites_offset + 64 * site); }
-                if site < pgo.preferred.len && (!pgo.mixed || pgo.hot[body_idx]) { likely = pgo.preferred[site]; }
+                let pg = pgo;
+                if pg {
+                    let site = pg.next_site;
+                    pg.next_site += 1;
+                    if recording { x64_count_target(a, pg.sites_offset + 64 * site); }
+                    if site < pg.preferred.len && (!pg.mixed || pg.hot[body_idx]) { likely = pg.preferred[site]; }
+                }
             }
             if likely >= 0 {
                 let tid, ok = wdec::mod_func_type_idx(m, likely as u32);
@@ -854,12 +858,13 @@ fn x64_compile_func(
             if share && !cold {
                 for ctrl in blocks { if ctrl.is_loop { share = false; break; } }
             }
-            if share {
-                if helpers.len == 0 { helpers.resize(2*m.subtypes.len,-1); }
+            let hl = helpers;
+            if share && hl {
+                if hl.len == 0 { hl.resize(2*m.subtypes.len,-1); }
                 let key = 2*(ins.a as i64)+(op&1);
-                if helpers[key] < 0 { helpers[key] = x64_new_label(a); }
+                if hl[key] < 0 { hl[key] = x64_new_label(a); }
                 x64_mov_ri32(a,R10,struct_bytes(m,m.subtypes[ins.a],field_offsets));
-                x64_call(a,helpers[key]);
+                x64_call(a,hl[key]);
                 a.collect_return = a.code.len;
             } else {
                 store_struct_new(a,m,ins,field_offsets,store_slots[ins.a],canon_count,alloc_fail,traps.bad_call,spectre);
@@ -1315,26 +1320,46 @@ fn x64_compile_func(
         } else if op == 0xFC0A || op == 0xFC0B {
             // memory.copy / memory.fill
             if op == 0xFC0B {
+                // Uses only RAX, RCX, RDI, R11 (no callee-saved regs clobbered).
                 x64_pop(a, RCX); // n
-                x64_pop(a, RDX); // val
-                x64_pop(a, RAX); // dst
-                if !memory64 { x64_mov_rr(a, false, RCX, RCX); x64_mov_rr(a, false, RAX, RAX); }
-                x64_mov_rr(a, true, R8, RAX);
-                x64_add_rr(a, true, R8, RCX);
+                x64_pop(a, RAX); // val (al)
+                x64_pop(a, RDI); // dst
+                if !memory64 { x64_mov_rr(a, false, RCX, RCX); x64_mov_rr(a, false, RDI, RDI); }
+                x64_mov_rr(a, true, R11, RDI);
+                x64_add_rr(a, true, R11, RCX);
                 x64_jcc(a, CC_B, trap_lbl);
-                x64_cmp_rr(a, true, R8, R13);
+                x64_cmp_rr(a, true, R11, R13);
                 x64_jcc(a, CC_A, trap_lbl);
-                let l_lp = x64_new_label(a);
-                let l_dn = x64_new_label(a);
-                x64_bind(a, l_lp);
-                x64_test_rr(a, true, RCX, RCX);
-                x64_jcc(a, CC_E, l_dn);
                 if spectre { store_fence(a); }
-                x64_store_idx8(a, R12, RAX, RDX);
-                x64_add_ri(a, true, RAX, 1);
-                x64_sub_ri(a, true, RCX, 1);
-                x64_jmp(a, l_lp);
-                x64_bind(a, l_dn);
+                x64_add_rr(a, true, RDI, R12);
+                a.code.append("\xf3\xaa"); // rep stosb
+            } else if ins.a == ins.b {
+                // Same-memory copy preserves RSI and uses only RAX/RCX/RDI/R11.
+                x64_pop(a, RCX); // n
+                x64_pop(a, R11); // src
+                x64_pop(a, RDI); // dst
+                if !memory64 {
+                    x64_mov_rr(a, false, RCX, RCX);
+                    x64_mov_rr(a, false, R11, R11);
+                    x64_mov_rr(a, false, RDI, RDI);
+                }
+                x64_mov_rr(a, true, RAX, R11);
+                x64_add_rr(a, true, RAX, RCX);
+                x64_jcc(a, CC_B, trap_lbl);
+                x64_cmp_rr(a, true, RAX, R13);
+                x64_jcc(a, CC_A, trap_lbl);
+                x64_mov_rr(a, true, RAX, RDI);
+                x64_add_rr(a, true, RAX, RCX);
+                x64_jcc(a, CC_B, trap_lbl);
+                x64_cmp_rr(a, true, RAX, R13);
+                x64_jcc(a, CC_A, trap_lbl);
+                if spectre { store_fence(a); }
+                x64_push(a, RSI);
+                x64_mov_rr(a, true, RSI, R11);
+                x64_add_rr(a, true, RSI, R12);
+                x64_add_rr(a, true, RDI, R12);
+                x64_memmove(a);
+                x64_pop(a, RSI);
             } else {
                 x64_pop(a, RCX); // n
                 x64_pop(a, RSI); // src
@@ -1344,20 +1369,18 @@ fn x64_compile_func(
                 if !memory64 || !src64 { x64_mov_rr(a,false,RCX,RCX); }
                 if !src64 { x64_mov_rr(a,false,RSI,RSI); }
                 if !memory64 { x64_mov_rr(a,false,RDI,RDI); }
-                if ins.a != ins.b {
-                    if store { store_memory_desc(a,ins.b,R10); }
-                    else { x64_lea_disp(a,R10,R15,x64_extra_offset(a,ins.b)); }
-                    x64_mov_rm(a,true,R9,R10,8);
-                    x64_mov_rm(a,true,R10,R10,0);
-                }
+                if store { store_memory_desc(a,ins.b,R10); }
+                else { x64_lea_disp(a,R10,R15,x64_extra_offset(a,ins.b)); }
+                x64_mov_rm(a,true,R9,R10,8);
+                x64_mov_rm(a,true,R10,R10,0);
                 x64_mov_rr(a,true,R8,RSI);
                 x64_add_rr(a,true,R8,RCX);
                 x64_jcc(a,CC_B,trap_lbl);
-                x64_cmp_rr(a,true,R8,if ins.a == ins.b { R13 } else { R9 });
+                x64_cmp_rr(a,true,R8,R9);
                 x64_jcc(a,CC_A,trap_lbl);
                 x64_mov_rr(a, true, R8, RDI); x64_add_rr(a, true, R8, RCX); x64_jcc(a, CC_B, trap_lbl); x64_cmp_rr(a, true, R8, R13); x64_jcc(a, CC_A, trap_lbl);
                 if spectre { store_fence(a); }
-                x64_add_rr(a,true,RSI,if ins.a == ins.b { R12 } else { R10 });
+                x64_add_rr(a,true,RSI,R10);
                 x64_add_rr(a,true,RDI,R12);
                 x64_memmove(a);
             }
@@ -1395,7 +1418,8 @@ fn x64_compile_func(
             }
         }
         if vs_reloaded {
-            vs_reload_caller(a, vs, offsets, false);
+            let v_rl = vs;
+            if v_rl { vs_reload_caller(a, v_rl, offsets, false); }
         }
         if memory != 0 {
             if store { store_mem_regs(a); }
@@ -1406,13 +1430,14 @@ fn x64_compile_func(
         }
     }
 
-    if vs.active { vs_flush(a, vs, offsets); }
+    let v_ep = vs;
+    if v_ep && vs_active { vs_flush(a, v_ep, offsets); }
     a.frame_end = a.code.len;
     x64_bind(a, epilogue_lbl);
     native_gc_leave(a,native_slot);
     if result_slots <= 1 {
         if result_slots == 1 { x64_pop(a, RAX); }
-        if vs.saved_regs.len > 0 { vs_emit_restore_callee(a, vs); }
+        if v_ep && v_ep.saved_regs.len > 0 { vs_emit_restore_callee(a, v_ep); }
         a.code.push(0xc9); // leave
         if inline_body {
             if incoming > 0 { x64_add_ri(a,true,RSP,incoming); }
@@ -1422,7 +1447,7 @@ fn x64_compile_func(
         // Copy from high to low addresses in case results overlap the frame.
         if !inline_body { x64_mov_rm(a, true, R11, RBP, 8); }
         x64_mov_rm(a, true, RCX, RBP, 0);
-        if vs.saved_regs.len > 0 { vs_emit_restore_callee(a, vs); }
+        if v_ep && v_ep.saved_regs.len > 0 { vs_emit_restore_callee(a, v_ep); }
         let dest = arg_base + incoming - (result_slots * 8) as i32;
         for i in result_slots {
             let off = ((result_slots - 1 - i) * 8) as i32;
@@ -1444,13 +1469,135 @@ fn x64_compile_func(
         if store { store_unwind_exception(a); }
         else { a.code.push(0xc9); x64_ret(a); }
     }
-    for label,key in helpers {
-        if label < 0 { continue; }
-        x64_bind(a,label);
-        fixed_constructor(a,m,key/2,field_offsets,store_slots[key/2],canon_count,alloc_fail,spectre,key%2 == 1);
+    let hl_end = helpers;
+    if hl_end {
+        for label,key in hl_end {
+            if label < 0 { continue; }
+            x64_bind(a,label);
+            fixed_constructor(a,m,key/2,field_offsets,store_slots[key/2],canon_count,alloc_fail,spectre,key%2 == 1);
+        }
     }
-    if vs.cold_stubs.len > 0 { vs_emit_cold_stubs(a, vs, offsets); }
     return wtype::err_ok();
+}
+
+fn x64_compile_func(
+    a: X64Asm&,
+    m: const wdec::Module&,
+    body_idx: i64,
+    func_lbls: const i64[:],
+    traps: X64Traps,
+    guards: bool,
+    dispatch: i64[>..]&,
+    pgo: Pgo&? = null,
+    vector_globals: const u32[:] = [],
+    store_stack_trap: i64 = -1,
+    fuel_trap: i64 = -1,
+    costs: const u64[:] = [],
+    spectre: bool = false,
+    interrupt_exit: i64 = -1,
+    store_slots: const u32[:] = [],
+    segments: const i64[:] = [],
+    canon_count: u32 = 0,
+    alloc_fail: i64 = -1,
+    field_offsets: const u32[:] = [],
+    inline_body: bool = false,
+    library_stack_trap: i64 = -1,
+    debug_info: bool = false,
+    guard_funcs: const GuardFuncInfo[:] = [],
+    // Callers that did not inspect the whole module must allow host tail calls.
+    host_tail: bool = true,
+    cold_stubs: ColdGuardStub[>..]&? = null,
+) -> wtype::Error {
+    let tidx = m.functions[body_idx];
+    let fn_ty = m.subtypes[tidx];
+    let body = m.bodies[body_idx];
+    let total_locs = fn_ty.len1 + body.locals_len;
+    let first_memory,_ = wdec::mod_memory_type(m,0);
+    let primary64 = first_memory.index_type == wtype::IndexType.I64;
+
+    let fn_lbl = if inline_body { x64_new_label(a) } else { func_lbls[(m.imported_funcs as i64) + body_idx] };
+    x64_bind(a, fn_lbl);
+    a.frame_push = -1;
+    var recording = false;
+    var pgo_mixed = false;
+    var pgo_hot = true;
+    var pgo_small = false;
+    let pg = pgo;
+    if pg {
+        recording = pg.path.len != 0;
+        pgo_mixed = pg.mixed;
+        pgo_small = pg.small;
+        if pgo_mixed { pgo_hot = pg.hot[body_idx]; }
+    }
+    let store = store_stack_trap >= 0;
+    let checked = store || library_stack_trap >= 0;
+    let managed = checked || a.exceptions || a.native_gc;
+    let controls = managed || body.needs_stack_restore;
+    let optimize = !managed && !recording && (!pgo_mixed || pgo_hot);
+    // The recursive scalar lowering has multiple untracked stack frames.
+    if optimize && !debug_info && x64_try_scalar(a, m, body_idx) { return wtype::err_ok(); }
+    if recording { x64_count(a, 40 + body_idx * 8); }
+
+    var use_vs = optimize && !debug_info && !inline_body && (total_locs > 0 || body.insns_len > 12);
+    if use_vs && body.insns_len <= 32 && m.insns[body.insns_start].opcode == 0x03 {
+        let after = x64_is_counted_loop(m, body.insns_start, body.insns_start + body.insns_len);
+        if after > 0 && (body.insns_start + body.insns_len - after) <= 12 { use_vs = false; }
+    }
+    let need_outline = store && a.optimize_store && a.collect_nested >= 0;
+    if !recording && a.collect < 0 && a.native_collect < 0 && !need_outline && total_locs < 64 {
+        var fast_offsets: i32[64] = [0; 64];
+        fast_offsets[0] = 0;
+        for i in total_locs {
+            let vt = if i < fn_ty.len1 { m.val_types[fn_ty.start1 + i] }
+                else { m.local_types[body.locals_start + i - fn_ty.len1] };
+            fast_offsets[i + 1] = fast_offsets[i] + (if vt.kind == wtype::ValKind.V128 { 16 } else { 8 });
+        }
+        let offs = fast_offsets[..total_locs + 1];
+        if use_vs {
+            var vs = X64VState {};
+            let min_mem0: u64 = if m.memories.len > 0 && !first_memory.shared {
+                first_memory.limits.min << first_memory.page_size_log2
+            } else { 0 };
+            vs_init(vs, m, body_idx, total_locs, fn_ty.len1, offs, min_mem0, !host_tail && !pgo_mixed && !recording);
+            return x64_compile_func_body(a, m, body_idx, func_lbls, traps, guards, dispatch, pgo, vector_globals,
+                store_stack_trap, fuel_trap, costs, spectre, interrupt_exit, store_slots, segments, canon_count,
+                alloc_fail, field_offsets, inline_body, library_stack_trap, debug_info, guard_funcs, cold_stubs,
+                offs, [], &vs, null, null, [], recording, optimize, store, checked, controls, primary64, fn_lbl);
+        }
+        return x64_compile_func_body(a, m, body_idx, func_lbls, traps, guards, dispatch, pgo, vector_globals,
+            store_stack_trap, fuel_trap, costs, spectre, interrupt_exit, store_slots, segments, canon_count,
+            alloc_fail, field_offsets, inline_body, library_stack_trap, debug_info, guard_funcs, cold_stubs,
+            offs, [], null, null, null, [], recording, optimize, store, checked, controls, primary64, fn_lbl);
+    }
+
+    var flow = ProfileFlow {};
+    var offsets: i32[>..] = [];
+    var local_roots: u32[>..] = [];
+    offsets.push(0);
+    for i in total_locs {
+        let vt = if i < fn_ty.len1 { m.val_types[fn_ty.start1 + i] }
+            else { m.local_types[body.locals_start + i - fn_ty.len1] };
+        offsets.push(offsets[i] + (if vt.kind == wtype::ValKind.V128 { 16 } else { 8 }));
+        if (a.collect >= 0 || a.native_collect >= 0) && wval::traced_value(m,vt) { local_roots.push(offsets[i+1] as u32); }
+    }
+    var helpers: i64[>..] = [];
+    var steps: i64[>..] = [];
+    if recording && !pgo_small { pgo_unroll(m,body_idx,steps); }
+    if use_vs {
+        var vs = X64VState {};
+        let min_mem0: u64 = if m.memories.len > 0 && !first_memory.shared {
+            first_memory.limits.min << first_memory.page_size_log2
+        } else { 0 };
+        vs_init(vs, m, body_idx, total_locs, fn_ty.len1, offsets, min_mem0, !host_tail && !pgo_mixed && !recording);
+        return x64_compile_func_body(a, m, body_idx, func_lbls, traps, guards, dispatch, pgo, vector_globals,
+            store_stack_trap, fuel_trap, costs, spectre, interrupt_exit, store_slots, segments, canon_count,
+            alloc_fail, field_offsets, inline_body, library_stack_trap, debug_info, guard_funcs, cold_stubs,
+            offsets, local_roots, &vs, &flow, &helpers, steps, recording, optimize, store, checked, controls, primary64, fn_lbl);
+    }
+    return x64_compile_func_body(a, m, body_idx, func_lbls, traps, guards, dispatch, pgo, vector_globals,
+        store_stack_trap, fuel_trap, costs, spectre, interrupt_exit, store_slots, segments, canon_count,
+        alloc_fail, field_offsets, inline_body, library_stack_trap, debug_info, guard_funcs, cold_stubs,
+        offsets, local_roots, null, &flow, &helpers, steps, recording, optimize, store, checked, controls, primary64, fn_lbl);
 }
 
 fn eval_simple_const_u64(m: const wdec::Module&, expr: wdec::ExprSpan) -> u64 {
@@ -1685,6 +1832,7 @@ fn x64_init_memory(a: X64Asm&, m: const wdec::Module&, guards: bool, trap_lbl: i
     let library = limit_trap >= 0;
     let shift: u8 = if m.memories.len > 0 { m.memories[0].page_size_log2 } else { 16 };
     let init_pages: u64 = if m.memories.len == 0 { 0 } else { m.memories[0].limits.min };
+    var reserve_bytes: u64 = 0;
     if library {
         if m.memories.len == 0 || (!guards && m.memories[0].limits.has_max && m.memories[0].limits.max == 0) {
             x64_mov_ri32(a,R12,0);
@@ -1708,7 +1856,7 @@ fn x64_init_memory(a: X64Asm&, m: const wdec::Module&, guards: bool, trap_lbl: i
             }
             if init_pages > max_pages { max_pages = init_pages; }
         }
-        let reserve_bytes: u64 = (if max_pages > 0 { max_pages } else { 1 }) << shift;
+        reserve_bytes = (if max_pages > 0 { max_pages } else { 1 }) << shift;
         x64_mov_ri64(a, RAX, max_pages);
         x64_mov_mr(a, true, R15, 8, RAX);
         x64_mov_ri64(a, RSI, if guards { reserve_bytes + 131072 } else { reserve_bytes });
@@ -1716,10 +1864,12 @@ fn x64_init_memory(a: X64Asm&, m: const wdec::Module&, guards: bool, trap_lbl: i
     x64_mov_ri64(a, RAX, init_pages);
     x64_mov_mr(a, true, R15, 0, RAX);
     // With guards, reserve PROT_NONE on both sides and past the current
-    // end. Keep the explicit Wasm bounds checks for precise guest traps.
+    // end. For private hosts, map the MAP_NORESERVE interior RW up front and
+    // apply PROT_NONE only to the two 64 KiB boundary guard pages.
+    let precommit_rw = guards && private_host && !library && reserve_bytes > 0;
     x64_mov_ri32(a, RAX, 9);
     x64_xor_rr(a, false, RDI, RDI);
-    x64_mov_ri32(a, RDX, if guards { 0 } else { 3 });
+    x64_mov_ri32(a, RDX, if guards && !precommit_rw { 0 } else { 3 });
     x64_mov_ri32(a, R10, if private_host { 0x4022 } else { 0x22 }); // MAP_NORESERVE for sparse host regions
     x64_mov_ri64(a, R8, 0xFFFFFFFFFFFFFFFF);
     x64_xor_rr(a, false, R9, R9);
@@ -1735,11 +1885,39 @@ fn x64_init_memory(a: X64Asm&, m: const wdec::Module&, guards: bool, trap_lbl: i
     }
     x64_mov_ri64(a, R13, init_pages << shift);
     if guards {
-        x64_add_ri(a, true, R12, 65536);
-        if init_pages > 0 {
+        if precommit_rw {
+            // Lower 64 KiB PROT_NONE guard page.
+            x64_mov_ri32(a, RAX, 10);
             x64_mov_rr(a, true, RDI, R12);
-            x64_mov_rr(a, true, RSI, R13);
-            x64_mprotect_rw(a, trap_lbl);
+            x64_mov_ri32(a, RSI, 65536);
+            x64_xor_rr(a, false, RDX, RDX);
+            x64_syscall(a);
+            x64_test_rr(a, true, RAX, RAX);
+            x64_jcc(a, CC_NE, trap_lbl);
+            x64_add_ri(a, true, R12, 65536);
+            // Upper 64 KiB PROT_NONE guard page.
+            x64_mov_ri32(a, RAX, 10);
+            x64_mov_ri64(a, RDI, reserve_bytes);
+            x64_add_rr(a, true, RDI, R12);
+            x64_mov_ri32(a, RSI, 65536);
+            x64_xor_rr(a, false, RDX, RDX);
+            x64_syscall(a);
+            x64_test_rr(a, true, RAX, RAX);
+            x64_jcc(a, CC_NE, trap_lbl);
+            // Disable Transparent Huge Pages on sparse Goose regions so touching
+            // a single 4 KiB page does not zero-fault a 2 MiB huge page.
+            x64_mov_ri32(a, RAX, 28); // SYS_madvise
+            x64_mov_rr(a, true, RDI, R12);
+            x64_mov_ri64(a, RSI, reserve_bytes);
+            x64_mov_ri32(a, RDX, 15); // MADV_NOHUGEPAGE
+            x64_syscall(a);
+        } else {
+            x64_add_ri(a, true, R12, 65536);
+            if init_pages > 0 {
+                x64_mov_rr(a, true, RDI, R12);
+                x64_mov_rr(a, true, RSI, R13);
+                x64_mprotect_rw(a, trap_lbl);
+            }
         }
     }
 }
@@ -1840,15 +2018,14 @@ fn x64_link_support(a: X64Asm&, bytes: const u8[:], traps: X64Traps, exit_lbl: i
         }
     }
     var dispatch: i64[>..] = [];
-    var private_pgo = Pgo {};
     for i in lib.bodies.len {
-        let e = x64_compile_func(a, lib, i, labels, traps, false, dispatch, private_pgo);
+        let e = x64_compile_func(a, lib, i, labels, traps, false, dispatch, null);
         if !wtype::err_is_ok(e) { return e; }
     }
     return wtype::err_ok();
 }
 
-fn compile_x64_elf(m: const wdec::Module&, cdylib: bool, guards: bool, support: const u8[:], process_lib: const u8[:], pgo: Pgo&, out: u8[>..]&, spectre: bool = false, debug_info: bool = false, small: bool = false) -> wtype::Error {
+fn compile_x64_elf(m: const wdec::Module&, cdylib: bool, guards: bool, support: const u8[:], process_lib: const u8[:], pgo: Pgo&?, out: u8[>..]&, spectre: bool = false, debug_info: bool = false, small: bool = false) -> wtype::Error {
     compile_x64_with_linker(m,cdylib,guards,support,process_lib,pgo,out,"","",spectre,debug_info,small) { asm, module, imp, trap, init, functions => -1 as i64 }
 }
 
@@ -1914,178 +2091,101 @@ fn x64_view_worker(a: X64Asm&, m: const wdec::Module&, entry: i64, target: i64, 
     return command;
 }
 
-// The build-only embedding linker supplies its own import resolver.
-// Public wtime-aot never links native C pointer operations.
-fn compile_x64_with_linker<Bind>(m: const wdec::Module&, cdylib: bool, guards: bool,
-    support: const u8[:], process_lib: const u8[:], pgo: Pgo&, out: u8[>..]&,
-    direct_name: const u8[:], direct_code: const u8[:], spectre: bool, debug_info: bool = false, small: bool = false) -> wtype::Error {
-    let embedding = direct_code.len > 0;
-    let library = cdylib && !embedding;
-    var roles: u8[>..] = [];
-    if library {
-        if m.imported_funcs != m.imports.len { return wtype::err_new(wtype::ErrorKind.Link,"x64 library requires function imports"); }
-        let views = library_views(m,roles);
-        if !wtype::err_is_ok(views) { return views; }
+fn x64_module_has_gc(m: const wdec::Module&) -> bool {
+    for ins in m.insns {
+        if (ins.opcode >> 8) == 0xfb { return true; }
     }
-    var a = X64Asm {};
+    return false;
+}
 
-    // Allocate labels for all functions (imports + defined)
-    let total_funcs: i64 = wdec::mod_total_funcs(m);
-    var func_lbls: i64[>..] = [];
-    for _ in 0..total_funcs {
-        func_lbls.push(x64_new_label(a));
-    }
-
-    let entry_lbl = x64_new_label(a);
-    var worker: i64 = -1;
-    var thread: i64 = -1;
-    if guards && !cdylib && m.memories.len == 1 && m.memories[0].page_size_log2 == 16 {
-        for imp in m.imports {
-            if wdec::mod_slice(m,imp.module_span) != "env" || wdec::mod_slice(m,imp.name_span) != "wt_view_spawn" { continue; }
-            for ex in m.exports {
-                if ex.kind != wtype::ExternalKind.Func || ex.index < m.imported_funcs
-                    || wdec::mod_slice(m,ex.name) != "_start" { continue; }
-                let idx,_ = wdec::mod_func_type_idx(m,ex.index);
-                let sig = m.subtypes[idx];
-                if sig.len1 == 0 && sig.len2 == 0 { worker = func_lbls[ex.index]; }
-            }
-        }
-        if worker >= 0 && supports_memory_workers(process_lib) { thread = x64_new_label(a); }
-    }
-    let normal_exit = host_exit(a, !cdylib);
-    let exit_lbl = if thread >= 0 { view_thread_exit(a,normal_exit) } else { normal_exit };
-    let landing = if library { x64_new_label(a) } else { -1 };
-    let stack_trap = if library { xl_trap(a,landing,8) } else { -1 };
-    let host_trap = if library { xl_trap(a,landing,19) } else { -1 };
-    let too_large = if library { xl_trap(a,landing,9) } else { -1 };
-    let limit_trap = if library { xl_trap(a,landing,11) } else { -1 };
-    let trap_lbl = if library { xl_trap(a,landing,2) } else { x64_emit_trap_stub(a, exit_lbl, "Trap: out of bounds\n") };
-    let traps = X64Traps {
-        bounds: trap_lbl,
-        overflow: if library { xl_trap(a,landing,6) } else { x64_emit_trap_stub(a, exit_lbl, "Trap: integer overflow\n") },
-        divide: if library { xl_trap(a,landing,5) } else { x64_emit_trap_stub(a, exit_lbl, "Trap: integer divide by zero\n") },
-        table_bounds: if library { xl_trap(a,landing,3) } else { x64_emit_trap_stub(a, exit_lbl, "Trap: table out of bounds\n") },
-        bad_call: if library { xl_trap(a,landing,4) } else { x64_emit_trap_stub(a, exit_lbl, "Trap: indirect call type mismatch\n") },
-        unreachable: if library { xl_trap(a,landing,1) } else { x64_emit_trap_stub(a, exit_lbl, "Trap: unreachable\n") },
-        invalid_conversion: if library { xl_trap(a,landing,7) } else { x64_emit_trap_stub(a, exit_lbl, "Trap: invalid integer conversion\n") },
-        // The original executable reports protocol message 13 here.
-        unaligned: if library { xl_trap(a,landing,13) } else { x64_emit_trap_stub(a,exit_lbl,"module does not export _start\n") },
-    };
-    let allocation = if library { xl_trap(a,landing,12) } else { trap_lbl };
-    let wasi_exit_lbl = x64_emit_wasi_proc_exit(a, exit_lbl);
-    let goose_stdout_lbl = x64_emit_goose_write(a, 1, trap_lbl);
-    let goose_stderr_lbl = x64_emit_goose_write(a, 2, trap_lbl);
-
-    var numbers = SupportCode {};
-    var wrappers: i64[>..] = [];
+fn x64_needs_support(m: const wdec::Module&, cdylib: bool, embedding: bool, library: bool) -> bool {
     for imp in m.imports {
-        if !library && number_import(wdec::mod_slice(m, imp.module_span), wdec::mod_slice(m, imp.name_span)) {
-            let e = x64_link_support(a, support, traps, exit_lbl, numbers, false, m, func_lbls, wrappers);
-            if !wtype::err_is_ok(e) { return e; }
-            break;
-        }
+        let mod_name = wdec::mod_slice(m, imp.module_span);
+        let name = wdec::mod_slice(m, imp.name_span);
+        if !library && number_import(mod_name, name) { return true; }
+        if (!cdylib || embedding) && mod_name == "env" && process_import(name) { return true; }
     }
+    return false;
+}
 
-    if !cdylib || embedding {
-        for imp in m.imports {
-            if wdec::mod_slice(m, imp.module_span) == "env" && process_import(wdec::mod_slice(m, imp.name_span)) {
-                var os = SupportCode {};
-                let e = x64_link_support(a, process_lib, traps, exit_lbl, os, true, m, func_lbls, wrappers,thread);
-                if !wtype::err_is_ok(e) { return e; }
-                break;
-            }
-        }
-    }
-    let library_init = if cdylib { x64_new_label(a) } else { -1 };
-    if m.imported_tags != 0 { return wtype::err_new(wtype::ErrorKind.Link,"tag imports require a Store"); }
-    a.exceptions = m.tags.len != 0;
-    a.uncaught = traps.unreachable;
-    // Bind import stubs
-    var imp_f_idx: i64 = 0;
-    var sparse_host = false;
-    var direct_cli = false;
-    var store_host = false;
-    for imp, i in m.imports {
-        if imp.kind == wdec::ImportKindTag.Func || imp.kind == wdec::ImportKindTag.ExactFunc {
-            if library {
-                x64_bind(a,func_lbls[imp_f_idx]);
-                if !xl_callback(a,m,imp,imp_f_idx as u32,host_trap,roles) {
-                    return wtype::err_new(wtype::ErrorKind.Link,"unsupported x64 library callback signature");
-                }
-                imp_f_idx += 1;
-                continue;
-            }
-            // Only the private Linux support library can resolve this import.
-            if guards && i < wrappers.len && wrappers[i] >= 0 {
-                let name = wdec::mod_slice(m, imp.name_span);
-                if name == "wt_store_enter" || name == "wt_cli_input" { sparse_host = true; }
-                if name == "wt_cli_input" { direct_cli = true; }
-                if name == "wt_store_enter" { store_host = true; }
-            }
-            var stub_lbl = Bind(a,m,imp,trap_lbl,library_init,func_lbls);
-            if stub_lbl < 0 {
-                stub_lbl = if i < wrappers.len && wrappers[i] >= 0 { wrappers[i] } else { x64_emit_import_stub(a, m, imp, trap_lbl, exit_lbl, wasi_exit_lbl, goose_stdout_lbl, goose_stderr_lbl, numbers) };
-            }
-            x64_bind(a, func_lbls[imp_f_idx]);
-            x64_jmp(a, stub_lbl);
-            imp_f_idx += 1;
-        }
-    }
-
-    if m.imported_tables != 0 { return wtype::err_new(wtype::ErrorKind.Link, "x64 requires locally defined tables"); }
+fn compile_x64_emit_all(
+    a: X64Asm&,
+    m: const wdec::Module&,
+    cdylib: bool,
+    guards: bool,
+    embedding: bool,
+    library: bool,
+    pgo: Pgo&?,
+    out: u8[>..]&,
+    direct_name: const u8[:],
+    direct_code: const u8[:],
+    spectre: bool,
+    debug_info: bool,
+    small: bool,
+    func_lbls: const i64[:],
+    entry_lbl: i64,
+    worker: i64,
+    thread: i64,
+    exit_lbl: i64,
+    landing: i64,
+    stack_trap: i64,
+    too_large: i64,
+    limit_trap: i64,
+    trap_lbl: i64,
+    traps: X64Traps,
+    allocation: i64,
+    library_init: i64,
+    sparse_host: bool,
+    direct_cli: bool,
+    store_host: bool,
+    roles: const u8[:],
+    vectors: const u32[:],
+    segments: const i64[:],
+    context_bytes: u32,
+    heap: StorePlan&?,
+    debug: GuestDebug&?,
+) -> wtype::Error {
     var dispatch: i64[>..] = [];
-    var vectors: u32[>..] = [];
-    let base: u32 = if cdylib { 128 } else { 1024 };
-    var segments: i64[>..] = [];
-    a.native_program = !cdylib;
-    var heap = StorePlan {};
-    if !x64_heap_plan(a,m,heap) {
-        return wtype::err_new(wtype::ErrorKind.Link,"unsupported x64 heap layout");
-    }
-    if !x64_segments(a,m,segments,heap.elem_offsets) {
-        return wtype::err_new(wtype::ErrorKind.Link,"unsupported x64 passive element initializer");
-    }
-    let scalar_end = segment_base(a,m)+(segments.len as u32);
-    var context_bytes = x64_global_layout(m,base,scalar_end,vectors);
-    if a.native_gc {
-        heap.vectors.append(vectors);
-        context_bytes = (context_bytes+7)&0xfffffff8;
-        a.gc_state = context_bytes as i32;
-        a.gc_elements = a.gc_state+8;
-        context_bytes += 24;
-        if m.root_maps_complete { a.native_collect = x64_new_label(a); }
-    }
-    if a.exceptions {
-        a.exception_full = allocation;
-        a.exception_offset = context_bytes as i32;
-        context_bytes += 8;
-    }
-    if !cdylib && m.memories.len > 1 {
-        context_bytes += 24*(m.memories.len as u32);
-        a.extra_end = (context_bytes as i32)-24;
-    }
-    let context_limit = if roles.len > 1 { xl_view_offset((roles.len-1) as u32) } else { 16384 };
-    if cdylib && (context_bytes as i64) > context_limit { return wtype::err_new(wtype::ErrorKind.ResourceLimit,"x64 library global area too large"); }
-    for i in m.imported_globals {
-        if vectors[i] != 0 { return wtype::err_new(wtype::ErrorKind.Link,"vector global import requires a Store"); }
-    }
-    var debug = GuestDebug {};
     // The standalone argv slot is unused in a Library Protocol context.
     if cdylib { a.profile_base = 24; }
-    var guard_funcs: GuardFuncInfo[>..] = [];
+    let precommit_host = guards && !library && (if cdylib { embedding } else { sparse_host });
+    let grow_guards = guards && !precommit_host;
     let host_tail = vs_has_host_tail(m);
-    if !host_tail && !a.exceptions && !a.native_gc && pgo.path.len == 0 && !pgo.mixed && !debug_info {
-        vs_detect_guard_funcs(m, vectors, guard_funcs);
+    var has_pgo_rec = false;
+    var has_pgo_mixed = false;
+    let pg_check = pgo;
+    if pg_check {
+        has_pgo_rec = pg_check.path.len != 0;
+        has_pgo_mixed = pg_check.mixed;
     }
-    for ordinal in m.bodies.len {
-        let bi = pgo_body(pgo,ordinal);
-        let entry = a.code.len;
-        let e = x64_compile_func(a, m, bi, func_lbls, traps, guards, dispatch, pgo,vectors,
-            -1,-1,[],spectre,-1,heap.slots,segments,0,allocation,heap.fields,false,stack_trap,debug_info,guard_funcs,host_tail);
-        if !wtype::err_is_ok(e) { return e; }
-        if debug_info {
-            guest_x64_frame(debug,entry,a.frame_push,a.frame_end,a.code.len,
-                m.imported_funcs+(bi as u32),m.bodies[bi].body_span.start as i64);
+    let empty_u32: u32[0] = [];
+    let slots: const u32[:] = if heap { heap.slots } else { empty_u32 };
+    let fields: const u32[:] = if heap { heap.fields } else { empty_u32 };
+    if m.bodies.len >= 4 && !host_tail && !a.exceptions && !a.native_gc && !has_pgo_rec && !has_pgo_mixed && !debug_info {
+        var guard_funcs: GuardFuncInfo[>..] = [];
+        vs_detect_guard_funcs(m, vectors, guard_funcs);
+        var all_cold_stubs: ColdGuardStub[>..] = [];
+        for ordinal in m.bodies.len {
+            let pg_ord = pgo;
+            let bi = if pg_ord { pgo_body(pg_ord, ordinal) } else { ordinal };
+            let e = x64_compile_func(a, m, bi, func_lbls, traps, grow_guards, dispatch, pgo, vectors,
+                -1,-1,[],spectre,-1,slots,segments,0,allocation,fields,false,stack_trap,debug_info,guard_funcs,host_tail,&all_cold_stubs);
+            if !wtype::err_is_ok(e) { return e; }
+        }
+        if all_cold_stubs.len > 0 { vs_emit_cold_stubs(a, all_cold_stubs); }
+    } else {
+        for ordinal in m.bodies.len {
+            let pg_ord = pgo;
+            let bi = if pg_ord { pgo_body(pg_ord, ordinal) } else { ordinal };
+            let entry = a.code.len;
+            let e = x64_compile_func(a, m, bi, func_lbls, traps, grow_guards, dispatch, pgo, vectors,
+                -1,-1,[],spectre,-1,slots,segments,0,allocation,fields,false,stack_trap,debug_info,[],host_tail,null);
+            if !wtype::err_is_ok(e) { return e; }
+            let dg = debug;
+            if debug_info && dg {
+                guest_x64_frame(dg,entry,a.frame_push,a.frame_end,a.code.len,
+                    m.imported_funcs+(bi as u32),m.bodies[bi].body_span.start as i64);
+            }
         }
     }
 
@@ -2096,7 +2196,8 @@ fn compile_x64_with_linker<Bind>(m: const wdec::Module&, cdylib: bool, guards: b
         }
     }
 
-    native_gc_emit(a,m,heap);
+    let hp_emit = heap;
+    if hp_emit { native_gc_emit(a,m,hp_emit); }
     if cdylib {
         // The constructor passes a fresh R15 context. Direct exports use
         // their persistent context and initialize it lazily on first call.
@@ -2119,10 +2220,13 @@ fn compile_x64_with_linker<Bind>(m: const wdec::Module&, cdylib: bool, guards: b
         x64_mov_mr(a, true, R15, 40, R13);
 
         x64_init_extra(a,m,roles,allocation);
-        if !x64_heap_init(a,m,heap,traps,allocation,spectre) { return wtype::err_new(wtype::ErrorKind.Link,"unsupported x64 heap initializer"); }
+        if hp_emit {
+            if !x64_heap_init(a,m,hp_emit,traps,allocation,spectre) { return wtype::err_new(wtype::ErrorKind.Link,"unsupported x64 heap initializer"); }
+        }
         if !a.native_gc { x64_init_globals(a,m,vectors); }
         x64_init_data(a,m,true,trap_lbl);
-        if pgo.path.len != 0 { x64_profile_init(a,pgo,allocation,true); }
+        let pg_ci = pgo;
+        if pg_ci && pg_ci.path.len != 0 { x64_profile_init(a,pg_ci,allocation,true); }
         x64_init_drop_flags(a,m);
         x64_mov_ri32(a, RAX, 1);
         x64_mov_mr(a, true, R15, 48, RAX);
@@ -2155,7 +2259,13 @@ fn compile_x64_with_linker<Bind>(m: const wdec::Module&, cdylib: bool, guards: b
             xl_status(a,8);
             syms[syms.len-1].size = (a.code.len as u64)-syms[syms.len-1].code_off;
         } else {
-            xl_library(a,m,func_lbls,guards,init_lbl,landing,exit_lbl,roles,sym_names,syms,pgo);
+            let pg_lib = pgo;
+            if pg_lib {
+                xl_library(a,m,func_lbls,guards,init_lbl,landing,exit_lbl,roles,sym_names,syms,pg_lib);
+            } else {
+                var empty_pgo = Pgo {};
+                xl_library(a,m,func_lbls,guards,init_lbl,landing,exit_lbl,roles,sym_names,syms,empty_pgo);
+            }
         }
 
         for ex in m.exports {
@@ -2236,10 +2346,15 @@ fn compile_x64_with_linker<Bind>(m: const wdec::Module&, cdylib: bool, guards: b
             }
         }
 
-        let frame = guest_frames(debug,a.rodata);
+        let dg_cd = debug;
+        let frame = if dg_cd { guest_frames(dg_cd,a.rodata) } else { -1 };
         let c_code_vaddr, c_ro_vaddr, c_bss_vaddr = cdylib_layout(a.code.len as u64, a.rodata.len as u64, sym_names.len, syms.len,library && guards);
         x64_patch_fixups_pic(a, c_code_vaddr, c_ro_vaddr, c_bss_vaddr);
-        emit_cdylib_elf64(EM_X86_64, a.code, a.rodata, sym_names, syms, out,library && guards,debug.defs,frame,small);
+        if dg_cd {
+            emit_cdylib_elf64(EM_X86_64, a.code, a.rodata, sym_names, syms, out,library && guards,dg_cd.defs,frame,small);
+        } else {
+            emit_cdylib_elf64(EM_X86_64, a.code, a.rodata, sym_names, syms, out,library && guards,[],frame,small);
+        }
         return wtype::err_ok();
     }
 
@@ -2265,13 +2380,16 @@ fn compile_x64_with_linker<Bind>(m: const wdec::Module&, cdylib: bool, guards: b
     x64_init_drop_flags(a,m);
 
     // Initialize globals
-    if !x64_heap_init(a,m,heap,traps,allocation,spectre) { return wtype::err_new(wtype::ErrorKind.Link,"unsupported x64 heap initializer"); }
+    if hp_emit {
+        if !x64_heap_init(a,m,hp_emit,traps,allocation,spectre) { return wtype::err_new(wtype::ErrorKind.Link,"unsupported x64 heap initializer"); }
+    }
     if !a.native_gc { x64_init_globals(a,m,vectors); }
 
     x64_init_data(a,m,false,trap_lbl);
 
     // Run the start section during instantiation, then invoke the command export if present.
-    if pgo.path.len != 0 { x64_profile_init(a, pgo, trap_lbl); }
+    let pg_st = pgo;
+    if pg_st && pg_st.path.len != 0 { x64_profile_init(a, pg_st, trap_lbl); }
     host_timestamp(a, START_NS);
     if m.has_start {
         x64_call(a, func_lbls[m.start_func]);
@@ -2288,17 +2406,289 @@ fn compile_x64_with_linker<Bind>(m: const wdec::Module&, cdylib: bool, guards: b
         else { x64_xor_rr(a,false,RDI,RDI); }
         break;
     }
-    if pgo.path.len != 0 { x64_profile_finish(a, pgo); }
+    if pg_st && pg_st.path.len != 0 { x64_profile_finish(a, pg_st); }
     x64_jmp(a, exit_lbl);
 
     // Compute rodata vaddr, patch all fixups, and emit final ELF64
-    let frame = guest_frames(debug,a.rodata);
+    let dg_st = debug;
+    let frame = if dg_st { guest_frames(dg_st,a.rodata) } else { -1 };
     let pack = small && !a.signal_state;
     let ro_off = static_ro_offset(a.code.len as u64,a.rodata.len as u64,pack);
     let ro_vaddr = ELF_BASE_VADDR + ro_off;
     let state: u64 = if a.signal_state { align_up(ro_vaddr+(a.rodata.len as u64),0x1000) } else { 0 };
     x64_patch_fixups_pic(a, ELF_BASE_VADDR + ELF_CODE_OFFSET, ro_vaddr, state);
-    let _ = emit_static_elf64(EM_X86_64, a.code, a.rodata, a.labels[entry_lbl] as u64, out,debug.defs,frame,pack,
-        if a.signal_state { 96 } else { 0 });
+    if dg_st {
+        let _ = emit_static_elf64(EM_X86_64, a.code, a.rodata, a.labels[entry_lbl] as u64, out,dg_st.defs,frame,pack,
+            if a.signal_state { 96 } else { 0 });
+    } else {
+        let _ = emit_static_elf64(EM_X86_64, a.code, a.rodata, a.labels[entry_lbl] as u64, out,[],frame,pack,
+            if a.signal_state { 96 } else { 0 });
+    }
     return wtype::err_ok();
+}
+
+fn compile_x64_after_imports(
+    a: X64Asm&,
+    m: const wdec::Module&,
+    cdylib: bool,
+    guards: bool,
+    embedding: bool,
+    library: bool,
+    pgo: Pgo&?,
+    out: u8[>..]&,
+    direct_name: const u8[:],
+    direct_code: const u8[:],
+    spectre: bool,
+    debug_info: bool,
+    small: bool,
+    func_lbls: const i64[:],
+    entry_lbl: i64,
+    worker: i64,
+    thread: i64,
+    exit_lbl: i64,
+    landing: i64,
+    stack_trap: i64,
+    too_large: i64,
+    limit_trap: i64,
+    trap_lbl: i64,
+    traps: X64Traps,
+    allocation: i64,
+    library_init: i64,
+    sparse_host: bool,
+    direct_cli: bool,
+    store_host: bool,
+    roles: const u8[:],
+) -> wtype::Error {
+    if m.imported_tables != 0 { return wtype::err_new(wtype::ErrorKind.Link, "x64 requires locally defined tables"); }
+    let base: u32 = if cdylib { 128 } else { 1024 };
+    a.native_program = !cdylib;
+    let has_gc = x64_module_has_gc(m);
+    let has_globals = m.globals.len != 0 || m.imported_globals != 0;
+    let has_segs = m.elements.len != 0 || m.data.len != 0;
+    if !has_gc && !has_globals && !has_segs && !debug_info {
+        var context_bytes = segment_base(a,m);
+        if a.exceptions {
+            a.exception_full = allocation;
+            a.exception_offset = context_bytes as i32;
+            context_bytes += 8;
+        }
+        if !cdylib && m.memories.len > 1 {
+            context_bytes += 24*(m.memories.len as u32);
+            a.extra_end = (context_bytes as i32)-24;
+        }
+        let context_limit = if roles.len > 1 { xl_view_offset((roles.len-1) as u32) } else { 16384 };
+        if cdylib && (context_bytes as i64) > context_limit { return wtype::err_new(wtype::ErrorKind.ResourceLimit,"x64 library global area too large"); }
+        return compile_x64_emit_all(a, m, cdylib, guards, embedding, library, pgo, out, direct_name, direct_code,
+            spectre, debug_info, small, func_lbls, entry_lbl, worker, thread, exit_lbl, landing, stack_trap,
+            too_large, limit_trap, trap_lbl, traps, allocation, library_init, sparse_host, direct_cli, store_host,
+            roles, [], [], context_bytes, null, null);
+    }
+
+    var vectors: u32[>..] = [];
+    var segments: i64[>..] = [];
+    var heap = StorePlan {};
+    if has_gc {
+        if !x64_heap_plan(a,m,heap) {
+            return wtype::err_new(wtype::ErrorKind.Link,"unsupported x64 heap layout");
+        }
+    }
+    if !x64_segments(a,m,segments,heap.elem_offsets) {
+        return wtype::err_new(wtype::ErrorKind.Link,"unsupported x64 passive element initializer");
+    }
+    let scalar_end = segment_base(a,m)+(segments.len as u32);
+    var context_bytes = x64_global_layout(m,base,scalar_end,vectors);
+    if a.native_gc {
+        heap.vectors.append(vectors);
+        context_bytes = (context_bytes+7)&0xfffffff8;
+        a.gc_state = context_bytes as i32;
+        a.gc_elements = a.gc_state+8;
+        context_bytes += 24;
+        if m.root_maps_complete { a.native_collect = x64_new_label(a); }
+    }
+    if a.exceptions {
+        a.exception_full = allocation;
+        a.exception_offset = context_bytes as i32;
+        context_bytes += 8;
+    }
+    if !cdylib && m.memories.len > 1 {
+        context_bytes += 24*(m.memories.len as u32);
+        a.extra_end = (context_bytes as i32)-24;
+    }
+    let context_limit = if roles.len > 1 { xl_view_offset((roles.len-1) as u32) } else { 16384 };
+    if cdylib && (context_bytes as i64) > context_limit { return wtype::err_new(wtype::ErrorKind.ResourceLimit,"x64 library global area too large"); }
+    for i in m.imported_globals {
+        if vectors[i] != 0 { return wtype::err_new(wtype::ErrorKind.Link,"vector global import requires a Store"); }
+    }
+    if debug_info {
+        var debug = GuestDebug {};
+        return compile_x64_emit_all(a, m, cdylib, guards, embedding, library, pgo, out, direct_name, direct_code,
+            spectre, debug_info, small, func_lbls, entry_lbl, worker, thread, exit_lbl, landing, stack_trap,
+            too_large, limit_trap, trap_lbl, traps, allocation, library_init, sparse_host, direct_cli, store_host,
+            roles, vectors, segments, context_bytes, &heap, &debug);
+    }
+    return compile_x64_emit_all(a, m, cdylib, guards, embedding, library, pgo, out, direct_name, direct_code,
+        spectre, debug_info, small, func_lbls, entry_lbl, worker, thread, exit_lbl, landing, stack_trap,
+        too_large, limit_trap, trap_lbl, traps, allocation, library_init, sparse_host, direct_cli, store_host,
+        roles, vectors, segments, context_bytes, &heap, null);
+}
+
+// The build-only embedding linker supplies its own import resolver.
+// Public wtime-aot never links native C pointer operations.
+fn compile_x64_with_linker<Bind>(m: const wdec::Module&, cdylib: bool, guards: bool,
+    support: const u8[:], process_lib: const u8[:], pgo: Pgo&?, out: u8[>..]&,
+    direct_name: const u8[:], direct_code: const u8[:], spectre: bool, debug_info: bool = false, small: bool = false) -> wtype::Error {
+    let embedding = direct_code.len > 0;
+    let library = cdylib && !embedding;
+    let needs_sup = x64_needs_support(m, cdylib, embedding, library);
+    var a = X64Asm {};
+
+    // Allocate labels for all functions (imports + defined)
+    let total_funcs: i64 = wdec::mod_total_funcs(m);
+    if total_funcs <= 32 {
+        var fast_lbls: i64[32] = [0; 32];
+        for i in 0..total_funcs {
+            fast_lbls[i] = x64_new_label(a);
+        }
+        return compile_x64_with_labels(a, m, cdylib, guards, support, process_lib, pgo, out, direct_name, direct_code,
+            spectre, debug_info, small, embedding, library, needs_sup, fast_lbls[..total_funcs], Bind);
+    }
+    var func_lbls: i64[>..] = [];
+    for _ in 0..total_funcs {
+        func_lbls.push(x64_new_label(a));
+    }
+    return compile_x64_with_labels(a, m, cdylib, guards, support, process_lib, pgo, out, direct_name, direct_code,
+        spectre, debug_info, small, embedding, library, needs_sup, func_lbls, Bind);
+}
+
+fn compile_x64_with_labels<Bind>(
+    a: X64Asm&, m: const wdec::Module&, cdylib: bool, guards: bool,
+    support: const u8[:], process_lib: const u8[:], pgo: Pgo&?, out: u8[>..]&,
+    direct_name: const u8[:], direct_code: const u8[:], spectre: bool, debug_info: bool, small: bool,
+    embedding: bool, library: bool, needs_sup: bool, func_lbls: const i64[:],
+) -> wtype::Error {
+
+    let entry_lbl = x64_new_label(a);
+    var worker: i64 = -1;
+    var thread: i64 = -1;
+    if guards && !cdylib && m.memories.len == 1 && m.memories[0].page_size_log2 == 16 {
+        for imp in m.imports {
+            if wdec::mod_slice(m,imp.module_span) != "env" || wdec::mod_slice(m,imp.name_span) != "wt_view_spawn" { continue; }
+            for ex in m.exports {
+                if ex.kind != wtype::ExternalKind.Func || ex.index < m.imported_funcs
+                    || wdec::mod_slice(m,ex.name) != "_start" { continue; }
+                let idx,_ = wdec::mod_func_type_idx(m,ex.index);
+                let sig = m.subtypes[idx];
+                if sig.len1 == 0 && sig.len2 == 0 { worker = func_lbls[ex.index]; }
+            }
+        }
+        if worker >= 0 && supports_memory_workers(process_lib) { thread = x64_new_label(a); }
+    }
+    let normal_exit = host_exit(a, !cdylib);
+    let exit_lbl = if thread >= 0 { view_thread_exit(a,normal_exit) } else { normal_exit };
+    let landing = if library { x64_new_label(a) } else { -1 };
+    let stack_trap = if library { xl_trap(a,landing,8) } else { -1 };
+    let host_trap = if library { xl_trap(a,landing,19) } else { -1 };
+    let too_large = if library { xl_trap(a,landing,9) } else { -1 };
+    let limit_trap = if library { xl_trap(a,landing,11) } else { -1 };
+    let trap_lbl = if library { xl_trap(a,landing,2) } else { x64_emit_trap_stub(a, exit_lbl, "Trap: out of bounds\n") };
+    let traps = X64Traps {
+        bounds: trap_lbl,
+        overflow: if library { xl_trap(a,landing,6) } else { x64_emit_trap_stub(a, exit_lbl, "Trap: integer overflow\n") },
+        divide: if library { xl_trap(a,landing,5) } else { x64_emit_trap_stub(a, exit_lbl, "Trap: integer divide by zero\n") },
+        table_bounds: if library { xl_trap(a,landing,3) } else { x64_emit_trap_stub(a, exit_lbl, "Trap: table out of bounds\n") },
+        bad_call: if library { xl_trap(a,landing,4) } else { x64_emit_trap_stub(a, exit_lbl, "Trap: indirect call type mismatch\n") },
+        unreachable: if library { xl_trap(a,landing,1) } else { x64_emit_trap_stub(a, exit_lbl, "Trap: unreachable\n") },
+        invalid_conversion: if library { xl_trap(a,landing,7) } else { x64_emit_trap_stub(a, exit_lbl, "Trap: invalid integer conversion\n") },
+        // The original executable reports protocol message 13 here.
+        unaligned: if library { xl_trap(a,landing,13) } else { x64_emit_trap_stub(a,exit_lbl,"module does not export _start\n") },
+    };
+    let allocation = if library { xl_trap(a,landing,12) } else { trap_lbl };
+    let wasi_exit_lbl = x64_emit_wasi_proc_exit(a, exit_lbl);
+    let goose_stdout_lbl = x64_emit_goose_write(a, 1, trap_lbl);
+    let goose_stderr_lbl = x64_emit_goose_write(a, 2, trap_lbl);
+    let library_init = if cdylib { x64_new_label(a) } else { -1 };
+    if m.imported_tags != 0 { return wtype::err_new(wtype::ErrorKind.Link,"tag imports require a Store"); }
+    a.exceptions = m.tags.len != 0;
+    a.uncaught = traps.unreachable;
+
+    if !library && !needs_sup {
+        var numbers = SupportCode {};
+        var imp_f_idx: i64 = 0;
+        for imp in m.imports {
+            if imp.kind == wdec::ImportKindTag.Func || imp.kind == wdec::ImportKindTag.ExactFunc {
+                var stub_lbl = Bind(a,m,imp,trap_lbl,library_init,func_lbls);
+                if stub_lbl < 0 {
+                    stub_lbl = x64_emit_import_stub(a, m, imp, trap_lbl, exit_lbl, wasi_exit_lbl, goose_stdout_lbl, goose_stderr_lbl, numbers);
+                }
+                x64_bind(a, func_lbls[imp_f_idx]);
+                x64_jmp(a, stub_lbl);
+                imp_f_idx += 1;
+            }
+        }
+        return compile_x64_after_imports(a, m, cdylib, guards, embedding, library, pgo, out, direct_name, direct_code,
+            spectre, debug_info, small, func_lbls, entry_lbl, worker, thread, exit_lbl, landing, stack_trap,
+            too_large, limit_trap, trap_lbl, traps, allocation, library_init, false, false, false, []);
+    }
+
+    var roles: u8[>..] = [];
+    if library {
+        if m.imported_funcs != m.imports.len { return wtype::err_new(wtype::ErrorKind.Link,"x64 library requires function imports"); }
+        let views = library_views(m,roles);
+        if !wtype::err_is_ok(views) { return views; }
+    }
+    var numbers = SupportCode {};
+    var wrappers: i64[>..] = [];
+    for imp in m.imports {
+        if !library && number_import(wdec::mod_slice(m, imp.module_span), wdec::mod_slice(m, imp.name_span)) {
+            let e = x64_link_support(a, support, traps, exit_lbl, numbers, false, m, func_lbls, wrappers);
+            if !wtype::err_is_ok(e) { return e; }
+            break;
+        }
+    }
+
+    if !cdylib || embedding {
+        for imp in m.imports {
+            if wdec::mod_slice(m, imp.module_span) == "env" && process_import(wdec::mod_slice(m, imp.name_span)) {
+                var os = SupportCode {};
+                let e = x64_link_support(a, process_lib, traps, exit_lbl, os, true, m, func_lbls, wrappers,thread);
+                if !wtype::err_is_ok(e) { return e; }
+                break;
+            }
+        }
+    }
+    // Bind import stubs
+    var imp_f_idx: i64 = 0;
+    var sparse_host = false;
+    var direct_cli = false;
+    var store_host = false;
+    for imp, i in m.imports {
+        if imp.kind == wdec::ImportKindTag.Func || imp.kind == wdec::ImportKindTag.ExactFunc {
+            if library {
+                x64_bind(a,func_lbls[imp_f_idx]);
+                if !xl_callback(a,m,imp,imp_f_idx as u32,host_trap,roles) {
+                    return wtype::err_new(wtype::ErrorKind.Link,"unsupported x64 library callback signature");
+                }
+                imp_f_idx += 1;
+                continue;
+            }
+            // Only the private Linux support library can resolve this import.
+            if guards && i < wrappers.len && wrappers[i] >= 0 {
+                let name = wdec::mod_slice(m, imp.name_span);
+                if name == "wt_store_enter" || name == "wt_cli_input" { sparse_host = true; }
+                if name == "wt_cli_input" { direct_cli = true; }
+                if name == "wt_store_enter" { store_host = true; }
+            }
+            var stub_lbl = Bind(a,m,imp,trap_lbl,library_init,func_lbls);
+            if stub_lbl < 0 {
+                stub_lbl = if i < wrappers.len && wrappers[i] >= 0 { wrappers[i] } else { x64_emit_import_stub(a, m, imp, trap_lbl, exit_lbl, wasi_exit_lbl, goose_stdout_lbl, goose_stderr_lbl, numbers) };
+            }
+            x64_bind(a, func_lbls[imp_f_idx]);
+            x64_jmp(a, stub_lbl);
+            imp_f_idx += 1;
+        }
+    }
+
+    return compile_x64_after_imports(a, m, cdylib, guards, embedding, library, pgo, out, direct_name, direct_code,
+        spectre, debug_info, small, func_lbls, entry_lbl, worker, thread, exit_lbl, landing, stack_trap,
+        too_large, limit_trap, trap_lbl, traps, allocation, library_init, sparse_host, direct_cli, store_host, roles);
 }

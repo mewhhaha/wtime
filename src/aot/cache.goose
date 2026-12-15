@@ -62,6 +62,40 @@ fn cache_hit(path: const u8[:]) -> bool {
 // The Linux launcher finishes publication with chmod and rename. Pass one
 // opaque filename after the fixed fields so whitespace is always literal.
 fn publish(path: const u8[:], artifact: const u8[:], cached: bool, stage: bool) -> bool {
+    if !cached && !stage {
+        // Direct -o output uses atomic temp-write + rename without fsync,
+        // matching Rust wtime-aot's publication path while preserving dest on failure.
+        if path.len <= 460 {
+            var buf: u8[512] = [0; 512];
+            for i in 0..path.len { buf[i] = path[i]; }
+            var n = path.len;
+            buf[n] = '.'; buf[n + 1] = 't'; buf[n + 2] = 'm'; buf[n + 3] = 'p'; buf[n + 4] = '.';
+            n += 5;
+            var ts = clock_ns() as! u64;
+            var digits: u8[24] = [0; 24];
+            var nd: i64 = 0;
+            if ts == 0 { digits[0] = '0'; nd = 1; }
+            else {
+                while ts > 0 { digits[nd] = (('0' as u64) + (ts % 10)) as! u8; ts /= 10; nd += 1; }
+            }
+            while nd > 0 { nd -= 1; buf[n] = digits[nd]; n += 1; }
+            let tmp = buf[..n];
+            if !write_file(tmp, artifact) { return false; }
+            if !rename_file(tmp, path) {
+                let _ = delete_file(tmp);
+                return false;
+            }
+            return true;
+        }
+        var tmp: u8[>..] = [];
+        format(tmp, path, ".tmp.", clock_ns());
+        if !write_file(tmp, artifact) { return false; }
+        if !rename_file(tmp, path) {
+            let _ = delete_file(tmp);
+            return false;
+        }
+        return true;
+    }
     var dest: u8[>..] = [];
     dest.append(path);
     var token: u8[>..] = [];

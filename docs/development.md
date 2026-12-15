@@ -2032,7 +2032,25 @@ python3 -B scripts/compare.py /path/to/rust/release --runs 9 \
 
 The script rotates execution order and discards two warmups. It reports median elapsed and child CPU time in milliseconds, including process startup. It runs the Goose ELFs directly, checks CLI results against Rust and checks the exit status of both native programs. The native loop tests a case that x64 can reduce to arithmetic, so its time includes very little guest execution. Compare other loop shapes before extrapolating.
 
-* `check` and `exports` validate common bodies directly from the input. Unsupported bodies and failed checks go through the full decoder and validator. `hints` retains instruction offsets.
-* Single-module tools decode into the engine's own storage. Small first memories up to 1 MiB use flat storage and migrate to sparse pages on growth past that bound.
-* The x64 compiler optimizes independent integer inductions and sums in counted loops. It also uses a private register convention for eligible unary recursive functions. The external ABI is unchanged.
+* `check` and `exports` validate common bodies directly from the input using the leaf scanner (`sv_scan_fast`) with pre-packed call signatures and deterministic largest-first parallel scheduling (`sv_body_order`) across worker lanes. Unsupported bodies and failed checks go through the full decoder and validator. `hints` retains instruction offsets.
+* `wtime-cli run` executes small (`<= 4096` B), import-free, single-shot scalar/memory/table modules (including memory64/table64) through the zero-heap-region [direct_run](../src/runtime/direct_run.goose) path after strict validation, falling back to the full `Engine` + `Store` on any trap, fuel limit, error, or unsupported construct.
+* Single-module tools decode into the engine's own storage. Small first `i32` memories up to 1 MiB use flat storage and migrate to sparse pages on growth past that bound; `i64` memories stay sparse. Unthrottled register-bytecode execution runs in the zero-call `fast_exec_core` leaf loop and retires one-shot `FOP_CONTROL` metadata checks after first initialization.
+* The x64 compiler optimizes independent integer inductions and sums in counted loops, uses a private register convention for eligible unary recursive functions, emits `rep stosb` for `memory.fill` and register-preserving `x64_memmove` for same-memory `memory.copy`, places out-of-line guard stubs at the end of `.text`, defers optional `Pgo` / `StorePlan` / `GuestDebug` / `X64VState` allocations until needed, and maps private host linear memories with `MAP_NORESERVE`, boundary guard pages, and `MADV_NOHUGEPAGE`. The external ABI is unchanged.
 * A normal build runs `goosew` with its input cache. It reuses the native executable only when the bootstrap compiler, backend, Wasm and executable contents match the previous build. Use a fresh output directory to time cold builds. An unchanged rebuild measures cache reuse. Edit a source file to measure the cost of recompiling changed code.
+
+Latest Linux x86-64 `scripts/compare.py --runs 9 --module build/wtime-cli.wasm` medians against Rust `2fe6f48` release binaries (all 10 rows faster on both wall and CPU time):
+
+| Benchmark | Rust wall (ms) | Goose wall (ms) | Wall ratio | Rust CPU (ms) | Goose CPU (ms) | CPU ratio |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `memory64` | 0.560 | 0.259 | 0.46x | 0.487 | 0.197 | 0.40x |
+| `check` | 15.216 | 13.461 | 0.88x | 47.055 | 38.906 | 0.83x |
+| `exports` | 14.635 | 12.823 | 0.88x | 46.183 | 38.796 | 0.84x |
+| `loop 1M` | 20.192 | 1.428 | 0.07x | 19.947 | 1.325 | 0.07x |
+| `fib(26)` | 43.097 | 17.810 | 0.41x | 42.532 | 17.626 | 0.41x |
+| `memory 10x64KiB` | 8.814 | 1.473 | 0.17x | 8.655 | 1.359 | 0.16x |
+| `compile loop 50M` | 0.989 | 0.858 | 0.87x | 0.847 | 0.776 | 0.92x |
+| `native loop 50M` | 11.462 | 0.134 | 0.01x | 11.252 | 0.076 | 0.01x |
+| `compile fib(36)` | 1.058 | 0.787 | 0.74x | 1.042 | 0.710 | 0.68x |
+| `native fib(36)` | 63.481 | 38.078 | 0.60x | 62.799 | 37.570 | 0.60x |
+
+Cold build of all 11 Goose targets plus `libwtime_c_api.so` into a fresh output directory completed in `96.72s` (`wtime-cli` + `wtime-aot` incremental rebuild: `2.40s`). Non-reducible native x64 checks against Rust `2fe6f48` measured `0.98x` on a 50M LCG/xorshift loop (`55.39 ms` vs `56.53 ms`) and `1.00x` on a 20M memory64 array write/read pass (`7.16 ms` vs `7.18 ms`).

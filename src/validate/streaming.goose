@@ -52,6 +52,7 @@ root struct FastValCtx {
     ty_r_len: i32[>..] = [],
     ty_ok: bool[>..] = [],
     fn_type_idx: u32[>..] = [],
+    fn_fast_sig: u64[>..] = [],
     sig_tags: u8[>..] = [],
 }
 
@@ -141,6 +142,26 @@ fn sv_init_tables(m: const wdec::Module&, ctx: FastValCtx&) {
     for tidx in m.functions {
         ctx.fn_type_idx.push(tidx);
     }
+    for tidx in ctx.fn_type_idx {
+        let ct = tidx as i64;
+        if ct < ctx.ty_ok.len && ctx.ty_ok[ct] && ctx.ty_p_len[ct] <= 6 && ctx.ty_r_len[ct] <= 2 {
+            let ps = ctx.ty_p_start[ct] as i64;
+            let pl = ctx.ty_p_len[ct] as i64;
+            let rs = ctx.ty_r_start[ct] as i64;
+            let rl = ctx.ty_r_len[ct] as i64;
+            var packed: u64 = ((pl as u64) | ((rl as u64) << 4) | ((1 as u64) << 40));
+            for k in 0..pl {
+                packed |= (ctx.sig_tags[ps + k] as u64) << ((8 + k * 4) as u32);
+            }
+            for k in 0..rl {
+                packed |= (ctx.sig_tags[rs + k] as u64) << ((32 + k * 4) as u32);
+            }
+            ctx.fn_fast_sig.push(packed);
+        } else {
+            ctx.fn_fast_sig.push(0);
+        }
+    }
+    if ctx.ctrls.len < 256 { ctx.ctrls.resize(256, FastCtrl {}); }
 }
 
 fn sv_read_u32_slow(bytes: const u8[:], pos: i64&, end: i64, b0: u8) -> u32, bool {
@@ -344,6 +365,367 @@ fn sv_read_memarg_check(
     return if is64 { SV_I64 } else { SV_I32 }, SV_OK;
 }
 
+// Leaf fast-path scanner for straight-line instructions and void control frames.
+// Kept out of sv_validate_body so all hot loop state stays in pinned registers
+// with zero call clobbers. Returns false to request immediate SV_FALLBACK.
+fn sv_scan_fast(
+    bytes: const u8[:],
+    end: i64,
+    locals: const u8[:],
+    glob_tag: const u8[:],
+    glob_mut: const bool[:],
+    fn_fast_sig: const u64[:],
+    vstack: u8[:],
+    ctrls: FastCtrl[:],
+    mem_tag: u8,
+    allow_bulk: bool,
+    allow_simd: bool,
+    max_ctrl: i64,
+    pos: i64&,
+    vsp: i64&,
+    cur_h: i64&,
+    cur_unreach: bool&,
+    csp: i64&,
+    body_insns: i64&,
+) -> bool {
+    let n_locals = locals.len;
+    let n_globals = glob_tag.len;
+    let n_funcs = fn_fast_sig.len;
+    let capacity = vstack.len;
+    let ctrls_cap = if ctrls.len < max_ctrl { ctrls.len } else { max_ctrl };
+    var pc = pos;
+    var top = vsp;
+    var h = cur_h;
+    var unreach = cur_unreach;
+    var c = csp;
+    var insns = body_insns;
+    var bad = false;
+
+    while pc + 4 < end && top + 2 < capacity {
+        let code = bytes[pc];
+        if unreach {
+            if code == 0x0B {
+                if c <= 1 { break; }
+                let cf = ctrls[c - 1];
+                if cf.p_len != 0 || cf.r_len != 0 { break; }
+                top = h;
+                c -= 1;
+                let parent = ctrls[c - 1];
+                h = parent.height;
+                unreach = parent.unreach;
+                pc += 1;
+                insns += 1;
+                continue;
+            }
+            if code == 0x05 {
+                if c <= 1 { break; }
+                let cf = ctrls[c - 1];
+                if cf.op != 0x04 || cf.p_len != 0 || cf.r_len != 0 { break; }
+                top = h;
+                ctrls[c - 1].op = 0x05;
+                ctrls[c - 1].unreach = false;
+                unreach = false;
+                pc += 1;
+                insns += 1;
+                continue;
+            }
+            if code == 0x00 {
+                top = h;
+                pc += 1;
+                insns += 1;
+                continue;
+            }
+            break;
+        }
+        match code {
+            0x20 => {
+                let imm = bytes[pc + 1];
+                if imm < 128 {
+                    if (imm as i64) >= n_locals { bad = true; break; }
+                    vstack[top] = locals[imm];
+                    top += 1;
+                    pc += 2;
+                } else {
+                    let b1 = bytes[pc + 2];
+                    if b1 >= 128 { break; }
+                    let idx = ((imm & 0x7F) as i64) | ((b1 as i64) << 7);
+                    if idx >= n_locals { bad = true; break; }
+                    vstack[top] = locals[idx];
+                    top += 1;
+                    pc += 3;
+                }
+            },
+            0x41, 0x42 => {
+                let imm = bytes[pc + 1];
+                var adv: i64 = 2;
+                if imm >= 128 {
+                    if bytes[pc + 2] < 128 { adv = 3; }
+                    else if bytes[pc + 3] < 128 { adv = 4; }
+                    else if bytes[pc + 4] < 128 { adv = 5; }
+                    else { break; }
+                }
+                vstack[top] = if code == 0x41 { SV_I32 } else { SV_I64 };
+                top += 1;
+                pc += adv;
+            },
+            0x10 => {
+                let imm = bytes[pc + 1];
+                var fidx: i64 = imm as i64;
+                var adv: i64 = 2;
+                if imm >= 128 {
+                    let b1 = bytes[pc + 2];
+                    if b1 >= 128 { break; }
+                    fidx = ((imm & 0x7F) as i64) | ((b1 as i64) << 7);
+                    adv = 3;
+                }
+                if fidx >= n_funcs { break; }
+                let sig = fn_fast_sig[fidx];
+                if sig == 0 { break; }
+                let np = (sig & 0xF) as i64;
+                if top - h < np { break; }
+                let pbase = top - np;
+                var ok_p = true;
+                var pshift: u32 = 8;
+                for k in 0..np {
+                    if vstack[pbase + k] != ((sig >> pshift) & 0xF) as! u8 { ok_p = false; break; }
+                    pshift += 4;
+                }
+                if !ok_p { break; }
+                top = pbase;
+                let nr = ((sig >> 4) & 0xF) as i64;
+                if nr >= 1 { vstack[top] = ((sig >> 32) & 0xF) as! u8; top += 1; }
+                if nr == 2 { vstack[top] = ((sig >> 36) & 0xF) as! u8; top += 1; }
+                pc += adv;
+            },
+            0x21, 0x22 => {
+                if top <= h { break; }
+                let imm = bytes[pc + 1];
+                var idx: i64 = imm as i64;
+                var adv: i64 = 2;
+                if imm >= 128 {
+                    let b1 = bytes[pc + 2];
+                    if b1 >= 128 { break; }
+                    idx = ((imm & 0x7F) as i64) | ((b1 as i64) << 7);
+                    adv = 3;
+                }
+                if idx >= n_locals || vstack[top - 1] != locals[idx] { break; }
+                if code == 0x21 { top -= 1; }
+                pc += adv;
+            },
+            0x0B => {
+                if c <= 1 { break; }
+                let cf = ctrls[c - 1];
+                if cf.p_len != 0 || cf.r_len != 0 || top != h { break; }
+                c -= 1;
+                let parent = ctrls[c - 1];
+                h = parent.height;
+                unreach = parent.unreach;
+                pc += 1;
+            },
+            0x02, 0x03, 0x04 => {
+                let imm = bytes[pc + 1];
+                if imm != 0x40 || c >= ctrls_cap { break; }
+                if code == 0x04 {
+                    if top <= h || vstack[top - 1] != SV_I32 { break; }
+                    top -= 1;
+                }
+                ctrls[c] = FastCtrl {
+                    op: code,
+                    p_start: -1, p_len: 0,
+                    r_start: -1, r_len: 0,
+                    height: top as! i32,
+                    unreach: false,
+                };
+                c += 1;
+                h = top;
+                pc += 2;
+            },
+            0x05 => {
+                if c <= 1 { break; }
+                let cf = ctrls[c - 1];
+                if cf.op != 0x04 || cf.p_len != 0 || cf.r_len != 0 || top != h { break; }
+                ctrls[c - 1].op = 0x05;
+                ctrls[c - 1].unreach = false;
+                pc += 1;
+            },
+            0x0C => {
+                let imm = bytes[pc + 1];
+                if imm >= 128 || (imm as i64) >= c { break; }
+                let target = ctrls[c - 1 - (imm as i64)];
+                if (if target.op == 0x03 { target.p_len } else { target.r_len }) != 0 { break; }
+                top = h;
+                unreach = true;
+                ctrls[c - 1].unreach = true;
+                pc += 2;
+            },
+            0x0D => {
+                let imm = bytes[pc + 1];
+                if imm >= 128 || (imm as i64) >= c || top <= h || vstack[top - 1] != SV_I32 { break; }
+                let target = ctrls[c - 1 - (imm as i64)];
+                if (if target.op == 0x03 { target.p_len } else { target.r_len }) != 0 { break; }
+                top -= 1;
+                pc += 2;
+            },
+            0x00 => {
+                top = h;
+                unreach = true;
+                ctrls[c - 1].unreach = true;
+                pc += 1;
+            },
+            0x01 => { pc += 1; },
+            0x1A => {
+                if top <= h { break; }
+                top -= 1;
+                pc += 1;
+            },
+            0x23 => {
+                let imm = bytes[pc + 1];
+                if imm >= 128 || (imm as i64) >= n_globals { break; }
+                let gt = glob_tag[imm];
+                if gt == 255 { break; }
+                vstack[top] = gt;
+                top += 1;
+                pc += 2;
+            },
+            0x24 => {
+                let imm = bytes[pc + 1];
+                if imm >= 128 || (imm as i64) >= n_globals || !glob_mut[imm] || top <= h { break; }
+                let gt = glob_tag[imm];
+                if gt == 255 || vstack[top - 1] != gt { break; }
+                top -= 1;
+                pc += 2;
+            },
+            0x6A, 0x6B, 0x6C, 0x6D, 0x6E, 0x6F, 0x70, 0x71, 0x72, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78 => {
+                if top < h + 2 || vstack[top - 1] != SV_I32 || vstack[top - 2] != SV_I32 { break; }
+                top -= 1;
+                pc += 1;
+            },
+            0x7C, 0x7D, 0x7E, 0x7F, 0x80, 0x81, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8A => {
+                if top < h + 2 || vstack[top - 1] != SV_I64 || vstack[top - 2] != SV_I64 { break; }
+                top -= 1;
+                pc += 1;
+            },
+            0x45 => {
+                if top <= h || vstack[top - 1] != SV_I32 { break; }
+                pc += 1;
+            },
+            0x50 => {
+                if top <= h || vstack[top - 1] != SV_I64 { break; }
+                vstack[top - 1] = SV_I32;
+                pc += 1;
+            },
+            0x46, 0x47, 0x48, 0x49, 0x4A, 0x4B, 0x4C, 0x4D, 0x4E, 0x4F => {
+                if top < h + 2 || vstack[top - 1] != SV_I32 || vstack[top - 2] != SV_I32 { break; }
+                top -= 1;
+                pc += 1;
+            },
+            0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5A => {
+                if top < h + 2 || vstack[top - 1] != SV_I64 || vstack[top - 2] != SV_I64 { break; }
+                vstack[top - 2] = SV_I32;
+                top -= 1;
+                pc += 1;
+            },
+            0xA7 => {
+                if top <= h || vstack[top - 1] != SV_I64 { break; }
+                vstack[top - 1] = SV_I32;
+                pc += 1;
+            },
+            0xAC, 0xAD => {
+                if top <= h || vstack[top - 1] != SV_I32 { break; }
+                vstack[top - 1] = SV_I64;
+                pc += 1;
+            },
+            0x28, 0x29 => {
+                let imm = bytes[pc + 1];
+                if imm > code - 0x26 || top <= h || vstack[top - 1] != mem_tag { break; }
+                var adv: i64 = 3;
+                if bytes[pc + 2] >= 128 {
+                    if bytes[pc + 3] < 128 { adv = 4; }
+                    else { break; }
+                }
+                vstack[top - 1] = if code == 0x29 { SV_I64 } else { SV_I32 };
+                pc += adv;
+            },
+            0x2D => {
+                let imm = bytes[pc + 1];
+                if imm != 0 || top <= h || vstack[top - 1] != mem_tag { break; }
+                var adv: i64 = 3;
+                if bytes[pc + 2] >= 128 {
+                    if bytes[pc + 3] < 128 { adv = 4; }
+                    else { break; }
+                }
+                vstack[top - 1] = SV_I32;
+                pc += adv;
+            },
+            0x36, 0x37, 0x3A => {
+                let imm = bytes[pc + 1];
+                let t: u8 = if code == 0x37 { SV_I64 } else { SV_I32 };
+                let align: u8 = if code == 0x3A { 0 } else { code - 0x34 };
+                if imm > align || top < h + 2 || vstack[top - 1] != t || vstack[top - 2] != mem_tag { break; }
+                var adv: i64 = 3;
+                if bytes[pc + 2] >= 128 {
+                    if bytes[pc + 3] < 128 { adv = 4; }
+                    else { break; }
+                }
+                top -= 2;
+                pc += adv;
+            },
+            0xFC => {
+                if !allow_bulk || mem_tag == 255 { break; }
+                let imm = bytes[pc + 1];
+                if imm == 10 && bytes[pc + 2] == 0 && bytes[pc + 3] == 0 {
+                    if top < h + 3 || vstack[top - 1] != mem_tag || vstack[top - 2] != mem_tag || vstack[top - 3] != mem_tag { break; }
+                    top -= 3;
+                    pc += 4;
+                } else if imm == 11 && bytes[pc + 2] == 0 {
+                    if top < h + 3 || vstack[top - 1] != mem_tag || vstack[top - 2] != SV_I32 || vstack[top - 3] != mem_tag { break; }
+                    top -= 3;
+                    pc += 3;
+                } else { break; }
+            },
+            0xFD => {
+                if !allow_simd { break; }
+                let imm = bytes[pc + 1];
+                if imm == 29 {
+                    if top <= h || vstack[top - 1] != SV_V128 || bytes[pc + 2] >= 2 { break; }
+                    vstack[top - 1] = SV_I64;
+                    pc += 3;
+                } else if imm == 0 {
+                    if bytes[pc + 2] > 4 || bytes[pc + 3] >= 128 || top <= h || vstack[top - 1] != mem_tag { break; }
+                    vstack[top - 1] = SV_V128;
+                    pc += 4;
+                } else if imm == 11 {
+                    if bytes[pc + 2] > 4 || bytes[pc + 3] >= 128 || top < h + 2 || vstack[top - 1] != SV_V128 || vstack[top - 2] != mem_tag { break; }
+                    top -= 2;
+                    pc += 4;
+                } else if imm == 12 {
+                    if pc + 18 > end { break; }
+                    vstack[top] = SV_V128;
+                    top += 1;
+                    pc += 18;
+                } else if imm == 18 {
+                    if top <= h || vstack[top - 1] != SV_I64 { break; }
+                    vstack[top - 1] = SV_V128;
+                    pc += 2;
+                } else if imm == 30 {
+                    if bytes[pc + 2] >= 2 || top < h + 2 || vstack[top - 1] != SV_I64 || vstack[top - 2] != SV_V128 { break; }
+                    top -= 1;
+                    pc += 3;
+                } else { break; }
+            },
+            _ => { break; },
+        }
+        insns += 1;
+    }
+    pos = pc;
+    vsp = top;
+    cur_h = h;
+    cur_unreach = unreach;
+    csp = c;
+    body_insns = insns;
+    return !bad;
+}
+
 fn sv_validate_body(
     bytes: const u8[:],
     m: wdec::Module&,
@@ -361,7 +743,6 @@ fn sv_validate_body(
     var pos: i64 = sp.start;
     let end: i64 = sp.end;
 
-    ctx.ctrls.clear();
     ctx.locals.clear();
     ctx.blk_types.clear();
 
@@ -422,13 +803,15 @@ fn sv_validate_body(
 
     let frs = ctx.blk_types.len as! i32;
     for i in 0..r_len { ctx.blk_types.push(ctx.sig_tags[r_start + i]); }
-    ctx.ctrls.push(FastCtrl {
+    if ctx.ctrls.len == 0 { ctx.ctrls.resize(256, FastCtrl {}); }
+    ctx.ctrls[0] = FastCtrl {
         op: 0,
         p_start: frs, p_len: 0,
         r_start: frs, r_len: r_len as! i32,
         height: 0,
         unreach: false,
-    });
+    };
+    var csp: i64 = 1;
 
     let max_stack = limits.max_stack_height;
     let max_ctrl = limits.max_stack_height;
@@ -460,90 +843,14 @@ fn sv_validate_body(
     let mem_tag: u8 = if n_mems == 0 { 255 } else if ctx.mem_is64[0] { SV_I64 } else { SV_I32 };
     let locals: const u8[:] = ctx.locals;
     let glob_tag: const u8[:] = ctx.glob_tag;
+    let glob_mut: const bool[:] = ctx.glob_mut;
+    let fn_fast_sig: const u64[:] = ctx.fn_fast_sig;
     while pos < end {
-        {
-            let vstack: u8[:] = ctx.vstack;
-            let capacity = vstack.len;
-            var pc = pos;
-            var top = vsp;
-            while pc + 2 < end && top < capacity {
-                let code = bytes[pc];
-                let imm = bytes[pc + 1];
-                if code == 0x20 {
-                    if imm >= 128 { break; }
-                    if (imm as i64) >= n_locals { return SV_FALLBACK; }
-                    vstack[top] = locals[imm];
-                    top += 1;
-                    pc += 2;
-                } else if code == 0x41 || code == 0x42 {
-                    if imm >= 128 { break; }
-                    vstack[top] = if code == 0x41 { SV_I32 } else { SV_I64 };
-                    top += 1;
-                    pc += 2;
-                } else if code == 0x21 || code == 0x22 {
-                    if imm >= 128 || top <= cur_h || (imm as i64) >= n_locals || vstack[top - 1] != locals[imm] { break; }
-                    if code == 0x21 { top -= 1; }
-                    pc += 2;
-                } else if code == 0x23 {
-                    if imm >= 128 || (imm as i64) >= n_globals { break; }
-                    let gt = glob_tag[imm];
-                    if gt == 255 { break; }
-                    vstack[top] = gt;
-                    top += 1;
-                    pc += 2;
-                } else if code == 0x1A {
-                    if top <= cur_h { break; }
-                    top -= 1;
-                    pc += 1;
-                } else if (code >= 0x6A && code <= 0x78) || (code >= 0x7C && code <= 0x8A) {
-                    let t: u8 = if code < 0x7C { SV_I32 } else { SV_I64 };
-                    if top < cur_h + 2 || vstack[top - 1] != t || vstack[top - 2] != t { break; }
-                    top -= 1;
-                    pc += 1;
-                } else if code == 0x45 || code == 0x50 {
-                    let t: u8 = if code == 0x45 { SV_I32 } else { SV_I64 };
-                    if top <= cur_h || vstack[top - 1] != t { break; }
-                    vstack[top - 1] = SV_I32;
-                    pc += 1;
-                } else if (code >= 0x46 && code <= 0x4F) || (code >= 0x51 && code <= 0x5A) {
-                    let t: u8 = if code < 0x50 { SV_I32 } else { SV_I64 };
-                    if top < cur_h + 2 || vstack[top - 1] != t || vstack[top - 2] != t { break; }
-                    vstack[top - 2] = SV_I32;
-                    top -= 1;
-                    pc += 1;
-                } else if code == 0xA7 {
-                    if top <= cur_h || vstack[top - 1] != SV_I64 { break; }
-                    vstack[top - 1] = SV_I32;
-                    pc += 1;
-                } else if code == 0xAC || code == 0xAD {
-                    if top <= cur_h || vstack[top - 1] != SV_I32 { break; }
-                    vstack[top - 1] = SV_I64;
-                    pc += 1;
-                } else if code == 0x29 || code == 0x28 {
-                    if imm >= 128 || top <= cur_h || vstack[top - 1] != mem_tag || imm > code - 0x26 || bytes[pc + 2] >= 128 { break; }
-                    vstack[top - 1] = if code == 0x29 { SV_I64 } else { SV_I32 };
-                    pc += 3;
-                } else if code == 0x2D {
-                    if imm != 0 || top <= cur_h || vstack[top - 1] != mem_tag || bytes[pc + 2] >= 128 { break; }
-                    vstack[top - 1] = SV_I32;
-                    pc += 3;
-                } else if code == 0x3A || code == 0x36 || code == 0x37 {
-                    let t: u8 = if code == 0x37 { SV_I64 } else { SV_I32 };
-                    let align: u8 = if code == 0x3A { 0 } else { code - 0x34 };
-                    if imm >= 128 || top < cur_h + 2 || vstack[top - 1] != t || vstack[top - 2] != mem_tag
-                        || imm > align || bytes[pc + 2] >= 128 { break; }
-                    top -= 2;
-                    pc += 3;
-                } else if code == 0xFD && allow_simd && imm == 29 {
-                    if top <= cur_h || vstack[top - 1] != SV_V128 || bytes[pc + 2] >= 2 { break; }
-                    vstack[top - 1] = SV_I64;
-                    pc += 3;
-                } else { break; }
-                body_insns += 1;
-            }
-            pos = pc;
-            vsp = top;
-        }
+        if !sv_scan_fast(
+            bytes, end, locals, glob_tag, glob_mut, fn_fast_sig, ctx.vstack, ctx.ctrls,
+            mem_tag, allow_bulk, allow_simd, max_ctrl,
+            pos, vsp, cur_h, cur_unreach, csp, body_insns,
+        ) { return SV_FALLBACK; }
         if pos >= end { return SV_FALLBACK; }
         let op = bytes[pos];
         pos += 1;
@@ -607,7 +914,7 @@ fn sv_validate_body(
             0x00 => {
                 vsp = cur_h;
                 cur_unreach = true;
-                ctx.ctrls[ctx.ctrls.len - 1].unreach = true;
+                ctx.ctrls[csp - 1].unreach = true;
             },
             0x01 => { /* nop */ },
             0x02, 0x03, 0x04 => {
@@ -616,8 +923,12 @@ fn sv_validate_body(
                         return SV_FALLBACK;
                     }
                 }
-                if ctx.ctrls.len >= max_ctrl {
+                if csp >= max_ctrl {
                     return SV_FALLBACK;
+                }
+                if csp >= ctx.ctrls.len {
+                    let nc = ctx.ctrls.len * 2;
+                    ctx.ctrls.resize(if nc > max_ctrl { max_ctrl } else { nc }, FastCtrl {});
                 }
                 if pos >= end { return SV_FALLBACK; }
                 let bt0 = bytes[pos];
@@ -680,13 +991,14 @@ fn sv_validate_body(
                     }
                 }
                 let nh = vsp;
-                ctx.ctrls.push(FastCtrl {
+                ctx.ctrls[csp] = FastCtrl {
                     op: op,
                     p_start: bps, p_len: bpl,
                     r_start: brs, r_len: brl,
                     height: nh as! i32,
                     unreach: false,
-                });
+                };
+                csp += 1;
                 cur_h = nh;
                 cur_unreach = false;
                 if bpl > 0 {
@@ -696,7 +1008,7 @@ fn sv_validate_body(
                 }
             },
             0x05 => {
-                let ci = ctx.ctrls.len - 1;
+                let ci = csp - 1;
                 let cf = ctx.ctrls[ci];
                 if cf.op != 0x04 {
                     return SV_FALLBACK;
@@ -717,7 +1029,8 @@ fn sv_validate_body(
                 }
             },
             0x0B => {
-                let cf = ctx.ctrls.pop();
+                csp -= 1;
+                let cf = ctx.ctrls[csp];
                 if cf.op == 0x04 {
                     if cf.p_len != cf.r_len {
                         return SV_FALLBACK;
@@ -734,7 +1047,7 @@ fn sv_validate_body(
                 if vsp != cur_h {
                     return SV_FALLBACK;
                 }
-                if ctx.ctrls.len == 0 {
+                if csp == 0 {
                     if pos != end {
                         return SV_FALLBACK;
                     }
@@ -742,7 +1055,7 @@ fn sv_validate_body(
                     total_insns += body_insns;
                     return SV_OK;
                 }
-                let parent = ctx.ctrls[ctx.ctrls.len - 1];
+                let parent = ctx.ctrls[csp - 1];
                 cur_h = parent.height;
                 cur_unreach = parent.unreach;
                 if cf.r_len > 0 {
@@ -750,7 +1063,7 @@ fn sv_validate_body(
                         return SV_FALLBACK;
                     }
                 }
-                ctx.blk_types.resize(cf.p_start, 0);
+                if cf.p_start >= 0 { ctx.blk_types.resize(cf.p_start, 0); }
             },
             0x0C, 0x0D => {
                 if pos >= end { return SV_FALLBACK; }
@@ -761,7 +1074,7 @@ fn sv_validate_body(
                     if !ok { return SV_FALLBACK; }
                     depth = v;
                 }
-                if (depth as i64) >= ctx.ctrls.len {
+                if (depth as i64) >= csp {
                     return SV_FALLBACK;
                 }
                 if op == 0x0D {
@@ -769,7 +1082,7 @@ fn sv_validate_body(
                         return SV_FALLBACK;
                     }
                 }
-                let target = ctx.ctrls[ctx.ctrls.len - 1 - (depth as i64)];
+                let target = ctx.ctrls[csp - 1 - (depth as i64)];
                 let ls: i64 = if target.op == 0x03 { target.p_start } else { target.r_start };
                 let ll: i64 = if target.op == 0x03 { target.p_len } else { target.r_len };
                 if ll > 0 {
@@ -780,7 +1093,7 @@ fn sv_validate_body(
                 if op == 0x0C {
                     vsp = cur_h;
                     cur_unreach = true;
-                    ctx.ctrls[ctx.ctrls.len - 1].unreach = true;
+                    ctx.ctrls[csp - 1].unreach = true;
                 } else if ll > 0 {
                     if !sv_push_tags(ctx.vstack, vsp, ctx.blk_types, ls, ll, max_stack) {
                         return SV_FALLBACK;
@@ -822,10 +1135,10 @@ fn sv_validate_body(
                     def_d = v;
                 }
                 let end_pos = pos;
-                if (def_d as i64) >= ctx.ctrls.len {
+                if (def_d as i64) >= csp {
                     return SV_FALLBACK;
                 }
-                let def_t = ctx.ctrls[ctx.ctrls.len - 1 - (def_d as i64)];
+                let def_t = ctx.ctrls[csp - 1 - (def_d as i64)];
                 let dls: i64 = if def_t.op == 0x03 { def_t.p_start } else { def_t.r_start };
                 let dll: i64 = if def_t.op == 0x03 { def_t.p_len } else { def_t.r_len };
 
@@ -835,10 +1148,10 @@ fn sv_validate_body(
                     let lb = bytes[pos]; pos += 1;
                     var ld: u32 = lb;
                     if lb >= 0x80 { let v, _ = sv_read_u32_slow(bytes, pos, end, lb); ld = v; }
-                    if (ld as i64) >= ctx.ctrls.len {
+                    if (ld as i64) >= csp {
                         return SV_FALLBACK;
                     }
-                    let lt = ctx.ctrls[ctx.ctrls.len - 1 - (ld as i64)];
+                    let lt = ctx.ctrls[csp - 1 - (ld as i64)];
                     let tls: i64 = if lt.op == 0x03 { lt.p_start } else { lt.r_start };
                     let tll: i64 = if lt.op == 0x03 { lt.p_len } else { lt.r_len };
                     if tll != dll { return SV_FALLBACK; }
@@ -857,7 +1170,7 @@ fn sv_validate_body(
                 }
                 vsp = cur_h;
                 cur_unreach = true;
-                ctx.ctrls[ctx.ctrls.len - 1].unreach = true;
+                ctx.ctrls[csp - 1].unreach = true;
             },
             0x0F => {
                 let fn_cf = ctx.ctrls[0];
@@ -868,7 +1181,7 @@ fn sv_validate_body(
                 }
                 vsp = cur_h;
                 cur_unreach = true;
-                ctx.ctrls[ctx.ctrls.len - 1].unreach = true;
+                ctx.ctrls[csp - 1].unreach = true;
             },
             0x10, 0x12 => {
                 if op == 0x12 && !allow_tail {
@@ -908,7 +1221,7 @@ fn sv_validate_body(
                     }
                     vsp = cur_h;
                     cur_unreach = true;
-                    ctx.ctrls[ctx.ctrls.len - 1].unreach = true;
+                    ctx.ctrls[csp - 1].unreach = true;
                 } else if crl > 0 {
                     if !sv_push_tags(ctx.vstack, vsp, ctx.sig_tags, crs, crl, max_stack) {
                         return SV_FALLBACK;
@@ -967,7 +1280,7 @@ fn sv_validate_body(
                     }
                     vsp = cur_h;
                     cur_unreach = true;
-                    ctx.ctrls[ctx.ctrls.len - 1].unreach = true;
+                    ctx.ctrls[csp - 1].unreach = true;
                 } else if crl > 0 {
                     if !sv_push_tags(ctx.vstack, vsp, ctx.sig_tags, crs, crl, max_stack) {
                         return SV_FALLBACK;
@@ -1433,6 +1746,31 @@ fn sv_body_result(bytes: const u8[:], m: wdec::Module&, features: const wtype::F
     return result;
 }
 
+// Deterministic largest-first order for parallel streaming validation so
+// giant function bodies start at t=0 instead of straggling at the tail.
+fn sv_body_order(m: const wdec::Module&, order: i64[>..]&) {
+    order.clear();
+    var big: i64[>..] = [];
+    var small: i64[>..] = [];
+    for bi in m.bodies.len {
+        let sz = m.bodies[bi].body_span.end - m.bodies[bi].body_span.start;
+        if sz >= 4096 { big.push(bi); }
+        else { small.push(bi); }
+    }
+    for i in 1..big.len {
+        let key = big[i];
+        let ksz = m.bodies[key].body_span.end - m.bodies[key].body_span.start;
+        var j = i - 1;
+        while j >= 0 && (m.bodies[big[j]].body_span.end - m.bodies[big[j]].body_span.start) < ksz {
+            big[j + 1] = big[j];
+            j -= 1;
+        }
+        big[j + 1] = key;
+    }
+    for bi in big { order.push(bi); }
+    for bi in small { order.push(bi); }
+}
+
 // Each worker decodes the same immutable section directory. The caller
 // already validated all sections before publishing the borrowed bytes.
 fn validation_worker(work: wtype::OrderedWork, bytes: const u8[:], tag: i64) -> bool {
@@ -1449,17 +1787,36 @@ fn validation_worker(work: wtype::OrderedWork, bytes: const u8[:], tag: i64) -> 
     if (tag&4) != 0 { return validate_decoded_worker(work,bytes,features,limits,m); }
     var ctx = FastValCtx {};
     sv_init_tables(m,ctx);
-    ctx.vstack.resize(512,0);
-    return wtype::map_lane(work) { bi => sv_body_result(bytes,m,features,limits,bi,ctx) };
+    ctx.vstack.resize(2048,0);
+    var order: i64[>..] = [];
+    sv_body_order(m, order);
+    return wtype::map_lane(work) { slot => sv_body_result(bytes,m,features,limits,order[slot],ctx) };
 }
 
 fn sv_parallel(bytes: const u8[:], m: wdec::Module&, features: const wtype::FeatureSet&,
     limits: const wtype::ResourceLimits&, ctx: FastValCtx&, results: u64[>..]&) -> bool {
-    let threads,profile = body_plan(m,bytes.len,features,limits);
-    if threads < 2 { return false; }
-    return wtype::map_ordered(bytes,profile,m.bodies.len,threads,results) { bi =>
-        sv_body_result(bytes,m,features,limits,bi,ctx)
+    let threads0,profile = body_plan(m,bytes.len,features,limits);
+    if threads0 < 2 { return false; }
+    var threads = threads0;
+    if limits.compile_threads == 0 {
+        // Scale workers smoothly with module size to avoid copying/decoding the
+        // section directory on more threads than the body work justifies.
+        var target = bytes.len / 524288;
+        if target < 2 { target = 2; }
+        if target < threads { threads = target; }
+    }
+    var order: i64[>..] = [];
+    sv_body_order(m, order);
+    var slot_results: u64[>..] = [];
+    let ok = wtype::map_ordered(bytes,profile,m.bodies.len,threads,slot_results) { slot =>
+        sv_body_result(bytes,m,features,limits,order[slot],ctx)
     };
+    if !ok { return false; }
+    results.resize(m.bodies.len, 0);
+    for slot in order.len {
+        results[order[slot]] = slot_results[slot];
+    }
+    return true;
 }
 
 // Metadata-only validation. Export names are spans into bytes. This path
@@ -1502,7 +1859,7 @@ fn validate_streamed(bytes: const u8[:], features: const wtype::FeatureSet&,
 
     var ctx = FastValCtx {};
     sv_init_tables(m, ctx);
-    ctx.vstack.resize(if limits.max_stack_height < 512 { limits.max_stack_height } else { 512 }, 0);
+    ctx.vstack.resize(if limits.max_stack_height < 2048 { limits.max_stack_height } else { 2048 }, 0);
 
     var results: u64[>..] = [];
     let parallel = sv_parallel(bytes,m,features,limits,ctx,results);

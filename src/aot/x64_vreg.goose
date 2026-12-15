@@ -38,13 +38,17 @@ struct GuardFuncInfo {
     is64: bool = true,
 }
 
-// Out-of-line slow-path stub emitted after epilogue_lbl when global[g] != 0.
+// Out-of-line slow-path stub emitted at the end of .text when global[g] != 0.
+// arg1 is resolved at recording time so stubs can be emitted after all bodies.
 struct ColdGuardStub {
     cold_lbl: i64 = 0,
     resume_lbl: i64 = 0,
     func_lbl: i64 = 0,
     dst: u8 = 0,
-    arg1: VVal = VVal {},
+    arg1_mode: u8 = 0, // 0=reg, 1=imm, 2=[rbp+disp]
+    arg1_reg: u8 = 0,
+    arg1_disp: i32 = 0,
+    arg1_imm: u64 = 0,
     live_below: u32 = 0,
 }
 
@@ -65,7 +69,6 @@ root struct X64VState {
     has_clobbers: bool = false,
     callee_saved_calls: bool = true,
     min_mem0_bytes: u64 = 0,
-    cold_stubs: ColdGuardStub[>..] = [],
 }
 
 // Scan defined functions once per module for 2-param -> 1-result functions whose entry
@@ -123,15 +126,27 @@ fn vs_detect_guard_funcs(m: const wdec::Module&, vector_globals: const u32[:], o
     }
 }
 
-fn vs_emit_cold_stubs(a: X64Asm&, vs: const X64VState&, offsets: const i32[:]) {
-    for stub in vs.cold_stubs {
+fn vs_emit_cold_stubs(a: X64Asm&, stubs: const ColdGuardStub[:]) {
+    for stub in stubs {
         x64_bind(a, stub.cold_lbl);
         // Save any live scratch regs that were below arg0 at the call site
         for r in VS_SCRATCH_REGS {
             if (stub.live_below & vs_reg_bit(r)) != 0 { x64_push(a, r); }
         }
         x64_push(a, stub.dst);
-        vs_push_vval(a, vs, offsets, stub.arg1);
+        if stub.arg1_mode == 0 {
+            x64_push(a, stub.arg1_reg);
+        } else if stub.arg1_mode == 1 {
+            if vs_fits_i32(stub.arg1_imm) {
+                x64_push_imm32(a, stub.arg1_imm as! i32);
+            } else {
+                x64_mov_ri64(a, RAX, stub.arg1_imm);
+                x64_push(a, RAX);
+            }
+        } else {
+            x64_mov_rm(a, true, RAX, RBP, stub.arg1_disp);
+            x64_push(a, RAX);
+        }
         x64_call(a, stub.func_lbl);
         x64_pop(a, stub.dst);
         // Restore live scratch regs in reverse order
@@ -179,6 +194,8 @@ fn vs_has_host_tail(m: const wdec::Module&) -> bool {
 fn vs_clobbers(ins: const wdec::Instruction&, imports: u32, callee_saved: bool) -> bool {
     let op = ins.opcode;
     if op == 0x10 { return !callee_saved || ins.a < imports; }
+    if op == 0xFC0B { return false; }
+    if op == 0xFC0A && ins.a == ins.b { return false; }
     return op == 0x11 || op == 0x14 || op == 0x40 || op == 0x25 || op == 0x26
         || (op >= 0xFC08 && op <= 0xFC16) || (op >= 0xFE00 && op <= 0xFE4E)
         || (op >= 0x8D && op <= 0x90) || (op >= 0x9B && op <= 0x9E);
@@ -628,12 +645,14 @@ fn vs_step(
     cc_table: const u8[:],
     guard_funcs: const GuardFuncInfo[:],
     func_lbls: const i64[:],
+    cold_stubs: ColdGuardStub[>..]&? = null,
 ) -> bool, i64 {
     let ins = m.insns[ip];
     let op = ins.opcode;
 
     // Early-exit global-zero identity guard call: 2-instruction fast path + out-of-line cold stub!
-    if op == 0x10 && vs.callee_saved_calls && (ins.a as i64) < guard_funcs.len && guard_funcs[ins.a].global_idx >= 0 {
+    let cs = cold_stubs;
+    if cs && op == 0x10 && vs.callee_saved_calls && (ins.a as i64) < guard_funcs.len && guard_funcs[ins.a].global_idx >= 0 {
         let gi = guard_funcs[ins.a];
         let arg1 = vs_pop_raw(a, vs, offsets);
         let m1 = if arg1.kind == VK_REG { vs_reg_bit(arg1.reg) } else { 0 };
@@ -647,12 +666,30 @@ fn vs_step(
         x64_bind(a, resume_lbl);
         if arg1.kind == VK_REG { vs_free_reg(vs, arg1.reg); }
         vs.stack.push(VVal { kind: VK_REG, reg: dst, .. });
-        vs.cold_stubs.push(ColdGuardStub {
+        var a1_mode: u8 = 0;
+        var a1_reg: u8 = 0;
+        var a1_disp: i32 = 0;
+        var a1_imm: u64 = 0;
+        if arg1.kind == VK_REG {
+            a1_mode = 0;
+            a1_reg = arg1.reg;
+        } else if arg1.kind == VK_IMM {
+            a1_mode = 1;
+            a1_imm = arg1.imm;
+        } else {
+            let lr = vs.local_reg[arg1.local_idx];
+            if lr >= 0 { a1_mode = 0; a1_reg = lr as! u8; }
+            else { a1_mode = 2; a1_disp = vs_local_disp(offsets, arg1.local_idx); }
+        }
+        cs.push(ColdGuardStub {
             cold_lbl: cold_lbl,
             resume_lbl: resume_lbl,
             func_lbl: func_lbls[ins.a],
             dst: dst,
-            arg1: arg1,
+            arg1_mode: a1_mode,
+            arg1_reg: a1_reg,
+            arg1_disp: a1_disp,
+            arg1_imm: a1_imm,
             live_below: live_below,
         });
         return true, ip + 1;
