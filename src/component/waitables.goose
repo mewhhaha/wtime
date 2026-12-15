@@ -5,6 +5,7 @@ import types.error;
 import types.types;
 import runtime.store;
 import component.linker;
+import component.objects;
 import component.resource;
 import component.channels;
 import component.indirect;
@@ -110,58 +111,6 @@ fn drop_subtask(inst: ComponentInstance&, scope: i64, handle: u32) -> ComponentE
     }
     let _ = remove_events(inst.events, handle);
     inst.subtasks[i] = Subtask {};
-    inst.live_handles -= 1;
-    return ComponentError {};
-}
-
-fn object_index(inst: const ComponentInstance&, scope: i64, handle: u32, set: bool) -> i64 {
-    if handle == 0 { return -1; }
-    for i in inst.objects.len {
-        let obj = inst.objects[i];
-        if obj.scope == scope && obj.handle == handle && obj.is_set == set { return i; }
-    }
-    return -1;
-}
-
-fn new_object(inst: ComponentInstance&, scope: i64, set: bool, message: const u8[:]) -> u32, ComponentError {
-    if inst.live_handles >= inst.limits.max_resource_handles || inst.next_channel > 0xffffffff {
-        return 0, component_error(ComponentErrorKind.LimitExceeded, "async handle limit exceeded");
-    }
-    if message.len > 65536 { return 0, component_error(ComponentErrorKind.LimitExceeded, "error-context debug message too long"); }
-    let obj = AsyncObject { handle: inst.next_channel as u32, scope: scope, is_set: set,
-        start: inst.debug_bytes.len, length: message.len };
-    inst.next_channel += 1;
-    inst.live_handles += 1;
-    inst.debug_bytes.append(message);
-    for i in inst.objects.len {
-        if inst.objects[i].handle == 0 { inst.objects[i] = obj; return obj.handle, ComponentError {}; }
-    }
-    inst.objects.push(obj);
-    return obj.handle, ComponentError {};
-}
-
-fn drop_object(inst: ComponentInstance&, scope: i64, handle: u32, set: bool) -> ComponentError {
-    let i = object_index(inst, scope, handle, set);
-    if i < 0 { return component_error(ComponentErrorKind.Resource, "invalid async handle"); }
-    let obj = inst.objects[i];
-    if set {
-        for t in inst.subtasks {
-            if t.set == handle { return component_error(ComponentErrorKind.Resource, "cannot drop waitable-set with live joined waitables"); }
-        }
-        for ch in inst.channels {
-            if ch.read.set == handle || ch.write_set == handle {
-                return component_error(ComponentErrorKind.Resource, "cannot drop waitable-set with live joined waitables");
-            }
-        }
-    } else if obj.length > 0 {
-        let end = inst.debug_bytes.len-obj.length;
-        for j in obj.start..end { inst.debug_bytes[j] = inst.debug_bytes[j+obj.length]; }
-        inst.debug_bytes.resize(end, 0);
-        for j in inst.objects.len {
-            if inst.objects[j].start > obj.start { inst.objects[j].start -= obj.length; }
-        }
-    }
-    inst.objects[i] = AsyncObject {};
     inst.live_handles -= 1;
     return ComponentError {};
 }

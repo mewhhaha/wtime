@@ -1,5 +1,6 @@
 import std;
 import component.channels;
+import component.buffer_wakers;
 import component.linker;
 import component.resource;
 import component.error;

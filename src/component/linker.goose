@@ -30,13 +30,15 @@ let U64: i64 = 0x77;
 let F32: i64 = 0x76;
 let F64: i64 = 0x75;
 let CHAR: i64 = 0x74;
+let ERROR_CONTEXT: i64 = 0x64;
 let STRING: i64 = 0x73;
 
 struct ComponentVal {
     ty: i64 = 0,
     bits: u64 = 0,
     length: i64 = 0,
-    // Index into the instance's temporary children for variants and lists.
+    // Index into the instance's temporary children for aggregates.
+    // Flags use bits up to 32 labels, then length U32 children, low word first.
     first: i64 = -1,
     // Set only by a cooperative host that wants to be polled again.
     pending: bool = false,
@@ -102,6 +104,7 @@ struct Adapter {
     op: u8 = 1,
     inputs: i64 = 0,
     indirect_result: bool = false,
+    result_kind: wtype::ValKind = wtype::ValKind.I32,
     address: u32,
     target: i64,
     options: CanonOptions,
@@ -217,6 +220,8 @@ root struct ComponentLinker {
 // Ownership changes become permanent when control passes to the callee.
 // Loans remain active until it returns, including during reentrant calls.
 struct Transfer {
+    context: bool = false,
+    scope: i64 = 0,
     ty: u32,
     owner: u32,
     handle: u32,
@@ -359,6 +364,7 @@ root struct ComponentInstance {
     channels: Channel[>..] = [],
     channel_bytes: u8[>..] = [],
     next_channel: u64 = 1,
+    next_host_context: u64 = 1,
     live_handles: i64 = 0,
     buffered_items: i64 = 0,
     next_buffer_token: u64 = 1,
@@ -622,10 +628,10 @@ fn discriminants(l: const ComponentLinker&, ty: i64) -> i64 {
     return 0;
 }
 
-fn single_flags(l: const ComponentLinker&, ty: i64) -> bool {
-    if ty < 128 || ty-128 >= l.types.len { return false; }
+fn flag_count(l: const ComponentLinker&, ty: i64) -> i64 {
+    if ty < 128 || ty-128 >= l.types.len { return 0; }
     let t = l.types[ty-128];
-    return t.tag == 0x6e && t.end-t.first <= 32;
+    return if t.tag == 0x6e { t.end-t.first } else { 0 };
 }
 
 fn channel_type(l: const ComponentLinker&, ty: i64) -> bool {

@@ -18,7 +18,7 @@ import wasi.store_cont;
 import wasi.store_collect;
 import wasi.native;
 import component.linker;
-import component.channels;
+import component.buffer_wakers;
 import component.error;
 import component.scope;
 

@@ -8,6 +8,7 @@ import decode.reader;
 import runtime.exec;
 import wasi.store_machine;
 import component.linker;
+import component.objects;
 import component.native;
 import component.indirect;
 import component.channels;
@@ -51,8 +52,8 @@ fn lift_scalar(l: const ComponentLinker&, ty: i64, core: wtype::Value) -> Compon
 }
 
 fn direct_value(l: const ComponentLinker&, ty: i64) -> bool {
-    if (ty >= CHAR && ty <= BOOL) || handle_kind(l, ty) != 0 || channel_type(l, ty) { return true; }
-    return (discriminants(l, ty) > 0 || single_flags(l, ty)) && abi_layout(l, ty).flat == 1;
+    if ty == ERROR_CONTEXT || (ty >= CHAR && ty <= BOOL) || handle_kind(l, ty) != 0 || channel_type(l, ty) { return true; }
+    return (discriminants(l, ty) > 0 || flag_count(l, ty) > 0) && abi_layout(l, ty).flat == 1;
 }
 
 // A record concatenates its fields. A variant reserves the largest
@@ -70,6 +71,10 @@ recursive fn flat_params(l: const ComponentLinker&, ty: i64, params: wtype::ValT
     if ty == STRING || list_element(l, ty) != 0 {
         params.push(wtype::vt_i32());
         params.push(wtype::vt_i32());
+        return true;
+    }
+    if flag_count(l, ty) > 0 {
+        for _ in width { params.push(wtype::vt_i32()); }
         return true;
     }
     if direct_value(l, ty) { params.push(core_type(ty)); return true; }
@@ -135,6 +140,15 @@ recursive fn lift_memory(inst: ComponentInstance&, s: const wrt::Store&, options
         if ty != STRING { return lift_list(inst, s, options, ty, data, n, depth); }
         return lift_text(inst, s, options, data, n);
     }
+    let flags = flag_count(inst.bindings, ty);
+    if flags > 32 {
+        let start = inst.children.len;
+        for i in layout.flat {
+            let word, _ = wrt::mem_load_u32(s, mem as u32, ptr+((i*4) as u64));
+            inst.children.push(ComponentVal { ty: U32, bits: (word as u64) & flag_mask(flags-i*32), .. });
+        }
+        return ComponentVal { ty: ty, first: start, length: layout.flat, .. }, ComponentError {};
+    }
     let count = discriminants(inst.bindings, ty);
     if count > 0 || direct_value(inst.bindings, ty) {
         let width = if count > 0 { discriminant_size(count) } else { layout.size };
@@ -149,16 +163,13 @@ recursive fn lift_memory(inst: ComponentInstance&, s: const wrt::Store&, options
                 if e.kind != ComponentErrorKind.None { return ComponentVal {}, e; }
                 return variant_value(inst, ty, bits, v), ComponentError {};
             }
-        } else if handle_kind(inst.bindings, ty) != 0 {
-            let passed, e = pass_handle(inst, ty, bits as u32, false);
+        } else if ty == ERROR_CONTEXT || handle_kind(inst.bindings, ty) != 0 {
+            let passed, e = pass_handle(inst, ty, bits as u32, false, options.scope);
             if e.kind != ComponentErrorKind.None { return ComponentVal {}, e; }
             bits = passed;
         } else if ty == CHAR && !valid_char(bits) { return ComponentVal {}, canon_error("invalid Unicode scalar value"); }
         else if ty == BOOL && bits != 0 { bits = 1; }
-        else if single_flags(inst.bindings, ty) {
-            let t = inst.bindings.types[ty-128];
-            bits &= ((1 as u64) << ((t.end-t.first) as u64))-1;
-        }
+        else if flags > 0 { bits &= flag_mask(flags); }
         return ComponentVal { ty: ty, bits: lifted_bits(ty, bits), .. }, ComponentError {};
     }
     if ty < 128 { return ComponentVal {}, canon_error("unsupported memory parameter"); }
@@ -180,36 +191,43 @@ recursive fn lift_memory(inst: ComponentInstance&, s: const wrt::Store&, options
 }
 
 recursive fn lift_flat(inst: ComponentInstance&, s: const wrt::Store&, options: CanonOptions, ty: i64,
-    cursor: i64, depth: i64) -> ComponentVal, ComponentError {
+    values: const wtype::Value[:], cursor: i64, depth: i64) -> ComponentVal, ComponentError {
     if depth <= 0 { return ComponentVal {}, canon_error("parameter nesting limit exceeded"); }
     if ty == STRING || list_element(inst.bindings, ty) != 0 {
-        let ptr = s.stack[cursor].lo & 0xffffffff;
-        let size = s.stack[cursor+1].lo & 0xffffffff;
+        let ptr = values[cursor].lo & 0xffffffff;
+        let size = values[cursor+1].lo & 0xffffffff;
         if ty == STRING { return lift_text(inst, s, options, ptr, size); }
         return lift_list(inst, s, options, ty, ptr, size, depth);
+    }
+    let flags = flag_count(inst.bindings, ty);
+    if flags > 32 {
+        let start = inst.children.len;
+        let words = (flags+31)/32;
+        for i in words {
+            let word = values[cursor+i].lo & flag_mask(flags-i*32);
+            inst.children.push(ComponentVal { ty: U32, bits: word, .. });
+        }
+        return ComponentVal { ty: ty, first: start, length: words, .. }, ComponentError {};
     }
     if direct_value(inst.bindings, ty) || discriminants(inst.bindings, ty) != 0 {
         // Core type checking has validated the joined signature. Recover
         // the selected case's bit pattern without numeric conversion.
-        var raw = s.stack[cursor];
+        var raw = values[cursor];
         raw.kind = core_type(ty).kind;
         if raw.kind == wtype::ValKind.I32 { raw.lo &= 0xffffffff; }
         var arg, e = lift_scalar(inst.bindings, ty, raw);
         if e.kind != ComponentErrorKind.None { return ComponentVal {}, e; }
-        if handle_kind(inst.bindings, ty) != 0 {
-            let value, moved = pass_handle(inst, ty, arg.bits as! u32, false);
+        if ty == ERROR_CONTEXT || handle_kind(inst.bindings, ty) != 0 {
+            let value, moved = pass_handle(inst, ty, arg.bits as! u32, false, options.scope);
             arg.bits = value as u64;
             return arg, moved;
         }
-        if single_flags(inst.bindings, ty) {
-            let t = inst.bindings.types[ty-128];
-            arg.bits &= ((1 as u64) << ((t.end-t.first) as u64))-1;
-        }
+        if flags > 0 { arg.bits &= flag_mask(flags); }
         if discriminants(inst.bindings, ty) != 0 {
             let t = inst.bindings.types[ty-128];
             let j = if t.tag == 0x6b { (arg.bits as i64)-1 } else { arg.bits as i64 };
             if j >= 0 && inst.bindings.fields[t.first+j].ty != 0 {
-                let child, err = lift_flat(inst, s, options, inst.bindings.fields[t.first+j].ty, cursor+1, depth-1);
+                let child, err = lift_flat(inst, s, options, inst.bindings.fields[t.first+j].ty, values, cursor+1, depth-1);
                 if err.kind != ComponentErrorKind.None { return ComponentVal {}, err; }
                 return variant_value(inst, ty, arg.bits, child), ComponentError {};
             }
@@ -222,7 +240,7 @@ recursive fn lift_flat(inst: ComponentInstance&, s: const wrt::Store&, options: 
     var at = cursor;
     for i in t.first..t.end {
         let field = inst.bindings.fields[i].ty;
-        let child, e = lift_flat(inst, s, options, field, at, depth-1);
+        let child, e = lift_flat(inst, s, options, field, values, at, depth-1);
         if e.kind != ComponentErrorKind.None { return ComponentVal {}, e; }
         inst.children[start+i-t.first] = child;
         at += abi_layout(inst.bindings, field).flat;
@@ -348,7 +366,7 @@ fn task_return(inst: ComponentInstance&, s: wrt::Store&, a: Adapter, base: i64) 
             if err.kind != ComponentErrorKind.None { return err; }
             inst.tasks[i].value = value;
         } else {
-            let value, err = lift_flat(inst, s, a.options, a.target, base, depth);
+            let value, err = lift_flat(inst, s, a.options, a.target, s.stack, base, depth);
             finish_transfers(inst, mark, err.kind != ComponentErrorKind.None);
             if err.kind != ComponentErrorKind.None { return err; }
             inst.tasks[i].value = value;
@@ -603,6 +621,7 @@ fn canonical_decl(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentInstance&, v
         return ComponentError {};
     }
     var opts = check_options(c, v, it);
+    opts.scope = inst.declaring_scope;
     if rejected(v) { return runtime_error(v.err); }
     if it.tag == 32 || it.tag == 33 { opts.memory = it.index; }
     if opts.callback >= 0 {
@@ -653,8 +672,9 @@ fn canonical_decl(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentInstance&, v
         else { params.push(wtype::vt_i32()); }
     }
     else if sig.result != 0 {
-        if !direct_value(l, sig.result) { return canon_error("unsupported canonical result type"); }
-        results.push(core_type(sig.result));
+        if !flat_params(l, sig.result, results, inst.limits.max_type_depth) || results.len != 1 {
+            return canon_error("unsupported canonical result type");
+        }
     }
     if lift {
         let e = check_core_func(eng, s, target, "canon lift core", params, results);
@@ -671,7 +691,9 @@ fn canonical_decl(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentInstance&, v
     }
     let addr, err = wrt::store_create_host_func(eng, s, wrt::HOST_COMPONENT, s.funcs.len as u32, params, results);
     if !wtype::err_is_ok(err) { return runtime_error(err); }
-    inst.adapters.push(Adapter { target: target, address: addr, inputs: params.len, indirect_result: indirect, options: opts, .. });
+    let kind = if results.len == 1 { results[0].kind } else { wtype::ValKind.I32 };
+    inst.adapters.push(Adapter { target: target, address: addr, inputs: params.len,
+        indirect_result: indirect, result_kind: kind, options: opts, .. });
     push_index(v, CORE_FUNC, addr as i64);
     return ComponentError {};
 }
@@ -769,10 +791,19 @@ recursive fn lower_flat<H>(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentIns
         let child = inst.children[value.first];
         return lower_flat(eng, s, inst, options, inst.bindings.fields[t.first+index].ty, child, raw[1..], depth-1, H);
     }
-    if handle_kind(inst.bindings, ty) != 0 {
-        let handle, e = pass_handle(inst, ty, value.bits as! u32, true);
+    if ty == ERROR_CONTEXT || handle_kind(inst.bindings, ty) != 0 {
+        let handle, e = pass_handle(inst, ty, value.bits as! u32, true, options.scope);
         raw[0].lo = handle;
         return e;
+    }
+    let flags = flag_count(inst.bindings, ty);
+    if flags > 0 {
+        for i in (flags+31)/32 {
+            let word, e = flag_word(inst, value, flags, i);
+            if e.kind != ComponentErrorKind.None { return e; }
+            raw[i].lo = word;
+        }
+        return ComponentError {};
     }
     if direct_value(inst.bindings, ty) {
         if ty == CHAR && !valid_char(value.bits) { return canon_error("invalid Unicode scalar value"); }
@@ -990,28 +1021,24 @@ recursive fn finish_sync<H>(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentIn
     if out.results_len != count { return canon_error("unexpected core result count"); }
     if count > 0 {
         raw[0] = s.last_results[out.results_start];
+        let bytes = inst.bytes.len;
+        let children = inst.children.len;
+        var error = ComponentError {};
         if abi_layout(inst.bindings, sig.result).flat > 1 {
             if raw[0].kind != wtype::ValKind.I32 { return canon_error("expected indirect result pointer"); }
-            let bytes = inst.bytes.len;
-            let children = inst.children.len;
             let val, e = lift_memory(inst, s, f.options, sig.result, raw[0].lo, inst.limits.max_type_depth);
-            finish_transfers(inst, base, e.kind != ComponentErrorKind.None);
-            if e.kind != ComponentErrorKind.None {
-                inst.bytes.resize(bytes, 0);
-                inst.children.resize(children, ComponentVal {});
-                return e;
-            }
             result = val;
+            error = e;
         } else {
-            let val, err = lift_scalar(inst.bindings, sig.result, raw[0]);
-            if err.kind != ComponentErrorKind.None { return err; }
+            let val, e = lift_flat(inst, s, f.options, sig.result, raw, 0, inst.limits.max_type_depth);
             result = val;
-            if handle_kind(inst.bindings, sig.result) != 0 {
-                let value, e = pass_handle(inst, sig.result, val.bits as! u32, false);
-                if e.kind != ComponentErrorKind.None { return e; }
-                result.bits = value as u64;
-                finish_transfers(inst, base, false);
-            }
+            error = e;
+        }
+        finish_transfers(inst, base, error.kind != ComponentErrorKind.None);
+        if error.kind != ComponentErrorKind.None {
+            inst.bytes.resize(bytes, 0);
+            inst.children.resize(children, ComponentVal {});
+            return error;
         }
     }
     if f.options.post_return >= 0 {
@@ -1112,7 +1139,7 @@ recursive fn store_value<H>(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentIn
     retptr: u64, result: ComponentVal, depth: i64) -> ComponentError {
     if depth <= 0 { return canon_error("indirect result nesting limit exceeded"); }
     let mem = options.memory;
-    let list, cursor, e = store_payload(s, inst, mem, retptr, result);
+    let list, cursor, e = store_payload(s, inst, mem, retptr, result, options.scope);
     if e.kind != ComponentErrorKind.None || list.ty == 0 { return e; }
     let elem = list_element(inst.bindings, list.ty);
     if elem == 0 && list.ty != STRING {
@@ -1179,7 +1206,7 @@ recursive fn lower_list<H>(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentIns
             if e.kind != ComponentErrorKind.None { return 0, 0, e; }
             start = mark;
             size = inst.bytes.len-mark;
-            align = 2;
+            align = text_alignment(inst, options.encoding == 2 && count < 0x80000000);
             length = count;
         } else if string {
             if size > inst.limits.max_string_bytes {
@@ -1305,7 +1332,7 @@ recursive fn dispatch_component<H>(eng: wrt::Engine&, s: wrt::Store&, inst: Comp
             err = e;
             offset += item.size;
         } else {
-            let arg, e = lift_flat(inst, s, adapter.options, ty, cursor, inst.limits.max_type_depth);
+            let arg, e = lift_flat(inst, s, adapter.options, ty, s.stack, cursor, inst.limits.max_type_depth);
             inst.arguments.push(arg);
             err = e;
             cursor += item.flat;
@@ -1358,7 +1385,7 @@ recursive fn drive_lower<H>(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentIn
             if state.poll == 0 {
                 if adapter.options.asynchronous { s.stack.push(wtype::val_u32(2)); }
                 else if !adapter.indirect_result && sig.result != 0 {
-                    s.stack.push(wtype::Value { kind: core_type(sig.result).kind, .. });
+                    s.stack.push(wtype::Value { kind: adapter.result_kind, .. });
                 }
                 s.pause_after_host = true;
             }
@@ -1369,12 +1396,17 @@ recursive fn drive_lower<H>(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentIn
     inst.arguments.resize(first, ComponentVal {});
     finish_transfers(inst, mark, false);
     var stored = e;
+    var flat: wtype::Value[1] = [wtype::Value { kind: adapter.result_kind, .. }];
     if e.kind == ComponentErrorKind.None && adapter.indirect_result {
         stored = store_value(eng, s, inst, adapter.options, retptr, result, inst.limits.max_type_depth, H);
         finish_transfers(inst, mark, stored.kind != ComponentErrorKind.None);
         if stored.kind != ComponentErrorKind.None {
             discard_result(eng, s, inst, result, inst.limits.max_type_depth, H);
         }
+    } else if e.kind == ComponentErrorKind.None && !adapter.options.asynchronous && sig.result != 0 {
+        // The host may have returned a tuple or record borrowing argument children.
+        stored = lower_flat(eng, s, inst, adapter.options, sig.result, result, flat, inst.limits.max_type_depth, H);
+        finish_transfers(inst, mark, stored.kind != ComponentErrorKind.None);
     }
     inst.bytes.resize(state.bytes, 0);
     inst.children.resize(state.children, ComponentVal {});
@@ -1389,12 +1421,7 @@ recursive fn drive_lower<H>(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentIn
     }
     if adapter.indirect_result { return ComponentError {}; }
     if state.poll > 0 && sig.result != 0 { let _ = s.stack.pop(); }
-    if handle_kind(inst.bindings, sig.result) != 0 {
-        let value, moved = pass_handle(inst, sig.result, result.bits as! u32, true);
-        if moved.kind != ComponentErrorKind.None { return moved; }
-        finish_transfers(inst, mark, false);
-        s.stack.push(wtype::val_u32(value));
-    } else if sig.result != 0 { s.stack.push(lower_scalar(result)); }
+    if sig.result != 0 { s.stack.push(flat[0]); }
     return ComponentError {};
 }
 

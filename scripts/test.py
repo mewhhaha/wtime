@@ -1153,7 +1153,31 @@ def test_component_execution(tmp: Path, goosew: str, bootstrap: str) -> None:
     check_canonical_calls(tmp, goosew, bootstrap)
 
 
-def check_canonical_calls(tmp: Path, goosew: str, bootstrap: str, runner: Path | None = None) -> None:
+def check_aggregates(tmp: Path, goosew: str, bootstrap: str, encoder: Path, runner: Path | None) -> Path:
+    from canonical_inputs import aggregate_inputs
+
+    directory = tmp / "aggregates"
+    directory.mkdir()
+    sources = aggregate_inputs(directory, encoder)
+    builder = build_linux_test if runner else build_test
+    harness = builder(tmp, "aggregate", goosew, bootstrap)
+    cmd = [str(harness), "--allow-files", str(directory), "--"]
+    expected = [f"passed {n}" for n in (0, 1, 5, 32, 64, 65, 512, 513)]
+    expected.extend(f"passed context {n}" for n in range(3))
+    raw = run([*cmd, *map(str, sources)])
+    assert raw.stdout.splitlines() == expected, raw.stdout
+    print(f"  [PASS] {len(sources)} canonical aggregate and error-context calls (interpreter)")
+    if runner:
+        bundles = [src.with_suffix(".cwasm") for src in sources]
+        for src, dst in zip(sources, bundles):
+            run([str(runner), "compile", str(src), "-o", str(dst)])
+        native = run([*cmd, "--allow-precompiled", *map(str, bundles)])
+        assert native.stdout.splitlines() == expected, native.stdout
+        print(f"  [PASS] {len(sources)} canonical aggregate and error-context calls (bundles from {runner})")
+    return directory
+
+
+def check_canonical_calls(tmp: Path, goosew: str, bootstrap: str, runner: Path | None = None) -> Path:
     """Run identical Canonical ABI assertions on raw components or one producer's bundles."""
     fixtures = ROOT / "tests/fixtures/component"
     sources = sorted(fixtures.glob("*.wasm"))
@@ -1173,6 +1197,7 @@ def check_canonical_calls(tmp: Path, goosew: str, bootstrap: str, runner: Path |
     passed = sorted(line.removeprefix("passed ") for line in result.stdout.splitlines())
     assert passed == sorted(src.stem for src in sources), result.stdout
     print(f"  [PASS] {len(passed)} canonical ABI components with indirect calls, strings, signatures and rollback ({mode})")
+    return canonical
 
 
 def test_wtime_wasi_and_run(build_dir: Path, tmp: Path) -> None:
@@ -1588,6 +1613,8 @@ def main() -> int:
         print("  [PASS] incremental validation, deferred calls, work limits and rollback")
         test_component_execution(tmp, goosew, bootstrap)
         native = sys.platform == "linux" and os.uname().machine == "x86_64"
+        check_aggregates(tmp, goosew, bootstrap, build_dir / "wtime-conformance",
+                         build_dir / "wtime-run" if native else None)
         async_calls = (build_linux_test if native else build_test)(tmp, "component_async", goosew, bootstrap)
         check_raw_async(tmp, async_calls)
         print("  [PASS] async lowering, callbacks, pending reads, host yields, nested handles and rollback")

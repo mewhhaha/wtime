@@ -9,6 +9,12 @@ import component.error;
 import component.indirect;
 import component.validation_canon;
 
+// The Rust interpreter packs Latin-1 at byte alignment. The native host
+// requires two-byte alignment for both forms of the compact encoding.
+fn text_alignment(inst: const ComponentInstance&, latin: bool) -> i64 {
+    return if latin && inst.native_modules.len == 0 { 1 } else { 2 };
+}
+
 // ComponentVal always holds UTF-8. Only the guest memory representation
 // depends on the canonical option. Compact strings use bit 31 for UTF-16.
 fn lift_text(inst: ComponentInstance&, s: const wrt::Store&, options: CanonOptions,
@@ -29,7 +35,7 @@ fn lift_text(inst: ComponentInstance&, s: const wrt::Store&, options: CanonOptio
     if size > (inst.limits.max_string_bytes as u64) {
         return ComponentVal {}, component_error(ComponentErrorKind.LimitExceeded, "string exceeds max_string_bytes");
     }
-    let range = check_range(s, mem, ptr, size, 2);
+    let range = check_range(s, mem, ptr, size, text_alignment(inst, latin));
     if range.kind != ComponentErrorKind.None { return ComponentVal {}, range; }
     let start = inst.bytes.len;
     if latin {

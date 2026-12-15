@@ -10,7 +10,8 @@ import subprocess
 import tempfile
 from unittest.mock import patch
 
-from test import ROOT, build_linux_test, build_test, check_canonical_calls, check_native_async, stream_inputs
+from test import (ROOT, build_linux_test, build_test, check_aggregates, check_canonical_calls,
+                  check_native_async, stream_inputs)
 
 INPUTS = ROOT / "tests/fixtures/precompiled"
 
@@ -50,19 +51,63 @@ def check_async_inputs(tmp, host, libs):
     subprocess.run([binary], check=True, timeout=60, cwd=original.parent.parent)
 
 
-def check_async_reference(tmp, host):
+def capture_model_tests(tmp, host, libs):
+    """Keep the original assertions, exporting the guest allocator, flat values and memory."""
+    src = (host.parent / "wtime-component/tests/component_model.rs").read_text()
+    start = src.index("fn canonical_abi_roundtrip_all_types_and_string_encodings()")
+    end = src.index("\n#[test]", start)
+    body = src[start:end]
+    body = body.replace("engine.compile(&cm.finish())", """engine.compile(&{
+        let wasm = cm.finish();
+        fs::write("allocator.wasm", &wasm).unwrap();
+        wasm
+    })""")
+    body = body.replace("    assert_eq!(lifted, sample);", """    assert_eq!(lifted, sample);
+    let mut snapshot = store.read_memory(mem, 0, 2048).unwrap();
+    for v in flat {
+        let (tag, bits) = match v {
+            Value::I32(x) => (0, x as u32 as u64),
+            Value::I64(x) => (1, x as u64),
+            Value::F32(x) => (2, x as u64),
+            Value::F64(x) => (3, x),
+            _ => panic!("unexpected flat slot"),
+        };
+        snapshot.push(tag);
+        snapshot.extend_from_slice(&bits.to_le_bytes());
+    }
+    fs::write("canonical.bin", snapshot).unwrap();""")
+    test = tmp / "component_model.rs"
+    test.write_text(src[:start] + body + src[end:])
+    binary = tmp / "model_tests"
+    cmd = ["rustc", "--edition", "2024", "--test", test,
+           "-L", f"dependency={libs['wtime_component'].parent}", "-o", binary]
+    for name in ("wtime_runtime", "wtime_component", "wtime_types", "wtime_wasi"):
+        cmd += ["--extern", f"{name}={libs[name]}"]
+    subprocess.run(cmd, check=True, cwd=host)
+    subprocess.run([binary, "canonical_abi_", "canon_overflowing_list_and_string_pointers"],
+                   check=True, cwd=tmp, timeout=60)
+
+
+def check_component_references(tmp, host, aggregates, canonical):
     from check_run_original import dependencies
 
     libs = dependencies(host)
     check_async_inputs(tmp, host, libs)
-    src = ROOT / "tests/fixtures/component/async/oracle.rs.in"
-    binary = tmp / "async_reference"
-    cmd = ["rustc", "--edition", "2024", "--crate-name", "async_reference", src,
-           "-L", f"dependency={libs['wtime_aot_host'].parent}", "-o", binary]
-    for name in ("wtime_runtime", "wtime_component", "wtime_aot_host", "wtime_component_host"):
-        cmd += ["--extern", f"{name}={libs[name]}"]
-    subprocess.run(cmd, check=True, cwd=host)
-    subprocess.run([binary, *stream_inputs(tmp)], check=True, timeout=60)
+    capture_model_tests(tmp, host, libs)
+    subprocess.run([canonical, "--allow-files", tmp, "--", "--model",
+                    tmp / "allocator.wasm", tmp / "canonical.bin"], check=True, timeout=60)
+    for name, source, inputs in [
+        ("async_reference", "async/oracle.rs.in", stream_inputs(tmp)),
+        ("aggregate_reference", "aggregate.rs.in", [aggregates, ROOT / "tests/fixtures/component/compact.wasm"]),
+    ]:
+        src = ROOT / "tests/fixtures/component" / source
+        binary = tmp / name
+        cmd = ["rustc", "--edition", "2024", "--crate-name", name, src,
+               "-L", f"dependency={libs['wtime_aot_host'].parent}", "-o", binary]
+        for dep in ("wtime_runtime", "wtime_component", "wtime_aot_host", "wtime_component_host"):
+            cmd += ["--extern", f"{dep}={libs[dep]}"]
+        subprocess.run(cmd, check=True, cwd=host)
+        subprocess.run([binary, *inputs], check=True, timeout=60)
 
 
 def nested_component():
@@ -1072,8 +1117,10 @@ if __name__ == "__main__":
             compare_command_bundles(tmp, debug / "wtime-run", args.bin_dir / "wtime-run")
             compare_cli(tmp, debug / "wtime-run", args.bin_dir / "wtime-run", args.bin_dir / "wtime-conformance", goose=True)
             from check_http import check_concurrent_command
-            check_async_reference(tmp, debug.parent.parent)
-            check_canonical_calls(tmp, args.goosew, args.wtime_aot, debug / "wtime-run")
+            aggregates = check_aggregates(tmp, args.goosew, args.wtime_aot, args.bin_dir / "wtime-conformance",
+                                          debug / "wtime-run")
+            canonical = check_canonical_calls(tmp, args.goosew, args.wtime_aot, debug / "wtime-run")
+            check_component_references(tmp, debug.parent.parent, aggregates, canonical)
             check_native_async(tmp, build_linux_test(tmp, "component_async", args.goosew, args.wtime_aot),
                                debug / "wtime-run")
             check_concurrent_command(build_linux_test(tmp, "preview2_concurrent", args.goosew, args.wtime_aot),

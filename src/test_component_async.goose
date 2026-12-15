@@ -19,6 +19,7 @@ import types.types;
 import types.error;
 import component.validation_canon;
 import component.waitables;
+import component.objects;
 import runtime.host;
 
 fn check(ok: bool, label: const u8[:]) {
@@ -100,19 +101,19 @@ fn exercise(eng: wrt::Engine&, path: const u8[:], mode: i64, native: bool = fals
         return wcomp::ComponentError {};
     }
     var linked = wcomp::ComponentError {};
+    var c = wcomp::Component {};
+    var imports = wcomp::ComponentLinker {};
+    var plan = wcomp::ComponentPre { component: c, host: imports, .. };
     if native {
-        var c = wcomp::Component {};
-        var imports = wcomp::ComponentLinker {};
-        var plan = wcomp::ComponentPre { component: c, host: imports, .. };
         var msg: u8[>..] = [];
         check(wwasi::load_trusted_component(eng,raw,wrt::ExecutionLimits {},false,plan,msg),msg);
         linked = wcomp::prelink_component(eng,l,plan);
-        if linked.kind == wcomp::ComponentErrorKind.None {
-            linked = wcomp::instantiate_prepared(eng,s,plan,inst) { event, params, out => host(event,params,out) };
-            check(inst.native_modules.len > 0,"missing native instance");
-        }
     } else {
-        linked = wcomp::instantiate_component(eng, s, l, raw, inst) { event, params, out => host(event, params, out) };
+        linked = wcomp::prepare_component(eng,l,raw,plan);
+    }
+    if linked.kind == wcomp::ComponentErrorKind.None {
+        linked = wcomp::instantiate_prepared(eng,s,plan,inst) { event, params, out => host(event,params,out) };
+        check((inst.native_modules.len > 0) == native,"unexpected execution mode");
     }
     if mode == 15 {
         check(linked.kind == wcomp::ComponentErrorKind.Link && linked.message == "function import 'ping' type mismatch: host provides ComponentFuncType { params: [], result: None, is_async: false }, component expects ComponentFuncType { params: [], result: None, is_async: true }", linked.message);

@@ -7,6 +7,7 @@ import component.scope;
 import component.validation_types;
 
 struct CanonOptions {
+    scope: i64 = 0,
     encoding: i64 = -1,
     memory: i64 = -1,
     realloc: i64 = -1,

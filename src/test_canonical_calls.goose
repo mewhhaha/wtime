@@ -1,5 +1,7 @@
 // Canonical ABI scenarios from the Rust v0.15.0 component host tests.
 import std;
+import types.error;
+import types.types;
 import dictionary;
 import component.reader;
 import os;
@@ -235,7 +237,10 @@ fn exercise(eng: wrt::Engine&, l: wcomp::ComponentLinker&, raw: const u8[:], tes
         check_encoded("echo-utf16", "é🚀", 3, [233,0,61,216,128,222]);
         let compact = wcomp::CanonOptions { encoding: 2, memory: 0, .. };
         let _, misaligned = wcomp::lift_text(inst, s, compact, 513, 3);
-        check(misaligned.kind == wcomp::ComponentErrorKind.CanonicalAbi, "misaligned compact string");
+        if native { check(misaligned.kind == wcomp::ComponentErrorKind.CanonicalAbi, "misaligned compact string"); }
+        else { success(misaligned); }
+        let _, odd = wcomp::lift_text(inst, s, compact, 513, 0x80000001);
+        check(odd.kind == wcomp::ComponentErrorKind.CanonicalAbi, "misaligned compact UTF-16");
         let _ = wrt::mem_store_u16(s, 0, 512, 0xd800);
         let _, bad = wcomp::lift_text(inst, s, compact, 512, 0x80000001);
         check(bad.kind == wcomp::ComponentErrorKind.CanonicalAbi, "truncated surrogate");
@@ -298,7 +303,23 @@ fn exercise(eng: wrt::Engine&, l: wcomp::ComponentLinker&, raw: const u8[:], tes
     } else if test == "second" {
         check(call("pr-count", none).bits == 0, "fresh store");
     } else if test == "compact" {
-        check(call("take", [text(inst, "café")]).bits == 2, "Latin-1 alignment");
+        let alignment: u64 = if native { 2 } else { 1 };
+        check(call("take", [text(inst, "café")]).bits == alignment, "Latin-1 alignment");
+        let _ = wrt::mem_write_slice(s, 0, 101, "abc");
+        let _ = wrt::mem_write_slice(s, 0, 102, "abc");
+        let opts = wcomp::CanonOptions { memory: 0, encoding: 2, .. };
+        for j in 2 {
+            let at = (16*j) as u64;
+            let _ = wrt::mem_store_u32(s, 0, at, (101+j) as u32);
+            let _ = wrt::mem_store_u32(s, 0, at+4, 3);
+            let v, err = wcomp::lift_memory(inst, s, opts, wcomp::STRING, at, inst.limits.max_type_depth);
+            if j == 0 && native {
+                check(err.kind == wcomp::ComponentErrorKind.CanonicalAbi, "odd native compact pointer");
+            } else {
+                success(err);
+                check(wcomp::byte_contents(inst, v) == (if j == 0 { "aab" } else { "abc" }), "compact pointer");
+            }
+        }
     } else if test == "nested" {
         echo("echo-utf16", text(inst, "Hello, café 🚀 日本語!"));
         echo("echo-latin1-utf16", text(inst, "café-naïve-résumé"));
@@ -333,8 +354,171 @@ fn exercise(eng: wrt::Engine&, l: wcomp::ComponentLinker&, raw: const u8[:], tes
     }
 }
 
+// Replay component_model.rs with the core allocator emitted by the original test.
+// Its snapshot contains 2048 guest bytes followed by (kind, little-endian bits).
+fn check_model(allocator: const u8[:], snapshot: const u8[:]) {
+    var wasm: u8[>..] = [];
+    var expected: u8[>..] = [];
+    check(read_file(allocator, wasm) && read_file(snapshot, expected), "model inputs");
+    var pool = wdec::Module {};
+    var eng = wrt::Engine { pool: pool, .. };
+    let _ = wrt::engine_init(eng, wtype::config_default());
+    var s = wrt::Store {};
+    wrt::store_init(s, eng);
+    let module_id, ec = wrt::engine_compile_single(eng, wasm);
+    check(wtype::err_is_ok(ec), "compile allocator");
+    let id, ei = wrt::instantiate_module(eng, s, module_id);
+    check(wtype::err_is_ok(ei), "instantiate allocator");
+    let mem, m = wrt::store_instance_export(s, id, "memory");
+    let alloc, a = wrt::store_instance_export(s, id, "cabi_realloc");
+    check(m && a, "allocator exports");
+    var opts = wcomp::CanonOptions { memory: mem.addr, realloc: alloc.addr, encoding: 0, .. };
+    var l = wcomp::ComponentLinker {};
+    var resources = wcomp::ResourceTable {};
+    var inst = wcomp::ComponentInstance { bindings: l, resources: resources, .. };
+    let depth = inst.limits.max_type_depth;
+
+    fn define(tag: u8, types: const i64[:]) -> i64 {
+        let start = l.fields.len;
+        for ty in types { l.fields.push(wcomp::TypeField { ty: ty, .. }); }
+        return wcomp::intern_type(l, wcomp::RuntimeType { tag: tag, first: start, end: l.fields.len, .. });
+    }
+    fn flags(n: i64) -> i64 {
+        let types: i64[40] = [0; 40];
+        return define(0x6e, types[..n]);
+    }
+    fn layout(ty: i64, size: i64, alignment: i64, kinds: const wtype::ValKind[:]) {
+        let abi = wcomp::abi_layout(l, ty);
+        check(abi.size == size && abi.alignment == alignment && abi.flat == kinds.len, "layout");
+        var flat: wtype::ValType[>..] = [];
+        check(wcomp::flat_params(l, ty, flat, depth) && flat.len == kinds.len, "flat width");
+        for i in kinds.len { check(flat[i].kind == kinds[i], "flat kind"); }
+    }
+    let i = wtype::ValKind.I32;
+    let j = wtype::ValKind.I64;
+    layout(define(0x72, [wcomp::U8,wcomp::U64,wcomp::U16]), 24, 8, [i,j,i]);
+    layout(define(0x71, [wcomp::F32,wcomp::U64,0]), 16, 8, [i,j]);
+    layout(flags(3), 1, 1, [i]);
+    layout(flags(12), 2, 2, [i]);
+    layout(flags(25), 4, 4, [i]);
+    let wide = flags(40);
+    layout(wide, 8, 4, [i,i]);
+
+    fn roundtrip(value: wcomp::ComponentVal) {
+        let ty = value.ty;
+        var flat: wtype::Value[>..] = [];
+        flat.resize(wcomp::abi_layout(l, ty).flat, wtype::Value {});
+        if ty == wcomp::STRING {
+            for k in flat.len { flat[k] = wtype::val_u32(0); }
+        } else {
+            // Operate on the fields directly, before the 16-slot call boundary.
+            success(wcomp::init_flat(l, l.types[ty-128], flat, depth));
+        }
+        success(wcomp::lower_flat(eng, s, inst, opts, ty, value, flat, depth) { event, params, out =>
+            wcomp::link_error("unexpected import")
+        });
+        let copy, e = wcomp::lift_flat(inst, s, opts, ty, flat, 0, depth);
+        success(e);
+        check(equal(inst, value, copy), "flat round trip");
+        if ty == wcomp::STRING { return; }
+        check(flat.len == 30 && expected.len == 2048+9*flat.len, "snapshot length");
+        for k in flat.len {
+            let at = 2048+9*k;
+            let tag: u8 = if flat[k].kind == i { 0 } else if flat[k].kind == j { 1 }
+                else if flat[k].kind == wtype::ValKind.F32 { 2 } else { 3 };
+            if expected[at] != tag || binary::u64le(expected, at+1) != flat[k].lo {
+                print("slot ", k, " kind ", tag, " bits ", flat[k].lo);
+                exit(1);
+            }
+        }
+    }
+    for encoding in 3 {
+        opts.encoding = encoding;
+        for sample in ["", "hello world", "café naïve", "rust 🦀 wasm 🚀"] {
+            roundtrip(text(inst, sample));
+        }
+    }
+    opts.encoding = 0;
+    let nums = define(0x70, [wcomp::U32]);
+    let pair = define(0x6f, [wcomp::U8,wcomp::STRING]);
+    let color = define(0x6d, [0,0,0]);
+    let opt = define(0x6b, [wcomp::U64]);
+    let res = define(0x6a, [wcomp::STRING,wcomp::U32]);
+    let cases = define(0x71, [0,wcomp::F32,wcomp::STRING,wcomp::U64]);
+    let rec = define(0x72, [wcomp::BOOL,wcomp::S8,wcomp::U8,wcomp::S16,wcomp::U16,wcomp::S32,wcomp::U32,
+        wcomp::S64,wcomp::U64,wcomp::F32,wcomp::F64,wcomp::CHAR,wcomp::STRING,nums,pair,color,wide,opt,res,cases]);
+    fn word(bits: u64) -> wcomp::ComponentVal { return scalar(wcomp::U32, bits); }
+    let fields = [
+        scalar(wcomp::BOOL,1),scalar(wcomp::S8,214),scalar(wcomp::U8,200),scalar(wcomp::S16,64302),
+        scalar(wcomp::U16,60000),scalar(wcomp::S32,4294867296),word(3000000000),
+        scalar(wcomp::S64,0xfffffffde78ee600),scalar(wcomp::U64,18000000000),
+        scalar(wcomp::F32,binary::bits_of_f32(3.5)),scalar(wcomp::F64,binary::bits_of_f64(-123.75)),
+        scalar(wcomp::CHAR,0x3bb),text(inst,"component-model"),
+        group(inst,nums,[word(10),word(20),word(30)]),
+        group(inst,pair,[scalar(wcomp::U8,7),text(inst,"ok")]),scalar(color,2),
+        group(inst,wide,[word(0xdeadbeef),word(0xa5)]),
+        wcomp::variant_value(inst,opt,1,scalar(wcomp::U64,999)),
+        wcomp::variant_value(inst,res,0,text(inst,"yay")),
+        wcomp::variant_value(inst,cases,2,text(inst,"inside"))
+    ];
+    let record = group(inst, rec, fields);
+    success(wcomp::store_value(eng, s, inst, opts, 64, record, depth) { event, params, out =>
+        wcomp::link_error("unexpected import")
+    });
+    let loaded, err = wcomp::lift_memory(inst, s, opts, rec, 64, depth);
+    success(err);
+    check(equal(inst, loaded, record), "record in guest memory");
+    roundtrip(record);
+    for k in 2048 {
+        if wrt::mem_read_u8(s, mem.addr, k as u64) != expected[k] { print("guest byte ", k); exit(1); }
+    }
+    // Invalid inputs from the two component_model.rs rejection tests.
+    fn reject(ty: i64, lo: u32, hi: u32 = 0, encoding: i64 = 0) {
+        var option = opts;
+        option.encoding = encoding;
+        let values = [wtype::val_u32(lo), wtype::val_u32(hi)];
+        let _, e = wcomp::lift_flat(inst, s, option, ty, values, 0, depth);
+        check(e.kind == wcomp::ComponentErrorKind.CanonicalAbi, "invalid flat input accepted");
+    }
+    fn reject_memory(ty: i64, ptr: u64) {
+        let _, e = wcomp::lift_memory(inst, s, opts, ty, ptr, depth);
+        check(e.kind == wcomp::ComponentErrorKind.CanonicalAbi, "invalid memory input accepted");
+    }
+    let _ = wrt::mem_write_slice(s, mem.addr, 16, "\xff\xfe\xfd");
+    let _ = wrt::mem_store_u16(s, mem.addr, 32, 0xd800);
+    reject(wcomp::STRING, 16, 3);
+    reject(wcomp::STRING, 32, 1, 1);
+    reject(wcomp::STRING, 33, 1, 1);
+    reject(wcomp::CHAR, 0xd800);
+    reject(wcomp::CHAR, 0x110000);
+    reject(define(0x6b, [wcomp::U32]), 2);
+    reject(define(0x6d, [0,0]), 3);
+    reject_memory(wcomp::U64, 3);
+    let _ = wrt::mem_store_u32(s, mem.addr, 0, 0xefbeadde);
+    reject(nums, 0xfffffffc, 2);
+    inst.limits.max_list_elements = 4294967295;
+    reject(nums, 0, 0x40000001);
+    reject(wcomp::STRING, 0xfffffffc, 8);
+    reject(wcomp::STRING, 0xfffffffe, 4, 1);
+    reject_memory(define(0x72, [wcomp::U32,wcomp::U32]), 0xfffffffc);
+    reject_memory(wide, 0xfffffffc);
+
+    // Make the bump allocator return the same near-end pointer as the
+    // original host stub. A rejected write must preserve the marker at 0.
+    s.globals[wrt::store_inst_global(s, id, 0)].val = wtype::val_u32(0xfffffffc);
+    let list = group(inst, nums, [word(1),word(2)]);
+    var slots = [wtype::val_u32(0), wtype::val_u32(0)];
+    let bad = wcomp::lower_flat(eng, s, inst, opts, nums, list, slots, depth) { event, params, out =>
+        wcomp::link_error("unexpected import")
+    };
+    let marker, _ = wrt::mem_load_u32(s, mem.addr, 0);
+    check(bad.kind == wcomp::ComponentErrorKind.CanonicalAbi && marker == 0xefbeadde, "allocator wraparound");
+    print("matched Rust memory, 30 typed slots and 15 rejected inputs");
+}
+
 fn main() {
     let argv = args();
+    if argv.len == 4 && argv[1] == "--model" { check_model(argv[2], argv[3]); return; }
     let native = argv.len > 2 && argv[1] == "--allow-precompiled";
     let at = if native { 2 } else { 1 };
     for test in ["spilled","strings","compact","nested","leave","primitive","typed","bad-lift","bad-post","bad-alloc","bad-lower","rollback-lift","rollback-lower"] {

@@ -88,9 +88,27 @@ fn variant_value(inst: ComponentInstance&, ty: i64, tag: u64, payload: Component
     return ComponentVal { ty: ty, bits: tag, first: index, .. };
 }
 
+fn flag_mask(remaining: i64) -> u64 {
+    if remaining >= 32 { return 0xffffffff; }
+    return ((1 as u64) << (remaining as u64))-1;
+}
+
+// A host can supply fewer or more words than the declared flags type.
+// Zero-extend missing words and ignore trailing words and padding bits.
+fn flag_word(inst: const ComponentInstance&, value: ComponentVal, count: i64, i: i64) -> u64, ComponentError {
+    if count <= 32 { return value.bits & flag_mask(count), ComponentError {}; }
+    if i >= value.length { return 0, ComponentError {}; }
+    if value.first < 0 || value.first > inst.children.len-value.length {
+        return 0, canon_error("invalid flags word range");
+    }
+    let word = inst.children[value.first+i];
+    if word.ty != U32 { return 0, canon_error("expected u32 flags word"); }
+    return word.bits & flag_mask(count-i*32), ComponentError {};
+}
+
 // Follow the selected cases only. The entire result area must still be
 // valid even when the selected payload is empty.
-fn store_payload(s: wrt::Store&, inst: ComponentInstance&, mem: i64, ptr: u64, val: ComponentVal) ->
+fn store_payload(s: wrt::Store&, inst: ComponentInstance&, mem: i64, ptr: u64, val: ComponentVal, scope: i64) ->
     ComponentVal, u64, ComponentError {
     let l = &inst.bindings;
     let layout = abi_layout(l, val.ty);
@@ -122,11 +140,21 @@ fn store_payload(s: wrt::Store&, inst: ComponentInstance&, mem: i64, ptr: u64, v
         if tag == 0x6f || tag == 0x72 { return current, cursor, ComponentError {}; }
     }
     var bits = current.bits;
-    if handle_kind(l, current.ty) != 0 {
-        let handle, e = pass_handle(inst, current.ty, bits as! u32, true);
+    let flags = flag_count(l, current.ty);
+    if flags > 32 {
+        for i in (flags+31)/32 {
+            let word, e = flag_word(inst, current, flags, i);
+            if e.kind != ComponentErrorKind.None { return ComponentVal {}, 0, e; }
+            let _ = wrt::mem_store_u32(s, mem as u32, cursor+((i*4) as u64), word as u32);
+        }
+        return ComponentVal {}, 0, ComponentError {};
+    }
+    if flags > 0 { bits &= flag_mask(flags); }
+    else if current.ty == ERROR_CONTEXT || handle_kind(l, current.ty) != 0 {
+        let handle, e = pass_handle(inst, current.ty, bits as! u32, true, scope);
         if e.kind != ComponentErrorKind.None { return ComponentVal {}, 0, e; }
         bits = handle as u64;
-    } else if !channel_type(l, current.ty) && !single_flags(l, current.ty) && (current.ty < CHAR || current.ty > BOOL) { return ComponentVal {}, 0, canon_error("unsupported indirect payload"); }
+    } else if !channel_type(l, current.ty) && (current.ty < CHAR || current.ty > BOOL) { return ComponentVal {}, 0, canon_error("unsupported indirect payload"); }
     for i in abi_layout(l, current.ty).size {
         wrt::mem_write_u8(s, mem as u32, cursor+(i as u64), (bits >> ((i*8) as u64)) as! u8);
     }
