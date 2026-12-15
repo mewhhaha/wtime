@@ -361,19 +361,49 @@ extern fn sys_getppid() -> i64;
 extern fn sys_prctl(op: i64, arg: i64, a: i64, b: i64, c: i64) -> i64;
 extern fn sys_wait4(pid: i64, status: i32[1]&, flags: i64, usage: i64) -> i64;
 
-extern fn sys_sigprocmask(how: i64, mask: u64[1]&, old: i64, size: i64) -> i64;
+extern fn sys_sigprocmask(how: i64, mask: u64[1]&, old: u64[1]&, size: i64) -> i64;
 extern fn sys_signalfd(fd: i64, mask: u64[1]&, size: i64, flags: i64) -> i64;
 extern fn sys_kill(pid: i64, signo: i64) -> i64;
 
-// The serve command exits after teardown. The C embedding also drains
-// the descriptor and restores the previous mask before returning.
-export fn wt_shutdown_fd() -> i64 {
+// Keep the previous mask for embedders. We never install or replace
+// process-wide signal handlers. Only undo our two changes at teardown.
+fn open_shutdown() -> i64 {
     var mask: u64[1] = [0x4002]; // SIGINT and SIGTERM
+    var old: u64[1] = [0];
     let fd = sys_signalfd(-1,mask,8,0x80800);
     if fd < 0 { return fd; }
-    let rc = sys_sigprocmask(0,mask,0,8);
+    let rc = sys_sigprocmask(0,mask,old,8);
     if rc < 0 { let _ = sys_close(fd); return rc; }
-    return fd;
+    return fd | (((mask[0] & ~old[0]) as i64) << 32);
+}
+
+// The serve command exits after teardown.
+export fn wt_shutdown_fd() -> i64 {
+    let result = open_shutdown();
+    return if result < 0 { result } else { result & 0xffffffff };
+}
+
+export fn wt_shutdown_control(op: i64, handle: i64) -> i64 {
+    if op == 0 { return open_shutdown(); }
+    let fd = handle & 0xffffffff;
+    if op == 1 {
+        var info: u8[128] = [0;128];
+        loop {
+            let rc = sys_read(fd,info);
+            if rc == -4 { continue; }
+            if rc == -11 { return 0; }
+            if rc != 128 { return if rc < 0 { rc } else { -5 }; }
+            return info[0] as i64;
+        }
+    }
+    if op == 2 {
+        var mask: u64[1] = [((handle >> 32) & 0x4002) as u64];
+        var old: u64[1] = [0];
+        let closed = sys_close(fd);
+        let rc = sys_sigprocmask(1,mask,old,8);
+        return if rc < 0 { rc } else { closed };
+    }
+    return -22;
 }
 
 // Only cancel a still-running direct child. A child remains waitable

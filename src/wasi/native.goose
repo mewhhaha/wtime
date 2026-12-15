@@ -77,6 +77,7 @@ fn native_request_worker(pid: i64, channel: u8[:]) -> i64 {
     let _ = channel;
     return -38;
 }
+fn native_shutdown_control(op: i64, handle: i64) -> i64 { return -38; }
 fn native_shutdown_fd() -> i64 { return -38; }
 fn native_cancel_worker(pid: i64) -> i64 { let _ = pid; return -38; }
 fn native_parallelism() -> i64 { return 1; }

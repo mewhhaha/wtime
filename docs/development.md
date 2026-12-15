@@ -1698,6 +1698,16 @@ The comparison also checks `compile` and `compose` output on Linux x64. All 22 p
 
 The Linux check also invokes `wtime-run.host.elf` directly with a grant limited to one directory. The path resolver and input reader share one page of host memory. With a 16 KiB read buffer the host failed while opening a file inside the grant. With 4 KiB reads, a command with a 16 KiB custom section runs and compiles. The test verifies mounts and output in the granted directory and rejection in its parent. The smaller buffer may increase the number of reads for large files.
 
+### Linux shutdown signals
+
+The [shutdown API](../src/wasi/shutdown.goose) uses a Linux x64 host built with memory views. Call `dispatch_shutdown_worker(notify)` at the start of the program and return when it handles a worker. Open one `ShutdownHub` with `shutdown_open` before starting other threads so they inherit the signal mask. The worker watches a nonblocking signalfd for process-directed SIGINT and SIGTERM.
+
+`shutdown_install` accepts a callback token and an optional shared flag. A zero token selects flag-only notification. `shutdown_flag` returns an owned reference that can outlive the listener. Release each such reference with `shutdown_drop_flag`. `shutdown_trigger` targets one listener synchronously. A process signal sets every flag before calling the pending callbacks in registration order. Each callback runs once outside the registry lock and may install or drop listeners. The last nonzero callback result is available through `shutdown_callback_error`. Keep callback data in shared storage until in-flight callbacks finish.
+
+Drop each listener with `shutdown_drop`. Stop other users of the hub before calling `shutdown_close` on the opening thread. It joins the worker, closes the descriptors and unblocks only signals that were unblocked on entry.
+
+Run `python3 -B scripts/check_shutdown.py "$RUST"`. All four original Rust tests passed. The [Goose test](../src/test_shutdown.goose) passed with both the default mask and inherited blocked SIGINT, including repeated triggers, reentrant registration, callback errors, SIGTERM, SIGINT, reinstall and cleanup. The implementation leaves signal handlers untouched. Thread-directed delivery via `raise`, Rust panic recovery and the test that installs a replacement handler during registration remain unmatched.
+
 ### Linux socket reactor
 
 The [reactor](../src/wasi/reactor.goose) supports Linux x64 hosts linked with memory views. Import `wasi.reactor` and call `wwasi::reactor_new()`. Check the returned status before using the handle. Pass a descriptor, a 64-bit token and an interest mask to `reactor_register`. TCP streams, listeners, UDP sockets and other pollable descriptors use the same API. All ones is reserved for wakeups. Change the mask or token with `reactor_reregister`. Empty interest disarms a watch while keeping the registration. Use `reactor_deregister` before closing a descriptor or `reactor_deregister_token` to remove every watch with a given token, even after the original descriptor closed.
@@ -1838,7 +1848,7 @@ The runner matched Rust on exit status and both output streams in 40 command com
 
 The [native embedding example](../src/test_wasi_embedding.goose) ports the compile-only Rust documentation example. The comparison runs it with a guest that checks the read-only mount's inherited rights, returns arguments, environment and guest mount name in captured stdout, and exits with status 23.
 
-The 29 Rust host library unit tests passed on Linux x64. These are counted separately from the integration tests. Remaining work includes the other operating systems and the shutdown callback API.
+The 29 Rust host library unit tests passed on Linux x64. These are counted separately from the integration tests. See [shutdown signals](#linux-shutdown-signals) for the subset exercised on Goose. Other operating systems remain open.
 
 ### Preview 1 files on Linux x64
 
