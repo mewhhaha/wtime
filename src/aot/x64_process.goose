@@ -190,6 +190,60 @@ fn view_thread_exit(a: X64Asm&, normal: i64) -> i64 {
     return label;
 }
 
+// A handler may run on any host thread, including during a syscall.
+// Use only fixed, process-lifetime storage and raw Linux syscalls here.
+// The ordinary dispatcher drains the nonblocking eventfd and runs Goose.
+fn process_signal_address(a: X64Asm&) {
+    if !a.signal_state {
+        x64_xor_rr(a,false,RAX,RAX);
+        host_return(a,1,true);
+        return;
+    }
+    let handler = x64_new_label(a);
+    let restore = x64_new_label(a);
+    let get_handler = x64_new_label(a);
+    let get_restore = x64_new_label(a);
+    let retry = x64_new_label(a);
+    let done = x64_new_label(a);
+    x64_mov_rm(a,true,RAX,RSP,8);
+    x64_cmp_ri(a,true,RAX,1);
+    x64_jcc(a,CC_E,get_handler);
+    x64_cmp_ri(a,true,RAX,2);
+    x64_jcc(a,CC_E,get_restore);
+    x64_lea_rip(a,RAX,3,0);
+    host_return(a,1,true);
+    x64_bind(a,get_handler);
+    x64_lea_rip(a,RAX,0,handler);
+    host_return(a,1,true);
+    x64_bind(a,get_restore);
+    x64_lea_rip(a,RAX,0,restore);
+    host_return(a,1,true);
+
+    x64_bind(a,handler);
+    x64_lea_rip(a,R8,3,0);
+    // Acquire a transient reference before loading fd+1. Teardown
+    // unpublishes the descriptor and waits for these references.
+    a.code.append([0xf0,0x49,0xff,0x40,0x08]); // lock inc qword [r8+8]
+    x64_mov_rm(a,true,RDI,R8,0);
+    x64_test_rr(a,true,RDI,RDI);
+    x64_jcc(a,CC_E,done);
+    x64_sub_ri(a,true,RDI,1);
+    x64_lea_disp(a,RSI,R8,16);
+    x64_mov_ri32(a,RDX,8);
+    x64_bind(a,retry);
+    x64_mov_ri32(a,RAX,1); // write(eventfd, &one, sizeof(one))
+    x64_syscall(a);
+    x64_cmp_ri(a,true,RAX,-4);
+    x64_jcc(a,CC_E,retry);
+    x64_bind(a,done);
+    a.code.append([0xf0,0x49,0xff,0x48,0x08]); // lock dec qword [r8+8]
+    x64_ret(a);
+    x64_bind(a,restore);
+    x64_mov_ri32(a,RAX,15); // rt_sigreturn
+    x64_syscall(a);
+    x64_ud2(a);
+}
+
 fn process_primitive(a: X64Asm&, name: const u8[:], reserve: i64, wide: bool, fail: i64, thread: i64 = -1) {
     if name == "guest_append" || name == "append_buffer" { process_append(a, reserve, wide, fail, name == "append_buffer"); }
     else if name == "guest_copy" || name == "guest_store" || name == "guest_check" || name == "read_guest_stdin" { process_guest_access(a, name, fail); }
@@ -265,6 +319,9 @@ fn process_primitive(a: X64Asm&, name: const u8[:], reserve: i64, wide: bool, fa
     else if name == "sys_getpid" { process_syscall(a, 39, 0, 0); }
     else if name == "sys_getppid" { process_syscall(a, 110, 0, 0); }
     else if name == "sys_prctl" { process_syscall(a, 157, 5, 0); }
+    else if name == "signal_address" { process_signal_address(a); }
+    else if name == "sys_sigaction" { process_syscall(a, 13, 4, 6); }
+    else if name == "sys_getaction" { process_syscall(a, 13, 4, 4); }
     else if name == "sys_sigprocmask" { process_syscall(a, 14, 4, 6); }
     else if name == "sys_signalfd" { process_syscall(a, 289, 4, 2); }
     else if name == "sys_kill" { process_syscall(a, 62, 2, 0); }

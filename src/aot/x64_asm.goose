@@ -107,6 +107,7 @@ root struct X64Asm {
     gc_reserve_bytes: u64 = 0,
     extra_end: i32 = 16384,
     profile_base: i32 = 920,
+    signal_state: bool = false,
     code: u8[>..] = [],
     rodata: u8[>..] = [],
     labels: i64[>..] = [],

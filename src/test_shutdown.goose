@@ -44,6 +44,8 @@ fn main() {
     checkpoint("initial");
     var hub,rc = wwasi::shutdown_open();
     assert(rc == 0);
+    let other,busy = wwasi::shutdown_open();
+    assert(busy == -16 && other.address == 0);
     var first,err = wwasi::shutdown_install(hub,token);
     assert(err == 0 && !wwasi::shutdown_triggered(first));
     var flag = wwasi::shutdown_flag(first);

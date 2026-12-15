@@ -6,20 +6,20 @@ import runtime.view_io;
 import wasi.native;
 import wasi.reactor;
 
-// One Linux signal source per process. Install before starting worker
-// threads so they inherit the mask. Only the installing thread closes it.
+// A single owner installs and restores process-wide SIGINT and SIGTERM handlers.
 struct ShutdownHub { address: i64 = 0, }
 struct ShutdownSignal { hub: ShutdownHub, node: i64 = 0, }
 struct ShutdownFlag { address: i64 = 0, }
 
 const SHUTDOWN_JOB: i64 = 0x57415353;
 const SHUTDOWN_NOTIFY: i64 = 0x5741534e;
-const HUB_BYTES: i64 = 64;
+const HUB_BYTES: i64 = 72;
 const LISTENER_BYTES: i64 = 32;
 const FLAG_BYTES: i64 = 16;
 
-// Shared words in a hub: registry lock, reactor, signal handle, list
-// head, installing thread, worker, stop request, last callback error.
+// Shared words in a hub: registry lock, reactor, eventfd, list
+// head, installing thread, worker, stop request, last callback error,
+// dispatcher ready.
 // Nodes hold next, flag address, callback token and fired state.
 // A flag is reference counted independently of listener lifetime.
 fn shutdown_new_flag() -> ShutdownFlag {
@@ -152,6 +152,9 @@ fn dispatch_shutdown_worker<Notify>() -> bool {
         if job == SHUTDOWN_NOTIFY {
             return Notify(hub,wrt::view_io(13,0,3,0) as! u64);
         }
+        let unblocked = native_shutdown_control(3,reactor_load(p,16) as i64);
+        if unblocked < 0 { return unblocked; }
+        reactor_store(p,64,1);
         let r = OsReactor { reactor_load(p,8) as i64 };
         var events: ReactorEvent[>..] = [];
         loop {
@@ -173,7 +176,7 @@ fn shutdown_open() -> ShutdownHub,i64 {
     if rc < 0 { return ShutdownHub {},rc; }
     let handle = native_shutdown_control(0,0);
     if handle < 0 { reactor_close(r); return ShutdownHub {},handle; }
-    rc = reactor_register(r,handle & 0xffffffff,0,REACTOR_READABLE);
+    rc = reactor_register(r,handle,0,REACTOR_READABLE);
     if rc == 0 {
         let p = native_store_heap(HUB_BYTES);
         if p > 0 {
@@ -182,10 +185,14 @@ fn shutdown_open() -> ShutdownHub,i64 {
             reactor_store(p,32,wrt::view_io(15,0,0,0) as u64);
             let worker = wrt::view_spawn(SHUTDOWN_JOB,p,0,0);
             if worker > 0 {
-                reactor_store(p,40,worker as u64);
-                return ShutdownHub { p },0;
-            }
-            rc = worker;
+                while reactor_load(p,64) == 0 && wrt::view_atomic(worker,0,4,0,0,0) != 0 { sleep_ms(1); }
+                if reactor_load(p,64) != 0 {
+                    reactor_store(p,40,worker as u64);
+                    return ShutdownHub { p },0;
+                }
+                rc = wrt::view_join(worker);
+                if rc >= 0 { rc = -5; }
+            } else { rc = worker; }
             let _ = native_store_release(p,HUB_BYTES);
         } else { rc = -12; }
     }
@@ -195,7 +202,7 @@ fn shutdown_open() -> ShutdownHub,i64 {
 }
 
 // Drop listeners before closing. A callback can remove its own listener.
-// Only the owner joins the worker and changes its own thread's mask.
+// Only the owner joins the worker and restores the saved handlers.
 fn shutdown_close(hub: ShutdownHub&) -> i64 {
     let p = hub.address;
     if p == 0 { return 0; }
@@ -215,9 +222,6 @@ fn shutdown_close(hub: ShutdownHub&) -> i64 {
     let status = wrt::view_join(reactor_load(p,40) as i64);
     reactor_close(r);
     let handle = reactor_load(p,16) as i64;
-    // The stop event can arrive alongside a signal. Consume pending
-    // notifications before unblocking the owner.
-    while native_shutdown_control(1,handle) > 0 {}
     let restored = native_shutdown_control(2,handle);
     let _ = native_store_release(p,HUB_BYTES);
     hub.address = 0;

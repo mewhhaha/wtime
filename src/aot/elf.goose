@@ -42,13 +42,15 @@ fn emit_static_elf64(
     defs: const DebugDefinition[:],
     frame: i64,
     small: bool,
+    state_bytes: u64 = 0,
 ) -> u64 {
     let code_len: u64 = code.len as u64;
     let ro_off = static_ro_offset(code_len,rodata.len as u64,small);
     let packed = ro_off == ELF_PACKED_RO;
     let ro_vaddr: u64 = ELF_BASE_VADDR + ro_off;
     let ro_len: u64 = rodata.len as u64;
-    let phnum: u16 = if ro_len > 0 && !packed { 3 } else { 2 };
+    var phnum: u16 = if ro_len > 0 && !packed { 3 } else { 2 };
+    if state_bytes != 0 { phnum += 1; }
 
     // ELF64 Header (64 bytes)
     out.push(0x7F); out.push('E'); out.push('L'); out.push('F');
@@ -103,6 +105,20 @@ fn emit_static_elf64(
         binary::write_u64le(out, ro_len);
         binary::write_u64le(out, ro_len);
         binary::write_u64le(out, 0x1000);
+    }
+
+    // A trusted host may need zero-initialized process state outside
+    // the individual worker memories. No file bytes back this mapping.
+    if state_bytes != 0 {
+        let address = align_up(ro_vaddr+ro_len,0x1000);
+        binary::write_u32le(out,1); // PT_LOAD
+        binary::write_u32le(out,6); // PF_R | PF_W
+        binary::write_u64le(out,0);
+        binary::write_u64le(out,address);
+        binary::write_u64le(out,address);
+        binary::write_u64le(out,0);
+        binary::write_u64le(out,state_bytes);
+        binary::write_u64le(out,0x1000);
     }
 
     // Pad to ELF_CODE_OFFSET

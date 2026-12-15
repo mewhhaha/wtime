@@ -1786,6 +1786,7 @@ fn x64_link_support(a: X64Asm&, bytes: const u8[:], traps: X64Traps, exit_lbl: i
             for imp, i in m.imports {
                 if imp.kind != wdec::ImportKindTag.Func && imp.kind != wdec::ImportKindTag.ExactFunc { continue; }
                 if wdec::mod_slice(m, imp.module_span) != "env" || wdec::mod_slice(m, imp.name_span) != name { continue; }
+                if name == "wt_shutdown_control" && thread >= 0 { a.signal_state = true; }
                 wrappers[i] = x64_new_label(a);
                 x64_bind(a, wrappers[i]);
                 process_call(a, m, imp, code.init, labels[ex.index], ty.len1, ty.len2 > 0, code.failure);
@@ -2292,9 +2293,12 @@ fn compile_x64_with_linker<Bind>(m: const wdec::Module&, cdylib: bool, guards: b
 
     // Compute rodata vaddr, patch all fixups, and emit final ELF64
     let frame = guest_frames(debug,a.rodata);
-    let ro_off = static_ro_offset(a.code.len as u64,a.rodata.len as u64,small);
+    let pack = small && !a.signal_state;
+    let ro_off = static_ro_offset(a.code.len as u64,a.rodata.len as u64,pack);
     let ro_vaddr = ELF_BASE_VADDR + ro_off;
-    x64_patch_fixups_pic(a, ELF_BASE_VADDR + ELF_CODE_OFFSET, ro_vaddr, 0);
-    let _ = emit_static_elf64(EM_X86_64, a.code, a.rodata, a.labels[entry_lbl] as u64, out,debug.defs,frame,small);
+    let state: u64 = if a.signal_state { align_up(ro_vaddr+(a.rodata.len as u64),0x1000) } else { 0 };
+    x64_patch_fixups_pic(a, ELF_BASE_VADDR + ELF_CODE_OFFSET, ro_vaddr, state);
+    let _ = emit_static_elf64(EM_X86_64, a.code, a.rodata, a.labels[entry_lbl] as u64, out,debug.defs,frame,pack,
+        if a.signal_state { 96 } else { 0 });
     return wtype::err_ok();
 }

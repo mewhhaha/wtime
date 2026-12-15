@@ -365,43 +365,94 @@ extern fn sys_sigprocmask(how: i64, mask: u64[1]&, old: u64[1]&, size: i64) -> i
 extern fn sys_signalfd(fd: i64, mask: u64[1]&, size: i64, flags: i64) -> i64;
 extern fn sys_kill(pid: i64, signo: i64) -> i64;
 
-// Keep the previous mask for embedders. We never install or replace
-// process-wide signal handlers. Only undo our two changes at teardown.
-fn open_shutdown() -> i64 {
+// The serve command owns its process and exits after teardown.
+export fn wt_shutdown_fd() -> i64 {
     var mask: u64[1] = [0x4002]; // SIGINT and SIGTERM
     var old: u64[1] = [0];
     let fd = sys_signalfd(-1,mask,8,0x80800);
     if fd < 0 { return fd; }
     let rc = sys_sigprocmask(0,mask,old,8);
     if rc < 0 { let _ = sys_close(fd); return rc; }
-    return fd | (((mask[0] & ~old[0]) as i64) << 32);
+    return fd;
 }
 
-// The serve command exits after teardown.
-export fn wt_shutdown_fd() -> i64 {
-    let result = open_shutdown();
-    return if result < 0 { result } else { result & 0xffffffff };
+extern fn signal_address(which: i64) -> i64;
+extern fn sys_sigaction(sig: i64, action: i64[4]&, old: i64[4]&, size: i64) -> i64;
+extern fn sys_getaction(sig: i64, zero: i64, old: i64[4]&, size: i64) -> i64;
+
+// Process state outside all guest memories. Words 0..3 hold fd+1,
+// in-flight handlers, the eventfd increment and the exclusive owner.
+// The two saved Linux kernel sigaction records follow at 32 and 64.
+fn signal_install(sig: i64, saved: i64) -> i64 {
+    // SA_RESTART | SA_RESTORER. Block both signals in the handler.
+    var action: i64[4] = [signal_address(1),0x14000000,signal_address(2),0x4002];
+    var old: i64[4] = [0;4];
+    let rc = sys_sigaction(sig,action,old,8);
+    if rc == 0 { for i in 4 { buffer_set(saved+8*i,old[i]); } }
+    return rc;
 }
 
-export fn wt_shutdown_control(op: i64, handle: i64) -> i64 {
-    if op == 0 { return open_shutdown(); }
-    let fd = handle & 0xffffffff;
+fn signal_restore(sig: i64, saved: i64) -> i64 {
+    var current: i64[4] = [0;4];
+    let rc = sys_getaction(sig,0,current,8);
+    if rc < 0 || current[0] != signal_address(1) { return rc; }
+    var old: i64[4] = [0;4];
+    for i in 4 { old[i] = buffer_get(saved+8*i); }
+    return sys_sigaction(sig,old,current,8);
+}
+
+fn signal_release(p: i64, fd: i64) -> i64 {
+    // A handler that has already loaded the fd must finish its write
+    // before close can make that number available to an unrelated file.
+    let _ = buffer_cas(p,(fd+1) as u64,0);
+    while buffer_get(p+8) != 0 {}
+    let rc = sys_close(fd);
+    buffer_set(p+24,0);
+    return rc;
+}
+
+export fn wt_shutdown_control(op: i64, fd: i64) -> i64 {
+    let p = signal_address(0);
+    if p == 0 { return -38; }
+    if op == 0 {
+        if buffer_cas(p+24,0,1) != 0 { return -16; }
+        let event = sys_eventfd2(0,0x80800);
+        if event < 0 { buffer_set(p+24,0); return event; }
+        buffer_set(p+16,1);
+        buffer_set(p,event+1);
+        var rc = signal_install(2,p+32);
+        if rc == 0 {
+            rc = signal_install(15,p+64);
+            if rc == 0 { return event; }
+            let _ = signal_restore(2,p+32);
+        }
+        let _ = signal_release(p,event);
+        return rc;
+    }
+    if fd < 0 || fd > 2147483647 || buffer_get(p) != fd+1 { return -9; }
     if op == 1 {
-        var info: u8[128] = [0;128];
+        var count: u8[8] = [0;8];
         loop {
-            let rc = sys_read(fd,info);
+            let rc = sys_read(fd,count);
             if rc == -4 { continue; }
             if rc == -11 { return 0; }
-            if rc != 128 { return if rc < 0 { rc } else { -5 }; }
-            return info[0] as i64;
+            if rc == 8 { return 1; }
+            return if rc < 0 { rc } else { -5 };
         }
     }
     if op == 2 {
-        var mask: u64[1] = [((handle >> 32) & 0x4002) as u64];
+        let term = signal_restore(15,p+64);
+        let intr = signal_restore(2,p+32);
+        let closed = signal_release(p,fd);
+        if term < 0 { return term; }
+        return if intr < 0 { intr } else { closed };
+    }
+    if op == 3 {
+        // Only the dispatcher changes its own inherited mask. A blocked
+        // signal can then be delivered there on behalf of the process.
+        var mask: u64[1] = [0x4002];
         var old: u64[1] = [0];
-        let closed = sys_close(fd);
-        let rc = sys_sigprocmask(1,mask,old,8);
-        return if rc < 0 { rc } else { closed };
+        return sys_sigprocmask(1,mask,old,8);
     }
     return -22;
 }
