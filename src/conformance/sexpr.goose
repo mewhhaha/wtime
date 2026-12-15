@@ -155,7 +155,8 @@ fn sexpr_parse(src: const u8[:], doc: SExprDoc&) -> bool, u8[>..] {
         let annot_start = b == '(' && pos + 1 < src.len && src[pos + 1] == '@';
         let name_attr = annot_start && open_lists.len > 0 && annotation_is(src[pos..],"(@name");
         let custom = annot_start && annotation_is(src[pos..],"(@custom");
-        let annotation = annot_start && !name_attr && !custom;
+        let hint = annot_start && annotation_is(src[pos..],"(@metadata.code.branch_hint");
+        let annotation = annot_start && !name_attr && !custom && !hint;
         if annotation_depth > 0 && (b == '(' || b == ')') {
             annotation_depth += if b == '(' { 1 } else { -1 };
             pos += 1;

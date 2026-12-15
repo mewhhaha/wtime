@@ -185,7 +185,9 @@ jobs:
       - name: Compare all locked suites with per-file Rust v0.15.0 counts
         run: |
           for suite in mvp core3 phase3 interactions; do
-            python3 -B scripts/conformance.py --suite "$suite" --fetch
+            # Both core3 and phase3 run the million-step return_call_ref cases.
+            # They can exceed the default 30s per file on busy runners.
+            python3 -B scripts/conformance.py --suite "$suite" --fetch --timeout 120
           done
           python3 -B scripts/check_corpus_counts.py
           python3 -B scripts/check_reports.py --locked

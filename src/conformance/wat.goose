@@ -126,7 +126,7 @@ struct NameEntry {
 }
 
 struct WatTypeRec {
-    single_member: bool = true,
+    internable: bool = true,
     aggregate_node: i64 = -1,
     field_start: i64 = 0,
     field_len: i64 = 0,
@@ -155,6 +155,10 @@ root struct WatBuilder {
     explicit_names: bool = false,
     labels: NameEntry[>..] = [],
     label_index: u32 = 0,
+    hint_count: u32 = 0,
+    hints: u8[>..] = [],
+    hinted_funcs: u32 = 0,
+    hint_maps: u8[>..] = [],
     label_name_count: u32 = 0,
     label_name_maps: u8[>..] = [],
     param_name_count: u32 = 0,
@@ -190,7 +194,6 @@ root struct WatBuilder {
     imported_tags: u32 = 0,
 
     func_type_indices: u32[>..] = [],
-    func_nodes: i64[>..] = [],
 
     table_bytes: u8[>..] = [],
     table_count: u32 = 0,
@@ -567,7 +570,7 @@ fn declare_types(doc: const SExprDoc&, wb: WatBuilder&, first: i64) -> bool {
                     ty = doc.nodes[ty].next_sibling;
                 }
                 if ty < 0 { return false; }
-                wb.types.push(WatTypeRec { aggregate_node: ty, single_member: count == 1, .. });
+                wb.types.push(WatTypeRec { aggregate_node: ty, internable: !group, .. });
                 member = doc.nodes[member].next_sibling;
             }
         }
@@ -620,11 +623,13 @@ fn declare_types(doc: const SExprDoc&, wb: WatBuilder&, first: i64) -> bool {
             }
             wb.types[i].field_len = wb.field_names.len - start;
         }
-        if !snode_head_atom(doc, node, "func") { continue; }
+        // Preserve the outer nominal type for emission. Parameters and
+        // inline annotations must still match its inner function signature.
+        if !snode_head_atom(doc, composite, "func") { wb.types[i].internable = false; continue; }
         var params: u8[>..] = [];
         var results: u8[>..] = [];
-        if !function_signature(doc, wb, node, params, results) { return false; }
-        wb.types[i].aggregate_node = -1;
+        if !function_signature(doc, wb, composite, params, results) { return false; }
+        if node == composite { wb.types[i].aggregate_node = -1; }
         wb.types[i].params_start = wb.type_vts.len;
         wb.types[i].params_len = params.len;
         wb.type_vts.append(params);
@@ -717,7 +722,7 @@ fn write_aggregate_type(doc: const SExprDoc&, wb: const WatBuilder&, node: i64, 
 fn wb_intern_func_type(wb: WatBuilder&, params: const u8[:], results: const u8[:]) -> u32 {
     for i in wb.types.len {
         let t = wb.types[i];
-        if t.single_member && t.aggregate_node < 0 && t.params_len == params.len && t.results_len == results.len {
+        if t.internable && t.params_len == params.len && t.results_len == results.len {
             if wb.type_vts[t.params_start..t.params_start + t.params_len] == params
                 && wb.type_vts[t.results_start..t.results_start + t.results_len] == results {
                 return i as u32;
@@ -1203,6 +1208,22 @@ fn instruction_error(doc: const SExprDoc&, wb: const WatBuilder&, func: i64,
     let arg = wb.failed_arg;
     let pos = token_offset(doc,list,arg);
     let word = if arg < 0 || doc.nodes[arg].kind != SNodeKind.Atom { "" } else { snode_text(doc,arg) };
+    if op == "@metadata.code.branch_hint" {
+        let item = doc.nodes[head].next_sibling;
+        if item < 0 || doc.nodes[item].kind != SNodeKind.Str {
+            return text_error(src,token_offset(doc,list,item),"expected a string",err);
+        }
+        let next = doc.nodes[item].next_sibling;
+        let offset = token_offset(doc,list,next);
+        let bytes = snode_text(doc,item);
+        if bytes.len != 1 || bytes[0] > 1 { return text_error(src,offset,"invalid value for branch hint",err); }
+        if next >= 0 { return text_error(src,offset,"expected an instruction",err); }
+        if arg >= 0 {
+            return text_error(src,offset,"@metadata.code.branch_hint annotation: duplicate annotation",err);
+        }
+        return text_error(src,doc.nodes[list].close_offset+1,
+            "@metadata.code.branch_hint annotation: must precede an instruction",err);
+    }
     if op == "end" || op == "else" {
         format(err,"mismatching labels between end and block at byte offset ",pos);
         return false;
@@ -1251,6 +1272,16 @@ fn instruction_error(doc: const SExprDoc&, wb: const WatBuilder&, func: i64,
     return text_error(src,doc.nodes[head].source_offset,reason,err);
 }
 
+// A hint targets the opcode after its folded operands, at a byte
+// offset from the locals vector at the start of this function body.
+fn record_hint(wb: WatBuilder&, offset: i64, hint: i64) {
+    if hint < 0 { return; }
+    wb.hint_count += 1;
+    write_uleb32(wb.hints,offset as u32);
+    wb.hints.push(1);
+    wb.hints.push(hint as u8);
+}
+
 recursive fn encode_wat_instr_seq(
     doc: const SExprDoc&,
     wb: WatBuilder&,
@@ -1265,14 +1296,29 @@ recursive fn encode_wat_instr_seq(
 ) -> bool {
     var cur = first_node;
     while cur >= 0 {
+        var hint: i64 = -1;
+        while snode_head_atom(doc,cur,"@metadata.code.branch_hint") {
+            let item = snode_child(doc,cur,1);
+            let next = doc.nodes[cur].next_sibling;
+            if hint >= 0 || next < 0 || item < 0 || doc.nodes[item].kind != SNodeKind.Str || doc.nodes[item].next_sibling >= 0 {
+                return instruction_failure(wb,doc.nodes[cur].first_child,if hint >= 0 { cur } else { -1 },cur);
+            }
+            let bytes = snode_text(doc,item);
+            if bytes.len != 1 || bytes[0] > 1 {
+                return instruction_failure(wb,doc.nodes[cur].first_child,-1,cur);
+            }
+            hint = bytes[0];
+            cur = next;
+        }
         let node = doc.nodes[cur];
         if node.kind == SNodeKind.List {
-            if !encode_single_folded(doc, wb, cur, loc_names, loc_entries, lbl_names, lbl_starts, lbl_lens, out) {
+            if !encode_single_folded(doc, wb, cur, loc_names, loc_entries, lbl_names, lbl_starts, lbl_lens, out,hint) {
                 return false;
             }
             cur = node.next_sibling;
             continue;
         }
+        record_hint(wb,out.len,hint);
         // Flat instruction atom
         let head = cur;
         let op = snode_text(doc, cur);
@@ -1295,11 +1341,13 @@ recursive fn encode_single_folded(
     lbl_starts: i64[>..<]&,
     lbl_lens: i64[>..<]&,
     out: u8[>..]&,
+    hint: i64 = -1,
 ) -> bool {
     let head = doc.nodes[list_node].first_child;
     if head < 0 || doc.nodes[head].kind != SNodeKind.Atom { return false; }
     let op = snode_text(doc, head);
     if op == "block" || op == "loop" || op == "try_table" {
+        record_hint(wb,out.len,hint);
         record_label(doc,wb,head);
         let arg, valid = encode_flat_op(doc, wb, op, doc.nodes[head].next_sibling, loc_names, loc_entries, lbl_names, lbl_starts, lbl_lens, out);
         if !valid { return false; }
@@ -1344,6 +1392,7 @@ recursive fn encode_single_folded(
             arg = doc.nodes[arg].next_sibling;
         }
         if then_node < 0 { return false; }
+        record_hint(wb,out.len,hint);
         record_label(doc,wb,head);
         out.push(0x04);
         out.append(wb.folded[saved..]);
@@ -1377,6 +1426,7 @@ recursive fn encode_single_folded(
         if !encode_single_folded(doc, wb, operand, loc_names, loc_entries, lbl_names, lbl_starts, lbl_lens, out) { return false; }
         operand = doc.nodes[operand].next_sibling;
     }
+    record_hint(wb,out.len,hint);
     out.append(wb.folded[start..]);
     wb.folded.resize(start, 0);
     return true;
@@ -1894,12 +1944,14 @@ fn encode_element(doc: const SExprDoc&, wb: WatBuilder&, node: i64, inline_table
                 let t, ok = wb_find_name(wb, wb.table_names, snode_text(doc, name));
                 if !ok { return false; }
                 table = t;
+                // An explicit table use keeps its index even for table zero.
+                mode = 2;
                 cur = doc.nodes[cur].next_sibling;
                 if cur < 0 || doc.nodes[cur].kind != SNodeKind.List { return false; }
             }
             if cur >= 0 && doc.nodes[cur].kind == SNodeKind.List && !snode_head_atom(doc, cur, "ref") {
                 offset = cur;
-                mode = if table == 0 { 0 } else { 2 };
+                if mode != 2 { mode = if table == 0 { 0 } else { 2 }; }
                 cur = doc.nodes[cur].next_sibling;
             }
         }
@@ -2231,6 +2283,130 @@ fn write_compact_imports(src: WatSource&, doc: const SExprDoc&, wb: WatBuilder&,
     return true;
 }
 
+// Encode each body immediately after its signature. An implicit block
+// or indirect-call type precedes the next function's implicit signature.
+fn encode_func_body(doc: const SExprDoc&, wb: WatBuilder&, fnode: i64, type_idx: u32, fidx: u32,
+                    code: u8[>..]&, err: u8[>..]&, src: WatSource&) -> bool {
+    var loc_names: u8[>..] = [];
+    var loc_entries: NameEntry[>..] = [];
+    var decl_locals: u8[>..] = [];
+    var local_count: u32 = 0;
+    var run_length: u32 = 0;
+    var run_type: u8[>..] = [];
+    var current_type: u8[>..] = [];
+    var local_idx: u32 = 0;
+    var saw_local = false;
+
+    var fa = doc.nodes[doc.nodes[fnode].first_child].next_sibling;
+    if fa >= 0 && doc.nodes[fa].kind == SNodeKind.Atom && snode_text(doc, fa)[0] == '$' {
+        fa = doc.nodes[fa].next_sibling;
+    }
+    while fa >= 0 {
+        if saw_local && (snode_head_atom(doc, fa, "param") || snode_head_atom(doc, fa, "result")
+            || snode_head_atom(doc, fa, "type") || snode_head_atom(doc, fa, "export")) {
+            err.append("signature after local declaration"); return false;
+        }
+        if snode_head_atom(doc, fa, "export") || snode_head_atom(doc, fa, "type") || snode_head_atom(doc, fa, "result") {
+            fa = doc.nodes[fa].next_sibling;
+        } else if snode_head_atom(doc, fa, "param") {
+            var pc = doc.nodes[doc.nodes[fa].first_child].next_sibling;
+            if doc.nodes[fa].debug_name >= 0 && pc >= 0 && !starts_with(snode_text(doc,pc),"$") {
+                loc_entries.push(NameEntry { idx: local_idx, attr: doc.nodes[fa].debug_name, .. });
+            }
+            while pc >= 0 {
+                let t = snode_text(doc, pc);
+                if t.len > 0 && t[0] == '$' {
+                    let _, duplicate = find_local_idx(loc_names, loc_entries, t);
+                    if duplicate { format(err,"duplicate local identifier at byte offset ",doc.nodes[pc].source_offset); return false; }
+                    let st = loc_names.len; loc_names.append(t);
+                    loc_entries.push(NameEntry { name_start: st, name_len: t.len, idx: local_idx, attr: doc.nodes[fa].debug_name });
+                } else {
+                    local_idx += 1;
+                }
+                pc = doc.nodes[pc].next_sibling;
+            }
+            fa = doc.nodes[fa].next_sibling;
+        } else if snode_head_atom(doc, fa, "local") {
+            if !saw_local && local_idx == 0 && type_idx < wb.types.len {
+                let sig = wb.types[type_idx];
+                local_idx = type_count(wb.type_vts[sig.params_start..sig.params_start + sig.params_len]);
+            }
+            saw_local = true;
+            var lc = doc.nodes[doc.nodes[fa].first_child].next_sibling;
+            if doc.nodes[fa].debug_name >= 0 && lc >= 0 && !starts_with(snode_text(doc,lc),"$") {
+                loc_entries.push(NameEntry { idx: local_idx, attr: doc.nodes[fa].debug_name, .. });
+            }
+            while lc >= 0 {
+                let t = snode_text(doc, lc);
+                if t.len > 0 && t[0] == '$' {
+                    let _, duplicate = find_local_idx(loc_names, loc_entries, t);
+                    if duplicate { format(err,"duplicate local identifier at byte offset ",doc.nodes[lc].source_offset); return false; }
+                    let st = loc_names.len; loc_names.append(t);
+                    loc_entries.push(NameEntry { name_start: st, name_len: t.len, idx: local_idx, attr: doc.nodes[fa].debug_name });
+                } else {
+                    current_type.clear();
+                    if !write_value_type(doc, wb, lc, current_type) { return text_error(src,doc.nodes[lc].source_offset,EXPECT_VALUE,err); }
+                    // The local vector counts runs, including across named
+                    // local groups. A reference type may span several bytes.
+                    if run_type != current_type {
+                        if run_length > 0 {
+                            write_uleb32(decl_locals,run_length);
+                            decl_locals.append(run_type);
+                        }
+                        run_type.clear();
+                        run_type.append(current_type);
+                        run_length = 0;
+                        local_count += 1;
+                    }
+                    run_length += 1;
+                    local_idx += 1;
+                }
+                lc = doc.nodes[lc].next_sibling;
+            }
+            fa = doc.nodes[fa].next_sibling;
+        } else {
+            break;
+        }
+    }
+
+    if loc_entries.len > 0 && type_idx < wb.types.len {
+        wb.local_name_count += 1;
+        write_uleb32(wb.local_name_maps,fidx);
+        write_name_map(doc,loc_names,loc_entries,wb.local_name_maps);
+    }
+    var body_bytes: u8[>..] = [];
+    write_uleb32(body_bytes, local_count);
+    body_bytes.append(decl_locals);
+    if run_length > 0 {
+        write_uleb32(body_bytes,run_length);
+        body_bytes.append(run_type);
+    }
+    var lbl_names: u8[>..] = [];
+    var lbl_starts: i64[>..<] = [];
+    var lbl_lens: i64[>..<] = [];
+    wb.hints.resize(0,0);
+    wb.hint_count = 0;
+    wb.label_index = 0;
+    wb.labels.resize(0,NameEntry {});
+    let ok_body = encode_wat_instr_seq(doc, wb, fa, loc_names, loc_entries, lbl_names, lbl_starts, lbl_lens, body_bytes);
+    if wb.labels.len > 0 {
+        wb.label_name_count += 1;
+        write_uleb32(wb.label_name_maps,fidx);
+        write_name_map(doc,wb.names,wb.labels,wb.label_name_maps);
+    }
+    if !ok_body { return instruction_error(doc,wb,fnode,src,err); }
+    if wb.hint_count > 0 {
+        wb.hinted_funcs += 1;
+        write_uleb32(wb.hint_maps,fidx);
+        write_uleb32(wb.hint_maps,wb.hint_count);
+        wb.hint_maps.append(wb.hints);
+    }
+    body_bytes.push(0x0B);
+    write_uleb32(code, body_bytes.len as u32);
+    code.append(body_bytes);
+    return true;
+}
+
 fn encode_module_source(doc: const SExprDoc&, mod_node: i64, out: u8[>..]&, err: u8[>..]&, src: WatSource&) -> bool {
     let component = snode_head_atom(doc, mod_node, "component");
     if !component && !snode_head_atom(doc, mod_node, "module") {
@@ -2384,6 +2560,9 @@ fn encode_module_source(doc: const SExprDoc&, mod_node: i64, out: u8[>..]&, err:
         c = doc.nodes[c].next_sibling;
     }
 
+    var code: u8[>..] = [];
+    if next_func > wb.imported_funcs { write_uleb32(code,next_func-wb.imported_funcs); }
+
     // Pass 2: defined funcs, memories, tables, globals, tags, exports, start, data, elem
     c = cur;
     while c >= 0 {
@@ -2444,7 +2623,7 @@ fn encode_module_source(doc: const SExprDoc&, mod_node: i64, out: u8[>..]&, err:
                     }
                 }
                 wb.func_type_indices.push(tidx);
-                wb.func_nodes.push(c);
+                if !encode_func_body(doc,wb,c,tidx,fidx,code,err,src) { return false; }
             } else if snode_head_atom(doc, c, "memory") {
                 let midx = wb.imported_mems + wb.mem_count;
                 var ma = doc.nodes[doc.nodes[c].first_child].next_sibling;
@@ -2624,107 +2803,6 @@ fn encode_module_source(doc: const SExprDoc&, mod_node: i64, out: u8[>..]&, err:
     }
 
     if wb.duplicate_decl >= 0 { return duplicate_error(doc,wb.duplicate_decl,err); }
-    // Instructions with inline type uses may add implicit function types.
-    var code: u8[>..] = [];
-    // 10. Code section
-    if wb.func_nodes.len > 0 {
-        write_uleb32(code, wb.func_nodes.len as u32);
-        for fi in 0..wb.func_nodes.len {
-            let fnode = wb.func_nodes[fi];
-            let type_idx = wb.func_type_indices[fi];
-            var loc_names: u8[>..] = [];
-            var loc_entries: NameEntry[>..] = [];
-            var decl_locals: u8[>..] = [];
-            var local_count: u32 = 0;
-            var local_idx: u32 = 0;
-            var saw_local = false;
-
-            var fa = doc.nodes[doc.nodes[fnode].first_child].next_sibling;
-            if fa >= 0 && doc.nodes[fa].kind == SNodeKind.Atom && snode_text(doc, fa)[0] == '$' {
-                fa = doc.nodes[fa].next_sibling;
-            }
-            while fa >= 0 {
-                if saw_local && (snode_head_atom(doc, fa, "param") || snode_head_atom(doc, fa, "result")
-                    || snode_head_atom(doc, fa, "type") || snode_head_atom(doc, fa, "export")) {
-                    err.append("signature after local declaration"); return false;
-                }
-                if snode_head_atom(doc, fa, "export") || snode_head_atom(doc, fa, "type") || snode_head_atom(doc, fa, "result") {
-                    fa = doc.nodes[fa].next_sibling;
-                } else if snode_head_atom(doc, fa, "param") {
-                    var pc = doc.nodes[doc.nodes[fa].first_child].next_sibling;
-                    if doc.nodes[fa].debug_name >= 0 && pc >= 0 && !starts_with(snode_text(doc,pc),"$") {
-                        loc_entries.push(NameEntry { idx: local_idx, attr: doc.nodes[fa].debug_name, .. });
-                    }
-                    while pc >= 0 {
-                        let t = snode_text(doc, pc);
-                        if t.len > 0 && t[0] == '$' {
-                            let _, duplicate = find_local_idx(loc_names, loc_entries, t);
-                            if duplicate { format(err,"duplicate local identifier at byte offset ",doc.nodes[pc].source_offset); return false; }
-                            let st = loc_names.len; loc_names.append(t);
-                            loc_entries.push(NameEntry { name_start: st, name_len: t.len, idx: local_idx, attr: doc.nodes[fa].debug_name });
-                        } else {
-                            local_idx += 1;
-                        }
-                        pc = doc.nodes[pc].next_sibling;
-                    }
-                    fa = doc.nodes[fa].next_sibling;
-                } else if snode_head_atom(doc, fa, "local") {
-                    if !saw_local && local_idx == 0 && type_idx < wb.types.len {
-                        let sig = wb.types[type_idx];
-                        local_idx = type_count(wb.type_vts[sig.params_start..sig.params_start + sig.params_len]);
-                    }
-                    saw_local = true;
-                    var lc = doc.nodes[doc.nodes[fa].first_child].next_sibling;
-                    if doc.nodes[fa].debug_name >= 0 && lc >= 0 && !starts_with(snode_text(doc,lc),"$") {
-                        loc_entries.push(NameEntry { idx: local_idx, attr: doc.nodes[fa].debug_name, .. });
-                    }
-                    while lc >= 0 {
-                        let t = snode_text(doc, lc);
-                        if t.len > 0 && t[0] == '$' {
-                            let _, duplicate = find_local_idx(loc_names, loc_entries, t);
-                            if duplicate { format(err,"duplicate local identifier at byte offset ",doc.nodes[lc].source_offset); return false; }
-                            let st = loc_names.len; loc_names.append(t);
-                            loc_entries.push(NameEntry { name_start: st, name_len: t.len, idx: local_idx, attr: doc.nodes[fa].debug_name });
-                        } else {
-                            decl_locals.push(1);
-                            if !write_value_type(doc, wb, lc, decl_locals) { return text_error(src,doc.nodes[lc].source_offset,EXPECT_VALUE,err); }
-                            local_idx += 1;
-                            local_count += 1;
-                        }
-                        lc = doc.nodes[lc].next_sibling;
-                    }
-                    fa = doc.nodes[fa].next_sibling;
-                } else {
-                    break;
-                }
-            }
-
-            if loc_entries.len > 0 && type_idx < wb.types.len {
-                wb.local_name_count += 1;
-                write_uleb32(wb.local_name_maps,wb.imported_funcs + (fi as u32));
-                write_name_map(doc,loc_names,loc_entries,wb.local_name_maps);
-            }
-            var body_bytes: u8[>..] = [];
-            write_uleb32(body_bytes, local_count);
-            body_bytes.append(decl_locals);
-            var lbl_names: u8[>..] = [];
-            var lbl_starts: i64[>..<] = [];
-            var lbl_lens: i64[>..<] = [];
-            wb.label_index = 0;
-            wb.labels.resize(0,NameEntry {});
-            let ok_body = encode_wat_instr_seq(doc, wb, fa, loc_names, loc_entries, lbl_names, lbl_starts, lbl_lens, body_bytes);
-            if wb.labels.len > 0 {
-                wb.label_name_count += 1;
-                write_uleb32(wb.label_name_maps,wb.imported_funcs + (fi as u32));
-                write_name_map(doc,wb.names,wb.labels,wb.label_name_maps);
-            }
-            if !ok_body { return instruction_error(doc,wb,fnode,src,err); }
-            body_bytes.push(0x0B);
-            write_uleb32(code, body_bytes.len as u32);
-            code.append(body_bytes);
-        }
-    }
-
     // Emit final Wasm binary
     out.push(0x00); out.push(0x61); out.push(0x73); out.push(0x6D);
     out.push(0x01); out.push(0x00); out.push(0x00); out.push(0x00);
@@ -2848,7 +2926,7 @@ fn encode_module_source(doc: const SExprDoc&, mod_node: i64, out: u8[>..]&, err:
         write_section(out, 9, sec);
     }
     emit_customs(doc,wb,9,out);
-    if wb.func_nodes.len > 0 {
+    if wb.func_type_indices.len > 0 {
         // Data indices require an explicit count, even when it is zero.
         if wb.needs_data_count {
             var count: u8[>..] = [];
@@ -2857,6 +2935,13 @@ fn encode_module_source(doc: const SExprDoc&, mod_node: i64, out: u8[>..]&, err:
         }
     }
     emit_customs(doc,wb,-10,out);
+    if wb.hinted_funcs > 0 {
+        var sec: u8[>..] = [];
+        write_name(sec,"metadata.code.branch_hint");
+        write_uleb32(sec,wb.hinted_funcs);
+        sec.append(wb.hint_maps);
+        write_section(out,0,sec);
+    }
     write_section(out, 10, code);
     emit_customs(doc,wb,10,out);
     // 11. Data section

@@ -45,6 +45,20 @@ def inputs(root):
     # duplicate starts) must be emitted for the decoder to reject later.
     cases = Path(__file__).resolve().parents[1] / "tests/fixtures/conformance/encoder-cases.txt"
     yield from cases.read_text().splitlines()
+    # Offsets include the locals vector and any folded condition operands.
+    # The function index also includes imports.
+    yield r'''(module (import "m" "f" (func))
+        (func (local i64 i64 i32)
+          (@metadata.code.branch_hint "\01") (if (i32.const 1) (then nop))
+          block i32.const 0 (@metadata.code.branch_hint "\00") br_if 0 end)
+        (func nop)
+        (func i32.const 1 (@metadata.code.branch_hint "\01") if end))'''
+    hint = r'(@metadata.code.branch_hint "\00")'
+    yield f"(module (func {hint}))"
+    yield f"(module (func {hint} {hint} nop))"
+    yield r'(module (func (@metadata.code.branch_hint "\02") nop))'
+    yield r'(module (func (@metadata.code.branch_hint) nop))'
+    yield r'(module (func (@metadata.code.branch_hint "\00" "b") nop))'
     # Deliberately put fields out of section order. Empty anchors still have a position.
     sections = "type import func table memory tag global export start elem code data".split()
     fields = [f'(@custom "{key}" ({side} {key}) "a" "\\ff\\00")'
@@ -120,6 +134,29 @@ def main():
             else:
                 passed += 1
         print(f"Matched {passed} encoded modules and {failed} rejections, including output files and diagnostics")
+
+        # These directories also work with source archives without a .git directory.
+        repo = root.parents[1]
+        trees = ("crates/wtime-runtime/examples", "crates/wtime-runtime/tests",
+                 "crates/wtime-validate/tests", "examples", "tools/checks/fixtures",
+                 "tools/wtime-aot/fixtures")
+        fixtures = sorted(p for tree in trees for p in (repo / tree).rglob("*.wat"))
+        if len(fixtures) != 223:
+            raise RuntimeError(f"Expected 223 Rust WAT fixtures, found {len(fixtures)}")
+        rejected = 0
+        for fixture in fixtures:
+            wat.write_bytes(fixture.read_bytes())
+            expected = encode(oracle)
+            actual = encode(target)
+            if expected != actual:
+                details = f"Rust {expected[:3]!r}, Goose {actual[:3]!r}"
+                if expected[:3] == actual[:3]:
+                    a, b = expected[3] or b"", actual[3] or b""
+                    offset = next((i for i, pair in enumerate(zip(a, b)) if pair[0] != pair[1]), min(len(a), len(b)))
+                    details = f"first difference at byte {offset}, sizes {len(a)} and {len(b)}"
+                raise AssertionError(f"{fixture.relative_to(repo)}: {details}")
+            rejected += expected[0] != 0
+        print(f"Rust WAT fixtures matched ({len(fixtures) - rejected} encoded, {rejected} rejected)")
 
 
 if __name__ == "__main__":
