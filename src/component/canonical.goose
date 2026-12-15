@@ -8,11 +8,12 @@ import decode.reader;
 import runtime.exec;
 import wasi.store_machine;
 import component.linker;
+import component.future_values;
 import component.objects;
 import component.native;
 import component.indirect;
 import component.channels;
-import component.waitables;
+import component.events;
 import component.strings;
 import component.resource;
 import component.transfers;
@@ -400,6 +401,29 @@ fn check_channel_buffer(s: const wrt::Store&, inst: const ComponentInstance&, a:
     return check_range(s, a.options.memory, ptr, (layout.size*items) as u64, layout.alignment);
 }
 
+// A delayed read uses the original adapter's memory, encoding and
+// realloc even when a different adapter polls its waitable.
+recursive fn deliver_future<H>(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentInstance&,
+    index: i64, options: CanonOptions, ptr: u64) -> u32, ComponentError {
+    let ch = inst.channels[index];
+    if ch.consumed { return 0, canon_error("future already read"); }
+    if !ch.ready { return if ch.writer == 0 { CHANNEL_DROPPED } else { CHANNEL_BLOCKED }, ComponentError {}; }
+    let bytes = inst.bytes.len;
+    let children = inst.children.len;
+    let base = inst.transfers.len;
+    let value = future_value(inst,index);
+    var err = ComponentError {};
+    if value.ty != 0 {
+        err = store_value(eng,s,inst,options,ptr,value,inst.limits.max_type_depth,H);
+    }
+    finish_transfers(inst,base,err.kind != ComponentErrorKind.None);
+    inst.children.resize(children,ComponentVal {});
+    inst.bytes.resize(bytes,0);
+    if err.kind != ComponentErrorKind.None { return 0,err; }
+    consume_future(inst,index);
+    return 0,ComponentError {};
+}
+
 recursive fn async_builtin<H>(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentInstance&, a: Adapter) -> ComponentError {
     let base = s.stack.len-a.inputs;
     let op = a.op;
@@ -480,7 +504,10 @@ recursive fn async_builtin<H>(eng: wrt::Engine&, s: wrt::Store&, inst: Component
     if op == 32 || op == 33 {
         if object_index(inst, a.scope, handle, true) < 0 { return component_error(ComponentErrorKind.Resource, "invalid waitable-set handle"); }
         let target = WaitTarget { scope: a.scope, set: handle, memory: a.options.memory, ptr: ptr, .. };
-        let code, e = poll_set(s, inst, target, op == 32);
+        let code, e = poll_set_with(s, inst, target, op == 32) { store, instance, slot, target_read =>
+            let _, error = deliver_future(eng,store,instance,slot,target_read.options,target_read.ptr,H);
+            error
+        };
         if e.kind != ComponentErrorKind.None { return e; }
         s.stack.push(wtype::val_u32(code));
         return ComponentError {};
@@ -507,11 +534,13 @@ recursive fn async_builtin<H>(eng: wrt::Engine&, s: wrt::Store&, inst: Component
         if !read && ch.rendezvous { return component_error(ComponentErrorKind.Resource, "cannot drop future writable handle while a write is pending"); }
         if read && ch.ready && !ch.rendezvous {
             inst.channels[index].read = WaitTarget {};
+            let bytes = inst.bytes.len;
             let mark = inst.children.len;
             let value, e = take_future(inst, index);
             if e.kind != ComponentErrorKind.None { return e; }
             close_endpoint(inst, index, true);
             discard_result(eng, s, inst, value, inst.limits.max_type_depth, H);
+            inst.bytes.resize(bytes,0);
             inst.children.resize(mark, ComponentVal {});
         } else { close_endpoint(inst, index, read); }
         if !read && inst.channels[index].host != 0 && inst.channels[index].host_reads && inst.channels[index].reader != 0 {
@@ -520,7 +549,10 @@ recursive fn async_builtin<H>(eng: wrt::Engine&, s: wrt::Store&, inst: Component
         return ComponentError {};
     }
     if action > 2 {
-        let status, e = cancel_channel(s, inst, index, read);
+        let status, e = cancel_channel_with(s, inst, index, read) { store, instance, slot, target_read =>
+            let _, error = deliver_future(eng,store,instance,slot,target_read.options,target_read.ptr,H);
+            error
+        };
         if e.kind == ComponentErrorKind.None { s.stack.push(wtype::val_u32(status)); }
         return e;
     }
@@ -559,14 +591,14 @@ recursive fn async_builtin<H>(eng: wrt::Engine&, s: wrt::Store&, inst: Component
         let status, e = transfer_stream(s, inst, index, read, a.options.memory, ptr, count, H);
         if e.kind != ComponentErrorKind.None { return e; }
         if read && status == CHANNEL_BLOCKED {
-            inst.channels[index].read = WaitTarget { pending: true, set: inst.channels[index].read.set, memory: a.options.memory, ptr: ptr, count: count };
+            inst.channels[index].read = WaitTarget { options: a.options, pending: true, set: inst.channels[index].read.set, memory: a.options.memory, ptr: ptr, count: count };
         }
         s.stack.push(wtype::val_u32(status));
     } else if read {
-        let status, e = read_future(s, inst, index, a.options.memory, ptr);
+        let status, e = deliver_future(eng,s,inst,index,a.options,ptr,H);
         if e.kind != ComponentErrorKind.None { return e; }
         if status == CHANNEL_BLOCKED {
-            inst.channels[index].read = WaitTarget { pending: true, set: inst.channels[index].read.set, memory: a.options.memory, ptr: ptr, .. };
+            inst.channels[index].read = WaitTarget { options: a.options, pending: true, set: inst.channels[index].read.set, memory: a.options.memory, ptr: ptr, .. };
         }
         s.stack.push(wtype::val_u32(status));
     } else {
@@ -889,7 +921,10 @@ recursive fn drive_callback<H>(eng: wrt::Engine&, s: wrt::Store&, inst: Componen
         if code == 2 {
             let set = status >> 4;
             if object_index(inst, task.scope, set, true) < 0 { failure = canon_error("invalid waitable-set handle"); break; }
-            let ev, e = next_event(s, inst, set, true, task.scope);
+            let ev, e = next_event_with(s, inst, set, true, task.scope) { store, instance, slot, target_read =>
+                let _, error = deliver_future(eng,store,instance,slot,target_read.options,target_read.ptr,H);
+                error
+            };
             if e.kind != ComponentErrorKind.None { failure = e; break; }
             event = ev;
             pending = ev.code == 0;

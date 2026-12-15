@@ -171,7 +171,9 @@ fn readers(eng: wrt::Engine&, s: wrt::Store&, inst: wcomp::ComponentInstance&, t
     check(inst.live_handles == 0, "leaked endpoint");
 }
 
-fn exercise(path: const u8[:], n: i64, native: bool, context: bool) {
+enum Guest { Aggregate, Context, Reader, Payload }
+
+fn exercise(path: const u8[:], n: i64, native: bool, guest: Guest) {
     var pool = wdec::Module {};
     var eng = wrt::Engine { pool: pool, .. };
     let _ = wrt::engine_init(eng, wtype::config_all_phase3());
@@ -185,15 +187,15 @@ fn exercise(path: const u8[:], n: i64, native: bool, context: bool) {
     check(read_file(path, raw),path);
     let item = if n == 0 { wcomp::F64 } else if n == 1 { wcomp::U64 } else { 0 };
     var ty = wcomp::ERROR_CONTEXT;
-    if context && n >= 3 {
+    if guest == Guest.Reader {
         l.fields.push(wcomp::TypeField { ty: wcomp::U32, .. });
-        ty = wcomp::intern_type(l, wcomp::RuntimeType { tag: if n == 3 { 0x65 } else { 0x66 }, end: 1, .. });
-    } else if context {
+        ty = wcomp::intern_type(l, wcomp::RuntimeType { tag: if n == 0 { 0x65 } else { 0x66 }, end: 1, .. });
+    } else if guest == Guest.Context {
         if n > 0 {
             for _ in n { l.fields.push(wcomp::TypeField { ty: wcomp::ERROR_CONTEXT, .. }); }
             ty = wcomp::intern_type(l, wcomp::RuntimeType { tag: 0x6f, end: n, .. });
         }
-    } else {
+    } else if guest == Guest.Aggregate {
         let tag: u8 = if n == 0 { 0x6f } else if n == 1 { 0x72 } else { 0x6e };
         for i in (if n < 2 { 1 } else { n }) {
             var label: u8[>..] = [];
@@ -204,7 +206,7 @@ fn exercise(path: const u8[:], n: i64, native: bool, context: bool) {
         }
         ty = wcomp::intern_type(l,wcomp::RuntimeType { tag: tag, end: l.fields.len, .. });
     }
-    success(wcomp::linker_func(l,0,"echo",[ty],ty,1));
+    if guest != Guest.Payload { success(wcomp::linker_func(l,0,"echo",[ty],ty,1)); }
     var calls: i64 = 0;
     var c = wcomp::Component {};
     var imports = wcomp::ComponentLinker {};
@@ -220,11 +222,28 @@ fn exercise(path: const u8[:], n: i64, native: bool, context: bool) {
         wcomp::link_error("unexpected start call")
     });
     check((inst.native_modules.len > 0) == native,"unexpected execution mode");
-    if context {
-        if n >= 3 { readers(eng, s, inst, ty); }
+    if guest == Guest.Payload {
+        var received = wcomp::ComponentVal {};
+        let unit: wcomp::ComponentVal[0] = [];
+        for _ in 2 {
+            success(wcomp::call_interface(eng,s,inst,"","run",unit,received) { event, params, out =>
+                wcomp::link_error("unexpected import")
+            });
+            let expected: u64 = if n < 2 { 64 } else { 0x64636261 };
+            check(received.ty == wcomp::U32 && received.bits == expected,"future payload");
+            check(inst.live_handles == 0 && inst.buffered_items == 0 && inst.events.len == 0,"future handles");
+            check(inst.future_values.len == 0 && inst.future_bytes.len == 0 && inst.bytes.len == 0 &&
+                  inst.children.len == 0,"retained future data");
+        }
+        if native { wcomp::release_native(inst); }
+        print("passed payload ",n);
+        return;
+    }
+    if guest == Guest.Context || guest == Guest.Reader {
+        if guest == Guest.Reader { readers(eng, s, inst, ty); }
         else { contexts(eng, s, inst, n, ty); }
         if native { wcomp::release_native(inst); }
-        if n >= 3 { print("passed ", if n == 3 { "future" } else { "stream" }); }
+        if guest == Guest.Reader { print("passed ", if n == 0 { "future" } else { "stream" }); }
         else { print("passed context ",n); }
         return;
     }
@@ -277,9 +296,12 @@ fn main() {
     let native = a[1] == "--allow-precompiled";
     let at = if native { 2 } else { 1 };
     let sizes: i64[8] = [0,1,5,32,64,65,512,513];
-    check(a.len == at+sizes.len+5,"expected all component inputs");
+    check(a.len == at+sizes.len+3+2+8,"expected all component inputs");
     for i in sizes.len {
-        exercise(a[at+i],sizes[i],native,false);
+        exercise(a[at+i],sizes[i],native,Guest.Aggregate);
     }
-    for i in 5 { exercise(a[at+sizes.len+i],i,native,true); }
+    let extra = at+sizes.len;
+    for i in 3 { exercise(a[extra+i],i,native,Guest.Context); }
+    for i in 2 { exercise(a[extra+3+i],i,native,Guest.Reader); }
+    for i in 8 { exercise(a[extra+5+i],i,native,Guest.Payload); }
 }

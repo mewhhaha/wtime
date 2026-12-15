@@ -65,4 +65,72 @@ def aggregate_inputs(tmp: Path, encoder: Path) -> list[Path]:
         path = tmp / (name + ".wasm")
         path.write_bytes(component)
         paths.append(path)
+    for name, prefix, field, ptr, ret in [
+        ("tuple", b"\x6f\x02\x79\x79", b"\0", 16, "i32.const 32 i32.load"),
+        ("string", b"", b"\x73", 16, "i32.const 32 i32.load i32.load"),
+        ("bytes", b"\x70\x7d", b"\0", 16, "i32.const 32 i32.load i32.load"),
+        ("optional", b"\x6b\x73", b"\0", 12, "i32.const 36 i32.load i32.load"),
+    ]:
+        for delayed in (False, True):
+            path = tmp / f"future-{name}-{int(delayed)}.wasm"
+            path.write_bytes(future_input(module, memory, prefix, field, ptr, ret, delayed))
+            paths.append(path)
     return paths
+
+
+def future_input(module, memory, prefix, field, ptr, ret, delayed):
+    """Overwrite the source after write and require the reader to recover the original value."""
+    before = after = ""
+    if delayed:
+        before = """local.get $r call $set local.tee $s call $join
+          local.get $r i32.const 32 call $read i32.const -1 i32.ne if unreachable end"""
+        after = """local.get $s i32.const 48 call $poll i32.const 4 i32.ne if unreachable end
+          local.get $r i32.const 0 call $join local.get $s call $drop"""
+    else:
+        after = "local.get $r i32.const 32 call $read if unreachable end"
+    wrapper = module(f"""(module
+      (import "e" "m" (memory 1))
+      (import "e" "n" (func $new (result i64)))
+      (import "e" "w" (func $write (param i32 i32) (result i32)))
+      (import "e" "r" (func $read (param i32 i32) (result i32)))
+      (import "e" "a" (func $a (param i32)))
+      (import "e" "b" (func $b (param i32)))
+      (import "e" "s" (func $set (result i32)))
+      (import "e" "j" (func $join (param i32 i32)))
+      (import "e" "p" (func $poll (param i32 i32) (result i32)))
+      (import "e" "d" (func $drop (param i32)))
+      (func (export "run") (result i32) (local $r i32) (local $w i32) (local $ids i64) (local $s i32)
+         call $new local.tee $ids i32.wrap_i64 local.set $r
+         local.get $ids i64.const 32 i64.shr_u i32.wrap_i64 local.set $w
+         {before}
+         i32.const 12 i32.const 1 i32.store
+         i32.const 16 i32.const 64 i32.store
+         i32.const 20 i32.const 4 i32.store
+         i32.const 64 i32.const 0x64636261 i32.store
+         local.get $w i32.const {ptr} call $write if unreachable end
+         i32.const 16 i32.const 99 i32.store
+         i32.const 64 i32.const 0 i32.store
+         {after}
+         local.get $r call $a local.get $w call $b {ret}))""")
+    k = int(bool(prefix))
+    ty = bytes([k])
+    # Canonical functions 1..5 operate on the future, 6..9 on its waitable set.
+    # Only the read has a realloc. A poll must use the saved read options.
+    ops = (b"\x15" + ty + b"\x17" + ty + b"\x01\x03\0"
+           + b"\x16" + ty + b"\x02\x03\0\x04\0\x1a" + ty + b"\x1b" + ty
+           + b"\x1f\x23\x21\x00\x00\x22")
+    imports = b"\x01m\x02\0" + b"".join(bytes([1, name, 0, i]) for i, name in enumerate(b"nwrabsjpd", 1))
+    return (
+        b"\0asm\x0d\0\x01\0"
+        + section(7, bytes([k+2]) + prefix + b"\x65\x01" + field + b"\x40\0\0\x79")
+        + memory
+        + section(2, b"\x01\0\0\0")
+        + section(6, b"\x02\0\x02\x01\0\x01m\0\0\x01\0\x01r")
+        + section(8, b"\x09" + ops)
+        + section(2, b"\x01\x01\x0a" + imports)
+        + wrapper
+        + section(2, b"\x01\0\x01\x01\x01e\x12\x01")
+        + section(6, b"\x01\0\0\x01\x02\x03run")
+        + section(8, b"\x01\0\0\x0a\0" + bytes([k+1]))
+        + section(11, b"\x01\0\x03run\x01\x00\0")
+    )

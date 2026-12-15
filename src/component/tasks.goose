@@ -6,7 +6,7 @@ import runtime.store;
 import component.canonical;
 import component.linker;
 import component.error;
-import component.waitables;
+import component.events;
 import component.transfers;
 import types.types;
 import types.error;
@@ -96,7 +96,10 @@ fn poll_lift<H>(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentInstance&, int
     } else if inst.waiting.set != 0 {
         let target = inst.waiting;
         inst.waiting = WaitTarget {};
-        let code, err = poll_set(s, inst, target, true);
+        let code, err = poll_set_with(s, inst, target, true) { store, instance, slot, target_read =>
+            let _, error = deliver_future(eng,store,instance,slot,target_read.options,target_read.ptr,H);
+            error
+        };
         s.pause_after_host = false;
         failed = err;
         if code != 0 { s.stack[s.stack.len-1] = wtype::val_u32(code); }

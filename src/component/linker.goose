@@ -157,6 +157,7 @@ struct WaitEvent {
 }
 
 struct WaitTarget {
+    options: CanonOptions = CanonOptions {},
     scope: i64 = 0,
     // Unit payloads need no memory. A read may still be waiting on a writer.
     pending: bool = false,
@@ -179,6 +180,13 @@ struct BufferWaker {
     waker: wwasi::ReactorWaker,
 }
 
+struct SavedValue {
+    first: i64 = 0,
+    count: i64 = 0,
+    bytes: i64 = 0,
+    length: i64 = 0,
+}
+
 struct Channel {
     reader_scope: i64 = 0,
     writer_scope: i64 = 0,
@@ -198,9 +206,8 @@ struct Channel {
     length: i64 = 0,
     ready: bool = false,
     consumed: bool = false,
-    value: ComponentVal = ComponentVal {},
-    payload: ComponentVal = ComponentVal {},
-    detail: ComponentVal = ComponentVal {},
+    value: ComponentVal = ComponentVal {}, // inline scalar or retained root type
+    saved: SavedValue = SavedValue {},
     host: u32 = 0,
     host_reads: bool = false,
     host_key: u64 = 0,
@@ -371,7 +378,9 @@ root struct ComponentInstance {
     tasks: TaskFrame[>..] = [],
     sync_slots: u32[2] = [0; 2],
     channels: Channel[>..] = [],
-    channel_bytes: u8[>..] = [],
+    channel_bytes: u8[>..<] = [],
+    future_values: ComponentVal[>..] = [],
+    future_bytes: u8[>..<] = [],
     async_scopes: AsyncScope[>..] = [],
     live_handles: i64 = 0,
     buffered_items: i64 = 0,

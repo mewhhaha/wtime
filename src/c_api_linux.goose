@@ -1,4 +1,6 @@
-// Keep component dependencies first to avoid slow checking in goosew v2026.6-2.
+// Load the canonical adapters before the C entrypoints. With goosew
+// v2026.6-2, checking them transitively took over three times as long.
+import component.canonical;
 import c_api.components;
 import c_api.instances;
 import c_api.scalar;

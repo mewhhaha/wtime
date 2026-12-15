@@ -34,8 +34,11 @@ def run(cmd: list[str], cwd: Path = ROOT, expect: int | None = 0) -> subprocess.
 def build_test(tmp: Path, name: str, goosew: str, bootstrap: str) -> Path:
     wasm = tmp / f"{name}.wasm"
     elf = tmp / f"{name}.elf"
+    # Preview 3 exercises six concurrent timer instances and eight other
+    # Stores in one process. Give their Goose arenas more virtual space.
+    pages = "524288" if name == "preview3" else "262144"
     run([goosew, f"src/test_{name}.goose", "--target", "wasm-direct", "--wasm-memory64",
-         "--wasm-max-pages", "262144", "-O2", "-o", str(wasm)])
+         "--wasm-max-pages", pages, "-O2", "-o", str(wasm)])
     run([bootstrap, str(wasm), "--backend", "x64", "-o", str(elf)])
     elf.chmod(elf.stat().st_mode | stat.S_IXUSR)
     return elf
@@ -1165,6 +1168,7 @@ def check_aggregates(tmp: Path, goosew: str, bootstrap: str, encoder: Path, runn
     expected = [f"passed {n}" for n in (0, 1, 5, 32, 64, 65, 512, 513)]
     expected.extend(f"passed context {n}" for n in range(3))
     expected.extend(["passed future", "passed stream"])
+    expected.extend(f"passed payload {n}" for n in range(8))
     raw = run([*cmd, *map(str, sources)])
     assert raw.stdout.splitlines() == expected, raw.stdout
     print(f"  [PASS] {len(sources)} canonical aggregate, context and channel calls (interpreter)")

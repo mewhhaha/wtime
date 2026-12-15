@@ -225,4 +225,24 @@ fn main() {
         exercise!(a, interp);
         exercise!(b, store);
     }
+    for n in ["tuple", "string", "bytes", "optional"] {
+        for delayed in 0..=1 {
+            let bytes = std::fs::read(dir.join(format!("future-{n}-{delayed}.wasm"))).unwrap();
+            let mut interp = wtime_runtime::Store::new(&rt);
+            let mut store = Store::new(&engine, ());
+            let guest = Component::from_binary(&bytes).unwrap();
+            let compiled = NativeComponent::from_binary(&engine, &bytes).unwrap();
+            let a = ComponentLinker::new(&rt)
+                .instantiate(&mut interp, &guest)
+                .unwrap();
+            let b = NativeComponentLinker::<()>::new(&engine)
+                .instantiate(&mut store, &compiled)
+                .unwrap();
+            let expected = Some(V::U32(if n == "tuple" { 64 } else { 0x64636261 }));
+            for _ in 0..2 {
+                assert_eq!(a.call(&mut interp, "run", &[]).unwrap(), expected);
+                assert_eq!(b.call(&mut store, "run", &[]).unwrap(), expected);
+            }
+        }
+    }
 }

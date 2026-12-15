@@ -654,6 +654,45 @@ fn drop_hook_tests() {
     check(calls == 3 && inst.live_handles == 0 && inst.channel_bytes.len == 0, "stream cleanup");
 }
 
+// Two queued strings outlive their source. Releasing the first payload
+// must preserve the second, even when it moved to a different reader.
+fn saved_futures(eng: wrt::Engine&) {
+    var s = wrt::Store {};
+    wrt::store_init(s,eng);
+    var l = wcomp::ComponentLinker {};
+    var table = wcomp::ResourceTable {};
+    var inst = wcomp::ComponentInstance { bindings: l, resources: table, .. };
+    l.fields.push(wcomp::TypeField { ty: wcomp::STRING, .. });
+    let ty = wcomp::intern_type(l,wcomp::RuntimeType { tag: 0x65, end: 1, .. });
+    let a, ea = wcomp::new_channel(inst,ty);
+    success(ea);
+    let b, eb = wcomp::new_channel(inst,ty);
+    success(eb);
+    let c, ec = wcomp::new_channel(inst,ty);
+    success(ec);
+    inst.bytes.append("firstsecond");
+    let blocked, ew = wcomp::resolve_future(inst,a,wcomp::ComponentVal { ty: wcomp::STRING, length: 5, .. },true);
+    success(ew);
+    let completed, ev = wcomp::resolve_future(inst,b,wcomp::ComponentVal { ty: wcomp::STRING, bits: 5, length: 6, .. });
+    success(ev);
+    check(blocked == wcomp::CHANNEL_BLOCKED && completed == 0,"string delivery status");
+    inst.bytes.clear();
+    success(wcomp::forward_future(inst,b,c));
+    let code, cancelled = wcomp::cancel_channel(s,inst,a,false);
+    success(cancelled);
+    check(code == wcomp::CHANNEL_CANCELLED && inst.future_bytes.len == 6,"cancelled string");
+    inst.bytes.append("new");
+    let got, read = wcomp::take_future(inst,c);
+    success(read);
+    check(got.bits == 3 && got.length == 6 && inst.bytes == "newsecond","forwarded string");
+    wcomp::close_endpoint(inst,a,true);
+    wcomp::close_endpoint(inst,a,false);
+    wcomp::close_endpoint(inst,b,false);
+    wcomp::close_endpoint(inst,c,true);
+    check(inst.live_handles == 0 && inst.buffered_items == 0 && inst.future_values.len == 0 &&
+          inst.future_bytes.len == 0,"retained payload");
+}
+
 fn main() {
     var pool = wdec::Module {};
     var eng = wrt::Engine { pool: pool, .. };
@@ -662,7 +701,7 @@ fn main() {
     let native = argv[1] == "--allow-precompiled";
     let offset = if native { 1 } else { 0 };
     check(argv.len == 25+offset,"expected twenty-four fixtures");
-    if !native { channel_tests(eng); drop_hook_tests(); }
+    if !native { channel_tests(eng); drop_hook_tests(); saved_futures(eng); }
     exercise(eng,argv[1+offset],0,native);
     for i in 1..25 { exercise(eng,argv[i+offset],i,native); }
 }

@@ -4,6 +4,7 @@ import types.error;
 import types.types;
 import runtime.store;
 import component.linker;
+import component.future_values;
 import component.objects;
 import component.indirect;
 import component.transfers;
@@ -151,7 +152,7 @@ fn erase_bytes(inst: ComponentInstance&, index: i64, first: i64, n: i64) {
     if n == 0 { return; }
     let end = inst.channel_bytes.len-n;
     for j in first..end { inst.channel_bytes[j] = inst.channel_bytes[j+n]; }
-    inst.channel_bytes.resize(end, 0);
+    inst.channel_bytes.resize(end,0);
     free_buffered(inst, n/stream_width(inst, index));
     for i in inst.channels.len {
         if inst.channels[i].first > first { inst.channels[i].first -= n; }
@@ -207,18 +208,21 @@ fn reserve_bytes(inst: ComponentInstance&, index: i64, n: i64, staged: bool = fa
 // chain can arise when several components pass a body on to a consumer.
 // Each hop consumes the source reader and closes the destination writer.
 fn relay_future(inst: ComponentInstance&, index: i64) {
+    // A chain conveys one payload. Release it after the walk if the
+    // last reader disappeared while waiting for the producer.
+    var discarded: i64 = -1;
     var i = index;
     while inst.channels[i].forward >= 0 {
         let src = inst.channels[i];
-        if !src.ready && src.writer != 0 { return; }
+        if !src.ready && src.writer != 0 { break; }
         let dest = src.forward;
         if src.ready {
             if inst.channels[dest].reader != 0 {
                 inst.channels[dest].value = src.value;
-                inst.channels[dest].payload = src.payload;
-                inst.channels[dest].detail = src.detail;
+                inst.channels[dest].saved = src.saved;
+                inst.channels[i].saved = SavedValue {};
                 inst.channels[dest].ready = true;
-            } else { free_buffered(inst, 1); }
+            } else { discarded = i; free_buffered(inst, 1); }
             inst.channels[i].ready = false;
             inst.channels[i].consumed = true;
         }
@@ -241,6 +245,7 @@ fn relay_future(inst: ComponentInstance&, index: i64) {
         notify_reader(inst, dest);
         i = dest;
     }
+    if discarded >= 0 { release_future(inst,discarded); }
 }
 
 fn forward_future(inst: ComponentInstance&, source: i64, target: i64) -> ComponentError {
@@ -269,6 +274,7 @@ fn close_endpoint(inst: ComponentInstance&, index: i64, read: bool) {
         inst.channels[index].rendezvous = false;
         if read { notify_writer(inst, index, CHANNEL_DROPPED); }
         else if ch.rendezvous {
+            release_future(inst,index);
             inst.channels[index].ready = false;
             free_buffered(inst, 1);
         }
@@ -276,6 +282,7 @@ fn close_endpoint(inst: ComponentInstance&, index: i64, read: bool) {
     if read {
         consume_bytes(inst, index, inst.channels[index].length);
         if inst.channels[index].ready {
+            release_future(inst,index);
             inst.channels[index].ready = false;
             free_buffered(inst, 1);
         }
@@ -297,29 +304,8 @@ fn resolve_future(inst: ComponentInstance&, index: i64, value: ComponentVal, ren
     if ch.ready || ch.consumed { return 0, canon_error("future already written"); }
     if value.ty != channel_element(inst, ch.ty) { return 0, canon_error("future payload type mismatch"); }
     if !ch.reserved && channel_capacity(inst) <= 0 { return CHANNEL_BLOCKED, ComponentError {}; }
-    // Keep the selected variant and its optional scalar detail outside
-    // the transient child arena, which is rewound after canonical lowering.
-    if value.first >= 0 {
-        if discriminants(inst.bindings, value.ty) == 0 || value.first >= inst.children.len {
-            return 0, canon_error("unsupported future payload");
-        }
-        let child = inst.children[value.first];
-        if child.ty == STRING || list_element(inst.bindings, child.ty) != 0 {
-            return 0, canon_error("unsupported future payload");
-        }
-        if child.first >= 0 {
-            if discriminants(inst.bindings, child.ty) == 0 || child.first >= inst.children.len {
-                return 0, canon_error("unsupported nested future payload");
-            }
-            let detail = inst.children[child.first];
-            if detail.first >= 0 || detail.ty == STRING || list_element(inst.bindings, detail.ty) != 0 {
-                return 0, canon_error("unsupported nested future payload");
-            }
-            inst.channels[index].detail = detail;
-        }
-        inst.channels[index].payload = child;
-    }
-    inst.channels[index].value = value;
+    let error = retain_future(inst,index,value);
+    if error.kind != ComponentErrorKind.None { return 0,error; }
     inst.channels[index].ready = true;
     if ch.reserved { inst.channels[index].reserved = false; }
     else { inst.buffered_items += 1; }
@@ -329,47 +315,15 @@ fn resolve_future(inst: ComponentInstance&, index: i64, value: ComponentVal, ren
     return if inst.channels[index].rendezvous { CHANNEL_BLOCKED } else { 0 }, ComponentError {};
 }
 
-fn future_value(inst: ComponentInstance&, index: i64) -> ComponentVal {
-    let ch = inst.channels[index];
-    var value = ch.value;
-    if value.first >= 0 {
-        var payload = ch.payload;
-        if payload.first >= 0 {
-            payload.first = inst.children.len;
-            inst.children.push(ch.detail);
-        }
-        value.first = inst.children.len;
-        inst.children.push(payload);
-    }
-    return value;
-}
-
 fn consume_future(inst: ComponentInstance&, index: i64) {
     if inst.channels[index].rendezvous {
         inst.channels[index].rendezvous = false;
         notify_writer(inst, index, 0);
     }
+    release_future(inst,index);
     inst.channels[index].ready = false;
     inst.channels[index].consumed = true;
     free_buffered(inst, 1);
-}
-
-fn read_future(s: wrt::Store&, inst: ComponentInstance&, index: i64, mem: i64, ptr: u64) -> u32, ComponentError {
-    let ch = inst.channels[index];
-    if ch.consumed { return 0, canon_error("future already read"); }
-    if !ch.ready { return if ch.writer == 0 { CHANNEL_DROPPED } else { CHANNEL_BLOCKED }, ComponentError {}; }
-    if ch.value.ty != 0 {
-        let mark = inst.children.len;
-        let val = future_value(inst, index);
-        let base = inst.transfers.len;
-        let next, _, e = store_payload(s, inst, mem, ptr, val, ch.reader_scope);
-        finish_transfers(inst, base, e.kind != ComponentErrorKind.None || next.ty != 0);
-        inst.children.resize(mark, ComponentVal {});
-        if e.kind != ComponentErrorKind.None { return 0, e; }
-        if next.ty != 0 { return 0, canon_error("unsupported future payload"); }
-    }
-    consume_future(inst, index);
-    return 0, ComponentError {};
 }
 
 fn pump_stream<H>(inst: ComponentInstance&, index: i64, n: i64) -> ComponentError {
