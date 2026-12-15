@@ -25,7 +25,35 @@ use std::collections::BTreeSet;
 const HOST_RO_MAX_BLOCKS: usize = 64;
 const HOST_RO_MAX_INSTS: usize = 768;
 const HOST_RO_MAX_PER_FN: usize = 4;
-const HOST_RO_MAX_GUARDS: usize = 6;
+const HOST_RO_MAX_GUARDS: usize = 8;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum BoundTarget {
+    /// Byte length of a 32-bit read-only host memory (`Op::MemByteLen(mem)`).
+    HostMem(u32),
+    /// Loop-invariant `I32` length/bound value (zero-extended to `I64`).
+    InvLen(Val),
+}
+
+impl BoundTarget {
+    fn sort_key(self) -> (u8, u32) {
+        match self {
+            Self::HostMem(m) => (0, m),
+            Self::InvLen(v) => (1, v.0),
+        }
+    }
+}
+
+type GuardKey = (BoundTarget, Option<Val>, Option<Val>);
+
+#[derive(Clone, Copy)]
+struct TrapGuardReq {
+    key: GuardKey,
+    span: u64,
+    bb_id: u32,
+    cont_bb: BlockId,
+    cont_args: ValRange,
+}
 
 #[derive(Clone, Copy)]
 struct CursorGuard {
@@ -438,6 +466,7 @@ pub(in crate::x64::opt) fn version_host_ro_loops(
     let mut versioned_any = false;
     let mut versioned_count = 0usize;
     let mut versioned_blocks: HashSet<u32> = fx_set();
+    let orig_blocks = ir.blocks.len();
 
     for lp in loops {
         if versioned_count >= HOST_RO_MAX_PER_FN {
@@ -651,10 +680,15 @@ pub(in crate::x64::opt) fn version_host_ro_loops(
             continue;
         }
 
+        let is_inv = |v: Val| -> bool {
+            let db = def_block[v.0 as usize];
+            db == u32::MAX || !body_set.contains(&db)
+        };
+
         // Prove `Op::LoadMem { mem, checked: false, .. }` accesses dominated by a cursor guard.
         let mut proven_loads: HashSet<(u32, usize)> = fx_set();
-        // Guard table keyed by `(mem, limit, inv_base)` -> worst-case `max_span`.
-        let mut guard_reqs: HashMap<(u32, Val, Option<Val>), u64> = fx_map();
+        // Guard table keyed by `(target, opt_limit, inv_base)` -> worst-case `max_span`.
+        let mut guard_reqs: HashMap<(BoundTarget, Option<Val>, Option<Val>), u64> = fx_map();
         for &bb_id in body {
             for (ii, inst) in ir.blocks[bb_id as usize].insts.iter().enumerate() {
                 let Op::LoadMem {
@@ -699,47 +733,311 @@ pub(in crate::x64::opt) fn version_host_ro_loops(
                 if span > i32::MAX as u64 {
                     continue;
                 }
-                let entry = guard_reqs.entry((mem, g.limit, d.inv_base)).or_insert(0);
+                let entry = guard_reqs
+                    .entry((BoundTarget::HostMem(mem), Some(g.limit), d.inv_base))
+                    .or_insert(0);
                 *entry = (*entry).max(span);
                 proven_loads.insert((bb_id, ii));
             }
         }
-        if proven_loads.is_empty() || guard_reqs.len() > HOST_RO_MAX_GUARDS {
+        if proven_loads.is_empty() {
+            continue;
+        }
+
+        // Also hoist cursor-bounded / invariant slice-window trap checks inside the loop
+        // (`if (len <u K) unreachable` and `if (addr >u len - K) unreachable`) into the
+        // preheader guard so the cloned fast loop runs straight-line without redundant traps.
+        let is_empty_unreach = |target_bb: u32| -> bool {
+            !body_set.contains(&target_bb)
+                && ir.blocks[target_bb as usize].insts.is_empty()
+                && matches!(ir.blocks[target_bb as usize].term, Term::Unreachable)
+        };
+        let mut proven_traps: HashMap<u32, (BlockId, ValRange)> = fx_map();
+        let mut trap_guard_reqs: Vec<TrapGuardReq> = Vec::new();
+        for &bb_id in body {
+            let term = ir.blocks[bb_id as usize].term;
+            let (trap_on_true, cont_bb, cont_args, cmp_info) = match term {
+                Term::BranchIf {
+                    cond,
+                    then_bb,
+                    then_args,
+                    else_bb,
+                    else_args,
+                } => {
+                    let t_unr = is_empty_unreach(then_bb.0);
+                    let e_unr = is_empty_unreach(else_bb.0);
+                    if t_unr == e_unr {
+                        continue;
+                    }
+                    let (cont_bb, cont_args) = if t_unr {
+                        (else_bb, else_args)
+                    } else {
+                        (then_bb, then_args)
+                    };
+                    if !body_set.contains(&cont_bb.0) {
+                        continue;
+                    }
+                    match def_op[cond.0 as usize] {
+                        Some(Op::I32CmpImm(op, a, imm)) => {
+                            (t_unr, cont_bb, cont_args, (op, a, None, imm))
+                        }
+                        Some(Op::I32Cmp(op, a, b)) => {
+                            (t_unr, cont_bb, cont_args, (op, a, Some(b), 0))
+                        }
+                        _ => continue,
+                    }
+                }
+                Term::CmpBranch {
+                    kind,
+                    a,
+                    b,
+                    then_bb,
+                    then_args,
+                    else_bb,
+                    else_args,
+                } => {
+                    let t_unr = is_empty_unreach(then_bb.0);
+                    let e_unr = is_empty_unreach(else_bb.0);
+                    if t_unr == e_unr {
+                        continue;
+                    }
+                    let (cont_bb, cont_args) = if t_unr {
+                        (else_bb, else_args)
+                    } else {
+                        (then_bb, then_args)
+                    };
+                    if !body_set.contains(&cont_bb.0) {
+                        continue;
+                    }
+                    match kind {
+                        CmpBranchKind::I32(op) => (t_unr, cont_bb, cont_args, (op, a, Some(b), 0)),
+                        CmpBranchKind::I32Imm(op, imm) => {
+                            (t_unr, cont_bb, cont_args, (op, a, None, imm))
+                        }
+                        _ => continue,
+                    }
+                }
+                _ => continue,
+            };
+            let (raw_op, lhs, rhs_opt, imm) = cmp_info;
+            let eff_trap = if trap_on_true {
+                raw_op
+            } else {
+                raw_op.invert_int()
+            };
+            if let Some(rhs) = rhs_opt {
+                // Normalize trap condition to `addr >u bound` (trap_on_ge=false) or `addr >=u bound` (true).
+                let Some((addr_v, bound_v, trap_on_ge)) = (match eff_trap {
+                    CmpOp::GtU => Some((lhs, rhs, false)),
+                    CmpOp::GeU => Some((lhs, rhs, true)),
+                    CmpOp::LtU => Some((rhs, lhs, false)),
+                    CmpOp::LeU => Some((rhs, lhs, true)),
+                    _ => None,
+                }) else {
+                    continue;
+                };
+                if !is_inv(bound_v) {
+                    continue;
+                }
+                let Some(d) = decompose_addr(
+                    addr_v,
+                    0,
+                    &guards,
+                    body_set,
+                    &ir.val_tys,
+                    &def_block,
+                    &def_op,
+                ) else {
+                    continue;
+                };
+                if d.inv_base.is_some() {
+                    continue;
+                }
+                let Some(cursor) = d.cursor else {
+                    continue;
+                };
+                let Some(g) = guards
+                    .iter()
+                    .find(|g| g.cursor == cursor && dom.dominates(g.guarded_bb, bb_id))
+                else {
+                    continue;
+                };
+                // Recognize `bound = len - k` (`len` loop-invariant) so `limit + extra + k <= len`
+                // proves both `len >= k` (no underflow) and `addr <= len - k` (no u32 wrap).
+                let (target_len, sub_k) = match def_op[bound_v.0 as usize] {
+                    Some(Op::I32BinImm(IntBinOp::Sub, len_v, k)) if is_inv(len_v) && k >= 0 => {
+                        (len_v, k as u64)
+                    }
+                    Some(Op::I32BinImm(IntBinOp::Add, len_v, k))
+                        if is_inv(len_v) && k < 0 && k != i32::MIN =>
+                    {
+                        (len_v, (-k) as u64)
+                    }
+                    _ => (bound_v, 0u64),
+                };
+                let Some(raw_span) = d
+                    .extra_max
+                    .checked_add(sub_k)
+                    .and_then(|x| x.checked_add(u64::from(trap_on_ge)))
+                else {
+                    continue;
+                };
+                let span = if g.strict {
+                    raw_span.saturating_sub(1)
+                } else {
+                    raw_span
+                };
+                if span > i32::MAX as u64 {
+                    continue;
+                }
+                trap_guard_reqs.push(TrapGuardReq {
+                    key: (BoundTarget::InvLen(target_len), Some(g.limit), None),
+                    span,
+                    bb_id,
+                    cont_bb,
+                    cont_args,
+                });
+            } else if eff_trap == CmpOp::LtU && is_inv(lhs) && imm > 0 {
+                // Loop-invariant `if (len <u k) unreachable` is safe whenever `k <= len`.
+                trap_guard_reqs.push(TrapGuardReq {
+                    key: (BoundTarget::InvLen(lhs), None, None),
+                    span: imm as u64,
+                    bb_id,
+                    cont_bb,
+                    cont_args,
+                });
+            }
+        }
+        // Apply trap guards only if total guard count stays within `HOST_RO_MAX_GUARDS`.
+        if !trap_guard_reqs.is_empty() {
+            let mut merged = guard_reqs.clone();
+            for req in &trap_guard_reqs {
+                let entry = merged.entry(req.key).or_insert(0);
+                *entry = (*entry).max(req.span);
+            }
+            // Drop `(InvLen(len), None, None) -> k` when subsumed by `(InvLen(len), Some(lim), None) -> span`
+            // with `span >= k` (since `(u64)lim + span <= len` implies `len >= span >= k`).
+            let subsumed: Vec<GuardKey> = merged
+                .iter()
+                .filter_map(|(&key, &k_span)| {
+                    let (BoundTarget::InvLen(len_v), None, None) = key else {
+                        return None;
+                    };
+                    let covered = merged.iter().any(|(&(t2, lim2, base2), &span2)| {
+                        t2 == BoundTarget::InvLen(len_v)
+                            && lim2.is_some()
+                            && base2.is_none()
+                            && span2 >= k_span
+                    });
+                    covered.then_some(key)
+                })
+                .collect();
+            for k in subsumed {
+                merged.remove(&k);
+            }
+            if merged.len() <= HOST_RO_MAX_GUARDS {
+                guard_reqs = merged;
+                for req in trap_guard_reqs {
+                    proven_traps.insert(req.bb_id, (req.cont_bb, req.cont_args));
+                }
+            }
+        }
+
+        if guard_reqs.len() > HOST_RO_MAX_GUARDS {
             continue;
         }
 
         // Check for values defined inside `body_set` that are used outside `body_set`.
-        let single_exit_bb = (outside_exits.len() == 1)
-            .then(|| *outside_exits.iter().next().unwrap())
+        // Supports multi-exit loops and post-loop exit-join merge blocks:
+        // - `promotable_exits`: direct exits whose predecessors are all inside `body_set`.
+        // - `promotable_joins`: outside merge blocks whose predecessors are all inside
+        //   `body_set ∪ promotable_exits` with patchable terminators.
+        let promotable_exits: Vec<u32> = outside_exits
+            .iter()
+            .copied()
             .filter(|&ex| {
                 !versioned_blocks.contains(&ex)
                     && dom.preds(ex).iter().all(|p| body_set.contains(p))
-            });
-        let mut promoted_vals: Vec<Val> = Vec::new();
-        let mut rewrite_blocks: Vec<usize> = Vec::new();
+            })
+            .collect();
+        let promotable_exits_set: HashSet<u32> = promotable_exits.iter().copied().collect();
+        let promotable_joins: Vec<u32> = (1..orig_blocks as u32)
+            .filter(|&jb| {
+                if body_set.contains(&jb)
+                    || versioned_blocks.contains(&jb)
+                    || promotable_exits_set.contains(&jb)
+                {
+                    return false;
+                }
+                let preds = dom.preds(jb);
+                !preds.is_empty()
+                    && preds.iter().all(|p| {
+                        (body_set.contains(p) || promotable_exits_set.contains(p))
+                            && matches!(
+                                ir.blocks[*p as usize].term,
+                                Term::Jump { .. } | Term::BranchIf { .. } | Term::CmpBranch { .. }
+                            )
+                    })
+            })
+            .collect();
+        let mut promoted_by_exit: HashMap<u32, Vec<Val>> = fx_map();
+        let mut rewrite_by_exit: HashMap<u32, Vec<usize>> = fx_map();
+        let mut join_targets: BTreeSet<u32> = BTreeSet::new();
         let mut outside_ok = true;
-        for b_idx in 0..ir.blocks.len() {
+        for b_idx in 0..orig_blocks {
             if body_set.contains(&(b_idx as u32)) {
                 continue;
             }
-            let mut block_uses_body = false;
+            let mut block_exit: Option<u32> = None;
             let mut check_v = |v: Val| {
                 if !outside_ok {
                     return;
                 }
                 let db = def_block[v.0 as usize];
                 if db != u32::MAX && body_set.contains(&db) {
-                    let Some(ex) = single_exit_bb else {
+                    let mut found_ex: Option<u32> = None;
+                    for &ex in &promotable_exits {
+                        if dom.dominates(db, ex) && dom.dominates(ex, b_idx as u32) {
+                            if found_ex.is_some() {
+                                outside_ok = false;
+                                return;
+                            }
+                            found_ex = Some(ex);
+                        }
+                    }
+                    let mut is_join = false;
+                    if found_ex.is_none() {
+                        for &jb in &promotable_joins {
+                            if dom.dominates(db, jb)
+                                && dom.dominates(jb, b_idx as u32)
+                                && dom.preds(jb).iter().all(|&p| dom.dominates(db, p))
+                            {
+                                if found_ex.is_some() {
+                                    outside_ok = false;
+                                    return;
+                                }
+                                found_ex = Some(jb);
+                                is_join = true;
+                            }
+                        }
+                    }
+                    let Some(ex) = found_ex else {
                         outside_ok = false;
                         return;
                     };
-                    if !dom.dominates(db, ex) || !dom.dominates(ex, b_idx as u32) {
+                    if let Some(prev_ex) = block_exit
+                        && prev_ex != ex
+                    {
                         outside_ok = false;
                         return;
                     }
-                    block_uses_body = true;
-                    if !promoted_vals.contains(&v) {
-                        promoted_vals.push(v);
+                    block_exit = Some(ex);
+                    if is_join {
+                        join_targets.insert(ex);
+                    }
+                    let pvals = promoted_by_exit.entry(ex).or_default();
+                    if !pvals.contains(&v) {
+                        pvals.push(v);
                     }
                 }
             };
@@ -752,13 +1050,44 @@ pub(in crate::x64::opt) fn version_host_ro_loops(
             if !outside_ok {
                 break;
             }
-            if block_uses_body {
-                rewrite_blocks.push(b_idx);
+            if let Some(ex) = block_exit {
+                rewrite_by_exit.entry(ex).or_default().push(b_idx);
             }
         }
         if !outside_ok {
             continue;
         }
+        // Any value promoted on a join block `jb` must also be promoted through every
+        // `promotable_exits` predecessor `p` of `jb` so `p -> jb` can forward `p`'s param.
+        if !join_targets.is_empty() {
+            let mut prop_pairs: Vec<(u32, Val)> = Vec::new();
+            for &jb in &join_targets {
+                let Some(pvals) = promoted_by_exit.get(&jb) else {
+                    continue;
+                };
+                for &p in dom.preds(jb) {
+                    if promotable_exits_set.contains(&p) {
+                        for &v in pvals {
+                            prop_pairs.push((p, v));
+                        }
+                    }
+                }
+            }
+            for (p, v) in prop_pairs {
+                let pvals = promoted_by_exit.entry(p).or_default();
+                if !pvals.contains(&v) {
+                    pvals.push(v);
+                }
+            }
+        }
+        let total_promoted_vals: usize = promoted_by_exit.values().map(Vec::len).sum();
+        let join_edge_args: usize = join_targets
+            .iter()
+            .map(|&jb| {
+                let n = promoted_by_exit.get(&jb).map_or(0, Vec::len);
+                n * dom.preds(jb).len()
+            })
+            .sum();
 
         // Budget check before mutating IR.
         let added_vals: usize = body
@@ -781,35 +1110,52 @@ pub(in crate::x64::opt) fn version_host_ro_loops(
             })
             .sum();
         let est_guard_blocks = guard_reqs.len();
-        let est_guard_vals = guard_reqs.len() * 6 + promoted_vals.len();
+        let est_guard_vals = guard_reqs.len() * 6 + total_promoted_vals;
         if ir.blocks.len() + body.len() + est_guard_blocks > MAX_BLOCKS_PER_FN
             || ir.val_tys.len() + added_vals + est_guard_vals > MAX_IR_VALS_PER_FN
-            || ir.val_pool.len() + 256 + (entry_args.len as usize) * (est_guard_blocks + 2)
+            || ir.val_pool.len()
+                + 256
+                + total_promoted_vals * 4
+                + join_edge_args * 2
+                + (entry_args.len as usize) * (est_guard_blocks + 2)
                 > MAX_VAL_POOL_PER_FN
         {
             continue;
         }
 
-        // Promote escaping values to block params on `single_exit_bb` if needed.
-        if !promoted_vals.is_empty() {
-            let ex = single_exit_bb.unwrap();
-            let orig_vals = ir.val_tys.len();
-            let mut subst: Vec<Val> = (0..orig_vals as u32).map(Val).collect();
-            for &v in &promoted_vals {
-                let np = ir.push_val(ir.val_tys[v.0 as usize]);
-                def_block.push(ex);
-                def_op.push(None);
-                ir.blocks[ex as usize].params.push(np);
-                subst[v.0 as usize] = np;
-                subst.push(np);
-            }
-            for &b_idx in &rewrite_blocks {
-                let mut pool = std::mem::take(&mut ir.val_pool);
-                for inst in &mut ir.blocks[b_idx].insts {
-                    rewrite_op_uses(&mut inst.op, &mut pool, &subst);
+        // Promote escaping values to block params on each dominating exit / join block.
+        let mut new_param: HashMap<(u32, Val), Val> = fx_map();
+        if !promoted_by_exit.is_empty() {
+            let mut exit_keys: Vec<u32> = promoted_by_exit.keys().copied().collect();
+            exit_keys.sort_unstable();
+            for ex in exit_keys {
+                let pvals = &promoted_by_exit[&ex];
+                let orig_vals = ir.val_tys.len();
+                let mut subst: Vec<Val> = (0..orig_vals as u32).map(Val).collect();
+                for &v in pvals {
+                    let np = ir.push_val(ir.val_tys[v.0 as usize]);
+                    def_block.push(ex);
+                    def_op.push(None);
+                    ir.blocks[ex as usize].params.push(np);
+                    new_param.insert((ex, v), np);
+                    subst[v.0 as usize] = np;
+                    subst.push(np);
                 }
-                rewrite_term_uses(&mut ir.blocks[b_idx].term, &mut pool, &ir.br_tables, &subst);
-                ir.val_pool = pool;
+                if let Some(rblocks) = rewrite_by_exit.get(&ex) {
+                    for &b_idx in rblocks {
+                        let mut pool = std::mem::take(&mut ir.val_pool);
+                        for inst in &mut ir.blocks[b_idx].insts {
+                            rewrite_op_uses(&mut inst.op, &mut pool, &subst);
+                        }
+                        rewrite_term_uses(
+                            &mut ir.blocks[b_idx].term,
+                            &mut pool,
+                            &ir.br_tables,
+                            &subst,
+                        );
+                        ir.val_pool = pool;
+                    }
+                }
             }
         }
 
@@ -884,19 +1230,39 @@ pub(in crate::x64::opt) fn version_host_ro_loops(
                 if let Some(r) = inst.res {
                     inst.res = Some(val_map[&r]);
                 }
-                remap_op_uses_map(&mut inst.op, &val_map);
                 match &mut inst.op {
-                    Op::Call { args, rets, .. } | Op::CallIndirect { args, rets, .. } => {
+                    Op::Call { args, rets, .. } => {
                         *args = map_range(ir, *args, &[])?;
                         *rets = map_range(ir, *rets, &[])?;
+                    }
+                    Op::CallIndirect {
+                        idx, args, rets, ..
+                    } => {
+                        *idx = map_val(*idx);
+                        *args = map_range(ir, *args, &[])?;
+                        *rets = map_range(ir, *rets, &[])?;
+                    }
+                    Op::StructNew { fields, .. } => {
+                        *fields = map_range(ir, *fields, &[])?;
+                    }
+                    Op::StructNewDesc { desc, fields, .. } => {
+                        *desc = map_val(*desc);
+                        *fields = map_range(ir, *fields, &[])?;
+                    }
+                    Op::ArrayNewFixed { elems, .. } => {
+                        *elems = map_range(ir, *elems, &[])?;
                     }
                     Op::SlpWideChain { args, .. } | Op::SimdOuterLoop { args, .. } => {
                         *args = map_range(ir, *args, &[])?;
                     }
-                    Op::LoadMem { checked, .. } if proven_loads.contains(&(old_b, ii)) => {
-                        *checked = true;
+                    _ => {
+                        remap_op_uses_map(&mut inst.op, &val_map);
                     }
-                    _ => {}
+                }
+                if let Op::LoadMem { checked, .. } = &mut inst.op
+                    && proven_loads.contains(&(old_b, ii))
+                {
+                    *checked = true;
                 }
                 if let Some(nr) = inst.res {
                     def_op[nr.0 as usize] = Some(inst.op);
@@ -905,66 +1271,71 @@ pub(in crate::x64::opt) fn version_host_ro_loops(
             }
 
             let map_target = |t: BlockId| -> BlockId { block_map.get(&t.0).copied().unwrap_or(t) };
-            let extra_for = |t: BlockId| -> &[Val] {
-                if !promoted_vals.is_empty() && Some(t.0) == single_exit_bb {
-                    &promoted_vals
-                } else {
-                    &[]
+            let extra_for =
+                |t: BlockId| -> &[Val] { promoted_by_exit.get(&t.0).map_or(&[], Vec::as_slice) };
+            let fast_term = if let Some(&(cont_bb, cont_args)) = proven_traps.get(&old_b) {
+                Term::Jump {
+                    target: map_target(cont_bb),
+                    args: map_range(ir, cont_args, extra_for(cont_bb))?,
+                }
+            } else {
+                match old_term {
+                    Term::Jump { target, args } => Term::Jump {
+                        target: map_target(target),
+                        args: map_range(ir, args, extra_for(target))?,
+                    },
+                    Term::BranchIf {
+                        cond,
+                        then_bb,
+                        then_args,
+                        else_bb,
+                        else_args,
+                    } => Term::BranchIf {
+                        cond: map_val(cond),
+                        then_bb: map_target(then_bb),
+                        then_args: map_range(ir, then_args, extra_for(then_bb))?,
+                        else_bb: map_target(else_bb),
+                        else_args: map_range(ir, else_args, extra_for(else_bb))?,
+                    },
+                    Term::CmpBranch {
+                        kind,
+                        a,
+                        b,
+                        then_bb,
+                        then_args,
+                        else_bb,
+                        else_args,
+                    } => Term::CmpBranch {
+                        kind,
+                        a: map_val(a),
+                        b: if matches!(kind, CmpBranchKind::I32Imm(..) | CmpBranchKind::I64Imm(..))
+                        {
+                            b
+                        } else {
+                            map_val(b)
+                        },
+                        then_bb: map_target(then_bb),
+                        then_args: map_range(ir, then_args, extra_for(then_bb))?,
+                        else_bb: map_target(else_bb),
+                        else_args: map_range(ir, else_args, extra_for(else_bb))?,
+                    },
+                    Term::Return { vals } => Term::Return {
+                        vals: map_range(ir, vals, &[])?,
+                    },
+                    Term::Unreachable => Term::Unreachable,
+                    _ => unreachable!("filtered out above"),
                 }
             };
-            let fast_term = match old_term {
-                Term::Jump { target, args } => Term::Jump {
-                    target: map_target(target),
-                    args: map_range(ir, args, extra_for(target))?,
-                },
-                Term::BranchIf {
-                    cond,
-                    then_bb,
-                    then_args,
-                    else_bb,
-                    else_args,
-                } => Term::BranchIf {
-                    cond: map_val(cond),
-                    then_bb: map_target(then_bb),
-                    then_args: map_range(ir, then_args, extra_for(then_bb))?,
-                    else_bb: map_target(else_bb),
-                    else_args: map_range(ir, else_args, extra_for(else_bb))?,
-                },
-                Term::CmpBranch {
-                    kind,
-                    a,
-                    b,
-                    then_bb,
-                    then_args,
-                    else_bb,
-                    else_args,
-                } => Term::CmpBranch {
-                    kind,
-                    a: map_val(a),
-                    b: if matches!(kind, CmpBranchKind::I32Imm(..) | CmpBranchKind::I64Imm(..)) {
-                        b
-                    } else {
-                        map_val(b)
-                    },
-                    then_bb: map_target(then_bb),
-                    then_args: map_range(ir, then_args, extra_for(then_bb))?,
-                    else_bb: map_target(else_bb),
-                    else_args: map_range(ir, else_args, extra_for(else_bb))?,
-                },
-                Term::Return { vals } => Term::Return {
-                    vals: map_range(ir, vals, &[])?,
-                },
-                Term::Unreachable => Term::Unreachable,
-                _ => unreachable!("filtered out above"),
-            };
 
-            // Also append promoted values to slow-loop edges into `single_exit_bb`.
-            if !promoted_vals.is_empty() {
+            // Also append promoted values to slow-loop edges into promoted exit blocks.
+            if !promoted_by_exit.is_empty() {
                 match ir.blocks[old_b as usize].term {
-                    Term::Jump { target, args } if Some(target.0) == single_exit_bb => {
-                        let na = append_range(ir, args, &promoted_vals)?;
-                        if let Term::Jump { args, .. } = &mut ir.blocks[old_b as usize].term {
-                            *args = na;
+                    Term::Jump { target, args } => {
+                        if let Some(pvals) = promoted_by_exit.get(&target.0) {
+                            let na = append_range(ir, args, pvals)?;
+                            if let Term::Jump { args, .. } = &mut ir.blocks[old_b as usize].term {
+                                *args = na;
+                            }
                         }
                     }
                     Term::BranchIf {
@@ -981,13 +1352,13 @@ pub(in crate::x64::opt) fn version_host_ro_loops(
                         else_args,
                         ..
                     } => {
-                        let new_then = if Some(then_bb.0) == single_exit_bb {
-                            Some(append_range(ir, then_args, &promoted_vals)?)
+                        let new_then = if let Some(pvals) = promoted_by_exit.get(&then_bb.0) {
+                            Some(append_range(ir, then_args, pvals)?)
                         } else {
                             None
                         };
-                        let new_else = if Some(else_bb.0) == single_exit_bb {
-                            Some(append_range(ir, else_args, &promoted_vals)?)
+                        let new_else = if let Some(pvals) = promoted_by_exit.get(&else_bb.0) {
+                            Some(append_range(ir, else_args, pvals)?)
                         } else {
                             None
                         };
@@ -1028,28 +1399,111 @@ pub(in crate::x64::opt) fn version_host_ro_loops(
         let fast_hdr = block_map[&hdr];
         ir.blocks.extend(fast_blocks);
 
-        // Build preheader guard chain checking `(u64)limit + (u64)inv_base + max_span <= MemByteLen(mem)`.
-        type GuardCheck = ((u32, Val, Option<Val>), u64);
+        // Wire `promotable_exits -> join_block` edges to forward the newly promoted exit params.
+        for &jb in &join_targets {
+            let Some(pvals) = promoted_by_exit.get(&jb) else {
+                continue;
+            };
+            let mut seen_preds: HashSet<u32> = fx_set();
+            for &p in dom.preds(jb) {
+                if !promotable_exits_set.contains(&p) || !seen_preds.insert(p) {
+                    continue;
+                }
+                let edge_vals: Vec<Val> = pvals.iter().map(|&v| new_param[&(p, v)]).collect();
+                match ir.blocks[p as usize].term {
+                    Term::Jump { target, args } if target.0 == jb => {
+                        let na = append_range(ir, args, &edge_vals)?;
+                        if let Term::Jump { args, .. } = &mut ir.blocks[p as usize].term {
+                            *args = na;
+                        }
+                    }
+                    Term::BranchIf {
+                        then_bb,
+                        then_args,
+                        else_bb,
+                        else_args,
+                        ..
+                    }
+                    | Term::CmpBranch {
+                        then_bb,
+                        then_args,
+                        else_bb,
+                        else_args,
+                        ..
+                    } => {
+                        let new_then = if then_bb.0 == jb {
+                            Some(append_range(ir, then_args, &edge_vals)?)
+                        } else {
+                            None
+                        };
+                        let new_else = if else_bb.0 == jb {
+                            Some(append_range(ir, else_args, &edge_vals)?)
+                        } else {
+                            None
+                        };
+                        match &mut ir.blocks[p as usize].term {
+                            Term::BranchIf {
+                                then_args,
+                                else_args,
+                                ..
+                            }
+                            | Term::CmpBranch {
+                                then_args,
+                                else_args,
+                                ..
+                            } => {
+                                if let Some(nt) = new_then {
+                                    *then_args = nt;
+                                }
+                                if let Some(ne) = new_else {
+                                    *else_args = ne;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // Build preheader guard chain checking `(u64)limit + (u64)inv_base + max_span <= bound(target)`.
+        type GuardCheck = ((BoundTarget, Option<Val>, Option<Val>), u64);
         let mut checks: Vec<GuardCheck> = guard_reqs.into_iter().collect();
-        checks.sort_unstable_by_key(|&((mem, lim, base), span)| {
-            (mem, lim.0, base.map_or(u32::MAX, |v| v.0), span)
+        checks.sort_unstable_by_key(|&((target, lim, base), span)| {
+            (
+                target.sort_key(),
+                lim.map_or(u32::MAX, |v| v.0),
+                base.map_or(u32::MAX, |v| v.0),
+                span,
+            )
         });
         let first_guard_bb = BlockId(ir.blocks.len() as u32);
         let entry_args_vec = ir.pool_slice(entry_args).to_vec();
-        for (ci, ((mem, limit, inv_base), span)) in checks.iter().copied().enumerate() {
+        for (ci, ((target, opt_limit, inv_base), span)) in checks.iter().copied().enumerate() {
             let cur_bb = BlockId(first_guard_bb.0 + ci as u32);
             let is_last = ci + 1 == checks.len();
             let mut insts = Vec::with_capacity(6);
 
-            let lim64 = ir.push_val(Ty::I64);
-            def_block.push(cur_bb.0);
-            def_op.push(Some(Op::I64ExtendI32U(limit)));
-            insts.push(Inst {
-                res: Some(lim64),
-                op: Op::I64ExtendI32U(limit),
-            });
-
-            let mut end_v = lim64;
+            let mut end_v = if let Some(limit) = opt_limit {
+                let lim64 = ir.push_val(Ty::I64);
+                def_block.push(cur_bb.0);
+                def_op.push(Some(Op::I64ExtendI32U(limit)));
+                insts.push(Inst {
+                    res: Some(lim64),
+                    op: Op::I64ExtendI32U(limit),
+                });
+                lim64
+            } else {
+                let c = ir.push_val(Ty::I64);
+                def_block.push(cur_bb.0);
+                def_op.push(Some(Op::ConstI64(span as i64)));
+                insts.push(Inst {
+                    res: Some(c),
+                    op: Op::ConstI64(span as i64),
+                });
+                c
+            };
             if let Some(base) = inv_base {
                 let base64 = ir.push_val(Ty::I64);
                 def_block.push(cur_bb.0);
@@ -1068,7 +1522,7 @@ pub(in crate::x64::opt) fn version_host_ro_loops(
                 });
                 end_v = sum;
             }
-            if span != 0 {
+            if opt_limit.is_some() && span != 0 {
                 let with_span = ir.push_val(Ty::I64);
                 let add_op = Op::I64BinImm(IntBinOp::Add, end_v, span as i32);
                 def_block.push(cur_bb.0);
@@ -1080,12 +1534,16 @@ pub(in crate::x64::opt) fn version_host_ro_loops(
                 end_v = with_span;
             }
 
-            let mem_len = ir.push_val(Ty::I64);
+            let bound_v = ir.push_val(Ty::I64);
+            let bound_op = match target {
+                BoundTarget::HostMem(mem) => Op::MemByteLen(mem),
+                BoundTarget::InvLen(len_v) => Op::I64ExtendI32U(len_v),
+            };
             def_block.push(cur_bb.0);
-            def_op.push(Some(Op::MemByteLen(mem)));
+            def_op.push(Some(bound_op));
             insts.push(Inst {
-                res: Some(mem_len),
-                op: Op::MemByteLen(mem),
+                res: Some(bound_v),
+                op: bound_op,
             });
 
             let (then_bb, then_args) = if is_last {
@@ -1100,7 +1558,7 @@ pub(in crate::x64::opt) fn version_host_ro_loops(
                 term: Term::CmpBranch {
                     kind: CmpBranchKind::I64(CmpOp::LeU),
                     a: end_v,
-                    b: mem_len,
+                    b: bound_v,
                     then_bb,
                     then_args,
                     else_bb: BlockId(hdr),
@@ -1148,6 +1606,9 @@ pub(in crate::x64::opt) fn version_host_ro_loops(
         }
         for &ex in &outside_exits {
             versioned_blocks.insert(ex);
+        }
+        for &jb in &join_targets {
+            versioned_blocks.insert(jb);
         }
         versioned_any = true;
         versioned_count += 1;

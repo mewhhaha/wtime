@@ -2009,3 +2009,192 @@ fn host_ro_variable_step_loop_versioning_and_trap_parity() {
     #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
     let _ = (so, fast_expected, slow_valid_expected);
 }
+
+#[test]
+fn host_ro_multi_exit_join_and_slice_trap_hoisting_parity() {
+    use crate::x64::opt;
+
+    // Function `scan_join(packed: i64) -> i32`:
+    //   lo32 = lim, hi32 = slice_len
+    //   pa = 0, pb = 0, sum = 0
+    //   loop:
+    //     if pa >u lim { res = 1; break }
+    //     if pb >u lim { res = 2; break }
+    //     if (slice_len <u 16) | (pa >u slice_len - 16) { unreachable }
+    //     v = v128.load(mem=1, pa)
+    //     step = (i32.ctz(i8x16.bitmask(v) | 16) & 15) + 1
+    //     sum += step
+    //     pa += step; pb += 1
+    //   return sum + pa + res  // uses loop-header `pa` in the multi-exit join block!
+    // locals: 0=packed(i64), 1=lim(i32), 2=slice_len(i32), 3=pa(i32), 4=pb(i32), 5=sum(i32), 6=res(i32), 7=step(i32)
+    let body: Vec<u8> = vec![
+        0x20, 0, 0xa7, 0x21, 1, // lim = lo32
+        0x20, 0, 0x42, 32, 0x88, 0xa7, 0x21, 2, // slice_len = hi32
+        0x02, 0x40, // block $out
+        0x03, 0x40, // loop $lp
+        // if pa >u lim { res = 1; br $out }
+        0x20, 3, 0x20, 1, 0x4b, 0x04, 0x40, 0x41, 1, 0x21, 6, 0x0c, 2, 0x0b,
+        // if pb >u lim { res = 2; br $out }
+        0x20, 4, 0x20, 1, 0x4b, 0x04, 0x40, 0x41, 2, 0x21, 6, 0x0c, 2, 0x0b,
+        // if (slice_len <u 16) | (pa >u slice_len - 16) { unreachable }
+        0x20, 2, 0x41, 16, 0x49, 0x20, 3, 0x20, 2, 0x41, 16, 0x6b, 0x4b, 0x72, 0x04, 0x40, 0x00,
+        0x0b, // step = (ctz(bitmask(v128.load(mem=1, pa)) | 16) & 15) + 1
+        0x20, 3, 0xfd, 0x00, 0x40, 1, 0, 0xfd, 0x64, 0x41, 16, 0x72, 0x68, 0x41, 15, 0x71, 0x41, 1,
+        0x6a, 0x21, 7, // sum += step; pa += step; pb += 1
+        0x20, 5, 0x20, 7, 0x6a, 0x21, 5, 0x20, 3, 0x20, 7, 0x6a, 0x21, 3, 0x20, 4, 0x41, 1, 0x6a,
+        0x21, 4, 0x0c, 0, // br $lp
+        0x0b, 0x0b, // end loop, end block
+        // return sum + pa + res
+        0x20, 5, 0x20, 3, 0x6a, 0x20, 6, 0x6a,
+    ];
+
+    let mem_sec = &[3, 0x01, 1, 1, 0x01, 0, 1, 0x01, 0, 1];
+    let wasm = wasm_module(&[
+        type_sec(&[(&[0x7e], &[0x7f])]),
+        func_sec(&[0]),
+        section(5, mem_sec),
+        export_sec(&[
+            ("scan_join", 0, 0),
+            ("squid:host_ro", 2, 1),
+            ("squid:host_rw", 2, 2),
+        ]),
+        code_sec(&[enc_body(&[(7, 0x7f)], &body)]),
+    ]);
+
+    let val =
+        wtime_validate::validate(&wasm, &x64_validate_features(), &x64_validate_limits()).unwrap();
+    let module = admit_x64_module(val.decoded()).unwrap();
+    let mut ir = lower_wasm_to_ir(val.decoded(), &module, 0).unwrap();
+    let effects = opt::compute_module_effects(std::slice::from_ref(&ir), &module, None).unwrap();
+    opt::optimize_func_stage2(&mut ir, &module, &effects, None).unwrap();
+    verify_ir(&ir, &module).unwrap();
+
+    let checked_loads = ir
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .filter(|i| {
+            matches!(
+                i.op,
+                Op::LoadMem {
+                    mem: 1,
+                    checked: true,
+                    ..
+                }
+            )
+        })
+        .count();
+    assert!(
+        checked_loads >= 1,
+        "expected multi-exit join loop to version with checked: true LoadMem, got {checked_loads}"
+    );
+    // Verify fast loop contains a checked LoadMem block that does not branch to Unreachable.
+    let fast_block_has_no_trap = ir.blocks.iter().any(|b| {
+        b.insts.iter().any(|i| {
+            matches!(
+                i.op,
+                Op::LoadMem {
+                    mem: 1,
+                    checked: true,
+                    ..
+                }
+            )
+        }) && !matches!(b.term, Term::Unreachable)
+    });
+    assert!(fast_block_has_no_trap);
+
+    let so = compile_wasm_to_x64_so(
+        &wasm,
+        &X64CompileOptions {
+            opt: true,
+            verify: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let mut ro = [0u8; 65536];
+    for (i, b) in ro.iter_mut().enumerate() {
+        *b = (i.wrapping_mul(13).wrapping_add(19)) as u8;
+    }
+    let ref_scan = |lim: u32, slice_len: u32| -> Result<u32, u8> {
+        let (mut pa, mut pb, mut sum) = (0u32, 0u32, 0u32);
+        let res = loop {
+            if pa > lim {
+                break 1u32;
+            }
+            if pb > lim {
+                break 2u32;
+            }
+            if slice_len < 16 || pa > slice_len - 16 {
+                return Err(crate::x64::TRAP_UNREACHABLE);
+            }
+            let p = pa as usize;
+            if p + 16 > ro.len() {
+                return Err(crate::x64::TRAP_OOB);
+            }
+            let mut mask = 0u32;
+            for k in 0..16 {
+                if (ro[p + k] & 0x80) != 0 {
+                    mask |= 1 << k;
+                }
+            }
+            let step = ((mask | 16).trailing_zeros() & 15) + 1;
+            sum = sum.wrapping_add(step);
+            pa = pa.wrapping_add(step);
+            pb = pb.wrapping_add(1);
+        };
+        Ok(sum.wrapping_add(pa).wrapping_add(res))
+    };
+
+    let fast_ok = ref_scan(500, 1024).unwrap();
+    let slow_unreach = ref_scan(500, 10).unwrap_err();
+    let slow_slice_oob = ref_scan(500, 505).unwrap_err();
+    let slow_mem_oob = ref_scan(65530, 70000).unwrap_err();
+    assert_eq!(slow_unreach, crate::x64::TRAP_UNREACHABLE);
+    assert_eq!(slow_slice_oob, crate::x64::TRAP_UNREACHABLE);
+    assert_eq!(slow_mem_oob, crate::x64::TRAP_OOB);
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    if let Some(driver) = crate::x64::tests_oracle::get_oracle_driver() {
+        use std::io::Write as _;
+        use std::process::{Command, Stdio};
+
+        let pack = |lim: u32, slen: u32| -> u64 { (u64::from(slen) << 32) | u64::from(lim) };
+        let root = crate::build::create_fresh_test_root("wtime-aot-host-ro-join");
+        let so_path = root.0.join("host_ro_join.so");
+        std::fs::write(&so_path, &so).unwrap();
+        let mut child = Command::new(driver)
+            .arg(&so_path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let cmds = format!(
+            "views\ncall scan_join {:x}\ncall scan_join {:x}\ncall scan_join {:x}\ncall scan_join {:x}\n",
+            pack(500, 1024),
+            pack(500, 10),
+            pack(500, 505),
+            pack(65530, 70000),
+        );
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(cmds.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "host_ro join oracle failed: {out:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            format!(
+                "NEW_OK\nCALL 0 {:016x} 0 0\nCALL 1 deadbeefcafebabe {unr} 0\nCALL 1 deadbeefcafebabe {unr} 0\nCALL 1 deadbeefcafebabe {oob} 0\n",
+                u64::from(fast_ok),
+                unr = crate::x64::TRAP_UNREACHABLE,
+                oob = crate::x64::TRAP_OOB,
+            )
+        );
+    }
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    let _ = (so, fast_ok);
+}
