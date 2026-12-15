@@ -31,11 +31,12 @@ fn invalid_subtask(handle: u32) -> ComponentError {
 }
 
 fn new_subtask(inst: ComponentInstance&, scope: i64) -> u32, ComponentError {
-    if inst.live_handles >= inst.limits.max_resource_handles || inst.next_channel > 0xffffffff {
+    if inst.live_handles >= inst.limits.max_resource_handles {
         return 0, component_error(ComponentErrorKind.LimitExceeded, "async handle limit exceeded");
     }
-    let task = Subtask { scope: scope, handle: inst.next_channel as u32, .. };
-    inst.next_channel += 1;
+    let id, err = reserve_async_ids(inst, scope, 1);
+    if err.kind != ComponentErrorKind.None { return 0, err; }
+    let task = Subtask { scope: scope, handle: id, .. };
     inst.live_handles += 1;
     for i in inst.subtasks.len {
         if inst.subtasks[i].handle == 0 { inst.subtasks[i] = task; return task.handle, ComponentError {}; }
@@ -47,7 +48,7 @@ fn new_subtask(inst: ComponentInstance&, scope: i64) -> u32, ComponentError {
 fn subtask_event(inst: ComponentInstance&, i: i64, state: u32) {
     inst.subtasks[i].state = state;
     let t = inst.subtasks[i];
-    enqueue_event(inst, WaitEvent { code: 1, set: t.set, handle: t.handle, payload: state, .. });
+    enqueue_event(inst, WaitEvent { scope: t.scope, code: 1, set: t.set, handle: t.handle, payload: state, .. });
 }
 
 fn subtask_state(inst: const ComponentInstance&, scope: i64, handle: u32) -> u32, ComponentError {
@@ -109,7 +110,7 @@ fn drop_subtask(inst: ComponentInstance&, scope: i64, handle: u32) -> ComponentE
         format(msg, "cannot drop unresolved subtask ", handle, " in state ", if state == SUBTASK_STARTING { "Starting" } else { "Started" });
         return component_error(ComponentErrorKind.Resource, msg);
     }
-    let _ = remove_events(inst.events, handle);
+    let _ = remove_events(inst.events, scope, handle);
     inst.subtasks[i] = Subtask {};
     inst.live_handles -= 1;
     return ComponentError {};
@@ -121,20 +122,20 @@ fn join_waitable(inst: ComponentInstance&, scope: i64, handle: u32, set: u32) ->
     }
     let task = subtask_index(inst, scope, handle);
     if task >= 0 {
-        move_events(inst, handle, set);
+        move_events(inst, scope, handle, set);
         inst.subtasks[task].set = set;
         return ComponentError {};
     }
     for i in inst.channels.len {
         let ch = inst.channels[i];
-        if ch.scope != scope || handle == 0 { continue; }
-        if ch.reader == handle && (ch.host == 0 || !ch.host_reads) {
-            move_events(inst, handle, set);
+        if handle == 0 { continue; }
+        if ch.reader_scope == scope && ch.reader == handle && (ch.host == 0 || !ch.host_reads) {
+            move_events(inst, scope, handle, set);
             inst.channels[i].read.set = set;
             return ComponentError {};
         }
-        if ch.writer == handle && (ch.host == 0 || ch.host_reads) {
-            move_events(inst, handle, set);
+        if ch.writer_scope == scope && ch.writer == handle && (ch.host == 0 || ch.host_reads) {
+            move_events(inst, scope, handle, set);
             inst.channels[i].write_set = set;
             return ComponentError {};
         }
@@ -142,8 +143,8 @@ fn join_waitable(inst: ComponentInstance&, scope: i64, handle: u32, set: u32) ->
     return component_error(ComponentErrorKind.Resource, "invalid waitable");
 }
 
-fn move_events(inst: ComponentInstance&, handle: u32, set: u32) {
-    var ev = remove_events(inst.events, handle);
+fn move_events(inst: ComponentInstance&, scope: i64, handle: u32, set: u32) {
+    var ev = remove_events(inst.events, scope, handle);
     if ev.code != 0 {
         ev.set = set;
         inst.events.push(ev);
@@ -171,10 +172,10 @@ fn commit_read(s: wrt::Store&, inst: ComponentInstance&, ev: WaitEvent) -> Compo
     return ComponentError {};
 }
 
-fn next_event(s: wrt::Store&, inst: ComponentInstance&, set: u32, wait: bool) -> WaitEvent, ComponentError {
+fn next_event(s: wrt::Store&, inst: ComponentInstance&, set: u32, wait: bool, scope: i64 = 0) -> WaitEvent, ComponentError {
     for i in inst.events.len {
         let ev = inst.events[i];
-        if ev.set != set || set == 0 { continue; }
+        if ev.scope != scope || ev.set != set || set == 0 { continue; }
         if ev.channel >= 0 && (ev.code == 2 || ev.code == 4) {
             let e = commit_read(s, inst, ev);
             if e.kind != ComponentErrorKind.None { return WaitEvent {}, e; }
@@ -185,10 +186,11 @@ fn next_event(s: wrt::Store&, inst: ComponentInstance&, set: u32, wait: bool) ->
     }
     if wait {
         for t in inst.subtasks {
-            if t.handle != 0 && t.set == set && t.state < SUBTASK_RETURNED { return WaitEvent {}, ComponentError {}; }
+            if t.scope == scope && t.handle != 0 && t.set == set && t.state < SUBTASK_RETURNED { return WaitEvent {}, ComponentError {}; }
         }
         for ch in inst.channels {
-            if (ch.read.set == set && ch.read.pending) || (ch.write_set == set && (ch.staged > 0 || ch.rendezvous)) {
+            if (ch.reader_scope == scope && ch.read.set == set && ch.read.pending) ||
+                (ch.writer_scope == scope && ch.write_set == set && (ch.staged > 0 || ch.rendezvous)) {
                 return WaitEvent {}, ComponentError {};
             }
         }
@@ -206,7 +208,7 @@ fn cancel_channel(s: wrt::Store&, inst: ComponentInstance&, index: i64, read: bo
             // the notification already queued for the waitable.
             for i in inst.events.len {
                 let ev = inst.events[i];
-                if ev.handle == ch.reader && ev.channel == index {
+                if ev.scope == ch.reader_scope && ev.handle == ch.reader && ev.channel == index {
                     let e = commit_read(s, inst, ev);
                     if e.kind == ComponentErrorKind.None { inst.events[i].channel = -1; }
                     return ev.payload, e;
@@ -251,7 +253,7 @@ fn cancel_channel(s: wrt::Store&, inst: ComponentInstance&, index: i64, read: bo
 fn poll_set(s: wrt::Store&, inst: ComponentInstance&, target: WaitTarget, wait: bool) -> u32, ComponentError {
     let range = check_range(s, target.memory, target.ptr, 8, 4);
     if range.kind != ComponentErrorKind.None { return 0, range; }
-    let ev, e = next_event(s, inst, target.set, wait);
+    let ev, e = next_event(s, inst, target.set, wait, target.scope);
     if e.kind != ComponentErrorKind.None { return 0, e; }
     if ev.code == 0 && wait {
         if !inst.cooperative || inst.call_depth != 1 { return 0, canon_error("waitable-set.wait would block"); }

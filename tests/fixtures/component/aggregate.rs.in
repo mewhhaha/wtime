@@ -171,4 +171,58 @@ fn main() {
         exercise!(a, interp);
         exercise!(b, store);
     }
+    for (name, ty) in [
+        ("future", T::Future(Some(Box::new(T::U32)))),
+        ("stream", T::Stream(Some(Box::new(T::U32)))),
+    ] {
+        let bytes = std::fs::read(dir.join(format!("{name}.wasm"))).unwrap();
+        let sig = ComponentFuncType::new(vec![("x".into(), ty.clone())], Some(ty));
+        let mut raw = ComponentLinker::new(&rt);
+        let mut native = NativeComponentLinker::<()>::new(&engine);
+        raw.func("echo", sig.clone(), |_, args| Ok(Some(args[0].clone())))
+            .unwrap();
+        native
+            .func("echo", sig, |_, args| Ok(Some(args[0].clone())))
+            .unwrap();
+        let mut interp = wtime_runtime::Store::new(&rt);
+        let mut store = Store::new(&engine, ());
+        let guest = Component::from_binary(&bytes).unwrap();
+        let compiled = NativeComponent::from_binary(&engine, &bytes).unwrap();
+        let a = raw.instantiate(&mut interp, &guest).unwrap();
+        let b = native.instantiate(&mut store, &compiled).unwrap();
+        macro_rules! exercise {
+            ($inst:ident, $store:ident) => {{
+                let future = name == "future";
+                let (h, w) = {
+                    let mut table = $inst.async_state().lock().unwrap();
+                    if future {
+                        table.future_new(Some(T::U32))
+                    } else {
+                        table.stream_new(Some(T::U32))
+                    }
+                    .unwrap()
+                };
+                let arg = if future { V::Future(h) } else { V::Stream(h) };
+                let result = $inst.call(&mut $store, "run", std::slice::from_ref(&arg));
+                assert_eq!((h, w), (1, 2));
+                let val = result.unwrap().unwrap();
+                assert_eq!(val, if future { V::Future(4) } else { V::Stream(4) });
+                assert!($inst.call(&mut $store, "run", &[arg]).is_err());
+                let mut table = $inst.async_state().lock().unwrap();
+                if let V::Future(i) = val {
+                    assert!(table.future_drop_readable(h).is_err());
+                    table.future_drop_readable(i).unwrap();
+                    table.future_drop_writable(w).unwrap();
+                } else if let V::Stream(i) = val {
+                    assert!(table.stream_drop_readable(h).is_err());
+                    table.stream_drop_readable(i).unwrap();
+                    table.stream_drop_writable(w).unwrap();
+                } else {
+                    panic!()
+                }
+            }};
+        }
+        exercise!(a, interp);
+        exercise!(b, store);
+    }
 }

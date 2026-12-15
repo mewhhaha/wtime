@@ -1164,16 +1164,17 @@ def check_aggregates(tmp: Path, goosew: str, bootstrap: str, encoder: Path, runn
     cmd = [str(harness), "--allow-files", str(directory), "--"]
     expected = [f"passed {n}" for n in (0, 1, 5, 32, 64, 65, 512, 513)]
     expected.extend(f"passed context {n}" for n in range(3))
+    expected.extend(["passed future", "passed stream"])
     raw = run([*cmd, *map(str, sources)])
     assert raw.stdout.splitlines() == expected, raw.stdout
-    print(f"  [PASS] {len(sources)} canonical aggregate and error-context calls (interpreter)")
+    print(f"  [PASS] {len(sources)} canonical aggregate, context and channel calls (interpreter)")
     if runner:
         bundles = [src.with_suffix(".cwasm") for src in sources]
         for src, dst in zip(sources, bundles):
             run([str(runner), "compile", str(src), "-o", str(dst)])
         native = run([*cmd, "--allow-precompiled", *map(str, bundles)])
         assert native.stdout.splitlines() == expected, native.stdout
-        print(f"  [PASS] {len(sources)} canonical aggregate and error-context calls (bundles from {runner})")
+        print(f"  [PASS] {len(sources)} canonical aggregate, context and channel calls (bundles from {runner})")
     return directory
 
 

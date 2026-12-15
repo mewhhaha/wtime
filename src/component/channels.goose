@@ -4,6 +4,7 @@ import types.error;
 import types.types;
 import runtime.store;
 import component.linker;
+import component.objects;
 import component.indirect;
 import component.transfers;
 import component.resource;
@@ -30,28 +31,29 @@ fn channel_element(inst: const ComponentInstance&, ty: i64) -> i64 {
 }
 
 // Slots are reusable. Guest-visible endpoint numbers never alias a dropped end.
-fn new_channel(inst: ComponentInstance&, ty: i64, scope: i64 = 0) -> i64, ComponentError {
+fn new_channel(inst: ComponentInstance&, ty: i64, scope: i64 = HOST_CONTEXT_SCOPE) -> i64, ComponentError {
     if !channel_type(inst.bindings, ty) { return -1, canon_error("expected a stream or future"); }
-    if inst.live_handles+2 > inst.limits.max_resource_handles || inst.next_channel >= 0xffffffff {
+    if inst.live_handles+2 > inst.limits.max_resource_handles {
         return -1, component_error(ComponentErrorKind.LimitExceeded, "async handle limit exceeded");
     }
     var index = inst.channels.len;
     for i in index {
         if inst.channels[i].reader == 0 && inst.channels[i].writer == 0 { index = i; break; }
     }
-    let ch = Channel { scope: scope, ty: ty, reader: inst.next_channel as u32, writer: (inst.next_channel+1) as u32, .. };
-    inst.next_channel += 2;
+    let id, err = reserve_async_ids(inst, scope, 2);
+    if err.kind != ComponentErrorKind.None { return -1, err; }
+    let ch = Channel { reader_scope: scope, writer_scope: scope, ty: ty, reader: id, writer: id+1, .. };
     inst.live_handles += 2;
     if index == inst.channels.len { inst.channels.push(ch); }
     else { inst.channels[index] = ch; }
     return index, ComponentError {};
 }
 
-fn find_channel(inst: const ComponentInstance&, ty: i64, handle: u32, read: bool, scope: i64 = 0) -> i64 {
+fn find_channel(inst: const ComponentInstance&, ty: i64, handle: u32, read: bool, scope: i64 = HOST_CONTEXT_SCOPE) -> i64 {
     if handle == 0 { return -1; }
     for i in inst.channels.len {
         let ch = inst.channels[i];
-        if ch.scope == scope && ch.ty == ty && (!read || (ch.forward < 0 && !ch.held)) && (if read { ch.reader } else { ch.writer }) == handle
+        if (if read { ch.reader_scope } else { ch.writer_scope }) == scope && ch.ty == ty && (!read || (ch.forward < 0 && !ch.held)) && (if read { ch.reader } else { ch.writer }) == handle
             && (ch.host == 0 || ch.host_reads != read) { return i; }
     }
     return -1;
@@ -72,7 +74,7 @@ fn stream_width(inst: const ComponentInstance&, index: i64) -> i64 {
     return 0;
 }
 
-fn new_bounded_stream(inst: ComponentInstance&, ty: i64, capacity: i64, scope: i64 = 0) -> i64, ComponentError {
+fn new_bounded_stream(inst: ComponentInstance&, ty: i64, capacity: i64, scope: i64 = HOST_CONTEXT_SCOPE) -> i64, ComponentError {
     if capacity < 0 || !channel_type(inst.bindings, ty) || inst.bindings.types[ty-128].tag != 0x66 {
         return -1, canon_error("invalid bounded stream");
     }
@@ -81,7 +83,7 @@ fn new_bounded_stream(inst: ComponentInstance&, ty: i64, capacity: i64, scope: i
     return i, e;
 }
 
-fn new_reserved_future(inst: ComponentInstance&, ty: i64, scope: i64 = 0) -> i64, ComponentError {
+fn new_reserved_future(inst: ComponentInstance&, ty: i64, scope: i64 = HOST_CONTEXT_SCOPE) -> i64, ComponentError {
     if !channel_type(inst.bindings, ty) || inst.bindings.types[ty-128].tag != 0x65 {
         return -1, canon_error("expected a future");
     }
@@ -98,12 +100,12 @@ fn new_reserved_future(inst: ComponentInstance&, ty: i64, scope: i64 = 0) -> i64
 
 // A detached waitable keeps only its last notification. Moving between
 // sets carries that notification to the tail of the new set.
-fn remove_events(events: WaitEvent[>..]&, handle: u32) -> WaitEvent {
+fn remove_events(events: WaitEvent[>..]&, scope: i64, handle: u32) -> WaitEvent {
     var last = WaitEvent {};
     var keep: i64 = 0;
     for i in events.len {
         let ev = events[i];
-        if ev.handle == handle { last = ev; }
+        if ev.scope == scope && ev.handle == handle { last = ev; }
         else { events[keep] = ev; keep += 1; }
     }
     events.resize(keep, WaitEvent {});
@@ -113,7 +115,7 @@ fn remove_events(events: WaitEvent[>..]&, handle: u32) -> WaitEvent {
 fn enqueue_event(inst: ComponentInstance&, ev: WaitEvent) {
     if ev.set == 0 {
         for i in inst.events.len {
-            if inst.events[i].handle == ev.handle { inst.events[i] = ev; return; }
+            if inst.events[i].scope == ev.scope && inst.events[i].handle == ev.handle { inst.events[i] = ev; return; }
         }
     }
     inst.events.push(ev);
@@ -123,7 +125,7 @@ fn enqueue_event(inst: ComponentInstance&, ev: WaitEvent) {
 fn notify_reader(inst: ComponentInstance&, index: i64) {
     let ch = inst.channels[index];
     if !ch.read.pending || ch.delivered { return; }
-    var ev = WaitEvent { channel: index, handle: ch.reader, set: ch.read.set, code: 4, payload: CHANNEL_DROPPED };
+    var ev = WaitEvent { scope: ch.reader_scope, channel: index, handle: ch.reader, set: ch.read.set, code: 4, payload: CHANNEL_DROPPED };
     if inst.bindings.types[ch.ty-128].tag == 0x65 {
         if ch.ready { ev.payload = 0; }
     } else {
@@ -140,7 +142,7 @@ fn notify_reader(inst: ComponentInstance&, index: i64) {
 fn notify_writer(inst: ComponentInstance&, index: i64, status: u32) {
     let ch = inst.channels[index];
     let code: u32 = if inst.bindings.types[ch.ty-128].tag == 0x65 { 5 } else { 3 };
-    enqueue_event(inst, WaitEvent { channel: index, handle: ch.writer, set: ch.write_set, code: code, payload: status });
+    enqueue_event(inst, WaitEvent { scope: ch.writer_scope, channel: index, handle: ch.writer, set: ch.write_set, code: code, payload: status });
 }
 
 // A stream owns one packed span of readable bytes followed by a staged
@@ -222,7 +224,7 @@ fn relay_future(inst: ComponentInstance&, index: i64) {
         }
         inst.channels[i].reader = 0;
         inst.channels[i].read = WaitTarget {};
-        let _ = remove_events(inst.events, src.reader);
+        let _ = remove_events(inst.events, src.reader_scope, src.reader);
         inst.channels[i].delivered = false;
         if src.rendezvous {
             inst.channels[i].rendezvous = false;
@@ -257,7 +259,7 @@ fn forward_future(inst: ComponentInstance&, source: i64, target: i64) -> Compone
 
 fn close_endpoint(inst: ComponentInstance&, index: i64, read: bool) {
     let ch = inst.channels[index];
-    let _ = remove_events(inst.events, if read { ch.reader } else { ch.writer });
+    let _ = remove_events(inst.events, if read { ch.reader_scope } else { ch.writer_scope }, if read { ch.reader } else { ch.writer });
     if ch.reserved {
         inst.channels[index].reserved = false;
         free_buffered(inst, 1);
@@ -360,7 +362,7 @@ fn read_future(s: wrt::Store&, inst: ComponentInstance&, index: i64, mem: i64, p
         let mark = inst.children.len;
         let val = future_value(inst, index);
         let base = inst.transfers.len;
-        let next, _, e = store_payload(s, inst, mem, ptr, val, ch.scope);
+        let next, _, e = store_payload(s, inst, mem, ptr, val, ch.reader_scope);
         finish_transfers(inst, base, e.kind != ComponentErrorKind.None || next.ty != 0);
         inst.children.resize(mark, ComponentVal {});
         if e.kind != ComponentErrorKind.None { return 0, e; }
@@ -390,7 +392,7 @@ fn stream_write_plan(inst: const ComponentInstance&, index: i64, count: i64, gue
         if !ch.delivered { room += ch.read.count; }
         else {
             for ev in inst.events {
-                if ev.channel == index && ev.handle == ch.reader { room += (ev.payload>>4) as i64; break; }
+                if ev.channel == index && ev.scope == ch.reader_scope && ev.handle == ch.reader { room += (ev.payload>>4) as i64; break; }
             }
         }
     }
@@ -635,7 +637,7 @@ fn drop_stream_reader<H>(inst: ComponentInstance&, index: i64) -> ComponentError
     var delivered: i64 = 0;
     if ch.delivered {
         for ev in inst.events {
-            if ev.channel == index && ev.handle == ch.reader { delivered = ((ev.payload>>4) as i64)*width; }
+            if ev.channel == index && ev.scope == ch.reader_scope && ev.handle == ch.reader { delivered = ((ev.payload>>4) as i64)*width; }
         }
     }
     for i in (ch.length+ch.staged)/width {

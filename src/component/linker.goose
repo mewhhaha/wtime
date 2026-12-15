@@ -142,7 +142,13 @@ struct Subtask {
     result: ComponentVal = ComponentVal {},
 }
 
+struct AsyncScope {
+    scope: i64,
+    next: u64,
+}
+
 struct WaitEvent {
+    scope: i64 = 0,
     code: u32 = 0,
     handle: u32 = 0,
     payload: u32 = 0,
@@ -151,6 +157,7 @@ struct WaitEvent {
 }
 
 struct WaitTarget {
+    scope: i64 = 0,
     // Unit payloads need no memory. A read may still be waiting on a writer.
     pending: bool = false,
     set: u32 = 0,
@@ -173,7 +180,8 @@ struct BufferWaker {
 }
 
 struct Channel {
-    scope: i64 = 0,
+    reader_scope: i64 = 0,
+    writer_scope: i64 = 0,
     read: WaitTarget = WaitTarget {},
     write_set: u32 = 0,
     delivered: bool = false,
@@ -220,6 +228,7 @@ root struct ComponentLinker {
 // Ownership changes become permanent when control passes to the callee.
 // Loans remain active until it returns, including during reentrant calls.
 struct Transfer {
+    channel: i64 = -1,
     context: bool = false,
     scope: i64 = 0,
     ty: u32,
@@ -363,8 +372,7 @@ root struct ComponentInstance {
     sync_slots: u32[2] = [0; 2],
     channels: Channel[>..] = [],
     channel_bytes: u8[>..] = [],
-    next_channel: u64 = 1,
-    next_host_context: u64 = 1,
+    async_scopes: AsyncScope[>..] = [],
     live_handles: i64 = 0,
     buffered_items: i64 = 0,
     next_buffer_token: u64 = 1,

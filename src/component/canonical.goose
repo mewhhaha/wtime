@@ -163,7 +163,7 @@ recursive fn lift_memory(inst: ComponentInstance&, s: const wrt::Store&, options
                 if e.kind != ComponentErrorKind.None { return ComponentVal {}, e; }
                 return variant_value(inst, ty, bits, v), ComponentError {};
             }
-        } else if ty == ERROR_CONTEXT || handle_kind(inst.bindings, ty) != 0 {
+        } else if transfer_type(inst.bindings, ty) {
             let passed, e = pass_handle(inst, ty, bits as u32, false, options.scope);
             if e.kind != ComponentErrorKind.None { return ComponentVal {}, e; }
             bits = passed;
@@ -217,7 +217,7 @@ recursive fn lift_flat(inst: ComponentInstance&, s: const wrt::Store&, options: 
         if raw.kind == wtype::ValKind.I32 { raw.lo &= 0xffffffff; }
         var arg, e = lift_scalar(inst.bindings, ty, raw);
         if e.kind != ComponentErrorKind.None { return ComponentVal {}, e; }
-        if ty == ERROR_CONTEXT || handle_kind(inst.bindings, ty) != 0 {
+        if transfer_type(inst.bindings, ty) {
             let value, moved = pass_handle(inst, ty, arg.bits as! u32, false, options.scope);
             arg.bits = value as u64;
             return arg, moved;
@@ -479,7 +479,7 @@ recursive fn async_builtin<H>(eng: wrt::Engine&, s: wrt::Store&, inst: Component
     if op == 35 { return join_waitable(inst, a.scope, handle, ptr as u32); }
     if op == 32 || op == 33 {
         if object_index(inst, a.scope, handle, true) < 0 { return component_error(ComponentErrorKind.Resource, "invalid waitable-set handle"); }
-        let target = WaitTarget { set: handle, memory: a.options.memory, ptr: ptr, .. };
+        let target = WaitTarget { scope: a.scope, set: handle, memory: a.options.memory, ptr: ptr, .. };
         let code, e = poll_set(s, inst, target, op == 32);
         if e.kind != ComponentErrorKind.None { return e; }
         s.stack.push(wtype::val_u32(code));
@@ -791,7 +791,7 @@ recursive fn lower_flat<H>(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentIns
         let child = inst.children[value.first];
         return lower_flat(eng, s, inst, options, inst.bindings.fields[t.first+index].ty, child, raw[1..], depth-1, H);
     }
-    if ty == ERROR_CONTEXT || handle_kind(inst.bindings, ty) != 0 {
+    if transfer_type(inst.bindings, ty) {
         let handle, e = pass_handle(inst, ty, value.bits as! u32, true, options.scope);
         raw[0].lo = handle;
         return e;
@@ -889,7 +889,7 @@ recursive fn drive_callback<H>(eng: wrt::Engine&, s: wrt::Store&, inst: Componen
         if code == 2 {
             let set = status >> 4;
             if object_index(inst, task.scope, set, true) < 0 { failure = canon_error("invalid waitable-set handle"); break; }
-            let ev, e = next_event(s, inst, set, true);
+            let ev, e = next_event(s, inst, set, true, task.scope);
             if e.kind != ComponentErrorKind.None { failure = e; break; }
             event = ev;
             pending = ev.code == 0;

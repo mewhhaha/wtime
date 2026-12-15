@@ -8,6 +8,22 @@ import component.error;
 // usable as guest handles, even if their numeric IDs coincide.
 let HOST_CONTEXT_SCOPE: i64 = -1;
 
+// Each component and the host have independent async handle spaces.
+// Moving a readable consumes a fresh ID without increasing the live count.
+fn reserve_async_ids(inst: ComponentInstance&, scope: i64, count: u64) -> u32, ComponentError {
+    for i in inst.async_scopes.len {
+        if inst.async_scopes[i].scope != scope { continue; }
+        let next = inst.async_scopes[i].next;
+        if next + count > 0xffffffff {
+            return 0, component_error(ComponentErrorKind.LimitExceeded, "async handle ID space exhausted");
+        }
+        inst.async_scopes[i].next += count;
+        return next as u32, ComponentError {};
+    }
+    inst.async_scopes.push(AsyncScope { scope: scope, next: 1+count });
+    return 1, ComponentError {};
+}
+
 fn object_index(inst: const ComponentInstance&, scope: i64, handle: u32, set: bool) -> i64 {
     if handle == 0 { return -1; }
     for i in inst.objects.len {
@@ -18,13 +34,12 @@ fn object_index(inst: const ComponentInstance&, scope: i64, handle: u32, set: bo
 }
 
 fn insert_object(inst: ComponentInstance&, scope: i64, set: bool, start: i64, length: i64) -> u32, ComponentError {
-    let host = scope == HOST_CONTEXT_SCOPE;
-    let next = if host { inst.next_host_context } else { inst.next_channel };
-    if inst.live_handles >= inst.limits.max_resource_handles || next > 0xffffffff {
+    if inst.live_handles >= inst.limits.max_resource_handles {
         return 0, component_error(ComponentErrorKind.LimitExceeded, "async handle limit exceeded");
     }
-    let obj = AsyncObject { handle: next as u32, scope: scope, is_set: set, start: start, length: length };
-    if host { inst.next_host_context += 1; } else { inst.next_channel += 1; }
+    let next, err = reserve_async_ids(inst, scope, 1);
+    if err.kind != ComponentErrorKind.None { return 0, err; }
+    let obj = AsyncObject { handle: next, scope: scope, is_set: set, start: start, length: length };
     inst.live_handles += 1;
     for i in inst.objects.len {
         if inst.objects[i].handle == 0 { inst.objects[i] = obj; return obj.handle, ComponentError {}; }
@@ -57,10 +72,10 @@ fn drop_object(inst: ComponentInstance&, scope: i64, handle: u32, set: bool) -> 
     let obj = inst.objects[i];
     if set {
         for t in inst.subtasks {
-            if t.set == handle { return component_error(ComponentErrorKind.Resource, "cannot drop waitable-set with live joined waitables"); }
+            if t.scope == scope && t.set == handle { return component_error(ComponentErrorKind.Resource, "cannot drop waitable-set with live joined waitables"); }
         }
         for ch in inst.channels {
-            if ch.read.set == handle || ch.write_set == handle {
+            if (ch.reader_scope == scope && ch.read.set == handle) || (ch.writer_scope == scope && ch.write_set == handle) {
                 return component_error(ComponentErrorKind.Resource, "cannot drop waitable-set with live joined waitables");
             }
         }

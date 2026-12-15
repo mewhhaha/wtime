@@ -375,9 +375,9 @@ fn channel_tests(eng: wrt::Engine&) {
         wcomp::close_endpoint(inst, i, false);
     }
 
-    let a, ea = wcomp::new_bounded_stream(inst, stream, 3);
+    let a, ea = wcomp::new_bounded_stream(inst, stream, 3, 0);
     success(ea);
-    let b, eb = wcomp::new_bounded_stream(inst, stream, 6);
+    let b, eb = wcomp::new_bounded_stream(inst, stream, 6, 0);
     success(eb);
     let aw = inst.channels[a].writer;
     let br = inst.channels[b].reader;
@@ -449,7 +449,7 @@ fn channel_tests(eng: wrt::Engine&) {
     wcomp::close_endpoint(inst, a, false);
 
     inst.limits.max_list_elements = 4;
-    let f, ef = wcomp::new_reserved_future(inst, future);
+    let f, ef = wcomp::new_reserved_future(inst, future, 0);
     success(ef);
     push(b, "123", 48);
     let value = wcomp::ComponentVal { ty: wcomp::U32, bits: 99, .. };
@@ -457,7 +457,7 @@ fn channel_tests(eng: wrt::Engine&) {
     success(e);
     check(code == 0 && inst.buffered_items == 4, "reserved completion");
     pull(b, 3, "123");
-    let g, eg = wcomp::new_reserved_future(inst, future);
+    let g, eg = wcomp::new_reserved_future(inst, future, 0);
     success(eg);
     wcomp::close_endpoint(inst, g, false);
     check(inst.buffered_items == 1, "unused reservation");
@@ -468,7 +468,7 @@ fn channel_tests(eng: wrt::Engine&) {
     drop_pair(f);
     drop_pair(b);
 
-    let h, eh = wcomp::new_channel(inst, future);
+    let h, eh = wcomp::new_channel(inst, future, 0);
     success(eh);
     let hw = inst.channels[h].writer;
     let hr = inst.channels[h].reader;
@@ -488,7 +488,7 @@ fn channel_tests(eng: wrt::Engine&) {
     let delivered, _ = wrt::mem_load_u32(s, 0, 36);
     check(delivered == 99 && wrt::mem_read_u8(s, 0, 32) == 0, "future delivery");
     drop_pair(h);
-    let no_peer, ep = wcomp::new_channel(inst, future);
+    let no_peer, ep = wcomp::new_channel(inst, future, 0);
     success(ep);
     wcomp::close_endpoint(inst, no_peer, true);
     let bad = guest_call(23, inst.channels[no_peer].writer, 65535, 0);
@@ -498,7 +498,7 @@ fn channel_tests(eng: wrt::Engine&) {
     wcomp::close_endpoint(inst, no_peer, false);
 
     // A unit future can block without any memory canonical option.
-    let u, eu = wcomp::new_channel(inst, unit);
+    let u, eu = wcomp::new_channel(inst, unit, 0);
     success(eu);
     let ur = inst.channels[u].reader;
     success(wcomp::join_waitable(inst, 0, ur, set));
@@ -511,7 +511,7 @@ fn channel_tests(eng: wrt::Engine&) {
     drop_pair(u);
 
     // Pending and immediate reads count units without accessing memory.
-    let us, eus = wcomp::new_channel(inst, units);
+    let us, eus = wcomp::new_channel(inst, units, 0);
     success(eus);
     let us_reader = inst.channels[us].reader;
     success(wcomp::join_waitable(inst, 0, us_reader, set));
@@ -536,7 +536,7 @@ fn channel_tests(eng: wrt::Engine&) {
     let state, es = wcomp::subtask_state(inst, 0, task);
     success(es);
     check(state == 1, "child start");
-    let z, ez = wcomp::new_bounded_stream(inst, stream, 0);
+    let z, ez = wcomp::new_bounded_stream(inst, stream, 0, 0);
     success(ez);
     let zw = inst.channels[z].writer;
     success(wcomp::join_waitable(inst, 0, zw, set));
@@ -573,7 +573,7 @@ fn channel_tests(eng: wrt::Engine&) {
     event(0, 0, 0);
     success(wcomp::drop_object(inst, 0, set, true));
     inst.limits.max_resource_handles = 1;
-    let _, limited = wcomp::new_reserved_future(inst, future);
+    let _, limited = wcomp::new_reserved_future(inst, future, 0);
     check(limited.kind == wcomp::ComponentErrorKind.LimitExceeded, "pair admitted without room");
     check(inst.live_handles == 0 && inst.buffered_items == 0 && inst.channel_bytes.len == 0 && inst.events.len == 0, "async leaks");
 }
@@ -610,7 +610,7 @@ fn drop_hook_tests() {
         } else { check(ev.id == 3 && items.len == 0, "late drop hook"); }
         return wcomp::ComponentError {};
     }
-    let ch, create = wcomp::new_bounded_stream(inst, objects, 2);
+    let ch, create = wcomp::new_bounded_stream(inst, objects, 2, 0);
     success(create);
     success(wcomp::stream_set_on_readable_drop(inst, ch, 1, cleanup));
     let one, e1 = wcomp::new_own(table, res, 10);
@@ -643,7 +643,7 @@ fn drop_hook_tests() {
     check(calls == 2, "missing immediate callback");
     success(wcomp::close_stream(inst, ch, false, cleanup));
 
-    let b, make = wcomp::new_bounded_stream(inst, bytes, 6);
+    let b, make = wcomp::new_bounded_stream(inst, bytes, 6, 0);
     success(make);
     success(wcomp::stream_set_on_readable_drop(inst, b, 2, cleanup));
     let code, written = wcomp::push_bytes(inst, b, "pq", cleanup);

@@ -31,6 +31,8 @@ def aggregate_inputs(tmp: Path, encoder: Path) -> list[Path]:
     cases.extend([("error", b"\x64", "i32", 1),
              ("error-tuple", b"\x6f\x01\x64", "i32", 1),
              ("error-pair", b"\x6f\x02\x64\x64", "i32", 2)])
+    cases.extend([("future", b"\x65\x01\x79", "i32", 1),
+                  ("stream", b"\x66\x01\x79", "i32", 1)])
     paths = []
     for name, ty, kind, words in cases:
         # Arguments spill past 16 slots. A multi-word result uses a
