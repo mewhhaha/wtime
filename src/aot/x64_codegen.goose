@@ -34,6 +34,7 @@ import aot.store_gc;
 import aot.x64_loops;
 import aot.x64_scalar;
 import aot.x64_vreg;
+import aot.host_range;
 import aot.x64_float;
 import aot.x64_tables;
 import aot.pgo;
@@ -323,6 +324,7 @@ fn x64_compile_func_body(
     controls: bool,
     primary64: bool,
     fn_lbl: i64,
+    roles: const u8[:],
 ) -> wtype::Error {
     let trap_lbl = traps.bounds;
     let tidx = m.functions[body_idx];
@@ -345,7 +347,7 @@ fn x64_compile_func_body(
         if store { store_poll_interrupt(a,interrupt_exit); }
         // Mapped direct calls can reserve space for a wider tail target
         // before the callee checks its own stack.
-        let needed = (frame_bytes as i64)+control_bytes+16*(body.stack_peak as i64)+4096+a.tail_args;
+        let needed = (frame_bytes as i64)+control_bytes+16*(body.stack_peak as i64)+4160+a.tail_args;
         x64_lea_disp(a,RAX,RSP,-(needed as i32));
         x64_mov_rm(a,true,RDX,R15,if store { 40 } else { XL_FLOOR });
         x64_cmp_rr(a,true,RAX,RDX);
@@ -390,12 +392,17 @@ fn x64_compile_func_body(
     if v_pro && vs_active {
         for i in 0..fn_ty.len1 {
             if offsets[i + 1] - offsets[i] == 16 {
-                let d0 = offsets[i] + 8;
-                let d1 = offsets[i + 1];
-                x64_mov_rm(a, true, RAX, RBP, arg_base + incoming - d0);
-                x64_mov_mr(a, true, RBP, 0 - d0, RAX);
-                x64_mov_rm(a, true, RAX, RBP, arg_base + incoming - d1);
-                x64_mov_mr(a, true, RBP, 0 - d1, RAX);
+                let xr = v_pro.vlocal_reg[i];
+                if xr >= 0 {
+                    x64_movdqu_rm(a, xr as! u8, RBP, arg_base + incoming - offsets[i + 1]);
+                } else {
+                    let d0 = offsets[i] + 8;
+                    let d1 = offsets[i + 1];
+                    x64_mov_rm(a, true, RAX, RBP, arg_base + incoming - d0);
+                    x64_mov_mr(a, true, RBP, 0 - d0, RAX);
+                    x64_mov_rm(a, true, RAX, RBP, arg_base + incoming - d1);
+                    x64_mov_mr(a, true, RBP, 0 - d1, RAX);
+                }
             } else {
                 let src_disp = arg_base + incoming - offsets[i + 1];
                 let dst_disp = 0 - offsets[i + 1];
@@ -415,8 +422,11 @@ fn x64_compile_func_body(
         var zeroed_rax = false;
         for i in fn_ty.len1..total_locs {
             let lr = v_pro.local_reg[i];
+            let xr = v_pro.vlocal_reg[i];
             if lr >= 0 {
                 x64_xor_rr(a, false, lr as! u8, lr as! u8);
+            } else if xr >= 0 {
+                x64_sse_op(a, 0x66, 0xEF, xr as! u8, xr as! u8);
             } else {
                 if !zeroed_rax { x64_xor_rr(a, false, RAX, RAX); zeroed_rax = true; }
                 x64_mov_mr(a, true, RBP, 0 - offsets[i + 1], RAX);
@@ -464,11 +474,40 @@ fn x64_compile_func_body(
     var skip_until: i64 = 0;
     var last_guard: i64 = -1;
     var fuel_map = wdec::RootMap { -1,0,0,0 };
+    var hr = HrPlan {};
+    var hr_active = false;
+    var hr_base: i64 = 0;
+    var hr_end_ip: i64 = 0;
+    var hr_fallback: i64 = -1;
+    var hr_done_ip: i64 = -1;
     let count = if steps.len == 0 { body.insns_len } else { steps.len };
-    for step in count {
-        let ip = if steps.len == 0 { body.insns_start+step } else { steps[step] };
+    var step: i64 = 0;
+    while step < count {
+        let cur_step = step;
+        step += 1;
+        let ip = if steps.len == 0 { body.insns_start+cur_step } else { steps[cur_step] };
         if ip < skip_until { continue; }
-        if optimize && m.insns[ip].opcode == 0x03 && frame_bytes == total_locs * 8 {
+        if !hr_active && ip != hr_done_ip && vs_active && steps.len == 0 && !spectre && !store && !recording && !controls && roles.len > 1 && m.insns[ip].opcode == 0x03 {
+            let v_hr = vs;
+            if v_hr && hr_plan_loop(m, body_idx, ip, roles, hr) && (hr.is_counted || hr.head_cond_start >= 0) {
+                var span_offs: i32[>..] = [];
+                var span_ok = true;
+                for sp in hr.spans {
+                    let eo = x64_extra_offset(a, sp.key);
+                    if eo == 0 { span_ok = false; break; }
+                    span_offs.push(eo);
+                }
+                if span_ok {
+                    hr_fallback = x64_new_label(a);
+                    vs_emit_hr_entry_check(a, v_hr, offsets, hr, span_offs, hr_fallback);
+                    hr_active = true;
+                    hr_base = ip;
+                    hr_end_ip = ip + hr.end;
+                    hr_done_ip = ip;
+                }
+            }
+        }
+        if !hr_active && optimize && m.insns[ip].opcode == 0x03 && frame_bytes == total_locs * 8 {
             let v_lp = vs;
             if v_lp && vs_active { vs_flush(a, v_lp, offsets); }
             let code_mark = a.code.len;
@@ -487,7 +526,7 @@ fn x64_compile_func_body(
             if vs_active { a.code.resize(code_mark, 0); }
         }
         var ins = m.insns[ip];
-        if steps.len > 0 && ins.opcode == 0x0d && step+1 < steps.len && steps[step+1] != ip+1 { ins.opcode = 0x1a; }
+        if steps.len > 0 && ins.opcode == 0x0d && cur_step+1 < steps.len && steps[cur_step+1] != ip+1 { ins.opcode = 0x1a; }
         let fixed = fuel_trap >= 0 && ins.opcode == 0x11 && ip < a.fixed_calls.len && a.fixed_calls[ip] >= 0;
         if fixed {
             ins.opcode = 0x10;
@@ -527,31 +566,77 @@ fn x64_compile_func_body(
 
         var memory: u32 = 0;
         var memory64 = primary64;
+        var extra_off: i32 = 0;
         if ins.imm_kind == wdec::IMM_MEMARG || ins.imm_kind == wdec::IMM_MEMLANE || op == 0xfc08 {
             memory = ins.b;
         } else if op == 0x3f || op == 0x40 || op == 0xfc0a || op == 0xfc0b {
             memory = ins.a;
         }
         if memory != 0 {
-            let v_m = vs;
-            if v_m && vs_active { vs_flush(a, v_m, offsets); }
             let mt,_ = wdec::mod_memory_type(m,memory);
             memory64 = mt.index_type == wtype::IndexType.I64;
-            if store { store_select_memory(a,memory); }
-            else {
-                let off = x64_extra_offset(a,memory);
-                x64_mov_rm(a,true,R12,R15,off);
-                x64_mov_rm(a,true,R13,R15,off+8);
-            }
-        } else if store && first_memory.shared && (ins.imm_kind == wdec::IMM_MEMARG ||
-            ins.imm_kind == wdec::IMM_MEMLANE || op == 0x3f || op == 0xfc08 || op == 0xfc0a || op == 0xfc0b) {
-            // A different Store may grow the memory while we are running.
-            store_mem_regs(a);
+            if !store { extra_off = x64_extra_offset(a, memory); }
         }
         var vs_reloaded = false;
+        var vs_reloaded_xmm = false;
         let v_st = vs;
         if v_st && vs_active && steps.len == 0 {
-            let handled, next_ip = vs_step(a, v_st, m, ip, body.insns_start + body.insns_len, offsets, blocks, traps, memory, memory64, spectre, vector_globals, INTEGER_CC, guard_funcs, func_lbls, cold_stubs);
+            if hr_active {
+                let rel = ip - hr_base;
+                if !hr.is_counted && hr.head_cond_start >= 0 && rel == hr.head_cond_start {
+                    vs_emit_hr_head_if(a, v_st, offsets, hr, blocks);
+                    skip_until = hr_base + hr.head + 1;
+                    continue;
+                }
+                let gidx = hr_find_guard(hr, rel);
+                if gidx >= 0 {
+                    if hr.guards[gidx].pops_cond {
+                        let c = vs_pop_raw(a, v_st, offsets);
+                        if c.kind == VK_REG { vs_free_reg(v_st, c.reg); }
+                    }
+                    skip_until = hr_base + hr.guards[gidx].end + 1;
+                    continue;
+                }
+                if op == 0x21 && vs_is_scalar_local(offsets, ins.a) && v_st.local_two_use[ins.a] {
+                    let gnext = hr_find_guard(hr, rel + 1);
+                    if gnext >= 0 && !hr.guards[gnext].pops_cond {
+                        let after = hr_base + hr.guards[gnext].end + 1;
+                        if after + 1 < hr_end_ip && m.insns[after].opcode == 0x20 && m.insns[after].a != ins.a
+                            && m.insns[after + 1].opcode == 0x20 && m.insns[after + 1].a == ins.a {
+                            var used_in_g = false;
+                            for gk in hr.guards[gnext].start..hr.guards[gnext].end {
+                                let gi = m.insns[hr_base + gk];
+                                if gi.opcode == 0x20 && gi.a == ins.a { used_in_g = true; break; }
+                            }
+                            if used_in_g {
+                                let val = vs_pop_raw(a, v_st, offsets);
+                                let next_a = m.insns[after].a;
+                                if vs_is_v128_local(offsets, next_a) {
+                                    v_st.stack.push(VVal { kind: VK_VLOCAL, local_idx: next_a, .. });
+                                } else {
+                                    v_st.stack.push(VVal { kind: VK_LOCAL, local_idx: next_a, .. });
+                                }
+                                v_st.stack.push(val);
+                                skip_until = after + 2;
+                                continue;
+                            }
+                        }
+                    }
+                }
+                let ridx = hr_find_read(hr, rel);
+                if ridx >= 0 {
+                    let prev_add = ip > hr_base && m.insns[ip - 1].opcode == 0x6A && v_st.stack.len > 0;
+                    vs_emit_hr_load(a, v_st, offsets, ins, x64_extra_offset(a, hr.reads[ridx].memory), memory64, prev_add);
+                    continue;
+                }
+            }
+            var vs_end = body.insns_start + body.insns_len;
+            if hr_active {
+                vs_end = hr_end_ip;
+                let g1 = hr_find_guard(hr, ip - hr_base + 1);
+                if g1 >= 0 && hr.guards[g1].pops_cond { vs_end = ip + 1; }
+            }
+            let handled, next_ip = vs_step(a, v_st, m, ip, vs_end, offsets, blocks, traps, memory, memory64, extra_off, spectre, vector_globals, INTEGER_CC, guard_funcs, func_lbls, cold_stubs);
             if handled {
                 if next_ip > ip + 1 { skip_until = next_ip; }
                 continue;
@@ -561,6 +646,21 @@ fn x64_compile_func_body(
                 vs_spill_caller(a, v_st, offsets, false);
                 vs_reloaded = true;
             }
+            if v_st.pinned_vlocals.len > 0 && vs_clobbers_xmm(ins) {
+                vs_spill_xmm_caller(a, v_st, offsets);
+                vs_reloaded_xmm = true;
+            }
+        }
+        if memory != 0 {
+            if store { store_select_memory(a,memory); }
+            else {
+                x64_mov_rm(a,true,R12,R15,extra_off);
+                x64_mov_rm(a,true,R13,R15,extra_off+8);
+            }
+        } else if store && first_memory.shared && (ins.imm_kind == wdec::IMM_MEMARG ||
+            ins.imm_kind == wdec::IMM_MEMLANE || op == 0x3f || op == 0xfc08 || op == 0xfc0a || op == 0xfc0b) {
+            // A different Store may grow the memory while we are running.
+            store_mem_regs(a);
         }
         let save_slot = -alloc_bytes - (blocks.len * 8) as i32;
         var arity: i64 = 0;
@@ -1421,12 +1521,24 @@ fn x64_compile_func_body(
             let v_rl = vs;
             if v_rl { vs_reload_caller(a, v_rl, offsets, false); }
         }
+        if vs_reloaded_xmm {
+            let v_rlx = vs;
+            if v_rlx { vs_reload_xmm_caller(a, v_rlx, offsets); }
+        }
         if memory != 0 {
             if store { store_mem_regs(a); }
             else {
                 x64_mov_rm(a,true,R12,R15,x64_extra_offset(a,0));
                 x64_mov_rm(a,true,R13,R15,x64_extra_offset(a,0)+8);
             }
+        }
+        if hr_active && ip == hr_end_ip {
+            let v_hrend = vs;
+            if v_hrend && vs_active { vs_flush(a, v_hrend, offsets); }
+            x64_bind(a, hr_fallback);
+            hr_active = false;
+            skip_until = 0;
+            step = hr_base - body.insns_start;
         }
     }
 
@@ -1507,6 +1619,7 @@ fn x64_compile_func(
     // Callers that did not inspect the whole module must allow host tail calls.
     host_tail: bool = true,
     cold_stubs: ColdGuardStub[>..]&? = null,
+    roles: const u8[:] = [],
 ) -> wtype::Error {
     let tidx = m.functions[body_idx];
     let fn_ty = m.subtypes[tidx];
@@ -1531,11 +1644,11 @@ fn x64_compile_func(
     }
     let store = store_stack_trap >= 0;
     let checked = store || library_stack_trap >= 0;
-    let managed = checked || a.exceptions || a.native_gc;
+    let managed = store || a.exceptions || a.native_gc;
     let controls = managed || body.needs_stack_restore;
     let optimize = !managed && !recording && (!pgo_mixed || pgo_hot);
     // The recursive scalar lowering has multiple untracked stack frames.
-    if optimize && !debug_info && x64_try_scalar(a, m, body_idx) { return wtype::err_ok(); }
+    if !checked && optimize && !debug_info && x64_try_scalar(a, m, body_idx) { return wtype::err_ok(); }
     if recording { x64_count(a, 40 + body_idx * 8); }
 
     var use_vs = optimize && !debug_info && !inline_body && (total_locs > 0 || body.insns_len > 12);
@@ -1558,16 +1671,16 @@ fn x64_compile_func(
             let min_mem0: u64 = if m.memories.len > 0 && !first_memory.shared {
                 first_memory.limits.min << first_memory.page_size_log2
             } else { 0 };
-            vs_init(vs, m, body_idx, total_locs, fn_ty.len1, offs, min_mem0, !host_tail && !pgo_mixed && !recording);
+            vs_init(vs, m, body_idx, total_locs, fn_ty.len1, offs, min_mem0, !host_tail && !pgo_mixed && !recording, roles);
             return x64_compile_func_body(a, m, body_idx, func_lbls, traps, guards, dispatch, pgo, vector_globals,
                 store_stack_trap, fuel_trap, costs, spectre, interrupt_exit, store_slots, segments, canon_count,
                 alloc_fail, field_offsets, inline_body, library_stack_trap, debug_info, guard_funcs, cold_stubs,
-                offs, [], &vs, null, null, [], recording, optimize, store, checked, controls, primary64, fn_lbl);
+                offs, [], &vs, null, null, [], recording, optimize, store, checked, controls, primary64, fn_lbl, roles);
         }
         return x64_compile_func_body(a, m, body_idx, func_lbls, traps, guards, dispatch, pgo, vector_globals,
             store_stack_trap, fuel_trap, costs, spectre, interrupt_exit, store_slots, segments, canon_count,
             alloc_fail, field_offsets, inline_body, library_stack_trap, debug_info, guard_funcs, cold_stubs,
-            offs, [], null, null, null, [], recording, optimize, store, checked, controls, primary64, fn_lbl);
+            offs, [], null, null, null, [], recording, optimize, store, checked, controls, primary64, fn_lbl, roles);
     }
 
     var flow = ProfileFlow {};
@@ -1588,16 +1701,16 @@ fn x64_compile_func(
         let min_mem0: u64 = if m.memories.len > 0 && !first_memory.shared {
             first_memory.limits.min << first_memory.page_size_log2
         } else { 0 };
-        vs_init(vs, m, body_idx, total_locs, fn_ty.len1, offsets, min_mem0, !host_tail && !pgo_mixed && !recording);
+        vs_init(vs, m, body_idx, total_locs, fn_ty.len1, offsets, min_mem0, !host_tail && !pgo_mixed && !recording, roles);
         return x64_compile_func_body(a, m, body_idx, func_lbls, traps, guards, dispatch, pgo, vector_globals,
             store_stack_trap, fuel_trap, costs, spectre, interrupt_exit, store_slots, segments, canon_count,
             alloc_fail, field_offsets, inline_body, library_stack_trap, debug_info, guard_funcs, cold_stubs,
-            offsets, local_roots, &vs, &flow, &helpers, steps, recording, optimize, store, checked, controls, primary64, fn_lbl);
+            offsets, local_roots, &vs, &flow, &helpers, steps, recording, optimize, store, checked, controls, primary64, fn_lbl, roles);
     }
     return x64_compile_func_body(a, m, body_idx, func_lbls, traps, guards, dispatch, pgo, vector_globals,
         store_stack_trap, fuel_trap, costs, spectre, interrupt_exit, store_slots, segments, canon_count,
         alloc_fail, field_offsets, inline_body, library_stack_trap, debug_info, guard_funcs, cold_stubs,
-        offsets, local_roots, null, &flow, &helpers, steps, recording, optimize, store, checked, controls, primary64, fn_lbl);
+        offsets, local_roots, null, &flow, &helpers, steps, recording, optimize, store, checked, controls, primary64, fn_lbl, roles);
 }
 
 fn eval_simple_const_u64(m: const wdec::Module&, expr: wdec::ExprSpan) -> u64 {
@@ -2169,7 +2282,7 @@ fn compile_x64_emit_all(
             let pg_ord = pgo;
             let bi = if pg_ord { pgo_body(pg_ord, ordinal) } else { ordinal };
             let e = x64_compile_func(a, m, bi, func_lbls, traps, grow_guards, dispatch, pgo, vectors,
-                -1,-1,[],spectre,-1,slots,segments,0,allocation,fields,false,stack_trap,debug_info,guard_funcs,host_tail,&all_cold_stubs);
+                -1,-1,[],spectre,-1,slots,segments,0,allocation,fields,false,stack_trap,debug_info,guard_funcs,host_tail,&all_cold_stubs,roles);
             if !wtype::err_is_ok(e) { return e; }
         }
         if all_cold_stubs.len > 0 { vs_emit_cold_stubs(a, all_cold_stubs); }
@@ -2179,7 +2292,7 @@ fn compile_x64_emit_all(
             let bi = if pg_ord { pgo_body(pg_ord, ordinal) } else { ordinal };
             let entry = a.code.len;
             let e = x64_compile_func(a, m, bi, func_lbls, traps, grow_guards, dispatch, pgo, vectors,
-                -1,-1,[],spectre,-1,slots,segments,0,allocation,fields,false,stack_trap,debug_info,[],host_tail,null);
+                -1,-1,[],spectre,-1,slots,segments,0,allocation,fields,false,stack_trap,debug_info,[],host_tail,null,roles);
             if !wtype::err_is_ok(e) { return e; }
             let dg = debug;
             if debug_info && dg {

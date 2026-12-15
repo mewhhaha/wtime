@@ -14,6 +14,7 @@
 #define PUBLIC __attribute__((visibility("default")))
 #define PRIVATE __attribute__((visibility("hidden")))
 #define NOINLINE __attribute__((noinline))
+#define WT_UNLIKELY(x) __builtin_expect(!!(x), 0)
 
 #if __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
 #error "This Wasm target requires little-endian memory"
@@ -48,7 +49,8 @@ static inline void fp_set(uint64_t mode) { __asm__ volatile ("msr fpcr, %0" :: "
 #define WT_SPEC_BARRIER() ((void)0)
 #endif
 
-typedef union { uint64_t u; uint64_t words[2]; uint8_t bytes[16]; } V;
+__extension__ typedef unsigned __int128 wt_v128;
+typedef union { uint64_t u; uint64_t words[2]; uint8_t bytes[16]; wt_v128 v; } V;
 typedef struct { uint8_t *base; size_t len; unsigned bound; } Memory;
 typedef int32_t (*Callback)(void *,void *,uint32_t,uint64_t,uint64_t,uint64_t *);
 
@@ -58,8 +60,8 @@ static inline uint8_t *range(Memory m, uint64_t pos, uint64_t off, uint64_t size
     return m.base + pos + off;
 }
 
-static inline float f32(uint32_t x) { float v; memcpy(&v,&x,4); return v; }
-static inline double f64(uint64_t x) { double v; memcpy(&v,&x,8); return v; }
+static inline float wt_f32_bits(uint32_t x) { float v; memcpy(&v,&x,4); return v; }
+static inline double wt_f64_bits(uint64_t x) { double v; memcpy(&v,&x,8); return v; }
 // Materialize the result of each distinct Wasm operation even when a
 // client compiles without -ffp-contract=off.
 static inline uint32_t bits32(float v) { volatile float t=v; float r=t; uint32_t x; memcpy(&x,&r,4); return x; }

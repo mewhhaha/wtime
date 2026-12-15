@@ -11,6 +11,7 @@ import aot.c_functions;
 // Templates are text in the generated project. The compiler does not
 // compile or link any of them into wtime.
 let C_HEADER = embed_file("templates/c_header.in");
+let C_SIMD = embed_file("templates/c_simd.in");
 let C_TYPES = embed_file("templates/c_types.in");
 let C_EXPORTS = embed_file("templates/c_exports.in");
 
@@ -56,6 +57,11 @@ fn c_constant(m: const wdec::Module&, expr: wdec::ExprSpan) -> u64,bool {
 fn c_initialization(m: const wdec::Module&, rt: u8[>..]&, out: u8[>..]&) -> bool {
     out.append("uint8_t initialize(Ctx *ctx,V *args) {\n    uint8_t *p;\n");
     for g,i in m.globals {
+        if g.init.len==2 && m.insns[g.init.start].opcode==0xfd0c {
+            let ins=m.insns[g.init.start];
+            format(out,"    ctx->globals[",i,"]=(V){.words={",ins.u64_val,"ULL,",ins.u64_val2,"ULL}};\n");
+            continue;
+        }
         let v,ok=c_constant(m,g.init);
         if !ok { return false; }
         format(out,"    ctx->globals[",i,"].u=",v,"ULL;\n");
@@ -189,8 +195,20 @@ fn compile_c99(m: const wdec::Module&, dir: const u8[:], spectre: bool) -> wtype
     var code: u8[>..]=[];
     var chunks: u8[>..]=[];
     var header: u8[>..]=[];
+    var has_simd = false;
+    for ins in m.insns {
+        if (ins.opcode>=0xfd00 && ins.opcode<=0xfdff) || (ins.opcode>=0xfa00 && ins.opcode<=0xfa13) {
+            has_simd = true;
+            break;
+        }
+    }
     if spectre { header.append("#define WT_SPECTRE_MITIGATIONS 1\n"); }
     header.append(C_HEADER);
+    if has_simd {
+        header.resize(header.len-7, 0); // strip trailing "#endif\n"
+        header.append(C_SIMD);
+        header.append("#endif\n");
+    }
     format(types,"#ifndef WT_TYPES_H\n#define WT_TYPES_H\n#include \"wtime_aot_rt.h\"\n#define NM ",if m.memories.len>0 { m.memories.len } else { 1 },
         "\n#define NG ",m.globals.len,"\n#define ND ",m.data.len,"\n#define NTABLE ",size,"\n#define NIMP ",m.imported_funcs,
         "\n#define MIN_PAGES ",minimum,"ULL\n#define MAX_PAGES ",maximum,"ULL\n");
@@ -204,7 +222,7 @@ fn compile_c99(m: const wdec::Module&, dir: const u8[:], spectre: bool) -> wtype
     if !make_dir(dir) { return c_error("failed to create C output directory"); }
     for i in m.bodies.len {
         var frame: u8[>..]=[];
-        let e=c_function(m,i,code,chunks,frame);
+        let e=c_function(m,i,roles,spectre,code,chunks,frame);
         if !wtype::err_is_ok(e) { return e; }
         if frame.len>0 {
             var name: u8[>..]=[];

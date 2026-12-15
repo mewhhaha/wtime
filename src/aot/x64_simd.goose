@@ -342,22 +342,47 @@ fn vec_shuffle(a: X64Asm&, ins: wdec::Instruction) {
 }
 
 fn vec_reduce(a: X64Asm&, size: i32, mask: bool) {
-    x64_mov_ri32(a,RDX,if mask { 0 } else { 1 });
-    for j in 16/size {
-        let i = (j as i32);
-        vec_read(a,size,RAX,RSP,i*size);
-        if mask {
-            x64_shift_imm(a,size == 8,5,RAX,(8*size-1) as u8);
-            x64_shift_imm(a,false,4,RAX,i as u8);
-            x64_or_rr(a,false,RDX,RAX);
+    if mask {
+        x64_vec_stack(a, false, 0, 0);
+        x64_add_ri(a, true, RSP, 16);
+        if size == 1 {
+            x64_pmovmskb(a, RAX, 0);
+        } else if size == 2 {
+            x64_sse_op(a, 0x66, 0x63, 0, 0); // packsswb xmm0, xmm0
+            x64_pmovmskb(a, RAX, 0);
+            x64_alu_ri(a, false, 4, RAX, 0xFF);
+        } else if size == 4 {
+            x64_movmskps(a, RAX, 0);
         } else {
-            x64_test_rr(a,size == 8,RAX,RAX);
-            x64_setcc(a,CC_NE,RAX);
-            x64_and_rr(a,false,RDX,RAX);
+            x64_movmskpd(a, RAX, 0);
         }
+        x64_push(a, RAX);
+        return;
     }
-    x64_add_ri(a,true,RSP,16);
-    x64_push(a,RDX);
+    if size <= 4 {
+        x64_vec_stack(a, false, 0, 0);
+        x64_add_ri(a, true, RSP, 16);
+        x64_sse_op(a, 0x66, 0xEF, 1, 1); // pxor xmm1, xmm1
+        let cmp_op: u8 = if size == 1 { 0x74 } else if size == 2 { 0x75 } else { 0x76 };
+        x64_sse_op(a, 0x66, cmp_op, 0, 1);
+        x64_pmovmskb(a, RAX, 0);
+        x64_test_rr(a, false, RAX, RAX);
+        x64_setcc(a, CC_E, RAX);
+        x64_movzx_r8(a, RAX, RAX);
+        x64_push(a, RAX);
+        return;
+    }
+    // i64x2.all_true: both 64-bit lanes nonzero
+    x64_mov_rm(a, true, RAX, RSP, 0);
+    x64_test_rr(a, true, RAX, RAX);
+    x64_setcc(a, CC_NE, RAX);
+    x64_mov_rm(a, true, RDX, RSP, 8);
+    x64_test_rr(a, true, RDX, RDX);
+    x64_setcc(a, CC_NE, RDX);
+    x64_and_rr(a, false, RAX, RDX);
+    x64_movzx_r8(a, RAX, RAX);
+    x64_add_ri(a, true, RSP, 16);
+    x64_push(a, RAX);
 }
 
 // x86 masks the count at 32 or 64 bits. Narrow shifts must first
@@ -378,6 +403,19 @@ fn vec_shift(a: X64Asm&, size: i32, kind: u16) {
 // Read low lanes in reverse order and high lanes in forward order.
 // The widened destination then overlaps only lanes already consumed.
 fn vec_widen(a: X64Asm&, size: i32, high: bool, signed: bool, pair: bool) {
+    if pair {
+        x64_vec_stack(a, false, 0, 0);
+        x64_sse_op(a, 0x66, 0x6F, 1, 0); // movdqa xmm1, xmm0
+        let sh_op: u8 = if size == 1 { 0x71 } else { 0x72 };
+        let sh_amt: u8 = if size == 1 { 8 } else { 16 };
+        let r_ext: u8 = if signed { 4 } else { 2 }; // psra vs psrl
+        x64_sse_shift_imm(a, sh_op, r_ext, 1, sh_amt);
+        x64_sse_shift_imm(a, sh_op, 6, 0, sh_amt); // psll
+        x64_sse_shift_imm(a, sh_op, r_ext, 0, sh_amt);
+        x64_sse_op(a, 0x66, if size == 1 { 0xFD } else { 0xFE }, 0, 1); // paddw / paddd
+        x64_vec_stack(a, true, 0, 0);
+        return;
+    }
     let count = 8/size;
     for j in count {
         let i = if high || pair { j as i32 } else { count-1-(j as i32) };

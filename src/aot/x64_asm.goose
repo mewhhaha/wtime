@@ -790,6 +790,85 @@ fn x64_movq_gpr_xmm(a: X64Asm&, gpr: u8, xmm: u8) {
     x64_modrm_reg(a, xmm, gpr);
 }
 
+fn x64_movd_gpr_xmm(a: X64Asm&, gpr: u8, xmm: u8) {
+    a.code.push(0x66);
+    x64_rex(a, false, xmm, 0, gpr);
+    a.code.push(0x0F); a.code.push(0x7E);
+    x64_modrm_reg(a, xmm, gpr);
+}
+
+fn x64_pmovmskb(a: X64Asm&, gpr: u8, xmm: u8) {
+    a.code.push(0x66);
+    x64_rex(a, false, gpr, 0, xmm);
+    a.code.push(0x0F); a.code.push(0xD7);
+    x64_modrm_reg(a, gpr, xmm);
+}
+
+fn x64_movmskps(a: X64Asm&, gpr: u8, xmm: u8) {
+    x64_rex(a, false, gpr, 0, xmm);
+    a.code.push(0x0F); a.code.push(0x50);
+    x64_modrm_reg(a, gpr, xmm);
+}
+
+fn x64_movmskpd(a: X64Asm&, gpr: u8, xmm: u8) {
+    a.code.push(0x66);
+    x64_rex(a, false, gpr, 0, xmm);
+    a.code.push(0x0F); a.code.push(0x50);
+    x64_modrm_reg(a, gpr, xmm);
+}
+
+fn x64_sse_shift_imm(a: X64Asm&, op: u8, ext: u8, xmm: u8, imm: u8) {
+    a.code.push(0x66);
+    x64_rex(a, false, 0, 0, xmm);
+    a.code.push(0x0F); a.code.push(op);
+    x64_modrm_reg(a, ext, xmm);
+    a.code.push(imm);
+}
+
+fn x64_movdqu_rm(a: X64Asm&, xmm: u8, base: u8, disp: i32) {
+    a.code.push(0xF3);
+    x64_rex(a, false, xmm, 0, base);
+    a.code.push(0x0F); a.code.push(0x6F);
+    x64_modrm_disp(a, xmm, base, disp);
+}
+
+fn x64_movdqu_mr(a: X64Asm&, base: u8, disp: i32, xmm: u8) {
+    a.code.push(0xF3);
+    x64_rex(a, false, xmm, 0, base);
+    a.code.push(0x0F); a.code.push(0x7F);
+    x64_modrm_disp(a, xmm, base, disp);
+}
+
+fn x64_movdqu_idx_d(a: X64Asm&, xmm: u8, base: u8, idx: u8, disp: i32) {
+    a.code.push(0xF3);
+    x64_rex(a, false, xmm, idx, base);
+    a.code.push(0x0F); a.code.push(0x6F);
+    x64_modrm_sib_disp(a, xmm, base, idx, disp);
+}
+
+fn x64_movdqu_store_idx_d(a: X64Asm&, base: u8, idx: u8, xmm: u8, disp: i32) {
+    a.code.push(0xF3);
+    x64_rex(a, false, xmm, idx, base);
+    a.code.push(0x0F); a.code.push(0x7F);
+    x64_modrm_sib_disp(a, xmm, base, idx, disp);
+}
+
+fn x64_movdqu_rip(a: X64Asm&, xmm: u8, ro_off: i64) {
+    a.code.push(0xF3);
+    x64_rex(a, false, xmm, 0, 0);
+    a.code.push(0x0F); a.code.push(0x6F);
+    a.code.push(((xmm & 7) << 3) | 5);
+    a.fixups.push(X64Fixup { pos: a.code.len, label: ro_off, kind: 2 });
+    binary::write_i32le(a.code, 0);
+}
+
+fn x64_sse_op_rm(a: X64Asm&, prefix: u8, op: u8, dst: u8, base: u8, disp: i32) {
+    if prefix != 0 { a.code.push(prefix); }
+    x64_rex(a, false, dst, 0, base);
+    a.code.push(0x0F); a.code.push(op);
+    x64_modrm_disp(a, dst, base, disp);
+}
+
 fn x64_sse_op(a: X64Asm&, prefix: u8, op: u8, dst: u8, src: u8) {
     if prefix != 0 { a.code.push(prefix); }
     x64_rex(a, false, dst, 0, src);

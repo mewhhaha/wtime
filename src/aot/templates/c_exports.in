@@ -19,20 +19,33 @@ static int matches(Name n, const char *p, size_t len) {
     return n.len == len && (!len || (p && !memcmp(n.text,p,len)));
 }
 
-// A handle can move between pthreads. Compute the floor on each new
-// entry, before running any guest code on the calling thread.
+// A handle can move between pthreads. Cache the calling thread's stack
+// bounds in TLS so repeated entries avoid parsing /proc/self/maps while
+// still tracking thread moves and alternate stacks safely.
+static __thread uintptr_t tls_stack_low = 0, tls_stack_high = 0, tls_stack_floor = 0;
 static NOINLINE uintptr_t stack_floor(void) {
+    volatile uint8_t probe = 0;
+    uintptr_t sp = (uintptr_t)&probe;
+    uintptr_t budget = sp > 8388608 ? sp - 8388608 : 0;
+    if (sp >= tls_stack_low && sp < tls_stack_high) {
+        return tls_stack_floor > budget ? tls_stack_floor : budget;
+    }
     pthread_attr_t attr;
     void *addr;
     size_t size;
     if (pthread_getattr_np(pthread_self(),&attr)) return UINTPTR_MAX;
     int err = pthread_attr_getstack(&attr,&addr,&size);
     pthread_attr_destroy(&attr);
-    if (err) return UINTPTR_MAX;
-    uintptr_t floor = (uintptr_t)addr + (size < 262144 ? size/2 : 131072);
-    uintptr_t sp = (uintptr_t)&attr;
-    if (sp > 8388608 && sp-8388608 > floor) floor = sp-8388608;
-    return floor;
+    if (err || !addr || !size) return UINTPTR_MAX;
+    uintptr_t low = (uintptr_t)addr;
+    uintptr_t high = low + (uintptr_t)size;
+    uintptr_t floor = low + (size < 262144 ? size/2 : 131072);
+    if (high > low && sp >= low && sp < high) {
+        tls_stack_low = low;
+        tls_stack_high = high;
+        tls_stack_floor = floor;
+    }
+    return floor > budget ? floor : budget;
 }
 static int status(uint8_t code, uint8_t *trap) {
     if (!code) return 0;

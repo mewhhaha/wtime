@@ -56,7 +56,7 @@ fn c_numeric(out: u8[>..]&, op: u16) -> bool {
         let fops: const u8[:][6] = ["==","!=","<",">","<=",">="];
         let float = op >= 0x5b;
         let index = if op >= 0x61 { op-0x61 } else if float { op-0x5b } else if op>=0x51 { op-0x51 } else { op-0x46 };
-        let cast = if op >= 0x61 { "f64" } else if float { "f32" } else if (index&1)==1 || index<2 { "" }
+        let cast = if op >= 0x61 { "wt_f64_bits" } else if float { "wt_f32_bits" } else if (index&1)==1 || index<2 { "" }
             else if op>=0x51 { "(int64_t)" } else { "(int32_t)" };
         let compare = if float { fops[index] } else { ops[index] };
         format(out,"    b=s[--sp].u; a=s[sp-1].u; s[sp-1].u=",cast,"(a)",compare,cast,"(b);\n");
@@ -96,12 +96,12 @@ fn c_numeric(out: u8[>..]&, op: u16) -> bool {
         let ops: const u8[:][4] = ["+","-","*","/"];
         let w = if op>=0xa0 { "64" } else { "32" };
         let j = if op>=0xa0 { op-0xa0 } else { op-0x92 };
-        format(out,"    b=s[--sp].u; a=s[sp-1].u; s[sp-1].u=bits",w,"(f",w,"(a)",ops[j],"f",w,"(b));\n");
+        format(out,"    b=s[--sp].u; a=s[sp-1].u; s[sp-1].u=bits",w,"(wt_f",w,"_bits(a)",ops[j],"wt_f",w,"_bits(b));\n");
         return true;
     }
     if op>=0xb2 && op<=0xbb {
-        let casts: const u8[:][5]=["(int32_t)","(uint32_t)","(int64_t)","(uint64_t)","f64"];
-        let cast = if op==0xbb { "f32" } else { casts[(op-0xb2)%5] };
+        let casts: const u8[:][5]=["(int32_t)","(uint32_t)","(int64_t)","(uint64_t)","wt_f64_bits"];
+        let cast = if op==0xbb { "wt_f32_bits" } else { casts[(op-0xb2)%5] };
         format(out,"    s[sp-1].u=bits",if op>=0xb7 { "64" } else { "32" },"(",cast,"(s[sp-1].u));\n");
         return true;
     }
@@ -113,6 +113,110 @@ fn c_numeric(out: u8[>..]&, op: u16) -> bool {
         return true;
     }
     return op==0xad || (op>=0xbc && op<=0xbf);
+}
+
+fn c_simd_binary(sub: u16) -> bool {
+    return sub == 0x0e || (sub >= 0x23 && sub <= 0x4c) || (sub >= 0x4e && sub <= 0x51)
+        || (sub >= 0x65 && sub <= 0x66) || (sub >= 0x6e && sub <= 0x73)
+        || (sub >= 0x76 && sub <= 0x79) || sub == 0x7b || sub == 0x82
+        || (sub >= 0x85 && sub <= 0x86) || (sub >= 0x8e && sub <= 0x93)
+        || (sub >= 0x95 && sub <= 0x99) || (sub >= 0x9b && sub <= 0x9f)
+        || sub == 0xae || sub == 0xb1 || (sub >= 0xb5 && sub <= 0xba)
+        || (sub >= 0xbc && sub <= 0xbf) || sub == 0xce || sub == 0xd1
+        || (sub >= 0xd5 && sub <= 0xdf) || (sub >= 0xe4 && sub <= 0xeb)
+        || (sub >= 0xf0 && sub <= 0xf7);
+}
+
+fn c_simd_op(out: u8[>..]&, ins: wdec::Instruction) -> bool {
+    let op = ins.opcode;
+    if op >= 0xfa00 && op <= 0xfa13 {
+        let sub = op - 0xfa00;
+        if sub == 0 {
+            out.append("    v=s[--sp]; s[sp-1].v=wt_simd_0e(s[sp-1].v,v.v);\n");
+        } else if sub <= 4 {
+            let names: const u8[:][4] = ["f8","f9","fc","fd"];
+            format(out,"    s[sp-1].v=wt_simd_",names[sub-1],"(s[sp-1].v);\n");
+        } else if sub <= 8 {
+            let names: const u8[:][4] = ["r05","r06","r07","r08"];
+            format(out,"    sp-=2; s[sp-1].v=wt_simd_",names[sub-5],"(s[sp-1].v,s[sp].v,s[sp+1].v);\n");
+        } else if sub <= 12 {
+            out.append("    sp-=2; s[sp-1].v=wt_simd_52(s[sp-1].v,s[sp].v,s[sp+1].v);\n");
+        } else if sub <= 16 {
+            let names: const u8[:][4] = ["e8","e9","f4","f5"];
+            format(out,"    v=s[--sp]; s[sp-1].v=wt_simd_",names[sub-13],"(s[sp-1].v,v.v);\n");
+        } else if sub == 17 {
+            out.append("    v=s[--sp]; s[sp-1].v=wt_simd_82(s[sp-1].v,v.v);\n");
+        } else if sub == 18 {
+            out.append("    v=s[--sp]; s[sp-1].v=wt_simd_r12(s[sp-1].v,v.v);\n");
+        } else {
+            out.append("    sp-=2; s[sp-1].v=wt_simd_r13(s[sp-1].v,s[sp].v,s[sp+1].v);\n");
+        }
+        return true;
+    }
+    if op < 0xfd00 || op > 0xfdff { return false; }
+    let sub = op & 0xff;
+    if sub == 0x0c {
+        format(out,"    s[sp++].v=(((wt_v128)",ins.u64_val2,"ULL<<64)|",ins.u64_val,"ULL);\n");
+        return true;
+    }
+    if sub == 0x0d {
+        out.append("    v=s[--sp]; s[sp-1].v=wt_from_u8(__builtin_shufflevector(wt_as_u8(s[sp-1].v),wt_as_u8(v.v)");
+        for j in 16 {
+            let word = if j < 8 { ins.u64_val } else { ins.u64_val2 };
+            let lane = (word >> (8 * (j % 8))) & 31;
+            format(out,",",lane);
+        }
+        out.append("));\n");
+        return true;
+    }
+    if sub >= 0x0f && sub <= 0x14 {
+        let bits: u8[6] = [8,16,32,64,32,64];
+        format(out,"    s[sp-1].v=wt_simd_splat(",bits[sub-0x0f],",s[sp-1].u);\n");
+        return true;
+    }
+    if sub >= 0x15 && sub <= 0x22 {
+        let bits: u8[14] = [8,8,8,16,16,16,32,32,64,64,32,32,64,64];
+        let b = bits[sub-0x15];
+        if sub == 0x17 || sub == 0x1a || sub == 0x1c || sub == 0x1e || sub == 0x20 || sub == 0x22 {
+            format(out,"    a=s[--sp].u; s[sp-1].v=wt_simd_replace(s[sp-1].v,",b,",",ins.a,",a);\n");
+        } else {
+            let width: u32 = (b as u32) / 8;
+            format(out,"    a=0; memcpy(&a,s[sp-1].bytes+",ins.a*width,",",width,"); s[sp-1].u=",
+                if sub==0x15 { "(uint32_t)(int8_t)" } else if sub==0x18 { "(uint32_t)(int16_t)" } else { "" },"a;\n");
+        }
+        return true;
+    }
+    if sub == 0x52 {
+        out.append("    sp-=2; s[sp-1].v=wt_simd_52(s[sp-1].v,s[sp].v,s[sp+1].v);\n");
+        return true;
+    }
+    if sub == 0x53 || sub == 0x63 || sub == 0x64 || sub == 0x83 || sub == 0x84
+        || sub == 0xa3 || sub == 0xa4 || sub == 0xc3 || sub == 0xc4 {
+        out.append("    s[sp-1].u=wt_simd_");
+        wtype::append_hex_padded(out, sub as u64, 2);
+        out.append("(s[sp-1].v);\n");
+        return true;
+    }
+    if (sub >= 0x6b && sub <= 0x6d) || (sub >= 0x8b && sub <= 0x8d)
+        || (sub >= 0xab && sub <= 0xad) || (sub >= 0xcb && sub <= 0xcd) {
+        out.append("    a=s[--sp].u; s[sp-1].v=wt_simd_");
+        wtype::append_hex_padded(out, sub as u64, 2);
+        out.append("(s[sp-1].v,(uint32_t)a);\n");
+        return true;
+    }
+    if wdec::simd_unary(op) {
+        out.append("    s[sp-1].v=wt_simd_");
+        wtype::append_hex_padded(out, sub as u64, 2);
+        out.append("(s[sp-1].v);\n");
+        return true;
+    }
+    if c_simd_binary(sub) {
+        out.append("    v=s[--sp]; s[sp-1].v=wt_simd_");
+        wtype::append_hex_padded(out, sub as u64, 2);
+        out.append("(s[sp-1].v,v.v);\n");
+        return true;
+    }
+    return false;
 }
 
 fn c_basic(out: u8[>..]&, ins: wdec::Instruction, wide: bool) -> bool {
@@ -147,14 +251,8 @@ fn c_basic(out: u8[>..]&, ins: wdec::Instruction, wide: bool) -> bool {
         } else { out.append("    memset(p,b,n);\n"); }
     } else if (op>=0xfd01 && op<=0xfd0a) || op==0xfd5c || op==0xfd5d {
         c_extended_load(out,ins);
-    } else if op==0xfd0c {
-        format(out,"    s[sp++]=(V){.words={",ins.u64_val,"ULL,",ins.u64_val2,"ULL}};\n");
-    } else if op==0xfd64 {
-        out.append("    a=0; for (unsigned j=0;j<16;j++) a|=(s[sp-1].bytes[j]>>7)<<j; s[sp-1].u=a;\n");
-    } else if op==0xfd15 || op==0xfd16 || op==0xfd18 || op==0xfd19 || op==0xfd1b || op==0xfd1d {
-        let width: u32 = if op<=0xfd16 { 1 } else if op<=0xfd19 { 2 } else if op==0xfd1b { 4 } else { 8 };
-        format(out,"    a=0; memcpy(&a,s[sp-1].bytes+",ins.a*width,",",width,"); s[sp-1].u=",
-            if op==0xfd15 { "(uint32_t)(int8_t)" } else if op==0xfd18 { "(uint32_t)(int16_t)" } else { "" },"a;\n");
+    } else if (op>=0xfd00 && op<=0xfdff) || (op>=0xfa00 && op<=0xfa13) {
+        return c_simd_op(out,ins);
     } else { return c_numeric(out,op); }
     return true;
 }
