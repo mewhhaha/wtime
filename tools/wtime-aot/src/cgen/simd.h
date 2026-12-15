@@ -1,5 +1,7 @@
 // Fixed-width Wasm SIMD on the C backend's little-endian targets.
-#if defined(__SSSE3__)
+#if defined(__SSE4_1__)
+#include <smmintrin.h>
+#elif defined(__SSSE3__)
 #include <tmmintrin.h>
 #elif defined(__SSE2__)
 #include <emmintrin.h>
@@ -31,17 +33,20 @@ WT_SIMD_TYPE(f64, double)
 
 static inline wt_v128 wt_simd_splat(unsigned bits, uint64_t x) {
     switch (bits) {
-    case 8: return (wt_v128)(uint8_t)x * (((wt_v128)0x0101010101010101ULL << 64) | 0x0101010101010101ULL);
-    case 16: return (wt_v128)(uint16_t)x * (((wt_v128)0x0001000100010001ULL << 64) | 0x0001000100010001ULL);
-    case 32: return (wt_v128)(uint32_t)x * (((wt_v128)0x0000000100000001ULL << 64) | 0x0000000100000001ULL);
-    default: return ((wt_v128)x << 64) | x;
+    case 8: { uint8_t b = (uint8_t)x; return wt_from_u8((wt_u8){b,b,b,b,b,b,b,b,b,b,b,b,b,b,b,b}); }
+    case 16: { uint16_t h = (uint16_t)x; return wt_from_u16((wt_u16){h,h,h,h,h,h,h,h}); }
+    case 32: { uint32_t w = (uint32_t)x; return wt_from_u32((wt_u32){w,w,w,w}); }
+    default: return wt_from_u64((wt_u64){x, x});
     }
 }
 
 static inline wt_v128 wt_simd_replace(wt_v128 v, unsigned bits, unsigned lane, uint64_t x) {
-    wt_v128 mask = UINT64_MAX >> (64 - bits);
-    unsigned shift = bits * lane;
-    return (v & ~(mask << shift)) | (((wt_v128)x & mask) << shift);
+    switch (bits) {
+    case 8: { wt_u8 r = wt_as_u8(v); r[lane] = (uint8_t)x; return wt_from_u8(r); }
+    case 16: { wt_u16 r = wt_as_u16(v); r[lane] = (uint16_t)x; return wt_from_u16(r); }
+    case 32: { wt_u32 r = wt_as_u32(v); r[lane] = (uint32_t)x; return wt_from_u32(r); }
+    default: { wt_u64 r = wt_as_u64(v); r[lane] = x; return wt_from_u64(r); }
+    }
 }
 
 // Opcode suffixes match the decoded 0xfd-prefixed instruction. The emitter
@@ -91,15 +96,24 @@ WT_SIGNED_CMP(d6, d7, d8, d9, da, db, i64, u64)
 #undef WT_INT_CMP
 #undef WT_CMP
 
-WT_UNARY(4d) { return ~a; }
-WT_BINARY(4e) { return a & b; }
-WT_BINARY(4f) { return a & ~b; }
-WT_BINARY(50) { return a | b; }
-WT_BINARY(51) { return a ^ b; }
+WT_UNARY(4d) { return wt_from_u64(~wt_as_u64(a)); }
+WT_BINARY(4e) { return wt_from_u64(wt_as_u64(a) & wt_as_u64(b)); }
+WT_BINARY(4f) { return wt_from_u64(wt_as_u64(a) & ~wt_as_u64(b)); }
+WT_BINARY(50) { return wt_from_u64(wt_as_u64(a) | wt_as_u64(b)); }
+WT_BINARY(51) { return wt_from_u64(wt_as_u64(a) ^ wt_as_u64(b)); }
 static inline wt_v128 wt_simd_52(wt_v128 a, wt_v128 b, wt_v128 mask) {
-    return (a & mask) | (b & ~mask);
+    wt_u64 m = wt_as_u64(mask);
+    return wt_from_u64((wt_as_u64(a) & m) | (wt_as_u64(b) & ~m));
 }
+#if defined(__SSE4_1__)
+static inline int32_t wt_simd_53(wt_v128 a) {
+    __m128i x;
+    memcpy(&x, &a, 16);
+    return !_mm_testz_si128(x, x);
+}
+#else
 static inline int32_t wt_simd_53(wt_v128 a) { return a != 0; }
+#endif
 
 #define WT_INT_UNARY(abs_op, neg, all, bits) \
     WT_UNARY(abs_op) { \
@@ -261,8 +275,20 @@ WT_MAP(7d, u8, u16, 8, x[2 * i] + x[2 * i + 1])
 WT_MAP(7e, i16, i32, 4, x[2 * i] + x[2 * i + 1])
 WT_MAP(7f, u16, u32, 4, x[2 * i] + x[2 * i + 1])
 // Both products fit i32. Their sum wraps in u32.
+#if defined(__SSE2__)
+WT_BINARY(ba) {
+    __m128i x, y;
+    memcpy(&x, &a, 16);
+    memcpy(&y, &b, 16);
+    __m128i r = _mm_madd_epi16(x, y);
+    wt_v128 out;
+    memcpy(&out, &r, 16);
+    return out;
+}
+#else
 WT_ZIP(ba, i16, u32, 4, (uint32_t)((int32_t)x[2 * i] * y[2 * i])
                         + (uint32_t)((int32_t)x[2 * i + 1] * y[2 * i + 1]))
+#endif
 
 #define WT_EXTEND(low, high, src, dst, lanes) \
     WT_MAP(low, src, dst, lanes, x[i]) \
