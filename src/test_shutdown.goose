@@ -10,7 +10,12 @@ import wasi.shutdown;
 fn notify(hub: wwasi::ShutdownHub, token: u64) -> i64 {
     let p = (token & ~7) as i64;
     let action = token & 7;
+    if action == 3 {
+        let _ = wrt::view_atomic(p,24,8,2,1,0);
+        assert(false);
+    }
     if action == 1 {
+        assert(wwasi::shutdown_callback_error(hub) == -1);
         let _ = wrt::view_atomic(p,8,8,2,1,0);
         return -5;
     }
@@ -33,7 +38,7 @@ fn checkpoint(label: const u8[:]) {
 
 fn main() {
     if wwasi::dispatch_shutdown_worker(notify) { return; }
-    let p = wwasi::native_store_heap(24);
+    let p = wwasi::native_store_heap(32);
     assert(p > 0);
     let token = p as u64;
     checkpoint("initial");
@@ -42,8 +47,8 @@ fn main() {
     var first,err = wwasi::shutdown_install(hub,token);
     assert(err == 0 && !wwasi::shutdown_triggered(first));
     var flag = wwasi::shutdown_flag(first);
-    wwasi::shutdown_trigger(first,notify);
-    wwasi::shutdown_trigger(first,notify);
+    wwasi::shutdown_trigger(first);
+    wwasi::shutdown_trigger(first);
     assert(wwasi::shutdown_triggered(first) && wwasi::shutdown_flag_set(flag));
     assert(wwasi::reactor_load(p,0) == 1);
     wwasi::shutdown_drop(first);
@@ -51,15 +56,17 @@ fn main() {
     wwasi::shutdown_drop_flag(flag);
 
     var shared = wwasi::shutdown_new_flag();
+    var panicking,e1 = wwasi::shutdown_install(hub,token+3);
     var failed,e3 = wwasi::shutdown_install(hub,token+1);
     var second,e2 = wwasi::shutdown_install(hub,token+2,shared);
-    assert(e2 == 0 && e3 == 0 && !wwasi::shutdown_flag_set(shared));
+    assert(e1 == 0 && e2 == 0 && e3 == 0 && !wwasi::shutdown_flag_set(shared));
     assert(wwasi::shutdown_close(hub) == -16);
     checkpoint("listeners");
     let deadline = clock_ns()+2000000000;
     while wwasi::reactor_load(p,0) < 2 && clock_ns() < deadline { sleep_ms(1); }
     assert(wwasi::shutdown_flag_set(shared) && wwasi::shutdown_triggered(second));
     assert(wwasi::shutdown_triggered(failed));
+    assert(wwasi::shutdown_triggered(panicking));
     assert(wwasi::shutdown_callback_error(hub) == -5);
     assert(wwasi::reactor_load(p,8) == 1 && wwasi::reactor_load(p,16) == 1);
 
@@ -70,7 +77,9 @@ fn main() {
     while wwasi::reactor_load(p,0) < 3 && clock_ns() < later { sleep_ms(1); }
     assert(wwasi::shutdown_triggered(third));
     assert(wwasi::reactor_load(p,0) == 3 && wwasi::reactor_load(p,8) == 1 && wwasi::reactor_load(p,16) == 1);
+    assert(wwasi::reactor_load(p,24) == 1);
     wwasi::shutdown_drop(third);
+    wwasi::shutdown_drop(panicking);
     wwasi::shutdown_drop(failed);
     wwasi::shutdown_drop(second);
     wwasi::shutdown_drop_flag(shared);
@@ -86,6 +95,6 @@ fn main() {
     assert(wwasi::shutdown_triggered(last));
     wwasi::shutdown_drop(last);
     assert(wwasi::shutdown_close(again) == 0);
-    assert(wwasi::native_store_release(p,24) == 0);
+    assert(wwasi::native_store_release(p,32) == 0);
     checkpoint("done");
 }

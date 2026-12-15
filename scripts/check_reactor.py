@@ -9,6 +9,18 @@ import tempfile
 import build
 from test import build_linux_test
 
+LINUX_CASES = {
+    "duration_to_poll_ms_rounds_up_submillisecond",
+    "interest_bitmask_operations",
+    "registration_table_handles_unique_and_shared_tokens",
+    "reserved_waker_token_rejected",
+}
+OTHER_PLATFORMS = {
+    "kqueue_receipt_classifier_rolls_back_all_successful_changes_even_after_first_error",
+    "windows_wake_flags_never_sets_signaled_on_would_block_and_retries_cleanly",
+    "wsa_poll_fd_layout_matches_platform_abi",
+}
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -25,6 +37,13 @@ def main():
         expected = sorted(re.findall(r"^test (\w+) \.\.\. ok$", rust, re.MULTILINE))
         if "14 passed; 0 failed; 0 ignored;" not in rust or len(expected) != 14:
             raise AssertionError(rust)
+        units = subprocess.check_output(
+            ["cargo", "test", "--locked", "--lib", "os_reactor::tests::"],
+            cwd=args.reference / "tools/wtime-wasi-host", text=True,
+        )
+        names = set(re.findall(r"^test os_reactor::tests::(\w+) \.\.\. ok$", units, re.MULTILINE))
+        if names != LINUX_CASES | OTHER_PLATFORMS or "7 passed; 0 failed; 0 ignored;" not in units:
+            raise AssertionError(units)
     with tempfile.TemporaryDirectory() as directory:
         tmp = Path(directory)
         exe = build_linux_test(tmp, "reactor", build.find_goosew(args.goosew),
@@ -35,8 +54,11 @@ def main():
             raise AssertionError(f"Goose reactor exited with {result.returncode}\n{result.stdout}")
         if expected is not None and actual != expected:
             raise AssertionError(f"Rust {expected}\nGoose {actual}")
-        print("Linux reactor passed 14 cases and the 513-entry poll check" +
-              (" alongside all 14 original Rust tests" if expected else ""))
+        matched = sorted(re.findall(r"^unit (\w+)$", result.stdout, re.MULTILINE))
+        if matched != sorted(LINUX_CASES):
+            raise AssertionError(f"Goose reactor library cases {matched}")
+        print("Linux reactor passed 14 integration cases, four library cases and the 513-entry poll check" +
+              (" alongside 21 Rust tests (three platform helpers remain Rust-only)" if expected else ""))
 
 
 if __name__ == "__main__":

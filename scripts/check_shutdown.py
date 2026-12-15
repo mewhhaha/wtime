@@ -2,6 +2,7 @@
 """Exercise the Linux x64 shutdown listener with real process signals."""
 import argparse
 from pathlib import Path
+import re
 import select
 import signal
 import subprocess
@@ -19,7 +20,8 @@ def mask(pid):
 def check_shutdown(exe, inherited):
     original = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT} if inherited else set())
     try:
-        proc = subprocess.Popen([exe, "--"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        proc = subprocess.Popen([exe, "--"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE)
     finally:
         signal.pthread_sigmask(signal.SIG_SETMASK, original)
     with proc as p:
@@ -32,7 +34,7 @@ def check_shutdown(exe, inherited):
                     raise AssertionError(f"shutdown test stuck at {stage}")
                 actual = p.stdout.readline()
                 if actual != (stage + "\n").encode():
-                    raise AssertionError((stage, actual, p.poll()))
+                    raise AssertionError((stage, actual, p.poll(), p.stderr.read() if p.poll() is not None else b""))
                 current = mask(p.pid)
                 if stage == "initial":
                     before = current
@@ -48,7 +50,10 @@ def check_shutdown(exe, inherited):
                 p.stdin.write(b"!")
                 p.stdin.flush()
             if p.wait(timeout=5) != 0:
-                raise AssertionError(f"shutdown test exited with {p.returncode}")
+                raise AssertionError((p.returncode, p.stderr.read()))
+            diagnostic = p.stderr.read()
+            if not re.fullmatch(rb"goose runtime error: assertion failed \(line [0-9]+\)\n", diagnostic):
+                raise AssertionError(f"expected only the first callback to fail, got {diagnostic!r}")
         finally:
             if p.poll() is None:
                 p.kill()
@@ -73,7 +78,7 @@ def main():
                                build.find_prev_wtime_aot(args.wtime_aot), memory_views=True)
         for inherited in (False, True):
             check_shutdown(exe, inherited)
-    print("Goose shutdown flags, ordered reentrant callbacks, SIGTERM, SIGINT, reinstall, "
+    print("Goose shutdown flags, callback assertion recovery, reentrancy, SIGTERM, SIGINT, reinstall, "
           "descriptor cleanup and mask restoration passed")
 
 

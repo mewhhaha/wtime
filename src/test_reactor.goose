@@ -452,9 +452,64 @@ fn run_case<Run>(name: const u8[:]) {
     print("ok ",name);
 }
 
+// Linux-applicable cases from os_reactor.rs. Use real descriptors so
+// token reassignment also verifies the kernel watch and event routing.
+fn library_cases() {
+    let empty = wwasi::REACTOR_EMPTY;
+    let read = wwasi::REACTOR_READABLE;
+    let write = wwasi::REACTOR_WRITABLE;
+    let both = wwasi::REACTOR_BOTH;
+    assert(!wwasi::interest_readable(empty) && !wwasi::interest_writable(empty));
+    assert(wwasi::interest_readable(read) && !wwasi::interest_writable(read));
+    assert(!wwasi::interest_readable(write) && wwasi::interest_writable(write));
+    var all = empty;
+    all |= read;
+    assert(all == read);
+    all |= write;
+    assert(all == both && (read|write) == both);
+    print("unit interest_bitmask_operations");
+
+    assert(wwasi::duration_to_poll_ms(0) == 0);
+    assert(wwasi::duration_to_poll_ms(1) == 1);
+    assert(wwasi::duration_to_poll_ms(500000) == 1);
+    assert(wwasi::duration_to_poll_ms(1000000) == 1);
+    assert(wwasi::duration_to_poll_ms(1000001) == 2);
+    assert(wwasi::duration_to_poll_ms(10000000000) == 10000);
+    assert(wwasi::duration_to_poll_ms(0xffffffffffffffff) == 2147483647);
+    print("unit duration_to_poll_ms_rounds_up_submillisecond");
+
+    var r,rc = wwasi::reactor_new();
+    assert(rc == 0);
+    let a,b = pair();
+    let c,d = pair();
+    assert(wwasi::reactor_register(r,a,wwasi::WAKE_ID,read) == -22);
+    assert(wwasi::reactor_register(r,a,wwasi::REACTOR_MAX_USER,empty) == 0);
+    assert(wwasi::reactor_reregister(r,a,42,write) == 0);
+    assert(one(r,42).writable);
+    assert(wwasi::reactor_deregister(r,a) == 0);
+    print("unit reserved_waker_token_rejected");
+
+    assert(wwasi::reactor_register(r,a,1,read) == 0);
+    assert(wwasi::reactor_register(r,b,1,write) == 0);
+    assert(wwasi::reactor_register(r,c,2,both) == 0);
+    assert(wwasi::reactor_reregister(r,b,3,both) == 0);
+    assert(wwasi::reactor_deregister_token(r,1) == 0);
+    assert(wwasi::reactor_reregister(r,a,1,both) == -2);
+    assert(wwasi::reactor_deregister(r,c) == 0);
+    assert(wwasi::reactor_deregister_token(r,2) == 0);
+    assert(one(r,3).writable);
+    assert(wwasi::reactor_deregister_token(r,3) == 0);
+    assert(wwasi::reactor_reregister(r,b,1,read) == -2);
+    quiet(r);
+    wwasi::reactor_close(r);
+    for fd in [a,b,c,d] { close_fd(fd); }
+    print("unit registration_table_handles_unique_and_shared_tokens");
+}
+
 fn main() {
     if wrt::dispatch_memory_worker(worker) { return; }
     batch();
+    library_cases();
     run_case("waker_before_poll_does_not_miss_wakeup",waker_before_poll_does_not_miss_wakeup);
     run_case("waker_interrupts_blocked_poll_across_threads",waker_interrupts_blocked_poll_across_threads);
     run_case("waker_after_reactor_drop_is_safe",waker_after_reactor_drop_is_safe);

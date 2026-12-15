@@ -24,6 +24,22 @@ const REACTOR_BOTH: u32 = 3;
 const REACTOR_MAX_USER: u64 = 0xfffffffffffffffe;
 const WAKE_ID: u64 = 0xffffffffffffffff;
 
+fn interest_readable(interest: u32) -> bool {
+    return (interest & REACTOR_READABLE) != 0;
+}
+
+fn interest_writable(interest: u32) -> bool {
+    return (interest & REACTOR_WRITABLE) != 0;
+}
+
+// epoll_wait takes a signed millisecond timeout. Round up without
+// overflowing the nanosecond value and recheck long deadlines on wake.
+fn duration_to_poll_ms(ns: u64) -> i64 {
+    if ns == 0 { return 0; }
+    let ms = 1+(ns-1)/1000000;
+    return if ms > 2147483647 { 2147483647 } else { ms as i64 };
+}
+
 // Registry lock, poll lock, owners, wakers, epoll fd, eventfd,
 // registration array, high water mark, capacity, generation, pending.
 const REACTOR_BYTES: i64 = 88;
@@ -49,8 +65,8 @@ fn reactor_call(op: i64, fd: i64 = 0) -> i64 {
 fn reactor_ctl(ep: i64, op: i64, fd: i64, interest: u32, id: u64) -> i64 {
     var event: u8[>..] = [];
     var mask: u32 = 0;
-    if (interest & REACTOR_READABLE) != 0 { mask |= 0x2001; } // EPOLLRDHUP | EPOLLIN
-    if (interest & REACTOR_WRITABLE) != 0 { mask |= 4; }
+    if interest_readable(interest) { mask |= 0x2001; } // EPOLLRDHUP | EPOLLIN
+    if interest_writable(interest) { mask |= 4; }
     binary::write_u32le(event,mask);
     binary::write_u64le(event,id);
     return native_reactor(4,ep,fd,op,event);
@@ -289,8 +305,7 @@ fn reactor_wait(p: i64, events: ReactorEvent[>..]&, timeout_ns: i64) -> i64 {
                 if !first { return 0; }
                 ms = 0;
             } else {
-                ms = 1+(timeout_ns-elapsed-1)/1000000;
-                if ms > 2147483647 { ms = 2147483647; }
+                ms = duration_to_poll_ms((timeout_ns-elapsed) as u64);
             }
         }
         first = false;

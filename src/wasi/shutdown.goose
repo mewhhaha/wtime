@@ -13,6 +13,7 @@ struct ShutdownSignal { hub: ShutdownHub, node: i64 = 0, }
 struct ShutdownFlag { address: i64 = 0, }
 
 const SHUTDOWN_JOB: i64 = 0x57415353;
+const SHUTDOWN_NOTIFY: i64 = 0x5741534e;
 const HUB_BYTES: i64 = 64;
 const LISTENER_BYTES: i64 = 32;
 const FLAG_BYTES: i64 = 16;
@@ -107,7 +108,7 @@ fn shutdown_drop(signal: ShutdownSignal&) {
 
 // Copy tokens while holding the lock, then let callbacks freely install
 // and remove listeners. An error in one callback must not skip the rest.
-fn shutdown_fire<Notify>(hub: ShutdownHub, only: i64) {
+fn shutdown_fire(hub: ShutdownHub, only: i64) {
     let p = hub.address;
     var tokens: u64[>..] = [];
     reactor_lock(p);
@@ -125,14 +126,17 @@ fn shutdown_fire<Notify>(hub: ShutdownHub, only: i64) {
     }
     reactor_store(p,0,0);
     // The intrusive list starts with the most recent registration.
+    // Join each callback before dispatching the next. A Goose assertion
+    // terminates its worker with status -1, leaving the dispatcher alive.
     for i in tokens.len {
-        let rc = Notify(hub,tokens[tokens.len-1-i]);
+        let worker = wrt::view_spawn(SHUTDOWN_NOTIFY,p,tokens[tokens.len-1-i] as! i64,0);
+        let rc = if worker > 0 { wrt::view_join(worker) } else { worker };
         if rc != 0 { reactor_store(p,56,rc as! u64); }
     }
 }
 
-fn shutdown_trigger<Notify>(signal: ShutdownSignal) {
-    if signal.node != 0 { shutdown_fire(signal.hub,signal.node,Notify); }
+fn shutdown_trigger(signal: ShutdownSignal) {
+    if signal.node != 0 { shutdown_fire(signal.hub,signal.node); }
 }
 
 fn shutdown_callback_error(hub: ShutdownHub) -> i64 {
@@ -140,9 +144,14 @@ fn shutdown_callback_error(hub: ShutdownHub) -> i64 {
 }
 
 fn dispatch_shutdown_worker<Notify>() -> bool {
-    if wrt::view_io(13,0,0,0) != 1 || wrt::view_io(13,0,1,0) != SHUTDOWN_JOB { return false; }
+    if wrt::view_io(13,0,0,0) != 1 { return false; }
+    let task = wrt::view_io(13,0,1,0);
+    if task != SHUTDOWN_JOB && task != SHUTDOWN_NOTIFY { return false; }
     fn run(job: i64, p: i64) -> i64 {
         let hub = ShutdownHub { p };
+        if job == SHUTDOWN_NOTIFY {
+            return Notify(hub,wrt::view_io(13,0,3,0) as! u64);
+        }
         let r = OsReactor { reactor_load(p,8) as i64 };
         var events: ReactorEvent[>..] = [];
         loop {
@@ -152,7 +161,7 @@ fn dispatch_shutdown_worker<Notify>() -> bool {
             if count != 0 {
                 let number = native_shutdown_control(1,reactor_load(p,16) as i64);
                 if number < 0 { return number; }
-                if number != 0 { shutdown_fire(hub,0,Notify); }
+                if number != 0 { shutdown_fire(hub,0); }
             }
         }
     }
