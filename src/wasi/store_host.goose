@@ -51,7 +51,12 @@ fn native_start(m: const wdec::Module&, meta: const waot::StoreMeta&, code: cons
             s.wasi_memory = indices[ex.index];
         }
     }
-    if interrupt != 0 { put64(frame,CTX+216,interrupt); }
+    if interrupt != 0 {
+        // A CLI epoch timer interrupts Wasm at a poll point. A parked
+        // wait still needs a notification, timeout or Store interrupt.
+        if limits.timeout_ns >= 0 { put64(frame,504,binary::u64le(frame,CTX+216)); }
+        put64(frame,CTX+216,interrupt);
+    }
     if limits.has_fuel {
         if limits.fuel == 0 { error.append("out of fuel"); return 1; }
         var fuel = limits.fuel;

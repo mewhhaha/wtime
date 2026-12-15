@@ -153,6 +153,17 @@ def check(runner, conf, tmp, producers=()):
         1, b"", b"wtime-run: WASI thread 1 trapped: out of fuel\n")
     assert threads("loop br 0 end", LAUNCH, "--epoch-ms", "250") == (
         1, b"", b"wtime-run: WASI thread 1 trapped: execution interrupted\n")
+    # Expiry interrupts a Wasm loop at a poll point. A parked wait must
+    # still distinguish timeout (2) from notification (0).
+    timed = "i32.const 4 i32.const 0 i64.const 300000000 memory.atomic.wait32"
+    epoch = ("--epoch-ms", "150")
+    assert threads(f"{timed} call $exit", LAUNCH, *epoch) == (2, b"", b"")
+    assert threads("", f"{LAUNCH} {timed} call $exit", *epoch) == (2, b"", b"")
+    assert run(f'{EXIT} (memory (export "memory") 1 1 shared)', f"{timed} call $exit", *epoch) == (2, b"", b"")
+    # Observe a real notification after the deadline on an indefinite
+    # wait. The subprocess timeout bounds a missing notification.
+    delayed = f"{timed} drop {WAKE}"
+    assert threads(delayed, f"{LAUNCH} {WAIT} i32.const 0 i32.atomic.load call $exit", *epoch) == (1, b"", b"")
 
     print(f"{raw_count} raw and {image_count} precompiled WASI threads command checks passed with {runner}")
     wasm = encode(conf, tmp, f"{SPAWN} {SHARED} {EXIT} {EXPORT} {ENTRY}i32.const 4 local.get 1 i32.atomic.store {WAKE})",

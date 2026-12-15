@@ -92,7 +92,12 @@ fn store_wait(a: X64Asm&) {
     x64_push(a,R13);
     x64_sub_ri(a,true,RSP,48);
     x64_mov_rm(a,true,RBX,RDI,432);
-    x64_mov_rm(a,true,R12,RDI,512+216); // frame's interrupt word pointer
+    // The command host may supply a separate explicit interruption word.
+    // Epoch expiry alone cannot stand in for an atomic notification.
+    x64_mov_rm(a,true,R12,RDI,512+216);
+    x64_mov_rm(a,true,RAX,RDI,504);
+    x64_test_rr(a,true,RAX,RAX);
+    x64_cmovcc(a,true,CC_NE,R12,RAX);
     x64_mov_rr(a,true,R13,RCX);
     wait_lock(a);
     x64_mov_rm(a,false,RAX,R12,0);

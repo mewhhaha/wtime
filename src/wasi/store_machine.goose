@@ -33,7 +33,8 @@ fn watch_native_store(fd: i64, timeout: i64) -> i64 {
 // 400..432 zero memory descriptor for the synthetic host contexts,
 // 432..440 wait queue pointer, 440..464 lock, head and tail,
 // 464..488 exception slab head, next record and allocation limit,
-// 488..504 continuation payload address and word count.
+// 488..504 continuation payload address and word count,
+// 504..512 optional interrupt pointer for blocking atomic waits.
 let MEM_DESC: i64 = 352;
 let STORE_MIRROR_MAX: u64 = 268435456;
 
