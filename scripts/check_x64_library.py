@@ -11,7 +11,7 @@ import re
 import subprocess
 import tempfile
 
-from aot_library import between, compare_rejection, extended_views, library_probe, view_cases
+from aot_library import between, compare_rejection, extended_views, host_ro_inputs, library_probe, replay_host_ro, view_cases
 
 
 def builders(reference, tmp):
@@ -150,229 +150,26 @@ def check_views(reference, oracle, aot, tmp):
 
 
 def check_host_ro_var_step(reference, oracle, aot, tmp):
-    """Verify multi-cursor variable-step host_ro loop versioning and exact OOB trap parity (576ad4fb)."""
-    def leb_u32(v):
-        out = bytearray()
-        while True:
-            b = v & 0x7f
-            v >>= 7
-            if v:
-                out.append(b | 0x80)
-            else:
-                out.append(b)
-                return bytes(out)
-
-    def sec(sid, payload):
-        return bytes([sid]) + leb_u32(len(payload)) + payload
-
-    body = bytes([
-        1, 6, 0x7f,
-        0x20, 0, 0xa7, 0x21, 1,
-        0x20, 0, 0x42, 32, 0x88, 0xa7, 0x21, 2,
-        0x02, 0x40, 0x03, 0x40,
-        0x20, 3, 0x20, 1, 0x4b, 0x0d, 1,
-        0x20, 4, 0x20, 2, 0x4b, 0x0d, 1,
-        0x20, 3, 0xfd, 0x00, 0x40, 1, 0,
-        0xfd, 0x64, 0x41, 16, 0x72, 0x68, 0x41, 15, 0x71, 0x21, 5,
-        0x20, 6, 0x20, 3, 0x20, 5, 0x6a, 0x29, 0x40, 1, 1, 0xa7, 0x6a,
-        0x20, 4, 0x2d, 0x40, 1, 0, 0x6a, 0x21, 6,
-        0x20, 3, 0x20, 5, 0x6a, 0x41, 1, 0x6a, 0x21, 3,
-        0x20, 4, 0x41, 1, 0x6a, 0x21, 4,
-        0x0c, 0, 0x0b, 0x0b,
-        0x20, 6, 0x0b,
-    ])
-    ex = bytearray([3])
-    for name, kind, idx in (("scan", 0x00, 0), ("squid:host_ro", 0x02, 1), ("squid:host_rw", 0x02, 2)):
-        nb = name.encode()
-        ex += leb_u32(len(nb)) + nb + bytes([kind]) + leb_u32(idx)
-    wasm = tmp / "host_ro_var_step.wasm"
-    wasm.write_bytes(
-        b"\0asm\x01\0\0\0"
-        + sec(1, bytes([1, 0x60, 1, 0x7e, 1, 0x7f]))
-        + sec(3, bytes([1, 0]))
-        + sec(5, bytes([3, 0x01, 1, 1, 0x01, 0, 1, 0x01, 0, 1]))
-        + sec(7, bytes(ex))
-        + sec(10, bytes([1]) + leb_u32(len(body)) + body)
-    )
-    drv_c = tmp / "host_ro_var_step.c"
-    drv_c.write_text(r"""
-#include <dlfcn.h>
-#include <stdint.h>
-#include <stdio.h>
-#include <string.h>
-typedef void *(*NewFn)(void *, void *, uint64_t, uint8_t *);
-typedef void (*DropFn)(void *);
-typedef int32_t (*BindRoFn)(void *, uint32_t, const uint8_t *, size_t);
-typedef int32_t (*UnbindRoFn)(void *, uint32_t);
-typedef int32_t (*CallFn)(void *, const uint8_t *, size_t, uint64_t, uint64_t *, uint8_t *);
-static uint32_t ref_scan(const uint8_t *ro, size_t len, uint32_t lim_a, uint32_t lim_b, int *oob) {
-    uint32_t pa = 0, pb = 0, sum = 0;
-    *oob = 0;
-    while (pa <= lim_a && pb <= lim_b) {
-        if ((size_t)pa + 16 > len) { *oob = 1; return 0; }
-        uint32_t mask = 0;
-        for (unsigned k = 0; k < 16; k++) if (ro[pa + k] & 0x80u) mask |= 1u << k;
-        uint32_t step = (uint32_t)__builtin_ctz(mask | 16u) & 15u;
-        size_t qp = (size_t)(pa + step) + 1;
-        if (qp + 8 > len || (size_t)pb >= len) { *oob = 1; return 0; }
-        uint64_t q = 0;
-        memcpy(&q, ro + qp, 8);
-        sum += (uint32_t)q + (uint32_t)ro[pb];
-        pa += step + 1;
-        pb += 1;
-    }
-    return sum;
-}
-int main(int argc, char **argv) {
-    uint8_t ro[65536];
-    for (size_t i = 0; i < sizeof(ro); i++) ro[i] = (uint8_t)(i * 13u + 19u);
-    int oob1 = 0, oob2 = 0, oob3 = 0;
-    uint32_t e1 = ref_scan(ro, sizeof(ro), 1000, 1000, &oob1);
-    uint32_t e2 = ref_scan(ro, sizeof(ro), 65515, 65515, &oob2);
-    ref_scan(ro, sizeof(ro), 65530, 65530, &oob3);
-    if (oob1 || oob2 || !oob3) return 2;
-    for (int i = 1; i < argc; i++) {
-        void *dl = dlopen(argv[i], RTLD_NOW);
-        if (!dl) { fprintf(stderr, "dlopen %s: %s\n", argv[i], dlerror()); return 3; }
-        NewFn fnew = (NewFn)dlsym(dl, "wtime_aot_new");
-        DropFn fdrop = (DropFn)dlsym(dl, "wtime_aot_drop");
-        BindRoFn fbind = (BindRoFn)dlsym(dl, "wtime_aot_bind_ro_memory");
-        UnbindRoFn funbind = (UnbindRoFn)dlsym(dl, "wtime_aot_unbind_ro_memory");
-        CallFn fcall = (CallFn)dlsym(dl, "wtime_aot_call_export");
-        uint8_t trap = 0; uint64_t res = 0;
-        void *h = fnew(NULL, NULL, 0, &trap);
-        if (!h || fbind(h, 1, ro, sizeof(ro)) != 0) return 4;
-        uint64_t p1 = ((uint64_t)1000u << 32) | 1000u;
-        uint64_t p2 = ((uint64_t)65515u << 32) | 65515u;
-        uint64_t p3 = ((uint64_t)65530u << 32) | 65530u;
-        if (fcall(h, (const uint8_t *)"scan", 4, p1, &res, &trap) != 0 || (uint32_t)res != e1) return 10;
-        if (fcall(h, (const uint8_t *)"scan", 4, p2, &res, &trap) != 0 || (uint32_t)res != e2) return 11;
-        if (fcall(h, (const uint8_t *)"scan", 4, p3, &res, &trap) != 1 || trap != 2) return 12;
-        funbind(h, 1);
-        fdrop(h);
-        dlclose(dl);
-    }
-    return 0;
-}
-""")
-    drv = tmp / "host_ro_var_step"
-    subprocess.run(["cc", "-O1", "-o", drv, drv_c, "-ldl"], check=True, timeout=60)
-    for label, compiler in (("oracle", oracle), ("goose", aot)):
-        x64_so = tmp / f"hrvs_{label}_x64.so"
-        x64_sp = tmp / f"hrvs_{label}_x64_sp.so"
-        subprocess.run([compiler, wasm, "--backend", "x64", "--cdylib", "-o", x64_so], check=True, timeout=60)
-        subprocess.run([compiler, wasm, "--backend", "x64", "--cdylib", "--spectre-mitigations", "-o", x64_sp], check=True, timeout=60)
-        c_so = auxiliary(reference, compiler, tmp, wasm, "c")
-        subprocess.run([drv, x64_so, x64_sp, c_so], check=True, timeout=60)
-    # Also verify Goose C emits both direct-limit multi-cursor guards (+24ULL<=n1 and +1ULL<=n1).
-    c_dir = tmp / "hrvs_goose_c"
-    subprocess.run([aot, wasm, "--backend", "c", "--cdylib", "-o", c_dir], check=True, timeout=60)
-    c_src = "".join(p.read_text() for p in sorted(c_dir.glob("*.c")))
-    if "+24ULL<=n1" not in c_src or "+1ULL<=n1" not in c_src:
-        raise AssertionError("missing multi-cursor direct-limit +24/+1 guards in Goose C output")
-
-    # Verify 6946bfe6 multi-exit join and slice-window unreachable trap hoisting parity.
-    join_body = bytes([
-        1, 7, 0x7f,
-        0x20, 0, 0xa7, 0x21, 1,
-        0x20, 0, 0x42, 32, 0x88, 0xa7, 0x21, 2,
-        0x02, 0x40, 0x03, 0x40,
-        0x20, 3, 0x20, 1, 0x4b, 0x04, 0x40, 0x41, 1, 0x21, 6, 0x0c, 2, 0x0b,
-        0x20, 4, 0x20, 1, 0x4b, 0x04, 0x40, 0x41, 2, 0x21, 6, 0x0c, 2, 0x0b,
-        0x20, 2, 0x41, 16, 0x49, 0x20, 3, 0x20, 2, 0x41, 16, 0x6b, 0x4b, 0x72, 0x04, 0x40, 0x00, 0x0b,
-        0x20, 3, 0xfd, 0x00, 0x40, 1, 0, 0xfd, 0x64, 0x41, 16, 0x72, 0x68, 0x41, 15, 0x71, 0x41, 1, 0x6a, 0x21, 7,
-        0x20, 5, 0x20, 7, 0x6a, 0x21, 5,
-        0x20, 3, 0x20, 7, 0x6a, 0x21, 3,
-        0x20, 4, 0x41, 1, 0x6a, 0x21, 4,
-        0x0c, 0, 0x0b, 0x0b,
-        0x20, 5, 0x20, 3, 0x6a, 0x20, 6, 0x6a, 0x0b,
-    ])
-    jex = bytearray([3])
-    for name, kind, idx in (("scan_join", 0x00, 0), ("squid:host_ro", 0x02, 1), ("squid:host_rw", 0x02, 2)):
-        nb = name.encode()
-        jex += leb_u32(len(nb)) + nb + bytes([kind]) + leb_u32(idx)
-    jwasm = tmp / "host_ro_join.wasm"
-    jwasm.write_bytes(
-        b"\0asm\x01\0\0\0"
-        + sec(1, bytes([1, 0x60, 1, 0x7e, 1, 0x7f]))
-        + sec(3, bytes([1, 0]))
-        + sec(5, bytes([3, 0x01, 1, 1, 0x01, 0, 1, 0x01, 0, 1]))
-        + sec(7, bytes(jex))
-        + sec(10, bytes([1]) + leb_u32(len(join_body)) + join_body)
-    )
-    jdrv_c = tmp / "host_ro_join.c"
-    jdrv_c.write_text(r"""
-#include <dlfcn.h>
-#include <stdint.h>
-#include <stdio.h>
-typedef void *(*NewFn)(void *, void *, uint64_t, uint8_t *);
-typedef void (*DropFn)(void *);
-typedef int32_t (*BindRoFn)(void *, uint32_t, const uint8_t *, size_t);
-typedef int32_t (*UnbindRoFn)(void *, uint32_t);
-typedef int32_t (*CallFn)(void *, const uint8_t *, size_t, uint64_t, uint64_t *, uint8_t *);
-static uint32_t ref_join(const uint8_t *ro, size_t len, uint32_t lim, uint32_t slen, uint8_t *trap) {
-    uint32_t pa = 0, pb = 0, sum = 0, res = 0;
-    *trap = 0;
-    for (;;) {
-        if (pa > lim) { res = 1; break; }
-        if (pb > lim) { res = 2; break; }
-        if (slen < 16 || pa > slen - 16) { *trap = 1; return 0; }
-        if ((size_t)pa + 16 > len) { *trap = 2; return 0; }
-        uint32_t mask = 0;
-        for (unsigned k = 0; k < 16; k++) if (ro[pa + k] & 0x80u) mask |= 1u << k;
-        uint32_t step = ((uint32_t)__builtin_ctz(mask | 16u) & 15u) + 1u;
-        sum += step; pa += step; pb += 1;
-    }
-    return sum + pa + res;
-}
-int main(int argc, char **argv) {
-    uint8_t ro[65536];
-    for (size_t i = 0; i < sizeof(ro); i++) ro[i] = (uint8_t)(i * 13u + 19u);
-    uint8_t t1 = 0, t2 = 0, t3 = 0, t4 = 0;
-    uint32_t e1 = ref_join(ro, sizeof(ro), 500, 1024, &t1);
-    ref_join(ro, sizeof(ro), 500, 10, &t2);
-    ref_join(ro, sizeof(ro), 500, 505, &t3);
-    ref_join(ro, sizeof(ro), 65530, 70000, &t4);
-    if (t1 != 0 || t2 != 1 || t3 != 1 || t4 != 2) return 2;
-    for (int i = 1; i < argc; i++) {
-        void *dl = dlopen(argv[i], RTLD_NOW);
-        if (!dl) { fprintf(stderr, "dlopen %s: %s\n", argv[i], dlerror()); return 3; }
-        NewFn fnew = (NewFn)dlsym(dl, "wtime_aot_new");
-        DropFn fdrop = (DropFn)dlsym(dl, "wtime_aot_drop");
-        BindRoFn fbind = (BindRoFn)dlsym(dl, "wtime_aot_bind_ro_memory");
-        UnbindRoFn funbind = (UnbindRoFn)dlsym(dl, "wtime_aot_unbind_ro_memory");
-        CallFn fcall = (CallFn)dlsym(dl, "wtime_aot_call_export");
-        uint8_t trap = 0; uint64_t res = 0;
-        void *h = fnew(NULL, NULL, 0, &trap);
-        if (!h || fbind(h, 1, ro, sizeof(ro)) != 0) return 4;
-        uint64_t p1 = ((uint64_t)1024u << 32) | 500u;
-        uint64_t p2 = ((uint64_t)10u << 32) | 500u;
-        uint64_t p3 = ((uint64_t)505u << 32) | 500u;
-        uint64_t p4 = ((uint64_t)70000u << 32) | 65530u;
-        if (fcall(h, (const uint8_t *)"scan_join", 9, p1, &res, &trap) != 0 || (uint32_t)res != e1) return 10;
-        if (fcall(h, (const uint8_t *)"scan_join", 9, p2, &res, &trap) != 1 || trap != 1) return 11;
-        if (fcall(h, (const uint8_t *)"scan_join", 9, p3, &res, &trap) != 1 || trap != 1) return 12;
-        if (fcall(h, (const uint8_t *)"scan_join", 9, p4, &res, &trap) != 1 || trap != 2) return 13;
-        funbind(h, 1); fdrop(h); dlclose(dl);
-    }
-    return 0;
-}
-""")
-    jdrv = tmp / "host_ro_join"
-    subprocess.run(["cc", "-O1", "-o", jdrv, jdrv_c, "-ldl"], check=True, timeout=60)
-    for label, compiler in (("oracle", oracle), ("goose", aot)):
-        jx64 = tmp / f"hrj_{label}_x64.so"
-        jx64_sp = tmp / f"hrj_{label}_x64_sp.so"
-        subprocess.run([compiler, jwasm, "--backend", "x64", "--cdylib", "-o", jx64], check=True, timeout=60)
-        subprocess.run([compiler, jwasm, "--backend", "x64", "--cdylib", "--spectre-mitigations", "-o", jx64_sp], check=True, timeout=60)
-        jc = auxiliary(reference, compiler, tmp, jwasm, "c")
-        subprocess.run([jdrv, jx64, jx64_sp, jc], check=True, timeout=60)
-    jc_dir = tmp / "hrj_goose_c"
-    subprocess.run([aot, jwasm, "--backend", "c", "--cdylib", "-o", jc_dir], check=True, timeout=60)
-    jc_src = "".join(p.read_text() for p in sorted(jc_dir.glob("*.c")))
-    if "+16ULL<=(uint32_t)lu2" not in jc_src or "+16ULL<=n1" not in jc_src:
-        raise AssertionError("missing hoisted slice-window +16 guard in Goose C output")
-    print("Multi-cursor variable-step host_ro loop versioning and multi-exit slice-trap hoisting passed on both x64 and C producers", flush=True)
+    host_ro_inputs(reference, tmp)
+    for name, guards in (("scan", ("+24ULL<=n1", "+1ULL<=n1")),
+                         ("scan_join", ("+16ULL<=(uint32_t)lu2", "+16ULL<=n1"))):
+        wasm = tmp / f"{name}.wasm"
+        for label, compiler in (("oracle", oracle), ("goose", aot)):
+            libs = [auxiliary(reference, compiler, tmp, wasm, "c")]
+            for mode, flags in (("x64", []), ("hardened", ["--spectre-mitigations"])):
+                so = tmp / f"{name}-{label}-{mode}.so"
+                subprocess.run([compiler, wasm, "--backend", "x64", "--cdylib", *flags, "-o", so],
+                               check=True, timeout=60)
+                libs.append(so)
+            for so in libs:
+                replay_host_ro(tmp, wasm, so)
+        project = tmp / (name + "-c")
+        subprocess.run([aot, wasm, "--backend", "c", "--cdylib", "-o", project], check=True, timeout=60)
+        c_src = "".join(p.read_text() for p in sorted(project.glob("*.c")))
+        for guard in guards:
+            if guard not in c_src:
+                raise AssertionError(f"missing {name} guard {guard} in Goose C output")
+        print(f"Matched {name} transcript for both producers with x64, hardened x64 and C", flush=True)
 
 
 def check_simd_shuffle_lowering(oracle, aot, tmp):

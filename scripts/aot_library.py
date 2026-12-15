@@ -8,6 +8,52 @@ def between(text, first, last):
     return text[start:text.index(last, start)]
 
 
+def host_ro_inputs(reference, tmp, env=None):
+    """Reuse main's two Wasm builders, reference scans and Library Protocol transcripts."""
+    src = reference / "tools/wtime-aot/src/x64"
+    helpers = (src / "tests_unit/helpers.rs").read_text()
+    tests = (src / "tests_unit/optimization.rs").read_text()
+    layout = (src / "layout.rs").read_text()
+    oracle = (src / "tests_oracle/helpers.rs").read_text()
+    driver = tmp / "scan_driver.c"
+    driver.write_text(between(oracle, 'const ORACLE_DRIVER_C: &str = r#"', '"#;').split('r#"', 1)[1])
+    subprocess.run(["cc", "-O1", "-o", tmp / "scan_driver", driver, "-ldl", "-lm"], env=env, check=True, timeout=60)
+
+    pieces = [helpers[:helpers.index("pub(crate)")], "mod x64 {"]
+    for name in ("TRAP_OOB", "TRAP_UNREACHABLE"):
+        pieces.append(between(layout, "pub const " + name + ":", ";") + ";")
+    pieces += ["}", "fn main() {"]
+    for name, prefix in (("scan", "host_ro_variable_step"), ("scan_join", "host_ro_multi_exit")):
+        test = tests[tests.index("fn " + prefix):].split("\n#[test]", 1)[0]
+        # Replace the private compiler calls with files for the two public
+        # CLIs. Keep the arguments, reference arithmetic and full stdout,
+        # including the sentinel in the result slot of a trapping call.
+        expected = between(test, "String::from_utf8_lossy(&out.stdout),", "\n        );").split("\n", 1)[1]
+        pieces += ["{", between(test, "let body:", "let val ="),
+                   f'std::fs::write("{name}.wasm", wasm).unwrap();',
+                   between(test, "let mut ro =", "#[cfg("),
+                   between(test, "let pack =", "let root ="),
+                   between(test, "let cmds =", "\n        child"),
+                   f'std::fs::write("{name}.input", cmds).unwrap();',
+                   f'std::fs::write("{name}.stdout", {expected}).unwrap();', "}"]
+    pieces.append("}")
+    source = tmp / "scans.rs"
+    source.write_text("\n".join(pieces))
+    subprocess.run(["rustc", "--edition=2024", source, "-o", tmp / "scans"], check=True, timeout=60)
+    subprocess.run([tmp / "scans"], cwd=tmp, check=True, timeout=30)
+
+
+def replay_host_ro(tmp, wasm, so, qemu=None):
+    command = [tmp / "scan_driver", so]
+    if qemu:
+        command.insert(0, qemu)
+    commands = wasm.with_suffix(".input").read_bytes()
+    expected = wasm.with_suffix(".stdout").read_bytes()
+    got = subprocess.check_output(command, input=commands, timeout=60)
+    if got != expected:
+        raise AssertionError(f"{wasm.name} {so}: expected {expected!r}, got {got!r}")
+
+
 def library_probe(tmp, env, compiler, qemu, backend="aarch64"):
     """Link the same C client directly to each producer's shared object."""
     fixtures = Path(__file__).resolve().parents[1] / "tests/fixtures/aot"

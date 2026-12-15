@@ -149,7 +149,11 @@ fn c_ssa_addr(out: u8[>..]&, m: const wdec::Module&, mem: u32, idx_slot: i64, of
     let mem64 = (mem as i64) < m.memories.len && m.memories[mem].index_type == wtype::IndexType.I64;
     if !mem64 && off <= 0xFFFFFFFF {
         if mem == 0 {
-            if !spectre && addr_max >= 0 && ((addr_max as u64) + off + (width as u64)) <= mem0_min {
+            // Classify the access independently of the memory policy. In
+            // hardened builds the inbounds macros use ordinary loads/stores
+            // and still need the checked address and barrier below.
+            let in_bounds = addr_max >= 0 && ((addr_max as u64) + off + (width as u64)) <= mem0_min;
+            if in_bounds && !spectre {
                 format(out, "    p=m0+((uint64_t)(uint32_t)su", idx_slot);
                 if off != 0 { format(out, "+", off, "ULL"); }
                 out.append(");\n");
@@ -162,7 +166,7 @@ fn c_ssa_addr(out: u8[>..]&, m: const wdec::Module&, mem: u32, idx_slot: i64, of
             format(out, "    a=(uint32_t)su", idx_slot, "; if (WT_UNLIKELY(a+", off + (width as u64), "ULL>n0)) return 2; WT_SPEC_BARRIER(); p=m0+a");
             if off != 0 { format(out, "+", off, "ULL"); }
             out.append(";\n#endif\n");
-            return 1;
+            return if in_bounds { 2 } else { 1 };
         }
         format(out, "    a=(uint32_t)su", idx_slot, "; if (WT_UNLIKELY(a+", off + (width as u64), "ULL>n", mem, ")) return 2; WT_SPEC_BARRIER(); p=m", mem, "+a");
         if off != 0 { format(out, "+", off, "ULL"); }

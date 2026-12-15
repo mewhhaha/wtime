@@ -7,7 +7,7 @@ import shlex
 import subprocess
 import tempfile
 
-from aot_library import compare_rejection, extended_views, library_probe, view_cases
+from aot_library import compare_rejection, extended_views, host_ro_inputs, library_probe, replay_host_ro, view_cases
 
 
 def check_views(reference, tmp, env, compilers, qemu):
@@ -17,6 +17,7 @@ def check_views(reference, tmp, env, compilers, qemu):
     for index, reason in rejected:
         compare_rejection(compilers, [tmp / f"bad-{index}.wasm", "--backend", "aarch64",
                           "--cdylib", "-o", tmp / "bad.so"], reason, 4)
+    host_ro_inputs(reference, tmp, env)
     for compiler in compilers:
         extended_views(reference, tmp, compiler, 'aarch64', env=env, qemu=qemu)
         for case in ("ro", "rw", "worker"):
@@ -28,7 +29,14 @@ def check_views(reference, tmp, env, compilers, qemu):
                 if qemu:
                     command.insert(0, qemu)
                 subprocess.run(command, env=env, check=True, timeout=60)
-        print(f"{compiler} passed 18 admission and 6 view and worker checks on ARM64", flush=True)
+        for name in ("scan", "scan_join"):
+            wasm = tmp / f"{name}.wasm"
+            so = tmp / f"{name}.so"
+            for flags in ([], ["--spectre-mitigations"]):
+                subprocess.run([compiler, wasm, "--backend", "aarch64", "--cdylib", *flags, "-o", so],
+                               check=True, timeout=90)
+                replay_host_ro(tmp, wasm, so, qemu)
+        print(f"{compiler} passed 18 admission, 6 view and worker checks and 4 scan transcripts on ARM64", flush=True)
 
 
 def adapt(source, qemu):
