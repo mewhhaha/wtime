@@ -14,6 +14,11 @@ import component.error;
 import component.native;
 import component.binary;
 import wasi.store_component;
+import types.types;
+import types.error;
+import component.validation_canon;
+import component.waitables;
+import runtime.host;
 
 fn check(ok: bool, label: const u8[:]) {
     if !ok { print(label); exit(1); }
@@ -173,8 +178,32 @@ fn exercise(eng: wrt::Engine&, path: const u8[:], mode: i64, native: bool = fals
         let saved = result;
         let e = invoke("drop-raw", [saved]);
         check(e.kind == wcomp::ComponentErrorKind.Resource && inst.live_handles == 2, "nested handle isolation");
-    } else if mode == 8 {
-        for name in ["missing-void","double-ret"] {
+    } else if mode >= 11 {
+        let id, e = wcomp::get_func(inst, "run-cb");
+        success(e);
+        let sig = bindings.types[bindings.funcs[id].signature-128];
+        let ty = bindings.fields[sig.first].ty;
+        for delay in [0,2] {
+            let index, made = wcomp::new_channel(inst, ty);
+            success(made);
+            let reader = wcomp::ComponentVal { ty: ty, bits: inst.channels[index].reader as u64, .. };
+            for i in delay+1 {
+                check(poll("run-cb", reader) >= 0, "callback did not park");
+                check(inst.tasks.len == 1 && s.stack.len == 0 && s.frames.len == 0 && !inst.native_poll.waiting, "callback retained guest stack");
+                let expected: u32 = if i == 0 && mode == 12 { 1 } else { 2 };
+                check((inst.tasks[0].callback_status & 15) == expected, "wrong callback suspension point");
+            }
+            let status, sent = wcomp::resolve_future(inst, index, u32_value(9876));
+            success(sent);
+            check(status == 0, "callback write");
+            wcomp::close_endpoint(inst, index, false);
+            check(poll("run-cb", reader) < 0 && result.bits == 9880, "callback did not commit pending read");
+            drained();
+        }
+    } else if mode >= 8 {
+        for name in ["missing-void","missing","double-ret","ok-void"] {
+            if mode == 8 && (name == "missing" || name == "ok-void") { continue; }
+            if mode > 8 && name == "missing-void" { continue; }
             for attempt in 2 {
                 var e = wcomp::ComponentError {};
                 if attempt == 0 { e = invoke(name,unit); }
@@ -185,11 +214,17 @@ fn exercise(eng: wrt::Engine&, path: const u8[:], mode: i64, native: bool = fals
                     check(wake < 0,"failed task parked");
                     e = failed;
                 }
-                check(e.kind == wcomp::ComponentErrorKind.CanonicalAbi,"task return error");
-                if name == "missing-void" {
-                    check(e.message == "async lifted function exited without calling task.return or task.cancel","missing task.return");
+                if name == "ok-void" && mode == 9 { success(e); }
+                else if name == "double-ret" {
+                    let msg = if mode == 10 { "canon task.cancel called after task already returned or cancelled" }
+                        else { "canon task.return called more than once for the active async task" };
+                    let kind = if native { wcomp::ComponentErrorKind.CanonicalAbi } else { wcomp::ComponentErrorKind.Runtime };
+                    check(e.kind == kind && diagnostic(e,msg), "duplicate task resolution");
                 } else {
-                    check(diagnostic(e,"canon task.return called more than once for the active async task"),"duplicate task.return");
+                    check(e.kind == wcomp::ComponentErrorKind.CanonicalAbi, "task return error");
+                    let msg = if name == "ok-void" { "async lifted task was cancelled via task.cancel" }
+                        else { "async lifted function exited without calling task.return or task.cancel" };
+                    check(e.message == msg, "task completion error");
                 }
                 drained();
             }
@@ -223,6 +258,217 @@ fn exercise(eng: wrt::Engine&, path: const u8[:], mode: i64, native: bool = fals
     }
 }
 
+// Port the bounded stream and future transitions in component_async.rs
+// and async_abi.rs through the host byte API and the canonical builtins.
+fn channel_tests(eng: wrt::Engine&) {
+    var s = wrt::Store {};
+    wrt::store_init(s, eng);
+    let mem, em = wrt::store_create_memory(s, wtype::MemoryType { limits: wtype::Limits { min: 1, has_max: true, max: 1 }, .. });
+    check(wtype::err_is_ok(em) && mem.addr == 0, "guest memory");
+    var l = wcomp::ComponentLinker {};
+    var table = wcomp::ResourceTable {};
+    var inst = wcomp::ComponentInstance { bindings: l, resources: table, .. };
+    l.fields.push(wcomp::TypeField { ty: wcomp::U8, .. });
+    let stream = wcomp::intern_type(l, wcomp::RuntimeType { tag: 0x66, end: 1, .. });
+    l.fields.push(wcomp::TypeField { ty: wcomp::U32, .. });
+    let future = wcomp::intern_type(l, wcomp::RuntimeType { tag: 0x65, first: 1, end: 2, .. });
+    let set, created = wcomp::new_object(inst, 0, true, "");
+    success(created);
+    fn unexpected(ev: wcomp::ComponentHostCall, args: const wcomp::ComponentVal[:], out: wcomp::ComponentVal&) -> wcomp::ComponentError {
+        return wcomp::canon_error("unexpected host call");
+    }
+    fn push(i: i64, data: const u8[:], expected: u32) {
+        let code, e = wcomp::push_bytes(inst, i, data) { ev, args, out => unexpected(ev, args, out) };
+        success(e);
+        check(code == expected, "write result");
+    }
+    fn pull(i: i64, count: i64, text: const u8[:]) {
+        var data: u8[>..] = [];
+        let code, e = wcomp::pull_bytes(inst, i, count, data) { ev, args, out => unexpected(ev, args, out) };
+        success(e);
+        check(code == (text.len as u32)<<4 && data == text, "stream contents");
+    }
+    fn guest(op: u8, handle: u32, ptr: u32, n: u32, expected: u32) {
+        s.stack.push(wtype::val_u32(handle));
+        if op == 15 || op == 16 || op == 22 || op == 23 { s.stack.push(wtype::val_u32(ptr)); }
+        if op == 15 || op == 16 { s.stack.push(wtype::val_u32(n)); }
+        let a = wcomp::Adapter { inputs: s.stack.len, op: op, address: 0, target: if op < 21 { stream } else { future },
+            options: wcomp::CanonOptions { memory: 0, .. }, .. };
+        success(wcomp::async_builtin(eng, s, inst, a) { ev, args, out => unexpected(ev, args, out) });
+        if op == 13 { check(s.stack.len == 0, "subtask.drop result"); }
+        else { check(s.stack.len == 1 && s.stack.pop().lo == expected, "canonical status"); }
+    }
+    fn event(code: u32, handle: u32, payload: u32) {
+        let ev, e = wcomp::next_event(s, inst, set, false);
+        success(e);
+        check(ev.code == code && ev.handle == handle && ev.payload == payload, "waitable event");
+    }
+    fn drop_pair(i: i64) {
+        wcomp::close_endpoint(inst, i, true);
+        wcomp::close_endpoint(inst, i, false);
+    }
+
+    let a, ea = wcomp::new_bounded_stream(inst, stream, 3);
+    success(ea);
+    let b, eb = wcomp::new_bounded_stream(inst, stream, 6);
+    success(eb);
+    let aw = inst.channels[a].writer;
+    let br = inst.channels[b].reader;
+    let bw = inst.channels[b].writer;
+    success(wcomp::join_waitable(inst, 0, aw, set));
+    push(a, [1,2,3,4,5], 48);
+    push(b, "abcd", 64);
+    push(a, [4], wcomp::CHANNEL_BLOCKED);
+    pull(b, 2, "ab");
+    push(b, "efghij", 64);
+    push(b, "kl", wcomp::CHANNEL_BLOCKED);
+    check(inst.buffered_items == 12, "staged writes charged");
+    guest(18, bw, 0, 0, 2);
+    check(inst.buffered_items == 10, "cancel staged bytes");
+    event(0, 0, 0);
+    pull(a, 2, [1,2]);
+    event(3, aw, 16);
+    pull(a, 4, [3,4]);
+    pull(b, 16, "cdefgh");
+    check(inst.buffered_items == 0, "full drain");
+
+    success(wcomp::join_waitable(inst, 0, br, set));
+    guest(15, br, 8, 4, wcomp::CHANNEL_BLOCKED);
+    guest(17, br, 0, 0, 2);
+    guest(15, br, 16, 4, wcomp::CHANNEL_BLOCKED);
+    push(b, "xyz", 48);
+    push(b, "pq", 32);
+    event(2, br, 48);
+    let data, _ = wrt::mem_load_u32(s, 0, 16);
+    check(data == 0x7a7978 && wrt::mem_read_u8(s, 0, 8) == 0, "blocked read commit");
+    pull(b, 2, "pq");
+    // Delivery raced cancellation. The first buffer must be written once
+    // and the queued event must not commit into a subsequent read.
+    guest(15, br, 24, 4, wcomp::CHANNEL_BLOCKED);
+    push(b, "K", 16);
+    guest(17, br, 0, 0, 16);
+    check(wrt::mem_read_u8(s, 0, 24) == 75, "cancel lost committed read");
+    wrt::mem_write_u8(s, 0, 24, 0);
+    guest(15, br, 28, 4, wcomp::CHANNEL_BLOCKED);
+    push(b, "LM", 32);
+    event(2, br, 16);
+    check(wrt::mem_read_u8(s, 0, 24) == 0 && wrt::mem_read_u8(s, 0, 28) == 0, "stale delivery");
+    event(2, br, 32);
+    check(wrt::mem_read_u8(s, 0, 28) == 76 && wrt::mem_read_u8(s, 0, 29) == 77, "second delivery");
+
+    // Guest writes snapshot one item on blocking. Changing the source
+    // after returning BLOCKED must not alter the accepted byte.
+    push(a, "123", 48);
+    guest(16, aw, 16, 3, wcomp::CHANNEL_BLOCKED);
+    wrt::mem_write_u8(s, 0, 16, 0);
+    pull(a, 1, "1");
+    event(3, aw, 16);
+    pull(a, 4, "23x");
+    push(a, "123", 48);
+    push(a, "ab", wcomp::CHANNEL_BLOCKED);
+    wcomp::close_endpoint(inst, a, true);
+    event(3, aw, 1);
+    wcomp::close_endpoint(inst, a, false);
+
+    inst.limits.max_list_elements = 4;
+    let f, ef = wcomp::new_reserved_future(inst, future);
+    success(ef);
+    push(b, "123", 48);
+    let value = wcomp::ComponentVal { ty: wcomp::U32, bits: 99, .. };
+    let code, e = wcomp::resolve_future(inst, f, value);
+    success(e);
+    check(code == 0 && inst.buffered_items == 4, "reserved completion");
+    pull(b, 3, "123");
+    let g, eg = wcomp::new_reserved_future(inst, future);
+    success(eg);
+    wcomp::close_endpoint(inst, g, false);
+    check(inst.buffered_items == 1, "unused reservation");
+    wcomp::close_endpoint(inst, g, true);
+    let result, taken = wcomp::take_future(inst, f);
+    success(taken);
+    check(result.bits == 99, "reserved future value");
+    drop_pair(f);
+    drop_pair(b);
+
+    let h, eh = wcomp::new_channel(inst, future);
+    success(eh);
+    let hw = inst.channels[h].writer;
+    let hr = inst.channels[h].reader;
+    success(wcomp::join_waitable(inst, 0, hw, set));
+    let blocked, ew = wcomp::resolve_future(inst, h, value, true);
+    success(ew);
+    check(blocked == wcomp::CHANNEL_BLOCKED, "rendezvous pending");
+    guest(25, hw, 0, 0, 2);
+    check(inst.buffered_items == 0, "rendezvous cancellation");
+    guest(22, hr, 32, 0, wcomp::CHANNEL_BLOCKED);
+    guest(24, hr, 0, 0, 2);
+    let again, retry = wcomp::resolve_future(inst, h, value, true);
+    success(retry);
+    check(again == wcomp::CHANNEL_BLOCKED, "cancelled reader");
+    guest(22, hr, 36, 0, 0);
+    event(5, hw, 0);
+    let delivered, _ = wrt::mem_load_u32(s, 0, 36);
+    check(delivered == 99 && wrt::mem_read_u8(s, 0, 32) == 0, "future delivery");
+    drop_pair(h);
+    let no_peer, ep = wcomp::new_channel(inst, future);
+    success(ep);
+    wcomp::close_endpoint(inst, no_peer, true);
+    guest(23, inst.channels[no_peer].writer, 65535, 0, 1);
+    wcomp::close_endpoint(inst, no_peer, false);
+
+    // Events are ordered across child and stream handles. A child
+    // remains live until explicitly dropped, even after cancellation.
+    let task, made = wcomp::new_subtask(inst, 0);
+    success(made);
+    check(wcomp::drop_subtask(inst, 0, task).kind == wcomp::ComponentErrorKind.Resource, "unresolved child dropped");
+    check(wcomp::start_subtask(inst, 1, task).kind == wcomp::ComponentErrorKind.Resource, "foreign child");
+    success(wcomp::join_waitable(inst, 0, task, set));
+    success(wcomp::start_subtask(inst, 0, task));
+    let state, es = wcomp::subtask_state(inst, 0, task);
+    success(es);
+    check(state == 1, "child start");
+    let z, ez = wcomp::new_bounded_stream(inst, stream, 0);
+    success(ez);
+    let zw = inst.channels[z].writer;
+    success(wcomp::join_waitable(inst, 0, zw, set));
+    push(z, "rs", wcomp::CHANNEL_BLOCKED);
+    pull(z, 1, "r");
+    success(wcomp::complete_subtask(inst, 0, task, u32_value(55)));
+    event(1, task, 1);
+    event(3, zw, 16);
+    event(1, task, 2);
+    drop_pair(z);
+    guest(6, task, 0, 0, 2);
+    let answer, et = wcomp::take_subtask_result(inst, 0, task);
+    success(et);
+    check(answer.ty == wcomp::U32 && answer.bits == 55, "child result");
+    let empty, empty_err = wcomp::take_subtask_result(inst, 0, task);
+    success(empty_err);
+    check(empty.ty == 0, "result taken twice");
+    guest(13, task, 0, 0, 0);
+    let before, ebefore = wcomp::new_subtask(inst, 0);
+    success(ebefore);
+    guest(6, before, 0, 0, 3);
+    success(wcomp::join_waitable(inst, 0, before, set));
+    event(1, before, 3);
+    guest(13, before, 0, 0, 0);
+    let after, eafter = wcomp::new_subtask(inst, 0);
+    success(eafter);
+    success(wcomp::join_waitable(inst, 0, after, set));
+    success(wcomp::start_subtask(inst, 0, after));
+    guest(6, after, 0, 0, 4);
+    let _, duplicate = wcomp::cancel_subtask(inst, 0, after);
+    check(duplicate.kind == wcomp::ComponentErrorKind.Resource, "duplicate cancellation");
+    check(wcomp::drop_object(inst, 0, set, true).kind == wcomp::ComponentErrorKind.Resource, "joined set dropped");
+    guest(13, after, 0, 0, 0);
+    event(0, 0, 0);
+    success(wcomp::drop_object(inst, 0, set, true));
+    inst.limits.max_resource_handles = 1;
+    let _, limited = wcomp::new_reserved_future(inst, future);
+    check(limited.kind == wcomp::ComponentErrorKind.LimitExceeded, "pair admitted without room");
+    check(inst.live_handles == 0 && inst.buffered_items == 0 && inst.channel_bytes.len == 0 && inst.events.len == 0, "async leaks");
+}
+
 fn main() {
     var pool = wdec::Module {};
     var eng = wrt::Engine { pool: pool, .. };
@@ -230,7 +476,8 @@ fn main() {
     let argv = args();
     let native = argv[1] == "--allow-precompiled";
     let offset = if native { 1 } else { 0 };
-    check(argv.len == 9+offset,"expected eight fixtures");
+    check(argv.len == 13+offset,"expected twelve fixtures");
+    if !native { channel_tests(eng); }
     exercise(eng,argv[1+offset],0,native);
-    for i in 1..9 { exercise(eng,argv[i+offset],i,native); }
+    for i in 1..13 { exercise(eng,argv[i+offset],i,native); }
 }

@@ -15,6 +15,20 @@ from test import ROOT, build_linux_test, build_test, check_native_async
 INPUTS = ROOT / "tests/fixtures/precompiled"
 
 
+def check_async_reference(tmp, host):
+    from check_run_original import dependencies
+
+    libs = dependencies(host)
+    src = ROOT / "tests/fixtures/component/async/oracle.rs.in"
+    binary = tmp / "async_reference"
+    cmd = ["rustc", "--edition", "2024", "--crate-name", "async_reference", src,
+           "-L", f"dependency={libs['wtime_aot_host'].parent}", "-o", binary]
+    for name in ("wtime_runtime", "wtime_component", "wtime_aot_host", "wtime_component_host"):
+        cmd += ["--extern", f"{name}={libs[name]}"]
+    subprocess.run(cmd, check=True, cwd=host)
+    subprocess.run([binary], check=True, timeout=60)
+
+
 def nested_component():
     # Component section 4 contains a complete component. Include two siblings
     # so walking only the top-level module list or swapping the order fails.
@@ -1022,6 +1036,7 @@ if __name__ == "__main__":
             compare_command_bundles(tmp, debug / "wtime-run", args.bin_dir / "wtime-run")
             compare_cli(tmp, debug / "wtime-run", args.bin_dir / "wtime-run", args.bin_dir / "wtime-conformance", goose=True)
             from check_http import check_concurrent_command
+            check_async_reference(tmp, debug.parent.parent)
             check_native_async(tmp, build_linux_test(tmp, "component_async", args.goosew, args.wtime_aot),
                                debug / "wtime-run")
             check_concurrent_command(build_linux_test(tmp, "preview2_concurrent", args.goosew, args.wtime_aot),

@@ -2,6 +2,7 @@
 import std;
 import os;
 import types.features;
+import types.error;
 import decode.module;
 import runtime.store;
 import runtime.exec;
@@ -97,8 +98,14 @@ fn run(eng: wrt::Engine&, link: const wcomp::ComponentLinker&, ctx: wwasi::Previ
     } else {
         for name in ["missing-void", "double-ret"] {
             let e = invoke("", name, unit);
-            check(e.kind == wcomp::ComponentErrorKind.CanonicalAbi && inst.tasks.len == 0, "task return protocol");
-            if name == "missing-void" { check(e.message == "async lifted function exited without calling task.return or task.cancel", "missing task.return"); }
+            let missing = name == "missing-void";
+            let kind = if missing { wcomp::ComponentErrorKind.CanonicalAbi } else { wcomp::ComponentErrorKind.Runtime };
+            check(e.kind == kind && inst.tasks.len == 0, "task return protocol");
+            if !missing {
+                check(e.runtime_error.kind == wtype::ErrorKind.Trap && e.runtime_error.trap_code == wtype::TrapCode.Other,
+                    "duplicate task return did not trap in guest");
+            }
+            if missing { check(e.message == "async lifted function exited without calling task.return or task.cancel", "missing task.return"); }
             else { check(e.message == "canon task.return called more than once for the active async task", "duplicate task.return"); }
         }
     }

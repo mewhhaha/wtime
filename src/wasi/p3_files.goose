@@ -23,7 +23,15 @@ fn connect_stream(inst: wcomp::ComponentInstance&, stream: i64, completion: i64,
         index = wcomp::find_channel(inst, stream, handle, true);
         if index < 0 { return -1, wcomp::canon_error("invalid output stream"); }
     }
-    let future, e = wcomp::new_channel(inst, completion);
+    // Reserve completion space before data can fill the shared buffer.
+    // Like the Rust host, still accept a stream if it starts under pressure.
+    var future: i64 = -1;
+    var e = wcomp::ComponentError {};
+    if wcomp::channel_capacity(inst) > 0 {
+        future, e = wcomp::new_reserved_future(inst, completion);
+    } else {
+        future, e = wcomp::new_channel(inst, completion);
+    }
     if e.kind != wcomp::ComponentErrorKind.None {
         if input {
             wcomp::close_endpoint(inst, index, true);

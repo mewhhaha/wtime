@@ -118,11 +118,32 @@ struct PendingLower {
 }
 
 struct TaskFrame {
+    callback: i64 = -1,
+    scope: i64 = 0,
+    callback_status: u32 = 0,
+    callback_steps: i64 = 0,
     mark: i64 = 0,
     expected: i64 = 0,
     returned: bool = false,
+    cancelled: bool = false,
     value: ComponentVal = ComponentVal {},
     slots: u32[2] = [0; 2],
+}
+
+struct Subtask {
+    scope: i64 = 0,
+    handle: u32 = 0,
+    set: u32 = 0,
+    state: u32 = 0,
+    result: ComponentVal = ComponentVal {},
+}
+
+struct WaitEvent {
+    code: u32 = 0,
+    handle: u32 = 0,
+    payload: u32 = 0,
+    set: u32 = 0,
+    channel: i64 = -1,
 }
 
 struct WaitTarget {
@@ -144,7 +165,11 @@ struct Channel {
     scope: i64 = 0,
     read: WaitTarget = WaitTarget {},
     write_set: u32 = 0,
-    order: u64 = 0,
+    delivered: bool = false,
+    reserved: bool = false,
+    rendezvous: bool = false,
+    capacity: i64 = 65536, // stream items
+    staged: i64 = 0, // bytes immediately after the readable slice
     ty: i64 = 0,
     reader: u32 = 0,
     writer: u32 = 0,
@@ -304,7 +329,8 @@ root struct ComponentInstance {
     backpressure: u32 = 0,
     objects: AsyncObject[>..] = [],
     debug_bytes: u8[>..] = [],
-    next_event: u64 = 1,
+    events: WaitEvent[>..] = [],
+    subtasks: Subtask[>..] = [],
     waiting: WaitTarget = WaitTarget {},
     cooperative: bool = false,
     observe_return: bool = false,

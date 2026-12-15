@@ -310,7 +310,12 @@ fn async_decl(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentInstance&, v: Co
     var results: wtype::ValType[>..] = [];
     var target: i64 = 0;
     let op = it.tag;
-    if op == 9 {
+    if op == 5 || op == 36 || op == 37 {
+        // task.cancel and backpressure counters take no arguments.
+    } else if op == 6 || op == 13 {
+        params.push(wtype::vt_i32());
+        if op == 6 { results.push(wtype::vt_i32()); }
+    } else if op == 9 {
         if it.options-it.results == 1 { target = runtime_valtype(v, c.fields[it.results].value); }
         else if it.options > it.results { target = runtime_fields(inst.bindings, v, c, it.results, it.options, 0x72); }
         if abi_layout(inst.bindings, target).flat > 16 { params.push(wtype::vt_i32()); }
@@ -326,8 +331,6 @@ fn async_decl(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentInstance&, v: Co
         params.push(wtype::vt_i32());
         if op != 30 && op != 34 { params.push(wtype::vt_i32()); }
         if op == 28 || op == 32 || op == 33 { results.push(wtype::vt_i32()); }
-    } else if op == 36 || op == 37 {
-        // backpressure.inc and backpressure.dec have no arguments or result.
     } else if op >= 14 && op <= 27 {
         target = lookup(v, 3, it.index);
         if !channel_type(inst.bindings, target) { return canon_error("expected a stream or future type"); }
@@ -377,6 +380,14 @@ fn task_return(inst: ComponentInstance&, s: wrt::Store&, a: Adapter, base: i64) 
 recursive fn async_builtin<H>(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentInstance&, a: Adapter) -> ComponentError {
     let base = s.stack.len-a.inputs;
     let op = a.op;
+    if op == 5 {
+        let i = inst.tasks.len-1;
+        if i < 0 { return canon_error("canon task.cancel called with no active async task"); }
+        if inst.tasks[i].returned { return canon_error("canon task.cancel called after task already returned or cancelled"); }
+        inst.tasks[i].returned = true;
+        inst.tasks[i].cancelled = true;
+        return ComponentError {};
+    }
     if op == 9 {
         let e = task_return(inst, s, a, base);
         // The guest may keep writing streams after publishing its result.
@@ -392,6 +403,12 @@ recursive fn async_builtin<H>(eng: wrt::Engine&, s: wrt::Store&, inst: Component
     let ptr: u64 = if a.inputs > 1 { s.stack[base+1].lo & 0xffffffff } else { 0 };
     let count: i64 = if a.inputs > 2 { (s.stack[base+2].lo & 0xffffffff) as i64 } else { 0 };
     s.stack.resize(base, wtype::Value {});
+    if op == 6 {
+        let status, e = cancel_subtask(inst, a.scope, handle);
+        if e.kind == ComponentErrorKind.None { s.stack.push(wtype::val_u32(status)); }
+        return e;
+    }
+    if op == 13 { return drop_subtask(inst, a.scope, handle); }
     if op == 10 || op == 11 {
         let i = inst.tasks.len-1;
         if op == 10 {
@@ -458,7 +475,11 @@ recursive fn async_builtin<H>(eng: wrt::Engine&, s: wrt::Store&, inst: Component
     if index < 0 { return component_error(ComponentErrorKind.Resource, "invalid stream or future handle"); }
     if action >= 5 {
         if op < 21 { return close_stream(inst, index, read, H); }
-        if read && inst.channels[index].ready {
+        let ch = inst.channels[index];
+        if read && ch.read.memory >= 0 && !ch.delivered { return component_error(ComponentErrorKind.Resource, "cannot drop future readable handle while a read is pending"); }
+        if !read && ch.rendezvous { return component_error(ComponentErrorKind.Resource, "cannot drop future writable handle while a write is pending"); }
+        if read && ch.ready && !ch.rendezvous {
+            inst.channels[index].read = WaitTarget {};
             let mark = inst.children.len;
             let value, e = take_future(inst, index);
             if e.kind != ComponentErrorKind.None { return e; }
@@ -471,7 +492,11 @@ recursive fn async_builtin<H>(eng: wrt::Engine&, s: wrt::Store&, inst: Component
         }
         return ComponentError {};
     }
-    if action > 2 { return canon_error("no pending operation to cancel"); }
+    if action > 2 {
+        let status, e = cancel_channel(s, inst, index, read);
+        if e.kind == ComponentErrorKind.None { s.stack.push(wtype::val_u32(status)); }
+        return e;
+    }
     if read && inst.channels[index].read.memory >= 0 { return canon_error("read already pending"); }
     if op == 15 && stream_width(inst, index) == 0 && (inst.channels[index].host != 0 || inst.channels[index].writer == 0) {
         let elem = channel_element(inst, a.target);
@@ -518,6 +543,10 @@ recursive fn async_builtin<H>(eng: wrt::Engine&, s: wrt::Store&, inst: Component
         }
         s.stack.push(wtype::val_u32(status));
     } else {
+        // A dropped reader never takes ownership of the guest payload.
+        let ch = inst.channels[index];
+        if ch.reader == 0 { s.stack.push(wtype::val_u32(CHANNEL_DROPPED)); return ComponentError {}; }
+        if ch.ready || ch.consumed { return component_error(ComponentErrorKind.Resource, "future writable end has already been written"); }
         let ty = channel_element(inst, a.target);
         var value = ComponentVal {};
         let transfer = inst.transfers.len;
@@ -538,6 +567,7 @@ recursive fn async_builtin<H>(eng: wrt::Engine&, s: wrt::Store&, inst: Component
         inst.children.resize(children, ComponentVal {});
         inst.bytes.resize(bytes, 0);
         if e.kind != ComponentErrorKind.None { return e; }
+        if status == CHANNEL_BLOCKED { return component_error(ComponentErrorKind.LimitExceeded, "async buffered item limit exceeded"); }
         s.stack.push(wtype::val_u32(status));
         if status == 0 && inst.channels[index].host != 0 && inst.channels[index].host_reads {
             return pump_stream(inst, index, 1, H);
@@ -788,6 +818,67 @@ recursive fn lower_params<H>(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentI
     return ComponentError {};
 }
 
+// A callback returning WAIT or YIELD has finished its core invocation.
+// Only the task and its callback status survive. In contrast, a blocked
+// import inside that invocation resumes the saved core frames first.
+recursive fn drive_callback<H>(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentInstance&,
+    previous: wrt::RunOutcome) -> wrt::RunOutcome {
+    let i = inst.tasks.len-1;
+    let task = inst.tasks[i];
+    var status = task.callback_status;
+    var resuming = status != 0;
+    inst.tasks[i].callback_status = 0;
+    var out = previous;
+    var failure = ComponentError {};
+    let cooperative = inst.cooperative && inst.call_depth == 1;
+    loop {
+        if !resuming {
+            if out.kind != wrt::OutcomeKind.Returned { return out; }
+            if out.results_len != 1 { failure = canon_error("expected callback status"); break; }
+            status = wtype::val_as_u32(s.last_results[out.results_start]);
+            if (status & 15) == 0 { return out; }
+            inst.tasks[i].callback_steps += 1;
+            if inst.tasks[i].callback_steps > 65536 {
+                failure = component_error(ComponentErrorKind.LimitExceeded, "async callback loop exceeded step limit");
+                break;
+            }
+        }
+        let code = status & 15;
+        var event = WaitEvent {};
+        var pending = false;
+        if code == 2 {
+            let set = status >> 4;
+            if object_index(inst, task.scope, set, true) < 0 { failure = canon_error("invalid waitable-set handle"); break; }
+            let ev, e = next_event(s, inst, set, true);
+            if e.kind != ComponentErrorKind.None { failure = e; break; }
+            event = ev;
+            pending = ev.code == 0;
+        } else if code == 1 {
+            pending = cooperative && !resuming;
+        } else {
+            var msg: u8[..80] = "";
+            format(msg, "unknown async callback status code ", code);
+            failure = canon_error(msg);
+            break;
+        }
+        if pending {
+            if !cooperative { failure = canon_error("async callback WAIT blocked with no ready events"); break; }
+            inst.tasks[i].callback_status = status;
+            inst.wake_ns = 0;
+            return wrt::RunOutcome { kind: wrt::OutcomeKind.Paused, .. };
+        }
+        resuming = false;
+        let values: wtype::Value[3] = [wtype::val_u32(event.code), wtype::val_u32(event.handle), wtype::val_u32(event.payload)];
+        let addr = task.callback as u32;
+        if cooperative && s.funcs[addr].host_kind == wrt::HOST_NATIVE {
+            out = poll_native_core(eng, s, inst, addr, values, wtype::err_ok(), H);
+        } else {
+            out = call_core(eng, s, inst, addr, values, H);
+        }
+    }
+    return wrt::RunOutcome { kind: wrt::OutcomeKind.Error, err: adapter_failure(inst, failure), .. };
+}
+
 fn finish_task(inst: ComponentInstance&, out: wrt::RunOutcome, result: ComponentVal&) -> ComponentError {
     if out.kind == wrt::OutcomeKind.Paused && inst.cooperative && inst.wake_ns >= 0 {
         inst.parked = true;
@@ -799,6 +890,7 @@ fn finish_task(inst: ComponentInstance&, out: wrt::RunOutcome, result: Component
     inst.parked = false;
     if out.kind != wrt::OutcomeKind.Returned { return core_failure(inst, out); }
     if !task.returned { return canon_error("async lifted function exited without calling task.return or task.cancel"); }
+    if task.cancelled { return canon_error("async lifted task was cancelled via task.cancel"); }
     result = task.value;
     return ComponentError {};
 }
@@ -830,6 +922,9 @@ recursive fn invoke_component<H>(eng: wrt::Engine&, s: wrt::Store&, inst: Compon
         if result.pending || result.ty != sig.result { return canon_error("component result type mismatch"); }
         return ComponentError {};
     }
+    if f.options.asynchronous && inst.tasks.len >= 256 {
+        return component_error(ComponentErrorKind.LimitExceeded, "async task nesting depth limit 256 exceeded");
+    }
     if inst.call_depth >= s.limits.max_call_depth { return canon_error("component call stack exhausted"); }
     var raw: wtype::Value[16] = [wtype::Value {}; 16];
     let base = inst.transfers.len;
@@ -842,37 +937,14 @@ recursive fn invoke_component<H>(eng: wrt::Engine&, s: wrt::Store&, inst: Compon
     let lowered = lower_params(eng, s, inst, f, first, raw[..n], H);
     inst.arguments.resize(first, ComponentVal {});
     if lowered.kind != ComponentErrorKind.None { finish_transfers(inst, base, true); return lowered; }
-    if f.options.asynchronous { inst.tasks.push(TaskFrame { mark: base, expected: sig.result, .. }); }
+    if f.options.asynchronous { inst.tasks.push(TaskFrame { mark: base, expected: sig.result,
+        callback: f.options.callback, scope: f.scope, .. }); }
     inst.call_depth += 1;
     var out = if inst.cooperative && inst.call_depth == 1 && (inst.sync_lift == id || f.options.asynchronous) &&
         s.funcs[f.address].host_kind == wrt::HOST_NATIVE {
         poll_native_core(eng,s,inst,f.address,raw[..n],wtype::err_ok(),H)
     } else { call_core(eng, s, inst, f.address, raw[..n], H) };
-    if f.options.callback >= 0 && out.kind == wrt::OutcomeKind.Returned {
-        var status = wtype::val_as_u32(s.last_results[out.results_start]);
-        var steps: i64 = 0;
-        var failure = ComponentError {};
-        while (status & 15) != 0 {
-            steps += 1;
-            if steps > 65536 { failure = component_error(ComponentErrorKind.LimitExceeded, "async callback loop exceeded step limit"); break; }
-            var event = WaitEvent {};
-            if (status & 15) == 2 {
-                let set = status >> 4;
-                if object_index(inst, f.scope, set, true) < 0 { failure = canon_error("invalid waitable-set handle"); break; }
-                let ev, e = next_event(s, inst, set, true);
-                if e.kind != ComponentErrorKind.None { failure = e; break; }
-                if ev.code == 0 { failure = canon_error("async callback waiting on pending operation"); break; }
-                event = ev;
-            } else if (status & 15) != 1 { failure = canon_error("unknown async callback status code"); break; }
-            let values: wtype::Value[3] = [wtype::val_u32(event.code), wtype::val_u32(event.handle), wtype::val_u32(event.payload)];
-            out = call_core(eng, s, inst, f.options.callback as u32, values, H);
-            if out.kind != wrt::OutcomeKind.Returned { break; }
-            status = wtype::val_as_u32(s.last_results[out.results_start]);
-        }
-        if failure.kind != ComponentErrorKind.None {
-            out = wrt::RunOutcome { kind: wrt::OutcomeKind.Error, err: adapter_failure(inst, failure), .. };
-        }
-    }
+    if f.options.callback >= 0 { out = drive_callback(eng, s, inst, out, H); }
     inst.call_depth -= 1;
     if f.options.asynchronous { return finish_task(inst, out, result); }
     if inst.sync_lift == id && inst.call_depth == 0 && out.kind == wrt::OutcomeKind.Paused && inst.lower.adapter >= 0 {
@@ -1129,7 +1201,14 @@ recursive fn dispatch_component<H>(eng: wrt::Engine&, s: wrt::Store&, inst: Comp
         if adapter.address != addr { continue; }
         if adapter.op > 4 {
             let err = async_builtin(eng, s, inst, adapter, H);
-            if err.kind != ComponentErrorKind.None { return adapter_failure(inst, err); }
+            if err.kind != ComponentErrorKind.None {
+                // In the interpreter a rejected task resolution traps in
+                // the guest. The native host retains the component error.
+                if (adapter.op == 5 || adapter.op == 9) && inst.native_modules.len == 0 {
+                    return wtype::err_trap(wtype::TrapCode.Other, err.message);
+                }
+                return adapter_failure(inst, err);
+            }
             return wtype::err_ok();
         }
         if adapter.op != 1 {

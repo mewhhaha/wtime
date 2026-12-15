@@ -132,14 +132,19 @@ fn poll_lift<H>(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentInstance&, int
     }
     inst.waiting = WaitTarget {};
     var out = wrt::RunOutcome {};
-    if inst.native_poll.waiting {
-        let empty: wtype::Value[0] = [];
-        out = poll_native_core(eng,s,inst,inst.native_poll.address,empty,wtype::err_ok(),H);
-    } else {
-        out = wrt::run_active_frames(eng, s, 0, 0, 0, 0) { kind, addr =>
-            wrt::stack_result(dispatch_component(eng, s, inst, kind, addr, H))
-        };
+    let callback = !sync && inst.tasks[inst.tasks.len-1].callback >= 0;
+    // A parked callback between core calls has no frames to resume.
+    if !callback || inst.tasks[inst.tasks.len-1].callback_status == 0 {
+        if inst.native_poll.waiting {
+            let empty: wtype::Value[0] = [];
+            out = poll_native_core(eng,s,inst,inst.native_poll.address,empty,wtype::err_ok(),H);
+        } else {
+            out = wrt::run_active_frames(eng, s, 0, 0, 0, 0) { kind, addr =>
+                wrt::stack_result(dispatch_component(eng, s, inst, kind, addr, H))
+            };
+        }
     }
+    if callback { out = drive_callback(eng, s, inst, out, H); }
     inst.call_depth -= 1;
     if sync {
         inst.cooperative = false;

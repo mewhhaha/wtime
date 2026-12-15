@@ -10,6 +10,7 @@ import component.error;
 
 let CHANNEL_BLOCKED: u32 = 0xffffffff;
 let CHANNEL_DROPPED: u32 = 1;
+let CHANNEL_CANCELLED: u32 = 2;
 
 fn channel_capacity(inst: const ComponentInstance&) -> i64 {
     let n = inst.limits.max_list_elements;
@@ -57,31 +58,116 @@ fn stream_width(inst: const ComponentInstance&, index: i64) -> i64 {
     return 0;
 }
 
-// Mark a completed read in delivery order, whether or not its endpoint
-// has joined a set yet. The payload is committed when the event is taken.
-fn notify_reader(inst: ComponentInstance&, index: i64) {
-    if inst.channels[index].read.memory >= 0 && inst.channels[index].order == 0 {
-        inst.channels[index].order = inst.next_event;
-        inst.next_event += 1;
+fn new_bounded_stream(inst: ComponentInstance&, ty: i64, capacity: i64, scope: i64 = 0) -> i64, ComponentError {
+    if capacity < 0 || !channel_type(inst.bindings, ty) || inst.bindings.types[ty-128].tag != 0x66 {
+        return -1, canon_error("invalid bounded stream");
     }
+    let i, e = new_channel(inst, ty, scope);
+    if i >= 0 && capacity < inst.channels[i].capacity { inst.channels[i].capacity = capacity; }
+    return i, e;
 }
 
-// The packed arena contains only live, unread bytes. A host stream can
-// drain the same slice immediately or supply bytes on the first guest read.
-fn consume_bytes(inst: ComponentInstance&, index: i64, n: i64) {
+fn new_reserved_future(inst: ComponentInstance&, ty: i64, scope: i64 = 0) -> i64, ComponentError {
+    if !channel_type(inst.bindings, ty) || inst.bindings.types[ty-128].tag != 0x65 {
+        return -1, canon_error("expected a future");
+    }
+    if channel_capacity(inst) <= 0 {
+        return -1, component_error(ComponentErrorKind.LimitExceeded, "async buffered item limit exceeded");
+    }
+    let i, e = new_channel(inst, ty, scope);
+    if i >= 0 {
+        inst.channels[i].reserved = true;
+        inst.buffered_items += 1;
+    }
+    return i, e;
+}
+
+// A detached waitable keeps only its last notification. Moving between
+// sets carries that notification to the tail of the new set.
+fn remove_events(events: WaitEvent[>..]&, handle: u32) -> WaitEvent {
+    var last = WaitEvent {};
+    var keep: i64 = 0;
+    for i in events.len {
+        let ev = events[i];
+        if ev.handle == handle { last = ev; }
+        else { events[keep] = ev; keep += 1; }
+    }
+    events.resize(keep, WaitEvent {});
+    return last;
+}
+
+fn enqueue_event(inst: ComponentInstance&, ev: WaitEvent) {
+    if ev.set == 0 {
+        for i in inst.events.len {
+            if inst.events[i].handle == ev.handle { inst.events[i] = ev; return; }
+        }
+    }
+    inst.events.push(ev);
+}
+
+// Freeze the first delivery count. Later writes belong to the next read.
+fn notify_reader(inst: ComponentInstance&, index: i64) {
+    let ch = inst.channels[index];
+    if ch.read.memory < 0 || ch.delivered { return; }
+    var ev = WaitEvent { channel: index, handle: ch.reader, set: ch.read.set, code: 4, payload: CHANNEL_DROPPED };
+    if inst.bindings.types[ch.ty-128].tag == 0x65 {
+        if ch.ready { ev.payload = 0; }
+    } else {
+        ev.code = 2;
+        if ch.length > 0 {
+            let count = ch.length/stream_width(inst, index);
+            ev.payload = ((if count < ch.read.count { count } else { ch.read.count }) as u32)<<4;
+        }
+    }
+    inst.channels[index].delivered = true;
+    enqueue_event(inst, ev);
+}
+
+fn notify_writer(inst: ComponentInstance&, index: i64, status: u32) {
+    let ch = inst.channels[index];
+    let code: u32 = if inst.bindings.types[ch.ty-128].tag == 0x65 { 5 } else { 3 };
+    enqueue_event(inst, WaitEvent { channel: index, handle: ch.writer, set: ch.write_set, code: code, payload: status });
+}
+
+// A stream owns one packed span of readable bytes followed by a staged
+// write. Keep both charged to the instance until consumed or discarded.
+fn erase_bytes(inst: ComponentInstance&, index: i64, first: i64, n: i64) {
     if n == 0 { return; }
-    let first = inst.channels[index].first;
     let end = inst.channel_bytes.len-n;
     for j in first..end { inst.channel_bytes[j] = inst.channel_bytes[j+n]; }
     inst.channel_bytes.resize(end, 0);
-    inst.channels[index].length -= n;
     inst.buffered_items -= n/stream_width(inst, index);
     for i in inst.channels.len {
         if inst.channels[i].first > first { inst.channels[i].first -= n; }
     }
 }
 
-fn reserve_bytes(inst: ComponentInstance&, index: i64, n: i64) -> i64 {
+fn discard_staged(inst: ComponentInstance&, index: i64) {
+    let ch = inst.channels[index];
+    erase_bytes(inst, index, ch.first+ch.length, ch.staged);
+    inst.channels[index].staged = 0;
+}
+
+fn consume_bytes(inst: ComponentInstance&, index: i64, n: i64) {
+    if n == 0 { return; }
+    let ch = inst.channels[index];
+    erase_bytes(inst, index, ch.first, n);
+    inst.channels[index].length -= n;
+    if ch.staged > 0 {
+        // The producer retries any suffix beyond the completion count.
+        let width = stream_width(inst, index);
+        let room = ch.capacity*width-inst.channels[index].length;
+        let moved = if ch.staged < room { ch.staged } else { room };
+        if moved > 0 {
+            inst.channels[index].length += moved;
+            inst.channels[index].staged -= moved;
+            discard_staged(inst, index);
+            notify_writer(inst, index, ((moved/width) as u32)<<4);
+        }
+    }
+}
+
+fn reserve_bytes(inst: ComponentInstance&, index: i64, n: i64, staged: bool = false) -> i64 {
     if inst.channels[index].length == 0 { inst.channels[index].first = inst.channel_bytes.len; }
     let pos = inst.channels[index].first+inst.channels[index].length;
     var end = inst.channel_bytes.len;
@@ -93,9 +179,10 @@ fn reserve_bytes(inst: ComponentInstance&, index: i64, n: i64) -> i64 {
     for i in inst.channels.len {
         if i != index && inst.channels[i].first >= pos { inst.channels[i].first += n; }
     }
-    inst.channels[index].length += n;
+    if staged { inst.channels[index].staged = n; }
+    else { inst.channels[index].length += n; }
     inst.buffered_items += n/stream_width(inst, index);
-    if n > 0 { notify_reader(inst, index); }
+    if n > 0 && !staged { notify_reader(inst, index); }
     return pos;
 }
 
@@ -120,7 +207,16 @@ fn relay_future(inst: ComponentInstance&, index: i64) {
         }
         inst.channels[i].reader = 0;
         inst.channels[i].read = WaitTarget {};
-        inst.channels[i].order = 0;
+        let _ = remove_events(inst.events, src.reader);
+        inst.channels[i].delivered = false;
+        if src.rendezvous {
+            inst.channels[i].rendezvous = false;
+            notify_writer(inst, i, 0);
+        }
+        if inst.channels[dest].reserved {
+            inst.channels[dest].reserved = false;
+            inst.buffered_items -= 1;
+        }
         inst.channels[i].forward = -1;
         inst.channels[dest].writer = 0;
         inst.channels[dest].write_set = 0;
@@ -145,6 +241,21 @@ fn forward_future(inst: ComponentInstance&, source: i64, target: i64) -> Compone
 }
 
 fn close_endpoint(inst: ComponentInstance&, index: i64, read: bool) {
+    let ch = inst.channels[index];
+    let _ = remove_events(inst.events, if read { ch.reader } else { ch.writer });
+    if ch.reserved {
+        inst.channels[index].reserved = false;
+        inst.buffered_items -= 1;
+    }
+    if ch.staged > 0 || ch.rendezvous {
+        discard_staged(inst, index);
+        inst.channels[index].rendezvous = false;
+        if read { notify_writer(inst, index, CHANNEL_DROPPED); }
+        else if ch.rendezvous {
+            inst.channels[index].ready = false;
+            inst.buffered_items -= 1;
+        }
+    }
     if read {
         consume_bytes(inst, index, inst.channels[index].length);
         if inst.channels[index].ready {
@@ -153,7 +264,7 @@ fn close_endpoint(inst: ComponentInstance&, index: i64, read: bool) {
         }
         inst.channels[index].reader = 0;
         inst.channels[index].read = WaitTarget {};
-        inst.channels[index].order = 0;
+        inst.channels[index].delivered = false;
     } else {
         inst.channels[index].writer = 0;
         inst.channels[index].write_set = 0;
@@ -163,12 +274,12 @@ fn close_endpoint(inst: ComponentInstance&, index: i64, read: bool) {
     inst.live_handles -= 1;
 }
 
-fn resolve_future(inst: ComponentInstance&, index: i64, value: ComponentVal) -> u32, ComponentError {
+fn resolve_future(inst: ComponentInstance&, index: i64, value: ComponentVal, rendezvous: bool = false) -> u32, ComponentError {
     let ch = inst.channels[index];
     if ch.reader == 0 { return CHANNEL_DROPPED, ComponentError {}; }
     if ch.ready || ch.consumed { return 0, canon_error("future already written"); }
     if value.ty != channel_element(inst, ch.ty) { return 0, canon_error("future payload type mismatch"); }
-    if channel_capacity(inst) <= 0 { return CHANNEL_BLOCKED, ComponentError {}; }
+    if !ch.reserved && channel_capacity(inst) <= 0 { return CHANNEL_BLOCKED, ComponentError {}; }
     // Keep the selected variant and its optional scalar detail outside
     // the transient child arena, which is rewound after canonical lowering.
     if value.first >= 0 {
@@ -193,10 +304,12 @@ fn resolve_future(inst: ComponentInstance&, index: i64, value: ComponentVal) -> 
     }
     inst.channels[index].value = value;
     inst.channels[index].ready = true;
+    if ch.reserved { inst.channels[index].reserved = false; }
+    else { inst.buffered_items += 1; }
+    inst.channels[index].rendezvous = rendezvous && ch.read.memory < 0;
     notify_reader(inst, index);
-    inst.buffered_items += 1;
     relay_future(inst, index);
-    return 0, ComponentError {};
+    return if inst.channels[index].rendezvous { CHANNEL_BLOCKED } else { 0 }, ComponentError {};
 }
 
 fn future_value(inst: ComponentInstance&, index: i64) -> ComponentVal {
@@ -214,6 +327,16 @@ fn future_value(inst: ComponentInstance&, index: i64) -> ComponentVal {
     return value;
 }
 
+fn consume_future(inst: ComponentInstance&, index: i64) {
+    if inst.channels[index].rendezvous {
+        inst.channels[index].rendezvous = false;
+        notify_writer(inst, index, 0);
+    }
+    inst.channels[index].ready = false;
+    inst.channels[index].consumed = true;
+    inst.buffered_items -= 1;
+}
+
 fn read_future(s: wrt::Store&, inst: ComponentInstance&, index: i64, mem: i64, ptr: u64) -> u32, ComponentError {
     let ch = inst.channels[index];
     if ch.consumed { return 0, canon_error("future already read"); }
@@ -228,9 +351,7 @@ fn read_future(s: wrt::Store&, inst: ComponentInstance&, index: i64, mem: i64, p
         if e.kind != ComponentErrorKind.None { return 0, e; }
         if next.ty != 0 { return 0, canon_error("unsupported future payload"); }
     }
-    inst.channels[index].ready = false;
-    inst.channels[index].consumed = true;
-    inst.buffered_items -= 1;
+    consume_future(inst, index);
     return 0, ComponentError {};
 }
 
@@ -239,6 +360,40 @@ fn pump_stream<H>(inst: ComponentInstance&, index: i64, n: i64) -> ComponentErro
     let args: ComponentVal[0] = [];
     var out = ComponentVal {};
     return H(event, args, &out);
+}
+
+// Host byte writes may stage a slice. A canonical write lifts at most one
+// blocked item, so it never transfers ownership of an unaccepted suffix.
+fn stream_write_plan(inst: const ComponentInstance&, index: i64, count: i64, guest: bool) -> i64, bool, ComponentError {
+    let ch = inst.channels[index];
+    if ch.staged > 0 { return 0, false, component_error(ComponentErrorKind.Resource, "stream writable end already has a pending write"); }
+    let global = channel_capacity(inst);
+    if global <= 0 { return 0, false, component_error(ComponentErrorKind.LimitExceeded, "async buffered item limit exceeded"); }
+    let width = stream_width(inst, index);
+    var room = ch.capacity-ch.length/width;
+    if ch.read.memory >= 0 {
+        if !ch.delivered { room += ch.read.count; }
+        else {
+            for ev in inst.events {
+                if ev.channel == index && ev.handle == ch.reader { room += (ev.payload>>4) as i64; break; }
+            }
+        }
+    }
+    let n = if count < global { count } else { global };
+    if room <= 0 { return if guest { 1 } else { n }, true, ComponentError {}; }
+    return if n < room { n } else { room }, false, ComponentError {};
+}
+
+fn readable_bytes(ch: Channel) -> i64 {
+    return if ch.length == 0 { ch.staged } else { ch.length };
+}
+
+fn finish_stream_read(inst: ComponentInstance&, index: i64, n: i64) {
+    if inst.channels[index].length == 0 {
+        // A zero-capacity stream delivers directly from the staged write.
+        discard_staged(inst, index);
+        notify_writer(inst, index, ((n/stream_width(inst, index)) as u32)<<4);
+    } else { consume_bytes(inst, index, n); }
 }
 
 fn transfer_stream<H>(s: wrt::Store&, inst: ComponentInstance&, index: i64, read: bool,
@@ -252,11 +407,20 @@ fn transfer_stream<H>(s: wrt::Store&, inst: ComponentInstance&, index: i64, read
         let e = pump_stream(inst, index, count, H);
         if e.kind != ComponentErrorKind.None { return 0, e; }
     }
-    let available = if read { inst.channels[index].length/width } else { channel_capacity(inst) };
-    if available == 0 {
-        return if read && inst.channels[index].writer == 0 { CHANNEL_DROPPED } else { CHANNEL_BLOCKED }, ComponentError {};
+    var n = count;
+    var staged = false;
+    if read {
+        let available = readable_bytes(inst.channels[index])/width;
+        if available == 0 {
+            return if inst.channels[index].writer == 0 { CHANNEL_DROPPED } else { CHANNEL_BLOCKED }, ComponentError {};
+        }
+        if n > available { n = available; }
+    } else {
+        let accepted, blocked, e = stream_write_plan(inst, index, count, true);
+        if e.kind != ComponentErrorKind.None { return 0, e; }
+        n = accepted;
+        staged = blocked;
     }
-    let n = if count < available { count } else { available };
     let bytes = n*width;
     let range = check_range(s, mem, ptr, bytes as u64, width);
     if range.kind != ComponentErrorKind.None { return 0, range; }
@@ -264,10 +428,11 @@ fn transfer_stream<H>(s: wrt::Store&, inst: ComponentInstance&, index: i64, read
         let first = inst.channels[index].first;
         let err = wrt::mem_write_slice(s, mem as u32, ptr, inst.channel_bytes[first..first+bytes]);
         if !wtype::err_is_ok(err) { return 0, runtime_error(err); }
-        consume_bytes(inst, index, bytes);
+        finish_stream_read(inst, index, bytes);
     } else {
-        let start = reserve_bytes(inst, index, bytes);
+        let start = reserve_bytes(inst, index, bytes, staged);
         for i in bytes { inst.channel_bytes[start+i] = wrt::mem_read_u8(s, mem as u32, ptr+(i as u64)); }
+        if staged { return CHANNEL_BLOCKED, ComponentError {}; }
         if ch.host != 0 && ch.host_reads {
             let e = pump_stream(inst, index, n, H);
             if e.kind != ComponentErrorKind.None { return 0, e; }
@@ -294,7 +459,7 @@ fn pull_item<H>(inst: ComponentInstance&, index: i64, wait: bool = true) -> Comp
 
 fn pull_bytes<H>(inst: ComponentInstance&, index: i64, count: i64, bytes: u8[>..]&) -> u32, ComponentError {
     let ch = inst.channels[index];
-    if ch.reader == 0 || ch.host_reads || count < 0 || stream_width(inst, index) != 1 {
+    if ch.reader == 0 || ch.host_reads || ch.read.memory >= 0 || count < 0 || stream_width(inst, index) != 1 {
         return 0, canon_error("invalid byte stream read");
     }
     if count == 0 { return 0, ComponentError {}; }
@@ -303,20 +468,19 @@ fn pull_bytes<H>(inst: ComponentInstance&, index: i64, count: i64, bytes: u8[>..
         if e.kind != ComponentErrorKind.None { return 0, e; }
     }
     let current = inst.channels[index];
-    if current.length == 0 { return if current.writer == 0 { CHANNEL_DROPPED } else { CHANNEL_BLOCKED }, ComponentError {}; }
-    let n = if current.length > count { count } else { current.length };
+    let available = readable_bytes(current);
+    if available == 0 { return if current.writer == 0 { CHANNEL_DROPPED } else { CHANNEL_BLOCKED }, ComponentError {}; }
+    let n = if available > count { count } else { available };
     bytes.append(inst.channel_bytes[current.first..current.first+n]);
-    consume_bytes(inst, index, n);
+    finish_stream_read(inst, index, n);
     return (n as u32)<<4, ComponentError {};
 }
 
 fn take_future(inst: ComponentInstance&, index: i64) -> ComponentVal, ComponentError {
     let ch = inst.channels[index];
-    if !ch.ready || ch.reader == 0 { return ComponentVal {}, canon_error("future is not ready"); }
+    if !ch.ready || ch.reader == 0 || ch.read.memory >= 0 { return ComponentVal {}, canon_error("future is not ready"); }
     let value = future_value(inst, index);
-    inst.channels[index].ready = false;
-    inst.channels[index].consumed = true;
-    inst.buffered_items -= 1;
+    consume_future(inst, index);
     return value, ComponentError {};
 }
 
@@ -327,11 +491,11 @@ fn push_bytes<H>(inst: ComponentInstance&, index: i64, data: const u8[:]) -> u32
     }
     if ch.reader == 0 { return CHANNEL_DROPPED, ComponentError {}; }
     if data.len == 0 { return 0, ComponentError {}; }
-    let room = channel_capacity(inst);
-    if room <= 0 { return CHANNEL_BLOCKED, ComponentError {}; }
-    let n = if data.len < room { data.len } else { room };
-    let start = reserve_bytes(inst, index, n);
+    let n, staged, plan = stream_write_plan(inst, index, data.len, false);
+    if plan.kind != ComponentErrorKind.None { return 0, plan; }
+    let start = reserve_bytes(inst, index, n, staged);
     for i in n { inst.channel_bytes[start+i] = data[i]; }
+    if staged { return CHANNEL_BLOCKED, ComponentError {}; }
     if ch.host != 0 {
         let e = pump_stream(inst, index, n, H);
         if e.kind != ComponentErrorKind.None { return 0, e; }
@@ -344,6 +508,8 @@ fn close_stream<H>(inst: ComponentInstance&, index: i64, read: bool) -> Componen
     if (if read { ch.reader } else { ch.writer }) == 0 || (ch.host != 0 && ch.host_reads == read) {
         return canon_error("invalid stream endpoint");
     }
+    if !read && ch.staged != 0 { return component_error(ComponentErrorKind.Resource, "cannot drop stream writable handle while a write is pending"); }
+    if read && ch.read.memory >= 0 && !ch.delivered { return component_error(ComponentErrorKind.Resource, "cannot drop stream readable handle while a read is pending"); }
     close_endpoint(inst, index, read);
     if ch.host != 0 { return pump_stream(inst, index, 0, H); }
     return ComponentError {};

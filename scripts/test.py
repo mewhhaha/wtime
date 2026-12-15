@@ -62,7 +62,10 @@ def build_linux_test(tmp: Path, name: str, goosew: str, bootstrap: str, *,
 ASYNC_COMPONENTS = [
     ROOT / "tests/fixtures/component/async" / f"{name}.wasm"
     for name in ("builtins", "callback", "rollback", "realloc", "nested", "wait", "double-inc")
-] + [ROOT / "tests/fixtures/wasi/p3-task.wasm"]
+] + [ROOT / "tests/fixtures/wasi/p3-task.wasm"] + [
+    ROOT / "tests/fixtures/component/async" / name
+    for name in ("task-void.wasm", "task-cancel.wasm", "callback-wait.wasm", "callback-yield.wasm")
+]
 
 
 def check_native_async(tmp: Path, harness: Path, runner: Path) -> None:

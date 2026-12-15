@@ -1,0 +1,113 @@
+// Reference-only comparison for the additional guests in test_component_async.goose.
+// Link directly to the checkout supplied to check_precompiled.py.
+use std::future::Future;
+use std::task::{Context, Poll, Waker};
+use wtime_aot_host::{Config, Engine, Store};
+use wtime_component_host::{
+    AsyncComponentRuntime, ComponentErrorKind, ComponentVal, NativeComponent,
+    NativeComponentLinker, ValType, component_error_kind,
+};
+
+fn task_resolutions(bytes: &[u8], cancel: bool) {
+    let guest = wtime_component::Component::from_binary(bytes).unwrap();
+    let runtime = wtime_runtime::Engine::new(wtime_runtime::Config::default()).unwrap();
+    let mut interpreter = wtime_runtime::Store::new(&runtime);
+    let raw = wtime_component::ComponentLinker::new(&runtime)
+        .instantiate(&mut interpreter, &guest)
+        .unwrap();
+
+    let engine = Engine::new(&Config::new()).unwrap();
+    let component = NativeComponent::from_binary(&engine, bytes).unwrap();
+    let linker = NativeComponentLinker::<()>::new(&engine);
+    let mut store = Store::new(&engine, ());
+    let native = linker.instantiate(&mut store, &component).unwrap();
+    let rt = AsyncComponentRuntime::new();
+    for name in ["missing", "double-ret", "ok-void"] {
+        let expected = match (name, cancel) {
+            ("missing", _) => {
+                "async lifted function exited without calling task.return or task.cancel"
+            }
+            ("double-ret", false) => {
+                "canon task.return called more than once for the active async task"
+            }
+            ("double-ret", true) => {
+                "canon task.cancel called after task already returned or cancelled"
+            }
+            (_, true) => "async lifted task was cancelled via task.cancel",
+            (_, false) => "",
+        };
+        let result = raw.call(&mut interpreter, name, &[]);
+        if expected.is_empty() {
+            assert_eq!(result.unwrap(), None);
+        } else {
+            let error = result.unwrap_err();
+            let kind = if name == "double-ret" {
+                ComponentErrorKind::Runtime
+            } else {
+                ComponentErrorKind::CanonicalAbi
+            };
+            assert_eq!(error.kind, kind);
+            assert_eq!(error.message, expected);
+        }
+        for result in [
+            native.call(&mut store, name, &[]),
+            rt.block_on(native.call_async(&mut store, name, &[])),
+        ] {
+            if expected.is_empty() {
+                assert_eq!(result.unwrap(), None);
+            } else {
+                let error = result.unwrap_err();
+                assert_eq!(
+                    component_error_kind(&error),
+                    Some(ComponentErrorKind::CanonicalAbi)
+                );
+                assert_eq!(
+                    error.to_string().lines().next().unwrap(),
+                    format!("CanonicalAbi: {expected}")
+                );
+            }
+        }
+    }
+}
+
+fn delayed_callback(bytes: &[u8]) {
+    let engine = Engine::new(&Config::new()).unwrap();
+    let component = NativeComponent::from_binary(&engine, bytes).unwrap();
+    let linker = NativeComponentLinker::<()>::new(&engine);
+    let mut store = Store::new(&engine, ());
+    let inst = linker.instantiate(&mut store, &component).unwrap();
+    let mut cx = Context::from_waker(Waker::noop());
+    for delay in [0, 2] {
+        let (reader, writer) = inst
+            .async_state()
+            .lock()
+            .unwrap()
+            .future_new(Some(ValType::U32))
+            .unwrap();
+        let args = [ComponentVal::Future(reader)];
+        let mut call = Box::pin(inst.call_async(&mut store, "run-cb", &args));
+        for _ in 0..=delay {
+            assert!(call.as_mut().poll(&mut cx).is_pending());
+        }
+        {
+            let mut table = inst.async_state().lock().unwrap();
+            table
+                .future_write(writer, Some(ComponentVal::U32(9876)))
+                .unwrap();
+            table.future_drop_writable(writer).unwrap();
+        }
+        let Poll::Ready(result) = call.as_mut().poll(&mut cx) else {
+            panic!("callback remained parked after delivery");
+        };
+        assert_eq!(result.unwrap(), Some(ComponentVal::U32(9880)));
+        assert_eq!(inst.async_state().lock().unwrap().live_handles(), 0);
+    }
+}
+
+fn main() {
+    task_resolutions(include_bytes!("task-void.wasm"), false);
+    task_resolutions(include_bytes!("task-cancel.wasm"), true);
+    delayed_callback(include_bytes!("callback-wait.wasm"));
+    delayed_callback(include_bytes!("callback-yield.wasm"));
+    println!("Rust matched 18 task resolutions and four delayed callbacks");
+}
