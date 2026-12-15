@@ -10,7 +10,7 @@ No Rust toolchain required to build wtime · Zero external C/LLVM runtime depend
 
 ## Architecture
 
-Everything in `wtime` lives under `src/` in pure Goose with flat arenas (`root struct`), zero garbage collector, and zero `unsafe`:
+The runtime and tools in `src/` use Goose arenas (`root struct`). The runtime manages the guest’s WebAssembly GC heap.
 
 | Module / Binary | Entrypoint | Role |
 | --- | --- | --- |
@@ -49,7 +49,7 @@ On Linux x64 the `build/wtime-run`, `build/wtime-wasi-run` and `build/wtime-wasi
 # Type-check all Goose targets
 python3 -B scripts/build.py --check-only
 
-# Compile all eight tools and the development probe via goosew + previous wtime-aot
+# Compile all eleven entrypoints with goosew and the previous wtime-aot
 python3 -B scripts/build.py --goosew /path/to/goosew --wtime-aot /path/to/prev-wtime-aot
 
 # Run the full end-to-end verification suite

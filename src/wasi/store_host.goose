@@ -28,10 +28,12 @@ fn append_command_failure(error: u8[>..]&, status: i64, frame: const u8[:]) {
 }
 
 fn native_start(m: const wdec::Module&, meta: const waot::StoreMeta&, code: const waot::StoreCode&,
-    files: Preview1Files&, s: wrt::Store&, memories: NativeMemory[>..]&, fibers: FiberStore&, frame: u8[>..]&, limits: wrt::ExecutionLimits, error: u8[>..]&, interrupt: u64, lane: CommandLane, children: i64[>..]&, started: bool&) -> i32 {
+    files: Preview1Files&, s: wrt::Store&, memories: NativeMemory[>..]&, fibers: FiberStore&, storage: u8[>..]&, limits: wrt::ExecutionLimits, error: u8[>..]&, interrupt: u64, lane: CommandLane, children: i64[>..]&, started: bool&) -> i32 {
     if meta.ctx_bytes > 67108864 { error.append("invalid native Store context size"); return 1; }
     let bounds = native_bounds(m,meta);
-    frame.resize(bounds.size,0);
+    storage.resize(bounds.size+15,0);
+    let begin = native_frame_padding(storage);
+    let frame = storage[begin..begin+bounds.size];
     if !native_layout(m,meta,code,s,0,frame,error) { return 1; }
     if !fiber_link(fibers,m,meta,code,binary::u64le(frame,304)) { error.append("invalid continuation signature"); return 1; }
     var indices: u32[>..] = [];
@@ -40,7 +42,7 @@ fn native_start(m: const wdec::Module&, meta: const waot::StoreMeta&, code: cons
         error.append("cannot bind shared memory import");
         return 1;
     }
-    let invalid = map_memories(m,meta,s,frame,0,bounds,memories,indices);
+    let invalid = map_memories(m,meta,s,frame,begin,bounds,memories,indices);
     if invalid.len != 0 { error.append(invalid); return 1; }
     for ex in m.exports {
         if ex.kind == wtype::ExternalKind.Memory && wdec::mod_slice(m,ex.name) == "memory" {
@@ -67,9 +69,9 @@ fn native_start(m: const wdec::Module&, meta: const waot::StoreMeta&, code: cons
     var maps: u8[>..] = [];
     var pins: u64[>..] = [];
     var trace = NativeTrace { layouts,tags,fields,roots,images,maps,pins };
-    if meta.gc { trace_register(trace,m,meta,code,meta.canon,0,bounds.tables,bounds.elements); }
+    if meta.gc { trace_register(trace,m,meta,code,meta.canon,begin,bounds.tables,bounds.elements); }
     fn get_fibers() -> FiberStore { return fibers; }
-    let init = native_call(frame,0,frame.len,s,memories,code.init,0,wrt::HOST_WASI,trace,get_fibers) { k,id =>
+    let init = native_call(storage,begin,begin+bounds.size,s,memories,code.init,0,wrt::HOST_WASI,trace,get_fibers) { k,id =>
         command_dispatch(lane,limits,files,s,children,k,id)
     };
     if s.wasi_exited { error.clear(); return s.wasi_exit_code; }
@@ -102,7 +104,7 @@ fn native_start(m: const wdec::Module&, meta: const waot::StoreMeta&, code: cons
             started = true;
             let _ = wrt::view_atomic(lane.pending,0,8,1,1,0);
         }
-        let status = native_call(frame,0,frame.len,s,memories,code.exports[slot],func,wrt::HOST_WASI,trace,get_fibers) { k,id =>
+        let status = native_call(storage,begin,begin+bounds.size,s,memories,code.exports[slot],func,wrt::HOST_WASI,trace,get_fibers) { k,id =>
             command_dispatch(lane,limits,files,s,children,k,id)
         };
         if child && !s.wasi_exited && status != 0 {
@@ -162,7 +164,7 @@ fn native_instance(m: const wdec::Module&, meta: const waot::StoreMeta&, code: c
         join_children(children,true);
     }
     release_fibers(fibers);
-    if frame.len >= CTX { release_exceptions(frame); }
+    if frame.len >= CTX { release_exceptions(frame[native_frame_padding(frame)..]); }
     release_memories(memories);
     return status;
 }

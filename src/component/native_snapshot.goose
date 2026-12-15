@@ -59,7 +59,8 @@ fn capture_native_snapshot(s: const wrt::Store&, inst: const ComponentInstance&,
         if !wtype::err_is_ok(err) { return runtime_error(err); }
         snap.lengths.push(mem.byte_len);
     }
-    snap.context.append(inst.native_frames[wwasi::CTX+SNAPSHOT_HEADER..wwasi::CTX+(meta.ctx_bytes as i64)]);
+    let context = inst.native_offsets[0]+wwasi::CTX;
+    snap.context.append(inst.native_frames[context+SNAPSHOT_HEADER..context+(meta.ctx_bytes as i64)]);
     wrt::sha256(raw,snap.fingerprint);
     return ComponentError {};
 }

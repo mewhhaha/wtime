@@ -9,6 +9,7 @@ import subprocess
 import tempfile
 
 from build import build_c_library
+from test import build_linux_test
 from check_native_scalars import ROOT, KINDS, Val, bindings, build_store_client, message, replay, serialize
 
 TYPES = (*KINDS, "v128")
@@ -133,7 +134,8 @@ def compile_images(path, cases):
     return images, rejected
 
 
-def rust_replay(client, case, images):
+def store_replay(client, case, images):
+    goose = client.suffix == ".elf"
     lines = []
     actions = []
     for cmd in json.loads(case.read_text())["commands"]:
@@ -141,27 +143,52 @@ def rust_replay(client, case, images):
             path = case.parent / cmd["filename"]
             dest = path.with_suffix(".cwasm")
             dest.write_bytes(images[path])
-            lines.append("module\t" + dest.name)
+            if goose:
+                lines.append("instantiate\t" + str(dest))
+                actions.append(None)
+            else:
+                lines.append("module\t" + dest.name)
         elif cmd["type"] == "register":
             lines.append("register\t" + cmd["as"])
         elif "action" in cmd:
             action = cmd["action"]
-            args = [v["type"] + ":" + str(int.from_bytes(pack(v), "little")) for v in action["args"]]
+            args = []
+            for v in action["args"]:
+                bits = int.from_bytes(pack(v), "little")
+                if goose and v["type"] == "v128":
+                    args.append(f"v128:{bits % (1 << 64)}:{bits >> 64}")
+                else:
+                    args.append(f'{v["type"]}:{bits}')
             lines.append("\t".join(["invoke", action["field"], str(len(expected_results(cmd))), *args]))
             actions.append(cmd)
-    p = subprocess.run([client], cwd=case.parent, input="\n".join(lines)+"\n", text=True,
-                       stdout=subprocess.PIPE, check=True, timeout=60)
+    data = "\n".join(lines)+"\n"
+    if goose:
+        script = case.with_suffix(".commands")
+        script.write_text(data)
+        argv = [client, "--allow-files", case.parent, "--", "--allow-precompiled", "--script", script]
+        data = None
+    else:
+        argv = [client]
+    p = subprocess.run(argv, cwd=case.parent, input=data, text=True, capture_output=True, timeout=60)
+    assert p.returncode == 0, (case.name, p.returncode, p.stderr, p.stdout[-200:])
     for result, cmd in zip(p.stdout.splitlines(), actions, strict=True):
+        if cmd is None:
+            assert result == "ok", (case.name, result)
+            continue
         if cmd["type"] == "assert_trap":
             assert result == "trap " + cmd["text"], (case.name, cmd["line"], result)
             continue
         ok, *values = result.split()
         assert ok == "ok", (case.name, cmd["line"], result)
         for word, value in zip(values, expected_results(cmd), strict=True):
-            kind, bits = word.split(":")
-            raw = int(bits).to_bytes(16 if kind == "v128" else 8, "little")
+            kind, bits = word.split(":", 1)
+            if goose and kind == "v128":
+                low, high = map(int, bits.split(":"))
+                raw = low.to_bytes(8, "little") + high.to_bytes(8, "little")
+            else:
+                raw = int(bits).to_bytes(16 if kind == "v128" else 8, "little")
             assert kind == value["type"] and check_value(cmd, raw, value), (case.name, cmd["line"], word, value)
-    return len(actions)
+    return len(actions) - actions.count(None)
 
 
 def link_globals(lib, engine, case, images):
@@ -193,14 +220,17 @@ def link_globals(lib, engine, case, images):
         lib.wtime_store_delete(store)
 
 
-def exchange(lib, client, cases, images):
+def exchange(lib, client, direct, cases, images):
     err = c.c_void_p()
     engine = lib.wtime_engine_new(None, c.byref(err))
     counts = Counter()
     reference = 0
     try:
         for case in cases:
-            reference += rust_replay(client, case, images)
+            n = store_replay(client, case, images)
+            direct_count = store_replay(direct, case, images)
+            assert direct_count == n
+            reference += n
             if case.stem == "simd_linking":
                 link_globals(lib, engine, case, images)
                 counts["modules"] += 2
@@ -208,11 +238,69 @@ def exchange(lib, client, cases, images):
                 counts.update(replay(lib, engine, case, images, load=True, call=invoke))
     finally:
         lib.wtime_engine_delete(engine)
-    print(f"Rust Store passed {reference} actions. Goose Store passed {counts['passed']} "
+    print(f"Rust and Goose Stores passed {reference} actions each. Goose C bridge passed {counts['passed']} "
           f"of {counts['actions']} with {counts['modules']} modules.")
     assert counts["modules"] == len(images) and not counts["failures"]
     assert counts["passed"] == counts["actions"] == reference
     return reference
+
+
+def callback_image(tmp, producer, conf, name, source):
+    wat = tmp / f"{name}.wat"
+    wasm = wat.with_suffix(".wasm")
+    wat.write_text(source)
+    subprocess.run([conf, "encode", wat, "-o", wasm], check=True)
+    case = wat.with_suffix(".json")
+    case.write_text(json.dumps({"commands": [{"type": "module", "filename": wasm.name}]}))
+    images, _ = compile_images(producer, [case])
+    image = wat.with_suffix(".cwasm")
+    image.write_bytes(images[wasm])
+    return image
+
+
+def wide_callback(tmp, producer, client, conf):
+    # Reuse the nine-argument/five-result case from store_suite.rs through
+    # a native import and export. The ninth vector spills to the stack.
+    params = " ".join(["v128"]*9)
+    results = " ".join(["v128"]*5)
+    loads = " ".join(f"local.get {i}" for i in range(9))
+    source = f"""(module
+      (type $sig (func (param {params}) (result {results})))
+      (import "host" "wide" (func $callback (type $sig)))
+      (func (export "wide") (type $sig) {loads} call $callback))"""
+    image = callback_image(tmp, producer, conf, "wide", source)
+    args = [f"v128:{i}:{(i+1) << 8}" for i in range(9)]
+    bad = "\t".join(["invoke", "wide", "5"] + ["v128:0:0"]*9)
+    good = "\t".join(["invoke", "wide", "5", *args])
+    p = subprocess.run([client, "--allow-files", tmp, "--", "--allow-precompiled",
+                        "wide-import", f"instantiate\t{image}", *([bad, good]*3)],
+                       text=True, capture_output=True, timeout=30)
+    expected = ["ok"] + ["trap test host trap", "ok " + " ".join(args[4:])]*3
+    assert not p.returncode and p.stdout.splitlines() == expected, (p.returncode, p.stdout, p.stderr)
+    print("Native v128 host callback recovered after all three traps")
+
+
+def window_callback(tmp, producer, client, conf):
+    # A child stack needs copies in both directions. The i64 prefix
+    # places a vector across the 512-byte transfer window.
+    signature = "i64" + " v128"*33
+    vectors = " ".join(f"(v128.const i64x2 {i} {i+100})" for i in range(33))
+    source = f"""(module
+      (type $func (func (result {signature})))
+      (type $cont (cont $func))
+      (import "host" "echo" (func $echo (param {signature}) (result {signature})))
+      (elem declare func $child)
+      (func $child (type $func) (result {signature})
+        (call $echo (i64.const 99) {vectors}))
+      (func (export "run") (result {signature})
+        (cont.new $cont (ref.func $child)) (resume $cont)))"""
+    image = callback_image(tmp, producer, conf, "window", source)
+    p = subprocess.run([client, "--allow-files", tmp, "--", "--allow-precompiled",
+                        "window-import", f"instantiate\t{image}", "invoke\trun\t34"],
+                       text=True, capture_output=True, timeout=30)
+    expected = "ok i64:99" + "".join(f" v128:{i}:{i+100}" for i in range(33))
+    assert not p.returncode and p.stdout.splitlines() == ["ok", expected], (p.returncode, p.stdout, p.stderr)
+    print("Child stack preserved all 536 bytes through the host callback")
 
 
 def named_memories(path, data):
@@ -276,22 +364,25 @@ def main():
         subprocess.run(["wast2json", "--enable-all", ROOT / "tests/fixtures/c-api/simd.wast",
                         "-o", extra], check=True)
         client = build_store_client(args.rust_store, tmp, "simd")
+        direct = build_linux_test(tmp, "memory_links", args.goosew, args.wtime_aot)
         bridge = tmp / "simd.so"
-        (tmp / "cache").mkdir()
+        (tmp / "cache").mkdir(exist_ok=True)
         build_c_library(args.goosew, args.wtime_aot, "-O2", tmp / "cache", bridge,
                         entrypoint=str(ROOT / "tests/fixtures/c-api/simd.goose"))
         lib = simd_bindings(bridge)
         rust = args.rust_store / "tools/wtime-c-api/target/debug/libwtime_c_api.so"
         for producer in (rust, args.library):
+            wide_callback(tmp, producer, direct, args.library.parent / "wtime-conformance")
+            window_callback(tmp, producer, direct, args.library.parent / "wtime-conformance")
             images, rejected = compile_images(producer, cases)
             assert len(images) == 474 and rejected == {"invalid": 669, "text excluded": 511}
-            passed = exchange(lib, client, cases, images)
+            passed = exchange(lib, client, direct, cases, images)
             assert passed == 24335
             images, _ = compile_images(producer, relaxed)
-            passed = exchange(lib, client, relaxed, images)
+            passed = exchange(lib, client, direct, relaxed, images)
             assert len(images) == 8 and passed == 70
             images, _ = compile_images(producer, [extra])
-            passed = exchange(lib, client, [extra], images)
+            passed = exchange(lib, client, direct, [extra], images)
             assert len(images) == 3 and passed == 12
             for host in (rust, args.library):
                 named_memories(host, images[tmp / "additional.0.wasm"])

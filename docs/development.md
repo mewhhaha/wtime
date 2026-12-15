@@ -693,7 +693,7 @@ The [Linux x64 host emitter](../src/aot/x64_host.goose) supports WASI stdin, std
 
 The [x64 emitter](../src/aot/x64_simd.goose) uses SSE2 and scalar instructions for standard and relaxed SIMD. Vector arguments and results share the eight floating-point argument and result registers in each direction. Store ABI 5 aligns vector spills to 16 bytes. The host value buffers pack vectors into two adjacent words without padding. A defined vector global uses its own 16-byte cell. Imports point to the provider’s cell.
 
-After fetching the locked Core scripts and building the original Rust C API in debug mode, use WABT 1.0.42 and the same bootstrap tools as for the Goose build. The [comparison](../scripts/check_native_simd.py) uses a [Goose test client](../tests/fixtures/c-api/simd.goose) and a [Rust client](../tests/fixtures/c-api/simd.rs.in) linked to the original Store. The public C value type remains scalar. A separate public call checks the unsupported vector return error.
+After fetching the locked Core scripts and building the original Rust C API in debug mode, use WABT 1.0.42 and the same bootstrap tools as for the Goose build. The [comparison](../scripts/check_native_simd.py) runs each image through the [Goose native embedding](../src/test_memory_links.goose), the [Goose C test adapter](../tests/fixtures/c-api/simd.goose) and a [Rust client](../tests/fixtures/c-api/simd.rs.in) linked to the original Store. The public C value type remains scalar. A separate public call checks the unsupported vector return error.
 
 ```sh
 python3 -B scripts/check_native_simd.py --rust-store "$RUST" --goosew "$GOOSEW" \
@@ -703,6 +703,10 @@ python3 -B scripts/check_native_simd.py --rust-store "$RUST" --goosew "$GOOSEW" 
 The original Goose compiler accepted 61 of 474 valid modules in the 59 locked SIMD scripts. Those modules contained just 60 of 24,335 actions. After implementing comparisons and floating-point operations, 20,714 actions passed. Lane operations brought the count to 21,404, integer lowering to 24,202 and vector globals to 24,335. The final module needed multiple memories and had no invocations.
 
 Both compilers now build all 474 modules plus all eight from the seven relaxed SIMD scripts. Both Stores passed **24,335 SIMD actions** including 54 traps and **70 relaxed actions** with each compiler’s output. The comparison checks each lane, including permitted NaN classes, and accepts only complete alternatives listed for relaxed operations. Each compiler rejected 669 invalid binaries. The native comparison excludes 509 malformed and two invalid text cases covered by the conformance runner.
+
+The direct embedding used to reject exports with vector parameters or results. They account for 24,198 of the 24,405 actions. The [Store host](../src/wasi/store_machine.goose) now packs both vector halves and aligns each module context to 16 bytes. Five scripts with Rust-generated images previously failed when a SIMD instruction used an unaligned scratch slot. Both the Preview 1 and component hosts reserve alignment space before publishing addresses.
+
+A callback takes nine vectors and returns the last five. It recovers after three host traps with the original error text. Another callback echoes an i64 and 33 vectors from a continuation. The 536 bytes include a vector crossing the 512-byte copy boundary in each direction. Both tests passed with each compiler’s output.
 
 [Additional cases](../tests/fixtures/c-api/simd.wast) check 12 actions covering two private memories, mixed scalar and vector spills, branch and drop widths and four relaxed conversions. Both standalone compilers pass a [mixed global test](../tests/fixtures/c-api/vector-start.wat) that previously trapped in Goose. These Store counts do not measure standalone execution, other architectures or vectors in managed arrays and structs.
 

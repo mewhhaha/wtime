@@ -66,11 +66,32 @@ fn native_params(m: const wdec::Module&, at: i64, n: i64, sig: wtype::Span, allo
         if kind == wtype::ValKind.I64 && code == 1 { continue; }
         if kind == wtype::ValKind.F32 && code == 2 { continue; }
         if kind == wtype::ValKind.F64 && code == 3 { continue; }
+        if kind == wtype::ValKind.V128 && code == 4 { continue; }
         if allow_funcs && code == 1 && kind == wtype::ValKind.Ref &&
             waot::store_function_ref(m,m.val_types[at+i].ref_type.heap) { continue; }
         return false;
     }
     return true;
+}
+
+// ABI 5 packs each vector into two consecutive words without padding.
+fn native_value_bytes(types: const wtype::ValType[:]) -> i64 {
+    var bytes = types.len*8;
+    for ty in types { if ty.kind == wtype::ValKind.V128 { bytes += 8; } }
+    return bytes;
+}
+
+fn write_native_value(dst: u8[:], at: i64, v: wtype::Value) -> i64 {
+    put64(dst,at,v.lo);
+    if v.kind != wtype::ValKind.V128 { return 8; }
+    put64(dst,at+8,v.hi);
+    return 16;
+}
+
+fn read_native_value(src: const u8[:], at: i64, kind: wtype::ValKind) -> wtype::Value {
+    let lo = binary::u64le(src,at);
+    if kind == wtype::ValKind.V128 { return wtype::val_v128(lo,binary::u64le(src,at+8)); }
+    return native_value(kind,lo);
 }
 
 // Trampolines pass raw scalar bits. Keep the Wasm kind when returning
@@ -174,6 +195,13 @@ fn native_tail_bytes(m: const wdec::Module&) -> i64 {
     return 16*spill;
 }
 
+// ABI 5 code can use aligned SSE memory operands in the module
+// context. Compute padding only after the arena has reached its final size.
+fn native_frame_padding(storage: u8[:]) -> i64 {
+    let base = native_store_frame(storage);
+    return if base > 0 { (-base)&15 } else { 0 };
+}
+
 fn native_bounds(m: const wdec::Module&, meta: const waot::StoreMeta&, shared: bool = false,
                  peer_tail: i64 = 0) -> FrameBounds {
     let local = native_tail_bytes(m);
@@ -195,7 +223,7 @@ fn native_bounds(m: const wdec::Module&, meta: const waot::StoreMeta&, shared: b
     let tags = limit;
     limit += 4*(m.imported_tags+m.tags.len);
     let elements = (limit+15)& -16;
-    let tail = elements+(meta.elem_bytes as i64)+(if meta.gc && !shared { GC_RESERVE } else { 0 });
+    let tail = elements+(((meta.elem_bytes as i64)+15)& -16)+(if meta.gc && !shared { GC_RESERVE } else { 0 });
     let floor = tail+(if local > peer_tail { local } else { peer_tail })+waot::STORE_CALL_BYTES;
     return FrameBounds { canon,refs,funcs,hosts,memories,tables,tags,elements,tail,floor,floor+STACK_BYTES+16 };
 }
@@ -505,7 +533,7 @@ fn sync_memories(s: wrt::Store&, memories: const NativeMemory[:], write: i64) ->
     return true;
 }
 
-fn native_callback<H>(frames: u8[>..]&, begin: i64, end: i64, s: wrt::Store&, memories: const NativeMemory[:], expected_kind: u32) -> bool {
+fn native_callback<H>(frames: u8[>..]&, begin: i64, end: i64, s: wrt::Store&, memories: const NativeMemory[:], expected_kind: u32, failure: wtype::Error&) -> bool {
     let f = frames[begin..end];
     let addr = binary::u64le(f,264);
     if addr >= (s.funcs.len as u64) { return false; }
@@ -525,24 +553,33 @@ fn native_callback<H>(frames: u8[>..]&, begin: i64, end: i64, s: wrt::Store&, me
     var buffer: u8[512] = [0;512];
     let args = (input-base) as! i64;
     let results = (output-base) as! i64;
+    let input_bytes = native_value_bytes(s.host_val_types[func.host_params_start..func.host_params_start+func.host_params_len]);
+    let output_bytes = native_value_bytes(s.host_val_types[func.host_results_start..func.host_results_start+func.host_results_len]);
     if child {
         if input < floor || input > ceiling || output < floor || output > ceiling ||
-            ceiling-input < (8*func.host_params_len) as u64 || ceiling-output < (8*func.host_results_len) as u64 { return false; }
-    } else if !binary::range_ok(f,args,8*func.host_params_len) || !binary::range_ok(f,results,8*func.host_results_len) { return false; }
+            ceiling-input < (input_bytes as u64) || ceiling-output < (output_bytes as u64) { return false; }
+    } else if !binary::range_ok(f,args,input_bytes) || !binary::range_ok(f,results,output_bytes) { return false; }
     if !sync_memories(s,memories,0) { return false; }
     let top = s.stack.len;
+    var consumed: i64 = 0;
+    var window = -buffer.len;
     for i in func.host_params_len {
-        let at = (8*i)%buffer.len;
-        if child && at == 0 {
-            let left = 8*(func.host_params_len-i);
+        let kind = s.host_val_types[func.host_params_start+i].kind;
+        let size: i64 = if kind == wtype::ValKind.V128 { 16 } else { 8 };
+        // Restart the window at this value if a vector would straddle it.
+        if child && consumed+size > window+buffer.len {
+            window = consumed;
+            let left = input_bytes-consumed;
             let n = if left < buffer.len { left } else { buffer.len };
-            if native_store_sync_page(buffer[..n],(input as i64)+8*i,0) != 0 {
+            if native_store_sync_page(buffer[..n],(input as i64)+consumed,0) != 0 {
                 s.stack.resize(top,wtype::Value {});
                 return false;
             }
         }
-        let bits = if child { binary::u64le(buffer,at) } else { binary::u64le(f,args+8*i) };
-        s.stack.push(native_value(s.host_val_types[func.host_params_start+i].kind,bits));
+        let v = if child { read_native_value(buffer,consumed-window,kind) }
+            else { read_native_value(f,args+consumed,kind) };
+        s.stack.push(v);
+        consumed += size;
     }
     if s.budget.has_fuel { s.budget.fuel = binary::u64le(f,232); }
     // Only the active host call may publish a throw. The ABI uses a
@@ -552,6 +589,8 @@ fn native_callback<H>(frames: u8[>..]&, begin: i64, end: i64, s: wrt::Store&, me
     let current = frames[begin..end];
     if s.budget.has_fuel { put64(current,232,s.budget.fuel); }
     if !wtype::err_is_ok(err) {
+        failure = err;
+        s.stack.resize(top,wtype::Value {});
         put64(current,128,0);
         return false;
     }
@@ -563,19 +602,31 @@ fn native_callback<H>(frames: u8[>..]&, begin: i64, end: i64, s: wrt::Store&, me
         put64(current,336,255);
         return sync_memories(s,memories,1);
     }
-    if s.stack.len != top+func.host_results_len { return false; }
+    if s.stack.len != top+func.host_results_len {
+        s.stack.resize(top,wtype::Value {});
+        return false;
+    }
+    for i in func.host_results_len {
+        if s.stack[top+i].kind != s.host_val_types[func.host_results_start+i].kind {
+            s.stack.resize(top,wtype::Value {});
+            return false;
+        }
+    }
     put64(current,336,0);
+    var written: i64 = 0;
     if child {
-        for v,i in s.stack[top..] {
-            let at = (8*i)%buffer.len;
-            put64(buffer,at,v.lo);
-            if at+8 == buffer.len || i+1 == func.host_results_len {
-                if native_store_sync_page(buffer[..at+8],(output as i64)+8*i-at,1) != 0 { return false; }
+        var used: i64 = 0;
+        for v in s.stack[top..] {
+            used += write_native_value(buffer,used,v);
+            if used+16 > buffer.len || written+used == output_bytes {
+                if native_store_sync_page(buffer[..used],(output as i64)+written,1) != 0 { return false; }
+                written += used;
+                used = 0;
             }
         }
         put64(current,CTX+40,floor);
     } else {
-        for v,i in s.stack[top..] { put64(current,results+8*i,v.lo); }
+        for v in s.stack[top..] { written += write_native_value(current,results+written,v); }
     }
     s.stack.resize(top,wtype::Value {});
     return sync_memories(s,memories,1);
@@ -644,6 +695,12 @@ fn paused_guest_pc(f: const u8[:]) -> u64 {
 }
 
 fn native_call<GetFibers,H>(frames: u8[>..]&, begin: i64, end: i64, s: wrt::Store&, memories: const NativeMemory[:], entry: u64, func: u64, kind: u32, trace: NativeTrace&) -> i64 {
+    var failure = wtype::err_ok();
+    return native_call_with_error(frames,begin,end,s,memories,entry,func,kind,trace,failure,GetFibers,H);
+}
+
+fn native_call_with_error<GetFibers,H>(frames: u8[>..]&, begin: i64, end: i64, s: wrt::Store&,
+    memories: const NativeMemory[:], entry: u64, func: u64, kind: u32, trace: NativeTrace&, failure: wtype::Error&) -> i64 {
     if !sync_memories(s,memories,1) { return 0x7fff0005; }
     put64(frames[begin..end],296,entry);
     put64(frames[begin..end],312,func);
@@ -667,7 +724,7 @@ fn native_call<GetFibers,H>(frames: u8[>..]&, begin: i64, end: i64, s: wrt::Stor
         }
         else if result == -2 { put64(frames[begin..end],336,native_grow(frames,begin,s,memories)); }
         else if result != -1 { break; }
-        else if !native_callback(frames,begin,end,s,memories,kind,H) {
+        else if !native_callback(frames,begin,end,s,memories,kind,failure,H) {
             let f = frames[begin..end];
             put64(f,344,paused_guest_pc(f));
             put64(f,336,0x7fff0001);

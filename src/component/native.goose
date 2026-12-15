@@ -151,11 +151,15 @@ fn native_modules(eng: wrt::Engine&, inst: ComponentInstance&, bytes: const u8[:
     let available = (budget-size)/ROOT_STACK;
     if available == 0 && order.len > 0 { return link_error("native Store frame limit exceeded"); }
     let slots = if parked+leaf < available { parked+leaf } else { available };
-    inst.native_stack_base = size;
-    inst.native_offsets.push(0);
-    let bytes_needed = size+slots*ROOT_STACK;
+    // A Goose byte arena may begin on an eight-byte boundary. Reserve
+    // alignment space before publishing pointers, then keep every frame
+    // (including the context's vector scratch area) aligned to 16 bytes.
+    let bytes_needed = size+slots*ROOT_STACK+15;
     for i in bytes_needed/4096 { inst.native_frames.append(zeros); }
     inst.native_frames.append(zeros[..bytes_needed%4096]);
+    let first = wwasi::native_frame_padding(inst.native_frames);
+    inst.native_stack_base = first+size;
+    inst.native_offsets.push(first);
     inst.native_busy.resize(order.len,false);
     return ComponentError {};
 }
@@ -276,7 +280,7 @@ fn native_import_links(eng: const wrt::Engine&, s: const wrt::Store&, inst: Comp
             // The producer or an earlier importer can grow the table in a
             // start function. Read its ABI 5 descriptor at link time, even
             // for a re-export whose handle refers to a different frame.
-            let offset = table.ptr-inst.native_layouts[0].base;
+            let offset = table.ptr-inst.native_layouts[0].base+(inst.native_offsets[0] as u64);
             if offset+24 > (inst.native_frames.len as u64) || table.ptr < inst.native_layouts[0].base {
                 return link_error("invalid native table descriptor");
             }
@@ -331,12 +335,11 @@ fn native_import_links(eng: const wrt::Engine&, s: const wrt::Store&, inst: Comp
 
 fn requires_native_peer(m: const wdec::Module&, ty: wtype::SubTypeRec) -> bool {
     for j in ty.start1..ty.start1+ty.len1 {
-        if m.val_types[j].kind == wtype::ValKind.Ref || m.val_types[j].kind == wtype::ValKind.V128 { return true; }
+        if m.val_types[j].kind == wtype::ValKind.Ref { return true; }
     }
     for j in ty.start2..ty.start2+ty.len2 {
         let v = m.val_types[j];
-        if v.kind == wtype::ValKind.V128 ||
-            (v.kind == wtype::ValKind.Ref && !waot::store_function_ref(m,v.ref_type.heap)) { return true; }
+        if v.kind == wtype::ValKind.Ref && !waot::store_function_ref(m,v.ref_type.heap) { return true; }
     }
     return false;
 }
@@ -433,7 +436,7 @@ fn bind_native_with<Prepare,Initialize>(eng: wrt::Engine&, s: wrt::Store&, inst:
         return link_error(message);
     }
     // All frames in the same component use the first frame's wait queue.
-    wwasi::put64(f,432,binary::u64le(f,wwasi::CTX+144)-(pos as u64)+440);
+    wwasi::put64(f,432,binary::u64le(f,wwasi::CTX+144)-((pos-inst.native_offsets[0]) as u64)+440);
     wwasi::put64(f,wwasi::CTX+40,binary::u64le(f,wwasi::CTX+144)+(bounds.floor as u64));
     inst.native_offsets.push(pos+extent);
     inst.native_layouts.push(NativeFrame { binary::u64le(f,wwasi::CTX+144),bounds.floor,bounds.hosts,m.imported_funcs,false });
@@ -629,8 +632,15 @@ fn native_export<H>(s: wrt::Store&, inst: ComponentInstance&, id: u32) -> wtype:
     // put nested argument/result buffers below its saved registers.
     var parked: u8[104] = [0;104];
     let func = s.funcs[ex.handle];
-    let input_bytes = 8*func.host_params_len;
-    let bytes = input_bytes+8*func.host_results_len;
+    let base = s.stack.len-func.host_params_len;
+    if base < 0 { return wtype::err_new(wtype::ErrorKind.Host,"missing native argument"); }
+    for v,i in s.stack[base..] {
+        if v.kind != s.host_val_types[func.host_params_start+i].kind {
+            return wtype::err_new(wtype::ErrorKind.Host,"wrong native argument type");
+        }
+    }
+    let input_bytes = wwasi::native_value_bytes(s.host_val_types[func.host_params_start..func.host_params_start+func.host_params_len]);
+    let bytes = input_bytes+wwasi::native_value_bytes(s.host_val_types[func.host_results_start..func.host_results_start+func.host_results_len]);
     if bytes > waot::STORE_CALL_BYTES { return wtype::err_new(wtype::ErrorKind.ResourceLimit,"native call buffer exhausted"); }
     var offset = inst.native_offsets[ex.index+1]-at-waot::STORE_CALL_BYTES;
     if nested {
@@ -643,8 +653,8 @@ fn native_export<H>(s: wrt::Store&, inst: ComponentInstance&, id: u32) -> wtype:
     }
     let args = layout.base+(offset as u64);
     if nested { wwasi::put64(f,288,args); }
-    let base = s.stack.len-func.host_params_len;
-    for i in func.host_params_len { wwasi::put64(f,offset+8*i,s.stack[base+i].lo); }
+    var arg_at = offset;
+    for v in s.stack[base..] { arg_at += wwasi::write_native_value(f,arg_at,v); }
     s.stack.resize(base,wtype::Value {});
     wwasi::put64(f,320,args);
     wwasi::put64(f,328,args+(input_bytes as u64));
@@ -658,7 +668,9 @@ fn native_export<H>(s: wrt::Store&, inst: ComponentInstance&, id: u32) -> wtype:
     fn get_fibers() -> wwasi::FiberStore { return native_fibers(inst); }
     var trace = native_trace(inst);
     if !nested { inst.native_depth += 1; }
-    let result = wwasi::native_call(inst.native_frames,at,end,s,inst.native_memories,ex.trampoline,ex.code,wrt::HOST_COMPONENT,trace,get_fibers,H);
+    var failure = wtype::err_ok();
+    let result = wwasi::native_call_with_error(inst.native_frames,at,end,s,inst.native_memories,
+        ex.trampoline,ex.code,wrt::HOST_COMPONENT,trace,failure,get_fibers,H);
     if !nested { inst.native_depth -= 1; }
     let finished = inst.native_frames[at..end];
     let pc = binary::u64le(finished,344);
@@ -679,6 +691,7 @@ fn native_export<H>(s: wrt::Store&, inst: ComponentInstance&, id: u32) -> wtype:
         attach_callback_trace(inst,ex,pc);
         return wtype::err_new(wtype::ErrorKind.Host,inst.error.message);
     }
+    if result == 0x7fff0001 && !wtype::err_is_ok(failure) { return failure; }
     if result != 0 {
         var msg: u8[>..] = [];
         format(msg,wwasi::native_trap(result),"\nwasm backtrace:\n    0: module[",ex.module_id,"]+0x");
@@ -686,13 +699,16 @@ fn native_export<H>(s: wrt::Store&, inst: ComponentInstance&, id: u32) -> wtype:
         format(msg," - func[",ex.func_index,"] \x60",inst.bindings.names[ex.name.start..ex.name.end],"\x60+0x0\n");
         return wtype::err_new(wtype::ErrorKind.Host,msg);
     }
+    var result_at = offset+input_bytes;
     for i in func.host_results_len {
-        let bits = binary::u64le(finished,offset+input_bytes+8*i);
         let vt = s.host_val_types[func.host_results_start+i];
         if vt.kind != wtype::ValKind.Ref {
-            s.stack.push(wwasi::native_value(vt.kind,bits));
+            s.stack.push(wwasi::read_native_value(finished,result_at,vt.kind));
+            result_at += if vt.kind == wtype::ValKind.V128 { 16 } else { 8 };
             continue;
         }
+        let bits = binary::u64le(finished,result_at);
+        result_at += 8;
         // Never expose a native code pointer as a Store handle.
         if bits == 0 && vt.ref_type.nullable {
             s.stack.push(wtype::val_default(vt));
@@ -749,12 +765,13 @@ fn collect_native_store(inst: ComponentInstance&) -> wtype::Error {
     var trace = native_trace(inst);
     var fs = native_fibers(inst);
     let capacity = if inst.native_heap == 0 { 0 } else { wwasi::GC_HEAP_BYTES };
-    wwasi::put64(inst.native_frames,0,inst.native_cursor);
+    let first = inst.native_offsets[0];
+    wwasi::put64(inst.native_frames,first,inst.native_cursor);
     var e = wwasi::Evacuation {};
-    if wwasi::compact_native(trace,inst.native_frames,0,capacity,fs,wwasi::CollectionSite.Idle,e) != 0 {
+    if wwasi::compact_native(trace,inst.native_frames,first,capacity,fs,wwasi::CollectionSite.Idle,e) != 0 {
         return wtype::err_new(wtype::ErrorKind.Host,"native collection failed");
     }
-    inst.native_cursor = binary::u64le(inst.native_frames,0);
+    inst.native_cursor = binary::u64le(inst.native_frames,first);
     wwasi::fiber_sweep(fs,e.marked);
     return wtype::err_ok();
 }

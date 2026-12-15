@@ -126,11 +126,30 @@ fn invoke_reference(s: wrt::Store&, inst: wcomp::ComponentInstance&, id: u32, ar
 fn main() {
     let argv = args();
     if argv.len < 3 || argv[1] != "--allow-precompiled" { exit(2); }
+    // Large scripts exceed the process argument limit. Retain the same
+    // command boundaries in both input modes.
+    var commands: u8[>..] = [];
+    var lines: wtype::Span[>..] = [];
+    if argv.len == 4 && argv[2] == "--script" {
+        if !read_file(argv[3],commands) { exit(4); }
+        var start: i64 = 0;
+        for ch,i in commands {
+            if ch == '\n' { lines.push(wtype::Span { start,i }); start = i+1; }
+        }
+        if start < commands.len { lines.push(wtype::Span { start,commands.len }); }
+    } else {
+        for arg in argv[2..] {
+            let start = commands.len;
+            commands.append(arg);
+            lines.push(wtype::Span { start,commands.len });
+        }
+    }
     var bytes: u8[>..] = [];
     var version: u8[>..] = [];
     waot::store_version(waot::StoreProfile {},version);
     var images: waot::ModuleImage[>..] = [];
-    for line in argv[2..] {
+    for span in lines {
+        let line = commands[span.start..span.end];
         var at: i64 = 0;
         if word(line,at) != "instantiate" { continue; }
         var raw: u8[>..] = [];
@@ -204,6 +223,25 @@ fn main() {
             print("host throw");
             return wcomp::throw_native_values(inst,host_tag,payload);
         }
+        if addr == 6 {
+            // Echo a mixed signature from a continuation, including the
+            // vector which starts eight bytes before the window boundary.
+            assert(s.stack.len == 34 && s.stack[0] == wtype::val_i64(99));
+            for i in 33 {
+                assert(s.stack[i+1] == wtype::val_v128(i as u64,(i+100) as u64));
+            }
+            return wtype::err_ok();
+        }
+        if addr == 5 {
+            // Same signature and recovery contract as the Rust wide callback.
+            assert(s.stack.len == 9);
+            if s.stack[0] == wtype::val_v128(0,0) {
+                return wtype::err_new(wtype::ErrorKind.Host,"test host trap");
+            }
+            for i in 5 { s.stack[i] = s.stack[i+4]; }
+            s.stack.resize(5,wtype::Value {});
+            return wtype::err_ok();
+        }
         if addr != 1 || s.stack.len != 2 { return reject(kind,addr); }
         let result = wtype::val_as_i32(s.stack[0])*10+wtype::val_as_i32(s.stack[1]);
         s.stack.clear();
@@ -211,12 +249,22 @@ fn main() {
         return wtype::err_ok();
     }
     var held = wcomp::NativeException {};
-    for line in argv[2..] {
+    for span in lines {
+        let line = commands[span.start..span.end];
         var at: i64 = 0;
         let op = word(line,at);
         if op == "gc-import" {
             let err = wrt::store_add_host_func(eng,s,"env",word(line,at),wrt::HOST_COMPONENT,0,[],[]);
             if !wtype::err_is_ok(err) { exit(21); }
+        } else if op == "window-import" {
+            var types: wtype::ValType[34] = [wtype::vt_v128();34];
+            types[0] = wtype::vt_i64();
+            let err = wrt::store_add_host_func(eng,s,"host","echo",wrt::HOST_COMPONENT,6,types,types);
+            assert(wtype::err_is_ok(err));
+        } else if op == "wide-import" {
+            let types: wtype::ValType[9] = [wtype::vt_v128();9];
+            let err = wrt::store_add_host_func(eng,s,"host","wide",wrt::HOST_COMPONENT,5,types,types[..5]);
+            assert(wtype::err_is_ok(err));
         } else if op == "vector-import" {
             let item,ok = wrt::store_lookup_link(s,"peer","value");
             assert(ok && item.kind == wtype::ExternalKind.Tag);
@@ -324,7 +372,7 @@ fn main() {
             let pos = wcomp::binding_index(inst.bindings,group,word(line,at),wcomp::CORE_GLOBAL,false);
             if pos < 0 { exit(20); }
             let cell = inst.native_globals[inst.bindings.members[pos].index].cell;
-            let offset = (cell-inst.native_layouts[0].base) as i64;
+            let offset = inst.native_offsets[0]+((cell-inst.native_layouts[0].base) as i64);
             show_reference(inst,binary::u64le(inst.native_frames,offset),false);
         } else if op == "invoke" || op == "inspect" {
             let field = word(line,at);
@@ -341,6 +389,12 @@ fn main() {
             s.stack.clear();
             while at < line.len {
                 let arg = word(line,at);
+                if arg.len > 5 && arg[..5] == "v128:" {
+                    let sep = find(arg[5..],":")+5;
+                    if sep < 6 { exit(9); }
+                    s.stack.push(wtype::val_v128(number(arg[5..sep]),number(arg[sep+1..])));
+                    continue;
+                }
                 let bits = number(arg[4..]);
                 if arg[..4] == "i32:" { s.stack.push(wtype::val_u32(bits as u32)); }
                 else if arg[..4] == "i64:" { s.stack.push(wtype::val_u64(bits)); }
@@ -350,10 +404,18 @@ fn main() {
             }
             if s.stack.len != func.host_params_len { exit(10); }
             let err = wcomp::native_export(s,inst,func.host_id,callback);
-            if !wtype::err_is_ok(err) { print("trap ",first_line(err.msg)); continue; }
+            if !wtype::err_is_ok(err) {
+                if err.msg == "test host trap" { assert(s.stack.len == 0); }
+                print("trap ",first_line(err.msg));
+                continue;
+            }
             var result: u8[>..] = [];
             result.append("ok");
             for v in s.stack {
+                if v.kind == wtype::ValKind.V128 {
+                    format(result," v128:",v.lo,":",v.hi);
+                    continue;
+                }
                 if v.kind == wtype::ValKind.Ref {
                     if v.ref_val.kind == wtype::RefKind.Null { result.append(" funcref:null"); }
                     else if v.ref_val.kind == wtype::RefKind.Func { result.append(" funcref:nonnull"); }
