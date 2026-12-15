@@ -751,6 +751,7 @@ pub(super) fn try_outline_c_function(
                 outer_br_slots: BTreeMap::new(),
             }),
             budget,
+            local_bounds: BTreeMap::new(),
             over: false,
         };
 
@@ -1011,6 +1012,7 @@ pub(super) fn try_outline_c_function(
         used_table_oob: false,
         used_tr_label: false,
         outline: None,
+        local_bounds: BTreeMap::new(),
         budget,
         over: false,
     };

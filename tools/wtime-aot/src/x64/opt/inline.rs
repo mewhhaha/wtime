@@ -897,6 +897,7 @@ fn clone_callee_into_caller(
                 },
                 Op::MemSize => Op::MemSize,
                 Op::MemSizeIdx(m) => Op::MemSizeIdx(m),
+                Op::MemByteLen(m) => Op::MemByteLen(m),
                 Op::MemGrow(a) => Op::MemGrow(map_v(a)),
                 Op::MemGrowIdx { mem, delta } => Op::MemGrowIdx {
                     mem,
@@ -907,11 +908,13 @@ fn clone_callee_into_caller(
                     kind,
                     addr,
                     offset,
+                    checked,
                 } => Op::LoadMem {
                     mem,
                     kind,
                     addr: map_v(addr),
                     offset,
+                    checked,
                 },
                 Op::StoreMem {
                     mem,

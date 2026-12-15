@@ -48,7 +48,7 @@ pub(super) fn c_zero(t: ValType) -> Res<&'static str> {
         ValType::I64 => "0LL",
         ValType::F32 => "0.0f",
         ValType::F64 => "0.0",
-        ValType::V128 => "((wt_v128)0)",
+        ValType::V128 => "WT_V128_ZERO",
         ValType::Ref(_) => "0ULL",
     })
 }

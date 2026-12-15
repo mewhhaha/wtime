@@ -795,6 +795,7 @@ pub(super) fn run_licm_with_guarded_preheader(
                                 kind,
                                 addr,
                                 offset,
+                                ..
                             } => {
                                 if let Some(end) = offset.checked_add(kind.bytes()) {
                                     record_bound(mem, addr, end);
@@ -897,6 +898,7 @@ pub(super) fn run_licm_with_guarded_preheader(
                             kind,
                             addr,
                             offset,
+                            ..
                         } => {
                             let is_host_ro = mem != 0
                                 && module

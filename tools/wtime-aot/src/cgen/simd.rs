@@ -86,7 +86,7 @@ pub(super) fn emit(module: &Module, e: &mut CEmitter, ml: &str, insn: &Instructi
             let bytes: [u8; 16] = bytes.as_ref().try_into().map_err(|_| "v128.const")?;
             let lo = u64::from_le_bytes(bytes[..8].try_into().unwrap());
             let hi = u64::from_le_bytes(bytes[8..].try_into().unwrap());
-            e.push_plain(V128, format!("(((wt_v128){hi}ULL << 64) | {lo}ULL)"));
+            e.push_plain(V128, format!("WT_V128_PAIR({lo}ULL, {hi}ULL)"));
             Ok(())
         }
         0xfd0d => {
@@ -139,18 +139,17 @@ pub(super) fn emit(module: &Module, e: &mut CEmitter, ml: &str, insn: &Instructi
                 )
             } else {
                 let (v, _) = e.pop()?;
-                let x = format!("(({v}) >> {})", bits * lane);
-                let expr = match op {
-                    0xfd15 => format!("(int32_t)(int8_t)({x})"),
-                    0xfd16 => format!("(int32_t)(uint8_t)({x})"),
-                    0xfd18 => format!("(int32_t)(int16_t)({x})"),
-                    0xfd19 => format!("(int32_t)(uint16_t)({x})"),
-                    0xfd1b => format!("(int32_t)(uint32_t)({x})"),
-                    0xfd1d => format!("(int64_t)(uint64_t)({x})"),
-                    0xfd1f => format!("wt_f32_bits((uint32_t)({x}))"),
-                    _ => format!("wt_f64_bits((uint64_t)({x}))"),
+                let (expr, max_u32) = match op {
+                    0xfd15 => (format!("(int32_t)(wt_as_i8({v})[{lane}])"), None),
+                    0xfd16 => (format!("(int32_t)(wt_as_u8({v})[{lane}])"), Some(255)),
+                    0xfd18 => (format!("(int32_t)(wt_as_i16({v})[{lane}])"), None),
+                    0xfd19 => (format!("(int32_t)(wt_as_u16({v})[{lane}])"), Some(65535)),
+                    0xfd1b => (format!("(int32_t)(wt_as_u32({v})[{lane}])"), None),
+                    0xfd1d => (format!("(int64_t)(wt_as_u64({v})[{lane}])"), None),
+                    0xfd1f => (format!("(wt_as_f32({v})[{lane}])"), None),
+                    _ => (format!("(wt_as_f64({v})[{lane}])"), None),
                 };
-                e.push(ty, &expr)
+                e.push_bounded(ty, &expr, None, max_u32)
             }
         }
         _ => {
@@ -167,9 +166,19 @@ pub(super) fn emit(module: &Module, e: &mut CEmitter, ml: &str, insn: &Instructi
                 }
                 _ => V128,
             };
-            e.push(
+            let max_u32 = match op {
+                0xfd53 | 0xfd63 | 0xfd83 | 0xfda3 | 0xfdc3 => Some(1),
+                0xfd64 => Some(65535),
+                0xfd84 => Some(255),
+                0xfda4 => Some(15),
+                0xfdc4 => Some(3),
+                _ => None,
+            };
+            e.push_bounded(
                 ty,
                 &format!("wt_simd_{:02x}({})", op & 255, args.join(", ")),
+                None,
+                max_u32,
             )
         }
     }
@@ -212,7 +221,7 @@ fn emit_memory(module: &Module, e: &mut CEmitter, ml: &str, insn: &Instruction) 
     } else {
         None
     };
-    let (addr, _) = e.pop()?;
+    let (addr, _, da) = e.pop_dep()?;
     let trap = e.trap_oob_goto();
     let is64 = memory == 0 && module.memory64;
     if !is64 && offset > u32::MAX as u64 {
@@ -235,9 +244,24 @@ fn emit_memory(module: &Module, e: &mut CEmitter, ml: &str, insn: &Instruction) 
         8 => ("wt_u64u", "uint64_t", "tm64"),
         _ => ("wt_u128u", "wt_v128", "tm128"),
     };
+    let mem0_inbounds = memory == 0
+        && !module.memory64
+        && da.max_u32.is_some_and(|max_a| {
+            u64::from(max_a)
+                .checked_add(offset)
+                .and_then(|ea| ea.checked_add(bytes as u64))
+                .is_some_and(|end| end <= module.min_bytes as u64)
+        });
     let (mem_base, mem_len, load_macro, store_macro) = if memory == 0 {
         if is64 {
             ("mb".to_string(), ml.to_string(), "WT_L64", "WT_S64")
+        } else if mem0_inbounds {
+            (
+                "mb".to_string(),
+                ml.to_string(),
+                "WT_L_INBOUNDS",
+                "WT_S_INBOUNDS",
+            )
         } else {
             ("mb".to_string(), ml.to_string(), "WT_L", "WT_S")
         }
@@ -255,7 +279,13 @@ fn emit_memory(module: &Module, e: &mut CEmitter, ml: &str, insn: &Instruction) 
     if is_store {
         let v = vector.unwrap();
         let value = if let Some(lane) = lane {
-            format!("({raw_ty})(({v}) >> {})", 8 * bytes * usize::from(lane))
+            let tag = match bytes {
+                1 => "u8",
+                2 => "u16",
+                4 => "u32",
+                _ => "u64",
+            };
+            format!("(wt_as_{tag}({v})[{lane}])")
         } else {
             v
         };
@@ -267,7 +297,7 @@ fn emit_memory(module: &Module, e: &mut CEmitter, ml: &str, insn: &Instruction) 
     let result = match op {
         0xfd01..=0xfd06 => {
             let extend = ["87", "89", "a7", "a9", "c7", "c9"][(op - 0xfd01) as usize];
-            format!("wt_simd_{extend}((wt_v128){raw})")
+            format!("wt_simd_{extend}(WT_V128_PAIR({raw}, 0ULL))")
         }
         0xfd07..=0xfd0a => format!("wt_simd_splat({}, {raw})", 8 * bytes),
         0xfd54..=0xfd57 => format!(
@@ -276,7 +306,8 @@ fn emit_memory(module: &Module, e: &mut CEmitter, ml: &str, insn: &Instruction) 
             8 * bytes,
             lane.unwrap()
         ),
-        _ => format!("(wt_v128){raw}"),
+        0xfd5c | 0xfd5d => format!("WT_V128_PAIR({raw}, 0ULL)"),
+        _ => raw.to_string(),
     };
     e.push(ValType::V128, &result)
 }

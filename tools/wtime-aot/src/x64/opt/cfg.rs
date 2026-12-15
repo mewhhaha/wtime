@@ -728,6 +728,7 @@ pub(super) fn rewrite_op_uses_with<F: Fn(&mut Val)>(op: &mut Op, pool: &mut [Val
         | Op::GlobalGet(_)
         | Op::MemSize
         | Op::MemSizeIdx(_)
+        | Op::MemByteLen(_)
         | Op::DataDrop(_)
         | Op::ElemDrop(_)
         | Op::TableSize(_)
@@ -1089,6 +1090,7 @@ pub(super) fn remap_op_uses_map(op: &mut Op, val_map: &HashMap<Val, Val>) {
         | Op::GlobalGet(_)
         | Op::MemSize
         | Op::MemSizeIdx(_)
+        | Op::MemByteLen(_)
         | Op::DataDrop(_)
         | Op::ElemDrop(_)
         | Op::TableSize(_)

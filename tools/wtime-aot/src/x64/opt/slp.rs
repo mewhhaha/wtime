@@ -3348,7 +3348,8 @@ pub(super) fn slp_fuse_byte_mask32(ir: &mut IrFunc, module: &X64Module) -> bool 
                         kind: LoadKind::V128,
                         addr,
                         offset,
-                    } => Some((vii, mem, addr, offset, false)),
+                        checked,
+                    } => Some((vii, mem, addr, offset, checked)),
                     _ => None,
                 }
             };

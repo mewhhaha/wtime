@@ -177,11 +177,60 @@ pub(super) fn emit_c_numeric(e: &mut CEmitter, op: u16) -> Res<()> {
     };
     let b = if arity == 2 { Some(e.pop_dep()?) } else { None };
     let (a, _, da) = e.pop_dep()?;
+    let (ac, am) = (da.const_u32, da.max_u32);
+    let (bc, bm) = b
+        .as_ref()
+        .map_or((None, None), |(_, _, db)| (db.const_u32, db.max_u32));
     let mut expr = tmpl.replace("{a}", &a);
     let mut dep = da;
     if let Some((b, _, db)) = b {
         expr = expr.replace("{b}", &b);
         dep = dep.union(&db);
+    } else {
+        dep.const_u32 = None;
+        dep.max_u32 = None;
+    }
+    if out_t == I32 {
+        match op {
+            0x45..=0x66 => {
+                dep.max_u32 = Some(1);
+            }
+            0x67..=0x69 => {
+                dep.max_u32 = Some(32);
+            }
+            0x6a => {
+                dep.const_u32 = ac.zip(bc).map(|(x, y)| x.wrapping_add(y));
+                dep.max_u32 = am.zip(bm).and_then(|(x, y)| x.checked_add(y));
+            }
+            0x6c => {
+                dep.const_u32 = ac.zip(bc).map(|(x, y)| x.wrapping_mul(y));
+                dep.max_u32 = am.zip(bm).and_then(|(x, y)| x.checked_mul(y));
+            }
+            0x71 => {
+                dep.const_u32 = ac.zip(bc).map(|(x, y)| x & y);
+                dep.max_u32 = match (am, bm) {
+                    (Some(x), Some(y)) => Some(x.min(y)),
+                    (Some(x), None) => Some(x),
+                    (None, Some(y)) => Some(y),
+                    (None, None) => None,
+                };
+            }
+            0x74 => {
+                if let Some(s) = bc {
+                    let sh = s & 31;
+                    dep.const_u32 = ac.map(|x| x.wrapping_shl(sh));
+                    dep.max_u32 = am.and_then(|x| (x <= (u32::MAX >> sh)).then_some(x << sh));
+                }
+            }
+            0x76 => {
+                if let Some(s) = bc {
+                    let sh = s & 31;
+                    dep.const_u32 = ac.map(|x| x.wrapping_shr(sh));
+                    dep.max_u32 = Some(am.unwrap_or(u32::MAX) >> sh);
+                }
+            }
+            _ => {}
+        }
     }
     e.push_pure(out_t, &expr, dep)
 }

@@ -349,7 +349,7 @@ pub(super) fn emit_c_load(module: &Module, e: &mut CEmitter, ml: &str, i: &Instr
     {
         return Err("memory load on another memory".into());
     }
-    let (a, _) = e.pop()?;
+    let (a, _, da) = e.pop_dep()?;
     let go = e.trap_oob_goto();
     let is64 = memory == 0 && module.memory64;
     if !is64 && offset > u32::MAX as u64 {
@@ -474,10 +474,22 @@ pub(super) fn emit_c_load(module: &Module, e: &mut CEmitter, ml: &str, i: &Instr
             op => return Err(format!("load {op:#x}")),
         };
     e.declare(raw_var, raw_ty);
+    let mem0_inbounds = memory == 0
+        && !module.memory64
+        && da.max_u32.is_some_and(|max_a| {
+            u64::from(max_a)
+                .checked_add(offset)
+                .and_then(|ea| ea.checked_add(bytes as u64))
+                .is_some_and(|end| end <= module.min_bytes as u64)
+        });
     if memory == 0 {
         if module.memory64 {
             e.line(&format!(
                 "WT_L64({bytes}ULL, {uty}, mb, {ml}, (uint64_t)({a}), {offset}ULL, {raw_var});"
+            ));
+        } else if mem0_inbounds {
+            e.line(&format!(
+                "WT_L_INBOUNDS({bytes}ULL, {uty}, mb, {ml}, (uint32_t)({a}), {offset}u, {raw_var});"
             ));
         } else {
             e.line(&format!(
@@ -490,7 +502,12 @@ pub(super) fn emit_c_load(module: &Module, e: &mut CEmitter, ml: &str, i: &Instr
             "WT_L_VIEW({bytes}ULL, {uty}, {base}, {len}, (uint32_t)({a}), {offset}u, {raw_var});"
         ));
     }
-    e.push(res_ty, &conv.replace("{}", raw_var))
+    let res_max = match i.opcode {
+        0x2d => Some(255),
+        0x2f => Some(65535),
+        _ => None,
+    };
+    e.push_bounded(res_ty, &conv.replace("{}", raw_var), None, res_max)
 }
 
 pub(super) fn emit_c_store(
@@ -506,7 +523,7 @@ pub(super) fn emit_c_store(
         return Err("memory store on non-writable memory".into());
     }
     let (v, _) = e.pop()?;
-    let (a, _) = e.pop()?;
+    let (a, _, da) = e.pop_dep()?;
     let go = e.trap_oob_goto();
     if (memory != 0 || !module.memory64) && offset > u32::MAX as u64 {
         e.line(go);
@@ -530,6 +547,15 @@ pub(super) fn emit_c_store(
     } else if module.memory64 {
         e.line(&format!(
             "WT_S64({bytes}ULL, {uty}, mb, {ml}, (uint64_t)({a}), {offset}ULL, {val_expr});"
+        ));
+    } else if da.max_u32.is_some_and(|max_a| {
+        u64::from(max_a)
+            .checked_add(offset)
+            .and_then(|ea| ea.checked_add(bytes as u64))
+            .is_some_and(|end| end <= module.min_bytes as u64)
+    }) {
+        e.line(&format!(
+            "WT_S_INBOUNDS({bytes}ULL, {uty}, mb, {ml}, (uint32_t)({a}), {offset}u, {val_expr});"
         ));
     } else {
         e.line(&format!(

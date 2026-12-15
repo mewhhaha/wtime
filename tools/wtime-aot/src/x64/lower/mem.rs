@@ -147,6 +147,46 @@ impl<'a> Lower<'a> {
     }
 
     /// Checks an extra-memory access and returns an x64 memory operand for it.
+    pub(super) fn emit_extra_mem_addr_checked(&mut self, mem: u32, addr: Val, offset: u64) -> Mem {
+        let ar = self.gp_read(addr, SCRATCH_GP2);
+        let index = if ar == SCRATCH_GP2 || self.is_upper32_zero(addr) {
+            ar
+        } else {
+            self.asm.mov_rr(false, SCRATCH_GP2, ar);
+            SCRATCH_GP2
+        };
+        let cached = self.alloc.cached_host_ro == Some(mem);
+        match i32::try_from(offset) {
+            Ok(disp) => {
+                let base = if cached {
+                    HOST_RO_BASE
+                } else {
+                    let desc_off = self.layout.mem_desc_off(mem);
+                    self.asm
+                        .mov_rm(true, SCRATCH_GP1, Mem::base_disp(Gp::R15, desc_off));
+                    SCRATCH_GP1
+                };
+                Mem::indexed(base, index, 1, disp)
+            }
+            Err(_) => {
+                if index != SCRATCH_GP2 {
+                    self.asm.mov_rr(false, SCRATCH_GP2, index);
+                }
+                self.asm.mov_ri64(SCRATCH_GP1, offset);
+                self.asm.add_rr(true, SCRATCH_GP2, SCRATCH_GP1);
+                let base = if cached {
+                    HOST_RO_BASE
+                } else {
+                    let desc_off = self.layout.mem_desc_off(mem);
+                    self.asm
+                        .mov_rm(true, SCRATCH_GP1, Mem::base_disp(Gp::R15, desc_off));
+                    SCRATCH_GP1
+                };
+                Mem::indexed(base, SCRATCH_GP2, 1, 0)
+            }
+        }
+    }
+
     pub(super) fn emit_extra_mem_addr(
         &mut self,
         mem: u32,
@@ -1203,9 +1243,18 @@ impl<'a> Lower<'a> {
                 kind,
                 addr,
                 offset,
+                checked,
             } => {
                 let r = res.unwrap();
-                let address = self.emit_extra_mem_addr(mem, addr, offset, kind.bytes());
+                let address = if checked
+                    && !self.layout.spectre_mitigations
+                    && !self.layout.is_store
+                    && !self.layout.mem_is64(mem)
+                {
+                    self.emit_extra_mem_addr_checked(mem, addr, offset)
+                } else {
+                    self.emit_extra_mem_addr(mem, addr, offset, kind.bytes())
+                };
                 self.emit_load_from_mem(r, kind, address);
             }
             Op::StoreMem {
@@ -1263,6 +1312,30 @@ impl<'a> Lower<'a> {
                     8 => self.asm.pextrq_mx(m, vr, lane),
                     _ => unreachable!(),
                 }
+            }
+            Op::MemByteLen(mem) => {
+                let r = res.unwrap();
+                let d = self.gp_write_reg(r);
+                if self.alloc.cached_host_ro == Some(mem) {
+                    self.asm.mov_rr(true, d, HOST_RO_LEN);
+                } else if self.layout.is_store {
+                    self.asm.mov_rm(
+                        true,
+                        SCRATCH_GP1,
+                        Mem::base_disp(Gp::R15, OFF_STORE_MEM_DESCS),
+                    );
+                    self.asm.mov_rm(
+                        true,
+                        SCRATCH_GP1,
+                        Mem::base_disp(SCRATCH_GP1, (mem as i32) * 8),
+                    );
+                    self.asm.mov_rm(true, d, Mem::base_disp(SCRATCH_GP1, 8));
+                } else {
+                    let desc_off = self.layout.mem_desc_off(mem);
+                    self.asm
+                        .mov_rm(true, d, Mem::base_disp(Gp::R15, desc_off + 8));
+                }
+                self.gp_commit(r, d);
             }
             Op::MemSizeIdx(mem) => {
                 let r = res.unwrap();

@@ -794,6 +794,15 @@ fn verify_inst_types(
             };
             expect_res(ir, bi, res, mty, "MemSizeIdx")?;
         }
+        Op::MemByteLen(mem) => {
+            if mem == 0 || (mem as usize) >= module.num_memories() {
+                return Err(format!(
+                    "verify_ir fn {} bb{bi}: bad MemByteLen {mem}",
+                    ir.func_index
+                ));
+            }
+            expect_res(ir, bi, res, Ty::I64, "MemByteLen")?;
+        }
         Op::ConstI64(_) => expect_res(ir, bi, res, Ty::I64, "ConstI64")?,
         Op::ConstF32(_) => expect_res(ir, bi, res, Ty::F32, "ConstF32")?,
         Op::ConstF64(_) => expect_res(ir, bi, res, Ty::F64, "ConstF64")?,

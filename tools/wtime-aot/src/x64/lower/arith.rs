@@ -2536,6 +2536,7 @@ impl<'a> Lower<'a> {
             | Op::V128LoadLaneMem { .. }
             | Op::V128StoreLaneMem { .. }
             | Op::MemSizeIdx(..)
+            | Op::MemByteLen(..)
             | Op::MemGrowIdx { .. }
             | Op::MemCopyIdx { .. }
             | Op::MemFillIdx { .. }

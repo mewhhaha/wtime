@@ -173,6 +173,7 @@ pub enum Op {
         kind: LoadKind,
         addr: Val,
         offset: u64,
+        checked: bool,
     },
     /// Multi-memory store targeting memory `mem >= 1`.
     StoreMem {
@@ -202,6 +203,8 @@ pub enum Op {
     },
     /// `memory.size m` for `m >= 1`.
     MemSizeIdx(u32),
+    /// Exact byte length of extra memory `m >= 1` (`Ty::I64`), used by host_ro loop-versioning guards.
+    MemByteLen(u32),
     /// `memory.grow m` for `m >= 1`.
     MemGrowIdx {
         mem: u32,
@@ -924,7 +927,7 @@ impl Op {
             | Op::MemGrow(_)
             | Op::MemCopy { .. }
             | Op::MemFill { .. }
-            | Op::LoadMem { .. }
+            | Op::LoadMem { checked: false, .. }
             | Op::StoreMem { .. }
             | Op::V128LoadLaneMem { .. }
             | Op::V128StoreLaneMem { .. }
@@ -1016,6 +1019,7 @@ impl Op {
             | Op::GlobalGet(_)
             | Op::MemSize
             | Op::MemSizeIdx(_)
+            | Op::MemByteLen(_)
             | Op::DataDrop(_)
             | Op::ElemDrop(_)
             | Op::TableSize(_)

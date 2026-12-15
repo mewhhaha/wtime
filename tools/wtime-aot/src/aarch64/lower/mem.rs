@@ -1584,6 +1584,7 @@ impl<'a> LowerA64<'a> {
                 kind,
                 addr,
                 offset,
+                checked: _,
             } => {
                 let r = res.unwrap();
                 if self.alloc.cached_host_ro == Some(mem)
@@ -1860,6 +1861,45 @@ impl<'a> LowerA64<'a> {
                     }
                     _ => return Err(format!("aarch64: invalid V128StoreLaneMem width {width}")),
                 }
+            }
+            Op::MemByteLen(mem) => {
+                let r = res.unwrap();
+                let d = self.gp_write_reg(r);
+                if self.alloc.cached_host_ro == Some(mem) {
+                    self.asm.mov_r(true, d, Reg::X23);
+                } else if self.layout.is_store {
+                    emit_load_off(
+                        &mut self.asm,
+                        Ty::I64,
+                        Some(SGP1),
+                        None,
+                        CTX_REG,
+                        OFF_STORE_MEM_DESCS,
+                        SGP3,
+                    );
+                    emit_load_off(
+                        &mut self.asm,
+                        Ty::I64,
+                        Some(SGP1),
+                        None,
+                        SGP1,
+                        (mem as i32) * 8,
+                        SGP3,
+                    );
+                    self.asm.ldr_uimm(true, d, SGP1, 8);
+                } else {
+                    let desc_off = self.layout.mem_desc_off(mem);
+                    emit_load_off(
+                        &mut self.asm,
+                        Ty::I64,
+                        Some(d),
+                        None,
+                        CTX_REG,
+                        desc_off + 8,
+                        SGP3,
+                    );
+                }
+                self.gp_commit(r, d);
             }
             Op::MemSizeIdx(mem) => {
                 let r = res.unwrap();

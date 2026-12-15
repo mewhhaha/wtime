@@ -9,8 +9,8 @@
 #include <arm_neon.h>
 #endif
 
-// Keep the scalar v128 ABI. Use vector types inside helpers so packed operations
-// stay packed even when automatic loop and SLP vectorization are disabled.
+// Use vector types for v128 and all packed operations so LLVM keeps values in
+// vector registers without XMM<->GP domain crossings.
 #define WT_SIMD_TYPE(tag, scalar) \
     typedef scalar wt_##tag __attribute__((vector_size(16))); \
     static inline wt_##tag wt_as_##tag(wt_v128 v) { \
@@ -26,10 +26,12 @@ WT_SIMD_TYPE(u16, uint16_t)
 WT_SIMD_TYPE(i32, int32_t)
 WT_SIMD_TYPE(u32, uint32_t)
 WT_SIMD_TYPE(i64, int64_t)
-WT_SIMD_TYPE(u64, uint64_t)
 WT_SIMD_TYPE(f32, float)
 WT_SIMD_TYPE(f64, double)
 #undef WT_SIMD_TYPE
+typedef uint64_t wt_u64 __attribute__((vector_size(16)));
+static inline wt_u64 wt_as_u64(wt_v128 v) { return (wt_u64)v; }
+static inline wt_v128 wt_from_u64(wt_u64 v) { return (wt_v128)v; }
 
 static inline wt_v128 wt_simd_splat(unsigned bits, uint64_t x) {
     switch (bits) {
@@ -96,14 +98,13 @@ WT_SIGNED_CMP(d6, d7, d8, d9, da, db, i64, u64)
 #undef WT_INT_CMP
 #undef WT_CMP
 
-WT_UNARY(4d) { return wt_from_u64(~wt_as_u64(a)); }
-WT_BINARY(4e) { return wt_from_u64(wt_as_u64(a) & wt_as_u64(b)); }
-WT_BINARY(4f) { return wt_from_u64(wt_as_u64(a) & ~wt_as_u64(b)); }
-WT_BINARY(50) { return wt_from_u64(wt_as_u64(a) | wt_as_u64(b)); }
-WT_BINARY(51) { return wt_from_u64(wt_as_u64(a) ^ wt_as_u64(b)); }
+WT_UNARY(4d) { return ~a; }
+WT_BINARY(4e) { return a & b; }
+WT_BINARY(4f) { return a & ~b; }
+WT_BINARY(50) { return a | b; }
+WT_BINARY(51) { return a ^ b; }
 static inline wt_v128 wt_simd_52(wt_v128 a, wt_v128 b, wt_v128 mask) {
-    wt_u64 m = wt_as_u64(mask);
-    return wt_from_u64((wt_as_u64(a) & m) | (wt_as_u64(b) & ~m));
+    return (a & mask) | (b & ~mask);
 }
 #if defined(__SSE4_1__)
 static inline int32_t wt_simd_53(wt_v128 a) {
@@ -112,7 +113,10 @@ static inline int32_t wt_simd_53(wt_v128 a) {
     return !_mm_testz_si128(x, x);
 }
 #else
-static inline int32_t wt_simd_53(wt_v128 a) { return a != 0; }
+static inline int32_t wt_simd_53(wt_v128 a) {
+    wt_u64 x = wt_as_u64(a);
+    return (x[0] | x[1]) != 0;
+}
 #endif
 
 #define WT_INT_UNARY(abs_op, neg, all, bits) \
@@ -123,7 +127,7 @@ static inline int32_t wt_simd_53(wt_v128 a) { return a != 0; }
     } \
     WT_UNARY(neg) { return wt_from_u##bits(-wt_as_u##bits(a)); } \
     static inline int32_t wt_simd_##all(wt_v128 a) { \
-        return wt_from_u##bits((wt_u##bits)(wt_as_u##bits(a) == 0)) == 0; \
+        return !wt_simd_53(wt_from_u##bits((wt_u##bits)(wt_as_u##bits(a) == 0))); \
     }
 
 #define WT_BITMASK(mask, bits, lanes) \

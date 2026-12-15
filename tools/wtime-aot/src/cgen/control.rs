@@ -85,6 +85,9 @@ pub(super) fn emit_c_insn(
         }
         0x01 => {}
         0x02 | 0x03 => {
+            if op == 0x03 {
+                e.local_bounds.clear();
+            }
             e.materialize(|_| true, None)?;
             let (params, results) = block_type(module, &i.immediate)?;
             e.next += 1;
@@ -168,6 +171,7 @@ pub(super) fn emit_c_insn(
             });
         }
         0x05 => {
+            e.local_bounds.clear();
             let frame = e.frames.last().ok_or("else without if")?;
             let (label, reachable) = (frame.label, !frame.unreachable);
             if reachable {
@@ -201,6 +205,7 @@ pub(super) fn emit_c_insn(
             e.line(&format!("L{label}_else:;"));
         }
         0x0b => {
+            e.local_bounds.clear();
             let frame = e.frames.last().ok_or("end without block")?;
             let (kind, label, reachable) = (frame.kind, frame.label, !frame.unreachable);
             if reachable {
@@ -406,30 +411,53 @@ pub(super) fn emit_c_insn(
             let (c, _, dc) = e.pop_dep()?;
             let (b, _, db) = e.pop_dep()?;
             let (a, t, da) = e.pop_dep()?;
-            e.push_pure(
-                t,
-                &format!("({c}) ? ({a}) : ({b})"),
-                da.union(&db).union(&dc),
-            )?;
+            let max_u32 = da.max_u32.zip(db.max_u32).map(|(x, y)| x.max(y));
+            let mut dep = da.union(&db).union(&dc);
+            if t == ValType::I32 {
+                dep.max_u32 = max_u32;
+            }
+            e.push_pure(t, &format!("({c}) ? ({a}) : ({b})"), dep)?;
         }
         0x20 => {
             let x = index()? as usize;
             let t = *locals.get(x).ok_or("local index")?;
-            e.push_pure(t, &format!("l{x}"), Dep::local(x as u32))?;
+            let mut dep = Dep::local(x as u32);
+            if t == ValType::I32
+                && let Some(&(c, m)) = e.local_bounds.get(&(x as u32))
+            {
+                dep.const_u32 = c;
+                dep.max_u32 = m;
+            }
+            e.push_pure(t, &format!("l{x}"), dep)?;
         }
         0x21 => {
             let x = index()?;
-            let (v, _) = e.pop()?;
+            let (v, t, dep) = e.pop_dep()?;
             e.materialize(|d| d.locals.contains(&x), None)?;
             e.line(&format!("l{x} = {v};"));
+            if t == ValType::I32 && (dep.const_u32.is_some() || dep.max_u32.is_some()) {
+                e.local_bounds.insert(x, (dep.const_u32, dep.max_u32));
+            } else {
+                e.local_bounds.remove(&x);
+            }
         }
         0x22 => {
             let x = index()?;
-            let (v, t) = e.pop()?;
-            e.push(t, &v)?;
+            let (v, t, dep) = e.pop_dep()?;
+            let (c, m) = if t == ValType::I32 {
+                (dep.const_u32, dep.max_u32)
+            } else {
+                (None, None)
+            };
+            e.push_bounded(t, &v, c, m)?;
             e.materialize(|d| d.locals.contains(&x), None)?;
             let v = e.top(1)?.remove(0);
             e.line(&format!("l{x} = {v};"));
+            if c.is_some() || m.is_some() {
+                e.local_bounds.insert(x, (c, m));
+            } else {
+                e.local_bounds.remove(&x);
+            }
         }
         0x23 => {
             let x = index()? as usize;
@@ -551,7 +579,7 @@ pub(super) fn emit_c_insn(
             let Immediate::I32(v) = i.immediate else {
                 return Err("i32.const".into());
             };
-            e.push_plain(ValType::I32, c_i32_lit(v));
+            e.push_plain_i32_const(c_i32_lit(v), v as u32);
         }
         0x42 => {
             let Immediate::I64(v) = i.immediate else {

@@ -146,7 +146,15 @@ enum {
     TRAP_STOP_ITER = 21
 };
 
+#if defined(__clang__) || defined(__GNUC__)
+typedef uint64_t wt_v128 __attribute__((vector_size(16)));
+#define WT_V128_ZERO ((wt_v128){0ULL, 0ULL})
+#define WT_V128_PAIR(lo, hi) ((wt_v128){(uint64_t)(lo), (uint64_t)(hi)})
+#else
 typedef unsigned __int128 wt_v128;
+#define WT_V128_ZERO ((wt_v128)0)
+#define WT_V128_PAIR(lo, hi) (((wt_v128)(uint64_t)(hi) << 64) | (uint64_t)(lo))
+#endif
 #if defined(__aarch64__)
 typedef uint64_t wt_fp_mode;
 #else
@@ -467,7 +475,7 @@ static inline uint8_t wt_s128(uint8_t *restrict mb, size_t ml, uint32_t a, uint3
 typedef uint16_t wt_u16u __attribute__((aligned(1), may_alias));
 typedef uint32_t wt_u32u __attribute__((aligned(1), may_alias));
 typedef uint64_t wt_u64u __attribute__((aligned(1), may_alias));
-typedef wt_v128  wt_u128u __attribute__((aligned(1), may_alias));
+typedef uint64_t wt_u128u __attribute__((vector_size(16), aligned(1), may_alias));
 #define wt_s32_u(p, v) (*(wt_u32u *)(p) = (uint32_t)(v))
 #define wt_l32_u(p)    (*(const wt_u32u *)(p))
 #ifdef WT_GUARD_ACTIVE
@@ -476,6 +484,16 @@ typedef wt_v128  wt_u128u __attribute__((aligned(1), may_alias));
 #else
 #define WT_L(sz, uty, mb, ml, a, off, dst) do { uint64_t _at = (uint64_t)(a) + (uint64_t)(off); if (WT_UNLIKELY(_at + (sz) > (uint64_t)(ml))) goto wt_oob; WT_SPEC_CLAMP_MEM(_at, (sz), (ml)); (dst) = *(const uty *)((mb) + _at); } while (0)
 #define WT_S(sz, uty, mb, ml, a, off, v)   do { uint64_t _at = (uint64_t)(a) + (uint64_t)(off); if (WT_UNLIKELY(_at + (sz) > (uint64_t)(ml))) goto wt_oob; WT_SPEC_CLAMP_MEM(_at, (sz), (ml)); *(uty *)((mb) + _at) = (v); } while (0)
+#endif
+#ifdef WT_SPECTRE_MITIGATIONS
+#define WT_L_INBOUNDS(sz, uty, mb, ml, a, off, dst) WT_L(sz, uty, mb, ml, a, off, dst)
+#define WT_S_INBOUNDS(sz, uty, mb, ml, a, off, v)   WT_S(sz, uty, mb, ml, a, off, v)
+#elif defined(WT_GUARD_ACTIVE)
+#define WT_L_INBOUNDS(sz, uty, mb, ml, a, off, dst) do { (void)(ml); (dst) = *(const uty *)((mb) + ((uint64_t)(a) + (uint64_t)(off))); } while (0)
+#define WT_S_INBOUNDS(sz, uty, mb, ml, a, off, v)   do { (void)(ml); *(volatile uty *)((mb) + ((uint64_t)(a) + (uint64_t)(off))) = (v); } while (0)
+#else
+#define WT_L_INBOUNDS(sz, uty, mb, ml, a, off, dst) do { (void)(ml); (dst) = *(const uty *)((mb) + ((uint64_t)(a) + (uint64_t)(off))); } while (0)
+#define WT_S_INBOUNDS(sz, uty, mb, ml, a, off, v)   do { (void)(ml); *(uty *)((mb) + ((uint64_t)(a) + (uint64_t)(off))) = (v); } while (0)
 #endif
 #define WT_L64(sz, uty, mb, ml, a, off, dst) do { uint64_t _a = (uint64_t)(a), _o = (uint64_t)(off), _at = _a + _o; if (WT_UNLIKELY(_at < _a || _at + (sz) < _at || _at + (sz) > (uint64_t)(ml))) goto wt_oob; WT_SPEC_CLAMP_MEM(_at, (sz), (ml)); (dst) = *(const uty *)((mb) + _at); } while (0)
 #define WT_L_VIEW(sz, uty, mb, ml, a, off, dst) do { uint64_t _at = (uint64_t)(a) + (uint64_t)(off); if (WT_UNLIKELY(_at + (sz) > (uint64_t)(ml))) goto wt_oob; WT_SPEC_BARRIER(); (dst) = *(const uty *)((mb) + _at); } while (0)
@@ -491,6 +509,8 @@ static inline uint32_t wt_l32_u(const uint8_t *restrict p) { uint32_t v; memcpy(
 #define WT_L(sz, uty, mb, ml, a, off, dst) do { uint64_t _at = (uint64_t)(a) + (uint64_t)(off); if (WT_UNLIKELY(_at + (sz) > (uint64_t)(ml))) goto wt_oob; WT_SPEC_CLAMP_MEM(_at, (sz), (ml)); memcpy(&(dst), (mb) + _at, (size_t)(sz)); } while (0)
 #define WT_S(sz, uty, mb, ml, a, off, v)   do { uint64_t _at = (uint64_t)(a) + (uint64_t)(off); if (WT_UNLIKELY(_at + (sz) > (uint64_t)(ml))) goto wt_oob; WT_SPEC_CLAMP_MEM(_at, (sz), (ml)); uty _v = (v); memcpy((mb) + _at, &_v, (size_t)(sz)); } while (0)
 #endif
+#define WT_L_INBOUNDS(sz, uty, mb, ml, a, off, dst) WT_L(sz, uty, mb, ml, a, off, dst)
+#define WT_S_INBOUNDS(sz, uty, mb, ml, a, off, v)   WT_S(sz, uty, mb, ml, a, off, v)
 #define WT_L64(sz, uty, mb, ml, a, off, dst) do { uint64_t _a = (uint64_t)(a), _o = (uint64_t)(off), _at = _a + _o; if (WT_UNLIKELY(_at < _a || _at + (sz) < _at || _at + (sz) > (uint64_t)(ml))) goto wt_oob; WT_SPEC_CLAMP_MEM(_at, (sz), (ml)); memcpy(&(dst), (mb) + _at, (size_t)(sz)); } while (0)
 #define WT_L_VIEW(sz, uty, mb, ml, a, off, dst) do { uint64_t _at = (uint64_t)(a) + (uint64_t)(off); if (WT_UNLIKELY(_at + (sz) > (uint64_t)(ml))) goto wt_oob; WT_SPEC_BARRIER(); memcpy(&(dst), (mb) + _at, (size_t)(sz)); } while (0)
 #define WT_S_VIEW(sz, uty, mb, ml, a, off, v)   do { uint64_t _at = (uint64_t)(a) + (uint64_t)(off); if (WT_UNLIKELY(_at + (sz) > (uint64_t)(ml))) goto wt_oob; WT_SPEC_BARRIER(); uty _v = (v); memcpy((mb) + _at, &_v, (size_t)(sz)); } while (0)

@@ -1399,7 +1399,7 @@ pub fn allocate_with_config_pgo_and_scratch(
                         store = true;
                     }
                     Op::Load { checked: false, .. }
-                    | Op::LoadMem { .. }
+                    | Op::LoadMem { checked: false, .. }
                     | Op::AtomicLoad { .. }
                     | Op::AtomicWait { .. }
                     | Op::AtomicNotify { .. }
@@ -1869,7 +1869,7 @@ pub fn allocate_with_config_pgo_and_scratch(
                 gc_safepoint_blocks[oi] = true;
             }
             match inst.op {
-                Op::LoadMem { mem, .. } | Op::V128LoadLaneMem { mem, .. } => {
+                Op::LoadMem { mem, .. } | Op::V128LoadLaneMem { mem, .. } | Op::MemByteLen(mem) => {
                     if check_host_ro
                         && cur_ld > 0
                         && mem != 0

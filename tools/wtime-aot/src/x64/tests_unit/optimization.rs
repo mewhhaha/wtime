@@ -1815,3 +1815,197 @@ fn static_single_target_call_indirect_devirt_and_trap_parity() {
         );
     }
 }
+
+#[test]
+fn host_ro_variable_step_loop_versioning_and_trap_parity() {
+    use crate::x64::opt;
+
+    // Function `scan(packed: i64) -> i32`:
+    //   lo32 = lim_a, hi32 = lim_b
+    //   pa = 0, pb = 0, sum = 0
+    //   loop:
+    //     if pa >u lim_a { break }
+    //     if pb >u lim_b { break }
+    //     v = v128.load(mem=1, pa)
+    //     step = i32.ctz(i8x16.bitmask(v) | 16) & 15
+    //     q = i64.load(mem=1, offset=1, pa + step)
+    //     b = i32.load8_u(mem=1, pb)
+    //     sum += i32.wrap_i64(q) + b
+    //     pa += step + 1
+    //     pb += 1
+    // locals: 0=packed(i64), 1=lim_a(i32), 2=lim_b(i32), 3=pa(i32), 4=pb(i32), 5=step(i32), 6=sum(i32)
+    let body: Vec<u8> = vec![
+        0x20, 0, 0xa7, 0x21, 1, // lim_a = lo32
+        0x20, 0, 0x42, 32, 0x88, 0xa7, 0x21, 2, // lim_b = hi32
+        0x02, 0x40, // block
+        0x03, 0x40, // loop
+        0x20, 3, 0x20, 1, 0x4b, 0x0d, 1, // if pa >u lim_a break
+        0x20, 4, 0x20, 2, 0x4b, 0x0d, 1, // if pb >u lim_b break
+        // step = ctz(i8x16.bitmask(v128.load(mem=1, pa)) | 16) & 15
+        0x20, 3, 0xfd, 0x00, 0x40, 1, 0, // v128.load align=0 mem=1 offset=0
+        0xfd, 0x64, // i8x16.bitmask
+        0x41, 16, 0x72, // | 16
+        0x68, // i32.ctz
+        0x41, 15, 0x71, // & 15
+        0x21, 5, // step
+        // sum += i32.wrap_i64(i64.load(mem=1, offset=1, pa + step)) + i32.load8_u(mem=1, pb)
+        0x20, 6, // sum
+        0x20, 3, 0x20, 5, 0x6a, // pa + step
+        0x29, 0x40, 1, 1,    // i64.load align=0 mem=1 offset=1
+        0xa7, // i32.wrap_i64
+        0x6a, // +
+        0x20, 4, 0x2d, 0x40, 1, 0,    // i32.load8_u align=0 mem=1 offset=0
+        0x6a, // +
+        0x21, 6, // sum =
+        // pa += step + 1; pb += 1
+        0x20, 3, 0x20, 5, 0x6a, 0x41, 1, 0x6a, 0x21, 3, 0x20, 4, 0x41, 1, 0x6a, 0x21, 4, 0x0c,
+        0, // br loop
+        0x0b, 0x0b, // end loop, end block
+        0x20, 6, // return sum
+    ];
+
+    // 3 memories: mem 0 (min=1, max=1), mem 1 (host_ro), mem 2 (host_rw for oracle `views` cmd)
+    let mem_sec = &[3, 0x01, 1, 1, 0x01, 0, 1, 0x01, 0, 1];
+    let wasm = wasm_module(&[
+        type_sec(&[(&[0x7e], &[0x7f])]),
+        func_sec(&[0]),
+        section(5, mem_sec),
+        export_sec(&[
+            ("scan", 0, 0),
+            ("squid:host_ro", 2, 1),
+            ("squid:host_rw", 2, 2),
+        ]),
+        code_sec(&[enc_body(&[(6, 0x7f)], &body)]),
+    ]);
+
+    let val =
+        wtime_validate::validate(&wasm, &x64_validate_features(), &x64_validate_limits()).unwrap();
+    let module = admit_x64_module(val.decoded()).unwrap();
+    assert!(module.extra_memories[0].host_ro);
+    let mut ir = lower_wasm_to_ir(val.decoded(), &module, 0).unwrap();
+    let effects = opt::compute_module_effects(std::slice::from_ref(&ir), &module, None).unwrap();
+    opt::optimize_func_stage2(&mut ir, &module, &effects, None).unwrap();
+    verify_ir(&ir, &module).unwrap();
+
+    let checked_loads = ir
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .filter(|i| {
+            matches!(
+                i.op,
+                Op::LoadMem {
+                    mem: 1,
+                    checked: true,
+                    ..
+                }
+            )
+        })
+        .count();
+    let mem_byte_lens = ir
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .filter(|i| matches!(i.op, Op::MemByteLen(1)))
+        .count();
+    assert!(
+        checked_loads >= 3,
+        "expected all 3 host_ro loads in fast loop to become checked: true, got {checked_loads}"
+    );
+    assert!(
+        mem_byte_lens >= 1,
+        "expected Op::MemByteLen(1) preheader guard, got {mem_byte_lens}"
+    );
+
+    let so = compile_wasm_to_x64_so(
+        &wasm,
+        &X64CompileOptions {
+            opt: true,
+            verify: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let _a64 = crate::aarch64::compile_wasm_to_aarch64(
+        &wasm,
+        &crate::aarch64::A64CompileOptions::default(),
+    )
+    .unwrap();
+
+    let mut ro = [0u8; 65536];
+    for (i, b) in ro.iter_mut().enumerate() {
+        *b = (i.wrapping_mul(13).wrapping_add(19)) as u8;
+    }
+    let ref_scan = |lim_a: u32, lim_b: u32| -> Option<u32> {
+        let (mut pa, mut pb, mut sum) = (0u32, 0u32, 0u32);
+        while pa <= lim_a && pb <= lim_b {
+            let p = pa as usize;
+            if p + 16 > ro.len() {
+                return None;
+            }
+            let mut mask = 0u32;
+            for k in 0..16 {
+                if (ro[p + k] & 0x80) != 0 {
+                    mask |= 1 << k;
+                }
+            }
+            let step = (mask | 16).trailing_zeros() & 15;
+            let qp = (pa.wrapping_add(step) as usize) + 1;
+            if qp + 8 > ro.len() || (pb as usize) >= ro.len() {
+                return None;
+            }
+            let q = u64::from_le_bytes(ro[qp..qp + 8].try_into().unwrap());
+            let b = u32::from(ro[pb as usize]);
+            sum = sum.wrapping_add(q as u32).wrapping_add(b);
+            pa = pa.wrapping_add(step).wrapping_add(1);
+            pb = pb.wrapping_add(1);
+        }
+        Some(sum)
+    };
+
+    let fast_expected = ref_scan(1000, 1000).unwrap();
+    let slow_valid_expected = ref_scan(65515, 65515).unwrap();
+    assert!(ref_scan(65530, 65530).is_none());
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    if let Some(driver) = crate::x64::tests_oracle::get_oracle_driver() {
+        use std::io::Write as _;
+        use std::process::{Command, Stdio};
+
+        let pack = |a: u32, b: u32| -> u64 { (u64::from(b) << 32) | u64::from(a) };
+        let root = crate::build::create_fresh_test_root("wtime-aot-host-ro-ver");
+        let so_path = root.0.join("host_ro_ver.so");
+        std::fs::write(&so_path, &so).unwrap();
+        let mut child = Command::new(driver)
+            .arg(&so_path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let cmds = format!(
+            "views\ncall scan {:x}\ncall scan {:x}\ncall scan {:x}\n",
+            pack(1000, 1000),
+            pack(65515, 65515),
+            pack(65530, 65530),
+        );
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(cmds.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "host_ro oracle failed: {out:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            format!(
+                "NEW_OK\nCALL 0 {:016x} 0 0\nCALL 0 {:016x} 0 0\nCALL 1 deadbeefcafebabe {oob} 0\n",
+                u64::from(fast_expected),
+                u64::from(slow_valid_expected),
+                oob = crate::x64::TRAP_OOB,
+            )
+        );
+    }
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    let _ = (so, fast_expected, slow_valid_expected);
+}

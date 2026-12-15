@@ -60,6 +60,10 @@ pub(super) struct Dep {
     /// expression (or `None` if it references no `sv_*` variable).
     max_slot: Option<usize>,
     pub(super) pending: bool,
+    /// Exact constant `u32` value when statically known (for `I32` values).
+    pub(super) const_u32: Option<u32>,
+    /// Sound unsigned upper bound `<= max_u32` when statically known (for `I32` values).
+    pub(super) max_u32: Option<u32>,
 }
 
 impl Dep {
@@ -69,6 +73,8 @@ impl Dep {
             globals: false,
             max_slot: None,
             pending: true,
+            const_u32: None,
+            max_u32: None,
         }
     }
     pub(super) fn global() -> Dep {
@@ -77,6 +83,8 @@ impl Dep {
             globals: true,
             max_slot: None,
             pending: true,
+            const_u32: None,
+            max_u32: None,
         }
     }
     fn slot_ref(slot: usize) -> Dep {
@@ -85,6 +93,8 @@ impl Dep {
             globals: false,
             max_slot: Some(slot),
             pending: false,
+            const_u32: None,
+            max_u32: None,
         }
     }
     pub(super) fn union(mut self, other: &Dep) -> Dep {
@@ -99,6 +109,8 @@ impl Dep {
             (a, b) => a.or(b),
         };
         self.pending = true;
+        self.const_u32 = None;
+        self.max_u32 = None;
         self
     }
 }
@@ -174,6 +186,8 @@ pub(super) struct CEmitter {
     pub(super) used_tr_label: bool,
     /// Set when emitting an outlined region chunk instead of a top-level function.
     pub(super) outline: Option<OutlineCtx>,
+    /// Straight-line `(const_u32, max_u32)` bounds for `I32` locals, cleared at CFG joins.
+    pub(super) local_bounds: BTreeMap<u32, (Option<u32>, Option<u32>)>,
     pub(super) budget: usize,
     pub(super) over: bool,
 }
@@ -322,6 +336,16 @@ impl CEmitter {
 
     /// Evaluates `expr` into reusable slot variable `sv_{t}_{slot}` and pushes it.
     pub(super) fn push(&mut self, t: ValType, expr: &str) -> Res<()> {
+        self.push_bounded(t, expr, None, None)
+    }
+
+    pub(super) fn push_bounded(
+        &mut self,
+        t: ValType,
+        expr: &str,
+        const_u32: Option<u32>,
+        max_u32: Option<u32>,
+    ) -> Res<()> {
         let slot = self.stack.len();
         // Any pending expression on the stack below `slot` that reads a slot
         // `>= slot` must be materialized before `sv_{t}_{slot}` is overwritten.
@@ -331,13 +355,25 @@ impl CEmitter {
             self.line(&format!("{v} = {expr};"));
         }
         self.stack.push((v, t));
-        self.deps.push(Dep::slot_ref(slot));
+        let mut dep = Dep::slot_ref(slot);
+        dep.const_u32 = const_u32;
+        dep.max_u32 = max_u32;
+        self.deps.push(dep);
         Ok(())
     }
 
     pub(super) fn push_plain(&mut self, t: ValType, value: String) {
         self.stack.push((value, t));
         self.deps.push(Dep::default());
+    }
+
+    pub(super) fn push_plain_i32_const(&mut self, value: String, v: u32) {
+        self.stack.push((value, ValType::I32));
+        self.deps.push(Dep {
+            const_u32: Some(v),
+            max_u32: Some(v),
+            ..Dep::default()
+        });
     }
 
     pub(super) fn push_slot_existing(&mut self, t: ValType, slot: usize, var: String) {
@@ -347,7 +383,7 @@ impl CEmitter {
 
     pub(super) fn push_pure(&mut self, t: ValType, expr: &str, dep: Dep) -> Res<()> {
         if expr.len() > MAX_EXPRESSION {
-            return self.push(t, expr);
+            return self.push_bounded(t, expr, dep.const_u32, dep.max_u32);
         }
         let at = self.stack.len();
         while self.pending.last().is_some_and(|&k| k >= at) {
@@ -405,7 +441,11 @@ impl CEmitter {
             let v = self.slot_var(t, k)?;
             self.line(&format!("{v} = {expr};"));
             self.stack[k].0 = v;
-            self.deps[k] = Dep::slot_ref(k);
+            let (const_u32, max_u32) = (self.deps[k].const_u32, self.deps[k].max_u32);
+            let mut slot_dep = Dep::slot_ref(k);
+            slot_dep.const_u32 = const_u32;
+            slot_dep.max_u32 = max_u32;
+            self.deps[k] = slot_dep;
         }
         self.pending = still;
         Ok(())
@@ -775,6 +815,7 @@ pub(super) fn emit_c_function(
         used_table_oob: false,
         used_tr_label: false,
         outline: None,
+        local_bounds: BTreeMap::new(),
         budget,
         over: false,
     };

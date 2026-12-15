@@ -73,6 +73,7 @@ pub(super) fn lower(
                         kind,
                         addr,
                         offset,
+                        checked: false,
                     },
                 )
             };

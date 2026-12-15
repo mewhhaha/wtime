@@ -27,6 +27,7 @@ use super::loop_vector::{
 };
 use super::loop_versioning::{
     if_convert_two_ptr_merge_loops, version_checked_counted_loops, version_dynamic_counted_loops,
+    version_host_ro_loops,
 };
 use super::slp::{
     narrow_checked_vector_loads, slp_fuse_byte_mask32, slp_fuse_f64x4, slp_fuse_v128_wide,
@@ -735,6 +736,17 @@ pub fn optimize_func_stage2_with_pgo(
             cfg.prune(ir, budget)?;
             cfg.prune_params(ir, budget)?;
             cfg.optimize_ir(ir, budget, &mut scratch.opt_ir)?;
+        }
+        if allow_bce
+            && expand_loops
+            && has_host_reads
+            && version_host_ro_loops(ir, cfg.analysis(ir, budget)?, module, budget)?
+        {
+            trampolines_clean = false;
+            cfg.invalidate_cfg();
+            cfg.prune(ir, budget)?;
+            cfg.optimize_ir(ir, budget, &mut scratch.opt_ir)?;
+            cfg.prune(ir, budget)?;
         }
         if !trampolines_clean && cfg.thread_empty_trampolines(ir) {
             cfg.prune(ir, budget)?;

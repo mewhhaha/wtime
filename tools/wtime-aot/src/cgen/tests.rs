@@ -1161,3 +1161,166 @@ int main(int argc, char **argv) {
         );
     }
 }
+
+#[test]
+fn c_backend_vector_v128_and_static_mem0_inbounds() {
+    let mut wasm = b"\0asm\x01\0\0\0".to_vec();
+    // Type 0: (i64) -> i64
+    let mut tsec = Vec::new();
+    leb_u32(&mut tsec, 1);
+    tsec.extend_from_slice(&[0x60, 1, 0x7e, 1, 0x7e]);
+    wasm.extend(section(1, &tsec));
+    // 3 functions of type 0
+    wasm.extend(section(3, &[3, 0, 0, 0]));
+    // Memory 0: min=1 page (65536 bytes), max=2 pages
+    wasm.extend(section(5, &[1, 0x01, 1, 2]));
+    // Exports: "inbounds", "oob", "simd_ops"
+    let mut esec = Vec::new();
+    leb_u32(&mut esec, 3);
+    for (idx, name) in [(0u32, "inbounds"), (1, "oob"), (2, "simd_ops")] {
+        push_str(&mut esec, name);
+        esec.push(0x00);
+        leb_u32(&mut esec, idx);
+    }
+    wasm.extend(section(7, &esec));
+
+    // Func 0 (`inbounds`): store arg at ((arg & 15) << 3) + 256 and read back.
+    // Both store and load are statically <= 256 + 120 + 8 <= 65536 -> WT_S_INBOUNDS / WT_L_INBOUNDS.
+    let mut b0 = vec![0x00];
+    b0.extend_from_slice(&[0x20, 0, 0xa7, 0x41, 15, 0x71, 0x41, 3, 0x74]);
+    b0.push(0x41);
+    leb_i32(&mut b0, 256);
+    b0.extend_from_slice(&[0x6a, 0x20, 0, 0x37, 0x03, 0x00]); // i64.store
+    b0.extend_from_slice(&[0x20, 0, 0xa7, 0x41, 15, 0x71, 0x41, 3, 0x74]);
+    b0.push(0x41);
+    leb_i32(&mut b0, 256);
+    b0.extend_from_slice(&[0x6a, 0x29, 0x03, 0x00, 0x0b]); // i64.load
+
+    // Func 1 (`oob`): load from (arg & 15) + 65536 -> NOT in bounds (must use WT_L and trap).
+    let mut b1 = vec![0x00];
+    b1.extend_from_slice(&[0x20, 0, 0xa7, 0x41, 15, 0x71]);
+    b1.push(0x41);
+    leb_i32(&mut b1, 65536);
+    b1.extend_from_slice(&[0x6a, 0x29, 0x03, 0x00, 0x0b]);
+
+    // Func 2 (`simd_ops`): exercise vector wt_v128 ops:
+    // store arg (i32) at 0, v128.load32_zero 0, v128.and with v128.const 0x0f..,
+    // i8x16.all_true, v128.any_true, i32x4.extract_lane 0, v128.store32_lane 0.
+    let mut b2 = vec![0x01, 0x01, 0x7b]; // 1 local: v128 (l1)
+    b2.extend_from_slice(&[0x41, 0, 0x20, 0, 0xa7, 0x36, 0x02, 0]);
+    b2.extend_from_slice(&[0x41, 0, 0xfd, 0x5c, 0x02, 0]);
+    b2.extend_from_slice(&[0xfd, 0x0c]);
+    b2.extend_from_slice(&[0x0fu8; 16]);
+    b2.extend_from_slice(&[0xfd, 0x4e, 0x22, 1]);
+    b2.extend_from_slice(&[0xfd, 0x53]);
+    b2.extend_from_slice(&[0x20, 1, 0xfd, 0x63, 0x6a]);
+    b2.extend_from_slice(&[0x20, 1, 0xfd, 0x1b, 0x00, 0x6a]);
+    b2.extend_from_slice(&[0x41, 16, 0x20, 1, 0xfd, 0x5a, 0x02, 0, 0x00]);
+    b2.extend_from_slice(&[0x41, 16, 0x28, 0x02, 0, 0x6a, 0xad, 0x0b]);
+
+    let mut csec = Vec::new();
+    leb_u32(&mut csec, 3);
+    for body in [&b0, &b1, &b2] {
+        leb_u32(&mut csec, body.len() as u32);
+        csec.extend_from_slice(body);
+    }
+    wasm.extend(section(10, &csec));
+
+    let generated =
+        generate_c_sources(&wasm, COpt::O2, false, true, false, None).expect("cgen failed");
+    let all_src: String = generated
+        .shards
+        .iter()
+        .map(|(_, s, _, _)| s.as_str())
+        .collect();
+    assert!(
+        all_src.contains("WT_L_INBOUNDS(") && all_src.contains("WT_S_INBOUNDS("),
+        "expected statically proved mem0 accesses to emit WT_L_INBOUNDS/WT_S_INBOUNDS:\n{all_src}"
+    );
+    assert!(
+        generated.rt_h.contains("vector_size(16)"),
+        "expected wt_v128 to be defined as a 16-byte vector type"
+    );
+
+    #[cfg(target_os = "linux")]
+    {
+        let cc_info = match detect_cc_with_deadline("native", None, None) {
+            Ok(info) => info,
+            Err(_) => return,
+        };
+        let cc_target = cc_target_fingerprint_with_deadline(&cc_info, "native", None).unwrap();
+        let root =
+            std::env::temp_dir().join(format!("wtime_cgen_vec_inbounds_{}", std::process::id()));
+        let cache = root.join("cache");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&cache).unwrap();
+        let so = root.join("mod.so");
+        build_c_cdylib_with_info(
+            &wasm,
+            &cache,
+            "native",
+            Some(2),
+            COpt::O2,
+            false,
+            true,
+            &cc_info,
+            &cc_target,
+            Some(Instant::now() + Duration::from_secs(120)),
+            &so,
+        )
+        .unwrap();
+
+        let driver_c = root.join("driver.c");
+        let driver_bin = root.join("driver");
+        fs::write(
+            &driver_c,
+            r#"
+#include <dlfcn.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+typedef void *(*NewFn)(void *, void *, uint64_t, uint8_t *);
+typedef void (*DropFn)(void *);
+typedef int32_t (*CallFn)(void *, const uint8_t *, size_t, uint64_t, uint64_t *, uint8_t *);
+int main(int argc, char **argv) {
+    if (argc < 2) return 2;
+    void *dl = dlopen(argv[1], RTLD_NOW);
+    if (!dl) return 3;
+    NewFn f_new = (NewFn)dlsym(dl, "wtime_aot_new");
+    DropFn f_drop = (DropFn)dlsym(dl, "wtime_aot_drop");
+    CallFn f_call = (CallFn)dlsym(dl, "wtime_aot_call_export");
+    uint8_t trap = 0;
+    uint64_t res = 0;
+    void *h = f_new(NULL, NULL, 0, &trap);
+    if (!h) return 4;
+    if (f_call(h, (const uint8_t *)"inbounds", 8, 0x123456789abcdef0ULL, &res, &trap) != 0 || res != 0x123456789abcdef0ULL) return 5;
+    if (f_call(h, (const uint8_t *)"oob", 3, 5, &res, &trap) != 1 || trap != 2) return 6;
+    if (f_call(h, (const uint8_t *)"simd_ops", 8, 0x35, &res, &trap) != 0 || res != 11) {
+        fprintf(stderr, "simd_ops failed: res=%llu trap=%u\n", (unsigned long long)res, trap);
+        return 7;
+    }
+    f_drop(h);
+    dlclose(dl);
+    return 0;
+}
+"#,
+        )
+        .unwrap();
+        let st = Command::new(&cc_info.cc_path)
+            .args(["-O1", "-o"])
+            .arg(&driver_bin)
+            .arg(&driver_c)
+            .args(["-ldl"])
+            .status()
+            .unwrap();
+        assert!(st.success(), "driver compile failed");
+        let run = Command::new(&driver_bin).arg(&so).output().unwrap();
+        assert!(
+            run.status.success(),
+            "driver failed ({}): {}",
+            run.status,
+            String::from_utf8_lossy(&run.stderr)
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+}
