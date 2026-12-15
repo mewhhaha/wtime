@@ -240,6 +240,18 @@ struct NativeExceptionField {
     kind: wtype::ValKind,
     word: i64,
     managed: bool,
+    canonical: i64,
+}
+
+struct NativeStructLayout {
+    first: i64 = -1,
+    count: i64 = 0,
+}
+
+struct NativeStructField {
+    kind: wtype::ValKind,
+    offset: u32,
+    width: u8,
 }
 
 root struct ComponentInstance {
@@ -261,6 +273,8 @@ root struct ComponentInstance {
     native_heap: i64 = 0,
     native_continuations: bool = false,
     native_pins: u64[>..] = [],
+    native_structs: NativeStructLayout[>..] = [],
+    native_fields: NativeStructField[>..] = [],
     gc_layouts: wwasi::HeapLayout[>..] = [],
     gc_tags: wwasi::HeapLayout[>..] = [],
     gc_fields: u32[>..] = [],

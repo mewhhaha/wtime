@@ -156,9 +156,54 @@ fn main() {
     if mapped.kind != wcomp::ComponentErrorKind.None { write_stderr(mapped.message); exit(6); }
     var groups: i64[>..] = [];
     var group: i64 = -1;
+    var raiser: u32 = 0;
+    var host_tag: u32 = 0;
     fn callback(kind: u32, addr: u32) -> wtype::Error {
         if kind != wrt::HOST_COMPONENT { return reject(kind,addr); }
         if addr == 0 { return wcomp::collect_native_caller(inst); }
+        if addr == 2 {
+            // Enter another native export on behalf of the host, take
+            // its record, collect while the caller is parked, and throw
+            // the same managed payload through the host trampoline.
+            let thrown = wcomp::native_export(s,inst,raiser,reject);
+            assert(!wtype::err_is_ok(thrown));
+            let ex,found = wcomp::take_pending_exception(inst);
+            assert(found);
+            let collected = wcomp::collect_native_caller(inst);
+            assert(wtype::err_is_ok(collected));
+            print("host rethrow");
+            return wcomp::throw_native_exception(inst,ex);
+        }
+        if addr == 4 {
+            let code = s.stack[s.stack.len-1];
+            let ty = wcomp::native_tag_struct_type(inst,host_tag,1);
+            let fields: wtype::Value[1] = [wtype::val_i32(wtype::val_as_i32(code)*100)];
+            // Leave an unreachable object ahead of the live box so
+            // compaction must update the root before we throw it.
+            let discarded = wcomp::with_native_struct(inst,ty,fields) { slot => wtype::err_ok() };
+            assert(wtype::err_is_ok(discarded));
+            let result = wcomp::with_native_struct(inst,ty,fields) { slot =>
+                let old = inst.native_pins[slot];
+                let collected = wcomp::collect_native_caller(inst);
+                assert(wtype::err_is_ok(collected) && old != inst.native_pins[slot]);
+                let v,ok = wcomp::native_struct_field(inst,slot,0);
+                assert(ok && v.kind == wtype::ValKind.I32 && v.lo == fields[0].lo);
+                print("host boxed throw");
+                let roots: i64[1] = [slot];
+                let values: wtype::Value[1] = [code];
+                wcomp::throw_native_values(inst,host_tag,values,roots)
+            };
+            assert(inst.native_pins.len == 0);
+            return result;
+        }
+        if addr == 3 {
+            let code = s.stack[s.stack.len-1];
+            let mismatch = wcomp::throw_native_values(inst,host_tag,[code,code,code]);
+            assert(!wtype::err_is_ok(mismatch));
+            let payload: wtype::Value[3] = [wtype::val_i64(40),wtype::val_v128(8589934593,17179869187),code];
+            print("host throw");
+            return wcomp::throw_native_values(inst,host_tag,payload);
+        }
         if addr != 1 || s.stack.len != 2 { return reject(kind,addr); }
         let result = wtype::val_as_i32(s.stack[0])*10+wtype::val_as_i32(s.stack[1]);
         s.stack.clear();
@@ -172,6 +217,27 @@ fn main() {
         if op == "gc-import" {
             let err = wrt::store_add_host_func(eng,s,"env",word(line,at),wrt::HOST_COMPONENT,0,[],[]);
             if !wtype::err_is_ok(err) { exit(21); }
+        } else if op == "vector-import" {
+            let item,ok = wrt::store_lookup_link(s,"peer","value");
+            assert(ok && item.kind == wtype::ExternalKind.Tag);
+            host_tag = item.addr;
+            let types: wtype::ValType[1] = [wtype::vt_i32()];
+            let err = wrt::store_add_host_func(eng,s,"peer","raise",wrt::HOST_COMPONENT,3,types,[]);
+            assert(wtype::err_is_ok(err));
+        } else if op == "boxed-import" {
+            let item,ok = wrt::store_lookup_link(s,"host","err_tag");
+            assert(ok && item.kind == wtype::ExternalKind.Tag);
+            host_tag = item.addr;
+            let types: wtype::ValType[1] = [wtype::vt_i32()];
+            let err = wrt::store_add_host_func(eng,s,"host","throw_from_host",wrt::HOST_COMPONENT,4,types,[]);
+            assert(wtype::err_is_ok(err));
+        } else if op == "throw-import" {
+            let item,ok = wrt::store_lookup_link(s,"host","throw_from_host");
+            assert(ok && item.kind == wtype::ExternalKind.Func);
+            raiser = s.funcs[item.addr].host_id;
+            let types: wtype::ValType[1] = [wtype::vt_i32()];
+            let err = wrt::store_add_host_func(eng,s,"host","throw_from_host",wrt::HOST_COMPONENT,2,types,[]);
+            assert(wtype::err_is_ok(err));
         } else if op == "add-import" {
             let types: wtype::ValType[2] = [wtype::vt_i32();2];
             let err = wrt::store_add_host_func(eng,s,"env","host_add",wrt::HOST_COMPONENT,1,types,types[..1]);
@@ -249,6 +315,8 @@ fn main() {
                 assert(slot == 0);
                 let collected = wcomp::collect_native_store(inst);
                 assert(wtype::err_is_ok(collected));
+                let value,valid = wcomp::native_struct_field(inst,slot,0);
+                assert(valid && value.kind == wtype::ValKind.I32 && value.lo == 90);
                 invoke_reference(s,inst,func.host_id,"pinned");
             };
             assert(ok && inst.native_pins.len == 0);

@@ -47,6 +47,7 @@ fn release_native(inst: ComponentInstance&) {
     inst.exception_records.clear();
     inst.exception_owner = 0;
     inst.native_pins.clear();
+    inst.native_structs.clear();
     inst.native_layouts.clear();
     inst.gc_layouts.clear();
     inst.gc_fields.clear();
@@ -62,6 +63,7 @@ fn release_native(inst: ComponentInstance&) {
         inst.native_heap = 0;
     }
     wwasi::release_memories(inst.native_memories);
+    inst.native_fields.clear();
 }
 
 let ROOT_STACK: i64 = wwasi::STACK_BYTES+16;
@@ -182,6 +184,7 @@ fn native_types(inst: ComponentInstance&, id: i64,
         wwasi::put64(f,112,desc as u64);
         if !inst.native_modules[id].described {
             inst.native_overflow = wwasi::native_gc_descriptors(m,ids,inst.native_descriptors,desc as u64,inst.native_overflow);
+            register_native_structs(inst,m,ids);
             inst.native_modules[id].described = true;
         }
     }
@@ -447,7 +450,10 @@ fn bind_native_with<Prepare,Initialize>(eng: wrt::Engine&, s: wrt::Store&, inst:
         for i in signature.len1 {
             let v = m.val_types[signature.start1+i];
             let managed = waot::gc_compressed(m,wtype::StorageType { val_type: v, .. });
-            inst.native_tag_fields.push(NativeExceptionField { v.kind,word,managed });
+            let canonical: i64 = if managed && waot::store_indexed(v.ref_type.heap.kind) {
+                inst.native_ids[entry.types+v.ref_type.heap.idx] as i64
+            } else { -1 };
+            inst.native_tag_fields.push(NativeExceptionField { v.kind,word,managed,canonical });
             word += if v.kind == wtype::ValKind.V128 { 2 } else { 1 };
         }
         inst.native_tag_ends.push(inst.native_tag_fields.len);
@@ -647,7 +653,7 @@ fn native_export<H>(s: wrt::Store&, inst: ComponentInstance&, id: u32) -> wtype:
         wwasi::put64(f,232,if n > 0x7fffffffffffffff { 0x7fffffffffffffff } else { n });
     }
     let previous = inst.native_active;
-    if inst.native_cross_calls || inst.native_heap != 0 { activate_native(inst,ex.index); }
+    activate_native(inst,ex.index);
     inst.native_busy[ex.index] = true;
     fn get_fibers() -> wwasi::FiberStore { return native_fibers(inst); }
     var trace = native_trace(inst);
@@ -660,7 +666,7 @@ fn native_export<H>(s: wrt::Store&, inst: ComponentInstance&, id: u32) -> wtype:
         for i in parked.len { finished[248+i] = parked[i]; }
     }
     inst.native_busy[ex.index] = nested;
-    if inst.native_cross_calls || inst.native_heap != 0 { activate_native(inst,previous); }
+    activate_native(inst,previous);
     if s.budget.has_fuel { s.budget.fuel = binary::u64le(finished,232); }
     if result == 255 { return record_native_exception(inst,at); }
     if result == (wwasi::FIBER_LIMIT as i64) {
@@ -823,4 +829,167 @@ fn with_exception_reference<Use>(inst: ComponentInstance&, ex: NativeException, 
     Use(slot);
     inst.native_pins.resize(slot,0);
     return true;
+}
+
+// Host callbacks return the outcome of one of these functions directly.
+// Status 255 is delivered to the guest by native_callback. Other host
+// errors remain traps and cannot match a guest catch_all.
+fn throw_native_exception(inst: ComponentInstance&, ex: NativeException) -> wtype::Error {
+    let index = inst.native_active;
+    if index < 0 || index >= inst.native_busy.len || !inst.native_busy[index] {
+        return wtype::err_new(wtype::ErrorKind.Host,"no active native caller");
+    }
+    let _,valid = native_exception_tag(inst,ex);
+    if !valid { return wtype::err_new(wtype::ErrorKind.Host,"invalid native exception"); }
+    wwasi::put64(inst.native_frames,inst.native_offsets[index]+128,inst.exception_records[ex.slot]);
+    return wtype::err_ok();
+}
+
+// Pass numeric values and managed root slots in declaration order within
+// each list. A reference must have the tag field's canonical type.
+fn throw_native_values(inst: ComponentInstance&, tag: u32, values: const wtype::Value[:],
+    roots: const i64[:] = []) -> wtype::Error {
+    let index = inst.native_active;
+    if index < 0 || index >= inst.native_busy.len || !inst.native_busy[index] {
+        return wtype::err_new(wtype::ErrorKind.Host,"no active native caller");
+    }
+    if tag >= inst.native_tag_ends.len || tag >= inst.fiber_tags.len {
+        return wtype::err_new(wtype::ErrorKind.Host,"invalid native tag");
+    }
+    let start = if tag == 0 { 0 } else { inst.native_tag_ends[tag-1] };
+    if values.len+roots.len != inst.native_tag_ends[tag]-start {
+        return wtype::err_new(wtype::ErrorKind.Host,"wrong native exception arity");
+    }
+    let layout = inst.fiber_tags[tag];
+    var data: u8[>..] = [];
+    data.resize(8*layout.words,0);
+    var root: i64 = 0;
+    var scalar: i64 = 0;
+    for field in inst.native_tag_fields[start..inst.native_tag_ends[tag]] {
+        if field.kind == wtype::ValKind.Ref {
+            if field.canonical < 0 || root >= roots.len || native_struct_type(inst,roots[root]) != field.canonical {
+                return wtype::err_new(wtype::ErrorKind.Host,"expected a matching rooted struct");
+            }
+            wwasi::put64(data,8*field.word,inst.native_pins[roots[root]]);
+            root += 1;
+            continue;
+        }
+        if scalar >= values.len || values[scalar].kind != field.kind {
+            return wtype::err_new(wtype::ErrorKind.Host,"expected a matching numeric exception field");
+        }
+        let value = values[scalar];
+        scalar += 1;
+        wwasi::put64(data,8*field.word,value.lo);
+        if field.kind == wtype::ValKind.V128 { wwasi::put64(data,8*field.word+8,value.hi); }
+    }
+    var fibers = native_fibers(inst);
+    let result = wwasi::fiber_throw(fibers,inst.native_frames[inst.native_offsets[index]..],tag,data);
+    if result != 255 { return wtype::err_new(wtype::ErrorKind.Host,wwasi::native_trap(result as i64)); }
+    return wtype::err_ok();
+}
+
+// Keep numeric struct fields once per canonical type. The collector
+// already records object sizes and managed field offsets separately.
+fn register_native_structs(inst: ComponentInstance&, m: const wdec::Module&, ids: const u32[:]) {
+    for ty,i in m.subtypes {
+        if ty.comp_kind != wtype::CompositeKind.Struct || ty.has_descriptor || ty.has_describes { continue; }
+        let id = ids[i] as i64;
+        if id >= inst.native_structs.len { inst.native_structs.resize(id+1,NativeStructLayout {}); }
+        if inst.native_structs[id].first >= 0 { continue; }
+        let first = inst.native_fields.len;
+        var pos: u32 = 8;
+        for j in ty.len1 {
+            let storage = m.fields[ty.start1+j].storage;
+            let kind = wtype::storage_unpacked(storage).kind;
+            if kind == wtype::ValKind.Ref { break; }
+            let width = waot::gc_width(m,storage);
+            pos = waot::gc_field_offset(pos,width);
+            inst.native_fields.push(NativeStructField { kind,pos,width });
+            pos += width;
+        }
+        if inst.native_fields.len == first+ty.len1 {
+            inst.native_structs[id] = NativeStructLayout { first,ty.len1 };
+        } else { inst.native_fields.resize(first,NativeStructField { wtype::ValKind.I32,0,0 }); }
+    }
+}
+
+fn native_tag_struct_type(inst: const ComponentInstance&, tag: u32, index: i64) -> i64 {
+    if tag >= inst.native_tag_ends.len { return -1; }
+    let start = if tag == 0 { 0 } else { inst.native_tag_ends[tag-1] };
+    if index < 0 || index >= inst.native_tag_ends[tag]-start { return -1; }
+    let id = inst.native_tag_fields[start+index].canonical;
+    if id < 0 || id >= inst.gc_layouts.len || inst.gc_layouts[id].array { return -1; }
+    return id;
+}
+
+fn native_struct_type(inst: const ComponentInstance&, slot: i64) -> i64 {
+    if slot < 0 || slot >= inst.native_pins.len || inst.native_heap == 0 { return -1; }
+    let ptr = inst.native_pins[slot];
+    let limit = if inst.native_active < 0 { inst.native_cursor }
+        else { binary::u64le(inst.native_frames,inst.native_offsets[inst.native_active]) };
+    if ptr < (inst.native_heap as u64) || (ptr&7) != 0 || ptr >= limit { return -1; }
+    var header: u8[4] = [0;4];
+    if !wwasi::heap_copy(header,ptr,0) { return -1; }
+    let word = binary::u32le(header,0);
+    if (word&7) != 0 { return -1; }
+    return (word>>3) as i64;
+}
+
+fn native_struct_field(inst: const ComponentInstance&, slot: i64, index: i64) -> wtype::Value, bool {
+    let id = native_struct_type(inst,slot);
+    if id < 0 || id >= inst.native_structs.len { return wtype::Value {},false; }
+    let ty = inst.native_structs[id];
+    if index < 0 || index >= ty.count { return wtype::Value {},false; }
+    let field = inst.native_fields[ty.first+index];
+    var data: u8[16] = [0;16];
+    if !wwasi::heap_copy(data[..field.width],inst.native_pins[slot]+(field.offset as u64),0) {
+        return wtype::Value {},false;
+    }
+    let lo = binary::u64le(data,0);
+    if field.kind == wtype::ValKind.V128 { return wtype::val_v128(lo,binary::u64le(data,8)),true; }
+    return wwasi::native_value(field.kind,lo),true;
+}
+
+// A parked caller owns the current allocation cursor. Publish only a
+// complete object and keep its root live until the host callback returns.
+fn with_native_struct<Use>(inst: ComponentInstance&, id: i64, fields: const wtype::Value[:]) -> wtype::Error {
+    let index = inst.native_active;
+    if index < 0 || index >= inst.native_busy.len || !inst.native_busy[index] {
+        return wtype::err_new(wtype::ErrorKind.Host,"no active native caller");
+    }
+    if id < 0 || id >= inst.native_structs.len || id >= inst.gc_layouts.len ||
+        inst.native_structs[id].first < 0 || inst.gc_layouts[id].size < 8 {
+        return wtype::err_new(wtype::ErrorKind.Host,"expected a native numeric struct");
+    }
+    let ty = inst.native_structs[id];
+    if fields.len != ty.count { return wtype::err_new(wtype::ErrorKind.Host,"wrong native struct arity"); }
+    let size = inst.gc_layouts[id].size;
+    var data: u8[>..] = [];
+    data.resize(size,0);
+    wwasi::put32(data,0,(id as u32)<<3);
+    for v,i in fields {
+        let field = inst.native_fields[ty.first+i];
+        if v.kind != field.kind { return wtype::err_new(wtype::ErrorKind.Host,"wrong native struct field type"); }
+        for j in field.width as i64 {
+            let val = if j >= 8 { v.hi } else { v.lo };
+            data[field.offset+j] = (val>>(8*(j%8))) as! u8;
+        }
+    }
+    let at = inst.native_offsets[index];
+    var ptr = binary::u64le(inst.native_frames,at);
+    let limit = binary::u64le(inst.native_frames,at+8);
+    if ptr+(size as u64) > limit {
+        let err = collect_native_caller(inst);
+        if !wtype::err_is_ok(err) { return err; }
+        ptr = binary::u64le(inst.native_frames,at);
+    }
+    if ptr+(size as u64) > limit || !wwasi::heap_copy(data,ptr,1) {
+        return wtype::err_new(wtype::ErrorKind.ResourceLimit,"native struct allocation failed");
+    }
+    wwasi::put64(inst.native_frames,at,ptr+(size as u64));
+    let slot = inst.native_pins.len;
+    inst.native_pins.push(ptr);
+    let err = Use(slot);
+    inst.native_pins.resize(slot,0);
+    return err;
 }

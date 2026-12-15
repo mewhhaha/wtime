@@ -60,6 +60,7 @@ def payload_cases(root, tmp, conf):
     catcher = """(module
       (import "peer" "value" (tag $value (param i64 v128 i32)))
       (import "peer" "raise" (func $raise (param i32)))
+      (func (export "escape") (call $raise (i32.const 77)))
       (func (export "catch") (result i32) (local $v v128)
         (block $caught (result i64 v128 i32)
           (try_table (catch $value $caught) (call $raise (i32.const 5)))
@@ -209,7 +210,10 @@ def check_payloads(client, directory, cases, payloads):
         result = subprocess.run([*args, *(cmd for cmd, _ in steps)], capture_output=True, text=True, timeout=30)
         lines = result.stdout.splitlines()
         assert result.returncode == 0, (result.returncode, lines, result.stderr)
-        expected = [want for _, want in steps if want is not None]
+        expected = []
+        for _, want in steps:
+            if want is not None:
+                expected.extend(want if isinstance(want, tuple) else (want,))
         assert len(lines) == len(expected), (lines, expected)
         for actual, want in zip(lines, expected):
             if want == "exception":
@@ -233,7 +237,25 @@ def check_payloads(client, directory, cases, payloads):
            ("invoke\tthrow_to_host\t0\ti32:9", "exception"), ("take", "tag 1"),
            ("field\t0", "i32:9"), ("collect", None), ("select\t0", None),
            ("inspect-field\t1\tread-box", "ok i32:90"), ("take", "none"))
-    print("Goose Store: pending tag, scalar and vector payloads, imported tag and managed field across GC passed")
+    # Replace the guest functions with Goose callbacks. Match the original
+    # host allocation and GC, then test rethrow and vector construction.
+    verify((load(payloads["provider"]), "ok"), ("register\thost", None), ("boxed-import", None),
+           (load(payloads["consumer"]), "ok"),
+           ("invoke\tcatch_host_throw\t1\ti32:7", ("host boxed throw", "ok i32:707")),
+           ("invoke\tcatch_guest_throw\t1\ti32:8", "ok i32:88"), ("take", "none"),
+           ("invoke\tthrow_to_host\t0\ti32:9", "exception"), ("take", "tag 1"),
+           ("field\t0", "i32:9"), ("select\t0", None),
+           ("inspect-field\t1\tread-box", "ok i32:90"))
+    verify((load(payloads["provider"]), "ok"), ("register\thost", None), ("throw-import", None),
+           (load(payloads["consumer"]), "ok"),
+           ("invoke\tcatch_host_throw\t1\ti32:7", ("host rethrow", "ok i32:707")),
+           ("take", "none"))
+    verify((load(payloads["vector"]), "ok"), ("register\tpeer", None), ("vector-import", None),
+           (load(payloads["catcher"]), "ok"),
+           ("invoke\tcatch\t1", ("host throw", "ok i32:14")), ("take", "none"),
+           ("invoke\tescape\t0", ("host throw", "exception")), ("take", "tag 0"),
+           ("field\t2", "i32:77"))
+    print("Goose Store: pending tag, scalar, vector and managed fields across GC, host throw and rethrow passed")
 
 
 def check_cross_catch(tmp, clients, payloads):

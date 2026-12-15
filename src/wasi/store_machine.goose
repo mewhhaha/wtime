@@ -545,10 +545,26 @@ fn native_callback<H>(frames: u8[>..]&, begin: i64, end: i64, s: wrt::Store&, me
         s.stack.push(native_value(s.host_val_types[func.host_params_start+i].kind,bits));
     }
     if s.budget.has_fuel { s.budget.fuel = binary::u64le(f,232); }
+    // Only the active host call may publish a throw. The ABI uses a
+    // separate pointer from the pending record retained by the embedding.
+    put64(f,128,0);
     let err = H(func.host_kind,func.host_id);
     let current = frames[begin..end];
     if s.budget.has_fuel { put64(current,232,s.budget.fuel); }
-    if !wtype::err_is_ok(err) || s.stack.len != top+func.host_results_len { return false; }
+    if !wtype::err_is_ok(err) {
+        put64(current,128,0);
+        return false;
+    }
+    if binary::u64le(current,128) != 0 {
+        // Throwing bypasses the normal result slots. Restore any child
+        // stack boundary before resuming the guest's exception handlers.
+        s.stack.resize(top,wtype::Value {});
+        if child { put64(current,CTX+40,floor); }
+        put64(current,336,255);
+        return sync_memories(s,memories,1);
+    }
+    if s.stack.len != top+func.host_results_len { return false; }
+    put64(current,336,0);
     if child {
         for v,i in s.stack[top..] {
             let at = (8*i)%buffer.len;
@@ -651,8 +667,7 @@ fn native_call<GetFibers,H>(frames: u8[>..]&, begin: i64, end: i64, s: wrt::Stor
         }
         else if result == -2 { put64(frames[begin..end],336,native_grow(frames,begin,s,memories)); }
         else if result != -1 { break; }
-        else if native_callback(frames,begin,end,s,memories,kind,H) { put64(frames[begin..end],336,0); }
-        else {
+        else if !native_callback(frames,begin,end,s,memories,kind,H) {
             let f = frames[begin..end];
             put64(f,344,paused_guest_pc(f));
             put64(f,336,0x7fff0001);
