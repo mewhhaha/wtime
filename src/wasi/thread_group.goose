@@ -9,6 +9,7 @@ import runtime.store;
 import runtime.memory_views;
 import runtime.view_io;
 import wasi.native;
+import wasi.thread_ids;
 
 // Borrowed by the embedding for the duration of with_wasi_threads.
 // Workers have separate Stores. The owner pins the shared memory and
@@ -174,8 +175,24 @@ fn spawn_thread(ctx: WasiThreadsCtx, arg: u32) -> u32 {
     lock_group(ctx);
     reap_group(ctx);
     let limit = group_read(ctx,8);
-    let id = group_read(ctx,24)+1;
-    if is_terminated(ctx) || group_read(ctx,32) >= limit || id > 0x1fffffff {
+    let live = group_read(ctx,32);
+    if is_terminated(ctx) || live >= limit {
+        group_write(ctx,0,0);
+        return 0xffffffff;
+    }
+    let id = choose_thread_id(group_read(ctx,24),live,THREAD_ID_MAX) { candidate =>
+        var remaining = live;
+        var found = false;
+        for i in limit as i64 {
+            if remaining == 0 { break; }
+            let at = THREAD_HEADER + THREAD_SLOT*(i as u64);
+            if group_read(ctx,at) == 0 { continue; }
+            remaining -= 1;
+            if (group_read(ctx,at+16)>>32) == candidate { found = true; break; }
+        }
+        found
+    };
+    if id == 0 {
         group_write(ctx,0,0);
         return 0xffffffff;
     }

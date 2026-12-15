@@ -162,7 +162,7 @@ fn native_instance(m: const wdec::Module&, meta: const waot::StoreMeta&, code: c
             }
             let _ = wrt::view_io(23,0,0,status);
         }
-        if started && lane.tid != 0 { let _ = wrt::view_atomic(lane.group,0,8,3,1,0); }
+        if started && lane.tid != 0 { release_command_id(lane.group,lane.tid); }
         join_children(children,true);
     }
     release_fibers(fibers);
@@ -217,7 +217,7 @@ fn run_core_image(eng: wrt::Engine&, request: CommandLane, raw: const u8[:], fil
             if wdec::mod_slice(m,imp.module_span) == "wasi" && wdec::mod_slice(m,imp.name_span) == "thread-spawn" { spawn = true; }
         }
         if !lane.preview1_only && lane.tid == 0 && (spawn || m.imported_memories != 0) && m.imported_memories <= 65 {
-            group.resize(40+8*m.imported_memories,0);
+            group.resize(COMMAND_HEADER+8*m.imported_memories,0);
             lane.group = native_store_frame(group);
             if spawn {
                 p1_init(files);

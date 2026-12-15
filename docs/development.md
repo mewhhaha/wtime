@@ -1718,6 +1718,10 @@ Run `python3 -B scripts/check_reactor.py "$RUST"` to compare against `tools/wtim
 
 ### WASI threads in core commands
 
+The [ID allocator](../src/wasi/thread_ids.goose) wraps at 536870911 and skips IDs still in use. The embedding and cooperative scheduler check existing worker slots. The native command keeps an array of live IDs shared by parent and child Stores. It grows with concurrent spawns and releases IDs after a failed start or worker completion.
+
+Run `cargo test --locked --manifest-path "$RUST/tools/wtime-wasi-host/Cargo.toml" --lib threads::tests::` and the guest comparison below. With ID 1 still live, the Goose embedding previously returned -1 after issuing 536870911. It now issues 2, matching Rust. The guest recorded all three IDs in shared memory. The cooperative scheduler produced the same sequence. The native command allocator also passed the Rust test's three-ID exhaustion and reuse sequence and retained live IDs while growing its table.
+
 On Linux x64, `wtime-run` detects `wasi.thread-spawn` and checks the signature of `wasi_thread_start`. Use `--max-threads N` to change the default limit of 64 live children. Spawns beyond the limit return -1. Raw, cached and explicitly trusted precompiled commands use the same [native worker implementation](../src/wasi/command_threads.goose). Each child starts a separate Store with its own globals and fuel. Children share the imported memory mappings, atomic wait queue and Preview 1 descriptor table. A child can close or move a descriptor opened by its parent and vice versa.
 
 A spawn waits for the child's start section to finish. A failed initialization returns -1 to the caller. A normal return joins descendants. A running worker's trap or `proc_exit` terminates the CLI process, including any blocked siblings. The [cooperative scheduler](../src/wasi/threads.goose) remains available for source commands without native worker support. It uses [parked stacks](../src/runtime/workers.goose) in one Store, so blocking host calls can delay all workers. The cooperative path retains completed instances and cannot spawn workers in start sections.

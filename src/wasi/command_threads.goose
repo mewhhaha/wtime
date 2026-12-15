@@ -14,12 +14,15 @@ import wasi.preview1;
 import wasi.clock;
 import wasi.errors;
 import wasi.native;
+import wasi.thread_ids;
 import wasi.preview1_files;
 import wasi.store_machine;
 
 // The process owns the group's pinned block until the last worker joins.
 // Bytes 0 and 8 count live children and issued IDs. Bytes 16..40 are the
-// native atomic wait queue. Imported memory bases follow at offset 40.
+// native atomic wait queue. The ID lock, array address and capacity use
+// bytes 40..64. Imported memory bases follow at offset 64.
+const COMMAND_HEADER: i64 = 64;
 const COMMAND_JOB: i64 = 0x57415349;
 
 struct CommandLane {
@@ -72,11 +75,77 @@ fn thread_imports(eng: wrt::Engine&, s: wrt::Store&, m: const wdec::Module&, met
     return false;
 }
 
+// The dense ID array grows with concurrent workers, independent of the
+// user-supplied limit. Protect selection, publication and removal together.
+fn command_id_lock(group: i64) {
+    while wrt::view_atomic(group,40,8,8,0,1) != 0 { sleep_ms(1); }
+}
+
+fn grow_command_ids(group: i64, old: i64, cap: u64) -> i64 {
+    let size: u64 = if cap == 0 { 16 } else { cap*2 };
+    let next = native_store_heap((size*8) as i64);
+    if next <= 0 { return 0; }
+    for i in cap as i64 {
+        let off = (i as u64)*8;
+        let id = wrt::view_atomic(old,off,8,0,0,0);
+        let _ = wrt::view_atomic(next,off,8,1,id,0);
+    }
+    if old > 0 { let _ = native_store_release(old,(cap*8) as i64); }
+    let _ = wrt::view_atomic(group,48,8,1,next as u64,0);
+    let _ = wrt::view_atomic(group,56,8,1,size,0);
+    return next;
+}
+
+fn reserve_command_id(group: i64, limit: u64, maximum: u64 = THREAD_ID_MAX) -> u32 {
+    command_id_lock(group);
+    let live = wrt::view_atomic(group,0,8,0,0,0);
+    var ids = wrt::view_atomic(group,48,8,0,0,0) as i64;
+    let cap = wrt::view_atomic(group,56,8,0,0,0);
+    let full = live >= limit || live >= maximum;
+    if !full && live == cap { ids = grow_command_ids(group,ids,cap); }
+    var id: u64 = 0;
+    if !full && ids > 0 {
+        let last = wrt::view_atomic(group,8,8,0,0,0);
+        id = choose_thread_id(last,live,maximum) { candidate =>
+            var found = false;
+            for i in live as i64 {
+                if wrt::view_atomic(ids,(i as u64)*8,8,0,0,0) == candidate { found = true; break; }
+            }
+            found
+        };
+        if id != 0 {
+            let _ = wrt::view_atomic(ids,live*8,8,1,id,0);
+            let _ = wrt::view_atomic(group,8,8,1,id,0);
+            let _ = wrt::view_atomic(group,0,8,1,live+1,0);
+        }
+    }
+    let _ = wrt::view_atomic(group,40,8,1,0,0);
+    return id as u32;
+}
+
+fn release_command_id(group: i64, id: u32) {
+    command_id_lock(group);
+    let live = wrt::view_atomic(group,0,8,0,0,0);
+    let ids = wrt::view_atomic(group,48,8,0,0,0) as i64;
+    for i in live as i64 {
+        let off = (i as u64)*8;
+        if wrt::view_atomic(ids,off,8,0,0,0) != id { continue; }
+        let tail = wrt::view_atomic(ids,(live-1)*8,8,0,0,0);
+        let _ = wrt::view_atomic(ids,off,8,1,tail,0);
+        let _ = wrt::view_atomic(group,0,8,1,live-1,0);
+        break;
+    }
+    let _ = wrt::view_atomic(group,40,8,1,0,0);
+}
+
 fn group_memory(group: i64, i: u64) -> i64 {
-    return wrt::view_atomic(group,40+8*i,8,0,0,0) as i64;
+    return wrt::view_atomic(group,(COMMAND_HEADER as u64)+8*i,8,0,0,0) as i64;
 }
 
 fn release_group(group: i64, n: u32) {
+    let ids = wrt::view_atomic(group,48,8,0,0,0) as i64;
+    let cap = wrt::view_atomic(group,56,8,0,0,0);
+    if ids > 0 { let _ = native_store_release(ids,(cap*8) as i64); }
     for i in n {
         let base = group_memory(group,i);
         if base > 0 { let _ = wrt::view_io(8,base,0,0); }
@@ -98,7 +167,7 @@ fn bind_command_memories(m: const wdec::Module&, meta: const waot::StoreMeta&, l
             if bytes > 4294967296 { return false; }
             base = wrt::view_io(0,0,bytes as i64,0);
             if base <= 0 { return false; }
-            let _ = wrt::view_atomic(lane.group,40+8*i,8,1,base as u64,0);
+            let _ = wrt::view_atomic(lane.group,(COMMAND_HEADER as u64)+8*i,8,1,base as u64,0);
             var max = meta.memory_max[i as i64];
             if max > mt.limits.max { max = mt.limits.max; }
             let cap = (4294967296 as u64) >> mt.page_size_log2;
@@ -219,12 +288,10 @@ fn join_children(children: i64[>..]&, all: bool) {
     children.resize(live,0);
 }
 
-fn launch_child(lane: CommandLane, arg: u32, limits: wrt::ExecutionLimits, files: Preview1Files&,
+fn launch_child(lane: CommandLane, id: u32, arg: u32, limits: wrt::ExecutionLimits, files: Preview1Files&,
     s: wrt::Store&, children: i64[>..]&) -> u32 {
-    let id = wrt::view_atomic(lane.group,8,8,2,1,0)+1;
-    if id > 0x1fffffff { return 0xffffffff; }
     var child = lane;
-    child.tid = id as u32;
+    child.tid = id;
     child.argument = arg;
     var packet: u8[>..] = [];
     packet.resize(8,0);
@@ -248,7 +315,7 @@ fn launch_child(lane: CommandLane, arg: u32, limits: wrt::ExecutionLimits, files
         return 0xffffffff;
     }
     children.push(control);
-    return id as u32;
+    return id;
 }
 
 fn command_dispatch(lane: CommandLane, limits: wrt::ExecutionLimits, files: Preview1Files&,
@@ -256,13 +323,12 @@ fn command_dispatch(lane: CommandLane, limits: wrt::ExecutionLimits, files: Prev
     if kind != wrt::HOST_WASI || op != WASI_THREAD_SPAWN { return dispatch_files(lane.descriptors,files,s,kind,op); }
     let arg = wtype::val_as_u32(s.stack.pop());
     var result: u32 = 0xffffffff;
-    while lane.group != 0 && lane.image > 0 {
-        let live = wrt::view_atomic(lane.group,0,8,0,0,0);
-        if live >= lane.limit { break; }
-        if wrt::view_atomic(lane.group,0,8,8,live,live+1) != live { continue; }
-        result = launch_child(lane,arg,limits,files,s,children);
-        if result == 0xffffffff { let _ = wrt::view_atomic(lane.group,0,8,3,1,0); }
-        break;
+    if lane.group != 0 && lane.image > 0 {
+        let id = reserve_command_id(lane.group,lane.limit);
+        if id != 0 {
+            result = launch_child(lane,id,arg,limits,files,s,children);
+            if result == 0xffffffff { release_command_id(lane.group,id); }
+        }
     }
     s.stack.push(wtype::val_u32(result));
     return wtype::err_ok();

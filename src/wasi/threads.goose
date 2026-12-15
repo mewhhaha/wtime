@@ -9,6 +9,7 @@ import runtime.store;
 import runtime.workers;
 import runtime.exec;
 import runtime.budget;
+import wasi.thread_ids;
 import wasi.preview1;
 import wasi.preview1_files;
 
@@ -74,7 +75,18 @@ fn thread_dispatch(g: ThreadGroup&, s: wrt::Store&, files: Preview1Files&, kind:
         return wasi_dispatch_files(files,s,kind,op);
     }
     let arg = wtype::val_as_u32(s.stack.pop());
-    if g.active >= g.limit || s.quantum == 0 || g.next_tid > 0x1fffffff {
+    if g.active >= g.limit || s.quantum == 0 {
+        s.stack.push(wtype::val_u32(0xffffffff));
+        return wtype::err_ok();
+    }
+    let id = choose_thread_id((g.next_tid as u64)-1,g.active,THREAD_ID_MAX) { candidate =>
+        var found = false;
+        for worker in g.workers {
+            if worker.live && worker.tid == candidate { found = true; break; }
+        }
+        found
+    };
+    if id == 0 {
         s.stack.push(wtype::val_u32(0xffffffff));
         return wtype::err_ok();
     }
@@ -85,10 +97,10 @@ fn thread_dispatch(g: ThreadGroup&, s: wrt::Store&, files: Preview1Files&, kind:
         s.waiters.push(wrt::AtomicWaiter {});
     }
     let saved = g.workers[slot].stack;
-    g.workers[slot] = Thread { tid: g.next_tid, arg: arg, parent: s.scope, stack: saved, .. };
+    g.workers[slot] = Thread { tid: id as u32, arg: arg, parent: s.scope, stack: saved, .. };
     s.waiters[slot] = wrt::AtomicWaiter {};
-    s.stack.push(wtype::val_u32(g.next_tid));
-    g.next_tid += 1;
+    s.stack.push(wtype::val_u32(id as u32));
+    g.next_tid = if id == THREAD_ID_MAX { 1 } else { (id as u32)+1 };
     g.active += 1;
     // Finish child instantiation before letting the parent see its result.
     g.pending = slot;

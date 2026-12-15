@@ -11,6 +11,9 @@ import runtime.invoke;
 import runtime.host;
 import runtime.memory_views;
 import runtime.view_io;
+import wasi.native;
+import wasi.threads;
+import wasi.command_threads;
 import wasi.thread_group;
 import wasi.thread_host;
 import wasi.preview1_files;
@@ -114,6 +117,43 @@ fn observer(job: i64, address: i64) -> i64 {
     return 0;
 }
 
+// Match the original host library's bounded exhaustion and live-ID skip
+// tests. Grow the command table while earlier workers are still live.
+fn command_ids() {
+    var header: u8[>..] = [];
+    header.resize(wwasi::COMMAND_HEADER,0);
+    let p = wwasi::native_store_frame(header);
+    assert(p > 0);
+    for id in 3 { assert(wwasi::reserve_command_id(p,4,3) == (id as u32)+1); }
+    assert(wwasi::reserve_command_id(p,4,3) == 0);
+    wwasi::release_command_id(p,2);
+    assert(wwasi::reserve_command_id(p,4,3) == 2);
+    assert(wwasi::reserve_command_id(p,4,3) == 0);
+    let _ = wrt::view_atomic(p,8,8,1,0x1ffffffe,0);
+    assert(wwasi::reserve_command_id(p,64) == 0x1fffffff);
+    for i in 32 { assert(wwasi::reserve_command_id(p,64) == (i as u32)+4); }
+    let _ = wrt::view_atomic(p,8,8,1,0x1ffffffe,0);
+    assert(wwasi::reserve_command_id(p,64) == 36);
+    wwasi::release_group(p,0);
+}
+
+fn cooperative_ids() {
+    var g = wwasi::ThreadGroup {};
+    var files = wwasi::Preview1Files {};
+    var s = wrt::Store {};
+    s.quantum = 1;
+    g.workers.push(wwasi::Thread {});
+    s.waiters.push(wrt::AtomicWaiter {});
+    let expected: u32[3] = [1,0x1fffffff,2];
+    for id in expected {
+        if id == 0x1fffffff { g.next_tid = id; }
+        s.stack.push(wtype::val_u32(0));
+        require(wwasi::thread_dispatch(g,s,files,wrt::HOST_WASI,wwasi::WASI_THREAD_SPAWN));
+        assert(wtype::val_as_u32(s.stack.pop()) == id);
+    }
+    assert(g.next_tid == 3);
+}
+
 fn suite(eng: wrt::Engine&, s: wrt::Store&, v: wrt::MemoryViews&) {
     let memory,err = wrt::create_view_memory(s,v,wtype::MemoryType { limits: wtype::Limits { 1,true,2 },shared: true, .. });
     require(err);
@@ -121,6 +161,25 @@ fn suite(eng: wrt::Engine&, s: wrt::Store&, v: wrt::MemoryViews&) {
     require(es);
     let base = s.mems[memory.addr].view_base;
     let argv = args();
+    if argv.len == 3 && argv[2] == "--wrap" {
+        command_ids();
+        cooperative_ids();
+        let cfg = wwasi::WasiThreadsConfig { max_threads: 3, .. };
+        let result = wwasi::with_wasi_threads(s,v,shared,cfg) { ctx =>
+            let first = wwasi::spawn_thread(ctx,4);
+            wwasi::group_write(ctx,24,0x1ffffffe);
+            let last = wwasi::spawn_thread(ctx,8);
+            let wrapped = wwasi::spawn_thread(ctx,12);
+            print("TIDs ", first, " ",last," ",wrapped);
+            let _ = wrt::view_atomic(base,0,4,1,1,0);
+            let _ = wrt::view_wait(base,0,0,0xffffffff,0);
+            assert(wwasi::join_all_threads(ctx) == 0);
+            assert(first == 1 && last == 0x1fffffff && wrapped == 2);
+            assert(read(base,4) == first && read(base,8) == last && read(base,12) == wrapped);
+        };
+        require(result);
+        return;
+    }
     if argv.len == 3 && (argv[2] == "--missing" || argv[2] == "--bad-type") {
         var bytes: u8[>..] = [];
         assert(read_file(argv[1],bytes));

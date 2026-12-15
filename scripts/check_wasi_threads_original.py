@@ -113,6 +113,18 @@ def embedding(args, tmp, source):
     # directly and supplies env.child_join, Store initialization and fuel.
     host = build_linux_test(tmp, "wasi_joins", build.find_goosew(args.goosew),
                             build.find_prev_wtime_aot(args.wtime_aot), memory_views=True)
+    # Replica of the host library allocation test, plus real workers
+    # recording the IDs in shared memory before the parent joins them.
+    text = tmp / "ids.wat"
+    wasm = text.with_suffix(".wasm")
+    text.write_text("""(module
+  (import "env" "memory" (memory 1 2 shared))
+  (export "memory" (memory 0))
+  (func (export "wasi_thread_start") (param i32 i32)
+    local.get 1 local.get 0 i32.atomic.store
+    i32.const 0 i32.const 0 i64.const -1 memory.atomic.wait32 drop))""")
+    subprocess.run([args.conf, "encode", text, "-o", wasm], check=True)
+    subprocess.run([host, "--allow-files", "/", "--", wasm, "--wrap"], check=True, timeout=15)
     (tmp / "hello.txt").write_bytes(b"shared-fd-table-works!")
     modes = {
         "rejects_missing": ["--missing", "--bad-type"],
