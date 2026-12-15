@@ -1760,7 +1760,53 @@ python3 -B scripts/check_run_original.py "$RUST" --runner "$RUST_RUN"
 python3 -B scripts/check_run_original.py "$RUST" --runner build/wtime-run
 ```
 
-At Rust revision `2fe6f48`, the reference passes 9/9. Goose passes 7/9, including the real WASI Preview 2 standard library guest. The full command exits with failure. Two tests use a separate Rust component consumer that rejects the Goose producer fingerprint. CI runs the seven passing cases across `native_component`, `real_wasip2`, `v070_production_server`, `component_composition` and `v070_integration`. Each filtered run reports its omissions.
+On Linux x64 at Rust revision `6946bfe6`, the original Rust runner passes 9/9.
+The unmodified Rust receiver accepts only its own compiler fingerprint. Running the same
+suite with Goose therefore reports 7/9, with both failures in `precompile_cwasm`.
+Both tests get through compilation before the separate consumer rejects the bundle.
+Keep this comparison as a control when testing compatibility.
+
+#### Reading Goose bundles in an existing Rust host
+
+Use [the optional reader patch](../tools/compat/goose-reader.patch) in a separate
+Rust v0.15.0 checkout when migrating a trusted application. It adds a second, explicit
+compiler identity to the Rust component bundle reader on Linux x64. The patch leaves
+the Rust writer, disk cache keys and Goose output unchanged. Both builds must be unsalted.
+In the exact Goose checkout used to build the producer, run the following with
+`RUST` pointing to the clean Rust checkout.
+
+```sh
+git -C "$RUST" apply "$PWD/tools/compat/goose-reader.patch"
+WTIME_GOOSE_BUNDLE_ID="$(python3 -B scripts/build.py --print-bundle-id)" \
+  cargo build --locked --manifest-path "$RUST/tools/wtime-component-host/Cargo.toml" --bin wtime-run
+```
+
+Rebuild the consuming application with the same environment setting whenever the trusted
+producer ID changes. Omitting the variable at build time restores Rust-only acceptance.
+A matching fingerprint indicates compatibility. It cannot authenticate executable code.
+Load only trusted native artifacts and never derive the pin from a supplied bundle.
+
+Run `python3 -B scripts/check_rust_receiver.py "$RUST"` against a Git checkout of
+the reference. The check applies the patch to an archive of HEAD in a temporary directory.
+It compares absent, incorrect and correct pins across default, fuel, epoch and Spectre
+configurations, checks changed fingerprints and runs all nine original tests with the
+correct pin. The pinned run passes 9/9 with zero filtered tests.
+
+#### Native Scriptw commands on Linux x64
+
+```sh
+python3 -B scripts/check_scriptw.py --scriptw "$SCRIPTW" --oracle "$RUST_AOT" \
+  --corpus "$SCRIPTW_REPO/target/peers/fast"
+```
+
+Omit `--corpus` for two self-contained JavaScript cases covering arrays and live stdin.
+The full comparison adds 41 Porffor and 17 batch inputs from Scriptw. It rebuilds each
+WASI command from JavaScript and passes identical bytes to both x64 compilers. It runs
+each standalone ELF before and after a cache lookup and runs the native Store image
+with `wtime-run --allow-precompiled`. Both default and Spectre builds must match the
+expected full stdout with no stderr and a successful exit. Live workloads allow the
+recorded seed and result pairs. This checks WASI commands. The separate Store comparison
+covers loading a linked Scriptw runtime and program into one Engine.
 
 [The argument comparison](../scripts/check_run_args.py) extracts 36 literal negative cases from the original argument parser tests. Run `python3 -B scripts/check_run_args.py "$RUST"` to compare exit codes, stdout and diagnostics. All 36 match up to the usage appendix. With `--strict-usage`, 0/36 match the full output. The four command forms, all 40 option signatures by section, the version output and the extra newline on errors match. The [help text](../src/cli/run.txt) describes the actual Linux x64 host, its pooling and speculation barriers, and the lack of TLS transport. Linux x64 supports the [native Store cache](#native-store-cache-on-linux-x64). The original bad TLS test checks that the command fails before printing a serving banner. It does not demonstrate TLS support.
 

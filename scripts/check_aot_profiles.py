@@ -225,6 +225,31 @@ def invoke(exe: Path, slot: int, runner) -> None:
             1, b"", b"Trap: " + message + b"\n"), (exe.name, slot, result)
 
 
+def clock_policy(tmp, build, compilers, backend, runner):
+    wat = tmp / "clock.wat"
+    wasm = wat.with_suffix(".wasm")
+    # Map WASI EACCES to 42 so a host command-line error (exit 2) can't pass.
+    wat.write_text("""(module
+      (import "wasi_snapshot_preview1" "clock_time_get" (func $time (param i32 i64 i32) (result i32)))
+      (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+      (memory 1)
+      (func (export "_start")
+        i32.const 1 i64.const 1 i32.const 0 call $time i32.const 40 i32.add call $exit))""")
+    encode(build, wat, wasm)
+    for name, compiler in compilers.items():
+        exe = tmp / f"clock-{name}"
+        subprocess.run([compiler, wasm, "--backend", backend, "-o", exe], check=True)
+        for flags, status in [
+            (["--no-clock"], 42),
+            (["--time-limit", "15", "--stack-limit-mib", "64", "--no-clock", "--"], 42),
+            (["--stack-limit-mib", "64", "--time-limit", "15", "--", "--no-clock"], 40),
+            (["--clock-coarsen-ns", "1000"], 40),
+        ]:
+            result = subprocess.run([*runner, exe, *flags], capture_output=True, timeout=10)
+            assert (result.returncode, result.stdout, result.stderr) == (status, b"", b""), result
+    print(f"{backend} matched standalone clock policy and guest argument boundaries")
+
+
 def compare(tmp: Path, build: Path, oracle: Path, backend, runner, cc) -> None:
     wat = tmp / "dispatch.wat"
     wasm = tmp / "dispatch.wasm"
@@ -232,6 +257,7 @@ def compare(tmp: Path, build: Path, oracle: Path, backend, runner, cc) -> None:
     encode(build, wat, wasm)
     inputs = wasm.read_bytes()
     compilers = {"rust": oracle, "goose": build / "wtime-aot"}
+    clock_policy(tmp, build, compilers, backend, runner)
     for size in (0, 262144):
         # A custom section crosses a leaf boundary without changing execution.
         module = inputs if size == 0 else inputs + b"\x00\x80\x80\x10\x00" + bytes(size - 1)

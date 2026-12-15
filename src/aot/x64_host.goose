@@ -153,8 +153,6 @@ fn host_options(a: X64Asm&) {
     let rest = x64_new_label(a);
     let invalid = x64_new_label(a);
     let done = x64_new_label(a);
-    host_timestamp(a, CLOCK_ORIGIN);
-    x64_mov_mr(a, true, R15, START_NS, RAX);
     x64_xor_rr(a, false, RAX, RAX);
     x64_mov_mr(a, true, R15, CLOCK_STEP, RAX);
     x64_mov_mr(a, true, R15, TIMING_PATH, RAX);
@@ -236,11 +234,24 @@ fn host_options(a: X64Asm&) {
     x64_jmp(a, next);
     x64_bind(a, output);
     x64_mov_rm(a, true, RSI, R9, -8);
-    host_option(a, "--output-limit", rest);
+    let limits = x64_new_label(a);
+    host_option(a, "--output-limit", limits);
     host_next_arg(a, invalid);
     host_parse_number(a, invalid);
     x64_mov_mr(a, true, R15, OUTPUT_LIMIT, RAX);
     x64_jmp(a, next);
+    // The launcher owns these limits. Consume their arguments so later
+    // host options are still applied before the guest argument boundary.
+    x64_bind(a, limits);
+    for flag in ["--time-limit", "--stack-limit-mib"] {
+        let miss = x64_new_label(a);
+        x64_mov_rm(a, true, RSI, R9, -8);
+        host_option(a, flag, miss);
+        host_next_arg(a, done);
+        x64_jmp(a, next);
+        x64_bind(a, miss);
+    }
+    x64_jmp(a, rest);
     x64_bind(a, invalid);
     x64_mov_ri32(a, RDI, 2);
     x64_mov_ri32(a, RAX, 231);
@@ -251,6 +262,19 @@ fn host_options(a: X64Asm&) {
     x64_bind(a, done);
     x64_mov_mr(a, true, R15, 16, R8);
     x64_mov_mr(a, true, R15, 24, R9);
+
+    let stamp = x64_new_label(a);
+    let skip = x64_new_label(a);
+    x64_mov_rm(a, true, RAX, R15, CLOCK_STEP);
+    x64_cmp_ri(a, true, RAX, -1);
+    x64_jcc(a, CC_NE, stamp);
+    x64_mov_rm(a, true, RAX, R15, TIMING_PATH);
+    x64_test_rr(a, true, RAX, RAX);
+    x64_jcc(a, CC_E, skip);
+    x64_bind(a, stamp);
+    host_timestamp(a, CLOCK_ORIGIN);
+    x64_mov_mr(a, true, R15, START_NS, RAX);
+    x64_bind(a, skip);
 }
 
 // Direct standalone CLI startup: ignore SIGPIPE natively via rt_sigaction and pass

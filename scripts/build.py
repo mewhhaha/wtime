@@ -361,7 +361,12 @@ def main() -> int:
                         help="Include executed opcode keys in wtime-conformance reports")
     parser.add_argument("--performance-counters", action="store_true",
                         help="Include execution and preparation counts in wtime-conformance reports")
+    parser.add_argument("--print-bundle-id", action="store_true",
+                        help="Print this source tree's Store bundle producer ID and exit")
     args = parser.parse_args()
+    if args.print_bundle_id:
+        print(bundle_build_id().hex())
+        return 0
 
     out_dir = ROOT / args.out_dir
     if args.clean and out_dir.exists():

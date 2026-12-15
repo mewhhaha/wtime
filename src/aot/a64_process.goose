@@ -66,9 +66,6 @@ fn a64_parse_number(a: A64Asm&, bad: i64) {
 }
 
 fn a64_options(a: A64Asm&) {
-    a64_mov_imm64(a,0,1);
-    a64_timestamp(a);
-    a64_str64_uoff(a,0,26,ARM_CLOCK_ORIGIN);
     let deny = a64_new_label(a);
     let coarse = a64_new_label(a);
     let again = a64_new_label(a);
@@ -133,11 +130,22 @@ fn a64_options(a: A64Asm&) {
     a64_str64_uoff(a,13,26,ARM_ENV_COUNT);
     a64_b(a,again);
     a64_bind(a,output);
-    a64_option(a,"--output-limit",rest);
+    let limits = a64_new_label(a);
+    a64_option(a,"--output-limit",limits);
     a64_next_arg(a,bad);
     a64_parse_number(a,bad);
     a64_str64_uoff(a,0,26,ARM_OUTPUT);
     a64_b(a,again);
+    // Consume launcher-owned limits before looking for more host options.
+    a64_bind(a,limits);
+    for flag in ["--time-limit", "--stack-limit-mib"] {
+        let miss = a64_new_label(a);
+        a64_option(a,flag,miss);
+        a64_next_arg(a,finish);
+        a64_b(a,again);
+        a64_bind(a,miss);
+    }
+    a64_b(a,rest);
     a64_bind(a,bad);
     a64_mov_imm64(a,0,2);
     a64_syscall(a,94);
@@ -149,6 +157,15 @@ fn a64_options(a: A64Asm&) {
     a64_str64_uoff(a,0,26,ARM_REMAINING);
     a64_str64_uoff(a,10,26,ARM_ARGC);
     a64_str64_uoff(a,11,26,ARM_ARGV);
+
+    let skip = a64_new_label(a);
+    a64_ldr64_uoff(a,0,26,ARM_CLOCK_STEP);
+    a64_add_imm(a,true,0,0,1);
+    a64_cmp(a,0,31,0,skip);
+    a64_mov_imm64(a,0,1);
+    a64_timestamp(a);
+    a64_str64_uoff(a,0,26,ARM_CLOCK_ORIGIN);
+    a64_bind(a,skip);
 }
 
 fn a64_private_init(a: A64Asm&, lib: const wdec::Module&, slot: u32, globals: u32, trap: i64) -> bool {

@@ -2976,7 +2976,12 @@ fn compile_x64_emit_all(
     // Run the start section during instantiation, then invoke the command export if present.
     let pg_st = pgo;
     if pg_st && pg_st.path.len != 0 { x64_profile_init(a, pg_st, trap_lbl); }
+    let after_timing = x64_new_label(a);
+    x64_mov_rm(a, true, RAX, R15, TIMING_PATH);
+    x64_test_rr(a, true, RAX, RAX);
+    x64_jcc(a, CC_E, after_timing);
     host_timestamp(a, START_NS);
+    x64_bind(a, after_timing);
     if m.has_start {
         x64_call(a, func_lbls[m.start_func]);
         store_check_exception(a,a.uncaught);

@@ -1,6 +1,24 @@
 # Security & Multi-Tenant Worker Isolation Model
 
-`wtime` is designed to work cleanly in **both** everyday local execution (full speed, normal clocks, zero extra overhead by default) and **untrusted multi-tenant worker platforms** (such as running untrusted guest workers side by side on a shared Linux host).
+## Scope of the Goose rewrite
+
+The model below describes Rust wtime. Treat it as a reference for the rewrite. The Goose CLI
+[`untrusted-worker` profile](../../src/types/features.goose) sets interpreter limits including
+10 million fuel, 64 MiB of linear memory per Store and a 32 MiB GC budget. Selecting this profile
+does not configure an embedding application or create a process. For mutually hostile tenants,
+run each trust domain in a separate, restricted process or container with its own resource limits.
+Keep native artifacts and caches under the control of the trusted host.
+
+On Linux x64 the [Goose protection-key pool](../../src/runtime/protection_keys.goose)
+covers synchronous interpreter calls using private memory views. Required mode rejects an
+unavailable key. Automatic mode can use the default key. Native signal recovery, cross-thread
+access and asynchronous polling still need equivalent verification on the Goose host.
+
+Standalone x64 and ARM64 programs consume the launcher's `--time-limit S` and
+`--stack-limit-mib N` options so subsequent options such as `--no-clock` take effect.
+The launcher must enforce those two limits. Put host options before `--`.
+The [comparison](../../scripts/check_aot_profiles.py) tests WASI clock access on both sides
+of that argument boundary. Host timing reports on x64 still require a clock.
 
 ## 1. Isolation Boundaries
 
