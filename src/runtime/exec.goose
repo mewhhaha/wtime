@@ -2401,7 +2401,9 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
                                 interrupt = true;
                             }
                         }
-                        let rc = view_wait(s.mems[mem_addr].view_base,ea,width,value,limit);
+                        let base = s.mems[mem_addr].view_base;
+                        let rc = if s.group_interrupt == 0 { view_wait(base,ea,width,value,limit) }
+                            else { view_group_wait(base,ea,width,value,limit,s.group_interrupt) };
                         if rc == -125 {
                             step_err = wtype::err_new(wtype::ErrorKind.ResourceLimit,"execution cancelled during atomic wait");
                         } else if rc == 2 && interrupt {

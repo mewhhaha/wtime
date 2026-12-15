@@ -36,15 +36,19 @@ def word(offset, expected, memory=0):
     return f"i32.const {offset} i32.atomic.load {memory} i32.const {expected} i32.ne if unreachable end\n"
 
 
-def cases(source, tmp):
+def original_module(source, prefix, index=0):
     tests = dict(re.findall(r"^fn wasi_threads_(\w+)\(\) \{(.*?)^\}", source, re.M | re.S))
     assert len(tests) == 13, tests.keys()
+    body, = [v for k, v in tests.items() if k.startswith(prefix)]
+    wat = re.findall(r'r#"(.*?)"#', body, re.S)[index].strip()
+    for key, value in re.findall(r"const (\w+): \w+ = ([\d_]+);", body):
+        wat = wat.replace("{" + key + "}", str(int(value)))
+    return wat
 
+
+def cases(source, tmp):
     def module(prefix, index=0, *, join=True):
-        body, = [v for k, v in tests.items() if k.startswith(prefix)]
-        wat = re.findall(r'r#"(.*?)"#', body, re.S)[index].strip()
-        for key, value in re.findall(r"const (\w+): \w+ = ([\d_]+);", body):
-            wat = wat.replace("{" + key + "}", str(int(value)))
+        wat = original_module(source, prefix, index)
         assert wat.startswith("(module") and wat.endswith(")")
         wat = wat[:-1]
         if join:
@@ -105,18 +109,42 @@ def cases(source, tmp):
 
 
 def embedding(args, tmp, source):
-    # Keep both guest modules unmodified. The host calls spawn_pair or
-    # spawn_one directly and supplies env.child_join and a Store initializer.
+    # Keep the guest modules unmodified. The host calls guest exports
+    # directly and supplies env.child_join, Store initialization and fuel.
     host = build_linux_test(tmp, "wasi_joins", build.find_goosew(args.goosew),
                             build.find_prev_wtime_aot(args.wtime_aot), memory_views=True)
-    for prefix, flags in [("serialized_join", []), ("synchronous_startup", ["--retry"])]:
-        match = re.search(r"^fn wasi_threads_" + prefix + r'.*?r#"(.*?)"#', source, re.M | re.S)
-        assert match, prefix
+    (tmp / "hello.txt").write_bytes(b"shared-fd-table-works!")
+    modes = {
+        "rejects_missing": ["--missing", "--bad-type"],
+        "shared_preview1": ["--files"],
+        "serialized_join": [None],
+        "synchronous_startup": ["--retry", "--start-trap"],
+        "fuel_metered": ["--fuel", "--tiny-fuel", "--init-fuel"],
+        "child_trap": ["--trap"],
+        "child_proc": ["--exit-0", "--exit-42"],
+        "multi_memory": ["--multi"],
+        "four_concurrent": ["--rmw"],
+        "producer_consumer": ["--pair"],
+        "max_threads": ["--cap"],
+        "no_arc": ["--nested"],
+        "combined_preview1": ["--writer"],
+    }
+    for prefix, flags in modes.items():
         text = tmp / f"{prefix}.wat"
         wasm = text.with_suffix(".wasm")
-        text.write_text(match[1])
-        subprocess.run([args.conf, "encode", text, "-o", wasm], check=True)
-        subprocess.run([host, "--allow-files", tmp, "--", wasm, *flags], check=True, timeout=15)
+        for flag in flags:
+            text.write_text(original_module(source, prefix, int(flag in ("--bad-type", "--start-trap"))))
+            subprocess.run([args.conf, "encode", text, "-o", wasm], check=True)
+            cmd = [host, "--allow-files", tmp, "--", wasm]
+            if flag:
+                cmd.append(flag)
+            if flag == "--files":
+                cmd.append(tmp)
+            result = subprocess.run(cmd, check=True, stdout=subprocess.PIPE, timeout=15)
+            if flag == "--writer":
+                assert result.stdout.startswith(b"hello-from-thread\n"), result
+            print(result.stdout.decode().strip())
+    print(f"Embedding ran {sum(map(len, modes.values()))} cases from {len(modes)}/13 original tests")
 
 
 def run(args, tmp):

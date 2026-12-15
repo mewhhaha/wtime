@@ -836,6 +836,8 @@ root struct Store {
 
     cancelled: bool = false,
     memory_worker: bool = false,
+    // Optional borrowed stop word for a scoped native worker group.
+    group_interrupt: i64 = 0,
     // Optional one-shot cancellation at a committed bulk operation boundary.
     bulk_cancel_after: u64 = 0,
 
@@ -1747,10 +1749,14 @@ fn remaining_labels(s: const Store&) -> i64 {
 
 fn store_cancel(s: Store&) { s.cancelled = true; }
 fn store_is_cancelled(s: const Store&) -> bool {
-    return s.cancelled || (s.memory_worker && view_io(13,0,6,0) == 1);
+    return s.cancelled || (s.memory_worker && view_io(13,0,6,0) == 1)
+        || (s.group_interrupt != 0 && view_atomic(s.group_interrupt,0,8,0,0,0) != 0);
 }
 fn store_reset_cancellation(s: Store&) {
     if s.memory_worker { let _ = view_io(13,0,7,0); }
+    // Acknowledge a terminated group for this Store alone. The shared
+    // word stays set for siblings and future spawn attempts.
+    if s.group_interrupt != 0 && view_atomic(s.group_interrupt,0,8,0,0,0) != 0 { s.group_interrupt = 0; }
     s.cancelled = false;
 }
 
@@ -1758,7 +1764,7 @@ fn store_reset_cancellation(s: Store&) {
 // exposing scheduler events to the guest or requiring a host callback.
 fn execution_quantum(s: const Store&) -> i64 {
     if s.quantum > 0 { return s.quantum; }
-    return if s.memory_worker { 1024 } else { 0 };
+    return if s.memory_worker || s.group_interrupt != 0 { 1024 } else { 0 };
 }
 
 fn eng_subtype(eng: const Engine&, mod_id: i64, tidx: u32) -> wtype::SubTypeRec {

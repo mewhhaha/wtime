@@ -896,6 +896,10 @@ fn view_lock(lock: i64) {
 }
 
 export fn wt_view_wait(base: i64, offset: u64, width: u64, expected: u64, timeout: i64) -> i64 {
+    return wt_view_group_wait(base,offset,width,expected,timeout,0);
+}
+
+export fn wt_view_group_wait(base: i64, offset: u64, width: u64, expected: u64, timeout: i64, stop: i64) -> i64 {
     if base <= 4096 || offset > 4294967292 { return -22; }
     let lock = base-4096+64;
     let head = lock+8;
@@ -945,11 +949,14 @@ export fn wt_view_wait(base: i64, offset: u64, width: u64, expected: u64, timeou
     var result: i64 = 2;
     loop {
         if buffer_get(slot) == 2 { result = 0; break; }
-        if control != 0 && buffer_get(control+80) != 0 { result = -125; break; }
+        if (control != 0 && buffer_get(control+80) != 0) || (stop != 0 && buffer_get(stop) != 0) {
+            result = -125;
+            break;
+        }
         let left = if timeout < 0 { 1000000000 } else { timeout-(view_now()-begin) };
         if left <= 0 { break; }
         // A cancellation token is separate from the memory's queue.
-        let slice = if control != 0 && left > 5000000 { 5000000 } else { left };
+        let slice = if (control != 0 || stop != 0) && left > 5000000 { 5000000 } else { left };
         interval[0] = slice/1000000000;
         interval[1] = slice%1000000000;
         buffer_set(lock,0);
