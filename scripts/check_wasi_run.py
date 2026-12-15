@@ -113,7 +113,7 @@ def adapt_guests(host, tmp):
 
 def original(host, runner, tmp, bootstrap):
     result = subprocess.check_output(
-        ["cargo", "test", "--locked", "--bin", "wtime-wasi-run", "--test", "wasi_host",
+        ["cargo", "test", "--locked", "--lib", "--bin", "wtime-wasi-run", "--test", "wasi_host",
          "--message-format=json"], cwd=host, text=True, timeout=300)
     libs = {}
     for line in result.splitlines():
@@ -123,9 +123,10 @@ def original(host, runner, tmp, bootstrap):
                 for path in record["filenames"]:
                     if path.endswith(".rlib"):
                         libs[record["target"]["name"]] = Path(path)
-    for count in (3, 11):
+    for count in (29, 3, 11):
         if f"{count} passed; 0 failed; 0 ignored;" not in result:
             raise AssertionError(result[-1500:])
+    print("Rust reference passed 29 WASI host library, 3 CLI and 11 integration tests")
     # The other ten integration tests call Rust APIs directly. Only the CLI
     # consumer uses this executable path, supplied at Rust compile time.
     binary = tmp / "wasi_host"
@@ -152,6 +153,39 @@ def original(host, runner, tmp, bootstrap):
     if output.returncode or f"{len(names)} passed; 0 failed; 0 ignored;" not in output.stdout:
         raise AssertionError(output.stdout)
     print(f"Passed {len(names)} adapted WASI host tests through the native runner and Goose embedding")
+    check_cursor(host, libs["wtime_wasi_host"], tmp, bootstrap)
+
+
+def check_cursor(host, lib, tmp, bootstrap):
+    driver = Path(__file__).resolve().parents[1] / "tests/fixtures/wasi/dir_cursor.rs.in"
+    rust = tmp / "rust_cursor"
+    subprocess.run(["rustc", "--edition", "2024", "--crate-name", "dir_cursor", driver,
+                    "-L", f"dependency={lib.parent}", "--extern", f"wtime_wasi_host={lib}", "-o", rust],
+                   check=True, cwd=host, timeout=120)
+    goose = build_linux_test(tmp, "dir_cursor", build.find_goosew(None),
+                             build.find_prev_wtime_aot(bootstrap))
+    root = tmp / "cursor"
+    root.mkdir()
+    for i in range(55):
+        (root / f"item_{i:03}_stream.txt").write_bytes(b"v")
+    for mode in ("original", "mixed", "empty"):
+        if mode == "mixed":
+            for name in (b"bad-\xff.bin", b"tail-\xe2\x82", b"bad-\xe2\x82X"):
+                (root / os.fsdecode(name)).touch()
+            (root / "link").symlink_to("item_000_stream.txt")
+            (root / "dir").mkdir()
+        elif mode == "empty":
+            root = tmp / "empty-cursor"
+            root.mkdir()
+        expected = subprocess.check_output([rust, root], timeout=10)
+        actual = subprocess.check_output([goose, "--allow-files", root, "--", root], timeout=10)
+        if expected != actual:
+            raise AssertionError(f"{mode} directory batches differ\nRust {expected!r}\nGoose {actual!r}")
+        if mode == "original":
+            assert actual.count(b"4 item_") == 110 and actual.count(b"end\n") == 4
+        if mode == "mixed":
+            assert actual.count(b"\xef\xbf\xbd") == 6
+    print("Both independent cursors matched Rust on 55 files, mixed names and empty input")
 
 
 def invoke(exe, args):
@@ -296,6 +330,8 @@ def check_directory(reference, runner, encoder, tmp):
     directory.mkdir()
     for i in reversed(range(260)):
         (directory / f"item_{i:03}_stream.txt").write_bytes(b"v")
+    # Keep one invalid byte in a raw name of the same length.
+    (directory / "item_000_stream.txt").rename(directory / os.fsdecode(b"item_00\xff_stream.txt"))
     # Include partial headers, partial names, forward skips, repeated
     # cookies, rewinds, beyond EOF and reads across getdents64 batches.
     queries = [(0, 0), (0, 51), (2, 17), (2, 87), (4, 125), (6, 43),
@@ -330,6 +366,7 @@ def check_directory(reference, runner, encoder, tmp):
             result.append(data[4:4+n])
             data = data[n+4:]
         assert not data and len(result[-1]) == 51 + 260*43
+        assert b"item_00\xff_stream.txt" in result[-1]
         return result
 
     expected, actual = pages(reference), pages(runner)

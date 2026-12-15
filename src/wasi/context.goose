@@ -2,6 +2,7 @@ namespace wwasi;
 
 import std;
 import wasi.pool;
+import wasi.directory;
 import dictionary;
 import component.linker;
 import component.resource;
@@ -57,12 +58,6 @@ struct FileStream {
     offset: u64 = 0,
     append: bool = false,
     denied: i64 = 0,
-}
-
-struct DirectoryCursor {
-    data: u8[4096] = [0; 4096],
-    pos: i64 = 0,
-    end: i64 = 0,
 }
 
 struct Mount {

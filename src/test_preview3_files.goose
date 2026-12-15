@@ -218,12 +218,17 @@ fn streams(eng: wrt::Engine&, root: const u8[:], readonly: bool) {
     let pair = invoke("[method]descriptor.read-directory", [many]);
     let cursor = index(inst.children[pair.first]);
     var seen: bool[140] = [false; 140];
+    var lossy = false;
     var n: i64 = 0;
-    while n <= 140 {
+    loop {
         let entry, e = wcomp::pull_item(inst, cursor) { event, params, out => host(event, params, out) };
         success(e);
         if entry.ty == 0 { break; }
         let name = wcomp::byte_contents(inst, inst.children[entry.first+1]);
+        if name == "bad-\xef\xbf\xbd.bin" && !lossy {
+            lossy = true;
+            continue;
+        }
         check(name.len == 9 && name[..2] == "f_" && name[5..] == ".txt", "directory entry");
         var id: i64 = 0;
         for i in 2..5 { id = id*10+(name[i] as i64)-48; }
@@ -231,7 +236,7 @@ fn streams(eng: wrt::Engine&, root: const u8[:], readonly: bool) {
         seen[id] = true;
         n += 1;
     }
-    check(n == 140, "missing directory entries");
+    check(n == 140 && lossy, "missing directory entries");
     wcomp::close_endpoint(inst, cursor, true);
     completion(inst.children[pair.first+1], false);
     release(many);

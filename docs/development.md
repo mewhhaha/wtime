@@ -1450,7 +1450,7 @@ All 22 CLI results matched the Rust status, stdout and stderr. Three execute com
 | `p3-random`, `p3-entropy` | `wasi_p3.rs` | Stable seed pairs and independent Stores, OS entropy under deterministic seeds, equal seeded insecure words and a 16 MiB clamp including a request for the largest u64 |
 | `p3-clocks`, `p3-timers` | `wasi_p3.rs` | Signed seconds and nanoseconds, positive resolutions, no terminals by default. Six Stores wait for 40 ms on one thread. Each reports at least 30 ms and the group finishes in under 210 ms |
 | `p3-files` | `wasi_p3.rs` | A writable preopen, rejection of a parent path to an existing file, directory creation, file write, stat, readback, directory stream, cleanup and task return of `hello-wasi-0.3` |
-| `p3-readonly` | `wasi_p3.rs` | A read-only preopen, sync and sync-data, a failed write completion, 150,000 bytes read in chunks, a symlink target and 140 unique directory entries |
+| `p3-readonly` | `wasi_p3.rs` | A read-only preopen, sync and sync-data, a failed write completion, 150,000 bytes read in chunks, a symlink target and 140 unique directory entries plus a non-UTF-8 filename |
 | `p3-writers` | `wasi_p3.rs` | Open writers for stdout, positional writes and append. Completion stays pending through multiple writes. The test checks the final bytes and cleanup |
 | `p3-start` | `real_wasip2.rs` | Prepared instantiation calls stdin once from the start section and creates the stream and completion future |
 | `p3-semver` | `real_wasip2.rs` | A command exporting version 0.3.0 runs with an empty output and status zero |
@@ -1852,7 +1852,24 @@ The runner matched Rust on exit status and both output streams in 40 command com
 
 The [native embedding example](../src/test_wasi_embedding.goose) ports the compile-only Rust documentation example. The comparison runs it with a guest that checks the read-only mount's inherited rights, returns arguments, environment and guest mount name in captured stdout, and exits with status 23.
 
-The 29 Rust host library unit tests passed on Linux x64. These are counted separately from the integration tests. See [shutdown signals](#linux-shutdown-signals) for the subset exercised on Goose. Other operating systems remain open.
+The [host comparison](../scripts/check_wasi_run.py) runs all 29 Rust host library unit tests on Linux x64, separately from the CLI and integration tests. All 29 passed on Rust. The table distinguishes direct comparisons from related coverage.
+
+| Rust library tests | Count | Goose evidence and gaps |
+| --- | ---: | --- |
+| Unix filesystem | 6 | [Independent cursor comparison](#incremental-directory-reads) and related guest tests for append with positional writes, relative paths, symlink timestamps, swaps and trailing dots. The five guest tests exercise overlapping operations through WASI. |
+| Unix pipe poll | 1 | Empty, readable and closed inherited pipes compared through the command runner. |
+| Thread ID allocation | 1 | [Wrap, exhaustion and reuse](#wasi-threads-in-core-commands) exercised on Goose. |
+| Shutdown | 4 | [Process signals and ordered listeners](#linux-shutdown-signals) exercised with the differences noted above. |
+| Reactor | 7 | [Linux integration tests](#linux-socket-reactor) exercise interests, reserved tokens, timeouts and registration. The kqueue receipt, Windows wake and WSAPoll layout tests remain Rust-only. |
+| Windows files and clocks | 10 | Nine filesystem helper tests and one CPU clock conversion test remain Rust-only. |
+
+### Incremental directory reads
+
+The [Linux directory reader](../src/wasi/directory.goose) reads up to 4 KiB at a time and skips the two dot entries. Preview 1 returns the original filename bytes. The embedding cursor and Preview 2 and 3 components replace invalid UTF-8 subsequences with U+FFFD. In the previous implementation a filename containing byte `ff` caused a Preview 2 error and a failed Preview 3 stream. Both now return the expected string.
+
+Use `open_dir_cursor(files, id, cursor)` in [preview1_files.goose](../src/wasi/preview1_files.goose) to open an independent stream with the guest descriptor's read-directory rights. Pass the cursor by mutable reference to `read_batch(cursor, max_entries, max_bytes, entries, names)`. Each entry indexes the output name buffer with `start..end`. The two limits apply to the number of records and to the cumulative cost of 24 bytes plus the raw name length per record. The call stops after reaching either limit and returns EOF and a WASI errno. It closes the stream at EOF. Use `close_dir_cursor` to stop early. Each cursor has one owner. Concurrent users need separate cursors or external synchronization.
+
+Run `python3 -B scripts/check_wasi_run.py "$RUST"`. The [Rust driver](../tests/fixtures/wasi/dir_cursor.rs.in) and [Goose driver](../src/test_dir_cursor.goose) matched on two interleaved cursors after closing the preopen, using the original 55-file case, mixed file types with three invalid names, and an empty directory. Checks include zero limits and repeated EOF. The Preview 1 command comparison also verified preservation of the invalid byte in the complete listing.
 
 ### Preview 1 files on Linux x64
 

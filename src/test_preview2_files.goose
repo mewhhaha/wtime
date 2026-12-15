@@ -207,6 +207,7 @@ fn main() {
     drop(ctx.descriptor, sub);
     var one = false;
     var two = false;
+    var lossy = false;
     loop {
         let opt = call("[method]directory-entry-stream.read-directory-entry", [cursor], ok);
         if opt.bits == 0 { break; }
@@ -214,9 +215,10 @@ fn main() {
         let name = wcomp::byte_contents(inst, inst.children[entry.first+1]);
         if name == "one.txt" { one = true; }
         else if name == "two.txt" { two = true; }
+        else if name == "bad-\xef\xbf\xbd.bin" && !lossy { lossy = true; }
         else { check(false, "unknown entry"); }
     }
-    check(one && two, "missing directory entries");
+    check(one && two && lossy, "missing directory entries");
     drop(ctx.dir_stream, cursor);
     let zeros = open("zeroes.bin", 9, 3, ok);
     let stream = call("[method]descriptor.write-via-stream", [zeros, word(0)], ok);

@@ -12,6 +12,7 @@ import runtime.store;
 import wasi.clock;
 import wasi.cli_error;
 import wasi.native;
+import wasi.directory;
 import wasi.context;
 import wasi.fs_types;
 
@@ -182,34 +183,19 @@ fn descriptor_kind(inst: wcomp::ComponentInstance&, ty: i64, kind: u64) -> wcomp
 }
 
 fn read_directory(inst: wcomp::ComponentInstance&, cursor: DirectoryCursor&, fd: i64, out: wcomp::ComponentVal&) -> i64 {
-    loop {
-        if cursor.pos == cursor.end {
-            let n = native_read(cursor.data, fd, 0, 1);
-            if n == -4 { continue; }
-            if n <= 0 { return n; }
-            cursor.pos = 0;
-            cursor.end = n;
-        }
-        let pos = cursor.pos;
-        if cursor.end-pos < 20 { return -5; }
-        let size, _ = binary::read_u16le(cursor.data, pos+16);
-        if size < 20 || (size as i64) > cursor.end-pos { return -5; }
-        cursor.pos += size as i64;
-        var end = pos+19;
-        while end < cursor.pos && cursor.data[end] != 0 { end += 1; }
-        let name = cursor.data[pos+19..end];
-        if name == "." || name == ".." { continue; }
-        if !wdec::is_valid_utf8(name) { return -84; }
-        let ty = field_type(inst, out.ty, 0);
-        let entry = wcomp::ComponentVal { ty: ty, length: 2, first: inst.children.len, .. };
-        let kind = field_type(inst, ty, 0);
-        inst.children.push(wcomp::ComponentVal {});
-        p2_string(inst, name);
-        let item = descriptor_kind(inst, kind, file_kind(cursor.data[pos+18] as u64));
-        inst.children[entry.first] = item;
-        out = wcomp::variant_value(inst, out.ty, 1, entry);
-        return 0;
-    }
+    let rec,rc = directory_next(cursor,fd);
+    if rc <= 0 { return rc; }
+    let ty = field_type(inst, out.ty, 0);
+    let entry = wcomp::ComponentVal { ty: ty, length: 2, first: inst.children.len, .. };
+    let kind = field_type(inst, ty, 0);
+    inst.children.push(wcomp::ComponentVal {});
+    let start = inst.bytes.len;
+    wdec::append_lossy_utf8(cursor.data[rec.start..rec.end],inst.bytes);
+    inst.children.push(wcomp::ComponentVal { ty: wcomp::STRING, bits: start as u64, length: inst.bytes.len-start, .. });
+    let item = descriptor_kind(inst, kind, file_kind(rec.mode));
+    inst.children[entry.first] = item;
+    out = wcomp::variant_value(inst, out.ty, 1, entry);
+    return 0;
 }
 
 fn file_stat(inst: wcomp::ComponentInstance&, fd: i64, id: u32, out: wcomp::ComponentVal&) -> i64 {

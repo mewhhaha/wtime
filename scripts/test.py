@@ -197,12 +197,13 @@ def test_preview3_files(tmp: Path, goosew: str, bootstrap: str) -> None:
     (many.parent / "big.bin").write_bytes(bytes(i % 251 for i in range(150_000)))
     for i in range(140):
         (many / f"f_{i:03}.txt").write_bytes(b"x")
+    (many / os.fsdecode(b"bad-\xff.bin")).touch()
     output = run([str(elf), "--allow-files", str(root), "--", str(root)])
     assert output.stdout == "chunk-1-chunk-2" and not output.stderr
     assert (root / "rw/streamed.txt").read_bytes() == b"hello-async-appended!"
     assert not list(work.iterdir()) and outside.read_bytes() == b"untouched"
     assert (many.parent / "hello.txt").read_bytes() == b"read-only-content"
-    print("  [PASS] Preview 3 file streams, directory confinement, read-only access and 140 entries")
+    print("  [PASS] Preview 3 file streams, directory confinement, read-only access and 141 entries")
 
 
 def test_preview2_files(tmp: Path, goosew: str, bootstrap: str) -> list[str]:
@@ -217,6 +218,7 @@ def test_preview2_files(tmp: Path, goosew: str, bootstrap: str) -> list[str]:
     shutil.copyfile(ROOT / "tests/fixtures/wasi/open-return.wasm", root / "open-return.wasm")
     for name in ("one.txt", "two.txt"):
         (root / "sub" / name).touch()
+    (root / "sub" / os.fsdecode(b"bad-\xff.bin")).touch()
     elf = build_linux_test(tmp, "preview2_files", goosew, bootstrap)
 
     def limit_descriptors():

@@ -8,6 +8,7 @@ import types.error;
 import decode.reader;
 import runtime.store;
 import wasi.native;
+import wasi.directory;
 import wasi.clock;
 import wasi.errors;
 import wasi.preview1;
@@ -575,39 +576,67 @@ fn wasi_dispatch_files(files: Preview1Files&, s: wrt::Store&, kind: u32, op: u32
     return errno(s, code);
 }
 
+// Independent of the original guest descriptor after open. Pass the
+// cursor by reference and close early if the caller stops before EOF.
+struct DirReadCursor {
+    fd: i64 = -1,
+    stream: DirectoryCursor = DirectoryCursor {},
+}
+
+struct DirReadEntry {
+    start: i64,
+    end: i64,
+    filetype: u8,
+}
+
+fn open_dir_cursor(files: Preview1Files&, id: u32, cursor: DirReadCursor&) -> u32 {
+    if !files.table.contains(id) { return ERRNO_BADF; }
+    let f = p1_get(files,id);
+    if !f.directory { return 54; }
+    if (f.base & (1 << 14)) == 0 { return ERRNO_NOTCAPABLE; }
+    let fd = native_open(".",f.fd,65536);
+    if fd < 0 { return p1_errno(fd); }
+    close_dir_cursor(cursor);
+    cursor.fd = fd;
+    cursor.stream.pos = 0;
+    cursor.stream.end = 0;
+    return 0;
+}
+
+fn close_dir_cursor(cursor: DirReadCursor&) {
+    if cursor.fd >= 0 { let _ = native_ctl(cursor.fd,0,0); }
+    cursor.fd = -1;
+}
+
+// Each call replaces both output buffers. Charge 24 bytes of metadata
+// and the original name length before checking the byte threshold.
+// Even zero-sized limits admit one record so a caller can make progress.
+fn read_batch(cursor: DirReadCursor&, max_entries: u64, max_bytes: u64,
+    entries: DirReadEntry[>..]&, names: u8[>..]&) -> bool,u32 {
+    entries.clear();
+    names.clear();
+    if cursor.fd < 0 { return true,0; }
+    var used: u64 = 0;
+    loop {
+        let rec,rc = directory_next(cursor.stream,cursor.fd);
+        if rc <= 0 {
+            close_dir_cursor(cursor);
+            if rc < 0 { entries.clear(); names.clear(); return false,p1_errno(rc); }
+            return true,0;
+        }
+        let start = names.len;
+        wdec::append_lossy_utf8(cursor.stream.data[rec.start..rec.end],names);
+        entries.push(DirReadEntry { start,names.len,p1_kind(rec.mode) });
+        used += 24+((rec.end-rec.start) as u64);
+        if (entries.len as u64) >= max_entries || used >= max_bytes { return false,0; }
+    }
+}
+
 struct P1Entry {
-    next: i64 = 0,
     ino: u64,
     kind: u8,
     start: i64,
     end: i64,
-}
-
-fn p1_collect(fd: i64, entries: P1Entry[>..]&, names: u8[>..]&, single: bool) -> u32 {
-    var buf: u8[4096] = [0; 4096];
-    loop {
-        let n = native_read(buf, fd, 0, 1);
-        if n == -4 { continue; }
-        if n <= 0 { return p1_errno(n); }
-        var pos: i64 = 0;
-        while pos < n {
-            if n-pos < 20 { return ERRNO_IO; }
-            let size, _ = binary::read_u16le(buf, pos+16);
-            let next = pos+(size as i64);
-            if size < 20 || next > n { return ERRNO_IO; }
-            let ino, _ = binary::read_u64le(buf, pos);
-            var end = pos+19;
-            while end < next && buf[end] != 0 { end += 1; }
-            let name = buf[pos+19..end];
-            if name != "." && name != ".." {
-                let start = names.len;
-                names.append(name);
-                entries.push(P1Entry { next: binary::u64le(buf,pos+8) as! i64, ino: ino, kind: p1_kind(buf[pos+18]), start: start, end: names.len });
-            }
-            pos = next;
-        }
-        if single && entries.len != 0 { return 0; }
-    }
 }
 
 fn p1_sorted(fd: i64, f: P1File, cookie: u64, cap: i64, buf: u8[>..]&) -> u32 {
@@ -618,9 +647,16 @@ fn p1_sorted(fd: i64, f: P1File, cookie: u64, cap: i64, buf: u8[>..]&) -> u32 {
     // parent's inode. Subsequent cookies index the sorted byte names.
     var entries: P1Entry[>..] = [];
     var names: u8[>..] = "...";
-    for i in 2 { entries.push(P1Entry { ino: stat[1], kind: 3, start: i, end: 2*i+1, .. }); }
-    let err = p1_collect(fd, entries, names, false);
-    if err != 0 { return err; }
+    for i in 2 { entries.push(P1Entry { ino: stat[1], kind: 3, start: i, end: 2*i+1 }); }
+    var cursor = DirectoryCursor {};
+    loop {
+        let rec,rc = directory_next(cursor,fd);
+        if rc < 0 { return p1_errno(rc); }
+        if rc == 0 { break; }
+        let start = names.len;
+        names.append(cursor.data[rec.start..rec.end]);
+        entries.push(P1Entry { rec.ino,p1_kind(rec.mode),start,names.len });
+    }
     sort(entries[2..]) { x, y => compare(names[x.start..x.end], names[y.start..y.end]) < 0 };
     var index = cookie;
     while index < (entries.len as u64) && buf.len < cap {
@@ -661,26 +697,21 @@ fn p1_stream(fd: i64, f: P1File&, cookie: u64, cap: i64, buf: u8[>..]&) -> u32 {
         let seek = native_ctl(fd,7,f.directory_offset);
         if seek < 0 { return p1_errno(seek); }
     }
-    var entries: P1Entry[>..] = [];
-    var names: u8[>..] = [];
+    var cursor = DirectoryCursor {};
     loop {
-        entries.clear();
-        names.clear();
-        let err = p1_collect(fd,entries,names,true);
-        if err != 0 || entries.len == 0 { return err; }
-        for entry in entries {
-            if f.directory_cookie >= cookie {
-                binary::write_u64le(buf,f.directory_cookie+1);
-                binary::write_u64le(buf,entry.ino);
-                binary::write_u32le(buf,(entry.end-entry.start) as u32);
-                binary::write_u32le(buf,entry.kind);
-                buf.append(names[entry.start..entry.end]);
-                if buf.len > cap { return 0; }
-            }
-            f.directory_cookie += 1;
-            f.directory_offset = entry.next;
-            if buf.len == cap { return 0; }
+        let rec,rc = directory_next(cursor,fd);
+        if rc <= 0 { return p1_errno(rc); }
+        if f.directory_cookie >= cookie {
+            binary::write_u64le(buf,f.directory_cookie+1);
+            binary::write_u64le(buf,rec.ino);
+            binary::write_u32le(buf,(rec.end-rec.start) as u32);
+            binary::write_u32le(buf,p1_kind(rec.mode));
+            buf.append(cursor.data[rec.start..rec.end]);
+            if buf.len > cap { return 0; }
         }
+        f.directory_cookie += 1;
+        f.directory_offset = rec.next;
+        if buf.len == cap { return 0; }
     }
 }
 

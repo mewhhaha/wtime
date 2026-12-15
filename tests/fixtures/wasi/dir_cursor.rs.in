@@ -1,0 +1,26 @@
+use wtime_wasi_host::{DirPerms, DirReadCursor, FilePerms, WasiHostCtxBuilder};
+
+fn page(c: &DirReadCursor, count: usize, bytes: usize) -> bool {
+    let (entries, eof) = c.read_batch(count, bytes).unwrap();
+    for entry in entries {
+        println!("{} {}", entry.filetype as u8, entry.name);
+    }
+    println!("{}", if eof { "end" } else { "more" });
+    eof
+}
+
+fn main() {
+    let ctx = WasiHostCtxBuilder::new()
+        .preopened_dir(std::env::args_os().nth(1).unwrap(), "/work", DirPerms::READ, FilePerms::READ)
+        .unwrap().build();
+    let a = ctx.open_dir_cursor(3).unwrap();
+    let b = ctx.open_dir_cursor(3).unwrap();
+    drop(ctx);
+    page(&a, 10, 4096);
+    page(&b, 0, 0);
+    while !page(&a, 10, 4096) {}
+    assert!(page(&a, 10, 4096));
+    page(&b, 10, 0);
+    while !page(&b, 32, 87) {}
+    assert!(page(&b, 1, 1));
+}
