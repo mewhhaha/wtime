@@ -63,19 +63,24 @@ fn run_component_command(eng: wrt::Engine&, s: wrt::Store&, raw: const u8[:], ct
     trusted: bool, spectre: bool, preview: i64 = 0) -> i32, bool, wcomp::ComponentError {
     s.wasi_clock_origin = clock_ns() as! u64;
     var c = wcomp::Component {};
-    let policy = wcomp::ComponentLimits {};
     var host = wcomp::ComponentLinker {};
     var plan = wcomp::ComponentPre { component: c, host: host, .. };
+    let prepared = prepare_command(eng,raw,limits,trusted,spectre,plan);
+    if prepared.kind != wcomp::ComponentErrorKind.None { return 1,false,prepared; }
+    return run_planned_command(eng,s,ctx,limits,plan,preview);
+}
+
+fn prepare_command(eng: wrt::Engine&, raw: const u8[:], limits: wrt::ExecutionLimits,
+    trusted: bool, spectre: bool, plan: wcomp::ComponentPre&) -> wcomp::ComponentError {
     if trusted {
         var msg: u8[>..] = [];
         if !load_trusted_component(eng,raw,limits,spectre,plan,msg) {
-            return 1,false,wcomp::component_error(wcomp::ComponentErrorKind.Decode,msg);
+            return wcomp::component_error(wcomp::ComponentErrorKind.Decode,msg);
         }
-    } else {
-        let decoded = wcomp::compile_component(eng,raw,plan,policy);
-        if decoded.kind != wcomp::ComponentErrorKind.None { return 1,false,decoded; }
+        return wcomp::ComponentError {};
     }
-    return run_planned_command(eng,s,ctx,limits,plan,preview);
+    let policy = wcomp::ComponentLimits {};
+    return wcomp::compile_component(eng,raw,plan,policy);
 }
 
 fn run_planned_command(eng: wrt::Engine&, s: wrt::Store&, ctx: Preview2&, limits: wrt::ExecutionLimits,

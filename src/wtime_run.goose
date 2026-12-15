@@ -154,6 +154,34 @@ fn main() {
     run_command(argv);
 }
 
+// Keep the last server pair and every CA path. Resolve paths only after
+// parsing so --help and malformed arguments never open TLS inputs.
+struct TlsPath {
+    arg: i64 = -1,
+    start: i64 = 0,
+}
+
+fn read_tls_input(argv: u8[:][:], file: TlsPath, label: const u8[:]) {
+    let path = argv[file.arg][file.start..];
+    var data: u8[>..] = [];
+    let n = wwasi::cli_input(path, 0x7ffffffffffffffe, data);
+    if n >= 0 { return; }
+    var msg: u8[>..] = [];
+    msg.append("wtime-run: ");
+    if label != "--tls-ca-cert" { msg.append("failed to load TLS server files: "); }
+    format(msg, "failed to read ", label, " \x60", path, "\x60: ");
+    wwasi::cli_os_error(msg, n);
+    msg.push('\n');
+    write_stderr(msg);
+    exit(1);
+}
+
+// Like the default component host without the optional TLS transport,
+// check that the supplied files can be read. No TLS connection is made.
+fn read_ca_inputs(argv: u8[:][:], ca: const TlsPath[:]) {
+    for file in ca { read_tls_input(argv, file, "--tls-ca-cert"); }
+}
+
 fn run_command(argv: u8[:][:]) {
     let cmd = argv[1];
     let serve = cmd == "serve";
@@ -161,9 +189,9 @@ fn run_command(argv: u8[:][:]) {
     var spectre = false;
     var threads = wwasi::ThreadGroup {};
     var explicit_limit = false;
-    var cert = false;
-    var key = false;
-    var ca = false;
+    var cert = TlsPath {};
+    var key = TlsPath {};
+    var ca: TlsPath[>..] = [];
     var cache: u8[>..] = [];
     var diagnostic: u8[>..] = [];
     var plugs: Plug[>..] = [];
@@ -184,9 +212,10 @@ fn run_command(argv: u8[:][:]) {
         let flag = path_flag(arg,serve);
         if flag.len > 0 {
             let value = take_path(argv,path,flag);
-            if flag == "--tls-cert" { cert = true; }
-            else if flag == "--tls-key" { key = true; }
-            else if flag == "--tls-ca-cert" { ca = true; }
+            let file = TlsPath { path-1, argv[path-1].len-value.len };
+            if flag == "--tls-cert" { cert = file; }
+            else if flag == "--tls-key" { key = file; }
+            else if flag == "--tls-ca-cert" { ca.push(file); }
             else { cache.clear(); cache.append(value); }
             continue;
         }
@@ -282,12 +311,20 @@ fn run_command(argv: u8[:][:]) {
         wwasi::wasi_add_env(store, spec[..eq], spec[eq+1..]);
         path += 1;
     }
-    if cert != key { usage_error("--tls-cert and --tls-key must be provided together"); }
+    if (cert.arg < 0) != (key.arg < 0) { usage_error("--tls-cert and --tls-key must be provided together"); }
     if argv.len <= path {
         usage_error(if serve { "missing <component.wasm> argument for serve" } else { "missing <module.wasm> argument" });
         return;
     }
-    if cert || ca { write_stderr("wtime-run: TLS is unavailable in this build\n"); exit(1); }
+    if serve {
+        read_ca_inputs(argv, ca);
+        if cert.arg >= 0 {
+            read_tls_input(argv, cert, "TLS certificate");
+            read_tls_input(argv, key, "TLS private key");
+            write_stderr("wtime-run: HTTPS server TLS termination requires building wtime-component-host with --features tls\n");
+            exit(1);
+        }
+    }
     var raw: u8[>..] = [];
     var input_error: u8[>..] = [];
     if !read_command_input(argv[path], raw, input_error) {
@@ -358,7 +395,7 @@ fn run_command(argv: u8[:][:]) {
     }
     let bundle = trusted && kind == waot::PrecompiledKind.Component;
     if bundle || wcomp::is_component_binary(raw) {
-        let code, linked, err = run_component_input(eng,store,raw,ctx,options.limits,bundle,spectre,argv[path]);
+        let code, linked, err = run_component_input(eng,store,raw,ctx,options.limits,bundle,spectre,argv,path,ca);
         wwasi::close_files(ctx);
         if err.kind != wcomp::ComponentErrorKind.None {
             var msg: u8[>..] = [];
@@ -477,21 +514,25 @@ fn native_command(m: const wdec::Module&, explicit_limit: bool) -> bool {
 // cache or a serialized bundle. Decide before linking or running any start
 // function. Never retry a guest after an observable effect.
 fn run_component_input(eng: wrt::Engine&, s: wrt::Store&, raw: const u8[:], ctx: wwasi::Preview2&,
-    limits: wrt::ExecutionLimits, bundle: bool, spectre: bool, path: const u8[:]) -> i32, bool, wcomp::ComponentError {
-    if bundle || wwasi::native_store_cpu() < 0 {
-        return wwasi::run_component_command(eng,s,raw,ctx,limits,bundle,spectre);
-    }
+    limits: wrt::ExecutionLimits, bundle: bool, spectre: bool, argv: u8[:][:], path: i64,
+    ca: const TlsPath[:]) -> i32, bool, wcomp::ComponentError {
     s.wasi_clock_origin = clock_ns() as! u64;
     var c = wcomp::Component {};
     var host = wcomp::ComponentLinker {};
     var plan = wcomp::ComponentPre { component: c, host: host, .. };
+    if bundle || wwasi::native_store_cpu() < 0 {
+        let prepared = wwasi::prepare_command(eng,raw,limits,bundle,spectre,plan);
+        if prepared.kind != wcomp::ComponentErrorKind.None { return 1,false,prepared; }
+        read_ca_inputs(argv, ca);
+        return wwasi::run_planned_command(eng,s,ctx,limits,plan,0);
+    }
     let decoded = wcomp::read_component(raw,c,plan.limits);
     if decoded.kind != wcomp::ComponentErrorKind.None { return 1,false,decoded; }
     let profile = waot::StoreProfile { fuel: limits.has_fuel,epoch: limits.timeout_ns >= 0, .. };
     var error: u8[>..] = [];
     var selected = limits;
     let result = wcomp::compile_component_images(c,profile,plan.native_bytes,plan.native_images,error,-1,false);
-    if result == waot::CompileOutcome.Failed { command_compile_error(path,error); }
+    if result == waot::CompileOutcome.Failed { command_compile_error(argv[path],error); }
     if result == waot::CompileOutcome.Compiled {
         wwasi::finish_native_plan(eng,plan);
         if profile.epoch {
@@ -508,6 +549,7 @@ fn run_component_input(eng: wrt::Engine&, s: wrt::Store&, raw: const u8[:], ctx:
         let fallback = wcomp::compile_decoded_modules(eng,plan);
         if fallback.kind != wcomp::ComponentErrorKind.None { return 1,false,fallback; }
     }
+    read_ca_inputs(argv, ca);
     return wwasi::run_planned_command(eng,s,ctx,selected,plan,0);
 }
 

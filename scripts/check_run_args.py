@@ -1,4 +1,4 @@
-"""Compare rejected CLI options and input handling with the Rust wtime-run."""
+"""Compare CLI options and file handling with the default Rust wtime-run."""
 import argparse
 import json
 from pathlib import Path
@@ -72,8 +72,41 @@ def check(args, tmp):
             compared += 1
         print(f"Matched {compared} Linux command, component and plug input cases.")
         check_output(tmp, rust, runner)
+        check_certificates(tmp, rust, runner, run)
     if args.strict_usage and complete != len(inputs):
         raise SystemExit(1)
+
+
+def check_certificates(tmp, rust, runner, run):
+    p2 = Path(__file__).resolve().parents[1] / "tests/fixtures/precompiled/p2.wasm"
+    (tmp / "p2").write_bytes(p2.read_bytes())
+    # Use the same trusted Rust bundle in both receivers. The successful
+    # guest writes to stdout, making premature execution observable.
+    assert run(rust, "compile", "p2", "-o", "bundle")[0] == 0
+    cases = [
+        "--tls-ca-cert missing ok",
+        "--tls-ca-cert missing invalid",
+        "--tls-ca-cert missing p2",
+        "--tls-ca-cert invalid p2",
+        "--tls-ca-cert invalid --tls-ca-cert missing p2",
+        "serve --tls-ca-cert missing missing",
+        "serve --tls-cert missing --tls-key missing missing",
+        "serve --tls-cert invalid --tls-key missing missing",
+        "serve --tls-cert invalid --tls-key invalid missing",
+        "serve --tls-cert invalid --tls-key invalid --tls-ca-cert=. missing",
+        "serve --tls-cert missing --tls-key invalid --tls-cert=invalid missing",
+        "serve --tls-ca-cert=invalid missing",
+        "--allow-precompiled --tls-ca-cert=missing bundle",
+        "--allow-precompiled --tls-ca-cert=invalid bundle",
+        "--tls-ca-cert missing bundle",
+        "--allow-loopback --tls-ca-cert invalid --tls-ca-cert=p2 p2",
+        "--tls-ca-cert=-ca.pem p2",
+    ]
+    for case in cases:
+        expected = run(rust, *case.split())
+        actual = run(runner, *case.split())
+        assert actual == expected, (case, actual, expected)
+    print(f"Matched {len(cases)} certificate path cases with the default non-TLS host")
 
 
 def check_output(tmp, rust, runner):
