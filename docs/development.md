@@ -1203,12 +1203,12 @@ Run the following from the repository root with `RUST` pointing to an unpacked R
 
 ```sh
 python3 -B scripts/check_c_api.py "$RUST" --library build/libwtime_c_api.so --core
-python3 -B scripts/check_c_api.py "$RUST" --library build/libwtime_c_api.so
+python3 -B scripts/check_c_api.py "$RUST" --library build/libwtime_c_api.so --wtime-aot "$WTIME_AOT_BIN"
 ```
 
 The first command extracts sections 0 through 1c and 6 of the Rust C99 integration client. It adds diagnostics and file exchange, retaining the assertions for mixed arithmetic, memory, traps, fuel and compiler-disabled engines. Both implementations pass on raw Wasm and on the two native module images, including the same remaining fuel of 9,941. Only load trusted native images. The second command compares the original public header, all 77 public function names and both integration tests from `c_smoke.rs`. Both Linux x64 libraries pass. The original C99 client calls 71 functions. The separate live HTTP test imports a declarations-only Rust crate so that it calls the selected shared library. The harness verifies a dynamic reference to `wtime_http_server_start` before running the test.
 
-The same command runs four tests from the Rust library through the public ABI. It omits 25 assertions that inspect private Rust configuration fields. For the double-delete test, a WASI command supplies the same five output bytes from the library's own allocator. The tests cover invalid lengths, null handles, initialized output, callback finalizers and HTTP errors.
+The same command runs four tests from the Rust library through the public ABI. The 25 private configuration assertions run separately on the original Rust library and a test build of Goose. The [Goose accessor](../tests/fixtures/c-api/config.goose) reads stream modes, buffered input, fuel, epoch deadline and network policy. A [test adapter](../tests/fixtures/c-api/config.rs.in) translates those values to the original test's types. All 25 matched. The comparison also checks that neither accessor is exported by the shipping library. For the double-delete test, a WASI command supplies the same five output bytes from the library's own allocator. The tests cover invalid lengths, null handles, initialized output, callback finalizers and HTTP errors.
 
 The [C comparison](../scripts/check_c_api.py) also replays 18 Preview 2 commands. It compares the error message, exit code and both output buffers before freeing each result through its originating library. Five errors previously lacked the Link or CanonicalAbi prefix, including two that also contained a CLI backtrace. All 18 results now match. Four additional commands exercise the native component frame layout.
 

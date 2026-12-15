@@ -9,6 +9,8 @@ import re
 import subprocess
 import tempfile
 
+import build
+
 from check_component_commands import FIXTURE, REVISION, frame_cases, variations
 from check_native_scalars import Bytes, bindings, message
 from check_run_original import dependencies
@@ -64,6 +66,39 @@ def extern_bindings(tmp, implementation, names):
     return output
 
 
+def private_config(tmp, host, implementation, libs, goosew, bootstrap):
+    # Reuse the pinned test's operations, expected values and enum types.
+    # Only the read of a private Rust field needs an adapter.
+    name = "wasi_stdio_streams_and_fuel_configure_independently"
+    original = subprocess.run(["cargo", "test", "--locked", "--lib", name], cwd=host,
+                              check=True, stdout=subprocess.PIPE, text=True, timeout=180)
+    assert f"test tests::{name} ... ok" in original.stdout, original.stdout
+    start = implementation.index("let cfg = wtime_wasi_config_new();", implementation.index(f"fn {name}("))
+    end = implementation.index("wtime_wasi_config_delete(cfg);", start) + len("wtime_wasi_config_delete(cfg);")
+    body = implementation[start:end]
+    assert body.count("assert_eq!((*cfg).") == 25
+    modes = implementation[implementation.rindex("#[derive", 0, implementation.index("enum StdinMode")):
+                           implementation.index("/// Reusable WASI sandbox configuration")]
+    fixture = ROOT / "tests/fixtures/c-api"
+    adapter = (fixture / "config.rs.in").read_text()
+    source = tmp / "config.rs"
+    source.write_text(adapter + modes + "\nfn main() { unsafe {\n" +
+                      body.replace("(*cfg).", "read_config(cfg).") + "\n} }\n")
+    stage = tmp / "config"
+    cache = stage / "cache"
+    cache.mkdir(parents=True)
+    build.build_c_library(goosew, bootstrap, "-O2", cache, stage / LIBRARY,
+                          entrypoint=str(fixture / "config.goose"))
+    command = ["rustc", "--edition", "2024", source, "-o", stage / "client",
+               "-L", f"dependency={libs['wtime_component_host'].parent}", "-L", f"native={stage}"]
+    for lib in ("wtime_c_api", "wtime_component_host"):
+        command.extend(["--extern", f"{lib}={libs[lib]}"])
+    subprocess.run(command, cwd=host, check=True, timeout=180)
+    subprocess.run([stage / "client"], env=dict(os.environ, LD_LIBRARY_PATH=str(stage)),
+                   check=True, timeout=30)
+    print("Goose passed 25/25 private WASI config assertions via test-only accessors")
+
+
 def unit_client(tmp, implementation):
     # Private Rust struct fields have no ABI. Keep the public operations in
     # their original order. Test observable stream results in command.c.
@@ -71,7 +106,7 @@ def unit_client(tmp, implementation):
     unit, omitted = re.subn(r"^ +assert_eq!\(\(\*cfg\)\..*?;\n", "", unit, flags=re.M)
     if unit.count("#[test]") != len(UNIT_CASES) or omitted != 25:
         raise RuntimeError("Unexpected C library unit tests")
-    print(f"Four unit tests adapted for the shared ABI, {omitted} private field assertions excluded")
+    print(f"Four unit tests adapted for the shared ABI, {omitted} private field assertions run separately")
     # Rust Vec storage cannot be handed to a foreign allocator. Obtain the
     # same five bytes from the library under test via its own WASI output.
     code = r"""
@@ -104,6 +139,7 @@ mod abi_tests {
 def check(tmp, executable, label, library, api, used):
     symbols = subprocess.check_output(["nm", "-D", "--defined-only", library], text=True)
     names = {line.split()[-1] for line in symbols.splitlines() if line.strip()}
+    assert not names & {"test_wasi_field", "test_wasi_input"}
     print(f"{label} exports {len(api & names)}/{len(api)} header names, "
           f"{len(used - names)}/{len(used)} client references missing", flush=True)
 
@@ -340,7 +376,7 @@ unsafe extern "C" {
     print("Matched ten C polling cases, including memory limits and invalid list precedence")
 
 
-def compare(tmp, checkout, candidate, core, poll):
+def compare(tmp, checkout, candidate, core, poll, goosew, bootstrap):
     host = checkout / "tools/wtime-c-api"
     header = ROOT / "include/wtime.h"
     source = host / "tests/c_smoke.rs"
@@ -374,6 +410,7 @@ def compare(tmp, checkout, candidate, core, poll):
         raise RuntimeError("Rust C99 reference failed")
     if not check(tmp, executable, "Goose", candidate, api, used):
         raise SystemExit(1)
+    private_config(tmp, host, implementation, libs, build.find_goosew(goosew), build.find_prev_wtime_aot(bootstrap))
     client = tmp / "shared-pool"
     for library in (rust, candidate):
         subprocess.run(["cc", "-std=c99", "-Wall", "-Wextra", "-Werror", f"-I{header.parent}",
@@ -393,8 +430,11 @@ if __name__ == "__main__":
     parser.add_argument("--library", type=Path, default=ROOT / "build" / LIBRARY)
     parser.add_argument("--core", action="store_true", help="Run the core module exchange subset only")
     parser.add_argument("--poll", action="store_true", help="Also build and compare wasm32-wasip2 poll guests")
+    parser.add_argument("--goosew")
+    parser.add_argument("--wtime-aot")
     args = parser.parse_args()
     if args.core and args.poll:
         parser.error("--poll requires the full C API comparison")
     with tempfile.TemporaryDirectory() as td:
-        compare(Path(td), args.rust_checkout.resolve(), args.library.resolve(strict=True), args.core, args.poll)
+        compare(Path(td), args.rust_checkout.resolve(), args.library.resolve(strict=True), args.core, args.poll,
+                args.goosew, args.wtime_aot)

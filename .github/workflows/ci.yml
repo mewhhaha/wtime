@@ -219,7 +219,8 @@ jobs:
             --oracle "$reference/target/debug/wtime-aot" --aot build/wtime-aot
           python3 -B scripts/check_x64_library.py .cache/rust-oracle \
             --oracle "$reference/target/debug/wtime-aot" --aot build/wtime-aot --runner build/wtime-run
-          python3 -B scripts/check_c_api.py .cache/rust-oracle --poll
+          python3 -B scripts/check_c_api.py .cache/rust-oracle --poll \
+            --wtime-aot "$HOME/.local/opt/prev-wtime/wtime-aot"
           python3 -B scripts/check_c_api.py .cache/rust-oracle --core
           python3 -B scripts/check_diagnostics.py .cache/rust-oracle --hosts build \
             --oracle-aot "$reference/target/debug/wtime-aot"
