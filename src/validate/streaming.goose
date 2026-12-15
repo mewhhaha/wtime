@@ -407,8 +407,7 @@ fn sv_scan_fast(
             if code == 0x0B {
                 if c <= 1 { break; }
                 let cf = ctrls[c - 1];
-                if cf.p_len != 0 || cf.r_len != 0 { break; }
-                top = h;
+                if cf.p_len != 0 || cf.r_len != 0 || top != h { break; }
                 c -= 1;
                 let parent = ctrls[c - 1];
                 h = parent.height;
@@ -420,8 +419,7 @@ fn sv_scan_fast(
             if code == 0x05 {
                 if c <= 1 { break; }
                 let cf = ctrls[c - 1];
-                if cf.op != 0x04 || cf.p_len != 0 || cf.r_len != 0 { break; }
-                top = h;
+                if cf.op != 0x04 || cf.p_len != 0 || cf.r_len != 0 || top != h { break; }
                 ctrls[c - 1].op = 0x05;
                 ctrls[c - 1].unreach = false;
                 unreach = false;
@@ -461,7 +459,7 @@ fn sv_scan_fast(
                 if imm >= 128 {
                     if bytes[pc + 2] < 128 { adv = 3; }
                     else if bytes[pc + 3] < 128 { adv = 4; }
-                    else if bytes[pc + 4] < 128 { adv = 5; }
+                    else if code == 0x42 && bytes[pc + 4] < 128 { adv = 5; }
                     else { break; }
                 }
                 vstack[top] = if code == 0x41 { SV_I32 } else { SV_I64 };
