@@ -10,24 +10,45 @@ import component.indirect;
 import component.error;
 import runtime.store;
 import wasi.clock;
+import wasi.cli_error;
 import wasi.native;
 import wasi.context;
 import wasi.fs_types;
 
-fn mount_dir(ctx: Preview2&, spec: const u8[:], readonly: bool, msg: u8[>..]&) -> bool {
+fn parse_mount(spec: const u8[:], msg: u8[>..]&) -> i64, i64, bool {
     var end = spec.len;
     var start: i64 = 0;
     for i in spec.len {
         if spec[i] == ':' && i+1 < spec.len && spec[i+1] == ':' { end = i; start = i+2; break; }
     }
     if end == 0 || start == spec.len || !wdec::is_valid_utf8(spec[start..]) {
-        format(msg, "invalid directory mount ", spec);
+        var display: u8[>..] = [];
+        wdec::append_lossy_utf8(spec,display);
+        if end == 0 { format(msg, "empty host path in mount \x60", display, "\x60"); }
+        else if start == spec.len { format(msg, "empty guest path in mount \x60", display, "\x60"); }
+        else if start != 0 { format(msg, "guest mount path in \x60", display, "\x60 must be valid UTF-8"); }
+        else { format(msg, "non-UTF-8 mount path \x60", display, "\x60 requires explicit \x60HOST::GUEST\x60 with UTF-8 guest path"); }
+        return 0,0,false;
+    }
+    return end,start,true;
+}
+
+fn mount_dir(ctx: Preview2&, spec: const u8[:], readonly: bool, msg: u8[>..]&) -> bool {
+    let end,start,ok = parse_mount(spec,msg);
+    return ok && mount_at(ctx,spec[..end],spec[start..],readonly,msg);
+}
+
+fn mount_at(ctx: Preview2&, host: const u8[:], guest: const u8[:], readonly: bool, msg: u8[>..]&) -> bool {
+    let fd = native_preopen(host);
+    if fd < 0 {
+        msg.append("failed to preopen \x60");
+        wdec::append_lossy_utf8(host,msg);
+        format(msg, "\x60 as \x60", guest, "\x60: ");
+        cli_os_error(msg,fd);
         return false;
     }
-    let fd = native_preopen(spec[..end]);
-    if fd < 0 { format(msg, "failed to preopen ", spec[..end], " as ", spec[start..]); return false; }
     let offset = ctx.mount_names.len;
-    ctx.mount_names.append(spec[start..]);
+    ctx.mount_names.append(guest);
     ctx.mounts.push(Mount { fd: fd, flags: if readonly { 1 } else { 33 }, start: offset, end: ctx.mount_names.len });
     return true;
 }

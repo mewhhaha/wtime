@@ -73,8 +73,78 @@ def check(args, tmp):
         print(f"Matched {compared} Linux command, component and plug input cases.")
         check_output(tmp, rust, runner)
         check_certificates(tmp, rust, runner, run)
+        check_options(tmp, rust, runner, run)
+        check_scoped(tmp, runner, run)
     if args.strict_usage and complete != len(inputs):
         raise SystemExit(1)
+
+
+def check_scoped(tmp, runner, run):
+    host = runner.with_name("wtime-run.host.elf")
+    if not host.is_file():
+        print("Skipped scoped paths because the private Linux host is absent")
+        return
+    directory = tmp / "directory"
+    module = directory / "command.wasm"
+    # A custom section with an empty name and 16 KiB payload forces
+    # multiple reads while keeping the command's behavior unchanged.
+    module.write_bytes((tmp / "ok").read_bytes() + b"\0\x81\x80\x01\0" + bytes(16384))
+    flags = ["--allow-files", directory, "--"]
+    for dest, code in ((directory, 0), (tmp, 1)):
+        status, stdout, stderr = run(host, *flags, "--ro-dir", dest, module)
+        assert status == code and not stdout and (b"failed to preopen" in stderr if code else not stderr)
+        output = dest / "command.cwasm"
+        status, stdout, stderr = run(host, *flags, "compile", module, "-o", output)
+        assert status == code and not stdout and (b"failed to create" in stderr if code else not stderr)
+        assert output.exists() == (code == 0)
+    print("Verified multi-chunk reads, directory mounts and output under a scoped file grant")
+
+
+def check_options(tmp, rust, runner, run):
+    def compare(argv):
+        expected = run(rust, *argv)
+        actual = run(runner, *argv)
+        if expected[0] == 2:
+            # Compare usage separately above. Keep runtime errors intact.
+            expected = (*expected[:2], expected[2].partition(b"\n\n")[0])
+            actual = (*actual[:2], actual[2].partition(b"\n\n")[0])
+        assert actual == expected, (argv, actual, expected)
+
+    compared = 0
+    for cmd, options in [
+        ([], "--env --dir --ro-dir --max-threads --epoch-ms --fuel --plug --cache-dir"),
+        (["serve"], "--env --dir --ro-dir --workers --epoch-ms --fuel --pooling-max-instances "
+                    "--addr --shutdown-timeout-ms --plug"),
+        (["compile"], "--output -o --epoch-ms --fuel --plug"),
+        (["compose"], "--output -o --plug"),
+    ]:
+        for option in options.split():
+            compare([*cmd, option])
+            compared += 1
+            for value in ("", "-1", "--no", "+2", "0", "1", "invalid", "18446744073709551616",
+                          "a::b", "a=", "x=y"):
+                compare([*cmd, option, value])
+                compare([*cmd, f"{option}={value}"])
+                compared += 2
+    print(f"Matched {compared} option combinations excluding usage text")
+
+    (tmp / "dir\udcff").mkdir()
+    cases = []
+    for spec in (b"missing", b"ok", b"ok/d", b"loop", b"missing/..", b"./::", b"::guest",
+                 b"dir\xff::ok", b"dir\xff", b".::\xff", b"missing\xff::guest", b"."):
+        cases.extend([["--dir", spec, "ok"], ["serve", "missing", b"--ro-dir=" + spec]])
+    cases.extend([
+        ["--dir", "missing", "invalid"], ["--ro-dir", "missing", "bundle"],
+        ["serve", "--ro-dir", "missing", "--tls-ca-cert", "missing", "invalid"],
+        ["serve", "missing", "extra"], ["serve", "missing", "--bad"],
+        ["serve", "missing", "--addr", b"\xff"], ["--env", b"A=\xff", "ok"],
+        ["ok", "--", b"\xe2\x80"], ["ok", b"\xff"], ["--dir", "missing", "--version"],
+        ["--plug", "missing", "bundle"], ["serve", "--plug", "missing", "bundle"],
+        ["serve", "ok", "--plug", "missing"], ["serve", "--cache-dir", "unused", "invalid"],
+    ])
+    for case in cases:
+        compare(case)
+    print(f"Matched {len(cases)} mount, argument encoding and error ordering cases excluding usage text")
 
 
 def check_certificates(tmp, rust, runner, run):

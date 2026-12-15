@@ -12,7 +12,8 @@ extern fn sys_symlinkat(target: u8[4096]&, dest: i64, name: u8[256]&) -> i64;
 extern fn sys_readlinkat(fd: i64, path: u8[256]&, data: u8[:]) -> i64;
 
 export fn wt_preopen(ptr: i64, len: i64) -> i64 {
-    return open_path(ptr, len, true, 0x90000, 0);
+    if len == 0 { return -2; }
+    return cli_open(ptr, len, 0x90000); // O_RDONLY | O_DIRECTORY | O_CLOEXEC
 }
 
 fn relative_name(ptr: i64, n: i64, path: u8[4096]&) -> i64 {
@@ -689,21 +690,21 @@ export fn wt_view(op: i64, base: i64, n: i64, arg: i64) -> i64 {
 // The CLI launcher grants the full filesystem. Preserve the kernel's
 // path and errno semantics in that case, including /dev/stdin, symlinks
 // and parent components. A narrower grant still uses the shared resolver.
-fn cli_open(ptr: i64, len: i64, parent: bool = false) -> i64 {
+fn cli_open(ptr: i64, len: i64, flags: i64 = 0x80000) -> i64 {
     let root = grant_fd(0);
     if root < 0 { return -13; }
     var path: u8[4096] = [0; 4096];
-    let flags: i64 = if parent { 0x290000 } else { 0x80000 };
+    let directory = (flags & 0x10000) != 0;
     if descriptor_path(root,path) != 1 || path[0] != '/' {
-        if parent && len == 0 {
+        if directory && len == 0 {
             let n = sys_cwd(path);
             if n <= 0 { return -13; }
             return open_granted(path, n - 1, flags, 0, false);
         }
-        return open_path(ptr, len, parent, flags, 0);
+        return open_path(ptr, len, directory, flags, 0);
     }
     if len < 0 || len >= path.len { return -36; }
-    if parent && len == 0 {
+    if directory && len == 0 {
         path[0] = '.';
         path[1] = 0;
     } else {
@@ -726,7 +727,9 @@ export fn wt_cli_input(ptr: i64, len: i64, limit: i64, control: i64) -> i64 {
         let _ = sys_close(fd);
         return -27; // EFBIG
     }
-    var data: u8[16384] = [0; 16384];
+    // The host support module has one page, shared with the activation
+    // stack. Leave space for the scoped resolver's path buffers.
+    var data: u8[4096] = [0; 4096];
     var total: i64 = 0;
     while total <= limit {
         let left = limit-total+1;
@@ -759,7 +762,7 @@ export fn wt_command_output(ptr: i64, len: i64, src: i64, size: i64) -> i64 {
     if end == 0 { return 0x2000 + 16; }
     var start = end;
     while start > 0 && path[start - 1] != '/' { start -= 1; }
-    let dir = cli_open(ptr, start, true);
+    let dir = cli_open(ptr, start, 0x290000); // O_PATH | O_DIRECTORY | O_CLOEXEC
     if dir < 0 { return -dir; }
     var name: u8[256] = [0; 256];
     let count = end - start;

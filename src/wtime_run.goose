@@ -11,6 +11,7 @@ import types.features;
 import types.types;
 import decode.module;
 import decode.decoder;
+import decode.reader;
 import validate.validator;
 import runtime.store;
 import runtime.budget;
@@ -182,6 +183,33 @@ fn read_ca_inputs(argv: u8[:][:], ca: const TlsPath[:]) {
     for file in ca { read_tls_input(argv, file, "--tls-ca-cert"); }
 }
 
+struct MountArg {
+    arg: i64,
+    start: i64,
+    host_end: i64,
+    guest_start: i64,
+    readonly: bool,
+}
+
+fn open_mounts(argv: u8[:][:], mounts: const MountArg[:], ctx: wwasi::Preview2&) {
+    var msg: u8[>..] = [];
+    for m in mounts {
+        let spec = argv[m.arg][m.start..];
+        if !wwasi::mount_at(ctx,spec[..m.host_end],spec[m.guest_start..],m.readonly,msg) {
+            write_stderr("wtime-run: "); write_stderr(msg); write_stderr("\n"); exit(1);
+        }
+    }
+}
+
+fn require_utf8(label: const u8[:], value: const u8[:]) {
+    if wdec::is_valid_utf8(value) { return; }
+    var msg: u8[>..] = [];
+    format(msg, "invalid UTF-8 in ", label, ": \x60");
+    wdec::append_lossy_utf8(value,msg);
+    msg.append("\x60");
+    usage_error(msg);
+}
+
 fn run_command(argv: u8[:][:]) {
     let cmd = argv[1];
     let serve = cmd == "serve";
@@ -192,6 +220,8 @@ fn run_command(argv: u8[:][:]) {
     var cert = TlsPath {};
     var key = TlsPath {};
     var ca: TlsPath[>..] = [];
+    var mounts: MountArg[>..] = [];
+    var component: i64 = -1;
     var cache: u8[>..] = [];
     var diagnostic: u8[>..] = [];
     var plugs: Plug[>..] = [];
@@ -259,7 +289,9 @@ fn run_command(argv: u8[:][:]) {
         if serve && (argv[path] == "--addr" || starts_with(argv[path],"--addr=")) {
             var off: i64 = 7;
             if argv[path] == "--addr" { off = 0; path += 1; }
-            if path == argv.len || argv[path].len-off > 520 { write_stderr("wtime-run: invalid --addr\n"); exit(1); }
+            if path == argv.len { usage_error("missing value for --addr"); }
+            require_utf8("--addr",argv[path][off..]);
+            if argv[path].len-off > 520 { write_stderr("wtime-run: invalid --addr\n"); exit(1); }
             address.clear();
             address.append(argv[path][off..]);
             path += 1;
@@ -277,13 +309,12 @@ fn run_command(argv: u8[:][:]) {
             var skip: i64 = if ro { 9 } else { 6 };
             if opt == "--dir" || opt == "--ro-dir" {
                 path += 1;
-                if path == argv.len { write_stderr("wtime-run: missing directory mount\n"); exit(1); }
+                if path == argv.len { format(diagnostic,"missing value for ",opt); usage_error(diagnostic); }
                 skip = 0;
             }
-            var msg: u8[>..] = [];
-            if !wwasi::mount_dir(ctx, argv[path][skip..], ro, msg) {
-                write_stderr("wtime-run: "); write_stderr(msg); write_stderr("\n"); exit(1);
-            }
+            let end,start,ok = wwasi::parse_mount(argv[path][skip..], diagnostic);
+            if !ok { usage_error(diagnostic); }
+            mounts.push(MountArg { path,skip,end,start,ro });
             path += 1;
             continue;
         }
@@ -292,7 +323,14 @@ fn run_command(argv: u8[:][:]) {
                 format(diagnostic,if serve { "unknown serve option \x60" } else { "unknown option \x60" },argv[path],"\x60");
                 usage_error(diagnostic);
             }
-            break;
+            if !serve { break; }
+            if component >= 0 {
+                format(diagnostic,"unexpected extra argument \x60",arg,"\x60 for serve");
+                usage_error(diagnostic);
+            }
+            component = path;
+            path += 1;
+            continue;
         }
         var start: i64 = 6;
         if argv[path] == "--env" {
@@ -301,6 +339,7 @@ fn run_command(argv: u8[:][:]) {
             start = 0;
         }
         let spec = argv[path][start..];
+        require_utf8("--env",spec);
         var eq: i64 = 0;
         while eq < spec.len && spec[eq] != '=' { eq += 1; }
         if eq == 0 || eq == spec.len {
@@ -311,12 +350,16 @@ fn run_command(argv: u8[:][:]) {
         wwasi::wasi_add_env(store, spec[..eq], spec[eq+1..]);
         path += 1;
     }
+    if component >= 0 { path = component; }
     if (cert.arg < 0) != (key.arg < 0) { usage_error("--tls-cert and --tls-key must be provided together"); }
     if argv.len <= path {
         usage_error(if serve { "missing <component.wasm> argument for serve" } else { "missing <module.wasm> argument" });
         return;
     }
+    // The server sets up its context before reading the component.
+    // A command identifies the input format and checks trust first.
     if serve {
+        open_mounts(argv,mounts,ctx);
         read_ca_inputs(argv, ca);
         if cert.arg >= 0 {
             read_tls_input(argv, cert, "TLS certificate");
@@ -324,6 +367,8 @@ fn run_command(argv: u8[:][:]) {
             write_stderr("wtime-run: HTTPS server TLS termination requires building wtime-component-host with --features tls\n");
             exit(1);
         }
+    } else {
+        for i in path+1..argv.len { require_utf8("guest argument",argv[i]); }
     }
     var raw: u8[>..] = [];
     var input_error: u8[>..] = [];
@@ -333,18 +378,21 @@ fn run_command(argv: u8[:][:]) {
     }
     var kind = waot::detect_precompiled_kind(raw);
     if kind != waot::PrecompiledKind.None {
-        if plugs.len > 0 {
-            write_stderr("wtime-run: --plug cannot be combined with a precompiled \x60.cwasm\x60 artifact; pass \x60--plug\x60 to \x60wtime-run compile\x60 or \x60wtime-run compose\x60 first\n");
-            exit(1);
-        }
+        if serve && plugs.len != 0 { reject_precompiled_plug(); }
         check_trust(argv[path],kind,serve,trusted);
+    } else if serve && !wcomp::is_component_binary(raw) {
+        format(diagnostic,"wtime-run: \x60",argv[path],"\x60 is not a WebAssembly Component Model binary\n");
+        write_stderr(diagnostic);
+        exit(1);
     } else if !serve && !wcomp::is_component_binary(raw) && !starts_with(raw,"\x00asm\x01\x00\x00\x00") {
         write_stderr("wtime-run: \x60");
         write_stderr(argv[path]);
         write_stderr("\x60 is not a recognized Core WebAssembly module, Component Model binary, or precompiled \x60.cwasm\x60 artifact\n");
         exit(1);
     }
+    if !serve { open_mounts(argv,mounts,ctx); }
     if plugs.len > 0 {
+        if kind != waot::PrecompiledKind.None { reject_precompiled_plug(); }
         var err: u8[>..] = [];
         if !compose_input(argv,argv[path],plugs,raw,err) {
             write_stderr("wtime-run: "); write_stderr(err); write_stderr("\n"); exit(1);
@@ -368,7 +416,6 @@ fn run_command(argv: u8[:][:]) {
     if serve {
         options.trusted_bundle = trusted && kind == waot::PrecompiledKind.Component;
         options.spectre = spectre;
-        if argv.len != path+1 { write_stderr("wtime-run: unexpected serve argument\n"); exit(1); }
         options.shutdown_fd = wwasi::native_shutdown_fd();
         if options.shutdown_fd < 0 { write_stderr("wtime-run: failed to install shutdown signal handler\n"); exit(1); }
         options.log_shutdown = true;
@@ -584,6 +631,11 @@ fn take_path(argv: u8[:][:], i: i64&, flag: const u8[:]) -> const u8[:] {
     }
     usage_error(msg);
     return "";
+}
+
+fn reject_precompiled_plug() {
+    write_stderr("wtime-run: --plug cannot be combined with a precompiled \x60.cwasm\x60 artifact; pass \x60--plug\x60 to \x60wtime-run compile\x60 or \x60wtime-run compose\x60 first\n");
+    exit(1);
 }
 
 fn check_trust(path: const u8[:], kind: waot::PrecompiledKind, serve: bool, trusted: bool) {

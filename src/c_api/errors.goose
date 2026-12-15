@@ -40,38 +40,13 @@ fn read_string(ptr: u64, name: const u8[:], out: u8[>..]&) -> u64 {
     return 0;
 }
 
-// Match CStr::to_string_lossy, replacing one maximal invalid subsequence
-// at a time. A non-continuation starts the next character.
-fn lossy(bytes: const u8[:], out: u8[>..]&) {
-    var i: i64 = 0;
-    while i < bytes.len {
-        let start = i;
-        let c = bytes[i];
-        i += 1;
-        if c < 128 { out.push(c); continue; }
-        var n: i64 = 0;
-        if c >= 0xc2 && c <= 0xdf { n = 1; }
-        if c >= 0xe0 && c <= 0xef { n = 2; }
-        if c >= 0xf0 && c <= 0xf4 { n = 3; }
-        while i <= start+n && i < bytes.len {
-            let b = bytes[i];
-            if b < 0x80 || b > 0xbf { break; }
-            if i == start+1 && ((c == 0xe0 && b < 0xa0) || (c == 0xed && b > 0x9f)
-                || (c == 0xf0 && b < 0x90) || (c == 0xf4 && b > 0x8f)) { break; }
-            i += 1;
-        }
-        if n != 0 && i == start+n+1 { out.append(bytes[start..i]); }
-        else { out.append("\xef\xbf\xbd"); }
-    }
-}
-
 export fn wtime_error_new(message: u64) -> u64 {
     if message == 0 { return error("host error"); }
     var raw: u8[>..] = [];
     raw.resize(strlen(message) as i64,0);
     copy_in(message,raw);
     var text: u8[>..] = [];
-    lossy(raw,text);
+    wdec::append_lossy_utf8(raw,text);
     return error(text);
 }
 

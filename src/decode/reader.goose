@@ -233,3 +233,28 @@ fn r_u64le(r: Reader&) -> u64, wtype::Error {
     let hi: u64 = s[4] | ((s[5] as u64) << 8) | ((s[6] as u64) << 16) | ((s[7] as u64) << 24);
     return lo | (hi << 32), wtype::err_ok();
 }
+
+// Replace one maximal invalid subsequence
+// at a time. A non-continuation starts the next character.
+fn append_lossy_utf8(bytes: const u8[:], out: u8[>..]&) {
+    var i: i64 = 0;
+    while i < bytes.len {
+        let start = i;
+        let c = bytes[i];
+        i += 1;
+        if c < 128 { out.push(c); continue; }
+        var n: i64 = 0;
+        if c >= 0xc2 && c <= 0xdf { n = 1; }
+        if c >= 0xe0 && c <= 0xef { n = 2; }
+        if c >= 0xf0 && c <= 0xf4 { n = 3; }
+        while i <= start+n && i < bytes.len {
+            let b = bytes[i];
+            if b < 0x80 || b > 0xbf { break; }
+            if i == start+1 && ((c == 0xe0 && b < 0xa0) || (c == 0xed && b > 0x9f)
+                || (c == 0xf0 && b < 0x90) || (c == 0xf4 && b > 0x8f)) { break; }
+            i += 1;
+        }
+        if n != 0 && i == start+n+1 { out.append(bytes[start..i]); }
+        else { out.append("\xef\xbf\xbd"); }
+    }
+}
