@@ -71,6 +71,14 @@ pub(super) fn try_emit_coalesced_mem_run(
         e.line(&format!(
             "  uint64_t wt_ca = (uint64_t)(uint32_t)(l{base_local}) + {base_off}ULL;"
         ));
+        e.line("#ifdef WT_GUARD_ACTIVE");
+        for (k, expr) in vals.iter().enumerate() {
+            e.line(&format!(
+                "  *(volatile wt_u32u *)(mb + wt_ca + {}u) = (uint32_t)({expr});",
+                k * 4
+            ));
+        }
+        e.line("#else");
         e.line(&format!(
             "  if (WT_LIKELY(wt_ca + {bytes}ULL <= (uint64_t)({ml_expr}))) {{"
         ));
@@ -91,6 +99,7 @@ pub(super) fn try_emit_coalesced_mem_run(
         ));
         e.line("    }");
         e.line("  }");
+        e.line("#endif");
         e.line("}");
         return Ok(Some((next_pc, count)));
     }
@@ -105,6 +114,19 @@ pub(super) fn try_emit_coalesced_mem_run(
         e.line(&format!(
             "  uint64_t wt_ca = (uint64_t)(uint32_t)(l{base_local});"
         ));
+        e.line("#ifdef WT_GUARD_ACTIVE");
+        for &(off, dst, is_f32) in &items {
+            if is_f32 {
+                e.line(&format!(
+                    "  l{dst} = wt_f32_bits(*(const volatile wt_u32u *)(mb + wt_ca + {off}u));"
+                ));
+            } else {
+                e.line(&format!(
+                    "  l{dst} = (int32_t)*(const volatile wt_u32u *)(mb + wt_ca + {off}u);"
+                ));
+            }
+        }
+        e.line("#else");
         e.line(&format!(
             "  if (WT_UNLIKELY(wt_ca + {max_end}ULL > (uint64_t)({ml_expr}))) {go}"
         ));
@@ -120,6 +142,7 @@ pub(super) fn try_emit_coalesced_mem_run(
                 ));
             }
         }
+        e.line("#endif");
         e.line("}");
         return Ok(Some((next_pc, items.len())));
     }

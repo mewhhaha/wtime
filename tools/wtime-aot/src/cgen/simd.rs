@@ -414,6 +414,14 @@ pub(super) fn emit_load_run(
     e.materialize(|d| d.locals.iter().any(|local| dests.contains(local)), None)?;
     let bytes = 16 * dests.len();
     let go = e.trap_oob_goto();
+    e.line("#ifdef WT_GUARD_ACTIVE");
+    for (n, dst) in dests.iter().enumerate() {
+        e.line(&format!(
+            "l{dst} = *(const volatile wt_u128u *)(mb + wt_sa + {}u);",
+            n * 16
+        ));
+    }
+    e.line("#else");
     e.line(&format!(
         "if (WT_UNLIKELY((uint64_t)wt_sa + {bytes}u > (uint64_t)({ml}))) {go}"
     ));
@@ -423,6 +431,7 @@ pub(super) fn emit_load_run(
     for (n, dst) in dests.iter().enumerate() {
         e.line(&format!("l{dst} = wt_sv[{n}];"));
     }
+    e.line("#endif");
     e.line("}");
     Ok(())
 }

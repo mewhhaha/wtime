@@ -40,6 +40,7 @@ pub(super) struct GeneratedC {
 pub(super) fn generate_c_sources(
     wasm: &[u8],
     opt: COpt,
+    guard_pages: bool,
     spectre_mitigations: bool,
     timings: bool,
     deadline: Option<Instant>,
@@ -433,14 +434,19 @@ pub(super) fn generate_c_sources(
         .memories
         .first()
         .map_or(0u64, |mt| mt.limits.min.saturating_mul(65_536));
+    let use_guard_pages =
+        guard_pages && !module.memory64 && !spectre_mitigations && !m.memories.is_empty();
+    let mut rt_h = String::with_capacity(WTIME_AOT_RT_H.len() + 128);
+    if spectre_mitigations {
+        rt_h.push_str("#define WT_SPECTRE_MITIGATIONS 1\n");
+    }
+    if use_guard_pages {
+        rt_h.push_str("#define WT_GUARD_PAGES 1\n");
+    }
+    writeln!(rt_h, "#define WT_MEM0_MIN_BYTES {mem0_min_bytes}ULL").unwrap();
+    rt_h.push_str(WTIME_AOT_RT_H);
     Ok(GeneratedC {
-        rt_h: if spectre_mitigations {
-            format!(
-                "#define WT_SPECTRE_MITIGATIONS 1\n#define WT_MEM0_MIN_BYTES {mem0_min_bytes}ULL\n{WTIME_AOT_RT_H}"
-            )
-        } else {
-            WTIME_AOT_RT_H.to_string()
-        },
+        rt_h,
         types_h,
         extra_headers,
         shards,
@@ -624,7 +630,7 @@ fn assemble_shard(
 /// Emits the C99 project into `out` (for inspection or external builds).
 #[allow(dead_code)]
 pub fn generate_c(wasm: &[u8], out: &Path, opt: COpt) -> Res<()> {
-    generate_c_with_deadline(wasm, out, opt, false, None)
+    generate_c_with_deadline(wasm, out, opt, false, false, None)
 }
 
 /// Emits the C99 project into `out` while cooperatively polling `deadline`.
@@ -632,11 +638,19 @@ pub fn generate_c_with_deadline(
     wasm: &[u8],
     out: &Path,
     opt: COpt,
+    guard_pages: bool,
     spectre_mitigations: bool,
     deadline: Option<Instant>,
 ) -> Res<()> {
     let timings = std::env::var_os("WTIME_AOT_TIMINGS").is_some();
-    let generated = generate_c_sources(wasm, opt, spectre_mitigations, timings, deadline)?;
+    let generated = generate_c_sources(
+        wasm,
+        opt,
+        guard_pages,
+        spectre_mitigations,
+        timings,
+        deadline,
+    )?;
     if let Some(dl) = deadline
         && Instant::now() >= dl
     {

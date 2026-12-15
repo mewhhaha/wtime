@@ -859,7 +859,11 @@ pub(super) fn try_outline_c_function(
             writeln!(csrc, "uint32_t {cname}({}) {{", p_named.join(", ")).unwrap();
         }
         if uses_ml {
-            writeln!(csrc, "  size_t ml = ctx->mem.len;").unwrap();
+            writeln!(
+                csrc,
+                "  size_t ml = ctx->mem.len;\n  WT_ASSUME_MEM0_MIN(ml);"
+            )
+            .unwrap();
         }
         for &ro_m in module.host_ro_mems.keys() {
             writeln!(
@@ -1119,7 +1123,11 @@ pub(super) fn try_outline_c_function(
     )
     .unwrap();
     if uses_ml {
-        writeln!(out, "  size_t ml = ctx->mem.len;").unwrap();
+        writeln!(
+            out,
+            "  size_t ml = ctx->mem.len;\n  WT_ASSUME_MEM0_MIN(ml);"
+        )
+        .unwrap();
     }
     for &ro_m in module.host_ro_mems.keys() {
         writeln!(

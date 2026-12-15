@@ -531,7 +531,7 @@ pub(super) fn emit_c_insn(
             if module.memory64 {
                 e.push(
                     ValType::I64,
-                    &format!("wt_mem_grow(&ctx->mem, (uint64_t)({n}))"),
+                    &format!("wt_mem_grow(mb, &ctx->mem, (uint64_t)({n}))"),
                 )?;
                 e.refresh_ml(module);
             } else if let Some(bytes) = module.fixed32 {
@@ -542,7 +542,7 @@ pub(super) fn emit_c_insn(
             } else {
                 e.push(
                     ValType::I32,
-                    &format!("(int32_t)wt_mem_grow(&ctx->mem, (uint64_t)(uint32_t)({n}))"),
+                    &format!("(int32_t)wt_mem_grow(mb, &ctx->mem, (uint64_t)(uint32_t)({n}))"),
                 )?;
                 e.refresh_ml(module);
             }

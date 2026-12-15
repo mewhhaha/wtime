@@ -299,7 +299,7 @@ fn c_backend_spectre_mitigations_are_opt_in() {
     let cache = root.0.join("cache");
     for spectre_mitigations in [false, true] {
         let generated =
-            generate_c_sources(&wasm, COpt::O2, spectre_mitigations, false, None).unwrap();
+            generate_c_sources(&wasm, COpt::O2, false, spectre_mitigations, false, None).unwrap();
         assert_eq!(
             generated
                 .rt_h
@@ -324,6 +324,7 @@ fn c_backend_spectre_mitigations_are_opt_in() {
         "native",
         Some(1),
         COpt::O2,
+        false,
         true,
         &cc_info,
         &cc_target,
@@ -381,7 +382,7 @@ fn c_backend_compiles_and_executes_semantics_outlining_and_traps() {
     );
 
     if usize::BITS >= 64 {
-        let generated = generate_c_sources(&wasm, COpt::Auto, false, false, None).unwrap();
+        let generated = generate_c_sources(&wasm, COpt::Auto, false, false, false, None).unwrap();
         assert!(
             generated
                 .shards
@@ -717,4 +718,446 @@ fn c_spectre_header_fails_closed_on_unsupported_architectures() {
         !hdr.contains("#define WT_SPEC_BARRIER() __asm__ __volatile__(\"\" ::: \"memory\")"),
         "C header must not degrade WT_SPEC_BARRIER() to an empty compiler barrier"
     );
+}
+
+#[test]
+fn c_backend_guard_pages_semantics_grow_dead_load_ordering_and_threads() {
+    let build_mem_wasm = |min_pages: u8, max_pages: u8| -> Vec<u8> {
+        let mut wasm = b"\0asm\x01\0\0\0".to_vec();
+        // t0: (i32) -> (i32)
+        wasm.extend(section(1, &[1, 0x60, 1, 0x7f, 1, 0x7f]));
+        // 5 funcs, all t0: load32, store32_at, grow, dead_load, load_then_store
+        wasm.extend(section(3, &[5, 0, 0, 0, 0, 0]));
+        wasm.extend(section(5, &[1, 0x01, min_pages, max_pages]));
+        let mut ex = vec![5u8];
+        for (name, idx) in [
+            ("load32", 0u32),
+            ("store32_at", 1),
+            ("grow", 2),
+            ("dead_load", 3),
+            ("load_then_store", 4),
+        ] {
+            push_str(&mut ex, name);
+            ex.push(0x00);
+            leb_u32(&mut ex, idx);
+        }
+        wasm.extend(section(7, &ex));
+        let mut bodies: Vec<Vec<u8>> = Vec::new();
+        // f0: load32(addr) -> i32.load(addr)
+        bodies.push(vec![0, 0x20, 0, 0x28, 2, 0, 0x0b]);
+        // f1: store32_at(addr) -> i32.store(addr, 0x12345678); return 1
+        {
+            let mut b = vec![0, 0x20, 0, 0x41];
+            leb_i32(&mut b, 0x1234_5678);
+            b.extend_from_slice(&[0x36, 2, 0, 0x41, 1, 0x0b]);
+            bodies.push(b);
+        }
+        // f2: grow(delta) -> memory.grow(delta)
+        bodies.push(vec![0, 0x20, 0, 0x40, 0, 0x0b]);
+        // f3: dead_load(addr) -> drop(i32.load(addr)); return 77
+        {
+            let mut b = vec![0, 0x20, 0, 0x28, 2, 0, 0x1a, 0x41];
+            leb_i32(&mut b, 77);
+            b.push(0x0b);
+            bodies.push(b);
+        }
+        // f4: load_then_store(addr) -> drop(i32.load(addr)); i32.store(0, 0xdeadbeef); return 99
+        {
+            let mut b = vec![0, 0x20, 0, 0x28, 2, 0, 0x1a, 0x41, 0, 0x41];
+            leb_i32(&mut b, 0xdead_beef_u32 as i32);
+            b.extend_from_slice(&[0x36, 2, 0, 0x41]);
+            leb_i32(&mut b, 99);
+            b.push(0x0b);
+            bodies.push(b);
+        }
+        let mut code = Vec::new();
+        leb_u32(&mut code, bodies.len() as u32);
+        for body in bodies {
+            leb_u32(&mut code, body.len() as u32);
+            code.extend_from_slice(&body);
+        }
+        wasm.extend(section(10, &code));
+        wasm
+    };
+
+    let wasm1 = build_mem_wasm(1, 3);
+    let wasm0 = build_mem_wasm(0, 2);
+
+    // Verify WT_MEM0_MIN_BYTES is always emitted and WT_GUARD_PAGES is opt-in.
+    let gen_off = generate_c_sources(&wasm1, COpt::O2, false, false, false, None).unwrap();
+    assert!(
+        gen_off
+            .rt_h
+            .contains("#define WT_MEM0_MIN_BYTES 65536ULL\n")
+    );
+    assert!(!gen_off.rt_h.contains("#define WT_GUARD_PAGES 1\n"));
+
+    let gen_on = generate_c_sources(&wasm1, COpt::O2, true, false, false, None).unwrap();
+    assert!(gen_on.rt_h.contains("#define WT_MEM0_MIN_BYTES 65536ULL\n"));
+    assert!(gen_on.rt_h.contains("#define WT_GUARD_PAGES 1\n"));
+
+    let gen_spec = generate_c_sources(&wasm1, COpt::O2, true, true, false, None).unwrap();
+    assert!(
+        gen_spec
+            .rt_h
+            .starts_with("#define WT_SPECTRE_MITIGATIONS 1\n")
+    );
+    assert!(!gen_spec.rt_h.contains("#define WT_GUARD_PAGES 1\n"));
+
+    #[cfg(target_os = "linux")]
+    {
+        let root_guard = crate::build::create_fresh_test_root("wtime-aot-cgen-guard");
+        let root = &root_guard.0;
+        let cache = root.join("cache");
+        let cc_info = match detect_cc_with_deadline("native", Some(&cache), None) {
+            Ok(info) => info,
+            Err(err)
+                if std::env::var_os("WTIME_AOT_REQUIRE_NATIVE_TESTS").is_some_and(|v| v == "1") =>
+            {
+                panic!("host C compiler probe failed: {err}");
+            }
+            Err(_) => return,
+        };
+        let cc_target = cc_target_fingerprint_with_deadline(&cc_info, "native", None).unwrap();
+        let so1 = root.join("guard1.so");
+        let so0 = root.join("guard0.so");
+        build_c_cdylib_with_info(
+            &wasm1,
+            &cache,
+            "native",
+            Some(2),
+            COpt::O2,
+            true,
+            false,
+            &cc_info,
+            &cc_target,
+            Some(Instant::now() + Duration::from_secs(120)),
+            &so1,
+        )
+        .unwrap();
+        build_c_cdylib_with_info(
+            &wasm0,
+            &cache,
+            "native",
+            Some(2),
+            COpt::O2,
+            true,
+            false,
+            &cc_info,
+            &cc_target,
+            Some(Instant::now() + Duration::from_secs(120)),
+            &so0,
+        )
+        .unwrap();
+
+        let driver_c = root.join("guard_driver.c");
+        let driver_bin = root.join("guard_driver");
+        fs::write(
+            &driver_c,
+            r#"#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+typedef void *(*NewFn)(void *, void *, uint64_t, uint8_t *);
+typedef void (*DropFn)(void *);
+typedef int32_t (*CallFn)(void *, const uint8_t *, size_t, uint64_t, uint64_t *, uint8_t *);
+
+static NewFn g_new;
+static DropFn g_drop;
+static CallFn g_call;
+
+static int call(void *h, const char *name, uint64_t arg, uint64_t *res, uint8_t *trap) {
+    *res = 0; *trap = 0;
+    return g_call(h, (const uint8_t *)name, strlen(name), arg, res, trap);
+}
+
+static void *thread_worker(void *arg) {
+    uint32_t tid = (uint32_t)(uintptr_t)arg;
+    uint8_t trap = 0;
+    void *h = g_new(NULL, NULL, 0, &trap);
+    if (!h) return (void *)1;
+    uint64_t res = 0;
+    for (uint32_t i = 0; i < 200; i++) {
+        uint32_t addr = (tid * 16u) + ((i & 7u) * 4u);
+        if (call(h, "store32_at", addr, &res, &trap) != 0 || res != 1) { g_drop(h); return (void *)2; }
+        if (call(h, "load32", addr, &res, &trap) != 0 || (uint32_t)res != 0x12345678u) { g_drop(h); return (void *)3; }
+        if (call(h, "load32", 65536u + i * 4u, &res, &trap) != 1 || trap != 2) { g_drop(h); return (void *)4; }
+    }
+    g_drop(h);
+    return NULL;
+}
+
+int main(int argc, char **argv) {
+    if (argc < 3) return 2;
+    void *dl1 = dlopen(argv[1], RTLD_NOW);
+    if (!dl1) { fprintf(stderr, "dlopen1: %s\n", dlerror()); return 3; }
+    g_new = (NewFn)dlsym(dl1, "wtime_aot_new");
+    g_drop = (DropFn)dlsym(dl1, "wtime_aot_drop");
+    g_call = (CallFn)dlsym(dl1, "wtime_aot_call_export");
+    uint8_t trap = 0;
+    uint64_t res = 0;
+    void *h = g_new(NULL, NULL, 0, &trap);
+    if (!h) return 4;
+
+    if (call(h, "store32_at", 65532, &res, &trap) != 0 || res != 1) return 10;
+    if (call(h, "load32", 65532, &res, &trap) != 0 || (uint32_t)res != 0x12345678u) return 11;
+    // Straddling and far OOB reads/writes must trap cleanly with TRAP_OOB (2).
+    if (call(h, "load32", 65534, &res, &trap) != 1 || trap != 2) return 12;
+    if (call(h, "load32", 0x10000000u, &res, &trap) != 1 || trap != 2) return 13;
+    if (call(h, "store32_at", 65536, &res, &trap) != 1 || trap != 2) return 14;
+    // Dead OOB load must not be eliminated by the C compiler.
+    if (call(h, "dead_load", 65536, &res, &trap) != 1 || trap != 2) return 15;
+    if (call(h, "dead_load", 0, &res, &trap) != 0 || res != 77) return 16;
+    // OOB load before a store must trap without committing the subsequent store.
+    if (call(h, "load_then_store", 65536, &res, &trap) != 1 || trap != 2) return 17;
+    if (call(h, "load32", 0, &res, &trap) != 0 || res != 0) return 18;
+    // memory.grow unlocks the new page via mprotect and keeps pages past it protected.
+    if (call(h, "grow", 1, &res, &trap) != 0 || res != 1) return 19;
+    if (call(h, "store32_at", 65536, &res, &trap) != 0 || res != 1) return 20;
+    if (call(h, "load32", 65536, &res, &trap) != 0 || (uint32_t)res != 0x12345678u) return 21;
+    if (call(h, "load32", 131072, &res, &trap) != 1 || trap != 2) return 22;
+    g_drop(h);
+
+    // Multi-threaded concurrent OOB isolation.
+    pthread_t th[4];
+    for (uintptr_t i = 0; i < 4; i++) {
+        if (pthread_create(&th[i], NULL, thread_worker, (void *)i) != 0) return 30;
+    }
+    for (int i = 0; i < 4; i++) {
+        void *ret = NULL;
+        pthread_join(th[i], &ret);
+        if (ret != NULL) return 31 + (int)(uintptr_t)ret;
+    }
+
+    // Zero-initial-page module traps at address 0 before grow, succeeds after grow.
+    void *dl0 = dlopen(argv[2], RTLD_NOW);
+    if (!dl0) { fprintf(stderr, "dlopen0: %s\n", dlerror()); return 40; }
+    NewFn new0 = (NewFn)dlsym(dl0, "wtime_aot_new");
+    DropFn drop0 = (DropFn)dlsym(dl0, "wtime_aot_drop");
+    CallFn call0 = (CallFn)dlsym(dl0, "wtime_aot_call_export");
+    void *h0 = new0(NULL, NULL, 0, &trap);
+    if (!h0) return 41;
+    if (call0(h0, (const uint8_t *)"load32", 6, 0, &res, &trap) != 1 || trap != 2) return 42;
+    if (call0(h0, (const uint8_t *)"grow", 4, 1, &res, &trap) != 0 || res != 0) return 43;
+    if (call0(h0, (const uint8_t *)"store32_at", 10, 0, &res, &trap) != 0 || res != 1) return 44;
+    if (call0(h0, (const uint8_t *)"load32", 6, 0, &res, &trap) != 0 || (uint32_t)res != 0x12345678u) return 45;
+    drop0(h0);
+    dlclose(dl0);
+    dlclose(dl1);
+    return 0;
+}
+"#,
+        )
+        .unwrap();
+        let st = Command::new(&cc_info.cc_path)
+            .args(["-O1", "-o"])
+            .arg(&driver_bin)
+            .arg(&driver_c)
+            .args(["-ldl", "-pthread"])
+            .status()
+            .unwrap();
+        assert!(st.success(), "guard driver compile failed");
+        let run = Command::new(&driver_bin)
+            .args([&so1, &so0])
+            .output()
+            .unwrap();
+        assert!(
+            run.status.success(),
+            "guard driver failed ({}): {}",
+            run.status,
+            String::from_utf8_lossy(&run.stderr)
+        );
+    }
+}
+
+#[test]
+fn c_backend_host_range_direct_limit_bounded_ctz_and_scalar_load() {
+    let mut wasm = b"\0asm\x01\0\0\0".to_vec();
+    // t0: (i32) -> (i64)  scan(limit) over host_ro memory 1 starting at pos=0
+    wasm.extend(section(1, &[1, 0x60, 1, 0x7f, 1, 0x7e]));
+    wasm.extend(section(3, &[1, 0]));
+    // Memory 0: min=1, max=2; Memory 1: min=0, max=65536 (4 GiB)
+    let mut mems = vec![2, 0x01, 1, 2, 0x01, 0];
+    leb_u32(&mut mems, 65536);
+    wasm.extend(section(5, &mems));
+    // Exports: "squid:host_ro" -> mem 1, "scan" -> func 0
+    let mut ex = vec![2u8];
+    push_str(&mut ex, "squid:host_ro");
+    ex.push(0x02);
+    leb_u32(&mut ex, 1);
+    push_str(&mut ex, "scan");
+    ex.push(0x00);
+    leb_u32(&mut ex, 0);
+    wasm.extend(section(7, &ex));
+
+    // f0(l0=limit):
+    // locals: l1=pos(i32), l2=mask(i32), l3=len(i32), l4=acc(i64), l5=semi_vec(v128)
+    let mut b: Vec<u8> = Vec::new();
+    // 3 local decl groups: 3 i32, 1 i64, 1 v128
+    b.extend_from_slice(&[3, 3, 0x7f, 1, 0x7e, 1, 0x7b]);
+    // l5 = i8x16.splat(';')
+    b.extend_from_slice(&[0x41, b';', 0xfd, 0x0f, 0x21, 5]);
+    // block { loop {
+    b.extend_from_slice(&[0x02, 0x40, 0x03, 0x40]);
+    //   if (l1 <=u l0) {} else { br 2 }
+    b.extend_from_slice(&[0x20, 1, 0x20, 0, 0x4d, 0x04, 0x40, 0x05, 0x0c, 2, 0x0b]);
+    //   l2 = i8x16.bitmask(i8x16.eq(v128.load mem=1 align=0 off=0 (l1), l5))
+    //   memarg with memidx: align_bits | 0x40, memidx=1, offset=0
+    b.extend_from_slice(&[
+        0x20, 1, 0xfd, 0x00, 0x40, 1, 0, 0x20, 5, 0xfd, 0x23, 0xfd, 0x64, 0x21, 2,
+    ]);
+    //   if (l2 == 0) { br 2 }
+    b.extend_from_slice(&[0x20, 2, 0x41, 0, 0x46, 0x04, 0x40, 0x0c, 2, 0x0b]);
+    //   block (void) { l3 = i32.ctz(l2) }
+    b.extend_from_slice(&[0x02, 0x40, 0x20, 2, 0x68, 0x21, 3, 0x0b]);
+    //   l4 = l4 + i64.load mem=1 align=0 off=0 (l1 + l3 + 1)
+    b.extend_from_slice(&[
+        0x20, 4, 0x20, 1, 0x20, 3, 0x6a, 0x41, 1, 0x6a, 0x29, 0x40, 1, 0, 0x7c, 0x21, 4,
+    ]);
+    //   l1 = l1 + l3 + 9; br 0
+    b.extend_from_slice(&[
+        0x20, 1, 0x20, 3, 0x6a, 0x41, 9, 0x6a, 0x21, 1, 0x0c, 0, 0x0b, 0x0b,
+    ]);
+    // return l4
+    b.extend_from_slice(&[0x20, 4, 0x0b]);
+
+    let mut code = vec![1u8];
+    leb_u32(&mut code, b.len() as u32);
+    code.extend_from_slice(&b);
+    wasm.extend(section(10, &code));
+
+    let generated = generate_c_sources(&wasm, COpt::O2, true, false, false, None).unwrap();
+    let src = generated
+        .shards
+        .iter()
+        .find(|(_, s, _, _)| s.contains("f0("))
+        .map(|(_, s, _, _)| s.as_str())
+        .expect("missing f0 shard");
+    assert!(
+        src.contains("+ 24ULL <= wt_ro_len_1"),
+        "expected direct-limit +24 host_ro span check in generated C:\n{src}"
+    );
+    assert!(
+        src.contains("memcpy(&wt_span_v128, wt_ro_ptr_1"),
+        "expected unchecked v128.load in fast path:\n{src}"
+    );
+    assert!(
+        src.contains("memcpy(&tm64, wt_ro_ptr_1"),
+        "expected unchecked i64.load in fast path:\n{src}"
+    );
+
+    #[cfg(target_os = "linux")]
+    {
+        let root_guard = crate::build::create_fresh_test_root("wtime-aot-cgen-host-range");
+        let root = &root_guard.0;
+        let cache = root.join("cache");
+        let cc_info = match detect_cc_with_deadline("native", Some(&cache), None) {
+            Ok(info) => info,
+            Err(err)
+                if std::env::var_os("WTIME_AOT_REQUIRE_NATIVE_TESTS").is_some_and(|v| v == "1") =>
+            {
+                panic!("host C compiler probe failed: {err}");
+            }
+            Err(_) => return,
+        };
+        let cc_target = cc_target_fingerprint_with_deadline(&cc_info, "native", None).unwrap();
+        let so = root.join("host_range.so");
+        build_c_cdylib_with_info(
+            &wasm,
+            &cache,
+            "native",
+            Some(2),
+            COpt::O2,
+            true,
+            false,
+            &cc_info,
+            &cc_target,
+            Some(Instant::now() + Duration::from_secs(120)),
+            &so,
+        )
+        .unwrap();
+
+        let driver_c = root.join("hr_driver.c");
+        let driver_bin = root.join("hr_driver");
+        fs::write(
+            &driver_c,
+            r#"#include <dlfcn.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+typedef void *(*NewFn)(void *, void *, uint64_t, uint8_t *);
+typedef void (*DropFn)(void *);
+typedef void (*MemFn)(void *, uint8_t **, size_t *);
+typedef int32_t (*BindRoFn)(void *, uint32_t, const uint8_t *, size_t);
+typedef int32_t (*UnbindRoFn)(void *, uint32_t);
+typedef int32_t (*CallFn)(void *, const uint8_t *, size_t, uint64_t, uint64_t *, uint8_t *);
+
+int main(int argc, char **argv) {
+    if (argc < 2) return 2;
+    void *dl = dlopen(argv[1], RTLD_NOW);
+    if (!dl) { fprintf(stderr, "dlopen: %s\n", dlerror()); return 3; }
+    NewFn f_new = (NewFn)dlsym(dl, "wtime_aot_new");
+    DropFn f_drop = (DropFn)dlsym(dl, "wtime_aot_drop");
+    MemFn f_mem = (MemFn)dlsym(dl, "wtime_aot_mem_data");
+    BindRoFn f_bind = (BindRoFn)dlsym(dl, "wtime_aot_bind_ro_memory");
+    UnbindRoFn f_unbind = (UnbindRoFn)dlsym(dl, "wtime_aot_unbind_ro_memory");
+    CallFn f_call = (CallFn)dlsym(dl, "wtime_aot_call_export");
+    uint8_t trap = 0;
+    void *h = f_new(NULL, NULL, 0, &trap);
+    if (!h) return 4;
+
+    // Overlap check: host_ro pointer inside guard span past live mem0 must be rejected.
+    uint8_t *mb = NULL; size_t ml = 0;
+    f_mem(h, &mb, &ml);
+    if (f_bind(h, 1, mb + ml + 4096, 64) == 0) return 5;
+
+    // Fast path: 3 records ("ab;" + u64(10), "cde;" + u64(20), "f;" + u64(30)) + 24 bytes pad.
+    uint8_t buf[64];
+    memset(buf, 'x', sizeof(buf));
+    uint64_t v1 = 10, v2 = 20, v3 = 30;
+    memcpy(buf + 0, "ab;", 3); memcpy(buf + 3, &v1, 8);
+    memcpy(buf + 11, "cde;", 4); memcpy(buf + 15, &v2, 8);
+    memcpy(buf + 23, "f;", 2); memcpy(buf + 25, &v3, 8);
+    if (f_bind(h, 1, buf, sizeof(buf)) != 0) return 6;
+    uint64_t res = 0;
+    if (f_call(h, (const uint8_t *)"scan", 4, 23, &res, &trap) != 0 || res != 60) {
+        fprintf(stderr, "fast path failed: res=%llu trap=%u\n", (unsigned long long)res, trap);
+        return 7;
+    }
+    if (f_unbind(h, 1) != 0) return 8;
+
+    // Short binding (fallback path): limit=23 with only 10 bytes bound -> TRAP_OOB (2).
+    if (f_bind(h, 1, buf, 10) != 0) return 9;
+    if (f_call(h, (const uint8_t *)"scan", 4, 23, &res, &trap) != 1 || trap != 2) {
+        fprintf(stderr, "short binding did not trap OOB: trap=%u\n", trap);
+        return 10;
+    }
+    f_unbind(h, 1);
+    f_drop(h);
+    dlclose(dl);
+    return 0;
+}
+"#,
+        )
+        .unwrap();
+        let st = Command::new(&cc_info.cc_path)
+            .args(["-O1", "-o"])
+            .arg(&driver_bin)
+            .arg(&driver_c)
+            .args(["-ldl"])
+            .status()
+            .unwrap();
+        assert!(st.success(), "host_range driver compile failed");
+        let run = Command::new(&driver_bin).arg(&so).output().unwrap();
+        assert!(
+            run.status.success(),
+            "host_range driver failed ({}): {}",
+            run.status,
+            String::from_utf8_lossy(&run.stderr)
+        );
+    }
 }

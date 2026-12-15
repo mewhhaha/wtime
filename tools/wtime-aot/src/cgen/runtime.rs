@@ -65,6 +65,16 @@ typedef __UINTPTR_TYPE__ uintptr_t;
 #define WT_PAGE 65536ULL
 #define WT_MEMORY_LIMIT_PAGES (1ULL << 20)
 
+#if (defined(__clang__) || defined(__GNUC__)) && defined(WT_MEM0_MIN_BYTES) && (WT_MEM0_MIN_BYTES > 0ULL)
+#define WT_ASSUME_MEM0_MIN(ml) do { if ((uint64_t)(ml) < WT_MEM0_MIN_BYTES) __builtin_unreachable(); } while (0)
+#else
+#define WT_ASSUME_MEM0_MIN(ml) ((void)0)
+#endif
+
+#if defined(WT_GUARD_PAGES) && defined(__linux__) && (defined(__clang__) || defined(__GNUC__)) && !defined(WT_SPECTRE_MITIGATIONS)
+#define WT_GUARD_ACTIVE 1
+#endif
+
 #ifdef WT_SPECTRE_MITIGATIONS
 #if defined(__x86_64__)
 #define WT_SPEC_BARRIER() __asm__ __volatile__("lfence" ::: "memory")
@@ -460,19 +470,29 @@ typedef uint64_t wt_u64u __attribute__((aligned(1), may_alias));
 typedef wt_v128  wt_u128u __attribute__((aligned(1), may_alias));
 #define wt_s32_u(p, v) (*(wt_u32u *)(p) = (uint32_t)(v))
 #define wt_l32_u(p)    (*(const wt_u32u *)(p))
+#ifdef WT_GUARD_ACTIVE
+#define WT_L(sz, uty, mb, ml, a, off, dst) do { (void)(ml); (dst) = *(const volatile uty *)((mb) + ((uint64_t)(a) + (uint64_t)(off))); } while (0)
+#define WT_S(sz, uty, mb, ml, a, off, v)   do { (void)(ml); *(volatile uty *)((mb) + ((uint64_t)(a) + (uint64_t)(off))) = (v); } while (0)
+#else
 #define WT_L(sz, uty, mb, ml, a, off, dst) do { uint64_t _at = (uint64_t)(a) + (uint64_t)(off); if (WT_UNLIKELY(_at + (sz) > (uint64_t)(ml))) goto wt_oob; WT_SPEC_CLAMP_MEM(_at, (sz), (ml)); (dst) = *(const uty *)((mb) + _at); } while (0)
+#define WT_S(sz, uty, mb, ml, a, off, v)   do { uint64_t _at = (uint64_t)(a) + (uint64_t)(off); if (WT_UNLIKELY(_at + (sz) > (uint64_t)(ml))) goto wt_oob; WT_SPEC_CLAMP_MEM(_at, (sz), (ml)); *(uty *)((mb) + _at) = (v); } while (0)
+#endif
 #define WT_L64(sz, uty, mb, ml, a, off, dst) do { uint64_t _a = (uint64_t)(a), _o = (uint64_t)(off), _at = _a + _o; if (WT_UNLIKELY(_at < _a || _at + (sz) < _at || _at + (sz) > (uint64_t)(ml))) goto wt_oob; WT_SPEC_CLAMP_MEM(_at, (sz), (ml)); (dst) = *(const uty *)((mb) + _at); } while (0)
 #define WT_L_VIEW(sz, uty, mb, ml, a, off, dst) do { uint64_t _at = (uint64_t)(a) + (uint64_t)(off); if (WT_UNLIKELY(_at + (sz) > (uint64_t)(ml))) goto wt_oob; WT_SPEC_BARRIER(); (dst) = *(const uty *)((mb) + _at); } while (0)
-#define WT_S(sz, uty, mb, ml, a, off, v)   do { uint64_t _at = (uint64_t)(a) + (uint64_t)(off); if (WT_UNLIKELY(_at + (sz) > (uint64_t)(ml))) goto wt_oob; WT_SPEC_CLAMP_MEM(_at, (sz), (ml)); *(uty *)((mb) + _at) = (v); } while (0)
 #define WT_S_VIEW(sz, uty, mb, ml, a, off, v)   do { uint64_t _at = (uint64_t)(a) + (uint64_t)(off); if (WT_UNLIKELY(_at + (sz) > (uint64_t)(ml))) goto wt_oob; WT_SPEC_BARRIER(); *(uty *)((mb) + _at) = (v); } while (0)
 #define WT_S64(sz, uty, mb, ml, a, off, v) do { uint64_t _a = (uint64_t)(a), _o = (uint64_t)(off), _at = _a + _o; if (WT_UNLIKELY(_at < _a || _at + (sz) < _at || _at + (sz) > (uint64_t)(ml))) goto wt_oob; WT_SPEC_CLAMP_MEM(_at, (sz), (ml)); *(uty *)((mb) + _at) = (v); } while (0)
 #else
 static inline void wt_s32_u(uint8_t *restrict p, uint32_t v) { memcpy(p, &v, 4); }
 static inline uint32_t wt_l32_u(const uint8_t *restrict p) { uint32_t v; memcpy(&v, p, 4); return v; }
+#ifdef WT_GUARD_ACTIVE
+#define WT_L(sz, uty, mb, ml, a, off, dst) do { (void)(ml); memcpy(&(dst), (mb) + ((uint64_t)(a) + (uint64_t)(off)), (size_t)(sz)); } while (0)
+#define WT_S(sz, uty, mb, ml, a, off, v)   do { (void)(ml); uty _v = (v); memcpy((mb) + ((uint64_t)(a) + (uint64_t)(off)), &_v, (size_t)(sz)); } while (0)
+#else
 #define WT_L(sz, uty, mb, ml, a, off, dst) do { uint64_t _at = (uint64_t)(a) + (uint64_t)(off); if (WT_UNLIKELY(_at + (sz) > (uint64_t)(ml))) goto wt_oob; WT_SPEC_CLAMP_MEM(_at, (sz), (ml)); memcpy(&(dst), (mb) + _at, (size_t)(sz)); } while (0)
+#define WT_S(sz, uty, mb, ml, a, off, v)   do { uint64_t _at = (uint64_t)(a) + (uint64_t)(off); if (WT_UNLIKELY(_at + (sz) > (uint64_t)(ml))) goto wt_oob; WT_SPEC_CLAMP_MEM(_at, (sz), (ml)); uty _v = (v); memcpy((mb) + _at, &_v, (size_t)(sz)); } while (0)
+#endif
 #define WT_L64(sz, uty, mb, ml, a, off, dst) do { uint64_t _a = (uint64_t)(a), _o = (uint64_t)(off), _at = _a + _o; if (WT_UNLIKELY(_at < _a || _at + (sz) < _at || _at + (sz) > (uint64_t)(ml))) goto wt_oob; WT_SPEC_CLAMP_MEM(_at, (sz), (ml)); memcpy(&(dst), (mb) + _at, (size_t)(sz)); } while (0)
 #define WT_L_VIEW(sz, uty, mb, ml, a, off, dst) do { uint64_t _at = (uint64_t)(a) + (uint64_t)(off); if (WT_UNLIKELY(_at + (sz) > (uint64_t)(ml))) goto wt_oob; WT_SPEC_BARRIER(); memcpy(&(dst), (mb) + _at, (size_t)(sz)); } while (0)
-#define WT_S(sz, uty, mb, ml, a, off, v)   do { uint64_t _at = (uint64_t)(a) + (uint64_t)(off); if (WT_UNLIKELY(_at + (sz) > (uint64_t)(ml))) goto wt_oob; WT_SPEC_CLAMP_MEM(_at, (sz), (ml)); uty _v = (v); memcpy((mb) + _at, &_v, (size_t)(sz)); } while (0)
 #define WT_S_VIEW(sz, uty, mb, ml, a, off, v)   do { uint64_t _at = (uint64_t)(a) + (uint64_t)(off); if (WT_UNLIKELY(_at + (sz) > (uint64_t)(ml))) goto wt_oob; WT_SPEC_BARRIER(); uty _v = (v); memcpy((mb) + _at, &_v, (size_t)(sz)); } while (0)
 #define WT_S64(sz, uty, mb, ml, a, off, v) do { uint64_t _a = (uint64_t)(a), _o = (uint64_t)(off), _at = _a + _o; if (WT_UNLIKELY(_at < _a || _at + (sz) < _at || _at + (sz) > (uint64_t)(ml))) goto wt_oob; WT_SPEC_CLAMP_MEM(_at, (sz), (ml)); uty _v = (v); memcpy((mb) + _at, &_v, (size_t)(sz)); } while (0)
 #endif
@@ -502,12 +522,20 @@ static inline uint8_t wt_mfill64(uint8_t *restrict mb, size_t ml, uint64_t dst, 
     return 0;
 }
 
-static inline int64_t wt_mem_grow(Mem32Meta *m, uint64_t delta) {
+#ifdef WT_GUARD_ACTIVE
+int64_t wt_mem_grow_guard(uint8_t *mb, Mem32Meta *m, uint64_t delta);
+static inline int64_t wt_mem_grow(uint8_t *mb, Mem32Meta *m, uint64_t delta) {
+    return wt_mem_grow_guard(mb, m, delta);
+}
+#else
+static inline int64_t wt_mem_grow(uint8_t *mb, Mem32Meta *m, uint64_t delta) {
+    (void)mb;
     uint64_t old = (uint64_t)m->len / WT_PAGE;
     if (delta > m->max_pages || old > m->max_pages - delta) return -1;
     m->len = (size_t)((old + delta) * WT_PAGE);
     return (int64_t)old;
 }
+#endif
 
 #if defined(WT_NEED_LIBC)
 #if defined(__x86_64__)
@@ -598,7 +626,7 @@ fn emit_host_bindings(s: &mut String, module: &Module) {
                 .unwrap();
             }
             s.push_str("    default: return 1;\n  }\n  uintptr_t start = (uintptr_t)ptr;\n  if ((!ptr && byte_len) || byte_len > UINTPTR_MAX - start) return 1;\n  uintptr_t end = start + byte_len;\n");
-            s.push_str("  if (wt_overlap(start, end, h->mem, wt_linear_memory_size(h->ctx.mem.max_pages))) return 1;\n");
+            s.push_str("  if (wt_overlap(start, end, h->mem, wt_linear_memory_span(h->ctx.mem.max_pages))) return 1;\n");
             for m in module.host_rw_mems.keys() {
                 writeln!(s, "  if (mem_index != {m} && wt_overlap(start, end, h->ctx.rw_ptr_{m}, h->ctx.rw_len_{m})) return 1;").unwrap();
             }
@@ -648,16 +676,103 @@ pub(super) fn emit_rt_exports_c(
         s.push_str("#define WT_MEMORY64 1\n");
     }
     s.push_str(
-        r#"#if defined(__linux__) && (defined(WT_LINEAR_MEMORY_NO_THP) || defined(WT_MEMORY64))
+        r#"#if defined(__linux__) && (defined(WT_LINEAR_MEMORY_NO_THP) || defined(WT_MEMORY64) || defined(WT_GUARD_ACTIVE))
 #include <sys/mman.h>
+#endif
+#ifdef WT_GUARD_ACTIVE
+#include <signal.h>
+#include <setjmp.h>
+#define WT_GUARD_SPAN ((size_t)((1ULL << 33) + 65536ULL))
+typedef struct {
+  sigjmp_buf env;
+  volatile uintptr_t base;
+  volatile sig_atomic_t active;
+} WtGuardFrame;
+static __thread WtGuardFrame wt_guard_tls;
+static struct sigaction wt_prev_segv;
+static struct sigaction wt_prev_bus;
+static pthread_once_t wt_guard_once = PTHREAD_ONCE_INIT;
+
+static void wt_guard_handler(int sig, siginfo_t *info, void *uc) {
+  if (wt_guard_tls.active && info != NULL) {
+    uintptr_t base = wt_guard_tls.base;
+    uintptr_t fa = (uintptr_t)info->si_addr;
+    if (fa >= base && fa < base + (uintptr_t)WT_GUARD_SPAN) {
+      wt_guard_tls.active = 0;
+      siglongjmp(wt_guard_tls.env, 1);
+    }
+  }
+  const struct sigaction *prev = (sig == SIGBUS) ? &wt_prev_bus : &wt_prev_segv;
+  if ((prev->sa_flags & SA_SIGINFO) && prev->sa_sigaction != NULL) {
+    prev->sa_sigaction(sig, info, uc);
+    return;
+  }
+  if (prev->sa_handler == SIG_IGN) return;
+  if (prev->sa_handler != SIG_DFL && prev->sa_handler != NULL) {
+    prev->sa_handler(sig);
+    return;
+  }
+  struct sigaction dfl;
+  memset(&dfl, 0, sizeof(dfl));
+  dfl.sa_handler = SIG_DFL;
+  sigaction(sig, &dfl, NULL);
+  raise(sig);
+}
+
+static void wt_guard_install_once(void) {
+  struct sigaction sa;
+  memset(&sa, 0, sizeof(sa));
+  sa.sa_sigaction = wt_guard_handler;
+  sa.sa_flags = SA_SIGINFO | SA_NODEFER;
+  sigemptyset(&sa.sa_mask);
+  (void)sigaction(SIGSEGV, &sa, &wt_prev_segv);
+  (void)sigaction(SIGBUS, &sa, &wt_prev_bus);
+}
+
+int64_t wt_mem_grow_guard(uint8_t *mb, Mem32Meta *m, uint64_t delta) {
+  uint64_t old = (uint64_t)m->len / WT_PAGE;
+  if (delta > m->max_pages || old > m->max_pages - delta) return -1;
+  if (delta != 0) {
+    size_t add_bytes = (size_t)(delta * WT_PAGE);
+    if (mprotect(mb + (size_t)(old * WT_PAGE), add_bytes, PROT_READ | PROT_WRITE) != 0) return -1;
+  }
+  m->len = (size_t)((old + delta) * WT_PAGE);
+  return (int64_t)old;
+}
 #endif
 
 static inline size_t wt_linear_memory_size(uint64_t max_pages) {
   return max_pages ? (size_t)(max_pages * WT_PAGE) : 1;
 }
 
-static inline uint8_t *wt_linear_memory_alloc(size_t size) {
-#if defined(__linux__) && (defined(WT_LINEAR_MEMORY_NO_THP) || defined(WT_MEMORY64))
+static inline size_t wt_linear_memory_span(uint64_t max_pages) {
+#ifdef WT_GUARD_ACTIVE
+  (void)max_pages;
+  return WT_GUARD_SPAN;
+#else
+  return wt_linear_memory_size(max_pages);
+#endif
+}
+
+static inline uint8_t *wt_linear_memory_alloc_init(size_t size, size_t init_bytes) {
+#ifdef WT_GUARD_ACTIVE
+  (void)size;
+  int flags = MAP_PRIVATE | MAP_ANONYMOUS;
+#ifdef MAP_NORESERVE
+  flags |= MAP_NORESERVE;
+#endif
+  void *memory = mmap(NULL, WT_GUARD_SPAN, PROT_NONE, flags, -1, 0);
+  if (memory == MAP_FAILED) return NULL;
+  if (init_bytes != 0 && mprotect(memory, init_bytes, PROT_READ | PROT_WRITE) != 0) {
+    (void)munmap(memory, WT_GUARD_SPAN);
+    return NULL;
+  }
+#if defined(WT_LINEAR_MEMORY_NO_THP)
+  (void)madvise(memory, WT_GUARD_SPAN, MADV_NOHUGEPAGE);
+#endif
+  return (uint8_t *)memory;
+#elif defined(__linux__) && (defined(WT_LINEAR_MEMORY_NO_THP) || defined(WT_MEMORY64))
+  (void)init_bytes;
   int flags = MAP_PRIVATE | MAP_ANONYMOUS;
 #if defined(WT_MEMORY64) && defined(MAP_NORESERVE)
   flags |= MAP_NORESERVE;
@@ -670,12 +785,16 @@ static inline uint8_t *wt_linear_memory_alloc(size_t size) {
 #endif
   return (uint8_t *)memory;
 #else
+  (void)init_bytes;
   return (uint8_t *)calloc(size, 1);
 #endif
 }
 
 static inline void wt_linear_memory_free(uint8_t *memory, size_t size) {
-#if defined(__linux__) && (defined(WT_LINEAR_MEMORY_NO_THP) || defined(WT_MEMORY64))
+#ifdef WT_GUARD_ACTIVE
+  (void)size;
+  (void)munmap(memory, WT_GUARD_SPAN);
+#elif defined(__linux__) && (defined(WT_LINEAR_MEMORY_NO_THP) || defined(WT_MEMORY64))
   (void)munmap(memory, size);
 #else
   (void)size;
@@ -769,7 +888,16 @@ static inline void wt_linear_memory_free(uint8_t *memory, size_t size) {
          \x20 ActiveCall ac = { ctx, mb };\n\
          \x20 uint64_t res = 0;\n\
          \x20 wt_set_fp_mode(ctx->host_fp_mode);\n\
+         #ifdef WT_GUARD_ACTIVE\n\
+         \x20 sig_atomic_t wt_prev_ga = wt_guard_tls.active;\n\
+         \x20 wt_guard_tls.active = 0;\n\
+         \x20 __asm__ __volatile__(\"\" ::: \"memory\");\n\
+         #endif\n\
          \x20 int32_t st = ctx->host_fn(ctx->host_user_ctx, &ac, idx, tok, arg, &res);\n\
+         #ifdef WT_GUARD_ACTIVE\n\
+         \x20 __asm__ __volatile__(\"\" ::: \"memory\");\n\
+         \x20 wt_guard_tls.active = wt_prev_ga;\n\
+         #endif\n\
          \x20 wt_set_fp_mode(WT_WASM_FP_MODE);\n\
          \x20 if (st == 0) return (R_u64){res, 0};\n\
          \x20 return (R_u64){0, TRAP_HOST};\n\
@@ -1157,11 +1285,12 @@ static inline void wt_linear_memory_free(uint8_t *memory, size_t size) {
          \x20 WtimeHandle *h = (WtimeHandle *)calloc(1, sizeof(WtimeHandle));\n\
          \x20 if (!h) {{ if (trap_out) *trap_out = TRAP_ALLOC_FAILED; return NULL; }}\n\
          \x20 size_t alloc_sz = wt_linear_memory_size(max_p);\n\
-         \x20 h->mem = wt_linear_memory_alloc(alloc_sz);\n\
+         \x20 size_t init_sz = (size_t)({mem_min}ULL * WT_PAGE);\n\
+         \x20 h->mem = wt_linear_memory_alloc_init(alloc_sz, init_sz);\n\
          \x20 if (!h->mem) {{ free(h); if (trap_out) *trap_out = TRAP_ALLOC_FAILED; return NULL; }}\n\
          \x20 h->ctx.stack_floor = wt_stack_floor();\n\
          \x20 {{ uint8_t wt_sp; if (WT_UNLIKELY((uintptr_t)&wt_sp <= h->ctx.stack_floor)) {{ if (trap_out) *trap_out = TRAP_CALL_STACK; wt_linear_memory_free(h->mem, alloc_sz); free(h); return NULL; }} }}\n\
-         \x20 h->ctx.mem.len = (size_t)({mem_min}ULL * WT_PAGE);\n\
+         \x20 h->ctx.mem.len = init_sz;\n\
          \x20 h->ctx.mem.max_pages = max_p;\n\
          \x20 h->ctx.host_user_ctx = user_ctx;\n\
          \x20 h->ctx.host_fn = host_fn;"
@@ -1179,7 +1308,17 @@ static inline void wt_linear_memory_free(uint8_t *memory, size_t size) {
          \x20 h->ctx.in_call = 1;\n\
          \x20 wt_set_fp_mode(WT_WASM_FP_MODE);\n\
          \x20 uint8_t (*volatile wt_init_fn)(Ctx *, uint8_t *) = wt_initialize;\n\
-         \x20 uint8_t tr = wt_init_fn(&h->ctx, h->mem);\n\
+         \x20 uint8_t tr;\n\
+         #ifdef WT_GUARD_ACTIVE\n\
+         \x20 WtGuardFrame wt_prev_g = wt_guard_tls;\n\
+         \x20 pthread_once(&wt_guard_once, wt_guard_install_once);\n\
+         \x20 if (WT_UNLIKELY(sigsetjmp(wt_guard_tls.env, 0) != 0)) { tr = TRAP_OOB; } else { wt_guard_tls.base = (uintptr_t)h->mem; __asm__ __volatile__(\"\" ::: \"memory\"); wt_guard_tls.active = 1; __asm__ __volatile__(\"\" ::: \"memory\"); tr = wt_init_fn(&h->ctx, h->mem); }\n\
+         \x20 wt_guard_tls.active = 0;\n\
+         \x20 __asm__ __volatile__(\"\" ::: \"memory\");\n\
+         \x20 wt_guard_tls = wt_prev_g;\n\
+         #else\n\
+         \x20 tr = wt_init_fn(&h->ctx, h->mem);\n\
+         #endif\n\
          \x20 wt_set_fp_mode(saved_fp_mode);\n\
          \x20 h->ctx.in_call = 0;\n\
          \x20 if (tr) {\n\
@@ -1236,7 +1375,17 @@ static inline void wt_linear_memory_free(uint8_t *memory, size_t size) {
                        wt_fp_mode saved_fp_mode = wt_get_fp_mode();\n\
                        wt_set_fp_mode(WT_WASM_FP_MODE);\n\
                        R_i32 (*volatile wt_callee)(Ctx *, uint8_t *, int32_t) = wt_thunk_{fn_name};\n\
-                       R_i32 r = wt_callee(ctx, mb, arg);\n\
+                       R_i32 r;\n\
+#ifdef WT_GUARD_ACTIVE\n\
+                       WtGuardFrame wt_prev_g = wt_guard_tls;\n\
+                       pthread_once(&wt_guard_once, wt_guard_install_once);\n\
+                       if (WT_UNLIKELY(sigsetjmp(wt_guard_tls.env, 0) != 0)) {{ r = (R_i32){{0, TRAP_OOB}}; }} else {{ wt_guard_tls.base = (uintptr_t)mb; __asm__ __volatile__(\"\" ::: \"memory\"); wt_guard_tls.active = 1; __asm__ __volatile__(\"\" ::: \"memory\"); r = wt_callee(ctx, mb, arg); }}\n\
+                       wt_guard_tls.active = 0;\n\
+                       __asm__ __volatile__(\"\" ::: \"memory\");\n\
+                       wt_guard_tls = wt_prev_g;\n\
+#else\n\
+                       r = wt_callee(ctx, mb, arg);\n\
+#endif\n\
                        wt_set_fp_mode(saved_fp_mode);\n\
                        if (WT_UNLIKELY(r.trap)) {{ if (trap_out) *trap_out = (uint8_t)r.trap; return r.trap == TRAP_HOST ? 2 : 1; }}\n\
                        if (res_out) *res_out = r.v;\n\
@@ -1255,7 +1404,17 @@ static inline void wt_linear_memory_free(uint8_t *memory, size_t size) {
                        ctx->in_call = 1;\n\
                        wt_set_fp_mode(WT_WASM_FP_MODE);\n\
                        R_i32 (*volatile wt_callee)(Ctx *, uint8_t *, int32_t) = wt_thunk_{fn_name};\n\
-                       R_i32 r = wt_callee(ctx, mb, arg);\n\
+                       R_i32 r;\n\
+#ifdef WT_GUARD_ACTIVE\n\
+                       WtGuardFrame wt_prev_g = wt_guard_tls;\n\
+                       pthread_once(&wt_guard_once, wt_guard_install_once);\n\
+                       if (WT_UNLIKELY(sigsetjmp(wt_guard_tls.env, 0) != 0)) {{ r = (R_i32){{0, TRAP_OOB}}; }} else {{ wt_guard_tls.base = (uintptr_t)mb; __asm__ __volatile__(\"\" ::: \"memory\"); wt_guard_tls.active = 1; __asm__ __volatile__(\"\" ::: \"memory\"); r = wt_callee(ctx, mb, arg); }}\n\
+                       wt_guard_tls.active = 0;\n\
+                       __asm__ __volatile__(\"\" ::: \"memory\");\n\
+                       wt_guard_tls = wt_prev_g;\n\
+#else\n\
+                       r = wt_callee(ctx, mb, arg);\n\
+#endif\n\
                        wt_set_fp_mode(saved_fp_mode);\n\
                        ctx->in_call = 0;\n\
                        if (WT_UNLIKELY(r.trap)) {{ if (trap_out) *trap_out = (uint8_t)r.trap; return r.trap == TRAP_HOST ? 2 : 1; }}\n\
@@ -1301,7 +1460,17 @@ static inline void wt_linear_memory_free(uint8_t *memory, size_t size) {
                ctx->in_call = 1;\n\
                wt_set_fp_mode(WT_WASM_FP_MODE);\n\
                R_i32 (*volatile wt_callee)(Ctx *, uint8_t *) = wt_thunk_finish_invocation;\n\
-               R_i32 r = wt_callee(ctx, mb);\n\
+               R_i32 r;\n\
+#ifdef WT_GUARD_ACTIVE\n\
+               WtGuardFrame wt_prev_g = wt_guard_tls;\n\
+               pthread_once(&wt_guard_once, wt_guard_install_once);\n\
+               if (WT_UNLIKELY(sigsetjmp(wt_guard_tls.env, 0) != 0)) {{ r = (R_i32){{0, TRAP_OOB}}; }} else {{ wt_guard_tls.base = (uintptr_t)mb; __asm__ __volatile__(\"\" ::: \"memory\"); wt_guard_tls.active = 1; __asm__ __volatile__(\"\" ::: \"memory\"); r = wt_callee(ctx, mb); }}\n\
+               wt_guard_tls.active = 0;\n\
+               __asm__ __volatile__(\"\" ::: \"memory\");\n\
+               wt_guard_tls = wt_prev_g;\n\
+#else\n\
+               r = wt_callee(ctx, mb);\n\
+#endif\n\
                wt_set_fp_mode(saved_fp_mode);\n\
                ctx->in_call = 0;\n\
                if (WT_UNLIKELY(r.trap)) {{ if (trap_out) *trap_out = (uint8_t)r.trap; return r.trap == TRAP_HOST ? 2 : 1; }}\n\
@@ -1368,7 +1537,25 @@ static inline void wt_linear_memory_free(uint8_t *memory, size_t size) {
     for (exp_name, ei) in &export_thunks {
         writeln!(
             s,
-            "  if ({}) {{ uint8_t wt_sp; if (WT_UNLIKELY((uintptr_t)&wt_sp <= ctx->stack_floor)) {{ if (trap_out) *trap_out = TRAP_CALL_STACK; return 1; }} wt_fp_mode saved_fp_mode = wt_get_fp_mode(); ctx->host_fp_mode = saved_fp_mode; ctx->in_call = 1; wt_set_fp_mode(WT_WASM_FP_MODE); R_u64 (*volatile wt_callee)(Ctx *, uint8_t *, uint64_t) = wt_export_thunk_{ei}; R_u64 r = wt_callee(ctx, mb, arg_bits); wt_set_fp_mode(saved_fp_mode); ctx->in_call = 0; if (r.trap) {{ if (trap_out) *trap_out = (uint8_t)r.trap; return r.trap == TRAP_HOST ? 2 : 1; }} if (res_out) *res_out = r.v; return 0; }}",
+            "  if ({}) {{\n\
+             \x20   uint8_t wt_sp; if (WT_UNLIKELY((uintptr_t)&wt_sp <= ctx->stack_floor)) {{ if (trap_out) *trap_out = TRAP_CALL_STACK; return 1; }}\n\
+             \x20   wt_fp_mode saved_fp_mode = wt_get_fp_mode(); ctx->host_fp_mode = saved_fp_mode; ctx->in_call = 1; wt_set_fp_mode(WT_WASM_FP_MODE);\n\
+             \x20   R_u64 (*volatile wt_callee)(Ctx *, uint8_t *, uint64_t) = wt_export_thunk_{ei};\n\
+             \x20   R_u64 r;\n\
+             #ifdef WT_GUARD_ACTIVE\n\
+             \x20   WtGuardFrame wt_prev_g = wt_guard_tls;\n\
+             \x20   pthread_once(&wt_guard_once, wt_guard_install_once);\n\
+             \x20   if (WT_UNLIKELY(sigsetjmp(wt_guard_tls.env, 0) != 0)) {{ r = (R_u64){{0, TRAP_OOB}}; }} else {{ wt_guard_tls.base = (uintptr_t)mb; __asm__ __volatile__(\"\" ::: \"memory\"); wt_guard_tls.active = 1; __asm__ __volatile__(\"\" ::: \"memory\"); r = wt_callee(ctx, mb, arg_bits); }}\n\
+             \x20   wt_guard_tls.active = 0;\n\
+             \x20   __asm__ __volatile__(\"\" ::: \"memory\");\n\
+             \x20   wt_guard_tls = wt_prev_g;\n\
+             #else\n\
+             \x20   r = wt_callee(ctx, mb, arg_bits);\n\
+             #endif\n\
+             \x20   wt_set_fp_mode(saved_fp_mode); ctx->in_call = 0;\n\
+             \x20   if (r.trap) {{ if (trap_out) *trap_out = (uint8_t)r.trap; return r.trap == TRAP_HOST ? 2 : 1; }}\n\
+             \x20   if (res_out) *res_out = r.v; return 0;\n\
+             \x20 }}",
             c_name_match_cond(exp_name)
         )
         .unwrap();
@@ -1388,7 +1575,7 @@ static inline void wt_linear_memory_free(uint8_t *memory, size_t size) {
          }\n\
          WT_EXPORT int64_t wtime_aot_mem_grow(WtimeHandle *h, uint64_t delta) {\n\
          \x20 if (!h || h->ctx.in_call) return -1;\n\
-         \x20 return wt_mem_grow(&h->ctx.mem, delta);\n\
+         \x20 return wt_mem_grow(h->mem, &h->ctx.mem, delta);\n\
          }\n\n",
     );
     emit_host_bindings(&mut s, module);
@@ -1453,7 +1640,17 @@ static inline void wt_linear_memory_free(uint8_t *memory, size_t size) {
             writeln!(
                 s,
                 "    case {slot}u: {{\n\
-                 \x20     {rty} r = {call};\n\
+                 \x20     {rty} r;\n\
+                 #ifdef WT_GUARD_ACTIVE\n\
+                 \x20     WtGuardFrame wt_prev_g = wt_guard_tls;\n\
+                 \x20     pthread_once(&wt_guard_once, wt_guard_install_once);\n\
+                 \x20     if (WT_UNLIKELY(sigsetjmp(wt_guard_tls.env, 0) != 0)) {{ r = ({rty}){{0, TRAP_OOB}}; }} else {{ wt_guard_tls.base = (uintptr_t)mb; __asm__ __volatile__(\"\" ::: \"memory\"); wt_guard_tls.active = 1; __asm__ __volatile__(\"\" ::: \"memory\"); r = {call}; }}\n\
+                 \x20     wt_guard_tls.active = 0;\n\
+                 \x20     __asm__ __volatile__(\"\" ::: \"memory\");\n\
+                 \x20     wt_guard_tls = wt_prev_g;\n\
+                 #else\n\
+                 \x20     r = {call};\n\
+                 #endif\n\
                  \x20     wt_set_fp_mode(saved_fp_mode);\n\
                  \x20     if (WT_UNLIKELY(r.trap)) {{ if (trap_out) *trap_out = (uint8_t)r.trap; return r.trap == TRAP_HOST ? 2 : 1; }}\n\
                  \x20     if (res_out) *res_out = {ret_conv};\n\

@@ -124,7 +124,7 @@ pub fn build_c_cdylib(
     let cc_info = detect_cc_with_deadline(target_cpu, Some(&cache), deadline)?;
     let cc_target = cc_target_fingerprint_with_deadline(&cc_info, target_cpu, deadline)?;
     build_c_cdylib_with_info(
-        wasm, &cache, target_cpu, jobs, opt, false, &cc_info, &cc_target, deadline, out_so,
+        wasm, &cache, target_cpu, jobs, opt, false, false, &cc_info, &cc_target, deadline, out_so,
     )
 }
 
@@ -135,6 +135,7 @@ pub fn build_c_cdylib_with_info(
     target_cpu: &str,
     jobs: Option<u32>,
     opt: COpt,
+    guard_pages: bool,
     spectre_mitigations: bool,
     cc_info: &CcInfo,
     cc_target: &str,
@@ -156,7 +157,14 @@ pub fn build_c_cdylib_with_info(
     let obj_cache = crate::build::ensure_private_dir(&cache.join("c-obj"))?;
     let work_root = crate::build::ensure_private_dir(&cache.join("work"))?;
     check_dl("cgen source generation")?;
-    let generated = generate_c_sources(wasm, opt, spectre_mitigations, timings, deadline)?;
+    let generated = generate_c_sources(
+        wasm,
+        opt,
+        guard_pages,
+        spectre_mitigations,
+        timings,
+        deadline,
+    )?;
     check_dl("cgen source generation")?;
 
     let work_seq = NEXT_WORK_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -173,7 +181,8 @@ pub fn build_c_cdylib_with_info(
         }
 
         let mut base_hash = Sha256::new();
-        hash_field(&mut base_hash, "wtime-aot-c-obj-v15", &[]);
+        hash_field(&mut base_hash, "wtime-aot-c-obj-v16", &[]);
+        hash_field(&mut base_hash, "guard_pages", &[guard_pages as u8]);
         hash_field(&mut base_hash, "cc_ver", cc_info.version.as_bytes());
         hash_field(&mut base_hash, "cc_sha256", cc_info.cc_sha256.as_bytes());
         hash_field(

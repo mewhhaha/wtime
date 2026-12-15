@@ -183,9 +183,10 @@ pub fn main(arguments: Vec<String>, default_rt: PathBuf) -> Result<(), BuildErro
             "--baseline requires --backend x64".into(),
         ));
     }
-    if guard_pages && !matches!(backend, Backend::X64 | Backend::Aarch64) {
+    if guard_pages && !matches!(backend, Backend::X64 | Backend::Aarch64 | Backend::C) {
         return Err(BuildError::Usage(
-            "--guard-pages is only supported with --backend x64 or --backend aarch64".into(),
+            "--guard-pages is only supported with --backend c, --backend x64 or --backend aarch64"
+                .into(),
         ));
     }
     if guard_pages && spectre_mitigations {
@@ -336,6 +337,7 @@ fn build_classified(
             module,
             cache,
             options,
+            guard_pages,
             spectre_mitigations,
             deadline,
         )?);
@@ -1419,6 +1421,7 @@ fn build_c(
     module: &Path,
     cache: &Path,
     options: &Options,
+    guard_pages: bool,
     spectre_mitigations: bool,
     deadline: std::time::Instant,
 ) -> Result<PathBuf, String> {
@@ -1436,7 +1439,8 @@ fn build_c(
     check_deadline(deadline, options.time_limit)?;
 
     let mut key = Sha256::new();
-    field(&mut key, "wtime-aot build c 9", &[]);
+    field(&mut key, "wtime-aot build c 10", &[]);
+    field(&mut key, "guard pages", &[u8::from(guard_pages)]);
     field(
         &mut key,
         "spectre mitigations",
@@ -1494,6 +1498,7 @@ fn build_c(
         options.target_cpu,
         options.jobs,
         options.c_opt,
+        guard_pages,
         spectre_mitigations,
         &cc_info,
         &cc_target,

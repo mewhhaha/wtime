@@ -1756,7 +1756,13 @@ fn cli_guard_pages_validation_and_cache_keys() {
     // 1. Invalid combinations MUST exit with code 2 (both direct & `build`):
     for extra in [
         vec!["--cdylib", "--backend", "rust", "--guard-pages"],
-        vec!["--cdylib", "--backend", "c", "--guard-pages"],
+        vec![
+            "--cdylib",
+            "--backend",
+            "c",
+            "--guard-pages",
+            "--spectre-mitigations",
+        ],
         vec![
             "--cdylib",
             "--backend",
@@ -1875,6 +1881,44 @@ fn cli_guard_pages_validation_and_cache_keys() {
             fs::read(&p_def).unwrap(),
             fs::read(&p_gp).unwrap(),
             "x64 --guard-pages artifact must differ from default"
+        );
+
+        let c_def = Command::new(bin)
+            .arg("build")
+            .arg(&wasm_path)
+            .args(["--cache"])
+            .arg(&cache)
+            .args(["--cdylib", "--backend", "c"])
+            .output()
+            .unwrap();
+        assert!(
+            c_def.status.success(),
+            "c default build failed: {}",
+            String::from_utf8_lossy(&c_def.stderr)
+        );
+        let c_gp = Command::new(bin)
+            .arg("build")
+            .arg(&wasm_path)
+            .args(["--cache"])
+            .arg(&cache)
+            .args(["--cdylib", "--backend", "c", "--guard-pages"])
+            .output()
+            .unwrap();
+        assert!(
+            c_gp.status.success(),
+            "c --guard-pages build failed: {}",
+            String::from_utf8_lossy(&c_gp.stderr)
+        );
+        let cp_def = PathBuf::from(String::from_utf8_lossy(&c_def.stdout).trim());
+        let cp_gp = PathBuf::from(String::from_utf8_lossy(&c_gp.stdout).trim());
+        assert_ne!(
+            cp_def, cp_gp,
+            "c --guard-pages must use a distinct cache key"
+        );
+        assert_ne!(
+            fs::read(&cp_def).unwrap(),
+            fs::read(&cp_gp).unwrap(),
+            "c --guard-pages artifact must differ from default"
         );
     }
 }

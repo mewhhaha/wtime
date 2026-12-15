@@ -303,6 +303,7 @@ impl CEmitter {
     pub(super) fn refresh_ml(&mut self, module: &Module) {
         if self.uses_ml && module.fixed32.is_none() {
             self.line("ml = ctx->mem.len;");
+            self.line("WT_ASSUME_MEM0_MIN(ml);");
         }
     }
 
@@ -908,7 +909,11 @@ pub(super) fn emit_c_function(
         writeln!(out, "  uint8_t sp_probe;\n  if (WT_UNLIKELY((uintptr_t)&sp_probe <= ctx->stack_floor)) return {st};").unwrap();
     }
     if uses_ml {
-        writeln!(out, "  size_t ml = ctx->mem.len;").unwrap();
+        writeln!(
+            out,
+            "  size_t ml = ctx->mem.len;\n  WT_ASSUME_MEM0_MIN(ml);"
+        )
+        .unwrap();
     }
     for &ro_m in module.host_ro_mems.keys() {
         writeln!(

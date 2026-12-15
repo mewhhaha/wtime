@@ -160,9 +160,14 @@ pub fn main() {
         eprintln!("wtime-aot: {}", build::SPECTRE_RUST_ERROR);
         exit(2);
     }
-    if guard_pages && !matches!(backend, build::Backend::X64 | build::Backend::Aarch64) {
+    if guard_pages
+        && !matches!(
+            backend,
+            build::Backend::X64 | build::Backend::Aarch64 | build::Backend::C
+        )
+    {
         eprintln!(
-            "wtime-aot: --guard-pages is only supported with --backend x64 or --backend aarch64"
+            "wtime-aot: --guard-pages is only supported with --backend c, --backend x64 or --backend aarch64"
         );
         exit(2);
     }
@@ -370,9 +375,14 @@ pub fn main() {
             eprintln!("wtime-aot: --backend c currently requires --cdylib");
             exit(2);
         }
-        if let Err(error) =
-            cgen::generate_c_with_deadline(&bytes, &out, c_opt, spectre_mitigations, Some(deadline))
-        {
+        if let Err(error) = cgen::generate_c_with_deadline(
+            &bytes,
+            &out,
+            c_opt,
+            guard_pages,
+            spectre_mitigations,
+            Some(deadline),
+        ) {
             eprintln!("wtime-aot: {error}");
             exit(1);
         }
