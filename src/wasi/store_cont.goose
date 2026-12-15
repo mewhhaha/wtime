@@ -96,20 +96,25 @@ fn fiber_matches(m: const wdec::Module&, at: i64, n: i64, codes: wtype::Span) ->
     return true;
 }
 
-fn fiber_link(fs: FiberStore&, m: const wdec::Module&, meta: const waot::StoreMeta&, code: const waot::StoreCode&, ctx: u64) -> bool {
-    for tag in m.tags {
-        let ty = m.subtypes[tag.function];
-        let first = fs.offsets.len;
-        var offsets: i32[>..] = [];
-        let size = waot::store_payload(m,ty,offsets);
-        // Expand each vector to two slots after computing ABI alignment.
-        for i in ty.len1 {
-            let at = offsets[i];
-            fs.offsets.push(at);
-            if m.val_types[ty.start1+i].kind == wtype::ValKind.V128 { fs.offsets.push(at+8); }
-        }
-        fs.tags.push(FiberTag { fs.offsets.len-first,first,size });
+fn fiber_tag(fs: FiberStore&, m: const wdec::Module&, ty: wtype::SubTypeRec) {
+    let first = fs.offsets.len;
+    var offsets: i32[>..] = [];
+    let size = waot::store_payload(m,ty,offsets);
+    // Expand each vector to two slots after computing ABI alignment.
+    for i in ty.len1 {
+        let at = offsets[i];
+        fs.offsets.push(at);
+        if m.val_types[ty.start1+i].kind == wtype::ValKind.V128 { fs.offsets.push(at+8); }
     }
+    fs.tags.push(FiberTag { fs.offsets.len-first,first,size });
+}
+
+fn fiber_link(fs: FiberStore&, m: const wdec::Module&, meta: const waot::StoreMeta&, code: const waot::StoreCode&, ctx: u64) -> bool {
+    for tag in m.tags { fiber_tag(fs,m,m.subtypes[tag.function]); }
+    return fiber_link_types(fs,m,meta,code,ctx);
+}
+
+fn fiber_link_types(fs: FiberStore&, m: const wdec::Module&, meta: const waot::StoreMeta&, code: const waot::StoreCode&, ctx: u64) -> bool {
     for ty,i in m.subtypes {
         if ty.comp_kind != wtype::CompositeKind.Cont { continue; }
         if ty.cont_func >= m.subtypes.len { return false; }

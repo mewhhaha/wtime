@@ -255,6 +255,20 @@ def check_payloads(client, directory, cases, payloads):
            ("invoke\tcatch\t1", ("host throw", "ok i32:14")), ("take", "none"),
            ("invoke\tescape\t0", ("host throw", "exception")), ("take", "tag 0"),
            ("field\t2", "i32:77"))
+    # As in store_suite.rs, construct the tag from the import type before
+    # binding the original guest, with no tag provider or helper exports.
+    verify(("new-tag\thost\terr_tag", "new tag 0"), ("boxed-import", None),
+           (load(payloads["consumer"]), "ok"),
+           ("invoke\tcatch_host_throw\t1\ti32:7", ("host boxed throw", "ok i32:707")),
+           ("invoke\tcatch_guest_throw\t1\ti32:8", "ok i32:88"), ("take", "none"),
+           ("invoke\tthrow_to_host\t0\ti32:9", "exception"), ("take", "tag 0"),
+           ("field\t0", "i32:9"), ("collect", None), ("inspect-field\t1\t", "box 90"))
+    # Rebinding the same signature doesn't retarget the callback's tag.
+    verify(("new-tag\tpeer\tvalue", "new tag 0"), ("vector-import", None),
+           ("new-tag\tpeer\tvalue", "new tag 1"), (load(payloads["catcher"]), "ok"),
+           ("invoke\tcatch\t1", ("host throw", "exception")), ("take", "tag 0"),
+           ("field\t1", "v128:8589934593:17179869187"), ("field\t2", "i32:5"))
+    print("Goose Store: host-created tags passed with boxed values and distinct vector identities")
     print("Goose Store: pending tag, scalar, vector and managed fields across GC, host throw and rethrow passed")
 
 

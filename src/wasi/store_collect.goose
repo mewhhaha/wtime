@@ -48,7 +48,24 @@ struct NativeTrace {
 // field carries an uncompressed handle rather than a compressed pointer.
 let CONT_FIELD: u32 = 0x80000000;
 
+fn trace_tag(t: NativeTrace&, m: const wdec::Module&, ty: wtype::SubTypeRec) {
+    var offsets: i32[>..] = [];
+    let size = waot::store_payload(m,ty,offsets);
+    let first = t.fields.len;
+    for i in ty.len1 {
+        if m.val_types[ty.start1+i].kind == wtype::ValKind.Ref { t.fields.push(offsets[i] as u32); }
+    }
+    t.tags.push(HeapLayout { size,false,first,t.fields.len-first });
+}
+
 fn trace_register(t: NativeTrace&, m: const wdec::Module&, meta: const waot::StoreMeta&,
+    code: const waot::StoreCode&, ids: const u32[:], begin: i64, tables: i64, elements: i64) {
+    // Only definitions consume tag IDs. Imports alias the original tag.
+    for tag in m.tags { trace_tag(t,m,m.subtypes[tag.function]); }
+    trace_register_frame(t,m,meta,code,ids,begin,tables,elements);
+}
+
+fn trace_register_frame(t: NativeTrace&, m: const wdec::Module&, meta: const waot::StoreMeta&,
     code: const waot::StoreCode&, ids: const u32[:], begin: i64, tables: i64, elements: i64) {
     let start = t.maps.len;
     t.maps.append(code.maps);
@@ -73,17 +90,6 @@ fn trace_register(t: NativeTrace&, m: const wdec::Module&, meta: const waot::Sto
         }
         let size = if array { pos-8 } else { (pos+7)&0xfffffff8 };
         t.layouts[id] = HeapLayout { size as i64,array,first,t.fields.len-first };
-    }
-    // Only definitions consume tag IDs. Imports alias the original tag.
-    for tag in m.tags {
-        let ty = m.subtypes[tag.function];
-        var offsets: i32[>..] = [];
-        let size = waot::store_payload(m,ty,offsets);
-        let first = t.fields.len;
-        for i in ty.len1 {
-            if m.val_types[ty.start1+i].kind == wtype::ValKind.Ref { t.fields.push(offsets[i] as u32); }
-        }
-        t.tags.push(HeapLayout { size,false,first,t.fields.len-first });
     }
     for g,i in m.globals {
         if g.ty.value.kind == wtype::ValKind.Ref {

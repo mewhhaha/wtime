@@ -265,6 +265,15 @@ fn main() {
             let types: wtype::ValType[9] = [wtype::vt_v128();9];
             let err = wrt::store_add_host_func(eng,s,"host","wide",wrt::HOST_COMPONENT,5,types,types[..5]);
             assert(wtype::err_is_ok(err));
+        } else if op == "new-tag" {
+            let item = word(line,at);
+            let name = word(line,at);
+            let _,wrong = wcomp::new_native_tag(inst,groups.len,1);
+            assert(wrong.kind != wcomp::ComponentErrorKind.None);
+            let tag,err = wcomp::new_native_tag(inst,groups.len,0);
+            assert(err.kind == wcomp::ComponentErrorKind.None);
+            wrt::store_define_link(s,item,name,wrt::ExternVal { wtype::ExternalKind.Tag,tag });
+            print("new tag ",tag);
         } else if op == "vector-import" {
             let item,ok = wrt::store_lookup_link(s,"peer","value");
             assert(ok && item.kind == wtype::ExternalKind.Tag);
@@ -356,16 +365,19 @@ fn main() {
         } else if op == "inspect-field" {
             let index = number(word(line,at)) as i64;
             let name = word(line,at);
-            let pos = wcomp::binding_index(inst.bindings,group,name,wcomp::CORE_FUNC,false);
-            if pos < 0 { exit(26); }
-            let func = s.funcs[inst.bindings.members[pos].index];
             let ok = wcomp::with_exception_reference(inst,held,index) { slot =>
                 assert(slot == 0);
                 let collected = wcomp::collect_native_store(inst);
                 assert(wtype::err_is_ok(collected));
                 let value,valid = wcomp::native_struct_field(inst,slot,0);
                 assert(valid && value.kind == wtype::ValKind.I32 && value.lo == 90);
-                invoke_reference(s,inst,func.host_id,"pinned");
+                if name.len == 0 { print("box ",value.lo); }
+                else {
+                    let pos = wcomp::binding_index(inst.bindings,group,name,wcomp::CORE_FUNC,false);
+                    if pos < 0 { exit(26); }
+                    let func = s.funcs[inst.bindings.members[pos].index];
+                    invoke_reference(s,inst,func.host_id,"pinned");
+                }
             };
             assert(ok && inst.native_pins.len == 0);
         } else if op == "get" {

@@ -344,6 +344,54 @@ fn requires_native_peer(m: const wdec::Module&, ty: wtype::SubTypeRec) -> bool {
     return false;
 }
 
+// Keep the host field indices, machine offsets and tracing maps in the
+// same Store-wide order for host-created and guest-defined tags.
+fn register_native_tag(inst: ComponentInstance&, entry: NativeModule, m: const wdec::Module&, function: u32) -> u32 {
+    let tag = inst.native_tags.len as u32;
+    inst.native_tags.push(inst.native_ids[entry.types+function]);
+    // fiber_tag records the ABI offset of each machine
+    // word. Keep the mapping from typed fields to those words.
+    let signature = m.subtypes[function];
+    var word: i64 = 0;
+    for i in signature.len1 {
+        let v = m.val_types[signature.start1+i];
+        let managed = waot::gc_compressed(m,wtype::StorageType { val_type: v, .. });
+        let canonical: i64 = if managed && waot::store_indexed(v.ref_type.heap.kind) {
+            inst.native_ids[entry.types+v.ref_type.heap.idx] as i64
+        } else { -1 };
+        inst.native_tag_fields.push(NativeExceptionField { v.kind,word,managed,canonical });
+        word += if v.kind == wtype::ValKind.V128 { 2 } else { 1 };
+    }
+    inst.native_tag_ends.push(inst.native_tag_fields.len);
+    var fibers = native_fibers(inst);
+    wwasi::fiber_tag(fibers,m,signature);
+    var trace = native_trace(inst);
+    wwasi::trace_tag(trace,m,signature);
+    return tag;
+}
+
+// Allocate from a mapped module's import type before instantiating it.
+// Use the original declaration index, including non-tag imports, since
+// names need not be unique. Publishing the new identity is a separate step.
+fn new_native_tag(inst: ComponentInstance&, id: i64, position: i64) -> u32, ComponentError {
+    if id < 0 || id >= inst.native_modules.len { return 0,link_error("unknown native module"); }
+    let entry = inst.native_modules[id];
+    let desc = inst.native_data[entry.start..entry.start+96];
+    let raw = inst.native_data[entry.start+96..entry.start+96+entry.length];
+    var m = wdec::Module {};
+    var meta = waot::StoreMeta {};
+    var code = waot::StoreCode {};
+    if !waot::store_descriptor(raw,entry.elf,entry.base as u64,desc,m,meta,code) {
+        return 0,link_error("invalid native Store descriptor");
+    }
+    if position < 0 || position >= m.imports.len || m.imports[position].kind != wdec::ImportKindTag.Tag {
+        return 0,link_error("expected a native tag import");
+    }
+    let function = m.imports[position].tag_type.function;
+    let tag = register_native_tag(inst,entry,m,function);
+    return tag,ComponentError {};
+}
+
 fn bind_native<H>(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentInstance&, id: i64, group: i64) -> ComponentError {
     fn prepare(raw: const u8[:], m: wdec::Module&, meta: const waot::StoreMeta&) -> ComponentError {
         return ComponentError {};
@@ -366,7 +414,7 @@ fn bind_native<H>(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentInstance&, i
         fn get_fibers() -> wwasi::FiberStore { return native_fibers(inst); }
         var trace = native_trace(inst);
         if inst.native_heap != 0 || inst.native_continuations {
-            wwasi::trace_register(trace,m,meta,code,inst.native_ids[inst.native_modules[id].types..inst.native_modules[id].types+m.subtypes.len],pos,bounds.tables,bounds.elements);
+            wwasi::trace_register_frame(trace,m,meta,code,inst.native_ids[inst.native_modules[id].types..inst.native_modules[id].types+m.subtypes.len],pos,bounds.tables,bounds.elements);
         }
         inst.native_depth += 1;
         let result = wwasi::native_call(inst.native_frames,pos,pos+bounds.size,s,inst.native_memories,code.init,0,wrt::HOST_COMPONENT,trace,get_fibers,H);
@@ -444,26 +492,11 @@ fn bind_native_with<Prepare,Initialize>(eng: wrt::Engine&, s: wrt::Store&, inst:
     // Separate declarations with identical signatures have distinct
     // identities. Imported aliases retain the original Store tag ID.
     for t in m.tags {
-        tags.push(inst.native_tags.len as u32);
-        inst.native_tags.push(inst.native_ids[entry.types+t.function]);
-        // fiber_link already records the ABI offset of each machine
-        // word. Keep the mapping from typed fields to those words.
-        let signature = m.subtypes[t.function];
-        var word: i64 = 0;
-        for i in signature.len1 {
-            let v = m.val_types[signature.start1+i];
-            let managed = waot::gc_compressed(m,wtype::StorageType { val_type: v, .. });
-            let canonical: i64 = if managed && waot::store_indexed(v.ref_type.heap.kind) {
-                inst.native_ids[entry.types+v.ref_type.heap.idx] as i64
-            } else { -1 };
-            inst.native_tag_fields.push(NativeExceptionField { v.kind,word,managed,canonical });
-            word += if v.kind == wtype::ValKind.V128 { 2 } else { 1 };
-        }
-        inst.native_tag_ends.push(inst.native_tag_fields.len);
+        tags.push(register_native_tag(inst,entry,m,t.function));
     }
     for tag,i in tags { wwasi::put32(f,bounds.tags+4*i,tag); }
     var fibers = native_fibers(inst);
-    if !wwasi::fiber_link(fibers,m,meta,code,binary::u64le(f,304)) { return link_error("invalid continuation signature"); }
+    if !wwasi::fiber_link_types(fibers,m,meta,code,binary::u64le(f,304)) { return link_error("invalid continuation signature"); }
     let linked = native_types(inst,id,m,meta,pos,bounds);
     if linked.kind != ComponentErrorKind.None { return linked; }
     if s.budget.interrupt_word != 0 { wwasi::put64(f,wwasi::CTX+216,s.budget.interrupt_word); }
