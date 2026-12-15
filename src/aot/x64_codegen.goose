@@ -2003,6 +2003,7 @@ fn compile_x64_with_linker<Bind>(m: const wdec::Module&, cdylib: bool, guards: b
     var imp_f_idx: i64 = 0;
     var sparse_host = false;
     var direct_cli = false;
+    var store_host = false;
     for imp, i in m.imports {
         if imp.kind == wdec::ImportKindTag.Func || imp.kind == wdec::ImportKindTag.ExactFunc {
             if library {
@@ -2018,6 +2019,7 @@ fn compile_x64_with_linker<Bind>(m: const wdec::Module&, cdylib: bool, guards: b
                 let name = wdec::mod_slice(m, imp.name_span);
                 if name == "wt_store_enter" || name == "wt_cli_input" { sparse_host = true; }
                 if name == "wt_cli_input" { direct_cli = true; }
+                if name == "wt_store_enter" { store_host = true; }
             }
             var stub_lbl = Bind(a,m,imp,trap_lbl,library_init,func_lbls);
             if stub_lbl < 0 {
@@ -2250,7 +2252,9 @@ fn compile_x64_with_linker<Bind>(m: const wdec::Module&, cdylib: bool, guards: b
     x64_mov_rr(a, true, R15, RSP);       // ctx at R15
     x64_mov_rr(a, true, R14, RSP);
     x64_add_ri(a, true, R14, 1024);      // globals at R14
-    if direct_cli { host_cli_options(a); } else { host_options(a); }
+    // The Store runner also imports the CLI reader, but its launcher passes
+    // explicit host grants. Only the standalone CLI takes bare guest args.
+    if direct_cli && !store_host { host_cli_options(a); } else { host_options(a); }
     let command = if thread >= 0 { x64_view_worker(a,m,thread,worker,context_bytes as i32) } else { -1 };
     let te = x64_init_tables(a, m, traps.table_bounds);
     if !wtype::err_is_ok(te) { return te; }

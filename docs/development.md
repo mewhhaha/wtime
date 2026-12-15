@@ -1684,6 +1684,8 @@ At Rust revision `2fe6f48`, the reference passes 9/9. Goose passes 7/9, includin
 
 [The argument comparison](../scripts/check_run_args.py) extracts 36 literal negative cases from the original argument parser tests. Run `python3 -B scripts/check_run_args.py "$RUST"` to compare exit codes, stdout and diagnostics. All 36 match up to the usage appendix. With `--strict-usage`, 0/36 match the full output. The Goose help describes its own command set. Well-formed TLS options currently produce an unavailable-feature error. Linux x64 supports the [native Store cache](#native-store-cache-on-linux-x64). The original bad TLS test checks that the command fails before printing a serving banner. It does not demonstrate TLS support.
 
+The same comparison runs 42 additional input cases on Linux. Before sharing the CLI reader, 31 of the first 36 differed, including missing files, non-directory parents, symlink loops, long names and invalid composition inputs. The six other cases check regular files, symlinks, pipes, parent components and empty input. All 42 match status and both output streams. The private x64 runner takes explicit filesystem grants from the launcher. Only the standalone CLI takes bare guest arguments.
+
 ### WASI threads in core commands
 
 For raw core Wasm, `wtime-run` detects `wasi.thread-spawn` and checks the signature of `wasi_thread_start`. Use `--max-threads N` to change the default limit of 64 live children. Spawns beyond the limit return -1. Imported shared memories and file descriptors are shared across the group. Each child has its own instance, globals, arguments and fuel allowance. A normal return joins outstanding children. An exit or trap ends the group.

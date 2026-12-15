@@ -1,9 +1,10 @@
-"""Compare rejected CLI inputs from the Rust wtime-run parser tests."""
+"""Compare rejected CLI options and input handling with the Rust wtime-run."""
 import argparse
 import json
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
 
 
@@ -21,8 +22,8 @@ def check(args, tmp):
     rust = host / "target/debug/wtime-run"
     runner = args.runner.resolve()
 
-    def run(tool, *argv):
-        p = subprocess.run([tool, *argv], cwd=tmp, capture_output=True, timeout=15)
+    def run(tool, *argv, data=None):
+        p = subprocess.run([tool, *argv], cwd=tmp, input=data, capture_output=True, timeout=15)
         return p.returncode, p.stdout, p.stderr
 
     help_text = {}
@@ -43,6 +44,33 @@ def check(args, tmp):
         complete += actual == expected
     print(f"Matched status, stdout and diagnostic on {len(inputs)} rejected command lines. "
           f"{complete}/{len(inputs)} including the usage text.")
+    if sys.platform == "linux":
+        (tmp / "invalid").write_bytes(b"bad")
+        (tmp / "component").write_bytes(b"\x00asm\x0d\0\x01\0")
+        (tmp / "loop").symlink_to("loop")
+        compared = 0
+        for path in ("missing", "invalid/child", ".", "loop", "x" * 257, "invalid"):
+            for argv in ([path], ["serve", path], ["compile", path, "-o", "dst"],
+                         ["compose", path, "-o", "dst"], ["--plug", path, "component"],
+                         ["compose", "--plug", path, "component", "-o", "dst"]):
+                expected = run(rust, *argv)
+                assert expected[0] == 1 and not (tmp / "dst").exists(), (argv, expected)
+                actual = run(runner, *argv)
+                assert actual == expected and not (tmp / "dst").exists(), (argv, actual, expected)
+                compared += 1
+        # A minimal command with an empty _start. Both descriptor paths
+        # must work on a pipe whose fstat size is zero.
+        command = bytes.fromhex("0061736d01000000 010401600000"
+                                " 03020100 070a01065f73746172740000 0a040102000b")
+        (tmp / "ok").write_bytes(command)
+        (tmp / "alias").symlink_to("ok")
+        for path in ("ok", "alias", "/dev/stdin", "/proc/self/fd/0", "missing/../ok", "/dev/null"):
+            expected = run(rust, path, data=command)
+            actual = run(runner, path, data=command)
+            assert actual == expected, (path, actual, expected)
+            assert expected[0] == int(path in ("missing/../ok", "/dev/null")), (path, expected)
+            compared += 1
+        print(f"Matched {compared} Linux command, component and plug input cases.")
     if args.strict_usage and complete != len(inputs):
         raise SystemExit(1)
 

@@ -16,6 +16,8 @@ import runtime.store;
 import runtime.budget;
 import runtime.backtrace;
 import runtime.exec;
+import wasi.cli_io;
+import wasi.cli_error;
 import wasi.preview1;
 import wasi.threads;
 import wasi.store_host;
@@ -34,6 +36,16 @@ import component.instance;
 import component.linker;
 import wasi.store_component;
 import component.compose;
+
+// The command input can be a component or a bundle of multiple modules.
+// Apply individual module limits later, when the format is known.
+fn read_command_input(path: const u8[:], data: u8[>..]&, msg: u8[>..]&, plug: bool = false) -> bool {
+    let n = wwasi::cli_input(path, 0x7ffffffffffffffe, data);
+    if n >= 0 { return true; }
+    format(msg, "failed to read ", if plug { "--plug " } else { "" }, "\x60", path, "\x60: ");
+    wwasi::cli_os_error(msg, n);
+    return false;
+}
 
 fn main() {
     let argv = args();
@@ -265,7 +277,11 @@ fn run_command(argv: u8[:][:]) {
     }
     if cert || ca { write_stderr("wtime-run: TLS is unavailable in this build\n"); exit(1); }
     var raw: u8[>..] = [];
-    if !read_file(argv[path], raw) { write_stderr("wtime-run: failed to read file\n"); exit(1); }
+    var input_error: u8[>..] = [];
+    if !read_command_input(argv[path], raw, input_error) {
+        write_stderr("wtime-run: "); write_stderr(input_error); write_stderr("\n");
+        exit(1);
+    }
     var kind = waot::detect_precompiled_kind(raw);
     if kind != waot::PrecompiledKind.None {
         if plugs.len > 0 {
@@ -650,11 +666,11 @@ fn compile_command(argv: u8[:][:]) {
     let path = argv[input];
     let dest = argv[output][skip..];
     var raw: u8[>..] = [];
-    if !read_file(path,raw) {
-        format(msg,"failed to read \x60",path,"\x60");
-    } else {
+    if read_command_input(path, raw, msg) {
         let kind = waot::detect_precompiled_kind(raw);
-        if kind != waot::PrecompiledKind.None {
+        if compose && !wcomp::is_component_binary(raw) {
+            format(msg, "\x60", path, "\x60 is not a WebAssembly Component Model binary");
+        } else if kind != waot::PrecompiledKind.None {
             format(msg,"\x60",path,"\x60 is already a precompiled ",
                 if kind == waot::PrecompiledKind.CoreModule { "Core WebAssembly module" } else { "WebAssembly Component" },
                 " artifact; \x60wtime-run compile\x60 expects a Core WebAssembly module or Component Model binary");
@@ -716,7 +732,7 @@ fn compose_input(argv: u8[:][:], path: const u8[:], plugs: const Plug[:], raw: u
         let file = spec[p.path..];
         let name = if p.offset == p.path { "" } else { spec[p.offset..p.path-1] };
         data.clear();
-        if !read_file(file,data) { format(msg,"failed to read --plug \x60",file,"\x60"); return false; }
+        if !read_command_input(file, data, msg, true) { return false; }
         if !wcomp::is_component_binary(data) {
             format(msg,"--plug \x60",file,"\x60 is not a WebAssembly Component Model binary");
             return false;
