@@ -25,7 +25,8 @@ Everything in `wtime` lives under `src/` in pure Goose with flat arenas (`root s
 | **`wtime-goose`** | `src/wtime_goose.goose` | Goose-to-Wasm module host (`goose.*`, `env.gs_os_*`, WASI subset, `--timing-json`) |
 | **`wtime-conformance`** | `src/wtime_conformance.goose` | S-expression parser, WAT->Wasm binary encoder (`encode`), and `.wast` spec runner (`run`) with `spectest` host |
 | **`wtime-probe`** | `src/wtime_probe.goose` | Development tool for [isolated validation and execution comparisons](docs/development.md#probe-and-feature-profiles) |
-| **`wtime-run`** | `src/wtime_run.goose` | Component Model binary decoder/validator (`0x0d`), WIT parser, Canonical ABI helpers, and runner |
+| **`wtime-run`** | `src/wtime_run.goose` | Execute core and component commands, serve HTTP, compile and compose |
+| **`wtime-component`** | `src/wtime_component.goose` | Check and inspect WIT, core modules and Component Model binaries |
 | **`wtime-bindgen`** | `src/wtime_bindgen.goose` | [WIT bindings](docs/development.md#binding-generator) for scalar Rust host functions and Goose interface declarations |
 | **`wtime-c-api`** | `src/wtime_c_api.goose` + `include/wtime.h` | Exported C99 embedding ABI compiled to `libwtime_c_api.so` |
 
@@ -33,7 +34,7 @@ Everything in `wtime` lives under `src/` in pure Goose with flat arenas (`root s
 
 ## Building with `goosew` and the previous `wtime-aot`
 
-The build script bootstraps all ten entrypoints in two stages.
+The build script bootstraps all eleven entrypoints in two stages.
 
 1. **`goosew`** compiles each `src/wtime_*.goose` entrypoint to direct WebAssembly (`--target wasm-direct --wasm-memory64 --wasm-max-pages 262144 -O2`). The probe uses 3,072 pages to fit the test harness’s address space limit. The direct x64 `wtime-run.elf` bootstrap uses `-O1` to fit the previous compiler’s signature limit. The Linux x64 launcher uses the second-stage host built at `-O2` by default.
 2. **Previous `wtime-aot`** compiles each `.wasm` module to a statically linked native Linux ELF64 executable at `build/<name>.elf`.
@@ -74,6 +75,10 @@ The Store automatically selects register bytecode for eligible loops and direct 
 build/wtime-cli check examples/memory64-table64.wasm
 build/wtime-cli exports examples/memory64-table64.wasm
 build/wtime-cli run examples/memory64-table64.wasm memory_roundtrip
+
+# Inspect WIT and validate a component
+build/wtime-component inspect tests/fixtures/wit/calc.wit
+build/wtime-component check tests/fixtures/precompiled/p2.wasm
 
 # Run .wast conformance scripts or encode .wat to .wasm
 build/wtime-conformance run tests/fixtures/conformance/scalar.wast tests/fixtures/conformance/core_suite.wast

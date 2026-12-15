@@ -1,6 +1,7 @@
 """Compare CLI options and file handling with the default Rust wtime-run."""
 import argparse
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -31,6 +32,27 @@ def check(args, tmp):
         code, stdout, stderr = run(tool, "--help")
         assert code == 0 and stdout and not stderr, (tool, code, stderr)
         help_text[tool] = stdout
+
+    def option_help(text):
+        sections = []
+        for line in text.splitlines():
+            if line.startswith(b"  -") and sections:
+                sections[-1][1].append(re.split(rb"  +", line.strip(), maxsplit=1)[0])
+            elif b"Options" in line and line.endswith(b":"):
+                sections.append((line, []))
+        assert len(sections) == 4 and sum(len(options) for _, options in sections) == 40
+        return sections
+
+    assert help_text[runner].split(b"\n\n")[0] == help_text[rust].split(b"\n\n")[0]
+    assert option_help(help_text[runner]) == option_help(help_text[rust])
+    for cmd in ([], ["serve"], ["compile"], ["compose"]):
+        for flag in ("--help", "-h"):
+            for tool in (rust, runner):
+                assert run(tool, *cmd, flag) == (0, help_text[tool], b""), (tool, cmd, flag)
+        for flag in ("--version", "-V"):
+            assert run(runner, *cmd, flag) == run(rust, *cmd, flag) == (0, b"wtime-run 0.15.0\n", b"")
+    print("Matched four command forms, 40 option signatures and version output")
+
     inputs = rejected(host / "src/main.rs")
     complete = 0
     for argv in inputs:
@@ -39,7 +61,7 @@ def check(args, tmp):
         assert expected[:2] == actual[:2] == (2, b""), (argv, expected[:2], actual[:2])
         for tool, result in [(runner, actual), (rust, expected)]:
             first, split, usage = result[2].partition(b"\n\n")
-            assert split and first and usage in (help_text[tool], help_text[tool] + b"\n"), (tool, argv, result[2])
+            assert split and first and usage == help_text[tool] + b"\n", (tool, argv, result[2])
         assert actual[2].partition(b"\n\n")[0] == expected[2].partition(b"\n\n")[0], (argv, actual[2], expected[2])
         complete += actual == expected
     print(f"Matched status, stdout and diagnostic on {len(inputs)} rejected command lines. "
@@ -71,12 +93,91 @@ def check(args, tmp):
             assert expected[0] == int(path in ("missing/../ok", "/dev/null")), (path, expected)
             compared += 1
         print(f"Matched {compared} Linux command, component and plug input cases.")
+        check_unix_args(tmp, rust, runner, run)
         check_output(tmp, rust, runner)
         check_certificates(tmp, rust, runner, run)
         check_options(tmp, rust, runner, run)
         check_scoped(tmp, runner, run)
     if args.strict_usage and complete != len(inputs):
         raise SystemExit(1)
+
+
+def check_unix_args(tmp, rust, runner, run):
+    # Exercise parses_non_utf8_unix_paths_without_panicking through a real
+    # guest. args_sizes_get tells fd_write how many bytes args_get wrote.
+    wat = tmp / "argv.wat"
+    wat.write_text("""(module
+      (import "wasi_snapshot_preview1" "args_sizes_get" (func $sizes (param i32 i32) (result i32)))
+      (import "wasi_snapshot_preview1" "args_get" (func $args (param i32 i32) (result i32)))
+      (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
+      (memory (export "memory") 1)
+      (func (export "_start")
+        (if (call $sizes (i32.const 12) (i32.const 4)) (then unreachable))
+        (if (call $args (i32.const 16) (i32.const 256)) (then unreachable))
+        (i32.store (i32.const 0) (i32.const 256))
+        (if (call $write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)) (then unreachable))))""")
+    module = b"mod_\xff_test.wasm"
+    subprocess.run([runner.with_name("wtime-conformance"), "encode", wat, "-o", "argv.wasm"],
+                   check=True, cwd=tmp)
+    (tmp / "argv.wasm").rename(tmp / os.fsdecode(module))
+    (tmp / "rw_\udcfe").mkdir()
+    (tmp / "ro_\udcfd").mkdir()
+    (tmp / "bad_\udce2\udc80").write_bytes(b"bad")
+    (tmp / "\udcff=plug").write_bytes(b"bad")
+    cases = [
+        ["--dir", b"rw_\xfe::/work", b"--ro-dir=ro_\xfd::/data", module, "--", "ok-arg"],
+        ["--dir", b"rw_\xfe", module], ["--env", b"K=\xff", module],
+        ["--fuel", b"10\xff", module], [module, b"bad_arg_\xff"],
+        ["serve", "component", b"extra\xff"], ["serve", "--tls-ca-cert", b"ca\xff", "missing"],
+        ["compile", "ok", "-o", b"missing\xff/out"], ["compose", "component", "-o", b"missing\xff/out"],
+        ["--plug", b"\xff=plug", "component"], ["--plug", b"name=missing\xff", "component"],
+    ]
+    for cmd in ([], ["serve"], ["compile"], ["compose"]):
+        tail = ["-o", "unused"] if cmd in (["compile"], ["compose"]) else []
+        cases.extend([*cmd, name, *tail] for name in (b"missing\xff", b"bad_\xe2\x80", b"--bad\xe2\x80"))
+        cases.extend([*cmd, "--plug", spec, "component", *tail]
+                     for spec in (b"\xff=missing", b"\xff=", b"=\xff", b"-\xff"))
+    for cmd, flags in (([], ["--fuel", "--epoch-ms", "--max-threads"]),
+                       (["serve"], ["--fuel", "--epoch-ms", "--workers", "--pooling-max-instances",
+                                    "--shutdown-timeout-ms"])):
+        for flag in flags:
+            cases.extend([[*cmd, flag, b"1\xff"], [*cmd, flag.encode() + b"=\xff"], [*cmd, flag, b"-\xff"]])
+    cases.extend([["compile", b"--epoch-ms=\xff"], ["compile", b"--fuel=\xff"]])
+
+    def invoke(tool, argv):
+        status, stdout, stderr = run(tool, *argv)
+        if status == 2:
+            stderr = stderr.partition(b"\n\n")[0]
+        return status, stdout, stderr
+
+    for index, argv in enumerate(cases):
+        expected = invoke(rust, argv)
+        if index == 0:
+            assert expected == (0, b"mod_\xef\xbf\xbd_test.wasm\0ok-arg\0", b""), expected
+        else:
+            assert expected[0] in (1, 2) and not expected[1], (argv, expected)
+        actual = invoke(runner, argv)
+        assert actual == expected, (argv, actual, expected)
+    print(f"Matched {len(cases)} Unix path and argument cases including guest argv, excluding usage text")
+
+    # Only serve, compile and compose are reserved first arguments. Flags
+    # after a filename must arrive in guest memory without being re-parsed.
+    dispatch = 0
+    for name in ("run", "check", "inspect"):
+        for present in (False, True):
+            if present:
+                (tmp / name).hardlink_to(tmp / os.fsdecode(module))
+            for tail in ([], ["--version"], ["missing"], ["--", "--", "--help"]):
+                expected = run(rust, name, *tail)
+                if present:
+                    args = tail[1:] if tail[:1] == ["--"] else tail
+                    assert expected == (0, "\0".join([name, *args, ""]).encode(), b""), expected
+                else:
+                    assert expected[0] == 1 and b"failed to read" in expected[2], expected
+                actual = run(runner, name, *tail)
+                assert actual == expected, (name, tail, actual, expected)
+                dispatch += 1
+    print(f"Matched {dispatch} command dispatch and guest argument cases")
 
 
 def check_scoped(tmp, runner, run):

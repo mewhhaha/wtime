@@ -1,0 +1,63 @@
+Usage:
+  wtime-run [OPTIONS] <module.wasm|artifact.cwasm> [-- args...]
+  wtime-run serve [SERVE OPTIONS] <component.wasm|component.cwasm>
+  wtime-run compile [COMPILE OPTIONS] <input.wasm> -o <output.cwasm>
+  wtime-run compose [COMPOSE OPTIONS] <socket.wasm> -o <output.wasm>
+
+Run a WebAssembly binary with the wtime host. The native Store, directory
+handles and HTTP server require Linux x64. This build has no TLS transport.
+Only use --allow-precompiled with trusted artifacts. Native code runs with
+host privileges.
+
+Automatically detects the binary format and WASI version:
+  - Core Wasm (\0asm\x01\x00\x00\x00)      -> WASI Preview 1 (_start) + auto wasi:threads
+  - Component Wasm (\0asm\x0d\x00\x01\x00) -> WASI Preview 2 (0.2.x) or Preview 3 (0.3.x)
+  - Precompiled (.cwasm)                -> Requires explicit `--allow-precompiled`
+
+Options:
+  --dir HOST[::GUEST]     Preopen HOST directory read/write at GUEST (default: HOST)
+  --ro-dir HOST[::GUEST]  Preopen HOST directory read-only at GUEST (default: HOST)
+  --env K=V               Expose environment variable K=V to the guest
+  --plug [IMPORT=]PATH    Plug a dependency component into a socket component (repeatable)
+  --spectre               Enable speculation barriers on supported x64 memory operations
+  --fuel N                Enable Store fuel and supply N fuel units
+  --epoch-ms N            Interrupt guest execution after N milliseconds via epoch deadline
+  --max-threads N         Max concurrent wasi:threads child threads (default: 64)
+  --allow-net             Allow outbound WASI Preview 2/3 sockets and HTTP to all hosts
+  --allow-loopback        Allow WASI Preview 2/3 sockets and HTTP strictly to loopback
+  --tls-ca-cert PATH      Read a PEM root CA file (outbound HTTPS unavailable)
+  --cache-dir DIR         On-disk AOT artifact cache directory
+  --allow-precompiled     Trust and load precompiled native `.cwasm` artifacts
+  -h, --help              Print this help message
+  -V, --version           Print version information
+
+Serve Options (`wtime-run serve`):
+  --addr HOST:PORT            Bind HTTP listener address (default: 127.0.0.1:8080)
+  --workers N                 Number of workers (default: 1, 0 = auto-detect CPUs)
+  --plug [IMPORT=]PATH        Plug a dependency component into the handler component (repeatable)
+  --pooling                   Limit concurrent Store and core instance allocations
+  --pooling-max-instances N   Enable pooling and cap each pool at N
+  --fuel N                    Per-request Wasm fuel budget
+  --epoch-ms N                Per-request epoch preemption timeout in milliseconds
+  --shutdown-timeout-ms N     Graceful connection drain timeout in milliseconds (default: 30000)
+  --access-log                Emit structured single-line HTTP access logs to stderr
+  --no-http2                  Disable plaintext HTTP/2 (h2c) and serve HTTP/1.1 only
+  --allow-precompiled         Trust and load precompiled native `.cwasm` component bundles
+  --tls-cert PATH             PEM certificate chain (HTTPS unavailable)
+  --tls-key PATH              PEM private key (HTTPS unavailable)
+  --allow-net                 Allow outbound sockets/HTTP from the HTTP handler component
+  --allow-loopback            Allow loopback-only outbound sockets/HTTP from the handler
+  --tls-ca-cert PATH          Read a PEM root CA file (outbound HTTPS unavailable)
+  --cache-dir DIR             On-disk AOT artifact cache directory
+
+Compile Options (`wtime-run compile`):
+  -o, --output PATH           Output path for the serialized `.cwasm` native artifact (required)
+  --plug [IMPORT=]PATH        Plug a dependency component before AOT compilation (repeatable)
+  --fuel                      Compile with fuel metering enabled
+  --epoch, --epoch-ms [N]     Compile with epoch interruption enabled
+  --spectre                   Compile with barriers on supported x64 memory operations
+  --cache-dir DIR             On-disk AOT artifact cache directory
+
+Compose Options (`wtime-run compose`):
+  -o, --output PATH           Output path for the composed Component Model `.wasm` (required)
+  --plug [IMPORT=]PATH        Plug a dependency component into `<socket.wasm>` (repeatable)

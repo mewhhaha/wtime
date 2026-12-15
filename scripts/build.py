@@ -32,6 +32,7 @@ TARGETS = [
     ("wtime-goose", "src/wtime_goose.goose"),
     ("wtime-conformance", "src/wtime_conformance.goose"),
     ("wtime-probe", "src/wtime_probe.goose"),
+    ("wtime-component", "src/wtime_component.goose"),
     ("wtime-run", "src/wtime_run.goose"),
     ("wtime-bindgen", "src/wtime_bindgen.goose"),
     ("wtime-c-api", "src/wtime_c_api.goose"),

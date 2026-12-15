@@ -1167,11 +1167,14 @@ def test_wtime_wasi_and_run(build_dir: Path, tmp: Path) -> None:
         else:
             assert not result.stderr, result.stderr
 
-    # wtime-run on WIT, core module, and synthetic Component Model binary
+    inspector = str(build_dir / "wtime-component")
     wit_path = str(ROOT / "tests/fixtures/wit/calc.wit")
-    assert "valid wit" in run([wrun, "check", wit_path]).stdout
-    insp = run([wrun, "inspect", wit_path]).stdout
+    assert "valid wit" in run([inspector, "check", wit_path]).stdout
+    insp = run([inspector, "inspect", wit_path]).stdout
     assert "interfaces=1" in insp and "worlds=1" in insp, insp
+
+    assert "valid core module" in run([inspector, "check", wasi_wasm]).stdout
+    assert "core module: funcs=" in run([inspector, "inspect", wasi_wasm]).stdout
 
     # Component Model binary: magic + layer 0x0d 0x00 0x01 0x00 + section 1 (embedded core module)
     core_bytes = wasi_wasm.read_bytes()
@@ -1189,8 +1192,8 @@ def test_wtime_wasi_and_run(build_dir: Path, tmp: Path) -> None:
 
     comp_wasm = tmp / "sample.component.wasm"
     comp_wasm.write_bytes(b"\x00asm\x0d\x00\x01\x00\x01" + uleb(len(core_bytes)) + core_bytes)
-    assert "valid component" in run([wrun, "check", str(comp_wasm)]).stdout
-    assert "core_modules=1" in run([wrun, "inspect", str(comp_wasm)]).stdout
+    assert "valid component" in run([inspector, "check", str(comp_wasm)]).stdout
+    assert "core_modules=1" in run([inspector, "inspect", str(comp_wasm)]).stdout
 
     # One section may hold several declarations. Inspect counts entries
     # in the outer component and checks canonical operations before use.
@@ -1199,12 +1202,12 @@ def test_wtime_wasi_and_run(build_dir: Path, tmp: Path) -> None:
     imports = bytes.fromhex("0a 0b 02 00 01 61 01 00 00 01 62 01 00")
     exports = bytes.fromhex("0b 0d 02 00 01 78 01 00 00 00 01 79 01 01 00")
     comp_wasm.write_bytes(header + types + imports + exports)
-    insp = run([wrun, "inspect", str(comp_wasm)]).stdout
+    insp = run([inspector, "inspect", str(comp_wasm)]).stdout
     assert insp.strip() == "component: sections=3 core_modules=0 imports=2 exports=2", insp
     comp_wasm.write_bytes(header + types + imports + bytes.fromhex("08 06 01 01 00 00 01 06"))
-    err = run([wrun, "check", str(comp_wasm)], expect=2).stderr
+    err = run([inspector, "check", str(comp_wasm)], expect=2).stderr
     assert "canon lower with async option requires an async function type" in err, err
-    print("  [PASS] wtime-wasi & wtime-run (WASI P1 + WIT + Component Model)")
+    print("  [PASS] wtime-wasi, wtime-run and wtime-component (WASI P1 + WIT + Component Model)")
 
 
 def test_wtime_goose(build_dir: Path, tmp: Path, goosew: str) -> None:
