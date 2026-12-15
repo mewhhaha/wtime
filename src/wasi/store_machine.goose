@@ -533,7 +533,24 @@ fn sync_memories(s: wrt::Store&, memories: const NativeMemory[:], write: i64) ->
     return true;
 }
 
-fn native_callback<H>(frames: u8[>..]&, begin: i64, end: i64, s: wrt::Store&, memories: const NativeMemory[:], expected_kind: u32, failure: wtype::Error&) -> bool {
+// A cooperative component call can yield at a host boundary. Keep indices
+// and machine addresses only. The Store and native stack stay live, but
+// none of the Goose slices borrowed by the callback outlive the poll.
+struct NativePoll {
+    enabled: bool = false,
+    waiting: bool = false,
+    address: u32 = 0,
+    root: i64 = -1,
+    current: i64 = -1,
+    host: i64 = 0,
+    top: i64 = 0,
+    floor: u64 = 0,
+    output: u64 = 0,
+    child: bool = false,
+}
+
+fn native_callback<H>(frames: u8[>..]&, begin: i64, end: i64, s: wrt::Store&, memories: const NativeMemory[:], expected_kind: u32,
+    failure: wtype::Error&, poll: NativePoll&) -> bool {
     let f = frames[begin..end];
     let addr = binary::u64le(f,264);
     if addr >= (s.funcs.len as u64) { return false; }
@@ -586,19 +603,34 @@ fn native_callback<H>(frames: u8[>..]&, begin: i64, end: i64, s: wrt::Store&, me
     // separate pointer from the pending record retained by the embedding.
     put64(f,128,0);
     let err = H(func.host_kind,func.host_id);
-    let current = frames[begin..end];
+    if poll.enabled && s.pause_after_host {
+        s.pause_after_host = false;
+        if wtype::err_is_ok(err) {
+            poll.waiting = true;
+            poll.host = addr as i64;
+            poll.top = top;
+            poll.floor = floor;
+            poll.output = output;
+            poll.child = child;
+            return true;
+        }
+    }
+    if !wtype::err_is_ok(err) { failure = err; }
+    return finish_native_callback(frames[begin..end],s,memories,func,top,floor,output,child,err);
+}
+
+fn finish_native_callback(current: u8[:], s: wrt::Store&, memories: const NativeMemory[:], func: wrt::FuncInst,
+    top: i64, floor: u64, output: u64, child: bool, err: wtype::Error) -> bool {
     if s.budget.has_fuel { put64(current,232,s.budget.fuel); }
+    if child { put64(current,CTX+40,floor); }
     if !wtype::err_is_ok(err) {
-        failure = err;
         s.stack.resize(top,wtype::Value {});
         put64(current,128,0);
         return false;
     }
     if binary::u64le(current,128) != 0 {
-        // Throwing bypasses the normal result slots. Restore any child
-        // stack boundary before resuming the guest's exception handlers.
+        // Throwing bypasses the normal result slots.
         s.stack.resize(top,wtype::Value {});
-        if child { put64(current,CTX+40,floor); }
         put64(current,336,255);
         return sync_memories(s,memories,1);
     }
@@ -615,6 +647,8 @@ fn native_callback<H>(frames: u8[>..]&, begin: i64, end: i64, s: wrt::Store&, me
     put64(current,336,0);
     var written: i64 = 0;
     if child {
+        var buffer: u8[512] = [0;512];
+        let output_bytes = native_value_bytes(s.host_val_types[func.host_results_start..func.host_results_start+func.host_results_len]);
         var used: i64 = 0;
         for v in s.stack[top..] {
             used += write_native_value(buffer,used,v);
@@ -624,8 +658,8 @@ fn native_callback<H>(frames: u8[>..]&, begin: i64, end: i64, s: wrt::Store&, me
                 used = 0;
             }
         }
-        put64(current,CTX+40,floor);
     } else {
+        let results = (output-binary::u64le(current,CTX+144)) as! i64;
         for v in s.stack[top..] { written += write_native_value(current,results+written,v); }
     }
     s.stack.resize(top,wtype::Value {});
@@ -696,18 +730,30 @@ fn paused_guest_pc(f: const u8[:]) -> u64 {
 
 fn native_call<GetFibers,H>(frames: u8[>..]&, begin: i64, end: i64, s: wrt::Store&, memories: const NativeMemory[:], entry: u64, func: u64, kind: u32, trace: NativeTrace&) -> i64 {
     var failure = wtype::err_ok();
-    return native_call_with_error(frames,begin,end,s,memories,entry,func,kind,trace,failure,GetFibers,H);
+    var poll = NativePoll {};
+    return native_call_with_error(frames,begin,end,s,memories,entry,func,kind,trace,failure,poll,GetFibers,H);
 }
 
 fn native_call_with_error<GetFibers,H>(frames: u8[>..]&, begin: i64, end: i64, s: wrt::Store&,
-    memories: const NativeMemory[:], entry: u64, func: u64, kind: u32, trace: NativeTrace&, failure: wtype::Error&) -> i64 {
-    if !sync_memories(s,memories,1) { return 0x7fff0005; }
-    put64(frames[begin..end],296,entry);
-    put64(frames[begin..end],312,func);
-    put64(frames[begin..end],344,0);
-    var result = native_store_enter(frames[begin..end],0);
-    var root: i64 = -1;
-    var current: i64 = -1;
+    memories: const NativeMemory[:], entry: u64, func: u64, kind: u32, trace: NativeTrace&, failure: wtype::Error&, poll: NativePoll&) -> i64 {
+    var result: i64 = 0;
+    var root = poll.root;
+    var current = poll.current;
+    if poll.waiting {
+        poll.waiting = false;
+        let f = frames[begin..end];
+        if !finish_native_callback(f,s,memories,s.funcs[poll.host],poll.top,poll.floor,poll.output,poll.child,failure) {
+            put64(f,344,paused_guest_pc(f));
+            put64(f,336,0x7fff0001);
+        }
+        result = native_store_enter(f,1);
+    } else {
+        if !sync_memories(s,memories,1) { return 0x7fff0005; }
+        put64(frames[begin..end],296,entry);
+        put64(frames[begin..end],312,func);
+        put64(frames[begin..end],344,0);
+        result = native_store_enter(frames[begin..end],0);
+    }
     while result < 0 || current != root {
         if result == -3 || result >= 0 {
             // Re-entry can grow the instance's arenas. Borrow only for
@@ -724,10 +770,15 @@ fn native_call_with_error<GetFibers,H>(frames: u8[>..]&, begin: i64, end: i64, s
         }
         else if result == -2 { put64(frames[begin..end],336,native_grow(frames,begin,s,memories)); }
         else if result != -1 { break; }
-        else if !native_callback(frames,begin,end,s,memories,kind,failure,H) {
+        else if !native_callback(frames,begin,end,s,memories,kind,failure,poll,H) {
             let f = frames[begin..end];
             put64(f,344,paused_guest_pc(f));
             put64(f,336,0x7fff0001);
+        }
+        if poll.waiting {
+            poll.root = root;
+            poll.current = current;
+            return -1;
         }
         result = native_store_enter(frames[begin..end],1);
     }

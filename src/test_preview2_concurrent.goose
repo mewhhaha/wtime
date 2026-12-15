@@ -15,6 +15,8 @@ import component.tasks;
 import wasi.context;
 import wasi.preview2;
 import wasi.sockets;
+import wasi.store_component;
+import component.native;
 
 fn success(err: wcomp::ComponentError) {
     if err.kind != wcomp::ComponentErrorKind.None { print(err.kind," ",err.message); exit(1); }
@@ -23,7 +25,8 @@ fn success(err: wcomp::ComponentError) {
 fn main() {
     var raw: u8[>..] = [];
     let argv = args();
-    assert(read_file(argv[1],raw));
+    let native = argv.len == 3 && argv[1] == "--allow-precompiled";
+    assert(read_file(argv[if native { 2 } else { 1 }],raw));
     var pool = wdec::Module {};
     var eng = wrt::Engine { pool: pool, .. };
     let _ = wrt::engine_init(eng,wtype::config_all_phase3());
@@ -33,7 +36,14 @@ fn main() {
     var linker = wcomp::ComponentLinker {};
     var types = wwasi::Preview2 {};
     success(wwasi::add_preview2(linker,types));
-    success(wcomp::compile_component(eng,raw,plan));
+    if native {
+        var msg: u8[>..] = [];
+        if !wwasi::load_trusted_component(eng,raw,wrt::ExecutionLimits {},false,plan,msg) {
+            write_stderr(msg);
+            exit(2);
+        }
+        assert(plan.native_images.len != 0);
+    } else { success(wcomp::compile_component(eng,raw,plan)); }
     success(wcomp::prelink_component(eng,linker,plan));
 
     fn setup(s: wrt::Store&, inst: wcomp::ComponentInstance&, ctx: wwasi::Preview2&) {
@@ -115,4 +125,12 @@ fn main() {
     assert(!i0.parked && i0.lower.adapter < 0 && i0.sync_lift < 0);
     assert(i0.transfers.len == 0 && i0.arguments.len == 0 && i0.call_depth == 0);
     assert(s0.frames.len == 0 && s0.locals.len == 0 && s0.labels.len == 0 && s0.stack.len == 0);
+    if native {
+        assert(i0.native_active < 0 && i0.native_depth == 0);
+        for busy in i0.native_busy { assert(!busy); }
+        wcomp::release_native(i0);
+        wcomp::release_native(i1);
+        wcomp::release_native(i2);
+        wcomp::release_native(i3);
+    }
 }

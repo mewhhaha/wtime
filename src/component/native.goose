@@ -31,6 +31,7 @@ fn release_native(inst: ComponentInstance&) {
     // The byte buffers belong to this single-use ComponentInstance.
     // Keep them alive until the last reference to the instance expires.
     inst.native_busy.clear();
+    inst.native_poll = wwasi::NativePoll {};
     inst.native_tables.clear();
     inst.native_globals.clear();
     for i in inst.native_layouts.len {
@@ -639,6 +640,11 @@ fn activate_native(inst: ComponentInstance&, index: i64) {
 }
 
 fn native_export<H>(s: wrt::Store&, inst: ComponentInstance&, id: u32) -> wtype::Error {
+    var poll = wwasi::NativePoll {};
+    return start_native_export(s,inst,id,poll,H);
+}
+
+fn start_native_export<H>(s: wrt::Store&, inst: ComponentInstance&, id: u32, poll: wwasi::NativePoll&) -> wtype::Error {
     if id >= inst.native_funcs.len { return wtype::err_new(wtype::ErrorKind.Host,"foreign native export"); }
     let ex = inst.native_funcs[id];
     if ex.trampoline == 0 { return wtype::err_new(wtype::ErrorKind.Host,"reference call requires a native peer"); }
@@ -698,12 +704,25 @@ fn native_export<H>(s: wrt::Store&, inst: ComponentInstance&, id: u32) -> wtype:
     let previous = inst.native_active;
     activate_native(inst,ex.index);
     inst.native_busy[ex.index] = true;
+    if !nested { inst.native_depth += 1; }
+    return drive_native_export(s,inst,id,base,previous,parked[..if nested { parked.len } else { 0 }],poll,wtype::err_ok(),H);
+}
+
+fn drive_native_export<H>(s: wrt::Store&, inst: ComponentInstance&, id: u32, base: i64,
+    previous: i64, parked: const u8[:], poll: wwasi::NativePoll&, failed: wtype::Error) -> wtype::Error {
+    let ex = inst.native_funcs[id];
+    let func = s.funcs[ex.handle];
+    let nested = parked.len != 0;
+    let at = inst.native_offsets[ex.index];
+    let layout = inst.native_layouts[ex.index];
+    let end = at+layout.floor+ROOT_STACK;
+    var result_at = (binary::u64le(inst.native_frames,at+328)-layout.base) as i64;
     fn get_fibers() -> wwasi::FiberStore { return native_fibers(inst); }
     var trace = native_trace(inst);
-    if !nested { inst.native_depth += 1; }
-    var failure = wtype::err_ok();
+    var failure = failed;
     let result = wwasi::native_call_with_error(inst.native_frames,at,end,s,inst.native_memories,
-        ex.trampoline,ex.code,wrt::HOST_COMPONENT,trace,failure,get_fibers,H);
+        ex.trampoline,ex.code,wrt::HOST_COMPONENT,trace,failure,poll,get_fibers,H);
+    if poll.waiting { return wtype::err_ok(); }
     if !nested { inst.native_depth -= 1; }
     let finished = inst.native_frames[at..end];
     let pc = binary::u64le(finished,344);
@@ -732,7 +751,6 @@ fn native_export<H>(s: wrt::Store&, inst: ComponentInstance&, id: u32) -> wtype:
         format(msg," - func[",ex.func_index,"] \x60",inst.bindings.names[ex.name.start..ex.name.end],"\x60+0x0\n");
         return wtype::err_new(wtype::ErrorKind.Host,msg);
     }
-    var result_at = offset+input_bytes;
     for i in func.host_results_len {
         let vt = s.host_val_types[func.host_results_start+i];
         if vt.kind != wtype::ValKind.Ref {

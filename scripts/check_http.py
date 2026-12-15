@@ -54,7 +54,7 @@ def check_serve_errors(runner):
         ), message
 
 
-def check_concurrent_command(harness):
+def check_concurrent_command(harness, runner=None):
     def respond(conn, index):
         with conn:
             conn.settimeout(4)
@@ -80,8 +80,15 @@ def check_concurrent_command(harness):
         assert len(original) == len(address)
         guest = Path(td) / "command.wasm"
         guest.write_bytes(raw.replace(original, address))
+        cmd = [harness, "--allow-files", td, "--"]
+        if runner:
+            bundle = guest.with_suffix(".cwasm")
+            subprocess.run([runner, "compile", guest, "-o", bundle], check=True, timeout=30)
+            cmd += ["--allow-precompiled", bundle]
+        else:
+            cmd.append(guest)
         with ThreadPoolExecutor(max_workers=4) as pool, subprocess.Popen(
-                [harness, "--allow-files", td, "--", guest], stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+                cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
             try:
                 requests = []
                 for i in range(4):
@@ -98,7 +105,8 @@ def check_concurrent_command(harness):
             elapsed, *payloads = out.splitlines()
             assert sorted(payloads) == [f"async-ok-{i}".encode() for i in range(4)], out
             assert peak >= 2 and int(elapsed) < 520, (peak, elapsed)
-            print(f"  [PASS] Four Preview 2 Stores on one thread, peak {peak}, {int(elapsed)} ms, no live handles")
+            mode = "native" if runner else "interpreter"
+            print(f"  [PASS] Four Preview 2 Stores on one thread ({mode}), peak {peak}, {int(elapsed)} ms, no live handles")
 
 
 def check_command(runner):

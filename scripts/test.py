@@ -59,7 +59,23 @@ def build_linux_test(tmp: Path, name: str, goosew: str, bootstrap: str, *,
     return elf
 
 
-def test_preview2_http(tmp: Path, goosew: str, bootstrap: str) -> None:
+ASYNC_COMPONENTS = [
+    ROOT / "tests/fixtures/component/async" / f"{name}.wasm"
+    for name in ("builtins", "callback", "rollback", "realloc", "nested", "wait", "double-inc")
+] + [ROOT / "tests/fixtures/wasi/p3-task.wasm"]
+
+
+def check_native_async(tmp: Path, harness: Path, runner: Path) -> None:
+    bundles = []
+    for guest in ASYNC_COMPONENTS:
+        bundle = tmp / f"async-{guest.stem}.cwasm"
+        run([str(runner), "compile", str(guest), "-o", str(bundle)])
+        bundles.append(str(bundle))
+    run([str(harness), "--allow-files", str(tmp), "--", "--allow-precompiled", *bundles])
+    print(f"  [PASS] Native async calls, waitable sets, cancellation and rollback on {len(bundles)} bundles from {runner}")
+
+
+def test_preview2_http(tmp: Path, goosew: str, bootstrap: str, runner: Path) -> None:
     import socket
 
     import check_http
@@ -74,7 +90,9 @@ def test_preview2_http(tmp: Path, goosew: str, bootstrap: str) -> None:
     check_http.check_many_clients(elf)
     check_http.check_client(elf)
     check_http.check_output_flush(build_linux_test(tmp, "http_flush", goosew, bootstrap))
-    check_http.check_concurrent_command(build_linux_test(tmp, "preview2_concurrent", goosew, bootstrap))
+    concurrent = build_linux_test(tmp, "preview2_concurrent", goosew, bootstrap)
+    check_http.check_concurrent_command(concurrent)
+    check_http.check_concurrent_command(concurrent, runner)
     root = ROOT / "tests/fixtures/wasi"
     cases = {
         "/plain": b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\nhello-plain",
@@ -1454,7 +1472,7 @@ def main() -> int:
             print("  [WASI] " + reactor.stdout.strip())
             shutdown = run([sys.executable, "-B", "scripts/check_shutdown.py", "--goosew", goosew, "--wtime-aot", bootstrap])
             print("  [WASI] " + shutdown.stdout.strip())
-            test_preview2_http(tmp, goosew, bootstrap)
+            test_preview2_http(tmp, goosew, bootstrap, build_dir / "wtime-run")
             import check_wasip3
             check_wasip3.check_http(build_linux_test(tmp, "preview3_http", goosew, bootstrap))
             http3 = run([sys.executable, "-B", "scripts/check_http3.py", "--runner", str(build_dir / "wtime-run")])
@@ -1499,13 +1517,12 @@ def main() -> int:
         run([str(incremental), "--allow-files", "/", "--"])
         print("  [PASS] incremental validation, deferred calls, work limits and rollback")
         test_component_execution(tmp, goosew, bootstrap)
-        async_calls = build_test(tmp, "component_async", goosew, bootstrap)
-        component_guests = ROOT / "tests/fixtures/component/async"
-        calls = ("builtins", "callback", "rollback", "realloc", "nested", "wait", "double-inc")
-        run([str(async_calls), "--allow-files", str(component_guests), "--",
-             *(str(component_guests / f"{name}.wasm") for name in calls)])
-        print("  [PASS] async lowering, callbacks, pending reads, host yields, nested handles and rollback")
         native = sys.platform == "linux" and os.uname().machine == "x86_64"
+        async_calls = (build_linux_test if native else build_test)(tmp, "component_async", goosew, bootstrap)
+        run([str(async_calls), "--allow-files", str(ROOT / "tests/fixtures"), "--", *map(str, ASYNC_COMPONENTS)])
+        print("  [PASS] async lowering, callbacks, pending reads, host yields, nested handles and rollback")
+        if native:
+            check_native_async(tmp, async_calls, build_dir / "wtime-run")
         command = run([sys.executable, "-B", "scripts/check_component_commands.py",
                        "--runner", str(build_dir / "wtime-run"), *(["--native"] if native else [])])
         print("  [P2] " + command.stdout.strip())

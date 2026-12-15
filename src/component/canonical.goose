@@ -6,6 +6,7 @@ import types.types;
 import runtime.store;
 import decode.reader;
 import runtime.exec;
+import wasi.store_machine;
 import component.linker;
 import component.native;
 import component.indirect;
@@ -654,6 +655,46 @@ recursive fn call_core<H>(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentInst
     };
 }
 
+// A polled native lift owns the idle Store until the root call returns.
+// Save the active stack at a pending import. A failed or cancelled poll
+// re-enters through the same trap path as a synchronous callback error.
+recursive fn poll_native_core<H>(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentInstance&,
+    address: u32, args: const wtype::Value[:], failure: wtype::Error) -> wrt::RunOutcome {
+    var poll = inst.native_poll;
+    if !poll.waiting {
+        let valid = wrt::invocation_check(eng,s,address);
+        if valid.kind == wrt::OutcomeKind.Error { return valid; }
+        if inst.native_depth != 0 || s.stack.len != 0 { return wrt::host_error("native Store is active"); }
+    }
+    let id = s.funcs[address].host_id;
+    fn host(k: u32, target: u32) -> wtype::Error {
+        return dispatch_component(eng,s,inst,k,target,H);
+    }
+    var err = wtype::err_ok();
+    if poll.waiting {
+        let empty: u8[0] = [];
+        err = drive_native_export(s,inst,id,0,-1,empty,poll,failure,host);
+    } else {
+        poll.enabled = true;
+        poll.address = address;
+        for v in args { s.stack.push(v); }
+        err = start_native_export(s,inst,id,poll,host);
+    }
+    if poll.waiting {
+        inst.native_poll = poll;
+        return wrt::RunOutcome { kind: wrt::OutcomeKind.Paused, .. };
+    }
+    inst.native_poll = wwasi::NativePoll {};
+    if !wtype::err_is_ok(err) {
+        s.stack.clear();
+        return wrt::stack_result(err);
+    }
+    let start = s.last_results.len;
+    for v in s.stack { s.last_results.push(v); }
+    s.stack.clear();
+    return wrt::RunOutcome { kind: wrt::OutcomeKind.Returned, results_start: start, results_len: s.last_results.len-start, .. };
+}
+
 // Populate joined kinds and zero padding before lowering the selected cases.
 fn init_flat(l: const ComponentLinker&, sig: RuntimeType, raw: wtype::Value[:], depth: i64) -> ComponentError {
     var types: wtype::ValType[>..] = [];
@@ -803,7 +844,10 @@ recursive fn invoke_component<H>(eng: wrt::Engine&, s: wrt::Store&, inst: Compon
     if lowered.kind != ComponentErrorKind.None { finish_transfers(inst, base, true); return lowered; }
     if f.options.asynchronous { inst.tasks.push(TaskFrame { mark: base, expected: sig.result, .. }); }
     inst.call_depth += 1;
-    var out = call_core(eng, s, inst, f.address, raw[..n], H);
+    var out = if inst.cooperative && inst.call_depth == 1 && (inst.sync_lift == id || f.options.asynchronous) &&
+        s.funcs[f.address].host_kind == wrt::HOST_NATIVE {
+        poll_native_core(eng,s,inst,f.address,raw[..n],wtype::err_ok(),H)
+    } else { call_core(eng, s, inst, f.address, raw[..n], H) };
     if f.options.callback >= 0 && out.kind == wrt::OutcomeKind.Returned {
         var status = wtype::val_as_u32(s.last_results[out.results_start]);
         var steps: i64 = 0;
@@ -1169,7 +1213,7 @@ recursive fn drive_lower<H>(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentIn
         }
         e = canon_error("execution cancelled");
     }
-    else if inst.cooperative && f.host && inst.call_depth == 1 &&
+    else if inst.cooperative && f.host && inst.call_depth == 1 && inst.native_depth <= 1 &&
         (adapter.options.asynchronous || inst.sync_lift >= 0) {
         let event = ComponentHostCall { id: f.address, poll: state.poll, token: state.token, .. };
         e = H(event, inst.arguments[first..], &result);

@@ -9,6 +9,7 @@ import component.error;
 import component.waitables;
 import component.transfers;
 import types.types;
+import types.error;
 
 // A host re-export has no interpreter frames. Retain the original arguments
 // across polls, and give the host a final poll on Store cancellation.
@@ -43,7 +44,7 @@ fn poll_interface<H>(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentInstance&
     return poll_lift(eng,s,inst,interface,name,args,result,false,H);
 }
 
-// Use the checked interpreter frames to suspend synchronous guests at
+// Retain the checked interpreter frames or native stack across polls at
 // a host import. The ordinary blocking call_interface API is unchanged.
 fn poll_sync_interface<H>(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentInstance&, interface: const u8[:],
     name: const u8[:], args: const ComponentVal[:], result: ComponentVal&) -> i64, ComponentError {
@@ -68,8 +69,8 @@ fn poll_lift<H>(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentInstance&, int
             return poll_host(eng, s, inst, id, result, H);
         }
         if sync {
-            if f.host || f.options.asynchronous || inst.native_modules.len != 0 {
-                return -1, canon_error("expected a synchronous interpreter lift");
+            if f.host || f.options.asynchronous {
+                return -1, canon_error("expected a synchronous lift");
             }
             inst.sync_lift = id;
         } else if !f.options.asynchronous { return -1, canon_error("expected an async lift"); }
@@ -89,7 +90,10 @@ fn poll_lift<H>(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentInstance&, int
     inst.cooperative = true;
     var failed = ComponentError {};
     if inst.lower.adapter >= 0 { failed = drive_lower(eng, s, inst, inst.lower, H); }
-    else if inst.waiting.set != 0 && !s.cancelled {
+    else if s.cancelled {
+        inst.waiting = WaitTarget {};
+        failed = canon_error("execution cancelled");
+    } else if inst.waiting.set != 0 {
         let target = inst.waiting;
         inst.waiting = WaitTarget {};
         let code, err = poll_set(s, inst, target, true);
@@ -98,6 +102,13 @@ fn poll_lift<H>(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentInstance&, int
         if code != 0 { s.stack[s.stack.len-1] = wtype::val_u32(code); }
     }
     if failed.kind != ComponentErrorKind.None {
+        if inst.native_poll.waiting {
+            // Unwind the active machine stack before clearing its lower
+            // arguments. Return the original host error to the poller.
+            let empty: wtype::Value[0] = [];
+            let failure = wtype::err_new(wtype::ErrorKind.Host,failed.message);
+            let _ = poll_native_core(eng,s,inst,inst.native_poll.address,empty,failure,H);
+        }
         s.frames.clear();
         s.locals.clear();
         s.labels.clear();
@@ -120,9 +131,15 @@ fn poll_lift<H>(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentInstance&, int
         return inst.wake_ns, ComponentError {};
     }
     inst.waiting = WaitTarget {};
-    let out = wrt::run_active_frames(eng, s, 0, 0, 0, 0) { kind, addr =>
-        wrt::stack_result(dispatch_component(eng, s, inst, kind, addr, H))
-    };
+    var out = wrt::RunOutcome {};
+    if inst.native_poll.waiting {
+        let empty: wtype::Value[0] = [];
+        out = poll_native_core(eng,s,inst,inst.native_poll.address,empty,wtype::err_ok(),H);
+    } else {
+        out = wrt::run_active_frames(eng, s, 0, 0, 0, 0) { kind, addr =>
+            wrt::stack_result(dispatch_component(eng, s, inst, kind, addr, H))
+        };
+    }
     inst.call_depth -= 1;
     if sync {
         inst.cooperative = false;

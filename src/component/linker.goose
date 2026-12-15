@@ -296,6 +296,7 @@ root struct ComponentInstance {
     native_stack_base: i64 = 0,
     native_tail_bytes: i64 = 0,
     native_depth: i64 = 0,
+    native_poll: wwasi::NativePoll = wwasi::NativePoll {},
     native_cross_calls: bool = false,
     native_memories: wwasi::NativeMemory[>..] = [],
     native_offsets: i64[>..] = [], // one start per published frame and a final end offset
