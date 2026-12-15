@@ -49,6 +49,14 @@ fn store_hex(out: u8[>..]&, value: u64) {
     wtype::append_hex_padded(out,value,width);
 }
 
+// ABI 5 status 255 carries the exception identity without a backtrace.
+fn append_native_exception(out: u8[>..]&, ptr: u64) {
+    out.append(native_trap(255));
+    out.append(" (0x");
+    store_hex(out,ptr);
+    out.push(')');
+}
+
 fn native_params(m: const wdec::Module&, at: i64, n: i64, sig: wtype::Span, allow_funcs: bool = false) -> bool {
     if n != sig.end-sig.start { return false; }
     for i in n {

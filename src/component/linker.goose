@@ -229,6 +229,19 @@ struct NativeExport {
     code: u64,
 }
 
+// Slots index this instance's stable exception records. The owner
+// distinguishes unrelated Stores even if their tag IDs coincide.
+struct NativeException {
+    owner: u64 = 0,
+    slot: i64 = -1,
+}
+
+struct NativeExceptionField {
+    kind: wtype::ValKind,
+    word: i64,
+    managed: bool,
+}
+
 root struct ComponentInstance {
     native_modules: NativeModule[>..] = [],
     native_funcs: NativeExport[>..] = [],
@@ -260,6 +273,11 @@ root struct ComponentInstance {
     native_tables: NativeTable[>..] = [],
     native_globals: NativeGlobal[>..] = [],
     native_tags: u32[>..] = [], // canonical signature by Store-wide tag ID
+    native_tag_ends: i64[>..] = [],
+    native_tag_fields: NativeExceptionField[>..] = [],
+    exception_owner: u64 = 0,
+    pending_exception: u64 = 0,
+    exception_records: u64[>..] = [],
     native_active: i64 = -1,
     native_stack_base: i64 = 0,
     native_tail_bytes: i64 = 0,

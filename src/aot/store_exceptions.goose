@@ -38,12 +38,14 @@ fn store_throw(a: X64Asm&, m: const wdec::Module&, ins: wdec::Instruction,
         for j in ty.len1 {
             let i = ty.len1-1-j;
             let v = m.val_types[ty.start1+i];
+            // Values pop in reverse order, but the low word of a vector
+            // is at RSP on the guest stack and first in the ABI record.
+            x64_pop(a,RCX);
+            x64_mov_mr(a,v.kind != wtype::ValKind.I32 && v.kind != wtype::ValKind.F32,RAX,offsets[i],RCX);
             if v.kind == wtype::ValKind.V128 {
                 x64_pop(a,RCX);
                 x64_mov_mr(a,true,RAX,offsets[i]+8,RCX);
             }
-            x64_pop(a,RCX);
-            x64_mov_mr(a,v.kind != wtype::ValKind.I32 && v.kind != wtype::ValKind.F32,RAX,offsets[i],RCX);
         }
     }
     x64_mov_rm(a,true,RDX,R15,144);
@@ -77,12 +79,12 @@ fn store_catch(a: X64Asm&, m: const wdec::Module&, c: wdec::CatchRec,
         let _ = store_payload(m,ty,offsets);
         for off,i in offsets {
             let k = m.val_types[ty.start1+i].kind;
-            x64_mov_rm(a,k != wtype::ValKind.I32 && k != wtype::ValKind.F32,RCX,RAX,off);
-            x64_push(a,RCX);
             if k == wtype::ValKind.V128 {
                 x64_mov_rm(a,true,RCX,RAX,off+8);
                 x64_push(a,RCX);
             }
+            x64_mov_rm(a,k != wtype::ValKind.I32 && k != wtype::ValKind.F32,RCX,RAX,off);
+            x64_push(a,RCX);
         }
     }
     if (c.kind&1) != 0 { x64_push(a,RAX); }

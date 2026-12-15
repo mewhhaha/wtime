@@ -111,7 +111,6 @@ fn invoke_reference(s: wrt::Store&, inst: wcomp::ComponentInstance&, id: u32, ar
     if status != 0 { print("trap ",wwasi::native_trap(status)); return; }
     let value = binary::u64le(inst.native_frames,at+offset+512);
     if pinned {
-        inst.native_pins.clear();
         print("ok i32:",value as! u32);
         return;
     }
@@ -166,6 +165,7 @@ fn main() {
         s.stack.push(wtype::val_i32(result));
         return wtype::err_ok();
     }
+    var held = wcomp::NativeException {};
     for line in argv[2..] {
         var at: i64 = 0;
         let op = word(line,at);
@@ -219,6 +219,39 @@ fn main() {
                     wrt::store_define_link(s,name,wcomp::member_name(inst.bindings,i),wcomp::core_external(b));
                 }
             }
+        } else if op == "take" {
+            let ex,found = wcomp::take_pending_exception(inst);
+            if !found { print("none"); continue; }
+            let tag,valid = wcomp::native_exception_tag(inst,ex);
+            assert(valid);
+            let _,again = wcomp::take_pending_exception(inst);
+            assert(!again);
+            let _,foreign = wcomp::native_exception_tag(inst,wcomp::NativeException { ex.owner+1,ex.slot });
+            assert(!foreign);
+            held = ex;
+            print("tag ",tag);
+        } else if op == "field" {
+            let v,ok = wcomp::native_exception_field(inst,held,number(word(line,at)) as i64);
+            if !ok { print("absent"); continue; }
+            if v.kind == wtype::ValKind.V128 { print("v128:",v.lo,":",v.hi); }
+            else if v.kind == wtype::ValKind.I32 { print("i32:",v.lo); }
+            else if v.kind == wtype::ValKind.I64 { print("i64:",v.lo); }
+            else if v.kind == wtype::ValKind.F32 { print("f32:",v.lo); }
+            else if v.kind == wtype::ValKind.F64 { print("f64:",v.lo); }
+            else { exit(25); }
+        } else if op == "inspect-field" {
+            let index = number(word(line,at)) as i64;
+            let name = word(line,at);
+            let pos = wcomp::binding_index(inst.bindings,group,name,wcomp::CORE_FUNC,false);
+            if pos < 0 { exit(26); }
+            let func = s.funcs[inst.bindings.members[pos].index];
+            let ok = wcomp::with_exception_reference(inst,held,index) { slot =>
+                assert(slot == 0);
+                let collected = wcomp::collect_native_store(inst);
+                assert(wtype::err_is_ok(collected));
+                invoke_reference(s,inst,func.host_id,"pinned");
+            };
+            assert(ok && inst.native_pins.len == 0);
         } else if op == "get" {
             let pos = wcomp::binding_index(inst.bindings,group,word(line,at),wcomp::CORE_GLOBAL,false);
             if pos < 0 { exit(20); }
@@ -234,6 +267,7 @@ fn main() {
             if op == "inspect" {
                 let arg = if at < line.len { word(line,at) } else { "" };
                 invoke_reference(s,inst,func.host_id,arg);
+                if arg == "pinned" { inst.native_pins.clear(); }
                 continue;
             }
             s.stack.clear();
@@ -266,4 +300,6 @@ fn main() {
         } else { exit(11); }
     }
     wcomp::release_native(inst);
+    let _,live = wcomp::native_exception_tag(inst,held);
+    assert(!live);
 }

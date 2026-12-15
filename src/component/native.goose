@@ -41,6 +41,12 @@ fn release_native(inst: ComponentInstance&) {
     wwasi::release_fibers(fibers);
     let _ = wwasi::take_warm_stack(fibers.pool,0);
     inst.native_tags.clear();
+    inst.native_tag_ends.clear();
+    inst.native_tag_fields.clear();
+    inst.pending_exception = 0;
+    inst.exception_records.clear();
+    inst.exception_owner = 0;
+    inst.native_pins.clear();
     inst.native_layouts.clear();
     inst.gc_layouts.clear();
     inst.gc_fields.clear();
@@ -363,6 +369,7 @@ fn bind_native<H>(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentInstance&, i
         inst.native_busy[index] = false;
         activate_native(inst,previous);
         if s.budget.has_fuel { s.budget.fuel = binary::u64le(finished,232); }
+        if result == 255 { return runtime_error(record_native_exception(inst,pos)); }
         if result != 0 {
             if result == 0x7fff0001 && inst.error.kind != ComponentErrorKind.None { return inst.error; }
             return component_error(ComponentErrorKind.Runtime,wwasi::native_trap(result));
@@ -433,6 +440,17 @@ fn bind_native_with<Prepare,Initialize>(eng: wrt::Engine&, s: wrt::Store&, inst:
     for t in m.tags {
         tags.push(inst.native_tags.len as u32);
         inst.native_tags.push(inst.native_ids[entry.types+t.function]);
+        // fiber_link already records the ABI offset of each machine
+        // word. Keep the mapping from typed fields to those words.
+        let signature = m.subtypes[t.function];
+        var word: i64 = 0;
+        for i in signature.len1 {
+            let v = m.val_types[signature.start1+i];
+            let managed = waot::gc_compressed(m,wtype::StorageType { val_type: v, .. });
+            inst.native_tag_fields.push(NativeExceptionField { v.kind,word,managed });
+            word += if v.kind == wtype::ValKind.V128 { 2 } else { 1 };
+        }
+        inst.native_tag_ends.push(inst.native_tag_fields.len);
     }
     for tag,i in tags { wwasi::put32(f,bounds.tags+4*i,tag); }
     var fibers = native_fibers(inst);
@@ -644,6 +662,7 @@ fn native_export<H>(s: wrt::Store&, inst: ComponentInstance&, id: u32) -> wtype:
     inst.native_busy[ex.index] = nested;
     if inst.native_cross_calls || inst.native_heap != 0 { activate_native(inst,previous); }
     if s.budget.has_fuel { s.budget.fuel = binary::u64le(finished,232); }
+    if result == 255 { return record_native_exception(inst,at); }
     if result == (wwasi::FIBER_LIMIT as i64) {
         return wtype::err_new(wtype::ErrorKind.ResourceLimit,str("maximum concurrent stacks limit of ",inst.fiber_pool.limit," reached"));
     }
@@ -732,4 +751,76 @@ fn collect_native_store(inst: ComponentInstance&) -> wtype::Error {
     inst.native_cursor = binary::u64le(inst.native_frames,0);
     wwasi::fiber_sweep(fs,e.marked);
     return wtype::err_ok();
+}
+
+// A caught guest exception can outlive a call and move through other
+// modules. The record itself stays in a slab until release_native. The
+// collector rewrites its managed fields in place, so read on demand.
+var next_exception_owner: u64 = 1;
+
+fn record_native_exception(inst: ComponentInstance&, at: i64) -> wtype::Error {
+    let ptr = binary::u64le(inst.native_frames,at+128);
+    wwasi::put64(inst.native_frames,at+128,0);
+    inst.pending_exception = ptr;
+    var message: u8[>..] = [];
+    wwasi::append_native_exception(message,ptr);
+    return wtype::err_new(wtype::ErrorKind.Host,message);
+}
+
+fn take_pending_exception(inst: ComponentInstance&) -> NativeException, bool {
+    if inst.pending_exception == 0 { return NativeException {},false; }
+    if inst.exception_owner == 0 {
+        inst.exception_owner = next_exception_owner;
+        next_exception_owner += 1;
+    }
+    let ex = NativeException { inst.exception_owner,inst.exception_records.len };
+    inst.exception_records.push(inst.pending_exception);
+    inst.pending_exception = 0;
+    return ex,true;
+}
+
+fn native_exception_tag(inst: const ComponentInstance&, ex: NativeException) -> u32, bool {
+    if ex.owner == 0 || ex.owner != inst.exception_owner ||
+        ex.slot < 0 || ex.slot >= inst.exception_records.len { return 0,false; }
+    var data: u8[4] = [0;4];
+    if !wwasi::heap_copy(data,inst.exception_records[ex.slot],0) { return 0,false; }
+    let tag = binary::u32le(data,0);
+    return tag,tag < inst.native_tag_ends.len && tag < inst.fiber_tags.len;
+}
+
+fn read_exception_field(inst: const ComponentInstance&, ex: NativeException, index: i64,
+    managed: bool, data: u8[:]) -> wtype::ValKind, bool {
+    let tag,ok = native_exception_tag(inst,ex);
+    if !ok { return wtype::ValKind.I32,false; }
+    let start = if tag == 0 { 0 } else { inst.native_tag_ends[tag-1] };
+    if index < 0 || index >= inst.native_tag_ends[tag]-start { return wtype::ValKind.I32,false; }
+    let field = inst.native_tag_fields[start+index];
+    if managed != field.managed || (field.kind == wtype::ValKind.Ref && !managed) { return field.kind,false; }
+    let layout = inst.fiber_tags[tag];
+    let offset = inst.fiber_offsets[layout.offsets+field.word];
+    let size: i64 = if field.kind == wtype::ValKind.V128 { 16 } else { 8 };
+    if data.len < size { return field.kind,false; }
+    return field.kind,wwasi::heap_copy(data[..size],inst.exception_records[ex.slot]+(offset as u64),0);
+}
+
+fn native_exception_field(inst: const ComponentInstance&, ex: NativeException, index: i64) -> wtype::Value, bool {
+    var data: u8[16] = [0;16];
+    let kind,ok = read_exception_field(inst,ex,index,false,data);
+    if !ok { return wtype::Value {},false; }
+    let bits = binary::u64le(data,0);
+    if kind == wtype::ValKind.V128 { return wtype::val_v128(bits,binary::u64le(data,8)),true; }
+    return wwasi::native_value(kind,bits),true;
+}
+
+// Give the callback a root index, never a native address masquerading
+// as an interpreter reference. Collections update the root in place.
+fn with_exception_reference<Use>(inst: ComponentInstance&, ex: NativeException, index: i64) -> bool {
+    var data: u8[8] = [0;8];
+    let _,ok = read_exception_field(inst,ex,index,true,data);
+    if !ok { return false; }
+    let slot = inst.native_pins.len;
+    inst.native_pins.push(binary::u64le(data,0));
+    Use(slot);
+    inst.native_pins.resize(slot,0);
+    return true;
 }

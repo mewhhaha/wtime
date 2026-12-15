@@ -23,12 +23,8 @@ import wasi.store_collect;
 // ABI 5 records the outstanding exception on StoreState. Format it
 // before releasing the owning slab. An exception has no trap backtrace.
 fn append_command_failure(error: u8[>..]&, status: i64, frame: const u8[:]) {
-    error.append(native_trap(status));
-    if status == 255 {
-        error.append(" (0x");
-        store_hex(error,binary::u64le(frame,128));
-        error.push(')');
-    }
+    if status == 255 { append_native_exception(error,binary::u64le(frame,128)); }
+    else { error.append(native_trap(status)); }
 }
 
 fn native_start(m: const wdec::Module&, meta: const waot::StoreMeta&, code: const waot::StoreCode&,

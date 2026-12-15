@@ -294,6 +294,12 @@ fn invoke(s: u64, slot: u64, entry: u64, func: u64, args: u64, results: u64, deb
     if status == (wwasi::FIBER_LIMIT as i64) {
         return error(str("maximum concurrent stacks limit of ",load(eng+POOL_LIMIT)," reached"));
     }
+    if status == 255 {
+        var message: u8[>..] = [];
+        wwasi::append_native_exception(message,load(f+128));
+        save(f+128,0);
+        return error(message);
+    }
     if status != 0 { return error(wwasi::native_trap(status)); }
     return 0;
 }

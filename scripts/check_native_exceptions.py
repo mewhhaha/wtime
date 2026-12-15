@@ -37,7 +37,46 @@ def encode(cache, tmp, conf):
     return cases
 
 
-def compile_images(libpath, cases, directory):
+def payload_cases(root, tmp, conf):
+    # Keep the original module unchanged. A native peer supplies the tag
+    # and throwing import while the Goose host inspects uncaught payloads.
+    suite = (root / "tools/wtime-aot/host/tests/store_suite.rs").read_text()
+    original = suite.split("fn check_cross_module_exceptions(", 1)[1].split('r#"', 1)[1].split('"#', 1)[0]
+    assert 'export "throw_to_host"' in original
+    provider = """(module
+      (type $box (struct (field i32)))
+      (tag $other (param i32 (ref null $box)))
+      (tag $err (export "err_tag") (param i32 (ref null $box)))
+      (func (export "throw_from_host") (param i32)
+        (throw $err (local.get 0) (struct.new $box (i32.mul (local.get 0) (i32.const 100)))))
+      (func (export "read-box") (param (ref null $box)) (result i32)
+        (struct.get $box 0 (local.get 0))))"""
+    lifetime = (ROOT / "tests/fixtures/c-api/exception-lifetime.wast").read_text()
+    vector = lifetime.replace('(func $raise (param', '(func $raise (export "raise") (param')
+    vector = vector.replace('(tag $value (param', '(tag $value (export "value") (param')
+    assert '(export "value")' in vector and '(export "raise")' in vector
+    # Reading both halves through a different producer catches a reversed
+    # V128 layout even when matching throw and catch bugs cancel out.
+    catcher = """(module
+      (import "peer" "value" (tag $value (param i64 v128 i32)))
+      (import "peer" "raise" (func $raise (param i32)))
+      (func (export "catch") (result i32) (local $v v128)
+        (block $caught (result i64 v128 i32)
+          (try_table (catch $value $caught) (call $raise (i32.const 5)))
+          (unreachable))
+        drop
+        local.set $v
+        drop
+        (i32.add (i32.mul (i32x4.extract_lane 0 (local.get $v)) (i32.const 10))
+                 (i32x4.extract_lane 3 (local.get $v)))))"""
+    cases = {}
+    for name, wat in (("provider", provider), ("consumer", original), ("vector", vector), ("catcher", catcher)):
+        cases[name] = encode_script(Path(name), wat.encode(), tmp, conf, Counter())[:1]
+        assert cases[name][0][1] == "module"
+    return cases
+
+
+def compile_images(libpath, cases, directory, payloads):
     directory.mkdir()
     lib = bindings(libpath)
     err = c.c_void_p()
@@ -45,7 +84,7 @@ def compile_images(libpath, cases, directory):
     assert engine, message(lib, err)
     counts = Counter()
     try:
-        for script in cases.values():
+        for script in (*cases.values(), *payloads.values()):
             for line, op, form, file in script:
                 if not file:
                     continue
@@ -70,8 +109,8 @@ def compile_images(libpath, cases, directory):
                     lib.wtime_module_delete(mod)
     finally:
         lib.wtime_engine_delete(engine)
-    assert counts == Counter(compiled=15, rejected=14, compatibility=2), counts
-    print(f"{libpath}: 14 locked inputs and one fixture compiled, 14 rejected, 2 result tags accepted with stack switching")
+    assert counts == Counter(compiled=19, rejected=14, compatibility=2), counts
+    print(f"{libpath}: 14 locked inputs and five fixture modules compiled, 14 rejected, 2 result tags accepted with stack switching")
 
 
 def values(text):
@@ -147,9 +186,10 @@ def replay(tmp, client, cases):
             failures.append((name, p.returncode, len(results), len(expected), p.stderr[:300],
                              expected[len(results):len(results)+1]))
         for actual, (line, op, want) in zip(results, expected):
-            if not goose and op == "assert_exception" and re.fullmatch(
-                r"trap uncaught wasm exception \(0x[1-9a-f][0-9a-f]*\)", actual
-            ):
+            if op == "assert_exception":
+                assert re.fullmatch(
+                    r"trap uncaught wasm exception \(0x[1-9a-f][0-9a-f]*\)", actual
+                ), (host, name, line, actual)
                 actual = "trap uncaught wasm exception"
             if actual != want:
                 failures.append((name, line, want, actual))
@@ -158,6 +198,58 @@ def replay(tmp, client, cases):
     required = Counter(assert_return=50, assert_exception=18, assert_trap=2, module=12, assert_unlinkable=2, fixture=6)
     assert not failures and counts == required, (host, counts, failures[:12])
     print(f"{host} Store: 50 returns, 18 exceptions, 2 ordinary traps and 2 rejected links and lifetime fixture passed")
+
+
+def check_payloads(client, directory, cases, payloads):
+    def load(script):
+        return "instantiate\t" + str(directory / script[0][3].with_suffix(".cwasm").name)
+
+    def verify(*steps):
+        args = [client, "--allow-files", directory, "--", "--allow-precompiled"]
+        result = subprocess.run([*args, *(cmd for cmd, _ in steps)], capture_output=True, text=True, timeout=30)
+        lines = result.stdout.splitlines()
+        assert result.returncode == 0, (result.returncode, lines, result.stderr)
+        expected = [want for _, want in steps if want is not None]
+        assert len(lines) == len(expected), (lines, expected)
+        for actual, want in zip(lines, expected):
+            if want == "exception":
+                assert re.fullmatch(r"trap uncaught wasm exception \(0x[1-9a-f][0-9a-f]*\)", actual), actual
+            else:
+                assert actual == want, (lines, expected)
+
+    verify((load(cases["throw"]), "ok"), ("take", "none"),
+           ("invoke\tthrow-param-f32\t0\tf32:1084227584", "exception"),
+           ("take", "tag 2"), ("field\t0", "f32:1084227584"),
+           ("invoke\tthrow-param-f64\t0\tf64:4617315517961601024", "exception"),
+           ("invoke\tthrow-if\t1\ti32:0", "ok i32:0"), ("take", "tag 4"),
+           ("field\t0", "f64:4617315517961601024"), ("field\t1", "absent"))
+    verify((load(payloads["vector"]), "ok"), ("invoke\traise\t0\ti32:5", "exception"),
+           ("take", "tag 0"), ("invoke\tchurn\t0\ti32:20000", "ok"),
+           ("field\t0", "i64:40"), ("field\t1", "v128:8589934593:17179869187"),
+           ("field\t2", "i32:5"), ("take", "none"))
+    verify((load(payloads["provider"]), "ok"), ("register\thost", None),
+           (load(payloads["consumer"]), "ok"), ("invoke\tcatch_host_throw\t1\ti32:7", "ok i32:707"),
+           ("invoke\tcatch_guest_throw\t1\ti32:8", "ok i32:88"), ("take", "none"),
+           ("invoke\tthrow_to_host\t0\ti32:9", "exception"), ("take", "tag 1"),
+           ("field\t0", "i32:9"), ("collect", None), ("select\t0", None),
+           ("inspect-field\t1\tread-box", "ok i32:90"), ("take", "none"))
+    print("Goose Store: pending tag, scalar and vector payloads, imported tag and managed field across GC passed")
+
+
+def check_cross_catch(tmp, clients, payloads):
+    for throwing, catching in (("goose", "rust"), ("rust", "goose")):
+        provider = tmp / throwing / payloads["vector"][0][3].with_suffix(".cwasm").name
+        consumer = tmp / catching / payloads["catcher"][0][3].with_suffix(".cwasm").name
+        commands = [f"instantiate\t{provider}", "register\tpeer", f"instantiate\t{consumer}", "invoke\tcatch\t1"]
+        for client in clients:
+            if client.suffix == ".elf":
+                args, data = [client, "--allow-files", tmp, "--", "--allow-precompiled", *commands], None
+            else:
+                args, data = [client], "\n".join(commands) + "\n"
+            p = subprocess.run(args, input=data, capture_output=True, timeout=30, text=True)
+            assert p.returncode == 0 and p.stdout.splitlines() == ["ok", "ok", "ok i32:14"], (
+                throwing, catching, client, p.returncode, p.stdout, p.stderr)
+    print("Both Stores caught a vector in each mixed-compiler direction")
 
 
 def c_lifetime(library, image):
@@ -177,6 +269,7 @@ def c_lifetime(library, image):
         for name, params, count, want in (
             (b"read", [], 1, "indirect call type mismatch"),
             (b"save", [], 0, None),
+            (b"raise", [Val(0, 5)], 0, "exception"),
             (b"churn", [Val(0, 20000)], 0, None),
             (b"read", [], 1, None),
             (b"read", [], 1, None),
@@ -185,6 +278,9 @@ def c_lifetime(library, image):
             results = (Val * count)()
             status = lib.wtime_instance_call(store, inst, name, args, len(args), results, count)
             actual = message(lib, status)
+            if want == "exception":
+                assert re.fullmatch(r"uncaught wasm exception \(0x[1-9a-f][0-9a-f]*\)", actual or ""), (library, actual)
+                continue
             assert actual == want, (library, name, actual)
             if count and not want:
                 assert results[0].kind == 0 and results[0].bits == 49, name
@@ -208,16 +304,19 @@ def main():
     with tempfile.TemporaryDirectory() as work:
         tmp = Path(work).resolve()
         cases = encode(args.cache, tmp, args.conformance)
+        payloads = payload_cases(args.rust_store, tmp, args.conformance)
         clients = (build_store_client(args.rust_store, tmp, "simd"),
                    build_linux_test(tmp, "memory_links", args.goosew, args.wtime_aot))
         rust = args.rust_store / "tools/wtime-c-api/target/debug/libwtime_c_api.so"
         for name, library in (("rust", rust), ("goose", args.library)):
             directory = tmp / name
-            compile_images(library, cases, directory)
+            compile_images(library, cases, directory, payloads)
+            check_payloads(clients[1], directory, cases, payloads)
             for client in clients:
                 replay(directory, client, cases)
             for consumer in (rust, args.library):
-                c_lifetime(consumer, next(directory.glob("exception-lifetime-*.cwasm")))
+                c_lifetime(consumer, directory / payloads["vector"][0][3].with_suffix(".cwasm").name)
+        check_cross_catch(tmp, clients, payloads)
         # Swap just the provider of the imported throwing function and
         # its aliased tag. Exercise mixed-compiler calls in both directions.
         provider = cases["try_table"][0][3].with_suffix(".cwasm").name
