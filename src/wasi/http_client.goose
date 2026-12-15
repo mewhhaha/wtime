@@ -222,6 +222,11 @@ fn http_progress(ctx: Preview2&, key: u64) -> bool {
 }
 
 fn http_interest(ctx: Preview2&, key: u64, fds: u8[>..]&) {
+    if key == ctx.transport.key {
+        binary::write_u32le(fds,ctx.transport.fd as u32);
+        binary::write_u32le(fds,4);
+        return;
+    }
     let m = ctx.messages.get(key);
     if m {
         if m.exchange.streaming {

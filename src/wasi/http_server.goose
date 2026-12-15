@@ -231,6 +231,9 @@ fn http_dispatch_request(arena: Preview2&, peer: HttpPeer&, template: HttpTempla
         ctx.transport = HttpTransport { h2: peer.h2, reading: req.exchange.streaming, read_deadline: peer.deadline,
             fd: peer.fd, timeout_ns: options.write_timeout_ns, head: head, old: old, keep: peer.keep, .. };
         let err = http_respond(ctx,env,template,store,plan,request,response,options.limits);
+        // A partially transmitted chunk precedes any remaining body,
+        // trailers or final zero chunk returned by the handler.
+        if ctx.transport.outgoing.len != 0 { let _ = http_drain(ctx,true); }
         if ctx.transport.pending.len > 0 { http_put(arena,peer.pending,http_bytes(ctx,ctx.transport.pending)); }
         if ctx.transport.reading { peer.keep = false; }
         if ctx.epoch_expired {

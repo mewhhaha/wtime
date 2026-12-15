@@ -255,7 +255,13 @@ struct HttpTransport {
     committed: bool = false,
     failed: bool = false,
     fixed: i64 = -1,
+    // Body bytes already framed count toward the quota even while a
+    // partial send is waiting for the response socket to become writable.
     written: i64 = 0,
+    flush_requested: bool = false,
+    outgoing: HttpBuf = HttpBuf {},
+    sent: i64 = 0,
+    write_deadline: i64 = 0,
 }
 
 // Stream errors are owned resources. Their details must survive a drop of

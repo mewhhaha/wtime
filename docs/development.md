@@ -1428,7 +1428,17 @@ Use `--access-log` to print one line per request on stderr. The listener reports
 
 Run `python3 -B scripts/check_http_errors.py /path/to/rust-checkout` to compare response failures against Rust `2fe6f48`. The [test](../scripts/check_http_errors.py) instruments a temporary copy of the Rust integration client to print the payload before its helper discards it. It compares all seven codes and payloads, covering the 8,192-byte limit on fixed and chunked responses, the 512-byte header and trailer limits, an unsupported transfer coding, invalid UTF-8 and premature EOF. The original implementation matched one case. All seven now match. Separate embedding tests feed a chunk that crosses the request quota and check that read and skip errors retain the limit after dropping the input stream, consuming the trailer future and changing the host configuration. These last checks use the Goose host alone.
 
-Remaining HTTP work includes nonblocking flush progress, TLS, outbound HTTP/2, other error payloads and exact debug strings for underlying I/O failures. These checks cover part of the 52 functions.
+### Preview 2 HTTP response flushes
+
+On Linux x64 an attached HTTP/1.x response can have one partially sent frame. The [sender](../src/wasi/http_send.goose) remembers the next wire byte and the original write deadline. Subsequent flushes coalesce. A poll, a permit check or a blocking upload read advances the send. The next write permit stays at zero until the socket accepts the entire frame. Framed bytes count toward the guest’s quota even during a partial send. A handler that immediately finishes can still send one fixed-length response.
+
+In the Rust component host, `cargo test --locked --lib stalled_body_io_does_not_busy_spin_or_leak_wakers_and_tracks_flush_and_limits` passes. The [Goose embedding](../src/test_http_flush.goose) and [socket tests](../scripts/check_http.py) cover four cases in `scripts/test.py`.
+
+- With a full socket and a 16-byte quota, a 10-byte write withholds readiness through 32 flushes and then grants six bytes. A separate 64 KiB write forces a partial send. The reader checks both chunks byte for byte. Previously the host returned a six-byte permit before draining the first chunk.
+- A client withholds its last two upload bytes until it receives the first 64 KiB response chunk. Previously the read timed out after five seconds with no response bytes. Both directions now complete.
+- When the client never reads, a 500 ms deadline wakes the writer with a stream error. The test allows three seconds for the process to exit.
+
+The Goose tests observe readiness, deadlines and wire bytes. Rust also checks internal wake counts. Goose advances writes during host calls and in the handler’s final send. There is no independent writer while the guest computes. Remaining HTTP work includes nonblocking HTTP/2 flush progress, TLS, outbound HTTP/2, other error payloads and exact debug strings for underlying I/O failures. These checks cover part of the 52 functions.
 
 ## WASI Preview 3 and asynchronous component calls
 

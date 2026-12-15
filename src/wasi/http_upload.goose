@@ -4,6 +4,7 @@ import os;
 import wasi.context;
 import wasi.h2_transport;
 import wasi.http_fields;
+import wasi.http_send;
 import wasi.http_wire;
 import wasi.native;
 import wasi.socket_io;
@@ -24,13 +25,19 @@ fn http_upload(ctx: Preview2&, m: HttpMessage&, blocking: bool) -> bool {
         m.exchange.consumed += m.body.len;
         m.body.len = 0;
         m.pos = 0;
-        let left = io_deadline(ctx,tx.read_deadline)-clock_ns();
+        // A client may wait for a flushed response chunk before sending
+        // the next request bytes. Service both directions on this fd.
+        let writing = blocking && tx.key != 0 && !http_output_ready(ctx,tx.key);
+        let deadline = io_deadline(ctx,tx.read_deadline);
         let n = native_recv(tx.fd,data,empty);
         if n == -4 { continue; }
         if n == -11 {
-            if left <= 0 { code = 9; break; }
+            let now = clock_ns();
+            if now >= deadline { code = 9; break; }
             if !blocking { return false; }
-            let rc = wait_socket(tx.fd,1,if left > 1000000000 { 1000 } else { (left+999999)/1000000 });
+            let left = (if writing && tx.write_deadline < deadline { tx.write_deadline } else { deadline })-now;
+            if left <= 0 { continue; }
+            let rc = wait_socket(tx.fd,if writing { 5 } else { 1 },if left > 1000000000 { 1000 } else { (left+999999)/1000000 });
             if rc < 0 && rc != -4 { code = 35; break; }
             continue;
         }

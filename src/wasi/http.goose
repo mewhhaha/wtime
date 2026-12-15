@@ -32,10 +32,10 @@ fn http_write(ctx: Preview2&, key: u64, data: const u8[:]) -> i64 {
 }
 
 fn http_pollable(ctx: Preview2&, inst: wcomp::ComponentInstance&, key: u64,
-    out: wcomp::ComponentVal&, future: bool = false) -> wcomp::ComponentError {
+    out: wcomp::ComponentVal&, track: bool = false) -> wcomp::ComponentError {
     let m = ctx.messages.get(key);
     if m {
-        if m.exchange.streaming || future {
+        if m.exchange.streaming || track {
             let h, err = wcomp::new_host_own(inst.resources,ctx.pollable,ctx.http.wait,key);
             if err.kind != wcomp::ComponentErrorKind.None { return err; }
             m.refs += 1;

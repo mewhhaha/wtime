@@ -854,6 +854,51 @@ def check_options(harness):
     print("  [PASS] HTTP concurrent clients, per-connection and total caps, Expect and header quotas")
 
 
+def check_output_flush(harness):
+    """Keep the response socket stalled while the guest rechecks its permit."""
+    header = b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n"
+    for mode in ("full", "poll", "upload", "deadline"):
+        tx, rx = socket.socketpair()
+        with tx, rx:
+            tx.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
+            tx.setblocking(False)
+            rx.settimeout(8)
+            prefix = header + b"10000\r\n" + b"a" * 65536 + b"\r\n"
+            if mode == "full":
+                # Match the original 10-byte flush and 16-byte quota
+                # with a socket that cannot accept even the headers.
+                filled = 0
+                try:
+                    while True:
+                        filled += tx.send(b"." * 4096)
+                except BlockingIOError:
+                    pass
+                prefix = b"." * filled + header + b"a\r\n" + b"a" * 10 + b"\r\n"
+            cmd = [harness, "--allow-files", GUESTS, "--", GUESTS / "http-client.wasm", mode]
+            with subprocess.Popen(cmd, stdin=tx, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+                tx.close()
+                try:
+                    if mode != "upload":
+                        assert select.select([proc.stdout], [], [], 4)[0], "flush blocked before the reader started"
+                        marker = proc.stdout.readline()
+                        if marker != b"stalled\n":
+                            raise AssertionError((marker, proc.communicate(timeout=2)))
+                    if mode != "deadline":
+                        with rx.makefile("rb") as stream:
+                            wire = stream.read(len(prefix))
+                            if mode == "upload" and wire == prefix:
+                                rx.sendall(b"ok")
+                            wire += stream.read()
+                    result = proc.communicate(timeout=3)
+                    assert proc.returncode == 0 and result == (b"", b""), (mode, result)
+                    if mode != "deadline":
+                        assert wire == prefix + b"6\r\nabcdef\r\n", (mode, len(wire), wire[:100], wire[-32:])
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+    print("  [PASS] Preview 2 HTTP output backpressure, pollable readiness and flush progress")
+
+
 def check_client(harness):
     """Run the same outbound exchanges as reactor_http_tls and remediation_regressions."""
     def read(conn, method, path):

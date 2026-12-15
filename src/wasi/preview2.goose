@@ -331,15 +331,26 @@ fn p2_output(ctx: Preview2&, inst: wcomp::ComponentInstance&, id: u32, args: con
     }
     let entry = ctx.outputs.get(key);
     if entry {
-        if id == P2_OUT_SUBSCRIBE && (entry.file.fd >= 0 || entry.http != 0) { return p2_handle(inst, result, ctx.pollable, ctx.own_poll, 0); }
+        if id == P2_OUT_SUBSCRIBE && entry.http != 0 { return http_pollable(ctx,inst,entry.http,result,true); }
+        if id == P2_OUT_SUBSCRIBE && entry.file.fd >= 0 { return p2_handle(inst, result, ctx.pollable, ctx.own_poll, 0); }
         if id == P2_OUT_SUBSCRIBE { return p2_stdio_pollable(ctx, inst, result, entry.stream as u64); }
         if entry.http == 0 && !take_bridge(ctx) { return bridge_limit(ctx); }
         if entry.http != 0 {
             let msg = ctx.messages.get(entry.http);
             if msg {
                 if !msg.finished && id == P2_CHECK_WRITE {
+                    if !http_output_ready(ctx,entry.http) {
+                        entry.permit = 0;
+                        result = wcomp::variant_value(inst,ctx.check_result,0,wcomp::ComponentVal { ty: wcomp::U64, .. });
+                        return wcomp::ComponentError {};
+                    }
                     let left = http_remaining(ctx,entry.http,msg);
-                    entry.permit = if left <= 0 { 0 } else if left > 65536 { 65536 } else { left as u64 };
+                    var space: i64 = 65536;
+                    let tx = &ctx.transport;
+                    if tx.key == entry.http && !tx.h2 && !tx.head && msg.status != 204 && msg.status != 304 {
+                        space -= msg.body.len;
+                    }
+                    entry.permit = if left <= 0 || space <= 0 { 0 } else if left > space { space as u64 } else { left as u64 };
                     if ctx.transport.key == entry.http && (left <= 0 || ctx.transport.failed) {
                         return stream_failed(ctx,inst,result,ctx.check_result,if left <= 0 { -27 } else { -32 },0,entry.http);
                     }
@@ -376,8 +387,8 @@ fn p2_output(ctx: Preview2&, inst: wcomp::ComponentInstance&, id: u32, args: con
         let blocking = id == P2_WRITE_FLUSH || id == P2_ZEROES_FLUSH || id == P2_FLUSH;
         if id == P2_FLUSH || id == P2_ASYNC_FLUSH {
             entry.permit = 0;
-            if blocking && entry.http != 0 {
-                let rc = http_flush(ctx,entry.http);
+            if entry.http != 0 {
+                let rc = if blocking { http_flush(ctx,entry.http) } else { http_request_flush(ctx,entry.http) };
                 if rc < 0 { return stream_failed(ctx,inst,result,ctx.write_result,rc,0,entry.http); }
             }
             if socket != 0 {
@@ -541,13 +552,16 @@ fn p2_splice(ctx: Preview2&, s: wrt::Store&, inst: wcomp::ComponentInstance&, bl
             if e.kind != wcomp::ComponentErrorKind.None || result.bits != 0 { return e; }
             // The permit is internal. Do not retain its payload on retries.
             inst.children.resize(start,wcomp::ComponentVal {});
-            if permit > 0 || want == 0 || !blocking || dst.http != 0 {
+            if permit > 0 || want == 0 || !blocking || (dst.http != 0 && ctx.transport.key != dst.http) {
                 if want > permit { want = permit; }
                 break;
             }
             if epoch_expired(ctx) { return epoch_error(); }
             if s.cancelled { return wcomp::component_error(wcomp::ComponentErrorKind.Runtime,"execution cancelled during splice"); }
-            if socket != 0 {
+            if dst.http != 0 {
+                let rc = http_flush(ctx,dst.http);
+                if rc < 0 { return stream_failed(ctx,inst,result,ctx.check_result,rc,0,dst.http); }
+            } else if socket != 0 {
                 let rc = tcp_write(ctx,socket,"",true,true);
                 if rc < 0 { return stream_failed(ctx,inst,result,ctx.check_result,rc,0,dst.http); }
             } else { let _ = stdio_poll(1 << dst.stream,10); }
@@ -625,12 +639,20 @@ fn p2_poll(ctx: Preview2&, s: wrt::Store&, inst: wcomp::ComponentInstance&, id: 
         if s.cancelled { return wcomp::component_error(wcomp::ComponentErrorKind.Runtime, "execution cancelled during poll"); }
         sockets.resize(base,0);
         var http_ready = false;
+        // A handler can wait on a timer or on request data while a
+        // response flush is outstanding. Drive it once per poll cycle.
+        let output = ctx.transport.key;
+        var writable = true;
+        if output != 0 {
+            writable = http_output_ready(ctx,output);
+            if !writable { http_interest(ctx,output,sockets); }
+        }
         for i in count {
             let k = events[i].http;
             if k != 0 {
-                events[i].done = http_progress(ctx,k);
+                events[i].done = if k == output { writable } else { http_progress(ctx,k) };
                 if events[i].done { http_ready = true; }
-                else { http_interest(ctx,k,sockets); }
+                else if k != output { http_interest(ctx,k,sockets); }
             }
         }
         let immediate = http_ready || id == P2_READY || (timer && now >= earliest);

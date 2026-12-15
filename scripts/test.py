@@ -73,6 +73,7 @@ def test_preview2_http(tmp: Path, goosew: str, bootstrap: str) -> None:
     check_http.check_contexts(elf)
     check_http.check_many_clients(elf)
     check_http.check_client(elf)
+    check_http.check_output_flush(build_linux_test(tmp, "http_flush", goosew, bootstrap))
     root = ROOT / "tests/fixtures/wasi"
     cases = {
         "/plain": b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\nhello-plain",
