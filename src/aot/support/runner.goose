@@ -564,7 +564,7 @@ export fn wt_cache_entry(dir: i64, ptr: i64, len: i64, src: i64, size: i64) -> i
     for i in ext.len { name[len+i] = ext[i]; }
     if size != 0 {
         guest_check(src,size);
-        return if atomic_replace(dir,name,src,size,true) { 0 } else { -1 };
+        return if atomic_replace(dir,name,src,size,true) == 0 { 0 } else { -1 };
     }
     let fd = sys_openat(dir,name,0xa0800,0);
     if fd < 0 { return fd; }
@@ -689,18 +689,29 @@ export fn wt_view(op: i64, base: i64, n: i64, arg: i64) -> i64 {
 // The CLI launcher grants the full filesystem. Preserve the kernel's
 // path and errno semantics in that case, including /dev/stdin, symlinks
 // and parent components. A narrower grant still uses the shared resolver.
-fn cli_open(ptr: i64, len: i64) -> i64 {
+fn cli_open(ptr: i64, len: i64, parent: bool = false) -> i64 {
     let root = grant_fd(0);
     if root < 0 { return -13; }
     var path: u8[4096] = [0; 4096];
+    let flags: i64 = if parent { 0x290000 } else { 0x80000 };
     if descriptor_path(root,path) != 1 || path[0] != '/' {
-        return open_path(ptr,len,false,0x80000,0);
+        if parent && len == 0 {
+            let n = sys_cwd(path);
+            if n <= 0 { return -13; }
+            return open_granted(path, n - 1, flags, 0, false);
+        }
+        return open_path(ptr, len, parent, flags, 0);
     }
     if len < 0 || len >= path.len { return -36; }
-    guest_copy(ptr,path[..len]);
-    for i in len { if path[i] == 0 { return -22; } }
-    path[len] = 0;
-    var how: i64[3] = [0x80000,0,0];
+    if parent && len == 0 {
+        path[0] = '.';
+        path[1] = 0;
+    } else {
+        guest_copy(ptr, path[..len]);
+        for i in len { if path[i] == 0 { return -22; } }
+        path[len] = 0;
+    }
+    var how: i64[3] = [flags, 0, 0];
     return sys_openat2(-100,path,how,24);
 }
 
@@ -731,6 +742,39 @@ export fn wt_cli_input(ptr: i64, len: i64, limit: i64, control: i64) -> i64 {
     }
     let _ = sys_close(fd);
     return -27;
+}
+
+// Keep the parent descriptor open across creation, fsync and rename.
+// Preserve a trailing slash for the kernel's directory check at rename.
+export fn wt_command_output(ptr: i64, len: i64, src: i64, size: i64) -> i64 {
+    guest_check(ptr, len);
+    guest_check(src, size);
+    charge_output(size);
+    if len <= 0 { return 2; }
+    if len >= 4096 { return 36; }
+    var path: u8[4096] = [0; 4096];
+    guest_copy(ptr, path[..len]);
+    var end = len;
+    while end > 0 && path[end - 1] == '/' { end -= 1; }
+    if end == 0 { return 0x2000 + 16; }
+    var start = end;
+    while start > 0 && path[start - 1] != '/' { start -= 1; }
+    let dir = cli_open(ptr, start, true);
+    if dir < 0 { return -dir; }
+    var name: u8[256] = [0; 256];
+    let count = end - start;
+    if count >= name.len || (end < len && count + 1 == name.len) {
+        let _ = sys_close(dir);
+        return 0x2000 + (if count >= name.len { 36 } else { 20 });
+    }
+    for i in count {
+        if path[start + i] == 0 { let _ = sys_close(dir); return 0x2000 + 22; }
+        name[i] = path[start + i];
+    }
+    if end < len { name[count] = '/'; }
+    let status = atomic_replace(dir, name, src, size);
+    let _ = sys_close(dir);
+    return status;
 }
 
 // Apply a single Wasm atomic operation to one naturally aligned lane.

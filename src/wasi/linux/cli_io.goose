@@ -14,3 +14,5 @@ fn cli_write(data: const u8[:]) -> i64 {
     }
     return 0;
 }
+
+extern fn command_output(path: const u8[:], data: const u8[:]) -> i64 = "wt_command_output";

@@ -14,3 +14,7 @@ fn cli_write(data: const u8[:]) -> i64 {
     write_stdout(data);
     return 0;
 }
+
+fn command_output(path: const u8[:], data: const u8[:]) -> i64 {
+    return if write_file_atomic(path, data) { 0 } else { -1 };
+}

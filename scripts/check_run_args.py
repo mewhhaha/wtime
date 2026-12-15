@@ -71,8 +71,46 @@ def check(args, tmp):
             assert expected[0] == int(path in ("missing/../ok", "/dev/null")), (path, expected)
             compared += 1
         print(f"Matched {compared} Linux command, component and plug input cases.")
+        check_output(tmp, rust, runner)
     if args.strict_usage and complete != len(inputs):
         raise SystemExit(1)
+
+
+def check_output(tmp, rust, runner):
+    import resource
+    import signal
+
+    def limit_output():
+        # Force a partial write followed by EFBIG in the child process.
+        resource.setrlimit(resource.RLIMIT_FSIZE, (1, 1))
+        signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+
+    (tmp / "directory").mkdir()
+    dst = tmp / "output"
+    dst.write_bytes(b"old")
+    paths = ("missing/new", "invalid/output", "directory", "loop/file", "x" * 257,
+             "directory/", "new/", ".", "ok/../file", "missing/dir/new", "absent/../file")
+    entries = set(tmp.iterdir())
+    for cmd, src in (("compile", "ok"), ("compose", "component")):
+        def run(tool, path, source=src, limited=False):
+            p = subprocess.run([tool, cmd, source, "-o", path], cwd=tmp, capture_output=True,
+                               preexec_fn=limit_output if limited else None, timeout=15)
+            assert set(tmp.iterdir()) == entries and not list((tmp / "directory").iterdir())
+            return p.returncode, p.stdout, p.stderr
+
+        for path in paths:
+            expected = run(rust, path)
+            assert expected[0] == 1 and run(runner, path) == expected, (cmd, path, expected)
+        expected = run(rust, dst.name, limited=True)
+        assert expected[0] == 1 and b"failed to write" in expected[2]
+        assert run(runner, dst.name, limited=True) == expected and dst.read_bytes() == b"old"
+        for tool in (rust, runner):
+            assert run(tool, dst.name, "invalid")[0] == 1 and dst.read_bytes() == b"old"
+            with dst.open("rb") as old:
+                assert run(tool, dst.name)[0] == 0
+                assert old.read() == b"old" and dst.read_bytes() not in (b"", b"old")
+            dst.write_bytes(b"old")
+    print("Matched 24 Linux output failures and verified cleanup and atomic replacement")
 
 
 if __name__ == "__main__":

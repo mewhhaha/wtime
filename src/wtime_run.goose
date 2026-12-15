@@ -47,6 +47,18 @@ fn read_command_input(path: const u8[:], data: u8[>..]&, msg: u8[>..]&, plug: bo
     return false;
 }
 
+fn write_command_output(path: const u8[:], data: const u8[:], msg: u8[>..]&) {
+    let status = wwasi::command_output(path, data);
+    if status == 0 { return; }
+    if status < 0 { format(msg, "failed to write \x60", path, "\x60"); return; }
+    let stage = status >> 12;
+    let action = if stage == 0 { "create temporary output for" }
+        else if stage == 1 { "write" } else if stage == 2 { "commit" }
+        else { "create exclusive temporary output for" };
+    format(msg, "failed to ", action, " \x60", path, "\x60: ");
+    wwasi::cli_os_error(msg, -(status & 0xfff));
+}
+
 fn main() {
     let argv = args();
     if argv.len < 2 { usage_error("missing <module.wasm> argument"); return; }
@@ -643,6 +655,7 @@ fn compile_command(argv: u8[:][:]) {
         } else if arg == "-o" || arg == "--output" {
             i += 1;
             if i == argv.len { format(msg,"missing value for ",arg); break; }
+            if argv[i].len == 0 { format(msg, "empty value for ", arg); break; }
             if starts_with(argv[i],"-") {
                 format(msg,"missing value for ",arg," (got option \x60",argv[i],"\x60; use \x60",arg,"=",argv[i],"\x60 for a dash-prefixed path)");
                 break;
@@ -679,13 +692,13 @@ fn compile_command(argv: u8[:][:]) {
         } else if (compose || plugs.len > 0) && !compose_input(argv,path,plugs,raw,msg) {
             // Preserve the destination on any composition failure.
         } else if compose {
-            if !write_file_atomic(dest,raw) { format(msg,"failed to write \x60",dest,"\x60"); }
+            write_command_output(dest, raw, msg);
         } else {
             var out: u8[>..] = [];
             var error: u8[>..] = [];
             if !wcomp::compile_artifact(raw,profile,out,error,cache) {
                 format(msg,"failed to compile \x60",path,"\x60: ",error);
-            } else if !write_file_atomic(dest,out) { format(msg,"failed to write \x60",dest,"\x60"); }
+            } else { write_command_output(dest, out, msg); }
         }
     }
     if msg.len > 0 {

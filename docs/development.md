@@ -1686,6 +1686,8 @@ At Rust revision `2fe6f48`, the reference passes 9/9. Goose passes 7/9, includin
 
 The same comparison runs 42 additional input cases on Linux. Before sharing the CLI reader, 31 of the first 36 differed, including missing files, non-directory parents, symlink loops, long names and invalid composition inputs. The six other cases check regular files, symlinks, pipes, parent components and empty input. All 42 match status and both output streams. The private x64 runner takes explicit filesystem grants from the launcher. Only the standalone CLI takes bare guest arguments.
 
+The comparison also checks `compile` and `compose` output on Linux x64. All 22 path errors and both partial writes match Rust in exit status, stdout and stderr. A one-byte file size limit forces each partial write in a child process. The test checks for leftover temporary files, verifies that failed writes and invalid inputs preserve the destination, and holds the old file open across a successful replacement. The Linux runner distinguishes failures during creation, writing and commit. The direct bootstrap executable and other hosts still return a generic write error.
+
 ### WASI threads in core commands
 
 For raw core Wasm, `wtime-run` detects `wasi.thread-spawn` and checks the signature of `wasi_thread_start`. Use `--max-threads N` to change the default limit of 64 live children. Spawns beyond the limit return -1. Imported shared memories and file descriptors are shared across the group. Each child has its own instance, globals, arguments and fuel allowance. A normal return joins outstanding children. An exit or trap ends the group.
