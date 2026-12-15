@@ -566,7 +566,7 @@ fn x64_compile_func_body(
         if ip < skip_until { continue; }
         if !hr_active && ip != hr_done_ip && vs_active && steps.len == 0 && !spectre && !store && !recording && !controls && roles.len > 1 && m.insns[ip].opcode == 0x03 {
             let v_hr = vs;
-            if v_hr && hr_plan_loop(m, body_idx, ip, roles, hr) && (hr.is_counted || hr.head_cond_start >= 0) {
+            if v_hr && hr_load_pre_plan(a.pre_hr_words, body_idx, ip, hr) && (hr.is_counted || hr.is_direct_limit || hr.head_cond_start >= 0) {
                 var span_offs: i32[>..] = [];
                 var span_ok = true;
                 for sp in hr.spans {
@@ -670,7 +670,7 @@ fn x64_compile_func_body(
         if v_st && vs_active && steps.len == 0 {
             if hr_active {
                 let rel = ip - hr_base;
-                if !hr.is_counted && hr.head_cond_start >= 0 && rel == hr.head_cond_start {
+                if !hr.is_counted && !hr.is_direct_limit && hr.head_cond_start >= 0 && rel == hr.head_cond_start {
                     vs_emit_hr_head_if(a, v_st, offsets, hr, blocks);
                     skip_until = hr_base + hr.head + 1;
                     continue;
@@ -1949,7 +1949,7 @@ fn x64_compile_func(
             let cs_traps = cold_stubs;
             var allow_ct = false;
             if cs_traps { allow_ct = cs_traps.allow_traps && !recording && !debug_info && !spectre; }
-            vs_init(vs, m, body_idx, total_locs, fn_ty.len1, offs, min_mem0, !host_tail && !pgo_mixed && !recording, roles, allow_ct, guard_funcs, fast_lbls, !store);
+            vs_init(vs, m, body_idx, total_locs, fn_ty.len1, offs, min_mem0, !host_tail && !pgo_mixed && !recording, roles, allow_ct, guard_funcs, fast_lbls, !store, a.pre_hr_words);
             return x64_compile_func_body(a, m, body_idx, func_lbls, traps, guards, dispatch, pgo, vector_globals,
                 store_stack_trap, fuel_trap, costs, spectre, interrupt_exit, store_slots, segments, canon_count,
                 alloc_fail, field_offsets, inline_body, library_stack_trap, debug_info, guard_funcs, cold_stubs,
@@ -1986,7 +1986,7 @@ fn x64_compile_func(
         let cs_traps2 = cold_stubs;
         var allow_ct2 = false;
         if cs_traps2 { allow_ct2 = cs_traps2.allow_traps && !recording && !debug_info && !spectre; }
-        vs_init(vs, m, body_idx, total_locs, fn_ty.len1, offsets, min_mem0, !host_tail && !pgo_mixed && !recording, roles, allow_ct2, guard_funcs, fast_lbls, !store);
+        vs_init(vs, m, body_idx, total_locs, fn_ty.len1, offsets, min_mem0, !host_tail && !pgo_mixed && !recording, roles, allow_ct2, guard_funcs, fast_lbls, !store, a.pre_hr_words);
         return x64_compile_func_body(a, m, body_idx, func_lbls, traps, guards, dispatch, pgo, vector_globals,
             store_stack_trap, fuel_trap, costs, spectre, interrupt_exit, store_slots, segments, canon_count,
             alloc_fail, field_offsets, inline_body, library_stack_trap, debug_info, guard_funcs, cold_stubs,
@@ -2475,8 +2475,8 @@ fn x64_link_support(a: X64Asm&, bytes: const u8[:], traps: X64Traps, exit_lbl: i
     return wtype::err_ok();
 }
 
-fn compile_x64_elf(m: const wdec::Module&, cdylib: bool, guards: bool, support: const u8[:], process_lib: const u8[:], pgo: Pgo&?, out: u8[>..]&, spectre: bool = false, debug_info: bool = false, small: bool = false) -> wtype::Error {
-    compile_x64_with_linker(m,cdylib,guards,support,process_lib,pgo,out,"","",spectre,debug_info,small,null) { asm, module, imp, trap, init, functions => -1 as i64 }
+fn compile_x64_elf(m: const wdec::Module&, cdylib: bool, guards: bool, support: const u8[:], process_lib: const u8[:], pgo: Pgo&?, out: u8[>..]&, spectre: bool = false, debug_info: bool = false, small: bool = false, pre_hr: const u64[:] = []) -> wtype::Error {
+    compile_x64_with_linker(m,cdylib,guards,support,process_lib,pgo,out,"","",spectre,debug_info,small,null,pre_hr) { asm, module, imp, trap, init, functions => -1 as i64 }
 }
 
 fn compile_x64_elf_parallel(m: const wdec::Module&, guards: bool, support: const u8[:], process_lib: const u8[:], blobs: const X64ParallelBlobs&, out: u8[>..]&) -> wtype::Error {
@@ -3111,11 +3111,12 @@ fn compile_x64_after_imports(
 fn compile_x64_with_linker<Bind>(m: const wdec::Module&, cdylib: bool, guards: bool,
     support: const u8[:], process_lib: const u8[:], pgo: Pgo&?, out: u8[>..]&,
     direct_name: const u8[:], direct_code: const u8[:], spectre: bool, debug_info: bool = false, small: bool = false,
-    pblobs: const X64ParallelBlobs&? = null) -> wtype::Error {
+    pblobs: const X64ParallelBlobs&? = null, pre_hr: const u64[:] = []) -> wtype::Error {
     let embedding = direct_code.len > 0;
     let library = cdylib && !embedding;
     let needs_sup = x64_needs_support(m, cdylib, embedding, library);
     var a = X64Asm {};
+    if pre_hr.len > 0 { a.pre_hr_words.append(pre_hr); }
 
     // Allocate labels for all functions (imports + defined)
     let total_funcs: i64 = wdec::mod_total_funcs(m);

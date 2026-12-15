@@ -148,6 +148,7 @@ root struct X64Asm {
     leaves: X64Leaf[>..] = [],
     leaf_code: u8[>..] = [],
     leaf_fixups: X64Fixup[>..] = [],
+    pre_hr_words: u64[>..] = [],
 }
 
 // Branches inside a leaf retain their displacements. References to shared

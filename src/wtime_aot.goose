@@ -13,6 +13,7 @@ import aot.options;
 import aot.pgo;
 import aot.elf;
 import aot.x64_codegen;
+import aot.c_host_range;
 import aot.x64_parallel;
 import aot.library;
 import aot.a64_codegen;
@@ -209,7 +210,11 @@ fn run_aot_compile(
     var artifact: u8[>..] = [];
     var ce = wtype::err_ok();
     if backend == "x64" {
-        ce = waot::compile_x64_elf(m, cdylib, guards, NUMBER_SUPPORT, PROCESS_SUPPORT, pgo, artifact, spectre, options.debug, options.small);
+        var pre_hr: u64[>..] = [];
+        if cdylib && !spectre && m.memories.len > 1 {
+            waot::chr_precompute_x64_plans(m, pre_hr);
+        }
+        ce = waot::compile_x64_elf(m, cdylib, guards, NUMBER_SUPPORT, PROCESS_SUPPORT, pgo, artifact, spectre, options.debug, options.small, pre_hr);
     } else if backend == "aarch64" {
         let pg_a64 = pgo;
         if pg_a64 {
@@ -223,7 +228,7 @@ fn run_aot_compile(
         if is_build {
             if !env("WTIME_C_STAGE",dir) || dir.len==0 { fail_aot(1,"missing C staging directory"); }
         } else { dir.append(out_path); }
-        ce=waot::compile_c99(m,dir,spectre);
+        ce=waot::compile_c99(m,dir,guards,spectre);
         if !wtype::err_is_ok(ce) {
             if is_build {
                 var msg: u8[>..]=[];
@@ -354,7 +359,7 @@ fn run_with_cache(
     var tag: u8[>..] = [];
     // Native x64 owns a moving GC heap. ARM64 now emits scalar and vector numeric operations.
     let revision = if backend == "x64" { "/21/" }
-        else if backend == "aarch64" { "/21/" } else if backend=="c" { "/7/" } else { "/8/" };
+        else if backend == "aarch64" { "/21/" } else if backend=="c" { "/8/" } else { "/8/" };
     format(tag, WTIME_AOT_VERSION, revision, backend, "/", profile, "/", cdylib,
         "/", guards, "/", spectre, "/", flat, "/", init_export.len, "/", init_export, "/");
     let pg = pgo;

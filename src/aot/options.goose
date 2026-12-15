@@ -209,7 +209,9 @@ fn parse_options(argv: u8[:][:], start: i64, o: Options&) {
         option_error(build,2,"--incremental requires --baseline without PGO or Spectre mitigations");
     }
     if build && o.baseline && o.backend!="x64" { option_error(true,2,"--baseline requires --backend x64"); }
-    if o.guards && !native { option_error(build,2,"--guard-pages is only supported with --backend x64 or --backend aarch64"); }
+    if o.guards && !native && o.backend != "c" {
+        option_error(build,2,"--guard-pages is only supported with --backend c, --backend x64 or --backend aarch64");
+    }
     if o.guards && o.spectre { option_error(build,2,"--guard-pages cannot be combined with --spectre-mitigations"); }
     if o.generate>0 && o.profile>0 { option_error(build,2,"--pgo-gen and --pgo-use cannot be used together"); }
     if !native && (o.generate>0 || o.profile>0) {

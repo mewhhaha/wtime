@@ -53,6 +53,54 @@ static int status(uint8_t code, uint8_t *trap) {
     return code == 19 ? 2 : 1;
 }
 
+#ifdef WT_GUARD_ACTIVE
+typedef struct {
+    sigjmp_buf env;
+    volatile uintptr_t base;
+    volatile sig_atomic_t active;
+} WtGuardFrame;
+static __thread WtGuardFrame wt_guard_tls;
+static struct sigaction wt_prev_segv;
+static struct sigaction wt_prev_bus;
+static pthread_once_t wt_guard_once = PTHREAD_ONCE_INIT;
+
+static void wt_guard_handler(int sig, siginfo_t *info, void *uc) {
+    if (wt_guard_tls.active && info != NULL) {
+        uintptr_t base = wt_guard_tls.base;
+        uintptr_t fa = (uintptr_t)info->si_addr;
+        if (fa >= base && fa < base + (uintptr_t)WT_GUARD_SPAN) {
+            wt_guard_tls.active = 0;
+            siglongjmp(wt_guard_tls.env, 1);
+        }
+    }
+    const struct sigaction *prev = (sig == SIGBUS) ? &wt_prev_bus : &wt_prev_segv;
+    if ((prev->sa_flags & SA_SIGINFO) && prev->sa_sigaction != NULL) {
+        prev->sa_sigaction(sig, info, uc);
+        return;
+    }
+    if (prev->sa_handler == SIG_IGN) return;
+    if (prev->sa_handler != SIG_DFL && prev->sa_handler != NULL) {
+        prev->sa_handler(sig);
+        return;
+    }
+    struct sigaction dfl;
+    memset(&dfl, 0, sizeof(dfl));
+    dfl.sa_handler = SIG_DFL;
+    sigaction(sig, &dfl, NULL);
+    raise(sig);
+}
+
+static void wt_guard_install_once(void) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_sigaction = wt_guard_handler;
+    sa.sa_flags = SA_SIGINFO | SA_NODEFER;
+    sigemptyset(&sa.sa_mask);
+    (void)sigaction(SIGSEGV, &sa, &wt_prev_segv);
+    (void)sigaction(SIGBUS, &sa, &wt_prev_bus);
+}
+#endif
+
 static uint8_t invoke(Ctx *ctx, Fn run, V *args) {
     if (!ctx->depth) ctx->floor = stack_floor();
     if (ctx->depth > 16 || !room(ctx,0)) return 8;
@@ -60,7 +108,26 @@ static uint8_t invoke(Ctx *ctx, Fn run, V *args) {
     ctx->host_fp = fp_get();
     ++ctx->depth;
     fp_set(GUEST_MODE);
-    uint8_t code = run(ctx,args);
+    Fn volatile callee = run;
+#ifdef WT_GUARD_ACTIVE
+    WtGuardFrame prev_g = wt_guard_tls;
+    pthread_once(&wt_guard_once, wt_guard_install_once);
+    uint8_t code;
+    if (WT_UNLIKELY(sigsetjmp(wt_guard_tls.env, 0) != 0)) {
+        code = 2;
+    } else {
+        wt_guard_tls.base = (uintptr_t)ctx->mem[0].base;
+        __asm__ __volatile__("" ::: "memory");
+        wt_guard_tls.active = 1;
+        __asm__ __volatile__("" ::: "memory");
+        code = callee(ctx, args);
+    }
+    wt_guard_tls.active = 0;
+    __asm__ __volatile__("" ::: "memory");
+    wt_guard_tls = prev_g;
+#else
+    uint8_t code = callee(ctx,args);
+#endif
     fp_set(ctx->host_fp);
     --ctx->depth;
     ctx->host_fp = prev;
@@ -76,14 +143,30 @@ uint8_t host_call(Ctx *ctx, uint32_t i, uint64_t token, uint64_t arg, V *out, in
     Active ac = {ctx,ctx->mem[0].base};
     uint64_t value=0;
     fp_set(ctx->host_fp);
+#ifdef WT_GUARD_ACTIVE
+    sig_atomic_t prev_ga = wt_guard_tls.active;
+    wt_guard_tls.active = 0;
+    __asm__ __volatile__("" ::: "memory");
+#endif
     int rc = ctx->callback(ctx->user,&ac,i,token,arg,&value);
+#ifdef WT_GUARD_ACTIVE
+    __asm__ __volatile__("" ::: "memory");
+    wt_guard_tls.active = prev_ga;
+#endif
     fp_set(GUEST_MODE);
     if (rc) return 19;
     if (out) out->u = narrow ? (uint32_t)value : value;
     return 0;
 }
 
-static size_t allocation(Ctx *ctx) { return ctx->max_pages ? ctx->max_pages << 16 : 1; }
+static size_t allocation(Ctx *ctx) {
+#ifdef WT_GUARD_ACTIVE
+    (void)ctx;
+    return WT_GUARD_SPAN;
+#else
+    return ctx->max_pages ? ctx->max_pages << 16 : 1;
+#endif
+}
 PUBLIC void wtime_aot_drop(Ctx *ctx) {
     if (!ctx || ctx->depth) return;
     munmap(ctx->mem[0].base,allocation(ctx));
@@ -101,8 +184,21 @@ PUBLIC Ctx *wtime_aot_new(void *user, Callback callback, uint64_t limit, uint8_t
     ctx->callback=callback;
     ctx->user=user;
     size_t bytes=allocation(ctx);
+#ifdef WT_GUARD_ACTIVE
+    size_t init_bytes=(size_t)(MIN_PAGES<<16);
+    int mflags=MAP_PRIVATE|MAP_ANONYMOUS;
+#ifdef MAP_NORESERVE
+    mflags|=MAP_NORESERVE;
+#endif
+    uint8_t *base=mmap(NULL,bytes,PROT_NONE,mflags,-1,0);
+    if (base==MAP_FAILED) { free(ctx); status(12,trap); return NULL; }
+    if (init_bytes && mprotect(base,init_bytes,PROT_READ|PROT_WRITE)!=0) {
+        munmap(base,bytes); free(ctx); status(12,trap); return NULL;
+    }
+#else
     uint8_t *base=mmap(NULL,bytes,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
     if (base==MAP_FAILED) { free(ctx); status(12,trap); return NULL; }
+#endif
 #ifdef WT_LINEAR_MEMORY_NO_THP
     madvise(base,bytes,MADV_NOHUGEPAGE);
 #endif

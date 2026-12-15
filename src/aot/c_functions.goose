@@ -6,7 +6,7 @@ import types.types;
 import decode.module;
 import validate.validator;
 import aot.c_ops;
-import aot.host_range;
+import aot.c_host_range;
 
 struct CLabel {
     id: i64,
@@ -25,6 +25,42 @@ struct CSsaLabel {
     arg_len: i64,
     res_start: i64,
     res_len: i64,
+}
+
+root struct CSsaBounds {
+    mem0_min: u64 = 0,
+    spectre: bool = false,
+    local_is_i32: bool[>..] = [],
+    st_c: i64[>..] = [],
+    st_m: i64[>..] = [],
+    loc_c: i64[>..] = [],
+    loc_m: i64[>..] = [],
+}
+
+fn c_ssa_b_push(st: u8[>..]&, b: CSsaBounds&, is_v: u8, c: i64 = -1, mx: i64 = -1) {
+    st.push(is_v);
+    b.st_c.push(c);
+    b.st_m.push(mx);
+}
+
+fn c_ssa_b_pop(st: u8[>..]&, b: CSsaBounds&) -> i64, i64 {
+    let _ = st.pop();
+    let c = b.st_c.pop();
+    let mx = b.st_m.pop();
+    return c, mx;
+}
+
+fn c_ssa_b_resize(st: u8[>..]&, b: CSsaBounds&, n: i64) {
+    st.resize(n, 0);
+    b.st_c.resize(n, -1);
+    b.st_m.resize(n, -1);
+}
+
+fn c_ssa_b_clear_locals(b: CSsaBounds&) {
+    for i in 0..b.loc_c.len {
+        b.loc_c[i] = -1;
+        b.loc_m[i] = -1;
+    }
 }
 
 fn c_jump(out: u8[>..]&, label: CLabel, level: i64) {
@@ -109,15 +145,32 @@ fn c_ssa_jump(
     format(out, "goto L", if label.fast { "F" } else { "" }, label.id, ";");
 }
 
-fn c_ssa_addr(out: u8[>..]&, m: const wdec::Module&, mem: u32, idx_slot: i64, off: u64, width: i64) {
+fn c_ssa_addr(out: u8[>..]&, m: const wdec::Module&, mem: u32, idx_slot: i64, off: u64, width: i64, addr_max: i64, mem0_min: u64, spectre: bool) -> u8 {
     let mem64 = (mem as i64) < m.memories.len && m.memories[mem].index_type == wtype::IndexType.I64;
     if !mem64 && off <= 0xFFFFFFFF {
+        if mem == 0 {
+            if !spectre && addr_max >= 0 && ((addr_max as u64) + off + (width as u64)) <= mem0_min {
+                format(out, "    p=m0+((uint64_t)(uint32_t)su", idx_slot);
+                if off != 0 { format(out, "+", off, "ULL"); }
+                out.append(");\n");
+                return 2;
+            }
+            out.append("#ifdef WT_GUARD_ACTIVE\n");
+            format(out, "    p=m0+((uint64_t)(uint32_t)su", idx_slot);
+            if off != 0 { format(out, "+", off, "ULL"); }
+            out.append(");\n#else\n");
+            format(out, "    a=(uint32_t)su", idx_slot, "; if (WT_UNLIKELY(a+", off + (width as u64), "ULL>n0)) return 2; WT_SPEC_BARRIER(); p=m0+a");
+            if off != 0 { format(out, "+", off, "ULL"); }
+            out.append(";\n#endif\n");
+            return 1;
+        }
         format(out, "    a=(uint32_t)su", idx_slot, "; if (WT_UNLIKELY(a+", off + (width as u64), "ULL>n", mem, ")) return 2; WT_SPEC_BARRIER(); p=m", mem, "+a");
         if off != 0 { format(out, "+", off, "ULL"); }
         out.append(";\n");
     } else {
         format(out, "    p=range((Memory){m", mem, ",n", mem, ",1},su", idx_slot, ",", off, "ULL,", width, "); if (WT_UNLIKELY(!p)) return 2;\n");
     }
+    return 0;
 }
 
 fn c_ssa_memory(
@@ -125,6 +178,7 @@ fn c_ssa_memory(
     m: const wdec::Module&,
     ins: wdec::Instruction,
     st: u8[>..]&,
+    b: CSsaBounds&,
     max_u: i64&,
     max_v: i64&,
 ) {
@@ -135,17 +189,32 @@ fn c_ssa_memory(
     let width: i64 = if lane { 1 << (op & 3) } else if op > 0x3e { 16 } else { widths[op - 0x28] as i64 };
     var val_slot: i64 = 0;
     if store || lane {
-        let _ = st.pop();
+        let _, _ = c_ssa_b_pop(st, b);
         val_slot = st.len;
     }
-    let _ = st.pop();
+    let _, addr_max = c_ssa_b_pop(st, b);
     let addr_slot = st.len;
-    c_ssa_addr(out, m, ins.b, addr_slot, ins.u64_val, width);
+    let mode = c_ssa_addr(out, m, ins.b, addr_slot, ins.u64_val, width, addr_max, b.mem0_min, b.spectre);
+    let lm = if mode == 2 { "WT_M0_L_INBOUNDS" } else { "WT_M0_L" };
+    let sm = if mode == 2 { "WT_M0_S_INBOUNDS" } else { "WT_M0_S" };
     if store {
+        if mode != 0 {
+            if op == 0xfd0b {
+                format(out, "    ", sm, "(wt_u128u,p,sv", val_slot, ");\n");
+            } else if lane {
+                let bits = width * 8;
+                format(out, "    ", sm, "(wt_u", bits, "u,p,wt_as_u", bits, "(sv", val_slot, ")[", ins.aux, "]);\n");
+            } else {
+                let bits = width * 8;
+                format(out, "    ", sm, "(wt_u", bits, "u,p,su", val_slot, ");\n");
+            }
+            return;
+        }
         if op == 0xfd0b {
             format(out, "    memcpy(p,&sv", val_slot, ",16);\n");
         } else if lane {
-            format(out, "    v.v=sv", val_slot, "; memcpy(p,v.bytes+", (ins.aux as i64) * width, ",", width, ");\n");
+            let bits = width * 8;
+            format(out, "    { uint", bits, "_t _t=wt_as_u", bits, "(sv", val_slot, ")[", ins.aux, "]; memcpy(p,&_t,", width, "); }\n");
         } else if width == 1 {
             format(out, "    *p=(uint8_t)su", val_slot, ";\n");
         } else if width == 2 {
@@ -159,16 +228,45 @@ fn c_ssa_memory(
     }
     let dst = st.len;
     if op == 0xfd00 {
-        st.push(1);
+        c_ssa_b_push(st, b, 1);
         c_ssa_note_slot(true, dst, max_u, max_v);
-        format(out, "    memcpy(&sv", dst, ",p,16);\n");
+        if mode != 0 { format(out, "    ", lm, "(wt_u128u,p,sv", dst, ");\n"); }
+        else { format(out, "    memcpy(&sv", dst, ",p,16);\n"); }
     } else if lane {
-        st.push(1);
+        c_ssa_b_push(st, b, 1);
         c_ssa_note_slot(true, dst, max_u, max_v);
-        format(out, "    a=0; memcpy(&a,p,", width, "); sv", dst, "=wt_simd_replace(sv", val_slot, ",", width * 8, ",", ins.aux, ",a);\n");
+        if mode != 0 {
+            let bits = width * 8;
+            format(out, "    { uint", bits, "_t _t; ", lm, "(wt_u", bits, "u,p,_t); sv", dst, "=wt_simd_replace(sv", val_slot, ",", bits, ",", ins.aux, ",_t); }\n");
+        } else {
+            format(out, "    a=0; memcpy(&a,p,", width, "); sv", dst, "=wt_simd_replace(sv", val_slot, ",", width * 8, ",", ins.aux, ",a);\n");
+        }
     } else {
-        st.push(0);
+        let rmax: i64 = if op == 0x2d { 255 } else if op == 0x2f { 65535 } else { -1 };
+        c_ssa_b_push(st, b, 0, -1, rmax);
         c_ssa_note_slot(false, dst, max_u, max_v);
+        if mode != 0 {
+            if op == 0x28 || op == 0x2a || op == 0x35 {
+                format(out, "    { uint32_t _t; ", lm, "(wt_u32u,p,_t); su", dst, "=_t; }\n");
+            } else if op == 0x29 || op == 0x2b {
+                format(out, "    ", lm, "(wt_u64u,p,su", dst, ");\n");
+            } else if op == 0x2d || op == 0x31 {
+                format(out, "    { uint8_t _t; ", lm, "(wt_u8u,p,_t); su", dst, "=_t; }\n");
+            } else if op == 0x2c {
+                format(out, "    { uint8_t _t; ", lm, "(wt_u8u,p,_t); su", dst, "=(uint32_t)(int8_t)_t; }\n");
+            } else if op == 0x30 {
+                format(out, "    { uint8_t _t; ", lm, "(wt_u8u,p,_t); su", dst, "=(uint64_t)(int8_t)_t; }\n");
+            } else if op == 0x2f || op == 0x33 {
+                format(out, "    { uint16_t _t; ", lm, "(wt_u16u,p,_t); su", dst, "=_t; }\n");
+            } else if op == 0x2e {
+                format(out, "    { uint16_t _t; ", lm, "(wt_u16u,p,_t); su", dst, "=(uint32_t)(int16_t)_t; }\n");
+            } else if op == 0x32 {
+                format(out, "    { uint16_t _t; ", lm, "(wt_u16u,p,_t); su", dst, "=(uint64_t)(int16_t)_t; }\n");
+            } else {
+                format(out, "    { uint32_t _t; ", lm, "(wt_u32u,p,_t); su", dst, "=(uint64_t)(int32_t)_t; }\n");
+            }
+            return;
+        }
         if op == 0x28 || op == 0x2a || op == 0x35 {
             format(out, "    { uint32_t _t; memcpy(&_t,p,4); su", dst, "=_t; }\n");
         } else if op == 0x29 || op == 0x2b {
@@ -196,6 +294,7 @@ fn c_ssa_extended_load(
     m: const wdec::Module&,
     ins: wdec::Instruction,
     st: u8[>..]&,
+    b: CSsaBounds&,
     max_u: i64&,
     max_v: i64&,
 ) {
@@ -205,27 +304,44 @@ fn c_ssa_extended_load(
     let width: i64 = if extend { 1 << ((op - 0xfd01) / 2) } else if splat { 1 << (op - 0xfd07) }
         else if op == 0xfd5c { 4 } else { 8 };
     let bytes = if extend { 8 } else { width };
-    let _ = st.pop();
+    let _, addr_max = c_ssa_b_pop(st, b);
     let dst = st.len;
-    c_ssa_addr(out, m, ins.b, dst, ins.u64_val, bytes);
-    st.push(1);
+    let mode = c_ssa_addr(out, m, ins.b, dst, ins.u64_val, bytes, addr_max, b.mem0_min, b.spectre);
+    let lm = if mode == 2 { "WT_M0_L_INBOUNDS" } else { "WT_M0_L" };
+    c_ssa_b_push(st, b, 1);
     c_ssa_note_slot(true, dst, max_u, max_v);
+    if mode != 0 {
+        if extend {
+            let exts: const u8[:][6] = ["87","89","a7","a9","c7","c9"];
+            format(out, "    { uint64_t _t; ", lm, "(wt_u64u,p,_t); sv", dst, "=wt_simd_", exts[op - 0xfd01], "(WT_V128_PAIR(_t,0ULL)); }\n");
+        } else if splat {
+            let bits = width * 8;
+            format(out, "    { uint", bits, "_t _t; ", lm, "(wt_u", bits, "u,p,_t); sv", dst, "=wt_simd_splat(", bits, ",_t); }\n");
+        } else if op == 0xfd5c {
+            format(out, "    { uint32_t _t; ", lm, "(wt_u32u,p,_t); sv", dst, "=WT_V128_PAIR(_t,0ULL); }\n");
+        } else {
+            format(out, "    { uint64_t _t; ", lm, "(wt_u64u,p,_t); sv", dst, "=WT_V128_PAIR(_t,0ULL); }\n");
+        }
+        return;
+    }
     if extend {
         let exts: const u8[:][6] = ["87","89","a7","a9","c7","c9"];
-        format(out, "    { uint64_t _t; memcpy(&_t,p,8); sv", dst, "=wt_simd_", exts[op - 0xfd01], "((wt_v128)_t); }\n");
+        format(out, "    { uint64_t _t; memcpy(&_t,p,8); sv", dst, "=wt_simd_", exts[op - 0xfd01], "(WT_V128_PAIR(_t,0ULL)); }\n");
     } else if splat {
         format(out, "    a=0; memcpy(&a,p,", width, "); sv", dst, "=wt_simd_splat(", width * 8, ",a);\n");
     } else if op == 0xfd5c {
-        format(out, "    { uint32_t _t; memcpy(&_t,p,4); sv", dst, "=(wt_v128)_t; }\n");
+        format(out, "    { uint32_t _t; memcpy(&_t,p,4); sv", dst, "=WT_V128_PAIR(_t,0ULL); }\n");
     } else {
-        format(out, "    { uint64_t _t; memcpy(&_t,p,8); sv", dst, "=(wt_v128)_t; }\n");
+        format(out, "    { uint64_t _t; memcpy(&_t,p,8); sv", dst, "=WT_V128_PAIR(_t,0ULL); }\n");
     }
 }
 
-fn c_ssa_numeric(out: u8[>..]&, op: u16, st: u8[>..]&, max_u: i64&) -> bool {
+fn c_ssa_numeric(out: u8[>..]&, op: u16, st: u8[>..]&, b: CSsaBounds&, max_u: i64&) -> bool {
     if op == 0x45 || op == 0x50 {
         let dst = st.len - 1;
         format(out, "    su", dst, "=!su", dst, ";\n");
+        b.st_c[dst] = -1;
+        b.st_m[dst] = 1;
         return true;
     }
     if op >= 0x46 && op <= 0x66 {
@@ -237,10 +353,12 @@ fn c_ssa_numeric(out: u8[>..]&, op: u16, st: u8[>..]&, max_u: i64&) -> bool {
             if op < 0x51 { "(uint32_t)" } else { "" }
         } else if op >= 0x51 { "(int64_t)" } else { "(int32_t)" };
         let compare = if float { fops[index] } else { ops[index] };
-        let _ = st.pop();
+        let _, _ = c_ssa_b_pop(st, b);
         let rhs = st.len;
         let lhs = rhs - 1;
         format(out, "    su", lhs, "=", cast, "(su", lhs, ")", compare, cast, "(su", rhs, ");\n");
+        b.st_c[lhs] = -1;
+        b.st_m[lhs] = 1;
         return true;
     }
     if op >= 0x67 && op <= 0x8a {
@@ -254,11 +372,15 @@ fn c_ssa_numeric(out: u8[>..]&, op: u16, st: u8[>..]&, max_u: i64&) -> bool {
             let dst = st.len - 1;
             format(out, "    a=su", dst, "; su", dst, "=a ? __builtin_", ops[kind], if wide { "ll" } else { "" },
                 "(a) : ", if kind == 2 { "0" } else { w }, ";\n");
+            b.st_c[dst] = -1;
+            b.st_m[dst] = if wide { -1 } else { 32 };
             return true;
         }
-        let _ = st.pop();
+        let bc, bm = c_ssa_b_pop(st, b);
         let rhs = st.len;
         let lhs = rhs - 1;
+        let ac = b.st_c[lhs];
+        let am = b.st_m[lhs];
         let cast_u = if wide { "" } else { "(uint32_t)" };
         if kind >= 6 && kind <= 9 { format(out, "    if (WT_UNLIKELY(!", cast_u, "su", rhs, ")) return 5;\n"); }
         if kind == 6 || kind == 8 {
@@ -275,16 +397,49 @@ fn c_ssa_numeric(out: u8[>..]&, op: u16, st: u8[>..]&, max_u: i64&) -> bool {
         } else {
             format(out, "    su", lhs, "=", narrow, "(", cast_u, "su", lhs, ops[kind], cast_u, "su", rhs, ");\n");
         }
+        var nc: i64 = -1;
+        var nm: i64 = -1;
+        if !wide {
+            if op == 0x6a {
+                if ac >= 0 && bc >= 0 { nc = (ac + bc) & 0xFFFFFFFF; }
+                if am >= 0 && bm >= 0 && am + bm <= 0xFFFFFFFF { nm = am + bm; }
+            } else if op == 0x6c {
+                if ac >= 0 && bc >= 0 { nc = (((ac as u64) * (bc as u64)) & 0xFFFFFFFF) as i64; }
+                if am >= 0 && bm >= 0 && (am as u64) * (bm as u64) <= 0xFFFFFFFF { nm = am * bm; }
+            } else if op == 0x71 {
+                if ac >= 0 && bc >= 0 { nc = ac & bc; }
+                if am >= 0 && bm >= 0 { nm = if am < bm { am } else { bm }; }
+                else if am >= 0 { nm = am; }
+                else if bm >= 0 { nm = bm; }
+            } else if op == 0x74 {
+                if bc >= 0 {
+                    let sh = bc & 31;
+                    if ac >= 0 { nc = (ac << sh) & 0xFFFFFFFF; }
+                    if am >= 0 && am <= (0xFFFFFFFF >> sh) { nm = am << sh; }
+                }
+            } else if op == 0x76 {
+                if bc >= 0 {
+                    let sh = bc & 31;
+                    if ac >= 0 { nc = ac >> sh; }
+                    let base_m: i64 = if am >= 0 { am } else { 0xFFFFFFFF };
+                    nm = base_m >> sh;
+                }
+            }
+        }
+        b.st_c[lhs] = nc;
+        b.st_m[lhs] = nm;
         return true;
     }
     if (op >= 0x92 && op <= 0x95) || (op >= 0xa0 && op <= 0xa3) {
         let ops: const u8[:][4] = ["+","-","*","/"];
         let w = if op >= 0xa0 { "64" } else { "32" };
         let j = if op >= 0xa0 { op - 0xa0 } else { op - 0x92 };
-        let _ = st.pop();
+        let _, _ = c_ssa_b_pop(st, b);
         let rhs = st.len;
         let lhs = rhs - 1;
         format(out, "    su", lhs, "=bits", w, "(wt_f", w, "_bits(su", lhs, ")", ops[j], "wt_f", w, "_bits(su", rhs, "));\n");
+        b.st_c[lhs] = -1;
+        b.st_m[lhs] = -1;
         return true;
     }
     if op >= 0xb2 && op <= 0xbb {
@@ -292,34 +447,48 @@ fn c_ssa_numeric(out: u8[>..]&, op: u16, st: u8[>..]&, max_u: i64&) -> bool {
         let cast = if op == 0xbb { "wt_f32_bits" } else { casts[(op - 0xb2) % 5] };
         let dst = st.len - 1;
         format(out, "    su", dst, "=bits", if op >= 0xb7 { "64" } else { "32" }, "(", cast, "(su", dst, "));\n");
+        b.st_c[dst] = -1;
+        b.st_m[dst] = -1;
         return true;
     }
     if op == 0xa7 {
         let dst = st.len - 1;
         format(out, "    su", dst, "=(uint32_t)su", dst, ";\n");
+        b.st_c[dst] = -1;
+        b.st_m[dst] = -1;
         return true;
     }
     if op == 0xac {
         let dst = st.len - 1;
         format(out, "    su", dst, "=(uint64_t)(int32_t)su", dst, ";\n");
+        b.st_c[dst] = -1;
+        b.st_m[dst] = -1;
         return true;
     }
     if op >= 0xc0 && op <= 0xc4 {
         let widths: u8[5] = [8,16,8,16,32];
         let dst = st.len - 1;
         format(out, "    su", dst, "=", if op <= 0xc1 { "(uint32_t)" } else { "(uint64_t)" }, "(int", widths[op - 0xc0], "_t)su", dst, ";\n");
+        b.st_c[dst] = -1;
+        b.st_m[dst] = -1;
         return true;
     }
     let _ = max_u;
-    return op == 0xad || (op >= 0xbc && op <= 0xbf);
+    if op == 0xad || (op >= 0xbc && op <= 0xbf) {
+        let dst = st.len - 1;
+        b.st_c[dst] = -1;
+        b.st_m[dst] = -1;
+        return true;
+    }
+    return false;
 }
 
-fn c_ssa_simd(out: u8[>..]&, ins: wdec::Instruction, st: u8[>..]&, max_u: i64&, max_v: i64&) -> bool {
+fn c_ssa_simd(out: u8[>..]&, ins: wdec::Instruction, st: u8[>..]&, b: CSsaBounds&, max_u: i64&, max_v: i64&) -> bool {
     let op = ins.opcode;
     if op >= 0xfa00 && op <= 0xfa13 {
         let sub = op - 0xfa00;
         if sub == 0 {
-            let _ = st.pop();
+            let _, _ = c_ssa_b_pop(st, b);
             let rhs = st.len;
             let lhs = rhs - 1;
             format(out, "    sv", lhs, "=wt_simd_0e(sv", lhs, ",sv", rhs, ");\n");
@@ -329,50 +498,53 @@ fn c_ssa_simd(out: u8[>..]&, ins: wdec::Instruction, st: u8[>..]&, max_u: i64&, 
             format(out, "    sv", dst, "=wt_simd_", names[sub - 1], "(sv", dst, ");\n");
         } else if sub <= 8 {
             let names: const u8[:][4] = ["r05","r06","r07","r08"];
-            let _ = st.pop();
-            let _ = st.pop();
+            let _, _ = c_ssa_b_pop(st, b);
+            let _, _ = c_ssa_b_pop(st, b);
             let dst = st.len - 1;
             format(out, "    sv", dst, "=wt_simd_", names[sub - 5], "(sv", dst, ",sv", dst + 1, ",sv", dst + 2, ");\n");
         } else if sub <= 12 {
-            let _ = st.pop();
-            let _ = st.pop();
+            let _, _ = c_ssa_b_pop(st, b);
+            let _, _ = c_ssa_b_pop(st, b);
             let dst = st.len - 1;
             format(out, "    sv", dst, "=wt_simd_52(sv", dst, ",sv", dst + 1, ",sv", dst + 2, ");\n");
         } else if sub <= 16 {
             let names: const u8[:][4] = ["e8","e9","f4","f5"];
-            let _ = st.pop();
+            let _, _ = c_ssa_b_pop(st, b);
             let rhs = st.len;
             let lhs = rhs - 1;
             format(out, "    sv", lhs, "=wt_simd_", names[sub - 13], "(sv", lhs, ",sv", rhs, ");\n");
         } else if sub == 17 {
-            let _ = st.pop();
+            let _, _ = c_ssa_b_pop(st, b);
             let rhs = st.len;
             let lhs = rhs - 1;
             format(out, "    sv", lhs, "=wt_simd_82(sv", lhs, ",sv", rhs, ");\n");
         } else if sub == 18 {
-            let _ = st.pop();
+            let _, _ = c_ssa_b_pop(st, b);
             let rhs = st.len;
             let lhs = rhs - 1;
             format(out, "    sv", lhs, "=wt_simd_r12(sv", lhs, ",sv", rhs, ");\n");
         } else {
-            let _ = st.pop();
-            let _ = st.pop();
+            let _, _ = c_ssa_b_pop(st, b);
+            let _, _ = c_ssa_b_pop(st, b);
             let dst = st.len - 1;
             format(out, "    sv", dst, "=wt_simd_r13(sv", dst, ",sv", dst + 1, ",sv", dst + 2, ");\n");
         }
+        let top = st.len - 1;
+        b.st_c[top] = -1;
+        b.st_m[top] = -1;
         return true;
     }
     if op < 0xfd00 || op > 0xfdff { return false; }
     let sub = op & 0xff;
     if sub == 0x0c {
         let dst = st.len;
-        st.push(1);
+        c_ssa_b_push(st, b, 1);
         c_ssa_note_slot(true, dst, max_u, max_v);
-        format(out, "    sv", dst, "=(((wt_v128)", ins.u64_val2, "ULL<<64)|", ins.u64_val, "ULL);\n");
+        format(out, "    sv", dst, "=WT_V128_PAIR(", ins.u64_val, "ULL,", ins.u64_val2, "ULL);\n");
         return true;
     }
     if sub == 0x0d {
-        let _ = st.pop();
+        let _, _ = c_ssa_b_pop(st, b);
         let rhs = st.len;
         let lhs = rhs - 1;
         format(out, "    sv", lhs, "=wt_from_u8(__builtin_shufflevector(wt_as_u8(sv", lhs, "),wt_as_u8(sv", rhs, ")");
@@ -382,45 +554,53 @@ fn c_ssa_simd(out: u8[>..]&, ins: wdec::Instruction, st: u8[>..]&, max_u: i64&, 
             format(out, ",", lane);
         }
         out.append("));\n");
+        b.st_c[lhs] = -1;
+        b.st_m[lhs] = -1;
         return true;
     }
     if sub >= 0x0f && sub <= 0x14 {
         let bits: u8[6] = [8,16,32,64,32,64];
         let dst = st.len - 1;
         st[dst] = 1;
+        b.st_c[dst] = -1;
+        b.st_m[dst] = -1;
         c_ssa_note_slot(true, dst, max_u, max_v);
         format(out, "    sv", dst, "=wt_simd_splat(", bits[sub - 0x0f], ",su", dst, ");\n");
         return true;
     }
     if sub >= 0x15 && sub <= 0x22 {
         let bits: u8[14] = [8,8,8,16,16,16,32,32,64,64,32,32,64,64];
-        let b = bits[sub - 0x15];
+        let bw = bits[sub - 0x15];
         if sub == 0x17 || sub == 0x1a || sub == 0x1c || sub == 0x1e || sub == 0x20 || sub == 0x22 {
-            let _ = st.pop();
+            let _, _ = c_ssa_b_pop(st, b);
             let val = st.len;
             let vec = val - 1;
-            format(out, "    sv", vec, "=wt_simd_replace(sv", vec, ",", b, ",", ins.a, ",su", val, ");\n");
+            format(out, "    sv", vec, "=wt_simd_replace(sv", vec, ",", bw, ",", ins.a, ",su", val, ");\n");
+            b.st_c[vec] = -1;
+            b.st_m[vec] = -1;
         } else {
             let dst = st.len - 1;
             st[dst] = 0;
             c_ssa_note_slot(false, dst, max_u, max_v);
-            let sh = (b as u32) * ins.a;
             format(out, "    su", dst, "=");
-            if sub == 0x15 { out.append("(uint32_t)(int8_t)"); }
-            else if sub == 0x16 { out.append("(uint8_t)"); }
-            else if sub == 0x18 { out.append("(uint32_t)(int16_t)"); }
-            else if sub == 0x19 { out.append("(uint16_t)"); }
-            else if sub == 0x1b || sub == 0x1f { out.append("(uint32_t)"); }
-            else { out.append("(uint64_t)"); }
-            format(out, "(sv", dst, ">>", sh, ");\n");
+            if sub == 0x15 { format(out, "(uint32_t)(int32_t)wt_as_i8(sv", dst, ")[", ins.a, "];\n"); }
+            else if sub == 0x16 { format(out, "(uint32_t)wt_as_u8(sv", dst, ")[", ins.a, "];\n"); }
+            else if sub == 0x18 { format(out, "(uint32_t)(int32_t)wt_as_i16(sv", dst, ")[", ins.a, "];\n"); }
+            else if sub == 0x19 { format(out, "(uint32_t)wt_as_u16(sv", dst, ")[", ins.a, "];\n"); }
+            else if sub == 0x1b || sub == 0x1f { format(out, "(uint32_t)wt_as_u32(sv", dst, ")[", ins.a, "];\n"); }
+            else { format(out, "(uint64_t)wt_as_u64(sv", dst, ")[", ins.a, "];\n"); }
+            b.st_c[dst] = -1;
+            b.st_m[dst] = if sub == 0x16 { 255 } else if sub == 0x19 { 65535 } else { -1 };
         }
         return true;
     }
     if sub == 0x52 {
-        let _ = st.pop();
-        let _ = st.pop();
+        let _, _ = c_ssa_b_pop(st, b);
+        let _, _ = c_ssa_b_pop(st, b);
         let dst = st.len - 1;
         format(out, "    sv", dst, "=wt_simd_52(sv", dst, ",sv", dst + 1, ",sv", dst + 2, ");\n");
+        b.st_c[dst] = -1;
+        b.st_m[dst] = -1;
         return true;
     }
     if sub == 0x53 || sub == 0x63 || sub == 0x64 || sub == 0x83 || sub == 0x84
@@ -431,16 +611,20 @@ fn c_ssa_simd(out: u8[>..]&, ins: wdec::Instruction, st: u8[>..]&, max_u: i64&, 
         format(out, "    su", dst, "=wt_simd_");
         wtype::append_hex_padded(out, sub as u64, 2);
         format(out, "(sv", dst, ");\n");
+        b.st_c[dst] = -1;
+        b.st_m[dst] = if sub == 0x64 { 65535 } else if sub == 0x84 { 255 } else if sub == 0xa4 { 15 } else if sub == 0xc4 { 3 } else { 1 };
         return true;
     }
     if (sub >= 0x6b && sub <= 0x6d) || (sub >= 0x8b && sub <= 0x8d)
         || (sub >= 0xab && sub <= 0xad) || (sub >= 0xcb && sub <= 0xcd) {
-        let _ = st.pop();
+        let _, _ = c_ssa_b_pop(st, b);
         let cnt = st.len;
         let vec = cnt - 1;
         format(out, "    sv", vec, "=wt_simd_");
         wtype::append_hex_padded(out, sub as u64, 2);
         format(out, "(sv", vec, ",(uint32_t)su", cnt, ");\n");
+        b.st_c[vec] = -1;
+        b.st_m[vec] = -1;
         return true;
     }
     if wdec::simd_unary(op) {
@@ -448,21 +632,25 @@ fn c_ssa_simd(out: u8[>..]&, ins: wdec::Instruction, st: u8[>..]&, max_u: i64&, 
         format(out, "    sv", dst, "=wt_simd_");
         wtype::append_hex_padded(out, sub as u64, 2);
         format(out, "(sv", dst, ");\n");
+        b.st_c[dst] = -1;
+        b.st_m[dst] = -1;
         return true;
     }
     if c_simd_binary(sub) {
-        let _ = st.pop();
+        let _, _ = c_ssa_b_pop(st, b);
         let rhs = st.len;
         let lhs = rhs - 1;
         format(out, "    sv", lhs, "=wt_simd_");
         wtype::append_hex_padded(out, sub as u64, 2);
         format(out, "(sv", lhs, ",sv", rhs, ");\n");
+        b.st_c[lhs] = -1;
+        b.st_m[lhs] = -1;
         return true;
     }
     return false;
 }
 
-fn c_hr_end_expr(out: u8[>..]&, end: const HrEnd&, cutoff: u32, is_counted: bool) {
+fn c_hr_end_expr(out: u8[>..]&, end: const CHrEnd&, cutoff: u32, is_counted: bool) {
     if is_counted {
         out.append("_hr_mc");
     } else {
@@ -472,7 +660,7 @@ fn c_hr_end_expr(out: u8[>..]&, end: const HrEnd&, cutoff: u32, is_counted: bool
         format(out, "+(uint32_t)lu", end.locals[i]);
     }
     if end.bias != 0 {
-        format(out, "+", end.bias, "u");
+        format(out, "+", end.bias, "ULL");
     }
 }
 
@@ -488,6 +676,7 @@ fn c_ssa_emit_insn(
     ltypes: u8[>..]&,
     labels: CSsaLabel[>..]&,
     st: u8[>..]&,
+    b: CSsaBounds&,
     max_u: i64&,
     max_v: i64&,
     dead: bool&,
@@ -504,14 +693,15 @@ fn c_ssa_emit_insn(
             dead_depth += 1;
         } else if op == 5 {
             if dead_depth == 0 {
+                c_ssa_b_clear_locals(b);
                 let lbl = labels[level];
                 format(code, "E", if lbl.fast { "F" } else { "" }, lbl.id, ": ;\n");
                 labels[level].otherwise = false;
-                st.resize(lbl.base, 0);
+                c_ssa_b_resize(st, b, lbl.base);
                 for j in lbl.arg_len {
                     let t = ltypes[lbl.arg_start + j];
                     c_ssa_note_slot(t != 0, st.len, max_u, max_v);
-                    st.push(t);
+                    c_ssa_b_push(st, b, t);
                 }
                 dead = false;
             }
@@ -519,16 +709,17 @@ fn c_ssa_emit_insn(
             if dead_depth > 0 {
                 dead_depth -= 1;
             } else {
+                c_ssa_b_clear_locals(b);
                 let lbl = labels[level];
                 if lbl.otherwise { format(code, "E", if lbl.fast { "F" } else { "" }, lbl.id, ": ;\n"); }
                 if level != 0 && !lbl.looped { format(code, "L", if lbl.fast { "F" } else { "" }, lbl.id, ": ;\n"); }
                 labels.resize(level);
                 if level != 0 {
-                    st.resize(lbl.base, 0);
+                    c_ssa_b_resize(st, b, lbl.base);
                     for j in lbl.res_len {
                         let t = ltypes[lbl.res_start + j];
                         c_ssa_note_slot(t != 0, st.len, max_u, max_v);
-                        st.push(t);
+                        c_ssa_b_push(st, b, t);
                     }
                     dead = false;
                 }
@@ -538,6 +729,7 @@ fn c_ssa_emit_insn(
     }
 
     if op == 2 || op == 3 || op == 4 {
+            if op == 3 { c_ssa_b_clear_locals(b); }
             let bt = ins.u64_val as! i64;
             let a_start = ltypes.len;
             var a_len: i64 = 0;
@@ -557,7 +749,7 @@ fn c_ssa_emit_insn(
             let r_start = a_start + a_len;
             let pfx = if fast_mode { "F" } else { "" };
             if op == 4 {
-                let _ = st.pop();
+                let _, _ = c_ssa_b_pop(st, b);
                 format(code, "    if (!su", st.len, ") goto E", pfx, ip, ";\n");
             }
             let base = st.len - a_len;
@@ -567,17 +759,19 @@ fn c_ssa_emit_insn(
                 arg_start: a_start, arg_len: a_len, res_start: r_start, res_len: r_len,
             });
         } else if op == 5 {
+            c_ssa_b_clear_locals(b);
             let lbl = labels[level];
             let pfx = if lbl.fast { "F" } else { "" };
             format(code, "    goto L", pfx, lbl.id, ";\nE", pfx, lbl.id, ": ;\n");
             labels[level].otherwise = false;
-            st.resize(lbl.base, 0);
+            c_ssa_b_resize(st, b, lbl.base);
             for j in lbl.arg_len {
                 let t = ltypes[lbl.arg_start + j];
                 c_ssa_note_slot(t != 0, st.len, max_u, max_v);
-                st.push(t);
+                c_ssa_b_push(st, b, t);
             }
         } else if op == 0x0b {
+            c_ssa_b_clear_locals(b);
             let lbl = labels[level];
             let pfx = if lbl.fast { "F" } else { "" };
             if lbl.otherwise { format(code, "E", pfx, lbl.id, ": ;\n"); }
@@ -591,17 +785,17 @@ fn c_ssa_emit_insn(
                 }
                 code.append("    return 0;\n");
             } else {
-                st.resize(lbl.base, 0);
+                c_ssa_b_resize(st, b, lbl.base);
                 for j in lbl.res_len {
                     let t = ltypes[lbl.res_start + j];
                     c_ssa_note_slot(t != 0, st.len, max_u, max_v);
-                    st.push(t);
+                    c_ssa_b_push(st, b, t);
                 }
             }
         } else if op == 0x0c || op == 0x0d {
             let target = level - (ins.a as i64);
             if op == 0x0d {
-                let _ = st.pop();
+                let _, _ = c_ssa_b_pop(st, b);
                 format(code, "    if (su", st.len, ") { ");
                 c_ssa_jump(code, labels[target], target, st.len, ltypes, ret_is_v);
                 code.append(" }\n");
@@ -613,7 +807,7 @@ fn c_ssa_emit_insn(
                 dead_depth = 0;
             }
         } else if op == 0x0e {
-            let _ = st.pop();
+            let _, _ = c_ssa_b_pop(st, b);
             let idx_slot = st.len;
             let count = wdec::pool_len(ins);
             format(code, "    switch (su", idx_slot, ") {\n");
@@ -646,7 +840,7 @@ fn c_ssa_emit_insn(
                 let idx, _ = wdec::mod_func_type_idx(m, ins.a);
                 ty = idx;
             } else {
-                let _ = st.pop();
+                let _, _ = c_ssa_b_pop(st, b);
                 format(code, "    a=su", st.len, "; if (WT_UNLIKELY(a>=NTABLE)) return 3;\n",
                     "    WT_SPEC_BARRIER(); if (WT_UNLIKELY(!slots[a].run)) return 4;\n",
                     "    switch(slots[a].type) {\n");
@@ -662,29 +856,32 @@ fn c_ssa_emit_insn(
                 if is_v { format(code, "    ca[", j, "].v=sv", base + j, ";\n"); }
                 else { format(code, "    ca[", j, "].u=su", base + j, ";\n"); }
             }
-            st.resize(base, 0);
+            c_ssa_b_resize(st, b, base);
             code.append("    tr=");
             if op == 0x10 { format(code, "f", ins.a); }
             else { code.append("slots[a].run"); }
             format(code, "(ctx,", if cft.len1 > 0 || cft.len2 > 0 { "ca" } else { "NULL" }, "); if (WT_UNLIKELY(tr)) return tr;\n");
-            if used_mems[0] { code.append("    n0=ctx->mem[0].len;\n"); }
+            if used_mems[0] { code.append("    n0=ctx->mem[0].len; WT_ASSUME_MEM0_MIN(n0);\n"); }
             for j in cft.len2 {
                 let is_v = m.val_types[cft.start2 + j].kind == wtype::ValKind.V128;
                 let dst = st.len;
-                st.push(if is_v { 1 } else { 0 });
+                c_ssa_b_push(st, b, if is_v { 1 } else { 0 });
                 c_ssa_note_slot(is_v, dst, max_u, max_v);
                 if is_v { format(code, "    sv", dst, "=ca[", j, "].v;\n"); }
                 else { format(code, "    su", dst, "=ca[", j, "].u;\n"); }
             }
         } else if op == 0x1a {
-            let _ = st.pop();
+            let _, _ = c_ssa_b_pop(st, b);
         } else if op == 0x1b || op == 0x1c {
-            let _ = st.pop();
+            let _, _ = c_ssa_b_pop(st, b);
             let cslot = st.len;
-            let _ = st.pop();
+            let _, m2 = c_ssa_b_pop(st, b);
             let v2 = st.len;
             let v1 = v2 - 1;
             let is_v = st[v1] != 0;
+            let m1 = b.st_m[v1];
+            b.st_c[v1] = -1;
+            b.st_m[v1] = if !is_v && m1 >= 0 && m2 >= 0 { if m1 > m2 { m1 } else { m2 } } else { -1 };
             format(code, "    if (!su", cslot, ") ");
             c_ssa_slot(code, is_v, v1);
             code.push('=');
@@ -693,7 +890,9 @@ fn c_ssa_emit_insn(
         } else if op == 0x20 {
             let is_v = local_is_v[ins.a];
             let dst = st.len;
-            st.push(if is_v { 1 } else { 0 });
+            let lc = if b.local_is_i32[ins.a] { b.loc_c[ins.a] } else { -1 };
+            let lm = if b.local_is_i32[ins.a] { b.loc_m[ins.a] } else { -1 };
+            c_ssa_b_push(st, b, if is_v { 1 } else { 0 }, lc, lm);
             c_ssa_note_slot(is_v, dst, max_u, max_v);
             code.append("    ");
             c_ssa_slot(code, is_v, dst);
@@ -703,7 +902,16 @@ fn c_ssa_emit_insn(
         } else if op == 0x21 || op == 0x22 {
             let is_v = local_is_v[ins.a];
             let src = st.len - 1;
-            if op == 0x21 { let _ = st.pop(); }
+            let vc = b.st_c[src];
+            let vm = b.st_m[src];
+            if op == 0x21 { let _, _ = c_ssa_b_pop(st, b); }
+            if b.local_is_i32[ins.a] {
+                b.loc_c[ins.a] = vc;
+                b.loc_m[ins.a] = vm;
+            } else {
+                b.loc_c[ins.a] = -1;
+                b.loc_m[ins.a] = -1;
+            }
             code.append("    ");
             c_ssa_local(code, is_v, ins.a);
             code.push('=');
@@ -712,13 +920,13 @@ fn c_ssa_emit_insn(
         } else if op == 0x23 {
             let is_v = m.globals[ins.a].ty.value.kind == wtype::ValKind.V128;
             let dst = st.len;
-            st.push(if is_v { 1 } else { 0 });
+            c_ssa_b_push(st, b, if is_v { 1 } else { 0 });
             c_ssa_note_slot(is_v, dst, max_u, max_v);
             if is_v { format(code, "    sv", dst, "=ctx->globals[", ins.a, "].v;\n"); }
             else { format(code, "    su", dst, "=ctx->globals[", ins.a, "].u;\n"); }
         } else if op == 0x24 {
             let is_v = m.globals[ins.a].ty.value.kind == wtype::ValKind.V128;
-            let _ = st.pop();
+            let _, _ = c_ssa_b_pop(st, b);
             let src = st.len;
             if is_v { format(code, "    ctx->globals[", ins.a, "].v=sv", src, ";\n"); }
             else { format(code, "    ctx->globals[", ins.a, "].u=su", src, ";\n"); }
@@ -726,58 +934,65 @@ fn c_ssa_emit_insn(
             let count = m.tables[ins.a].ty.limits.min;
             if op == 0xfc10 {
                 let dst = st.len;
-                st.push(0);
+                c_ssa_b_push(st, b, 0);
                 c_ssa_note_slot(false, dst, max_u, max_v);
                 format(code, "    su", dst, "=", count, "ULL;\n");
             } else {
                 let dst = st.len - 1;
+                b.st_c[dst] = -1;
+                b.st_m[dst] = -1;
                 format(code, "    a=su", dst, "; if (WT_UNLIKELY(a>=", count, "ULL)) return 3;\n",
                     "    WT_SPEC_BARRIER(); su", dst, "=", if ins.a == 0 { "slots[a].ref" } else { "0" }, ";\n");
             }
         } else if (op >= 0x28 && op <= 0x3e) || op == 0xfd00 || op == 0xfd0b || (op >= 0xfd54 && op <= 0xfd5b) {
-            c_ssa_memory(code, m, ins, st, max_u, max_v);
+            c_ssa_memory(code, m, ins, st, b, max_u, max_v);
         } else if (op >= 0xfd01 && op <= 0xfd0a) || op == 0xfd5c || op == 0xfd5d {
-            c_ssa_extended_load(code, m, ins, st, max_u, max_v);
+            c_ssa_extended_load(code, m, ins, st, b, max_u, max_v);
         } else if op == 0x3f {
             let dst = st.len;
-            st.push(0);
+            c_ssa_b_push(st, b, 0);
             c_ssa_note_slot(false, dst, max_u, max_v);
             format(code, "    su", dst, "=n", ins.a, ">>16;\n");
         } else if op == 0x40 {
             let dst = st.len - 1;
-            format(code, "    su", dst, "=", if wide { "" } else { "(uint32_t)" }, "grow(ctx,su", dst, "); n0=ctx->mem[0].len;\n");
+            b.st_c[dst] = -1;
+            b.st_m[dst] = -1;
+            format(code, "    su", dst, "=", if wide { "" } else { "(uint32_t)" }, "grow(ctx,su", dst, "); n0=ctx->mem[0].len; WT_ASSUME_MEM0_MIN(n0);\n");
         } else if op == 0x41 || op == 0x43 {
             let dst = st.len;
-            st.push(0);
+            let cv: i64 = if op == 0x41 { ins.a as i64 } else { -1 };
+            c_ssa_b_push(st, b, 0, cv, cv);
             c_ssa_note_slot(false, dst, max_u, max_v);
             format(code, "    su", dst, "=", ins.a, "u;\n");
         } else if op == 0x42 || op == 0x44 {
             let dst = st.len;
-            st.push(0);
+            c_ssa_b_push(st, b, 0);
             c_ssa_note_slot(false, dst, max_u, max_v);
             format(code, "    su", dst, "=", ins.u64_val, "ULL;\n");
         } else if op == 0xd0 {
             let dst = st.len;
-            st.push(0);
+            c_ssa_b_push(st, b, 0);
             c_ssa_note_slot(false, dst, max_u, max_v);
             format(code, "    su", dst, "=0;\n");
         } else if op == 0xd1 {
             let dst = st.len - 1;
+            b.st_c[dst] = -1;
+            b.st_m[dst] = 1;
             format(code, "    su", dst, "=!su", dst, ";\n");
         } else if op == 0xd2 {
             let dst = st.len;
-            st.push(0);
+            c_ssa_b_push(st, b, 0);
             c_ssa_note_slot(false, dst, max_u, max_v);
             format(code, "    su", dst, "=", ins.a + 1, "ULL;\n");
         } else if op == 0xfc09 {
             format(code, "    ctx->sizes[", ins.a, "]=0;\n");
         } else if op == 0xfc08 || op == 0xfc0a || op == 0xfc0b {
             let dst_m = if op == 0xfc08 { ins.b } else { ins.a };
-            let _ = st.pop();
+            let _, _ = c_ssa_b_pop(st, b);
             let s_len = st.len;
-            let _ = st.pop();
+            let _, _ = c_ssa_b_pop(st, b);
             let s_src = st.len;
-            let _ = st.pop();
+            let _, _ = c_ssa_b_pop(st, b);
             let s_dst = st.len;
             format(code, "    n=su", s_len, "; b=su", s_src, "; p=range((Memory){m", dst_m, ",n", dst_m, ",1},su", s_dst, ",0,n); if (WT_UNLIKELY(!p)) return 2;\n");
             if op == 0xfc08 {
@@ -789,8 +1004,8 @@ fn c_ssa_emit_insn(
                 code.append("    memset(p,(int)b,n);\n");
             }
         } else if (op >= 0xfd00 && op <= 0xfdff) || (op >= 0xfa00 && op <= 0xfa13) {
-            if !c_ssa_simd(code, ins, st, max_u, max_v) { return c_instruction_error(op); }
-        } else if !c_ssa_numeric(code, op, st, max_u) {
+            if !c_ssa_simd(code, ins, st, b, max_u, max_v) { return c_instruction_error(op); }
+        } else if !c_ssa_numeric(code, op, st, b, max_u) {
             return c_instruction_error(op);
         }
     return wtype::err_ok();
@@ -800,7 +1015,7 @@ fn c_ssa_emit_fast_loop(
     m: const wdec::Module&,
     bi: i64,
     base_ip: i64,
-    hr: const HrPlan&,
+    hr: const CHrPlan&,
     wide: bool,
     local_is_v: const bool[:],
     ret_is_v: const bool[:],
@@ -808,32 +1023,59 @@ fn c_ssa_emit_fast_loop(
     ltypes: u8[>..]&,
     labels: CSsaLabel[>..]&,
     st: u8[>..]&,
+    b: CSsaBounds&,
     max_u: i64&,
     max_v: i64&,
     code: u8[>..]&,
 ) -> wtype::Error {
+    c_ssa_b_clear_locals(b);
     code.append("#ifndef WT_SPECTRE_MITIGATIONS\n");
     if hr.is_counted {
-        format(code, "    if ((uint32_t)lu", hr.counter, "<(uint32_t)lu", hr.cutoff, ") {\n",
+        format(code, "    if (WT_LIKELY((uint32_t)lu", hr.counter, "<(uint32_t)lu", hr.cutoff, ")) {\n",
             "    uint64_t _hr_mc=(uint64_t)(uint32_t)lu", hr.cursor,
             "+((uint64_t)(uint32_t)lu", hr.cutoff, "-(uint64_t)(uint32_t)lu", hr.counter, "-1ULL)*", hr.stride, "ULL;\n",
-            "    if (_hr_mc<=0xffffffffULL");
+            "    if (WT_LIKELY(_hr_mc<=0xffffffffULL");
+        for vw in hr.views {
+            code.append(" && ");
+            c_hr_end_expr(code, vw, vw.cutoff, true);
+            format(code, "<=(uint32_t)lu", vw.key);
+        }
+        for sp in hr.spans {
+            code.append(" && ");
+            c_hr_end_expr(code, sp, sp.cutoff, true);
+            format(code, "<=n", sp.key);
+        }
+        code.append(")) {\n");
+    } else if hr.is_direct_limit {
+        code.append("    if (WT_LIKELY(");
+        var first = true;
+        for vw in hr.views {
+            if !first { code.append(" && "); }
+            first = false;
+            c_hr_end_expr(code, vw, vw.cutoff, false);
+            format(code, "<=(uint32_t)lu", vw.key);
+        }
+        for sp in hr.spans {
+            if !first { code.append(" && "); }
+            first = false;
+            c_hr_end_expr(code, sp, sp.cutoff, false);
+            format(code, "<=n", sp.key);
+        }
+        code.append(")) {\n");
     } else {
-        format(code, "    if (((uint32_t)lu", hr.cursor, "|(uint32_t)lu", hr.cutoff, ")<=0x7fffffffu && (uint32_t)lu", hr.cutoff, ">=", hr.headroom, "u");
+        format(code, "    if (WT_LIKELY(((uint32_t)lu", hr.cursor, "|(uint32_t)lu", hr.cutoff, ")<=0x7fffffffu && (uint32_t)lu", hr.cutoff, ">=", hr.headroom, "u");
+        for vw in hr.views {
+            code.append(" && ");
+            c_hr_end_expr(code, vw, vw.cutoff, false);
+            format(code, "<=(uint32_t)lu", vw.key);
+        }
+        for sp in hr.spans {
+            code.append(" && ");
+            c_hr_end_expr(code, sp, sp.cutoff, false);
+            format(code, "<=n", sp.key);
+        }
+        code.append(")) {\n");
     }
-    for vw in hr.views {
-        code.append(" && ");
-        c_hr_end_expr(code, vw, hr.cutoff, hr.is_counted);
-        format(code, "<=(uint32_t)lu", vw.key);
-    }
-    for sp in hr.spans {
-        code.append(" && ");
-        c_hr_end_expr(code, sp, hr.cutoff, hr.is_counted);
-        code.append("<=0xffffffffULL && ");
-        c_hr_end_expr(code, sp, hr.cutoff, hr.is_counted);
-        format(code, "<=n", sp.key);
-    }
-    code.append(") {\n");
     let saved_st_len = st.len;
     let saved_lbl_len = labels.len;
     var fdead = false;
@@ -843,44 +1085,69 @@ fn c_ssa_emit_fast_loop(
     while ip < end_ip {
         if !fdead {
             let rel = ip - base_ip;
-            let gidx = hr_find_guard(hr, rel);
+            let gidx = chr_find_guard(hr, rel);
             if gidx >= 0 {
-                if hr.guards[gidx].pops_cond { let _ = st.pop(); }
+                if hr.guards[gidx].pops_cond { let _, _ = c_ssa_b_pop(st, b); }
                 ip = base_ip + hr.guards[gidx].end + 1;
                 continue;
             }
-            if !hr.is_counted && rel == hr.head {
+            if !hr.is_counted && !hr.is_direct_limit && rel == hr.head {
                 let cslot = st.len - 1;
                 format(code, "    su", cslot, "=((uint32_t)lu", hr.cursor, ">(uint32_t)lu", hr.cutoff, "-", hr.headroom, "u);\n");
+                b.st_c[cslot] = -1;
+                b.st_m[cslot] = 1;
             }
-            let ridx = hr_find_read(hr, rel);
+            let ridx = chr_find_read(hr, rel);
             if ridx >= 0 {
                 let rd = hr.reads[ridx];
-                let _ = st.pop();
+                let _, _ = c_ssa_b_pop(st, b);
                 let dst = st.len;
-                st.push(1);
-                c_ssa_note_slot(true, dst, max_u, max_v);
-                format(code, "    memcpy(&sv", dst, ",m", rd.memory, "+(uint32_t)lu", hr.cursor);
-                for j in 0..rd.address.n_locals {
-                    format(code, "+(uint32_t)lu", hr_sum_get(rd.address, j));
+                format(code, "    p=m", rd.memory, "+((uint64_t)(uint32_t)su", dst);
+                if rd.mem_off != 0 { format(code, "+", rd.mem_off, "ULL"); }
+                code.append(");\n");
+                let op = rd.opcode;
+                if op == 0xfd00 {
+                    c_ssa_b_push(st, b, 1);
+                    c_ssa_note_slot(true, dst, max_u, max_v);
+                    format(code, "    memcpy(&sv", dst, ",p,16);\n");
+                } else {
+                    let rmax: i64 = if op == 0x2d { 255 } else if op == 0x2f { 65535 } else { -1 };
+                    c_ssa_b_push(st, b, 0, -1, rmax);
+                    c_ssa_note_slot(false, dst, max_u, max_v);
+                    if op == 0x28 || op == 0x2a || op == 0x35 {
+                        format(code, "    { uint32_t _t; memcpy(&_t,p,4); su", dst, "=_t; }\n");
+                    } else if op == 0x29 || op == 0x2b {
+                        format(code, "    memcpy(&su", dst, ",p,8);\n");
+                    } else if op == 0x2d || op == 0x31 {
+                        format(code, "    su", dst, "=*p;\n");
+                    } else if op == 0x2c {
+                        format(code, "    su", dst, "=(uint32_t)(int8_t)*p;\n");
+                    } else if op == 0x30 {
+                        format(code, "    su", dst, "=(uint64_t)(int8_t)*p;\n");
+                    } else if op == 0x2f || op == 0x33 {
+                        format(code, "    { uint16_t _t; memcpy(&_t,p,2); su", dst, "=_t; }\n");
+                    } else if op == 0x2e {
+                        format(code, "    { int16_t _t; memcpy(&_t,p,2); su", dst, "=(uint32_t)_t; }\n");
+                    } else if op == 0x32 {
+                        format(code, "    { int16_t _t; memcpy(&_t,p,2); su", dst, "=(uint64_t)_t; }\n");
+                    } else {
+                        format(code, "    { int32_t _t; memcpy(&_t,p,4); su", dst, "=(uint64_t)_t; }\n");
+                    }
                 }
-                if rd.address.bias != 0 {
-                    format(code, "+", rd.address.bias, "u");
-                }
-                code.append(",16);\n");
                 ip += 1;
                 continue;
             }
         }
         let e = c_ssa_emit_insn(
             m, bi, ip, wide, true, local_is_v, ret_is_v, used_mems,
-            ltypes, labels, st, max_u, max_v, fdead, fdead_depth, code
+            ltypes, labels, st, b, max_u, max_v, fdead, fdead_depth, code
         );
         if !wtype::err_is_ok(e) { return e; }
         ip += 1;
     }
     labels.resize(saved_lbl_len);
-    st.resize(saved_st_len, 0);
+    c_ssa_b_resize(st, b, saved_st_len);
+    c_ssa_b_clear_locals(b);
     if hr.is_counted {
         code.append("    }\n    }\n#endif\n");
     } else {
@@ -899,11 +1166,23 @@ fn c_function_ssa(m: const wdec::Module&, bi: i64, roles: const u8[:], spectre: 
 
     var local_is_v: bool[>..] = [];
     local_is_v.resize(total_locals, false);
+    var bounds = CSsaBounds {
+        mem0_min: if m.memories.len > 0 && !wide { m.memories[0].limits.min * 65536 } else { 0 },
+        spectre: spectre,
+        ..
+    };
+    bounds.local_is_i32.resize(total_locals, false);
+    bounds.loc_c.resize(total_locals, -1);
+    bounds.loc_m.resize(total_locals, -1);
     for i in ft.len1 {
-        local_is_v[i] = m.val_types[ft.start1 + i].kind == wtype::ValKind.V128;
+        let k = m.val_types[ft.start1 + i].kind;
+        local_is_v[i] = k == wtype::ValKind.V128;
+        bounds.local_is_i32[i] = k == wtype::ValKind.I32;
     }
     for i in body.locals_len {
-        local_is_v[ft.len1 + i] = m.local_types[body.locals_start + i].kind == wtype::ValKind.V128;
+        let k = m.local_types[body.locals_start + i].kind;
+        local_is_v[ft.len1 + i] = k == wtype::ValKind.V128;
+        bounds.local_is_i32[ft.len1 + i] = k == wtype::ValKind.I32;
     }
     var ret_is_v: bool[>..] = [];
     ret_is_v.resize(ft.len2, false);
@@ -955,18 +1234,18 @@ fn c_function_ssa(m: const wdec::Module&, bi: i64, roles: const u8[:], spectre: 
 
     for ip in body.insns_start..last {
         if !dead && !spectre && m.insns[ip].opcode == 3 {
-            var hr = HrPlan {};
-            if hr_plan_loop(m, bi, ip, roles, hr) {
+            var hr = CHrPlan {};
+            if chr_plan_loop(m, bi, ip, roles, hr, true) {
                 let fe = c_ssa_emit_fast_loop(
                     m, bi, ip, hr, wide, local_is_v, ret_is_v, used_mems,
-                    ltypes, labels, st, max_u, max_v, code
+                    ltypes, labels, st, bounds, max_u, max_v, code
                 );
                 if !wtype::err_is_ok(fe) { return fe; }
             }
         }
         let emit_err = c_ssa_emit_insn(
             m, bi, ip, wide, false, local_is_v, ret_is_v, used_mems,
-            ltypes, labels, st, max_u, max_v, dead, dead_depth, code
+            ltypes, labels, st, bounds, max_u, max_v, dead, dead_depth, code
         );
         if !wtype::err_is_ok(emit_err) { return emit_err; }
     }
@@ -981,7 +1260,7 @@ fn c_function_ssa(m: const wdec::Module&, bi: i64, roles: const u8[:], spectre: 
     for mi in used_mems.len {
         if !used_mems[mi] { continue; }
         if mi == 0 {
-            out.append("    uint8_t *const m0=ctx->mem[0].base; size_t n0=ctx->mem[0].len; (void)m0;(void)n0;\n");
+            out.append("    uint8_t *const m0=ctx->mem[0].base; size_t n0=ctx->mem[0].len; WT_ASSUME_MEM0_MIN(n0); (void)m0;(void)n0;\n");
         } else {
             format(out, "    uint8_t *const m", mi, "=ctx->mem[", mi, "].base; const size_t n", mi, "=ctx->mem[", mi, "].len; (void)m", mi, ";(void)n", mi, ";\n");
         }
@@ -990,7 +1269,7 @@ fn c_function_ssa(m: const wdec::Module&, bi: i64, roles: const u8[:], spectre: 
         if local_is_v[i] {
             format(out, "    wt_v128 lv", i, "=");
             if i < ft.len1 { format(out, "args[", i, "].v;\n"); }
-            else { out.append("0;\n"); }
+            else { out.append("WT_V128_ZERO;\n"); }
         } else {
             format(out, "    uint64_t lu", i, "=");
             if i < ft.len1 { format(out, "args[", i, "].u;\n"); }
@@ -1009,7 +1288,7 @@ fn c_function_ssa(m: const wdec::Module&, bi: i64, roles: const u8[:], spectre: 
         out.append("    wt_v128 ");
         for i in max_v {
             if i > 0 { out.push(','); }
-            format(out, "sv", i, "=0");
+            format(out, "sv", i, "=WT_V128_ZERO");
         }
         out.append(";\n");
     }

@@ -15,6 +15,20 @@
 #define PRIVATE __attribute__((visibility("hidden")))
 #define NOINLINE __attribute__((noinline))
 #define WT_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#define WT_LIKELY(x) __builtin_expect(!!(x), 1)
+
+#if (defined(__clang__) || defined(__GNUC__)) && defined(WT_MEM0_MIN_BYTES) && (WT_MEM0_MIN_BYTES > 0ULL)
+#define WT_ASSUME_MEM0_MIN(ml) do { if ((uint64_t)(ml) < WT_MEM0_MIN_BYTES) __builtin_unreachable(); } while (0)
+#else
+#define WT_ASSUME_MEM0_MIN(ml) ((void)0)
+#endif
+
+#if defined(WT_GUARD_PAGES) && defined(__linux__) && (defined(__clang__) || defined(__GNUC__)) && !defined(WT_SPECTRE_MITIGATIONS)
+#define WT_GUARD_ACTIVE 1
+#include <signal.h>
+#include <setjmp.h>
+#define WT_GUARD_SPAN ((size_t)((1ULL << 33) + 65536ULL))
+#endif
 
 #if __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
 #error "This Wasm target requires little-endian memory"
@@ -49,10 +63,49 @@ static inline void fp_set(uint64_t mode) { __asm__ volatile ("msr fpcr, %0" :: "
 #define WT_SPEC_BARRIER() ((void)0)
 #endif
 
+#if defined(__clang__) || defined(__GNUC__)
+typedef uint64_t wt_v128 __attribute__((vector_size(16)));
+#define WT_V128_ZERO ((wt_v128){0ULL, 0ULL})
+#define WT_V128_PAIR(lo, hi) ((wt_v128){(uint64_t)(lo), (uint64_t)(hi)})
+#else
 __extension__ typedef unsigned __int128 wt_v128;
+#define WT_V128_ZERO ((wt_v128)0)
+#define WT_V128_PAIR(lo, hi) (((wt_v128)(uint64_t)(hi) << 64) | (uint64_t)(lo))
+#endif
 typedef union { uint64_t u; uint64_t words[2]; uint8_t bytes[16]; wt_v128 v; } V;
 typedef struct { uint8_t *base; size_t len; unsigned bound; } Memory;
 typedef int32_t (*Callback)(void *,void *,uint32_t,uint64_t,uint64_t,uint64_t *);
+
+#if defined(__clang__) || defined(__GNUC__)
+typedef uint8_t  wt_u8u   __attribute__((aligned(1), may_alias));
+typedef uint16_t wt_u16u  __attribute__((aligned(1), may_alias));
+typedef uint32_t wt_u32u  __attribute__((aligned(1), may_alias));
+typedef uint64_t wt_u64u  __attribute__((aligned(1), may_alias));
+typedef uint64_t wt_u128u __attribute__((vector_size(16), aligned(1), may_alias));
+#endif
+
+#ifdef WT_GUARD_ACTIVE
+#define WT_M0_L(uty, p, dst) do { (dst) = *(const volatile uty *)(p); } while (0)
+#define WT_M0_S(uty, p, val) do { *(volatile uty *)(p) = (uty)(val); } while (0)
+#else
+#define WT_M0_L(uty, p, dst) do { uty _v; memcpy(&_v, (p), sizeof(uty)); (dst) = _v; } while (0)
+#define WT_M0_S(uty, p, val) do { uty _v = (uty)(val); memcpy((p), &_v, sizeof(uty)); } while (0)
+#endif
+#if defined(__clang__) || defined(__GNUC__)
+#ifdef WT_SPECTRE_MITIGATIONS
+#define WT_M0_L_INBOUNDS(uty, p, dst) WT_M0_L(uty, p, dst)
+#define WT_M0_S_INBOUNDS(uty, p, val) WT_M0_S(uty, p, val)
+#elif defined(WT_GUARD_ACTIVE)
+#define WT_M0_L_INBOUNDS(uty, p, dst) do { (dst) = *(const uty *)(p); } while (0)
+#define WT_M0_S_INBOUNDS(uty, p, val) do { *(volatile uty *)(p) = (uty)(val); } while (0)
+#else
+#define WT_M0_L_INBOUNDS(uty, p, dst) do { (dst) = *(const uty *)(p); } while (0)
+#define WT_M0_S_INBOUNDS(uty, p, val) do { *(uty *)(p) = (uty)(val); } while (0)
+#endif
+#else
+#define WT_M0_L_INBOUNDS(uty, p, dst) WT_M0_L(uty, p, dst)
+#define WT_M0_S_INBOUNDS(uty, p, val) WT_M0_S(uty, p, val)
+#endif
 
 static inline uint8_t *range(Memory m, uint64_t pos, uint64_t off, uint64_t size) {
     if (pos > m.len || off > m.len-pos || size > m.len-pos-off) return NULL;

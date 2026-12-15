@@ -156,7 +156,7 @@ fn c_metadata(m: const wdec::Module&, roles: const u8[:], slots: const u32[:], r
 
 fn c_error(msg: const u8[:]) -> wtype::Error { return wtype::err_new(wtype::ErrorKind.Link,msg); }
 
-fn compile_c99(m: const wdec::Module&, dir: const u8[:], spectre: bool) -> wtype::Error {
+fn compile_c99(m: const wdec::Module&, dir: const u8[:], guards: bool, spectre: bool) -> wtype::Error {
     if m.imports.len!=(m.imported_funcs as i64) { return c_error("unsupported non-function import"); }
     if m.memories.len>0 && (m.memories[0].shared || m.memories[0].page_size_log2!=16) {
         return c_error("unsupported C memory layout");
@@ -202,7 +202,12 @@ fn compile_c99(m: const wdec::Module&, dir: const u8[:], spectre: bool) -> wtype
             break;
         }
     }
+    let mem0_is64 = m.memories.len > 0 && m.memories[0].index_type == wtype::IndexType.I64;
+    let mem0_min_bytes: u64 = if minimum <= 0xFFFFFFFFFFFF { minimum * 65536 } else { 0xFFFFFFFFFFFFFFFF };
+    let use_guard_pages = guards && !mem0_is64 && !spectre && m.memories.len > 0;
     if spectre { header.append("#define WT_SPECTRE_MITIGATIONS 1\n"); }
+    if use_guard_pages { header.append("#define WT_GUARD_PAGES 1\n"); }
+    format(header, "#define WT_MEM0_MIN_BYTES ", mem0_min_bytes, "ULL\n");
     header.append(C_HEADER);
     if has_simd {
         header.resize(header.len-7, 0); // strip trailing "#endif\n"

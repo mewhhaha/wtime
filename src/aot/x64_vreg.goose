@@ -1442,6 +1442,7 @@ fn vs_init(
     guard_funcs: const GuardFuncInfo[:] = [],
     fast_lbls: const i64[:] = [],
     no_store: bool = false,
+    pre_hr_words: const u64[:] = [],
 ) {
     vs.active = true;
     vs.save_heights = m.bodies[body_idx].needs_stack_restore;
@@ -2029,7 +2030,7 @@ fn vs_init(
         while ip < body_end {
             if m.insns[ip].opcode == 0x03 {
                 var hr = HrPlan {};
-                if hr_plan_loop(m, body_idx, ip, roles, hr) {
+                if hr_load_pre_plan(pre_hr_words, body_idx, ip, hr) {
                     if (hr.cursor as i64) < total_locs { weights[hr.cursor] += 4096; }
                     if (hr.cutoff as i64) < total_locs { weights[hr.cutoff] += 4096; }
                     if hr.is_counted && (hr.counter as i64) < total_locs { weights[hr.counter] += 4096; }
@@ -6535,8 +6536,11 @@ fn vs_hr_end_calc(a: X64Asm&, vs: const X64VState&, offsets: const i32[:], end: 
     if end.bias != 0 {
         if end.bias <= 0x7FFFFFFF {
             x64_add_ri(a, true, RAX, end.bias as! i32);
+        } else if end.bias <= 0xFFFFFFFF {
+            x64_mov_ri32(a, R11, end.bias as! u32);
+            x64_add_rr(a, true, RAX, R11);
         } else {
-            x64_mov_ri32(a, R11, end.bias);
+            x64_mov_ri64(a, R11, end.bias);
             x64_add_rr(a, true, RAX, R11);
         }
     }
@@ -6570,7 +6574,7 @@ fn vs_emit_hr_entry_check(
         x64_mov_ri32(a, RDX, 0xFFFFFFFF);
         x64_cmp_rr(a, true, RCX, RDX);
         x64_jcc(a, CC_A, fallback_lbl);
-    } else {
+    } else if !hr.is_direct_limit {
         vs_hr_load_u32(a, vs, offsets, RAX, hr.cursor);
         vs_hr_load_u32(a, vs, offsets, RCX, hr.cutoff);
         x64_mov_rr(a, false, RDX, RAX);
@@ -6581,12 +6585,14 @@ fn vs_emit_hr_entry_check(
         x64_jcc(a, CC_B, fallback_lbl);
     }
     for vw in hr.views {
+        if hr.is_direct_limit { vs_hr_load_u32(a, vs, offsets, RCX, vw.cutoff); }
         vs_hr_end_calc(a, vs, offsets, vw);
         vs_hr_load_u32(a, vs, offsets, RDX, vw.key);
         x64_cmp_rr(a, true, RAX, RDX);
         x64_jcc(a, CC_A, fallback_lbl);
     }
     for sp, i in hr.spans {
+        if hr.is_direct_limit { vs_hr_load_u32(a, vs, offsets, RCX, sp.cutoff); }
         vs_hr_end_calc(a, vs, offsets, sp);
         x64_mov_ri32(a, RDX, 0xFFFFFFFF);
         x64_cmp_rr(a, true, RAX, RDX);
@@ -6646,9 +6652,32 @@ fn vs_emit_hr_load(
     }
     let base_reg = vs_alloc_reg(a, vs, offsets, vs_reg_bit(areg));
     x64_mov_rm(a, true, base_reg, R15, extra_off);
-    let dst_x = vs_alloc_xmm(a, vs, offsets);
-    x64_movdqu_idx_d(a, dst_x, base_reg, areg, ins.u64_val as! i32);
-    vs_free_reg(vs, base_reg);
-    if aown { vs_free_reg(vs, areg); }
-    vs.stack.push(VVal { kind: VK_XMM, reg: dst_x, .. });
+    var disp: i32 = 0;
+    if ins.u64_val <= 0x7FFFFFFF {
+        disp = ins.u64_val as! i32;
+    } else {
+        x64_mov_ri32(a, R11, ins.u64_val as! u32);
+        x64_add_rr(a, true, base_reg, R11);
+    }
+    let op = ins.opcode;
+    if op == 0xfd00 {
+        let dst_x = vs_alloc_xmm(a, vs, offsets);
+        x64_movdqu_idx_d(a, dst_x, base_reg, areg, disp);
+        vs_free_reg(vs, base_reg);
+        if aown { vs_free_reg(vs, areg); }
+        vs.stack.push(VVal { kind: VK_XMM, reg: dst_x, .. });
+    } else {
+        let dst = base_reg;
+        if op == 0x28 || op == 0x2A || op == 0x35 { x64_load_idx32_d(a, dst, base_reg, areg, disp); }
+        else if op == 0x29 || op == 0x2B { x64_load_idx64_d(a, dst, base_reg, areg, disp); }
+        else if op == 0x2C { x64_load_idx8_sx_d(a, false, dst, base_reg, areg, disp); }
+        else if op == 0x2D || op == 0x31 { x64_load_idx8_zx_d(a, dst, base_reg, areg, disp); }
+        else if op == 0x2E { x64_load_idx16_sx_d(a, false, dst, base_reg, areg, disp); }
+        else if op == 0x2F || op == 0x33 { x64_load_idx16_zx_d(a, dst, base_reg, areg, disp); }
+        else if op == 0x30 { x64_load_idx8_sx_d(a, true, dst, base_reg, areg, disp); }
+        else if op == 0x32 { x64_load_idx16_sx_d(a, true, dst, base_reg, areg, disp); }
+        else { x64_load_idx32_sx64_d(a, dst, base_reg, areg, disp); }
+        if aown { vs_free_reg(vs, areg); }
+        vs.stack.push(VVal { kind: VK_REG, reg: dst, .. });
+    }
 }

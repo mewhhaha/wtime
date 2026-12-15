@@ -156,7 +156,7 @@ fn c_simd_op(out: u8[>..]&, ins: wdec::Instruction) -> bool {
     if op < 0xfd00 || op > 0xfdff { return false; }
     let sub = op & 0xff;
     if sub == 0x0c {
-        format(out,"    s[sp++].v=(((wt_v128)",ins.u64_val2,"ULL<<64)|",ins.u64_val,"ULL);\n");
+        format(out,"    s[sp++].v=WT_V128_PAIR(",ins.u64_val,"ULL,",ins.u64_val2,"ULL);\n");
         return true;
     }
     if sub == 0x0d {
