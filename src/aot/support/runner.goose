@@ -205,7 +205,7 @@ extern fn sys_remote(fd: i64, addr: u8[28]&, size: u32[1]&) -> i64;
 extern fn sys_shutdown(fd: i64, how: i64) -> i64;
 extern fn sys_sock_error(fd: i64, level: i64, opt: i64, out: u32[1]&, size: u32[1]&) -> i64;
 extern fn sys_set_option(fd: i64, level: i64, opt: i64, value: u32[1]&, size: i64) -> i64;
-extern fn sys_poll_many(fds: u8[2048]&, count: i64, timeout: i64) -> i64;
+extern fn sys_poll_many(fds: i64, count: i64, timeout: i64) -> i64;
 extern fn sys_send_guest(fd: i64, ptr: i64, size: i64, flags: i64, addr: u8[28]&, len: i64) -> i64;
 extern fn sys_recv_guest(fd: i64, ptr: i64, size: i64, flags: i64, addr: u8[28]&, len: u32[1]&) -> i64;
 
@@ -223,12 +223,11 @@ export fn wt_socket(op: i64, fd: i64, arg: i64, ptr: i64, size: i64) -> i64 {
         return if rc < 0 { rc } else { 0-(err[0] as i64) };
     }
     if op == 9 {
-        if size < 0 || size > 2048 || size%8 != 0 { return -22; }
-        var events: u8[2048] = [0; 2048];
-        guest_copy(ptr, events[..size]);
-        let rc = sys_poll_many(events, size/8, arg);
-        if rc >= 0 { guest_store(ptr, events[..size]); }
-        return rc;
+        // A later pollfd can be the only ready descriptor. Wait on the
+        // whole checked slice with one deadline, including infinite waits.
+        if size < 0 || size%8 != 0 { return -22; }
+        guest_check(ptr,size);
+        return sys_poll_many(store_address(ptr),size/8,arg);
     }
     if op == 10 || op == 11 {
         if arg < 1 || arg > 255 { return -22; }
@@ -278,6 +277,41 @@ extern fn sys_socketpair(family: i64, kind: i64, protocol: i64, pair: u8[8]&) ->
 // application or letting a host waitpid(-1) reap request workers.
 extern fn sys_clone(flags: i64, stack: i64, parent_tid: i64, child_tid: i64, tls: i64) -> i64;
 let WAIT_CLONE: i64 = 0x80000000;
+// Trusted Linux x64 reactor. epoll_event is packed (4 flag bytes,
+// 8 data bytes). Wait writes directly into the checked output range.
+extern fn sys_epoll_create1(flags: i64) -> i64;
+extern fn sys_epoll_ctl(ep: i64, op: i64, fd: i64, event: u8[12]&) -> i64;
+extern fn sys_epoll_wait(ep: i64, events: i64, count: i64, timeout: i64) -> i64;
+extern fn sys_fcntl(fd: i64, op: i64, arg: i64) -> i64;
+
+export fn wt_reactor(op: i64, ep: i64, fd: i64, arg: i64, ptr: i64, size: i64) -> i64 {
+    if op == 0 { return sys_epoll_create1(0x80000); }
+    if op == 1 { return sys_eventfd2(0,0x80800); }
+    if op == 2 { return sys_fcntl(fd,1030,0); } // F_DUPFD_CLOEXEC
+    if op == 3 { return sys_fcntl(fd,1,0); } // F_GETFD
+    if op == 4 {
+        var event: u8[12] = [0;12];
+        if arg < 1 || arg > 3 || size != 12 { return -22; }
+        guest_copy(ptr,event);
+        return sys_epoll_ctl(ep,arg,fd,event);
+    }
+    if op == 5 {
+        if size < 12 || size > 4096*12 || size%12 != 0 { return -22; }
+        guest_check(ptr,size);
+        return sys_epoll_wait(ep,store_address(ptr),size/12,arg);
+    }
+    if op == 6 || op == 7 {
+        var word: u8[8] = [1,0,0,0,0,0,0,0];
+        loop {
+            let rc = if op == 6 { sys_write(fd,word) } else { sys_read(fd,word) };
+            if rc == -4 { continue; }
+            if rc == 8 || rc == -11 { return 0; }
+            return if rc < 0 { rc } else { -5 };
+        }
+    }
+    return -22;
+}
+
 // A nonblocking semaphore is shared by every listener after fork.
 // Reads claim exactly one request slot. Writes release it after reaping.
 extern fn sys_eventfd2(count: i64, flags: i64) -> i64;

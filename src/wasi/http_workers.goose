@@ -269,7 +269,7 @@ fn coordinate_http<H>(children: HttpChild[:], options: HttpServerConfig) -> i32 
             binary::write_u32le(poll,options.shutdown_fd as u32);
             binary::write_u32le(poll,1);
         }
-        let ready = poll_network(poll,if poll.len <= 2048 { -1 } else { 10 });
+        let ready = poll_network(poll,-1);
         if ready == -4 { continue; }
         if ready < 0 { return 1; }
         if watch && poll[signal+6] != 0 {

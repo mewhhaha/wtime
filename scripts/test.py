@@ -1440,6 +1440,8 @@ def main() -> int:
             test_preview3_files(tmp, goosew, bootstrap)
             test_preview2_network(tmp, goosew, bootstrap)
             test_preview3_network(tmp, goosew, bootstrap)
+            reactor = run([sys.executable, "-B", "scripts/check_reactor.py", "--goosew", goosew, "--wtime-aot", bootstrap])
+            print("  [WASI] " + reactor.stdout.strip())
             test_preview2_http(tmp, goosew, bootstrap)
             import check_wasip3
             check_wasip3.check_http(build_linux_test(tmp, "preview3_http", goosew, bootstrap))

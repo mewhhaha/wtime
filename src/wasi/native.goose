@@ -52,6 +52,7 @@ fn native_ctl(fd: i64, op: i64, arg: i64) -> i64 {
     let _ = arg;
     return -38;
 }
+fn native_reactor(op: i64, ep: i64, fd: i64, arg: i64, data: u8[:]) -> i64 { return -38; }
 fn native_socket(op: i64, fd: i64, arg: i64, data: u8[:]) -> i64 {
     let _ = op;
     let _ = fd;

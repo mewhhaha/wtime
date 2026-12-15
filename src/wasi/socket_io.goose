@@ -137,14 +137,6 @@ fn network_event(ctx: Preview2&, key: u64, events: u8[>..]&) -> i64 {
 }
 
 fn poll_network(events: u8[:], timeout: i64) -> i64 {
-    var pos: i64 = 0;
-    var ready: i64 = 0;
-    while pos < events.len {
-        let end = if events.len-pos > 2048 { pos+2048 } else { events.len };
-        let rc = native_socket(9, 0, if pos == 0 { timeout } else { 0 }, events[pos..end]);
-        if rc < 0 { return rc; }
-        ready += rc;
-        pos = end;
-    }
-    return ready;
+    if events.len == 0 { return 0; }
+    return native_socket(9,0,timeout,events);
 }

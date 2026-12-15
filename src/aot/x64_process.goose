@@ -21,7 +21,7 @@ fn process_import(name: const u8[:]) -> bool {
         name == "wt_store_heap" || name == "wt_store_discard" || name == "wt_store_frame" || name == "wt_store_enter" || name == "wt_store_memory" ||
         name == "wt_store_sync" || name == "wt_store_sync_page" || name == "wt_pool" || name == "wt_parallelism" ||
         name == "wt_shutdown_fd" || name == "wt_cancel_worker" ||
-        name == "wt_request_worker" || name == "wt_socket" || name == "wt_send" || name == "wt_recv" ||
+        name == "wt_request_worker" || name == "wt_socket" || name == "wt_reactor" || name == "wt_send" || name == "wt_recv" ||
         name == "wt_cache_dir" || name == "wt_cache_entry" ||
         name == "wt_cli_input" || name == "wt_command_output" || name == "wt_preopen" || name == "wt_open" || name == "wt_mutate" ||
         name == "wt_read" || name == "wt_write" || name == "wt_ctl" ||
@@ -255,6 +255,10 @@ fn process_primitive(a: X64Asm&, name: const u8[:], reserve: i64, wide: bool, fa
     else if name == "view_clock" { process_syscall(a,228,2,2); }
     else if name == "view_futex" { process_syscall(a,202,4,8); }
     else if name == "sys_clone" { process_syscall(a, 56, 5, 0); }
+    else if name == "sys_epoll_create1" { process_syscall(a, 291, 1, 0); }
+    else if name == "sys_epoll_ctl" { process_syscall(a, 233, 4, 8); }
+    else if name == "sys_epoll_wait" { process_syscall(a, 232, 4, 0); }
+    else if name == "sys_fcntl" { process_syscall(a, 72, 3, 0); }
     else if name == "sys_eventfd2" { process_syscall(a, 290, 2, 0); }
     else if name == "sys_affinity" { process_syscall(a, 204, 3, 4); }
     else if name == "sys_exit_group" { process_syscall(a, 231, 1, 0); }
@@ -275,7 +279,7 @@ fn process_primitive(a: X64Asm&, name: const u8[:], reserve: i64, wide: bool, fa
     else if name == "sys_shutdown" { process_syscall(a, 48, 2, 0); }
     else if name == "sys_set_option" { process_syscall(a, 54, 5, 8); }
     else if name == "sys_sock_error" { process_syscall(a, 55, 5, 24); }
-    else if name == "sys_poll_many" { process_syscall(a, 7, 3, 1); }
+    else if name == "sys_poll_many" { process_syscall(a, 7, 3, 0); }
     else if name == "sys_send_guest" { process_syscall(a, 44, 6, 16); }
     else if name == "sys_recv_guest" { process_syscall(a, 45, 6, 48); }
     else if name == "sys_lseek" { process_syscall(a, 8, 3, 0); }
