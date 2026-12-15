@@ -898,9 +898,11 @@ Heap growth and native weak maps remain open. Constant initializer expressions a
 
 ### Seeded AOT comparison on Linux x64
 
-Run `python3 -B scripts/check_native_seeds.py "$RUST"` with a checkout of Rust `2fe6f48`. The [adapter](../scripts/check_native_seeds.py) runs the original `aot_diff_fuzz.rs` tests, including their Rust optimization profiles, tier comparison, negative controls and AArch64 compile checks. It adds a second execution on the Rust x64 Store with an image from the local Goose `wtime-run compile`. It compares the outcome, exported state and memory using the original comparator, including incremental collection checks where requested. The ignored batch driver remains separate. These checks cover the Goose compiler. They do not measure the Goose host or verify Goose AArch64 code.
+Run `python3 -B scripts/check_native_seeds.py "$RUST" --wtime-aot "$WTIME_AOT_BIN"` with Rust `2fe6f48`. The [adapter](../scripts/check_native_seeds.py) runs the original `aot_diff_fuzz.rs` tests with their optimization profiles, tier comparison, negative controls and AArch64 compile checks. It also invokes the original Python batch driver at seed 500 for five rounds. CI checks the case counts and every result in both runs.
 
-The first run matched 33 of 56 generated inputs. Wide arithmetic brought the count to 40. Preserving custom page sizes brought it to 48. Native stack switching brought it to 56/56. All eight rounds match for each of the scalar, multi-memory, SIMD, GC descriptor, exception, atomic and continuation families. Three additional state checks match for a return, a trap and an exception. CI requires every input to compile and match. The continuation family checks that incremental mark and sweep both run during the call.
+On Linux x64, both Stores execute images from Rust and Goose. The [Goose client](../src/test_memory_links.goose) reads exported numeric globals and hashes the full current length of each exported memory after the call, including after a trap or uncaught exception. The [test adapter](../tests/fixtures/precompiled/seed_store.rs.in) converts raw values, exception fields and trap categories into the original Rust comparator's types. An unknown outcome or unsupported value fails the check.
+
+Both Stores matched the decoded reference for 56/56 generated cases, 35/35 separate batch cases and 3/3 additional state checks covering a return, a trap and an exception. The generated inputs cover scalar, multi-memory, SIMD, GC descriptor, exception, atomic and continuation operations. Incremental mark and sweep checks during the call run on Rust's Store with both producers. Goose's Store uses its own moving collector. The AArch64 compile checks exercise Rust only.
 
 ### Compiling stack switching on Linux x64
 

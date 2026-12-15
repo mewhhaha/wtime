@@ -123,6 +123,69 @@ fn invoke_reference(s: wrt::Store&, inst: wcomp::ComponentInstance&, id: u32, ar
     show_reference(inst,value,waot::store_function_ref(m,m.val_types[ty.start2].ref_type.heap));
 }
 
+fn append_value(result: u8[>..]&, v: wtype::Value) {
+    if v.kind == wtype::ValKind.V128 {
+        format(result," v128:",v.lo,":",v.hi);
+        return;
+    }
+    if v.kind == wtype::ValKind.Ref {
+        if v.ref_val.kind == wtype::RefKind.Null { result.append(" funcref:null"); }
+        else if v.ref_val.kind == wtype::RefKind.Func { result.append(" funcref:nonnull"); }
+        else { exit(12); }
+        return;
+    }
+    let kind = if v.kind == wtype::ValKind.I32 { "i32" } else if v.kind == wtype::ValKind.I64 { "i64" }
+        else if v.kind == wtype::ValKind.F32 { "f32" } else { "f64" };
+    format(result," ",kind,":",v.lo);
+}
+
+// The seeded differential suite observes exports even after a trap. Read
+// the current mapping, including custom-sized pages grown during the call.
+fn export_state(s: const wrt::Store&, inst: wcomp::ComponentInstance&, group: i64) {
+    let ex,pending = wcomp::take_pending_exception(inst);
+    if pending {
+        let tag,valid = wcomp::native_exception_tag(inst,ex);
+        assert(valid);
+        let start = if tag == 0 { 0 } else { inst.native_tag_ends[tag-1] };
+        var line: u8[>..] = [];
+        line.append("exception");
+        for i in inst.native_tag_ends[tag]-start {
+            let v,ok = wcomp::native_exception_field(inst,ex,i);
+            assert(ok);
+            append_value(line,v);
+        }
+        print(line);
+    }
+    var buf: u8[4096] = [0;4096];
+    for b,i in inst.bindings.members {
+        if b.group != group { continue; }
+        let name = wcomp::member_name(inst.bindings,i);
+        if b.sort == wcomp::CORE_MEMORY {
+            let mem = inst.native_memories[b.index];
+            let size = s.mems[b.index].byte_len as i64;
+            var hash: u64 = 0xcbf29ce484222325;
+            var at: i64 = 0;
+            while at < size {
+                let n = if size-at > buf.len { buf.len } else { size-at };
+                assert(wwasi::native_store_sync_page(buf[..n],mem.base+at,0) == 0);
+                for byte in buf[..n] { hash = (hash ^ (byte as u64))*1099511628211; }
+                at += n;
+            }
+            print("memory ",name," ",size," ",hash);
+        } else if b.sort == wcomp::CORE_GLOBAL {
+            let g = inst.native_globals[b.index];
+            let kind = g.ty.value.kind;
+            assert(kind != wtype::ValKind.Ref);
+            let width = if kind == wtype::ValKind.V128 { 16 } else { 8 };
+            assert(wwasi::heap_copy(buf[..width],g.cell,0));
+            var line: u8[>..] = [];
+            format(line,"global ",name);
+            append_value(line,wwasi::read_native_value(buf,0,kind));
+            print(line);
+        }
+    }
+}
+
 fn main() {
     let argv = args();
     if argv.len < 3 || argv[1] != "--allow-precompiled" { exit(2); }
@@ -380,6 +443,8 @@ fn main() {
                 }
             };
             assert(ok && inst.native_pins.len == 0);
+        } else if op == "export-state" {
+            export_state(s,inst,group);
         } else if op == "get" {
             let pos = wcomp::binding_index(inst.bindings,group,word(line,at),wcomp::CORE_GLOBAL,false);
             if pos < 0 { exit(20); }
@@ -391,7 +456,8 @@ fn main() {
             let pos = wcomp::binding_index(inst.bindings,group,field,wcomp::CORE_FUNC,false);
             if pos < 0 { write_stderr(field); exit(7); }
             let func = s.funcs[inst.bindings.members[pos].index];
-            if number(word(line,at)) != (func.host_results_len as u64) { exit(8); }
+            let arity = word(line,at);
+            if arity != "auto" && number(arity) != (func.host_results_len as u64) { exit(8); }
             if op == "inspect" {
                 let arg = if at < line.len { word(line,at) } else { "" };
                 invoke_reference(s,inst,func.host_id,arg);
@@ -423,21 +489,7 @@ fn main() {
             }
             var result: u8[>..] = [];
             result.append("ok");
-            for v in s.stack {
-                if v.kind == wtype::ValKind.V128 {
-                    format(result," v128:",v.lo,":",v.hi);
-                    continue;
-                }
-                if v.kind == wtype::ValKind.Ref {
-                    if v.ref_val.kind == wtype::RefKind.Null { result.append(" funcref:null"); }
-                    else if v.ref_val.kind == wtype::RefKind.Func { result.append(" funcref:nonnull"); }
-                    else { exit(12); }
-                    continue;
-                }
-                let kind = if v.kind == wtype::ValKind.I32 { "i32" } else if v.kind == wtype::ValKind.I64 { "i64" }
-                    else if v.kind == wtype::ValKind.F32 { "f32" } else { "f64" };
-                format(result," ",kind,":",v.lo);
-            }
+            for v in s.stack { append_value(result,v); }
             print(result);
         } else { exit(11); }
     }

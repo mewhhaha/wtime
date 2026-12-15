@@ -225,7 +225,8 @@ jobs:
             --oracle-aot "$reference/target/debug/wtime-aot"
           python3 -B scripts/check_store_original.py .cache/rust-oracle \
             --wtime-aot "$HOME/.local/opt/prev-wtime/wtime-aot"
-          python3 -B scripts/check_native_seeds.py .cache/rust-oracle
+          python3 -B scripts/check_native_seeds.py .cache/rust-oracle \
+            --wtime-aot "$HOME/.local/opt/prev-wtime/wtime-aot"
           python3 -B scripts/check_native_continuations.py --rust-store .cache/rust-oracle \
             --wtime-aot "$HOME/.local/opt/prev-wtime/wtime-aot"
           python3 -B scripts/check_native_scalars.py --exchange --rust-store .cache/rust-oracle \
