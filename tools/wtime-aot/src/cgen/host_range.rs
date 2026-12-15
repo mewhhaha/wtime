@@ -5,7 +5,7 @@ use super::{
 };
 use super::{block_type, c_numeric_arity, emit_c_insn, simd};
 
-const MAX_LOOP_INSNS: usize = 896;
+const MAX_LOOP_INSNS: usize = 2048;
 
 #[derive(Clone, Debug)]
 struct Sum {
