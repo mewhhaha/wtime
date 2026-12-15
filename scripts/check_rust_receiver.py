@@ -13,9 +13,10 @@ from check_run_original import SUITES, dependencies, original_tests
 def check_profiles(host, tmp, accepts_goose):
     lib = dependencies(host)["wtime_aot_host"]
     reader = tmp / "read-bundles"
+    # Rustup must resolve the same rust-toolchain.toml as the Cargo build.
     subprocess.run(["rustc", "--edition=2024", ROOT / "tests/fixtures/precompiled/identity.rs.in",
                     "--crate-name", "identity", "-L", f"dependency={lib.parent}",
-                    "--extern", f"wtime_aot_host={lib}", "-o", reader], check=True)
+                    "--extern", f"wtime_aot_host={lib}", "-o", reader], cwd=host, check=True)
     subprocess.run([reader, tmp, "pinned" if accepts_goose else "strict"], check=True, timeout=60)
 
 
