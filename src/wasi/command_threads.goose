@@ -23,6 +23,7 @@ import wasi.store_machine;
 const COMMAND_JOB: i64 = 0x57415349;
 
 struct CommandLane {
+    preview1_only: bool = false,
     group: i64 = 0,
     limit: u64 = 64,
     explicit_limit: bool = false,

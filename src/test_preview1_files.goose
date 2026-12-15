@@ -25,8 +25,9 @@ fn main() {
     let _ = wrt::engine_init(eng, wtype::config_all_phase3());
     var s = wrt::Store {};
     wrt::store_init(s, eng);
-    var files = wwasi::Preview1Files {};
-    var index: i64 = 2;
+    let host = argv.len > 2 && argv[2] == "--host";
+    var files = wwasi::Preview1Files { standalone: !host, .. };
+    var index: i64 = if host { 3 } else { 2 };
     while index < argv.len {
         require(wwasi::p1_mount(files, argv[index], argv[index+1], argv[index+2] == "rw"), "mount");
         index += 3;
@@ -74,7 +75,35 @@ fn main() {
         } else if op == 3 {
             let real, _ = binary::read_u64le(bytes, 0);
             let mono, _ = binary::read_u64le(bytes, 8);
-            wwasi::wasi_deterministic_clock(s, real, mono, 1, 0);
+            let resolution = if n == 32 { binary::u64le(bytes,16) } else { 1 as u64 };
+            let step = if n == 32 { binary::u64le(bytes,24) } else { 0 as u64 };
+            wwasi::wasi_deterministic_clock(s,real,mono,resolution,step);
+        } else if op == 4 {
+            s.host_capture_stdio = true;
+            wwasi::wasi_stdin_bytes(s,bytes);
+        } else if op == 5 {
+            let at = addr as i64;
+            wwasi::wasi_add_env(s,bytes[..at],bytes[at..]);
+        } else if op == 6 {
+            wwasi::wasi_add_arg(s,bytes);
+        } else if op == 7 {
+            wwasi::wasi_deterministic_random(s,binary::u64le(bytes,0));
+        } else if op == 8 {
+            if addr == 1 { out.append(s.host_stdout); }
+            else { out.append(s.host_stderr); }
+        } else if op == 9 {
+            let f,found = wrt::store_instance_export(s,inst,bytes);
+            require(found,"missing export");
+            let empty: wtype::Value[0] = [];
+            s.wasi_exited = false;
+            let r = wrt::invoke_func_with_host(eng,s,f.addr,empty) { k,id => wwasi::wasi_dispatch_files(files,s,k,id) };
+            require(r.kind == wrt::OutcomeKind.Error,"expected exit or trap");
+            if s.wasi_exited && r.err.trap_code == wtype::TrapCode.Other {
+                binary::write_u64le(out,s.wasi_exit_code as u64);
+            } else {
+                require(!s.wasi_exited && r.err.trap_code == wtype::TrapCode.Unreachable,"unexpected trap");
+                binary::write_u64le(out,0xffffffffffffffff);
+            }
         }
         require(out.len == len, "wrong response size");
         if out.len > 0 { write_stdout(out); }

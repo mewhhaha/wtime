@@ -30,7 +30,7 @@ fn main() {
         exit(wtype::cli_exit_code(hosts.kind));
     }
 
-    var files = wwasi::Preview1Files {};
+    var files = wwasi::Preview1Files { standalone: true, .. };
     var mod_path: u8[>..] = [];
     var idx: i64 = 1;
     var after_sep = false;

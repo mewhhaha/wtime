@@ -279,6 +279,7 @@ fn process_primitive(a: X64Asm&, name: const u8[:], reserve: i64, wide: bool, fa
     else if name == "sys_shutdown" { process_syscall(a, 48, 2, 0); }
     else if name == "sys_set_option" { process_syscall(a, 54, 5, 8); }
     else if name == "sys_sock_error" { process_syscall(a, 55, 5, 24); }
+    else if name == "sys_fionread" { process_syscall(a, 16, 3, 4); }
     else if name == "sys_poll_many" { process_syscall(a, 7, 3, 0); }
     else if name == "sys_send_guest" { process_syscall(a, 44, 6, 16); }
     else if name == "sys_recv_guest" { process_syscall(a, 45, 6, 48); }

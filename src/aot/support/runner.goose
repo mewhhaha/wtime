@@ -64,7 +64,9 @@ fn pin_parent(fd: i64, ptr: i64, len: i64, name: u8[256]&) -> i64 {
     if rc < 0 { return rc; }
     var start = len;
     while start > 0 && path[start-1] != '/' { start -= 1; }
-    if start == len || (len-start == 1 && path[start] == '.') { return -22; }
+    // Resolve the parent of a trailing dot before applying the operation
+    // to that directory. Missing and non-directory parents fail here.
+    if start == len { return -22; }
     if len-start == 2 && path[start] == '.' && path[start+1] == '.' { return -1; }
     if len-start > 255 { return -36; }
     for i in len-start { name[i] = path[start+i]; }
@@ -142,6 +144,7 @@ export fn wt_ctl(fd: i64, op: i64, arg: i64) -> i64 {
     if op == 0 { return sys_close(fd); }
     if op == 1 { return sys_dup(fd); }
     if op == 6 { return sys_lseek(fd, 0, 1); }
+    if op == 7 { return sys_lseek(fd, arg, 0); }
     if op == 2 { return sys_truncate(fd, arg); }
     if op == 3 { return sys_fsync(fd); }
     if op == 4 { return sys_fdatasync(fd); }
@@ -205,6 +208,7 @@ extern fn sys_remote(fd: i64, addr: u8[28]&, size: u32[1]&) -> i64;
 extern fn sys_shutdown(fd: i64, how: i64) -> i64;
 extern fn sys_sock_error(fd: i64, level: i64, opt: i64, out: u32[1]&, size: u32[1]&) -> i64;
 extern fn sys_set_option(fd: i64, level: i64, opt: i64, value: u32[1]&, size: i64) -> i64;
+extern fn sys_fionread(fd: i64, request: i64, count: i32[1]&) -> i64;
 extern fn sys_poll_many(fds: i64, count: i64, timeout: i64) -> i64;
 extern fn sys_send_guest(fd: i64, ptr: i64, size: i64, flags: i64, addr: u8[28]&, len: i64) -> i64;
 extern fn sys_recv_guest(fd: i64, ptr: i64, size: i64, flags: i64, addr: u8[28]&, len: u32[1]&) -> i64;
@@ -228,6 +232,18 @@ export fn wt_socket(op: i64, fd: i64, arg: i64, ptr: i64, size: i64) -> i64 {
         if size < 0 || size%8 != 0 { return -22; }
         guest_check(ptr,size);
         return sys_poll_many(store_address(ptr),size/8,arg);
+    }
+    if op == 12 {
+        var count: i32[1] = [0];
+        let rc = sys_fionread(fd,0x541b,count);
+        return if rc < 0 { rc } else { count[0] as i64 };
+    }
+    if op == 13 {
+        var stat: i64[18] = [0;18];
+        let rc = sys_fstat(fd,stat);
+        if rc < 0 { return rc; }
+        let kind = stat[3] & 0xf000;
+        return if kind == 0x1000 || kind == 0xc000 { 1 } else { 0 };
     }
     if op == 10 || op == 11 {
         if arg < 1 || arg > 255 { return -22; }

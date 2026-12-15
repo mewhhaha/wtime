@@ -22,6 +22,8 @@ struct P1File {
     inherit: u64 = 0,
     flags: u64 = 0,
     cursor: u64 = 0,
+    directory_cookie: u64 = 2,
+    directory_offset: i64 = 0,
     directory: bool = false,
     writable: bool = false,
     name: i64 = -1,
@@ -29,6 +31,7 @@ struct P1File {
 }
 
 root struct Preview1Files {
+    standalone: bool = false,
     table: dictionary<u32, P1File> = dictionary<u32, P1File> {},
     names: u8[>..] = [],
     next: u32 = 3,
@@ -367,7 +370,7 @@ fn p1_path_op(files: Preview1Files&, s: wrt::Store&, mem: u32, f: P1File, op: u3
             code = p1_stat(fd, fields);
             if code == 0 {
                 // The standalone Preview 1 API rejects nofollow symlink timestamps.
-                if p1_kind(fields[3] >> 12) == 7 { code = 58; }
+                if files.standalone && p1_kind(fields[3] >> 12) == 7 { code = 58; }
                 else { code = p1_times(s, fd, a[4..]); }
             }
         } else if at { code = p1_metadata(s, mem, fd, a[4]); }
@@ -494,7 +497,11 @@ fn p1_dispatch(files: Preview1Files&, s: wrt::Store&, mem: u32, op: u32, a: cons
         if a[2] < (f.length as u64) { return ERRNO_NAMETOOLONG; }
         return p1_put(s, mem, a[1], files.names[f.name..f.name+f.length]);
     }
-    if op == WASI_FD_READDIR { return p1_readdir(s, mem, f, a); }
+    if op == WASI_FD_READDIR {
+        let status = p1_readdir(s,mem,f,a,files.standalone);
+        let _ = files.table.insert(fd,f);
+        return status;
+    }
     if op == WASI_PATH_OPEN { return p1_open(files, s, mem, f, a); }
     if (op >= WASI_PATH_CREATE_DIR && op <= WASI_PATH_RENAME)
         || op == WASI_PATH_LINK || op == WASI_PATH_SYMLINK || op == WASI_PATH_READLINK
@@ -519,7 +526,12 @@ fn p1_event(files: Preview1Files&, s: const wrt::Store&, event: PollEvent, id: u
     let need: u64 = (1 << 27) | (if ev.tag == 1 { 2 } else { 64 });
     if f.fd < 0 && f.stdio < 0 { ev.error = ERRNO_BADF; }
     else if (f.base & need) != need { ev.error = ERRNO_NOTCAPABLE; }
-    else if f.stdio >= 0 { return stdio_event(s, ev, f.stdio as u32); }
+    else if f.stdio >= 0 {
+        let mode = if f.stdio == 1 { s.wasi_stdout_mode } else { s.wasi_stderr_mode };
+        let inherited = if f.stdio == 0 { s.wasi_inherit_stdin } else { !s.host_capture_stdio || mode == 2 };
+        if !files.standalone && inherited && native_store_cpu() >= 0 { ev.fd = f.stdio; }
+        else { return stdio_event(s, ev, f.stdio as u32); }
+    }
     else if ev.tag == 2 { ev.nbytes = 65536; }
     else {
         var stat: u64[18] = [0; 18];
@@ -564,13 +576,14 @@ fn wasi_dispatch_files(files: Preview1Files&, s: wrt::Store&, kind: u32, op: u32
 }
 
 struct P1Entry {
+    next: i64 = 0,
     ino: u64,
     kind: u8,
     start: i64,
     end: i64,
 }
 
-fn p1_collect(fd: i64, entries: P1Entry[>..]&, names: u8[>..]&) -> u32 {
+fn p1_collect(fd: i64, entries: P1Entry[>..]&, names: u8[>..]&, single: bool) -> u32 {
     var buf: u8[4096] = [0; 4096];
     loop {
         let n = native_read(buf, fd, 0, 1);
@@ -589,34 +602,27 @@ fn p1_collect(fd: i64, entries: P1Entry[>..]&, names: u8[>..]&) -> u32 {
             if name != "." && name != ".." {
                 let start = names.len;
                 names.append(name);
-                entries.push(P1Entry { ino: ino, kind: p1_kind(buf[pos+18]), start: start, end: names.len });
+                entries.push(P1Entry { next: binary::u64le(buf,pos+8) as! i64, ino: ino, kind: p1_kind(buf[pos+18]), start: start, end: names.len });
             }
             pos = next;
         }
+        if single && entries.len != 0 { return 0; }
     }
 }
 
-fn p1_readdir(s: wrt::Store&, mem: u32, f: P1File, a: const u64[:]) -> u32 {
-    if !wrt::mem_check_range(s, mem, a[1], a[2]) { return ERRNO_FAULT; }
-    if !f.directory { return 54; }
-    if (f.base & (1 << 14)) == 0 { return ERRNO_NOTCAPABLE; }
+fn p1_sorted(fd: i64, f: P1File, cookie: u64, cap: i64, buf: u8[>..]&) -> u32 {
     var stat: u64[18] = [0; 18];
     let e = p1_stat(f.fd, stat);
     if e != 0 { return e; }
-    let fd = native_open(".", f.fd, 65536);
-    if fd < 0 { return p1_errno(fd); }
     // Both special names describe the guest root. Do not expose the host
     // parent's inode. Subsequent cookies index the sorted byte names.
     var entries: P1Entry[>..] = [];
     var names: u8[>..] = "...";
-    for i in 2 { entries.push(P1Entry { ino: stat[1], kind: 3, start: i, end: 2*i+1 }); }
-    let err = p1_collect(fd, entries, names);
-    let _ = native_ctl(fd, 0, 0);
+    for i in 2 { entries.push(P1Entry { ino: stat[1], kind: 3, start: i, end: 2*i+1, .. }); }
+    let err = p1_collect(fd, entries, names, false);
     if err != 0 { return err; }
     sort(entries[2..]) { x, y => compare(names[x.start..x.end], names[y.start..y.end]) < 0 };
-    var buf: u8[>..] = [];
-    var index = a[3];
-    let cap = a[2] as i64;
+    var index = cookie;
     while index < (entries.len as u64) && buf.len < cap {
         let entry = entries[index as i64];
         index += 1;
@@ -626,7 +632,71 @@ fn p1_readdir(s: wrt::Store&, mem: u32, f: P1File, a: const u64[:]) -> u32 {
         binary::write_u32le(buf, entry.kind);
         buf.append(names[entry.start..entry.end]);
     }
-    if buf.len > cap { buf.resize(cap, 0); }
+    return 0;
+}
+
+// The guest cookie counts complete records. Linux d_off is an opaque
+// position in this directory, so save it separately and resume only
+// after a fully returned or explicitly skipped entry. A rewind starts
+// a new traversal. The state travels with the descriptor on renumber.
+fn p1_stream(fd: i64, f: P1File&, cookie: u64, cap: i64, buf: u8[>..]&) -> u32 {
+    if cookie < f.directory_cookie {
+        f.directory_cookie = 2;
+        f.directory_offset = 0;
+    }
+    if cookie < 2 {
+        var stat: u64[18] = [0;18];
+        let status = p1_stat(f.fd,stat);
+        if status != 0 { return status; }
+        for i in (cookie as i64)..2 {
+            binary::write_u64le(buf,(i+1) as u64);
+            binary::write_u64le(buf,stat[1]);
+            binary::write_u32le(buf,(i+1) as u32);
+            binary::write_u32le(buf,3);
+            buf.append(if i == 0 { "." } else { ".." });
+            if buf.len >= cap { return 0; }
+        }
+    }
+    if f.directory_offset != 0 {
+        let seek = native_ctl(fd,7,f.directory_offset);
+        if seek < 0 { return p1_errno(seek); }
+    }
+    var entries: P1Entry[>..] = [];
+    var names: u8[>..] = [];
+    loop {
+        entries.clear();
+        names.clear();
+        let err = p1_collect(fd,entries,names,true);
+        if err != 0 || entries.len == 0 { return err; }
+        for entry in entries {
+            if f.directory_cookie >= cookie {
+                binary::write_u64le(buf,f.directory_cookie+1);
+                binary::write_u64le(buf,entry.ino);
+                binary::write_u32le(buf,(entry.end-entry.start) as u32);
+                binary::write_u32le(buf,entry.kind);
+                buf.append(names[entry.start..entry.end]);
+                if buf.len > cap { return 0; }
+            }
+            f.directory_cookie += 1;
+            f.directory_offset = entry.next;
+            if buf.len == cap { return 0; }
+        }
+    }
+}
+
+fn p1_readdir(s: wrt::Store&, mem: u32, f: P1File&, a: const u64[:], standalone: bool) -> u32 {
+    if !wrt::mem_check_range(s, mem, a[1], a[2]) { return ERRNO_FAULT; }
+    if !f.directory { return 54; }
+    if (f.base & (1 << 14)) == 0 { return ERRNO_NOTCAPABLE; }
+    if a[2] == 0 { return p1_word(s,mem,a[4],0); }
+    let fd = native_open(".", f.fd, 65536);
+    if fd < 0 { return p1_errno(fd); }
+    let cap = a[2] as i64;
+    var buf: u8[>..] = [];
+    let err = if standalone { p1_sorted(fd,f,a[3],cap,buf) } else { p1_stream(fd,f,a[3],cap,buf) };
+    let _ = native_ctl(fd,0,0);
+    if err != 0 { return err; }
+    if buf.len > cap { buf.resize(cap,0); }
     let code = p1_put(s, mem, a[1], buf);
     if code != 0 { return code; }
     return p1_word(s, mem, a[4], buf.len as u32);

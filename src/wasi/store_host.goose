@@ -79,7 +79,7 @@ fn native_start(m: const wdec::Module&, meta: const waot::StoreMeta&, code: cons
     if s.wasi_exited { error.clear(); return s.wasi_exit_code; }
     if init != 0 { append_command_failure(error,init,frame); return 1; }
     error.clear();
-    error.append("WASI Preview 1 execution failed: ");
+    error.append(if lane.preview1_only { "guest execution failed: " } else { "WASI Preview 1 execution failed: " });
     let child = lane.tid != 0;
     let name = if child { "wasi_thread_start" } else { "_start" };
     for ex, i in m.exports {
@@ -132,7 +132,7 @@ fn native_start(m: const wdec::Module&, meta: const waot::StoreMeta&, code: cons
 fn native_instance(m: const wdec::Module&, meta: const waot::StoreMeta&, code: const waot::StoreCode&,
     files: Preview1Files&, s: wrt::Store&, limits: wrt::ExecutionLimits, error: u8[>..]&, interrupt: u64 = 0, lane: CommandLane = CommandLane {}) -> i32 {
     error.clear();
-    error.append("failed to instantiate core module: ");
+    error.append(if lane.preview1_only { "failed to instantiate module: " } else { "failed to instantiate core module: " });
     if m.imported_funcs+(if lane.group != 0 { m.imported_memories } else { 0 }) != m.imports.len || !native_tables_supported(m,meta,false,false,true) ||
         meta.memory_max.len > 65 || (limits.timeout_ns >= 0 && interrupt == 0) {
         error.append("unsupported native Store features");
@@ -216,7 +216,7 @@ fn run_core_image(eng: wrt::Engine&, request: CommandLane, raw: const u8[:], fil
         for imp in m.imports {
             if wdec::mod_slice(m,imp.module_span) == "wasi" && wdec::mod_slice(m,imp.name_span) == "thread-spawn" { spawn = true; }
         }
-        if lane.tid == 0 && (spawn || m.imported_memories != 0) && m.imported_memories <= 65 {
+        if !lane.preview1_only && lane.tid == 0 && (spawn || m.imported_memories != 0) && m.imported_memories <= 65 {
             group.resize(40+8*m.imported_memories,0);
             lane.group = native_store_frame(group);
             if spawn {

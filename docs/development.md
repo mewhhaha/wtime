@@ -20,7 +20,7 @@ All `wtime` libraries and tools are organized under `src/` with dotted Goose imp
 | `src/conformance/{sexpr,wat,wast}.goose` | `wconf` | S-expression parser, WAT->Wasm encoder, `.wast` runner with `spectest` host |
 | `src/component/{wit,binary}.goose` | `wcomp` | WIT parser, Component Model binary decoder (`0x0d`), Canonical ABI layout helpers |
 | `src/bindgen/` | `wbind` | WIT-to-Goose and WIT-to-Rust code generator |
-| `src/wtime_*.goose` | (entrypoints) | `wtime-cli`, `wtime-aot`, `wtime-wasi`, `wtime-goose`, `wtime-conformance`, `wtime-probe`, `wtime-run`, `wtime-bindgen`, `wtime-c-api` |
+| `src/wtime_*.goose` | (entrypoints) | `wtime-cli`, `wtime-aot`, `wtime-wasi`, `wtime-wasi-run`, `wtime-goose`, `wtime-conformance`, `wtime-probe`, `wtime-run`, `wtime-bindgen`, `wtime-c-api` |
 
 ---
 
@@ -1821,9 +1821,30 @@ The [WASI harness](../src/test_wasi.goose) uses the [two-page module](../tests/f
 
 After instantiation, `wwasi::wasi_attach_instance` binds the exported `memory` in the Store. An embedder can supply `wasi_add_env`, `wasi_stdin_bytes`, `wasi_deterministic_clock` and `wasi_deterministic_random`. The current Store holds one WASI context. Inherited stdin polling returns an event with `ENOSYS`. Captured input reports its remaining length or hangup. The system clock wait uses millisecond sleep slices.
 
+### Native Preview 1 command runner
+
+On Linux x64, [`wtime-wasi-run`](../src/wtime_wasi_run.goose) accepts a core Wasm command. It compiles the source in memory and calls `_start` with the native Store and the Preview 1 imports. The module path becomes the first guest argument. Use `--` before a path starting with a dash. The first `--` immediately after the path separates the module from guest arguments. Supply environment entries explicitly with `--env K=V`. The runner supports `--spectre`, `--fuel N` and `--epoch-ms N`. Components, threads and precompiled artifacts use `wtime-run`.
+
+```sh
+build/wtime-wasi-run --ro-dir ./input::/data --env MODE=read app.wasm -- arg
+python3 -B scripts/check_wasi_run.py "$RUST" --wtime-aot "$WTIME_AOT_BIN"
+```
+
+The [comparison](../scripts/check_wasi_run.py) ran the three original Rust parser tests and all eleven `wasi_host.rs` tests on Rust `2fe6f48`. All passed. It then ran the original CLI consumer unchanged with the Goose executable, including the read-only and writable directory mounts, argument and environment output, exit code 7 and interruption of an infinite loop.
+
+All ten other host cases passed with [test adapters](../tests/fixtures/wasi/host_snapshot.rs.in). Four use the native runner. The import test executes its original `_start`. The other three add a wrapper to return the observable portion of guest memory so the Rust assertions can check it. Six use the [Goose embedding harness](../src/test_preview1_files.goose) to keep one Store across calls, supply deterministic inputs and inspect memory. This covers the guest behavior, including the directory pagination and clock assertions. It does not establish source compatibility with Rust's linker or context builder.
+
+The runner matched Rust on exit status and both output streams in 40 command comparisons. Seven further comparisons check the complete `poll_oneoff` result for inherited streams, including a clock competing with stdin, data, EOF, invalid descriptors, write capacity and event order. All seven initially failed. The Linux native host now waits for inherited descriptors and uses the kernel's available byte count. All seven match. The [Linux reactor](#linux-socket-reactor) has a separate test suite for persistent registrations.
+
+The [native embedding example](../src/test_wasi_embedding.goose) ports the compile-only Rust documentation example. The comparison runs it with a guest that checks the read-only mount's inherited rights, returns arguments, environment and guest mount name in captured stdout, and exits with status 23.
+
+The 29 Rust host library unit tests passed on Linux x64. These are counted separately from the integration tests. Remaining work includes the other operating systems and the shutdown callback API.
+
 ### Preview 1 files on Linux x64
 
-The Linux x64 launchers run `wtime-wasi.host.elf` and `wtime-run.host.elf`. Both accept `--dir HOST`. The latter also accepts `--dir HOST::GUEST` and `--ro-dir HOST::GUEST` with either a component or a core module. Both use the same private native operations as Preview 2. Guest file numbers are separate from host descriptors. A file opened for append keeps a separate OS append handle so positional writes can still overwrite existing data. The Preview 1 standalone tests expect `ENOTSUP` for timestamp changes on a symlink with following disabled. The Preview 2 host updates the symlink itself in that case.
+On Linux x64, `wtime-wasi`, `wtime-wasi-run` and `wtime-run` accept `--dir HOST`. The two native command runners also support `--dir HOST::GUEST` and `--ro-dir HOST::GUEST`. They share the private file operations used by Preview 2. Guest file numbers are separate from host descriptors. A file opened for append keeps a separate OS append handle so positional writes can still overwrite existing data. The Preview 1 standalone tests expect `ENOTSUP` for timestamp changes on a symlink with following disabled. The native Preview 1 and Preview 2 hosts update the symlink itself in that case. The lifecycle test now verifies that its target keeps the original timestamp.
+
+The native host reads directory records in 4 KiB batches. It saves the Linux position of the last complete record alongside the guest cookie. Short buffers can return a partial record, and the next call can request the complete record again. The standalone host keeps sorted names. In an exact comparison on a directory with 260 children, 11 of 14 pages differed when the native host also sorted names. All 14 pages now match Rust, including rewinds and partial headers.
 
 Embedders with the native imports can create a [`Preview1Files`](../src/wasi/preview1_files.goose) per Store. Call `p1_mount` for each host path and guest name, pass the table to `wasi_dispatch_files` for all callbacks, then call `p1_close_all` on teardown. The direct bootstrap host has only path operations, restricts directory mutations to direct children and returns `ENOSYS` for operations requiring file handles.
 

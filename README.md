@@ -21,6 +21,7 @@ Everything in `wtime` lives under `src/` in pure Goose with flat arenas (`root s
 | **`wtime-cli`** | `src/wtime_cli.goose` | CLI for `check`, `exports`, `hints`, and `run` with `--profile`, `--fuel`, and exit codes `0..5` |
 | **`wtime-aot`** | `src/wtime_aot.goose` | Standalone AOT compiler with pure-Goose `--backend x64` (ELF64 `ET_EXEC` + `--cdylib` ABI 8), `--backend aarch64` (ELF64 `ET_EXEC` + `--cdylib`), `--backend c`, `--backend rust`, and content-addressed `build --cache` |
 | **`wtime-wasi`** | `src/wtime_wasi.goose` | WASI Preview 1 host and runner |
+| **`wtime-wasi-run`** | `src/wtime_wasi_run.goose` | Native Linux x64 Preview 1 command runner with environment, directory mounts, fuel and epoch deadlines |
 | **`wtime-goose`** | `src/wtime_goose.goose` | Goose-to-Wasm module host (`goose.*`, `env.gs_os_*`, WASI subset, `--timing-json`) |
 | **`wtime-conformance`** | `src/wtime_conformance.goose` | S-expression parser, WAT->Wasm binary encoder (`encode`), and `.wast` spec runner (`run`) with `spectest` host |
 | **`wtime-probe`** | `src/wtime_probe.goose` | Development tool for [isolated validation and execution comparisons](docs/development.md#probe-and-feature-profiles) |
@@ -32,7 +33,7 @@ Everything in `wtime` lives under `src/` in pure Goose with flat arenas (`root s
 
 ## Building with `goosew` and the previous `wtime-aot`
 
-The build script bootstraps all nine entrypoints in two stages.
+The build script bootstraps all ten entrypoints in two stages.
 
 1. **`goosew`** compiles each `src/wtime_*.goose` entrypoint to direct WebAssembly (`--target wasm-direct --wasm-memory64 --wasm-max-pages 262144 -O2`). The probe uses 3,072 pages to fit the test harness’s address space limit. The direct x64 `wtime-run.elf` bootstrap uses `-O1` to fit the previous compiler’s signature limit. The Linux x64 launcher uses the second-stage host built at `-O2` by default.
 2. **Previous `wtime-aot`** compiles each `.wasm` module to a statically linked native Linux ELF64 executable at `build/<name>.elf`.
@@ -41,7 +42,7 @@ On Linux x64 a private Goose linker emits [the C library](docs/development.md#c-
 
 On Linux x64, `build/wtime-cli` uses a second-stage host for bounded file and stream reads and stdout error handling. The direct bootstrap executable checks the module size after reading the file.
 
-On Linux x64 the `build/wtime-run` and `build/wtime-wasi` launchers use second-stage executables with [Preview 1 directory handles](docs/development.md#wasi-preview-1). The runner supports [command and per-request fuel and deadlines](docs/development.md#runner-fuel-and-deadlines). The component runner also supports [standard stream polling](docs/development.md#component-execution), [Preview 2 files](docs/development.md#preview-2-files-on-linux-x64), [opt-in TCP and UDP](docs/development.md#preview-2-sockets-on-linux-x64), [Preview 2 HTTP/1.x](docs/development.md#preview-2-http-on-linux-x64) and [Preview 2 and 3 HTTP/2 serving](docs/development.md#plaintext-http2-serving-on-linux-x64). On Linux x64, [`wtime-run compile`](docs/development.md#compiling-store-images-on-linux-x64) generates native Store images for a subset of integer Wasm. The [component command runner](docs/development.md#component-execution) compiles supported Wasm in memory before execution. The runner accepts [trusted native core modules and component bundles](docs/development.md#running-trusted-native-core-modules-on-linux-x64) with explicit `--allow-precompiled`. Those artifacts execute with host privileges. The direct bootstrap executables remain available without these native imports.
+On Linux x64 the `build/wtime-run`, `build/wtime-wasi-run` and `build/wtime-wasi` launchers use second-stage executables with [Preview 1 directory handles](docs/development.md#wasi-preview-1). The runner supports [command and per-request fuel and deadlines](docs/development.md#runner-fuel-and-deadlines). The component runner also supports [standard stream polling](docs/development.md#component-execution), [Preview 2 files](docs/development.md#preview-2-files-on-linux-x64), [opt-in TCP and UDP](docs/development.md#preview-2-sockets-on-linux-x64), [Preview 2 HTTP/1.x](docs/development.md#preview-2-http-on-linux-x64) and [Preview 2 and 3 HTTP/2 serving](docs/development.md#plaintext-http2-serving-on-linux-x64). On Linux x64, [`wtime-run compile`](docs/development.md#compiling-store-images-on-linux-x64) generates native Store images for a subset of integer Wasm. The [component command runner](docs/development.md#component-execution) compiles supported Wasm in memory before execution. The runner accepts [trusted native core modules and component bundles](docs/development.md#running-trusted-native-core-modules-on-linux-x64) with explicit `--allow-precompiled`. Those artifacts execute with host privileges. The direct bootstrap executables remain available without these native imports.
 
 ```sh
 # Type-check all Goose targets

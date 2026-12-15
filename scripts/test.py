@@ -1118,6 +1118,9 @@ def test_wtime_wasi_and_run(build_dir: Path, tmp: Path) -> None:
     assert r.stdout == "wasi-ok\n", repr(r.stdout)
 
     if sys.platform == "linux" and os.uname().machine == "x86_64":
+        native = run([str(build_dir / "wtime-wasi-run"), "--fuel=100", "--spectre", str(wasi_wasm),
+                      "--", "arg1", "arg2"], expect=3)
+        assert native.stdout == "wasi-ok\n", repr(native.stdout)
         wat = tmp / "p1_file.wat"
         wat.write_text("""(module
           (import "wasi_snapshot_preview1" "path_open" (func $open

@@ -6,6 +6,8 @@ import types.error;
 import types.types;
 import runtime.store;
 import wasi.errors;
+import wasi.native;
+import binary;
 
 fn wasi_deterministic_clock(s: wrt::Store&, realtime: u64, monotonic: u64, resolution: u64, step: u64) {
     s.wasi_virtual_clock = true;
@@ -64,6 +66,7 @@ fn wasi_random_fill(s: wrt::Store&, dst: u8[:]) -> bool {
 }
 
 struct PollEvent {
+    fd: i64 = -1,
     userdata: u64 = 0,
     tag: u8 = 0,
     error: u32 = 0,
@@ -90,6 +93,63 @@ fn poll_oneoff(s: wrt::Store&, mem: u32) -> wtype::Error {
     return poll_with(s, mem) { ev, id => stdio_event(s, ev, id) };
 }
 
+// Immediate guest events precede kernel readiness, even when the guest
+// subscribed to the inherited streams first. Only report an expired clock
+// when the descriptor poll timed out.
+fn poll_inherited(s: const wrt::Store&, pending: const PollEvent[:], timeout: u64,
+                  events: PollEvent[>..]&) -> i64 {
+    var fds: u8[>..] = [];
+    for ev in pending {
+        binary::write_u32le(fds,ev.fd as u32);
+        binary::write_u32le(fds,if ev.tag == 1 { 1 } else { 4 });
+    }
+    let start = clock_ns();
+    let finite = events.len != 0;
+    loop {
+        if s.cancelled || (s.epoch_deadline >= 0 && clock_ns() >= s.epoch_deadline) { return -4; }
+        var ms: i64 = -1;
+        if timeout == 0 || (finite && s.wasi_virtual_clock) { ms = 0; }
+        else if finite {
+            let elapsed = (clock_ns()-start) as! u64;
+            if elapsed >= timeout { ms = 0; }
+            else {
+                let left = (timeout-elapsed-1)/1000000+1;
+                ms = if left > 2147483647 { 2147483647 } else { left as i64 };
+            }
+        }
+        if s.epoch_deadline >= 0 && (ms < 0 || ms > 10) { ms = 10; }
+        let count = native_socket(9,0,ms,fds);
+        if count == -4 { continue; }
+        if count < 0 { return count; }
+        if count == 0 {
+            if ms == 0 || (finite && ((clock_ns()-start) as! u64) >= timeout) { return 0; }
+            continue;
+        }
+        for item,i in pending {
+            let flags = fds[i*8+6];
+            if flags == 0 { continue; }
+            var ev = item;
+            if (flags & 32) != 0 { ev.error = ERRNO_BADF; }
+            else if (flags & 8) != 0 && (flags & 21) == 0 { ev.error = ERRNO_IO; }
+            else {
+                if (flags & 16) != 0 { ev.flags = 1; }
+                var empty: u8[0] = [];
+                if ev.tag == 1 {
+                    let available = native_socket(12,ev.fd,0,empty);
+                    if available >= 0 {
+                        ev.nbytes = available as u64;
+                        if available == 0 && (flags & 1) != 0 { ev.flags = 1; }
+                    } else if (flags & 1) != 0 { ev.nbytes = 1; }
+                } else {
+                    ev.nbytes = if native_socket(13,ev.fd,0,empty) == 1 { 4096 } else { 65536 };
+                }
+            }
+            events.push(ev);
+        }
+        return count;
+    }
+}
+
 fn poll_with<Ready>(s: wrt::Store&, mem: u32) -> wtype::Error {
     let count_ptr: u64 = wtype::val_as_u32(s.stack.pop());
     let n: u64 = wtype::val_as_u32(s.stack.pop());
@@ -103,6 +163,7 @@ fn poll_with<Ready>(s: wrt::Store&, mem: u32) -> wtype::Error {
 
     // Subscriptions may overlap the output. Read them all before writing.
     var events: PollEvent[>..] = [];
+    var pending: PollEvent[>..] = [];
     var earliest: u64 = 0xffffffffffffffff;
     for _ in n as i64 {
         let data, _ = wrt::mem_load_u64(s, mem, input);
@@ -120,11 +181,22 @@ fn poll_with<Ready>(s: wrt::Store&, mem: u32) -> wtype::Error {
         } else if tag == 1 || tag == 2 {
             ev = Ready(ev, id);
         } else { return errno(s, ERRNO_INVAL); }
-        if ev.delay < earliest { earliest = ev.delay; }
-        events.push(ev);
+        if ev.fd >= 0 { pending.push(ev); }
+        else {
+            if ev.delay < earliest { earliest = ev.delay; }
+            events.push(ev);
+        }
         input += 48;
     }
-    if earliest > 0 {
+    var waited = false;
+    if pending.len != 0 {
+        let ready = poll_inherited(s,pending,earliest,events);
+        if ready == -4 { return wtype::err_new(wtype::ErrorKind.ResourceLimit,"execution interrupted"); }
+        if ready < 0 { return errno(s,ERRNO_IO); }
+        if ready > 0 { earliest = 0; }
+        else { waited = !s.wasi_virtual_clock; }
+    }
+    if earliest > 0 && !waited {
         if s.wasi_virtual_clock { wasi_advance(s, earliest); }
         else {
             let start = clock_ns();

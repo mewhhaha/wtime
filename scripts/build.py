@@ -28,6 +28,7 @@ TARGETS = [
     ("wtime-cli", "src/wtime_cli.goose"),
     ("wtime-aot", "src/wtime_aot.goose"),
     ("wtime-wasi", "src/wtime_wasi.goose"),
+    ("wtime-wasi-run", "src/wtime_wasi_run.goose"),
     ("wtime-goose", "src/wtime_goose.goose"),
     ("wtime-conformance", "src/wtime_conformance.goose"),
     ("wtime-probe", "src/wtime_probe.goose"),
@@ -361,7 +362,7 @@ def main() -> int:
         shutil.rmtree(out_dir)
 
     goosew = find_goosew(args.goosew)
-    native_hosts = {"wtime-cli", "wtime-wasi", "wtime-run"}
+    native_hosts = {"wtime-cli", "wtime-wasi", "wtime-wasi-run", "wtime-run"}
     linux_x64 = args.backend == "x64" and sys.platform == "linux" and platform.machine() == "x86_64"
     if not linux_x64:
         native_hosts.clear()
@@ -443,7 +444,7 @@ def main() -> int:
             # goosew partitions this sparse address space into fixed regions.
             # Leave room for 10M decoded CLI instructions in one region and
             # for the larger Store images used by the runner.
-            host_pages = {"wtime-run": 8388608, "wtime-cli": 1048576}.get(name, 262144)
+            host_pages = {"wtime-run": 8388608, "wtime-wasi-run": 8388608, "wtime-cli": 1048576}.get(name, 262144)
             build_linux_host(goosew, ["--target", "wasm-direct", "--wasm-memory64",
                              "--wasm-max-pages", str(host_pages), "--cache-dir", str(cache_dir),
                              args.opt, "-o", str(host_wasm)], Path(src).name, memory_views=name == "wtime-run", parallel=name == "wtime-cli")
