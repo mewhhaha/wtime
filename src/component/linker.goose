@@ -147,6 +147,8 @@ struct WaitEvent {
 }
 
 struct WaitTarget {
+    // Unit payloads need no memory. A read may still be waiting on a writer.
+    pending: bool = false,
     set: u32 = 0,
     memory: i64 = -1,
     ptr: u64 = 0,

@@ -15,10 +15,46 @@ from test import ROOT, build_linux_test, build_test, check_native_async
 INPUTS = ROOT / "tests/fixtures/precompiled"
 
 
+def check_async_inputs(tmp, host, libs):
+    # Add byte comparisons to a temporary copy. Keep the upstream test
+    # bodies, including all validation and execution assertions, intact.
+    original = host.parent / "wtime-component/tests/component_async.rs"
+    source = original.read_text()
+    fixtures = {
+        "end_to_end_interpreter_executes_async_component_builtins": "interp-builtins",
+        "remediation_upstream_opcodes_reject_bad_bytes_and_execute_context_yield_backpressure": "interp-context",
+        "remediation_max_flat_async_params_4_and_void_retptr": "interp-sum5",
+        "remediation_is_async_validation_and_linker_matching": "interp-ping",
+        "remediation_interpreter_callback_async_lift_blocked_read_commit_and_empty_poll_zero": "interp-event",
+        "remediation_per_task_return_stack_double_return_and_missing_void_return": "task-void",
+        "remediation_stream_write_and_async_lower_journaled_rollback_and_result_mismatch": "interp-badresult",
+    }
+
+    def compare(match):
+        test = re.findall(r"^fn (\w+)\(", source[:match.start()], re.M)[-1]
+        path = ROOT / "tests/fixtures/component/async" / (fixtures.pop(test) + ".wasm")
+        return (f'assert_eq!({match[1]}.as_slice(), &include_bytes!(r#"{path}"#)[..]);\n    '
+                + match[0])
+
+    modified = re.sub(r"let (?:component|comp) = Component::from_binary\(&(\w+)\).unwrap\(\);", compare, source)
+    if fixtures:
+        raise AssertionError(f"unmatched original async inputs: {sorted(fixtures)}")
+    src = tmp / "component_async.rs"
+    src.write_text(modified)
+    binary = tmp / "component_async_original"
+    cmd = ["rustc", "--edition", "2024", "--test", src,
+           "-L", f"dependency={libs['wtime_component'].parent}", "-o", binary]
+    for name in ("wtime_runtime", "wtime_component", "wtime_types"):
+        cmd += ["--extern", f"{name}={libs[name]}"]
+    subprocess.run(cmd, check=True, cwd=host)
+    subprocess.run([binary], check=True, timeout=60, cwd=original.parent.parent)
+
+
 def check_async_reference(tmp, host):
     from check_run_original import dependencies
 
     libs = dependencies(host)
+    check_async_inputs(tmp, host, libs)
     src = ROOT / "tests/fixtures/component/async/oracle.rs.in"
     binary = tmp / "async_reference"
     cmd = ["rustc", "--edition", "2024", "--crate-name", "async_reference", src,

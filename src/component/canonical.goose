@@ -377,6 +377,29 @@ fn task_return(inst: ComponentInstance&, s: wrt::Store&, a: Adapter, base: i64) 
     return ComponentError {};
 }
 
+// Validate the full guest buffer before checking either endpoint. Even
+// a blocked read, a short write or a dropped peer must validate its range.
+fn check_channel_buffer(s: const wrt::Store&, inst: const ComponentInstance&, a: Adapter,
+    ptr: u64, count: i64) -> ComponentError {
+    let stream = a.op < 21;
+    let items = if stream { count } else { 1 };
+    let operation = if a.op == 15 { "stream.read" } else { "stream.write" };
+    if stream && count > inst.limits.max_list_elements {
+        var msg: u8[..128] = "";
+        format(msg, operation, " count ", count, " exceeds limit ", inst.limits.max_list_elements);
+        return component_error(ComponentErrorKind.LimitExceeded, msg);
+    }
+    let ty = channel_element(inst, a.target);
+    if ty == 0 { return ComponentError {}; }
+    let layout = abi_layout(inst.bindings, ty);
+    if items > 0 && layout.size > 4294967295/items {
+        var msg: u8[..128] = "";
+        format(msg, operation, " buffer byte length overflow");
+        return canon_error(msg);
+    }
+    return check_range(s, a.options.memory, ptr, (layout.size*items) as u64, layout.alignment);
+}
+
 recursive fn async_builtin<H>(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentInstance&, a: Adapter) -> ComponentError {
     let base = s.stack.len-a.inputs;
     let op = a.op;
@@ -470,13 +493,17 @@ recursive fn async_builtin<H>(eng: wrt::Engine&, s: wrt::Store&, inst: Component
         s.stack.push(wtype::val_u64((ch.reader as u64) | ((ch.writer as u64)<<32)));
         return ComponentError {};
     }
+    if action == 1 || action == 2 {
+        let range = check_channel_buffer(s, inst, a, ptr, count);
+        if range.kind != ComponentErrorKind.None { return range; }
+    }
     let read = action%2 == 1;
     let index = find_channel(inst, a.target, handle, read, a.scope);
     if index < 0 { return component_error(ComponentErrorKind.Resource, "invalid stream or future handle"); }
     if action >= 5 {
         if op < 21 { return close_stream(inst, index, read, H); }
         let ch = inst.channels[index];
-        if read && ch.read.memory >= 0 && !ch.delivered { return component_error(ComponentErrorKind.Resource, "cannot drop future readable handle while a read is pending"); }
+        if read && ch.read.pending && !ch.delivered { return component_error(ComponentErrorKind.Resource, "cannot drop future readable handle while a read is pending"); }
         if !read && ch.rendezvous { return component_error(ComponentErrorKind.Resource, "cannot drop future writable handle while a write is pending"); }
         if read && ch.ready && !ch.rendezvous {
             inst.channels[index].read = WaitTarget {};
@@ -497,7 +524,7 @@ recursive fn async_builtin<H>(eng: wrt::Engine&, s: wrt::Store&, inst: Component
         if e.kind == ComponentErrorKind.None { s.stack.push(wtype::val_u32(status)); }
         return e;
     }
-    if read && inst.channels[index].read.memory >= 0 { return canon_error("read already pending"); }
+    if read && inst.channels[index].read.pending { return canon_error("read already pending"); }
     if op == 15 && stream_width(inst, index) == 0 && (inst.channels[index].host != 0 || inst.channels[index].writer == 0) {
         let elem = channel_element(inst, a.target);
         let layout = abi_layout(inst.bindings, elem);
@@ -532,14 +559,14 @@ recursive fn async_builtin<H>(eng: wrt::Engine&, s: wrt::Store&, inst: Component
         let status, e = transfer_stream(s, inst, index, read, a.options.memory, ptr, count, H);
         if e.kind != ComponentErrorKind.None { return e; }
         if read && status == CHANNEL_BLOCKED {
-            inst.channels[index].read = WaitTarget { set: inst.channels[index].read.set, memory: a.options.memory, ptr: ptr, count: count };
+            inst.channels[index].read = WaitTarget { pending: true, set: inst.channels[index].read.set, memory: a.options.memory, ptr: ptr, count: count };
         }
         s.stack.push(wtype::val_u32(status));
     } else if read {
         let status, e = read_future(s, inst, index, a.options.memory, ptr);
         if e.kind != ComponentErrorKind.None { return e; }
         if status == CHANNEL_BLOCKED {
-            inst.channels[index].read = WaitTarget { set: inst.channels[index].read.set, memory: a.options.memory, ptr: ptr, .. };
+            inst.channels[index].read = WaitTarget { pending: true, set: inst.channels[index].read.set, memory: a.options.memory, ptr: ptr, .. };
         }
         s.stack.push(wtype::val_u32(status));
     } else {
@@ -895,6 +922,21 @@ fn finish_task(inst: ComponentInstance&, out: wrt::RunOutcome, result: Component
     return ComponentError {};
 }
 
+fn host_result_error(inst: const ComponentInstance&, sig: RuntimeType, actual: i64) -> ComponentError {
+    if inst.call_depth > 0 && sig.tag == 0x43 {
+        let raw = inst.native_modules.len == 0;
+        if actual == 0 && sig.result != 0 {
+            return canon_error(if raw { "non-void async lowered component function returned no value" }
+                else { "non-void component function returned no value" });
+        }
+        if actual != 0 && sig.result == 0 {
+            return canon_error(if raw { "void async lowered component function returned a value" }
+                else { "void component function returned a value" });
+        }
+    }
+    return canon_error("component result type mismatch");
+}
+
 recursive fn invoke_component<H>(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentInstance&, id: i64,
     args: const ComponentVal[:], result: ComponentVal&) -> ComponentError {
     if s.store_id != inst.store_id || s.engine_id != eng.engine_id { return link_error("component belongs to another Store"); }
@@ -919,7 +961,7 @@ recursive fn invoke_component<H>(eng: wrt::Engine&, s: wrt::Store&, inst: Compon
         let e = H(event, args, &result);
         if e.kind != ComponentErrorKind.None { return e; }
         if result.pending && polling { return ComponentError {}; }
-        if result.pending || result.ty != sig.result { return canon_error("component result type mismatch"); }
+        if result.pending || result.ty != sig.result { return host_result_error(inst, sig, result.ty); }
         return ComponentError {};
     }
     if f.options.asynchronous && inst.tasks.len >= 256 {
@@ -1180,6 +1222,39 @@ recursive fn lower_list<H>(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentIns
     return ptr, list.length as u32, ComponentError {};
 }
 
+// Interpreted async imports cross the core runtime's host-error boundary.
+// Native calls can retain the original component error and guest trace.
+fn import_failure(inst: ComponentInstance&, adapter: Adapter, err: ComponentError) -> wtype::Error {
+    if inst.native_modules.len != 0 || (adapter.op <= 4 && !adapter.options.asynchronous) {
+        return adapter_failure(inst, err);
+    }
+    if !wtype::err_is_ok(err.runtime_error) {
+        let re = err.runtime_error;
+        var out = wtype::Error {
+            kind: re.kind,
+            trap_code: re.trap_code,
+            has_offset: re.has_offset,
+            array_bounds: re.array_bounds,
+            offset: re.offset,
+            context: re.context,
+            context_index: re.context_index,
+            trace_token: re.trace_token,
+            ..
+        };
+        out.msg.append(re.msg);
+        return out;
+    }
+    if err.kind == ComponentErrorKind.CanonicalAbi || err.kind == ComponentErrorKind.Resource {
+        return wtype::err_trap(wtype::TrapCode.Other, err.message);
+    }
+    var kind = wtype::ErrorKind.Host;
+    if err.kind == ComponentErrorKind.LimitExceeded { kind = wtype::ErrorKind.ResourceLimit; }
+    if err.kind == ComponentErrorKind.Link { kind = wtype::ErrorKind.Link; }
+    if err.kind == ComponentErrorKind.Decode { kind = wtype::ErrorKind.Decode; }
+    if err.kind == ComponentErrorKind.Validation { kind = wtype::ErrorKind.Validation; }
+    return wtype::err_new(kind, err.message);
+}
+
 // Canonical lower adapters live in the core Store. Re-entering a different
 // lifted component must leave the outer guest's frame and operand stack intact.
 recursive fn dispatch_component<H>(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentInstance&, kind: u32, addr: u32) -> wtype::Error {
@@ -1201,14 +1276,7 @@ recursive fn dispatch_component<H>(eng: wrt::Engine&, s: wrt::Store&, inst: Comp
         if adapter.address != addr { continue; }
         if adapter.op > 4 {
             let err = async_builtin(eng, s, inst, adapter, H);
-            if err.kind != ComponentErrorKind.None {
-                // In the interpreter a rejected task resolution traps in
-                // the guest. The native host retains the component error.
-                if (adapter.op == 5 || adapter.op == 9) && inst.native_modules.len == 0 {
-                    return wtype::err_trap(wtype::TrapCode.Other, err.message);
-                }
-                return adapter_failure(inst, err);
-            }
+            if err.kind != ComponentErrorKind.None { return import_failure(inst, adapter, err); }
             return wtype::err_ok();
         }
         if adapter.op != 1 {
@@ -1237,7 +1305,7 @@ recursive fn dispatch_component<H>(eng: wrt::Engine&, s: wrt::Store&, inst: Comp
         ptr = s.stack[cursor].lo;
         cursor += 1;
         let range = check_range(s, adapter.options.memory, ptr, layout.size as u64, layout.alignment);
-        if range.kind != ComponentErrorKind.None { return adapter_failure(inst, range); }
+        if range.kind != ComponentErrorKind.None { return import_failure(inst, adapter, range); }
     }
     var offset: i64 = 0;
     for i in n {
@@ -1261,14 +1329,14 @@ recursive fn dispatch_component<H>(eng: wrt::Engine&, s: wrt::Store&, inst: Comp
             inst.bytes.resize(start, 0);
             inst.children.resize(children, ComponentVal {});
             inst.arguments.resize(first, ComponentVal {});
-            return adapter_failure(inst, err);
+            return import_failure(inst, adapter, err);
         }
     }
     let retptr: u64 = if adapter.indirect_result { s.stack[cursor].lo } else { 0 };
     s.stack.resize(base, wtype::Value {});
     let state = PendingLower { adapter: selected, first: first, mark: mark, bytes: start, children: children, retptr: retptr, .. };
     let e = drive_lower(eng, s, inst, state, H);
-    if e.kind != ComponentErrorKind.None { return adapter_failure(inst, e); }
+    if e.kind != ComponentErrorKind.None { return import_failure(inst, adapter, e); }
     return wtype::err_ok();
 }
 
@@ -1310,7 +1378,7 @@ recursive fn drive_lower<H>(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentIn
             }
             return ComponentError {};
         }
-        if e.kind == ComponentErrorKind.None && result.ty != sig.result { e = canon_error("component result type mismatch"); }
+        if e.kind == ComponentErrorKind.None && result.ty != sig.result { e = host_result_error(inst, sig, result.ty); }
     } else { e = invoke_component(eng, s, inst, adapter.target, inst.arguments[first..], result, H); }
     inst.arguments.resize(first, ComponentVal {});
     finish_transfers(inst, mark, false);

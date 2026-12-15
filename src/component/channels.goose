@@ -108,7 +108,7 @@ fn enqueue_event(inst: ComponentInstance&, ev: WaitEvent) {
 // Freeze the first delivery count. Later writes belong to the next read.
 fn notify_reader(inst: ComponentInstance&, index: i64) {
     let ch = inst.channels[index];
-    if ch.read.memory < 0 || ch.delivered { return; }
+    if !ch.read.pending || ch.delivered { return; }
     var ev = WaitEvent { channel: index, handle: ch.reader, set: ch.read.set, code: 4, payload: CHANNEL_DROPPED };
     if inst.bindings.types[ch.ty-128].tag == 0x65 {
         if ch.ready { ev.payload = 0; }
@@ -306,7 +306,7 @@ fn resolve_future(inst: ComponentInstance&, index: i64, value: ComponentVal, ren
     inst.channels[index].ready = true;
     if ch.reserved { inst.channels[index].reserved = false; }
     else { inst.buffered_items += 1; }
-    inst.channels[index].rendezvous = rendezvous && ch.read.memory < 0;
+    inst.channels[index].rendezvous = rendezvous && !ch.read.pending;
     notify_reader(inst, index);
     relay_future(inst, index);
     return if inst.channels[index].rendezvous { CHANNEL_BLOCKED } else { 0 }, ComponentError {};
@@ -371,7 +371,7 @@ fn stream_write_plan(inst: const ComponentInstance&, index: i64, count: i64, gue
     if global <= 0 { return 0, false, component_error(ComponentErrorKind.LimitExceeded, "async buffered item limit exceeded"); }
     let width = stream_width(inst, index);
     var room = ch.capacity-ch.length/width;
-    if ch.read.memory >= 0 {
+    if ch.read.pending {
         if !ch.delivered { room += ch.read.count; }
         else {
             for ev in inst.events {
@@ -459,7 +459,7 @@ fn pull_item<H>(inst: ComponentInstance&, index: i64, wait: bool = true) -> Comp
 
 fn pull_bytes<H>(inst: ComponentInstance&, index: i64, count: i64, bytes: u8[>..]&) -> u32, ComponentError {
     let ch = inst.channels[index];
-    if ch.reader == 0 || ch.host_reads || ch.read.memory >= 0 || count < 0 || stream_width(inst, index) != 1 {
+    if ch.reader == 0 || ch.host_reads || ch.read.pending || count < 0 || stream_width(inst, index) != 1 {
         return 0, canon_error("invalid byte stream read");
     }
     if count == 0 { return 0, ComponentError {}; }
@@ -478,7 +478,7 @@ fn pull_bytes<H>(inst: ComponentInstance&, index: i64, count: i64, bytes: u8[>..
 
 fn take_future(inst: ComponentInstance&, index: i64) -> ComponentVal, ComponentError {
     let ch = inst.channels[index];
-    if !ch.ready || ch.reader == 0 || ch.read.memory >= 0 { return ComponentVal {}, canon_error("future is not ready"); }
+    if !ch.ready || ch.reader == 0 || ch.read.pending { return ComponentVal {}, canon_error("future is not ready"); }
     let value = future_value(inst, index);
     consume_future(inst, index);
     return value, ComponentError {};
@@ -509,7 +509,7 @@ fn close_stream<H>(inst: ComponentInstance&, index: i64, read: bool) -> Componen
         return canon_error("invalid stream endpoint");
     }
     if !read && ch.staged != 0 { return component_error(ComponentErrorKind.Resource, "cannot drop stream writable handle while a write is pending"); }
-    if read && ch.read.memory >= 0 && !ch.delivered { return component_error(ComponentErrorKind.Resource, "cannot drop stream readable handle while a read is pending"); }
+    if read && ch.read.pending && !ch.delivered { return component_error(ComponentErrorKind.Resource, "cannot drop stream readable handle while a read is pending"); }
     close_endpoint(inst, index, read);
     if ch.host != 0 { return pump_stream(inst, index, 0, H); }
     return ComponentError {};

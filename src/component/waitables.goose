@@ -240,7 +240,7 @@ fn next_event(s: wrt::Store&, inst: ComponentInstance&, set: u32, wait: bool) ->
             if t.handle != 0 && t.set == set && t.state < SUBTASK_RETURNED { return WaitEvent {}, ComponentError {}; }
         }
         for ch in inst.channels {
-            if (ch.read.set == set && ch.read.memory >= 0) || (ch.write_set == set && (ch.staged > 0 || ch.rendezvous)) {
+            if (ch.read.set == set && ch.read.pending) || (ch.write_set == set && (ch.staged > 0 || ch.rendezvous)) {
                 return WaitEvent {}, ComponentError {};
             }
         }
@@ -265,7 +265,7 @@ fn cancel_channel(s: wrt::Store&, inst: ComponentInstance&, index: i64, read: bo
                 }
             }
         }
-        if ch.read.memory >= 0 {
+        if ch.read.pending {
             inst.channels[index].read = WaitTarget { set: ch.read.set, .. };
             return CHANNEL_CANCELLED, ComponentError {};
         }

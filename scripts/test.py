@@ -65,6 +65,9 @@ ASYNC_COMPONENTS = [
 ] + [ROOT / "tests/fixtures/wasi/p3-task.wasm"] + [
     ROOT / "tests/fixtures/component/async" / name
     for name in ("task-void.wasm", "task-cancel.wasm", "callback-wait.wasm", "callback-yield.wasm")
+] + [
+    ROOT / "tests/fixtures/component/async" / f"interp-{name}.wasm"
+    for name in ("context", "sum5", "ping", "event", "badresult", "builtins")
 ]
 
 
