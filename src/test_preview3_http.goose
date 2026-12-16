@@ -200,8 +200,10 @@ fn api(eng: wrt::Engine&, raw: const u8[:], authority: const u8[:], allowlist: b
         }
         var contents = wcomp::ComponentVal { ty: param(create,1), .. };
         var input_done: i64 = -1;
-        if path == "/stdin" {
-            wwasi::wasi_stdin_bytes(s, "body-from-stdin");
+        let pipe = path == "/cancel-input" || path == "/pipe";
+        if path == "/stdin" || pipe {
+            if pipe { s.wasi_inherit_stdin = true; }
+            else { wwasi::wasi_stdin_bytes(s, "body-from-stdin"); }
             var input = wcomp::ComponentVal {};
             success(host(wcomp::ComponentHostCall { id: wwasi::P3_INPUT, .. }, unit, input));
             input_done = index(inst.children[input.first+1]);
@@ -230,6 +232,11 @@ fn api(eng: wrt::Engine&, raw: const u8[:], authority: const u8[:], allowlist: b
             if wake < 0 { break; }
             check(clock_ns() < deadline && !inst.channels[done].ready, "stalled HTTP or early completion");
             if code == 35 && !pending { fail(trailer); }
+            if pipe && !pending {
+                check(!inst.channels[input_done].ready, "early input completion");
+                if code == 7 { s.cancelled = true; }
+                else { print("upload parked"); }
+            }
             pending = true;
             if code == 7 {
                 let exchange = ctx.messages.get(inst.host_token);
@@ -380,6 +387,8 @@ fn api(eng: wrt::Engine&, raw: const u8[:], authority: const u8[:], allowlist: b
     ctx.allow_loopback = true;
     send_get("/invalid", "", 35);
     send_get("/stdin", "ok", 0);
+    send_get("/cancel-input", "", 7);
+    send_get("/pipe", "ok", 0);
     send_get("/cancel", "", 7);
     send_get("/chunked", "before\r\n0\r\n\r\nafter", 0);
     send_get("/steady", "aabbccdd", 0, 260000000);

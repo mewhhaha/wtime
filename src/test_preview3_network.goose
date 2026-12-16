@@ -139,6 +139,13 @@ fn socket_api(eng: wrt::Engine&, raw: const u8[:], port: i64) {
     let client = tcp();
     let _ = call("[method]tcp-socket.bind", [client,addr(0)]);
     let _ = call("[method]tcp-socket.connect", [client,addr(port)]);
+    let pair = call("[method]tcp-socket.receive", [client], -1);
+    let stream = index(inst.children[pair.first]);
+    // The peer cannot reply until it sees our FIN. Poll the receive stream
+    // as an HTTP body first, then verify every byte after the send.
+    success(wwasi::p3_input_progress(ctx,s,inst,stream,32));
+    check(inst.channels[stream].length == 0 && inst.channels[stream].writer != 0,
+        "empty TCP upload must stay open");
     fn send(channel: i64) -> wcomp::ComponentVal {
         let reader = wcomp::ComponentVal { ty: ctx.cli.stream, bits: inst.channels[channel].reader as u64, .. };
         return call("[method]tcp-socket.send", [client,reader], -1);
@@ -155,8 +162,6 @@ fn socket_api(eng: wrt::Engine&, raw: const u8[:], port: i64) {
     check(count == 9<<4, "short send");
     close(first, false);
     done(completion, false);
-    let pair = call("[method]tcp-socket.receive", [client], -1);
-    let stream = index(inst.children[pair.first]);
     drop(ctx.net.tcp, client);
     inst.limits.max_list_elements = 64;
     var data: u8[>..] = [];

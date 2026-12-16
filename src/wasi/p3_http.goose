@@ -64,8 +64,10 @@ fn p3_trailers(ctx: Preview2&, inst: wcomp::ComponentInstance&, i: i64, key: u64
 fn p3_input_progress(ctx: Preview2&, s: wrt::Store&, inst: wcomp::ComponentInstance&, stream: i64,
     count: i64) -> wcomp::ComponentError {
     let source = inst.channels[stream].host;
-    if source == P3_INPUT { return drive_stdio(ctx, s, inst, stream, count); }
-    if source == P3_RECEIVE { return p3_drive_tcp(ctx, s, inst, stream, count); }
+    // The exchange owns the timeout and cancellation checks. Leave the
+    // producer open on EAGAIN so the next poll can resume the same read.
+    if source == P3_INPUT { return drive_stdio(ctx, s, inst, stream, count, false); }
+    if source == P3_RECEIVE { return p3_drive_tcp(ctx, s, inst, stream, count, false); }
     if source == FS_READ {
         var out = wcomp::ComponentVal {};
         return drive_file(ctx, inst, stream, count, out);

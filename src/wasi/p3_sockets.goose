@@ -290,7 +290,7 @@ fn p3_finish_tcp(ctx: Preview2&, inst: wcomp::ComponentInstance&, index: i64, co
 }
 
 fn p3_drive_tcp(ctx: Preview2&, s: const wrt::Store&, inst: wcomp::ComponentInstance&, index: i64,
-    count: i64) -> wcomp::ComponentError {
+    count: i64, blocking: bool = true) -> wcomp::ComponentError {
     let ch = inst.channels[index];
     if ch.host_reads {
         var rc = tcp_write(ctx, ch.host_key, inst.channel_bytes[ch.first..ch.first+ch.length], true, ch.writer == 0);
@@ -308,7 +308,8 @@ fn p3_drive_tcp(ctx: Preview2&, s: const wrt::Store&, inst: wcomp::ComponentInst
         if want <= 0 { return wcomp::ComponentError {}; }
         var bytes: u8[>..] = [];
         bytes.resize(want, 0);
-        let n = tcp_read(ctx, s, ch.host_key, bytes, true);
+        let n = tcp_read(ctx, s, ch.host_key, bytes, blocking);
+        if !blocking && n == -11 { return wcomp::ComponentError {}; }
         if n <= 0 { return p3_finish_tcp(ctx, inst, index, p3_errno(n)); }
         let first = wcomp::reserve_bytes(inst, index, n);
         for i in n { inst.channel_bytes[first+i] = bytes[i]; }

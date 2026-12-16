@@ -24,7 +24,8 @@ fn finish_stdio(ctx: Preview2&, inst: wcomp::ComponentInstance&, index: i64) -> 
     return e;
 }
 
-fn drive_stdio(ctx: Preview2&, s: wrt::Store&, inst: wcomp::ComponentInstance&, index: i64, requested: i64) -> wcomp::ComponentError {
+fn drive_stdio(ctx: Preview2&, s: wrt::Store&, inst: wcomp::ComponentInstance&, index: i64, requested: i64,
+    blocking: bool = true) -> wcomp::ComponentError {
     let ch = inst.channels[index];
     if ch.host_reads {
         let bytes = inst.channel_bytes[ch.first..ch.first+ch.length];
@@ -47,6 +48,7 @@ fn drive_stdio(ctx: Preview2&, s: wrt::Store&, inst: wcomp::ComponentInstance&, 
             n = stdio_read(data);
             if n == -4 { continue; }
             if n != -11 { break; }
+            if !blocking { return wcomp::ComponentError {}; }
             let ready = stdio_poll(1, 10);
             if ready < 0 && ready != -4 { n = ready; break; }
         }

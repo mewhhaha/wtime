@@ -1,6 +1,7 @@
 """Compare Preview 3 commands from Rust component-host v0.15.0."""
 import argparse
 from pathlib import Path
+import select
 import socket
 import subprocess
 import time
@@ -51,7 +52,7 @@ def check_http(elf: Path) -> None:
         sock.settimeout(0.1)
         cmd = [elf, "--allow-files", GUESTS, "--", GUESTS / "p3-http.wasm",
                f"127.0.0.1:{sock.getsockname()[1]}", GUESTS / "p3-http-api.wasm", GUESTS / "p3-http-allow.wasm"]
-        with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+        with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
             def accept():
                 deadline = time.monotonic() + 15
                 while proc.poll() is None and time.monotonic() < deadline:
@@ -88,6 +89,24 @@ def check_http(elf: Path) -> None:
                         assert chunk
                         body += chunk
                     assert body == b"body-from-stdin"
+                    conn.sendall(ok)
+                # Keep the writer open and empty through a cancelled send
+                # and the first poll of its replacement. A blocking read
+                # would prevent the guest from reporting progress here.
+                assert select.select([proc.stdout], [], [], 5)[0], "HTTP upload blocked on stdin"
+                assert proc.stdout.readline() == b"upload parked\n"
+                proc.stdin.write(b"late input")
+                proc.stdin.close()
+                proc.stdin = None
+                with accept() as conn:
+                    data = expect(conn, b"GET /pipe")
+                    head, body = data.split(b"\r\n\r\n", 1)
+                    assert b"content-length: 10" in head.lower()
+                    while len(body) < 10:
+                        chunk = conn.recv(10)
+                        assert chunk
+                        body += chunk
+                    assert body == b"late input"
                     conn.sendall(ok)
                 with accept() as conn:
                     expect(conn, b"GET /cancel")
