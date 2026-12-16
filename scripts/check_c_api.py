@@ -385,6 +385,61 @@ unsafe extern "C" {
     print("Matched ten C polling cases, including memory limits and invalid list precedence")
 
 
+def compare_layouts(tmp, libs):
+    fields = {
+        "wtime_val_union_t": ("i32", "i64", "f32", "f64"),
+        "wtime_val_t": ("kind", "of"),
+        "wtime_bytes_t": ("data", "len"),
+        "wtime_wasi_result_t": ("exit_code", "stdout_bytes", "stderr_bytes"),
+    }
+    # Print the C compiler's and rustc's answers independently, including
+    # tail padding and alignment. The runtime clients check actual writes.
+    c_src = ['#include "wtime.h"', '#include <stdio.h>', 'int main(void) {']
+    rs_src = ['use std::mem::{align_of, offset_of, size_of};', 'use wtime_c_api::*;', 'fn main() {']
+    for name in ("WTIME_I32", "WTIME_I64", "WTIME_F32", "WTIME_F64"):
+        c_src.append(f'printf("%d\\n", {name});')
+        rs_src.append(f'println!("{{}}", {name});')
+    for ty, members in fields.items():
+        queries = [(f"sizeof({ty})", f"size_of::<{ty}>()"), (f"_Alignof({ty})", f"align_of::<{ty}>()")]
+        queries.extend((f"offsetof({ty}, {m})", f"offset_of!({ty}, {m})") for m in members)
+        for cc, rs in queries:
+            c_src.append(f'printf("%zu\\n", {cc});')
+            rs_src.append(f'println!("{{}}", {rs});')
+    (tmp / "layout.c").write_text("\n".join([*c_src, "}"]))
+    (tmp / "layout.rs").write_text("\n".join([*rs_src, "}"]))
+    subprocess.run(["cc", "-std=c11", "-Iinclude", "layout.c", "-o", "c-layout"], cwd=tmp, check=True)
+    subprocess.run(["rustc", "--edition=2024", "-L", f"dependency={libs['wtime_component_host'].parent}",
+                    "--extern", f"wtime_c_api={libs['wtime_c_api']}", "layout.rs", "-o", "rs-layout"],
+                   cwd=tmp, check=True)
+    assert subprocess.check_output([tmp / "c-layout"]) == subprocess.check_output([tmp / "rs-layout"])
+    print("C and Rust matched 4 value kinds, 4 sizes, 4 alignments and 11 field offsets", flush=True)
+
+
+def compare_ownership(tmp, rust, candidate):
+    fixture = ROOT / "tests/fixtures/c-api"
+    for name, guest in (("lifecycle", None), ("callback", "callback"), ("generations", "core")):
+        args = []
+        if guest:
+            wasm = tmp / f"ownership-{guest}.wasm"
+            subprocess.run(["wat2wasm", fixture / f"{guest}.wat", "-o", wasm], check=True)
+            args.append(wasm)
+        outputs = []
+        for label, library in (("rust", rust), ("goose", candidate)):
+            exe = tmp / f"{label}-{name}"
+            subprocess.run(["cc", "-std=c99", "-Wall", "-Wextra", "-Werror", f"-I{ROOT / 'include'}",
+                            fixture / f"{name}.c", library, "-o", exe], check=True)
+            result = subprocess.run([exe, *args], capture_output=True, timeout=60)
+            if result.returncode:
+                raise RuntimeError(f"{label} {name} failed: {result.stderr!r}")
+            # Rust's panic hook also writes source locations to stderr.
+            # Compare the exact errors returned to the C caller.
+            outputs.append(result.stdout)
+        assert outputs[0] == outputs[1], (name, outputs)
+        if name == "generations":
+            assert outputs[0].count(b"Instance belongs to another Store") == 64
+    print("Matched C lifetimes, two-Store callbacks and 64 generation errors across 8 policies", flush=True)
+
+
 def compare(tmp, checkout, candidate, core, poll, goosew, bootstrap):
     host = checkout / "tools/wtime-c-api"
     header = ROOT / "include/wtime.h"
@@ -398,6 +453,8 @@ def compare(tmp, checkout, candidate, core, poll, goosew, bootstrap):
     if core:
         compare_core(tmp, source, {"Rust": rust, "Goose": candidate})
         return
+    compare_layouts(tmp, libs)
+    compare_ownership(tmp, rust, candidate)
     executable = tmp / "c_smoke"
     implementation = (host / "src/lib.rs").read_text()
     unit_client(tmp, implementation)

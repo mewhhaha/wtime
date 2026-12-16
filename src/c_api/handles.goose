@@ -30,7 +30,12 @@ let HAS_POOL_SLOT: u64 = 40;
 let WORKER_KEY: u64 = 48;
 let WORKER_BYTES: u64 = 56;
 let WORKER_PREVIOUS: u64 = 64;
-let STORE_SIZE: u64 = 72;
+let STORE_ID: u64 = 72;
+let STORE_SIZE: u64 = 80;
+
+// Entry into this library is serialized. Use a generation independent
+// of the mapping address, including when a pooled Store is replaced.
+var next_store_id: u64 = 1;
 
 fn worker_ready(s: u64) -> bool {
     let key = load(s+WORKER_KEY);
@@ -189,10 +194,13 @@ export fn wtime_engine_delete(eng: u64) {
 export fn wtime_store_new(eng: u64, err: u64) -> u64 {
     if err != 0 { save(err,0); }
     if eng == 0 { return fail(err,"null wtime_engine_t handle"); }
+    if next_store_id == 0 { return fail(err,"Store identity limit exceeded"); }
     let s = alloc(STORE_SIZE);
     if s == 0 { return fail(err,"failed to allocate store"); }
     retain_engine(eng);
     save(s+STORE_ENGINE,eng);
+    save(s+STORE_ID,next_store_id);
+    next_store_id += 1;
     return s;
 }
 

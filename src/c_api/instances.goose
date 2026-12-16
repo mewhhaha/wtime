@@ -23,7 +23,7 @@ import c_api.layout;
 import c_api.modules;
 import c_api.linker;
 
-// The C handle is a pair (owning Store, instance slot). A slot is kept
+// The C handle is a pair (Store generation, instance slot). A slot is kept
 // until Store deletion even if the C wrapper is released earlier.
 let PRIOR: u64 = 0;
 let MODULE: u64 = 8;
@@ -535,7 +535,7 @@ fn instantiate(s: u64, mod: u64, err: u64, linker: u64, provider: u64 = 0, group
     if linker != 0 && load(linker+LINK_ENGINE) != load(s+STORE_ENGINE) {
         return fail(err,"linker and store belong to different engines");
     }
-    if provider != 0 && (linker != 0 || load(provider) != s) {
+    if provider != 0 && (linker != 0 || load(provider) != load(s+STORE_ID)) {
         return fail(err,"invalid native Store provider");
     }
     if !worker_ready(s) { return fail(err,"worker protection key unavailable"); }
@@ -564,7 +564,7 @@ fn instantiate(s: u64, mod: u64, err: u64, linker: u64, provider: u64 = 0, group
         release(handle);
         return propagate(err,e);
     }
-    save(handle,s);
+    save(handle,load(s+STORE_ID));
     save(handle+8,slot);
     return handle;
 }
@@ -572,7 +572,13 @@ fn instantiate(s: u64, mod: u64, err: u64, linker: u64, provider: u64 = 0, group
 fn check_instance(s: u64, instance: u64) -> u64 {
     if s == 0 { return error("null wtime_store_t handle"); }
     if instance == 0 { return error("null wtime_instance_t handle"); }
-    if load(instance) != s { return error("instance belongs to a different store"); }
+    let owner = load(instance);
+    let current = load(s+STORE_ID);
+    if owner != current {
+        // Match the error returned by Rust's catch_unwind boundary.
+        return error(str("internal wtime panic: assertion \x60left == right\x60 failed: Instance belongs to another Store\n  left: ",
+            current,"\n right: ",owner));
+    }
     if !worker_ready(s) { return error("worker protection key unavailable"); }
     return 0;
 }
