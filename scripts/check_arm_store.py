@@ -21,8 +21,42 @@ CASES = (
 )
 
 
+MANAGED = (
+    "tail_argument_area_can_grow_on_each_trip_through_a_cycle",
+    "reentrant_host_wasm_gc_stack_walking_and_cycles",
+    "recoverable_gc_oom_and_bulk_i8_array_copy",
+    "check_cross_module_exceptions",
+    "generational_minor_gc_write_barriers_preserve_old_to_young_edges",
+    "store_snapshot_roundtrips_gc_heap_funcrefs_globals_memory_and_weak_state",
+    "callee_saved_gc_regs_relocate_across_calls_reentry_and_tail_calls",
+    "edge_alloc_fold_stub_dedup_minor_root_skips_and_warm_restore",
+    "single_local_gc_alloc_loop_and_spilled_folded_batch_survive_minor_gc",
+    "minor_gc_preserves_nursery_headroom_for_large_array_alloc",
+    "dynamic_array_traps_and_nullable_join_recover",
+)
+
+
+def managed_modules(root):
+    source = (root / "store_suite.rs").read_text()
+    for name in MANAGED:
+        start = source.index(f"fn {name}(")
+        body = source[start:source.index("\n}", start)+2]
+        wat, = re.findall(r'r#"(.*?)"#', body, re.S)
+        # Keep the original calls, callbacks, collector config and checks.
+        # The two runs consume the same WAT through different producers.
+        if name == "check_cross_module_exceptions":
+            body = f"fn {name}() {{" + body[body.index("{")+1:]
+        body = re.sub(r'    let (?:r_wasm|wasm|wat) = [^;]*?r#".*?"#.*?;\n', '', body, count=1, flags=re.S)
+        var = "r_mod" if name.startswith("reentrant_") else "module"
+        body, count = re.subn(rf'let {var} = Module::new.*?\.(?:unwrap|expect)\(.*?\);',
+                             f'let {var} = load(&engine, "{name}");', body, count=1, flags=re.S)
+        assert count == 1, name
+        yield name, body, wat
+
+
 def functions(reference):
     root = reference / "tools/wtime-aot/host/tests"
+    yield from managed_modules(root)
     for source, name in CASES:
         text = (root / f"{source}.rs").read_text()
         start = text.index(f"fn {name}()")
@@ -167,7 +201,7 @@ def functions(reference):
         (func (export "read") (result i64) i32.const 5 call_indirect (type $f)))"""
 
     # Scalar payload analogue of store_suite::cross_module_exceptions_wasm_and_host_thrown.
-    # The original also uses a managed box, which needs producer-side GC maps.
+    # Also exercise a scalar-only payload with mismatched and matching tags.
     yield "linked_exception", """fn linked_exception() {
         use wtime_aot_host::{ExnRef, ExnRefPre, ExnType, ExternType, Tag};
         let engine = default_engine();
@@ -473,14 +507,18 @@ def check_debug_addresses(image):
         assert start <= a < b <= start + size and a in lines, (image, a, b)
 
 
-def prepare(compiler, reference, folder):
+def prepare(compiler, reference, folder, conf):
     folder.mkdir(exist_ok=True, parents=True)
     flags = ["--enable-threads", "--enable-function-references"]
     if "--enable-multi-memory" in subprocess.check_output(["wat2wasm", "--help"], text=True):
         flags.append("--enable-multi-memory")
     for name, _, wat in functions(reference):
         src = folder / f"{name}.wasm"
-        if name == "atomic_ops":
+        if name in MANAGED:
+            wat_file = src.with_suffix(".wat")
+            wat_file.write_text(wat)
+            subprocess.run([conf, "encode", wat_file, "-o", src], check=True)
+        elif name == "atomic_ops":
             atomic_guest(reference, folder)
         else:
             subprocess.run(["wat2wasm", *flags, "-", "-o", src], input=wat.encode(), check=True)
@@ -517,13 +555,20 @@ fn load(engine: &Engine, name: &str) -> Module {
     unsafe { Module::deserialize(engine, &bytes) }.unwrap()
 }
 """
+    result += """use wtime_aot_host::{AnyRef, ArrayRef, ArrayRefPre, ArrayType, ExnRef, ExnRefPre, ExnType,
+        ExternRef, FieldType, GcEphemeron, GcHeapOutOfMemory, I31, Mutability, RootScope, StorageType, StructRef,
+        StructRefPre, StructType, Tag, WeakAnyRef, StoreContextRestore, StoreLimits};
+    use std::sync::atomic::AtomicUsize;
+    """
     start = text.index("fn default_engine()")
     result += text[start:text.index("\n}", start)+2]
     for name, body, _ in functions(reference):
         if not body:
             continue
         load = f'let module = load(&engine, "{name}");'
-        if name.startswith("debug_info_"):
+        if name in MANAGED:
+            pass
+        elif name.startswith("debug_info_"):
             body = body[:body.index("let bytes = wasm(")] + load + body[body.index("\n    let serialized ="):]
         elif name.startswith("wide_dynamic"):
             body = body.replace("    let args =", f"""
@@ -564,6 +609,7 @@ def execute(deps, reference, folder):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--conformance", type=Path, default=Path("build/wtime-conformance"))
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--prepare", type=Path, help="Goose test_arm_store compiler")
     mode.add_argument("--execute", type=Path, help="Rust debug/deps for the native ARM64 runner")
@@ -571,6 +617,6 @@ if __name__ == "__main__":
     parser.add_argument("folder", type=Path)
     args = parser.parse_args()
     if args.prepare:
-        prepare(args.prepare.resolve(), args.reference, args.folder)
+        prepare(args.prepare.resolve(), args.reference, args.folder, args.conformance)
     else:
         execute(args.execute.resolve(), args.reference, args.folder)

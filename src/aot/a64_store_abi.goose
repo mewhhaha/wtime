@@ -3,12 +3,15 @@ namespace waot;
 import types.types;
 import decode.module;
 import aot.a64_asm;
+import aot.a64_store_cont;
 
 struct ArmStoreEntries {
     defs: const i64[:],
     external: const u64[:],
     costs: const u64[:],
     slots: const u32[:],
+    fields: const u32[:],
+    canon_count: u32,
     vectors: const u32[:],
     refill: i64,
     done: i64,
@@ -223,8 +226,15 @@ fn arm_store_spill_end(a: A64Asm&, args: u32, results: u32) {
 fn arm_store_definition(a: A64Asm&, m: const wdec::Module&, ty: wtype::SubTypeRec, body: i64, done: i64, frame: u32, exceptions: bool) {
     arm_store_save(a,frame);
     a64_get_sp(a,25);
+    if a.store_mapped {
+        a64_ldr64_uoff(a,9,28,144);
+        a64_ldr64_uoff(a,10,9,64);
+        a64_str64_uoff(a,10,31,frame-112);
+        a64_sub_imm(a,true,10,25,8);
+        a64_str64_uoff(a,10,9,64);
+    }
     arm_store_poll(a,done);
-    a64_add_imm(a,true,22,25,frame-96);
+    a64_add_imm(a,true,22,25,if a.store_mapped { frame-112 } else { frame-96 });
     arm_store_transfer(a,m,ty.start1,ty.len1,22,0,31,frame,false);
     a64_bl(a,body);
     if exceptions {
@@ -244,7 +254,7 @@ fn arm_store_definition(a: A64Asm&, m: const wdec::Module&, ty: wtype::SubTypeRe
 
 // The host decrements Store fuel at instantiation. Generated code pays
 // the block cost before each definition entry and loop iteration.
-fn a64_store_debit(a: A64Asm&, cost: u64, refill: i64, failed: i64) {
+fn a64_store_debit(a: A64Asm&, cost: u64, refill: i64, failed: i64, frame: u32 = 0) {
     if cost == 0 { return; }
     let retry = a64_new_label(a);
     let paid = a64_new_label(a);
@@ -258,6 +268,7 @@ fn a64_store_debit(a: A64Asm&, cost: u64, refill: i64, failed: i64) {
     // Retry once resumed, propagating cancellation or actual exhaustion.
     a64_mov_rr(a,true,17,30);
     a64_bl(a,refill);
+    if frame != 0 { arm_return_site(a,frame); }
     a64_mov_rr(a,true,30,17);
     a64_cmp(a,16,31,1,failed);
     a64_b(a,retry);
@@ -305,9 +316,24 @@ fn arm_store_invoke(a: A64Asm&, m: const wdec::Module&, ty: wtype::SubTypeRec, i
     let args = arm_store_layout(m,ty.start1,ty.len1).spilled;
     let results = arm_store_layout(m,ty.start2,ty.len2).spilled;
     let save = args+results+16;
-    a64_frame(a,save+16,true);
+    let bridge = if a.store_mapped && index >= 0 { save+48 } else { save+16 };
+    a64_frame(a,bridge,true);
     a64_str64_uoff(a,28,31,save);
     a64_str64_uoff(a,30,31,save+8);
+    if a.store_mapped && index >= 0 {
+        // Link the paused guest segment to the previous chain. Imported
+        // functions can re-enter the Store or collect the suspended frames.
+        a64_ldr64_uoff(a,10,28,144);
+        a64_ldr64_uoff(a,11,10,72);
+        a64_str64_uoff(a,11,31,save+16);
+        a64_ldr64_uoff(a,11,10,64);
+        a64_str64_uoff(a,11,31,save+24);
+        a64_add_imm(a,true,11,31,save+40);
+        a64_str64_uoff(a,30,11,0);
+        a64_str64_uoff(a,11,31,save+32);
+        a64_add_imm(a,true,11,31,save+16);
+        a64_str64_uoff(a,11,10,72);
+    }
     arm_store_spill_begin(a,args,results);
     arm_store_transfer(a,m,ty.start1,ty.len1,22,0,31,0,true);
     if index >= 0 {
@@ -318,6 +344,11 @@ fn arm_store_invoke(a: A64Asm&, m: const wdec::Module&, ty: wtype::SubTypeRec, i
     a64_ldr64_uoff(a,9,9,0);
     a64_emit(a,0xd63f0120);
     a64_ldr64_uoff(a,28,31,save);
+    if a.store_mapped && index >= 0 {
+        a64_ldr64_uoff(a,10,28,144);
+        a64_ldr64_uoff(a,11,31,save+16);
+        a64_str64_uoff(a,11,10,72);
+    }
     arm_store_spill_end(a,args,results);
     let resume = a64_new_label(a);
     if exceptions {
@@ -331,7 +362,7 @@ fn arm_store_invoke(a: A64Asm&, m: const wdec::Module&, ty: wtype::SubTypeRec, i
     if exceptions { a64_mov_imm64(a,15,0); }
     a64_bind(a,resume);
     a64_ldr64_uoff(a,30,31,save+8);
-    a64_frame(a,save+16,false);
+    a64_frame(a,bridge,false);
     if index >= 0 { a64_ret(a); }
 }
 

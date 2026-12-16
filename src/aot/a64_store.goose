@@ -19,6 +19,7 @@ import aot.store_layout;
 import aot.store_object;
 import aot.a64_asm;
 import aot.a64_store_abi;
+import aot.a64_store_gc;
 import aot.a64_codegen;
 import aot.a64_host;
 
@@ -76,48 +77,76 @@ fn arm_store_host(a: A64Asm&, m: const wdec::Module&, ty: wtype::SubTypeRec) {
     arm_store_restore(a,frame);
 }
 
+// Use the same stack representation as guest definitions. Initializers
+// have no guest return PC or root map. Like x64 they reserve from the
+// initial arena and report exhaustion before entering a collecting call.
+fn arm_store_const(a: A64Asm&, m: const wdec::Module&, expr: wdec::ExprSpan,
+                   entry: const ArmStoreEntries&) -> bool {
+    if expr.len < 2 || expr.len > 4096 { return false; }
+    for i in expr.start..expr.start+expr.len-1 {
+        let ins = m.insns[i];
+        let op = ins.opcode;
+        if op == 0x23 { arm_store_global(a,m,entry.vectors,ins.a,false); continue; }
+        if op == 0xfb00 || op == 0xfb01 { arm_store_struct(a,m,ins,entry,0); continue; }
+        if op >= 0xfb06 && op <= 0xfb08 { arm_store_array(a,m,ins,entry,0); continue; }
+        if op == 0xd0 { a64_mov_imm64(a,0,0); }
+        else if op == 0xd2 {
+            a64_ldr64_uoff(a,0,28,160);
+            a64_ldr64_uoff(a,0,0,ins.a*8);
+        } else if op == 0xfd0c {
+            a64_mov_imm64(a,1,ins.u64_val2);
+            a64_push_x22(a,1);
+            a64_mov_imm64(a,0,ins.u64_val);
+        } else if op == 0x41 || op == 0x43 { a64_mov_imm64(a,0,ins.a); }
+        else if op == 0x42 || op == 0x44 { a64_mov_imm64(a,0,ins.u64_val); }
+        else if (op >= 0x6a && op <= 0x6c) || (op >= 0x7c && op <= 0x7e) {
+            let wide = op >= 0x7c;
+            a64_pop_x22(a,1);
+            a64_pop_x22(a,0);
+            if op == 0x6a || op == 0x7c { a64_add_rr(a,wide,0,0,1); }
+            else if op == 0x6b || op == 0x7d { a64_sub_rr(a,wide,0,0,1); }
+            else { a64_mul(a,wide,0,0,1); }
+        } else { return false; }
+        a64_push_x22(a,0);
+    }
+    return true;
+}
+
 fn arm_store_initialize(a: A64Asm&, m: const wdec::Module&, entry: ArmStoreEntries) -> bool {
     arm_store_save(a,96);
     a64_mov_rr(a,true,28,0);
     let bounds = a64_new_label(a);
     let done = a64_new_label(a);
     let table_trap = a64_new_label(a);
-    for g,i in m.globals {
-        if g.ty.value.kind == wtype::ValKind.Ref && !store_exception_ref(g.ty.value.ref_type.heap.kind) && !store_function_ref(m,g.ty.value.ref_type.heap) { return false; }
-        let init = m.insns[g.init.start];
-        let index = m.imported_globals+(i as u32);
-        arm_store_global_addr(a,m,entry.vectors,index,9);
-        if g.init.len == 2 && init.opcode == 0xd2 {
-            // Standalone code uses index+1. A Store global must hold the
-            // actual descriptor so call_ref can recover both code and context.
-            a64_ldr64_uoff(a,0,28,160);
-            a64_ldr64_uoff(a,0,0,init.a*8);
-        } else if g.init.len == 2 && init.opcode == 0xfd0c {
-            a64_mov_imm64(a,0,init.u64_val);
-            a64_mov_imm64(a,1,init.u64_val2);
-        } else if g.init.len == 2 && init.opcode == 0x23 {
-            arm_store_global_addr(a,m,entry.vectors,init.a,10);
-            a64_ldr64_uoff(a,0,10,0);
-            if entry.vectors[index] != 0 { a64_ldr64_uoff(a,1,10,8); }
-        } else {
-            let value,ok = a64_constant(m,g.init);
-            if !ok { return false; }
-            a64_mov_imm64(a,0,value);
-        }
-        a64_str64_uoff(a,0,9,0);
-        if entry.vectors[index] != 0 { a64_str64_uoff(a,1,9,8); }
+    let alloc_fail = a64_new_label(a);
+    let guest_oom = a.traps[9];
+    a.traps[9] = alloc_fail;
+    // Reserve the largest initializer once, including its vector halves.
+    var n: i64 = 0;
+    for g in m.globals { if g.init.len > n { n = g.init.len; } }
+    for t in m.tables { if t.has_init && t.init.len > n { n = t.init.len; } }
+    for el in m.elements { if el.offset_expr.len > n { n = el.offset_expr.len; } }
+    for e in m.elem_exprs { if e.len > n { n = e.len; } }
+    for d in m.data { if d.offset_expr.len > n { n = d.offset_expr.len; } }
+    if n > 4096 { return false; }
+    a64_get_sp(a,22);
+    for _ in n/256 {
+        a64_frame(a,4096,true);
+        a64_str64_uoff(a,31,31,0);
     }
-    // Fill each defined table before applying active element segments.
+    let bytes = (n as u32)*16;
+    a64_frame(a,bytes&4095,true);
+    for g,i in m.globals {
+        if !arm_store_const(a,m,g.init,entry) { return false; }
+        arm_store_global(a,m,entry.vectors,m.imported_globals+(i as u32),true);
+    }
     for table,i in m.tables {
-        if !table.has_init || table.ty.limits.min == 0 { continue; }
-        if table.init.len != 2 { return false; }
-        let init = m.insns[table.init.start];
-        if init.opcode == 0xd0 { continue; }
-        if init.opcode != 0xd2 { return false; }
+        if !table.has_init { continue; }
+        if !arm_store_const(a,m,table.init,entry) { return false; }
+        a64_pop_x22(a,10);
+        if table.ty.limits.min == 0 { continue; }
         arm_store_table_descriptor(a,m.imported_tables+(i as u32),9);
         a64_ldr64_uoff(a,9,9,0);
-        a64_ldr64_uoff(a,10,28,160);
-        a64_ldr64_uoff(a,10,10,init.a*8);
         a64_mov_imm64(a,11,table.ty.limits.min);
         let fill = a64_new_label(a);
         a64_bind(a,fill);
@@ -125,35 +154,40 @@ fn arm_store_initialize(a: A64Asm&, m: const wdec::Module&, entry: ArmStoreEntri
         a64_sub_imm(a,true,11,11,1);
         a64_cmp(a,11,31,1,fill);
     }
-    for el in m.elements {
-        if el.mode != wdec::SegmentModeKind.Active { continue; }
-        let start,ok = a64_constant(m,el.offset_expr);
-        if !ok { return false; }
-        arm_store_table_descriptor(a,el.table_idx,9);
-        a64_emit(a,0xb940092a); // ldr w10,[x9,#8]
-        a64_mov_imm64(a,11,start);
-        a64_mov_imm64(a,12,el.items_len as u64);
-        a64_range(a,11,12,table_trap,10);
-        a64_ldr64_uoff(a,9,9,0);
-        a64_emit(a,0x8b0b0d29); // add x9,x9,x11,lsl #3
-        a64_ldr64_uoff(a,10,28,160);
+    for el,i in m.elements {
+        if el.mode == wdec::SegmentModeKind.Declarative { continue; }
+        if el.mode == wdec::SegmentModeKind.Passive {
+            let at = a.store_elements[i];
+            if at < 0 { continue; }
+            a64_ldr64_uoff(a,19,28,184);
+            a64_mov_imm64(a,10,at as u64);
+            a64_add_rr(a,true,19,19,10);
+        } else {
+            if !arm_store_const(a,m,el.offset_expr,entry) { return false; }
+            a64_pop_x22(a,11);
+            let tt,_ = wdec::mod_table_type(m,el.table_idx);
+            if tt.index_type == wtype::IndexType.I32 { a64_mov_rr(a,false,11,11); }
+            arm_store_table_descriptor(a,el.table_idx,9);
+            a64_emit(a,0xb940092a); // ldr w10,[x9,#8]
+            a64_mov_imm64(a,12,el.items_len as u64);
+            a64_range(a,11,12,table_trap,10);
+            a64_ldr64_uoff(a,9,9,0);
+            a64_emit(a,0x8b0b0d33); // add x19,x9,x11,lsl #3
+        }
         for j in el.items_len {
-            let expr = m.elem_exprs[el.items_start+j];
-            if expr.len != 2 { return false; }
-            let item = m.insns[expr.start];
-            if item.opcode == 0xd2 { a64_ldr64_uoff(a,11,10,item.a*8); }
-            else if item.opcode == 0xd0 { a64_mov_imm64(a,11,0); }
-            else { return false; }
-            a64_str64_uoff(a,11,9,0);
-            a64_add_imm(a,true,9,9,8);
+            if !arm_store_const(a,m,m.elem_exprs[el.items_start+j],entry) { return false; }
+            a64_pop_x22(a,11);
+            a64_str64_uoff(a,11,19,0);
+            a64_add_imm(a,true,19,19,8);
         }
     }
     for d in m.data {
         if d.mode != wdec::SegmentModeKind.Active { continue; }
-        let offset,ok = a64_constant(m,d.offset_expr);
-        if !ok { return false; }
+        if !arm_store_const(a,m,d.offset_expr,entry) { return false; }
+        a64_pop_x22(a,0);
+        let mt,_ = wdec::mod_memory_type(m,d.mem_idx);
+        if mt.index_type == wtype::IndexType.I32 { a64_mov_rr(a,false,0,0); }
         let data = wdec::mod_slice(m,d.bytes);
-        a64_mov_imm64(a,0,offset);
         a64_mov_imm64(a,2,data.len as u64);
         a64_address(a,d.mem_idx,0,2,bounds);
         a64_rodata(a,1,data);
@@ -177,12 +211,17 @@ fn arm_store_initialize(a: A64Asm&, m: const wdec::Module&, entry: ArmStoreEntri
         a64_mov_rr(a,false,0,16);
     }
     a64_b(a,done);
+    a64_bind(a,alloc_fail);
+    a64_mov_imm64(a,0,9);
+    a64_b(a,done);
     a64_bind(a,table_trap);
     a64_mov_imm64(a,0,3);
     a64_b(a,done);
     a64_bind(a,bounds);
     a64_mov_imm64(a,0,2);
     a64_bind(a,done);
+    a.traps[9] = guest_oom;
+    a64_frame(a,bytes,false);
     arm_store_restore(a,96);
     return true;
 }
@@ -205,6 +244,17 @@ fn arm_store_finish(a: A64Asm&, plan: const StorePlan&, has_start: bool, metadat
                     defs: const i64[:], hosts: const i64[:], exports: const i64[:], elf: u8[>..]&, resident: bool,
                     debug: GuestDebug&, debug_info: bool) -> bool {
     while (a.rodata.len&3) != 0 { a.rodata.push(0); }
+    let maps = a.rodata.len;
+    if a.store_mapped {
+        // ABI 5 wide records with byte offsets for live stack slots.
+        if a.store_map_failed { return false; }
+        binary::write_u32le(a.rodata,(a.store_maps.len/16) as u32);
+        binary::write_u32le(a.rodata,0);
+        binary::write_u32le(a.rodata,16);
+        binary::write_u32le(a.rodata,(16+a.store_maps.len) as u32);
+        a.rodata.append(a.store_maps);
+        for root in a.store_roots { binary::write_u32le(a.rodata,root); }
+    }
     let d = arm_store_table(a,defs);
     let h = arm_store_table(a,hosts);
     let e = arm_store_table(a,exports);
@@ -230,6 +280,8 @@ fn arm_store_finish(a: A64Asm&, plan: const StorePlan&, has_start: bool, metadat
     let entry = (a.words.len as u64)*4;
     // Low word is the ABI version, high word the Store feature flags.
     var descriptor: u64 = 5;
+    if plan.continuations { descriptor |= 0x1010000005; }
+    if plan.gc { descriptor |= (1 as u64) << 32; }
     if plan.exceptions { descriptor |= (2 as u64) << 32; }
     if plan.threads { descriptor |= (4 as u64) << 32; }
     if has_start { descriptor |= (8 as u64) << 32; }
@@ -239,7 +291,8 @@ fn arm_store_finish(a: A64Asm&, plan: const StorePlan&, has_start: bool, metadat
     a64_str64_uoff(a,1,0,8);
     arm_store_pointer(a,16,code_off);
     arm_store_pointer(a,24,code_off+end);
-    a64_str64_uoff(a,31,0,32);
+    if a.store_mapped { arm_store_pointer(a,32,(STORE_RO as i64)+maps); }
+    else { a64_str64_uoff(a,31,0,32); }
     arm_store_pointer(a,40,STORE_RO as i64);
     a64_str64_uoff(a,1,0,48);
     a64_mov_imm64(a,1,metadata as u64);
@@ -262,26 +315,24 @@ fn arm_store_admit(m: const wdec::Module&) -> bool {
         m.imported_funcs+m.imported_memories+m.imported_globals+m.imported_tables+m.imported_tags != m.imports.len ||
         m.memories.len+m.imported_memories > 4096 || m.tables.len+m.imported_tables > 4096 ||
         wdec::mod_total_tags(m) > 4096 || m.subtypes.len > 4096 { return false; }
-    for imp in m.imports {
-        if imp.kind == wdec::ImportKindTag.Table && !store_function_ref(m,imp.table_type.element.heap) { return false; }
-        if imp.kind == wdec::ImportKindTag.Global && imp.global_type.value.kind == wtype::ValKind.Ref { return false; }
-    }
-    for table in m.tables {
-        if !store_function_ref(m,table.ty.element.heap) { return false; }
-    }
-    for t in m.subtypes {
-        if !t.final_ || t.has_super || t.comp_kind != wtype::CompositeKind.Func || t.len1 > 64 || t.len2 > 64 { return false; }
-    }
-    for v in m.val_types {
-        // Typed and abstract function references use the same Store-owned
-        // function pointer as table.get. Managed references need root maps.
-        if v.kind == wtype::ValKind.Ref && !store_exception_ref(v.ref_type.heap.kind) && !store_function_ref(m,v.ref_type.heap) { return false; }
+    for t,i in m.subtypes {
+        if store_type_depth(m.subtypes,i) < 0 { return false; }
+        if store_object_type(t.comp_kind) {
+            if t.has_descriptor || t.has_describes || t.len1 > 1024 { return false; }
+        } else if !t.final_ || t.has_super || (t.comp_kind != wtype::CompositeKind.Func &&
+            t.comp_kind != wtype::CompositeKind.Cont) || t.len1 > 64 || t.len2 > 64 { return false; }
     }
     for ins in m.insns {
         let op = ins.opcode;
+        if op >= 0xfb14 && op <= 0xfb19 {
+            let h = if op >= 0xfb18 { wdec::cast_target(ins) } else { wdec::heap_immediate(ins) };
+            if store_heap_tag(h.kind) == 255 || (store_indexed(h.kind) && store_cont_ref(m,h)) { return false; }
+            continue;
+        }
+        if (op >= 0xfb00 && op <= 0xfb08) || (op >= 0xfb0b && op <= 0xfb11) { continue; }
         if op <= 5 || op == 8 || op == 10 || op == 0x1f || (op >= 0x0b && op <= 0x15) || (op >= 0x1a && op <= 0x1c) ||
            (op >= 0x20 && op <= 0x26) || (op >= 0x28 && op <= 0xc4) ||
-           (op >= 0xd0 && op <= 0xd2) || (op >= 0xd4 && op <= 0xd6) || (op >= 0xfc08 && op <= 0xfc11) ||
+           (op >= 0xd0 && op <= 0xd6) || (op >= 0xe0 && op <= 0xe6) || (op >= 0xfc08 && op <= 0xfc11) ||
            (op >= 0xfe00 && op <= 0xfe03) || (op >= 0xfe10 && op <= 0xfe4e) ||
            (op >= 0xfd00 && op <= 0xfdff) || (op >= 0xfa00 && op <= 0xfa13) { continue; }
         return false;
@@ -295,8 +346,10 @@ fn arm_store_emit(eng: wrt::Engine&, profile: StoreProfile, elf: u8[>..]&, resid
     var a = A64Asm { spectre: profile.spectre, store_memory: true, store_drop_base: store_drop_base(m), .. };
     var plan = StorePlan { canon_count: eng.canonical_parents.len as u32, .. };
     plan.slots.append(eng.canonical_ids);
-    if !encode_store_metadata(m,plan,a.rodata,false) || plan.gc ||
-        plan.continuations { return false; }
+    if !encode_store_metadata(m,plan,a.rodata,false) { return false; }
+    if plan.gc && !plan.mapped { return false; }
+    a.store_mapped = plan.mapped;
+    a.store_elements.append(plan.elem_offsets);
     let metadata = a.rodata.len;
     for i in a.traps.len { a.traps[i] = a64_new_label(a); }
     a.memory_trap = a.traps[2];
@@ -338,12 +391,14 @@ fn arm_store_emit(eng: wrt::Engine&, profile: StoreProfile, elf: u8[>..]&, resid
     // area must hold the widest incoming or outgoing flat signature.
     var scratch: u32 = 0;
     for t in m.subtypes {
+        if t.comp_kind != wtype::CompositeKind.Func { continue; }
         let args = arm_store_layout(m,t.start1,t.len1).flat;
         let results = arm_store_layout(m,t.start2,t.len2).flat;
         if args > scratch { scratch = args; }
         if results > scratch { scratch = results; }
     }
-    let entry = ArmStoreEntries { defs, external, costs, plan.slots, plan.vectors, refill, done, scratch+96, plan.exceptions };
+    if a.store_mapped { scratch += 16; }
+    let entry = ArmStoreEntries { defs, external, costs, plan.slots, plan.fields, plan.canon_count, plan.vectors, refill, done, scratch+96, plan.exceptions };
     let emitted = a64_definitions(a,m,bodies,debug,profile.debug_info,pgo,&entry);
     if !wtype::err_is_ok(emitted) { return false; }
     for trap,i in a.traps {
@@ -355,6 +410,11 @@ fn arm_store_emit(eng: wrt::Engine&, profile: StoreProfile, elf: u8[>..]&, resid
     if profile.fuel { arm_store_refill(a); }
     a64_bind(a,done);
     a64_add_imm(a,true,31,25,0);
+    if a.store_mapped {
+        a64_ldr64_uoff(a,9,28,144);
+        a64_ldr64_uoff(a,10,31,entry.frame-112);
+        a64_str64_uoff(a,10,9,64);
+    }
     arm_store_restore(a,entry.frame);
     let end = a.words.len*4;
     for id in plan.signatures {

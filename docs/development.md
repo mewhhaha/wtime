@@ -2445,9 +2445,16 @@ short-guard case omits the x64 JNE sequence check. An additional variant
 of the Unix guard test uses 2,500 i64 locals in each recursive frame.
 
 These tests use the Rust loader, stack recovery, typed calls and callbacks.
-The adapter runs 25 cases with each producer, including a nine-vector
+The adapter runs 36 cases with each producer, including a nine-vector
 callback, 25 mixed values across an indirect call and Store memory budget
-checks with private and shared imports. The compiler reads live memory
+checks with private and shared imports. Build `wtime-conformance` before
+`--prepare` to encode the managed modules. The 11 additional cases in
+`MANAGED` use the Rust tests' own collection limits, callbacks and
+assertions. They cover reentry, minor collection, a snapshot with weak
+references, tail calls with growing argument areas and recovery from
+traps and allocation failure. The linked exception test uses the same
+engine construction for both producers, without varying the context
+restore policy. The compiler reads live memory
 descriptors and delegates growth to the Store. It accepts multiple
 32-bit and 64-bit funcref tables, direct and indirect calls, `call_ref`
 and the three tail-call instructions. Local tail transfers reuse the
@@ -2469,13 +2476,12 @@ reference through a call, trap on null and reuse the table, and replay the
 original nine-argument indirect tail-call test. A typed function reference
 moves through a table and mutable global. The test checks both null
 branches, the trap from a failed non-null assertion and a successful
-call after the trap. The exception adapter uses the scalar part of the
-Rust cross-module test. It checks linked tag identity, a host throw,
-host inspection of an uncaught guest payload and a second successful
-call. The Rust test also passes a managed box, which the ARM64 producer
-cannot generate yet. Producer coverage excludes arithmetic
-on imported globals in initializers, managed references, non-final types, continuations and
-async fuel refills.
+call after the trap. The scalar exception adapter checks linked tag identity, a host
+throw, host inspection of an uncaught guest payload and a second successful
+call. The managed test also passes a box across the module boundary.
+Remaining compiler limits include descriptor types, non-final function
+types, segment-backed array creation and initialization, and signatures
+with more than 64 parameters or results.
 
 The `debug` option on the ARM64 test compiler enables Store debug info.
 The original Rust `wave2_runtime` test checks the two DWARF sections,
@@ -2557,20 +2563,28 @@ disk cache implementation. Each cache key includes the target and
 compiler build, and the loader checks the ELF machine before reuse.
 The ARM64 Store compiler generates exception handlers and uses linked
 tag IDs in the Store. The host retains exception records across calls in
-64 KiB slabs. `check_arm_runner.py` exchanges two exception commands
-between both compilers and hosts. A third command built by Rust holds
+64 KiB slabs. `check_arm_runner.py` exchanges three exception commands
+between both compilers and hosts. The third command holds
 a managed object in a saved exception while allocating 64 MiB of arrays.
 It checks both the saved payload and the last array after rethrowing.
 
-The host can load trusted Rust images that use managed objects. The
+The [ARM64 collector interface](../src/aot/a64_store_gc.goose) emits
+typed struct and array operations, packed fields and the write barrier
+for old objects that acquire young references. Return sites describe
+live locals and operands to the Store. The
 collector walks the same stack maps as on x64, with a saved frame pointer
 between the return address and the first saved register on ARM64. The
-runner comparison checks eight linked GC components with no fuel limit,
-at their exact budgets and one unit below. The host also loads trusted
+runner comparison checks eight linked GC components from both producers
+with no fuel limit, at their exact budgets and one unit below. Native PC
+offsets must agree for the same image on both hosts. Across different
+compiler layouts only the offsets can differ. The host also loads trusted
 continuation images. The callback saves both payload arguments across
 a switch. Each suspended stack keeps its current Store pointer in the
 last word below the stack top, including after a later invocation resumes it.
-ARM64 generation of managed and continuation images remains unsupported.
+The [ARM64 continuation emitter](../src/aot/a64_store_cont.goose) and x64
+share the same argument and result layout, including both halves of a vector.
+The bridge passes the payload to the Store callback and reloads the
+Store context on return.
 
 Prepare the continuation inputs on x64 Linux, where `reference` is the
 Rust checkout matching the CI revision.

@@ -319,9 +319,9 @@ jobs:
           "$HOME/.local/opt/prev-wtime/wtime-aot" arm-compiler.wasm --backend x64 -o arm-compiler.elf
           chmod +x arm-compiler.elf
           python3 -B scripts/check_store_targets.py --arm-compiler ./arm-compiler.elf x86_64-linux images
-          python3 -B scripts/check_arm_store.py --prepare ./arm-compiler.elf reference images
           ./arm-compiler.elf --allow-files / -- --wait-library images/libqueue.so
           python3 -B scripts/build.py --target wtime-conformance --wtime-aot "$HOME/.local/opt/prev-wtime/wtime-aot"
+          python3 -B scripts/check_arm_store.py --prepare ./arm-compiler.elf reference images
           python3 -B scripts/arm_continuations.py reference build/wtime-conformance images/continuations
           python3 -B scripts/build.py --backend aarch64 --target wtime-wasi-run --target wtime-run --wtime-aot "$HOME/.local/opt/prev-wtime/wtime-aot"
           cp build/wtime-wasi-run.host.elf build/wtime-run.host.elf build/wtime-run images/

@@ -5,13 +5,10 @@ import types.types;
 import decode.module;
 import aot.x64_asm;
 import aot.store_calls;
+import aot.store_cont_layout;
 
 fn x64_value_slots(m: const wdec::Module&, start: i64, count: i64) -> i64 {
-    var slots = count;
-    for j in count {
-        if m.val_types[start+j].kind == wtype::ValKind.V128 { slots += 1; }
-    }
-    return slots;
+    return cont_slots(m,start,count);
 }
 
 // ABI 5 callback. Word zero points at the guest return PC. The collector
@@ -68,52 +65,16 @@ fn store_cont_call(a: X64Asm&, m: const wdec::Module&, ins: wdec::Instruction,
     let op = ins.opcode;
     let resume = op >= 0xe3 && op <= 0xe5;
     let suspend = op == 0xe2;
-    let handle = if suspend { 0 } else { 1 };
-    let first = 1+handle+(if resume { 1+2*targets.len } else { 0 });
-    var at: i64 = 0;
-    var n: i64 = 0;
-    var out: i64 = 0;
-    var count: i64 = 0;
-    if suspend {
-        let tag,_ = wdec::mod_tag_type(m,ins.a);
-        let t = m.subtypes[tag.function];
-        at = t.start1;
-        n = t.len1;
-        out = t.start2;
-        count = t.len2;
-    } else {
-        let ft = m.subtypes[m.subtypes[ins.a].cont_func];
-        at = ft.start1;
-        if op == 0xe1 {
-            n = ft.len1-m.subtypes[m.subtypes[ins.b].cont_func].len1;
-        } else if op == 0xe6 {
-            n = ft.len1-1;
-            let peer = m.val_types[at+n].ref_type.heap.idx;
-            let reply = m.subtypes[m.subtypes[peer].cont_func];
-            out = reply.start1;
-            count = reply.len1;
-        } else if resume {
-            out = ft.start2;
-            count = ft.len2;
-            if op == 0xe3 { n = ft.len1; }
-            if op == 0xe4 {
-                let tag,_ = wdec::mod_tag_type(m,ins.b);
-                let exn = m.subtypes[tag.function];
-                at = exn.start1;
-                n = exn.len1;
-            }
-        }
-    }
-    let inputs = if op == 0xe5 { 1 } else { x64_value_slots(m,at,n) };
-    var outputs = if op <= 0xe1 { 1 } else { x64_value_slots(m,out,count) };
-    for target,i in targets {
-        if target < 0 { continue; }
-        let tag,_ = wdec::mod_tag_type(m,m.resume_handlers[ins.pool_start+i].tag);
-        let t = m.subtypes[tag.function];
-        let words = 1+x64_value_slots(m,t.start1,t.len1);
-        if words > outputs { outputs = words; }
-    }
-    let words = if first+inputs > 1+outputs { first+inputs } else { 1+outputs };
+    let layout = cont_layout(m,ins);
+    let at = layout.at;
+    let n = layout.n;
+    let out = layout.out;
+    let count = layout.count;
+    let first = layout.first;
+    let handle = layout.handle;
+    let inputs = layout.inputs;
+    let outputs = layout.outputs;
+    let words = layout.words;
     // Leave the original operands live for collection during the callback.
     // Extra space above the payload keeps results disjoint during unpacking.
     let bytes = (8*(words+outputs)) as i32;

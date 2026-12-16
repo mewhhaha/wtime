@@ -17,6 +17,8 @@ import aot.elf;
 import aot.guest_dwarf;
 import aot.a64_asm;
 import aot.a64_store_abi;
+import aot.a64_store_cont;
+import aot.a64_store_gc;
 import aot.native_exceptions;
 import aot.pgo;
 import aot.a64_pgo;
@@ -164,8 +166,12 @@ fn a64_definitions(a: A64Asm&, m: const wdec::Module&, func_lbls: const i64[:], 
         let total_locs = ft.len1 + body.locals_len;
         var loc: u32[>..] = [];
         loc.push(16);
+        a.store_locals.clear();
+        a.store_operands.clear();
+        var loop_map: i64 = -1;
         for i in total_locs {
             let vt = if i < ft.len1 { m.val_types[ft.start1+i] } else { m.local_types[body.locals_start+i-ft.len1] };
+            if a.store_mapped && wval::traced_value(m,vt) { a.store_locals.push(loc[i]); }
             loc.push(loc[i]+(if vt.kind == wtype::ValKind.V128 { 16 } else { 8 }));
         }
         let base = loc[total_locs];
@@ -192,6 +198,7 @@ fn a64_definitions(a: A64Asm&, m: const wdec::Module&, func_lbls: const i64[:], 
             // this frame, above the locals and below the caller's SP.
             if body.stack_peak > 524288 { return wtype::err_new(wtype::ErrorKind.ResourceLimit,"AArch64 operand limit"); }
             frame_bytes += (body.stack_peak as u32)*16+96+tail_space;
+            if a.store_mapped { frame_bytes += 16; }
             a64_ldr64_uoff(a,0,28,40); // ctx.stack_floor
             a64_mov_imm64(a,1,(frame_bytes as u64)+512);
             a64_add_rr(a,true,0,0,1);
@@ -246,6 +253,10 @@ fn a64_definitions(a: A64Asm&, m: const wdec::Module&, func_lbls: const i64[:], 
             // Unwind copies results back to the saved caller stack.
             a64_mov_imm64(a,22,frame_bytes as u64);
             a64_add_rr(a,true,22,29,22);
+            if a.store_mapped {
+                a64_sub_imm(a,true,22,22,16);
+                a64_str64_uoff(a,30,22,8);
+            }
         }
         let escape = a64_new_label(a);
         var handlers: i64[>..<] = [];
@@ -269,7 +280,79 @@ fn a64_definitions(a: A64Asm&, m: const wdec::Module&, func_lbls: const i64[:], 
             let ip = if steps.len == 0 { body.insns_start+step } else { steps[step] };
             var ins = m.insns[ip];
             if store {
-                if store.costs.len != 0 { a64_store_debit(a,store.costs[ip],store.refill,store.done); }
+                if store.costs.len != 0 {
+                    if store.costs[ip] != 0 {
+                        arm_operand_map(a,m,loop_map,frame_bytes);
+                        a64_store_debit(a,store.costs[ip],store.refill,store.done,frame_bytes);
+                    }
+                    if ins.opcode == 3 { loop_map = ip; }
+                }
+                if ins.opcode == 0x10 || (ins.opcode >= 0xe0 && ins.opcode <= 0xe6) ||
+                    ins.opcode == 0xfb00 || ins.opcode == 0xfb01 || (ins.opcode >= 0xfb06 && ins.opcode <= 0xfb08) {
+                    arm_operand_map(a,m,ip,frame_bytes);
+                }
+                if ins.opcode >= 0xfb00 && ins.opcode <= 0xfb05 {
+                    arm_store_struct(a,m,ins,store,frame_bytes);
+                    continue;
+                }
+                if ins.opcode >= 0xfb06 && ins.opcode <= 0xfb11 {
+                    arm_store_array(a,m,ins,store,frame_bytes);
+                    continue;
+                }
+                if ins.opcode >= 0xfb14 && ins.opcode <= 0xfb17 {
+                    let hit = a64_new_label(a);
+                    let test = ins.opcode <= 0xfb15;
+                    let miss = if test { a64_new_label(a) } else { a.traps[4] };
+                    arm_ref_check(a,m,store.slots,wdec::heap_immediate(ins),(ins.opcode&1) != 0,hit,miss);
+                    a64_bind(a,hit);
+                    if test {
+                        let after = a64_new_label(a);
+                        a64_mov_imm64(a,0,1);
+                        a64_b(a,after);
+                        a64_bind(a,miss);
+                        a64_mov_imm64(a,0,0);
+                        a64_bind(a,after);
+                        a64_str64_uoff(a,0,22,0);
+                    }
+                    continue;
+                }
+                if ins.opcode == 0xfb18 || ins.opcode == 0xfb19 {
+                    let tid = blk_ends.len-1-(ins.a as i64);
+                    let taken = a64_new_label(a);
+                    let skip = a64_new_label(a);
+                    let yes = ins.opcode == 0xfb18;
+                    arm_ref_check(a,m,store.slots,wdec::cast_target(ins),(ins.aux&2) != 0,
+                        if yes { taken } else { skip },if yes { skip } else { taken });
+                    a64_bind(a,taken);
+                    if tid != 0 { a64_unwind(a,base+(tid as u32)*8,arities[tid]); }
+                    a64_b(a,if blk_loops[tid] { blk_starts[tid] } else { blk_ends[tid] });
+                    a64_bind(a,skip);
+                    continue;
+                }
+                if ins.opcode >= 0xe0 && ins.opcode <= 0xe6 {
+                    var targets: i64[>..] = [];
+                    if ins.opcode >= 0xe3 && ins.opcode <= 0xe5 {
+                        for h in m.resume_handlers[ins.pool_start..ins.pool_start+wdec::pool_len(ins)] {
+                            targets.push(if h.is_switch { -1 } else { a64_new_label(a) });
+                        }
+                    }
+                    if !arm_cont_call(a,m,ins,frame_bytes,handlers[handlers.len-1],store.done,targets) {
+                        return wtype::err_new(wtype::ErrorKind.ResourceLimit,"ARM64 continuation payload limit");
+                    }
+                    if targets.len > 0 {
+                        let after = a64_new_label(a);
+                        a64_b(a,after);
+                        for label,j in targets {
+                            if label < 0 { continue; }
+                            a64_bind(a,label);
+                            let tid = blk_ends.len-1-(m.resume_handlers[ins.pool_start+j].label as i64);
+                            if tid != 0 { a64_unwind(a,base+(tid as u32)*8,arities[tid]); }
+                            a64_b(a,if blk_loops[tid] { blk_starts[tid] } else { blk_ends[tid] });
+                        }
+                        a64_bind(a,after);
+                    }
+                    continue;
+                }
                 if ins.opcode == 0x23 || ins.opcode == 0x24 {
                     arm_store_global(a,m,store.vectors,ins.a,ins.opcode == 0x24);
                     continue;
@@ -497,6 +580,7 @@ fn a64_definitions(a: A64Asm&, m: const wdec::Module&, func_lbls: const i64[:], 
                         a64_bind(a,miss);
                     }
                     a64_bl(a,target);
+                    arm_return_site(a,frame_bytes);
                     if done >= 0 { a64_bind(a,done); }
                     if store {
                         if store.exceptions { a64_cmp(a,15,31,1,handlers[handlers.len-1]); }

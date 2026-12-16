@@ -857,6 +857,11 @@ LINKED_FUEL = {
 }
 
 
+def native_diagnostic(result):
+    """Compare two producers. The native entry PC depends on their code layouts."""
+    return result[:2] + (re.sub(rb"(module\[\d+\]\+)0x[0-9a-f]+", rb"\1PC", result[2]),)
+
+
 def check_linked_component(tmp, rust, runner, name):
     """Exercise native core links in both directions across a component."""
     from check_run_limits import execute
@@ -902,10 +907,7 @@ def check_linked_component(tmp, rust, runner, name):
             elif compiler == rust:
                 assert failure == oracle, (name, failure, oracle)
             else:
-                # The native entry PC depends on the compiler's code layout.
-                def normalized(result):
-                    return result[:2] + (re.sub(rb"(module\[\d+\]\+)0x[0-9a-f]+", rb"\1PC", result[2]),)
-                assert normalized(failure) == normalized(oracle), (name, failure, oracle)
+                assert native_diagnostic(failure) == native_diagnostic(oracle), (name, failure, oracle)
     print(f"Preview 2 {name} passed raw, both producers, mixed modules and fuel {limit-1}/{limit}")
 
 

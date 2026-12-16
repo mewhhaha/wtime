@@ -5,7 +5,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 
-from check_precompiled import LINKED_FUEL
+from check_precompiled import LINKED_FUEL, native_diagnostic
 from check_store_targets import FLAGS, INPUTS, STORE_TARGETS, version
 
 
@@ -42,11 +42,9 @@ def check_guard(rust, guard, images, tmp):
 
 
 def check_managed(rust, goose, tmp):
-    # The ARM64 producer handles scalar and SIMD exceptions. The managed
-    # heap cases still require the reference producer, including bundles.
     for name in ("exception-slabs", "exception-rethrow", "exception-moving"):
         source = INPUTS / f"{name}.wasm"
-        producers = (rust,) if name == "exception-moving" else (rust, goose)
+        producers = (rust, goose)
         for producer in producers:
             image = tmp / f"{name}.cwasm"
             image.unlink(missing_ok=True)
@@ -61,22 +59,34 @@ def check_managed(rust, goose, tmp):
         if not name.startswith("gc"):
             continue
         for metered in (False, True):
-            image = tmp / f"{name}-{metered}.cwasm"
             flags = ["--fuel"] if metered else []
-            result = invoke(rust, "compile", *flags, INPUTS / f"{name}.wasm", "-o", image)
-            assert result == (0, b"", b""), (name, result)
+            images = []
+            for producer, label in ((rust, "rust"), (goose, "goose")):
+                image = tmp / f"{name}-{metered}-{label}.cwasm"
+                source = INPUTS / f"{name}.wasm"
+                result = invoke(producer, "compile", *flags, source, "-o", image)
+                assert result == (0, b"", b""), (name, label, result)
+                images.append(image)
+            # Rust accepts only its own compiler fingerprint. Compare
+            # behavior against the same source through its own bundle.
+            limits = ["--fuel", str(budget)] if metered else []
+            rejected = invoke(rust, "--allow-precompiled", *limits, images[1])
+            assert rejected[:2] == (1, b"") and b"fingerprint mismatch" in rejected[2], (name, rejected)
             for fuel in ([budget, budget - 1] if metered else [None]):
                 args = ["--allow-precompiled"]
                 if fuel is not None:
                     args.extend(["--fuel", str(fuel)])
-                expected = invoke(rust, *args, image)
+                expected = invoke(rust, *args, images[0])
                 if fuel == budget - 1:
                     assert expected[:2] == (1, b"") and b"out of fuel" in expected[2], expected
                 else:
                     assert expected == (0, b"", b""), (name, fuel, expected)
-                actual = invoke(goose, *args, image)
-                assert actual == expected, (name, fuel, expected, actual)
-        print(f"{name} matched on both ARM64 hosts without fuel and at {budget} and {budget - 1}")
+                # Require the exact native PCs on the same input image.
+                same = invoke(goose, *args, images[0])
+                assert same == expected, (name, fuel, expected, same)
+                actual = invoke(goose, *args, images[1])
+                assert native_diagnostic(actual) == native_diagnostic(expected), (name, fuel, expected, actual)
+        print(f"{name} matched both ARM64 producers without fuel and at {budget} and {budget - 1}")
 
 
 def check_continuations(rust, goose, folder, tmp):
@@ -84,25 +94,26 @@ def check_continuations(rust, goose, folder, tmp):
     assert len(entries) == 21, len(entries)
     for line in entries:
         name, action, message = line.split("\t")
-        image = tmp / f"{name}.cwasm"
-        result = invoke(rust, "compile", folder / f"{name}.wasm", "-o", image)
-        assert result == (0, b"", b""), (name, result)
-        expected, actual = [invoke(host, "--allow-precompiled", image) for host in (rust, goose)]
-        if action == "return":
-            assert expected == (0, b"", b""), (name, expected)
-        elif action == "exception":
-            # The exception object has a different address in each process.
-            for result in (expected, actual):
-                assert result[:2] == (1, b""), (name, result)
-                assert re.fullmatch(rb"wtime-run: WASI Preview 1 execution failed: uncaught wasm exception "
-                                    rb"\(0x[0-9a-f]+\)\n", result[2]), (name, result)
-            continue
-        else:
-            assert action in ("trap", "suspension")
-            reason = message.encode() if action == "trap" else b"unhandled exception"
-            assert expected[:2] == (1, b"") and reason + b"\nwasm backtrace:" in expected[2], (name, expected)
-        assert actual == expected, (name, expected, actual)
-    print("Both ARM64 hosts matched 21 Rust continuation commands including 11 full trap backtraces")
+        for i, producer in enumerate((rust, goose)):
+            image = tmp / f"{name}-{i}.cwasm"
+            result = invoke(producer, "compile", folder / f"{name}.wasm", "-o", image)
+            assert result == (0, b"", b""), (name, result)
+            expected, actual = [invoke(host, "--allow-precompiled", image) for host in (rust, goose)]
+            if action == "return":
+                assert expected == (0, b"", b""), (name, expected)
+            elif action == "exception":
+                # The exception object has a different address in each process.
+                for result in (expected, actual):
+                    assert result[:2] == (1, b""), (name, result)
+                    assert re.fullmatch(rb"wtime-run: WASI Preview 1 execution failed: uncaught wasm exception "
+                                        rb"\(0x[0-9a-f]+\)\n", result[2]), (name, result)
+                continue
+            else:
+                assert action in ("trap", "suspension")
+                reason = message.encode() if action == "trap" else b"unhandled exception"
+                assert expected[:2] == (1, b"") and reason + b"\nwasm backtrace:" in expected[2], (name, expected)
+            assert actual == expected, (name, expected, actual)
+    print("Both ARM64 hosts matched 21 continuation commands and 11 full trap backtraces per producer")
 
 
 def main():
@@ -140,7 +151,7 @@ def main():
             if args.qemu or not args.continuations:
                 parser.error("--poll requires --continuations and a full ARM64 Linux kernel")
             for guest, producers, extra, message in (
-                ("poll", (rust,), [], b"nested import cancellation"),
+                ("poll", (rust, goose), [], b"nested import cancellation"),
                 ("spin", (rust, goose), ["--spin"], b"Loop refills"),
             ):
                 for i, producer in enumerate(producers):

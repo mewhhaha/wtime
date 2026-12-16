@@ -30,28 +30,37 @@ fn a64_span_check(a: A64Asm&, offset: u32, count: u32, limit: u32, trap: i64) {
 fn a64_init_segment(a: A64Asm&, m: const wdec::Module&, seg: u32, table: u32, elem: bool, trap: i64) -> bool {
     let passive = if elem { m.elements[seg].mode == wdec::SegmentModeKind.Passive }
         else { m.data[seg].mode == wdec::SegmentModeKind.Passive };
+    let managed = elem && a.store_memory && a.store_elements[seg] >= 0;
+    let key = if elem { seg as i64 } else { m.elements.len+seg };
     a64_mov_imm64(a,4,0);
     if passive {
         let empty = a64_new_label(a);
         a64_segment(a,m,seg,elem,false);
         a64_cmp(a,0,31,1,empty);
-        // Each init site references the same immutable payload. Only the
-        // drop flag and resolved function pointers belong to the instance.
-        if a.segment_offsets.len == 0 { a.segment_offsets.resize(m.elements.len+m.data.len,-1); }
-        let key = if elem { seg as i64 } else { m.elements.len+seg };
-        if a.segment_offsets[key] < 0 {
-            a.segment_offsets[key] = a.rodata.len;
-            if elem {
-                let el = m.elements[seg];
-                for i in el.items_len {
-                    let v,ok = table_ref(m,m.elem_exprs[el.items_start+i]);
-                    if !ok { return false; }
-                    binary::write_u64le(a.rodata,v);
-                }
-            } else { a.rodata.append(wdec::mod_slice(m,m.data[seg].bytes)); }
+        if managed {
+            // Managed passive elements were evaluated once by Store init
+            // and the collector may have rewritten their references.
+            a64_ldr64_uoff(a,5,28,184);
+            a64_mov_imm64(a,6,a.store_elements[seg] as u64);
+            a64_add_rr(a,true,5,5,6);
+        } else {
+            // Each init site references the same immutable payload. Only the
+            // drop flag and resolved function pointers belong to the instance.
+            if a.segment_offsets.len == 0 { a.segment_offsets.resize(m.elements.len+m.data.len,-1); }
+            if a.segment_offsets[key] < 0 {
+                a.segment_offsets[key] = a.rodata.len;
+                if elem {
+                    let el = m.elements[seg];
+                    for i in el.items_len {
+                        let v,ok = table_ref(m,m.elem_exprs[el.items_start+i]);
+                        if !ok { return false; }
+                        binary::write_u64le(a.rodata,v);
+                    }
+                } else { a.rodata.append(wdec::mod_slice(m,m.data[seg].bytes)); }
+            }
         }
         let n = if elem { m.elements[seg].items_len } else { wdec::mod_slice(m,m.data[seg].bytes).len };
-        if n > 0 { a64_rodata_at(a,5,a.segment_offsets[key]); }
+        if !managed && n > 0 { a64_rodata_at(a,5,a.segment_offsets[key]); }
         a64_mov_imm64(a,4,n as u64);
         a64_bind(a,empty);
     }
@@ -70,7 +79,7 @@ fn a64_init_segment(a: A64Asm&, m: const wdec::Module&, seg: u32, table: u32, el
         a64_emit(a,0xD37DF000); // lsl x0,x0,#3
         a64_emit(a,0xD37DF021);
         a64_add_rr(a,true,0,0,3);
-        if a.store_memory {
+        if a.store_memory && !managed {
             // Resolve index+1 through this instance's function directory.
             // Zero represents a null reference in both encodings.
             let done = a64_new_label(a);
