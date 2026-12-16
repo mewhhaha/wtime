@@ -369,20 +369,30 @@ The Rust result column records what the harness reported.
 | `goose-generator-rust-consumer` | 13 | Rust tests compiled or inspected Goose-generated bindings and checked errors. |
 | `adapted-rust-client` | 7 | Original Preview 1 tests ran against a Goose host via a test adapter. |
 | `fixture-replay` | 29 | Default CLI reports for inputs from 19 script tests and generator responses for WIT from ten unit tests matched. |
-| `paired-suite` | 552 | A named Rust test ran alongside a successful Goose port or fixture comparison. Individual assertions can differ. |
+| `paired-suite` | 582 | A named Rust test ran alongside a successful Goose port or fixture comparison. Individual assertions can differ. |
+| `driver-replay` | 15 | The original library driver or its command transcript ran against both producers. |
+| `shared-port` | 284 | Both Rust feature configurations passed. This row shares the other configuration's Goose evidence. |
 | `stock-reader-rejection` | 2 | Rust rejected the foreign build fingerprint. Both cases passed with the separate pinned reader. |
 | `no-compiler-call` | 2 | The adapted test ran without invoking either compiler entrypoint under observation. |
 | `ignored` | 10 | Rust ignored the test in this configuration. Opt-in checks are reported separately. |
-| `not-selected` | 659 | Other tests in the same target have evidence. This case was outside the recorded selection. |
-| `unmapped` | 356 | The report has no per-case evidence for this target and configuration. |
+| `not-selected` | 442 | Other tests in the same target have evidence. This case was outside the recorded selection. |
+| `unmapped` | 244 | The report has no per-case evidence for this target and configuration. |
 
-The last two categories contain 1,015 entries. The two sets of additional comparisons moved
-65 entries from `unmapped` to `not-selected` because other cases in their
-target now have results. This change does not count as a replay. The
-remaining entries include tests that other scripts may exercise. They
-remain open in [#24](https://github.com/mewhhaha/wtime/issues/24). A successful
-report run means the comparisons completed with the recorded exceptions.
-It does not establish parity.
+The latest update reuses the earlier inventory and adds results from
+`compare_feature_pairs` and `library_comparisons` in
+[check_reference_coverage.py](../scripts/check_reference_coverage.py).
+Both Rust configurations ran all 15 type and parallelism tests alongside
+the Goose type checks and the ordered 10,000-entry worker test. Nine x64
+library drivers, two scan transcripts and four C drivers were replayed.
+For the 284 shared rows the script reruns both Rust selections by exact
+name. Feature flags can change their assertions. The ledger counts only
+one Goose comparison per pair.
+
+The 686 unselected or unmapped rows and 284 shared rows leave 970 entries
+without a separate Goose comparison in those three categories. Other
+scripts may exercise some of them. The inventory tracks these gaps in
+[#24](https://github.com/mewhhaha/wtime/issues/24). The entire inventory
+has not been regenerated in one run on this revision.
 
 The default and all-features builds each produced identical traces from
 111 frontend tests, including 545 decode and 497 validation calls. The

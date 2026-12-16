@@ -19,7 +19,7 @@ import check_run_original
 import check_reactor
 import check_reports
 import inventory_reference as reference
-from test import build_test
+from test import build_linux_test, build_test
 
 ROOT = Path(__file__).resolve().parents[1]
 RUST_ENV = dict(WTIME_REQUIRE_C_API_TESTS="1", WTIME_AOT_REQUIRE_NATIVE_TESTS="1",
@@ -176,6 +176,106 @@ def observations(rows, root, output, scriptw):
     replay_calls(rows, root, output)
     runtime_comparisons(rows, root, output)
     additional_comparisons(rows, root, output)
+    compare_feature_pairs(rows, root, output)
+
+
+def library_comparisons(rows, x64, c_backend):
+    """Count only the tests whose original C client or command transcript was replayed."""
+    def record(name, adapter):
+        row = rows["tools/wtime-aot", "all-features", "src/lib.rs", name]
+        if row["rust"] != "ok" or row["goose"] != "unmapped":
+            raise RuntimeError(f"Unexpected library case {name}")
+        row.update(goose="driver-replay", comparisons=[adapter])
+
+    if "All six original x64 library drivers passed for both producers" not in x64:
+        raise RuntimeError("Missing x64 library drivers")
+    for mode in ("ro", "rw", "worker"):
+        if x64.count(f"passed the original {mode} driver") != 2:
+            raise RuntimeError(f"Missing {mode} library driver")
+    for name in (
+        "abi18_full_behavioral_parity_reentry_mxcsr_pthread_and_c_deviations",
+        "stage2_host_callback_xmm8_13_clobber_preservation",
+        "rust_c_x64_cdylib_abi_parity_and_safety",
+        "rust_c_x64_small_stack_ctx_heap_and_long_export_parity",
+        "x64_cdylib_guard_pages_oob_grow_start_reentry_dead_load_and_sigsegv_chaining",
+        "cdylib_memory64_x64_and_c_parity",
+        "cdylib_host_ro_memory_zero_copy_bounds_and_static_rejection",
+        "cdylib_call_pure_worker_multithreaded_x64_and_c_parity",
+        "host_rw::host_rw_native_binding_copy_and_dispatch",
+    ):
+        record("x64::tests_abi_faults::" + name, "x64_library")
+    for fixture, name in (("scan", "host_ro_variable_step_loop_versioning_and_trap_parity"),
+                          ("scan_join", "host_ro_multi_exit_join_and_slice_trap_hoisting_parity")):
+        if f"Matched {fixture} transcript for both producers with x64, hardened x64 and C" not in x64:
+            raise RuntimeError(f"Missing original {fixture} transcript")
+        record("x64::tests_unit::optimization::" + name, "x64_library")
+
+    if c_backend.count("passed four original C drivers") != 2:
+        raise RuntimeError("Missing C backend drivers")
+    for name in ("compiles_and_executes_semantics_outlining_and_traps",
+                 "guard_pages_semantics_grow_dead_load_ordering_and_threads",
+                 "host_range_direct_limit_bounded_ctz_and_scalar_load",
+                 "vector_v128_and_static_mem0_inbounds"):
+        record("cgen::tests::c_backend_" + name, "c_backend")
+
+
+def compare_feature_pairs(rows, root, output):
+    """Run overlapping Rust cases in both configurations alongside a shared Goose port."""
+    def exact(directory, target, names, config, log):
+        selector = ["--lib"] if target == "src/lib.rs" else ["--test", Path(target).stem]
+        flags = ["--all-features"] if config == "all-features" else []
+        cmd = ["cargo", "test", "--locked", *selector, *flags, "--", "--exact", *sorted(names)]
+        result = subprocess.run(cmd, cwd=directory, stdout=subprocess.PIPE, stderr=log, text=True,
+                                env=dict(os.environ, RUST_TEST_THREADS="4"))
+        log.write(result.stdout)
+        log.flush()
+        result.check_returncode()
+        passed = re.findall(r"^test (\S+) \.\.\. ok$", result.stdout, re.M)
+        if sorted(passed) != sorted(names):
+            raise RuntimeError(f"Different tests selected for {directory.name} {target} {config}")
+
+    with (output / "feature-pairs.log").open("w") as log, tempfile.TemporaryDirectory() as work:
+        goosew = build.find_goosew(None)
+        bootstrap = build.find_prev_wtime_aot(None)
+        cases = {k[3] for k in rows if k[:3] == (".", "default", "crates/wtime-types/src/lib.rs")}
+        ordered = "parallel::tests::keeps_order_and_state_per_thread"
+        if len(cases) != 15 or ordered not in cases:
+            raise RuntimeError("Recheck the type and parallel ports against this revision")
+        for config in ("default", "all-features"):
+            exact(root / "crates/wtime-types", "src/lib.rs", cases, config, log)
+            for name in ("types", "parallel"):
+                if name == "parallel":
+                    exe = build_linux_test(Path(work), name, goosew, bootstrap, parallel=True)
+                else:
+                    exe = build_test(Path(work), name, goosew, bootstrap)
+                subprocess.run([exe, "--"], check=True, stdout=log, stderr=log, timeout=60)
+            for name in cases:
+                row = rows[".", config, "crates/wtime-types/src/lib.rs", name]
+                if row["goose"] != "unmapped" or row["rust"] != "ok":
+                    raise RuntimeError(f"Unexpected type comparison {name}")
+                row.update(goose="paired-suite", comparisons=["test_parallel" if name == ordered else "test_types"])
+
+        # A Rust feature flag can change assertions even when the test keeps
+        # its name. Record both actual runs but only one Goose comparison.
+        # Neither the report nor the per-test count treats this as a second
+        # port or proof of a separate Goose execution mode.
+        groups = {}
+        for (workspace, config, target, name), row in rows.items():
+            if row["goose"] != "paired-suite" or config not in ("default", "all-features"):
+                continue
+            if not (workspace == "." and target.startswith("crates/wtime-runtime/") or
+                    workspace == "tools/wtime-component-host" and target == "tests/http2_protocol.rs"):
+                continue
+            other = "default" if config == "all-features" else "all-features"
+            key = (workspace, other, target, name)
+            if key in rows and rows[key]["rust"] == "ok" and rows[key]["goose"] == "unmapped":
+                groups.setdefault((workspace, target), {})[name] = (key, row["comparisons"])
+        for (workspace, target), selected in sorted(groups.items()):
+            prefix = "crates/wtime-runtime/" if workspace == "." else ""
+            for config in ("default", "all-features"):
+                exact(root / workspace / prefix, target.removeprefix(prefix), selected, config, log)
+            for key, comparisons in selected.values():
+                rows[key].update(goose="shared-port", comparisons=comparisons)
 
 
 def additional_comparisons(rows, root, output):
@@ -192,6 +292,11 @@ def additional_comparisons(rows, root, output):
         if row["goose"] != "unmapped" or row["ignored"] or row["rust"] != "ok":
             raise ValueError(f"Unexpected comparison {key}: {row}")
         row.update(goose=status, comparisons=[adapter])
+
+    aot = root / "tools/wtime-aot"
+    subprocess.run(["cargo", "build", "--locked", "--bin", "wtime-aot"], cwd=aot, check=True)
+    producers = [root, "--oracle", aot / "target/debug/wtime-aot", "--aot", ROOT / "build/wtime-aot"]
+    library_comparisons(rows, run("x64_library", *producers), run("c_backend", *producers))
 
     log = run("bindgen_original", root)
     replay = log.split("Running original bindgen consumer with the Goose generator\n", 1)[1]
