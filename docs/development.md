@@ -1119,37 +1119,69 @@ For [fixed memory views](../src/runtime/memory_views.goose), use `build_linux_ho
 
 #### Running the dd Handle test with three Store implementations
 
-On Linux x64 build the Goose C API and Rust main's `tools/wtime-c-api`, then run
+On Linux x64 build the standard Goose library and Rust main's
+`tools/wtime-c-api`. Install `wat2wasm`, the dd build dependencies and the
+Rust toolchain specified by dd. Use a trusted local dd checkout. Set
+`GOOSEW` and `WTIME_AOT_BIN` to the Goose compiler and bootstrap compiler.
 
 ```sh
-python3 -B scripts/check_dd_store.py "$DD_REPO" --oracle "$RUST/tools/wtime-c-api/target/debug/libwtime_c_api.so"
+oracle="$RUST/tools/wtime-c-api/target/debug/libwtime_c_api.so"
+python3 -B scripts/check_dd_store.py "$DD_REPO" --oracle "$oracle"
+python3 -B scripts/check_dd_store.py "$DD_REPO" --require-mpk
+python3 -B scripts/check_dd_store.py "$DD_REPO" --service --oracle "$oracle"
+python3 -B scripts/check_dd_store.py "$DD_REPO" --service --require-mpk
 ```
 
-The [driver](../scripts/check_dd_store.py) archives the trusted dd checkout at
-HEAD and runs the original `pure_wasm_instance_handle_hibernation_and_termination`
-test plus a [second tenant and cancellation case](../tests/fixtures/dd/cancel.rs.in).
-It runs both first with the pinned Rust host. Then it replaces the Store calls
-in the temporary copy of `PureWasmInstance` with a [test client of the C ABI](../tests/fixtures/dd/store.rs.in).
-The same test executable runs once per library in a fresh process. To reuse Cargo
-dependencies, pass `--target-dir DIR`. Without `--oracle` the Rust main comparison
-is skipped.
+The [driver](../scripts/check_dd_store.py) archives dd HEAD without local
+edits. It runs the pinned Rust host first. Only the temporary copy of
+`PureWasmInstance` uses the [C client](../tests/fixtures/dd/store.rs.in).
+The driver checks dynamic linkage before launching each test in a fresh
+process. Pass `--target-dir DIR` to reuse Cargo dependencies. The service
+build also compiles the JavaScript engine and storage dependencies.
 
-Both cases passed on dd `36fc2e6` with its pin `dd42e745`, Rust main
-`6946bfe6` and Goose `98be8691`. The original test logs the first request,
-hibernates into DDPW0001, wakes in a new Store and terminates an active spin
-from another thread. The added case checks a separate request cancellation,
-reuse of the cancelled request's Store, response limits, a second live tenant,
-an expired handle and a fresh tenant. Both C libraries report an interrupt.
-The adapter verifies the guest updated its loop counter before interruption.
+In the local dd_v8 tests the original Handle guest logs, hibernates into
+DDPW0001, wakes and spins until another thread terminates it. The
+cancellation case checks a live peer and reuse after an interrupt. The
+[Fetch fixture](../tests/fixtures/dd/fetch.rs.in) checks duplicate headers,
+a binary body, response limits, HEAD, invalid status, corruption, hibernation
+and reuse after a trap. The unkeyed comparison uses the fixtures' declared
+four-page limits and rejects a smaller host budget in the adapter.
 
-This is a local integration test of the Handle fixture. Each C Store gets a
-separate Engine. A test thread translates the dd termination flag or cancellation
-token into an epoch tick. The two tenants in the reuse test share one process.
-dd retains its Rust module admission, API, response policy, snapshot envelope
-and compression. The client reads log bytes before deallocation. It relies on
-the guest's four-page maximum and does not configure arbitrary host memory
-budgets or MPK through the C interface. JS workers, Fetch and production
-deployment remain outside this test.
+`--require-mpk` builds a separate [Goose worker library](../src/c_api_worker.goose).
+Only that library exports `wtime_worker_store_new`. Each unpooled Store
+leases one Linux protection key until its private memory has been unmapped.
+The owner thread runs one guest with one private 64 KiB-page memory.
+The byte limit applies to initial memory, growth and snapshot restore.
+The constructor rejects missing PKU support and exhausted keys. A guest
+runs with access to key zero and its own key. The caller's mask is restored
+before a callback or return to the host. A watcher can only send epoch
+ticks to the dedicated Engine. The process still shares ordinary host
+memory. These local tests use trusted inputs. They do not establish safe
+co-location of mutually untrusted tenants.
+
+The [limit test](../tests/fixtures/dd/limits.rs.in) checks a fractional page,
+growth failure, an undersized restore, growth after wake and dd's zero-limit
+default on the pinned and keyed hosts. The [Linux key test](../tests/fixtures/dd/keys.rs.in)
+observes distinct live mappings in `/proc/self/smaps`, reaches exhaustion,
+releases a slot, allocates a replacement and checks teardown. With `--require-mpk --qemu qemu-x86_64` the test also compiles a
+[client](../tests/fixtures/dd/no-keys.c) for Nehalem. Use `--cc` and a
+QEMU sysroot wrapper if the local toolchain targets newer CPUs. The standard
+Rust C ABI lacks the keyed constructor. Run the two comparisons separately.
+
+`--service` runs the original six `runtime::service` worker tests. Five
+deploy Wasm through the real local service. The sixth runs JavaScript and
+stays on the Rust host as a control. The service, admission, log callback,
+hibernation envelope and compression still come from dd. No live deployment
+or production traffic is involved.
+
+Linux x64 verification used dd `36fc2e6`, its Rust pin `dd42e745`, Rust
+main `6946bfe6`, and the Goose worker changes on this branch. All five
+Wasm service tests passed with each of the four configurations. The pin
+also ran the JavaScript control. The local dd_v8 counts were four on the
+pin, three on each standard C library and five on the keyed Goose library.
+The separate Nehalem test rejected required keys and opened an ordinary
+Store. The system loader required a newer CPU, so this check used a
+baseline Linux client and guest sysroot.
 
 #### Comparing guest compilers and keyed execution
 

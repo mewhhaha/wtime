@@ -75,6 +75,12 @@ fn c_binding(a: X64Asm&, m: const wdec::Module&, imp: wdec::ImportRec, fault: i6
     if name == "wt_c_describe" { store_describe(a); return lbl; }
     if name == "wt_c_enter" { store_enter(a); return lbl; }
     if name == "wt_c_cpu" { store_cpu(a); return lbl; }
+    if name == "wt_c_pkey_alloc" { process_primitive(a,"store_pkey_alloc",-1,true,fault); return lbl; }
+    if name == "wt_c_pkey_free" { process_primitive(a,"store_pkey_free",-1,true,fault); return lbl; }
+    if name == "wt_c_pkey_protect" { process_primitive(a,"store_pkey_protect",-1,true,fault); return lbl; }
+    if name == "wt_c_pku" { process_primitive(a,"store_pku",-1,true,fault); return lbl; }
+    if name == "wt_c_read_pkru" { process_primitive(a,"store_read_pkru",-1,true,fault); return lbl; }
+    if name == "wt_c_write_pkru" { process_primitive(a,"store_write_pkru",-1,true,fault); return lbl; }
     if name == "wt_c_copy" { process_primitive(a,"store_copy",-1,true,fault); return lbl; }
     if name == "wt_c_callback" || name == "wt_c_finalize" {
         // SysV callback(user_data, params, nparams, results, nresults)

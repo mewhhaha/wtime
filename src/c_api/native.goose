@@ -27,3 +27,15 @@ extern fn spawn_listener(server: u64, ctx: u64, top: u64) -> i64 = "wt_c_spawn";
 extern fn join_wait(ptr: u64, op: u64, value: u64, timeout: u64) -> i64 = "wt_c_wait";
 extern fn signal_mask(op: u64, set: u64, previous: u64, size: u64) -> i64 = "wt_c_signal_mask";
 extern fn read_signal(fd: i64, buf: u64, n: u64) -> i64 = "wt_c_read_signal";
+
+extern fn worker_allocate(flags: u64, access: u64) -> i64 = "wt_c_pkey_alloc";
+extern fn worker_free(key: u64) -> i64 = "wt_c_pkey_free";
+extern fn worker_protect(base: u64, size: u64, mode: u64, key: u64) -> i64 = "wt_c_pkey_protect";
+extern fn worker_pku() -> i64 = "wt_c_pku";
+extern fn worker_mask() -> u64 = "wt_c_read_pkru";
+extern fn worker_set_mask(mask: u64) = "wt_c_write_pkru";
+
+fn commit_memory(base: u64, size: u64, key: u64) -> i64 {
+    if key == 0 { return protect(base,size,3); }
+    return worker_protect(base,size,3,key);
+}

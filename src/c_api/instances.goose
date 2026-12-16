@@ -36,7 +36,8 @@ let MEM_SHIFT: u64 = 56;
 let FIBERS: u64 = 64;
 let HAS_RESOURCES: u64 = 72;
 let MANAGED_HEAP: u64 = 80;
-let SLOT_SIZE: u64 = 88;
+let SLOT_KEY: u64 = 88;
+let SLOT_SIZE: u64 = 96;
 let MEM_BYTES: u64 = 360;
 let MEM_MAX: u64 = 368;
 
@@ -89,7 +90,7 @@ fn recycle_memory(eng: u64, base: u64, size: u64) -> bool {
     return true;
 }
 
-fn drop_slot(slot: u64, eng: u64) {
+fn drop_slot(slot: u64, eng: u64, s: u64) {
     drop_fibers(load(slot+FIBERS),eng);
     let heap = load(slot+MANAGED_HEAP);
     if heap != 0 { let _ = unmap(heap,wwasi::GC_RESERVE as u64); }
@@ -102,7 +103,10 @@ fn drop_slot(slot: u64, eng: u64) {
         release(extra);
     }
     let mem = load(slot+MEMORY);
-    if mem != 0 { let _ = unmap(mem,RESERVATION); }
+    if mem != 0 && unmap(mem,RESERVATION) != 0 && load(slot+SLOT_KEY) != 0 {
+        // Never reissue a key while a mapping could still use it.
+        save(s+WORKER_KEY,16);
+    }
     drop_bindings(load(slot+BINDINGS));
     let frame = load(slot+FRAME);
     if frame != 0 {
@@ -132,11 +136,17 @@ export fn wtime_store_delete(s: u64) {
             save(slot+MEMORY,0);
         }
         release_instance(eng);
-        drop_slot(slot,eng);
+        drop_slot(slot,eng,s);
         slot = prev;
     }
     if load(s+HAS_POOL_SLOT) != 0 {
         let _ = wwasi::return_slots(engine_pool(eng),wwasi::SlotRequest { stores: 1,.. });
+    }
+    let key = load(s+WORKER_KEY);
+    if key > 0 && key <= 15 {
+        let bits = (3 as u64) << (2*key);
+        worker_set_mask((worker_mask() & ~bits) | (load(s+WORKER_PREVIOUS) & bits));
+        let _ = worker_free(key);
     }
     wtime_engine_delete(eng);
     release(s);
@@ -180,7 +190,7 @@ fn grow(frame: u64, slot: u64) -> u64 {
     let cap = (4294967296 as u64)>>shift;
     if mem == 0 || pages > max || pages > cap || delta > cap-pages || delta > max-pages { return no; }
     let size = (pages+delta)<<shift;
-    if delta > 0 && protect(mem,size,3) != 0 { return no; }
+    if delta > 0 && commit_memory(mem,size,load(slot+SLOT_KEY)) != 0 { return no; }
     save(desc+8,size);
     return pages;
 }
@@ -220,15 +230,27 @@ fn collect_guest(slot: u64, f: u64, fs: wwasi::FiberStore&) -> u64 {
     return status;
 }
 
+// Restore the host mask on every exit, including a callback, grow,
+// suspension or trap. Re-enter with only key zero and this Store enabled.
+fn worker_enter(slot: u64, f: u64, resume: u64) -> i64 {
+    let key = load(slot+SLOT_KEY);
+    if key == 0 { return enter(f,resume); }
+    let previous = worker_mask();
+    worker_set_mask(0xfffffffc & ~((3 as u64) << (2*key)));
+    let status = enter(f,resume);
+    worker_set_mask(previous);
+    return status;
+}
+
 fn enter_guest(slot: u64, f: u64, resume: u64, host_error: u64&) -> i64 {
-    var status = enter(f,resume);
+    var status = worker_enter(slot,f,resume);
     while status == -2 || status == -1 {
         if status == -2 { save(f+336,grow(f,slot)); }
         else {
             host_error = call_host(f,load(slot+BINDINGS));
             save(f+336,if host_error != 0 { 0x7fff0001 } else { 0 });
         }
-        status = enter(f,1);
+        status = worker_enter(slot,f,1);
     }
     return status;
 }
@@ -412,6 +434,16 @@ fn initialize_slot(s: u64, mod: u64, slot: u64, linker: u64, published: bool&,
         (meta.continuations && provider != 0) {
         return error("unsupported native Store features");
     }
+    let key = load(s+WORKER_KEY);
+    if key != 0 {
+        if m.memories.len != 1 || m.memories[0].shared || m.memories[0].page_size_log2 != 16 {
+            return error("keyed worker requires one private memory with standard pages");
+        }
+        if m.memories[0].limits.min > (load(s+WORKER_BYTES)>>16) {
+            return error("initial memory exceeds worker memory limit");
+        }
+        save(slot+SLOT_KEY,key);
+    }
     save(slot+CANON_COUNT,meta.canon_count);
     var state = wrt::Store {};
     var refs: u64[>..] = [];
@@ -445,7 +477,7 @@ fn initialize_slot(s: u64, mod: u64, slot: u64, linker: u64, published: bool&,
         save(slot+MEMORY,memory as u64);
         save(slot+MEM_SHIFT,mt.page_size_log2 as u64);
         let size = pages<<mt.page_size_log2;
-        if size > 0 && protect(memory as u64,size,3) != 0 { return error("failed to allocate linear memory"); }
+        if size > 0 && commit_memory(memory as u64,size,key) != 0 { return error("failed to allocate linear memory"); }
         state.mems.push(wrt::MemInst { ty: mt,cur_pages: pages,byte_len: size,.. });
     }
     let bounds = wwasi::native_bounds(m,meta);
@@ -463,6 +495,10 @@ fn initialize_slot(s: u64, mod: u64, slot: u64, linker: u64, published: bool&,
     }
     if !wwasi::native_layout(m,meta,code,state,memory,layout,msg,frame as i64,refs,false,0,heap) { return error(msg); }
     copy_out(frame,layout[..bounds.floor]);
+    if key != 0 {
+        let pages = load(s+WORKER_BYTES)>>16;
+        if pages < load(frame+MEM_MAX) { save(frame+MEM_MAX,pages); }
+    }
     if meta.continuations && !init_fibers(slot+FIBERS,m,meta,code,frame+(wwasi::CTX as u64)) {
         return error("failed to initialize continuation storage");
     }
@@ -499,6 +535,10 @@ fn instantiate(s: u64, mod: u64, err: u64, linker: u64, provider: u64 = 0, group
     if provider != 0 && (linker != 0 || load(provider) != s) {
         return fail(err,"invalid native Store provider");
     }
+    if !worker_ready(s) { return fail(err,"worker protection key unavailable"); }
+    if load(s+WORKER_KEY) != 0 && load(s+INSTANCES) != 0 {
+        return fail(err,"keyed worker already has an instance");
+    }
     let admission = acquire_instance(s);
     if admission != 0 { return propagate(err,admission); }
     let slot = alloc(SLOT_SIZE);
@@ -516,7 +556,7 @@ fn instantiate(s: u64, mod: u64, err: u64, linker: u64, provider: u64 = 0, group
     if e != 0 {
         if !published {
             release_instance(load(s+STORE_ENGINE));
-            drop_slot(slot,load(s+STORE_ENGINE));
+            drop_slot(slot,load(s+STORE_ENGINE),s);
         }
         release(handle);
         return propagate(err,e);
@@ -530,6 +570,7 @@ fn check_instance(s: u64, instance: u64) -> u64 {
     if s == 0 { return error("null wtime_store_t handle"); }
     if instance == 0 { return error("null wtime_instance_t handle"); }
     if load(instance) != s { return error("instance belongs to a different store"); }
+    if !worker_ready(s) { return error("worker protection key unavailable"); }
     return 0;
 }
 

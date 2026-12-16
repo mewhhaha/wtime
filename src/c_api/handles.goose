@@ -27,7 +27,15 @@ let DEADLINE: u64 = 16;
 let HAS_DEADLINE: u64 = 24;
 let INSTANCES: u64 = 32;
 let HAS_POOL_SLOT: u64 = 40;
-let STORE_SIZE: u64 = 48;
+let WORKER_KEY: u64 = 48;
+let WORKER_BYTES: u64 = 56;
+let WORKER_PREVIOUS: u64 = 64;
+let STORE_SIZE: u64 = 72;
+
+fn worker_ready(s: u64) -> bool {
+    let key = load(s+WORKER_KEY);
+    return key == 0 || (key <= 15 && (worker_mask() & (3 | ((3 as u64) << (2*key)))) == 0);
+}
 
 fn defaults(cfg: u64) {
     save(cfg+COMPILER,1);

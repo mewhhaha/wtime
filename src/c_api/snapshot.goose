@@ -221,6 +221,7 @@ fn capture_references(slot: u64, owner: u32, type_base: u32, heap: HeapImage&, i
 export fn wtime_store_capture_snapshot(s: u64, err: u64) -> u64 {
     if err != 0 { save(err,0); }
     if s == 0 { return fail(err,"null wtime_store_t handle"); }
+    if !worker_ready(s) { return fail(err,"worker protection key unavailable"); }
     var slots: u64[>..] = [];
     ordered_slots(s,slots);
     var out: u8[>..] = [];
@@ -556,6 +557,7 @@ fn prepare_references(slot: u64, owner: u32, data: u8[:], index: const SnapshotI
 
 export fn wtime_store_restore_snapshot(s: u64, handle: u64) -> u64 {
     if s == 0 { return error("null wtime_store_t handle"); }
+    if !worker_ready(s) { return error("worker protection key unavailable"); }
     if handle == 0 { return error("null wtime_snapshot_t handle"); }
     var data: u8[>..] = [];
     append_native(data,handle+8,load(handle));
@@ -628,7 +630,7 @@ export fn wtime_store_restore_snapshot(s: u64, handle: u64) -> u64 {
     // Check every memory before making any growth visible to the guest.
     for mem,i in memories {
         let size = binary::u64le(data,index.memories[i]);
-        if size > load(mem.desc+8) && protect(load(mem.desc),size,3) != 0 {
+        if size > load(mem.desc+8) && commit_memory(load(mem.desc),size,load(s+WORKER_KEY)) != 0 {
             return error("StoreSnapshot memory size exceeds destination StoreLimits");
         }
     }

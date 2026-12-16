@@ -1,0 +1,39 @@
+#[test]
+fn worker_key_ownership_and_exhaustion() {
+    use dd_v8::{PureWasmInstance, PureWasmModule};
+    use std::collections::BTreeSet;
+    let keys = || {
+        std::fs::read_to_string("/proc/self/smaps")
+            .unwrap()
+            .lines()
+            .filter_map(|line| line.strip_prefix("ProtectionKey:"))
+            .map(|s| s.trim().parse::<u32>().unwrap())
+            .filter(|&key| key != 0)
+            .collect::<BTreeSet<_>>()
+    };
+    let module = PureWasmModule::compile(include_bytes!("fetch.wasm")).unwrap();
+    let new = || PureWasmInstance::new(module.clone(), 4 * 65536, None);
+    let before = keys();
+    let mut tenants = Vec::new();
+    loop {
+        match new() {
+            Ok(guest) => tenants.push(guest),
+            Err(err) => {
+                assert!(
+                    err.to_string().contains("allocate worker protection key"),
+                    "{err}"
+                );
+                break;
+            }
+        }
+        assert!(tenants.len() <= 15);
+        assert_eq!(keys().difference(&before).count(), tenants.len());
+    }
+    assert!(tenants.len() >= 2);
+    drop(tenants.pop());
+    assert_eq!(keys().difference(&before).count(), tenants.len());
+    tenants.push(new().unwrap());
+    assert!(new().is_err());
+    drop(tenants);
+    assert_eq!(keys(), before);
+}
