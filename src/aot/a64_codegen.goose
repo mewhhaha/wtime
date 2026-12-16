@@ -424,7 +424,8 @@ fn a64_definitions(a: A64Asm&, m: const wdec::Module&, func_lbls: const i64[:], 
                 a64_mov_imm64(a,0,if op == 0xD0 { 0 } else { (ins.a as u64)+1 });
                 a64_push_x22(a,0);
             } else if op >= 0x28 && op <= 0x3E {
-                a64_memory_access(a,ins,m.memories[ins.b].index_type == wtype::IndexType.I64,a.memory_trap);
+                a64_memory_access(a,ins,m.memories[ins.b].index_type == wtype::IndexType.I64,
+                    if ins.b == 0 { a.memory_trap } else { a.traps[2] });
             } else if op == 0x3F || op == 0x40 {
                 let mt = m.memories[ins.a];
                 a64_memory_pages(a,op,mt.index_type == wtype::IndexType.I64,mt.page_size_log2,ins.a);
@@ -463,7 +464,8 @@ fn a64_definitions(a: A64Asm&, m: const wdec::Module&, func_lbls: const i64[:], 
             } else if op == 0xFC0A || op == 0xFC0B {
                 a64_bulk(a,m,ins,a.traps[2]);
             } else if (op >= 0xfd00 && op <= 0xfd0b) || (op >= 0xfd54 && op <= 0xfd5d) {
-                a64_memory_access(a,ins,m.memories[ins.b].index_type == wtype::IndexType.I64,a.memory_trap);
+                a64_memory_access(a,ins,m.memories[ins.b].index_type == wtype::IndexType.I64,
+                    if ins.b == 0 { a.memory_trap } else { a.traps[2] });
             } else if op == 0xFD0C {
                 a64_mov_imm64(a,0,ins.u64_val2);
                 a64_push_x22(a,0);
@@ -681,15 +683,19 @@ fn compile_aarch64_elf(m: const wdec::Module&, cdylib: bool, numbers: const u8[:
         a64_bind(a,trap_lbl);
         a64_b(a,a.traps[1]);
     } else {
-        // Unlike bulk operations, scalar and SIMD memory faults in
-        // standalone ARM64 programs have a separate Linux diagnostic.
+        // Match the separate Linux signal diagnostic only where the
+        // reference standalone emitter uses memory32 guard pages.
         let finish = a64_new_label(a);
         let write = a64_new_label(a);
-        a.memory_trap = a64_message(a,"out of bounds memory access",write);
         for i in a.traps.len {
             if (i >= 1 && i <= 8) || i == 11 {
                 a.traps[i] = a64_message(a,LIBRARY_TRAPS[i-1],write);
             } else { a.traps[i] = trap_lbl; }
+        }
+        a.memory_trap = a.traps[2];
+        if !spectre && m.memories.len != 0 && m.memories[0].index_type == wtype::IndexType.I32 &&
+            m.memories[0].page_size_log2 == 16 {
+            a.memory_trap = a64_message(a,"out of bounds memory access",write);
         }
         a64_bind(a,write);
         a64_write_fd(a,2,finish);

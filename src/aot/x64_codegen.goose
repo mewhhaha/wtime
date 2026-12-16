@@ -61,6 +61,30 @@ import validate.subtype;
 // last argument first. A v128 uses two contiguous slots, low half first.
 // Locals grow down from RBP. The epilogue replaces arguments with results.
 
+// The index and offset both fit in 32 bits. Their sum and the last
+// accessed byte therefore fit in 64 bits. CMP sets carry for last < len
+// and the trap branch preserves it. SBB turns carry into a mask for the
+// entire effective address. Only clamp to zero when every scalar width
+// is valid there. Other mitigated accesses retain the fence.
+fn x64_scalar_bounds(a: X64Asm&, wide: bool, offset: u64, width: u64, trap: i64,
+    spectre: bool, clamp: bool) {
+    if !clamp || offset > 0xffffffff {
+        x64_emit_mem_bounds(a,wide,offset,width,trap);
+        if spectre { store_fence(a); }
+        return;
+    }
+    x64_mov_rr(a,false,RAX,RAX);
+    if offset != 0 {
+        x64_mov_ri32(a,RDX,offset as u32);
+        x64_add_rr(a,true,RAX,RDX);
+    }
+    x64_lea_disp(a,RDX,RAX,(width-1) as i32);
+    x64_cmp_rr(a,true,RDX,R13);
+    x64_jcc(a,CC_AE,trap);
+    x64_alu_rr(a,true,0x19,R11,R11); // sbb r11, r11
+    x64_and_rr(a,true,RAX,R11);
+}
+
 fn x64_emit_trap_stub(a: X64Asm&, exit_lbl: i64, text: const u8[:]) -> i64 {
     let lbl = x64_new_label(a);
     x64_bind(a, lbl);
@@ -335,6 +359,8 @@ fn x64_compile_func_body(
     let body = m.bodies[body_idx];
     let total_locs = fn_ty.len1 + body.locals_len;
     let first_memory,_ = wdec::mod_memory_type(m,0);
+    let clamp_primary = spectre && !store && !primary64 && m.imported_memories == 0 &&
+        !first_memory.shared && first_memory.page_size_log2 == 16 && first_memory.limits.min > 0;
     let frame_bytes = offsets[total_locs];
     let param_bytes = offsets[fn_ty.len1];
     let incoming = store_incoming(a,param_bytes);
@@ -1261,8 +1287,7 @@ fn x64_compile_func_body(
             if op == 0x29 || op == 0x2B { w = 8; }
             else if op == 0x2C || op == 0x2D || op == 0x30 || op == 0x31 { w = 1; }
             else if op == 0x2E || op == 0x2F || op == 0x32 || op == 0x33 { w = 2; }
-            x64_emit_mem_bounds(a, memory64, ins.u64_val, w, trap_lbl);
-            if spectre { store_fence(a); }
+            x64_scalar_bounds(a,memory64,ins.u64_val,w,trap_lbl,spectre,clamp_primary && memory == 0);
             if op == 0x28 || op == 0x2A || op == 0x35 { x64_load_idx32(a, RAX, R12, RAX); }
             else if op == 0x29 || op == 0x2B { x64_load_idx64(a, RAX, R12, RAX); }
             else if op == 0x2C { x64_load_idx8_sx(a, false, RAX, R12, RAX); }
@@ -1280,8 +1305,7 @@ fn x64_compile_func_body(
             if op == 0x37 || op == 0x39 { w = 8; }
             else if op == 0x3A || op == 0x3C { w = 1; }
             else if op == 0x3B || op == 0x3D { w = 2; }
-            x64_emit_mem_bounds(a, memory64, ins.u64_val, w, trap_lbl);
-            if spectre { store_fence(a); }
+            x64_scalar_bounds(a,memory64,ins.u64_val,w,trap_lbl,spectre,clamp_primary && memory == 0);
             if op == 0x36 || op == 0x38 || op == 0x3E { x64_store_idx32(a, R12, RAX, RCX); }
             else if op == 0x37 || op == 0x39 { x64_store_idx64(a, R12, RAX, RCX); }
             else if op == 0x3A || op == 0x3C { x64_store_idx8(a, R12, RAX, RCX); }

@@ -12,15 +12,19 @@ Keep native artifacts and caches under the control of the trusted host.
 The Goose compiler accepts `--spectre-mitigations` on x64, ARM64 and C.
 The default is off. Rust output and combinations with guard pages or incremental
 builds reject the option. The [native comparison](../development.md#native-mitigation-checks)
-covers Linux library images. The ARM64 emitter uses conditional selection and CSDB
+covers Linux libraries and standalone memory32 and memory64 guests.
+For private memory32 scalar operations on x64, the compiler masks the
+effective address after a bounds check when a full page is guaranteed.
+The ARM64 emitter uses conditional selection and CSDB
 for checked indices, with DSB NSH and ISB after range checks and before indirect
 dispatch targets. Native library teardown discards private anonymous pages before
 unmapping, with explicit clearing if the kernel declines the discard. Generated C
 libraries clear the live bytes of memory zero and the context using volatile writes.
 Workers release only their own allocations. These changes invalidate prior mitigation
 cache entries. Rebuild any previously generated standalone files or copied libraries.
-The separate x64 Store profile uses `wtime-run --spectre`. ARM64 Store support,
-standalone teardown and exact instruction selection remain separate parity work.
+The separate x64 Store profile uses `wtime-run --spectre`. Both standalone
+launchers rely on process exit. The tests do not establish hardware-level
+isolation, identical instruction selection or support for the ARM64 Store.
 
 On Linux x64 the [Goose protection-key pool](../../src/runtime/protection_keys.goose)
 covers private interpreter views and native Store linear memories, including growth.

@@ -1588,9 +1588,32 @@ For ARM64 emulation use the same cross compiler and QEMU options as the matrix
 below. Against Rust `6946bfe6`, each producer matched all 24 calls per architecture.
 The previous ARM64 emitter generated identical images for the two settings. Both
 passed the call transcripts. The instruction checks distinguish the modes.
-The x64 test looks for LFENCE. The ARM64 test checks DSB NSH followed by ISB and
-a conditional select followed by CSDB. These checks cover two library fixtures.
-They do not measure speculative execution or verify every generated access.
+The extra Rust fixtures check the last valid four-byte access and three
+boundary addresses, a dropped load that must trap, and two x64 selects
+under register pressure. With mitigations off and on, Rust and Goose
+each passed 38 library calls on x64 and 34 on ARM64. The x64 compiler
+uses a carry-derived mask for ordinary private memory32 scalar accesses
+with at least one standard page. The fallback keeps the fence. The
+fixed-page images contain the expected SBB on x64 and CSDB on ARM64
+only in the mitigated mode. The access and bulk fixtures also check
+LFENCE on x64 and DSB NSH followed by ISB on ARM64.
+
+The adapter requires `wat2wasm` and compares eight standalone executions
+per producer per architecture, including exact trap text. Rust uses a
+distinct Linux diagnostic for ARM64 memory32 guard faults. The Goose
+emitter now selects the regular trap diagnostic for memory64 and for
+mitigated memory32. Rebuild copied standalone images. The affected cache
+keys changed. Both standalone launchers rely on process exit for address
+space teardown. A library instead has to release a live instance.
+
+Run `cargo test --locked --all-features --lib spectre` in the reference
+`tools/wtime-aot` tree for the original internal checks. Rust passed 12
+tests on Linux x64. These include producer-specific IR, fault injection
+and incremental Store tests. The Goose image comparison checks observable
+results and selected instructions. It cannot inspect Rust IR inside Goose,
+measure speculative execution, or observe every byte before deallocation.
+The ARM64 results here use QEMU. The ARM64 Store is tracked separately
+in [#13](https://github.com/mewhhaha/wtime/issues/13).
 
 #### ARM64 AOT differential matrix
 

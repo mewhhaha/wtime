@@ -409,9 +409,11 @@ fn run_with_cache(
     if !make_dir(cache_dir) { fail_aot(1,"failed to create cache directory"); }
     var key: u8[>..] = [];
     var tag: u8[>..] = [];
-    // Previous x64 artifacts did not enforce the resolved target ISA.
-    let revision = if backend == "x64" { "/23/" } else if backend == "aarch64" {
-        if spectre { "/22/" } else { "/21/" }
+    // Rebuild hardened x64 accesses and standalone ARM64 trap diagnostics.
+    let revision = if backend == "x64" {
+        if spectre { "/24/" } else { "/23/" }
+    } else if backend == "aarch64" {
+        if !cdylib { "/24/" } else if spectre { "/22/" } else { "/21/" }
     } else if backend == "c" && spectre { "/9/" } else { "/8/" };
     format(tag, WTIME_AOT_VERSION, revision, backend, "/", profile, "/", cdylib,
         "/", guards, "/", spectre, "/", flat, "/", init_export.len, "/", init_export, "/");
