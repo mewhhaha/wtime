@@ -174,7 +174,7 @@ fn x64_aot_worker(slot: i64, total_slots: i64, raw: const u8[:], tag: i64, out: 
         return true;
     }
 
-    var local_a = X64Asm { native_program: true, .. };
+    var local_a = X64Asm { isa: (tag >> 1) as i32, native_program: true, .. };
     var vectors: u32[>..] = [];
     let scalar_end = segment_base(local_a, m) + ((m.elements.len + m.data.len) as u32);
     var context_bytes = x64_global_layout(m, 1024, scalar_end, vectors);
@@ -366,6 +366,7 @@ fn try_compile_x64_parallel(
     process_lib: const u8[:],
     out: u8[>..]&,
     m_out: wdec::Module&,
+    isa: i32,
 ) -> bool, wtype::Error {
     if options.cdylib || options.debug || options.spectre || options.small
         || options.generate != 0 || options.profile != 0 || raw.len < 131072 {
@@ -441,7 +442,7 @@ fn try_compile_x64_parallel(
         if (mp << sh) >= 67108864 { lazy_sparse = true; }
     }
     let grow_guards = (guards || lazy_sparse) && !precommit_host;
-    let tag: i64 = if grow_guards { 1 } else { 0 };
+    let tag = ((isa as i64) << 1) | (if grow_guards { 1 } else { 0 });
 
     var workers: i64[>..] = [];
     var handle: i64 = -1;
@@ -501,6 +502,6 @@ fn try_compile_x64_parallel(
     }
     check_entry(options, m_out);
 
-    let ce = compile_x64_elf_parallel(m_out, guards, support, process_lib, blobs, out);
+    let ce = compile_x64_elf_parallel(m_out, guards, support, process_lib, blobs, out, isa);
     return true, ce;
 }

@@ -5,8 +5,7 @@ import os;
 import types.types;
 import runtime.digest;
 
-// Resolve the target for cache identity. Generated code currently uses the
-// common instruction subset across all three profiles.
+// Cache keys, instruction selection and entry checks share this profile.
 fn x64_profile(cpu: const u8[:]) -> i32 {
     if cpu == "native" {
         var flags: u8[>..] = [];

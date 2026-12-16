@@ -192,6 +192,19 @@ fn xl_grow(a: X64Asm&, m: const wdec::Module&, guards: bool) {
 // Host frame (16-byte aligned): saved and guest MXCSR, result and trap
 // pointers, previous host frame, entry kind (0 new, 1 call, 2 active).
 fn xl_enter(a: X64Asm&, result: u8, trap: u8, kind: u32) {
+    // A Store may move to another thread. Check the caller before each
+    // top-level guest stack switch, after resolving the requested export.
+    // RDSSPQ leaves its operand unchanged when shadow stacks are inactive.
+    if kind != 2 {
+        let ready = x64_new_label(a);
+        x64_xor_rr(a,false,RAX,RAX);
+        a.code.append([0xf3,0x48,0x0f,0x1e,0xc8]);
+        xl_zero(a,RAX,ready);
+        x64_mov_ri32(a,RAX,22);
+        xl_optional(a,trap,RAX,1);
+        xl_status(a,if kind == 0 { 0 } else { 1 });
+        x64_bind(a,ready);
+    }
     x64_push(a,RBP); x64_push(a,RBX);
     x64_push(a,R12); x64_push(a,R13); x64_push(a,R14); x64_push(a,R15);
     x64_sub_ri(a,true,RSP,if a.native_gc { 56 } else { 40 });
@@ -425,6 +438,8 @@ fn xl_new(a: X64Asm&, init: i64) {
     x64_mov_rr(a,true,R12,RDI);
     x64_mov_rr(a,true,R13,RSI);
     x64_mov_rr(a,true,R14,RDX);
+    let unsupported = x64_new_label(a);
+    x64_require_isa(a,unsupported);
     x64_mov_ri32(a,RAX,9);
     x64_mov_ri32(a,RDI,0);
     x64_mov_ri32(a,RSI,XL_STACK_TOP as u32);
@@ -446,9 +461,14 @@ fn xl_new(a: X64Asm&, init: i64) {
     x64_mov_rm(a,true,RSP,R15,XL_HOST_SP);
     x64_mov_rr(a,true,RAX,R15);
     xl_resume(a);
+    let report = x64_new_label(a);
     x64_bind(a,failed);
-    x64_mov_rm(a,true,RDX,RSP,16);
     x64_mov_ri32(a,RAX,12);
+    x64_jmp(a,report);
+    x64_bind(a,unsupported);
+    x64_mov_ri32(a,RAX,22);
+    x64_bind(a,report);
+    x64_mov_rm(a,true,RDX,RSP,16);
     xl_optional(a,RDX,RAX,1);
     x64_mov_ri32(a,RAX,0);
     xl_leave(a);

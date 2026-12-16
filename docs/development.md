@@ -630,6 +630,12 @@ The numeric checks exercise `frexp`, `ldexp` and signed and unsigned conversions
 
 The adapter compares 24 expired deadlines, deliberately stalls a C compiler probe and then builds with a working compiler in the same cache. An explicit `build --time-limit` uses GNU `timeout` to supervise the launcher and external tools after option parsing. Goose also checks its monotonic clock around module reads, cache lookup, emission and native publication. Direct generation can still run past the limit during a whole-file read or source emission. Exact timeout phase diagnostics, interruption during publication, parallel jobs and per-function reuse in standalone incremental builds remain open. See [native profiles](#native-executable-and-library-profiles) and [Rust guest training](#rust-source-backend-on-linux) for separate checks.
 
+#### Linux x64 target selection
+
+The `build/wtime-aot` launcher supplies the Linux CPU flags for direct and cached `--target-cpu native` compilations. The raw bootstrap ELF uses the v2 baseline when flags are unavailable. Use `--target-cpu generic` for portable v2 output. The cache and worker threads use the resolved profile. The executable and Library Protocol constructor check the required CPU features and OS vector state before running guest code. Incompatible executables exit with status 1 and print `Unsupported CPU ISA`. The library constructor returns null and sets trap 22.
+
+The [CPU comparison](../scripts/check_x64_cpu.py) checks 25 explicit target names, native selection, cache equivalence, bit operations, a parallel build and shared library execution against Rust `6946bfe6`. Run `python3 -B scripts/check_x64_cpu.py --oracle "$RUST_AOT" --qemu qemu-x86_64` with WABT, objdump, a baseline x86-64 C compiler and a compatible libc. QEMU adds Conroe, Nehalem and Haswell guest CPUs. Hardware shadow stack activation and the full set of Rust vector optimizations remain unverified.
+
 #### Linux x64 shared libraries
 
 Run `python3 -B scripts/check_x64_library.py "$RUST" --oracle "$RUST_AOT" --aot build/wtime-aot --runner build/wtime-run` with the Rust source and compiler from `6946bfe6`, the revision pinned in CI. The script needs Rust, cc, readelf and wat2wasm. The [linked C probe](../tests/fixtures/aot/library.c) originally failed to link on Goose because 17 of the 18 core functions were missing. Both native backends now pass it. The public version query returns 1 for Library Protocol v1 under ABI 8. The private C API linker keeps its own version marker.

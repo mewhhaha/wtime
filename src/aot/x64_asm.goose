@@ -103,6 +103,7 @@ struct X64LeafInstruction {
 }
 
 root struct X64Asm {
+    isa: i32 = 2,
     scrub_library: bool = false,
     outlining: bool = false,
     leaf_instructions: X64LeafInstruction[>..] = [],
@@ -840,6 +841,91 @@ fn x64_movsx_r32(a: X64Asm&, dst: u8, src: u8) {
     x64_rex(a, true, dst, 0, src);
     a.code.push(0x63);
     x64_modrm_reg(a, dst, src);
+}
+
+// CPUID clobbers RAX, RBX, RCX and RDX. Call before entering any guest
+// code, including its start function. Test OSXSAVE before using XGETBV.
+fn x64_require_isa(a: X64Asm&, fail: i64) {
+    x64_xor_rr(a,false,RAX,RAX);
+    a.code.append([0x0f,0xa2]);
+    x64_cmp_ri(a,false,RAX,if a.isa >= 3 { 7 } else { 1 });
+    x64_jcc(a,CC_B,fail);
+    x64_mov_ri32(a,RAX,1);
+    a.code.append([0x0f,0xa2]);
+    // SSSE3, SSE4.1, SSE4.2, POPCNT, plus OSXSAVE and AVX on v3+.
+    let basic: i32 = if a.isa >= 3 { 0x18980200 } else { 0x00980200 };
+    x64_alu_ri(a,false,4,RCX,basic);
+    x64_cmp_ri(a,false,RCX,basic);
+    x64_jcc(a,CC_NE,fail);
+    if a.isa < 3 { return; }
+    x64_xor_rr(a,false,RCX,RCX);
+    a.code.append([0x0f,0x01,0xd0]);
+    let state: i32 = if a.isa >= 4 { 0xe6 } else { 6 };
+    x64_alu_ri(a,false,4,RAX,state);
+    x64_cmp_ri(a,false,RAX,state);
+    x64_jcc(a,CC_NE,fail);
+    x64_mov_ri32(a,RAX,0x80000000);
+    a.code.append([0x0f,0xa2]);
+    x64_cmp_ri(a,false,RAX,-2147483647);
+    x64_jcc(a,CC_B,fail);
+    x64_mov_ri32(a,RAX,0x80000001);
+    a.code.append([0x0f,0xa2]);
+    x64_test_ri(a,false,RCX,32); // LZCNT
+    x64_jcc(a,CC_E,fail);
+    x64_mov_ri32(a,RAX,7);
+    x64_xor_rr(a,false,RCX,RCX);
+    a.code.append([0x0f,0xa2]);
+    // BMI1, BMI2, AVX2, plus AVX512F/DQ/BW/VL on v4.
+    let ext: u32 = if a.isa >= 4 { 0xc0030128 } else { 0x128 };
+    x64_alu_ri(a,false,4,RBX,ext as! i32);
+    x64_cmp_ri(a,false,RBX,ext as! i32);
+    x64_jcc(a,CC_NE,fail);
+}
+
+fn x64_count_zeros(a: X64Asm&, wide: bool, leading: bool, dst: u8, tmp: u8) {
+    // The F3 forms define the zero-input result only with LZCNT/BMI1.
+    if a.isa >= 3 { a.code.push(0xf3); }
+    if leading { x64_bsr(a,wide,dst,dst); }
+    else { x64_bsf(a,wide,dst,dst); }
+    if a.isa >= 3 { return; }
+    let width: u32 = if wide { 64 } else { 32 };
+    x64_mov_ri32(a,tmp,if leading { 2*width-1 } else { width });
+    x64_cmovcc(a,wide,CC_E,dst,tmp);
+    if leading { x64_alu_ri(a,wide,6,dst,(width-1) as i32); }
+}
+
+// VEX.NDS encodes the count in inverted vvvv. RORX leaves vvvv reserved.
+fn x64_vex_rrr(a: X64Asm&, map: u8, pp: u8, wide: bool, op: u8, dst: u8, v: u8, src: u8) {
+    a.code.push(0xc4);
+    a.code.push((0xe0 ^ ((dst & 8) << 4) ^ ((src & 8) << 2)) | map);
+    a.code.push((if wide { 0x80 } else { 0 }) | ((v ^ 15) << 3) | pp);
+    a.code.push(op);
+    x64_modrm_reg(a,dst,src);
+}
+
+fn x64_bmi_shift(a: X64Asm&, wide: bool, sub: u8, dst: u8, count: u8) {
+    let pp: u8 = if sub == 4 { 1 } else if sub == 7 { 2 } else { 3 };
+    x64_vex_rrr(a,2,pp,wide,0xf7,dst,count,dst);
+}
+
+fn x64_bitselect(a: X64Asm&, dst: u8, b: u8, mask: u8) {
+    if a.isa >= 4 {
+        // VPTERNLOGD with a, b and mask as truth-table bits 2, 1 and 0.
+        a.code.push(0x62);
+        a.code.push(0xf3 ^ ((dst & 8) << 4) ^ ((mask & 8) << 2));
+        a.code.push(0x05 | ((b ^ 15) << 3));
+        a.code.append([0x08,0x25]);
+        x64_modrm_reg(a,dst,mask);
+        a.code.push(0xe4);
+    } else if a.isa == 3 {
+        x64_vex_rrr(a,1,1,false,0xef,dst,dst,b);
+        x64_vex_rrr(a,1,1,false,0xdb,dst,dst,mask);
+        x64_vex_rrr(a,1,1,false,0xef,dst,dst,b);
+    } else {
+        x64_sse_op(a,0x66,0xef,dst,b);
+        x64_sse_op(a,0x66,0xdb,dst,mask);
+        x64_sse_op(a,0x66,0xef,dst,b);
+    }
 }
 
 fn x64_bsr(a: X64Asm&, w64: bool, dst: u8, src: u8) {

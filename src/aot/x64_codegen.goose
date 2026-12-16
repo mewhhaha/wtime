@@ -1402,36 +1402,9 @@ fn x64_compile_func_body(
             }
             x64_movzx_r8(a, RAX, RAX);
             x64_push(a, RAX);
-        } else if op == 0x67 || op == 0x79 {
-            // clz
-            let w64 = op == 0x79;
-            let l_z = x64_new_label(a);
-            let l_d = x64_new_label(a);
+        } else if op == 0x67 || op == 0x79 || op == 0x68 || op == 0x7A {
             x64_pop(a, RAX);
-            x64_test_rr(a, w64, RAX, RAX);
-            x64_jcc(a, CC_E, l_z);
-            x64_bsr(a, w64, RAX, RAX);
-            x64_mov_ri32(a, RCX, if w64 { 63 } else { 31 });
-            x64_sub_rr(a, w64, RCX, RAX);
-            x64_mov_rr(a, w64, RAX, RCX);
-            x64_jmp(a, l_d);
-            x64_bind(a, l_z);
-            x64_mov_ri32(a, RAX, if w64 { 64 } else { 32 });
-            x64_bind(a, l_d);
-            x64_push(a, RAX);
-        } else if op == 0x68 || op == 0x7A {
-            // ctz
-            let w64 = op == 0x7A;
-            let l_z = x64_new_label(a);
-            let l_d = x64_new_label(a);
-            x64_pop(a, RAX);
-            x64_test_rr(a, w64, RAX, RAX);
-            x64_jcc(a, CC_E, l_z);
-            x64_bsf(a, w64, RAX, RAX);
-            x64_jmp(a, l_d);
-            x64_bind(a, l_z);
-            x64_mov_ri32(a, RAX, if w64 { 64 } else { 32 });
-            x64_bind(a, l_d);
+            x64_count_zeros(a, op >= 0x79, op == 0x67 || op == 0x79, RAX, RCX);
             x64_push(a, RAX);
         } else if op == 0x69 || op == 0x7B {
             // popcnt loop (works on every x86-64 CPU without SSE4.2!)
@@ -2494,12 +2467,12 @@ fn x64_link_support(a: X64Asm&, bytes: const u8[:], traps: X64Traps, exit_lbl: i
     return wtype::err_ok();
 }
 
-fn compile_x64_elf(m: const wdec::Module&, cdylib: bool, guards: bool, support: const u8[:], process_lib: const u8[:], pgo: Pgo&?, out: u8[>..]&, spectre: bool = false, debug_info: bool = false, small: bool = false, pre_hr: const u64[:] = []) -> wtype::Error {
-    compile_x64_with_linker(m,cdylib,guards,support,process_lib,pgo,out,"","",spectre,debug_info,small,null,pre_hr) { asm, module, imp, trap, init, functions => -1 as i64 }
+fn compile_x64_elf(m: const wdec::Module&, cdylib: bool, guards: bool, support: const u8[:], process_lib: const u8[:], pgo: Pgo&?, out: u8[>..]&, spectre: bool = false, debug_info: bool = false, small: bool = false, pre_hr: const u64[:] = [], isa: i32 = 2) -> wtype::Error {
+    compile_x64_with_linker(m,cdylib,guards,support,process_lib,pgo,out,"","",spectre,debug_info,small,null,pre_hr,isa) { asm, module, imp, trap, init, functions => -1 as i64 }
 }
 
-fn compile_x64_elf_parallel(m: const wdec::Module&, guards: bool, support: const u8[:], process_lib: const u8[:], blobs: const X64ParallelBlobs&, out: u8[>..]&) -> wtype::Error {
-    compile_x64_with_linker(m,false,guards,support,process_lib,null,out,"","",false,false,false,&blobs) { asm, module, imp, trap, init, functions => -1 as i64 }
+fn compile_x64_elf_parallel(m: const wdec::Module&, guards: bool, support: const u8[:], process_lib: const u8[:], blobs: const X64ParallelBlobs&, out: u8[>..]&, isa: i32) -> wtype::Error {
+    compile_x64_with_linker(m,false,guards,support,process_lib,null,out,"","",false,false,false,&blobs,[],isa) { asm, module, imp, trap, init, functions => -1 as i64 }
 }
 
 fn x64_merge_parallel_chunks(
@@ -2951,6 +2924,7 @@ fn compile_x64_emit_all(
         return wtype::err_ok();
     }
 
+    let bad_isa = x64_emit_trap_stub(a, exit_lbl, "Unsupported CPU ISA\n");
     // Standalone Linux x86-64 _start
     x64_bind(a, entry_lbl);
     // Process context, grants and one slot per global.
@@ -2965,6 +2939,7 @@ fn compile_x64_emit_all(
     // The Store runner also imports the CLI reader, but its launcher passes
     // explicit host grants. Only the standalone CLI takes bare guest args.
     if direct_cli && !store_host { host_cli_options(a); } else { host_options(a); }
+    x64_require_isa(a,bad_isa);
     let command = if thread >= 0 { x64_view_worker(a,m,thread,worker,stack_ctx) } else { -1 };
     let te = x64_init_tables(a, m, traps.table_bounds);
     if !wtype::err_is_ok(te) { return te; }
@@ -3137,11 +3112,11 @@ fn compile_x64_after_imports(
 fn compile_x64_with_linker<Bind>(m: const wdec::Module&, cdylib: bool, guards: bool,
     support: const u8[:], process_lib: const u8[:], pgo: Pgo&?, out: u8[>..]&,
     direct_name: const u8[:], direct_code: const u8[:], spectre: bool, debug_info: bool = false, small: bool = false,
-    pblobs: const X64ParallelBlobs&? = null, pre_hr: const u64[:] = []) -> wtype::Error {
+    pblobs: const X64ParallelBlobs&? = null, pre_hr: const u64[:] = [], isa: i32 = 2) -> wtype::Error {
     let embedding = direct_code.len > 0;
     let library = cdylib && !embedding;
     let needs_sup = x64_needs_support(m, cdylib, embedding, library);
-    var a = X64Asm {};
+    var a = X64Asm { isa: isa, .. };
     if pre_hr.len > 0 { a.pre_hr_words.append(pre_hr); }
 
     // Allocate labels for all functions (imports + defined)

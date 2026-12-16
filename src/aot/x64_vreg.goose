@@ -3240,11 +3240,9 @@ fn vs_emit_bitselect(a: X64Asm&, vs: X64VState&, offsets: const i32[:]) {
     // ((a ^ b) & c) ^ b
     let dst = vs_vec_to_writable(a, vs, offsets, va, cm | bm);
     let bx, bown = vs_vec_to_readonly(a, vs, offsets, b, cm | vs_reg_bit(dst));
-    x64_sse_op(a, 0x66, 0xEF, dst, bx); // pxor dst, bx
     let cx, cown = vs_vec_to_readonly(a, vs, offsets, c, vs_reg_bit(dst) | vs_reg_bit(bx));
-    x64_sse_op(a, 0x66, 0xDB, dst, cx); // pand dst, cx
+    x64_bitselect(a,dst,bx,cx);
     if cown { vs_free_xmm(vs, cx); }
-    x64_sse_op(a, 0x66, 0xEF, dst, bx); // pxor dst, bx
     if bown { vs_free_xmm(vs, bx); }
     vs.stack.push(VVal { kind: VK_XMM, reg: dst, .. });
 }
@@ -6129,11 +6127,22 @@ fn vs_step(
                     return true, ip + 2;
                 }
                 let dst = vs_vval_to_writable(a, vs, offsets, lhs, w64);
-                if sh != 0 { x64_shift_imm(a, w64, sub, dst, sh); }
+                if a.isa >= 3 && k >= 13 && sh != 0 {
+                    x64_vex_rrr(a,3,3,w64,0xf0,dst,0,dst); // rorx
+                    a.code.push(if sub == 1 { sh } else if w64 { 64-sh } else { 32-sh });
+                } else if sh != 0 { x64_shift_imm(a, w64, sub, dst, sh); }
                 vs.stack.push(VVal { kind: VK_REG, reg: dst, .. });
                 return true, ip + 1;
             }
-            // Variable shift requires shift count in RCX (CL)
+            if a.isa >= 3 && k <= 12 {
+                let dst = vs_vval_to_writable(a,vs,offsets,lhs,w64,rm);
+                let count, owned = vs_vval_to_readonly(a,vs,offsets,rhs,w64,vs_reg_bit(dst));
+                x64_bmi_shift(a,w64,sub,dst,count);
+                if owned { vs_free_reg(vs,count); }
+                vs.stack.push(VVal { kind: VK_REG, reg: dst, .. });
+                return true, ip + 1;
+            }
+            // Legacy variable shifts and rotates require the count in CL.
             vs_evict_reg(a, vs, offsets, RCX, rm | (if lhs.kind == VK_REG { vs_reg_bit(lhs.reg) } else { 0 }));
             var dst: u8 = 0;
             if lhs.kind == VK_REG && lhs.reg == RCX {
@@ -6691,24 +6700,13 @@ fn vs_step(
         let w64 = op == 0x79 || op == 0x7A;
         let is_clz = op == 0x67 || op == 0x79;
         let dst = vs_pop_writable(a, vs, offsets, w64);
-        let l_z = x64_new_label(a);
-        let l_d = x64_new_label(a);
-        x64_test_rr(a, w64, dst, dst);
-        x64_jcc(a, CC_E, l_z);
-        if is_clz {
-            let tmp = vs_alloc_reg(a, vs, offsets, vs_reg_bit(dst));
-            x64_bsr(a, w64, dst, dst);
-            x64_mov_ri32(a, tmp, if w64 { 63 } else { 31 });
-            x64_sub_rr(a, w64, tmp, dst);
-            x64_mov_rr(a, w64, dst, tmp);
-            vs_free_reg(vs, tmp);
+        if a.isa >= 3 {
+            x64_count_zeros(a,w64,is_clz,dst,dst);
         } else {
-            x64_bsf(a, w64, dst, dst);
+            let tmp = vs_alloc_reg(a, vs, offsets, vs_reg_bit(dst));
+            x64_count_zeros(a,w64,is_clz,dst,tmp);
+            vs_free_reg(vs,tmp);
         }
-        x64_jmp(a, l_d);
-        x64_bind(a, l_z);
-        x64_mov_ri32(a, dst, if w64 { 64 } else { 32 });
-        x64_bind(a, l_d);
         vs.stack.push(VVal { kind: VK_REG, reg: dst, .. });
         return true, ip + 1;
     }

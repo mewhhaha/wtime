@@ -105,6 +105,21 @@ fn read_module(input: const u8[:], native: bool, build: bool, launcher: bool, ra
     if (raw.len as u64)>limit { fail_aot(if native { 4 } else { 1 },"input size exceeds maximum module limit"); }
 }
 
+fn resolve_isa(backend: const u8[:], cpu: const u8[:], is_build: bool) -> i32 {
+    var profile: i32=0;
+    if backend=="x64" {
+        profile=waot::x64_profile(cpu);
+        if profile==0 {
+            var msg: u8[>..]=[];
+            msg.append("unsupported --target-cpu ");
+            waot::option_quote(msg,cpu);
+            msg.append(" for --backend x64 (expected native, x86-64-v2, generic, x86-64-v3, x86-64-v4, znver<N>, or haswell+)");
+            waot::option_error(is_build,1,msg);
+        }
+    }
+    return profile;
+}
+
 fn run_aot_compile(
     options: const waot::Options&,
     argv: u8[:][:],
@@ -117,6 +132,7 @@ fn run_aot_compile(
     cpu: const u8[:],
     c_opt_in: u8,
     init_export: const u8[:],
+    profile: i32,
     raw: u8[>..]&,
     out_path: const u8[:],
     profile_data: const u8[:],
@@ -132,7 +148,7 @@ fn run_aot_compile(
         && options.generate == 0 && options.profile == 0 && raw.len >= 131072 {
         var pm = wdec::Module {};
         var partifact: u8[>..] = [];
-        let p_ok, p_err = waot::try_compile_x64_parallel(raw, options, argv, init_export, NUMBER_SUPPORT, PROCESS_SUPPORT, partifact, pm);
+        let p_ok, p_err = waot::try_compile_x64_parallel(raw, options, argv, init_export, NUMBER_SUPPORT, PROCESS_SUPPORT, partifact, pm, profile);
         if p_ok {
             if !wtype::err_is_ok(p_err) {
                 if p_err.kind == wtype::ErrorKind.Link { fail_aot(4, p_err.msg); }
@@ -214,7 +230,7 @@ fn run_aot_compile(
         if cdylib && !spectre && m.memories.len > 1 {
             waot::chr_precompute_x64_plans(m, pre_hr);
         }
-        ce = waot::compile_x64_elf(m, cdylib, guards, NUMBER_SUPPORT, PROCESS_SUPPORT, pgo, artifact, spectre, options.debug, options.small, pre_hr);
+        ce = waot::compile_x64_elf(m, cdylib, guards, NUMBER_SUPPORT, PROCESS_SUPPORT, pgo, artifact, spectre, options.debug, options.small, pre_hr, profile);
     } else if backend == "aarch64" {
         let pg_a64 = pgo;
         if pg_a64 {
@@ -357,8 +373,8 @@ fn run_with_cache(
     if !make_dir(cache_dir) { fail_aot(1,"failed to create cache directory"); }
     var key: u8[>..] = [];
     var tag: u8[>..] = [];
-    // Older mitigation builds lack ARM64 barriers and native drop scrubbing.
-    let revision = if backend == "x64" || backend == "aarch64" {
+    // Previous x64 artifacts did not enforce the resolved target ISA.
+    let revision = if backend == "x64" { "/23/" } else if backend == "aarch64" {
         if spectre { "/22/" } else { "/21/" }
     } else if backend == "c" && spectre { "/9/" } else { "/8/" };
     format(tag, WTIME_AOT_VERSION, revision, backend, "/", profile, "/", cdylib,
@@ -414,7 +430,7 @@ fn run_with_cache(
         else { write_stdout(build_out_path); write_stdout("\n"); }
         exit(0);
     }
-    run_aot_compile(options, argv, start, backend, native, true, launcher, input_path, cpu, c_opt, init_export, raw, build_out_path, profile_data, pgo);
+    run_aot_compile(options, argv, start, backend, native, true, launcher, input_path, cpu, c_opt, init_export, profile, raw, build_out_path, profile_data, pgo);
 }
 
 fn main() {
@@ -445,17 +461,7 @@ fn main() {
         let cpu: const u8[:] = if options.cpu!=0 { argv[options.cpu] } else { "native" };
         let c_opt: u8=if options.c_opt==0 { 'a' } else { options.c_opt };
         let init_export: const u8[:] = if options.init!=0 { argv[options.init] } else { "" };
-        var profile: i32=0;
-        if backend=="x64" && (is_build || cpu!="native") {
-            profile=waot::x64_profile(cpu);
-            if profile==0 {
-                var msg: u8[>..]=[];
-                msg.append("unsupported --target-cpu ");
-                waot::option_quote(msg,cpu);
-                msg.append(" for --backend x64 (expected native, x86-64-v2, generic, x86-64-v3, x86-64-v4, znver<N>, or haswell+)");
-                waot::option_error(is_build,1,msg);
-            }
-        }
+        let profile = resolve_isa(backend,cpu,is_build);
         var raw: u8[>..] = [];
         waot::check_time(options,start,input_path);
         read_module(input_path,native,is_build,launcher,raw);
@@ -470,7 +476,7 @@ fn main() {
             } else {
                 let out_path: const u8[:] = if options.output != 0 { argv[options.output] } else { "" };
                 if out_path.len == 0 { fail_aot(1, "missing -o output path"); }
-                run_aot_compile(options, argv, start, backend, native, false, launcher, input_path, cpu, c_opt, init_export, raw, out_path, [], &pgo);
+                run_aot_compile(options, argv, start, backend, native, false, launcher, input_path, cpu, c_opt, init_export, profile, raw, out_path, [], &pgo);
             }
             return;
         }
@@ -479,7 +485,7 @@ fn main() {
         } else {
             let out_path: const u8[:] = if options.output != 0 { argv[options.output] } else { "" };
             if out_path.len == 0 { fail_aot(1, "missing -o output path"); }
-            run_aot_compile(options, argv, start, backend, native, false, launcher, input_path, cpu, c_opt, init_export, raw, out_path, [], null);
+            run_aot_compile(options, argv, start, backend, native, false, launcher, input_path, cpu, c_opt, init_export, profile, raw, out_path, [], null);
         }
         return;
     }
@@ -505,17 +511,7 @@ fn main() {
     if options.generate!=0 { pgo.path.append(argv[options.generate]); }
     pgo.small=options.small;
     pgo.mixed=options.baseline && options.profile!=0;
-    var profile: i32=0;
-    if backend=="x64" && (is_build || cpu!="native") {
-        profile=waot::x64_profile(cpu);
-        if profile==0 {
-            var msg: u8[>..]=[];
-            msg.append("unsupported --target-cpu ");
-            waot::option_quote(msg,cpu);
-            msg.append(" for --backend x64 (expected native, x86-64-v2, generic, x86-64-v3, x86-64-v4, znver<N>, or haswell+)");
-            waot::option_error(is_build,1,msg);
-        }
-    }
+    let profile = resolve_isa(backend,cpu,is_build);
     var raw: u8[>..] = [];
     waot::check_time(options,start,input_path);
     read_module(input_path,native,is_build,launcher,raw);
@@ -526,6 +522,6 @@ fn main() {
     } else {
         let out_path: const u8[:] = if options.output != 0 { argv[options.output] } else { "" };
         if out_path.len == 0 { fail_aot(1, "missing -o output path"); }
-        run_aot_compile(options, argv, start, backend, native, false, launcher, input_path, cpu, c_opt, init_export, raw, out_path, profile_data, &pgo);
+        run_aot_compile(options, argv, start, backend, native, false, launcher, input_path, cpu, c_opt, init_export, profile, raw, out_path, profile_data, &pgo);
     }
 }

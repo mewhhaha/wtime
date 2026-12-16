@@ -6,8 +6,8 @@ case "$0" in */*) DIR=${0%/*} ;; *) DIR=. ;; esac
 AOT_ELF="$DIR/wtime-aot.host.elf"
 [ -x "$AOT_ELF" ] || AOT_ELF="$DIR/wtime-aot.elf"
 # The bootstrap reads files by stat size, which is zero for procfs.
-if [ "${1-}" = build ] && [ -r /proc/cpuinfo ]; then
-    WTIME_HOST_FLAGS=
+unset WTIME_HOST_FLAGS
+if [ -r /proc/cpuinfo ]; then
     while IFS= read -r line; do
         case "$line" in flags*) WTIME_HOST_FLAGS=$line; break ;; esac
     done < /proc/cpuinfo
