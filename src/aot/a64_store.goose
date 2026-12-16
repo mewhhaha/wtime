@@ -141,7 +141,7 @@ fn arm_store_finish(a: A64Asm&, plan: const StorePlan&, metadata: i64, end: i64,
     let e = arm_store_table(a,exports);
     let code = align_up(STORE_RO+(a.rodata.len as u64),4096);
     if code > 0x7fffffff { return false; }
-    let code_off = code as i64;
+    let code_off = (code+STORE_ARM_GAP) as i64;
     let tables: i64[4] = [d,h,e,a.rodata.len];
     for i in 3 {
         let at = tables[i];

@@ -2,6 +2,7 @@
 import argparse
 from pathlib import Path
 import platform
+import struct
 import subprocess
 import tempfile
 
@@ -10,6 +11,24 @@ from check_precompiled import INPUTS, STORE_TARGETS, capture_images, check_image
 
 X64 = tuple(target for target in STORE_TARGETS if target.startswith("x86_64-"))
 FLAGS = {"default": [], "spectre": ["--spectre"], "fuel": ["--fuel", "14"], "epoch": ["--epoch-ms", "2000"]}
+
+
+def check_arm_pages(data):
+    # The Rust loader maps the three PT_LOAD ranges on separate host pages.
+    # Check every supported granule even on the 4 KiB build machine.
+    phoff, = struct.unpack_from("<Q", data, 32)
+    width, count = struct.unpack_from("<HH", data, 54)
+    loads = []
+    for i in range(count):
+        kind, _, offset, address, _, size = struct.unpack_from("<IIQQQQ", data, phoff + width*i)
+        if kind == 1:
+            loads.append((offset, address, size))
+    assert len(loads) == 3
+    for page in (4096, 16384, 65536):
+        end = 0
+        for offset, address, size in loads:
+            assert address % page == offset % page and address // page >= end, (page, loads)
+            end = (address + size + page - 1) // page
 
 
 def compile_images(compiler, folder, arm=False):
@@ -26,6 +45,8 @@ def compile_images(compiler, folder, arm=False):
                                      dst, *([] if arm else ["--target"]), target, option], capture_output=True, timeout=30)
             if arm or target in X64:
                 assert result.returncode == 0 and dst.is_file(), (target, option, result)
+                if arm:
+                    check_arm_pages(dst.read_bytes())
             else:
                 assert result.returncode == 1 and not dst.exists(), (target, option, result)
                 assert b"x64 Store compiler requires an x86_64 target" in result.stderr

@@ -7,13 +7,17 @@ import aot.x64_asm;
 import aot.store_dwarf;
 
 // ELF headers and a single dynamic symbol precede the Store's read-only
-// data. Virtual addresses are file offsets. There are no relocations.
+// data. AArch64 keeps the 4 KiB file layout but separates virtual
+// segments for hosts with 16 KiB or 64 KiB pages. Each load keeps
+// the same offset within the page as its corresponding file range.
+let STORE_ARM_GAP: u64 = 65536;
 let STORE_RO: u64 = 512;
 
-fn store_segment(out: u8[>..]&, kind: u32, flags: u32, off: u64, size: u64, align: u64) {
+fn store_segment(out: u8[>..]&, kind: u32, flags: u32, off: u64, size: u64, align: u64, bias: u64 = 0) {
     binary::write_u32le(out,kind);
     binary::write_u32le(out,flags);
-    for i in 3 { binary::write_u64le(out,off); }
+    binary::write_u64le(out,off);
+    for i in 2 { binary::write_u64le(out,off+bias); }
     binary::write_u64le(out,size);
     binary::write_u64le(out,size);
     binary::write_u64le(out,align);
@@ -65,7 +69,9 @@ fn store_elf_image(machine: u16, pos: u64, text: const u8[:], rodata: const u8[:
     let ro_end = if debug_info { frame_addr+(frames.len as u64) } else { data_end };
     let size = text.len as u64;
     let rw = align_up(code+size,4096);
-    if rw > 0x7fffffff || out.len != 0 || pos >= size || code < ro_end { return false; }
+    let gap: u64 = if machine == EM_AARCH64 { STORE_ARM_GAP } else { 0 };
+    let alignment: u64 = if gap == 0 { 4096 } else { gap };
+    if rw+2*gap > 0x7fffffff || out.len != 0 || pos >= size || code < ro_end { return false; }
     // Keep wt_store_get_desc discoverable both by the dynamic loader
     // and by tools inspecting a serialized image's section directory.
     let name = "\x00wt_store_get_desc\x00";
@@ -75,11 +81,11 @@ fn store_elf_image(machine: u16, pos: u64, text: const u8[:], rodata: const u8[:
     let names = hash+20;
     var sections = ElfSections {};
     elf_section(sections,"",0,0,0,0,0,0,0,0);
-    elf_section(sections,".text",1,6,code,size,16,0,0,0);
+    elf_section(sections,".text",1,6,code,size,16,0,0,0,gap);
     elf_section(sections,".dynsym",11,2,sym,48,8,3,1,24);
     elf_section(sections,".dynstr",3,2,names,name.len as u64,1,0,0,0);
     elf_section(sections,".hash",5,2,hash,20,4,2,0,4);
-    elf_section(sections,".dynamic",6,3,rw,96,8,3,0,16);
+    elf_section(sections,".dynamic",6,3,rw,96,8,3,0,16,2*gap);
     elf_section(sections,".rodata",1,2,STORE_RO,data_end-STORE_RO,16,0,0,0);
     if debug_info {
         dwarf_relocate(frames,frame_addr,code);
@@ -108,15 +114,15 @@ fn store_elf_image(machine: u16, pos: u64, text: const u8[:], rodata: const u8[:
     binary::write_u16le(out,64);
     binary::write_u16le(out,shnum);
     binary::write_u16le(out,shnum-1);
-    store_segment(out,1,4,0,ro_end,4096);
-    store_segment(out,1,5,code,size,4096);
-    store_segment(out,1,6,rw,96,4096);
-    store_segment(out,2,6,rw,96,8);
+    store_segment(out,1,4,0,ro_end,alignment);
+    store_segment(out,1,5,code,size,alignment,gap);
+    store_segment(out,1,6,rw,96,alignment,2*gap);
+    store_segment(out,2,6,rw,96,8,2*gap);
     store_segment(out,0x6474e551,6,0,0,16);
     push_zeros(out,24);
     binary::write_u32le(out,1);
     binary::write_u32le(out,0x10012);
-    binary::write_u64le(out,code+pos);
+    binary::write_u64le(out,code+gap+pos);
     binary::write_u64le(out,size-pos);
     let words: u32[5] = [1,2,1,0,0];
     for word in words { binary::write_u32le(out,word); }
