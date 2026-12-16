@@ -5,6 +5,7 @@ import types.types;
 import decode.module;
 import aot.a64_asm;
 import aot.a64_host;
+import aot.a64_tls;
 import aot.a64_store_host;
 
 // X26 addresses a private page. The first 64 bytes hold two sets of
@@ -199,7 +200,7 @@ fn a64_process_call(a: A64Asm&, m: const wdec::Module&, imp: wdec::ImportRec,
     let name = wdec::mod_slice(m,imp.name_span);
     // Only the private linker exports wt_store_* in its embedded helper.
     let command = (a.platform_call >= 0 && (name == "wt_cli_input" || name == "wt_cli_message")) ||
-        starts_with(name,"wt_store_") || name == "wt_cache_dir" || name == "wt_cache_entry" ||
+        name == "wt_tls_pair" || name == "wt_tls_address" || name == "wt_tls_call" || starts_with(name,"wt_store_") || name == "wt_cache_dir" || name == "wt_cache_entry" ||
         name == "wt_preopen" || name == "wt_open" || name == "wt_shutdown_fd" ||
         name == "wt_pool" || name == "wt_cancel_worker" || name == "wt_request_worker" ||
         name == "wt_socket" || name == "wt_send" || name == "wt_recv" ||
@@ -340,6 +341,10 @@ fn a64_primitive(a: A64Asm&, lib: const wdec::Module&, imp: wdec::ImportRec,
     for i in ty.len1 { a64_pop_x22(a,(ty.len1-1-i) as u32); }
     if name == "guest_copy" || name == "guest_store" || name == "guest_check" || name == "read_guest_stdin" {
         a64_guest_access(a,name,trap);
+    } else if name == "host_tls_call" { a64_host_tls(a,trap); }
+    else if name == "host_tls_address" {
+        a64_ldr64_uoff(a,3,26,0);
+        a64_add_rr(a,true,0,0,3);
     } else if name == "guest_append" || name == "append_buffer" {
         a64_append(a,reserve,wide,name == "append_buffer",trap);
     } else if name == "argc" { a64_ldr64_uoff(a,0,26,ARM_ARGC); }

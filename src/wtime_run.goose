@@ -29,6 +29,7 @@ import wasi.serve_command;
 import wasi.http_workers;
 import wasi.native;
 import wasi.context;
+import wasi.tls;
 import wasi.filesystem;
 import component.error;
 import component.binary;
@@ -92,9 +93,8 @@ struct TlsPath {
     start: i64 = 0,
 }
 
-fn read_tls_input(argv: u8[:][:], file: TlsPath, label: const u8[:]) {
+fn read_tls_input(argv: u8[:][:], file: TlsPath, label: const u8[:], data: u8[>..]&) {
     let path = argv[file.arg][file.start..];
-    var data: u8[>..] = [];
     let n = wwasi::cli_input(path, 0x7ffffffffffffffe, data);
     if n >= 0 { return; }
     var msg: u8[>..] = [];
@@ -107,10 +107,12 @@ fn read_tls_input(argv: u8[:][:], file: TlsPath, label: const u8[:]) {
     exit(1);
 }
 
-// Like the default component host without the optional TLS transport,
-// check that the supplied files can be read. No TLS connection is made.
-fn read_ca_inputs(argv: u8[:][:], ca: const TlsPath[:]) {
-    for file in ca { read_tls_input(argv, file, "--tls-ca-cert"); }
+fn read_ca_inputs(argv: u8[:][:], ca: const TlsPath[:], ctx: wwasi::Preview2&) {
+    for file in ca {
+        var pem: u8[>..] = [];
+        read_tls_input(argv, file, "--tls-ca-cert",pem);
+        wwasi::tls_add_root(ctx.tls,pem);
+    }
 }
 
 struct MountArg {
@@ -290,12 +292,20 @@ fn run_command(argv: u8[:][:]) {
     // A command identifies the input format and checks trust first.
     if serve {
         open_mounts(argv,mounts,ctx);
-        read_ca_inputs(argv, ca);
+        read_ca_inputs(argv,ca,ctx);
         if cert.arg >= 0 {
-            read_tls_input(argv, cert, "TLS certificate");
-            read_tls_input(argv, key, "TLS private key");
-            write_stderr("wtime-run: HTTPS server TLS termination requires building wtime-component-host with --features tls\n");
-            exit(1);
+            var chain: u8[>..] = [];
+            var private_key: u8[>..] = [];
+            read_tls_input(argv,cert,"TLS certificate",chain);
+            read_tls_input(argv,key,"TLS private key",private_key);
+            let failure = wwasi::tls_server_config(ctx.tls,chain,private_key,options.enable_http2);
+            for i in private_key.len { private_key[i] = 0; }
+            if failure.len != 0 {
+                write_stderr("wtime-run: ");
+                write_stderr(failure);
+                write_stderr("\n");
+                exit(1);
+            }
         }
     } else {
         for i in path+1..argv.len { require_utf8("guest argument",argv[i]); }
@@ -349,6 +359,7 @@ fn run_command(argv: u8[:][:]) {
         options.trusted_bundle = trusted && kind == waot::PrecompiledKind.Component;
         options.spectre = spectre;
         let status = wwasi::serve_command(address,program,raw,ctx,store,options);
+        wwasi::tls_release(ctx.tls);
         wwasi::close_files(ctx);
         exit(status);
     }
@@ -500,7 +511,7 @@ fn run_component_input(eng: wrt::Engine&, s: wrt::Store&, raw: const u8[:], ctx:
     if bundle || wwasi::native_store_cpu() < 0 {
         let prepared = wwasi::prepare_command(eng,raw,limits,bundle,spectre,plan);
         if prepared.kind != wcomp::ComponentErrorKind.None { return 1,false,prepared; }
-        read_ca_inputs(argv, ca);
+        read_ca_inputs(argv,ca,ctx);
         return wwasi::run_planned_command(eng,s,ctx,limits,plan,0);
     }
     let decoded = wcomp::read_component(raw,c,plan.limits);
@@ -526,7 +537,7 @@ fn run_component_input(eng: wrt::Engine&, s: wrt::Store&, raw: const u8[:], ctx:
         let fallback = wcomp::compile_decoded_modules(eng,plan);
         if fallback.kind != wcomp::ComponentErrorKind.None { return 1,false,fallback; }
     }
-    read_ca_inputs(argv, ca);
+    read_ca_inputs(argv,ca,ctx);
     return wwasi::run_planned_command(eng,s,ctx,selected,plan,0);
 }
 

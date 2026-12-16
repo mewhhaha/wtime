@@ -123,7 +123,19 @@ fn http_error_value(ctx: Preview2&, inst: wcomp::ComponentInstance&, code: i64,
     let payload = field_type(inst,ty,code);
     if payload == 0 { return wcomp::ComponentVal { ty: ty, bits: code as u64, .. }; }
     var detail = wcomp::ComponentVal { ty: payload, .. };
-    if limit >= 0 {
+    if code == 14 {
+        let id = field_type(inst,payload,0);
+        let message = field_type(inst,payload,1);
+        var a = wcomp::ComponentVal { ty: id, .. };
+        var b = wcomp::ComponentVal { ty: message, .. };
+        if limit >= 0 {
+            a = wcomp::variant_value(inst,id,1,wcomp::ComponentVal { ty: wcomp::U8, bits: limit as u64, .. });
+            b = wcomp::variant_value(inst,message,1,http_scalar(inst,wcomp::STRING,tls_alert_name(limit)));
+        }
+        detail.first = inst.children.len;
+        detail.length = 2;
+        inst.children.push(a); inst.children.push(b);
+    } else if limit >= 0 {
         let n = wcomp::ComponentVal { ty: field_type(inst,payload,0), bits: limit as u64, .. };
         detail = wcomp::variant_value(inst,payload,1,n);
     } else if code == 31 {

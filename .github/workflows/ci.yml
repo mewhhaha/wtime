@@ -197,6 +197,20 @@ jobs:
           RUSTUP_TOOLCHAIN=1.99.0 python3 -B scripts/check_h2_client.py .cache/rust-oracle \
             --wtime-aot "$HOME/.local/opt/prev-wtime/wtime-aot"
 
+      - name: Compare optional host TLS against Rust
+        run: |
+          export WTIME_AOT_BIN="$HOME/.local/opt/prev-wtime/wtime-aot"
+          reference=.cache/rust-oracle/tools/wtime-component-host
+          # Keep the default Rust oracle without TLS for the remaining checks.
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/rust-tls"
+          (cd "$reference" && cargo build --locked --features tls --bin wtime-run)
+          for target in reactor_http_tls streaming_https_server wasi_p3 http2_protocol; do
+            (cd "$reference" && cargo test --locked --features tls --test "$target" -- tls https --test-threads=1)
+          done
+          python3 -B scripts/build.py --system-tls --target wtime-run --out-dir build/tls
+          python3 -B scripts/check_tls.py --runner build/tls/wtime-run --bin-dir build --harnesses \
+            --oracle "$CARGO_TARGET_DIR/debug/wtime-run"
+
       - name: Run the original Rust proc macro tests with the Goose generator
         run: |
           python3 -B scripts/check_bindgen_macro.py .cache/rust-oracle \
@@ -325,6 +339,10 @@ jobs:
           python3 -B scripts/arm_continuations.py reference build/wtime-conformance images/continuations
           python3 -B scripts/build.py --backend aarch64 --target wtime-wasi-run --target wtime-run --wtime-aot "$HOME/.local/opt/prev-wtime/wtime-aot"
           cp build/wtime-wasi-run.host.elf build/wtime-run.host.elf build/wtime-run images/
+          python3 -B scripts/build.py --backend aarch64 --target wtime-run --system-tls --out-dir build/tls \
+            --wtime-aot "$HOME/.local/opt/prev-wtime/wtime-aot"
+          mkdir -p images/tls
+          cp build/tls/wtime-run.host.elf build/tls/wtime-run images/tls/
           WTIME_AOT_BIN="$HOME/.local/opt/prev-wtime/wtime-aot" python3 -B scripts/check_arm_runner.py --build-guard images/guard.elf
           WTIME_AOT_BIN="$HOME/.local/opt/prev-wtime/wtime-aot" python3 -B scripts/check_arm_runner.py --build-poll images/poll.elf
           python3 -B scripts/build.py --windows --wtime-aot "$HOME/.local/opt/prev-wtime/wtime-aot"
@@ -362,7 +380,9 @@ jobs:
           - runner: windows-latest
             target: x86_64-windows
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 20
+    # On a busy Apple Silicon host the locked suites alone took 14 min.
+    # Allow time for the native Store replay and artifact capture as well.
+    timeout-minutes: ${{ matrix.target == 'aarch64-macos' && 40 || 20 }}
     steps:
       - name: Preserve the locked corpus bytes
         if: matrix.target == 'x86_64-windows'
@@ -390,6 +410,11 @@ jobs:
           chmod +x images/wtime-run images/wtime-run.host.elf images/guard.elf images/poll.elf
           python3 -B scripts/check_arm_runner.py reference/tools/wtime-component-host/target/debug/wtime-run images/wtime-run.host.elf images --guard images/guard.elf --continuations images/continuations --poll images/poll.elf
           python3 -B scripts/check_store_cache.py reference/tools/wtime-component-host/target/debug/wtime-run images/wtime-run
+      - name: Exercise HTTPS on Linux ARM64
+        if: matrix.target == 'aarch64-linux'
+        run: |
+          chmod +x images/tls/wtime-run images/tls/wtime-run.host.elf
+          python3 -B scripts/check_tls.py --runner images/tls/wtime-run
       - name: Fetch and verify the locked native tool suites
         if: runner.os == 'Windows' || runner.os == 'macOS'
         run: python -B tools/checks/fetch_corpus.py

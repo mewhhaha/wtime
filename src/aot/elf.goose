@@ -2,6 +2,7 @@ namespace waot;
 
 import std;
 import binary;
+import aot.elf_tls;
 import aot.store_dwarf;
 
 let EM_X86_64: u16 = 62;
@@ -43,6 +44,7 @@ fn emit_static_elf64(
     frame: i64,
     small: bool,
     state_bytes: u64 = 0,
+    tls: bool = false,
 ) -> u64 {
     let code_len: u64 = code.len as u64;
     let ro_off = static_ro_offset(code_len,rodata.len as u64,small);
@@ -51,6 +53,13 @@ fn emit_static_elf64(
     let ro_len: u64 = rodata.len as u64;
     var phnum: u16 = if ro_len > 0 && !packed { 3 } else { 2 };
     if state_bytes != 0 { phnum += 1; }
+    // TLS hosts use a separate page for the binding table and dynamic
+    // loader metadata. The previous page can contain signal state.
+    if tls { phnum += 6; }
+    let interp = if machine == EM_AARCH64 { "/lib/ld-linux-aarch64.so.1\x00" } else { "/lib64/ld-linux-x86-64.so.2\x00" };
+    let interp_off = 64+(phnum as u64)*56;
+    let tls_off = align_up(ro_off+ro_len,4096)+align_up(state_bytes,4096);
+    var binding: u8[>..] = [];
 
     // ELF64 Header (64 bytes)
     out.push(0x7F); out.push('E'); out.push('L'); out.push('F');
@@ -73,13 +82,17 @@ fn emit_static_elf64(
     binary::write_u16le(out, 0);  // e_shnum
     binary::write_u16le(out, 0);  // e_shstrndx
 
+    if tls {
+        tls_phdr(out,6,4,64,(phnum as u64)*56,8); // PT_PHDR
+        tls_phdr(out,3,4,interp_off,interp.len as u64,1); // PT_INTERP
+    }
     // PHDR 0: ELF header + phdrs (PF_R = 4)
     binary::write_u32le(out, 1); // PT_LOAD
     binary::write_u32le(out, 4); // PF_R
     binary::write_u64le(out, 0);
     binary::write_u64le(out, ELF_BASE_VADDR);
     binary::write_u64le(out, ELF_BASE_VADDR);
-    let header_len = if packed { ro_off+ro_len } else { 64+(phnum as u64)*56 };
+    let header_len = if packed { ro_off+ro_len } else if tls { interp_off+(interp.len as u64) } else { interp_off };
     binary::write_u64le(out,header_len);
     binary::write_u64le(out,header_len);
     binary::write_u64le(out, 0x1000);
@@ -121,6 +134,17 @@ fn emit_static_elf64(
         binary::write_u64le(out,0x1000);
     }
 
+    if tls {
+        let dyn = tls_dynamic(binding,ELF_BASE_VADDR+tls_off,machine == EM_AARCH64);
+        let size = (binding.len as u64)-dyn;
+        let page_end = align_up(binding.len as u64,4096);
+        binding.resize(page_end as i64,0);
+        tls_phdr(out,1,6,tls_off,page_end,4096);
+        tls_phdr(out,2,6,tls_off+dyn,size,8); // PT_DYNAMIC
+        tls_phdr(out,0x6474e552,4,tls_off,page_end,1); // GNU_RELRO
+        tls_phdr(out,0x6474e551,6,0,0,16); // GNU_STACK
+        out.append(interp);
+    }
     // Pad to ELF_CODE_OFFSET
     let pad1 = (ELF_CODE_OFFSET as i64) - out.len;
     push_zeros(out, pad1);
@@ -130,6 +154,10 @@ fn emit_static_elf64(
         let pad2 = (ro_off as i64) - out.len;
         push_zeros(out, pad2);
         out.append(rodata);
+    }
+    if tls {
+        out.resize(tls_off as i64,0);
+        out.append(binding);
     }
     if frame >= 0 {
         var sections = ElfSections {};

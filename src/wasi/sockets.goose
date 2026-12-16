@@ -8,6 +8,8 @@ import component.error;
 import component.resource;
 import component.indirect;
 import wasi.context;
+import wasi.https_pool;
+import wasi.tls;
 import wasi.filesystem;
 import wasi.net_types;
 import wasi.native;
@@ -86,8 +88,22 @@ fn close_sockets(ctx: Preview2&) {
     ctx.sockets.clear();
     for child in ctx.accepted { close_file(child.fd); }
     ctx.accepted.clear();
-    ctx.messages.each() { id, m => let _ = id; if m.exchange.active { close_file(m.exchange.fd); } };
-    for idle in ctx.http_idle { close_file(idle.fd); }
+    ctx.messages.each() { id, m =>
+        let _ = id;
+        if m.exchange.active && m.exchange.phase != 5 {
+            var stream = m.exchange.tls;
+            tls_close(stream);
+            close_file(m.exchange.fd);
+        }
+    };
+    for i in ctx.http_idle.len {
+        tls_close(ctx.http_idle[i].tls,true);
+        close_file(ctx.http_idle[i].fd);
+    }
+    for i in ctx.https.len { https_shutdown(ctx,i); }
+    ctx.https.clear();
+    ctx.https_live.clear();
+    tls_release(ctx.tls);
     ctx.http_idle.clear();
     ctx.messages.clear();
     ctx.http_pool.clear();

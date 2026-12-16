@@ -1,6 +1,8 @@
 namespace wwasi;
 
 import std;
+import wasi.tls_types;
+import http2.client;
 import wasi.pool;
 import wasi.directory;
 import dictionary;
@@ -194,7 +196,59 @@ struct HttpBuf {
     cap: i64 = 0,
 }
 
+// The context owns all transport state. A poll borrows one origin at a
+// time and uses the ordinary HTTP byte arena for incomplete frames.
+struct HttpsTable {
+    entries: HttpBuf = HttpBuf {},
+    capacity: i64 = 4096,
+    maximum: i64 = 4096,
+    required: i64 = -1,
+    pending_min: i64 = -1,
+}
+
+struct HttpsStream {
+    slot: i64,
+    key: u64,
+    id: u32,
+    active: bool = false,
+    state: wh2::ClientStream = wh2::ClientStream { id: 0, send_window: 0, .. },
+}
+
+struct HttpsOrigin {
+    users: i64 = 0,
+    fd: i64 = -1,
+    tls: TlsStream = TlsStream {},
+    authority: u8[..512] = "",
+    last_use: i64 = 0,
+    opened: bool = false,
+    settings: bool = false,
+    draining: bool = false,
+    failure: i64 = 0,
+    last: u32 = 0,
+    peer_last: u32 = 0x7fffffff,
+    peer_streams: i64 = 0x7fffffff,
+    initial: i64 = 65535,
+    send_window: i64 = 65535,
+    max_frame: i64 = 16384,
+    max_headers: i64 = 65536,
+    continuations: i64 = 0,
+    pending: bool = false,
+    stream: u32 = 0,
+    finish: bool = false,
+    rejected: bool = false,
+    empty_data: i64 = 0,
+    control: i64 = 0,
+    retry: i64 = 0,
+    input: HttpBuf = HttpBuf {},
+    wire: HttpBuf = HttpBuf {},
+    partial_headers: HttpBuf = HttpBuf {},
+    resets: HttpBuf = HttpBuf {},
+    encoder: HttpsTable = HttpsTable {},
+    decoder: HttpsTable = HttpsTable {},
+}
+
 struct IdleHttp {
+    tls: TlsStream = TlsStream {},
     host: u8[..512] = "",
     port: i64,
     fd: i64,
@@ -202,6 +256,11 @@ struct IdleHttp {
 }
 
 struct HttpExchange {
+    h2_slot: i64 = -1,
+    h2_id: u32 = 0,
+    h2_done: bool = false,
+    secure: bool = false,
+    tls: TlsStream = TlsStream {},
     dns_token: u64 = 0,
     dns_deadline: i64 = 0,
     streaming: bool = false,
@@ -344,6 +403,9 @@ root struct Preview2 {
     io_timeout_ns: u64 = 30000000000,
     max_inflight_http_requests: i64 = 64,
     inflight_http: i64 = 0,
+    tls: TlsConfig = TlsConfig {},
+    https: HttpsOrigin[>..] = [],
+    https_live: HttpsStream[>..<] = [],
     http_idle: IdleHttp[>..] = [],
     http_grants: HttpGrant[>..] = [],
     next_http: u64 = 0,

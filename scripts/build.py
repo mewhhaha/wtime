@@ -205,7 +205,7 @@ def build_conformance(goosew: str, src: str, flags: list[str], coverage: bool, c
         run([goosew, str(entry), *flags])
 
 
-def build_goose(goosew: str, src: str, flags: list[str], *, runner: bool = False, parallel: bool = False, tool_os: str = "") -> None:
+def build_goose(goosew: str, src: str, flags: list[str], *, runner: bool = False, system_tls: bool = False, parallel: bool = False, tool_os: str = "") -> None:
     if src in ("src/wtime_run.goose", "src/wtime_c_api.goose"):
         build_host(goosew, flags, Path(src).name, linux=False)
         return
@@ -243,6 +243,8 @@ def build_goose(goosew: str, src: str, flags: list[str], *, runner: bool = False
             if (runner or src == "src/c_api_link.goose") and library == "process":
                 with source.open("ab") as out:
                     out.write((ROOT / "src/aot/support/runner.goose").read_bytes())
+                    if runner and system_tls:
+                        out.write((ROOT / "src/aot/support/tls.goose").read_bytes())
             run([goosew, str(source), "--library", "--target", "wasm-direct",
                  "--wasm-memory64", "--wasm-max-pages", "32", "-O2", "-o", str(stage / f"{library}.wasm")])
         if src == "src/wtime_aot.goose":
@@ -256,13 +258,13 @@ def build_goose(goosew: str, src: str, flags: list[str], *, runner: bool = False
 
 
 def build_linux_host(goosew: str, flags: list[str], entrypoint: str = "wtime_run.goose",
-                     *, memory_views: bool = False, parallel: bool = False) -> None:
+                     *, memory_views: bool = False, parallel: bool = False, system_tls: bool = False) -> None:
     """Select the Linux I/O imports supported by the bootstrapped Goose x64 compiler."""
-    build_host(goosew, flags, entrypoint, linux=True, memory_views=memory_views, parallel=parallel)
+    build_host(goosew, flags, entrypoint, linux=True, memory_views=memory_views, parallel=parallel, system_tls=system_tls)
 
 
 def build_host(goosew: str, flags: list[str], entrypoint: str, *, linux: bool, arm_store: bool = False, tool: bool = False,
-               windows: bool = False, memory_views: bool = False, parallel: bool = False) -> None:
+               windows: bool = False, memory_views: bool = False, parallel: bool = False, system_tls: bool = False) -> None:
     with tempfile.TemporaryDirectory(prefix="wtime-stdio-") as tmp:
         stage = Path(tmp)
         # Only hosts that dispatch map workers from main may start them.
@@ -284,6 +286,8 @@ def build_host(goosew: str, flags: list[str], entrypoint: str, *, linux: bool, a
             if arm_store:
                 variant = "linux" if source.name in {"command_platform.goose", "native.goose", "serve_command.goose"} else "arm64"
                 selected = source.parent / variant / source.name
+            if source.name == "tls.goose":
+                selected = source.parent / "linux" / source.name if system_tls else source
             dest = stage / "wasi" / source.name
             if source.name == "build_id.goose":
                 identity = "".join(f"\\x{b:02x}" for b in bundle_build_id())
@@ -296,6 +300,8 @@ def build_host(goosew: str, flags: list[str], entrypoint: str, *, linux: bool, a
                 salt = hashlib.sha256()
                 salt.update(tool_digest(goosew).encode())
                 salt.update(entrypoint.encode())
+                if system_tls:
+                    salt.update(b"host-tls")
                 if memory_views:
                     salt.update(b"memory-views")
                 if parallel:
@@ -315,7 +321,7 @@ def build_host(goosew: str, flags: list[str], entrypoint: str, *, linux: bool, a
 
 
 def link_linux_host(goosew: str, prev_aot: str, compiler_hash: str, cache_dir: Path,
-                    opt: str, host_wasm: Path, elf_path: Path, backend: str = "x64") -> bool:
+                    opt: str, host_wasm: Path, elf_path: Path, backend: str = "x64", *, system_tls: bool = False) -> bool:
     # Link OS descriptor calls only into the trusted runner. Never
     # install this compiler or expose those calls to user modules.
     with tempfile.TemporaryDirectory(prefix="wtime-link-") as tmp:
@@ -324,7 +330,7 @@ def link_linux_host(goosew: str, prev_aot: str, compiler_hash: str, cache_dir: P
         build_goose(goosew, "src/wtime_aot.goose", [
             "--target", "wasm-direct", "--wasm-memory64", "--wasm-max-pages", AOT_PAGES,
             "--cache-dir", str(cache_dir), opt, "-o", str(linker.with_suffix(".wasm")),
-        ], runner=True)
+        ], runner=True, system_tls=system_tls)
         identity = compiler_hash + digest(linker.with_suffix(".wasm")) + digest(ROOT / "scripts/wtime-aot.sh")
         run([prev_aot, str(linker.with_suffix(".wasm")), "--backend", "x64", "-o", str(linker.with_suffix(".elf"))])
         linker.with_suffix(".elf").chmod(0o700)
@@ -397,6 +403,8 @@ def main() -> int:
                        help="Cross-compile Mac tool objects for scripts/link_macos.py")
     cross.add_argument("--windows", action="store_true",
                         help="Cross-link the x64 Windows tools on Linux using the previous x64 bootstrap")
+    parser.add_argument("--system-tls", action="store_true",
+                        help="Use system OpenSSL 3 in the Linux wtime-run host only")
     parser.add_argument("--opcode-coverage", action="store_true",
                         help="Include executed opcode keys in wtime-conformance reports")
     parser.add_argument("--performance-counters", action="store_true",
@@ -434,6 +442,8 @@ def main() -> int:
         native_hosts.update(("wtime-wasi-run", "wtime-run"))
     if args.target:
         native_hosts.intersection_update(args.target)
+    if args.system_tls and "wtime-run" not in native_hosts:
+        parser.error("--system-tls requires the Linux x64 or ARM64 wtime-run host")
     selected = TARGETS
     if args.target:
         wanted = set(args.target)
@@ -465,12 +475,13 @@ def main() -> int:
             for name, src in selected:
                 if name in native_hosts:
                     if arm_store:
-                        build_host(goosew, ["--check"], Path(src).name, linux=False, arm_store=True)
+                        build_host(goosew, ["--check"], Path(src).name, linux=False, arm_store=True, system_tls=args.system_tls and name == "wtime-run")
                     elif name == "wtime-aot":
                         build_goose(goosew, src, ["--check"], parallel=True)
                     else:
-                        build_linux_host(goosew, ["--check"], Path(src).name, memory_views=name == "wtime-run", parallel=name == "wtime-cli")
-            build_goose(goosew, "src/wtime_aot.goose", ["--check"], runner=True)
+                        build_linux_host(goosew, ["--check"], Path(src).name, memory_views=name == "wtime-run", parallel=name == "wtime-cli",
+                                 system_tls=args.system_tls and name == "wtime-run")
+            build_goose(goosew, "src/wtime_aot.goose", ["--check"], runner=True, system_tls=args.system_tls)
         print(f"checked {len(selected)} Goose targets cleanly with {goosew}")
         return 0
 
@@ -546,9 +557,11 @@ def main() -> int:
                 build_host(goosew, ["--target", "wasm-direct", "--wasm-memory64",
                                  "--wasm-max-pages", str(host_pages), "--cache-dir", str(cache_dir),
                                  args.opt, "-o", str(host_wasm)], Path(src).name, linux=linux_x64, arm_store=arm_store,
-                                 memory_views=name == "wtime-run" and linux_x64, parallel=name == "wtime-cli")
+                                 memory_views=name == "wtime-run" and linux_x64, parallel=name == "wtime-cli",
+                                 system_tls=args.system_tls and name == "wtime-run")
             elf_path = out_dir / f"{name}.host.elf"
-            rebuilt = link_linux_host(goosew, prev_aot, compiler_hash, cache_dir, args.opt, host_wasm, elf_path, args.backend)
+            rebuilt = link_linux_host(goosew, prev_aot, compiler_hash, cache_dir, args.opt, host_wasm, elf_path, args.backend,
+                                      system_tls=args.system_tls and name == "wtime-run")
             elf_path.chmod(elf_path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
         if name == "wtime-cli" and linux_x64:
             cli_out = out_dir / name

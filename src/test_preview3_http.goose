@@ -8,6 +8,7 @@ import runtime.exec;
 import component.linker;
 import component.tasks;
 import wasi.http_fields;
+import wasi.tls;
 import wasi.http_wire;
 import wasi.http_client;
 import wasi.preview1;
@@ -40,7 +41,7 @@ fn main() {
     var s = wrt::Store {};
     wrt::store_init(s, eng);
     var link = wcomp::ComponentLinker {};
-    var ctx = wwasi::Preview2 {};
+    var ctx = wwasi::Preview2 { .. };
     var bindings = wcomp::ComponentLinker {};
     var table = wcomp::ResourceTable {};
     var inst = wcomp::ComponentInstance { bindings: bindings, resources: table, .. };
@@ -67,6 +68,17 @@ fn main() {
     let denied = invoke("check-denied", "127.0.0.1:8080");
     check(denied.ty == wcomp::U32 && denied.bits == 15, "expected HTTP-request-denied");
     ctx.allow_loopback = true;
+    if argv.len == 4 {
+        var pem: u8[>..] = [];
+        check(read_file(argv[3],pem),"missing CA file");
+        ctx.tls.default_roots = false;
+        wwasi::tls_add_root(ctx.tls,pem);
+        let https = invoke("fetch",argv[2]);
+        check(https.ty == wcomp::STRING && wcomp::byte_contents(inst,https) == "hello-https-p3","HTTPS body");
+        wwasi::close_sockets(ctx);
+        write_stdout("hello-https-p3");
+        return;
+    }
     let reply = invoke("fetch", argv[2]);
     check(reply.ty == wcomp::STRING && wcomp::byte_contents(inst, reply) == "hello-from-wasi-http-0.3", "bad response body");
     wwasi::close_sockets(ctx);

@@ -2121,7 +2121,7 @@ cancels while waiting for UDP and again after the first byte of a TCP length
 prefix, then resolves another name in the same slot and completes an HTTP
 request.
 
-DNS uses connected UDP and retries a matching truncated response over TCP to the same server. Both address families and their retries share one second per nameserver, with at most three nameservers and 32 addresses. The loopback test checks the TCP query, split and incomplete responses, a stalled length prefix, and a mismatched UDP question. The last `search` or `domain` directive in `/etc/resolv.conf` supplies up to 32 suffixes. The resolver tries the bare name first when it contains at least `ndots` dots (default 1, capped at 15). A trailing dot always suppresses expansion. Negative answers advance to the next candidate. The entire lookup shares a three-second cap and any earlier caller deadline. The loopback fixture checks the order of ten candidates, including the fallback after two negative suffixes. Other NSS sources, system address ordering and TLS remain open in [#15](https://github.com/mewhhaha/wtime/issues/15).
+DNS uses connected UDP and retries a matching truncated response over TCP to the same server. Both address families and their retries share one second per nameserver, with at most three nameservers and 32 addresses. The loopback test checks the TCP query, split and incomplete responses, a stalled length prefix, and a mismatched UDP question. The last `search` or `domain` directive in `/etc/resolv.conf` supplies up to 32 suffixes. The resolver tries the bare name first when it contains at least `ndots` dots (default 1, capped at 15). A trailing dot always suppresses expansion. Negative answers advance to the next candidate. The entire lookup shares a three-second cap and any earlier caller deadline. The loopback fixture checks the order of ten candidates, including the fallback after two negative suffixes. Other NSS sources and system address ordering remain open in [#15](https://github.com/mewhhaha/wtime/issues/15).
 
 ### Runner fuel and deadlines
 
@@ -2136,6 +2136,76 @@ Run `python3 -B scripts/check_indirect_fuel.py --oracle /path/to/rust/wtime-run 
 The meter tracks one small helper that returns an i32 and distinguishes the cost of a possible effect from the cost of computing a result. A comparison can fuse with a branch. A discarded load still executes and can only lose its charge when it is a constant in-bounds access to unshared, locally defined memory. In small modules the metered x64 compiler can call a leaf directly when the slot is fixed, the table is private and untouched, and the declared type matches. The interpreter checks the actual slot and target before skipping the leaf’s entry charge. Dynamic calls still pay for dispatch and for the selected function. In an incremental build, adding a table write in the start function forces the indirect caller to recompile. When the resolved call was the last direct call to the original target, the target also needs a different return address layout and only the other leaf can be reused. Keeping a direct call in the initializer preserves both leaf layouts. The comparison checks one and two reused bodies respectively, identical bytes to a clean build and the updated result on both hosts.
 
 The deadline uses the host clock. The interpreter checks entries, loops and long straight-line sequences. The host checks polls and caps socket waits and atomic sleeps. Expiration is cooperative. A blocking system call without a timeout, including a write to a full standard output pipe, can delay cancellation. The zero-millisecond deadline expires immediately in Goose. A short command can finish before Rust’s timer thread runs.
+
+### Optional system TLS on Linux
+
+The default build follows the Rust runner with its `tls` feature disabled.
+Build a second host when you want HTTPS. Linux x64 and Linux ARM64 use
+the system dynamic loader and the OpenSSL 3 runtime. The build needs
+neither OpenSSL headers nor a C compiler.
+
+```sh
+python3 -B scripts/build.py --system-tls --target wtime-run --out-dir build/tls
+build/tls/wtime-run --allow-loopback --tls-ca-cert ca.pem fetch.wasm
+build/tls/wtime-run serve --addr 127.0.0.1:8443 --tls-cert chain.pem --tls-key key.pem server.wasm
+```
+
+The [Goose adapter](../src/wasi/linux/tls.goose) reads the supplied PEM files
+once. Supply the leaf certificate first, followed by any intermediate
+certificates and a separate, unencrypted private key. Use repeated
+`--tls-ca-cert` arguments to add roots. The CLI uses OpenSSL's default trust
+paths, so public roots can differ from Rust's bundled set. A Goose embedder
+can set `ctx.tls.default_roots = false` before calling `tls_add_root` to
+trust only its supplied roots. The normal hostname and network grants
+still apply. HTTPS requests do not fall back to plaintext.
+
+The [private host linker](../src/aot/support/tls.goose) binds a fixed list
+of functions from `libssl.so.3` and `libcrypto.so.3` in the runner. Guest
+imports cannot select an arbitrary symbol, call the provider or access an
+SSL handle. The public compiler, core runtime, C ABI and generated modules
+keep their existing linkage. Keep the system libraries, provider settings,
+server credentials and host environment under operator control.
+
+TLS 1.2 and 1.3 use [DNS or IP identity checks](https://docs.openssl.org/3.5/man3/SSL_set1_host/)
+and [ALPN](https://docs.openssl.org/3.0/man3/SSL_CTX_set_alpn_select_cb/) for
+HTTP/2 or HTTP/1.1. Only DNS names are sent as SNI. The listener owns the
+encrypted connection. It relays bounded records to request workers over
+a socket pair, retaining the TLS session across keep-alive requests. If
+a guest aborts a committed, close-delimited response, the host skips
+`close_notify` so clients can detect the truncation.
+
+Outgoing requests can reuse an HTTP/2 session in one Preview 2 or Preview 3
+context. Cancelling one stream queues a reset and immediately tries to
+send it. The [connection pool](../src/wasi/https_pool.goose) keeps incomplete
+frames, compression tables and [pending write lengths](https://docs.openssl.org/3.5/man3/SSL_write/)
+across polls. Each context holds at most 64 origins. The client buffers a
+message within the configured HTTP limits. It does not share sessions
+between tenants or automatically replay requests after GOAWAY.
+
+To compare with the TLS-enabled Rust host, set `RUST` to a checkout of
+`6946bfe6`. Use a separate Cargo target directory to preserve the default
+reference binary.
+
+```sh
+export CARGO_TARGET_DIR="$PWD/build/rust-tls"
+reference="$RUST/tools/wtime-component-host"
+(cd "$reference" && cargo build --locked --features tls --bin wtime-run)
+for target in reactor_http_tls streaming_https_server wasi_p3 http2_protocol; do
+  (cd "$reference" && cargo test --locked --features tls --test "$target" -- tls https --test-threads=1)
+done
+python3 -B scripts/check_tls.py --runner build/tls/wtime-run --bin-dir build --harnesses \
+  --oracle "$CARGO_TARGET_DIR/debug/wtime-run"
+```
+
+The [loopback checks](../scripts/check_tls.py) generate ephemeral test
+certificates and use the original command and handler fixtures. They
+compare five TLS request errors and five server file errors. Native
+instruction offsets vary by compiler. The checks also exercise 16
+concurrent streams, a 256 KiB checksummed upload, event streaming with
+trailers, connection reuse, client cancellation, slow TLS records,
+shutdown during a stalled handshake and Preview 3 with a private CA.
+The six Rust tests run in Rust. The Python peer and Goose harnesses
+exercise corresponding public behavior independently.
 
 ### Preview 2 HTTP on Linux x64
 
@@ -2219,7 +2289,7 @@ In the Rust component host, `cargo test --locked --lib stalled_body_io_does_not_
 - A client withholds its last two upload bytes until it receives the first 64 KiB response chunk. Previously the read timed out after five seconds with no response bytes. Both directions now complete.
 - When the client never reads, a 500 ms deadline wakes the writer with a stream error. The test allows three seconds for the process to exit.
 
-The Goose tests observe readiness, deadlines and wire bytes. Rust also checks internal wake counts. Goose advances writes during host calls and in the handler’s final send. There is no independent writer while the guest computes. Remaining HTTP work includes nonblocking HTTP/2 flush progress, TLS, outbound HTTP/2, other error payloads and exact debug strings for underlying I/O failures. These checks cover part of the 52 functions.
+The Goose tests observe readiness, deadlines and wire bytes. Rust also checks internal wake counts. Goose advances writes during host calls and in the handler’s final send. There is no independent writer while the guest computes. Remaining HTTP work includes nonblocking HTTP/2 flush progress, other error payloads and exact debug strings for underlying I/O failures. These checks cover part of the 52 functions.
 
 ## WASI Preview 3 and asynchronous component calls
 
@@ -2306,7 +2376,7 @@ The [HTTP client](../src/wasi/p3_http.goose) shares HTTP/1.x framing, pooling an
 
 The [loopback checks](../scripts/check_wasip3.py) in `scripts/test.py` exercise the three fixtures above. They cover cases from the five plain HTTP and hostname-grant tests in Rust's `wasi_p3.rs`. The client waits for a pending trailer error before connecting and reports it to both callers. Cancelling a parked send through the Store after the request reaches the wire closes the socket and resolves the producer with connection-terminated. Four requests reuse two connections despite an unannounced close. Tests also pass stdin as a request body, read a chunk containing a literal zero-chunk delimiter after a 100 response, check the trailer, and distinguish four 80 ms gaps under a 260 ms timeout from a 450 ms stall under a 100 ms timeout.
 
-Network sends currently collect each message body before serialization and buffer the response before returning. Polling a parked send checks readiness on a timer. An empty stdin pipe or TCP receive stream leaves the upload pending. The next poll can observe cancellation or consume newly available bytes. The local tests cancel a send while its stdin writer stays open, resume another with ten delayed bytes and exercise an empty TCP upload before a peer sends 4,096 bytes. Filesystem reads can still delay a poll. Rust cancels by dropping the send future. Goose callers set the Store cancellation flag and poll once more. The explicit HTTP/2 adapter is described below. HTTPS, general future payloads and exact error details remain open.
+Network sends currently collect each message body before serialization and buffer the response before returning. Polling a parked send checks readiness on a timer. An empty stdin pipe or TCP receive stream leaves the upload pending. The next poll can observe cancellation or consume newly available bytes. The local tests cancel a send while its stdin writer stays open, resume another with ten delayed bytes and exercise an empty TCP upload before a peer sends 4,096 bytes. Filesystem reads can still delay a poll. Rust cancels by dropping the send future. Goose callers set the Store cancellation flag and poll once more. The explicit HTTP/2 adapter is described below. For HTTPS, build the [TLS host](#optional-system-tls-on-linux). General future payloads and exact error details remain open.
 
 ### Preview 3 HTTP serving on Linux x64
 
@@ -2358,8 +2428,8 @@ wakeups. Call `p3_h2_release` before dropping a Store with outstanding
 sends. The guest needs the usual network grant. Requests for another
 authority are rejected. The adapter buffers each guest message within
 its host limits and supports cooperative sends only. The CLI continues
-to use HTTP/1.x for plain HTTP. TLS negotiation, automatic pool rollover
-and Preview 3 HTTPS remain open.
+to use HTTP/1.x for plain HTTP. The [TLS host](#optional-system-tls-on-linux) also
+negotiates HTTP/2 and pools HTTPS connections by origin.
 
 ```sh
 cargo build --manifest-path "$RUST/tools/wtime-component-host/Cargo.toml" --locked --lib
@@ -2398,7 +2468,7 @@ python3 -B scripts/check_h2c.py --runner build/wtime-run --oracle "$RUST/tools/w
 
 The [independent client](../scripts/h2.mjs) sends four concurrent requests to `http-h2c.wasm` and three to `p3-h2c.wasm`, both from Rust’s `v070_integration.rs`. [The comparison](../scripts/check_h2c.py) also checks HTTP/1.1 on both ports, byte counts and responses to a disabled preface. A raw client checks SETTINGS, the connection window, a 100 response before sending DATA, two cancelled streams, 413 and 417 responses, and a graceful GOAWAY. A Preview 3 upload stays open while a second stream is cancelled after its first chunk and a third request completes. A separate pooled run uses `http-hash.wasm` to verify a 256 KiB upload, a trailer and a seven-byte response window. Both servers passed locally. The error cases use the default 16 MiB cap and an oversized declaration. The Rust embedding test uses a 32-byte cap.
 
-The handler factory runs in each stream process. State mutated there does not propagate back to the listener. The same payload can use a separate empty final DATA frame and the timing of WINDOW_UPDATE can differ. Further work includes per-stream timeout behavior, shared embedding state, more protocol error cases, automatic client pooling and TLS with ALPN. The [native bundle checks](#running-trusted-native-core-modules-on-linux-x64) cover a separate Preview 3 server.
+The handler factory runs in each stream process. State mutated there does not propagate back to the listener. The same payload can use a separate empty final DATA frame and the timing of WINDOW_UPDATE can differ. Further work includes per-stream timeout behavior, shared embedding state, more protocol error cases and automatic request recovery after GOAWAY. The [native bundle checks](#running-trusted-native-core-modules-on-linux-x64) cover a separate Preview 3 server.
 
 ### Precompiled artifact metadata on Linux x64 and ARM64
 
@@ -2879,7 +2949,7 @@ The Linux comparison also exercises Rust’s `parses_non_utf8_unix_paths_without
 
 The same script compares 598 option combinations across the four commands. Before the mount changes, 92 differed because Goose opened directories while reading the options. One more differed on a missing `--addr` value. All 598 now match on status, stdout and the complete stderr. Another 38 checks cover error order, flags after the server input, invalid UTF-8, and directory mounts. The command checks its input format and trust before opening mounts. The server opens mounts before checking the component. On Linux a host path can contain arbitrary non-NUL bytes when the guest name after `::` is valid UTF-8.
 
-The comparison uses the default Rust host with its optional TLS feature disabled. All 17 certificate path cases match, including repeated CA inputs, unreadable files, trusted bundles, and errors before the guest starts. Core commands ignore CA files. Component commands read them after compilation or deserialization. Servers read them before the certificate and key. For readable server credentials the runner reproduces the default Rust diagnostic about `--features tls`. Goose has no corresponding TLS build feature. These checks cover CLI file handling only.
+The comparison uses the default Rust host with its optional TLS feature disabled. All 17 certificate path cases match, including repeated CA inputs, unreadable files, trusted bundles, and errors before the guest starts. Core commands ignore CA files. Component commands read them after compilation or deserialization. Servers read them before the certificate and key. For readable server credentials the runner reproduces the default Rust diagnostic about `--features tls`. These checks cover CLI file handling only. See [optional system TLS](#optional-system-tls-on-linux) for encrypted transport.
 
 The same comparison runs 42 additional input cases on Linux. Before sharing the CLI reader, 31 of the first 36 differed, including missing files, non-directory parents, symlink loops, long names and invalid composition inputs. The six other cases check regular files, symlinks, pipes, parent components and empty input. All 42 match status and both output streams. The private x64 runner takes explicit filesystem grants from the launcher. Only the standalone CLI takes bare guest arguments.
 

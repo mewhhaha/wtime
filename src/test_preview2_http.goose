@@ -26,6 +26,7 @@ import wasi.fs_types;
 import wasi.http_client;
 import wasi.http_server;
 import wasi.http_workers;
+import wasi.tls;
 
 fn success(err: wcomp::ComponentError) {
     if err.kind != wcomp::ComponentErrorKind.None { print(err.kind, " ", err.message); exit(1); }
@@ -103,6 +104,14 @@ fn client(raw: const u8[:], authority: const u8[:], mode: const u8[:]) {
     let _ = wrt::engine_init(eng, wtype::config_all_phase3());
     var linker = wcomp::ComponentLinker {};
     var ctx = wwasi::Preview2 { max_inflight_http_requests: 1, allow_loopback: true, .. };
+    let encrypted = mode == "tls" || mode == "tls-h2" || mode == "tls-deadline";
+    if encrypted {
+        var pem: u8[>..] = [];
+        if args().len != 5 || !read_file(args()[4],pem) { print("missing CA file"); exit(1); }
+        ctx.tls.default_roots = false;
+        wwasi::tls_add_root(ctx.tls,pem);
+        ctx.max_inflight_http_requests = 2;
+    }
     success(wwasi::add_preview2(linker,ctx));
     var store = wrt::Store {};
     wrt::store_init(store,eng);
@@ -160,7 +169,7 @@ fn client(raw: const u8[:], authority: const u8[:], mode: const u8[:]) {
                     else { wcomp::ComponentVal { ty: ty, bits: method, .. } };
         let _ = ok(call(types,name,[req,token]));
         let scheme = "[method]outgoing-request.set-scheme";
-        set(req,scheme,wcomp::ComponentVal { ty: wwasi::field_type(inst,param(types,scheme,1),0), .. });
+        set(req,scheme,wcomp::ComponentVal { ty: wwasi::field_type(inst,param(types,scheme,1),0), bits: if encrypted { 1 } else { 0 }, .. });
         set(req,"[method]outgoing-request.set-authority",string(authority));
         set(req,"[method]outgoing-request.set-path-with-query",string(path));
         var opts = wcomp::ComponentVal { ty: param(outgoing,"handle",1), .. };
@@ -187,6 +196,8 @@ fn client(raw: const u8[:], authority: const u8[:], mode: const u8[:]) {
         }
         let start = clock_ns();
         let future = ok(call(outgoing,"handle",[req,opts]));
+        if path == "/cancel" { retained = future; return; }
+        if path == "/peer" { drop(retained); }
         if failure == 7 && method == 2 {
             drop(body);
             let check = call(streams,"[method]output-stream.check-write",[writer]);
@@ -213,7 +224,7 @@ fn client(raw: const u8[:], authority: const u8[:], mode: const u8[:]) {
             } else if outcome.bits != 1 || (code != failure && !(method == 9 && failure == 7 && code == 25)) {
                 print(path," expected error ",failure," got ",code); exit(1);
             }
-            if failure == 9 && elapsed >= 240000000 { print("late read timeout ",elapsed); exit(1); }
+            if (failure == 8 || failure == 9) && elapsed >= 240000000 { print("late read timeout ",elapsed); exit(1); }
             if failure == 10 { drop(writer); drop(body); }
         } else {
             let resp = ok(outcome);
@@ -280,7 +291,22 @@ fn client(raw: const u8[:], authority: const u8[:], mode: const u8[:]) {
         drop(reason);
         ctx.max_http_body_bytes = 8192;
     }
-    if mode == "errors" {
+    if mode == "tls-deadline" {
+        ctx.connect_timeout_ns = 120000000;
+        fetch("/handshake",0,"",8,false);
+        ctx.connect_timeout_ns = 2000000000;
+        ctx.io_timeout_ns = 120000000;
+        fetch("/first-byte",0,"",9,false);
+    } else if encrypted {
+        fetch("/warm",0,"warm",0,false);
+        if mode == "tls-h2" {
+            fetch("/cancel",0,"",0,true);
+            fetch("/peer",0,"peer",0,false);
+        }
+        fetch("/after",0,"after",0,false);
+        fetch("/slow-mid-body",0,"",9,false);
+        if ctx.https_live.len != 0 { print("HTTPS stream leaked"); exit(1); }
+    } else if mode == "errors" {
         ctx.max_http_headers = 2;
         ctx.max_http_header_bytes = 512;
         ctx.max_http_body_bytes = 8192;
@@ -333,7 +359,7 @@ fn wire_check(ok: bool, label: const u8[:]) {
 fn wire_input(raw: const u8[:], code: i64, body: const u8[:] = "", trailer: const u8[:] = "",
               method: const u8[:] = "GET", headers: i64 = 256, bytes: i64 = 65536) {
     for step in [raw.len,1] {
-        var ctx = wwasi::Preview2 {};
+        var ctx = wwasi::Preview2 { .. };
         ctx.max_http_headers = headers;
         ctx.max_http_header_bytes = bytes;
         ctx.max_http_body_bytes = 1024;
@@ -435,8 +461,12 @@ fn main() {
     let argv = args();
     var raw: u8[>..] = [];
     if !read_file(argv[1],raw) { exit(1); }
-    if argv.len == 4 { client(raw,argv[2],argv[3]); return; }
-    if argv.len == 3 {
+    let secure = argv.len == 5 && argv[2] == "tls-cap";
+    if argv.len == 4 || (argv.len == 5 && starts_with(argv[3],"tls")) {
+        client(raw,argv[2],argv[3]);
+        return;
+    }
+    if argv.len == 3 || secure {
         var ctx = wwasi::Preview2 {};
         var env = wrt::Store {};
         var options = wwasi::HttpServerConfig { enable_http2: false, .. };
@@ -447,7 +477,16 @@ fn main() {
             options.workers = 2;
             exit(wwasi::serve_http_with_options(-1,raw,ctx,env,options));
         }
-        if argv[2] == "h2-config" {
+        if secure {
+            var cert: u8[>..] = [];
+            var key: u8[>..] = [];
+            if !read_file(argv[3],cert) || !read_file(argv[4],key) { exit(2); }
+            let err = wwasi::tls_server_config(ctx.tls,cert,key,false);
+            if err.len != 0 { print(err); exit(2); }
+            options.max_requests = 1;
+            options.workers = 2;
+            options.read_timeout_ns = 10000000000;
+        } else if argv[2] == "h2-config" {
             options.enable_http2 = true;
             options.http2.max_concurrent_streams = 3;
             options.http2.initial_window_size = 5;

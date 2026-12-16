@@ -9,6 +9,7 @@ import component.indirect;
 import component.resource;
 import component.error;
 import wasi.context;
+import wasi.tls;
 import wasi.filesystem;
 import wasi.native;
 import wasi.socket_io;
@@ -18,6 +19,8 @@ import wasi.http_types;
 import wasi.http_fields;
 import wasi.http_wire;
 import wasi.http_upload;
+import wasi.http_h2;
+import wasi.https_pool;
 
 fn allow_http_host(ctx: Preview2&, host: const u8[:], port: i64 = 0) -> bool {
     if host.len == 0 || host.len > 512 || port < 0 || port > 65535 { return false; }
@@ -40,9 +43,10 @@ fn http_destination(ctx: Preview2&, req: HttpMessage&, msg: HttpMessage&, defer_
     let raw = http_bytes(ctx,req.authority);
     if raw.len == 0 { return 35; }
     let scheme = http_bytes(ctx,req.scheme);
-    if http_eq(scheme,"https") { return 12; }
-    if scheme.len > 0 && !http_eq(scheme,"http") { return 35; }
-    let host, port = http_authority(raw);
+    msg.exchange.secure = http_eq(scheme,"https");
+    if msg.exchange.secure && !TLS_AVAILABLE { return 12; }
+    if !msg.exchange.secure && scheme.len > 0 && !http_eq(scheme,"http") { return 35; }
+    let host, port = http_authority(raw,msg.exchange.secure);
     if port < 0 { return 35; }
     var answers = Resolver {};
     if http_eq(host,"localhost") {
@@ -86,7 +90,7 @@ fn http_resolve(ctx: Preview2&, key: u64) -> i64 {
     if answers.answers.len == 0 { return 2; }
     let req = ctx.messages.get(msg.exchange.request);
     if !req { return 35; }
-    let host,port = http_authority(http_bytes(ctx,req.authority));
+    let host,port = http_authority(http_bytes(ctx,req.authority),msg.exchange.secure);
     let granted = http_granted(ctx,host,port);
     if !granted && !ctx.allow_net { return 15; }
     msg.configured[0] = true;
@@ -114,15 +118,6 @@ fn http_addresses(ctx: Preview2&, msg: HttpMessage&, answers: const Resolver&, p
 
 // Request options may shorten the configured host deadlines. For writes
 // use the between-bytes option first, then the first-byte option.
-fn http_deadline(ctx: const Preview2&, m: const HttpMessage&, index: i64) -> i64 {
-    let now = clock_ns();
-    var timeout = if index == 0 { ctx.connect_timeout_ns } else { ctx.io_timeout_ns };
-    let slot = if index == 3 { if m.configured[2] { 2 } else { 1 } } else { index };
-    if m.configured[slot] && m.timeouts[slot] < timeout { timeout = m.timeouts[slot]; }
-    if timeout > (9223372036854775807-now) as u64 { return 9223372036854775807; }
-    return now+(timeout as i64);
-}
-
 fn http_io_error(rc: i64) -> i64 {
     if rc == -111 { return 6; }
     if rc == -110 { return 9; }
@@ -132,52 +127,80 @@ fn http_io_error(rc: i64) -> i64 {
 
 // Keep entries in insertion order. Unlike socket addresses, origins
 // distinguish different host names that resolve to the same IP address.
-fn idle_remove(ctx: Preview2&, i: i64) -> i64 {
-    let fd = ctx.http_idle[i].fd;
+fn idle_remove(ctx: Preview2&, i: i64) -> IdleHttp {
+    let entry = ctx.http_idle[i];
     for j in i+1..ctx.http_idle.len { ctx.http_idle[j-1] = ctx.http_idle[j]; }
     let _ = ctx.http_idle.pop();
-    return fd;
+    return entry;
+}
+
+fn idle_discard(entry: IdleHttp) {
+    var stream = entry.tls;
+    tls_close(stream,true);
+    close_file(entry.fd);
 }
 
 fn idle_expire(ctx: Preview2&, now: i64) {
     while ctx.http_idle.len != 0 && now-ctx.http_idle[0].since >= 30000000000 {
-        close_file(idle_remove(ctx,0));
+        idle_discard(idle_remove(ctx,0));
     }
 }
 
-fn idle_take(ctx: Preview2&, authority: const u8[:]) -> i64 {
-    let host, port = http_authority(authority);
+// Post-handshake session tickets may make a TLS socket readable. Consume
+// only provider control records. EOF or any unsolicited byte prevents reuse.
+fn idle_clean(fd: i64, stream: TlsStream&) -> bool {
+    if tls_pending(stream) { return false; }
+    if wait_socket(fd,1,0) == 0 { return true; }
+    if stream.session == 0 { return false; }
+    var probe: u8[1] = [0];
+    let rc = tls_read(stream,probe);
+    let ok = rc == -11 && stream.interest == 1;
+    stream.interest = 0;
+    return ok;
+}
+
+fn idle_take(ctx: Preview2&, ex: HttpExchange&, authority: const u8[:]) {
+    let host, port = http_authority(authority,ex.secure);
     idle_expire(ctx,clock_ns());
     var i = ctx.http_idle.len;
     while i > 0 {
         i -= 1;
-        if port != ctx.http_idle[i].port || !http_eq(host,ctx.http_idle[i].host) { continue; }
-        let fd = idle_remove(ctx,i);
-        // Readability on an idle HTTP socket indicates EOF or extra bytes.
-        if wait_socket(fd,1,0) == 0 { return fd; }
-        close_file(fd);
+        if ex.secure != (ctx.http_idle[i].tls.session != 0) ||
+            port != ctx.http_idle[i].port || !http_eq(host,ctx.http_idle[i].host) { continue; }
+        var entry = idle_remove(ctx,i);
+        if idle_clean(entry.fd,entry.tls) {
+            ex.fd = entry.fd;
+            ex.tls = entry.tls;
+            return;
+        }
+        idle_discard(entry);
     }
-    return -1;
 }
 
-fn idle_put(ctx: Preview2&, fd: i64, authority: const u8[:]) {
-    if wait_socket(fd,1,0) != 0 { close_file(fd); return; }
-    let host, port = http_authority(authority);
+fn idle_put(ctx: Preview2&, ex: HttpExchange&, authority: const u8[:]) {
+    if !idle_clean(ex.fd,ex.tls) { tls_close(ex.tls,true); close_file(ex.fd); return; }
+    let host, port = http_authority(authority,ex.secure);
     let now = clock_ns();
     idle_expire(ctx,now);
-    if ctx.http_idle.len >= 64 { close_file(idle_remove(ctx,0)); }
+    if ctx.http_idle.len >= 64 { idle_discard(idle_remove(ctx,0)); }
     var first: i64 = -1;
     var n: i64 = 0;
     for i in ctx.http_idle.len {
-        if port == ctx.http_idle[i].port && http_eq(host,ctx.http_idle[i].host) {
+        if ex.secure == (ctx.http_idle[i].tls.session != 0) &&
+            port == ctx.http_idle[i].port && http_eq(host,ctx.http_idle[i].host) {
             if n == 0 { first = i; }
             n += 1;
         }
     }
-    if n >= 8 { close_file(idle_remove(ctx,first)); }
-    var idle = IdleHttp { port: port, fd: fd, since: now, .. };
+    if n >= 8 { idle_discard(idle_remove(ctx,first)); }
+    var idle = IdleHttp { port: port, fd: ex.fd, tls: ex.tls, since: now, .. };
     idle.host.append(host);
     ctx.http_idle.push(idle);
+}
+
+fn http_poll_events(ex: const HttpExchange&) -> u32 {
+    if ex.tls.interest != 0 { return ex.tls.interest; }
+    return if ex.phase == 3 { 1 } else { 4 };
 }
 
 // A failed connect is still safe to retry for any method. Once a write
@@ -207,7 +230,7 @@ fn http_start_connection(ctx: const Preview2&, m: HttpMessage&, failure: i64 = 0
 
 // Progress is cooperative. A future can be driven by get, ready, block,
 // or a poll that also contains timers and unrelated socket streams.
-fn http_step(ctx: Preview2&, m: HttpMessage&) -> i64 {
+fn http_step(ctx: Preview2&, m: HttpMessage&, key: u64) -> i64 {
     if m.exchange.phase == 0 {
         let req = ctx.messages.get(m.exchange.request);
         if req {
@@ -217,7 +240,17 @@ fn http_step(ctx: Preview2&, m: HttpMessage&) -> i64 {
             }
             let err = http_serialize(ctx,req,m.exchange);
             if err >= 0 { return err; }
-            if !m.exchange.connect { m.exchange.fd = idle_take(ctx,http_bytes(ctx,req.authority)); }
+            if TLS_AVAILABLE && m.exchange.secure && !m.exchange.connect {
+                let i = https_find(ctx,http_bytes(ctx,req.authority));
+                if i >= 0 {
+                    m.exchange.phase = 5;
+                    ctx.https[i].users += 1;
+                    m.exchange.h2_slot = i;
+                    m.exchange.fd = ctx.https[i].fd;
+                    return https_drive(ctx,m,key);
+                }
+            }
+            if !m.exchange.connect { idle_take(ctx,m.exchange,http_bytes(ctx,req.authority)); }
         } else { return 35; }
         if m.exchange.fd >= 0 {
             m.exchange.reused = true;
@@ -234,15 +267,45 @@ fn http_step(ctx: Preview2&, m: HttpMessage&) -> i64 {
         if ready == 0 || ready == -4 { return if clock_ns() >= m.exchange.deadline { 8 } else { -1 }; }
         let err = native_socket(8,fd,0,m.exchange.addr);
         if err < 0 { return http_start_connection(ctx,m,err); }
+        if m.exchange.secure {
+            let req = ctx.messages.get(m.exchange.request);
+            if !req { return 35; }
+            let host,_ = http_authority(http_bytes(ctx,req.authority),true);
+            var ip = ResolvedAddress {};
+            let offer = !m.exchange.connect && req.authority.len <= 512;
+            let rc = tls_connect(m.exchange.tls,ctx.tls,fd,host,parse_ip(host,ip),offer);
+            if rc >= 0 { return rc; }
+            m.exchange.phase = 4;
+        } else {
+            m.exchange.phase = 2;
+            m.exchange.deadline = http_deadline(ctx,m,3);
+        }
+    }
+    if m.exchange.phase == 4 {
+        if clock_ns() >= m.exchange.deadline { return 8; }
+        let status = tls_handshake(m.exchange.tls,false);
+        if status == -2 { return -1; }
+        if status >= 0 { return status; }
         m.exchange.phase = 2;
         m.exchange.deadline = http_deadline(ctx,m,3);
+        if m.exchange.tls.h2 {
+            let req = ctx.messages.get(m.exchange.request);
+            if !req { return 35; }
+            let rc = https_attach(ctx,m.exchange,http_bytes(ctx,req.authority));
+            if rc >= 0 { return rc; }
+        }
+    }
+    if m.exchange.phase == 5 {
+        return https_drive(ctx,m,key);
     }
     if m.exchange.phase == 2 {
         let bytes = http_bytes(ctx,m.exchange.wire);
         while m.exchange.sent < bytes.len {
-            let rc = native_send(fd,bytes[m.exchange.sent..],"");
+            let rc = if m.exchange.secure { tls_write(m.exchange.tls,bytes[m.exchange.sent..]) }
+                else { native_send(fd,bytes[m.exchange.sent..],"") };
             if rc == -4 { continue; }
             if rc == -11 { return if clock_ns() >= m.exchange.deadline { 10 } else { -1 }; }
+            if m.exchange.tls.alert >= 0 { return 14; }
             if rc <= 0 { return http_io_error(rc); }
             m.exchange.sent += rc;
         }
@@ -252,9 +315,10 @@ fn http_step(ctx: Preview2&, m: HttpMessage&) -> i64 {
     var empty: u8[0] = [];
     var buf: u8[8192] = [0;8192];
     for _i in 16 {
-        let rc = native_recv(fd,buf,empty);
+        let rc = if m.exchange.secure { tls_read(m.exchange.tls,buf) } else { native_recv(fd,buf,empty) };
         if rc == -4 { continue; }
         if rc == -11 { return if clock_ns() >= m.exchange.deadline { 9 } else { -1 }; }
+        if m.exchange.tls.alert >= 0 { return 14; }
         if rc < 0 { return http_io_error(rc); }
         if rc == 0 { return if m.exchange.framing == HTTP_UNTIL_EOF { -2 } else { 25 }; }
         m.exchange.deadline = http_deadline(ctx,m,2);
@@ -273,10 +337,11 @@ fn http_progress(ctx: Preview2&, key: u64) -> bool {
     if m {
         if m.exchange.streaming { return http_upload(ctx,m,false); }
         if !m.exchange.active { return true; }
-        var rc = http_step(ctx,m);
+        var rc = http_step(ctx,m,key);
         // Retry exactly once after a failed pooled write or a disconnect
         // before any response byte, and only for idempotent methods.
         if (rc == 7 || rc == 25) && m.exchange.reused && m.exchange.retryable && !m.exchange.received {
+            tls_close(m.exchange.tls);
             close_file(m.exchange.fd);
             m.exchange.reused = false;
             m.exchange.sent = 0;
@@ -286,10 +351,12 @@ fn http_progress(ctx: Preview2&, key: u64) -> bool {
         if rc >= 0 { http_failure(ctx,m,rc); }
         request = m.exchange.request;
         let req = ctx.messages.get(request);
-        if rc == -2 && m.exchange.persistent && m.exchange.framing != HTTP_UNTIL_EOF &&
+        if m.exchange.phase == 5 {
+            https_forget(ctx,m.exchange);
+        } else if rc == -2 && m.exchange.persistent && m.exchange.framing != HTTP_UNTIL_EOF &&
             http_persistent(http_bytes(ctx,m.headers),m.exchange.http10) && req {
-            idle_put(ctx,m.exchange.fd,http_bytes(ctx,req.authority));
-        } else { close_file(m.exchange.fd); }
+            idle_put(ctx,m.exchange,http_bytes(ctx,req.authority));
+        } else { tls_close(m.exchange.tls,rc == -2); close_file(m.exchange.fd); }
         ctx.inflight_http -= 1;
         free_http_block(ctx, m.exchange.line);
         free_http_block(ctx, m.exchange.wire);
@@ -313,7 +380,7 @@ fn http_interest(ctx: Preview2&, key: u64, fds: u8[>..]&) {
             binary::write_u32le(fds,1);
         } else if m.exchange.fd >= 0 {
             binary::write_u32le(fds,m.exchange.fd as u32);
-            binary::write_u32le(fds,if m.exchange.phase == 3 { 1 } else { 4 });
+            binary::write_u32le(fds,http_poll_events(m.exchange));
         }
     }
 }

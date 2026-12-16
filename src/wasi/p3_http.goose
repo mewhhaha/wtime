@@ -177,7 +177,7 @@ fn p3_exchange_with<Progress>(ctx: Preview2&, s: wrt::Store&, inst: wcomp::Compo
             return wcomp::ComponentError {};
         }
         if m.exchange.fd < 0 { sleep_ms(1); }
-        else { let _ = wait_socket(m.exchange.fd, if m.exchange.phase == 3 { 1 } else { 4 }, 10); }
+        else { let _ = wait_socket(m.exchange.fd, http_poll_events(m.exchange), 10); }
     }
     var failure = wcomp::ComponentVal {};
     if code >= 0 {

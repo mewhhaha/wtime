@@ -204,43 +204,51 @@ def check_overlap(runner: Path):
     print(f"{runner} matched HTTP/2 mid-response cancellation with a live upload and sibling GET")
 
 
+def window_transfer(conn, stream, *, tls=False):
+    """Upload across four default stream windows with seven-byte receive credit."""
+    payload = bytes((13 * i + (i >> 8)) % 256 for i in range(262144))
+    headers = post(1, b"/hash")
+    if tls:
+        headers = headers.replace(b"\x83\x86", b"\x83\x87", 1)
+    conn.sendall(PREFACE + frame(4, data=struct.pack('>HI', 4, 7)) + headers)
+    upload = 65535
+    download = 7
+    offset = 0
+    response = bytearray()
+    while True:
+        while offset < len(payload) and upload:
+            n = min(len(payload) - offset, upload, 16384)
+            conn.sendall(frame(0, 0, 1, payload[offset:offset+n]))
+            offset += n
+            upload -= n
+            if offset == len(payload):
+                conn.sendall(frame(1, 5, 1, b'\x00\x11x-stream-checksum\x08verified'))
+        kind, flags, sid, data = read_frame(stream)
+        if kind == 4 and flags == 0:
+            conn.sendall(frame(4, 1))
+        if kind == 8 and sid == 1:
+            upload += int.from_bytes(data, 'big')
+        if kind == 1:
+            assert data.startswith(b'\x88') and sid == 1, data
+        if kind == 0:
+            assert sid == 1 and len(data) <= download, (sid, len(data))
+            response.extend(data)
+            download -= len(data)
+            if flags & 1:
+                break
+            if not download:
+                conn.sendall(frame(8, 0, 1, (7).to_bytes(4, 'big')))
+                download = 7
+        assert kind not in (3, 7), (kind, data)
+    assert response == hash_body(payload, 1), response
+
+
 def check_windows(runner: Path):
     """Upload across four default stream windows and limit the reply to seven bytes at a time."""
-    payload = bytes((13 * i + (i >> 8)) % 256 for i in range(262144))
     flags = ("--workers", "1", "--pooling", "--pooling-max-instances", "4")
     with server_process(runner, "http-hash.wasm", flags=flags, http2=True) as (addr, proc):
         with socket.create_connection(addr, timeout=10) as conn, conn.makefile("rb") as stream:
-            conn.sendall(PREFACE + frame(4, data=struct.pack('>HI', 4, 7)) + post(1, b'/hash'))
-            upload = 65535
-            download = 7
-            offset = 0
-            response = bytearray()
-            while True:
-                while offset < len(payload) and upload:
-                    n = min(len(payload) - offset, upload, 16384)
-                    conn.sendall(frame(0, 0, 1, payload[offset:offset+n]))
-                    offset += n
-                    upload -= n
-                    if offset == len(payload):
-                        conn.sendall(frame(1, 5, 1, b'\x00\x11x-stream-checksum\x08verified'))
-                kind, flags, sid, data = read_frame(stream)
-                if kind == 4 and flags == 0:
-                    conn.sendall(frame(4, 1))
-                if kind == 8 and sid == 1:
-                    upload += int.from_bytes(data, 'big')
-                if kind == 1:
-                    assert data.startswith(b'\x88') and sid == 1, data
-                if kind == 0:
-                    assert sid == 1 and len(data) <= download, (sid, len(data))
-                    response.extend(data)
-                    download -= len(data)
-                    if flags & 1:
-                        break
-                    if not download:
-                        conn.sendall(frame(8, 0, 1, (7).to_bytes(4, 'big')))
-                        download = 7
-                assert kind not in (3, 7), (kind, data)
-            assert response == hash_body(payload, 1), response
+            window_transfer(conn, stream)
         proc.terminate()
         assert not shutdown_log(proc)
     print(f"{runner} matched HTTP/2 upload checksum, trailers and seven-byte response window")

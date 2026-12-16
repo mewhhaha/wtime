@@ -105,6 +105,7 @@ struct X64LeafInstruction {
 
 root struct X64Asm {
     platform_call: i64 = -1,
+    tls_table: i64 = -1,
     isa: i32 = 2,
     // Preserve rel32 fixups when an incremental body branches into
     // another body or a shared stub. Local short jumps can move intact.

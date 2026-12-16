@@ -5,6 +5,7 @@ import types.types;
 import decode.module;
 import aot.x64_asm;
 import aot.x64_host;
+import aot.x64_tls;
 import aot.x64_store_host;
 
 // At the top of each private support frame are the guest registers saved
@@ -15,7 +16,7 @@ let SAVED_SIZE: i32 = 272;
 let SAVED_BASE: i32 = 280;
 
 fn process_import(name: const u8[:]) -> bool {
-    return name == "wt_map_open" || name == "wt_map_input" || name == "wt_map_next" || name == "wt_map_close" ||
+    return name == "wt_tls_pair" || name == "wt_tls_address" || name == "wt_tls_call" || name == "wt_map_open" || name == "wt_map_input" || name == "wt_map_next" || name == "wt_map_close" ||
         name == "wt_blob_open" || name == "wt_blob_input" || name == "wt_blob_put" || name == "wt_blob_take" || name == "wt_blob_close" ||
         name == "wt_view" || name == "wt_view_atomic" || name == "wt_view_wait" || name == "wt_view_group_wait" || name == "wt_view_spawn" || name == "wt_view_join" ||
         name == "wt_store_timer" || name == "wt_store_cpu" || name == "wt_store_image" || name == "wt_store_release" ||
@@ -458,6 +459,13 @@ fn process_signal_address(a: X64Asm&) {
 fn process_primitive(a: X64Asm&, name: const u8[:], reserve: i64, wide: bool, fail: i64, thread: i64 = -1, standalone: bool = false) {
     if name == "guest_append" || name == "append_buffer" { process_append(a, reserve, wide, fail, name == "append_buffer"); }
     else if name == "guest_copy" || name == "guest_store" || name == "guest_check" || name == "read_guest_stdin" { process_guest_access(a, name, fail); }
+    else if name == "host_tls_call" { x64_host_tls(a,fail); }
+    else if name == "host_tls_address" {
+        x64_mov_rm(a,true,RAX,R15,SAVED_BASE);
+        x64_mov_rm(a,true,RCX,RSP,8);
+        x64_add_rr(a,true,RAX,RCX);
+        host_return(a,1,true);
+    }
     else if name == "store_cpu_mask" { store_cpu(a); }
     else if name == "store_watch" { store_watch(a); }
     else if name == "store_switch" { store_enter(a,true); }

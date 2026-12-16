@@ -1041,11 +1041,13 @@ fn compile_aarch64_elf(m: const wdec::Module&, cdylib: bool, numbers: const u8[:
     a64_syscall(a,94);
     a64_brk(a);
     let frame = guest_frames(debug,a.rodata);
-    let ro = static_ro_offset((a.words.len*4) as u64,a.rodata.len as u64,small);
+    let pack = small && a.tls_table < 0;
+    if a.tls_table >= 0 { a.ro_refs[a.tls_table] = align_up(a.rodata.len as u64,4096) as i64; }
+    let ro = static_ro_offset((a.words.len*4) as u64,a.rodata.len as u64,pack);
     if !a64_patch(a,ro == ELF_PACKED_RO) { return wtype::err_new(wtype::ErrorKind.ResourceLimit,"AArch64 relocation out of range"); }
     var code_bytes: u8[>..] = [];
     for w in a.words { binary::write_u32le(code_bytes, w); }
-    let _ = emit_static_elf64(EM_AARCH64, code_bytes, a.rodata, (a.labels[entry_lbl] * 4) as u64, out,debug.defs,frame,small);
+    let _ = emit_static_elf64(EM_AARCH64, code_bytes, a.rodata, (a.labels[entry_lbl] * 4) as u64, out,debug.defs,frame,pack,0,a.tls_table >= 0);
     return wtype::err_ok();
 }
 

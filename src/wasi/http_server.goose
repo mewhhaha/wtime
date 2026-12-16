@@ -22,6 +22,8 @@ import component.sections;
 import component.binary;
 import component.semver;
 import wasi.context;
+import wasi.tls;
+import wasi.tls_relay;
 import wasi.preview2;
 import wasi.preview3;
 import wasi.host_call;
@@ -111,6 +113,7 @@ struct HttpAccess {
 }
 
 struct HttpPeer {
+    relay: TlsRelay = TlsRelay {},
     h2: bool = false,
     bridge: bool = false,
     preface: i64 = 0,
@@ -167,6 +170,7 @@ fn http_close_peer<H>(arena: Preview2&, peer: HttpPeer&, w: HttpWorker&, log: bo
         }
     }
     close_file(peer.fd);
+    relay_close(arena,peer.relay);
     if peer.worker > 0 {
         close_file(peer.channel);
         let _ = native_cancel_worker(peer.worker);
@@ -197,6 +201,9 @@ fn http_configure(ctx: Preview2&, config: const Preview2&) {
     ctx.allow_loopback = config.allow_loopback;
     ctx.allow_net = config.allow_net;
     ctx.http_grants.append(config.http_grants);
+    ctx.tls = config.tls;
+    ctx.tls.server = 0;
+    ctx.tls.borrowed = config.tls.client != 0;
 }
 
 // Keep the transport buffers separate from the guest resource table. The
@@ -282,6 +289,7 @@ fn http_dispatch_request(arena: Preview2&, peer: HttpPeer&, template: HttpTempla
     } else if code != 0 || tx.failed || (tx.fixed >= 0 && tx.written+response.body.len != tx.fixed) {
         // A second status line or a terminating zero chunk would falsely
         // signal successful completion after a guest trap or dropped body.
+        peer.relay.truncated = true;
         peer.keep = false;
     } else if tx.complete {
         peer.keep = peer.keep && tx.keep;
@@ -335,6 +343,7 @@ fn http_start_handler(arena: Preview2&, peer: HttpPeer&, peers: const HttpPeer[:
     template.context.bridge_channel = fd as i64;
     if options.shutdown_fd >= 0 { close_file(options.shutdown_fd); }
     for other in peers {
+        relay_detach(other.relay);
         if other.fd != peer.fd { close_file(other.fd); }
         if other.channel >= 0 { close_file(other.channel); }
     }
@@ -346,7 +355,8 @@ fn http_start_handler(arena: Preview2&, peer: HttpPeer&, peers: const HttpPeer[:
     // 8192 bytes), and optional metrics with at most 320 diagnostic bytes.
     var packet: u8[>..] = [];
     let keep = rc == 0 && peer.keep;
-    packet.push(if keep { 1 } else { 0 });
+    // Distinguish an ordinary last response from a truncated transfer.
+    packet.push(if rc < 0 || peer.relay.truncated { 2 } else if keep { 1 } else { 0 });
     binary::write_u16le(packet,if keep { peer.pending.len as u16 } else { 0 });
     if keep { packet.append(http_bytes(arena,peer.pending)); }
     if w.collect {
@@ -377,6 +387,7 @@ fn http_join_handler<H>(arena: Preview2&, peer: HttpPeer&, options: HttpServerCo
     peer.bridge = false;
     peer.worker = 0;
     peer.channel = -1;
+    if rc != 0 || n < 3 || packet[0] == 2 { peer.relay.truncated = true; }
     if rc != 0 || n < 3 { return false; }
     let pending, _ = binary::read_u16le(packet,1);
     let end = 3+(pending as i64);
@@ -460,6 +471,7 @@ fn http_start_h2<Make>(peer: HttpPeer&, peers: const HttpPeer[:], listener: i64,
     if w.channel >= 0 { close_file(w.channel); }
     if options.shutdown_fd >= 0 { close_file(options.shutdown_fd); }
     for other in peers {
+        relay_detach(other.relay);
         if other.fd != peer.fd { close_file(other.fd); }
         if other.channel >= 0 { close_file(other.channel); }
     }
@@ -540,11 +552,13 @@ fn http_peer_step<Make,H>(arena: Preview2&, peer: HttpPeer&, peers: const HttpPe
         if n == -4 || n == -11 { return true; }
         if n <= 0 { return false; }
         n += prefix;
-        if options.enable_http2 && peer.preface >= 0 {
+        let encrypted = peer.relay.net >= 0;
+        if options.enable_http2 && peer.preface >= 0 && (!encrypted || peer.relay.stream.h2) {
             if wh2::is_h2c_preface_prefix(buf[..n]) {
                 if n < wh2::PREFACE.len { peer.preface = n; return true; }
                 return http_start_h2(peer,peers,listener,template,store,plan,config,env,options,w,buf[wh2::PREFACE.len..n],Make);
             }
+            if encrypted { return false; }
             peer.preface = -1;
         }
     }
@@ -554,6 +568,7 @@ fn http_peer_step<Make,H>(arena: Preview2&, peer: HttpPeer&, peers: const HttpPe
     }
     if w.collect && peer.access.started == 0 { peer.access.started = clock_ns(); }
     peer.request.exchange.incoming = true;
+    peer.request.exchange.secure = peer.relay.net >= 0;
     var used: i64 = 0;
     let rc = http_feed(arena,peer.request,buf[..n],used);
     if w.collect {
@@ -624,6 +639,12 @@ fn http_worker_loop<Make,H>(listener: i64, template: HttpTemplate&, store: wrt::
         var wake = clock_ns()+1000000000;
         if w.stop_at >= 0 && w.stop_at < wake { wake = w.stop_at; }
         for i in peers.len {
+            if peers[i].relay.net >= 0 && (!peers[i].relay.ready || peers[i].relay.ending) {
+                if peers[i].deadline < wake { wake = peers[i].deadline; }
+                binary::write_u32le(poll,0xffffffff);
+                binary::write_u32le(poll,0);
+                continue;
+            }
             if peers[i].worker > 0 {
                 binary::write_u32le(poll,peers[i].channel as u32);
                 binary::write_u32le(poll,1);
@@ -634,6 +655,9 @@ fn http_worker_loop<Make,H>(listener: i64, template: HttpTemplate&, store: wrt::
             if peers[i].deadline < wake { wake = peers[i].deadline; }
             binary::write_u32le(poll,peers[i].fd as u32);
             binary::write_u32le(poll,if writing { 4 } else { 1 });
+        }
+        if config.tls.server != 0 {
+            for i in peers.len { relay_poll(peers[i].relay,poll,wake); }
         }
         let offset = poll.len;
         if accept {
@@ -674,6 +698,9 @@ fn http_worker_loop<Make,H>(listener: i64, template: HttpTemplate&, store: wrt::
         var i = peers.len;
         while i > 0 {
             i -= 1;
+            let secure = peers[i].relay.net >= 0;
+            let ending = peers[i].relay.ending;
+            let relayed = !secure || relay_step(arena,peers[i].relay,poll,now,options.write_timeout_ns);
             let reading = peers[i].output.len == 0;
             let draining = w.stop_at >= 0 || w.capped;
             if draining && peers[i].h2 && !peers[i].drain_sent {
@@ -689,11 +716,23 @@ fn http_worker_loop<Make,H>(listener: i64, template: HttpTemplate&, store: wrt::
             let already_readable = watch && w.channel < 0 && w.stop_at > now && !w.capped &&
                 peers[i].idle && (poll[i*8+6] & 1) != 0;
             var live = peers[i].worker > 0 || (peers[i].deadline > now && (!draining || !reading || already_readable));
-            if live && ((reading && peers[i].pending.len > 0) || poll[i*8+6] != 0 || poll[i*8+7] != 0) {
+            live = live && relayed;
+            if live && !ending && ((reading && peers[i].pending.len > 0) || poll[i*8+6] != 0 || poll[i*8+7] != 0) {
                 live = http_peer_step(arena,peers[i],peers,listener,template,store,plan,config,env,options,w,already_readable,Make,H);
             }
             // Join any completions already queued before cancelling a worker.
             if w.stop_at >= 0 && (now >= w.stop_at || (peers[i].worker == 0 && peers[i].output.len == 0)) { live = false; }
+            if ending {
+                live = relayed && now < peers[i].deadline && (w.stop_at < 0 || now < w.stop_at);
+            } else if !live && secure && relayed && peers[i].relay.ready && peers[i].worker == 0 &&
+                      (w.stop_at < 0 || now < w.stop_at) {
+                // A worker can report completion before the listener drains
+                // the last plaintext record. Flush under the write deadline.
+                let _ = native_socket(7,peers[i].fd,1,addr);
+                peers[i].relay.ending = true;
+                peers[i].deadline = now+options.write_timeout_ns;
+                live = true;
+            }
             if !live {
                 http_close_peer(arena,peers[i],w,options.access_log,H);
                 peers[i] = peers[peers.len-1];
@@ -704,7 +743,12 @@ fn http_worker_loop<Make,H>(listener: i64, template: HttpTemplate&, store: wrt::
             let fd = native_socket(4,listener,0,addr);
             if fd == -4 || fd == -11 { continue; }
             if fd < 0 { status = 1; break; }
-            peers.push(HttpPeer { fd: fd, deadline: clock_ns()+options.read_timeout_ns, .. });
+            var peer = HttpPeer { fd: fd, deadline: clock_ns()+options.read_timeout_ns, .. };
+            if config.tls.server != 0 {
+                peer.fd = relay_open(peer.relay,config.tls,fd);
+                if peer.fd < 0 { close_file(fd); continue; }
+            }
+            peers.push(peer);
         }
     }
     for i in peers.len { http_close_peer(arena,peers[i],w,options.access_log,H); }
@@ -908,7 +952,8 @@ fn http_server_inner<Make,H>(existing: i64, bind: bool, address: const u8[:], pa
     }
     let actual = (addr[2] as i64)*256+(addr[3] as i64);
     format(msg,"wtime-run: serving \x60",path,"\x60 (wasi:http@0.",version,
-        if options.enable_http2 { ") [HTTP/1.1 + HTTP/2] on http://" } else { ") [HTTP/1.1] on http://" },
+        if options.enable_http2 { ") [HTTP/1.1 + HTTP/2] on " } else { ") [HTTP/1.1] on " },
+        if config.tls.server != 0 { "https://" } else { "http://" },
         if host == "localhost" { "127.0.0.1" } else { host },":",actual,"\n");
     write_stderr(msg);
     let status = run_http_server(listener,eng,plan,config,env,options,observe,Make,H);

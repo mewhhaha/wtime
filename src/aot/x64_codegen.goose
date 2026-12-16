@@ -3058,17 +3058,20 @@ fn compile_x64_emit_all(
     // Compute rodata vaddr, patch all fixups, and emit final ELF64
     let dg_st = debug;
     let frame = if dg_st { guest_frames(dg_st,a.rodata) } else { -1 };
-    let pack = small && !a.signal_state;
+    let pack = small && !a.signal_state && a.tls_table < 0;
     let ro_off = static_ro_offset(a.code.len as u64,a.rodata.len as u64,pack);
     let ro_vaddr = ELF_BASE_VADDR + ro_off;
     let state: u64 = if a.signal_state { align_up(ro_vaddr+(a.rodata.len as u64),0x1000) } else { 0 };
+    if a.tls_table >= 0 {
+        a.fixups[a.tls_table].label = (align_up(a.rodata.len as u64,4096) as i64)+(if a.signal_state { 4096 } else { 0 });
+    }
     x64_patch_fixups_pic(a, ELF_BASE_VADDR + ELF_CODE_OFFSET, ro_vaddr, state);
     if dg_st {
         let _ = emit_static_elf64(EM_X86_64, a.code, a.rodata, a.labels[entry_lbl] as u64, out,dg_st.defs,frame,pack,
-            if a.signal_state { 96 } else { 0 });
+            if a.signal_state { 96 } else { 0 },a.tls_table >= 0);
     } else {
         let _ = emit_static_elf64(EM_X86_64, a.code, a.rodata, a.labels[entry_lbl] as u64, out,[],frame,pack,
-            if a.signal_state { 96 } else { 0 });
+            if a.signal_state { 96 } else { 0 },a.tls_table >= 0);
     }
     return wtype::err_ok();
 }

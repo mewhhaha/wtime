@@ -39,6 +39,7 @@ struct A64Fixup {
 
 root struct A64Asm {
     platform_call: i64 = -1,
+    tls_table: i64 = -1,
     spectre: bool = false,
     store_memory: bool = false,
     store_elements: i64[>..] = [],

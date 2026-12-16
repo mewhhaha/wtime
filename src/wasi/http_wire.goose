@@ -1,6 +1,7 @@
 namespace wwasi;
 
 import std;
+import os;
 import decode.reader;
 import wasi.context;
 import wasi.http_fields;
@@ -68,7 +69,7 @@ fn http_target(text: const u8[:], authority: bool) -> bool {
     return true;
 }
 
-fn http_authority(raw: const u8[:]) -> const u8[:], i64 {
+fn http_authority(raw: const u8[:], secure: bool = false) -> const u8[:], i64 {
     if !http_target(raw,true) { return "",-1; }
     let bracket = raw[0] == '[';
     let start: i64 = if bracket { 1 } else { 0 };
@@ -78,7 +79,7 @@ fn http_authority(raw: const u8[:]) -> const u8[:], i64 {
     if end == start || (bracket && end == raw.len) { return "",-1; }
     let host = raw[start..end];
     if bracket { end += 1; }
-    var port: i64 = 80;
+    var port: i64 = if secure { 443 } else { 80 };
     if end < raw.len {
         if raw[end] != ':' { return "",-1; }
         port = http_number(raw[end+1..],10);
@@ -151,6 +152,7 @@ fn http_serialize(ctx: Preview2&, req: HttpMessage&, x: HttpExchange&) -> i64 {
 
 fn http_failure(ctx: const Preview2&, m: HttpMessage&, code: i64) {
     m.error = code;
+    if code == 14 { m.error_limit = m.exchange.tls.alert; }
     if code == 17 || code == 28 { m.error_limit = ctx.max_http_body_bytes; }
     if code == 26 || code == 29 { m.error_limit = ctx.max_http_header_bytes; }
 }
@@ -208,7 +210,7 @@ fn http_line(ctx: Preview2&, m: HttpMessage&, line: const u8[:]) -> i64 {
         m.exchange.http10 = version == "HTTP/1.0";
         http_put(ctx,m.method,line[..i]);
         http_put(ctx,m.path,line[i+1..j]);
-        http_put(ctx,m.scheme,"http");
+        http_put(ctx,m.scheme,if m.exchange.secure { "https" } else { "http" });
         m.exchange.framing = HTTP_HEADER_LINE;
     } else if state == HTTP_STATUS_LINE {
         if line.len < 12 || (line[..9] != "HTTP/1.1 " && line[..9] != "HTTP/1.0 ") ||
@@ -316,4 +318,13 @@ fn http_feed(ctx: Preview2&, m: HttpMessage&, data: const u8[:], p: i64&) -> i64
         }
     }
     return -1;
+}
+
+fn http_deadline(ctx: const Preview2&, m: const HttpMessage&, index: i64) -> i64 {
+    let now = clock_ns();
+    var timeout = if index == 0 { ctx.connect_timeout_ns } else { ctx.io_timeout_ns };
+    let slot = if index == 3 { if m.configured[2] { 2 } else { 1 } } else { index };
+    if m.configured[slot] && m.timeouts[slot] < timeout { timeout = m.timeouts[slot]; }
+    if timeout > (9223372036854775807-now) as u64 { return 9223372036854775807; }
+    return now+(timeout as i64);
 }
