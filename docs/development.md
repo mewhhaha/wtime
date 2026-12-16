@@ -41,6 +41,62 @@ Raw sandboxed ELF64 binaries live at `build/<tool>.elf` (invoked with `--allow-f
 
 The direct bootstrap has no socket or shutdown signal imports. Its [serve entrypoint](../src/wasi/serve_command.goose) reports the existing signal setup failure without linking the unreachable server. Only the [Linux host](../src/wasi/linux/serve_command.goose) installs the handler and starts the listener. Both use the requested optimization level. On the stream changes, `goosew` v2026.6-2 produced 1,001,838 parameter and result slots across functions and direct calls with the previous layout at `-O1`. The previous x64 compiler limits this to 1,000,000. The separate entrypoints and signature diagnostics brought the direct module to 928,401 slots at `-O2`. Sharing the polling helper in the async harness reduced its direct build from 1,025,075 to 921,996 slots at the same optimization level.
 
+### Windows and Intel Mac command-line tools
+
+On Linux x64, run `python3 -B scripts/build.py --windows` to cross-compile
+`wtime-cli.exe`, `wtime-probe.exe`, `wtime-conformance.exe` and
+`wtime-component.exe`. Select one with `--target wtime-cli`, for example.
+The [private linker](../src/tool_link.goose) is built by goosew and the
+previous x64 wtime-aot. It links the [Windows host](../src/aot/windows.goose)
+and the tool's Wasm into a PE32+ console executable. Only Windows system
+DLLs are imported. Keep the matching `wtime-conformance.exe.json` next to
+the executable for source revision and hash reporting.
+
+For Intel macOS, use `python3 -B scripts/build.py --macos-objects` on
+Linux x64. Copy the four `*.macos.o` files to `build/` on the Mac at the
+same source revision and run `python3 -B scripts/link_macos.py build`.
+The [Goose backend](../src/aot/macos.goose) emits Mach-O objects with
+external calls to Apple's system library. The system linker resolves
+those calls on the Mac. The optional Linux `--sdk` mode uses ld64.lld
+for cross-linking.
+
+With Rust `6946bfe6` checked out in `reference`, run on either system
+from the Goose checkout with Python in UTF-8 mode.
+
+```powershell
+cargo build --locked --manifest-path reference/Cargo.toml -p wtime-cli -p wtime-conformance
+python -B scripts/check_cli.py reference/target/debug --build build
+python -B scripts/check_native_tools.py reference reference/target/debug build
+```
+
+The first command comparison checks exit status, stdout and stderr. It
+includes wide paths, an embedded quote, an absent parent and directory
+input. The second compares encoded bytes, probe JSON and reports from 25
+original Rust script inputs plus the interactions suite. It checks each
+runner's binary hash separately. The component inspector has four
+Goose-only checks. Pass `--locked` to the second comparison with the
+pinned corpus in `.cache` for all four suites.
+
+For a Linux reproduction, use `--wine-oracle PATH_TO_RUST_CLI_EXE` with
+`check_cli.py` and a Linux encoder in the positional oracle directory.
+Pass `--wine` to `check_native_tools.py` with the Windows reference binaries.
+Run Wine and its server in a fresh PID namespace with a private procfs,
+for example via `unshare --user --map-current-user --pid --fork --mount-proc`
+and a fresh `WINEPREFIX`. Rust consults `/proc/<pid>/exe` before using its
+Windows executable path. Wine can resolve that name to another Linux
+process with the same numeric ID, which fails the binary hash check.
+The Rust corpus selector launches `python3` and `git` by name. Both
+Windows executables must be on the runner's PATH or WINEPATH for
+locked suites. The local comparison used the Python 3.12.10 embedded
+distribution with a copy of `python.exe` named `python3.exe`, and MinGit
+2.49.0. Neither tool is linked into Goose.
+
+These four tools use ordinary host file access. The CLI runs guest
+instructions through the portable interpreter. The cross-built tools do
+not provide a tenant process boundary, a shared embedding library, a
+network server or a Windows compiler for arbitrary guest executables.
+The 18 Linux descriptor cases in the CLI comparison remain Linux-only.
+
 ## Locked conformance suites
 
 The smoke suite runs repository fixtures. To compare the wider corpus, use a Rust `wtime-conformance` binary built from `main` (v0.15.0 at `2fe6f48`). Build that binary with `cargo build --locked --release -p wtime-conformance` in the reference checkout. The Goose runtime and compiler do not link to the reference.

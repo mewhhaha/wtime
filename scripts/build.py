@@ -152,7 +152,7 @@ def write_conformance_manifest(elf: Path) -> None:
         for path in sorted((ROOT / "src" / folder).rglob("*.goose"))
     }
     manifest = {"engine_revision": revision, "implementation_sources": sources, "binary_sha256": digest(elf)}
-    elf.with_suffix(".elf.json").write_text(json.dumps(manifest, separators=(",", ":")))
+    elf.with_suffix(elf.suffix + ".json").write_text(json.dumps(manifest, separators=(",", ":")))
 
 
 def compile_native(compiler: str, compiler_hash: str, wasm: Path, backend: str, elf: Path,
@@ -187,7 +187,7 @@ def bundle_build_id() -> bytes:
     return h.digest()
 
 
-def build_conformance(goosew: str, src: str, flags: list[str], coverage: bool, counters: bool) -> None:
+def build_conformance(goosew: str, src: str, flags: list[str], coverage: bool, counters: bool, windows: bool = False) -> None:
     # Isolate build options so independent runners can share a checkout.
     with tempfile.TemporaryDirectory(prefix="wtime-conformance-") as tmp:
         stage = Path(tmp)
@@ -200,15 +200,16 @@ def build_conformance(goosew: str, src: str, flags: list[str], coverage: bool, c
             "namespace wconf;\n"
             f"let COLLECT_OPCODES = {str(coverage).lower()};\n"
             f"let COLLECT_COUNTS = {str(counters).lower()};\n"
+            f"let WINDOWS_PATHS = {str(windows).lower()};\n"
         )
         run([goosew, str(entry), *flags])
 
 
-def build_goose(goosew: str, src: str, flags: list[str], *, runner: bool = False, parallel: bool = False) -> None:
+def build_goose(goosew: str, src: str, flags: list[str], *, runner: bool = False, parallel: bool = False, tool_os: str = "") -> None:
     if src in ("src/wtime_run.goose", "src/wtime_c_api.goose"):
         build_host(goosew, flags, Path(src).name, linux=False)
         return
-    if src not in ("src/wtime_aot.goose", "src/c_api_link.goose"):
+    if src not in ("src/wtime_aot.goose", "src/c_api_link.goose", "src/tool_link.goose"):
         run([goosew, src, *flags])
         return
     # Stage the entrypoint next to its embedded support module. Keep generated
@@ -225,9 +226,18 @@ def build_goose(goosew: str, src: str, flags: list[str], *, runner: bool = False
                 (stage / directory.name).symlink_to(directory, target_is_directory=True)
         entry = stage / Path(src).name
         shutil.copyfile(ROOT / src, entry)
+        if src == "src/tool_link.goose":
+            shutil.copyfile(ROOT / "src/aot" / f"{tool_os}.goose", stage / "tool_platform.goose")
         for library in ("numbers", "process"):
             source = stage / f"{library}.goose"
             shutil.copyfile(ROOT / "src/aot/support" / source.name, source)
+            if library == "process":
+                paths = "tool_path.goose" if src == "src/tool_link.goose" else "linux_path.goose"
+                with source.open("ab") as out:
+                    out.write((ROOT / "src/aot/support" / paths).read_bytes())
+            if (runner or src in ("src/c_api_link.goose", "src/tool_link.goose")) and library == "process":
+                with source.open("ab") as out:
+                    out.write((ROOT / "src/aot/support/cli_input.goose").read_bytes())
             if (runner or src == "src/c_api_link.goose") and library == "process":
                 with source.open("ab") as out:
                     out.write((ROOT / "src/aot/support/runner.goose").read_bytes())
@@ -249,7 +259,7 @@ def build_linux_host(goosew: str, flags: list[str], entrypoint: str = "wtime_run
     build_host(goosew, flags, entrypoint, linux=True, memory_views=memory_views, parallel=parallel)
 
 
-def build_host(goosew: str, flags: list[str], entrypoint: str, *, linux: bool, arm_store: bool = False,
+def build_host(goosew: str, flags: list[str], entrypoint: str, *, linux: bool, arm_store: bool = False, tool: bool = False,
                memory_views: bool = False, parallel: bool = False) -> None:
     with tempfile.TemporaryDirectory(prefix="wtime-stdio-") as tmp:
         stage = Path(tmp)
@@ -265,6 +275,8 @@ def build_host(goosew: str, flags: list[str], entrypoint: str, *, linux: bool, a
         (stage / "wasi").mkdir()
         for source in (ROOT / "src/wasi").glob("*.goose"):
             selected = source.parent / "linux" / source.name if linux else source
+            if tool:
+                selected = source.parent / "tool" / source.name
             if arm_store:
                 variant = "linux" if source.name == "command_platform.goose" else "arm64"
                 selected = source.parent / variant / source.name
@@ -376,6 +388,11 @@ def main() -> int:
     parser.add_argument(
         "--clean", action="store_true", help="Remove output directory before building"
     )
+    cross = parser.add_mutually_exclusive_group()
+    cross.add_argument("--macos-objects", action="store_true",
+                       help="Cross-compile Intel Mac tool objects for scripts/link_macos.py")
+    cross.add_argument("--windows", action="store_true",
+                        help="Cross-link the x64 Windows tools on Linux using the previous x64 bootstrap")
     parser.add_argument("--opcode-coverage", action="store_true",
                         help="Include executed opcode keys in wtime-conformance reports")
     parser.add_argument("--performance-counters", action="store_true",
@@ -387,6 +404,14 @@ def main() -> int:
         print(bundle_build_id().hex())
         return 0
 
+    tool_os = "windows" if args.windows else "macos" if args.macos_objects else ""
+    if tool_os:
+        supported = ["wtime-cli", "wtime-component", "wtime-conformance", "wtime-probe"]
+        if args.target and not set(args.target).issubset(supported):
+            parser.error(f"{tool_os} supports " + ", ".join(supported))
+        if args.backend != "x64" or sys.platform != "linux" or platform.machine() != "x86_64":
+            parser.error(f"{tool_os} requires the Linux x64 bootstrap")
+        args.target = args.target or supported
     out_dir = ROOT / args.out_dir
     if args.clean and out_dir.exists():
         shutil.rmtree(out_dir)
@@ -394,7 +419,7 @@ def main() -> int:
     goosew = find_goosew(args.goosew)
     native_hosts = {"wtime-cli", "wtime-aot", "wtime-wasi", "wtime-wasi-run", "wtime-run"}
     linux_x64 = args.backend == "x64" and sys.platform == "linux" and platform.machine() == "x86_64"
-    if not linux_x64:
+    if not linux_x64 or tool_os:
         native_hosts.clear()
     arm_store = args.backend == "aarch64" and sys.platform == "linux" and platform.machine() == "x86_64"
     if arm_store:
@@ -411,8 +436,10 @@ def main() -> int:
             raise SystemExit(f"error: no matching targets for {args.target}")
 
     def build_entry(src: str, flags: list[str]) -> None:
-        if src == "src/wtime_conformance.goose" and (args.opcode_coverage or args.performance_counters):
-            build_conformance(goosew, src, flags, args.opcode_coverage, args.performance_counters)
+        if tool_os and src == "src/wtime_cli.goose":
+            build_host(goosew, flags, Path(src).name, linux=False, tool=True)
+        elif src == "src/wtime_conformance.goose" and (args.windows or args.opcode_coverage or args.performance_counters):
+            build_conformance(goosew, src, flags, args.opcode_coverage, args.performance_counters, args.windows)
         else:
             build_goose(goosew, src, flags)
 
@@ -421,6 +448,8 @@ def main() -> int:
     if args.check_only:
         for _, src in selected:
             build_entry(src, ["--check"])
+        if tool_os:
+            build_goose(goosew, "src/tool_link.goose", ["--check"], tool_os=tool_os)
         if linux_x64 and any(name == "wtime-c-api" for name, _ in selected):
             build_linux_host(goosew, ["--check"], "c_api_linux.goose")
             build_goose(goosew, "src/c_api_link.goose", ["--check"])
@@ -443,9 +472,18 @@ def main() -> int:
     cache_dir = out_dir / "goosew-cache"
     cache_dir.mkdir(exist_ok=True)
 
+    if tool_os:
+        tool_linker = cache_dir / f"{tool_os}-linker"
+        build_goose(goosew, "src/tool_link.goose", [
+            "--target", "wasm-direct", "--wasm-memory64", "--wasm-max-pages", AOT_PAGES,
+            "--cache-dir", str(cache_dir), args.opt, "-o", str(tool_linker.with_suffix(".wasm")),
+        ], tool_os=tool_os)
+        compile_native(prev_aot, compiler_hash, tool_linker.with_suffix(".wasm"), "x64", tool_linker)
+        tool_linker.chmod(0o700)
+
     for name, src in selected:
         t0 = time.monotonic()
-        wasm_path = out_dir / f"{name}.wasm"
+        wasm_path = out_dir / (f"{name}.{tool_os}.wasm" if tool_os else f"{name}.wasm")
         build_entry(
             src,
             [
@@ -464,6 +502,13 @@ def main() -> int:
                 str(wasm_path),
             ]
         )
+        if tool_os:
+            exe = out_dir / (f"{name}.exe" if args.windows else f"{name}.macos.o")
+            run([str(tool_linker), "--allow-files", "/", "--", str(wasm_path), str(exe)])
+            if args.windows and name == "wtime-conformance":
+                write_conformance_manifest(exe)
+            print(f"built {name} -> {display_path(exe)} ({exe.stat().st_size // 1024} KiB)")
+            continue
         elf_path = out_dir / f"{name}.elf"
         rebuilt = compile_native(prev_aot, compiler_hash, wasm_path, args.backend, elf_path)
         elf_path.chmod(

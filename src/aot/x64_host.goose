@@ -281,28 +281,9 @@ fn host_options(a: X64Asm&) {
     x64_bind(a, skip);
 }
 
-// Direct standalone CLI startup: ignore SIGPIPE natively via rt_sigaction and pass
-// all arguments directly without host-option parsing or a /bin/sh wrapper.
-fn host_cli_options(a: X64Asm&) {
-    let done = x64_new_label(a);
-    host_timestamp(a, CLOCK_ORIGIN);
-    x64_mov_mr(a, true, R15, START_NS, RAX);
-    x64_xor_rr(a, false, RAX, RAX);
-    x64_mov_mr(a, true, R15, CLOCK_STEP, RAX);
-    x64_mov_mr(a, true, R15, TIMING_PATH, RAX);
-    x64_mov_mr(a, true, R15, DIR_COUNT, RAX);
-    x64_mov_mr(a, true, R15, FILE_WRITTEN, RAX);
-    x64_mov_mr(a, true, R15, ENV_COUNT, RAX);
-    x64_mov_mr(a, true, R15, PROGRAM, RAX);
-    x64_mov_rr(a, true, RAX, R8);
-    x64_shift_imm(a, true, 4, RAX, 3);
-    x64_add_rr(a, true, RAX, R9);
-    x64_add_ri(a, true, RAX, 8);
-    x64_mov_mr(a, true, R15, ENVP, RAX);
-    x64_xor_rr(a, false, RAX, RAX);
-    x64_mov_mr(a, true, R15, RESERVING, RAX);
-    x64_mov_ri32(a, RAX, 268435456);
-    x64_mov_mr(a, true, R15, OUTPUT_LIMIT, RAX);
+// Linux CLI startup grants the root directory for ordinary file paths
+// and ignores SIGPIPE so a broken pipe is reported through write.
+fn host_cli_root(a: X64Asm&) {
     // Grant "/" to DIR_FDS[0] so wt_cli_input preserves native kernel path resolution
     let slash_off = x64_add_rodata(a, "/");
     a.rodata.push(0);
@@ -332,6 +313,29 @@ fn host_cli_options(a: X64Asm&) {
     x64_mov_ri32(a, RAX, 13);
     x64_syscall(a);
     x64_add_ri(a, true, RSP, 32);
+}
+
+fn host_cli_options(a: X64Asm&) {
+    let done = x64_new_label(a);
+    host_timestamp(a, CLOCK_ORIGIN);
+    x64_mov_mr(a, true, R15, START_NS, RAX);
+    x64_xor_rr(a, false, RAX, RAX);
+    x64_mov_mr(a, true, R15, CLOCK_STEP, RAX);
+    x64_mov_mr(a, true, R15, TIMING_PATH, RAX);
+    x64_mov_mr(a, true, R15, DIR_COUNT, RAX);
+    x64_mov_mr(a, true, R15, FILE_WRITTEN, RAX);
+    x64_mov_mr(a, true, R15, ENV_COUNT, RAX);
+    x64_mov_mr(a, true, R15, PROGRAM, RAX);
+    x64_mov_rr(a, true, RAX, R8);
+    x64_shift_imm(a, true, 4, RAX, 3);
+    x64_add_rr(a, true, RAX, R9);
+    x64_add_ri(a, true, RAX, 8);
+    x64_mov_mr(a, true, R15, ENVP, RAX);
+    x64_xor_rr(a, false, RAX, RAX);
+    x64_mov_mr(a, true, R15, RESERVING, RAX);
+    x64_mov_ri32(a, RAX, 268435456);
+    x64_mov_mr(a, true, R15, OUTPUT_LIMIT, RAX);
+    if a.platform_call < 0 { host_cli_root(a); }
     host_next_arg(a, done); // program name
     x64_mov_mr(a, true, R15, PROGRAM, RSI);
     x64_bind(a, done);

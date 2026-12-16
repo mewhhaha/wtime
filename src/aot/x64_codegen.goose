@@ -2431,7 +2431,7 @@ fn x64_link_support(a: X64Asm&, bytes: const u8[:], traps: X64Traps, exit_lbl: i
     for ex in lib.exports {
         if ex.kind != wtype::ExternalKind.Func { continue; }
         let name = wdec::mod_slice(lib, ex.name);
-        if process && process_import(name) {
+        if process && (process_import(name) || (a.platform_call >= 0 && name == "wt_cli_message")) {
             let idx, _ = wdec::mod_func_type_idx(lib, ex.index);
             let ty = lib.subtypes[idx];
             for imp, i in m.imports {
@@ -3186,11 +3186,18 @@ fn compile_x64_with_linker<Bind>(m: const wdec::Module&, cdylib: bool, guards: b
     support: const u8[:], process_lib: const u8[:], pgo: Pgo&?, out: u8[>..]&,
     direct_name: const u8[:], direct_code: const u8[:], spectre: bool, debug_info: bool = false, small: bool = false,
     pblobs: const X64ParallelBlobs&? = null, pre_hr: const u64[:] = [], isa: i32 = 2,
-    session: StoreSession&? = null, direct_exports: bool = false) -> wtype::Error {
+    session: StoreSession&? = null, direct_exports: bool = false, platform: const u8[:] = []) -> wtype::Error {
     let embedding = direct_code.len > 0;
     let library = cdylib && !embedding;
     let needs_sup = x64_needs_support(m, cdylib, embedding, library);
     var a = X64Asm { isa: isa, direct_exports: direct_exports, .. };
+    // A private tool linker may supply a position-independent host prefix.
+    // Its first instruction handles the process support library's system calls.
+    if platform.len != 0 {
+        a.platform_call = x64_new_label(a);
+        x64_bind(a,a.platform_call);
+        a.code.append(platform);
+    }
     if pre_hr.len > 0 { a.pre_hr_words.append(pre_hr); }
 
     // Allocate labels for all functions (imports + defined)
@@ -3312,7 +3319,7 @@ fn compile_x64_with_labels<Bind>(
     // Bind import stubs
     var imp_f_idx: i64 = 0;
     var sparse_host = false;
-    var direct_cli = false;
+    var direct_cli = a.platform_call >= 0;
     var store_host = false;
     for imp, i in m.imports {
         if imp.kind == wdec::ImportKindTag.Func || imp.kind == wdec::ImportKindTag.ExactFunc {

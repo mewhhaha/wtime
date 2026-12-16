@@ -315,6 +315,10 @@ jobs:
           python3 -B scripts/check_arm_store.py --prepare ./arm-compiler.elf reference images
           python3 -B scripts/build.py --backend aarch64 --target wtime-wasi-run --wtime-aot "$HOME/.local/opt/prev-wtime/wtime-aot"
           cp build/wtime-wasi-run.host.elf images/
+          python3 -B scripts/build.py --windows --wtime-aot "$HOME/.local/opt/prev-wtime/wtime-aot"
+          cp build/*.exe build/wtime-conformance.exe.json images/
+          python3 -B scripts/build.py --macos-objects --wtime-aot "$HOME/.local/opt/prev-wtime/wtime-aot"
+          cp build/*.macos.o images/
       - uses: actions/upload-artifact@v4
         with:
           name: goose-images
@@ -342,6 +346,9 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 20
     steps:
+      - name: Preserve the locked corpus bytes
+        if: matrix.target == 'x86_64-windows'
+        run: git config --global core.autocrlf false
       - uses: actions/checkout@v4
       - uses: actions/checkout@v4
         with:
@@ -359,6 +366,28 @@ jobs:
           path: images
       - name: Execute matching Goose Store images and reject foreign versions
         run: python -B scripts/check_store_targets.py --execute reference/tools/wtime-component-host/target/debug/wtime-run${{ runner.os == 'Windows' && '.exe' || '' }} ${{ matrix.target }} images
+      - name: Compare Windows x64 CLI processes and native file diagnostics
+        if: matrix.target == 'x86_64-windows'
+        env:
+          PYTHONUTF8: '1'
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: |
+          # The Rust corpus selector invokes python3 by name.
+          if (!(Test-Path "$env:pythonLocation\python3.exe")) {
+            Copy-Item "$env:pythonLocation\python.exe" "$env:pythonLocation\python3.exe"
+          }
+          cargo +1.99.0 build --locked --manifest-path reference/Cargo.toml -p wtime-cli -p wtime-conformance
+          python -B scripts/check_cli.py reference/target/debug --build images
+          python -B scripts/check_native_tools.py reference reference/target/debug images
+      - name: Link and compare Intel Mac tools
+        if: matrix.target == 'x86_64-macos'
+        env:
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: |
+          python -B scripts/link_macos.py images
+          cargo +1.99.0 build --locked --manifest-path reference/Cargo.toml -p wtime-cli -p wtime-conformance
+          python -B scripts/check_cli.py reference/target/debug --build images
+          python -B scripts/check_native_tools.py reference reference/target/debug images
       - name: Run raw Preview 1 commands in both ARM64 hosts
         if: matrix.target == 'aarch64-linux'
         run: |

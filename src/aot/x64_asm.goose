@@ -104,6 +104,7 @@ struct X64LeafInstruction {
 }
 
 root struct X64Asm {
+    platform_call: i64 = -1,
     isa: i32 = 2,
     // Preserve rel32 fixups when an incremental body branches into
     // another body or a shared stub. Local short jumps can move intact.
@@ -344,7 +345,10 @@ fn x64_lea_sib_scale_w(a: X64Asm&, w64: bool, dst: u8, base: u8, idx: u8, scale:
 fn x64_ret(a: X64Asm&) { a.code.push(0xC3); }
 fn x64_nop(a: X64Asm&) { a.code.push(0x90); }
 fn x64_ud2(a: X64Asm&) { a.code.push(0x0F); a.code.push(0x0B); }
-fn x64_syscall(a: X64Asm&) { a.code.push(0x0F); a.code.push(0x05); }
+fn x64_syscall(a: X64Asm&) {
+    if a.platform_call >= 0 { x64_call(a,a.platform_call); }
+    else { a.code.append([0x0f,0x05]); }
+}
 fn x64_cdq(a: X64Asm&) { a.code.push(0x99); }
 fn x64_cqo(a: X64Asm&) { a.code.push(0x48); a.code.push(0x99); }
 
@@ -419,6 +423,7 @@ fn x64_cmp_mi8(a: X64Asm&, w64: bool, base: u8, disp: i32, imm: i8) {
 }
 
 fn x64_mov_rodata_addr(a: X64Asm&, dst: u8, ro_off: i64) {
+    if a.platform_call >= 0 { x64_lea_rip(a,dst,2,ro_off); return; }
     x64_rex(a, true, 0, 0, dst);
     a.code.push(0xB8 | (dst & 7));
     a.fixups.push(X64Fixup { pos: a.code.len, label: ro_off, kind: 1 });

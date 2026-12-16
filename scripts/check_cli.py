@@ -212,6 +212,29 @@ def cases(oracle, tmp):
             yield ["run", samples, f"f{width}_{i}"]
 
 
+def path_cases(tmp):
+    # Exercise both wide file paths and the command-line parser, including
+    # a non-BMP character and an argument containing an embedded quote.
+    module = tmp / "goose żółw 🪿.wasm"
+    module.write_bytes((ROOT / "examples/memory64-table64.wasm").read_bytes())
+    yield ["run", module, "memory_roundtrip"]
+    yield ["run", module, 'no "such" export']
+    yield ["check", tmp / "missing parent" / "none.wasm"]
+    yield ["check", tmp]
+    yield ["exports", os.path.relpath(module)]
+
+
+def cli_command(executable, args, wine):
+    if not wine:
+        return [executable, *args]
+    # The encoder runs natively on Linux. Only the two CLI processes
+    # consume Windows paths, using Wine's default mapping for /.
+    return ["wine", executable, *[
+        "Z:" + str(arg).replace("/", "\\") if isinstance(arg, Path) and arg.is_absolute() else arg
+        for arg in args
+    ]]
+
+
 def check_io(oracle, build, tmp):
     """Compare OS-level failures with identical file and pipe descriptors."""
     module = tmp / "io.wasm"
@@ -255,12 +278,25 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("oracle", type=Path, help="directory with Rust wtime-cli and wtime-conformance")
     parser.add_argument("--build", type=Path, default=ROOT / "build")
+    parser.add_argument("--wine-oracle", type=Path,
+                        help="run both Windows executables under Wine, using the native encoder")
     opts = parser.parse_args()
+    windows = os.name == "nt" or opts.wine_oracle is not None
+    cli = "wtime-cli.exe" if windows else "wtime-cli"
+    binaries = (opts.wine_oracle or opts.oracle / cli, opts.build / cli)
     failed = 0
-    with tempfile.TemporaryDirectory() as directory:
-        for count, args in enumerate(cases(opts.oracle, Path(directory)), start=1):
-            rust, goose = [subprocess.run([d / "wtime-cli", *args], capture_output=True, timeout=15)
-                           for d in (opts.oracle, opts.build)]
+    # Windows CI may have a system temp directory on another drive.
+    with tempfile.TemporaryDirectory(dir=ROOT if windows else None) as directory:
+        def comparisons():
+            yield from cases(opts.oracle, Path(directory))
+            if windows or sys.platform == "darwin":
+                yield from path_cases(Path(directory))
+
+        for count, args in enumerate(comparisons(), start=1):
+            rust, goose = [subprocess.run(cli_command(binary, args, opts.wine_oracle),
+                                          capture_output=True, timeout=30) for binary in binaries]
+            if count == 1 and (rust.returncode or not rust.stdout.startswith(b"wtime-cli ")):
+                raise RuntimeError(f"Rust CLI could not start: {rust.stderr!r}")
             if len(args) > 1 and args[1] == Path(directory) / "samples.wasm":
                 if rust.returncode or len(rust.stdout.splitlines()) != 64:
                     raise RuntimeError(f"Rust sample did not return 64 results for {args}")
@@ -274,7 +310,7 @@ def main():
                         print(str(getattr(result, key))[:500])
                     failed += 1
                     break
-        if sys.platform == "linux" and platform.machine() == "x86_64":
+        if not windows and sys.platform == "linux" and platform.machine() == "x86_64":
             check_io(opts.oracle, opts.build, Path(directory))
         else:
             print("Skipped 18 I/O comparisons requiring the Linux x64 CLI host")

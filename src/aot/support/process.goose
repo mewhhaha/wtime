@@ -293,13 +293,6 @@ extern fn sys_fstat(fd: i64, stat: i64[18]&) -> i64;
 extern fn sys_fsync(fd: i64) -> i64;
 extern fn sys_getdents(fd: i64, data: u8[:]) -> i64;
 
-fn open_path(ptr: i64, len: i64, directory: bool, flags: i64, mode: i64) -> i64 {
-    var path: u8[4096] = [0; 4096];
-    let n = normalize(ptr, len, directory, path);
-    if n < 0 { return -1; }
-    return open_granted(path, n, flags, mode, false);
-}
-
 fn check_kind(ptr: i64, len: i64, directory: bool) -> i32 {
     let fd = open_path(ptr, len, directory, 0x280000, 0); // O_PATH | O_CLOEXEC
     if fd < 0 { return 0; }
@@ -312,16 +305,6 @@ fn check_kind(ptr: i64, len: i64, directory: bool) -> i32 {
 
 export fn gs_os_file_exists(ptr: i64, len: i64) -> i32 { return check_kind(ptr, len, false); }
 export fn gs_os_is_dir(ptr: i64, len: i64) -> i32 { return check_kind(ptr, len, true); }
-
-export fn gs_os_make_dir(ptr: i64, len: i64) -> i32 {
-    var name: u8[256] = [0; 256];
-    let dir = parent_fd(ptr, len, true, name);
-    if dir < 0 { return gs_os_is_dir(ptr, len); }
-    let rc = sys_mkdirat(dir, name, 511);
-    let _ = sys_close(dir);
-    if rc == -17 { return gs_os_is_dir(ptr, len); }
-    return if rc == 0 { 1 } else { 0 };
-}
 
 export fn gs_os_read_file(ptr: i64, len: i64, control: i64) -> i32 {
     let fd = open_path(ptr, len, false, 0x80000, 0);

@@ -9,6 +9,11 @@ import runtime.store;
 import conformance.compatibility;
 import conformance.wast;
 import conformance.workers;
+import conformance_options;
+
+fn path_separator(c: u8) -> bool {
+    return c == '/' || (WINDOWS_PATHS && c == 92);
+}
 
 let RUN_USAGE = "usage: run --mode decoded|portable|reference|compact|register --profile mvp|stable-core|all-phase3-core --suite name --filter prefix|all --report path";
 
@@ -22,7 +27,7 @@ fn report_fatal(msg: const u8[:]) {
 fn file_failure(path: const u8[:], fallback: const u8[:], reading: bool = false) {
     if is_dir(path) { report_fatal("Is a directory (os error 21)"); }
     for i in 1..path.len {
-        if path[i] != '/' || path[i-1] == '/' { continue; }
+        if !path_separator(path[i]) || path_separator(path[i-1]) { continue; }
         if file_exists(path[..i]) && !is_dir(path[..i]) { report_fatal("Not a directory (os error 20)"); }
         if !is_dir(path[..i]) { report_fatal("No such file or directory (os error 2)"); }
     }
@@ -69,7 +74,7 @@ fn matches_stem(path: const u8[:], prefix: const u8[:], exact: bool) -> bool {
     var start: i64 = 0;
     var end = path.len;
     for i in path.len {
-        if path[i] == '/' { start = i + 1; end = path.len; }
+        if path_separator(path[i]) { start = i + 1; end = path.len; }
         if path[i] == '.' && i > start { end = i; }
     }
     let stem = path[start..end];
@@ -307,9 +312,9 @@ fn suite_cli(argv: u8[:][>..]&, coverage: bool = false, counters: bool = false) 
     format(out, ",\"worker_stores_observed\":", c.workers, "}\n");
     let path = argv[dest];
     var parent_end: i64 = 0;
-    for j in 1..path.len { if path[j] == '/' { parent_end = j; } }
+    for j in 1..path.len { if path_separator(path[j]) { parent_end = j; } }
     for j in 1..path.len {
-        if path[j] != '/' || is_dir(path[..j]) { continue; }
+        if !path_separator(path[j]) || is_dir(path[..j]) { continue; }
         if !make_dir(path[..j]) && !is_dir(path[..j]) {
             if file_exists(path[..j]) {
                 if j == parent_end { report_fatal("File exists (os error 17)"); }

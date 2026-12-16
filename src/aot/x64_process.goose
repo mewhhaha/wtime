@@ -566,6 +566,8 @@ fn process_primitive(a: X64Asm&, name: const u8[:], reserve: i64, wide: bool, fa
     else if name == "sys_openat" { process_syscall(a, 257, 4, 2); }
     else if name == "sys_fchmod" { process_syscall(a, 91, 2, 0); }
     else if name == "sys_geteuid" { process_syscall(a, 107, 0, 0); }
+    else if name == "tool_mkdir" && a.platform_call >= 0 { process_syscall(a, 0x10001, 1, 1); }
+    else if name == "tool_message" && a.platform_call >= 0 { process_syscall(a, 0x10000, 3, 2); }
     else if name == "sys_fstat" { process_syscall(a, 5, 2, 2); }
     else if name == "sys_fsync" { process_syscall(a, 74, 1, 0); }
     else if name == "sys_getdents" { process_syscall(a, 217, 3, 2); }
