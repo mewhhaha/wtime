@@ -22,12 +22,17 @@ def module(path, number, padding, table=0):
     subprocess.run(["wat2wasm", "-", "-o", path], input=wat, text=True, check=True)
 
 
-def build(compiler, path, cache, *options, jobs=1):
+def build(compiler, path, cache, *options, jobs=1, dirty=None):
     cmd = [compiler, "build", path, "--cache", cache, "--backend", "x64", "--jobs", str(jobs),
            "--target-cpu", "generic", *options]
     result = subprocess.run(cmd, text=True, env=dict(os.environ, WTIME_AOT_TIMINGS="1"),
                             capture_output=True, timeout=60, check=True)
     stats = re.search(r"baseline: reused=(\d+) compiled=(\d+)", result.stderr)
+    if dirty is not None:
+        lanes = min(dirty, jobs, len(os.sched_getaffinity(0)))
+        auxiliary = dirty - (dirty + lanes - 1) // lanes
+        report = re.search(r"workers=(\d+) worker_bodies=(\d+)", result.stderr)
+        assert report and tuple(map(int, report.groups())) == (lanes, auxiliary), result.stderr
     return Path(result.stdout.strip()), tuple(map(int, stats.groups())) if stats else None
 
 
@@ -94,6 +99,29 @@ def relocation_edits(compiler, root, goose):
                 assert stats == (0, 4) and cold.read_bytes() == artifact.read_bytes(), (library, i)
 
 
+def parallel_edits(compiler, root, goose):
+    path = root / "batch.wasm"
+    cache = root / "batch"
+    observations = []
+    for library in (False, True):
+        switches = ["--baseline", "--incremental"] + (["--cdylib"] if library else [])
+        for i, (n, slot, jobs, dirty) in enumerate(((15, 0, 3, 5), (21, 1, 3, 2), (37, 0, 2, 2), (47, 0, 3, 1))):
+            module(path, n, 5*i, slot)
+            artifact, stats = build(compiler, path, cache, *switches, jobs=jobs, dirty=dirty if goose else None)
+            assert stats == (5-dirty, dirty), (compiler, i, stats)
+            if goose:
+                cold, stats = build(compiler, path, root / f"one-{library}-{i}", *switches, dirty=5)
+                assert stats == (0, 5) and cold.read_bytes() == artifact.read_bytes(), (library, i)
+            if library:
+                observations.append(library_result(artifact))
+            else:
+                p = subprocess.run([artifact], capture_output=True, timeout=10)
+                observations.append((p.returncode, p.stdout, p.stderr))
+            if not slot:
+                assert observations[-1] == ((0, 0, n+5) if library else (n+5, b"", b""))
+    return observations
+
+
 def replay(compiler, root, goose):
     path = root / "input.wasm"
     cache = root / "cache"
@@ -134,6 +162,7 @@ def replay(compiler, root, goose):
         assert result == (0, 0, n + 5), result
         transcript.append(result)
     relocation_edits(compiler, root, goose)
+    transcript.extend(parallel_edits(compiler, root, goose))
     return transcript
 
 
@@ -149,7 +178,7 @@ def main():
         rust = replay(args.oracle, root / "rust", False)
         goose = replay(args.aot, root / "goose", True)
         assert goose == rust, (goose, rust)
-        print("Matched six 4/5 and four 3/4 reuse counts across executables and libraries, returns, traps and cache separation, plus Goose cold links and recovery")
+        print("Matched six 4/5 and four 3/4 reuse counts across executables and libraries, returns, traps and cache separation, plus eight parallel builds, worker contributions, cold links and recovery")
 
 
 if __name__ == "__main__":

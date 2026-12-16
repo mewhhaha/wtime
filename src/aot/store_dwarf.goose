@@ -45,7 +45,17 @@ fn dwarf_advance(out: u8[>..]&, n: i64) {
     else { out.push(4); binary::write_u32le(out,n as u32); }
 }
 
-fn dwarf_frame(out: u8[>..]&, first: i64, limit: i64, saved: i64, bridge: bool) {
+// Standalone guests move the return PC from its stack slot to R11
+// while replacing arguments with results. For multiple results RCX
+// holds the caller's RBP before the shuffle can overwrite either slot.
+struct ReturnSites {
+    released: i64 = 0,
+    registers: i64 = 0,
+    saved: i64 = 0,
+    end: i64 = 0,
+}
+
+fn dwarf_frame(out: u8[>..]&, first: i64, limit: i64, saved: i64, bridge: bool, ret: ReturnSites = ReturnSites {}) {
     let at = out.len;
     binary::write_u32le(out,0);
     binary::write_u32le(out,(at+4) as u32); // backwards to the CIE
@@ -71,6 +81,24 @@ fn dwarf_frame(out: u8[>..]&, first: i64, limit: i64, saved: i64, bridge: bool) 
         // changes after push rbp and again after mov rbp,rsp.
         dwarf_advance(out,saved+1-first);
         out.append([0x0e,16,0x86,2,0x43,0x0d,6]);
+    }
+    if ret.end > 0 {
+        var pc = if saved >= 0 { saved+4 } else { first };
+        if ret.released != 0 && ret.released < ret.registers {
+            // Scalar return after leave. The return PC is still at [RSP].
+            dwarf_advance(out,ret.released-pc);
+            out.append([0x0c,7,8,0x08,6]);
+            pc = ret.released;
+        }
+        dwarf_advance(out,ret.registers-pc);
+        out.append([0x09,16,11]); // DW_CFA_register RIP, R11
+        if ret.released > ret.registers {
+            out.append([0x09,6,2]); // DW_CFA_register RBP, RCX
+            dwarf_advance(out,ret.released-ret.registers);
+            out.append([0x0c,7,0,0x08,6]);
+        } else { out.append([0x0e,0]); }
+        dwarf_advance(out,ret.saved-(if ret.released > ret.registers { ret.released } else { ret.registers }));
+        out.append([0x0e,8,0x90,1]); // PC back at CFA - 8
     }
     dwarf_record_end(out,at);
 }

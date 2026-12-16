@@ -11,9 +11,9 @@ root struct GuestDebug {
     frames: u8[>..] = [],
 }
 
-fn guest_x64_frame(d: GuestDebug&, entry: i64, push: i64, epilogue: i64, end: i64, index: u32, line: i64) {
+fn guest_x64_frame(d: GuestDebug&, entry: i64, push: i64, epilogue: i64, end: i64, ret: ReturnSites, index: u32, line: i64) {
     if d.frames.len == 0 { dwarf_x64_cie(d.frames); }
-    dwarf_frame(d.frames,entry,epilogue,push,false);
+    dwarf_frame(d.frames,entry,if ret.end > 0 { ret.end } else { epilogue },push,false,ret);
     d.defs.push(DebugDefinition { entry,entry,entry,push,epilogue,end,index,line });
 }
 
@@ -28,7 +28,7 @@ fn guest_arm_frame(d: GuestDebug&, entry: i64, alloc: i64, size: i64, epilogue: 
     binary::write_u32le(d.frames,0);
     binary::write_u32le(d.frames,(at+4) as u32);
     binary::write_u32le(d.frames,entry as u32);
-    binary::write_u32le(d.frames,(epilogue-entry) as u32);
+    binary::write_u32le(d.frames,(end-entry) as u32);
     d.frames.push(0);
     // a64_frame subtracts the high part first, then the low part.
     dwarf_advance(d.frames,(alloc-entry)/4+1);
@@ -45,8 +45,17 @@ fn guest_arm_frame(d: GuestDebug&, entry: i64, alloc: i64, size: i64, epilogue: 
     d.frames.append([0x41,0x9e]); // X30 at [SP+8]
     dwarf_leb(d.frames,size/8-1);
     d.frames.append([0x41,0x0d,29]); // mov fp, sp
-    dwarf_record_end(d.frames,at);
     let ready = alloc + (if split { 20 } else { 16 });
+    // a64_leave restores FP, LR and finally SP. Between FP and LR
+    // loads, SP is the only stable frame base.
+    dwarf_advance(d.frames,(epilogue-ready)/4+1);
+    d.frames.append([0x0d,31,0x08,29,0x41,0x08,30,0x41,0x0e]);
+    if split {
+        dwarf_leb(d.frames,size&4095);
+        d.frames.append([0x41,0x0e]);
+    }
+    d.frames.push(0);
+    dwarf_record_end(d.frames,at);
     d.defs.push(DebugDefinition { entry,entry,ready,-1,epilogue,end,index,line });
 }
 

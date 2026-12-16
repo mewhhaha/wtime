@@ -2,6 +2,7 @@ namespace waot;
 
 import std;
 import binary;
+import aot.store_dwarf;
 
 // x86-64 GP registers
 let RAX: u8 = 0;
@@ -140,6 +141,7 @@ root struct X64Asm {
     debug_info: bool = false,
     frame_push: i64 = -1,
     frame_end: i64 = 0,
+    returns: ReturnSites = ReturnSites {},
     collect: i64 = -1,
     collect_nested: i64 = -1,
     cold: u8[>..] = [],

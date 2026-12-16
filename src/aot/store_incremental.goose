@@ -4,6 +4,7 @@ import std;
 import binary;
 import types.error;
 import types.features;
+import types.parallel;
 import decode.reader;
 import decode.module;
 import aot.serialized;
@@ -24,6 +25,18 @@ root struct StoreSession {
     next: u8[>..] = [],
     cursor: i64 = 0,
     external: i64 = 0,
+
+    // The parent emits the first run of changed functions while the
+    // other lanes produce relocatable body records, in source order.
+    lanes: i64 = 1,
+    lane: i64 = 0,
+    // blob_open borrows the backing buffer until all lanes join.
+    input: u8[>..] = [],
+    owners: u8[>..] = [],
+    staged: u8[>..] = [],
+    staged_at: i64 = 0,
+    from_workers: i64 = 0,
+
 }
 
 fn session_begin(s: StoreSession&, a: X64Asm&, m: const wdec::Module&, dispatch: i64[>..]&) {
@@ -69,7 +82,7 @@ struct BodyStart {
 // external fixups, return-PC maps and root displacements. Check the
 // complete record before committing a hit to the assembler.
 fn session_reuse(s: StoreSession&, a: X64Asm&, m: const wdec::Module&, i: i64,
-                 label: i64, costs: const u64[:]) -> bool {
+                 label: i64, costs: const u64[:], probe: bool = false) -> bool {
     let b = m.bodies[i];
     var key: u8[>..] = [];
     binary::write_u32le(key,i as u32);
@@ -90,11 +103,16 @@ fn session_reuse(s: StoreSession&, a: X64Asm&, m: const wdec::Module&, i: i64,
     }
     let at = s.next.len;
     wrt::sha256(key,s.next);
-    let p = s.cursor;
-    let data = s.previous[..];
-    s.cursor = data.len;
+    return session_read(s,a,label,at,probe,false);
+}
+
+fn session_read(s: StoreSession&, a: X64Asm&, label: i64, at: i64, probe: bool, staged: bool) -> bool {
+    let p = if staged { s.staged_at } else { s.cursor };
+    let data = if staged { s.staged[..] } else { s.previous[..] };
+    if staged { s.staged_at = data.len; } else { s.cursor = data.len; }
     let header = if s.body_constants { 52 } else { 48 };
-    if data.len-p < header+32 { return false; }
+    let limit = if staged { data.len } else { data.len-32 };
+    if limit-p < header { return false; }
     let n = binary::u32le(data,p+32) as i64;
     let nf = binary::u32le(data,p+36) as i64;
     let nm = binary::u32le(data,p+40) as i64;
@@ -108,9 +126,10 @@ fn session_reuse(s: StoreSession&, a: X64Asm&, m: const wdec::Module&, i: i64,
     let roots = maps+16*nm;
     let pool = roots+4*nr;
     let end = pool+pool_size;
-    if end > data.len-32 { return false; }
-    s.cursor = end;
+    if end > limit { return false; }
+    if staged { s.staged_at = end; } else { s.cursor = end; }
     if n == 0 || data[p..p+32] != s.next[at..] { return false; }
+    if probe { return true; }
     for j in nf {
         let q = fixes+12*j;
         let target = binary::u32le(data,q+4) as i64;
@@ -162,8 +181,58 @@ fn session_reuse(s: StoreSession&, a: X64Asm&, m: const wdec::Module&, i: i64,
     }
     for j in nr { a.roots.push(binary::u32le(data,roots+4*j)); }
     s.next.append(data[p+32..end]);
-    s.reused += 1;
+    if staged { s.from_workers += 1; } else { s.reused += 1; }
     return true;
+}
+
+let BASELINE_JOB: i64 = 0x10000;
+
+// Preflight the cache without appending any text or consuming records.
+// Each secondary lane gets one contiguous run of misses. No lane needs
+// the previous snapshot, and cache hits still go through full validation.
+fn session_spawn(s: StoreSession&, a: X64Asm&, m: const wdec::Module&, flags: i64,
+    workers: i64[>..]&) -> i64 {
+    if s.lane != 0 || s.lanes < 2 || m.bodies.len < 2 { return -1; }
+    let cursor = s.cursor;
+    let head = s.next.len;
+    var dirty: i64 = 0;
+    for i in m.bodies.len {
+        let hit = session_reuse(s,a,m,i,-1,[],true);
+        s.next.resize(head,0);
+        s.owners.push(if hit { 255 } else { 0 });
+        if !hit { dirty += 1; }
+    }
+    s.cursor = cursor;
+    if s.lanes > dirty { s.lanes = dirty; }
+    if s.lanes < 2 { return -1; }
+    var ordinal: i64 = 0;
+    for i in s.owners.len {
+        if s.owners[i] != 0 { continue; }
+        s.owners[i] = ((ordinal*s.lanes)/dirty) as u8;
+        ordinal += 1;
+    }
+    binary::write_u32le(s.input,s.owners.len as u32);
+    s.input.append(s.next[..32]);
+    s.input.append(s.owners);
+    s.input.append(m.bytes);
+    let handle = wtype::spawn_blob_workers(s.input,BASELINE_JOB|flags,s.lanes,workers);
+    if handle <= 0 { s.lanes = 1; }
+    return handle;
+}
+
+fn session_join(s: StoreSession&, workers: const i64[:], handle: i64, head: i64) {
+    var ok = wtype::join_blob_workers(workers);
+    for slot in 1..s.lanes {
+        if !ok { break; }
+        var batch: u8[>..] = [];
+        let size = wtype::blob_take(batch,handle,slot);
+        // The labels, global constant pool and calling convention must
+        // match the parent. Fall back to local emission on any mismatch.
+        ok = size > head && batch.len == size && batch[..head] == s.next[..head];
+        if ok { s.staged.append(batch[head..]); }
+    }
+    let _ = wtype::blob_close(handle);
+    if !ok { s.staged.clear(); }
 }
 
 fn session_save(s: StoreSession&, a: const X64Asm&, b: BodyStart, pool_start: i64 = -1) {

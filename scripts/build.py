@@ -103,17 +103,22 @@ def run(cmd: list[str], cwd: Path = ROOT) -> None:
 
 
 def write_launcher(launcher: Path, elf_name: str) -> None:
-    if elf_name == "wtime-aot.elf":
-        shutil.copyfile(ROOT / "scripts/wtime-aot.sh", launcher)
-    else:
-        signals = "trap '' PIPE\n" if elf_name.startswith("wtime-cli.") else ""
-        launcher.write_text(
-            f"#!/bin/sh\n{signals}"
-            'case "$0" in */*) DIR=${0%/*} ;; *) DIR=. ;; esac\n'
-            f'exec "$DIR/{elf_name}" --allow-files / --allow-env \'*\' -- "$@"\n',
-            encoding="utf-8",
-        )
-    launcher.chmod(launcher.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    # The installed launcher can still be running a previous build.
+    # Publish a complete executable with one same-filesystem rename.
+    with tempfile.TemporaryDirectory(dir=launcher.parent) as directory:
+        staged = Path(directory) / launcher.name
+        if elf_name == "wtime-aot.elf":
+            shutil.copyfile(ROOT / "scripts/wtime-aot.sh", staged)
+        else:
+            signals = "trap '' PIPE\n" if elf_name.startswith("wtime-cli.") else ""
+            staged.write_text(
+                f"#!/bin/sh\n{signals}"
+                'case "$0" in */*) DIR=${0%/*} ;; *) DIR=. ;; esac\n'
+                f'exec "$DIR/{elf_name}" --allow-files / --allow-env \'*\' -- "$@"\n',
+                encoding="utf-8",
+            )
+        staged.chmod(staged.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        staged.replace(launcher)
 
 
 def display_path(path: Path) -> Path:

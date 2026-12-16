@@ -228,8 +228,10 @@ jobs:
             --trace build/aot-traces --oracle "$reference/target/debug/wtime-aot"
           python3 -B scripts/check_native_tables.py .cache/rust-oracle --backend x64 \
             --oracle "$reference/target/debug/wtime-aot"
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends qemu-user
+          # Both tools come from Ubuntu. Ignore unrelated runner repositories.
+          ubuntu=(-o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=-)
+          sudo apt-get "${ubuntu[@]}" update
+          sudo apt-get "${ubuntu[@]}" install -y --no-install-recommends qemu-user
           python3 -B scripts/check_x64_cpu.py --oracle "$reference/target/debug/wtime-aot" --qemu qemu-x86_64
           python3 -B scripts/check_x64_incremental.py --oracle "$reference/target/debug/wtime-aot"
           python3 -B scripts/check_aot_profiles.py --backend x64 \
@@ -367,8 +369,10 @@ jobs:
 
       - name: Run both original ARM64 tests and the linked C probe
         run: |
-          sudo apt-get update
-          sudo apt-get install -y wabt
+          # Both tools come from Ubuntu. Ignore unrelated runner repositories.
+          ubuntu=(-o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=-)
+          sudo apt-get "${ubuntu[@]}" update
+          sudo apt-get "${ubuntu[@]}" install -y wabt
           reference=.cache/rust-oracle/tools/wtime-aot
           (cd "$reference" && cargo build --locked --bin wtime-aot)
           python3 -B scripts/check_aot_matrix.py --trace build/aot-traces --backend aarch64 \

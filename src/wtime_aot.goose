@@ -1,4 +1,5 @@
 import std;
+import binary;
 import os;
 import types.error;
 import types.features;
@@ -250,6 +251,13 @@ fn run_aot_compile(
                 wrt::digest_hex(inc.next,snapshot);
                 snapshot.append(".bin");
                 inc.enabled = true;
+                let jobs = if options.jobs == 0 { 0 } else { waot::x64_parse_jobs(argv[options.jobs]) };
+                if init_export.len == 0 && (jobs > 1 || (jobs == 0 && raw.len >= 131072)) {
+                    inc.lanes = wtype::map_available();
+                    if jobs > 0 && inc.lanes > jobs { inc.lanes = jobs; }
+                    if inc.lanes > 16 { inc.lanes = 16; }
+                    if inc.lanes < 1 { inc.lanes = 1; }
+                }
                 if file_exists(snapshot) { let _ = read_file(snapshot,inc.previous); }
             }
         }
@@ -365,7 +373,7 @@ fn run_aot_compile(
     if env("WTIME_AOT_TIMINGS", raw) && raw == "1" {
         var report: u8[>..] = [];
         if options.incremental {
-            format(report, "wtime-aot x64 baseline: reused=",inc.reused," compiled=",m.bodies.len-inc.reused,"\n");
+            format(report, "wtime-aot x64 baseline: reused=",inc.reused," compiled=",m.bodies.len-inc.reused," workers=",inc.lanes," worker_bodies=",inc.from_workers,"\n");
         }
         format(report, "wtime-aot: validate=", admitting - validating, "ns admit=", emitting - admitting,
             "ns ssa_opt=n/a regalloc=n/a emit=", writing - emitting, "ns link=included-in-emit write=",
@@ -482,8 +490,33 @@ fn run_with_cache(
     run_aot_compile(options, argv, start, backend, native, true, launcher, input_path, cpu, c_opt, init_export, profile, raw, build_out_path, profile_data, pgo, cache_dir, tag[..config_length]);
 }
 
+fn compile_worker(slot: i64, total: i64, input: const u8[:], tag: i64, out: u8[>..]&) -> bool {
+    if (tag&waot::BASELINE_JOB) == 0 { return waot::x64_aot_worker(slot,total,input,tag,out); }
+    if input.len < 36 { return false; }
+    let count = binary::u32le(input,0) as i64;
+    if count > input.len-36 { return false; }
+    let raw = input[36+count..];
+    let feats = wtype::features_all_phase3_core();
+    let limits = wtype::limits_default();
+    var m = wdec::Module {};
+    let ed = wdec::decode_module(raw,feats,limits,m);
+    if !wtype::err_is_ok(ed) || m.bodies.len != count { return false; }
+    let ev = wval::validate_for_codegen(m,feats,limits,false,true);
+    if !wtype::err_is_ok(ev) { return false; }
+    var session = waot::StoreSession { enabled:true,lane:slot,.. };
+    session.next.append(input[4..36]);
+    session.owners.append(input[36..36+count]);
+    var unused: u8[>..] = [];
+    let cdylib = (tag&2) != 0;
+    let err = waot::compile_x64_elf(m,cdylib,(tag&1) != 0,NUMBER_SUPPORT,PROCESS_SUPPORT,null,
+        unused,false,false,false,[],((tag&0xffff)>>2) as i32,&session,cdylib && direct_exports());
+    if !wtype::err_is_ok(err) { return false; }
+    out.append(session.next);
+    return true;
+}
+
 fn main() {
-    if wtype::dispatch_blob_worker(waot::x64_aot_worker) { return; }
+    if wtype::dispatch_blob_worker(compile_worker) { return; }
     let start = clock_ns();
     var argv = args();
     if argv.len==3 && argv[1]=="--host-digest" {

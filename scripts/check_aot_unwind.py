@@ -18,7 +18,18 @@ MODULE = """(module
     i32.const 10 call $sum i32.const 55 i32.ne if unreachable end))"""
 
 
-def trace(tmp, pc, qemu):
+MULTI = """(module
+  (func $sum (param i32) (result i32 i32)
+    local.get 0 if (result i32 i32)
+      local.get 0 i32.const 1 i32.sub call $sum drop
+      local.get 0 i32.add i32.const 42
+    else i32.const 0 i32.const 42 end)
+  (func (export "_start")
+    i32.const 10 call $sum i32.const 42 i32.ne if unreachable end
+    i32.const 55 i32.ne if unreachable end))"""
+
+
+def trace(tmp, pc, qemu, skip=4):
     sock = tmp / "guest.sock"
     sock.unlink(missing_ok=True)
     child = None
@@ -33,7 +44,7 @@ def trace(tmp, pc, qemu):
                 assert child.poll() is None and time.monotonic() < deadline
                 time.sleep(0.01)
             gdb.extend(["-ex", "target remote ./guest.sock"])
-        for cmd in (f"break *{pc:#x}", "ignore 1 4", "continue" if qemu else "run",
+        for cmd in (f"break *{pc:#x}", f"ignore 1 {skip}", "continue" if qemu else "run",
                     "bt 6", "disable 1", "continue"):
             gdb.extend(["-ex", cmd])
         result = subprocess.run(gdb, cwd=tmp, env=dict(os.environ, LC_ALL="C"), timeout=30,
@@ -48,7 +59,14 @@ def trace(tmp, pc, qemu):
             child.wait()
 
 
-def check(tmp, compiler, backend, qemu):
+def instructions(tmp, first, end):
+    cmd = ["gdb", "-nx", "--batch", "-iex", "set debuginfod enabled off",
+           "-ex", f"disassemble {first:#x},{end:#x}", "./guest"]
+    result = subprocess.check_output(cmd, cwd=tmp, text=True, timeout=30)
+    return [(int(a, 16), op) for a, op in re.findall(r"^\s*(0x\w+):\s+(\w+)", result, re.M)]
+
+
+def check(tmp, compiler, backend, qemu, *, goose=False, variant="scalar"):
     guest = tmp / "guest"
     subprocess.run([compiler, tmp / "guest.wasm", "--backend", backend, "--debug-info", "-o", guest],
                    check=True, timeout=30)
@@ -62,13 +80,36 @@ def check(tmp, compiler, backend, qemu):
     assert len(lines) == 2 and len(ranges) >= 2, (compiler, ranges, rows)
     sites = sorted({pc for line, pc in rows if line == lines[0]})
     assert len(sites) >= 2, rows
-    for pc in (sites[0], sites[1]):
-        frames = trace(tmp, pc, qemu)
-        assert len(frames) == 6 and frames[0] == pc, (compiler, backend, frames)
+    def verify(pc, skip):
+        frames = trace(tmp, pc, qemu, skip)
+        assert len(frames) == 6 and frames[0] == pc, (compiler, backend, pc, frames)
         for frame, at in enumerate(frames):
             owners = [start for start, end in ranges if start <= at < end]
             expected_line = lines[int(frame == 5)]
-            assert len(owners) == 1 and (expected_line, owners[0]) in rows, (compiler, frame, at, ranges, rows)
+            assert len(owners) == 1 and (expected_line, owners[0]) in rows, (compiler, frame, at, frames, ranges, rows)
+
+    for pc in sites[:2]:
+        verify(pc, 4)
+    if goose:
+        # All eleven invocations share one normal exit. Skip the six
+        # deepest returns to reach five remaining calls and _start.
+        ops = instructions(tmp, sites[0], min(pc for line, pc in rows if line == lines[1]))
+        assert ops[-1][1] == "ret", ops[-6:]
+        if backend == "x64":
+            cut = next((i for i, (_, op) in enumerate(ops) if op == "leave"), len(ops)-10)
+            tail = ops[cut-1:]
+        else:
+            tail = ops[-(5 if variant == "split" else 4):]
+        for pc, _ in tail:
+            verify(pc, 6)
+        print(f"{compiler} {backend} {variant} checked {len(tail)} return instructions")
+    elif variant == "scalar":
+        # Reference code can have distinct base, recursive and trap exits.
+        # Report its first normal return independently from the entry gate.
+        ops = instructions(tmp, sites[0], min(pc for line, pc in rows if line == lines[1]))
+        pc = next(pc for pc, op in ops if op == "ret")
+        frames = trace(tmp, pc, qemu, 5 if backend == "aarch64" else 6)
+        print(f"Reference {backend} first return at {pc:#x}, frames {list(map(hex, frames))}")
     print(f"{compiler} {backend} unwound five recursive frames and _start at entry and after the prologue")
     return lines
 
@@ -82,14 +123,18 @@ def main():
     with tempfile.TemporaryDirectory() as work:
         tmp = Path(work)
         source = tmp / "guest.wat"
-        source.write_text(MODULE)
-        subprocess.run(["wat2wasm", source], cwd=tmp, check=True)
         targets = [("aarch64" if platform.machine() == "aarch64" else "x64", None)]
         if args.qemu:
             targets.append(("aarch64", args.qemu.resolve()))
         for backend, qemu in targets:
-            reference = check(tmp, args.oracle, backend, qemu)
-            assert check(tmp, args.aot, backend, qemu) == reference
+            variants = {"scalar": MODULE, "multi": MULTI}
+            if backend == "aarch64":
+                variants["split"] = MODULE.replace("    local.get 0 if", "    (local " + "i64 "*520 + ") local.get 0 if")
+            for variant, wat in variants.items():
+                source.write_text(wat)
+                subprocess.run(["wat2wasm", source], cwd=tmp, check=True)
+                reference = check(tmp, args.oracle, backend, qemu, variant=variant)
+                assert check(tmp, args.aot, backend, qemu, goose=True, variant=variant) == reference
 
 
 if __name__ == "__main__":

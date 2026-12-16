@@ -22,13 +22,16 @@ let ENV_KEYS: i32 = 392; // at most 64 explicit environment grants
 let ENVP: i32 = 904;
 let PROGRAM: i32 = 912;
 
-fn host_return(a: X64Asm&, argc: i32, result: bool) {
+fn host_return(a: X64Asm&, argc: i32, result: bool, record: bool = false) {
     x64_pop(a, R11);
+    if record { a.returns.registers = a.code.len; }
     if argc > 0 { x64_add_ri(a, true, RSP, argc * 8); }
     if result { x64_push(a, RAX); }
     x64_push(a, R11);
+    if record { a.returns.saved = a.code.len; }
     if a.exceptions { x64_xor_rr(a,false,R11,R11); }
     x64_ret(a);
+    if record { a.returns.end = a.code.len; }
 }
 
 // Linux clock_gettime. Input RDI is the clock ID, result RAX is nanoseconds.

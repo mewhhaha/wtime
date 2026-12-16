@@ -391,7 +391,7 @@ fn x64_compile_func_body(
                     if incoming > 0 { x64_add_ri(a,true,RSP,incoming); }
                     x64_push(a,RAX);
                     x64_jmp_rel32(a,a.store_finish);
-                } else { host_return(a,incoming/8,true); }
+                } else { host_return(a,incoming/8,true,debug_info); }
                 return wtype::err_ok();
             }
             a.code.resize(start,0);
@@ -1770,15 +1770,17 @@ fn x64_compile_func_body(
             if result_slots == 1 { x64_pop(a, RAX); }
             if v_ep && v_ep.saved_regs.len > 0 { vs_emit_restore_callee(a, v_ep); }
             a.code.push(0xc9); // leave
+            if debug_info { a.returns.released = a.code.len; }
             if no_return_pc {
                 if incoming > 0 { x64_add_ri(a,true,RSP,incoming); }
                 if result_slots == 1 { x64_push(a,RAX); }
-            } else { host_return(a, incoming / 8, result_slots == 1); }
+            } else { host_return(a, incoming / 8, result_slots == 1,debug_info); }
         } else {
             // Copy from high to low addresses in case results overlap the frame.
             if !no_return_pc { x64_mov_rm(a, true, R11, RBP, 8); }
             x64_mov_rm(a, true, RCX, RBP, 0);
             if v_ep && v_ep.saved_regs.len > 0 { vs_emit_restore_callee(a, v_ep); }
+            if debug_info { a.returns.registers = a.code.len; }
             let dest = arg_base + incoming - (result_slots * 8) as i32;
             for i in result_slots {
                 let off = ((result_slots - 1 - i) * 8) as i32;
@@ -1789,9 +1791,12 @@ fn x64_compile_func_body(
             x64_add_ri(a, true, RSP, dest);
             x64_mov_rr(a, true, RBP, RCX);
             if !no_return_pc {
+                if debug_info { a.returns.released = a.code.len; }
                 x64_push(a, R11);
+                if debug_info { a.returns.saved = a.code.len; }
                 if a.exceptions { x64_xor_rr(a,false,R11,R11); }
                 x64_ret(a);
+                if debug_info { a.returns.end = a.code.len; }
             }
         }
     }
@@ -1861,6 +1866,7 @@ fn x64_compile_func(
         else { 3 };
     x64_bind(a, fn_lbl);
     a.frame_push = -1;
+    a.returns = ReturnSites {};
     var recording = false;
     var pgo_mixed = false;
     var pgo_hot = true;
@@ -2747,17 +2753,31 @@ fn compile_x64_emit_all(
         inc.body_constants = true;
         session_begin(inc,a,m,dispatch);
         a.first_local_label = inc.external;
+        let head = inc.next.len;
+        let flags = ((a.isa as i64)<<2)|((cdylib as i64)<<1)|(guards as i64);
+        var workers: i64[>..] = [];
+        var handle = session_spawn(inc,a,m,flags,workers);
         for bi in m.bodies.len {
+            if inc.lane != 0 && inc.owners[bi] != inc.lane { continue; }
             x64_align16(a);
             let label = func_lbls[(m.imported_funcs as i64)+bi];
             if session_reuse(inc,a,m,bi,label,[]) { continue; }
+            if inc.lane == 0 && inc.lanes > 1 && inc.owners[bi] > 0 && inc.owners[bi] != 255 {
+                if handle > 0 { session_join(inc,workers,handle,head); handle = -1; }
+                if session_read(inc,a,label,inc.next.len-32,false,true) { continue; }
+            }
             let base = BodyStart { a.code.len,a.fixups.len,a.safepoints.len,a.roots.len };
             let ro = a.rodata.len;
             let e = x64_compile_func(a,m,bi,func_lbls,traps,grow_guards,dispatch,null,vectors,
                 -1,-1,[],false,-1,slots,segments,0,allocation,fields,false,stack_trap,false,[],false,null,roles);
-            if !wtype::err_is_ok(e) { return e; }
+            if !wtype::err_is_ok(e) {
+                if handle > 0 { session_join(inc,workers,handle,head); }
+                return e;
+            }
             session_save(inc,a,base,ro);
         }
+        if handle > 0 { session_join(inc,workers,handle,head); }
+        if inc.lane != 0 { return wtype::err_ok(); }
         a.first_local_label = 0;
     } else if pb {
         x64_merge_parallel_chunks(a, m, func_lbls, traps, dispatch, pb);
@@ -2795,7 +2815,7 @@ fn compile_x64_emit_all(
             if !wtype::err_is_ok(e) { return e; }
             let dg = debug;
             if debug_info && dg {
-                guest_x64_frame(dg,entry,a.frame_push,a.frame_end,a.code.len,
+                guest_x64_frame(dg,entry,a.frame_push,a.frame_end,a.code.len,a.returns,
                     m.imported_funcs+(bi as u32),m.bodies[bi].body_span.start as i64);
             }
         }
