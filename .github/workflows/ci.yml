@@ -319,6 +319,9 @@ jobs:
           cp build/*.exe build/wtime-conformance.exe.json images/
           python3 -B scripts/build.py --macos-objects --wtime-aot "$HOME/.local/opt/prev-wtime/wtime-aot"
           cp build/*.macos.o images/
+          python3 -B scripts/build.py --macos-objects --backend aarch64 --out-dir build/apple --wtime-aot "$HOME/.local/opt/prev-wtime/wtime-aot"
+          mkdir -p images/arm64
+          cp build/apple/*.macos.o images/arm64/
       - uses: actions/upload-artifact@v4
         with:
           name: goose-images
@@ -379,15 +382,17 @@ jobs:
           cargo +1.99.0 build --locked --manifest-path reference/Cargo.toml -p wtime-cli -p wtime-conformance
           python -B scripts/check_cli.py reference/target/debug --build images
           python -B scripts/check_native_tools.py reference reference/target/debug images
-      - name: Link and compare Intel Mac tools
-        if: matrix.target == 'x86_64-macos'
+      - name: Link and compare native Mac tools
+        if: endsWith(matrix.target, '-macos')
         env:
           PYTHONDONTWRITEBYTECODE: '1'
         run: |
-          python -B scripts/link_macos.py images
+          tools=images
+          if [ "$(uname -m)" = arm64 ]; then tools=images/arm64; fi
+          python -B scripts/link_macos.py "$tools" --arch "$(uname -m)"
           cargo +1.99.0 build --locked --manifest-path reference/Cargo.toml -p wtime-cli -p wtime-conformance
-          python -B scripts/check_cli.py reference/target/debug --build images
-          python -B scripts/check_native_tools.py reference reference/target/debug images
+          python -B scripts/check_cli.py reference/target/debug --build "$tools"
+          python -B scripts/check_native_tools.py reference reference/target/debug "$tools"
       - name: Run raw Preview 1 commands in both ARM64 hosts
         if: matrix.target == 'aarch64-linux'
         run: |

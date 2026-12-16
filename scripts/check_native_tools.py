@@ -1,4 +1,4 @@
-"""Compare the native x64 probe, encoder and WAST reports with Rust."""
+"""Compare the native probe, encoder and WAST reports with Rust."""
 import argparse
 import hashlib
 import json
@@ -84,6 +84,9 @@ def main():
             script.write_bytes(text.encode())
             compare_report(index, name, profile, script)
         print(f"Matched {index} original WAST reports and checked 4 Goose component inputs", flush=True)
+        # Rust invokes fetch_corpus.py even for local fixtures. On POSIX the
+        # .cache component of .cache/../tests must exist before walking "..".
+        (ROOT / ".cache").mkdir(exist_ok=True)
         for suite, profile, expected in SUITES if args.locked else SUITES[:1]:
             data = compare_report(suite, suite, profile, suite)
             assert data["selected"] == data["executed"] == expected, data

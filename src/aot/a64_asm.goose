@@ -38,6 +38,7 @@ struct A64Fixup {
 }
 
 root struct A64Asm {
+    platform_call: i64 = -1,
     spectre: bool = false,
     store_memory: bool = false,
     extra_base: u32 = 80,
@@ -65,7 +66,12 @@ fn a64_emit(a: A64Asm&, w: u32) { a.words.push(w); }
 
 fn a64_ret(a: A64Asm&) { a64_emit(a, 0xD65F03C0); }
 fn a64_nop(a: A64Asm&) { a64_emit(a, 0xD503201F); }
-fn a64_svc0(a: A64Asm&) { a64_emit(a, 0xD4000001); }
+fn a64_svc0(a: A64Asm&) {
+    if a.platform_call < 0 { a64_emit(a,0xd4000001); return; }
+    a64_emit(a,0xf81f0ffe); // str x30,[sp,#-16]!
+    a64_bl(a,a.platform_call);
+    a64_emit(a,0xf84107fe); // ldr x30,[sp],#16
+}
 fn a64_brk(a: A64Asm&) { a64_emit(a, 0xD4200000); }
 
 fn a64_movz(a: A64Asm&, sf64: bool, rd: u32, imm16: u32, hw: u32) {

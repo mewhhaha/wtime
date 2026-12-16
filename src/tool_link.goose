@@ -1,4 +1,4 @@
-// Cross-link the private x64 tool from the bootstrap Wasm.
+// Cross-link the private native tool from the bootstrap Wasm.
 import std;
 import os;
 import types.features;
@@ -7,9 +7,7 @@ import types.error;
 import decode.module;
 import decode.decoder;
 import validate.validator;
-import aot.x64_codegen;
-import aot.pgo;
-import aot.x64_asm;
+import tool_backend;
 import tool_platform;
 let PROCESS = embed_file("process.wasm");
 let NUMBERS = embed_file("numbers.wasm");
@@ -32,14 +30,9 @@ fn main() {
     let limits = wtype::limits_default();
     check(wdec::decode_module(raw,features,limits,m));
     check(wval::validate_for_codegen(m,features,limits));
-    var host = waot::X64Asm {};
     var imports = waot::ToolImports {};
-    waot::tool_prefix(host,imports);
     var image: u8[>..] = [];
-    check(waot::compile_x64_with_linker(m,false,false,NUMBERS,PROCESS,null,image,
-        "","",false,false,false,null,[],2,null,false,host.code) {
-        asm, module, imp, trap, init, functions => -1 as i64
-    });
+    check(waot::tool_compile(m,NUMBERS,PROCESS,imports,image));
     var out: u8[>..] = [];
     if !waot::tool_image(imports,image,out) || !write_file_atomic(argv[2],out) { exit(1); }
 }

@@ -84,6 +84,7 @@ fn a64_options(a: A64Asm&) {
     a64_str64_uoff(a,0,26,ARM_ENVP);
     a64_cmp(a,10,31,0,finish);
     a64_sub_imm(a,true,10,10,1);
+    if a.platform_call >= 0 { a64_b(a,finish); }
     a64_bind(a,again);
     a64_next_arg(a,finish);
     a64_option(a,"--",deny);
@@ -182,7 +183,8 @@ fn a64_process_call(a: A64Asm&, m: const wdec::Module&, imp: wdec::ImportRec,
     lib: const wdec::Module&, labels: const i64[:], trap: i64) -> bool {
     let name = wdec::mod_slice(m,imp.name_span);
     // Only the private linker exports wt_store_* in its embedded helper.
-    let command = starts_with(name,"wt_store_") || name == "wt_preopen" || name == "wt_open" ||
+    let command = (a.platform_call >= 0 && (name == "wt_cli_input" || name == "wt_cli_message")) ||
+        starts_with(name,"wt_store_") || name == "wt_preopen" || name == "wt_open" ||
         name == "wt_mutate" || name == "wt_read" || name == "wt_write" || name == "wt_ctl";
     if !command && !starts_with(name,"gs_os_") && name != "gs_find_any" && name != "gs_find_pair" && name != "gs_trim_memory" {
         return false;
@@ -389,6 +391,8 @@ fn a64_primitive(a: A64Asm&, lib: const wdec::Module&, imp: wdec::ImportRec,
     else if name == "read_buffer" { a64_syscall(a,63); }
     else if name == "sys_read" { a64_process_syscall(a,63,2); }
     else if name == "sys_write" { a64_process_syscall(a,64,2); }
+    else if name == "tool_message" && a.platform_call >= 0 { a64_process_syscall(a,0x7000,2); }
+    else if name == "tool_mkdir" && a.platform_call >= 0 { a64_process_syscall(a,0x7001,1); }
     else if name == "sys_close" { a64_syscall(a,57); }
     else if name == "sys_random" { a64_process_syscall(a,278,1); }
     else if name == "sys_sleep" { a64_process_syscall(a,101,3); }

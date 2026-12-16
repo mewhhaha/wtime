@@ -41,7 +41,7 @@ Raw sandboxed ELF64 binaries live at `build/<tool>.elf` (invoked with `--allow-f
 
 The direct bootstrap has no socket or shutdown signal imports. Its [serve entrypoint](../src/wasi/serve_command.goose) reports the existing signal setup failure without linking the unreachable server. Only the [Linux host](../src/wasi/linux/serve_command.goose) installs the handler and starts the listener. Both use the requested optimization level. On the stream changes, `goosew` v2026.6-2 produced 1,001,838 parameter and result slots across functions and direct calls with the previous layout at `-O1`. The previous x64 compiler limits this to 1,000,000. The separate entrypoints and signature diagnostics brought the direct module to 928,401 slots at `-O2`. Sharing the polling helper in the async harness reduced its direct build from 1,025,075 to 921,996 slots at the same optimization level.
 
-### Windows and Intel Mac command-line tools
+### Windows and Mac command-line tools
 
 On Linux x64, run `python3 -B scripts/build.py --windows` to cross-compile
 `wtime-cli.exe`, `wtime-probe.exe`, `wtime-conformance.exe` and
@@ -52,13 +52,19 @@ and the tool's Wasm into a PE32+ console executable. Only Windows system
 DLLs are imported. Keep the matching `wtime-conformance.exe.json` next to
 the executable for source revision and hash reporting.
 
-For Intel macOS, use `python3 -B scripts/build.py --macos-objects` on
-Linux x64. Copy the four `*.macos.o` files to `build/` on the Mac at the
-same source revision and run `python3 -B scripts/link_macos.py build`.
-The [Goose backend](../src/aot/macos.goose) emits Mach-O objects with
-external calls to Apple's system library. The system linker resolves
-those calls on the Mac. The optional Linux `--sdk` mode uses ld64.lld
-for cross-linking.
+Cross-compile on Linux x64 and link on a Mac at the same source revision.
+Each build produces four `*.macos.o` files. Copy them to the Mac's
+`build/` directory before running the link command.
+
+| Mac | Linux build command | Mac link command |
+| --- | --- | --- |
+| Intel | `python3 -B scripts/build.py --macos-objects` | `python3 -B scripts/link_macos.py build` |
+| Apple Silicon | `python3 -B scripts/build.py --macos-objects --backend aarch64` | `python3 -B scripts/link_macos.py build --arch arm64` |
+
+Both [Intel](../src/aot/macos.goose) and [ARM64](../src/aot/macos_arm.goose)
+tools use the [Mach-O object writer](../src/aot/mach_object.goose).
+The system linker resolves calls to libSystem. On Linux, supply
+`--sdk` to the link command to use ld64.lld for cross-linking.
 
 With Rust `6946bfe6` checked out in `reference`, run on either system
 from the Goose checkout with Python in UTF-8 mode.

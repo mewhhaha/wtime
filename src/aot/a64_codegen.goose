@@ -713,8 +713,13 @@ fn a64_needs_threads(m: const wdec::Module&) -> bool {
 }
 
 fn compile_aarch64_elf(m: const wdec::Module&, cdylib: bool, numbers: const u8[:], process: const u8[:], pgo: Pgo&, out: u8[>..]&, debug_info: bool = false, small: bool = false,
-    spectre: bool = false) -> wtype::Error {
+    spectre: bool = false, platform: const u32[:] = []) -> wtype::Error {
     var a = A64Asm { spectre: spectre, .. };
+    if platform.len != 0 {
+        a.platform_call = a64_new_label(a);
+        a64_bind(a,a.platform_call);
+        a.words.append(platform);
+    }
     if !cdylib { a.extra_base = 8192; }
     if cdylib { a.profile_base = 72; } // after LIB_DEPTH, before the views
     let total_funcs: i64 = wdec::mod_total_funcs(m);

@@ -3,17 +3,7 @@ namespace waot;
 import std;
 import binary;
 import aot.x64_asm;
-import aot.tool_layout;
-
-// Keep the generated tool and its constants in one position-independent
-// section. Only calls to the OS need external branch relocations.
-root struct ToolImports {
-    calls: i64[>..] = [],
-    names: u8[>..] = [],
-    offsets: i64[>..] = [],
-    startup: i64 = 0,
-    guest: i64 = 0,
-}
+import aot.mach_object;
 
 fn mac_call(a: X64Asm&, m: ToolImports&, name: const u8[:]) {
     a.code.push(0xe8);
@@ -168,70 +158,4 @@ fn tool_prefix(a: X64Asm&, m: ToolImports&) {
     m.guest = a.code.len;
     binary::write_u32le(a.code,0);
     x64_patch_fixups_pic(a,0,0,0);
-}
-
-fn tool_image(m: ToolImports&, image: const u8[:], out: u8[>..]&) -> bool {
-    if image.len < 4096 || image.len > 0x7fff0000 || binary::u16le(image,56) != 3 { return false; }
-    let entry = (binary::u64le(image,24) as i64)-0x401000;
-    let size = image.len-4096;
-    let reloc = (320+size+7)& -8;
-    let symbols = reloc + 8*m.calls.len;
-    let strings = symbols + 16*(1+m.calls.len);
-    out.resize(320,0);
-    // MH_OBJECT, CPU_TYPE_X86_64, one code section, build version,
-    // symbol table and dynamic symbol table.
-    tool_patch(out,0,0xfeedfacf);
-    tool_patch(out,4,0x01000007);
-    tool_patch(out,8,3);
-    tool_patch(out,12,1);
-    tool_patch(out,16,4);
-    tool_patch(out,20,280);
-    tool_patch(out,24,0x2000);
-    tool_patch(out,32,0x19);
-    tool_patch(out,36,152);
-    tool_patch(out,64,size);
-    tool_patch(out,72,320);
-    tool_patch(out,80,size);
-    tool_patch(out,88,7);
-    tool_patch(out,92,5);
-    tool_patch(out,96,1);
-    for c,i in "__text" { out[104+i] = c; }
-    for c,i in "__TEXT" { out[120+i] = c; }
-    tool_patch(out,144,size);
-    tool_patch(out,152,320);
-    tool_patch(out,156,4);
-    tool_patch(out,160,reloc);
-    tool_patch(out,164,m.calls.len);
-    tool_patch(out,168,0x400);
-    tool_patch(out,184,0x32);
-    tool_patch(out,188,24);
-    tool_patch(out,192,1);
-    tool_patch(out,196,0xc0000);
-    tool_patch(out,200,0xc0000);
-    tool_patch(out,208,2);
-    tool_patch(out,212,24);
-    tool_patch(out,216,symbols);
-    tool_patch(out,220,m.calls.len+1);
-    tool_patch(out,224,strings);
-    tool_patch(out,228,m.names.len);
-    tool_patch(out,232,11);
-    tool_patch(out,236,80);
-    tool_patch(out,252,1);
-    tool_patch(out,256,1);
-    tool_patch(out,260,m.calls.len);
-    out.append(image[4096..]);
-    tool_patch(out,320+m.guest,entry-(m.guest+4));
-    out.resize(strings,0);
-    tool_patch(out,symbols,1);
-    tool_patch(out,symbols+4,0x10f);
-    tool_patch(out,symbols+8,m.startup);
-    for pos,i in m.calls {
-        let r = reloc+8*(m.calls.len-i-1);
-        tool_patch(out,r,pos);
-        tool_patch(out,r+4,0x2d000000+i+1); // X86_64_RELOC_BRANCH, ext, pcrel
-        tool_patch(out,symbols+16*(i+1),m.offsets[i]);
-        tool_patch(out,symbols+16*(i+1)+4,1);
-    }
-    out.append(m.names);
-    return true;
 }

@@ -228,6 +228,8 @@ def build_goose(goosew: str, src: str, flags: list[str], *, runner: bool = False
         shutil.copyfile(ROOT / src, entry)
         if src == "src/tool_link.goose":
             shutil.copyfile(ROOT / "src/aot" / f"{tool_os}.goose", stage / "tool_platform.goose")
+            backend = "a64" if tool_os == "macos_arm" else "x64"
+            shutil.copyfile(ROOT / "src/aot" / f"tool_{backend}.goose", stage / "tool_backend.goose")
         for library in ("numbers", "process"):
             source = stage / f"{library}.goose"
             shutil.copyfile(ROOT / "src/aot/support" / source.name, source)
@@ -390,7 +392,7 @@ def main() -> int:
     )
     cross = parser.add_mutually_exclusive_group()
     cross.add_argument("--macos-objects", action="store_true",
-                       help="Cross-compile Intel Mac tool objects for scripts/link_macos.py")
+                       help="Cross-compile Mac tool objects for scripts/link_macos.py")
     cross.add_argument("--windows", action="store_true",
                         help="Cross-link the x64 Windows tools on Linux using the previous x64 bootstrap")
     parser.add_argument("--opcode-coverage", action="store_true",
@@ -405,11 +407,13 @@ def main() -> int:
         return 0
 
     tool_os = "windows" if args.windows else "macos" if args.macos_objects else ""
+    if args.macos_objects and args.backend == "aarch64":
+        tool_os = "macos_arm"
     if tool_os:
         supported = ["wtime-cli", "wtime-component", "wtime-conformance", "wtime-probe"]
         if args.target and not set(args.target).issubset(supported):
             parser.error(f"{tool_os} supports " + ", ".join(supported))
-        if args.backend != "x64" or sys.platform != "linux" or platform.machine() != "x86_64":
+        if (args.windows and args.backend != "x64") or sys.platform != "linux" or platform.machine() != "x86_64":
             parser.error(f"{tool_os} requires the Linux x64 bootstrap")
         args.target = args.target or supported
     out_dir = ROOT / args.out_dir
@@ -421,7 +425,7 @@ def main() -> int:
     linux_x64 = args.backend == "x64" and sys.platform == "linux" and platform.machine() == "x86_64"
     if not linux_x64 or tool_os:
         native_hosts.clear()
-    arm_store = args.backend == "aarch64" and sys.platform == "linux" and platform.machine() == "x86_64"
+    arm_store = not tool_os and args.backend == "aarch64" and sys.platform == "linux" and platform.machine() == "x86_64"
     if arm_store:
         native_hosts.add("wtime-wasi-run")
     if args.target:

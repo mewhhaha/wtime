@@ -10,6 +10,7 @@ from build import write_conformance_manifest
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
+    parser.add_argument("--arch", choices=["x86_64", "arm64"], default="x86_64")
     parser.add_argument("--sdk", type=Path, help="SDK root for ld64.lld on Linux")
     args = parser.parse_args()
     if args.sdk:
@@ -24,7 +25,7 @@ def main():
         parser.error("no macOS objects in the specified directory")
     for obj in objects:
         tool = obj.with_name(obj.name.removesuffix(".macos.o"))
-        subprocess.run([linker, "-arch", "x86_64", "-platform_version", "macos", "12.0", "12.0",
+        subprocess.run([linker, "-arch", args.arch, "-platform_version", "macos", "12.0", "12.0",
                         "-syslibroot", sdk, "-lSystem", "-e", "_main", "-o", tool, obj], check=True)
         if tool.name == "wtime-conformance":
             write_conformance_manifest(tool)
