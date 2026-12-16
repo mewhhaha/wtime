@@ -348,7 +348,7 @@ jobs:
           WTIME_AOT_BIN="$HOME/.local/opt/prev-wtime/wtime-aot" python3 -B scripts/check_arm_runner.py --build-poll images/poll.elf
           python3 -B scripts/build.py --windows --wtime-aot "$HOME/.local/opt/prev-wtime/wtime-aot"
           cp build/*.exe build/wtime-conformance.exe.json images/
-          for guest in clock random io; do
+          for guest in clock random io files links; do
             wat2wasm "tests/fixtures/native-wasi/$guest.wat" -o "images/wasi-$guest.wasm"
           done
           python3 -B scripts/build.py --macos-objects --wtime-aot "$HOME/.local/opt/prev-wtime/wtime-aot"

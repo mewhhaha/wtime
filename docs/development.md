@@ -73,13 +73,26 @@ with an empty environment. Windows builds omit the direct host. The Rust
 reference at `6946bfe6` uses Unix-only path and argument conversions in
 `tools/wtime-goose` and fails to compile for `x86_64-pc-windows-gnu`.
 
-On both platforms `wtime-wasi` interprets Preview 1 commands. It rejects
-`--dir` because directory mounts currently use the Linux host. To compare
-clocks, random bytes, Unicode arguments, binary pipes, EOF and exit status,
-prepare the guests with WABT and run the comparison on the target OS.
+On both platforms `wtime-wasi` interprets Preview 1 commands. Pass
+`--dir HOST[::GUEST]` or `--ro-dir HOST[::GUEST]` for writable or read-only
+directory mounts. The [path walker](../src/wasi/tool/command_platform.goose)
+retains ancestor handles during traversal. Relative links can name an
+ancestor inside the mount. Each host opens one path component at a time
+relative to the current directory handle. Windows uses
+[NtCreateFile](https://learn.microsoft.com/en-us/windows/win32/api/winternl/nf-winternl-ntcreatefile)
+and [NtQueryDirectoryFile](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntquerydirectoryfile).
+The [Mac adapter](../src/wasi/darwin/file_platform.goose) uses libSystem
+and the Darwin [directory entry layout](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/sys/dirent.h).
+Those imports belong to the private tool linker.
+
+The comparison checks guest results and the resulting files for positional
+I/O, timestamps, Unicode names, read-only grants, directory listing,
+renames, relative symlinks, loops, hard links and parent traversal. It
+also compares clocks, random bytes, Unicode arguments, binary pipes, EOF
+and exit status. Prepare the guests with WABT and run on the target OS.
 
 ```sh
-for guest in clock random io; do
+for guest in clock random io files links; do
     wat2wasm "tests/fixtures/native-wasi/$guest.wat" -o "build/wasi-$guest.wasm"
 done
 cargo build --locked --manifest-path reference/tools/wtime-wasi-host/Cargo.toml --bin wtime-wasi-run

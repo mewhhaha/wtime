@@ -35,3 +35,18 @@ export fn gs_os_make_dir(ptr: i64, len: i64) -> i32 {
     for i in len { if path[i] == 0 { return 0; } }
     return if tool_mkdir(path) == 0 { 1 } else { gs_os_is_dir(ptr,len) };
 }
+
+// Trusted tool helpers only. The installed AOT compiler never exports
+// these primitives to the modules processed by the tools.
+extern fn host_tool_address(offset: i64) -> i64;
+extern fn host_tool_call(slot: i64, args: i64) -> i64;
+
+export fn wt_tool_address(ptr: i64, size: i64) -> i64 {
+    guest_check(ptr,size);
+    return host_tool_address(ptr);
+}
+
+export fn wt_tool_call(slot: i64, ptr: i64) -> i64 {
+    guest_check(ptr,96);
+    return host_tool_call(slot,host_tool_address(ptr));
+}

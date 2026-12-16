@@ -413,11 +413,11 @@ fn file_call(ctx: Preview2&, s: const wrt::Store&, inst: wcomp::ComponentInstanc
         rc = tmp;
         if tmp >= 0 {
             if id == FS_READLINK {
+                var link: u8[4096] = [0;4096];
+                rc = native_readlink(fd,wcomp::byte_contents(inst,args[index]),tmp,link);
                 let start = inst.bytes.len;
-                inst.bytes.resize(start+4096, 0);
-                rc = native_read(inst.bytes[start..], tmp, 0, 2);
+                if rc >= 0 { inst.bytes.append(link[..rc]); }
                 if rc >= 0 {
-                    inst.bytes.resize(start+rc, 0);
                     if rc > 0 && inst.bytes[start] == '/' { rc = -1; }
                     else if !wdec::is_valid_utf8(inst.bytes[start..]) { rc = -84; }
                     else {

@@ -3,6 +3,7 @@ namespace waot;
 import std;
 import aot.a64_asm;
 import aot.mach_object;
+import platform.files;
 
 fn mac_call(a: A64Asm&, m: ToolImports&, name: const u8[:]) {
     m.calls.push(4*a.words.len);
@@ -39,6 +40,30 @@ fn tool_prefix(a: A64Asm&, m: ToolImports&) {
     let result = a64_new_label(a);
     let integer = a64_new_label(a);
     let done = a64_new_label(a);
+    if m.platform {
+        let skip = a64_new_label(a);
+        a64_mov_imm64(a,9,0x7003);
+        a64_cmp(a,8,9,1,skip);
+        a64_mov_rr(a,true,10,0);
+        a64_mov_rr(a,true,11,1);
+        for i in 8 { a64_ldr64_uoff(a,i as u32,11,(8*i) as u32); }
+        for name,i in wosapi::DARWIN {
+            let next = a64_new_label(a);
+            a64_mov_imm64(a,9,i as u64);
+            a64_cmp(a,10,9,1,next);
+            // Variadic arguments on Apple Silicon travel on the stack.
+            if i == wosapi::DARWIN_openat { a64_str64_uoff(a,3,31,0); }
+            if i == wosapi::DARWIN_fcntl { a64_str64_uoff(a,2,31,0); }
+            mac_call(a,m,name);
+            let wide = i == wosapi::DARWIN_pread || i == wosapi::DARWIN_pwrite || i == wosapi::DARWIN_lseek ||
+                       i == wosapi::DARWIN_write || i == wosapi::DARWIN_readlinkat || i == wosapi::DARWIN_getdirentries64;
+            a64_b(a,if wide { result } else { integer });
+            a64_bind(a,next);
+        }
+        a64_mov_imm64(a,0,0xffffffffffffffff);
+        a64_b(a,done);
+        a64_bind(a,skip);
+    }
     let calls: u64[14] = [94,63,64,57,101,113,222,215,226,437,80,0x7000,0x7001,278];
     for nr in calls {
         let next = a64_new_label(a);

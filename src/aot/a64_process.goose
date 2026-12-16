@@ -199,7 +199,8 @@ fn a64_process_call(a: A64Asm&, m: const wdec::Module&, imp: wdec::ImportRec,
     lib: const wdec::Module&, labels: const i64[:], trap: i64) -> bool {
     let name = wdec::mod_slice(m,imp.name_span);
     // Only the private linker exports wt_store_* in its embedded helper.
-    let command = (a.platform_call >= 0 && (name == "wt_cli_input" || name == "wt_cli_message")) ||
+    let command = (a.platform_call >= 0 && (name == "wt_cli_input" || name == "wt_cli_message" ||
+        name == "wt_tool_address" || name == "wt_tool_call")) ||
         name == "wt_tls_pair" || name == "wt_tls_address" || name == "wt_tls_call" || starts_with(name,"wt_store_") || name == "wt_cache_dir" || name == "wt_cache_entry" ||
         name == "wt_preopen" || name == "wt_open" || name == "wt_shutdown_fd" ||
         name == "wt_pool" || name == "wt_cancel_worker" || name == "wt_request_worker" ||
@@ -342,7 +343,8 @@ fn a64_primitive(a: A64Asm&, lib: const wdec::Module&, imp: wdec::ImportRec,
     if name == "guest_copy" || name == "guest_store" || name == "guest_check" || name == "read_guest_stdin" {
         a64_guest_access(a,name,trap);
     } else if name == "host_tls_call" { a64_host_tls(a,trap); }
-    else if name == "host_tls_address" {
+    else if name == "host_tool_call" && a.platform_call >= 0 { a64_process_syscall(a,0x7003,0); }
+    else if name == "host_tls_address" || (name == "host_tool_address" && a.platform_call >= 0) {
         a64_ldr64_uoff(a,3,26,0);
         a64_add_rr(a,true,0,0,3);
     } else if name == "guest_append" || name == "append_buffer" {

@@ -8,6 +8,7 @@ import aot.tool_layout;
 // section. Only calls to the OS need external branch relocations.
 root struct ToolImports {
     host_env: bool = false,
+    platform: bool = false,
     arm: bool = false,
     calls: i64[>..] = [],
     names: u8[>..] = [],

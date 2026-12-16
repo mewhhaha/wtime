@@ -4,6 +4,7 @@ import std;
 import binary;
 import aot.x64_asm;
 import aot.mach_object;
+import platform.files;
 
 fn mac_call(a: X64Asm&, m: ToolImports&, name: const u8[:]) {
     a.code.push(0xe8);
@@ -37,6 +38,31 @@ fn tool_prefix(a: X64Asm&, m: ToolImports&) {
     let message = x64_new_label(a);
     let mkdir = x64_new_label(a);
     let random = x64_new_label(a);
+    if m.platform {
+        let skip = x64_new_label(a);
+        x64_cmp_ri(a,false,RAX,0x10003);
+        x64_jcc(a,CC_NE,skip);
+        x64_mov_rr(a,true,R10,RDI);
+        x64_mov_rr(a,true,R11,RSI);
+        let regs: u8[6] = [RDI,RSI,RDX,RCX,R8,R9];
+        for r,i in regs { x64_mov_rm(a,true,r,R11,8*(i as i32)); }
+        for name,i in wosapi::DARWIN {
+            let next = x64_new_label(a);
+            x64_cmp_ri(a,true,R10,i as i32);
+            x64_jcc(a,CC_NE,next);
+            x64_xor_rr(a,false,RAX,RAX);
+            if i == wosapi::DARWIN_fstat { mac_call(a,m,"_fstat$INODE64"); }
+            else if i == wosapi::DARWIN_fstatat { mac_call(a,m,"_fstatat$INODE64"); }
+            else { mac_call(a,m,name); }
+            let wide = i == wosapi::DARWIN_pread || i == wosapi::DARWIN_pwrite || i == wosapi::DARWIN_lseek ||
+                       i == wosapi::DARWIN_write || i == wosapi::DARWIN_readlinkat || i == wosapi::DARWIN_getdirentries64;
+            x64_jmp(a,if wide { result } else { integer });
+            x64_bind(a,next);
+        }
+        x64_mov_ri64(a,RAX,0xffffffffffffffff);
+        x64_jmp(a,done);
+        x64_bind(a,skip);
+    }
     let numbers: i32[9] = [5,9,60,228,231,437,0x10000,0x10001,318];
     let targets: i64[9] = [stat,alloc,quit,clock,quit,open,message,mkdir,random];
     for n,i in numbers {

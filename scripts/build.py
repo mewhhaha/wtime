@@ -277,6 +277,9 @@ def build_host(goosew: str, flags: list[str], entrypoint: str, *, linux: bool, a
             elif directory.is_dir() and directory.name != "wasi":
                 (stage / directory.name).symlink_to(directory, target_is_directory=True)
         (stage / "wasi").mkdir()
+        if tool:
+            family = "windows" if windows else "darwin"
+            (stage / "wasi/file_platform.goose").symlink_to(ROOT / f"src/wasi/{family}/file_platform.goose")
         for source in (ROOT / "src/wasi").glob("*.goose"):
             selected = source.parent / "linux" / source.name if linux else source
             if tool:

@@ -2,6 +2,8 @@ namespace wwasi;
 
 import os;
 
+let WINDOWS_PATHS = false;
+
 fn system_time_ns(id: u32, origin: u64) -> u64 {
     if id == 0 { return time_ns() as! u64; }
     return (clock_ns() as! u64) - origin;

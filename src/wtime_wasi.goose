@@ -1,5 +1,4 @@
 import std;
-import wasi.mount_policy;
 import decode.module;
 import os;
 import types.error;
@@ -14,11 +13,7 @@ import wasi.native;
 fn main() {
     let argv = args();
     if argv.len < 2 {
-        if wwasi::ALLOW_MOUNTS {
-            write_stdout("usage: wtime-wasi [--dir DIR] module.wasm [-- args...]\n");
-        } else {
-            write_stdout("usage: wtime-wasi module.wasm [-- args...]\n");
-        }
+        write_stdout("usage: wtime-wasi [--dir HOST[::GUEST]] [--ro-dir HOST[::GUEST]] module.wasm [-- args...]\n");
         exit(0);
     }
 
@@ -46,19 +41,33 @@ fn main() {
             idx += 1;
             continue;
         }
-        if !after_sep && a == "--dir" && idx + 1 < argv.len {
-            let dir = argv[idx+1];
-            if !wwasi::ALLOW_MOUNTS {
-                write_stderr("wtime-wasi: directory mounts are unavailable in this build\n");
-                exit(1);
+        let readonly = a == "--ro-dir" || (a.len >= 9 && a[..9] == "--ro-dir=");
+        if !after_sep && (a == "--dir" || (a.len >= 6 && a[..6] == "--dir=") || readonly) {
+            var start: i64 = 0;
+            if a == "--dir" || a == "--ro-dir" {
+                idx += 1;
+                if idx >= argv.len { write_stderr("wtime-wasi: missing mount path\n"); exit(1); }
+            } else { start = if readonly { 9 } else { 6 }; }
+            let spec = argv[idx][start..];
+            var split = spec.len;
+            var at: i64 = 0;
+            for k in spec.len {
+                if spec[k] == ':' && k+1 < spec.len && spec[k+1] == ':' {
+                    split = k;
+                    at = k+2;
+                    break;
+                }
             }
+            let dir = spec[..split];
+            let guest = spec[at..];
+            if dir.len == 0 || guest.len == 0 { write_stderr("wtime-wasi: empty mount path\n"); exit(1); }
             let fd = wwasi::native_preopen(dir);
-            if fd == -38 { wwasi::wasi_add_preopen(store, dir); }
-            else if !wwasi::p1_preopen(files, fd, dir, true) {
+            if fd == -38 { wwasi::wasi_add_preopen(store, guest); }
+            else if !wwasi::p1_preopen(files, fd, guest, !readonly) {
                 write_stderr("wtime-wasi: failed to preopen directory\n");
                 exit(1);
             }
-            idx += 2;
+            idx += 1;
             continue;
         }
         if mod_path.len == 0 && !after_sep {

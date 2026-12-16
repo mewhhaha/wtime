@@ -32,6 +32,9 @@ fn main() {
     check(wdec::decode_module(raw,features,limits,m));
     check(wval::validate_for_codegen(m,features,limits));
     var imports = waot::ToolImports { host_env: inherit, .. };
+    for imp in m.imports {
+        if wdec::mod_slice(m,imp.name_span) == "wt_tool_call" { imports.platform = true; }
+    }
     var image: u8[>..] = [];
     check(waot::tool_compile(m,NUMBERS,PROCESS,imports,image));
     var out: u8[>..] = [];

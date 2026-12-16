@@ -2,6 +2,8 @@ namespace wwasi;
 
 extern fn windows_clock(id: u64) -> u64 = "wt_windows_clock";
 
+let WINDOWS_PATHS = true;
+
 fn system_time_ns(id: u32, origin: u64) -> u64 {
     let _ = origin;
     return windows_clock(id);

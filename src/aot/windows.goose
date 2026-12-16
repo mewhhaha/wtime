@@ -4,21 +4,23 @@ import std;
 import binary;
 import aot.x64_asm;
 import aot.tool_layout;
+import platform.files;
 
 // Private host for the trusted, statically linked tools. Guest Wasm runs
 // inside the tool's interpreter and has no access to these imports.
 root struct ToolImports {
     host_env: bool = false,
+    platform: bool = false,
     calls: i64[>..] = [],
     names: u8[>..] = [],
     offsets: i64[>..] = [],
-    crypto: i64 = 0,
-    shell: i64 = 0,
+    libraries: u8[>..] = [],
     startup: i64 = 0,
     guest: i64 = 0,
 }
 
-fn win_call(a: X64Asm&, w: ToolImports&, name: const u8[:]) {
+fn win_call(a: X64Asm&, w: ToolImports&, name: const u8[:], lib: u8 = 0) {
+    w.libraries.push(lib);
     a.code.append([0xff,0x15]); // call [rip + IAT slot]
     w.calls.push(a.code.len);
     binary::write_u32le(a.code,0);
@@ -153,6 +155,29 @@ fn win_dispatch(a: X64Asm&, w: ToolImports&) {
     let close = x64_new_label(a);
     let read = x64_new_label(a);
     let write = x64_new_label(a);
+    if w.platform {
+        let skip = x64_new_label(a);
+        x64_cmp_ri(a,false,RAX,0x10003);
+        x64_jcc(a,CC_NE,skip);
+        // RDI selects a fixed import. RSI points to twelve checked words.
+        // Leave the 32-byte shadow space and saved XMM registers intact.
+        for i in 4..12 {
+            x64_mov_rm(a,true,RAX,RSI,8*(i as i32));
+            x64_mov_mr(a,true,RSP,8*(i as i32),RAX);
+        }
+        let regs: u8[4] = [RCX,RDX,R8,R9];
+        for r,i in regs { x64_mov_rm(a,true,r,RSI,8*(i as i32)); }
+        for name,i in wosapi::WINDOWS {
+            let next = x64_new_label(a);
+            x64_cmp_ri(a,true,RDI,i as i32);
+            x64_jcc(a,CC_NE,next);
+            win_call(a,w,name,if i >= wosapi::NTDLL { 3 } else { 0 });
+            x64_jmp(a,done);
+            x64_bind(a,next);
+        }
+        x64_jmp(a,fail);
+        x64_bind(a,skip);
+    }
     let numbers: i32[11] = [0,1,3,5,9,10,11,60,228,231,437];
     let targets: i64[11] = [read,write,close,stat,alloc,protect,release,quit,clock,quit,open];
     for n,i in numbers {
@@ -214,8 +239,7 @@ fn win_dispatch(a: X64Asm&, w: ToolImports&) {
     x64_mov_rr(a,true,RDX,RDI);
     x64_mov_rr(a,false,R8,RSI);
     x64_mov_ri32(a,R9,2); // BCRYPT_USE_SYSTEM_PREFERRED_RNG
-    w.crypto = w.calls.len;
-    win_call(a,w,"BCryptGenRandom");
+    win_call(a,w,"BCryptGenRandom",2);
     x64_test_rr(a,false,RAX,RAX);
     x64_jcc(a,CC_NE,fail);
     x64_mov_rr(a,false,RAX,RSI);
@@ -384,8 +408,7 @@ fn win_start(a: X64Asm&, w: ToolImports&) {
     win_call(a,w,"GetCommandLineW");
     x64_mov_rr(a,true,RCX,RAX);
     x64_lea_disp(a,RDX,RSP,64);
-    w.shell = w.calls.len;
-    win_call(a,w,"CommandLineToArgvW");
+    win_call(a,w,"CommandLineToArgvW",1);
     let fail = x64_new_label(a);
     let next_arg = x64_new_label(a);
     let done = x64_new_label(a);
@@ -459,11 +482,13 @@ fn tool_image(w: ToolImports&, image: const u8[:], out: u8[>..]&) -> bool {
     let size = binary::u64le(image,176+32) as i64;
     if ro != ((4096+text+4095)& -4096) || ro+size > image.len { return false; }
     let data = (ro+size+4095)& -4096;
-    let ilt = data+80;
-    let table = 8*(w.calls.len+3);
+    let libs: i64 = if w.platform { 4 } else { 3 };
+    let directory = (libs+1)*20;
+    let ilt = data+((directory+7)& -8);
+    let table = 8*(w.calls.len+libs);
     let iat = ilt+table;
     let dlls = iat+table;
-    let names = dlls+48;
+    let names = dlls+16*libs;
     let reloc = (names+w.names.len+3)& -4;
     let total = (reloc+12+4095)& -4096;
     out.resize(4096,0);
@@ -495,7 +520,7 @@ fn tool_image(w: ToolImports&, image: const u8[:], out: u8[>..]&) -> bool {
     tool_patch(out,opt+96,4096);
     tool_patch(out,opt+108,16);
     tool_patch(out,opt+120,data);
-    tool_patch(out,opt+124,80);
+    tool_patch(out,opt+124,directory);
     tool_patch(out,opt+152,reloc);
     tool_patch(out,opt+156,12);
     tool_patch(out,opt+208,iat);
@@ -506,30 +531,22 @@ fn tool_image(w: ToolImports&, image: const u8[:], out: u8[>..]&) -> bool {
     tool_patch(out,reloc,4096);
     tool_patch(out,reloc+4,12);
     // Each DLL needs a zero-terminated list of lookup and address slots.
-    // The two single-import DLLs follow all kernel32 entries.
-    let shell = w.calls.len-1;
-    let crypto = shell+2;
-    let starts: i64[3] = [0,shell,crypto];
-    for slot,i in starts {
-        let start = slot*8;
-        tool_patch(out,data+20*i,ilt+start);
-        tool_patch(out,data+20*i+12,dlls+16*i);
-        tool_patch(out,data+20*i+16,iat+start);
-        let dll = if i == 0 { "kernel32.dll" } else if i == 1 { "shell32.dll" } else { "bcrypt.dll" };
-        for c,j in dll { out[dlls+16*i+j] = c; }
-    }
+    let dlls_names: const u8[:][4] = ["kernel32.dll","shell32.dll","bcrypt.dll","ntdll.dll"];
     for c,i in w.names { out[names+i] = c; }
-    for pos,i in w.calls {
-        var ix = i;
-        if i == w.shell { ix = shell; }
-        else if i == w.crypto { ix = crypto; }
-        else {
-            if i > w.crypto { ix -= 1; }
-            if i > w.shell { ix -= 1; }
+    var start: i64 = 0;
+    for lib in libs {
+        tool_patch(out,data+20*lib,ilt+start);
+        tool_patch(out,data+20*lib+12,dlls+16*lib);
+        tool_patch(out,data+20*lib+16,iat+start);
+        for c,j in dlls_names[lib] { out[dlls+16*lib+j] = c; }
+        for pos,i in w.calls {
+            if w.libraries[i] != lib { continue; }
+            tool_patch(out,ilt+start,names+w.offsets[i]);
+            tool_patch(out,iat+start,names+w.offsets[i]);
+            tool_patch(out,4096+pos,iat+start-(4096+pos+4));
+            start += 8;
         }
-        tool_patch(out,ilt+8*ix,names+w.offsets[i]);
-        tool_patch(out,iat+8*ix,names+w.offsets[i]);
-        tool_patch(out,4096+pos,iat+8*ix-(4096+pos+4));
+        start += 8;
     }
     tool_patch(out,4096+w.guest,entry-(4096+w.guest+4));
     return true;

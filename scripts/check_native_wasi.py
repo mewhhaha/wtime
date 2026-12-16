@@ -5,6 +5,7 @@ from pathlib import Path
 import struct
 import subprocess
 import time
+import tempfile
 
 from check_cli import cli_command
 
@@ -13,7 +14,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("reference", type=Path, help="Rust wtime-wasi-run executable")
     parser.add_argument("host", type=Path, help="Goose wtime-wasi executable")
-    parser.add_argument("images", type=Path, help="directory with the three compiled wasi-*.wasm files")
+    parser.add_argument("images", type=Path, help="directory with the compiled wasi-*.wasm files")
     parser.add_argument("--wine", action="store_true")
     args = parser.parse_args()
     windows = args.wine or os.name == "nt"
@@ -49,10 +50,42 @@ def main():
             result = run(host, "io", "--", argument, data=data)
             assert result == (7, data, argument.encode()), (host, result)
     assert resolutions[0] == resolutions[1], resolutions
-    result = run(args.host, "clock", flags=("--dir", "."))
-    assert result == (1, b"", b"wtime-wasi: directory mounts are unavailable in this build\n"), result
     print("Both hosts passed four clocks, random_get, arguments, binary stdio, EOF and exit status")
-    print("Goose rejected unavailable directory mounts")
+    for case in ("files", "links"):
+        outputs = []
+        for host in (args.reference, args.host):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve() / "granted"
+                root.mkdir()
+                outside = root.parent / "outside"
+                outside.write_bytes(b"sentinel")
+                if case == "links":
+                    (root / "sub").mkdir()
+                    (root / "seed").write_bytes(b"local")
+                base = cli_command(host, [root], args.wine)[-1]
+                status, output, err = run(host, case, flags=("--dir", f"{base}::data", "--ro-dir", f"{base}::read"))
+                assert (status, err) == (0, b""), (host, status, err)
+                assert outside.read_bytes() == b"sentinel"
+                if case == "files":
+                    values = struct.unpack("<29I", output)
+                    assert values[0:4] == (0, int.from_bytes(b"data", "little"), 0, 20), (host, values)
+                    assert values[4:14] == (0, 0, 12, 0, 0, 0, 0, 4, 5, 1700000000), (host, values)
+                    assert values[14:17] == (0, 4, int.from_bytes(b"ello", "little")), (host, values)
+                    assert values[17:24] == (0, 0, 0, 0, 0, 0, 29), (host, values)
+                    assert values[24:] == (int.from_bytes(b"fina", "little"), 76, 44, 54, 76), (host, values)
+                    assert list(root.iterdir()) == [root / "final"]
+                    assert (root / "final").read_bytes() == b"hello"
+                else:
+                    values = struct.unpack("<14I", output)
+                    assert values[:3] == (0, 0, 7), (host, values)
+                    assert values[4:] == (0, 76, 0, 0, 76, 32, 0, 0, 0, 0), (host, values)
+                    link = root / "link"
+                    assert not link.is_symlink() and link.samefile(root / "seed"), (host, values)
+                    assert link.read_bytes() == b"local"
+                    assert not list((root / "sub").iterdir()) and not (root / "loop").is_symlink()
+                outputs.append(values)
+        assert outputs[0] == outputs[1], (case, outputs)
+        print(f"Preview 1 {case} matched {len(outputs[0])} results and on-disk effects")
 
 
 if __name__ == "__main__":

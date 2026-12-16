@@ -8,6 +8,7 @@ import types.error;
 import decode.reader;
 import runtime.store;
 import wasi.native;
+import wasi.host_system;
 import wasi.directory;
 import wasi.clock;
 import wasi.errors;
@@ -148,6 +149,11 @@ fn p1_path(s: const wrt::Store&, mem: u32, ptr: u64, n: u64, path: u8[>..]&, lit
     let e = wrt::mem_read_slice(s, mem, ptr, n, path);
     if !wtype::err_is_ok(e) { return ERRNO_FAULT; }
     if !wdec::is_valid_utf8(path) { return 25; }
+    if WINDOWS_PATHS {
+        for i in path.len { if path[i] == 92 { path[i] = '/'; } }
+        if path.len >= 2 && path[1] == ':' &&
+            ((path[0] >= 'a' && path[0] <= 'z') || (path[0] >= 'A' && path[0] <= 'Z')) { return ERRNO_NOTCAPABLE; }
+    }
     if literal { return 0; }
     if path.len == 0 { return ERRNO_NOENT; }
     if path[0] == '/' { return ERRNO_NOTCAPABLE; }
@@ -377,7 +383,7 @@ fn p1_path_op(files: Preview1Files&, s: wrt::Store&, mem: u32, f: P1File, op: u3
         } else if at { code = p1_metadata(s, mem, fd, a[4]); }
         else {
             var buf: u8[4096] = [0; 4096];
-            let size = native_read(buf, fd, 0, 2);
+            let size = native_readlink(f.fd,path,fd,buf);
             if !wrt::mem_check_range(s, mem, a[3], a[4]) { code = ERRNO_FAULT; }
             else if size < 0 { code = p1_errno(size); }
             else if buf[0] == '/' { code = ERRNO_NOTCAPABLE; }
