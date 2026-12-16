@@ -310,7 +310,7 @@ def link_linux_host(goosew: str, prev_aot: str, compiler_hash: str, cache_dir: P
 
 
 def build_c_library(goosew: str, prev_aot: str, opt: str, cache_dir: Path, dest: Path,
-                    *, entrypoint: str = "c_api_linux.goose") -> None:
+                    *, entrypoint: str = "c_api_linux.goose", scalar: Path | None = None) -> None:
     # Keep both the native-pointer imports and the tool that links them
     # private. The shipped wtime-aot has no resolver for these imports.
     # Give the library enough virtual space for a 256 MiB native
@@ -331,6 +331,10 @@ def build_c_library(goosew: str, prev_aot: str, opt: str, cache_dir: Path, dest:
         linker.chmod(0o700)
         run([str(linker), "--allow-files", "/", "--", str(library), str(dest)])
         dest.chmod(0o644)
+        if scalar is not None:
+            compat = dest.with_name("libwtime_scalar.so")
+            run([str(linker), "--allow-files", "/", "--", str(scalar), str(compat), "--scalar"])
+            compat.chmod(0o644)
 
 
 def main() -> int:
@@ -493,8 +497,9 @@ def main() -> int:
     needs_library = not args.target or bool({"wtime-aot", "wtime-c-api"}.intersection(args.target))
     if linux_x64 and any(name == "wtime-c-api" for name, _ in selected):
         so_path = out_dir / "libwtime_c_api.so"
-        build_c_library(goosew, prev_aot, args.opt, cache_dir, so_path)
+        build_c_library(goosew, prev_aot, args.opt, cache_dir, so_path, scalar=capi_wasm)
         print(f"built {display_path(so_path)} via Goose embedding linker ({so_path.stat().st_size // 1024} KiB)")
+        print(f"built {display_path(out_dir / 'libwtime_scalar.so')} for scalar compatibility")
     elif not linux_x64 and needs_library and goose_aot_launcher.is_file() and capi_wasm.is_file():
         so_path = out_dir / "libwtime_c_api.so"
         init = ["--init-export", "_start", "--guard-pages"] if args.backend == "x64" else []

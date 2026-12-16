@@ -43,6 +43,7 @@ static int32_t host(void *opaque, void *active, uint32_t i, uint64_t tok, uint64
     wtime_aot_drop(h);
     CHECK(!wtime_aot_active_get_global(active, "g_mut", 5, &value, &kind) && kind == 0);
     if (!arg) return 1;
+    if (value != 101) fprintf(stderr, "callback observed %llu, expected 101\n", (unsigned long long)value);
     CHECK(value == 101);
     CHECK(!wtime_aot_active_allocate(active, 10, result, &trap) && result[0] == 111);
     *out = arg * 2 + value + result[0];

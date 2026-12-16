@@ -108,6 +108,7 @@ root struct X64Asm {
     // another body or a shared stub. Local short jumps can move intact.
     first_local_label: i64 = 0,
     scrub_library: bool = false,
+    direct_exports: bool = false,
     outlining: bool = false,
     leaf_instructions: X64LeafInstruction[>..] = [],
     short_guards: X64LeafInstruction[>..] = [],

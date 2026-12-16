@@ -3,6 +3,24 @@ from pathlib import Path
 import subprocess
 
 
+def check_protocol(library):
+    """Compare the full defined dynamic symbol table, even when cross-compiling."""
+    expected = {"wtime_aot_" + name for name in (
+        "abi_version", "active_allocate", "active_get_global", "active_mem_data", "active_reset",
+        "bind_ro_memory", "bind_rw_memory", "call_allocate", "call_export", "call_finish_invocation",
+        "call_pure_worker", "call_reset", "drop", "get_global", "import_count", "import_name",
+        "mem_data", "mem_grow", "new", "set_global", "trap_message", "unbind_ro_memory", "unbind_rw_memory",
+    )}
+    table = subprocess.check_output(["readelf", "--dyn-syms", "--wide", library], text=True)
+    names = set()
+    for line in table.splitlines():
+        fields = line.split()
+        if len(fields) >= 8 and fields[4] in ("GLOBAL", "WEAK") and fields[6] != "UND":
+            names.add(fields[7])
+    if names != expected:
+        raise RuntimeError(f"{library} missing {sorted(expected - names)}, unexpected {sorted(names - expected)}")
+
+
 def between(text, first, last):
     start = text.index(first)
     return text[start:text.index(last, start)]
@@ -61,12 +79,56 @@ def library_probe(tmp, env, compiler, qemu, backend="aarch64"):
     subprocess.run(["wat2wasm", fixtures / "library.wat", "-o", wasm], env=env, check=True)
     subprocess.run([compiler, wasm, "--backend", backend, "--cdylib", "-o", tmp / "libcase.so"],
                    env=env, check=True, timeout=60)
+    check_protocol(tmp / "libcase.so")
     driver = tmp / "client"
     subprocess.run(["cc", fixtures / "library.c", f"-L{tmp}", "-lcase", f"-Wl,-rpath,{tmp}", "-o", driver],
                    env=env, check=True, timeout=120)
     command = [qemu, driver] if qemu else [driver]
     subprocess.run(command, env=env, check=True, timeout=60)
     print("All 18 core Library Protocol functions passed the linked C probe", flush=True)
+
+
+def source_library_probe(tmp, compiler, backend, reference, goose):
+    """Run the same C client on source backends, retaining both main regressions."""
+    fixtures = Path(__file__).resolve().parents[1] / "tests/fixtures/aot"
+    original = (fixtures / "library.wat").read_text()
+    # Main's source backends reject passive segments. Preserve the client
+    # contract (first read returns A, second traps) using a per-handle cursor.
+    passive = between(original, '  (data $d', '  (func (export "load')
+    active = """  (data (i32.const 0) "A")
+  (global $cursor (mut i32) (i32.const 0))
+  (func (export "init") (result i32)
+    global.get $cursor i32.load8_u
+    i32.const 65536 global.set $cursor)
+"""
+    for kind, text in (("passive", original), ("active", original.replace(passive, active))):
+        work = tmp / f"protocol-{kind}"
+        work.mkdir()
+        wat, wasm = work / "library.wat", work / "library.wasm"
+        wat.write_text(text)
+        subprocess.run(["wat2wasm", wat, "-o", wasm], check=True)
+        cmd = [compiler, "build", wasm, "--backend", backend, "--cdylib", "--jobs", "2",
+               "--cache", work / "cache", "--rt", reference / "tools/wtime-aot/rt"]
+        build = subprocess.run(cmd, text=True, capture_output=True, timeout=180)
+        if build.returncode:
+            if not goose and kind == "passive" and "unsupported instruction 0xfc08" in build.stderr:
+                print(f"XFAIL main {backend} rejects memory.init", flush=True)
+                continue
+            raise RuntimeError(f"{cmd} failed with {build.returncode}: {build.stderr}")
+        library = Path(build.stdout.strip()).resolve(strict=True)
+        check_protocol(library)
+        client = work / "client"
+        subprocess.run(["cc", fixtures / "library.c", library, f"-Wl,-rpath,{library.parent}",
+                        "-o", client], check=True, timeout=120)
+        result = subprocess.run([client], capture_output=True, text=True, timeout=60)
+        if (not goose and kind == "active" and result.returncode == 1
+                and result.stderr.startswith("callback observed 100, expected 101\n")
+                and 'failed !wtime_aot_call_export(h, "call_cb"' in result.stderr):
+            print(f"XFAIL main {backend} callback observed 100 instead of 101", flush=True)
+            continue
+        if result.returncode or result.stderr:
+            raise RuntimeError(f"{client} failed with {result.returncode}: {result.stderr}")
+        print(f"{compiler} {backend} {kind} passed the linked C probe", flush=True)
 
 
 def view_cases(reference, tmp, *, arm=False, env=None):

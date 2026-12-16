@@ -5,7 +5,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 
-from aot_library import between, compare_rejection
+from aot_library import between, check_protocol, compare_rejection, source_library_probe
 from check_c_backend import artifact
 
 
@@ -74,6 +74,7 @@ def check(aot, tmp, compiler, goose):
         subprocess.run(build, check=True, timeout=180, env=env)
         if library:
             lib = target / "debug" / f"libtest_{case}.so"
+            check_protocol(lib)
             if case == "views":
                 client(tmp, aot / "src/x64/tests_abi_faults/host_rw_driver.c", lib, lib, "rust")
                 client(tmp, aot / "src/codegen/host_views_driver.c", lib)
@@ -117,6 +118,7 @@ def main():
             root = tmp / str(i)
             root.mkdir()
             check(aot, root, compiler, i == 1)
+            source_library_probe(root, compiler, "rust", args.reference.resolve(), i == 1)
 
 
 if __name__ == "__main__":

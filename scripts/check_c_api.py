@@ -27,9 +27,13 @@ UNIT_CASES = (
 LIBRARY = "libwtime_c_api.so"
 
 
-def inventory(header, source):
+def header_names(header):
     text = re.sub(r"/\*.*?\*/", "", header.read_text(), flags=re.S)
-    api = set(re.findall(r"\b(wtime_\w+)\s*\(", text))
+    return set(re.findall(r"\b(wtime_\w+)\s*\(", text))
+
+
+def inventory(header, source):
+    api = header_names(header)
     client = source.read_text().split('const C_SMOKE_PROGRAM: &str = r#"', 1)[1].split('"#;', 1)[0]
     used = set(re.findall(r"\b(wtime_\w+)\s*\(", client))
     if len(api) != 77 or len(used) != 71 or not used <= api:
@@ -136,12 +140,17 @@ mod abi_tests {
     (tmp / "abi_tests.rs").write_text(code + unit + "\n}\n")
 
 
-def check(tmp, executable, label, library, api, used):
+def check_exports(library, api):
     symbols = subprocess.check_output(["nm", "-D", "--defined-only", library], text=True)
     names = {line.split()[-1] for line in symbols.splitlines() if line.strip()}
-    assert not names & {"test_wasi_field", "test_wasi_input"}
-    print(f"{label} exports {len(api & names)}/{len(api)} header names, "
-          f"{len(used - names)}/{len(used)} client references missing", flush=True)
+    if names != api:
+        raise RuntimeError(f"{library} missing {sorted(api - names)}, unexpected {sorted(names - api)}")
+
+
+def check(tmp, executable, label, library, api, used):
+    check_exports(library, api)
+    print(f"{label} exports exactly {len(api)} header names including all {len(used)} client references",
+          flush=True)
 
     # locate_or_build_cdylib looks beside current_exe first. The temporary
     # manifest directory has no src/lib.rs or Cargo.toml, so a stale library
@@ -161,7 +170,7 @@ def check(tmp, executable, label, library, api, used):
         if not ok:
             passed = False
             print(result.stdout, result.stderr)
-    return passed and api <= names
+    return passed
 
 
 def compare_core(tmp, source, libraries):

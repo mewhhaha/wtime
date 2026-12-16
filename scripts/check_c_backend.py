@@ -8,7 +8,7 @@ import stat
 import subprocess
 import tempfile
 
-from aot_library import between
+from aot_library import between, check_protocol, source_library_probe
 
 
 def fixtures(reference, tmp):
@@ -88,6 +88,7 @@ def check(compiler, tmp, goose):
     if not (project / "f10_st.h").is_file():
         raise AssertionError("missing outlined function state")
     library = Path(subprocess.check_output(build, text=True, timeout=120).strip())
+    check_protocol(library)
     image = artifact(library)
     subprocess.run([tmp / "driver", library], check=True, timeout=60)
     objects = list((cache / "c-obj").glob("*.o"))
@@ -214,6 +215,7 @@ def main():
             tmp = Path(work)
             fixtures(args.reference, tmp)
             check(compiler.resolve(), tmp, compiler == args.aot)
+            source_library_probe(tmp, compiler.resolve(), "c", args.reference.resolve(), compiler == args.aot)
 
 
 if __name__ == "__main__":

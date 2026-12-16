@@ -952,7 +952,8 @@ def test_wtime_aot(build_dir: Path, tmp: Path) -> None:
     run([conf, "encode", str(private_wat), "-o", str(private_wasm)])
     run([aot, str(private_wasm), "--backend", "x64", "-o", str(private)])
     run([str(private)])
-    run([aot, str(private_wasm), "--backend", "x64", "--cdylib", "-o", str(private_so)])
+    direct = ["env", "WTIME_AOT_DIRECT_EXPORTS=1", aot]
+    run([*direct, str(private_wasm), "--backend", "x64", "--cdylib", "-o", str(private_so)])
     assert ctypes.CDLL(str(private_so))._start() == 0
 
     # A vector crosses a Wasm call, local slots and a three-slot return.
@@ -1029,7 +1030,13 @@ def test_wtime_aot(build_dir: Path, tmp: Path) -> None:
     add_wasm = tmp / "add_so.wasm"
     add_so = tmp / "libadd_aot.so"
     run([conf, "encode", str(add_so_wat), "-o", str(add_wasm)])
-    run([aot, str(add_wasm), "--backend", "x64", "--cdylib", "-o", str(add_so)])
+    run([*direct, str(add_wasm), "--backend", "x64", "--cdylib", "-o", str(add_so)])
+    from aot_library import check_protocol
+    cache_args = ["build", str(add_wasm), "--backend", "x64", "--cdylib", "--cache", str(tmp / "shared")]
+    legacy = run([*direct, *cache_args]).stdout.strip()
+    protocol = run([aot, *cache_args]).stdout.strip()
+    assert legacy != protocol and ctypes.CDLL(legacy).add(20, 22) == 42
+    check_protocol(Path(protocol))
     lib = ctypes.CDLL(str(add_so))
     lib.wtime_aot_abi_version.restype = ctypes.c_uint32
     assert lib.wtime_aot_abi_version() == 1  # Library Protocol v1 under ABI 8
@@ -1068,7 +1075,7 @@ int main(void) {
     run([str(linked)])
 
     guarded = tmp / "guarded library.so"
-    run([aot, str(add_wasm), "--backend", "x64", "--cdylib", "--guard-pages", "-o", str(guarded)])
+    run([*direct, str(add_wasm), "--backend", "x64", "--cdylib", "--guard-pages", "-o", str(guarded)])
     guarded_lib = ctypes.CDLL(str(guarded))
     assert guarded_lib.read_hi() == lib.read_hi()
     assert guarded_lib.grow(0) == 1
@@ -1432,10 +1439,11 @@ def test_wtime_bindgen_and_c_api(build_dir: Path, tmp: Path, goosew: str) -> Non
     run([goosew, "--check", "--library", str(g_out)])
     assert "pub trait Host" in r_out.read_text(encoding="utf-8")
 
-    # C-API artifact verification (cdylib dlopen ABI 8 + wtime_abi_version)
+    # Keep compiler and scalar convenience exports out of the public C API.
+    from check_c_api import check_exports, header_names
     c_api_so = build_dir / "libwtime_c_api.so"
     assert c_api_so.is_file()
-    assert (ROOT / "include/wtime.h").is_file()
+    check_exports(c_api_so, header_names(ROOT / "include/wtime.h"))
     fixture = ROOT / "tests/fixtures/c-api"
     client = tmp / "lifecycle"
     run(["cc", "-std=c99", "-Wall", "-Wextra", "-Werror", "-Iinclude", str(fixture / "lifecycle.c"),
@@ -1475,7 +1483,7 @@ def test_wtime_bindgen_and_c_api(build_dir: Path, tmp: Path, goosew: str) -> Non
     assert "out of fuel" in short.stderr, short
     print("  [PASS] native GC across linked modules at both fuel boundaries")
     check_http_library(tmp / "c-http", c_api_so)
-    clib = ctypes.CDLL(str(c_api_so))
+    clib = ctypes.CDLL(str(build_dir / "libwtime_scalar.so"))
     clib.wtime_aot_abi_version.restype = ctypes.c_uint32
     clib.wtime_abi_version.restype = ctypes.c_int32
     assert clib.wtime_aot_abi_version() == 8

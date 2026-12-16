@@ -122,6 +122,13 @@ fn resolve_isa(backend: const u8[:], cpu: const u8[:], is_build: bool) -> i32 {
     return profile;
 }
 
+// Legacy integer wrappers use a singleton instance outside the Library
+// Protocol. Keep these symbols opt-in and separate in the artifact cache.
+fn direct_exports() -> bool {
+    var value: u8[>..] = [];
+    return env("WTIME_AOT_DIRECT_EXPORTS",value) && value == "1";
+}
+
 fn run_aot_compile(
     options: const waot::Options&,
     argv: u8[:][:],
@@ -248,7 +255,7 @@ fn run_aot_compile(
         if cdylib && !spectre && m.memories.len > 1 {
             waot::chr_precompute_x64_plans(m, pre_hr);
         }
-        ce = waot::compile_x64_elf(m, cdylib, guards, NUMBER_SUPPORT, PROCESS_SUPPORT, pgo, artifact, spectre, options.debug, options.small, pre_hr, profile, &inc);
+        ce = waot::compile_x64_elf(m, cdylib, guards, NUMBER_SUPPORT, PROCESS_SUPPORT, pgo, artifact, spectre, options.debug, options.small, pre_hr, profile, &inc, cdylib && direct_exports());
     } else if backend == "aarch64" {
         let pg_a64 = pgo;
         if pg_a64 {
@@ -408,6 +415,9 @@ fn run_with_cache(
     } else if backend == "c" && spectre { "/9/" } else { "/8/" };
     format(tag, WTIME_AOT_VERSION, revision, backend, "/", profile, "/", cdylib,
         "/", guards, "/", spectre, "/", flat, "/", init_export.len, "/", init_export, "/");
+    if backend == "x64" && cdylib {
+        tag.append(if direct_exports() { "direct/" } else { "protocol/" });
+    }
     let pg = pgo;
     if pg {
         format(tag, pg.mixed, "/", pg.path.len, "/", pg.path, "/", profile_data.len, "/");

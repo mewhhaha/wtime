@@ -11,6 +11,7 @@ import validate.validator;
 import aot.x64_codegen;
 import aot.pgo;
 import aot.x64_asm;
+import aot.x64_library;
 import c_api.x64;
 
 let PROCESS = embed_file("process.wasm");
@@ -28,7 +29,8 @@ fn check(err: wtype::Error) {
 fn main() {
     let argv = args();
     var raw: u8[>..] = [];
-    if argv.len != 3 || !read_file(argv[1],raw) { exit(1); }
+    let scalar = argv.len == 4 && argv[3] == "--scalar";
+    if (!scalar && argv.len != 3) || !read_file(argv[1],raw) { exit(1); }
     var m = wdec::Module {};
     let features = wtype::features_all_phase3_core();
     let limits = wtype::limits_default();
@@ -45,9 +47,13 @@ fn main() {
     var pgo = waot::Pgo {};
     if !waot::pgo_prepare(pgo,m,raw,"") { exit(1); }
     var out: u8[>..] = [];
-    var tick = waot::X64Asm {};
-    waot::epoch_entry(tick);
+    // Only the public library accepts Engine pointers. The standalone
+    // scalar helpers keep their private ABI marker in a separate DSO.
+    var direct = waot::X64Asm {};
+    if scalar { waot::xl_status(direct,8); }
+    else { waot::epoch_entry(direct); }
+    let symbol = if scalar { "wtime_aot_abi_version" } else { "wtime_engine_increment_epoch" };
     check(waot::compile_x64_with_linker(m,true,true,NUMBERS,PROCESS,&pgo,out,
-        "wtime_engine_increment_epoch",tick.code,false,waot::c_binding));
+        symbol,direct.code,false,waot::c_binding));
     if !write_file_atomic(argv[2],out) { exit(1); }
 }

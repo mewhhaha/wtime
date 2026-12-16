@@ -2469,8 +2469,8 @@ fn x64_link_support(a: X64Asm&, bytes: const u8[:], traps: X64Traps, exit_lbl: i
 }
 
 fn compile_x64_elf(m: const wdec::Module&, cdylib: bool, guards: bool, support: const u8[:], process_lib: const u8[:], pgo: Pgo&?, out: u8[>..]&, spectre: bool = false, debug_info: bool = false, small: bool = false, pre_hr: const u64[:] = [], isa: i32 = 2,
-    session: StoreSession&? = null) -> wtype::Error {
-    compile_x64_with_linker(m,cdylib,guards,support,process_lib,pgo,out,"","",spectre,debug_info,small,null,pre_hr,isa,session) { asm, module, imp, trap, init, functions => -1 as i64 }
+    session: StoreSession&? = null, direct_exports: bool = false) -> wtype::Error {
+    compile_x64_with_linker(m,cdylib,guards,support,process_lib,pgo,out,"","",spectre,debug_info,small,null,pre_hr,isa,session,direct_exports) { asm, module, imp, trap, init, functions => -1 as i64 }
 }
 
 fn compile_x64_elf_parallel(m: const wdec::Module&, guards: bool, support: const u8[:], process_lib: const u8[:], blobs: const X64ParallelBlobs&, out: u8[>..]&, isa: i32) -> wtype::Error {
@@ -2837,7 +2837,7 @@ fn compile_x64_emit_all(
         x64_ret(a);
 
         // Public ABI 8 exposes Library Protocol v1. The private linker
-        // uses a separate version marker and direct integer wrappers.
+        // supplies a direct entry and uses integer wrappers.
         var sym_names: u8[>..] = [];
         var syms: ElfSym[>..] = [];
 
@@ -2847,9 +2847,6 @@ fn compile_x64_emit_all(
             syms.push(ElfSym { 0,direct_name.len,a.code.len as u64,direct_code.len as u64 });
             sym_names.append(direct_name);
             a.code.append(direct_code);
-            xl_symbol(a,sym_names,syms,"wtime_aot_abi_version");
-            xl_status(a,8);
-            syms[syms.len-1].size = (a.code.len as u64)-syms[syms.len-1].code_off;
         } else {
             let pg_lib = pgo;
             a.scrub_library = spectre;
@@ -2863,7 +2860,14 @@ fn compile_x64_emit_all(
 
         for ex in m.exports {
             if ex.kind == wtype::ExternalKind.Func {
-                if embedding && wdec::mod_slice(m,ex.name) == "wt_c_listener" { continue; }
+                if library && !a.direct_exports { break; }
+                if embedding {
+                    let name = wdec::mod_slice(m,ex.name);
+                    if name == "wt_c_listener" || name == "_start" || name == "goose.reserve" { continue; }
+                    // The single-argument alias belongs to the standalone
+                    // Wasm module. Its name conflicts with the public C API.
+                    if direct_name == "wtime_aot_abi_version" && name == "wtime_instance_new" { continue; }
+                }
                 let fn_off = a.code.len as u64;
                 let tidx, _ = wdec::mod_func_type_idx(m, ex.index);
                 let ft = m.subtypes[tidx];
@@ -3141,11 +3145,11 @@ fn compile_x64_with_linker<Bind>(m: const wdec::Module&, cdylib: bool, guards: b
     support: const u8[:], process_lib: const u8[:], pgo: Pgo&?, out: u8[>..]&,
     direct_name: const u8[:], direct_code: const u8[:], spectre: bool, debug_info: bool = false, small: bool = false,
     pblobs: const X64ParallelBlobs&? = null, pre_hr: const u64[:] = [], isa: i32 = 2,
-    session: StoreSession&? = null) -> wtype::Error {
+    session: StoreSession&? = null, direct_exports: bool = false) -> wtype::Error {
     let embedding = direct_code.len > 0;
     let library = cdylib && !embedding;
     let needs_sup = x64_needs_support(m, cdylib, embedding, library);
-    var a = X64Asm { isa: isa, .. };
+    var a = X64Asm { isa: isa, direct_exports: direct_exports, .. };
     if pre_hr.len > 0 { a.pre_hr_words.append(pre_hr); }
 
     // Allocate labels for all functions (imports + defined)
