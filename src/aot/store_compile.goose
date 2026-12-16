@@ -341,10 +341,38 @@ fn store_emit(session: StoreSession&, eng: wrt::Engine&, profile: StoreProfile, 
             if ins.opcode == 0x12 && ins.a < m.imported_funcs { a.caller_guards = false; break; }
         }
     }
-    if session.enabled { session_begin(session,a,m,dispatch); }
+    // The return shim precedes the cached body. Give its label a
+    // stable external index so a cache hit can relink the backward jump.
+    let finish_base = a.labels.len;
+    if session.enabled {
+        a.labels.resize(finish_base+m.functions.len,-1);
+        session_begin(session,a,m,dispatch);
+    }
     x64_bind(a,first);
     // Text order may differ from the module's definition order. Calls,
     // exports and the ABI descriptor always use the original indices.
+    // A separate body return PC shows up as a second Wasm frame to
+    // both the signal walker and the precise GC stack walker. Only
+    // elide it when *every* caller enters through the ABI adapter.
+    // Tail transfers and exceptions also depend on a real return PC.
+    var separate: bool[>..] = [];
+    separate.resize(plan.func_types.len,profile.debug_info ||
+        a.exceptions || plan.continuations || pool.index.len != 0);
+    if m.has_start { separate[m.start_func] = true; }
+    // Fuel lowering may turn a statically resolved table lookup into
+    // a direct call using the operand-stack calling convention.
+    for target in a.fixed_calls {
+        if target >= 0 { separate[target] = true; }
+    }
+    for b,i in m.bodies {
+        for ip in b.insns_start..b.insns_start+b.insns_len {
+            let ins = m.insns[ip];
+            if ins.opcode == 0x10 || ins.opcode == 0x12 { separate[ins.a] = true; }
+            if ins.opcode == 0x12 || ins.opcode == 0x13 || ins.opcode == 0x15 {
+                separate[m.imported_funcs+i] = true;
+            }
+        }
+    }
     defs.resize(m.functions.len,-1);
     for pos in m.functions.len {
         let i = if order.len == 0 { pos } else { order[pos] as i64 };
@@ -387,6 +415,9 @@ fn store_emit(session: StoreSession&, eng: wrt::Engine&, profile: StoreProfile, 
         // Keep each entry and body contiguous so the definition table
         // also identifies the owner of a return PC inside the body.
         let save = a.code.len;
+        if !separate[idx] {
+            a.store_finish = if session.enabled { finish_base+i } else { x64_new_label(a) };
+        }
         store_definition(a,m,m.subtypes[id],labels[idx],done,stack);
         let body = a.code.len;
         if !session.enabled || !session_reuse(session,a,m,i,labels[idx],costs) {
@@ -405,6 +436,8 @@ fn store_emit(session: StoreSession&, eng: wrt::Engine&, profile: StoreProfile, 
             }
             if session.enabled { session_save(session,a,base); }
         }
+        a.store_finish = -1;
+        a.store_prefix = 0;
         if layout { startup_definition(a,layout,i,region,fixes); }
         let table = store_local_tables(a,fixes);
         if layout { layout.functions[i].local_rodata = table; }
@@ -578,6 +611,16 @@ fn compile_validated_store(session: StoreSession&, eng: wrt::Engine&, raw: const
                           elf: u8[>..]&, error: u8[>..]&, component: bool, defined_order: const u32[:],
                           inlines: const CrossModuleInline[:], pgo_data: const u8[:],
                           placement: StorePlacement = StorePlacement {}) -> CompileOutcome {
+    // The core decoder treats hints as optional metadata. Store policy
+    // rejects the section itself, even with no hints in its payload.
+    if !profile.features.branch_hinting {
+        for section in eng.pool.customs {
+            if wdec::mod_slice(eng.pool,section.name) == "metadata.code.branch_hint" {
+                error.append("branch hinting is disabled");
+                return CompileOutcome.Failed;
+            }
+        }
+    }
     // ABI 5 has no exactness bit on function imports. Never weaken the
     // link requirement by serializing such a declaration as a plain import.
     for imp in eng.pool.imports {

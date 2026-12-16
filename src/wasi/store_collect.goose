@@ -449,6 +449,7 @@ fn trace_bound(t: NativeTrace&, e: Evacuation&, fs: FiberStore&, h: FiberHandle)
 
 enum CollectionSite {
     Allocation,
+    Fuel,
     Callback,
     Idle,
 }

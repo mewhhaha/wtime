@@ -832,7 +832,49 @@ For native Store execution, `with_keyed_views` runs each guest segment on the ca
 
 Run `python3 -B scripts/check_store_original.py "$RUST"` with the bootstrap environment. On MPK hardware it compiles [a native guest](../tests/fixtures/precompiled/keyed.wat) with the Goose Store compiler. Both modes check page tags, a callback that suspends after growing memory, a resumed result of 201, a bounds trap, a post-trap read of 101, dropping a second suspended call and final unmapping. Two additional Stores let the test change the host mask between polls. The hardware cases report a skip on hosts without MPK.
 
-These checks cover explicit bounds traps and cooperative callback suspension. Recovery from hardware signals, Rust-style fuel futures and migrating a live Store among arbitrary host threads remain open. See the [security model](architecture/security-model.md) for deployment limits.
+The same comparison runs all 22 Linux x64 tests in Rust's
+`security_host_boundary.rs` with both compilers. It retains the original
+Rust Engine and host assertions. For the disabled-feature test it also
+compiles the 13 negative inputs with Goose and loads the corresponding
+empty positive controls in the restricted Rust Engines. This caught a
+missing check for an empty `metadata.code.branch_hint` section. The Store
+now rejects that section whenever branch hinting is disabled.
+
+Two signal backtrace tests originally reported extra frames on Goose images.
+The [x64 Store compiler](../src/aot/store_compile.goose) now lets eligible
+functions share a frame with their ABI argument adapter. The collector walks
+past the saved registers and arguments in one step. Bodies with direct callers,
+including resolved indirect calls, still need their own return address. The
+separate layout is also retained for tail transfers, exceptions, continuations,
+debug and outline builds. Incremental builds key each body by its calling
+convention and relocate the jump to the result adapter. The tests add and
+remove a direct caller, compare each rebuilt image byte for byte with a
+fresh compilation and invoke both exports. Backtrace equivalence
+outside the tested configurations remains unverified. These tests use Rust's
+signal handler.
+
+For cooperative fuel polling, compile a metered Store image with `--fuel`, set
+`s.budget.has_fuel` and the total `s.budget.fuel`, and pass a
+`NativePoll { enabled: true, fuel_interval: 200, .. }` to `start_native_export`.
+Zero disables slicing. While `poll.waiting` is set, retain the Store, instance
+and poll. A nonzero `poll.pending_debit` means the next guest block needs a
+fresh slice. Schedule another poll with `drive_native_export` or set
+`s.cancelled` and drive the call to unwind. A zero pending debit means a host
+callback is waiting. Supply its results before resuming.
+
+The host reconciles unused fuel before handing control to the caller. Resuming
+rechecks the current total and grants enough for at least one block if the
+budget permits. Pass the same poll to `collect_native_caller(inst,poll)` to
+trace the saved registers and stack at a fuel yield. The test runs on a plain
+Store and, where available, both MPK modes. The worker returned 810 after
+changing masks between polls. The GC loop returned 12,503,079 and used the
+same fuel as uninterrupted execution after three collections while parked.
+The test also covers a one-unit interval, a full unsigned 64-bit budget,
+exhaustion, cancellation, reduction of a paused budget and reuse after a trap.
+
+This is an explicit polling interface. Automatic executor wakeups, hardware
+signal recovery and migration of a live Store among arbitrary host threads
+remain open. See the [security model](architecture/security-model.md) for deployment limits.
 
 Four more cases use [packed byte arrays](../src/runtime/packed.goose) allocated with `scope_i8_fill` or `scope_i8_array`. Untouched pages read as zero. Each array charges the full length plus a header, even when only a few pages are present. The 2 GiB + 16 byte test explicitly raises the interpreter heap limit to 3 GiB and permits 32-bit array lengths. It verifies a pinned large handle and a promoted small handle across collection. A guest edits the host array with fill, data initialization, overlapping copy, set and get. Other cases check bounded allocation, zeros throughout 1,500,000 and 3,000,000 bytes after dirty allocations, and live bytes after repeated reclamation.
 

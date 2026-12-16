@@ -566,6 +566,10 @@ fn sync_memories(s: wrt::Store&, memories: const NativeMemory[:], write: i64) ->
 struct NativePoll {
     enabled: bool = false,
     waiting: bool = false,
+    // Zero disables slicing. A pending debit distinguishes a yield
+    // before a guest block from a suspended host call.
+    fuel_interval: u64 = 0,
+    pending_debit: u64 = 0,
     address: u32 = 0,
     root: i64 = -1,
     current: i64 = -1,
@@ -574,6 +578,23 @@ struct NativePoll {
     floor: u64 = 0,
     output: u64 = 0,
     child: bool = false,
+}
+
+// Keep the remainder outside the guest frame. Return it before any host
+// call, trap or suspension, including when a single block costs more
+// than a quantum. Internal switches (growth, GC, continuations) share
+// the same slice.
+fn begin_slice(f: u8[:], interval: u64, debit: u64) -> u64 {
+    let total = binary::u64le(f,232);
+    let target = if interval < debit { debit } else { interval };
+    let slice: u64 = if target > 0x7fffffffffffffff { 0x7fffffffffffffff } else { target };
+    if total <= slice { return 0; }
+    put64(f,232,slice);
+    return total-slice;
+}
+
+fn end_slice(f: u8[:], reserve: u64) {
+    if reserve != 0 { put64(f,232,binary::u64le(f,232)+reserve); }
 }
 
 fn native_callback<H>(frames: u8[>..]&, begin: i64, end: i64, s: wrt::Store&, memories: const NativeMemory[:], expected_kind: u32,
@@ -766,22 +787,41 @@ fn native_call_with_error<GetFibers,H>(frames: u8[>..]&, begin: i64, end: i64, s
     var result: i64 = 0;
     if !native_key_ready(s) { return 0x7fff0005; }
     // Private runner ABI. The low bit remains the fiber resume flag.
-    let mode = (s.private_key<<1) | (if s.keyed_worker { 32 } else { 0 });
+    let sliced = poll.enabled && poll.fuel_interval != 0 && s.budget.has_fuel;
+    let mode = (s.private_key<<1) | (if s.keyed_worker { 32 } else { 0 }) | (if sliced { 64 } else { 0 });
+    var reserve: u64 = 0;
     var root = poll.root;
     var current = poll.current;
     if poll.waiting {
         poll.waiting = false;
         let f = frames[begin..end];
-        if !finish_native_callback(f,s,memories,s.funcs[poll.host],poll.top,poll.floor,poll.output,poll.child,failure) {
+        let debit = poll.pending_debit;
+        if debit != 0 {
+            poll.pending_debit = 0;
+            put64(f,232,s.budget.fuel);
+            if !sliced || s.cancelled || !wtype::err_is_ok(failure) {
+                put64(f,336,0x7fff0002);
+            } else if s.budget.fuel < debit {
+                put64(f,336,0x7fff0004);
+            } else if !sync_memories(s,memories,1) {
+                put64(f,336,0x7fff0005);
+            } else { put64(f,336,0); }
+        } else if !finish_native_callback(f,s,memories,s.funcs[poll.host],poll.top,poll.floor,poll.output,poll.child,failure) {
             put64(f,344,paused_guest_pc(f));
             put64(f,336,0x7fff0001);
         }
+        if sliced { reserve = begin_slice(f,poll.fuel_interval,debit); }
         result = native_store_enter(f,mode|1);
     } else {
         if !sync_memories(s,memories,1) { return 0x7fff0005; }
         put64(frames[begin..end],296,entry);
         put64(frames[begin..end],312,func);
         put64(frames[begin..end],344,0);
+        if sliced {
+            // The Store's u64 budget can exceed the guest's signed slot.
+            put64(frames[begin..end],232,s.budget.fuel);
+            reserve = begin_slice(frames[begin..end],poll.fuel_interval,0);
+        }
         result = native_store_enter(frames[begin..end],mode);
     }
     while result < 0 || current != root {
@@ -793,17 +833,34 @@ fn native_call_with_error<GetFibers,H>(frames: u8[>..]&, begin: i64, end: i64, s
             result = native_store_enter(frames[begin..end],mode|resume);
             continue;
         }
-        if result == -4 {
+        if result == -5 && sliced {
+            let f = frames[begin..end];
+            end_slice(f,reserve);
+            reserve = 0;
+            s.budget.fuel = binary::u64le(f,232);
+            let cost = binary::u64le(f,280);
+            if cost == 0 || !sync_memories(s,memories,0) { put64(f,336,0x7fff0005); }
+            else if s.cancelled { put64(f,336,0x7fff0002); }
+            else if cost > s.budget.fuel { put64(f,336,0x7fff0004); }
+            else {
+                poll.pending_debit = cost;
+                poll.waiting = true;
+            }
+        } else if result == -4 {
             var fibers = GetFibers();
             let status = collect_native(trace,frames[..],begin,GC_HEAP_BYTES,fibers);
             put64(frames[begin..end],336,status);
         }
         else if result == -2 { put64(frames[begin..end],336,native_grow(frames,begin,s,memories)); }
         else if result != -1 { break; }
-        else if !native_callback(frames,begin,end,s,memories,kind,failure,poll,H) {
-            let f = frames[begin..end];
-            put64(f,344,paused_guest_pc(f));
-            put64(f,336,0x7fff0001);
+        else {
+            end_slice(frames[begin..end],reserve);
+            if !native_callback(frames,begin,end,s,memories,kind,failure,poll,H) {
+                let f = frames[begin..end];
+                put64(f,344,paused_guest_pc(f));
+                put64(f,336,0x7fff0001);
+            }
+            if sliced && !poll.waiting { reserve = begin_slice(frames[begin..end],poll.fuel_interval,0); }
         }
         if poll.waiting {
             poll.root = root;
@@ -813,6 +870,7 @@ fn native_call_with_error<GetFibers,H>(frames: u8[>..]&, begin: i64, end: i64, s
         result = native_store_enter(frames[begin..end],mode|1);
     }
     if root >= 0 { var fibers = GetFibers(); fibers.stacks[root] = Fiber {}; }
+    end_slice(frames[begin..end],reserve);
     if !sync_memories(s,memories,0) { return 0x7fff0005; }
     return result;
 }

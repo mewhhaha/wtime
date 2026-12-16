@@ -336,7 +336,7 @@ fn x64_compile_func_body(
     let first_memory,_ = wdec::mod_memory_type(m,0);
     let frame_bytes = offsets[total_locs];
     let param_bytes = offsets[fn_ty.len1];
-    let incoming = if a.tail_args > param_bytes { a.tail_args } else { param_bytes };
+    let incoming = store_incoming(a,param_bytes);
     var result_slots = fn_ty.len2;
     for i in fn_ty.len2 {
         if m.val_types[fn_ty.start2 + i].kind == wtype::ValKind.V128 { result_slots += 1; }
@@ -357,9 +357,14 @@ fn x64_compile_func_body(
         x64_jcc(a,CC_B,if store { store_stack_trap } else { library_stack_trap });
         if store && a.optimize_store && fuel_trap < 0 && !inline_body {
             let start = a.code.len;
-            if store_integer_leaf(a,m,body_idx,incoming) {
+            let first_arg = if a.store_finish >= 0 { incoming-8 } else { incoming };
+            if store_integer_leaf(a,m,body_idx,first_arg) {
                 a.frame_end = a.code.len;
-                host_return(a,incoming/8,true);
+                if a.store_finish >= 0 {
+                    if incoming > 0 { x64_add_ri(a,true,RSP,incoming); }
+                    x64_push(a,RAX);
+                    x64_jmp_rel32(a,a.store_finish);
+                } else { host_return(a,incoming/8,true); }
                 return wtype::err_ok();
             }
             a.code.resize(start,0);
@@ -390,7 +395,8 @@ fn x64_compile_func_body(
     }
     // Caller and local slots have the same ordering, including vector halves.
     // Expanded leaves save the caller's frame pointer but have no return PC.
-    let arg_base: i32 = if inline_body { 8 } else { 16 };
+    let no_return_pc = inline_body || a.store_finish >= 0;
+    let arg_base: i32 = if no_return_pc { 8 } else { 16 };
     let v_pro = vs;
     if v_pro && vs_active {
         if fast_ret_kind != 0 {
@@ -1766,13 +1772,13 @@ fn x64_compile_func_body(
             if result_slots == 1 { x64_pop(a, RAX); }
             if v_ep && v_ep.saved_regs.len > 0 { vs_emit_restore_callee(a, v_ep); }
             a.code.push(0xc9); // leave
-            if inline_body {
+            if no_return_pc {
                 if incoming > 0 { x64_add_ri(a,true,RSP,incoming); }
                 if result_slots == 1 { x64_push(a,RAX); }
             } else { host_return(a, incoming / 8, result_slots == 1); }
         } else {
             // Copy from high to low addresses in case results overlap the frame.
-            if !inline_body { x64_mov_rm(a, true, R11, RBP, 8); }
+            if !no_return_pc { x64_mov_rm(a, true, R11, RBP, 8); }
             x64_mov_rm(a, true, RCX, RBP, 0);
             if v_ep && v_ep.saved_regs.len > 0 { vs_emit_restore_callee(a, v_ep); }
             let dest = arg_base + incoming - (result_slots * 8) as i32;
@@ -1784,13 +1790,14 @@ fn x64_compile_func_body(
             x64_mov_rr(a, true, RSP, RBP);
             x64_add_ri(a, true, RSP, dest);
             x64_mov_rr(a, true, RBP, RCX);
-            if !inline_body {
+            if !no_return_pc {
                 x64_push(a, R11);
                 if a.exceptions { x64_xor_rr(a,false,R11,R11); }
                 x64_ret(a);
             }
         }
     }
+    if a.store_finish >= 0 { x64_jmp_rel32(a,a.store_finish); }
     if a.exceptions {
         x64_bind(a,unwind);
         native_gc_leave(a,native_slot);

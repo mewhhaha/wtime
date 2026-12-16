@@ -139,6 +139,10 @@ root struct X64Asm {
     cold: u8[>..] = [],
     cont_op: i64 = -1,
     refill: i64 = -1,
+    // A definition reached only via the Store ABI can share a frame
+    // with its argument adapter. Return directly to its result packer.
+    store_finish: i64 = -1,
+    store_prefix: u32 = 0,
     tail_args: i32 = 0,
     collect_return: i64 = -1,
     next_map: i64 = 0,
@@ -859,6 +863,12 @@ fn x64_jmp(a: X64Asm&, lbl: i64) {
             return;
         }
     }
+    x64_jmp_rel32(a,lbl);
+}
+
+// A jump from a relocatable body to its Store adapter must retain
+// its fixup even if the two are currently within rel8 range.
+fn x64_jmp_rel32(a: X64Asm&, lbl: i64) {
     a.code.push(0xE9);
     a.fixups.push(X64Fixup { pos: a.code.len, label: lbl, kind: 0 });
     binary::write_i32le(a.code, 0);

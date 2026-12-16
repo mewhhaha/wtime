@@ -565,13 +565,15 @@ export fn wt_store_frame(ptr: i64, n: i64) -> i64 {
 export fn wt_store_enter(ptr: i64, n: i64, resume: i64) -> i64 {
     if n < 512 { return -22; }
     guest_check(ptr,n);
-    // Bit zero selects resume, bit five selects a joined worker. Bits
-    // one through four carry the private key. Keep the saved permissions on this host stack so a
+    // Bit zero selects resume, bit five selects a joined worker, and
+    // bit six enables fuel polling. Bits one through four carry the
+    // private key. Keep the saved permissions on this host stack so a
     // parked guest can never restore another invocation's host mask.
-    if resume < 0 || resume > 63 { return 0x7fff0005; }
+    if resume < 0 || resume > 127 { return 0x7fff0005; }
+    let flags = (resume&1) | ((resume&64)>>5);
     let key = (resume>>1)&15;
     let state = store_address(ptr);
-    if resume <= 1 { return store_switch(state,resume); }
+    if (resume&62) == 0 { return store_switch(state,flags); }
     if key < 1 || key > 15 || store_pku() != 1 { return 0x7fff0005; }
     let saved = store_read_pkru();
     if (saved&3) != 0 { return 0x7fff0005; }
@@ -584,7 +586,7 @@ export fn wt_store_enter(ptr: i64, n: i64, resume: i64) -> i64 {
         buffer_set(control+8,0x7fff0005);
         buffer_set(control+16,guest);
         buffer_set(control+24,state);
-        buffer_set(control+32,resume&1);
+        buffer_set(control+32,flags);
         buffer_set(control+40,view_tid());
         if store_protect(control+4096,4096,0) != 0 || store_clone(control,control+VIEW_THREAD_BYTES) < 0 {
             let _ = free_buffer(control,VIEW_THREAD_BYTES);
@@ -593,7 +595,7 @@ export fn wt_store_enter(ptr: i64, n: i64, resume: i64) -> i64 {
         return wt_view_join(control);
     }
     store_write_pkru(guest);
-    let result = store_switch(state,resume&1);
+    let result = store_switch(state,flags);
     store_write_pkru(saved);
     return result;
 }

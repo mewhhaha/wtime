@@ -70,6 +70,9 @@ fn session_reuse(s: StoreSession&, a: X64Asm&, m: const wdec::Module&, i: i64,
     let b = m.bodies[i];
     var key: u8[>..] = [];
     binary::write_u32le(key,i as u32);
+    // A changed caller can require a separate return PC even when
+    // this function's own instructions have not changed.
+    key.push((a.store_finish >= 0) as u8);
     wrt::sha256(wdec::mod_slice(m,b.body_span),key);
     // Fuel debits can include an inlined callee's cost.
     if costs.len != 0 {

@@ -12,7 +12,7 @@ fn matching_feature_profiles() {
         ("shared_memory", Config::shared_memory, "(memory 1 1 shared)"),
         ("multi_memory", Config::wasm_multi_memory, "(memory 0) (memory 0)"),
         ("tail_call", Config::wasm_tail_call, "(func return_call 0)"),
-        ("branch_hinting", Config::wasm_branch_hinting, ""),
+        ("branch_hinting", Config::wasm_branch_hinting, r#"(@custom "metadata.code.branch_hint" "\00")"#),
         ("simd128", Config::wasm_simd, "(func (param v128))"),
         ("relaxed_simd", Config::wasm_relaxed_simd, "(func (param v128) local.get 0 local.get 0 i8x16.relaxed_swizzle drop)"),
         ("memory64", Config::wasm_memory64, "(memory i64 1)"),
@@ -27,9 +27,6 @@ fn matching_feature_profiles() {
             Module::deserialize(&engine, &image).unwrap_or_else(|e| panic!("{name} {e}"));
             assert!(Module::deserialize(&default, &image).is_err(), "{name}");
         }
-        // Branch hints are optional metadata. The other proposals can be
-        // required by an instruction or declaration in the binary.
-        if body.is_empty() { continue; }
         let wasm = wat::parse_str(format!("(module {body})")).unwrap();
         Module::new(&default, &wasm).unwrap_or_else(|e| panic!("{name} {e}"));
         assert!(Module::new(&engine, &wasm).is_err(), "Rust accepted {name}");

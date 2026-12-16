@@ -61,7 +61,7 @@ fn main() {
         check(argv[1] == (if active { "active" } else { "unsupported" }),"Rust and Goose kernel support");
     }
     check(exercise(false) == active,"required and auto agree on kernel support");
-    if active && argv.len == 3 { check_native(eng,argv[2]); }
+    if argv.len == 3 { check_native(eng,argv[2],active); }
     if active { check_access(eng); check_mapping(eng); print("MPK guard, exclusive leases, exhaustion, fallback and reuse passed"); }
     else { print("MPK unavailable, checked required rejection and automatic fallback only"); }
 }
@@ -205,17 +205,19 @@ fn mapping_key(address: i64) -> i64 {
 
 // Exercise a fresh Goose image through the component host, including
 // a real host yield between memory.grow and a store to the new page.
-fn check_native(eng: wrt::Engine&, path: const u8[:]) {
+fn check_native(eng: wrt::Engine&, path: const u8[:], active: bool) {
     var raw: u8[>..] = [];
     var version: u8[>..] = [];
     var image = waot::ModuleImage {};
-    waot::store_version(waot::StoreProfile {},version);
+    waot::store_version(waot::StoreProfile { fuel: true, .. },version);
     check(read_file(path,raw) && waot::module_envelope(raw,version,image).len == 0,"read native module");
     var pool = wrt::ProtectionKeys {};
-    check(ok(wrt::open_protection_keys(eng,pool,3,true)),"native key pool");
+    if active { check(ok(wrt::open_protection_keys(eng,pool,3,true)),"native key pool"); }
     var peer1 = wrt::Store {};
     var peer2 = wrt::Store {};
-    check(ok(wrt::store_init_with_keys(peer1,eng,pool)) && ok(wrt::store_init_with_keys(peer2,eng,pool)),"peer leases");
+    if active {
+        check(ok(wrt::store_init_with_keys(peer1,eng,pool)) && ok(wrt::store_init_with_keys(peer2,eng,pool)),"peer leases");
+    }
     let deny1 = 3 << (2*wrt::store_pkey(peer1,pool));
     let deny2 = 3 << (2*wrt::store_pkey(peer2,pool));
     var address: i64 = 0;
@@ -226,16 +228,22 @@ fn check_native(eng: wrt::Engine&, path: const u8[:]) {
         let mapped = wcomp::native_modules(engine,inst,raw,[image],[0]);
         check(mapped.kind == wcomp::ComponentErrorKind.None,"native mapping");
         let key = wrt::store_pkey(s,keys);
-        let original = wrt::view_io(21,0,0,0);
+        fn change_mask(n: i64) -> bool { return key == 0 || wrt::view_io(22,0,n,0) == 0; }
+        fn has_mask(n: i64) -> bool { return key == 0 || wrt::view_io(21,0,0,0) == n; }
+        let original = if key == 0 { 0 } else { wrt::view_io(21,0,0,0) };
         let mask = (original|deny1)& ~deny2;
         let other = (original|deny2)& ~deny1;
-        check(mask != other && wrt::view_io(22,0,mask,0) == 0,"initial host permissions");
+        check((key == 0 || mask != other) && change_mask(mask),"initial host permissions");
         let sig = [wtype::vt_i32()];
+        s.budget.has_fuel = true;
+        s.budget.fuel = 1000000;
         check(ok(wrt::store_add_host_func(engine,s,"host","touch",wrt::HOST_COMPONENT,1,sig,sig)),"native import");
+        var working = false;
         fn touch(kind: u32, id: u32) -> wtype::Error {
-            check(kind == wrt::HOST_COMPONENT && id == 1 && wrt::view_io(21,0,0,0) == mask,"native callback mask");
-            check(s.stack.pop().lo == 100,"native input");
-            s.stack.push(wtype::val_i32(101));
+            let expected = if working { other } else { mask };
+            check(kind == wrt::HOST_COMPONENT && id == 1 && has_mask(expected),"native callback mask");
+            check(s.stack.pop().lo == (if working { 400 } else { 100 }),"native input");
+            s.stack.push(wtype::val_i32(if working { 410 } else { 101 }));
             s.pause_after_host = true;
             return wtype::err_ok();
         }
@@ -243,7 +251,7 @@ fn check_native(eng: wrt::Engine&, path: const u8[:]) {
         let bound = wcomp::bind_native(engine,s,inst,0,group,touch);
         check(bound.kind == wcomp::ComponentErrorKind.None,"native bind");
         address = inst.native_memories[0].base;
-        check(key != 0 && mapping_key(address) == key,"native mapping key");
+        check(s.private_key == key && (key == 0 || mapping_key(address) == key),"native mapping key");
         fn lookup(name: const u8[:]) -> u32 {
             let at = wcomp::binding_index(inst.bindings,group,name,wcomp::CORE_FUNC,false);
             check(at >= 0,"find native export");
@@ -253,21 +261,104 @@ fn check_native(eng: wrt::Engine&, path: const u8[:]) {
         let grow = lookup("grow");
         let previous = inst.native_active;
         check(ok(wcomp::start_native_export(s,inst,grow,poll,touch)) && poll.waiting &&
-            wrt::view_io(21,0,0,0) == mask,"park native stack");
-        check(mapping_key(address+100000) == key,"native growth key");
-        check(wrt::view_io(22,0,other,0) == 0,"change host mask while parked");
+            has_mask(mask),"park native stack");
+        check(key == 0 || mapping_key(address+100000) == key,"native growth key");
+        check(change_mask(other),"change host mask while parked");
         check(ok(wcomp::drive_native_export(s,inst,grow,0,previous,[],poll,wtype::err_ok(),touch)) &&
-            !poll.waiting && s.stack.pop().lo == 201 && wrt::view_io(21,0,0,0) == other,"native resume");
+            !poll.waiting && s.stack.pop().lo == 201 && has_mask(other),"native resume");
         let trap = wcomp::native_export(s,inst,lookup("oob"),touch);
-        check(!ok(trap) && starts_with(trap.msg,"out of bounds memory access") && wrt::view_io(21,0,0,0) == other,"native trap");
+        check(!ok(trap) && starts_with(trap.msg,"out of bounds memory access") && has_mask(other),"native trap");
         check(ok(wcomp::native_export(s,inst,lookup("read"),touch)) && s.stack.pop().lo == 101,"post-trap native result");
-        check(wrt::view_io(22,0,mask,0) == 0,"restore first mask");
-        check(ok(wcomp::start_native_export(s,inst,lookup("park"),poll,touch)) && poll.waiting,"park before drop");
-        check(wrt::view_io(22,0,other,0) == 0,"change host mask before drop");
+        // A yield before a debit has no pending import to finish. Switch
+        // host permissions between polls, then suspend in an import too.
+        working = true;
+        let work = lookup("work");
+        let sum = lookup("sum_with_gc");
+        poll.fuel_interval = 200;
+        check(change_mask(mask),"work mask");
+        s.stack.push(wtype::val_i32(400));
+        check(ok(wcomp::start_native_export(s,inst,work,poll,touch)) && poll.waiting && poll.pending_debit != 0 &&
+            has_mask(mask),"fuel pending");
+        check(change_mask(other),"second work mask");
+        var callbacks: i64 = 0;
+        while poll.waiting {
+            if poll.pending_debit == 0 { callbacks += 1; }
+            check(ok(wcomp::drive_native_export(s,inst,work,0,previous,[],poll,wtype::err_ok(),touch)) &&
+                has_mask(other),"fuel resume");
+        }
+        check(callbacks == 1 && s.stack.pop().lo == 810,"fuel callback result");
+        // Compare an unsliced call to the same loop with copying GC
+        // during the first three fuel yields.
+        s.budget.fuel = 10000000;
+        s.stack.push(wtype::val_i32(5000));
+        check(ok(wcomp::native_export(s,inst,sum,touch)) && s.stack.pop().lo == 12503079,"unsliced sum");
+        let remaining = s.budget.fuel;
+        poll.fuel_interval = 500;
+        s.budget.fuel = 10000000;
+        s.stack.push(wtype::val_i32(5000));
+        check(ok(wcomp::start_native_export(s,inst,sum,poll,touch)),"start sliced sum");
+        var yields: i64 = 0;
+        while poll.waiting {
+            yields += 1;
+            check(poll.pending_debit != 0 && yields < 5000,"bounded sum polls");
+            if yields <= 3 { check(ok(wcomp::collect_native_caller(inst,poll)),"fuel GC"); }
+            check(ok(wcomp::drive_native_export(s,inst,sum,0,previous,[],poll,wtype::err_ok(),touch)) &&
+                has_mask(other),"resume after GC");
+        }
+        check(yields >= 5 && s.stack.pop().lo == 12503079 && s.budget.fuel == remaining,"sliced sum and exact fuel");
+        s.budget.fuel = 1000;
+        s.stack.push(wtype::val_i32(50000));
+        var err = wcomp::start_native_export(s,inst,sum,poll,touch);
+        check(ok(err) && poll.waiting,"yield before exhaustion");
+        while poll.waiting { err = wcomp::drive_native_export(s,inst,sum,0,previous,[],poll,wtype::err_ok(),touch); }
+        check(!ok(err) && starts_with(err.msg,"out of fuel") && s.budget.fuel < 500,"real fuel trap");
+        s.budget.fuel = 0xffffffffffffffff;
+        poll.fuel_interval = 1;
+        s.stack.push(wtype::val_i32(4));
+        check(ok(wcomp::start_native_export(s,inst,sum,poll,touch)) && poll.waiting,"tiny interval");
+        var tiny: i64 = 0;
+        while poll.waiting {
+            tiny += 1;
+            check(tiny < 16 && ok(wcomp::drive_native_export(s,inst,sum,0,previous,[],poll,wtype::err_ok(),touch)),"tiny interval progress");
+        }
+        check(s.stack.pop().lo == 589 && s.budget.fuel > 0x7fffffffffffffff &&
+            s.budget.fuel < 0xffffffffffffffff,"tiny interval result and full budget");
+        for i in 2 {
+            s.budget.fuel = 1000000;
+            s.stack.push(wtype::val_i32(400));
+            check(ok(wcomp::start_native_export(s,inst,work,poll,touch)) && poll.pending_debit != 0,"suspend for abort");
+            s.cancelled = i == 0;
+            if i == 1 { s.budget.fuel = poll.pending_debit-1; }
+            let before = s.budget.fuel;
+            err = wcomp::drive_native_export(s,inst,work,0,previous,[],poll,wtype::err_ok(),touch);
+            let reason = if i == 0 { "execution interrupted" } else { "out of fuel" };
+            check(!ok(err) && starts_with(err.msg,reason) && !poll.waiting && s.budget.fuel == before &&
+                inst.native_depth == 0 && has_mask(other),"cancel or reduce fuel while parked");
+            s.cancelled = false;
+        }
+        s.budget.fuel = 1000000;
+        check(ok(wcomp::native_export(s,inst,lookup("read"),touch)) && s.stack.pop().lo == 101,"reuse after abort");
+        check(change_mask(mask),"restore first mask");
+        if s.keyed_worker {
+            s.stack.push(wtype::val_i32(400));
+            check(ok(wcomp::start_native_export(s,inst,work,poll,touch)) && poll.pending_debit != 0,"drop during fuel yield");
+        } else {
+            working = false;
+            poll.fuel_interval = 0;
+            check(ok(wcomp::start_native_export(s,inst,lookup("park"),poll,touch)) && poll.waiting,"park before drop");
+        }
+        check(change_mask(other),"change host mask before drop");
         wcomp::release_native(inst);
-        check(wrt::view_io(21,0,0,0) == other && wrt::view_io(22,0,original,0) == 0,"drop parked stack");
+        check(has_mask(other) && change_mask(original),"drop parked stack");
         return wtype::err_ok();
     }
+    var plain = wrt::Store {};
+    wrt::store_init(plain,eng);
+    var views = wrt::MemoryViews {};
+    var empty = wrt::ProtectionKeys {};
+    check(ok(execute(eng,plain,views,empty)),"ordinary native Store");
+    print("Native fuel slicing, suspended collection, cancellation and reuse passed");
+    if !active { return; }
     check(ok(wrt::with_keyed_views(eng,pool,execute)),"native lease");
     check(mapping_key(address) == -1,"local unmap before reuse");
     check(ok(wrt::with_keyed_worker(eng,pool,execute)),"worker lease");

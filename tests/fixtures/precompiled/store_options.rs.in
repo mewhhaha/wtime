@@ -135,6 +135,33 @@ fn incremental_roots() {
 }
 
 #[test]
+fn incremental_adapter() {
+    // Only the caller's source changes. The unchanged target switches
+    // between an ABI-only entry and a body with a direct return address.
+    let make = |expr: &str| parse_wat(&format!(r#"(module
+        (func $target (export "target") (param i32) (result i32)
+            local.get 0 i32.const 5 i32.add)
+        (func (export "caller") (result i32) {expr})
+        (func (export "untouched") (result i32) i32.const 9))"#));
+    let alone = make("i32.const 41");
+    let called = make("i32.const 37 call $target");
+    let engine = default_engine();
+    for (prev, next, expected) in [(&alone, &called, 42), (&called, &alone, 41)] {
+        let compile = |prior, hits| compile_generation(next, &[], &[], &[],
+            std::path::Path::new(""), StoreContextRestore::Inline, hits, prior).unwrap();
+        let bytes = compile(Some(prev.as_slice()), 1);
+        assert_eq!(bytes, compile(None, 0));
+        let module = unsafe { Module::deserialize(&engine, &bytes) }.unwrap();
+        let mut store = Store::new(&engine, ());
+        let inst = Instance::new(&mut store, &module, &[]).unwrap();
+        let caller = inst.get_typed_func::<(), i32>(&mut store, "caller").unwrap();
+        let target = inst.get_typed_func::<i32, i32>(&mut store, "target").unwrap();
+        assert_eq!(caller.call(&mut store, ()).unwrap(), expected);
+        assert_eq!(target.call(&mut store, 11).unwrap(), 16);
+    }
+}
+
+#[test]
 fn integer_leaves() {
     // Exercise live copies across local reassignment, deferred narrow
     // arguments, unsigned extension and fallback after a partial expression.

@@ -219,7 +219,10 @@ fn store_mem_regs(a: X64Asm&) {
 
 fn store_safepoint(a: X64Asm&, pc: i64, frame: u32, start: i64) {
     binary::write_u32le(a.safepoints,pc as u32);
-    binary::write_u32le(a.safepoints,frame);
+    // A joined frame has the adapter's arguments and six register
+    // saves above its locals. Root offsets from the bottom do not move.
+    let size = if a.store_prefix == 0 { frame } else { (frame+a.store_prefix)|0x80000000 };
+    binary::write_u32le(a.safepoints,size);
     binary::write_u32le(a.safepoints,start as u32);
     binary::write_u32le(a.safepoints,(a.roots.len-start) as u32);
 }
@@ -282,6 +285,14 @@ fn store_bridge_guard(a: X64Asm&, bytes: i32, exhausted: i64) {
     x64_jcc(a,CC_B,exhausted);
 }
 
+fn store_incoming(a: const X64Asm&, bytes: i32) -> i32 {
+    let slots = if a.tail_args > bytes { a.tail_args } else { bytes };
+    // Keep the joined prefix a multiple of 16 so compact V3 frames
+    // still have size 8 + 16*n even with an odd number of arguments.
+    if a.store_finish >= 0 { return (slots+15)& -16; }
+    return slots;
+}
+
 fn store_definition(a: X64Asm&, m: const wdec::Module&, ty: wtype::SubTypeRec, body: i64, done: i64, stack: i64) {
     var args: StoreSlot[>..] = [];
     var rets: StoreSlot[>..] = [];
@@ -292,7 +303,7 @@ fn store_definition(a: X64Asm&, m: const wdec::Module&, ty: wtype::SubTypeRec, b
     store_mem_regs(a);
     x64_lea_disp(a,R14,R15,256);
     let bytes = store_bytes(args);
-    let incoming = if a.tail_args > bytes { a.tail_args } else { bytes };
+    let incoming = store_incoming(a,bytes);
     store_bridge_guard(a,incoming,stack);
     if ab+rb > 0 { x64_mov_rm(a,true,R10,R15,144); }
     if ab > 0 { x64_mov_rm(a,true,R11,R10,208); }
@@ -301,12 +312,16 @@ fn store_definition(a: X64Asm&, m: const wdec::Module&, ty: wtype::SubTypeRec, b
         if incoming > 0 { x64_sub_ri(a,true,RSP,incoming); }
         store_unpack(a,args,RSP,incoming-bytes,true,R11);
     }
-    x64_call(a,body);
-    // Arguments have been copied to traced locals in the body. Walk
-    // past the original copies and the six saved registers to the caller.
-    // The five traced callee-saved registers can still hold roots of a
-    // register-allocated caller. Mark this bridge for the V3 pushed mask.
-    if a.collect >= 0 { store_safepoint(a,a.code.len,((48+incoming) as u32)|0x80000000,a.roots.len); }
+    if a.store_finish >= 0 {
+        a.store_prefix = (48+incoming) as u32;
+        x64_jmp(a,body);
+        x64_bind(a,a.store_finish);
+    } else {
+        x64_call(a,body);
+        // Arguments have been copied to traced locals in the body. Walk
+        // past the original copies and saved registers to the caller.
+        if a.collect >= 0 { store_safepoint(a,a.code.len,((48+incoming) as u32)|0x80000000,a.roots.len); }
+    }
     store_check_exception(a,done);
     store_pack(a,rets,RSP,0,true,RBP);
     x64_xor_rr(a,false,R11,R11);

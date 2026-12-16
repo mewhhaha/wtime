@@ -161,7 +161,7 @@ fn store_exn_alloc(a: X64Asm&) {
 // immediately following it keep the two SysV stacks disjoint. A native
 // host trampoline parks its frame while Goose processes a WASI call.
 // No pointer into a transient support page survives a return to Goose.
-fn store_enter(a: X64Asm&) {
+fn store_enter(a: X64Asm&, polling: bool = false) {
     let save: u8[6] = [RBX,RBP,R12,R13,R14,R15];
     let enter = x64_new_label(a);
     let unwind = x64_new_label(a);
@@ -169,6 +169,7 @@ fn store_enter(a: X64Asm&) {
     let grow = x64_new_label(a);
     let table_grow = x64_new_label(a);
     let collect = x64_new_label(a);
+    let refill = x64_new_label(a);
     let exn = x64_new_label(a);
     let park = x64_new_label(a);
     let cont = x64_new_label(a);
@@ -179,6 +180,18 @@ fn store_enter(a: X64Asm&) {
     x64_mov_rm(a,true,RAX,RSP,8);  // resume
     for reg in save { x64_push(a,reg); }
     x64_mov_mr(a,true,RDI,248,RSP);
+    if polling {
+        // Reinstall on every switch. A synchronous host callback can
+        // re-enter this Store without inheriting the caller's quantum.
+        let set = x64_new_label(a);
+        x64_xor_rr(a,false,RCX,RCX);
+        x64_cmp_ri(a,true,RAX,2);
+        x64_jcc(a,CC_B,set);
+        x64_lea_rip(a,RCX,0,refill);
+        x64_sub_ri(a,true,RAX,2);
+        x64_bind(a,set);
+        x64_mov_mr(a,true,RDI,224,RCX);
+    }
     x64_test_rr(a,true,RAX,RAX);
     x64_jcc(a,CC_E,enter);
     x64_mov_rm(a,true,RSP,RDI,256);
@@ -225,6 +238,14 @@ fn store_enter(a: X64Asm&) {
     store_wait(a);
     x64_bind(a,notify);
     store_notify(a);
+
+    x64_bind(a,refill);
+    if polling {
+        // RDX points at the mapped guest return PC, RCX is the cost
+        // of the block whose debit must be retried after resumption.
+        x64_mov_ri64(a,RAX,0xfffffffffffffffb);
+        x64_jmp(a,park);
+    }
 
     // Park at the allocating instruction. RSI carries the request size
     // and RDX points at the mapped return PC above the stub's saved GPRs.

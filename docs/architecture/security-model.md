@@ -14,7 +14,8 @@ covers private interpreter views and native Store linear memories, including gro
 Required mode rejects unavailable keys. Automatic mode can use the default key.
 `with_keyed_worker` requires an exclusive key and joins each native worker before
 the Store owner services its callbacks. Host masks are restored around explicit traps
-and cooperative suspension. See the [hardware tests](../src/test_protection_keys.goose).
+and cooperative suspension, including [fuel polling](../development.md#native-gc-stack-maps-on-linux-x64).
+See the [hardware tests](../../src/test_protection_keys.goose).
 
 The key does not isolate shared memory, the GC heap, executable code or host resources.
 A joined thread shares the host process. The test does not establish hardware signal

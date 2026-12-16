@@ -794,7 +794,7 @@ fn native_fibers(inst: ComponentInstance&) -> wwasi::FiberStore {
 
 // A host import may request a full collection while its caller is parked.
 // Use the active frame's cursor until activate_native hands it back.
-fn collect_native_caller(inst: ComponentInstance&) -> wtype::Error {
+fn collect_native_caller(inst: ComponentInstance&, poll: wwasi::NativePoll = wwasi::NativePoll {}) -> wtype::Error {
     let index = inst.native_active;
     if index < 0 || index >= inst.native_busy.len || !inst.native_busy[index] {
         return wtype::err_new(wtype::ErrorKind.Host,"no active native caller");
@@ -802,7 +802,8 @@ fn collect_native_caller(inst: ComponentInstance&) -> wtype::Error {
     if inst.native_heap == 0 { return wtype::err_ok(); }
     var trace = native_trace(inst);
     var fs = native_fibers(inst);
-    if wwasi::collect_native(trace,inst.native_frames,inst.native_offsets[index],wwasi::GC_HEAP_BYTES,fs,wwasi::CollectionSite.Callback) != 0 {
+    let site = if poll.pending_debit != 0 { wwasi::CollectionSite.Fuel } else { wwasi::CollectionSite.Callback };
+    if wwasi::collect_native(trace,inst.native_frames,inst.native_offsets[index],wwasi::GC_HEAP_BYTES,fs,site) != 0 {
         return wtype::err_new(wtype::ErrorKind.Host,"native collection failed");
     }
     return wtype::err_ok();

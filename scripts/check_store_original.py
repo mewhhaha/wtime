@@ -24,6 +24,10 @@ fn compile_profile(engine: &Engine, wasm: impl AsRef<[u8]>, fuel: bool, omit_ver
 }
 
 fn compile_bytes(wasm: impl AsRef<[u8]>, fuel: bool, omit_version: bool) -> Vec<u8> {
+    compile_flags(wasm, fuel, omit_version, &[])
+}
+
+fn compile_flags(wasm: impl AsRef<[u8]>, fuel: bool, omit_version: bool, flags: &[&str]) -> Vec<u8> {
     let dir = std::path::PathBuf::from(std::env::var_os("IMAGE_DIR").unwrap());
     let src = dir.join("test.wasm");
     let dst = dir.join("test.cwasm");
@@ -34,7 +38,7 @@ fn compile_bytes(wasm: impl AsRef<[u8]>, fuel: bool, omit_version: bool) -> Vec<
             .arg("--allow-files").arg(&dir).arg("--").arg(&src).arg(&dst).status().unwrap()
     } else {
         let mut cmd = std::process::Command::new(std::env::var_os("GOOSE_RUN").unwrap());
-        cmd.arg("compile");
+        cmd.arg("compile").args(flags);
         if fuel { cmd.arg("--fuel"); }
         cmd.arg(&src).arg("-o").arg(&dst).status().unwrap()
     };
@@ -42,6 +46,56 @@ fn compile_bytes(wasm: impl AsRef<[u8]>, fuel: bool, omit_version: bool) -> Vec<
     std::fs::read(dst).unwrap()
 }
 """
+
+BOUNDARY_ADAPTER = r"""
+fn metered_boundary(engine: &Engine, wasm: impl AsRef<[u8]>) -> wtime_aot_host::Result<Module> {
+    compile_profile(engine, wasm, true, false)
+}
+
+fn boundary_image(engine: &Engine, wasm: impl AsRef<[u8]>) -> wtime_aot_host::Result<Vec<u8>> {
+    let mut flags = vec![];
+    if engine.get_spectre_mitigations() { flags.push("--spectre"); }
+    if engine.get_epoch_interruption() { flags.push("--epoch"); }
+    Ok(compile_flags(wasm, false, false, &flags))
+}
+
+fn boundary_module(engine: &Engine, wasm: impl AsRef<[u8]>) -> wtime_aot_host::Result<Module> {
+    let image = boundary_image(engine, wasm)?;
+    // The test directory is private and the compiler is the local build.
+    unsafe { Module::deserialize(engine, &image) }
+}
+"""
+
+
+def boundary_profiles(source):
+    # Keep all Rust compiler entry assertions. Also compile each original
+    # negative input through the Goose Store with the same feature disabled.
+    first = source.index("fn engine_policy_follows_shared_memory_and_serialized_code()")
+    prefix, body = source[:first], source[first:]
+    switches = re.findall(r"Config::(?:wasm_)?(\w+),", prefix)
+    if len(switches) != 13:
+        raise ValueError("review disabled feature cases")
+    names = json.dumps(["simd128" if name == "simd" else name for name in switches])
+    marker = "    for &(switch, wat) in cases {"
+    assert prefix.count(marker) == 1
+    prefix = prefix.replace(marker, f"""
+    let names = {names};
+    assert_eq!(names.len(), cases.len());
+    for (disabled, &(switch, wat)) in names.into_iter().zip(cases) {{
+        assert!(feature_image(wasm(wat), disabled).is_err(), "{{disabled}} accepted {{wat}}");
+        checked_image(&Engine::new(switch(&mut Config::new(), false)).unwrap(),
+                      wasm("(module)"), disabled).unwrap();
+""")
+    body, count = re.subn(r"\b(engine(?:_default|_spectre)?|source)\s*\.precompile_module\(",
+                          r"boundary_image(&\1, ", body)
+    if count != 9 or ".precompile_module(" in body:
+        raise ValueError("review boundary compiler calls")
+    start = body.index("fn fuel_charges_initialization_and_each_entry()")
+    end = body.index("\n}", start)
+    debit = body[start:end]
+    assert debit.count("Module::new(") == 1
+    body = body[:start] + debit.replace("Module::new(", "metered_boundary(") + body[end:]
+    return prefix + body.replace("Module::new(", "boundary_module(")
 
 FEATURE_ADAPTER = r"""
 // Test adapter only. Use the original host to load each configuration.
@@ -610,7 +664,10 @@ fn compile_shared(engine: &Engine, wasm: impl AsRef<[u8]>, policy: StoreContextR
 }
 """
     constructors = ADAPTER if "Module::new(" in source or "compile_profile(" in source else ""
-    adapted.write_text(source.replace("Module::new(", "compile_image(") + constructors + extra + bridge)
+    if suite == "security_host_boundary":
+        adapted.write_text(boundary_profiles(source) + ADAPTER + BOUNDARY_ADAPTER + FEATURE_ADAPTER)
+    else:
+        adapted.write_text(source.replace("Module::new(", "compile_image(") + constructors + extra + bridge)
     binary = tmp / suite
     cmd = ["rustc", "--edition", "2024", "--test", adapted, "-L",
            f"dependency={libs['wtime_aot_host'].parent}", "-o", binary]
@@ -646,7 +703,7 @@ fn compile_shared(engine: &Engine, wasm: impl AsRef<[u8]>, policy: StoreContextR
         else:
             print(f"SKIPPED: {SCRIPTW} requires --scriptw-dir", flush=True)
         print("Checking nested stack roots and cross-instance tail calls", flush=True)
-        run_selection(binary, host, env, ("nested_roots", "incremental_roots", "integer_leaves",
+        run_selection(binary, host, env, ("nested_roots", "incremental_roots", "incremental_adapter", "integer_leaves",
                       "goose_caller_rust_callee", "goose_caller_goose_callee", "configured_calls", "profile_order",
                       "custom_module_versions"))
 
@@ -655,7 +712,7 @@ def compare_protection_keys(host, tmp, goosew, bootstrap, compiler, runner):
     support = (tmp / "mpk-support").read_text()
     assert support in ("active", "unsupported")
     if support == "unsupported":
-        print("MPK hardware checks skipped by Rust, testing fallback only", flush=True)
+        print("MPK hardware checks skipped by Rust, testing ordinary fuel polling and fallback", flush=True)
     names = {
         "mpk::tests::hardware_pkru_guard_enforces_per_key_bits_and_restores_on_escape_and_drop",
         "mpk::tests::mpk_pool_enforces_strict_exclusive_leases_and_fails_closed_when_required",
@@ -665,16 +722,12 @@ def compare_protection_keys(host, tmp, goosew, bootstrap, compiler, runner):
     print(result.stdout, flush=True)
     assert set(re.findall(r"^test (\S+) \.\.\. ok$", result.stdout, re.M)) == names
     binary = build_linux_test(tmp, "protection_keys", goosew, bootstrap, memory_views=True)
-    if support == "active":
-        fixture = Path(__file__).resolve().parents[1] / "tests/fixtures/precompiled/keyed.wat"
-        wasm, image, order = tmp / "keyed.wasm", tmp / "keyed.image", tmp / "keyed.order"
-        order.write_bytes(b"")  # Emit a versioned Store image with default ordering.
-        subprocess.run([runner.with_name("wtime-conformance"), "encode", fixture, "-o", wasm], check=True)
-        subprocess.run([compiler, "--allow-files", tmp, "--", wasm, image, order], check=True, timeout=30)
-        subprocess.run([binary, "--allow-files", "/proc", "--allow-files", tmp, "--", support, image],
-                       check=True, timeout=30)
-    else:
-        subprocess.run([binary, "--", support], check=True, timeout=30)
+    fixture = Path(__file__).resolve().parents[1] / "tests/fixtures/precompiled/keyed.wat"
+    wasm, image = tmp / "keyed.wasm", tmp / "keyed.image"
+    subprocess.run([runner.with_name("wtime-conformance"), "encode", fixture, "-o", wasm], check=True)
+    subprocess.run([compiler, "--allow-files", tmp, "--", wasm, image, "--fuel"], check=True, timeout=30)
+    subprocess.run([binary, "--allow-files", "/proc", "--allow-files", tmp, "--", support, image],
+                   check=True, timeout=30)
     portable = build_test(tmp, "protection_keys", goosew, bootstrap)
     subprocess.run([portable, "--", "unsupported"], check=True, timeout=30)
 
@@ -725,6 +778,7 @@ if __name__ == "__main__":
         compare(host, runner, Path(work).resolve(), "gc_array_bulk", ())
         compare(host, runner, Path(work).resolve(), "prepared_snapshot", ())
         compiler = build_test(Path(work).resolve(), "store_compile", args.goosew, args.wtime_aot)
+        compare(host, runner, Path(work).resolve(), "security_host_boundary", (), embedding=compiler)
         for suite in ("fast_compile", "join_allocation", "short_trap_guards", "stack_switching", *PLACEMENT_CASES):
             compare(host, runner, Path(work).resolve(), suite, (), embedding=compiler)
         snapshot = build_test(Path(work).resolve(), "host_snapshot", args.goosew, args.wtime_aot)

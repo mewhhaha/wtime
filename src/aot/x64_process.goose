@@ -213,7 +213,7 @@ fn store_clone_thread(a: X64Asm&) {
     x64_syscall(a);
     x64_ud2(a);
     x64_bind(a,enter);
-    store_enter(a);
+    store_enter(a,true);
 }
 
 // Do not let exit or a guest trap in a worker terminate its siblings.
@@ -293,7 +293,7 @@ fn process_primitive(a: X64Asm&, name: const u8[:], reserve: i64, wide: bool, fa
     else if name == "guest_copy" || name == "guest_store" || name == "guest_check" || name == "read_guest_stdin" { process_guest_access(a, name, fail); }
     else if name == "store_cpu_mask" { store_cpu(a); }
     else if name == "store_watch" { store_watch(a); }
-    else if name == "store_switch" { store_enter(a); }
+    else if name == "store_switch" { store_enter(a,true); }
     else if name == "store_clone" { store_clone_thread(a); }
     else if name == "store_get_desc" { store_describe(a); }
     else if name == "store_read_pkru" {
