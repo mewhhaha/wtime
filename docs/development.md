@@ -346,7 +346,11 @@ Run `python3 -B scripts/check_typed.py /path/to/rust-checkout` to run six Rust u
 ### Rust test inventory
 
 The [per-test report](reference-coverage.tsv) compares Rust `6946bfe6` and the
-Goose build at `6c7721c5` on Linux x64. The key is workspace, configuration,
+Goose build at `6c7721c5` on Linux x64, with 67 further comparisons
+during verification of `12c925d1`. The latter used the working tree with
+the private keyed C worker changes. The additional adapters exercise
+bindings, conformance reports, the reactor and Preview 1 files. They do
+not use the keyed C worker. The key is workspace, configuration,
 test target and name. The 17 configurations overlap. Rust reported 2,329
 passes and 10 ignored entries across 2,339 rows. Rust tests can return early.
 The Rust result column records what the harness reported.
@@ -358,14 +362,20 @@ The Rust result column records what the harness reported.
 | `goose-generator-rust-macro` | 6 | The Rust macro used the Goose generator. |
 | `goose-compiler-rust-store` | 135 | The Rust Store used the Goose compiler in a passing test. This includes the external Scriptw pair. |
 | `call-replay` | 546 | Decoder, validator, component or x64 ABI calls matched. The surrounding Rust assertions remain separate. |
-| `paired-suite` | 511 | A named Rust test ran alongside a successful Goose port or fixture comparison. Individual assertions can differ. |
+| `goose-generator-rust-consumer` | 13 | Rust tests compiled or inspected Goose-generated bindings and checked errors. |
+| `adapted-rust-client` | 7 | Original Preview 1 tests ran against a Goose host via a test adapter. |
+| `fixture-replay` | 29 | Default CLI reports for inputs from 19 script tests and generator responses for WIT from ten unit tests matched. |
+| `paired-suite` | 529 | A named Rust test ran alongside a successful Goose port or fixture comparison. Individual assertions can differ. |
 | `stock-reader-rejection` | 2 | Rust rejected the foreign build fingerprint. Both cases passed with the separate pinned reader. |
 | `no-compiler-call` | 2 | The adapted test ran without invoking either compiler entrypoint under observation. |
 | `ignored` | 10 | Rust ignored the test in this configuration. Opt-in checks are reported separately. |
-| `not-selected` | 604 | Other tests in the same target have evidence. This case was outside the recorded selection. |
-| `unmapped` | 501 | The report has no per-case evidence for this target and configuration. |
+| `not-selected` | 646 | Other tests in the same target have evidence. This case was outside the recorded selection. |
+| `unmapped` | 392 | The report has no per-case evidence for this target and configuration. |
 
-The last two categories include tests that other scripts may exercise. They
+The last two categories contain 1,038 entries. The new comparisons moved
+52 entries from `unmapped` to `not-selected` because other cases in their
+target now have results. This change does not count as a replay. The
+remaining entries include tests that other scripts may exercise. They
 remain open in [#24](https://github.com/mewhhaha/wtime/issues/24). A successful
 report run means the comparisons completed with the recorded exceptions.
 It does not establish parity.

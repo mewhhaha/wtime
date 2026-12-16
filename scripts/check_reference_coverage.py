@@ -16,6 +16,8 @@ import build
 import check_component
 import check_frontend
 import check_run_original
+import check_reactor
+import check_reports
 import inventory_reference as reference
 from test import build_test
 
@@ -173,6 +175,70 @@ def observations(rows, root, output, scriptw):
 
     replay_calls(rows, root, output)
     runtime_comparisons(rows, root, output)
+    additional_comparisons(rows, root, output)
+
+
+def additional_comparisons(rows, root, output):
+    """Distinguish original assertions, paired ports and just the embedded inputs."""
+    def run(script, *args):
+        path = output / f"{script}.log"
+        with path.open("w") as log:
+            subprocess.run([sys.executable, "-B", "-u", f"scripts/check_{script}.py", *args],
+                           stdout=log, stderr=subprocess.STDOUT, cwd=ROOT, check=True)
+        return path.read_text()
+
+    def mark(key, status, adapter):
+        row = rows[key]
+        if row["goose"] != "unmapped" or row["ignored"] or row["rust"] != "ok":
+            raise ValueError(f"Unexpected comparison {key}: {row}")
+        row.update(goose=status, comparisons=[adapter])
+
+    log = run("bindgen_original", root)
+    replay = log.split("Running original bindgen consumer with the Goose generator\n", 1)[1]
+    passed = set(re.findall(r"^test (\w+) \.\.\. ok$", replay, re.M))
+    if len(passed) != 13 or "13 passed; 0 failed; 0 ignored" not in replay:
+        raise RuntimeError("Incomplete Rust bindgen consumer comparison")
+    for name in passed:
+        mark(("tools/wtime-bindgen", "all-features", "tests/bindgen.rs", name),
+             "goose-generator-rust-consumer", "bindgen_original")
+
+    # The WIT helper enumerates every unit test and refuses an empty extraction.
+    subprocess.run(["cargo", "build", "--locked"], cwd=root / "tools/wtime-bindgen", check=True)
+    log = run("wit_fixtures", root)
+    names = [key for key in rows if key[0] == "tools/wtime-component" and key[3].startswith("wit::tests::")]
+    if len(names) != 10 or "Matched 27/27 inputs" not in log:
+        raise RuntimeError("Incomplete WIT comparison")
+    for key in names:
+        mark(key, "fixture-replay", "wit_fixtures")
+
+    # The same embedded WAST text occurs in both Rust builds. Record the
+    # default CLI replay only once, without implying other tiers were run.
+    subprocess.run(["cargo", "build", "--locked", "-p", "wtime-conformance"], cwd=root, check=True)
+    log = run("reports", "--oracle", root / "target/debug/wtime-conformance", "--rust-source", root)
+    if "25 inputs from 19 Rust script tests matched the oracle" not in log:
+        raise RuntimeError("Incomplete script comparison")
+    for name in {name for name, _, _ in check_reports.original_scripts(root)}:
+        key, = [k for k in rows if k[:3] == (".", "default", "tools/wtime-conformance/src/main.rs")
+                and k[3].startswith("script::") and k[3].endswith("::" + name)]
+        mark(key, "fixture-replay", "reports")
+
+    log = run("reactor", root)
+    integrations = [k for k in rows if k[0] == "tools/wtime-wasi-host" and k[2] == "tests/reactor.rs"]
+    if len(integrations) != 14 or "alongside 21 Rust tests" not in log:
+        raise RuntimeError("Incomplete reactor comparison")
+    for key in integrations:
+        mark(key, "paired-suite", "reactor")
+    for name in check_reactor.LINUX_CASES:
+        mark(("tools/wtime-wasi-host", "all-features", "src/lib.rs", "os_reactor::tests::" + name),
+             "paired-suite", "reactor")
+
+    log = run("wasip1_files", root)
+    results = Counter(re.findall(r"^test (\w+) \.\.\. ok$", log, re.M))
+    if results.pop('links_poll_and_renumber') != 2 or len(results) != 7 or set(results.values()) != {2}:
+        raise RuntimeError(f"Unexpected Preview 1 filesystem results {results}")
+    for name in results:
+        mark(("tools/wtime-wasi", "all-features", "tests/wasi_preview1.rs", name),
+             "adapted-rust-client", "wasip1_files")
 
 
 # Record only named Rust tests selected by a successful comparison. The
