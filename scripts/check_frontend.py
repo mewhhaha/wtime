@@ -39,12 +39,12 @@ RECORDER = r"""
 """
 
 
-def capture(tmp):
+def capture(tmp, *, reference=ROOT, revision=REVISION, all_features=True, log=None):
     source, records = tmp / "source", tmp / "records"
     source.mkdir()
     records.mkdir()
     archive = tmp / "reference.tar"
-    subprocess.run(["git", "archive", REVISION, "-o", archive], cwd=ROOT, check=True)
+    subprocess.run(["git", "archive", revision, "-o", archive], cwd=reference, check=True)
     subprocess.run(["tar", "-xf", archive, "-C", source], check=True)
     for crate, file, func, policy in [
         ("wtime-decode", "module.rs", "decode", "policy"),
@@ -61,13 +61,14 @@ def capture(tmp):
         wrapper = src[start:end] + recorder.replace("@SUCCESS@", success)
         original = src[start:].replace(f"pub fn {func}(", f"fn {func}_recorded(", 1)
         path.write_text(src[:start] + wrapper + original)
-    subprocess.run(["cargo", "test", "--locked", "--all-features", "-p", "wtime-decode",
-                    "-p", "wtime-validate", "--", "--test-threads=1"], cwd=source, check=True,
+    options = ["--all-features"] if all_features else []
+    subprocess.run(["cargo", "test", "--locked", *options, "-p", "wtime-decode",
+                    "-p", "wtime-validate", "--", "--test-threads=1"], cwd=source, check=True, stdout=log, stderr=log,
                    env={**os.environ, "WTIME_RECORD_DIR": str(records), "CARGO_TARGET_DIR": str(tmp / "target")})
-    return pack(records)
+    return pack(records, revision)
 
 
-def pack(records):
+def pack(records, revision=REVISION):
     calls = []
     for path in records.glob("*.txt"):
         name, features, limits, result = path.read_text().split("\n", 3)
@@ -86,7 +87,7 @@ def pack(records):
     indices = {data: i for i, data in enumerate(modules)}
     policies = sorted({c[4] for c in calls})
     policy_ids = {policy: i for i, policy in enumerate(policies)}
-    return {"revision": REVISION, "features": FEATURES, "modules": [data.hex() for data in modules],
+    return {"revision": revision, "features": FEATURES, "modules": [data.hex() for data in modules],
             "limits": [dict(p) for p in policies],
             "calls": [[stage, name, indices[data], mask, policy_ids[policy], expected]
                       for stage, name, data, mask, policy, expected in sorted(calls)]}

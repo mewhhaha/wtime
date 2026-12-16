@@ -345,6 +345,59 @@ Run `python3 -B scripts/check_typed.py /path/to/rust-checkout` to run six Rust u
 
 ### Rust test inventory
 
+The [per-test report](reference-coverage.tsv) compares Rust `6946bfe6` and the
+Goose build at `6c7721c5` on Linux x64. The key is workspace, configuration,
+test target and name. The 17 configurations overlap. Rust reported 2,329
+passes and 10 ignored entries across 2,339 rows. Rust tests can return early.
+The Rust result column records what the harness reported.
+
+| Goose evidence | Rows | Interpretation |
+| --- | ---: | --- |
+| `goose-cli` | 16 | Original subprocess tests passed with the Goose launcher. |
+| `goose-c-library` | 6 | C clients and adapted unit tests linked against the Goose library. |
+| `goose-generator-rust-macro` | 6 | The Rust macro used the Goose generator. |
+| `goose-compiler-rust-store` | 135 | The Rust Store used the Goose compiler in a passing test. This includes the external Scriptw pair. |
+| `call-replay` | 546 | Decoder, validator, component or x64 ABI calls matched. The surrounding Rust assertions remain separate. |
+| `paired-suite` | 511 | A named Rust test ran alongside a successful Goose port or fixture comparison. Individual assertions can differ. |
+| `stock-reader-rejection` | 2 | Rust rejected the foreign build fingerprint. Both cases passed with the separate pinned reader. |
+| `no-compiler-call` | 2 | The adapted test ran without invoking either compiler entrypoint under observation. |
+| `ignored` | 10 | Rust ignored the test in this configuration. Opt-in checks are reported separately. |
+| `not-selected` | 604 | Other tests in the same target have evidence. This case was outside the recorded selection. |
+| `unmapped` | 501 | The report has no per-case evidence for this target and configuration. |
+
+The last two categories include tests that other scripts may exercise. They
+remain open in [#24](https://github.com/mewhhaha/wtime/issues/24). A successful
+report run means the comparisons completed with the recorded exceptions.
+It does not establish parity.
+
+The default and all-features builds each produced identical traces from
+111 frontend tests, including 545 decode and 497 validation calls. The
+report checks both traces against the replayed fixture. It also checks
+component decoding, validation and re-encoding for 222 calls from the
+all-features Rust host and 213 from the default host. Each configuration
+included 28 calls from `main` and one from a generated Rust test. These
+calls have no unique inventory entry. The host still ran in Rust, including
+TLS. Seven async inputs come from the component library tests. The three
+adapted cancellation and callback inputs run separately in the async suite.
+
+To reproduce, build Goose first and use a clean, separate Git checkout of
+the Rust revision with the locked sources in its `.cache` directory. Use
+Rust 1.99.0 with the Wasm targets, WABT and the same `GOOSEW` and
+`WTIME_AOT_BIN` as the build. Keep the build unchanged during the run.
+The Scriptw directory holds `smoke.wasm` and `smoke.wasm.runtime.wasm`.
+Omitting that option records `skipped-scriptw`.
+
+```sh
+python3 -B scripts/check_reference_coverage.py "$RUST" \
+  --out-dir build/coverage --scriptw-dir "$SCRIPTW_DIR"
+```
+
+The [report generator](../scripts/check_reference_coverage.py) retains the
+Cargo logs, adapter logs, individual Store compiler call counts and a JSON
+report alongside the TSV. The Store trace runs selected cases individually
+to attribute compiler calls. The runtime adapter trace records the names
+selected by Cargo, excluding extra observer tests from disposable copies.
+
 Run `python3 -B scripts/inventory_reference.py "$RUST" -o build/rust-tests.json` with
 a Rust checkout. The report lists each harness by source and each test by name.
 It keeps ignored cases, optional feature configurations and examples separate.

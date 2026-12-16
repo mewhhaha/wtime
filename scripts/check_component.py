@@ -36,28 +36,41 @@ RECORDER = r"""
 """
 
 
-def capture(tmp, host=False):
-    source, records = tmp / "source", tmp / "records"
+def instrument(tmp, reference=ROOT, revision=REVISION):
+    source = tmp / "source"
     source.mkdir()
-    records.mkdir()
     archive = tmp / "reference.tar"
-    subprocess.run(["git", "archive", REVISION, "-o", archive], cwd=ROOT, check=True)
+    subprocess.run(["git", "archive", revision, "-o", archive], cwd=reference, check=True)
     subprocess.run(["tar", "-xf", archive, "-C", source], check=True)
     crate = source / "tools/wtime-component"
     path = crate / "src/binary.rs"
     src = path.read_text()
-    path.write_text(src.replace("    decode_component_depth(bytes, limits, 0)", RECORDER, 1))
+    entry = "    decode_component_depth(bytes, limits, 0)"
+    if src.count(entry) != 1:
+        raise ValueError("component decoder changed")
+    path.write_text(src.replace(entry, RECORDER, 1))
+    return source
+
+
+def capture(tmp, host=False, *, source=None, all_features=True, log=None):
+    if source is None:
+        source = instrument(tmp)
+    records = tmp / "records"
+    records.mkdir()
+    crate = source / "tools/wtime-component"
     env = {**os.environ, "WTIME_RECORD_DIR": str(records)}
     cmd = ["cargo", "test", "--locked"]
     if host:
         crate = source / "tools/wtime-component-host"
         env.update(WTIME_REQUIRE_WASIP2_TESTS="1", WTIME_AOT_REQUIRE_NATIVE_TESTS="1",
                    CARGO_BUILD_JOBS="4", RUST_TEST_THREADS="4")
-        cmd.extend(["--no-fail-fast", "--features", "tls"])
+        cmd.append("--no-fail-fast")
+        if all_features:
+            cmd.append("--all-features")
     else:
         env["CARGO_TARGET_DIR"] = str(tmp / "target")
         cmd.extend(["--", "--test-threads=1"])
-    subprocess.run(cmd, cwd=crate, check=True, env=env)
+    subprocess.run(cmd, cwd=crate, check=True, env=env, stdout=log, stderr=log)
     return read_records(records)
 
 
@@ -98,7 +111,24 @@ def check(data):
 
 def check_call_fixtures(binaries):
     root = ROOT / "tests/fixtures"
-    paths = sorted((root / "component").rglob("*.wasm"))
+    # The interpreter tests live in a different Rust workspace. Three
+    # additional inputs are variants exercised by the async oracle client.
+    async_dir = root / "component/async"
+    interpreter = {async_dir / f"{name}.wasm" for name in (
+        "interp-builtins", "interp-context", "interp-sum5", "interp-ping", "interp-event",
+        "interp-badresult", "task-void")}
+    variants = {async_dir / f"{name}.wasm" for name in ("callback-wait", "callback-yield", "task-cancel")}
+    library = json.loads(gzip.decompress(FIXTURE.read_bytes()))
+    check(library)
+    original = {row[2] for row in library["calls"]}
+    for path in interpreter:
+        if path.read_bytes().hex() not in original:
+            raise SystemExit(f"{path.name} missing from Rust component library capture")
+    for path in variants:
+        if not path.is_file():
+            raise SystemExit(f"missing adapted async fixture {path.name}")
+    print(f"Matched {len(interpreter)} component library fixtures. {len(variants)} adapted inputs checked separately")
+    paths = sorted(set((root / "component").rglob("*.wasm")) - interpreter - variants)
     paths.append(root / "conformance/spin.wasm")
     paths.append(root / "wasi/open-return.wasm")
     paths.extend(sorted((root / "wasi").glob("p3-*.wasm")))

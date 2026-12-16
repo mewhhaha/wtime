@@ -562,6 +562,27 @@ def snapshot_image_cases(source, tests):
     return cases
 
 
+def trace_producer(binary, host, env, suite, names, evidence):
+    """Attribute compiler invocations per test, including tests which return early."""
+    tmp = Path(env["IMAGE_DIR"])
+    observed = tmp / "producer.log"
+    traced = dict(env, OBSERVED=str(observed))
+    for key in ("GOOSE_RUN", "GOOSE_EMBED"):
+        if key in env:
+            shim = tmp / f"trace-{key}"
+            shim.write_text('#!/bin/sh\nprintf "%s\\n" ' + key + ' >> "$OBSERVED"\n'
+                            + 'exec "$REAL_' + key + '" "$@"\n')
+            shim.chmod(0o700)
+            traced["REAL_" + key] = env[key]
+            traced[key] = str(shim)
+    with evidence.open("a") as out:
+        for name in sorted(names):
+            observed.write_text("")
+            run_selection(binary, host, traced, [name])
+            calls = observed.read_text().splitlines()
+            out.write(json.dumps(dict(suite=suite, name=name, calls=len(calls))) + "\n")
+
+
 def compare(host, runner, tmp, suite, cases, embedding=None, scriptw_dir=None, snapshot=None):
     result = subprocess.run(["cargo", "test", "--locked", "--test", suite,
                              "--message-format=json", "--no-run"], cwd=host,
@@ -709,7 +730,11 @@ fn compile_shared(engine: &Engine, wasm: impl AsRef<[u8]>, policy: StoreContextR
                 selection = (*cases, RUNTIME_SNAPSHOT, *RUNTIME_HOST_PORTS, RUNTIME_MPK)
             else:
                 selection = (*cases, RUNTIME_MPK, RUNTIME_SNAPSHOT, "dwarf_readelf_and_incremental")
-        run_selection(exe, host, env, selection)
+        evidence = os.environ.get("WTIME_TEST_PRODUCERS")
+        if evidence and label == "Goose":
+            trace_producer(exe, host, env, suite, selection or tests, Path(evidence))
+        else:
+            run_selection(exe, host, env, selection)
     if extra:
         if scriptw_dir:
             env["SCRIPTW_DIR"] = str(scriptw_dir.resolve(strict=True))

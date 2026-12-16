@@ -1,0 +1,406 @@
+"""Record Rust test outcomes and the narrower set of observed Goose replays on Linux."""
+import argparse
+from collections import Counter
+import csv
+import gzip
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+import build
+import check_component
+import check_frontend
+import check_run_original
+import inventory_reference as reference
+from test import build_test
+
+ROOT = Path(__file__).resolve().parents[1]
+RUST_ENV = dict(WTIME_REQUIRE_C_API_TESTS="1", WTIME_AOT_REQUIRE_NATIVE_TESTS="1",
+                WTIME_REQUIRE_WASIP2_TESTS="1", CARGO_BUILD_JOBS="4", RUST_TEST_THREADS="4")
+
+
+def revision(root):
+    if Path(subprocess.check_output(["git", "rev-parse", "--show-toplevel"], cwd=root, text=True).strip()) != root:
+        raise ValueError(f"{root} must be a Git checkout")
+    subprocess.run(["git", "diff", "--quiet", "HEAD", "--", "."], cwd=root, check=True)
+    return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
+
+
+def rust_outcomes(path, log, harnesses):
+    """Match Cargo's test binaries to source paths, including duplicate test names."""
+    sources, results = {}, {}
+    target = None
+    for line in log.splitlines():
+        if line.startswith('{"reason":'):
+            item = json.loads(line)
+            if item.get("executable"):
+                sources[Path(item["executable"]).name] = str(Path(item["target"]["src_path"]).relative_to(path))
+            continue
+        match = re.match(r"^\s+Running (.*?) \((.*)\)$", line)
+        if match:
+            target = sources[Path(match[2]).name]
+        elif line.startswith("   Doc-tests "):
+            target = line.strip()
+        # The host harness can run an exact test again in a child process.
+        # Only accept a passing summary for an unfiltered parent harness.
+        summary = re.match(r"test result: ok\. (\d+) passed; 0 failed; (\d+) ignored; 0 measured; 0 filtered out;", line)
+        if target and summary:
+            h = harnesses[target]
+            if tuple(map(int, summary.groups())) == (len(h["enabled"]), len(h["ignored"])):
+                for key in ("enabled", "ignored"):
+                    for case in h[key]:
+                        results[target, case] = "ok" if key == "enabled" else "ignored"
+        case = re.match(r"^test (.+?) \.\.\. (ok|ignored|FAILED)\b", line)
+        if target and case:
+            name = case[1].removesuffix(" - compile").removesuffix(" - compile fail") + ": test"
+            if name in harnesses[target]["enabled"] or name in harnesses[target]["ignored"]:
+                results[target, name] = case[2]
+    return results
+
+
+def rust_runs(root, output, harnesses):
+    rows = {}
+    errors = []
+    for path, config, options in reference.configurations(root):
+        group = str(path.relative_to(root))
+        selected = {h["target"]: h for h in harnesses if (h["workspace"], h["configuration"]) == (group, config)}
+        base = output / ((group if group != "." else "core").replace("/", "-") + "-" + config)
+        log = base.with_suffix(".log")
+        args = ["cargo", "test", "--locked", "--workspace", "--no-fail-fast",
+                "--message-format=json-render-diagnostics", "--color", "never", *options]
+        with log.open("w") as stream:
+            status = subprocess.run(args, cwd=path, env={**os.environ, **RUST_ENV}, stdout=stream,
+                                    stderr=subprocess.STDOUT).returncode
+        if status:
+            errors.append(f"{group} {config} exited {status}")
+        actual = rust_outcomes(path, log.read_text(), selected)
+        for target, harness in selected.items():
+            for kind in ("enabled", "ignored"):
+                for case in harness[kind]:
+                    result = actual.get((target, case), "unconfirmed")
+                    if result != ("ok" if kind == "enabled" else "ignored"):
+                        errors.append(f"{group} {config} {target} {case} {result}")
+                    rows[group, config, target, case.removesuffix(": test")] = dict(
+                        rust=result, ignored=kind == "ignored", goose="unmapped", issue=24)
+        print(group, config, dict(Counter(actual.values())), flush=True)
+    return rows, errors
+
+
+def observations(rows, root, output, scriptw):
+    """Report mixed Rust/Goose harnesses separately from direct API comparisons."""
+    def run(adapter, *args, env=None, failures=()):
+        log = output / f"{adapter}.log"
+        cmd = [sys.executable, "-B", "-u", f"scripts/check_{adapter}.py", root, *args]
+        with log.open("w") as stream:
+            result = subprocess.run(cmd, cwd=ROOT, env=env, stdout=stream, stderr=subprocess.STDOUT)
+        text = log.read_text()
+        if result.returncode:
+            # Only the two stock Rust readers are expected to reject the
+            # foreign identity. Keep both failures in the per-case result.
+            failed = re.findall(r"^FAIL (\S+)", text, re.M)
+            if (not failures or result.returncode != 1 or set(failed) != set(failures)
+                    or "7/9 selected original wtime-run tests passed, 0 filtered" not in text):
+                raise RuntimeError(f"{adapter} failed, see {log}")
+            for block in re.split(r"^(?:PASS|FAIL) ", text, flags=re.M):
+                if block.split("\n")[0] in failures and "configuration fingerprint mismatch" not in block:
+                    raise RuntimeError(f"Unexpected rejection in {log}")
+        return text
+
+    def record(tool, target, name, outcome, config="all-features", **details):
+        row = rows["tools/wtime-" + tool, config, target, name]
+        if row["goose"] != "unmapped" or row["ignored"]:
+            raise ValueError(f"Duplicate or ignored observation: {target} {name}")
+        row.update(goose=outcome, **details)
+
+    def libtest(tool, target, marker, text, count, status):
+        replay = text.split(marker + "\n", 1)[1]
+        cases = re.findall(r"^test (\S+) \.\.\. ok$", replay, re.M)
+        if len(cases) != count or f"{count} passed; 0 failed; 0 ignored" not in replay:
+            raise RuntimeError(f"Unexpected result for {tool}/{target}")
+        for name in cases:
+            record(tool, target, name, status)
+
+    libtest("aot", "tests/x64_cli.rs", "Goose launcher", run("aot_cli"), 9, "goose-cli")
+    libtest("bindgen-macro", "tests/macro_bindgen.rs", "Running original macro consumer with the Goose generator",
+            run("bindgen_macro"), 6, "goose-generator-rust-macro")
+    c_tests = re.findall(r"^Goose (\S+) passed$", run("c_api"), re.M)
+    if len(c_tests) != 6:
+        raise RuntimeError("Incomplete C client suite")
+    for name in c_tests:
+        unit = name.startswith("abi_tests::")
+        record("c-api", "src/lib.rs" if unit else "tests/c_smoke.rs",
+               name.removeprefix("abi_tests::"), "goose-c-library")
+
+    suites = check_run_original.SUITES
+    stock = run("run_original", failures=suites["precompile_cwasm"])
+    upgraded = run("rust_receiver")
+    if "Salted reader rejected the correct Goose pin" not in upgraded:
+        raise RuntimeError("Missing build salt rejection")
+    for suite, cases in suites.items():
+        for name in cases:
+            if f"PASS {name}" not in upgraded.splitlines():
+                raise RuntimeError(f"Missing pinned replay of {name}")
+            result, = re.findall(rf"^(PASS|FAIL) {re.escape(name)}$", stock, re.M)
+            record("component-host", f"tests/{suite}.rs", name,
+                   "goose-cli" if result == "PASS" else "stock-reader-rejection", "default",
+                   pinned_reader="ok")
+
+    calls = output / "calls.jsonl"
+    calls.write_text("")
+    extra = ["--scriptw-dir", scriptw] if scriptw else []
+    run("store_original", *extra, env=dict(os.environ, WTIME_TEST_PRODUCERS=str(calls)))
+    for line in calls.read_text().splitlines():
+        case = json.loads(line)
+        if (case["suite"], case["name"]) == ("wave2_runtime", "dwarf_readelf_and_incremental"):
+            continue  # Additional adapter test, absent from the upstream inventory.
+        target = f"tests/{case['suite']}.rs"
+        name = case["name"]
+        if case["calls"]:
+            record("aot/host", target, name, "goose-compiler-rust-store", invocations=case["calls"])
+        elif not rows["tools/wtime-aot/host", "all-features", target, name]["ignored"]:
+            record("aot/host", target, name, "no-compiler-call")
+    if scriptw:
+        record("aot/host", "tests/store_suite.rs", "real_scriptw_r_and_p_load_into_shared_engine",
+               "goose-compiler-rust-store", fixture="scriptw")
+    else:
+        record("aot/host", "tests/store_suite.rs", "real_scriptw_r_and_p_load_into_shared_engine",
+               "skipped-scriptw")
+
+    replay_calls(rows, root, output)
+    runtime_comparisons(rows, root, output)
+
+
+# Record only named Rust tests selected by a successful comparison. The
+# Goose part is a port or fixture replay at suite level, so retain the gap
+# for each individual test rather than inferring assertion-level parity.
+RUNTIME_ADAPTERS = (
+    "calls", "typed", "core_api", "control_maps", "counters", "plans", "compact", "bindings",
+    "compact_memory", "register", "runtime_limits", "backtraces", "memory", "shared_workers", "gc",
+    "continuations", "registry", "rollback", "instructions", "lowered", "cursors", "tiers",
+)
+
+CARGO_TRACE = r'''#!/usr/bin/env -S python3 -B
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+args = sys.argv[1:]
+cargo = os.environ["REAL_CARGO"]
+if not args or args[0] != "test" or "--no-run" in args:
+    os.execv(cargo, [cargo, *args])
+result = subprocess.run([cargo, *args], stdout=subprocess.PIPE)
+sys.stdout.buffer.write(result.stdout)
+if result.returncode == 0:
+    names = re.findall(r"^test (\S+) \.\.\. ok$", result.stdout.decode(), re.M)
+    if names:
+        with open(os.environ["CARGO_TEST_SELECTION"], "a") as out:
+            out.write(json.dumps([str(Path.cwd()), args, names]) + "\n")
+sys.exit(result.returncode)
+'''
+
+
+def runtime_comparisons(rows, root, output):
+    with tempfile.TemporaryDirectory() as work:
+        tmp = Path(work)
+        cargo = tmp / "cargo"
+        cargo.write_text(CARGO_TRACE)
+        cargo.chmod(0o700)
+        selected = tmp / "selected"
+        env = dict(os.environ, PATH=f"{tmp}:{os.environ['PATH']}", REAL_CARGO=shutil.which("cargo"),
+                   CARGO_TEST_SELECTION=str(selected))
+        for adapter in RUNTIME_ADAPTERS:
+            log = output / f"runtime-{adapter}.log"
+            selected.write_text("")
+            with log.open("w") as stream:
+                cmd = [sys.executable, "-B", f"scripts/check_{adapter}.py", root]
+                result = subprocess.run(cmd, env=env, cwd=ROOT, stdout=stream, stderr=subprocess.STDOUT)
+                if result.returncode:
+                    raise RuntimeError(f"{adapter} failed, see {log}")
+                if adapter == "typed":
+                    # The adapter compares captured fixtures. Execute them as well.
+                    typed = build_test(tmp, "typed", build.find_goosew(None), build.find_prev_wtime_aot(None))
+                    subprocess.run([typed, "--allow-files", "/", "--", ROOT / "tests/fixtures"], check=True,
+                                   stdout=stream, stderr=subprocess.STDOUT)
+            for line in selected.read_text().splitlines():
+                cwd, args, names = json.loads(line)
+                # The compact and register adapters instrument disposable
+                # copies under the same crate path.
+                if Path(cwd).parts[-2:] != ("crates", "wtime-runtime") and "wtime-runtime" not in args:
+                    continue
+                if "--lib" in args:
+                    target = "src/lib.rs"
+                elif "--test" in args:
+                    target = "tests/" + args[args.index("--test") + 1] + ".rs"
+                else:
+                    continue
+                config = "all-features" if "--all-features" in args else "default"
+                for name in names:
+                    key = (".", config, "crates/wtime-runtime/" + target, name)
+                    if key not in rows and Path(cwd) != root / "crates/wtime-runtime":
+                        print(f"{adapter} additional instrumentation test {name}", flush=True)
+                        continue
+                    row = rows[key]
+                    if row["goose"] == "unmapped":
+                        row["goose"] = "paired-suite"
+                    row.setdefault("comparisons", []).append(adapter)
+            print(f"Completed runtime comparison {adapter}", flush=True)
+    # These three adapters launch whole Cargo test executables directly
+    # after --no-run, then capture their inputs in an instrumented copy.
+    for suite, adapter in (("proposals", "runtime_limits"), ("register_parity_regressions", "runtime_limits"),
+                           ("multi_tier_fuzz", "tiers")):
+        for key, row in rows.items():
+            if key[:3] == (".", "all-features", f"crates/wtime-runtime/tests/{suite}.rs") and not row["ignored"]:
+                row.update(goose="paired-suite", comparisons=[adapter])
+
+
+def replay_host_calls(rows, root, output, tmp, harness):
+    rev = revision(root)
+    source = check_component.instrument(tmp, root, rev)
+    for config in ("all-features", "default"):
+        capture = tmp / config
+        capture.mkdir()
+        with (output / f"component-host-{config}.log").open("w") as log:
+            records = check_component.capture(capture, host=True, source=source,
+                                               all_features=config == "all-features", log=log)
+        calls = check_component.pack(records)
+        check_component.replay(capture, harness, calls, host=config == "all-features")
+        # A thread name identifies a case only within its configuration.
+        # Subprocesses and worker threads may lack a test name entirely.
+        named = Counter(r[0] for r in calls["calls"])
+        for name, count in sorted(named.items()):
+            matches = [v for (workspace, mode, _, case), v in rows.items()
+                       if workspace == "tools/wtime-component-host" and mode == config and case == name]
+            if len(matches) != 1 or matches[0]["ignored"]:
+                print(f"{config} component calls without a unique test: {name} ({count})", flush=True)
+                continue
+            row = matches[0]
+            if row["goose"] == "unmapped":
+                row.update(goose="call-replay", fixture="host-decoder-" + rev[:8])
+            row["component_calls"] = count
+        print(f"Completed component host comparison {config}", flush=True)
+
+
+def replay_calls(rows, root, output):
+    # The fixtures contain individual calls and expected diagnostics. Do not
+    # infer that the surrounding Rust assertions also ran against Goose.
+    with tempfile.TemporaryDirectory() as work:
+        tmp = Path(work)
+        goosew, bootstrap = build.find_goosew(None), build.find_prev_wtime_aot(None)
+        harness = build_test(tmp, "frontend", goosew, bootstrap)
+        if check_frontend.replay(tmp, harness):
+            raise RuntimeError("Frontend replay failed")
+    frontend = json.loads(gzip.decompress(check_frontend.FIXTURE.read_bytes()))
+    component = json.loads(gzip.decompress(check_component.FIXTURE.read_bytes()))
+    check_component.check(component)
+    with tempfile.TemporaryDirectory() as work:
+        tmp = Path(work)
+        harness = build_test(tmp, "component", goosew, bootstrap)
+        check_component.replay(tmp, harness, component)
+        replay_host_calls(rows, root, output, tmp, harness)
+    for name, count in Counter(call[0] for call in component["calls"]).items():
+        row, = [v for (workspace, config, _, test), v in rows.items()
+                if workspace == "tools/wtime-component" and config == "all-features" and test == name]
+        row.update(goose="call-replay", calls=count, fixture=component["revision"])
+
+    # Share a Goose replay across configurations only if the complete input
+    # and result traces match, including feature masks, limits and diagnostics.
+    rev = revision(root)
+    for config in ("all-features", "default"):
+        with tempfile.TemporaryDirectory() as work, (output / f"frontend-{config}.log").open("w") as log:
+            fresh = check_frontend.capture(Path(work), reference=root, revision=rev,
+                                           all_features=config == "all-features", log=log)
+        if fresh != dict(frontend, revision=rev):
+            raise RuntimeError(f"Recorded frontend calls changed for {config}")
+        for name, count in Counter(call[1] for call in fresh["calls"]).items():
+            row, = [v for (workspace, mode, _, test), v in rows.items()
+                    if workspace == "." and config == mode and test == name]
+            row.update(goose="call-replay", calls=count, fixture=rev)
+
+    with tempfile.TemporaryDirectory() as work:
+        tmp = Path(work)
+        profiles = build_test(tmp, "profiles", goosew, bootstrap)
+        subprocess.run([profiles, "--allow-files", "/", "--"], check=True, cwd=ROOT, timeout=60)
+        cases = [v for k, v in rows.items()
+                 if k[:3] == (".", "all-features", "crates/wtime-runtime/tests/feature_profiles.rs")]
+        if len(cases) != 28:
+            raise RuntimeError("Recheck the feature profile port against this revision")
+        for row in cases:
+            row.update(goose="paired-suite", comparisons=["test_profiles"])
+        trace = tmp / "matrix"
+        with (output / "matrix.log").open("w") as log:
+            subprocess.run([sys.executable, "-B", "scripts/check_aot_matrix.py", "--reference", root,
+                            "--save", trace], check=True, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT)
+        for case in trace.glob("[0-9]*"):
+            name = (case / "test").read_text()
+            row = rows["tools/wtime-aot", "all-features", "src/lib.rs", name]
+            row.update(goose="call-replay", fixture="x64-oracle")
+            row["calls"] = row.get("calls", 0) + (case / "input").read_bytes().count(b"call ")
+
+
+def save(rows, output, rust, errors):
+    tested = {"goose-cli", "goose-c-library"}
+    selected = {key[:3] for key, row in rows.items() if row["goose"] != "unmapped"}
+    for key, row in rows.items():
+        if row["goose"] == "unmapped":
+            if row["ignored"]:
+                row["goose"] = "ignored"
+            elif key[:3] in selected:
+                row["goose"] = "not-selected"
+        if row["goose"] in tested:
+            row.pop("issue")
+    counts = dict(Counter(r["goose"] for r in rows.values()))
+    report = dict(rust_revision=rust,
+                  goose_revision=subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip(),
+                  platform=subprocess.check_output(["rustc", "-vV"], text=True).strip(),
+                  counts=counts, errors=errors,
+                  cases=[dict(workspace=group, configuration=config, target=target, name=case, **row)
+                         for (group, config, target, case), row in sorted(rows.items())])
+    (output / "coverage.json").write_text(json.dumps(report, indent=2) + "\n")
+    with (output / "coverage.tsv").open("w", newline="") as stream:
+        fields = ["workspace", "configuration", "target", "name", "rust", "goose", "evidence", "pinned_reader", "issue"]
+        writer = csv.DictWriter(stream, fields, delimiter="\t", lineterminator="\n", restval="-", extrasaction="ignore")
+        writer.writeheader()
+        for case in report["cases"]:
+            evidence = case.get("fixture", "-")
+            if "comparisons" in case:
+                evidence = ",".join(sorted(set(case["comparisons"])))
+            if "invocations" in case:
+                evidence = f"{case['invocations']} producer calls"
+            writer.writerow(dict(case, evidence=evidence))
+    print(f"{len(rows)} entries including repeated configurations", counts, flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("reference", type=Path, help="clean Rust checkout with locked test sources")
+    parser.add_argument("--out-dir", type=Path, required=True)
+    parser.add_argument("--scriptw-dir", type=Path, help="directory with smoke.wasm and smoke.wasm.runtime.wasm")
+    args = parser.parse_args()
+    root = args.reference.resolve(strict=True)
+    output = args.out_dir.resolve()
+    output.mkdir(parents=True, exist_ok=True)
+    rust = revision(root)
+    harnesses = list(reference.inventory(root))
+    (output / "inventory.json").write_text(json.dumps(harnesses, indent=2) + "\n")
+    rows, errors = rust_runs(root, output, harnesses)
+    try:
+        observations(rows, root, output, args.scriptw_dir.resolve(strict=True) if args.scriptw_dir else None)
+    except Exception as exc:
+        errors.append(str(exc))
+        raise
+    finally:
+        save(rows, output, rust, errors)
+    if errors:
+        raise SystemExit(f"Reference failures recorded in {output / 'coverage.json'}")
+
+
+if __name__ == "__main__":
+    main()
