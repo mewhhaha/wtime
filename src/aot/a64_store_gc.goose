@@ -4,6 +4,7 @@ import types.types;
 import decode.module;
 import aot.a64_asm;
 import aot.a64_host;
+import aot.a64_segments;
 import aot.a64_store_abi;
 import aot.a64_store_cont;
 import aot.store_layout;
@@ -45,22 +46,17 @@ fn arm_reserve(a: A64Asm&, bytes: u32, slot: u32, frame: u32, dynamic_width: u8 
     a64_bind(a,fits);
     a64_spec_barrier(a);
     a64_str64_uoff(a,11,0,0);
+    if slot == 0xffffffff {
+        // Extern boxes have a fixed header independent of module types.
+        a64_mov_imm64(a,11,4);
+        a64_str64_uoff(a,11,9,0);
+        return;
+    }
     a64_ldr64_uoff(a,10,28,152);
     a64_mov_imm64(a,11,slot*4);
     a64_add_rr(a,true,10,10,11);
     a64_emit(a,0xb940014b); // ldr w11,[x10]
     a64_str64_uoff(a,11,9,0);
-}
-
-// Managed and external refs occupy one 32-bit field in the ABI 5 heap.
-// The low two bits distinguish tagged immediates from aligned addresses.
-fn arm_compress(a: A64Asm&) {
-    let done = a64_new_label(a);
-    a64_mov_imm64(a,13,3);
-    a64_and(a,true,13,11,13);
-    a64_cmp(a,13,31,1,done);
-    a64_emit(a,0xd341fd6b); // lsr x11,x11,#1
-    a64_bind(a,done);
 }
 
 fn arm_expand(a: A64Asm&, external: bool) {
@@ -140,14 +136,25 @@ fn arm_field(a: A64Asm&, width: u8, write: bool, zero: bool, signed: bool, compr
 fn arm_store_struct(a: A64Asm&, m: const wdec::Module&, ins: wdec::Instruction,
                     store: const ArmStoreEntries&, frame: u32) {
     let ty = m.subtypes[ins.a];
-    if ins.opcode <= 0xfb01 {
-        let zero = ins.opcode == 0xfb01;
-        var bytes: u32 = 8;
+    if ins.opcode <= 0xfb01 || ins.opcode == 0xfb20 || ins.opcode == 0xfb21 {
+        let zero = ins.opcode == 0xfb01 || ins.opcode == 0xfb21;
+        if ty.has_descriptor {
+            // The collector can relocate the descriptor during allocation.
+            // Check it here and reload it from its mapped stack slot below.
+            a64_ldr64_uoff(a,11,22,0);
+            a64_cmp(a,11,31,0,a.traps[4]);
+        }
+        var bytes: u32 = if ty.has_descriptor { 16 } else { 8 };
         if ty.len1 > 0 {
             let last = ty.start1+ty.len1-1;
             bytes = (store.fields[last]+gc_width(m,m.fields[last].storage)+7)&0xfffffff8;
         }
         arm_reserve(a,bytes,store.canon_count+store.slots[ins.a],frame);
+        if ty.has_descriptor {
+            a64_pop_x22(a,11);
+            arm_compress(a);
+            a64_emit(a,0xb900092b); // str w11,[x9,#8]
+        }
         for i in ty.len1 {
             let at = ty.start1+ty.len1-1-i;
             let width = gc_width(m,m.fields[at].storage);
@@ -290,34 +297,16 @@ fn arm_store_array(a: A64Asm&, m: const wdec::Module&, ins: wdec::Instruction,
     }
 }
 
-// Compare an actual Store-wide canonical type ID in W10 with the
-// requested module type. The first ten ancestors live in the display,
-// deeper targets require the checked out-of-line ancestor vector.
-fn arm_match_type(a: A64Asm&, m: const wdec::Module&, h: wtype::HeapType, slot: u32, miss: i64) {
-    if !m.subtypes[h.idx].final_ && h.kind != wtype::HeapKind.ExactDefined {
-        let depth = store_type_depth(m.subtypes,h.idx);
-        a64_ldr64_uoff(a,11,28,144);
-        a64_ldr64_uoff(a,11,11,112);
-        a64_emit(a,0x8b0a196b); // add x11,x11,x10,lsl #6
-        if depth < DISPLAY_LEN {
-            a64_emit(a,0xb940016a|(((depth as u32)+4)<<10));
-        } else {
-            a64_emit(a,0xb940096a); // ldr w10,[x11,#8]
-            a64_mov_imm64(a,12,depth as u64);
-            a64_cmp(a,10,12,3,miss);
-            a64_spec_barrier(a);
-            a64_ldr64_uoff(a,11,11,56);
-            a64_emit(a,0xb940016a|((depth as u32)<<10));
-        }
-    }
-    a64_ldr64_uoff(a,11,28,152);
-    a64_emit(a,0xb940016b|(slot<<10));
-    a64_cmp(a,10,11,1,miss);
-}
-
 // Casts and conditional branches keep the original operand in X22.
 fn arm_ref_check(a: A64Asm&, m: const wdec::Module&, slots: const u32[:], h: wtype::HeapType,
-                 nullable: bool, hit: i64, miss: i64) {
+                 nullable: bool, hit: i64, miss: i64, descriptor: bool = false) {
+    if descriptor {
+        // Even a nullable cast must trap for a null descriptor.
+        a64_pop_x22(a,11);
+        a64_cmp(a,11,31,0,a.traps[4]);
+        arm_compress(a);
+        a64_mov_rr(a,false,8,11);
+    }
     a64_ldr64_uoff(a,9,22,0);
     a64_cmp(a,9,31,0,if nullable { hit } else { miss });
     let k = h.kind;
@@ -355,7 +344,118 @@ fn arm_ref_check(a: A64Asm&, m: const wdec::Module&, slots: const u32[:], h: wty
         if defined {
             a64_emit(a,0x53037d4a); // lsr w10,w10,#3
             arm_match_type(a,m,h,slots[h.idx],miss);
+            if descriptor {
+                a64_spec_barrier(a);
+                a64_emit(a,0xb940092b); // ldr w11,[x9,#8]
+                a64_cmp(a,8,11,1,miss);
+            }
         }
     }
     a64_b(a,hit);
+}
+
+// A data segment offset counts bytes, while the length counts elements.
+// Check both ranges before allocating an array or changing any of its slots.
+fn arm_array_segment(a: A64Asm&, m: const wdec::Module&, ins: wdec::Instruction,
+                     store: const ArmStoreEntries&, frame: u32) -> bool {
+    let elem = ins.opcode == 0xfb0a || ins.opcode == 0xfb13;
+    let init = ins.opcode >= 0xfb12;
+    let storage = m.fields[m.subtypes[ins.a].start1].storage;
+    let width = gc_width(m,storage);
+    let packed = gc_compressed(m,storage);
+    if init {
+        a64_pop_x22(a,2);
+        a64_pop_x22(a,1);
+        a64_mov_rr(a,false,2,2);
+        a64_mov_rr(a,false,1,1);
+        arm_array_range(a,width);
+    } else {
+        // Leave the original stack intact for the allocation's root map.
+        a64_emit(a,0xb94002c2); // ldr w2,[x22]
+        a64_emit(a,0xb9400ac1); // ldr w1,[x22,#8]
+    }
+    a64_segment_extent(a,m,ins.b,elem);
+    if !elem && width > 1 {
+        a64_mov_imm64(a,3,width);
+        a64_mul(a,true,3,2,3);
+        a64_range(a,1,3,a.traps[2],4);
+    } else { a64_range(a,1,2,a.traps[2],4); }
+    if !init {
+        arm_reserve(a,0,store.canon_count+store.slots[ins.a],frame,width);
+        a64_pop_x22(a,2);
+        a64_pop_x22(a,1);
+        a64_mov_rr(a,false,2,2);
+        a64_mov_rr(a,false,1,1);
+        a64_emit(a,0xb9000522); // str w2,[x9,#4]
+        a64_add_imm(a,true,10,9,8);
+        a64_push_x22(a,9);
+    }
+    let done = a64_new_label(a);
+    a64_cmp(a,2,31,0,done);
+    if init && packed { arm_mark_card(a); }
+    if !a64_segment_base(a,m,ins.b,elem) { return false; }
+    a64_mov_rr(a,true,0,10);
+    if elem {
+        a64_emit(a,0xd37df021); // lsl x1,x1,#3
+        a64_copy_elements(a,a.store_elements[ins.b] >= 0,packed);
+    } else {
+        if width > 1 {
+            a64_mov_imm64(a,3,width);
+            a64_mul(a,true,2,2,3);
+        }
+        a64_add_rr(a,true,1,1,5);
+        a64_copy(a,false,false);
+    }
+    a64_bind(a,done);
+    return true;
+}
+
+fn arm_i31(a: A64Asm&, op: u16) {
+    a64_pop_x22(a,9);
+    if op == 0xfb1c {
+        a64_add_rr(a,false,9,9,9);
+        a64_add_imm(a,false,9,9,1);
+    } else {
+        a64_cmp(a,9,31,0,a.traps[4]);
+        a64_mov_imm64(a,10,1);
+        if op == 0xfb1d { a64_asrv(a,false,9,9,10); }
+        else { a64_lsrv(a,false,9,9,10); }
+    }
+    a64_push_x22(a,9);
+}
+
+// The ABI encodes externals as either a tagged host handle, a tagged
+// integer, or an aligned heap pointer. Box only the host handle.
+fn arm_convert_ref(a: A64Asm&, internalize: bool, frame: u32) {
+    let done = a64_new_label(a);
+    let integer = a64_new_label(a);
+    a64_ldr64_uoff(a,9,22,0);
+    a64_cmp(a,9,31,0,done);
+    a64_mov_imm64(a,10,1);
+    a64_and(a,false,10,9,10);
+    a64_cmp(a,10,31,1,integer);
+    if internalize {
+        a64_mov_imm64(a,10,7);
+        a64_and(a,false,10,9,10);
+        a64_cmp(a,10,31,0,done);
+        arm_reserve(a,16,0xffffffff,frame);
+        a64_ldr64_uoff(a,11,22,0);
+        a64_str64_uoff(a,11,9,8);
+    } else {
+        a64_spec_barrier(a);
+        a64_emit(a,0xb940012a); // ldr w10,[x9]
+        a64_mov_imm64(a,11,4);
+        a64_cmp(a,10,11,1,done);
+        a64_ldr64_uoff(a,9,9,8);
+    }
+    a64_str64_uoff(a,9,22,0);
+    a64_b(a,done);
+    a64_bind(a,integer);
+    if internalize { a64_mov_rr(a,false,9,9); }
+    else {
+        a64_mov_imm64(a,10,0x5754493300000000);
+        a64_orr(a,true,9,9,10);
+    }
+    a64_str64_uoff(a,9,22,0);
+    a64_bind(a,done);
 }

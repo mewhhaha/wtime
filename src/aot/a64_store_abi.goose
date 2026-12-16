@@ -4,6 +4,7 @@ import types.types;
 import decode.module;
 import aot.a64_asm;
 import aot.a64_store_cont;
+import aot.store_layout;
 
 struct ArmStoreEntries {
     defs: const i64[:],
@@ -316,13 +317,13 @@ fn arm_store_invoke(a: A64Asm&, m: const wdec::Module&, ty: wtype::SubTypeRec, i
     let args = arm_store_layout(m,ty.start1,ty.len1).spilled;
     let results = arm_store_layout(m,ty.start2,ty.len2).spilled;
     let save = args+results+16;
-    let bridge = if a.store_mapped && index >= 0 { save+48 } else { save+16 };
+    let bridge = if a.store_mapped { save+48 } else { save+16 };
     a64_frame(a,bridge,true);
     a64_str64_uoff(a,28,31,save);
     a64_str64_uoff(a,30,31,save+8);
-    if a.store_mapped && index >= 0 {
-        // Link the paused guest segment to the previous chain. Imported
-        // functions can re-enter the Store or collect the suspended frames.
+    if a.store_mapped {
+        // An imported function or a StoreFuncRef can re-enter the Store
+        // or collect the suspended frames. Preserve the whole caller chain.
         a64_ldr64_uoff(a,10,28,144);
         a64_ldr64_uoff(a,11,10,72);
         a64_str64_uoff(a,11,31,save+16);
@@ -344,7 +345,7 @@ fn arm_store_invoke(a: A64Asm&, m: const wdec::Module&, ty: wtype::SubTypeRec, i
     a64_ldr64_uoff(a,9,9,0);
     a64_emit(a,0xd63f0120);
     a64_ldr64_uoff(a,28,31,save);
-    if a.store_mapped && index >= 0 {
+    if a.store_mapped {
         a64_ldr64_uoff(a,10,28,144);
         a64_ldr64_uoff(a,11,31,save+16);
         a64_str64_uoff(a,11,10,72);
@@ -363,12 +364,37 @@ fn arm_store_invoke(a: A64Asm&, m: const wdec::Module&, ty: wtype::SubTypeRec, i
     a64_bind(a,resume);
     a64_ldr64_uoff(a,30,31,save+8);
     a64_frame(a,bridge,false);
-    if index >= 0 { a64_ret(a); }
+    a64_ret(a);
 }
 
-// A table slot is a StoreFuncRef, not a local function ordinal.
+// Compare an actual Store-wide canonical type ID in W10 with the
+// requested module type. The first ten ancestors live in the display,
+// deeper targets require the checked out-of-line ancestor vector.
+fn arm_match_type(a: A64Asm&, m: const wdec::Module&, h: wtype::HeapType, slot: u32, miss: i64) {
+    if !m.subtypes[h.idx].final_ && h.kind != wtype::HeapKind.ExactDefined {
+        let depth = store_type_depth(m.subtypes,h.idx);
+        a64_ldr64_uoff(a,11,28,144);
+        a64_ldr64_uoff(a,11,11,112);
+        a64_emit(a,0x8b0a196b); // add x11,x11,x10,lsl #6
+        if depth < DISPLAY_LEN {
+            a64_emit(a,0xb940016a|(((depth as u32)+4)<<10));
+        } else {
+            a64_emit(a,0xb940096a); // ldr w10,[x11,#8]
+            a64_mov_imm64(a,12,depth as u64);
+            a64_cmp(a,10,12,3,miss);
+            a64_spec_barrier(a);
+            a64_ldr64_uoff(a,11,11,56);
+            a64_emit(a,0xb940016a|((depth as u32)<<10));
+        }
+    }
+    a64_ldr64_uoff(a,11,28,152);
+    a64_emit(a,0xb940016b|(slot<<10));
+    a64_cmp(a,10,11,1,miss);
+}
+
+// A table slot holds a StoreFuncRef.
 // Final types use the Store's canonical type ID, including across instances.
-fn arm_store_lookup(a: A64Asm&, m: const wdec::Module&, slot: u32, table: u32) {
+fn arm_store_lookup(a: A64Asm&, m: const wdec::Module&, idx: u32, slot: u32, table: u32) {
     a64_pop_x22(a,10);
     let tt,_ = wdec::mod_table_type(m,table);
     if tt.index_type == wtype::IndexType.I32 { a64_mov_rr(a,false,10,10); }
@@ -381,9 +407,7 @@ fn arm_store_lookup(a: A64Asm&, m: const wdec::Module&, slot: u32, table: u32) {
     a64_cmp(a,9,31,0,a.traps[4]);
     a64_spec_barrier(a);
     a64_emit(a,0xb940112a); // ldr w10,[x9,#16]
-    a64_ldr64_uoff(a,11,28,152);
-    a64_emit(a,0xb940016b | (slot<<10));
-    a64_cmp(a,10,11,1,a.traps[4]);
+    arm_match_type(a,m,wtype::HeapType { wtype::HeapKind.Defined,idx },slot,a.traps[4]);
     a64_spec_barrier(a);
 }
 
@@ -414,4 +438,15 @@ fn arm_store_poll(a: A64Asm&, done: i64) {
     a64_ldr64_uoff(a,16,28,216);
     a64_emit(a,0xb9400210); // ldr w16,[x16]
     a64_cmp(a,16,31,1,done);
+}
+
+// Managed and external refs occupy one 32-bit field in the ABI 5 heap.
+// The low two bits distinguish tagged immediates from aligned addresses.
+fn arm_compress(a: A64Asm&) {
+    let done = a64_new_label(a);
+    a64_mov_imm64(a,13,3);
+    a64_and(a,true,13,11,13);
+    a64_cmp(a,13,31,1,done);
+    a64_emit(a,0xd341fd6b); // lsr x11,x11,#1
+    a64_bind(a,done);
 }

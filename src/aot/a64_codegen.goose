@@ -287,23 +287,48 @@ fn a64_definitions(a: A64Asm&, m: const wdec::Module&, func_lbls: const i64[:], 
                     }
                     if ins.opcode == 3 { loop_map = ip; }
                 }
-                if ins.opcode == 0x10 || (ins.opcode >= 0xe0 && ins.opcode <= 0xe6) ||
-                    ins.opcode == 0xfb00 || ins.opcode == 0xfb01 || (ins.opcode >= 0xfb06 && ins.opcode <= 0xfb08) {
+                if ins.opcode == 0x10 || ins.opcode == 0x11 || ins.opcode == 0x14 || (ins.opcode >= 0xe0 && ins.opcode <= 0xe6) ||
+                    ins.opcode == 0xfb1a || ins.opcode == 0xfb20 || ins.opcode == 0xfb21 ||
+                    ins.opcode == 0xfb00 || ins.opcode == 0xfb01 || (ins.opcode >= 0xfb06 && ins.opcode <= 0xfb0a) {
                     arm_operand_map(a,m,ip,frame_bytes);
                 }
-                if ins.opcode >= 0xfb00 && ins.opcode <= 0xfb05 {
+                if ins.opcode == 0xfb1a || ins.opcode == 0xfb1b {
+                    arm_convert_ref(a,ins.opcode == 0xfb1a,frame_bytes);
+                    continue;
+                }
+                if ins.opcode >= 0xfb1c && ins.opcode <= 0xfb1e {
+                    arm_i31(a,ins.opcode);
+                    continue;
+                }
+                if ins.opcode == 0xfb22 {
+                    a64_pop_x22(a,9);
+                    a64_cmp(a,9,31,0,a.traps[4]);
+                    a64_spec_barrier(a);
+                    a64_emit(a,0xb940092b); // ldr w11,[x9,#8]
+                    arm_expand(a,false);
+                    a64_push_x22(a,11);
+                    continue;
+                }
+                if (ins.opcode >= 0xfb00 && ins.opcode <= 0xfb05) || ins.opcode == 0xfb20 || ins.opcode == 0xfb21 {
                     arm_store_struct(a,m,ins,store,frame_bytes);
+                    continue;
+                }
+                if ins.opcode == 0xfb09 || ins.opcode == 0xfb0a || ins.opcode == 0xfb12 || ins.opcode == 0xfb13 {
+                    if !arm_array_segment(a,m,ins,store,frame_bytes) {
+                        return wtype::err_new(wtype::ErrorKind.Link,"unsupported AArch64 array initializer");
+                    }
                     continue;
                 }
                 if ins.opcode >= 0xfb06 && ins.opcode <= 0xfb11 {
                     arm_store_array(a,m,ins,store,frame_bytes);
                     continue;
                 }
-                if ins.opcode >= 0xfb14 && ins.opcode <= 0xfb17 {
+                if (ins.opcode >= 0xfb14 && ins.opcode <= 0xfb17) || ins.opcode == 0xfb23 || ins.opcode == 0xfb24 {
                     let hit = a64_new_label(a);
                     let test = ins.opcode <= 0xfb15;
                     let miss = if test { a64_new_label(a) } else { a.traps[4] };
-                    arm_ref_check(a,m,store.slots,wdec::heap_immediate(ins),(ins.opcode&1) != 0,hit,miss);
+                    let nullable = ins.opcode == 0xfb15 || ins.opcode == 0xfb17 || ins.opcode == 0xfb24;
+                    arm_ref_check(a,m,store.slots,wdec::heap_immediate(ins),nullable,hit,miss,ins.opcode >= 0xfb23);
                     a64_bind(a,hit);
                     if test {
                         let after = a64_new_label(a);
@@ -316,13 +341,13 @@ fn a64_definitions(a: A64Asm&, m: const wdec::Module&, func_lbls: const i64[:], 
                     }
                     continue;
                 }
-                if ins.opcode == 0xfb18 || ins.opcode == 0xfb19 {
+                if ins.opcode == 0xfb18 || ins.opcode == 0xfb19 || ins.opcode == 0xfb25 || ins.opcode == 0xfb26 {
                     let tid = blk_ends.len-1-(ins.a as i64);
                     let taken = a64_new_label(a);
                     let skip = a64_new_label(a);
-                    let yes = ins.opcode == 0xfb18;
+                    let yes = ins.opcode == 0xfb18 || ins.opcode == 0xfb25;
                     arm_ref_check(a,m,store.slots,wdec::cast_target(ins),(ins.aux&2) != 0,
-                        if yes { taken } else { skip },if yes { skip } else { taken });
+                        if yes { taken } else { skip },if yes { skip } else { taken },ins.opcode >= 0xfb25);
                     a64_bind(a,taken);
                     if tid != 0 { a64_unwind(a,base+(tid as u32)*8,arities[tid]); }
                     a64_b(a,if blk_loops[tid] { blk_starts[tid] } else { blk_ends[tid] });
@@ -366,7 +391,7 @@ fn a64_definitions(a: A64Asm&, m: const wdec::Module&, func_lbls: const i64[:], 
                 if ins.opcode == 0x11 || (ins.opcode >= 0x13 && ins.opcode <= 0x15) {
                     let ty = m.subtypes[ins.a];
                     if ins.opcode == 0x11 || ins.opcode == 0x13 {
-                        arm_store_lookup(a,m,store.slots[ins.a],ins.b);
+                        arm_store_lookup(a,m,ins.a,store.slots[ins.a],ins.b);
                     } else {
                         // Validation already established the call_ref signature.
                         a64_pop_x22(a,9);
@@ -383,13 +408,21 @@ fn a64_definitions(a: A64Asm&, m: const wdec::Module&, func_lbls: const i64[:], 
                         a64_mov_rr(a,true,17,30);
                         a64_bl(a,tail_dispatch);
                         a64_mov_rr(a,true,30,17);
-                    }
-                    arm_store_invoke(a,m,ty,-1,store.done,store.exceptions);
-                    if tail {
-                        a64_ret(a);
+                        arm_store_invoke(a,m,ty,-1,store.done,store.exceptions);
                         if debug_info { debug.exits.push(a.words.len*4); }
+                    } else {
+                        // Give the ABI bridge an actual guest return PC. The
+                        // Store walks from that PC across a collecting call.
+                        let bridge = a64_new_label(a);
+                        let resume = a64_new_label(a);
+                        a64_bl(a,bridge);
+                        arm_return_site(a,frame_bytes);
+                        a64_b(a,resume);
+                        a64_bind(a,bridge);
+                        arm_store_invoke(a,m,ty,-1,store.done,store.exceptions);
+                        a64_bind(a,resume);
+                        if store.exceptions { a64_cmp(a,15,31,1,handlers[handlers.len-1]); }
                     }
-                    else if store.exceptions { a64_cmp(a,15,31,1,handlers[handlers.len-1]); }
                     continue;
                 }
                 if ins.opcode == 0xd2 {

@@ -2536,14 +2536,20 @@ short-guard case omits the x64 JNE sequence check. An additional variant
 of the Unix guard test uses 2,500 i64 locals in each recursive frame.
 
 These tests use the Rust loader, stack recovery, typed calls and callbacks.
-The adapter runs 36 cases with each producer, including a nine-vector
+The adapter runs 42 cases with each producer, including a nine-vector
 callback, 25 mixed values across an indirect call and Store memory budget
 checks with private and shared imports. Build `wtime-conformance` before
-`--prepare` to encode the managed modules. The 11 additional cases in
+`--prepare` to encode the managed modules. The 13 additional cases in
 `MANAGED` use the Rust tests' own collection limits, callbacks and
 assertions. They cover reentry, minor collection, a snapshot with weak
 references, tail calls with growing argument areas and recovery from
-traps and allocation failure. The linked exception test uses the same
+traps and allocation failure. They also check dynamic arrays initialized
+from segments and snapshots of external references with weak handles.
+The custom descriptor test builds its original two binaries, collects
+and restores the described object, then checks the feature gate. Three
+additional cases exercise segment offsets and dropped segments, collection
+during indirect calls and `call_ref`, and calls through a non-final function
+type. The linked exception test uses the same
 engine construction for both producers, without varying the context
 restore policy. The compiler reads live memory
 descriptors and delegates growth to the Store. It accepts multiple
@@ -2662,8 +2668,9 @@ It checks both the saved payload and the last array after rethrowing.
 The [ARM64 collector interface](../src/aot/a64_store_gc.goose) emits
 typed struct and array operations, packed fields and the write barrier
 for old objects that acquire young references. Return sites describe
-live locals and operands to the Store. The
-collector walks the same stack maps as on x64, with a saved frame pointer
+live locals and operands to the Store. The bridge records the caller's
+return PC before a direct import or an indirect call can re-enter the
+Store. The collector walks the same stack maps as on x64, with a saved frame pointer
 between the return address and the first saved register on ARM64. The
 runner comparison checks eight linked GC components from both producers
 with no fuel limit, at their exact budgets and one unit below. Native PC

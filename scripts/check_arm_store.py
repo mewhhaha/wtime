@@ -33,6 +33,8 @@ MANAGED = (
     "single_local_gc_alloc_loop_and_spilled_folded_batch_survive_minor_gc",
     "minor_gc_preserves_nursery_headroom_for_large_array_alloc",
     "dynamic_array_traps_and_nullable_join_recover",
+    "dynamic_array_segment_initializers_return_the_array_base",
+    "store_snapshot_with_externs_roundtrips_host_payloads_and_weak_handles_across_engines",
 )
 
 
@@ -47,6 +49,12 @@ def managed_modules(root):
         if name == "check_cross_module_exceptions":
             body = f"fn {name}() {{" + body[body.index("{")+1:]
         body = re.sub(r'    let (?:r_wasm|wasm|wat) = [^;]*?r#".*?"#.*?;\n', '', body, count=1, flags=re.S)
+        if name.startswith("store_snapshot_with_externs"):
+            original = 'let mod_a = Module::new(&engine_a, &wasm).expect("compile");'
+            assert original in body
+            body = body.replace(original, f'let mod_a = load(&engine_a, "{name}");')
+            yield name, body, wat
+            continue
         var = "r_mod" if name.startswith("reentrant_") else "module"
         body, count = re.subn(rf'let {var} = Module::new.*?\.(?:unwrap|expect)\(.*?\);',
                              f'let {var} = load(&engine, "{name}");', body, count=1, flags=re.S)
@@ -54,9 +62,144 @@ def managed_modules(root):
         yield name, body, wat
 
 
+def descriptor_case(root):
+    source = (root / "store_suite.rs").read_text()
+    start = source.index("fn custom_descriptors_gc_relocation_snapshot_and_feature_gate()")
+    return source[start:source.index("\n}",start)+2]
+
+
+def descriptor_guests(reference, folder):
+    # The descriptor test constructs two binary modules, including a plain
+    # type with the same physical layout as the described type.
+    body = descriptor_case(reference / "tools/wtime-aot/host/tests")
+    a = body[body.index("fn sec("):body.index("let mut cfg_off")]
+    b = body[body.index("let mut plain_type_sec"):body.index("let plain_mod =")]
+    with tempfile.TemporaryDirectory() as td:
+        builder = Path(td) / "descriptor.rs"
+        builder.write_text("fn main() {\n" + a + b +
+                           'std::fs::write("described.wasm", wasm).unwrap();\n'
+                           'std::fs::write("plain.wasm", plain_wasm).unwrap();\n}\n')
+        subprocess.run(["rustc", "--edition=2024", builder, "-o", builder.with_suffix("")], check=True)
+        subprocess.run([builder.with_suffix("")], cwd=folder, check=True)
+
+
+def extra_managed(root):
+    body = descriptor_case(root)
+    for var, module, name in (("module","wasm","described"), ("plain_mod","plain_wasm","plain")):
+        old = f"let {var} = Module::new(&engine, &{module}).expect("
+        start = body.index(old)
+        body = body[:start]+f'let {var} = load(&engine,"{name}");'+body[body.index(";",start)+1:]
+    yield "described", body, ""
+    yield "plain", "", ""
+    yield "indirect_gc", """fn indirect_gc() {
+        let engine = default_engine();
+        let module = load(&engine, "indirect_gc");
+        let mut store = Store::new(&engine,());
+        let mut linker = Linker::new(&engine);
+        linker.func_wrap("host", "collect", |mut c: Caller<'_, ()>| -> wtime_aot_host::Result<()> {
+            c.gc(None)?;
+            Ok(())
+        }).unwrap();
+        let inst = linker.instantiate(&mut store, &module).unwrap();
+        let call = inst.get_typed_func::<(i32,i32),i32>(&mut store,"call").unwrap();
+        for n in 0..12 {
+            assert_eq!(call.call(&mut store,(n % 3, n*17)).unwrap(), n*17 + 27);
+        }
+    }""", r"""(module
+        (type $sig (func))
+        (type $cell (struct (field i32)))
+        (import "host" "collect" (func $collect (type $sig)))
+        (func $inner (type $sig) call $collect)
+        (table 2 funcref)
+        (elem (i32.const 0) $collect $inner)
+        (func (export "call") (param i32 i32) (result i32) (local $saved (ref null $cell))
+          (local.set $saved (struct.new $cell (local.get 1)))
+          (struct.new $cell (i32.const 27))
+          (if (i32.eq (local.get 0) (i32.const 2))
+            (then (call_ref $sig (ref.func $collect)))
+            (else (call_indirect (type $sig) (local.get 0))))
+          struct.get $cell 0
+          (struct.get $cell 0 (local.get $saved))
+          i32.add))"""
+    yield "indirect_subtype", """fn indirect_subtype() {
+        let engine = default_engine();
+        let module = load(&engine, "indirect_subtype");
+        let mut store = Store::new(&engine,());
+        let inst = Instance::new(&mut store,&module,&[]).unwrap();
+        let call = inst.get_typed_func::<i32,i32>(&mut store,"call").unwrap();
+        assert_eq!(call.call(&mut store,0).unwrap(),123);
+        assert!(call.call(&mut store,1).is_err());
+        assert_eq!(call.call(&mut store,2).unwrap(),456);
+    }""", r"""(module
+        (type $base (sub (func (result i32))))
+        (type $child (sub final $base (func (result i32))))
+        (type $other (func (result i32)))
+        (func $a (type $child) (i32.const 123))
+        (func $b (type $other) (i32.const 789))
+        (func $c (type $base) (i32.const 456))
+        (table 3 funcref)
+        (elem (i32.const 0) $a $b $c)
+        (func (export "call") (param i32) (result i32)
+          (call_indirect (type $base) (local.get 0))))"""
+    yield "init_segments", """fn init_segments() {
+        let engine = default_engine();
+        let module = load(&engine,"init_segments");
+        let mut store = Store::new(&engine,());
+        let inst = Instance::new(&mut store,&module,&[]).unwrap();
+        let init = inst.get_typed_func::<(i32,i32,i32),()>(&mut store,"init").unwrap();
+        let get = inst.get_typed_func::<i32,i32>(&mut store,"get").unwrap();
+        let refs = inst.get_typed_func::<i32,i32>(&mut store,"refs").unwrap();
+        let drop = inst.get_typed_func::<(),()>(&mut store,"drop").unwrap();
+        let roundtrip = inst.get_typed_func::<i32,i32>(&mut store,"roundtrip").unwrap();
+        init.call(&mut store,(1,1,2)).unwrap();
+        for args in [(0,2,2),(2,0,2),(1,0,-1),(-1,0,0)] {
+            assert!(init.call(&mut store,args).is_err());
+        }
+        assert_eq!(get.call(&mut store,0).unwrap(),0);
+        assert_eq!(get.call(&mut store,1).unwrap(),0xfedc);
+        assert_eq!(get.call(&mut store,2).unwrap(),0xca01);
+        init.call(&mut store,(3,5,0)).unwrap();
+        store.gc(None).unwrap();
+        assert_eq!(refs.call(&mut store,0).unwrap(),173);
+        store.gc(None).unwrap();
+        assert_eq!(refs.call(&mut store,1).unwrap(),-7);
+        assert!(refs.call(&mut store,2).is_err());
+        for v in [0, -1, 0x40000000, i32::MAX, i32::MIN] {
+            assert_eq!(roundtrip.call(&mut store,v).unwrap(),v & i32::MAX);
+        }
+        drop.call(&mut store,()).unwrap();
+        init.call(&mut store,(3,0,0)).unwrap();
+        assert!(init.call(&mut store,(0,0,1)).is_err());
+        assert!(refs.call(&mut store,0).is_err());
+        assert_eq!(get.call(&mut store,1).unwrap(),0xfedc);
+    }""", r"""(module
+        (type $h (array (mut i16)))
+        (type $r (array (mut anyref)))
+        (type $s (struct (field i32)))
+        (data $d "\00\dc\fe\01\ca")
+        (elem $e anyref (struct.new $s (i32.const 173)) (ref.i31 (i32.const -7)))
+        (global $bytes (ref $h) (array.new_default $h (i32.const 3)))
+        (global $refs (ref $r) (array.new_default $r (i32.const 1)))
+        (func (export "init") (param i32 i32 i32)
+          (array.init_data $h $d (global.get $bytes) (local.get 0) (local.get 1) (local.get 2)))
+        (func (export "get") (param i32) (result i32)
+          (array.get_u $h (global.get $bytes) (local.get 0)))
+        (func (export "refs") (param i32) (result i32) (local $v anyref)
+          (array.init_elem $r $e (global.get $refs) (i32.const 0) (local.get 0) (i32.const 1))
+          (local.set $v (array.get $r (global.get $refs) (i32.const 0)))
+          (if (result i32) (ref.test (ref i31) (local.get $v))
+            (then (i31.get_s (ref.cast (ref i31) (local.get $v))))
+            (else (struct.get $s 0 (ref.cast (ref $s) (local.get $v))))))
+        (func (export "roundtrip") (param i32) (result i32)
+          (i31.get_u (ref.cast (ref i31)
+            (any.convert_extern (extern.convert_any (ref.i31 (local.get 0)))))))
+        (func (export "drop") (data.drop $d) (elem.drop $e)))"""
+
+
 def functions(reference):
     root = reference / "tools/wtime-aot/host/tests"
     yield from managed_modules(root)
+    yield from extra_managed(root)
     for source, name in CASES:
         text = (root / f"{source}.rs").read_text()
         start = text.index(f"fn {name}()")
@@ -514,7 +657,11 @@ def prepare(compiler, reference, folder, conf):
         flags.append("--enable-multi-memory")
     for name, _, wat in functions(reference):
         src = folder / f"{name}.wasm"
-        if name in MANAGED:
+        if name == "described":
+            descriptor_guests(reference,folder)
+        elif name == "plain":
+            assert src.is_file()
+        elif name in MANAGED or name in ("init_segments", "indirect_gc", "indirect_subtype"):
             wat_file = src.with_suffix(".wat")
             wat_file.write_text(wat)
             subprocess.run([conf, "encode", wat_file, "-o", src], check=True)
@@ -566,7 +713,7 @@ fn load(engine: &Engine, name: &str) -> Module {
         if not body:
             continue
         load = f'let module = load(&engine, "{name}");'
-        if name in MANAGED:
+        if name in MANAGED or name in ("described", "init_segments"):
             pass
         elif name.startswith("debug_info_"):
             body = body[:body.index("let bytes = wasm(")] + load + body[body.index("\n    let serialized ="):]

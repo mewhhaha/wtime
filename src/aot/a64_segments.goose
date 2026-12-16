@@ -27,43 +27,85 @@ fn a64_span_check(a: A64Asm&, offset: u32, count: u32, limit: u32, trap: i64) {
     a64_range(a,offset,count,trap,limit);
 }
 
-fn a64_init_segment(a: A64Asm&, m: const wdec::Module&, seg: u32, table: u32, elem: bool, trap: i64) -> bool {
+// X4 is the live source extent in bytes for data or slots for elements.
+// Dropped, declarative and active segments all have extent zero.
+fn a64_segment_extent(a: A64Asm&, m: const wdec::Module&, seg: u32, elem: bool) {
     let passive = if elem { m.elements[seg].mode == wdec::SegmentModeKind.Passive }
         else { m.data[seg].mode == wdec::SegmentModeKind.Passive };
-    let managed = elem && a.store_memory && a.store_elements[seg] >= 0;
-    let key = if elem { seg as i64 } else { m.elements.len+seg };
     a64_mov_imm64(a,4,0);
-    if passive {
-        let empty = a64_new_label(a);
-        a64_segment(a,m,seg,elem,false);
-        a64_cmp(a,0,31,1,empty);
-        if managed {
-            // Managed passive elements were evaluated once by Store init
-            // and the collector may have rewritten their references.
-            a64_ldr64_uoff(a,5,28,184);
-            a64_mov_imm64(a,6,a.store_elements[seg] as u64);
-            a64_add_rr(a,true,5,5,6);
-        } else {
-            // Each init site references the same immutable payload. Only the
-            // drop flag and resolved function pointers belong to the instance.
-            if a.segment_offsets.len == 0 { a.segment_offsets.resize(m.elements.len+m.data.len,-1); }
-            if a.segment_offsets[key] < 0 {
-                a.segment_offsets[key] = a.rodata.len;
-                if elem {
-                    let el = m.elements[seg];
-                    for i in el.items_len {
-                        let v,ok = table_ref(m,m.elem_exprs[el.items_start+i]);
-                        if !ok { return false; }
-                        binary::write_u64le(a.rodata,v);
-                    }
-                } else { a.rodata.append(wdec::mod_slice(m,m.data[seg].bytes)); }
-            }
-        }
-        let n = if elem { m.elements[seg].items_len } else { wdec::mod_slice(m,m.data[seg].bytes).len };
-        if !managed && n > 0 { a64_rodata_at(a,5,a.segment_offsets[key]); }
-        a64_mov_imm64(a,4,n as u64);
-        a64_bind(a,empty);
+    if !passive { return; }
+    let empty = a64_new_label(a);
+    a64_segment(a,m,seg,elem,false);
+    a64_cmp(a,0,31,1,empty);
+    let count = if elem { m.elements[seg].items_len } else { wdec::mod_slice(m,m.data[seg].bytes).len };
+    a64_mov_imm64(a,4,count as u64);
+    a64_bind(a,empty);
+}
+
+// Load X5 only after any collecting allocation. Passive reference values
+// are roots in the instance and may have moved during collection.
+fn a64_segment_base(a: A64Asm&, m: const wdec::Module&, seg: u32, elem: bool) -> bool {
+    if elem && a.store_memory && a.store_elements[seg] >= 0 {
+        a64_ldr64_uoff(a,5,28,184);
+        a64_mov_imm64(a,6,a.store_elements[seg] as u64);
+        a64_add_rr(a,true,5,5,6);
+        return true;
     }
+    let key = if elem { seg as i64 } else { m.elements.len+seg };
+    if a.segment_offsets.len == 0 { a.segment_offsets.resize(m.elements.len+m.data.len,-1); }
+    if a.segment_offsets[key] < 0 {
+        if elem {
+            let el = m.elements[seg];
+            if el.mode != wdec::SegmentModeKind.Passive || el.items_len == 0 { a64_mov_imm64(a,5,0); return true; }
+            a.segment_offsets[key] = a.rodata.len;
+            for i in el.items_len {
+                let v,ok = table_ref(m,m.elem_exprs[el.items_start+i]);
+                if !ok { return false; }
+                binary::write_u64le(a.rodata,v);
+            }
+        } else {
+            let d = m.data[seg];
+            if d.mode != wdec::SegmentModeKind.Passive || d.bytes.start == d.bytes.end { a64_mov_imm64(a,5,0); return true; }
+            a.segment_offsets[key] = a.rodata.len;
+            a.rodata.append(wdec::mod_slice(m,d.bytes));
+        }
+    }
+    a64_rodata_at(a,5,a.segment_offsets[key]);
+    return true;
+}
+
+// X0 points at the destination, X1 is the byte offset into X5 and X2
+// the number of elements. Both table.init and array operations resolve
+// static function entries through the current instance at offset 160.
+fn a64_copy_elements(a: A64Asm&, managed: bool, packed: bool) {
+    let done = a64_new_label(a);
+    let next = a64_new_label(a);
+    a64_cmp(a,2,31,0,done);
+    a64_add_rr(a,true,1,1,5);
+    if !managed { a64_ldr64_uoff(a,5,28,160); }
+    a64_bind(a,next);
+    a64_emit(a,0xf840842b); // ldr x11,[x1],#8
+    if !managed {
+        let put = a64_new_label(a);
+        a64_cmp(a,11,31,0,put);
+        a64_sub_imm(a,true,11,11,1);
+        a64_spec_barrier(a);
+        a64_emit(a,0xf86b78ab); // ldr x11,[x5,x11,lsl #3]
+        a64_bind(a,put);
+    }
+    if packed {
+        arm_compress(a);
+        a64_emit(a,0xb800440b); // str w11,[x0],#4
+    } else { a64_emit(a,0xf800840b); } // str x11,[x0],#8
+    a64_sub_imm(a,true,2,2,1);
+    a64_cmp(a,2,31,1,next);
+    a64_bind(a,done);
+}
+
+fn a64_init_segment(a: A64Asm&, m: const wdec::Module&, seg: u32, table: u32, elem: bool, trap: i64) -> bool {
+    let managed = elem && a.store_memory && a.store_elements[seg] >= 0;
+    a64_segment_extent(a,m,seg,elem);
+    if !a64_segment_base(a,m,seg,elem) { return false; }
     a64_pop_x22(a,2);
     a64_pop_x22(a,1);
     a64_pop_x22(a,0);
@@ -80,25 +122,7 @@ fn a64_init_segment(a: A64Asm&, m: const wdec::Module&, seg: u32, table: u32, el
         a64_emit(a,0xD37DF021);
         a64_add_rr(a,true,0,0,3);
         if a.store_memory && !managed {
-            // Resolve index+1 through this instance's function directory.
-            // Zero represents a null reference in both encodings.
-            let done = a64_new_label(a);
-            let next = a64_new_label(a);
-            let put = a64_new_label(a);
-            a64_cmp(a,2,31,0,done);
-            a64_add_rr(a,true,1,1,5);
-            a64_ldr64_uoff(a,5,28,160);
-            a64_bind(a,next);
-            a64_emit(a,0xf8408423); // ldr x3,[x1],#8
-            a64_cmp(a,3,31,0,put);
-            a64_sub_imm(a,true,3,3,1);
-            a64_spec_barrier(a);
-            a64_emit(a,0xf86378a3); // ldr x3,[x5,x3,lsl #3]
-            a64_bind(a,put);
-            a64_emit(a,0xf8008403); // str x3,[x0],#8
-            a64_sub_imm(a,true,2,2,1);
-            a64_cmp(a,2,31,1,next);
-            a64_bind(a,done);
+            a64_copy_elements(a,false,false);
             return true;
         }
         a64_emit(a,0xD37DF042);

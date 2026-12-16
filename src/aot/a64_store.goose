@@ -87,7 +87,9 @@ fn arm_store_const(a: A64Asm&, m: const wdec::Module&, expr: wdec::ExprSpan,
         let ins = m.insns[i];
         let op = ins.opcode;
         if op == 0x23 { arm_store_global(a,m,entry.vectors,ins.a,false); continue; }
-        if op == 0xfb00 || op == 0xfb01 { arm_store_struct(a,m,ins,entry,0); continue; }
+        if op == 0xfb1a || op == 0xfb1b { arm_convert_ref(a,op == 0xfb1a,0); continue; }
+        if op == 0xfb1c { arm_i31(a,op); continue; }
+        if op == 0xfb00 || op == 0xfb01 || op == 0xfb20 || op == 0xfb21 { arm_store_struct(a,m,ins,entry,0); continue; }
         if op >= 0xfb06 && op <= 0xfb08 { arm_store_array(a,m,ins,entry,0); continue; }
         if op == 0xd0 { a64_mov_imm64(a,0,0); }
         else if op == 0xd2 {
@@ -318,18 +320,19 @@ fn arm_store_admit(m: const wdec::Module&) -> bool {
     for t,i in m.subtypes {
         if store_type_depth(m.subtypes,i) < 0 { return false; }
         if store_object_type(t.comp_kind) {
-            if t.has_descriptor || t.has_describes || t.len1 > 1024 { return false; }
-        } else if !t.final_ || t.has_super || (t.comp_kind != wtype::CompositeKind.Func &&
+            if t.len1 > 1024 { return false; }
+        } else if (t.comp_kind == wtype::CompositeKind.Cont && (!t.final_ || t.has_super)) ||
+            (t.comp_kind != wtype::CompositeKind.Func &&
             t.comp_kind != wtype::CompositeKind.Cont) || t.len1 > 64 || t.len2 > 64 { return false; }
     }
     for ins in m.insns {
         let op = ins.opcode;
-        if op >= 0xfb14 && op <= 0xfb19 {
-            let h = if op >= 0xfb18 { wdec::cast_target(ins) } else { wdec::heap_immediate(ins) };
+        if (op >= 0xfb14 && op <= 0xfb19) || (op >= 0xfb23 && op <= 0xfb26) {
+            let h = if op == 0xfb18 || op == 0xfb19 || op >= 0xfb25 { wdec::cast_target(ins) } else { wdec::heap_immediate(ins) };
             if store_heap_tag(h.kind) == 255 || (store_indexed(h.kind) && store_cont_ref(m,h)) { return false; }
             continue;
         }
-        if (op >= 0xfb00 && op <= 0xfb08) || (op >= 0xfb0b && op <= 0xfb11) { continue; }
+        if (op >= 0xfb00 && op <= 0xfb13) || (op >= 0xfb1a && op <= 0xfb1e) || (op >= 0xfb20 && op <= 0xfb22) { continue; }
         if op <= 5 || op == 8 || op == 10 || op == 0x1f || (op >= 0x0b && op <= 0x15) || (op >= 0x1a && op <= 0x1c) ||
            (op >= 0x20 && op <= 0x26) || (op >= 0x28 && op <= 0xc4) ||
            (op >= 0xd0 && op <= 0xd6) || (op >= 0xe0 && op <= 0xe6) || (op >= 0xfc08 && op <= 0xfc11) ||
@@ -453,7 +456,7 @@ fn arm_store_compile_image(raw: const u8[:], profile: StoreProfile, elf: u8[>..]
     cfg.features = store_validation_features(profile);
     let ready = wrt::engine_init(eng,cfg);
     if !wtype::err_is_ok(ready) { wtype::format_error(error,ready); return CompileOutcome.Failed; }
-    let _, err, _ = wrt::engine_compile_single_stage(eng,raw,true,profile.fuel);
+    let _, err, _ = wrt::engine_compile_single_stage(eng,raw,true,profile.fuel,true);
     if !wtype::err_is_ok(err) { wtype::format_error(error,err); return CompileOutcome.Failed; }
     if !arm_store_emit(eng,profile,elf,resident) { error.append("unsupported ARM64 Store module"); return CompileOutcome.Unsupported; }
     return CompileOutcome.Compiled;

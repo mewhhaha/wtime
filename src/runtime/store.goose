@@ -110,10 +110,11 @@ fn engine_compile_single(eng: Engine&, raw: const u8[:], codegen: bool = false, 
 // of an already valid module. Preserve that distinction without parsing text.
 enum CompileStage { Decode, Validate, Intern, Ready }
 
-fn engine_compile_single_stage(eng: Engine&, raw: const u8[:], codegen: bool, fuel: bool) -> i64, wtype::Error, CompileStage {
+fn engine_compile_single_stage(eng: Engine&, raw: const u8[:], codegen: bool, fuel: bool,
+                               native_boxes: bool = false) -> i64, wtype::Error, CompileStage {
     let ed = wdec::decode_module(raw, eng.config.features, eng.config.limits, eng.pool);
     if !wtype::err_is_ok(ed) { return -1, ed, CompileStage.Decode; }
-    let ev = if codegen { wval::validate_for_codegen(eng.pool,eng.config.features,eng.config.limits,fuel) }
+    let ev = if codegen { wval::validate_for_codegen(eng.pool,eng.config.features,eng.config.limits,fuel,native_boxes) }
         else { wval::validate_for_runtime(eng.pool, eng.config.features, eng.config.limits) };
     if !wtype::err_is_ok(ev) { return -1, ev, CompileStage.Validate; }
     let ec = intern_module_types(eng, eng.pool);
