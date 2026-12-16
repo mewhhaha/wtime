@@ -189,6 +189,7 @@ struct HttpExchange {
     active: bool = false,
     fd: i64 = -1,
     addr: u8[28] = [0; 28],
+    alternatives: HttpBuf = HttpBuf {},
     phase: i64 = 0,
     request: u64 = 0,
     wire: HttpBuf = HttpBuf {},

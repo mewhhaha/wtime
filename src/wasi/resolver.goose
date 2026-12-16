@@ -208,12 +208,16 @@ fn dns_question(host: const u8[:], kind: u8, query: u8[>..]&) -> bool {
     return true;
 }
 
-fn dns_reply(query: const u8[:], data: const u8[:], r: Resolver&) -> bool {
-    if data.len < 12 || data[..2] != query[..2] || (data[2]&0xfa) != 0x80 || dns_u16(data,4) != 1 { return false; }
+fn dns_reply(query: const u8[:], data: const u8[:], r: Resolver&, truncated: bool&) -> bool {
+    truncated = false;
+    if data.len < 12 || data[..2] != query[..2] || (data[2]&0xf8) != 0x80 || dns_u16(data,4) != 1 { return false; }
     var pos: i64 = 12;
     var owner: u8[..255] = "";
     if !dns_name(data,pos,owner) || owner != query[12..query.len-4] || pos+4 > data.len ||
         data[pos..pos+4] != query[query.len-4..] { return false; }
+    // Only a matching response can request a TCP retry. Never publish
+    // answers from the incomplete datagram.
+    if (data[2]&2) != 0 { truncated = true; return false; }
     let kind = dns_u16(data,pos);
     pos += 4;
     let rc = data[3]&15;
@@ -245,21 +249,82 @@ fn dns_reply(query: const u8[:], data: const u8[:], r: Resolver&) -> bool {
     return true;
 }
 
+fn dns_ready(fd: i64, events: u32, until: i64) -> bool {
+    loop {
+        let left = until-clock_ns();
+        if left <= 0 { return false; }
+        let rc = wait_socket(fd,events,(left+999999)/1000000);
+        if rc != -4 { return rc > 0; }
+    }
+}
+
+fn dns_read_exact(fd: i64, bytes: u8[:], until: i64) -> bool {
+    var empty: u8[0] = [];
+    var pos: i64 = 0;
+    while pos < bytes.len {
+        if clock_ns() >= until { return false; }
+        let n = native_recv(fd,bytes[pos..],empty);
+        if n == -4 { continue; }
+        if n == -11 && dns_ready(fd,1,until) { continue; }
+        if n <= 0 { return false; }
+        pos += n;
+    }
+    return true;
+}
+
+// One DNS message per direction. The two-byte length excludes its own
+// prefix. Use the original nameserver, transaction ID and UDP deadline.
+fn dns_exchange(fd: i64, server: ResolvedAddress&, query: const u8[:], r: Resolver&, until: i64) -> bool {
+    let rc = native_socket(2,fd,0,server.addr);
+    if rc == -115 {
+        if !dns_ready(fd,4,until) || native_socket(8,fd,0,server.addr) != 0 { return false; }
+    } else if rc != 0 { return false; }
+
+    var frame: u8[>..] = [];
+    frame.push((query.len>>8) as u8);
+    frame.push(query.len as! u8);
+    frame.append(query);
+    var sent: i64 = 0;
+    while sent < frame.len {
+        if clock_ns() >= until { return false; }
+        let n = native_send(fd,frame[sent..],"");
+        if n == -4 { continue; }
+        if n == -11 && dns_ready(fd,4,until) { continue; }
+        if n <= 0 { return false; }
+        sent += n;
+    }
+    if !dns_read_exact(fd,frame[..2],until) { return false; }
+    let size = dns_u16(frame,0);
+    if size < 12 { return false; }
+    frame.resize(size,0);
+    if !dns_read_exact(fd,frame,until) { return false; }
+    var truncated = false;
+    return dns_reply(query,frame,r,truncated);
+}
+
 // The connected UDP socket receives only from the selected nameserver.
 // Queries share a finite per-server deadline and never expose the descriptor.
-fn dns_query(fd: i64, host: const u8[:], kind: u8, r: Resolver&, until: i64) -> bool {
+fn dns_query(fd: i64, server: ResolvedAddress&, host: const u8[:], kind: u8, r: Resolver&, until: i64) -> bool {
     var query: u8[>..] = [];
     if clock_ns() >= until || !dns_question(host,kind,query) { return false; }
     if native_send(fd,query,[]) != query.len { return false; }
     var packet: u8[4096] = [0;4096];
     var empty: u8[0] = [];
-    loop {
-        let left = until-clock_ns();
-        if left <= 0 || wait_socket(fd,1,(left+999999)/1000000) <= 0 { return false; }
+    while dns_ready(fd,1,until) {
         let size = native_recv(fd,packet,empty);
+        if size == -4 || size == -11 { continue; }
         if size < 0 { return false; }
-        if dns_reply(query,packet[..size],r) { return true; }
+        var truncated = false;
+        if dns_reply(query,packet[..size],r,truncated) { return true; }
+        if truncated {
+            let tcp = native_socket(0,server.addr[0],1,server.addr);
+            if tcp < 0 { return false; }
+            let ok = dns_exchange(tcp,server,query,r,until);
+            let _ = native_ctl(tcp,0,0);
+            return ok;
+        }
     }
+    return false;
 }
 
 fn dns_servers(host: const u8[:], config: const u8[:], port: i64, r: Resolver&,
@@ -284,8 +349,8 @@ fn dns_servers(host: const u8[:], config: const u8[:], port: i64, r: Resolver&,
         if native_socket(2,fd,0,server.addr) == 0 {
             let budget = clock_ns()+1000000000;
             let until = if deadline < budget { deadline } else { budget };
-            let a = dns_query(fd,host,1,r,until);
-            let aaaa = dns_query(fd,host,28,r,until);
+            let a = dns_query(fd,server,host,1,r,until);
+            let aaaa = dns_query(fd,server,host,28,r,until);
             complete = a && aaaa;
         }
         let _ = native_ctl(fd,0,0);

@@ -28,7 +28,7 @@ fn allow_http_host(ctx: Preview2&, host: const u8[:], port: i64 = 0) -> bool {
     return true;
 }
 
-fn http_destination(ctx: Preview2&, req: HttpMessage&, addr: u8[28]&) -> i64 {
+fn http_destination(ctx: Preview2&, req: HttpMessage&, msg: HttpMessage&) -> i64 {
     let raw = http_bytes(ctx,req.authority);
     if raw.len == 0 { return 35; }
     let scheme = http_bytes(ctx,req.scheme);
@@ -36,26 +36,41 @@ fn http_destination(ctx: Preview2&, req: HttpMessage&, addr: u8[28]&) -> i64 {
     if scheme.len > 0 && !http_eq(scheme,"http") { return 35; }
     let host, port = http_authority(raw);
     if port < 0 { return 35; }
-    addr[2] = (port >> 8) as u8;
-    addr[3] = port as! u8;
-    if http_eq(host,"localhost") { addr[0] = 2; addr[4] = 127; addr[7] = 1; }
-    else if numeric_ipv4(host,addr[4..8]) { addr[0] = 2; }
-    else if numeric_ipv6(host,addr[8..24]) { addr[0] = 10; }
-    var allowed = net_allowed(ctx,addr);
-    for grant in ctx.http_grants {
-        if (grant.port == 0 || grant.port == port) && http_eq(host,grant.host) { allowed = true; break; }
+    var answers = Resolver {};
+    if http_eq(host,"localhost") {
+        loopback_addresses(answers);
+    } else {
+        var ip = ResolvedAddress {};
+        if parse_ip(host,ip) { answers.answers.push(ip); }
     }
-    if !allowed { return 15; }
-    if addr[0] == 0 {
-        var r = Resolver {};
-        let deadline = http_deadline(ctx,req,0);
-        lookup_host(host,r,deadline);
-        if clock_ns() >= deadline { return 8; }
-        if r.answers.len == 0 { return 2; }
-        addr = r.answers[0].addr;
+    var granted = false;
+    for grant in ctx.http_grants {
+        if (grant.port == 0 || grant.port == port) && http_eq(host,grant.host) { granted = true; break; }
+    }
+    if answers.answers.len == 0 {
+        if !granted && !ctx.allow_net { return 15; }
+        let deadline = http_deadline(ctx,msg,0);
+        lookup_host(host,answers,deadline);
+        let remaining = deadline-clock_ns();
+        if remaining <= 0 { return 8; }
+        if answers.answers.len == 0 { return 2; }
+        // DNS and all connection attempts share the request's budget.
+        msg.configured[0] = true;
+        msg.timeouts[0] = remaining as u64;
+    }
+    // Keep extra addresses in the request arena, in reverse order so
+    // removing an attempted address only shortens the buffer.
+    var selected = false;
+    for i in answers.answers.len {
+        var addr = answers.answers[answers.answers.len-1-i].addr;
+        if !granted && !net_allowed(ctx,addr) { continue; }
+        if selected { http_put(ctx,msg.exchange.alternatives,msg.exchange.addr,true); }
         addr[2] = (port >> 8) as u8;
         addr[3] = port as! u8;
+        msg.exchange.addr = addr;
+        selected = true;
     }
+    if !selected { return 15; }
     return -1;
 }
 
@@ -127,14 +142,29 @@ fn idle_put(ctx: Preview2&, fd: i64, authority: const u8[:]) {
     ctx.http_idle.push(idle);
 }
 
-fn http_start_connection(ctx: const Preview2&, m: HttpMessage&) -> i64 {
-    m.exchange.fd = native_socket(0,m.exchange.addr[0],1,m.exchange.addr);
-    if m.exchange.fd < 0 { return http_io_error(m.exchange.fd); }
-    m.exchange.deadline = http_deadline(ctx,m,0);
-    let rc = native_socket(2,m.exchange.fd,0,m.exchange.addr);
-    if rc < 0 && rc != -115 { return http_io_error(rc); }
-    m.exchange.phase = 1;
-    return -1;
+// A failed connect is still safe to retry for any method. Once a write
+// starts only the separate stale pooled connection policy may retry.
+fn http_start_connection(ctx: const Preview2&, m: HttpMessage&, failure: i64 = 0) -> i64 {
+    var rc = failure;
+    if rc == 0 { m.exchange.deadline = http_deadline(ctx,m,0); }
+    loop {
+        if rc < 0 {
+            close_file(m.exchange.fd);
+            m.exchange.fd = -1;
+            let n = m.exchange.alternatives.len;
+            if n == 0 { return http_io_error(rc); }
+            m.exchange.addr[..].move_from(http_bytes(ctx,m.exchange.alternatives)[n-28..]);
+            m.exchange.alternatives.len -= 28;
+        }
+        if clock_ns() >= m.exchange.deadline { return 8; }
+        m.exchange.fd = native_socket(0,m.exchange.addr[0],1,m.exchange.addr);
+        if m.exchange.fd < 0 { rc = m.exchange.fd; continue; }
+        rc = native_socket(2,m.exchange.fd,0,m.exchange.addr);
+        if rc == 0 || rc == -115 {
+            m.exchange.phase = 1;
+            return -1;
+        }
+    }
 }
 
 // Progress is cooperative. A future can be driven by get, ready, block,
@@ -165,7 +195,7 @@ fn http_step(ctx: Preview2&, m: HttpMessage&) -> i64 {
         let ready = wait_socket(fd,4,0);
         if ready == 0 || ready == -4 { return if clock_ns() >= m.exchange.deadline { 8 } else { -1 }; }
         let err = native_socket(8,fd,0,m.exchange.addr);
-        if err < 0 { return http_io_error(err); }
+        if err < 0 { return http_start_connection(ctx,m,err); }
         m.exchange.phase = 2;
         m.exchange.deadline = http_deadline(ctx,m,3);
     }
@@ -225,6 +255,7 @@ fn http_progress(ctx: Preview2&, key: u64) -> bool {
         ctx.inflight_http -= 1;
         free_http_block(ctx, m.exchange.line);
         free_http_block(ctx, m.exchange.wire);
+        free_http_block(ctx, m.exchange.alternatives);
         m.exchange = HttpExchange {};
     }
     unref_message(ctx,request);
@@ -272,8 +303,11 @@ fn http_open(ctx: Preview2&, inst: wcomp::ComponentInstance&, key: u64, options:
 fn start_http_exchange(ctx: Preview2&, key: u64, msg: HttpMessage&) -> u64, i64 {
     var code: i64 = 35;
     let req = ctx.messages.get(key);
-    if req { code = http_destination(ctx,req,msg.exchange.addr); }
-    if code < 0 && ctx.inflight_http >= ctx.max_inflight_http_requests { code = 11; }
+    if req { code = http_destination(ctx,req,msg); }
+    if code < 0 && ctx.inflight_http >= ctx.max_inflight_http_requests {
+        free_http_block(ctx,msg.exchange.alternatives);
+        code = 11;
+    }
     if code >= 0 { return 0, code; }
     msg.exchange.request = key;
     msg.exchange.active = true;

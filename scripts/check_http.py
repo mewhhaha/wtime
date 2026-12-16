@@ -109,7 +109,7 @@ def check_concurrent_command(harness, runner=None):
             print(f"  [PASS] Four Preview 2 Stores on one thread ({mode}), peak {peak}, {int(elapsed)} ms, no live handles")
 
 
-def check_command(runner):
+def check_command(runner, *, address="127.0.0.1", host="127.0.0.1"):
     def respond(listener):
         with listener.accept()[0] as conn:
             conn.settimeout(10)
@@ -124,22 +124,35 @@ def check_command(runner):
             time.sleep(0.01)
             conn.sendall(b"\nasync-ok-0")
 
-    with tempfile.TemporaryDirectory() as td, socket.socket() as listener:
-        listener.bind(("127.0.0.1", 0))
+    family = socket.AF_INET6 if ":" in address else socket.AF_INET
+    with tempfile.TemporaryDirectory() as td, socket.socket(family) as listener:
+        listener.bind((address, 0))
         listener.listen()
         listener.settimeout(10)
         # Keep the original guest's data layout while substituting the test port.
         raw = (GUESTS / "http-command.wasm").read_bytes()
         original, = re.findall(rb"127\.0\.0\.1:\d+", raw)
-        address = f"127.0.0.1:{listener.getsockname()[1]}".encode()
-        assert len(original) == len(address)
+        authority = f"{host}:{listener.getsockname()[1]}".encode()
+        assert len(original) == len(authority)
         guest = Path(td) / "command.wasm"
-        guest.write_bytes(raw.replace(original, address))
+        guest.write_bytes(raw.replace(original, authority))
         with ThreadPoolExecutor(max_workers=1) as pool:
             sent = pool.submit(respond, listener)
             result = subprocess.run([runner, "--allow-loopback", guest], capture_output=True, timeout=15)
             assert (result.returncode, result.stdout, result.stderr) == (0, b"async-ok-0", b""), result
             sent.result()
+
+
+def check_localhost(runner):
+    # One family listens at a time. Goose must advance past a refused
+    # IPv6 connection when the only listener is on IPv4.
+    endpoints = {a[4][0] for a in socket.getaddrinfo("localhost", 0, type=socket.SOCK_STREAM)}
+    for address in ("127.0.0.1", "::1"):
+        if address not in endpoints:
+            print(f"  [SKIP] localhost does not resolve to {address} on this host")
+            continue
+        check_command(runner, address=address, host="localhost")
+        print(f"  [PASS] localhost HTTP with only {address} listening")
 
 
 @contextmanager
@@ -1041,6 +1054,7 @@ def main():
     for runner in filter(None, (args.oracle, args.runner)):
         check_serve_errors(runner)
         check_command(runner)
+        check_localhost(runner)
         check_server(runner)
         check_server(runner, regression=True)
         check_persistent(runner)

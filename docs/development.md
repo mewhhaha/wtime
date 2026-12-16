@@ -1831,7 +1831,7 @@ The four network runs in [the Rust guest comparison](../scripts/check_wasip2.py)
 
 Run `python3 -B scripts/test.py` for the [resolver fixture](../src/test_resolver.goose). Its loopback server tests A and AAAA records, compressed CNAMEs, duplicate suppression and NXDOMAIN without a public resolver. The Preview 2 comparison checks configured local aliases in lower and upper case against Rust. It explicitly reports an exclusion when the two aliases are absent. On the development host all four queries resolved to loopback with `--allow-net` and returned `PermissionDenied` with `--allow-loopback` on both hosts.
 
-Lookup is synchronous. DNS uses connected UDP with a shared one-second budget for both queries per nameserver, at most three nameservers and 32 addresses. The HTTP client uses the first answer. TCP retry after truncation, search suffixes, other NSS sources, full address selection, cancellation during lookup and TLS remain open in [#15](https://github.com/mewhhaha/wtime/issues/15).
+Lookup is synchronous. DNS uses connected UDP and retries a matching truncated response over TCP to the same server. Both address families and their retries share one second per nameserver, with at most three nameservers and 32 addresses. The loopback test checks the TCP query, split and incomplete responses, a stalled length prefix, and a mismatched UDP question. Search suffixes, other NSS sources, system address ordering, cancellation during lookup and TLS remain open in [#15](https://github.com/mewhhaha/wtime/issues/15).
 
 ### Runner fuel and deadlines
 
@@ -1849,7 +1849,9 @@ The deadline uses the host clock. The interpreter checks entries, loops and long
 
 ### Preview 2 HTTP on Linux x64
 
-The [HTTP linker](../src/wasi/http_types.goose) registers the 52 functions of `wasi:http/types` and `wasi:http/outgoing-handler` at 0.2.0. The [client](../src/wasi/http_client.goose) defaults to denied access. It supports the socket grants above, plus exact host and optional port grants from `wwasi::allow_http_host`. It resolves numeric IP addresses and localhost. The default limits per context are 64 active requests, 256 fields per header section, 64 KiB of headers and 16 MiB per body.
+The [HTTP linker](../src/wasi/http_types.goose) registers the 52 functions of `wasi:http/types` and `wasi:http/outgoing-handler` at 0.2.0. The [client](../src/wasi/http_client.goose) defaults to denied access. It supports the socket grants above, plus exact host and optional port grants from `wwasi::allow_http_host`. The default limits per context are 64 active requests, 256 fields per header section, 64 KiB of headers and 16 MiB per body.
+
+The Preview 2 and 3 clients share the resolver above. They try permitted addresses in order until a connection succeeds or the connect budget runs out. Time spent resolving the name counts against that budget. No request bytes are sent during address selection. Run `python3 -B scripts/check_http.py --oracle "$RUN"` with Rust's `wtime-run` to compare the original command guest on a numeric address, then on `localhost` with only IPv4 or only IPv6 listening. The test reports an exclusion for a family absent from the local resolver.
 
 The client drives nonblocking transfers when the guest gets a future or polls it. Each Preview 2 context keeps up to eight idle HTTP connections per origin, 64 total, for up to 30 seconds. A connection with unread bytes, a closed peer, an EOF-delimited response or a CONNECT tunnel cannot return to the pool. After a reused connection fails before the first response byte, the client can retry once on a fresh connection for GET, HEAD, OPTIONS, PUT, DELETE and TRACE. Method names are case-sensitive. Request options can shorten the host's connect and I/O deadlines.
 
@@ -2014,7 +2016,7 @@ The [HTTP client](../src/wasi/p3_http.goose) shares HTTP/1.x framing, pooling an
 
 The [loopback checks](../scripts/check_wasip3.py) in `scripts/test.py` exercise the three fixtures above. They cover cases from the five plain HTTP and hostname-grant tests in Rust's `wasi_p3.rs`. The client waits for a pending trailer error before connecting and reports it to both callers. Cancelling a parked send through the Store after the request reaches the wire closes the socket and resolves the producer with connection-terminated. Four requests reuse two connections despite an unannounced close. Tests also pass stdin as a request body, read a chunk containing a literal zero-chunk delimiter after a 100 response, check the trailer, and distinguish four 80 ms gaps under a 260 ms timeout from a 450 ms stall under a 100 ms timeout.
 
-Network sends currently collect each message body before serialization and buffer the response before returning. Polling a parked send checks readiness on a timer. Blocking input producers can still delay a poll. Rust cancels by dropping the send future. Goose callers set the Store cancellation flag and poll once more. HTTPS, external DNS, HTTP/2, general future payloads and exact error details remain open.
+Network sends currently collect each message body before serialization and buffer the response before returning. Polling a parked send checks readiness on a timer. Blocking input producers can still delay a poll. Rust cancels by dropping the send future. Goose callers set the Store cancellation flag and poll once more. HTTPS, asynchronous DNS, HTTP/2, general future payloads and exact error details remain open.
 
 ### Preview 3 HTTP serving on Linux x64
 

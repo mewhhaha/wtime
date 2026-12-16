@@ -190,12 +190,15 @@ def test_resolver(elf: Path) -> None:
     import socket
     import struct
 
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as server:
-        server.bind(("127.0.0.1", 0))
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as server, socket.socket() as tcp:
+        tcp.bind(("127.0.0.1", 0))
+        tcp.listen()
+        tcp.settimeout(3)
+        server.bind(tcp.getsockname())
         server.settimeout(4)
         with subprocess.Popen([elf, "--", str(server.getsockname()[1])]) as proc:
             try:
-                for name in (b"service", b"absent"):
+                for name in (b"service", b"retrial", b"partial", b"absent", b"stalled"):
                     for kind in (1, 28):
                         query, peer = server.recvfrom(512)
                         question = bytes([len(name)]) + name + b"\x04test\0" + struct.pack("!HH", kind, 1)
@@ -212,12 +215,35 @@ def test_resolver(elf: Path) -> None:
                         for addr in [*addresses, addresses[0]]:
                             records.append(pointer + struct.pack("!HHIH", kind, 1, 60, len(addr)) + addr)
                         header = query[:2] + struct.pack("!HHHHH", 0x8180, 1, len(records), 0, 0)
-                        server.sendto(header + question + b"".join(records), peer)
+                        response = header + question + b"".join(records)
+                        truncated = query[:2] + b"\x83\x80" + query[4:]
+                        if name == b"service":
+                            # An unrelated question must not trigger a TCP retry.
+                            server.sendto(truncated[:-4] + struct.pack("!HH", 15, 1), peer)
+                            server.sendto(response, peer)
+                            continue
+                        server.sendto(truncated, peer)
+                        stream, _ = tcp.accept()
+                        with stream:
+                            stream.settimeout(2)
+                            with stream.makefile("rb") as incoming:
+                                assert incoming.read(2) == struct.pack("!H", len(query))
+                                assert incoming.read(len(query)) == query
+                            size = struct.pack("!H", len(response))
+                            stream.sendall(size[:1])
+                            if name == b"stalled":
+                                assert stream.recv(1) == b""
+                                break
+                            if name == b"partial" and kind == 1:
+                                continue
+                            stream.sendall(size[1:] + response[:8])
+                            if name == b"retrial":
+                                stream.sendall(response[8:])
                 assert proc.wait(timeout=5) == 0
             finally:
                 if proc.poll() is None:
                     proc.kill()
-    print("  [PASS] Host aliases, lookup grants, loopback DNS A, AAAA, CNAME, duplicate answers and NXDOMAIN")
+    print("  [PASS] Host aliases, lookup grants, loopback DNS A, AAAA, CNAME, duplicates, TCP fallback, short frames and NXDOMAIN")
 
 
 def test_preview2_network(tmp: Path, goosew: str, bootstrap: str) -> None:
