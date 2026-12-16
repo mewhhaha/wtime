@@ -20,7 +20,7 @@ import check_run_original
 import check_reactor
 import check_reports
 import inventory_reference as reference
-from test import build_linux_test, build_test
+from test import build_linux_test, build_test, decoder_keys, test_decoder
 
 ROOT = Path(__file__).resolve().parents[1]
 RUST_ENV = dict(WTIME_REQUIRE_C_API_TESTS="1", WTIME_AOT_REQUIRE_NATIVE_TESTS="1",
@@ -177,6 +177,9 @@ def observations(rows, root, output, scriptw):
     replay_calls(rows, root, output)
     runtime_comparisons(rows, root, output)
     additional_comparisons(rows, root, output)
+    command_comparisons(rows, root, output)
+    decoder_comparisons(rows, root, output)
+    seed_comparisons(rows, root, output)
     compare_feature_pairs(rows, root, output)
 
 
@@ -218,6 +221,146 @@ def library_comparisons(rows, x64, c_backend):
                  "host_range_direct_limit_bounded_ctz_and_scalar_load",
                  "vector_v128_and_static_mem0_inbounds"):
         record("cgen::tests::c_backend_" + name, "c_backend")
+
+
+def seed_comparisons(rows, root, output):
+    """Retain the distinction between the batch driver and the Rust comparator."""
+    with (output / "native-seeds.log").open("w") as log:
+        subprocess.run(["cargo", "build", "--locked", "-p", "wtime-runtime", "--example",
+                        "tier_runner", "--features", "register-executor"], cwd=root,
+                       stdout=log, stderr=log, check=True)
+        runner = root / "target/debug/examples/tier_runner"
+        subprocess.run([sys.executable, "-B", "scripts/check_native_seeds.py", root],
+                       cwd=ROOT, env=dict(os.environ, WTIME_TIER_RUNNER=str(runner)),
+                       stdout=log, stderr=log, check=True)
+    target = ("tools/wtime-aot/host", "all-features", "tests/aot_diff_fuzz.rs")
+    selected = [key for key in rows if key[:3] == target and key[3].startswith(
+        ("aot_diff_fuzz_family", "aot_diff_fuzz_verifies_memory_"))]
+    if len(selected) != 8:
+        raise RuntimeError("Recheck generated AOT case selection")
+    batch = (*target, "aot_diff_fuzz_batch_driver")
+    for key in [*selected, batch]:
+        row = rows[key]
+        if row["rust"] != ("ignored" if key == batch else "ok") or row["goose"] != "unmapped":
+            raise RuntimeError(f"Unexpected AOT seed result for {key}")
+        row.update(goose="opt-in-pair" if key == batch else "paired-suite",
+                   comparisons=["native_seeds"])
+
+
+def decoder_comparisons(rows, root, output):
+    """Drive the same opcode audit and external modules on both decoders."""
+    cases = (
+        "module::tests::t020_reserved_and_relaxed_opcodes",
+        "module::tests::t021_padded_signed_constants",
+        "module::tests::t113_memory_offset_width",
+        "module::tests::t142_extension_immediates",
+        "reader::tests::t015_invalid_reader_width",
+        "reader::tests::t015_padded_and_overflow",
+        "reader::tests::t016_child_bounds",
+    )
+    opt_in = ("instructions::ledger_tests::t008_actual_dispatch_coverage",
+              "module::tests::t024_external_corpus")
+    ledger = Path("docs/architecture/opcodes.json")
+    if (ROOT / ledger).read_bytes() != (root / ledger).read_bytes():
+        raise RuntimeError("Reference opcode ledger differs from Goose")
+    assigned, reserved = decoder_keys()
+    corpus = ROOT / "tests/fixtures/feature_profiles"
+    modules = sorted(corpus.glob("*.wasm"))
+    if not modules or not assigned or not reserved:
+        raise RuntimeError("Missing decoder audit inputs")
+    env = dict(os.environ, WTIME_ASSIGNED_OPCODES=",".join(assigned),
+               WTIME_RESERVED_OPCODES=",".join(reserved), WTIME_DECODE_CORPUS=str(corpus))
+    with (output / "decoder.log").open("w") as log, tempfile.TemporaryDirectory() as work:
+        for config in ("default", "all-features"):
+            flags = ["--all-features"] if config == "all-features" else []
+            for names, selection in ((cases, []), (opt_in, ["--ignored"])):
+                p = subprocess.run(["cargo", "test", "--locked", "-p", "wtime-decode", "--lib",
+                                    *flags, "--", "--exact", *selection, *names], env=env, cwd=root,
+                                   text=True, stdout=subprocess.PIPE, stderr=log, check=True)
+                log.write(p.stdout)
+                if sorted(re.findall(r"^test (\S+) \.\.\. ok$", p.stdout, re.M)) != sorted(names):
+                    raise RuntimeError(f"Different decoder selection in {config}")
+            test_decoder(ROOT / "build", Path(work), build.find_goosew(None),
+                         build.find_prev_wtime_aot(None), modules=modules)
+            for name in (*cases, *opt_in):
+                row = rows[".", config, "crates/wtime-decode/src/lib.rs", name]
+                expected = "ignored" if name in opt_in else "ok"
+                if row["rust"] != expected or row["goose"] != "unmapped":
+                    raise RuntimeError(f"Unexpected decoder result for {name}: {row}")
+                row.update(goose="opt-in-pair" if name in opt_in else "paired-suite",
+                           comparisons=["test_decoder"])
+
+
+def command_comparisons(rows, root, output):
+    """Run default and all-feature Rust clients with corresponding Goose ports."""
+    cli = root / "crates/wtime-cli"
+    host = root / "tools/wtime-goose"
+    conf = root / "tools/wtime-conformance"
+    exe = ROOT / "build/wtime-cli"
+    with (output / "commands.log").open("w") as log, tempfile.TemporaryDirectory() as work:
+        def run(*cmd, cwd=ROOT, env=None):
+            p = subprocess.run(cmd, text=True, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=log)
+            log.write(p.stdout)
+            log.flush()
+            p.check_returncode()
+            return p.stdout
+
+        def exact(directory, workspace, target, *selector):
+            names = sorted(k[3] for k in rows if k[:3] == (workspace, config, target))
+            text = run("cargo", "test", "--locked", *flags, *selector, "--", "--exact", *names, cwd=directory)
+            if sorted(re.findall(r"^test (\S+) \.\.\. ok$", text, re.M)) != names:
+                raise RuntimeError(f"Different tests selected for {directory} {target} {config}")
+            return names
+
+        def record(workspace, target, names, evidence, status="paired-suite"):
+            for name in names:
+                row = rows[workspace, config, target, name]
+                if row["rust"] != "ok" or row["goose"] != "unmapped":
+                    raise RuntimeError(f"Unexpected result for {name}: {row}")
+                row.update(goose=status, comparisons=[evidence])
+
+        tmp = Path(work)
+        # Rebuild the original subprocess test with only Cargo's binary
+        # path changed. Preserve its guest bytes and assertions verbatim.
+        hint = "t158_hints_do_not_change_execution"
+        run("rustc", "--edition=2024", "--test", cli / "tests/metadata.rs", "-o", tmp / "metadata",
+            env=dict(os.environ, **{"CARGO_BIN_EXE_wtime-cli": str(exe)}))
+        port = build_test(tmp, "goose_host", build.find_goosew(None), build.find_prev_wtime_aot(None))
+        for config in ("default", "all-features"):
+            flags = ["--all-features"] if config == "all-features" else []
+            run("cargo", "build", "--locked", *flags, "-p", "wtime-cli", "-p", "wtime-conformance", cwd=root)
+            run("cargo", "build", "--locked", *flags, cwd=host)
+            names = exact(cli, ".", "crates/wtime-cli/src/main.rs", "--bin", "wtime-cli")
+            result = run(sys.executable, "-B", "scripts/check_cli.py", root / "target/debug")
+            if len(names) != 5 or "Linux file, bounded input and stdout checks" not in result:
+                raise RuntimeError("Recheck CLI coverage")
+            record(".", "crates/wtime-cli/src/main.rs", names, "cli")
+            if exact(cli, ".", "crates/wtime-cli/tests/metadata.rs", "--test", "metadata") != [hint]:
+                raise RuntimeError("Recheck CLI metadata test selection")
+            if f"test {hint} ... ok" not in run(tmp / "metadata", "--exact", hint):
+                raise RuntimeError("Missing CLI metadata test")
+            record(".", "crates/wtime-cli/tests/metadata.rs", [hint], "metadata", "goose-cli")
+
+            names = exact(host, "tools/wtime-goose", "src/main.rs", "--bin", "wtime-goose")
+            if names != ["float::tests::f32_layouts", "float::tests::f64_layouts",
+                         "float::tests::wide_division", "pytext::tests::floats",
+                         "pytext::tests::integers", "pytext::tests::paths"]:
+                raise RuntimeError("Recheck Goose host coverage")
+            run(port, "--")
+            run(sys.executable, "-B", "scripts/check_goose_imports.py", "--oracle", host / "target/debug/wtime-goose")
+            for name in names:
+                suite = "test_goose_host" if name.endswith(("::wide_division", "::paths")) else "goose_imports"
+                record("tools/wtime-goose", "src/main.rs", [name], suite)
+
+            target = "tools/wtime-conformance/tests/interactions.rs"
+            names = exact(conf, ".", target, "--test", "interactions")
+            result = run(sys.executable, "-B", "scripts/check_interactions.py", root,
+                         *(["--all-features"] if flags else []))
+            for name in names:
+                prefix = name if name.startswith("t163") else name[:4]
+                if not any(line.startswith(prefix + " ") for line in result.splitlines()):
+                    raise RuntimeError(f"Missing interaction {name}")
+            record(".", target, names, "interactions")
 
 
 def compare_feature_pairs(rows, root, output):

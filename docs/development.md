@@ -345,23 +345,20 @@ Run `python3 -B scripts/check_typed.py /path/to/rust-checkout` to run six Rust u
 
 ### Rust test inventory
 
-The [per-test report](reference-coverage.tsv) compares Rust `6946bfe6` and the
-Goose build at `6c7721c5` on Linux x64, with 67 further comparisons
-during verification of `12c925d1`. The latter used the working tree with
-the private keyed C worker changes. The additional adapters exercise
-bindings, conformance reports, the reactor and Preview 1 files. They do
-not use the keyed C worker. Verification of `185e86ab` added 23 rows from
-the WASI threads and HTTP/2 tests. The thread adapter ran 18 embedding
-cases from all 13 original tests and 15 guest cases from 12 of them.
-The HTTP/2 port covers ten default protocol cases and compared 2,048
-HPACK blocks with the Rust library. The key is workspace, configuration,
+The [per-test report](reference-coverage.tsv) compares Rust `6946bfe6` and
+Goose `a4f52146` on Linux x64. One full run covered all 17 Rust
+configurations and the existing adapters. Three supplemental runs on the
+same build added 38 CLI, host and interaction comparisons, 18 decoder
+checks and nine native AOT comparisons. The script now includes these
+three steps. The Preview 3 HTTP/2 replay also exercised two of the six
+client cases across multiple Stores. The key is workspace, configuration,
 test target and name. The 17 configurations overlap. Rust reported 2,329
 passes and 10 ignored entries across 2,339 rows. Rust tests can return early.
 The Rust result column records what the harness reported.
 
 | Goose evidence | Rows | Interpretation |
 | --- | ---: | --- |
-| `goose-cli` | 16 | Original subprocess tests passed with the Goose launcher. |
+| `goose-cli` | 18 | Original subprocess tests passed with the Goose launcher. |
 | `goose-c-library` | 6 | C clients and adapted unit tests linked against the Goose library. |
 | `goose-generator-rust-macro` | 6 | The Rust macro used the Goose generator. |
 | `goose-compiler-rust-store` | 135 | The Rust Store used the Goose compiler in a passing test. This includes the external Scriptw pair. |
@@ -369,30 +366,31 @@ The Rust result column records what the harness reported.
 | `goose-generator-rust-consumer` | 13 | Rust tests compiled or inspected Goose-generated bindings and checked errors. |
 | `adapted-rust-client` | 7 | Original Preview 1 tests ran against a Goose host via a test adapter. |
 | `fixture-replay` | 29 | Default CLI reports for inputs from 19 script tests and generator responses for WIT from ten unit tests matched. |
-| `paired-suite` | 582 | A named Rust test ran alongside a successful Goose port or fixture comparison. Individual assertions can differ. |
+| `paired-suite` | 646 | A named Rust test ran alongside a successful Goose port or fixture comparison. Individual assertions can differ. |
 | `driver-replay` | 15 | The original library driver or its command transcript ran against both producers. |
-| `shared-port` | 284 | Both Rust feature configurations passed. This row shares the other configuration's Goose evidence. |
+| `shared-port` | 290 | Both Rust feature configurations passed. This row shares the other configuration's Goose evidence. |
 | `stock-reader-rejection` | 2 | Rust rejected the foreign build fingerprint. Both cases passed with the separate pinned reader. |
 | `no-compiler-call` | 2 | The adapted test ran without invoking either compiler entrypoint under observation. |
-| `ignored` | 10 | Rust ignored the test in this configuration. Opt-in checks are reported separately. |
-| `not-selected` | 442 | Other tests in the same target have evidence. This case was outside the recorded selection. |
-| `unmapped` | 244 | The report has no per-case evidence for this target and configuration. |
+| `opt-in-pair` | 5 | Rust ignored these in the initial run. The two decoder audits ran in both configurations and the AOT batch driver ran separately with Goose comparisons. |
+| `ignored` | 5 | Rust ignored the test in this configuration. No additional paired run appears in this report. |
+| `not-selected` | 408 | Other tests in the same target have evidence. This case was outside the recorded selection. |
+| `unmapped` | 206 | The report has no per-case evidence for this target and configuration. |
 
-The latest update reuses the earlier inventory and adds results from
-`compare_feature_pairs` and `library_comparisons` in
-[check_reference_coverage.py](../scripts/check_reference_coverage.py).
-Both Rust configurations ran all 15 type and parallelism tests alongside
-the Goose type checks and the ordered 10,000-entry worker test. Nine x64
-library drivers, two scan transcripts and four C drivers were replayed.
-For the 284 shared rows the script reruns both Rust selections by exact
-name. Feature flags can change their assertions. The ledger counts only
-one Goose comparison per pair.
+The [comparison script](../scripts/check_reference_coverage.py) reruns
+both Rust selections by exact name for the 290 shared rows. Feature
+flags can change assertions. The ledger counts only one Goose comparison
+per pair. The two CLI metadata tests run the original Rust instructions
+with the Goose executable. The decoder compares the same 584 assigned
+instructions, 93 reserved encodings and 35 external modules per selection.
+The seeded comparison runs seven families, three state checks and the
+35-case batch. Its Rust comparator self-test has no Goose invocation.
 
-The 686 unselected or unmapped rows and 284 shared rows leave 970 entries
+The 614 unselected or unmapped rows and 290 shared rows leave 904 entries
 without a separate Goose comparison in those three categories. Other
 scripts may exercise some of them. The inventory tracks these gaps in
-[#24](https://github.com/mewhhaha/wtime/issues/24). The entire inventory
-has not been regenerated in one run on this revision.
+[#24](https://github.com/mewhhaha/wtime/issues/24). The two stock reader
+rejections are separate. The pinned reader passed both, retaining the
+check for the producer identity.
 
 The default and all-features builds each produced identical traces from
 111 frontend tests, including 545 decode and 497 validation calls. The

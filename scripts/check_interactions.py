@@ -11,10 +11,10 @@ import build
 from test import build_linux_test
 
 
-def capture(reference, tmp):
+def capture(reference, tmp, all_features=False):
     root = reference.resolve() / "tools/wtime-conformance"
     build_result = subprocess.run(
-        ["cargo", "test", "--locked", "--test", "interactions", "--no-run", "--message-format=json"],
+        ["cargo", "test", "--locked", *(["--all-features"] if all_features else []), "--test", "interactions", "--no-run", "--message-format=json"],
         cwd=root, stdout=subprocess.PIPE, text=True, check=True,
     )
     artifacts = [json.loads(line) for line in build_result.stdout.splitlines()]
@@ -57,12 +57,13 @@ fn encoded(source: &str) -> Vec<Vec<u8>> {
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("reference", type=Path)
+    parser.add_argument("--all-features", action="store_true")
     parser.add_argument("--goosew")
     parser.add_argument("--wtime-aot")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as directory:
         tmp = Path(directory)
-        capture(args.reference, tmp)
+        capture(args.reference, tmp, args.all_features)
         exe = build_linux_test(tmp, "interactions", build.find_goosew(args.goosew),
                                build.find_prev_wtime_aot(args.wtime_aot), memory_views=True)
         subprocess.run([exe, "--allow-files", "/", "--", tmp], timeout=60, check=True)

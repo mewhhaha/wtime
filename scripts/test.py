@@ -429,7 +429,7 @@ fn main() {
             raise AssertionError(f"unexpected compile failure for {after}\n{result.stderr}")
 
 
-def test_decoder(build_dir: Path, tmp: Path, goosew: str, bootstrap: str) -> None:
+def decoder_keys():
     ledger = json.loads((ROOT / "docs/architecture/opcodes.json").read_bytes())
     assigned = [row["encoding"] for row in ledger["instructions"]]
     reserved = []
@@ -438,6 +438,11 @@ def test_decoder(build_dir: Path, tmp: Path, goosew: str, bootstrap: str) -> Non
         # Match main's explicit entries and endpoints of reserved ranges.
         for value in [*group["values"], *(v for pair in group.get("ranges", []) for v in pair)]:
             reserved.append(f"{value:02x}" if prefix is None else f"{prefix:02x}:{value}")
+    return assigned, reserved
+
+
+def test_decoder(build_dir: Path, tmp: Path, goosew: str, bootstrap: str, *, modules=None) -> None:
+    assigned, reserved = decoder_keys()
     keys = assigned + reserved
     records = bytearray()
     for i, key in enumerate(keys):
@@ -455,7 +460,8 @@ def test_decoder(build_dir: Path, tmp: Path, goosew: str, bootstrap: str) -> Non
     cases = tmp / "dispatch.bin"
     cases.write_bytes(records)
     elf = build_test(tmp, "decoder", goosew, bootstrap)
-    modules = sorted(build_dir.glob("wtime-*.wasm"))
+    if modules is None:
+        modules = sorted(build_dir.glob("wtime-*.wasm"))
     result = run([str(elf), "--allow-files", "/", "--", str(cases), *map(str, modules)], expect=None)
     if result.returncode:
         failures = [keys[int(i)] for i in re.findall(r"opcode mismatch (\d+)", result.stdout)]
