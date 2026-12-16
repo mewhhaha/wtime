@@ -98,7 +98,7 @@ def check(args, tmp):
         check_certificates(tmp, rust, runner, run)
         check_options(tmp, rust, runner, run)
         check_scoped(tmp, runner, run)
-    if args.strict_usage and complete != len(inputs):
+    if args.strict_usage and (complete != len(inputs) or help_text[runner] != help_text[rust]):
         raise SystemExit(1)
 
 
@@ -144,21 +144,15 @@ def check_unix_args(tmp, rust, runner, run):
             cases.extend([[*cmd, flag, b"1\xff"], [*cmd, flag.encode() + b"=\xff"], [*cmd, flag, b"-\xff"]])
     cases.extend([["compile", b"--epoch-ms=\xff"], ["compile", b"--fuel=\xff"]])
 
-    def invoke(tool, argv):
-        status, stdout, stderr = run(tool, *argv)
-        if status == 2:
-            stderr = stderr.partition(b"\n\n")[0]
-        return status, stdout, stderr
-
     for index, argv in enumerate(cases):
-        expected = invoke(rust, argv)
+        expected = run(rust, *argv)
         if index == 0:
             assert expected == (0, b"mod_\xef\xbf\xbd_test.wasm\0ok-arg\0", b""), expected
         else:
             assert expected[0] in (1, 2) and not expected[1], (argv, expected)
-        actual = invoke(runner, argv)
+        actual = run(runner, *argv)
         assert actual == expected, (argv, actual, expected)
-    print(f"Matched {len(cases)} Unix path and argument cases including guest argv, excluding usage text")
+    print(f"Matched {len(cases)} Unix path and argument cases including guest argv and usage text")
 
     # Only serve, compile and compose are reserved first arguments. Flags
     # after a filename must arrive in guest memory without being re-parsed.
@@ -205,10 +199,6 @@ def check_options(tmp, rust, runner, run):
     def compare(argv):
         expected = run(rust, *argv)
         actual = run(runner, *argv)
-        if expected[0] == 2:
-            # Compare usage separately above. Keep runtime errors intact.
-            expected = (*expected[:2], expected[2].partition(b"\n\n")[0])
-            actual = (*actual[:2], actual[2].partition(b"\n\n")[0])
         assert actual == expected, (argv, actual, expected)
 
     compared = 0
@@ -227,7 +217,7 @@ def check_options(tmp, rust, runner, run):
                 compare([*cmd, option, value])
                 compare([*cmd, f"{option}={value}"])
                 compared += 2
-    print(f"Matched {compared} option combinations excluding usage text")
+    print(f"Matched {compared} option combinations including usage text")
 
     (tmp / "dir\udcff").mkdir()
     cases = []
@@ -245,7 +235,7 @@ def check_options(tmp, rust, runner, run):
     ])
     for case in cases:
         compare(case)
-    print(f"Matched {len(cases)} mount, argument encoding and error ordering cases excluding usage text")
+    print(f"Matched {len(cases)} mount, argument encoding and error ordering cases including usage text")
 
 
 def check_certificates(tmp, rust, runner, run):

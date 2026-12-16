@@ -524,6 +524,7 @@ export fn wt_request_worker(pid: i64, ptr: i64, size: i64) -> i64 {
 // exports. The public compiler's support module has no native loader.
 extern fn store_cpu_mask() -> i64;
 extern fn store_switch(state: i64, resume: i64) -> i64;
+extern fn store_clone(control: i64, top: i64) -> i64;
 extern fn store_get_desc(entry: i64, desc: i64);
 extern fn store_protect(base: i64, size: i64, mode: i64) -> i64;
 extern fn store_address(offset: i64) -> i64;
@@ -564,12 +565,46 @@ export fn wt_store_frame(ptr: i64, n: i64) -> i64 {
 export fn wt_store_enter(ptr: i64, n: i64, resume: i64) -> i64 {
     if n < 512 { return -22; }
     guest_check(ptr,n);
-    return store_switch(store_address(ptr),resume);
+    // Bit zero selects resume, bit five selects a joined worker. Bits
+    // one through four carry the private key. Keep the saved permissions on this host stack so a
+    // parked guest can never restore another invocation's host mask.
+    if resume < 0 || resume > 63 { return 0x7fff0005; }
+    let key = (resume>>1)&15;
+    let state = store_address(ptr);
+    if resume <= 1 { return store_switch(state,resume); }
+    if key < 1 || key > 15 || store_pku() != 1 { return 0x7fff0005; }
+    let saved = store_read_pkru();
+    if (saved&3) != 0 { return 0x7fff0005; }
+    let guest: i64 = 0xfffffffc & ~(3 << (2*key));
+    if (resume&32) != 0 {
+        // The parent retains its original mask. Do not retry a failed
+        // handoff on the parent or reuse a possibly modified guest stack.
+        let control = alloc_buffer(VIEW_THREAD_BYTES);
+        if control <= 0 { return 0x7fff0005; }
+        buffer_set(control+8,0x7fff0005);
+        buffer_set(control+16,guest);
+        buffer_set(control+24,state);
+        buffer_set(control+32,resume&1);
+        buffer_set(control+40,view_tid());
+        if store_protect(control+4096,4096,0) != 0 || store_clone(control,control+VIEW_THREAD_BYTES) < 0 {
+            let _ = free_buffer(control,VIEW_THREAD_BYTES);
+            return 0x7fff0005;
+        }
+        return wt_view_join(control);
+    }
+    store_write_pkru(guest);
+    let result = store_switch(state,resume&1);
+    store_write_pkru(saved);
+    return result;
 }
 
 // Reserve 4 GiB plus the Store's 32 MiB guard. Only committed pages
 // are accessible. Growing memory never changes its base.
 export fn wt_store_memory(base: i64, size: i64) -> i64 {
+    return store_memory(base,size,0);
+}
+
+fn store_memory(base: i64, size: i64, key: i64) -> i64 {
     if size < 0 || size > 4294967296 { return -22; }
     let reserve: i64 = 4328521728;
     var addr = base;
@@ -578,7 +613,7 @@ export fn wt_store_memory(base: i64, size: i64) -> i64 {
         if addr <= 0 { return addr; }
         if store_protect(addr,reserve,0) != 0 { let _ = free_buffer(addr,reserve); return -12; }
     }
-    if size > 0 && store_protect(addr,size,3) != 0 {
+    if size > 0 && (if key == 0 { store_protect(addr,size,3) } else { store_pkey_protect(addr,size,3,key) }) != 0 {
         if base == 0 { let _ = free_buffer(addr,reserve); }
         return -12;
     }
@@ -724,6 +759,9 @@ export fn wt_view(op: i64, base: i64, n: i64, arg: i64) -> i64 {
     if op == 15 { return view_tid(); }
     if op == 18 { return sys_getpid(); }
     if op == 23 { return sys_exit_group(arg); }
+    // Store ABI mappings have a guard after the data, no view metadata.
+    if op == 26 && arg >= 1 && arg <= 15 { return store_memory(base,n,arg); }
+    if op == 27 && base > 4096 { return free_buffer(base,4328521728); }
     if op == 19 {
         if store_pku() != 1 { return -38; }
         return store_pkey_alloc(0,0);

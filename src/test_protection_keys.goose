@@ -2,6 +2,12 @@
 import std;
 import os;
 import wasi.native;
+import wasi.store_machine;
+import aot.serialized;
+import component.resource;
+import component.native;
+import component.linker;
+import component.error;
 import types.error;
 import types.features;
 import decode.module;
@@ -55,6 +61,7 @@ fn main() {
         check(argv[1] == (if active { "active" } else { "unsupported" }),"Rust and Goose kernel support");
     }
     check(exercise(false) == active,"required and auto agree on kernel support");
+    if active && argv.len == 3 { check_native(eng,argv[2]); }
     if active { check_access(eng); check_mapping(eng); print("MPK guard, exclusive leases, exhaustion, fallback and reuse passed"); }
     else { print("MPK unavailable, checked required rejection and automatic fallback only"); }
 }
@@ -129,6 +136,27 @@ fn check_mapping(eng: wrt::Engine&) {
         let ret = wrt::invoke_with_keys(engine,s,keys,f.addr,[wtype::val_i32(16),wtype::val_i32(100)],touch);
         check(ret.kind == wrt::OutcomeKind.Returned && s.last_results[ret.results_start].lo == 201,"guest result");
         let empty: wtype::Value[0] = [];
+        s.quantum = 1;
+        s.pause_after_host = true;
+        var step = wrt::invoke_with_keys(engine,s,keys,f.addr,[wtype::val_i32(16),wtype::val_i32(101)],touch);
+        check(step.kind == wrt::OutcomeKind.Paused && wrt::view_io(21,0,0,0) == mask,"quantum pause");
+        check(wrt::invoke_with_keys(engine,s,keys,oob.addr,empty,touch).kind == wrt::OutcomeKind.Error,"no second entry while paused");
+        s.quantum = 0;
+        step = wrt::resume_with_keys(engine,s,keys,touch);
+        check(step.kind == wrt::OutcomeKind.Paused && wrt::view_io(21,0,0,0) == mask,"host pause");
+        step = wrt::resume_with_keys(engine,s,keys,touch);
+        check(step.kind == wrt::OutcomeKind.Returned && s.last_results[step.results_start].lo == 203 &&
+            wrt::view_io(21,0,0,0) == mask,"resume result");
+        check(wrt::resume_with_keys(engine,s,keys,touch).kind == wrt::OutcomeKind.Error,"stale resume");
+        s.quantum = 1;
+        step = wrt::invoke_with_keys(engine,s,keys,oob.addr,empty,touch);
+        check(step.kind == wrt::OutcomeKind.Paused,"pre-cancellation pause");
+        s.cancelled = true;
+        step = wrt::resume_with_keys(engine,s,keys,touch);
+        check(step.kind == wrt::OutcomeKind.Error && step.err.msg == "execution cancelled" &&
+            wrt::view_io(21,0,0,0) == mask && s.frames.len == 0,"cancel and unwind");
+        s.quantum = 0;
+        s.cancelled = false;
         let trap = wrt::invoke_with_keys(engine,s,keys,oob.addr,empty,touch);
         check(trap.err.trap_code == wtype::TrapCode.MemoryOutOfBounds && wrt::view_io(21,0,0,0) == mask,"trap restoration");
         let _,grew = wrt::mem_grow(s,mem.addr,1);
@@ -173,4 +201,78 @@ fn mapping_key(address: i64) -> i64 {
         selected = valid_low && valid_high && begin <= address && address < end;
     }
     return -1;
+}
+
+// Exercise a fresh Goose image through the component host, including
+// a real host yield between memory.grow and a store to the new page.
+fn check_native(eng: wrt::Engine&, path: const u8[:]) {
+    var raw: u8[>..] = [];
+    var version: u8[>..] = [];
+    var image = waot::ModuleImage {};
+    waot::store_version(waot::StoreProfile {},version);
+    check(read_file(path,raw) && waot::module_envelope(raw,version,image).len == 0,"read native module");
+    var pool = wrt::ProtectionKeys {};
+    check(ok(wrt::open_protection_keys(eng,pool,3,true)),"native key pool");
+    var peer1 = wrt::Store {};
+    var peer2 = wrt::Store {};
+    check(ok(wrt::store_init_with_keys(peer1,eng,pool)) && ok(wrt::store_init_with_keys(peer2,eng,pool)),"peer leases");
+    let deny1 = 3 << (2*wrt::store_pkey(peer1,pool));
+    let deny2 = 3 << (2*wrt::store_pkey(peer2,pool));
+    var address: i64 = 0;
+    fn execute(engine: wrt::Engine&, s: wrt::Store&, v: wrt::MemoryViews&, keys: const wrt::ProtectionKeys&) -> wtype::Error {
+        var bindings = wcomp::ComponentLinker {};
+        var table = wcomp::ResourceTable {};
+        var inst = wcomp::ComponentInstance { bindings: bindings,resources: table, .. };
+        let mapped = wcomp::native_modules(engine,inst,raw,[image],[0]);
+        check(mapped.kind == wcomp::ComponentErrorKind.None,"native mapping");
+        let key = wrt::store_pkey(s,keys);
+        let original = wrt::view_io(21,0,0,0);
+        let mask = (original|deny1)& ~deny2;
+        let other = (original|deny2)& ~deny1;
+        check(mask != other && wrt::view_io(22,0,mask,0) == 0,"initial host permissions");
+        let sig = [wtype::vt_i32()];
+        check(ok(wrt::store_add_host_func(engine,s,"host","touch",wrt::HOST_COMPONENT,1,sig,sig)),"native import");
+        fn touch(kind: u32, id: u32) -> wtype::Error {
+            check(kind == wrt::HOST_COMPONENT && id == 1 && wrt::view_io(21,0,0,0) == mask,"native callback mask");
+            check(s.stack.pop().lo == 100,"native input");
+            s.stack.push(wtype::val_i32(101));
+            s.pause_after_host = true;
+            return wtype::err_ok();
+        }
+        let group = wcomp::new_bag(inst.bindings);
+        let bound = wcomp::bind_native(engine,s,inst,0,group,touch);
+        check(bound.kind == wcomp::ComponentErrorKind.None,"native bind");
+        address = inst.native_memories[0].base;
+        check(key != 0 && mapping_key(address) == key,"native mapping key");
+        fn lookup(name: const u8[:]) -> u32 {
+            let at = wcomp::binding_index(inst.bindings,group,name,wcomp::CORE_FUNC,false);
+            check(at >= 0,"find native export");
+            return s.funcs[inst.bindings.members[at].index].host_id;
+        }
+        var poll = wwasi::NativePoll { enabled: true, .. };
+        let grow = lookup("grow");
+        let previous = inst.native_active;
+        check(ok(wcomp::start_native_export(s,inst,grow,poll,touch)) && poll.waiting &&
+            wrt::view_io(21,0,0,0) == mask,"park native stack");
+        check(mapping_key(address+100000) == key,"native growth key");
+        check(wrt::view_io(22,0,other,0) == 0,"change host mask while parked");
+        check(ok(wcomp::drive_native_export(s,inst,grow,0,previous,[],poll,wtype::err_ok(),touch)) &&
+            !poll.waiting && s.stack.pop().lo == 201 && wrt::view_io(21,0,0,0) == other,"native resume");
+        let trap = wcomp::native_export(s,inst,lookup("oob"),touch);
+        check(!ok(trap) && starts_with(trap.msg,"out of bounds memory access") && wrt::view_io(21,0,0,0) == other,"native trap");
+        check(ok(wcomp::native_export(s,inst,lookup("read"),touch)) && s.stack.pop().lo == 101,"post-trap native result");
+        check(wrt::view_io(22,0,mask,0) == 0,"restore first mask");
+        check(ok(wcomp::start_native_export(s,inst,lookup("park"),poll,touch)) && poll.waiting,"park before drop");
+        check(wrt::view_io(22,0,other,0) == 0,"change host mask before drop");
+        wcomp::release_native(inst);
+        check(wrt::view_io(21,0,0,0) == other && wrt::view_io(22,0,original,0) == 0,"drop parked stack");
+        return wtype::err_ok();
+    }
+    check(ok(wrt::with_keyed_views(eng,pool,execute)),"native lease");
+    check(mapping_key(address) == -1,"local unmap before reuse");
+    check(ok(wrt::with_keyed_worker(eng,pool,execute)),"worker lease");
+    check(mapping_key(address) == -1,"unmap before key reuse");
+    check(ok(wrt::release_store_key(peer1,pool)) && ok(wrt::release_store_key(peer2,pool)) &&
+        ok(wrt::close_protection_keys(pool)),"release peers");
+    print("Native MPK mapping, growth, callback, poll, trap and teardown passed");
 }

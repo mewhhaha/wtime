@@ -647,10 +647,11 @@ fn compile_shared(engine: &Engine, wasm: impl AsRef<[u8]>, policy: StoreContextR
             print(f"SKIPPED: {SCRIPTW} requires --scriptw-dir", flush=True)
         print("Checking nested stack roots and cross-instance tail calls", flush=True)
         run_selection(binary, host, env, ("nested_roots", "incremental_roots", "integer_leaves",
-                      "goose_caller_rust_callee", "goose_caller_goose_callee", "configured_calls", "profile_order"))
+                      "goose_caller_rust_callee", "goose_caller_goose_callee", "configured_calls", "profile_order",
+                      "custom_module_versions"))
 
 
-def compare_protection_keys(host, tmp, goosew, bootstrap):
+def compare_protection_keys(host, tmp, goosew, bootstrap, compiler, runner):
     support = (tmp / "mpk-support").read_text()
     assert support in ("active", "unsupported")
     if support == "unsupported":
@@ -664,7 +665,16 @@ def compare_protection_keys(host, tmp, goosew, bootstrap):
     print(result.stdout, flush=True)
     assert set(re.findall(r"^test (\S+) \.\.\. ok$", result.stdout, re.M)) == names
     binary = build_linux_test(tmp, "protection_keys", goosew, bootstrap, memory_views=True)
-    subprocess.run([binary, "--allow-files", "/proc", "--", support], check=True, timeout=30)
+    if support == "active":
+        fixture = Path(__file__).resolve().parents[1] / "tests/fixtures/precompiled/keyed.wat"
+        wasm, image, order = tmp / "keyed.wasm", tmp / "keyed.image", tmp / "keyed.order"
+        order.write_bytes(b"")  # Emit a versioned Store image with default ordering.
+        subprocess.run([runner.with_name("wtime-conformance"), "encode", fixture, "-o", wasm], check=True)
+        subprocess.run([compiler, "--allow-files", tmp, "--", wasm, image, order], check=True, timeout=30)
+        subprocess.run([binary, "--allow-files", "/proc", "--allow-files", tmp, "--", support, image],
+                       check=True, timeout=30)
+    else:
+        subprocess.run([binary, "--", support], check=True, timeout=30)
     portable = build_test(tmp, "protection_keys", goosew, bootstrap)
     subprocess.run([portable, "--", "unsupported"], check=True, timeout=30)
 
@@ -720,6 +730,6 @@ if __name__ == "__main__":
         snapshot = build_test(Path(work).resolve(), "host_snapshot", args.goosew, args.wtime_aot)
         compare(host, runner, Path(work).resolve(), "wave2_runtime", RUNTIME_CASES,
                 embedding=compiler, snapshot=snapshot)
-        compare_protection_keys(host, Path(work).resolve(), args.goosew, args.wtime_aot)
+        compare_protection_keys(host, Path(work).resolve(), args.goosew, args.wtime_aot, compiler, runner)
         compare(host, runner, Path(work).resolve(), "store_suite", STORE_CASES,
                 embedding=compiler, scriptw_dir=args.scriptw_dir)

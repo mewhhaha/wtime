@@ -1,0 +1,11 @@
+(module
+  (import "host" "touch" (func $touch (param i32) (result i32)))
+  (memory 1 2)
+  (func (export "grow") (result i32)
+    (i32.store (i32.const 16) (i32.const 100))
+    (if (i32.ne (memory.grow (i32.const 1)) (i32.const 1)) (then unreachable))
+    (i32.store (i32.const 100000) (call $touch (i32.load (i32.const 16))))
+    (i32.add (i32.load (i32.const 16)) (i32.load (i32.const 100000))))
+  (func (export "oob") (result i32) (i32.load (i32.const 131072)))
+  (func (export "park") (result i32) (call $touch (i32.load (i32.const 16))))
+  (func (export "read") (result i32) (i32.load (i32.const 100000))))

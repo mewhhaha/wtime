@@ -710,6 +710,19 @@ struct ExecutionLimits {
 }
 
 root struct Store {
+    // The Store owns these reservations until the end of its key lease. Guest
+    // pointers must never outlive their protection key, even on errors.
+    private_key: i64 = 0,
+    key_thread: i64 = 0,
+    keyed_worker: bool = false,
+    keyed_bases: i64[>..<] = [],
+    keyed_scope: bool = false,
+    keyed_paused: bool = false,
+    keyed_stack: i64 = 0,
+    keyed_frames: i64 = 0,
+    keyed_locals: i64 = 0,
+    keyed_labels: i64 = 0,
+
     // Allocate one stable slot on first use. Read-only Store APIs can
     // update the event sink without acquiring write access to guest state.
     counter_storage: CounterSnapshot[>..] = [],

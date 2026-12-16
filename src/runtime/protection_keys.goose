@@ -63,6 +63,8 @@ fn store_init_with_keys(s: Store&, eng: const Engine&, pool: ProtectionKeys&) ->
     if pool.free.len != 0 {
         let i = pool.free.pop();
         pool.slots[i].store = s.store_id;
+        s.private_key = pool.slots[i].key;
+        s.key_thread = pool.thread;
     }
     return wtype::err_ok();
 }
@@ -76,10 +78,20 @@ fn store_pkey(s: const Store&, pool: const ProtectionKeys&) -> i64 {
 
 // Release after the Store's last use. Keep the kernel key until the
 // pool closes so a replacement Store can reuse the same slot.
-fn release_store_key(s: const Store&, pool: ProtectionKeys&) -> wtype::Error {
-    if s.store_id != 0 && s.engine_id == pool.engine && pool.thread == view_io(15,0,0,0) {
+fn release_store_key(s: Store&, pool: ProtectionKeys&) -> wtype::Error {
+    if !s.keyed_scope && !s.keyed_paused && s.store_id != 0 && s.engine_id == pool.engine && pool.thread == view_io(15,0,0,0) {
         for slot,i in pool.slots {
             if slot.store == s.store_id {
+                // A failed unmap retains the lease. Remove each reservation
+                // only after success, so retry cannot unmap a reused address.
+                while s.keyed_bases.len != 0 {
+                    let last = s.keyed_bases.len-1;
+                    if view_io(27,s.keyed_bases[last],0,0) != 0 {
+                        return wtype::err_new(wtype::ErrorKind.Host,"cannot release keyed native memory");
+                    }
+                    let _ = s.keyed_bases.pop();
+                }
+                s.private_key = -1;
                 pool.slots[i].store = 0;
                 pool.free.push(i);
                 return wtype::err_ok();
@@ -121,6 +133,7 @@ fn with_guest_keys<Run>(s: const Store&, pool: const ProtectionKeys&) -> wtype::
         return wtype::err_new(wtype::ErrorKind.Host,"expected local MPK Store");
     }
     let key = store_pkey(s,pool);
+    if key != s.private_key { return wtype::err_new(wtype::ErrorKind.Host,"foreign or expired MPK lease"); }
     if key == 0 {
         if pool.required { return wtype::err_new(wtype::ErrorKind.Host,"missing required MPK lease"); }
         return Run(KeyAccess { thread,-1,-1 });
@@ -151,11 +164,14 @@ fn with_keyed_views<Run>(eng: Engine&, pool: ProtectionKeys&) -> wtype::Error {
     var s = Store {};
     let e = store_init_with_keys(s,eng,pool);
     if !wtype::err_is_ok(e) { return e; }
-    var views = MemoryViews { private_key: store_pkey(s,pool), owner: s.store_id, running: true, .. };
+    s.keyed_scope = true;
+    var views = MemoryViews { private_key: s.private_key, owner: s.store_id, running: true, .. };
     let result = Run(eng,s,views,pool);
     views.running = false;
     let closed = close_memory_views(views);
     if !wtype::err_is_ok(closed) { return closed; }
+    s.keyed_scope = false;
+    s.keyed_paused = false;
     if store_pkey(s,pool) != 0 {
         let released = release_store_key(s,pool);
         if !wtype::err_is_ok(released) { return released; }
@@ -163,17 +179,57 @@ fn with_keyed_views<Run>(eng: Engine&, pool: ProtectionKeys&) -> wtype::Error {
     return result;
 }
 
-// Synchronous interpreter calls report traps through RunOutcome. Restore
+// Hand native execution to joined Linux workers. Only the owner runs
+// callbacks, accesses the Store mirror and manages the key lifetime.
+fn with_keyed_worker<Run>(eng: Engine&, pool: ProtectionKeys&) -> wtype::Error {
+    fn worker(e: Engine&, s: Store&, views: MemoryViews&, keys: const ProtectionKeys&) -> wtype::Error {
+        if s.private_key == 0 { return wtype::err_new(wtype::ErrorKind.Host,"expected exclusive worker key"); }
+        s.keyed_worker = true;
+        return Run(e,s,views,keys);
+    }
+    return with_keyed_views(eng,pool,worker);
+}
+
+// Interpreter calls report traps through RunOutcome. Restore
 // the host mask before returning any outcome to the embedder.
 fn invoke_with_keys<Host>(eng: Engine&, s: Store&, pool: const ProtectionKeys&, func: u32,
                           args: const wtype::Value[:]) -> RunOutcome {
+    return poll_with_keys(eng,s,pool,func,args,false,Host);
+}
+
+// A parked root keeps its stack and fuel. Never restart it as a new call.
+fn resume_with_keys<Host>(eng: Engine&, s: Store&, pool: const ProtectionKeys&) -> RunOutcome {
+    return poll_with_keys(eng,s,pool,0,[],true,Host);
+}
+
+fn poll_with_keys<Host>(eng: Engine&, s: Store&, pool: const ProtectionKeys&, func: u32,
+                        args: const wtype::Value[:], resume: bool) -> RunOutcome {
+    if eng.engine_id != s.engine_id || s.keyed_paused != resume || (resume && s.frames.len <= s.keyed_frames) {
+        return stack_result(wtype::err_new(wtype::ErrorKind.Host,"expected matching keyed invocation"));
+    }
     var result = RunOutcome {};
     fn guest(access: KeyAccess) -> wtype::Error {
         fn callback(k: u32, id: u32) -> wtype::Error {
             fn host_call() -> wtype::Error { return Host(s,k,id); }
             return with_host_keys(access,host_call);
         }
-        result = invoke_func_with_host(eng,s,func,args,callback);
+        let stack = if resume { s.keyed_stack } else { s.stack.len };
+        let frames = if resume { s.keyed_frames } else { s.frames.len };
+        let locals = if resume { s.keyed_locals } else { s.locals.len };
+        let labels = if resume { s.keyed_labels } else { s.labels.len };
+        if resume {
+            s.keyed_paused = false;
+            result = run_active_frames(eng,s,stack,frames,locals,labels) { k,id => stack_result(callback(k,id)) };
+        } else {
+            result = invoke_func_with_host(eng,s,func,args,callback);
+        }
+        if result.kind == OutcomeKind.Paused {
+            s.keyed_stack = stack;
+            s.keyed_frames = frames;
+            s.keyed_locals = locals;
+            s.keyed_labels = labels;
+            s.keyed_paused = true;
+        }
         return wtype::err_ok();
     }
     let guard_result = with_guest_keys(s,pool,guest);

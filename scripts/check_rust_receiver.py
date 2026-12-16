@@ -51,6 +51,13 @@ def main():
             os.environ["WTIME_GOOSE_BUNDLE_ID"] = producer.hex()
             check_profiles(host, tmp, True)
             original_tests(host, args.runner, SUITES, tmp)
+            # Even a correct second identity must never override a local build salt.
+            with patch.dict(os.environ, WTIME_AOT_BUILD_SALT="receiver-negative-test"):
+                result = subprocess.run(["cargo", "build", "--locked", "--lib"], cwd=host,
+                                        capture_output=True, text=True, timeout=120)
+                if result.returncode == 0 or "Goose interop requires an unsalted build" not in result.stderr:
+                    raise RuntimeError(f"expected salted reader to reject the Goose pin\n{result.stderr}")
+                print("Salted reader rejected the correct Goose pin")
 
 
 if __name__ == "__main__":

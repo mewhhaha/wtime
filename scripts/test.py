@@ -36,7 +36,8 @@ def build_test(tmp: Path, name: str, goosew: str, bootstrap: str) -> Path:
     elf = tmp / f"{name}.elf"
     # Preview 3 exercises six concurrent timer instances and eight other
     # Stores in one process. Give their Goose arenas more virtual space.
-    pages = "524288" if name == "preview3" else "262144"
+    # The linked Scriptw runtime needs a larger data region in the Store compiler.
+    pages = {"preview3": "524288", "store_compile": "1048576"}.get(name, "262144")
     run([goosew, f"src/test_{name}.goose", "--target", "wasm-direct", "--wasm-memory64",
          "--wasm-max-pages", pages, "-O2", "-o", str(wasm)])
     run([bootstrap, str(wasm), "--backend", "x64", "-o", str(elf)])

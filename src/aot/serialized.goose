@@ -4,6 +4,7 @@ import std;
 import binary;
 import runtime.digest;
 import types.features;
+import decode.reader;
 
 enum PrecompiledKind { None, CoreModule, Component }
 
@@ -54,6 +55,19 @@ struct StoreFeatures {
 // The two legacy spellings are accepted only as aliases for Speed.
 enum OptLevel { None, Speed, SpeedAndSize, ShortRun, FastCompile }
 
+// An empty custom version and an omitted version have different hashes.
+enum ModuleVersionStrategy { Default, Custom, None }
+
+struct ModuleVersion {
+    strategy: ModuleVersionStrategy = ModuleVersionStrategy.Default,
+    text: const u8[:] = "",
+}
+
+fn custom_module_version(text: const u8[:]) -> ModuleVersion, bool {
+    if text.len > 255 || !wdec::is_valid_utf8(text) { return ModuleVersion {}, false; }
+    return ModuleVersion { strategy: ModuleVersionStrategy.Custom, text: text }, true;
+}
+
 // The Linux x64 CLI uses the default runtime features and collector. The
 // native Store version is independent of the public cdylib ABI.
 struct StoreProfile {
@@ -64,6 +78,7 @@ struct StoreProfile {
     features: StoreFeatures = StoreFeatures {},
     level: OptLevel = OptLevel.Speed,
     debug_info: bool = false,
+    version: ModuleVersion = ModuleVersion {},
 }
 
 fn normalize_level(level: OptLevel) -> OptLevel {
@@ -168,7 +183,14 @@ fn store_compatibility(profile: StoreProfile, omit_version: bool = false,
             wrt::sha256(spec.wasm,bytes);
         }
     }
-    bytes.push(if omit_version { 2 } else { 0 });
+    if omit_version || profile.version.strategy == ModuleVersionStrategy.None {
+        bytes.push(2);
+    } else if profile.version.strategy == ModuleVersionStrategy.Custom {
+        // Rust hashes the discriminant followed by a length-prefixed byte slice.
+        bytes.push(1);
+        binary::write_u64le(bytes,profile.version.text.len as u64);
+        bytes.append(profile.version.text);
+    } else { bytes.push(0); }
     var hash: u64 = 0xcbf29ce484222325;
     for b in bytes { hash = (hash ^ (b as u64)) * 1099511628211; }
     return hash;
@@ -177,7 +199,9 @@ fn store_compatibility(profile: StoreProfile, omit_version: bool = false,
 fn store_version(profile: StoreProfile, out: u8[>..]&, omit_version: bool = false,
                  inlines: const CrossModuleInline[:] = []) {
     binary::write_u64le(out,store_compatibility(profile,omit_version,inlines));
-    if !omit_version { out.append("wtime-store-x86_64-v5"); }
+    if omit_version || profile.version.strategy == ModuleVersionStrategy.None { return; }
+    if profile.version.strategy == ModuleVersionStrategy.Custom { out.append(profile.version.text); }
+    else { out.append("wtime-store-x86_64-v5"); }
 }
 
 // A build identity is supplied by the embedding. Never infer compatibility

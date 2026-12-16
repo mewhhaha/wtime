@@ -146,21 +146,23 @@ fn process_append(a: X64Asm&, reserve: i64, wide: bool, fail: i64, external: boo
 
 // Imported only by the private Linux host support module. The child
 // enters a fresh instance, never the caller's Goose stack or allocator.
-fn view_clone_thread(a: X64Asm&, entry: i64) {
+fn view_clone_thread(a: X64Asm&, entry: i64, copy_context: bool = true) {
     let parent = x64_new_label(a);
     x64_mov_rm(a,true,RDX,RSP,16);
     x64_mov_rr(a,true,R10,RDX);
     x64_mov_rm(a,true,RSI,RSP,8);
     x64_sub_ri(a,true,RSI,16);
     x64_mov_mr(a,true,RSI,0,RDX);
-    // Snapshot the command context before the parent can modify it.
-    x64_mov_rr(a,true,R8,RSI);
-    x64_lea_disp(a,RDI,RDX,128);
-    x64_mov_mr(a,true,R8,8,RDI);
-    x64_mov_rm(a,true,RSI,R15,SAVED_CTX);
-    x64_mov_ri32(a,RCX,1024);
-    a.code.append([0xf3,0xa4]);
-    x64_mov_rr(a,true,RSI,R8);
+    if copy_context {
+        // Snapshot the command context before the parent can modify it.
+        x64_mov_rr(a,true,R8,RSI);
+        x64_lea_disp(a,RDI,RDX,128);
+        x64_mov_mr(a,true,R8,8,RDI);
+        x64_mov_rm(a,true,RSI,R15,SAVED_CTX);
+        x64_mov_ri32(a,RCX,1024);
+        a.code.append([0xf3,0xa4]);
+        x64_mov_rr(a,true,RSI,R8);
+    } else { x64_xor_rr(a,false,R8,R8); }
     // CLONE_VM | FS | FILES | SIGHAND | THREAD | SYSVSEM |
     // PARENT_SETTID | CHILD_CLEARTID
     x64_mov_ri32(a,RDI,0x350f00);
@@ -171,6 +173,47 @@ fn view_clone_thread(a: X64Asm&, entry: i64) {
     x64_jmp(a,entry);
     x64_bind(a,parent);
     host_return(a,2,true);
+}
+
+// A scoped Store worker enters just one native stack segment. It has no
+// Goose allocator or host callbacks. The owner joins before reading the
+// result or servicing a parked call. The private control page carries
+// the mask, State address and resume flag at offsets 16, 24 and 32.
+fn store_clone_thread(a: X64Asm&) {
+    let child = x64_new_label(a);
+    let enter = x64_new_label(a);
+    let done = x64_new_label(a);
+    view_clone_thread(a,child,false);
+    x64_bind(a,child);
+    x64_pop(a,RBX);
+    x64_add_ri(a,true,RSP,8);
+    x64_mov_ri32(a,RAX,186); // gettid
+    x64_syscall(a);
+    x64_mov_rm(a,true,RDX,RBX,40);
+    x64_cmp_rr(a,true,RAX,RDX);
+    x64_jcc(a,CC_E,done);
+    x64_mov_rm(a,false,RAX,RBX,16);
+    x64_xor_rr(a,false,RCX,RCX);
+    x64_xor_rr(a,false,RDX,RDX);
+    a.code.append([0x0f,0x01,0xef,0x0f,0xae,0xe8]); // wrpkru, lfence
+    a.code.append([0x0f,0x01,0xee]); // rdpkru
+    x64_mov_rm(a,false,RDX,RBX,16);
+    x64_cmp_rr(a,false,RAX,RDX);
+    x64_jcc(a,CC_NE,done);
+    x64_mov_rm(a,true,RDI,RBX,24);
+    x64_mov_rm(a,true,RSI,RBX,32);
+    x64_push(a,RDI);
+    x64_push(a,RSI);
+    x64_call(a,enter);
+    x64_pop(a,RAX);
+    x64_mov_mr(a,true,RBX,8,RAX);
+    x64_bind(a,done);
+    x64_xor_rr(a,false,RDI,RDI);
+    x64_mov_ri32(a,RAX,60); // exit this worker, discarding its PKRU
+    x64_syscall(a);
+    x64_ud2(a);
+    x64_bind(a,enter);
+    store_enter(a);
 }
 
 // Do not let exit or a guest trap in a worker terminate its siblings.
@@ -251,6 +294,7 @@ fn process_primitive(a: X64Asm&, name: const u8[:], reserve: i64, wide: bool, fa
     else if name == "store_cpu_mask" { store_cpu(a); }
     else if name == "store_watch" { store_watch(a); }
     else if name == "store_switch" { store_enter(a); }
+    else if name == "store_clone" { store_clone_thread(a); }
     else if name == "store_get_desc" { store_describe(a); }
     else if name == "store_read_pkru" {
         x64_xor_rr(a,false,RCX,RCX);

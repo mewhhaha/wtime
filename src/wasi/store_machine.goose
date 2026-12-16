@@ -434,29 +434,52 @@ struct NativeMemory {
     // A negative offset selects the command group's shared descriptor
     // in the metadata page immediately below the linear memory.
     descriptor: i64,
+    // A nonzero owner holds the reservation until the key scope ends.
+    owner: u64,
 }
 
 fn release_memories(memories: NativeMemory[>..]&) {
     for mem in memories {
-        if mem.descriptor >= 0 { let _ = native_store_release(mem.base,4328521728); }
+        if mem.descriptor >= 0 && mem.owner == 0 { let _ = native_store_release(mem.base,4328521728); }
     }
     memories.clear();
 }
 
+fn native_key_ready(s: const wrt::Store&) -> bool {
+    if s.private_key == 0 { return !s.keyed_worker; }
+    if s.private_key < 1 || s.private_key > 15 { return false; }
+    if wrt::view_io(15,0,0,0) != s.key_thread { return false; }
+    let host = wrt::view_io(21,0,0,0);
+    return host >= 0 && (host & (3 | (3 << (2*s.private_key)))) == 0;
+}
+
+fn commit_native_memory(s: const wrt::Store&, base: i64, size: i64, shared: bool) -> i64 {
+    if s.private_key == 0 || shared { return native_store_memory(base,size); }
+    return wrt::view_io(26,base,size,s.private_key);
+}
+
 fn map_memories(m: const wdec::Module&, meta: const waot::StoreMeta&, s: wrt::Store&,
     f: u8[:], begin: i64, bounds: FrameBounds, memories: NativeMemory[>..]&, indices: u32[>..]&) -> const u8[:] {
+    if !native_key_ready(s) { return "expected native Store key on owner thread"; }
     let count = meta.memory_max.len;
     if indices.len != m.imported_memories || count != indices.len+m.memories.len || count > 65 ||
         memories.len != s.mems.len { return "invalid native memory directory"; }
     if count == 0 { return ""; }
     let first = memories.len;
     let used = s.total_mem_bytes;
+    let keyed = s.keyed_bases.len;
     let error = map_definitions(m,meta,s,f,begin,bounds,memories,indices);
     if error.len != 0 {
         // No initializer has run yet. Reclaim every reservation from this
         // attempt, including the Store slot if the OS reservation failed.
-        for mem in memories[first..] { let _ = native_store_release(mem.base,4328521728); }
-        memories.resize(first,NativeMemory { 0,0 });
+        for mem in memories[first..] {
+            if mem.owner == 0 { let _ = native_store_release(mem.base,4328521728); }
+        }
+        while s.keyed_bases.len > keyed {
+            if wrt::view_io(27,s.keyed_bases[s.keyed_bases.len-1],0,0) != 0 { break; }
+            let _ = s.keyed_bases.pop();
+        }
+        memories.resize(first,NativeMemory { 0,0,0 });
         indices.resize(m.imported_memories,0);
         s.mems.resize(first,wrt::MemInst {});
         s.total_mem_bytes = used;
@@ -485,14 +508,16 @@ fn map_definitions(m: const wdec::Module&, meta: const waot::StoreMeta&, s: wrt:
             if s.mems[0].is_flat0 { s.fast_mem0.resize((size>>2) as i64,0); }
             else { s.fast_mem0.clear(); }
         }
-        let memory = native_store_memory(0,size as i64);
+        let memory = commit_native_memory(s,0,size as i64,mt.shared);
         if memory <= 0 { return "failed to reserve native linear memory"; }
         let desc = at+8*count+32*i;
         put64(f,desc,memory as u64);
         put64(f,desc+8,size);
         put64(f,desc+16,max);
         put64(f,desc+24,(mt.shared as u64)|(((mt.index_type == wtype::IndexType.I64) as u64)<<1));
-        memories.push(NativeMemory { memory,begin+desc });
+        let owned = s.private_key != 0 && !mt.shared;
+        if owned { s.keyed_bases.push(memory); }
+        memories.push(NativeMemory { memory,begin+desc,if owned { s.store_id } else { 0 } });
         indices.push(addr);
     }
     for addr,i in indices {
@@ -511,7 +536,9 @@ fn map_definitions(m: const wdec::Module&, meta: const waot::StoreMeta&, s: wrt:
 // Mirror at host boundaries, including after a trapping initializer.
 // A write to an imported memory can be observed by a later invocation.
 fn sync_memories(s: wrt::Store&, memories: const NativeMemory[:], write: i64) -> bool {
+    if !native_key_ready(s) { return false; }
     for mem,i in memories {
+        if mem.owner != 0 && (mem.owner != s.store_id || s.private_key == 0) { return false; }
         if mem.descriptor < 0 {
             // WASI accesses this mapping directly. Copying a mirror back
             // after a host call would overwrite another thread's stores.
@@ -701,7 +728,7 @@ fn native_grow(frames: u8[:], begin: i64, s: wrt::Store&, memories: const Native
         let size = (old+delta)<<shift;
         let total = s.total_mem_bytes+(delta<<shift);
         if size > s.limits.max_memory_bytes || total > s.limits.max_store_memory_bytes ||
-            (shift == 16 && old+delta > s.limits.max_memory_pages) || native_store_memory(mem.base,size as i64) != mem.base { return fail; }
+            (shift == 16 && old+delta > s.limits.max_memory_pages) || commit_native_memory(s,mem.base,size as i64,s.mems[i].ty.shared) != mem.base { return fail; }
         if s.mems[i].is_flat0 { s.fast_mem0.resize((size>>2) as i64,0); }
         else { wrt::extend_sparse_tail(s,i as u32,size); }
         s.mems[i].cur_pages = old+delta;
@@ -737,6 +764,9 @@ fn native_call<GetFibers,H>(frames: u8[>..]&, begin: i64, end: i64, s: wrt::Stor
 fn native_call_with_error<GetFibers,H>(frames: u8[>..]&, begin: i64, end: i64, s: wrt::Store&,
     memories: const NativeMemory[:], entry: u64, func: u64, kind: u32, trace: NativeTrace&, failure: wtype::Error&, poll: NativePoll&) -> i64 {
     var result: i64 = 0;
+    if !native_key_ready(s) { return 0x7fff0005; }
+    // Private runner ABI. The low bit remains the fiber resume flag.
+    let mode = (s.private_key<<1) | (if s.keyed_worker { 32 } else { 0 });
     var root = poll.root;
     var current = poll.current;
     if poll.waiting {
@@ -746,13 +776,13 @@ fn native_call_with_error<GetFibers,H>(frames: u8[>..]&, begin: i64, end: i64, s
             put64(f,344,paused_guest_pc(f));
             put64(f,336,0x7fff0001);
         }
-        result = native_store_enter(f,1);
+        result = native_store_enter(f,mode|1);
     } else {
         if !sync_memories(s,memories,1) { return 0x7fff0005; }
         put64(frames[begin..end],296,entry);
         put64(frames[begin..end],312,func);
         put64(frames[begin..end],344,0);
-        result = native_store_enter(frames[begin..end],0);
+        result = native_store_enter(frames[begin..end],mode);
     }
     while result < 0 || current != root {
         if result == -3 || result >= 0 {
@@ -760,7 +790,7 @@ fn native_call_with_error<GetFibers,H>(frames: u8[>..]&, begin: i64, end: i64, s
             // this transition, never across a host callback.
             var fibers = GetFibers();
             let resume = fiber_transition(fibers,frames,begin,end,root,current,result);
-            result = native_store_enter(frames[begin..end],resume);
+            result = native_store_enter(frames[begin..end],mode|resume);
             continue;
         }
         if result == -4 {
@@ -780,7 +810,7 @@ fn native_call_with_error<GetFibers,H>(frames: u8[>..]&, begin: i64, end: i64, s
             poll.current = current;
             return -1;
         }
-        result = native_store_enter(frames[begin..end],1);
+        result = native_store_enter(frames[begin..end],mode|1);
     }
     if root >= 0 { var fibers = GetFibers(); fibers.stacks[root] = Fiber {}; }
     if !sync_memories(s,memories,0) { return 0x7fff0005; }

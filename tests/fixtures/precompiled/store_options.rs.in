@@ -169,3 +169,46 @@ fn integer_leaves() {
         }
     }
 }
+
+#[test]
+fn custom_module_versions() {
+    use wtime_aot_host::ModuleVersionStrategy as Version;
+    let dir = std::path::PathBuf::from(std::env::var_os("IMAGE_DIR").unwrap());
+    let src = dir.join("version.wasm");
+    let dst = dir.join("version.cwasm");
+    std::fs::write(&src, parse_wat(r#"(module (func (export "answer") (result i32) i32.const 42))"#)).unwrap();
+    let compile = |tag: &str| {
+        if dst.exists() { std::fs::remove_file(&dst).unwrap(); }
+        std::process::Command::new(std::env::var_os("GOOSE_EMBED").unwrap())
+            .arg("--allow-files").arg(&dir).arg("--").arg(&src).arg(&dst)
+            .arg("--module-version").arg(tag).output().unwrap()
+    };
+    for tag in ["", "scriptw-test-v1", &format!("{}a", "ñ".repeat(127))] {
+        let result = compile(tag);
+        assert!(result.status.success(), "{result:?}");
+        let bytes = std::fs::read(&dst).unwrap();
+        for version in [Version::None, Version::WasmtimeVersion, Version::Custom("other".into()),
+                        Version::Custom(tag.into())] {
+            let matches = matches!(&version, Version::Custom(s) if s == tag);
+            let mut cfg = Config::new();
+            cfg.enable_compiler(false);
+            cfg.module_version(version).unwrap();
+            let engine = Engine::new(&cfg).unwrap();
+            // The local compiler just produced these bytes in the private test directory.
+            let module = unsafe { Module::deserialize(&engine, &bytes) };
+            if !matches {
+                let err = module.err().expect("unexpected version accepted");
+                assert!(err.to_string().contains("version mismatch"), "{err}");
+                continue;
+            }
+            let mut store = Store::new(&engine, ());
+            let inst = Instance::new(&mut store, &module.unwrap(), &[]).unwrap();
+            let f = inst.get_typed_func::<(), i32>(&mut store, "answer").unwrap();
+            assert_eq!(f.call(&mut store, ()).unwrap(), 42);
+        }
+    }
+    let long = "ñ".repeat(128);
+    assert!(Config::new().module_version(Version::Custom(long.clone())).is_err());
+    assert_eq!(compile(&long).status.code(), Some(2));
+    assert!(!dst.exists());
+}

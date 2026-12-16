@@ -791,7 +791,13 @@ The [Linux x64 protection-key pool](../src/runtime/protection_keys.goose) belong
 
 The [protection-key test](../src/test_protection_keys.goose) repeats both original Rust pool policies with a two-key cap. It also checks the hardware register around a host callback that returns an error. On a Linux x64 host with MPK, `invoke_with_keys` returned 201 before a bounds trap and 401 after growing an imported private memory. The test read the original and new page keys from `/proc/self/smaps`. The Store comparison runs both Rust MPK unit tests and reports a hardware skip when Rust finds no support. The portable Goose build checks fallback and required-mode rejection separately.
 
-This API covers synchronous interpreter calls and private memory views. The Rust host still supplies hardware signal recovery, cross-thread access and asynchronous polling in the native image tests. Those paths have no equivalent verification on the Goose host.
+Use `resume_with_keys` after a paused `invoke_with_keys`. The interpreter keeps the stack bounds and remaining fuel, restores host permissions before returning to the caller, and reads the current host mask on each resume. The test pauses first at an instruction boundary and then at a host callback. It checks stale resumes, cancellation and re-entry after unwinding.
+
+For native Store execution, `with_keyed_views` runs each guest segment on the calling thread. `with_keyed_worker` requires a nonzero key and sends each native segment to a fresh Linux thread. The owner blocks until that thread exits, then handles callbacks, growth and collection locally. The worker checks its thread ID and reads back the guest permissions before entering the native stack. It cannot fall back to executing a failed handoff on the owner. The per-transition thread cost is unmeasured. Both modes keep private native reservations under the Store lease through component teardown. Shared linear memory uses the default key. Release all native instances before returning from the scope.
+
+Run `python3 -B scripts/check_store_original.py "$RUST"` with the bootstrap environment. On MPK hardware it compiles [a native guest](../tests/fixtures/precompiled/keyed.wat) with the Goose Store compiler. Both modes check page tags, a callback that suspends after growing memory, a resumed result of 201, a bounds trap, a post-trap read of 101, dropping a second suspended call and final unmapping. Two additional Stores let the test change the host mask between polls. The hardware cases report a skip on hosts without MPK.
+
+These checks cover explicit bounds traps and cooperative callback suspension. Recovery from hardware signals, Rust-style fuel futures and migrating a live Store among arbitrary host threads remain open. See the [security model](architecture/security-model.md) for deployment limits.
 
 Four more cases use [packed byte arrays](../src/runtime/packed.goose) allocated with `scope_i8_fill` or `scope_i8_array`. Untouched pages read as zero. Each array charges the full length plus a header, even when only a few pages are present. The 2 GiB + 16 byte test explicitly raises the interpreter heap limit to 3 GiB and permits 32-bit array lengths. It verifies a pinned large handle and a promoted small handle across collection. A guest edits the host array with fill, data initialization, overlapping copy, set and get. Other cases check bounded allocation, zeros throughout 1,500,000 and 3,000,000 bytes after dirty allocations, and live bytes after repeated reclamation.
 
@@ -1790,7 +1796,8 @@ Run `python3 -B scripts/check_rust_receiver.py "$RUST"` against a Git checkout o
 the reference. The check applies the patch to an archive of HEAD in a temporary directory.
 It compares absent, incorrect and correct pins across default, fuel, epoch and Spectre
 configurations, checks changed fingerprints and runs all nine original tests with the
-correct pin. The pinned run passes 9/9 with zero filtered tests.
+correct pin. The pinned run passes 9/9 with zero filtered tests. A final build with the
+correct pin and a nonempty `WTIME_AOT_BUILD_SALT` must fail with the unsalted-build diagnostic.
 
 #### Native Scriptw commands on Linux x64
 
@@ -1808,13 +1815,47 @@ expected full stdout with no stderr and a successful exit. Live workloads allow 
 recorded seed and result pairs. This checks WASI commands. The separate Store comparison
 covers loading a linked Scriptw runtime and program into one Engine.
 
-[The argument comparison](../scripts/check_run_args.py) extracts 36 literal negative cases from the original argument parser tests. Run `python3 -B scripts/check_run_args.py "$RUST"` to compare exit codes, stdout and diagnostics. All 36 match up to the usage appendix. With `--strict-usage`, 0/36 match the full output. The four command forms, all 40 option signatures by section, the version output and the extra newline on errors match. The [help text](../src/cli/run.txt) describes the actual Linux x64 host, its pooling and speculation barriers, and the lack of TLS transport. Linux x64 supports the [native Store cache](#native-store-cache-on-linux-x64). The original bad TLS test checks that the command fails before printing a serving banner. It does not demonstrate TLS support.
+For the linked Scriptw path, use a trusted stock Scriptw release executable and a checkout
+containing the revision in its `compiler-identity` output.
+
+```sh
+python3 -B scripts/check_scriptw_linked.py "$SCRIPTW_REPO" --scriptw "$SCRIPTW"
+```
+
+The [test adapter](../tests/fixtures/scriptw/compiler.patch.in) builds a private archive
+of Scriptw and leaves the checkout and installed binaries untouched. Scriptw provides the
+JS frontend, linker and host imports. At the two module compilation sites, the adapter
+loads fresh native x64 images built by the Goose Store compiler. Its version string includes
+both compiler identities. The driver requires both ELF files, both load confirmations,
+a successful exit and identical output. Use `--extra /path/to/trusted.js` for additional
+deterministic programs. The test compiler reserves 1,048,576 virtual Wasm pages so the
+large linked runtime fits the Goose data region.
+
+On Scriptw `feba3add9`, the [mixed-feature test](../tests/fixtures/scriptw/linked.js)
+returned `92|1267650600228229401496703205418|1,234,567`. Separate array and mixed-feature
+programs returned `6820` and `torture completed`. The direct Scriptw WASI emitter can
+still reject programs that need `scriptw_host.number_pow` before passing any Wasm to wtime.
+This adapter does not change Scriptw's installed compiler or test all dynamically compiled code.
+
+`custom_module_version` accepts UTF-8 strings up to 255 bytes. The Store test exercises
+a Rust consumer with compilation disabled, including empty and 255-byte custom versions
+and mismatches against default, omitted and other custom versions.
+
+#### Runner command line
+
+[The argument comparison](../scripts/check_run_args.py) extracts 36 literal negative cases
+from the original parser tests. Run `python3 -B scripts/check_run_args.py "$RUST" --strict-usage`
+to compare complete help, exit codes, stdout and stderr. All 36 match in full, up from zero
+with the shorter usage appendix. CI runs the strict check. The [text](../src/cli/run.txt)
+reproduces Rust's descriptions of other platforms and optional features. Consult the
+[Goose support notes](../README.md) for the actual host capabilities. The 17 certificate
+cases check parsing and errors on a build without TLS transport.
 
 The runner reserves only `serve`, `compile` and `compose` as subcommands. To run a module, pass its path directly. The Goose inspection commands moved to [wtime-component](../src/wtime_component.goose). All 18 initial comparisons for files named `run`, `check` or `inspect` differed on the previous runner. All 24 now match, including missing files, literal `--` and `--version` in guest arguments.
 
-The Linux comparison also exercises Rust’s `parses_non_utf8_unix_paths_without_panicking` cases through the CLI. Before the fix, 62 of 65 Unix path and argument cases differed. All 65 now match excluding the usage appendix. Filesystem operations use the original bytes. Diagnostics and the program name passed to the guest replace invalid sequences with U+FFFD. A Preview 1 guest writes its argument buffer to stdout so the comparison checks the actual bytes. Numeric options and import names require valid UTF-8. An existing filename containing `=` still takes precedence over a plug import override.
+The Linux comparison also exercises Rust’s `parses_non_utf8_unix_paths_without_panicking` cases through the CLI. Before the fix, 62 of 65 Unix path and argument cases differed. All 65 now match including the usage appendix. Filesystem operations use the original bytes. Diagnostics and the program name passed to the guest replace invalid sequences with U+FFFD. A Preview 1 guest writes its argument buffer to stdout so the comparison checks the actual bytes. Numeric options and import names require valid UTF-8. An existing filename containing `=` still takes precedence over a plug import override.
 
-The same script compares 598 option combinations across the four commands. Before the mount changes, 92 differed because Goose opened directories while reading the options. One more differed on a missing `--addr` value. All 598 now match on status, stdout and stderr up to the usage appendix. Another 38 checks cover error order, flags after the server input, invalid UTF-8, and directory mounts. The command checks its input format and trust before opening mounts. The server opens mounts before checking the component. On Linux a host path can contain arbitrary non-NUL bytes when the guest name after `::` is valid UTF-8.
+The same script compares 598 option combinations across the four commands. Before the mount changes, 92 differed because Goose opened directories while reading the options. One more differed on a missing `--addr` value. All 598 now match on status, stdout and the complete stderr. Another 38 checks cover error order, flags after the server input, invalid UTF-8, and directory mounts. The command checks its input format and trust before opening mounts. The server opens mounts before checking the component. On Linux a host path can contain arbitrary non-NUL bytes when the guest name after `::` is valid UTF-8.
 
 The comparison uses the default Rust host with its optional TLS feature disabled. All 17 certificate path cases match, including repeated CA inputs, unreadable files, trusted bundles, and errors before the guest starts. Core commands ignore CA files. Component commands read them after compilation or deserialization. Servers read them before the certificate and key. For readable server credentials the runner reproduces the default Rust diagnostic about `--features tls`. Goose has no corresponding TLS build feature. These checks cover CLI file handling only.
 

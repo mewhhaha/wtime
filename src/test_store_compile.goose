@@ -105,6 +105,15 @@ fn main() {
     var raw: u8[>..] = [];
     var error: u8[>..] = [];
     if !read_file(argv[1],raw) { exit(2); }
+    if argv.len == 5 && argv[3] == "--module-version" {
+        let version, valid = waot::custom_module_version(argv[4]);
+        if !valid { write_stderr("invalid custom module version"); exit(2); }
+        var image: u8[>..] = [];
+        let custom = waot::StoreProfile { version: version, .. };
+        if !waot::store_precompile(raw,custom,image,error) { write_stderr(error); exit(1); }
+        if !write_file(argv[2],image) { exit(2); }
+        return;
+    }
     if (argv.len == 4 || argv.len == 5) && (argv[3] == "--debug-info" || argv[3] == "--fuel") {
         profile.debug_info = argv[3] == "--debug-info";
         profile.fuel = argv[3] == "--fuel";

@@ -10,9 +10,16 @@ run each trust domain in a separate, restricted process or container with its ow
 Keep native artifacts and caches under the control of the trusted host.
 
 On Linux x64 the [Goose protection-key pool](../../src/runtime/protection_keys.goose)
-covers synchronous interpreter calls using private memory views. Required mode rejects an
-unavailable key. Automatic mode can use the default key. Native signal recovery, cross-thread
-access and asynchronous polling still need equivalent verification on the Goose host.
+covers private interpreter views and native Store linear memories, including growth.
+Required mode rejects unavailable keys. Automatic mode can use the default key.
+`with_keyed_worker` requires an exclusive key and joins each native worker before
+the Store owner services its callbacks. Host masks are restored around explicit traps
+and cooperative suspension. See the [hardware tests](../src/test_protection_keys.goose).
+
+The key does not isolate shared memory, the GC heap, executable code or host resources.
+A joined thread shares the host process. The test does not establish hardware signal
+recovery, arbitrary migration of a live Store or isolation in an embedding such as `dd`.
+Those applications need their own integration tests and process policies.
 
 Standalone x64 and ARM64 programs consume the launcher's `--time-limit S` and
 `--stack-limit-mib N` options so subsequent options such as `--no-clock` take effect.
