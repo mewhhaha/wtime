@@ -27,6 +27,15 @@ fn success(e: wcomp::ComponentError) {
     if e.kind != wcomp::ComponentErrorKind.None { print(e.kind, " ", e.message); exit(1); }
 }
 
+// Use a single specialization of the component loader for all Preview 3 guests.
+fn instantiate(eng: wrt::Engine&, s: wrt::Store&, link: const wcomp::ComponentLinker&,
+               ctx: wwasi::Preview2&, raw: const u8[:], inst: wcomp::ComponentInstance&) {
+    let err = wcomp::instantiate_component(eng, s, link, raw, inst) { event, params, out =>
+        wwasi::preview3_call(ctx, s, inst, event, params, out)
+    };
+    success(err);
+}
+
 fn run(eng: wrt::Engine&, link: const wcomp::ComponentLinker&, ctx: wwasi::Preview2&,
        path: const u8[:], mode: i64, seed: u64, entropy: u8[:]) -> u64 {
     var s = wrt::Store {};
@@ -37,10 +46,7 @@ fn run(eng: wrt::Engine&, link: const wcomp::ComponentLinker&, ctx: wwasi::Previ
     var bindings = wcomp::ComponentLinker {};
     var table = wcomp::ResourceTable {};
     var inst = wcomp::ComponentInstance { bindings: bindings, resources: table, .. };
-    let err = wcomp::instantiate_component(eng, s, link, raw, inst) { event, params, out =>
-        wwasi::preview3_call(ctx, s, inst, event, params, out)
-    };
-    success(err);
+    instantiate(eng, s, link, ctx, raw, inst);
     let unit: wcomp::ComponentVal[0] = [];
     var result = wcomp::ComponentVal {};
     fn invoke(group: const u8[:], name: const u8[:], inputs: const wcomp::ComponentVal[:]) -> wcomp::ComponentError {
@@ -119,10 +125,7 @@ fn timers(eng: wrt::Engine&, link: const wcomp::ComponentLinker&, ctx: wwasi::Pr
     check(read_file(path, raw), "missing timer fixture");
     fn setup(s: wrt::Store&, inst: wcomp::ComponentInstance&) {
         wrt::store_init(s, eng);
-        let err = wcomp::instantiate_component(eng, s, link, raw, inst) { event, params, out =>
-            wwasi::preview3_call(ctx, s, inst, event, params, out)
-        };
-        success(err);
+        instantiate(eng, s, link, ctx, raw, inst);
     }
     let duration: wcomp::ComponentVal[1] = [wcomp::ComponentVal { ty: wcomp::U64, bits: 40000000, .. }];
     fn poll(s: wrt::Store&, inst: wcomp::ComponentInstance&, name: const u8[:], value: wcomp::ComponentVal&) -> i64, wcomp::ComponentError {
