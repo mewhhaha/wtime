@@ -434,8 +434,33 @@ fn a64_map_length(a: A64Asm&, trap: i64) {
     a64_cmp(a,0,31,13,trap);
 }
 
+// Fold validated integer expressions without emitting an initializer stack.
+// Offsets must be known before instantiation, so never guess the value
+// of an imported global or substitute zero for a non-constant operand.
+fn a64_integer_constant(m: const wdec::Module&, span: wdec::ExprSpan) -> u64, bool {
+    var stack: u64[>..<] = [];
+    for i in span.start..span.start+span.len-1 {
+        let ins = m.insns[i];
+        let op = ins.opcode;
+        if op == 0x41 { stack.push(ins.a); continue; }
+        if op == 0x42 { stack.push(ins.u64_val); continue; }
+        if stack.len < 2 { return 0,false; }
+        let rhs = stack.pop();
+        let lhs = stack.pop();
+        var result: u64 = 0;
+        if op == 0x6a || op == 0x7c { result = lhs+rhs; }
+        else if op == 0x6b || op == 0x7d { result = lhs-rhs; }
+        else if op == 0x6c || op == 0x7e { result = lhs*rhs; }
+        else { return 0,false; }
+        stack.push(if op < 0x7c { result&0xffffffff } else { result });
+    }
+    if stack.len != 1 { return 0,false; }
+    return stack[0],true;
+}
+
 fn a64_constant(m: const wdec::Module&, span: wdec::ExprSpan) -> u64, bool {
-    if span.len != 2 { return 0,false; }
+    if span.len < 2 { return 0,false; }
+    if span.len > 2 { return a64_integer_constant(m,span); }
     let ins = m.insns[span.start];
     if ins.opcode == 0xd0 { return 0,true; }
     if ins.opcode == 0xd2 { return (ins.a as u64)+1,true; }

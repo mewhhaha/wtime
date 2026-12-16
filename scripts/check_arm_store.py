@@ -10,6 +10,7 @@ import tempfile
 CASES = (
     ("store_suite", "host_import_preserves_callee_saved_xmm8_13_across_c_abi"),
     ("store_suite", "wide_dynamic_callbacks_keep_simd_words_and_recover_after_a_trap"),
+    ("store_suite", "local_indirect_tail_calls_reuse_frames_and_stack_arguments"),
     ("store_suite", "snapshot_restore_preserves_grown_imports_without_replaying_start"),
     ("store_suite", "interrupt_finite_compute_and_reuse_store"),
     ("store_suite", "interrupt_handle_preempts_infinite_wasm_loop_and_recovers"),
@@ -145,6 +146,42 @@ def functions(reference):
         f.call(&mut store, &inputs, &mut out).unwrap();
         assert_eq!(format!("{inputs:?}"), format!("{out:?}"));
     }""", wat
+
+    yield "expressions", """fn expressions() {
+        let engine = default_engine();
+        let mut store = Store::new(&engine, ());
+        let module = load(&engine, "expressions");
+        let client = Instance::new(&mut store, &module, &[]).unwrap();
+        let call = client.get_typed_func::<(), i64>(&mut store, "read").unwrap();
+        assert_eq!(call.call(&mut store, ()).unwrap(), 42);
+    }""", """(module
+        (type $f (func (result i64)))
+        (memory 1)
+        (table 8 funcref)
+        (global $pos i32 (i32.sub (i32.mul (i32.const 5) (i32.const 3)) (i32.const 2)))
+        (global $v i64 (i64.add (i64.const -1) (i64.mul (i64.const 2) (i64.sub (i64.const 8) (i64.const 5)))))
+        (data (i32.add (i32.const -3) (i32.mul (i32.const 4) (i32.const 4))) "%")
+        (elem (i32.add (i32.const -1) (i32.const 6)) $answer)
+        (func $answer (type $f) global.get $pos i64.load8_u global.get $v i64.add)
+        (func (export "read") (result i64) i32.const 5 call_indirect (type $f)))"""
+
+    yield "func_values", """fn func_values() {
+        let engine = default_engine();
+        let mut store = Store::new(&engine, ());
+        let module = load(&engine, "func_values");
+        let inst = Instance::new(&mut store, &module, &[]).unwrap();
+        let call = inst.get_typed_func::<i32, i32>(&mut store, "read").unwrap();
+        assert!(call.call(&mut store, 0).is_err());
+        assert_eq!(call.call(&mut store, 1).unwrap(), 42);
+    }""", """(module
+        (type $f (func (result i32)))
+        (table 1 funcref) (elem declare func $answer)
+        (func $answer (type $f) i32.const 42)
+        (func $choose (param funcref i32) (result funcref)
+          local.get 0 ref.null func local.get 1 select (result funcref))
+        (func (export "read") (param i32) (result i32)
+          i32.const 0 ref.func $answer local.get 0 call $choose table.set
+          i32.const 0 call_indirect (type $f)))"""
 
     yield "passive", """fn passive() {
         let engine = default_engine();

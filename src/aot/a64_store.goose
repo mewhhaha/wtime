@@ -83,22 +83,22 @@ fn arm_store_initialize(a: A64Asm&, m: const wdec::Module&, entry: ArmStoreEntri
     let done = a64_new_label(a);
     let table_trap = a64_new_label(a);
     for g,i in m.globals {
-        if g.init.len != 2 || g.ty.value.kind == wtype::ValKind.Ref { return false; }
+        if g.ty.value.kind == wtype::ValKind.Ref { return false; }
         let init = m.insns[g.init.start];
         let index = m.imported_globals+(i as u32);
         arm_store_global_addr(a,m,entry.vectors,index,9);
-        if init.opcode == 0x41 || init.opcode == 0x43 {
-            a64_mov_imm64(a,0,init.a);
-        } else if init.opcode == 0x42 || init.opcode == 0x44 {
-            a64_mov_imm64(a,0,init.u64_val);
-        } else if init.opcode == 0xfd0c {
+        if g.init.len == 2 && init.opcode == 0xfd0c {
             a64_mov_imm64(a,0,init.u64_val);
             a64_mov_imm64(a,1,init.u64_val2);
-        } else if init.opcode == 0x23 {
+        } else if g.init.len == 2 && init.opcode == 0x23 {
             arm_store_global_addr(a,m,entry.vectors,init.a,10);
             a64_ldr64_uoff(a,0,10,0);
             if entry.vectors[index] != 0 { a64_ldr64_uoff(a,1,10,8); }
-        } else { return false; }
+        } else {
+            let value,ok = a64_constant(m,g.init);
+            if !ok { return false; }
+            a64_mov_imm64(a,0,value);
+        }
         a64_str64_uoff(a,0,9,0);
         if entry.vectors[index] != 0 { a64_str64_uoff(a,1,9,8); }
     }
@@ -122,10 +122,8 @@ fn arm_store_initialize(a: A64Asm&, m: const wdec::Module&, entry: ArmStoreEntri
     }
     for el in m.elements {
         if el.mode != wdec::SegmentModeKind.Active { continue; }
-        if el.offset_expr.len != 2 { return false; }
-        let offset = m.insns[el.offset_expr.start];
-        if offset.opcode != 0x41 && offset.opcode != 0x42 { return false; }
-        let start = if offset.opcode == 0x41 { offset.a as u64 } else { offset.u64_val };
+        let start,ok = a64_constant(m,el.offset_expr);
+        if !ok { return false; }
         arm_store_table_descriptor(a,el.table_idx,9);
         a64_emit(a,0xb940092a); // ldr w10,[x9,#8]
         a64_mov_imm64(a,11,start);
@@ -147,11 +145,10 @@ fn arm_store_initialize(a: A64Asm&, m: const wdec::Module&, entry: ArmStoreEntri
     }
     for d in m.data {
         if d.mode != wdec::SegmentModeKind.Active { continue; }
-        if d.offset_expr.len != 2 { return false; }
-        let offset = m.insns[d.offset_expr.start];
-        if offset.opcode != 0x41 && offset.opcode != 0x42 { return false; }
+        let offset,ok = a64_constant(m,d.offset_expr);
+        if !ok { return false; }
         let data = wdec::mod_slice(m,d.bytes);
-        a64_mov_imm64(a,0,if offset.opcode == 0x41 { offset.a as u64 } else { offset.u64_val });
+        a64_mov_imm64(a,0,offset);
         a64_mov_imm64(a,2,data.len as u64);
         a64_address(a,d.mem_idx,0,2,bounds);
         a64_rodata(a,1,data);
@@ -264,7 +261,9 @@ fn arm_store_admit(m: const wdec::Module&) -> bool {
         if !t.final_ || t.has_super || t.comp_kind != wtype::CompositeKind.Func || t.len1 > 64 || t.len2 > 64 { return false; }
     }
     for v in m.val_types {
-        if v.kind == wtype::ValKind.Ref { return false; }
+        // A plain funcref uses one GP slot and the same Store-owned
+        // function pointer as table.get. Managed references need root maps.
+        if v.kind == wtype::ValKind.Ref && v.ref_type.heap.kind != wtype::HeapKind.Func { return false; }
     }
     for ins in m.insns {
         let op = ins.opcode;
