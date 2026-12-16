@@ -39,6 +39,7 @@ struct A64Fixup {
 
 root struct A64Asm {
     spectre: bool = false,
+    store_memory: bool = false,
     extra_base: u32 = 80,
     profile_base: u32 = 976,
     memory_trap: i64 = -1,

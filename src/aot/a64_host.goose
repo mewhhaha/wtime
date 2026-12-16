@@ -4,6 +4,7 @@ import std;
 import types.types;
 import decode.module;
 import aot.a64_asm;
+import aot.a64_store_abi;
 import aot.native_exceptions;
 import aot.library;
 
@@ -31,7 +32,15 @@ fn a64_view_offset(a: const A64Asm&, memory: u32) -> u32 {
 }
 
 fn a64_address(a: A64Asm&, memory: u32, reg: u32, length: u32, trap: i64) {
-    if memory == 0 {
+    if a.store_memory {
+        // Imported memories may alias, and a peer can grow shared memory.
+        // Consult the live descriptor before each access.
+        arm_store_descriptor(a,memory,10);
+        a64_ldr64_uoff(a,9,10,8);
+        a64_range(a,reg,length,trap,9);
+        a64_ldr64_uoff(a,9,10,0);
+        a64_add_rr(a,true,reg,9,reg);
+    } else if memory == 0 {
         a64_range(a,reg,length,trap);
         a64_add_rr(a,true,reg,19,reg);
     } else {
@@ -117,6 +126,10 @@ fn a64_memory_access(a: A64Asm&, ins: wdec::Instruction, wide: bool, trap: i64) 
 }
 
 fn a64_memory_pages(a: A64Asm&, op: u16, wide: bool, shift: u8, index: u32) {
+    if a.store_memory {
+        arm_store_pages(a,op,wide,shift,index);
+        return;
+    }
     if index != 0 {
         a64_mov_rr(a,true,10,20);
         a64_mov_rr(a,true,11,23);

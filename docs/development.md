@@ -2260,9 +2260,12 @@ versions. Use only trusted outputs from the same build for this step.
 
 The [ARM64 Store compiler](../src/aot/a64_store.goose) emits a core
 module image for Linux ARM64 or Apple Silicon. It shares the metadata and
-ELF writer with x64. Public entry points accept up to eight integer arguments
-and one integer result. Inside the module each frame holds its own operand
-stack. Definition entries precede their bodies so the reference host can
+ELF writer with x64. The virtual mappings are separated for hosts with
+4, 16 or 64 KiB pages. Public entry points accept up to 64 numeric arguments
+and 64 numeric results. Integers and floating-point or vector values use
+independent banks of eight registers. Extra arguments go on the caller's
+stack and extra results use the Store's temporary buffer. Inside the
+module each frame holds its own operand stack. Definition entries precede their bodies so the reference host can
 identify the function at a faulting PC. Code polls the Store interrupt word
 on entry and at loop headers. It checks the Store stack floor and touches
 intervening stack pages for large frames.
@@ -2277,9 +2280,12 @@ short-guard case omits the x64 JNE sequence check. An additional variant
 of the Unix guard test uses 2,500 i64 locals in each recursive frame.
 
 These tests use the Rust loader, stack recovery, typed calls and callbacks.
-The compiler accepts a single memory, integer signatures, one 32-bit table
+The adapter runs 11 cases with each producer, including a nine-vector
+callback, 25 mixed values across an indirect call and Store memory budget
+checks with private and shared imports. The compiler reads live memory
+descriptors and delegates growth to the Store. It accepts one 32-bit table
 and direct and indirect calls. Coverage excludes start sections, globals,
-memory growth, managed references, non-final types, continuations, async
+atomics, managed references, non-final types, continuations, async
 fuel refills, debug info and component bundles. Native ARM64 execution in
 a Goose host remains open.
 

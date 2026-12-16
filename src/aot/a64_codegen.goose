@@ -32,14 +32,6 @@ fn a64_leave(a: A64Asm&, bytes: u32) {
     a64_frame(a,bytes,false);
 }
 
-fn a64_slots(m: const wdec::Module&, start: i64, n: i64) -> i64 {
-    var count = n;
-    for i in n {
-        if m.val_types[start+i].kind == wtype::ValKind.V128 { count += 1; }
-    }
-    return count;
-}
-
 // Move label arguments to the saved stack height, discarding temporaries.
 // The source and destination may overlap. Copy from high to low addresses.
 // Preserve X0 for a pending tail transfer via the type dispatcher.
@@ -142,7 +134,7 @@ fn a64_definitions(a: A64Asm&, m: const wdec::Module&, func_lbls: const i64[:], 
             a64_bind(a,store.defs[bi]);
             let exhausted = a64_new_label(a);
             a64_store_debit(a,store.external[bi],exhausted);
-            arm_store_definition(a,ft,func_lbls[m.imported_funcs+bi],store.done);
+            arm_store_definition(a,m,ft,func_lbls[m.imported_funcs+bi],store.done,store.frame);
             a64_bind(a,exhausted);
             if store.external[bi] != 0 {
                 a64_mov_imm64(a,16,0x7fff0004);
@@ -235,7 +227,7 @@ fn a64_definitions(a: A64Asm&, m: const wdec::Module&, func_lbls: const i64[:], 
             if store {
                 if store.costs.len != 0 { a64_store_debit(a,store.costs[ip],store.fuel_trap); }
                 if ins.opcode == 0x11 {
-                    arm_store_indirect(a,m.subtypes[ins.a],store.slots[ins.a],store.done);
+                    arm_store_indirect(a,m,m.subtypes[ins.a],store.slots[ins.a],store.done);
                     continue;
                 }
             }

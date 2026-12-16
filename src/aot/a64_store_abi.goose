@@ -1,6 +1,7 @@
 namespace waot;
 
 import types.types;
+import decode.module;
 import aot.a64_asm;
 
 struct ArmStoreEntries {
@@ -10,12 +11,51 @@ struct ArmStoreEntries {
     slots: const u32[:],
     fuel_trap: i64,
     done: i64,
+    frame: u32,
 }
 
-fn arm_store_memory(a: A64Asm&) {
-    a64_ldr64_uoff(a,9,28,24);
-    a64_ldr64_uoff(a,19,9,0);
-    a64_ldr64_uoff(a,20,9,8);
+fn a64_slots(m: const wdec::Module&, start: i64, n: i64) -> i64 {
+    var count = n;
+    for i in n {
+        if m.val_types[start+i].kind == wtype::ValKind.V128 { count += 1; }
+    }
+    return count;
+}
+
+fn arm_store_descriptor(a: A64Asm&, memory: u32, dest: u32) {
+    if memory == 0 { a64_ldr64_uoff(a,dest,28,24); }
+    else {
+        a64_ldr64_uoff(a,dest,28,168);
+        a64_ldr64_uoff(a,dest,dest,memory*8);
+    }
+}
+
+fn arm_store_pages(a: A64Asm&, op: u16, wide: bool, shift: u8, memory: u32) {
+    arm_store_descriptor(a,memory,1);
+    if op == 0x40 {
+        // Forward the descriptor to StoreState so the owner can apply
+        // limits, update aliases, and charge the aggregate memory budget.
+        a64_pop_x22(a,2);
+        if !wide { a64_mov_rr(a,false,2,2); }
+        a64_ldr64_uoff(a,0,28,144);
+        a64_ldr64_uoff(a,9,0,144);
+        a64_frame(a,128,true);
+        arm_store_vectors(a,0,true);
+        a64_emit(a,0xd63f0120);
+        arm_store_vectors(a,0,false);
+        a64_frame(a,128,false);
+        if !wide { a64_mov_rr(a,false,0,0); }
+    } else {
+        a64_ldr64_uoff(a,0,1,8);
+        a64_mov_imm64(a,2,shift);
+        a64_lsrv(a,true,0,0,2);
+    }
+    a64_push_x22(a,0);
+}
+
+fn arm_store_vectors(a: A64Asm&, off: u32, save: bool) {
+    let op: u32 = if save { 0x3d8003e8 } else { 0x3dc003e8 };
+    for i in 8 { a64_emit(a,op|(((off>>4)+(i as u32))<<10)|(i as u32)); }
 }
 
 fn arm_store_save(a: A64Asm&, bytes: u32) {
@@ -29,15 +69,126 @@ fn arm_store_restore(a: A64Asm&, bytes: u32) {
     a64_ret(a);
 }
 
-fn arm_store_definition(a: A64Asm&, ty: wtype::SubTypeRec, body: i64, done: i64) {
-    arm_store_save(a,160);
+// ABI 5 has independent integer and vector register banks. The next
+// argument after either bank fills goes on the caller's stack. Overflow
+// results have the same layout in the Store's temporary result buffer.
+struct ArmStoreLayout {
+    flat: u32 = 0,
+    spilled: u32 = 0,
+    gp: u32 = 0,
+    fp: u32 = 0,
+}
+
+fn arm_store_slot(l: ArmStoreLayout&, k: wtype::ValKind) -> u32, u32 {
+    let v = k == wtype::ValKind.V128;
+    let size: u32 = if v { 16 } else { 8 };
+    l.flat += size;
+    var r = l.gp;
+    if v || k == wtype::ValKind.F32 || k == wtype::ValKind.F64 {
+        r = l.fp;
+        l.fp += 1;
+    } else { l.gp += 1; }
+    if r < 8 { return r,0; }
+    if v { l.spilled = (l.spilled+15)&0xfffffff0; }
+    l.spilled += size;
+    return r,l.spilled-size;
+}
+
+fn arm_store_layout(m: const wdec::Module&, start: i64, n: i64) -> ArmStoreLayout {
+    var l = ArmStoreLayout {};
+    for i in n { let _, _ = arm_store_slot(l,m.val_types[start+i].kind); }
+    l.flat = (l.flat+15)&0xfffffff0;
+    l.spilled = (l.spilled+15)&0xfffffff0;
+    return l;
+}
+
+// Copy between the native ABI and either a flat host buffer or the
+// downward-growing operand stack. Both keep the low lane at offset 0.
+// X12..14 are scratch. X16 carries the status across result transfers.
+fn arm_store_transfer(a: A64Asm&, m: const wdec::Module&, start: i64, n: i64,
+                       base: u32, first: u32, spill: u32, spill_off: u32, to_abi: bool) {
+    var l = ArmStoreLayout {};
+    if base == 22 && to_abi {
+        // The operand stack has no padding between calls.
+        let words = a64_slots(m,start,n);
+        a64_add_imm(a,true,22,22,(words as u32)*8);
+    }
+    for i in n {
+        let k = m.val_types[start+i].kind;
+        let vector = k == wtype::ValKind.V128;
+        let narrow = k == wtype::ValKind.I32 || k == wtype::ValKind.F32;
+        var off = first+l.flat;
+        let r,slot = arm_store_slot(l,k);
+        var b = base;
+        if base == 22 {
+            a64_sub_imm(a,true,12,22,l.flat);
+            b = 12;
+            off = 0;
+        }
+        if r >= 8 {
+            let from = if to_abi { b } else { spill };
+            let src = if to_abi { off } else { spill_off+slot };
+            let dest = if to_abi { spill } else { b };
+            let dst = if to_abi { spill_off+slot } else { off };
+            a64_ldr64_uoff(a,13,from,src);
+            if narrow { a64_mov_rr(a,false,13,13); }
+            a64_str64_uoff(a,13,dest,dst);
+            if vector {
+                a64_ldr64_uoff(a,13,from,src+8);
+                a64_str64_uoff(a,13,dest,dst+8);
+            }
+        } else if vector {
+            // A flat vector following one scalar can be only 8-byte aligned.
+            a64_add_imm(a,true,14,b,off);
+            let op: u32 = if to_abi { 0x3dc001c0 } else { 0x3d8001c0 };
+            a64_emit(a,op|r); // ldr/str Qr,[x14]
+        } else if k == wtype::ValKind.F32 || k == wtype::ValKind.F64 {
+            let op: u32 = if to_abi { 0xfd400000 } else { 0xfd000000 };
+            if narrow && !to_abi {
+                a64_emit(a,0x1e26000d|(r<<5)); // fmov w13,Sr
+                a64_str64_uoff(a,13,b,off);
+            } else {
+                a64_emit(a,op|((off>>3)<<10)|(b<<5)|r); // ldr/str Dr
+            }
+        } else if to_abi {
+            a64_ldr64_uoff(a,r,b,off);
+            if narrow { a64_mov_rr(a,false,r,r); }
+        } else {
+            if narrow { a64_mov_rr(a,false,13,r); }
+            a64_str64_uoff(a,if narrow { 13 } else { r },b,off);
+        }
+    }
+    if base == 22 && !to_abi { a64_sub_imm(a,true,22,22,l.flat); }
+}
+
+fn arm_store_spill_begin(a: A64Asm&, args: u32, results: u32) {
+    if results == 0 { return; }
+    a64_ldr64_uoff(a,11,28,144);
+    a64_ldr64_uoff(a,12,11,192);
+    a64_str64_uoff(a,12,31,args+results);
+    a64_add_imm(a,true,12,31,args);
+    a64_str64_uoff(a,12,11,192);
+}
+
+fn arm_store_spill_end(a: A64Asm&, args: u32, results: u32) {
+    if results == 0 { return; }
+    a64_ldr64_uoff(a,11,28,144);
+    a64_ldr64_uoff(a,12,31,args+results);
+    a64_str64_uoff(a,12,11,192);
+}
+
+fn arm_store_definition(a: A64Asm&, m: const wdec::Module&, ty: wtype::SubTypeRec, body: i64, done: i64, frame: u32) {
+    arm_store_save(a,frame);
     a64_get_sp(a,25);
     arm_store_poll(a,done);
-    a64_add_imm(a,true,22,25,64);
-    for i in ty.len1 { a64_push_x22(a,i as u32); }
-    arm_store_memory(a);
+    a64_add_imm(a,true,22,25,frame-96);
+    arm_store_transfer(a,m,ty.start1,ty.len1,22,0,31,frame,false);
     a64_bl(a,body);
-    if ty.len2 > 0 { a64_pop_x22(a,0); }
+    if arm_store_layout(m,ty.start2,ty.len2).spilled != 0 {
+        a64_ldr64_uoff(a,11,28,144);
+        a64_ldr64_uoff(a,11,11,192);
+    }
+    arm_store_transfer(a,m,ty.start2,ty.len2,22,0,11,0,true);
     a64_mov_imm64(a,16,0);
     a64_b(a,done);
 }
@@ -54,11 +205,15 @@ fn a64_store_debit(a: A64Asm&, cost: u64, trap: i64) {
     a64_str64_uoff(a,10,9,232);
 }
 
-fn arm_store_invoke(a: A64Asm&, ty: wtype::SubTypeRec, index: i64, done: i64) {
-    a64_frame(a,16,true);
-    a64_str64_uoff(a,28,31,0);
-    a64_str64_uoff(a,30,31,8);
-    for i in ty.len1 { a64_pop_x22(a,(ty.len1-1-i) as u32); }
+fn arm_store_invoke(a: A64Asm&, m: const wdec::Module&, ty: wtype::SubTypeRec, index: i64, done: i64) {
+    let args = arm_store_layout(m,ty.start1,ty.len1).spilled;
+    let results = arm_store_layout(m,ty.start2,ty.len2).spilled;
+    let save = args+results+16;
+    a64_frame(a,save+16,true);
+    a64_str64_uoff(a,28,31,save);
+    a64_str64_uoff(a,30,31,save+8);
+    arm_store_spill_begin(a,args,results);
+    arm_store_transfer(a,m,ty.start1,ty.len1,22,0,31,0,true);
     if index >= 0 {
         a64_ldr64_uoff(a,9,28,160);
         a64_ldr64_uoff(a,9,9,(index as u32)*8);
@@ -66,18 +221,18 @@ fn arm_store_invoke(a: A64Asm&, ty: wtype::SubTypeRec, index: i64, done: i64) {
     a64_ldr64_uoff(a,28,9,8);
     a64_ldr64_uoff(a,9,9,0);
     a64_emit(a,0xd63f0120);
+    a64_ldr64_uoff(a,28,31,save);
+    arm_store_spill_end(a,args,results);
     a64_cmp(a,16,31,1,done);
-    a64_ldr64_uoff(a,28,31,0);
-    a64_ldr64_uoff(a,30,31,8);
-    a64_frame(a,16,false);
-    arm_store_memory(a);
-    if ty.len2 > 0 { a64_push_x22(a,0); }
+    arm_store_transfer(a,m,ty.start2,ty.len2,22,0,31,args,false);
+    a64_ldr64_uoff(a,30,31,save+8);
+    a64_frame(a,save+16,false);
     if index >= 0 { a64_ret(a); }
 }
 
 // A table slot is a StoreFuncRef, not a local function ordinal.
 // Final types use the Store's canonical type ID, including across instances.
-fn arm_store_indirect(a: A64Asm&, ty: wtype::SubTypeRec, slot: u32, done: i64) {
+fn arm_store_indirect(a: A64Asm&, m: const wdec::Module&, ty: wtype::SubTypeRec, slot: u32, done: i64) {
     a64_pop_x22(a,10);
     a64_mov_rr(a,false,10,10);
     a64_ldr64_uoff(a,9,28,200);
@@ -94,7 +249,7 @@ fn arm_store_indirect(a: A64Asm&, ty: wtype::SubTypeRec, slot: u32, done: i64) {
     a64_emit(a,0xb940016b | (slot<<10));
     a64_cmp(a,10,11,1,a.traps[4]);
     a64_spec_barrier(a);
-    arm_store_invoke(a,ty,-1,done);
+    arm_store_invoke(a,m,ty,-1,done);
 }
 
 // The Store publishes a nonzero trap code in the interrupt word. Keep

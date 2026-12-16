@@ -8,6 +8,8 @@ import subprocess
 import tempfile
 
 CASES = (
+    ("store_suite", "host_import_preserves_callee_saved_xmm8_13_across_c_abi"),
+    ("store_suite", "wide_dynamic_callbacks_keep_simd_words_and_recover_after_a_trap"),
     ("store_suite", "interrupt_finite_compute_and_reuse_store"),
     ("store_suite", "interrupt_handle_preempts_infinite_wasm_loop_and_recovers"),
     ("security_host_boundary", "epoch_interruption_preempts_live_native_loop_and_blocks_until_raised"),
@@ -22,6 +24,18 @@ def functions(reference):
         text = (root / f"{source}.rs").read_text()
         start = text.index(f"fn {name}()")
         body = text[start:text.index("\n}", start)+2]
+        if name.startswith("wide_dynamic"):
+            # Wrap the original host callback in a real guest call. The ninth
+            # vector arrives on the stack, after the eight argument registers.
+            params = " ".join(["v128"]*9)
+            results = " ".join(["v128"]*5)
+            loads = " ".join(f"local.get {i}" for i in range(9))
+            wat = f"""(module
+              (type $sig (func (param {params}) (result {results})))
+              (import "host" "wide" (func $callback (type $sig)))
+              (func (export "wide") (type $sig) {loads} call $callback))"""
+            yield name, body, wat
+            continue
         wat, = re.findall(r'r#"(.*?)"#', body, re.S)
         if source == "short_trap_guards":
             # Use its execution assertions on ARM. The JNE check is x64-only.
@@ -37,11 +51,71 @@ def functions(reference):
             yield name + "_large_frame", body.replace(name, name + "_large_frame"), expanded
 
 
+    # The budget test constructs three modules in the same Store. Keep the
+    # original assertions, using a distinct compiled image for each module.
+    text = (root / "store_suite.rs").read_text()
+    name = "aggregate_linear_memory_budget_tracks_guest_growth_and_last_owner"
+    start = text.index(f"fn {name}()")
+    body = text[start:text.index("\n}", start)+2]
+    modules = re.findall(r'let (\w+) = Module::new\(.*?parse_wat\(\s*(?:r#)?"(.*?)"#?\s*,?\s*\),\s*\)\s*.unwrap\(\);', body, re.S)
+    assert [key for key, _ in modules] == ["failed", "owner", "guest"]
+    for key, wat in modules:
+        body = re.sub(rf'let {key} = Module::new\(.*?\.unwrap\(\);',
+                      f'let {key} = load(&engine, "{name}_{key}");', body, count=1, flags=re.S)
+        yield name + "_" + key, body if key == "guest" else "", wat
+
+    yield "second_memory", """fn second_memory() {
+        let engine = default_engine();
+        let mut store = Store::new(&engine, ());
+        let module = load(&engine, "second_memory");
+        let inst = Instance::new(&mut store, &module, &[]).unwrap();
+        let grow = inst.get_typed_func::<i32, i32>(&mut store, "grow").unwrap();
+        assert_eq!(grow.call(&mut store, 1).unwrap(), 1);
+        assert_eq!(grow.call(&mut store, 1).unwrap(), -1);
+        let run = inst.get_typed_func::<(), i32>(&mut store, "run").unwrap();
+        assert_eq!(run.call(&mut store, ()).unwrap(), 44);
+    }""", """(module (memory $a 1) (memory $b 1 2)
+        (data (memory $b) (i32.const 0) "*")
+        (func (export "grow") (param i32) (result i32) local.get 0 memory.grow $b)
+        (func (export "run") (result i32)
+          (memory.copy $a $b (i32.const 0) (i32.const 0) (i32.const 1))
+          (i32.store $b (i32.const 65536) (memory.size $b))
+          (i32.add (i32.load $a (i32.const 0)) (i32.load $b (i32.const 65536)))))"""
+
+    kinds = ["i32", "f32", "v128", "i64", "f64"] * 5
+    types = " ".join(kinds)
+    loads = " ".join(f"local.get {i}" for i in range(len(kinds)))
+    wat = f"""(module
+       (type $sig (func (param {types}) (result {types})))
+       (table 1 funcref) (elem (i32.const 0) $echo)
+       (func $echo (type $sig) {loads})
+       (func (export "run") (type $sig) {loads} i32.const 0 call_indirect (type $sig)))"""
+    yield "mixed_spills", """fn mixed_spills() {
+        let engine = default_engine();
+        let mut store = Store::new(&engine, ());
+        let module = load(&engine, "mixed_spills");
+        let inst = Instance::new(&mut store, &module, &[]).unwrap();
+        let f = inst.get_func(&mut store, "run").unwrap();
+        let mut inputs = Vec::new();
+        for n in 1..=5 {
+            inputs.extend([Val::I32(-n), Val::F32(0x7fc00000 + n as u32),
+                Val::V128(u128::MAX / 7 + n as u128), Val::I64(-(n as i64) << 45),
+                Val::F64(0x8000000000000000 + n as u64)]);
+        }
+        let mut out = vec![Val::I32(0); inputs.len()];
+        f.call(&mut store, &inputs, &mut out).unwrap();
+        assert_eq!(format!("{inputs:?}"), format!("{out:?}"));
+    }""", wat
+
+
 def prepare(compiler, reference, folder):
     folder.mkdir(exist_ok=True, parents=True)
+    flags = ["--enable-threads"]
+    if "--enable-multi-memory" in subprocess.check_output(["wat2wasm", "--help"], text=True):
+        flags.append("--enable-multi-memory")
     for name, _, wat in functions(reference):
         src = folder / f"{name}.wasm"
-        subprocess.run(["wat2wasm", "-", "-o", src], input=wat.encode(), check=True)
+        subprocess.run(["wat2wasm", *flags, "-", "-o", src], input=wat.encode(), check=True)
         for target in ("aarch64-linux", "aarch64-macos"):
             image = folder / f"{name}.{target}.cwasm"
             option = "epoch" if name.startswith("epoch_") else "default"
@@ -54,7 +128,7 @@ def adapter(reference):
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
-use wtime_aot_host::{Engine, Config, Instance, Caller, Collector, Store, Memory, MemoryType, OptLevel, Module, Trap, Linker, Extern};
+use wtime_aot_host::{Engine, Config, Instance, Caller, Collector, Store, Memory, MemoryType, OptLevel, Module, Trap, Linker, Extern, Val, ValType, StoreLimitsBuilder};
 
 fn load(engine: &Engine, name: &str) -> Module {
     let dir = std::path::PathBuf::from(std::env::var_os("IMAGE_DIR").unwrap());
@@ -70,8 +144,20 @@ fn load(engine: &Engine, name: &str) -> Module {
     start = text.index("fn default_engine()")
     result += text[start:text.index("\n}", start)+2]
     for name, body, _ in functions(reference):
+        if not body:
+            continue
         load = f'let module = load(&engine, "{name}");'
-        if name.startswith("short_guards"):
+        if name.startswith("wide_dynamic"):
+            body = body.replace("    let args =", f"""
+    {load}
+    let mut linker = Linker::new(&engine);
+    linker.define(&store, "host", "wide", callback).unwrap();
+    let inst = linker.instantiate(&mut store, &module).unwrap();
+    let callback = inst.get_func(&mut store, "wide").unwrap();
+    let args =""")
+        elif name in ("mixed_spills", "second_memory") or name.startswith("aggregate_linear_"):
+            pass
+        elif name.startswith("short_guards"):
             body = body[:body.index("let step =")] + body[body.index("let mut config"):]
             body = body[:body.index("let module =")] + load + "\n    " + body[body.index("#[derive(Default)]"):]
         elif "let wasm = parse_wat(" in body:

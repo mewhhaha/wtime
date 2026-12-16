@@ -22,52 +22,62 @@ import aot.a64_codegen;
 import aot.a64_host;
 
 // Store ABI 5 on AArch64. At a public definition entry X28 is the
-// instance, integer arguments are in X0..7, and W16 carries trap status.
+// instance, X0..7 and V0..7 hold arguments, and W16 carries trap status.
 // Calls within the module use the regular Goose X22 operand stack.
 // The export trampoline receives (instance, code, arguments, results)
 // from the embedding. A trap leaves the result buffer untouched.
-fn arm_store_export(a: A64Asm&, ty: wtype::SubTypeRec) {
-    arm_store_save(a,96);
+fn arm_store_export(a: A64Asm&, m: const wdec::Module&, ty: wtype::SubTypeRec) {
+    let args = arm_store_layout(m,ty.start1,ty.len1).spilled;
+    let results = arm_store_layout(m,ty.start2,ty.len2).spilled;
+    let frame = args+results+112;
+    arm_store_save(a,frame);
     a64_mov_rr(a,true,28,0);
     a64_mov_rr(a,true,9,1);
     a64_mov_rr(a,true,10,2);
     a64_mov_rr(a,true,19,3);
-    for i in ty.len1 { a64_ldr64_uoff(a,i as u32,10,(i as u32)*8); }
+    arm_store_spill_begin(a,args,results);
+    arm_store_transfer(a,m,ty.start1,ty.len1,10,0,31,0,true);
     a64_emit(a,0xd63f0120); // blr x9
+    arm_store_spill_end(a,args,results);
     if ty.len2 > 0 {
         let skip = a64_new_label(a);
         a64_cmp(a,16,31,1,skip);
-        a64_str64_uoff(a,0,19,0);
+        arm_store_transfer(a,m,ty.start2,ty.len2,19,0,31,args,false);
         a64_bind(a,skip);
     }
     a64_mov_rr(a,false,0,16);
-    arm_store_restore(a,96);
+    arm_store_restore(a,frame);
 }
 
 // A HostFuncCtx stores the host id at +8 and the StoreState at +16.
-// Use flat u64 buffers exactly as in the other Store host callbacks.
+// The native Wasm ABI preserves the full Q8..15 across host callbacks.
 fn arm_store_host(a: A64Asm&, m: const wdec::Module&, ty: wtype::SubTypeRec) {
-    arm_store_save(a,176);
-    for i in ty.len1 {
-        let r = i as u32;
-        if m.val_types[ty.start1+i].kind == wtype::ValKind.I32 { a64_mov_rr(a,false,r,r); }
-        a64_str64_uoff(a,r,31,r*8);
-    }
+    let args = arm_store_layout(m,ty.start1,ty.len1).flat;
+    let results = arm_store_layout(m,ty.start2,ty.len2);
+    let save = args+results.flat;
+    let frame = save+224;
+    arm_store_save(a,frame);
+    arm_store_vectors(a,save,true);
+    arm_store_transfer(a,m,ty.start1,ty.len1,31,0,31,frame,false);
     a64_ldr64_uoff(a,0,28,16);
+    if results.spilled != 0 { a64_ldr64_uoff(a,19,0,192); }
     a64_ldr64_uoff(a,1,28,8);
     a64_get_sp(a,2);
-    a64_add_imm(a,true,3,2,64);
+    a64_add_imm(a,true,3,2,args);
     a64_ldr64_uoff(a,9,0,184);
     a64_emit(a,0xd63f0120);
     a64_mov_rr(a,false,16,0);
-    if ty.len2 > 0 { a64_ldr64_uoff(a,0,31,64); }
-    arm_store_restore(a,176);
+    let done = a64_new_label(a);
+    a64_cmp(a,16,31,1,done);
+    arm_store_transfer(a,m,ty.start2,ty.len2,31,args,19,0,true);
+    a64_bind(a,done);
+    arm_store_vectors(a,save,false);
+    arm_store_restore(a,frame);
 }
 
 fn arm_store_initialize(a: A64Asm&, m: const wdec::Module&) -> bool {
     arm_store_save(a,96);
     a64_mov_rr(a,true,28,0);
-    arm_store_memory(a);
     let bounds = a64_new_label(a);
     let done = a64_new_label(a);
     let table_trap = a64_new_label(a);
@@ -103,7 +113,7 @@ fn arm_store_initialize(a: A64Asm&, m: const wdec::Module&) -> bool {
         let data = wdec::mod_slice(m,d.bytes);
         a64_mov_imm64(a,0,if offset.opcode == 0x41 { offset.a as u64 } else { offset.u64_val });
         a64_mov_imm64(a,2,data.len as u64);
-        a64_address(a,0,0,2,bounds);
+        a64_address(a,d.mem_idx,0,2,bounds);
         a64_rodata(a,1,data);
         a64_copy(a,false,false);
     }
@@ -181,22 +191,23 @@ fn arm_store_finish(a: A64Asm&, plan: const StorePlan&, metadata: i64, end: i64,
 fn arm_store_admit(m: const wdec::Module&) -> bool {
     if m.has_start || m.imported_funcs+m.functions.len > 4096 ||
         m.imported_funcs+m.imported_memories != m.imports.len ||
-        m.memories.len+m.imported_memories > 1 || m.globals.len != 0 || m.tables.len > 1 ||
+        m.memories.len+m.imported_memories > 4096 || m.globals.len != 0 || m.tables.len > 1 ||
         m.tags.len != 0 || m.subtypes.len > 4096 { return false; }
     for table in m.tables {
         if table.has_init || table.ty.index_type != wtype::IndexType.I32 { return false; }
     }
     for t in m.subtypes {
-        if !t.final_ || t.has_super || t.comp_kind != wtype::CompositeKind.Func || t.len1 > 8 || t.len2 > 1 { return false; }
+        if !t.final_ || t.has_super || t.comp_kind != wtype::CompositeKind.Func || t.len1 > 64 || t.len2 > 64 { return false; }
     }
     for v in m.val_types {
-        if v.kind != wtype::ValKind.I32 && v.kind != wtype::ValKind.I64 { return false; }
+        if v.kind == wtype::ValKind.Ref { return false; }
     }
     for ins in m.insns {
         let op = ins.opcode;
         if op <= 5 || (op >= 0x0b && op <= 0x11) || (op >= 0x1a && op <= 0x1c) ||
-           (op >= 0x20 && op <= 0x22) || (op >= 0x28 && op <= 0x3f) ||
-           (op >= 0x41 && op <= 0xc4) || op == 0xd2 || op == 0xd0 || op == 0xfc0a || op == 0xfc0b { continue; }
+           (op >= 0x20 && op <= 0x22) || (op >= 0x28 && op <= 0x40) ||
+           (op >= 0x41 && op <= 0xc4) || op == 0xd2 || op == 0xd0 || op == 0xfc0a || op == 0xfc0b ||
+           (op >= 0xfd00 && op <= 0xfdff) || (op >= 0xfa00 && op <= 0xfa13) { continue; }
         return false;
     }
     return true;
@@ -205,11 +216,11 @@ fn arm_store_admit(m: const wdec::Module&) -> bool {
 fn arm_store_emit(eng: wrt::Engine&, profile: StoreProfile, elf: u8[>..]&) -> bool {
     let m = eng.pool;
     if !arm_store_admit(m) { return false; }
-    var a = A64Asm { spectre: profile.spectre, .. };
+    var a = A64Asm { store_memory: true, spectre: profile.spectre, .. };
     var plan = StorePlan { canon_count: eng.canonical_parents.len as u32, .. };
     plan.slots.append(eng.canonical_ids);
     if !encode_store_metadata(m,plan,a.rodata,false) || plan.gc || plan.exceptions ||
-        plan.threads || plan.continuations { return false; }
+        plan.continuations { return false; }
     let metadata = a.rodata.len;
     for i in a.traps.len { a.traps[i] = a64_new_label(a); }
     a.memory_trap = a.traps[2];
@@ -221,7 +232,7 @@ fn arm_store_emit(eng: wrt::Engine&, profile: StoreProfile, elf: u8[>..]&) -> bo
     for _ in plan.func_types { bodies.push(a64_new_label(a)); }
     for i in m.imported_funcs {
         a64_bind(a,bodies[i]);
-        arm_store_invoke(a,m.subtypes[plan.func_types[i]],i as i64,done);
+        arm_store_invoke(a,m,m.subtypes[plan.func_types[i]],i as i64,done);
     }
     var costs: u64[>..] = [];
     var external: u64[>..] = [];
@@ -247,7 +258,16 @@ fn arm_store_emit(eng: wrt::Engine&, profile: StoreProfile, elf: u8[>..]&) -> bo
     var debug = GuestDebug {};
     var pgo = Pgo {};
     for _ in m.functions { defs.push(a64_new_label(a)); }
-    let entry = ArmStoreEntries { defs, external, costs, plan.slots, fuel_trap, done };
+    // Every definition returns through one trap epilogue. Its scratch
+    // area must hold the widest incoming or outgoing flat signature.
+    var scratch: u32 = 0;
+    for t in m.subtypes {
+        let args = arm_store_layout(m,t.start1,t.len1).flat;
+        let results = arm_store_layout(m,t.start2,t.len2).flat;
+        if args > scratch { scratch = args; }
+        if results > scratch { scratch = results; }
+    }
+    let entry = ArmStoreEntries { defs, external, costs, plan.slots, fuel_trap, done, scratch+96 };
     let emitted = a64_definitions(a,m,bodies,debug,false,pgo,&entry);
     if !wtype::err_is_ok(emitted) { return false; }
     for trap,i in a.traps {
@@ -259,7 +279,7 @@ fn arm_store_emit(eng: wrt::Engine&, profile: StoreProfile, elf: u8[>..]&) -> bo
     a64_mov_imm64(a,16,0x7fff0004);
     a64_bind(a,done);
     a64_add_imm(a,true,31,25,0);
-    arm_store_restore(a,160);
+    arm_store_restore(a,entry.frame);
     let end = a.words.len*4;
     for id in plan.signatures {
         let host = a64_new_label(a);
@@ -269,7 +289,7 @@ fn arm_store_emit(eng: wrt::Engine&, profile: StoreProfile, elf: u8[>..]&) -> bo
         a64_bind(a,host);
         arm_store_host(a,m,m.subtypes[id]);
         a64_bind(a,ex);
-        arm_store_export(a,m.subtypes[id]);
+        arm_store_export(a,m,m.subtypes[id]);
     }
     let init = a.words.len*4;
     if !arm_store_initialize(a,m) { return false; }
