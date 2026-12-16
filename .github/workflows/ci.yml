@@ -19,12 +19,17 @@ jobs:
         name: Install goosew and previous wtime-aot / wtime-cli
         run: |
           mkdir -p "$HOME/.local/opt/goose-to-wasm" "$HOME/.local/opt/prev-wtime"
-          curl -fsSL "https://github.com/mewhhaha/goose-to-wasm/releases/download/${GOOSEW_VERSION}/goose-to-wasm-${GOOSEW_VERSION}-linux-x64.tar.gz" \
-            | tar -xzf - --strip-components=1 -C "$HOME/.local/opt/goose-to-wasm"
-          curl -fsSL "https://github.com/mewhhaha/wtime/releases/download/${PREV_WTIME_VERSION}/wtime-aot-${PREV_WTIME_VERSION}-x86_64-unknown-linux-gnu.tar.gz" \
-            | tar -xzf - -C "$HOME/.local/opt/prev-wtime" wtime-aot
-          curl -fsSL "https://github.com/mewhhaha/wtime/releases/download/${PREV_WTIME_VERSION}/wtime-cli-${PREV_WTIME_VERSION}-x86_64-unknown-linux-gnu.tar.gz" \
-            | tar -xzf - -C "$HOME/.local/opt/prev-wtime" wtime-cli
+          # Retry transient release download errors before extracting any files.
+          archive="$RUNNER_TEMP/goosew.tar.gz"
+          curl -fsSL --retry 4 --retry-max-time 240 -o "$archive" \
+            "https://github.com/mewhhaha/goose-to-wasm/releases/download/${GOOSEW_VERSION}/goose-to-wasm-${GOOSEW_VERSION}-linux-x64.tar.gz"
+          tar -xzf "$archive" --strip-components=1 -C "$HOME/.local/opt/goose-to-wasm"
+          for tool in wtime-aot wtime-cli; do
+            archive="$RUNNER_TEMP/$tool.tar.gz"
+            curl -fsSL --retry 4 --retry-max-time 240 -o "$archive" \
+              "https://github.com/mewhhaha/wtime/releases/download/${PREV_WTIME_VERSION}/$tool-${PREV_WTIME_VERSION}-x86_64-unknown-linux-gnu.tar.gz"
+            tar -xzf "$archive" -C "$HOME/.local/opt/prev-wtime" "$tool"
+          done
           chmod +x "$HOME/.local/opt/goose-to-wasm/bin/goosew" \
             "$HOME/.local/opt/prev-wtime/wtime-aot" \
             "$HOME/.local/opt/prev-wtime/wtime-cli"
