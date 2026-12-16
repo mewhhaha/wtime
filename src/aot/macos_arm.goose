@@ -63,10 +63,13 @@ fn tool_prefix(a: A64Asm&, m: ToolImports&) {
             a64_mov_rr(a,true,0,1);
             a64_mov_imm64(a,1,0x01000000); // O_RDONLY | O_CLOEXEC
             a64_ldr64_uoff(a,2,2,0);
-            a64_emit(a,0x92400042); // and x2,x2,#1
+            a64_emit(a,0x92400043); // and x3,x2,#1
             let reading = a64_new_label(a);
-            a64_cmp(a,2,31,0,reading);
+            a64_cmp(a,3,31,0,reading);
             a64_mov_imm64(a,1,0x01000601);
+            a64_emit(a,0x92760043); // and x3,x2,#0x400 (O_APPEND)
+            a64_cmp(a,3,31,0,reading);
+            a64_mov_imm64(a,1,0x01000209);
             a64_bind(a,reading);
             // The variadic mode argument is passed on the stack on Darwin.
             a64_mov_imm64(a,2,420);
@@ -123,10 +126,11 @@ fn tool_prefix(a: A64Asm&, m: ToolImports&) {
     mac_frame(a,false);
     a64_ret(a);
 
-    // main(argc, argv) constructs a private, aligned startup stack with an
-    // empty environment. The guest exits through __exit and never returns.
+    // main(argc, argv, envp). Preserve the environment vector only for
+    // the direct Goose host. The private stack ends with argv's null and envp.
     m.startup = 4*a.words.len;
     a64_mov_rr(a,false,0,0);
+    if m.host_env { a64_mov_rr(a,true,5,2); }
     a64_add_imm(a,true,2,0,4);
     a64_emit(a,0xd341fc42); // lsr x2,x2,#1
     a64_emit(a,0xcb2273ff); // sub sp,sp,x2,lsl #4
@@ -142,7 +146,7 @@ fn tool_prefix(a: A64Asm&, m: ToolImports&) {
     a64_b(a,copy_args);
     a64_bind(a,end);
     a64_str64_uoff(a,31,3,0);
-    a64_str64_uoff(a,31,3,8);
+    a64_str64_uoff(a,if m.host_env { 5 } else { 31 },3,8);
     m.guest = 4*a.words.len;
     a64_emit(a,0x14000000);
 }

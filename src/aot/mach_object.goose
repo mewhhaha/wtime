@@ -7,6 +7,7 @@ import aot.tool_layout;
 // Keep the generated tool and its constants in one position-independent
 // section. Only calls to the OS need external branch relocations.
 root struct ToolImports {
+    host_env: bool = false,
     arm: bool = false,
     calls: i64[>..] = [],
     names: u8[>..] = [],

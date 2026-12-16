@@ -24,13 +24,14 @@ fn check(err: wtype::Error) {
 fn main() {
     let argv = args();
     var raw: u8[>..] = [];
-    if argv.len != 3 || !read_file(argv[1],raw) { exit(1); }
+    let inherit = argv.len == 4 && argv[3] == "--host-env";
+    if (!inherit && argv.len != 3) || !read_file(argv[1],raw) { exit(1); }
     var m = wdec::Module {};
     let features = wtype::features_all_phase3_core();
     let limits = wtype::limits_default();
     check(wdec::decode_module(raw,features,limits,m));
     check(wval::validate_for_codegen(m,features,limits));
-    var imports = waot::ToolImports {};
+    var imports = waot::ToolImports { host_env: inherit, .. };
     var image: u8[>..] = [];
     check(waot::tool_compile(m,NUMBERS,PROCESS,imports,image));
     var out: u8[>..] = [];

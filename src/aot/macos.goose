@@ -95,6 +95,9 @@ fn tool_prefix(a: X64Asm&, m: ToolImports&) {
     let reading = x64_new_label(a);
     x64_jcc(a,CC_E,reading);
     x64_mov_ri32(a,RSI,0x01000601); // create and truncate
+    x64_test_ri(a,false,RAX,0x400); // Linux O_APPEND in the private file API
+    x64_jcc(a,CC_E,reading);
+    x64_mov_ri32(a,RSI,0x01000209); // O_CLOEXEC | O_CREAT | O_APPEND | O_WRONLY
     x64_bind(a,reading);
     x64_mov_ri32(a,RDX,420);
     x64_xor_rr(a,false,RAX,RAX);
@@ -140,8 +143,8 @@ fn tool_prefix(a: X64Asm&, m: ToolImports&) {
     x64_pop(a,RBP);
     x64_ret(a);
 
-    // main(argc, argv). Copy the pointer vector and append an empty
-    // environment rather than assuming anything about dyld's stack layout.
+    // main(argc, argv, envp). The slot following argv's null terminator
+    // is an optional environment vector pointer for the direct Goose host.
     m.startup = a.code.len;
     x64_mov_rr(a,false,RCX,RDI);
     x64_mov_rr(a,true,RAX,RCX);
@@ -153,7 +156,8 @@ fn tool_prefix(a: X64Asm&, m: ToolImports&) {
     x64_lea_disp(a,RDI,RSP,8);
     a.code.append([0xf3,0x48,0xa5]); // rep movsq
     x64_mov_mi32(a,true,RDI,0,0);
-    x64_mov_mi32(a,true,RDI,8,0);
+    if m.host_env { x64_mov_mr(a,true,RDI,8,RDX); }
+    else { x64_mov_mi32(a,true,RDI,8,0); }
     a.code.push(0xe9);
     m.guest = a.code.len;
     binary::write_u32le(a.code,0);

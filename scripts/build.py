@@ -411,6 +411,8 @@ def main() -> int:
         tool_os = "macos_arm"
     if tool_os:
         supported = ["wtime-cli", "wtime-component", "wtime-conformance", "wtime-probe"]
+        if args.macos_objects:
+            supported.append("wtime-goose")
         if args.target and not set(args.target).issubset(supported):
             parser.error(f"{tool_os} supports " + ", ".join(supported))
         if (args.windows and args.backend != "x64") or sys.platform != "linux" or platform.machine() != "x86_64":
@@ -508,7 +510,8 @@ def main() -> int:
         )
         if tool_os:
             exe = out_dir / (f"{name}.exe" if args.windows else f"{name}.macos.o")
-            run([str(tool_linker), "--allow-files", "/", "--", str(wasm_path), str(exe)])
+            env_args = ["--host-env"] if name == "wtime-goose" else []
+            run([str(tool_linker), "--allow-files", "/", "--", str(wasm_path), str(exe), *env_args])
             if args.windows and name == "wtime-conformance":
                 write_conformance_manifest(exe)
             print(f"built {name} -> {display_path(exe)} ({exe.stat().st_size // 1024} KiB)")

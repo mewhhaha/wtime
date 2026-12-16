@@ -8,6 +8,7 @@ import aot.tool_layout;
 // Private host for the trusted, statically linked tools. Guest Wasm runs
 // inside the tool's interpreter and has no access to these imports.
 root struct ToolImports {
+    host_env: bool = false,
     calls: i64[>..] = [],
     names: u8[>..] = [],
     offsets: i64[>..] = [],

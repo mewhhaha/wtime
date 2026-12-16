@@ -330,6 +330,20 @@ fn host_cli_options(a: X64Asm&) {
     x64_shift_imm(a, true, 4, RAX, 3);
     x64_add_rr(a, true, RAX, R9);
     x64_add_ri(a, true, RAX, 8);
+    if a.platform_call >= 0 {
+        // Private tool startup supplies envp or null in the last slot.
+        // Match the direct host launcher's explicit --allow-env '*' grant.
+        let empty = x64_new_label(a);
+        x64_mov_rm(a,true,RDX,RAX,0);
+        x64_test_rr(a,true,RDX,RDX);
+        x64_jcc(a,CC_E,empty);
+        x64_mov_rr(a,true,RAX,RDX);
+        x64_mov_mi32(a,true,R15,ENV_KEYS+8,42);
+        x64_lea_disp(a,RDX,R15,ENV_KEYS+8);
+        x64_mov_mr(a,true,R15,ENV_KEYS,RDX);
+        x64_mov_mi32(a,true,R15,ENV_COUNT,1);
+        x64_bind(a,empty);
+    }
     x64_mov_mr(a, true, R15, ENVP, RAX);
     x64_xor_rr(a, false, RAX, RAX);
     x64_mov_mr(a, true, R15, RESERVING, RAX);

@@ -4,7 +4,7 @@
 fn open_path(ptr: i64, len: i64, directory: bool, flags: i64, mode: i64) -> i64 {
     var path: u8[4096] = [0; 4096];
     if len <= 0 || len >= path.len { return -1; }
-    if flags != 0 && flags != 0x80000 && flags != 0x280000 && flags != 0xa0241 { return -1; }
+    if flags != 0 && flags != 0x80000 && flags != 0x280000 && flags != 0xa0241 && flags != 0xa0441 { return -1; }
     guest_check(ptr, len);
     guest_copy(ptr, path[..len]);
     for i in len { if path[i] == 0 { return -1; } }

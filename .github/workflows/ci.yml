@@ -401,6 +401,10 @@ jobs:
           if [ "$(uname -m)" = arm64 ]; then tools=images/arm64; fi
           python -B scripts/link_macos.py "$tools" --arch "$(uname -m)"
           cargo +1.99.0 build --locked --manifest-path reference/Cargo.toml -p wtime-cli -p wtime-conformance
+          cargo +1.99.0 build --locked --manifest-path reference/tools/wtime-goose/Cargo.toml
+          oracle=reference/tools/wtime-goose/target/debug/wtime-goose
+          python -B scripts/check_goose_host.py --oracle "$oracle" --build "$tools"
+          python -B scripts/check_goose_imports.py --oracle "$oracle" --build "$tools"
           python -B scripts/check_cli.py reference/target/debug --build "$tools"
           python -B scripts/check_native_tools.py reference reference/target/debug "$tools" --locked
       - name: Run raw Preview 1 commands in both ARM64 hosts

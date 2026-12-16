@@ -81,6 +81,21 @@ fn a64_options(a: A64Asm&) {
     a64_ldr64_uoff(a,10,25,0);
     a64_add_imm(a,true,11,25,16);
     a64_emit(a,0x8B0A0D60); // add x0,x11,x10,lsl #3
+    if a.platform_call >= 0 {
+        // Private tool startup supplies envp or null after argv. Only the
+        // direct Goose host requests the launcher's --allow-env '*' grant.
+        let empty = a64_new_label(a);
+        a64_ldr64_uoff(a,1,0,0);
+        a64_cmp(a,1,31,0,empty);
+        a64_mov_rr(a,true,0,1);
+        a64_mov_imm64(a,1,42);
+        a64_str64_uoff(a,1,26,ARM_KEYS+8);
+        a64_add_imm(a,true,1,26,ARM_KEYS+8);
+        a64_str64_uoff(a,1,26,ARM_KEYS);
+        a64_mov_imm64(a,1,1);
+        a64_str64_uoff(a,1,26,ARM_ENV_COUNT);
+        a64_bind(a,empty);
+    }
     a64_str64_uoff(a,0,26,ARM_ENVP);
     a64_cmp(a,10,31,0,finish);
     a64_sub_imm(a,true,10,10,1);

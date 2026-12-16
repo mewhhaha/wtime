@@ -53,7 +53,7 @@ DLLs are imported. Keep the matching `wtime-conformance.exe.json` next to
 the executable for source revision and hash reporting.
 
 Cross-compile on Linux x64 and link on a Mac at the same source revision.
-Each build produces four `*.macos.o` files. Copy them to the Mac's
+Each build produces five `*.macos.o` files. Copy them to the Mac's
 `build/` directory before running the link command.
 
 | Mac | Linux build command | Mac link command |
@@ -65,6 +65,24 @@ Both [Intel](../src/aot/macos.goose) and [ARM64](../src/aot/macos_arm.goose)
 tools use the [Mach-O object writer](../src/aot/mach_object.goose).
 The system linker resolves calls to libSystem. On Linux, supply
 `--sdk` to the link command to use ld64.lld for cross-linking.
+
+The fifth Mac tool, `wtime-goose`, runs trusted Goose programs with the
+caller's environment and file access. The private linker supplies the
+environment only for this direct host. The other four tools still start
+with an empty environment. Windows builds omit the direct host. The Rust
+reference at `6946bfe6` uses Unix-only path and argument conversions in
+`tools/wtime-goose` and fails to compile for `x86_64-pc-windows-gnu`.
+
+Run the direct host comparisons on a Mac with the same reference checkout.
+They compare CLI diagnostics, timing fields, arguments, environment access,
+binary file writes and appends, clocks, input and host callbacks.
+
+```sh
+cargo build --locked --manifest-path reference/tools/wtime-goose/Cargo.toml
+oracle=reference/tools/wtime-goose/target/debug/wtime-goose
+python3 -B scripts/check_goose_host.py --oracle "$oracle" --build build
+python3 -B scripts/check_goose_imports.py --oracle "$oracle" --build build
+```
 
 With Rust `6946bfe6` checked out in `reference`, run on either system
 from the Goose checkout with Python in UTF-8 mode.
