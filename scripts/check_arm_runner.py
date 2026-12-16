@@ -4,6 +4,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 
+from check_precompiled import LINKED_FUEL
 from check_store_targets import FLAGS, INPUTS, STORE_TARGETS, version
 
 
@@ -39,6 +40,44 @@ def check_guard(rust, guard, images, tmp):
     print("Both producers recovered on both ARM64 guard guests and reused the Store")
 
 
+def check_managed(rust, goose, tmp):
+    # The ARM64 producer handles scalar and SIMD exceptions. The managed
+    # heap cases still require the reference producer, including bundles.
+    for name in ("exception-slabs", "exception-rethrow", "exception-moving"):
+        source = INPUTS / f"{name}.wasm"
+        producers = (rust,) if name == "exception-moving" else (rust, goose)
+        for producer in producers:
+            image = tmp / f"{name}.cwasm"
+            image.unlink(missing_ok=True)
+            result = invoke(producer, "compile", source, "-o", image)
+            assert result == (0, b"", b""), (name, producer, result)
+            for host in (rust, goose):
+                result = invoke(host, "--allow-precompiled", image)
+                assert result == (42, b"", b""), (name, producer, host, result)
+        print(f"{name} returned 42 on both hosts with {len(producers)} producer(s)")
+
+    for name, budget in LINKED_FUEL.items():
+        if not name.startswith("gc"):
+            continue
+        for metered in (False, True):
+            image = tmp / f"{name}-{metered}.cwasm"
+            flags = ["--fuel"] if metered else []
+            result = invoke(rust, "compile", *flags, INPUTS / f"{name}.wasm", "-o", image)
+            assert result == (0, b"", b""), (name, result)
+            for fuel in ([budget, budget - 1] if metered else [None]):
+                args = ["--allow-precompiled"]
+                if fuel is not None:
+                    args.extend(["--fuel", str(fuel)])
+                expected = invoke(rust, *args, image)
+                if fuel == budget - 1:
+                    assert expected[:2] == (1, b"") and b"out of fuel" in expected[2], expected
+                else:
+                    assert expected == (0, b"", b""), (name, fuel, expected)
+                actual = invoke(goose, *args, image)
+                assert actual == expected, (name, fuel, expected, actual)
+        print(f"{name} matched on both ARM64 hosts without fuel and at {budget} and {budget - 1}")
+
+
 def main():
     import sys
     if sys.argv[1:2] == ["--build-guard"] and len(sys.argv) == 3:
@@ -65,6 +104,7 @@ def main():
             if args.qemu:
                 parser.error("--guard requires a full ARM64 Linux kernel")
             check_guard(rust, args.guard, args.images, Path(td))
+        check_managed(rust, goose, Path(td))
         for name in ("p1", "p2", "p3"):
             src = INPUTS / f"{name}.wasm"
             for option, flags in FLAGS.items():

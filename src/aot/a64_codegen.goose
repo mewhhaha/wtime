@@ -77,6 +77,37 @@ fn a64_exception_word(a: A64Asm&, off: u32, write: bool) {
     }
 }
 
+// A Store tag is identified by its linked ID, including imported tags.
+fn arm_store_tag_id(a: A64Asm&, tag: u32) {
+    a64_ldr64_uoff(a,1,28,176);
+    a64_emit(a,0xb9400021|(tag<<10)); // ldr w1,[x1,#tag*4]
+}
+
+fn arm_store_throw(a: A64Asm&, m: const wdec::Module&, ins: wdec::Instruction) {
+    if ins.opcode == 10 {
+        a64_pop_x22(a,15);
+        a64_cmp(a,15,31,0,a.traps[4]);
+    } else {
+        var words: i32[>..] = [];
+        let size = native_exn_words(m,ins.a,words);
+        a64_ldr64_uoff(a,0,28,144);
+        arm_store_tag_id(a,ins.a);
+        a64_mov_imm64(a,2,size as u64);
+        a64_ldr64_uoff(a,9,0,168);
+        a64_frame(a,128,true);
+        arm_store_vectors(a,0,true);
+        a64_emit(a,0xd63f0120); // blr x9
+        arm_store_vectors(a,0,false);
+        a64_frame(a,128,false);
+        a64_cmp(a,0,31,0,a.traps[12]);
+        a64_mov_rr(a,true,2,0);
+        a64_mov_rr(a,true,15,0);
+        for j in words.len { a64_exception_word(a,words[words.len-1-j] as u32,true); }
+    }
+    a64_ldr64_uoff(a,9,28,144);
+    a64_str64_uoff(a,15,9,128);
+}
+
 fn a64_throw(a: A64Asm&, m: const wdec::Module&, ins: wdec::Instruction) {
     if ins.opcode == 10 {
         a64_pop_x22(a,15);
@@ -147,7 +178,7 @@ fn a64_definitions(a: A64Asm&, m: const wdec::Module&, func_lbls: const i64[:], 
             a64_bind(a,store.defs[bi]);
             let exhausted = a64_new_label(a);
             a64_store_debit(a,store.external[bi],exhausted);
-            arm_store_definition(a,m,ft,func_lbls[m.imported_funcs+bi],store.done,store.frame);
+            arm_store_definition(a,m,ft,func_lbls[m.imported_funcs+bi],store.done,store.frame,store.exceptions);
             a64_bind(a,exhausted);
             if store.external[bi] != 0 {
                 a64_mov_imm64(a,16,0x7fff0004);
@@ -269,8 +300,9 @@ fn a64_definitions(a: A64Asm&, m: const wdec::Module&, func_lbls: const i64[:], 
                         a64_bl(a,tail_dispatch);
                         a64_mov_rr(a,true,30,17);
                     }
-                    arm_store_invoke(a,m,ty,-1,store.done);
+                    arm_store_invoke(a,m,ty,-1,store.done,store.exceptions);
                     if tail { a64_ret(a); }
+                    else if store.exceptions { a64_cmp(a,15,31,1,handlers[handlers.len-1]); }
                     continue;
                 }
                 if ins.opcode == 0xd2 {
@@ -286,7 +318,8 @@ fn a64_definitions(a: A64Asm&, m: const wdec::Module&, func_lbls: const i64[:], 
             if op == 0x00 { a64_b(a,a.traps[1]); }
             else if op == 0x01 || (op >= 0xBC && op <= 0xBF) { a64_nop(a); }
             else if op == 0x08 || op == 0x0a {
-                a64_throw(a,m,ins);
+                if store { arm_store_throw(a,m,ins); }
+                else { a64_throw(a,m,ins); }
                 a64_b(a,handlers[handlers.len-1]);
             } else if (op >= 0x02 && op <= 0x04) || op == 0x1F {
                 if op == 0x04 { a64_pop_x22(a,0); }
@@ -329,7 +362,18 @@ fn a64_definitions(a: A64Asm&, m: const wdec::Module&, func_lbls: const i64[:], 
                     a64_bind(a,landing);
                     for c in m.catches[ins.pool_start..ins.pool_start+wdec::pool_len(ins)] {
                         let miss = a64_new_label(a);
-                        if c.has_tag {
+                        if store {
+                            a64_ldr64_uoff(a,9,28,144);
+                            a64_ldr64_uoff(a,2,9,128);
+                            if c.has_tag {
+                                a64_emit(a,0xb9400040); // ldr w0,[x2]
+                                arm_store_tag_id(a,c.tag);
+                                a64_cmp(a,0,1,1,miss);
+                                a64_spec_barrier(a);
+                            }
+                            a64_str64_uoff(a,31,9,128);
+                            a64_mov_rr(a,true,15,2);
+                        } else if c.has_tag {
                             a64_exception_base(a,m);
                             a64_add_rr(a,true,2,2,15);
                             a64_ldr64_uoff(a,0,2,0);
@@ -340,10 +384,12 @@ fn a64_definitions(a: A64Asm&, m: const wdec::Module&, func_lbls: const i64[:], 
                         if c.has_tag {
                             var words: i32[>..] = [];
                             let size = native_exn_words(m,c.tag,words);
-                            a64_mov_imm64(a,0,(NATIVE_EXN_BYTES+NATIVE_EXN_HEADER) as u64);
-                            a64_mov_imm64(a,1,size as u64);
-                            a64_add_rr(a,true,1,15,1);
-                            a64_cmp(a,1,0,8,a.traps[4]);
+                            if !a.store_memory {
+                                a64_mov_imm64(a,0,(NATIVE_EXN_BYTES+NATIVE_EXN_HEADER) as u64);
+                                a64_mov_imm64(a,1,size as u64);
+                                a64_add_rr(a,true,1,15,1);
+                                a64_cmp(a,1,0,8,a.traps[4]);
+                            }
                             for off in words { a64_exception_word(a,off as u32,false); }
                         }
                         if (c.kind&1) != 0 { a64_push_x22(a,15); }
@@ -446,7 +492,9 @@ fn a64_definitions(a: A64Asm&, m: const wdec::Module&, func_lbls: const i64[:], 
                     }
                     a64_bl(a,target);
                     if done >= 0 { a64_bind(a,done); }
-                    if m.tags.len > 0 { a64_cmp(a,15,31,1,handlers[handlers.len-1]); }
+                    if store {
+                        if store.exceptions { a64_cmp(a,15,31,1,handlers[handlers.len-1]); }
+                    } else if m.tags.len > 0 { a64_cmp(a,15,31,1,handlers[handlers.len-1]); }
                 }
             } else if op == 0x1A {
                 a64_add_imm(a,true,22,22,if ins.aux == 1 { 16 } else { 8 });

@@ -165,6 +165,51 @@ def functions(reference):
         (func $answer (type $f) global.get $pos i64.load8_u global.get $v i64.add)
         (func (export "read") (result i64) i32.const 5 call_indirect (type $f)))"""
 
+    # Scalar payload analogue of store_suite::cross_module_exceptions_wasm_and_host_thrown.
+    # The original also uses a managed box, which needs producer-side GC maps.
+    yield "linked_exception", """fn linked_exception() {
+        use wtime_aot_host::{ExnRef, ExnRefPre, ExnType, ExternType, Tag};
+        let engine = default_engine();
+        let module = load(&engine, "linked_exception");
+        let ExternType::Tag(ty) = module.imports().find(|i| i.name() == "err").unwrap().ty()
+            else { panic!("missing tag") };
+        let mut store = Store::new(&engine, ());
+        let other = Tag::new(&mut store, &ty).unwrap();
+        let tag = Tag::new(&mut store, &ty).unwrap();
+        let pre = ExnRefPre::new(&store, ExnType::from_tag_type(&ty).unwrap());
+        let mut linker = Linker::new(&engine);
+        linker.define(&store, "host", "err", tag).unwrap();
+        linker.define(&store, "host", "other", other).unwrap();
+        linker.func_wrap("host", "raise",
+            move |mut caller: Caller<'_, ()>, code: i32| -> wtime_aot_host::Result<()> {
+                let exn = ExnRef::new(&mut caller, &pre, &tag, &[Val::I32(code)])?;
+                caller.throw(exn)
+            }).unwrap();
+        let inst = linker.instantiate(&mut store, &module).unwrap();
+        let catch = inst.get_typed_func::<i32, i32>(&mut store, "catch").unwrap();
+        let throw = inst.get_typed_func::<i32, ()>(&mut store, "throw").unwrap();
+        assert_eq!(catch.call(&mut store, 42).unwrap(), 42);
+        assert!(throw.call(&mut store, 19).is_err());
+        let exn = store.take_pending_exception().unwrap();
+        assert!(Tag::eq(&exn.tag(&store).unwrap(), &tag, &store));
+        assert_eq!(exn.field(&mut store, 0).unwrap().unwrap_i32(), 19);
+        assert_eq!(catch.call(&mut store, 23).unwrap(), 23);
+    }""", """(module
+      (import "host" "err" (tag $err (param i32)))
+      (import "host" "other" (tag $other (param i32)))
+      (import "host" "raise" (func $raise (param i32)))
+      (func (export "throw") (param i32) local.get 0 throw $err)
+      (func (export "catch") (param i32) (result i32)
+        block $good (result i32)
+          block $bad (result i32)
+            try_table (catch $other $bad) (catch $err $good)
+              local.get 0 call $raise
+            end
+            unreachable
+          end
+          unreachable
+        end))"""
+
     yield "typed", """fn typed() {
         let engine = default_engine();
         let mut store = Store::new(&engine, ());

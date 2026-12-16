@@ -212,7 +212,7 @@ fn run_core_image(eng: wrt::Engine&, request: CommandLane, raw: const u8[:], fil
     var code = waot::StoreCode {};
     var status: i32 = 1;
     if waot::store_descriptor(raw,elf,base as u64,desc,m,meta,code) {
-        if arm && (meta.gc || meta.continuations || m.tags.len != 0) {
+        if arm && meta.continuations {
             error.append("unsupported ARM64 Store services");
             let _ = native_store_release(base,mapped_len);
             return 1;

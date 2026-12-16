@@ -30,6 +30,52 @@ fn a64_resident_table_grow(a: A64Asm&) {
     a64_ret(a);
 }
 
+// Store ABI 5 exn_alloc(state, global_tag_id, bytes). Keep records alive
+// across catches and callbacks. The collector walks the linked slabs up
+// to their individual high water marks, even after switching slabs.
+fn a64_store_exn_alloc(a: A64Asm&) {
+    let fits = a64_new_label(a);
+    let fail = a64_new_label(a);
+    a64_mov_rr(a,true,9,0);
+    a64_mov_rr(a,false,10,1);
+    a64_mov_rr(a,false,11,2);
+    a64_mov_imm64(a,12,16);
+    a64_cmp(a,11,12,3,fail);
+    a64_mov_imm64(a,12,65536-16);
+    a64_cmp(a,11,12,8,fail);
+    a64_ldr64_uoff(a,0,9,472);
+    a64_ldr64_uoff(a,12,9,480);
+    a64_sub_rr(a,true,12,12,0);
+    a64_cmp(a,11,12,9,fits);
+
+    a64_mov_imm64(a,0,0);
+    a64_mov_imm64(a,1,65536);
+    a64_mov_imm64(a,2,3);
+    a64_mov_imm64(a,3,0x22);
+    a64_mov_imm64(a,4,0xffffffffffffffff);
+    a64_mov_imm64(a,5,0);
+    a64_syscall(a,222); // mmap
+    a64_cmp(a,0,31,11,fail);
+    a64_ldr64_uoff(a,12,9,464);
+    a64_str64_uoff(a,12,0,0);
+    a64_str64_uoff(a,0,9,464);
+    a64_mov_imm64(a,12,65536);
+    a64_add_rr(a,true,12,0,12);
+    a64_str64_uoff(a,12,9,480);
+    a64_add_imm(a,true,0,0,16);
+
+    a64_bind(a,fits);
+    a64_emit(a,0xb900000a); // str w10,[x0]
+    a64_add_rr(a,true,11,0,11);
+    a64_str64_uoff(a,11,9,472);
+    a64_ldr64_uoff(a,12,9,464);
+    a64_str64_uoff(a,11,12,8);
+    a64_ret(a);
+    a64_bind(a,fail);
+    a64_mov_imm64(a,0,0);
+    a64_ret(a);
+}
+
 // Only reachable from the private runner's process helper. The Store
 // frame holds two saved SPs. Park on the guest stack so a callback can
 // run on the original Goose stack without retaining live guest registers.
@@ -51,23 +97,27 @@ fn a64_store_switch(a: A64Asm&, trap: i64) {
     arm_store_restore(a,96);
 
     a64_bind(a,enter);
-    let slots: u32[2] = [184,144];
+    let slots: u32[3] = [184,144,136];
     for slot,i in slots {
         let skip = a64_new_label(a);
         a64_emit(a,0x10000049); // adr x9, .+8
         a64_b(a,skip);
-        a64_mov_imm64(a,10,0xffffffffffffffff-(i as u64));
+        // Host call, memory growth and GC use the same park ABI.
+        // x2 points at the saved LR for the first GC stack map.
+        let reason: u64 = if slot == 136 { 4 } else { (i as u64)+1 };
+        a64_mov_imm64(a,10,0xffffffffffffffff-(reason-1));
         a64_b(a,park);
         a64_bind(a,skip);
         a64_str64_uoff(a,9,0,slot);
     }
-    let services: u32[3] = [176,152,160];
+    let services: u32[4] = [176,152,160,168];
     for slot in services {
         let ready = a64_new_label(a);
         a64_emit(a,0x10000049); // adr x9, .+8
         a64_b(a,ready);
         if slot == 176 { a64_resident_table_grow(a); }
         else if slot == 152 { a64_resident_wait(a); }
+        else if slot == 168 { a64_store_exn_alloc(a); }
         else { a64_resident_notify(a); }
         a64_bind(a,ready);
         a64_str64_uoff(a,9,0,slot);

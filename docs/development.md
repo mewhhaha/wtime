@@ -2445,7 +2445,7 @@ short-guard case omits the x64 JNE sequence check. An additional variant
 of the Unix guard test uses 2,500 i64 locals in each recursive frame.
 
 These tests use the Rust loader, stack recovery, typed calls and callbacks.
-The adapter runs 23 cases with each producer, including a nine-vector
+The adapter runs 24 cases with each producer, including a nine-vector
 callback, 25 mixed values across an indirect call and Store memory budget
 checks with private and shared imports. The compiler reads live memory
 descriptors and delegates growth to the Store. It accepts multiple
@@ -2469,7 +2469,11 @@ reference through a call, trap on null and reuse the table, and replay the
 original nine-argument indirect tail-call test. A typed function reference
 moves through a table and mutable global. The test checks both null
 branches, the trap from a failed non-null assertion and a successful
-call after the trap. Coverage excludes arithmetic
+call after the trap. The exception adapter uses the scalar part of the
+Rust cross-module test. It checks linked tag identity, a host throw,
+host inspection of an uncaught guest payload and a second successful
+call. The Rust test also passes a managed box, which the ARM64 producer
+cannot generate yet. Producer coverage excludes arithmetic
 on imported globals in initializers, managed references, non-final types, continuations, async
 fuel refills and debug info.
 
@@ -2497,7 +2501,8 @@ with WABT on ARM64. For emulation on x64, add
 `--qemu "$QEMU_AARCH64" --sysroot "$ARM_SYSROOT"`. Both binaries must
 target Linux ARM64. The comparison checks the 13/14 fuel boundary, a
 deadline in a loop, memory growth, passive segments and table growth with
-and without fuel, a read-only mount, stack exhaustion
+and without fuel, typed function tables, 10,000 caught exceptions,
+a vector payload rethrown after an indirect call, a read-only mount, stack exhaustion
 and bounds traps. The last two use explicit checks in emitted code.
 Under QEMU, both producers passed the deep tail chain and fuel checks.
 The Rust `6946bfe6` command missed the 100 ms epoch in a self-tail call
@@ -2541,7 +2546,20 @@ Only pass `--allow-precompiled` for trusted native code.
 The Linux ARM64 runner shares the x64 listener, request worker and
 disk cache implementation. Each cache key includes the target and
 compiler build, and the loader checks the ELF machine before reuse.
-The native loader rejects images requiring managed GC, tags or continuations.
+The ARM64 Store compiler generates exception handlers and uses linked
+tag IDs in the Store. The host retains exception records across calls in
+64 KiB slabs. `check_arm_runner.py` exchanges two exception commands
+between both compilers and hosts. A third command built by Rust holds
+a managed object in a saved exception while allocating 64 MiB of arrays.
+It checks both the saved payload and the last array after rethrowing.
+
+The host can load trusted Rust images that use managed objects. The
+collector walks the same stack maps as on x64, with a saved frame pointer
+between the return address and the first saved register on ARM64. The
+runner comparison checks eight linked GC components with no fuel limit,
+at their exact budgets and one unit below. ARM64 generation of these
+managed images and loading continuation images remain unsupported.
+
 On ARM64 the kernel stores epoll event data at offset 8. The private
 runner converts each event to the 12-byte record used by the shared
 reactor. The guard probe checks two ready descriptors and their 64-bit IDs.

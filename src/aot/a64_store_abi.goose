@@ -13,6 +13,7 @@ struct ArmStoreEntries {
     fuel_trap: i64,
     done: i64,
     frame: u32,
+    exceptions: bool,
 }
 
 fn a64_slots(m: const wdec::Module&, start: i64, n: i64) -> i64 {
@@ -219,13 +220,19 @@ fn arm_store_spill_end(a: A64Asm&, args: u32, results: u32) {
     a64_str64_uoff(a,12,11,192);
 }
 
-fn arm_store_definition(a: A64Asm&, m: const wdec::Module&, ty: wtype::SubTypeRec, body: i64, done: i64, frame: u32) {
+fn arm_store_definition(a: A64Asm&, m: const wdec::Module&, ty: wtype::SubTypeRec, body: i64, done: i64, frame: u32, exceptions: bool) {
     arm_store_save(a,frame);
     a64_get_sp(a,25);
     arm_store_poll(a,done);
     a64_add_imm(a,true,22,25,frame-96);
     arm_store_transfer(a,m,ty.start1,ty.len1,22,0,31,frame,false);
     a64_bl(a,body);
+    if exceptions {
+        // A Wasm exception travels through ABI entries as status 255.
+        // Leave the caller's result slots untouched on this path.
+        a64_mov_imm64(a,16,255);
+        a64_cmp(a,15,31,1,done);
+    }
     if arm_store_layout(m,ty.start2,ty.len2).spilled != 0 {
         a64_ldr64_uoff(a,11,28,144);
         a64_ldr64_uoff(a,11,11,192);
@@ -247,7 +254,7 @@ fn a64_store_debit(a: A64Asm&, cost: u64, trap: i64) {
     a64_str64_uoff(a,10,9,232);
 }
 
-fn arm_store_invoke(a: A64Asm&, m: const wdec::Module&, ty: wtype::SubTypeRec, index: i64, done: i64) {
+fn arm_store_invoke(a: A64Asm&, m: const wdec::Module&, ty: wtype::SubTypeRec, index: i64, done: i64, exceptions: bool) {
     let args = arm_store_layout(m,ty.start1,ty.len1).spilled;
     let results = arm_store_layout(m,ty.start2,ty.len2).spilled;
     let save = args+results+16;
@@ -265,8 +272,17 @@ fn arm_store_invoke(a: A64Asm&, m: const wdec::Module&, ty: wtype::SubTypeRec, i
     a64_emit(a,0xd63f0120);
     a64_ldr64_uoff(a,28,31,save);
     arm_store_spill_end(a,args,results);
+    let resume = a64_new_label(a);
+    if exceptions {
+        // A foreign definition or host callback can throw. Unwind the
+        // bridge frame before entering the caller's lexical handler.
+        a64_mov_imm64(a,15,255);
+        a64_cmp(a,16,15,0,resume);
+    }
     a64_cmp(a,16,31,1,done);
     arm_store_transfer(a,m,ty.start2,ty.len2,22,0,31,args,false);
+    if exceptions { a64_mov_imm64(a,15,0); }
+    a64_bind(a,resume);
     a64_ldr64_uoff(a,30,31,save+8);
     a64_frame(a,save+16,false);
     if index >= 0 { a64_ret(a); }

@@ -8,6 +8,8 @@ import aot.store_metadata;
 import aot.store_layout;
 import aot.store_elf;
 import wasi.native;
+import wasi.store_target;
+import aot.serialized;
 import wasi.store_cont;
 
 // Every frame in a linked Store shares a compressed pointer window.
@@ -214,7 +216,9 @@ fn trace_frame(data: const u8[:], pc: u32, cur: i64, stop: i64,
         } else { delta += 8*(b as i64); }
         slots.push(cur+8+delta);
     }
-    var save = caller;
+    // AArch64 stores FP between LR and the packed X19..X23 saves.
+    // The mask can change at each frame, including across module calls.
+    var save = caller-root_save_gap();
     for i in 5 {
         let bit: i64 = 1<<i;
         if (live&bit) != 0 { slots.push(saved[i]); }
@@ -223,12 +227,16 @@ fn trace_frame(data: const u8[:], pc: u32, cur: i64, stop: i64,
     return caller;
 }
 
+fn root_save_gap() -> i64 {
+    return if STORE_TARGET == waot::StoreTarget.LinuxA64 { 8 } else { 0 };
+}
+
 fn trace_stack(t: NativeTrace&, frames: const u8[:], base: u64, sp: u64, end: u64, slots: i64[>..]&) -> bool {
-    if sp < base+40 || end <= sp || end-base > (frames.len as u64) { return false; }
+    if sp < base+40+(root_save_gap() as u64) || end <= sp || end-base > (frames.len as u64) { return false; }
     var cur = (sp-base) as i64;
     let stop = (end-base) as i64;
     var saved: i64[5] = [0;5];
-    for i in 5 { saved[i] = cur-8*(i+1); }
+    for i in 5 { saved[i] = cur-root_save_gap()-8*(i+1); }
     while cur < stop {
         if stop-cur < 8 { return false; }
         let pc = binary::u64le(frames,cur);
@@ -498,7 +506,7 @@ fn trace_fiber(t: NativeTrace&, e: Evacuation&, frames: const u8[:], base: u64, 
     // A host import publishes the whole stack through its chain node.
     // The allocation and suspension stubs also have a direct PC slot.
     if sp == 0 && chain == 0 { return false; }
-    if sp != 0 && sp < low+40 { return false; }
+    if sp != 0 && sp < low+40+(root_save_gap() as u64) { return false; }
     if low >= base && stack.top-base <= (frames.len as u64) {
         return (sp == 0 || trace_stack(t,frames,base,sp,stop,e.slots)) && trace_chain(t,frames,base,chain,e.slots);
     }

@@ -110,7 +110,7 @@ fn native_modules(eng: wrt::Engine&, inst: ComponentInstance&, bytes: const u8[:
         if !waot::store_descriptor(raw,elf,base as u64,desc,m,meta,code) {
             return link_error("invalid native Store descriptor");
         }
-        if arm && (meta.gc || meta.continuations || m.tags.len != 0) {
+        if arm && meta.continuations {
             return link_error("unsupported ARM64 Store services");
         }
         let problem = wrt::check_pool_module(eng.pool_limits,m,meta.ctx_bytes);

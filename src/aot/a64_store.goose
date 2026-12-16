@@ -83,7 +83,7 @@ fn arm_store_initialize(a: A64Asm&, m: const wdec::Module&, entry: ArmStoreEntri
     let done = a64_new_label(a);
     let table_trap = a64_new_label(a);
     for g,i in m.globals {
-        if g.ty.value.kind == wtype::ValKind.Ref && !store_function_ref(m,g.ty.value.ref_type.heap) { return false; }
+        if g.ty.value.kind == wtype::ValKind.Ref && !store_exception_ref(g.ty.value.ref_type.heap.kind) && !store_function_ref(m,g.ty.value.ref_type.heap) { return false; }
         let init = m.insns[g.init.start];
         let index = m.imported_globals+(i as u32);
         arm_store_global_addr(a,m,entry.vectors,index,9);
@@ -223,6 +223,7 @@ fn arm_store_finish(a: A64Asm&, plan: const StorePlan&, has_start: bool, metadat
     let entry = (a.words.len as u64)*4;
     // Low word is the ABI version, high word the Store feature flags.
     var descriptor: u64 = 5;
+    if plan.exceptions { descriptor |= (2 as u64) << 32; }
     if plan.threads { descriptor |= (4 as u64) << 32; }
     if has_start { descriptor |= (8 as u64) << 32; }
     a64_mov_imm64(a,1,descriptor);
@@ -252,9 +253,9 @@ fn arm_store_finish(a: A64Asm&, plan: const StorePlan&, has_start: bool, metadat
 // or a Store service not yet implemented for this architecture.
 fn arm_store_admit(m: const wdec::Module&) -> bool {
     if m.imported_funcs+m.functions.len > 4096 ||
-        m.imported_funcs+m.imported_memories+m.imported_globals+m.imported_tables != m.imports.len ||
+        m.imported_funcs+m.imported_memories+m.imported_globals+m.imported_tables+m.imported_tags != m.imports.len ||
         m.memories.len+m.imported_memories > 4096 || m.tables.len+m.imported_tables > 4096 ||
-        m.tags.len != 0 || m.subtypes.len > 4096 { return false; }
+        wdec::mod_total_tags(m) > 4096 || m.subtypes.len > 4096 { return false; }
     for imp in m.imports {
         if imp.kind == wdec::ImportKindTag.Table && !store_function_ref(m,imp.table_type.element.heap) { return false; }
         if imp.kind == wdec::ImportKindTag.Global && imp.global_type.value.kind == wtype::ValKind.Ref { return false; }
@@ -268,11 +269,11 @@ fn arm_store_admit(m: const wdec::Module&) -> bool {
     for v in m.val_types {
         // Typed and abstract function references use the same Store-owned
         // function pointer as table.get. Managed references need root maps.
-        if v.kind == wtype::ValKind.Ref && !store_function_ref(m,v.ref_type.heap) { return false; }
+        if v.kind == wtype::ValKind.Ref && !store_exception_ref(v.ref_type.heap.kind) && !store_function_ref(m,v.ref_type.heap) { return false; }
     }
     for ins in m.insns {
         let op = ins.opcode;
-        if op <= 5 || (op >= 0x0b && op <= 0x15) || (op >= 0x1a && op <= 0x1c) ||
+        if op <= 5 || op == 8 || op == 10 || op == 0x1f || (op >= 0x0b && op <= 0x15) || (op >= 0x1a && op <= 0x1c) ||
            (op >= 0x20 && op <= 0x26) || (op >= 0x28 && op <= 0xc4) ||
            (op >= 0xd0 && op <= 0xd2) || (op >= 0xd4 && op <= 0xd6) || (op >= 0xfc08 && op <= 0xfc11) ||
            (op >= 0xfe00 && op <= 0xfe03) || (op >= 0xfe10 && op <= 0xfe4e) ||
@@ -288,7 +289,7 @@ fn arm_store_emit(eng: wrt::Engine&, profile: StoreProfile, elf: u8[>..]&, resid
     var a = A64Asm { spectre: profile.spectre, store_memory: true, store_drop_base: store_drop_base(m), .. };
     var plan = StorePlan { canon_count: eng.canonical_parents.len as u32, .. };
     plan.slots.append(eng.canonical_ids);
-    if !encode_store_metadata(m,plan,a.rodata,false) || plan.gc || plan.exceptions ||
+    if !encode_store_metadata(m,plan,a.rodata,false) || plan.gc ||
         plan.continuations { return false; }
     let metadata = a.rodata.len;
     for i in a.traps.len { a.traps[i] = a64_new_label(a); }
@@ -301,7 +302,7 @@ fn arm_store_emit(eng: wrt::Engine&, profile: StoreProfile, elf: u8[>..]&, resid
     for _ in plan.func_types { bodies.push(a64_new_label(a)); }
     for i in m.imported_funcs {
         a64_bind(a,bodies[i]);
-        arm_store_invoke(a,m,m.subtypes[plan.func_types[i]],i as i64,done);
+        arm_store_invoke(a,m,m.subtypes[plan.func_types[i]],i as i64,done,plan.exceptions);
     }
     var costs: u64[>..] = [];
     var external: u64[>..] = [];
@@ -336,7 +337,7 @@ fn arm_store_emit(eng: wrt::Engine&, profile: StoreProfile, elf: u8[>..]&, resid
         if args > scratch { scratch = args; }
         if results > scratch { scratch = results; }
     }
-    let entry = ArmStoreEntries { defs, external, costs, plan.slots, plan.vectors, fuel_trap, done, scratch+96 };
+    let entry = ArmStoreEntries { defs, external, costs, plan.slots, plan.vectors, fuel_trap, done, scratch+96, plan.exceptions };
     let emitted = a64_definitions(a,m,bodies,debug,false,pgo,&entry);
     if !wtype::err_is_ok(emitted) { return false; }
     for trap,i in a.traps {
