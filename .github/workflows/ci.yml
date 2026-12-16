@@ -290,6 +290,8 @@ jobs:
         include:
           - runner: macos-15
             target: aarch64-macos
+          - runner: macos-15-intel
+            target: x86_64-macos
           - runner: windows-latest
             target: x86_64-windows
     runs-on: ${{ matrix.runner }}
@@ -326,7 +328,7 @@ jobs:
           path: build
       - run: |
           chmod +x build/store-reader/serialized.elf
-          for target in aarch64-macos x86_64-windows; do
+          for target in aarch64-macos x86_64-macos x86_64-windows; do
             python3 -B scripts/check_store_targets.py --reader build/store-reader/serialized.elf "$target" "build/store-$target"
           done
 
