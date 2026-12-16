@@ -860,6 +860,92 @@ limits, temporary callback roots, shared memory restore and concurrent atomic
 operations during snapshot capture and restore. Both sets of images run
 inside the original Rust Store.
 
+#### Native pool limits and epochs
+
+For native module admission, set `eng.pool_limits` before creating Stores
+or loading images. For example, the following configuration admits a memory
+with a declared maximum of three 64 KiB pages.
+
+```goose
+eng.pool_limits = wrt::PoolModuleLimits {
+    enabled: true,
+    max_memory_size: 196608,
+    table_elements: 2,
+    ..
+};
+```
+
+By default the policy is disabled. Enabling it limits each module to four
+memories, four tables and a 64 MiB context unless configured otherwise.
+The host retains its own implementation limits. The optional byte and
+element limits default to `-1`. A zero cap requires a declared zero maximum.
+An element cap rejects imported tables. The byte limit uses each memory's
+page size and applies to private and shared host memory creation as well.
+The Store's live memory budget remains independent.
+
+The [Store comparison](../scripts/check_store_original.py) passes 14 freshly
+compiled images to [Rust](../tests/fixtures/precompiled/pool_limits.rs.in)
+and [Goose](../src/test_pool_limits.goose). The two receivers accepted three
+and returned identical diagnostics for eleven, including imports and one-byte
+pages.
+
+For cross-Store capacity, share one `wwasi::NativePool` among native
+component instances on a single Linux x64 host thread. Give each instance
+its own linker and resource table. Set the limits before the first bind
+and retain the same pool through teardown.
+
+```goose
+var slots = wwasi::NativePool {
+    limits: wwasi::NativeCounts { instances: 2, memories: 2, tables: 2 },
+    max_warm: 2,
+    ..
+};
+var inst = wcomp::ComponentInstance {
+    native_pool: &slots, bindings: linker, resources: table, ..
+};
+```
+
+The optional pool counts live core instances and defined memories and
+tables in `slots.active`. Imports share their owner's allocation. A failed
+capacity check leaves the instance available for retry. A published frame
+retains its charges even if its initializer traps. Call
+`wcomp::release_native(inst)` after the last call or cancellation, including
+on errors. At shutdown, call `wwasi::drain_native_pool(slots)` to unmap the
+remaining idle reservations. Private unkeyed memory can return to
+`slots.warm` only after the runner removes access to the full reservation
+and discards its pages. Keyed and shared mappings follow their own release
+paths. Worker processes use the separate eventfd counters described below.
+
+The [reuse test](../src/test_pool_reuse.goose) adds an exported grow
+function to the original Rust load fixture. It fills two pages with
+`0xa5`, checks each page directly in the native mapping, releases the
+first instance and retries the rejected bind. It verifies address reuse,
+zero bytes before and after regrowth, and a typed `MemoryOutOfBounds`
+trap for the second page before regrowth. The same test independently
+exhausts the instance, memory and table limits.
+
+For native epoch interruption on Linux x64, build the embedding with
+`memory_views=True` and compile the module with `wtime-run compile --epoch`.
+The [epoch replay](../src/test_native_epoch.goose) uses Rust's infinite-loop
+fixture with both producers. After the guest calls its entry callback, a
+second thread advances the Engine clock twice. The second tick stops the
+loop. Further calls, including a leaf compiled by Rust, return
+`TrapCode.Interrupt` until the host raises the deadline. The peer Store on
+the same clock continues until the third tick.
+
+1. Open a [clock](../src/wasi/store_epoch.goose) with
+   `wwasi::open_epoch_clock(clock,eng)` and call
+   `wwasi::register_epoch_store(clock,s)` before binding each native Store.
+   Registration rejects a foreign Engine or an existing interrupt source.
+2. Use `wwasi::set_epoch_deadline(s,ticks)` for a relative deadline. Zero
+   stops entry immediately. Updating the fuel budget retains the clock's
+   interrupt word. Pass `clock.base` only to a trusted host ticker that
+   calls `wwasi::increment_epoch` during the clock's lifetime.
+3. After releasing all native instances for a Store, call
+   `wwasi::unregister_epoch_store(clock,s)`. Join all tickers before
+   `wwasi::close_epoch_clock(clock)`. Check each Boolean result.
+   Closing fails while any Store remains registered.
+
 For cooperative fuel polling, compile a metered Store image with `--fuel`, set
 `s.budget.has_fuel` and the total `s.budget.fuel`, and pass a
 `NativePoll { enabled: true, fuel_interval: 200, .. }` to `start_native_export`.
@@ -951,8 +1037,21 @@ runner's deadline thread to interrupt `SPIN` during synchronous execution.
 The test checks the loop counter in guest memory to establish that the loop
 ran before the interrupt. The replay uses Goose's in-memory snapshot. The
 original Rust-host test covers `DDPW0001` compression and termination via
-the dd runtime handle. Neither run establishes
-isolation between mutually hostile tenants.
+the dd runtime handle.
+
+A separate exchange case copies the original request flow in the archive
+and inserts one request between hibernation and wake. It requires the
+`zstd` command and a current `build/libwtime_c_api.so`. The
+[test bridge](../scripts/check_dd_snapshot.py) verifies the dd envelope
+digest and length, decompresses the payload and passes it to Goose through
+the C API. Goose compiles the original Wasm, rebinds the two callbacks,
+restores the Store, serves a request and captures a new snapshot. The
+bridge packages the result for dd's original wake implementation.
+On Linux x64 the three successive responses were `1T:alpha` on dd,
+`2T:goose` on Goose and `3T:beta` on dd. This checks the worker's
+counter and memory across processes. Compression belongs to the test
+bridge. The exchange does not exercise JS objects or establish isolation
+between mutually hostile tenants.
 
 ### Scalar, SIMD and bulk memory
 

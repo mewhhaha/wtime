@@ -436,11 +436,70 @@ struct NativeMemory {
     descriptor: i64,
     // A nonzero owner holds the reservation until the key scope ends.
     owner: u64,
+    can_recycle: bool,
 }
 
-fn release_memories(memories: NativeMemory[>..]&) {
+// The embedding can share this pool across Stores on one host thread.
+// Count definitions only. Imported handles already have a live owner.
+struct NativeCounts {
+    instances: i64 = 0,
+    memories: i64 = 0,
+    tables: i64 = 0,
+}
+
+root struct NativePool {
+    limits: NativeCounts = NativeCounts { 1000,1000,1000 },
+    active: NativeCounts = NativeCounts {},
+    max_warm: i64 = 100,
+    warm: i64[>..<] = [],
+}
+
+fn check_capacity(pool: NativePool&?, memories: i64, tables: i64, message: u8[>..]&) {
+    if pool == null { return; }
+    if pool.active.instances >= pool.limits.instances {
+        format(message,"maximum concurrent core instances limit of ",pool.limits.instances," reached");
+    } else if memories > pool.limits.memories-pool.active.memories {
+        format(message,"maximum concurrent memories limit of ",pool.limits.memories," reached");
+    } else if tables > pool.limits.tables-pool.active.tables {
+        format(message,"maximum concurrent tables limit of ",pool.limits.tables," reached");
+    }
+}
+
+fn charge_native_slots(pool: NativePool&?, held: NativeCounts&, memories: i64, tables: i64) {
+    if pool {
+        pool.active.instances += 1;
+        pool.active.memories += memories;
+        pool.active.tables += tables;
+        held.instances += 1;
+        held.memories += memories;
+        held.tables += tables;
+    }
+}
+
+fn return_native_slots(pool: NativePool&?, held: NativeCounts&) {
+    if pool {
+        pool.active.instances -= held.instances;
+        pool.active.memories -= held.memories;
+        pool.active.tables -= held.tables;
+        held = NativeCounts {};
+    }
+}
+
+fn drain_native_pool(pool: NativePool&) {
+    while pool.warm.len != 0 { let _ = native_store_release(pool.warm.pop(),4328521728); }
+}
+
+fn release_memories(memories: NativeMemory[>..]&, pool: NativePool&? = null) {
     for mem in memories {
-        if mem.descriptor >= 0 && mem.owner == 0 { let _ = native_store_release(mem.base,4328521728); }
+        if mem.descriptor < 0 || mem.owner != 0 { continue; }
+        if pool {
+            if mem.can_recycle && pool.warm.len < pool.max_warm && pool.warm.len < pool.limits.memories &&
+                native_store_recycle(mem.base) == 0 {
+                pool.warm.push(mem.base);
+                continue;
+            }
+        }
+        let _ = native_store_release(mem.base,4328521728);
     }
     memories.clear();
 }
@@ -459,7 +518,8 @@ fn commit_native_memory(s: const wrt::Store&, base: i64, size: i64, shared: bool
 }
 
 fn map_memories(m: const wdec::Module&, meta: const waot::StoreMeta&, s: wrt::Store&,
-    f: u8[:], begin: i64, bounds: FrameBounds, memories: NativeMemory[>..]&, indices: u32[>..]&) -> const u8[:] {
+    f: u8[:], begin: i64, bounds: FrameBounds, memories: NativeMemory[>..]&, indices: u32[>..]&,
+    pool: NativePool&? = null) -> const u8[:] {
     if !native_key_ready(s) { return "expected native Store key on owner thread"; }
     let count = meta.memory_max.len;
     if indices.len != m.imported_memories || count != indices.len+m.memories.len || count > 65 ||
@@ -468,7 +528,7 @@ fn map_memories(m: const wdec::Module&, meta: const waot::StoreMeta&, s: wrt::St
     let first = memories.len;
     let used = s.total_mem_bytes;
     let keyed = s.keyed_bases.len;
-    let error = map_definitions(m,meta,s,f,begin,bounds,memories,indices);
+    let error = map_definitions(m,meta,s,f,begin,bounds,memories,indices,pool);
     if error.len != 0 {
         // No initializer has run yet. Reclaim every reservation from this
         // attempt, including the Store slot if the OS reservation failed.
@@ -479,7 +539,7 @@ fn map_memories(m: const wdec::Module&, meta: const waot::StoreMeta&, s: wrt::St
             if wrt::view_io(27,s.keyed_bases[s.keyed_bases.len-1],0,0) != 0 { break; }
             let _ = s.keyed_bases.pop();
         }
-        memories.resize(first,NativeMemory { 0,0,0 });
+        memories.resize(first,NativeMemory { 0,0,0,false });
         indices.resize(m.imported_memories,0);
         s.mems.resize(first,wrt::MemInst {});
         s.total_mem_bytes = used;
@@ -489,7 +549,8 @@ fn map_memories(m: const wdec::Module&, meta: const waot::StoreMeta&, s: wrt::St
 }
 
 fn map_definitions(m: const wdec::Module&, meta: const waot::StoreMeta&, s: wrt::Store&,
-    f: u8[:], begin: i64, bounds: FrameBounds, memories: NativeMemory[>..]&, indices: u32[>..]&) -> const u8[:] {
+    f: u8[:], begin: i64, bounds: FrameBounds, memories: NativeMemory[>..]&, indices: u32[>..]&,
+    pool: NativePool&?) -> const u8[:] {
     let count = meta.memory_max.len;
     let base = binary::u64le(f,CTX+144);
     let at = bounds.memories;
@@ -508,7 +569,13 @@ fn map_definitions(m: const wdec::Module&, meta: const waot::StoreMeta&, s: wrt:
             if s.mems[0].is_flat0 { s.fast_mem0.resize((size>>2) as i64,0); }
             else { s.fast_mem0.clear(); }
         }
-        let memory = commit_native_memory(s,0,size as i64,mt.shared);
+        let can_recycle = s.private_key == 0 && !mt.shared;
+        var reservation: i64 = 0;
+        if pool {
+            if can_recycle && pool.warm.len != 0 { reservation = pool.warm.pop(); }
+        }
+        let memory = commit_native_memory(s,reservation,size as i64,mt.shared);
+        if memory <= 0 && reservation > 0 { let _ = native_store_release(reservation,4328521728); }
         if memory <= 0 { return "failed to reserve native linear memory"; }
         let desc = at+8*count+32*i;
         put64(f,desc,memory as u64);
@@ -517,7 +584,7 @@ fn map_definitions(m: const wdec::Module&, meta: const waot::StoreMeta&, s: wrt:
         put64(f,desc+24,(mt.shared as u64)|(((mt.index_type == wtype::IndexType.I64) as u64)<<1));
         let owned = s.private_key != 0 && !mt.shared;
         if owned { s.keyed_bases.push(memory); }
-        memories.push(NativeMemory { memory,begin+desc,if owned { s.store_id } else { 0 } });
+        memories.push(NativeMemory { memory,begin+desc,if owned { s.store_id } else { 0 },can_recycle });
         indices.push(addr);
     }
     for addr,i in indices {
@@ -838,6 +905,11 @@ fn native_call_with_error<GetFibers,H>(frames: u8[>..]&, begin: i64, end: i64, s
         if sliced { reserve = begin_slice(f,poll.fuel_interval,debit); }
         result = native_store_enter(f,mode|1);
     } else {
+        // Leaf functions in Rust-produced images can omit the entry poll.
+        // A suspended call must still go through its resume/unwind path.
+        if s.native_epoch_node != 0 && wrt::view_atomic(s.native_epoch_node as i64,0,4,0,0,0) != 0 {
+            return 0x7fff0002;
+        }
         if !sync_memories(s,memories,1) { return 0x7fff0005; }
         put64(frames[begin..end],296,entry);
         put64(frames[begin..end],312,func);
@@ -922,6 +994,28 @@ fn release_exceptions(f: u8[:]) {
     put64(f,464,0);
     put64(f,472,0);
     put64(f,480,0);
+}
+
+// Preserve the native trap identity separately from the rendered message
+// (which may also include a backtrace). Host transport failures stay errors.
+fn native_error(status: i64, message: const u8[:]) -> wtype::Error {
+    var code = wtype::TrapCode.Other;
+    if status == 1 { code = wtype::TrapCode.Unreachable; }
+    else if status == 2 { code = wtype::TrapCode.MemoryOutOfBounds; }
+    else if status == 3 { code = wtype::TrapCode.TableOutOfBounds; }
+    else if status == 4 { code = wtype::TrapCode.IndirectCallTypeMismatch; }
+    else if status == 5 { code = wtype::TrapCode.IntegerDivisionByZero; }
+    else if status == 6 { code = wtype::TrapCode.IntegerOverflow; }
+    else if status == 7 { code = wtype::TrapCode.InvalidConversionToInteger; }
+    else if status == 13 { code = wtype::TrapCode.UnalignedAtomic; }
+    else if status == 0x7fff0002 { code = wtype::TrapCode.Interrupt; }
+    else if status == (FIBER_NULL as i64) { code = wtype::TrapCode.NullReference; }
+    else if status != 8 && status != 9 && status != 11 && status != 12 &&
+        status != 0x7fff0004 &&
+        status != (FIBER_CONSUMED as i64) && status != (FIBER_UNHANDLED as i64) {
+        return wtype::err_new(wtype::ErrorKind.Host,message);
+    }
+    return wtype::err_trap(code,message);
 }
 
 fn native_trap(status: i64) -> const u8[:] {

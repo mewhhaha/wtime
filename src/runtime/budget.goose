@@ -12,6 +12,9 @@ import runtime.numeric;
 // function (including canonical realloc) must debit the same balance.
 fn set_execution_limits(s: Store&, limits: ExecutionLimits) {
     s.budget = limits;
+    // The clock owns this word until the Store unregisters. Published
+    // native frames continue to point at it across budget updates.
+    if s.native_epoch_node != 0 { s.budget.interrupt_word = s.native_epoch_node; }
     s.budget_active = limits.has_fuel || limits.timeout_ns >= 0;
     s.epoch_deadline = -1;
     if limits.timeout_ns >= 0 {

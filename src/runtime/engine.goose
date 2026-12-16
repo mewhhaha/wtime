@@ -6,6 +6,7 @@ import types.error;
 import types.features;
 import types.types;
 import decode.module;
+import runtime.pool_limits;
 
 // Engine and Store identities share one sequence, as in the Rust runtime. The native bootstrap runs
 // this code on one host thread.
@@ -138,6 +139,7 @@ root struct Engine {
     config: wtype::Config = wtype::Config {},
     modules: ModuleEntry[>..] = [],
     pool: wdec::Module&,
+    pool_limits: PoolModuleLimits = PoolModuleLimits {},
     hint_offsets: u32[>..] = [],
     lowered: LoweredOp[>..] = [],
     controls: ControlEntry[>..] = [],

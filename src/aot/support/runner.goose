@@ -554,6 +554,14 @@ export fn wt_store_discard(base: i64, size: i64) -> i64 {
     return store_advise(base,size,4);
 }
 
+// A returned reservation must have neither accessible nor resident guest
+// pages. The caller unmaps the entire range on either failure.
+export fn wt_store_recycle(base: i64) -> i64 {
+    let span: i64 = 4328521728;
+    if store_protect(base,span,0) != 0 { return -1; }
+    return store_advise(base,span,4);
+}
+
 export fn wt_store_heap(size: i64) -> i64 { return alloc_buffer(size); }
 export fn wt_store_release(base: i64, size: i64) -> i64 { return free_buffer(base,size); }
 

@@ -748,6 +748,7 @@ root struct Store {
     mem_pages: SparsePage[>..<] = [],
     mem_buckets: i64[>..<] = [],
     total_mem_bytes: u64 = 0,
+    max_declared_memory_bytes: i64 = -1,
     has_concurrent_memory: bool = false,
 
     tables: TableInst[>..] = [],
@@ -861,6 +862,8 @@ root struct Store {
     async_fuel_interval: u64 = 0,
     budget_active: bool = false,
     epoch_deadline: i64 = -1,
+    native_epoch: i64 = 0,
+    native_epoch_node: u64 = 0,
 
     // Per-invocation source instruction fuel
     fuel_active: bool = false,
@@ -974,6 +977,7 @@ fn store_init(s: Store&, eng: const Engine&) {
     s.engine_id = eng.engine_id;
     s.features = eng.config.features;
     s.limits = eng.config.limits;
+    s.max_declared_memory_bytes = if eng.pool_limits.enabled { eng.pool_limits.max_memory_size } else { -1 };
     s.fuel_active = s.limits.has_fuel;
     s.fuel_remaining = s.limits.fuel;
 }
@@ -1433,6 +1437,10 @@ fn mem_fill(s: Store&, dest: u32, dst: u64, byte: u8, n: u64) -> wtype::Error {
 let SHARED_DIRECTORY_BYTES: u64 = (1 as u64) << 42;
 
 fn mem_alloc(s: Store&, mt: wtype::MemoryType) -> u32, wtype::Error {
+    if s.max_declared_memory_bytes != -1 {
+        let problem = pool_memory_error(s.max_declared_memory_bytes,mt);
+        if problem.len != 0 { return 0,wtype::err_new(wtype::ErrorKind.ResourceLimit,problem); }
+    }
     let page_limit = (0xffffffffffffffff as u64) >> mt.page_size_log2;
     if mt.limits.min > page_limit {
         return 0, wtype::err_new(wtype::ErrorKind.ResourceLimit, "memory allocation overflow");

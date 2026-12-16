@@ -26,8 +26,19 @@ instruction, host permissions and reuse of the Store. This option is off by defa
 The task shares the host address space. The key does not isolate shared memory,
 the GC heap, executable code or host resources. The [dd integration check](../../scripts/check_dd_workers.py)
 uses a Rust host with Goose-compiled guests and separately replays the pure Wasm
-worker on the Goose Store. It does not establish isolation of a deployed Goose
+worker on the Goose Store. An additional [snapshot exchange](../../scripts/check_dd_snapshot.py)
+passes the pure Wasm worker between dd and the Goose C API. These tests do
+not establish isolation of a deployed Goose
 host in `dd` or migration of a live Store across arbitrary host threads.
+
+In the Linux x64 Goose embedding, a [native pool](../development.md#native-pool-limits-and-epochs)
+can limit live core instances, memories and tables on one host thread.
+Only private unkeyed linear memory reservations can enter this pool.
+Returning one removes access to the entire reservation and discards its
+pages. The pool releases the mapping if either operation fails. A separate
+[epoch clock](../../src/wasi/store_epoch.goose) lets a host ticker interrupt
+registered Stores at different deadlines. Neither facility creates an OS
+process boundary or resets an existing guest instance.
 
 Standalone x64 and ARM64 programs consume the launcher's `--time-limit S` and
 `--stack-limit-mib N` options so subsequent options such as `--no-clock` take effect.

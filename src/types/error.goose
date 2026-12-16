@@ -25,6 +25,7 @@ enum TrapCode {
     NullReference,
     UnalignedAtomic,
     Other,
+    Interrupt,
 }
 
 enum ErrorContext {

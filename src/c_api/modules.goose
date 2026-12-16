@@ -5,6 +5,7 @@ import binary;
 import types.types;
 import decode.module;
 import runtime.digest;
+import runtime.pool_limits;
 import aot.serialized;
 import wasi.store_cache;
 import wasi.native;
@@ -164,9 +165,9 @@ fn map_module(mod: u64, data: const u8[:], image: waot::ModuleImage) -> const u8
     var code = waot::StoreCode {};
     if !descriptor(mod,raw,m,meta,code) { return "invalid native Store descriptor"; }
     if load(load(mod+MOD_ENGINE)+POOL) != 0 {
-        if meta.ctx_bytes > 67108864 { return "pool max_core_instance_size exceeded"; }
-        if wdec::mod_total_memories(m) > 4 { return "pool max_memories_per_module exceeded"; }
-        if wdec::mod_total_tables(m) > 4 { return "pool max_tables_per_module exceeded"; }
+        let pool = wrt::PoolModuleLimits { enabled: true, .. };
+        let problem = wrt::check_pool_module(pool,m,meta.ctx_bytes);
+        if problem.len != 0 { return problem; }
     }
     save(mod+MOD_MEMORIES,m.memories.len as u64);
     save(mod+MOD_TABLES,m.tables.len as u64);

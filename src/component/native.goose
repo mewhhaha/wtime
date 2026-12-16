@@ -65,7 +65,8 @@ fn release_native(inst: ComponentInstance&) {
         let _ = wwasi::native_store_release(inst.native_heap,wwasi::GC_RESERVE);
         inst.native_heap = 0;
     }
-    wwasi::release_memories(inst.native_memories);
+    wwasi::release_memories(inst.native_memories,inst.native_pool);
+    wwasi::return_native_slots(inst.native_pool,inst.native_held);
     inst.native_fields.clear();
 }
 
@@ -98,8 +99,12 @@ fn native_modules(eng: wrt::Engine&, inst: ComponentInstance&, bytes: const u8[:
         var m = wdec::Module {};
         var meta = waot::StoreMeta {};
         var code = waot::StoreCode {};
-        if !waot::store_descriptor(raw,elf,base as u64,desc,m,meta,code) || meta.ctx_bytes > 67108864 ||
-            !wwasi::native_tables_supported(m,meta,false,true) {
+        if !waot::store_descriptor(raw,elf,base as u64,desc,m,meta,code) {
+            return link_error("invalid native Store descriptor");
+        }
+        let problem = wrt::check_pool_module(eng.pool_limits,m,meta.ctx_bytes);
+        if problem.len != 0 { return link_error(problem); }
+        if meta.ctx_bytes > 67108864 || !wwasi::native_tables_supported(m,meta,false,true) {
             return link_error("invalid native Store descriptor");
         }
         let first = eng.canonical_ids.len;
@@ -426,7 +431,7 @@ fn bind_native<H>(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentInstance&, i
         if result == 255 { return runtime_error(record_native_exception(inst,pos)); }
         if result != 0 {
             if result == 0x7fff0001 && inst.error.kind != ComponentErrorKind.None { return inst.error; }
-            return component_error(ComponentErrorKind.Runtime,wwasi::native_trap(result));
+            return runtime_error(wwasi::native_error(result,wwasi::native_trap(result)));
         }
         return ComponentError {};
     }
@@ -474,15 +479,19 @@ fn bind_native_with<Prepare,Initialize>(eng: wrt::Engine&, s: wrt::Store&, inst:
     var tags: u32[>..] = [];
     let resolved = native_import_links(eng,s,inst,m,entry,refs,tables,memories,tags);
     if resolved.kind != ComponentErrorKind.None { return resolved; }
+    wwasi::check_capacity(inst.native_pool,m.memories.len,m.tables.len,message);
+    if message.len != 0 { return link_error(message); }
     let ready = wwasi::native_layout(m,meta,code,s,0,f,message,0,refs,true,inst.native_tail_bytes);
     if ready {
-        message.append(wwasi::map_memories(m,meta,s,f,pos,bounds,inst.native_memories,memories));
+        message.append(wwasi::map_memories(m,meta,s,f,pos,bounds,inst.native_memories,memories,inst.native_pool));
     }
     if !ready || message.len != 0 {
         // The next link can reuse this frame with a different layout.
         for i in extent { f[i] = 0; }
         return link_error(message);
     }
+    // Publish the charges with the frame, before calling an initializer.
+    wwasi::charge_native_slots(inst.native_pool,inst.native_held,m.memories.len,m.tables.len);
     // All frames in the same component use the first frame's wait queue.
     wwasi::put64(f,432,binary::u64le(f,wwasi::CTX+144)-((pos-inst.native_offsets[0]) as u64)+440);
     wwasi::put64(f,wwasi::CTX+40,binary::u64le(f,wwasi::CTX+144)+(bounds.floor as u64));
@@ -752,7 +761,7 @@ fn drive_native_export<H>(s: wrt::Store&, inst: ComponentInstance&, id: u32, bas
         return wtype::err_new(wtype::ErrorKind.ResourceLimit,str("maximum concurrent stacks limit of ",inst.fiber_pool.limit," reached"));
     }
     if result == 0x7fff0002 && s.budget.interrupt_word != 0 {
-        return wtype::err_new(wtype::ErrorKind.Host,wwasi::native_trap(result));
+        return wwasi::native_error(result,wwasi::native_trap(result));
     }
     if result == 0x7fff0001 && inst.error.kind != ComponentErrorKind.None {
         attach_callback_trace(inst,ex,pc);
@@ -767,12 +776,12 @@ fn drive_native_export<H>(s: wrt::Store&, inst: ComponentInstance&, id: u32, bas
                 let line = native_pc_trace(inst,i+1,poll.fault_pc);
                 if line.len != 0 { msg.append(line); break; }
             }
-            return wtype::err_new(wtype::ErrorKind.Host,msg);
+            return wwasi::native_error(result,msg);
         }
         format(msg,wwasi::native_trap(result),"\nwasm backtrace:\n    0: module[",ex.module_id,"]+0x");
         wwasi::store_hex(msg,ex.offset);
         format(msg," - func[",ex.func_index,"] \x60",inst.bindings.names[ex.name.start..ex.name.end],"\x60+0x0\n");
-        return wtype::err_new(wtype::ErrorKind.Host,msg);
+        return wwasi::native_error(result,msg);
     }
     var result_at = (output-layout.base) as i64;
     for i in func.host_results_len {
@@ -977,7 +986,7 @@ fn throw_native_values(inst: ComponentInstance&, tag: u32, values: const wtype::
     }
     var fibers = native_fibers(inst);
     let result = wwasi::fiber_throw(fibers,inst.native_frames[inst.native_offsets[index]..],tag,data);
-    if result != 255 { return wtype::err_new(wtype::ErrorKind.Host,wwasi::native_trap(result as i64)); }
+    if result != 255 { return wwasi::native_error(result as i64,wwasi::native_trap(result as i64)); }
     return wtype::err_ok();
 }
 

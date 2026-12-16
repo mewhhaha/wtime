@@ -726,6 +726,65 @@ fn compile_shared(engine: &Engine, wasm: impl AsRef<[u8]>, policy: StoreContextR
         run_selection(binary, host, env, ("nested_roots", "incremental_roots", "incremental_adapter", "integer_leaves",
                       "goose_caller_rust_callee", "goose_caller_goose_callee", "configured_calls", "profile_order",
                       "custom_module_versions"))
+    return libs["wtime_aot_host"]
+
+
+def compare_pool_limits(host, tmp, goosew, bootstrap, runner, lib):
+    source = Path(__file__).resolve().parents[1] / "tests/fixtures/precompiled/pool_limits.rs.in"
+    oracle = tmp / "pool-receiver"
+    subprocess.run(["rustc", "--edition=2024", source, "--crate-name", "pool_receiver",
+                    "-L", f"dependency={lib.parent}", "--extern", f"wtime_aot_host={lib}",
+                    "-o", oracle], cwd=host, check=True)
+    binary = build_linux_test(tmp, "pool_limits", goosew, bootstrap)
+    cases = {
+        "memory": ["(memory 1 3)", "(memory 1 4)", "(memory 0)", '(import "m" "a" (memory 0 4))'],
+        "small": ["(memory 0 3 (pagesize 1))", "(memory 0 4 (pagesize 1))", "(memory 0 1)"],
+        "table": ["(table 1 2 funcref)", "(table 1 3 funcref)", "(table 1 funcref)",
+                  '(import "m" "t" (table 1 2 funcref))'],
+        "counts": ['(import "m" "a" (memory 0 1)) (memory 0 1)',
+                   '(import "m" "t" (table 0 1 funcref)) (table 0 1 funcref)'],
+        "context": [""],
+    }
+    for mode, declarations in cases.items():
+        images = []
+        for i, declaration in enumerate(declarations):
+            wat = tmp / f"pool-{mode}-{i}.wat"
+            wasm, image = wat.with_suffix(".wasm"), wat.with_suffix(".cwasm")
+            wat.write_text(f"(module {declaration})")
+            subprocess.run([runner.with_name("wtime-conformance"), "encode", wat, "-o", wasm], check=True)
+            subprocess.run([runner, "compile", wasm, "-o", image], check=True, timeout=30)
+            images.append(image)
+        expected = subprocess.check_output([oracle, mode, *images], timeout=30)
+        actual = subprocess.check_output([binary, "--allow-files", tmp, "--", mode, *images], timeout=30)
+        count = 1 if mode in ("memory", "small", "table") else 0
+        assert expected.splitlines().count(b"ok") == count, (mode, expected)
+        assert actual == expected and len(actual.splitlines()) == len(images), (mode, expected, actual)
+    print(f"Matched {sum(map(len, cases.values()))} pooled native admission decisions and diagnostics")
+
+
+def replay_boundary_modules(host, tmp, goosew, bootstrap, runner):
+    source = (host / "tests/security_host_boundary.rs").read_text()
+    reference = host.parents[1] / "wtime-component-host"
+    subprocess.run(["cargo", "build", "--locked", "--bin", "wtime-run"], cwd=reference, check=True)
+    rust = reference / "target/debug/wtime-run"
+    for test, name, flags in (
+        ("pool_reuse", "pooling_reuses_scrubbed_linear_memory_slots_and_enforces_limits", []),
+        ("native_epoch", "epoch_interruption_preempts_live_native_loop_and_blocks_until_raised", ["--epoch"]),
+    ):
+        case = source.split(f"fn {name}()", 1)[1].split("\n}", 1)[0]
+        module, = re.findall(r'r#"(.*?)"#', case, re.S)
+        if test == "pool_reuse":
+            # Drive the two host growth steps through an extra guest export.
+            module = module.rstrip()[:-1] + ' (func (export "grow") (param i32) (result i32) local.get 0 memory.grow))'
+        wat, wasm = (tmp / f"{test}.{suffix}" for suffix in ("wat", "guest.wasm"))
+        wat.write_text(module)
+        subprocess.run([runner.with_name("wtime-conformance"), "encode", wat, "-o", wasm], check=True)
+        binary = build_linux_test(tmp, test, goosew, bootstrap, memory_views=test == "native_epoch")
+        for label, producer in (("Rust", rust), ("Goose", runner)):
+            image = tmp / f"{test}-{label}.cwasm"
+            subprocess.run([producer, "compile", *flags, wasm, "-o", image], check=True, timeout=30)
+            print(f"Replaying {name} with {label} image on Goose Store", flush=True)
+            subprocess.run([binary, "--allow-files", tmp, "--", image], check=True, timeout=30)
 
 
 def check_native_poll(host, tmp, goosew, bootstrap, compiler, runner):
@@ -812,7 +871,9 @@ if __name__ == "__main__":
         compare(host, runner, Path(work).resolve(), "prepared_snapshot", ())
         compare(host, runner, Path(work).resolve(), "security_gc_val_snap", ())
         compiler = build_test(Path(work).resolve(), "store_compile", args.goosew, args.wtime_aot)
-        compare(host, runner, Path(work).resolve(), "security_host_boundary", (), embedding=compiler)
+        lib = compare(host, runner, Path(work).resolve(), "security_host_boundary", (), embedding=compiler)
+        compare_pool_limits(host, Path(work).resolve(), args.goosew, args.wtime_aot, runner, lib)
+        replay_boundary_modules(host, Path(work).resolve(), args.goosew, args.wtime_aot, runner)
         for suite in ("fast_compile", "join_allocation", "short_trap_guards", "stack_switching", *PLACEMENT_CASES):
             compare(host, runner, Path(work).resolve(), suite, (), embedding=compiler)
         snapshot = build_test(Path(work).resolve(), "host_snapshot", args.goosew, args.wtime_aot)

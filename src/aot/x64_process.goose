@@ -19,7 +19,7 @@ fn process_import(name: const u8[:]) -> bool {
         name == "wt_blob_open" || name == "wt_blob_input" || name == "wt_blob_put" || name == "wt_blob_take" || name == "wt_blob_close" ||
         name == "wt_view" || name == "wt_view_atomic" || name == "wt_view_wait" || name == "wt_view_group_wait" || name == "wt_view_spawn" || name == "wt_view_join" ||
         name == "wt_store_cpu" || name == "wt_store_image" || name == "wt_store_release" ||
-        name == "wt_store_heap" || name == "wt_store_discard" || name == "wt_store_frame" || name == "wt_store_enter" || name == "wt_store_memory" ||
+        name == "wt_store_recycle" || name == "wt_store_heap" || name == "wt_store_discard" || name == "wt_store_frame" || name == "wt_store_enter" || name == "wt_store_memory" ||
         name == "wt_store_sync" || name == "wt_store_sync_page" || name == "wt_pool" || name == "wt_parallelism" ||
         name == "wt_shutdown_fd" || name == "wt_shutdown_control" || name == "wt_cancel_worker" ||
         name == "wt_request_worker" || name == "wt_socket" || name == "wt_reactor" || name == "wt_send" || name == "wt_recv" ||

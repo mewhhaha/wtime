@@ -207,6 +207,12 @@ fn run_core_image(eng: wrt::Engine&, request: CommandLane, raw: const u8[:], fil
     var code = waot::StoreCode {};
     var status: i32 = 1;
     if waot::store_descriptor(raw,elf,base as u64,desc,m,meta,code) {
+        let problem = wrt::check_pool_module(eng.pool_limits,m,meta.ctx_bytes);
+        if problem.len != 0 {
+            error.append(problem);
+            let _ = native_store_release(base,raw.len);
+            return 1;
+        }
         var lane = request;
         var group: u8[>..] = [];
         var image: u8[>..] = [];

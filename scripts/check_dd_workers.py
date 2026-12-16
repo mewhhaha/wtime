@@ -89,6 +89,36 @@ def replay_worker(tmp, compiler, goosew, bootstrap, require_keys):
         subprocess.run([*command, "--require-mpk"], check=True, timeout=30)
 
 
+def add_exchange(root):
+    # Copy the actual request/wake flow. Keep dd's original tests untouched.
+    path = root / "crates/dd_v8/tests/hibernation.rs"
+    src = path.read_text()
+    case = src.split("fn " + CASES[0] + "() {", 1)[1].split("\n}", 1)[0]
+    marker = '    let hib_bytes = inst.hibernate().expect("hibernate pure wasm");'
+    assert case.count(marker) == case.count('b"2T:beta"') == 1
+    case = case.replace(marker, marker + '''
+    let root = std::path::PathBuf::from(std::env::var_os("WTIME_DD_WORK").unwrap());
+    std::fs::write(root.join("in.ddpw"), hib_bytes).unwrap();
+    let result = std::process::Command::new("python3").arg("-B")
+        .arg(std::env::var_os("WTIME_DD_BRIDGE").unwrap()).arg(&root).status().unwrap();
+    assert!(result.success());
+    let hib_bytes = std::fs::read(root.join("out.ddpw")).unwrap();''')
+    case = case.replace('b"2T:beta"', 'b"3T:beta"')
+    path.write_text(src + "\n#[test]\nfn goose_snapshot_exchange() {" + case + "\n}\n")
+
+
+def exchange(root, binary, tmp, compiler):
+    work = tmp / "exchange"
+    work.mkdir()
+    bridge = Path(__file__).with_name("check_dd_snapshot.py").resolve()
+    env = dict(os.environ, WTIME_DD_COMPILER=str(compiler), WTIME_DD_WORK=str(work),
+               WTIME_DD_BRIDGE=str(bridge))
+    env.pop("WTIME_DD_REQUIRE_MPK", None)
+    subprocess.run([binary, "--exact", "goose_snapshot_exchange", "--nocapture"],
+                   cwd=root / "crates/dd_v8", env=env, check=True, timeout=180)
+    assert (work / "out.ddpw").is_file()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("checkout", type=Path, help="Trusted local Git checkout of dd")
@@ -107,6 +137,7 @@ def main():
         target = tmp / "target"
         verify(root, test_binary(root, target), tmp / "stock")
         adapter(root)
+        add_exchange(root)
         goosew, bootstrap = build.find_goosew(None), build.find_prev_wtime_aot(None)
         compiler = build_test(tmp, "store_compile", goosew, bootstrap)
         binary = test_binary(root, target)
@@ -114,6 +145,7 @@ def main():
         if args.require_mpk:
             verify(root, binary, tmp / "goose-mpk", compiler, True)
         replay_worker(tmp, compiler, goosew, bootstrap, args.require_mpk)
+        exchange(root, binary, tmp, compiler)
 
 
 if __name__ == "__main__":
