@@ -1230,6 +1230,16 @@ Four original Rust tests run through the [Goose native linker client](../src/tes
 
 The [Linux x64 C library](../src/c_api/fibers.goose) stores continuation metadata privately in the instance slot between calls. It uses the same scheduler as the native command runner. With either compiler’s images, both C libraries passed all 28 scalar calls and the [lifetime test](../tests/fixtures/c-api/continuation-lifetime.wat). The test suspends on two Stores, binds arguments in separate calls, checks that a handle can only be consumed once and tears down one Store with a live stack before resuming the other.
 
+The [continuation comparison](../scripts/check_native_continuations.py) also
+passes live C Store handles between two Linux threads. The source thread
+waits until the destination thread returns before accessing that Store
+again. Both producers and both C hosts preserve parked guest continuations,
+return 42 and 132 after binding on another thread, report a consumed handle
+on a repeated resume and reclaim an abandoned continuation. This covers
+exclusive handoff between completed calls. Rust `CallAsync` is thread-bound.
+The Goose component host still keeps its linker and key leases on the owner
+thread throughout the lifetime of a Store.
+
 With a two-stack pool, the C libraries reject a third nested stack and a second Store attempting to use both occupied slots. Both resume the original pair to 42 and return capacity on Store teardown. The trusted Goose client checks the same guest across an idle collection. A second guest performs 1,000 yields twice with a 64 KiB stack. Each call leaves zero active stacks and one reusable mapping. The client verifies that all guest bytes and both transfer buffers are clear, apart from the two free-list words that are reset on checkout.
 
 Four additional calls from two original Rust fixtures exercise partial application, host callbacks and throwing a managed object into a suspended function. Both libraries produced the expected values and five callback events. The C callback records requests for collection. The public C API has no way to force a collection. Direct provider links with continuations remain open.

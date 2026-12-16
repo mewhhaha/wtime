@@ -1,6 +1,7 @@
 """Run locked stack-switching scripts through both compilers on both x64 Stores."""
 import argparse
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 import ctypes as c
 from hashlib import sha256
 import json
@@ -9,6 +10,7 @@ import re
 import struct
 import subprocess
 import tempfile
+import threading
 
 from test import build_linux_test
 from check_native_descriptors import encode_script
@@ -493,7 +495,7 @@ def c_pool(library, image):
     print(f"{library}: shared stack limit, unwind, resume and abandonment passed")
 
 
-def c_lifetime(library, image):
+def c_lifetime(library, image, worker=None):
     """Interleave two Stores, rebind a suspended handle and abandon a live stack."""
     lib = bindings(library)
     err = c.c_void_p()
@@ -523,17 +525,27 @@ def c_lifetime(library, image):
             assert instances[-1], message(lib, err)
         call(0, "park", 37)
         call(1, "park", 9)
-        call(1, "bind", 123)
-        call(0, "bind", 5)
+        # Move exclusive ownership only between completed calls. A
+        # suspended guest handle survives the move. A pending host
+        # future would instead have to stay on its polling thread.
+        def transfer(*args, **kwargs):
+            if worker is None:
+                call(*args, **kwargs)
+                return
+            assert worker.submit(threading.get_native_id).result() != threading.get_native_id()
+            worker.submit(call, *args, **kwargs).result(timeout=30)
+
+        transfer(1, "bind", 123)
+        transfer(0, "bind", 5)
         call(0, "finish", result=42)
-        call(0, "finish", trap="continuation already consumed")
+        transfer(0, "finish", trap="continuation already consumed")
         call(0, "park", 99)
         call(0, "bind", 8)
         lib.wtime_instance_delete(instances[0])
         instances[0] = None
         lib.wtime_store_delete(stores[0])
         stores[0] = None
-        call(1, "finish", result=132)
+        transfer(1, "finish", result=132)
     finally:
         for instance in instances:
             lib.wtime_instance_delete(instance)
@@ -541,7 +553,8 @@ def c_lifetime(library, image):
             lib.wtime_store_delete(store)
         lib.wtime_module_delete(mod)
         lib.wtime_engine_delete(engine)
-    print(f"{library}: suspended and bound continuations survived interleaved calls and Store teardown")
+    mode = "thread handoff" if worker else "single thread"
+    print(f"{library} ({mode}) passed interleaved calls, suspended and bound continuations and Store teardown")
 
 
 if __name__ == "__main__":
@@ -581,6 +594,9 @@ if __name__ == "__main__":
                     other[key] = f"instantiate\t{saved}"
             for library in libraries:
                 c_calls(library, cases)
-                c_lifetime(library, fixtures["lifetime"].with_suffix(".cwasm").read_bytes())
+                lifetime = fixtures["lifetime"].with_suffix(".cwasm").read_bytes()
+                c_lifetime(library, lifetime)
+                with ThreadPoolExecutor(max_workers=1) as worker:
+                    c_lifetime(library, lifetime, worker)
                 c_callbacks(library, fixtures)
                 c_pool(library, fixtures["pool"].with_suffix(".cwasm").read_bytes())
