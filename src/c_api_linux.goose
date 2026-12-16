@@ -1,5 +1,6 @@
-// Load the canonical adapters before the C entrypoints. With goosew
-// v2026.6-2, checking them transitively took over three times as long.
+// Load the collector and canonical adapters before the C entrypoints.
+// Checking these transitively is expensive with goosew v2026.6-2.
+import wasi.store_collect;
 import component.canonical;
 import c_api.components;
 import c_api.instances;

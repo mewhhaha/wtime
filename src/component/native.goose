@@ -52,6 +52,7 @@ fn release_native(inst: ComponentInstance&) {
     inst.exception_records.clear();
     inst.exception_owner = 0;
     inst.native_pins.clear();
+    inst.native_weak.clear();
     inst.native_structs.clear();
     inst.native_layouts.clear();
     inst.gc_layouts.clear();
@@ -132,7 +133,7 @@ fn native_modules(eng: wrt::Engine&, inst: ComponentInstance&, bytes: const u8[:
     if gc {
         inst.native_overflow = 64*eng.canonical_parents.len;
         let descriptors = inst.native_overflow+extra;
-        budget -= descriptors+wwasi::GC_RESERVE;
+        budget -= descriptors+wwasi::GC_INITIAL;
         if budget < 0 { return link_error("native Store type limit exceeded"); }
         for i in descriptors/4096 { inst.native_descriptors.append(zeros); }
         inst.native_descriptors.append(zeros[..descriptors%4096]);
@@ -163,6 +164,7 @@ fn native_modules(eng: wrt::Engine&, inst: ComponentInstance&, bytes: const u8[:
     // A Goose byte arena may begin on an eight-byte boundary. Reserve
     // alignment space before publishing pointers, then keep every frame
     // (including the context's vector scratch area) aligned to 16 bytes.
+    if gc { inst.native_heap_cap = budget-size-slots*ROOT_STACK+wwasi::GC_INITIAL; }
     let bytes_needed = size+slots*ROOT_STACK+15;
     for i in bytes_needed/4096 { inst.native_frames.append(zeros); }
     inst.native_frames.append(zeros[..bytes_needed%4096]);
@@ -192,7 +194,7 @@ fn native_types(inst: ComponentInstance&, id: i64,
     if inst.native_heap != 0 {
         let desc = wwasi::native_store_frame(inst.native_descriptors);
         if desc <= 0 { return link_error("missing native type descriptors"); }
-        wwasi::native_gc_space(f,inst.native_heap as u64);
+        wwasi::native_gc_space(f,inst.native_heap as u64,inst.native_heap_cap);
         if inst.native_cursor != 0 { wwasi::put64(f,0,inst.native_cursor); }
         wwasi::put64(f,112,desc as u64);
         if !inst.native_modules[id].described {
@@ -417,7 +419,10 @@ fn bind_native<H>(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentInstance&, i
         // Native init applies data and element segments and runs the core
         // start function once. It may call a previously linked module.
         let previous = inst.native_active;
-        if inst.native_heap != 0 && inst.native_cursor == 0 { inst.native_cursor = binary::u64le(f,0); }
+        if inst.native_heap != 0 && inst.native_cursor == 0 {
+            inst.native_cursor = binary::u64le(f,0);
+            inst.native_limit = binary::u64le(f,8);
+        }
         activate_native(inst,index);
         inst.native_busy[index] = true;
         fn get_fibers() -> wwasi::FiberStore { return native_fibers(inst); }
@@ -487,9 +492,12 @@ fn bind_native_with<Prepare,Initialize>(eng: wrt::Engine&, s: wrt::Store&, inst:
     // A prepared component may never be instantiated. Only take a heap
     // after admission, before publishing any pointers into the frame.
     if inst.native_needs_heap && inst.native_heap == 0 {
+        if s.limits.max_gc_bytes < inst.native_heap_cap { inst.native_heap_cap = s.limits.max_gc_bytes; }
+        if inst.native_heap_cap <= 0 { return link_error("native Store heap limit exceeded"); }
         let heap = wwasi::take_native_heap(inst.native_pool);
         if heap <= 0 { return link_error("failed to reserve native managed heap"); }
         inst.native_heap = heap;
+        inst.native_weak_limit = s.limits.max_gc_mark_work;
     }
     let ready = wwasi::native_layout(m,meta,code,s,0,f,message,0,refs,true,inst.native_tail_bytes);
     if ready {
@@ -654,9 +662,15 @@ fn activate_native(inst: ComponentInstance&, index: i64) {
     // Hand the bump pointer to the next stack on every transition.
     if inst.native_heap != 0 {
         if inst.native_active >= 0 {
-            inst.native_cursor = binary::u64le(inst.native_frames,inst.native_offsets[inst.native_active]);
+            let at = inst.native_offsets[inst.native_active];
+            inst.native_cursor = binary::u64le(inst.native_frames,at);
+            inst.native_limit = binary::u64le(inst.native_frames,at+8);
         }
-        if index >= 0 { wwasi::put64(inst.native_frames,inst.native_offsets[index],inst.native_cursor); }
+        if index >= 0 {
+            let at = inst.native_offsets[index];
+            wwasi::put64(inst.native_frames,at,inst.native_cursor);
+            wwasi::put64(inst.native_frames,at+8,inst.native_limit);
+        }
     }
     inst.native_active = index;
     if index < 0 || !inst.native_cross_calls { return; }
@@ -837,7 +851,7 @@ fn drive_native_export<H>(s: wrt::Store&, inst: ComponentInstance&, id: u32, bas
 }
 
 fn native_trace(inst: ComponentInstance&) -> wwasi::NativeTrace {
-    return wwasi::NativeTrace { inst.gc_layouts,inst.gc_tags,inst.gc_fields,inst.gc_roots,inst.gc_images,inst.gc_maps,inst.native_pins };
+    return wwasi::NativeTrace { inst.gc_layouts,inst.gc_tags,inst.gc_fields,inst.gc_roots,inst.gc_images,inst.gc_maps,inst.native_pins,&inst.native_weak };
 }
 
 fn native_fibers(inst: ComponentInstance&) -> wwasi::FiberStore {
@@ -850,7 +864,7 @@ fn native_fibers(inst: ComponentInstance&) -> wwasi::FiberStore {
 
 // A host import may request a full collection while its caller is parked.
 // Use the active frame's cursor until activate_native hands it back.
-fn collect_native_caller(inst: ComponentInstance&, poll: wwasi::NativePoll = wwasi::NativePoll {}) -> wtype::Error {
+fn collect_native_caller(inst: ComponentInstance&, poll: wwasi::NativePoll = wwasi::NativePoll {}, host_request: u64 = 0) -> wtype::Error {
     let index = inst.native_active;
     if index < 0 || index >= inst.native_busy.len || !inst.native_busy[index] {
         return wtype::err_new(wtype::ErrorKind.Host,"no active native caller");
@@ -859,7 +873,7 @@ fn collect_native_caller(inst: ComponentInstance&, poll: wwasi::NativePoll = wwa
     var trace = native_trace(inst);
     var fs = native_fibers(inst);
     let site = if poll.pending_debit != 0 { wwasi::CollectionSite.Fuel } else { wwasi::CollectionSite.Callback };
-    if wwasi::collect_native(trace,inst.native_frames,inst.native_offsets[index],wwasi::GC_HEAP_BYTES,fs,site) != 0 {
+    if wwasi::collect_native(trace,inst.native_frames,inst.native_offsets[index],fs,site,host_request) != 0 {
         return wtype::err_new(wtype::ErrorKind.Host,"native collection failed");
     }
     return wtype::err_ok();
@@ -874,11 +888,11 @@ fn collect_native_store(inst: ComponentInstance&) -> wtype::Error {
     if inst.native_layouts.len == 0 || (inst.native_heap == 0 && inst.fiber_handles.len == 0) { return wtype::err_ok(); }
     var trace = native_trace(inst);
     var fs = native_fibers(inst);
-    let capacity = if inst.native_heap == 0 { 0 } else { wwasi::GC_HEAP_BYTES };
     let first = inst.native_offsets[0];
     wwasi::put64(inst.native_frames,first,inst.native_cursor);
+    wwasi::put64(inst.native_frames,first+8,inst.native_limit);
     var e = wwasi::Evacuation {};
-    if wwasi::compact_native(trace,inst.native_frames,first,capacity,fs,wwasi::CollectionSite.Idle,e) != 0 {
+    if wwasi::compact_native(trace,inst.native_frames,first,fs,wwasi::CollectionSite.Idle,e) != 0 {
         return wtype::err_new(wtype::ErrorKind.Host,"native collection failed");
     }
     inst.native_cursor = binary::u64le(inst.native_frames,first);
@@ -1062,6 +1076,53 @@ fn native_struct_type(inst: const ComponentInstance&, slot: i64) -> i64 {
     return (word>>3) as i64;
 }
 
+// Accept scoped numeric struct roots only. Never expose a movable
+// address to the host. A recycled slot gets a distinct identity.
+struct NativeWeakHandle {
+    slot: i64 = -1,
+    id: u64 = 0,
+}
+
+var next_native_weak: u64 = 1;
+
+fn native_weak_edge(inst: ComponentInstance&, owner: i64, key: i64, value: i64 = -1) -> NativeWeakHandle, wtype::Error {
+    if native_struct_type(inst,owner) < 0 || native_struct_type(inst,key) < 0 ||
+        (value != -1 && native_struct_type(inst,value) < 0) {
+        return NativeWeakHandle {},wtype::err_new(wtype::ErrorKind.Host,"invalid weak reference operands");
+    }
+    var slot = inst.native_weak.len;
+    for edge,i in inst.native_weak {
+        if edge.id == 0 { slot = i; break; }
+    }
+    if slot >= inst.native_weak_limit || slot >= 0x7fffffff || next_native_weak == 0 {
+        return NativeWeakHandle {},wtype::err_new(wtype::ErrorKind.ResourceLimit,"weak reference limit");
+    }
+    if slot == inst.native_weak.len { inst.native_weak.push(wwasi::NativeWeakEdge {}); }
+    let id = next_native_weak;
+    next_native_weak += 1;
+    let ptr: u64 = if value == -1 { 0 } else { inst.native_pins[value] };
+    inst.native_weak[slot] = wwasi::NativeWeakEdge { id,inst.native_pins[owner],inst.native_pins[key],ptr };
+    return NativeWeakHandle { slot,id },wtype::err_ok();
+}
+
+fn native_weak_live(inst: const ComponentInstance&, h: NativeWeakHandle) -> bool {
+    return h.id != 0 && h.slot >= 0 && h.slot < inst.native_weak.len && inst.native_weak[h.slot].id == h.id;
+}
+
+fn remove_native_weak(inst: ComponentInstance&, h: NativeWeakHandle) {
+    if native_weak_live(inst,h) { inst.native_weak[h.slot] = wwasi::NativeWeakEdge {}; }
+}
+
+fn with_native_weak<Use>(inst: ComponentInstance&, h: NativeWeakHandle) -> bool, wtype::Error {
+    if !native_weak_live(inst,h) { return false,wtype::err_ok(); }
+    let edge = inst.native_weak[h.slot];
+    let slot = inst.native_pins.len;
+    inst.native_pins.push(if edge.value != 0 { edge.value } else { edge.key });
+    let err = Use(slot);
+    inst.native_pins.resize(slot,0);
+    return true,err;
+}
+
 fn native_struct_field(inst: const ComponentInstance&, slot: i64, index: i64) -> wtype::Value, bool {
     let id = native_struct_type(inst,slot);
     if id < 0 || id >= inst.native_structs.len { return wtype::Value {},false; }
@@ -1104,9 +1165,10 @@ fn with_native_struct<Use>(inst: ComponentInstance&, id: i64, fields: const wtyp
     }
     let at = inst.native_offsets[index];
     var ptr = binary::u64le(inst.native_frames,at);
-    let limit = binary::u64le(inst.native_frames,at+8);
+    var limit = binary::u64le(inst.native_frames,at+8);
     if ptr+(size as u64) > limit {
-        let err = collect_native_caller(inst);
+        let err = collect_native_caller(inst,wwasi::NativePoll {},size as u64);
+        limit = binary::u64le(inst.native_frames,at+8);
         if !wtype::err_is_ok(err) { return err; }
         ptr = binary::u64le(inst.native_frames,at);
     }

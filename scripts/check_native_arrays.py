@@ -11,6 +11,7 @@ import struct
 import subprocess
 import tempfile
 
+from check_native_snapshots import c_snapshots
 from check_native_scalars import ROOT, bindings, message, replay
 
 # These hash-locked scripts use a single-line invocation syntax. Restrict
@@ -157,13 +158,18 @@ def check_collections(tmp, conf, libraries):
                          "action": {"type": "invoke", "field": field, "args": args},
                          "text": "allocation too large", "expected": expected})
 
-    for name in ("gc-roots", "gc-moving", "gc-continuation"):
+    for name in ("gc-roots", "gc-moving", "gc-continuation", "gc-growth"):
         wasm = tmp / f"{name}.wasm"
         subprocess.run([conf, "encode", ROOT / "tests/fixtures/c-api" / f"{name}.wat", "-o", wasm], check=True)
         commands.append({"type": "module", "filename": wasm.name, "line": len(commands)+1})
         if name == "gc-roots":
             for n in (1200000, 20000):
                 invoke("run", [{"type": "i32", "value": str(n)}], [{"type": "i32", "value": str(2*n+44)}])
+        elif name == "gc-growth":
+            for size in (5 << 20, 10 << 20, 65536):
+                invoke("grow", [{"type": "i32", "value": str(size)}], [{"type": "i32", "value": "42"}])
+                invoke("oversized", trap=True)
+                invoke("check", expected=[{"type": "i32", "value": "5"}])
         elif name == "gc-continuation":
             for a, b in ((37, 5), (9, 123)):
                 invoke("park", [{"type": "i32", "value": str(a)}])
@@ -185,7 +191,7 @@ def check_collections(tmp, conf, libraries):
         assert engine, message(lib, err)
         try:
             counts = replay(lib, engine, file, images, load=load)
-            assert counts["passed"] == 15 and not counts["failures"], (path, counts)
+            assert counts["passed"] == 24 and not counts["failures"], (path, counts)
         finally:
             lib.wtime_engine_delete(engine)
 
@@ -194,6 +200,7 @@ def check_collections(tmp, conf, libraries):
         exercise(compiler, images, False)
         for host in libraries:
             exercise(host, images, True)
+        c_snapshots([libraries[0], libraries[-1]], images[tmp / "gc-growth.wasm"], "gc-growth")
     print("Moving GC passed for nested roots, exceptions, suspended stacks, bound arguments and allocation recovery")
 
 

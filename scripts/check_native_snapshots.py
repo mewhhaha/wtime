@@ -264,6 +264,22 @@ def c_snapshots(libraries, image, case, decoy=None):
             print("Both hosts restored a cyclic graph with 520 aliases and rejected a mismatched card index")
             return
 
+        if case == "gc-growth":
+            # Restore a live object larger than the recipient's initial
+            # heap, then force another collection on the restored Store.
+            left, right = clients
+            for source, target in ((left, right), (right, left)):
+                call(*source, b"grow", 42, 10 << 20)
+                wire = capture(*source[:2])
+                assert struct.unpack_from("<I", wire, 25)[0] >= 10 << 20
+                problem = restore(target, wire)
+                assert problem is None, problem
+                call(*target, b"check", 5)
+                call(*target, b"grow", 42, 12 << 20)
+                call(*target, b"check", 5)
+            print("Both Stores restored a 10 MiB live array and grew again")
+            return
+
         if case == "managed":
             for client in clients:
                 call(*client, b"setup")

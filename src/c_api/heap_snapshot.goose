@@ -166,9 +166,9 @@ fn stage_heap(h: HeapImage&, fs: wwasi::FiberStore&, m: const wdec::Module&,
     var images: wwasi::TraceImage[>..] = [];
     var maps: u8[>..] = [];
     var pins: u64[>..] = [];
-    var trace = wwasi::NativeTrace { layouts,tags,fields,roots,images,maps,pins };
+    var trace = wwasi::NativeTrace { layouts,tags,fields,roots,images,maps,pins,null };
     wwasi::trace_register(trace,m,meta,code,meta.canon,0,bounds.tables,bounds.elements);
-    let base = load(frame+8)-(wwasi::GC_HEAP_BYTES as u64);
+    let base = wwasi::gc_base(load(frame+16),load(frame+24),load(frame+48));
     if capture {
         var mirror: u8[>..] = [];
         mirror.resize(bounds.elements+(meta.elem_bytes as i64),0);

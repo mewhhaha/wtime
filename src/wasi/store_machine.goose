@@ -173,10 +173,11 @@ fn native_tables_supported(m: const wdec::Module&, meta: const waot::StoreMeta&,
     return true;
 }
 
-// Managed allocations are local to the Store frame. Leave room to select
-// an 8 MiB region wholly within one 8 GiB compressed-reference window.
-let GC_HEAP_BYTES: i64 = 8388608;
-let GC_RESERVE: i64 = 2*GC_HEAP_BYTES+16;
+// Reserve virtual addresses separately from the native stack. Twice
+// the maximum plus padding always fits one contiguous heap within an
+// 8 GiB compressed-reference window, even across a window boundary.
+let GC_INITIAL: i64 = 4194304;
+let GC_RESERVE: i64 = 2*GC_HEAP_BYTES+4096;
 
 fn native_gc_extra(m: const wdec::Module&) -> i64 {
     var bytes: i64 = 0;
@@ -223,27 +224,29 @@ fn native_bounds(m: const wdec::Module&, meta: const waot::StoreMeta&, shared: b
     let tags = limit;
     limit += 4*(m.imported_tags+m.tags.len);
     let elements = (limit+15)& -16;
-    let tail = elements+(((meta.elem_bytes as i64)+15)& -16)+(if meta.gc && !shared { GC_RESERVE } else { 0 });
+    let tail = elements+(((meta.elem_bytes as i64)+15)& -16);
     let floor = tail+(if local > peer_tail { local } else { peer_tail })+waot::STORE_CALL_BYTES;
     return FrameBounds { canon,refs,funcs,hosts,memories,tables,tags,elements,tail,floor,floor+STACK_BYTES+16 };
 }
 
-fn native_gc_space(f: u8[:], address: u64) {
+fn native_gc_space(f: u8[:], address: u64, budget: i64) {
+    let cap = (if budget < GC_HEAP_BYTES { budget } else { GC_HEAP_BYTES }) as u64;
+    let initial = if cap < (GC_INITIAL as u64) { cap } else { GC_INITIAL as u64 };
     // Compressed reference zero is reserved for null. A nonzero
     // pointer is encoded as the low 32 bits of address >> 1.
     let mask: u64 = 0x1ffffffff;
     var start = (address+15)&0xfffffffffffffff8;
     if (start&mask) == 0 { start += 8; }
-    if (start&mask)+(GC_HEAP_BYTES as u64) > mask {
+    if (start&mask)+cap > mask {
         start = (start|mask)+9;
     }
     put64(f,0,start);
-    put64(f,8,start+(GC_HEAP_BYTES as u64));
+    put64(f,8,start+initial);
     put64(f,16,start&0xfffffffe00000000);
     // any.convert_extern checks this span relative to the compressed
     // reference base. Allocation is still bounded by the limit at +8.
-    put64(f,24,(start&mask)+(GC_HEAP_BYTES as u64));
-    put64(f,48,GC_HEAP_BYTES as u64);
+    put64(f,24,(start&mask)+cap);
+    put64(f,48,cap);
 }
 
 // The compiled image indexes header words by local slot. The header's
@@ -290,7 +293,7 @@ fn native_type_map(m: const wdec::Module&, meta: const waot::StoreMeta&, ids: co
 
 fn native_layout(m: const wdec::Module&, meta: const waot::StoreMeta&, code: const waot::StoreCode&,
     s: const wrt::Store&, memory: i64, f: u8[:], error: u8[>..]&, external_frame: i64 = 0,
-    linked: const u64[:] = [], shared: bool = false, peer_tail: i64 = 0) -> bool {
+    linked: const u64[:] = [], shared: bool = false, peer_tail: i64 = 0, heap: i64 = 0) -> bool {
     if shared && linked.len != m.imported_funcs+m.imported_globals {
         error.append("invalid native component links");
         return false;
@@ -336,7 +339,11 @@ fn native_layout(m: const wdec::Module&, meta: const waot::StoreMeta&, code: con
             put64(f,CTX+192,meta.elem_bytes);
         }
         if !shared {
-            native_gc_space(f,elements+meta.elem_bytes);
+            if heap <= 0 || s.limits.max_gc_bytes <= 0 {
+                error.append("failed to reserve native managed heap");
+                return false;
+            }
+            native_gc_space(f,heap as u64,s.limits.max_gc_bytes);
             let at = canon+8*(meta.canon_count as i64);
             let descs = base+(at as u64);
             put64(f,112,descs);
@@ -1036,7 +1043,7 @@ fn native_call_with_error<GetFibers,H>(frames: u8[>..]&, begin: i64, end: i64, s
             }
         } else if result == -4 {
             var fibers = GetFibers();
-            let status = collect_native(trace,frames[..],begin,GC_HEAP_BYTES,fibers);
+            let status = collect_native(trace,frames[..],begin,fibers);
             put64(frames[begin..end],336,status);
         }
         else if result == -2 { put64(frames[begin..end],336,native_grow(frames,begin,s,memories)); }

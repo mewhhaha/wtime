@@ -35,7 +35,8 @@ let EXTRA_MEMORIES: u64 = 48;
 let MEM_SHIFT: u64 = 56;
 let FIBERS: u64 = 64;
 let HAS_RESOURCES: u64 = 72;
-let SLOT_SIZE: u64 = 80;
+let MANAGED_HEAP: u64 = 80;
+let SLOT_SIZE: u64 = 88;
 let MEM_BYTES: u64 = 360;
 let MEM_MAX: u64 = 368;
 
@@ -90,6 +91,8 @@ fn recycle_memory(eng: u64, base: u64, size: u64) -> bool {
 
 fn drop_slot(slot: u64, eng: u64) {
     drop_fibers(load(slot+FIBERS),eng);
+    let heap = load(slot+MANAGED_HEAP);
+    if heap != 0 { let _ = unmap(heap,wwasi::GC_RESERVE as u64); }
     let extra = load(slot+EXTRA_MEMORIES);
     if extra != 0 {
         for i in 1..load(extra) {
@@ -184,7 +187,7 @@ fn grow(frame: u64, slot: u64) -> u64 {
 
 // A C instance owns its frame outside Goose memory. Recreate the tracing
 // directory only on a slow allocation, and mirror the context and stack.
-// The heap itself stays in the external frame and is compacted in place.
+// The heap itself stays in a separate mapping and is compacted in place.
 fn collect_guest(slot: u64, f: u64, fs: wwasi::FiberStore&) -> u64 {
     let mod = load(slot+MODULE);
     var m = wdec::Module {};
@@ -202,14 +205,14 @@ fn collect_guest(slot: u64, f: u64, fs: wwasi::FiberStore&) -> u64 {
     var images: wwasi::TraceImage[>..] = [];
     var maps: u8[>..] = [];
     var pins: u64[>..] = [];
-    var trace = wwasi::NativeTrace { layouts,tags,fields,roots,images,maps,pins };
+    var trace = wwasi::NativeTrace { layouts,tags,fields,roots,images,maps,pins,null };
     wwasi::trace_register(trace,m,meta,code,meta.canon,0,bounds.tables,bounds.elements);
     let prefix = bounds.elements+(meta.elem_bytes as i64);
     var mirror: u8[>..] = [];
     mirror.resize(bounds.size,0);
     copy_in(f,mirror[..prefix]);
     copy_in(f+(bounds.tail as u64),mirror[bounds.tail..]);
-    let status = wwasi::collect_native(trace,mirror,0,wwasi::GC_HEAP_BYTES,fs);
+    let status = wwasi::collect_native(trace,mirror,0,fs);
     if status == 0 {
         copy_out(f,mirror[..prefix]);
         copy_out(f+(bounds.tail as u64),mirror[bounds.tail..]);
@@ -452,7 +455,13 @@ fn initialize_slot(s: u64, mod: u64, slot: u64, linker: u64, published: bool&,
     var layout: u8[>..] = [];
     layout.resize(bounds.floor,0);
     var msg: u8[>..] = [];
-    if !wwasi::native_layout(m,meta,code,state,memory,layout,msg,frame as i64,refs) { return error(msg); }
+    var heap: i64 = 0;
+    if meta.gc {
+        heap = reserve(0,wwasi::GC_RESERVE as u64,3,0x4022,-1,0);
+        if heap <= 0 { return error("failed to reserve native managed heap"); }
+        save(slot+MANAGED_HEAP,heap as u64);
+    }
+    if !wwasi::native_layout(m,meta,code,state,memory,layout,msg,frame as i64,refs,false,0,heap) { return error(msg); }
     copy_out(frame,layout[..bounds.floor]);
     if meta.continuations && !init_fibers(slot+FIBERS,m,meta,code,frame+(wwasi::CTX as u64)) {
         return error("failed to initialize continuation storage");

@@ -14,6 +14,7 @@ import c_api.heap_snapshot;
 import c_api.function_snapshot;
 import wasi.store_cont;
 import wasi.store_machine;
+import wasi.store_collect;
 import c_api.errors;
 import c_api.native;
 import c_api.modules;
@@ -184,7 +185,7 @@ fn capture_references(slot: u64, owner: u32, type_base: u32, heap: HeapImage&, i
     fn capture(fs: wwasi::FiberStore&) -> i64 {
         if meta.gc {
             let frame = load(slot+FRAME);
-            if load(frame)+(wwasi::GC_HEAP_BYTES as u64) != load(frame+8) {
+            if load(frame) != wwasi::gc_base(load(frame+16),load(frame+24),load(frame+48)) {
                 let failed = stage_heap(heap,fs,m,meta,code,frame,"",true);
                 if failed.len != 0 { problem = error(failed); return 0; }
                 roots.append(heap.handles);
@@ -584,6 +585,8 @@ export fn wtime_store_restore_snapshot(s: u64, handle: u64) -> u64 {
         let tail = start+36+4*(count as i64);
         if digest != data[start..start+32] || count != load(slot+CANON_COUNT) ||
             binary::u32le(data,tail) != load(mod+DESCRIPTOR+8) { return error(LAYOUT_MISMATCH); }
+        let dest = load(slot+FRAME);
+        if (index.heap_len as u64) > load(dest+48) { return error(UNSUPPORTED); }
         let unsupported = snapshot_resources(slot,true);
         if unsupported != 0 { return unsupported; }
         let elem_size = binary::u32le(data,index.elements[i]);
@@ -640,7 +643,9 @@ export fn wtime_store_restore_snapshot(s: u64, handle: u64) -> u64 {
     for slot,i in slots {
         let frame = load(slot+FRAME);
         if load(frame) != 0 {
-            let base = load(frame+8)-(wwasi::GC_HEAP_BYTES as u64);
+            let cap = load(frame+48);
+            let base = wwasi::gc_base(load(frame+16),load(frame+24),cap);
+            save(frame+8,base+wwasi::gc_capacity(load(frame+8)-base,heap.live.len as u64,cap));
             if heap.live.len != 0 { copy_out(base,heap.live); }
             save(frame,base+(heap.live.len as u64));
         }

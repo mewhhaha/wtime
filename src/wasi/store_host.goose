@@ -28,13 +28,13 @@ fn append_command_failure(error: u8[>..]&, status: i64, frame: const u8[:]) {
 }
 
 fn native_start(m: const wdec::Module&, meta: const waot::StoreMeta&, code: const waot::StoreCode&,
-    files: Preview1Files&, s: wrt::Store&, memories: NativeMemory[>..]&, fibers: FiberStore&, storage: u8[>..]&, limits: wrt::ExecutionLimits, error: u8[>..]&, interrupt: u64, lane: CommandLane, children: i64[>..]&, started: bool&) -> i32 {
+    files: Preview1Files&, s: wrt::Store&, memories: NativeMemory[>..]&, fibers: FiberStore&, storage: u8[>..]&, limits: wrt::ExecutionLimits, error: u8[>..]&, interrupt: u64, lane: CommandLane, children: i64[>..]&, started: bool&, heap: i64) -> i32 {
     if meta.ctx_bytes > 67108864 { error.append("invalid native Store context size"); return 1; }
     let bounds = native_bounds(m,meta);
     storage.resize(bounds.size+15,0);
     let begin = native_frame_padding(storage);
     let frame = storage[begin..begin+bounds.size];
-    if !native_layout(m,meta,code,s,0,frame,error) { return 1; }
+    if !native_layout(m,meta,code,s,0,frame,error,0,[],false,0,heap) { return 1; }
     if !fiber_link(fibers,m,meta,code,binary::u64le(frame,304)) { error.append("invalid continuation signature"); return 1; }
     var indices: u32[>..] = [];
     if lane.group != 0 { put64(frame,432,(lane.group+16) as u64); }
@@ -68,7 +68,7 @@ fn native_start(m: const wdec::Module&, meta: const waot::StoreMeta&, code: cons
     var images: TraceImage[>..] = [];
     var maps: u8[>..] = [];
     var pins: u64[>..] = [];
-    var trace = NativeTrace { layouts,tags,fields,roots,images,maps,pins };
+    var trace = NativeTrace { layouts,tags,fields,roots,images,maps,pins,null };
     if meta.gc { trace_register(trace,m,meta,code,meta.canon,begin,bounds.tables,bounds.elements); }
     else if s.native_signal_recovery { trace.images.push(TraceImage { code.first,code.last,0,0,begin }); }
     fn get_fibers() -> FiberStore { return fibers; }
@@ -151,7 +151,8 @@ fn native_instance(m: const wdec::Module&, meta: const waot::StoreMeta&, code: c
     var fibers = FiberStore { types,tags,offsets,stacks,handles,free_head,bound,pool,frame_offsets,null };
     var children: i64[>..] = [];
     var started = lane.tid == 0;
-    let status = native_start(m,meta,code,files,s,memories,fibers,frame,limits,error,interrupt,lane,children,started);
+    let heap = if meta.gc { take_native_heap(null) } else { 0 };
+    let status = native_start(m,meta,code,files,s,memories,fibers,frame,limits,error,interrupt,lane,children,started,heap);
     if lane.group != 0 {
         // A child failing before publication is a rejected spawn. Once
         // live, its trap or proc_exit terminates even a blocked parent.
@@ -166,6 +167,7 @@ fn native_instance(m: const wdec::Module&, meta: const waot::StoreMeta&, code: c
     }
     release_fibers(fibers);
     if frame.len >= CTX { release_exceptions(frame[native_frame_padding(frame)..]); }
+    if heap > 0 { release_native_heap(null,heap); }
     release_memories(memories);
     return status;
 }

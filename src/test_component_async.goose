@@ -1,3 +1,5 @@
+// Check the collector first to keep goosew v2026.6-2 within its native stack.
+import wasi.store_collect;
 import std;
 import os;
 import types.features;

@@ -186,6 +186,52 @@ fn export_state(s: const wrt::Store&, inst: wcomp::ComponentInstance&, group: i6
     }
 }
 
+// Adapt the weak target and reverse ephemeron chain from the Rust
+// Store suite to scoped native host roots. Run while a guest is parked.
+fn check_weak(inst: wcomp::ComponentInstance&, ty: i64, owner: i64) {
+    var weak = wcomp::NativeWeakHandle {};
+    var first = wcomp::NativeWeakHandle {};
+    var second = wcomp::NativeWeakHandle {};
+    let av: wtype::Value[1] = [wtype::val_i32(10)];
+    let bv: wtype::Value[1] = [wtype::val_i32(20)];
+    let cv: wtype::Value[1] = [wtype::val_i32(30)];
+    let done = wcomp::with_native_struct(inst,ty,av) { a =>
+        let pair = wcomp::with_native_struct(inst,ty,bv) { b =>
+            wcomp::with_native_struct(inst,ty,cv) { c =>
+                let e2,r2 = wcomp::native_weak_edge(inst,owner,b,c);
+                let e1,r1 = wcomp::native_weak_edge(inst,owner,a,b);
+                let target,r3 = wcomp::native_weak_edge(inst,owner,c);
+                assert(wtype::err_is_ok(r1) && wtype::err_is_ok(r2) && wtype::err_is_ok(r3));
+                first = e1;
+                second = e2;
+                weak = target;
+                wtype::err_ok()
+            }
+        };
+        assert(wtype::err_is_ok(pair));
+        for i in 6 {
+            let status = wcomp::collect_native_caller(inst); assert(wtype::err_is_ok(status));
+            assert(wcomp::native_weak_live(inst,first) && wcomp::native_weak_live(inst,second));
+            let found,err = wcomp::with_native_weak(inst,weak) { root =>
+                let value,ok = wcomp::native_struct_field(inst,root,0);
+                assert(ok && value.lo == 30);
+                wtype::err_ok()
+            };
+            assert(found && wtype::err_is_ok(err));
+        }
+        wtype::err_ok()
+    };
+    assert(wtype::err_is_ok(done));
+    let status = wcomp::collect_native_caller(inst); assert(wtype::err_is_ok(status));
+    assert(!wcomp::native_weak_live(inst,first) && !wcomp::native_weak_live(inst,second));
+    assert(!wcomp::native_weak_live(inst,weak));
+    let reused,err = wcomp::native_weak_edge(inst,owner,owner);
+    assert(wtype::err_is_ok(err) && reused.slot == second.slot);
+    assert(!wcomp::native_weak_live(inst,second));
+    wcomp::remove_native_weak(inst,reused);
+    assert(!wcomp::native_weak_live(inst,reused));
+}
+
 fn main() {
     let argv = args();
     if argv.len < 3 || argv[1] != "--allow-precompiled" { exit(2); }
@@ -270,6 +316,7 @@ fn main() {
                 assert(wtype::err_is_ok(collected) && old != inst.native_pins[slot]);
                 let v,ok = wcomp::native_struct_field(inst,slot,0);
                 assert(ok && v.kind == wtype::ValKind.I32 && v.lo == fields[0].lo);
+                check_weak(inst,ty,slot);
                 print("host boxed throw");
                 let roots: i64[1] = [slot];
                 let values: wtype::Value[1] = [code];
