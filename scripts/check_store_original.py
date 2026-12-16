@@ -873,6 +873,11 @@ def compare_protection_keys(host, tmp, goosew, bootstrap, compiler, runner):
     subprocess.run([compiler, "--allow-files", tmp, "--", wasm, image, "--fuel"], check=True, timeout=30)
     subprocess.run([binary, "--allow-files", "/proc", "--allow-files", tmp, "--", support, image],
                    check=True, timeout=30)
+    rust = host.parents[1] / "wtime-component-host/target/debug/wtime-run"
+    rust_image = tmp / "keyed-rust.image"
+    subprocess.run([rust, "compile", "--fuel", wasm, "-o", rust_image], check=True, timeout=30)
+    subprocess.run([binary, "--allow-files", "/proc", "--allow-files", tmp, "--", support, rust_image, "rust"],
+                   check=True, timeout=30)
     portable = build_test(tmp, "protection_keys", goosew, bootstrap)
     subprocess.run([portable, "--", "unsupported"], check=True, timeout=30)
 

@@ -184,6 +184,85 @@ fn view_clone_thread(a: X64Asm&, entry: i64, copy_context: bool = true) {
     host_return(a,2,true);
 }
 
+// A scoped transfer, unlike view_clone_thread, has exactly one runnable
+// owner of the command stack. The parent waits on a private mapping while
+// the worker runs Goose, including the linker and host callbacks. The
+// kernel clears the join word after the worker stops using the stack.
+// Only the private Linux launcher can supply the scratch mapping. No
+// machine pointer is accepted from, or returned to, the hosted module.
+fn view_owner(a: X64Asm&) {
+    let finish = x64_new_label(a);
+    let refused = x64_new_label(a);
+    let spawned = x64_new_label(a);
+    let child = x64_new_label(a);
+    let wait = x64_new_label(a);
+    let joined = x64_new_label(a);
+    let restore = x64_new_label(a);
+    let saved = [RSP,RBP,RBX,R12,R13,R14,R15];
+    x64_mov_rm(a,true,R9,R15,SAVED_CTX);
+    x64_mov_rm(a,true,RDX,RSP,8);
+    x64_test_rr(a,true,RDX,RDX);
+    x64_jcc(a,CC_E,finish);
+    x64_cmp_mi8(a,true,R9,OWNER_CONTROL,0);
+    x64_jcc(a,CC_NE,refused);
+    x64_mov_mr(a,true,R9,OWNER_CONTROL,RDX);
+    x64_mov_rr(a,true,R10,RDX);
+    x64_mov_rr(a,true,RSI,RSP);
+    x64_lea_disp(a,RSP,RDX,65536);
+    x64_mov_ri32(a,RDI,0x350f00); // same clone and join flags as view_clone_thread
+    x64_mov_ri32(a,RAX,56);
+    x64_syscall(a);
+    x64_test_rr(a,true,RAX,RAX);
+    x64_jcc(a,CC_E,child);
+    x64_jcc(a,CC_G,spawned);
+    x64_mov_rr(a,true,RSP,RSI);
+    x64_mov_mi32(a,true,R9,OWNER_CONTROL,0);
+    x64_bind(a,refused);
+    x64_xor_rr(a,false,RAX,RAX);
+    host_return(a,1,true);
+
+    x64_bind(a,child);
+    x64_mov_ri32(a,RAX,1);
+    host_return(a,1,true);
+
+    x64_bind(a,spawned);
+    x64_mov_rr(a,true,RDI,RDX);
+    x64_xor_rr(a,false,RSI,RSI); // FUTEX_WAIT
+    x64_xor_rr(a,false,R10,R10);
+    x64_bind(a,wait);
+    x64_mov_rm(a,false,RDX,RDI,0);
+    x64_test_rr(a,false,RDX,RDX);
+    x64_jcc(a,CC_E,joined);
+    x64_mov_ri32(a,RAX,202);
+    x64_syscall(a);
+    x64_jmp(a,wait);
+    x64_bind(a,joined);
+    // The only valid return site is the worker's matching finish call.
+    // If it exited early there is no longer a command stack to resume.
+    x64_cmp_mi8(a,true,RDI,8,1);
+    x64_jcc(a,CC_E,restore);
+    x64_mov_ri32(a,RDI,1);
+    x64_mov_ri32(a,RAX,231); // exit_group
+    x64_syscall(a);
+    x64_ud2(a);
+    x64_bind(a,restore);
+    x64_mov_mi32(a,true,R9,OWNER_CONTROL,0);
+    for reg,i in saved { x64_mov_rm(a,true,reg,RDI,16+8*(i as i32)); }
+    x64_mov_rr(a,true,RAX,RDI);
+    host_return(a,1,true);
+
+    x64_bind(a,finish);
+    x64_mov_rm(a,true,RDX,R9,OWNER_CONTROL);
+    x64_test_rr(a,true,RDX,RDX);
+    x64_jcc(a,CC_E,refused);
+    for reg,i in saved { x64_mov_mr(a,true,RDX,16+8*(i as i32),reg); }
+    x64_mov_mi32(a,true,RDX,8,1);
+    x64_xor_rr(a,false,RDI,RDI);
+    x64_mov_ri32(a,RAX,60); // exit this worker
+    x64_syscall(a);
+    x64_ud2(a);
+}
+
 // Linux x86-64 kernel signal ABI. Only run in a single-segment child
 // with a private signal table. The signal stack lives above the control
 // page and guard, well below the worker's own stack. Never call into
@@ -376,12 +455,16 @@ fn process_signal_address(a: X64Asm&) {
     x64_ud2(a);
 }
 
-fn process_primitive(a: X64Asm&, name: const u8[:], reserve: i64, wide: bool, fail: i64, thread: i64 = -1) {
+fn process_primitive(a: X64Asm&, name: const u8[:], reserve: i64, wide: bool, fail: i64, thread: i64 = -1, standalone: bool = false) {
     if name == "guest_append" || name == "append_buffer" { process_append(a, reserve, wide, fail, name == "append_buffer"); }
     else if name == "guest_copy" || name == "guest_store" || name == "guest_check" || name == "read_guest_stdin" { process_guest_access(a, name, fail); }
     else if name == "store_cpu_mask" { store_cpu(a); }
     else if name == "store_watch" { store_watch(a); }
     else if name == "store_switch" { store_enter(a,true); }
+    else if name == "view_owner" {
+        if standalone { view_owner(a); }
+        else { x64_xor_rr(a,false,RAX,RAX); host_return(a,1,true); }
+    }
     else if name == "store_clone" { store_clone_thread(a); }
     else if name == "store_get_desc" { store_describe(a); }
     else if name == "store_read_pkru" {

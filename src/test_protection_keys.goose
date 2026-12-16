@@ -61,7 +61,7 @@ fn main() {
         check(argv[1] == (if active { "active" } else { "unsupported" }),"Rust and Goose kernel support");
     }
     check(exercise(false) == active,"required and auto agree on kernel support");
-    if argv.len == 3 { check_native(eng,argv[2],active); }
+    if argv.len >= 3 { check_native(eng,argv[2],active,argv.len == 4 && argv[3] == "rust"); }
     if active { check_access(eng); check_mapping(eng); print("MPK guard, exclusive leases, exhaustion, fallback and reuse passed"); }
     else { print("MPK unavailable, checked required rejection and automatic fallback only"); }
 }
@@ -203,9 +203,9 @@ fn mapping_key(address: i64) -> i64 {
     return -1;
 }
 
-// Exercise a fresh Goose image through the component host, including
+// Exercise a fresh native image through the component host, including
 // a real host yield between memory.grow and a store to the new page.
-fn check_native(eng: wrt::Engine&, path: const u8[:], active: bool) {
+fn check_native(eng: wrt::Engine&, path: const u8[:], active: bool, rust: bool) {
     var raw: u8[>..] = [];
     var version: u8[>..] = [];
     var image = waot::ModuleImage {};
@@ -221,6 +221,7 @@ fn check_native(eng: wrt::Engine&, path: const u8[:], active: bool) {
     let deny1 = 3 << (2*wrt::store_pkey(peer1,pool));
     let deny2 = 3 << (2*wrt::store_pkey(peer2,pool));
     var address: i64 = 0;
+    var abandon = false;
     fn execute(engine: wrt::Engine&, s: wrt::Store&, v: wrt::MemoryViews&, keys: const wrt::ProtectionKeys&) -> wtype::Error {
         var bindings = wcomp::ComponentLinker {};
         var table = wcomp::ResourceTable {};
@@ -238,8 +239,11 @@ fn check_native(eng: wrt::Engine&, path: const u8[:], active: bool) {
         s.budget.has_fuel = true;
         s.budget.fuel = 1000000;
         check(ok(wrt::store_add_host_func(engine,s,"host","touch",wrt::HOST_COMPONENT,1,sig,sig)),"native import");
+        let owner = wrt::view_io(15,0,0,0);
+        var callback_thread = owner;
         var working = false;
         fn touch(kind: u32, id: u32) -> wtype::Error {
+            check(wrt::view_io(15,0,0,0) == callback_thread,"native callback thread");
             let expected = if working { other } else { mask };
             check(kind == wrt::HOST_COMPONENT && id == 1 && has_mask(expected),"native callback mask");
             check(s.stack.pop().lo == (if working { 400 } else { 100 }),"native input");
@@ -262,6 +266,8 @@ fn check_native(eng: wrt::Engine&, path: const u8[:], active: bool) {
         let previous = inst.native_active;
         check(ok(wcomp::start_native_export(s,inst,grow,poll,touch)) && poll.waiting &&
             has_mask(mask),"park native stack");
+        fn unexpected() -> wtype::Error { exit(12); return wtype::err_ok(); }
+        check(!ok(wcomp::with_native_owner(s,inst,unexpected)) && poll.waiting,"reject parked owner transfer");
         check(key == 0 || mapping_key(address+100000) == key,"native growth key");
         check(change_mask(other),"change host mask while parked");
         check(ok(wcomp::drive_native_export(s,inst,grow,0,previous,[],poll,wtype::err_ok(),touch)) &&
@@ -269,6 +275,32 @@ fn check_native(eng: wrt::Engine&, path: const u8[:], active: bool) {
         let trap = wcomp::native_export(s,inst,lookup("oob"),touch);
         check(!ok(trap) && starts_with(trap.msg,"out of bounds memory access") && has_mask(other),"native trap");
         check(ok(wcomp::native_export(s,inst,lookup("read"),touch)) && s.stack.pop().lo == 101,"post-trap native result");
+        fn moved() -> wtype::Error {
+            callback_thread = wrt::view_io(15,0,0,0);
+            check(callback_thread > 0 && callback_thread != owner && has_mask(other),"worker host mask");
+            check(key == 0 || (s.key_thread == callback_thread && wrt::store_pkey(s,keys) == key),"worker lease");
+            check(!ok(wcomp::with_native_owner(s,inst,unexpected)),"reject nested transfer");
+            check(change_mask(mask),"worker private host mask");
+            let parked = lookup("resume_read");
+            check(ok(wcomp::start_native_export(s,inst,parked,poll,touch)) && poll.waiting &&
+                has_mask(mask),"worker parked call");
+            if abandon { return wtype::err_ok(); }
+            check(ok(wcomp::drive_native_export(s,inst,parked,0,previous,[],poll,wtype::err_ok(),touch)) &&
+                !poll.waiting && s.stack.pop().lo == 101 && has_mask(mask),"worker resumed call");
+            return wcomp::native_export(s,inst,lookup("oob"),touch);
+        }
+        let moved_trap = wcomp::with_native_owner(s,inst,moved);
+        if abandon {
+            check(!ok(moved_trap) && moved_trap.msg == "native Store worker abandoned a parked call" &&
+                inst.native_modules.len == 0 && inst.native_async_roots == 0 && has_mask(other) &&
+                wrt::view_io(15,0,0,0) == owner && change_mask(original),"drop on destination");
+            return wtype::err_ok();
+        }
+        check(!ok(moved_trap) && starts_with(moved_trap.msg,"out of bounds memory access") &&
+            has_mask(other) && wrt::view_io(15,0,0,0) == owner && (key == 0 || s.key_thread == owner),
+            "owner restored after trap");
+        callback_thread = owner;
+        check(ok(wcomp::native_export(s,inst,lookup("read"),touch)) && s.stack.pop().lo == 101,"reuse returned Store");
         // The owner permits peer1 under this mask. Tag the mapping with
         // that peer's key so the in-bounds load faults only in the guest.
         // Unlike the explicit OOB case this must report a real fault PC.
@@ -287,7 +319,11 @@ fn check_native(eng: wrt::Engine&, path: const u8[:], active: bool) {
                 poll.fault_pc == 0 && has_mask(mask),"park before fault");
             check(change_mask(other) && wrt::view_io(26,address,131072,peer) == address,"retag parked page");
             let resumed = wcomp::drive_native_export(s,inst,resume,0,previous,[],poll,wtype::err_ok(),touch);
-            check(!ok(resumed) && find(resumed.msg,"`read`+0x") >= 0 && poll.fault_pc == site &&
+            // The optimizing Rust producer can inline read into resume_read.
+            let direct = poll.fault_pc == site && find(resumed.msg,"`read`+0x") >= 0;
+            let inlined = rust && poll.fault_pc != 0 && poll.fault_pc != site &&
+                find(resumed.msg,"`resume_read`+0x") >= 0;
+            check(!ok(resumed) && starts_with(resumed.msg,"out of bounds memory access") && (direct || inlined) &&
                 !poll.waiting && inst.native_depth == 0 && has_mask(other),"recover nested fault after resume");
             check(wrt::view_io(26,address,131072,key) == address,"restore owner key");
         }
@@ -383,6 +419,12 @@ fn check_native(eng: wrt::Engine&, path: const u8[:], active: bool) {
     var empty = wrt::ProtectionKeys {};
     check(ok(execute(eng,plain,views,empty)),"ordinary native Store");
     print("Native fuel slicing, suspended collection, cancellation and reuse passed");
+    var dropped = wrt::Store {};
+    wrt::store_init(dropped,eng);
+    abandon = true;
+    check(ok(execute(eng,dropped,views,empty)),"abandoned worker call");
+    abandon = false;
+    print("Linked native owner transfer, callback, parked refusal, teardown and reuse passed");
     if !active { return; }
     check(ok(wrt::with_keyed_views(eng,pool,execute)),"native lease");
     check(mapping_key(address) == -1,"local unmap before reuse");

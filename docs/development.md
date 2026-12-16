@@ -891,7 +891,7 @@ Use `resume_with_keys` after a paused `invoke_with_keys`. The interpreter keeps 
 
 For native Store execution, `with_keyed_views` runs each guest segment on the calling thread. `with_keyed_worker` requires a nonzero key and sends each native segment to a fresh Linux thread. The owner blocks until that thread exits, then handles callbacks, growth and collection locally. The worker checks its thread ID and reads back the guest permissions before entering the native stack. It cannot fall back to executing a failed handoff on the owner. The per-transition thread cost is unmeasured. Both modes keep private native reservations under the Store lease through component teardown. Shared linear memory uses the default key. Release all native instances before returning from the scope.
 
-Run `python3 -B scripts/check_store_original.py "$RUST"` with the bootstrap environment. On MPK hardware it compiles [a native guest](../tests/fixtures/precompiled/keyed.wat) with the Goose Store compiler. Both modes check page tags, a callback that suspends after growing memory, a resumed result of 201, a bounds trap, a post-trap read of 101, dropping a second suspended call and final unmapping. Two additional Stores let the test change the host mask between polls. The hardware cases report a skip on hosts without MPK.
+Run `python3 -B scripts/check_store_original.py "$RUST"` with the bootstrap environment. On MPK hardware it compiles [a native guest](../tests/fixtures/precompiled/keyed.wat) with both Store compilers. Both modes check page tags, a callback that suspends after growing memory, a resumed result of 201, a bounds trap, a post-trap read of 101, dropping a second suspended call and final unmapping. Two additional Stores let the test change the host mask between polls. The hardware cases report a skip on hosts without MPK.
 
 The same comparison runs all 22 Linux x64 tests in Rust's
 `security_host_boundary.rs` with both compilers. It retains the original
@@ -1336,8 +1336,27 @@ again. Both producers and both C hosts preserve parked guest continuations,
 return 42 and 132 after binding on another thread, report a consumed handle
 on a repeated resume and reclaim an abandoned continuation. This covers
 exclusive handoff between completed calls. Rust `CallAsync` is thread-bound.
-The Goose component host still keeps its linker and key leases on the owner
-thread throughout the lifetime of a Store.
+On Linux x64 the [Goose component host](../src/component/native.goose)
+provides `with_native_owner(s,inst,run)` for the same exclusive handoff.
+Build the trusted command with memory views. The main thread lends its
+command stack and linked instance to a joined worker for the duration of
+`run()`. The previous owner waits on a separate stack. The worker runs
+callbacks, retains the Store's epoch registration, checks access to its
+leased key and returns the stack even on a guest trap. Only the original
+thread manages the pool. Finish async polls on the worker that started
+them. A parked call prevents handoff. Abandoning one inside the callback
+tears down the native instance on that worker and returns a host error.
+
+Run `python3 -B scripts/check_store_original.py "$RUST"`. The
+[epoch test](../src/test_native_epoch.goose) compares Linux thread IDs in
+the callback, interrupts a running loop on the new owner and reuses the
+Store on the original thread. The [key test](../src/test_protection_keys.goose)
+covers ordinary and keyed handoffs, including a different worker host mask,
+callback suspension, resumption, a trap, abandonment and parent reuse.
+The Rust producer can inline the faulting read into `resume_read`.
+The test checks the reported instruction in the corresponding function.
+These cases use both Rust and Goose images. The API does not move a
+live Rust future or run two owners concurrently.
 
 With a two-stack pool, the C libraries reject a third nested stack and a second Store attempting to use both occupied slots. Both resume the original pair to 42 and return capacity on Store teardown. The trusted Goose client checks the same guest across an idle collection. A second guest performs 1,000 yields twice with a 64 KiB stack. Each call leaves zero active stacks and one reusable mapping. The client verifies that all guest bytes and both transfer buffers are clear, apart from the two free-list words that are reset on checkout.
 

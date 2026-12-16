@@ -530,6 +530,7 @@ export fn wt_request_worker(pid: i64, ptr: i64, size: i64) -> i64 {
 // exports. The public compiler's support module has no native loader.
 extern fn store_cpu_mask() -> i64;
 extern fn store_switch(state: i64, resume: i64) -> i64;
+extern fn view_owner(control: i64) -> i64;
 extern fn store_clone(control: i64, top: i64) -> i64;
 extern fn store_get_desc(entry: i64, desc: i64);
 extern fn store_protect(base: i64, size: i64, mode: i64) -> i64;
@@ -794,6 +795,19 @@ export fn wt_view(op: i64, base: i64, n: i64, arg: i64) -> i64 {
     let reserve: i64 = 4294967296+4096;
     if n < 0 || n > 4294967296 { return -22; }
     if op == 15 { return view_tid(); }
+    if op == 28 {
+        // Private join word, handback registers and parent wait stack.
+        let control = alloc_buffer(65536);
+        if control <= 0 { return -12; }
+        if view_owner(control) == 1 { return 0; }
+        let _ = free_buffer(control,65536);
+        return -11;
+    }
+    if op == 29 {
+        let control = view_owner(0);
+        if control <= 0 { return -22; }
+        return free_buffer(control,65536);
+    }
     if op == 18 { return sys_getpid(); }
     if op == 23 { return sys_exit_group(arg); }
     // Store ABI mappings have a guard after the data, no view metadata.

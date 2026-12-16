@@ -2368,7 +2368,7 @@ fn x64_init_memory(a: X64Asm&, m: const wdec::Module&, guards: bool, trap_lbl: i
 // Use the same backend for guest code and private, separately compiled Goose
 // support code. Keep label spaces separate and expose only explicit bindings.
 fn x64_link_support(a: X64Asm&, bytes: const u8[:], traps: X64Traps, exit_lbl: i64, code: SupportCode&,
-                    process: bool, m: const wdec::Module&, functions: const i64[:], wrappers: i64[>..]&, thread: i64 = -1) -> wtype::Error {
+                    process: bool, m: const wdec::Module&, functions: const i64[:], wrappers: i64[>..]&, thread: i64 = -1, standalone: bool = false) -> wtype::Error {
     var lib = wdec::Module {};
     let features = wtype::features_all_phase3_core();
     let limits = wtype::limits_default();
@@ -2455,7 +2455,7 @@ fn x64_link_support(a: X64Asm&, bytes: const u8[:], traps: X64Traps, exit_lbl: i
         if imp.kind != wdec::ImportKindTag.Func { return wtype::err_new(wtype::ErrorKind.Link, "unexpected support import"); }
         x64_bind(a, labels[i]);
         if process {
-            process_primitive(a, wdec::mod_slice(lib, imp.name_span), reserve, reserve_wide, code.failure,thread);
+            process_primitive(a, wdec::mod_slice(lib, imp.name_span), reserve, reserve_wide, code.failure,thread,standalone);
         } else {
             number_primitive(a, wdec::mod_slice(lib, imp.name_span), code.failure);
         }
@@ -2623,6 +2623,7 @@ fn x64_view_worker(a: X64Asm&, m: const wdec::Module&, entry: i64, target: i64, 
     // goosew initializes the region allocator and data from _start.
     // The host dispatches the worker before entering its main command.
     x64_mov_mr(a,true,R15,THREAD_CONTROL,RDX);
+    x64_mov_mi32(a,true,R15,OWNER_CONTROL,0);
     x64_call(a,target);
     x64_xor_rr(a,false,RDI,RDI);
     x64_mov_ri32(a,RAX,60);
@@ -2970,6 +2971,7 @@ fn compile_x64_emit_all(
     // The Store runner also imports the CLI reader, but its launcher passes
     // explicit host grants. Only the standalone CLI takes bare guest args.
     if direct_cli && !store_host { host_cli_options(a); } else { host_options(a); }
+    if guards { x64_mov_mi32(a,true,R15,OWNER_CONTROL,0); }
     x64_require_isa(a,bad_isa);
     let command = if thread >= 0 { x64_view_worker(a,m,thread,worker,stack_ctx) } else { -1 };
     let te = x64_init_tables(a, m, traps.table_bounds);
@@ -3262,7 +3264,7 @@ fn compile_x64_with_labels<Bind>(
         for imp in m.imports {
             if wdec::mod_slice(m, imp.module_span) == "env" && process_import(wdec::mod_slice(m, imp.name_span)) {
                 var os = SupportCode {};
-                let e = x64_link_support(a, process_lib, traps, exit_lbl, os, true, m, func_lbls, wrappers,thread);
+                let e = x64_link_support(a, process_lib, traps, exit_lbl, os, true, m, func_lbls, wrappers,thread,!cdylib);
                 if !wtype::err_is_ok(e) { return e; }
                 break;
             }

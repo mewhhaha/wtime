@@ -29,6 +29,12 @@ Required mode rejects unavailable keys. Automatic mode can use the default key.
 the Store owner services its callbacks. Host masks are restored around explicit traps
 and cooperative suspension, including [fuel polling](../development.md#native-gc-stack-maps-on-linux-x64).
 
+For a linked, idle native Store, `with_native_owner` transfers execution
+and callbacks to one joined worker while the main thread waits. Both
+threads share the same process, memory and open files. The pool keeps
+the lease until the main thread regains control and releases the Store.
+A suspended async call must stay on the worker where it began.
+
 On Linux x64, setting `s.native_signal_recovery = true` runs each native Store
 segment in a joined Linux task with private signal handlers and an alternate
 signal stack. The owner retains its signal dispositions. The

@@ -5,6 +5,7 @@ import binary;
 import types.error;
 import types.types;
 import runtime.store;
+import runtime.view_io;
 import runtime.exec;
 import aot.store_layout;
 import runtime.canonical;
@@ -452,6 +453,9 @@ fn bind_native_with<Prepare,Initialize>(eng: wrt::Engine&, s: wrt::Store&, inst:
     if id < 0 || id >= inst.native_modules.len || inst.native_layouts.len >= inst.native_busy.len {
         return link_error("unknown native module");
     }
+    if inst.store_id != 0 && inst.store_id != s.store_id {
+        return link_error("native instance belongs to another Store");
+    }
     let entry = inst.native_modules[id];
     let desc = inst.native_data[entry.start..entry.start+96];
     let raw = inst.native_data[entry.start+96..entry.start+96+entry.length];
@@ -510,6 +514,7 @@ fn bind_native_with<Prepare,Initialize>(eng: wrt::Engine&, s: wrt::Store&, inst:
         return link_error(message);
     }
     // Publish the charges with the frame, before calling an initializer.
+    inst.store_id = s.store_id;
     wwasi::charge_native_slots(inst.native_pool,inst.native_held,m.memories.len,m.tables.len);
     // All frames in the same component use the first frame's wait queue.
     wwasi::put64(f,432,binary::u64le(f,wwasi::CTX+144)-((pos-inst.native_offsets[0]) as u64)+440);
@@ -716,6 +721,42 @@ fn activate_native(inst: ComponentInstance&, index: i64) {
         wwasi::put64(f,wwasi::CTX+40,active.base+(active.floor as u64));
         for j in layout.imports { wwasi::put64(f,layout.hosts+32*j+16,active.base); }
     }
+}
+
+// Lend an idle linked Store to a joined Linux worker. The calling
+// thread cannot enter the linker, allocator or callbacks until Run
+// finishes. The kernel key lease remains with the pool on the parent.
+// A live async poll is thread-bound. Reject one on entry and tear down
+// an abandoned call on its worker before returning to the parent.
+fn with_native_owner<Run>(s: wrt::Store&, inst: ComponentInstance&) -> wtype::Error {
+    let owner = wrt::view_io(15,0,0,0);
+    if owner <= 0 || owner != wrt::view_io(18,0,0,0) || s.store_id == 0 ||
+        inst.store_id != s.store_id || inst.native_layouts.len == 0 || !wwasi::native_key_ready(s) {
+        return wtype::err_new(wtype::ErrorKind.Host,"expected a local native Store and matching instance");
+    }
+    if inst.native_depth != 0 || inst.call_depth != 0 || inst.native_poll.waiting ||
+        s.frames.len != 0 || s.keyed_paused || s.stack.len != 0 {
+        return wtype::err_new(wtype::ErrorKind.Host,"native Store is active");
+    }
+    let original = s.key_thread;
+    if wrt::view_io(28,0,0,0) != 0 { return wtype::err_new(wtype::ErrorKind.Host,"cannot start native Store owner"); }
+    let worker = wrt::view_io(15,0,0,0);
+    if s.private_key != 0 { s.key_thread = worker; }
+    var result = wtype::err_ok();
+    if worker <= 0 || worker == owner || !wwasi::native_key_ready(s) {
+        result = wtype::err_new(wtype::ErrorKind.Host,"cannot transfer native Store lease");
+    } else {
+        result = Run();
+        if inst.native_depth != 0 || inst.native_poll.waiting {
+            release_native(inst);
+            result = wtype::err_new(wtype::ErrorKind.Host,"native Store worker abandoned a parked call");
+        }
+    }
+    s.key_thread = original;
+    if wrt::view_io(29,0,0,0) != 0 || wrt::view_io(15,0,0,0) != owner || !wwasi::native_key_ready(s) {
+        return wtype::err_new(wtype::ErrorKind.Host,"cannot restore native Store owner");
+    }
+    return result;
 }
 
 fn native_export<H>(s: wrt::Store&, inst: ComponentInstance&, id: u32) -> wtype::Error {

@@ -15,6 +15,7 @@ let OUTPUT_LIMIT: i32 = 104;
 let DIR_COUNT: i32 = 112;
 let FILE_WRITTEN: i32 = 928;
 let THREAD_CONTROL: i32 = 936;
+let OWNER_CONTROL: i32 = 944; // joined transfer of a trusted command stack
 let DIR_FDS: i32 = 128; // 32 pinned directory descriptors
 let ENV_COUNT: i32 = 384;
 let ENV_KEYS: i32 = 392; // at most 64 explicit environment grants

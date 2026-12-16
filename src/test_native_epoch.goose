@@ -59,8 +59,11 @@ fn main() {
     let group = wcomp::new_bag(inst.bindings);
     assert(ok(wrt::store_add_host_func(eng,s,"env","on_enter",wrt::HOST_COMPONENT,1,[],[])));
     var worker: i64 = 0;
+    let owner = wrt::view_io(15,0,0,0);
+    var callback_tid: i64 = 0;
     fn enter(kind: u32, addr: u32) -> wtype::Error {
         assert(kind == wrt::HOST_COMPONENT && addr == 1 && worker == 0);
+        callback_tid = wrt::view_io(15,0,0,0);
         worker = wrt::view_spawn(clock.base,0,0,0);
         assert(worker > 0);
         return wtype::err_ok();
@@ -75,8 +78,16 @@ fn main() {
     s.stack.push(wtype::val_i32(41));
     assert(ok(wcomp::native_export(s,inst,add,enter)) && s.stack.pop().lo == 42);
     let spin = lookup("spin");
-    let e = wcomp::native_export(s,inst,spin,enter);
-    assert(wrt::view_join(worker) == 1);
+    fn moved() -> wtype::Error {
+        let tid = wrt::view_io(15,0,0,0);
+        assert(tid > 0 && tid != owner && s.budget.interrupt_word == word);
+        let failure = wcomp::native_export(s,inst,spin,enter);
+        assert(callback_tid == tid && wrt::view_join(worker) == 1);
+        return failure;
+    }
+    assert(!ok(wcomp::with_native_owner(peer,inst,moved)));
+    let e = wcomp::with_native_owner(s,inst,moved);
+    assert(callback_tid != 0 && wrt::view_io(15,0,0,0) == owner);
     assert(e.trap_code == wtype::TrapCode.Interrupt && e.msg == "execution interrupted");
     assert(wwasi::epoch_load(peer.budget.interrupt_word as i64,0) == 0);
     for i in 2 {
