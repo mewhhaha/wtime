@@ -80,7 +80,7 @@ fn spawn_worker(doc: const SExprDoc&, sc: Script&, s: wrt::Store&, node: i64) ->
         next = doc.nodes[next].next_sibling;
     }
     sc.workers[s.scope].children += 1;
-    sc.workers.push(Worker { deadline: clock_ns() + sc.watchdog_ms * 1000000, parent: s.scope, name: name, next: next, .. });
+    sc.workers.push(Worker { parent: s.scope, name: name, next: next, .. });
     s.waiters.push(wrt::AtomicWaiter {});
     return true;
 }

@@ -236,6 +236,7 @@ jobs:
           python3 -B scripts/check_standalone.py --oracle "$reference/target/debug/wtime-aot" \
             --oracle-cli .cache/rust-oracle/target/debug/wtime-cli
           python3 -B scripts/check_aot_matrix.py --reference .cache/rust-oracle --save build/aot-traces
+          WTIME_AOT_BIN="$HOME/.local/opt/prev-wtime/wtime-aot" python3 -B scripts/check_x64_units.py .cache/rust-oracle
           python3 -B scripts/check_native_mitigations.py .cache/rust-oracle --backend x64 \
             --trace build/aot-traces --oracle "$reference/target/debug/wtime-aot"
           python3 -B scripts/check_native_tables.py .cache/rust-oracle --backend x64 \

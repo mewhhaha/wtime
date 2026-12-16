@@ -58,7 +58,7 @@ fn pure_inline_body(m: const wdec::Module&, bi: i64, fuel: bool) -> bool {
 // Prepare one position-independent fragment per opted-in function before
 // binding any caller labels. Only direct call and return_call sites expand.
 fn prepare_inline(a: X64Asm&, m: const wdec::Module&, spec: CrossModuleInline, profile: StoreProfile,
-                  traps: X64Traps, stack: i64, done: i64, error: u8[>..]&) -> bool {
+                  traps: X64Traps, stack: i64, done: i64, error: u8[>..]&, library: bool = false) -> bool {
     if spec.import_idx >= m.imported_funcs {
         format(error,"x64: cross-module inline import_idx ",spec.import_idx," out of bounds (caller has ",m.imported_funcs," imports)");
         return false;
@@ -95,8 +95,8 @@ fn prepare_inline(a: X64Asm&, m: const wdec::Module&, spec: CrossModuleInline, p
     var dispatch: i64[>..] = [];
     let base = a.leaf_code.len;
     let first = a.leaf_fixups.len;
-    let ce = x64_compile_func(a,leaf,bi,[],traps,false,dispatch,null,[],stack,-1,[],profile.spectre,
-                              done,[],[],0,-1,[],true);
+    let ce = x64_compile_func(a,leaf,bi,[],traps,false,dispatch,null,[],if library { -1 } else { stack },-1,[],profile.spectre,
+                              done,[],[],0,-1,[],true,if library { stack } else { -1 });
     if !wtype::err_is_ok(ce) { wtype::format_error(error,ce); return false; }
     // Local control-flow displacements are invariant across copies.
     // Remaining relocations point to the caller's traps or constant pool.
@@ -111,4 +111,31 @@ fn prepare_inline(a: X64Asm&, m: const wdec::Module&, spec: CrossModuleInline, p
     a.code.clear();
     a.fixups.clear();
     return true;
+}
+
+// ABI 8 does not carry the supplied bodies at run time. Expand only direct
+// calls. The original import indices and indirect callback stubs stay intact.
+// A fresh assembler keeps different sets of bindings independent.
+fn compile_x64_inline_library(m: const wdec::Module&, specs: const CrossModuleInline[:],
+                               out: u8[>..]&, error: u8[>..]&, spectre: bool = false,
+                               isa: i32 = 2) -> bool {
+    var a = X64Asm { isa: isa, .. };
+    let profile = StoreProfile { spectre: spectre, .. };
+    var pending: i64[9] = [0; 9];
+    for i in pending.len { pending[i] = x64_new_label(a); }
+    let traps = X64Traps { pending[0],pending[1],pending[2],pending[3],pending[4],
+                           pending[5],pending[6],pending[7] };
+    a.leaves.resize(m.imported_funcs,X64Leaf {});
+    for spec in specs {
+        if !prepare_inline(a,m,spec,profile,traps,pending[8],-1,error,true) { return false; }
+    }
+    var labels: i64[>..] = [];
+    for _ in wdec::mod_total_funcs(m) { labels.push(x64_new_label(a)); }
+    let err = compile_x64_with_labels(a,m,true,false,"","",null,out,"","",spectre,
+                                       false,false,false,true,false,labels,null,null,pending) {
+        asm, module, imp, trap, init, functions => -1 as i64
+    };
+    if wtype::err_is_ok(err) { return true; }
+    wtype::format_error(error,err);
+    return false;
 }

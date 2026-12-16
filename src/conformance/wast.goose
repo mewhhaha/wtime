@@ -541,6 +541,9 @@ fn run_wast_script_logged(src: const u8[:], cfg: wtype::Config, legacy: bool, re
                 res.failed += 1;
                 return res;
             }
+            // Match the reference timer boundary. Preparing the child host
+            // is setup work and must not consume the script watchdog.
+            sc.workers[s.scope].deadline = clock_ns() + sc.watchdog_ms * 1000000;
             s.scope = scope;
             // All workers, including the parent, must yield even in an infinite loop.
             if !s.limits.has_fuel {

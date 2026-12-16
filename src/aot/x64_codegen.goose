@@ -991,7 +991,7 @@ fn x64_compile_func_body(
             } else {
                 x64_jmp(a, epilogue_lbl);
             }
-        } else if store && (op == 0x10 || op == 0x12) && ins.a < a.leaves.len && a.leaves[ins.a].end != 0 {
+        } else if (op == 0x10 || op == 0x12) && ins.a < a.leaves.len && a.leaves[ins.a].end != 0 {
             x64_expand_leaf(a,a.leaves[ins.a]);
             // A pure leaf has no calls or allocations. Skip the original
             // direct call's map without emitting a fictitious return PC.
@@ -1892,7 +1892,7 @@ fn x64_compile_func(
     }
     if recording { x64_count(a, 40 + body_idx * 8); }
 
-    var use_vs = optimize && !debug_info && !inline_body && (total_locs > 0 || body.insns_len > 12);
+    var use_vs = optimize && a.leaves.len == 0 && !debug_info && !inline_body && (total_locs > 0 || body.insns_len > 12);
     if use_vs && body.insns_len <= 32 && m.insns[body.insns_start].opcode == 0x03 {
         let after = x64_is_counted_loop(m, body.insns_start, body.insns_start + body.insns_len);
         if after > 0 && (body.insns_start + body.insns_len - after) <= 12 { use_vs = false; }
@@ -3225,6 +3225,7 @@ fn compile_x64_with_labels<Bind>(
     embedding: bool, library: bool, needs_sup: bool, func_lbls: const i64[:],
     pblobs: const X64ParallelBlobs&? = null,
     session: StoreSession&? = null,
+    inline_traps: const i64[:] = [],
 ) -> wtype::Error {
 
     let entry_lbl = x64_new_label(a);
@@ -3262,6 +3263,13 @@ fn compile_x64_with_labels<Bind>(
         // The original executable reports protocol message 13 here.
         unaligned: if library { xl_trap(a,landing,13) } else { x64_emit_trap_stub(a,exit_lbl,"module does not export _start\n") },
     };
+    if inline_traps.len != 0 {
+        // Leaf fragments are assembled before these stubs exist. Keep
+        // their local branches relative and bind external traps here.
+        let targets: i64[9] = [traps.bounds,traps.overflow,traps.divide,traps.table_bounds,
+            traps.bad_call,traps.unreachable,traps.invalid_conversion,traps.unaligned,stack_trap];
+        for target,i in targets { a.labels[inline_traps[i]] = a.labels[target]; }
+    }
     let allocation = if library { xl_trap(a,landing,12) } else { trap_lbl };
     let wasi_exit_lbl = x64_emit_wasi_proc_exit(a, exit_lbl);
     let goose_stdout_lbl = x64_emit_goose_write(a, 1, trap_lbl);

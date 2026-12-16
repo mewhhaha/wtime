@@ -26,7 +26,10 @@ let XL_FLOOR: i32 = 88;
 let XL_DEPTH: i32 = 96;
 let XL_RESERVED: i32 = 104;
 let XL_WORKER_LEN: i32 = 112;
-let XL_STACK_TOP: i32 = 16384+8388608;
+let XL_CONTEXT: i32 = 16384;
+let XL_STACK_BASE: i32 = XL_CONTEXT+4096;
+let XL_STACK_SIZE: i32 = 8388608;
+let XL_STACK_TOP: i32 = XL_STACK_BASE+XL_STACK_SIZE;
 
 fn xl_symbol(a: X64Asm&, names: u8[>..]&, syms: ElfSym[>..]&, name: const u8[:]) {
     let pos = a.code.len as u64;
@@ -341,7 +344,7 @@ fn xl_callback(a: X64Asm&, m: const wdec::Module&, imp: wdec::ImportRec, index: 
 // These are private anonymous mappings. Discarding the resident pages
 // avoids allocating the entire guest reservation on teardown. Keep R8
 // (context or worker result) and the original munmap arguments intact.
-fn xl_unmap(a: X64Asm&, live_length: i32 = -1) {
+fn xl_unmap(a: X64Asm&, live_length: i32 = -1, stack_gap: bool = false) {
     if a.scrub_library {
         let done = x64_new_label(a);
         a.code.append([0x0f,0xae,0xe8]); // lfence
@@ -350,9 +353,18 @@ fn xl_unmap(a: X64Asm&, live_length: i32 = -1) {
         x64_syscall(a);
         xl_zero(a,RAX,done);
         // If discard is unavailable, scrub committed bytes in place.
-        if live_length >= 0 { x64_mov_rm(a,true,RCX,R8,live_length); }
+        if stack_gap {
+            // The context and the guest stack are separated by a guard.
+            // If discard failed, only scrub the two committed ranges.
+            x64_mov_ri32(a,RCX,XL_CONTEXT as u32);
+            x64_mov_rr(a,true,RDX,RDI);
+            x64_xor_rr(a,false,RAX,RAX);
+            a.code.append([0xf3,0xaa]); // rep stosb
+            x64_lea_disp(a,RDI,RDX,XL_STACK_BASE);
+            x64_mov_ri32(a,RCX,XL_STACK_SIZE as u32);
+        } else if live_length >= 0 { x64_mov_rm(a,true,RCX,R8,live_length); }
         else { x64_mov_rr(a,true,RCX,RSI); }
-        x64_mov_rr(a,true,RDX,RDI);
+        if !stack_gap { x64_mov_rr(a,true,RDX,RDI); }
         x64_xor_rr(a,false,RAX,RAX);
         a.code.append([0xf3,0xaa]); // rep stosb
         x64_mov_rr(a,true,RDI,RDX);
@@ -427,7 +439,7 @@ fn xl_drop(a: X64Asm&, m: const wdec::Module&, guards: bool, release: i64, pgo: 
     }
     x64_mov_rr(a,true,RDI,R8);
     x64_mov_ri32(a,RSI,XL_STACK_TOP as u32);
-    xl_unmap(a);
+    xl_unmap(a,-1,true);
     x64_bind(a,done);
     x64_ret(a);
 }
@@ -443,7 +455,7 @@ fn xl_new(a: X64Asm&, init: i64) {
     x64_mov_ri32(a,RAX,9);
     x64_mov_ri32(a,RDI,0);
     x64_mov_ri32(a,RSI,XL_STACK_TOP as u32);
-    x64_mov_ri32(a,RDX,3);
+    x64_mov_ri32(a,RDX,0); // PROT_NONE until the two commitments succeed
     x64_mov_ri32(a,R10,0x22);
     x64_mov_ri64(a,R8,0xffffffffffffffff);
     x64_mov_ri32(a,R9,0);
@@ -451,10 +463,17 @@ fn xl_new(a: X64Asm&, init: i64) {
     x64_cmp_ri(a,true,RAX,-4095);
     x64_jcc(a,CC_AE,failed);
     x64_mov_rr(a,true,R15,RAX);
+    let uncommitted = x64_new_label(a);
+    x64_mov_rr(a,true,RDI,R15);
+    x64_mov_ri32(a,RSI,XL_CONTEXT as u32);
+    x64_mprotect_rw(a,uncommitted);
+    x64_lea_disp(a,RDI,R15,XL_STACK_BASE);
+    x64_mov_ri32(a,RSI,XL_STACK_SIZE as u32);
+    x64_mprotect_rw(a,uncommitted); // guest stack
     x64_mov_mr(a,true,R15,XL_USER,R12);
     x64_mov_mr(a,true,R15,XL_CALLBACK,R13);
     x64_mov_mr(a,true,R15,XL_LIMIT,R14);
-    x64_lea_disp(a,RAX,R15,16384);
+    x64_lea_disp(a,RAX,R15,XL_STACK_BASE);
     x64_mov_mr(a,true,R15,XL_FLOOR,RAX);
     xl_switch(a,false);
     x64_call(a,init);
@@ -462,6 +481,13 @@ fn xl_new(a: X64Asm&, init: i64) {
     x64_mov_rr(a,true,RAX,R15);
     xl_resume(a);
     let report = x64_new_label(a);
+    // No guest data exists yet. Do not enter the normal scrub path
+    // when the guest stack may still be inaccessible.
+    x64_bind(a,uncommitted);
+    x64_mov_rr(a,true,RDI,R15);
+    x64_mov_ri32(a,RSI,XL_STACK_TOP as u32);
+    x64_mov_ri32(a,RAX,11); // munmap
+    x64_syscall(a);
     x64_bind(a,failed);
     x64_mov_ri32(a,RAX,12);
     x64_jmp(a,report);
@@ -838,7 +864,7 @@ fn xl_worker(a: X64Asm&, m: const wdec::Module&, funcs: const i64[:], roles: con
     x64_mov_mr(a,true,R15,XL_HOST_SP,RAX);
     x64_mov_rm(a,true,RAX,R15,0);
     x64_mov_mr(a,true,R15,8,RAX);
-    x64_lea_disp(a,RAX,R15,16384);
+    x64_lea_disp(a,RAX,R15,XL_STACK_BASE);
     x64_mov_mr(a,true,R15,XL_FLOOR,RAX);
     x64_mov_rr(a,false,R9,R14);
     xl_switch(a,false);

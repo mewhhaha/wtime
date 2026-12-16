@@ -24,34 +24,36 @@ fn x64_fp_round(a: X64Asm&, wide: bool, mode: u16) {
     x64_cmp_ri(a,false,RCX,bias+(frac as i32));
     x64_jcc(a,CC_AE,large);
 
+    // Vector callers keep live scalar locals in R8 and R9 across lanes.
+    // Use only the virtual stack allocator’s scratch registers.
     // ECX = discarded bits (1..frac). Adding the mask rounds up.
-    x64_mov_ri32(a,R8,(bias as u32)+frac);
-    x64_sub_rr(a,false,R8,RCX);
-    x64_mov_rr(a,false,RCX,R8);
-    x64_mov_ri32(a,R8,1);
-    x64_shift_cl(a,wide,4,R8);
-    x64_sub_ri(a,wide,R8,1);
+    x64_mov_ri32(a,RDI,(bias as u32)+frac);
+    x64_sub_rr(a,false,RDI,RCX);
+    x64_mov_rr(a,false,RCX,RDI);
+    x64_mov_ri32(a,RDI,1);
+    x64_shift_cl(a,wide,4,RDI);
+    x64_sub_ri(a,wide,RDI,1);
     if mode < 2 {
         let skip = x64_new_label(a);
         x64_test_rr(a,wide,RDX,RDX);
         x64_jcc(a,if mode == 0 { CC_NE } else { CC_E },skip);
-        x64_add_rr(a,wide,RAX,R8);
+        x64_add_rr(a,wide,RAX,RDI);
         x64_bind(a,skip);
     } else if mode == 3 {
         // Add half a unit minus one, plus the retained low bit for
         // ties to even. The implicit leading bit is odd for exponent 0.
-        x64_mov_rr(a,wide,R9,RAX);
-        x64_shift_cl(a,wide,5,R9);
+        x64_mov_rr(a,wide,R11,RAX);
+        x64_shift_cl(a,wide,5,R11);
         x64_mov_ri32(a,RCX,1);
-        x64_and_rr(a,false,R9,RCX);
-        x64_mov_rr(a,wide,RCX,R8);
+        x64_and_rr(a,false,R11,RCX);
+        x64_mov_rr(a,wide,RCX,RDI);
         x64_shift_imm(a,wide,5,RCX,1);
         x64_add_rr(a,wide,RAX,RCX);
-        x64_add_rr(a,wide,RAX,R9);
+        x64_add_rr(a,wide,RAX,R11);
     }
     x64_mov_ri64(a,RCX,0xffffffffffffffff);
-    x64_xor_rr(a,wide,R8,RCX);
-    x64_and_rr(a,wide,RAX,R8);
+    x64_xor_rr(a,wide,RDI,RCX);
+    x64_and_rr(a,wide,RAX,RDI);
     x64_jmp(a,done);
 
     x64_bind(a,small);

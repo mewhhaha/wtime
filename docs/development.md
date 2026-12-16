@@ -451,13 +451,13 @@ The Rust result column records what the harness reported.
 | `adapted-rust-client` | 17 | Original Preview 1 tests ran against a Goose host via a test adapter. |
 | `fixture-replay` | 54 | Both CLI configurations matched 19 script and three compact import fixtures each. Ten WIT fixtures matched the generator. |
 | `paired-suite` | 691 | A named Rust test ran alongside a successful Goose port or fixture comparison. Individual assertions can differ. |
-| `driver-replay` | 15 | The original library driver or its command transcript ran against both producers. |
+| `driver-replay` | 47 | The original library driver or its command transcript ran against both producers. |
 | `shared-port` | 310 | Both Rust feature configurations passed. This row shares the other configuration's Goose evidence. |
 | `stock-reader-rejection` | 2 | Rust rejected the foreign build fingerprint. Both cases passed with the separate pinned reader. |
 | `no-compiler-call` | 2 | The adapted test ran without invoking either compiler entrypoint under observation. |
-| `opt-in-pair` | 5 | Rust ignored these in the initial run. The two decoder audits ran in both configurations and the AOT batch driver ran separately with Goose comparisons. |
-| `ignored` | 5 | Rust ignored the test in this configuration. No additional paired run appears in this report. |
-| `not-selected` | 355 | Other tests in the same target have evidence. This case was outside the recorded selection. |
+| `opt-in-pair` | 7 | The two decoder audits in both configurations, AOT batch driver, gdev compiler and Scriptw metadata tests ran separately with Goose comparisons. |
+| `ignored` | 3 | The continuation and HTTP throughput benchmarks remain deferred to #25. |
+| `not-selected` | 323 | Other tests in the same target have evidence. This case was outside the recorded selection. |
 | `unmapped` | 129 | The report has no per-case evidence for this target and configuration. |
 
 The [comparison script](../scripts/check_reference_coverage.py) reruns
@@ -481,7 +481,23 @@ preopen and atomic output behavior. It does not inspect Rust parser
 structures. The TLS-enabled certificate parsing assertion and spurious
 timer wakeups remain outside this comparison.
 
-The 484 unselected or unmapped rows and 310 shared rows leave 794 entries
+The [x64 unit comparison](../scripts/check_x64_units.py) records the inputs
+and output of the original native library driver in a temporary Rust checkout.
+It matches each image to its test, Wasm, code generation options and inline
+bindings. It replays the same inputs through that driver with Goose images.
+On the reference machine, 34 named tests produced 69 sequences with 1,275
+call requests, including a failed constructor. Two tests already had driver
+coverage. Host CPU capabilities can affect the ISA variants exercised.
+The comparison covers observable results, including callback effects.
+Rust optimization passes, register assignments and training decisions have
+no corresponding per-pass comparison.
+
+The gdev test checks deterministic library bytes with one and eight workers
+within each compiler. The Scriptw test compares 12 fields from Rust's
+metadata decoder for each of three Store images. Neither test runs the
+generated application. The Scriptw execution checks are separate.
+
+The 452 unselected or unmapped rows and 310 shared rows leave 762 entries
 without a separate Goose comparison in those three categories. Other
 scripts may exercise some of them. The inventory tracks these gaps in
 [#24](https://github.com/mewhhaha/wtime/issues/24). The two stock reader
@@ -503,14 +519,17 @@ the Rust revision with the locked sources in its `.cache` directory. Use
 Rust 1.99.0 with the Wasm targets, WABT and the same `GOOSEW` and
 `WTIME_AOT_BIN` as the build. Keep the build unchanged during the run.
 The Scriptw directory holds `smoke.wasm` and `smoke.wasm.runtime.wasm`.
-Omitting that option records `skipped-scriptw`. For the 23 additional
+Omitting that option records `skipped-scriptw`. The metadata test also
+requires `tiny.wasm`. The gdev input used here had SHA-256
+`a78e12b1913d99ae2d4438c5cd3091169bc85beae8758d678cff60d1aff8796f`.
+Missing optional fixtures leave the corresponding tests ignored. For the 23 additional
 ARM64 test groups, provide QEMU, Zig and an ARM64 glibc sysroot.
 Omitting `--arm-qemu` leaves those rows unselected.
 
 ```sh
 export QEMU_LD_PREFIX="$ARM_SYSROOT"
 python3 -B scripts/check_reference_coverage.py "$RUST" --arm-qemu "$QEMU_AARCH64" \
-  --out-dir build/coverage --scriptw-dir "$SCRIPTW_DIR"
+  --out-dir build/coverage --scriptw-dir "$SCRIPTW_DIR" --game "$GDEV/.pen/runtime/game.wasm"
 ```
 
 The [report generator](../scripts/check_reference_coverage.py) retains the

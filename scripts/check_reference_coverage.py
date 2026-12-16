@@ -19,6 +19,7 @@ import check_h2_client
 import check_run_original
 import check_reactor
 import check_reports
+import check_x64_units
 import inventory_reference as reference
 from test import build_linux_test, build_test, decoder_keys, test_decoder
 
@@ -92,6 +93,19 @@ def rust_runs(root, output, harnesses):
                         rust=result, ignored=kind == "ignored", goose="unmapped", issue=24)
         print(group, config, dict(Counter(actual.values())), flush=True)
     return rows, errors
+
+
+def x64_unit_comparisons(rows, root, scriptw, game):
+    hits, external = check_x64_units.compare(root, ROOT / "build/wtime-aot", scriptw, game)
+    for name, calls in hits.items():
+        row = rows["tools/wtime-aot", "all-features", "src/lib.rs", name]
+        assert row["goose"] in ("driver-replay", "unmapped"), (name, row)
+        row.update(goose="driver-replay", calls=calls)
+        row.setdefault("comparisons", []).append("x64_units")
+    for name, comparison in external.items():
+        row = rows["tools/wtime-aot", "all-features", "src/lib.rs", name]
+        assert row["rust"] == "ignored"
+        row.update(goose="opt-in-pair", comparisons=[comparison])
 
 
 def observations(rows, root, output, scriptw):
@@ -981,6 +995,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("reference", type=Path, help="clean Rust checkout with locked test sources")
     parser.add_argument("--out-dir", type=Path, required=True)
+    parser.add_argument("--game", type=Path, help="gdev game.wasm for the opt-in AOT test")
     parser.add_argument("--scriptw-dir", type=Path, help="directory with smoke.wasm and smoke.wasm.runtime.wasm")
     parser.add_argument("--arm-qemu", type=Path, help="run the ARM64 oracle groups with this QEMU executable")
     parser.add_argument("--arm-cc", default="zig cc -target aarch64-linux-gnu")
@@ -993,7 +1008,9 @@ def main():
     (output / "inventory.json").write_text(json.dumps(harnesses, indent=2) + "\n")
     rows, errors = rust_runs(root, output, harnesses)
     try:
-        observations(rows, root, output, args.scriptw_dir.resolve(strict=True) if args.scriptw_dir else None)
+        scriptw = args.scriptw_dir.resolve(strict=True) if args.scriptw_dir else None
+        observations(rows, root, output, scriptw)
+        x64_unit_comparisons(rows, root, scriptw, args.game)
         if args.arm_qemu:
             arm_oracle_comparisons(rows, root, output, args)
     except Exception as exc:
