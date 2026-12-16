@@ -8,13 +8,67 @@ import binary;
 import decode.module;
 import runtime.digest;
 
+// A profile is a hint. Keep the checked indirect call as the fallback
+// and validate the signatures of ranked targets at the actual call site.
+struct ProfileTargets {
+    count: i64 = 0,
+    ids: u32[3] = [0; 3],
+}
+
+fn profile_targets(data: const u8[:], pos: i64, v2: bool) -> ProfileTargets {
+    var targets = ProfileTargets {};
+    let total = binary::u64le(data,pos);
+    if total < 64 { return targets; }
+    var weights: u64[3] = [0; 3];
+    let arms: i64 = if v2 { binary::u32le(data,pos+20) as i64 } else { 0 };
+    // check_profile has bounded n_targets. Deduplicate by maximum weight
+    // and order by decreasing count, then increasing function index.
+    for k in arms {
+        let id = binary::u32le(data,pos+24+4*k);
+        let hits = binary::u64le(data,pos+40+8*k);
+        if hits == 0 { continue; }
+        var i = 0;
+        while i < targets.count && targets.ids[i] != id { i += 1; }
+        if i == targets.count { targets.count += 1; }
+        else if weights[i] >= hits { continue; }
+        while i > 0 && (weights[i-1] < hits || (weights[i-1] == hits && targets.ids[i-1] > id)) {
+            targets.ids[i] = targets.ids[i-1];
+            weights[i] = weights[i-1];
+            i -= 1;
+        }
+        targets.ids[i] = id;
+        weights[i] = hits;
+    }
+    if targets.count == 0 {
+        targets.ids[0] = binary::u32le(data,pos+16);
+        weights[0] = binary::u64le(data,pos+8);
+    }
+    // Compute ceil(total * ratio) without overflowing a 64-bit counter.
+    // Two or three candidates need >=16 calls and >=15% each, >=75% together.
+    let minimum = (total/20)*3 + ((total%20)*3+19)/20;
+    var needed = total-total/4;
+    var count: i64 = 0;
+    for i in targets.count {
+        let hits = weights[i];
+        if hits < 16 || hits < minimum { break; }
+        needed = if hits >= needed { 0 } else { needed-hits };
+        count += 1;
+    }
+    if count >= 2 && needed == 0 { targets.count = count; }
+    else {
+        let dominant = (total/5)*3 + ((total%5)*3+4)/5;
+        targets.count = if weights[0] >= dominant && weights[0] <= total { 1 } else { 0 };
+    }
+    return targets;
+}
+
 root struct Pgo {
     path: u8[>..] = [],
     small: bool = false,
     mixed: bool = false,
     hot: bool[>..] = [],
     hot_count: i64 = 0,
-    preferred: i64[>..] = [],
+    preferred: ProfileTargets[>..] = [],
     order: u32[>..] = [],
     body_sites: i64[>..] = [],
     next_site: i64 = 0,
@@ -351,13 +405,7 @@ fn bind_profile(p: Pgo&, m: const wdec::Module&, raw: const u8[:], data: const u
     for i in count { p.hot.push(binary::u64le(data, start + i * 8) >= threshold); }
     var pos = start + count * 8;
     for _ in sites {
-        let hits = binary::u64le(data, pos);
-        let top = binary::u64le(data, pos + 8);
-        let target = binary::u32le(data, pos + 16);
-        let minimum = (hits / 5) * 3 + ((hits % 5) * 3 + 4) / 5;
-        if hits >= 64 && top >= minimum && top <= hits && target < wdec::mod_total_funcs(m) {
-            p.preferred.push(target);
-        } else { p.preferred.push(-1); }
+        p.preferred.push(profile_targets(data,pos,v2));
         pos += width;
     }
     for _ in edges {

@@ -1059,31 +1059,31 @@ fn x64_compile_func_body(
                 x64_jmp(a,dispatch[ins.a]);
                 continue;
             }
-            var likely: i64 = -1;
+            var choices = ProfileTargets {};
             if op == 0x11 || op == 0x14 {
                 let pg = pgo;
                 if pg {
                     let site = pg.next_site;
                     pg.next_site += 1;
                     if recording { x64_count_target(a, pg.sites_offset + 64 * site); }
-                    if site < pg.preferred.len && (!pg.mixed || pg.hot[body_idx]) { likely = pg.preferred[site]; }
+                    if site < pg.preferred.len && (!pg.mixed || pg.hot[body_idx]) { choices = pg.preferred[site]; }
                 }
             }
-            if likely >= 0 {
-                let tid, ok = wdec::mod_func_type_idx(m, likely as u32);
-                if !ok || !wval::defined_subtype(m, 0, tid, 0, ins.a) { likely = -1; }
-            }
-            if likely >= 0 {
+            var done: i64 = -1;
+            for k in choices.count {
+                let likely = choices.ids[k];
+                let tid, ok = wdec::mod_func_type_idx(m,likely);
+                if !ok || !wval::defined_subtype(m,0,tid,0,ins.a) { continue; }
+                if done < 0 { done = x64_new_label(a); }
                 let miss = x64_new_label(a);
-                let done = x64_new_label(a);
-                x64_cmp_ri(a, true, RAX, (likely + 1) as i32);
-                x64_jcc(a, CC_NE, miss);
-                x64_call(a, func_lbls[likely]);
-                x64_jmp(a, done);
-                x64_bind(a, miss);
-                x64_call(a, dispatch[ins.a]);
-                x64_bind(a, done);
-            } else { x64_call(a, dispatch[ins.a]); }
+                x64_cmp_ri(a,true,RAX,(likely+1) as i32);
+                x64_jcc(a,CC_NE,miss);
+                x64_call(a,func_lbls[likely]);
+                x64_jmp(a,done);
+                x64_bind(a,miss);
+            }
+            x64_call(a,dispatch[ins.a]);
+            if done >= 0 { x64_bind(a,done); }
             store_check_exception(a,handler);
         } else if op == 0x25 || op == 0x26 {
             if store { store_table_access(a,m,ins.a,op == 0x26,traps.table_bounds,spectre); }

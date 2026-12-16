@@ -705,6 +705,10 @@ The `build/wtime-aot` launcher supplies the Linux CPU flags for direct and cache
 
 The [CPU comparison](../scripts/check_x64_cpu.py) checks 25 explicit target names, native selection, cache equivalence, bit operations, a parallel build and shared library execution against Rust `6946bfe6`. Run `python3 -B scripts/check_x64_cpu.py --oracle "$RUST_AOT" --qemu qemu-x86_64` with WABT, objdump, a baseline x86-64 C compiler and a compatible libc. QEMU adds Conroe, Nehalem and Haswell guest CPUs. Hardware shadow stack activation and the full set of Rust vector optimizations remain unverified.
 
+#### Linux ARM64 target selection
+
+Run `python3 -B scripts/check_aarch64_cpu.py --oracle "$RUST_AOT"` on ARM64, or add `--qemu qemu-aarch64 --cc aarch64-linux-gnu-gcc` and set `QEMU_LD_PREFIX` to the guest sysroot. On Rust `6946bfe6` and Goose, eight accepted target names share the same executable code and cache entry on this backend. The test also compares eight rejected inputs and calls a linked library. The cross test runs the executables and client on Cortex-A53 and max under QEMU.
+
 #### Linux x64 shared libraries
 
 Run `python3 -B scripts/check_x64_library.py "$RUST" --oracle "$RUST_AOT" --aot build/wtime-aot --runner build/wtime-run` with the Rust source and compiler from `6946bfe6`, the revision pinned in CI. The script needs Rust, cc, readelf and wat2wasm. The [linked C probe](../tests/fixtures/aot/library.c) originally failed to link on Goose because 17 of the 18 core functions were missing. Both native backends now pass it. The public version query returns 1 for Library Protocol v1 under ABI 8. The private C API linker keeps its own version marker.
@@ -753,7 +757,7 @@ For emulation, launch the static compiler with `qemu-aarch64 -L /` in the wrappe
 
 Standalone ARM64 now executes start functions, checks memory and table ranges and links the same separately compiled Goose numeric and process helpers as x64. The helpers use private linear memories. Unsupported imports, instructions and layouts produce compilation errors. Remaining gaps include floating-point and vector operations, reference types and the full host surface.
 
-The bootstrap lacks chmod. On Linux, `build/wtime-aot` sets modes on private staging files and publishes them with same-directory renames. Use the launcher for executable outputs. Invoking the underlying `.elf` directly bypasses mode setting. The Goose compiler verifies cached artifacts against SHA-256 sidecars, using the Rust merkle256k format above 256 KiB. It uses x64 CPU profiles for cache identity and still emits the common instruction subset. Timing output marks unavailable compiler phases and includes linking in emission. On x64, `--guard-pages` reserves inaccessible space around linear memory and commits pages during growth while retaining explicit bounds checks. On AArch64 only option handling and cache separation have been verified. CPU-specific instruction selection, parallel jobs, time limits, and full host and embedding support remain open.
+The bootstrap lacks chmod. On Linux, `build/wtime-aot` sets modes on private staging files and publishes them with same-directory renames. Use the launcher for executable outputs. Invoking the underlying `.elf` directly bypasses mode setting. The Goose compiler verifies cached artifacts against SHA-256 sidecars, using the Rust merkle256k format above 256 KiB. It uses the resolved x64 CPU profile for instruction selection and cache identity. Timing output marks unavailable compiler phases and includes linking in emission. On x64, `--guard-pages` reserves inaccessible space around linear memory and commits pages during growth while retaining explicit bounds checks. The AArch64 comparisons cover standalone executables and Library Protocol clients. Native Store hosting, incremental parallelism and cancellation during publication remain open.
 
 #### AOT input and cache checks on Linux
 
@@ -1704,14 +1708,15 @@ Both backends match all 81 calls by default and with each of `--guard-pages`, `-
 
 Use `--backend x64` or `--backend aarch64` with `--pgo-gen PATH`. Executables write a WTPGO2 profile on normal return. Library Protocol instances write it on `wtime_aot_drop`. A profile records function entries, up to three candidate functions per indirect site, and counts for both outcomes of conditional branches. Each instance has its own counters. Dropping another instance with the same path replaces the file.
 
-Use `--pgo-use PATH` to consume WTPGO1 or WTPGO2. The compiler checks the file format before reading the module and then verifies the module digest, function count and indirect site count. It places frequently called functions first while keeping site IDs in module order. A frequent target can get a guarded direct call with a checked dispatcher for misses. On x64 the legacy `--baseline` flag limits specialization to functions with hot entry or edge counts. The cache key includes the generation path and the supplied profile bytes.
+Use `--pgo-use PATH` to consume WTPGO1 or WTPGO2. The compiler checks the file format before reading the module and then verifies the module digest, function count and indirect site count. It places frequently called functions first while keeping site IDs in module order. After at least 64 calls, both native backends rank up to three distinct targets with at least 16 hits and 15% of calls each. A combined share of 75% qualifies the group for direct calls. Otherwise a single target with at least 60% can qualify. Direct calls require a matching signature and use the checked dispatcher for misses. On x64 the legacy `--baseline` flag limits specialization to functions with hot entry or edge counts. The cache key includes the generation path and the supplied profile bytes.
 
 Run [the profile comparison](../scripts/check_aot_profiles.py) on the matching Linux host with `python3 -B scripts/check_aot_profiles.py --backend x64 --oracle /path/to/rust/wtime-aot`. Use `--backend aarch64` on ARM64. For cross testing, also set `QEMU_LD_PREFIX` to a guest sysroot and supply `--qemu` and `--cc` for the guest runner and C compiler. Without a local `wtime-conformance` the script uses `wat2wasm`.
 
-Per backend, the comparison checks these cases against Rust `2fe6f48`.
+Per backend, the comparison checks these cases against Rust `6946bfe6`.
 
 - Four single-leaf and multi-leaf training profiles and 56 cross-compiler runs cover alternate targets and traps.
-- Eight cached branch profiles cover both directions of `if` and `br_if`. Each compiler runs the opposite path for each profile.
+- Retraining changes executable code in 32 combinations. Another 84 calls check ranked targets, invalid indices and fallback traps.
+- Eight cached branch profiles cover both directions of `if` and `br_if`. Each compiler runs the opposite path for each profile and checks reuse of byte-identical profiles across producers.
 - Four library profiles and eight cross-compiler runs cover two indirect sites with different target distributions and four- and 200-iteration loops.
 - 84 comparisons check status, stdout and stderr for malformed, incompatible, oversized, missing and nonregular profiles. Both compilers also accept the legacy site layout.
 

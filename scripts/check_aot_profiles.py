@@ -135,6 +135,7 @@ def branches(tmp, build, compilers, backend, runner):
           (func (export "_start") {body}))""")
         encode(build, wat, wasm)
         reference = {}
+        used = {}
         for trainer, compiler in compilers.items():
             profile = tmp / f"{index}-{trainer}.wtpgo"
             train = cached(compiler, ["--pgo-gen", profile])
@@ -145,9 +146,16 @@ def branches(tmp, build, compilers, backend, runner):
                 assert list(struct.iter_unpack("<IIIQ", data[48:])) == [
                     (0, 0, 1, value), (0, 0, 2, 1 - value)], (trainer, data)
                 assert data == reference.setdefault(value, data)
-                for consumer in compilers.values():
+                for label, consumer in compilers.items():
                     exe = cached(consumer, ["--pgo-use", profile])
+                    # The cache follows the profile bytes even when another
+                    # producer writes them to a different file.
+                    artifact = (exe, exe.stat().st_mtime_ns)
+                    assert used.setdefault((label, value), artifact) == artifact, (label, value, used)
+                    assert exe != train
                     run(exe, 1 - value, expected[1 - value])
+        for label in compilers:
+            assert used[label, 0][0] != used[label, 1][0], (label, used)
     print(f"{backend} matched 8 cached branch profiles and 16 runs on the opposite path")
 
 
@@ -225,6 +233,87 @@ def invoke(exe: Path, slot: int, runner) -> None:
             1, b"", b"Trap: " + message + b"\n"), (exe.name, slot, result)
 
 
+def executable_segments(exe):
+    # Compare only executable PT_LOAD bytes. Cache paths, profile names and
+    # build metadata outside the text segment should not count as code changes.
+    data = exe.read_bytes()
+    assert data.startswith(b"\x7fELF\x02\x01")
+    offset, = struct.unpack_from("<Q", data, 32)
+    stride, count = struct.unpack_from("<HH", data, 54)
+    segments = []
+    for i in range(count):
+        kind, flags, start, _, _, size = struct.unpack_from("<IIQQQQ", data, offset + i * stride)
+        if kind == 1 and flags & 1:
+            assert size and start + size <= len(data)
+            segments.append(data[start:start + size])
+    assert segments
+    return segments
+
+
+def target_changes(tmp, wasm, compilers, backend, runner):
+    # Retrain the same module at the same path. A compiler that only includes
+    # the profile in the cache key will emit identical code for both inputs.
+    for trainer, compiler in compilers.items():
+        profile = tmp / f"target-{trainer}.wtpgo"
+        train = tmp / "target-train"
+        flags = [wasm, "--backend", backend]
+        subprocess.run([compiler, *flags, "--pgo-gen", profile, "-o", train], check=True, timeout=30)
+        first = {}
+        for hot in (0, 2):
+            profile.unlink(missing_ok=True)
+            invoke(train, hot, runner)
+            counts = struct.unpack_from("<5Q", profile.read_bytes(), 40)
+            assert counts[hot] == 200 and sum(counts) == 201, counts
+            for consumer, driver in compilers.items():
+                exe = tmp / "target-program"
+                subprocess.run([driver, *flags, "--pgo-use", profile, "-o", exe], check=True, timeout=30)
+                code = executable_segments(exe)
+                if hot == 0:
+                    first[consumer] = code
+                else:
+                    assert first[consumer] != code, (backend, trainer, consumer)
+                for slot in (hot, 2 - hot, 3, -1):
+                    invoke(exe, slot, runner)
+    print(f"{backend} changed native code on retraining in all four pairings and passed 32 runs")
+
+
+def ranked_targets(tmp, wasm, compilers, backend, runner):
+    # Keep entry counts fixed so a layout change alone cannot satisfy this
+    # test. Only the call-site histogram changes. Indices 2..4 are compatible
+    # callees, index 5 has a different signature.
+    profile = tmp / "ranked.wtpgo"
+    train = tmp / "ranked-train"
+    flags = [wasm, "--backend", backend]
+    subprocess.run([compilers["rust"], *flags, "--pgo-gen", profile, "-o", train], check=True, timeout=30)
+    invoke(train, 1, runner)
+    data = bytearray(profile.read_bytes())
+    assert struct.unpack_from("<II", data, 8) == (5, 1)
+    cases = {
+        "two": [(2, 110), (3, 90)],
+        "other-two": [(3, 110), (4, 90)],
+        "three": [(2, 85), (3, 65), (4, 50)],
+        "other-three": [(3, 85), (4, 65), (2, 50)],
+        "unsorted": [(3, 90), (2, 110), (2, 80)],
+        "invalid": [(5, 85), (0xffffffff, 65), (3, 50)],
+    }
+    for label, compiler in compilers.items():
+        code = {}
+        for case, targets in cases.items():
+            top, hits = max(targets, key=lambda pair: pair[1])
+            ids, weights = zip(*(targets + [(0, 0)] * (3 - len(targets))))
+            struct.pack_into("<QQII3II3Q", data, 80, 200, hits, top, len(targets), *ids, 0, *weights)
+            profile.write_bytes(data)
+            exe = tmp / "ranked-program"
+            subprocess.run([compiler, *flags, "--pgo-use", profile, "-o", exe], check=True, timeout=30)
+            code[case] = executable_segments(exe)
+            for slot in (0, 1, 2, 3, 4, 5, -1):
+                invoke(exe, slot, runner)
+        assert code["two"] != code["other-two"], label
+        assert code["three"] != code["other-three"], label
+        assert code["two"] == code["unsorted"], label
+    print(f"{backend} matched two- and three-target selection, duplicate and invalid hints, 84 runs")
+
+
 def clock_policy(tmp, build, compilers, backend, runner):
     wat = tmp / "clock.wat"
     wasm = wat.with_suffix(".wasm")
@@ -286,6 +375,8 @@ def compare(tmp: Path, build: Path, oracle: Path, backend, runner, cc) -> None:
         assert profiles[0] == profiles[1], profiles
         if not size:
             diagnostics(tmp, wasm, compilers, backend, digest, profiles[0])
+            target_changes(tmp, wasm, compilers, backend, runner)
+            ranked_targets(tmp, wasm, compilers, backend, runner)
     print(f"{backend} matched 4 training profiles and 56 cross-compiler runs including alternate targets and traps")
     branches(tmp, build, compilers, backend, runner)
     for trips in (4, 200):

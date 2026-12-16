@@ -328,28 +328,28 @@ fn a64_definitions(a: A64Asm&, m: const wdec::Module&, func_lbls: const i64[:], 
                     a64_leave(a,frame_bytes);
                     a64_b(a,target);
                 } else {
-                    var likely: i64 = -1;
+                    var choices = ProfileTargets {};
                     if op == 0x11 || op == 0x14 {
                         let site = pgo.next_site;
                         pgo.next_site += 1;
                         if recording { a64_count_target(a,pgo.sites_offset+64*site); }
-                        if site < pgo.preferred.len { likely = pgo.preferred[site]; }
-                        if likely >= 0 {
-                            let tid,ok = wdec::mod_func_type_idx(m,likely as u32);
-                            if !ok || !wval::defined_subtype(m,0,tid,0,ty) { likely = -1; }
-                        }
+                        if site < pgo.preferred.len { choices = pgo.preferred[site]; }
                     }
-                    if likely >= 0 {
+                    var done: i64 = -1;
+                    for k in choices.count {
+                        let likely = choices.ids[k];
+                        let tid,ok = wdec::mod_func_type_idx(m,likely);
+                        if !ok || !wval::defined_subtype(m,0,tid,0,ty) { continue; }
+                        if done < 0 { done = a64_new_label(a); }
                         let miss = a64_new_label(a);
-                        let done = a64_new_label(a);
                         a64_mov_imm64(a,1,(likely+1) as u64);
                         a64_cmp(a,0,1,1,miss);
                         a64_bl(a,func_lbls[likely]);
                         a64_b(a,done);
                         a64_bind(a,miss);
-                        a64_bl(a,target);
-                        a64_bind(a,done);
-                    } else { a64_bl(a,target); }
+                    }
+                    a64_bl(a,target);
+                    if done >= 0 { a64_bind(a,done); }
                     if m.tags.len > 0 { a64_cmp(a,15,31,1,handlers[handlers.len-1]); }
                 }
             } else if op == 0x1A {

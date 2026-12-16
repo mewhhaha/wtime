@@ -424,6 +424,7 @@ fn run_with_cache(
     }
     let pg = pgo;
     if pg {
+        if profile_data.len != 0 { tag.append("ranked-v2/"); }
         format(tag, pg.mixed, "/", pg.path.len, "/", pg.path, "/", profile_data.len, "/");
     } else {
         format(tag, false, "/0//", profile_data.len, "/");
