@@ -39,12 +39,7 @@ fn main() {
             i += 1;
         } else if a == "--module-prefix" {
             if i == argv.len { fail("missing path after '--module-prefix'", true); }
-            let p = argv[i];
-            var left: i64 = 0;
-            var right = p.len;
-            while left < right && p[left] <= 32 { left += 1; }
-            while right > left && p[right - 1] <= 32 { right -= 1; }
-            opts.prefix = p[left..right];
+            opts.prefix = argv[i];
             i += 1;
         } else if a == "-o" || a == "--output" {
             if i == argv.len { format(msg, "missing path argument after '", a, "'"); fail(msg, true); }

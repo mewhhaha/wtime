@@ -145,6 +145,7 @@ jobs:
           rustup target add wasm32-unknown-unknown
           python3 -B scripts/check_bindgen.py --oracle "$reference/target/debug/wtime-bindgen" --guest-execution
           python3 -B scripts/check_wit_fixtures.py .cache/rust-oracle
+          WTIME_AOT_BIN="$HOME/.local/opt/prev-wtime/wtime-aot" python3 -B scripts/check_bindgen_original.py .cache/rust-oracle
           python3 -B scripts/check_bindgen_fixtures.py .cache/rust-oracle --compile-guests --execute-hosts
 
       - name: Run original Preview 1 filesystem tests on both hosts

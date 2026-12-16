@@ -108,14 +108,64 @@ for (const s of ["", "café", "🐥".repeat(20000), "again"]) {
 """], cwd=tmp, check=True, timeout=15)
 
 
+
+def execute_serde(tmp, bindings, library):
+    """Build serde separately so the comparison uses the supplied host rlib."""
+    import json
+    project = tmp / "serde-test"
+    project.mkdir()
+    (project / "Cargo.toml").write_text("""[workspace]
+[package]
+name = "binding-check"
+version = "0.0.0"
+edition = "2024"
+[lib]
+path = "lib.rs"
+[dependencies]
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.157"
+""")
+    (project / "lib.rs").touch()
+    output = subprocess.check_output(["cargo", "build", "--message-format=json-render-diagnostics",
+                                      "--target-dir", "target"], cwd=project, text=True, timeout=180)
+    links = []
+    for line in output.splitlines():
+        msg = json.loads(line)
+        name = msg.get("target", {}).get("name")
+        if name in ("serde", "serde_json"):
+            lib, = [f for f in msg["filenames"] if f.endswith(".rlib")]
+            links.extend(["--extern", f"{name}={lib}"])
+    (project / "roundtrip.rs").write_bytes(bindings + r"""
+fn main() {
+    use model::{Answer, Row};
+    let item = Answer::Found(vec![Row { key: "λ".into(), value: i64::MIN }]);
+    let data = serde_json::to_string(&item).unwrap();
+    assert_eq!(data, r#"{"Found":[{"key":"λ","value":-9223372036854775808}]}"#);
+    assert_eq!(serde_json::from_str::<Answer>(&data).unwrap(), item);
+    assert_eq!(serde_json::from_str::<Answer>(r#""Missing""#).unwrap(), Answer::Missing);
+    assert!(serde_json::from_str::<Answer>(r#"{"Found":[{"key":1}]}"#).is_err());
+}
+""".encode())
+    subprocess.run(["rustc", "--edition=2024", "-Dwarnings", "--extern", f"wtime_component_host={library}",
+                    "-L", f"dependency={library.parent / 'deps'}", "-L", "dependency=target/debug/deps",
+                    *links, "roundtrip.rs"], cwd=project, check=True, timeout=90)
+    subprocess.run([project / "roundtrip"], check=True, timeout=10)
+    print("Serialized and restored a nested WIT variant, list and record")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--oracle", type=Path, required=True)
     parser.add_argument("--bindgen", type=Path, default=Path("build/wtime-bindgen"))
     parser.add_argument("--component-host", type=Path, help="Rust wtime_component_host rlib for compile checks")
     parser.add_argument("--guest-execution", action="store_true", help="Compile a wasm32 guest and execute it with Node")
+    parser.add_argument("--serde", action="store_true", help="run generated JSON bindings with serde")
     args = parser.parse_args()
+    if args.serde and not args.component_host:
+        parser.error("--serde needs --component-host")
     programs = {
+        "serde": """package demo:types; interface model { record row { key: string, value: s64 }
+            variant answer { missing, found(list<row>) } }""",
         "cross-borrow": """interface handles { resource fd; type ref = borrow<fd>; }
             interface messages { use handles.{ref as file}; variant msg { data(file), stop } }
             world app { use messages.{msg}; export fetch: async func() -> future<list<msg>>; }""",
@@ -346,6 +396,10 @@ def main():
              ["interface.wit", "--async-exports", "--async-imports"],
              ["async-interface.wit", "--guest"], ["async-export.wit", "--guest"],
              ["scalar.wit", "--module-prefix", "  "],
+             ["scalar.wit", "--module-prefix", "\u2002\t\u00a0"],
+             ["demo.wit", "--module-prefix", "\u1680\u0085demo::api\u2028\u3000"],
+             ["demo.wit", "--module-prefix", "\vdemo::api\f"],
+             ["scalar.wit", "--guest", "--module-prefix", "  "],
              *[[name + ".wit"] for name in programs]]
     cases.extend([[name + ".wit"] for name in
                   ("flags8", "flags33", "flags65", "records", "aliases", "options", "roundtrip", "ordered")])
@@ -353,7 +407,7 @@ def main():
                   ["streams.wit", "--module-prefix", "crate::demo::api"],
                   ["resources.wit", "--async-imports", "--async-exports"],
                   ["aggregates.wit", "--async-imports", "--async-exports"],
-                  ["aggregates.wit", "--module-prefix", "crate::demo::api"], ["aggregates.wit", "--derive-serde"]])
+                  ["aggregates.wit", "--module-prefix", "crate::demo::api"], ["aggregates.wit", "--derive-serde"], ["serde.wit", "--derive-serde"]])
     cases.extend([[name + ".wit", "--guest"] for name in
                   (*guest, "demo", "scalar", "multi", "imports", "interface", "keywords")])
     cases.extend([[name + ".wit", "--guest", "--derive-serde"]
@@ -419,6 +473,9 @@ def main():
         for argv in cases:
             rust, goose = (run(exe, argv) for exe in (args.oracle, args.bindgen))
             if rust == goose and rust[0] in (0, 1, 2):
+                if args.serde and argv == ["serde.wit", "--derive-serde"]:
+                    assert goose[0] == 0, goose[2]
+                    execute_serde(tmp, goose[1], args.component_host.resolve(strict=True))
                 if args.guest_execution and argv == ["roundtrip.wit", "--guest"]:
                     execute_guest(tmp, goose[1])
                 if argv and argv[0].startswith("flat-") and argv[0].endswith(".wit"):
