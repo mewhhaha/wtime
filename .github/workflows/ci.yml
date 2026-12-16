@@ -139,6 +139,9 @@ jobs:
           python3 -B scripts/check_goose_imports.py --oracle "$oracle"
 
       - name: Compare generated host and guest bindings against Rust v0.15.0
+        # The reference tests invoke rustc from inside the pinned Rust checkout.
+        env:
+          RUSTUP_TOOLCHAIN: 1.99.0
         run: |
           reference=.cache/rust-oracle/tools/wtime-bindgen
           cargo build --locked --manifest-path "$reference/Cargo.toml"
@@ -188,7 +191,6 @@ jobs:
 
       - name: Run the original Rust proc macro tests with the Goose generator
         run: |
-          (cd .cache/rust-oracle && rustup target add wasm32-unknown-unknown)
           python3 -B scripts/check_bindgen_macro.py .cache/rust-oracle \
             --wtime-aot "$HOME/.local/opt/prev-wtime/wtime-aot"
 
