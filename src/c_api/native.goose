@@ -16,7 +16,6 @@ extern fn reserve(addr: u64, size: u64, prot: u64, flags: u64, fd: i64, pos: u64
 extern fn protect(addr: u64, size: u64, mode: u64) -> i64 = "wt_c_protect";
 extern fn advise(addr: u64, size: u64, advice: u64) -> i64 = "wt_c_advise";
 extern fn unmap(addr: u64, size: u64) -> i64 = "wt_c_unmap";
-extern fn describe(entry: u64, desc: u64) = "wt_c_describe";
 extern fn enter(frame: u64, resume: u64) -> i64 = "wt_c_enter";
 extern fn cpu() -> i64 = "wt_c_cpu";
 extern fn native_copy(dst: u64, src: u64, size: u64) = "wt_c_copy";

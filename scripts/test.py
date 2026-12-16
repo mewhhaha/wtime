@@ -1590,32 +1590,8 @@ def test_wtime_bindgen_and_c_api(build_dir: Path, tmp: Path, goosew: str) -> Non
     assert "out of fuel" in short.stderr, short
     print("  [PASS] native GC across linked modules at both fuel boundaries")
     check_http_library(tmp / "c-http", c_api_so)
-    clib = ctypes.CDLL(str(build_dir / "libwtime_scalar.so"))
-    clib.wtime_aot_abi_version.restype = ctypes.c_uint32
-    clib.wtime_abi_version.restype = ctypes.c_int32
-    assert clib.wtime_aot_abi_version() == 8
-    assert clib.wtime_abi_version() == 1
-    # Exercise the scalar embedding interface beyond the version symbols.
-    add = bytes.fromhex("0061736d0100000001070160027f7f017f030201000707010361646400000a09010700200020016a0b")
-    clib.wtime_module_compile.restype = ctypes.c_int64
-    clib.wtime_scalar_instance_new.argtypes = [ctypes.c_int64]
-    clib.wtime_scalar_instance_new.restype = ctypes.c_int64
-    clib.wtime_call_i32_2.argtypes = [ctypes.c_int64, ctypes.c_int32, ctypes.c_int32]
-    clib.wtime_buf_len.restype = ctypes.c_int64
-    clib.wtime_buf_clear()
-    for b in add:
-        clib.wtime_buf_push(b)
-    assert clib.wtime_buf_len() == len(add)
-    assert clib.wtime_module_validate() == 0
-    module = clib.wtime_module_compile()
-    assert module >= 0
-    instance = clib.wtime_scalar_instance_new(module)
-    assert instance >= 0
-    clib.wtime_name_clear()
-    for b in b"add":
-        clib.wtime_name_push(b)
-    assert clib.wtime_call_i32_2(instance, 21, 21) == 42
-    assert clib.wtime_call_i32_2(instance, -2, 1) == -1
+    from check_c_api import check_scalar
+    check_scalar(build_dir / "libwtime_scalar.so")
     print("  [PASS] wtime-bindgen & wtime-c-api (dlopen, compile, instantiate and call)")
 
 

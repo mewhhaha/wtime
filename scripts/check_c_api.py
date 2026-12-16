@@ -70,7 +70,15 @@ def extern_bindings(tmp, implementation, names):
     return output
 
 
-def private_config(tmp, host, implementation, libs, goosew, bootstrap):
+def build_config(dest, goosew, bootstrap, *, arm_store=False):
+    dest.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory() as cache:
+        build.build_c_library(build.find_goosew(goosew), build.find_prev_wtime_aot(bootstrap),
+                              "-O2", Path(cache), dest / LIBRARY,
+                              entrypoint=str(ROOT / "tests/fixtures/c-api/config.goose"), arm_store=arm_store)
+
+
+def private_config(tmp, host, implementation, libs, goosew, bootstrap, config_library):
     # Reuse the pinned test's operations, expected values and enum types.
     # Only the read of a private Rust field needs an adapter.
     name = "wasi_stdio_streams_and_fuel_configure_independently"
@@ -89,10 +97,11 @@ def private_config(tmp, host, implementation, libs, goosew, bootstrap):
     source.write_text(adapter + modes + "\nfn main() { unsafe {\n" +
                       body.replace("(*cfg).", "read_config(cfg).") + "\n} }\n")
     stage = tmp / "config"
-    cache = stage / "cache"
-    cache.mkdir(parents=True)
-    build.build_c_library(goosew, bootstrap, "-O2", cache, stage / LIBRARY,
-                          entrypoint=str(fixture / "config.goose"))
+    if config_library:
+        stage.mkdir()
+        (stage / LIBRARY).symlink_to(config_library.resolve(strict=True))
+    else:
+        build_config(stage, goosew, bootstrap)
     command = ["rustc", "--edition", "2024", source, "-o", stage / "client",
                "-L", f"dependency={libs['wtime_component_host'].parent}", "-L", f"native={stage}"]
     for lib in ("wtime_c_api", "wtime_component_host"):
@@ -138,6 +147,35 @@ mod abi_tests {
     }
 """
     (tmp / "abi_tests.rs").write_text(code + unit + "\n}\n")
+
+
+def check_scalar(library):
+    clib = c.CDLL(str(library))
+    clib.wtime_aot_abi_version.restype = c.c_uint32
+    clib.wtime_abi_version.restype = c.c_int32
+    assert clib.wtime_aot_abi_version() == 8
+    assert clib.wtime_abi_version() == 1
+    # Exercise the scalar embedding interface beyond the version symbols.
+    add = bytes.fromhex("0061736d0100000001070160027f7f017f030201000707010361646400000a09010700200020016a0b")
+    clib.wtime_module_compile.restype = c.c_int64
+    clib.wtime_scalar_instance_new.argtypes = [c.c_int64]
+    clib.wtime_scalar_instance_new.restype = c.c_int64
+    clib.wtime_call_i32_2.argtypes = [c.c_int64, c.c_int32, c.c_int32]
+    clib.wtime_buf_len.restype = c.c_int64
+    clib.wtime_buf_clear()
+    for b in add:
+        clib.wtime_buf_push(b)
+    assert clib.wtime_buf_len() == len(add)
+    assert clib.wtime_module_validate() == 0
+    module = clib.wtime_module_compile()
+    assert module >= 0
+    instance = clib.wtime_scalar_instance_new(module)
+    assert instance >= 0
+    clib.wtime_name_clear()
+    for b in b"add":
+        clib.wtime_name_push(b)
+    assert clib.wtime_call_i32_2(instance, 21, 21) == 42
+    assert clib.wtime_call_i32_2(instance, -2, 1) == -1
 
 
 def check_exports(library, api):
@@ -440,7 +478,7 @@ def compare_ownership(tmp, rust, candidate):
     print("Matched C lifetimes, two-Store callbacks and 64 generation errors across 8 policies", flush=True)
 
 
-def compare(tmp, checkout, candidate, core, poll, goosew, bootstrap):
+def compare(tmp, checkout, candidate, core, poll, goosew, bootstrap, config_library=None):
     host = checkout / "tools/wtime-c-api"
     header = ROOT / "include/wtime.h"
     source = host / "tests/c_smoke.rs"
@@ -476,7 +514,10 @@ def compare(tmp, checkout, candidate, core, poll, goosew, bootstrap):
         raise RuntimeError("Rust C99 reference failed")
     if not check(tmp, executable, "Goose", candidate, api, used):
         raise SystemExit(1)
-    private_config(tmp, host, implementation, libs, build.find_goosew(goosew), build.find_prev_wtime_aot(bootstrap))
+    private_config(tmp, host, implementation, libs, goosew, bootstrap, config_library)
+    if config_library:
+        check_scalar(candidate.with_name("libwtime_scalar.so"))
+        print("Scalar C ABI compiled, instantiated and called a module with signed arguments")
     client = tmp / "shared-pool"
     for library in (rust, candidate):
         subprocess.run(["cc", "-std=c99", "-Wall", "-Wextra", "-Werror", f"-I{header.parent}",
@@ -502,9 +543,15 @@ if __name__ == "__main__":
     parser.add_argument("--poll", action="store_true", help="Also build and compare wasm32-wasip2 poll guests")
     parser.add_argument("--goosew")
     parser.add_argument("--wtime-aot")
+    cross = parser.add_mutually_exclusive_group()
+    cross.add_argument("--prepare-arm-config", type=Path, help="Cross-build the private config fixture on Linux x64")
+    cross.add_argument("--config-library", type=Path, help="Use the cross-built fixture on the target machine")
     args = parser.parse_args()
+    if args.prepare_arm_config:
+        build_config(args.prepare_arm_config.resolve(), args.goosew, args.wtime_aot, arm_store=True)
+        raise SystemExit(0)
     if args.core and args.poll:
         parser.error("--poll requires the full C API comparison")
     with tempfile.TemporaryDirectory() as td:
         compare(Path(td), args.rust_checkout.resolve(), args.library.resolve(strict=True), args.core, args.poll,
-                args.goosew, args.wtime_aot)
+                args.goosew, args.wtime_aot, args.config_library)

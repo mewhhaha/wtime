@@ -1,5 +1,8 @@
 namespace wcapi;
 
+import wasi.store_target;
+import wasi.store_machine;
+
 import std;
 import binary;
 import types.types;
@@ -29,7 +32,8 @@ let EXPORTS: u64 = 56;
 let DESCRIPTOR: u64 = 64;
 let MOD_MEMORIES: u64 = 160;
 let MOD_TABLES: u64 = 168;
-let MOD_SIZE: u64 = 176;
+let CODE_SIZE: u64 = 176;
+let MOD_SIZE: u64 = 184;
 
 fn profile(eng: u64) -> waot::StoreProfile {
     waot::StoreProfile { fuel: load(eng+FUEL) != 0, epoch: load(eng+EPOCH) != 0, .. }
@@ -56,7 +60,7 @@ export fn wtime_module_delete(mod: u64) {
     let count = load(mod+MOD_REFS)-1;
     if count > 0 { save(mod+MOD_REFS,count); return; }
     let code = load(mod+CODE);
-    if code != 0 { let _ = unmap(code,load(mod+RAW_SIZE)); }
+    if code != 0 { let _ = unmap(code,load(mod+CODE_SIZE)); }
     release(load(mod+IMAGE));
     release(load(mod+EXPORTS));
     wtime_engine_delete(load(mod+MOD_ENGINE));
@@ -139,7 +143,7 @@ fn lookup_export(mod: u64, name: const u8[:], func: bool) -> u64 {
 
 fn descriptor(mod: u64, raw: const u8[:], m: wdec::Module&, meta: waot::StoreMeta&, code: waot::StoreCode&) -> bool {
     var layout = waot::StoreElf {};
-    if !waot::store_elf(raw,layout) { return false; }
+    if !waot::store_elf(raw,layout,wwasi::STORE_TARGET == waot::StoreTarget.LinuxA64) { return false; }
     var desc: u8[96] = [0;96];
     copy_in(mod+DESCRIPTOR,desc);
     return waot::store_descriptor(raw,layout,load(mod+CODE),desc,m,meta,code);
@@ -148,18 +152,18 @@ fn descriptor(mod: u64, raw: const u8[:], m: wdec::Module&, meta: waot::StoreMet
 fn map_module(mod: u64, data: const u8[:], image: waot::ModuleImage) -> const u8[:] {
     let raw = data[image.start..image.start+image.length];
     var elf = waot::StoreElf {};
-    if !waot::store_elf(raw,elf) { return "invalid native Store ELF"; }
-    let base = reserve(0,raw.len as u64,3,0x22,-1,0);
+    if !waot::store_elf(raw,elf,wwasi::STORE_TARGET == waot::StoreTarget.LinuxA64) { return "invalid native Store ELF"; }
+    // File and virtual offsets can differ in ARM64 images. Keep the
+    // serialized size for snapshots and the mapped length for unmap.
+    var desc: u8[96] = [0;96];
+    let base = wwasi::map_store_image(raw,elf,desc);
+    if base == -13 { return "failed to protect native Store ELF"; }
     if base <= 0 { return "failed to map native Store ELF"; }
-    let addr = base as u64;
-    save(mod+CODE,addr);
+    save(mod+CODE,base as u64);
+    save(mod+CODE_SIZE,wwasi::store_mapping_length(raw.len,elf) as u64);
     save(mod+RAW_START,image.start as u64);
     save(mod+RAW_SIZE,image.length as u64);
-    copy_out(addr,raw);
-    if protect(addr,raw.len as u64,1) != 0 || protect(addr+(elf.rx as u64),(elf.end-elf.rx) as u64,5) != 0 {
-        return "failed to protect native Store ELF";
-    }
-    describe(addr+(elf.entry as u64),mod+DESCRIPTOR);
+    copy_out(mod+DESCRIPTOR,desc);
     var m = wdec::Module {};
     var meta = waot::StoreMeta {};
     var code = waot::StoreCode {};
@@ -187,7 +191,7 @@ fn map_module(mod: u64, data: const u8[:], image: waot::ModuleImage) -> const u8
 
 fn module_from_image(eng: u64, data: const u8[:], err: u64) -> u64 {
     var version: u8[>..] = [];
-    waot::store_version(profile(eng),version);
+    waot::store_version(profile(eng),version,false,[],wwasi::STORE_TARGET);
     var image = waot::ModuleImage {};
     let reason = waot::module_envelope(data,version,image);
     if reason.len > 0 { return fail(err,reason); }
@@ -229,7 +233,7 @@ export fn wtime_module_new(eng: u64, ptr: u64, n: u64, err: u64) -> u64 {
     var version: u8[>..] = [];
     var digest: u8[>..] = [];
     var artifact: u8[>..] = [];
-    waot::store_version(cfg,version);
+    waot::store_version(cfg,version,false,[],wwasi::STORE_TARGET);
     wrt::sha256(raw,digest);
     if !waot::write_module_image(artifact,elf,version,digest,0) { return fail(err,"failed to serialize native Store module"); }
     return module_from_image(eng,artifact,err);

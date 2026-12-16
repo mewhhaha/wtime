@@ -1,5 +1,8 @@
 namespace wcapi;
 
+import wasi.store_target;
+import aot.serialized;
+
 import std;
 import binary;
 import runtime.digest;
@@ -50,6 +53,11 @@ fn append_native(out: u8[>..]&, ptr: u64, n: u64) {
     if n > 0 { copy_in(ptr,out[at..]); }
 }
 
+fn snapshot_arch() -> u8 {
+    if waot::store_arch(wwasi::STORE_TARGET) == "aarch64" { return 2; }
+    return 1;
+}
+
 // WTMODFP1 covers machine code and metadata from the checked ABI 5
 // descriptor. The producer's text sampling policy changes above 64 KiB.
 fn fingerprint(mod: u64, out: u8[>..]&) {
@@ -57,8 +65,9 @@ fn fingerprint(mod: u64, out: u8[>..]&) {
     var material: u8[>..] = [];
     material.append("WTMODFP1");
     binary::write_u32le(material,5);
-    binary::write_u32le(material,6);
-    material.append("x86_64");
+    let arch = waot::store_arch(wwasi::STORE_TARGET);
+    binary::write_u32le(material,arch.len as u32);
+    material.append(arch);
     let start = load(desc+16);
     let len = load(desc+24)-start;
     binary::write_u64le(material,len);
@@ -235,7 +244,7 @@ export fn wtime_store_capture_snapshot(s: u64, err: u64) -> u64 {
     out.append("WTSN0001");
     binary::write_u32le(out,3);
     binary::write_u32le(out,5);
-    out.push(1); // x86_64
+    out.push(snapshot_arch());
     var heap = HeapImage {};
     var heap_funcs: u8[>..] = [];
     var hosts: u8[>..] = [];
@@ -389,7 +398,8 @@ fn index_snapshot(data: const u8[:], index: SnapshotIndex&) -> u64 {
     let abi = binary::u32le(data,12);
     if version != 3 { return error(str("unsupported StoreSnapshot wire version ",version," (expected 3)")); }
     if abi != 5 { return error(str("StoreSnapshot ABI version mismatch: got ",abi,", expected 5")); }
-    if data[16] != 1 { return error(str("StoreSnapshot target architecture mismatch: got ",data[16] as u32,", expected 1")); }
+    let arch: u8 = snapshot_arch();
+    if data[16] != arch { return error(str("StoreSnapshot target architecture mismatch: got ",data[16] as u32,", expected ",arch as u32)); }
     if end < 45 { return error(EOF_TEXT); }
     if (data[17]&7) != 0 { return error(INVALID_LAYOUT); }
     let base = binary::u64le(data,17);

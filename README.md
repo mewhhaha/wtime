@@ -28,7 +28,7 @@ The runtime and tools in `src/` use Goose arenas (`root struct`). The runtime ma
 | **`wtime-run`** | `src/wtime_run.goose` | Execute core and component commands, serve HTTP, compile and compose |
 | **`wtime-component`** | `src/wtime_component.goose` | Check and inspect WIT, core modules and Component Model binaries |
 | **`wtime-bindgen`** | `src/wtime_bindgen.goose` | [WIT bindings](docs/development.md#binding-generator) for scalar Rust host functions and Goose interface declarations |
-| **`wtime-c-api`** | `src/wtime_c_api.goose` + `include/wtime.h` | Exported C99 embedding ABI compiled to `libwtime_c_api.so` |
+| **`wtime-c-api`** | `src/wtime_c_api.goose` + `include/wtime.h` | C99 embedding ABI for Linux x64 and [ARM64](docs/development.md#linux-arm64-c-embedding) in `libwtime_c_api.so` |
 
 ---
 

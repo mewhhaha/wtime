@@ -338,8 +338,11 @@ jobs:
           python3 -B scripts/build.py --target wtime-conformance --wtime-aot "$HOME/.local/opt/prev-wtime/wtime-aot"
           python3 -B scripts/check_arm_store.py --prepare ./arm-compiler.elf reference images
           python3 -B scripts/arm_continuations.py reference build/wtime-conformance images/continuations
-          python3 -B scripts/build.py --backend aarch64 --target wtime-wasi-run --target wtime-run --wtime-aot "$HOME/.local/opt/prev-wtime/wtime-aot"
+          python3 -B scripts/build.py --backend aarch64 --target wtime-wasi-run --target wtime-run --target wtime-c-api --wtime-aot "$HOME/.local/opt/prev-wtime/wtime-aot"
           cp build/wtime-wasi-run.host.elf build/wtime-run.host.elf build/wtime-run images/
+          cp build/libwtime_c_api.so build/libwtime_scalar.so images/
+          python3 -B scripts/check_c_api.py reference --prepare-arm-config images/config \
+            --wtime-aot "$HOME/.local/opt/prev-wtime/wtime-aot"
           python3 -B scripts/build.py --backend aarch64 --target wtime-run --system-tls --out-dir build/tls \
             --wtime-aot "$HOME/.local/opt/prev-wtime/wtime-aot"
           mkdir -p images/tls
@@ -460,6 +463,13 @@ jobs:
           LD_LIBRARY_PATH="$PWD/images" images/arm_wait
           chmod +x images/wtime-wasi-run.host.elf
           python3 -B scripts/check_arm_command.py reference/tools/wtime-wasi-host/target/debug/wtime-wasi-run images/wtime-wasi-run.host.elf
+      - name: Exchange core modules and run original C clients on Linux ARM64
+        if: matrix.target == 'aarch64-linux'
+        env:
+          RUSTUP_TOOLCHAIN: 1.99.0
+        run: |
+          python3 -B scripts/check_c_api.py reference --library images/libwtime_c_api.so --core
+          python3 -B scripts/check_c_api.py reference --library images/libwtime_c_api.so --config-library images/config/libwtime_c_api.so
       - name: Replay interrupt, host trap and guard recovery tests
         if: startsWith(matrix.target, 'aarch64-')
         run: python -B scripts/check_arm_store.py --execute reference/tools/wtime-component-host/target/debug/deps reference images

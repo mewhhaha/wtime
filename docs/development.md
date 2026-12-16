@@ -2762,6 +2762,40 @@ stack, each must report a single fault PC in `inner_overflow` and return
 77 on the next call. This requires an ARM64 kernel. QEMU user mode alone
 cannot run the joined child.
 
+#### Linux ARM64 C embedding
+
+On Linux x64, cross-build the public C99 library and the separate scalar
+library with the same bootstrap used for the runner.
+
+```sh
+python3 -B scripts/build.py --backend aarch64 --target wtime-c-api --out-dir build/arm64
+python3 -B scripts/check_c_api.py "$RUST" --prepare-arm-config build/arm64/config
+```
+
+The [private ARM64 linker](../src/c_api_arm_link.goose) exposes the 77
+functions from [wtime.h](../include/wtime.h). A call saves the native ABI
+registers and executes in the library's Goose context. Host callbacks can
+reenter on the same thread. An epoch tick can interrupt active execution
+from another thread. Each HTTP listener owns its own stacks and memories.
+The public compiler cannot resolve these private pointer and thread imports.
+
+Copy the output directory to Linux ARM64. Run from a checkout with WABT,
+a C compiler, Rust 1.99 and the Rust reference in `$RUST`.
+
+```sh
+python3 -B scripts/check_c_api.py "$RUST" --library build/arm64/libwtime_c_api.so --core
+python3 -B scripts/check_c_api.py "$RUST" --library build/arm64/libwtime_c_api.so \
+  --config-library build/arm64/config/libwtime_c_api.so
+```
+
+The first command exchanges modules and snapshots between the two libraries.
+Both the snapshot architecture tag and the module fingerprint incorporate
+the target architecture. The second runs the original linked clients, live
+HTTP, ownership, private configuration, scalar calls and command comparisons.
+Only the private configuration test loads the library under `config/`.
+Use an ARM64 kernel for the HTTP worker tests. QEMU user mode rejected
+the worker clone call after starting both listeners.
+
 #### Store metadata
 
 The [Store metadata reader](../src/aot/serialized.goose) recognizes three generations of core module envelopes and version 1 component bundles. The Store ABI version is 5. The public cdylib interface has its own ABI version 8. The reader checks the engine version, config fingerprint, SHA-256 digest, lengths and entry boundaries. The [component check](../src/component/precompiled.goose) decodes and validates the component and compares each embedded Wasm module with its entry in depth-first order, including nested components.

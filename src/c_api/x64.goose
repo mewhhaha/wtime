@@ -72,7 +72,6 @@ fn c_binding(a: X64Asm&, m: const wdec::Module&, imp: wdec::ImportRec, fault: i6
     if name == "wt_c_protect" { process_syscall(a,10,3,0); return lbl; }
     if name == "wt_c_advise" { process_syscall(a,28,3,0); return lbl; }
     if name == "wt_c_unmap" { process_syscall(a,11,2,0); return lbl; }
-    if name == "wt_c_describe" { store_describe(a); return lbl; }
     if name == "wt_c_enter" { store_enter(a); return lbl; }
     if name == "wt_c_cpu" { store_cpu(a); return lbl; }
     if name == "wt_c_pkey_alloc" { process_primitive(a,"store_pkey_alloc",-1,true,fault); return lbl; }
