@@ -312,7 +312,7 @@ fn arm_store_emit(eng: wrt::Engine&, profile: StoreProfile, elf: u8[>..]&, resid
     }
     var costs: u64[>..] = [];
     var external: u64[>..] = [];
-    let fuel_trap = a64_new_label(a);
+    let refill = a64_new_label(a);
     external.resize(m.functions.len,0);
     if profile.fuel {
         costs.resize(m.insns.len,0);
@@ -343,7 +343,7 @@ fn arm_store_emit(eng: wrt::Engine&, profile: StoreProfile, elf: u8[>..]&, resid
         if args > scratch { scratch = args; }
         if results > scratch { scratch = results; }
     }
-    let entry = ArmStoreEntries { defs, external, costs, plan.slots, plan.vectors, fuel_trap, done, scratch+96, plan.exceptions };
+    let entry = ArmStoreEntries { defs, external, costs, plan.slots, plan.vectors, refill, done, scratch+96, plan.exceptions };
     let emitted = a64_definitions(a,m,bodies,debug,profile.debug_info,pgo,&entry);
     if !wtype::err_is_ok(emitted) { return false; }
     for trap,i in a.traps {
@@ -351,8 +351,8 @@ fn arm_store_emit(eng: wrt::Engine&, profile: StoreProfile, elf: u8[>..]&, resid
         a64_mov_imm64(a,16,i as u64);
         a64_b(a,done);
     }
-    a64_bind(a,fuel_trap);
-    a64_mov_imm64(a,16,0x7fff0004);
+    a64_bind(a,refill);
+    if profile.fuel { arm_store_refill(a); }
     a64_bind(a,done);
     a64_add_imm(a,true,31,25,0);
     arm_store_restore(a,entry.frame);

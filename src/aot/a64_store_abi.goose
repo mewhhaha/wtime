@@ -10,7 +10,7 @@ struct ArmStoreEntries {
     costs: const u64[:],
     slots: const u32[:],
     vectors: const u32[:],
-    fuel_trap: i64,
+    refill: i64,
     done: i64,
     frame: u32,
     exceptions: bool,
@@ -96,9 +96,9 @@ fn arm_store_pages(a: A64Asm&, op: u16, wide: bool, shift: u8, memory: u32) {
     a64_push_x22(a,0);
 }
 
-fn arm_store_vectors(a: A64Asm&, off: u32, save: bool) {
-    let op: u32 = if save { 0x3d8003e8 } else { 0x3dc003e8 };
-    for i in 8 { a64_emit(a,op|(((off>>4)+(i as u32))<<10)|(i as u32)); }
+fn arm_store_vectors(a: A64Asm&, off: u32, save: bool, first: u32 = 8) {
+    let op: u32 = if save { 0x3d8003e0 } else { 0x3dc003e0 };
+    for i in 8 { a64_emit(a,op|(((off>>4)+(i as u32))<<10)|(first+(i as u32))); }
 }
 
 fn arm_store_save(a: A64Asm&, bytes: u32) {
@@ -244,14 +244,61 @@ fn arm_store_definition(a: A64Asm&, m: const wdec::Module&, ty: wtype::SubTypeRe
 
 // The host decrements Store fuel at instantiation. Generated code pays
 // the block cost before each definition entry and loop iteration.
-fn a64_store_debit(a: A64Asm&, cost: u64, trap: i64) {
+fn a64_store_debit(a: A64Asm&, cost: u64, refill: i64, failed: i64) {
     if cost == 0 { return; }
+    let retry = a64_new_label(a);
+    let paid = a64_new_label(a);
+    a64_bind(a,retry);
     a64_ldr64_uoff(a,9,28,144);
     a64_ldr64_uoff(a,10,9,232);
     a64_mov_imm64(a,11,cost);
     a64_subs_rr(a,true,10,10,11);
-    a64_bcond(a,11,trap); // lt
+    a64_bcond(a,10,paid); // ge
+    // The host replenishes the slice without charging the block.
+    // Retry once resumed, propagating cancellation or actual exhaustion.
+    a64_mov_rr(a,true,17,30);
+    a64_bl(a,refill);
+    a64_mov_rr(a,true,30,17);
+    a64_cmp(a,16,31,1,failed);
+    a64_b(a,retry);
+    a64_bind(a,paid);
     a64_str64_uoff(a,10,9,232);
+}
+
+// The entry debit precedes argument transfer. Keep both incoming banks
+// intact and publish the address of the return PC in the last frame word.
+fn arm_store_refill(a: A64Asm&) {
+    let park = a64_new_label(a);
+    a64_ldr64_uoff(a,10,9,224);
+    a64_cmp(a,10,31,1,park);
+    a64_mov_imm64(a,16,0x7fff0004);
+    a64_ret(a);
+    a64_bind(a,park);
+    a64_frame(a,352,true);
+    for i in 8 {
+        a64_str64_uoff(a,i as u32,31,(i as u32)*8);
+    }
+    arm_store_vectors(a,64,true,0);
+    arm_store_vectors(a,192,true);
+    a64_str64_uoff(a,15,31,320);
+    a64_str64_uoff(a,17,31,336);
+    a64_str64_uoff(a,30,31,344);
+    a64_mov_rr(a,true,0,9);
+    a64_mov_rr(a,true,1,28);
+    a64_add_imm(a,true,2,31,344);
+    a64_mov_rr(a,true,3,11);
+    a64_emit(a,0xd63f0140); // blr x10
+    a64_mov_rr(a,false,16,0);
+    a64_ldr64_uoff(a,30,31,344);
+    a64_ldr64_uoff(a,17,31,336);
+    a64_ldr64_uoff(a,15,31,320);
+    arm_store_vectors(a,192,false);
+    arm_store_vectors(a,64,false,0);
+    for i in 8 {
+        a64_ldr64_uoff(a,i as u32,31,(i as u32)*8);
+    }
+    a64_frame(a,352,false);
+    a64_ret(a);
 }
 
 fn arm_store_invoke(a: A64Asm&, m: const wdec::Module&, ty: wtype::SubTypeRec, index: i64, done: i64, exceptions: bool) {
@@ -323,7 +370,7 @@ fn arm_store_tail_dispatch(a: A64Asm&, m: const wdec::Module&, store: const ArmS
         a64_cmp(a,9,11,1,miss);
         a64_spec_barrier(a);
         a64_mov_rr(a,true,30,17);
-        a64_store_debit(a,store.external[bi],store.fuel_trap);
+        a64_store_debit(a,store.external[bi],store.refill,store.done);
         a64_b(a,bodies[idx]);
         a64_bind(a,miss);
     }

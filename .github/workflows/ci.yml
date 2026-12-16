@@ -321,9 +321,12 @@ jobs:
           python3 -B scripts/check_store_targets.py --arm-compiler ./arm-compiler.elf x86_64-linux images
           python3 -B scripts/check_arm_store.py --prepare ./arm-compiler.elf reference images
           ./arm-compiler.elf --allow-files / -- --wait-library images/libqueue.so
+          python3 -B scripts/build.py --target wtime-conformance --wtime-aot "$HOME/.local/opt/prev-wtime/wtime-aot"
+          python3 -B scripts/arm_continuations.py reference build/wtime-conformance images/continuations
           python3 -B scripts/build.py --backend aarch64 --target wtime-wasi-run --target wtime-run --wtime-aot "$HOME/.local/opt/prev-wtime/wtime-aot"
           cp build/wtime-wasi-run.host.elf build/wtime-run.host.elf build/wtime-run images/
           WTIME_AOT_BIN="$HOME/.local/opt/prev-wtime/wtime-aot" python3 -B scripts/check_arm_runner.py --build-guard images/guard.elf
+          WTIME_AOT_BIN="$HOME/.local/opt/prev-wtime/wtime-aot" python3 -B scripts/check_arm_runner.py --build-poll images/poll.elf
           python3 -B scripts/build.py --windows --wtime-aot "$HOME/.local/opt/prev-wtime/wtime-aot"
           cp build/*.exe build/wtime-conformance.exe.json images/
           for guest in clock random io; do
@@ -384,8 +387,8 @@ jobs:
       - name: Compare raw and precompiled commands on Linux ARM64
         if: matrix.target == 'aarch64-linux'
         run: |
-          chmod +x images/wtime-run images/wtime-run.host.elf images/guard.elf
-          python3 -B scripts/check_arm_runner.py reference/tools/wtime-component-host/target/debug/wtime-run images/wtime-run.host.elf images --guard images/guard.elf
+          chmod +x images/wtime-run images/wtime-run.host.elf images/guard.elf images/poll.elf
+          python3 -B scripts/check_arm_runner.py reference/tools/wtime-component-host/target/debug/wtime-run images/wtime-run.host.elf images --guard images/guard.elf --continuations images/continuations --poll images/poll.elf
           python3 -B scripts/check_store_cache.py reference/tools/wtime-component-host/target/debug/wtime-run images/wtime-run
       - name: Fetch and verify the locked native tool suites
         if: runner.os == 'Windows' || runner.os == 'macOS'

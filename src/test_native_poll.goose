@@ -1,6 +1,7 @@
 // Port the cancellation and stack lifetime checks in stack_switching.rs.
 // The Python driver extracts the original metered module from the Rust test.
 import std;
+import wasi.store_target;
 import os;
 import wasi.store_machine;
 import wasi.store_collect;
@@ -31,8 +32,9 @@ fn main() {
     var raw: u8[>..] = [];
     var version: u8[>..] = [];
     var image = waot::ModuleImage {};
-    waot::store_version(waot::StoreProfile { fuel: true, .. },version);
+    waot::store_version(waot::StoreProfile { fuel: true, .. },version,false,[],wwasi::STORE_TARGET);
     let argv = args();
+    s.native_signal_recovery = argv.len > 2 && argv[2] == "--recover";
     check(read_file(argv[1],raw) && waot::module_envelope(raw,version,image).len == 0,"read native module");
     var bindings = wcomp::ComponentLinker {};
     var table = wcomp::ResourceTable {};
@@ -63,6 +65,44 @@ fn main() {
         return s.funcs[inst.bindings.members[at].index].host_id;
     }
     let spin = lookup("run_spin");
+    if argv.len > 2 && argv[argv.len-1] == "--spin" {
+        // Compare an unsliced call to the same loop under repeated
+        // refills, including a one-unit slice.
+        let previous = inst.native_active;
+        s.budget.fuel = 1000000;
+        s.stack.push(wtype::val_i32(100));
+        check(ok(wcomp::native_export(s,inst,spin,wait)) && s.stack.pop() == wtype::val_i32(100),"unsliced result");
+        let cost = 1000000-s.budget.fuel;
+        check(cost == 101,"metered loop");
+        for pass in 4 {
+            s.budget.fuel = if pass == 1 { cost-1 } else { cost };
+            var poll = wwasi::NativePoll { enabled: true,fuel_interval: if pass == 3 { 1 } else { 40 }, .. };
+            s.stack.push(wtype::val_i32(100));
+            var err = wcomp::start_native_export(s,inst,spin,poll,wait);
+            var yields: i64 = 0;
+            while poll.waiting {
+                yields += 1;
+                check(yields < 200 && poll.pending_debit != 0 && ok(err),"loop pause");
+                if pass == 2 { wrt::store_cancel(s); }
+                err = wcomp::drive_native_export(s,inst,spin,0,previous,[],poll,wtype::err_ok(),wait);
+            }
+            let expected_yields = if pass == 3 { 100 } else if pass == 2 { 1 } else { 2 };
+            check(yields == expected_yields && inst.native_depth == 0 && pool.stacks.active == 0,"sliced loop yield");
+            if pass == 2 {
+                check(!ok(err) && starts_with(err.msg,"execution interrupted"),"loop cancellation");
+                wrt::store_reset_cancellation(s);
+            } else if pass == 1 {
+                check(!ok(err) && find(err.msg,"out of fuel") >= 0,"loop exhaustion");
+            } else {
+                check(ok(err) && s.stack.pop() == wtype::val_i32(100) && s.budget.fuel == 0,"exact loop fuel");
+            }
+            check(s.stack.len == 0,"loop stack restored");
+        }
+        wcomp::release_native(inst);
+        wwasi::drain_native_pool(pool);
+        print("Loop refills, exhaustion, cancellation and reuse passed");
+        return;
+    }
     let nested = lookup("nested_wait");
     // A second Store must compete with the suspended first Store.
     var other = wrt::Store {};

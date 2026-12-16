@@ -1,5 +1,6 @@
 """Exercise both directions of the Linux ARM64 Store CLI interchange."""
 import argparse
+import re
 from pathlib import Path
 import subprocess
 import tempfile
@@ -13,7 +14,7 @@ def invoke(host, *args):
     return p.returncode, p.stdout, p.stderr
 
 
-def build_guard(output):
+def build_probe(output, entry):
     import build
     goosew = build.find_goosew(None)
     prev = build.find_prev_wtime_aot(None)
@@ -23,7 +24,7 @@ def build_guard(output):
         wasm = Path(td).resolve() / "guard.wasm"
         build.build_host(goosew, ["--target", "wasm-direct", "--wasm-memory64",
                          "--wasm-max-pages", "262144", "-O2", "-o", str(wasm)],
-                         "test_arm_guard.goose", linux=False, arm_store=True)
+                         entry, linux=False, arm_store=True)
         build.link_linux_host(goosew, prev, build.tool_digest(prev), cache,
                               "-O2", wasm, output.resolve(), "aarch64")
 
@@ -78,15 +79,46 @@ def check_managed(rust, goose, tmp):
         print(f"{name} matched on both ARM64 hosts without fuel and at {budget} and {budget - 1}")
 
 
+def check_continuations(rust, goose, folder, tmp):
+    entries = (folder / "commands.tsv").read_text().splitlines()
+    assert len(entries) == 21, len(entries)
+    for line in entries:
+        name, action, message = line.split("\t")
+        image = tmp / f"{name}.cwasm"
+        result = invoke(rust, "compile", folder / f"{name}.wasm", "-o", image)
+        assert result == (0, b"", b""), (name, result)
+        expected, actual = [invoke(host, "--allow-precompiled", image) for host in (rust, goose)]
+        if action == "return":
+            assert expected == (0, b"", b""), (name, expected)
+        elif action == "exception":
+            # The exception object has a different address in each process.
+            for result in (expected, actual):
+                assert result[:2] == (1, b""), (name, result)
+                assert re.fullmatch(rb"wtime-run: WASI Preview 1 execution failed: uncaught wasm exception "
+                                    rb"\(0x[0-9a-f]+\)\n", result[2]), (name, result)
+            continue
+        else:
+            assert action in ("trap", "suspension")
+            reason = message.encode() if action == "trap" else b"unhandled exception"
+            assert expected[:2] == (1, b"") and reason + b"\nwasm backtrace:" in expected[2], (name, expected)
+        assert actual == expected, (name, expected, actual)
+    print("Both ARM64 hosts matched 21 Rust continuation commands including 11 full trap backtraces")
+
+
 def main():
     import sys
     if sys.argv[1:2] == ["--build-guard"] and len(sys.argv) == 3:
-        build_guard(Path(sys.argv[2]))
+        build_probe(Path(sys.argv[2]), "test_arm_guard.goose")
+        return
+    if sys.argv[1:2] == ["--build-poll"] and len(sys.argv) == 3:
+        build_probe(Path(sys.argv[2]), "test_native_poll.goose")
         return
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("reference", type=Path)
     parser.add_argument("goose", type=Path, help="ARM64 wtime-run.host.elf")
     parser.add_argument("images", type=Path, help="trusted companion job outputs")
+    parser.add_argument("--continuations", type=Path, help="commands from arm_continuations.py")
+    parser.add_argument("--poll", type=Path, help="exercise native fuel polling and recovery")
     parser.add_argument("--guard", type=Path, help="run the private ARM64 guard probe on native Linux")
     parser.add_argument("--qemu", type=Path)
     parser.add_argument("--sysroot", type=Path)
@@ -104,6 +136,23 @@ def main():
             if args.qemu:
                 parser.error("--guard requires a full ARM64 Linux kernel")
             check_guard(rust, args.guard, args.images, Path(td))
+        if args.poll:
+            if args.qemu or not args.continuations:
+                parser.error("--poll requires --continuations and a full ARM64 Linux kernel")
+            for guest, producers, extra, message in (
+                ("poll", (rust,), [], b"nested import cancellation"),
+                ("spin", (rust, goose), ["--spin"], b"Loop refills"),
+            ):
+                for i, producer in enumerate(producers):
+                    poll_image = Path(td) / f"{guest}-{i}.cwasm"
+                    subprocess.run([*producer, "compile", "--fuel", args.continuations / f"{guest}.wasm",
+                                    "-o", poll_image], check=True)
+                    for flags in ([], ["--recover"]):
+                        result = invoke([args.poll.resolve(), "--allow-files", "/", "--"], poll_image, *flags, *extra)
+                        assert result[0] == 0 and message in result[1], (guest, producer, flags, result)
+            print("ARM64 fuel polling, cancellation, stack and heap reuse passed with and without recovery")
+        if args.continuations:
+            check_continuations(rust, goose, args.continuations, Path(td))
         check_managed(rust, goose, Path(td))
         for name in ("p1", "p2", "p3"):
             src = INPUTS / f"{name}.wasm"

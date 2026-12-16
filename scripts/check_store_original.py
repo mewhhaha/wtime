@@ -840,12 +840,17 @@ def check_async_pool(host, tmp, goosew, bootstrap, runner):
         subprocess.run([binary, "--allow-files", tmp, "--", image], check=True, timeout=30)
 
 
-def check_native_poll(host, tmp, goosew, bootstrap, compiler, runner):
+def native_poll_wat(host):
     source = (host / "tests/stack_switching.rs").read_text()
     name = "call_async_fuel_async_yield_interval_inside_continuation_and_cancellation_drop"
     case = source.split(f"fn {name}()", 1)[1].split("\n}", 1)[0]
-    wat, wasm, image = (tmp / f"poll.{suffix}" for suffix in ("wat", "wasm", "image"))
     module, = re.findall(r'r#"(.*?)"#', case, re.S)
+    return module
+
+
+def check_native_poll(host, tmp, goosew, bootstrap, compiler, runner):
+    wat, wasm, image = (tmp / f"poll.{suffix}" for suffix in ("wat", "wasm", "image"))
+    module = native_poll_wat(host)
     wat.write_text(module)
     subprocess.run([runner.with_name("wtime-conformance"), "encode", wat, "-o", wasm], check=True)
     subprocess.run([compiler, "--allow-files", tmp, "--", wasm, image, "--fuel"], check=True, timeout=30)

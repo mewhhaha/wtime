@@ -49,7 +49,7 @@ def encode(cache, tmp, conf):
     return cases
 
 
-def original_examples(root, tmp, conf):
+def original_actions(root):
     # Replay calls from the original Rust tests. Pool metrics, host API
     # assertions and async behavior are outside this synchronous comparison.
     source = (root / "tools/wtime-aot/host/tests/stack_switching.rs").read_text()
@@ -101,11 +101,16 @@ def original_examples(root, tmp, conf):
 (assert_return (invoke "drive" (i32.const 1000)) (i32.const 500500))
 """,
     }
-    counts = Counter()
-    cases = {}
     for name, calls in examples.items():
         test = source.split(f"fn {name}() {{", 1)[1].split("#[test]", 1)[0]
         wat, = re.findall(r'r#"(.*?)"#', test, re.S)
+        yield name, wat, calls
+
+
+def original_examples(root, tmp, conf):
+    counts = Counter()
+    cases = {}
+    for name, wat, calls in original_actions(root):
         cases["original-" + name] = encode_script(tmp / f"{name}.wast", (wat + calls).encode(), tmp, conf, counts)
     assert counts == Counter(module=9, assert_return=16, assert_trap=8, assert_suspension=3, assert_exception=1), counts
     return cases

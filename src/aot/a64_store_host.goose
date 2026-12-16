@@ -83,8 +83,23 @@ fn a64_store_switch(a: A64Asm&, trap: i64) {
     let enter = a64_new_label(a);
     let unwind = a64_new_label(a);
     let park = a64_new_label(a);
-    a64_mov_imm64(a,9,1);
-    a64_cmp(a,1,9,8,trap); // no sliced polling in the command runner
+    a64_mov_imm64(a,9,3);
+    a64_cmp(a,1,9,8,trap);
+    // Install the fuel callback on every switch. Synchronous re-entry
+    // must not inherit the suspended caller's polling interval.
+    let ready = a64_new_label(a);
+    let ordinary = a64_new_label(a);
+    a64_str64_uoff(a,31,0,224);
+    a64_mov_imm64(a,9,2);
+    a64_cmp(a,1,9,3,ordinary);
+    a64_sub_imm(a,true,1,1,2);
+    a64_emit(a,0x10000049); // adr x9, .+8
+    a64_b(a,ready);
+    a64_mov_imm64(a,10,0xfffffffffffffffb); // park with cost in x3
+    a64_b(a,park);
+    a64_bind(a,ready);
+    a64_str64_uoff(a,9,0,224);
+    a64_bind(a,ordinary);
     arm_store_save(a,96);
     a64_get_sp(a,9);
     a64_str64_uoff(a,9,0,248);
@@ -97,15 +112,18 @@ fn a64_store_switch(a: A64Asm&, trap: i64) {
     arm_store_restore(a,96);
 
     a64_bind(a,enter);
-    let slots: u32[3] = [184,144,136];
+    let slots: u32[4] = [184,144,240,136];
     for slot,i in slots {
         let skip = a64_new_label(a);
         a64_emit(a,0x10000049); // adr x9, .+8
         a64_b(a,skip);
-        // Host call, memory growth and GC use the same park ABI.
-        // x2 points at the saved LR for the first GC stack map.
-        let reason: u64 = if slot == 136 { 4 } else { (i as u64)+1 };
-        a64_mov_imm64(a,10,0xffffffffffffffff-(reason-1));
+        // Callback, growth, stack switching and GC park with reasons
+        // -1 through -4. The continuation ABI passes two extra words.
+        if slot == 240 {
+            a64_str64_uoff(a,4,0,488);
+            a64_str64_uoff(a,5,0,496);
+        }
+        a64_mov_imm64(a,10,0xffffffffffffffff-(i as u64));
         a64_b(a,park);
         a64_bind(a,skip);
         a64_str64_uoff(a,9,0,slot);
@@ -125,13 +143,15 @@ fn a64_store_switch(a: A64Asm&, trap: i64) {
     a64_ldr64_uoff(a,9,0,288);
     a64_add_imm(a,true,31,9,0);
     a64_frame(a,16,true);
-    a64_str64_uoff(a,0,31,0);
+    // A continuation can return in a different invocation. fiber_restore
+    // refreshes the state pointer at stack.top - 8 before each resume.
+    a64_str64_uoff(a,0,31,8);
     a64_ldr64_uoff(a,9,0,296);
     for i in 1..4 { a64_ldr64_uoff(a,i as u32,0,304+8*(i as u32)); }
     a64_ldr64_uoff(a,0,0,304);
     a64_emit(a,0xd63f0120); // blr x9, init or export
     a64_mov_rr(a,false,0,0);
-    a64_ldr64_uoff(a,9,31,0);
+    a64_ldr64_uoff(a,9,31,8);
     a64_b(a,unwind);
 
     a64_bind(a,park);
@@ -195,7 +215,7 @@ fn a64_store_clone(a: A64Asm&) {
     let done = a64_new_label(a);
     let install = a64_new_label(a);
     let failed = a64_new_label(a);
-    // x0 = control, x1 = new SP. Only unkeyed, unsliced recovery is
+    // x0 = control, x1 = new SP. Only unkeyed recovery is
     // supported. Reject unsupported modes before allocating a worker.
     a64_mov_rr(a,true,9,0);
     a64_ldr64_uoff(a,2,9,16);
@@ -203,7 +223,7 @@ fn a64_store_clone(a: A64Asm&) {
     a64_ldr64_uoff(a,2,9,80);
     a64_cmp(a,2,31,0,failed);
     a64_ldr64_uoff(a,2,9,32);
-    a64_mov_imm64(a,3,1);
+    a64_mov_imm64(a,3,3);
     a64_cmp(a,2,3,8,failed);
     a64_mov_imm64(a,0,0x300100); // VM | PARENT_SETTID | CHILD_CLEARTID
     a64_mov_rr(a,true,2,9);

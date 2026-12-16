@@ -177,11 +177,10 @@ fn a64_definitions(a: A64Asm&, m: const wdec::Module&, func_lbls: const i64[:], 
         if store {
             a64_bind(a,store.defs[bi]);
             let exhausted = a64_new_label(a);
-            a64_store_debit(a,store.external[bi],exhausted);
+            a64_store_debit(a,store.external[bi],store.refill,exhausted);
             arm_store_definition(a,m,ft,func_lbls[m.imported_funcs+bi],store.done,store.frame,store.exceptions);
             a64_bind(a,exhausted);
             if store.external[bi] != 0 {
-                a64_mov_imm64(a,16,0x7fff0004);
                 a64_ret(a);
             }
         }
@@ -270,7 +269,7 @@ fn a64_definitions(a: A64Asm&, m: const wdec::Module&, func_lbls: const i64[:], 
             let ip = if steps.len == 0 { body.insns_start+step } else { steps[step] };
             var ins = m.insns[ip];
             if store {
-                if store.costs.len != 0 { a64_store_debit(a,store.costs[ip],store.fuel_trap); }
+                if store.costs.len != 0 { a64_store_debit(a,store.costs[ip],store.refill,store.done); }
                 if ins.opcode == 0x23 || ins.opcode == 0x24 {
                     arm_store_global(a,m,store.vectors,ins.a,ins.opcode == 0x24);
                     continue;

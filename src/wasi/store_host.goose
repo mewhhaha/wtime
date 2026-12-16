@@ -69,9 +69,13 @@ fn native_start(m: const wdec::Module&, meta: const waot::StoreMeta&, code: cons
     var images: TraceImage[>..] = [];
     var maps: u8[>..] = [];
     var pins: u64[>..] = [];
-    var trace = NativeTrace { layouts,tags,fields,roots,images,maps,pins,null,null };
+    var callers = NativeCallers {};
+    var trace = NativeTrace { layouts,tags,fields,roots,images,maps,pins,null,&callers };
     if meta.gc { trace_register(trace,m,meta,code,meta.canon,begin,bounds.tables,bounds.elements); }
-    else if s.native_signal_recovery { trace.images.push(TraceImage { code.first,code.last,0,0,begin }); }
+    else if s.native_signal_recovery || meta.continuations {
+        maps.append(code.maps);
+        images.push(TraceImage { code.first,code.last,0,maps.len,begin });
+    }
     fn get_fibers() -> FiberStore { return fibers; }
     let init = native_call(storage,begin,begin+bounds.size,s,memories,code.init,0,wrt::HOST_WASI,trace,get_fibers) { k,id =>
         command_dispatch(lane,limits,files,s,children,k,id)
@@ -106,6 +110,7 @@ fn native_start(m: const wdec::Module&, meta: const waot::StoreMeta&, code: cons
             started = true;
             let _ = wrt::view_atomic(lane.pending,0,8,1,1,0);
         }
+        callers.len = 0;
         let status = native_call(storage,begin,begin+bounds.size,s,memories,code.exports[slot],func,wrt::HOST_WASI,trace,get_fibers) { k,id =>
             command_dispatch(lane,limits,files,s,children,k,id)
         };
@@ -118,7 +123,33 @@ fn native_start(m: const wdec::Module&, meta: const waot::StoreMeta&, code: cons
         if s.wasi_exited { error.clear(); return s.wasi_exit_code; }
         if status == 0 { error.clear(); return 0; }
         append_command_failure(error,status,frame);
-        if status != 255 && func >= code.first {
+        if status != 255 && meta.continuations && callers.len > 0 {
+            error.append("\nwasm backtrace:\n");
+            for pc,i in callers.addresses[..callers.len] {
+                var best: u64 = 0;
+                var index: u32 = 0;
+                for addr,j in code.defs {
+                    if addr <= pc && addr > best {
+                        best = addr;
+                        index = m.imported_funcs+(j as u32);
+                    }
+                }
+                format(error,"    ",i,": module[1]+0x");
+                store_hex(error,pc-code.first);
+                if best != 0 {
+                    format(error," - func[",index,"]");
+                    for symbol in m.exports {
+                        if symbol.kind == wtype::ExternalKind.Func && symbol.index == index {
+                            format(error," \x60",wdec::mod_slice(m,symbol.name),"\x60");
+                            break;
+                        }
+                    }
+                    error.append("+0x");
+                    store_hex(error,pc-best);
+                }
+                error.push(10);
+            }
+        } else if status != 255 && func >= code.first {
             error.append("\nwasm backtrace:\n    0: module[1]+0x");
             store_hex(error,func-code.first);
             format(error," - func[",ex.index,"] \x60_start\x60+0x0\n");
@@ -212,11 +243,6 @@ fn run_core_image(eng: wrt::Engine&, request: CommandLane, raw: const u8[:], fil
     var code = waot::StoreCode {};
     var status: i32 = 1;
     if waot::store_descriptor(raw,elf,base as u64,desc,m,meta,code) {
-        if arm && meta.continuations {
-            error.append("unsupported ARM64 Store services");
-            let _ = native_store_release(base,mapped_len);
-            return 1;
-        }
         let problem = wrt::check_pool_module(eng.pool_limits,m,meta.ctx_bytes);
         if problem.len != 0 {
             error.append(problem);

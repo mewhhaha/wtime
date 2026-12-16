@@ -110,9 +110,6 @@ fn native_modules(eng: wrt::Engine&, inst: ComponentInstance&, bytes: const u8[:
         if !waot::store_descriptor(raw,elf,base as u64,desc,m,meta,code) {
             return link_error("invalid native Store descriptor");
         }
-        if arm && meta.continuations {
-            return link_error("unsupported ARM64 Store services");
-        }
         let problem = wrt::check_pool_module(eng.pool_limits,m,meta.ctx_bytes);
         if problem.len != 0 { return link_error(problem); }
         if meta.ctx_bytes > 67108864 || !wwasi::native_tables_supported(m,meta,false,true) {

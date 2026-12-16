@@ -14,6 +14,7 @@ import aot.store_elf;
 import wasi.native;
 import wasi.store_cont;
 import wasi.store_collect;
+import wasi.store_target;
 
 fn store_mapping_length(size: i64, elf: waot::StoreElf) -> i64 {
     return if elf.text_gap == 0 { size } else { elf.end };
@@ -970,6 +971,11 @@ fn native_grow(frames: u8[:], begin: i64, s: wrt::Store&, memories: const Native
 fn native_call_site(pc: u64, first: u64) -> bool {
     if pc < first+2 { return false; }
     var bytes: u8[5] = [0;5];
+    if STORE_TARGET == waot::StoreTarget.LinuxA64 {
+        if pc < first+4 || (pc&3) != 0 || !heap_copy(bytes[..4],pc-4,0) { return false; }
+        let ins = binary::u32le(bytes,0);
+        return (ins&0xfc000000) == 0x94000000 || (ins&0xfffffc1f) == 0xd63f0000; // BL or BLR
+    }
     let n: i64 = if pc >= first+5 { 5 } else { 2 };
     if !heap_copy(bytes[..n],pc-(n as u64),0) { return false; }
     return (n == 5 && bytes[0] == 0xe8) || (bytes[n-2] == 0xff && (bytes[n-1]&0xf8) == 0xd0);
@@ -1040,7 +1046,7 @@ fn capture_segment(t: NativeTrace&, data: const u8[:], base: u64, stack: Fiber,
 // Read only joined or suspended stacks. Child mappings do not belong
 // to the root frame arena. Validate them against the live fiber slot,
 // then copy the used tail before unwind can return it to the pool.
-fn capture_callers(t: NativeTrace&, f: const u8[:], current: i64, fs: FiberStore, pc: u64 = 0, trap: i64 = 0) {
+fn capture_callers(t: NativeTrace&, f: const u8[:], current: i64, fs: FiberStore, pc: u64 = 0, trap: i64 = 0, suspended: bool = false) {
     var pcs = t.callers;
     if pcs {
         pcs.len = 0;
@@ -1054,11 +1060,12 @@ fn capture_callers(t: NativeTrace&, f: const u8[:], current: i64, fs: FiberStore
         let base = binary::u64le(f,CTX+144);
         var stack = fiber_park(f);
         var id = current;
+        if suspended && id >= 0 && id < fs.stacks.len { stack.payload = fs.stacks[id].payload; }
         var scratch: u8[>..] = [];
         for depth in 64 {
             if pcs.len == 64 { break; }
             if id < 0 || id >= fs.stacks.len || !fs.stacks[id].owns_mapping {
-                capture_segment(t,f,base,stack,sp,depth != 0,pcs);
+                capture_segment(t,f,base,stack,sp,suspended || depth != 0,pcs);
                 break;
             }
             let owner = fs.stacks[id];
@@ -1068,13 +1075,24 @@ fn capture_callers(t: NativeTrace&, f: const u8[:], current: i64, fs: FiberStore
             scratch.resize((owner.top-low) as i64,0);
             if !heap_copy(scratch,low,0) { break; }
             stack.floor = low;
-            capture_segment(t,scratch,low,stack,sp,depth != 0,pcs);
+            capture_segment(t,scratch,low,stack,sp,suspended || depth != 0,pcs);
             id = owner.parent;
             if id < 0 || id >= fs.stacks.len { break; }
             stack = fs.stacks[id];
             sp = 0;
         }
     }
+}
+
+fn transition_with_trace(trace: NativeTrace&, fibers: FiberStore&, frames: u8[>..]&, begin: i64, end: i64,
+    root: i64&, current: i64&, result: i64) -> i64 {
+    let resume = fiber_transition(fibers,frames,begin,end,root,current,result);
+    // The first payload word still points at the guest return
+    // slot here. Resuming the failed request destroys that frame.
+    if result == -3 && resume == 1 && (binary::u64le(frames,begin+336)&0xffffffff) != 0 {
+        capture_callers(trace,frames[begin..end],current,fibers,0,0,true);
+    }
+    return resume;
 }
 
 fn native_call<GetFibers,H>(frames: u8[>..]&, begin: i64, end: i64, s: wrt::Store&, memories: const NativeMemory[:], entry: u64, func: u64, kind: u32, trace: NativeTrace&) -> i64 {
@@ -1153,7 +1171,7 @@ fn native_call_with_error<GetFibers,H>(frames: u8[>..]&, begin: i64, end: i64, s
             // Re-entry can grow the instance's arenas. Borrow only for
             // this transition, never across a host callback.
             var fibers = GetFibers();
-            let resume = fiber_transition(fibers,frames,begin,end,root,current,result);
+            let resume = transition_with_trace(trace,fibers,frames,begin,end,root,current,result);
             result = native_store_enter(frames[begin..end],mode|resume);
             continue;
         }

@@ -2566,8 +2566,34 @@ The host can load trusted Rust images that use managed objects. The
 collector walks the same stack maps as on x64, with a saved frame pointer
 between the return address and the first saved register on ARM64. The
 runner comparison checks eight linked GC components with no fuel limit,
-at their exact budgets and one unit below. ARM64 generation of these
-managed images and loading continuation images remain unsupported.
+at their exact budgets and one unit below. The host also loads trusted
+continuation images. The callback saves both payload arguments across
+a switch. Each suspended stack keeps its current Store pointer in the
+last word below the stack top, including after a later invocation resumes it.
+ARM64 generation of managed and continuation images remains unsupported.
+
+Prepare the continuation inputs on x64 Linux, where `reference` is the
+Rust checkout matching the CI revision.
+
+```sh
+python3 -B scripts/arm_continuations.py reference build/wtime-conformance images/continuations
+python3 -B scripts/check_arm_runner.py --build-poll images/poll.elf
+```
+
+On Linux ARM64 add `--continuations images/continuations --poll images/poll.elf`
+to the command comparison. It checks 21 commands, including 11 full trap
+backtraces and one uncaught exception with a process-specific address.
+The metered guest checks cancellation during a nested import, collection
+while suspended, stack limits and reuse by another Store. The test runs
+directly and with signal recovery enabled. Recovery needs a native kernel
+or full system emulation.
+
+The ARM64 producer requests a refill through the Store callback when
+a metered block costs more than the remaining slice. It retries the debit
+after a successful refill and propagates the host status on cancellation
+or exhaustion. The loop probe checks both producers at an exact budget
+of 101 units, at 100 units and after cancellation. A 40-unit interval
+pauses twice and a one-unit interval pauses 100 times.
 
 On ARM64 the kernel stores epoll event data at offset 8. The private
 runner converts each event to the 12-byte record used by the shared
@@ -2584,9 +2610,9 @@ The wider embedding API remains incomplete.
 On Linux ARM64 an embedder can enable `Store.native_signal_recovery`.
 The private runner executes each native segment in a joined child with
 its own signal handlers and alternate stack. The owner classifies faults
-only inside a registered image. ARM64 rejects protection keys and sliced
-polling in this path. This mode shares memory with the owner and does
-not isolate tenants.
+only inside a registered image. Sliced polling works with this mode.
+ARM64 rejects protection keys. The child shares memory with the owner
+and provides no tenant isolation.
 
 The ARM64 job adds `--guard images/guard.elf` to the command comparison.
 It runs the original Rust stack overflow guest and a 20 KiB frame variant

@@ -626,6 +626,22 @@ def check_epoch(tmp, rust, runner, conf):
     print(f"{count} epoch profiles and core executions passed with both compilers")
 
 
+def resume_command():
+    return (
+        '(import "wasi_snapshot_preview1" "args_sizes_get" (func $args (param i32 i32) (result i32))) '
+        '(memory (export "memory") 1 2) '
+        '(type $ft (func (result i32))) (type $ct (cont $ft)) '
+        '(tag $pause) (global $saved (mut (ref null $ct)) (ref.null $ct)) '
+        '(func $worker (type $ft) (suspend $pause) '
+        'i32.const 1 memory.grow i32.const 1 i32.ne if unreachable end '
+        'i32.const 65536 i32.const 65540 call $args if unreachable end i32.const 65536 i32.load) '
+        '(elem declare func $worker) '
+        '(func $init (block $on_pause (result (ref $ct)) '
+        '(resume $ct (on $pause $on_pause) (cont.new $ct (ref.func $worker))) unreachable) '
+        'global.set $saved) (start $init)',
+        '(resume $ct (global.get $saved)) i32.const 1 i32.ne if unreachable end')
+
+
 def check_generator(tmp, rust, runner, conf):
     """Compile the same Wasm with both CLIs and run each artifact on both hosts."""
     from check_run_limits import encode, execute
@@ -639,19 +655,7 @@ def check_generator(tmp, rust, runner, conf):
     checks = " ".join(f"{kind}.const {-7-i} {kind}.ne if unreachable end"
                       for i, kind in reversed(list(enumerate(kinds))))
     cases = {
-        "resume from module start into WASI": (
-            '(import "wasi_snapshot_preview1" "args_sizes_get" (func $args (param i32 i32) (result i32))) '
-            '(memory (export "memory") 1 2) '
-            '(type $ft (func (result i32))) (type $ct (cont $ft)) '
-            '(tag $pause) (global $saved (mut (ref null $ct)) (ref.null $ct)) '
-            '(func $worker (type $ft) (suspend $pause) '
-            'i32.const 1 memory.grow i32.const 1 i32.ne if unreachable end '
-            'i32.const 65536 i32.const 65540 call $args if unreachable end i32.const 65536 i32.load) '
-            '(elem declare func $worker) '
-            '(func $init (block $on_pause (result (ref $ct)) '
-            '(resume $ct (on $pause $on_pause) (cont.new $ct (ref.func $worker))) unreachable) '
-            'global.set $saved) (start $init)',
-            '(resume $ct (global.get $saved)) i32.const 1 i32.ne if unreachable end'),
+        "resume from module start into WASI": resume_command(),
         "typed function references in managed fields": (
             "(type $parent (sub (func (result i32)))) (type $child (sub $parent (func (result i32)))) "
             "(type $holder (struct (field i8) (field (ref $parent)) (field i32))) "
