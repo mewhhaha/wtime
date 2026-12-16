@@ -330,6 +330,7 @@ root struct ComponentInstance {
     native_needs_heap: bool = false,
     native_continuations: bool = false,
     native_pins: u64[>..] = [],
+    native_callers: wwasi::NativeCallers = wwasi::NativeCallers {},
     native_weak: wwasi::NativeWeakEdge[>..] = [],
     native_weak_limit: i64 = 0,
     native_structs: NativeStructLayout[>..] = [],

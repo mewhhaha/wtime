@@ -945,19 +945,71 @@ fn native_grow(frames: u8[:], begin: i64, s: wrt::Store&, memories: const Native
     return fail;
 }
 
-// Read the current ABI 5 GcStackChainNode while the guest is parked.
-// The host trampoline restores the previous chain as soon as we resume.
-fn paused_guest_pc(f: const u8[:]) -> u64 {
-    let base = binary::u64le(f,CTX+144);
-    let floor = binary::u64le(f,CTX+40);
-    let top = binary::u64le(f,288);
-    let node = binary::u64le(f,72);
-    if floor < base || node < floor || node >= top || top-node < 24 || top-base > (f.len as u64) { return 0; }
-    let at = (node-base) as i64;
-    let stop = binary::u64le(f,at+8);
-    let slot = binary::u64le(f,at+16);
-    if slot < floor || slot >= stop || stop > top || stop-slot < 8 { return 0; }
-    return binary::u64le(f,(slot-base) as i64);
+// Capture the ABI 5 chain before the host trampoline restores it. A
+// parked segment begins with a return address. Advance by the
+// exact frame size. On unmapped x64 stacks accept only call return sites
+// in the current Store, within Rust's 4096-byte scan bound.
+fn native_call_site(pc: u64, first: u64) -> bool {
+    if pc < first+2 { return false; }
+    var bytes: u8[5] = [0;5];
+    let n: i64 = if pc >= first+5 { 5 } else { 2 };
+    if !heap_copy(bytes[..n],pc-(n as u64),0) { return false; }
+    return (n == 5 && bytes[0] == 0xe8) || (bytes[n-2] == 0xff && (bytes[n-1]&0xf8) == 0xd0);
+}
+
+fn callback_segment(t: NativeTrace&, data: const u8[:], sp: i64, stop: i64, pcs: NativeCallers&) {
+    var saved: i64[5] = [0;5];
+    var slots: i64[>..] = [];
+    var cur = sp;
+    var bound = stop;
+    var scanning = false;
+    while cur+8 <= bound && pcs.len < 64 {
+        let pc = binary::u64le(data,cur);
+        var next: i64 = -1;
+        var found = false;
+        for img in t.images {
+            if pc < img.first || pc >= img.last { continue; }
+            slots.clear();
+            next = trace_frame(t.maps[img.start..img.end],(pc-img.first) as u32,cur,stop,saved,slots);
+            found = !scanning || next > cur || (img.start == img.end && native_call_site(pc,img.first));
+            break;
+        }
+        if found { pcs.addresses[pcs.len] = pc; pcs.len += 1; }
+        if next > cur {
+            cur = next;
+            scanning = false;
+            bound = stop;
+        } else {
+            if !scanning {
+                if !found { break; }
+                if stop-cur > 4096 { bound = cur+4096; }
+                scanning = true;
+            }
+            cur += 8;
+        }
+    }
+}
+
+fn capture_callback(t: NativeTrace&, f: const u8[:]) {
+    var pcs = t.callers;
+    if pcs {
+        pcs.len = 0;
+        let base = binary::u64le(f,CTX+144);
+        let floor = binary::u64le(f,CTX+40);
+        let top = binary::u64le(f,288);
+        if floor < base || top < floor || top-base > (f.len as u64) { return; }
+        var node = binary::u64le(f,72);
+        for i in 64 {
+            if node < floor || node >= top || top-node < 24 || pcs.len == 64 { break; }
+            let at = (node-base) as i64;
+            let stop = binary::u64le(f,at+8);
+            let slot = binary::u64le(f,at+16);
+            if slot >= floor && slot < stop && stop <= top {
+                callback_segment(t,f,(slot-base) as i64,(stop-base) as i64,pcs);
+            }
+            node = binary::u64le(f,at);
+        }
+    }
 }
 
 fn native_call<GetFibers,H>(frames: u8[>..]&, begin: i64, end: i64, s: wrt::Store&, memories: const NativeMemory[:], entry: u64, func: u64, kind: u32, trace: NativeTrace&) -> i64 {
@@ -993,7 +1045,7 @@ fn native_call_with_error<GetFibers,H>(frames: u8[>..]&, begin: i64, end: i64, s
                 put64(f,336,0x7fff0005);
             } else { put64(f,336,0); }
         } else if !finish_native_callback(f,s,memories,s.funcs[poll.host],poll.top,poll.floor,poll.output,poll.child,failure) {
-            put64(f,344,paused_guest_pc(f));
+            capture_callback(trace,f);
             put64(f,336,0x7fff0001);
         }
         if sliced { reserve = begin_slice(f,poll.fuel_interval,debit); }
@@ -1052,7 +1104,7 @@ fn native_call_with_error<GetFibers,H>(frames: u8[>..]&, begin: i64, end: i64, s
             end_slice(frames[begin..end],reserve);
             if !native_callback(frames,begin,end,s,memories,kind,failure,poll,H) {
                 let f = frames[begin..end];
-                put64(f,344,paused_guest_pc(f));
+                capture_callback(trace,f);
                 put64(f,336,0x7fff0001);
             }
             if sliced && !poll.waiting { reserve = begin_slice(frames[begin..end],poll.fuel_interval,0); }

@@ -52,6 +52,7 @@ fn release_native(inst: ComponentInstance&) {
     inst.exception_records.clear();
     inst.exception_owner = 0;
     inst.native_pins.clear();
+    inst.native_callers.len = 0;
     inst.native_weak.clear();
     inst.native_structs.clear();
     inst.native_layouts.clear();
@@ -615,42 +616,75 @@ fn bind_native_with<Prepare,Initialize>(eng: wrt::Engine&, s: wrt::Store&, inst:
     return ComponentError {};
 }
 
-// Resolve a callback at the actual call site, which may be inside an
-// unexported helper. Keep the adapter's error category and message.
-fn attach_callback_trace(inst: ComponentInstance&, ex: NativeExport, pc: u64) {
-    let trace = native_pc_trace(inst,ex.module_id,pc);
-    if inst.error.message.len+trace.len <= 256 { inst.error.message.append(trace); }
+// The inline error buffer is small. Keep the complete callback trace
+// available to the embedding until its next invocation.
+fn attach_callback_trace(inst: ComponentInstance&) {
+    let trace = native_callback_backtrace(inst);
+    let room = 256-inst.error.message.len;
+    if trace.len <= room { inst.error.message.append(trace); return; }
+    var end: i64 = 0;
+    for ch,i in trace[..room] {
+        if ch == '\n' && i > 18 { end = i+1; }
+    }
+    inst.error.message.append(trace[..end]);
+}
+
+fn native_callback_backtrace(inst: const ComponentInstance&) -> u8[>..] {
+    var trace: u8[>..] = [];
+    var at: i64 = 0;
+    while at < inst.native_callers.len {
+        let before = at;
+        for i in inst.native_modules.len {
+            append_native_frames(inst,i+1,inst.native_callers.addresses[..inst.native_callers.len],at,trace);
+            if at != before { break; }
+        }
+        if before == at { break; }
+    }
+    return trace;
 }
 
 fn native_pc_trace(inst: const ComponentInstance&, module_id: i64, pc: u64) -> u8[>..] {
     var trace: u8[>..] = [];
+    var at: i64 = 0;
+    append_native_frames(inst,module_id,[pc],at,trace);
+    return trace;
+}
+
+// Resolve a run of callers in the same module from one descriptor.
+fn append_native_frames(inst: const ComponentInstance&, module_id: i64,
+    pcs: const u64[:], depth: i64&, trace: u8[>..]&) {
     let entry = inst.native_modules[module_id-1];
     let desc = inst.native_data[entry.start..entry.start+96];
-    if pc < binary::u64le(desc,16) || pc >= binary::u64le(desc,24) { return trace; }
+    if pcs[depth] < binary::u64le(desc,16) || pcs[depth] >= binary::u64le(desc,24) { return; }
     let raw = inst.native_data[entry.start+96..entry.start+96+entry.length];
     var m = wdec::Module {};
     var meta = waot::StoreMeta {};
     var code = waot::StoreCode {};
-    if !waot::store_descriptor(raw,entry.elf,entry.base as u64,desc,m,meta,code) { return trace; }
-    var index: i64 = -1;
-    for addr,i in code.defs {
-        if addr <= pc && (index < 0 || addr > code.defs[index]) { index = i; }
-    }
-    if index < 0 { return trace; }
-    let func = m.imported_funcs+(index as u32);
-    format(trace,"\nwasm backtrace:\n    0: module[",module_id,"]+0x");
-    wwasi::store_hex(trace,pc-code.first);
-    format(trace," - func[",func,"]");
-    for item in m.exports {
-        if item.kind == wtype::ExternalKind.Func && item.index == func {
-            format(trace," \x60",wdec::mod_slice(m,item.name),"\x60");
-            break;
+    if !waot::store_descriptor(raw,entry.elf,entry.base as u64,desc,m,meta,code) { return; }
+    while depth < pcs.len {
+        let pc = pcs[depth];
+        if pc < code.first || pc >= code.last { return; }
+        var index: i64 = -1;
+        for addr,i in code.defs {
+            if addr <= pc && (index < 0 || addr > code.defs[index]) { index = i; }
         }
+        if index < 0 { return; }
+        let func = m.imported_funcs+(index as u32);
+        if depth == 0 { trace.append("\nwasm backtrace:\n"); }
+        format(trace,if depth < 10 { "    " } else { "   " },depth,": module[",module_id,"]+0x");
+        wwasi::store_hex(trace,pc-code.first);
+        format(trace," - func[",func,"]");
+        for item in m.exports {
+            if item.kind == wtype::ExternalKind.Func && item.index == func {
+                format(trace," `",wdec::mod_slice(m,item.name),"`");
+                break;
+            }
+        }
+        trace.append("+0x");
+        wwasi::store_hex(trace,pc-code.defs[index]);
+        trace.push('\n');
+        depth += 1;
     }
-    trace.append("+0x");
-    wwasi::store_hex(trace,pc-code.defs[index]);
-    trace.push('\n');
-    return trace;
 }
 
 // A direct or indirect call can enter another module without using
@@ -770,9 +804,11 @@ fn drive_native_export<H>(s: wrt::Store&, inst: ComponentInstance&, id: u32, bas
     let end = at+layout.floor+ROOT_STACK;
     fn get_fibers() -> wwasi::FiberStore { return native_fibers(inst); }
     var trace = native_trace(inst);
+    inst.native_callers.len = 0;
     var failure = failed;
     let result = wwasi::native_call_with_error(inst.native_frames,at,end,s,inst.native_memories,
         ex.trampoline,ex.code,wrt::HOST_COMPONENT,trace,failure,poll,get_fibers,H);
+    if result != 0x7fff0001 { inst.native_callers.len = 0; }
     if poll.waiting { return wtype::err_ok(); }
     if poll.charged {
         wwasi::release_async_roots(inst.native_pool,1);
@@ -781,7 +817,6 @@ fn drive_native_export<H>(s: wrt::Store&, inst: ComponentInstance&, id: u32, bas
     }
     if !nested { inst.native_depth -= 1; }
     let finished = inst.native_frames[at..end];
-    let pc = binary::u64le(finished,344);
     // At poll entry the active continuation can own a separate output
     // buffer. Read the root slot after unwinding and before restoring a
     // reentrant caller's saved registers.
@@ -800,7 +835,7 @@ fn drive_native_export<H>(s: wrt::Store&, inst: ComponentInstance&, id: u32, bas
         return wwasi::native_error(result,wwasi::native_trap(result));
     }
     if result == 0x7fff0001 && inst.error.kind != ComponentErrorKind.None {
-        attach_callback_trace(inst,ex,pc);
+        attach_callback_trace(inst);
         return wtype::err_new(wtype::ErrorKind.Host,inst.error.message);
     }
     if result == 0x7fff0001 && !wtype::err_is_ok(failure) { return failure; }
@@ -851,7 +886,7 @@ fn drive_native_export<H>(s: wrt::Store&, inst: ComponentInstance&, id: u32, bas
 }
 
 fn native_trace(inst: ComponentInstance&) -> wwasi::NativeTrace {
-    return wwasi::NativeTrace { inst.gc_layouts,inst.gc_tags,inst.gc_fields,inst.gc_roots,inst.gc_images,inst.gc_maps,inst.native_pins,&inst.native_weak };
+    return wwasi::NativeTrace { inst.gc_layouts,inst.gc_tags,inst.gc_fields,inst.gc_roots,inst.gc_images,inst.gc_maps,inst.native_pins,&inst.native_weak,&inst.native_callers };
 }
 
 fn native_fibers(inst: ComponentInstance&) -> wwasi::FiberStore {

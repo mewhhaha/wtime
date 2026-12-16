@@ -68,7 +68,7 @@ fn native_start(m: const wdec::Module&, meta: const waot::StoreMeta&, code: cons
     var images: TraceImage[>..] = [];
     var maps: u8[>..] = [];
     var pins: u64[>..] = [];
-    var trace = NativeTrace { layouts,tags,fields,roots,images,maps,pins,null };
+    var trace = NativeTrace { layouts,tags,fields,roots,images,maps,pins,null,null };
     if meta.gc { trace_register(trace,m,meta,code,meta.canon,begin,bounds.tables,bounds.elements); }
     else if s.native_signal_recovery { trace.images.push(TraceImage { code.first,code.last,0,0,begin }); }
     fn get_fibers() -> FiberStore { return fibers; }

@@ -43,6 +43,11 @@ struct NativeWeakEdge {
     value: u64 = 0,
 }
 
+struct NativeCallers {
+    addresses: u64[64] = [0;64],
+    len: i64 = 0,
+}
+
 struct NativeTrace {
     layouts: HeapLayout[>..]&,
     tags: HeapLayout[>..]&,
@@ -52,6 +57,7 @@ struct NativeTrace {
     maps: u8[>..]&,
     pins: u64[>..]&,
     weak: NativeWeakEdge[>..]&?,
+    callers: NativeCallers&?,
 }
 
 // Field offsets are at most the size of the managed heap. A continuation

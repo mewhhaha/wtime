@@ -205,7 +205,7 @@ fn collect_guest(slot: u64, f: u64, fs: wwasi::FiberStore&) -> u64 {
     var images: wwasi::TraceImage[>..] = [];
     var maps: u8[>..] = [];
     var pins: u64[>..] = [];
-    var trace = wwasi::NativeTrace { layouts,tags,fields,roots,images,maps,pins,null };
+    var trace = wwasi::NativeTrace { layouts,tags,fields,roots,images,maps,pins,null,null };
     wwasi::trace_register(trace,m,meta,code,meta.canon,0,bounds.tables,bounds.elements);
     let prefix = bounds.elements+(meta.elem_bytes as i64);
     var mirror: u8[>..] = [];

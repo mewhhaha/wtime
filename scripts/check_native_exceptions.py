@@ -288,6 +288,68 @@ def check_cross_catch(tmp, clients, payloads):
     print("Both Stores caught a vector in each mixed-compiler direction")
 
 
+def check_callback_traces(client, directory, reference, conf, library):
+    """Reuse the two original callback modules with and without stack maps."""
+    source = (reference / "tools/wtime-aot/host/tests/security_host_boundary.rs").read_text()
+    name = "wasm_backtrace_captures_signal_traps_host_errors_and_cooperative_traps"
+    body = source.split(f"fn {name}()", 1)[1].split("\n}", 1)[0]
+    modules = re.findall(r'r#"(.*?)"#', body, re.S)
+    assert len(modules) == 2
+    cases = [(modules[0], "outer_host", ["mid_host", "outer_host"]),
+             (modules[1], "outer_plain", ["mid_plain", "outer_plain"])]
+    # An indirect recursive call preserves every intermediate frame.
+    for depth in (8, 70):
+        wat = f"""(module
+          (type $fn (func (param i32) (result i32)))
+          (import "env" "fail" (func $fail (result i32)))
+          (table (export "t") 1 funcref)
+          (elem (i32.const 0) $rec)
+          (func $rec (export "rec") (type $fn)
+            (if (result i32) (local.get 0)
+              (then (i32.add (i32.const 1)
+                (call_indirect (type $fn) (i32.sub (local.get 0) (i32.const 1)) (i32.const 0))))
+              (else (call $fail))))
+          (func (export "deep") (result i32)
+            (i32.add (i32.const 1) (call_indirect (type $fn) (i32.const {depth}) (i32.const 0))))
+          (func (export "again") (result i32) (i32.const 42)))"""
+        cases.append((wat, "deep", (["rec"]*(depth+1) + ["deep"])[:64]))
+    lib = bindings(library)
+    err = c.c_void_p()
+    engine = lib.wtime_engine_new(None, c.byref(err))
+    assert engine, message(lib, err)
+    try:
+        for i, (wat, export, expected) in enumerate(cases):
+            source = directory / f"trace-{i}.wat"
+            source.write_text(wat)
+            wasm = source.with_suffix(".wasm")
+            subprocess.run([conf, "encode", source, "-o", wasm], check=True)
+            data = wasm.read_bytes()
+            mod = lib.wtime_module_new(engine, data, len(data), c.byref(err))
+            assert mod, message(lib, err)
+            image = wasm.with_suffix(".cwasm")
+            try:
+                image.write_bytes(serialize(lib, mod))
+            finally:
+                lib.wtime_module_delete(mod)
+            steps = ["trace-imports", f"instantiate\t{image}", f"invoke\t{export}\t1"]
+            if export == "deep":
+                steps.append("invoke\tagain\t1")
+            steps.append(f"invoke\t{export}\t1")
+            p = subprocess.run([client, "--allow-files", directory, "--", "--allow-precompiled", *steps],
+                               capture_output=True, timeout=30, text=True, check=True)
+            assert p.stdout.startswith("ok\n") and p.stdout.count("trap expected failure") == 2, p.stdout
+            if export == "deep":
+                assert p.stdout.count("ok i32:42") == 1, p.stdout
+            traces = p.stdout.split("wasm backtrace:\n")[1:]
+            assert len(traces) == 2, p.stdout
+            for trace in traces:
+                frames = re.findall(r"^ +(\d+): module\[1\]\+0x[0-9a-f]+ - func\[\d+\] `([^`]+)`\+0x[0-9a-f]+$", trace, re.M)
+                assert frames == [(str(j), fn) for j, fn in enumerate(expected)], (export, frames, trace)
+    finally:
+        lib.wtime_engine_delete(engine)
+    print(f"{library}: mapped and unmapped callbacks, 10 and 64 frames and post-trap reuse passed")
+
+
 def c_lifetime(library, image):
     lib = bindings(library)
     err = c.c_void_p()
@@ -348,6 +410,7 @@ def main():
             directory = tmp / name
             compile_images(library, cases, directory, payloads)
             check_payloads(clients[1], directory, cases, payloads)
+            check_callback_traces(clients[1], directory, args.rust_store, args.conformance, library)
             for client in clients:
                 replay(directory, client, cases)
             for consumer in (rust, args.library):

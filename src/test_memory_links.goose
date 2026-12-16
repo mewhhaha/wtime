@@ -288,6 +288,7 @@ fn main() {
     var host_tag: u32 = 0;
     fn callback(kind: u32, addr: u32) -> wtype::Error {
         if kind != wrt::HOST_COMPONENT { return reject(kind,addr); }
+        if addr == 7 { return wtype::err_new(wtype::ErrorKind.Host,"expected failure"); }
         if addr == 0 { return wcomp::collect_native_caller(inst); }
         if addr == 2 {
             // Enter another native export on behalf of the host, take
@@ -363,7 +364,12 @@ fn main() {
         let line = commands[span.start..span.end];
         var at: i64 = 0;
         let op = word(line,at);
-        if op == "gc-import" {
+        if op == "trace-imports" {
+            let t: wtype::ValType[1] = [wtype::vt_i32()];
+            let e1 = wrt::store_add_host_func(eng,s,"env","arm_interrupt",wrt::HOST_COMPONENT,7,[],t);
+            let e2 = wrt::store_add_host_func(eng,s,"env","fail",wrt::HOST_COMPONENT,7,[],t);
+            assert(wtype::err_is_ok(e1) && wtype::err_is_ok(e2));
+        } else if op == "gc-import" {
             let err = wrt::store_add_host_func(eng,s,"env",word(line,at),wrt::HOST_COMPONENT,0,[],[]);
             if !wtype::err_is_ok(err) { exit(21); }
         } else if op == "window-import" {
@@ -532,8 +538,10 @@ fn main() {
             if !wtype::err_is_ok(err) {
                 if err.msg == "test host trap" { assert(s.stack.len == 0); }
                 print("trap ",first_line(err.msg));
+                if err.msg == "expected failure" { write_stdout(wcomp::native_callback_backtrace(inst)); }
                 continue;
             }
+            assert(inst.native_callers.len == 0);
             var result: u8[>..] = [];
             result.append("ok");
             for v in s.stack { append_value(result,v); }

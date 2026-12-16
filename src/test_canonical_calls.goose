@@ -122,6 +122,13 @@ fn nested(inst: wcomp::ComponentInstance&) -> wcomp::ComponentVal {
         text(inst, "one"), text(inst, "two"), text(inst, "three"), text(inst, "four")]);
 }
 
+// Share the no-import adapter across calls so the bootstrap compiler
+// only needs one specialization of the component dispatch machinery.
+fn unexpected(event: wcomp::ComponentHostCall, params: const wcomp::ComponentVal[:],
+    out: wcomp::ComponentVal&) -> wcomp::ComponentError {
+    return wcomp::link_error("unexpected import");
+}
+
 fn exercise(eng: wrt::Engine&, l: wcomp::ComponentLinker&, raw: const u8[:], test: const u8[:], rec: i64, native: bool) {
     var s = wrt::Store {};
     wrt::store_init(s, eng);
@@ -139,14 +146,10 @@ fn exercise(eng: wrt::Engine&, l: wcomp::ComponentLinker&, raw: const u8[:], tes
         check(wwasi::load_trusted_component(eng,raw,wrt::ExecutionLimits {},false,plan,msg),msg);
         e = wcomp::prelink_component(eng,l,plan);
         if e.kind == wcomp::ComponentErrorKind.None {
-            e = wcomp::instantiate_prepared(eng,s,plan,inst) { event, params, out =>
-                wcomp::link_error("unexpected native start call")
-            };
+            e = wcomp::instantiate_prepared(eng,s,plan,inst, unexpected);
         }
     } else {
-        e = wcomp::instantiate_component(eng, s, l, raw, inst, limits) { event, params, out =>
-            wcomp::link_error("unexpected start call")
-        };
+        e = wcomp::instantiate_component(eng, s, l, raw, inst, limits, unexpected);
     }
     if starts_with(test, "bad-") {
         check(e.kind == wcomp::ComponentErrorKind.Validation, test);
@@ -414,9 +417,7 @@ fn check_model(allocator: const u8[:], snapshot: const u8[:]) {
             // Operate on the fields directly, before the 16-slot call boundary.
             success(wcomp::init_flat(l, l.types[ty-128], flat, depth));
         }
-        success(wcomp::lower_flat(eng, s, inst, opts, ty, value, flat, depth) { event, params, out =>
-            wcomp::link_error("unexpected import")
-        });
+        success(wcomp::lower_flat(eng, s, inst, opts, ty, value, flat, depth, unexpected));
         let copy, e = wcomp::lift_flat(inst, s, opts, ty, flat, 0, depth);
         success(e);
         check(equal(inst, value, copy), "flat round trip");
@@ -462,9 +463,7 @@ fn check_model(allocator: const u8[:], snapshot: const u8[:]) {
         wcomp::variant_value(inst,cases,2,text(inst,"inside"))
     ];
     let record = group(inst, rec, fields);
-    success(wcomp::store_value(eng, s, inst, opts, 64, record, depth) { event, params, out =>
-        wcomp::link_error("unexpected import")
-    });
+    success(wcomp::store_value(eng, s, inst, opts, 64, record, depth, unexpected));
     let loaded, err = wcomp::lift_memory(inst, s, opts, rec, 64, depth);
     success(err);
     check(equal(inst, loaded, record), "record in guest memory");
@@ -508,9 +507,7 @@ fn check_model(allocator: const u8[:], snapshot: const u8[:]) {
     s.globals[wrt::store_inst_global(s, id, 0)].val = wtype::val_u32(0xfffffffc);
     let list = group(inst, nums, [word(1),word(2)]);
     var slots = [wtype::val_u32(0), wtype::val_u32(0)];
-    let bad = wcomp::lower_flat(eng, s, inst, opts, nums, list, slots, depth) { event, params, out =>
-        wcomp::link_error("unexpected import")
-    };
+    let bad = wcomp::lower_flat(eng, s, inst, opts, nums, list, slots, depth, unexpected);
     let marker, _ = wrt::mem_load_u32(s, mem.addr, 0);
     check(bad.kind == wcomp::ComponentErrorKind.CanonicalAbi && marker == 0xefbeadde, "allocator wraparound");
     print("matched Rust memory, 30 typed slots and 15 rejected inputs");
