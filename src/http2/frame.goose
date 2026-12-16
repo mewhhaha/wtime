@@ -21,6 +21,20 @@ let END_STREAM: u8 = 1;
 let ACK: u8 = 1;
 let END_HEADERS: u8 = 4;
 
+fn is_h2c_preface_prefix(data: const u8[:]) -> bool {
+    let n = if data.len < PREFACE.len { data.len } else { PREFACE.len };
+    return data[..n] == PREFACE[..n];
+}
+
+fn is_h2c_preface(data: const u8[:]) -> bool {
+    return data.len >= PREFACE.len && is_h2c_preface_prefix(data);
+}
+
+// Protocol preferences only. The transport performs negotiation.
+fn alpn_protocols_with_h2() -> const u8[:], const u8[:] {
+    return "h2","http/1.1";
+}
+
 // start..end borrows the unpadded data or header fragment in the
 // original input. consumed includes all padding and the nine-byte header.
 struct Frame {

@@ -18,6 +18,30 @@ def rejected(source):
     return [json.loads("[" + case.strip().rstrip(",") + "]") for case in inputs]
 
 
+def check_accepted(source, tmp, rust, runner, run):
+    # The Rust unit tests inspect parsed structures. Replay their literal
+    # arguments through both real programs, including the first file error.
+    # No server binds and all cache and certificate paths stay in the fixture.
+    pattern = r"parse_args\(s\(&\[([^\]]*)\]\)\)\s*\.unwrap\(\)"
+    cases = re.findall(pattern, source.read_text(), re.S)
+    if len(cases) != 22:
+        raise RuntimeError(f"Expected 22 accepted command lines, found {len(cases)}")
+    for case in cases:
+        args = json.loads("[" + case.strip().rstrip(",") + "]")
+        args = [x.replace("/tmp/", str(tmp) + "/").replace("/etc/ssl/", str(tmp) + "/") for x in args]
+        expected = run(rust, *args)
+        actual = run(runner, *args)
+        assert expected[0] == (0 if "--help" in args else 1), (args, expected)
+        assert actual == expected, (args, actual, expected)
+    for flag, guest in (("--dir", "/data"), ("--ro-dir", "/ro")):
+        args = ["serve", "--addr", "127.0.0.1:0", flag, f"missing::{guest}", "unused.wasm"]
+        expected = run(rust, *args)
+        assert expected[:2] == (1, b"") and b"failed to preopen" in expected[2] and guest.encode() in expected[2]
+        actual = run(runner, *args)
+        assert actual == expected, (args, actual, expected)
+    print(f"Matched {len(cases)} accepted argument lists and two missing serve preopens")
+
+
 def check(args, tmp):
     host = args.rust_checkout.resolve() / "tools/wtime-component-host"
     rust = host / "target/debug/wtime-run"
@@ -67,6 +91,7 @@ def check(args, tmp):
     print(f"Matched status, stdout and diagnostic on {len(inputs)} rejected command lines. "
           f"{complete}/{len(inputs)} including the usage text.")
     if sys.platform == "linux":
+        check_accepted(host / "src/main.rs", tmp, rust, runner, run)
         (tmp / "invalid").write_bytes(b"bad")
         (tmp / "component").write_bytes(b"\x00asm\x0d\0\x01\0")
         (tmp / "loop").symlink_to("loop")

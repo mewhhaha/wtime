@@ -73,6 +73,28 @@ def read_frame(stream):
     return kind, flags, sid, data
 
 
+def check_configured_server(harness):
+    # Exercise an embedded host with non-default receive settings. A
+    # clamped connection window of 65535 must not emit a zero increment.
+    with server_process(harness, "http-h2c.wasm", mode="h2-config", http2=True) as (addr, proc):
+        with socket.create_connection(addr, timeout=5) as conn, conn.makefile("rb") as stream:
+            conn.sendall(PREFACE + frame(4))
+            settings = b"".join(struct.pack(">HI", k, v) for k, v in (
+                (1, 4096), (3, 3), (4, 5), (5, 32768), (6, 512)))
+            assert read_frame(stream) == (4, 0, 0, settings)
+            assert read_frame(stream) == (4, 1, 0, b"")
+            # An extension frame at the advertised size is ignored. A
+            # six-byte upload exceeds only the stream's receive window.
+            conn.sendall(frame(4, 1) + frame(11, data=bytes(32768)) +
+                         post(1, b"/echo") + frame(0, 1, 1, b"123456") + frame(6, data=b"12345678"))
+            assert read_frame(stream) == (3, 0, 1, struct.pack(">I", 3))
+            assert read_frame(stream) == (6, 1, 0, b"12345678")
+            conn.sendall(frame(11, data=bytes(32769))[:9])
+            kind, flags, sid, data = read_frame(stream)
+            assert (kind, flags, sid) == (7, 0, 0) and int.from_bytes(data[4:8], "big") == 6, data
+    print("Verified HTTP/2 server receive windows, frame size and stream recovery")
+
+
 def check_extra(runner: Path):
     flags = ("--workers", "2", "--access-log")
     with server_process(runner, "http-h2c.wasm", flags=flags, http2=True) as (addr, proc):

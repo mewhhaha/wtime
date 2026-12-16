@@ -340,7 +340,14 @@ fn main() {
             options.workers = 2;
             exit(wwasi::serve_http_with_options(-1,raw,ctx,env,options));
         }
-        if argv[2] == "cap" {
+        if argv[2] == "h2-config" {
+            options.enable_http2 = true;
+            options.http2.max_concurrent_streams = 3;
+            options.http2.initial_window_size = 5;
+            options.http2.connection_window_size = 1;
+            options.http2.max_frame_size = 32768;
+            options.http2.max_header_list_size = 512;
+        } else if argv[2] == "cap" {
             options.max_requests = 8;
             options.max_concurrent_connections = 16;
             options.max_requests_per_connection = 2;

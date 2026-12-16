@@ -4,6 +4,7 @@ import std;
 import os;
 import binary;
 import http2.frame;
+import http2.config;
 import http2.hpack;
 import http2.huffman;
 import http2.headers;
@@ -328,13 +329,14 @@ fn h2_headers(c: H2Session&) -> i64 {
         }
         return 0;
     }
-    if c.streams.len >= 100 || !claim_request(c.worker,c.options.max_requests) {
+    if c.streams.len >= c.options.http2.max_concurrent_streams || !claim_request(c.worker,c.options.max_requests) {
         h2_control(c,wh2::RST_STREAM,id,7);
         return 0;
     }
     let now = clock_ns();
     var s = H2Stream { id: id, started: now,
-        deadline: now+c.options.read_timeout_ns, input_done: a.finish, send_window: c.initial_window, .. };
+        deadline: now+c.options.read_timeout_ns, input_done: a.finish,
+        receive_window: c.options.http2.initial_window_size, send_window: c.initial_window, .. };
     let code = h2_fields(c,s,head,false);
     if code != 0 {
         s.received = 0;
@@ -353,9 +355,10 @@ fn h2_data(c: H2Session&, f: wh2::Frame, raw: const u8[:]) -> i64 {
     if flow > c.receive_window { return wh2::FLOW_CONTROL_ERROR; }
     c.receive_window -= flow;
     // Connection credit is independent of the per-stream read permit.
-    if c.receive_window <= 524288 {
-        h2_control(c,wh2::WINDOW_UPDATE,0,(1048576-c.receive_window) as u32);
-        c.receive_window = 1048576;
+    let target: i64 = c.options.http2.connection_window_size;
+    if c.receive_window <= target/2 {
+        h2_control(c,wh2::WINDOW_UPDATE,0,(target-c.receive_window) as u32);
+        c.receive_window = target;
     }
     let i = h2_index(c,f.stream);
     if i < 0 || c.streams[i].closed || c.streams[i].input_done {
@@ -468,7 +471,7 @@ fn h2_parse(c: H2Session&, input: u8[>..]&) -> i64 {
     var p: i64 = 0;
     while p < input.len {
         var f = wh2::Frame {};
-        let e = wh2::parse_frame(input[p..],16384,f);
+        let e = wh2::parse_frame(input[p..],c.options.http2.max_frame_size,f);
         if e < 0 { break; }
         if e > 0 && f.error_stream == 0 { return e; }
         let rc = h2_frame(c,f,input[p..p+f.consumed],e);
@@ -548,21 +551,20 @@ fn h2_run<Handle>(c: H2Session&, initial: const u8[:]) {
     var empty: u8[0] = [];
     var poll: u8[>..] = [];
     var settings: u8[>..] = [];
-    binary::write_u16be(settings,1);
-    binary::write_u32be(settings,4096);
-    binary::write_u16be(settings,3);
-    binary::write_u32be(settings,100);
-    binary::write_u16be(settings,4);
-    binary::write_u32be(settings,65535);
-    binary::write_u16be(settings,5);
-    binary::write_u32be(settings,16384);
-    binary::write_u16be(settings,6);
+    var local = c.options.http2;
     let cap = c.arena.max_http_header_bytes;
-    c.decoder.list_limit = if cap < 256 { 256 } else if cap > 4294967295 { 4294967295 } else { cap };
-    binary::write_u32be(settings,c.decoder.list_limit as u32);
+    if cap < local.max_header_list_size {
+        local.max_header_list_size = if cap < 0 { 0 } else { cap as u32 };
+    }
+    let cfg = wh2::normalized(local);
+    c.options.http2 = cfg;
+    c.decoder.list_limit = cfg.max_header_list_size;
+    wh2::server_settings(settings,cfg);
     let _ = wh2::write_frame(c.wire,wh2::SETTINGS,0,0,settings);
-    h2_control(c,wh2::WINDOW_UPDATE,0,1048576-65535);
-    c.receive_window = 1048576;
+    if cfg.connection_window_size > 65535 {
+        h2_control(c,wh2::WINDOW_UPDATE,0,cfg.connection_window_size-65535);
+    }
+    c.receive_window = cfg.connection_window_size;
     var idle = clock_ns()+c.options.read_timeout_ns;
     var write_until: i64 = -1;
     var parse = initial.len != 0;

@@ -1,6 +1,7 @@
 namespace wwasi;
 
 import std;
+import http2.config;
 import wasi.pool;
 import binary;
 import os;
@@ -13,6 +14,8 @@ struct HttpServerConfig {
     trusted_bundle: bool = false,
     spectre: bool = false,
     enable_http2: bool = true,
+    // Inherit the Preview 2 header budget unless the caller sets a tighter limit.
+    http2: wh2::H2Config = wh2::H2Config { max_header_list_size: 0xffffffff, .. },
     workers: u64 = 1,
     pooling_max_instances: u32 = 0,
     shared_pool: SlotPool = SlotPool {},

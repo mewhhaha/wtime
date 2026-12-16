@@ -537,21 +537,64 @@ def command_comparisons(rows, root, output):
             record(".", target, names, "interactions")
 
 
+def exact_feature_tests(directory, target, names, config, log):
+    selector = ["--lib"] if target == "src/lib.rs" else ["--test", Path(target).stem]
+    if target == "src/main.rs":
+        selector = ["--bin", "wtime-run"]
+    flags = ["--all-features"] if config == "all-features" else []
+    cmd = ["cargo", "test", "--locked", *selector, *flags, "--", "--exact", *sorted(names)]
+    result = subprocess.run(cmd, cwd=directory, stdout=subprocess.PIPE, stderr=log, text=True,
+                            env=dict(os.environ, RUST_TEST_THREADS="4"))
+    log.write(result.stdout)
+    log.flush()
+    result.check_returncode()
+    passed = re.findall(r"^test (\S+) \.\.\. ok$", result.stdout, re.M)
+    if sorted(passed) != sorted(names):
+        raise RuntimeError(f"Different tests selected for {directory.name} {target} {config}")
+
+def compare_host_units(rows, root, output, hpack, cli):
+    """Match the named Rust unit tests to the default host and HTTP/2 ports."""
+    if ("Matched 2048 HPACK blocks" not in hpack or
+            not all(token in cli for token in ("36/36 including the usage text", "22 accepted argument lists",
+                     "two missing serve preopens", "65 Unix path and argument cases", "atomic replacement"))):
+        raise RuntimeError("Missing host CLI or HTTP/2 comparison")
+    workspace = "tools/wtime-component-host"
+    ports = {
+        "src/lib.rs": ("hpack", [
+            "http2::tests::h2_config_normalized_clamps_rfc_bounds",
+            "http2::tests::hpack_int_overflow_and_overlong_encoding_rejected",
+            "http2::tests::huffman_decoder_rejects_eos_overlong_padding_zero_padding_and_truncation",
+            "http2::tests::huffman_table_satisfies_exact_kraft_equality_and_all_byte_round_trip",
+            "http2::tests::preface_and_alpn_helpers_behave_as_documented",
+            "http2::tests::raw_frame_header_masks_reserved_stream_id_bit",
+        ]),
+        "src/main.rs": ("run_args", [
+            "tests::parses_all_flags_and_guest_args",
+            "tests::parses_compile_allow_precompiled_and_no_http2_flags",
+            "tests::parses_non_utf8_unix_paths_without_panicking",
+            "tests::parses_serve_subcommand_flags",
+            "tests::rejects_invalid_flags",
+            "tests::serve_cli_rejects_nonexistent_dir_and_ro_dir_preopens_upfront",
+            "tests::write_file_atomically_overwrites_cleanly_and_leaves_no_temp_files",
+        ]),
+    }
+    with (output / "host-unit-tests.log").open("w") as log:
+        for target, (adapter, cases) in ports.items():
+            for config in ("default", "all-features"):
+                # The TLS-enabled case also asserts PEM parsing. The default
+                # host only exercises path validation before opening a listener.
+                names = [name for name in cases if config == "default" or "serve_cli_rejects" not in name]
+                exact_feature_tests(root / workspace, target, names, config, log)
+                for name in names:
+                    row = rows[workspace, config, target, name]
+                    if row["rust"] != "ok" or row["goose"] != "unmapped":
+                        raise RuntimeError(f"Unexpected host unit comparison {config} {name}")
+                    row.update(goose="paired-suite" if config == "default" else "shared-port",
+                               comparisons=[adapter])
+
+
 def compare_feature_pairs(rows, root, output):
     """Run overlapping Rust cases in both configurations alongside a shared Goose port."""
-    def exact(directory, target, names, config, log):
-        selector = ["--lib"] if target == "src/lib.rs" else ["--test", Path(target).stem]
-        flags = ["--all-features"] if config == "all-features" else []
-        cmd = ["cargo", "test", "--locked", *selector, *flags, "--", "--exact", *sorted(names)]
-        result = subprocess.run(cmd, cwd=directory, stdout=subprocess.PIPE, stderr=log, text=True,
-                                env=dict(os.environ, RUST_TEST_THREADS="4"))
-        log.write(result.stdout)
-        log.flush()
-        result.check_returncode()
-        passed = re.findall(r"^test (\S+) \.\.\. ok$", result.stdout, re.M)
-        if sorted(passed) != sorted(names):
-            raise RuntimeError(f"Different tests selected for {directory.name} {target} {config}")
-
     with (output / "feature-pairs.log").open("w") as log, tempfile.TemporaryDirectory() as work:
         goosew = build.find_goosew(None)
         bootstrap = build.find_prev_wtime_aot(None)
@@ -560,7 +603,7 @@ def compare_feature_pairs(rows, root, output):
         if len(cases) != 15 or ordered not in cases:
             raise RuntimeError("Recheck the type and parallel ports against this revision")
         for config in ("default", "all-features"):
-            exact(root / "crates/wtime-types", "src/lib.rs", cases, config, log)
+            exact_feature_tests(root / "crates/wtime-types", "src/lib.rs", cases, config, log)
             for name in ("types", "parallel"):
                 if name == "parallel":
                     exe = build_linux_test(Path(work), name, goosew, bootstrap, parallel=True)
@@ -591,7 +634,7 @@ def compare_feature_pairs(rows, root, output):
         for (workspace, target), selected in sorted(groups.items()):
             prefix = "crates/wtime-runtime/" if workspace == "." else ""
             for config in ("default", "all-features"):
-                exact(root / workspace / prefix, target.removeprefix(prefix), selected, config, log)
+                exact_feature_tests(root / workspace / prefix, target.removeprefix(prefix), selected, config, log)
             for key, comparisons in selected.values():
                 rows[key].update(goose="shared-port", comparisons=comparisons)
 
@@ -690,6 +733,7 @@ def additional_comparisons(rows, root, output):
         mark(("tools/wtime-component-host", "default", "tests/http2_protocol.rs", name),
              "paired-suite", "hpack")
 
+    compare_host_units(rows, root, output, log, run("run_args", root, "--strict-usage"))
     log = run("h2_client", root)
     for name in check_h2_client.CASES:
         if log.count(f"test {name} ... ok") < 2:

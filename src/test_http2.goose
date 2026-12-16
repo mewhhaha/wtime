@@ -6,9 +6,36 @@ import http2.huffman;
 import http2.hpack;
 import http2.headers;
 import http2.frame;
+import http2.config;
 
 fn check(ok: bool, label: const u8[:]) {
     if !ok { print(label); exit(1); }
+}
+
+fn connection_settings() {
+    check(wh2::is_h2c_preface(wh2::PREFACE),"full preface");
+    check(wh2::is_h2c_preface("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\nextra"),"preface with frames");
+    check(!wh2::is_h2c_preface("GET / HTTP/1.1\r\n\r\n") && !wh2::is_h2c_preface_prefix("GET / "),"HTTP/1 request");
+    for i in wh2::PREFACE.len {
+        check(!wh2::is_h2c_preface(wh2::PREFACE[..i]) && wh2::is_h2c_preface_prefix(wh2::PREFACE[..i]),"split preface");
+    }
+    let first,second = wh2::alpn_protocols_with_h2();
+    check(first == "h2" && second == "http/1.1","protocol preference");
+
+    var cfg = wh2::H2Config { initial_window_size: 0xffffffff, connection_window_size: 1024,
+        max_frame_size: 100, max_header_list_size: 1, .. };
+    let local = wh2::normalized(cfg);
+    check(local.connection_window_size == 65535,"connection minimum");
+    var bytes: u8[>..] = [];
+    wh2::server_settings(bytes,local);
+    check(binary::u32be(bytes,14) == 0x7fffffff && binary::u32be(bytes,20) == 16384 &&
+          binary::u32be(bytes,26) == 256,"advertised RFC limits");
+    cfg.initial_window_size = 0;
+    cfg.connection_window_size = 0xffffffff;
+    cfg.max_frame_size = 0xffffffff;
+    let large = wh2::normalized(cfg);
+    check(large.initial_window_size == 0 && large.connection_window_size == 0x7fffffff &&
+          large.max_frame_size == 0xffffff,"large frame negotiation");
 }
 
 fn huffman() {
@@ -26,6 +53,9 @@ fn huffman() {
     check(wh2::huffman_decode(tree,encoded,decoded,64) == 9,"long padding");
     let eos: u8[4] = [255;4];
     check(wh2::huffman_decode(tree,eos,decoded,64) == 9,"forbidden EOS");
+    decoded.clear();
+    let zero: u8[1] = [7];
+    check(wh2::huffman_decode(tree,zero,decoded,64) == 0 && decoded == "0","valid padding after digit zero");
     let invalid: u8[3] = [255,0,254];
     for i in invalid.len {
         check(wh2::huffman_decode(tree,invalid[i..i+1],decoded,64) == 9,"truncated or padded symbol");
@@ -65,6 +95,9 @@ fn integers() {
     wh2::write_int(out,7,128,4294967296);
     check(wh2::read_int(out,pos,7) == 4294967295,"u32 boundary");
     check(wh2::read_int(out,pos,7) < 0,"overflow");
+    let overflow: u8[7] = [31,255,255,255,255,255,1];
+    pos = 0;
+    check(wh2::read_int(overflow,pos,5) < 0,"five-bit prefix overflow");
     let long: u8[8] = [31,128,128,128,128,128,128,0];
     pos = 0;
     check(wh2::read_int(long,pos,5) < 0,"overlong zero chain");
@@ -445,6 +478,7 @@ fn frame_limits() {
 }
 
 fn main() {
+    connection_settings();
     frames();
     assembly();
     frame_limits();

@@ -539,10 +539,9 @@ fn http_peer_step<Make,H>(arena: Preview2&, peer: HttpPeer&, peers: const HttpPe
         if n <= 0 { return false; }
         n += prefix;
         if options.enable_http2 && peer.preface >= 0 {
-            let matched = if n < wh2::PREFACE.len { n } else { wh2::PREFACE.len };
-            if buf[..matched] == wh2::PREFACE[..matched] {
+            if wh2::is_h2c_preface_prefix(buf[..n]) {
                 if n < wh2::PREFACE.len { peer.preface = n; return true; }
-                return http_start_h2(peer,peers,listener,template,store,plan,config,env,options,w,buf[matched..n],Make);
+                return http_start_h2(peer,peers,listener,template,store,plan,config,env,options,w,buf[wh2::PREFACE.len..n],Make);
             }
             peer.preface = -1;
         }

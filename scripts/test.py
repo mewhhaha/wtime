@@ -136,9 +136,11 @@ def check_native_async(tmp: Path, harness: Path, runner: Path) -> None:
 def test_preview2_http(tmp: Path, goosew: str, bootstrap: str, runner: Path) -> None:
     import socket
 
+    import check_h2c
     import check_http
 
     elf = build_linux_test(tmp, "preview2_http", goosew, bootstrap)
+    check_h2c.check_configured_server(elf)
     check_http.check_prelink(elf)
     check_http.check_prelink(elf, "missing-p3")
     check_http.check_options(elf)

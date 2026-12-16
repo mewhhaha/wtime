@@ -432,18 +432,18 @@ The Rust result column records what the harness reported.
 | `goose-generator-rust-consumer` | 13 | Rust tests compiled or inspected Goose-generated bindings and checked errors. |
 | `adapted-rust-client` | 17 | Original Preview 1 tests ran against a Goose host via a test adapter. |
 | `fixture-replay` | 54 | Both CLI configurations matched 19 script and three compact import fixtures each. Ten WIT fixtures matched the generator. |
-| `paired-suite` | 671 | A named Rust test ran alongside a successful Goose port or fixture comparison. Individual assertions can differ. |
+| `paired-suite` | 684 | A named Rust test ran alongside a successful Goose port or fixture comparison. Individual assertions can differ. |
 | `driver-replay` | 15 | The original library driver or its command transcript ran against both producers. |
-| `shared-port` | 291 | Both Rust feature configurations passed. This row shares the other configuration's Goose evidence. |
+| `shared-port` | 303 | Both Rust feature configurations passed. This row shares the other configuration's Goose evidence. |
 | `stock-reader-rejection` | 2 | Rust rejected the foreign build fingerprint. Both cases passed with the separate pinned reader. |
 | `no-compiler-call` | 2 | The adapted test ran without invoking either compiler entrypoint under observation. |
 | `opt-in-pair` | 5 | Rust ignored these in the initial run. The two decoder audits ran in both configurations and the AOT batch driver ran separately with Goose comparisons. |
 | `ignored` | 5 | Rust ignored the test in this configuration. No additional paired run appears in this report. |
-| `not-selected` | 378 | Other tests in the same target have evidence. This case was outside the recorded selection. |
-| `unmapped` | 145 | The report has no per-case evidence for this target and configuration. |
+| `not-selected` | 369 | Other tests in the same target have evidence. This case was outside the recorded selection. |
+| `unmapped` | 129 | The report has no per-case evidence for this target and configuration. |
 
 The [comparison script](../scripts/check_reference_coverage.py) reruns
-both Rust selections by exact name for 290 shared rows. The last
+both Rust selections by exact name for 302 shared rows. The last
 shared row uses the same Goose watchdog port for two Rust configurations. Feature
 flags can change assertions. The ledger counts only one Goose comparison
 per pair. The two CLI metadata tests run the original Rust instructions
@@ -452,7 +452,16 @@ instructions, 93 reserved encodings and 35 external modules per selection.
 The seeded comparison runs seven families, three state checks and the
 35-case batch. Its Rust comparator self-test has no Goose invocation.
 
-The 523 unselected or unmapped rows and 291 shared rows leave 814 entries
+The host unit comparisons cover six HTTP/2 tests and seven
+`wtime-run` tests in the default configuration. Twelve cases also
+ran with all Rust features. The [CLI adapter](../scripts/check_run_args.py)
+compares all 22 accepted literal argument lists through help or the
+first file error, 36 parser rejections and the observable Unix path,
+preopen and atomic output behavior. It does not inspect Rust parser
+structures. The TLS-enabled certificate parsing assertion and spurious
+timer wakeups remain outside this comparison.
+
+The 498 unselected or unmapped rows and 303 shared rows leave 801 entries
 without a separate Goose comparison in those three categories. Other
 scripts may exercise some of them. The inventory tracks these gaps in
 [#24](https://github.com/mewhhaha/wtime/issues/24). The two stock reader
@@ -2314,6 +2323,15 @@ size limits and reuse of the connection after an error.
 ### Plaintext HTTP/2 serving on Linux x64
 
 By default, `wtime-run serve` accepts HTTP/1.x and the HTTP/2 prior-knowledge preface on the same port. Use `--no-http2` or set `HttpServerConfig.enable_http2` to false for an HTTP/1.x listener. An HTTP/2 [connection process](../src/wasi/h2_session.goose) owns the socket, HPACK tables and flow-control windows. Each admitted stream runs in a separate handler process. A [private channel](../src/wasi/h2_transport.goose) carries body requests, response chunks and trailers. The connection returns stream credit as the handler consumes data. The listener still owns overall admission and metrics.
+
+Embedded servers can set `HttpServerConfig.http2` to configure the
+maximum concurrent streams, receive windows, frame size and header list
+size. [H2Config](../src/http2/config.goose) normalizes these limits before
+the server advertises them. The Preview 2 header budget also applies.
+Peer settings still govern outgoing frames. The embedded host test
+sends an extension frame at the advertised limit, exceeds one stream's
+window, checks that a connection ping succeeds, and then exceeds the
+frame limit. The ALPN helper returns protocol names only.
 
 Run the paired test with Python 3 and Node.js. The Rust host build needs the `wtime-run` binary as well as the library.
 
