@@ -30,4 +30,7 @@
     (i32.add (i32.load (i32.const 16)) (i32.load (i32.const 100000))))
   (func (export "oob") (result i32) (i32.load (i32.const 131072)))
   (func (export "park") (result i32) (call $touch (i32.load (i32.const 16))))
-  (func (export "read") (result i32) (i32.load (i32.const 100000))))
+  (func $read (export "read") (result i32) (i32.load (i32.const 100000)))
+  (func (export "resume_read") (result i32)
+    (drop (call $touch (i32.const 100)))
+    (call $read)))

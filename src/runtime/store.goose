@@ -715,6 +715,9 @@ root struct Store {
     private_key: i64 = 0,
     key_thread: i64 = 0,
     keyed_worker: bool = false,
+    // Linux x64 opt-in. Run each native segment in a joined task
+    // sharing Store mappings but owning its fault handlers.
+    native_signal_recovery: bool = false,
     keyed_bases: i64[>..<] = [],
     keyed_scope: bool = false,
     keyed_paused: bool = false,
@@ -855,6 +858,7 @@ root struct Store {
     bulk_cancel_after: u64 = 0,
 
     budget: ExecutionLimits = ExecutionLimits {},
+    async_fuel_interval: u64 = 0,
     budget_active: bool = false,
     epoch_deadline: i64 = -1,
 
@@ -1763,6 +1767,21 @@ fn remaining_labels(s: const Store&) -> i64 {
 }
 
 fn store_cancel(s: Store&) { s.cancelled = true; }
+
+// Only polled native lifts use this quantum. The synchronous execution
+// path retains the full budget. Omit interval to disable periodic yields.
+fn fuel_async_yield_interval(s: Store&, interval: const u64&? = null) -> wtype::Error {
+    if !s.budget.has_fuel {
+        return wtype::err_new(wtype::ErrorKind.Host,"fuel consumption is not configured on this Store");
+    }
+    if interval {
+        if interval == 0 {
+            return wtype::err_new(wtype::ErrorKind.Host,"fuel_async_yield_interval must be greater than zero");
+        }
+        s.async_fuel_interval = interval;
+    } else { s.async_fuel_interval = 0; }
+    return wtype::err_ok();
+}
 fn store_is_cancelled(s: const Store&) -> bool {
     return s.cancelled || (s.memory_worker && view_io(13,0,6,0) == 1)
         || (s.group_interrupt != 0 && view_atomic(s.group_interrupt,0,8,0,0,0) != 0);

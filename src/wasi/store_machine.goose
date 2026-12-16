@@ -566,6 +566,7 @@ fn sync_memories(s: wrt::Store&, memories: const NativeMemory[:], write: i64) ->
 struct NativePoll {
     enabled: bool = false,
     waiting: bool = false,
+    fault_pc: u64 = 0,
     // Zero disables slicing. A pending debit distinguishes a yield
     // before a guest block from a suspended host call.
     fuel_interval: u64 = 0,
@@ -578,6 +579,28 @@ struct NativePoll {
     floor: u64 = 0,
     output: u64 = 0,
     child: bool = false,
+}
+
+// Decode only synchronous faults in registered guest text. A failure
+// in the bridge itself must not be reported as a guest instruction.
+fn native_fault(trace: const NativeTrace&, frame: const u8[:], poll: NativePoll&) -> i64 {
+    let pc = binary::u64le(frame,344);
+    for image in trace.images {
+        if pc < image.first || pc >= image.last { continue; }
+        poll.fault_pc = pc;
+        let sig = binary::u64le(frame,264);
+        if sig == 4 { return 1; }
+        if sig == 8 { return 5; }
+        if sig != 7 && sig != 11 { break; }
+        let address = binary::u64le(frame,272);
+        if address < 4096 { return 1; }
+        let sp = binary::u64le(frame,280);
+        let floor = binary::u64le(frame,CTX+40);
+        if (address < floor && floor-address <= 262144) ||
+            (if sp >= address { sp-address } else { address-sp }) <= 4096 { return 8; }
+        return 2;
+    }
+    return 0x7fff0006;
 }
 
 // Keep the remainder outside the guest frame. Return it before any host
@@ -788,7 +811,9 @@ fn native_call_with_error<GetFibers,H>(frames: u8[>..]&, begin: i64, end: i64, s
     if !native_key_ready(s) { return 0x7fff0005; }
     // Private runner ABI. The low bit remains the fiber resume flag.
     let sliced = poll.enabled && poll.fuel_interval != 0 && s.budget.has_fuel;
-    let mode = (s.private_key<<1) | (if s.keyed_worker { 32 } else { 0 }) | (if sliced { 64 } else { 0 });
+    poll.fault_pc = 0;
+    let mode = (s.private_key<<1) | (if s.keyed_worker { 32 } else { 0 }) |
+        (if sliced { 64 } else { 0 }) | (if s.native_signal_recovery { 128 } else { 0 });
     var reserve: u64 = 0;
     var root = poll.root;
     var current = poll.current;
@@ -824,7 +849,11 @@ fn native_call_with_error<GetFibers,H>(frames: u8[>..]&, begin: i64, end: i64, s
         }
         result = native_store_enter(frames[begin..end],mode);
     }
-    while result < 0 || current != root {
+    loop {
+        if result == 0x7fff0007 && s.native_signal_recovery {
+            result = native_fault(trace,frames[begin..end],poll);
+        }
+        if result >= 0 && current == root { break; }
         if result == -3 || result >= 0 {
             // Re-entry can grow the instance's arenas. Borrow only for
             // this transition, never across a host callback.
@@ -869,7 +898,14 @@ fn native_call_with_error<GetFibers,H>(frames: u8[>..]&, begin: i64, end: i64, s
         }
         result = native_store_enter(frames[begin..end],mode|1);
     }
-    if root >= 0 { var fibers = GetFibers(); fibers.stacks[root] = Fiber {}; }
+    if root >= 0 {
+        var fibers = GetFibers();
+        fibers.stacks[root] = Fiber {};
+        // A completed poll can start a different export. Neither the
+        // root nor the last suspended child owns a stack slot anymore.
+        poll.root = -1;
+        poll.current = -1;
+    }
     end_slice(frames[begin..end],reserve);
     if !sync_memories(s,memories,0) { return 0x7fff0005; }
     return result;
@@ -894,6 +930,7 @@ fn native_trap(status: i64) -> const u8[:] {
     if status == (FIBER_UNHANDLED as i64) { return "unhandled exception"; }
     if status == 255 { return "uncaught wasm exception"; }
     if status == 0x7fff0005 { return "native memory sync failed"; }
+    if status == 0x7fff0006 { return "native worker failed"; }
     if status == 0x7fff0002 { return "execution interrupted"; }
     if status == 0x7fff0004 { return "out of fuel"; }
     if status == 1 { return "unreachable"; }

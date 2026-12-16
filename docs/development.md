@@ -879,9 +879,34 @@ same fuel as uninterrupted execution after three collections while parked.
 The test also covers a one-unit interval, a full unsigned 64-bit budget,
 exhaustion, cancellation, reduction of a paused budget and reuse after a trap.
 
-This is an explicit polling interface. Automatic executor wakeups, hardware
-signal recovery and migration of a live Store among arbitrary host threads
-remain open. See the [security model](architecture/security-model.md) for deployment limits.
+For metered native components, call `wrt::fuel_async_yield_interval(s,interval)`
+before the first poll of a lift. The interval must be positive and the Store must
+have fuel enabled. Omit the interval to disable slicing for subsequent calls.
+The component scheduler returns an immediate wakeup for a fuel yield and
+preserves the host deadline for a pending import. The
+[async harness](../src/test_component_async.goose) compares one-unit slices
+with uninterrupted execution on both synchronous and asynchronous lifts.
+Callers of the lower-level `NativePoll` interface still drive their own polls.
+
+The [Store comparison](../scripts/check_store_original.py) extracts the original
+metered continuation guest from Rust's `stack_switching.rs` and runs it on the
+[Goose host](../src/test_native_poll.goose). With a 200-unit interval the
+2,000-iteration loop yielded ten times and returned 2,000. The test collects
+while the continuation is parked, cancels a nested import with three stacks
+live, cancels a loop with two stacks live, then reuses the same poll and Store
+for 500 iterations. Goose explicitly resumes with cancellation. The Rust
+test separately checks the future's destructor and thread-local state.
+
+On Linux x64, `s.native_signal_recovery = true` opts into one joined task per
+native segment, with or without a protection key. This overrides same-thread
+entry. The task shares Store mappings and installs private handlers for SIGSEGV,
+SIGBUS, SIGILL and SIGFPE on an alternate stack. The owner checks that the
+faulting instruction lies in registered guest text before reporting a guest
+trap. A worker setup failure ends the call. The host never retries the segment.
+The hardware test covers SIGSEGV from a protection-key mismatch, including
+after a callback, with one fault frame. Other signals, full stack unwinding
+and arbitrary migration of a live Store remain unverified. See the
+[security model](architecture/security-model.md) for deployment limits.
 
 Four more cases use [packed byte arrays](../src/runtime/packed.goose) allocated with `scope_i8_fill` or `scope_i8_array`. Untouched pages read as zero. Each array charges the full length plus a header, even when only a few pages are present. The 2 GiB + 16 byte test explicitly raises the interpreter heap limit to 3 GiB and permits 32-bit array lengths. It verifies a pinned large handle and a promoted small handle across collection. A guest edits the host array with fill, data initialization, overlapping copy, set and get. Other cases check bounded allocation, zeros throughout 1,500,000 and 3,000,000 bytes after dirty allocations, and live bytes after repeated reclamation.
 
@@ -900,7 +925,9 @@ checkout. It first runs five unmodified `dd_v8` tests against the stock worker
 compiler. It then replaces the worker module compiler in that archive with a
 [test adapter](../tests/fixtures/dd/compile.rs.in). Each guest image must be a
 fresh x64 ELF produced by Goose and loaded by the Rust host with a distinct version.
-Omit `--require-mpk` to run only the stock and ordinary Goose comparisons.
+The stock run also exercises the isolate's JS memory budget separately.
+That test does not compile a guest. Omit `--require-mpk` to skip the configurations
+that require hardware keys.
 
 On Linux x64 at dd `36fc2e6`, all five passed in each configuration, including a third
 run that required hardware MPK and checked the Engine's active status. The tests cover
@@ -909,7 +936,23 @@ termination of a spinning worker, JS memory and globals, shared and private memo
 views through growth and imported memory after wake. The host still uses dd's pinned
 Rust `wtime-aot-host` 0.9.1 (`dd42e745`) and Scriptw `a52c0865`. It owns signal
 handling, host memory accounting and snapshots. This check does not migrate dd or
-enable MPK in deployed services. It does not test mutually hostile tenants.
+enable MPK in deployed services.
+
+The driver then takes the exact `pure_wasm_handle_test_module` bytes saved by
+the adapter and recompiles them with fuel for the [Goose Store](../src/test_dd_worker.goose).
+The guest logs the request and returns `1T:alpha`. Restoring its snapshot
+into a fresh Store fails with a 65,535-byte limit and succeeds with 65,536
+bytes. The guest returns `2T:beta` after restore. A fuel yield lets the owner
+cancel `SPIN`, and a fresh tenant starts at `1T:alpha`. The required-key run
+holds a peer lease and reuses the remaining key across all five Stores. It
+also checks that a guest fault after restore resolves to `dd_handle` and
+leaves the worker ready for the second request. A separate run uses the
+runner's deadline thread to interrupt `SPIN` during synchronous execution.
+The test checks the loop counter in guest memory to establish that the loop
+ran before the interrupt. The replay uses Goose's in-memory snapshot. The
+original Rust-host test covers `DDPW0001` compression and termination via
+the dd runtime handle. Neither run establishes
+isolation between mutually hostile tenants.
 
 ### Scalar, SIMD and bulk memory
 
@@ -1785,7 +1828,7 @@ The linker records the order of native instantiations and reserves each module's
 
 The [command comparison](../scripts/check_component_commands.py) appends modules to the Preview 2 output fixture. It covers an unused declaration with 24 tables, 90 empty instances, 60 instances each with a table and 60 each exporting a function. Earlier builds charged every instance the size of the largest declared module and reserved a separate stack for each. The tests execute the command after all modules have been instantiated and check its exact output and status for raw Wasm and trusted bundles from both compilers.
 
-Each native component that uses GC gets one 8 MiB compacting heap. Its modules share the allocation cursor and type descriptors. The combined reservation for native frames, descriptors and heap storage is limited to 256 MiB. The loader releases the heap at teardown. Exact function imports, async continuations, threads, signal recovery and deeper native backtraces remain open.
+Each native component that uses GC gets one 8 MiB compacting heap. Its modules share the allocation cursor and type descriptors. The combined reservation for native frames, descriptors and heap storage is limited to 256 MiB. The loader releases the heap at teardown. Exact function imports, async continuations, threads and deeper native backtraces remain open.
 
 The [linking comparison](../scripts/check_precompiled.py) checks fourteen two-module commands as raw Wasm, as complete bundles from both compilers and with one core image from each compiler in both orders. The eight GC cases cover identity, subtyping, field updates, typed calls, globals, tables, memory growth, start functions and moving collection. In [one case](../tests/fixtures/precompiled/gc-grow.wat) the provider grows a table from one to three entries before a consumer imports it with a minimum of three. The [vector command](../tests/fixtures/precompiled/vector.wat) passes mixed arguments and results across the spill boundary, reads a vector global and requires 22 fuel units. The [memory command](../tests/fixtures/precompiled/memories.wat) reverses two imported memories with different address widths, copies from a third private memory and checks growth from both modules. The [arithmetic command](../tests/fixtures/precompiled/arith.wat) uses a computed global, a data offset and a table slot. Its minimum budget fell from twelve to nine units. All fourteen commands match the Rust minimum successful fuel and fail one unit below it. The checks normalize compiler-specific native instruction addresses only when comparing different code layouts. Five more components check the exact error text, exit status and output for incompatible imports, including a function after a memory and a table before a function.
 

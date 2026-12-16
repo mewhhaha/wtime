@@ -566,33 +566,54 @@ export fn wt_store_enter(ptr: i64, n: i64, resume: i64) -> i64 {
     if n < 512 { return -22; }
     guest_check(ptr,n);
     // Bit zero selects resume, bit five selects a joined worker, and
-    // bit six enables fuel polling. Bits one through four carry the
+    // bit six enables fuel polling and bit seven selects a worker
+    // with private signal handlers. Bits one through four carry the
     // private key. Keep the saved permissions on this host stack so a
     // parked guest can never restore another invocation's host mask.
-    if resume < 0 || resume > 127 { return 0x7fff0005; }
+    if resume < 0 || resume > 255 { return 0x7fff0005; }
     let flags = (resume&1) | ((resume&64)>>5);
     let key = (resume>>1)&15;
     let state = store_address(ptr);
-    if (resume&62) == 0 { return store_switch(state,flags); }
-    if key < 1 || key > 15 || store_pku() != 1 { return 0x7fff0005; }
-    let saved = store_read_pkru();
-    if (saved&3) != 0 { return 0x7fff0005; }
-    let guest: i64 = 0xfffffffc & ~(3 << (2*key));
-    if (resume&32) != 0 {
+    let recover = (resume&128) != 0;
+    if (resume&62) == 0 && !recover { return store_switch(state,flags); }
+    var saved: i64 = 0;
+    var guest: i64 = 0;
+    if key != 0 {
+        if store_pku() != 1 { return 0x7fff0005; }
+        saved = store_read_pkru();
+        if (saved&3) != 0 { return 0x7fff0005; }
+        guest = 0xfffffffc & ~(3 << (2*key));
+    } else if (resume&32) != 0 { return 0x7fff0005; }
+    if recover || (resume&32) != 0 {
         // The parent retains its original mask. Do not retry a failed
         // handoff on the parent or reuse a possibly modified guest stack.
         let control = alloc_buffer(VIEW_THREAD_BYTES);
         if control <= 0 { return 0x7fff0005; }
-        buffer_set(control+8,0x7fff0005);
+        buffer_set(control+8,0x7fff0006);
         buffer_set(control+16,guest);
         buffer_set(control+24,state);
         buffer_set(control+32,flags);
         buffer_set(control+40,view_tid());
-        if store_protect(control+4096,4096,0) != 0 || store_clone(control,control+VIEW_THREAD_BYTES) < 0 {
+        buffer_set(control+80,recover as i64);
+        if store_protect(control+4096,4096,0) != 0 {
             let _ = free_buffer(control,VIEW_THREAD_BYTES);
             return 0x7fff0005;
         }
-        return wt_view_join(control);
+        let tid = store_clone(control,control+VIEW_THREAD_BYTES);
+        if tid < 0 {
+            let _ = free_buffer(control,VIEW_THREAD_BYTES);
+            return 0x7fff0006;
+        }
+        let status = wt_view_join(control);
+        if recover {
+            // The cleared join word protects the mapping lifetime, even
+            // if another thread reaps this child. Reap only our own PID.
+            var code: i32[1] = [0];
+            var joined = sys_wait4(tid,code,WAIT_CLONE,0);
+            while joined == -4 { joined = sys_wait4(tid,code,WAIT_CLONE,0); }
+            if joined != tid || code[0] != 0 { return 0x7fff0006; }
+        }
+        return status;
     }
     store_write_pkru(guest);
     let result = store_switch(state,flags);

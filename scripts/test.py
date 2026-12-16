@@ -123,6 +123,14 @@ def check_native_async(tmp: Path, harness: Path, runner: Path) -> None:
         bundles.append(str(bundle))
     run([str(harness), "--allow-files", str(tmp), "--", "--allow-precompiled", *bundles])
     print(f"  [PASS] Native async calls, waitable sets, cancellation and rollback on {len(bundles)} bundles from {runner}")
+    metered = []
+    for name in ("double-inc", "builtins"):
+        guest = ROOT / f"tests/fixtures/component/async/{name}.wasm"
+        bundle = tmp / f"metered-{name}.cwasm"
+        run([str(runner), "compile", "--fuel", str(guest), "-o", str(bundle)])
+        metered.append(str(bundle))
+    run([str(harness), "--allow-files", str(tmp), "--", "--metered", *metered])
+    print("  [PASS] Native sync and async fuel wakeups, cancellation and exact debits")
 
 
 def test_preview2_http(tmp: Path, goosew: str, bootstrap: str, runner: Path) -> None:

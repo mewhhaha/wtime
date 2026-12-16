@@ -70,6 +70,7 @@ fn native_start(m: const wdec::Module&, meta: const waot::StoreMeta&, code: cons
     var pins: u64[>..] = [];
     var trace = NativeTrace { layouts,tags,fields,roots,images,maps,pins };
     if meta.gc { trace_register(trace,m,meta,code,meta.canon,begin,bounds.tables,bounds.elements); }
+    else if s.native_signal_recovery { trace.images.push(TraceImage { code.first,code.last,0,0,begin }); }
     fn get_fibers() -> FiberStore { return fibers; }
     let init = native_call(storage,begin,begin+bounds.size,s,memories,code.init,0,wrt::HOST_WASI,trace,get_fibers) { k,id =>
         command_dispatch(lane,limits,files,s,children,k,id)

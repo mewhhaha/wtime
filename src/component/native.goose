@@ -416,9 +416,6 @@ fn bind_native<H>(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentInstance&, i
         inst.native_busy[index] = true;
         fn get_fibers() -> wwasi::FiberStore { return native_fibers(inst); }
         var trace = native_trace(inst);
-        if inst.native_heap != 0 || inst.native_continuations {
-            wwasi::trace_register_frame(trace,m,meta,code,inst.native_ids[inst.native_modules[id].types..inst.native_modules[id].types+m.subtypes.len],pos,bounds.tables,bounds.elements);
-        }
         inst.native_depth += 1;
         let result = wwasi::native_call(inst.native_frames,pos,pos+bounds.size,s,inst.native_memories,code.init,0,wrt::HOST_COMPONENT,trace,get_fibers,H);
         inst.native_depth -= 1;
@@ -503,6 +500,14 @@ fn bind_native_with<Prepare,Initialize>(eng: wrt::Engine&, s: wrt::Store&, inst:
     let linked = native_types(inst,id,m,meta,pos,bounds);
     if linked.kind != ComponentErrorKind.None { return linked; }
     if s.budget.interrupt_word != 0 { wwasi::put64(f,wwasi::CTX+216,s.budget.interrupt_word); }
+    // Register the guest text for both fresh and restored Stores. A
+    // prepared snapshot skips the initializer but can still fault.
+    var trace = native_trace(inst);
+    if inst.native_heap != 0 || inst.native_continuations {
+        wwasi::trace_register_frame(trace,m,meta,code,inst.native_ids[entry.types..entry.types+m.subtypes.len],pos,bounds.tables,bounds.elements);
+    } else {
+        trace.images.push(wwasi::TraceImage { code.first,code.last,0,0,pos });
+    }
     let initialized = Initialize(m,meta,code,index,pos,bounds);
     if initialized.kind != ComponentErrorKind.None { return initialized; }
     let finished = inst.native_frames[pos..pos+bounds.size];
@@ -586,22 +591,27 @@ fn bind_native_with<Prepare,Initialize>(eng: wrt::Engine&, s: wrt::Store&, inst:
 // Resolve a callback at the actual call site, which may be inside an
 // unexported helper. Keep the adapter's error category and message.
 fn attach_callback_trace(inst: ComponentInstance&, ex: NativeExport, pc: u64) {
-    let entry = inst.native_modules[ex.module_id-1];
+    let trace = native_pc_trace(inst,ex.module_id,pc);
+    if inst.error.message.len+trace.len <= 256 { inst.error.message.append(trace); }
+}
+
+fn native_pc_trace(inst: const ComponentInstance&, module_id: i64, pc: u64) -> u8[>..] {
+    var trace: u8[>..] = [];
+    let entry = inst.native_modules[module_id-1];
     let desc = inst.native_data[entry.start..entry.start+96];
-    if pc < binary::u64le(desc,16) || pc >= binary::u64le(desc,24) { return; }
+    if pc < binary::u64le(desc,16) || pc >= binary::u64le(desc,24) { return trace; }
     let raw = inst.native_data[entry.start+96..entry.start+96+entry.length];
     var m = wdec::Module {};
     var meta = waot::StoreMeta {};
     var code = waot::StoreCode {};
-    if !waot::store_descriptor(raw,entry.elf,entry.base as u64,desc,m,meta,code) { return; }
+    if !waot::store_descriptor(raw,entry.elf,entry.base as u64,desc,m,meta,code) { return trace; }
     var index: i64 = -1;
     for addr,i in code.defs {
         if addr <= pc && (index < 0 || addr > code.defs[index]) { index = i; }
     }
-    if index < 0 { return; }
+    if index < 0 { return trace; }
     let func = m.imported_funcs+(index as u32);
-    var trace: u8[>..] = [];
-    format(trace,"\nwasm backtrace:\n    0: module[",ex.module_id,"]+0x");
+    format(trace,"\nwasm backtrace:\n    0: module[",module_id,"]+0x");
     wwasi::store_hex(trace,pc-code.first);
     format(trace," - func[",func,"]");
     for item in m.exports {
@@ -613,7 +623,7 @@ fn attach_callback_trace(inst: ComponentInstance&, ex: NativeExport, pc: u64) {
     trace.append("+0x");
     wwasi::store_hex(trace,pc-code.defs[index]);
     trace.push('\n');
-    if inst.error.message.len+trace.len <= 256 { inst.error.message.append(trace); }
+    return trace;
 }
 
 // A direct or indirect call can enter another module without using
@@ -718,7 +728,6 @@ fn drive_native_export<H>(s: wrt::Store&, inst: ComponentInstance&, id: u32, bas
     let at = inst.native_offsets[ex.index];
     let layout = inst.native_layouts[ex.index];
     let end = at+layout.floor+ROOT_STACK;
-    var result_at = (binary::u64le(inst.native_frames,at+328)-layout.base) as i64;
     fn get_fibers() -> wwasi::FiberStore { return native_fibers(inst); }
     var trace = native_trace(inst);
     var failure = failed;
@@ -728,6 +737,10 @@ fn drive_native_export<H>(s: wrt::Store&, inst: ComponentInstance&, id: u32, bas
     if !nested { inst.native_depth -= 1; }
     let finished = inst.native_frames[at..end];
     let pc = binary::u64le(finished,344);
+    // At poll entry the active continuation can own a separate output
+    // buffer. Read the root slot after unwinding and before restoring a
+    // reentrant caller's saved registers.
+    let output = binary::u64le(finished,328);
     if nested {
         for i in parked.len { finished[248+i] = parked[i]; }
     }
@@ -748,11 +761,20 @@ fn drive_native_export<H>(s: wrt::Store&, inst: ComponentInstance&, id: u32, bas
     if result == 0x7fff0001 && !wtype::err_is_ok(failure) { return failure; }
     if result != 0 {
         var msg: u8[>..] = [];
+        if poll.fault_pc != 0 {
+            msg.append(wwasi::native_trap(result));
+            for i in inst.native_modules.len {
+                let line = native_pc_trace(inst,i+1,poll.fault_pc);
+                if line.len != 0 { msg.append(line); break; }
+            }
+            return wtype::err_new(wtype::ErrorKind.Host,msg);
+        }
         format(msg,wwasi::native_trap(result),"\nwasm backtrace:\n    0: module[",ex.module_id,"]+0x");
         wwasi::store_hex(msg,ex.offset);
         format(msg," - func[",ex.func_index,"] \x60",inst.bindings.names[ex.name.start..ex.name.end],"\x60+0x0\n");
         return wtype::err_new(wtype::ErrorKind.Host,msg);
     }
+    var result_at = (output-layout.base) as i64;
     for i in func.host_results_len {
         let vt = s.host_val_types[func.host_results_start+i];
         if vt.kind != wtype::ValKind.Ref {

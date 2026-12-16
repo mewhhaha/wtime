@@ -269,6 +269,30 @@ fn check_native(eng: wrt::Engine&, path: const u8[:], active: bool) {
         let trap = wcomp::native_export(s,inst,lookup("oob"),touch);
         check(!ok(trap) && starts_with(trap.msg,"out of bounds memory access") && has_mask(other),"native trap");
         check(ok(wcomp::native_export(s,inst,lookup("read"),touch)) && s.stack.pop().lo == 101,"post-trap native result");
+        // The owner permits peer1 under this mask. Tag the mapping with
+        // that peer's key so the in-bounds load faults only in the guest.
+        // Unlike the explicit OOB case this must report a real fault PC.
+        s.native_signal_recovery = true;
+        if key != 0 {
+            let peer = wrt::store_pkey(peer1,pool);
+            check(wrt::view_io(26,address,131072,peer) == address,"tag memory with peer key");
+            let fault = wcomp::start_native_export(s,inst,lookup("read"),poll,touch);
+            check(!ok(fault) && starts_with(fault.msg,"out of bounds memory access\nwasm backtrace:") &&
+                find(fault.msg,"`read`+0x") >= 0 &&
+                poll.fault_pc != 0 && !poll.waiting && inst.native_depth == 0 && has_mask(other),"recover guest page fault");
+            let site = poll.fault_pc;
+            check(wrt::view_io(26,address,131072,key) == address && change_mask(mask),"restore before callback");
+            let resume = lookup("resume_read");
+            check(ok(wcomp::start_native_export(s,inst,resume,poll,touch)) && poll.waiting &&
+                poll.fault_pc == 0 && has_mask(mask),"park before fault");
+            check(change_mask(other) && wrt::view_io(26,address,131072,peer) == address,"retag parked page");
+            let resumed = wcomp::drive_native_export(s,inst,resume,0,previous,[],poll,wtype::err_ok(),touch);
+            check(!ok(resumed) && find(resumed.msg,"`read`+0x") >= 0 && poll.fault_pc == site &&
+                !poll.waiting && inst.native_depth == 0 && has_mask(other),"recover nested fault after resume");
+            check(wrt::view_io(26,address,131072,key) == address,"restore owner key");
+        }
+        check(ok(wcomp::start_native_export(s,inst,lookup("read"),poll,touch)) && poll.fault_pc == 0 &&
+            s.stack.pop().lo == 101 && has_mask(other),"post-signal native result");
         // A yield before a debit has no pending import to finish. Switch
         // host permissions between polls, then suspend in an import too.
         working = true;
@@ -287,6 +311,7 @@ fn check_native(eng: wrt::Engine&, path: const u8[:], active: bool) {
                 has_mask(other),"fuel resume");
         }
         check(callbacks == 1 && s.stack.pop().lo == 810,"fuel callback result");
+        s.native_signal_recovery = false;
         // Compare an unsliced call to the same loop with copying GC
         // during the first three fuel yields.
         s.budget.fuel = 10000000;
@@ -362,6 +387,7 @@ fn check_native(eng: wrt::Engine&, path: const u8[:], active: bool) {
     check(ok(wrt::with_keyed_views(eng,pool,execute)),"native lease");
     check(mapping_key(address) == -1,"local unmap before reuse");
     check(ok(wrt::with_keyed_worker(eng,pool,execute)),"worker lease");
+    print("Native guest signal recovery, nested fault PC, callback resume and Store reuse passed");
     check(mapping_key(address) == -1,"unmap before key reuse");
     check(ok(wrt::release_store_key(peer1,pool)) && ok(wrt::release_store_key(peer2,pool)) &&
         ok(wrt::close_protection_keys(pool)),"release peers");

@@ -728,6 +728,19 @@ fn compile_shared(engine: &Engine, wasm: impl AsRef<[u8]>, policy: StoreContextR
                       "custom_module_versions"))
 
 
+def check_native_poll(host, tmp, goosew, bootstrap, compiler, runner):
+    source = (host / "tests/stack_switching.rs").read_text()
+    name = "call_async_fuel_async_yield_interval_inside_continuation_and_cancellation_drop"
+    case = source.split(f"fn {name}()", 1)[1].split("\n}", 1)[0]
+    wat, wasm, image = (tmp / f"poll.{suffix}" for suffix in ("wat", "wasm", "image"))
+    module, = re.findall(r'r#"(.*?)"#', case, re.S)
+    wat.write_text(module)
+    subprocess.run([runner.with_name("wtime-conformance"), "encode", wat, "-o", wasm], check=True)
+    subprocess.run([compiler, "--allow-files", tmp, "--", wasm, image, "--fuel"], check=True, timeout=30)
+    binary = build_linux_test(tmp, "native_poll", goosew, bootstrap)
+    subprocess.run([binary, "--allow-files", tmp, "--", image], check=True, timeout=30)
+
+
 def compare_protection_keys(host, tmp, goosew, bootstrap, compiler, runner):
     support = (tmp / "mpk-support").read_text()
     assert support in ("active", "unsupported")
@@ -805,6 +818,7 @@ if __name__ == "__main__":
         snapshot = build_test(Path(work).resolve(), "host_snapshot", args.goosew, args.wtime_aot)
         compare(host, runner, Path(work).resolve(), "wave2_runtime", RUNTIME_CASES,
                 embedding=compiler, snapshot=snapshot)
+        check_native_poll(host, Path(work).resolve(), args.goosew, args.wtime_aot, compiler, runner)
         compare_protection_keys(host, Path(work).resolve(), args.goosew, args.wtime_aot, compiler, runner)
         compare(host, runner, Path(work).resolve(), "store_suite", STORE_CASES,
                 embedding=compiler, scriptw_dir=args.scriptw_dir)

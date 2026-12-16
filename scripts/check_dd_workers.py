@@ -8,7 +8,7 @@ import tempfile
 
 import build
 from check_scriptw import check_elf
-from test import build_test
+from test import build_linux_test, build_test
 
 
 CASES = (
@@ -49,7 +49,10 @@ def test_binary(root, target):
 
 
 def verify(root, binary, work, compiler=None, require_keys=False):
-    for case in CASES:
+    # The isolate budget test allocates only JS memories. It never invokes
+    # the module compiler, so count it once on the unmodified host.
+    cases = CASES if compiler else (*CASES, "js_memories_share_the_isolate_guest_byte_budget")
+    for case in cases:
         directory = work / case
         directory.mkdir(parents=True)
         env = os.environ.copy()
@@ -71,6 +74,21 @@ def verify(root, binary, work, compiler=None, require_keys=False):
         print(f"PASS {work.name} {case}", flush=True)
 
 
+def replay_worker(tmp, compiler, goosew, bootstrap, require_keys):
+    # Use the exact input saved by the dd adapter. The local Store needs a
+    # metered image for cooperative termination and its own version policy.
+    source, = (tmp / "goose" / CASES[0]).glob("*/worker.wasm")
+    image = tmp / "metered.cwasm"
+    subprocess.run([compiler, "--allow-files", tmp, "--", source, image, "--fuel"],
+                   check=True, timeout=30)
+    check_elf(image, 3)
+    binary = build_linux_test(tmp, "dd_worker", goosew, bootstrap, memory_views=True)
+    command = [binary, "--allow-files", tmp, "--", image]
+    subprocess.run(command, check=True, timeout=30)
+    if require_keys:
+        subprocess.run([*command, "--require-mpk"], check=True, timeout=30)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("checkout", type=Path, help="Trusted local Git checkout of dd")
@@ -89,11 +107,13 @@ def main():
         target = tmp / "target"
         verify(root, test_binary(root, target), tmp / "stock")
         adapter(root)
-        compiler = build_test(tmp, "store_compile", build.find_goosew(None), build.find_prev_wtime_aot(None))
+        goosew, bootstrap = build.find_goosew(None), build.find_prev_wtime_aot(None)
+        compiler = build_test(tmp, "store_compile", goosew, bootstrap)
         binary = test_binary(root, target)
         verify(root, binary, tmp / "goose", compiler)
         if args.require_mpk:
             verify(root, binary, tmp / "goose-mpk", compiler, True)
+        replay_worker(tmp, compiler, goosew, bootstrap, args.require_mpk)
 
 
 if __name__ == "__main__":

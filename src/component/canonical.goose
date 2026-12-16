@@ -770,11 +770,15 @@ recursive fn poll_native_core<H>(eng: wrt::Engine&, s: wrt::Store&, inst: Compon
     } else {
         poll.enabled = true;
         poll.address = address;
+        poll.fuel_interval = s.async_fuel_interval;
         for v in args { s.stack.push(v); }
         err = start_native_export(s,inst,id,poll,host);
     }
     if poll.waiting {
         inst.native_poll = poll;
+        // A fuel yield is runnable on the next executor turn. Leave
+        // pending imports' own deadlines untouched.
+        if poll.pending_debit != 0 { inst.wake_ns = 0; }
         return wrt::RunOutcome { kind: wrt::OutcomeKind.Paused, .. };
     }
     inst.native_poll = wwasi::NativePoll {};
@@ -1037,7 +1041,8 @@ recursive fn invoke_component<H>(eng: wrt::Engine&, s: wrt::Store&, inst: Compon
     if f.options.callback >= 0 { out = drive_callback(eng, s, inst, out, H); }
     inst.call_depth -= 1;
     if f.options.asynchronous { return finish_task(inst, out, result); }
-    if inst.sync_lift == id && inst.call_depth == 0 && out.kind == wrt::OutcomeKind.Paused && inst.lower.adapter >= 0 {
+    if inst.sync_lift == id && inst.call_depth == 0 && out.kind == wrt::OutcomeKind.Paused &&
+        (inst.lower.adapter >= 0 || inst.native_poll.pending_debit != 0) {
         inst.sync_mark = base;
         inst.parked = true;
         return ComponentError {};

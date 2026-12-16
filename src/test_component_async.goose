@@ -36,9 +36,16 @@ fn u32_value(n: u64) -> wcomp::ComponentVal {
 
 // The first six guests come from component_async_03.rs. The synchronous
 // double-inc lift comes from wasi_http_sockets_async.rs.
-fn exercise(eng: wrt::Engine&, path: const u8[:], mode: i64, native: bool = false) {
+fn exercise(eng: wrt::Engine&, path: const u8[:], mode: i64, native: bool = false, metered: bool = false) {
     var s = wrt::Store {};
     wrt::store_init(s, eng);
+    if metered {
+        check(wrt::fuel_async_yield_interval(s).msg == "fuel consumption is not configured on this Store","unmetered interval");
+        s.budget.has_fuel = true;
+        s.budget.fuel = 100000;
+        let zero: u64 = 0;
+        check(wrt::fuel_async_yield_interval(s,&zero).msg == "fuel_async_yield_interval must be greater than zero","zero interval");
+    }
     var raw: u8[>..] = [];
     check(read_file(path, raw), "missing async fixture");
     var l = wcomp::ComponentLinker {};
@@ -106,7 +113,7 @@ fn exercise(eng: wrt::Engine&, path: const u8[:], mode: i64, native: bool = fals
     var plan = wcomp::ComponentPre { component: c, host: imports, .. };
     if native {
         var msg: u8[>..] = [];
-        check(wwasi::load_trusted_component(eng,raw,wrt::ExecutionLimits {},false,plan,msg),msg);
+        check(wwasi::load_trusted_component(eng,raw,s.budget,false,plan,msg),msg);
         linked = wcomp::prelink_component(eng,l,plan);
     } else {
         linked = wcomp::prepare_component(eng,l,raw,plan);
@@ -152,7 +159,45 @@ fn exercise(eng: wrt::Engine&, path: const u8[:], mode: i64, native: bool = fals
     fn drained() {
         check(inst.live_handles == 0 && inst.buffered_items == 0 && inst.debug_bytes.len == 0 && inst.tasks.len == 0, "async resources leaked");
     }
-    if mode == 7 {
+    if metered {
+        let interval: u64 = 1;
+        var baseline: u64 = 0;
+        // Compare an unsliced call, cancellation at a fuel yield,
+        // a complete sliced call and a final call with slicing disabled.
+        for pass in 4 {
+            if pass == 1 { check(wrt::fuel_async_yield_interval(s,&interval).kind == wtype::ErrorKind.None,"enable slicing"); }
+            if pass == 3 { check(wrt::fuel_async_yield_interval(s).kind == wtype::ErrorKind.None,"disable slicing"); }
+            var sliced: i64 = 0;
+            let before = s.budget.fuel;
+            let prior = yields;
+            for attempt in 100 {
+                let wake, e = if mode == 7 {
+                    wcomp::poll_sync_interface(eng,s,inst,"","double-inc",[u32_value(22)],result,host)
+                } else { poll_call("run-async",[u32_value(20)]) };
+                if s.cancelled {
+                    check(wake < 0 && e.message == "execution cancelled","fuel cancellation");
+                    wrt::store_reset_cancellation(s);
+                    break;
+                }
+                success(e);
+                if wake < 0 { break; }
+                check(attempt < 99 && inst.parked,"unbounded async poll");
+                if inst.native_poll.pending_debit != 0 {
+                    check(wake == 0 && inst.native_poll.waiting,"fuel yield must schedule another poll");
+                    sliced += 1;
+                    if pass == 1 { wrt::store_cancel(s); }
+                }
+            }
+            check(!inst.native_poll.waiting && !inst.parked && inst.native_depth == 0 && s.stack.len == 0,"fuel poll cleanup");
+            check((sliced != 0) == (pass == 1 || pass == 2),"unexpected fuel yield count");
+            if pass == 1 { continue; }
+            if pass == 0 { baseline = before-s.budget.fuel; }
+            check(baseline != 0 && before-s.budget.fuel == baseline,"changed fuel debit");
+            check(result.bits == (if mode == 7 { 42 } else { 69 }),"metered result");
+            if mode == 7 { check(yields-prior == 2,"host callback replayed"); }
+        }
+        drained();
+    } else if mode == 7 {
         let _, typed = wcomp::get_typed_func(inst,"double-inc",[wcomp::U32],wcomp::U32);
         success(typed);
         // Cancel with a live scalar result slot, then reuse the same
@@ -698,6 +743,12 @@ fn main() {
     var eng = wrt::Engine { pool: pool, .. };
     let _ = wrt::engine_init(eng, wtype::config_all_phase3());
     let argv = args();
+    if argv.len == 4 && argv[1] == "--metered" {
+        exercise(eng,argv[2],7,true,true);
+        exercise(eng,argv[3],1,true,true);
+        print("Native sync and async lifts passed fuel wakeups, cancellation, callback and exact budget checks");
+        return;
+    }
     let native = argv[1] == "--allow-precompiled";
     let offset = if native { 1 } else { 0 };
     check(argv.len == 25+offset,"expected twenty-four fixtures");

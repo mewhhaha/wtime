@@ -166,6 +166,15 @@ fn view_clone_thread(a: X64Asm&, entry: i64, copy_context: bool = true) {
     // CLONE_VM | FS | FILES | SIGHAND | THREAD | SYSVSEM |
     // PARENT_SETTID | CHILD_CLEARTID
     x64_mov_ri32(a,RDI,0x350f00);
+    if !copy_context {
+        let ready = x64_new_label(a);
+        x64_cmp_mi8(a,true,RDX,80,0);
+        x64_jcc(a,CC_E,ready);
+        // A fault worker shares the Store mappings and join word, but
+        // owns its signal dispositions. No exit signal is requested.
+        x64_mov_ri32(a,RDI,0x300100);
+        x64_bind(a,ready);
+    }
     x64_mov_ri32(a,RAX,56);
     x64_syscall(a);
     x64_test_rr(a,true,RAX,RAX);
@@ -173,6 +182,80 @@ fn view_clone_thread(a: X64Asm&, entry: i64, copy_context: bool = true) {
     x64_jmp(a,entry);
     x64_bind(a,parent);
     host_return(a,2,true);
+}
+
+// Linux x86-64 kernel signal ABI. Only run in a single-segment child
+// with a private signal table. The signal stack lives above the control
+// page and guard, well below the worker's own stack. Never call into
+// Goose or unwind through a damaged guest stack from the handler.
+fn store_fault_handler(a: X64Asm&, done: i64) {
+    let handler = x64_new_label(a);
+    let restore = x64_new_label(a);
+    let ready = x64_new_label(a);
+    x64_cmp_mi8(a,true,RBX,80,0);
+    x64_jcc(a,CC_E,ready);
+    x64_lea_disp(a,RAX,RBX,8192);
+    x64_mov_mr(a,true,RBX,128,RAX);
+    x64_mov_mi32(a,true,RBX,144,131072);
+    x64_lea_disp(a,RDI,RBX,128);
+    x64_xor_rr(a,false,RSI,RSI);
+    x64_mov_ri32(a,RAX,131); // sigaltstack
+    x64_syscall(a);
+    x64_test_rr(a,true,RAX,RAX);
+    x64_jcc(a,CC_NE,done);
+    x64_lea_rip(a,RAX,0,handler);
+    x64_mov_mr(a,true,RBX,160,RAX);
+    x64_mov_mi32(a,true,RBX,168,0x0c000004); // ONSTACK | RESTORER | SIGINFO
+    x64_lea_rip(a,RAX,0,restore);
+    x64_mov_mr(a,true,RBX,176,RAX);
+    x64_mov_mi32(a,true,RBX,184,-1);
+    for sig in [4,7,8,11] {
+        x64_mov_ri32(a,RDI,sig as u32);
+        x64_lea_disp(a,RSI,RBX,160);
+        x64_xor_rr(a,false,RDX,RDX);
+        x64_mov_ri32(a,R10,8);
+        x64_mov_ri32(a,RAX,13); // rt_sigaction
+        x64_syscall(a);
+        x64_test_rr(a,true,RAX,RAX);
+        x64_jcc(a,CC_NE,done);
+    }
+    x64_mov_mi32(a,true,RBX,192,0x4c8);
+    x64_mov_ri32(a,RDI,1); // unblock just these four faults
+    x64_lea_disp(a,RSI,RBX,192);
+    x64_xor_rr(a,false,RDX,RDX);
+    x64_mov_ri32(a,R10,8);
+    x64_mov_ri32(a,RAX,14);
+    x64_syscall(a);
+    x64_test_rr(a,true,RAX,RAX);
+    x64_jcc(a,CC_NE,done);
+    x64_jmp(a,ready);
+
+    x64_bind(a,restore);
+    x64_mov_ri32(a,RAX,15);
+    x64_syscall(a);
+    x64_ud2(a);
+    x64_bind(a,handler);
+    // Externally delivered signals are not Wasm exceptions.
+    x64_cmp_mi8(a,false,RSI,8,0);
+    x64_jcc(a,CC_LE,done);
+    x64_mov_rm(a,true,RBX,RDX,16); // uc_stack.ss_sp
+    x64_mov_rr(a,true,RAX,RSP);
+    x64_sub_rr(a,true,RAX,RBX);
+    x64_cmp_ri(a,true,RAX,131072);
+    x64_jcc(a,CC_AE,done); // require delivery on the alternate stack
+    x64_sub_ri(a,true,RBX,8192);
+    x64_mov_rm(a,true,R8,RBX,24);
+    // The failed call cannot resume. Reuse its callback payload slots.
+    x64_mov_mr(a,true,R8,264,RDI);
+    x64_mov_rm(a,true,RAX,RSI,16); // si_addr
+    x64_mov_mr(a,true,R8,272,RAX);
+    x64_mov_rm(a,true,RAX,RDX,160); // REG_RSP
+    x64_mov_mr(a,true,R8,280,RAX);
+    x64_mov_rm(a,true,RAX,RDX,168); // REG_RIP
+    x64_mov_mr(a,true,R8,344,RAX);
+    x64_mov_mi32(a,true,RBX,8,0x7fff0007);
+    x64_jmp(a,done);
+    x64_bind(a,ready);
 }
 
 // A scoped Store worker enters just one native stack segment. It has no
@@ -192,7 +275,11 @@ fn store_clone_thread(a: X64Asm&) {
     x64_mov_rm(a,true,RDX,RBX,40);
     x64_cmp_rr(a,true,RAX,RDX);
     x64_jcc(a,CC_E,done);
+    store_fault_handler(a,done);
+    let run = x64_new_label(a);
     x64_mov_rm(a,false,RAX,RBX,16);
+    x64_test_rr(a,false,RAX,RAX);
+    x64_jcc(a,CC_E,run); // unkeyed fault worker
     x64_xor_rr(a,false,RCX,RCX);
     x64_xor_rr(a,false,RDX,RDX);
     a.code.append([0x0f,0x01,0xef,0x0f,0xae,0xe8]); // wrpkru, lfence
@@ -200,6 +287,7 @@ fn store_clone_thread(a: X64Asm&) {
     x64_mov_rm(a,false,RDX,RBX,16);
     x64_cmp_rr(a,false,RAX,RDX);
     x64_jcc(a,CC_NE,done);
+    x64_bind(a,run);
     x64_mov_rm(a,true,RDI,RBX,24);
     x64_mov_rm(a,true,RSI,RBX,32);
     x64_push(a,RDI);

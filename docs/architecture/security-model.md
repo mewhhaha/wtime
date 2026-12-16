@@ -15,12 +15,19 @@ Required mode rejects unavailable keys. Automatic mode can use the default key.
 `with_keyed_worker` requires an exclusive key and joins each native worker before
 the Store owner services its callbacks. Host masks are restored around explicit traps
 and cooperative suspension, including [fuel polling](../development.md#native-gc-stack-maps-on-linux-x64).
-See the [hardware tests](../../src/test_protection_keys.goose).
 
-The key does not isolate shared memory, the GC heap, executable code or host resources.
-A joined thread shares the host process. The test does not establish hardware signal
-recovery, arbitrary migration of a live Store or isolation in an embedding such as `dd`.
-Those applications need their own integration tests and process policies.
+On Linux x64, setting `s.native_signal_recovery = true` runs each native Store
+segment in a joined Linux task with private signal handlers and an alternate
+signal stack. The owner retains its signal dispositions. The
+[hardware tests](../../src/test_protection_keys.goose) exercise a protection-key
+fault both directly and after a suspended host call. They check the faulting
+instruction, host permissions and reuse of the Store. This option is off by default.
+
+The task shares the host address space. The key does not isolate shared memory,
+the GC heap, executable code or host resources. The [dd integration check](../../scripts/check_dd_workers.py)
+uses a Rust host with Goose-compiled guests and separately replays the pure Wasm
+worker on the Goose Store. It does not establish isolation of a deployed Goose
+host in `dd` or migration of a live Store across arbitrary host threads.
 
 Standalone x64 and ARM64 programs consume the launcher's `--time-limit S` and
 `--stack-limit-mib N` options so subsequent options such as `--no-clock` take effect.

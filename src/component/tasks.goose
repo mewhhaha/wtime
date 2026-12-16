@@ -151,7 +151,7 @@ fn poll_lift<H>(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentInstance&, int
     inst.call_depth -= 1;
     if sync {
         inst.cooperative = false;
-        if out.kind == wrt::OutcomeKind.Paused && inst.lower.adapter >= 0 {
+        if out.kind == wrt::OutcomeKind.Paused && (inst.lower.adapter >= 0 || inst.native_poll.pending_debit != 0) {
             inst.parked = true;
             return inst.wake_ns, ComponentError {};
         }
