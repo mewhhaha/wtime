@@ -167,10 +167,28 @@ static size_t allocation(Ctx *ctx) {
     return ctx->max_pages ? ctx->max_pages << 16 : 1;
 #endif
 }
+#ifdef WT_SPECTRE_MITIGATIONS
+static void scrub_bytes(void *ptr, size_t count) {
+    volatile uint8_t *bytes = ptr;
+    for (size_t i=0; i<count; i++) bytes[i]=0;
+}
+#endif
+
+// Workers own their copied context, but borrow all memory from the parent.
+static void release_context(Ctx *ctx) {
+#ifdef WT_SPECTRE_MITIGATIONS
+    scrub_bytes(ctx,sizeof *ctx);
+#endif
+    free(ctx);
+}
+
 PUBLIC void wtime_aot_drop(Ctx *ctx) {
     if (!ctx || ctx->depth) return;
+#ifdef WT_SPECTRE_MITIGATIONS
+    scrub_bytes(ctx->mem[0].base,ctx->mem[0].len);
+#endif
     munmap(ctx->mem[0].base,allocation(ctx));
-    free(ctx);
+    release_context(ctx);
 }
 
 PUBLIC Ctx *wtime_aot_new(void *user, Callback callback, uint64_t limit, uint8_t *trap) {
@@ -191,13 +209,13 @@ PUBLIC Ctx *wtime_aot_new(void *user, Callback callback, uint64_t limit, uint8_t
     mflags|=MAP_NORESERVE;
 #endif
     uint8_t *base=mmap(NULL,bytes,PROT_NONE,mflags,-1,0);
-    if (base==MAP_FAILED) { free(ctx); status(12,trap); return NULL; }
+    if (base==MAP_FAILED) { release_context(ctx); status(12,trap); return NULL; }
     if (init_bytes && mprotect(base,init_bytes,PROT_READ|PROT_WRITE)!=0) {
-        munmap(base,bytes); free(ctx); status(12,trap); return NULL;
+        munmap(base,bytes); release_context(ctx); status(12,trap); return NULL;
     }
 #else
     uint8_t *base=mmap(NULL,bytes,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
-    if (base==MAP_FAILED) { free(ctx); status(12,trap); return NULL; }
+    if (base==MAP_FAILED) { release_context(ctx); status(12,trap); return NULL; }
 #endif
 #ifdef WT_LINEAR_MEMORY_NO_THP
     madvise(base,bytes,MADV_NOHUGEPAGE);
@@ -325,7 +343,7 @@ PUBLIC int32_t wtime_aot_call_pure_worker(const Active *ac,uint32_t index,const 
     V a[4];
     for (unsigned i=0;i<4;i++) a[i].u=s.width==4 ? (uint32_t)args[i] : args[i];
     uint8_t code=invoke(ctx,s.run,a);
-    free(ctx);
+    release_context(ctx);
     if (!code && out) *out=a[0].u;
     return status(code,trap);
 }

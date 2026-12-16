@@ -9,6 +9,19 @@ does not configure an embedding application or create a process. For mutually ho
 run each trust domain in a separate, restricted process or container with its own resource limits.
 Keep native artifacts and caches under the control of the trusted host.
 
+The Goose compiler accepts `--spectre-mitigations` on x64, ARM64 and C.
+The default is off. Rust output and combinations with guard pages or incremental
+builds reject the option. The [native comparison](../development.md#native-mitigation-checks)
+covers Linux library images. The ARM64 emitter uses conditional selection and CSDB
+for checked indices, with DSB NSH and ISB after range checks and before indirect
+dispatch targets. Native library teardown discards private anonymous pages before
+unmapping, with explicit clearing if the kernel declines the discard. Generated C
+libraries clear the live bytes of memory zero and the context using volatile writes.
+Workers release only their own allocations. These changes invalidate prior mitigation
+cache entries. Rebuild any previously generated standalone files or copied libraries.
+The separate x64 Store profile uses `wtime-run --spectre`. ARM64 Store support,
+standalone teardown and exact instruction selection remain separate parity work.
+
 On Linux x64 the [Goose protection-key pool](../../src/runtime/protection_keys.goose)
 covers private interpreter views and native Store linear memories, including growth.
 Required mode rejects unavailable keys. Automatic mode can use the default key.

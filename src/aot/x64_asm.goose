@@ -103,6 +103,7 @@ struct X64LeafInstruction {
 }
 
 root struct X64Asm {
+    scrub_library: bool = false,
     outlining: bool = false,
     leaf_instructions: X64LeafInstruction[>..] = [],
     short_guards: X64LeafInstruction[>..] = [],

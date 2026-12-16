@@ -325,7 +325,27 @@ fn xl_callback(a: X64Asm&, m: const wdec::Module&, imp: wdec::ImportRec, index: 
     return true;
 }
 
-fn xl_unmap(a: X64Asm&) {
+// These are private anonymous mappings. Discarding the resident pages
+// avoids allocating the entire guest reservation on teardown. Keep R8
+// (context or worker result) and the original munmap arguments intact.
+fn xl_unmap(a: X64Asm&, live_length: i32 = -1) {
+    if a.scrub_library {
+        let done = x64_new_label(a);
+        a.code.append([0x0f,0xae,0xe8]); // lfence
+        x64_mov_ri32(a,RAX,28); // madvise
+        x64_mov_ri32(a,RDX,4); // MADV_DONTNEED
+        x64_syscall(a);
+        xl_zero(a,RAX,done);
+        // If discard is unavailable, scrub committed bytes in place.
+        if live_length >= 0 { x64_mov_rm(a,true,RCX,R8,live_length); }
+        else { x64_mov_rr(a,true,RCX,RSI); }
+        x64_mov_rr(a,true,RDX,RDI);
+        x64_xor_rr(a,false,RAX,RAX);
+        a.code.append([0xf3,0xaa]); // rep stosb
+        x64_mov_rr(a,true,RDI,RDX);
+        x64_bind(a,done);
+        a.code.append([0x0f,0xae,0xe8]); // lfence
+    }
     x64_mov_ri32(a,RAX,11); // munmap
     x64_syscall(a);
 }
@@ -365,7 +385,7 @@ fn xl_drop(a: X64Asm&, m: const wdec::Module&, guards: bool, release: i64, pgo: 
         x64_mov_rm(a,true,RDI,R8,off);
         xl_zero(a,RDI,empty);
         x64_mov_rm(a,true,RSI,R8,off+16);
-        xl_unmap(a);
+        xl_unmap(a,off+8);
         x64_bind(a,empty);
     }
     if pgo.path.len != 0 {
@@ -381,7 +401,7 @@ fn xl_drop(a: X64Asm&, m: const wdec::Module&, guards: bool, release: i64, pgo: 
     xl_zero(a,RDI,next);
     if guards { x64_sub_ri(a,true,RDI,65536); }
     x64_mov_rm(a,true,RSI,R8,XL_RESERVED);
-    xl_unmap(a);
+    xl_unmap(a,XL_LENGTH);
     x64_bind(a,next);
     if m.tables.len > 0 {
         let skip = x64_new_label(a);

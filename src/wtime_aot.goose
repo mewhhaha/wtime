@@ -218,10 +218,10 @@ fn run_aot_compile(
     } else if backend == "aarch64" {
         let pg_a64 = pgo;
         if pg_a64 {
-            ce = waot::compile_aarch64_elf(m, cdylib, NUMBER_SUPPORT, PROCESS_SUPPORT, pg_a64, artifact, options.debug, options.small);
+            ce = waot::compile_aarch64_elf(m, cdylib, NUMBER_SUPPORT, PROCESS_SUPPORT, pg_a64, artifact, options.debug, options.small, spectre);
         } else {
             var empty_pgo = waot::Pgo { small: options.small, .. };
-            ce = waot::compile_aarch64_elf(m, cdylib, NUMBER_SUPPORT, PROCESS_SUPPORT, empty_pgo, artifact, options.debug, options.small);
+            ce = waot::compile_aarch64_elf(m, cdylib, NUMBER_SUPPORT, PROCESS_SUPPORT, empty_pgo, artifact, options.debug, options.small, spectre);
         }
     } else if backend == "c" {
         var dir: u8[>..]=[];
@@ -357,9 +357,10 @@ fn run_with_cache(
     if !make_dir(cache_dir) { fail_aot(1,"failed to create cache directory"); }
     var key: u8[>..] = [];
     var tag: u8[>..] = [];
-    // Native x64 owns a moving GC heap. ARM64 now emits scalar and vector numeric operations.
-    let revision = if backend == "x64" { "/21/" }
-        else if backend == "aarch64" { "/21/" } else if backend=="c" { "/8/" } else { "/8/" };
+    // Older mitigation builds lack ARM64 barriers and native drop scrubbing.
+    let revision = if backend == "x64" || backend == "aarch64" {
+        if spectre { "/22/" } else { "/21/" }
+    } else if backend == "c" && spectre { "/9/" } else { "/8/" };
     format(tag, WTIME_AOT_VERSION, revision, backend, "/", profile, "/", cdylib,
         "/", guards, "/", spectre, "/", flat, "/", init_export.len, "/", init_export, "/");
     let pg = pgo;

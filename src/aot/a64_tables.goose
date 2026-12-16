@@ -64,6 +64,8 @@ fn a64_table_access(a: A64Asm&, m: const wdec::Module&, index: u32, store: bool,
     if m.tables[index].ty.index_type == wtype::IndexType.I32 { a64_mov_rr(a,false,0,0); }
     a64_ldr64_uoff(a,2,24,index*24+8);
     a64_cmp(a,0,2,2,trap);
+    a64_checked_index(a,0,3); // lo
+    a64_spec_barrier(a);
     a64_ldr64_uoff(a,2,24,index*24);
     a64_emit(a,0xD37DF000); // lsl x0,x0,#3
     a64_add_rr(a,true,0,2,0);
@@ -83,6 +85,7 @@ fn a64_dispatch(a: A64Asm&, m: const wdec::Module&, funcs: const i64[:], labels:
             let next = a64_new_label(a);
             a64_mov_imm64(a,1,(i+1) as u64);
             a64_cmp(a,0,1,1,next);
+            a64_spec_barrier(a);
             a64_b(a,target);
             a64_bind(a,next);
         }

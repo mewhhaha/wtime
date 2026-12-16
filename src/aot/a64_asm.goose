@@ -38,6 +38,7 @@ struct A64Fixup {
 }
 
 root struct A64Asm {
+    spectre: bool = false,
     extra_base: u32 = 80,
     profile_base: u32 = 976,
     memory_trap: i64 = -1,
@@ -257,6 +258,20 @@ fn a64_syscall(a: A64Asm&, nr: u32) {
 fn a64_cmp(a: A64Asm&, lhs: u32, rhs: u32, cond: u8, target: i64) {
     a64_subs_rr(a,true,31,lhs,rhs);
     a64_bcond(a,cond,target);
+}
+
+fn a64_spec_barrier(a: A64Asm&) {
+    if !a.spectre { return; }
+    a64_emit(a,0xd503379f); // dsb nsh
+    a64_emit(a,0xd5033fdf); // isb
+}
+
+// The conditional trap branch leaves NZCV intact. Select the checked
+// index on success and zero otherwise before computing a host address.
+fn a64_checked_index(a: A64Asm&, reg: u32, success: u32) {
+    if !a.spectre { return; }
+    a64_emit(a,0x9a9f0000 | (success<<12) | (reg<<5) | reg); // csel Xd,Xd,xzr,cond
+    a64_emit(a,0xd503229f); // csdb
 }
 
 // ADD with zero is the register move that reads SP. ORR reads XZR.

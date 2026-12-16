@@ -19,6 +19,10 @@ fn a64_range(a: A64Asm&, offset: u32, length: u32, fault: i64, bound: u32 = 20) 
     a64_cmp(a,offset,bound,8,fault); // hi
     a64_sub_rr(a,true,17,bound,offset);
     a64_cmp(a,length,17,8,fault);
+    a64_checked_index(a,offset,9); // ls
+    // Also cover the preceding offset check, any immediate carry and
+    // variable counts which cannot be made safe by masking the base.
+    a64_spec_barrier(a);
 }
 
 // Host view descriptors follow the fixed header in the first 4 KiB.
@@ -129,6 +133,7 @@ fn a64_memory_pages(a: A64Asm&, op: u16, wide: bool, shift: u8, index: u32) {
         a64_sub_rr(a,true,3,23,20);
         a64_lsrv(a,true,3,3,2);
         a64_cmp(a,1,3,8,failed);
+        a64_spec_barrier(a);
         a64_lslv(a,true,1,1,2);
         a64_add_rr(a,true,20,20,1);
         a64_b(a,done);

@@ -2852,6 +2852,7 @@ fn compile_x64_emit_all(
             syms[syms.len-1].size = (a.code.len as u64)-syms[syms.len-1].code_off;
         } else {
             let pg_lib = pgo;
+            a.scrub_library = spectre;
             if pg_lib {
                 xl_library(a,m,func_lbls,guards,init_lbl,landing,exit_lbl,roles,sym_names,syms,pg_lib);
             } else {

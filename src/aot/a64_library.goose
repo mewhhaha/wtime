@@ -250,6 +250,30 @@ fn a64_callback(a: A64Asm&, m: const wdec::Module&, imp: wdec::ImportRec, idx: u
     return true;
 }
 
+// Every owned region is a separate private anonymous mapping. Discard
+// the pages before unmapping so sparse guest heaps stay sparse. If the
+// kernel declines MADV_DONTNEED, clear the live bytes explicitly.
+// X0 is the mapping base and X1 the live byte count. Preserve both.
+fn a64_scrub(a: A64Asm&) {
+    if !a.spectre { return; }
+    let done = a64_new_label(a);
+    a64_cmp(a,1,31,0,done);
+    a64_mov_rr(a,true,6,0);
+    a64_mov_imm64(a,2,4); // MADV_DONTNEED
+    a64_syscall(a,233);
+    a64_mov_rr(a,true,7,0);
+    a64_mov_rr(a,true,0,6);
+    a64_cmp(a,7,31,0,done);
+    a64_mov_rr(a,true,7,1);
+    let clear_next = a64_new_label(a);
+    a64_bind(a,clear_next);
+    a64_emit(a,0x380014df); // strb wzr,[x6],#1
+    a64_sub_imm(a,true,7,7,1);
+    a64_cmp(a,7,31,1,clear_next);
+    a64_bind(a,done);
+    a64_spec_barrier(a);
+}
+
 fn a64_release(a: A64Asm&, m: const wdec::Module&, label: i64, pgo: const Pgo&, roles: const u8[:]) {
     let done = a64_new_label(a);
     a64_handle(a,false,done);
@@ -261,6 +285,7 @@ fn a64_release(a: A64Asm&, m: const wdec::Module&, label: i64, pgo: const Pgo&, 
         a64_ldr64_uoff(a,0,9,a.profile_base);
         a64_cmp(a,0,31,0,empty);
         a64_mov_imm64(a,1,pgo.image.len as u64);
+        a64_scrub(a);
         a64_syscall(a,215);
         a64_bind(a,empty);
     }
@@ -270,6 +295,10 @@ fn a64_release(a: A64Asm&, m: const wdec::Module&, label: i64, pgo: const Pgo&, 
         let empty = a64_new_label(a);
         a64_ldr64_uoff(a,0,9,off);
         a64_cmp(a,0,31,0,empty);
+        if a.spectre {
+            a64_ldr64_uoff(a,1,9,off+8);
+            a64_scrub(a);
+        }
         a64_ldr64_uoff(a,1,9,off+16);
         a64_syscall(a,215);
         a64_bind(a,empty);
@@ -277,6 +306,10 @@ fn a64_release(a: A64Asm&, m: const wdec::Module&, label: i64, pgo: const Pgo&, 
     let no_memory = a64_new_label(a);
     a64_ldr64_uoff(a,0,9,LIB_MEMORY);
     a64_cmp(a,0,31,0,no_memory);
+    if a.spectre {
+        a64_ldr64_uoff(a,1,9,LIB_LENGTH);
+        a64_scrub(a);
+    }
     a64_ldr64_uoff(a,1,9,LIB_CAPACITY);
     a64_syscall(a,215);
     a64_bind(a,no_memory);
@@ -289,6 +322,11 @@ fn a64_release(a: A64Asm&, m: const wdec::Module&, label: i64, pgo: const Pgo&, 
             let off = (i as u32)*24;
             a64_ldr64_uoff(a,0,10,off);
             a64_cmp(a,0,31,0,empty);
+            if a.spectre {
+                a64_ldr64_uoff(a,1,10,off+8);
+                a64_emit(a,0xD37DF021);
+                a64_scrub(a);
+            }
             a64_ldr64_uoff(a,1,10,off+16);
             a64_emit(a,0xD37DF021);
             a64_syscall(a,215);
@@ -296,11 +334,13 @@ fn a64_release(a: A64Asm&, m: const wdec::Module&, label: i64, pgo: const Pgo&, 
         }
         a64_mov_rr(a,true,0,10);
         a64_mov_imm64(a,1,(m.tables.len as u64)*24);
+        a64_scrub(a);
         a64_syscall(a,215);
         a64_bind(a,skip);
     }
     a64_mov_rr(a,true,0,9);
     a64_mov_imm64(a,1,a64_lib_size(m));
+    a64_scrub(a);
     a64_syscall(a,215);
     a64_bind(a,done);
     a64_ret(a);
@@ -649,6 +689,7 @@ fn a64_worker(a: A64Asm&, m: const wdec::Module&, funcs: const i64[:], roles: co
     a64_worker_error(a,4,3);
     if targets.len > 0 {
         a64_bind(a,enter);
+        a64_spec_barrier(a);
         a64_enter_api(a,3,4);
         a64_mov_imm64(a,6,3);
         a64_str64_uoff(a,6,28,112);

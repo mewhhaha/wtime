@@ -209,6 +209,8 @@ jobs:
           python3 -B scripts/check_standalone.py --oracle "$reference/target/debug/wtime-aot" \
             --oracle-cli .cache/rust-oracle/target/debug/wtime-cli
           python3 -B scripts/check_aot_matrix.py --reference .cache/rust-oracle --save build/aot-traces
+          python3 -B scripts/check_native_mitigations.py .cache/rust-oracle --backend x64 \
+            --trace build/aot-traces --oracle "$reference/target/debug/wtime-aot"
           python3 -B scripts/check_native_tables.py .cache/rust-oracle --backend x64 \
             --oracle "$reference/target/debug/wtime-aot"
           python3 -B scripts/check_aot_profiles.py --backend x64 \
@@ -297,6 +299,8 @@ jobs:
           (cd "$reference" && cargo build --locked --bin wtime-aot)
           python3 -B scripts/check_aot_matrix.py --trace build/aot-traces --backend aarch64 \
             --arm-oracle "$reference/target/debug/wtime-aot"
+          python3 -B scripts/check_native_mitigations.py .cache/rust-oracle --backend aarch64 \
+            --trace build/aot-traces --oracle "$reference/target/debug/wtime-aot"
           python3 -B scripts/check_native_tables.py .cache/rust-oracle --backend aarch64 \
             --oracle "$reference/target/debug/wtime-aot"
           python3 -B scripts/check_aot_profiles.py --backend aarch64 \

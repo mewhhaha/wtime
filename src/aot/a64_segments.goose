@@ -20,9 +20,7 @@ fn a64_segment(a: A64Asm&, m: const wdec::Module&, index: u32, elem: bool, drop:
 }
 
 fn a64_span_check(a: A64Asm&, offset: u32, count: u32, limit: u32, trap: i64) {
-    a64_cmp(a,offset,limit,8,trap);
-    a64_sub_rr(a,true,17,limit,offset);
-    a64_cmp(a,count,17,8,trap);
+    a64_range(a,offset,count,trap,limit);
 }
 
 fn a64_init_segment(a: A64Asm&, m: const wdec::Module&, seg: u32, table: u32, elem: bool, trap: i64) -> bool {
@@ -94,6 +92,7 @@ fn a64_table_bulk(a: A64Asm&, m: const wdec::Module&, op: u16, dst: u32, src: u3
         a64_push_x22(a,0);
         a64_b(a,done);
         a64_bind(a,accepted);
+        a64_spec_barrier(a);
         a64_push_x22(a,4);
         a64_mov_rr(a,true,0,4);
         a64_add_rr(a,true,3,4,2);

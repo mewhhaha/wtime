@@ -1437,6 +1437,26 @@ The [native x64 collector](../src/aot/native_gc.goose) uses two demand-paged spa
 
 The CLI replay uses the production heap defaults. In a separate local build, setting `NATIVE_HEAP_INIT` to 4096 passed the matrix and standalone guest. Also setting `NATIVE_HEAP_MAX` to 8192 produced the expected trap 12 for `stress_growth(500)` between two successful `stress_ring(20)` calls. Initializers and modules that exceed the validator's stack map budget use checked allocation up to the hard limit without collection. The native exception arena retains all payloads for the life of the instance.
 
+#### Native mitigation checks
+
+Use the original Rust fixture builders and the C driver saved by the matrix above.
+The [adapter](../scripts/check_native_mitigations.py) inspects the executable ELF
+segment, compares results and traps for both flag settings, and reopens the same
+four cache entries to check for unnecessary rebuilds.
+
+```sh
+python3 -B scripts/check_native_mitigations.py "$RUST" --backend x64 --oracle "$RUST_AOT" --trace build/aot-traces
+python3 -B scripts/check_native_mitigations.py "$RUST" --backend aarch64 --oracle "$RUST_AOT" --trace build/aot-traces
+```
+
+For ARM64 emulation use the same cross compiler and QEMU options as the matrix
+below. Against Rust `6946bfe6`, each producer matched all 24 calls per architecture.
+The previous ARM64 emitter generated identical images for the two settings. Both
+passed the call transcripts. The instruction checks distinguish the modes.
+The x64 test looks for LFENCE. The ARM64 test checks DSB NSH followed by ISB and
+a conditional select followed by CSDB. These checks cover two library fixtures.
+They do not measure speculative execution or verify every generated access.
+
 #### ARM64 AOT differential matrix
 
 The ARM64 CI job reuses the captured modules, inputs and C driver. It compares all driver output and compiler rejections directly with Rust ARM64. On x64, add `--qemu qemu-aarch64 --cc 'zig cc -target aarch64-linux-gnu'` and set `QEMU_LD_PREFIX` to an ARM64 sysroot.
