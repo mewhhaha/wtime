@@ -715,7 +715,7 @@ root struct Store {
     private_key: i64 = 0,
     key_thread: i64 = 0,
     keyed_worker: bool = false,
-    // Linux x64 opt-in. Run each native segment in a joined task
+    // Linux x64 and ARM64 opt-in. Run each native segment in a joined task
     // sharing Store mappings but owning its fault handlers.
     native_signal_recovery: bool = false,
     keyed_bases: i64[>..<] = [],

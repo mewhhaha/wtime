@@ -125,3 +125,108 @@ fn a64_store_timer(a: A64Asm&) {
     a64_brk(a);
     a64_bind(a,parent);
 }
+
+// A recovering Store uses one Linux child per native stack segment. It
+// shares the frame but has private signal dispositions. The owner joins
+// the child before servicing callbacks or resuming on the guest stack.
+fn a64_store_clone(a: A64Asm&) {
+    let parent = a64_new_label(a);
+    let done = a64_new_label(a);
+    let install = a64_new_label(a);
+    let failed = a64_new_label(a);
+    // x0 = control, x1 = new SP. Only unkeyed, unsliced recovery is
+    // supported. Reject unsupported modes before allocating a worker.
+    a64_mov_rr(a,true,9,0);
+    a64_ldr64_uoff(a,2,9,16);
+    a64_cmp(a,2,31,1,failed);
+    a64_ldr64_uoff(a,2,9,80);
+    a64_cmp(a,2,31,0,failed);
+    a64_ldr64_uoff(a,2,9,32);
+    a64_mov_imm64(a,3,1);
+    a64_cmp(a,2,3,8,failed);
+    a64_mov_imm64(a,0,0x300100); // VM | PARENT_SETTID | CHILD_CLEARTID
+    a64_mov_rr(a,true,2,9);
+    a64_mov_imm64(a,3,0);
+    a64_mov_rr(a,true,4,9);
+    a64_syscall(a,220);
+    a64_cmp(a,0,31,1,parent);
+    a64_mov_rr(a,true,19,9);
+    a64_syscall(a,178);
+    a64_ldr64_uoff(a,9,19,40);
+    a64_cmp(a,0,9,0,done);
+
+    // Keep signal frames off the guest stack even on guard overflow.
+    a64_mov_imm64(a,9,8192);
+    a64_add_rr(a,true,9,19,9);
+    a64_str64_uoff(a,9,19,128);
+    a64_str64_uoff(a,31,19,136);
+    a64_mov_imm64(a,9,131072);
+    a64_str64_uoff(a,9,19,144);
+    a64_add_imm(a,true,0,19,128);
+    a64_mov_imm64(a,1,0);
+    a64_syscall(a,132); // sigaltstack
+    a64_cmp(a,0,31,1,done);
+    a64_emit(a,0x10000049); // adr x9, .+8
+    a64_b(a,install);
+
+    // Linux AArch64 SA_SIGINFO handler. Only report synchronous faults
+    // delivered on the alternate stack. The owner checks the saved PC
+    // against the image before turning a signal into a Wasm trap.
+    a64_emit(a,0xb9800829); // ldrsw x9,[x1,#8] (si_code)
+    a64_cmp(a,9,31,13,done);
+    a64_ldr64_uoff(a,9,2,16); // uc_stack.ss_sp
+    a64_get_sp(a,10);
+    a64_sub_rr(a,true,10,10,9);
+    a64_mov_imm64(a,11,131072);
+    a64_cmp(a,10,11,2,done);
+    a64_mov_imm64(a,10,8192);
+    a64_sub_rr(a,true,19,9,10);
+    a64_ldr64_uoff(a,9,19,24);
+    a64_str64_uoff(a,0,9,264);
+    a64_ldr64_uoff(a,10,1,16); // si_addr
+    a64_str64_uoff(a,10,9,272);
+    a64_ldr64_uoff(a,10,2,432); // uc_mcontext.sp
+    a64_str64_uoff(a,10,9,280);
+    a64_ldr64_uoff(a,10,2,440); // uc_mcontext.pc
+    a64_str64_uoff(a,10,9,344);
+    a64_mov_imm64(a,0,0x7fff0007);
+    a64_str64_uoff(a,0,19,8);
+    a64_b(a,done);
+
+    a64_bind(a,install);
+    a64_str64_uoff(a,9,19,160);
+    a64_mov_imm64(a,9,0x08000004); // SA_ONSTACK | SA_SIGINFO
+    a64_str64_uoff(a,9,19,168);
+    a64_str64_uoff(a,31,19,176);
+    a64_mov_imm64(a,9,0xffffffffffffffff);
+    a64_str64_uoff(a,9,19,184);
+    let signals: u64[4] = [4,7,8,11];
+    for sig in signals {
+        a64_mov_imm64(a,0,sig);
+        a64_add_imm(a,true,1,19,160);
+        a64_mov_imm64(a,2,0);
+        a64_mov_imm64(a,3,8);
+        a64_syscall(a,134); // rt_sigaction
+        a64_cmp(a,0,31,1,done);
+    }
+    a64_mov_imm64(a,9,0x4c8);
+    a64_str64_uoff(a,9,19,192);
+    a64_mov_imm64(a,0,1);
+    a64_add_imm(a,true,1,19,192);
+    a64_mov_imm64(a,2,0);
+    a64_mov_imm64(a,3,8);
+    a64_syscall(a,135); // rt_sigprocmask(SIG_UNBLOCK)
+    a64_cmp(a,0,31,1,done);
+    a64_ldr64_uoff(a,0,19,24);
+    a64_ldr64_uoff(a,1,19,32);
+    a64_store_switch(a,done);
+    a64_str64_uoff(a,0,19,8);
+    a64_bind(a,done);
+    a64_emit(a,0xd5033bbf); // dmb ish before Linux clears child_tid
+    a64_mov_imm64(a,0,0);
+    a64_syscall(a,93);
+    a64_emit(a,0xd4200000);
+    a64_bind(a,failed);
+    a64_mov_imm64(a,0,0xffffffffffffffff);
+    a64_bind(a,parent);
+}

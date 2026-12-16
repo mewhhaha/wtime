@@ -366,7 +366,10 @@ fn a64_primitive(a: A64Asm&, lib: const wdec::Module&, imp: wdec::ImportRec,
         a64_add_imm(a,true,1,26,ARM_DIRS);
         a64_emit(a,0xF8627820);
         a64_bind(a,done);
-    } else if name == "buffer_get" { a64_ldr64_uoff(a,0,0,0); }
+    } else if name == "buffer_get" {
+        a64_ldr64_uoff(a,0,0,0);
+        a64_emit(a,0xd50339bf); // dmb ishld after reading the join word
+    }
     else if name == "buffer_set" { a64_str64_uoff(a,1,0,0); }
     else if name == "buffer_byte" { a64_emit(a,0x39400000); }
     else if name == "buffer_put" { a64_emit(a,0x39000001); }
@@ -393,6 +396,10 @@ fn a64_primitive(a: A64Asm&, lib: const wdec::Module&, imp: wdec::ImportRec,
         a64_add_rr(a,true,0,0,1);
     } else if name == "store_copy" { a64_copy(a,false,false); }
     else if name == "store_switch" { a64_store_switch(a,trap); }
+    else if name == "store_clone" { a64_store_clone(a); }
+    else if name == "view_tid" { a64_syscall(a,178); }
+    else if name == "view_futex" { a64_process_syscall(a,98,8); }
+    else if name == "sys_wait4" { a64_process_syscall(a,260,2); }
     else if name == "store_watch" { a64_store_timer(a); }
     else if name == "store_get_desc" {
         a64_frame(a,16,true);

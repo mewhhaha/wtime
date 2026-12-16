@@ -2536,7 +2536,21 @@ Only pass `--allow-precompiled` for trusted native code.
 
 The ARM64 runner has no native disk cache or HTTP server. The native
 loader rejects images requiring managed GC, tags or continuations.
-Signal recovery and the wider embedding API remain open.
+The wider embedding API remains incomplete.
+
+On Linux ARM64 an embedder can enable `Store.native_signal_recovery`.
+The private runner executes each native segment in a joined child with
+its own signal handlers and alternate stack. The owner classifies faults
+only inside a registered image. ARM64 rejects protection keys and sliced
+polling in this path. This mode shares memory with the owner and does
+not isolate tenants.
+
+The ARM64 job adds `--guard images/guard.elf` to the command comparison.
+It runs the original Rust stack overflow guest and a 20 KiB frame variant
+on both producers. With only 192 KiB committed under a 2 MiB logical
+stack, each must report a single fault PC in `inner_overflow` and return
+77 on the next call. This requires an ARM64 kernel. QEMU user mode alone
+cannot run the joined child.
 
 #### Store metadata
 

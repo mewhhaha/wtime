@@ -12,11 +12,43 @@ def invoke(host, *args):
     return p.returncode, p.stdout, p.stderr
 
 
+def build_guard(output):
+    import build
+    goosew = build.find_goosew(None)
+    prev = build.find_prev_wtime_aot(None)
+    cache = build.ROOT / "build" / "goosew-cache"
+    cache.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory() as td:
+        wasm = Path(td).resolve() / "guard.wasm"
+        build.build_host(goosew, ["--target", "wasm-direct", "--wasm-memory64",
+                         "--wasm-max-pages", "262144", "-O2", "-o", str(wasm)],
+                         "test_arm_guard.goose", linux=False, arm_store=True)
+        build.link_linux_host(goosew, prev, build.tool_digest(prev), cache,
+                              "-O2", wasm, output.resolve(), "aarch64")
+
+
+def check_guard(rust, guard, images, tmp):
+    # The worker requires a native Linux kernel, including when emulated.
+    name = "stack_guard_overflow_recovers_with_single_frame_fault_pc_backtrace"
+    for stem in (name, name + "_large_frame"):
+        compiled = tmp / f"{stem}.cwasm"
+        subprocess.run([*rust, "compile", images / f"{stem}.wasm", "-o", compiled], check=True)
+        for image in (compiled, images / f"{stem}.aarch64-linux.cwasm"):
+            result = invoke([guard.resolve(), "--allow-files", "/", "--"], image.resolve())
+            assert result[0] == 0 and b"ping returned 77" in result[1], (image, result)
+    print("Both producers recovered on both ARM64 guard guests and reused the Store")
+
+
 def main():
+    import sys
+    if sys.argv[1:2] == ["--build-guard"] and len(sys.argv) == 3:
+        build_guard(Path(sys.argv[2]))
+        return
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("reference", type=Path)
     parser.add_argument("goose", type=Path, help="ARM64 wtime-run.host.elf")
     parser.add_argument("images", type=Path, help="trusted companion job outputs")
+    parser.add_argument("--guard", type=Path, help="run the private ARM64 guard probe on native Linux")
     parser.add_argument("--qemu", type=Path)
     parser.add_argument("--sysroot", type=Path)
     args = parser.parse_args()
@@ -29,6 +61,10 @@ def main():
         goose.insert(0, args.qemu)
 
     with tempfile.TemporaryDirectory() as td:
+        if args.guard:
+            if args.qemu:
+                parser.error("--guard requires a full ARM64 Linux kernel")
+            check_guard(rust, args.guard, args.images, Path(td))
         for name in ("p1", "p2", "p3"):
             src = INPUTS / f"{name}.wasm"
             for option, flags in FLAGS.items():
