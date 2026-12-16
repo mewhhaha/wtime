@@ -53,6 +53,47 @@ def library_result(path):
         lib.wtime_aot_drop(ctx)
 
 
+def mixed_module(path, n, vector):
+    # Grow a constant pool before a reused function and move the jump table.
+    # A stale RIP-relative address will load the first function's mask.
+    value = (f"i32.const {n} i8x16.splat v128.const i32x4 0 0 0 0 "
+             "i8x16.swizzle i8x16.extract_lane_u 0" if vector else f"i32.const {n}")
+    wat = f"""(module
+      (func $changed (result i32) {value})
+      (func $permute (param i32) (result i32)
+        local.get 0 i32x4.splat
+        local.get 0 i32x4.splat
+        i8x16.shuffle 2 6 8 11 1 4 0 13 3 2 1 0 11 7 9 2
+        i8x16.extract_lane_u 6)
+      (func $table (param i32) (result i32)
+        block $out block $in
+          local.get 0 br_table $in $out $in $in $in $in $in $in $out $in $out $out $out
+        end i32.const 5 return end i32.const 9)
+      (func (export "_start") (result i32)
+        call $changed i32.const 42 call $permute i32.add
+        i32.const 2 call $table i32.add))"""
+    subprocess.run(["wat2wasm", "-", "-o", path], input=wat, text=True, check=True)
+
+
+def relocation_edits(compiler, root, goose):
+    path = root / "relocate.wasm"
+    cache = root / "relocate"
+    for library in (False, True):
+        switches = ["--baseline", "--incremental"] + (["--cdylib"] if library else [])
+        for i, (n, vector) in enumerate(((7, False), (8, True), (9, False))):
+            mixed_module(path, n, vector)
+            artifact, counts = build(compiler, path, cache, *switches, jobs=2)
+            assert counts == ((0, 4) if not i else (3, 1)), (compiler, library, i, counts)
+            if library:
+                assert library_result(artifact) == (0, 0, n + 47)
+            else:
+                result = subprocess.run([artifact], capture_output=True, timeout=10)
+                assert (result.returncode, result.stdout, result.stderr) == (n + 47, b"", b"")
+            if goose:
+                cold, stats = build(compiler, path, root / f"clean-mixed-{library}-{i}", *switches)
+                assert stats == (0, 4) and cold.read_bytes() == artifact.read_bytes(), (library, i)
+
+
 def replay(compiler, root, goose):
     path = root / "input.wasm"
     cache = root / "cache"
@@ -92,6 +133,7 @@ def replay(compiler, root, goose):
         result = library_result(library)
         assert result == (0, 0, n + 5), result
         transcript.append(result)
+    relocation_edits(compiler, root, goose)
     return transcript
 
 
@@ -107,7 +149,7 @@ def main():
         rust = replay(args.oracle, root / "rust", False)
         goose = replay(args.aot, root / "goose", True)
         assert goose == rust, (goose, rust)
-        print("Matched six 4/5 reuse counts across executables and libraries, returns, traps and cache separation, plus Goose cold links and recovery")
+        print("Matched six 4/5 and four 3/4 reuse counts across executables and libraries, returns, traps and cache separation, plus Goose cold links and recovery")
 
 
 if __name__ == "__main__":

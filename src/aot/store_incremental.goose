@@ -15,6 +15,9 @@ import aot.x64_asm;
 // bridges, dispatch stubs, metadata and the final link on every build.
 root struct StoreSession {
     shared_restore: bool = false,
+    // The standalone baseline snapshot includes body-local SIMD constants.
+    // Store snapshots keep their original four-count record format.
+    body_constants: bool = false,
     enabled: bool = false,
     reused: i64 = 0,
     previous: u8[>..] = [],
@@ -90,16 +93,21 @@ fn session_reuse(s: StoreSession&, a: X64Asm&, m: const wdec::Module&, i: i64,
     let p = s.cursor;
     let data = s.previous[..];
     s.cursor = data.len;
-    if data.len-p < 48+32 { return false; }
+    let header = if s.body_constants { 52 } else { 48 };
+    if data.len-p < header+32 { return false; }
     let n = binary::u32le(data,p+32) as i64;
     let nf = binary::u32le(data,p+36) as i64;
     let nm = binary::u32le(data,p+40) as i64;
     let nr = binary::u32le(data,p+44) as i64;
-    let text = p+48+(if a.debug_info { 8 } else { 0 });
+    let pool_size = if s.body_constants { binary::u32le(data,p+48) as i64 } else { 0 };
+    if (pool_size&15) != 0 { return false; }
+    let pool_base = (a.rodata.len+15)&~15;
+    let text = p+header+(if a.debug_info { 8 } else { 0 });
     let fixes = text+n;
     let maps = fixes+12*nf;
     let roots = maps+16*nm;
-    let end = roots+4*nr;
+    let pool = roots+4*nr;
+    let end = pool+pool_size;
     if end > data.len-32 { return false; }
     s.cursor = end;
     if n == 0 || data[p..p+32] != s.next[at..] { return false; }
@@ -109,6 +117,7 @@ fn session_reuse(s: StoreSession&, a: X64Asm&, m: const wdec::Module&, i: i64,
         let kind = binary::u32le(data,q+8);
         if (binary::u32le(data,q) as i64)+4 > n ||
             !((kind == 0 && target < s.external) || (kind == 2 && target <= a.rodata.len) ||
+              (kind == 6 && (target&15) == 0 && target+16 <= pool_size) ||
               (kind == 5 && target < n)) { return false; }
     }
     for j in nm {
@@ -117,21 +126,28 @@ fn session_reuse(s: StoreSession&, a: X64Asm&, m: const wdec::Module&, i: i64,
     }
     let base = a.code.len;
     if a.debug_info {
-        let saved = binary::u32le(data,p+48);
-        let end_pc = binary::u32le(data,p+52);
+        let saved = binary::u32le(data,p+header);
+        let end_pc = binary::u32le(data,p+header+4);
         if end_pc > n || end_pc == 0 || (saved != 0xffffffff && (saved as i64)+4 > end_pc) {
             return false;
         }
         a.frame_push = if saved == 0xffffffff { -1 } else { base+saved };
         a.frame_end = base+end_pc;
     }
+    if pool_size > 0 {
+        while a.rodata.len < pool_base { a.rodata.push(0); }
+        a.rodata.append(data[pool..end]);
+    }
     x64_bind(a,label);
     a.code.append(data[text..fixes]);
     for j in nf {
         let q = fixes+12*j;
-        let kind = binary::u32le(data,q+8) as u8;
+        var kind = binary::u32le(data,q+8) as u8;
         var target = binary::u32le(data,q+4) as i64;
-        if kind == 5 {
+        if kind == 6 {
+            kind = 2;
+            target += pool_base;
+        } else if kind == 5 {
             a.labels.push(base+target);
             target = a.labels.len-1;
         }
@@ -150,15 +166,18 @@ fn session_reuse(s: StoreSession&, a: X64Asm&, m: const wdec::Module&, i: i64,
     return true;
 }
 
-fn session_save(s: StoreSession&, a: const X64Asm&, b: BodyStart) {
+fn session_save(s: StoreSession&, a: const X64Asm&, b: BodyStart, pool_start: i64 = -1) {
+    let with_pool = s.body_constants && pool_start >= 0 && a.rodata.len > pool_start;
+    let pool_base = if with_pool { (pool_start+15)&~15 } else { a.rodata.len };
     var count: u32 = 0;
     for fx in a.fixups[b.fixes..] {
-        if fx.kind != 0 || fx.label < s.external { count += 1; }
+        if (fx.kind != 0 && fx.kind != 4) || fx.label < s.external { count += 1; }
     }
     binary::write_u32le(s.next,(a.code.len-b.code) as u32);
     binary::write_u32le(s.next,count);
     binary::write_u32le(s.next,((a.safepoints.len-b.maps)/16) as u32);
     binary::write_u32le(s.next,(a.roots.len-b.roots) as u32);
+    if s.body_constants { binary::write_u32le(s.next,(a.rodata.len-pool_base) as u32); }
     if a.debug_info {
         binary::write_u32le(s.next,if a.frame_push < 0 { 0xffffffff } else { (a.frame_push-b.code) as u32 });
         binary::write_u32le(s.next,(a.frame_end-b.code) as u32);
@@ -167,12 +186,21 @@ fn session_save(s: StoreSession&, a: const X64Asm&, b: BodyStart) {
     s.next.append(a.code[b.code..]);
     for fx in a.fixups[b.fixes..] {
         let pos = fx.pos-b.code;
-        if fx.kind == 0 && fx.label >= s.external {
+        if (fx.kind == 0 || fx.kind == 4) && fx.label >= s.external {
             // Local displacements survive relocation of the entire body.
-            let delta = (a.labels[fx.label]-fx.pos-4) as! u32;
+            // A jump table slot is relative to its own address. A branch
+            // displacement is relative to the following instruction.
+            let bias = if fx.kind == 4 { 0 } else { 4 };
+            let delta = (a.labels[fx.label]-fx.pos-bias) as! u32;
             for k in 4 { s.next[start+pos+k] = (delta>>(8*k)) as! u8; }
         } else {
             binary::write_u32le(s.next,pos as u32);
+            if with_pool && fx.kind == 2 && fx.label >= pool_base {
+                // A cache-only relocation relative to this body's constants.
+                binary::write_u32le(s.next,(fx.label-pool_base) as u32);
+                binary::write_u32le(s.next,6);
+                continue;
+            }
             // Table slots refer to local labels even after a cache hit.
             let target = if fx.kind == 5 { a.labels[fx.label]-b.code } else { fx.label };
             binary::write_u32le(s.next,target as u32);
@@ -187,6 +215,7 @@ fn session_save(s: StoreSession&, a: const X64Asm&, b: BodyStart) {
         binary::write_u32le(s.next,binary::u32le(a.safepoints,q+12));
     }
     for root in a.roots[b.roots..] { binary::write_u32le(s.next,root); }
+    if with_pool { s.next.append(a.rodata[pool_base..]); }
 }
 
 // Fingerprint all input sections except code. The function section still

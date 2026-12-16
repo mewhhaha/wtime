@@ -243,7 +243,7 @@ fn run_aot_compile(
     if backend == "x64" {
         if options.incremental && inc_root.len != 0 {
             var key: u8[>..] = [];
-            key.append("WTIME-GOOSE-BASELINE-V1/");
+            key.append("WTIME-GOOSE-BASELINE-V2/");
             key.append(inc_config);
             if waot::session_module_key(raw,key,inc.next) {
                 format(snapshot,inc_root,"/x64-inc-");

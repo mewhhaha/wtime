@@ -2744,6 +2744,7 @@ fn compile_x64_emit_all(
     if inc && inc.enabled && !host_tail && !a.exceptions && !a.native_gc && !debug_info {
         // Keep the baseline ABI stable across edits. Cross-body stubs,
         // inlining and fast-entry aliases depend on other bodies.
+        inc.body_constants = true;
         session_begin(inc,a,m,dispatch);
         a.first_local_label = inc.external;
         for bi in m.bodies.len {
@@ -2755,13 +2756,7 @@ fn compile_x64_emit_all(
             let e = x64_compile_func(a,m,bi,func_lbls,traps,grow_guards,dispatch,null,vectors,
                 -1,-1,[],false,-1,slots,segments,0,allocation,fields,false,stack_trap,false,[],false,null,roles);
             if !wtype::err_is_ok(e) { return e; }
-            if a.rodata.len == ro {
-                session_save(inc,a,base);
-            } else {
-                // A body that adds constants must recreate its own data
-                // and relocations. Keep the next record at the right index.
-                for _ in 16 { inc.next.push(0); }
-            }
+            session_save(inc,a,base,ro);
         }
         a.first_local_label = 0;
     } else if pb {
