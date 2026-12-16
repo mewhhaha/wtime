@@ -546,6 +546,22 @@ def runtime_profiles(source):
     return source[:start] + body + source[end:]
 
 
+def snapshot_image_cases(source, tests):
+    # Only the tests calling the module helper exercise the producer.
+    # Check the split against the pinned source before reporting coverage.
+    if source.count("Module::new(") != 1 or "fn module(engine:" not in source:
+        raise ValueError("review snapshot compiler entry points")
+    cases = []
+    for name in sorted(tests):
+        begin = source.index(f"fn {name}()")
+        body = source[begin:source.index("\n}", begin)]
+        if re.search(r"\bmodule\(", body):
+            cases.append(name)
+    if len(cases) != 6 or len(tests) != 14:
+        raise ValueError(f"review snapshot coverage: {cases}")
+    return cases
+
+
 def compare(host, runner, tmp, suite, cases, embedding=None, scriptw_dir=None, snapshot=None):
     result = subprocess.run(["cargo", "test", "--locked", "--test", suite,
                              "--message-format=json", "--no-run"], cwd=host,
@@ -570,6 +586,10 @@ def compare(host, runner, tmp, suite, cases, embedding=None, scriptw_dir=None, s
         assert tests == {PLACEMENT_CASES[suite]}, tests
     if suite == "gc_array_bulk":
         assert source.count("Module::new(") == source.count("#[test]") == 2
+    if suite == "security_gc_val_snap":
+        cases = snapshot_image_cases(source, tests)
+        print("Rust host only, no guest compilation", flush=True)
+        run_selection(original, host, dict(os.environ, TMPDIR=str(tmp)), sorted(tests - set(cases)))
     if suite == "stack_switching":
         source = stack_profiles(source)
     for case in cases:
@@ -777,6 +797,7 @@ if __name__ == "__main__":
         compare_host_ports(host, Path(work).resolve(), args.goosew, args.wtime_aot)
         compare(host, runner, Path(work).resolve(), "gc_array_bulk", ())
         compare(host, runner, Path(work).resolve(), "prepared_snapshot", ())
+        compare(host, runner, Path(work).resolve(), "security_gc_val_snap", ())
         compiler = build_test(Path(work).resolve(), "store_compile", args.goosew, args.wtime_aot)
         compare(host, runner, Path(work).resolve(), "security_host_boundary", (), embedding=compiler)
         for suite in ("fast_compile", "join_allocation", "short_trap_guards", "stack_switching", *PLACEMENT_CASES):

@@ -853,6 +853,13 @@ fresh compilation and invoke both exports. Backtrace equivalence
 outside the tested configurations remains unverified. These tests use Rust's
 signal handler.
 
+For `security_gc_val_snap.rs`, the comparison reports the eight tests that
+use only Rust host APIs separately. The six remaining tests compile guest
+modules with each producer. They cover typed references, instance and table
+limits, temporary callback roots, shared memory restore and concurrent atomic
+operations during snapshot capture and restore. Both sets of images run
+inside the original Rust Store.
+
 For cooperative fuel polling, compile a metered Store image with `--fuel`, set
 `s.budget.has_fuel` and the total `s.budget.fuel`, and pass a
 `NativePoll { enabled: true, fuel_interval: 200, .. }` to `start_native_export`.
