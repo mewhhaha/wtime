@@ -240,7 +240,7 @@ fn api(eng: wrt::Engine&, raw: const u8[:], authority: const u8[:], allowlist: b
             pending = true;
             if code == 7 {
                 let exchange = ctx.messages.get(inst.host_token);
-                if exchange && exchange.exchange.phase == 3 { s.cancelled = true; }
+                if exchange && (exchange.exchange.phase == 3 || exchange.exchange.dns_token != 0) { s.cancelled = true; }
             }
             sleep_ms(1);
         }
@@ -282,6 +282,40 @@ fn api(eng: wrt::Engine&, raw: const u8[:], authority: const u8[:], allowlist: b
         format(denied, "localhost:", if port == 65535 { port-1 } else { port+1 });
         send_get("/ok", "ok", 0, 0, allowed);
         send_get("/denied", "", 15, 0, denied);
+        ctx.dns_config.append("nameserver 127.0.0.1\n");
+        ctx.dns_port = port;
+        check(wwasi::allow_http_host(ctx,"lookup.test",port), "DNS grant");
+        check(wwasi::allow_http_host(ctx,"cancel.test",port), "cancel grant");
+        var target: u8[..64] = "";
+        format(target,"cancel.test:",port);
+        send_get("/never","",7,0,target);
+        check(ctx.dns_jobs.len == 1 && ctx.dns_jobs[0].token == 0 && ctx.dns_jobs[0].udp < 0, "UDP leak");
+        let args_dns = [text("lookup.test")];
+        let until = clock_ns()+5000000000;
+        var pending_dns = false;
+        loop {
+            let wake,err = wcomp::poll_interface(eng,s,inst,"wasi:sockets/ip-name-lookup@0.3.0","resolve-addresses",
+                args_dns,dns) { ev, params, out => host(ev,params,out) };
+            if s.cancelled {
+                check(wake < 0 && err.kind != wcomp::ComponentErrorKind.None, "DNS ignored cancellation");
+                s.cancelled = false;
+                break;
+            }
+            success(err);
+            check(wake >= 0 && clock_ns() < until, "DNS blocked or completed before cancellation");
+            let q = ctx.dns_jobs[0];
+            if q.phase == wwasi::DnsPhase.Length && q.pos == 1 {
+                pending_dns = true;
+                s.cancelled = true;
+            }
+            sleep_ms(1);
+        }
+        check(pending_dns && ctx.dns_jobs[0].token == 0 && ctx.dns_jobs[0].tcp < 0 &&
+            ctx.dns_jobs[0].udp < 0,"TCP cancellation leaked socket");
+        target.clear();
+        format(target,"lookup.test:",port);
+        send_get("/resolved","ok",0,0,target);
+        check(ctx.dns_jobs.len == 1 && ctx.dns_jobs[0].token == 0, "DNS slot not reused");
         wwasi::close_sockets(ctx);
         return;
     }

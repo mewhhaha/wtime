@@ -149,7 +149,7 @@ fn p3_exchange_with<Progress>(ctx: Preview2&, s: wrt::Store&, inst: wcomp::Compo
         var msg = HttpMessage {};
         let request = ctx.messages.get(key);
         if request { msg.configured = request.configured; msg.timeouts = request.timeouts; }
-        let id, rc = start_http_exchange(ctx, key, msg);
+        let id, rc = start_http_exchange(ctx, key, msg, true);
         reply = id;
         code = rc;
     } else {
@@ -162,12 +162,14 @@ fn p3_exchange_with<Progress>(ctx: Preview2&, s: wrt::Store&, inst: wcomp::Compo
     let done = req.producer;
     while code < 0 {
         if s.cancelled || epoch_expired(ctx) { code = 7; break; }
-        let ready = p3_upload(ctx, s, inst, key);
+        let resolved = http_resolve(ctx,reply);
+        if resolved >= 0 { code = resolved; break; }
+        let ready = if resolved == -2 { -2 } else { p3_upload(ctx, s, inst, key) };
         if ready >= 0 { code = ready; break; }
         if ready == -1 && Progress(reply) { break; }
         let m = ctx.messages.get(reply);
         if !m { return wcomp::resource_error("missing HTTP exchange"); }
-        if ready == -2 && clock_ns() >= m.exchange.deadline { code = 10; break; }
+        if resolved != -2 && ready == -2 && clock_ns() >= m.exchange.deadline { code = 10; break; }
         if event.poll >= 0 {
             out.pending = true;
             out.bits = reply;

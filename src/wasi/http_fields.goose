@@ -9,6 +9,7 @@ import component.error;
 import wasi.context;
 import wasi.filesystem;
 import wasi.http_types;
+import wasi.resolver;
 
 fn http_bytes(ctx: const Preview2&, buf: HttpBuf) -> const u8[:] {
     return ctx.http_pool[buf.start..buf.start+buf.len];
@@ -77,6 +78,7 @@ fn unref_message(ctx: Preview2&, key: u64) {
         if m {
             m.refs -= 1;
             if m.refs > 0 { return; }
+            dns_cancel(ctx,m.exchange.dns_token);
             recycle_message(ctx,m);
             if m.exchange.active { close_file(m.exchange.fd); ctx.inflight_http -= 1; }
             let request = m.exchange.request;

@@ -46,8 +46,10 @@ def check_http(elf: Path) -> None:
         assert data.startswith(request + b" HTTP/1.1\r\n"), data
         return bytes(data)
 
-    with socket.socket() as sock:
+    with socket.socket() as sock, socket.socket(type=socket.SOCK_DGRAM) as dns:
         sock.bind(("127.0.0.1", 0))
+        dns.bind(sock.getsockname())
+        dns.settimeout(4)
         sock.listen()
         sock.settimeout(0.1)
         cmd = [elf, "--allow-files", GUESTS, "--", GUESTS / "p3-http.wasm",
@@ -138,6 +140,30 @@ def check_http(elf: Path) -> None:
                 with accept() as conn:
                     data = expect(conn, b"GET /ok")
                     assert f"host: localhost:{sock.getsockname()[1]}".encode() in data.lower()
+                    conn.sendall(ok)
+                # The first HTTP send is cancelled while waiting on UDP.
+                query, _ = dns.recvfrom(512)
+                assert query[12:] == b"\x06cancel\x04test\0\0\x01\0\x01"
+                # A truncated UDP reply requests TCP. Pause in the middle
+                # of the length prefix until cancellation closes the peer.
+                query, addr = dns.recvfrom(512)
+                assert query[12:] == b"\x06lookup\x04test\0\0\x01\0\x01"
+                dns.sendto(query[:2]+b"\x83\x80"+query[4:], addr)
+                with accept() as conn:
+                    with conn.makefile("rb") as stream:
+                        assert stream.read(len(query)+2) == len(query).to_bytes(2, "big")+query
+                    conn.sendall(b"\0")
+                    assert conn.recv(1) == b"", "lookup retained TCP after cancellation"
+                # Reuse the slot for the next request, checking both
+                # families before making the real HTTP connection.
+                for kind in (1, 28):
+                    query, addr = dns.recvfrom(512)
+                    assert query[12:] == b"\x06lookup\x04test\0\0"+bytes([kind])+b"\0\x01"
+                    record = bytes.fromhex("c00c000100010000003c00047f000001") if kind == 1 else b""
+                    head = query[:2]+b"\x81\x80\0\x01\0"+bytes([int(kind == 1)])+bytes(4)
+                    dns.sendto(head+query[12:]+record, addr)
+                with accept() as conn:
+                    expect(conn, b"GET /resolved")
                     conn.sendall(ok)
                 output = proc.communicate(timeout=15)
                 assert proc.returncode == 0 and output == (b"", b""), output

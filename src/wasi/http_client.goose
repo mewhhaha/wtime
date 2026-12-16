@@ -28,7 +28,15 @@ fn allow_http_host(ctx: Preview2&, host: const u8[:], port: i64 = 0) -> bool {
     return true;
 }
 
-fn http_destination(ctx: Preview2&, req: HttpMessage&, msg: HttpMessage&) -> i64 {
+fn http_granted(ctx: const Preview2&, host: const u8[:], port: i64) -> bool {
+    var granted = false;
+    for grant in ctx.http_grants {
+        if (grant.port == 0 || grant.port == port) && http_eq(host,grant.host) { granted = true; break; }
+    }
+    return granted;
+}
+
+fn http_destination(ctx: Preview2&, req: HttpMessage&, msg: HttpMessage&, defer_dns: bool = false) -> i64 {
     let raw = http_bytes(ctx,req.authority);
     if raw.len == 0 { return 35; }
     let scheme = http_bytes(ctx,req.scheme);
@@ -43,14 +51,17 @@ fn http_destination(ctx: Preview2&, req: HttpMessage&, msg: HttpMessage&) -> i64
         var ip = ResolvedAddress {};
         if parse_ip(host,ip) { answers.answers.push(ip); }
     }
-    var granted = false;
-    for grant in ctx.http_grants {
-        if (grant.port == 0 || grant.port == port) && http_eq(host,grant.host) { granted = true; break; }
-    }
+    let granted = http_granted(ctx,host,port);
     if answers.answers.len == 0 {
         if !granted && !ctx.allow_net { return 15; }
         let deadline = http_deadline(ctx,msg,0);
-        lookup_host(host,answers,deadline);
+        if defer_dns {
+            if !local_host(host,answers) {
+                msg.exchange.dns_token = dns_begin(ctx,host,deadline);
+                msg.exchange.dns_deadline = deadline;
+                return if msg.exchange.dns_token == 0 { 2 } else { -1 };
+            }
+        } else { lookup_host(host,answers,deadline); }
         let remaining = deadline-clock_ns();
         if remaining <= 0 { return 8; }
         if answers.answers.len == 0 { return 2; }
@@ -58,6 +69,33 @@ fn http_destination(ctx: Preview2&, req: HttpMessage&, msg: HttpMessage&) -> i64
         msg.configured[0] = true;
         msg.timeouts[0] = remaining as u64;
     }
+    return http_addresses(ctx,msg,answers,port,granted);
+}
+
+// A parked send retains its original connect deadline through lookup.
+// Resolve the message again on each turn, never retain a guest slice.
+fn http_resolve(ctx: Preview2&, key: u64) -> i64 {
+    let msg = ctx.messages.get(key);
+    if !msg { return 35; }
+    if msg.exchange.dns_token == 0 { return -1; }
+    var answers = Resolver {};
+    if !dns_poll(ctx,msg.exchange.dns_token,answers) { return -2; }
+    msg.exchange.dns_token = 0;
+    let left = msg.exchange.dns_deadline-clock_ns();
+    if left <= 0 { return 8; }
+    if answers.answers.len == 0 { return 2; }
+    let req = ctx.messages.get(msg.exchange.request);
+    if !req { return 35; }
+    let host,port = http_authority(http_bytes(ctx,req.authority));
+    let granted = http_granted(ctx,host,port);
+    if !granted && !ctx.allow_net { return 15; }
+    msg.configured[0] = true;
+    msg.timeouts[0] = left as u64;
+    msg.exchange.deadline = http_deadline(ctx,msg,3);
+    return http_addresses(ctx,msg,answers,port,granted);
+}
+
+fn http_addresses(ctx: Preview2&, msg: HttpMessage&, answers: const Resolver&, port: i64, granted: bool) -> i64 {
     // Keep extra addresses in the request arena, in reverse order so
     // removing an attempted address only shortens the buffer.
     var selected = false;
@@ -300,11 +338,12 @@ fn http_open(ctx: Preview2&, inst: wcomp::ComponentInstance&, key: u64, options:
     return -1,wcomp::ComponentError {};
 }
 
-fn start_http_exchange(ctx: Preview2&, key: u64, msg: HttpMessage&) -> u64, i64 {
+fn start_http_exchange(ctx: Preview2&, key: u64, msg: HttpMessage&, defer_dns: bool = false) -> u64, i64 {
     var code: i64 = 35;
     let req = ctx.messages.get(key);
-    if req { code = http_destination(ctx,req,msg); }
+    if req { code = http_destination(ctx,req,msg,defer_dns); }
     if code < 0 && ctx.inflight_http >= ctx.max_inflight_http_requests {
+        dns_cancel(ctx,msg.exchange.dns_token);
         free_http_block(ctx,msg.exchange.alternatives);
         code = 11;
     }

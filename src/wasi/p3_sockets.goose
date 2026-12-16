@@ -90,14 +90,39 @@ fn add_p3_sockets(l: wcomp::ComponentLinker&, ctx: Preview2&) -> wcomp::Componen
     return socket_options(l, ctx, net, net, t, u);
 }
 
-fn p3_lookup(ctx: Preview2&, inst: wcomp::ComponentInstance&, name: const u8[:],
+fn p3_lookup(ctx: Preview2&, s: const wrt::Store&, inst: wcomp::ComponentInstance&,
+    event: wcomp::ComponentHostCall, name: const u8[:],
     ty: i64, out: wcomp::ComponentVal&) -> wcomp::ComponentError {
     var r = Resolver {};
-    var granted = false;
-    for grant in ctx.http_grants {
-        if http_eq(grant.host, name) { granted = true; break; }
+    var token = event.token;
+    var failure: u64 = 0;
+    if token == 0 {
+        var granted = false;
+        for grant in ctx.http_grants {
+            if http_eq(grant.host, name) { granted = true; break; }
+        }
+        failure = resolve_name(ctx,name,r,granted,true);
+        if failure == DNS_PENDING {
+            failure = 0;
+            token = dns_begin(ctx,name,if ctx.epoch_deadline >= 0 { ctx.epoch_deadline } else { 9223372036854775807 });
+        }
     }
-    let failure = resolve_name(ctx, name, r, granted);
+    while token != 0 {
+        if s.cancelled || (ctx.epoch_deadline >= 0 && clock_ns() >= ctx.epoch_deadline) {
+            dns_cancel(ctx,token);
+            if !s.cancelled { ctx.epoch_expired = true; }
+            return wcomp::component_error(wcomp::ComponentErrorKind.Runtime,
+                if s.cancelled { "execution cancelled" } else { "execution interrupted" });
+        }
+        if dns_poll(ctx,token,r) { break; }
+        if event.poll >= 0 {
+            out.pending = true;
+            out.bits = token;
+            inst.wake_ns = clock_ns()+1000000;
+            return wcomp::ComponentError {};
+        }
+        sleep_ms(1);
+    }
     var n: i64 = 0;
     for answer in r.answers { if !ipv4_mapped(answer.addr) { n += 1; } }
     if failure != 0 || r.error != 0 || n == 0 {
@@ -413,7 +438,7 @@ fn p3_socket_call(ctx: Preview2&, s: const wrt::Store&, inst: wcomp::ComponentIn
         return p3_drive_tcp(ctx, s, inst, event.channel, event.requested);
     }
     let ty = ctx.net.results[id-NET_INSTANCE];
-    if id == NET_RESOLVE { return p3_lookup(ctx, inst, wcomp::byte_contents(inst, args[0]), ty, out); }
+    if id == NET_RESOLVE { return p3_lookup(ctx, s, inst, event, wcomp::byte_contents(inst, args[0]), ty, out); }
     if id == TCP_CREATE || id == UDP_CREATE { p3_poll_listeners(ctx, inst); }
     if id == TCP_CREATE || id == UDP_CREATE || (id >= TCP_LOCAL && id < TCP_SUBSCRIBE)
         || id == UDP_LOCAL || (id >= UDP_FAMILY && id < UDP_SUBSCRIBE) {

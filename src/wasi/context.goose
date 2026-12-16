@@ -98,6 +98,31 @@ struct Resolver {
     error: u64 = 0,
 }
 
+struct DnsCandidate {
+    name: u8[..253] = "",
+}
+
+enum DnsPhase { Begin, Send, Datagram, Connect, Write, Length, Read, Done }
+
+struct DnsLookup {
+    token: u64 = 0,
+    servers: ResolvedAddress[..3] = [],
+    names: DnsCandidate[..33] = [],
+    name: i64 = 0,
+    server: i64 = 0,
+    deadline: i64 = 0,
+    until: i64 = 0,
+    udp: i64 = -1,
+    tcp: i64 = -1,
+    phase: DnsPhase = DnsPhase.Begin,
+    question: u8[..273] = "",
+    ipv6: bool = false,
+    answered: bool = false,
+    pos: i64 = 0,
+    size: i64 = 0,
+    result: Resolver = Resolver {},
+}
+
 let S_BINDING: u32 = 1;
 let S_BOUND: u32 = 2;
 let S_CONNECTING: u32 = 3;
@@ -177,6 +202,8 @@ struct IdleHttp {
 }
 
 struct HttpExchange {
+    dns_token: u64 = 0,
+    dns_deadline: i64 = 0,
     streaming: bool = false,
     discard: bool = false,
     consumed: i64 = 0,
@@ -337,6 +364,11 @@ root struct Preview2 {
     socket_inputs: dictionary<u64, SocketRef> = dictionary<u64, SocketRef> {},
     socket_outputs: dictionary<u64, SocketRef> = dictionary<u64, SocketRef> {},
     datagram_streams: dictionary<u64, SocketRef> = dictionary<u64, SocketRef> {},
+    dns_jobs: DnsLookup[>..] = [],
+    dns_tcp: u8[>..] = [],
+    dns_next_token: u64 = 0,
+    dns_config: u8[>..] = [],
+    dns_port: i64 = 53,
     resolvers: dictionary<u64, Resolver> = dictionary<u64, Resolver> {},
     net: NetworkTypes = NetworkTypes {},
     mounts: Mount[>..] = [],

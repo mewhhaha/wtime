@@ -1957,7 +1957,17 @@ The four network runs in [the Rust guest comparison](../scripts/check_wasip2.py)
 
 Run `python3 -B scripts/test.py` for the [resolver fixture](../src/test_resolver.goose). Its loopback server tests A and AAAA records, compressed CNAMEs, duplicate suppression and NXDOMAIN without a public resolver. The Preview 2 comparison checks configured local aliases in lower and upper case against Rust. It explicitly reports an exclusion when the two aliases are absent. On the development host all four queries resolved to loopback with `--allow-net` and returned `PermissionDenied` with `--allow-loopback` on both hosts.
 
-Lookup is synchronous. DNS uses connected UDP and retries a matching truncated response over TCP to the same server. Both address families and their retries share one second per nameserver, with at most three nameservers and 32 addresses. The loopback test checks the TCP query, split and incomplete responses, a stalled length prefix, and a mismatched UDP question. The last `search` or `domain` directive in `/etc/resolv.conf` supplies up to 32 suffixes. The resolver tries the bare name first when it contains at least `ndots` dots (default 1, capped at 15). A trailing dot always suppresses expansion. Negative answers advance to the next candidate. The entire lookup shares a three-second cap and any earlier caller deadline. The loopback fixture checks the order of ten candidates, including the fallback after two negative suffixes. Other NSS sources, system address ordering, cancellation during lookup and TLS remain open in [#15](https://github.com/mewhhaha/wtime/issues/15).
+Preview 2 waits synchronously for DNS. Preview 3 socket lookups and outgoing
+HTTP sends resume at each poll. The resolver keeps the DNS socket, question,
+deadline and partial TCP response with the request. A Store allows up to
+64 concurrent lookups, subject to its socket limit. A cancelled operation
+closes its socket and frees its slot. Reading local resolver configuration
+and host aliases can still block. The [Preview 3 test](../scripts/check_wasip3.py)
+cancels while waiting for UDP and again after the first byte of a TCP length
+prefix, then resolves another name in the same slot and completes an HTTP
+request.
+
+DNS uses connected UDP and retries a matching truncated response over TCP to the same server. Both address families and their retries share one second per nameserver, with at most three nameservers and 32 addresses. The loopback test checks the TCP query, split and incomplete responses, a stalled length prefix, and a mismatched UDP question. The last `search` or `domain` directive in `/etc/resolv.conf` supplies up to 32 suffixes. The resolver tries the bare name first when it contains at least `ndots` dots (default 1, capped at 15). A trailing dot always suppresses expansion. Negative answers advance to the next candidate. The entire lookup shares a three-second cap and any earlier caller deadline. The loopback fixture checks the order of ten candidates, including the fallback after two negative suffixes. Other NSS sources, system address ordering and TLS remain open in [#15](https://github.com/mewhhaha/wtime/issues/15).
 
 ### Runner fuel and deadlines
 
@@ -2142,7 +2152,7 @@ The [HTTP client](../src/wasi/p3_http.goose) shares HTTP/1.x framing, pooling an
 
 The [loopback checks](../scripts/check_wasip3.py) in `scripts/test.py` exercise the three fixtures above. They cover cases from the five plain HTTP and hostname-grant tests in Rust's `wasi_p3.rs`. The client waits for a pending trailer error before connecting and reports it to both callers. Cancelling a parked send through the Store after the request reaches the wire closes the socket and resolves the producer with connection-terminated. Four requests reuse two connections despite an unannounced close. Tests also pass stdin as a request body, read a chunk containing a literal zero-chunk delimiter after a 100 response, check the trailer, and distinguish four 80 ms gaps under a 260 ms timeout from a 450 ms stall under a 100 ms timeout.
 
-Network sends currently collect each message body before serialization and buffer the response before returning. Polling a parked send checks readiness on a timer. An empty stdin pipe or TCP receive stream leaves the upload pending. The next poll can observe cancellation or consume newly available bytes. The local tests cancel a send while its stdin writer stays open, resume another with ten delayed bytes and exercise an empty TCP upload before a peer sends 4,096 bytes. Filesystem reads can still delay a poll. Rust cancels by dropping the send future. Goose callers set the Store cancellation flag and poll once more. HTTPS, asynchronous DNS, HTTP/2, general future payloads and exact error details remain open.
+Network sends currently collect each message body before serialization and buffer the response before returning. Polling a parked send checks readiness on a timer. An empty stdin pipe or TCP receive stream leaves the upload pending. The next poll can observe cancellation or consume newly available bytes. The local tests cancel a send while its stdin writer stays open, resume another with ten delayed bytes and exercise an empty TCP upload before a peer sends 4,096 bytes. Filesystem reads can still delay a poll. Rust cancels by dropping the send future. Goose callers set the Store cancellation flag and poll once more. The explicit HTTP/2 adapter is described below. HTTPS, general future payloads and exact error details remain open.
 
 ### Preview 3 HTTP serving on Linux x64
 

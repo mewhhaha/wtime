@@ -101,6 +101,9 @@ fn close_sockets(ctx: Preview2&) {
     ctx.socket_outputs.clear();
     ctx.datagram_streams.clear();
     ctx.resolvers.clear();
+    for i in ctx.dns_jobs.len { dns_close(ctx.dns_jobs[i]); }
+    ctx.dns_jobs.clear();
+    ctx.dns_tcp.clear();
 }
 
 // Convert Canonical ABI fields into a Linux sockaddr. Port and address
