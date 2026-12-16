@@ -41,4 +41,14 @@ fn main() {
     let deadline = clock_ns()+250000000;
     wwasi::dns_servers("stalled.test",config,port,stalled,deadline);
     assert(stalled.answers.len == 0 && clock_ns() >= deadline);
+    let search = "nameserver 127.0.0.1\ndomain ignored.test\nsearch missing.test second.test. # tail\noptions timeout:2 ndots:2 # tail\n";
+    for name in ["api","api.team","api.team.test","api.","missing"] {
+        var answer = wwasi::Resolver {};
+        wwasi::dns_servers(name,search,port,answer);
+        if name == "api." { assert(answer.answers.len == 0); }
+        else { assert(answer.answers.len == 1 && answer.answers[0].addr[7] == 1); }
+    }
+    var domain = wwasi::Resolver {};
+    wwasi::dns_servers("host","nameserver 127.0.0.1\nsearch ignored.test\ndomain last.test\n",port,domain);
+    assert(domain.answers.len == 1);
 }

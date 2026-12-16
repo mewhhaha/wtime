@@ -327,8 +327,8 @@ fn dns_query(fd: i64, server: ResolvedAddress&, host: const u8[:], kind: u8, r: 
     return false;
 }
 
-fn dns_servers(host: const u8[:], config: const u8[:], port: i64, r: Resolver&,
-               deadline: i64 = 9223372036854775807) {
+fn dns_candidate(host: const u8[:], config: const u8[:], port: i64, r: Resolver&,
+                 deadline: i64) -> bool {
     var start: i64 = 0;
     var servers: i64 = 0;
     for end in config.len+1 {
@@ -354,8 +354,84 @@ fn dns_servers(host: const u8[:], config: const u8[:], port: i64, r: Resolver&,
             complete = a && aaaa;
         }
         let _ = native_ctl(fd,0,0);
-        if complete || r.answers.len != 0 { break; }
+        if complete || r.answers.len != 0 { return true; }
     }
+    return false;
+}
+
+// Try search suffixes only after a completed negative answer. A timed-out
+// server is not a negative answer. Share one deadline across all candidates.
+fn dns_servers(name: const u8[:], config: const u8[:], port: i64, r: Resolver&,
+               deadline: i64 = 9223372036854775807) {
+    if name.len == 0 || name.len > 254 { return; }
+    let absolute = name[name.len-1] == '.';
+    let host = name[..if absolute { name.len-1 } else { name.len }];
+    if host.len == 0 || host.len > 253 || host[host.len-1] == '.' { return; }
+    let budget = clock_ns()+3000000000;
+    let until = if deadline < budget { deadline } else { budget };
+    var ndots: i64 = 1;
+    var dots: i64 = 0;
+    for b in host { if b == '.' { dots += 1; } }
+    var first: i64 = 0;
+    var last: i64 = 0;
+    var start: i64 = 0;
+    for end in config.len+1 {
+        if end < config.len && config[end] != 10 { continue; }
+        let line = config[start..end];
+        start = end+1;
+        var pos: i64 = 0;
+        let directive = dns_word(line,pos);
+        if directive == "domain" || directive == "search" {
+            let base = end-line.len;
+            first = base+pos;
+            last = end;
+            if directive == "domain" {
+                let _ = dns_word(line,pos);
+                last = base+pos;
+            }
+        }
+        else if directive == "options" {
+            while pos < line.len {
+                let opt = dns_word(line,pos);
+                if opt.len == 0 { break; }
+                if opt.len <= 6 || opt[..6] != "ndots:" { continue; }
+                var n: i64 = 0;
+                for b in opt[6..] {
+                    if b < '0' || b > '9' { n = -1; break; }
+                    n = 10*n+(b as i64)-48;
+                    if n > 15 { n = 15; }
+                }
+                if n >= 0 { ndots = n; }
+            }
+        }
+    }
+    let suffixes = config[first..last];
+    var tried_bare = absolute || dots >= ndots;
+    if tried_bare {
+        if !dns_candidate(host,config,port,r,until) || absolute || r.answers.len != 0 { return; }
+    }
+    var pos: i64 = 0;
+    var candidate: u8[..253] = "";
+    // Limit expansion of a local resolver configuration, including when
+    // the configured server responds immediately to every candidate.
+    for _ in 32 {
+        let word = dns_word(suffixes,pos);
+        if word.len == 0 || clock_ns() >= until { break; }
+        let suffix = word[..if word[word.len-1] == '.' { word.len-1 } else { word.len }];
+        if suffix.len == 0 {
+            if tried_bare { continue; }
+            tried_bare = true;
+            if !dns_candidate(host,config,port,r,until) || r.answers.len != 0 { return; }
+            continue;
+        }
+        if host.len+1+suffix.len > 253 { continue; }
+        candidate.clear();
+        candidate.append(host);
+        candidate.push('.');
+        candidate.append(suffix);
+        if !dns_candidate(candidate,config,port,r,until) || r.answers.len != 0 { return; }
+    }
+    if !tried_bare { let _ = dns_candidate(host,config,port,r,until); }
 }
 
 fn lookup_host(name: const u8[:], r: Resolver&, deadline: i64 = 9223372036854775807) {
@@ -365,7 +441,7 @@ fn lookup_host(name: const u8[:], r: Resolver&, deadline: i64 = 9223372036854775
     if read_file("/etc/hosts",data) && data.len <= 1048576 { hosts_lookup(host,data,r); }
     if r.answers.len != 0 { return; }
     data.clear();
-    if read_file("/etc/resolv.conf",data) && data.len <= 65536 { dns_servers(host,data,53,r,deadline); }
+    if read_file("/etc/resolv.conf",data) && data.len <= 65536 { dns_servers(name,data,53,r,deadline); }
 }
 
 fn net_allowed(ctx: const Preview2&, addr: const u8[:]) -> bool {

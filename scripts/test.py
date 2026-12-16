@@ -239,11 +239,25 @@ def test_resolver(elf: Path) -> None:
                             stream.sendall(size[1:] + response[:8])
                             if name == b"retrial":
                                 stream.sendall(response[8:])
+                # Linux resolver order with ndots:2. An absolute name
+                # skips search and an NXDOMAIN tries the next suffix.
+                for host, found in (("api.missing.test", False), ("api.second.test", True),
+                                    ("api.team.missing.test", False), ("api.team.second.test", True),
+                                    ("api.team.test", True), ("api", False),
+                                    ("missing.missing.test", False), ("missing.second.test", False),
+                                    ("missing", True), ("host.last.test", True)):
+                    labels = b"".join(bytes([len(s)]) + s.encode() for s in host.split("."))
+                    for kind in (1, 28):
+                        query, peer = server.recvfrom(512)
+                        assert query[12:] == labels + struct.pack("!BHH", 0, kind, 1), (host, query)
+                        header = struct.pack("!HHHHH", 0x8180 if found else 0x8183, 1, int(found and kind == 1), 0, 0)
+                        answer = bytes.fromhex("c00c000100010000003c00047f000001") if found and kind == 1 else b""
+                        server.sendto(query[:2] + header + query[12:] + answer, peer)
                 assert proc.wait(timeout=5) == 0
             finally:
                 if proc.poll() is None:
                     proc.kill()
-    print("  [PASS] Host aliases, lookup grants, loopback DNS A, AAAA, CNAME, duplicates, TCP fallback, short frames and NXDOMAIN")
+    print("  [PASS] Host aliases, lookup grants, loopback DNS A, AAAA, CNAME, duplicates, TCP fallback, short frames, search suffixes, ndots and NXDOMAIN")
 
 
 def test_preview2_network(tmp: Path, goosew: str, bootstrap: str) -> None:
