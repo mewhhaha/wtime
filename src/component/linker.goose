@@ -110,7 +110,25 @@ struct Adapter {
     options: CanonOptions,
 }
 
+// Parent at a cooperative guest-to-guest canonical boundary. The
+// runtime keeps checked stack prefixes and each native module's stack
+// in place. A child only owns the suffix above these watermarks.
+struct ParkedLift {
+    stack: i64 = 0,
+    frames: i64 = 0,
+    locals: i64 = 0,
+    labels: i64 = 0,
+    active: i64 = -1,
+    poll: wwasi::NativePoll = wwasi::NativePoll {},
+    sync_lift: i64 = -1,
+    sync_mark: i64 = 0,
+    lower: PendingLower = PendingLower {},
+}
+
 struct PendingLower {
+    child: bool = false,
+    ready: bool = false,
+    value: ComponentVal = ComponentVal {},
     adapter: i64 = -1,
     first: i64 = 0,
     mark: i64 = 0,
@@ -135,6 +153,9 @@ struct TaskFrame {
 }
 
 struct Subtask {
+    saved: SavedValue = SavedValue {},
+    scheduled: bool = false,
+    deadline: i64 = 0,
     scope: i64 = 0,
     handle: u32 = 0,
     set: u32 = 0,
@@ -225,6 +246,7 @@ struct Channel {
 // one linker can be reused with multiple Stores. Each instance retains its
 // own resolved types, core function addresses and interface export groups.
 root struct ComponentLinker {
+    store_bound: bool = false,
     names: u8[>..] = [],
     members: Binding[>..] = [],
     groups: i64 = 0,
@@ -240,6 +262,7 @@ root struct ComponentLinker {
 // Ownership changes become permanent when control passes to the callee.
 // Loans remain active until it returns, including during reentrant calls.
 struct Transfer {
+    queue: i64 = -1,
     channel: i64 = -1,
     context: bool = false,
     scope: i64 = 0,
@@ -316,6 +339,12 @@ struct NativeStructField {
 }
 
 root struct ComponentInstance {
+    context_imports: i64 = -1,
+    context_exports: i64[>..] = [],
+    context_engine: u64 = 0,
+    context_next_image: i64 = 0,
+    context_failed: bool = false,
+
     native_modules: NativeModule[>..] = [],
     native_funcs: NativeExport[>..] = [],
     native_data: u8[>..] = [],
@@ -374,8 +403,9 @@ root struct ComponentInstance {
     declaring_scope: i64 = 0,
     backpressure: u32 = 0,
     objects: AsyncObject[>..] = [],
-    debug_bytes: u8[>..] = [],
+    debug_bytes: u8[>..<] = [],
     events: WaitEvent[>..] = [],
+    polling_children: bool = false,
     subtasks: Subtask[>..] = [],
     waiting: WaitTarget = WaitTarget {},
     cooperative: bool = false,
@@ -390,12 +420,13 @@ root struct ComponentInstance {
     host_poll: i64 = 0,
     host_token: u64 = 0,
     lower: PendingLower = PendingLower {},
+    parents: ParkedLift[>..] = [],
     tasks: TaskFrame[>..] = [],
     sync_slots: u32[2] = [0; 2],
     channels: Channel[>..] = [],
     channel_bytes: u8[>..<] = [],
     stream_items: StreamItem[>..] = [],
-    future_values: ComponentVal[>..] = [],
+    future_values: ComponentVal[>..<] = [],
     future_bytes: u8[>..<] = [],
     async_scopes: AsyncScope[>..] = [],
     live_handles: i64 = 0,
@@ -403,6 +434,7 @@ root struct ComponentInstance {
     next_buffer_token: u64 = 1,
     buffer_wakers: BufferWaker[>..] = [],
     transfers: Transfer[>..] = [],
+    pending_moves: Transfer[>..] = [],
     arguments: ComponentVal[>..] = [],
     children: ComponentVal[>..] = [],
     bytes: u8[>..] = [],
@@ -426,6 +458,7 @@ fn canon_error(msg: const u8[:]) -> ComponentError {
 }
 
 fn copy_linker(src: const ComponentLinker&, dst: ComponentLinker&) {
+    dst.store_bound = src.store_bound;
     dst.groups = src.groups;
     dst.names.append(src.names);
     dst.members.append(src.members);

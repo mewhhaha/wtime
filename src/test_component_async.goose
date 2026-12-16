@@ -740,6 +740,62 @@ fn saved_futures(eng: wrt::Engine&) {
           inst.future_bytes.len == 0,"retained payload");
 }
 
+fn scheduled_children() {
+    var l = wcomp::ComponentLinker {};
+    var resources = wcomp::ResourceTable {};
+    var inst = wcomp::ComponentInstance { bindings: l, resources: resources, .. };
+    l.fields.push(wcomp::TypeField { ty: wcomp::STRING, .. });
+    let tuple = wcomp::intern_type(l,wcomp::RuntimeType { tag: 0x6f, end: 1, .. });
+    let a, ea = wcomp::schedule_subtask(inst,1);
+    let b, eb = wcomp::schedule_subtask(inst,2);
+    let c, ec = wcomp::schedule_subtask(inst,3);
+    success(ea); success(eb); success(ec);
+    check(a == b && b == c,"independent subtask ID spaces");
+    var slow: i64 = 0;
+    var late: u32 = 0;
+    var seen: i64 = 0;
+    fn poll(scope: i64, id: u32, result: wcomp::ComponentVal&) -> i64, wcomp::ComponentError {
+        seen += 1;
+        if scope == 1 {
+            slow += 1;
+            if slow == 1 {
+                let _, cancel = wcomp::cancel_subtask(inst,3,c);
+                success(cancel);
+                success(wcomp::drop_subtask(inst,3,c));
+                let fresh, start = wcomp::schedule_subtask(inst,4);
+                success(start);
+                late = fresh;
+                return 100,wcomp::ComponentError {};
+            }
+        }
+        check(scope == 1 || scope == 2 || scope == 4,"cancelled child was polled");
+        let text = if scope == 1 { "slow" } else if scope == 2 { "fast" } else { "late" };
+        result = wcomp::ComponentVal { ty: tuple, first: inst.children.len, length: 1, .. };
+        inst.children.push(wcomp::ComponentVal { ty: wcomp::STRING, bits: inst.bytes.len as u64, length: text.len, .. });
+        inst.bytes.append(text);
+        return -1,wcomp::ComponentError {};
+    }
+    let turn, first = wcomp::poll_subtasks(inst,0,poll);
+    success(first);
+    check(turn == 0 && seen == 2 && late == c,"slot reuse must wait for next turn");
+    let due, next = wcomp::poll_subtasks(inst,5,poll);
+    success(next);
+    check(seen == 3 && due == 100 && inst.children.len == 0 && inst.bytes.len == 0,"sibling progress");
+    let done, end = wcomp::poll_subtasks(inst,100,poll);
+    success(end);
+    check(done == -1 && seen == 4,"timer wake");
+    success(wcomp::drop_subtask(inst,2,b));
+    let val, taken = wcomp::take_subtask_result(inst,1,a);
+    success(taken);
+    check(val.ty == tuple && inst.children[val.first].ty == wcomp::STRING && inst.bytes == "slow","retained child tuple");
+    let other, delivered = wcomp::take_subtask_result(inst,4,late);
+    success(delivered);
+    check(other.ty == tuple && inst.bytes == "slowlate" && inst.children[other.first].bits == 4,"child compaction");
+    success(wcomp::drop_subtask(inst,1,a));
+    success(wcomp::drop_subtask(inst,4,late));
+    check(inst.live_handles == 0 && inst.future_bytes.len == 0 && inst.future_values.len == 0,"child storage reclaimed");
+}
+
 fn main() {
     var pool = wdec::Module {};
     var eng = wrt::Engine { pool: pool, .. };
@@ -754,6 +810,7 @@ fn main() {
     let native = argv[1] == "--allow-precompiled";
     let offset = if native { 1 } else { 0 };
     check(argv.len == 25+offset,"expected twenty-four fixtures");
+    scheduled_children();
     if !native { channel_tests(eng); drop_hook_tests(); saved_futures(eng); }
     exercise(eng,argv[1+offset],0,native);
     for i in 1..25 { exercise(eng,argv[i+offset],i,native); }

@@ -2,6 +2,7 @@ namespace wcomp;
 
 import component.linker;
 import component.error;
+import component.objects;
 
 // The caller reclaims its value and byte arenas when the import returns.
 // Use offsets relative to the retained root so forwarding and compaction
@@ -107,6 +108,12 @@ fn release_payload(inst: ComponentInstance&, saved: SavedValue) {
                 inst.stream_items[i].saved.bytes -= saved.length;
             }
         }
+        for i in inst.subtasks.len {
+            if inst.subtasks[i].saved.first > saved.first {
+                inst.subtasks[i].saved.first -= saved.count;
+                inst.subtasks[i].saved.bytes -= saved.length;
+            }
+        }
         for i in inst.channels.len {
             if inst.channels[i].saved.first > saved.first {
                 inst.channels[i].saved.first -= saved.count;
@@ -144,6 +151,14 @@ fn erase_stream_items(inst: ComponentInstance&, index: i64, skip: i64, n: i64) {
             span.length += next.saved.length;
             left -= 1;
             i += 1;
+        }
+        // Delivery cloned these into the destination scope. Cancellation
+        // and reader close take the same path without making a copy.
+        for j in span.first..span.first+span.count {
+            let item_value = inst.future_values[j];
+            if item_value.ty == ERROR_CONTEXT {
+                let _ = drop_object(inst,HOST_CONTEXT_SCOPE,item_value.bits as u32,false);
+            }
         }
         release_payload(inst,span);
     }

@@ -58,10 +58,22 @@ fn subtask_state(inst: const ComponentInstance&, scope: i64, handle: u32) -> u32
     return inst.subtasks[i].state, ComponentError {};
 }
 
+fn subtask_name(state: u32) -> const u8[:] {
+    if state == SUBTASK_STARTING { return "Starting"; }
+    if state == SUBTASK_STARTED { return "Started"; }
+    if state == SUBTASK_RETURNED { return "Returned"; }
+    if state == SUBTASK_START_CANCELLED { return "StartCancelled"; }
+    return "ReturnCancelled";
+}
+
 fn start_subtask(inst: ComponentInstance&, scope: i64, handle: u32) -> ComponentError {
     let i = subtask_index(inst, scope, handle);
     if i < 0 { return invalid_subtask(handle); }
-    if inst.subtasks[i].state != SUBTASK_STARTING { return component_error(ComponentErrorKind.Resource, "subtask already started or resolved"); }
+    if inst.subtasks[i].state != SUBTASK_STARTING {
+        var msg: u8[..128] = "";
+        format(msg,"cannot start subtask ",handle," in state ",subtask_name(inst.subtasks[i].state));
+        return component_error(ComponentErrorKind.Resource,msg);
+    }
     subtask_event(inst, i, SUBTASK_STARTED);
     return ComponentError {};
 }
@@ -69,12 +81,18 @@ fn start_subtask(inst: ComponentInstance&, scope: i64, handle: u32) -> Component
 fn complete_subtask(inst: ComponentInstance&, scope: i64, handle: u32, value: ComponentVal) -> ComponentError {
     let i = subtask_index(inst, scope, handle);
     if i < 0 { return invalid_subtask(handle); }
-    if inst.subtasks[i].state >= SUBTASK_RETURNED { return component_error(ComponentErrorKind.Resource, "subtask already resolved"); }
-    // A subtask outlives the transient canonical argument and child arenas.
-    if value.first >= 0 || value.ty == STRING || value.ty >= 128 || value.pending {
-        return canon_error("unsupported subtask result");
+    if inst.subtasks[i].state >= SUBTASK_RETURNED {
+        var msg: u8[..128] = "";
+        format(msg,"cannot complete subtask ",handle," already in terminal state ",subtask_name(inst.subtasks[i].state));
+        return component_error(ComponentErrorKind.Resource,msg);
     }
-    inst.subtasks[i].result = value;
+    if value.pending { return canon_error("subtask result is still pending"); }
+    // A subtask outlives the transient canonical argument and child arenas.
+    if value.first >= 0 || value.ty == STRING || byte_list(inst.bindings,value.ty) {
+        let saved, err = retain_payload(inst,value);
+        if err.kind != ComponentErrorKind.None { return err; }
+        inst.subtasks[i].saved = saved;
+    } else { inst.subtasks[i].result = value; }
     subtask_event(inst, i, SUBTASK_RETURNED);
     return ComponentError {};
 }
@@ -82,6 +100,13 @@ fn complete_subtask(inst: ComponentInstance&, scope: i64, handle: u32, value: Co
 fn take_subtask_result(inst: ComponentInstance&, scope: i64, handle: u32) -> ComponentVal, ComponentError {
     let i = subtask_index(inst, scope, handle);
     if i < 0 { return ComponentVal {}, invalid_subtask(handle); }
+    let saved = inst.subtasks[i].saved;
+    if saved.count != 0 {
+        let root = restore_payload(inst,saved);
+        inst.subtasks[i].saved = SavedValue {};
+        release_payload(inst,saved);
+        return root,ComponentError {};
+    }
     let value = inst.subtasks[i].result;
     inst.subtasks[i].result = ComponentVal {};
     return value, ComponentError {};
@@ -112,7 +137,9 @@ fn drop_subtask(inst: ComponentInstance&, scope: i64, handle: u32) -> ComponentE
         return component_error(ComponentErrorKind.Resource, msg);
     }
     let _ = remove_events(inst.events, scope, handle);
+    let saved = inst.subtasks[i].saved;
     inst.subtasks[i] = Subtask {};
+    if saved.count != 0 { release_payload(inst,saved); }
     inst.live_handles -= 1;
     return ComponentError {};
 }

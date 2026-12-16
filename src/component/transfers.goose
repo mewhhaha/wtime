@@ -119,6 +119,35 @@ fn finish_transfers(inst: ComponentInstance&, base: i64, rollback: bool) {
     }
 }
 
+// A guest can stage exactly one item. Keep its ownership journal
+// separate from nested calls until a read commits it or either peer
+// cancels. Error contexts are copies managed by the retained payload.
+fn stage_moves(inst: ComponentInstance&, index: i64, base: i64) {
+    for j in base..inst.transfers.len {
+        var t = inst.transfers[j];
+        if !t.context {
+            t.queue = index;
+            inst.pending_moves.push(t);
+        }
+    }
+}
+
+fn settle_moves(inst: ComponentInstance&, index: i64, rollback: bool) {
+    let base = inst.transfers.len;
+    var out: i64 = 0;
+    for i in inst.pending_moves.len {
+        let t = inst.pending_moves[i];
+        if t.queue == index {
+            if rollback { inst.transfers.push(t); }
+        } else {
+            inst.pending_moves[out] = t;
+            out += 1;
+        }
+    }
+    inst.pending_moves.resize(out,Transfer { .. });
+    finish_transfers(inst,base,rollback);
+}
+
 fn take_destructor<H>(pending: PendingDtor) -> ComponentError {
     let event = ComponentHostCall { id: pending.callback.id, destructor: pending };
     let args: ComponentVal[0] = [];

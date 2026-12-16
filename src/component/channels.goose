@@ -173,6 +173,7 @@ fn erase_bytes(inst: ComponentInstance&, index: i64, first: i64, n: i64) {
 
 fn discard_staged(inst: ComponentInstance&, index: i64) {
     let ch = inst.channels[index];
+    if stream_width(inst,index) == 0 { settle_moves(inst,index,ch.staged != 0); }
     erase_bytes(inst, index, ch.first+ch.length, ch.staged);
     inst.channels[index].staged_owner = 0;
     inst.channels[index].staged = 0;
@@ -374,6 +375,7 @@ fn readable_bytes(ch: Channel) -> i64 {
 fn finish_stream_read(inst: ComponentInstance&, index: i64, n: i64) {
     if inst.channels[index].length == 0 {
         // A zero-capacity stream delivers directly from the staged write.
+        if stream_width(inst,index) == 0 { settle_moves(inst,index,false); }
         discard_staged(inst, index);
         notify_writer(inst, index, ((n/queue_stride(inst, index)) as u32)<<4);
     } else { consume_bytes(inst, index, n); }

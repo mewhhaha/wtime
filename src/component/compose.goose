@@ -22,6 +22,8 @@ struct SocketPort {
 }
 
 struct ChildComponent {
+    named: bool = false,
+    label: wtype::Span = wtype::Span { 0,0 },
     raw: wtype::Span,
     inputs: wtype::Span,
     outputs: wtype::Span,
@@ -31,6 +33,9 @@ struct ChildComponent {
 }
 
 root struct Composer {
+    root_id: i64 = 0,
+    limits: ComponentLimits = ComponentLimits {},
+    names: u8[>..] = [],
     raw: u8[>..] = [],
     children: ChildComponent[>..] = [],
     inputs: SocketPort[>..] = [],
@@ -39,12 +44,12 @@ root struct Composer {
 }
 
 fn add_component(g: Composer&, raw: const u8[:]) -> wtype::Error {
-    let limits = ComponentLimits {};
+    let limits = g.limits;
     if raw.len > limits.max_component_bytes-g.raw.len || g.children.len >= limits.max_sections {
         return wtype::err_new(wtype::ErrorKind.ResourceLimit,"component composition exceeds limits");
     }
     var c = Component {};
-    let e = decode_and_validate(raw,c);
+    let e = decode_and_validate(raw,c,limits);
     if !wtype::err_is_ok(e) { return e; }
     let base = g.raw.len;
     let id = g.children.len;
@@ -92,6 +97,114 @@ fn match_port(g: const Composer&, ports: const SocketPort[:], span: wtype::Span,
     return fallback;
 }
 
+fn child_name(g: const Composer&, id: i64) -> const u8[:] {
+    let span = g.children[id].label;
+    return g.names[span.start..span.end];
+}
+
+fn lookup_child(g: const Composer&, name: const u8[:]) -> i64 {
+    for node,i in g.children {
+        if node.named && child_name(g,i) == name { return i; }
+    }
+    return -1;
+}
+
+fn unknown_child(name: const u8[:]) -> wtype::Error {
+    var msg: u8[>..] = [];
+    format(msg,"unknown component '",name,"' in composer");
+    return wtype::err_new(wtype::ErrorKind.Link,msg);
+}
+
+fn add_named_component(g: Composer&, name: const u8[:], raw: const u8[:]) -> wtype::Error {
+    if lookup_child(g,name) >= 0 {
+        var msg: u8[>..] = [];
+        format(msg,"duplicate component name '",name,"' in composer");
+        return wtype::err_new(wtype::ErrorKind.Link,msg);
+    }
+    let id = g.children.len;
+    let err = add_component(g,raw);
+    if !wtype::err_is_ok(err) { return err; }
+    let start = g.names.len;
+    g.names.append(name);
+    g.children[id].label = wtype::Span { start,g.names.len };
+    g.children[id].named = true;
+    return wtype::err_ok();
+}
+
+fn set_root(g: Composer&, name: const u8[:]) -> wtype::Error {
+    let id = lookup_child(g,name);
+    if id < 0 { return unknown_child(name); }
+    g.root_id = id;
+    return wtype::err_ok();
+}
+
+fn wire(g: Composer&, consumer: const u8[:], input: const u8[:],
+    provider: const u8[:], output: const u8[:]) -> wtype::Error {
+    let src = lookup_child(g,consumer);
+    if src < 0 { return unknown_child(consumer); }
+    let dst = lookup_child(g,provider);
+    if dst < 0 { return unknown_child(provider); }
+    var msg: u8[>..] = [];
+    if src == dst {
+        format(msg,"component '",consumer,"' cannot wire an import to itself");
+    } else {
+        let i = match_port(g,g.inputs,g.children[src].inputs,input,0);
+        if i < 0 {
+            format(msg,"component '",consumer,"' has no import matching '",input,"'");
+        } else if g.inputs[i].sort >= 128 {
+            format(msg,"cannot wire core-sort import '",port_name(g,g.inputs[i]),"' across component composition boundary");
+        } else {
+            let sort = g.inputs[i].sort;
+            let j = match_port(g,g.outputs,g.children[dst].outputs,output,sort);
+            if j >= 0 {
+                g.inputs[i].wired = j;
+                return wtype::err_ok();
+            }
+            let kind = if sort == 1 { "Func" } else if sort == 2 { "Value" } else if sort == 3 { "Type" }
+                else if sort == 4 { "Component" } else { "Instance" };
+            format(msg,"component '",provider,"' has no ",kind," export matching '",output,"'");
+        }
+    }
+    return wtype::err_new(wtype::ErrorKind.Link,msg);
+}
+
+fn plug_ports(g: Composer&, consumer: i64, provider: i64) -> i64 {
+    let span = g.children[consumer].inputs;
+    var count: i64 = 0;
+    for i in span.start..span.end {
+        let p = g.inputs[i];
+        if p.wired >= 0 || p.sort >= 128 { continue; }
+        let target = match_port(g,g.outputs,g.children[provider].outputs,port_name(g,p),p.sort);
+        if target >= 0 {
+            g.inputs[i].wired = target;
+            count += 1;
+        }
+    }
+    return count;
+}
+
+fn plug(g: Composer&, consumer: const u8[:], provider: const u8[:]) -> i64, wtype::Error {
+    let src = lookup_child(g,consumer);
+    if src < 0 { return 0,unknown_child(consumer); }
+    let dst = lookup_child(g,provider);
+    if dst < 0 { return 0,unknown_child(provider); }
+    if src == dst {
+        var msg: u8[>..] = [];
+        format(msg,"component '",consumer,"' cannot plug into itself");
+        return 0,wtype::err_new(wtype::ErrorKind.Link,msg);
+    }
+    return plug_ports(g,src,dst),wtype::err_ok();
+}
+
+fn chain_interface(g: Composer&, name: const u8[:], stages: const u8[:][:]) -> wtype::Error {
+    if stages.len < 2 { return wtype::err_new(wtype::ErrorKind.Link,"chain_interface requires at least 2 component stages"); }
+    for i in 1..stages.len {
+        let err = wire(g,stages[i-1],name,stages[i],name);
+        if !wtype::err_is_ok(err) { return err; }
+    }
+    return wtype::err_ok();
+}
+
 // CLI dependencies are supplied consumer first. A named plug connects
 // just one interface. An unnamed plug fills every still-open matching port.
 fn plug_component(g: Composer&, requested: const u8[:]) -> bool {
@@ -108,47 +221,109 @@ fn plug_component(g: Composer&, requested: const u8[:]) -> bool {
             g.inputs[j].wired = target;
             return true;
         }
-        for j in imports.start..imports.end {
-            let p = g.inputs[j];
-            if p.wired >= 0 || p.sort >= 128 { continue; }
-            let target = match_port(g,g.outputs,span,port_name(g,p),p.sort);
-            if target >= 0 {
-                g.inputs[j].wired = target;
-                wired = true;
-            }
-        }
+        if plug_ports(g,id,provider) > 0 { wired = true; }
     }
     return wired;
 }
 
-// Mark reachable nodes, then select the earliest ready provider. Edges
-// always point to later CLI arguments, so reachability takes one pass.
-fn order_components(g: Composer&) -> bool {
-    if g.children.len == 0 { return false; }
+// Use registration order to break ties. A provider with several ports
+// feeding a single child contributes one dependency per connected port.
+fn ready_push(q: i64[>..]&, id: i64) {
+    var i = q.len;
+    q.push(id);
+    while i > 0 {
+        let parent = (i-1)/2;
+        if q[parent] < id { break; }
+        q[i] = q[parent];
+        i = parent;
+    }
+    q[i] = id;
+}
+
+fn ready_pop(q: i64[>..]&) -> i64 {
+    let first = q[0];
+    let last = q.pop();
+    if q.len == 0 { return first; }
+    var i: i64 = 0;
+    while i*2+1 < q.len {
+        var j = i*2+1;
+        if j+1 < q.len && q[j+1] < q[j] { j += 1; }
+        if q[j] >= last { break; }
+        q[i] = q[j];
+        i = j;
+    }
+    q[i] = last;
+    return first;
+}
+
+fn order_components(g: Composer&) -> wtype::Error {
+    let n = g.children.len;
+    if n == 0 { return wtype::err_new(wtype::ErrorKind.Link,"ComponentComposer has no components registered"); }
     g.order.clear();
-    for i in g.children.len {
-        g.children[i].reachable = i == 0;
+    var first: i64[>..] = [];
+    var next: i64[>..] = [];
+    var needs: i64[>..] = [];
+    var ready: i64[>..] = [];
+    first.resize(n,-1);
+    next.resize(g.inputs.len,-1);
+    needs.resize(n,0);
+    for p,i in g.inputs {
+        if p.wired < 0 { continue; }
+        let id = g.outputs[p.wired].owner;
+        needs[p.owner] += 1;
+        next[i] = first[id];
+        first[id] = i;
+    }
+    for i in n {
+        g.children[i].reachable = i == g.root_id;
         g.children[i].position = -1;
+        if needs[i] == 0 { ready_push(ready,i); }
     }
-    for p in g.inputs {
-        if p.wired >= 0 && g.children[p.owner].reachable { g.children[g.outputs[p.wired].owner].reachable = true; }
-    }
-    while g.children[0].position < 0 {
-        var next: i64 = -1;
-        for node,i in g.children {
-            if !node.reachable || node.position >= 0 { continue; }
-            var ready = true;
-            for k in node.inputs.start..node.inputs.end {
-                let t = g.inputs[k].wired;
-                if t >= 0 && g.children[g.outputs[t].owner].position < 0 { ready = false; break; }
-            }
-            if ready { next = i; break; }
+    while ready.len != 0 {
+        let id = ready_pop(ready);
+        g.order.push(id);
+        var edge = first[id];
+        while edge >= 0 {
+            let user = g.inputs[edge].owner;
+            needs[user] -= 1;
+            if needs[user] == 0 { ready_push(ready,user); }
+            edge = next[edge];
         }
-        if next < 0 { return false; }
-        g.children[next].position = g.order.len;
-        g.order.push(next);
     }
-    return true;
+    // Even disconnected cycles are invalid. Only prune after checking.
+    if g.order.len != n {
+        var msg: u8[>..] = [];
+        msg.append("dependency cycle detected among composed components: ");
+        var sep = false;
+        for i in n {
+            if needs[i] == 0 { continue; }
+            if sep { msg.append(" -> "); }
+            msg.append(child_name(g,i));
+            sep = true;
+        }
+        g.order.clear();
+        return wtype::err_new(wtype::ErrorKind.Link,msg);
+    }
+    for i in n {
+        let id = g.order[n-1-i];
+        if !g.children[id].reachable { continue; }
+        let span = g.children[id].inputs;
+        for j in span.start..span.end {
+            let edge = g.inputs[j].wired;
+            if edge >= 0 { g.children[g.outputs[edge].owner].reachable = true; }
+        }
+    }
+    var kept: i64 = 0;
+    for i in n {
+        let id = g.order[i];
+        if g.children[id].reachable {
+            g.children[id].position = kept;
+            g.order[kept] = id;
+            kept += 1;
+        }
+    }
+    g.order.resize(kept,0);
+    return wtype::err_ok();
 }
 
 fn port_label(g: const Composer&, out: u8[>..]&, p: SocketPort, external: bool) {
@@ -211,7 +386,7 @@ fn wrapper_imports(g: Composer&, out: u8[>..]&, indices: i64[:]) -> wtype::Error
                 } else if desc.index >= 0 {
                     if !indexed {
                         let raw = g.children[id].raw;
-                        let err = decode_component(g.raw[raw.start..raw.end],c);
+                        let err = decode_component(g.raw[raw.start..raw.end],c,g.limits);
                         if !wtype::err_is_ok(err) { return err; }
                         index_types(c,span.start,external,types);
                         indexed = true;
@@ -257,7 +432,8 @@ fn wrapper_alias(g: const Composer&, aliases: u8[>..]&, p: SocketPort) {
 }
 
 fn compose_bytes(g: Composer&, out: u8[>..]&) -> wtype::Error {
-    if !order_components(g) { return wtype::err_new(wtype::ErrorKind.Link,"invalid component dependency graph"); }
+    let ordered = order_components(g);
+    if !wtype::err_is_ok(ordered) { return ordered; }
     out.clear();
     out.append("\x00asm\x0d\x00\x01\x00");
     for id in g.order {
@@ -306,7 +482,7 @@ fn compose_bytes(g: Composer&, out: u8[>..]&) -> wtype::Error {
     }
     aliases.clear();
     data.clear();
-    let exports = g.children[0].outputs;
+    let exports = g.children[g.root_id].outputs;
     for i in exports.start..exports.end {
         let p = g.outputs[i];
         if p.sort >= 128 { return wtype::err_new(wtype::ErrorKind.Link,"cannot re-export core sort"); }
@@ -320,5 +496,26 @@ fn compose_bytes(g: Composer&, out: u8[>..]&) -> wtype::Error {
     wrapper_section(out,6,exports.end-exports.start,aliases);
     wrapper_section(out,11,exports.end-exports.start,data);
     var c = Component {};
-    return decode_and_validate(out,c);
+    return decode_and_validate(out,c,g.limits);
+}
+
+// A plan owns its ordered names so a caller can rewire and reuse the
+// composer while retaining the metadata for an earlier binary.
+root struct ComposedComponentPlan {
+    bytes: u8[>..] = [],
+    names: u8[>..] = [],
+    ordered_components: wtype::Span[>..] = [],
+}
+
+fn compose_plan(g: Composer&, plan: ComposedComponentPlan&) -> wtype::Error {
+    plan.names.clear();
+    plan.ordered_components.clear();
+    let err = compose_bytes(g,plan.bytes);
+    if !wtype::err_is_ok(err) { plan.bytes.clear(); return err; }
+    for id in g.order {
+        let start = plan.names.len;
+        plan.names.append(child_name(g,id));
+        plan.ordered_components.push(wtype::Span { start,plan.names.len });
+    }
+    return wtype::err_ok();
 }

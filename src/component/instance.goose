@@ -286,7 +286,7 @@ recursive fn eval_sections<H>(eng: wrt::Engine&, inst: ComponentInstance&, v: Co
                     let ty = runtime_type(inst, v, c, j);
                     if ty < 0 { return link_error("expected a resource type"); }
                     push_index(v, 3, ty);
-                } else if sec.id == 10 { err = apply_import(inst, v, c, it, imports, imports == 0, limits.max_type_depth); }
+                } else if sec.id == 10 { err = apply_import(inst, v, c, it, imports, imports == 0 || imports == inst.context_imports, limits.max_type_depth); }
                 else if sec.id == 11 {
                     let idx = lookup(v, it.sort, it.index);
                     if idx < 0 { return link_error("invalid export index"); }
@@ -317,6 +317,7 @@ fn read_component(bytes: const u8[:], c: Component&, limits: ComponentLimits) ->
 
 fn link_component<H>(eng: wrt::Engine&, store_id: u64, src: const ComponentLinker&, c: const Component&,
     inst: ComponentInstance&, limits: ComponentLimits, modules: const i64[:]) -> ComponentError {
+    if src.store_bound { return link_error("cannot copy Store-bound guest exports"); }
     inst.store_id = store_id;
     inst.limits = limits;
     inst.resources.max_handles = limits.max_resource_handles;
@@ -333,7 +334,7 @@ fn link_component<H>(eng: wrt::Engine&, store_id: u64, src: const ComponentLinke
 
 fn instantiate_component<H>(eng: wrt::Engine&, s: wrt::Store&, src: const ComponentLinker&, bytes: const u8[:],
     inst: ComponentInstance&, limits: ComponentLimits = ComponentLimits {}) -> ComponentError {
-    if inst.store_id != 0 || inst.bindings.members.len != 0 { return link_error("component instance already used"); }
+    if inst.context_engine != 0 || inst.store_id != 0 || inst.bindings.members.len != 0 { return link_error("component instance already used"); }
     if s.engine_id != eng.engine_id { return link_error("store belongs to another engine"); }
     var c = Component {};
     let e = read_component(bytes, c, limits);
@@ -343,7 +344,7 @@ fn instantiate_component<H>(eng: wrt::Engine&, s: wrt::Store&, src: const Compon
 
 fn instantiate_decoded<H>(eng: wrt::Engine&, s: wrt::Store&, src: const ComponentLinker&, c: const Component&,
     inst: ComponentInstance&, limits: ComponentLimits) -> ComponentError {
-    if inst.store_id != 0 || inst.bindings.members.len != 0 { return link_error("component instance already used"); }
+    if inst.context_engine != 0 || inst.store_id != 0 || inst.bindings.members.len != 0 { return link_error("component instance already used"); }
     if s.engine_id != eng.engine_id { return link_error("store belongs to another engine"); }
     let empty: i64[0] = [];
     return link_component(eng, s.store_id, src, c, inst, limits, empty) { kind, target, scope, it =>
@@ -398,6 +399,7 @@ fn compile_decoded_modules(eng: wrt::Engine&, pre: ComponentPre&) -> ComponentEr
 
 fn prelink_component(eng: wrt::Engine&, src: const ComponentLinker&, pre: ComponentPre&) -> ComponentError {
     if !pre.compiled || pre.engine_id != eng.engine_id { return link_error("component was not compiled by this engine"); }
+    if src.store_bound { return link_error("cannot prelink Store-bound guest exports"); }
     if pre.ready { return link_error("component plan already linked"); }
     var bindings = ComponentLinker {};
     var table = ResourceTable {};
@@ -445,7 +447,7 @@ fn prepare_component(eng: wrt::Engine&, src: const ComponentLinker&, bytes: cons
 fn instantiate_prepared<H>(eng: wrt::Engine&, s: wrt::Store&, pre: const ComponentPre&, inst: ComponentInstance&) -> ComponentError {
     if !pre.ready { return link_error("component plan is not ready"); }
     if pre.engine_id != eng.engine_id || s.engine_id != eng.engine_id { return link_error("component plan and store require the same engine"); }
-    if inst.store_id != 0 || inst.bindings.members.len != 0 { return link_error("component instance already used"); }
+    if inst.context_engine != 0 || inst.store_id != 0 || inst.bindings.members.len != 0 { return link_error("component instance already used"); }
     if pre.native_images.len != 0 {
         let mapped = native_modules(eng,inst,pre.native_bytes,pre.native_images,pre.native_order);
         if mapped.kind != ComponentErrorKind.None { release_native(inst); return mapped; }

@@ -419,10 +419,19 @@ fn write_stream_items(s: const wrt::Store&, inst: ComponentInstance&, index: i64
     let children = inst.children.len;
     let bytes = inst.bytes.len;
     for i in n {
+        let mark = inst.transfers.len;
         let v, lifted = lift_memory(inst,s,options,elem,ptr+((i*stride) as u64),inst.limits.max_type_depth);
         var err = lifted;
-        if err.kind == ComponentErrorKind.None && inst.transfers.len != base {
-            err = canon_error("unsupported stream handle transfer");
+        // Each error context is a fresh host clone, owned by this
+        // queue until consumed or discarded. Never retain a borrow.
+        if err.kind == ComponentErrorKind.None {
+            for j in mark..inst.transfers.len {
+                let t = inst.transfers[j];
+                if t.channel == index || (t.channel < 0 && !t.context && !t.owned) {
+                    err = canon_error("invalid stream handle transfer");
+                    break;
+                }
+            }
         }
         if err.kind == ComponentErrorKind.None {
             let saved, e = retain_payload(inst,v);
@@ -439,6 +448,8 @@ fn write_stream_items(s: const wrt::Store&, inst: ComponentInstance&, index: i64
             return 0,err;
         }
     }
+    if staged { stage_moves(inst,index,base); }
+    finish_transfers(inst,base,false);
     inst.buffered_items += n;
     if staged {
         inst.channels[index].staged = n;
@@ -459,6 +470,7 @@ recursive fn read_stream_items<H>(eng: wrt::Engine&, s: wrt::Store&, inst: Compo
     let stride = abi_layout(inst.bindings,channel_element(inst,ch.ty)).size;
     let children = inst.children.len;
     let bytes = inst.bytes.len;
+    let mark = inst.transfers.len;
     var copied: i64 = 0;
     for i in inst.stream_items.len {
         let item = inst.stream_items[i];
@@ -467,10 +479,14 @@ recursive fn read_stream_items<H>(eng: wrt::Engine&, s: wrt::Store&, inst: Compo
         let err = store_value(eng,s,inst,options,ptr+((copied*stride) as u64),v,inst.limits.max_type_depth,H);
         inst.children.resize(children,ComponentVal {});
         inst.bytes.resize(bytes,0);
-        if err.kind != ComponentErrorKind.None { return 0,err; }
+        if err.kind != ComponentErrorKind.None {
+            finish_transfers(inst,mark,true);
+            return 0,err;
+        }
         copied += 1;
         if copied == n { break; }
     }
+    finish_transfers(inst,mark,copied != n);
     if copied != n { return 0,canon_error("missing stream payload"); }
     finish_stream_read(inst,index,n);
     return (n as u32)<<4,ComponentError {};
@@ -606,21 +622,17 @@ recursive fn async_builtin<H>(eng: wrt::Engine&, s: wrt::Store&, inst: Component
     let index = find_channel(inst, a.target, handle, read, a.scope);
     if index < 0 { return component_error(ComponentErrorKind.Resource, "invalid stream or future handle"); }
     if action >= 5 {
-        if op < 21 { return close_stream(inst, index, read, H); }
+        if op < 21 {
+            if read && stream_width(inst,index) == 0 {
+                return close_item_reader(eng,s,inst,index,H);
+            }
+            return close_stream(inst, index, read, H);
+        }
         let ch = inst.channels[index];
         if read && ch.read.pending && !ch.delivered { return component_error(ComponentErrorKind.Resource, "cannot drop future readable handle while a read is pending"); }
         if !read && ch.rendezvous { return component_error(ComponentErrorKind.Resource, "cannot drop future writable handle while a write is pending"); }
-        if read && ch.ready && !ch.rendezvous {
-            inst.channels[index].read = WaitTarget {};
-            let bytes = inst.bytes.len;
-            let mark = inst.children.len;
-            let value, e = take_future(inst, index);
-            if e.kind != ComponentErrorKind.None { return e; }
-            close_endpoint(inst, index, true);
-            discard_result(eng, s, inst, value, inst.limits.max_type_depth, H);
-            inst.bytes.resize(bytes,0);
-            inst.children.resize(mark, ComponentVal {});
-        } else { close_endpoint(inst, index, read); }
+        if read { return close_future_reader(eng,s,inst,index,H); }
+        close_endpoint(inst, index, false);
         if !read && inst.channels[index].host != 0 && inst.channels[index].host_reads && inst.channels[index].reader != 0 {
             return pump_stream(inst, index, 0, H);
         }
@@ -837,10 +849,17 @@ recursive fn call_core<H>(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentInst
 recursive fn poll_native_core<H>(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentInstance&,
     address: u32, args: const wtype::Value[:], failure: wtype::Error) -> wrt::RunOutcome {
     var poll = inst.native_poll;
+    let parent = if inst.parents.len == 0 { ParkedLift {} } else { inst.parents[inst.parents.len-1] };
     if !poll.waiting {
         let valid = wrt::invocation_check(eng,s,address);
         if valid.kind == wrt::OutcomeKind.Error { return valid; }
-        if inst.native_depth != 0 || s.stack.len != 0 { return wrt::host_error("native Store is active"); }
+        if inst.native_depth != inst.parents.len || s.stack.len != parent.stack {
+            return wrt::host_error("native Store is active");
+        }
+        let target = s.funcs[address].host_id;
+        if target >= inst.native_funcs.len || inst.native_busy[inst.native_funcs[target].index] {
+            return wrt::host_error("native component is already active");
+        }
     }
     let id = s.funcs[address].host_id;
     fn host(k: u32, target: u32) -> wtype::Error {
@@ -849,7 +868,7 @@ recursive fn poll_native_core<H>(eng: wrt::Engine&, s: wrt::Store&, inst: Compon
     var err = wtype::err_ok();
     if poll.waiting {
         let empty: u8[0] = [];
-        err = drive_native_export(s,inst,id,0,-1,empty,poll,failure,host);
+        err = drive_native_export(s,inst,id,parent.stack,parent.active,empty,poll,failure,host);
     } else {
         poll.enabled = true;
         poll.address = address;
@@ -866,12 +885,12 @@ recursive fn poll_native_core<H>(eng: wrt::Engine&, s: wrt::Store&, inst: Compon
     }
     inst.native_poll = wwasi::NativePoll {};
     if !wtype::err_is_ok(err) {
-        s.stack.clear();
+        s.stack.resize(parent.stack,wtype::Value {});
         return wrt::stack_result(err);
     }
     let start = s.last_results.len;
-    for v in s.stack { s.last_results.push(v); }
-    s.stack.clear();
+    for v in s.stack[parent.stack..] { s.last_results.push(v); }
+    s.stack.resize(parent.stack,wtype::Value {});
     return wrt::RunOutcome { kind: wrt::OutcomeKind.Returned, results_start: start, results_len: s.last_results.len-start, .. };
 }
 
@@ -1102,7 +1121,7 @@ recursive fn invoke_component<H>(eng: wrt::Engine&, s: wrt::Store&, inst: Compon
     if f.options.asynchronous && inst.tasks.len >= 256 {
         return component_error(ComponentErrorKind.LimitExceeded, "async task nesting depth limit 256 exceeded");
     }
-    if inst.call_depth >= s.limits.max_call_depth { return canon_error("component call stack exhausted"); }
+    if inst.parents.len+inst.call_depth >= s.limits.max_call_depth { return canon_error("component call stack exhausted"); }
     var raw: wtype::Value[16] = [wtype::Value {}; 16];
     let base = inst.transfers.len;
     let width = abi_layout(inst.bindings, f.signature).flat;
@@ -1196,6 +1215,53 @@ fn drop_resource<H>(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentInstance&,
     return run_destructor(eng, s, inst, pending, H);
 }
 
+// A readable future nested in a discarded result can itself own a
+// delivered payload. Detach it before running any guest destructors.
+recursive fn close_future_reader<H>(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentInstance&, index: i64) -> ComponentError {
+    let ch = inst.channels[index];
+    if !ch.ready || ch.rendezvous {
+        close_endpoint(inst,index,true);
+        return ComponentError {};
+    }
+    inst.channels[index].read = WaitTarget {};
+    let bytes = inst.bytes.len;
+    let mark = inst.children.len;
+    let value, e = take_future(inst,index);
+    if e.kind != ComponentErrorKind.None { return e; }
+    close_endpoint(inst,index,true);
+    discard_result(eng,s,inst,value,inst.limits.max_type_depth,H);
+    inst.bytes.resize(bytes,0);
+    inst.children.resize(mark,ComponentVal {});
+    return ComponentError {};
+}
+
+// Detach committed leaves before invoking destructors. A callback can
+// reuse the channel slot or compact the payload arena. Blocked writes
+// still belong to their writer and close_endpoint rolls those back.
+recursive fn close_item_reader<H>(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentInstance&, index: i64) -> ComponentError {
+    let mark = inst.children.len;
+    var left = inst.channels[index].length;
+    for item in inst.stream_items {
+        if left == 0 { break; }
+        if item.channel != index { continue; }
+        for j in item.saved.first..item.saved.first+item.saved.count {
+            let v = inst.future_values[j];
+            if handle_kind(inst.bindings,v.ty) == 0x69 || channel_type(inst.bindings,v.ty) { inst.children.push(v); }
+        }
+        left -= 1;
+    }
+    let end = inst.children.len;
+    let err = close_stream(inst,index,true,H);
+    if err.kind == ComponentErrorKind.None {
+        for j in mark..end {
+            let v = inst.children[j];
+            discard_result(eng,s,inst,v,inst.limits.max_type_depth,H);
+        }
+    }
+    inst.children.resize(mark,ComponentVal {});
+    return err;
+}
+
 // A returned value belongs to the adapter until delivery succeeds. On
 // failure, first roll back partial transfers, then drop the restored owners.
 // Destructors can re-enter the guest, so retain indices instead of slices.
@@ -1206,6 +1272,14 @@ recursive fn discard_result<H>(eng: wrt::Engine&, s: wrt::Store&, inst: Componen
     if channel_type(inst.bindings, value.ty) {
         let i = find_channel(inst, value.ty, value.bits as! u32, true);
         if i >= 0 {
+            if ty.tag == 0x65 {
+                let _ = close_future_reader(eng,s,inst,i,H);
+                return;
+            }
+            if ty.tag == 0x66 && stream_width(inst,i) == 0 {
+                let _ = close_item_reader(eng,s,inst,i,H);
+                return;
+            }
             if ty.tag == 0x66 && inst.channels[i].drop_hook != 0 {
                 let _ = drop_stream_reader(inst, i, H);
                 return;
@@ -1489,14 +1563,29 @@ recursive fn drive_lower<H>(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentIn
     inst.lower = PendingLower {};
     var result = ComponentVal {};
     var e = ComponentError {};
-    if s.cancelled {
+    if state.ready {
+        result = state.value;
+    } else if inst.cooperative && !f.host && inst.call_depth == 1 && !s.cancelled &&
+        (adapter.options.asynchronous || inst.sync_lift >= 0) {
+        // Leave the caller immediately after the import. The next poll
+        // enters the child with an independent callback and host token.
+        inst.lower = state;
+        inst.lower.child = true;
+        inst.wake_ns = 0;
+        if adapter.options.asynchronous { s.stack.push(wtype::val_u32(2)); }
+        else if !adapter.indirect_result && sig.result != 0 {
+            s.stack.push(wtype::Value { kind: adapter.result_kind, .. });
+        }
+        s.pause_after_host = true;
+        return ComponentError {};
+    } else if s.cancelled {
         if state.token != 0 {
             let event = ComponentHostCall { id: f.address, poll: state.poll, token: state.token, .. };
             let _ = H(event, inst.arguments[first..], &result);
         }
         e = canon_error("execution cancelled");
     }
-    else if inst.cooperative && f.host && inst.call_depth == 1 && inst.native_depth <= 1 &&
+    else if inst.cooperative && f.host && inst.call_depth == 1 && inst.native_depth <= inst.parents.len+1 &&
         (adapter.options.asynchronous || inst.sync_lift >= 0) {
         let event = ComponentHostCall { id: f.address, poll: state.poll, token: state.token, .. };
         e = H(event, inst.arguments[first..], &result);

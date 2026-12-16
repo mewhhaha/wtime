@@ -1209,6 +1209,34 @@ int main(void) {
     print("  [PASS] wtime-aot (x64 exec + WASI + cdylib dlopen ABI 8 + cache + aarch64 + c + rust)")
 
 
+def check_composer(tmp, goosew, bootstrap, calls, harness):
+    # Rebuild the original wrappers with the captured child components.
+    # Register providers out of order and leave an unused graph attached.
+    composer = build_test(tmp, "composer", goosew, bootstrap)
+    inputs = []
+    for case, size, label in [
+        ("three_stage", 120, b"step"), ("three_stage", 210, b"api"), ("three_stage", 211, b"step"),
+        ("diamond", 110, b"svc"), ("diamond", 209, b"svc"),
+        ("diamond", 203, b"cyc/b"), ("diamond", 203, b"cyc/a"),
+    ]:
+        candidates = {bytes.fromhex(data) for name, _, data, _, verdict in calls
+                      if name.startswith("compose::tests::") and case in name and verdict.startswith("valid ")
+                      and len(data) == size * 2 and label in bytes.fromhex(data).split(b"demo:")[1 if size == 203 else 2 if size == 110 else -1]}
+        assert len(candidates) == 1, (case, size, label)
+        child = tmp / f"child-{len(inputs)}.wasm"
+        child.write_bytes(candidates.pop())
+        inputs.append(str(child))
+    outputs = [tmp / "chain.wasm", tmp / "diamond.wasm"]
+    run([str(composer), "--allow-files", str(tmp), "--", *inputs, *map(str, outputs)])
+    for path, key, size in zip(outputs, ("three_stage", "diamond"), (728, 519)):
+        wrappers = {bytes.fromhex(data) for name, _, data, _, verdict in calls
+                    if name.startswith("compose::tests::") and key in name and verdict.startswith("valid ")
+                    and len(data) == size * 2}
+        assert wrappers == {path.read_bytes()}, path
+        run([str(harness), "--allow-files", str(tmp), "--", str(path), path.stem])
+    print("  [PASS] Named graph order, pruning, rewiring, cycles and execution of both reconstructed wrappers")
+
+
 def test_component_execution(tmp: Path, goosew: str, bootstrap: str) -> None:
     # Each input is the original captured component, including any nested
     # guest modules. Identify it by test and bytes so missing cases fail.
@@ -1233,6 +1261,7 @@ def test_component_execution(tmp: Path, goosew: str, bootstrap: str) -> None:
         calls = json.load(f)["calls"]
     binary = tmp / "exec.component.wasm"
     harness = build_test(tmp, "instance", goosew, bootstrap)
+    check_composer(tmp, goosew, bootstrap, calls, harness)
     count = 0
     for name, size, scenarios in cases:
         candidates = {bytes.fromhex(data) for test, _, data, _, verdict in calls

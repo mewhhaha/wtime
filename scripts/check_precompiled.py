@@ -1160,6 +1160,8 @@ if __name__ == "__main__":
                                           debug / "wtime-run")
             canonical = check_canonical_calls(tmp, args.goosew, args.wtime_aot, debug / "wtime-run")
             check_component_references(tmp, debug.parent.parent, aggregates, canonical)
+            from check_component_chains import check_chains
+            check_chains(debug.parent.parent, tmp, args.bin_dir / "wtime-run", args.goosew, args.wtime_aot)
             check_native_async(tmp, build_linux_test(tmp, "component_async", args.goosew, args.wtime_aot),
                                debug / "wtime-run")
             check_concurrent_command(build_linux_test(tmp, "preview2_concurrent", args.goosew, args.wtime_aot),

@@ -200,7 +200,50 @@ fn import_errors() {
     println!("Rust matched both async import diagnostics in the interpreter and native host");
 }
 
+// Exercise the reference state table separately from the native guest
+// fixtures. Each scope has its own handle space, including after reuse.
+fn scoped_children_and_streams() {
+    use wtime_component::{AsyncResultCode, AsyncStateTable};
+    let mut t = AsyncStateTable::new(32, 8);
+    let [a, b, c, d] = std::array::from_fn(|_| t.new_instance());
+    let slow = t.subtask_new_in(a).unwrap();
+    let fast = t.subtask_new_in(b).unwrap();
+    let cancel = t.subtask_new_in(c).unwrap();
+    assert_eq!((slow, fast), (cancel, cancel));
+    t.subtask_start_in(a, slow).unwrap();
+    assert_eq!(t.subtask_cancel_in(c, cancel).unwrap(), 3);
+    t.subtask_drop_in(c, cancel).unwrap();
+    let late = t.subtask_new_in(d).unwrap();
+    assert_eq!(late, cancel);
+    let tuple = |s: &str| Some(ComponentVal::Tuple(vec![ComponentVal::String(s.into())]));
+    for (scope, handle, label) in [(b, fast, "fast"), (d, late, "late"), (a, slow, "slow")] {
+        if scope != a { t.subtask_start_in(scope, handle).unwrap(); }
+        t.subtask_complete_in(scope, handle, tuple(label)).unwrap();
+    }
+    t.subtask_drop_in(b, fast).unwrap();
+    for (scope, handle, label) in [(a, slow, "slow"), (d, late, "late")] {
+        assert_eq!(t.subtask_take_result_in(scope, handle).unwrap(), tuple(label));
+        assert_eq!(t.subtask_take_result_in(scope, handle).unwrap(), None);
+        t.subtask_drop_in(scope, handle).unwrap();
+    }
+
+    let context = t.error_context_new("queued").unwrap();
+    let pair = ComponentVal::Tuple(vec![ComponentVal::ErrorContext(context); 2]);
+    let ty = ValType::Tuple(vec![ValType::ErrorContext; 2]);
+    let (reader, writer) = t.stream_new_with_capacity(Some(ty), 2).unwrap();
+    assert_eq!(t.stream_write(writer, vec![pair.clone(); 2]).unwrap(), 32);
+    assert_eq!(t.stream_write(writer, vec![pair.clone()]).unwrap(), AsyncResultCode::BLOCKED);
+    assert_eq!(t.stream_cancel_write_with_items(writer).unwrap(), (2, vec![pair.clone()]));
+    assert_eq!(t.stream_read(reader, 1).unwrap(), (16, vec![pair.clone()]));
+    t.stream_drop_readable(reader).unwrap();
+    t.stream_drop_writable(writer).unwrap();
+    assert_eq!(t.error_context_debug_message(context).unwrap(), "queued");
+    t.error_context_drop(context).unwrap();
+    assert_eq!(t.buffered_items(), 0);
+}
+
 fn main() {
+    scoped_children_and_streams();
     import_errors();
     streams();
     task_resolutions(include_bytes!("task-void.wasm"), false);

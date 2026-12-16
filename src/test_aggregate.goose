@@ -154,6 +154,141 @@ fn stream_lifetime() {
           inst.live_handles == 0 && inst.buffered_items == 0,"channel release");
 }
 
+// Copy error contexts through a tuple-valued stream. Readers receive
+// independent handles even when the writer repeats the same source ID.
+fn reject(ev: wcomp::ComponentHostCall, args: const wcomp::ComponentVal[:], out: wcomp::ComponentVal&) -> wcomp::ComponentError {
+    exit(12);
+    return wcomp::ComponentError {};
+}
+
+fn stream_moves() {
+    var pool = wdec::Module {};
+    var eng = wrt::Engine { pool: pool, .. };
+    let _ = wrt::engine_init(eng,wtype::config_all_phase3());
+    var s = wrt::Store {};
+    wrt::store_init(s,eng);
+    let mem, em = wrt::store_create_memory(s,wtype::MemoryType { limits: wtype::Limits { min: 1, has_max: true, max: 1 }, .. });
+    check(wtype::err_is_ok(em) && mem.addr == 0,"move stream memory");
+    var l = wcomp::ComponentLinker {};
+    var resources = wcomp::ResourceTable {};
+    var inst = wcomp::ComponentInstance { bindings: l, resources: resources, .. };
+    let res = wcomp::fresh_resource_type_id();
+    wcomp::register_type(resources,res,"number",false);
+    let own = wcomp::intern_type(l,wcomp::RuntimeType { tag: 0x69, resource: res, .. });
+    l.fields.push(wcomp::TypeField { ty: own, .. });
+    let future = wcomp::intern_type(l,wcomp::RuntimeType { tag: 0x65, end: 1, .. });
+    l.fields.push(wcomp::TypeField { ty: own, .. });
+    l.fields.push(wcomp::TypeField { ty: future, .. });
+    let pair = wcomp::intern_type(l,wcomp::RuntimeType { tag: 0x6f, first: 1, end: 3, .. });
+    l.fields.push(wcomp::TypeField { ty: pair, .. });
+    let stream = wcomp::intern_type(l,wcomp::RuntimeType { tag: 0x66, first: 3, end: 4, .. });
+    let writer = wcomp::CanonOptions { scope: 7, memory: 0, .. };
+    let reader = wcomp::CanonOptions { scope: 9, memory: 0, .. };
+    for capacity in 2 {
+        let q, created = wcomp::new_bounded_stream(inst,stream,capacity);
+        success(created);
+        let f, fresh = wcomp::new_channel(inst,future,7);
+        success(fresh);
+        let orig = inst.channels[f].reader;
+        let h, source = wcomp::new_own(resources,res,91);
+        success(source);
+        let _ = wrt::mem_store_u32(s,0,0,h);
+        let _, bad = wcomp::write_stream_items(s,inst,q,writer,0,1);
+        check(bad.kind != wcomp::ComponentErrorKind.None && resources.handles.contains(h),"resource restored after invalid future");
+        let _ = wrt::mem_store_u32(s,0,4,orig);
+        if capacity == 0 {
+            let code, blocked = wcomp::write_stream_items(s,inst,q,writer,0,1);
+            success(blocked);
+            check(code == wcomp::CHANNEL_BLOCKED && !resources.handles.contains(h) &&
+                inst.pending_moves.len == 2,"hold staged transfers");
+            let _, cancelled = wcomp::cancel_channel(s,inst,q,false);
+            success(cancelled);
+            check(inst.channels[f].reader == orig && inst.channels[f].reader_scope == 7 &&
+                resources.handles.contains(h) && inst.pending_moves.len == 0,"restore cancelled pair");
+        }
+        let _, queued = wcomp::write_stream_items(s,inst,q,writer,0,1);
+        success(queued);
+        check(!resources.handles.contains(h),"old owner revoked");
+        if capacity == 0 {
+            let read, received = wcomp::read_stream_items(eng,s,inst,q,reader,32,1,reject);
+            success(received);
+            let owner, _ = wrt::mem_load_u32(s,0,32);
+            let endpoint, _ = wrt::mem_load_u32(s,0,36);
+            let value, ok = wcomp::rep(resources,res,owner);
+            success(ok);
+            check(read == 16 && value == 91 && inst.pending_moves.len == 0 && inst.channels[f].reader == endpoint &&
+                inst.channels[f].reader_scope == 9,"rendezvous committed both moves");
+            let _, dropped = wcomp::drop_handle(resources,res,owner);
+            success(dropped);
+            wcomp::close_endpoint(inst,f,true);
+        } else {
+            let other, extra = wcomp::new_own(resources,res,92);
+            success(extra);
+            let _, resolved = wcomp::resolve_future(inst,f,wcomp::ComponentVal { ty: own, bits: other as u64, .. });
+            success(resolved);
+        }
+        success(wcomp::close_item_reader(eng,s,inst,q,reject));
+        check(resources.handles.count == 0 && inst.channels[f].reader == 0,"close released queued owners");
+        wcomp::close_endpoint(inst,q,false);
+        wcomp::close_endpoint(inst,f,false);
+        check(inst.live_handles == 0 && inst.buffered_items == 0,"move stream released");
+    }
+}
+
+fn stream_contexts() {
+    var pool = wdec::Module {};
+    var eng = wrt::Engine { pool: pool, .. };
+    let _ = wrt::engine_init(eng,wtype::config_all_phase3());
+    var s = wrt::Store {};
+    wrt::store_init(s,eng);
+    let mem, em = wrt::store_create_memory(s,wtype::MemoryType { limits: wtype::Limits { min: 1, has_max: true, max: 1 }, .. });
+    check(wtype::err_is_ok(em) && mem.addr == 0,"context stream memory");
+    var l = wcomp::ComponentLinker {};
+    var resources = wcomp::ResourceTable {};
+    var inst = wcomp::ComponentInstance { bindings: l, resources: resources, .. };
+    for _ in 2 { l.fields.push(wcomp::TypeField { ty: wcomp::ERROR_CONTEXT, .. }); }
+    let pair = wcomp::intern_type(l,wcomp::RuntimeType { tag: 0x6f, end: 2, .. });
+    l.fields.push(wcomp::TypeField { ty: pair, .. });
+    let stream = wcomp::intern_type(l,wcomp::RuntimeType { tag: 0x66, first: 2, end: 3, .. });
+    let id, created = wcomp::new_bounded_stream(inst,stream,2);
+    success(created);
+    let h, source = wcomp::new_object(inst,7,false,"queued");
+    success(source);
+    let writer = wcomp::CanonOptions { scope: 7, memory: 0, .. };
+    let reader = wcomp::CanonOptions { scope: 9, memory: 0, .. };
+    for i in 3 { let _ = wrt::mem_store_u32(s,0,(4*i) as u64,h); }
+    let _, bad = wcomp::write_stream_items(s,inst,id,writer,0,2);
+    check(bad.kind != wcomp::ComponentErrorKind.None && inst.live_handles == 3 && inst.transfers.len == 0 &&
+          inst.stream_items.len == 0,"context rollback on invalid fourth field");
+    let _ = wrt::mem_store_u32(s,0,12,h);
+    let written, sent = wcomp::write_stream_items(s,inst,id,writer,0,2);
+    success(sent);
+    check(written == 32 && inst.live_handles == 7 && inst.transfers.len == 0,"queued contexts");
+    let staged, waiting = wcomp::write_stream_items(s,inst,id,writer,0,1);
+    success(waiting);
+    check(staged == wcomp::CHANNEL_BLOCKED && inst.live_handles == 9,"staged contexts");
+    let _, cancelled = wcomp::cancel_channel(s,inst,id,false);
+    success(cancelled);
+    success(wcomp::drop_object(inst,7,h,false));
+    check(inst.live_handles == 6,"released staged contexts");
+    inst.limits.max_resource_handles = 7;
+    let _, limited = wcomp::read_stream_items(eng,s,inst,id,reader,32,1,reject);
+    check(limited.kind != wcomp::ComponentErrorKind.None && inst.live_handles == 6 && inst.transfers.len == 0 &&
+        inst.stream_items.len == 2,"failed delivery rolls back the first clone");
+    inst.limits.max_resource_handles = 10;
+    let read, received = wcomp::read_stream_items(eng,s,inst,id,reader,32,1,reject);
+    success(received);
+    check(read == 16 && inst.live_handles == 6 && inst.transfers.len == 0,"one delivered tuple");
+    wcomp::close_endpoint(inst,id,true);
+    wcomp::close_endpoint(inst,id,false);
+    check(inst.live_handles == 2 && inst.debug_bytes == "queued","close drops queued copies");
+    for i in 2 {
+        let handle, _ = wrt::mem_load_u32(s,0,(32+4*i) as u64);
+        success(wcomp::drop_object(inst,9,handle,false));
+    }
+    check(inst.live_handles == 0 && inst.debug_bytes.len == 0,"last reader releases message");
+}
+
 fn isolation() {
     var l = wcomp::ComponentLinker {};
     var resources = wcomp::ResourceTable {};
@@ -364,6 +499,8 @@ fn exercise(path: const u8[:], n: i64, native: bool, guest: Guest) {
 fn main() {
     isolation();
     stream_lifetime();
+    stream_contexts();
+    stream_moves();
     let a = args();
     let native = a[1] == "--allow-precompiled";
     let at = if native { 2 } else { 1 };
