@@ -154,18 +154,29 @@ fn version_tag(bytes: u8[>..]&, tag: const u8[:]) {
 
 // Choose the expected target at the embedding boundary. The artifact
 // cannot select its own compatibility hash or enable foreign execution.
-enum StoreTarget { LinuxX64, LinuxA64 }
+enum StoreTarget { LinuxX64, LinuxA64, MacX64, MacA64, WindowsX64 }
 
 fn store_arch(target: StoreTarget) -> const u8[:] {
+    if target == StoreTarget.LinuxA64 || target == StoreTarget.MacA64 { return "aarch64"; }
+    return "x86_64";
+}
+
+fn store_os(target: StoreTarget) -> const u8[:] {
     match target {
-        LinuxX64 => "x86_64",
-        LinuxA64 => "aarch64",
+        LinuxX64 => "linux",
+        LinuxA64 => "linux",
+        MacX64 => "macos",
+        MacA64 => "macos",
+        WindowsX64 => "windows",
     }
 }
 
 fn store_compatibility(profile: StoreProfile, omit_version: bool = false,
                        inlines: const CrossModuleInline[:] = [], target: StoreTarget = StoreTarget.LinuxX64) -> u64 {
     var bytes: u8[>..] = [];
+    // Rust preserves the original Linux key even with a custom or omitted version.
+    let system = store_os(target);
+    if system != "linux" { version_tag(bytes,system); }
     version_tag(bytes,store_arch(target));
     binary::write_u32le(bytes,5);
     binary::write_u64le(bytes,1); // Some(Copying)
@@ -229,11 +240,13 @@ fn store_fingerprint(profile: StoreProfile, build_id: const u8[:], out: u8[>..]&
     b.append("0.15.0\x00");
     b.append(build_id);
     let arch = store_arch(target);
-    binary::write_u32le(b,(arch.len+6) as u32);
+    let system = store_os(target);
+    binary::write_u32le(b,(arch.len+1+system.len) as u32);
     b.append(arch);
-    b.append("-linux");
+    b.append("-");
+    b.append(system);
     binary::write_u64le(b,store_compatibility(profile,false,[],target));
-    if target == StoreTarget.LinuxA64 {
+    if arch == "aarch64" {
         b.append("a64-neon-v1");
     } else {
         b.append("x64-isa-v2");

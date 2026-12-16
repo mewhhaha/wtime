@@ -11,6 +11,9 @@ fn main() {
     if argv.len != 6 { exit(2); }
     var target = waot::StoreTarget.LinuxX64;
     if argv[5] == "aarch64-linux" { target = waot::StoreTarget.LinuxA64; }
+    else if argv[5] == "aarch64-macos" { target = waot::StoreTarget.MacA64; }
+    else if argv[5] == "x86_64-macos" { target = waot::StoreTarget.MacX64; }
+    else if argv[5] == "x86_64-windows" { target = waot::StoreTarget.WindowsX64; }
     else if argv[5] != "x86_64-linux" { exit(2); }
     var config: u8[>..] = [];
     var data: u8[>..] = [];

@@ -1,4 +1,4 @@
-"""Compare Goose .cwasm metadata with Rust on Linux x64 and ARM64."""
+"""Compare Goose .cwasm metadata with native Rust Store artifacts."""
 import argparse
 import hashlib
 import os
@@ -130,16 +130,42 @@ def reference_build_id(debug):
     return ids.pop()
 
 
+STORE_TARGETS = ("x86_64-linux", "aarch64-linux", "x86_64-macos", "aarch64-macos", "x86_64-windows")
+KINDS = {"p1": "core", "p2": "component 2", "p3": "component 2", "nested": "component 4"}
+PROFILES = ("", "fuel", "epoch", "spectre")
+
+
+def capture_images(folder, debug, *, prefix=()):
+    """Run on the source OS. Save the compiler identity independently of the test files."""
+    rust = debug / ("wtime-run.exe" if os.name == "nt" else "wtime-run")
+    folder.mkdir(exist_ok=True, parents=True)
+    with tempfile.TemporaryDirectory() as td:
+        nested = Path(td) / "nested.wasm"
+        nested.write_bytes(nested_component())
+        probe = Path(td) / "probe.cwasm"
+        subprocess.run([*prefix, rust, "compile", INPUTS / "p1.wasm", "-o", probe], check=True, timeout=30)
+        base = probe.read_bytes()
+        assert base.endswith(b"WTMS0003")
+        (folder / "config").write_bytes(reference_build_id(debug) + base[-24:-20])
+        for name in KINDS:
+            src = nested if name == "nested" else INPUTS / f"{name}.wasm"
+            for option in PROFILES:
+                flags = [f"--{option}"] if option else []
+                image = folder / f"{name}-{option or 'default'}.cwasm"
+                subprocess.run([*prefix, rust, "compile", *flags, src, "-o", image], check=True, timeout=30)
+
+
 def check(tmp, debug, elf, target="x86_64-linux", *, prefix=()):
-    rust = debug / "wtime-run"
+    folder = tmp / "local"
+    capture_images(folder, debug, prefix=prefix)
+    check_images(tmp, folder, elf, target, prefix=prefix, local_rust=debug / "wtime-run")
+
+
+def check_images(tmp, folder, elf, target, *, prefix=(), local_rust=None):
     profile = tmp / "profile"
+    profile.write_bytes((folder / "config").read_bytes())
     image = tmp / "input.cwasm"
     output = tmp / "output.cwasm"
-
-    def compile_image(src, option):
-        flags = [f"--{option}"] if option else []
-        subprocess.run([*prefix, rust, "compile", *flags, src, "-o", image], check=True, timeout=30)
-        return image.read_bytes()
 
     def inspect(data, option="", *, error=None, kind=None, expected=None, platform=target):
         image.write_bytes(data)
@@ -157,35 +183,29 @@ def check(tmp, debug, elf, target="x86_64-linux", *, prefix=()):
             else:
                 assert output.read_bytes() == (data if expected is None else expected)
 
-    # Read the selected CPU mask from a known local compiler invocation,
-    # independently of the files submitted to the metadata reader.
-    base = compile_image(INPUTS / "p1.wasm", "")
-    assert base.endswith(b"WTMS0003")
-    profile.write_bytes(reference_build_id(debug) + base[-24:-20])
-    nested = tmp / "nested.wasm"
-    nested.write_bytes(nested_component())
     images = {}
-    kinds = {"p1": "core", "p2": "component 2", "p3": "component 2", "nested": "component 4"}
-    for name, kind in kinds.items():
-        src = nested if name == "nested" else INPUTS / f"{name}.wasm"
-        for option in ("", "fuel", "epoch", "spectre"):
-            data = compile_image(src, option)
+    for name, kind in KINDS.items():
+        for option in PROFILES:
+            data = (folder / f"{name}-{option or 'default'}.cwasm").read_bytes()
             inspect(data, option, kind=kind)
             if not option:
                 images[name] = data
                 # Only execute byte-identical copies of the local compiler's two commands.
-                if name in ("p1", "p2"):
-                    run = subprocess.run([*prefix, rust, "--allow-precompiled", output],
+                if local_rust and name in ("p1", "p2"):
+                    run = subprocess.run([*prefix, local_rust, "--allow-precompiled", output],
                                          capture_output=True, timeout=30)
                     assert (run.returncode, run.stdout, run.stderr) == (
                         7 if name == "p1" else 0, f"hello-cwasm-{name}\n".encode(), b""), run
-    print(f"{target} reproduced 16 Rust .cwasm files byte for byte. Rust ran both rewritten commands.")
-
-    foreign = "x86_64-linux" if target == "aarch64-linux" else "aarch64-linux"
-    inspect(base, platform=foreign, error="serialized module version mismatch with Engine")
-    inspect(images["p2"], platform=foreign,
-            error="precompiled component bundle compatibility hash mismatch with Engine")
-    print(f"Both core and component metadata rejected for {foreign}")
+    print(f"{target} reproduced 16 Rust .cwasm files byte for byte")
+    if local_rust:
+        print("Rust ran both rewritten commands")
+    base = images["p1"]
+    for foreign in STORE_TARGETS:
+        if foreign != target:
+            inspect(base, platform=foreign, error="serialized module version mismatch with Engine")
+            inspect(images["p2"], platform=foreign,
+                    error="precompiled component bundle compatibility hash mismatch with Engine")
+    print("Both core and component metadata rejected for all four foreign targets")
 
     # Earlier versions did not carry an ISA requirement. Re-encoding
     # either legacy layout writes a v3 trailer with a zero ISA mask.
