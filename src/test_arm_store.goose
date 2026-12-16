@@ -41,6 +41,7 @@ fn main() {
         if argv[4] == "spectre" { profile.spectre = true; }
         else if argv[4] == "fuel" { profile.fuel = true; }
         else if argv[4] == "epoch" { profile.epoch = true; }
+        else if argv[4] == "debug" { profile.debug_info = true; }
         else if argv[4] != "default" { exit(2); }
     }
     var raw: u8[>..] = [];

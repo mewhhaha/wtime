@@ -202,12 +202,19 @@ fn arm_store_pointer(a: A64Asm&, slot: u32, offset: i64) {
 }
 
 fn arm_store_finish(a: A64Asm&, plan: const StorePlan&, has_start: bool, metadata: i64, end: i64, init: i64,
-                    defs: const i64[:], hosts: const i64[:], exports: const i64[:], elf: u8[>..]&, resident: bool) -> bool {
+                    defs: const i64[:], hosts: const i64[:], exports: const i64[:], elf: u8[>..]&, resident: bool,
+                    debug: GuestDebug&, debug_info: bool) -> bool {
     while (a.rodata.len&3) != 0 { a.rodata.push(0); }
     let d = arm_store_table(a,defs);
     let h = arm_store_table(a,hosts);
     let e = arm_store_table(a,exports);
-    let code = align_up(STORE_RO+(a.rodata.len as u64),if resident { STORE_ARM_GAP } else { 4096 });
+    var ro_end = STORE_RO+(a.rodata.len as u64);
+    if debug_info {
+        guest_arm_cie(debug);
+        binary::write_u32le(debug.frames,0);
+        ro_end = align_up(ro_end,8)+(debug.frames.len as u64);
+    }
+    let code = align_up(ro_end,if resident { STORE_ARM_GAP } else { 4096 });
     if code > 0x7fffffff { return false; }
     let code_off = (if resident { code } else { code+STORE_ARM_GAP }) as i64;
     let tables: i64[4] = [d,h,e,a.rodata.len];
@@ -245,8 +252,7 @@ fn arm_store_finish(a: A64Asm&, plan: const StorePlan&, has_start: bool, metadat
     if !a64_patch(a,false,code_off) { return false; }
     var text: u8[>..] = [];
     for w in a.words { binary::write_u32le(text,w); }
-    var frames: u8[>..] = [];
-    return store_elf_image(EM_AARCH64,entry,text,a.rodata,code,elf,false,[],frames,resident);
+    return store_elf_image(EM_AARCH64,entry,text,a.rodata,code,elf,debug_info,debug.defs,debug.frames,resident);
 }
 
 // Do not admit code paths that depend on the standalone process layout
@@ -338,7 +344,7 @@ fn arm_store_emit(eng: wrt::Engine&, profile: StoreProfile, elf: u8[>..]&, resid
         if results > scratch { scratch = results; }
     }
     let entry = ArmStoreEntries { defs, external, costs, plan.slots, plan.vectors, fuel_trap, done, scratch+96, plan.exceptions };
-    let emitted = a64_definitions(a,m,bodies,debug,false,pgo,&entry);
+    let emitted = a64_definitions(a,m,bodies,debug,profile.debug_info,pgo,&entry);
     if !wtype::err_is_ok(emitted) { return false; }
     for trap,i in a.traps {
         a64_bind(a,trap);
@@ -363,13 +369,12 @@ fn arm_store_emit(eng: wrt::Engine&, profile: StoreProfile, elf: u8[>..]&, resid
     }
     let init = a.words.len*4;
     if !arm_store_initialize(a,m,entry) { return false; }
-    return arm_store_finish(a,plan,m.has_start,metadata,end,init,defs,hosts,exports,elf,resident);
+    return arm_store_finish(a,plan,m.has_start,metadata,end,init,defs,hosts,exports,elf,resident,debug,profile.debug_info);
 }
 
 fn arm_store_precompile(raw: const u8[:], profile: StoreProfile, out: u8[>..]&, error: u8[>..]&,
                          target: StoreTarget = StoreTarget.LinuxA64) -> bool {
-    if store_arch(target) != "aarch64" || profile.debug_info ||
-        profile.isa != 0 || out.len != 0 { error.append("unsupported ARM64 Store profile"); return false; }
+    if store_arch(target) != "aarch64" || profile.isa != 0 || out.len != 0 { error.append("unsupported ARM64 Store profile"); return false; }
     var elf: u8[>..] = [];
     if arm_store_compile_image(raw,profile,elf,error,false) != CompileOutcome.Compiled { return false; }
     var version: u8[>..] = [];

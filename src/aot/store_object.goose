@@ -88,8 +88,10 @@ fn store_elf_image(machine: u16, pos: u64, text: const u8[:], rodata: const u8[:
     elf_section(sections,".dynamic",6,3,rw,96,8,3,0,16,2*gap);
     elf_section(sections,".rodata",1,2,STORE_RO,data_end-STORE_RO,16,0,0,0);
     if debug_info {
-        dwarf_relocate(frames,frame_addr,code);
-        dwarf_lines(debug,code,lines);
+        // Serialized ARM64 images insert an unmapped gap before text.
+        // DWARF addresses use the loaded PC, not the file offset.
+        dwarf_relocate(frames,frame_addr,code+gap);
+        dwarf_lines(debug,code+gap,lines);
         elf_section(sections,".eh_frame",1,2,frame_addr,frames.len as u64,8,0,0,0);
         elf_section(sections,".debug_line",1,0,rw+96,lines.len as u64,1,0,0,0);
     }

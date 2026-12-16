@@ -8,6 +8,7 @@ import subprocess
 import tempfile
 
 CASES = (
+    ("wave2_runtime", "debug_info_emits_eh_frame_and_debug_line_and_executes"),
     ("store_suite", "host_import_preserves_callee_saved_xmm8_13_across_c_abi"),
     ("store_suite", "wide_dynamic_callbacks_keep_simd_words_and_recover_after_a_trap"),
     ("store_suite", "local_indirect_tail_calls_reuse_frames_and_stack_arguments"),
@@ -453,6 +454,25 @@ def atomic_guest(reference, folder):
         subprocess.run([builder.with_suffix("")], cwd=folder, check=True)
 
 
+def check_debug_addresses(image):
+    # The compact file has a 64 KiB virtual gap before text. Both DWARF
+    # tables must use the loaded addresses, even if section names match.
+    def dump(flag):
+        return subprocess.check_output(["readelf", "-W", flag, image], text=True,
+                                       env=dict(os.environ, LC_ALL="C"))
+
+    text = re.search(r"\.text\s+PROGBITS\s+(\w+)\s+(\w+)\s+(\w+)", dump("-S"))
+    start, offset, size = (int(value, 16) for value in text.groups())
+    assert start - offset == 65536, image
+    frames = [(int(a, 16), int(b, 16)) for a, b in
+              re.findall(r"FDE .*pc=([\da-f]+)\.\.([\da-f]+)", dump("-wF"))]
+    assert len(frames) == 2, frames
+    lines = [int(pc, 16) for pc in re.findall(r"module\.wasm\s+\d+\s+0x([\da-f]+)", dump("-wL"))]
+    assert lines and all(any(a <= pc < b for a, b in frames) for pc in lines), lines
+    for a, b in frames:
+        assert start <= a < b <= start + size and a in lines, (image, a, b)
+
+
 def prepare(compiler, reference, folder):
     folder.mkdir(exist_ok=True, parents=True)
     flags = ["--enable-threads", "--enable-function-references"]
@@ -467,7 +487,11 @@ def prepare(compiler, reference, folder):
         for target in ("aarch64-linux", "aarch64-macos"):
             image = folder / f"{name}.{target}.cwasm"
             option = "epoch" if name.startswith("epoch_") else "default"
+            if name.startswith("debug_info_"):
+                option = "debug"
             subprocess.run([compiler, "--allow-files", "/", "--", src, image, target, option], check=True)
+            if option == "debug":
+                check_debug_addresses(image)
             if name == "atomic_ops":
                 disasm = subprocess.check_output(["llvm-objdump", "--triple=aarch64", "-d", image], text=True)
                 for mnemonic in ("dmb", "ldar", "stlr", "ldaxr", "stlxr", "clrex"):
@@ -499,7 +523,9 @@ fn load(engine: &Engine, name: &str) -> Module {
         if not body:
             continue
         load = f'let module = load(&engine, "{name}");'
-        if name.startswith("wide_dynamic"):
+        if name.startswith("debug_info_"):
+            body = body[:body.index("let bytes = wasm(")] + load + body[body.index("\n    let serialized ="):]
+        elif name.startswith("wide_dynamic"):
             body = body.replace("    let args =", f"""
     {load}
     let mut linker = Linker::new(&engine);

@@ -2445,7 +2445,7 @@ short-guard case omits the x64 JNE sequence check. An additional variant
 of the Unix guard test uses 2,500 i64 locals in each recursive frame.
 
 These tests use the Rust loader, stack recovery, typed calls and callbacks.
-The adapter runs 24 cases with each producer, including a nine-vector
+The adapter runs 25 cases with each producer, including a nine-vector
 callback, 25 mixed values across an indirect call and Store memory budget
 checks with private and shared imports. The compiler reads live memory
 descriptors and delegates growth to the Store. It accepts multiple
@@ -2474,8 +2474,17 @@ Rust cross-module test. It checks linked tag identity, a host throw,
 host inspection of an uncaught guest payload and a second successful
 call. The Rust test also passes a managed box, which the ARM64 producer
 cannot generate yet. Producer coverage excludes arithmetic
-on imported globals in initializers, managed references, non-final types, continuations, async
-fuel refills and debug info.
+on imported globals in initializers, managed references, non-final types, continuations and
+async fuel refills.
+
+The `debug` option on the ARM64 test compiler enables Store debug info.
+The original Rust `wave2_runtime` test checks the two DWARF sections,
+rejects the image with a plain engine and verifies a nested call.
+During preparation, `readelf` checks that line entries and unwind records
+point inside the loaded text segment on both ARM64 targets. For large
+frames, X1 holds the incoming stack pointer while the prologue probes
+each page. The unwind rules then switch to the frame pointer.
+The tables describe guest bodies. Host trampolines have no Wasm lines.
 
 The ARM64 atomic tests use the original `aarch64_store_cdylib_threads_atomics_and_disasm`
 builder from Rust, check the six instruction families with `llvm-objdump`

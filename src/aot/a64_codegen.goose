@@ -225,6 +225,7 @@ fn a64_definitions(a: A64Asm&, m: const wdec::Module&, func_lbls: const i64[:], 
                 a64_frame(a,frame_bytes&4095,true);
             } else { a64_frame(a,frame_bytes,true); }
         } else { a64_frame(a,frame_bytes,true); }
+        let allocated = a.words.len*4;
         a64_str64_uoff(a, 29, 31, 0);
         a64_str64_uoff(a, 30, 31, 8);
         a64_get_sp(a,29);
@@ -294,6 +295,7 @@ fn a64_definitions(a: A64Asm&, m: const wdec::Module&, func_lbls: const i64[:], 
                     if tail {
                         arm_store_poll(a,store.done);
                         a64_unwind(a,base,a64_slots(m,ty.start1,ty.len1));
+                        if debug_info { debug.exits.push(a.words.len*4); }
                         a64_leave(a,frame_bytes);
                         if tail_dispatch < 0 { tail_dispatch = a64_new_label(a); }
                         a64_mov_rr(a,true,17,30);
@@ -301,7 +303,10 @@ fn a64_definitions(a: A64Asm&, m: const wdec::Module&, func_lbls: const i64[:], 
                         a64_mov_rr(a,true,30,17);
                     }
                     arm_store_invoke(a,m,ty,-1,store.done,store.exceptions);
-                    if tail { a64_ret(a); }
+                    if tail {
+                        a64_ret(a);
+                        if debug_info { debug.exits.push(a.words.len*4); }
+                    }
                     else if store.exceptions { a64_cmp(a,15,31,1,handlers[handlers.len-1]); }
                     continue;
                 }
@@ -467,8 +472,10 @@ fn a64_definitions(a: A64Asm&, m: const wdec::Module&, func_lbls: const i64[:], 
                 if op == 0x12 || op == 0x13 || op == 0x15 {
                     let callee = m.subtypes[ty];
                     a64_unwind(a,base,a64_slots(m,callee.start1,callee.len1));
+                    if debug_info { debug.exits.push(a.words.len*4); }
                     a64_leave(a,frame_bytes);
                     a64_b(a,target);
+                    if debug_info { debug.exits.push(a.words.len*4); }
                 } else {
                     var choices = ProfileTargets {};
                     if op == 0x11 || op == 0x14 {
@@ -725,7 +732,8 @@ fn a64_definitions(a: A64Asm&, m: const wdec::Module&, func_lbls: const i64[:], 
         a64_ret(a);
         if debug_info {
             guest_arm_frame(debug,first,alloc,frame_bytes as i64,epilogue,a.words.len*4,
-                m.imported_funcs+(bi as u32),body.body_span.start as i64);
+                m.imported_funcs+(bi as u32),body.body_span.start as i64,
+                if a.store_memory && frame_bytes > 4096 { allocated } else { 0 });
         }
     }
 
