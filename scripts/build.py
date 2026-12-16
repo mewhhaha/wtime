@@ -431,7 +431,7 @@ def main() -> int:
         native_hosts.clear()
     arm_store = not tool_os and args.backend == "aarch64" and sys.platform == "linux" and platform.machine() == "x86_64"
     if arm_store:
-        native_hosts.add("wtime-wasi-run")
+        native_hosts.update(("wtime-wasi-run", "wtime-run"))
     if args.target:
         native_hosts.intersection_update(args.target)
     selected = TARGETS
@@ -519,10 +519,12 @@ def main() -> int:
             print(f"built {name} -> {display_path(exe)} ({exe.stat().st_size // 1024} KiB)")
             continue
         elf_path = out_dir / f"{name}.elf"
-        rebuilt = compile_native(prev_aot, compiler_hash, wasm_path, args.backend, elf_path)
-        elf_path.chmod(
-            elf_path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH
-        )
+        # The bootstrap ARM64 linker cannot resolve gs_os_write_file_atomic.
+        if not (arm_store and name == "wtime-run"):
+            rebuilt = compile_native(prev_aot, compiler_hash, wasm_path, args.backend, elf_path)
+            elf_path.chmod(
+                elf_path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH
+            )
         if name == "wtime-conformance":
             write_conformance_manifest(elf_path)
         # Keep the direct bootstrap artifact. The previous compiler has no
@@ -544,7 +546,7 @@ def main() -> int:
                 build_host(goosew, ["--target", "wasm-direct", "--wasm-memory64",
                                  "--wasm-max-pages", str(host_pages), "--cache-dir", str(cache_dir),
                                  args.opt, "-o", str(host_wasm)], Path(src).name, linux=linux_x64, arm_store=arm_store,
-                                 memory_views=name == "wtime-run", parallel=name == "wtime-cli")
+                                 memory_views=name == "wtime-run" and linux_x64, parallel=name == "wtime-cli")
             elf_path = out_dir / f"{name}.host.elf"
             rebuilt = link_linux_host(goosew, prev_aot, compiler_hash, cache_dir, args.opt, host_wasm, elf_path, args.backend)
             elf_path.chmod(elf_path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)

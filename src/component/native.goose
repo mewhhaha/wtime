@@ -18,6 +18,7 @@ import wasi.store_machine;
 import wasi.store_cont;
 import wasi.store_collect;
 import wasi.native;
+import wasi.store_target;
 import component.linker;
 import component.buffer_wakers;
 import component.error;
@@ -63,7 +64,7 @@ fn release_native(inst: ComponentInstance&) {
     inst.gc_roots.clear();
     inst.gc_images.clear();
     for entry in inst.native_modules {
-        let _ = wwasi::native_store_release(entry.base,entry.length);
+        let _ = wwasi::native_store_release(entry.base,wwasi::store_mapping_length(entry.length,entry.elf));
     }
     inst.native_modules.clear();
     if inst.native_heap != 0 {
@@ -94,9 +95,10 @@ fn native_modules(eng: wrt::Engine&, inst: ComponentInstance&, bytes: const u8[:
         if (image.isa & (mask as u32)) != image.isa { return link_error("unsupported native CPU features"); }
         let raw = bytes[image.start..image.start+image.length];
         var elf = waot::StoreElf {};
-        if !waot::store_elf(raw,elf) { return link_error("invalid native Store ELF"); }
+        let arm = wwasi::STORE_TARGET == waot::StoreTarget.LinuxA64;
+        if !waot::store_elf(raw,elf,arm) { return link_error("invalid native Store ELF"); }
         var desc: u8[96] = [0;96];
-        let base = wwasi::native_store_image(raw,desc,elf.rx,elf.end,elf.entry);
+        let base = wwasi::map_store_image(raw,elf,desc);
         if base <= 0 { return link_error("failed to map native Store ELF"); }
         let start = inst.native_data.len;
         inst.native_modules.push(NativeModule { start,base,image.length,elf,inst.native_ids.len,false });
@@ -107,6 +109,9 @@ fn native_modules(eng: wrt::Engine&, inst: ComponentInstance&, bytes: const u8[:
         var code = waot::StoreCode {};
         if !waot::store_descriptor(raw,elf,base as u64,desc,m,meta,code) {
             return link_error("invalid native Store descriptor");
+        }
+        if arm && (meta.gc || meta.continuations || m.tags.len != 0) {
+            return link_error("unsupported ARM64 Store services");
         }
         let problem = wrt::check_pool_module(eng.pool_limits,m,meta.ctx_bytes);
         if problem.len != 0 { return link_error(problem); }

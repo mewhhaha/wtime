@@ -15,6 +15,21 @@ import wasi.native;
 import wasi.store_cont;
 import wasi.store_collect;
 
+fn store_mapping_length(size: i64, elf: waot::StoreElf) -> i64 {
+    return if elf.text_gap == 0 { size } else { elf.end };
+}
+
+fn map_store_image(raw: const u8[:], elf: waot::StoreElf, desc: u8[:]) -> i64 {
+    // The exported ARM64 file layout leaves virtual gaps between
+    // segments. Only the read-only region and text are live at runtime.
+    if elf.text_gap == 0 { return native_store_image(raw,desc,elf.rx,elf.end,elf.entry); }
+    var mapped: u8[>..] = [];
+    mapped.append(raw[..elf.ro_end]);
+    mapped.resize(elf.rx,0);
+    mapped.append(raw[elf.rx-elf.text_gap..elf.end-elf.text_gap]);
+    return native_store_image(mapped,desc,elf.rx,elf.end,elf.entry);
+}
+
 // A command and an HTTP handler each run in a single-use process.
 // Its deadline watcher shares one native interrupt word across all
 // Store frames. A negative descriptor selects timer-only operation.

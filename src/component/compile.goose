@@ -7,7 +7,8 @@ import component.binary;
 import component.sections;
 import aot.serialized;
 import aot.store_compile;
-import aot.store_incremental;
+import wasi.runner_compile;
+import wasi.store_target;
 import wasi.native;
 import wasi.build_id;
 import wasi.store_cache;
@@ -25,10 +26,10 @@ fn compile_artifact(raw: const u8[:], profile: waot::StoreProfile, out: u8[>..]&
 // module, in section order. Never publish a partially compiled bundle.
 fn compile_images(raw: const u8[:], profile: waot::StoreProfile, out: u8[>..]&, error: u8[>..]&, dir: i64, pooling: bool = false) -> bool {
     var version: u8[>..] = [];
-    waot::store_version(profile,version);
+    waot::store_version(profile,version,false,[],wwasi::STORE_TARGET);
     if !is_component_binary(raw) {
         var elf: u8[>..] = [];
-        if !wwasi::compile_cached(raw,profile,elf,error,dir) { return false; }
+        if wwasi::runner_image(raw,profile,elf,error,dir,true,false) != waot::CompileOutcome.Compiled { return false; }
         var identity: u8[>..] = [];
         wrt::sha256(raw,identity);
         return waot::write_module_image(out,elf,version,identity,0);
@@ -44,7 +45,7 @@ fn compile_images(raw: const u8[:], profile: waot::StoreProfile, out: u8[>..]&, 
     var images: waot::ModuleImage[>..] = [];
     if compile_component_images(c,profile,data,images,error,dir,true) != waot::CompileOutcome.Compiled { return false; }
     var fingerprint: u8[>..] = [];
-    waot::store_fingerprint(profile,wwasi::BUNDLE_BUILD_ID,fingerprint);
+    waot::store_fingerprint(profile,wwasi::BUNDLE_BUILD_ID,fingerprint,"",wwasi::STORE_TARGET);
     if !waot::write_bundle(out,raw,data,images,version,fingerprint) {
         error.append("component bundle exceeds size limit");
         return false;
@@ -61,12 +62,9 @@ fn compile_component_images(c: const Component&, profile: waot::StoreProfile,
         if sec.id != 1 { continue; }
         let source = c.bytes[sec.span.start..sec.span.end];
         var elf: u8[>..] = [];
-        if serialized {
-            if !wwasi::compile_cached(source,profile,elf,error,dir,true) { return waot::CompileOutcome.Failed; }
-        } else {
-            var session = waot::StoreSession {};
-            let status = waot::try_store_compile(session,source,profile,elf,error,true,[],[],"");
-            if status == waot::CompileOutcome.Failed { return status; }
+        let status = wwasi::runner_image(source,profile,elf,error,dir,serialized,true);
+        if status == waot::CompileOutcome.Failed { return status; }
+        if !serialized {
             // A later module may still have a fatal validation or limit
             // error. Finish checking the component before falling back.
             if status == waot::CompileOutcome.Unsupported {

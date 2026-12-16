@@ -10,6 +10,7 @@ import aot.serialized;
 import aot.store_metadata;
 import aot.store_elf;
 import wasi.native;
+import wasi.store_target;
 import wasi.command_threads;
 import runtime.module_workers;
 import runtime.view_io;
@@ -178,7 +179,7 @@ fn run_trusted_core(eng: wrt::Engine&, lane: CommandLane, path: const u8[:], dat
     limits: wrt::ExecutionLimits, spectre: bool, error: u8[>..]&) -> i32 {
     format(error,"failed to deserialize precompiled module \x60",path,"\x60: ");
     var version: u8[>..] = [];
-    waot::store_version(waot::StoreProfile { fuel: limits.has_fuel,epoch: limits.timeout_ns >= 0,spectre: spectre, .. },version);
+    waot::store_version(waot::StoreProfile { fuel: limits.has_fuel,epoch: limits.timeout_ns >= 0,spectre: spectre, .. },version,false,[],STORE_TARGET);
     var image = waot::ModuleImage {};
     let msg = waot::module_envelope(data,version,image);
     if msg.len != 0 { error.append(msg); return 1; }
@@ -198,21 +199,28 @@ fn run_trusted_core(eng: wrt::Engine&, lane: CommandLane, path: const u8[:], dat
 // Called only with the compiler's own image or an explicitly trusted
 // artifact after checking its envelope, host ISA and configuration.
 fn run_core_image(eng: wrt::Engine&, request: CommandLane, raw: const u8[:], files: Preview1Files&, s: wrt::Store&, limits: wrt::ExecutionLimits,
-    error: u8[>..]&, arm: bool = false) -> i32 {
+    error: u8[>..]&) -> i32 {
+    let arm = STORE_TARGET == waot::StoreTarget.LinuxA64;
     var elf = waot::StoreElf {};
     if !waot::store_elf(raw,elf,arm) { error.append("invalid native Store ELF"); return 1; }
     var desc: u8[96] = [0;96];
-    let base = native_store_image(raw,desc,elf.rx,elf.end,elf.entry);
+    let base = map_store_image(raw,elf,desc);
+    let mapped_len = store_mapping_length(raw.len,elf);
     if base <= 0 { error.append("failed to map native Store ELF"); return 1; }
     var m = wdec::Module {};
     var meta = waot::StoreMeta {};
     var code = waot::StoreCode {};
     var status: i32 = 1;
     if waot::store_descriptor(raw,elf,base as u64,desc,m,meta,code) {
+        if arm && (meta.gc || meta.continuations || m.tags.len != 0) {
+            error.append("unsupported ARM64 Store services");
+            let _ = native_store_release(base,mapped_len);
+            return 1;
+        }
         let problem = wrt::check_pool_module(eng.pool_limits,m,meta.ctx_bytes);
         if problem.len != 0 {
             error.append(problem);
-            let _ = native_store_release(base,raw.len);
+            let _ = native_store_release(base,mapped_len);
             return 1;
         }
         var lane = request;
@@ -249,7 +257,7 @@ fn run_core_image(eng: wrt::Engine&, request: CommandLane, raw: const u8[:], fil
         }
         if lane.tid == 0 && lane.group > 0 { release_group(lane.group,m.imported_memories); }
     } else { error.append("invalid native Store descriptor"); }
-    let _ = native_store_release(base,raw.len);
+    let _ = native_store_release(base,mapped_len);
     return status;
 }
 

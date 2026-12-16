@@ -321,8 +321,8 @@ jobs:
           python3 -B scripts/check_store_targets.py --arm-compiler ./arm-compiler.elf x86_64-linux images
           python3 -B scripts/check_arm_store.py --prepare ./arm-compiler.elf reference images
           ./arm-compiler.elf --allow-files / -- --wait-library images/libqueue.so
-          python3 -B scripts/build.py --backend aarch64 --target wtime-wasi-run --wtime-aot "$HOME/.local/opt/prev-wtime/wtime-aot"
-          cp build/wtime-wasi-run.host.elf images/
+          python3 -B scripts/build.py --backend aarch64 --target wtime-wasi-run --target wtime-run --wtime-aot "$HOME/.local/opt/prev-wtime/wtime-aot"
+          cp build/wtime-wasi-run.host.elf build/wtime-run.host.elf images/
           python3 -B scripts/build.py --windows --wtime-aot "$HOME/.local/opt/prev-wtime/wtime-aot"
           cp build/*.exe build/wtime-conformance.exe.json images/
           for guest in clock random io; do
@@ -380,6 +380,11 @@ jobs:
           path: images
       - name: Execute matching Goose Store images and reject foreign versions
         run: python -B scripts/check_store_targets.py --execute reference/tools/wtime-component-host/target/debug/wtime-run${{ runner.os == 'Windows' && '.exe' || '' }} ${{ matrix.target }} images
+      - name: Compare raw and precompiled commands on Linux ARM64
+        if: matrix.target == 'aarch64-linux'
+        run: |
+          chmod +x images/wtime-run.host.elf
+          python3 -B scripts/check_arm_runner.py reference/tools/wtime-component-host/target/debug/wtime-run images/wtime-run.host.elf images
       - name: Fetch and verify the locked native tool suites
         if: runner.os == 'Windows' || runner.os == 'macOS'
         run: python -B tools/checks/fetch_corpus.py

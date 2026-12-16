@@ -4,7 +4,8 @@ import std;
 import wasi.store_machine;
 import aot.serialized;
 import aot.store_compile;
-import aot.store_incremental;
+import wasi.command_compile;
+import wasi.runner_compile;
 import os;
 import types.error;
 import types.features;
@@ -360,7 +361,7 @@ fn run_command(argv: u8[:][:]) {
     if arg < argv.len && argv[arg] == "--" { arg += 1; }
     for i in arg..argv.len { wwasi::wasi_add_arg(store, argv[i]); }
     if trusted && kind != waot::PrecompiledKind.None && options.limits.timeout_ns >= 0 {
-        let word = wwasi::watch_native_store(-1,options.limits.timeout_ns);
+        let word = wwasi::command_timer(options.limits.timeout_ns);
         if word <= 0 {
             write_stderr("wtime-run: cannot start native Store deadline watcher\n");
             exit(1);
@@ -410,14 +411,13 @@ fn run_command(argv: u8[:][:]) {
         }
         mod_id = mid;
         if native && native_command(eng.pool,explicit_limit) {
-            var session = waot::StoreSession {};
             var error: u8[>..] = [];
             let profile = waot::StoreProfile { fuel: options.limits.has_fuel,epoch: options.limits.timeout_ns >= 0, .. };
-            let result = waot::compile_validated_store(session,eng,raw,profile,generated,error,false,[],[],"");
+            let result = wwasi::runner_module(eng,raw,profile,generated,error);
             if result == waot::CompileOutcome.Failed { command_compile_error(program,error); }
             if result == waot::CompileOutcome.Unsupported { generated.clear(); }
             else if profile.epoch {
-                let word = wwasi::watch_native_store(-1,options.limits.timeout_ns);
+                let word = wwasi::command_timer(options.limits.timeout_ns);
                 if word <= 0 { write_stderr("wtime-run: cannot start native Store deadline watcher\n"); exit(1); }
                 options.limits.interrupt_word = word as u64;
             }
@@ -513,7 +513,7 @@ fn run_component_input(eng: wrt::Engine&, s: wrt::Store&, raw: const u8[:], ctx:
     if result == waot::CompileOutcome.Compiled {
         wwasi::finish_native_plan(eng,plan);
         if profile.epoch {
-            let word = wwasi::watch_native_store(-1,limits.timeout_ns);
+            let word = wwasi::command_timer(limits.timeout_ns);
             if word <= 0 {
                 return 1,false,wcomp::component_error(wcomp::ComponentErrorKind.Runtime,"cannot start native Store deadline watcher");
             }

@@ -6,10 +6,11 @@ import decode.module;
 import aot.store_metadata;
 
 // The in-process Store emitter uses a self-contained position-independent ELF.
-// Its PT_LOAD offsets are identical to virtual addresses, with one RX
-// range and no dynamic relocations. Resolve only wt_store_get_desc.
+// The resident layout uses identical file and virtual offsets. Serialized
+// ARM64 objects can have gaps. Resolve only wt_store_get_desc.
 struct StoreElf {
     ro_end: i64 = 0,
+    text_gap: i64 = 0,
     rx: i64 = 0,
     end: i64 = 0,
     entry: i64 = 0,
@@ -33,7 +34,12 @@ fn store_elf(data: const u8[:], layout: StoreElf&, arm: bool = false) -> bool {
         if kind == 0x6474e551 && flags == 6 { continue; } // GNU_STACK
         let pos = binary::u64le(data,p+8);
         let size = binary::u64le(data,p+32);
-        if !binary::range_ok(data,pos as! i64,size as! i64) || pos != binary::u64le(data,p+16) ||
+        let address = binary::u64le(data,p+16);
+        // Serialized ARM64 images retain 4 KiB file alignment, but
+        // separate their three virtual mappings by 64 KiB each.
+        if arm && kind == 1 && load == 1 && address == pos+65536 { layout.text_gap = 65536; }
+        let gap = if kind == 2 || load == 2 { 2*layout.text_gap } else { layout.text_gap };
+        if !binary::range_ok(data,pos as! i64,size as! i64) || address != pos+(gap as u64) ||
             size != binary::u64le(data,p+40) || size == 0 { return false; }
         let start = pos as i64;
         let end = start+(size as i64);
@@ -50,6 +56,8 @@ fn store_elf(data: const u8[:], layout: StoreElf&, arm: bool = false) -> bool {
         } else { return false; }
     }
     if load != 3 || dynamic < layout.end || limit > last { return false; }
+    layout.rx += layout.text_gap;
+    layout.end += layout.text_gap;
     var sym: i64 = -1;
     var names: i64 = -1;
     var names_len: i64 = -1;

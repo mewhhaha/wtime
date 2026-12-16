@@ -582,10 +582,6 @@ fn format_compile_error(error: u8[>..]&, err: const wtype::Error&, stage: wrt::C
     wtype::format_error(error,err);
 }
 
-// An unsupported lowering is recoverable for an in-memory source
-// command. Validation errors and native resource limits are final.
-enum CompileOutcome { Compiled, Unsupported, Failed }
-
 fn try_store_compile(session: StoreSession&, raw: const u8[:], profile: StoreProfile,
                           elf: u8[>..]&, error: u8[>..]&, component: bool, defined_order: const u32[:],
                           inlines: const CrossModuleInline[:], pgo_data: const u8[:],

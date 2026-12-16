@@ -1,0 +1,83 @@
+"""Exercise both directions of the Linux ARM64 Store CLI interchange."""
+import argparse
+from pathlib import Path
+import subprocess
+import tempfile
+
+from check_store_targets import FLAGS, INPUTS, STORE_TARGETS, version
+
+
+def invoke(host, *args):
+    p = subprocess.run([*host, *args], capture_output=True, timeout=60)
+    return p.returncode, p.stdout, p.stderr
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("reference", type=Path)
+    parser.add_argument("goose", type=Path, help="ARM64 wtime-run.host.elf")
+    parser.add_argument("images", type=Path, help="trusted companion job outputs")
+    parser.add_argument("--qemu", type=Path)
+    parser.add_argument("--sysroot", type=Path)
+    args = parser.parse_args()
+    rust = [args.reference.resolve()]
+    goose = [args.goose.resolve(), "--allow-files", "/", "--"]
+    if args.qemu:
+        if not args.sysroot:
+            parser.error("--qemu needs --sysroot for the Rust runner")
+        rust = [args.qemu, "-L", args.sysroot, *rust]
+        goose.insert(0, args.qemu)
+
+    with tempfile.TemporaryDirectory() as td:
+        for name in ("p1", "p2", "p3"):
+            src = INPUTS / f"{name}.wasm"
+            for option, flags in FLAGS.items():
+                build = [] if option == "default" else [f"--{option}"]
+                if name != "p1" and option == "fuel":
+                    flags = ["--fuel", "1000000"]
+                expected = invoke(rust, *flags, src)
+                if name == "p3":
+                    # This fixture intentionally lacks the Preview 3 run export.
+                    assert expected[:2] == (1, b"") and b"does not export" in expected[2], expected
+                else:
+                    assert expected == (7 if name == "p1" else 0, f"hello-cwasm-{name}\n".encode(), b""), expected
+                assert invoke(goose, *flags, src) == expected, (name, option, "source")
+                images = []
+                for producer, label in ((rust, "rust"), (goose, "goose")):
+                    image = Path(td) / f"{name}-{option}-{label}.cwasm"
+                    result = invoke(producer, "compile", *build, src, "-o", image)
+                    assert result == (0, b"", b""), (image, result)
+                    images.append(image)
+                    deny = invoke(goose, *flags, image)
+                    assert deny[:2] == (1, b"") and b"--allow-precompiled" in deny[2], deny
+                    trusted = ("--allow-precompiled", *flags, image)
+                    actual = invoke(goose, *trusted)
+                    assert actual == expected, (image, actual, expected)
+                    other = invoke(rust, *trusted)
+                    if producer is rust or name == "p1":
+                        assert other == expected, (image, other)
+                    else:
+                        # Keep the stock receiver's compiler identity check.
+                        assert other[:2] == (1, b"") and b"fingerprint mismatch" in other[2], other
+                    if option == "default":
+                        incompatible = invoke(goose, "--allow-precompiled", "--spectre", image)
+                        assert incompatible[:2] == (1, b"") and b"mismatch" in incompatible[2], incompatible
+                if name == "p1":
+                    assert version(images[0]) == version(images[1]), option
+                    for target in STORE_TARGETS:
+                        image = args.images / f"{target}-{option}.cwasm"
+                        result = invoke(goose, "--allow-precompiled", *flags, image)
+                        if target == "aarch64-linux":
+                            assert result == expected, result
+                        else:
+                            assert result[:2] == (1, b"") and b"version mismatch" in result[2], result
+                    if option == "fuel":
+                        for image in images:
+                            result = invoke(goose, "--allow-precompiled", "--fuel", "13", image)
+                            assert result[:2] == (1, b"") and b"out of fuel" in result[2], result
+                print(f"{name} {option} matched on raw input and both producers in Goose")
+    print("16 foreign images rejected. Stock Rust rejected 8 Goose bundles by compiler identity.")
+
+
+if __name__ == "__main__":
+    main()

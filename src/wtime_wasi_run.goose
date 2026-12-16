@@ -151,7 +151,7 @@ fn main() {
         limits.interrupt_word = word as u64;
     }
     let lane = wwasi::CommandLane { preview1_only: true, .. };
-    let code = wwasi::run_core_image(eng,lane,image,files,s,limits,error,wwasi::COMMAND_ARM64);
+    let code = wwasi::run_core_image(eng,lane,image,files,s,limits,error);
     wwasi::p1_close_all(files);
     if error.len != 0 { fail(error); }
     exit(code & 255);

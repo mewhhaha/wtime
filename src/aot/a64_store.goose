@@ -365,7 +365,7 @@ fn arm_store_precompile(raw: const u8[:], profile: StoreProfile, out: u8[>..]&, 
     if store_arch(target) != "aarch64" || profile.debug_info ||
         profile.isa != 0 || out.len != 0 { error.append("unsupported ARM64 Store profile"); return false; }
     var elf: u8[>..] = [];
-    if !arm_store_compile_image(raw,profile,elf,error,false) { return false; }
+    if arm_store_compile_image(raw,profile,elf,error,false) != CompileOutcome.Compiled { return false; }
     var version: u8[>..] = [];
     store_version(profile,version,false,[],target);
     var digest: u8[>..] = [];
@@ -375,15 +375,15 @@ fn arm_store_precompile(raw: const u8[:], profile: StoreProfile, out: u8[>..]&, 
 
 // In-process loads use equal file and virtual addresses. Serialized
 // images keep the compact layout with unmapped virtual gaps.
-fn arm_store_compile_image(raw: const u8[:], profile: StoreProfile, elf: u8[>..]&, error: u8[>..]&, resident: bool) -> bool {
+fn arm_store_compile_image(raw: const u8[:], profile: StoreProfile, elf: u8[>..]&, error: u8[>..]&, resident: bool) -> CompileOutcome {
     var pool = wdec::Module {};
     var eng = wrt::Engine { pool: pool, .. };
     var cfg = wtype::config_all_phase3();
     cfg.features = store_validation_features(profile);
     let ready = wrt::engine_init(eng,cfg);
-    if !wtype::err_is_ok(ready) { wtype::format_error(error,ready); return false; }
+    if !wtype::err_is_ok(ready) { wtype::format_error(error,ready); return CompileOutcome.Failed; }
     let _, err, _ = wrt::engine_compile_single_stage(eng,raw,true,profile.fuel);
-    if !wtype::err_is_ok(err) { wtype::format_error(error,err); return false; }
-    if !arm_store_emit(eng,profile,elf,resident) { error.append("unsupported ARM64 Store module"); return false; }
-    return true;
+    if !wtype::err_is_ok(err) { wtype::format_error(error,err); return CompileOutcome.Failed; }
+    if !arm_store_emit(eng,profile,elf,resident) { error.append("unsupported ARM64 Store module"); return CompileOutcome.Unsupported; }
+    return CompileOutcome.Compiled;
 }

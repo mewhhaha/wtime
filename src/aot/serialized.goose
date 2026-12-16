@@ -152,6 +152,10 @@ fn version_tag(bytes: u8[>..]&, tag: const u8[:]) {
     bytes.append(tag);
 }
 
+// An unsupported lowering is recoverable for an in-memory source
+// command. Validation errors and native resource limits are final.
+enum CompileOutcome { Compiled, Unsupported, Failed }
+
 // Choose the expected target at the embedding boundary. The artifact
 // cannot select its own compatibility hash or enable foreign execution.
 enum StoreTarget { LinuxX64, LinuxA64, MacX64, MacA64, WindowsX64 }
