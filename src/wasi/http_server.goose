@@ -468,7 +468,7 @@ fn http_start_h2<Make>(peer: HttpPeer&, peers: const HttpPeer[:], listener: i64,
     h2_serve(peer.fd,worker,options,arena,initial) { target,req,stream_fd,deadline =>
         http_h2_dispatch(target,req,stream_fd,deadline,template,store,plan,config,env,options,Make);
     };
-    close_file(worker.channel);
+    finish_http_channel(worker.channel);
     close_slot_pool(worker.shared_pool);
     close_file(peer.fd);
     exit(0);
@@ -749,6 +749,15 @@ fn run_http_server<Make,H>(listener: i64, eng: wrt::Engine&, plan: wcomp::Compon
     return status;
 }
 
+// A concurrent listener can fork between socketpair and the parent's
+// close. Signal EOF from the owning worker after the last packet, even
+// if another process still holds a duplicate of this endpoint.
+fn finish_http_channel(fd: i64) {
+    var empty: u8[0] = [];
+    let _ = native_socket(7,fd,1,empty);
+    close_file(fd);
+}
+
 fn start_http_listeners<Make,H>(listener: i64, template: HttpTemplate&, store: wrt::Store&, plan: const wcomp::ComponentPre&,
     config: const Preview2&, env: const wrt::Store&, options: HttpServerConfig, worker: HttpWorker&) -> i32 {
     let count = worker_count(options);
@@ -763,7 +772,7 @@ fn start_http_listeners<Make,H>(listener: i64, template: HttpTemplate&, store: w
         if local.shutdown_fd >= 0 { close_file(local.shutdown_fd); local.shutdown_fd = -1; }
         let status = http_worker_loop(listener,template,store,plan,config,env,local,worker,Make,H);
         close_file(listener);
-        close_file(worker.channel);
+        finish_http_channel(worker.channel);
         exit(status);
     }
     let status = coordinate_http(children,options,H);

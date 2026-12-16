@@ -424,10 +424,14 @@ def compare(tmp, checkout, candidate, core, poll, goosew, bootstrap):
     for library in (rust, candidate):
         subprocess.run(["cc", "-std=c99", "-Wall", "-Wextra", "-Werror", f"-I{header.parent}",
                         ROOT / "tests/fixtures/c-api/http.c", library, "-o", client], check=True)
-        subprocess.run([client, "shared", ROOT / "tests/fixtures/wasi/http-framing.wasm",
-                        ROOT / "tests/fixtures/precompiled/p1.wasm", ROOT / "tests/fixtures/precompiled/p2.wasm"],
-                       check=True, timeout=30)
-    print("Matched two live HTTP listeners, a Store and WASI commands sharing one Engine pool")
+        # Repeated starts exercise overlapping socketpair creation in
+        # independent listener threads. Shutdown of the first listener must
+        # complete while the other can still accept requests.
+        for _ in range(16):
+            subprocess.run([client, "shared", ROOT / "tests/fixtures/wasi/http-framing.wasm",
+                            ROOT / "tests/fixtures/precompiled/p1.wasm", ROOT / "tests/fixtures/precompiled/p2.wasm"],
+                           check=True, timeout=30)
+    print("Matched 16 runs per host sharing an Engine pool across two HTTP listeners, a Store and WASI commands")
     compare_commands(rust, candidate)
     if poll:
         compare_poll(tmp, checkout, rust, candidate)
