@@ -1,0 +1,43 @@
+// Inserted into the upstream socket tests after the socket has been created.
+{
+    let mut option = |suffix: &str, value: Option<ComponentVal>| {
+        let mut params = vec![ComponentVal::Borrow(SOCKET_HANDLE)];
+        let prefix = if let Some(value) = value {
+            params.push(value);
+            "set-"
+        } else {
+            GET_PREFIX
+        };
+        let method = format!("[method]SOCKET_TYPE-socket.{prefix}{suffix}");
+        inst.call_interface(&mut store, SOCKET_INTERFACE, &method, &params).unwrap()
+    };
+    macro_rules! compare {
+        ($name:literal, $kind:ident, $initial:literal, $value:literal) => {{
+            let read = option($name, None);
+            assert!(matches!(read, Some(ComponentVal::Result(Ok(Some(ref v))))
+                if matches!(**v, ComponentVal::$kind($initial))), "{} default {read:?}", $name);
+            let write = option($name, Some(ComponentVal::$kind($value)));
+            assert!(matches!(write, Some(ComponentVal::Result(Ok(None)))), "{} write {write:?}", $name);
+            if $name != "keep-alive-enabled" {
+                match option($name, Some(ComponentVal::$kind(Default::default()))) {
+                    Some(ComponentVal::Result(Err(Some(err)))) => { CHECK_INVALID }
+                    other => panic!("{} zero {other:?}", $name),
+                }
+            }
+            let updated = option($name, None);
+            assert!(matches!(updated, Some(ComponentVal::Result(Ok(Some(ref v))))
+                if matches!(**v, ComponentVal::$kind($value))), "{} updated {updated:?}", $name);
+        }};
+    }
+    if IS_TCP {
+        compare!("keep-alive-enabled", Bool, false, true);
+        compare!("keep-alive-idle-time", U64, 7200000000000, 8000000000);
+        compare!("keep-alive-interval", U64, 75000000000, 12000000000);
+        compare!("keep-alive-count", U32, 9, 5);
+        compare!("hop-limit", U8, 64, 45);
+    } else {
+        compare!("unicast-hop-limit", U8, 64, 45);
+    }
+    compare!("receive-buffer-size", U64, 65536, 32768);
+    compare!("send-buffer-size", U64, 65536, 16384);
+}

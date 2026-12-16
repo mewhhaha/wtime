@@ -159,6 +159,7 @@ jobs:
           WTIME_AOT_BIN="$HOME/.local/opt/prev-wtime/wtime-aot" python3 -B scripts/check_indirect_fuel.py \
             --oracle "$reference/target/debug/wtime-run" --images
           python3 -B scripts/check_wasip2.py .cache/rust-oracle --oracle "$reference/target/debug/wtime-run"
+          python3 -B scripts/check_socket_options.py .cache/rust-oracle
           python3 -B scripts/check_wasip2_files.py .cache/rust-oracle \
             --wtime-aot "$HOME/.local/opt/prev-wtime/wtime-aot"
           python3 -B scripts/check_http_errors.py .cache/rust-oracle \

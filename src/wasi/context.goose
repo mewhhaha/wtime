@@ -123,6 +123,8 @@ struct Socket {
     pending: i64 = 0,
     flushing: bool = false,
     write_error: i64 = 0,
+    // Preview 3 snapshots the options for newly accepted streams at listen().
+    accept_settings: u64[7] = [0; 7],
     settings: u64[7] = [0,7200000000000,75000000000,9,64,65536,65536],
 }
 

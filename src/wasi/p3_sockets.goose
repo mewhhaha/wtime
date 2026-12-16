@@ -142,6 +142,7 @@ fn p3_bind(sock: Socket&, addr: u8[28]&) -> i64 {
     if fd < 0 { return fd; }
     let bound = native_socket(1, fd, 0, addr);
     if bound < 0 { close_file(fd); return bound; }
+    let _ = native_socket(if sock.family == 0 { 10 } else { 11 },fd,sock.settings[4] as i64,addr);
     sock.fd = fd;
     sock.phase = S_BOUND;
     return 0;
@@ -174,6 +175,9 @@ fn p3_address(ctx: Preview2&, s: const wrt::Store&, inst: wcomp::ComponentInstan
         rc = p3_wait(s, sock.fd, 4, io_deadline(ctx, clock_ns()+10000000000));
         if rc == 0 { rc = native_socket(8, sock.fd, 0, addr); }
     }
+    if rc == 0 {
+        let _ = native_socket(if sock.family == 0 { 10 } else { 11 },sock.fd,sock.settings[4] as i64,addr);
+    }
     sock.phase = if rc == 0 { S_CONNECTED } else { S_CLOSED };
     return p3_errno(rc);
 }
@@ -197,6 +201,7 @@ fn p3_listen(ctx: Preview2&, inst: wcomp::ComponentInstance&, sock: Socket&, key
         wcomp::close_endpoint(inst, i, false);
         return net_fail(ctx, inst, out, ty, p3_errno(rc));
     }
+    sock.accept_settings = sock.settings;
     sock.phase = S_LISTENER;
     sock.refs += 1;
     inst.channels[i].host = TCP_LISTEN;
@@ -238,11 +243,13 @@ fn p3_accept(ctx: Preview2&, s: const wrt::Store&, inst: wcomp::ComponentInstanc
         return wcomp::ComponentError {};
     }
     var fd_listen: i64 = -1;
+    var settings: u64[7] = [0; 7];
     var family: u64 = 0;
     {
         let listener = ctx.sockets.get(ch.host_key);
         if !listener { return wcomp::resource_error("missing listening socket"); }
         fd_listen = listener.fd;
+        settings = listener.accept_settings;
         family = listener.family;
     }
     let limit = io_deadline(ctx, clock_ns()+30000000000);
@@ -254,7 +261,7 @@ fn p3_accept(ctx: Preview2&, s: const wrt::Store&, inst: wcomp::ComponentInstanc
             for k in n+1..ctx.accepted.len { ctx.accepted[k-1] = ctx.accepted[k]; }
             let _ = ctx.accepted.pop();
             wcomp::free_buffered(inst, 1);
-            let child = Socket { fd: fd, family: family, phase: S_CONNECTED, .. };
+            let child = Socket { fd: fd, family: family, phase: S_CONNECTED, settings: settings, .. };
             return new_socket(ctx, inst, child, wcomp::channel_element(inst, ch.ty), out);
         }
         if !wait { return wcomp::ComponentError {}; }

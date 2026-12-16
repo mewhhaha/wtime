@@ -1,4 +1,5 @@
 import std;
+import test_support.options;
 import os;
 import dictionary;
 import types.features;
@@ -128,6 +129,13 @@ fn socket_api(eng: wrt::Engine&, raw: const u8[:], port: i64) {
     }
     let family = wcomp::ComponentVal { ty: ctx.net.results[wwasi::TCP_FAMILY-wwasi::NET_INSTANCE], .. };
     fn tcp() -> wcomp::ComponentVal { return call("[static]tcp-socket.create", [family]); }
+    for udp in [false,true] {
+        let probe = if udp { call("[static]udp-socket.create", [family]) } else { tcp() };
+        option_test::exercise(udp,true) { name, set, value, code =>
+            if set { call(name,[probe,value],code) } else { call(name,[probe],code) }
+        }
+        drop(if udp { ctx.net.udp } else { ctx.net.tcp },probe);
+    }
     let client = tcp();
     let _ = call("[method]tcp-socket.bind", [client,addr(0)]);
     let _ = call("[method]tcp-socket.connect", [client,addr(port)]);
@@ -163,14 +171,26 @@ fn socket_api(eng: wrt::Engine&, raw: const u8[:], port: i64) {
     close(stream, true);
     done(inst.children[pair.first+1], false);
     let listener = tcp();
+    let backlog = wcomp::ComponentVal { ty: wcomp::U64, bits: 5, .. };
+    let _ = call("[method]tcp-socket.set-listen-backlog-size", [listener,backlog]);
+    let count = wcomp::ComponentVal { ty: wcomp::U32, bits: 3, .. };
+    let _ = call("[method]tcp-socket.set-keep-alive-count", [listener,count]);
+    check(call("[method]tcp-socket.get-keep-alive-count", [listener]).bits == 3, "keep-alive count");
+    let ttl = wcomp::ComponentVal { ty: wcomp::U8, bits: 42, .. };
+    let _ = call("[method]tcp-socket.set-hop-limit", [listener,ttl]);
     let incoming = index(call("[method]tcp-socket.listen", [listener]));
+    check(call("[method]tcp-socket.get-hop-limit", [listener]).bits == 42, "listening hop limit");
     check(call("[method]tcp-socket.get-is-listening", [listener], -1).bits == 1, "listening");
+    let _ = call("[method]tcp-socket.set-listen-backlog-size", [listener,backlog], 2);
+    let next = wcomp::ComponentVal { ty: wcomp::U32, bits: 4, .. };
+    let _ = call("[method]tcp-socket.set-keep-alive-count", [listener,next]);
     let local = call("[method]tcp-socket.get-local-address", [listener]);
     drop(ctx.net.tcp, listener);
     let peer = tcp();
     let _ = call("[method]tcp-socket.connect", [peer,local]);
     let socket, received = wcomp::pull_item(inst, incoming) { event, params, out => host(event, params, out) };
     success(received);
+    check(call("[method]tcp-socket.get-keep-alive-count", [socket]).bits == 3, "accepted options");
     drop(ctx.net.tcp, socket);
     drop(ctx.net.tcp, peer);
     close(incoming, true);

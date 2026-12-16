@@ -245,6 +245,12 @@ export fn wt_socket(op: i64, fd: i64, arg: i64, ptr: i64, size: i64) -> i64 {
         let kind = stat[3] & 0xf000;
         return if kind == 0x1000 || kind == 0xc000 { 1 } else { 0 };
     }
+    if op == 14 || op == 15 {
+        var ttl: u32[1] = [0];
+        var len: u32[1] = [4];
+        let rc = sys_sock_error(fd, if op == 14 { 0 } else { 41 }, if op == 14 { 2 } else { 16 }, ttl, len);
+        return if rc < 0 { rc } else { ttl[0] as i64 };
+    }
     if op == 10 || op == 11 {
         if arg < 1 || arg > 255 { return -22; }
         var ttl: u32[1] = [arg as u32];

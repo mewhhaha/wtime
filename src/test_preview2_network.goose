@@ -1,6 +1,7 @@
 // Replay the original wasi_http_sockets_async.rs test component with
 // independent stores and the three original network configurations.
 import std;
+import test_support.options;
 import os;
 import types.features;
 import decode.module;
@@ -129,6 +130,11 @@ fn regressions(raw: const u8[:], udp: bool, port: i64) {
         let _ = call(sockets, finish, [h], 0);
         return h;
     }
+    let probe = call(create, make, [v4], 0);
+    option_test::exercise(udp,false) { name, set, value, code =>
+        if set { call(sockets,name,[probe,value],code) } else { call(sockets,name,[probe],code) }
+    }
+    drop(if udp { ctx.net.udp } else { ctx.net.tcp },probe);
     if !udp {
         let listener = bound();
         let backlog = "[method]tcp-socket.set-listen-backlog-size";

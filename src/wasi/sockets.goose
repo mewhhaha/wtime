@@ -266,6 +266,7 @@ fn socket_step(ctx: Preview2&, inst: wcomp::ComponentInstance&, sock: Socket&, k
         value = net_address(inst, ctx.net.addr, addr, true);
     } else if id == TCP_BACKLOG {
         if args[1].bits == 0 { return net_fail(ctx, inst, out, ty, 3); }
+        if ctx.preview3 && sock.phase == S_LISTENER { return net_fail(ctx, inst, out, ty, 2); }
         if sock.phase > S_BOUND { return net_fail(ctx, inst, out, ty, 9); }
         sock.backlog = args[1].bits;
     } else if id == TCP_SHUTDOWN {
@@ -278,15 +279,23 @@ fn socket_step(ctx: Preview2&, inst: wcomp::ComponentInstance&, sock: Socket&, k
         if rc < 0 { return net_fail(ctx, inst, out, ty, net_errno(rc)); }
     } else if (id >= TCP_KEEP && id < TCP_SUBSCRIBE) || (id >= UDP_HOP && id < UDP_SUBSCRIBE) {
         let n = if sock.udp { id-UDP_HOP+8 } else { id-TCP_KEEP };
-        if (n & 1) != 0 {
-            if n > 1 && args[1].bits == 0 { return net_fail(ctx, inst, out, ty, 3); }
-            sock.settings[n/2] = args[1].bits;
-            if n == 9 && (sock.phase == S_CONNECTED || (sock.udp && sock.phase == S_BOUND)) {
-                let _ = native_socket(if sock.family == 0 { 10 } else { 11 }, sock.fd, sock.settings[4] as i64, addr);
+        let set = (n & 1) != 0;
+        if set && n > 1 && args[1].bits == 0 { return net_fail(ctx, inst, out, ty, 3); }
+        if ctx.preview3 && sock.phase == S_CLOSED { return net_fail(ctx, inst, out, ty, 9); }
+        if set {
+            if n == 9 && (sock.phase == S_CONNECTED || (sock.udp && sock.phase == S_BOUND) ||
+                (ctx.preview3 && sock.fd >= 0)) {
+                let rc = native_socket(if sock.family == 0 { 10 } else { 11 }, sock.fd, args[1].bits as i64, addr);
+                if ctx.preview3 && rc < 0 { return net_fail(ctx, inst, out, ty, net_errno(rc)); }
             }
+            sock.settings[n/2] = args[1].bits;
         } else {
             value.ty = field_type(inst, ty, 0);
             value.bits = sock.settings[n/2];
+            if ctx.preview3 && n == 8 && sock.fd >= 0 {
+                let ttl = native_socket(if sock.family == 0 { 14 } else { 15 }, sock.fd, 0, addr);
+                if ttl >= 0 && ttl <= 255 { value.bits = ttl as u64; }
+            }
         }
     } else { return net_fail(ctx, inst, out, ty, 2); }
     return net_ok(inst, out, ty, value);

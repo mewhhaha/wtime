@@ -1924,7 +1924,9 @@ The host capture compares fixture bytes separately from execution. The 21 Rust t
 
 [Preview 3 sockets](../src/wasi/p3_sockets.goose) share address handling, resource accounting and Linux x64 I/O with Preview 2. The default policy denies network operations. The tests grant loopback only. They use the original client component plus a second binary re-exporting the socket API from four Rust tests. The Goose harness combines their cases. It uses two in-process client sockets alongside the three slots in the Rust listener quota test. After dropping the unread stream and listener, all three slots can be allocated again.
 
-Polling accepts on reads and socket creation accounts for queued connections without a separate thread. A waiting socket can still delay other tasks. These checks cover observable results on loopback. Independent progress under pressure, per-port allowlists, external DNS, all socket options and exact system error details remain open.
+Run `python3 -B scripts/check_socket_options.py "$RUST"` to exercise the seven TCP and three UDP options in four original Rust socket tests. The Goose network tests in `scripts/test.py` exercise the same defaults, changes and rejected writes through both guest interfaces. Preview 3 snapshots keepalive and buffer settings when listening begins. Accepted streams retain that snapshot even after the listener changes or closes. Changing a live listener's backlog returns `not-supported` on Preview 3 and `invalid-state` on Preview 2. Keepalive and buffer options model the guest-visible settings. Preview 3 reads the hop limit from live Linux sockets.
+
+Polling accepts on reads and socket creation accounts for queued connections without a separate thread. A waiting socket can still delay other tasks. Independent progress under pressure, per-port allowlists, resolver behavior beyond the controlled cases and exact system error details remain open.
 
 ### Preview 3 HTTP client on Linux x64
 
