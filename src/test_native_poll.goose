@@ -107,6 +107,16 @@ fn main() {
             err = wcomp::drive_native_export(s,inst,id,0,previous,[],poll,failure,wait);
             let expected = if pass == 1 { "cancelled import" } else { "execution interrupted" };
             check(!ok(err) && starts_with(err.msg,expected),"cancel");
+            if pass == 1 {
+                // Three distinct mappings have already unwound. Only
+                // the recorded PCs should be needed to resolve names.
+                let bt = wcomp::native_callback_backtrace(inst);
+                let inner = find(bt,"func[3]");
+                let outer = find(bt,"func[4]");
+                let root = find(bt,"func[5] `nested_wait`");
+                check(inst.native_callers.len == 3 && inner >= 0 && inner < outer && outer < root,
+                    "nested host failure backtrace");
+            } else { check(inst.native_callers.len == 0,"stale cancelled import backtrace"); }
             wrt::store_reset_cancellation(s);
             check(pool.stacks.active == 0,"cancel returned pool slots");
             check(ok(run_peer()) && other.stack.pop() == wtype::val_i32(42),"peer reuse");

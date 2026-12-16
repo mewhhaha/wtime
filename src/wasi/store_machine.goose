@@ -992,39 +992,71 @@ fn callback_segment(t: NativeTrace&, data: const u8[:], sp: i64, stop: i64, pcs:
     }
 }
 
-// The owner reads the stack only after joining the worker. A synchronous
-// fault leaves an active leaf between safepoints. Find its first mapped
-// caller before following any parked segments at indirect or host calls.
-fn capture_callers(t: NativeTrace&, f: const u8[:], pc: u64 = 0, trap: i64 = 0) {
+// A callback publishes paused segments in a linked list. The active
+// leaf at a signal can be between safepoints. A parked parent instead
+// supplies the exact return slot in word zero of its suspension payload.
+fn capture_segment(t: NativeTrace&, data: const u8[:], base: u64, stack: Fiber,
+    fault_sp: u64, parent: bool, pcs: NativeCallers&) {
+    let floor = stack.floor;
+    let top = stack.top;
+    if floor < base || top < floor || top-base > (data.len as u64) { return; }
+    var sp = fault_sp;
+    if parent && stack.payload >= floor && stack.payload < top && top-stack.payload >= 8 {
+        sp = binary::u64le(data,(stack.payload-base) as i64);
+    }
+    let stop = stack.state[0];
+    if sp != 0 && sp >= floor && sp < stop && stop <= top && stop-sp <= 16777216 {
+        callback_segment(t,data,((sp-base) as i64+7)& -8,(stop-base) as i64,pcs,!parent);
+    }
+    var node = stack.state[1];
+    for i in 64 {
+        if node < floor || node >= top || top-node < 24 || pcs.len == 64 { break; }
+        let at = (node-base) as i64;
+        let end = binary::u64le(data,at+8);
+        let slot = binary::u64le(data,at+16);
+        if slot >= floor && slot < end && end <= top {
+            callback_segment(t,data,(slot-base) as i64,(end-base) as i64,pcs);
+        }
+        node = binary::u64le(data,at);
+    }
+}
+
+// Read only joined or suspended stacks. Child mappings do not belong
+// to the root frame arena. Validate them against the live fiber slot,
+// then copy the used tail before unwind can return it to the pool.
+fn capture_callers(t: NativeTrace&, f: const u8[:], current: i64, fs: FiberStore, pc: u64 = 0, trap: i64 = 0) {
     var pcs = t.callers;
     if pcs {
         pcs.len = 0;
+        var sp: u64 = 0;
         if pc != 0 {
             pcs.addresses[0] = pc;
             pcs.len = 1;
             if trap == 8 { return; } // Stack overflow has no reliable caller slots.
+            sp = binary::u64le(f,280);
         }
         let base = binary::u64le(f,CTX+144);
-        let floor = binary::u64le(f,CTX+40);
-        let top = binary::u64le(f,288);
-        if floor < base || top < floor || top-base > (f.len as u64) { return; }
-        if pc != 0 {
-            let sp = binary::u64le(f,280);
-            let stop = binary::u64le(f,64);
-            if sp >= floor && sp < stop && stop <= top && stop-sp <= 16777216 {
-                callback_segment(t,f,((sp-base) as i64+7)& -8,(stop-base) as i64,pcs,true);
+        var stack = fiber_park(f);
+        var id = current;
+        var scratch: u8[>..] = [];
+        for depth in 64 {
+            if pcs.len == 64 { break; }
+            if id < 0 || id >= fs.stacks.len || !fs.stacks[id].owns_mapping {
+                capture_segment(t,f,base,stack,sp,depth != 0,pcs);
+                break;
             }
-        }
-        var node = binary::u64le(f,72);
-        for i in 64 {
-            if node < floor || node >= top || top-node < 24 || pcs.len == 64 { break; }
-            let at = (node-base) as i64;
-            let stop = binary::u64le(f,at+8);
-            let slot = binary::u64le(f,at+16);
-            if slot >= floor && slot < stop && stop <= top {
-                callback_segment(t,f,(slot-base) as i64,(stop-base) as i64,pcs);
-            }
-            node = binary::u64le(f,at);
+            let owner = fs.stacks[id];
+            if stack.top != owner.top || stack.floor != owner.floor { break; }
+            let low = if sp != 0 { sp } else { stack.saved };
+            if low < owner.floor || low >= owner.top || owner.top-low > 16777216 { break; }
+            scratch.resize((owner.top-low) as i64,0);
+            if !heap_copy(scratch,low,0) { break; }
+            stack.floor = low;
+            capture_segment(t,scratch,low,stack,sp,depth != 0,pcs);
+            id = owner.parent;
+            if id < 0 || id >= fs.stacks.len { break; }
+            stack = fs.stacks[id];
+            sp = 0;
         }
     }
 }
@@ -1062,7 +1094,7 @@ fn native_call_with_error<GetFibers,H>(frames: u8[>..]&, begin: i64, end: i64, s
                 put64(f,336,0x7fff0005);
             } else { put64(f,336,0); }
         } else if !finish_native_callback(f,s,memories,s.funcs[poll.host],poll.top,poll.floor,poll.output,poll.child,failure) {
-            capture_callers(trace,f);
+            capture_callers(trace,f,current,GetFibers());
             put64(f,336,0x7fff0001);
         }
         if sliced { reserve = begin_slice(f,poll.fuel_interval,debit); }
@@ -1094,7 +1126,7 @@ fn native_call_with_error<GetFibers,H>(frames: u8[>..]&, begin: i64, end: i64, s
         if result == 0x7fff0007 && s.native_signal_recovery {
             let frame = frames[begin..end];
             result = native_fault(trace,frame,poll);
-            if poll.fault_pc != 0 { capture_callers(trace,frame,poll.fault_pc,result); }
+            if poll.fault_pc != 0 { capture_callers(trace,frame,current,GetFibers(),poll.fault_pc,result); }
             if current == root {
                 put64(frame,64,poll.saved_stop);
                 put64(frame,72,poll.saved_chain);
@@ -1133,7 +1165,7 @@ fn native_call_with_error<GetFibers,H>(frames: u8[>..]&, begin: i64, end: i64, s
             end_slice(frames[begin..end],reserve);
             if !native_callback(frames,begin,end,s,memories,kind,failure,poll,H) {
                 let f = frames[begin..end];
-                capture_callers(trace,f);
+                capture_callers(trace,f,current,GetFibers());
                 put64(f,336,0x7fff0001);
             }
             if sliced && !poll.waiting { reserve = begin_slice(frames[begin..end],poll.fuel_interval,0); }
