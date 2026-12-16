@@ -313,6 +313,20 @@ fn check_native(eng: wrt::Engine&, path: const u8[:], active: bool, rust: bool) 
                 find(fault.msg,"`read`+0x") >= 0 &&
                 poll.fault_pc != 0 && !poll.waiting && inst.native_depth == 0 && has_mask(other),"recover guest page fault");
             let site = poll.fault_pc;
+            // Indirect calls prevent inlining. The Goose producer uses
+            // parked stack segments here, while Rust uses active frames.
+            for _ in 2 {
+                let nested = wcomp::start_native_export(s,inst,lookup("outer_sig"),poll,touch);
+                let frames = wcomp::native_callback_backtrace(inst);
+                let inner = find(frames,"`inner_sig`");
+                let mid = find(frames,"`mid_sig`");
+                let outer = find(frames,"`outer_sig`");
+                check(!ok(nested) && poll.fault_pc != 0 && inner >= 0 && inner < mid && mid < outer &&
+                    inst.native_callers.len == 3 && has_mask(other),"three guest frames on signal");
+                let again = wcomp::start_native_export(s,inst,lookup("read"),poll,touch);
+                check(!ok(again) && poll.fault_pc == site && inst.native_callers.len == 1,
+                    "no stale callers after fault");
+            }
             check(wrt::view_io(26,address,131072,key) == address && change_mask(mask),"restore before callback");
             let resume = lookup("resume_read");
             check(ok(wcomp::start_native_export(s,inst,resume,poll,touch)) && poll.waiting &&
@@ -328,7 +342,7 @@ fn check_native(eng: wrt::Engine&, path: const u8[:], active: bool, rust: bool) 
             check(wrt::view_io(26,address,131072,key) == address,"restore owner key");
         }
         check(ok(wcomp::start_native_export(s,inst,lookup("read"),poll,touch)) && poll.fault_pc == 0 &&
-            s.stack.pop().lo == 101 && has_mask(other),"post-signal native result");
+            s.stack.pop().lo == 101 && has_mask(other) && inst.native_callers.len == 0,"post-signal native result");
         // A yield before a debit has no pending import to finish. Switch
         // host permissions between polls, then suspend in an import too.
         working = true;

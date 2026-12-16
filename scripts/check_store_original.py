@@ -851,6 +851,10 @@ def check_native_poll(host, tmp, goosew, bootstrap, compiler, runner):
     subprocess.run([compiler, "--allow-files", tmp, "--", wasm, image, "--fuel"], check=True, timeout=30)
     binary = build_linux_test(tmp, "native_poll", goosew, bootstrap)
     subprocess.run([binary, "--allow-files", tmp, "--", image], check=True, timeout=30)
+    rust = host.parents[1] / "wtime-component-host/target/debug/wtime-run"
+    rust_image = tmp / "poll-rust.image"
+    subprocess.run([rust, "compile", "--fuel", wasm, "-o", rust_image], check=True, timeout=30)
+    subprocess.run([binary, "--allow-files", tmp, "--", rust_image], check=True, timeout=30)
 
 
 def compare_protection_keys(host, tmp, goosew, bootstrap, compiler, runner):

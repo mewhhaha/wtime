@@ -317,10 +317,16 @@ fn store_definition(a: X64Asm&, m: const wdec::Module&, ty: wtype::SubTypeRec, b
         x64_jmp(a,body);
         x64_bind(a,a.store_finish);
     } else {
+        // A separate body has one more return slot than a joined
+        // definition. Its adapter holds no live guest roots. Stop at
+        // this slot so signal and callback traces count the guest once.
+        // The enclosing export or import restores the prior walk stop.
+        if a.collect >= 0 {
+            x64_mov_rm(a,true,R10,R15,144);
+            x64_lea_disp(a,RAX,RSP,-8);
+            x64_mov_mr(a,true,R10,64,RAX);
+        }
         x64_call(a,body);
-        // Arguments have been copied to traced locals in the body. Walk
-        // past the original copies and saved registers to the caller.
-        if a.collect >= 0 { store_safepoint(a,a.code.len,((48+incoming) as u32)|0x80000000,a.roots.len); }
     }
     store_check_exception(a,done);
     store_pack(a,rets,RSP,0,true,RBP);

@@ -648,13 +648,6 @@ fn native_callback_backtrace(inst: const ComponentInstance&) -> u8[>..] {
     return trace;
 }
 
-fn native_pc_trace(inst: const ComponentInstance&, module_id: i64, pc: u64) -> u8[>..] {
-    var trace: u8[>..] = [];
-    var at: i64 = 0;
-    append_native_frames(inst,module_id,[pc],at,trace);
-    return trace;
-}
-
 // Resolve a run of callers in the same module from one descriptor.
 fn append_native_frames(inst: const ComponentInstance&, module_id: i64,
     pcs: const u64[:], depth: i64&, trace: u8[>..]&) {
@@ -849,7 +842,7 @@ fn drive_native_export<H>(s: wrt::Store&, inst: ComponentInstance&, id: u32, bas
     var failure = failed;
     let result = wwasi::native_call_with_error(inst.native_frames,at,end,s,inst.native_memories,
         ex.trampoline,ex.code,wrt::HOST_COMPONENT,trace,failure,poll,get_fibers,H);
-    if result != 0x7fff0001 { inst.native_callers.len = 0; }
+    if result != 0x7fff0001 && poll.fault_pc == 0 { inst.native_callers.len = 0; }
     if poll.waiting { return wtype::err_ok(); }
     if poll.charged {
         wwasi::release_async_roots(inst.native_pool,1);
@@ -884,10 +877,7 @@ fn drive_native_export<H>(s: wrt::Store&, inst: ComponentInstance&, id: u32, bas
         var msg: u8[>..] = [];
         if poll.fault_pc != 0 {
             msg.append(wwasi::native_trap(result));
-            for i in inst.native_modules.len {
-                let line = native_pc_trace(inst,i+1,poll.fault_pc);
-                if line.len != 0 { msg.append(line); break; }
-            }
+            msg.append(native_callback_backtrace(inst));
             return wwasi::native_error(result,msg);
         }
         format(msg,wwasi::native_trap(result),"\nwasm backtrace:\n    0: module[",ex.module_id,"]+0x");

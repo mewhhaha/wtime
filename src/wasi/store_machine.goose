@@ -728,6 +728,8 @@ struct NativePoll {
     enabled: bool = false,
     waiting: bool = false,
     fault_pc: u64 = 0,
+    saved_stop: u64 = 0,
+    saved_chain: u64 = 0,
     // Zero disables slicing. A pending debit distinguishes a yield
     // before a guest block from a suspended host call.
     fuel_interval: u64 = 0,
@@ -957,12 +959,12 @@ fn native_call_site(pc: u64, first: u64) -> bool {
     return (n == 5 && bytes[0] == 0xe8) || (bytes[n-2] == 0xff && (bytes[n-1]&0xf8) == 0xd0);
 }
 
-fn callback_segment(t: NativeTrace&, data: const u8[:], sp: i64, stop: i64, pcs: NativeCallers&) {
+fn callback_segment(t: NativeTrace&, data: const u8[:], sp: i64, stop: i64, pcs: NativeCallers&, scan_leaf: bool = false) {
     var saved: i64[5] = [0;5];
     var slots: i64[>..] = [];
     var cur = sp;
-    var bound = stop;
-    var scanning = false;
+    var bound = if scan_leaf && stop-sp > 4096 { sp+4096 } else { stop };
+    var scanning = scan_leaf;
     while cur+8 <= bound && pcs.len < 64 {
         let pc = binary::u64le(data,cur);
         var next: i64 = -1;
@@ -990,14 +992,29 @@ fn callback_segment(t: NativeTrace&, data: const u8[:], sp: i64, stop: i64, pcs:
     }
 }
 
-fn capture_callback(t: NativeTrace&, f: const u8[:]) {
+// The owner reads the stack only after joining the worker. A synchronous
+// fault leaves an active leaf between safepoints. Find its first mapped
+// caller before following any parked segments at indirect or host calls.
+fn capture_callers(t: NativeTrace&, f: const u8[:], pc: u64 = 0, trap: i64 = 0) {
     var pcs = t.callers;
     if pcs {
         pcs.len = 0;
+        if pc != 0 {
+            pcs.addresses[0] = pc;
+            pcs.len = 1;
+            if trap == 8 { return; } // Stack overflow has no reliable caller slots.
+        }
         let base = binary::u64le(f,CTX+144);
         let floor = binary::u64le(f,CTX+40);
         let top = binary::u64le(f,288);
         if floor < base || top < floor || top-base > (f.len as u64) { return; }
+        if pc != 0 {
+            let sp = binary::u64le(f,280);
+            let stop = binary::u64le(f,64);
+            if sp >= floor && sp < stop && stop <= top && stop-sp <= 16777216 {
+                callback_segment(t,f,((sp-base) as i64+7)& -8,(stop-base) as i64,pcs,true);
+            }
+        }
         var node = binary::u64le(f,72);
         for i in 64 {
             if node < floor || node >= top || top-node < 24 || pcs.len == 64 { break; }
@@ -1045,7 +1062,7 @@ fn native_call_with_error<GetFibers,H>(frames: u8[>..]&, begin: i64, end: i64, s
                 put64(f,336,0x7fff0005);
             } else { put64(f,336,0); }
         } else if !finish_native_callback(f,s,memories,s.funcs[poll.host],poll.top,poll.floor,poll.output,poll.child,failure) {
-            capture_callback(trace,f);
+            capture_callers(trace,f);
             put64(f,336,0x7fff0001);
         }
         if sliced { reserve = begin_slice(f,poll.fuel_interval,debit); }
@@ -1057,6 +1074,12 @@ fn native_call_with_error<GetFibers,H>(frames: u8[>..]&, begin: i64, end: i64, s
             return 0x7fff0002;
         }
         if !sync_memories(s,memories,1) { return 0x7fff0005; }
+        // Preserve the outer activation across yields. A signal bypasses
+        // the epilogue that normally restores these two Store fields.
+        if s.native_signal_recovery {
+            poll.saved_stop = binary::u64le(frames,begin+64);
+            poll.saved_chain = binary::u64le(frames,begin+72);
+        }
         put64(frames[begin..end],296,entry);
         put64(frames[begin..end],312,func);
         put64(frames[begin..end],344,0);
@@ -1069,7 +1092,13 @@ fn native_call_with_error<GetFibers,H>(frames: u8[>..]&, begin: i64, end: i64, s
     }
     loop {
         if result == 0x7fff0007 && s.native_signal_recovery {
-            result = native_fault(trace,frames[begin..end],poll);
+            let frame = frames[begin..end];
+            result = native_fault(trace,frame,poll);
+            if poll.fault_pc != 0 { capture_callers(trace,frame,poll.fault_pc,result); }
+            if current == root {
+                put64(frame,64,poll.saved_stop);
+                put64(frame,72,poll.saved_chain);
+            }
         }
         if result >= 0 && current == root { break; }
         if result == -3 || result >= 0 {
@@ -1104,7 +1133,7 @@ fn native_call_with_error<GetFibers,H>(frames: u8[>..]&, begin: i64, end: i64, s
             end_slice(frames[begin..end],reserve);
             if !native_callback(frames,begin,end,s,memories,kind,failure,poll,H) {
                 let f = frames[begin..end];
-                capture_callback(trace,f);
+                capture_callers(trace,f);
                 put64(f,336,0x7fff0001);
             }
             if sliced && !poll.waiting { reserve = begin_slice(frames[begin..end],poll.fuel_interval,0); }
