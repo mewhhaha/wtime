@@ -152,10 +152,21 @@ fn version_tag(bytes: u8[>..]&, tag: const u8[:]) {
     bytes.append(tag);
 }
 
+// Choose the expected target at the embedding boundary. The artifact
+// cannot select its own compatibility hash or enable foreign execution.
+enum StoreTarget { LinuxX64, LinuxA64 }
+
+fn store_arch(target: StoreTarget) -> const u8[:] {
+    match target {
+        LinuxX64 => "x86_64",
+        LinuxA64 => "aarch64",
+    }
+}
+
 fn store_compatibility(profile: StoreProfile, omit_version: bool = false,
-                       inlines: const CrossModuleInline[:] = []) -> u64 {
+                       inlines: const CrossModuleInline[:] = [], target: StoreTarget = StoreTarget.LinuxX64) -> u64 {
     var bytes: u8[>..] = [];
-    version_tag(bytes,"x86_64");
+    version_tag(bytes,store_arch(target));
     binary::write_u32le(bytes,5);
     binary::write_u64le(bytes,1); // Some(Copying)
     bytes.push(3);
@@ -197,16 +208,17 @@ fn store_compatibility(profile: StoreProfile, omit_version: bool = false,
 }
 
 fn store_version(profile: StoreProfile, out: u8[>..]&, omit_version: bool = false,
-                 inlines: const CrossModuleInline[:] = []) {
-    binary::write_u64le(out,store_compatibility(profile,omit_version,inlines));
+                 inlines: const CrossModuleInline[:] = [], target: StoreTarget = StoreTarget.LinuxX64) {
+    binary::write_u64le(out,store_compatibility(profile,omit_version,inlines,target));
     if omit_version || profile.version.strategy == ModuleVersionStrategy.None { return; }
     if profile.version.strategy == ModuleVersionStrategy.Custom { out.append(profile.version.text); }
-    else { out.append("wtime-store-x86_64-v5"); }
+    else { format(out,"wtime-store-",store_arch(target),"-v5"); }
 }
 
 // A build identity is supplied by the embedding. Never infer compatibility
 // from the fingerprint made by the artifact's producer.
-fn store_fingerprint(profile: StoreProfile, build_id: const u8[:], out: u8[>..]&, salt: const u8[:] = "") {
+fn store_fingerprint(profile: StoreProfile, build_id: const u8[:], out: u8[>..]&, salt: const u8[:] = "",
+                     target: StoreTarget = StoreTarget.LinuxX64) {
     var b: u8[>..] = [];
     if salt.len == 0 { b.append("WTIME-AOT-BUNDLE-FP-V1\x00"); }
     else {
@@ -216,11 +228,17 @@ fn store_fingerprint(profile: StoreProfile, build_id: const u8[:], out: u8[>..]&
     binary::write_u32le(b,5);
     b.append("0.15.0\x00");
     b.append(build_id);
-    binary::write_u32le(b,12);
-    b.append("x86_64-linux");
-    binary::write_u64le(b,store_compatibility(profile));
-    b.append("x64-isa-v2");
-    binary::write_u32le(b,profile.isa);
+    let arch = store_arch(target);
+    binary::write_u32le(b,(arch.len+6) as u32);
+    b.append(arch);
+    b.append("-linux");
+    binary::write_u64le(b,store_compatibility(profile,false,[],target));
+    if target == StoreTarget.LinuxA64 {
+        b.append("a64-neon-v1");
+    } else {
+        b.append("x64-isa-v2");
+        binary::write_u32le(b,profile.isa);
+    }
     b.append([store_level_byte(profile),0,0,3]); // level, backtracking, no inlining, copying collector
     store_feature_flags(b,effective_features(profile.features),true);
     b.push(profile.debug_info as u8);

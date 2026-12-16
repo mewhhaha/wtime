@@ -1,4 +1,4 @@
-"""Compare the Goose .cwasm reader and writer with Rust v0.15.0 on Linux x64."""
+"""Compare Goose .cwasm metadata with Rust on Linux x64 and ARM64."""
 import argparse
 import hashlib
 import os
@@ -130,7 +130,7 @@ def reference_build_id(debug):
     return ids.pop()
 
 
-def check(tmp, debug, elf):
+def check(tmp, debug, elf, target="x86_64-linux", *, prefix=()):
     rust = debug / "wtime-run"
     profile = tmp / "profile"
     image = tmp / "input.cwasm"
@@ -138,13 +138,14 @@ def check(tmp, debug, elf):
 
     def compile_image(src, option):
         flags = [f"--{option}"] if option else []
-        subprocess.run([rust, "compile", *flags, src, "-o", image], check=True, timeout=30)
+        subprocess.run([*prefix, rust, "compile", *flags, src, "-o", image], check=True, timeout=30)
         return image.read_bytes()
 
-    def inspect(data, option="", *, error=None, kind=None, expected=None):
+    def inspect(data, option="", *, error=None, kind=None, expected=None, platform=target):
         image.write_bytes(data)
         output.unlink(missing_ok=True)
-        result = subprocess.run([elf, "--allow-files", tmp, "--", profile, option or "default", image, output],
+        result = subprocess.run([*prefix, elf, "--allow-files", tmp, "--", profile, option or "default",
+                                 image, output, platform],
                                 capture_output=True, timeout=15)
         if error:
             assert (result.returncode, result.stdout, result.stderr) == (1, b"", error.encode()), result
@@ -172,7 +173,19 @@ def check(tmp, debug, elf):
             inspect(data, option, kind=kind)
             if not option:
                 images[name] = data
-    print("16 Rust .cwasm files reproduced byte for byte, including nested components and four profiles")
+                # Only execute byte-identical copies of the local compiler's two commands.
+                if name in ("p1", "p2"):
+                    run = subprocess.run([*prefix, rust, "--allow-precompiled", output],
+                                         capture_output=True, timeout=30)
+                    assert (run.returncode, run.stdout, run.stderr) == (
+                        7 if name == "p1" else 0, f"hello-cwasm-{name}\n".encode(), b""), run
+    print(f"{target} reproduced 16 Rust .cwasm files byte for byte. Rust ran both rewritten commands.")
+
+    foreign = "x86_64-linux" if target == "aarch64-linux" else "aarch64-linux"
+    inspect(base, platform=foreign, error="serialized module version mismatch with Engine")
+    inspect(images["p2"], platform=foreign,
+            error="precompiled component bundle compatibility hash mismatch with Engine")
+    print(f"Both core and component metadata rejected for {foreign}")
 
     # Earlier versions did not carry an ISA requirement. Re-encoding
     # either legacy layout writes a v3 trailer with a zero ISA mask.
@@ -1106,11 +1119,17 @@ if __name__ == "__main__":
     parser.add_argument("--goosew", default=os.environ.get("GOOSEW", "goosew"))
     parser.add_argument("--wtime-aot", default=os.environ.get("WTIME_AOT_BIN", "wtime-aot"))
     parser.add_argument("--bin-dir", type=Path, help="also run newly compiled trusted images on the Linux x64 CLI")
+    parser.add_argument("--arm64-reader", type=Path, help="use a cross-built reader with a native Linux ARM64 Rust host")
     args = parser.parse_args()
+    if args.arm64_reader and args.bin_dir:
+        parser.error("--bin-dir requires the Linux x64 host")
     debug = args.rust_checkout.resolve() / "tools/wtime-component-host/target/debug"
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
-        check(tmp, debug, build_test(tmp, "serialized", args.goosew, args.wtime_aot))
+        if args.arm64_reader:
+            check(tmp, debug, args.arm64_reader, "aarch64-linux")
+        else:
+            check(tmp, debug, build_test(tmp, "serialized", args.goosew, args.wtime_aot))
         if args.bin_dir:
             compare_cli(tmp, debug / "wtime-run", args.bin_dir / "wtime-run", args.bin_dir / "wtime-conformance")
             compare_components(tmp, debug / "wtime-run", args.bin_dir / "wtime-run")

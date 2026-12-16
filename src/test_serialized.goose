@@ -8,14 +8,17 @@ import component.sections;
 // Test-only metadata reader. No native image is mapped or called.
 fn main() {
     let argv = args();
-    if argv.len != 5 { exit(2); }
+    if argv.len != 6 { exit(2); }
+    var target = waot::StoreTarget.LinuxX64;
+    if argv[5] == "aarch64-linux" { target = waot::StoreTarget.LinuxA64; }
+    else if argv[5] != "x86_64-linux" { exit(2); }
     var config: u8[>..] = [];
     var data: u8[>..] = [];
     if !read_file(argv[1],config) || config.len != 36 || !read_file(argv[3],data) { exit(2); }
     let profile = waot::StoreProfile { fuel: argv[2] == "fuel", epoch: argv[2] == "epoch",
         spectre: argv[2] == "spectre", isa: binary::u32le(config,32), .. };
     var version: u8[>..] = [];
-    waot::store_version(profile,version);
+    waot::store_version(profile,version,false,[],target);
     var out: u8[>..] = [];
     let kind = waot::detect_precompiled_kind(data);
     if kind == waot::PrecompiledKind.CoreModule {
@@ -28,7 +31,7 @@ fn main() {
         print("core");
     } else if kind == waot::PrecompiledKind.Component {
         var fingerprint: u8[>..] = [];
-        waot::store_fingerprint(profile,config[..32],fingerprint);
+        waot::store_fingerprint(profile,config[..32],fingerprint,"",target);
         var bundle = waot::ComponentBundle {};
         var error: u8[>..] = [];
         var component = wcomp::Component {};

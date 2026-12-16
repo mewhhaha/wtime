@@ -40,6 +40,8 @@ jobs:
           mkdir -p build/arm64
           cp build/wtime-aot.wasm build/arm64/
           build/wtime-aot build/wtime-aot.wasm --backend aarch64 -o build/arm64/wtime-aot.elf
+          goosew src/test_serialized.goose --target wasm-direct --wasm-memory64 --wasm-max-pages 262144 -O2 -o build/serialized.wasm
+          "$HOME/.local/opt/prev-wtime/wtime-aot" build/serialized.wasm --backend aarch64 -o build/arm64/serialized.elf
           goosew examples/hello.goose --target wasm-direct --wasm-memory64 --wasm-max-pages 32 -O2 -o build/arm64/hello.wasm
 
       - uses: actions/upload-artifact@v4
@@ -290,6 +292,13 @@ jobs:
           test "$(build/hello)" = "hello from goose inside wtime-goose! fib(10)=55"
           build/wtime-aot build/wtime-aot.wasm --backend aarch64 -o build/rebuilt.elf
           cmp build/wtime-aot.elf build/rebuilt.elf
+
+      - name: Exchange core and component metadata with the native ARM64 Store
+        run: |
+          rustup toolchain install 1.99.0 --profile minimal
+          cargo +1.99.0 build --locked --manifest-path .cache/rust-oracle/tools/wtime-component-host/Cargo.toml --bin wtime-run
+          chmod +x build/serialized.elf
+          python3 -B scripts/check_precompiled.py .cache/rust-oracle --arm64-reader build/serialized.elf
 
       - name: Run both original ARM64 tests and the linked C probe
         run: |
