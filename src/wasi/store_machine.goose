@@ -181,7 +181,8 @@ fn native_tables_supported(m: const wdec::Module&, meta: const waot::StoreMeta&,
     for t,i in m.tables {
         let kind = t.ty.element.heap.kind;
         let tag = waot::store_heap_tag(kind);
-        if tag == 255 || (tag >= 3 && !meta.gc && !waot::store_cont_ref(m,t.ty.element.heap)) { return false; }
+        if tag == 255 || (tag >= 3 && !meta.gc && !waot::store_function_ref(m,t.ty.element.heap) &&
+            !waot::store_cont_ref(m,t.ty.element.heap)) { return false; }
         total += meta.table_caps[i];
         if total > 10000000 { return false; }
     }

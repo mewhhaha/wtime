@@ -165,6 +165,46 @@ def functions(reference):
         (func $answer (type $f) global.get $pos i64.load8_u global.get $v i64.add)
         (func (export "read") (result i64) i32.const 5 call_indirect (type $f)))"""
 
+    yield "typed", """fn typed() {
+        let engine = default_engine();
+        let mut store = Store::new(&engine, ());
+        let module = load(&engine, "typed");
+        let inst = Instance::new(&mut store, &module, &[]).unwrap();
+        for (name, value) in [("when_set", 23), ("when_null", 17)] {
+            let call = inst.get_typed_func::<i32, i32>(&mut store, name).unwrap();
+            assert_eq!(call.call(&mut store, 0).unwrap(), value);
+            assert_eq!(call.call(&mut store, 1).unwrap(), 42);
+        }
+        let call = inst.get_typed_func::<i32, i32>(&mut store, "test").unwrap();
+        let err = call.call(&mut store, 0).unwrap_err();
+        assert_eq!(err.downcast_ref::<Trap>(), Some(&Trap::BadSignature));
+        assert_eq!(call.call(&mut store, 1).unwrap(), 42);
+    }""", """(module
+          (type $f (func (result i32)))
+          (global $answer_ref (ref $f) (ref.func $answer))
+          (global $pending (mut (ref null $f)) (ref.null $f))
+          (table 1 (ref null $f))
+          (elem (table 0) (i32.const 0) (ref null $f) (ref.func $answer))
+          (func $answer (type $f) i32.const 42)
+          (func $get (param i32) (result (ref null $f))
+            local.get 0 if
+              i32.const 0 table.get global.set $pending
+              i32.const 0 global.get $answer_ref table.set
+            else
+              ref.null $f global.set $pending
+            end
+            global.get $pending)
+          (func (export "test") (param i32) (result i32)
+            local.get 0 call $get ref.as_non_null call_ref $f)
+          (func (export "when_null") (param i32) (result i32)
+            block
+              local.get 0 call $get br_on_null 0 call_ref $f return
+            end i32.const 17)
+          (func (export "when_set") (param i32) (result i32)
+            block (result (ref $f))
+              local.get 0 call $get br_on_non_null 0 i32.const 23 return
+            end call_ref $f))"""
+
     yield "func_values", """fn func_values() {
         let engine = default_engine();
         let mut store = Store::new(&engine, ());

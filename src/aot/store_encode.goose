@@ -34,7 +34,9 @@ fn store_write_value(m: const wdec::Module&, out: u8[>..]&, v: wtype::ValType, p
     out.push(code);
     if code == 5 {
         let tag = store_heap_tag(v.ref_type.heap.kind);
-        if tag >= 3 && !store_exception_ref(v.ref_type.heap.kind) { plan.gc = true; }
+        // Indexed function references point into a stable Store directory.
+        // They do not require a moving heap just because they have a type ID.
+        if tag >= 3 && !store_function_ref(m,v.ref_type.heap) && !store_exception_ref(v.ref_type.heap.kind) { plan.gc = true; }
         out.push(if v.ref_type.nullable { 1 } else { 0 });
         out.push(tag);
         if tag == 14 || tag == 15 {
@@ -196,16 +198,18 @@ fn encode_store_metadata(m: const wdec::Module&, plan: StorePlan&, out: u8[>..]&
         if v.kind == wtype::ValKind.Ref && store_exception_ref(v.ref_type.heap.kind) { plan.exceptions = true; }
     }
     for g in m.globals {
-        if g.ty.value.kind == wtype::ValKind.Ref && !store_exception_ref(g.ty.value.ref_type.heap.kind) { plan.gc = true; }
+        if g.ty.value.kind == wtype::ValKind.Ref && !store_function_ref(m,g.ty.value.ref_type.heap) &&
+            !store_exception_ref(g.ty.value.ref_type.heap.kind) { plan.gc = true; }
     }
     for imp in m.imports {
         if imp.kind == wdec::ImportKindTag.Memory && imp.mem_type.shared { plan.threads = true; }
         if imp.kind == wdec::ImportKindTag.Global && imp.global_type.value.kind == wtype::ValKind.Ref &&
             !store_exception_ref(imp.global_type.value.ref_type.heap.kind) { plan.gc = true; }
-        if imp.kind == wdec::ImportKindTag.Table && store_heap_tag(imp.table_type.element.heap.kind) >= 3 { plan.gc = true; }
+        if imp.kind == wdec::ImportKindTag.Table && !store_function_ref(m,imp.table_type.element.heap) &&
+            store_heap_tag(imp.table_type.element.heap.kind) >= 3 { plan.gc = true; }
     }
     for table in m.tables {
-        if store_heap_tag(table.ty.element.heap.kind) >= 3 { plan.gc = true; }
+        if !store_function_ref(m,table.ty.element.heap) && store_heap_tag(table.ty.element.heap.kind) >= 3 { plan.gc = true; }
     }
     if m.elem_exprs.len > 2097152 { return false; }
     var ranges: u32 = 0;

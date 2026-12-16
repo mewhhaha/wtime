@@ -40,6 +40,16 @@ SEGMENTS = """(module
     i32.const 3 call_indirect (type $t) call $exit))"""
 
 
+TYPED = """(module
+  (type $f (func (result i32)))
+  (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+  (table 1 (ref null $f))
+  (elem (table 0) (i32.const 0) (ref null $f) (ref.func $answer))
+  (func $answer (type $f) i32.const 42)
+  (func $read (result (ref null $f)) i32.const 0 table.get)
+  (func (export "_start")
+    call $read ref.as_non_null call_ref $f call $exit))"""
+
 TAIL = """(module
   (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
   (type $next (func (param i32)))
@@ -104,7 +114,7 @@ def main():
         def check(name, flags, src, status, stdout=b"", diagnostic=None):
             if isinstance(src, str):
                 wasm = Path(td) / f"{name}.wasm"
-                subprocess.run(["wat2wasm", "--enable-threads", *tail_flags, "-", "-o", wasm], input=src.encode(), check=True)
+                subprocess.run(["wat2wasm", "--enable-threads", "--enable-function-references", *tail_flags, "-", "-o", wasm], input=src.encode(), check=True)
             else:
                 wasm = src
             for host in (rust, goose):
@@ -137,6 +147,7 @@ def main():
         check("tail-fuel", ["--fuel", "1000"], TAIL, 1, diagnostic=b"out of fuel")
         check("tail-epoch", ["--epoch-ms", "100"],
               '(module (func $f (export "_start") return_call $f))', 1, diagnostic=b"interrupted")
+        check("typed-table", [], TYPED, 42)
         check("segments", [], SEGMENTS, 42)
         check("segments-fuel", ["--fuel", "1000"], SEGMENTS, 42)
         check("grow", [], GROW, 4, b"arm\n")

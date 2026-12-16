@@ -83,11 +83,16 @@ fn arm_store_initialize(a: A64Asm&, m: const wdec::Module&, entry: ArmStoreEntri
     let done = a64_new_label(a);
     let table_trap = a64_new_label(a);
     for g,i in m.globals {
-        if g.ty.value.kind == wtype::ValKind.Ref { return false; }
+        if g.ty.value.kind == wtype::ValKind.Ref && !store_function_ref(m,g.ty.value.ref_type.heap) { return false; }
         let init = m.insns[g.init.start];
         let index = m.imported_globals+(i as u32);
         arm_store_global_addr(a,m,entry.vectors,index,9);
-        if g.init.len == 2 && init.opcode == 0xfd0c {
+        if g.init.len == 2 && init.opcode == 0xd2 {
+            // Standalone code uses index+1. A Store global must hold the
+            // actual descriptor so call_ref can recover both code and context.
+            a64_ldr64_uoff(a,0,28,160);
+            a64_ldr64_uoff(a,0,0,init.a*8);
+        } else if g.init.len == 2 && init.opcode == 0xfd0c {
             a64_mov_imm64(a,0,init.u64_val);
             a64_mov_imm64(a,1,init.u64_val2);
         } else if g.init.len == 2 && init.opcode == 0x23 {
@@ -261,15 +266,15 @@ fn arm_store_admit(m: const wdec::Module&) -> bool {
         if !t.final_ || t.has_super || t.comp_kind != wtype::CompositeKind.Func || t.len1 > 64 || t.len2 > 64 { return false; }
     }
     for v in m.val_types {
-        // A plain funcref uses one GP slot and the same Store-owned
+        // Typed and abstract function references use the same Store-owned
         // function pointer as table.get. Managed references need root maps.
-        if v.kind == wtype::ValKind.Ref && v.ref_type.heap.kind != wtype::HeapKind.Func { return false; }
+        if v.kind == wtype::ValKind.Ref && !store_function_ref(m,v.ref_type.heap) { return false; }
     }
     for ins in m.insns {
         let op = ins.opcode;
         if op <= 5 || (op >= 0x0b && op <= 0x15) || (op >= 0x1a && op <= 0x1c) ||
            (op >= 0x20 && op <= 0x26) || (op >= 0x28 && op <= 0xc4) ||
-           (op >= 0xd0 && op <= 0xd2) || (op >= 0xfc08 && op <= 0xfc11) ||
+           (op >= 0xd0 && op <= 0xd2) || (op >= 0xd4 && op <= 0xd6) || (op >= 0xfc08 && op <= 0xfc11) ||
            (op >= 0xfe00 && op <= 0xfe03) || (op >= 0xfe10 && op <= 0xfe4e) ||
            (op >= 0xfd00 && op <= 0xfdff) || (op >= 0xfa00 && op <= 0xfa13) { continue; }
         return false;
