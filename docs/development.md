@@ -2243,7 +2243,20 @@ The embedding selects the expected Store target independently of the input. ARM6
 
 The ARM64 CI job compiles `src/test_serialized.goose` with the bootstrap toolchain and passes its ELF to `scripts/check_precompiled.py "$RUST" --arm64-reader build/serialized.elf`. On Linux x64 and under ARM64 QEMU the test reproduced all 16 files per target from Rust `6946bfe6`, rejected the opposite architecture for both core and component inputs, and ran the two byte-identical Preview 1 and 2 commands on the original Rust host. Native ARM64 Store execution inside Goose remains open in [#13](https://github.com/mewhhaha/wtime/issues/13).
 
-For macOS and Windows the OS name precedes the architecture in the compatibility hash. The [cross-platform test](../scripts/check_store_targets.py) captures native Rust outputs and the build identity on macOS ARM64, macOS x64 and Windows x64. The Linux reader checks each file as data, including rejection for the other four targets. It never executes a transferred image. OS-specific launchers, execution and host APIs remain separate work in [#14](https://github.com/mewhhaha/wtime/issues/14).
+For macOS and Windows the OS name precedes the architecture in the compatibility hash. The [cross-platform test](../scripts/check_store_targets.py) captures native Rust outputs and the build identity on macOS ARM64, macOS x64 and Windows x64. The Linux reader checks each file as data, including rejection for the other four targets. It never executes a transferred image. OS-specific Goose launchers and host APIs remain separate work in [#14](https://github.com/mewhhaha/wtime/issues/14).
+
+The x64 [Store compiler](../src/aot/store_compile.goose) accepts a final
+`target` argument on `store_precompile` and `store_precompile_session`.
+The default is `StoreTarget.LinuxX64`. Intel macOS and Windows use the same
+SysV Store callbacks and position-independent ELF image. Each gets its
+own engine version. The x64 compiler refuses ARM64 targets.
+
+The cross-platform CI job runs `scripts/check_store_targets.py --compile`
+with `test_store_compile.elf` on Linux x64. On each matching native runner
+`--execute` compares the original Rust host running the source, its own
+image and the Goose image. It checks Preview 1 output, exit status, the
+13/14 fuel boundary, epoch and Spectre profiles, and rejects other hosts'
+versions. Use only trusted outputs from the same build for this step.
 
 The [Store metadata reader](../src/aot/serialized.goose) recognizes three generations of core module envelopes and version 1 component bundles. The Store ABI version is 5. The public cdylib interface has its own ABI version 8. The reader checks the engine version, config fingerprint, SHA-256 digest, lengths and entry boundaries. The [component check](../src/component/precompiled.goose) decodes and validates the component and compares each embedded Wasm module with its entry in depth-first order, including nested components.
 

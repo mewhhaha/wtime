@@ -708,9 +708,10 @@ fn compile_validated_store(session: StoreSession&, eng: wrt::Engine&, raw: const
 // code. Profile counts and layout only change code placement.
 fn store_precompile(raw: const u8[:], profile: StoreProfile, out: u8[>..]&, error: u8[>..]&,
                      omit_version: bool = false, defined_order: const u32[:] = [],
-                     inlines: const CrossModuleInline[:] = [], pgo_data: const u8[:] = "") -> bool {
+                     inlines: const CrossModuleInline[:] = [], pgo_data: const u8[:] = "",
+                     target: StoreTarget = StoreTarget.LinuxX64) -> bool {
     var session = StoreSession {};
-    return store_precompile_session(session,raw,profile,out,error,omit_version,defined_order,inlines,pgo_data);
+    return store_precompile_session(session,raw,profile,out,error,omit_version,defined_order,inlines,pgo_data,StorePlacement {},target);
 }
 
 fn store_precompile_outline(raw: const u8[:], profile: StoreProfile, out: u8[>..]&, error: u8[>..]&,
@@ -733,11 +734,18 @@ fn store_precompile_startup(raw: const u8[:], profile: StoreProfile, out: u8[>..
 fn store_precompile_session(session: StoreSession&, raw: const u8[:], profile: StoreProfile,
                              out: u8[>..]&, error: u8[>..]&, omit_version: bool, defined_order: const u32[:],
                              inlines: const CrossModuleInline[:], pgo_data: const u8[:],
-                          placement: StorePlacement = StorePlacement {}) -> bool {
+                             placement: StorePlacement = StorePlacement {},
+                             target: StoreTarget = StoreTarget.LinuxX64) -> bool {
+    // All three x64 loaders consume the same position-independent ELF with
+    // SysV callbacks. Never stamp an x64 text segment with an ARM64 identity.
+    if store_arch(target) != "x86_64" {
+        error.append("x64 Store compiler requires an x86_64 target");
+        return false;
+    }
     var elf: u8[>..] = [];
     if !store_compile_session(session,raw,profile,elf,error,false,defined_order,inlines,pgo_data,placement) { return false; }
     var version: u8[>..] = [];
-    store_version(profile,version,omit_version,inlines);
+    store_version(profile,version,omit_version,inlines,target);
     var hash: u8[>..] = [];
     wrt::sha256(raw,hash);
     return write_module_image(out,elf,version,hash,profile.isa);

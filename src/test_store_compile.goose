@@ -105,6 +105,26 @@ fn main() {
     var raw: u8[>..] = [];
     var error: u8[>..] = [];
     if !read_file(argv[1],raw) { exit(2); }
+    if argv.len == 6 && argv[3] == "--target" {
+        var target = waot::StoreTarget.LinuxX64;
+        if argv[4] == "x86_64-macos" { target = waot::StoreTarget.MacX64; }
+        else if argv[4] == "x86_64-windows" { target = waot::StoreTarget.WindowsX64; }
+        else if argv[4] == "aarch64-macos" { target = waot::StoreTarget.MacA64; }
+        else if argv[4] == "aarch64-linux" { target = waot::StoreTarget.LinuxA64; }
+        else if argv[4] != "x86_64-linux" { exit(2); }
+        if argv[5] == "fuel" { profile.fuel = true; }
+        else if argv[5] == "epoch" { profile.epoch = true; }
+        else if argv[5] == "spectre" { profile.spectre = true; }
+        else if argv[5] != "default" { exit(2); }
+        var image: u8[>..] = [];
+        var failure: u8[>..] = [];
+        if !waot::store_precompile(raw,profile,image,failure,false,[],[],"",target) {
+            write_stderr(failure);
+            exit(1);
+        }
+        if !write_file(argv[2],image) { exit(2); }
+        return;
+    }
     if argv.len == 5 && argv[3] == "--module-version" {
         let version, valid = waot::custom_module_version(argv[4]);
         if !valid { write_stderr("invalid custom module version"); exit(2); }

@@ -9,13 +9,14 @@ jobs:
   goose-build-and-test:
     name: Build & test Goose wtime (goosew + previous wtime-aot)
     runs-on: ubuntu-24.04
-    env:
+    env: &bootstrap_versions
       GOOSEW_VERSION: v2026.6-2
       PREV_WTIME_VERSION: v0.14.0
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install goosew and previous wtime-aot / wtime-cli
+      - &bootstrap
+        name: Install goosew and previous wtime-aot / wtime-cli
         run: |
           mkdir -p "$HOME/.local/opt/goose-to-wasm" "$HOME/.local/opt/prev-wtime"
           curl -fsSL "https://github.com/mewhhaha/goose-to-wasm/releases/download/${GOOSEW_VERSION}/goose-to-wasm-${GOOSEW_VERSION}-linux-x64.tar.gz" \
@@ -284,12 +285,34 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+  store-cross:
+    name: Generate x64 Store images with Goose
+    runs-on: ubuntu-24.04
+    env: *bootstrap_versions
+    steps:
+      - uses: actions/checkout@v4
+      - *bootstrap
+      - run: |
+          goosew src/test_store_compile.goose --target wasm-direct --wasm-memory64 --wasm-max-pages 1048576 -O2 -o compiler.wasm
+          "$HOME/.local/opt/prev-wtime/wtime-aot" compiler.wasm --backend x64 -o compiler.elf
+          chmod +x compiler.elf
+          python3 -B scripts/check_store_targets.py --compile ./compiler.elf x86_64-linux images
+      - uses: actions/upload-artifact@v4
+        with:
+          name: goose-x64-images
+          path: images/
+          if-no-files-found: error
+          retention-days: 1
+
   store-fixtures:
     name: Rust Store fixtures on ${{ matrix.target }}
+    needs: store-cross
     strategy:
       fail-fast: false
       matrix:
         include:
+          - runner: ubuntu-24.04
+            target: x86_64-linux
           - runner: macos-15
             target: aarch64-macos
           - runner: macos-15-intel
@@ -310,6 +333,14 @@ jobs:
           python-version: '3.12'
       - run: rustup toolchain install 1.99.0 --profile minimal
       - run: cargo +1.99.0 build --locked --manifest-path reference/tools/wtime-component-host/Cargo.toml --bin wtime-run
+      - uses: actions/download-artifact@v4
+        if: startsWith(matrix.target, 'x86_64-')
+        with:
+          name: goose-x64-images
+          path: images
+      - name: Execute matching Goose Store images and reject foreign versions
+        if: startsWith(matrix.target, 'x86_64-')
+        run: python -B scripts/check_store_targets.py --execute reference/tools/wtime-component-host/target/debug/wtime-run${{ runner.os == 'Windows' && '.exe' || '' }} ${{ matrix.target }} images
       - run: python -B scripts/check_store_targets.py --capture reference/tools/wtime-component-host/target/debug ${{ matrix.target }} fixtures
       - uses: actions/upload-artifact@v4
         with:
@@ -330,7 +361,7 @@ jobs:
           path: build
       - run: |
           chmod +x build/store-reader/serialized.elf
-          for target in aarch64-macos x86_64-macos x86_64-windows; do
+          for target in x86_64-linux aarch64-macos x86_64-macos x86_64-windows; do
             python3 -B scripts/check_store_targets.py --reader build/store-reader/serialized.elf "$target" "build/store-$target"
           done
 
