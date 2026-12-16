@@ -12,6 +12,7 @@ import wasi.filesystem;
 import wasi.net_types;
 import wasi.native;
 import wasi.socket_io;
+import wasi.resolver;
 
 fn net_errno(rc: i64) -> u64 {
     if rc == -1 || rc == -13 { return 1; }
@@ -127,17 +128,6 @@ fn socket_addr(inst: const wcomp::ComponentInstance&, value: wcomp::ComponentVal
     } else {
         for i in 4 { addr[4+i] = inst.children[ip.first+i].bits as! u8; }
     }
-}
-
-fn net_allowed(ctx: const Preview2&, addr: const u8[:]) -> bool {
-    if ctx.allow_net { return true; }
-    if !ctx.allow_loopback { return false; }
-    if addr[0] == 2 { return addr[4] == 127; }
-    if addr[0] != 10 { return false; }
-    for i in 8..18 { if addr[i] != 0 { return false; } }
-    if addr[18] == 255 && addr[19] == 255 { return addr[20] == 127; }
-    for i in 18..23 { if addr[i] != 0 { return false; } }
-    return addr[23] == 1;
 }
 
 fn net_address(inst: wcomp::ComponentInstance&, ty: i64, addr: const u8[:], with_port: bool) -> wcomp::ComponentVal {
@@ -475,73 +465,6 @@ fn datagram_call(ctx: Preview2&, inst: wcomp::ComponentInstance&, id: u32,
     return net_ok(inst, out, ty, value);
 }
 
-fn numeric_ipv4(text: const u8[:], out: u8[:]) -> bool {
-    var start: i64 = 0;
-    var n: i64 = 0;
-    var value: i64 = 0;
-    for i in text.len+1 {
-        if i == text.len || text[i] == '.' {
-            if n == 4 || i == start || (i-start > 1 && text[start] == '0') { return false; }
-            out[n] = value as u8;
-            n += 1;
-            start = i+1;
-            value = 0;
-        } else {
-            if text[i] < '0' || text[i] > '9' { return false; }
-            value = 10*value+(text[i] as i64)-48;
-            if value > 255 { return false; }
-        }
-    }
-    return n == 4;
-}
-
-fn numeric_ipv6(text: const u8[:], out: u8[:]) -> bool {
-    var i: i64 = 0;
-    var n: i64 = 0;
-    var gap: i64 = -1;
-    if text.len >= 2 && text[0] == ':' && text[1] == ':' { i = 2; gap = 0; }
-    while i < text.len {
-        let start = i;
-        if n >= 16 { return false; }
-        var v: i64 = 0;
-        while i < text.len && text[i] != ':' {
-            if text[i] == '.' {
-                if n > 12 || !numeric_ipv4(text[start..], out[n..]) { return false; }
-                n += 4;
-                i = text.len;
-                break;
-            }
-            let d = parse_digit(text[i], 16);
-            if d < 0 || i-start >= 4 { return false; }
-            v = v*16+d;
-            i += 1;
-        }
-        if i == start { return false; }
-        if i == text.len && contains_dot(text[start..]) { break; }
-        out[n] = (v >> 8) as u8;
-        out[n+1] = v as! u8;
-        n += 2;
-        if i == text.len { break; }
-        i += 1;
-        if i == text.len { return false; }
-        if text[i] == ':' {
-            if gap >= 0 { return false; }
-            gap = n;
-            i += 1;
-        }
-    }
-    if gap < 0 { return n == 16; }
-    if n >= 16 { return false; }
-    for j in n-gap { out[15-j] = out[n-1-j]; }
-    for j in 16-n { out[gap+j] = 0; }
-    return true;
-}
-
-fn contains_dot(text: const u8[:]) -> bool {
-    for c in text { if c == '.' { return true; } }
-    return false;
-}
-
 fn resolve_call(ctx: Preview2&, inst: wcomp::ComponentInstance&, id: u32,
     args: const wcomp::ComponentVal[:], ty: i64, out: wcomp::ComponentVal&) -> wcomp::ComponentError {
     let kind = if id == NET_RESOLVE { ctx.net.network } else { ctx.net.resolver };
@@ -552,7 +475,7 @@ fn resolve_call(ctx: Preview2&, inst: wcomp::ComponentInstance&, id: u32,
     if id == NET_RESOLVE {
         let name = wcomp::byte_contents(inst, args[1]);
         var r = Resolver {};
-        let failure = resolve_literal(ctx, name, r);
+        let failure = resolve_name(ctx, name, r);
         if failure != 0 { return net_fail(ctx, inst, out, ty, failure); }
         ctx.next_net += 1;
         let err = p2_handle(inst, value, ctx.net.resolver, value.ty, ctx.next_net);
@@ -562,39 +485,14 @@ fn resolve_call(ctx: Preview2&, inst: wcomp::ComponentInstance&, id: u32,
         let r = ctx.resolvers.get(key);
         if r {
             if r.error != 0 { return net_fail(ctx, inst, out, ty, r.error); }
-            if r.first[0] != 0 {
-                let ip = net_address(inst, ctx.net.ip, r.first, false);
-                r.first = r.second;
-                r.second[0] = 0;
+            if r.cursor < r.answers.len {
+                let ip = net_address(inst, ctx.net.ip, r.answers[r.cursor].addr, false);
+                r.cursor += 1;
                 value = wcomp::variant_value(inst, value.ty, 1, ip);
             }
         } else { return wcomp::resource_error("unknown resolver"); }
     }
     return net_ok(inst, out, ty, value);
-}
-
-fn resolve_literal(ctx: const Preview2&, name: const u8[:], r: Resolver&) -> u64 {
-    if name.len == 0 || name.len > 255 { return 3; }
-    var host: u8[..255] = "";
-    for b in name {
-        if b <= 32 || b == '/' || b == 92 { return 3; }
-        host.push(if b >= 'A' && b <= 'Z' { b+32 } else { b });
-    }
-    if host == "localhost" {
-        r.first[0] = 10;
-        r.first[23] = 1;
-        r.second[0] = 2;
-        r.second[4] = 127;
-        r.second[7] = 1;
-    } else {
-        let brackets = host.len > 1 && host[0] == '[' && host[host.len-1] == ']';
-        let literal = host[(if brackets { 1 } else { 0 })..(if brackets { host.len-1 } else { host.len })];
-        if numeric_ipv4(literal, r.first[4..8]) { r.first[0] = 2; }
-        else if numeric_ipv6(literal, r.first[8..24]) { r.first[0] = 10; }
-        else { r.error = 18; }
-    }
-    if !net_allowed(ctx, r.first) { return 1; }
-    return 0;
 }
 
 // Map Preview 2's socket enum to Preview 3's variant, which merges

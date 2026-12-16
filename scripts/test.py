@@ -186,6 +186,40 @@ def test_preview2_http(tmp: Path, goosew: str, bootstrap: str, runner: Path) -> 
     print("  [PASS] Preview 2 HTTP incoming handler, policy, headers, chunked trailers and framing")
 
 
+def test_resolver(elf: Path) -> None:
+    import socket
+    import struct
+
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as server:
+        server.bind(("127.0.0.1", 0))
+        server.settimeout(4)
+        with subprocess.Popen([elf, "--", str(server.getsockname()[1])]) as proc:
+            try:
+                for name in (b"service", b"absent"):
+                    for kind in (1, 28):
+                        query, peer = server.recvfrom(512)
+                        question = bytes([len(name)]) + name + b"\x04test\0" + struct.pack("!HH", kind, 1)
+                        assert query[12:] == question
+                        if name == b"absent":
+                            server.sendto(query[:2] + b"\x81\x83" + query[4:], peer)
+                            continue
+                        # CNAME service.test -> node.test. Use compressed owner names,
+                        # several distinct addresses, and one duplicate.
+                        alias = b"\x04node\xc0\x14"
+                        pointer = struct.pack("!H", 0xc000 | (len(query) + 12))
+                        records = [b"\xc0\x0c" + struct.pack("!HHIH", 5, 1, 60, len(alias)) + alias]
+                        addresses = [b"\x7f\0\0\x05", b"\x7f\0\0\x06"] if kind == 1 else [bytes(15) + b"\1"]
+                        for addr in [*addresses, addresses[0]]:
+                            records.append(pointer + struct.pack("!HHIH", kind, 1, 60, len(addr)) + addr)
+                        header = query[:2] + struct.pack("!HHHHH", 0x8180, 1, len(records), 0, 0)
+                        server.sendto(header + question + b"".join(records), peer)
+                assert proc.wait(timeout=5) == 0
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+    print("  [PASS] Host aliases, lookup grants, loopback DNS A, AAAA, CNAME, duplicate answers and NXDOMAIN")
+
+
 def test_preview2_network(tmp: Path, goosew: str, bootstrap: str) -> None:
     import socket
     import time
@@ -1575,6 +1609,7 @@ def main() -> int:
             print("  [MPK]", run([str(keys), "--allow-files", "/proc", "--"]).stdout.strip())
             test_preview2_files(tmp, goosew, bootstrap)
             test_preview3_files(tmp, goosew, bootstrap)
+            test_resolver(build_linux_test(tmp, "resolver", goosew, bootstrap))
             test_preview2_network(tmp, goosew, bootstrap)
             test_preview3_network(tmp, goosew, bootstrap)
             reactor = run([sys.executable, "-B", "scripts/check_reactor.py", "--goosew", goosew, "--wtime-aot", bootstrap])

@@ -14,6 +14,7 @@ import wasi.filesystem;
 import wasi.fs_types;
 import wasi.net_types;
 import wasi.sockets;
+import wasi.resolver;
 import wasi.socket_io;
 import wasi.native;
 import wasi.p3_files;
@@ -92,26 +93,26 @@ fn add_p3_sockets(l: wcomp::ComponentLinker&, ctx: Preview2&) -> wcomp::Componen
 fn p3_lookup(ctx: Preview2&, inst: wcomp::ComponentInstance&, name: const u8[:],
     ty: i64, out: wcomp::ComponentVal&) -> wcomp::ComponentError {
     var r = Resolver {};
-    var failure = resolve_literal(ctx, name, r);
-    // Name lookup has no port. A host grant permits lookup, while send
-    // still checks the exact port against the original authority.
-    if failure == 1 {
-        for grant in ctx.http_grants {
-            if http_eq(grant.host, name) { failure = 0; break; }
-        }
+    var granted = false;
+    for grant in ctx.http_grants {
+        if http_eq(grant.host, name) { granted = true; break; }
     }
-    if failure != 0 || r.error != 0 {
+    let failure = resolve_name(ctx, name, r, granted);
+    var n: i64 = 0;
+    for answer in r.answers { if !ipv4_mapped(answer.addr) { n += 1; } }
+    if failure != 0 || r.error != 0 || n == 0 {
         let code: u64 = if failure == 1 { 0 } else if failure != 0 { 1 } else { 2 };
         out = wcomp::variant_value(inst, ty, 1, wcomp::ComponentVal { ty: field_type(inst, ty, 1), bits: code, .. });
         return wcomp::ComponentError {};
     }
-    let n: i64 = if r.second[0] == 0 { 1 } else { 2 };
     let value = wcomp::ComponentVal { ty: field_type(inst, ty, 0), length: n, first: inst.children.len, .. };
     inst.children.resize(value.first+n, wcomp::ComponentVal {});
-    for i in n {
-        let addr = if i == 0 { r.first } else { r.second };
-        let item = net_address(inst, ctx.net.ip, addr, false);
+    var i: i64 = 0;
+    for answer in r.answers {
+        if ipv4_mapped(answer.addr) { continue; }
+        let item = net_address(inst, ctx.net.ip, answer.addr, false);
         inst.children[value.first+i] = item;
+        i += 1;
     }
     return net_ok(inst, out, ty, value);
 }

@@ -203,6 +203,41 @@ def check_network(runner, guest, options=()):
                 raise SystemExit(f"{runner} {grant}: incorrect client bytes")
 
 
+def compare_local_aliases(oracle, runner, reference, tmp):
+    # Never ask an external nameserver about the test names. Use only aliases
+    # present in the local loopback records and report when none are installed.
+    aliases = set()
+    for line in Path("/etc/hosts").read_text(errors="replace").splitlines():
+        fields = line.partition("#")[0].lower().split()
+        if fields[:2] in (["::1", "localhost"], ["127.0.0.1", "localhost"]):
+            aliases.update({"ip6-localhost", "ip6-loopback"}.intersection(fields[2:]))
+    if not aliases:
+        print("No ip6-localhost or ip6-loopback aliases configured. Local alias comparison skipped.")
+        return
+    guest = compile_guest(reference, tmp, "aliases", r"""
+use std::net::ToSocketAddrs;
+fn main() {
+    for name in std::env::args().skip(1) {
+        match (name.as_str(), 8080).to_socket_addrs() {
+            Ok(addrs) => {
+                let addresses: Vec<_> = addrs.map(|s| s.ip()).collect();
+                assert!(!addresses.is_empty() && addresses.iter().all(|ip| ip.is_loopback()));
+                println!("{name} loopback");
+            }
+            Err(error) => println!("{name} {:?}", error.kind()),
+        }
+    }
+}
+""")
+    names = sorted(aliases) + [s.upper() for s in sorted(aliases)]
+    for grant, expected in (("--allow-net", "loopback"), ("--allow-loopback", "PermissionDenied")):
+        for exe in (oracle, runner):
+            run = subprocess.run([exe, grant, guest, "--", *names], capture_output=True, timeout=30)
+            output = "".join(f"{name} {expected}\n" for name in names).encode()
+            assert (run.returncode, run.stdout, run.stderr) == (0, output, b""), run
+    print(f"Rust and Goose agreed on {len(names)} local alias lookups under both network grants.")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("reference", type=Path, help="Rust wtime checkout at 2fe6f48")
@@ -226,6 +261,8 @@ def main():
                "fn main() {\n" + checks + '    println!("random checks passed");\n}\n')
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
+        if args.oracle:
+            compare_local_aliases(args.oracle, args.runner, args.reference, tmp)
         hello = compile_guest(args.reference, tmp, "hello_cwasm", source)
         cli = compile_guest(args.reference, tmp, "arguments", ARGS)
         poll = compile_guest(args.reference, tmp, "poll", POLL)

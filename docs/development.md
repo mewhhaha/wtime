@@ -1737,7 +1737,7 @@ Two of the three large Rust components previously stopped at the missing filesys
 
 ### Preview 2 sockets on Linux x64
 
-The [socket adapter](../src/wasi/sockets.goose) denies network access by default. Use `build/wtime-run --allow-loopback app.wasm` for loopback traffic. The broader `--allow-net` grant allows arbitrary IP destinations and binds. Name lookup handles numeric addresses and `localhost`. Other DNS names remain unresolved. The default socket quota is 64 per context. Streams and socket pollables retain their socket until the last handle drops.
+The [socket adapter](../src/wasi/sockets.goose) denies network access by default. Use `build/wtime-run --allow-loopback app.wasm` for loopback traffic. The broader `--allow-net` grant allows arbitrary IP destinations and binds. Name lookup handles numeric addresses and `localhost` directly. The [Goose resolver](../src/wasi/resolver.goose) checks the network grant before reading `/etc/hosts` or querying the nameservers in `/etc/resolv.conf`. An HTTP host grant permits lookup for that name. Sending still requires the configured port. The default socket quota is 64 per context. Streams and socket pollables retain their socket until the last handle drops.
 
 The [Linux host](../src/aot/support/runner.goose) uses nonblocking sockets. The [stream adapter](../src/wasi/socket_io.goose) buffers up to 64 KiB of pending TCP output per socket. Socket readiness, timers and standard streams share the Preview 2 poll list. Blocking TCP reads and writes have a 30-second limit. The bootstrap executable lacks the native socket imports.
 
@@ -1749,7 +1749,9 @@ The four network runs in [the Rust guest comparison](../scripts/check_wasip2.py)
 | `tcp.wasm` | `remediation_regressions.rs` findings 7, 9 and 10 | Backlog changes before and after listen, connect after bind, nonblocking writes to a slow reader with all 2,097,289 bytes compared, and a one-socket cap held by the surviving input stream |
 | `udp.wasm` | `remediation_regressions.rs` findings 11 and 12 | Single-use batch permits, rejection of stale streams, and delivery from a different peer on the original port after disconnect |
 
-These are synchronous checks. They do not establish concurrent execution, system DNS behavior, native option parity or full coverage of socket errors.
+Run `python3 -B scripts/test.py` for the [resolver fixture](../src/test_resolver.goose). Its loopback server tests A and AAAA records, compressed CNAMEs, duplicate suppression and NXDOMAIN without a public resolver. The Preview 2 comparison checks configured local aliases in lower and upper case against Rust. It explicitly reports an exclusion when the two aliases are absent. On the development host all four queries resolved to loopback with `--allow-net` and returned `PermissionDenied` with `--allow-loopback` on both hosts.
+
+Lookup is synchronous. DNS uses connected UDP with a shared one-second budget for both queries per nameserver, at most three nameservers and 32 addresses. The HTTP client uses the first answer. TCP retry after truncation, search suffixes, other NSS sources, full address selection, cancellation during lookup and TLS remain open in [#15](https://github.com/mewhhaha/wtime/issues/15).
 
 ### Runner fuel and deadlines
 

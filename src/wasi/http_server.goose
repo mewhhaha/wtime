@@ -28,6 +28,7 @@ import wasi.host_call;
 import wasi.filesystem;
 import wasi.native;
 import wasi.sockets;
+import wasi.resolver;
 import wasi.socket_io;
 import wasi.http_fields;
 import wasi.http_wire;

@@ -13,6 +13,7 @@ import wasi.filesystem;
 import wasi.native;
 import wasi.socket_io;
 import wasi.sockets;
+import wasi.resolver;
 import wasi.http_types;
 import wasi.http_fields;
 import wasi.http_wire;
@@ -45,7 +46,16 @@ fn http_destination(ctx: Preview2&, req: HttpMessage&, addr: u8[28]&) -> i64 {
         if (grant.port == 0 || grant.port == port) && http_eq(host,grant.host) { allowed = true; break; }
     }
     if !allowed { return 15; }
-    if addr[0] == 0 { return 2; }
+    if addr[0] == 0 {
+        var r = Resolver {};
+        let deadline = http_deadline(ctx,req,0);
+        lookup_host(host,r,deadline);
+        if clock_ns() >= deadline { return 8; }
+        if r.answers.len == 0 { return 2; }
+        addr = r.answers[0].addr;
+        addr[2] = (port >> 8) as u8;
+        addr[3] = port as! u8;
+    }
     return -1;
 }
 

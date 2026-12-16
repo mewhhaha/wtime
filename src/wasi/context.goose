@@ -88,9 +88,13 @@ struct NetworkTypes {
     results: i64[56] = [0; 56],
 }
 
+struct ResolvedAddress {
+    addr: u8[28] = [0; 28],
+}
+
 struct Resolver {
-    first: u8[28] = [0; 28],
-    second: u8[28] = [0; 28],
+    answers: ResolvedAddress[..32] = [],
+    cursor: i64 = 0,
     error: u64 = 0,
 }
 

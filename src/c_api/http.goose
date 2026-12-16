@@ -10,6 +10,7 @@ import wasi.http_workers;
 import wasi.http_wire;
 import wasi.native;
 import wasi.sockets;
+import wasi.resolver;
 import runtime.store;
 import c_api.components;
 import c_api.errors;
