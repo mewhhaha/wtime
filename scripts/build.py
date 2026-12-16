@@ -282,7 +282,7 @@ def build_host(goosew: str, flags: list[str], entrypoint: str, *, linux: bool, a
             if windows and (source.parent / "windows" / source.name).is_file():
                 selected = source.parent / "windows" / source.name
             if arm_store:
-                variant = "linux" if source.name == "command_platform.goose" else "arm64"
+                variant = "linux" if source.name in {"command_platform.goose", "native.goose", "serve_command.goose"} else "arm64"
                 selected = source.parent / variant / source.name
             dest = stage / "wasi" / source.name
             if source.name == "build_id.goose":
@@ -290,7 +290,7 @@ def build_host(goosew: str, flags: list[str], entrypoint: str, *, linux: bool, a
                 salted = "true" if os.getenv("WTIME_AOT_BUILD_SALT") else "false"
                 dest.write_text(f'namespace wwasi;\nlet BUNDLE_BUILD_ID: const u8[:] = "{identity}";\n'
                                 f'let SALTED_BUILD: bool = {salted};\n')
-            elif linux and source.name == "native.goose":
+            elif (linux or arm_store) and source.name == "native.goose":
                 # Bind disk entries to the actual compiler sources, host and
                 # build configuration. Exclude ephemeral output and cache paths.
                 salt = hashlib.sha256()

@@ -104,6 +104,9 @@ fn a64_store_timer(a: A64Asm&) {
     let parent = a64_new_label(a);
     let wait = a64_new_label(a);
     a64_mov_rr(a,true,9,0);
+    a64_emit(a,0xb9000921); // str w1,[x9,#8] (control socket or -1)
+    a64_mov_imm64(a,10,0x2000); // POLLRDHUP, ignore normal HTTP/2 data
+    a64_emit(a,0xb9000d2a); // str w10,[x9,#12]
     a64_str64_uoff(a,2,9,16);
     a64_str64_uoff(a,3,9,24);
     a64_mov_imm64(a,0,0x50f00);
@@ -112,10 +115,18 @@ fn a64_store_timer(a: A64Asm&) {
     for i in 2..5 { a64_mov_imm64(a,i as u32,0); }
     a64_syscall(a,220); // clone
     a64_cmp(a,0,31,1,parent);
+    let no_timer = a64_new_label(a);
+    a64_mov_imm64(a,2,0);
+    a64_ldr64_uoff(a,10,9,16);
+    a64_cmp(a,10,31,11,no_timer);
+    a64_add_imm(a,true,2,9,16);
+    a64_bind(a,no_timer);
     a64_bind(a,wait);
-    a64_add_imm(a,true,0,9,16);
-    a64_mov_rr(a,true,1,0); // remainder on EINTR
-    a64_syscall(a,101); // nanosleep
+    a64_add_imm(a,true,0,9,8);
+    a64_mov_imm64(a,1,1);
+    a64_mov_imm64(a,3,0);
+    a64_mov_imm64(a,4,8);
+    a64_syscall(a,73); // ppoll updates remaining timeout on EINTR
     a64_mov_imm64(a,1,0xfffffffffffffffc);
     a64_cmp(a,0,1,0,wait);
     a64_mov_imm64(a,0,0x7fff0002);

@@ -199,7 +199,11 @@ fn a64_process_call(a: A64Asm&, m: const wdec::Module&, imp: wdec::ImportRec,
     let name = wdec::mod_slice(m,imp.name_span);
     // Only the private linker exports wt_store_* in its embedded helper.
     let command = (a.platform_call >= 0 && (name == "wt_cli_input" || name == "wt_cli_message")) ||
-        starts_with(name,"wt_store_") || name == "wt_preopen" || name == "wt_open" ||
+        starts_with(name,"wt_store_") || name == "wt_cache_dir" || name == "wt_cache_entry" ||
+        name == "wt_preopen" || name == "wt_open" || name == "wt_shutdown_fd" ||
+        name == "wt_pool" || name == "wt_cancel_worker" || name == "wt_request_worker" ||
+        name == "wt_socket" || name == "wt_send" || name == "wt_recv" ||
+        name == "wt_parallelism" || name == "wt_reactor" ||
         name == "wt_mutate" || name == "wt_read" || name == "wt_write" || name == "wt_ctl";
     if !command && !starts_with(name,"gs_os_") && name != "gs_find_any" && name != "gs_find_pair" && name != "gs_trim_memory" {
         return false;
@@ -433,9 +437,58 @@ fn a64_primitive(a: A64Asm&, lib: const wdec::Module&, imp: wdec::ImportRec,
         a64_process_syscall(a,437,2);
         a64_frame(a,32,false);
     } else if name == "sys_openat" { a64_open_flags(a); a64_process_syscall(a,56,2); }
-    else if name == "sys_poll" {
+    else if name == "sys_clone" {
+        // Linux ARM64 takes TLS before child_tid.
+        a64_mov_rr(a,true,9,3);
+        a64_mov_rr(a,true,3,4);
+        a64_mov_rr(a,true,4,9);
+        a64_syscall(a,220);
+    }
+    else if name == "sys_epoll_create1" { a64_syscall(a,20); }
+    else if name == "sys_epoll_ctl" { a64_epoll_ctl(a); }
+    else if name == "sys_epoll_wait" { a64_epoll_wait(a); }
+    else if name == "sys_eventfd2" { a64_syscall(a,19); }
+    else if name == "sys_fcntl" { a64_syscall(a,25); }
+    else if name == "sys_affinity" { a64_process_syscall(a,123,4); }
+    else if name == "sys_exit_group" { a64_syscall(a,94); }
+    else if name == "sys_getpid" { a64_syscall(a,172); }
+    else if name == "sys_getppid" { a64_syscall(a,173); }
+    else if name == "sys_prctl" { a64_syscall(a,167); }
+    else if name == "sys_sigprocmask" { a64_process_syscall(a,135,6); }
+    else if name == "sys_signalfd" { a64_process_syscall(a,74,2); }
+    else if name == "sys_kill" { a64_syscall(a,129); }
+    else if name == "sys_socketpair" { a64_process_syscall(a,199,8); }
+    else if name == "sys_socket" { a64_syscall(a,198); }
+    else if name == "sys_bind" { a64_process_syscall(a,200,2); }
+    else if name == "sys_connect" { a64_process_syscall(a,203,2); }
+    else if name == "sys_listen" { a64_syscall(a,201); }
+    else if name == "sys_accept" { a64_process_syscall(a,242,6); }
+    else if name == "sys_local" { a64_process_syscall(a,204,6); }
+    else if name == "sys_remote" { a64_process_syscall(a,205,6); }
+    else if name == "sys_shutdown" { a64_syscall(a,210); }
+    else if name == "sys_set_option" { a64_process_syscall(a,208,8); }
+    else if name == "sys_sock_error" { a64_process_syscall(a,209,24); }
+    else if name == "sys_fionread" { a64_process_syscall(a,29,4); }
+    else if name == "sys_send_guest" || name == "sys_recv_guest" {
+        // Only the checked payload lives in the outer linear memory.
+        a64_ldr64_uoff(a,9,26,0);
+        a64_add_rr(a,true,1,1,9);
+        a64_add_rr(a,true,4,4,19);
+        if name == "sys_recv_guest" { a64_process_syscall(a,207,32); }
+        else {
+            let addressed = a64_new_label(a);
+            a64_cmp(a,5,31,1,addressed);
+            a64_mov_imm64(a,4,0);
+            a64_bind(a,addressed);
+            a64_syscall(a,206);
+        }
+    }
+    else if name == "sys_poll" || name == "sys_poll_many" {
         // Linux arm64 has ppoll with a timespec instead of poll with ms.
         a64_frame(a,16,true);
+        let forever = a64_new_label(a);
+        let poll = a64_new_label(a);
+        a64_cmp(a,2,31,11,forever);
         a64_mov_imm64(a,3,1000);
         a64_udiv(a,true,4,2,3);
         a64_str64_uoff(a,4,31,0);
@@ -445,14 +498,20 @@ fn a64_primitive(a: A64Asm&, lib: const wdec::Module&, imp: wdec::ImportRec,
         a64_mul(a,true,2,2,3);
         a64_str64_uoff(a,2,31,8);
         a64_get_sp(a,2);
+        a64_b(a,poll);
+        a64_bind(a,forever);
+        a64_mov_imm64(a,2,0);
+        a64_bind(a,poll);
         a64_mov_imm64(a,3,0);
         a64_mov_imm64(a,4,8);
-        a64_process_syscall(a,73,1);
+        if name == "sys_poll" { a64_add_rr(a,true,0,19,0); }
+        a64_syscall(a,73);
         a64_frame(a,16,false);
     }
     else if name == "sys_unlinkat" { a64_process_syscall(a,35,2); }
     else if name == "sys_renameat" { a64_process_syscall(a,38,10); }
     else if name == "sys_mkdirat" { a64_process_syscall(a,34,2); }
+    else if name == "sys_geteuid" { a64_syscall(a,175); }
     else if name == "sys_fchmod" { a64_syscall(a,52); }
     else if name == "sys_pread" { a64_process_syscall(a,67,2); }
     else if name == "sys_pwrite" { a64_process_syscall(a,68,2); }
@@ -473,8 +532,11 @@ fn a64_primitive(a: A64Asm&, lib: const wdec::Module&, imp: wdec::ImportRec,
         // ARM64 puts mode at 16 and a 32-bit link count at 20.
         a64_emit(a,0xB9401022); // ldr w2,[x1,#16]
         a64_emit(a,0xB9401423); // ldr w3,[x1,#20]
+        // Preserve the owner for the shared cache permission checks.
+        a64_emit(a,0xB9401824); // ldr w4,[x1,#24] (uid)
         a64_str64_uoff(a,3,1,16);
-        a64_str64_uoff(a,2,1,24);
+        a64_emit(a,0xB9001822); // str w2,[x1,#24]
+        a64_emit(a,0xB9001C24); // str w4,[x1,#28]
     } else if name == "sys_readlink" {
         a64_mov_rr(a,true,3,2);
         a64_mov_rr(a,true,2,1);
@@ -484,4 +546,43 @@ fn a64_primitive(a: A64Asm&, lib: const wdec::Module&, imp: wdec::ImportRec,
     } else { a64_b(a,trap); return; }
     if ty.len2 == 1 { a64_push_x22(a,0); }
     a64_host_return(a);
+}
+
+// The shared reactor exchanges packed 12-byte events. Linux AArch64
+// aligns the data word to 8 bytes, giving each kernel event a 16-byte stride.
+fn a64_epoll_ctl(a: A64Asm&) {
+    a64_add_rr(a,true,9,19,3);
+    a64_frame(a,16,true);
+    a64_emit(a,0xb940012a); // ldr w10,[x9]
+    a64_str64_uoff(a,10,31,0);
+    a64_emit(a,0xf840412a); // ldur x10,[x9,#4]
+    a64_str64_uoff(a,10,31,8);
+    a64_get_sp(a,3);
+    a64_syscall(a,21);
+    a64_frame(a,16,false);
+}
+
+fn a64_epoll_wait(a: A64Asm&) {
+    let finish = a64_new_label(a);
+    let next = a64_new_label(a);
+    // wt_reactor bounds count to 4096 and checks the packed output.
+    a64_mov_rr(a,true,9,1);
+    a64_frame(a,65536,true);
+    a64_get_sp(a,1);
+    a64_mov_imm64(a,4,0);
+    a64_mov_imm64(a,5,8);
+    a64_syscall(a,22); // epoll_pwait
+    a64_cmp(a,0,31,13,finish);
+    a64_mov_rr(a,true,10,0);
+    a64_bind(a,next);
+    a64_emit(a,0xb940002b); // ldr w11,[x1]
+    a64_emit(a,0xb900012b); // str w11,[x9]
+    a64_ldr64_uoff(a,11,1,8);
+    a64_emit(a,0xf800412b); // stur x11,[x9,#4]
+    a64_add_imm(a,true,1,1,16);
+    a64_add_imm(a,true,9,9,12);
+    a64_sub_imm(a,true,10,10,1);
+    a64_cmp(a,10,31,1,next);
+    a64_bind(a,finish);
+    a64_frame(a,65536,false);
 }

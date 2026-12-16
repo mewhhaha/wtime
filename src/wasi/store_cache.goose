@@ -4,7 +4,8 @@ import std;
 import binary;
 import runtime.digest;
 import aot.serialized;
-import aot.store_compile;
+import wasi.command_compile;
+import wasi.store_target;
 import aot.store_elf;
 import wasi.native;
 import wasi.build_id;
@@ -12,14 +13,16 @@ import wasi.build_id;
 // The local disk cache uses a build salt in addition to the portable
 // component fingerprint. Never derive either identity from a cache file.
 fn cache_identity(profile: waot::StoreProfile, src: const u8[:], fp: u8[>..]&, key: u8[>..]&, component: bool) {
-    waot::store_fingerprint(profile,BUNDLE_BUILD_ID,fp,CACHE_BUILD_ID);
+    waot::store_fingerprint(profile,BUNDLE_BUILD_ID,fp,CACHE_BUILD_ID,STORE_TARGET);
     var b: u8[>..] = [];
     b.append("WTIME-AOT-ARTIFACT-KEY-V1\x00");
     b.append(fp);
     if component { b.append("component-gc-v1"); }
     binary::write_u32le(b,5);
-    binary::write_u32le(b,12);
-    b.append("x86_64-linux");
+    let arch = waot::store_arch(STORE_TARGET);
+    binary::write_u32le(b,(arch.len+6) as u32);
+    b.append(arch);
+    b.append("-linux");
     b.push(0); // inline context restore
     binary::write_u32le(b,0); // default order
     binary::write_u64le(b,src.len as u64);
@@ -61,14 +64,14 @@ fn cached_elf(dir: i64, name: const u8[:], fp: const u8[:], key: const u8[:], ve
         payload[image.identity..image.identity+32] != identity { return false; }
     var layout = waot::StoreElf {};
     let raw = payload[image.start..image.start+image.length];
-    if !waot::store_elf(raw,layout) { return false; }
+    if !waot::store_elf(raw,layout,STORE_TARGET == waot::StoreTarget.LinuxA64) { return false; }
     elf.append(raw);
     return true;
 }
 
 fn compile_cached(src: const u8[:], profile: waot::StoreProfile, elf: u8[>..]&, msg: u8[>..]&,
     dir: i64, component: bool = false) -> bool {
-    if dir < 0 { return waot::store_compile(src,profile,elf,msg,component); }
+    if dir < 0 { return compile_cache_image(src,profile,elf,msg,component); }
     var fp: u8[>..] = [];
     var key: u8[>..] = [];
     var name: u8[>..] = [];
@@ -76,10 +79,10 @@ fn compile_cached(src: const u8[:], profile: waot::StoreProfile, elf: u8[>..]&, 
     var identity: u8[>..] = [];
     cache_identity(profile,src,fp,key,component);
     wrt::digest_hex(key,name);
-    waot::store_version(profile,version);
+    waot::store_version(profile,version,false,[],STORE_TARGET);
     wrt::sha256(src,identity);
     if cached_elf(dir,name,fp,key,version,identity,elf) { return true; }
-    if !waot::store_compile(src,profile,elf,msg,component) { return false; }
+    if !compile_cache_image(src,profile,elf,msg,component) { return false; }
     // A failed cache publication never invalidates a successful compile.
     if elf.len > waot::MAX_BUNDLE-120-64-version.len { return true; }
     var payload: u8[>..] = [];

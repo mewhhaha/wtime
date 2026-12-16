@@ -1,6 +1,8 @@
 // Exercise the Linux ARM64 signal path on the original Store guard guest.
 // Give Wasm a 2 MiB logical stack with only the final 192 KiB committed.
 import std;
+import binary;
+import wasi.native;
 import os;
 import wasi.store_machine;
 import wasi.command_platform;
@@ -19,7 +21,40 @@ fn check(ok: bool, label: const u8[:]) {
     if !ok { print("ARM64 guard: ",label); exit(1); }
 }
 
+
+fn check_reactor() {
+    var empty: u8[0] = [];
+    let ep = wwasi::native_reactor(0,0,0,0,empty);
+    check(ep >= 0,"epoll_create");
+    let ids: u64[2] = [0x1234567887654321,0xdeadbeef11223344];
+    var fds: i64[2] = [0;2];
+    for id,i in ids {
+        let fd = wwasi::native_reactor(1,0,0,0,empty);
+        check(fd >= 0,"eventfd");
+        fds[i] = fd;
+        var event: u8[>..] = [];
+        binary::write_u32le(event,1);
+        binary::write_u64le(event,id);
+        check(wwasi::native_reactor(4,ep,fd,1,event) == 0,"epoll_ctl");
+        check(wwasi::native_reactor(6,0,fd,0,empty) == 0,"wake");
+    }
+    var events: u8[24] = [0;24];
+    check(wwasi::native_reactor(5,ep,0,1000,events) == 2,"epoll_wait");
+    let first = binary::u64le(events,4);
+    let next = binary::u64le(events,16);
+    check(binary::u32le(events,0) == 1 && binary::u32le(events,12) == 1 &&
+        ((first == ids[0] && next == ids[1]) || (first == ids[1] && next == ids[0])),"packed event data");
+    for fd in fds {
+        check(wwasi::native_reactor(7,0,fd,0,empty) == 0,"drain");
+        let _ = wwasi::native_ctl(fd,0,0);
+    }
+    check(wwasi::native_reactor(5,ep,0,0,events) == 0,"empty poll");
+    let _ = wwasi::native_ctl(ep,0,0);
+    print("ARM64 reactor preserved both packed event IDs");
+}
+
 fn main() {
+    check_reactor();
     var module = wdec::Module {};
     var eng = wrt::Engine { pool: module, .. };
     let init = wrt::engine_init(eng,wtype::config_all_phase3());
