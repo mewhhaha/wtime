@@ -69,6 +69,7 @@ struct FiberPool {
     limit: i64 = -1,
     bytes: i64 = 2097152,
     max_warm: i64 = 100,
+    keep_resident: i64 = 0,
     warm: i64 = 0,
     head: u64 = 0,
 }
@@ -164,7 +165,7 @@ fn fiber_slot(fs: FiberStore&, fiber: Fiber) -> i64 {
 }
 
 // Keep the free list in the first two words of the unused mappings.
-// All pages, including the argument and result buffers, are discarded
+// All pages, including the argument and result buffers, are scrubbed
 // on return. Erase the two bookkeeping words before guest entry.
 fn take_warm_stack(pool: FiberPool&, size: i64) -> i64 {
     while pool.head != 0 {
@@ -183,12 +184,32 @@ fn take_warm_stack(pool: FiberPool&, size: i64) -> i64 {
     return 0;
 }
 
+// Discard cold anonymous pages and zero retained pages in place. The
+// stack grows down from the transfer buffers. Never retain those buffers.
+fn scrub_mapping(base: i64, size: i64, requested: i64, stack: bool) -> bool {
+    if requested <= 0 { return native_store_discard(base,size) == 0; }
+    let usable = if stack { size-FIBER_BUFFERS } else { size };
+    let keep = if requested > (usable& -4096) { usable } else { (requested+4095)& -4096 };
+    let start = if stack { usable-keep } else { 0 };
+    if start > 0 && native_store_discard(base,start) != 0 { return false; }
+    let end = start+keep;
+    if end < size && native_store_discard(base+end,size-end) != 0 { return false; }
+    var zero: u8[4096] = [0;4096];
+    var offset = start;
+    while offset < end {
+        let n = if end-offset < zero.len { end-offset } else { zero.len };
+        if native_store_sync_page(zero[..n],base+offset,1) != 0 { return false; }
+        offset += n;
+    }
+    return true;
+}
+
 fn fiber_release(pool: FiberPool&, stack: Fiber) {
     let base = stack.floor as i64;
     let size = ((stack.top-stack.floor) as i64)+FIBER_BUFFERS;
     pool.active -= 1;
     if pool.limit >= 0 && pool.warm < pool.limit && pool.warm < pool.max_warm &&
-        native_store_discard(base,size) == 0 {
+        scrub_mapping(base,size,pool.keep_resident,true) {
         var link: u8[16] = [0;16];
         put64(link,0,pool.head);
         put64(link,8,size as u64);

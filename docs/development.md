@@ -916,6 +916,23 @@ remaining idle reservations. Private unkeyed memory can return to
 and discards its pages. Keyed and shared mappings follow their own release
 paths. Worker processes use the separate eventfd counters described below.
 
+Set `slots.total_gc_heaps` to limit the number of active Stores, including
+those running modules without GC. Rust charges a Store on its first
+instantiation attempt. Goose tracks `slots.stores.len` by Store identity
+until the last associated native component is released. Multiple binds
+in one Store share one charge. A failed module bind retains the Store
+charge, while an admission failure at the Store limit takes no slot.
+
+Managed heaps are allocated on first use. A released heap can return to
+`slots.warm_heaps` up to the smaller of `slots.max_warm` and
+`slots.total_gc_heaps`. By default Linux discards all pages. Set
+`slots.gc_heap_keep_resident` for the heap prefix or
+`slots.stacks.keep_resident` for the top of each continuation stack
+in bytes. The host rounds up to pages, clamps to usable space and
+zeroes the retained bytes. Transfer buffers are always discarded.
+Rust `6946bfe6` applies stack residency but only stores the heap setting
+in its configuration. The Goose heap setting controls actual scrubbing.
+
 Set `slots.stacks.limit` before binding to cap live continuation stacks
 across these Stores. The default is 1,000. Each instance may also impose a
 lower `inst.fiber_pool.limit`. A suspended continuation keeps its slot,
@@ -1503,7 +1520,7 @@ The [C pool test](../tests/fixtures/c-api/pool.c) checks limits of one through f
 
 The [shared pool](../src/wasi/pool.goose) uses four Linux eventfd semaphores per pooled C Engine. Stores, WASI commands and listener workers reserve from the same counters. A failed reservation returns any partial claims. The Engine retains the descriptors until the last handle, including any listeners, is deleted. The [HTTP client](../tests/fixtures/c-api/http.c) holds a streaming request open while checking a second listener, a Store and both command APIs, then checks reuse after shutdown. The standalone runner creates the same counters for each pooled listener. HTTP/1.1 and HTTP/2 handlers request one extra memory on first use of the Preview 1 bridge. Their parent reserves it and releases it on completion or cancellation.
 
-The [continuation pool](../src/wasi/store_cont.goose) honors the C Engine’s stack count and configured continuation stack size. Linux discards private pages before retaining up to 100 idle stacks per Engine, bounded by the stack limit. The native component linker uses a separate pool per component instance. Warm table and GC heap pools, resident stack page tuning and shared async stack accounting remain open.
+The [continuation pool](../src/wasi/store_cont.goose) honors the C Engine’s stack count and configured continuation stack size. Linux discards private pages before retaining up to 100 idle stacks per Engine, bounded by the stack limit. The native component linker can share a [pool](#native-pool-limits-and-epochs) across Stores on one thread. Warm table pooling and cross-worker async accounting remain open.
 
 The Linux x64 C host supports up to 65 private memories per core instance with one-byte or 64 KiB pages. Memory exports use their own descriptors for reads, writes and growth. Imported memories remain unsupported in this host. The C WASI Preview 1 and component Preview 2 and 3 commands use the native Store path. The HTTP server accepts Preview 2 and 3 handlers. The native command and component hosts also support multiple memories. Core instances in a component can import memories from other instances. They support synchronous [stack switching](#compiling-stack-switching-on-linux-x64) and a subset of tables and GC. The library accepts trusted precompiled components with the pinned Rust or Goose build identity. The Rust host rejects Goose's distinct component fingerprint. The [native cache](#native-store-cache-on-linux-x64) is shared by engines with compatible configurations. The C continuation stack size defaults to the smaller of the configured async stack size and 2 MiB, with a 64 KiB minimum. Input buffers for compilation and deserialization are limited to 256 MiB.
 

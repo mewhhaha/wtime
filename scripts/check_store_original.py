@@ -767,24 +767,35 @@ def replay_boundary_modules(host, tmp, goosew, bootstrap, runner):
     reference = host.parents[1] / "wtime-component-host"
     subprocess.run(["cargo", "build", "--locked", "--bin", "wtime-run"], cwd=reference, check=True)
     rust = reference / "target/debug/wtime-run"
+    binaries = {}
     for test, name, flags in (
+        ("pool_reuse", "store_pool_releases_capacity_at_drop", []),
         ("pool_reuse", "pooling_reuses_scrubbed_linear_memory_slots_and_enforces_limits", []),
         ("native_epoch", "epoch_interruption_preempts_live_native_loop_and_blocks_until_raised", ["--epoch"]),
     ):
         case = source.split(f"fn {name}()", 1)[1].split("\n}", 1)[0]
-        module, = re.findall(r'r#"(.*?)"#', case, re.S)
-        if test == "pool_reuse":
+        stores = name == "store_pool_releases_capacity_at_drop"
+        if stores:
+            module, = re.findall(r'wasm\("([^"]+)"\)', case)
+        else:
+            module, = re.findall(r'r#"(.*?)"#', case, re.S)
+        if test == "pool_reuse" and not stores:
             # Drive the two host growth steps through an extra guest export.
             module = module.rstrip()[:-1] + ' (func (export "grow") (param i32) (result i32) local.get 0 memory.grow))'
         wat, wasm = (tmp / f"{test}.{suffix}" for suffix in ("wat", "guest.wasm"))
         wat.write_text(module)
         subprocess.run([runner.with_name("wtime-conformance"), "encode", wat, "-o", wasm], check=True)
-        binary = build_linux_test(tmp, test, goosew, bootstrap, memory_views=test == "native_epoch")
+        if test not in binaries:
+            binaries[test] = build_linux_test(tmp, test, goosew, bootstrap, memory_views=test == "native_epoch")
+        binary = binaries[test]
         for label, producer in (("Rust", rust), ("Goose", runner)):
             image = tmp / f"{test}-{label}.cwasm"
             subprocess.run([producer, "compile", *flags, wasm, "-o", image], check=True, timeout=30)
             print(f"Replaying {name} with {label} image on Goose Store", flush=True)
-            subprocess.run([binary, "--allow-files", tmp, "--", image], check=True, timeout=30)
+            command = [binary, "--allow-files", tmp, "--", image]
+            if stores:
+                command.append("stores")
+            subprocess.run(command, check=True, timeout=30)
 
 
 def check_native_poll(host, tmp, goosew, bootstrap, compiler, runner):

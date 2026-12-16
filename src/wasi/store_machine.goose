@@ -447,12 +447,78 @@ struct NativeCounts {
     tables: i64 = 0,
 }
 
+struct PooledStore {
+    id: u64,
+    users: i64,
+}
+
 root struct NativePool {
+    stores: PooledStore[>..<] = [],
+    warm_heaps: i64[>..<] = [],
+    gc_heap_keep_resident: i64 = 0,
+    total_gc_heaps: i64 = 1000,
     stacks: FiberPool = FiberPool { limit: 1000, .. },
     limits: NativeCounts = NativeCounts { 1000,1000,1000 },
     active: NativeCounts = NativeCounts {},
     max_warm: i64 = 100,
     warm: i64[>..<] = [],
+}
+
+// Rust charges the Store on the first instantiation attempt, before
+// resolving imports. Further core instances share that charge. Component
+// instances bound to the same Store release it on the last teardown.
+fn acquire_native_store(pool: NativePool&?, id: u64, held: u64&, message: u8[>..]&) {
+    if pool == null { return; }
+    if held != 0 {
+        if held != id { message.append("native instance belongs to another Store"); }
+        return;
+    }
+    for entry,i in pool.stores {
+        if entry.id == id {
+            pool.stores[i].users += 1;
+            held = id;
+            return;
+        }
+    }
+    if pool.stores.len >= pool.total_gc_heaps {
+        format(message,"maximum concurrent stores limit of ",pool.total_gc_heaps," reached");
+        return;
+    }
+    pool.stores.push(PooledStore { id,1 });
+    held = id;
+}
+
+fn release_native_store(pool: NativePool&?, held: u64&) {
+    if pool == null || held == 0 { return; }
+    for entry,i in pool.stores {
+        if entry.id != held { continue; }
+        if entry.users > 1 {
+            pool.stores[i].users -= 1;
+        } else {
+            let last = pool.stores.pop();
+            if i < pool.stores.len { pool.stores[i] = last; }
+        }
+        held = 0;
+        return;
+    }
+}
+
+fn take_native_heap(pool: NativePool&?) -> i64 {
+    if pool {
+        if pool.warm_heaps.len != 0 { return pool.warm_heaps.pop(); }
+    }
+    return native_store_heap(GC_RESERVE);
+}
+
+fn release_native_heap(pool: NativePool&?, base: i64) {
+    if pool {
+        if pool.warm_heaps.len < pool.max_warm && pool.warm_heaps.len < pool.total_gc_heaps &&
+            scrub_mapping(base,GC_RESERVE,pool.gc_heap_keep_resident,false) {
+            pool.warm_heaps.push(base);
+            return;
+        }
+    }
+    let _ = native_store_release(base,GC_RESERVE);
 }
 
 fn check_capacity(pool: NativePool&?, memories: i64, tables: i64, message: u8[>..]&) {
@@ -488,6 +554,7 @@ fn return_native_slots(pool: NativePool&?, held: NativeCounts&) {
 
 fn drain_native_pool(pool: NativePool&) {
     let _ = take_warm_stack(pool.stacks,0);
+    while pool.warm_heaps.len != 0 { let _ = native_store_release(pool.warm_heaps.pop(),GC_RESERVE); }
     while pool.warm.len != 0 { let _ = native_store_release(pool.warm.pop(),4328521728); }
 }
 

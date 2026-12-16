@@ -79,6 +79,8 @@ fn exercise(eng: wrt::Engine&, data: const u8[:], image: waot::ModuleImage, mode
     let full = wcomp::bind_native(eng,c,last,0,gc,reject);
     assert(full.kind != ok && full.message == want);
     let n: i64 = if mode == 0 { 2 } else { 1 };
+    // A failed module admission holds the Store slot until teardown.
+    assert(pool.stores.len == n+1);
     assert(pool.active.instances == n && pool.active.memories == n && pool.active.tables == n);
     wcomp::release_native(first);
     assert(pool.warm.len == 1 && pool.active.instances == n-1 &&
@@ -93,8 +95,42 @@ fn exercise(eng: wrt::Engine&, data: const u8[:], image: waot::ModuleImage, mode
     wcomp::release_native(last);
     wcomp::release_native(second);
     assert(pool.active.instances == 0 && pool.active.memories == 0 && pool.active.tables == 0);
+    assert(pool.stores.len == 0);
     wwasi::drain_native_pool(pool);
     assert(pool.warm.len == 0);
+}
+
+// Port of store_pool_releases_capacity_at_drop. A Store takes one slot
+// across multiple instantiations, even when the module has no managed data.
+fn store_slots(eng: wrt::Engine&, data: const u8[:], image: waot::ModuleImage) {
+    var pool = wwasi::NativePool { total_gc_heaps: 1, .. };
+    var a = wrt::Store {};
+    var b = wrt::Store {};
+    wrt::store_init(a,eng);
+    wrt::store_init(b,eng);
+    var la = wcomp::ComponentLinker {};
+    var lb = wcomp::ComponentLinker {};
+    var ta = wcomp::ResourceTable {};
+    var tb = wcomp::ResourceTable {};
+    var first = wcomp::ComponentInstance { native_pool: &pool,bindings: la,resources: ta, .. };
+    var second = wcomp::ComponentInstance { native_pool: &pool,bindings: lb,resources: tb, .. };
+    let ok = wcomp::ComponentErrorKind.None;
+    assert(wcomp::native_modules(eng,first,data,[image],[0,0]).kind == ok);
+    assert(wcomp::native_modules(eng,second,data,[image],[0]).kind == ok);
+    for _ in 2 {
+        let group = wcomp::new_bag(first.bindings);
+        assert(wcomp::bind_native(eng,a,first,0,group,reject).kind == ok);
+    }
+    assert(pool.stores.len == 1 && pool.active.instances == 2);
+    let group = wcomp::new_bag(second.bindings);
+    let full = wcomp::bind_native(eng,b,second,0,group,reject);
+    assert(full.kind != ok && full.message == "maximum concurrent stores limit of 1 reached");
+    wcomp::release_native(first);
+    assert(pool.stores.len == 0);
+    assert(wcomp::bind_native(eng,b,second,0,group,reject).kind == ok);
+    wcomp::release_native(second);
+    assert(pool.stores.len == 0);
+    wwasi::drain_native_pool(pool);
 }
 
 fn main() {
@@ -108,6 +144,11 @@ fn main() {
     waot::store_version(waot::StoreProfile {},version);
     var image = waot::ModuleImage {};
     assert(read_file(args()[1],data) && waot::module_envelope(data,version,image).len == 0);
+    if args().len > 2 {
+        store_slots(eng,data,image);
+        print("One pooled Store admitted two modules and released capacity on drop");
+        return;
+    }
     for i in 4 { exercise(eng,data,image,i); }
     print("Native pooled reservations passed address reuse, scrubbing, growth and independent limits");
 }

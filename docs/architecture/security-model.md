@@ -32,8 +32,9 @@ not establish isolation of a deployed Goose
 host in `dd` or migration of a live Store across arbitrary host threads.
 
 In the Linux x64 Goose embedding, a [native pool](../development.md#native-pool-limits-and-epochs)
-can limit live core instances, memories and tables on one host thread.
-Only private unkeyed linear memory reservations can enter this pool.
+can limit Stores, core instances, memories, tables and continuation stacks
+on one host thread. Warm heaps and continuation stacks are scrubbed before
+reuse. Among linear memories, only private unkeyed reservations can be reused.
 Returning one removes access to the entire reservation and discards its
 pages. The pool releases the mapping if either operation fails. A separate
 [epoch clock](../../src/wasi/store_epoch.goose) lets a host ticker interrupt

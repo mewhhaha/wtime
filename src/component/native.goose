@@ -62,11 +62,12 @@ fn release_native(inst: ComponentInstance&) {
     }
     inst.native_modules.clear();
     if inst.native_heap != 0 {
-        let _ = wwasi::native_store_release(inst.native_heap,wwasi::GC_RESERVE);
+        wwasi::release_native_heap(inst.native_pool,inst.native_heap);
         inst.native_heap = 0;
     }
     wwasi::release_memories(inst.native_memories,inst.native_pool);
     wwasi::return_native_slots(inst.native_pool,inst.native_held);
+    wwasi::release_native_store(inst.native_pool,inst.native_pool_store);
     inst.native_fields.clear();
 }
 
@@ -133,9 +134,7 @@ fn native_modules(eng: wrt::Engine&, inst: ComponentInstance&, bytes: const u8[:
         if budget < 0 { return link_error("native Store type limit exceeded"); }
         for i in descriptors/4096 { inst.native_descriptors.append(zeros); }
         inst.native_descriptors.append(zeros[..descriptors%4096]);
-        let heap = wwasi::native_store_heap(wwasi::GC_RESERVE);
-        if heap <= 0 { return link_error("failed to reserve native managed heap"); }
-        inst.native_heap = heap;
+        inst.native_needs_heap = true;
     }
     // A module may occur many times or never. Reserve exactly the
     // planned frames up front so embedded addresses remain stable.
@@ -477,10 +476,19 @@ fn bind_native_with<Prepare,Initialize>(eng: wrt::Engine&, s: wrt::Store&, inst:
     var tables: u64[>..] = [];
     var memories: u32[>..] = [];
     var tags: u32[>..] = [];
+    wwasi::acquire_native_store(inst.native_pool,s.store_id,inst.native_pool_store,message);
+    if message.len != 0 { return link_error(message); }
     let resolved = native_import_links(eng,s,inst,m,entry,refs,tables,memories,tags);
     if resolved.kind != ComponentErrorKind.None { return resolved; }
     wwasi::check_capacity(inst.native_pool,m.memories.len,m.tables.len,message);
     if message.len != 0 { return link_error(message); }
+    // A prepared component may never be instantiated. Only take a heap
+    // after admission, before publishing any pointers into the frame.
+    if inst.native_needs_heap && inst.native_heap == 0 {
+        let heap = wwasi::take_native_heap(inst.native_pool);
+        if heap <= 0 { return link_error("failed to reserve native managed heap"); }
+        inst.native_heap = heap;
+    }
     let ready = wwasi::native_layout(m,meta,code,s,0,f,message,0,refs,true,inst.native_tail_bytes);
     if ready {
         message.append(wwasi::map_memories(m,meta,s,f,pos,bounds,inst.native_memories,memories,inst.native_pool));

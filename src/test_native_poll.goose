@@ -3,6 +3,7 @@
 import std;
 import os;
 import wasi.store_machine;
+import wasi.store_collect;
 import aot.serialized;
 import component.resource;
 import component.native;
@@ -37,6 +38,9 @@ fn main() {
     var table = wcomp::ResourceTable {};
     var pool = wwasi::NativePool {};
     pool.stacks.limit = 2;
+    pool.stacks.keep_resident = 65535;
+    pool.gc_heap_keep_resident = 4097;
+    pool.max_warm = 1;
     var inst = wcomp::ComponentInstance { native_pool: &pool, bindings: bindings,resources: table, .. };
     inst.fiber_pool.limit = 4;
     inst.fiber_pool.bytes = 131072;
@@ -129,13 +133,34 @@ fn main() {
     inst.fiber_pool.limit = 4;
     check(ok(wcomp::start_native_export(s,inst,nested,poll,wait)) && poll.waiting,"park before drop");
     check(pool.stacks.active == 2 && pool.stacks.warm == 0,"both mappings active");
+    // Dirty both retained and discarded heap pages immediately before
+    // teardown. Verify the mapping itself before a new guest can write it.
+    let heap = inst.native_heap;
+    check(heap > 0 && pool.stores.len == 2,"managed heap and Store count");
+    var bytes: u8[>..] = [];
+    bytes.resize(65536,0xa5);
+    check(wwasi::heap_copy(bytes,heap as u64,1),"dirty heap");
+    check(wwasi::heap_copy(bytes,(heap+wwasi::GC_RESERVE-bytes.len) as u64,1),"dirty heap tail");
     wcomp::release_native(inst);
+    check(pool.warm_heaps.len == 1 && pool.stores.len == 1,"heap returned");
+    let reused = wwasi::take_native_heap(&pool);
+    check(reused == heap && pool.warm_heaps.len == 0,"heap reused");
+    for addr in [heap,heap+wwasi::GC_RESERVE-bytes.len] {
+        check(wwasi::heap_copy(bytes,addr as u64,0),"read returned heap");
+        for byte in bytes { check(byte == 0,"heap scrub"); }
+    }
+    wwasi::release_native_heap(&pool,reused);
     check(pool.stacks.active == 0 && pool.stacks.warm == 2,"abandoned stacks returned");
     let head = pool.stacks.head;
+    bytes.resize(inst.fiber_pool.bytes+wwasi::FIBER_BUFFERS,0);
+    check(wwasi::heap_copy(bytes,head,0),"read warm stack");
+    for byte in bytes[16..] { check(byte == 0,"stack scrub"); }
     check(ok(run_peer()) && other.stack.pop() == wtype::val_i32(42),"peer after drop");
     check(head != 0 && pool.stacks.head == head && pool.stacks.warm == 2,"mapping reuse");
     wcomp::release_native(peer);
+    check(pool.stores.len == 0 && pool.warm_heaps.len == 1,"warm heap cap");
     wwasi::drain_native_pool(pool);
+    check(pool.warm_heaps.len == 0,"heap drain");
     check(pool.stacks.warm == 0 && pool.stacks.head == 0 && pool.stacks.active == 0,"pool drain");
     print("Shared and local stack limits, failed admission, drop and cross-Store reuse passed");
     print("Native continuation fuel yields, nested import cancellation, stack reclamation and Store reuse passed");
