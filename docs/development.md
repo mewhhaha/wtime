@@ -1538,6 +1538,23 @@ The CLI replay uses the production heap defaults. In a separate local build, set
 
 #### Native mitigation checks
 
+Run `python3 -B scripts/check_aot_options.py --oracle "$RUST_AOT" --aot build/wtime-aot`
+on Linux x64. With `--spectre-mitigations` set, the valid test module produced
+22 accepted and 50 rejected commands on both Rust `6946bfe6` and Goose. Each
+row covers direct and cached builds. The table lists accepted combinations.
+
+| Backend | Output | Additional flags accepted in this comparison |
+| --- | --- | --- |
+| x64 | Executable and shared library | None, `--baseline` or `--pgo-gen PATH` |
+| aarch64 | Executable and shared library | None or `--pgo-gen PATH` |
+| c | Shared library only | None |
+| rust | None | None |
+
+Both compilers rejected `--guard-pages` and cached `--baseline --incremental`
+in this matrix. The comparison checks status, diagnostics and the existence
+of each requested output. Successful cache paths can differ. These checks
+do not establish the behavior of generated instructions or tenant isolation.
+
 Use the original Rust fixture builders and the C driver saved by the matrix above.
 The [adapter](../scripts/check_native_mitigations.py) inspects the executable ELF
 segment, compares results and traps for both flag settings, and reopens the same

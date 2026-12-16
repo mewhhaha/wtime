@@ -76,6 +76,47 @@ def compare(oracle, goose, tmp):
         raise AssertionError(f"{failures} different results")
 
 
+def mitigation_options(oracle, goose, tmp):
+    """Compare option admission on a valid input usable by either output kind."""
+    source = tmp / "modes.wat"
+    source.write_text('(module (memory 1 1) (func (export "_start")) '
+                      '(func (export "result") (result i32) i32.const 42))')
+    subprocess.run(["wat2wasm", source], cwd=tmp, check=True)
+    modes = ([], ["--guard-pages"], ["--baseline"], ["--pgo-gen", "profile"])
+    accepted = rejected = 0
+    for cached in (False, True):
+        flags = ["build", "modes.wasm", "--cache", "cache"] if cached else ["modes.wasm", "-o", "out"]
+        variations = (*modes, ["--baseline", "--incremental"]) if cached else modes
+        for backend in ("rust", "c", "x64", "aarch64"):
+            for output in ([], ["--cdylib"]):
+                for extra in variations:
+                    cmd = [*flags, "--backend", backend, "--spectre-mitigations", *output, *extra]
+                    outcomes = []
+                    for index, compiler in enumerate((oracle, goose)):
+                        folder = tmp / f"mode-{accepted + rejected}-{index}"
+                        folder.mkdir()
+                        (folder / "modes.wasm").write_bytes((tmp / "modes.wasm").read_bytes())
+                        rc, stdout, stderr = run(compiler, cmd, folder)
+                        if rc == 0:
+                            if cached:
+                                # Each compiler has its own cache layout.
+                                artifact = folder / os.fsdecode(stdout).strip()
+                                assert artifact.is_file() and artifact.stat().st_size, (compiler, cmd, stdout)
+                                stdout = b""
+                            else:
+                                assert (folder / "out").exists(), (compiler, cmd)
+                        else:
+                            assert not (folder / "out").exists(), (compiler, cmd)
+                        outcomes.append((rc, stdout, stderr))
+                    if outcomes[0] != outcomes[1]:
+                        raise AssertionError((cmd, outcomes))
+                    if outcomes[0][0]:
+                        rejected += 1
+                    else:
+                        accepted += 1
+    print(f"Matched {accepted} accepted and {rejected} rejected mitigation combinations")
+
+
 def validation_errors(oracle, goose, tmp):
     # Exercise decode, validation and admission errors independently of the
     # standalone x64 corpus. No guest code should be generated in these cases.
@@ -444,6 +485,7 @@ def main():
           (func (export "_start") i64.const 42 call $print call $nl))""")
         subprocess.run(["wat2wasm", source], cwd=tmp, check=True)
         compare(args.oracle.resolve(), args.aot.resolve(), tmp)
+        mitigation_options(args.oracle.resolve(), args.aot.resolve(), tmp)
         library = tmp / "library.wat"
         library.write_text('(module (memory 1 1) (func (export "result") (result i32) i32.const 42))')
         subprocess.run(["wat2wasm", library], cwd=tmp, check=True)
