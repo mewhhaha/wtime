@@ -110,6 +110,18 @@ fn a64_definitions(a: A64Asm&, m: const wdec::Module&, func_lbls: const i64[:], 
                    store: const ArmStoreEntries&? = null) -> wtype::Error {
     var dispatch: i64[>..] = [];
     dispatch.resize(m.subtypes.len,-1);
+    var tail_dispatch: i64 = -1;
+    var tail_space: u32 = 0;
+    if store {
+        // A tail callee can have more arguments than the original call.
+        // Leave that space below the lowest possible operand in a caller.
+        for ins in m.insns {
+            if ins.opcode == 0x12 || ins.opcode == 0x13 || ins.opcode == 0x15 {
+                tail_space = store.frame-96;
+                break;
+            }
+        }
+    }
     // Compile defined functions
     let recording = pgo.path.len != 0;
     for ordinal in m.bodies.len {
@@ -149,7 +161,7 @@ fn a64_definitions(a: A64Asm&, m: const wdec::Module&, func_lbls: const i64[:], 
             // A Store shares the host stack. Keep the operand area inside
             // this frame, above the locals and below the caller's SP.
             if body.stack_peak > 524288 { return wtype::err_new(wtype::ErrorKind.ResourceLimit,"AArch64 operand limit"); }
-            frame_bytes += (body.stack_peak as u32)*16+96;
+            frame_bytes += (body.stack_peak as u32)*16+96+tail_space;
             a64_ldr64_uoff(a,0,28,40); // ctx.stack_floor
             a64_mov_imm64(a,1,(frame_bytes as u64)+512);
             a64_add_rr(a,true,0,0,1);
@@ -231,17 +243,34 @@ fn a64_definitions(a: A64Asm&, m: const wdec::Module&, func_lbls: const i64[:], 
                     arm_store_global(a,m,store.vectors,ins.a,ins.opcode == 0x24);
                     continue;
                 }
-                if ins.opcode == 0x11 {
-                    arm_store_indirect(a,m,m.subtypes[ins.a],store.slots[ins.a],ins.b,store.done);
-                    continue;
-                }
                 if (ins.opcode>>8) == 0xfe { arm_store_atomic(a,m,ins); continue; }
-                if ins.opcode == 0x14 {
-                    // Validation already established the call_ref signature.
-                    a64_pop_x22(a,9);
-                    a64_cmp(a,9,31,0,a.traps[4]);
-                    a64_spec_barrier(a);
-                    arm_store_invoke(a,m,m.subtypes[ins.a],-1,store.done);
+                if ins.opcode == 0x12 {
+                    arm_store_poll(a,store.done);
+                    // The ordinary direct tail transfer below already
+                    // restores the caller's link and operand stack.
+                }
+                if ins.opcode == 0x11 || (ins.opcode >= 0x13 && ins.opcode <= 0x15) {
+                    let ty = m.subtypes[ins.a];
+                    if ins.opcode == 0x11 || ins.opcode == 0x13 {
+                        arm_store_lookup(a,m,store.slots[ins.a],ins.b);
+                    } else {
+                        // Validation already established the call_ref signature.
+                        a64_pop_x22(a,9);
+                        a64_cmp(a,9,31,0,a.traps[4]);
+                        a64_spec_barrier(a);
+                    }
+                    let tail = ins.opcode == 0x13 || ins.opcode == 0x15;
+                    if tail {
+                        arm_store_poll(a,store.done);
+                        a64_unwind(a,base,a64_slots(m,ty.start1,ty.len1));
+                        a64_leave(a,frame_bytes);
+                        if tail_dispatch < 0 { tail_dispatch = a64_new_label(a); }
+                        a64_mov_rr(a,true,17,30);
+                        a64_bl(a,tail_dispatch);
+                        a64_mov_rr(a,true,30,17);
+                    }
+                    arm_store_invoke(a,m,ty,-1,store.done);
+                    if tail { a64_ret(a); }
                     continue;
                 }
                 if ins.opcode == 0xd2 {
@@ -652,6 +681,12 @@ fn a64_definitions(a: A64Asm&, m: const wdec::Module&, func_lbls: const i64[:], 
         }
     }
 
+    if store {
+        if tail_dispatch >= 0 {
+            a64_bind(a,tail_dispatch);
+            arm_store_tail_dispatch(a,m,store,func_lbls);
+        }
+    }
     a64_dispatch(a,m,func_lbls,dispatch,a.traps[4]);
     return wtype::err_ok();
 }

@@ -2413,7 +2413,7 @@ independent banks of eight registers. Extra arguments go on the caller's
 stack and extra results use the Store's temporary buffer. Inside the
 module each frame holds its own operand stack. Definition entries precede their bodies so the reference host can
 identify the function at a faulting PC. Code polls the Store interrupt word
-on entry and at loop headers. It checks the Store stack floor and touches
+on entry, at loop headers and at tail transfers. It checks the Store stack floor and touches
 intervening stack pages for large frames.
 
 Use `scripts/check_store_targets.py --arm-compiler` with the bootstrapped
@@ -2426,11 +2426,17 @@ short-guard case omits the x64 JNE sequence check. An additional variant
 of the Unix guard test uses 2,500 i64 locals in each recursive frame.
 
 These tests use the Rust loader, stack recovery, typed calls and callbacks.
-The adapter runs 18 cases with each producer, including a nine-vector
+The adapter runs 19 cases with each producer, including a nine-vector
 callback, 25 mixed values across an indirect call and Store memory budget
 checks with private and shared imports. The compiler reads live memory
 descriptors and delegates growth to the Store. It accepts multiple
-32-bit and 64-bit funcref tables, direct and indirect calls and `call_ref`.
+32-bit and 64-bit funcref tables, direct and indirect calls, `call_ref`
+and the three tail-call instructions. Local tail transfers reuse the
+caller's operand area, with space for wider signatures. A 100,000-step
+test alternates between one and 20 arguments and checks reuse after
+three traps. Foreign references use the Store ABI bridge. The linked
+module test checks those calls and global state on return. Constant
+stack use across mutually recursive foreign instances remains unverified.
 The compiler stores each passive payload once and looks up function
 references through the current instance at initialization. Tests drop the
 same segment twice, initialize a second instance, copy overlapping slots
@@ -2467,6 +2473,10 @@ target Linux ARM64. The comparison checks the 13/14 fuel boundary, a
 deadline in a loop, memory growth, passive segments and table growth with
 and without fuel, a read-only mount, stack exhaustion
 and bounds traps. The last two use explicit checks in emitted code.
+Under QEMU, both producers passed the deep tail chain and fuel checks.
+The Rust `6946bfe6` command missed the 100 ms epoch in a self-tail call
+and timed out after 45 seconds. The adapter reports this difference
+after ten seconds and independently requires Goose to interrupt the call.
 The Linux host provides a queue shared by wait32 and wait64. Run
 `test_arm_store.elf --allow-files / -- --wait-library images/libqueue.so`
 on the compiler host, then compile `tests/fixtures/aot/arm_wait.c` with

@@ -101,6 +101,9 @@ def functions(reference):
         let run = client.get_typed_func::<(), i64>(&mut store, "run").unwrap();
         assert_eq!(run.call(&mut store, ()).unwrap(), 14);
         assert_eq!(run.call(&mut store, ()).unwrap(), 18);
+        let tail = client.get_typed_func::<(), i64>(&mut store, "tail").unwrap();
+        assert_eq!(tail.call(&mut store, ()).unwrap(), 23);
+        assert_eq!(run.call(&mut store, ()).unwrap(), 23);
     }""", """(module
         (type $read (func (result i64)))
         (import "o" "n" (global $n (mut i64)))
@@ -108,6 +111,11 @@ def functions(reference):
         (import "o" "table" (table 1 funcref))
         (import "o" "init" (func $start))
         (start $start)
+        (func $inc return_call $start)
+        (func $read_peer (result i64) i32.const 0 return_call_indirect (type $read))
+        (func (export "tail") (result i64)
+          call $inc call $read_peer
+          global.get $n i64.const 6 i64.ne if unreachable end)
         (func (export "run") (result i64)
           (call_indirect (type $read) (i32.const 0))
           (global.set $n (i64.add (global.get $n) (i64.const 1)))
@@ -200,6 +208,40 @@ def functions(reference):
           i32.const 0 ref.null func i32.const 4 table.fill $a
           i32.const 2 table.get $b ref.is_null i32.eqz if unreachable end
           i32.const 1 call_indirect $b (type $t)))"""
+
+    # A caller with only one argument must leave room for the wider
+    # signature reached through a tail transfer. Keep an older value live.
+    wide = " ".join(["i32"] * 20)
+    extra = " ".join(f"i32.const {i}" for i in range(1, 20))
+    yield "tail_chain", """fn tail_chain() {
+        let engine = default_engine();
+        let mut store = Store::new(&engine, ());
+        let module = load(&engine, "tail_chain");
+        let inst = Instance::new(&mut store, &module, &[]).unwrap();
+        let run = inst.get_typed_func::<i32, i32>(&mut store, "run").unwrap();
+        let via = inst.get_typed_func::<i32, i32>(&mut store, "via").unwrap();
+        assert_eq!(run.call(&mut store, 100000).unwrap(), 42);
+        for bad in [1, 2, 3] {
+            assert!(via.call(&mut store, bad).is_err());
+            assert_eq!(via.call(&mut store, 0).unwrap(), 19);
+        }
+    }""", f"""(module
+        (type $one (func (param i32) (result i32)))
+        (type $wide (func (param {wide}) (result i32)))
+        (table 3 funcref)
+        (elem (i32.const 0) $a $b)
+        (elem declare func $c)
+        (func $a (type $one)
+          local.get 0 {extra} return_call $b)
+        (func $b (type $wide)
+          local.get 0 i32.eqz if local.get 19 return end
+          local.get 0 i32.const 1 i32.sub ref.func $c return_call_ref $one)
+        (func $c (type $one)
+          local.get 0 i32.const 0 return_call_indirect (type $one))
+        (func (export "via") (type $one)
+          i32.const 1 local.get 0 return_call_indirect (type $one))
+        (func (export "run") (type $one)
+          i32.const 23 local.get 0 call $a i32.add))"""
 
     yield "table64", """fn table64() {
         let engine = default_engine();

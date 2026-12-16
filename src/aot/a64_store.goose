@@ -268,7 +268,7 @@ fn arm_store_admit(m: const wdec::Module&) -> bool {
     }
     for ins in m.insns {
         let op = ins.opcode;
-        if op <= 5 || (op >= 0x0b && op <= 0x11) || op == 0x14 || (op >= 0x1a && op <= 0x1c) ||
+        if op <= 5 || (op >= 0x0b && op <= 0x15) || (op >= 0x1a && op <= 0x1c) ||
            (op >= 0x20 && op <= 0x26) || (op >= 0x28 && op <= 0xc4) ||
            (op >= 0xd0 && op <= 0xd2) || (op >= 0xfc08 && op <= 0xfc11) ||
            (op >= 0xfe00 && op <= 0xfe03) || (op >= 0xfe10 && op <= 0xfe4e) ||

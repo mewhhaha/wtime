@@ -40,6 +40,16 @@ SEGMENTS = """(module
     i32.const 3 call_indirect (type $t) call $exit))"""
 
 
+TAIL = """(module
+  (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+  (type $next (func (param i32)))
+  (table 1 funcref) (elem (i32.const 0) $step)
+  (func $step (type $next)
+    local.get 0 i32.eqz if i32.const 42 return_call $exit end
+    local.get 0 i32.const 1 i32.sub i32.const 0 return_call_indirect (type $next))
+  (func (export "_start") i32.const 50000 return_call $step))"""
+
+
 ATOMIC = """(module
   (memory (export "memory") 1 1 shared)
   (func (export "_start")
@@ -88,14 +98,26 @@ def main():
         rust = [args.qemu, "-L", args.sysroot, *rust]
         goose.insert(0, args.qemu)
     with tempfile.TemporaryDirectory() as td:
+        help_text = subprocess.check_output(["wat2wasm", "--help"], text=True)
+        tail_flags = ["--enable-tail-call"] if "--enable-tail-call" in help_text else []
+
         def check(name, flags, src, status, stdout=b"", diagnostic=None):
             if isinstance(src, str):
                 wasm = Path(td) / f"{name}.wasm"
-                subprocess.run(["wat2wasm", "--enable-threads", "-", "-o", wasm], input=src.encode(), check=True)
+                subprocess.run(["wat2wasm", "--enable-threads", *tail_flags, "-", "-o", wasm], input=src.encode(), check=True)
             else:
                 wasm = src
             for host in (rust, goose):
-                p = subprocess.run([*host, *flags, wasm], timeout=45, capture_output=True)
+                # Rust 6946bfe6 can miss the epoch at a tail transfer. Always
+                # check Goose and report a reference timeout as a difference.
+                try:
+                    p = subprocess.run([*host, *flags, wasm], timeout=10 if name == "tail-epoch" else 45,
+                                       capture_output=True)
+                except subprocess.TimeoutExpired:
+                    if name != "tail-epoch" or host != rust:
+                        raise
+                    print(f"{name} Rust host timed out, checking Goose independently")
+                    continue
                 actual = p.returncode, p.stdout, p.stderr
                 assert (p.returncode, p.stdout) == (status, stdout), (name, host, actual)
                 if diagnostic:
@@ -103,7 +125,7 @@ def main():
                     assert diagnostic in p.stderr, (name, host, actual)
                 else:
                     assert not p.stderr, (name, host, actual)
-            print(f"{name} passed on both ARM64 hosts")
+                print(f"{name} passed on {'Rust' if host == rust else 'Goose'} ARM64")
 
         (Path(td) / "sample").write_bytes(b"sample")
         check("read-only", ["--ro-dir", td], MOUNT, 0, b"sample")
@@ -111,6 +133,10 @@ def main():
             check(name, flags, INPUTS / "p1.wasm", 7, b"hello-cwasm-p1\n")
         check("fuel-limit", ["--fuel", "13"], INPUTS / "p1.wasm", 1, diagnostic=b"out of fuel")
         check("atomic", [], ATOMIC, 0)
+        check("tail", [], TAIL, 42)
+        check("tail-fuel", ["--fuel", "1000"], TAIL, 1, diagnostic=b"out of fuel")
+        check("tail-epoch", ["--epoch-ms", "100"],
+              '(module (func $f (export "_start") return_call $f))', 1, diagnostic=b"interrupted")
         check("segments", [], SEGMENTS, 42)
         check("segments-fuel", ["--fuel", "1000"], SEGMENTS, 42)
         check("grow", [], GROW, 4, b"arm\n")

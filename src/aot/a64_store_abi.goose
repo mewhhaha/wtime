@@ -274,7 +274,7 @@ fn arm_store_invoke(a: A64Asm&, m: const wdec::Module&, ty: wtype::SubTypeRec, i
 
 // A table slot is a StoreFuncRef, not a local function ordinal.
 // Final types use the Store's canonical type ID, including across instances.
-fn arm_store_indirect(a: A64Asm&, m: const wdec::Module&, ty: wtype::SubTypeRec, slot: u32, table: u32, done: i64) {
+fn arm_store_lookup(a: A64Asm&, m: const wdec::Module&, slot: u32, table: u32) {
     a64_pop_x22(a,10);
     let tt,_ = wdec::mod_table_type(m,table);
     if tt.index_type == wtype::IndexType.I32 { a64_mov_rr(a,false,10,10); }
@@ -291,7 +291,27 @@ fn arm_store_indirect(a: A64Asm&, m: const wdec::Module&, ty: wtype::SubTypeRec,
     a64_emit(a,0xb940016b | (slot<<10));
     a64_cmp(a,10,11,1,a.traps[4]);
     a64_spec_barrier(a);
-    arm_store_invoke(a,m,ty,-1,done);
+}
+
+// A tail call through a local StoreFuncRef can reuse the caller's operand
+// area. Compare identities only after the canonical signature check. Share
+// one dispatcher across all sites and signatures. A miss returns to the
+// site's native ABI bridge for host functions and other instances.
+fn arm_store_tail_dispatch(a: A64Asm&, m: const wdec::Module&, store: const ArmStoreEntries&,
+                           bodies: const i64[:]) {
+    a64_ldr64_uoff(a,10,28,160);
+    for bi in m.functions.len {
+        let idx = m.imported_funcs+(bi as u32);
+        let miss = a64_new_label(a);
+        a64_ldr64_uoff(a,11,10,idx*8);
+        a64_cmp(a,9,11,1,miss);
+        a64_spec_barrier(a);
+        a64_mov_rr(a,true,30,17);
+        a64_store_debit(a,store.external[bi],store.fuel_trap);
+        a64_b(a,bodies[idx]);
+        a64_bind(a,miss);
+    }
+    a64_ret(a);
 }
 
 // The Store publishes a nonzero trap code in the interrupt word. Keep
