@@ -223,8 +223,8 @@ fn a64_rodata(a: A64Asm&, rd: u32, data: const u8[:]) {
     a64_add_imm(a,true,rd,rd,0);
 }
 
-fn a64_patch(a: A64Asm&, packed: bool = false) -> bool {
-    let ro = if packed { -1 } else { (a.words.len*4+4095)/4096 };
+fn a64_patch(a: A64Asm&, packed: bool = false, store_code: i64 = 0) -> bool {
+    let ro = if store_code != 0 { -store_code/4096 } else if packed { -1 } else { (a.words.len*4+4095)/4096 };
     for i in a.ro_refs.len/2 {
         let w = a.ro_refs[i*2];
         let offset = a.ro_refs[i*2+1] + (if packed { ELF_PACKED_RO as i64 } else { 0 });

@@ -602,8 +602,10 @@ fn a64_bulk(a: A64Asm&, m: const wdec::Module&, ins: wdec::Instruction, trap: i6
     a64_pop_x22(a,2);
     a64_pop_x22(a,1);
     a64_pop_x22(a,0);
-    let dst64 = m.memories[ins.a].index_type == wtype::IndexType.I64;
-    let src64 = fill || m.memories[ins.b].index_type == wtype::IndexType.I64;
+    let dst,_ = wdec::mod_memory_type(m,ins.a);
+    let src,_ = wdec::mod_memory_type(m,ins.b);
+    let dst64 = dst.index_type == wtype::IndexType.I64;
+    let src64 = fill || src.index_type == wtype::IndexType.I64;
     if !dst64 { a64_mov_rr(a,false,0,0); }
     if !src64 { a64_mov_rr(a,false,1,1); }
     if !dst64 || !src64 { a64_mov_rr(a,false,2,2); }

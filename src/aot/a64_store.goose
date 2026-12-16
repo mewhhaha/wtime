@@ -1,0 +1,298 @@
+namespace waot;
+
+import std;
+import binary;
+import types.types;
+import types.features;
+import types.error;
+import decode.module;
+import runtime.engine;
+import runtime.store;
+import runtime.digest;
+import runtime.budget;
+import aot.elf;
+import aot.guest_dwarf;
+import aot.pgo;
+import aot.serialized;
+import aot.store_encode;
+import aot.store_object;
+import aot.a64_asm;
+import aot.a64_store_abi;
+import aot.a64_codegen;
+import aot.a64_host;
+
+// Store ABI 5 on AArch64. At a public definition entry X28 is the
+// instance, integer arguments are in X0..7, and W16 carries trap status.
+// Calls within the module use the regular Goose X22 operand stack.
+// The export trampoline receives (instance, code, arguments, results)
+// from the embedding. A trap leaves the result buffer untouched.
+fn arm_store_export(a: A64Asm&, ty: wtype::SubTypeRec) {
+    arm_store_save(a,96);
+    a64_mov_rr(a,true,28,0);
+    a64_mov_rr(a,true,9,1);
+    a64_mov_rr(a,true,10,2);
+    a64_mov_rr(a,true,19,3);
+    for i in ty.len1 { a64_ldr64_uoff(a,i as u32,10,(i as u32)*8); }
+    a64_emit(a,0xd63f0120); // blr x9
+    if ty.len2 > 0 {
+        let skip = a64_new_label(a);
+        a64_cmp(a,16,31,1,skip);
+        a64_str64_uoff(a,0,19,0);
+        a64_bind(a,skip);
+    }
+    a64_mov_rr(a,false,0,16);
+    arm_store_restore(a,96);
+}
+
+// A HostFuncCtx stores the host id at +8 and the StoreState at +16.
+// Use flat u64 buffers exactly as in the other Store host callbacks.
+fn arm_store_host(a: A64Asm&, m: const wdec::Module&, ty: wtype::SubTypeRec) {
+    arm_store_save(a,176);
+    for i in ty.len1 {
+        let r = i as u32;
+        if m.val_types[ty.start1+i].kind == wtype::ValKind.I32 { a64_mov_rr(a,false,r,r); }
+        a64_str64_uoff(a,r,31,r*8);
+    }
+    a64_ldr64_uoff(a,0,28,16);
+    a64_ldr64_uoff(a,1,28,8);
+    a64_get_sp(a,2);
+    a64_add_imm(a,true,3,2,64);
+    a64_ldr64_uoff(a,9,0,184);
+    a64_emit(a,0xd63f0120);
+    a64_mov_rr(a,false,16,0);
+    if ty.len2 > 0 { a64_ldr64_uoff(a,0,31,64); }
+    arm_store_restore(a,176);
+}
+
+fn arm_store_initialize(a: A64Asm&, m: const wdec::Module&) -> bool {
+    arm_store_save(a,96);
+    a64_mov_rr(a,true,28,0);
+    arm_store_memory(a);
+    let bounds = a64_new_label(a);
+    let done = a64_new_label(a);
+    let table_trap = a64_new_label(a);
+    for el in m.elements {
+        if el.mode != wdec::SegmentModeKind.Active || el.offset_expr.len != 2 { return false; }
+        let offset = m.insns[el.offset_expr.start];
+        if offset.opcode != 0x41 { return false; }
+        a64_ldr64_uoff(a,9,28,200);
+        a64_ldr64_uoff(a,9,9,0);
+        a64_emit(a,0xb940092a); // ldr w10,[x9,#8]
+        a64_mov_imm64(a,11,(offset.a as u64)+(el.items_len as u64));
+        a64_cmp(a,11,10,8,table_trap);
+        a64_spec_barrier(a);
+        a64_ldr64_uoff(a,9,9,0);
+        a64_mov_imm64(a,10,(offset.a as u64)*8);
+        a64_add_rr(a,true,9,9,10);
+        a64_ldr64_uoff(a,10,28,160);
+        for j in el.items_len {
+            let expr = m.elem_exprs[el.items_start+j];
+            if expr.len != 2 { return false; }
+            let item = m.insns[expr.start];
+            if item.opcode == 0xd2 { a64_ldr64_uoff(a,11,10,item.a*8); }
+            else if item.opcode == 0xd0 { a64_mov_imm64(a,11,0); }
+            else { return false; }
+            a64_str64_uoff(a,11,9,0);
+            a64_add_imm(a,true,9,9,8);
+        }
+    }
+    for d in m.data {
+        if d.mode != wdec::SegmentModeKind.Active || d.offset_expr.len != 2 { return false; }
+        let offset = m.insns[d.offset_expr.start];
+        if offset.opcode != 0x41 && offset.opcode != 0x42 { return false; }
+        let data = wdec::mod_slice(m,d.bytes);
+        a64_mov_imm64(a,0,if offset.opcode == 0x41 { offset.a as u64 } else { offset.u64_val });
+        a64_mov_imm64(a,2,data.len as u64);
+        a64_address(a,0,0,2,bounds);
+        a64_rodata(a,1,data);
+        a64_copy(a,false,false);
+    }
+    a64_mov_imm64(a,0,0);
+    a64_b(a,done);
+    a64_bind(a,table_trap);
+    a64_mov_imm64(a,0,3);
+    a64_b(a,done);
+    a64_bind(a,bounds);
+    a64_mov_imm64(a,0,2);
+    a64_bind(a,done);
+    arm_store_restore(a,96);
+    return true;
+}
+
+fn arm_store_table(a: A64Asm&, labels: const i64[:]) -> i64 {
+    let at = a.rodata.len;
+    for label in labels { binary::write_u32le(a.rodata,(a.labels[label]*4) as u32); }
+    return at;
+}
+
+fn arm_store_pointer(a: A64Asm&, slot: u32, offset: i64) {
+    a.ro_refs.push(a.words.len);
+    a.ro_refs.push(offset);
+    a64_emit(a,0x90000001);
+    a64_add_imm(a,true,1,1,0);
+    a64_str64_uoff(a,1,0,slot);
+}
+
+fn arm_store_finish(a: A64Asm&, plan: const StorePlan&, metadata: i64, end: i64, init: i64,
+                    defs: const i64[:], hosts: const i64[:], exports: const i64[:], elf: u8[>..]&) -> bool {
+    while (a.rodata.len&3) != 0 { a.rodata.push(0); }
+    let d = arm_store_table(a,defs);
+    let h = arm_store_table(a,hosts);
+    let e = arm_store_table(a,exports);
+    let code = align_up(STORE_RO+(a.rodata.len as u64),4096);
+    if code > 0x7fffffff { return false; }
+    let code_off = code as i64;
+    let tables: i64[4] = [d,h,e,a.rodata.len];
+    for i in 3 {
+        let at = tables[i];
+        for j in (tables[i+1]-at)/4 {
+            let pos = at+j*4;
+            let delta = (binary::u32le(a.rodata,pos)+code_off-at-(STORE_RO as i64)) as u32;
+            for k in 4 { a.rodata[pos+k] = (delta>>(8*k)) as! u8; }
+        }
+    }
+    for i in a.ro_refs.len/2 { a.ro_refs[i*2+1] += STORE_RO as i64; }
+    let entry = (a.words.len as u64)*4;
+    a64_mov_imm64(a,1,5);
+    a64_str64_uoff(a,1,0,0);
+    a64_mov_imm64(a,1,plan.ctx_bytes);
+    a64_str64_uoff(a,1,0,8);
+    arm_store_pointer(a,16,code_off);
+    arm_store_pointer(a,24,code_off+end);
+    a64_str64_uoff(a,31,0,32);
+    arm_store_pointer(a,40,STORE_RO as i64);
+    a64_str64_uoff(a,1,0,48);
+    a64_mov_imm64(a,1,metadata as u64);
+    a64_str64_uoff(a,1,0,56);
+    arm_store_pointer(a,64,code_off+init);
+    arm_store_pointer(a,72,(STORE_RO as i64)+d);
+    arm_store_pointer(a,80,(STORE_RO as i64)+h);
+    arm_store_pointer(a,88,(STORE_RO as i64)+e);
+    a64_ret(a);
+    if !a64_patch(a,false,code_off) { return false; }
+    var text: u8[>..] = [];
+    for w in a.words { binary::write_u32le(text,w); }
+    var frames: u8[>..] = [];
+    return store_elf_image(EM_AARCH64,entry,text,a.rodata,code,elf,false,[],frames);
+}
+
+// Do not admit code paths that depend on the standalone process layout
+// or a Store service not yet implemented for this architecture.
+fn arm_store_admit(m: const wdec::Module&) -> bool {
+    if m.has_start || m.imported_funcs+m.functions.len > 4096 ||
+        m.imported_funcs+m.imported_memories != m.imports.len ||
+        m.memories.len+m.imported_memories > 1 || m.globals.len != 0 || m.tables.len > 1 ||
+        m.tags.len != 0 || m.subtypes.len > 4096 { return false; }
+    for table in m.tables {
+        if table.has_init || table.ty.index_type != wtype::IndexType.I32 { return false; }
+    }
+    for t in m.subtypes {
+        if !t.final_ || t.has_super || t.comp_kind != wtype::CompositeKind.Func || t.len1 > 8 || t.len2 > 1 { return false; }
+    }
+    for v in m.val_types {
+        if v.kind != wtype::ValKind.I32 && v.kind != wtype::ValKind.I64 { return false; }
+    }
+    for ins in m.insns {
+        let op = ins.opcode;
+        if op <= 5 || (op >= 0x0b && op <= 0x11) || (op >= 0x1a && op <= 0x1c) ||
+           (op >= 0x20 && op <= 0x22) || (op >= 0x28 && op <= 0x3f) ||
+           (op >= 0x41 && op <= 0xc4) || op == 0xd2 || op == 0xd0 || op == 0xfc0a || op == 0xfc0b { continue; }
+        return false;
+    }
+    return true;
+}
+
+fn arm_store_emit(eng: wrt::Engine&, profile: StoreProfile, elf: u8[>..]&) -> bool {
+    let m = eng.pool;
+    if !arm_store_admit(m) { return false; }
+    var a = A64Asm { spectre: profile.spectre, .. };
+    var plan = StorePlan { canon_count: eng.canonical_parents.len as u32, .. };
+    plan.slots.append(eng.canonical_ids);
+    if !encode_store_metadata(m,plan,a.rodata,false) || plan.gc || plan.exceptions ||
+        plan.threads || plan.continuations { return false; }
+    let metadata = a.rodata.len;
+    for i in a.traps.len { a.traps[i] = a64_new_label(a); }
+    a.memory_trap = a.traps[2];
+    let done = a64_new_label(a);
+    var bodies: i64[>..] = [];
+    var defs: i64[>..] = [];
+    var hosts: i64[>..] = [];
+    var exports: i64[>..] = [];
+    for _ in plan.func_types { bodies.push(a64_new_label(a)); }
+    for i in m.imported_funcs {
+        a64_bind(a,bodies[i]);
+        arm_store_invoke(a,m.subtypes[plan.func_types[i]],i as i64,done);
+    }
+    var costs: u64[>..] = [];
+    var external: u64[>..] = [];
+    let fuel_trap = a64_new_label(a);
+    external.resize(m.functions.len,0);
+    if profile.fuel {
+        costs.resize(m.insns.len,0);
+        for b,i in m.bodies {
+            let start = b.insns_start;
+            let limit = start+b.insns_len-1;
+            let arity = m.subtypes[m.functions[i]].len2;
+            let cost = wrt::block_fuel(eng,0,i,start,limit,true,arity);
+            if wrt::debit_in_caller(eng,0,m.imported_funcs+(i as u32)) { external[i] = cost; }
+            else { costs[start] = cost; }
+            for j in start..limit {
+                if m.insns[j].opcode == 3 {
+                    wrt::ensure_controls(eng,i);
+                    costs[wrt::loop_debit_ip(eng,i,j+1)] = wrt::block_fuel(eng,0,i,j+1,limit,false,arity);
+                }
+            }
+        }
+    }
+    var debug = GuestDebug {};
+    var pgo = Pgo {};
+    for _ in m.functions { defs.push(a64_new_label(a)); }
+    let entry = ArmStoreEntries { defs, external, costs, plan.slots, fuel_trap, done };
+    let emitted = a64_definitions(a,m,bodies,debug,false,pgo,&entry);
+    if !wtype::err_is_ok(emitted) { return false; }
+    for trap,i in a.traps {
+        a64_bind(a,trap);
+        a64_mov_imm64(a,16,i as u64);
+        a64_b(a,done);
+    }
+    a64_bind(a,fuel_trap);
+    a64_mov_imm64(a,16,0x7fff0004);
+    a64_bind(a,done);
+    a64_add_imm(a,true,31,25,0);
+    arm_store_restore(a,160);
+    let end = a.words.len*4;
+    for id in plan.signatures {
+        let host = a64_new_label(a);
+        let ex = a64_new_label(a);
+        hosts.push(host);
+        exports.push(ex);
+        a64_bind(a,host);
+        arm_store_host(a,m,m.subtypes[id]);
+        a64_bind(a,ex);
+        arm_store_export(a,m.subtypes[id]);
+    }
+    let init = a.words.len*4;
+    if !arm_store_initialize(a,m) { return false; }
+    return arm_store_finish(a,plan,metadata,end,init,defs,hosts,exports,elf);
+}
+
+fn arm_store_precompile(raw: const u8[:], profile: StoreProfile, out: u8[>..]&, error: u8[>..]&,
+                         target: StoreTarget = StoreTarget.LinuxA64) -> bool {
+    if store_arch(target) != "aarch64" || profile.debug_info ||
+        profile.isa != 0 || out.len != 0 { error.append("unsupported ARM64 Store profile"); return false; }
+    var pool = wdec::Module {};
+    var eng = wrt::Engine { pool: pool, .. };
+    var cfg = wtype::config_all_phase3();
+    cfg.features = store_validation_features(profile);
+    let ready = wrt::engine_init(eng,cfg);
+    if !wtype::err_is_ok(ready) { wtype::format_error(error,ready); return false; }
+    let _, err, _ = wrt::engine_compile_single_stage(eng,raw,true,profile.fuel);
+    if !wtype::err_is_ok(err) { wtype::format_error(error,err); return false; }
+    var elf: u8[>..] = [];
+    if !arm_store_emit(eng,profile,elf) { error.append("unsupported ARM64 Store module"); return false; }
+    var version: u8[>..] = [];
+    store_version(profile,version,false,[],target);
+    var digest: u8[>..] = [];
+    wrt::sha256(raw,digest);
+    return write_module_image(out,elf,version,digest,0);
+}

@@ -34,7 +34,6 @@ struct StoreEntryTables {
 
 fn store_object(a: X64Asm&, entry: i64, tables: StoreEntryTables, out: u8[>..]&, debug: const DebugDefinition[:], text_start: i64&) -> bool {
     var frames: u8[>..] = [];
-    var lines: u8[>..] = [];
     let data_end = STORE_RO+(a.rodata.len as u64);
     let frame_addr = align_up(data_end,8);
     if a.debug_info { dwarf_frames(debug,frames); }
@@ -53,6 +52,20 @@ fn store_object(a: X64Asm&, entry: i64, tables: StoreEntryTables, out: u8[>..]&,
     store_finish_table(a,tables.hosts,tables.exports,code);
     store_finish_table(a,tables.exports,a.rodata.len,code);
     x64_patch_fixups_pic(a,code,STORE_RO,0);
+    return store_elf_image(EM_X86_64,a.labels[entry] as u64,a.code,a.rodata,code,out,a.debug_info,debug,frames);
+}
+
+// Both Store loaders consume a relocation-free ET_DYN with relative
+// trampoline tables. Each backend resolves its own instruction fixups.
+fn store_elf_image(machine: u16, pos: u64, text: const u8[:], rodata: const u8[:], code: u64,
+                    out: u8[>..]&, debug_info: bool, debug: const DebugDefinition[:], frames: u8[>..]&) -> bool {
+    var lines: u8[>..] = [];
+    let data_end = STORE_RO+(rodata.len as u64);
+    let frame_addr = align_up(data_end,8);
+    let ro_end = if debug_info { frame_addr+(frames.len as u64) } else { data_end };
+    let size = text.len as u64;
+    let rw = align_up(code+size,4096);
+    if rw > 0x7fffffff || out.len != 0 || pos >= size || code < ro_end { return false; }
     // Keep wt_store_get_desc discoverable both by the dynamic loader
     // and by tools inspecting a serialized image's section directory.
     let name = "\x00wt_store_get_desc\x00";
@@ -68,7 +81,7 @@ fn store_object(a: X64Asm&, entry: i64, tables: StoreEntryTables, out: u8[>..]&,
     elf_section(sections,".hash",5,2,hash,20,4,2,0,4);
     elf_section(sections,".dynamic",6,3,rw,96,8,3,0,16);
     elf_section(sections,".rodata",1,2,STORE_RO,data_end-STORE_RO,16,0,0,0);
-    if a.debug_info {
+    if debug_info {
         dwarf_relocate(frames,frame_addr,code);
         dwarf_lines(debug,code,lines);
         elf_section(sections,".eh_frame",1,2,frame_addr,frames.len as u64,8,0,0,0);
@@ -83,7 +96,7 @@ fn store_object(a: X64Asm&, entry: i64, tables: StoreEntryTables, out: u8[>..]&,
     out.append("\x7fELF\x02\x01\x01");
     push_zeros(out,9);
     binary::write_u16le(out,ET_DYN);
-    binary::write_u16le(out,EM_X86_64);
+    binary::write_u16le(out,machine);
     binary::write_u32le(out,1);
     binary::write_u64le(out,0);
     binary::write_u64le(out,64);
@@ -103,20 +116,19 @@ fn store_object(a: X64Asm&, entry: i64, tables: StoreEntryTables, out: u8[>..]&,
     push_zeros(out,24);
     binary::write_u32le(out,1);
     binary::write_u32le(out,0x10012);
-    let pos = a.labels[entry] as u64;
     binary::write_u64le(out,code+pos);
     binary::write_u64le(out,size-pos);
     let words: u32[5] = [1,2,1,0,0];
     for word in words { binary::write_u32le(out,word); }
     out.append(name);
     out.resize(STORE_RO as i64,0);
-    out.append(a.rodata);
-    if a.debug_info {
+    out.append(rodata);
+    if debug_info {
         out.resize(frame_addr as i64,0);
         out.append(frames);
     }
     out.resize(code as i64,0);
-    out.append(a.code);
+    out.append(text);
     out.resize(rw as i64,0);
     store_dynamic(out,4,hash);
     store_dynamic(out,5,names);

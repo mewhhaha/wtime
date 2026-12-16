@@ -16,6 +16,7 @@ import aot.a64_simd;
 import aot.elf;
 import aot.guest_dwarf;
 import aot.a64_asm;
+import aot.a64_store_abi;
 import aot.native_exceptions;
 import aot.pgo;
 import aot.a64_pgo;
@@ -112,7 +113,8 @@ fn a64_throw(a: A64Asm&, m: const wdec::Module&, ins: wdec::Instruction) {
     for j in words.len { a64_exception_word(a,words[words.len-1-j] as u32,true); }
 }
 
-fn a64_definitions(a: A64Asm&, m: const wdec::Module&, func_lbls: const i64[:], debug: GuestDebug&, debug_info: bool, pgo: Pgo&) -> wtype::Error {
+fn a64_definitions(a: A64Asm&, m: const wdec::Module&, func_lbls: const i64[:], debug: GuestDebug&, debug_info: bool, pgo: Pgo&,
+                   store: const ArmStoreEntries&? = null) -> wtype::Error {
     var dispatch: i64[>..] = [];
     dispatch.resize(m.subtypes.len,-1);
     // Compile defined functions
@@ -132,23 +134,61 @@ fn a64_definitions(a: A64Asm&, m: const wdec::Module&, func_lbls: const i64[:], 
         }
         let base = loc[total_locs];
         if base > 32760 || body.maximum_nesting > (32768-base)/8 { return wtype::err_new(wtype::ErrorKind.ResourceLimit,"AArch64 local limit"); }
-        let frame_bytes: u32 = (base+(body.maximum_nesting as u32)*8+15)&~15;
+        var frame_bytes: u32 = (base+(body.maximum_nesting as u32)*8+15)&~15;
 
+        // The public entry must precede its private body. The Store
+        // maps fault PCs to functions using these ranges.
+        if store {
+            a64_bind(a,store.defs[bi]);
+            let exhausted = a64_new_label(a);
+            a64_store_debit(a,store.external[bi],exhausted);
+            arm_store_definition(a,ft,func_lbls[m.imported_funcs+bi],store.done);
+            a64_bind(a,exhausted);
+            if store.external[bi] != 0 {
+                a64_mov_imm64(a,16,0x7fff0004);
+                a64_ret(a);
+            }
+        }
         a64_bind(a, func_lbls[(m.imported_funcs as i64) + bi]);
         let first = a.words.len*4;
         if recording { a64_count(a,40+bi*8); }
-        // Check the validated operand peak once for this frame. Vectors
-        // take two slots, with room for host argument expansion.
-        a64_sub_rr(a,true,0,22,27);
-        a64_mov_imm64(a,1,(body.stack_peak as u64)*16 + 96);
-        a64_cmp(a,0,1,3,a.traps[8]);
-        a64_get_sp(a,0);
-        a64_sub_rr(a,true,0,27,0);
-        a64_mov_imm64(a,1,8388608-(frame_bytes as u64)-128);
-        a64_cmp(a,0,1,8,a.traps[8]);
+        if store {
+            // A Store shares the host stack. Keep the operand area inside
+            // this frame, above the locals and below the caller's SP.
+            if body.stack_peak > 524288 { return wtype::err_new(wtype::ErrorKind.ResourceLimit,"AArch64 operand limit"); }
+            frame_bytes += (body.stack_peak as u32)*16+96;
+            a64_ldr64_uoff(a,0,28,40); // ctx.stack_floor
+            a64_mov_imm64(a,1,(frame_bytes as u64)+512);
+            a64_add_rr(a,true,0,0,1);
+            a64_get_sp(a,1);
+            a64_cmp(a,1,0,3,a.traps[8]);
+        } else {
+            // Check the validated operand peak once for this frame. Vectors
+            // take two slots, with room for host argument expansion.
+            a64_sub_rr(a,true,0,22,27);
+            a64_mov_imm64(a,1,(body.stack_peak as u64)*16 + 96);
+            a64_cmp(a,0,1,3,a.traps[8]);
+            a64_get_sp(a,0);
+            a64_sub_rr(a,true,0,27,0);
+            a64_mov_imm64(a,1,8388608-(frame_bytes as u64)-128);
+            a64_cmp(a,0,1,8,a.traps[8]);
+        }
         // Save X29, X30 and allocate locals on SP
         let alloc = a.words.len*4;
-        a64_frame(a,frame_bytes,true);
+        if store {
+            // The embedding thread can have a smaller stack than the
+            // configured Wasm limit. Touch every intervening page.
+            if frame_bytes > 4096 {
+                a64_mov_imm64(a,9,(frame_bytes as u64)/4096);
+                let probe = a64_new_label(a);
+                a64_bind(a,probe);
+                a64_frame(a,4096,true);
+                a64_str64_uoff(a,31,31,0);
+                a64_sub_imm(a,true,9,9,1);
+                a64_cmp(a,9,31,1,probe);
+                a64_frame(a,frame_bytes&4095,true);
+            } else { a64_frame(a,frame_bytes,true); }
+        } else { a64_frame(a,frame_bytes,true); }
         a64_str64_uoff(a, 29, 31, 0);
         a64_str64_uoff(a, 30, 31, 8);
         a64_get_sp(a,29);
@@ -166,6 +206,11 @@ fn a64_definitions(a: A64Asm&, m: const wdec::Module&, func_lbls: const i64[:], 
             p += 8;
         }
         a64_str64_uoff(a,22,29,base);
+        if store {
+            // Unwind copies results back to the saved caller stack.
+            a64_mov_imm64(a,22,frame_bytes as u64);
+            a64_add_rr(a,true,22,29,22);
+        }
         let escape = a64_new_label(a);
         var handlers: i64[>..<] = [];
         handlers.push(escape);
@@ -187,6 +232,13 @@ fn a64_definitions(a: A64Asm&, m: const wdec::Module&, func_lbls: const i64[:], 
         for step in count {
             let ip = if steps.len == 0 { body.insns_start+step } else { steps[step] };
             var ins = m.insns[ip];
+            if store {
+                if store.costs.len != 0 { a64_store_debit(a,store.costs[ip],store.fuel_trap); }
+                if ins.opcode == 0x11 {
+                    arm_store_indirect(a,m.subtypes[ins.a],store.slots[ins.a],store.done);
+                    continue;
+                }
+            }
             if steps.len > 0 && ins.opcode == 0x0d && step+1 < steps.len && steps[step+1] != ip+1 { ins.opcode = 0x1a; }
             let op = ins.opcode;
             if recording { profile_control(pgo,flow,bi,op,ins.a); }
@@ -263,6 +315,9 @@ fn a64_definitions(a: A64Asm&, m: const wdec::Module&, func_lbls: const i64[:], 
                     a64_b(a,outer);
                 } else { handlers.push(outer); }
                 a64_bind(a,sl);
+                if store {
+                    if op == 3 { arm_store_poll(a,store.done); }
+                }
                 blk_starts.push(sl); blk_ends.push(el); blk_elses.push(els); blk_loops.push(op == 3);
             } else if op == 0x05 {
                 let idx = blk_ends.len - 1;
@@ -424,10 +479,11 @@ fn a64_definitions(a: A64Asm&, m: const wdec::Module&, func_lbls: const i64[:], 
                 a64_mov_imm64(a,0,if op == 0xD0 { 0 } else { (ins.a as u64)+1 });
                 a64_push_x22(a,0);
             } else if op >= 0x28 && op <= 0x3E {
-                a64_memory_access(a,ins,m.memories[ins.b].index_type == wtype::IndexType.I64,
+                let mt,_ = wdec::mod_memory_type(m,ins.b);
+                a64_memory_access(a,ins,mt.index_type == wtype::IndexType.I64,
                     if ins.b == 0 { a.memory_trap } else { a.traps[2] });
             } else if op == 0x3F || op == 0x40 {
-                let mt = m.memories[ins.a];
+                let mt,_ = wdec::mod_memory_type(m,ins.a);
                 a64_memory_pages(a,op,mt.index_type == wtype::IndexType.I64,mt.page_size_log2,ins.a);
             } else if op == 0xfc13 || op == 0xfc14 {
                 // Both operands have low word first. Preserve NZCV
@@ -464,7 +520,8 @@ fn a64_definitions(a: A64Asm&, m: const wdec::Module&, func_lbls: const i64[:], 
             } else if op == 0xFC0A || op == 0xFC0B {
                 a64_bulk(a,m,ins,a.traps[2]);
             } else if (op >= 0xfd00 && op <= 0xfd0b) || (op >= 0xfd54 && op <= 0xfd5d) {
-                a64_memory_access(a,ins,m.memories[ins.b].index_type == wtype::IndexType.I64,
+                let mt,_ = wdec::mod_memory_type(m,ins.b);
+                a64_memory_access(a,ins,mt.index_type == wtype::IndexType.I64,
                     if ins.b == 0 { a.memory_trap } else { a.traps[2] });
             } else if op == 0xFD0C {
                 a64_mov_imm64(a,0,ins.u64_val2);

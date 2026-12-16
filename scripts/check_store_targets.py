@@ -1,4 +1,4 @@
-"""Check Store metadata and cross-compiled x64 images against native Rust hosts."""
+"""Check Store metadata and cross-compiled images against native Rust hosts."""
 import argparse
 from pathlib import Path
 import platform
@@ -12,15 +12,19 @@ X64 = tuple(target for target in STORE_TARGETS if target.startswith("x86_64-"))
 FLAGS = {"default": [], "spectre": ["--spectre"], "fuel": ["--fuel", "14"], "epoch": ["--epoch-ms", "2000"]}
 
 
-def compile_images(compiler, folder):
+def compile_images(compiler, folder, arm=False):
     folder.mkdir(exist_ok=True, parents=True)
     for target in STORE_TARGETS:
         for option in FLAGS:
+            if arm and target in X64:
+                continue
             dst = folder / f"{target}-{option}.cwasm"
+            if not arm and target not in X64:
+                dst = dst.with_suffix(".invalid")
             dst.unlink(missing_ok=True)
             result = subprocess.run([compiler, "--allow-files", "/", "--", INPUTS / "p1.wasm",
-                                     dst, "--target", target, option], capture_output=True, timeout=30)
-            if target in X64:
+                                     dst, *([] if arm else ["--target"]), target, option], capture_output=True, timeout=30)
+            if arm or target in X64:
                 assert result.returncode == 0 and dst.is_file(), (target, option, result)
             else:
                 assert result.returncode == 1 and not dst.exists(), (target, option, result)
@@ -56,7 +60,7 @@ def execute_images(runner, folder, target):
             expected = invoke(*flags, src)
             assert expected == (7, b"hello-cwasm-p1\n", b""), expected
             assert invoke("--allow-precompiled", *flags, reference) == expected
-            for other in X64:
+            for other in STORE_TARGETS:
                 image = folder / f"{other}-{option}.cwasm"
                 actual = invoke("--allow-precompiled", *flags, image)
                 if other != target:
@@ -68,7 +72,7 @@ def execute_images(runner, folder, target):
                         failure = invoke("--allow-precompiled", "--fuel", "13", artifact)
                         assert failure[0] == 1 and not failure[1] and b"out of fuel" in failure[2], failure
         compare_versions(folder, Path(td), target)
-    print(f"{target} passed four native executions, fuel exhaustion and eight foreign image rejections")
+    print(f"{target} passed four native executions, fuel exhaustion and 16 foreign image rejections")
 
 
 def main():
@@ -77,6 +81,7 @@ def main():
     mode.add_argument("--capture", type=Path, help="directory containing the local Rust wtime-run")
     mode.add_argument("--reader", type=Path, help="local Goose metadata reader ELF")
     mode.add_argument("--compile", type=Path, help="Goose test_store_compile ELF on Linux x64")
+    mode.add_argument("--arm-compiler", type=Path, help="Goose test_arm_store compiler on Linux x64")
     mode.add_argument("--execute", type=Path, help="native Rust wtime-run, trusted build outputs only")
     parser.add_argument("target", choices=STORE_TARGETS)
     parser.add_argument("folder", type=Path)
@@ -93,10 +98,12 @@ def main():
             capture_images(args.folder, args.capture.resolve())
         elif args.compile and args.target == "x86_64-linux":
             compile_images(args.compile.resolve(), args.folder)
-        elif args.execute and args.target in X64:
+        elif args.arm_compiler and args.target == "x86_64-linux":
+            compile_images(args.arm_compiler.resolve(), args.folder, True)
+        elif args.execute:
             execute_images(args.execute.resolve(), args.folder, args.target)
         else:
-            parser.error("cross-compilation requires Linux x64 and execution requires an x64 host")
+            parser.error("cross-compilation requires Linux x64")
     else:
         # A foreign artifact is data only. Never invoke a compiler or loader on it.
         with tempfile.TemporaryDirectory() as td:

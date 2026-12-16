@@ -2258,6 +2258,31 @@ image and the Goose image. It checks Preview 1 output, exit status, the
 13/14 fuel boundary, epoch and Spectre profiles, and rejects other hosts'
 versions. Use only trusted outputs from the same build for this step.
 
+The [ARM64 Store compiler](../src/aot/a64_store.goose) emits a core
+module image for Linux ARM64 or Apple Silicon. It shares the metadata and
+ELF writer with x64. Public entry points accept up to eight integer arguments
+and one integer result. Inside the module each frame holds its own operand
+stack. Definition entries precede their bodies so the reference host can
+identify the function at a faulting PC. Code polls the Store interrupt word
+on entry and at loop headers. It checks the Store stack floor and touches
+intervening stack pages for large frames.
+
+Use `scripts/check_store_targets.py --arm-compiler` with the bootstrapped
+`test_arm_store.elf` to add both ARM64 targets. The
+[recovery adapter](../scripts/check_arm_store.py) uses `--prepare` on
+Linux x64 with WABT and `--execute` with the reference host library on
+ARM64. It extracts the original WAT, changes module construction to read
+the fixture or its trusted image and retains the host assertions. The
+short-guard case omits the x64 JNE sequence check. An additional variant
+of the Unix guard test uses 2,500 i64 locals in each recursive frame.
+
+These tests use the Rust loader, stack recovery, typed calls and callbacks.
+The compiler accepts a single memory, integer signatures, one 32-bit table
+and direct and indirect calls. Coverage excludes start sections, globals,
+memory growth, managed references, non-final types, continuations, async
+fuel refills, debug info and component bundles. Native ARM64 execution in
+a Goose host remains open.
+
 The [Store metadata reader](../src/aot/serialized.goose) recognizes three generations of core module envelopes and version 1 component bundles. The Store ABI version is 5. The public cdylib interface has its own ABI version 8. The reader checks the engine version, config fingerprint, SHA-256 digest, lengths and entry boundaries. The [component check](../src/component/precompiled.goose) decodes and validates the component and compares each embedded Wasm module with its entry in depth-first order, including nested components.
 
 ```sh
