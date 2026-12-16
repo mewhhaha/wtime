@@ -448,6 +448,7 @@ struct NativeCounts {
 }
 
 root struct NativePool {
+    stacks: FiberPool = FiberPool { limit: 1000, .. },
     limits: NativeCounts = NativeCounts { 1000,1000,1000 },
     active: NativeCounts = NativeCounts {},
     max_warm: i64 = 100,
@@ -486,6 +487,7 @@ fn return_native_slots(pool: NativePool&?, held: NativeCounts&) {
 }
 
 fn drain_native_pool(pool: NativePool&) {
+    let _ = take_warm_stack(pool.stacks,0);
     while pool.warm.len != 0 { let _ = native_store_release(pool.warm.pop(),4328521728); }
 }
 

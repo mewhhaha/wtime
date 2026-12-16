@@ -35,7 +35,9 @@ fn main() {
     check(read_file(argv[1],raw) && waot::module_envelope(raw,version,image).len == 0,"read native module");
     var bindings = wcomp::ComponentLinker {};
     var table = wcomp::ResourceTable {};
-    var inst = wcomp::ComponentInstance { bindings: bindings,resources: table, .. };
+    var pool = wwasi::NativePool {};
+    pool.stacks.limit = 2;
+    var inst = wcomp::ComponentInstance { native_pool: &pool, bindings: bindings,resources: table, .. };
     inst.fiber_pool.limit = 4;
     inst.fiber_pool.bytes = 131072;
     let mapped = wcomp::native_modules(eng,inst,raw,[image],[0]);
@@ -58,6 +60,26 @@ fn main() {
     }
     let spin = lookup("run_spin");
     let nested = lookup("nested_wait");
+    // A second Store must compete with the suspended first Store.
+    var other = wrt::Store {};
+    wrt::store_init(other,eng);
+    other.budget.has_fuel = true;
+    other.budget.fuel = 1000000;
+    var link = wcomp::ComponentLinker {};
+    var resources = wcomp::ResourceTable {};
+    var peer = wcomp::ComponentInstance { native_pool: &pool,bindings: link,resources: resources, .. };
+    peer.fiber_pool.bytes = inst.fiber_pool.bytes;
+    check(wcomp::native_modules(eng,peer,raw,[image],[0]).kind == wcomp::ComponentErrorKind.None,"peer mapping");
+    check(ok(wrt::store_add_host_func(eng,other,"env","wait_forever",wrt::HOST_COMPONENT,1,[],[wtype::vt_i32()])),"peer import");
+    let bag = wcomp::new_bag(peer.bindings);
+    check(wcomp::bind_native(eng,other,peer,0,bag,wait).kind == wcomp::ComponentErrorKind.None,"peer bind");
+    let member = wcomp::binding_index(peer.bindings,bag,"run_spin",wcomp::CORE_FUNC,false);
+    check(member >= 0,"peer export");
+    let worker = other.funcs[peer.bindings.members[member].index].host_id;
+    fn run_peer() -> wtype::Error {
+        other.stack.push(wtype::val_i32(42));
+        return wcomp::native_export(other,peer,worker,wait);
+    }
     let previous = inst.native_active;
     var poll = wwasi::NativePoll { enabled: true,fuel_interval: 200, .. };
     for pass in 4 {
@@ -70,12 +92,20 @@ fn main() {
         if pass == 1 || pass == 2 {
             check(inst.native_depth == 1 && inst.fiber_pool.active == (if pass == 1 { 2 } else { 1 }),"parked stack count");
             check((poll.pending_debit == 0) == (pass == 1) && callbacks == 1,"reason for pause");
+            if pass == 1 {
+                let denied = run_peer();
+                check(denied.kind == wtype::ErrorKind.ResourceLimit &&
+                    denied.msg == "maximum concurrent stacks limit of 2 reached","shared stack limit");
+                check(pool.stacks.active == 2 && peer.fiber_pool.active == 0,"denied stack uncharged");
+            }
             wrt::store_cancel(s);
             let failure = if pass == 1 { wtype::err_new(wtype::ErrorKind.Host,"cancelled import") } else { wtype::err_ok() };
             err = wcomp::drive_native_export(s,inst,id,0,previous,[],poll,failure,wait);
             let expected = if pass == 1 { "cancelled import" } else { "execution interrupted" };
             check(!ok(err) && starts_with(err.msg,expected),"cancel");
             wrt::store_reset_cancellation(s);
+            check(pool.stacks.active == 0,"cancel returned pool slots");
+            check(ok(run_peer()) && other.stack.pop() == wtype::val_i32(42),"peer reuse");
         } else {
             var yields: i64 = 0;
             while poll.waiting {
@@ -90,6 +120,23 @@ fn main() {
         check(!poll.waiting && inst.native_depth == 0 && inst.fiber_pool.active == 0 && s.stack.len == 0,"release stacks");
     }
     check(callbacks == 1,"callback replay");
+    check(pool.stacks.active == 0,"finished stack count");
+    inst.fiber_pool.limit = 1;
+    let local = wcomp::start_native_export(s,inst,nested,poll,wait);
+    check(local.kind == wtype::ErrorKind.ResourceLimit &&
+        local.msg == "maximum concurrent stacks limit of 1 reached","local stack limit");
+    check(pool.stacks.active == 0 && inst.fiber_pool.active == 0 && !poll.waiting,"failed nested start");
+    inst.fiber_pool.limit = 4;
+    check(ok(wcomp::start_native_export(s,inst,nested,poll,wait)) && poll.waiting,"park before drop");
+    check(pool.stacks.active == 2 && pool.stacks.warm == 0,"both mappings active");
     wcomp::release_native(inst);
+    check(pool.stacks.active == 0 && pool.stacks.warm == 2,"abandoned stacks returned");
+    let head = pool.stacks.head;
+    check(ok(run_peer()) && other.stack.pop() == wtype::val_i32(42),"peer after drop");
+    check(head != 0 && pool.stacks.head == head && pool.stacks.warm == 2,"mapping reuse");
+    wcomp::release_native(peer);
+    wwasi::drain_native_pool(pool);
+    check(pool.stacks.warm == 0 && pool.stacks.head == 0 && pool.stacks.active == 0,"pool drain");
+    print("Shared and local stack limits, failed admission, drop and cross-Store reuse passed");
     print("Native continuation fuel yields, nested import cancellation, stack reclamation and Store reuse passed");
 }

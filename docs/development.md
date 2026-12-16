@@ -916,6 +916,15 @@ remaining idle reservations. Private unkeyed memory can return to
 and discards its pages. Keyed and shared mappings follow their own release
 paths. Worker processes use the separate eventfd counters described below.
 
+Set `slots.stacks.limit` before binding to cap live continuation stacks
+across these Stores. The default is 1,000. Each instance may also impose a
+lower `inst.fiber_pool.limit`. A suspended continuation keeps its slot,
+including when a host callback is pending. The root entry frame is separate.
+`slots.stacks.active` counts live mappings and `slots.stacks.warm` counts
+discarded mappings available for reuse. The [polling test](../src/test_native_poll.goose)
+parks two stacks, checks rejection in another Store, then checks capacity
+after cancellation, a failed nested call and teardown with a pending import.
+
 The [reuse test](../src/test_pool_reuse.goose) adds an exported grow
 function to the original Rust load fixture. It fills two pages with
 `0xa5`, checks each page directly in the native mapping, releases the

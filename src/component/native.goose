@@ -758,7 +758,7 @@ fn drive_native_export<H>(s: wrt::Store&, inst: ComponentInstance&, id: u32, bas
     if s.budget.has_fuel { s.budget.fuel = binary::u64le(finished,232); }
     if result == 255 { return record_native_exception(inst,at); }
     if result == (wwasi::FIBER_LIMIT as i64) {
-        return wtype::err_new(wtype::ErrorKind.ResourceLimit,str("maximum concurrent stacks limit of ",inst.fiber_pool.limit," reached"));
+        return wtype::err_new(wtype::ErrorKind.ResourceLimit,str("maximum concurrent stacks limit of ",inst.fiber_pool.denied_limit," reached"));
     }
     if result == 0x7fff0002 && s.budget.interrupt_word != 0 {
         return wwasi::native_error(result,wwasi::native_trap(result));
@@ -819,8 +819,11 @@ fn native_trace(inst: ComponentInstance&) -> wwasi::NativeTrace {
 }
 
 fn native_fibers(inst: ComponentInstance&) -> wwasi::FiberStore {
-    return wwasi::FiberStore { inst.fiber_types,inst.fiber_tags,inst.fiber_offsets,inst.fiber_stacks,
-        inst.fiber_handles,inst.fiber_free_head,inst.fiber_bound,inst.fiber_pool,inst.native_offsets };
+    var fibers = wwasi::FiberStore { inst.fiber_types,inst.fiber_tags,inst.fiber_offsets,inst.fiber_stacks,
+        inst.fiber_handles,inst.fiber_free_head,inst.fiber_bound,inst.fiber_pool,inst.native_offsets,null };
+    var pool = inst.native_pool;
+    if pool { fibers.shared .= &pool.stacks; }
+    return fibers;
 }
 
 // A host import may request a full collection while its caller is parked.

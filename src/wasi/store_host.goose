@@ -148,7 +148,7 @@ fn native_instance(m: const wdec::Module&, meta: const waot::StoreMeta&, code: c
     var bound: u8[>..] = [];
     var frame_offsets: i64[>..] = [];
     var pool = FiberPool {};
-    var fibers = FiberStore { types,tags,offsets,stacks,handles,free_head,bound,pool,frame_offsets };
+    var fibers = FiberStore { types,tags,offsets,stacks,handles,free_head,bound,pool,frame_offsets,null };
     var children: i64[>..] = [];
     var started = lane.tid == 0;
     let status = native_start(m,meta,code,files,s,memories,fibers,frame,limits,error,interrupt,lane,children,started);

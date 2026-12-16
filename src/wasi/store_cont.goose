@@ -34,6 +34,8 @@ struct FiberTag {
 }
 
 struct Fiber {
+    // Parked entry frames borrow their stack. Only children own a mapping.
+    owns_mapping: bool = false,
     parent: i64 = -1,
     floor: u64 = 0,
     top: u64 = 0,
@@ -63,6 +65,7 @@ struct FiberHandle {
 // root stack belongs to the entry frame and never occupies a pool slot.
 struct FiberPool {
     active: i64 = 0,
+    denied_limit: i64 = -1,
     limit: i64 = -1,
     bytes: i64 = 2097152,
     max_warm: i64 = 100,
@@ -80,6 +83,7 @@ struct FiberStore {
     bound: u8[>..]&,
     pool: FiberPool&,
     frame_offsets: i64[>..]&,
+    shared: FiberPool&?,
 }
 
 fn fiber_words(m: const wdec::Module&, at: i64, n: i64) -> i64 {
@@ -197,9 +201,21 @@ fn fiber_release(pool: FiberPool&, stack: Fiber) {
     let _ = native_store_release(base,size);
 }
 
+// Shared pools own the mappings. Each Store also tracks its own live
+// count so a stricter local cap still applies when capacity is available.
+fn return_stack(fs: FiberStore&, stack: Fiber) {
+    var shared = fs.shared;
+    if shared {
+        fs.pool.active -= 1;
+        fiber_release(shared,stack);
+    } else {
+        fiber_release(fs.pool,stack);
+    }
+}
+
 fn release_fibers(fs: FiberStore&) {
-    for stack in fs.stacks {
-        if stack.floor != 0 { fiber_release(fs.pool,stack); }
+    for stack,i in fs.stacks {
+        if stack.owns_mapping { return_stack(fs,stack); fs.stacks[i] = Fiber {}; }
     }
 }
 
@@ -309,11 +325,23 @@ fn fiber_start(fs: FiberStore&, h: FiberHandle, parent: i64, args: u8[:], curren
     if sig.entry == 0 || args.len != sig.args*8 || args.len > 65536 || sig.results > 8192 { return 1; }
     var record: u8[24] = [0;24];
     if native_store_sync_page(record,h.func as i64,0) != 0 { return 1; }
-    if fs.pool.limit >= 0 && fs.pool.active >= fs.pool.limit { return FIBER_LIMIT; }
+    if fs.pool.limit >= 0 && fs.pool.active >= fs.pool.limit {
+        fs.pool.denied_limit = fs.pool.limit;
+        return FIBER_LIMIT;
+    }
+    var shared = fs.shared;
+    if shared {
+        if shared.active >= shared.limit {
+            fs.pool.denied_limit = shared.limit;
+            return FIBER_LIMIT;
+        }
+    }
     let bytes = fs.pool.bytes;
     if bytes < 0 || bytes > 0x7fffffffffffffff-FIBER_BUFFERS-4095 { return 12; }
     let size = if bytes < 65536 { 65536 } else { (bytes+4095)& -4096 };
-    var base = take_warm_stack(fs.pool,size+FIBER_BUFFERS);
+    var base: i64 = 0;
+    if shared { base = take_warm_stack(shared,size+FIBER_BUFFERS); }
+    else { base = take_warm_stack(fs.pool,size+FIBER_BUFFERS); }
     if base == 0 { base = native_store_heap(size+FIBER_BUFFERS); }
     if base <= 0 { return 12; }
     let top = base+size;
@@ -321,7 +349,7 @@ fn fiber_start(fs: FiberStore&, h: FiberHandle, parent: i64, args: u8[:], curren
         let _ = native_store_release(base,size+FIBER_BUFFERS);
         return 1;
     }
-    var child = Fiber { parent: parent,floor: base as u64,top: top as u64,results: sig.results, .. };
+    var child = Fiber { owns_mapping: true,parent: parent,floor: base as u64,top: top as u64,results: sig.results, .. };
     child.state[5] = sig.entry;
     child.state[6] = binary::u64le(record,8);
     if binary::u32le(record,20) != 0xffffffff {
@@ -339,6 +367,7 @@ fn fiber_start(fs: FiberStore&, h: FiberHandle, parent: i64, args: u8[:], curren
     child.state[9] = (top+65536) as u64;
     current = fiber_slot(fs,child);
     fs.pool.active += 1;
+    if shared { shared.active += 1; }
     return 0;
 }
 
@@ -351,7 +380,7 @@ fn fiber_finish(fs: FiberStore&, current: i64&, status: i64) -> u64 {
         if native_store_sync_page(values,(child.top+65536) as i64,0) != 0 ||
             !fiber_reply(fs.stacks[child.parent],values) { result = 1; }
     }
-    fiber_release(fs.pool,child);
+    return_stack(fs,child);
     fs.stacks[current] = Fiber {};
     current = child.parent;
     return result;
@@ -520,6 +549,7 @@ fn fiber_transition(fibers: FiberStore&, frames: u8[>..]&, begin: i64, end: i64,
             root = fiber_slot(fibers,parked);
             current = root;
         } else {
+            parked.owns_mapping = fibers.stacks[current].owns_mapping;
             parked.parent = fibers.stacks[current].parent;
             parked.results = fibers.stacks[current].results;
             fibers.stacks[current] = parked;
@@ -549,7 +579,7 @@ fn fiber_sweep(fs: FiberStore&, marked: const bool[:]) {
         var id = h.inner;
         while id >= 0 {
             let stack = fs.stacks[id];
-            fiber_release(fs.pool,stack);
+            return_stack(fs,stack);
             fs.stacks[id] = Fiber {};
             if id == h.outer { break; }
             id = stack.parent;
