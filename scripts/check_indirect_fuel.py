@@ -126,6 +126,16 @@ def incremental(args, tmp):
 
     bridge = build_test(tmp, "store_compile", os.getenv("GOOSEW", "goosew"),
                         os.getenv("WTIME_AOT_BIN", "wtime-aot"))
+    # When the table write removes the last direct call to $a, its
+    # adapter and body no longer need separate return addresses. Keep a
+    # second case with a stable direct caller to isolate slot invalidation.
+    for direct, expected in (("", 1), ("call $a drop", 2)):
+        case = tmp / f"reuse-{expected}"
+        case.mkdir()
+        check_edit(args, case, bridge, direct, expected)
+
+
+def check_edit(args, tmp, bridge, direct, expected):
     for name in ("before", "after"):
         init = "nop" if name == "before" else "i32.const 0 ref.func $b table.set"
         source = tmp / f"{name}.wat"
@@ -133,7 +143,7 @@ def incremental(args, tmp):
             (type $ty (func (result i32))) (table 1 funcref) (elem (i32.const 0) $a)
             (elem declare func $b) (memory 1)
             (func $a (type $ty) i32.const 0 i32.load8_u) (func $b (type $ty) i32.const 42)
-            (func $init {init}) (start $init)
+            (func $init {direct} {init}) (start $init)
             (func (export "_start") i32.const 0 call_indirect (type $ty)
                 i32.const 42 i32.ne if unreachable end))""")
         subprocess.run([args.encoder, "encode", source, "-o", source.with_suffix(".wasm")], check=True)
@@ -142,13 +152,15 @@ def incremental(args, tmp):
     cmd = [bridge, "--allow-files", tmp, "--", tmp / "after.wasm"]
     subprocess.run([*cmd, cold, "--fuel"], check=True)
     stats = subprocess.check_output([*cmd, warm, "--fuel", tmp / "before.wasm"])
-    if stats.strip() != b"2" or warm.read_bytes() != cold.read_bytes():
-        raise RuntimeError(f"expected only the two unchanged leaves to be reused, got {stats!r}")
+    if stats.strip() != str(expected).encode():
+        raise RuntimeError(f"expected {expected} reused bodies with {direct=}, got {stats!r}")
+    if warm.read_bytes() != cold.read_bytes():
+        raise RuntimeError(f"warm and cold images differ with {direct=}")
     for host in (args.oracle, args.runner):
         result = execute(host, warm, "--allow-precompiled", "--fuel", "50")
         if result != (0, b"", b""):
             raise RuntimeError(f"wrong target after incremental compilation on {host}: {result!r}")
-    print("changed table slot invalidated caller, two leaves reused, cold and warm outputs identical")
+    print(f"Changed table slot with {direct=}, {expected} reused, cold and warm outputs identical")
 
 
 def minimum(runner, path):
