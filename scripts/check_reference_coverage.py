@@ -240,6 +240,36 @@ def additional_comparisons(rows, root, output):
         mark(("tools/wtime-wasi", "all-features", "tests/wasi_preview1.rs", name),
              "adapted-rust-client", "wasip1_files")
 
+    host = root / "tools/wtime-component-host"
+    subprocess.run(["cargo", "build", "--locked", "--lib", "--bin", "wtime-run"], cwd=host, check=True)
+    log = run("wasi_threads_original", root, "--oracle", host / "target/debug/wtime-run")
+    threads = [k for k in rows if k[:3] == ("tools/wtime-wasi-host", "all-features", "tests/wasi_threads.rs")]
+    if (len(threads) != 13 or "15 guest cases from 12/13 Rust WASI thread tests passed" not in log or
+            "Embedding ran 18 cases from 13/13 original tests" not in log):
+        raise RuntimeError("Incomplete WASI thread comparison")
+    for key in threads:
+        mark(key, "paired-suite", "wasi_threads_original")
+
+    # test_http2.goose ports these protocol cases. Its additional 2,048
+    # dynamic-table vectors use the default Rust library built above.
+    log = run("hpack", root)
+    if "Matched 2048 HPACK blocks, decoded fields, wire bytes and dynamic table sizes" not in log:
+        raise RuntimeError("Incomplete HPACK comparison")
+    for name in (
+        "rfc7541_appendix_c1_integer_examples",
+        "rfc7541_appendix_c2_header_field_representations",
+        "rfc7541_appendix_c3_and_c4_requests_raw_and_huffman",
+        "rfc7541_appendix_c5_and_c6_responses_with_fifo_eviction",
+        "hpack_dynamic_table_size_updates_and_limits_enforced",
+        "huffman_round_trip_and_strict_invalid_rejection",
+        "rfc9113_frame_validation_rules",
+        "rfc9113_continuation_contiguity_and_splitting",
+        "rfc9113_header_and_pseudo_header_validation",
+        "dos_guard_rapid_reset_empty_data_and_control_flood",
+    ):
+        mark(("tools/wtime-component-host", "default", "tests/http2_protocol.rs", name),
+             "paired-suite", "hpack")
+
 
 # Record only named Rust tests selected by a successful comparison. The
 # Goose part is a port or fixture replay at suite level, so retain the gap

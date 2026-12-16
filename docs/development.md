@@ -350,7 +350,11 @@ Goose build at `6c7721c5` on Linux x64, with 67 further comparisons
 during verification of `12c925d1`. The latter used the working tree with
 the private keyed C worker changes. The additional adapters exercise
 bindings, conformance reports, the reactor and Preview 1 files. They do
-not use the keyed C worker. The key is workspace, configuration,
+not use the keyed C worker. Verification of `185e86ab` added 23 rows from
+the WASI threads and HTTP/2 tests. The thread adapter ran 18 embedding
+cases from all 13 original tests and 15 guest cases from 12 of them.
+The HTTP/2 port covers ten default protocol cases and compared 2,048
+HPACK blocks with the Rust library. The key is workspace, configuration,
 test target and name. The 17 configurations overlap. Rust reported 2,329
 passes and 10 ignored entries across 2,339 rows. Rust tests can return early.
 The Rust result column records what the harness reported.
@@ -365,15 +369,15 @@ The Rust result column records what the harness reported.
 | `goose-generator-rust-consumer` | 13 | Rust tests compiled or inspected Goose-generated bindings and checked errors. |
 | `adapted-rust-client` | 7 | Original Preview 1 tests ran against a Goose host via a test adapter. |
 | `fixture-replay` | 29 | Default CLI reports for inputs from 19 script tests and generator responses for WIT from ten unit tests matched. |
-| `paired-suite` | 529 | A named Rust test ran alongside a successful Goose port or fixture comparison. Individual assertions can differ. |
+| `paired-suite` | 552 | A named Rust test ran alongside a successful Goose port or fixture comparison. Individual assertions can differ. |
 | `stock-reader-rejection` | 2 | Rust rejected the foreign build fingerprint. Both cases passed with the separate pinned reader. |
 | `no-compiler-call` | 2 | The adapted test ran without invoking either compiler entrypoint under observation. |
 | `ignored` | 10 | Rust ignored the test in this configuration. Opt-in checks are reported separately. |
-| `not-selected` | 646 | Other tests in the same target have evidence. This case was outside the recorded selection. |
-| `unmapped` | 392 | The report has no per-case evidence for this target and configuration. |
+| `not-selected` | 659 | Other tests in the same target have evidence. This case was outside the recorded selection. |
+| `unmapped` | 356 | The report has no per-case evidence for this target and configuration. |
 
-The last two categories contain 1,038 entries. The new comparisons moved
-52 entries from `unmapped` to `not-selected` because other cases in their
+The last two categories contain 1,015 entries. The two sets of additional comparisons moved
+65 entries from `unmapped` to `not-selected` because other cases in their
 target now have results. This change does not count as a replay. The
 remaining entries include tests that other scripts may exercise. They
 remain open in [#24](https://github.com/mewhhaha/wtime/issues/24). A successful
