@@ -307,6 +307,8 @@ jobs:
           path: reference
           persist-credentials: false
       - *wabt
+      - name: Install LLVM for ARM64 instruction checks
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends llvm
       - run: |
           goosew src/test_store_compile.goose --target wasm-direct --wasm-memory64 --wasm-max-pages 1048576 -O2 -o compiler.wasm
           "$HOME/.local/opt/prev-wtime/wtime-aot" compiler.wasm --backend x64 -o compiler.elf
