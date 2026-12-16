@@ -446,6 +446,9 @@ fn initialize_slot(s: u64, mod: u64, slot: u64, linker: u64, published: bool&,
     }
     save(slot+CANON_COUNT,meta.canon_count);
     var state = wrt::Store {};
+    // The general C Store follows the ABI 5 semi-space limit. The
+    // worker constructor retains its existing allocation budget.
+    if key == 0 { state.limits.max_gc_bytes = wwasi::GC_HEAP_BYTES; }
     var refs: u64[>..] = [];
     if provider != 0 {
         let invalid = link_provider(m,provider,group,refs);

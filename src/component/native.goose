@@ -1129,7 +1129,7 @@ fn native_tag_struct_type(inst: const ComponentInstance&, tag: u32, index: i64) 
     return id;
 }
 
-fn native_struct_type(inst: const ComponentInstance&, slot: i64) -> i64 {
+fn native_object_type(inst: const ComponentInstance&, slot: i64, kind: u32) -> i64 {
     if slot < 0 || slot >= inst.native_pins.len || inst.native_heap == 0 { return -1; }
     let ptr = inst.native_pins[slot];
     let limit = if inst.native_active < 0 { inst.native_cursor }
@@ -1138,8 +1138,12 @@ fn native_struct_type(inst: const ComponentInstance&, slot: i64) -> i64 {
     var header: u8[4] = [0;4];
     if !wwasi::heap_copy(header,ptr,0) { return -1; }
     let word = binary::u32le(header,0);
-    if (word&7) != 0 { return -1; }
+    if (word&7) != kind { return -1; }
     return (word>>3) as i64;
+}
+
+fn native_struct_type(inst: const ComponentInstance&, slot: i64) -> i64 {
+    return native_object_type(inst,slot,0);
 }
 
 // Accept scoped numeric struct roots only. Never expose a movable
@@ -1156,6 +1160,28 @@ fn native_weak_edge(inst: ComponentInstance&, owner: i64, key: i64, value: i64 =
         (value != -1 && native_struct_type(inst,value) < 0) {
         return NativeWeakHandle {},wtype::err_new(wtype::ErrorKind.Host,"invalid weak reference operands");
     }
+    let ptr: u64 = if value == -1 { 0 } else { inst.native_pins[value] };
+    return register_native_edge(inst,inst.native_pins[owner],inst.native_pins[key],ptr);
+}
+
+// A weak table is a mutable nullable reference array with consecutive
+// key and value slots. Registration itself does not keep it alive.
+fn register_native_weak_table(inst: ComponentInstance&, root: i64) -> wtype::Error {
+    let ty = native_object_type(inst,root,2);
+    var header: u8[8] = [0;8];
+    if ty < 0 || ty >= inst.gc_layouts.len || !inst.gc_layouts[ty].weak_eligible ||
+        !wwasi::heap_copy(header,inst.native_pins[root],0) || (binary::u32le(header,4)&1) != 0 {
+        return wtype::err_new(wtype::ErrorKind.Host,"expected a mutable array of nullable reference pairs");
+    }
+    let owner = inst.native_pins[root];
+    for edge in inst.native_weak {
+        if edge.owner == owner && edge.key == 0 { return wtype::err_ok(); }
+    }
+    let _,err = register_native_edge(inst,owner,0,0);
+    return err;
+}
+
+fn register_native_edge(inst: ComponentInstance&, owner: u64, key: u64, ptr: u64) -> NativeWeakHandle, wtype::Error {
     var slot = inst.native_weak.len;
     for edge,i in inst.native_weak {
         if edge.id == 0 { slot = i; break; }
@@ -1166,8 +1192,7 @@ fn native_weak_edge(inst: ComponentInstance&, owner: i64, key: i64, value: i64 =
     if slot == inst.native_weak.len { inst.native_weak.push(wwasi::NativeWeakEdge {}); }
     let id = next_native_weak;
     next_native_weak += 1;
-    let ptr: u64 = if value == -1 { 0 } else { inst.native_pins[value] };
-    inst.native_weak[slot] = wwasi::NativeWeakEdge { id,inst.native_pins[owner],inst.native_pins[key],ptr };
+    inst.native_weak[slot] = wwasi::NativeWeakEdge { id,owner,key,ptr };
     return NativeWeakHandle { slot,id },wtype::err_ok();
 }
 

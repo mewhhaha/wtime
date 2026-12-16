@@ -71,7 +71,8 @@ def payload_cases(root, tmp, conf):
         (i32.add (i32.mul (i32x4.extract_lane 0 (local.get $v)) (i32.const 10))
                  (i32x4.extract_lane 3 (local.get $v)))))"""
     cases = {}
-    for name, wat in (("provider", provider), ("consumer", original), ("vector", vector), ("catcher", catcher)):
+    weak = (ROOT / "tests/fixtures/c-api/gc-weak-table.wat").read_text()
+    for name, wat in (("weak", weak), ("provider", provider), ("consumer", original), ("vector", vector), ("catcher", catcher)):
         cases[name] = encode_script(Path(name), wat.encode(), tmp, conf, Counter())[:1]
         assert cases[name][0][1] == "module"
     return cases
@@ -110,8 +111,8 @@ def compile_images(libpath, cases, directory, payloads):
                     lib.wtime_module_delete(mod)
     finally:
         lib.wtime_engine_delete(engine)
-    assert counts == Counter(compiled=19, rejected=14, compatibility=2), counts
-    print(f"{libpath}: 14 locked inputs and five fixture modules compiled, 14 rejected, 2 result tags accepted with stack switching")
+    assert counts == Counter(compiled=20, rejected=14, compatibility=2), counts
+    print(f"{libpath}: 14 locked inputs and six fixture modules compiled, 14 rejected, 2 result tags accepted with stack switching")
 
 
 def values(text):
@@ -221,6 +222,16 @@ def check_payloads(client, directory, cases, payloads):
             else:
                 assert actual == want, (lines, expected)
 
+    # Port the registered WeakMap from store_suite.rs and add a reverse
+    # chain, a value pointing back to its key, and a live i31 key.
+    def reads(values):
+        return [(f"invoke\tread\t1\ti32:{i}", f"ok i32:{value}")
+                for i, value in enumerate(values) if value is not None]
+
+    live = [("collect", None), *reads([202, 30, 101, 202, 4294967295, 4294967295, None, 5])]
+    verify((load(payloads["weak"]), "ok"), ("inspect\tmake\t1\tpin", "ok arrayref:nonnull"),
+           ("weak-table", None), *(live*3), ("invoke\tdrop\t0", "ok"), ("collect", None),
+           *reads([4294967295]*6 + [None, 5]))
     verify((load(cases["throw"]), "ok"), ("take", "none"),
            ("invoke\tthrow-param-f32\t0\tf32:1084227584", "exception"),
            ("take", "tag 2"), ("field\t0", "f32:1084227584"),

@@ -186,6 +186,13 @@ fn capture_references(slot: u64, owner: u32, type_base: u32, heap: HeapImage&, i
         if meta.gc {
             let frame = load(slot+FRAME);
             if load(frame) != wwasi::gc_base(load(frame+16),load(frame+24),load(frame+48)) {
+                // Snapshot staging uses bounded Goose buffers even when the
+                // live native heap can grow beyond the embedding wire limit.
+                let start = wwasi::gc_base(load(frame+16),load(frame+24),load(frame+48));
+                if load(frame) >= start && load(frame)-start > (SNAP_LIMIT as u64) {
+                    problem = error("snapshot exceeds embedding buffer limit");
+                    return 0;
+                }
                 let failed = stage_heap(heap,fs,m,meta,code,frame,"",true);
                 if failed.len != 0 { problem = error(failed); return 0; }
                 roots.append(heap.handles);
@@ -387,7 +394,7 @@ fn index_snapshot(data: const u8[:], index: SnapshotIndex&) -> u64 {
     if (data[17]&7) != 0 { return error(INVALID_LAYOUT); }
     let base = binary::u64le(data,17);
     let len = binary::u32le(data,25) as i64;
-    if len > wwasi::GC_HEAP_BYTES { return error(UNSUPPORTED); }
+    if len > SNAP_LIMIT { return error(UNSUPPORTED); }
     if (len&7) != 0 || (len != 0 && base == 0) || base > 0xffffffffffffffff-(len as u64) { return error(INVALID_LAYOUT); }
     index.heap_len = len;
     if end < 45+len { return error(EOF_TEXT); }

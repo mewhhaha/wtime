@@ -415,6 +415,14 @@ fn main() {
             let types: wtype::ValType[2] = [wtype::vt_i32();2];
             let err = wrt::store_add_host_func(eng,s,"env","host_add",wrt::HOST_COMPONENT,1,types,types[..1]);
             if !wtype::err_is_ok(err) { exit(22); }
+        } else if op == "weak-table" {
+            assert(inst.native_pins.len == 1);
+            // Register twice to check that registration is idempotent.
+            for i in 2 {
+                let err = wcomp::register_native_weak_table(inst,0);
+                assert(wtype::err_is_ok(err));
+            }
+            inst.native_pins.clear();
         } else if op == "collect" {
             let err = wcomp::collect_native_store(inst);
             if !wtype::err_is_ok(err) { print("error ",err.msg); continue; }

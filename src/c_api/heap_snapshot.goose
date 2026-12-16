@@ -54,7 +54,7 @@ fn heap_word(h: const HeapImage&, m: const wdec::Module&, ty: wtype::RefType, wo
     var off = word-h.src;
     if h.moved.len != 0 {
         if (off&7) != 0 || off/8 >= h.moved.len || h.moved[off/8] == 0 { return 0; }
-        off = (h.moved[off/8] as u64)-1;
+        off = ((h.moved[off/8] as u64)-1)<<3;
     }
     return relocate_object(h,m,ty,off);
 }

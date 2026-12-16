@@ -149,7 +149,7 @@ def check(path, cases, images, load=False):
     return len(images) == 31 and counts["passed"] == 312 and not counts["failures"]
 
 
-def check_collections(tmp, conf, libraries):
+def check_collections(tmp, conf, libraries, growth_mib=None):
     """Run on a fresh instance, then reuse it after collection and a trap."""
     commands = []
 
@@ -166,7 +166,10 @@ def check_collections(tmp, conf, libraries):
             for n in (1200000, 20000):
                 invoke("run", [{"type": "i32", "value": str(n)}], [{"type": "i32", "value": str(2*n+44)}])
         elif name == "gc-growth":
-            for size in (5 << 20, 10 << 20, 65536):
+            sizes = [5 << 20, 10 << 20, 65536]
+            if growth_mib:
+                sizes.insert(0, growth_mib << 20)
+            for size in sizes:
                 invoke("grow", [{"type": "i32", "value": str(size)}], [{"type": "i32", "value": "42"}])
                 invoke("oversized", trap=True)
                 invoke("check", expected=[{"type": "i32", "value": "5"}])
@@ -191,7 +194,7 @@ def check_collections(tmp, conf, libraries):
         assert engine, message(lib, err)
         try:
             counts = replay(lib, engine, file, images, load=load)
-            assert counts["passed"] == 24 and not counts["failures"], (path, counts)
+            assert counts["passed"] == (27 if growth_mib else 24) and not counts["failures"], (path, counts)
         finally:
             lib.wtime_engine_delete(engine)
 
@@ -210,12 +213,16 @@ def main():
     parser.add_argument("--conformance", type=Path, default=ROOT / "build/wtime-conformance")
     parser.add_argument("--library", type=Path, action="append", required=True)
     parser.add_argument("--exchange", action="store_true")
+    parser.add_argument("--growth-mib", type=int, choices=(140, 1088),
+                        help="also retain two arrays of this many MiB during --exchange")
     args = parser.parse_args()
+    if args.growth_mib and not args.exchange:
+        parser.error("--growth-mib requires --exchange")
     passed = True
     with tempfile.TemporaryDirectory() as tmp:
         cases = encode(args.cache, Path(tmp), args.conformance)
         if args.exchange:
-            check_collections(Path(tmp), args.conformance, args.library)
+            check_collections(Path(tmp), args.conformance, args.library, args.growth_mib)
         for path in args.library:
             images = {}
             print(f"Compiling with {path}")

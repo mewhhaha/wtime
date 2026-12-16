@@ -15,6 +15,7 @@ import wasi.store_cont;
 struct HeapLayout {
     size: i64 = 0, // struct size or array element width
     array: bool = false,
+    weak_eligible: bool = false,
     start: i64 = 0,
     count: i64 = 0,
 }
@@ -35,7 +36,8 @@ struct TraceImage {
 }
 
 // Weak edges hold the old addresses until compaction commits. A zero
-// value represents a weak reference to the key itself.
+// value represents a weak reference to the key itself. A registered
+// array uses the owner slot for its identity and leaves the key zero.
 struct NativeWeakEdge {
     id: u64 = 0,
     owner: u64 = 0,
@@ -71,7 +73,7 @@ fn trace_tag(t: NativeTrace&, m: const wdec::Module&, ty: wtype::SubTypeRec) {
     for i in ty.len1 {
         if m.val_types[ty.start1+i].kind == wtype::ValKind.Ref { t.fields.push(offsets[i] as u32); }
     }
-    t.tags.push(HeapLayout { size,false,first,t.fields.len-first });
+    t.tags.push(HeapLayout { size,false,false,first,t.fields.len-first });
 }
 
 fn trace_register(t: NativeTrace&, m: const wdec::Module&, meta: const waot::StoreMeta&,
@@ -105,7 +107,9 @@ fn trace_register_frame(t: NativeTrace&, m: const wdec::Module&, meta: const wao
             pos += width;
         }
         let size = if array { pos-8 } else { (pos+7)&0xfffffff8 };
-        t.layouts[id] = HeapLayout { size as i64,array,first,t.fields.len-first };
+        let weak = array && size == 4 && t.fields.len == first+1 &&
+            m.fields[ty.start1].mutable && m.fields[ty.start1].storage.val_type.ref_type.nullable;
+        t.layouts[id] = HeapLayout { size as i64,array,weak,first,t.fields.len-first };
     }
     for g,i in m.globals {
         if g.ty.value.kind == wtype::ValKind.Ref {
@@ -247,6 +251,14 @@ root struct Evacuation {
     base: u64 = 0,
     limit: u64 = 0,
     moved: u32[>..] = [],
+    scratch: u64 = 0,
+    forwarding: u64 = 0,
+    chunk: u8[>..] = [],
+    live_len: i64 = 0,
+    registered: dictionary<u64,bool> = dictionary<u64,bool> {},
+    tables: i64[>..] = [],
+    next_table: i64 = 0,
+    pairs: i64[>..] = [],
     waiting: u32[>..] = [],
     ready: u32[>..<] = [],
     live: u8[>..] = [],
@@ -291,16 +303,55 @@ fn heap_size(t: NativeTrace&, header: u32, length: u32) -> i64 {
     return 0;
 }
 
-// Offset+1 fits in 29 bits. While an object is unmarked, the high
+// Keep large temporary copies outside Goose's per-array regions. The
+// native mapping is private and zero-filled, so untouched forwarding
+// entries for the interiors of large arrays never need physical pages.
+fn moved_slot(e: const Evacuation&, index: i64) -> u32 {
+    if e.scratch == 0 { return e.moved[index]; }
+    var data: u8[4] = [0;4];
+    let _ = native_store_sync_page(data,(e.forwarding as i64)+4*index,0);
+    return binary::u32le(data,0);
+}
+
+fn set_moved_slot(e: Evacuation&, index: i64, v: u32) {
+    if e.scratch == 0 { e.moved[index] = v; return; }
+    var data: u8[4] = [0;4];
+    for j in 4 { data[j] = (v>>(8*j)) as! u8; }
+    let _ = native_store_sync_page(data,(e.forwarding as i64)+4*index,1);
+}
+
+fn copy_heap_range(chunk: u8[:], to: u64, from: u64, length: i64) -> bool {
+    var pos: i64 = 0;
+    while pos < length {
+        let n = if length-pos < chunk.len { length-pos } else { chunk.len };
+        if native_store_sync_page(chunk[..n],(from as i64)+pos,0) != 0 ||
+            native_store_sync_page(chunk[..n],(to as i64)+pos,1) != 0 { return false; }
+        pos += n;
+    }
+    return true;
+}
+
+fn staged_word(e: const Evacuation&, at: i64, wide: bool) -> u64 {
+    if e.scratch == 0 {
+        if wide { return binary::u64le(e.live,at); }
+        return binary::u32le(e.live,at) as u64;
+    }
+    var data: u8[8] = [0;8];
+    let n: i64 = if wide { 8 } else { 4 };
+    let _ = native_store_sync_page(data[..n],(e.scratch as i64)+at,0);
+    return binary::u64le(data,0);
+}
+
+// Eight-byte slot index plus one fits in 29 bits. The high
 // bit instead identifies a list of ephemerons waiting for that object.
 // An edge can wait for its owner once and then for its key once.
 let GC_WAIT: u32 = 0x80000000;
 
 fn relocated(e: const Evacuation&, ptr: u64) -> u64 {
     if ptr < e.base || ptr >= e.limit || (ptr&7) != 0 { return 0; }
-    let off = e.moved[(ptr-e.base)>>3];
+    let off = moved_slot(e,((ptr-e.base)>>3) as i64);
     if off == 0 || off >= GC_WAIT { return 0; }
-    return e.base+(off as u64)-1;
+    return e.base+(((off as u64)-1)<<3);
 }
 
 fn evacuate(t: NativeTrace&, e: Evacuation&, old: u64) -> u64 {
@@ -310,16 +361,23 @@ fn evacuate(t: NativeTrace&, e: Evacuation&, old: u64) -> u64 {
     if old < e.base || old >= e.limit || (old&3) != 0 { return old; }
     if (old&7) != 0 { return 0; }
     let index = ((old-e.base)>>3) as i64;
-    let prev = e.moved[index];
-    if prev != 0 && prev < GC_WAIT { return e.base+(prev as u64)-1; }
+    let prev = moved_slot(e,index);
+    if prev != 0 && prev < GC_WAIT { return e.base+(((prev as u64)-1)<<3); }
     var header: u8[8] = [0;8];
     if native_store_sync_page(header,old as i64,0) != 0 { return 0; }
     let n = heap_size(t,binary::u32le(header,0),binary::u32le(header,4));
-    let at = e.live.len;
+    let at = e.live_len;
     if n <= 0 || (n as u64) > e.limit-old || ((at+n) as u64) > e.limit-e.base { return 0; }
-    e.live.resize(at+n,0);
-    if !heap_copy(e.live[at..],old,0) { return 0; }
-    e.moved[index] = (at+1) as u32;
+    if e.scratch == 0 {
+        e.live.resize(at+n,0);
+        if !heap_copy(e.live[at..],old,0) { return 0; }
+    } else if !copy_heap_range(e.chunk,e.scratch+(at as u64),old,n) { return 0; }
+    if (header[0]&7) == 2 {
+        let registered = e.registered.get(old);
+        if registered { e.tables.push(at); }
+    }
+    e.live_len += n;
+    set_moved_slot(e,index,((at>>3)+1) as u32);
     var link = prev;
     while link >= GC_WAIT {
         let slot = link-GC_WAIT;
@@ -332,12 +390,26 @@ fn evacuate(t: NativeTrace&, e: Evacuation&, old: u64) -> u64 {
 // Cheney scan. Newly discovered objects extend the work queue in place.
 // Never hold a slice into the queue across an evacuation.
 fn trace_objects(t: NativeTrace&, e: Evacuation&, scan: i64&) -> bool {
-    while scan < e.live.len {
-        let header = binary::u32le(e.live,scan);
-        let length = binary::u32le(e.live,scan+4);
+    while scan < e.live_len {
+        let prefix = staged_word(e,scan,true);
+        let header = prefix as! u32;
+        let length = (prefix>>32) as u32;
         let size = heap_size(t,header,length);
-        if size <= 0 || size > e.live.len-scan { return false; }
-        if (header&7) != 4 {
+        if size <= 0 || size > e.live_len-scan { return false; }
+        // The copy queue is scanned in evacuation order. A table's
+        // values become reachable only when their keys are marked.
+        if e.next_table < e.tables.len && e.tables[e.next_table] == scan {
+            e.next_table += 1;
+            if (length&1) != 0 || !t.layouts[header>>3].weak_eligible { return false; }
+            for i in (length as i64)/2 {
+                let at = scan+8+i*8;
+                if staged_word(e,at,true) == 0 { continue; }
+                if e.waiting.len >= 0x7fffffff { return false; }
+                e.pairs.push(at);
+                e.ready.push(e.waiting.len as u32);
+                e.waiting.push(0);
+            }
+        } else if (header&7) != 4 {
             let layout = t.layouts[header>>3];
             let n = if layout.array && layout.count != 0 { length as i64 } else { layout.count };
             for i in n {
@@ -345,15 +417,20 @@ fn trace_objects(t: NativeTrace&, e: Evacuation&, scan: i64&) -> bool {
                 let off = if layout.array { 8+layout.size*i } else { (field&0x7fffffff) as i64 };
                 let at = scan+off;
                 if (field&CONT_FIELD) != 0 {
-                    if e.sweep { trace_handle(e,binary::u64le(e.live,at)); }
+                    if e.sweep { trace_handle(e,staged_word(e,at,true)); }
                     continue;
                 }
-                let word = binary::u32le(e.live,at);
+                let word = staged_word(e,at,false);
                 if word == 0 || (word&3) != 0 { continue; }
                 let old = (e.base&0xfffffffe00000000)+((word as u64)<<1);
                 let ptr = evacuate(t,e,old);
                 if ptr == 0 { return false; }
-                for j in 4 { e.live[at+j] = (ptr>>(1+8*j)) as! u8; }
+                if e.scratch == 0 {
+                    for j in 4 { e.live[at+j] = (ptr>>(1+8*j)) as! u8; }
+                } else {
+                    for j in 4 { e.chunk[j] = (ptr>>(1+8*j)) as! u8; }
+                    if native_store_sync_page(e.chunk[..4],(e.scratch as i64)+at,1) != 0 { return false; }
+                }
             }
         }
         scan += size;
@@ -490,20 +567,56 @@ enum CollectionSite {
     Idle,
 }
 
+fn write_weak_pair(e: Evacuation&, at: i64, pair: u64) -> bool {
+    if e.scratch == 0 { put64(e.live,at,pair); return true; }
+    put64(e.chunk,0,pair);
+    return native_store_sync_page(e.chunk[..8],(e.scratch as i64)+at,1) == 0;
+}
+
 fn trace_conditional(t: NativeTrace&, e: Evacuation&) -> bool {
     let entries = t.weak;
     if entries {
         while e.ready.len > 0 {
             let slot = e.ready.pop();
-            let edge = entries[slot];
-            let ptr = if relocated(e,edge.owner) == 0 { edge.owner } else { edge.key };
+            var ptr: u64 = 0;
+            var value: u64 = 0;
+            if slot < entries.len {
+                let edge = entries[slot];
+                ptr = if relocated(e,edge.owner) == 0 { edge.owner } else { edge.key };
+                value = edge.value;
+            } else {
+                let index = (slot as i64)-entries.len;
+                let offset = e.pairs[index];
+                let pair = staged_word(e,offset,true);
+                let cage = e.base&0xfffffffe00000000;
+                var key = pair&0xffffffff;
+                var word = pair>>32;
+                // Null never activates a pair. An immediate i31 key
+                // stays live without a forwarding entry.
+                if key == 0 { continue; }
+                if (key&1) == 0 {
+                    ptr = cage+(key<<1);
+                    let moved = relocated(e,ptr);
+                    if moved != 0 { key = (moved>>1)&0xffffffff; ptr = 0; }
+                }
+                if ptr == 0 {
+                    if word != 0 && (word&1) == 0 {
+                        let moved = evacuate(t,e,cage+(word<<1));
+                        if moved == 0 { return false; }
+                        word = (moved>>1)&0xffffffff;
+                    }
+                    if !write_weak_pair(e,offset,key|(word<<32)) { return false; }
+                    e.pairs[index] = 0;
+                    continue;
+                }
+            }
             if ptr < e.base || ptr >= e.limit || (ptr&7) != 0 { return false; }
             let at = (ptr-e.base)>>3;
-            let head = e.moved[at];
+            let head = moved_slot(e,at as i64);
             if head == 0 || head >= GC_WAIT {
                 e.waiting[slot] = head;
-                e.moved[at] = GC_WAIT+slot;
-            } else if evacuate(t,e,edge.value) == 0 { return false; }
+                set_moved_slot(e,at as i64,GC_WAIT+slot);
+            } else if value == 0 || evacuate(t,e,value) == 0 { return false; }
         }
     }
     return true;
@@ -515,6 +628,11 @@ fn publish_weak(t: NativeTrace&, e: const Evacuation&) {
         for edge,i in entries {
             if edge.id == 0 { continue; }
             let owner = relocated(e,edge.owner);
+            if edge.key == 0 {
+                if owner == 0 { entries[i] = NativeWeakEdge {}; }
+                else { entries[i].owner = owner; }
+                continue;
+            }
             let key = relocated(e,edge.key);
             if owner == 0 || key == 0 { entries[i] = NativeWeakEdge {}; }
             else { entries[i] = NativeWeakEdge { edge.id,owner,key,relocated(e,edge.value) }; }
@@ -523,6 +641,12 @@ fn publish_weak(t: NativeTrace&, e: const Evacuation&) {
 }
 
 fn trace_roots(t: NativeTrace&, frames: const u8[:], begin: i64, e: Evacuation&, fs: FiberStore&, site: CollectionSite) -> bool {
+    let weak = t.weak;
+    if weak {
+        for edge in weak {
+            if edge.id != 0 && edge.key == 0 { let _ = e.registered.insert(edge.owner,true); }
+        }
+    }
     let base = binary::u64le(frames,begin+CTX+144)-(begin as u64);
     if e.sweep {
         for h in fs.handles { e.keys.push(h.key); }
@@ -604,10 +728,16 @@ fn trace_roots(t: NativeTrace&, frames: const u8[:], begin: i64, e: Evacuation&,
             id = fs.stacks[id].parent;
         }
     }
+    // No more strong edges can appear. Clear unresolved pairs in
+    // the staged image only, preserving rollback on allocation failure.
+    for offset in e.pairs {
+        if offset != 0 && !write_weak_pair(e,offset,0) { return false; }
+    }
     return true;
 }
 
-let GC_HEAP_BYTES: i64 = 268435456;
+// ABI 5 reserves a 3 GiB old space and leaves its first page unused.
+let GC_HEAP_BYTES: i64 = 3221221376;
 
 // ABI 5 records the compression base, the reserved span relative to
 // that base and the hard cap. The bump limit can grow independently.
@@ -641,11 +771,34 @@ fn compact_native(t: NativeTrace&, frames: u8[:], begin: i64, fs: FiberStore&,
     e.base = base;
     e.limit = cursor;
     e.sweep = site == CollectionSite.Idle;
-    e.moved.resize(((cursor-base)/8) as i64,0);
+    let used = (cursor-base) as i64;
+    if used <= 67108864 {
+        e.moved.resize(used/8,0);
+        return stage_collection(t,frames,begin,fs,site,e,requested,cap,limit);
+    }
+    e.chunk.resize(65536,0);
+    let bytes = used+used/2;
+    let addr = native_store_heap(bytes);
+    if addr <= 0 { return 12; }
+    e.scratch = addr as u64;
+    e.forwarding = (addr+used) as u64;
+    let status = stage_collection(t,frames,begin,fs,site,e,requested,cap,limit);
+    let _ = native_store_release(addr,bytes);
+    e.scratch = 0;
+    e.forwarding = 0;
+    return status;
+}
+
+fn stage_collection(t: NativeTrace&, frames: u8[:], begin: i64, fs: FiberStore&, site: CollectionSite,
+    e: Evacuation&, requested: u64, cap: u64, limit: u64) -> u64 {
     if !trace_roots(t,frames,begin,e,fs,site) { return 12; }
-    let next = base+(e.live.len as u64);
-    let needed = (e.live.len as u64)+requested;
-    if needed > cap || !heap_copy(e.live,base,1) { return 12; }
+    let base = e.base;
+    let next = base+(e.live_len as u64);
+    let needed = (e.live_len as u64)+requested;
+    if needed > cap { return 12; }
+    if e.scratch == 0 {
+        if !heap_copy(e.live,base,1) { return 12; }
+    } else if !copy_heap_range(e.chunk,base,e.scratch,e.live_len) { return 12; }
     put64(frames,begin+8,base+gc_capacity(limit-base,needed,cap));
     publish_weak(t,e);
     for value,i in e.pins { t.pins[i] = value; }
