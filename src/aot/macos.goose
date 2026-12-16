@@ -36,8 +36,9 @@ fn tool_prefix(a: X64Asm&, m: ToolImports&) {
     let clock = x64_new_label(a);
     let message = x64_new_label(a);
     let mkdir = x64_new_label(a);
-    let numbers: i32[8] = [5,9,60,228,231,437,0x10000,0x10001];
-    let targets: i64[8] = [stat,alloc,quit,clock,quit,open,message,mkdir];
+    let random = x64_new_label(a);
+    let numbers: i32[9] = [5,9,60,228,231,437,0x10000,0x10001,318];
+    let targets: i64[9] = [stat,alloc,quit,clock,quit,open,message,mkdir,random];
     for n,i in numbers {
         x64_cmp_ri(a,false,RAX,n);
         x64_jcc(a,CC_E,targets[i]);
@@ -62,8 +63,18 @@ fn tool_prefix(a: X64Asm&, m: ToolImports&) {
     x64_bind(a,quit);
     mac_call(a,m,"__exit");
 
+    x64_bind(a,random);
+    mac_call(a,m,"_arc4random_buf");
+    x64_mov_rm(a,true,RAX,RBP,-64); // saved RSI, the requested length
+    x64_jmp(a,done);
+
     x64_bind(a,clock);
+    // CLOCK_REALTIME is zero on both hosts.
+    let read_clock = x64_new_label(a);
+    x64_test_rr(a,false,RDI,RDI);
+    x64_jcc(a,CC_E,read_clock);
     x64_mov_ri32(a,RDI,6); // CLOCK_MONOTONIC
+    x64_bind(a,read_clock);
     mac_call(a,m,"_clock_gettime");
     x64_jmp(a,integer);
 

@@ -1,4 +1,5 @@
 import std;
+import wasi.mount_policy;
 import decode.module;
 import os;
 import types.error;
@@ -13,7 +14,11 @@ import wasi.native;
 fn main() {
     let argv = args();
     if argv.len < 2 {
-        write_stdout("usage: wtime-wasi [--dir DIR] module.wasm [-- args...]\n");
+        if wwasi::ALLOW_MOUNTS {
+            write_stdout("usage: wtime-wasi [--dir DIR] module.wasm [-- args...]\n");
+        } else {
+            write_stdout("usage: wtime-wasi module.wasm [-- args...]\n");
+        }
         exit(0);
     }
 
@@ -43,6 +48,10 @@ fn main() {
         }
         if !after_sep && a == "--dir" && idx + 1 < argv.len {
             let dir = argv[idx+1];
+            if !wwasi::ALLOW_MOUNTS {
+                write_stderr("wtime-wasi: directory mounts are unavailable in this build\n");
+                exit(1);
+            }
             let fd = wwasi::native_preopen(dir);
             if fd == -38 { wwasi::wasi_add_preopen(store, dir); }
             else if !wwasi::p1_preopen(files, fd, dir, true) {

@@ -1,6 +1,7 @@
 namespace wwasi;
 
 import std;
+import wasi.host_system;
 import os;
 import types.error;
 import types.types;
@@ -309,8 +310,8 @@ fn dispatch_preview1(s: wrt::Store&, host_kind: u32, host_id: u32) -> wtype::Err
         if host_id == WASI_CLOCK_TIME_GET { let _ = s.stack.pop(); }
         let id = wtype::val_as_u32(s.stack.pop());
         if id > 3 { return errno(s, ERRNO_INVAL); }
-        var ns: u64 = if id == 0 { 1000 } else { 1 };
-        if s.wasi_virtual_clock { ns = s.wasi_resolution; }
+        var ns = s.wasi_resolution;
+        if !s.wasi_virtual_clock && host_id == WASI_CLOCK_RES_GET { ns = system_resolution_ns(id); }
         if host_id == WASI_CLOCK_TIME_GET {
             ns = wasi_peek_time(s, id);
             if s.wasi_virtual_clock { wasi_advance(s, s.wasi_auto_step); }

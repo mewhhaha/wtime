@@ -262,7 +262,7 @@ def build_linux_host(goosew: str, flags: list[str], entrypoint: str = "wtime_run
 
 
 def build_host(goosew: str, flags: list[str], entrypoint: str, *, linux: bool, arm_store: bool = False, tool: bool = False,
-               memory_views: bool = False, parallel: bool = False) -> None:
+               windows: bool = False, memory_views: bool = False, parallel: bool = False) -> None:
     with tempfile.TemporaryDirectory(prefix="wtime-stdio-") as tmp:
         stage = Path(tmp)
         # Only hosts that dispatch map workers from main may start them.
@@ -279,6 +279,8 @@ def build_host(goosew: str, flags: list[str], entrypoint: str, *, linux: bool, a
             selected = source.parent / "linux" / source.name if linux else source
             if tool:
                 selected = source.parent / "tool" / source.name
+            if windows and (source.parent / "windows" / source.name).is_file():
+                selected = source.parent / "windows" / source.name
             if arm_store:
                 variant = "linux" if source.name == "command_platform.goose" else "arm64"
                 selected = source.parent / variant / source.name
@@ -410,7 +412,7 @@ def main() -> int:
     if args.macos_objects and args.backend == "aarch64":
         tool_os = "macos_arm"
     if tool_os:
-        supported = ["wtime-cli", "wtime-component", "wtime-conformance", "wtime-probe"]
+        supported = ["wtime-cli", "wtime-component", "wtime-conformance", "wtime-probe", "wtime-wasi"]
         if args.macos_objects:
             supported.append("wtime-goose")
         if args.target and not set(args.target).issubset(supported):
@@ -442,8 +444,8 @@ def main() -> int:
             raise SystemExit(f"error: no matching targets for {args.target}")
 
     def build_entry(src: str, flags: list[str]) -> None:
-        if tool_os and src == "src/wtime_cli.goose":
-            build_host(goosew, flags, Path(src).name, linux=False, tool=True)
+        if tool_os and src in ("src/wtime_cli.goose", "src/wtime_wasi.goose"):
+            build_host(goosew, flags, Path(src).name, linux=False, tool=True, windows=args.windows)
         elif src == "src/wtime_conformance.goose" and (args.windows or args.opcode_coverage or args.performance_counters):
             build_conformance(goosew, src, flags, args.opcode_coverage, args.performance_counters, args.windows)
         else:

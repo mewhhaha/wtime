@@ -44,7 +44,7 @@ The direct bootstrap has no socket or shutdown signal imports. Its [serve entryp
 ### Windows and Mac command-line tools
 
 On Linux x64, run `python3 -B scripts/build.py --windows` to cross-compile
-`wtime-cli.exe`, `wtime-probe.exe`, `wtime-conformance.exe` and
+`wtime-cli.exe`, `wtime-probe.exe`, `wtime-wasi.exe`, `wtime-conformance.exe` and
 `wtime-component.exe`. Select one with `--target wtime-cli`, for example.
 The [private linker](../src/tool_link.goose) is built by goosew and the
 previous x64 wtime-aot. It links the [Windows host](../src/aot/windows.goose)
@@ -53,7 +53,7 @@ DLLs are imported. Keep the matching `wtime-conformance.exe.json` next to
 the executable for source revision and hash reporting.
 
 Cross-compile on Linux x64 and link on a Mac at the same source revision.
-Each build produces five `*.macos.o` files. Copy them to the Mac's
+Each build produces six `*.macos.o` files. Copy them to the Mac's
 `build/` directory before running the link command.
 
 | Mac | Linux build command | Mac link command |
@@ -66,12 +66,29 @@ tools use the [Mach-O object writer](../src/aot/mach_object.goose).
 The system linker resolves calls to libSystem. On Linux, supply
 `--sdk` to the link command to use ld64.lld for cross-linking.
 
-The fifth Mac tool, `wtime-goose`, runs trusted Goose programs with the
+The additional Mac tool, `wtime-goose`, runs trusted Goose programs with the
 caller's environment and file access. The private linker supplies the
-environment only for this direct host. The other four tools still start
+environment only for this direct host. The other five tools still start
 with an empty environment. Windows builds omit the direct host. The Rust
 reference at `6946bfe6` uses Unix-only path and argument conversions in
 `tools/wtime-goose` and fails to compile for `x86_64-pc-windows-gnu`.
+
+On both platforms `wtime-wasi` interprets Preview 1 commands. It rejects
+`--dir` because directory mounts currently use the Linux host. To compare
+clocks, random bytes, Unicode arguments, binary pipes, EOF and exit status,
+prepare the guests with WABT and run the comparison on the target OS.
+
+```sh
+for guest in clock random io; do
+    wat2wasm "tests/fixtures/native-wasi/$guest.wat" -o "build/wasi-$guest.wasm"
+done
+cargo build --locked --manifest-path reference/tools/wtime-wasi-host/Cargo.toml --bin wtime-wasi-run
+oracle=reference/tools/wtime-wasi-host/target/debug/wtime-wasi-run
+python3 -B scripts/check_native_wasi.py "$oracle" build/wtime-wasi build
+```
+
+On Windows add `.exe` to both executable paths. On Linux use the same
+Windows binaries and pass `--wine` to the comparison script.
 
 Run the direct host comparisons on a Mac with the same reference checkout.
 They compare CLI diagnostics, timing fields, arguments, environment access,

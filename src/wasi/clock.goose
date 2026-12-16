@@ -1,6 +1,7 @@
 namespace wwasi;
 
 import std;
+import wasi.host_system;
 import os;
 import types.error;
 import types.types;
@@ -29,8 +30,7 @@ fn wasi_advance(s: wrt::Store&, ns: u64) {
 
 fn wasi_peek_time(s: const wrt::Store&, id: u32) -> u64 {
     if s.wasi_virtual_clock { return if id == 0 { s.wasi_realtime } else { s.wasi_monotonic }; }
-    if id == 0 { return time_ns() as! u64; }
-    return (clock_ns() as! u64) - s.wasi_clock_origin;
+    return system_time_ns(id,s.wasi_clock_origin);
 }
 
 fn wasi_deterministic_random(s: wrt::Store&, seed: u64) {

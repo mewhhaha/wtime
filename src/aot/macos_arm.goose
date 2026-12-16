@@ -39,7 +39,7 @@ fn tool_prefix(a: A64Asm&, m: ToolImports&) {
     let result = a64_new_label(a);
     let integer = a64_new_label(a);
     let done = a64_new_label(a);
-    let calls: u64[13] = [94,63,64,57,101,113,222,215,226,437,80,0x7000,0x7001];
+    let calls: u64[14] = [94,63,64,57,101,113,222,215,226,437,80,0x7000,0x7001,278];
     for nr in calls {
         let next = a64_new_label(a);
         a64_mov_imm64(a,9,nr);
@@ -49,8 +49,16 @@ fn tool_prefix(a: A64Asm&, m: ToolImports&) {
         if nr == 64 { mac_call(a,m,"_write"); }
         if nr == 57 { mac_call(a,m,"_close"); }
         if nr == 101 { mac_call(a,m,"_nanosleep"); }
+        if nr == 278 {
+            mac_call(a,m,"_arc4random_buf");
+            a64_ldr64_uoff(a,0,31,16); // saved X1, the requested length
+            a64_b(a,done);
+        }
         if nr == 113 {
+            let read_clock = a64_new_label(a);
+            a64_cmp(a,0,31,0,read_clock); // CLOCK_REALTIME
             a64_mov_imm64(a,0,6); // CLOCK_MONOTONIC
+            a64_bind(a,read_clock);
             mac_call(a,m,"_clock_gettime");
         }
         if nr == 222 {

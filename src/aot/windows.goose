@@ -12,6 +12,7 @@ root struct ToolImports {
     calls: i64[>..] = [],
     names: u8[>..] = [],
     offsets: i64[>..] = [],
+    crypto: i64 = 0,
     shell: i64 = 0,
     startup: i64 = 0,
     guest: i64 = 0,
@@ -26,6 +27,105 @@ fn win_call(a: X64Asm&, w: ToolImports&, name: const u8[:]) {
     w.names.append(name);
     w.names.push(0);
     if (w.names.len & 1) != 0 { w.names.push(0); }
+}
+
+// The standard Goose clock import expects a timespec. The private
+// Preview 1 import also needs process and thread times and QPC frequency.
+fn win_clock(a: X64Asm&, w: ToolImports&, done: i64, ok: i64) {
+    let wall = x64_new_label(a);
+    let elapsed = x64_new_label(a);
+    let ticks = x64_new_label(a);
+    let zero = x64_new_label(a);
+    let overflow = x64_new_label(a);
+    let ns = x64_new_label(a);
+    x64_cmp_ri(a,false,RDI,0);
+    x64_jcc(a,CC_E,wall);
+    x64_cmp_ri(a,false,RDI,1);
+    x64_jcc(a,CC_E,elapsed);
+    x64_cmp_ri(a,false,RDI,4);
+    x64_jcc(a,CC_E,elapsed);
+    for id in 2..4 {
+        let next = x64_new_label(a);
+        x64_cmp_ri(a,false,RDI,id as i32);
+        x64_jcc(a,CC_NE,next);
+        win_call(a,w,if id == 2 { "GetCurrentProcess" } else { "GetCurrentThread" });
+        x64_mov_rr(a,true,RCX,RAX);
+        x64_lea_disp(a,RDX,RSP,48);
+        x64_lea_disp(a,R8,RSP,56);
+        x64_lea_disp(a,R9,RSP,64);
+        x64_lea_disp(a,RAX,RSP,72);
+        x64_mov_mr(a,true,RSP,32,RAX);
+        win_call(a,w,if id == 2 { "GetProcessTimes" } else { "GetThreadTimes" });
+        x64_test_rr(a,false,RAX,RAX);
+        x64_jcc(a,CC_E,zero);
+        x64_mov_rm(a,true,RAX,RSP,64);
+        x64_mov_rm(a,true,RCX,RSP,72);
+        x64_add_rr(a,true,RAX,RCX);
+        x64_jcc(a,CC_B,overflow);
+        x64_jmp(a,ticks);
+        x64_bind(a,next);
+    }
+    x64_jmp(a,zero);
+
+    x64_bind(a,wall);
+    x64_lea_disp(a,RCX,RSP,64);
+    win_call(a,w,"GetSystemTimePreciseAsFileTime");
+    x64_mov_rm(a,true,RAX,RSP,64);
+    x64_mov_ri64(a,RCX,116444736000000000);
+    x64_sub_rr(a,true,RAX,RCX);
+    x64_jcc(a,CC_B,zero);
+    x64_bind(a,ticks);
+    x64_mov_ri64(a,RCX,184467440737095516);
+    x64_cmp_rr(a,true,RAX,RCX);
+    x64_jcc(a,CC_A,overflow);
+    x64_imul_rri(a,true,RAX,RAX,100);
+    x64_jmp(a,ns);
+
+    x64_bind(a,elapsed);
+    x64_lea_disp(a,RCX,RSP,64);
+    win_call(a,w,"QueryPerformanceFrequency");
+    let fallback = x64_new_label(a);
+    let frequency = x64_new_label(a);
+    x64_test_rr(a,false,RAX,RAX);
+    x64_jcc(a,CC_E,fallback);
+    x64_mov_rm(a,true,RAX,RSP,64);
+    x64_test_rr(a,true,RAX,RAX);
+    x64_jcc(a,CC_G,frequency);
+    x64_bind(a,fallback);
+    x64_mov_ri32(a,RAX,10000000);
+    x64_mov_mr(a,true,RSP,64,RAX);
+    x64_bind(a,frequency);
+    x64_cmp_ri(a,false,RDI,4);
+    x64_jcc(a,CC_E,done);
+    x64_lea_disp(a,RCX,RSP,72);
+    win_call(a,w,"QueryPerformanceCounter");
+    x64_test_rr(a,false,RAX,RAX);
+    x64_jcc(a,CC_E,zero);
+    x64_mov_rm(a,true,RAX,RSP,72);
+    x64_test_rr(a,true,RAX,RAX);
+    x64_jcc(a,CC_LE,zero);
+    x64_mov_ri32(a,RCX,1000000000);
+    a.code.append([0x48,0xf7,0xe1]); // mul rcx into RDX:RAX
+    x64_mov_rm(a,true,RCX,RSP,64);
+    x64_cmp_rr(a,true,RDX,RCX);
+    x64_jcc(a,CC_AE,overflow);
+    x64_div(a,true,RCX);
+    x64_jmp(a,ns);
+
+    x64_bind(a,overflow);
+    x64_mov_ri64(a,RAX,0xffffffffffffffff);
+    x64_jmp(a,ns);
+    x64_bind(a,zero);
+    x64_xor_rr(a,false,RAX,RAX);
+    x64_bind(a,ns);
+    x64_cmp_ri(a,true,RSI,0);
+    x64_jcc(a,CC_E,done);
+    x64_xor_rr(a,false,RDX,RDX);
+    x64_mov_ri32(a,RCX,1000000000);
+    x64_div(a,true,RCX);
+    x64_mov_mr(a,true,RSI,0,RAX);
+    x64_mov_mr(a,true,RSI,8,RDX);
+    x64_jmp(a,ok);
 }
 
 fn win_dispatch(a: X64Asm&, w: ToolImports&) {
@@ -59,6 +159,11 @@ fn win_dispatch(a: X64Asm&, w: ToolImports&) {
         x64_cmp_ri(a,false,RAX,n);
         x64_jcc(a,CC_E,targets[i]);
     }
+    x64_cmp_ri(a,false,RAX,0x10002);
+    x64_jcc(a,CC_E,clock);
+    let random = x64_new_label(a);
+    x64_cmp_ri(a,false,RAX,318);
+    x64_jcc(a,CC_E,random);
     let sleep = x64_new_label(a);
     x64_cmp_ri(a,false,RAX,35);
     x64_jcc(a,CC_E,sleep);
@@ -102,15 +207,22 @@ fn win_dispatch(a: X64Asm&, w: ToolImports&) {
     x64_add_rr(a,true,RCX,RAX);
     win_call(a,w,"Sleep");
     x64_jmp(a,ok);
+    x64_bind(a,random);
+    // The process helper supplies bounded slices. Return an error if
+    // the system RNG failed so the guest never receives invented bytes.
+    x64_xor_rr(a,false,RCX,RCX);
+    x64_mov_rr(a,true,RDX,RDI);
+    x64_mov_rr(a,false,R8,RSI);
+    x64_mov_ri32(a,R9,2); // BCRYPT_USE_SYSTEM_PREFERRED_RNG
+    w.crypto = w.calls.len;
+    win_call(a,w,"BCryptGenRandom");
+    x64_test_rr(a,false,RAX,RAX);
+    x64_jcc(a,CC_NE,fail);
+    x64_mov_rr(a,false,RAX,RSI);
+    x64_jmp(a,done);
+
     x64_bind(a,clock);
-    win_call(a,w,"GetTickCount64");
-    x64_xor_rr(a,false,RDX,RDX);
-    x64_mov_ri32(a,RCX,1000);
-    x64_div(a,true,RCX);
-    x64_imul_rri(a,true,RDX,RDX,1000000);
-    x64_mov_mr(a,true,RSI,0,RAX);
-    x64_mov_mr(a,true,RSI,8,RDX);
-    x64_jmp(a,ok);
+    win_clock(a,w,done,ok);
 
     // Large linear memories reserve address space. Commit the initial
     // extent and each successful grow separately.
@@ -222,21 +334,16 @@ fn win_dispatch(a: X64Asm&, w: ToolImports&) {
     win_call(a,w,"CloseHandle");
     x64_jmp(a,boolean);
     for i in 2 {
-        if i == 0 {
-            x64_bind(a,read);
-            x64_mov_rr(a,true,RCX,RDI);
-        } else {
-            x64_bind(a,write);
-            let file_write = x64_new_label(a);
-            x64_mov_rr(a,true,RCX,RDI);
-            x64_cmp_ri(a,true,RDI,2);
-            x64_jcc(a,CC_A,file_write);
-            x64_mov_ri32(a,RCX,0xfffffff6);
-            x64_sub_rr(a,false,RCX,RDI);
-            win_call(a,w,"GetStdHandle");
-            x64_mov_rr(a,true,RCX,RAX);
-            x64_bind(a,file_write);
-        }
+        x64_bind(a,if i == 0 { read } else { write });
+        let file_handle = x64_new_label(a);
+        x64_mov_rr(a,true,RCX,RDI);
+        x64_cmp_ri(a,true,RDI,2);
+        x64_jcc(a,CC_A,file_handle);
+        x64_mov_ri32(a,RCX,0xfffffff6); // STD_INPUT_HANDLE - fd
+        x64_sub_rr(a,false,RCX,RDI);
+        win_call(a,w,"GetStdHandle");
+        x64_mov_rr(a,true,RCX,RAX);
+        x64_bind(a,file_handle);
         x64_mov_rr(a,true,RDX,RSI);
         x64_mov_rm(a,false,R8,RBP,-16); // original count
         x64_lea_disp(a,R9,RSP,64);
@@ -269,8 +376,7 @@ fn win_dispatch(a: X64Asm&, w: ToolImports&) {
     x64_ret(a);
 }
 
-// CommandLineToArgvW is the sole shell32 import. All other calls use
-// kernel32. Build argc, argv and a null environment on the process stack.
+// Build argc, argv and a null environment on the process stack.
 fn win_start(a: X64Asm&, w: ToolImports&) {
     w.startup = a.code.len;
     x64_alu_ri(a,true,4,RSP,-16);
@@ -353,11 +459,11 @@ fn tool_image(w: ToolImports&, image: const u8[:], out: u8[>..]&) -> bool {
     let size = binary::u64le(image,176+32) as i64;
     if ro != ((4096+text+4095)& -4096) || ro+size > image.len { return false; }
     let data = (ro+size+4095)& -4096;
-    let ilt = data+64;
-    let table = 8*(w.calls.len+2);
+    let ilt = data+80;
+    let table = 8*(w.calls.len+3);
     let iat = ilt+table;
     let dlls = iat+table;
-    let names = dlls+32;
+    let names = dlls+48;
     let reloc = (names+w.names.len+3)& -4;
     let total = (reloc+12+4095)& -4096;
     out.resize(4096,0);
@@ -389,7 +495,7 @@ fn tool_image(w: ToolImports&, image: const u8[:], out: u8[>..]&) -> bool {
     tool_patch(out,opt+96,4096);
     tool_patch(out,opt+108,16);
     tool_patch(out,opt+120,data);
-    tool_patch(out,opt+124,60);
+    tool_patch(out,opt+124,80);
     tool_patch(out,opt+152,reloc);
     tool_patch(out,opt+156,12);
     tool_patch(out,opt+208,iat);
@@ -399,17 +505,28 @@ fn tool_image(w: ToolImports&, image: const u8[:], out: u8[>..]&) -> bool {
     win_section(out,472,".idata",data,reloc+12-data,0xc0000040);
     tool_patch(out,reloc,4096);
     tool_patch(out,reloc+4,12);
-    for i in 2 {
-        let start = if i == 0 { 0 } else { w.calls.len*8 };
+    // Each DLL needs a zero-terminated list of lookup and address slots.
+    // The two single-import DLLs follow all kernel32 entries.
+    let shell = w.calls.len-1;
+    let crypto = shell+2;
+    let starts: i64[3] = [0,shell,crypto];
+    for slot,i in starts {
+        let start = slot*8;
         tool_patch(out,data+20*i,ilt+start);
         tool_patch(out,data+20*i+12,dlls+16*i);
         tool_patch(out,data+20*i+16,iat+start);
-        let dll = if i == 0 { "kernel32.dll" } else { "shell32.dll" };
+        let dll = if i == 0 { "kernel32.dll" } else if i == 1 { "shell32.dll" } else { "bcrypt.dll" };
         for c,j in dll { out[dlls+16*i+j] = c; }
     }
     for c,i in w.names { out[names+i] = c; }
     for pos,i in w.calls {
-        let ix = if i == w.shell { w.calls.len } else if i > w.shell { i-1 } else { i };
+        var ix = i;
+        if i == w.shell { ix = shell; }
+        else if i == w.crypto { ix = crypto; }
+        else {
+            if i > w.crypto { ix -= 1; }
+            if i > w.shell { ix -= 1; }
+        }
         tool_patch(out,ilt+8*ix,names+w.offsets[i]);
         tool_patch(out,iat+8*ix,names+w.offsets[i]);
         tool_patch(out,4096+pos,iat+8*ix-(4096+pos+4));
