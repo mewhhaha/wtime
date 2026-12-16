@@ -207,6 +207,7 @@ jobs:
           for target in reactor_http_tls streaming_https_server wasi_p3 http2_protocol; do
             (cd "$reference" && cargo test --locked --features tls --test "$target" -- tls https --test-threads=1)
           done
+          python3 -B scripts/sync_tls_roots.py --check "$HOME"/.cargo/registry/cache/index.crates.io-*/webpki-roots-1.0.9.crate
           python3 -B scripts/build.py --system-tls --target wtime-run --out-dir build/tls
           python3 -B scripts/check_tls.py --runner build/tls/wtime-run --bin-dir build --harnesses \
             --oracle "$CARGO_TARGET_DIR/debug/wtime-run"
@@ -342,7 +343,7 @@ jobs:
           python3 -B scripts/build.py --backend aarch64 --target wtime-run --system-tls --out-dir build/tls \
             --wtime-aot "$HOME/.local/opt/prev-wtime/wtime-aot"
           mkdir -p images/tls
-          cp build/tls/wtime-run.host.elf build/tls/wtime-run images/tls/
+          cp build/tls/wtime-run.host.elf build/tls/wtime-run build/tls/LICENSE.roots images/tls/
           WTIME_AOT_BIN="$HOME/.local/opt/prev-wtime/wtime-aot" python3 -B scripts/check_arm_runner.py --build-guard images/guard.elf
           WTIME_AOT_BIN="$HOME/.local/opt/prev-wtime/wtime-aot" python3 -B scripts/check_arm_runner.py --build-poll images/poll.elf
           python3 -B scripts/build.py --windows --wtime-aot "$HOME/.local/opt/prev-wtime/wtime-aot"

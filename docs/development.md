@@ -2174,11 +2174,26 @@ build/tls/wtime-run serve --addr 127.0.0.1:8443 --tls-cert chain.pem --tls-key k
 The [Goose adapter](../src/wasi/linux/tls.goose) reads the supplied PEM files
 once. Supply the leaf certificate first, followed by any intermediate
 certificates and a separate, unencrypted private key. Use repeated
-`--tls-ca-cert` arguments to add roots. The CLI uses OpenSSL's default trust
-paths, so public roots can differ from Rust's bundled set. A Goose embedder
-can set `ctx.tls.default_roots = false` before calling `tls_add_root` to
-trust only its supplied roots. The normal hostname and network grants
-still apply. HTTPS requests do not fall back to plaintext.
+`--tls-ca-cert` arguments to add roots. The CLI embeds the 121 public roots
+from the Rust runner's locked `webpki-roots` 1.0.9. The host ignores
+`SSL_CERT_FILE` and `SSL_CERT_DIR`. One anchor has an extra permitted
+DNS subtree (`.tr`). The client checks that restriction against every
+non-anchor certificate in the [verified chain](https://docs.openssl.org/3.5/man3/SSL_get_peer_cert_chain/)
+before sending application data. A Goose embedder can set
+`ctx.tls.default_roots = false` before calling `tls_add_root` to trust
+only its supplied roots. The normal hostname and network grants still
+apply. HTTPS requests do not fall back to plaintext.
+
+The [root exporter](../scripts/sync_tls_roots.py) checks the source archive
+against the digest in Rust `6946bfe6`, then verifies each certificate and
+the external constraint. To reproduce the check offline after building
+the Rust TLS host, run the following command. The Goose build uses the
+checked-in data and copies [LICENSE.roots](../src/tls/LICENSE.roots)
+next to the optional runner. Include it when distributing that runner.
+
+```sh
+python3 -B scripts/sync_tls_roots.py --check "$HOME"/.cargo/registry/cache/index.crates.io-*/webpki-roots-1.0.9.crate
+```
 
 The [private host linker](../src/aot/support/tls.goose) binds a fixed list
 of functions from `libssl.so.3` and `libcrypto.so.3` in the runner. Guest

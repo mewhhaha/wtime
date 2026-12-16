@@ -302,6 +302,7 @@ def build_host(goosew: str, flags: list[str], entrypoint: str, *, linux: bool, a
                 salt.update(entrypoint.encode())
                 if system_tls:
                     salt.update(b"host-tls")
+                    salt.update(bytes.fromhex(digest(ROOT / "src/tls/roots.pem")))
                 if memory_views:
                     salt.update(b"memory-views")
                 if parallel:
@@ -563,6 +564,8 @@ def main() -> int:
             rebuilt = link_linux_host(goosew, prev_aot, compiler_hash, cache_dir, args.opt, host_wasm, elf_path, args.backend,
                                       system_tls=args.system_tls and name == "wtime-run")
             elf_path.chmod(elf_path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        if name == "wtime-run" and args.system_tls:
+            shutil.copyfile(ROOT / "src/tls/LICENSE.roots", out_dir / "LICENSE.roots")
         if name == "wtime-cli" and linux_x64:
             cli_out = out_dir / name
             if cli_out.exists() or cli_out.is_symlink():

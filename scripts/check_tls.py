@@ -1,6 +1,7 @@
 """Loopback HTTPS tests for the tls-feature Rust host and system TLS Goose host."""
 
 import argparse
+import hashlib
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
@@ -29,7 +30,9 @@ def certificates(root):
     openssl("req", "-new", "-x509", "-key", "ca.key", "-days", "2", "-subj", "/CN=wtime test CA",
             "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign,cRLSign",
             "-addext", "subjectKeyIdentifier=hash", "-out", "ca.pem")
-    for name, san in (("local", "DNS:localhost,IP:127.0.0.1"), ("other", "DNS:other.invalid")):
+    for name, san in (("local", "DNS:localhost,IP:127.0.0.1"), ("other", "DNS:other.invalid"),
+                      ("in-scope", "DNS:allowed.example.tr"),
+                      ("mixed", "DNS:allowed.example.tr,DNS:other.invalid")):
         key(name)
         openssl("req", "-new", "-key", name + ".key", "-subj", "/CN=localhost", "-out", name + ".csr")
         (root / "extensions").write_text(f"subjectAltName={san}\nbasicConstraints=critical,CA:FALSE\n"
@@ -37,6 +40,18 @@ def certificates(root):
         openssl("x509", "-req", "-in", name + ".csr", "-days", "2", "-CA", "ca.pem", "-CAkey", "ca.key",
                 "-CAcreateserial", "-out", name + ".pem", "-extfile", "extensions")
     (root / "bad.pem").write_bytes(b"not PEM\n")
+
+
+def anchor_policy(harness, root):
+    ca = ssl.PEM_cert_to_DER_cert((root / "ca.pem").read_text())
+    fingerprint = root / "digest"
+    fingerprint.write_bytes(hashlib.sha256(ca).digest())
+    for name, host, expected in (("in-scope", "allowed.example.tr", "allow"),
+                                 ("other", "other.invalid", "reject"),
+                                 ("mixed", "allowed.example.tr", "reject")):
+        subprocess.run([harness, "--allow-files", root, "--", root / "ca.pem", root / (name + ".pem"),
+                        root / (name + ".key"), fingerprint, host, expected], timeout=10, check=True)
+    print("Verified restricted CA on allowed, disallowed and mixed SAN chains", flush=True)
 
 
 def guest(version):
@@ -155,7 +170,12 @@ def secure(cmd, root, *, hostname="127.0.0.1", case="local", version=2, alpn="ht
         with ThreadPoolExecutor(max_workers=1) as pool:
             result = pool.submit(serve, listener) if case != "bad-ca" else None
             try:
-                p = subprocess.run(args, timeout=14, capture_output=True)
+                # Neither provider should pick up arbitrary local CAs from
+                # the inherited OpenSSL search path.
+                env = os.environ.copy()
+                if case == "untrusted":
+                    env["SSL_CERT_FILE"] = str(ca)
+                p = subprocess.run(args, timeout=14, capture_output=True, env=env)
             finally:
                 listener.close()
             if result:
@@ -482,6 +502,7 @@ def main():
 
             goosew = build.find_goosew(args.goosew)
             bootstrap = build.find_prev_wtime_aot(args.wtime_aot)
+            anchor_policy(build_linux_test(root, "tls_policy", goosew, bootstrap, system_tls=True), root)
             p2 = [build_linux_test(root, "preview2_http", goosew, bootstrap, system_tls=True)]
             pooled(p2, root, False)
             pooled(p2, root, True)

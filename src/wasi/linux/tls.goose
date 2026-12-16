@@ -3,6 +3,7 @@ namespace wwasi;
 import std;
 import binary;
 import tls.openssl;
+import tls.roots;
 import wasi.tls_types;
 
 // Staged only in the component host. No TLS handle or pointer is a guest
@@ -46,7 +47,8 @@ fn tls_client_context(config: TlsConfig&) -> bool {
     let ctx = tls_context(false);
     if ctx == 0 { return false; }
     let _ = ssl(wtssl::SSL_CTX_set_verify,ctx,1,0);
-    if config.default_roots && ssl(wtssl::SSL_CTX_set_default_verify_paths,ctx) != 1 {
+    // Do not inherit SSL_CERT_FILE or SSL_CERT_DIR from the host.
+    if config.default_roots && tls_certificates(ctx,wtssl::PUBLIC_ROOTS,false) != wtssl::ROOT_COUNT {
         let _ = ssl(wtssl::SSL_CTX_free,ctx);
         return false;
     }
@@ -159,6 +161,7 @@ fn tls_connect(stream: TlsStream&, config: TlsConfig&, fd: i64, host: const u8[:
     for ch in host { if ch == 0 { return 35; } }
     if !tls_client_context(config) { return 37; }
     if !tls_attach(stream,config.client,fd) { return 12; }
+    stream.check_public = config.default_roots;
     let handle = stream.session;
     var name: u8[..513] = "";
     name.append(host);
@@ -210,6 +213,34 @@ fn tls_result(stream: TlsStream&, value: i64) -> i64 {
     return -104;
 }
 
+// One webpki anchor has an extra permitted DNS subtree absent from its
+// self-signed certificate. Apply the provider's name constraints to the
+// verified path before exposing any application bytes. This includes the
+// other SANs on a leaf, not just the requested host.
+fn tls_anchor_allows(handle: i64, constrained: const u8[:]) -> bool {
+    let chain = ssl(wtssl::SSL_get0_verified_chain,handle);
+    if chain == 0 { return false; }
+    let count = ssl(wtssl::OPENSSL_sk_num,chain) as! i32;
+    if count <= 0 { return false; }
+    let root = ssl(wtssl::OPENSSL_sk_value,chain,count-1);
+    let digest = ssl(wtssl::EVP_sha256);
+    var hash: u8[32] = [0;32];
+    if root == 0 || digest == 0 || ssl(wtssl::X509_digest,root,digest,tls_address(hash),0) != 1 { return false; }
+    if hash[..] != constrained { return true; }
+    let source = tls_pem(wtssl::DNS_CONSTRAINT);
+    if source == 0 { return false; }
+    let nc = ssl(wtssl::ASN1_item_d2i_bio,ssl(wtssl::NAME_CONSTRAINTS_it),source,0);
+    let _ = ssl(wtssl::BIO_free,source);
+    if nc == 0 { return false; }
+    var ok = true;
+    for i in 0..count-1 {
+        let cert = ssl(wtssl::OPENSSL_sk_value,chain,i);
+        if cert == 0 || ssl(wtssl::NAME_CONSTRAINTS_check,cert,nc) != 0 { ok = false; break; }
+    }
+    let _ = ssl(wtssl::NAME_CONSTRAINTS_free,nc);
+    return ok;
+}
+
 // Returns -2 while blocked, -1 when ready, otherwise a WASI HTTP error.
 fn tls_handshake(stream: TlsStream&, server: bool) -> i64 {
     let handle = stream.session;
@@ -223,6 +254,7 @@ fn tls_handshake(stream: TlsStream&, server: bool) -> i64 {
         return 12;
     }
     if !server && ssl(wtssl::SSL_get_verify_result,handle) != 0 { return 13; }
+    if !server && stream.check_public && !tls_anchor_allows(handle,wtssl::RESTRICTED_ROOT) { return 13; }
     stream.h2 = tls_h2(handle);
     return -1;
 }

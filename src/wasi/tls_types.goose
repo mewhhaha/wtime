@@ -11,6 +11,7 @@ struct TlsConfig {
 }
 
 struct TlsStream {
+    check_public: bool = false,
     alert: i64 = -1,
     session: i64 = 0,
     interest: u32 = 0,
