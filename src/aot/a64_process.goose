@@ -465,7 +465,7 @@ fn a64_primitive(a: A64Asm&, lib: const wdec::Module&, imp: wdec::ImportRec,
     else if name == "sys_socketpair" { a64_process_syscall(a,199,8); }
     else if name == "sys_socket" { a64_syscall(a,198); }
     else if name == "sys_bind" { a64_process_syscall(a,200,2); }
-    else if name == "sys_connect" { a64_process_syscall(a,203,2); }
+    else if name == "sys_connect" || name == "sys_resolve_connect" { a64_process_syscall(a,203,2); }
     else if name == "sys_listen" { a64_syscall(a,201); }
     else if name == "sys_accept" { a64_process_syscall(a,242,6); }
     else if name == "sys_local" { a64_process_syscall(a,204,6); }

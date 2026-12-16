@@ -60,11 +60,9 @@ fn http_destination(ctx: Preview2&, req: HttpMessage&, msg: HttpMessage&, defer_
         if !granted && !ctx.allow_net { return 15; }
         let deadline = http_deadline(ctx,msg,0);
         if defer_dns {
-            if !local_host(host,answers) {
-                msg.exchange.dns_token = dns_begin(ctx,host,deadline);
-                msg.exchange.dns_deadline = deadline;
-                return if msg.exchange.dns_token == 0 { 2 } else { -1 };
-            }
+            msg.exchange.dns_token = dns_begin(ctx,host,deadline);
+            msg.exchange.dns_deadline = deadline;
+            return if msg.exchange.dns_token == 0 { 2 } else { -1 };
         } else { lookup_host(host,answers,deadline); }
         let remaining = deadline-clock_ns();
         if remaining <= 0 { return 8; }
@@ -337,7 +335,9 @@ fn http_progress(ctx: Preview2&, key: u64) -> bool {
     if m {
         if m.exchange.streaming { return http_upload(ctx,m,false); }
         if !m.exchange.active { return true; }
-        var rc = http_step(ctx,m,key);
+        var rc = http_resolve(ctx,key);
+        if rc == -2 { return false; }
+        if rc == -1 { rc = http_step(ctx,m,key); }
         // Retry exactly once after a failed pooled write or a disconnect
         // before any response byte, and only for idempotent methods.
         if (rc == 7 || rc == 25) && m.exchange.reused && m.exchange.retryable && !m.exchange.received {
@@ -375,7 +375,8 @@ fn http_interest(ctx: Preview2&, key: u64, fds: u8[>..]&) {
     }
     let m = ctx.messages.get(key);
     if m {
-        if m.exchange.streaming {
+        if m.exchange.dns_token != 0 { dns_interest(ctx,m.exchange.dns_token,fds); }
+        else if m.exchange.streaming {
             binary::write_u32le(fds,ctx.transport.fd as u32);
             binary::write_u32le(fds,1);
         } else if m.exchange.fd >= 0 {
@@ -395,7 +396,7 @@ fn http_open(ctx: Preview2&, inst: wcomp::ComponentInstance&, key: u64, options:
         if opts { msg.configured = opts.configured; msg.timeouts = opts.timeouts; }
         unref_message(ctx,k);
     }
-    let future, code = start_http_exchange(ctx, key, msg);
+    let future, code = start_http_exchange(ctx, key, msg, true);
     if code >= 0 { unref_message(ctx,key); return code, wcomp::ComponentError {}; }
     var val = wcomp::ComponentVal {};
     let e = http_own(ctx,inst,val,HR_FUTURE,future);

@@ -95,6 +95,9 @@ struct ResolvedAddress {
 }
 
 struct Resolver {
+    // One Preview 2 stream can have several live pollables.
+    refs: i64 = 1,
+    token: u64 = 0,
     answers: ResolvedAddress[..32] = [],
     cursor: i64 = 0,
     error: u64 = 0,
@@ -104,10 +107,21 @@ struct DnsCandidate {
     name: u8[..253] = "",
 }
 
-enum DnsPhase { Begin, Send, Datagram, Connect, Write, Length, Read, Done }
+enum DnsPhase { Service, ResolveWrite, ResolveRead, Begin, Send, Datagram, Connect, Write, Length, Read, Done }
+
+enum NameSource { Missing, Files, Resolve, Dns }
+
+struct NameService {
+    source: NameSource = NameSource.Missing,
+    // By default, stop on SUCCESS and continue on other outcomes.
+    stop: u8 = 1,
+}
 
 struct DnsLookup {
     token: u64 = 0,
+    host: u8[..254] = "",
+    services: NameService[..32] = [],
+    service: i64 = 0,
     servers: ResolvedAddress[..3] = [],
     names: DnsCandidate[..33] = [],
     name: i64 = 0,
@@ -117,7 +131,7 @@ struct DnsLookup {
     udp: i64 = -1,
     tcp: i64 = -1,
     phase: DnsPhase = DnsPhase.Begin,
-    question: u8[..273] = "",
+    question: u8[..640] = "",
     ipv6: bool = false,
     answered: bool = false,
     pos: i64 = 0,
@@ -161,6 +175,7 @@ struct QueuedSocket {
 }
 
 struct SocketRef {
+    resolver: bool = false,
     key: u64 = 0,
     generation: u64 = 0,
     events: u32 = 0,

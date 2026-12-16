@@ -552,7 +552,7 @@ fn process_primitive(a: X64Asm&, name: const u8[:], reserve: i64, wide: bool, fa
     else if name == "sys_wait4" { process_syscall(a, 61, 4, 2); }
     else if name == "sys_socket" { process_syscall(a, 41, 3, 0); }
     else if name == "sys_bind" { process_syscall(a, 49, 3, 2); }
-    else if name == "sys_connect" { process_syscall(a, 42, 3, 2); }
+    else if name == "sys_connect" || name == "sys_resolve_connect" { process_syscall(a, 42, 3, 2); }
     else if name == "sys_listen" { process_syscall(a, 50, 2, 0); }
     else if name == "sys_accept" { process_syscall(a, 288, 4, 6); }
     else if name == "sys_local" { process_syscall(a, 51, 3, 6); }

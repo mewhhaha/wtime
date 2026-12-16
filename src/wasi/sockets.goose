@@ -64,19 +64,45 @@ fn unref_socket(ctx: Preview2&, key: u64) {
     close_file(fd);
 }
 
+fn unref_resolver(ctx: Preview2&, key: u64) {
+    {
+        let r = ctx.resolvers.get(key);
+        if !r { return; }
+        r.refs -= 1;
+        if r.refs > 0 { return; }
+        dns_cancel(ctx,r.token);
+    }
+    let _ = ctx.resolvers.remove(key);
+}
+
+// A pollable keeps the stream alive after the original handle is dropped.
+// Consuming a result only advances its cursor, never another stream's.
+fn resolver_ready(ctx: Preview2&, key: u64) -> bool {
+    let r = ctx.resolvers.get(key);
+    if !r || r.token == 0 { return true; }
+    var answer = Resolver {};
+    if !dns_poll(ctx,r.token,answer) { return false; }
+    r.token = 0;
+    r.answers = answer.answers;
+    if r.answers.len == 0 { r.error = 18; }
+    return true;
+}
+
 fn release_socket_ref(ctx: Preview2&, table: dictionary<u64,SocketRef>&, id: u64) {
+    var resolver = false;
     var key: u64 = 0;
     {
         let r = table.get(id);
-        if r { key = r.key; } else { return; }
+        if r { key = r.key; resolver = r.resolver; } else { return; }
     }
     let _ = table.remove(id);
-    unref_socket(ctx, key);
+    if resolver { unref_resolver(ctx,key); }
+    else { unref_socket(ctx, key); }
 }
 
 fn release_socket(ctx: Preview2&, kind: u32, key: u64) {
     if kind == ctx.net.tcp || kind == ctx.net.udp { unref_socket(ctx, key); }
-    else if kind == ctx.net.resolver { let _ = ctx.resolvers.remove(key); }
+    else if kind == ctx.net.resolver { unref_resolver(ctx,key); }
     else if kind == ctx.net.wait { release_socket_ref(ctx, ctx.socket_waits, key); }
     else if kind == ctx.net.send || kind == ctx.net.receive { release_socket_ref(ctx, ctx.datagram_streams, key); }
     else if kind == ctx.input { release_socket_ref(ctx, ctx.socket_inputs, key); }
@@ -192,11 +218,21 @@ fn new_socket(ctx: Preview2&, inst: wcomp::ComponentInstance&, sock: Socket, ty:
 }
 
 fn net_pollable(ctx: Preview2&, inst: wcomp::ComponentInstance&, out: wcomp::ComponentVal&, r: SocketRef) -> wcomp::ComponentError {
-    let sock = ctx.sockets.get(r.key);
-    if sock { sock.refs += 1; } else { return wcomp::resource_error("unknown socket"); }
+    if r.resolver {
+        let lookup = ctx.resolvers.get(r.key);
+        if !lookup { return wcomp::resource_error("unknown resolver"); }
+        lookup.refs += 1;
+    } else {
+        let sock = ctx.sockets.get(r.key);
+        if !sock { return wcomp::resource_error("unknown socket"); }
+        sock.refs += 1;
+    }
     ctx.next_net += 1;
     let h, e = wcomp::new_host_own(inst.resources, ctx.pollable, ctx.net.wait, ctx.next_net);
-    if e.kind != wcomp::ComponentErrorKind.None { unref_socket(ctx, r.key); return e; }
+    if e.kind != wcomp::ComponentErrorKind.None {
+        if r.resolver { unref_resolver(ctx,r.key); } else { unref_socket(ctx,r.key); }
+        return e;
+    }
     let _ = ctx.socket_waits.insert(ctx.next_net, r);
     out.ty = ctx.own_poll;
     out.bits = h.table_id as u64;
@@ -498,18 +534,23 @@ fn resolve_call(ctx: Preview2&, inst: wcomp::ComponentInstance&, id: u32,
     let kind = if id == NET_RESOLVE { ctx.net.network } else { ctx.net.resolver };
     let key, e = wcomp::get_payload(inst.resources, kind, args[0].bits as u32, kind);
     if e.kind != wcomp::ComponentErrorKind.None { return e; }
-    if id == NET_SUBSCRIBE { return p2_handle(inst, out, ctx.pollable, ctx.own_poll, 0); }
+    if id == NET_SUBSCRIBE { return net_pollable(ctx,inst,out,SocketRef { key: key, resolver: true, .. }); }
     var value = wcomp::ComponentVal { ty: field_type(inst, ty, 0), .. };
     if id == NET_RESOLVE {
         let name = wcomp::byte_contents(inst, args[1]);
         var r = Resolver {};
-        let failure = resolve_name(ctx, name, r);
-        if failure != 0 { return net_fail(ctx, inst, out, ty, failure); }
+        let failure = resolve_name(ctx,name,r,false,true);
+        if failure == DNS_PENDING {
+            r.token = dns_begin(ctx,name,if ctx.epoch_deadline >= 0 { ctx.epoch_deadline } else { 9223372036854775807 });
+            if r.token == 0 { r.error = 18; }
+        } else if failure != 0 { return net_fail(ctx,inst,out,ty,failure); }
         ctx.next_net += 1;
         let err = p2_handle(inst, value, ctx.net.resolver, value.ty, ctx.next_net);
-        if err.kind != wcomp::ComponentErrorKind.None { return err; }
+        if err.kind != wcomp::ComponentErrorKind.None { dns_cancel(ctx,r.token); return err; }
         let _ = ctx.resolvers.insert(ctx.next_net, r);
+        if r.token != 0 { let _ = resolver_ready(ctx,ctx.next_net); }
     } else {
+        if !resolver_ready(ctx,key) { return net_fail(ctx,inst,out,ty,8); }
         let r = ctx.resolvers.get(key);
         if r {
             if r.error != 0 { return net_fail(ctx, inst, out, ty, r.error); }

@@ -211,8 +211,27 @@ def compare_local_aliases(oracle, runner, reference, tmp):
         fields = line.partition("#")[0].lower().split()
         if fields[:2] in (["::1", "localhost"], ["127.0.0.1", "localhost"]):
             aliases.update({"ip6-localhost", "ip6-loopback"}.intersection(fields[2:]))
+    # These are synthetic local names on machines using nss-resolve.
+    # Skip them if DNS could run before the local provider.
+    conf = Path("/etc/nsswitch.conf")
+    if conf.is_file() and Path("/run/systemd/resolve/io.systemd.Resolve").is_socket():
+        for line in conf.read_text(errors="replace").splitlines():
+            key, _, providers = line.partition("#")[0].partition(":")
+            if key.strip() != "hosts" or "resolve" not in providers.split():
+                continue
+            if "dns" not in providers.split("resolve")[0].split():
+                aliases.add("localhost.localdomain")
+                # systemd-resolved synthesizes this name from local routes.
+                # Require its negative response to stop the lookup as well.
+                if "[!UNAVAIL=return]" in providers.split("resolve", 1)[1].split():
+                    try:
+                        socket.getaddrinfo("_gateway", 0, type=socket.SOCK_STREAM)
+                    except socket.gaierror:
+                        print("No default route. _gateway comparison skipped.")
+                    else:
+                        aliases.add("_gateway")
     if not aliases:
-        print("No ip6-localhost or ip6-loopback aliases configured. Local alias comparison skipped.")
+        print("No local aliases configured. Local alias comparison skipped.")
         return
     guest = compile_guest(reference, tmp, "aliases", r"""
 use std::net::ToSocketAddrs;
@@ -221,8 +240,11 @@ fn main() {
         match (name.as_str(), 8080).to_socket_addrs() {
             Ok(addrs) => {
                 let addresses: Vec<_> = addrs.map(|s| s.ip()).collect();
-                assert!(!addresses.is_empty() && addresses.iter().all(|ip| ip.is_loopback()));
-                println!("{name} loopback");
+                assert!(!addresses.is_empty());
+                if !name.eq_ignore_ascii_case("_gateway") {
+                    assert!(addresses.iter().all(|ip| ip.is_loopback()));
+                }
+                println!("{name} resolved {addresses:?}");
             }
             Err(error) => println!("{name} {:?}", error.kind()),
         }
@@ -230,11 +252,17 @@ fn main() {
 }
 """)
     names = sorted(aliases) + [s.upper() for s in sorted(aliases)]
-    for grant, expected in (("--allow-net", "loopback"), ("--allow-loopback", "PermissionDenied")):
+    for grant, expected in (("--allow-net", "resolved"), ("--allow-loopback", "PermissionDenied")):
+        results = []
         for exe in (oracle, runner):
             run = subprocess.run([exe, grant, guest, "--", *names], capture_output=True, timeout=30)
-            output = "".join(f"{name} {expected}\n" for name in names).encode()
-            assert (run.returncode, run.stdout, run.stderr) == (0, output, b""), run
+            assert run.returncode == 0 and not run.stderr, run
+            lines = run.stdout.decode().splitlines()
+            assert len(lines) == len(names), run
+            for name, line in zip(names, lines):
+                assert line.split()[:2] == [name, expected], run
+            results.append(lines)
+        assert results[0] == results[1], (grant, *results)
     print(f"Rust and Goose agreed on {len(names)} local alias lookups under both network grants.")
 
 

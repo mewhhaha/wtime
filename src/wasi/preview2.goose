@@ -24,6 +24,7 @@ import wasi.http_client;
 import wasi.net_types;
 import wasi.sockets;
 import wasi.socket_io;
+import wasi.resolver;
 import wasi.filesystem;
 
 // Reuse a prelinked Preview 2 component with a fresh context. Only the
@@ -627,6 +628,7 @@ fn p2_splice(ctx: Preview2&, s: wrt::Store&, inst: wcomp::ComponentInstance&, bl
 }
 
 struct Subscription {
+    resolver: u64 = 0,
     http: u64 = 0,
     done: bool = false,
     network: i64 = -1,
@@ -655,6 +657,11 @@ fn p2_poll(ctx: Preview2&, s: wrt::Store&, inst: wcomp::ComponentInstance&, id: 
         } else if p.kind == ctx.http.wait {
             events.push(Subscription { http: p.key, .. });
         } else if p.kind == ctx.net.wait {
+            let item = ctx.socket_waits.get(p.key);
+            if item && item.resolver {
+                events.push(Subscription { resolver: item.key, .. });
+                continue;
+            }
             let pos = network_event(ctx, p.key, sockets);
             events.push(Subscription { network: pos, .. });
             if pos < 0 { earliest = 0; timer = true; }
@@ -674,7 +681,7 @@ fn p2_poll(ctx: Preview2&, s: wrt::Store&, inst: wcomp::ComponentInstance&, id: 
         if epoch_expired(ctx) { return epoch_error(); }
         if s.cancelled { return wcomp::component_error(wcomp::ComponentErrorKind.Runtime, "execution cancelled during poll"); }
         sockets.resize(base,0);
-        var http_ready = false;
+        var transfer_ready = false;
         // A handler can wait on a timer or on request data while a
         // response flush is outstanding. Drive it once per poll cycle.
         let output = ctx.transport.key;
@@ -684,14 +691,24 @@ fn p2_poll(ctx: Preview2&, s: wrt::Store&, inst: wcomp::ComponentInstance&, id: 
             if !writable { http_interest(ctx,output,sockets); }
         }
         for i in count {
+            if events[i].resolver != 0 {
+                let key = events[i].resolver;
+                events[i].done = resolver_ready(ctx,key);
+                if events[i].done { transfer_ready = true; }
+                else {
+                    let r = ctx.resolvers.get(key);
+                    if r { dns_interest(ctx,r.token,sockets); }
+                }
+                continue;
+            }
             let k = events[i].http;
             if k != 0 {
                 events[i].done = if k == output { writable } else { http_progress(ctx,k) };
-                if events[i].done { http_ready = true; }
+                if events[i].done { transfer_ready = true; }
                 else if k != output { http_interest(ctx,k,sockets); }
             }
         }
-        let immediate = http_ready || id == P2_READY || (timer && now >= earliest);
+        let immediate = transfer_ready || id == P2_READY || (timer && now >= earliest);
         var timeout: i64 = 0;
         if !immediate && !(s.wasi_virtual_clock && timer) {
             let ms = if timer { (earliest-now-1)/1000000+1 } else { 10 };
@@ -719,7 +736,7 @@ fn p2_poll(ctx: Preview2&, s: wrt::Store&, inst: wcomp::ComponentInstance&, id: 
                 }
             }
         }
-        if http_ready { ready |= 128; }
+        if transfer_ready { ready |= 128; }
         if !immediate && ready == 0 && s.wasi_virtual_clock && timer { wasi_advance(s, earliest-now); }
         now = wasi_peek_time(s, 1);
         if ready != 0 || id == P2_READY || (timer && now >= earliest) { break; }
@@ -741,7 +758,7 @@ fn p2_poll(ctx: Preview2&, s: wrt::Store&, inst: wcomp::ComponentInstance&, id: 
         result.first = inst.children.len;
         for i in count {
             let event = events[i];
-            let active = if event.http != 0 { event.done } else if event.network >= 0 { sockets[event.network+6] != 0 || sockets[event.network+7] != 0 }
+            let active = if event.http != 0 || event.resolver != 0 { event.done } else if event.network >= 0 { sockets[event.network+6] != 0 || sockets[event.network+7] != 0 }
                          else if event.mask != 0 { (event.mask & ready) != 0 } else { event.deadline <= now };
             if active {
                 inst.children.push(wcomp::ComponentVal { ty: wcomp::U32, bits: i as u64, .. });

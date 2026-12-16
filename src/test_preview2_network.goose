@@ -17,6 +17,9 @@ import wasi.filesystem;
 import wasi.context;
 import wasi.preview2;
 import wasi.sockets;
+import wasi.net_types;
+import wasi.http_fields;
+import dictionary;
 
 fn success(err: wcomp::ComponentError) {
     if err.kind != wcomp::ComponentErrorKind.None { print(err.kind, " ", err.message); exit(1); }
@@ -234,8 +237,72 @@ fn regressions(raw: const u8[:], udp: bool, port: i64) {
     wwasi::close_sockets(ctx);
 }
 
+// The server withholds the first reply until two independent lookups
+// have reached the wire. This also covers ownership of borrowed pollables.
+fn async_dns(port: i64) {
+    var pool = wdec::Module {};
+    var eng = wrt::Engine { pool: pool, .. };
+    let _ = wrt::engine_init(eng,wtype::config_all_phase3());
+    var store = wrt::Store {};
+    wrt::store_init(store,eng);
+    var linker = wcomp::ComponentLinker {};
+    var ctx = wwasi::Preview2 { allow_net: true, dns_port: port, .. };
+    ctx.dns_config.append("nameserver 127.0.0.1\n");
+    success(wwasi::add_preview2(linker,ctx));
+    var table = wcomp::ResourceTable {};
+    var inst = wcomp::ComponentInstance { bindings: linker, resources: table, store_id: store.store_id, .. };
+    fn call(id: u32, values: const wcomp::ComponentVal[:]) -> wcomp::ComponentVal {
+        var out = wcomp::ComponentVal {};
+        success(wwasi::preview2_call(ctx,store,inst,wcomp::ComponentHostCall { id: id, .. },values,out));
+        return out;
+    }
+    fn drop(kind: u32, val: wcomp::ComponentVal) {
+        let entry, lookup = wcomp::get_checked(table,kind,val.bits as u32);
+        success(lookup);
+        let e = wcomp::drop_resource(eng,store,inst,entry.handle) { event, params, out =>
+            wwasi::preview2_call(ctx,store,inst,event,params,out)
+        };
+        success(e);
+    }
+    let empty: wcomp::ComponentVal[0] = [];
+    let network = call(wwasi::NET_INSTANCE,empty);
+    fn resolve(name: const u8[:]) -> wcomp::ComponentVal {
+        let res = call(wwasi::NET_RESOLVE,[network,wwasi::http_scalar(inst,wcomp::STRING,name)]);
+        assert(res.bits == 0);
+        return inst.children[res.first];
+    }
+    let first = resolve("waiting.test");
+    let wait = call(wwasi::NET_SUBSCRIBE,[first]);
+    let pending = call(wwasi::NET_NEXT,[first]);
+    assert(pending.bits == 1 && inst.children[pending.first].bits == 8);
+    assert(call(wwasi::P2_READY,[wait]).bits == 0);
+    drop(ctx.net.resolver,first);
+    let second = resolve("ready.test");
+    let ready = call(wwasi::NET_SUBSCRIBE,[second]);
+    let _ = call(wwasi::P2_BLOCK,[ready]);
+    assert(call(wwasi::P2_READY,[ready]).bits == 1 && call(wwasi::P2_READY,[wait]).bits == 0);
+    let answer = call(wwasi::NET_NEXT,[second]);
+    assert(answer.bits == 0 && inst.children[answer.first].bits == 1);
+    let end = call(wwasi::NET_NEXT,[second]);
+    assert(end.bits == 0 && inst.children[end.first].bits == 0);
+    drop(ctx.net.resolver,second);
+    drop(ctx.pollable,ready);
+    assert(ctx.dns_jobs.len == 2 && ctx.dns_jobs[0].token != 0);
+    drop(ctx.pollable,wait);
+    assert(ctx.dns_jobs[0].token == 0 && ctx.dns_jobs[0].udp < 0);
+    drop(ctx.net.network,network);
+    assert(ctx.resolvers.count == 0 && table.handles.count == 0);
+    wwasi::close_sockets(ctx);
+}
+
 fn main() {
     let argv = args();
+    if argv.len == 3 && argv[1] == "dns" {
+        let dns_port, valid = parse_int(argv[2]);
+        assert(valid);
+        async_dns(dns_port);
+        return;
+    }
     var raw: u8[>..] = [];
     if !read_file(argv[1], raw) { exit(1); }
     run(raw, false, 64);

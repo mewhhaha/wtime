@@ -201,6 +201,7 @@ export fn wt_write(src: i64, size: i64, fd: i64, offset: i64, op: i64) -> i64 {
 extern fn sys_socket(family: i64, kind: i64, proto: i64) -> i64;
 extern fn sys_bind(fd: i64, addr: u8[28]&, size: i64) -> i64;
 extern fn sys_connect(fd: i64, addr: u8[28]&, size: i64) -> i64;
+extern fn sys_resolve_connect(fd: i64, addr: u8[110]&, size: i64) -> i64;
 extern fn sys_listen(fd: i64, backlog: i64) -> i64;
 extern fn sys_accept(fd: i64, addr: u8[28]&, size: u32[1]&, flags: i64) -> i64;
 extern fn sys_local(fd: i64, addr: u8[28]&, size: u32[1]&) -> i64;
@@ -217,6 +218,18 @@ export fn wt_socket(op: i64, fd: i64, arg: i64, ptr: i64, size: i64) -> i64 {
     if op == 0 {
         if (fd != 2 && fd != 10) || (arg != 1 && arg != 2) { return -22; }
         return sys_socket(fd, arg | 0x80800, 0);
+    }
+    if op == 16 {
+        // This is the host's fixed name service. No guest pathname or fd
+        // is accepted here, and the handle stays private to the resolver.
+        let endpoint = "\x01\x00/run/systemd/resolve/io.systemd.Resolve\x00";
+        var address: u8[110] = [0;110];
+        address[..endpoint.len].move_from(endpoint);
+        let sock = sys_socket(1,0x80801,0);
+        if sock < 0 { return sock; }
+        let rc = sys_resolve_connect(sock,address,endpoint.len);
+        if rc != 0 { let _ = sys_close(sock); return rc; }
+        return sock;
     }
     if op == 3 { return sys_listen(fd, arg); }
     if op == 7 { return sys_shutdown(fd, arg); }

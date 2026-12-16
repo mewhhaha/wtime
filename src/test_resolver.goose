@@ -3,7 +3,34 @@ import os;
 import wasi.context;
 import wasi.resolver;
 
+fn service_cases() {
+    var q = wwasi::DnsLookup {};
+    wwasi::service_order("passwd: files\n hosts: example resolve [!UNAVAIL=return] files [NOTFOUND=return] dns # ignored",q);
+    assert(q.services.len == 4 && q.services[1].source == wwasi::NameSource.Resolve);
+    wwasi::service_finish(q,wwasi::NS_UNAVAIL);
+    assert(q.service == 1 && q.phase == wwasi::DnsPhase.Service);
+    var fallback = q;
+    let status = wwasi::resolve_reply("{\"error\":\"io.systemd.Resolve.DNSError\",\"parameters\":{\"rcode\":3}}",q.result);
+    assert(status == wwasi::NS_NOTFOUND);
+    wwasi::service_finish(q,status);
+    assert(q.phase == wwasi::DnsPhase.Done && q.service == 1);
+    wwasi::service_finish(fallback,wwasi::NS_UNAVAIL);
+    assert(fallback.service == 2 && fallback.phase == wwasi::DnsPhase.Service);
+    wwasi::service_finish(fallback,wwasi::NS_NOTFOUND);
+    assert(fallback.phase == wwasi::DnsPhase.Done && fallback.service == 2);
+    var result = wwasi::Resolver {};
+    let good = "{\"parameters\":{\"addresses\":[{\"ifindex\":2,\"family\":2,\"address\":[127,0,0,1]},{\"family\":2,\"address\":[127,0,0,1]},{\"address\":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1],\"family\":10}],\"name\":\"localhost\",\"flags\":786945}}";
+    assert(wwasi::resolve_reply(good,result) == wwasi::NS_SUCCESS);
+    wwasi::order_destinations(result);
+    assert(result.answers.len == 2 && result.answers[0].addr[0] == 10 && result.answers[1].addr[0] == 2);
+    var partial = wwasi::Resolver {};
+    assert(wwasi::resolve_reply(good[..good.len-1],partial) == wwasi::NS_TRYAGAIN);
+    assert(wwasi::resolve_reply("{\"parameters\":{\"addresses\":[{\"address\":[127,0,0,256],\"family\":2}]}}",partial) == wwasi::NS_TRYAGAIN);
+    assert(partial.answers.len == 0);
+}
+
 fn main() {
+    service_cases();
     let port, ok = parse_int(args()[1]);
     assert(ok && port > 0 && port < 65536);
     var r = wwasi::Resolver {};

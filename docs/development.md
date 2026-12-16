@@ -2109,19 +2109,40 @@ The four network runs in [the Rust guest comparison](../scripts/check_wasip2.py)
 | `tcp.wasm` | `remediation_regressions.rs` findings 7, 9 and 10 | Backlog changes before and after listen, connect after bind, nonblocking writes to a slow reader with all 2,097,289 bytes compared, and a one-socket cap held by the surviving input stream |
 | `udp.wasm` | `remediation_regressions.rs` findings 11 and 12 | Single-use batch permits, rejection of stale streams, and delivery from a different peer on the original port after disconnect |
 
-Run `python3 -B scripts/test.py` for the [resolver fixture](../src/test_resolver.goose). Its loopback server tests A and AAAA records, compressed CNAMEs, duplicate suppression and NXDOMAIN without a public resolver. The Preview 2 comparison checks configured local aliases in lower and upper case against Rust. It explicitly reports an exclusion when the two aliases are absent. On the development host all four queries resolved to loopback with `--allow-net` and returned `PermissionDenied` with `--allow-loopback` on both hosts.
+Run `python3 -B scripts/test.py` for the [resolver fixture](../src/test_resolver.goose).
+Preview 2 streams and pollables, Preview 3 socket lookups and outgoing HTTP
+sends can all wait for DNS without blocking unrelated requests. Each lookup
+keeps its own socket, question, deadline and partial response. A Store allows
+up to 64 concurrent lookups, subject to its socket limit. The last owner
+closes the socket and frees its slot. Reading local files can still block.
 
-Preview 2 waits synchronously for DNS. Preview 3 socket lookups and outgoing
-HTTP sends resume at each poll. The resolver keeps the DNS socket, question,
-deadline and partial TCP response with the request. A Store allows up to
-64 concurrent lookups, subject to its socket limit. A cancelled operation
-closes its socket and frees its slot. Reading local resolver configuration
-and host aliases can still block. The [Preview 3 test](../scripts/check_wasip3.py)
-cancels while waiting for UDP and again after the first byte of a TCP length
-prefix, then resolves another name in the same slot and completes an HTTP
-request.
+[Preview 2](../src/test_preview2_network.goose) starts two lookups, drops
+a stream with a live pollable and checks progress on the other stream.
+[Preview 3](../scripts/check_wasip3.py) cancels while waiting for UDP and
+after the first byte of a TCP length prefix, then resolves another name in
+the same slot and completes an HTTP request.
 
-DNS uses connected UDP and retries a matching truncated response over TCP to the same server. Both address families and their retries share one second per nameserver, with at most three nameservers and 32 addresses. The loopback test checks the TCP query, split and incomplete responses, a stalled length prefix, and a mismatched UDP question. The last `search` or `domain` directive in `/etc/resolv.conf` supplies up to 32 suffixes. The resolver tries the bare name first when it contains at least `ndots` dots (default 1, capped at 15). A trailing dot always suppresses expansion. Negative answers advance to the next candidate. The entire lookup shares a three-second cap and any earlier caller deadline. The loopback fixture checks the order of ten candidates, including the fallback after two negative suffixes. Other NSS sources and system address ordering remain open in [#15](https://github.com/mewhhaha/wtime/issues/15).
+On Linux the [name service](../src/wasi/name_service.goose) follows the
+[`hosts` entry in nsswitch.conf](https://www.man7.org/linux/man-pages/man5/nsswitch.conf.5.html).
+It supports `files`, `resolve` and `dns` with status-specific return and
+continue actions. For [nss-resolve](https://www.freedesktop.org/software/systemd/man/latest/nss-resolve.html)
+the host sends a Varlink request to the fixed systemd-resolved socket,
+following [the systemd client](https://github.com/systemd/systemd/blob/main/src/nss-resolve/nss-resolve.c).
+Other providers are treated as unavailable. No native NSS plugins are loaded.
+
+For multiple system answers the host asks the kernel which source address
+it would use, without sending a datagram. The ranking follows
+[glibc's default address selection](https://codebrowser.dev/glibc/glibc/nss/getaddrinfo.c.html)
+for reachability, matching scope and label, precedence, destination scope
+and IPv6 prefix length. Ties retain provider order. Interface flags, IPv4
+subnet prefix ranking and custom `gai.conf` rules are outside this comparison.
+The [Preview 2 comparison](../scripts/check_wasip2.py) checks addresses in
+order under both `--allow-net` and `--allow-loopback`. It selects configured
+loopback aliases and, where available, local synthetic names, including
+`_gateway`. On the development host the two runners agreed on all eight
+queries, including upper-case variants and denied access.
+
+DNS uses connected UDP and retries a matching truncated response over TCP to the same server. Both address families and their retries share one second per nameserver, with at most three nameservers and 32 addresses. The loopback test checks the TCP query, split and incomplete responses, a stalled length prefix, and a mismatched UDP question. The last `search` or `domain` directive in `/etc/resolv.conf` supplies up to 32 suffixes. The resolver tries the bare name first when it contains at least `ndots` dots (default 1, capped at 15). A trailing dot always suppresses expansion. Negative answers advance to the next candidate. The entire lookup shares a three-second cap and any earlier caller deadline. The loopback fixture checks the order of ten candidates, including the fallback after two negative suffixes.
 
 ### Runner fuel and deadlines
 
@@ -2687,8 +2708,9 @@ Run `python3 -B scripts/check_store_cache.py "$RUST_RUN" build/wtime-run`
 on ARM64 Linux to exercise Preview 1 and Preview 2 command caches, fuel
 profile separation, truncated files, path errors and Preview 3 HTTP/1.1
 handler reuse across restarts. This includes process creation and requires
-a native kernel or full system emulation. HTTP/2 and the wider ARM64
-network tests remain unverified.
+a native kernel or full system emulation. The optional TLS host passed the
+[Linux ARM64 HTTPS job](https://github.com/mewhhaha/wtime/actions/runs/49922623422/job/153867653728),
+including HTTP/2. Additional plaintext network cases remain open.
 The wider embedding API remains incomplete.
 
 On Linux ARM64 an embedder can enable `Store.native_signal_recovery`.
