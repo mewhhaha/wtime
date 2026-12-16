@@ -39,13 +39,15 @@ import http2.frame;
 import wasi.h2_session;
 import wasi.h2_transport;
 
-fn http_reply(out: u8[>..]&, resp: const HttpResponse&, head: bool, old: bool, keep: bool) {
+fn http_reply(out: u8[>..]&, resp: const HttpResponse&, head: bool, old: bool, keep: bool) -> bool {
     let code = resp.status;
+    if code < 200 || code > 599 { return false; }
     let chunked = !head && !old && resp.trailers.len > 0;
-    http_response_head(out,code,resp.headers,head,keep,resp.body.len,chunked);
-    if code == 204 || code == 304 || head { return; }
+    http_response_head(out,code,resp.headers,head,keep && !old,resp.body.len,chunked);
+    if code == 204 || code == 304 || head { return true; }
     if chunked { http_chunk(out,resp.body,resp.trailers); }
     else { out.append(resp.body); }
+    return true;
 }
 
 // Request processes inherit the prepared component and pristine WASI
@@ -245,7 +247,7 @@ fn http_dispatch_request(arena: Preview2&, peer: HttpPeer&, template: HttpTempla
         } else if err.kind != wcomp::ComponentErrorKind.None {
             code = 500;
             format(failure,"component error: ",wcomp::component_display_text(err.message));
-        } else if response.status < 200 {
+        } else if response.status < 200 || response.status > 599 {
             code = 500;
             format(failure,"invalid informational/final HTTP response status: ",response.status);
         }
@@ -276,7 +278,7 @@ fn http_dispatch_request(arena: Preview2&, peer: HttpPeer&, template: HttpTempla
     var data: u8[>..] = [];
     let tx = ctx.transport;
     if !tx.committed {
-        http_reply(data,response,head,old,peer.keep);
+        if !http_reply(data,response,head,old,peer.keep) { peer.keep = false; }
     } else if code != 0 || tx.failed || (tx.fixed >= 0 && tx.written+response.body.len != tx.fixed) {
         // A second status line or a terminating zero chunk would falsely
         // signal successful completion after a guest trap or dropped body.

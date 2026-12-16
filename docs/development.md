@@ -432,14 +432,14 @@ The Rust result column records what the harness reported.
 | `goose-generator-rust-consumer` | 13 | Rust tests compiled or inspected Goose-generated bindings and checked errors. |
 | `adapted-rust-client` | 17 | Original Preview 1 tests ran against a Goose host via a test adapter. |
 | `fixture-replay` | 54 | Both CLI configurations matched 19 script and three compact import fixtures each. Ten WIT fixtures matched the generator. |
-| `paired-suite` | 684 | A named Rust test ran alongside a successful Goose port or fixture comparison. Individual assertions can differ. |
+| `paired-suite` | 691 | A named Rust test ran alongside a successful Goose port or fixture comparison. Individual assertions can differ. |
 | `driver-replay` | 15 | The original library driver or its command transcript ran against both producers. |
-| `shared-port` | 303 | Both Rust feature configurations passed. This row shares the other configuration's Goose evidence. |
+| `shared-port` | 310 | Both Rust feature configurations passed. This row shares the other configuration's Goose evidence. |
 | `stock-reader-rejection` | 2 | Rust rejected the foreign build fingerprint. Both cases passed with the separate pinned reader. |
 | `no-compiler-call` | 2 | The adapted test ran without invoking either compiler entrypoint under observation. |
 | `opt-in-pair` | 5 | Rust ignored these in the initial run. The two decoder audits ran in both configurations and the AOT batch driver ran separately with Goose comparisons. |
 | `ignored` | 5 | Rust ignored the test in this configuration. No additional paired run appears in this report. |
-| `not-selected` | 369 | Other tests in the same target have evidence. This case was outside the recorded selection. |
+| `not-selected` | 355 | Other tests in the same target have evidence. This case was outside the recorded selection. |
 | `unmapped` | 129 | The report has no per-case evidence for this target and configuration. |
 
 The [comparison script](../scripts/check_reference_coverage.py) reruns
@@ -452,7 +452,9 @@ instructions, 93 reserved encodings and 35 external modules per selection.
 The seeded comparison runs seven families, three state checks and the
 35-case batch. Its Rust comparator self-test has no Goose invocation.
 
-The host unit comparisons cover six HTTP/2 tests and seven
+The HTTP/1 comparison pairs seven tests in both Rust configurations with
+Goose wire checks, including complete and bytewise messages and HTTP/1.0
+connection closure. Other host comparisons cover six HTTP/2 tests and seven
 `wtime-run` tests in the default configuration. Twelve cases also
 ran with all Rust features. The [CLI adapter](../scripts/check_run_args.py)
 compares all 22 accepted literal argument lists through help or the
@@ -461,7 +463,7 @@ preopen and atomic output behavior. It does not inspect Rust parser
 structures. The TLS-enabled certificate parsing assertion and spurious
 timer wakeups remain outside this comparison.
 
-The 498 unselected or unmapped rows and 303 shared rows leave 801 entries
+The 484 unselected or unmapped rows and 310 shared rows leave 794 entries
 without a separate Goose comparison in those three categories. Other
 scripts may exercise some of them. The inventory tracks these gaps in
 [#24](https://github.com/mewhhaha/wtime/issues/24). The two stock reader

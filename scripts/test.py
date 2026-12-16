@@ -140,6 +140,7 @@ def test_preview2_http(tmp: Path, goosew: str, bootstrap: str, runner: Path) -> 
     import check_http
 
     elf = build_linux_test(tmp, "preview2_http", goosew, bootstrap)
+    subprocess.run([elf, "--allow-files", "/", "--", "wire"], check=True)
     check_h2c.check_configured_server(elf)
     check_http.check_prelink(elf)
     check_http.check_prelink(elf, "missing-p3")

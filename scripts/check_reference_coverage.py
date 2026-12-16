@@ -552,6 +552,37 @@ def exact_feature_tests(directory, target, names, config, log):
     if sorted(passed) != sorted(names):
         raise RuntimeError(f"Different tests selected for {directory.name} {target} {config}")
 
+def compare_http_wire(rows, root, output):
+    """Run the same seven HTTP/1 cases in both Rust configurations and the Goose host."""
+    cases = [
+        "rejects_crlf_injection_and_conflicting_framing_headers",
+        "enforces_header_count_header_bytes_and_body_size_caps",
+        "skips_1xx_informational_heads_and_rejects_101",
+        "enforces_rfc9110_no_body_framing_and_host_header_rules",
+        "http_method_matching_is_strictly_case_sensitive",
+        "connect_2xx_has_no_body_and_is_never_marked_keep_alive",
+        "http_1_0_response_never_emits_chunked_and_rejects_lone_1xx_status",
+    ]
+    names = ["wasi_http::tests::" + case for case in cases]
+    workspace = "tools/wtime-component-host"
+    with (output / "http-wire.log").open("w") as log, tempfile.TemporaryDirectory() as work:
+        for config in ("default", "all-features"):
+            exact_feature_tests(root / workspace, "src/lib.rs", names, config, log)
+        exe = build_linux_test(Path(work), "preview2_http", build.find_goosew(None),
+                               build.find_prev_wtime_aot(None))
+        result = subprocess.check_output([exe, "--allow-files", "/", "--", "wire"], text=True)
+        log.write(result)
+        if "HTTP/1 wire cases passed" not in result:
+            raise RuntimeError("Missing Goose wire assertions")
+    for config in ("default", "all-features"):
+        for name in names:
+            row = rows[workspace, config, "src/lib.rs", name]
+            if row["rust"] != "ok" or row["goose"] != "unmapped":
+                raise RuntimeError(f"Unexpected HTTP wire comparison {config} {name}")
+            row.update(goose="paired-suite" if config == "default" else "shared-port",
+                       comparisons=["test_preview2_http:wire"])
+
+
 def compare_host_units(rows, root, output, hpack, cli):
     """Match the named Rust unit tests to the default host and HTTP/2 ports."""
     if ("Matched 2048 HPACK blocks" not in hpack or
@@ -733,6 +764,7 @@ def additional_comparisons(rows, root, output):
         mark(("tools/wtime-component-host", "default", "tests/http2_protocol.rs", name),
              "paired-suite", "hpack")
 
+    compare_http_wire(rows, root, output)
     compare_host_units(rows, root, output, log, run("run_args", root, "--strict-usage"))
     log = run("h2_client", root)
     for name in check_h2_client.CASES:

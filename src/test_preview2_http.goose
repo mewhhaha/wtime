@@ -324,7 +324,114 @@ fn client(raw: const u8[:], authority: const u8[:], mode: const u8[:]) {
     wwasi::close_sockets(ctx);
 }
 
+// Public wire behavior exercised by the Rust wasi_http unit tests. Feed
+// both whole messages and individual bytes through the incremental parser.
+fn wire_check(ok: bool, label: const u8[:]) {
+    if !ok { print("HTTP wire mismatch ",label); exit(1); }
+}
+
+fn wire_input(raw: const u8[:], code: i64, body: const u8[:] = "", trailer: const u8[:] = "",
+              method: const u8[:] = "GET", headers: i64 = 256, bytes: i64 = 65536) {
+    for step in [raw.len,1] {
+        var ctx = wwasi::Preview2 {};
+        ctx.max_http_headers = headers;
+        ctx.max_http_header_bytes = bytes;
+        ctx.max_http_body_bytes = 1024;
+        var m = wwasi::HttpMessage {};
+        if method.len == 0 { m.exchange.incoming = true; }
+        else {
+            var req = wwasi::HttpMessage {};
+            wwasi::http_put(ctx,req.method,method);
+            wire_check(wwasi::http_serialize(ctx,req,m.exchange) == -1,method);
+        }
+        var offset: i64 = 0;
+        var rc: i64 = -1;
+        while offset < raw.len && rc == -1 {
+            let end = if step > raw.len-offset { raw.len } else { offset+step };
+            rc = wwasi::http_feed(ctx,m,raw[..end],offset);
+        }
+        wire_check(rc == code,raw);
+        if rc == -2 {
+            wire_check(m.status == 200 && wwasi::http_bytes(ctx,m.body) == body,raw);
+            wire_check(wwasi::http_bytes(ctx,m.trailers) == trailer,raw);
+            if method == "CONNECT" { wire_check(!m.exchange.persistent,raw); }
+        }
+    }
+}
+
+fn wire_cases() {
+    wire_check(!wwasi::http_token("X-Bad\r\nInjected") && !wwasi::http_value("ok\r\nEvil: 1") &&
+        !wwasi::http_value("null\x00byte"),"field validation");
+    wire_input("HTTP/1.1 200 OK\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",35);
+    wire_input("HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\nhello",35);
+    wire_input("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\nX-Check: yes\r\n\r\n",
+               -2,"hello world","x-check\x00yes\x00");
+    var raw: u8[>..] = [];
+    raw.append("HTTP/1.1 200 OK\r\n");
+    for i in 10 { format(raw,"X-H-",i,": v\r\n"); }
+    raw.append("Content-Length: 0\r\n\r\n");
+    wire_input(raw,26,"","","GET",5);
+    wire_input(raw,26,"","","GET",256,32);
+    wire_input("HTTP/1.1 200 OK\r\nContent-Length: 999999999\r\n\r\n",28);
+    wire_input("HTTP/1.1 103 Early Hints\r\nLink: </a.css>\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok",-2,"ok");
+    wire_input("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\n",34);
+    wire_input("GET / HTTP/1.1\r\nUser-Agent: test\r\n\r\n",35,"","","");
+    wire_input("GET / HTTP/1.1\r\nHost: a.local\r\nHost: b.local\r\n\r\n",35,"","","");
+    wire_input("POST /tr HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n4\r\ndata\r\n0\r\nX-Req-Trailer: ok\r\n\r\n",
+               -2,"data","x-req-trailer\x00ok\x00","");
+    let response = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello";
+    wire_input(response,-2,"","","HEAD");
+    wire_input(response,-2,"hello","","head");
+    wire_input("HTTP/1.1 200 Connection Established\r\nConnection: keep-alive\r\n\r\n",-2,"","","CONNECT");
+    wire_input("HTTP/1.1 200 Connection Established\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n",-2,"","","CONNECT");
+    for method,i in ["GET","HEAD","OPTIONS","PUT","DELETE","TRACE","get","Get","head","Head",
+                     "put","delete","options","trace","POST","PATCH","CONNECT"] {
+        var ctx = wwasi::Preview2 {};
+        var req = wwasi::HttpMessage {};
+        var x = wwasi::HttpExchange {};
+        wwasi::http_put(ctx,req.method,method);
+        wire_check(wwasi::http_serialize(ctx,req,x) == -1 && x.retryable == (i < 6),method);
+    }
+    var resp = wwasi::HttpResponse { status: 204, .. };
+    resp.body.append("ignored");
+    resp.headers.append("x-test\x001\x00");
+    var out: u8[>..] = [];
+    wire_check(wwasi::http_reply(out,resp,false,false,false),"response status");
+    wire_check(out == "HTTP/1.1 204 No Content\r\nx-test: 1\r\nconnection: close\r\n\r\n","204");
+    resp.status = 304;
+    resp.headers.clear();
+    out.clear();
+    wire_check(wwasi::http_reply(out,resp,false,false,false),"response status");
+    wire_check(out == "HTTP/1.1 304 Not Modified\r\nconnection: close\r\n\r\n","304");
+    resp.status = 200;
+    resp.body.clear();
+    resp.body.append("hello");
+    out.clear();
+    wire_check(wwasi::http_reply(out,resp,true,false,false),"response status");
+    wire_check(out == "HTTP/1.1 200 OK\r\ncontent-length: 5\r\nconnection: close\r\n\r\n","HEAD");
+    out.clear();
+    wire_check(wwasi::http_reply(out,resp,false,false,false),"response status");
+    wire_check(out == "HTTP/1.1 200 OK\r\ncontent-length: 5\r\nconnection: close\r\n\r\nhello","head");
+    resp.body.append("-10");
+    resp.headers.append("x-test\x001\x00");
+    resp.trailers.append("x-trailer\x00val\x00");
+    out.clear();
+    wire_check(wwasi::http_reply(out,resp,false,false,true),"response status");
+    wire_check(out == "HTTP/1.1 200 OK\r\nx-test: 1\r\ntransfer-encoding: chunked\r\nconnection: keep-alive\r\n\r\n8\r\nhello-10\r\n0\r\nx-trailer: val\r\n\r\n","HTTP/1.1");
+    out.clear();
+    wire_check(wwasi::http_reply(out,resp,false,true,true),"response status");
+    wire_check(out == "HTTP/1.1 200 OK\r\nx-test: 1\r\ncontent-length: 8\r\nconnection: close\r\n\r\nhello-10","HTTP/1.0");
+    for code in [100,101,102,103,199] {
+        out.clear();
+        resp.status = code as u64;
+        wire_check(!wwasi::http_reply(out,resp,false,false,true) && out.len == 0,"informational response");
+    }
+    print("HTTP/1 wire cases passed");
+}
+
+
 fn main() {
+    if args().len == 2 && args()[1] == "wire" { wire_cases(); return; }
     let argv = args();
     var raw: u8[>..] = [];
     if !read_file(argv[1],raw) { exit(1); }
