@@ -104,6 +104,9 @@ struct X64LeafInstruction {
 
 root struct X64Asm {
     isa: i32 = 2,
+    // Preserve rel32 fixups when an incremental body branches into
+    // another body or a shared stub. Local short jumps can move intact.
+    first_local_label: i64 = 0,
     scrub_library: bool = false,
     outlining: bool = false,
     leaf_instructions: X64LeafInstruction[>..] = [],
@@ -942,7 +945,7 @@ fn x64_bsf(a: X64Asm&, w64: bool, dst: u8, src: u8) {
 
 // Jumps & calls
 fn x64_jmp(a: X64Asm&, lbl: i64) {
-    if !a.recording_layout && !a.splitting && !a.outlining && lbl >= 0 && lbl < a.labels.len && a.labels[lbl] >= 0 {
+    if !a.recording_layout && !a.splitting && !a.outlining && lbl >= a.first_local_label && lbl < a.labels.len && a.labels[lbl] >= 0 {
         let d = a.labels[lbl] - (a.code.len + 2);
         if d >= -128 && d <= 127 {
             a.code.push(0xEB);
@@ -962,7 +965,7 @@ fn x64_jmp_rel32(a: X64Asm&, lbl: i64) {
 }
 
 fn x64_jcc(a: X64Asm&, cc: u8, lbl: i64) {
-    if !a.recording_layout && !a.splitting && !a.outlining && lbl >= 0 && lbl < a.labels.len && a.labels[lbl] >= 0 {
+    if !a.recording_layout && !a.splitting && !a.outlining && lbl >= a.first_local_label && lbl < a.labels.len && a.labels[lbl] >= 0 {
         let d = a.labels[lbl] - (a.code.len + 2);
         if d >= -128 && d <= 127 {
             a.code.push(0x70 | cc);

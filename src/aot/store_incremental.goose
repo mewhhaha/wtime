@@ -206,6 +206,13 @@ fn session_key(raw: const u8[:], build_id: const u8[:], profile: StoreProfile, s
     binary::write_u32le(buf,order.len as u32);
     for id in order { binary::write_u32le(buf,id); }
     wrt::sha256(pgo,buf);
+    return session_module_key(raw,buf,key);
+}
+
+// Include every non-code section. Native standalone and Store snapshots
+// have distinct configuration prefixes and separate publication paths.
+fn session_module_key(raw: const u8[:], buf: u8[>..]&, key: u8[>..]&) -> bool {
+    if raw.len < 8 { return false; }
     buf.append(raw[..8]);
     var r = wdec::reader_new(raw,wtype::features_all_phase3_core());
     r.pos = 8;

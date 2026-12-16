@@ -27,7 +27,22 @@ unset WTIME_C_STAGE WTIME_C_TOOLCHAIN WTIME_RUST_STAGE WTIME_RUST_TOOLCHAIN
 # The compiler validates build options before any cache or toolchain
 # work. Its plan holds only flags and indices into the original argv.
 # Preserve trailing newlines in filenames through command substitution.
+direct_limit=
 compile() {
+    if [ -n "$direct_limit" ]; then
+        # Supervise native emission including validation and worker joins.
+        # The launcher publishes the file only after a successful return.
+        status=0
+        reply=$(timeout --kill-after=5 "$direct_limit" "$AOT_ELF" --allow-files / --allow-env '*' -- "$@" && printf .) || status=$?
+        if [ "$status" = 124 ]; then
+            # Rust uses its shared x64 compilation budget on both targets.
+            echo 'wtime-aot: x64: compilation time limit exceeded' >&2
+            exit 1
+        fi
+        if [ "$status" != 0 ]; then exit "$status"; fi
+        reply=${reply%.}
+        return
+    fi
     reply=$("$AOT_ELF" --allow-files / --allow-env '*' -- "$@" && printf .)
     reply=${reply%.}
 }
@@ -36,7 +51,7 @@ unset WTIME_PGO_SIZE
 plan=false
 case "${1-}" in build|-*|'') plan=true ;; esac
 for item do
-    if [ "$item" = --pgo-use ]; then plan=true; break; fi
+    case "$item" in --pgo-use|--time-limit) plan=true; break ;; esac
 done
 if "$plan"; then
     compile --host-plan "$@"
@@ -93,6 +108,14 @@ if [ "${1-}" = build ] && { [ "$limit_arg" -gt 0 ] || [ "$train_arg" -gt 0 ]; } 
     trap 'exit 124' TERM
 fi
 unset WTIME_AOT_TIMER
+if [ "${1-}" != build ] && [ "${limit_arg:-0}" -gt 0 ] && [ -f "$input" ]; then
+    # Sub-millisecond limits can expire while reading the input. Preserve
+    # the compiler's phase-specific diagnostic for those checks.
+    case "$backend:$duration" in
+        *:*ns|*:*µs) ;;
+        x64:*|aarch64:*) direct_limit=$limit ;;
+    esac
+fi
 # goosew's file API cannot inspect size before reading. Preserve the
 # spelling of the module name separately from its resolved input file.
 unset WTIME_INPUT_SIZE WTIME_INPUT_REAL WTIME_CACHE_ROOT WTIME_CACHE_REFRESH

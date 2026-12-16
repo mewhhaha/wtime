@@ -9,6 +9,7 @@ import decode.decoder;
 import validate.validator;
 import runtime.digest;
 import aot.cache;
+import aot.store_incremental;
 import aot.options;
 import aot.pgo;
 import aot.elf;
@@ -22,6 +23,7 @@ import aot.rust_codegen;
 
 let PROCESS_SUPPORT = embed_file("process.wasm");
 let NUMBER_SUPPORT = embed_file("numbers.wasm");
+let AOT_ID = embed_file("aot.id");
 
 let WTIME_AOT_VERSION: const u8[:] = "0.15.0-goose";
 
@@ -137,6 +139,8 @@ fn run_aot_compile(
     out_path: const u8[:],
     profile_data: const u8[:],
     pgo: waot::Pgo&?,
+    inc_root: const u8[:] = "",
+    inc_config: const u8[:] = "",
 ) {
     let cdylib = options.cdylib;
     let flat = options.flat;
@@ -144,7 +148,7 @@ fn run_aot_compile(
     let spectre = options.spectre;
     var c_opt = c_opt_in;
     let validating = clock_ns();
-    if backend == "x64" && !cdylib && !options.debug && !spectre && !options.small
+    if backend == "x64" && !options.incremental && !cdylib && !options.debug && !spectre && !options.small
         && options.generate == 0 && options.profile == 0 && raw.len >= 131072 {
         var pm = wdec::Module {};
         var partifact: u8[>..] = [];
@@ -225,12 +229,26 @@ fn run_aot_compile(
     let emitting = clock_ns();
     var artifact: u8[>..] = [];
     var ce = wtype::err_ok();
+    var inc = waot::StoreSession {};
+    var snapshot: u8[>..] = [];
     if backend == "x64" {
+        if options.incremental && inc_root.len != 0 {
+            var key: u8[>..] = [];
+            key.append("WTIME-GOOSE-BASELINE-V1/");
+            key.append(inc_config);
+            if waot::session_module_key(raw,key,inc.next) {
+                format(snapshot,inc_root,"/x64-inc-");
+                wrt::digest_hex(inc.next,snapshot);
+                snapshot.append(".bin");
+                inc.enabled = true;
+                if file_exists(snapshot) { let _ = read_file(snapshot,inc.previous); }
+            }
+        }
         var pre_hr: u64[>..] = [];
         if cdylib && !spectre && m.memories.len > 1 {
             waot::chr_precompute_x64_plans(m, pre_hr);
         }
-        ce = waot::compile_x64_elf(m, cdylib, guards, NUMBER_SUPPORT, PROCESS_SUPPORT, pgo, artifact, spectre, options.debug, options.small, pre_hr, profile);
+        ce = waot::compile_x64_elf(m, cdylib, guards, NUMBER_SUPPORT, PROCESS_SUPPORT, pgo, artifact, spectre, options.debug, options.small, pre_hr, profile, &inc);
     } else if backend == "aarch64" {
         let pg_a64 = pgo;
         if pg_a64 {
@@ -319,6 +337,14 @@ fn run_aot_compile(
     }
 
     waot::check_time(options,start);
+    if inc.enabled && inc.next.len > 32 {
+        var sum: u8[>..] = [];
+        wrt::sha256(inc.next,sum);
+        inc.next.append(sum);
+        waot::check_time(options,start);
+        let _ = write_file_atomic(snapshot,inc.next);
+        waot::check_time(options,start);
+    }
     let writing = clock_ns();
     if !waot::publish(out_path, artifact, is_build, launcher && (native || is_build)) {
         var msg: u8[>..] = [];
@@ -329,6 +355,9 @@ fn run_aot_compile(
     raw.clear();
     if env("WTIME_AOT_TIMINGS", raw) && raw == "1" {
         var report: u8[>..] = [];
+        if options.incremental {
+            format(report, "wtime-aot x64 baseline: reused=",inc.reused," compiled=",m.bodies.len-inc.reused,"\n");
+        }
         format(report, "wtime-aot: validate=", admitting - validating, "ns admit=", emitting - admitting,
             "ns ssa_opt=n/a regalloc=n/a emit=", writing - emitting, "ns link=included-in-emit write=",
             end - writing, "ns total=", end - start, "ns\n");
@@ -415,7 +444,12 @@ fn run_with_cache(
         format(tag,"/",cpu.len,"/",cpu,"/",toolchain.len,"/",toolchain,"/");
         if !cdylib { format(tag,mp_tmp.len,"/",mp_tmp,"/",rt_tmp.len,"/",rt_tmp,"/"); }
     }
+    if backend == "x64" { tag.append(AOT_ID); }
+    if backend == "x64" && options.baseline {
+        tag.append(if options.incremental { "/baseline-inc/" } else { "/baseline/" });
+    }
     tag.append(profile_data);
+    let config_length = tag.len;
     tag.append(raw);
     wrt::sha256_hex(tag, key);
     var build_out_path: u8[>..] = [];
@@ -430,7 +464,7 @@ fn run_with_cache(
         else { write_stdout(build_out_path); write_stdout("\n"); }
         exit(0);
     }
-    run_aot_compile(options, argv, start, backend, native, true, launcher, input_path, cpu, c_opt, init_export, profile, raw, build_out_path, profile_data, pgo);
+    run_aot_compile(options, argv, start, backend, native, true, launcher, input_path, cpu, c_opt, init_export, profile, raw, build_out_path, profile_data, pgo, cache_dir, tag[..config_length]);
 }
 
 fn main() {

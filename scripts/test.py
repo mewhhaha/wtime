@@ -1083,9 +1083,10 @@ int main(void) {
     r1 = run([aot, "build", str(fib_wasm), "--cache", str(cache_dir), "--backend", "x64"])
     r2 = run([aot, "build", str(fib_wasm), "--cache", str(cache_dir), "--backend", "x64"])
     assert r1.stdout.strip() == r2.stdout.strip()
-    # The compatibility spelling must not select different code or a new cache entry.
+    # Rust keys the baseline separately even for identical guest code.
     legacy = run([aot, "build", str(fib_wasm), "--backend", "x64", "--cache", str(cache_dir), "--baseline"])
-    assert legacy.stdout == r1.stdout
+    assert legacy.stdout != r1.stdout
+    run([legacy.stdout.strip()], expect=55)
     cached = Path(r1.stdout.strip())
     digest = Path(str(cached) + ".sha256")
     assert stat.S_IMODE(cached.stat().st_mode) == 0o555

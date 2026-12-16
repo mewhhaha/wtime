@@ -228,6 +228,13 @@ def build_goose(goosew: str, src: str, flags: list[str], *, runner: bool = False
                     out.write((ROOT / "src/aot/support/runner.goose").read_bytes())
             run([goosew, str(source), "--library", "--target", "wasm-direct",
                  "--wasm-memory64", "--wasm-max-pages", "32", "-O2", "-o", str(stage / f"{library}.wasm")])
+        if src == "src/wtime_aot.goose":
+            # Never relink code emitted by a different compiler build.
+            identity = hashlib.sha256(bundle_build_id())
+            identity.update(tool_digest(goosew).encode())
+            for file in (entry, stage / "numbers.wasm", stage / "process.wasm"):
+                identity.update(hashlib.sha256(file.read_bytes()).digest())
+            (stage / "aot.id").write_bytes(identity.digest())
         run([goosew, str(entry), *flags])
 
 

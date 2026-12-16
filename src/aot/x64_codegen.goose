@@ -14,6 +14,7 @@ import aot.x64_process;
 import aot.elf;
 import aot.guest_dwarf;
 import aot.x64_asm;
+import aot.store_incremental;
 import aot.x64_simd;
 import aot.x64_host;
 import aot.x64_library;
@@ -2467,8 +2468,9 @@ fn x64_link_support(a: X64Asm&, bytes: const u8[:], traps: X64Traps, exit_lbl: i
     return wtype::err_ok();
 }
 
-fn compile_x64_elf(m: const wdec::Module&, cdylib: bool, guards: bool, support: const u8[:], process_lib: const u8[:], pgo: Pgo&?, out: u8[>..]&, spectre: bool = false, debug_info: bool = false, small: bool = false, pre_hr: const u64[:] = [], isa: i32 = 2) -> wtype::Error {
-    compile_x64_with_linker(m,cdylib,guards,support,process_lib,pgo,out,"","",spectre,debug_info,small,null,pre_hr,isa) { asm, module, imp, trap, init, functions => -1 as i64 }
+fn compile_x64_elf(m: const wdec::Module&, cdylib: bool, guards: bool, support: const u8[:], process_lib: const u8[:], pgo: Pgo&?, out: u8[>..]&, spectre: bool = false, debug_info: bool = false, small: bool = false, pre_hr: const u64[:] = [], isa: i32 = 2,
+    session: StoreSession&? = null) -> wtype::Error {
+    compile_x64_with_linker(m,cdylib,guards,support,process_lib,pgo,out,"","",spectre,debug_info,small,null,pre_hr,isa,session) { asm, module, imp, trap, init, functions => -1 as i64 }
 }
 
 fn compile_x64_elf_parallel(m: const wdec::Module&, guards: bool, support: const u8[:], process_lib: const u8[:], blobs: const X64ParallelBlobs&, out: u8[>..]&, isa: i32) -> wtype::Error {
@@ -2682,6 +2684,7 @@ fn compile_x64_emit_all(
     heap: StorePlan&?,
     debug: GuestDebug&?,
     pblobs: const X64ParallelBlobs&? = null,
+    session: StoreSession&? = null,
 ) -> wtype::Error {
     var dispatch: i64[>..] = [];
     // The standalone argv slot is unused in a Library Protocol context.
@@ -2712,7 +2715,31 @@ fn compile_x64_emit_all(
     let slots: const u32[:] = if heap { heap.slots } else { empty_u32 };
     let fields: const u32[:] = if heap { heap.fields } else { empty_u32 };
     let pb = pblobs;
-    if pb {
+    let inc = session;
+    if inc && inc.enabled && !host_tail && !a.exceptions && !a.native_gc && !debug_info {
+        // Keep the baseline ABI stable across edits. Cross-body stubs,
+        // inlining and fast-entry aliases depend on other bodies.
+        session_begin(inc,a,m,dispatch);
+        a.first_local_label = inc.external;
+        for bi in m.bodies.len {
+            x64_align16(a);
+            let label = func_lbls[(m.imported_funcs as i64)+bi];
+            if session_reuse(inc,a,m,bi,label,[]) { continue; }
+            let base = BodyStart { a.code.len,a.fixups.len,a.safepoints.len,a.roots.len };
+            let ro = a.rodata.len;
+            let e = x64_compile_func(a,m,bi,func_lbls,traps,grow_guards,dispatch,null,vectors,
+                -1,-1,[],false,-1,slots,segments,0,allocation,fields,false,stack_trap,false,[],false,null,roles);
+            if !wtype::err_is_ok(e) { return e; }
+            if a.rodata.len == ro {
+                session_save(inc,a,base);
+            } else {
+                // A body that adds constants must recreate its own data
+                // and relocations. Keep the next record at the right index.
+                for _ in 16 { inc.next.push(0); }
+            }
+        }
+        a.first_local_label = 0;
+    } else if pb {
         x64_merge_parallel_chunks(a, m, func_lbls, traps, dispatch, pb);
     } else if m.bodies.len >= 4 && !host_tail && !a.exceptions && !a.native_gc && !has_pgo_rec && !has_pgo_mixed && !debug_info {
         var guard_funcs: GuardFuncInfo[>..] = [];
@@ -3033,6 +3060,7 @@ fn compile_x64_after_imports(
     store_host: bool,
     roles: const u8[:],
     pblobs: const X64ParallelBlobs&? = null,
+    session: StoreSession&? = null,
 ) -> wtype::Error {
     if m.imported_tables != 0 { return wtype::err_new(wtype::ErrorKind.Link, "x64 requires locally defined tables"); }
     let base: u32 = if cdylib { 128 } else { 1024 };
@@ -3056,7 +3084,7 @@ fn compile_x64_after_imports(
         return compile_x64_emit_all(a, m, cdylib, guards, embedding, library, pgo, out, direct_name, direct_code,
             spectre, debug_info, small, func_lbls, entry_lbl, worker, thread, exit_lbl, landing, stack_trap,
             too_large, limit_trap, trap_lbl, traps, allocation, library_init, sparse_host, direct_cli, store_host,
-            roles, [], [], context_bytes, null, null, pblobs);
+            roles, [], [], context_bytes, null, null, pblobs, session);
     }
 
     var vectors: u32[>..] = [];
@@ -3104,7 +3132,7 @@ fn compile_x64_after_imports(
     return compile_x64_emit_all(a, m, cdylib, guards, embedding, library, pgo, out, direct_name, direct_code,
         spectre, debug_info, small, func_lbls, entry_lbl, worker, thread, exit_lbl, landing, stack_trap,
         too_large, limit_trap, trap_lbl, traps, allocation, library_init, sparse_host, direct_cli, store_host,
-        roles, vectors, segments, context_bytes, &heap, null, pblobs);
+        roles, vectors, segments, context_bytes, &heap, null, pblobs, session);
 }
 
 // The build-only embedding linker supplies its own import resolver.
@@ -3112,7 +3140,8 @@ fn compile_x64_after_imports(
 fn compile_x64_with_linker<Bind>(m: const wdec::Module&, cdylib: bool, guards: bool,
     support: const u8[:], process_lib: const u8[:], pgo: Pgo&?, out: u8[>..]&,
     direct_name: const u8[:], direct_code: const u8[:], spectre: bool, debug_info: bool = false, small: bool = false,
-    pblobs: const X64ParallelBlobs&? = null, pre_hr: const u64[:] = [], isa: i32 = 2) -> wtype::Error {
+    pblobs: const X64ParallelBlobs&? = null, pre_hr: const u64[:] = [], isa: i32 = 2,
+    session: StoreSession&? = null) -> wtype::Error {
     let embedding = direct_code.len > 0;
     let library = cdylib && !embedding;
     let needs_sup = x64_needs_support(m, cdylib, embedding, library);
@@ -3127,14 +3156,14 @@ fn compile_x64_with_linker<Bind>(m: const wdec::Module&, cdylib: bool, guards: b
             fast_lbls[i] = x64_new_label(a);
         }
         return compile_x64_with_labels(a, m, cdylib, guards, support, process_lib, pgo, out, direct_name, direct_code,
-            spectre, debug_info, small, embedding, library, needs_sup, fast_lbls[..total_funcs], pblobs, Bind);
+            spectre, debug_info, small, embedding, library, needs_sup, fast_lbls[..total_funcs], pblobs, session, Bind);
     }
     var func_lbls: i64[>..] = [];
     for _ in 0..total_funcs {
         func_lbls.push(x64_new_label(a));
     }
     return compile_x64_with_labels(a, m, cdylib, guards, support, process_lib, pgo, out, direct_name, direct_code,
-        spectre, debug_info, small, embedding, library, needs_sup, func_lbls, pblobs, Bind);
+        spectre, debug_info, small, embedding, library, needs_sup, func_lbls, pblobs, session, Bind);
 }
 
 fn compile_x64_with_labels<Bind>(
@@ -3143,6 +3172,7 @@ fn compile_x64_with_labels<Bind>(
     direct_name: const u8[:], direct_code: const u8[:], spectre: bool, debug_info: bool, small: bool,
     embedding: bool, library: bool, needs_sup: bool, func_lbls: const i64[:],
     pblobs: const X64ParallelBlobs&? = null,
+    session: StoreSession&? = null,
 ) -> wtype::Error {
 
     let entry_lbl = x64_new_label(a);
@@ -3205,7 +3235,7 @@ fn compile_x64_with_labels<Bind>(
         }
         return compile_x64_after_imports(a, m, cdylib, guards, embedding, library, pgo, out, direct_name, direct_code,
             spectre, debug_info, small, func_lbls, entry_lbl, worker, thread, exit_lbl, landing, stack_trap,
-            too_large, limit_trap, trap_lbl, traps, allocation, library_init, false, false, false, [], pblobs);
+            too_large, limit_trap, trap_lbl, traps, allocation, library_init, false, false, false, [], pblobs, session);
     }
 
     var roles: u8[>..] = [];
@@ -3268,5 +3298,5 @@ fn compile_x64_with_labels<Bind>(
 
     return compile_x64_after_imports(a, m, cdylib, guards, embedding, library, pgo, out, direct_name, direct_code,
         spectre, debug_info, small, func_lbls, entry_lbl, worker, thread, exit_lbl, landing, stack_trap,
-        too_large, limit_trap, trap_lbl, traps, allocation, library_init, sparse_host, direct_cli, store_host, roles, pblobs);
+        too_large, limit_trap, trap_lbl, traps, allocation, library_init, sparse_host, direct_cli, store_host, roles, pblobs, session);
 }

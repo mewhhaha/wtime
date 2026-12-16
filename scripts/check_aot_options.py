@@ -339,6 +339,40 @@ def deadlines(oracle, goose, tmp):
     assert not (tmp / "late-cache").exists()
     print(f"Matched {count} expired deadline checks on all four backends")
 
+    # Delay only the emission process. The real parser and the publication
+    # steps still run in the launcher with a valid input and output path.
+    slow = tmp / "slow-native"
+    slow.mkdir()
+    launcher = slow / "wtime-aot"
+    launcher.write_bytes(goose.read_bytes())
+    launcher.chmod(0o755)
+    native = slow / "wtime-aot.host.elf"
+    native.write_text("""#!/bin/sh
+for arg do
+    if [ "$arg" = --host-publish ]; then touch native-started; exec sleep 30; fi
+done
+exec "$REAL_AOT" "$@"
+""")
+    native.chmod(0o755)
+    real = goose.with_name("wtime-aot.host.elf")
+    if not real.exists():
+        real = goose.with_name("wtime-aot.elf")
+    for backend in ("x64", "aarch64"):
+        destination = slow / backend
+        destination.write_bytes(b"previous")
+        proc = subprocess.run([launcher, tmp / "sample.wasm", "--backend", backend,
+                               "--time-limit", "0.5", "-o", destination], cwd=slow,
+                              env={**os.environ, "REAL_AOT": str(real)}, capture_output=True, timeout=5)
+        assert (slow / "native-started").exists() and proc.returncode == 1, proc
+        (slow / "native-started").unlink()
+        assert proc.stderr == b"wtime-aot: x64: compilation time limit exceeded\n", proc
+        assert not proc.stdout and destination.read_bytes() == b"previous"
+        assert not list(slow.glob("*.stage-*"))
+        result = run(goose, [tmp / "sample.wasm", "--backend", backend, "--time-limit", "60",
+                             "-o", destination], slow)
+        assert result[0] == 0 and destination.read_bytes().startswith(b"\x7fELF"), result
+    print("Interrupted both native emitters and preserved the previous destination before retry")
+
     # A slow compiler probe must consume the same budget as linking.
     # This process would sleep past the outer test timeout without a timer.
     fake = tmp / "bin"
