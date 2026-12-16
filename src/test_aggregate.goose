@@ -3,7 +3,11 @@ import std;
 import os;
 import binary;
 import types.features;
+import types.error;
+import types.types;
+import component.future_values;
 import runtime.store;
+import runtime.host;
 import runtime.exec;
 import decode.module;
 import component.binary;
@@ -83,6 +87,73 @@ fn contexts(eng: wrt::Engine&, s: wrt::Store&, inst: wcomp::ComponentInstance&, 
 }
 
 // component_async.rs::remediation_per_instance_async_handle_isolation_type_checking_and_transfer
+// Keep two streams and a future live across prefix reads, cancellation
+// and close. A bad second item must leave the entire write unpublished.
+fn stream_lifetime() {
+    var pool = wdec::Module {};
+    var eng = wrt::Engine { pool: pool, .. };
+    let _ = wrt::engine_init(eng,wtype::config_all_phase3());
+    var s = wrt::Store {};
+    wrt::store_init(s,eng);
+    let mem, em = wrt::store_create_memory(s,wtype::MemoryType { limits: wtype::Limits { min: 1, has_max: true, max: 1 }, .. });
+    check(wtype::err_is_ok(em) && mem.addr == 0,"stream memory");
+    var l = wcomp::ComponentLinker {};
+    var resources = wcomp::ResourceTable {};
+    var inst = wcomp::ComponentInstance { bindings: l, resources: resources, .. };
+    l.fields.push(wcomp::TypeField { ty: wcomp::STRING, .. });
+    let stream = wcomp::intern_type(l,wcomp::RuntimeType { tag: 0x66, end: 1, .. });
+    let future = wcomp::intern_type(l,wcomp::RuntimeType { tag: 0x65, end: 1, .. });
+    let a, ea = wcomp::new_bounded_stream(inst,stream,3);
+    let b, eb = wcomp::new_bounded_stream(inst,stream,1);
+    let f, ef = wcomp::new_channel(inst,future);
+    success(ea); success(eb); success(ef);
+    let opts = wcomp::CanonOptions { memory: 0, encoding: 0, .. };
+    fn send(id: i64, data: const u8[:], status: u32) {
+        for ch,i in data {
+            let at = (8*i) as u64;
+            let _ = wrt::mem_store_u32(s,0,at,(64+i) as u32);
+            let _ = wrt::mem_store_u32(s,0,at+4,1);
+            wrt::mem_write_u8(s,0,(64+i) as u64,ch);
+        }
+        let code, e = wcomp::write_stream_items(s,inst,id,opts,0,data.len);
+        if status == 99 {
+            check(e.kind == wcomp::ComponentErrorKind.CanonicalAbi,"invalid UTF-8 in second item");
+        } else {
+            success(e);
+            check(code == status,"stream count");
+        }
+    }
+    send(a,"a\xff",99);
+    check(inst.buffered_items == 0 && inst.future_bytes.len == 0 && inst.stream_items.len == 0,"rollback batch");
+    send(a,"ab",32);
+    send(b,"c",16);
+    inst.bytes.append("def");
+    let _, saved = wcomp::resolve_future(inst,f,wcomp::ComponentVal { ty: wcomp::STRING, length: 3, .. });
+    success(saved);
+    inst.bytes.clear();
+    send(a,"g",16);
+    send(b,"h",wcomp::CHANNEL_BLOCKED);
+    let code, cancelled = wcomp::cancel_channel(s,inst,b,false);
+    success(cancelled);
+    check(code == wcomp::CHANNEL_CANCELLED,"cancel retained payload");
+    wcomp::finish_stream_read(inst,a,1);
+    check(inst.future_bytes == "bcdefg","prefix or cancellation");
+    wcomp::close_endpoint(inst,a,true);
+    check(inst.future_bytes == "cdef" && inst.stream_items.len == 1,"interleaved close");
+    let value, taken = wcomp::take_future(inst,f);
+    success(taken);
+    check(value.length == 3 && inst.bytes == "def","future survived compaction");
+    let last = wcomp::restore_payload(inst,inst.stream_items[0].saved);
+    check(last.length == 1 && inst.bytes == "defc","peer stream survived compaction");
+    wcomp::close_endpoint(inst,a,false);
+    for id in [b,f] {
+        wcomp::close_endpoint(inst,id,true);
+        wcomp::close_endpoint(inst,id,false);
+    }
+    check(inst.future_values.len == 0 && inst.future_bytes.len == 0 && inst.stream_items.len == 0 &&
+          inst.live_handles == 0 && inst.buffered_items == 0,"channel release");
+}
+
 fn isolation() {
     var l = wcomp::ComponentLinker {};
     var resources = wcomp::ResourceTable {};
@@ -229,11 +300,11 @@ fn exercise(path: const u8[:], n: i64, native: bool, guest: Guest) {
             success(wcomp::call_interface(eng,s,inst,"","run",unit,received) { event, params, out =>
                 wcomp::link_error("unexpected import")
             });
-            let expected: u64 = if n < 2 { 64 } else { 0x64636261 };
-            check(received.ty == wcomp::U32 && received.bits == expected,"future payload");
-            check(inst.live_handles == 0 && inst.buffered_items == 0 && inst.events.len == 0,"future handles");
-            check(inst.future_values.len == 0 && inst.future_bytes.len == 0 && inst.bytes.len == 0 &&
-                  inst.children.len == 0,"retained future data");
+            let expected: u64 = if n%8 < 2 { 64 } else { 0x64636261 };
+            check(received.ty == wcomp::U32 && received.bits == expected,"channel payload");
+            check(inst.live_handles == 0 && inst.buffered_items == 0 && inst.events.len == 0,"channel handles");
+            check(inst.stream_items.len == 0 && inst.future_values.len == 0 && inst.future_bytes.len == 0 && inst.bytes.len == 0 &&
+                  inst.children.len == 0,"retained channel data");
         }
         if native { wcomp::release_native(inst); }
         print("passed payload ",n);
@@ -292,16 +363,17 @@ fn exercise(path: const u8[:], n: i64, native: bool, guest: Guest) {
 
 fn main() {
     isolation();
+    stream_lifetime();
     let a = args();
     let native = a[1] == "--allow-precompiled";
     let at = if native { 2 } else { 1 };
     let sizes: i64[8] = [0,1,5,32,64,65,512,513];
-    check(a.len == at+sizes.len+3+2+8,"expected all component inputs");
+    check(a.len == at+sizes.len+3+2+16,"expected all component inputs");
     for i in sizes.len {
         exercise(a[at+i],sizes[i],native,Guest.Aggregate);
     }
     let extra = at+sizes.len;
     for i in 3 { exercise(a[extra+i],i,native,Guest.Context); }
     for i in 2 { exercise(a[extra+3+i],i,native,Guest.Reader); }
-    for i in 8 { exercise(a[extra+5+i],i,native,Guest.Payload); }
+    for i in 16 { exercise(a[extra+5+i],i,native,Guest.Payload); }
 }

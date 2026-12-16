@@ -187,6 +187,11 @@ struct SavedValue {
     length: i64 = 0,
 }
 
+struct StreamItem {
+    channel: i64,
+    saved: SavedValue,
+}
+
 struct Channel {
     reader_scope: i64 = 0,
     writer_scope: i64 = 0,
@@ -198,7 +203,7 @@ struct Channel {
     capacity: i64 = 65536, // stream items
     drop_hook: u32 = 0,
     staged_owner: u32 = 0, // original handle for cancellation of a staged own<T>
-    staged: i64 = 0, // bytes immediately after the readable slice
+    staged: i64 = 0, // bytes or retained items after the readable slice
     ty: i64 = 0,
     reader: u32 = 0,
     writer: u32 = 0,
@@ -389,6 +394,7 @@ root struct ComponentInstance {
     sync_slots: u32[2] = [0; 2],
     channels: Channel[>..] = [],
     channel_bytes: u8[>..<] = [],
+    stream_items: StreamItem[>..] = [],
     future_values: ComponentVal[>..] = [],
     future_bytes: u8[>..<] = [],
     async_scopes: AsyncScope[>..] = [],

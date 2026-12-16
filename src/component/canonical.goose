@@ -401,11 +401,89 @@ fn check_channel_buffer(s: const wrt::Store&, inst: const ComponentInstance&, a:
     return check_range(s, a.options.memory, ptr, (layout.size*items) as u64, layout.alignment);
 }
 
+// Copy each accepted root before returning control to the writer. Publish
+// the whole prefix together so a failed lift never wakes a waiting reader.
+fn write_stream_items(s: const wrt::Store&, inst: ComponentInstance&, index: i64,
+    options: CanonOptions, ptr: u64, count: i64) -> u32, ComponentError {
+    let ch = inst.channels[index];
+    if ch.reader == 0 { return CHANNEL_DROPPED, ComponentError {}; }
+    if count == 0 { return 0, ComponentError {}; }
+    let n, staged, plan = stream_write_plan(inst,index,count,true);
+    if plan.kind != ComponentErrorKind.None { return 0,plan; }
+    let elem = channel_element(inst,ch.ty);
+    let stride = abi_layout(inst.bindings,elem).size;
+    let items = inst.stream_items.len;
+    let roots = inst.future_values.len;
+    let data = inst.future_bytes.len;
+    let base = inst.transfers.len;
+    let children = inst.children.len;
+    let bytes = inst.bytes.len;
+    for i in n {
+        let v, lifted = lift_memory(inst,s,options,elem,ptr+((i*stride) as u64),inst.limits.max_type_depth);
+        var err = lifted;
+        if err.kind == ComponentErrorKind.None && inst.transfers.len != base {
+            err = canon_error("unsupported stream handle transfer");
+        }
+        if err.kind == ComponentErrorKind.None {
+            let saved, e = retain_payload(inst,v);
+            err = e;
+            if e.kind == ComponentErrorKind.None { inst.stream_items.push(StreamItem { channel: index, saved: saved }); }
+        }
+        inst.children.resize(children,ComponentVal {});
+        inst.bytes.resize(bytes,0);
+        if err.kind != ComponentErrorKind.None {
+            finish_transfers(inst,base,true);
+            inst.stream_items.resize(items,StreamItem { channel: 0, saved: SavedValue {} });
+            inst.future_values.resize(roots,ComponentVal {});
+            inst.future_bytes.resize(data,0);
+            return 0,err;
+        }
+    }
+    inst.buffered_items += n;
+    if staged {
+        inst.channels[index].staged = n;
+        return CHANNEL_BLOCKED, ComponentError {};
+    }
+    inst.channels[index].length += n;
+    notify_reader(inst,index);
+    return (n as u32)<<4,ComponentError {};
+}
+
+recursive fn read_stream_items<H>(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentInstance&,
+    index: i64, options: CanonOptions, ptr: u64, count: i64) -> u32, ComponentError {
+    let ch = inst.channels[index];
+    if count == 0 { return 0, ComponentError {}; }
+    let available = readable_bytes(ch);
+    if available == 0 { return if ch.writer == 0 { CHANNEL_DROPPED } else { CHANNEL_BLOCKED }, ComponentError {}; }
+    let n = if available < count { available } else { count };
+    let stride = abi_layout(inst.bindings,channel_element(inst,ch.ty)).size;
+    let children = inst.children.len;
+    let bytes = inst.bytes.len;
+    var copied: i64 = 0;
+    for i in inst.stream_items.len {
+        let item = inst.stream_items[i];
+        if item.channel != index { continue; }
+        let v = restore_payload(inst,item.saved);
+        let err = store_value(eng,s,inst,options,ptr+((copied*stride) as u64),v,inst.limits.max_type_depth,H);
+        inst.children.resize(children,ComponentVal {});
+        inst.bytes.resize(bytes,0);
+        if err.kind != ComponentErrorKind.None { return 0,err; }
+        copied += 1;
+        if copied == n { break; }
+    }
+    if copied != n { return 0,canon_error("missing stream payload"); }
+    finish_stream_read(inst,index,n);
+    return (n as u32)<<4,ComponentError {};
+}
+
 // A delayed read uses the original adapter's memory, encoding and
 // realloc even when a different adapter polls its waitable.
-recursive fn deliver_future<H>(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentInstance&,
-    index: i64, options: CanonOptions, ptr: u64) -> u32, ComponentError {
+recursive fn deliver_channel<H>(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentInstance&,
+    index: i64, options: CanonOptions, ptr: u64, count: i64) -> u32, ComponentError {
     let ch = inst.channels[index];
+    if inst.bindings.types[ch.ty-128].tag == 0x66 {
+        return read_stream_items(eng,s,inst,index,options,ptr,count,H);
+    }
     if ch.consumed { return 0, canon_error("future already read"); }
     if !ch.ready { return if ch.writer == 0 { CHANNEL_DROPPED } else { CHANNEL_BLOCKED }, ComponentError {}; }
     let bytes = inst.bytes.len;
@@ -503,9 +581,9 @@ recursive fn async_builtin<H>(eng: wrt::Engine&, s: wrt::Store&, inst: Component
     if op == 35 { return join_waitable(inst, a.scope, handle, ptr as u32); }
     if op == 32 || op == 33 {
         if object_index(inst, a.scope, handle, true) < 0 { return component_error(ComponentErrorKind.Resource, "invalid waitable-set handle"); }
-        let target = WaitTarget { scope: a.scope, set: handle, memory: a.options.memory, ptr: ptr, .. };
+        let target = WaitTarget { scope: a.scope, set: handle, memory: a.options.memory, ptr: ptr, count: count, .. };
         let code, e = poll_set_with(s, inst, target, op == 32) { store, instance, slot, target_read =>
-            let _, error = deliver_future(eng,store,instance,slot,target_read.options,target_read.ptr,H);
+            let _, error = deliver_channel(eng,store,instance,slot,target_read.options,target_read.ptr,target_read.count,H);
             error
         };
         if e.kind != ComponentErrorKind.None { return e; }
@@ -550,14 +628,14 @@ recursive fn async_builtin<H>(eng: wrt::Engine&, s: wrt::Store&, inst: Component
     }
     if action > 2 {
         let status, e = cancel_channel_with(s, inst, index, read) { store, instance, slot, target_read =>
-            let _, error = deliver_future(eng,store,instance,slot,target_read.options,target_read.ptr,H);
+            let _, error = deliver_channel(eng,store,instance,slot,target_read.options,target_read.ptr,target_read.count,H);
             error
         };
         if e.kind == ComponentErrorKind.None { s.stack.push(wtype::val_u32(status)); }
         return e;
     }
     if read && inst.channels[index].read.pending { return canon_error("read already pending"); }
-    if op == 15 && stream_width(inst, index) == 0 && (inst.channels[index].host != 0 || inst.channels[index].writer == 0) {
+    if op == 15 && stream_width(inst, index) == 0 && inst.channels[index].host != 0 {
         let elem = channel_element(inst, a.target);
         let layout = abi_layout(inst.bindings, elem);
         var n: i64 = 0;
@@ -587,7 +665,12 @@ recursive fn async_builtin<H>(eng: wrt::Engine&, s: wrt::Store&, inst: Component
         s.stack.push(wtype::val_u32(status));
         return ComponentError {};
     }
-    if op < 21 {
+    if op == 16 && stream_width(inst,index) == 0 && inst.channels[index].host == 0 {
+        let status, e = write_stream_items(s,inst,index,a.options,ptr,count);
+        if e.kind == ComponentErrorKind.None { s.stack.push(wtype::val_u32(status)); }
+        return e;
+    }
+    if op < 21 && (!read || stream_width(inst,index) != 0) {
         let status, e = transfer_stream(s, inst, index, read, a.options.memory, ptr, count, H);
         if e.kind != ComponentErrorKind.None { return e; }
         if read && status == CHANNEL_BLOCKED {
@@ -595,10 +678,10 @@ recursive fn async_builtin<H>(eng: wrt::Engine&, s: wrt::Store&, inst: Component
         }
         s.stack.push(wtype::val_u32(status));
     } else if read {
-        let status, e = deliver_future(eng,s,inst,index,a.options,ptr,H);
+        let status, e = deliver_channel(eng,s,inst,index,a.options,ptr,count,H);
         if e.kind != ComponentErrorKind.None { return e; }
         if status == CHANNEL_BLOCKED {
-            inst.channels[index].read = WaitTarget { options: a.options, pending: true, set: inst.channels[index].read.set, memory: a.options.memory, ptr: ptr, .. };
+            inst.channels[index].read = WaitTarget { options: a.options, pending: true, set: inst.channels[index].read.set, memory: a.options.memory, ptr: ptr, count: count, .. };
         }
         s.stack.push(wtype::val_u32(status));
     } else {
@@ -926,7 +1009,7 @@ recursive fn drive_callback<H>(eng: wrt::Engine&, s: wrt::Store&, inst: Componen
             let set = status >> 4;
             if object_index(inst, task.scope, set, true) < 0 { failure = canon_error("invalid waitable-set handle"); break; }
             let ev, e = next_event_with(s, inst, set, true, task.scope) { store, instance, slot, target_read =>
-                let _, error = deliver_future(eng,store,instance,slot,target_read.options,target_read.ptr,H);
+                let _, error = deliver_channel(eng,store,instance,slot,target_read.options,target_read.ptr,target_read.count,H);
                 error
             };
             if e.kind != ComponentErrorKind.None { failure = e; break; }

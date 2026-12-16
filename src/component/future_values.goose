@@ -4,13 +4,22 @@ import component.linker;
 import component.error;
 
 // The caller reclaims its value and byte arenas when the import returns.
-// Use offsets relative to the owning future so forwarding and compaction
+// Use offsets relative to the retained root so forwarding and compaction
 // do not need to walk or rewrite a retained tree.
 fn retain_future(inst: ComponentInstance&, index: i64, root: ComponentVal) -> ComponentError {
     if root.first < 0 && root.ty != STRING && !byte_list(inst.bindings,root.ty) {
         inst.channels[index].value = root;
         return ComponentError {};
     }
+    let saved, err = retain_payload(inst,root);
+    if err.kind == ComponentErrorKind.None {
+        inst.channels[index].value = ComponentVal { ty: root.ty, .. };
+        inst.channels[index].saved = saved;
+    }
+    return err;
+}
+
+fn retain_payload(inst: ComponentInstance&, root: ComponentVal) -> SavedValue, ComponentError {
     let first = inst.future_values.len;
     let bytes = inst.future_bytes.len;
     inst.future_values.push(root);
@@ -50,17 +59,19 @@ fn retain_future(inst: ComponentInstance&, index: i64, root: ComponentVal) -> Co
     if error.kind != ComponentErrorKind.None {
         inst.future_values.resize(first,ComponentVal {});
         inst.future_bytes.resize(bytes,0);
-        return error;
+        return SavedValue {}, error;
     }
-    inst.channels[index].value = ComponentVal { ty: root.ty, .. };
-    inst.channels[index].saved = SavedValue { first: first, count: inst.future_values.len-first,
-        bytes: bytes, length: inst.future_bytes.len-bytes };
-    return ComponentError {};
+    return SavedValue { first: first, count: inst.future_values.len-first,
+        bytes: bytes, length: inst.future_bytes.len-bytes }, ComponentError {};
 }
 
 fn future_value(inst: ComponentInstance&, index: i64) -> ComponentVal {
     let saved = inst.channels[index].saved;
     if saved.count == 0 { return inst.channels[index].value; }
+    return restore_payload(inst,saved);
+}
+
+fn restore_payload(inst: ComponentInstance&, saved: SavedValue) -> ComponentVal {
     let base = inst.children.len;
     let bytes = inst.bytes.len;
     inst.bytes.append(inst.future_bytes[saved.bytes..saved.bytes+saved.length]);
@@ -79,6 +90,10 @@ fn release_future(inst: ComponentInstance&, index: i64) {
     let saved = inst.channels[index].saved;
     if saved.count == 0 { return; }
     inst.channels[index].saved = SavedValue {};
+    release_payload(inst,saved);
+}
+
+fn release_payload(inst: ComponentInstance&, saved: SavedValue) {
     let end = inst.future_values.len-saved.count;
     let bytes = inst.future_bytes.len-saved.length;
     for i in saved.first..end { inst.future_values[i] = inst.future_values[i+saved.count]; }
@@ -86,6 +101,12 @@ fn release_future(inst: ComponentInstance&, index: i64) {
         for i in saved.bytes..bytes { inst.future_bytes[i] = inst.future_bytes[i+saved.length]; }
     }
     if end > saved.first {
+        for i in inst.stream_items.len {
+            if inst.stream_items[i].saved.first >= saved.first+saved.count {
+                inst.stream_items[i].saved.first -= saved.count;
+                inst.stream_items[i].saved.bytes -= saved.length;
+            }
+        }
         for i in inst.channels.len {
             if inst.channels[i].saved.first > saved.first {
                 inst.channels[i].saved.first -= saved.count;
@@ -95,4 +116,36 @@ fn release_future(inst: ComponentInstance&, index: i64) {
     }
     inst.future_values.resize(end,ComponentVal {});
     inst.future_bytes.resize(bytes,0);
+}
+
+// Stream items and futures share the retained arenas. Coalesce consecutive
+// roots from a batch before compacting, even if several queues are live.
+fn erase_stream_items(inst: ComponentInstance&, index: i64, skip: i64, n: i64) {
+    var left = n;
+    var offset = skip;
+    var out: i64 = 0;
+    var i: i64 = 0;
+    while i < inst.stream_items.len {
+        let item = inst.stream_items[i];
+        if item.channel != index || offset > 0 || left == 0 {
+            if item.channel == index && offset > 0 { offset -= 1; }
+            inst.stream_items[out] = item;
+            out += 1;
+            i += 1;
+            continue;
+        }
+        var span = item.saved;
+        i += 1;
+        left -= 1;
+        while i < inst.stream_items.len && left > 0 {
+            let next = inst.stream_items[i];
+            if next.channel != index || next.saved.first != span.first+span.count { break; }
+            span.count += next.saved.count;
+            span.length += next.saved.length;
+            left -= 1;
+            i += 1;
+        }
+        release_payload(inst,span);
+    }
+    inst.stream_items.resize(out,StreamItem { channel: 0, saved: SavedValue {} });
 }

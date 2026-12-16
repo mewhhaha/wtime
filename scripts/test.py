@@ -1212,7 +1212,7 @@ def check_aggregates(tmp: Path, goosew: str, bootstrap: str, encoder: Path, runn
     expected = [f"passed {n}" for n in (0, 1, 5, 32, 64, 65, 512, 513)]
     expected.extend(f"passed context {n}" for n in range(3))
     expected.extend(["passed future", "passed stream"])
-    expected.extend(f"passed payload {n}" for n in range(8))
+    expected.extend(f"passed payload {n}" for n in range(16))
     raw = run([*cmd, *map(str, sources)])
     assert raw.stdout.splitlines() == expected, raw.stdout
     print(f"  [PASS] {len(sources)} canonical aggregate, context and channel calls (interpreter)")

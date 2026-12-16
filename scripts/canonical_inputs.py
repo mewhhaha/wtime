@@ -65,34 +65,40 @@ def aggregate_inputs(tmp: Path, encoder: Path) -> list[Path]:
         path = tmp / (name + ".wasm")
         path.write_bytes(component)
         paths.append(path)
-    for name, prefix, field, ptr, ret in [
-        ("tuple", b"\x6f\x02\x79\x79", b"\0", 16, "i32.const 32 i32.load"),
-        ("string", b"", b"\x73", 16, "i32.const 32 i32.load i32.load"),
-        ("bytes", b"\x70\x7d", b"\0", 16, "i32.const 32 i32.load i32.load"),
-        ("optional", b"\x6b\x73", b"\0", 12, "i32.const 36 i32.load i32.load"),
-    ]:
-        for delayed in (False, True):
-            path = tmp / f"future-{name}-{int(delayed)}.wasm"
-            path.write_bytes(future_input(module, memory, prefix, field, ptr, ret, delayed))
-            paths.append(path)
+    for stream in (False, True):
+        kind = "stream" if stream else "future"
+        for name, prefix, field, ptr, ret in [
+            ("tuple", b"\x6f\x02\x79\x79", b"\0", 16, "i32.const 32 i32.load"),
+            ("string", b"", b"\x73", 16, "i32.const 32 i32.load i32.load"),
+            ("bytes", b"\x70\x7d", b"\0", 16, "i32.const 32 i32.load i32.load"),
+            ("optional", b"\x6b\x73", b"\0", 12, "i32.const 36 i32.load i32.load"),
+        ]:
+            for delayed in (False, True):
+                path = tmp / f"{kind}-{name}-{int(delayed)}.wasm"
+                path.write_bytes(channel_input(module, memory, prefix, field, ptr, ret, delayed, stream))
+                paths.append(path)
     return paths
 
 
-def future_input(module, memory, prefix, field, ptr, ret, delayed):
+def channel_input(module, memory, prefix, field, ptr, ret, delayed, stream):
     """Overwrite the source after write and require the reader to recover the original value."""
-    before = after = ""
+    count = "i32.const 1" if stream else ""
+    param = "i32" if stream else ""
+    status = "i32.const 16 i32.ne" if stream else ""
+    read = f"local.get $r i32.const 32 {count} call $read"
     if delayed:
-        before = """local.get $r call $set local.tee $s call $join
-          local.get $r i32.const 32 call $read i32.const -1 i32.ne if unreachable end"""
-        after = """local.get $s i32.const 48 call $poll i32.const 4 i32.ne if unreachable end
+        before = f"""local.get $r call $set local.tee $s call $join
+          {read} i32.const -1 i32.ne if unreachable end"""
+        after = f"""local.get $s i32.const 48 call $poll i32.const {2 if stream else 4} i32.ne if unreachable end
           local.get $r i32.const 0 call $join local.get $s call $drop"""
     else:
-        after = "local.get $r i32.const 32 call $read if unreachable end"
+        before = ""
+        after = f"{read} {status} if unreachable end"
     wrapper = module(f"""(module
       (import "e" "m" (memory 1))
       (import "e" "n" (func $new (result i64)))
-      (import "e" "w" (func $write (param i32 i32) (result i32)))
-      (import "e" "r" (func $read (param i32 i32) (result i32)))
+      (import "e" "w" (func $write (param i32 i32 {param}) (result i32)))
+      (import "e" "r" (func $read (param i32 i32 {param}) (result i32)))
       (import "e" "a" (func $a (param i32)))
       (import "e" "b" (func $b (param i32)))
       (import "e" "s" (func $set (result i32)))
@@ -107,22 +113,21 @@ def future_input(module, memory, prefix, field, ptr, ret, delayed):
          i32.const 16 i32.const 64 i32.store
          i32.const 20 i32.const 4 i32.store
          i32.const 64 i32.const 0x64636261 i32.store
-         local.get $w i32.const {ptr} call $write if unreachable end
+         local.get $w i32.const {ptr} {count} call $write {status} if unreachable end
          i32.const 16 i32.const 99 i32.store
          i32.const 64 i32.const 0 i32.store
          {after}
          local.get $r call $a local.get $w call $b {ret}))""")
     k = int(bool(prefix))
-    ty = bytes([k])
-    # Canonical functions 1..5 operate on the future, 6..9 on its waitable set.
     # Only the read has a realloc. A poll must use the saved read options.
-    ops = (b"\x15" + ty + b"\x17" + ty + b"\x01\x03\0"
-           + b"\x16" + ty + b"\x02\x03\0\x04\0\x1a" + ty + b"\x1b" + ty
-           + b"\x1f\x23\x21\x00\x00\x22")
+    op = 14 if stream else 21
+    ops = (bytes([op, k, op+2, k]) + b"\x01\x03\0"
+           + bytes([op+1, k]) + b"\x02\x03\0\x04\0"
+           + bytes([op+5, k, op+6, k]) + b"\x1f\x23\x21\x00\x00\x22")
     imports = b"\x01m\x02\0" + b"".join(bytes([1, name, 0, i]) for i, name in enumerate(b"nwrabsjpd", 1))
     return (
         b"\0asm\x0d\0\x01\0"
-        + section(7, bytes([k+2]) + prefix + b"\x65\x01" + field + b"\x40\0\0\x79")
+        + section(7, bytes([k+2]) + prefix + bytes([0x66 if stream else 0x65, 1]) + field + b"\x40\0\0\x79")
         + memory
         + section(2, b"\x01\0\0\0")
         + section(6, b"\x02\0\x02\x01\0\x01m\0\0\x01\0\x01r")

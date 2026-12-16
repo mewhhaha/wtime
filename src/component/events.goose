@@ -157,8 +157,9 @@ fn move_events(inst: ComponentInstance&, scope: i64, handle: u32, set: u32) {
 fn commit_read_with<F>(s: wrt::Store&, inst: ComponentInstance&, ev: WaitEvent) -> ComponentError {
     let index = ev.channel;
     let ch = inst.channels[index];
-    let read = ch.read;
-    if ev.code == 4 {
+    var read = ch.read;
+    if ev.code == 2 { read.count = (ev.payload>>4) as i64; }
+    if ev.code == 4 || (ev.payload != CHANNEL_DROPPED && stream_width(inst,index) == 0) {
         let e = F(s, inst, index, read);
         if e.kind != ComponentErrorKind.None { return e; }
     } else if ev.payload != CHANNEL_DROPPED {

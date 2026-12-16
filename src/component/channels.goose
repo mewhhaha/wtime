@@ -75,6 +75,13 @@ fn stream_width(inst: const ComponentInstance&, index: i64) -> i64 {
     return 0;
 }
 
+// Scalar streams count packed bytes. A retained tree occupies one item
+// independent of its guest memory layout or the size of its strings.
+fn queue_stride(inst: const ComponentInstance&, index: i64) -> i64 {
+    let width = stream_width(inst,index);
+    return if width == 0 { 1 } else { width };
+}
+
 fn new_bounded_stream(inst: ComponentInstance&, ty: i64, capacity: i64, scope: i64 = HOST_CONTEXT_SCOPE) -> i64, ComponentError {
     if capacity < 0 || !channel_type(inst.bindings, ty) || inst.bindings.types[ty-128].tag != 0x66 {
         return -1, canon_error("invalid bounded stream");
@@ -132,7 +139,7 @@ fn notify_reader(inst: ComponentInstance&, index: i64) {
     } else {
         ev.code = 2;
         if ch.length > 0 {
-            let count = ch.length/stream_width(inst, index);
+            let count = ch.length/queue_stride(inst, index);
             ev.payload = ((if count < ch.read.count { count } else { ch.read.count }) as u32)<<4;
         }
     }
@@ -150,6 +157,11 @@ fn notify_writer(inst: ComponentInstance&, index: i64, status: u32) {
 // write. Keep both charged to the instance until consumed or discarded.
 fn erase_bytes(inst: ComponentInstance&, index: i64, first: i64, n: i64) {
     if n == 0 { return; }
+    if stream_width(inst,index) == 0 {
+        erase_stream_items(inst,index,first-inst.channels[index].first,n);
+        free_buffered(inst,n);
+        return;
+    }
     let end = inst.channel_bytes.len-n;
     for j in first..end { inst.channel_bytes[j] = inst.channel_bytes[j+n]; }
     inst.channel_bytes.resize(end,0);
@@ -173,7 +185,7 @@ fn consume_bytes(inst: ComponentInstance&, index: i64, n: i64) {
     inst.channels[index].length -= n;
     if ch.staged > 0 {
         // The producer retries any suffix beyond the completion count.
-        let width = stream_width(inst, index);
+        let width = queue_stride(inst, index);
         let room = ch.capacity*width-inst.channels[index].length;
         let moved = if ch.staged < room { ch.staged } else { room };
         if moved > 0 {
@@ -340,7 +352,7 @@ fn stream_write_plan(inst: const ComponentInstance&, index: i64, count: i64, gue
     if ch.staged > 0 { return 0, false, component_error(ComponentErrorKind.Resource, "stream writable end already has a pending write"); }
     let global = channel_capacity(inst);
     if global <= 0 { return 0, false, component_error(ComponentErrorKind.LimitExceeded, "async buffered item limit exceeded"); }
-    let width = stream_width(inst, index);
+    let width = queue_stride(inst, index);
     var room = ch.capacity-ch.length/width;
     if ch.read.pending {
         if !ch.delivered { room += ch.read.count; }
@@ -363,7 +375,7 @@ fn finish_stream_read(inst: ComponentInstance&, index: i64, n: i64) {
     if inst.channels[index].length == 0 {
         // A zero-capacity stream delivers directly from the staged write.
         discard_staged(inst, index);
-        notify_writer(inst, index, ((n/stream_width(inst, index)) as u32)<<4);
+        notify_writer(inst, index, ((n/queue_stride(inst, index)) as u32)<<4);
     } else { consume_bytes(inst, index, n); }
 }
 

@@ -13,6 +13,7 @@ import component.error;
 
 fn read_future(s: wrt::Store&, inst: ComponentInstance&, index: i64, mem: i64, ptr: u64) -> u32, ComponentError {
     let ch = inst.channels[index];
+    if inst.bindings.types[ch.ty-128].tag != 0x65 { return 0, canon_error("missing component stream adapter"); }
     if ch.consumed { return 0, canon_error("future already read"); }
     if !ch.ready { return if ch.writer == 0 { CHANNEL_DROPPED } else { CHANNEL_BLOCKED }, ComponentError {}; }
     if ch.value.ty != 0 {

@@ -97,7 +97,7 @@ fn poll_lift<H>(eng: wrt::Engine&, s: wrt::Store&, inst: ComponentInstance&, int
         let target = inst.waiting;
         inst.waiting = WaitTarget {};
         let code, err = poll_set_with(s, inst, target, true) { store, instance, slot, target_read =>
-            let _, error = deliver_future(eng,store,instance,slot,target_read.options,target_read.ptr,H);
+            let _, error = deliver_channel(eng,store,instance,slot,target_read.options,target_read.ptr,target_read.count,H);
             error
         };
         s.pause_after_host = false;
