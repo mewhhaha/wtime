@@ -9,6 +9,7 @@ struct ArmStoreEntries {
     external: const u64[:],
     costs: const u64[:],
     slots: const u32[:],
+    vectors: const u32[:],
     fuel_trap: i64,
     done: i64,
     frame: u32,
@@ -20,6 +21,36 @@ fn a64_slots(m: const wdec::Module&, start: i64, n: i64) -> i64 {
         if m.val_types[start+i].kind == wtype::ValKind.V128 { count += 1; }
     }
     return count;
+}
+
+// ABI 5 allocates scalar global slots at +256. Imported slots contain
+// pointers, while defined vectors have separate 16-byte aligned storage.
+fn arm_store_global_addr(a: A64Asm&, m: const wdec::Module&, vectors: const u32[:], i: u32, dest: u32) {
+    var offset = 256+i*8;
+    if vectors[i] != 0 { offset = vectors[i]; }
+    a64_mov_imm64(a,dest,offset);
+    a64_add_rr(a,true,dest,28,dest);
+    if i < m.imported_globals { a64_ldr64_uoff(a,dest,dest,0); }
+}
+
+fn arm_store_global(a: A64Asm&, m: const wdec::Module&, vectors: const u32[:], i: u32, write: bool) {
+    arm_store_global_addr(a,m,vectors,i,9);
+    if vectors[i] != 0 {
+        if write {
+            a64_emit(a,0x3cc106c0); // ldr q0,[x22],#16
+            a64_emit(a,0x3d800120); // str q0,[x9]
+        } else {
+            a64_emit(a,0x3dc00120); // ldr q0,[x9]
+            a64_sub_imm(a,true,22,22,16);
+            a64_emit(a,0x3d8002c0); // str q0,[x22]
+        }
+    } else if write {
+        a64_pop_x22(a,0);
+        a64_str64_uoff(a,0,9,0);
+    } else {
+        a64_ldr64_uoff(a,0,9,0);
+        a64_push_x22(a,0);
+    }
 }
 
 fn arm_store_descriptor(a: A64Asm&, memory: u32, dest: u32) {

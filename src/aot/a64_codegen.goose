@@ -226,6 +226,10 @@ fn a64_definitions(a: A64Asm&, m: const wdec::Module&, func_lbls: const i64[:], 
             var ins = m.insns[ip];
             if store {
                 if store.costs.len != 0 { a64_store_debit(a,store.costs[ip],store.fuel_trap); }
+                if ins.opcode == 0x23 || ins.opcode == 0x24 {
+                    arm_store_global(a,m,store.vectors,ins.a,ins.opcode == 0x24);
+                    continue;
+                }
                 if ins.opcode == 0x11 {
                     arm_store_indirect(a,m,m.subtypes[ins.a],store.slots[ins.a],store.done);
                     continue;

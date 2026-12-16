@@ -10,6 +10,7 @@ import tempfile
 CASES = (
     ("store_suite", "host_import_preserves_callee_saved_xmm8_13_across_c_abi"),
     ("store_suite", "wide_dynamic_callbacks_keep_simd_words_and_recover_after_a_trap"),
+    ("store_suite", "snapshot_restore_preserves_grown_imports_without_replaying_start"),
     ("store_suite", "interrupt_finite_compute_and_reuse_store"),
     ("store_suite", "interrupt_handle_preempts_infinite_wasm_loop_and_recovers"),
     ("security_host_boundary", "epoch_interruption_preempts_live_native_loop_and_blocks_until_raised"),
@@ -82,6 +83,36 @@ def functions(reference):
           (i32.store $b (i32.const 65536) (memory.size $b))
           (i32.add (i32.load $a (i32.const 0)) (i32.load $b (i32.const 65536)))))"""
 
+    yield "global_owner", "", """(module
+        (global $n (export "n") (mut i64) (i64.const 2))
+        (global $v (export "v") (mut v128) (v128.const i64x2 7 11))
+        (table (export "table") 1 funcref) (elem (i32.const 0) $read)
+        (func $read (result i64)
+          (i64.add (global.get $n) (i64x2.extract_lane 1 (global.get $v))))
+        (func (export "init") (global.set $n (i64.add (global.get $n) (i64.const 1)))))"""
+    yield "global_peer", """fn global_peer() {
+        let engine = default_engine();
+        let mut store = Store::new(&engine, ());
+        let owner = load(&engine, "global_owner");
+        let peer = load(&engine, "global_peer");
+        let inst = Instance::new(&mut store, &owner, &[]).unwrap();
+        let imports = ["n", "v", "table", "init"].map(|name| inst.get_export(&mut store, name).unwrap());
+        let client = Instance::new(&mut store, &peer, &imports).unwrap();
+        let run = client.get_typed_func::<(), i64>(&mut store, "run").unwrap();
+        assert_eq!(run.call(&mut store, ()).unwrap(), 14);
+        assert_eq!(run.call(&mut store, ()).unwrap(), 18);
+    }""", """(module
+        (type $read (func (result i64)))
+        (import "o" "n" (global $n (mut i64)))
+        (import "o" "v" (global $v (mut v128)))
+        (import "o" "table" (table 1 funcref))
+        (import "o" "init" (func $start))
+        (start $start)
+        (func (export "run") (result i64)
+          (call_indirect (type $read) (i32.const 0))
+          (global.set $n (i64.add (global.get $n) (i64.const 1)))
+          (global.set $v (i64x2.add (global.get $v) (v128.const i64x2 0 3)))))"""
+
     kinds = ["i32", "f32", "v128", "i64", "f64"] * 5
     types = " ".join(kinds)
     loads = " ".join(f"local.get {i}" for i in range(len(kinds)))
@@ -128,7 +159,7 @@ def adapter(reference):
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
-use wtime_aot_host::{Engine, Config, Instance, Caller, Collector, Store, Memory, MemoryType, OptLevel, Module, Trap, Linker, Extern, Val, ValType, StoreLimitsBuilder};
+use wtime_aot_host::{Engine, Config, Instance, Caller, Collector, Store, Memory, MemoryType, OptLevel, Module, Trap, Linker, Extern, Val, ValType, StoreLimitsBuilder, Rooted, EqRef};
 
 fn load(engine: &Engine, name: &str) -> Module {
     let dir = std::path::PathBuf::from(std::env::var_os("IMAGE_DIR").unwrap());
@@ -155,7 +186,7 @@ fn load(engine: &Engine, name: &str) -> Module {
     let inst = linker.instantiate(&mut store, &module).unwrap();
     let callback = inst.get_func(&mut store, "wide").unwrap();
     let args =""")
-        elif name in ("mixed_spills", "second_memory") or name.startswith("aggregate_linear_"):
+        elif "let module = load(" in body or name.startswith("aggregate_linear_") or name == "global_peer":
             pass
         elif name.startswith("short_guards"):
             body = body[:body.index("let step =")] + body[body.index("let mut config"):]

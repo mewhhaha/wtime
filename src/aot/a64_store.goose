@@ -75,12 +75,32 @@ fn arm_store_host(a: A64Asm&, m: const wdec::Module&, ty: wtype::SubTypeRec) {
     arm_store_restore(a,frame);
 }
 
-fn arm_store_initialize(a: A64Asm&, m: const wdec::Module&) -> bool {
+fn arm_store_initialize(a: A64Asm&, m: const wdec::Module&, entry: ArmStoreEntries) -> bool {
     arm_store_save(a,96);
     a64_mov_rr(a,true,28,0);
     let bounds = a64_new_label(a);
     let done = a64_new_label(a);
     let table_trap = a64_new_label(a);
+    for g,i in m.globals {
+        if g.init.len != 2 || g.ty.value.kind == wtype::ValKind.Ref { return false; }
+        let init = m.insns[g.init.start];
+        let index = m.imported_globals+(i as u32);
+        arm_store_global_addr(a,m,entry.vectors,index,9);
+        if init.opcode == 0x41 || init.opcode == 0x43 {
+            a64_mov_imm64(a,0,init.a);
+        } else if init.opcode == 0x42 || init.opcode == 0x44 {
+            a64_mov_imm64(a,0,init.u64_val);
+        } else if init.opcode == 0xfd0c {
+            a64_mov_imm64(a,0,init.u64_val);
+            a64_mov_imm64(a,1,init.u64_val2);
+        } else if init.opcode == 0x23 {
+            arm_store_global_addr(a,m,entry.vectors,init.a,10);
+            a64_ldr64_uoff(a,0,10,0);
+            if entry.vectors[index] != 0 { a64_ldr64_uoff(a,1,10,8); }
+        } else { return false; }
+        a64_str64_uoff(a,0,9,0);
+        if entry.vectors[index] != 0 { a64_str64_uoff(a,1,9,8); }
+    }
     for el in m.elements {
         if el.mode != wdec::SegmentModeKind.Active || el.offset_expr.len != 2 { return false; }
         let offset = m.insns[el.offset_expr.start];
@@ -117,7 +137,23 @@ fn arm_store_initialize(a: A64Asm&, m: const wdec::Module&) -> bool {
         a64_rodata(a,1,data);
         a64_copy(a,false,false);
     }
+    // Snapshot restore still initializes globals and segments. Only the
+    // start call is suppressed by the Store context's skip-start word.
     a64_mov_imm64(a,0,0);
+    if m.has_start {
+        a64_emit(a,0xb940e389); // ldr w9,[x28,#224]
+        a64_cmp(a,9,31,1,done);
+        if m.start_func < m.imported_funcs {
+            a64_ldr64_uoff(a,9,28,160);
+            a64_ldr64_uoff(a,9,9,m.start_func*8);
+            a64_ldr64_uoff(a,28,9,8);
+            a64_ldr64_uoff(a,9,9,0);
+            a64_emit(a,0xd63f0120);
+        } else {
+            a64_bl(a,entry.defs[m.start_func-m.imported_funcs]);
+        }
+        a64_mov_rr(a,false,0,16);
+    }
     a64_b(a,done);
     a64_bind(a,table_trap);
     a64_mov_imm64(a,0,3);
@@ -143,7 +179,7 @@ fn arm_store_pointer(a: A64Asm&, slot: u32, offset: i64) {
     a64_str64_uoff(a,1,0,slot);
 }
 
-fn arm_store_finish(a: A64Asm&, plan: const StorePlan&, metadata: i64, end: i64, init: i64,
+fn arm_store_finish(a: A64Asm&, plan: const StorePlan&, has_start: bool, metadata: i64, end: i64, init: i64,
                     defs: const i64[:], hosts: const i64[:], exports: const i64[:], elf: u8[>..]&) -> bool {
     while (a.rodata.len&3) != 0 { a.rodata.push(0); }
     let d = arm_store_table(a,defs);
@@ -163,7 +199,11 @@ fn arm_store_finish(a: A64Asm&, plan: const StorePlan&, metadata: i64, end: i64,
     }
     for i in a.ro_refs.len/2 { a.ro_refs[i*2+1] += STORE_RO as i64; }
     let entry = (a.words.len as u64)*4;
-    a64_mov_imm64(a,1,5);
+    // Low word is the ABI version, high word the Store feature flags.
+    var descriptor: u64 = 5;
+    if plan.threads { descriptor |= (4 as u64) << 32; }
+    if has_start { descriptor |= (8 as u64) << 32; }
+    a64_mov_imm64(a,1,descriptor);
     a64_str64_uoff(a,1,0,0);
     a64_mov_imm64(a,1,plan.ctx_bytes);
     a64_str64_uoff(a,1,0,8);
@@ -189,10 +229,14 @@ fn arm_store_finish(a: A64Asm&, plan: const StorePlan&, metadata: i64, end: i64,
 // Do not admit code paths that depend on the standalone process layout
 // or a Store service not yet implemented for this architecture.
 fn arm_store_admit(m: const wdec::Module&) -> bool {
-    if m.has_start || m.imported_funcs+m.functions.len > 4096 ||
-        m.imported_funcs+m.imported_memories != m.imports.len ||
-        m.memories.len+m.imported_memories > 4096 || m.globals.len != 0 || m.tables.len > 1 ||
+    if m.imported_funcs+m.functions.len > 4096 ||
+        m.imported_funcs+m.imported_memories+m.imported_globals+m.imported_tables != m.imports.len ||
+        m.memories.len+m.imported_memories > 4096 || m.tables.len+m.imported_tables > 1 ||
         m.tags.len != 0 || m.subtypes.len > 4096 { return false; }
+    for imp in m.imports {
+        if imp.kind == wdec::ImportKindTag.Table && imp.table_type.index_type != wtype::IndexType.I32 { return false; }
+        if imp.kind == wdec::ImportKindTag.Global && imp.global_type.value.kind == wtype::ValKind.Ref { return false; }
+    }
     for table in m.tables {
         if table.has_init || table.ty.index_type != wtype::IndexType.I32 { return false; }
     }
@@ -205,7 +249,7 @@ fn arm_store_admit(m: const wdec::Module&) -> bool {
     for ins in m.insns {
         let op = ins.opcode;
         if op <= 5 || (op >= 0x0b && op <= 0x11) || (op >= 0x1a && op <= 0x1c) ||
-           (op >= 0x20 && op <= 0x22) || (op >= 0x28 && op <= 0x40) ||
+           (op >= 0x20 && op <= 0x24) || (op >= 0x28 && op <= 0x40) ||
            (op >= 0x41 && op <= 0xc4) || op == 0xd2 || op == 0xd0 || op == 0xfc0a || op == 0xfc0b ||
            (op >= 0xfd00 && op <= 0xfdff) || (op >= 0xfa00 && op <= 0xfa13) { continue; }
         return false;
@@ -267,7 +311,7 @@ fn arm_store_emit(eng: wrt::Engine&, profile: StoreProfile, elf: u8[>..]&) -> bo
         if args > scratch { scratch = args; }
         if results > scratch { scratch = results; }
     }
-    let entry = ArmStoreEntries { defs, external, costs, plan.slots, fuel_trap, done, scratch+96 };
+    let entry = ArmStoreEntries { defs, external, costs, plan.slots, plan.vectors, fuel_trap, done, scratch+96 };
     let emitted = a64_definitions(a,m,bodies,debug,false,pgo,&entry);
     if !wtype::err_is_ok(emitted) { return false; }
     for trap,i in a.traps {
@@ -292,8 +336,8 @@ fn arm_store_emit(eng: wrt::Engine&, profile: StoreProfile, elf: u8[>..]&) -> bo
         arm_store_export(a,m,m.subtypes[id]);
     }
     let init = a.words.len*4;
-    if !arm_store_initialize(a,m) { return false; }
-    return arm_store_finish(a,plan,metadata,end,init,defs,hosts,exports,elf);
+    if !arm_store_initialize(a,m,entry) { return false; }
+    return arm_store_finish(a,plan,m.has_start,metadata,end,init,defs,hosts,exports,elf);
 }
 
 fn arm_store_precompile(raw: const u8[:], profile: StoreProfile, out: u8[>..]&, error: u8[>..]&,

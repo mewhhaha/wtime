@@ -2278,12 +2278,15 @@ short-guard case omits the x64 JNE sequence check. An additional variant
 of the Unix guard test uses 2,500 i64 locals in each recursive frame.
 
 These tests use the Rust loader, stack recovery, typed calls and callbacks.
-The adapter runs 11 cases with each producer, including a nine-vector
+The adapter runs 13 cases with each producer, including a nine-vector
 callback, 25 mixed values across an indirect call and Store memory budget
 checks with private and shared imports. The compiler reads live memory
 descriptors and delegates growth to the Store. It accepts one 32-bit table
-and direct and indirect calls. Coverage excludes start sections, globals,
-atomics, managed references, non-final types, continuations, async
+and direct and indirect calls. A pair of linked modules exercises a shared
+table, an imported start function and mutable integer and vector globals.
+The snapshot test confirms that restoring an instance skips the start call
+while retaining the grown imported memory. Coverage excludes extended
+global initializers, atomics, managed references, non-final types, continuations, async
 fuel refills, debug info and component bundles. Native ARM64 execution in
 a Goose host remains open.
 
