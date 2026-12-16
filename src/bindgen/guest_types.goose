@@ -48,21 +48,12 @@ fn abi_align(n: i64, alignment: i64) -> i64 { (n+alignment-1) & (0-alignment) }
 recursive fn guest_layout(doc: const wcomp::WitDoc&, scope: i64, ty: const u8[:], depth: i64 = 0) -> GuestLayout {
     var layout = GuestLayout {};
     if ty.len == 0 || depth > 48 { return layout; }
-    if wit_generic(ty, "list") || (depth > 0 && wit_generic(ty, "option")) {
+    if wit_generic(ty, "list") || wit_generic(ty, "option") {
         let element = type_arg(ty, 0);
         let item = guest_layout(doc, scope, element, depth+1);
         if item.flat == 0 || item.flags { return layout; }
         if ty[0] == 'l' { return GuestLayout { size: 8, align: 4, flat: 2, cleanup: true, owns: item.owns, .. }; }
         return GuestLayout { size: item.size+item.align, align: item.align, flat: item.flat+1, cleanup: item.cleanup, optional: true, owns: item.owns, .. };
-    }
-    if wit_generic(ty, "option") && primitive(ty[7..ty.len-1]) {
-        let inner = ty[7..ty.len-1];
-        layout.optional = true;
-        layout.cleanup = inner == "string";
-        layout.flat = if layout.cleanup { 3 } else { 2 };
-        layout.align = wcomp::canon_prim_align(inner) as i64;
-        layout.size = layout.align + (wcomp::canon_prim_size(inner) as i64);
-        return layout;
     }
     if guest_scalar(ty) {
         layout.flat = if ty == "string" { 2 } else { 1 };

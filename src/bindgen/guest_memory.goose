@@ -119,8 +119,11 @@ recursive fn lower_memory(out: u8[>..]&, doc: const wcomp::WitDoc&, scope: i64, 
             temp += 1;
             offset += info.size;
             var raw: u8[..4096] = "";
+            let by_ref = importing && !node.owns && (info.record || info.choice || info.optional || info.cleanup);
+            if by_ref { raw.append("(&"); }
             format(raw, "__wtime_mrec_", id, ".");
             memory_field(raw, wcomp::wit_str(doc, field.name));
+            if by_ref { raw.push(')'); }
             lower_memory(out, doc, node.members, item, rt, raw, pos, temp, importing, false, indent, target);
         }
     } else if node.choice {
@@ -157,10 +160,11 @@ recursive fn lower_memory(out: u8[>..]&, doc: const wcomp::WitDoc&, scope: i64, 
     } else { guest_write(out, rt, ty, value, dst, temp, spaces); }
 }
 
-// A negative source encodes a flat pair starting at slot -1-src.
+// A negative source supplies the two flat expressions of a list.
 // Other sources name pointers into an indirect result or list element.
 recursive fn lift_memory(out: u8[>..]&, expr: u8[>..]&, doc: const wcomp::WitDoc&, scope: i64,
-    ty: const u8[:], rt: const u8[:], src: i64, temp: i64&, indent: i64, target: i64) {
+    ty: const u8[:], rt: const u8[:], src: i64, temp: i64&, indent: i64, target: i64,
+    flat_ptr: const u8[:] = "", flat_len: const u8[:] = "") {
     var spaces: u8[..512] = "";
     for i in indent { spaces.push(' '); }
     let node = guest_layout(doc, scope, ty, 1);
@@ -169,11 +173,11 @@ recursive fn lift_memory(out: u8[>..]&, expr: u8[>..]&, doc: const wcomp::WitDoc
     let element = type_arg(ty, 0);
     let layout = guest_layout(doc, scope, element, 1);
     if wit_generic(ty, "list") {
-        var ptr: u8[..64] = "";
-        var length: u8[..64] = "";
+        var ptr: u8[..128] = "";
+        var length: u8[..128] = "";
         if src < 0 {
-            format(ptr, "__wtime_arg", -1-src);
-            format(length, "__wtime_arg", -src);
+            ptr.append(flat_ptr);
+            length.append(flat_len);
         } else {
             format(ptr, "__wtime_mlp_", temp);
             format(length, "__wtime_mll_", temp);

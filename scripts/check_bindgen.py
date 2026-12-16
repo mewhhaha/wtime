@@ -6,6 +6,58 @@ import subprocess
 import tempfile
 
 
+def execute_variant(tmp, source):
+    """Call an export which forwards four joined payloads to its host import."""
+    (tmp / "variant.rs").write_bytes(source + b"""
+struct Forward;
+impl api::Guest for Forward {
+    fn test(obj: api::Msg) -> api::Msg { api::test(obj) }
+}
+export!(Forward);
+""")
+    subprocess.run(["rustc", "--edition=2024", "--target=wasm32-unknown-unknown", "--crate-type=cdylib",
+                    "-O", "variant.rs", "-o", "variant.wasm"], cwd=tmp, check=True, timeout=90)
+    subprocess.run(["node", "-e", r"""
+const assert = require("node:assert/strict");
+const wasm = new WebAssembly.Module(require("node:fs").readFileSync("variant.wasm"));
+const text = Buffer.from("Goose 🪿");
+let expected;
+function stringArg() {
+    const ptr = guest.cabi_realloc(0, 0, 1, text.length);
+    new Uint8Array(guest.memory.buffer, ptr, text.length).set(text);
+    return ptr;
+}
+const guest = new WebAssembly.Instance(wasm, { api: { test(tag, bits, len, ret) {
+    assert.equal(tag, expected[0]);
+    if (tag === 2) {
+        assert.deepEqual(Buffer.from(guest.memory.buffer, Number(bits), len), text);
+        // Return a new owned string. The argument belongs to the caller.
+        bits = BigInt(stringArg());
+    } else {
+        assert.equal(bits, expected[1]);
+        assert.equal(len, 0);
+    }
+    const view = new DataView(guest.memory.buffer);
+    view.setUint8(ret, tag);
+    view.setBigInt64(ret+8, bits, true);
+    if (tag === 2) view.setUint32(ret+12, len, true);
+}}}).exports;
+for (let i=0; i<10; i++) {
+    for (const [tag, bits] of [[0, 0xfffffff9n], [1, -3n], [2, BigInt(stringArg())], [3, 0x7ff8000012345678n]]) {
+        expected = [tag, bits];
+        const ret = guest["api#test"](tag, bits, tag === 2 ? text.length : 0);
+        const v = new DataView(guest.memory.buffer);
+        assert.equal(v.getUint8(ret), tag);
+        if (tag === 2) {
+            assert.deepEqual(Buffer.from(guest.memory.buffer, v.getUint32(ret+8,true), v.getUint32(ret+12,true)), text);
+        } else if (tag === 0) assert.equal(v.getInt32(ret+8,true), -7);
+        else assert.equal(v.getBigInt64(ret+8,true), bits);
+        guest["cabi_post_api#test"](ret);
+    }
+}
+"""], cwd=tmp, check=True, timeout=30)
+
+
 def execute_guest(tmp, source):
     (tmp / "guest.rs").write_bytes(source + b"""
 struct Example;
@@ -259,6 +311,30 @@ def main():
             export one: func(v: rights) -> rights;
         }"""
     options = ["demo.wit", "--world", "cli-world", "--async-exports"]
+    # Both directions share a signature, including the 16-slot spill boundary.
+    for name, definition in {
+        "deep": "record item { id: u64, text: string } record msg { data: item, seen: bool }",
+        "number": "variant msg { no, number(u64), text(string) }",
+        "negative": "variant msg { a(s32), b(f32) }",
+        "cast": "variant msg { a(f32), b(f64), c(s32), d(u64), e(list<u32>) }",
+        "tree": "record pair { a: f64, b: option<string> } variant choice { start, go(pair), stop(f32) } record msg { a: choice, tail: u32 }",
+        "wide": "record item { a: u32, b: f32, c: f64 } record msg { f0: item, f1: item, f2: item, f3: item, f4: item, f5: item }",
+        "inner": "record item { id: u64, text: string } record msg { x: option<item> }",
+        "empty": "variant msg { a, b, c }",
+        "opts": "record msg { x: option<option<u64>> }",
+        "result": "record msg { x: result<u32,string> }",
+        "list": "variant msg { a(list<u8>), b(f64), c(s64) }",
+        "many": "variant msg { a(s32), b(u64), c(string), d(f64) }",
+        "floats": "variant msg { a(f32), b(f32) }",
+        "nested": "variant val { i(s32), f(f32) } variant msg { x(val), y(string) }",
+        "single": "record a { n: u64 } record msg { v: a }",
+        "res": "resource counter; record inner { x: own<counter>, y: string } record msg { v: inner }",
+        "cap": "record item { a: u32, b: f32, c: f64, d: u64 } record msg { f0: item, f1: item, f2: item, f3: item }",
+        "alias": "record item { x: string } variant msg { x(item), y(f64) }",
+    }.items():
+        guest["flat-" + name] = (f"interface api {{ {definition} test: func(obj: msg) -> msg; }} "
+                                "world app { import api; export api; }")
+
     cases = [[], ["--help"], ["--version"], ["-V"], ["-h"], ["--bogus"],
              ["--world"], ["--module-prefix"], ["-o"], ["--output"],
              ["demo.wit", "extra.wit"], ["missing.wit"], ["demo.wit", "--world", "missing"],
@@ -345,6 +421,14 @@ def main():
             if rust == goose and rust[0] in (0, 1, 2):
                 if args.guest_execution and argv == ["roundtrip.wit", "--guest"]:
                     execute_guest(tmp, goose[1])
+                if argv and argv[0].startswith("flat-") and argv[0].endswith(".wit"):
+                    assert goose[0] == 0, goose[2]
+                    if args.guest_execution:
+                        (tmp / "flat.rs").write_bytes(goose[1])
+                        subprocess.run(["rustc", "--edition=2024", "-Dwarnings", "--target=wasm32-unknown-unknown",
+                                        "--crate-type=lib", "--emit=metadata", "flat.rs"], cwd=tmp, check=True, timeout=90)
+                        if argv[0] == "flat-many.wit":
+                            execute_variant(tmp, goose[1])
                 if args.component_host and goose[0] == 0 and "--guest" not in argv and "--derive-serde" not in argv and not argv[0].startswith("-"):
                     library = args.component_host.resolve(strict=True)
                     source = tmp / "bindings.rs"
