@@ -23,6 +23,37 @@ GROW = """(module
     (call $exit (i32.load (i32.const 12)))))"""
 
 
+SEGMENTS = """(module
+  (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+  (type $t (func (result i32)))
+  (memory (export "memory") 1)
+  (table 1 4 funcref)
+  (func $answer (type $t) i32.const 16 i32.load8_u)
+  (elem $e func $answer)
+  (data $d "*")
+  (func (export "_start")
+    i32.const 16 i32.const 0 i32.const 1 memory.init $d data.drop $d
+    i32.const 0 i32.const 0 i32.const 1 table.init $e elem.drop $e
+    i32.const 0 table.get 0 i32.const 3 table.grow 0 i32.const 1 i32.ne if unreachable end
+    ref.null func i32.const 1 table.grow 0 i32.const -1 i32.ne if unreachable end
+    i32.const 0 ref.null func i32.const 3 table.fill 0
+    i32.const 3 call_indirect (type $t) call $exit))"""
+
+
+ATOMIC = """(module
+  (memory (export "memory") 1 1 shared)
+  (func (export "_start")
+    i32.const 0 i32.const 7 i32.atomic.store8
+    i32.const 0 i64.const 263 i64.const 10 i64.atomic.rmw8.cmpxchg_u
+    i64.const 7 i64.ne if unreachable end
+    i32.const 0 i64.const 10 i64.const 1000000 memory.atomic.wait64
+    i32.const 2 i32.ne if unreachable end
+    i32.const 0 i32.const 7 i64.const -1 memory.atomic.wait32
+    i32.const 1 i32.ne if unreachable end
+    i32.const 0 i32.const -1 memory.atomic.notify if unreachable end
+    i32.const 0 i32.atomic.load i32.const 10 i32.ne if unreachable end))"""
+
+
 MOUNT = """(module
   (import "wasi_snapshot_preview1" "path_open"
     (func $open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
@@ -60,7 +91,7 @@ def main():
         def check(name, flags, src, status, stdout=b"", diagnostic=None):
             if isinstance(src, str):
                 wasm = Path(td) / f"{name}.wasm"
-                subprocess.run(["wat2wasm", "-", "-o", wasm], input=src.encode(), check=True)
+                subprocess.run(["wat2wasm", "--enable-threads", "-", "-o", wasm], input=src.encode(), check=True)
             else:
                 wasm = src
             for host in (rust, goose):
@@ -79,6 +110,9 @@ def main():
         for name, flags in FLAGS.items():
             check(name, flags, INPUTS / "p1.wasm", 7, b"hello-cwasm-p1\n")
         check("fuel-limit", ["--fuel", "13"], INPUTS / "p1.wasm", 1, diagnostic=b"out of fuel")
+        check("atomic", [], ATOMIC, 0)
+        check("segments", [], SEGMENTS, 42)
+        check("segments-fuel", ["--fuel", "1000"], SEGMENTS, 42)
         check("grow", [], GROW, 4, b"arm\n")
         check("epoch-loop", ["--epoch-ms", "100"], '(module (func (export "_start") (loop br 0)))',
               1, diagnostic=b"interrupted")

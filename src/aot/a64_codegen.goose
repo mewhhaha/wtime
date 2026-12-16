@@ -23,6 +23,7 @@ import aot.a64_pgo;
 import aot.a64_host;
 import aot.a64_tables;
 import aot.a64_segments;
+import aot.a64_atomic;
 import aot.a64_library;
 import aot.library;
 
@@ -231,7 +232,22 @@ fn a64_definitions(a: A64Asm&, m: const wdec::Module&, func_lbls: const i64[:], 
                     continue;
                 }
                 if ins.opcode == 0x11 {
-                    arm_store_indirect(a,m,m.subtypes[ins.a],store.slots[ins.a],store.done);
+                    arm_store_indirect(a,m,m.subtypes[ins.a],store.slots[ins.a],ins.b,store.done);
+                    continue;
+                }
+                if (ins.opcode>>8) == 0xfe { arm_store_atomic(a,m,ins); continue; }
+                if ins.opcode == 0x14 {
+                    // Validation already established the call_ref signature.
+                    a64_pop_x22(a,9);
+                    a64_cmp(a,9,31,0,a.traps[4]);
+                    a64_spec_barrier(a);
+                    arm_store_invoke(a,m,m.subtypes[ins.a],-1,store.done);
+                    continue;
+                }
+                if ins.opcode == 0xd2 {
+                    a64_ldr64_uoff(a,0,28,160);
+                    a64_ldr64_uoff(a,0,0,ins.a*8);
+                    a64_push_x22(a,0);
                     continue;
                 }
             }

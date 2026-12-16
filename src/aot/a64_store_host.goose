@@ -2,6 +2,33 @@ namespace waot;
 
 import aot.a64_asm;
 import aot.a64_store_abi;
+import aot.a64_store_wait;
+
+// table_grow(StoreState*, descriptor, initial, delta). The resident
+// host reserves the full capacity, so the descriptor stays in place.
+fn a64_resident_table_grow(a: A64Asm&) {
+    let full = a64_new_label(a);
+    let fill = a64_new_label(a);
+    let done = a64_new_label(a);
+    a64_emit(a,0xb9400820); // ldr w0,[x1,#8]
+    a64_emit(a,0xb9400c25); // ldr w5,[x1,#12]
+    a64_sub_rr(a,true,5,5,0);
+    a64_cmp(a,3,5,8,full);
+    a64_cmp(a,3,31,0,done);
+    a64_add_rr(a,true,5,0,3);
+    a64_emit(a,0xb9000825); // str w5,[x1,#8]
+    a64_ldr64_uoff(a,4,1,0);
+    a64_emit(a,0x8b000c84); // add x4,x4,x0,lsl #3
+    a64_bind(a,fill);
+    a64_emit(a,0xf8008482); // str x2,[x4],#8
+    a64_sub_imm(a,true,3,3,1);
+    a64_cmp(a,3,31,1,fill);
+    a64_bind(a,done);
+    a64_ret(a);
+    a64_bind(a,full);
+    a64_mov_imm64(a,0,0xffffffffffffffff);
+    a64_ret(a);
+}
 
 // Only reachable from the private runner's process helper. The Store
 // frame holds two saved SPs. Park on the guest stack so a callback can
@@ -32,6 +59,17 @@ fn a64_store_switch(a: A64Asm&, trap: i64) {
         a64_mov_imm64(a,10,0xffffffffffffffff-(i as u64));
         a64_b(a,park);
         a64_bind(a,skip);
+        a64_str64_uoff(a,9,0,slot);
+    }
+    let services: u32[3] = [176,152,160];
+    for slot in services {
+        let ready = a64_new_label(a);
+        a64_emit(a,0x10000049); // adr x9, .+8
+        a64_b(a,ready);
+        if slot == 176 { a64_resident_table_grow(a); }
+        else if slot == 152 { a64_resident_wait(a); }
+        else { a64_resident_notify(a); }
+        a64_bind(a,ready);
         a64_str64_uoff(a,9,0,slot);
     }
     a64_ldr64_uoff(a,9,0,288);

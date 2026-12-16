@@ -6,6 +6,7 @@ import decode.module;
 import validate.subtype;
 import aot.a64_asm;
 import aot.a64_host;
+import aot.a64_store_abi;
 import aot.table_refs;
 
 // X24 points to the table descriptors. Each stores the base, length
@@ -58,15 +59,28 @@ fn a64_tables(a: A64Asm&, m: const wdec::Module&, trap: i64, library: bool) -> b
     return true;
 }
 
+// Standalone descriptors have 64-bit lengths. Store instances contain
+// pointers to live descriptors with adjacent 32-bit length and capacity.
+fn a64_table_field(a: A64Asm&, rd: u32, index: u32, length: bool) {
+    if a.store_memory {
+        arm_store_table_descriptor(a,index,rd);
+        if length { a64_emit(a,0xb9400800|(rd<<5)|rd); }
+        else { a64_ldr64_uoff(a,rd,rd,0); }
+    } else {
+        a64_ldr64_uoff(a,rd,24,index*24+(if length { 8 } else { 0 }));
+    }
+}
+
 fn a64_table_access(a: A64Asm&, m: const wdec::Module&, index: u32, store: bool, trap: i64) {
     if store { a64_pop_x22(a,1); }
     a64_pop_x22(a,0);
-    if m.tables[index].ty.index_type == wtype::IndexType.I32 { a64_mov_rr(a,false,0,0); }
-    a64_ldr64_uoff(a,2,24,index*24+8);
+    let ty,_ = wdec::mod_table_type(m,index);
+    if ty.index_type == wtype::IndexType.I32 { a64_mov_rr(a,false,0,0); }
+    a64_table_field(a,2,index,true);
     a64_cmp(a,0,2,2,trap);
     a64_checked_index(a,0,3); // lo
     a64_spec_barrier(a);
-    a64_ldr64_uoff(a,2,24,index*24);
+    a64_table_field(a,2,index,false);
     a64_emit(a,0xD37DF000); // lsl x0,x0,#3
     a64_add_rr(a,true,0,2,0);
     if store { a64_str64_uoff(a,1,0,0); }

@@ -2380,23 +2380,34 @@ intervening stack pages for large frames.
 Use `scripts/check_store_targets.py --arm-compiler` with the bootstrapped
 `test_arm_store.elf` to add both ARM64 targets. The
 [recovery adapter](../scripts/check_arm_store.py) uses `--prepare` on
-Linux x64 with WABT and `--execute` with the reference host library on
+Linux x64 with WABT 1.0.42 and `--execute` with the reference host library on
 ARM64. It extracts the original WAT, changes module construction to read
 the fixture or its trusted image and retains the host assertions. The
 short-guard case omits the x64 JNE sequence check. An additional variant
 of the Unix guard test uses 2,500 i64 locals in each recursive frame.
 
 These tests use the Rust loader, stack recovery, typed calls and callbacks.
-The adapter runs 13 cases with each producer, including a nine-vector
+The adapter runs 18 cases with each producer, including a nine-vector
 callback, 25 mixed values across an indirect call and Store memory budget
 checks with private and shared imports. The compiler reads live memory
-descriptors and delegates growth to the Store. It accepts one 32-bit table
-and direct and indirect calls. A pair of linked modules exercises a shared
+descriptors and delegates growth to the Store. It accepts multiple
+32-bit and 64-bit funcref tables, direct and indirect calls and `call_ref`.
+The compiler stores each passive payload once and looks up function
+references through the current instance at initialization. Tests drop the
+same segment twice, initialize a second instance, copy overlapping slots
+and trap on a table index of 2³². A pair of linked modules exercises a shared
 table, an imported start function and mutable integer and vector globals.
 The snapshot test confirms that restoring an instance skips the start call
 while retaining the grown imported memory. Coverage excludes extended
-global initializers, atomics, managed references, non-final types, continuations, async
+global initializers, managed references, non-final types, continuations, async
 fuel refills, debug info and component bundles.
+
+The ARM64 atomic tests use the original `aarch64_store_cdylib_threads_atomics_and_disasm`
+builder from Rust, check the six instruction families with `llvm-objdump`
+and invoke the exported function before and after two traps. A second
+module checks the return value and the stored bytes for every RMW width.
+The compiler uses exclusive load and store pairs for updates and delegates
+wait and notify to the owning Store.
 
 #### ARM64 Preview 1 commands
 
@@ -2414,8 +2425,16 @@ Run `python3 -B scripts/check_arm_command.py "$RUST_WASI_RUN" build/wtime-wasi-r
 with WABT on ARM64. For emulation on x64, add
 `--qemu "$QEMU_AARCH64" --sysroot "$ARM_SYSROOT"`. Both binaries must
 target Linux ARM64. The comparison checks the 13/14 fuel boundary, a
-deadline in a loop, memory growth, a read-only mount, stack exhaustion
+deadline in a loop, memory growth, passive segments and table growth with
+and without fuel, a read-only mount, stack exhaustion
 and bounds traps. The last two use explicit checks in emitted code.
+The Linux host provides a queue shared by wait32 and wait64. Run
+`test_arm_store.elf --allow-files / -- --wait-library images/libqueue.so`
+on the compiler host, then compile `tests/fixtures/aot/arm_wait.c` with
+`cc -pthread -Limages -lqueue` on Linux ARM64 and add the images directory
+to `LD_LIBRARY_PATH` when running the result. The driver uses two host
+threads and separate Store frames to check FIFO order, timeout and reuse.
+
 Signal recovery, the wider embedding API and precompiled input in the
 Goose ARM64 host remain open.
 

@@ -61,6 +61,24 @@ fn arm_store_descriptor(a: A64Asm&, memory: u32, dest: u32) {
     }
 }
 
+fn arm_store_table_descriptor(a: A64Asm&, table: u32, reg: u32) {
+    a64_ldr64_uoff(a,reg,28,200);
+    a64_ldr64_uoff(a,reg,reg,table*8);
+}
+
+// StoreState handles memory and table growth and atomic waits and
+// notifications. Preserve the high halves of the SIMD registers.
+fn arm_store_service(a: A64Asm&, slot: u32, wide: bool) {
+    a64_ldr64_uoff(a,0,28,144);
+    a64_ldr64_uoff(a,9,0,slot);
+    a64_frame(a,128,true);
+    arm_store_vectors(a,0,true);
+    a64_emit(a,0xd63f0120);
+    arm_store_vectors(a,0,false);
+    a64_frame(a,128,false);
+    if !wide { a64_mov_rr(a,false,0,0); }
+}
+
 fn arm_store_pages(a: A64Asm&, op: u16, wide: bool, shift: u8, memory: u32) {
     arm_store_descriptor(a,memory,1);
     if op == 0x40 {
@@ -68,14 +86,7 @@ fn arm_store_pages(a: A64Asm&, op: u16, wide: bool, shift: u8, memory: u32) {
         // limits, update aliases, and charge the aggregate memory budget.
         a64_pop_x22(a,2);
         if !wide { a64_mov_rr(a,false,2,2); }
-        a64_ldr64_uoff(a,0,28,144);
-        a64_ldr64_uoff(a,9,0,144);
-        a64_frame(a,128,true);
-        arm_store_vectors(a,0,true);
-        a64_emit(a,0xd63f0120);
-        arm_store_vectors(a,0,false);
-        a64_frame(a,128,false);
-        if !wide { a64_mov_rr(a,false,0,0); }
+        arm_store_service(a,144,wide);
     } else {
         a64_ldr64_uoff(a,0,1,8);
         a64_mov_imm64(a,2,shift);
@@ -263,11 +274,11 @@ fn arm_store_invoke(a: A64Asm&, m: const wdec::Module&, ty: wtype::SubTypeRec, i
 
 // A table slot is a StoreFuncRef, not a local function ordinal.
 // Final types use the Store's canonical type ID, including across instances.
-fn arm_store_indirect(a: A64Asm&, m: const wdec::Module&, ty: wtype::SubTypeRec, slot: u32, done: i64) {
+fn arm_store_indirect(a: A64Asm&, m: const wdec::Module&, ty: wtype::SubTypeRec, slot: u32, table: u32, done: i64) {
     a64_pop_x22(a,10);
-    a64_mov_rr(a,false,10,10);
-    a64_ldr64_uoff(a,9,28,200);
-    a64_ldr64_uoff(a,9,9,0);
+    let tt,_ = wdec::mod_table_type(m,table);
+    if tt.index_type == wtype::IndexType.I32 { a64_mov_rr(a,false,10,10); }
+    arm_store_table_descriptor(a,table,9);
     a64_emit(a,0xb940092b); // ldr w11,[x9,#8]
     a64_cmp(a,10,11,2,a.traps[3]);
     a64_checked_index(a,10,3);

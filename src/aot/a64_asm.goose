@@ -41,6 +41,8 @@ root struct A64Asm {
     platform_call: i64 = -1,
     spectre: bool = false,
     store_memory: bool = false,
+    store_drop_base: u32 = 0,
+    segment_offsets: i64[>..] = [],
     extra_base: u32 = 80,
     profile_base: u32 = 976,
     memory_trap: i64 = -1,
@@ -223,9 +225,13 @@ fn a64_bcond(a: A64Asm&, cond: u8, lbl: i64) {
 // Position-independent addresses for data in the next ELF segment.
 // ADD uses the low 12 bits. ADRP uses the distance in 4 KiB pages.
 fn a64_rodata(a: A64Asm&, rd: u32, data: const u8[:]) {
-    a.ro_refs.push(a.words.len);
-    a.ro_refs.push(a.rodata.len);
+    a64_rodata_at(a,rd,a.rodata.len);
     a.rodata.append(data);
+}
+
+fn a64_rodata_at(a: A64Asm&, rd: u32, offset: i64) {
+    a.ro_refs.push(a.words.len);
+    a.ro_refs.push(offset);
     a64_emit(a,0x90000000 | rd);
     a64_add_imm(a,true,rd,rd,0);
 }

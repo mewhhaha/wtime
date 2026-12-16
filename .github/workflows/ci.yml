@@ -218,15 +218,19 @@ jobs:
           python3 -B scripts/check_corpus_counts.py
           python3 -B scripts/check_reports.py --locked
 
-      - name: Compare the C API and native scalar and SIMD instructions with Rust v0.15.0
-        env:
-          RUSTUP_TOOLCHAIN: 1.99.0
+      - &wabt
+        name: Install WABT with table64 support
         run: |
           # table_init64 needs WABT with table64 support.
           curl -fsSL https://github.com/WebAssembly/wabt/releases/download/1.0.42/wabt-1.0.42-linux-x64.tar.gz -o "$RUNNER_TEMP/wabt.tar.gz"
           echo "84895407a6bbb80e918f33b16b2fb2206021c150b6bc9ff6f761263a745ab131  $RUNNER_TEMP/wabt.tar.gz" | sha256sum --check
           tar -xzf "$RUNNER_TEMP/wabt.tar.gz" -C "$RUNNER_TEMP" wabt-1.0.42/bin/{wast2json,wat2wasm}
-          export PATH="$RUNNER_TEMP/wabt-1.0.42/bin:$PATH"
+          echo "$RUNNER_TEMP/wabt-1.0.42/bin" >> "$GITHUB_PATH"
+
+      - name: Compare the C API and native scalar and SIMD instructions with Rust v0.15.0
+        env:
+          RUSTUP_TOOLCHAIN: 1.99.0
+        run: |
           reference=.cache/rust-oracle/tools/wtime-aot
           (cd "$reference" && cargo build --locked --bin wtime-aot)
           python3 -B scripts/check_standalone.py --oracle "$reference/target/debug/wtime-aot" \
@@ -302,7 +306,7 @@ jobs:
           ref: 6946bfe6b63949d66119a1a79d64292728c56496
           path: reference
           persist-credentials: false
-      - run: sudo apt-get update && sudo apt-get install -y wabt
+      - *wabt
       - run: |
           goosew src/test_store_compile.goose --target wasm-direct --wasm-memory64 --wasm-max-pages 1048576 -O2 -o compiler.wasm
           "$HOME/.local/opt/prev-wtime/wtime-aot" compiler.wasm --backend x64 -o compiler.elf
@@ -313,6 +317,7 @@ jobs:
           chmod +x arm-compiler.elf
           python3 -B scripts/check_store_targets.py --arm-compiler ./arm-compiler.elf x86_64-linux images
           python3 -B scripts/check_arm_store.py --prepare ./arm-compiler.elf reference images
+          ./arm-compiler.elf --allow-files / -- --wait-library images/libqueue.so
           python3 -B scripts/build.py --backend aarch64 --target wtime-wasi-run --wtime-aot "$HOME/.local/opt/prev-wtime/wtime-aot"
           cp build/wtime-wasi-run.host.elf images/
           python3 -B scripts/build.py --windows --wtime-aot "$HOME/.local/opt/prev-wtime/wtime-aot"
@@ -401,6 +406,8 @@ jobs:
         run: |
           sudo apt-get update && sudo apt-get install -y wabt
           cargo +1.99.0 build --locked --manifest-path reference/tools/wtime-wasi-host/Cargo.toml --bin wtime-wasi-run
+          cc -pthread tests/fixtures/aot/arm_wait.c -Limages -lqueue -o images/arm_wait
+          LD_LIBRARY_PATH="$PWD/images" images/arm_wait
           chmod +x images/wtime-wasi-run.host.elf
           python3 -B scripts/check_arm_command.py reference/tools/wtime-wasi-host/target/debug/wtime-wasi-run images/wtime-wasi-run.host.elf
       - name: Replay interrupt, host trap and guard recovery tests

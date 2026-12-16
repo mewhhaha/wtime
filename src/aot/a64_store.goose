@@ -15,6 +15,7 @@ import aot.guest_dwarf;
 import aot.pgo;
 import aot.serialized;
 import aot.store_encode;
+import aot.store_layout;
 import aot.store_object;
 import aot.a64_asm;
 import aot.a64_store_abi;
@@ -101,19 +102,37 @@ fn arm_store_initialize(a: A64Asm&, m: const wdec::Module&, entry: ArmStoreEntri
         a64_str64_uoff(a,0,9,0);
         if entry.vectors[index] != 0 { a64_str64_uoff(a,1,9,8); }
     }
+    // Fill each defined table before applying active element segments.
+    for table,i in m.tables {
+        if !table.has_init || table.ty.limits.min == 0 { continue; }
+        if table.init.len != 2 { return false; }
+        let init = m.insns[table.init.start];
+        if init.opcode == 0xd0 { continue; }
+        if init.opcode != 0xd2 { return false; }
+        arm_store_table_descriptor(a,m.imported_tables+(i as u32),9);
+        a64_ldr64_uoff(a,9,9,0);
+        a64_ldr64_uoff(a,10,28,160);
+        a64_ldr64_uoff(a,10,10,init.a*8);
+        a64_mov_imm64(a,11,table.ty.limits.min);
+        let fill = a64_new_label(a);
+        a64_bind(a,fill);
+        a64_emit(a,0xf800852a); // str x10,[x9],#8
+        a64_sub_imm(a,true,11,11,1);
+        a64_cmp(a,11,31,1,fill);
+    }
     for el in m.elements {
-        if el.mode != wdec::SegmentModeKind.Active || el.offset_expr.len != 2 { return false; }
+        if el.mode != wdec::SegmentModeKind.Active { continue; }
+        if el.offset_expr.len != 2 { return false; }
         let offset = m.insns[el.offset_expr.start];
-        if offset.opcode != 0x41 { return false; }
-        a64_ldr64_uoff(a,9,28,200);
-        a64_ldr64_uoff(a,9,9,0);
+        if offset.opcode != 0x41 && offset.opcode != 0x42 { return false; }
+        let start = if offset.opcode == 0x41 { offset.a as u64 } else { offset.u64_val };
+        arm_store_table_descriptor(a,el.table_idx,9);
         a64_emit(a,0xb940092a); // ldr w10,[x9,#8]
-        a64_mov_imm64(a,11,(offset.a as u64)+(el.items_len as u64));
-        a64_cmp(a,11,10,8,table_trap);
-        a64_spec_barrier(a);
+        a64_mov_imm64(a,11,start);
+        a64_mov_imm64(a,12,el.items_len as u64);
+        a64_range(a,11,12,table_trap,10);
         a64_ldr64_uoff(a,9,9,0);
-        a64_mov_imm64(a,10,(offset.a as u64)*8);
-        a64_add_rr(a,true,9,9,10);
+        a64_emit(a,0x8b0b0d29); // add x9,x9,x11,lsl #3
         a64_ldr64_uoff(a,10,28,160);
         for j in el.items_len {
             let expr = m.elem_exprs[el.items_start+j];
@@ -127,7 +146,8 @@ fn arm_store_initialize(a: A64Asm&, m: const wdec::Module&, entry: ArmStoreEntri
         }
     }
     for d in m.data {
-        if d.mode != wdec::SegmentModeKind.Active || d.offset_expr.len != 2 { return false; }
+        if d.mode != wdec::SegmentModeKind.Active { continue; }
+        if d.offset_expr.len != 2 { return false; }
         let offset = m.insns[d.offset_expr.start];
         if offset.opcode != 0x41 && offset.opcode != 0x42 { return false; }
         let data = wdec::mod_slice(m,d.bytes);
@@ -231,14 +251,14 @@ fn arm_store_finish(a: A64Asm&, plan: const StorePlan&, has_start: bool, metadat
 fn arm_store_admit(m: const wdec::Module&) -> bool {
     if m.imported_funcs+m.functions.len > 4096 ||
         m.imported_funcs+m.imported_memories+m.imported_globals+m.imported_tables != m.imports.len ||
-        m.memories.len+m.imported_memories > 4096 || m.tables.len+m.imported_tables > 1 ||
+        m.memories.len+m.imported_memories > 4096 || m.tables.len+m.imported_tables > 4096 ||
         m.tags.len != 0 || m.subtypes.len > 4096 { return false; }
     for imp in m.imports {
-        if imp.kind == wdec::ImportKindTag.Table && imp.table_type.index_type != wtype::IndexType.I32 { return false; }
+        if imp.kind == wdec::ImportKindTag.Table && !store_function_ref(m,imp.table_type.element.heap) { return false; }
         if imp.kind == wdec::ImportKindTag.Global && imp.global_type.value.kind == wtype::ValKind.Ref { return false; }
     }
     for table in m.tables {
-        if table.has_init || table.ty.index_type != wtype::IndexType.I32 { return false; }
+        if !store_function_ref(m,table.ty.element.heap) { return false; }
     }
     for t in m.subtypes {
         if !t.final_ || t.has_super || t.comp_kind != wtype::CompositeKind.Func || t.len1 > 64 || t.len2 > 64 { return false; }
@@ -248,9 +268,10 @@ fn arm_store_admit(m: const wdec::Module&) -> bool {
     }
     for ins in m.insns {
         let op = ins.opcode;
-        if op <= 5 || (op >= 0x0b && op <= 0x11) || (op >= 0x1a && op <= 0x1c) ||
-           (op >= 0x20 && op <= 0x24) || (op >= 0x28 && op <= 0x40) ||
-           (op >= 0x41 && op <= 0xc4) || op == 0xd2 || op == 0xd0 || op == 0xfc0a || op == 0xfc0b ||
+        if op <= 5 || (op >= 0x0b && op <= 0x11) || op == 0x14 || (op >= 0x1a && op <= 0x1c) ||
+           (op >= 0x20 && op <= 0x26) || (op >= 0x28 && op <= 0xc4) ||
+           (op >= 0xd0 && op <= 0xd2) || (op >= 0xfc08 && op <= 0xfc11) ||
+           (op >= 0xfe00 && op <= 0xfe03) || (op >= 0xfe10 && op <= 0xfe4e) ||
            (op >= 0xfd00 && op <= 0xfdff) || (op >= 0xfa00 && op <= 0xfa13) { continue; }
         return false;
     }
@@ -260,7 +281,7 @@ fn arm_store_admit(m: const wdec::Module&) -> bool {
 fn arm_store_emit(eng: wrt::Engine&, profile: StoreProfile, elf: u8[>..]&, resident: bool) -> bool {
     let m = eng.pool;
     if !arm_store_admit(m) { return false; }
-    var a = A64Asm { store_memory: true, spectre: profile.spectre, .. };
+    var a = A64Asm { spectre: profile.spectre, store_memory: true, store_drop_base: store_drop_base(m), .. };
     var plan = StorePlan { canon_count: eng.canonical_parents.len as u32, .. };
     plan.slots.append(eng.canonical_ids);
     if !encode_store_metadata(m,plan,a.rodata,false) || plan.gc || plan.exceptions ||

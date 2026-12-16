@@ -138,19 +138,176 @@ def functions(reference):
         assert_eq!(format!("{inputs:?}"), format!("{out:?}"));
     }""", wat
 
+    yield "passive", """fn passive() {
+        let engine = default_engine();
+        let mut store = Store::new(&engine, ());
+        let module = load(&engine, "passive");
+        let first = Instance::new(&mut store, &module, &[]).unwrap();
+        let other = Instance::new(&mut store, &module, &[]).unwrap();
+        for inst in [first, other] {
+            let init = inst.get_typed_func::<i32, i32>(&mut store, "init").unwrap();
+            let drop = inst.get_typed_func::<(), ()>(&mut store, "drop").unwrap();
+            let table = inst.get_typed_func::<i32, i32>(&mut store, "table").unwrap();
+            assert!(init.call(&mut store, 4).is_err());
+            assert_eq!(init.call(&mut store, 2).unwrap(), 0x6362);
+            assert!(table.call(&mut store, 3).is_err());
+            drop.call(&mut store, ()).unwrap();
+            drop.call(&mut store, ()).unwrap();
+            assert!(init.call(&mut store, 1).is_err());
+            assert_eq!(init.call(&mut store, 0).unwrap(), 0x6362);
+            assert_eq!(table.call(&mut store, 2).unwrap(), 42);
+            assert!(table.call(&mut store, 1).is_err());
+            assert_eq!(table.call(&mut store, 0).unwrap(), 42);
+        }
+    }""", """(module
+        (type $t (func (result i32)))
+        (memory 1) (memory $m 1)
+        (table 1 funcref) (table $t1 3 funcref)
+        (global i32 (i32.const 5))
+        (data $d "abc")
+        (func $f (type $t) i32.const 42)
+        (elem $e funcref (ref.null func) (ref.func $f))
+        (func (export "drop") data.drop $d)
+        (func (export "init") (param i32) (result i32)
+          i32.const 65534 local.get 0 i32.const 0 i32.ne local.get 0 memory.init $m $d
+          i32.const 65536 i32.const 0 i32.const 0 memory.init $m $d
+          i32.const 65534 i32.load16_u $m)
+        (func (export "table") (param i32) (result i32)
+          i32.const 1 i32.const 0 local.get 0 table.init $t1 $e
+          elem.drop $e
+          i32.const 1 table.get $t1 ref.is_null i32.eqz if unreachable end
+          i32.const 2 call_indirect $t1 (type $t)))"""
+
+    yield "grow_table", """fn grow_table() {
+        let engine = default_engine();
+        let mut store = Store::new(&engine, ());
+        let module = load(&engine, "grow_table");
+        let inst = Instance::new(&mut store, &module, &[]).unwrap();
+        let run = inst.get_typed_func::<(), i32>(&mut store, "run").unwrap();
+        assert_eq!(run.call(&mut store, ()).unwrap(), 42);
+    }""", """(module
+        (type $t (func (result i32)))
+        (table $a 2 4 funcref) (table $b 3 funcref)
+        (func $f (type $t) i32.const 42)
+        (elem (table $b) (i32.const 1) func $f)
+        (func (export "run") (result i32)
+          ref.func $f i32.const 2 table.grow $a i32.const 2 i32.ne if unreachable end
+          ref.null func i32.const -1 table.grow $a i32.const -1 i32.ne if unreachable end
+          table.size $a i32.const 4 i32.ne if unreachable end
+          i32.const 0 i32.const 1 table.get $b table.set $a
+          i32.const 1 i32.const 0 i32.const 3 table.copy $a $a
+          i32.const 1 i32.const 1 i32.const 2 table.copy $b $a
+          i32.const 0 ref.null func i32.const 4 table.fill $a
+          i32.const 2 table.get $b ref.is_null i32.eqz if unreachable end
+          i32.const 1 call_indirect $b (type $t)))"""
+
+    yield "table64", """fn table64() {
+        let engine = default_engine();
+        let mut store = Store::new(&engine, ());
+        let module = load(&engine, "table64");
+        let inst = Instance::new(&mut store, &module, &[]).unwrap();
+        let via = inst.get_typed_func::<i64, i32>(&mut store, "via").unwrap();
+        let run = inst.get_typed_func::<(), i32>(&mut store, "run").unwrap();
+        assert_eq!(via.call(&mut store, 0).unwrap(), 42);
+        assert!(via.call(&mut store, 1 << 32).is_err());
+        assert!(via.call(&mut store, 1).is_err());
+        assert_eq!(run.call(&mut store, ()).unwrap(), 84);
+        assert_eq!(via.call(&mut store, 1).unwrap(), 42);
+    }""", """(module
+        (type $t (func (result i32)))
+        (table $a i64 1 4 funcref)
+        (table $b i64 1 funcref (ref.func $f))
+        (func $f (type $t) i32.const 42)
+        (elem (table $a) (i64.const 0) func $f)
+        (func (export "via") (param i64) (result i32) local.get 0 call_indirect $a (type $t))
+        (func (export "run") (result i32)
+          ref.func $f i64.const 1 table.grow $a i64.const 1 i64.ne if unreachable end
+          ref.null func i64.const 4294967296 table.grow $a i64.const -1 i64.ne if unreachable end
+          i64.const 0 call_indirect $b (type $t) ref.func $f call_ref $t i32.add))"""
+
+    yield "atomic_ops", """fn atomic_ops() {
+        let engine = default_engine();
+        let mut store = Store::new(&engine, ());
+        let module = load(&engine, "atomic_ops");
+        let inst = Instance::new(&mut store, &module, &[]).unwrap();
+        let run = inst.get_typed_func::<(i32,i32), i32>(&mut store, "atomic_ops").unwrap();
+        assert_eq!(run.call(&mut store, (0,5)).unwrap(), 70);
+        assert!(run.call(&mut store, (1,5)).is_err());
+        assert!(run.call(&mut store, (65528,5)).is_err());
+        assert_eq!(run.call(&mut store, (32,5)).unwrap(), 70);
+    }""", None
+
+
+    yield "atomic_widths", """fn atomic_widths() {
+        let engine = default_engine();
+        let mut store = Store::new(&engine, ());
+        let module = load(&engine, "atomic_widths");
+        let inst = Instance::new(&mut store, &module, &[]).unwrap();
+        let run = inst.get_typed_func::<(), ()>(&mut store, "run").unwrap();
+        run.call(&mut store, ()).unwrap();
+    }""", atomic_widths()
+
+
+def atomic_widths():
+    # Keep sentinel bytes above each narrow access and check truncation of
+    # both the replacement and expected operands of compare-exchange.
+    ops = ("add", "sub", "and", "or", "xor", "xchg", "cmpxchg")
+    results = (0x102, 0x78, 0x05, 0xfd, 0xf8, 0x45, 0x45)
+    lines = ['(module (memory 1 1 shared) (func (export "run")']
+    for bits in (32, 64):
+        for width in (8, 16, 32, 64):
+            if width > bits:
+                continue
+            mask = (1 << width) - 1
+            base = 0xbd
+            suffix = "" if width == bits else str(width)
+            for op, new in zip(ops, results):
+                name = f"i{bits}.atomic.rmw{suffix}.{op}" + ("_u" if suffix else "")
+                initial = (0x5a5a5a5a5a5a5a5a & ~mask) | base
+                expected = (initial & ~mask) | (new & mask)
+                lines.append(f"i32.const 0 i64.const {initial} i64.store")
+                lines.append("i32.const 0")
+                if op == "cmpxchg":
+                    lines.append(f"i{bits}.const {base + (1 << width if suffix else 0)}")
+                lines.append(f"i{bits}.const {0x45 + (1 << width if suffix else 0)} {name} i{bits}.const {base} i{bits}.ne if unreachable end")
+                lines.append(f"i32.const 0 i64.load i64.const {expected} i64.ne if unreachable end")
+    return " ".join(lines) + "))"
+
+
+def atomic_guest(reference, folder):
+    """Reuse the original ARM64 Store module builder, including all offsets."""
+    src = reference / "tools/wtime-aot/src"
+    helpers = (src / "x64/tests_unit/helpers.rs").read_text().split("pub(crate)", 1)[0]
+    suite = (src / "aarch64/tests_aarch64/store_gc.rs").read_text()
+    case = suite.split("fn aarch64_store_cdylib_threads_atomics_and_disasm()", 1)[1]
+    fixture = case[case.index("let mem_sec ="):case.index("let img = compile_wasm_to_aarch64_for_test")]
+    with tempfile.TemporaryDirectory() as td:
+        builder = Path(td) / "atomic.rs"
+        builder.write_text(helpers + "fn main() {\n" + fixture +
+                           'std::fs::write("atomic_ops.wasm", wasm).unwrap();\n}\n')
+        subprocess.run(["rustc", "--edition=2024", builder, "-o", builder.with_suffix("")], check=True)
+        subprocess.run([builder.with_suffix("")], cwd=folder, check=True)
+
 
 def prepare(compiler, reference, folder):
     folder.mkdir(exist_ok=True, parents=True)
-    flags = ["--enable-threads"]
+    flags = ["--enable-threads", "--enable-function-references"]
     if "--enable-multi-memory" in subprocess.check_output(["wat2wasm", "--help"], text=True):
         flags.append("--enable-multi-memory")
     for name, _, wat in functions(reference):
         src = folder / f"{name}.wasm"
-        subprocess.run(["wat2wasm", *flags, "-", "-o", src], input=wat.encode(), check=True)
+        if name == "atomic_ops":
+            atomic_guest(reference, folder)
+        else:
+            subprocess.run(["wat2wasm", *flags, "-", "-o", src], input=wat.encode(), check=True)
         for target in ("aarch64-linux", "aarch64-macos"):
             image = folder / f"{name}.{target}.cwasm"
             option = "epoch" if name.startswith("epoch_") else "default"
             subprocess.run([compiler, "--allow-files", "/", "--", src, image, target, option], check=True)
+            if name == "atomic_ops":
+                disasm = subprocess.check_output(["llvm-objdump", "--triple=aarch64", "-d", image], text=True)
+                for mnemonic in ("dmb", "ldar", "stlr", "ldaxr", "stlxr", "clrex"):
+                    assert mnemonic in disasm, (name, target, mnemonic)
 
 
 def adapter(reference):
