@@ -1,5 +1,7 @@
 // Replay incoming and outgoing components from wasi_http_sockets_async.rs.
-// Check component dependencies first to avoid slow checking in goosew v2026.6-2.
+// Resolve the Store imports before the component linker. The reverse order
+// exhausts the native compiler stack in goosew v2026.6-2.
+import wasi.store_machine;
 import component.linker;
 import std;
 import dictionary;
