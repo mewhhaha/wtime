@@ -1,0 +1,91 @@
+"""Compare the two Linux ARM64 Preview 1 hosts on independently compiled raw guests."""
+import argparse
+from pathlib import Path
+import subprocess
+import tempfile
+
+from check_store_targets import FLAGS, INPUTS
+
+
+# Write into the newly committed page. The first call passes a guest
+# buffer to the host and the second consumes a host result in the guest.
+GROW = """(module
+  (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+  (memory (export "memory") 1 2)
+  (func (export "_start")
+    (if (i32.ne (memory.grow (i32.const 1)) (i32.const 1)) (then unreachable))
+    (if (i32.ne (memory.grow (i32.const 1)) (i32.const -1)) (then unreachable))
+    (i32.store (i32.const 0) (i32.const 65536))
+    (i32.store (i32.const 4) (i32.const 4))
+    (i32.store (i32.const 65536) (i32.const 0x0a6d7261))
+    (if (call $write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 12)) (then unreachable))
+    (call $exit (i32.load (i32.const 12)))))"""
+
+
+MOUNT = """(module
+  (import "wasi_snapshot_preview1" "path_open"
+    (func $open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "fd_filestat_get" (func $stat (param i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "fd_read" (func $read (param i32 i32 i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
+  (memory (export "memory") 1)
+  (data (i32.const 16) "sample")
+  (func (export "_start") (local $f i32)
+    (if (call $open (i32.const 3) (i32.const 0) (i32.const 16) (i32.const 6)
+        (i32.const 0) (i64.const 2097154) (i64.const 0) (i32.const 0) (i32.const 8)) (then unreachable))
+    (local.set $f (i32.load (i32.const 8)))
+    (if (call $stat (local.get $f) (i32.const 32)) (then unreachable))
+    (if (i64.ne (i64.load (i32.const 56)) (i64.const 1)) (then unreachable))
+    (if (i64.ne (i64.load (i32.const 64)) (i64.const 6)) (then unreachable))
+    (i32.store (i32.const 0) (i32.const 128))
+    (i32.store (i32.const 4) (i32.const 6))
+    (if (call $read (local.get $f) (i32.const 0) (i32.const 1) (i32.const 4)) (then unreachable))
+    (if (call $write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 12)) (then unreachable))))"""
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("reference", type=Path)
+    parser.add_argument("host", type=Path)
+    parser.add_argument("--qemu", type=Path)
+    parser.add_argument("--sysroot", type=Path)
+    args = parser.parse_args()
+    rust = [args.reference.resolve()]
+    goose = [args.host.resolve(), "--allow-files", "/", "--"]
+    if args.qemu:
+        rust = [args.qemu, "-L", args.sysroot, *rust]
+        goose.insert(0, args.qemu)
+    with tempfile.TemporaryDirectory() as td:
+        def check(name, flags, src, status, stdout=b"", diagnostic=None):
+            if isinstance(src, str):
+                wasm = Path(td) / f"{name}.wasm"
+                subprocess.run(["wat2wasm", "-", "-o", wasm], input=src.encode(), check=True)
+            else:
+                wasm = src
+            for host in (rust, goose):
+                p = subprocess.run([*host, *flags, wasm], timeout=45, capture_output=True)
+                actual = p.returncode, p.stdout, p.stderr
+                assert (p.returncode, p.stdout) == (status, stdout), (name, host, actual)
+                if diagnostic:
+                    # Each compiler has its own instruction offsets.
+                    assert diagnostic in p.stderr, (name, host, actual)
+                else:
+                    assert not p.stderr, (name, host, actual)
+            print(f"{name} passed on both ARM64 hosts")
+
+        (Path(td) / "sample").write_bytes(b"sample")
+        check("read-only", ["--ro-dir", td], MOUNT, 0, b"sample")
+        for name, flags in FLAGS.items():
+            check(name, flags, INPUTS / "p1.wasm", 7, b"hello-cwasm-p1\n")
+        check("fuel-limit", ["--fuel", "13"], INPUTS / "p1.wasm", 1, diagnostic=b"out of fuel")
+        check("grow", [], GROW, 4, b"arm\n")
+        check("epoch-loop", ["--epoch-ms", "100"], '(module (func (export "_start") (loop br 0)))',
+              1, diagnostic=b"interrupted")
+        check("stack", [], '(module (func $f (export "_start") call $f))', 1, diagnostic=b"stack")
+        check("bounds", [], '(module (memory 1) (func (export "_start") i32.const 65536 i32.load drop))',
+              1, diagnostic=b"out of bounds")
+
+
+if __name__ == "__main__":
+    main()

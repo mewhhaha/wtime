@@ -676,6 +676,11 @@ export fn wt_store_sync_page(ptr: i64, bytes: i64, addr: i64, write: i64) -> i64
 
 extern fn store_watch(base: i64, control: i64, seconds: i64, nanos: i64) -> i64;
 
+export fn wt_store_timer(timeout: i64) -> i64 {
+    if timeout < 0 { return -22; }
+    return watch_request(-1,timeout);
+}
+
 fn watch_request(control: i64, timeout: i64) -> i64 {
     let base = alloc_buffer(65536);
     if base <= 0 { return base; }

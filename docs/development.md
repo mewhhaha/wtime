@@ -2287,8 +2287,30 @@ table, an imported start function and mutable integer and vector globals.
 The snapshot test confirms that restoring an instance skips the start call
 while retaining the grown imported memory. Coverage excludes extended
 global initializers, atomics, managed references, non-final types, continuations, async
-fuel refills, debug info and component bundles. Native ARM64 execution in
-a Goose host remains open.
+fuel refills, debug info and component bundles.
+
+#### ARM64 Preview 1 commands
+
+Cross-compile the Goose host on Linux x64 with
+`python3 -B scripts/build.py --backend aarch64 --target wtime-wasi-run`.
+Copy `build/wtime-wasi-run` and `build/wtime-wasi-run.host.elf` together
+to Linux ARM64. This runner accepts raw Wasm and compiles it in process.
+It uses the same ARM64 Store compiler with page-aligned file offsets for
+direct mapping. Only the private linker used for the trusted host has
+access to the native Store and directory handles. The host switches to the
+guest stack for each call and resumes it after a WASI callback or memory
+growth. A command with an epoch deadline has a separate timer thread.
+
+Run `python3 -B scripts/check_arm_command.py "$RUST_WASI_RUN" build/wtime-wasi-run.host.elf`
+with WABT on ARM64. For emulation on x64, add
+`--qemu "$QEMU_AARCH64" --sysroot "$ARM_SYSROOT"`. Both binaries must
+target Linux ARM64. The comparison checks the 13/14 fuel boundary, a
+deadline in a loop, memory growth, a read-only mount, stack exhaustion
+and bounds traps. The last two use explicit checks in emitted code.
+Signal recovery, the wider embedding API and precompiled input in the
+Goose ARM64 host remain open.
+
+#### Store metadata
 
 The [Store metadata reader](../src/aot/serialized.goose) recognizes three generations of core module envelopes and version 1 component bundles. The Store ABI version is 5. The public cdylib interface has its own ABI version 8. The reader checks the engine version, config fingerprint, SHA-256 digest, lengths and entry boundaries. The [component check](../src/component/precompiled.goose) decodes and validates the component and compares each embedded Wasm module with its entry in depth-first order, including nested components.
 

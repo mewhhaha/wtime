@@ -180,14 +180,14 @@ fn arm_store_pointer(a: A64Asm&, slot: u32, offset: i64) {
 }
 
 fn arm_store_finish(a: A64Asm&, plan: const StorePlan&, has_start: bool, metadata: i64, end: i64, init: i64,
-                    defs: const i64[:], hosts: const i64[:], exports: const i64[:], elf: u8[>..]&) -> bool {
+                    defs: const i64[:], hosts: const i64[:], exports: const i64[:], elf: u8[>..]&, resident: bool) -> bool {
     while (a.rodata.len&3) != 0 { a.rodata.push(0); }
     let d = arm_store_table(a,defs);
     let h = arm_store_table(a,hosts);
     let e = arm_store_table(a,exports);
-    let code = align_up(STORE_RO+(a.rodata.len as u64),4096);
+    let code = align_up(STORE_RO+(a.rodata.len as u64),if resident { STORE_ARM_GAP } else { 4096 });
     if code > 0x7fffffff { return false; }
-    let code_off = (code+STORE_ARM_GAP) as i64;
+    let code_off = (if resident { code } else { code+STORE_ARM_GAP }) as i64;
     let tables: i64[4] = [d,h,e,a.rodata.len];
     for i in 3 {
         let at = tables[i];
@@ -223,7 +223,7 @@ fn arm_store_finish(a: A64Asm&, plan: const StorePlan&, has_start: bool, metadat
     var text: u8[>..] = [];
     for w in a.words { binary::write_u32le(text,w); }
     var frames: u8[>..] = [];
-    return store_elf_image(EM_AARCH64,entry,text,a.rodata,code,elf,false,[],frames);
+    return store_elf_image(EM_AARCH64,entry,text,a.rodata,code,elf,false,[],frames,resident);
 }
 
 // Do not admit code paths that depend on the standalone process layout
@@ -257,7 +257,7 @@ fn arm_store_admit(m: const wdec::Module&) -> bool {
     return true;
 }
 
-fn arm_store_emit(eng: wrt::Engine&, profile: StoreProfile, elf: u8[>..]&) -> bool {
+fn arm_store_emit(eng: wrt::Engine&, profile: StoreProfile, elf: u8[>..]&, resident: bool) -> bool {
     let m = eng.pool;
     if !arm_store_admit(m) { return false; }
     var a = A64Asm { store_memory: true, spectre: profile.spectre, .. };
@@ -337,13 +337,25 @@ fn arm_store_emit(eng: wrt::Engine&, profile: StoreProfile, elf: u8[>..]&) -> bo
     }
     let init = a.words.len*4;
     if !arm_store_initialize(a,m,entry) { return false; }
-    return arm_store_finish(a,plan,m.has_start,metadata,end,init,defs,hosts,exports,elf);
+    return arm_store_finish(a,plan,m.has_start,metadata,end,init,defs,hosts,exports,elf,resident);
 }
 
 fn arm_store_precompile(raw: const u8[:], profile: StoreProfile, out: u8[>..]&, error: u8[>..]&,
                          target: StoreTarget = StoreTarget.LinuxA64) -> bool {
     if store_arch(target) != "aarch64" || profile.debug_info ||
         profile.isa != 0 || out.len != 0 { error.append("unsupported ARM64 Store profile"); return false; }
+    var elf: u8[>..] = [];
+    if !arm_store_compile_image(raw,profile,elf,error,false) { return false; }
+    var version: u8[>..] = [];
+    store_version(profile,version,false,[],target);
+    var digest: u8[>..] = [];
+    wrt::sha256(raw,digest);
+    return write_module_image(out,elf,version,digest,0);
+}
+
+// In-process loads use equal file and virtual addresses. Serialized
+// images keep the compact layout with unmapped virtual gaps.
+fn arm_store_compile_image(raw: const u8[:], profile: StoreProfile, elf: u8[>..]&, error: u8[>..]&, resident: bool) -> bool {
     var pool = wdec::Module {};
     var eng = wrt::Engine { pool: pool, .. };
     var cfg = wtype::config_all_phase3();
@@ -352,11 +364,6 @@ fn arm_store_precompile(raw: const u8[:], profile: StoreProfile, out: u8[>..]&, 
     if !wtype::err_is_ok(ready) { wtype::format_error(error,ready); return false; }
     let _, err, _ = wrt::engine_compile_single_stage(eng,raw,true,profile.fuel);
     if !wtype::err_is_ok(err) { wtype::format_error(error,err); return false; }
-    var elf: u8[>..] = [];
-    if !arm_store_emit(eng,profile,elf) { error.append("unsupported ARM64 Store module"); return false; }
-    var version: u8[>..] = [];
-    store_version(profile,version,false,[],target);
-    var digest: u8[>..] = [];
-    wrt::sha256(raw,digest);
-    return write_module_image(out,elf,version,digest,0);
+    if !arm_store_emit(eng,profile,elf,resident) { error.append("unsupported ARM64 Store module"); return false; }
+    return true;
 }

@@ -1,0 +1,89 @@
+namespace waot;
+
+import aot.a64_asm;
+import aot.a64_store_abi;
+
+// Only reachable from the private runner's process helper. The Store
+// frame holds two saved SPs. Park on the guest stack so a callback can
+// run on the original Goose stack without retaining live guest registers.
+fn a64_store_switch(a: A64Asm&, trap: i64) {
+    let enter = a64_new_label(a);
+    let unwind = a64_new_label(a);
+    let park = a64_new_label(a);
+    a64_mov_imm64(a,9,1);
+    a64_cmp(a,1,9,8,trap); // no sliced polling in the command runner
+    arm_store_save(a,96);
+    a64_get_sp(a,9);
+    a64_str64_uoff(a,9,0,248);
+    a64_cmp(a,1,31,0,enter);
+
+    // Resume exactly after the guest's call to the callback or grow stub.
+    a64_ldr64_uoff(a,9,0,256);
+    a64_add_imm(a,true,31,9,0);
+    a64_ldr64_uoff(a,0,0,336);
+    arm_store_restore(a,96);
+
+    a64_bind(a,enter);
+    let slots: u32[2] = [184,144];
+    for slot,i in slots {
+        let skip = a64_new_label(a);
+        a64_emit(a,0x10000049); // adr x9, .+8
+        a64_b(a,skip);
+        a64_mov_imm64(a,10,0xffffffffffffffff-(i as u64));
+        a64_b(a,park);
+        a64_bind(a,skip);
+        a64_str64_uoff(a,9,0,slot);
+    }
+    a64_ldr64_uoff(a,9,0,288);
+    a64_add_imm(a,true,31,9,0);
+    a64_frame(a,16,true);
+    a64_str64_uoff(a,0,31,0);
+    a64_ldr64_uoff(a,9,0,296);
+    for i in 1..4 { a64_ldr64_uoff(a,i as u32,0,304+8*(i as u32)); }
+    a64_ldr64_uoff(a,0,0,304);
+    a64_emit(a,0xd63f0120); // blr x9, init or export
+    a64_mov_rr(a,false,0,0);
+    a64_ldr64_uoff(a,9,31,0);
+    a64_b(a,unwind);
+
+    a64_bind(a,park);
+    arm_store_save(a,96);
+    a64_get_sp(a,9);
+    a64_str64_uoff(a,9,0,256);
+    for i in 1..4 { a64_str64_uoff(a,i as u32,0,256+8*(i as u32)); }
+    a64_mov_rr(a,true,9,0);
+    a64_mov_rr(a,true,0,10);
+    a64_bind(a,unwind);
+    a64_ldr64_uoff(a,9,9,248);
+    a64_add_imm(a,true,31,9,0);
+    for i in 12 { a64_ldr64_uoff(a,19+(i as u32),31,(i as u32)*8); }
+    a64_frame(a,96,false);
+}
+
+// A single-use command owns the word and the timer until exit_group.
+// The timer thread never returns to Goose or touches its linear memory.
+fn a64_store_timer(a: A64Asm&) {
+    let parent = a64_new_label(a);
+    let wait = a64_new_label(a);
+    a64_mov_rr(a,true,9,0);
+    a64_str64_uoff(a,2,9,16);
+    a64_str64_uoff(a,3,9,24);
+    a64_mov_imm64(a,0,0x50f00);
+    a64_mov_imm64(a,1,65536);
+    a64_add_rr(a,true,1,9,1);
+    for i in 2..5 { a64_mov_imm64(a,i as u32,0); }
+    a64_syscall(a,220); // clone
+    a64_cmp(a,0,31,1,parent);
+    a64_bind(a,wait);
+    a64_add_imm(a,true,0,9,16);
+    a64_mov_rr(a,true,1,0); // remainder on EINTR
+    a64_syscall(a,101); // nanosleep
+    a64_mov_imm64(a,1,0xfffffffffffffffc);
+    a64_cmp(a,0,1,0,wait);
+    a64_mov_imm64(a,0,0x7fff0002);
+    a64_emit(a,0xb9000120); // str w0,[x9]
+    a64_mov_imm64(a,0,0);
+    a64_syscall(a,93);
+    a64_brk(a);
+    a64_bind(a,parent);
+}

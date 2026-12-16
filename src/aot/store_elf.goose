@@ -5,7 +5,7 @@ import binary;
 import decode.module;
 import aot.store_metadata;
 
-// The x64 Store emitter uses a self-contained position-independent ELF.
+// The in-process Store emitter uses a self-contained position-independent ELF.
 // Its PT_LOAD offsets are identical to virtual addresses, with one RX
 // range and no dynamic relocations. Resolve only wt_store_get_desc.
 struct StoreElf {
@@ -15,9 +15,9 @@ struct StoreElf {
     entry: i64 = 0,
 }
 
-fn store_elf(data: const u8[:], layout: StoreElf&) -> bool {
+fn store_elf(data: const u8[:], layout: StoreElf&, arm: bool = false) -> bool {
     if data.len < 64 || !starts_with(data,"\x7fELF\x02\x01\x01") ||
-        binary::u16le(data,16) != 3 || binary::u16le(data,18) != 62 ||
+        binary::u16le(data,16) != 3 || binary::u16le(data,18) != (if arm { 183 } else { 62 }) ||
         binary::u32le(data,20) != 1 || binary::u16le(data,54) != 56 { return false; }
     let off = binary::u64le(data,32) as! i64;
     let count = binary::u16le(data,56) as i64;

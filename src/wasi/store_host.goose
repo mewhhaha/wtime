@@ -198,9 +198,9 @@ fn run_trusted_core(eng: wrt::Engine&, lane: CommandLane, path: const u8[:], dat
 // Called only with the compiler's own image or an explicitly trusted
 // artifact after checking its envelope, host ISA and configuration.
 fn run_core_image(eng: wrt::Engine&, request: CommandLane, raw: const u8[:], files: Preview1Files&, s: wrt::Store&, limits: wrt::ExecutionLimits,
-    error: u8[>..]&) -> i32 {
+    error: u8[>..]&, arm: bool = false) -> i32 {
     var elf = waot::StoreElf {};
-    if !waot::store_elf(raw,elf) { error.append("invalid native Store ELF"); return 1; }
+    if !waot::store_elf(raw,elf,arm) { error.append("invalid native Store ELF"); return 1; }
     var desc: u8[96] = [0;96];
     let base = native_store_image(raw,desc,elf.rx,elf.end,elf.entry);
     if base <= 0 { error.append("failed to map native Store ELF"); return 1; }

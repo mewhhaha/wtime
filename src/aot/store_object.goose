@@ -62,14 +62,14 @@ fn store_object(a: X64Asm&, entry: i64, tables: StoreEntryTables, out: u8[>..]&,
 // Both Store loaders consume a relocation-free ET_DYN with relative
 // trampoline tables. Each backend resolves its own instruction fixups.
 fn store_elf_image(machine: u16, pos: u64, text: const u8[:], rodata: const u8[:], code: u64,
-                    out: u8[>..]&, debug_info: bool, debug: const DebugDefinition[:], frames: u8[>..]&) -> bool {
+                    out: u8[>..]&, debug_info: bool, debug: const DebugDefinition[:], frames: u8[>..]&, resident: bool = false) -> bool {
     var lines: u8[>..] = [];
     let data_end = STORE_RO+(rodata.len as u64);
     let frame_addr = align_up(data_end,8);
     let ro_end = if debug_info { frame_addr+(frames.len as u64) } else { data_end };
     let size = text.len as u64;
-    let rw = align_up(code+size,4096);
-    let gap: u64 = if machine == EM_AARCH64 { STORE_ARM_GAP } else { 0 };
+    let rw = align_up(code+size,if resident { STORE_ARM_GAP } else { 4096 });
+    let gap: u64 = if !resident && machine == EM_AARCH64 { STORE_ARM_GAP } else { 0 };
     let alignment: u64 = if gap == 0 { 4096 } else { gap };
     if rw+2*gap > 0x7fffffff || out.len != 0 || pos >= size || code < ro_end { return false; }
     // Keep wt_store_get_desc discoverable both by the dynamic loader

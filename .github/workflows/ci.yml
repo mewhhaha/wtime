@@ -308,6 +308,8 @@ jobs:
           chmod +x arm-compiler.elf
           python3 -B scripts/check_store_targets.py --arm-compiler ./arm-compiler.elf x86_64-linux images
           python3 -B scripts/check_arm_store.py --prepare ./arm-compiler.elf reference images
+          python3 -B scripts/build.py --backend aarch64 --target wtime-wasi-run --wtime-aot "$HOME/.local/opt/prev-wtime/wtime-aot"
+          cp build/wtime-wasi-run.host.elf images/
       - uses: actions/upload-artifact@v4
         with:
           name: goose-images
@@ -352,6 +354,13 @@ jobs:
           path: images
       - name: Execute matching Goose Store images and reject foreign versions
         run: python -B scripts/check_store_targets.py --execute reference/tools/wtime-component-host/target/debug/wtime-run${{ runner.os == 'Windows' && '.exe' || '' }} ${{ matrix.target }} images
+      - name: Run raw Preview 1 commands in both ARM64 hosts
+        if: matrix.target == 'aarch64-linux'
+        run: |
+          sudo apt-get update && sudo apt-get install -y wabt
+          cargo +1.99.0 build --locked --manifest-path reference/tools/wtime-wasi-host/Cargo.toml --bin wtime-wasi-run
+          chmod +x images/wtime-wasi-run.host.elf
+          python3 -B scripts/check_arm_command.py reference/tools/wtime-wasi-host/target/debug/wtime-wasi-run images/wtime-wasi-run.host.elf
       - name: Replay interrupt, host trap and guard recovery tests
         if: startsWith(matrix.target, 'aarch64-')
         run: python -B scripts/check_arm_store.py --execute reference/tools/wtime-component-host/target/debug/deps reference images

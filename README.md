@@ -21,7 +21,7 @@ The runtime and tools in `src/` use Goose arenas (`root struct`). The runtime ma
 | **`wtime-cli`** | `src/wtime_cli.goose` | CLI for `check`, `exports`, `hints`, and `run` with `--profile`, `--fuel`, and exit codes `0..5` |
 | **`wtime-aot`** | `src/wtime_aot.goose` | Standalone AOT compiler with pure-Goose `--backend x64` (ELF64 `ET_EXEC` + `--cdylib` ABI 8), `--backend aarch64` (ELF64 `ET_EXEC` + `--cdylib`), `--backend c`, `--backend rust`, and content-addressed `build --cache` |
 | **`wtime-wasi`** | `src/wtime_wasi.goose` | WASI Preview 1 host and runner |
-| **`wtime-wasi-run`** | `src/wtime_wasi_run.goose` | Native Linux x64 Preview 1 command runner with environment, directory mounts, fuel and epoch deadlines |
+| **`wtime-wasi-run`** | `src/wtime_wasi_run.goose` | Native Linux x64 and [ARM64](docs/development.md#arm64-preview-1-commands) Preview 1 command runner with environment, directory mounts, fuel and epoch deadlines |
 | **`wtime-goose`** | `src/wtime_goose.goose` | Goose-to-Wasm module host (`goose.*`, `env.gs_os_*`, WASI subset, `--timing-json`) |
 | **`wtime-conformance`** | `src/wtime_conformance.goose` | S-expression parser, WAT->Wasm binary encoder (`encode`), and `.wast` spec runner (`run`) with `spectest` host |
 | **`wtime-probe`** | `src/wtime_probe.goose` | Development tool for [isolated validation and execution comparisons](docs/development.md#probe-and-feature-profiles) |

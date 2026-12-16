@@ -249,7 +249,7 @@ def build_linux_host(goosew: str, flags: list[str], entrypoint: str = "wtime_run
     build_host(goosew, flags, entrypoint, linux=True, memory_views=memory_views, parallel=parallel)
 
 
-def build_host(goosew: str, flags: list[str], entrypoint: str, *, linux: bool,
+def build_host(goosew: str, flags: list[str], entrypoint: str, *, linux: bool, arm_store: bool = False,
                memory_views: bool = False, parallel: bool = False) -> None:
     with tempfile.TemporaryDirectory(prefix="wtime-stdio-") as tmp:
         stage = Path(tmp)
@@ -265,6 +265,9 @@ def build_host(goosew: str, flags: list[str], entrypoint: str, *, linux: bool,
         (stage / "wasi").mkdir()
         for source in (ROOT / "src/wasi").glob("*.goose"):
             selected = source.parent / "linux" / source.name if linux else source
+            if arm_store:
+                variant = "linux" if source.name == "command_platform.goose" else "arm64"
+                selected = source.parent / variant / source.name
             dest = stage / "wasi" / source.name
             if source.name == "build_id.goose":
                 identity = "".join(f"\\x{b:02x}" for b in bundle_build_id())
@@ -296,7 +299,7 @@ def build_host(goosew: str, flags: list[str], entrypoint: str, *, linux: bool,
 
 
 def link_linux_host(goosew: str, prev_aot: str, compiler_hash: str, cache_dir: Path,
-                    opt: str, host_wasm: Path, elf_path: Path) -> bool:
+                    opt: str, host_wasm: Path, elf_path: Path, backend: str = "x64") -> bool:
     # Link OS descriptor calls only into the trusted runner. Never
     # install this compiler or expose those calls to user modules.
     with tempfile.TemporaryDirectory(prefix="wtime-link-") as tmp:
@@ -310,8 +313,8 @@ def link_linux_host(goosew: str, prev_aot: str, compiler_hash: str, cache_dir: P
         run([prev_aot, str(linker.with_suffix(".wasm")), "--backend", "x64", "-o", str(linker.with_suffix(".elf"))])
         linker.with_suffix(".elf").chmod(0o700)
         write_launcher(linker, "wtime-aot.elf")
-        return compile_native(str(linker), identity, host_wasm,
-                              "x64", elf_path, "--guard-pages")
+        options = ["--guard-pages"] if backend == "x64" else []
+        return compile_native(str(linker), identity, host_wasm, backend, elf_path, *options)
 
 
 def build_c_library(goosew: str, prev_aot: str, opt: str, cache_dir: Path, dest: Path,
@@ -393,12 +396,15 @@ def main() -> int:
     linux_x64 = args.backend == "x64" and sys.platform == "linux" and platform.machine() == "x86_64"
     if not linux_x64:
         native_hosts.clear()
+    arm_store = args.backend == "aarch64" and sys.platform == "linux" and platform.machine() == "x86_64"
+    if arm_store:
+        native_hosts.add("wtime-wasi-run")
     if args.target:
         native_hosts.intersection_update(args.target)
     selected = TARGETS
     if args.target:
         wanted = set(args.target)
-        if native_hosts - {"wtime-cli", "wtime-aot"}:
+        if linux_x64 and native_hosts - {"wtime-cli", "wtime-aot"}:
             wanted.add("wtime-aot")
         selected = [t for t in TARGETS if t[0] in wanted]
         if not selected:
@@ -421,7 +427,9 @@ def main() -> int:
         if native_hosts:
             for name, src in selected:
                 if name in native_hosts:
-                    if name == "wtime-aot":
+                    if arm_store:
+                        build_host(goosew, ["--check"], Path(src).name, linux=False, arm_store=True)
+                    elif name == "wtime-aot":
                         build_goose(goosew, src, ["--check"], parallel=True)
                     else:
                         build_linux_host(goosew, ["--check"], Path(src).name, memory_views=name == "wtime-run", parallel=name == "wtime-cli")
@@ -475,12 +483,16 @@ def main() -> int:
                 # goosew partitions this sparse address space into fixed regions.
                 # Leave room for 10M decoded CLI instructions in one region and
                 # for the larger Store images used by the runner.
-                host_pages = {"wtime-run": 8388608, "wtime-wasi-run": 8388608, "wtime-cli": 1048576}.get(name, 262144)
-                build_linux_host(goosew, ["--target", "wasm-direct", "--wasm-memory64",
+                # Standalone ARM64 currently reserves at most 64 GiB.
+                host_pages = 1048576 if arm_store else {
+                    "wtime-run": 8388608, "wtime-wasi-run": 8388608, "wtime-cli": 1048576,
+                }.get(name, 262144)
+                build_host(goosew, ["--target", "wasm-direct", "--wasm-memory64",
                                  "--wasm-max-pages", str(host_pages), "--cache-dir", str(cache_dir),
-                                 args.opt, "-o", str(host_wasm)], Path(src).name, memory_views=name == "wtime-run", parallel=name == "wtime-cli")
+                                 args.opt, "-o", str(host_wasm)], Path(src).name, linux=linux_x64, arm_store=arm_store,
+                                 memory_views=name == "wtime-run", parallel=name == "wtime-cli")
             elf_path = out_dir / f"{name}.host.elf"
-            rebuilt = link_linux_host(goosew, prev_aot, compiler_hash, cache_dir, args.opt, host_wasm, elf_path)
+            rebuilt = link_linux_host(goosew, prev_aot, compiler_hash, cache_dir, args.opt, host_wasm, elf_path, args.backend)
             elf_path.chmod(elf_path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
         if name == "wtime-cli" and linux_x64:
             cli_out = out_dir / name

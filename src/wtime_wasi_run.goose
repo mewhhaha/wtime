@@ -2,8 +2,7 @@ import std;
 import os;
 import wasi.store_machine;
 import aot.serialized;
-import aot.store_compile;
-import aot.store_incremental;
+import wasi.command_compile;
 import types.error;
 import types.features;
 import decode.module;
@@ -121,9 +120,7 @@ fn main() {
     let profile = waot::StoreProfile { spectre: spectre,fuel: limits.has_fuel,epoch: limits.timeout_ns >= 0, .. };
     var image: u8[>..] = [];
     var error: u8[>..] = [];
-    var session = waot::StoreSession {};
-    let result = waot::try_store_compile(session,raw,profile,image,error,false,[],[],"");
-    if result != waot::CompileOutcome.Compiled {
+    if !wwasi::compile_command(raw,profile,image,error) {
         format(msg,"failed to compile \x60",argv[path],"\x60: ",error);
         fail(msg);
     }
@@ -149,12 +146,12 @@ fn main() {
         if !wwasi::p1_preopen(files,fd,guest,mount.writable) { fail("too many directory mounts"); }
     }
     if profile.epoch {
-        let word = wwasi::watch_native_store(-1,limits.timeout_ns);
+        let word = wwasi::command_timer(limits.timeout_ns);
         if word <= 0 { fail("cannot start native Store deadline watcher"); }
         limits.interrupt_word = word as u64;
     }
     let lane = wwasi::CommandLane { preview1_only: true, .. };
-    let code = wwasi::run_core_image(eng,lane,image,files,s,limits,error);
+    let code = wwasi::run_core_image(eng,lane,image,files,s,limits,error,wwasi::COMMAND_ARM64);
     wwasi::p1_close_all(files);
     if error.len != 0 { fail(error); }
     exit(code & 255);

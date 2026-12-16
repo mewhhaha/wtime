@@ -5,6 +5,7 @@ import types.types;
 import decode.module;
 import aot.a64_asm;
 import aot.a64_host;
+import aot.a64_store_host;
 
 // X26 addresses a private page. The first 64 bytes hold two sets of
 // X19/X20/X21/X23 (base, live bytes, globals, capacity). Only the
@@ -180,7 +181,10 @@ fn a64_private_init(a: A64Asm&, lib: const wdec::Module&, slot: u32, globals: u3
 fn a64_process_call(a: A64Asm&, m: const wdec::Module&, imp: wdec::ImportRec,
     lib: const wdec::Module&, labels: const i64[:], trap: i64) -> bool {
     let name = wdec::mod_slice(m,imp.name_span);
-    if !starts_with(name,"gs_os_") && name != "gs_find_any" && name != "gs_find_pair" && name != "gs_trim_memory" {
+    // Only the private linker exports wt_store_* in its embedded helper.
+    let command = starts_with(name,"wt_store_") || name == "wt_preopen" || name == "wt_open" ||
+        name == "wt_mutate" || name == "wt_read" || name == "wt_write" || name == "wt_ctl";
+    if !command && !starts_with(name,"gs_os_") && name != "gs_find_any" && name != "gs_find_pair" && name != "gs_trim_memory" {
         return false;
     }
     for ex in lib.exports {
@@ -364,6 +368,24 @@ fn a64_primitive(a: A64Asm&, lib: const wdec::Module&, imp: wdec::ImportRec,
         a64_mov_imm64(a,5,0);
         a64_syscall(a,222);
     } else if name == "free_buffer" { a64_syscall(a,215); }
+    else if name == "store_cpu_mask" { a64_mov_imm64(a,0,0); }
+    else if name == "store_protect" { a64_syscall(a,226); }
+    else if name == "store_advise" { a64_syscall(a,233); }
+    else if name == "store_address" {
+        a64_ldr64_uoff(a,1,26,0);
+        a64_add_rr(a,true,0,0,1);
+    } else if name == "store_copy" { a64_copy(a,false,false); }
+    else if name == "store_switch" { a64_store_switch(a,trap); }
+    else if name == "store_watch" { a64_store_timer(a); }
+    else if name == "store_get_desc" {
+        a64_frame(a,16,true);
+        a64_str64_uoff(a,30,31,0);
+        a64_mov_rr(a,true,9,0);
+        a64_mov_rr(a,true,0,1);
+        a64_emit(a,0xd63f0120);
+        a64_ldr64_uoff(a,30,31,0);
+        a64_frame(a,16,false);
+    }
     else if name == "read_buffer" { a64_syscall(a,63); }
     else if name == "sys_read" { a64_process_syscall(a,63,2); }
     else if name == "sys_write" { a64_process_syscall(a,64,2); }
@@ -406,14 +428,26 @@ fn a64_primitive(a: A64Asm&, lib: const wdec::Module&, imp: wdec::ImportRec,
     else if name == "sys_renameat" { a64_process_syscall(a,38,10); }
     else if name == "sys_mkdirat" { a64_process_syscall(a,34,2); }
     else if name == "sys_fchmod" { a64_syscall(a,52); }
+    else if name == "sys_pread" { a64_process_syscall(a,67,2); }
+    else if name == "sys_pwrite" { a64_process_syscall(a,68,2); }
+    else if name == "sys_dup" { a64_syscall(a,23); }
+    else if name == "sys_lseek" { a64_syscall(a,62); }
+    else if name == "sys_truncate" { a64_syscall(a,46); }
+    else if name == "sys_fdatasync" { a64_syscall(a,83); }
+    else if name == "sys_utimensat" { a64_process_syscall(a,88,6); }
+    else if name == "sys_linkat" { a64_process_syscall(a,37,10); }
+    else if name == "sys_symlinkat" { a64_process_syscall(a,36,5); }
+    else if name == "sys_readlinkat" { a64_process_syscall(a,78,6); }
     else if name == "sys_fsync" { a64_syscall(a,82); }
     else if name == "sys_getdents" { a64_process_syscall(a,61,2); }
     else if name == "sys_tcgets" { a64_process_syscall(a,29,4); }
     else if name == "sys_fstat" {
         a64_process_syscall(a,80,2);
-        // process.goose expects the file mode at byte 24. Linux arm64
-        // places it at 16. The size field is at byte 48 on both targets.
+        // The helper reads x64 stat offsets for link count and mode.
+        // ARM64 puts mode at 16 and a 32-bit link count at 20.
         a64_emit(a,0xB9401022); // ldr w2,[x1,#16]
+        a64_emit(a,0xB9401423); // ldr w3,[x1,#20]
+        a64_str64_uoff(a,3,1,16);
         a64_str64_uoff(a,2,1,24);
     } else if name == "sys_readlink" {
         a64_mov_rr(a,true,3,2);
