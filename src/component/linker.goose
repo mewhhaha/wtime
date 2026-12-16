@@ -353,6 +353,7 @@ root struct ComponentInstance {
     native_stack_base: i64 = 0,
     native_tail_bytes: i64 = 0,
     native_depth: i64 = 0,
+    native_async_roots: i64 = 0,
     native_poll: wwasi::NativePoll = wwasi::NativePoll {},
     native_cross_calls: bool = false,
     native_pool: wwasi::NativePool&? = null,

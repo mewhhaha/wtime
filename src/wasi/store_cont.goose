@@ -61,9 +61,29 @@ struct FiberHandle {
     bound: wtype::Span = wtype::Span {},
 }
 
-// Only separate continuation mappings consume the stack budget. The
-// root stack belongs to the entry frame and never occupies a pool slot.
+// Copy this handle to each worker's local pool. Only the owner closes
+// the descriptor after joining all workers. The mappings stay local.
+struct StackBudget {
+    fd: i64 = -1,
+    limit: i64 = -1,
+}
+
+fn open_stack_budget(limit: i64) -> StackBudget {
+    if limit < 0 || limit > 0xffffffff { return StackBudget { -1,0 }; }
+    return StackBudget { native_pool(-1,limit),limit };
+}
+
+fn close_stack_budget(budget: StackBudget&) -> bool {
+    if budget.fd < 0 || native_ctl(budget.fd,0,0) != 0 { return false; }
+    budget.fd = -1;
+    return true;
+}
+
+// Synchronous entry frames are borrowed. Async roots and separate
+// continuation stacks each hold one slot until unwind or teardown.
 struct FiberPool {
+    budget: StackBudget = StackBudget {},
+    failed: bool = false,
     active: i64 = 0,
     denied_limit: i64 = -1,
     limit: i64 = -1,
@@ -72,6 +92,26 @@ struct FiberPool {
     keep_resident: i64 = 0,
     warm: i64 = 0,
     head: u64 = 0,
+}
+
+// A nonnegative result identifies the exhausted limit. A broken
+// descriptor must never silently turn a shared pool into a local one.
+fn claim_stack(pool: FiberPool&) -> i64 {
+    if pool.failed { return -2; }
+    if pool.limit >= 0 && pool.active >= pool.limit { return pool.limit; }
+    if pool.budget.limit >= 0 {
+        if pool.budget.fd < 0 { return -2; }
+        let rc = native_pool(pool.budget.fd,0);
+        if rc == -11 { return pool.budget.limit; }
+        if rc != 0 { pool.failed = true; return -2; }
+    }
+    pool.active += 1;
+    return -1;
+}
+
+fn unclaim_stack(pool: FiberPool&) {
+    pool.active -= 1;
+    if pool.budget.limit >= 0 && native_pool(pool.budget.fd,1) != 0 { pool.failed = true; }
 }
 
 struct FiberStore {
@@ -207,7 +247,7 @@ fn scrub_mapping(base: i64, size: i64, requested: i64, stack: bool) -> bool {
 fn fiber_release(pool: FiberPool&, stack: Fiber) {
     let base = stack.floor as i64;
     let size = ((stack.top-stack.floor) as i64)+FIBER_BUFFERS;
-    pool.active -= 1;
+    unclaim_stack(pool);
     if pool.limit >= 0 && pool.warm < pool.limit && pool.warm < pool.max_warm &&
         scrub_mapping(base,size,pool.keep_resident,true) {
         var link: u8[16] = [0;16];
@@ -227,7 +267,7 @@ fn fiber_release(pool: FiberPool&, stack: Fiber) {
 fn return_stack(fs: FiberStore&, stack: Fiber) {
     var shared = fs.shared;
     if shared {
-        fs.pool.active -= 1;
+        unclaim_stack(fs.pool);
         fiber_release(shared,stack);
     } else {
         fiber_release(fs.pool,stack);
@@ -346,27 +386,37 @@ fn fiber_start(fs: FiberStore&, h: FiberHandle, parent: i64, args: u8[:], curren
     if sig.entry == 0 || args.len != sig.args*8 || args.len > 65536 || sig.results > 8192 { return 1; }
     var record: u8[24] = [0;24];
     if native_store_sync_page(record,h.func as i64,0) != 0 { return 1; }
-    if fs.pool.limit >= 0 && fs.pool.active >= fs.pool.limit {
-        fs.pool.denied_limit = fs.pool.limit;
-        return FIBER_LIMIT;
-    }
     var shared = fs.shared;
-    if shared {
-        if shared.active >= shared.limit {
-            fs.pool.denied_limit = shared.limit;
-            return FIBER_LIMIT;
-        }
-    }
     let bytes = fs.pool.bytes;
     if bytes < 0 || bytes > 0x7fffffffffffffff-FIBER_BUFFERS-4095 { return 12; }
     let size = if bytes < 65536 { 65536 } else { (bytes+4095)& -4096 };
+    let local = claim_stack(fs.pool);
+    if local == -2 { return 1; }
+    if local >= 0 {
+        fs.pool.denied_limit = local;
+        return FIBER_LIMIT;
+    }
     var base: i64 = 0;
-    if shared { base = take_warm_stack(shared,size+FIBER_BUFFERS); }
-    else { base = take_warm_stack(fs.pool,size+FIBER_BUFFERS); }
+    if shared {
+        let denied = claim_stack(shared);
+        if denied != -1 {
+            unclaim_stack(fs.pool);
+            if denied == -2 { return 1; }
+            fs.pool.denied_limit = denied;
+            return FIBER_LIMIT;
+        }
+        base = take_warm_stack(shared,size+FIBER_BUFFERS);
+    } else { base = take_warm_stack(fs.pool,size+FIBER_BUFFERS); }
     if base == 0 { base = native_store_heap(size+FIBER_BUFFERS); }
-    if base <= 0 { return 12; }
+    if base <= 0 {
+        unclaim_stack(fs.pool);
+        if shared { unclaim_stack(shared); }
+        return 12;
+    }
     let top = base+size;
     if args.len != 0 && native_store_sync_page(args,top,1) != 0 {
+        unclaim_stack(fs.pool);
+        if shared { unclaim_stack(shared); }
         let _ = native_store_release(base,size+FIBER_BUFFERS);
         return 1;
     }
@@ -387,8 +437,6 @@ fn fiber_start(fs: FiberStore&, h: FiberHandle, parent: i64, args: u8[:], curren
     child.state[8] = top as u64;
     child.state[9] = (top+65536) as u64;
     current = fiber_slot(fs,child);
-    fs.pool.active += 1;
-    if shared { shared.active += 1; }
     return 0;
 }
 

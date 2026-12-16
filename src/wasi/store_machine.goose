@@ -696,10 +696,28 @@ fn sync_memories(s: wrt::Store&, memories: const NativeMemory[:], write: i64) ->
     return true;
 }
 
+fn acquire_async_root(pool: NativePool&?, poll: NativePoll&) -> wtype::Error {
+    if poll.waiting || poll.charged { return wtype::err_new(wtype::ErrorKind.Host,"native poll already active"); }
+    if pool {
+        let denied = claim_stack(pool.stacks);
+        if denied == -2 { return wtype::err_new(wtype::ErrorKind.Host,"native stack pool unavailable"); }
+        if denied >= 0 {
+            return wtype::err_new(wtype::ErrorKind.ResourceLimit,str("maximum concurrent stacks limit of ",denied," reached"));
+        }
+        poll.charged = true;
+    }
+    return wtype::err_ok();
+}
+
+fn release_async_roots(pool: NativePool&?, count: i64) {
+    if pool { for _ in count { unclaim_stack(pool.stacks); } }
+}
+
 // A cooperative component call can yield at a host boundary. Keep indices
 // and machine addresses only. The Store and native stack stay live, but
 // none of the Goose slices borrowed by the callback outlive the poll.
 struct NativePoll {
+    charged: bool = false,
     enabled: bool = false,
     waiting: bool = false,
     fault_pc: u64 = 0,

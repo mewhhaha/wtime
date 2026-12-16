@@ -37,7 +37,7 @@ fn main() {
     var bindings = wcomp::ComponentLinker {};
     var table = wcomp::ResourceTable {};
     var pool = wwasi::NativePool {};
-    pool.stacks.limit = 2;
+    pool.stacks.limit = 3;
     pool.stacks.keep_resident = 65535;
     pool.gc_heap_keep_resident = 4097;
     pool.max_warm = 1;
@@ -99,8 +99,8 @@ fn main() {
             if pass == 1 {
                 let denied = run_peer();
                 check(denied.kind == wtype::ErrorKind.ResourceLimit &&
-                    denied.msg == "maximum concurrent stacks limit of 2 reached","shared stack limit");
-                check(pool.stacks.active == 2 && peer.fiber_pool.active == 0,"denied stack uncharged");
+                    denied.msg == "maximum concurrent stacks limit of 3 reached","shared stack limit");
+                check(pool.stacks.active == 3 && peer.fiber_pool.active == 0,"denied stack uncharged");
             }
             wrt::store_cancel(s);
             let failure = if pass == 1 { wtype::err_new(wtype::ErrorKind.Host,"cancelled import") } else { wtype::err_ok() };
@@ -132,7 +132,7 @@ fn main() {
     check(pool.stacks.active == 0 && inst.fiber_pool.active == 0 && !poll.waiting,"failed nested start");
     inst.fiber_pool.limit = 4;
     check(ok(wcomp::start_native_export(s,inst,nested,poll,wait)) && poll.waiting,"park before drop");
-    check(pool.stacks.active == 2 && pool.stacks.warm == 0,"both mappings active");
+    check(pool.stacks.active == 3 && pool.stacks.warm == 0,"both mappings active");
     // Dirty both retained and discarded heap pages immediately before
     // teardown. Verify the mapping itself before a new guest can write it.
     let heap = inst.native_heap;

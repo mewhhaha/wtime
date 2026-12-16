@@ -798,6 +798,23 @@ def replay_boundary_modules(host, tmp, goosew, bootstrap, runner):
             subprocess.run(command, check=True, timeout=30)
 
 
+def check_async_pool(host, tmp, goosew, bootstrap, runner):
+    name = "pooling_total_stacks_enforces_capacity_and_reuses_warm_stacks"
+    source = (host / "tests/wave2_runtime.rs").read_text()
+    case = source.split(f"fn {name}()", 1)[1].split("\n}", 1)[0]
+    module, = re.findall(r'r#"(.*?)"#', case, re.S)
+    wat, wasm = (tmp / f"async-pool.{suffix}" for suffix in ("wat", "wasm"))
+    wat.write_text(module)
+    subprocess.run([runner.with_name("wtime-conformance"), "encode", wat, "-o", wasm], check=True)
+    binary = build_linux_test(tmp, "async_pool", goosew, bootstrap, memory_views=True)
+    rust = host.parents[1] / "wtime-component-host/target/debug/wtime-run"
+    for label, producer in (("Rust", rust), ("Goose", runner)):
+        image = tmp / f"async-pool-{label}.cwasm"
+        subprocess.run([producer, "compile", wasm, "-o", image], check=True, timeout=30)
+        print(f"Replaying {name} with {label} image on Goose Store", flush=True)
+        subprocess.run([binary, "--allow-files", tmp, "--", image], check=True, timeout=30)
+
+
 def check_native_poll(host, tmp, goosew, bootstrap, compiler, runner):
     source = (host / "tests/stack_switching.rs").read_text()
     name = "call_async_fuel_async_yield_interval_inside_continuation_and_cancellation_drop"
@@ -890,6 +907,7 @@ if __name__ == "__main__":
         snapshot = build_test(Path(work).resolve(), "host_snapshot", args.goosew, args.wtime_aot)
         compare(host, runner, Path(work).resolve(), "wave2_runtime", RUNTIME_CASES,
                 embedding=compiler, snapshot=snapshot)
+        check_async_pool(host, Path(work).resolve(), args.goosew, args.wtime_aot, runner)
         check_native_poll(host, Path(work).resolve(), args.goosew, args.wtime_aot, compiler, runner)
         compare_protection_keys(host, Path(work).resolve(), args.goosew, args.wtime_aot, compiler, runner)
         compare(host, runner, Path(work).resolve(), "store_suite", STORE_CASES,

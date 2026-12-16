@@ -34,6 +34,8 @@ fn release_native(inst: ComponentInstance&) {
     // Keep them alive until the last reference to the instance expires.
     inst.native_busy.clear();
     inst.native_poll = wwasi::NativePoll {};
+    wwasi::release_async_roots(inst.native_pool,inst.native_async_roots);
+    inst.native_async_roots = 0;
     inst.native_tables.clear();
     inst.native_globals.clear();
     for i in inst.native_layouts.len {
@@ -719,6 +721,13 @@ fn start_native_export<H>(s: wrt::Store&, inst: ComponentInstance&, id: u32, pol
         offset = (((sp-layout.base) as i64)-bytes)& -16;
         for i in parked.len { parked[i] = f[248+i]; }
     }
+    // The frame arena owns the root stack, but an async call still
+    // consumes one of the Engine's stack slots until its final poll.
+    if poll.enabled && !nested {
+        let err = wwasi::acquire_async_root(inst.native_pool,poll);
+        if !wtype::err_is_ok(err) { return err; }
+        if poll.charged { inst.native_async_roots += 1; }
+    }
     let args = layout.base+(offset as u64);
     if nested { wwasi::put64(f,288,args); }
     var arg_at = offset;
@@ -751,6 +760,11 @@ fn drive_native_export<H>(s: wrt::Store&, inst: ComponentInstance&, id: u32, bas
     let result = wwasi::native_call_with_error(inst.native_frames,at,end,s,inst.native_memories,
         ex.trampoline,ex.code,wrt::HOST_COMPONENT,trace,failure,poll,get_fibers,H);
     if poll.waiting { return wtype::err_ok(); }
+    if poll.charged {
+        wwasi::release_async_roots(inst.native_pool,1);
+        inst.native_async_roots -= 1;
+        poll.charged = false;
+    }
     if !nested { inst.native_depth -= 1; }
     let finished = inst.native_frames[at..end];
     let pc = binary::u64le(finished,344);

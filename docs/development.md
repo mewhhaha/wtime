@@ -933,14 +933,32 @@ zeroes the retained bytes. Transfer buffers are always discarded.
 Rust `6946bfe6` applies stack residency but only stores the heap setting
 in its configuration. The Goose heap setting controls actual scrubbing.
 
-Set `slots.stacks.limit` before binding to cap live continuation stacks
+Set `slots.stacks.limit` before binding to cap active async calls and continuation stacks
 across these Stores. The default is 1,000. Each instance may also impose a
 lower `inst.fiber_pool.limit`. A suspended continuation keeps its slot,
-including when a host callback is pending. The root entry frame is separate.
-`slots.stacks.active` counts live mappings and `slots.stacks.warm` counts
+including when a host callback is pending. A polled export holds a slot
+for its root through the last poll. Synchronous roots use no slot. The
+root lives in the instance frame arena and never enters the free list.
+`slots.stacks.active` counts live slots and `slots.stacks.warm` counts
 discarded mappings available for reuse. The [polling test](../src/test_native_poll.goose)
 parks two stacks, checks rejection in another Store, then checks capacity
 after cancellation, a failed nested call and teardown with a pending import.
+
+To share a limit across Linux workers, call `wwasi::open_stack_budget(n)`
+once. Require a nonnegative `fd`, then copy the handle into
+`slots.stacks.budget` in each worker before use. Keep the descriptor open
+until every instance is released and every worker has joined. Inspect
+`slots.stacks.failed` for accounting errors and call
+`wwasi::close_stack_budget(budget)` once from the owner. Counts and warm
+mappings remain local. The kernel semaphore enforces the combined limit.
+An abrupt worker exit can strand slots until the host replaces the budget.
+
+The [async pool replay](../src/test_async_pool.goose) uses Rust's
+`wave2_runtime.rs` pause guest. It tests a competing Store and worker,
+resumes in both directions between owner and joined task, and releases a
+pending call. The original Rust test also counts recycled async stacks.
+Goose reuses the root in the frame arena. This test leaves host callbacks
+and Store ownership with the original thread.
 
 The [reuse test](../src/test_pool_reuse.goose) adds an exported grow
 function to the original Rust load fixture. It fills two pages with
