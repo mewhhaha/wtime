@@ -345,7 +345,42 @@ Run `python3 -B scripts/check_typed.py /path/to/rust-checkout` to run six Rust u
 
 ### Rust test inventory
 
-On Linux x64, `cargo test --locked --workspace --all-features --no-fail-fast` in the reference checkout ran 698 passing tests and ignored two. Both ignored decoder tests passed separately with the ledger environment from `tools/checks/opcode_coverage.py` and `WTIME_DECODE_CORPUS` pointing to the eight generated modules. The table counts Rust tests, including documentation tests. A pass in the reference checkout establishes the behavior to reproduce in Goose.
+Run `python3 -B scripts/inventory_reference.py "$RUST" -o build/rust-tests.json` with
+a Rust checkout. The report lists each harness by source and each test by name.
+It keeps ignored cases, optional feature configurations and examples separate.
+Cargo builds and enumerates the tests. The report alone does not establish a pass,
+detect early returns inside a test or establish Goose coverage.
+
+On Linux x64 at `6946bfe6`, the 12 all-feature workspaces listed 1,635 cases
+across 93 harnesses, including seven ignored by default. The unfiltered Rust runs
+reported 1,628 passes and seven ignored. The separate `auto_tier` example passed
+seven tests. The default core workspace lists 497 tests, which overlap the 700
+in the all-feature configuration.
+
+Five of the seven ignored cases ran separately on this host.
+
+- The original decoder ledger reported 584 assigned instructions and 93 reserved
+  encodings. Run `python3 -B tools/checks/opcode_coverage.py --require-complete`
+  from the Rust checkout with the locked sources present in `.cache`.
+- With `WTIME_DECODE_CORPUS` pointing to the Goose `tests/fixtures/feature_profiles`
+  directory, `cargo test --locked -p wtime-decode t024_external_corpus -- --ignored --nocapture`
+  reported 35 decoded modules.
+- Both ignored AOT library tests passed with the external Scriptw and gdev inputs present.
+  Check the file locations in Rust's `src/x64/tests_unit` before running
+  `cargo test --locked --manifest-path tools/wtime-aot/Cargo.toml --lib -- --ignored --nocapture`.
+  The gdev test returns early when its input is absent. With game.wasm SHA-256
+  `a94973c8bcf4f38fe03be7e8e153640e221719b1f44be10b69b3743f395a8309`, Goose
+  `wtime-aot --backend x64 --cdylib --target-cpu x86-64-v3` also produced identical
+  libraries with `--jobs 1` and `--jobs 8`. Rust's internal IR verification only runs in Rust.
+- The [seeded comparison](../scripts/check_native_seeds.py) checks 56 generated cases,
+  three state cases and 35 cases through the ignored batch driver. All matched.
+  An older decoded-only `tier_runner` cannot serve as the reference. Rebuild with
+  `cargo build --locked -p wtime-runtime --example tier_runner --features register-executor`
+  and point `WTIME_TIER_RUNNER` to that executable.
+
+The ignored continuation and HTTP throughput benchmarks remain separate from
+conformance testing. The table below counts the 700 core workspace tests including
+documentation tests.
 
 | Reference package | Rust tests including separate decoder checks | Goose coverage and remaining work |
 | --- | ---: | --- |
@@ -533,11 +568,11 @@ Each engine interns complete recursion groups. The registry accounts for identit
 
 Use `store_create_host_func` for abstract signatures or bind a validated type with `store_create_module_host_func` or `store_create_typed_host_func`. The latter accepts an instance. Callbacks dispatch by kind and ID, consume arguments on the Store stack and leave their results there. The runtime validates argument and result types. [Host memory, table and global interfaces](../src/runtime/host.goose) check store identity and handle kind. Functions and instances still expose local numeric addresses. Slot retirement and general handle generations remain open.
 
-The Rust workspace excludes the following standalone suites. These counts come from the Rust checkout at `2fe6f48` on Linux x86-64. Count each configuration separately because the feature variants overlap. The release evidence under `docs/verification` also belongs to Rust.
+The Rust workspace excludes the following standalone suites. These counts come from the Rust checkout at `6946bfe6` on Linux x86-64. Count each configuration separately because the feature variants overlap. The release evidence under `docs/verification` also belongs to Rust.
 
 | Manifest under `tools/wtime-` | Passed | Failed | Ignored |
 | --- | ---: | ---: | ---: |
-| aot | 271 | 0 | 2 |
+| aot | 276 | 0 | 2 |
 | aot/rt | 26 | 0 | 0 |
 | aot/host | 234 | 0 | 2 |
 | aot/host, example auto_tier | 7 | 0 | 0 |
@@ -545,13 +580,13 @@ The Rust workspace excludes the following standalone suites. These counts come f
 | bindgen-macro | 11 | 0 | 0 |
 | c-api | 6 | 0 | 0 |
 | component | 66 | 0 | 0 |
-| component-host | 192 | 1 | 1 |
+| component-host | 193 | 0 | 1 |
 | component-host, feature tls | 202 | 0 | 1 |
 | goose | 6 | 0 | 0 |
 | wasi | 17 | 0 | 0 |
 | wasi-host | 71 | 0 | 0 |
 
-Run each with `cargo test --locked --no-fail-fast --manifest-path tools/wtime-<name>/Cargo.toml`, adding `--example auto_tier` or `--features tls` where indicated. Set `WTIME_REQUIRE_C_API_TESTS=1`, `WTIME_AOT_REQUIRE_NATIVE_TESTS=1`, `WTIME_REQUIRE_WASIP2_TESTS=1`, `CARGO_BUILD_JOBS=4` and `RUST_TEST_THREADS=4`. Install the wasm32-wasip2 target. The default component host’s concurrent timer and TCP echo test took 116.25 ms and 83.97 ms on retry against a 50 ms limit. The TLS configuration passed it. The ignored workloads require external game and Scriptw modules, a differential batch driver, or opt-in continuation and HTTP benchmarks.
+Run each with `cargo test --locked --no-fail-fast --manifest-path tools/wtime-<name>/Cargo.toml`, adding `--example auto_tier` or `--features tls` where indicated. Set `WTIME_REQUIRE_C_API_TESTS=1`, `WTIME_AOT_REQUIRE_NATIVE_TESTS=1`, `WTIME_REQUIRE_WASIP2_TESTS=1`, `CARGO_BUILD_JOBS=4` and `RUST_TEST_THREADS=4`. Install the wasm32-wasip2 target. The default component host’s concurrent timer and TCP echo test passed at `6946bfe6`. At `2fe6f48` it took 116.25 ms and 83.97 ms on retry against a 50 ms limit. The TLS configuration passed it. The ignored workloads require external game and Scriptw modules, a differential batch driver, or opt-in continuation and HTTP benchmarks.
 
 ### Standalone AOT comparison
 
@@ -804,6 +839,28 @@ Four more cases use [packed byte arrays](../src/runtime/packed.goose) allocated 
 The interpreter uses Store-local slot numbers for raw handles. They expire at collection. Use rooted references across collections. Reclamation compacts live pages and shortens the backing buffer. The process may retain capacity.
 
 For [fixed memory views](../src/runtime/memory_views.goose), use `build_linux_host(..., memory_views=True)` with the private Linux linker. Create 64 KiB-page memory32 regions with `create_view_memory` inside `with_view_store`. Only the requested pages alias the shared arena. Serialize accesses, reserve a disjoint destination until `restore_view` and call `close_memory_views` after the Store callback returns. The views own the mappings until that final close. A private buffer detaches on successful growth, including zero-page growth. A shared alias keeps its original extent. The test verifies byte exchanges, cross-page reads, recovery of the original arena and the absence of the mapping operation from the public compiler.
+
+### Native worker compatibility with dd
+
+```sh
+python3 -B scripts/check_dd_workers.py "$DD_REPO" --require-mpk
+```
+
+The [driver](../scripts/check_dd_workers.py) uses a private archive of a trusted dd
+checkout. It first runs five unmodified `dd_v8` tests against the stock worker
+compiler. It then replaces the worker module compiler in that archive with a
+[test adapter](../tests/fixtures/dd/compile.rs.in). Each guest image must be a
+fresh x64 ELF produced by Goose and loaded by the Rust host with a distinct version.
+Omit `--require-mpk` to run only the stock and ordinary Goose comparisons.
+
+On Linux x64 at dd `36fc2e6`, all five passed in each configuration, including a third
+run that required hardware MPK and checked the Engine's active status. The tests cover
+pure Wasm requests, host logging, hibernation and wake with retained state, cross-thread
+termination of a spinning worker, JS memory and globals, shared and private memory
+views through growth and imported memory after wake. The host still uses dd's pinned
+Rust `wtime-aot-host` 0.9.1 (`dd42e745`) and Scriptw `a52c0865`. It owns signal
+handling, host memory accounting and snapshots. This check does not migrate dd or
+enable MPK in deployed services. It does not test mutually hostile tenants.
 
 ### Scalar, SIMD and bulk memory
 

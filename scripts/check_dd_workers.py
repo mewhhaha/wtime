@@ -1,0 +1,100 @@
+"""Run dd_v8's original worker tests with stock and Goose-generated native guest images."""
+import argparse
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+
+import build
+from check_scriptw import check_elf
+from test import build_test
+
+
+CASES = (
+    "pure_wasm_instance_handle_hibernation_and_termination",
+    "hibernate_wake_preserves_aot_webassembly_memory_and_globals",
+    "shared_wasm_memory_aliases_js_and_guest_across_growth",
+    "private_wasm_memory_views_alias_and_detach_on_guest_growth",
+    "wasm_memory_imports_survive_wake_with_the_same_backing",
+)
+
+
+def adapter(root):
+    path = root / "crates/dd_v8/src/wasm_api.rs"
+    source = path.read_text()
+    marker = "            config.wasm_memory_views(true);"
+    compile_call = '''    let module = Module::new(engine, bytes)
+        .map_err(|e| Error::new(format!("WebAssembly AOT compile failed: {e}")))?;'''
+    if source.count(marker) != 1 or source.count(compile_call) != 1:
+        raise ValueError(f"{path}: review updated worker engine and module construction")
+    source = source.replace(marker, marker + '''
+            config.module_version(wasmtime::ModuleVersionStrategy::Custom(GOOSE_VERSION.into())).unwrap();
+            if std::env::var_os("WTIME_DD_REQUIRE_MPK").is_some() {
+                config.memory_protection_keys(wasmtime::Enabled::Yes);
+            }''')
+    source = source.replace(compile_call, '    let module = goose_worker_module(engine, bytes);')
+    source += f'\nconst GOOSE_VERSION: &str = "dd-goose-{build.bundle_build_id().hex()}";\n'
+    path.write_text(source + (build.ROOT / "tests/fixtures/dd/compile.rs.in").read_text())
+
+
+def test_binary(root, target):
+    output = subprocess.check_output(["cargo", "test", "--locked", "-p", "dd_v8",
+                                      "--test", "hibernation", "--target-dir", target,
+                                      "--no-run", "--message-format=json-render-diagnostics"], cwd=root)
+    artifacts = [json.loads(line) for line in output.splitlines()]
+    binary, = [a["executable"] for a in artifacts if a.get("executable")
+               and a["target"]["name"] == "hibernation"]
+    return binary
+
+
+def verify(root, binary, work, compiler=None, require_keys=False):
+    for case in CASES:
+        directory = work / case
+        directory.mkdir(parents=True)
+        env = os.environ.copy()
+        env.pop("WTIME_DD_REQUIRE_MPK", None)
+        if compiler:
+            env.update(WTIME_DD_COMPILER=str(compiler), WTIME_DD_WORK=str(directory))
+            if require_keys:
+                env["WTIME_DD_REQUIRE_MPK"] = "1"
+        result = subprocess.run([binary, "--exact", case, "--nocapture"], cwd=root / "crates/dd_v8",
+                                env=env, capture_output=True, timeout=180)
+        if result.returncode or b"1 passed" not in result.stdout:
+            raise RuntimeError(f"{case} exited {result.returncode}\n{result.stdout!r}\n{result.stderr!r}")
+        if compiler:
+            images = list(directory.glob("*/worker.cwasm"))
+            if not images or result.stderr.splitlines().count(b"Loaded Goose worker") != len(images):
+                raise AssertionError(f"{case}: missing native worker load confirmation")
+            for image in images:
+                check_elf(image, 3)
+        print(f"PASS {work.name} {case}", flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("checkout", type=Path, help="Trusted local Git checkout of dd")
+    parser.add_argument("--require-mpk", action="store_true", help="Also test the Rust host with MPK required")
+    args = parser.parse_args()
+    revision = subprocess.check_output(["git", "-C", args.checkout, "rev-parse", "HEAD"], text=True).strip()
+    print(f"Testing dd {revision}", flush=True)
+    with tempfile.TemporaryDirectory() as work:
+        tmp = Path(work).resolve()
+        root = tmp / "dd"
+        root.mkdir()
+        with tempfile.TemporaryFile() as archive:
+            subprocess.run(["git", "-C", args.checkout, "archive", revision], stdout=archive, check=True)
+            archive.seek(0)
+            subprocess.run(["tar", "-xf", "-"], cwd=root, stdin=archive, check=True)
+        target = tmp / "target"
+        verify(root, test_binary(root, target), tmp / "stock")
+        adapter(root)
+        compiler = build_test(tmp, "store_compile", build.find_goosew(None), build.find_prev_wtime_aot(None))
+        binary = test_binary(root, target)
+        verify(root, binary, tmp / "goose", compiler)
+        if args.require_mpk:
+            verify(root, binary, tmp / "goose-mpk", compiler, True)
+
+
+if __name__ == "__main__":
+    main()
