@@ -188,6 +188,8 @@ jobs:
             --wtime-aot "$HOME/.local/opt/prev-wtime/wtime-aot"
           RUSTUP_TOOLCHAIN=1.99.0 python3 -B scripts/check_hpack.py .cache/rust-oracle \
             --wtime-aot "$HOME/.local/opt/prev-wtime/wtime-aot"
+          RUSTUP_TOOLCHAIN=1.99.0 python3 -B scripts/check_h2_client.py .cache/rust-oracle \
+            --wtime-aot "$HOME/.local/opt/prev-wtime/wtime-aot"
 
       - name: Run the original Rust proc macro tests with the Goose generator
         run: |

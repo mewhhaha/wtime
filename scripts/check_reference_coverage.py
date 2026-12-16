@@ -15,6 +15,7 @@ import tempfile
 import build
 import check_component
 import check_frontend
+import check_h2_client
 import check_run_original
 import check_reactor
 import check_reports
@@ -374,6 +375,13 @@ def additional_comparisons(rows, root, output):
     ):
         mark(("tools/wtime-component-host", "default", "tests/http2_protocol.rs", name),
              "paired-suite", "hpack")
+
+    log = run("h2_client", root)
+    for name in check_h2_client.CASES:
+        if log.count(f"test {name} ... ok") < 2:
+            raise RuntimeError(f"Incomplete HTTP/2 client comparison for {name}")
+        mark(("tools/wtime-component-host", "default", "tests/http2_protocol.rs", name),
+             "paired-suite", "h2_client")
 
 
 # Record only named Rust tests selected by a successful comparison. The

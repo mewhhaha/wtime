@@ -2172,6 +2172,46 @@ python3 -B scripts/check_hpack.py "$RUST"
 
 The test-only driver calls the Rust library to produce 2,048 blocks across repeated table resizes and evictions. The Goose test checks every decoded field, re-encoded byte and table size. Numeric error codes and stream scope are checked in selected cases. Diagnostic text parity is unverified.
 
+### HTTP/2 client and Preview 3 embedding on Linux x64
+
+The [client](../src/http2/client.goose) multiplexes requests on one connection.
+An embedder supplies a nonblocking, connected socket for an origin that
+explicitly uses HTTP/2 prior knowledge. The [socket driver](../src/wasi/h2_client.goose)
+borrows the descriptor. The embedder closes it after draining writes.
+A caller can send a short prefix of a body, retry when credit changes,
+cancel a single request or finish with trailers. Consume fields and DATA
+before the next poll. Return stream credit with `client_release` after
+consuming DATA. Connection credit is independent of each reader.
+
+For a Preview 3 guest, use [the two-Store example](../src/test_p3_h2_client.goose).
+Keep one [P3H2Connection](../src/wasi/p3_h2_client.goose) per origin and
+trust domain with a fresh, separate response arena. Use `preview3_h2c_call`
+with `poll_interface`. Call `p3_h2_drive` for each participating Store
+after polling its guest, including after cancellation. Call `p3_h2_poll`
+on transport readiness, then drive the Stores to deliver their replies.
+Use `h2_client_interest` and `client_deadline` to arm socket and timer
+wakeups. Call `p3_h2_release` before dropping a Store with outstanding
+sends. The guest needs the usual network grant. Requests for another
+authority are rejected. The adapter buffers each guest message within
+its host limits and supports cooperative sends only. The CLI continues
+to use HTTP/1.x for plain HTTP. TLS negotiation, automatic pool rollover
+and Preview 3 HTTPS remain open.
+
+```sh
+cargo build --manifest-path "$RUST/tools/wtime-component-host/Cargo.toml" --locked --lib
+python3 -B scripts/check_h2_client.py "$RUST"
+```
+
+[The comparison](../scripts/check_h2_client.py) runs six original tests in
+Rust `6946bfe6`, then keeps their Rust servers and replaces each client
+with Goose. It checks out-of-order results on 16 streams, 327,817 bytes
+in each direction, bidirectional trailers, HEAD, mid-stream cancellation,
+a 413 during upload, 160,000 bytes of full-duplex echo, slot reclamation
+and GOAWAY refusal. Two of those servers also run with two independent
+Preview 3 instances using `p3-http-api.wasm`. The two-Store tests cover
+cancellation, out-of-order delivery, denied authority, timeout, response
+size limits and reuse of the connection after an error.
+
 ### Plaintext HTTP/2 serving on Linux x64
 
 By default, `wtime-run serve` accepts HTTP/1.x and the HTTP/2 prior-knowledge preface on the same port. Use `--no-http2` or set `HttpServerConfig.enable_http2` to false for an HTTP/1.x listener. An HTTP/2 [connection process](../src/wasi/h2_session.goose) owns the socket, HPACK tables and flow-control windows. Each admitted stream runs in a separate handler process. A [private channel](../src/wasi/h2_transport.goose) carries body requests, response chunks and trailers. The connection returns stream credit as the handler consumes data. The listener still owns overall admission and metrics.
@@ -2185,7 +2225,7 @@ python3 -B scripts/check_h2c.py --runner build/wtime-run --oracle "$RUST/tools/w
 
 The [independent client](../scripts/h2.mjs) sends four concurrent requests to `http-h2c.wasm` and three to `p3-h2c.wasm`, both from Rust’s `v070_integration.rs`. [The comparison](../scripts/check_h2c.py) also checks HTTP/1.1 on both ports, byte counts and responses to a disabled preface. A raw client checks SETTINGS, the connection window, a 100 response before sending DATA, two cancelled streams, 413 and 417 responses, and a graceful GOAWAY. A Preview 3 upload stays open while a second stream is cancelled after its first chunk and a third request completes. A separate pooled run uses `http-hash.wasm` to verify a 256 KiB upload, a trailer and a seven-byte response window. Both servers passed locally. The error cases use the default 16 MiB cap and an oversized declaration. The Rust embedding test uses a 32-byte cap.
 
-The handler factory runs in each stream process. State mutated there does not propagate back to the listener. The same payload can use a separate empty final DATA frame and the timing of WINDOW_UPDATE can differ. Further work includes per-stream timeout behavior, shared embedding state, more protocol error cases, outgoing HTTP/2 and TLS with ALPN. The [native bundle checks](#running-trusted-native-core-modules-on-linux-x64) cover a separate Preview 3 server.
+The handler factory runs in each stream process. State mutated there does not propagate back to the listener. The same payload can use a separate empty final DATA frame and the timing of WINDOW_UPDATE can differ. Further work includes per-stream timeout behavior, shared embedding state, more protocol error cases, automatic client pooling and TLS with ALPN. The [native bundle checks](#running-trusted-native-core-modules-on-linux-x64) cover a separate Preview 3 server.
 
 ### Precompiled artifact metadata on Linux x64 and ARM64
 

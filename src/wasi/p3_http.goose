@@ -133,6 +133,11 @@ fn p3_upload(ctx: Preview2&, s: wrt::Store&, inst: wcomp::ComponentInstance&, ke
 
 fn p3_exchange(ctx: Preview2&, s: wrt::Store&, inst: wcomp::ComponentInstance&, event: wcomp::ComponentHostCall,
     arg: wcomp::ComponentVal, out: wcomp::ComponentVal&) -> wcomp::ComponentError {
+    return p3_exchange_with(ctx,s,inst,event,arg,out) { reply => http_progress(ctx,reply) };
+}
+
+fn p3_exchange_with<Progress>(ctx: Preview2&, s: wrt::Store&, inst: wcomp::ComponentInstance&, event: wcomp::ComponentHostCall,
+    arg: wcomp::ComponentVal, out: wcomp::ComponentVal&) -> wcomp::ComponentError {
     let ty = ctx.http.results[HTTP_HANDLE-HTTP_ERR];
     var reply = event.token;
     var key: u64 = 0;
@@ -159,7 +164,7 @@ fn p3_exchange(ctx: Preview2&, s: wrt::Store&, inst: wcomp::ComponentInstance&, 
         if s.cancelled || epoch_expired(ctx) { code = 7; break; }
         let ready = p3_upload(ctx, s, inst, key);
         if ready >= 0 { code = ready; break; }
-        if ready == -1 && http_progress(ctx, reply) { break; }
+        if ready == -1 && Progress(reply) { break; }
         let m = ctx.messages.get(reply);
         if !m { return wcomp::resource_error("missing HTTP exchange"); }
         if ready == -2 && clock_ns() >= m.exchange.deadline { code = 10; break; }
