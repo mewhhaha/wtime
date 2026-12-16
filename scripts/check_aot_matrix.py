@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Replay the Rust x64 AOT differential matrix using the original ABI driver."""
+"""Replay the Rust x64 and ARM64 AOT comparisons using the original ABI driver."""
 import argparse
 from collections import Counter
 import os
@@ -13,7 +13,51 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def capture(source, trace, work):
+def capture_arm(crate, trace, work):
+    """Observe the original ARM64 simulator after each interpreter comparison."""
+    tests = crate / "src/aarch64/tests_aarch64"
+    helpers = tests / "helpers.rs"
+    source = helpers.read_text()
+    hooks = {
+        "    // 1. Reference `wtime-runtime` instance.": """
+    use std::{fs, io::Write};
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::path::PathBuf::from(std::env::var_os("WTIME_TRACE_DIR").unwrap())
+        .join(format!("{id:04}"));
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("test"), std::thread::current().name().unwrap()).unwrap();
+    fs::write(dir.join("name"), label).unwrap();
+    fs::write(dir.join("guest.wasm"), wasm).unwrap();
+    fs::write(dir.join("reference.so"), &img.elf).unwrap();
+    let mut input = fs::File::create(dir.join("input")).unwrap();
+    let mut expected = fs::File::create(dir.join("expected")).unwrap();
+""",
+        "        match ref_res {": """
+        writeln!(input, "call {fname} {arg_bits:016x}").unwrap();
+        if rc == 0 { writeln!(expected, "Exact {a64_res:016x} 0").unwrap(); }
+        else { writeln!(expected, "Trap {a64_trap} 0").unwrap(); }
+""",
+        "        let a64_mem_base =": """
+        writeln!(input, "mem 0 {mem_check_len}").unwrap();
+        write!(expected, "MEM ").unwrap();
+        for b in &ref_mem { write!(expected, "{b:02x}").unwrap(); }
+        writeln!(expected).unwrap();
+""",
+    }
+    for needle, hook in hooks.items():
+        if source.count(needle) != 1:
+            raise RuntimeError(f"ARM64 helper changed at {needle}")
+        source = source.replace(needle, hook + needle)
+    helpers.write_text(source)
+    driver = (crate / "src/x64/tests_oracle/helpers.rs").read_text()
+    (trace / "driver.c").write_text(driver.split('const ORACLE_DRIVER_C: &str = r#"', 1)[1].split('"#;', 1)[0])
+    env = dict(os.environ, WTIME_TRACE_DIR=str(trace), CARGO_TARGET_DIR=str(work / "target"))
+    subprocess.run(["cargo", "test", "--locked", "--lib", "aarch64::tests_aarch64::",
+                    "--", "--test-threads=1"], cwd=crate, env=env, check=True)
+
+
+def capture(source, trace, work, arm=False):
     """Instrument a temporary checkout without changing the original comparisons."""
     scratch = work / "reference"
     scratch.mkdir()
@@ -24,6 +68,8 @@ def capture(source, trace, work):
     shutil.copytree(source / "crates", scratch / "crates", ignore=ignore)
     crate = scratch / "tools/wtime-aot"
     shutil.copytree(source / "tools/wtime-aot", crate, ignore=ignore)
+    if arm:
+        return capture_arm(crate, trace, work)
     helpers = crate / "src/x64/tests_oracle/helpers.rs"
     needle = '    let root = crate::build::create_fresh_test_root("wtime-aot-x64-oracle");'
     code = helpers.read_text()
@@ -120,6 +166,28 @@ def gc_pressure(case, driver, runner, work):
     return check_driver(runner, driver, work / "guest.so", script, lines)
 
 
+def memory_nan_differences(expected, actual):
+    """Report changed bytes in quiet NaN lanes after exact native agreement."""
+    if expected[0] != "MEM" or actual[0] != "MEM":
+        return None
+    a, b = bytes.fromhex(expected[1]), bytes.fromhex(actual[2])
+    if len(a) != len(b):
+        return None
+    offsets = []
+    for i, (x, y) in enumerate(zip(a, b)):
+        if x == y:
+            continue
+        for width, mask in ((4, 0x7fc00000), (8, 0x7ff8000000000000)):
+            pos = i - i % width
+            if pos + width <= len(a) and all(
+                    int.from_bytes(data[pos:pos+width], "little") & mask == mask for data in (a, b)):
+                offsets.append(i)
+                break
+        else:
+            return None
+    return offsets or None
+
+
 def arm_compare(args, trace, work, driver):
     """Compare native ARM64 results, keeping rejected modules out of the call count."""
     flags = ["--backend", "aarch64", "--cdylib"]
@@ -135,15 +203,20 @@ def arm_compare(args, trace, work, driver):
         count = script.count(b"call ")
         native = []
         for producer in (args.arm_oracle, args.aot):
-            image = work / "guest.so"
-            image.unlink(missing_ok=True)
-            result = subprocess.run([producer, case / "guest.wasm", *flags, "-o", image],
-                                    capture_output=True, timeout=60)
-            if result.returncode:
-                if result.returncode != 4 or b"only supported for StoreCdylib target" not in result.stderr:
-                    raise SystemExit(f"{name} unexpected rejection by {producer}: {result.stderr!r}")
-                native.append(("rejected", result.stdout, result.stderr))
-                continue
+            if producer is None:
+                # Replay the exact image exercised by the Rust simulator,
+                # including its profile, size and incremental options.
+                image = case / "reference.so"
+            else:
+                image = work / "guest.so"
+                image.unlink(missing_ok=True)
+                result = subprocess.run([producer, case / "guest.wasm", *flags, "-o", image],
+                                        capture_output=True, timeout=60)
+                if result.returncode:
+                    if result.returncode != 4 or b"only supported for StoreCdylib target" not in result.stderr:
+                        raise SystemExit(f"{name} unexpected rejection by {producer}: {result.stderr!r}")
+                    native.append(("rejected", result.stdout, result.stderr))
+                    continue
             result = subprocess.run([*runner, driver, image], input=script, capture_output=True,
                                     check=True, timeout=30)
             output = result.stdout.splitlines()
@@ -170,15 +243,26 @@ def arm_compare(args, trace, work, driver):
             for want, got in zip(expected, actual, strict=True):
                 if not matches(want.split(), got.split()):
                     differences.append(name)
-                    break
+                    if args.arm_tests:
+                        offsets = memory_nan_differences(want.split(), got.split())
+                        if not offsets:
+                            raise SystemExit(f"{name} ARM64 simulator mismatch: {want[:100]} vs {got[:100]}")
+                        print(f"{name} differs from simulator in quiet NaN bytes at offsets {offsets}")
+                    else:
+                        break
     if failures:
         raise SystemExit(f"ARM64 mismatches {failures}. Matched {admitted} sequences "
                          f"({calls} calls) and {rejected} admission errors.")
-    if (admitted, rejected, calls, skipped_calls) != (52, 10, 1100, 408):
+    totals = (44, 0, 407, 0) if args.arm_tests else (52, 10, 1100, 408)
+    if (admitted, rejected, calls, skipped_calls) != totals:
         raise SystemExit(f"unexpected ARM64 coverage: {admitted=} {rejected=} {calls=} {skipped_calls=}")
     print(f"ARM64 matched Rust on {admitted} sequences ({calls} calls) and "
           f"{rejected} admission errors ({skipped_calls} calls not run)")
-    print(f"Both ARM64 producers differed from the x64 interpreter on {sorted(differences)}")
+    print(f"Both ARM64 producers differed from the interpreter on {sorted(differences)}")
+    if args.arm_tests:
+        groups = {(case / "test").read_text() for case in trace.glob("[0-9]*")}
+        if len(groups) != 23:
+            raise SystemExit(f"Unexpected ARM64 oracle group count {len(groups)}")
     return 0
 
 
@@ -186,7 +270,7 @@ def compare(args, trace, work):
     driver = work / "driver"
     subprocess.run([*shlex.split(args.cc), "-O1", "-o", driver, trace / "driver.c", "-ldl", "-lm"],
                    check=True, timeout=60)
-    if args.arm_oracle:
+    if args.arm_oracle or args.arm_tests:
         return arm_compare(args, trace, work, driver)
     tests, failures = Counter(), Counter()
     passed = failed = calls = matched = 0
@@ -250,12 +334,15 @@ def main():
     parser.add_argument("--arm-oracle", type=Path,
                         help="compare the full ARM64 matrix directly with this Rust wtime-aot")
     parser.add_argument("--filter")
+    parser.add_argument("--arm-tests", action="store_true", help="use the original ARM64 comparisons (only use trusted traces, which contain native code)")
     parser.add_argument("--verbose", action="store_true")
     sources = parser.add_mutually_exclusive_group(required=True)
     sources.add_argument("--trace", type=Path, help="existing trace directory")
     sources.add_argument("--reference", type=Path, help="Rust v0.15.0 source checkout on Linux x64")
     parser.add_argument("--save", type=Path, help="new directory for reusable reference traces")
     args = parser.parse_args()
+    if args.arm_tests and (args.backend != "aarch64" or args.arm_oracle or args.filter):
+        parser.error("--arm-tests requires --backend aarch64 without --arm-oracle")
     if args.arm_oracle and (args.filter or args.backend != "aarch64"):
         parser.error("--arm-oracle requires the full aarch64 comparison")
     if args.save and not args.reference:
@@ -265,7 +352,7 @@ def main():
         trace = args.trace
         if args.reference:
             trace = args.save.resolve() if args.save else work / "traces"
-            capture(args.reference, trace, work)
+            capture(args.reference, trace, work, args.arm_tests)
         return compare(args, trace, work)
 
 

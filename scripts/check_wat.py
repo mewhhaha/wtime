@@ -10,9 +10,9 @@ import subprocess
 import tempfile
 
 
-def annotations(root, target, tmp):
+def annotations(root, target, tmp, flags=()):
     build = subprocess.run(
-        ["cargo", "test", "--locked", "-p", "wtime-conformance", "--test", "annotations",
+        ["cargo", "test", "--locked", "-p", "wtime-conformance", *flags, "--test", "annotations",
          "--no-run", "--message-format=json"],
         cwd=root, stdout=subprocess.PIPE, text=True, check=True,
     )
@@ -31,7 +31,7 @@ def annotations(root, target, tmp):
     return Path(targets["wtime-conformance"]["executable"])
 
 
-def inputs(root):
+def original_inputs(root):
     annotation = (root / "tests/annotations.rs").read_text()
     cli = (root / "src/cli.rs").read_text()
     originals = re.findall(r'r#"(.*?)"#', annotation, re.S)
@@ -41,6 +41,10 @@ def inputs(root):
     yield "(module)"
     yield from originals
     yield from compact
+
+
+def inputs(root):
+    yield from original_inputs(root)
     # Compare the *encoder* outcome. Some malformed binaries (including
     # duplicate starts) must be emitted for the decoder to reject later.
     cases = Path(__file__).resolve().parents[1] / "tests/fixtures/conformance/encoder-cases.txt"

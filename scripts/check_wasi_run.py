@@ -141,6 +141,7 @@ def original(host, runner, tmp, bootstrap):
         cwd=host, text=True, timeout=30)
     if "1 passed; 0 failed; 0 ignored;" not in output:
         raise AssertionError(output)
+    print("Goose CLI replay: wtime_wasi_run_cli_executes_module_and_enforces_flags")
     adapted, names = adapt_guests(host, tmp)
     env["GOOSE_PREVIEW1_TEST"] = str(build_linux_test(tmp, "preview1_files", build.find_goosew(None),
                                                      build.find_prev_wtime_aot(bootstrap)))
@@ -152,6 +153,11 @@ def original(host, runner, tmp, bootstrap):
                             stdout=subprocess.PIPE, timeout=30)
     if output.returncode or f"{len(names)} passed; 0 failed; 0 ignored;" not in output.stdout:
         raise AssertionError(output.stdout)
+    observed = sorted(re.findall(r"^test (\w+) \.\.\. ok$", output.stdout, re.M))
+    if observed != sorted(names):
+        raise AssertionError(output.stdout)
+    for name in observed:
+        print(f"Goose guest replay: {name}")
     print(f"Passed {len(names)} adapted WASI host tests through the native runner and Goose embedding")
     check_cursor(host, libs["wtime_wasi_host"], tmp, bootstrap)
 
@@ -219,7 +225,7 @@ def compare(reference, runner, encoder, tmp):
     bad.write_bytes(b"bad")
     cases += [[bad], ["--fuel=0", app], ["--fuel=+100", "--spectre", app],
               ["--", app, "--", "--help"], [app, "--unknown"],
-              ["--dir", str(tmp) + "::/work", "--ro-dir=.", "--env", "FOO=bar=baz", "--spectre",
+              ["--dir", str(tmp) + "::/work", "--ro-dir=" + str(tmp) + "::/data", "--dir", ".", "--env", "FOO=bar=baz", "--spectre",
                "--fuel", "500", "--epoch-ms=250", app, "--", "--guest-flag", "hello"],
               ["--dir", r"C:\sandbox\work::/work", app], ["--ro-dir", r"D:\data::/data", app]]
     errors = []

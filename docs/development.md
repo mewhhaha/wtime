@@ -345,39 +345,44 @@ Run `python3 -B scripts/check_typed.py /path/to/rust-checkout` to run six Rust u
 
 ### Rust test inventory
 
-The [per-test report](reference-coverage.tsv) compares Rust `6946bfe6` and
-Goose `a4f52146` on Linux x64. One full run covered all 17 Rust
-configurations and the existing adapters. Three supplemental runs on the
-same build added 38 CLI, host and interaction comparisons, 18 decoder
-checks and nine native AOT comparisons. The script now includes these
-three steps. The Preview 3 HTTP/2 replay also exercised two of the six
-client cases across multiple Stores. The key is workspace, configuration,
+The [per-test report](reference-coverage.tsv) compares Rust `6946bfe6`
+with Goose on Linux x64. The full run at `a4f52146` covered 17 Rust
+configurations. Three supplemental runs on the same build added 38 CLI,
+host and interaction comparisons, 18 decoder checks and nine native AOT
+comparisons. The Preview 3 HTTP/2 replay also exercised two of six
+client cases across multiple Stores. Additional comparisons with the
+`750e8694` sources covered conformance, Preview 1 and ARM64 library
+calls under QEMU. The conformance adapter runs both the default and
+instrumented CLI with the corresponding Rust feature selection.
+Each matched 25 embedded WAST inputs, including the report counters
+when enabled. The key is workspace, configuration,
 test target and name. The 17 configurations overlap. Rust reported 2,329
 passes and 10 ignored entries across 2,339 rows. Rust tests can return early.
 The Rust result column records what the harness reported.
 
 | Goose evidence | Rows | Interpretation |
 | --- | ---: | --- |
-| `goose-cli` | 18 | Original subprocess tests passed with the Goose launcher. |
+| `goose-cli` | 25 | Original subprocess tests passed with the Goose launcher. |
 | `goose-c-library` | 6 | C clients and adapted unit tests linked against the Goose library. |
 | `goose-generator-rust-macro` | 6 | The Rust macro used the Goose generator. |
 | `goose-compiler-rust-store` | 135 | The Rust Store used the Goose compiler in a passing test. This includes the external Scriptw pair. |
-| `call-replay` | 546 | Decoder, validator, component or x64 ABI calls matched. The surrounding Rust assertions remain separate. |
+| `call-replay` | 569 | Decoder, validator, component, x64 or ARM64 ABI calls matched. The surrounding Rust assertions remain separate. |
 | `goose-generator-rust-consumer` | 13 | Rust tests compiled or inspected Goose-generated bindings and checked errors. |
-| `adapted-rust-client` | 7 | Original Preview 1 tests ran against a Goose host via a test adapter. |
-| `fixture-replay` | 29 | Default CLI reports for inputs from 19 script tests and generator responses for WIT from ten unit tests matched. |
-| `paired-suite` | 646 | A named Rust test ran alongside a successful Goose port or fixture comparison. Individual assertions can differ. |
+| `adapted-rust-client` | 17 | Original Preview 1 tests ran against a Goose host via a test adapter. |
+| `fixture-replay` | 54 | Both CLI configurations matched 19 script and three compact import fixtures each. Ten WIT fixtures matched the generator. |
+| `paired-suite` | 671 | A named Rust test ran alongside a successful Goose port or fixture comparison. Individual assertions can differ. |
 | `driver-replay` | 15 | The original library driver or its command transcript ran against both producers. |
-| `shared-port` | 290 | Both Rust feature configurations passed. This row shares the other configuration's Goose evidence. |
+| `shared-port` | 291 | Both Rust feature configurations passed. This row shares the other configuration's Goose evidence. |
 | `stock-reader-rejection` | 2 | Rust rejected the foreign build fingerprint. Both cases passed with the separate pinned reader. |
 | `no-compiler-call` | 2 | The adapted test ran without invoking either compiler entrypoint under observation. |
 | `opt-in-pair` | 5 | Rust ignored these in the initial run. The two decoder audits ran in both configurations and the AOT batch driver ran separately with Goose comparisons. |
 | `ignored` | 5 | Rust ignored the test in this configuration. No additional paired run appears in this report. |
-| `not-selected` | 408 | Other tests in the same target have evidence. This case was outside the recorded selection. |
-| `unmapped` | 206 | The report has no per-case evidence for this target and configuration. |
+| `not-selected` | 378 | Other tests in the same target have evidence. This case was outside the recorded selection. |
+| `unmapped` | 145 | The report has no per-case evidence for this target and configuration. |
 
 The [comparison script](../scripts/check_reference_coverage.py) reruns
-both Rust selections by exact name for the 290 shared rows. Feature
+both Rust selections by exact name for 290 shared rows. The last
+shared row uses the same Goose watchdog port for two Rust configurations. Feature
 flags can change assertions. The ledger counts only one Goose comparison
 per pair. The two CLI metadata tests run the original Rust instructions
 with the Goose executable. The decoder compares the same 584 assigned
@@ -385,7 +390,7 @@ instructions, 93 reserved encodings and 35 external modules per selection.
 The seeded comparison runs seven families, three state checks and the
 35-case batch. Its Rust comparator self-test has no Goose invocation.
 
-The 614 unselected or unmapped rows and 290 shared rows leave 904 entries
+The 523 unselected or unmapped rows and 291 shared rows leave 814 entries
 without a separate Goose comparison in those three categories. Other
 scripts may exercise some of them. The inventory tracks these gaps in
 [#24](https://github.com/mewhhaha/wtime/issues/24). The two stock reader
@@ -407,10 +412,13 @@ the Rust revision with the locked sources in its `.cache` directory. Use
 Rust 1.99.0 with the Wasm targets, WABT and the same `GOOSEW` and
 `WTIME_AOT_BIN` as the build. Keep the build unchanged during the run.
 The Scriptw directory holds `smoke.wasm` and `smoke.wasm.runtime.wasm`.
-Omitting that option records `skipped-scriptw`.
+Omitting that option records `skipped-scriptw`. For the 23 additional
+ARM64 test groups, provide QEMU, Zig and an ARM64 glibc sysroot.
+Omitting `--arm-qemu` leaves those rows unselected.
 
 ```sh
-python3 -B scripts/check_reference_coverage.py "$RUST" \
+export QEMU_LD_PREFIX="$ARM_SYSROOT"
+python3 -B scripts/check_reference_coverage.py "$RUST" --arm-qemu "$QEMU_AARCH64" \
   --out-dir build/coverage --scriptw-dir "$SCRIPTW_DIR"
 ```
 
@@ -1695,7 +1703,28 @@ python3 -B scripts/check_aot_matrix.py --trace build/aot-traces --backend aarch6
   --arm-oracle "$RUST_AOT" --aot build/wtime-aot
 ```
 
-Under QEMU, both producers ran 52 sequences (1,100 calls). Both rejected nine GC modules and one threading module for the library target (408 calls unexecuted). The rejection messages and all executed results matched with defaults, `--flag opt-size` and `--flag spectre-mitigations`. Rust accepts `--baseline` only on x64.
+For the original ARM64 tests, run the following command on Linux x64.
+Use a trusted checkout. Saved ARM64 traces include native shared libraries
+which the driver loads when replaying with `--trace`.
+
+```sh
+QEMU_LD_PREFIX="$ARM_SYSROOT" python3 -B scripts/check_aot_matrix.py \
+  --reference "$RUST" --backend aarch64 --arm-tests \
+  --cc "zig cc -target aarch64-linux-gnu" --qemu "$QEMU_AARCH64"
+```
+
+All 60 ARM64 Rust tests passed. Of those, 23 exercised the shared
+interpreter and simulator helper. Their 44 sequences supplied 407 calls
+and 28 memory reads. The driver loaded each original Rust image and a
+Goose image compiled from the same Wasm. All native transcripts matched
+exactly under QEMU. In `a64_simd_236` and `a64_stage7_relaxed_simd_all20`,
+both native producers differed from the simulator at 26 and four bytes
+respectively. The differing bytes were quiet NaN signs and payloads.
+The script reports the offsets and fails on other simulator differences.
+The replay does not check the compiler's internal assertions about
+instruction selection, allocation, or reuse.
+
+In the separate x64-derived matrix under QEMU, both producers ran 52 sequences (1,100 calls). Both rejected nine GC modules and one threading module for the library target (408 calls unexecuted). The rejection messages and all executed results matched with defaults, `--flag opt-size` and `--flag spectre-mitigations`. Rust accepts `--baseline` only on x64.
 
 With `--flag guard-pages`, 51 sequences (1,097 calls) and ten admission errors matched. In `vector_stack`, both returned trap 2 for a 16-byte store starting at 65,521 in a 65,536-byte memory. Rust ARM64 under QEMU changed part of the final 16 bytes. Goose checks the whole range first and preserved those bytes, matching the interpreter. The comparison reports this difference and exits unsuccessfully.
 

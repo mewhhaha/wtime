@@ -291,6 +291,180 @@ def decoder_comparisons(rows, root, output):
                            comparisons=["test_decoder"])
 
 
+def arm_oracle_rows(rows, trace, log):
+    if "ARM64 matched Rust on 44 sequences (407 calls)" not in log:
+        raise RuntimeError("Incomplete ARM64 comparison")
+    observed = Counter()
+    for case in trace.glob("[0-9]*"):
+        test = (case / "test").read_text()
+        observed[test] += (case / "input").read_bytes().count(b"call ")
+    if len(observed) != 23 or sum(observed.values()) != 407:
+        raise RuntimeError("Unexpected ARM64 test selection")
+    for test, calls in observed.items():
+        row = rows["tools/wtime-aot", "all-features", "src/lib.rs", test]
+        if row["goose"] != "unmapped" or row["rust"] != "ok" or not calls:
+            raise RuntimeError(f"Unexpected ARM64 result for {test}: {row}")
+        row.update(goose="call-replay", fixture="arm64-native", calls=calls)
+
+
+def arm_oracle_comparisons(rows, root, output, args):
+    with tempfile.TemporaryDirectory() as work:
+        trace = Path(work) / "traces"
+        path = output / "arm-matrix.log"
+        with path.open("w") as log:
+            subprocess.run([sys.executable, "-B", "scripts/check_aot_matrix.py", "--reference", root,
+                            "--arm-tests", "--backend", "aarch64", "--cc", args.arm_cc,
+                            "--qemu", args.arm_qemu, "--save", trace], check=True, cwd=ROOT,
+                           stdout=log, stderr=subprocess.STDOUT)
+        arm_oracle_rows(rows, trace, path.read_text())
+
+
+def wasi_command_comparisons(rows, log):
+    prefix = ("tools/wtime-wasi-host", "all-features")
+    guests = re.findall(r"^Goose guest replay: (\w+)$", log, re.M)
+    cli = re.findall(r"^Goose CLI replay: (\w+)$", log, re.M)
+    if len(guests) != 10 or len(cli) != 1 or "exact comparisons" not in log:
+        raise RuntimeError("Incomplete WASI command replay")
+    for target, names in (("tests/wasi_host.rs", guests + cli),
+                          ("src/main.rs", ["tests::parses_all_flags_and_guest_args",
+                                           "tests::rejects_invalid_flags",
+                                           "tests::parses_windows_drive_letter_mounts"])):
+        if sorted(names) != sorted(k[3] for k in rows if k[:3] == (*prefix, target)):
+            raise RuntimeError(f"Different WASI test selection for {target}")
+        for name in names:
+            row = rows[(*prefix, target, name)]
+            if row["rust"] != "ok" or row["goose"] != "unmapped":
+                raise RuntimeError(f"Unexpected WASI result for {name}: {row}")
+            status = "goose-cli" if name in cli else "adapted-rust-client" if name in guests else "paired-suite"
+            row.update(goose=status, comparisons=["wasi_run"])
+    if "Both independent cursors matched Rust" not in log:
+        raise RuntimeError("Missing WASI directory cursor comparisons")
+    row = rows[(*prefix, "src/lib.rs", "os_fs::tests::incremental_dir_cursor_streams_bounded_batches")]
+    if row["rust"] != "ok" or row["goose"] != "unmapped":
+        raise RuntimeError(f"Unexpected cursor result: {row}")
+    row.update(goose="paired-suite", comparisons=["wasi_run"])
+
+
+def conformance_comparisons(rows, root, output):
+    """Compare decoded runs with both Rust feature sets, including report counters."""
+    import check_wat
+
+    tool = root / "tools/wtime-conformance"
+    unit = "tools/wtime-conformance/src/main.rs"
+    annotations = "tools/wtime-conformance/tests/annotations.rs"
+    originals = check_reports.original_scripts(root)
+    with tempfile.TemporaryDirectory() as work, (output / "conformance.log").open("w") as log:
+        tmp = Path(work)
+        worker = build_test(tmp, "workers", build.find_goosew(None), build.find_prev_wtime_aot(None))
+        subprocess.run([worker, "--allow-files", "/", "--"], check=True, timeout=30)
+        for config in ("default", "all-features"):
+            def record(name, adapter, status="paired-suite", target=unit):
+                row = rows[".", config, target, name]
+                if row["rust"] != "ok" or row["goose"] != "unmapped":
+                    raise RuntimeError(f"Unexpected reference case {name}: {row}")
+                row.update(goose=status, comparisons=[adapter])
+
+            directory = tmp / config
+            directory.mkdir()
+            flags = ["--all-features"] if config == "all-features" else []
+            compiler = ROOT / "build/wtime-conformance"
+            if flags:
+                subprocess.run([sys.executable, "-B", "scripts/build.py", "--target", "wtime-conformance",
+                                "--out-dir", directory, "--performance-counters", "--opcode-coverage"],
+                               cwd=ROOT, check=True, stdout=log)
+                compiler = directory / "wtime-conformance"
+            oracle = check_wat.annotations(tool, compiler, directory, flags)
+            for i in range(1, 4):
+                record(f"t159_case_0{i}", "annotations", "goose-cli", annotations)
+
+            def invoke(binary, *args):
+                run = subprocess.run([binary, *args], capture_output=True, timeout=45, cwd=ROOT)
+                return run.returncode, run.stdout, run.stderr
+
+            def encode(binary):
+                wasm.unlink(missing_ok=True)
+                result = invoke(binary, "encode", wat, "-o", wasm)
+                return result, wasm.read_bytes() if wasm.exists() else None
+
+            wat, wasm = directory / "input.wat", directory / "out.wasm"
+            for text in check_wat.original_inputs(tool):
+                wat.write_text(text)
+                if encode(oracle) != encode(compiler):
+                    raise AssertionError((config, text))
+            record("cli::tests::t012_encode", "wat")
+            for i in range(1, 4):
+                record(f"cli::compact_text_tests::t089_case_0{i}", "wat", "fixture-replay")
+            for args in (["--mode", "missing"], ["--register-entry-threshold", "3",
+                                                "--register-entry-threshold", "4"],
+                         *[["--register-entry-threshold", v] for v in ("", "0", "-1", "+3", "3.0",
+                                                                      "18446744073709551616")]):
+                expected = invoke(oracle, "run", *args)
+                assert expected[0] == 1 and invoke(compiler, "run", *args) == expected, args
+            record("cli::tests::unknown_mode_is_rejected", "reports")
+            record("cli::p143_tests::p143_threshold_option_requires_one_positive_u64", "reports")
+
+            def report(binary, *args):
+                dest.unlink(missing_ok=True)
+                result = invoke(binary, "run", "--profile", profile, "--suite", src, "--report", dest, *args)
+                data = json.loads(dest.read_bytes())
+                return result, {k: v for k, v in data.items() if k not in check_reports.IDENTITY}
+
+            def compare(*args):
+                expected = report(oracle, *args)
+                actual = report(compiler, *args)
+                if expected != actual:
+                    raise AssertionError((config, src, args, expected, actual))
+                print(config, src.name, expected[0][0], expected[1]["executed"], file=log, flush=True)
+                return expected[1]
+
+            dest = directory / "report.json"
+            profile = "mvp"
+            src = directory / "test.wast"
+            assert compare()["failed"] == 1
+            src.write_text("(module)")
+            first = compare()["source_hash"]
+            assert compare()["source_hash"] == first
+            src.write_text("(module (func))")
+            assert compare()["source_hash"] != first
+            assert compare("--filter", "no-such-prefix")["failed"] == 1
+            for case in ("t011_case_01", "t011_case_02", "t011_case_03", "t034_filtered_selection_fails"):
+                record("corpus::tests::" + case, "reports")
+
+            # Drive the value-matching unit tests through public WAST assertions.
+            profile = "all-phase3-core"
+            for value, pattern, failures in (
+                    ("f32.const -nan:0x400042", "f32.const nan:arithmetic", 0),
+                    ("f32.const inf", "f32.const nan:arithmetic", 1),
+                    ("f32.const nan:0x42", "f32.const nan:arithmetic", 1),
+                    ("f64.const -nan", "f64.const nan:canonical", 0),
+                    ("i32.const 4", "either (i32.const 3) (i32.const 4)", 0),
+                    ("i32.const 5", "either (i32.const 3) (i32.const 4)", 1),
+                    ("v128.const i32x4 1 2 3 4", "v128.const i32x4 1 2 3 4", 0),
+                    ("v128.const i32x4 1 2 3 4", "v128.const i32x4 1 2 3 5", 1)):
+                kind = value.split(".")[0]
+                src.write_text(f'(module (func (export "f") (result {kind}) {value})) '
+                               f'(assert_return (invoke "f") ({pattern}))')
+                data = compare()
+                assert data["executed"] == 1 and data["failed"] == failures
+            record("script::pattern_tests::t012_nan_and_allowed_sets", "reports")
+            record("script::pattern_tests::t012_vector_lanes", "reports")
+            src.write_text('(module (func (export "f") i32.const -2147483648 i32.const -1 i32.div_s drop)) '
+                           '(assert_trap (invoke "f") "unreachable")')
+            assert compare()["failed"] == 1
+            record("script::legacy_tests::t012_wrong_trap_fails", "reports")
+            record("script::thread_acceptance_tests::t135_case_02", "test_workers",
+                   "shared-port" if flags else "paired-suite")
+
+            for i, (name, profile, text) in enumerate(originals):
+                src = directory / f"{name}-{i}.wast"
+                src.write_text(text)
+                compare()
+            for name in {name for name, _, _ in originals}:
+                key, = [k for k in rows if k[:3] == (".", config, unit)
+                        and k[3].startswith("script::") and k[3].endswith("::" + name)]
+                record(key[3], "reports-counted" if flags else "reports", "fixture-replay")
+
+
 def command_comparisons(rows, root, output):
     """Run default and all-feature Rust clients with corresponding Goose ports."""
     cli = root / "crates/wtime-cli"
@@ -460,16 +634,11 @@ def additional_comparisons(rows, root, output):
     for key in names:
         mark(key, "fixture-replay", "wit_fixtures")
 
-    # The same embedded WAST text occurs in both Rust builds. Record the
-    # default CLI replay only once, without implying other tiers were run.
+    # Keep path, identity, replay and diagnostic checks in addition to
+    # comparing the original cases under both feature selections.
     subprocess.run(["cargo", "build", "--locked", "-p", "wtime-conformance"], cwd=root, check=True)
-    log = run("reports", "--oracle", root / "target/debug/wtime-conformance", "--rust-source", root)
-    if "25 inputs from 19 Rust script tests matched the oracle" not in log:
-        raise RuntimeError("Incomplete script comparison")
-    for name in {name for name, _, _ in check_reports.original_scripts(root)}:
-        key, = [k for k in rows if k[:3] == (".", "default", "tools/wtime-conformance/src/main.rs")
-                and k[3].startswith("script::") and k[3].endswith("::" + name)]
-        mark(key, "fixture-replay", "reports")
+    run("reports", "--oracle", root / "target/debug/wtime-conformance")
+    conformance_comparisons(rows, root, output)
 
     log = run("reactor", root)
     integrations = [k for k in rows if k[0] == "tools/wtime-wasi-host" and k[2] == "tests/reactor.rs"]
@@ -480,6 +649,8 @@ def additional_comparisons(rows, root, output):
     for name in check_reactor.LINUX_CASES:
         mark(("tools/wtime-wasi-host", "all-features", "src/lib.rs", "os_reactor::tests::" + name),
              "paired-suite", "reactor")
+
+    wasi_command_comparisons(rows, run("wasi_run", root))
 
     log = run("wasip1_files", root)
     results = Counter(re.findall(r"^test (\w+) \.\.\. ok$", log, re.M))
@@ -735,6 +906,8 @@ def main():
     parser.add_argument("reference", type=Path, help="clean Rust checkout with locked test sources")
     parser.add_argument("--out-dir", type=Path, required=True)
     parser.add_argument("--scriptw-dir", type=Path, help="directory with smoke.wasm and smoke.wasm.runtime.wasm")
+    parser.add_argument("--arm-qemu", type=Path, help="run the ARM64 oracle groups with this QEMU executable")
+    parser.add_argument("--arm-cc", default="zig cc -target aarch64-linux-gnu")
     args = parser.parse_args()
     root = args.reference.resolve(strict=True)
     output = args.out_dir.resolve()
@@ -745,6 +918,8 @@ def main():
     rows, errors = rust_runs(root, output, harnesses)
     try:
         observations(rows, root, output, args.scriptw_dir.resolve(strict=True) if args.scriptw_dir else None)
+        if args.arm_qemu:
+            arm_oracle_comparisons(rows, root, output, args)
     except Exception as exc:
         errors.append(str(exc))
         raise
