@@ -1,0 +1,361 @@
+// Test-only adapter for dd's pure Handle fixture. Rust owns the request and
+// DDPW0001 envelope. The selected C API owns the engine, code and Store.
+// All function signatures and scalar tags below follow include/wtime.h.
+// The boxed callback state outlives the instance, linker and Store.
+use std::ffi::{CStr, c_char, c_void};
+type Ptr = *mut c_void;
+#[repr(C)]
+union Payload {
+    word: u32,
+    wide: u64,
+}
+#[repr(C)]
+struct Value {
+    kind: u8,
+    bits: Payload,
+}
+#[repr(C)]
+struct Bytes {
+    data: *mut u8,
+    len: usize,
+}
+type Callback = unsafe extern "C" fn(Ptr, *const Value, usize, *mut Value, usize) -> Ptr;
+#[link(name = "wtime_c_api")]
+unsafe extern "C" {
+    fn wtime_error_message(error: Ptr) -> *const c_char;
+    fn wtime_error_delete(error: Ptr);
+    fn wtime_config_new() -> Ptr;
+    fn wtime_config_epoch_interruption(config: Ptr, enable: bool);
+    fn wtime_config_delete(config: Ptr);
+    fn wtime_engine_new(config: Ptr, err: *mut Ptr) -> Ptr;
+    fn wtime_engine_delete(engine: Ptr);
+    fn wtime_engine_increment_epoch(engine: Ptr);
+    fn wtime_module_new(engine: Ptr, input: *const u8, length: usize, err: *mut Ptr) -> Ptr;
+    fn wtime_module_delete(module: Ptr);
+    fn wtime_store_new(engine: Ptr, err: *mut Ptr) -> Ptr;
+    fn wtime_store_set_epoch_deadline(store: Ptr, ticks: u64) -> Ptr;
+    fn wtime_store_delete(store: Ptr);
+    fn wtime_linker_new(engine: Ptr, err: *mut Ptr) -> Ptr;
+    fn wtime_linker_delete(linker: Ptr);
+    fn wtime_linker_define_func(
+        linker: Ptr,
+        module: *const c_char,
+        name: *const c_char,
+        params: *const u8,
+        np: usize,
+        results: *const u8,
+        nr: usize,
+        callback: Callback,
+        data: Ptr,
+        finalizer: Ptr,
+    ) -> Ptr;
+    fn wtime_linker_instantiate(linker: Ptr, store: Ptr, module: Ptr, err: *mut Ptr) -> Ptr;
+    fn wtime_instance_delete(instance: Ptr);
+    fn wtime_instance_call(
+        store: Ptr,
+        instance: Ptr,
+        name: *const c_char,
+        args: *const Value,
+        nargs: usize,
+        out: *mut Value,
+        nout: usize,
+    ) -> Ptr;
+    fn wtime_instance_memory_read(
+        store: Ptr,
+        instance: Ptr,
+        name: *const c_char,
+        pos: usize,
+        out: *mut u8,
+        n: usize,
+    ) -> Ptr;
+    fn wtime_instance_memory_write(
+        store: Ptr,
+        instance: Ptr,
+        name: *const c_char,
+        pos: usize,
+        input: *const u8,
+        n: usize,
+    ) -> Ptr;
+    fn wtime_store_capture_snapshot(store: Ptr, err: *mut Ptr) -> Ptr;
+    fn wtime_snapshot_from_bytes(input: *const u8, n: usize, err: *mut Ptr) -> Ptr;
+    fn wtime_store_restore_snapshot(store: Ptr, snap: Ptr) -> Ptr;
+    fn wtime_snapshot_to_bytes(snap: Ptr, out: *mut Bytes) -> Ptr;
+    fn wtime_snapshot_delete(snap: Ptr);
+    fn wtime_bytes_delete(out: *mut Bytes);
+}
+
+fn check(err: Ptr) -> Result<(), Error> {
+    if err.is_null() {
+        return Ok(());
+    }
+    unsafe {
+        let msg = CStr::from_ptr(wtime_error_message(err))
+            .to_string_lossy()
+            .into_owned();
+        wtime_error_delete(err);
+        Err(Error::new(msg))
+    }
+}
+
+#[derive(Default)]
+struct Host {
+    now: i64,
+    logs: Vec<(usize, usize)>,
+}
+
+unsafe extern "C" fn now(
+    data: Ptr,
+    _: *const Value,
+    _: usize,
+    result: *mut Value,
+    _: usize,
+) -> Ptr {
+    unsafe {
+        *result = Value {
+            kind: 1,
+            bits: Payload {
+                wide: (*data.cast::<Host>()).now as u64,
+            },
+        };
+    }
+    std::ptr::null_mut()
+}
+
+unsafe extern "C" fn log(data: Ptr, args: *const Value, _: usize, _: *mut Value, _: usize) -> Ptr {
+    // This fixture retains request bytes until dd_dealloc.
+    unsafe {
+        (*data.cast::<Host>()).logs.push((
+            (*args).bits.word as usize,
+            (*args.add(1)).bits.word as usize,
+        ));
+    }
+    std::ptr::null_mut()
+}
+
+#[derive(Default)]
+pub(super) struct Guest {
+    engine: Ptr,
+    module: Ptr,
+    store: Ptr,
+    linker: Ptr,
+    instance: Ptr,
+    host: Box<Host>,
+}
+
+impl Drop for Guest {
+    fn drop(&mut self) {
+        unsafe {
+            wtime_instance_delete(self.instance);
+            wtime_linker_delete(self.linker);
+            wtime_store_delete(self.store);
+            wtime_module_delete(self.module);
+            wtime_engine_delete(self.engine);
+        }
+    }
+}
+
+impl Guest {
+    pub(super) fn new(wasm: &[u8]) -> Result<Self, Error> {
+        let mut g = Self::default();
+        let mut err = std::ptr::null_mut();
+        unsafe {
+            let config = wtime_config_new();
+            assert!(!config.is_null());
+            wtime_config_epoch_interruption(config, true);
+            g.engine = wtime_engine_new(config, &mut err);
+            wtime_config_delete(config);
+            check(err)?;
+            g.module = wtime_module_new(g.engine, wasm.as_ptr(), wasm.len(), &mut err);
+            check(err)?;
+            g.store = wtime_store_new(g.engine, &mut err);
+            check(err)?;
+            check(wtime_store_set_epoch_deadline(g.store, 1))?;
+            g.linker = wtime_linker_new(g.engine, &mut err);
+            check(err)?;
+            let data = (&mut *g.host as *mut Host).cast();
+            check(wtime_linker_define_func(
+                g.linker,
+                c"dd".as_ptr(),
+                c"log".as_ptr(),
+                [0, 0].as_ptr(),
+                2,
+                std::ptr::null(),
+                0,
+                log,
+                data,
+                std::ptr::null_mut(),
+            ))?;
+            check(wtime_linker_define_func(
+                g.linker,
+                c"dd".as_ptr(),
+                c"now_ms".as_ptr(),
+                std::ptr::null(),
+                0,
+                [1].as_ptr(),
+                1,
+                now,
+                data,
+                std::ptr::null_mut(),
+            ))?;
+            g.instance = wtime_linker_instantiate(g.linker, g.store, g.module, &mut err);
+            check(err)?;
+        }
+        Ok(g)
+    }
+
+    fn call(&self, name: &CStr, params: &[u32], nout: usize) -> Result<u64, Error> {
+        let args: Vec<_> = params
+            .iter()
+            .map(|&x| Value {
+                kind: 0,
+                bits: Payload { wide: x.into() },
+            })
+            .collect();
+        let mut result = Value {
+            kind: 0,
+            bits: Payload { wide: 0 },
+        };
+        unsafe {
+            check(wtime_instance_call(
+                self.store,
+                self.instance,
+                name.as_ptr(),
+                args.as_ptr(),
+                args.len(),
+                &mut result,
+                nout,
+            ))?;
+        }
+        // The C union only guarantees initialization of its active member.
+        Ok(match (nout, result.kind) {
+            (0, _) => 0,
+            (1, 0) => unsafe { result.bits.word.into() },
+            (1, 1) => unsafe { result.bits.wide },
+            _ => panic!("unexpected dd export result"),
+        })
+    }
+
+    fn read(&self, pos: usize, len: usize) -> Result<Vec<u8>, Error> {
+        if len > MAX_PURE_WASM_FRAME_BYTES {
+            return Err(Error::new("oversized frame"));
+        }
+        let mut buf = vec![0; len];
+        unsafe {
+            check(wtime_instance_memory_read(
+                self.store,
+                self.instance,
+                std::ptr::null(),
+                pos,
+                buf.as_mut_ptr(),
+                len,
+            ))?;
+        }
+        Ok(buf)
+    }
+
+    pub(super) fn request(
+        &mut self,
+        body: &[u8],
+        now_ms: i64,
+        terminated: &AtomicBool,
+        cancel: Option<&PureWasmCancellation>,
+        logger: &Option<PureWasmLogFn>,
+    ) -> Result<Vec<u8>, Error> {
+        let canceled =
+            || cancel.is_some_and(|c| matches!(*c.state.borrow(), InvocationState::Canceled));
+        if canceled() {
+            return Err(Error::new("request was aborted"));
+        }
+        if terminated.load(Ordering::Acquire) {
+            return Err(Error::new("pure-Wasm worker execution terminated"));
+        }
+        // A cancelled request must not poison the next call on this Store.
+        unsafe {
+            check(wtime_store_set_epoch_deadline(self.store, 1))?;
+        }
+        self.host.now = now_ms;
+        let size = u32::try_from(body.len()).unwrap();
+        let ptr = self.call(c"dd_alloc", &[size], 1)? as u32;
+        unsafe {
+            check(wtime_instance_memory_write(
+                self.store,
+                self.instance,
+                std::ptr::null(),
+                ptr as usize,
+                body.as_ptr(),
+                body.len(),
+            ))?;
+        }
+        // Only the epoch tick may cross threads. Join before releasing the Engine.
+        let engine = self.engine as usize;
+        let done = AtomicBool::new(false);
+        let packed = std::thread::scope(|scope| {
+            let watcher = scope.spawn(|| {
+                while !done.load(Ordering::Acquire) {
+                    if terminated.load(Ordering::Acquire) || canceled() {
+                        unsafe {
+                            wtime_engine_increment_epoch(engine as Ptr);
+                        }
+                        break;
+                    }
+                    std::thread::park_timeout(std::time::Duration::from_millis(1));
+                }
+            });
+            let result = self.call(c"dd_handle", &[ptr, size], 1);
+            done.store(true, Ordering::Release);
+            watcher.thread().unpark();
+            result
+        });
+        if canceled() || terminated.load(Ordering::Acquire) {
+            let err = packed.expect_err("the Store must trap during the spin");
+            assert!(err.to_string().contains("execution interrupted"), "{err}");
+            assert_ne!(self.read(0, 4)?, [0; 4], "guest must have entered its loop");
+            if canceled() {
+                eprintln!("C Store interrupted by request cancellation: {err}");
+                return Err(Error::new("request was aborted"));
+            }
+            eprintln!("C Store interrupted by dd RuntimeHandle: {err}");
+            return Err(Error::new("pure-Wasm worker execution terminated"));
+        }
+        let value = packed?;
+        let (start, len) = (value as u32, (value >> 32) as u32);
+        let response = self.read(start as usize, len as usize)?;
+        for (off, count) in std::mem::take(&mut self.host.logs) {
+            if let Some(cb) = logger {
+                cb(&String::from_utf8_lossy(&self.read(off, count)?));
+            }
+        }
+        self.call(c"dd_dealloc", &[ptr, size], 0)?;
+        self.call(c"dd_dealloc", &[start, len], 0)?;
+        Ok(response)
+    }
+
+    pub(super) fn capture(&self) -> Result<Vec<u8>, Error> {
+        unsafe {
+            let mut err = std::ptr::null_mut();
+            let snap = wtime_store_capture_snapshot(self.store, &mut err);
+            check(err)?;
+            let mut bytes = Bytes {
+                data: std::ptr::null_mut(),
+                len: 0,
+            };
+            let result = wtime_snapshot_to_bytes(snap, &mut bytes);
+            wtime_snapshot_delete(snap);
+            check(result)?;
+            let out = std::slice::from_raw_parts(bytes.data, bytes.len).to_vec();
+            wtime_bytes_delete(&mut bytes);
+            Ok(out)
+        }
+    }
+
+    pub(super) fn restore(&self, raw: &[u8]) -> Result<(), Error> {
+        unsafe {
+            let mut err = std::ptr::null_mut();
+            let snap = wtime_snapshot_from_bytes(raw.as_ptr(), raw.len(), &mut err);
+            check(err)?;
+            let result = wtime_store_restore_snapshot(self.store, snap);
+            wtime_snapshot_delete(snap);
+            check(result)
+        }
+    }
+}

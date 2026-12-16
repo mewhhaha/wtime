@@ -1046,6 +1046,42 @@ For [fixed memory views](../src/runtime/memory_views.goose), use `build_linux_ho
 
 ### Native worker compatibility with dd
 
+#### Running the dd Handle test with three Store implementations
+
+On Linux x64 build the Goose C API and Rust main's `tools/wtime-c-api`, then run
+
+```sh
+python3 -B scripts/check_dd_store.py "$DD_REPO" --oracle "$RUST/tools/wtime-c-api/target/debug/libwtime_c_api.so"
+```
+
+The [driver](../scripts/check_dd_store.py) archives the trusted dd checkout at
+HEAD and runs the original `pure_wasm_instance_handle_hibernation_and_termination`
+test plus a [second tenant and cancellation case](../tests/fixtures/dd/cancel.rs.in).
+It runs both first with the pinned Rust host. Then it replaces the Store calls
+in the temporary copy of `PureWasmInstance` with a [test client of the C ABI](../tests/fixtures/dd/store.rs.in).
+The same test executable runs once per library in a fresh process. To reuse Cargo
+dependencies, pass `--target-dir DIR`. Without `--oracle` the Rust main comparison
+is skipped.
+
+Both cases passed on dd `36fc2e6` with its pin `dd42e745`, Rust main
+`6946bfe6` and Goose `98be8691`. The original test logs the first request,
+hibernates into DDPW0001, wakes in a new Store and terminates an active spin
+from another thread. The added case checks a separate request cancellation,
+reuse of the cancelled request's Store, response limits, a second live tenant,
+an expired handle and a fresh tenant. Both C libraries report an interrupt.
+The adapter verifies the guest updated its loop counter before interruption.
+
+This is a local integration test of the Handle fixture. Each C Store gets a
+separate Engine. A test thread translates the dd termination flag or cancellation
+token into an epoch tick. The two tenants in the reuse test share one process.
+dd retains its Rust module admission, API, response policy, snapshot envelope
+and compression. The client reads log bytes before deallocation. It relies on
+the guest's four-page maximum and does not configure arbitrary host memory
+budgets or MPK through the C interface. JS workers, Fetch and production
+deployment remain outside this test.
+
+#### Comparing guest compilers and keyed execution
+
 ```sh
 python3 -B scripts/check_dd_workers.py "$DD_REPO" --require-mpk
 ```
