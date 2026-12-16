@@ -251,7 +251,7 @@ fn check_target(o: const Options&) {
 fn launcher_plan(o: const Options&) {
     var msg: u8[>..]=[];
     format(msg,"plan ",o.backend," ",if o.cdylib { 1 } else { 0 }," ",o.input-1," ",o.cache-1," ",o.rt-1,
-           " ",o.cpu-1," ",o.jobs-1," ",o.limit-1," ",o.toolchain-1," ",o.train-1);
+           " ",o.cpu-1," ",o.jobs-1," ",o.limit-1," ",o.toolchain-1," ",o.train-1," ",o.output-1);
     msg.push(' ');
     duration_text(msg,o.budget_ns);
     write_stdout(msg);
@@ -407,6 +407,20 @@ fn check_native_module(o: const Options&, m: const wdec::Module&) {
     }
 }
 
+fn signature_text(msg: u8[>..]&, m: const wdec::Module&, ft: wtype::SubTypeRec) {
+    msg.append("FuncType { params: [");
+    for i in ft.len1 {
+        if i!=0 { msg.append(", "); }
+        signature_type(msg,m.val_types[ft.start1+i]);
+    }
+    msg.append("], results: [");
+    for i in ft.len2 {
+        if i!=0 { msg.append(", "); }
+        signature_type(msg,m.val_types[ft.start2+i]);
+    }
+    msg.append("] }");
+}
+
 fn check_callbacks(o: const Options&, m: const wdec::Module&) {
     let native=o.backend=="x64" || o.backend=="aarch64";
     for imp in m.imports {
@@ -421,18 +435,8 @@ fn check_callbacks(o: const Options&, m: const wdec::Module&) {
         option_quote(msg,wdec::mod_slice(m,imp.name_span));
         msg.append(" has unsupported ");
         if native {
-            let ft=m.subtypes[imp.type_idx];
-            msg.append("signature FuncType { params: [");
-            for i in ft.len1 {
-                if i!=0 { msg.append(", "); }
-                signature_type(msg,m.val_types[ft.start1+i]);
-            }
-            msg.append("], results: [");
-            for i in ft.len2 {
-                if i!=0 { msg.append(", "); }
-                signature_type(msg,m.val_types[ft.start2+i]);
-            }
-            msg.append("] }");
+            msg.append("signature ");
+            signature_text(msg,m,m.subtypes[imp.type_idx]);
         } else { msg.append(problem); }
         option_error(o.build,if native { 4 } else { 1 },msg);
     }

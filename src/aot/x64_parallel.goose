@@ -12,6 +12,7 @@ import decode.decoder;
 import validate.validator;
 import validate.streaming;
 import aot.options;
+import aot.standalone_imports;
 import aot.library;
 import aot.x64_asm;
 import aot.x64_vreg;
@@ -492,6 +493,7 @@ fn try_compile_x64_parallel(
 
     // Run standard native module/export/entry admission checks now that validation passed.
     check_native_module(options, m_out);
+    check_standalone_imports(options, m_out, process_lib);
     for ex in m_out.exports {
         if ex.kind == wtype::ExternalKind.Memory && library_role(wdec::mod_slice(m_out, ex.name)) == VIEW_RW {
             return false, wtype::err_ok();

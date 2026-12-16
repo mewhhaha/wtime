@@ -156,7 +156,8 @@ fn c_metadata(m: const wdec::Module&, roles: const u8[:], slots: const u32[:], r
 
 fn c_error(msg: const u8[:]) -> wtype::Error { return wtype::err_new(wtype::ErrorKind.Link,msg); }
 
-fn compile_c99(m: const wdec::Module&, dir: const u8[:], guards: bool, spectre: bool) -> wtype::Error {
+fn compile_c99(m: const wdec::Module&, dir: const u8[:], guards: bool, spectre: bool,
+               start: i64, budget_ns: i64) -> wtype::Error {
     if m.imports.len!=(m.imported_funcs as i64) { return c_error("unsupported non-function import"); }
     if m.memories.len>0 && (m.memories[0].shared || m.memories[0].page_size_log2!=16) {
         return c_error("unsupported C memory layout");
@@ -224,17 +225,22 @@ fn compile_c99(m: const wdec::Module&, dir: const u8[:], guards: bool, spectre: 
     if !c_metadata(m,roles,slots,rt,code) { return c_error("unsupported C import signature"); }
     if !c_initialization(m,rt,code) { return c_error("unsupported C constant expression"); }
     rt.append(C_EXPORTS);
-    if !make_dir(dir) { return c_error("failed to create C output directory"); }
     for i in m.bodies.len {
+        if (i & 63) == 0 && clock_ns()-start >= budget_ns {
+            return c_error("cgen function emission: exceeded build time limit");
+        }
         var frame: u8[>..]=[];
         let e=c_function(m,i,roles,spectre,code,chunks,frame);
         if !wtype::err_is_ok(e) { return e; }
         if frame.len>0 {
+            if !make_dir(dir) { return c_error("failed to create C output directory"); }
             var name: u8[>..]=[];
             format(name,"f",i+(m.imported_funcs as i64),"_st.h");
             if !c_file(dir,name,frame) { return c_error("failed writing outlined C frame"); }
         }
     }
+    if clock_ns()-start >= budget_ns { return c_error("cgen write: exceeded build time limit"); }
+    if !make_dir(dir) { return c_error("failed to create C output directory"); }
     if !c_file(dir,"wtime_aot_rt.h",header) || !c_file(dir,"types.h",types) ||
         !c_file(dir,"rt_exports.c",rt) || !c_file(dir,"sc0.c",code) || !c_file(dir,"sh0.c",chunks) {
         return c_error("failed writing C sources");

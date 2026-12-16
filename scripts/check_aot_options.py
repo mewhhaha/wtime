@@ -225,6 +225,7 @@ def entries(oracle, goose, tmp, qemu):
     # Test admission before either compiler can publish a cached executable.
     modules = [
         ("", None), ('(func (export "main") (result i32) i32.const 5)', None),
+        ('(import "env" "cb" (func (param i32) (result i32)))', None),
         ('(func (export "_start") (param i32))', None),
         ('(func (export "_start") (result i64) i64.const 7)', None),
         ('(memory (export "_start") 1)', None),
@@ -237,6 +238,21 @@ def entries(oracle, goose, tmp, qemu):
               (if (i32.ne (global.get 0) (i32.const 1)) (then unreachable)))
               (start $s)""", 1),
     ]
+    # The standalone signature check precedes entry selection. An invalid
+    # callback must never be treated as a successful no-op, even when unused.
+    for group, name, signature in (
+        ("env", "cb", "(param i32) (result i32)"),
+        ("env", "gs_os_time_ns", "(param i64)"),
+        ("env", "gs_os_write_file", "(param i32 i64 i32) (result i32)"),
+        ("env", "gs_f64_digits", "(param f32 i32 i64) (result i32)"),
+        ("env", "bench_barrier", "(param f64) (result i64)"),
+        ("env", "wt_view_spawn", ""),
+        ("goose", "print_i64", "(param f64)"),
+        ("goose", "format_f32", "(param i32 i32) (result i32)"),
+        ("wasi_snapshot_preview1", "fd_write", "(param f32)"),
+        ("wasi_snapshot_preview1", "proc_exit", "(param i32) (result i32)"),
+    ):
+        modules.append((f'(import "{group}" "{name}" (func {signature})) (func (export "_start"))', None))
     for instruction in ("i32.const 0 i32.const 0 i32.div_s drop",
                         "i32.const -2147483648 i32.const -1 i32.div_s drop",
                         "i32.const 65535 i32.load drop", "i32.const 1 table.get 0 drop",
@@ -380,8 +396,8 @@ def deadlines(oracle, goose, tmp):
     assert not (tmp / "late-cache").exists()
     print(f"Matched {count} expired deadline checks on all four backends")
 
-    # Delay only the emission process. The real parser and the publication
-    # steps still run in the launcher with a valid input and output path.
+    # Stall after writing the actual artifact but before returning control
+    # to the launcher. Cancellation must discard even a complete staged output.
     slow = tmp / "slow-native"
     slow.mkdir()
     launcher = slow / "wtime-aot"
@@ -390,7 +406,11 @@ def deadlines(oracle, goose, tmp):
     native = slow / "wtime-aot.host.elf"
     native.write_text("""#!/bin/sh
 for arg do
-    if [ "$arg" = --host-publish ]; then touch native-started; exec sleep 30; fi
+    if [ "$arg" = --host-publish ]; then
+        "$REAL_AOT" "$@" || exit $?
+        touch emitted
+        exec sleep 30
+    fi
 done
 exec "$REAL_AOT" "$@"
 """)
@@ -398,21 +418,38 @@ exec "$REAL_AOT" "$@"
     real = goose.with_name("wtime-aot.host.elf")
     if not real.exists():
         real = goose.with_name("wtime-aot.elf")
-    for backend in ("x64", "aarch64"):
-        destination = slow / backend
-        destination.write_bytes(b"previous")
-        proc = subprocess.run([launcher, tmp / "sample.wasm", "--backend", backend,
-                               "--time-limit", "0.5", "-o", destination], cwd=slow,
-                              env={**os.environ, "REAL_AOT": str(real)}, capture_output=True, timeout=5)
-        assert (slow / "native-started").exists() and proc.returncode == 1, proc
-        (slow / "native-started").unlink()
-        assert proc.stderr == b"wtime-aot: x64: compilation time limit exceeded\n", proc
-        assert not proc.stdout and destination.read_bytes() == b"previous"
-        assert not list(slow.glob("*.stage-*"))
-        result = run(goose, [tmp / "sample.wasm", "--backend", backend, "--time-limit", "60",
-                             "-o", destination], slow)
-        assert result[0] == 0 and destination.read_bytes().startswith(b"\x7fELF"), result
-    print("Interrupted both native emitters and preserved the previous destination before retry")
+    for backend in ("x64", "aarch64", "c", "rust"):
+        project = backend in ("c", "rust")
+        destination = slow / (backend + " output\n")
+        previous = destination
+        if project:
+            destination.mkdir()
+            (destination / "keep").write_bytes(b"untouched")
+            previous = destination / ("sc0.c" if backend == "c" else "Cargo.toml")
+        previous.write_bytes(b"previous")
+        flags = [tmp / ("library.wasm" if project else "sample.wasm"), "--backend", backend,
+                 "-o", slow / "unused", "-o", destination]
+        if project:
+            flags.append("--cdylib")
+        proc = subprocess.run([launcher, *flags, "--time-limit", "2"], cwd=slow,
+                              env={**os.environ, "REAL_AOT": str(real)}, capture_output=True, timeout=10)
+        assert (slow / "emitted").exists() and proc.returncode == 1, proc
+        (slow / "emitted").unlink()
+        phase = {"c": "cgen", "rust": "rust codegen"}.get(backend)
+        error = (f"{phase} function emission: exceeded build time limit" if project
+                 else "x64: compilation time limit exceeded")
+        assert proc.stderr == f"wtime-aot: {error}\n".encode(), proc
+        assert not proc.stdout and previous.read_bytes() == b"previous"
+        assert not (slow / "unused").exists() and not list(slow.rglob("*.stage-*"))
+        if project:
+            assert set(destination.iterdir()) == {previous, destination / "keep"}
+        result = run(goose, [*flags, "--time-limit", "60"], slow)
+        assert result == (0, b"", b""), result
+        if project:
+            assert previous.read_bytes() != b"previous" and (destination / "keep").read_bytes() == b"untouched"
+        else:
+            assert destination.read_bytes().startswith(b"\x7fELF")
+    print("Interrupted all four emitters after staging, preserved previous outputs and retried")
 
     # A slow compiler probe must consume the same budget as linking.
     # This process would sleep past the outer test timeout without a timer.

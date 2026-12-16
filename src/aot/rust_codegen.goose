@@ -299,7 +299,7 @@ fn rust_command(m: const wdec::Module&, out: u8[>..]&, path: const u8[:], flat: 
 }
 
 fn compile_rust(m: const wdec::Module&, lib: bool, input: const u8[:], name: const u8[:], dir: const u8[:],
-    path: const u8[:], rt: const u8[:], flat: bool) -> wtype::Error {
+    path: const u8[:], rt: const u8[:], flat: bool, start: i64, budget_ns: i64) -> wtype::Error {
     var package: u8[>..]=[];
     if !rust_package(input,name,package) { return rust_error("invalid Cargo package name"); }
     if m.imports.len!=(m.imported_funcs as i64) { return rust_error("unsupported non-function import"); }
@@ -325,6 +325,9 @@ fn compile_rust(m: const wdec::Module&, lib: bool, input: const u8[:], name: con
         format(code,"pub fn f",i,"(ctx:&mut dyn Guest,args:&mut [V])->R<()> { ctx.import(",i,",args) }\n");
     }
     for bi in m.bodies.len {
+        if (bi & 63) == 0 && clock_ns()-start >= budget_ns {
+            return rust_error("rust codegen function emission: exceeded build time limit");
+        }
         let e=rust_function(m,bi,code);
         if !wtype::err_is_ok(e) { return e; }
     }
@@ -345,6 +348,7 @@ fn compile_rust(m: const wdec::Module&, lib: bool, input: const u8[:], name: con
         let e=rust_command(m,root,path,flat,rt.len>0);
         if !wtype::err_is_ok(e) { return e; }
     }
+    if clock_ns()-start >= budget_ns { return rust_error("rust codegen functions: exceeded build time limit"); }
     if !rust_project(dir,package,lib,root,code,data,rt) { return rust_error("failed to write Cargo project"); }
     return wtype::err_ok();
 }

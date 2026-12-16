@@ -4,6 +4,7 @@ import hashlib
 import os
 from pathlib import Path
 import re
+import shutil
 import stat
 import subprocess
 import tempfile
@@ -204,6 +205,76 @@ def check(compiler, tmp, goose):
     print(f"{compiler} passed four original C drivers, outlining, names, cache, guard-pages, host_range, static-inbounds, vector-v128 and header checks", flush=True)
 
 
+def check_workers(compiler, tmp):
+    # Keep the first compiler wave at a barrier until all its peers start.
+    # This tests the job limit without inferring parallelism from build times.
+    wrapper = tmp / "cc"
+    wrapper.write_text("""#!/usr/bin/env python3
+import fcntl
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+real = os.environ["REAL_CC"]
+work = Path(os.environ["EVENTS"])
+if "-shared" in sys.argv:
+    if os.environ.get("FAIL_LINK") == "timeout":
+        (work.parent / "linking").touch()
+        time.sleep(60)
+    if os.environ.get("FAIL_LINK") == "error":
+        sys.exit(12)
+if "-c" in sys.argv and any(arg.endswith(".i") for arg in sys.argv):
+    marker = work / str(os.getpid())
+    limit = int(os.environ["LANES"])
+    ready = work.parent / "ready"
+    with (work.parent / "lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        marker.touch()
+        active = len(list(work.iterdir()))
+        if active > limit:
+            sys.exit(14)
+        if active == limit:
+            ready.touch()
+    deadline = time.monotonic() + 10
+    while not ready.exists():
+        if time.monotonic() >= deadline:
+            sys.exit(13)
+        time.sleep(0.01)
+    result = subprocess.run([real, *sys.argv[1:]])
+    marker.unlink()
+    sys.exit(result.returncode)
+os.execv(real, [real, *sys.argv[1:]])
+""")
+    wrapper.chmod(0o755)
+    for jobs in (1, 2, 3):
+        root = tmp / f"workers-{jobs}"
+        events = root / "events"
+        events.mkdir(parents=True)
+        cache = root / "cache"
+        env = dict(os.environ, PATH=f"{tmp}:{os.environ['PATH']}", REAL_CC=shutil.which("cc"),
+                   EVENTS=str(events), LANES=str(jobs))
+        cmd = [compiler, "build", tmp / "barriers.wasm", "--backend", "c", "--cdylib",
+               "--jobs", str(jobs), "--cache", cache]
+        result = subprocess.run(cmd, env=dict(env, FAIL_LINK="error"), capture_output=True, timeout=60)
+        assert result.returncode == 12 and not result.stdout, result
+        assert (root / "ready").exists()
+        assert not list(cache.rglob("*.o")) and not list(cache.rglob("*.stage-*"))
+        assert not list(cache.rglob("library.so"))
+        if jobs == 2:
+            stalled = subprocess.run([*cmd, "--time-limit", "10"], env=dict(env, FAIL_LINK="timeout"),
+                                     capture_output=True, timeout=30)
+            assert (root / "linking").exists() and stalled.returncode == 1, stalled
+            assert not stalled.stdout and b"exceeded its time limit of 10s" in stalled.stderr, stalled
+            assert not list(cache.rglob("*.o")) and not list(cache.rglob("*.stage-*"))
+            assert not list(cache.rglob("library.so"))
+            lib = Path(subprocess.check_output(cmd, env=env, text=True, timeout=90).strip())
+            artifact(lib)
+            assert len(list(cache.rglob("*.o"))) == 3
+    print("C workers honored jobs 1/2/3 and discarded private objects after link failures and cancellation")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("reference", type=Path)
@@ -216,6 +287,8 @@ def main():
             fixtures(args.reference, tmp)
             check(compiler.resolve(), tmp, compiler == args.aot)
             source_library_probe(tmp, compiler.resolve(), "c", args.reference.resolve(), compiler == args.aot)
+            if compiler == args.aot:
+                check_workers(compiler.resolve(), tmp)
 
 
 if __name__ == "__main__":

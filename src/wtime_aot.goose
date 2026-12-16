@@ -11,6 +11,7 @@ import runtime.digest;
 import aot.cache;
 import aot.store_incremental;
 import aot.options;
+import aot.standalone_imports;
 import aot.pgo;
 import aot.elf;
 import aot.x64_codegen;
@@ -209,6 +210,7 @@ fn run_aot_compile(
 
     let admitting = clock_ns();
     if native { waot::check_native_module(options, m); }
+    if native && !cdylib { waot::check_standalone_imports(options,m,PROCESS_SUPPORT); }
     if cdylib { waot::check_callbacks(options,m); }
     if native {
         for ex in m.exports {
@@ -269,7 +271,7 @@ fn run_aot_compile(
         if is_build {
             if !env("WTIME_C_STAGE",dir) || dir.len==0 { fail_aot(1,"missing C staging directory"); }
         } else { dir.append(out_path); }
-        ce=waot::compile_c99(m,dir,guards,spectre);
+        ce=waot::compile_c99(m,dir,guards,spectre,start,options.budget_ns);
         if !wtype::err_is_ok(ce) {
             if is_build {
                 var msg: u8[>..]=[];
@@ -317,7 +319,7 @@ fn run_aot_compile(
             rust_name.clear();
             rust_name.append("aot-guest");
         } else { dir.append(out_path); }
-        ce=waot::compile_rust(m,cdylib,input_path,rust_name,dir,module_path,rt,flat);
+        ce=waot::compile_rust(m,cdylib,input_path,rust_name,dir,module_path,rt,flat,start,options.budget_ns);
         if !wtype::err_is_ok(ce) {
             if is_build {
                 var msg: u8[>..]=[];
@@ -409,11 +411,11 @@ fn run_with_cache(
     if !make_dir(cache_dir) { fail_aot(1,"failed to create cache directory"); }
     var key: u8[>..] = [];
     var tag: u8[>..] = [];
-    // Rebuild hardened x64 accesses and standalone ARM64 trap diagnostics.
+    // Older executables may have silently stubbed an unsupported import.
     let revision = if backend == "x64" {
-        if spectre { "/24/" } else { "/23/" }
+        if !cdylib { "/25/" } else if spectre { "/24/" } else { "/23/" }
     } else if backend == "aarch64" {
-        if !cdylib { "/24/" } else if spectre { "/22/" } else { "/21/" }
+        if !cdylib { "/25/" } else if spectre { "/22/" } else { "/21/" }
     } else if backend == "c" && spectre { "/9/" } else { "/8/" };
     format(tag, WTIME_AOT_VERSION, revision, backend, "/", profile, "/", cdylib,
         "/", guards, "/", spectre, "/", flat, "/", init_export.len, "/", init_export, "/");

@@ -980,7 +980,8 @@ def test_wtime_aot(build_dir: Path, tmp: Path) -> None:
         assert result.stderr == f"Trap: {reason}\n", result
 
     # Only the temporary C API linker resolves its native operations.
-    # User modules receive the ordinary unknown-import stub.
+    # Standalone builds reject private imports. The compatibility
+    # library wrapper still gets the ordinary unknown-import stub.
     private = tmp / "private"
     private_wat = tmp / "private.wat"
     private_wasm = tmp / "private.wasm"
@@ -990,8 +991,9 @@ def test_wtime_aot(build_dir: Path, tmp: Path) -> None:
       (func (export "_start") (result i32)
         (i64.ne (call $alloc (i64.const 64)) (i64.const 0))))""")
     run([conf, "encode", str(private_wat), "-o", str(private_wasm)])
-    run([aot, str(private_wasm), "--backend", "x64", "-o", str(private)])
-    run([str(private)])
+    refused = run([aot, str(private_wasm), "--backend", "x64", "-o", str(private)], expect=4)
+    assert 'standalone executable import "env"::"wt_c_alloc"' in refused.stderr
+    assert not private.exists()
     direct = ["env", "WTIME_AOT_DIRECT_EXPORTS=1", aot]
     run([*direct, str(private_wasm), "--backend", "x64", "--cdylib", "-o", str(private_so)])
     assert ctypes.CDLL(str(private_so))._start() == 0
@@ -1645,14 +1647,13 @@ def main() -> int:
         if sys.platform == "linux" and os.uname().machine == "x86_64":
             views = build_linux_test(tmp, "memory_views", goosew, bootstrap, memory_views=True)
             run([str(views), "--"])
-            # The public compiler emits an unresolved import stub. Only the
-            # private host linker can reserve and remap the view pages.
+            # Like the Rust compiler, reject private host imports before
+            # publishing an executable. Only the private linker binds them.
             public = tmp / "public-views.elf"
-            run([str(build_dir / "wtime-aot"), str(views.with_suffix(".wasm")),
-                 "--backend", "x64", "-o", str(public)])
-            public.chmod(public.stat().st_mode | stat.S_IXUSR)
-            refused = run([str(public), "--"], expect=1)
-            assert "memory views: reserve" in refused.stdout
+            refused = run([str(build_dir / "wtime-aot"), str(views.with_suffix(".wasm")),
+                           "--backend", "x64", "-o", str(public)], expect=4)
+            assert 'standalone executable import "env"::"wt_view"' in refused.stderr
+            assert not public.exists()
             print("  [PASS] Linux shared and private memory aliases, growth, restoration and linkage")
             keys = build_linux_test(tmp, "protection_keys", goosew, bootstrap, memory_views=True)
             print("  [MPK]", run([str(keys), "--allow-files", "/proc", "--"]).stdout.strip())

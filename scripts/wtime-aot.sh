@@ -28,15 +28,20 @@ unset WTIME_C_STAGE WTIME_C_TOOLCHAIN WTIME_RUST_STAGE WTIME_RUST_TOOLCHAIN
 # work. Its plan holds only flags and indices into the original argv.
 # Preserve trailing newlines in filenames through command substitution.
 direct_limit=
+direct_dest=
 compile() {
     if [ -n "$direct_limit" ]; then
-        # Supervise native emission including validation and worker joins.
-        # The launcher publishes the file only after a successful return.
+        # Supervise validation, worker joins and all writes to the private
+        # staging directory. A killed worker can't leave a partial project.
         status=0
         reply=$(timeout --kill-after=5 "$direct_limit" "$AOT_ELF" --allow-files / --allow-env '*' -- "$@" && printf .) || status=$?
         if [ "$status" = 124 ]; then
-            # Rust uses its shared x64 compilation budget on both targets.
-            echo 'wtime-aot: x64: compilation time limit exceeded' >&2
+            case "$backend" in
+                c) phase='cgen function emission: exceeded build time limit' ;;
+                rust) phase='rust codegen function emission: exceeded build time limit' ;;
+                *) phase='x64: compilation time limit exceeded' ;;
+            esac
+            printf 'wtime-aot: %s\n' "$phase" >&2
             exit 1
         fi
         if [ "$status" != 0 ]; then exit "$status"; fi
@@ -73,7 +78,7 @@ if "$plan"; then
         "plan "*) ;;
         *) printf '%s' "$reply"; exit 0 ;;
     esac
-    read -r backend lib module_arg cache_arg rt_arg cpu_arg jobs_arg limit_arg toolchain_arg train_arg duration <<EOF
+    read -r backend lib module_arg cache_arg rt_arg cpu_arg jobs_arg limit_arg toolchain_arg train_arg output_arg duration <<EOF
 ${reply#plan }
 EOF
     i=0
@@ -86,6 +91,7 @@ EOF
             "$cpu_arg") cpu=$item ;;
             "$jobs_arg") jobs=${item#+} ;;
             "$limit_arg") limit=$item ;;
+            "$output_arg") direct_dest=$item ;;
             "$toolchain_arg") toolchain=$item ;;
         esac
     done
@@ -108,12 +114,12 @@ if [ "${1-}" = build ] && { [ "$limit_arg" -gt 0 ] || [ "$train_arg" -gt 0 ]; } 
     trap 'exit 124' TERM
 fi
 unset WTIME_AOT_TIMER
-if [ "${1-}" != build ] && [ "${limit_arg:-0}" -gt 0 ] && [ -f "$input" ]; then
+if [ "${1-}" != build ] && [ "${limit_arg:-0}" -gt 0 ] && [ -f "$input" ] && [ -n "$direct_dest" ]; then
     # Sub-millisecond limits can expire while reading the input. Preserve
     # the compiler's phase-specific diagnostic for those checks.
     case "$backend:$duration" in
         *:*ns|*:*µs) ;;
-        x64:*|aarch64:*) direct_limit=$limit ;;
+        *) direct_limit=$limit ;;
     esac
 fi
 # goosew's file API cannot inspect size before reading. Preserve the
@@ -132,6 +138,15 @@ if [ -n "$input" ]; then
     fi
     export WTIME_INPUT_SIZE
 fi
+c_toolchain() {
+    sha256sum < "$cc_path"
+    sha256sum < "$AOT_ELF"
+    cc --version
+    cc -dumpmachine
+    cc -march=native -dM -E -x c /dev/null | LC_ALL=C sort
+    ld --version | head -1
+}
+
 if [ "${1-}" = build ] && [ -f "$input" ]; then
     umask 077
     uid=$(id -u)
@@ -167,10 +182,10 @@ if [ "${1-}" = build ] && [ -f "$input" ]; then
     fi
     if [ "$backend" = c ]; then
         cc_path=$(command -v cc)
-        WTIME_C_TOOLCHAIN=$(sha256sum < "$cc_path"; sha256sum < "$AOT_ELF"; cc --version; cc -dumpmachine
-            cc -march=native -dM -E -x c /dev/null | LC_ALL=C sort
-            ld --version | head -1)
-        WTIME_C_STAGE=$(mktemp -d)
+        WTIME_C_TOOLCHAIN=$(c_toolchain)
+        # New objects and their digests must stay on the cache filesystem
+        # for atomic renames after a successful link.
+        WTIME_C_STAGE=$(mktemp -d -- "$WTIME_CACHE_ROOT/.c.stage-XXXXXXXXXXXX")
         trap 'rm -rf -- "$WTIME_C_STAGE"' EXIT
         export WTIME_C_STAGE WTIME_C_TOOLCHAIN
     elif [ "$backend" = rust ]; then
@@ -214,22 +229,57 @@ compile_unit() {
     cc "$@" -E -P "$WTIME_C_STAGE/$unit.c" -o "$pp"
     key=$( { printf '%s\0' "$WTIME_C_TOOLCHAIN" "$unit" "$@"; cat "$pp"; } | sha256sum)
     obj=$objects/${key%% *}.o
-    if immutable "$obj" 444 && digest "$obj" | cmp -s - "$obj.sha256"; then
+    local_obj=$WTIME_C_STAGE/$unit.o
+    if immutable "$obj" 444 && cp -- "$obj" "$local_obj" && digest "$local_obj" | cmp -s - "$obj.sha256"; then
         return
     fi
-    tmp=$(mktemp -- "$obj.stage-XXXXXXXXXXXX")
-    cc "$@" -c "$pp" -o "$tmp"
-    digest "$tmp" > "$tmp.sha256"
-    chmod 444 -- "$tmp" "$tmp.sha256"
-    mv -fT -- "$tmp" "$obj"
-    mv -fT -- "$tmp.sha256" "$obj.sha256"
-    tmp=
+    rm -f -- "$local_obj"
+    cc "$@" -c "$pp" -o "$local_obj"
+    digest "$local_obj" > "$local_obj.sha256"
+    chmod 444 -- "$local_obj" "$local_obj.sha256"
+    printf '%s\n' "${key%% *}" > "$local_obj.key"
+}
+
+compile_units() {
+    # There are three translation units. Start the longer two first and
+    # let the second worker handle the small helper unit with --jobs 2.
+    lanes=${jobs:-0}
+    if [ "$lanes" -eq 0 ]; then lanes=$(nproc); fi
+    if [ "$lanes" -le 1 ]; then
+        for name in sc0 rt_exports sh0; do compile_unit "$name" "$@"; done
+        return
+    fi
+    compile_unit sc0 "$@" &
+    children=$!
+    if [ "$lanes" -eq 2 ]; then
+        (compile_unit rt_exports "$@"; compile_unit sh0 "$@") &
+        children="$children $!"
+    else
+        for name in rt_exports sh0; do
+            compile_unit "$name" "$@" &
+            children="$children $!"
+        done
+    fi
+    # Join all workers before cleanup, even if an earlier compiler failed.
+    status=0
+    for pid in $children; do wait "$pid" || status=$?; done
+    return "$status"
+}
+
+publish_units() {
+    for name in rt_exports sc0 sh0; do
+        local_obj=$WTIME_C_STAGE/$name.o
+        if [ -f "$local_obj.key" ]; then
+            read -r key < "$local_obj.key"
+            mv -fT -- "$local_obj" "$objects/$key.o"
+            mv -fT -- "$local_obj.sha256" "$objects/$key.o.sha256"
+        fi
+    done
 }
 
 cleanup_c() {
     rm -rf -- "$WTIME_C_STAGE"
     rm -f -- "$stage" "$stage.sha256"
-    if [ -n "$tmp" ]; then rm -f -- "$tmp" "$tmp.sha256"; fi
 }
 
 # Reuse content and mode checks on the instrumented and final artifacts.
@@ -316,7 +366,55 @@ if [ "${train_arg:-0}" -gt 0 ] && [ -n "${WTIME_RUST_STAGE-}" ]; then
     train_rust "$@"
 fi
 
+# Keep unrelated files (including Cargo's target directory) on regeneration.
+# A new project can be published with one rename. In an existing tree replace
+# individual files atomically, without writing through directory symlinks.
+publish_project() (
+    if [ -L "$2" ]; then
+        printf 'wtime-aot: cannot replace project symlink %s\n' "$2" >&2
+        exit 1
+    fi
+    if [ ! -d "$2" ]; then
+        mv -fT -- "$1" "$2"
+        exit
+    fi
+    for generated in "$1"/*; do
+        if [ -d "$generated" ]; then
+            publish_project "$generated" "$2/${generated##*/}"
+        else
+            mv -fT -- "$generated" "$2/${generated##*/}"
+        fi
+    done
+)
+
+if [ -n "$direct_limit" ]; then
+    case "$backend" in
+        c|rust)
+            while [ "${direct_dest%/}" != "$direct_dest" ] && [ "$direct_dest" != / ]; do
+                direct_dest=${direct_dest%/}
+            done ;;
+    esac
+    parent=${direct_dest%/*}
+    if [ "$parent" = "$direct_dest" ]; then parent=.; fi
+    case "$backend" in
+        c|rust) if [ -d "$direct_dest" ]; then parent=$direct_dest; fi ;;
+    esac
+    work=$(mktemp -d -- "$parent/.wtime-aot.stage-XXXXXXXXXXXX")
+    trap 'rm -rf -- "$work"' EXIT
+    # Replace only the final -o value selected by the Goose parser. Paths
+    # can contain spaces and newlines, or look like other command options.
+    i=0
+    for item do
+        i=$((i+1))
+        shift
+        if [ "$i" = "$output_arg" ]; then item=$work/out; fi
+        set -- "$@" "$item"
+    done
+fi
 prepare_artifact "$@"
+case "$direct_limit:${backend-}" in
+    ?*:c|?*:rust) publish_project "$work/out" "$direct_dest"; exit 0 ;;
+esac
 case "$reply" in
     "hit "*) printf '%s\n' "${reply#hit }"; exit 0 ;;
     "rust "*) build_rust; printf '%s\n' "$dest"; exit 0 ;;
@@ -330,7 +428,6 @@ case "$reply" in
         objects=${parent%/*}/c-obj
         mkdir -p -- "$objects"
         stage=$(mktemp -- "$dest.stage-XXXXXXXXXXXX")
-        tmp=
         trap cleanup_c EXIT
         set -- -std=c99 -fPIC -pthread -ffp-contract=off "-O$opt"
         if [ "$cpu" != generic ]; then set -- "$@" "-march=$cpu"; fi
@@ -342,13 +439,15 @@ case "$reply" in
                     cet=-Wl,-z,shstk
                 fi ;;
         esac
-        compile_unit rt_exports "$@"
-        rt=$obj
-        compile_unit sc0 "$@"
-        code=$obj
-        compile_unit sh0 "$@"
-        cc -shared -pthread $cet "$rt" "$code" "$obj" -lm -o "$stage"
+        compile_units "$@"
+        cc -shared -pthread $cet "$WTIME_C_STAGE/rt_exports.o" "$WTIME_C_STAGE/sc0.o" "$WTIME_C_STAGE/sh0.o" -lm -o "$stage"
+        current=$(c_toolchain)
+        if [ "$current" != "$WTIME_C_TOOLCHAIN" ]; then
+            echo 'wtime-aot build: C toolchain changed during build' >&2
+            exit 1
+        fi
         digest "$stage" > "$stage.sha256"
+        publish_units
         kind=cache
         ;;
     "cache "*|"native "*)
@@ -357,7 +456,11 @@ case "$reply" in
         token=${rest%% *}
         dest=${rest#* }
         stage=$dest.stage-$token
-        trap 'rm -f -- "$stage" "$stage.sha256"' EXIT
+        if [ -n "$direct_limit" ]; then
+            dest=$direct_dest
+        else
+            trap 'rm -f -- "$stage" "$stage.sha256"' EXIT
+        fi
         ;;
     *) printf '%s' "$reply"; exit 0 ;;
 esac
