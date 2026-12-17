@@ -191,7 +191,7 @@ def secure(cmd, root, *, hostname="127.0.0.1", case="local", version=2, alpn="ht
 
 
 @contextmanager
-def serve_tls(runner, root, module, *, h2=True, workers=1, flags=()):
+def serve_tls(runner, root, module, *, h2=True, workers=1, flags=(), trace=False):
     cmd = [runner, "serve", "--addr", "127.0.0.1:0", "--tls-cert", root / "local.pem",
            "--tls-key", root / "local.key", "--workers", str(workers), *flags]
     if not h2:
@@ -208,7 +208,10 @@ def serve_tls(runner, root, module, *, h2=True, workers=1, flags=()):
         if not kernel.GetConsoleCP() and not kernel.AllocConsole():
             raise ctypes.WinError(ctypes.get_last_error())
         group = subprocess.CREATE_NEW_PROCESS_GROUP
-    with subprocess.Popen([*cmd, GUESTS.resolve() / module], stderr=subprocess.PIPE,
+    env = None
+    if trace:
+        env = dict(os.environ, WTIME_HTTP_DRAIN_TRACE="1")
+    with subprocess.Popen([*cmd, GUESTS.resolve() / module], stderr=subprocess.PIPE, env=env,
                           stdout=subprocess.PIPE, creationflags=group) as proc:
         completed = False
         try:
@@ -236,6 +239,9 @@ def serve_tls(runner, root, module, *, h2=True, workers=1, flags=()):
                     log = shutdown_log(proc)
                     if not completed and log:
                         print("HTTPS server diagnostics", log, flush=True)
+                    if completed and trace:
+                        for worker in range(workers):
+                            assert f"wtime-run: drain joined worker={worker} value=0".encode() in log, log
                     if completed and check_access:
                         for method, route in ((b"GET", b"/first"), (b"POST", b"/second"), (b"GET", b"/close")):
                             expected = b"method=" + method + b" path=" + route + b" status=200 "
@@ -368,10 +374,10 @@ def pooled(harness, root, h2):
     print(f"HTTPS {alpn} request reuse and deadlines passed", flush=True)
 
 
-def shared_pool(runner, root):
+def shared_pool(runner, root, *, trace=False):
     """The first request occupies the fixture's two core instances across listeners."""
     with serve_tls(runner, root, "http-framing.wasm", workers=2, h2=False,
-                   flags=("--pooling-max-instances", "2")) as addr:
+                   flags=("--pooling-max-instances", "2"), trace=trace) as addr:
         def other():
             with connect(root, addr) as client, client.makefile("rb") as response:
                 request(client, b"GET", b"/ok", b"Connection: close\r\n")
@@ -584,8 +590,9 @@ def main():
                 # Exercise the race between the final response, listener
                 # exit and the coordinator's last Winsock wait. Each pass
                 # starts a fresh process group and retains the 5 s deadline.
-                for _ in range(10 if os.name == "nt" and cmd == args.runner else 1):
-                    shared_pool(cmd.resolve(), root)
+                trace = os.name == "nt" and cmd == args.runner
+                for _ in range(25 if trace else 1):
+                    shared_pool(cmd.resolve(), root, trace=trace)
         if args.desktop_clients or args.harnesses:
             if args.desktop_clients:
                 def tool(name):

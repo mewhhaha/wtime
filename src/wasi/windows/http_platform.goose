@@ -186,6 +186,11 @@ fn desktop_receive(with_data: bool) -> i64, i64 {
     return control,data;
 }
 
+fn worker_trace_enabled() -> bool {
+    var value: u8[>..] = [];
+    return wproc::variable("WTIME_HTTP_DRAIN_TRACE",value) && value == "1";
+}
+
 fn worker_exited(id: i64) -> bool {
     return (wosapi::call(wosapi::WINDOWS_WaitForSingleObject,id&0xffffffff,0)&0xffffffff) == 0;
 }

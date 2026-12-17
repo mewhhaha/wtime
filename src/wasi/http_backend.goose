@@ -3,9 +3,8 @@ namespace wwasi;
 import wasi.native;
 
 let HTTP_REEXEC = false;
-let DRAIN_POLL_MS: i64 = -1;
 
-fn listener_exited(pid: i64) -> bool { return false; }
+fn trace_listeners() -> bool { return false; }
 
 fn http_child() -> bool { return false; }
 fn worker_begin(fd: i64, data: const u8[:], channel: u8[:]) -> i64 {

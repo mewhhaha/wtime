@@ -89,6 +89,7 @@ struct HttpWorker {
     demand: SlotRequest = SlotRequest {},
     collect: bool = false,
     capped: bool = false,
+    trace_drain: bool = false,
     served: i64 = 0,
     stop_at: i64 = -1,
     failed: bool = false,
@@ -126,6 +127,15 @@ let TAKE_BRIDGE: u8 = 9;
 let DROP_REQUEST: u8 = 10;
 let DROP_BOTH: u8 = 11;
 let SLOT_RESULT: u8 = 12;
+// Ordered after the listener's final metrics and reservation releases.
+let LISTENER_DONE: u8 = 13;
+
+fn trace_drain(enabled: bool, stage: const u8[:], id: i64, value: i64) {
+    if !enabled { return; }
+    var line: u8[>..] = [];
+    format(line,"wtime-run: drain ",stage," worker=",id," value=",value,"\n");
+    write_stderr(line);
+}
 
 fn http_notice(w: HttpWorker&, packet: const u8[:]) -> bool {
     if packet.len == 1 && packet[0] == CAP { w.capped = true; return true; }
@@ -305,7 +315,10 @@ fn start_workers(listener: i64, children: HttpChild[>..]&, count: i64, worker: H
     for i in count {
         var channel: u8[4] = [0;4];
         var job: u8[>..] = [];
-        if HTTP_REEXEC { job_header(job,LISTENER_JOB,i,worker.digest); }
+        if HTTP_REEXEC {
+            job_header(job,LISTENER_JOB,i,worker.digest);
+            if trace_listeners() { job.push(1); }
+        }
         let child = worker_begin(listener,job,channel);
         if child < 0 { stop_workers(children); return -1; }
         let fd, _ = binary::read_u32le(channel,0);
@@ -324,6 +337,7 @@ fn coordinate_http<H>(children: HttpChild[:], worker: HttpWorker&, options: Http
     var active = children.len;
     var served: i64 = 0;
     var draining = false;
+    let trace = trace_listeners();
     var poll: u8[>..] = [];
     var empty: u8[0] = [];
     var msg: u8[8800] = [0;8800];
@@ -339,7 +353,7 @@ fn coordinate_http<H>(children: HttpChild[:], worker: HttpWorker&, options: Http
             binary::write_u32le(poll,options.shutdown_fd as u32);
             binary::write_u32le(poll,1);
         }
-        let ready = poll_network(poll,if draining { DRAIN_POLL_MS } else { -1 });
+        let ready = poll_network(poll,-1);
         if ready == -4 { continue; }
         if ready < 0 { return 1; }
         if watch && poll[signal+6] != 0 {
@@ -348,21 +362,30 @@ fn coordinate_http<H>(children: HttpChild[:], worker: HttpWorker&, options: Http
             var stop: u8[>..] = [];
             stop.push(DRAIN);
             binary::write_i64le(stop,drain_deadline(options));
-            for c in children { if c.fd >= 0 { let _ = send_packet(c.fd,stop); } }
+            for c,j in children {
+                if c.fd < 0 { continue; }
+                let sent = send_packet(c.fd,stop);
+                trace_drain(trace,"sent",j,if sent { 1 } else { 0 });
+            }
         }
         for i in children.len {
             let c = children[i];
             if c.fd < 0 { continue; }
-            // Drain any queued metrics and pool releases before reaping,
-            // even when the process handle indicated exit before socket EOF.
-            if poll[i*8+6] == 0 && poll[i*8+7] == 0 && !(draining && listener_exited(c.pid)) { continue; }
+            // Process exit does not imply a readable Winsock frame. Read
+            // only on socket readiness and reap after the final packet.
+            if poll[i*8+6] == 0 && poll[i*8+7] == 0 { continue; }
+            if draining { trace_drain(trace,"ready",i,poll[i*8+6]); }
             let n = read_packet(c.fd,msg);
-            if n == 0 || n == -104 {
+            if draining { trace_drain(trace,"packet",i,if n > 0 { msg[0] as i64 } else { n }); }
+            if n == 0 || n == -104 || (HTTP_REEXEC && n == 1 && msg[0] == LISTENER_DONE) {
                 close_file(c.fd);
                 children[i].fd = -1;
                 active -= 1;
                 if HTTP_REEXEC { reclaim_http(worker,children[i].held); }
-                if native_request_worker(c.pid,empty) != 0 { return 1; }
+                trace_drain(trace,"joining",i,active);
+                let status = native_request_worker(c.pid,empty);
+                trace_drain(trace,"joined",i,status);
+                if status != 0 { return 1; }
             } else if HTTP_REEXEC && n == 1 && msg[0] >= TAKE_REQUEST {
                 if !http_pool_event(worker,c.fd,children[i].held,msg[0]) { return 1; }
             } else if n >= 32 && msg[0] == METRICS {

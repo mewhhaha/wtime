@@ -702,6 +702,7 @@ fn http_worker_loop<Make,H>(listener: i64, template: HttpTemplate&, store: wrt::
             if (poll[signal+6] & 32) != 0 { status = 1; break; }
             if w.channel >= 0 {
                 let _ = http_admission(w,false);
+                trace_drain(w.trace_drain,"received",w.id,peers.len);
                 if w.failed { status = 1; break; }
             } else { w.stop_at = drain_deadline(options); }
         }
@@ -1011,8 +1012,11 @@ fn http_reenter<Make,H>(template: HttpTemplate&, store: wrt::Store&, plan: const
         var local = options;
         local.max_concurrent_connections = options.max_concurrent_connections/count;
         if id < options.max_concurrent_connections%count { local.max_concurrent_connections += 1; }
+        worker.trace_drain = data.len == 1 && data[0] == 1;
         let status = http_worker_loop(fd,template,store,plan,config,env,local,worker,Make,H);
+        trace_drain(worker.trace_drain,"finished",id,status);
         close_file(fd);
+        let _ = send_packet(ctl,[LISTENER_DONE]);
         finish_http_channel(ctl);
         return status;
     }
