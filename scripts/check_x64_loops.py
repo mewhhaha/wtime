@@ -143,6 +143,50 @@ def check_parallel(args, root, driver):
     print("Parallel library calls, vector globals, stack and memory traps, recovery and invalid input matched")
 
 
+def check_loop_stride(args, root, driver):
+    # Four live accumulators leave one register for the single-use stride.
+    # A rare call forces all five values to survive across the call.
+    wat = root / "stride.wat"
+    wasm = root / "stride.wasm"
+    wat.write_text("""
+(module (memory 1)
+  (func $mark (param i32)
+    (memory.fill (local.get 0) (i32.const 255) (i32.const 4)))
+  (func (export "run") (param $stride i32) (result i32)
+    (local $i i32) (local $sum i32) (local $hash i32) (local $n i32)
+    (loop $next
+      (if (i32.eq (local.get $n) (i32.const 47))
+        (then (call $mark (local.get $i))))
+      (i32.store8 (local.get $i) (local.get $n))
+      (local.set $hash (i32.xor (local.get $hash) (local.get $sum)))
+      (local.set $sum (i32.add (local.get $sum) (local.get $i)))
+      (local.set $i (i32.add (local.get $i) (local.get $stride)))
+      (local.set $n (i32.add (local.get $n) (i32.const 1)))
+      (br_if $next (i32.lt_u (local.get $i) (i32.const 65000))))
+    (i32.add (local.get $sum) (local.get $hash))))
+""")
+    subprocess.run(["wat2wasm", wat, "-o", wasm], check=True)
+    strides = (1, 3, 1379, 1383, 65536)
+    commands = "".join(f"run {stride:x}\n" for stride in strides)
+    for name, flags in [("baseline", ["--baseline"]), ("optimized", [])]:
+        library = root / f"stride-{name}.so"
+        subprocess.run([args.compiler, wasm, "--backend", "x64", "--cdylib", "--target-cpu", "generic",
+                        *flags, "-o", library], check=True)
+        rows = run_driver(driver, library, commands)
+        if name == "baseline":
+            assert len(rows) == len(strides) and all("rc=0 tr=0" in row for row in rows), rows
+            expected = rows
+        else:
+            assert rows == expected, (rows, expected)
+
+    # Look between the cold-call guard and the loop bound. No local should
+    # need reloading from the frame, regardless of which register holds it.
+    asm = subprocess.check_output(["objdump", "-d", library], text=True)
+    loop = asm.split("$0x2f,", 1)[1].split("$0xfde8,", 1)
+    assert len(loop) == 2 and "call" in loop[0] and "(%rbp)" not in loop[0], loop[0]
+    print("Single-use stride stayed in a register across the x64 loop")
+
+
 def check(args, root):
     fixture = Path('tests/fixtures/aot') / 'image_filter.wat'
     source = root / 'driver.c'
@@ -151,6 +195,7 @@ def check(args, root):
     subprocess.run(['cc', '-O2', source, '-ldl', '-o', driver], check=True)
     check_parallel(args, root, driver)
     check_heap(args, root, driver)
+    check_loop_stride(args, root, driver)
     widths = [*range(132), 255, 256, 257, 1024, 4096, 4097, 65536]
     commands = ''.join(f'run {n:x}\n' for n in widths)
     cases = [(0, 4096, 0, 3), (9, 400, 7, 2), (400, 7, 1, 7),
