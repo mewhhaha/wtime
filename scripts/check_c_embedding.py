@@ -9,6 +9,7 @@ import sys
 import tempfile
 
 from check_c_api import ROOT, compare_core, inventory
+from release_versions import lifecycle_output
 
 
 def client(tmp, label, source, library):
@@ -62,9 +63,10 @@ def compare(tmp, checkout, tools, inputs):
             p = subprocess.run([exe, *args], cwd=tmp, capture_output=True, timeout=60)
             if p.returncode:
                 raise RuntimeError(f"{label} {name} failed ({p.returncode}): {p.stderr!r}")
-            if reference is None:
-                reference = p.stdout
-            assert p.stdout == reference, (name, label, p.stdout, reference)
+            if label == "Rust":
+                reference = lifecycle_output(p.stdout) if name == "lifecycle" else p.stdout
+            elif p.stdout != reference:
+                raise AssertionError((name, label, p.stdout, reference))
         print(f"Rust, Goose shared and Goose static passed {name}", flush=True)
 
 

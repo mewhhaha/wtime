@@ -8,8 +8,9 @@ from pathlib import Path
 import re
 import subprocess
 import tempfile
+import tomllib
 
-from release_versions import GOOSE_VERSION, RUST_VERSIONS
+from release_versions import GOOSE_VERSION, RUST_VERSIONS, lifecycle_output
 
 import build
 
@@ -274,7 +275,13 @@ def compare_core(tmp, source, libraries, build_client=None):
         if result.returncode:
             raise RuntimeError(f"{label} failed on {path} (status {result.returncode}): "
                                f"{result.stdout!r} {result.stderr!r}")
-        return result.stdout, result.stderr
+        # The reader reports its own library version for raw and exchanged modules.
+        # Keep every preceding byte, including fuel and the trap diagnostics.
+        body, marker, version = result.stdout.rpartition("C_API_SMOKE_OK:")
+        versions = RUST_VERSIONS if label == "Rust" else (GOOSE_VERSION,)
+        if not marker or version not in [v + "\n" for v in versions]:
+            raise RuntimeError(f"{label} unexpected C client footer: {result.stdout!r}")
+        return body, result.stderr
 
     reference = None
     for label, library in libraries.items():
@@ -484,9 +491,7 @@ def compare_ownership(tmp, rust, candidate):
             # Compare the exact errors returned to the C caller.
             outputs.append(result.stdout)
         if name == "lifecycle":
-            version, rest = outputs[0].split(b"\n", 1)
-            assert version in [f"version={v}".encode() for v in RUST_VERSIONS]
-            outputs[0] = f"version={GOOSE_VERSION}\n".encode() + rest
+            outputs[0] = lifecycle_output(outputs[0])
         assert outputs[0] == outputs[1], (name, outputs)
         if name == "generations":
             assert outputs[0].count(b"Instance belongs to another Store") == 64
@@ -519,7 +524,6 @@ def compare(tmp, checkout, candidate, core, poll, goosew, bootstrap, config_libr
     command.extend(["-L", f"native={rust.parent}"])
     for lib in ("wtime_c_api", "wtime_component_host"):
         command.extend(["--extern", f"{lib}={libs[lib]}"])
-    import tomllib
     rust_version = tomllib.loads((host / "Cargo.toml").read_text())["package"]["version"]
     assert rust_version in RUST_VERSIONS
     env = dict(os.environ, CARGO_MANIFEST_DIR=str(tmp), CARGO_PKG_VERSION=rust_version)
