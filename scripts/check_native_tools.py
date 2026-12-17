@@ -103,9 +103,13 @@ def main():
         (ROOT / ".cache").mkdir(exist_ok=True)
         originals = original_scripts(args.reference)
         with ThreadPoolExecutor(max_workers=args.jobs) as pool:
+            # Keep long suites running while other workers handle small inputs.
+            suites = SUITES if args.locked else SUITES[:1]
+            pending = [pool.submit(locked, case) for case in sorted(suites, key=lambda case: -case[2])]
             list(pool.map(original, enumerate(originals, 1)))
             print(f"Matched {len(originals)} original WAST reports and checked 4 Goose component inputs", flush=True)
-            list(pool.map(locked, SUITES if args.locked else SUITES[:1]))
+            for result in pending:
+                result.result()
 
 
 if __name__ == "__main__":

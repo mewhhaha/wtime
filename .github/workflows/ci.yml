@@ -13,6 +13,8 @@ env:
   PREV_WTIME_VERSION: v0.14.0
 
 jobs:
+  # Start cross-compilers and their shared fixtures before filling all
+  # available runners with independent Linux checks.
   typecheck:
     runs-on: ubuntu-24.04
     steps:
@@ -43,6 +45,7 @@ jobs:
         run: python3 -B scripts/build.py --check-only
 
   goose-build-and-test:
+    needs: typecheck
     name: Build & test Goose wtime (goosew + previous wtime-aot)
     runs-on: ubuntu-24.04
     steps:
@@ -85,7 +88,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - *bootstrap
-      - *build
+      - run: >
+          python3 -B scripts/build.py --wtime-aot "$HOME/.local/opt/prev-wtime/wtime-aot"
+          --target wtime-cli --target wtime-conformance --target wtime-wasi-run --target wtime-run
       - *rust
       - &oracle
         name: Check out the Rust reference for host comparisons
@@ -138,12 +143,15 @@ jobs:
           python3 -B scripts/check_cursors.py .cache/rust-oracle --wtime-aot "$bootstrap"
 
   linux-bindings:
+    needs: typecheck
     name: Goose host and generated bindings
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - *bootstrap
-      - *build
+      - run: >
+          python3 -B scripts/build.py --wtime-aot "$HOME/.local/opt/prev-wtime/wtime-aot"
+          --target wtime-goose --target wtime-conformance --target wtime-bindgen
       - *rust
       - *oracle
       - name: Compare direct guest imports and CLI behavior against Rust v0.15.0
@@ -172,12 +180,15 @@ jobs:
             --wtime-aot "$HOME/.local/opt/prev-wtime/wtime-aot"
 
   linux-wasi:
+    needs: typecheck
     name: Preview 1 and Preview 2 hosts
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - *bootstrap
-      - *build
+      - run: >
+          python3 -B scripts/build.py --wtime-aot "$HOME/.local/opt/prev-wtime/wtime-aot"
+          --target wtime-run --target wtime-conformance
       - *rust
       - *oracle
       - name: Run original Preview 1 filesystem tests on both hosts
@@ -205,7 +216,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - *bootstrap
-      - *build
+      - run: >
+          python3 -B scripts/build.py --wtime-aot "$HOME/.local/opt/prev-wtime/wtime-aot"
+          --target wtime-run --target wtime-conformance --target wtime-component
       - *rust
       - *oracle
       - &component
@@ -236,6 +249,7 @@ jobs:
             --wtime-aot "$HOME/.local/opt/prev-wtime/wtime-aot"
 
   linux-tls:
+    needs: typecheck
     name: Linux TLS and release archives
     runs-on: ubuntu-24.04
     steps:
@@ -274,6 +288,7 @@ jobs:
           retention-days: 3
 
   linux-conformance:
+    needs: typecheck
     name: Locked conformance suites and reports
     runs-on: ubuntu-24.04
     steps:
@@ -288,7 +303,7 @@ jobs:
             python3 -B scripts/conformance.py --suite "$suite" --fetch --timeout 120 --jobs 3
           done
           python3 -B scripts/check_corpus_counts.py
-          python3 -B scripts/check_reports.py --locked
+          python3 -B scripts/check_reports.py --locked --jobs 3
 
   linux-matrix:
     name: AOT trace generation and mitigation checks
@@ -359,7 +374,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - *bootstrap
-      - *build
+      - run: >
+          python3 -B scripts/build.py --wtime-aot "$HOME/.local/opt/prev-wtime/wtime-aot"
+          --target wtime-aot --target wtime-cli --target wtime-conformance --target wtime-tier
       - *rust
       - *oracle
       - *wabt
@@ -397,12 +414,15 @@ jobs:
             --oracle "$reference/target/debug/wtime-aot" --aot build/installed-aot
 
   linux-backends:
+    needs: typecheck
     name: C, Rust and x64 code generation
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - *bootstrap
-      - *build
+      - run: >
+          python3 -B scripts/build.py --wtime-aot "$HOME/.local/opt/prev-wtime/wtime-aot"
+          --target wtime-aot --target wtime-run --target wtime-conformance
       - *rust
       - *oracle
       - *wabt
@@ -423,12 +443,17 @@ jobs:
             --oracle "$reference/target/debug/wtime-aot" --aot build/wtime-aot --runner build/wtime-run
 
   linux-c-api:
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_DEV_INCREMENTAL: "false"
     name: C API, diagnostics and native Store
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - *bootstrap
-      - *build
+      - run: >
+          python3 -B scripts/build.py --wtime-aot "$HOME/.local/opt/prev-wtime/wtime-aot"
+          --target wtime-c-api --target wtime-cli --target wtime-conformance --target wtime-run
       - *rust
       - *oracle
       - *wabt
@@ -436,6 +461,8 @@ jobs:
       - *oracle_cli
       - *oracle_aot
       - *component
+      - name: Reuse the reference host dependencies for the C library
+        run: ln -s ../wtime-component-host/target .cache/rust-oracle/tools/wtime-c-api/target
       - &oracle_c
         name: Build reference C library
         run: cargo +1.99.0 build --locked --manifest-path .cache/rust-oracle/tools/wtime-c-api/Cargo.toml
@@ -455,12 +482,15 @@ jobs:
             --wtime-aot "$HOME/.local/opt/prev-wtime/wtime-aot"
 
   linux-instructions:
+    needs: typecheck
     name: Native instructions and continuations
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - *bootstrap
-      - *build
+      - run: >
+          python3 -B scripts/build.py --wtime-aot "$HOME/.local/opt/prev-wtime/wtime-aot"
+          --target wtime-c-api --target wtime-conformance --target wtime-cli --target wtime-aot
       - *rust
       - *oracle
       - *wabt
@@ -603,21 +633,41 @@ jobs:
     env:
       TARGET: x86_64-linux
     steps: &verify
-      - name: Preserve the locked corpus bytes
+      - &line_endings
+        name: Preserve the locked corpus bytes
         if: env.TARGET == 'x86_64-windows'
         run: git config --global core.autocrlf false
       - uses: actions/checkout@v4
       - *reference
-      - uses: actions/setup-python@v5
+      - &python
+        uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - run: rustup toolchain install 1.99.0 --profile minimal
+      - &rust_minimal
+        run: rustup toolchain install 1.99.0 --profile minimal
+      # Keep each tool's target/debug paths, but let Cargo reuse the host
+      # crates shared by the C library, WASI and component workspaces.
+      - name: Share reference dependency builds on Unix
+        if: runner.os != 'Windows' && env.TARGET != 'x86_64-linux'
+        run: |
+          cd reference/tools
+          mkdir -p wtime-component-host/target
+          ln -s ../wtime-component-host/target wtime-c-api/target
+          ln -s ../wtime-component-host/target wtime-wasi-host/target
+      - name: Share reference dependency builds on Windows
+        if: runner.os == 'Windows'
+        run: |
+          Set-Location reference/tools
+          $target = New-Item -ItemType Directory -Path wtime-component-host/target
+          New-Item -ItemType Junction -Path wtime-c-api/target -Target $target.FullName
+          New-Item -ItemType Junction -Path wtime-wasi-host/target -Target $target.FullName
       - run: cargo +1.99.0 build --locked --manifest-path reference/tools/wtime-component-host/Cargo.toml --bin wtime-run
       - uses: actions/download-artifact@v4
         with:
           name: ci-store-common
           path: images
-      - uses: actions/download-artifact@v4
+      - &download_tools
+        uses: actions/download-artifact@v4
         if: env.TARGET != 'x86_64-linux'
         with:
           name: ci-tools-${{ env.TARGET }}
@@ -650,9 +700,6 @@ jobs:
           sh scripts/check_container.sh "images/archives-arm64/wtime-run-$RELEASE_TAG-aarch64-unknown-linux-gnu.tar.gz" images/wasi-io.wasm
           chmod +x images/tls/wtime-run images/tls/wtime-run.host.elf
           python3 -B scripts/check_tls.py --runner images/tls/wtime-run
-      - name: Fetch and verify the locked native tool suites
-        if: runner.os == 'Windows' || runner.os == 'macOS'
-        run: python -B tools/checks/fetch_corpus.py
       - name: Compare Windows x64 CLI processes and native file diagnostics
         if: env.TARGET == 'x86_64-windows'
         env:
@@ -661,13 +708,8 @@ jobs:
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           python -B scripts/check_desktop_network.py images
-          # The Rust corpus selector invokes python3 by name.
-          if (!(Test-Path "$env:pythonLocation\python3.exe")) {
-            Copy-Item "$env:pythonLocation\python.exe" "$env:pythonLocation\python3.exe"
-          }
           cargo +1.99.0 build --locked --manifest-path reference/Cargo.toml -p wtime-cli -p wtime-conformance
           python -B scripts/check_cli.py reference/target/debug --build images
-          python -B scripts/check_native_tools.py reference reference/target/debug images --locked --jobs 3
           cargo +1.99.0 build --locked --manifest-path reference/tools/wtime-wasi-host/Cargo.toml --bin wtime-wasi-run
           python -B scripts/check_native_wasi.py reference/tools/wtime-wasi-host/target/debug/wtime-wasi-run.exe images/wtime-wasi.exe images
           python -B scripts/check_native_wasi.py reference/tools/wtime-wasi-host/target/debug/wtime-wasi-run.exe images/wtime-wasi-run.exe images
@@ -694,7 +736,6 @@ jobs:
           python -B scripts/check_goose_host.py --oracle "$oracle" --build "$tools"
           python -B scripts/check_goose_imports.py --oracle "$oracle" --build "$tools"
           python -B scripts/check_cli.py reference/target/debug --build "$tools"
-          python -B scripts/check_native_tools.py reference reference/target/debug "$tools" --locked --jobs 3
           cargo +1.99.0 build --locked --manifest-path reference/tools/wtime-wasi-host/Cargo.toml --bin wtime-wasi-run
           python -B scripts/check_native_wasi.py reference/tools/wtime-wasi-host/target/debug/wtime-wasi-run "$tools/wtime-wasi" images
           python -B scripts/check_native_wasi.py reference/tools/wtime-wasi-host/target/debug/wtime-wasi-run "$tools/wtime-wasi-run" images
@@ -794,6 +835,8 @@ jobs:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 30
     env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_DEV_INCREMENTAL: "false"
       TARGET: aarch64-linux
     steps: *verify
 
@@ -803,6 +846,8 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 30
     env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_DEV_INCREMENTAL: "false"
       TARGET: x86_64-windows
     steps: *verify
 
@@ -812,6 +857,8 @@ jobs:
     runs-on: macos-15-intel
     timeout-minutes: 30
     env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_DEV_INCREMENTAL: "false"
       TARGET: x86_64-macos
     steps: *verify
 
@@ -821,8 +868,64 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 40
     env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_DEV_INCREMENTAL: "false"
       TARGET: aarch64-macos
     steps: *verify
+
+  # Native report comparisons depend only on the tools. Running them on
+  # separate machines keeps long tail-call cases off the packaging path.
+  reports-macos-arm64:
+    name: Native conformance on aarch64-macos
+    needs: build-macos-arm64
+    runs-on: macos-15
+    timeout-minutes: 40
+    env:
+      TARGET: aarch64-macos
+      TOOLS: images/arm64
+    steps: &reports
+      - *line_endings
+      - uses: actions/checkout@v4
+      - *reference
+      - *python
+      - *rust_minimal
+      - *download_tools
+      - name: Prepare the locked corpus
+        run: python -B tools/checks/fetch_corpus.py
+      - name: Supply python3 for the Rust corpus selector
+        if: runner.os == 'Windows'
+        run: |
+          if (!(Test-Path "$env:pythonLocation\python3.exe")) {
+            Copy-Item "$env:pythonLocation\python.exe" "$env:pythonLocation\python3.exe"
+          }
+      - name: Link native Mac tools
+        if: runner.os == 'macOS'
+        run: python -B scripts/link_macos.py "$TOOLS" --arch "$(uname -m)"
+      - run: cargo +1.99.0 build --locked --manifest-path reference/Cargo.toml -p wtime-cli -p wtime-conformance
+      - name: Compare original scripts and all locked suites
+        env:
+          PYTHONUTF8: '1'
+        run: python -B scripts/check_native_tools.py reference reference/target/debug "${{ env.TOOLS }}" --locked --jobs 3
+
+  reports-macos-intel:
+    name: Native conformance on x86_64-macos
+    needs: build-macos-intel
+    runs-on: macos-15-intel
+    timeout-minutes: 30
+    env:
+      TARGET: x86_64-macos
+      TOOLS: images
+    steps: *reports
+
+  reports-windows:
+    name: Native conformance on x86_64-windows
+    needs: build-windows
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      TARGET: x86_64-windows
+      TOOLS: images
+    steps: *reports
 
   store-metadata:
     name: Read foreign Store artifacts with Goose
@@ -927,6 +1030,9 @@ jobs:
       - verify-windows
       - verify-macos-intel
       - verify-macos-arm64
+      - reports-macos-arm64
+      - reports-macos-intel
+      - reports-windows
       - store-metadata
       - arm64-artifacts
     runs-on: ubuntu-24.04
