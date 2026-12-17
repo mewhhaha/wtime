@@ -392,11 +392,14 @@ fn http_run_handler(arena: Preview2&, peer: HttpPeer&, template: HttpTemplate&, 
 fn http_join_handler<H>(arena: Preview2&, peer: HttpPeer&, options: HttpServerConfig, w: HttpWorker&) -> bool {
     var packet: u8[8533] = [0;8533];
     var empty: u8[0] = [];
+    trace_drain(w.trace_drain,"handler-read",w.id,peer.channel);
     let n = read_packet(peer.channel,packet);
     if n == -4 || n == -11 { return true; }
     if n == 1 && packet[0] == BRIDGE_REQUEST { return grant_bridge(w,peer.channel,peer.bridge); }
     close_file(peer.channel);
+    trace_drain(w.trace_drain,"handler-join",w.id,n);
     let rc = native_request_worker(peer.worker,empty);
+    trace_drain(w.trace_drain,"handler-exit",w.id,rc);
     release_http_slot(w,peer.bridge);
     peer.bridge = false;
     peer.worker = 0;
@@ -652,6 +655,8 @@ fn http_worker_loop<Make,H>(listener: i64, template: HttpTemplate&, store: wrt::
     var status: i32 = 0;
     let limit = if options.max_concurrent_connections < 1 { 1 } else { options.max_concurrent_connections };
     var interrupted = false;
+    trace_drain(w.trace_drain,"listening",w.id,listener);
+    var trace_at = clock_ns()+1000000000;
     loop {
         if w.failed { status = 1; break; }
         let capped = w.stop_at >= 0 || w.capped;
@@ -698,9 +703,16 @@ fn http_worker_loop<Make,H>(listener: i64, template: HttpTemplate&, store: wrt::
         if ready == -4 { continue; }
         if ready < 0 { status = 1; break; }
         let now = clock_ns();
-        if watch && poll[signal+6] != 0 {
+        if w.trace_drain && now >= trace_at {
+            trace_drain(true,"poll",w.id,peers.len);
+            trace_at = now+1000000000;
+        }
+        let queued = watch && w.channel >= 0 && poll[signal+6] == 0 &&
+            (ready == 0 || (accept && poll[offset+6] != 0)) && listener_packet_queued(control);
+        if watch && (poll[signal+6] != 0 || queued) {
             if (poll[signal+6] & 32) != 0 { status = 1; break; }
             if w.channel >= 0 {
+                trace_drain(w.trace_drain,"reading",w.id,if queued { 1 } else { 0 });
                 let _ = http_admission(w,false);
                 trace_drain(w.trace_drain,"received",w.id,peers.len);
                 if w.failed { status = 1; break; }
@@ -757,13 +769,17 @@ fn http_worker_loop<Make,H>(listener: i64, template: HttpTemplate&, store: wrt::
                 live = true;
             }
             if !live {
+                trace_drain(w.trace_drain,"closing",w.id,peers[i].worker);
                 http_close_peer(arena,peers[i],w,options.access_log,H);
+                trace_drain(w.trace_drain,"closed",w.id,peers.len-1);
                 peers[i] = peers[peers.len-1];
                 peers.resize(peers.len-1,HttpPeer {});
             }
         }
         if w.stop_at < 0 && !w.capped && accept && poll[offset+6] != 0 {
+            trace_drain(w.trace_drain,"accept",w.id,peers.len);
             let fd = native_socket(4,listener,0,addr);
+            trace_drain(w.trace_drain,"accepted",w.id,fd);
             if fd == -4 || fd == -11 { continue; }
             if fd < 0 { status = 1; break; }
             var peer = HttpPeer { fd: fd, deadline: clock_ns()+options.read_timeout_ns, .. };

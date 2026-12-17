@@ -4,6 +4,7 @@ import wasi.native;
 
 let HTTP_REEXEC = false;
 
+fn listener_packet_queued(fd: i64) -> bool { return false; }
 fn trace_listeners() -> bool { return false; }
 
 fn http_child() -> bool { return false; }

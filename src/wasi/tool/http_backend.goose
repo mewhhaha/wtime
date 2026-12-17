@@ -11,6 +11,13 @@ import wasi.channel;
 import wasi.file_platform;
 
 let HTTP_REEXEC = true;
+// A listener polls a shared accept socket alongside a private TCP
+// control stream. On Windows check the stream itself after an idle
+// wait. Never start a blocking packet read based on process state.
+fn listener_packet_queued(fd: i64) -> bool {
+    return DESK_WIN && net_available(fd,false) >= 5;
+}
+
 fn trace_listeners() -> bool { return worker_trace_enabled(); }
 
 let WORKER_MARK = "wtime-http-worker";
