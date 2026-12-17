@@ -8,8 +8,9 @@ All notable changes to `wtime` are documented in this file.
   and direct calls. Bulk copies and fills use 16-byte chunks. Recompile existing
   programs to pick up these improvements. The public ABI remains at version 8.
 - The interpreter handles common recursive tail calls with less dispatch work.
-- Packaged Linux x64 CLI and runner binaries now target x86-64-v2.
-
+- Packaged Linux x64 CLI and runner binaries target x86-64-v2. The release
+  workflow runs the published Docker image by digest on each architecture
+  and compares the runner checksum with the tested archive.
 - **Breaking**. Removed Rust output from `wtime-aot` and `wtime-bindgen`, including generated projects, guest shims and host bindings. Linux AOT builds default to the selected native architecture. Desktop builds default to C library generation. WIT output defaults to Goose.
 - CI bootstraps with the v0.17.1 Goose compiler. Recorded fixtures and native Goose tests replace the live comparison checkout. The release gate requires every verification job to succeed.
 
