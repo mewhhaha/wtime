@@ -171,13 +171,30 @@ fn x64_segments(a: X64Asm&, m: const wdec::Module&, offsets: i64[>..]&, elements
 
 // A call to a shared signature dispatcher has exactly the callee's stack
 // layout. Jump only to compatible functions and let them return to the caller.
-fn x64_dispatch(a: X64Asm&, m: const wdec::Module&, ty: u32, labels: const i64[:], trap: i64) {
-    for label, i in labels {
+fn x64_dispatch(a: X64Asm&, m: const wdec::Module&, ty: u32, labels: const i64[:], trap: i64, spectre: bool) {
+    var matches: i64[>..] = [];
+    for _, i in labels {
         let tid, ok = wdec::mod_func_type_idx(m, i as u32);
-        if ok && wval::defined_subtype(m, 0, tid, 0, ty) {
-            x64_cmp_ri(a, true, RAX, (i + 1) as i32);
-            x64_jcc(a, CC_E, label);
+        if ok && wval::defined_subtype(m, 0, tid, 0, ty) { matches.push(i); }
+    }
+    // Function references are one-based. Subtract the smallest matching
+    // reference before the unsigned bounds check, so null and smaller
+    // references trap too. Cap the space spent on holes in sparse groups.
+    if !spectre && matches.len >= 24 {
+        let first = matches[0];
+        let span = matches[matches.len-1] - first + 1;
+        if span <= matches.len * 16 {
+            var targets: i64[>..] = [];
+            targets.resize(span, trap);
+            for i in matches { targets[i-first] = labels[i]; }
+            x64_sub_ri(a, true, RAX, (first+1) as i32);
+            x64_emit_br_table_pic(a, targets, trap, false, false, true);
+            return;
         }
+    }
+    for i in matches {
+        x64_cmp_ri(a, true, RAX, (i + 1) as i32);
+        x64_jcc(a, CC_E, labels[i]);
     }
     x64_jmp(a, trap);
 }

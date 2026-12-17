@@ -771,9 +771,9 @@ fn x64_cmovcc(a: X64Asm&, w64: bool, cc: u8, dst: u8, src: u8) {
 }
 
 // PIC O(1) jump table indexed by EAX; emits relative i32 offsets from each slot.
-fn x64_emit_br_table_pic(a: X64Asm&, targets: const i64[:], def_lbl: i64, spectre: bool, store: bool = false) {
+fn x64_emit_br_table_pic(a: X64Asm&, targets: const i64[:], def_lbl: i64, spectre: bool, store: bool = false, wide: bool = false) {
     let tbl_lbl = if store { -1 } else { x64_new_label(a) };
-    x64_cmp_ri(a, false, RAX, targets.len as! i32);
+    x64_cmp_ri(a, wide, RAX, targets.len as! i32);
     x64_jcc(a, CC_AE, def_lbl);
     x64_mov_rr(a, false, RAX, RAX);
     if store {

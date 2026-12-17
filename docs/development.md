@@ -3839,3 +3839,17 @@ End-to-end `goose-to-wasm` self-hosting benchmark (`selfhost/main.goose`, 75.2k 
 | End-to-end (`AOT + -O2`) | 1830.9 ms | 1868.5 ms | 0.98x | 1861.3 ms | 0.98x |
 
 `wtime-aot` self-hosting (`--jobs 1`) reaches a bit-exact fixed point (`self1.elf == self2.elf`), and default parallel x64 compilations are bit-exact across repeated runs.
+
+### Profiling a Pen game on Linux x64
+
+Use the same game directory and Pen executable for both runs. Build each library from the same **Pen-adapted** Wasm input with `--backend x64 --cdylib --target-cpu native --jobs 0`. Pen adapts guest imports and exports before passing the module to its external compiler. Capture the input at that boundary. Compiling the raw game file may leave Pen unable to find the required exports.
+
+```sh
+python3 -B scripts/profile_pen.py --pen "$PEN" --game "$GAME" --cpu 0 \
+    --rounds 5 --frames 6000 --sample --report build/pen-profile.json \
+    "$RUST_LIBRARY" "$GOOSE_LIBRARY"
+```
+
+The profiler compares the complete packet trees for 120 frames before collecting timings. It pins the benchmark to one CPU and alternates library order. The report keeps all rounds and library hashes. Linux `perf stat` counts user-space events for the entire Pen process, including startup and snapshots. Pen reports guest timing separately. Compare the same number of frames. A slower wall time with similar cycles can reflect scheduling delays.
+
+With `--sample`, a separate run samples cycles at 3 kHz. The JSON maps hot instruction file offsets to sample counts for each library. Use `readelf -WS` to map the file offsets into the text section and `objdump -d -M intel` to inspect the surrounding instructions. Samples can land after the instruction that caused a stall. Confirm the suspected cost by changing one thing and repeating the packet and counter comparison.

@@ -2913,7 +2913,7 @@ fn compile_x64_emit_all(
     for label, ty in dispatch {
         if label >= 0 {
             x64_bind(a, label);
-            x64_dispatch(a, m, ty as u32, func_lbls, traps.bad_call);
+            x64_dispatch(a, m, ty as u32, func_lbls, traps.bad_call, spectre);
         }
     }
 

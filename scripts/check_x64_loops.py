@@ -83,15 +83,17 @@ def check_parallel(args, root, driver):
     # Cross several worker boundaries and return through an indirect call.
     # A custom section controls input size without depending on huge functions.
     chain = "".join(
-        f"(func $f{i} (type $t) (param i32) (result i32) "
+        ("(func $wrong)" if i == 23 else "")
+        + f"(func $f{i} (type $t) (param i32) (result i32) "
         f"(i32.add (call $f{i-1} (local.get 0)) (i32.const {i})))"
         for i in range(1, 45)
     )
     text = """(module
       (type $t (func (param i32) (result i32)))
       (memory (export "memory") 1)
-      (table 1 funcref)
-      (elem (i32.const 0) $f44)
+      (table 6 funcref)
+      (elem (i32.const 0) $f44 $f0 $wrong $before $after)
+      (func $before)
       (global $seed (mut i32) (i32.const 47))
       (global $v v128 (v128.const i32x4 123 67 31 5))
       (func $f0 (type $t) (param i32) (result i32)
@@ -100,16 +102,22 @@ def check_parallel(args, root, driver):
         (global.set $seed (i32.add (global.get $seed) (i32.const 7)))
         (i32.add (i32.load (local.get 0)) (i32x4.extract_lane 1 (global.get $v))))
     """ + chain + """
+      (func (export "pick") (type $t) (param i32) (result i32)
+        (call_indirect (type $t) (i32.const 0) (local.get 0)))
       (func (export "invoke") (type $t) (param i32) (result i32)
         (call_indirect (type $t) (local.get 0) (i32.const 0)))
       (func $recur (export "recur") (type $t) (param i32) (result i32)
         (if (result i32) (local.get 0)
           (then (i32.add (call $recur (i32.sub (local.get 0) (i32.const 1))) (i32.const 1)))
-          (else (i32.const 123)))))
+          (else (i32.const 123))))
+      (func $after))
     """
     wasm = root / 'workers.wasm'
     wat = root / 'workers.wat'
     commands = "invoke 0\ninvoke fffc\ninvoke fffd\nrecur 100\nrecur 7fffffff\ninvoke 7\n"
+    # Call a late and the first compatible function, a hole, mismatching
+    # references below and above its range, then null and a valid target.
+    commands += "".join(f"pick {i}\n" for i in (0, 1, 2, 3, 4, 5, 0))
     for valid in (True, False):
         wat.write_text(text if valid else text.replace('(i32.const 37)', '(f32.const 37)'))
         subprocess.run(["wat2wasm", wat, "--no-check", "-o", wasm], check=True)
@@ -122,8 +130,9 @@ def check_parallel(args, root, driver):
             if valid:
                 assert result.returncode == 0, result.stderr
                 rows = run_driver(driver, library, commands)
-                assert len(rows) == 6 and "tr=2 " in rows[2] and "tr=8 " in rows[4], rows
-                assert "rc=0 " in rows[5]
+                assert len(rows) == 13 and "tr=2 " in rows[2] and "tr=8 " in rows[4], rows
+                assert all("rc=0 " in rows[i] for i in (5, 6, 7, 12)), rows
+                assert all("tr=4 " in rows[i] for i in (8, 9, 10, 11)), rows
             else:
                 assert result.returncode == 1 and 'operand type mismatch' in result.stderr, result.stderr
                 rows = result.stderr
