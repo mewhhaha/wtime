@@ -412,3 +412,53 @@ fn platform_mutate(source: i64, leaf: const u8[:], dest: i64, name: const u8[:],
     let _ = native_ctl(fd,0,0);
     return rc;
 }
+
+let HOST_SEPARATOR: u8 = 92;
+
+fn tool_file_error(path: const u8[:]) -> i64 {
+    let _ = path;
+    return wosapi::call(wosapi::WINDOWS_GetLastError) & 0xffffffff;
+}
+
+fn tool_finish(fd: i64, executable: bool) -> bool {
+    let _ = fd;
+    let _ = executable;
+    return true;
+}
+
+fn tool_dirname(fd: i64, out: u8[>..]&) -> bool {
+    var buf: u8[>..] = [];
+    buf.resize(65536,0);
+    let n = wosapi::call(wosapi::WINDOWS_GetFinalPathNameByHandleW,fd,wosapi::address(buf),buf.len/2,0)&0xffffffff;
+    return n > 0 && n < buf.len/2 && win_utf8(out,buf[..2*n]);
+}
+
+fn tool_pid() -> i64 {
+    return wosapi::call(wosapi::WINDOWS_GetCurrentProcessId)&0xffffffff;
+}
+
+// Undo the shared WASI errno translation for host command diagnostics.
+// A missing parent during create is ERROR_PATH_NOT_FOUND on Windows.
+fn tool_os_error(rc: i64) -> i64 {
+    if rc == -2 || rc == -20 { return 3; }
+    if rc == -13 || rc == -21 || rc == -30 { return 5; }
+    if rc == -16 { return 32; }
+    if rc == -17 { return 80; }
+    if rc == -28 { return 112; }
+    if rc == -22 { return 123; }
+    if rc == -36 { return 206; }
+    return 1117;
+}
+
+fn tool_open_input(path: const u8[:]) -> i64 {
+    var wide: u8[>..] = [];
+    win_wide(wide,path);
+    binary::write_u16le(wide,0);
+    let fd = wosapi::call(wosapi::WINDOWS_CreateFileW,wosapi::address(wide),0x80000000,7,0,3,0);
+    if fd == -1 { return -1000-tool_file_error(path); }
+    if (wosapi::call(wosapi::WINDOWS_GetFileType,fd)&0xffffffff) != 1 {
+        let _ = native_ctl(fd,0,0);
+        return -1;
+    }
+    return fd;
+}

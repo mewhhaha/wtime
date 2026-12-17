@@ -218,7 +218,11 @@ def build_goose(goosew: str, src: str, flags: list[str], *, runner: bool = False
     with tempfile.TemporaryDirectory(prefix="wtime-support-") as tmp:
         stage = Path(tmp)
         for directory in (ROOT / "src").iterdir():
-            if parallel and directory.name == "types":
+            if tool_os and src == "src/wtime_aot.goose" and directory.name == "wasi":
+                (stage / "wasi").mkdir()
+                for name, selected in tool_io(directory, tool_os == "windows").items():
+                    (stage / "wasi" / name).symlink_to(selected)
+            elif parallel and directory.name == "types":
                 (stage / directory.name).mkdir()
                 for source in directory.glob("*.goose"):
                     selected = directory / "linux" / source.name
@@ -254,6 +258,7 @@ def build_goose(goosew: str, src: str, flags: list[str], *, runner: bool = False
             identity.update(tool_digest(goosew).encode())
             for file in (entry, stage / "numbers.wasm", stage / "process.wasm"):
                 identity.update(hashlib.sha256(file.read_bytes()).digest())
+            identity.update(tool_os.encode())
             (stage / "aot.id").write_bytes(identity.digest())
         run([goosew, str(entry), *flags])
 
@@ -262,6 +267,17 @@ def build_linux_host(goosew: str, flags: list[str], entrypoint: str = "wtime_run
                      *, memory_views: bool = False, parallel: bool = False, system_tls: bool = False) -> None:
     """Select the Linux I/O imports supported by the bootstrapped Goose x64 compiler."""
     build_host(goosew, flags, entrypoint, linux=True, memory_views=memory_views, parallel=parallel, system_tls=system_tls)
+
+
+def tool_io(directory: Path, windows: bool) -> dict[str, Path]:
+    family = "windows" if windows else "darwin"
+    sources = {"file_platform.goose": directory / family / "file_platform.goose"}
+    for source in directory.glob("*.goose"):
+        sources[source.name] = next(
+            path for path in (directory / family / source.name, directory / "tool" / source.name, source)
+            if path.is_file()
+        )
+    return sources
 
 
 def build_host(goosew: str, flags: list[str], entrypoint: str, *, linux: bool, arm_store: bool = False, tool: bool = False,
@@ -278,15 +294,11 @@ def build_host(goosew: str, flags: list[str], entrypoint: str, *, linux: bool, a
             elif directory.is_dir() and directory.name != "wasi":
                 (stage / directory.name).symlink_to(directory, target_is_directory=True)
         (stage / "wasi").mkdir()
+        desktop = tool_io(ROOT / "src/wasi", windows) if tool else {}
         if tool:
-            family = "windows" if windows else "darwin"
-            (stage / "wasi/file_platform.goose").symlink_to(ROOT / f"src/wasi/{family}/file_platform.goose")
+            (stage / "wasi/file_platform.goose").symlink_to(desktop["file_platform.goose"])
         for source in (ROOT / "src/wasi").glob("*.goose"):
-            selected = source.parent / "linux" / source.name if linux else source
-            if tool:
-                selected = source.parent / "tool" / source.name
-            if windows and (source.parent / "windows" / source.name).is_file():
-                selected = source.parent / "windows" / source.name
+            selected = source.parent / "linux" / source.name if linux else desktop.get(source.name, source)
             if arm_store:
                 variant = "linux" if source.name in {"command_platform.goose", "native.goose", "serve_command.goose", "cli_io.goose"} else "arm64"
                 selected = source.parent / variant / source.name
@@ -442,7 +454,7 @@ def build_all(stage: Path) -> int:
     if args.macos_objects and args.backend == "aarch64":
         tool_os = "macos_arm"
     if tool_os:
-        supported = ["wtime-cli", "wtime-component", "wtime-conformance", "wtime-probe", "wtime-wasi"]
+        supported = ["wtime-cli", "wtime-component", "wtime-conformance", "wtime-probe", "wtime-wasi", "wtime-bindgen", "wtime-aot"]
         if args.macos_objects:
             supported.append("wtime-goose")
         if args.target and not set(args.target).issubset(supported):
@@ -476,12 +488,12 @@ def build_all(stage: Path) -> int:
             raise SystemExit(f"error: no matching targets for {args.target}")
 
     def build_entry(src: str, flags: list[str]) -> None:
-        if tool_os and src in ("src/wtime_cli.goose", "src/wtime_wasi.goose"):
+        if tool_os and src in ("src/wtime_cli.goose", "src/wtime_wasi.goose", "src/wtime_bindgen.goose"):
             build_host(goosew, flags, Path(src).name, linux=False, tool=True, windows=args.windows)
         elif src == "src/wtime_conformance.goose" and (args.windows or args.opcode_coverage or args.performance_counters):
             build_conformance(goosew, src, flags, args.opcode_coverage, args.performance_counters, args.windows)
         else:
-            build_goose(goosew, src, flags)
+            build_goose(goosew, src, flags, tool_os=tool_os)
 
     t_all = time.monotonic()
     # Normal Wasm compilation already type-checks its input.

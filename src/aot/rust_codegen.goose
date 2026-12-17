@@ -2,6 +2,7 @@ namespace waot;
 
 import std;
 import os;
+import wasi.tool_files;
 import types.error;
 import types.types;
 import decode.module;
@@ -52,7 +53,7 @@ fn rust_package(input: const u8[:], name: const u8[:], out: u8[>..]&) -> bool {
 fn rust_file(dir: const u8[:], name: const u8[:], data: const u8[:]) -> bool {
     var path: u8[>..]=[];
     format(path,dir,"/",name);
-    return write_file_atomic(path,data);
+    return wpath::replace_file(path,data);
 }
 
 fn rust_manifest(out: u8[>..]&, name: const u8[:], suffix: const u8[:]) {

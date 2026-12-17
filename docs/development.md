@@ -44,8 +44,8 @@ The direct bootstrap has no socket or shutdown signal imports. Its [serve entryp
 ### Windows and Mac command-line tools
 
 On Linux x64, run `python3 -B scripts/build.py --windows` to cross-compile
-`wtime-cli.exe`, `wtime-probe.exe`, `wtime-wasi.exe`, `wtime-conformance.exe` and
-`wtime-component.exe`. Select one with `--target wtime-cli`, for example.
+`wtime-cli.exe`, `wtime-probe.exe`, `wtime-wasi.exe`, `wtime-conformance.exe`,
+`wtime-bindgen.exe`, `wtime-aot.exe` and `wtime-component.exe`. Select one with `--target wtime-cli`, for example.
 The [private linker](../src/tool_link.goose) is built by goosew and the
 previous x64 wtime-aot. It links the [Windows host](../src/aot/windows.goose)
 and the tool's Wasm into a PE32+ console executable. Only Windows system
@@ -53,7 +53,7 @@ DLLs are imported. Keep the matching `wtime-conformance.exe.json` next to
 the executable for source revision and hash reporting.
 
 Cross-compile on Linux x64 and link on a Mac at the same source revision.
-Each build produces six `*.macos.o` files. Copy them to the Mac's
+Each build produces eight `*.macos.o` files. Copy them to the Mac's
 `build/` directory before running the link command.
 
 | Mac | Linux build command | Mac link command |
@@ -68,10 +68,29 @@ The system linker resolves calls to libSystem. On Linux, supply
 
 The additional Mac tool, `wtime-goose`, runs trusted Goose programs with the
 caller's environment and file access. The private linker supplies the
-environment only for this direct host. The other five tools still start
+environment only for this direct host. The other seven tools still start
 with an empty environment. Windows builds omit the direct host. The Rust
 reference at `6946bfe6` uses Unix-only path and argument conversions in
 `tools/wtime-goose` and fails to compile for `x86_64-pc-windows-gnu`.
+
+On Windows and both Mac architectures, `wtime-bindgen` accepts WIT
+files and package trees. It reads native directory entries, sorts them
+before parsing and uses native path separators in diagnostics. Run
+`python3 -B scripts/check_bindgen.py --oracle <rust-binary> --bindgen <goose-binary>`
+on the target to compare generated Rust, guest bindings, diagnostics and
+output files for 155 invocations. The tools use the caller's file access.
+
+The Windows and Mac builds of `wtime-aot` generate Linux ARM64 executables
+and shared libraries with `--backend aarch64`. Both support
+`build --cache DIR` for ARM64, including reuse and repair of cached artifacts.
+Direct output uses an exclusive temporary file and an atomic rename.
+The command rejects `--backend x64` after checking the CPU option, as in
+Rust. The default Rust backend and `--backend c --cdylib` write source
+projects. Cached C and Rust builds still require the Linux launcher.
+Run `python3 -B scripts/check_desktop_aot.py --oracle <rust-binary> --aot <goose-binary>`
+to compare error messages, output files, cache reuse, digest checks and
+project layouts. The Linux Wine comparison also accepts `--wine --qemu
+/path/to/qemu-aarch64` to run the generated programs.
 
 On both platforms `wtime-wasi` interprets Preview 1 commands. Pass
 `--dir HOST[::GUEST]` or `--ro-dir HOST[::GUEST]` for writable or read-only
@@ -145,7 +164,7 @@ locked suites. The local comparison used the Python 3.12.10 embedded
 distribution with a copy of `python.exe` named `python3.exe`, and MinGit
 2.49.0. Neither tool is linked into Goose.
 
-These four tools use ordinary host file access. The CLI runs guest
+These tools use ordinary host file access. The CLI runs guest
 instructions through the portable interpreter. The cross-built tools do
 not provide a tenant process boundary, a shared embedding library, a
 network server or a Windows compiler for arbitrary guest executables.

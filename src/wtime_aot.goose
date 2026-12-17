@@ -1,6 +1,8 @@
 import std;
 import binary;
 import os;
+import wasi.tool_files;
+import wasi.cli_error;
 import types.error;
 import types.features;
 import types.types;
@@ -55,10 +57,34 @@ fn fail_validation(backend: const u8[:], build: bool, err: const wtype::Error&) 
     waot::option_error(build, code, msg);
 }
 
+fn size_error(msg: u8[>..]&, input: const u8[:], native: bool, size: u64, limit: u64) {
+    if native { msg.append("x64: "); }
+    format(msg,input,": input size");
+    if size > limit { format(msg," (",size," B)"); }
+    format(msg," exceeds ",if native { "x64 " } else { "" },"maximum module limit (",limit," B)\n");
+    write_stderr(msg);
+    exit(if native { 4 } else { 1 });
+}
+
 // The previous compiler exposes whole-file reads only. The Linux launcher
 // supplies stat information before that read and resolves input symlinks.
 fn read_module(input: const u8[:], native: bool, build: bool, launcher: bool, raw: u8[>..]&) {
     let limit: u64=if native { 67108864 } else { 268435456 };
+    if !launcher && wpath::DESKTOP {
+        var size: u64 = 0;
+        let rc = wpath::read_regular(input,limit,raw,size);
+        if rc >= 0 { return; }
+        var msg: u8[>..] = [];
+        if build { msg.append("wtime-aot build: "); }
+        else if native { msg.append("wtime-aot: "); }
+        if rc == -27 { size_error(msg,input,native,size,limit); }
+        format(msg,input,": ");
+        if rc == -1 { msg.append("input must be a regular file (refusing FIFO, device, or directory)"); }
+        else { wwasi::cli_os_error(msg,rc); }
+        msg.push(10);
+        write_stderr(msg);
+        exit(1);
+    }
     if !launcher {
         if !file_exists(input) || !read_file(input, raw) {
             var msg: u8[>..] = [];
@@ -93,13 +119,7 @@ fn read_module(input: const u8[:], native: bool, build: bool, launcher: bool, ra
             if b<'0' || b>'9' { fail_aot(1,"invalid input size"); }
             size=size*10+(b-'0');
         }
-        if size>limit {
-            if native { msg.append("x64: "); }
-            format(msg,input,": input size (",size," B) exceeds ",if native { "x64 " } else { "" },
-                   "maximum module limit (",limit," B)\n");
-            write_stderr(msg);
-            exit(if native { 4 } else { 1 });
-        }
+        if size > limit { size_error(msg,input,native,size,limit); }
     }
     if !file_exists(path) || !read_file(path,raw) {
         format(msg,"failed to read ",input,"\n");
@@ -107,6 +127,15 @@ fn read_module(input: const u8[:], native: bool, build: bool, launcher: bool, ra
         exit(1);
     }
     if (raw.len as u64)>limit { fail_aot(if native { 4 } else { 1 },"input size exceeds maximum module limit"); }
+}
+
+fn write_artifact(path: const u8[:], artifact: const u8[:], cached: bool, stage: bool) {
+    var msg: u8[>..] = [];
+    if wpath::DESKTOP && !cached {
+        if wpath::write_output(path,artifact,msg) { return; }
+    } else if waot::publish(path,artifact,cached,stage) { return; }
+    if msg.len == 0 { format(msg,"failed to write ",path); }
+    fail_aot(1,msg);
 }
 
 fn resolve_isa(backend: const u8[:], cpu: const u8[:], is_build: bool) -> i32 {
@@ -120,6 +149,7 @@ fn resolve_isa(backend: const u8[:], cpu: const u8[:], is_build: bool) -> i32 {
             msg.append(" for --backend x64 (expected native, x86-64-v2, generic, x86-64-v3, x86-64-v4, znver<N>, or haswell+)");
             waot::option_error(is_build,1,msg);
         }
+        if wpath::DESKTOP { waot::option_error(is_build,1,"wtime-aot --backend x64 is only supported on Linux x86_64 LP64 hosts"); }
     }
     return profile;
 }
@@ -171,11 +201,7 @@ fn run_aot_compile(
             }
             waot::check_time(options, start);
             let writing = clock_ns();
-            if !waot::publish(out_path, partifact, is_build, launcher) {
-                var msg: u8[>..] = [];
-                format(msg, "failed to write ", out_path);
-                fail_aot(1, msg);
-            }
+            write_artifact(out_path, partifact, is_build, launcher);
             let end = clock_ns();
             raw.clear();
             if env("WTIME_AOT_TIMINGS", raw) && raw == "1" {
@@ -359,15 +385,11 @@ fn run_aot_compile(
         wrt::sha256(inc.next,sum);
         inc.next.append(sum);
         waot::check_time(options,start);
-        let _ = write_file_atomic(snapshot,inc.next);
+        let _ = wpath::replace_file(snapshot,inc.next);
         waot::check_time(options,start);
     }
     let writing = clock_ns();
-    if !waot::publish(out_path, artifact, is_build, launcher && (native || is_build)) {
-        var msg: u8[>..] = [];
-        format(msg, "failed to write ", out_path);
-        fail_aot(1, msg);
-    }
+    write_artifact(out_path, artifact, is_build, launcher && (native || is_build));
     let end = clock_ns();
     raw.clear();
     if env("WTIME_AOT_TIMINGS", raw) && raw == "1" {
@@ -417,6 +439,12 @@ fn run_with_cache(
         cache_dir.append(root);
     }
     if !make_dir(cache_dir) { fail_aot(1,"failed to create cache directory"); }
+    if wpath::DESKTOP {
+        var absolute: u8[>..] = [];
+        if !wpath::canonical_directory(cache_dir,absolute) { waot::option_error(true,1,"failed to resolve cache directory"); }
+        cache_dir.clear();
+        cache_dir.append(absolute);
+    }
     var key: u8[>..] = [];
     var tag: u8[>..] = [];
     // Older executables may have silently stubbed an unsupported import.
@@ -476,9 +504,12 @@ fn run_with_cache(
     tag.append(raw);
     wrt::sha256_hex(tag, key);
     var build_out_path: u8[>..] = [];
-    format(build_out_path, cache_dir, "/", key);
+    build_out_path.append(cache_dir);
+    build_out_path.push(wpath::SEPARATOR);
+    build_out_path.append(key);
     if !make_dir(build_out_path) { fail_aot(1,"failed to create cache entry"); }
-    build_out_path.append(if cdylib { "/library.so" } else { "/program" });
+    build_out_path.push(wpath::SEPARATOR);
+    build_out_path.append(if cdylib { "library.so" } else { "program" });
     var refresh: u8[>..]=[];
     waot::check_time(options,start);
     if !(launcher && env("WTIME_CACHE_REFRESH",refresh)) && waot::cache_hit(build_out_path) {

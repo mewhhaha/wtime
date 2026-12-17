@@ -2,6 +2,7 @@ namespace waot;
 
 import std;
 import os;
+import wasi.tool_files;
 import types.error;
 import types.types;
 import decode.module;
@@ -41,7 +42,7 @@ fn c_name(out: u8[>..]&, name: const u8[:]) {
 fn c_file(dir: const u8[:], name: const u8[:], data: const u8[:]) -> bool {
     var path: u8[>..]=[];
     format(path,dir,"/",name);
-    return write_file_atomic(path,data);
+    return wpath::replace_file(path,data);
 }
 
 fn c_constant(m: const wdec::Module&, expr: wdec::ExprSpan) -> u64,bool {

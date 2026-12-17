@@ -1,5 +1,6 @@
 import std;
 import os;
+import wasi.tool_files;
 import component.wit;
 import component.wit_path;
 import bindgen.codegen;
@@ -69,9 +70,9 @@ fn main() {
     if msg.len != 0 { fail(msg); }
     if output == -1 { write_stdout(code); }
     else if !write_file(argv[output], code) {
-        format(msg, "failed to write '", argv[output], "': ");
-        if is_dir(argv[output]) { msg.append("Is a directory (os error 21)"); }
-        else { msg.append("No such file or directory (os error 2)"); }
+        var detail: u8[>..] = [];
+        wpath::file_error(argv[output],detail);
+        format(msg, "failed to write '", argv[output], "': ",detail);
         fail(msg);
     }
 }

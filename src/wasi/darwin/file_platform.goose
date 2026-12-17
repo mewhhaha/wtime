@@ -1,6 +1,7 @@
 namespace wwasi;
 
 import std;
+import os;
 import binary;
 import platform.call;
 import platform.files;
@@ -177,4 +178,46 @@ fn native_write(buf: const u8[:], fd: i64, offset: i64, op: i64) -> i64 {
     }
     if op != 0 || offset < 0 { return -22; }
     return darwin(wosapi::call(wosapi::DARWIN_pwrite,fd,wosapi::address(buf),buf.len,offset));
+}
+
+let HOST_SEPARATOR: u8 = '/';
+
+fn tool_file_error(path: const u8[:]) -> i64 {
+    return if is_dir(path) { 21 } else { 2 };
+}
+
+fn tool_finish(fd: i64, executable: bool) -> bool {
+    let mode: i64 = if executable { 493 } else { 384 };
+    return wosapi::call(wosapi::DARWIN_fchmod,fd,mode) == 0;
+}
+
+fn tool_dirname(fd: i64, out: u8[>..]&) -> bool {
+    var buf: u8[1024] = [0;1024];
+    // F_GETPATH includes the resolved parent directory.
+    if wosapi::call(wosapi::DARWIN_fcntl,fd,50,wosapi::address(buf)) != 0 { return false; }
+    for b in buf {
+        if b == 0 { return out.len > 0; }
+        out.push(b);
+    }
+    return false;
+}
+
+fn tool_pid() -> i64 {
+    return wosapi::call(wosapi::DARWIN_getpid)&0xffffffff;
+}
+
+fn tool_os_error(rc: i64) -> i64 {
+    if rc == -36 { return 63; }
+    if rc == -39 { return 66; }
+    if rc == -40 { return 62; }
+    return -rc;
+}
+
+fn tool_open_input(path: const u8[:]) -> i64 {
+    var name: u8[>..] = [];
+    name.append(path);
+    name.push(0);
+    // Do not block opening a FIFO before checking the descriptor type.
+    // AT_FDCWD, O_CLOEXEC | O_NOCTTY | O_NONBLOCK.
+    return wosapi::call(wosapi::DARWIN_openat,-2,wosapi::address(name),0x1020004);
 }

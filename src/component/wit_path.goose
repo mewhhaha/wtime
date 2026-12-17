@@ -3,6 +3,7 @@ namespace wcomp;
 import std;
 import os;
 import component.wit;
+import wasi.tool_files;
 
 // Path spans remain valid when the backing byte buffer grows. Keep the
 // dependency list sorted independently of the order required for parsing.
@@ -17,13 +18,17 @@ fn wit_path_at(paths: const WitPaths&, index: i64) -> const u8[:] {
     return paths.bytes[item.start..item.start+item.len];
 }
 
+fn wit_separator(b: u8) -> bool {
+    return b == '/' || b == wpath::SEPARATOR;
+}
+
 // Compare path components as Rust PathBuf does (a/child precedes a.wit).
 fn path_before(a: const u8[:], b: const u8[:]) -> bool {
     for i in a.len {
         if i >= b.len { return false; }
         if a[i] == b[i] { continue; }
-        if a[i] == '/' { return true; }
-        if b[i] == '/' { return false; }
+        if wit_separator(a[i]) { return true; }
+        if wit_separator(b[i]) { return false; }
         return a[i] < b[i];
     }
     return a.len < b.len;
@@ -48,26 +53,30 @@ fn add_path(paths: WitPaths&, path: const u8[:]) {
 
 fn wit_child(out: u8[>..]&, path: const u8[:], name: const u8[:]) {
     out.append(path);
-    if path.len > 0 && path[path.len-1] != '/' { out.push('/'); }
+    if path.len > 0 && !wit_separator(path[path.len-1]) { out.push(wpath::SEPARATOR); }
     out.append(name);
 }
 
-// os.list_dir returns bytewise sorted names separated by newlines. Each
-// directory under deps is a package, including nested groups up to depth 16.
+// A package can span several WIT files. Sort the names before reading
+// the declarations so diagnostics are independent of directory order.
 fn wit_directory(path: const u8[:], depth: i64, dirs: WitPaths&, source: u8[>..]&, files: WitPaths&, err: u8[>..]&) {
     var listing: u8[>..] = [];
-    if !list_dir(path, listing) {
+    if !wpath::list_names(path, listing) {
         format(err, "WIT parse error: WitParse: failed to read WIT directory '", path, "'");
         return;
     }
     let first = files.sources.len;
     var pkg = WitSpan {};
     var declared_by = WitSpan {};
+    var names = WitPaths {};
     var start: i64 = 0;
     for end in listing.len {
-        if listing[end] != '\n' { continue; }
-        let name = listing[start..end];
+        if listing[end] != 0 { continue; }
+        add_path(names,listing[start..end]);
         start = end + 1;
+    }
+    for index in names.items.len {
+        let name = wit_path_at(names,index);
         var child: u8[>..] = [];
         wit_child(child, path, name);
         if is_dir(child) {
@@ -110,7 +119,9 @@ fn wit_directory(path: const u8[:], depth: i64, dirs: WitPaths&, source: u8[>..]
 fn wit_read_path(path: const u8[:], src: u8[>..]&, files: WitPaths&, err: u8[>..]&) {
     if !is_dir(path) {
         if !read_file(path, src) {
-            format(err, "WIT parse error: WitParse: failed to read WIT path '", path, "': No such file or directory (os error 2)");
+            var detail: u8[>..] = [];
+            wpath::file_error(path,detail);
+            format(err, "WIT parse error: WitParse: failed to read WIT path '", path, "': ", detail);
         } else { add_path(files, path); }
         return;
     }
@@ -123,7 +134,7 @@ fn wit_read_path(path: const u8[:], src: u8[>..]&, files: WitPaths&, err: u8[>..
         var dir: u8[>..] = [];
         dir.append(wit_path_at(dirs, i));
         var depth: i64 = 0;
-        for b in dir[deps.len..] { if b == '/' { depth += 1; } }
+        for b in dir[deps.len..] { if wit_separator(b) { depth += 1; } }
         wit_directory(dir, depth, dirs, src, files, err);
         if err.len > 0 { return; }
         i += 1;

@@ -2,6 +2,7 @@ namespace waot;
 
 import std;
 import os;
+import wasi.tool_files;
 import types.types;
 import runtime.digest;
 
@@ -104,14 +105,14 @@ fn publish(path: const u8[:], artifact: const u8[:], cached: bool, stage: bool) 
         for b in nonce { wtype::append_hex_padded(token, b, 2); }
         format(dest, ".stage-", token);
     }
-    if !write_file_atomic(dest, artifact) { return false; }
+    if !wpath::replace_file(dest,artifact,true) { return false; }
     if cached {
         var sidecar: u8[>..] = [];
         format(sidecar, dest, ".sha256");
         var digest: u8[>..] = [];
         sidecar_digest(artifact, digest);
         digest.push('\n');
-        if !write_file_atomic(sidecar, digest) {
+        if !wpath::replace_file(sidecar, digest) {
             if stage { let _ = delete_file(dest); }
             return false;
         }
