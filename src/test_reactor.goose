@@ -10,6 +10,7 @@ import runtime.memory_views;
 import runtime.view_io;
 import wasi.native;
 import wasi.reactor;
+import wasi.reactor_io;
 import wasi.socket_io;
 
 fn batch() {
@@ -134,11 +135,12 @@ fn waker_after_reactor_drop_is_safe(r: wwasi::OsReactor&) {
     var copy = wwasi::waker_clone(w);
     wwasi::reactor_close(r);
     let client,server = pair();
-    let control = wrt::view_spawn(0,copy.address,0,0);
-    assert(control > 0);
+    let control = if wwasi::DESKTOP_POLL { 0 } else { wrt::view_spawn(0,copy.address,0,0) };
+    if wwasi::DESKTOP_POLL { assert(wwasi::reactor_wake(copy) == 0); }
+    else { assert(control > 0); }
     for i in 32 { assert(wwasi::reactor_wake(w) == 0); }
     wwasi::waker_close(w);
-    assert(wrt::view_join(control) == 0);
+    if !wwasi::DESKTOP_POLL { assert(wrt::view_join(control) == 0); }
     wwasi::waker_close(copy);
     assert(wwasi::native_send(client,"intact","") == 6);
     receive(server,"intact");
@@ -278,7 +280,7 @@ fn unix_as_fd_and_raw_fd_registration(r: wwasi::OsReactor) {
 
 fn deregister_token_with_live_try_clone_does_not_leak_epoll_watch(r: wwasi::OsReactor) {
     let peer,stream = pair();
-    let copy = wwasi::native_ctl(stream,1,0);
+    let copy = wwasi::reactor_call(2,stream);
     assert(copy >= 0);
     let token: u64 = 0x123456789abcdef0;
     assert(wwasi::reactor_register(r,stream,token,1) == 0);
@@ -318,8 +320,7 @@ fn full_64bit_tokens_and_concurrent_deregister_discard_stale_events(r: wwasi::Os
     // registration between epoll_wait and translating the returned IDs.
     var copy = wwasi::reactor_clone(r);
     var raw: u8[12] = [0;12];
-    let ep = wwasi::reactor_load(r.address,32) as i64;
-    assert(wwasi::native_reactor(5,ep,0,0,raw) == 1);
+    assert(wwasi::reactor_batch(r.address,0,raw) == 1);
     assert(wwasi::reactor_reregister(copy,stream,second,1) == 0);
     wwasi::reactor_close(copy);
     var events: wwasi::ReactorEvent[>..] = [];
@@ -413,10 +414,16 @@ fn high_concurrency_64_tcp_pairs_multiplexed(r: wwasi::OsReactor) {
     assert(wwasi::reactor_register(r,listener,0,1) == 0);
     let port = (addr[2] as i64)*256+(addr[3] as i64);
     var workers: i64[>..] = [];
-    for i in 64 {
-        let control = wrt::view_spawn(100+i,port,0,0);
-        assert(control > 0);
-        workers.push(control);
+    if wwasi::DESKTOP_POLL {
+        // The desktop test driver runs the same concurrent echo clients
+        // outside this process. It waits for the listener before dialing.
+        print("listener ",port);
+    } else {
+        for i in 64 {
+            let control = wrt::view_spawn(100+i,port,0,0);
+            assert(control > 0);
+            workers.push(control);
+        }
     }
     var events: wwasi::ReactorEvent[>..] = [];
     var conns: Connection[>..] = [];
@@ -555,12 +562,12 @@ fn buffer_waker_fires_when_buffered_space_frees() {
 }
 
 fn main() {
-    if wrt::dispatch_memory_worker(worker) { return; }
+    if !wwasi::DESKTOP_POLL && wrt::dispatch_memory_worker(worker) { return; }
     batch();
     buffer_waker_fires_when_buffered_space_frees();
     library_cases();
     run_case("waker_before_poll_does_not_miss_wakeup",waker_before_poll_does_not_miss_wakeup);
-    run_case("waker_interrupts_blocked_poll_across_threads",waker_interrupts_blocked_poll_across_threads);
+    if !wwasi::DESKTOP_POLL { run_case("waker_interrupts_blocked_poll_across_threads",waker_interrupts_blocked_poll_across_threads); }
     run_case("waker_after_reactor_drop_is_safe",waker_after_reactor_drop_is_safe);
     run_case("reserved_waker_token_rejected_with_invalid_input",reserved_waker_token_rejected_with_invalid_input);
     run_case("tcp_listener_accept_stream_read_write_and_hangup",tcp_listener_accept_stream_read_write_and_hangup);

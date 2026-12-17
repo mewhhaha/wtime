@@ -3,6 +3,7 @@ import os;
 import runtime.view_io;
 import wasi.native;
 import wasi.reactor;
+import wasi.reactor_io;
 import wasi.shutdown;
 
 // Callback state must be shared, since signal delivery runs on a worker.

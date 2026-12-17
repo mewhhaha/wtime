@@ -357,17 +357,17 @@ jobs:
           WTIME_AOT_BIN="$HOME/.local/opt/prev-wtime/wtime-aot" python3 -B scripts/check_arm_runner.py --build-guard images/guard.elf
           WTIME_AOT_BIN="$HOME/.local/opt/prev-wtime/wtime-aot" python3 -B scripts/check_arm_runner.py --build-poll images/poll.elf
           python3 -B scripts/build.py --windows --wtime-aot "$HOME/.local/opt/prev-wtime/wtime-aot"
-          python3 -B scripts/build.py --windows --wtime-aot "$HOME/.local/opt/prev-wtime/wtime-aot" --target wtime-network-2 --target wtime-network-3
+          python3 -B scripts/build.py --windows --wtime-aot "$HOME/.local/opt/prev-wtime/wtime-aot" --target wtime-network-2 --target wtime-network-3 --target wtime-reactor
           cp build/*.exe build/wtime-conformance.exe.json images/
           cp build/wtime_c_api.dll build/wtime_c_api*.lib images/
           for guest in clock random io files links; do
             wat2wasm "tests/fixtures/native-wasi/$guest.wat" -o "images/wasi-$guest.wasm"
           done
           python3 -B scripts/build.py --macos-objects --wtime-aot "$HOME/.local/opt/prev-wtime/wtime-aot"
-          python3 -B scripts/build.py --macos-objects --wtime-aot "$HOME/.local/opt/prev-wtime/wtime-aot" --target wtime-network-2 --target wtime-network-3
+          python3 -B scripts/build.py --macos-objects --wtime-aot "$HOME/.local/opt/prev-wtime/wtime-aot" --target wtime-network-2 --target wtime-network-3 --target wtime-reactor
           cp build/*.macos.o images/
           python3 -B scripts/build.py --macos-objects --backend aarch64 --out-dir build/apple --wtime-aot "$HOME/.local/opt/prev-wtime/wtime-aot"
-          python3 -B scripts/build.py --macos-objects --backend aarch64 --out-dir build/apple --wtime-aot "$HOME/.local/opt/prev-wtime/wtime-aot" --target wtime-network-2 --target wtime-network-3
+          python3 -B scripts/build.py --macos-objects --backend aarch64 --out-dir build/apple --wtime-aot "$HOME/.local/opt/prev-wtime/wtime-aot" --target wtime-network-2 --target wtime-network-3 --target wtime-reactor
           mkdir -p images/arm64
           cp build/apple/*.macos.o images/arm64/
           tls_tools=(--target wtime-run --target wtime-tls-policy --target wtime-tls-p2 --target wtime-tls-p3)
@@ -510,6 +510,11 @@ jobs:
           python -B scripts/check_desktop_aot.py --oracle reference/tools/wtime-aot/target/debug/wtime-aot --aot "$tools/wtime-aot"
           python -B scripts/check_arm_runner.py reference/tools/wtime-component-host/target/debug/wtime-run "$tools/wtime-run" images --desktop ${{ matrix.target }}
           python -B scripts/check_store_cache.py --commands-only reference/tools/wtime-component-host/target/debug/wtime-run "$tools/wtime-run"
+      - name: Compare the desktop reactor with the Rust integration and library tests
+        if: runner.os == 'Windows' || runner.os == 'macOS'
+        env:
+          RUSTUP_TOOLCHAIN: '1.99.0'
+        run: python -B scripts/check_reactor.py reference --desktop ${{ matrix.target == 'aarch64-macos' && 'images/arm64' || 'images' }}
       - name: Compare desktop HTTPS with the TLS-enabled Rust host
         if: runner.os == 'Windows' || runner.os == 'macOS'
         env:

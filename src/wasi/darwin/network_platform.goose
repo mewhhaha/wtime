@@ -59,3 +59,5 @@ fn net_available(fd: i64, kind: bool) -> i64 {
     let rc = socket_result(wosapi::call(wosapi::DARWIN_ioctl,fd,0x4004667f,wosapi::address(n)));
     return if rc < 0 { rc } else { binary::u32le(n,0) as i64 };
 }
+
+fn reactor_duplicate(fd: i64) -> i64 { return native_ctl(fd,1,0); }

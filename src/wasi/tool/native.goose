@@ -128,7 +128,6 @@ fn native_recv(fd: i64, data: u8[:], from: u8[:]) -> i64 {
     if rc >= 0 && from.len == 28 { socket_from_host(from,addr); }
     return rc;
 }
-fn native_reactor(op: i64, ep: i64, fd: i64, arg: i64, data: u8[:]) -> i64 { return -38; }
 fn native_request_worker(pid: i64, channel: u8[:]) -> i64 {
     return desktop_join(pid,false);
 }

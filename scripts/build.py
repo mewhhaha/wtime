@@ -265,9 +265,12 @@ def build_goose(goosew: str, src: str, flags: list[str], *, runner: bool = False
             shutil.copyfile(ROOT / "src/aot" / f"{driver}.goose", stage / "build_driver.goose")
             if tool_os:
                 family = "windows" if tool_os == "windows" else "darwin"
-                shutil.copyfile(ROOT / f"src/aot/{family}_process.goose", stage / "tool_process.goose")
-                with (stage / "tool_process.goose").open("a") as out:
-                    out.write(f"\nlet ARM64 = {str(tool_os == 'macos_arm').lower()};\n")
+                # Import the same process module as the HTTP workers. Copying
+                # its definitions under a second path duplicates the namespace.
+                (stage / "tool_process.goose").write_text(
+                    f"namespace wproc;\nimport aot.{family}_process;\n"
+                    f"let ARM64 = {str(tool_os == 'macos_arm').lower()};\n"
+                )
             # Never relink code emitted by a different compiler build.
             identity = hashlib.sha256(bundle_build_id())
             identity.update(tool_digest(goosew).encode())
@@ -543,6 +546,7 @@ def build_all(stage: Path) -> int:
     if args.macos_objects and args.backend == "aarch64":
         tool_os = "macos_arm"
     desktop_tests = {f"wtime-network-{p}": f"src/test_preview{p}_network.goose" for p in (2, 3)}
+    desktop_tests["wtime-reactor"] = "src/test_reactor.goose"
     if args.windows_openssl and not (args.windows and args.system_tls):
         parser.error("--windows-openssl requires --windows --system-tls")
     win_ssl = args.windows_openssl or PureWindowsPath(r"C:\Program Files\OpenSSL-Win64\bin")

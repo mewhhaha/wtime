@@ -5,6 +5,7 @@ import runtime.memory_views;
 import runtime.view_io;
 import wasi.native;
 import wasi.reactor;
+import wasi.reactor_io;
 
 // A single owner installs and restores process-wide SIGINT and SIGTERM handlers.
 struct ShutdownHub { address: i64 = 0, }

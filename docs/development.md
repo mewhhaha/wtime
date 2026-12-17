@@ -3292,7 +3292,27 @@ The [reactor](../src/wasi/reactor.goose) supports Linux x64 hosts linked with me
 
 `reactor_poll` clears the event list and returns its new length or a negative Linux error number. Timeouts use nanoseconds. Zero checks immediately and a negative timeout waits indefinitely. A waker obtained with `reactor_waker` can interrupt that wait from another worker. Repeated wakes coalesce. Each owner must retain its handle until its calls return. Use `reactor_clone` or `waker_clone` for independent ownership and pair each owned handle with `reactor_close` or `waker_close`. Wakers become inert when the last reactor closes.
 
-Run `python3 -B scripts/check_reactor.py "$RUST"` to compare against `tools/wtime-wasi-host/tests/reactor.rs`. All 14 original Rust tests and all 14 [Goose counterparts](../src/test_reactor.goose) passed on Linux x64, including 64 concurrent TCP echoes of 4,096 bytes each. A separate 513-entry poll test reproduced a 200 ms delay at slots 256 and 512. After passing the complete checked slice to a single poll call, slots 0, 255, 256 and 512 each took less than 1 ms locally. Four additional library cases passed on both hosts. They cover interest masks, reserved tokens, timeout rounding and saturation, and reassigning one of two descriptors that share a token. The Goose test uses live TCP sockets to verify that removing the old token preserves the reassigned descriptor. The HTTP coordinator can now wait for any child without a periodic timeout. The reactor uses epoll and eventfd. Other platforms still need backends.
+Run `python3 -B scripts/check_reactor.py "$RUST"` to compare against `tools/wtime-wasi-host/tests/reactor.rs`. All 14 original Rust tests and all 14 [Goose counterparts](../src/test_reactor.goose) passed on Linux x64, including 64 concurrent TCP echoes of 4,096 bytes each. A separate 513-entry poll test reproduced a 200 ms delay at slots 256 and 512. After passing the complete checked slice to a single poll call, slots 0, 255, 256 and 512 each took less than 1 ms locally. Four additional library cases passed on both hosts. They cover interest masks, reserved tokens, timeout rounding and saturation, and reassigning one of two descriptors that share a token. The Goose test uses live TCP sockets to verify that removing the old token preserves the reassigned descriptor. The HTTP coordinator can now wait for any child without a periodic timeout. The Linux reactor uses epoll and eventfd.
+
+### Desktop socket reactor
+
+The [desktop backend](../src/wasi/tool/reactor_io.goose) uses the same
+registration table and 64-bit tokens as Linux. It takes a snapshot of the
+armed sockets, duplicates each socket for the duration of a poll, and
+discards events for generations that have since been replaced. A private
+socket pair interrupts `poll` on Mac and `WSAPoll` on Windows. Registry
+changes rebuild the snapshot. An explicit wake returns control to the caller.
+The duplicate handles add per-poll work and count against OS limits.
+
+Add `--target wtime-reactor` to the desktop network test build. After
+linking the Mac objects, run
+`python -B scripts/check_reactor.py RUST_CHECKOUT --desktop TOOLS`.
+Use `--wine` when testing a Windows build on Linux. The driver starts
+64 concurrent echo clients and checks all 4,096 bytes per connection.
+The desktop tests use a live waker after closing the reactor in the
+same thread. They exclude the Linux test that wakes a blocked poll
+from a second Goose thread. The raw descriptor test uses Winsock sockets
+on Windows, where Rust only runs that case on Unix.
 
 ### WASI threads in core commands
 

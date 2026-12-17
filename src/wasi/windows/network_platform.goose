@@ -175,3 +175,13 @@ fn net_poll(data: u8[:], timeout: i64) -> i64 {
         if ready > 0 || !mixed || wait == 0 { return ready; }
     }
 }
+
+fn reactor_duplicate(fd: i64) -> i64 {
+    let pid = wosapi::call(wosapi::WINDOWS_GetCurrentProcessId);
+    var info: u8[628] = [0;628];
+    if (wosapi::call(wosapi::WINDOWS_WSADuplicateSocketW,net_handle(fd),pid,wosapi::address(info))&0xffffffff) != 0 { return -9; }
+    if win_start_socket() < 0 { return -24; }
+    let socket = wosapi::call(wosapi::WINDOWS_WSASocketW,-1,-1,-1,wosapi::address(info),0,0x81);
+    if socket == -1 { let _ = wosapi::call(wosapi::WINDOWS_WSACleanup); return -24; }
+    return win_prepare_socket(socket);
+}
