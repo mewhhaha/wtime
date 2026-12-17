@@ -16,6 +16,7 @@ import aot.options;
 import aot.standalone_imports;
 import aot.library;
 import aot.x64_asm;
+import aot.x64_numeric;
 import aot.x64_vreg;
 import aot.store_layout;
 import aot.store_segments;
@@ -162,6 +163,40 @@ fn x64_patch_i32_at(buf: u8[>..]&, pos: i64, val: i32) {
     buf[pos + 3] = (u >> 24) as! u8;
 }
 
+// A worker retains only its current body. Classify small numeric leaves
+// deterministically before emitting calls, including calls to other lanes.
+// This bounded lookahead is separate from the owning worker's validation
+// and accounting. Never trust an instruction prefix cut off by a limit.
+fn x64_scan_library_leaves(a: X64Asm&, raw: const u8[:], feats: const wtype::FeatureSet&,
+                           m: const wdec::Module&, fast_lbls: i64[>..]&) {
+    let limits = wtype::ResourceLimits { max_locals: 8, max_instructions: 32, .. };
+    var scratch = wdec::Module {};
+    scratch.bodies.push(wdec::FunctionBodyRec {});
+    let total = wdec::mod_total_funcs(m);
+    for bi in m.bodies.len {
+        let sp = m.bodies[bi].body_span;
+        if sp.end - sp.start < 3 || sp.end - sp.start > 96 { continue; }
+        let ty = m.subtypes[m.functions[bi]];
+        if !vs_library_signature(m, ty) { continue; }
+        scratch.bodies[0].body_span = sp;
+        scratch.local_types.clear();
+        scratch.insns.clear();
+        scratch.insn_offsets.clear();
+        scratch.u32_pool.clear();
+        scratch.catches.clear();
+        scratch.resume_handlers.clear();
+        scratch.budget = wdec::DecodeBudget {};
+        var locals: i64 = 0;
+        let err = wdec::decode_single_body_into(raw, feats, limits, scratch, 0, locals);
+        let budget = wdec::budget_error(scratch.budget);
+        if !wtype::err_is_ok(err) || !wtype::err_is_ok(budget) ||
+            !vs_numeric_leaf(scratch.insns) { continue; }
+        let fidx = (m.imported_funcs as i64) + bi;
+        if locals == 0 { numeric_plan(a, m, fidx, ty, scratch.insns); }
+        fast_lbls[fidx] = total + fidx;
+    }
+}
+
 // Worker routine: validate, decode body-by-body, compile x64 for all bodies in `slot`,
 // patch all intra-chunk fixups, and serialize the chunk into `out`.
 fn x64_aot_worker(slot: i64, total_slots: i64, raw: const u8[:], tag: i64, out: u8[>..]&) -> bool {
@@ -217,11 +252,15 @@ fn x64_aot_worker(slot: i64, total_slots: i64, raw: const u8[:], tag: i64, out: 
     var fast_lbls: i64[>..] = [];
     for _ in 0..total_funcs { let _ = x64_new_label(local_a); }
     fast_lbls.resize(total_funcs, -1);
-    for bi in 0..m.bodies.len {
-        let fidx = (m.imported_funcs as i64) + bi;
-        let ty = m.subtypes[m.functions[bi]];
-        if library || !vs_is_fast_sig(m, ty) { continue; }
-        fast_lbls[fidx] = total_funcs + fidx;
+    if library {
+        x64_scan_library_leaves(local_a, raw, feats, m, fast_lbls);
+    } else {
+        for bi in 0..m.bodies.len {
+            let fidx = (m.imported_funcs as i64) + bi;
+            let ty = m.subtypes[m.functions[bi]];
+            if !vs_is_fast_sig(m, ty) { continue; }
+            fast_lbls[fidx] = total_funcs + fidx;
+        }
     }
     let traps = X64Traps {
         bounds: x64_new_label(local_a),
@@ -234,7 +273,7 @@ fn x64_aot_worker(slot: i64, total_slots: i64, raw: const u8[:], tag: i64, out: 
         unaligned: x64_new_label(local_a),
     };
     let memcpy_sym = x64_new_label(local_a);
-    // Library calls need stack arguments and a recoverable stack trap.
+    // The stack floor applies to both register and stack entries.
     let stack_trap = if library { x64_new_label(local_a) } else { -1 };
     let memcpy_lbl: i64 = if m.memories.len > 0 { memcpy_sym } else { -1 };
     var dispatch: i64[>..] = [];

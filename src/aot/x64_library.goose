@@ -23,6 +23,7 @@ let XL_CALLBACK: i32 = 64;
 let XL_HOST_SP: i32 = 72;
 let XL_STATE: i32 = 80; // 0 idle, 1 guest executing, 2 host callback
 let XL_FLOOR: i32 = 88;
+let XL_STACK_MARGIN: i32 = 4160;
 let XL_DEPTH: i32 = 96;
 let XL_RESERVED: i32 = 104;
 let XL_WORKER_LEN: i32 = 112;

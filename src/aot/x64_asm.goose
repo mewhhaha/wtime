@@ -104,7 +104,17 @@ struct X64LeafInstruction {
     store: bool = false,
 }
 
+const VS_FAST_ARGS: u8[5] = [7, 2, 1, 0, 11]; // RDI, RDX, RCX, RAX, R11 (disjoint from VS_PIN_REGS!)
+
+struct X64NumericLeaf {
+    start: u32 = 0,
+    len: u16 = 0,
+    reserve: u16 = 0,
+}
+
 root struct X64Asm {
+    numeric_leaves: X64NumericLeaf[>..] = [],
+    numeric_code: u8[>..] = [],
     platform_call: i64 = -1,
     object: EmbeddingObject&? = null,
     windows_abi: bool = false,

@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Compare heap repairs, byte loops, scalar tails and trap side effects on the cdylib ABI."""
+"""Check x64 library calls, numeric loops, scalar tails and trap side effects."""
 
 import argparse
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 
@@ -187,6 +188,202 @@ def check_loop_stride(args, root, driver):
     print("Single-use stride stayed in a register across the x64 loop")
 
 
+def check_scalar_calls(args, root, driver):
+    # Call the same three-argument function through both internal and
+    # table entries. Its second argument must survive the stack check.
+    functions = ["""
+      (type $tri (func (param f64 f64 f64) (result f64)))
+      (memory (export "memory") 1)
+      (table 1 funcref)
+      (elem (i32.const 0) $mix)
+      (func $mix (type $tri) (param f64 f64 f64) (result f64)
+        (f64.div (f64.sub (local.get 0) (f64.mul (local.get 1) (local.get 2)))
+                 (f64.add (local.get 2) (f64.const 0.125))))
+      (func $div (param i32 i32) (result i32)
+        (i32.div_s (local.get 0) (local.get 1)))
+      (func (export "division") (param i32) (result i32)
+        (i32.store (i32.const 4) (local.get 0))
+        (call $div (i32.const -2147483648) (local.get 0)))
+      (func $deep (export "deep") (param i32) (result i32)
+        (if (result i32) (local.get 0)
+          (then (call $deep (i32.sub (local.get 0) (i32.const 1))))
+          (else (call $div (i32.const 99) (i32.const 3)))))
+      (func (export "pair") (param i32) (result i32) (local $v f64)
+        (local.set $v (f64.convert_i32_s (local.get 0)))
+        (f64.store (i32.const 8)
+          (call $mix (local.get $v) (f64.const 7.25) (f64.const -1.5)))
+        (f64.store (i32.const 16)
+          (call_indirect (type $tri) (local.get $v) (f64.const 7.25) (f64.const -1.5) (i32.const 0)))
+        (i64.ne (i64.load (i32.const 8)) (i64.load (i32.const 16))))
+    """]
+    # The integer helper fits two scratch registers. Repeated calls
+    # exhaust the caller's inlining budget and fall back to register calls.
+    functions.append("""
+      (func $affine (param i64 i64) (result i64)
+        (local.tee 0 (i64.mul (local.get 0) (i64.const -19)))
+        (local.get 1) i64.sub)
+      (func $with_local (param i32 i32) (result i32) (local i32)
+        (local.set 2 (i32.mul (local.get 0) (i32.const 5)))
+        (i32.sub (local.get 2) (local.get 1)))
+      (func (export "repeat") (param i32) (result i32)
+        (local $v i64) (local.set $v (i64.extend_i32_u (local.get 0)))
+    """ + "(local.set $v (call $affine (local.get $v) (i64.const 12345678901)))" * 24 + """
+        (i64.store (i32.const 0) (local.get $v))
+        (call $with_local (local.get 0) (i32.wrap_i64 (local.get $v))))
+    """)
+    commands = ["division 0", "division ffffffff", "division 3", "deep 7fffffff", "deep 20"]
+    commands += [f"pair {n:x}" for n in (0, 1, 0x7fffffff, 0x80000000, 0xffffffff)]
+    # Select i64 payloads, including high bits, with both FP widths.
+    commands += [f"repeat {n:x}" for n in (0, 1, 0x7fffffff, 0x80000000, 0xffffffff)]
+    for width in (32, 64):
+        for op in ("lt", "gt", "le", "ge"):
+            name = f"cmp{width}{op}"
+            functions.append(f"""
+              (func ${name}_bits (param f{width} f{width}) (result f{width})
+                (select (local.get 0) (local.get 1) (f{width}.{op} (local.get 0) (local.get 1))))
+              (func ${name} (param f{width} f{width}) (result i64)
+                (select (i64.const 0xface000000000001) (i64.const 0x1234000000000002)
+                  (f{width}.{op} (local.get 0) (local.get 1))))
+              (func (export "{name}") (param i32)
+                (local $x f{width})
+                (local.set $x (f{width}.reinterpret_i{width}
+                  {"(i64.shl (i64.extend_i32_u (local.get 0)) (i64.const 32))" if width == 64 else "(local.get 0)"}))
+                (i64.store (i32.const 0) (call ${name} (local.get $x) (f{width}.const -0)))
+                (i64.store (i32.const 8) (call ${name} (f{width}.const 1) (local.get $x)))
+                (f{width}.store (i32.const 24)
+                  (call ${name}_bits (f{width}.const -0) (local.get $x)))
+                (f{width}.store (i32.const 16)
+                  (f{width}.sub (f{width}.const 3)
+                    (f{width}.div (f{width}.add (local.get $x) (f{width}.const 2))
+                                  (f{width}.mul (f{width}.const 3) (local.get $x))))))
+            """)
+            for bits in (0, 0x80000000, 1, 0x3f800000, 0x3ff00000, 0xbf800000,
+                         0x7f800000, 0xff800000, 0x7ff00000, 0x7ff80001, 0xfff80001):
+                commands.append(f"{name} {bits:x}")
+    wat, wasm = root / "calls.wat", root / "calls.wasm"
+    wat.write_text("(module" + "".join(functions) + ")")
+    subprocess.run(["wat2wasm", wat, "-o", wasm], check=True)
+    # Force worker compilation without changing any guest instructions.
+    with wasm.open("ab") as stream:
+        stream.write(sec(0, bytes(131072)))
+    for name, jobs, cpu in (("bootstrap", 1, "generic"), ("serial", 1, "generic"),
+                            ("parallel", 2, "generic"), ("native", 4, "native")):
+        tool = args.bootstrap if name == "bootstrap" else args.compiler
+        library = root / f"calls-{name}.so"
+        subprocess.run([tool, wasm, "--backend", "x64", "--cdylib", "--jobs", str(jobs),
+                        "--target-cpu", cpu, "-o", library], check=True)
+        if name != "bootstrap":
+            asm = subprocess.check_output(["objdump", "-d", library], text=True)
+            # The masks occur only in the inlined select. Ordinary calls
+            # use ucomis and cmov, so scalar fallback alone cannot pass.
+            assert "cmpltss" in asm and "cmplesd" in asm, name
+            # The only signed divide stays out of line. Its checked entry
+            # should be called by the stack adapter and both direct callers.
+            before, divide, _ = asm.partition("idiv")
+            entries = re.findall(r"^\s*([0-9a-f]+):.*\blea\s+-0x[0-9a-f]+\(%rsp\),%rax", before, re.M)
+            assert divide and entries, name
+            assert len(re.findall(rf"\bcallq?\s+{entries[-1]}\b", asm)) == 3, name
+        rows = run_driver(driver, library, "\n".join(commands) + "\n")
+        assert len(rows) == len(commands)
+        if name == "bootstrap":
+            expected = rows
+            assert all("rc=0 " not in rows[i] for i in (0, 1, 3))
+            assert all("rc=0 " in row for row in [rows[2], *rows[4:]])
+        else:
+            for left, right in zip(expected, rows):
+                assert left == right, (left, right)
+    # Invalid speculative metadata must still fail validation on its owning lane.
+    wat.write_text(wat.read_text().replace("(i64.const -19)", "(local.get 99)"))
+    subprocess.run(["wat2wasm", wat, "--no-check", "-o", wasm], check=True)
+    with wasm.open("ab") as stream:
+        stream.write(sec(0, bytes(131072)))
+    for jobs in (1, 2):
+        bad = subprocess.run([args.compiler, wasm, "--backend", "x64", "--cdylib",
+                              "--jobs", str(jobs), "-o", root / "bad.so"], text=True, capture_output=True)
+        assert bad.returncode == 1 and "local" in bad.stderr.lower(), bad.stderr
+        if jobs == 1:
+            diagnostic = bad.stderr
+        else:
+            assert diagnostic == bad.stderr
+    print(f"Matched {len(commands)} scalar calls, inlining, FP selections and trap recovery cases per mode")
+
+
+def check_axpy(args, root, driver):
+    # The driver compares all memory (including writes before a trap) and
+    # the final cursor. Exercise both directions of byte-granular overlap.
+    cases = [(0, 2048, 0), (3, 4097, 3), (16, 16, 1), (64, 65, 0),
+             (64, 72, 0), (64, 80, 0), (64, 127, 0), (64, 128, 0),
+             (65, 64, 0), (65500, 256, 0), (256, 65500, 0),
+             (0xfffffff8, 1024, 1), (0, 1024, 0x20000000)]
+    functions = []
+    commands = []
+    for case, (src, dst, start) in enumerate(cases):
+        functions.append(f"""
+        (func (export "test{case}") (param $n i32) (result i32)
+          (local $i i32) (local $src i32) (local $dst i32) (local $scale f64)
+          (loop $fill
+            (f64.store (local.get $i)
+              (f64.add (f64.const 0.1) (f64.convert_i32_u (local.get $i))))
+            (br_if $fill (i32.lt_u (local.tee $i (i32.add (local.get $i) (i32.const 8)))
+                                   (i32.const 8192))))
+          (local.set $src (i32.const {src})) (local.set $dst (i32.const {dst}))
+          (local.set $scale (f64.const -1.3))
+          (local.set $i (i32.const {start}))
+          (block $end (loop $again
+            (br_if $end (i32.ge_u (local.get $i) (local.get $n)))
+            (f64.store (i32.add (local.get $dst) (i32.shl (local.get $i) (i32.const 3)))
+              (f64.add
+                (f64.load (i32.add (local.get $dst) (i32.shl (local.get $i) (i32.const 3))))
+                (f64.mul (local.get $scale)
+                  (f64.load (i32.add (local.get $src) (i32.shl (local.get $i) (i32.const 3)))))))
+            (local.set $i (i32.add (local.get $i) (i32.const 1)))
+            (br $again)))
+          (local.get $i))
+        """)
+        commands.extend(f"test{case} {start+n:x}\n" for n in [*range(19), 31, 32, 63, 64, 65])
+    # A nonzero memarg, different destination load or different arithmetic
+    # must keep the original scalar operations.
+    for name, old, new in [
+        ("offset", "f64.load (i32.add (local.get $src)", "f64.load offset=8 (i32.add (local.get $src)"),
+        ("other", "f64.load (i32.add (local.get $dst)", "f64.load (i32.add (local.get $src)"),
+        ("sub", "f64.mul", "f64.sub"),
+    ]:
+        functions.append(functions[0].replace('test0', name).replace(old, new))
+        commands.append(f"{name} 20\n")
+    wat = root / "axpy.wat"
+    wasm = root / "axpy.wasm"
+    wat.write_text('(module (memory (export "memory") 1)' + ''.join(functions) + ')')
+    subprocess.run(["wat2wasm", wat, "-o", wasm], check=True)
+    for cpu in ("bootstrap", "native", "generic", "x86-64-v3", "x86-64-v4"):
+        library = root / f"axpy-{cpu}.so"
+        compiler = args.bootstrap if cpu == "bootstrap" else args.compiler
+        flags = [] if cpu == "bootstrap" else ["--target-cpu", cpu]
+        subprocess.run([compiler, wasm, "--backend", "x64", "--cdylib", *flags,
+                        "-o", library], check=True)
+        asm = subprocess.check_output(["objdump", "-d", library], text=True)
+        if cpu != "bootstrap":
+            packed = [line for line in asm.splitlines() if "mulpd" in line]
+            assert len(packed) == len(cases) and "addpd" in asm, (cpu, packed)
+            if cpu == "native":
+                native = packed[0]
+            elif cpu == "generic":
+                assert "vmulpd" not in asm
+            else:
+                register = "ymm" if cpu.endswith("3") else "zmm"
+                assert register in packed[0]
+                if register not in native and "zmm" not in native:
+                    continue
+        rows = run_driver(driver, library, ''.join(commands))
+        assert len(rows) == len(commands)
+        if cpu == "bootstrap":
+            expected = rows
+            assert any("tr=2 " in row for row in rows)
+        else:
+            for left, right in zip(expected, rows):
+                assert left == right, (cpu, left, right)
+    print(f"Matched {len(commands)} f64 AXPY results, traps and memory hashes per supported CPU profile")
+
+
 def check(args, root):
     fixture = Path('tests/fixtures/aot') / 'image_filter.wat'
     source = root / 'driver.c'
@@ -194,7 +391,9 @@ def check(args, root):
     driver = root / 'driver'
     subprocess.run(['cc', '-O2', source, '-ldl', '-o', driver], check=True)
     check_parallel(args, root, driver)
+    check_scalar_calls(args, root, driver)
     check_heap(args, root, driver)
+    check_axpy(args, root, driver)
     check_loop_stride(args, root, driver)
     widths = [*range(132), 255, 256, 257, 1024, 4096, 4097, 65536]
     commands = ''.join(f'run {n:x}\n' for n in widths)

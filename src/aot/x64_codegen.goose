@@ -38,6 +38,7 @@ import aot.store_gc;
 import aot.x64_loops;
 import aot.x64_sparse;
 import aot.x64_byte_loops;
+import aot.x64_axpy;
 import aot.x64_heap;
 import aot.x64_scalar;
 import aot.x64_vreg;
@@ -397,11 +398,16 @@ fn x64_compile_func_body(
         if store { store_poll_interrupt(a,interrupt_exit); }
         // Mapped direct calls can reserve space for a wider tail target
         // before the callee checks its own stack.
-        let margin: i64 = if store { 4096 } else { 4160 };
+        let margin: i64 = if store { 4096 } else { XL_STACK_MARGIN };
         let needed = (frame_bytes as i64)+(sparse_bytes as i64)+control_bytes+16*(body.stack_peak as i64)+margin+a.tail_args;
         x64_lea_disp(a,RAX,RSP,-(needed as i32));
-        x64_mov_rm(a,true,RDX,R15,if store { 40 } else { XL_FLOOR });
-        x64_cmp_rr(a,true,RAX,RDX);
+        if fast_ret_kind != 0 {
+            // RDX holds the second scalar argument at a register entry.
+            x64_alu_rm(a,true,0x3B,RAX,R15,XL_FLOOR);
+        } else {
+            x64_mov_rm(a,true,RDX,R15,if store { 40 } else { XL_FLOOR });
+            x64_cmp_rr(a,true,RAX,RDX);
+        }
         x64_jcc(a,CC_B,if store { store_stack_trap } else { library_stack_trap });
         if store && a.optimize_store && fuel_trap < 0 && !inline_body {
             let start = a.code.len;
@@ -810,7 +816,7 @@ fn x64_compile_func_body(
                 if g1 >= 0 && hr.guards[g1].pops_cond { vs_end = ip + 1; }
             }
             v_st.in_hr = hr_active;
-            let handled, next_ip = vs_step(a, v_st, m, ip, vs_end, offsets, blocks, traps, memory, memory64, extra_off, spectre, vector_globals, INTEGER_CC, guard_funcs, func_lbls, cold_stubs, fast_lbls);
+            let handled, next_ip = vs_step(a, v_st, m, ip, vs_end, offsets, blocks, traps, memory, memory64, extra_off, spectre, vector_globals, INTEGER_CC, guard_funcs, func_lbls, cold_stubs, fast_lbls, library_stack_trap);
             if handled {
                 if next_ip > ip + 1 { skip_until = next_ip; }
                 continue;
@@ -926,6 +932,7 @@ fn x64_compile_func_body(
                 !recording && !a.recording_layout && !a.outlining && !debug_info && !inline_body &&
                 !primary64 && m.imported_memories == 0 && !first_memory.shared && steps.len == 0 && v_st && vs_active {
                 let rest = m.insns[ip..body.insns_start+body.insns_len];
+                if v_st.stack.len == 0 { x64_axpy_loop(a,v_st,offsets,rest); }
                 if a.isa >= 4 { x64_byte_loop(a,v_st,offsets,rest); }
                 if blocks.len == 2 && blocks[1].opcode == 2 && fn_ty.len2 == 0 && ip > body.insns_start &&
                     (m.insns[ip-1].u64_val as! i64) == -64 && m.insns[ip-1].opcode == 2 && v_st.stack.len == 0 {
@@ -2875,7 +2882,7 @@ fn compile_x64_emit_all(
         var guard_funcs: GuardFuncInfo[>..] = [];
         native_detect_guard_funcs(m, vectors, guard_funcs);
         var fast_lbls: i64[>..] = [];
-        if stack_trap < 0 { vs_prepare_fast_abi(a, m, fast_lbls); }
+        vs_prepare_fast_abi(a, m, fast_lbls, stack_trap >= 0);
         var all_cold_stubs = ColdStubPool {
             allow_traps: !library,
             traps_unreachable: traps.unreachable,

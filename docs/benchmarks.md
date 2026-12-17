@@ -1,5 +1,53 @@
 # Benchmarks & Methodology
 
+## Run the Goose benchmarks on Linux x64
+
+Build with the [pinned toolchain](development.md). Run from the repository root with a C compiler and a spare CPU. The C driver calls the public ABI of each generated library.
+
+```sh
+python3 -B scripts/build.py --target wtime-aot --target wtime-goose
+python3 -B scripts/package_aot.py --compiler build/wtime-aot.host.elf build/installed-aot
+taskset -c 0 python3 -B scripts/check_main_kernels.py \
+  --compiler build/installed-aot --rounds 7 --report build/kernels.json
+```
+
+The six Wasm files in `tests/fixtures/aot` reproduce the original inputs from `6946bfe6`, including the generated ECS module. Each round builds a library in an empty cache, checks that a repeat build reuses the same path, bytes and modification time, then measures loading and execution in a fresh process. Both x64 and C use `--target-cpu native --jobs 0`. C uses `--c-opt auto`. To interleave two Goose builds, add `--before /path/to/previous/wtime-aot`. To isolate the matrix loop, add `--backend x64 --only matmul_f64`.
+
+The driver prepares the input, warms up with 20 calls, prepares again and hashes all timed return values. Graph BFS retains visited state across calls, so its timing describes repeated queries. CI checks the frozen hashes and cache reuse once on both backends. Timing comparisons belong on the same machine with comparable load. The console shows medians and ranges. JSON retains each sample, the input and compiler hashes, the CPU and the operating system.
+
+### Inspecting the x64 kernels
+
+For an interleaved comparison, save the previous packaged compiler outside the build directory before rebuilding. Pass that executable as `--before` and add `--backend x64 --only ecs_kernel matmul_f64`. Compare the generated libraries with `objdump -d` to distinguish timing variation from code changes.
+
+- The matrix kernel exercises vectorized `dst[i] += scale * src[i]`. The compiler keeps separate multiply and add instructions, checks the two ranges and uses the scalar loop for unsafe overlaps, possible traps and tails.
+- ECS exercises direct calls to small numeric helpers. Both serial and parallel x64 library builds can pass up to three scalar arguments in registers and return one scalar. The compiler can inline short arithmetic expressions and floating-point comparisons followed by selection. It allows larger expressions inside loops and limits expansion per caller. Stack checks remain in place. Integer division keeps its checked call, and exports and indirect calls retain their stack entry.
+
+To exercise calls across workers, install WABT (`wasm2wat` and `wat2wasm`) and run
+
+```sh
+python3 -B scripts/check_main_kernels.py --compiler build/installed-aot \
+  --before /path/to/previous/wtime-aot --backend x64 --only ecs_parallel \
+  --jobs 2 --cpu 0 --rounds 21 --report build/ecs-parallel.json
+```
+
+Use `--jobs 1` for the serial comparison. Here `--cpu 0` pins only the execution driver, leaving the compiler free to use multiple cores. This variant adds 24 uncalled functions and a 128 KiB custom section to cross both parallel compilation thresholds. It runs the original ECS workload and checks the same hash. Use a real application to assess compilation cost. CI checks the two-worker variant separately from the six default kernels.
+
+### Direct host and compiler workloads
+
+Use a separate checkout of [goose-to-wasm at 45eb0c7](https://github.com/mewhhaha/goose-to-wasm/tree/45eb0c7f4a3ac1261220dd82be296b2d8fb8cd08) to reproduce the ten example inputs and the compiler in three memory configurations. Set `GOOSE_SOURCE` to that directory.
+
+```sh
+(cd "$GOOSE_SOURCE" && python3 -B scripts/bootstrap.py)
+taskset -c 0 python3 -B scripts/check_goose_workloads.py "$GOOSE_SOURCE" \
+  --rounds 3 --report build/goose-workloads.json
+```
+
+Input generation runs outside the timer. To reuse prepared modules, pass `--modules DIR`. The runner checks each input against `tests/fixtures/goose-workloads.json`. It verifies example stdout, empty stderr and all eight compiler outputs against the original records. Each compilation must emit exactly the Wasm bytes of the corresponding example. Samples include process startup, wall time and CPU time. Use `--only compile-squares vm` to select cases.
+
+See the [development guide](development.md#comparing-performance) for CLI and interpreter comparisons and [Pen profiling](development.md#profiling-a-pen-game-on-linux-x64) for application measurements.
+
+## Historical measurements
+
 The runtime benchmarks check output parity across engines. The [x64 cold builds](#x64-cold-builds) measure compiler processes and compare generated libraries separately.
 
 ---

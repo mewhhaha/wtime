@@ -6,6 +6,7 @@ import binary;
 import types.types;
 import decode.module;
 import aot.x64_asm;
+import aot.x64_numeric;
 import aot.x64_simd;
 import aot.host_range;
 
@@ -29,7 +30,6 @@ const VK_VLOCAL: u8 = 4;
 
 const VS_PIN_REGS: u8[5] = [3, 8, 9, 10, 6]; // RBX, R8, R9, R10, RSI (all callee-saved!)
 const VS_SCRATCH_REGS: u8[5] = [0, 1, 2, 7, 11]; // RAX, RCX, RDX, RDI, R11
-const VS_FAST_ARGS: u8[5] = [7, 2, 1, 0, 11]; // RDI, RDX, RCX, RAX, R11 (disjoint from VS_PIN_REGS!)
 const VS_XMM_SCRATCH: u8[4] = [0, 1, 2, 3]; // XMM0..XMM3
 const VS_XMM_PIN: u8[12] = [4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]; // XMM4..XMM15
 
@@ -112,6 +112,7 @@ const IL_BB_ONLY: u8 = 2;
 const IL_LAST_USE: u8 = 4;
 
 root struct X64VState {
+    inline_budget: i64 = 384,
     active: bool = false,
     save_heights: bool = false,
     stack: VVal[>..] = [],
@@ -1300,22 +1301,58 @@ fn vs_emit_fast_ret_val(a: X64Asm&, vs: X64VState&, offsets: const i32[:], kind:
     vs.xmm_live_mask = 0;
 }
 
-// Decide which defined functions can use the fast internal register ABI (<=5 scalar params, <=1 result, no tail calls).
-fn vs_prepare_fast_abi(a: X64Asm&, m: const wdec::Module&, fast_lbls: i64[>..]&) {
+// The checked entry uses RAX for its stack-floor check, leaving the
+// first three scalar argument registers (RDI, RDX, RCX) available.
+fn vs_library_signature(m: const wdec::Module&, ty: wtype::SubTypeRec) -> bool {
+    if ty.len1 < 1 || ty.len1 > 3 || ty.len2 != 1 || !wtype::vt_is_numeric(m.val_types[ty.start2]) { return false; }
+    for i in ty.len1 {
+        if !wtype::vt_is_numeric(m.val_types[ty.start1+i]) { return false; }
+    }
+    return true;
+}
+
+fn vs_numeric_leaf(code: const wdec::Instruction[:]) -> bool {
+    if code.len < 2 || code.len > 32 || code[code.len-1].opcode != 0x0B { return false; }
+    for i in 0..code.len-1 {
+        let op = code[i].opcode;
+        if op != 0x1B && !(op >= 0x20 && op <= 0x22) && !(op >= 0x41 && op <= 0xC4) { return false; }
+    }
+    return true;
+}
+
+// Direct calls can use register entries when the function has no tail calls.
+fn vs_prepare_fast_abi(a: X64Asm&, m: const wdec::Module&, fast_lbls: i64[>..]&, library: bool = false) {
     fast_lbls.clear();
     let total = wdec::mod_total_funcs(m);
     fast_lbls.resize(total, -1);
+    // A checked library needs a stack entry for exported and indirect
+    // calls. Only pay for a second entry where there is a direct caller.
+    var direct: bool[>..] = [];
+    if library {
+        direct.resize(total, false);
+        for ins in m.insns {
+            if ins.opcode == 0x10 { direct[ins.a] = true; }
+        }
+    }
     for bi in 0..m.bodies.len {
         let fidx = (m.imported_funcs as i64) + bi;
         let ty = m.subtypes[m.functions[bi]];
         if !vs_is_fast_sig(m, ty) { continue; }
         let body = m.bodies[bi];
-        var has_tail = false;
+        if library {
+            if !direct[fidx] || !vs_library_signature(m, ty) { continue; }
+            let code = m.insns[body.insns_start..body.insns_start+body.insns_len];
+            if !vs_numeric_leaf(code) { continue; }
+            if body.locals_len == 0 { numeric_plan(a, m, fidx, ty, code); }
+            fast_lbls[fidx] = x64_new_label(a);
+            continue;
+        }
+        var eligible = true;
         for ip in body.insns_start..(body.insns_start + body.insns_len) {
             let op = m.insns[ip].opcode;
-            if op == 0x12 || op == 0x13 || op == 0x15 { has_tail = true; break; }
+            if op == 0x12 || op == 0x13 || op == 0x15 { eligible = false; break; }
         }
-        if has_tail { continue; }
+        if !eligible { continue; }
         fast_lbls[fidx] = x64_new_label(a);
     }
 }
@@ -4332,6 +4369,16 @@ fn vs_finish_cmp(
     return nip;
 }
 
+// Scalar FP values use the same virtual slots as integers. Copy the
+// bits into a scratch XMM register without flushing unrelated operands.
+fn vs_pop_float(a: X64Asm&, vs: X64VState&, offsets: const i32[:], x: u8, wide: bool) {
+    let v = vs_pop_raw(a, vs, offsets);
+    let r, owned = vs_vval_to_readonly(a, vs, offsets, v, wide);
+    if wide { x64_movq_xmm_gpr(a, x, r); }
+    else { x64_movd_xmm_gpr(a, x, r); }
+    if owned { vs_free_reg(vs, r); }
+}
+
 // Try to emit one instruction (or fused pair) via the virtual operand stack.
 // Returns (handled, next_ip_after). If handled == false, caller must flush & run legacy path.
 fn vs_step(
@@ -4353,6 +4400,7 @@ fn vs_step(
     func_lbls: const i64[:],
     cold_stubs: ColdStubPool&? = null,
     fast_lbls: const i64[:] = [],
+    library_stack_trap: i64 = -1,
 ) -> bool, i64 {
     let ins = m.insns[ip];
     let op = ins.opcode;
@@ -4682,7 +4730,10 @@ fn vs_step(
         vs.xmm_live_mask &= ~arg_xmm_mask;
         vs_gpcache_clear(vs);
         if vs.pinned_vlocals.len > 0 { vs_spill_xmm_caller(a, vs, offsets, ip); }
-        x64_call(a, fast_lbls[fidx]);
+        let in_loop = blocks.len > 0 && blocks[blocks.len-1].is_loop;
+        if !numeric_inline(a, fidx, library_stack_trap, vs.inline_budget, in_loop) {
+            x64_call(a, fast_lbls[fidx]);
+        }
         if extra_s > 0 { x64_add_ri(a, true, RSP, (extra_s * 8) as! i32); }
         if vs.pinned_vlocals.len > 0 { vs_reload_xmm_caller(a, vs, offsets, ip); }
         if fty.len2 == 1 {
@@ -4784,6 +4835,42 @@ fn vs_step(
             x64_add_ri(a, true, RSP, if ins.aux == 1 { 16 } else { 8 });
         }
         return true, ip + 1;
+    }
+
+    // Keep arithmetic on the virtual stack. Each instruction rounds at
+    // its original precision, even for consecutive multiply and add.
+    if vs.xmm_live_mask == 0 && ((op >= 0x92 && op <= 0x95) || (op >= 0xA0 && op <= 0xA3)) {
+        let wide = op >= 0xA0;
+        let k = if wide { op - 0xA0 } else { op - 0x92 };
+        vs_pop_float(a, vs, offsets, 1, wide);
+        vs_pop_float(a, vs, offsets, 0, wide);
+        let dst = vs_alloc_reg(a, vs, offsets);
+        let opcode: u8 = if k == 0 { 0x58 } else if k == 1 { 0x5C } else if k == 2 { 0x59 } else { 0x5E };
+        x64_sse_op(a, if wide { 0xF2 } else { 0xF3 }, opcode, 0, 1);
+        if wide { x64_movq_gpr_xmm(a, dst, 0); }
+        else { x64_movd_gpr_xmm(a, dst, 0); }
+        vs.stack.push(VVal { kind: VK_REG, reg: dst, .. });
+        return true, ip + 1;
+    }
+
+    // Ordered float comparison followed by scalar select. Compare in
+    // the direction that makes unordered false for both A and AE. The
+    // selected values can have a different width from the operands.
+    if vs.xmm_live_mask == 0 && ((op >= 0x5D && op <= 0x60) || (op >= 0x63 && op <= 0x66))
+        && ip + 1 < ins_end && m.insns[ip + 1].opcode == 0x1B && m.insns[ip + 1].aux != 1 {
+        let wide = op >= 0x63;
+        let k = if wide { op - 0x63 } else { op - 0x5D };
+        let swap = k == 0 || k == 2;
+        vs_pop_float(a, vs, offsets, if swap { 0 } else { 1 }, wide);
+        vs_pop_float(a, vs, offsets, if swap { 1 } else { 0 }, wide);
+        let dst = vs_pop_writable(a, vs, offsets, true);
+        let first = vs_pop_raw(a, vs, offsets, vs_reg_bit(dst));
+        let src, owned = vs_vval_to_readonly(a, vs, offsets, first, true, vs_reg_bit(dst));
+        if wide { x64_ucomisd(a, 0, 1); } else { x64_ucomiss(a, 0, 1); }
+        x64_cmovcc(a, true, if k < 2 { CC_A } else { CC_AE }, dst, src);
+        if owned { vs_free_reg(vs, src); }
+        vs.stack.push(VVal { kind: VK_REG, reg: dst, .. });
+        return true, ip + 2;
     }
 
     // scalar select (branchless cmov)
