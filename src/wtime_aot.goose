@@ -14,6 +14,7 @@ import runtime.digest;
 import aot.cache;
 import aot.store_incremental;
 import aot.options;
+import build_driver;
 import aot.standalone_imports;
 import aot.pgo;
 import aot.elf;
@@ -180,6 +181,7 @@ fn run_aot_compile(
     pgo: waot::Pgo&?,
     inc_root: const u8[:] = "",
     inc_config: const u8[:] = "",
+    tools: wbuild::Toolchain&? = null,
 ) {
     let cdylib = options.cdylib;
     let flat = options.flat;
@@ -218,7 +220,10 @@ fn run_aot_compile(
     let lims = wtype::limits_default();
     var m = wdec::Module {};
     let ed = wdec::decode_module(raw, feats, lims, m);
-    if !wtype::err_is_ok(ed) { fail_validation(backend, is_build, ed); }
+    if !wtype::err_is_ok(ed) {
+        if tools { wbuild::cleanup(tools); }
+        fail_validation(backend, is_build, ed);
+    }
     // A Goose library needs its initializer before the first exported call.
     // Install it before validation so the normal Wasm start signature rule applies.
     if init_export.len > 0 {
@@ -233,12 +238,21 @@ fn run_aot_compile(
         if !m.has_start { fail_aot(1, "initializer function not found"); }
     }
     let ev = wval::validate_for_codegen(m, feats, lims, false, backend == "x64");
-    if !wtype::err_is_ok(ev) { fail_validation(backend, is_build, ev); }
+    if !wtype::err_is_ok(ev) {
+        if tools { wbuild::cleanup(tools); }
+        fail_validation(backend, is_build, ev);
+    }
 
     let admitting = clock_ns();
     if native { waot::check_native_module(options, m); }
     if native && !cdylib { waot::check_standalone_imports(options,m,PROCESS_SUPPORT); }
-    if cdylib { waot::check_callbacks(options,m); }
+    if cdylib {
+        var error: u8[>..] = [];
+        if waot::callback_error(options,m,error) {
+            if tools { wbuild::cleanup(tools); }
+            waot::option_error(is_build,if native { 4 } else { 1 },error);
+        }
+    }
     if native {
         for ex in m.exports {
             if !cdylib && ex.kind == wtype::ExternalKind.Memory &&
@@ -261,6 +275,7 @@ fn run_aot_compile(
         if profile_error.len > 0 { waot::option_error(is_build,1,profile_error); }
         if profile_data.len != 0 { waot::pgo_text_order(profile_data,pg_bind.order); }
     }
+    if tools { if clock_ns()-start >= options.budget_ns { wbuild::cleanup(tools); } }
     waot::check_time(options,start);
     let emitting = clock_ns();
     var artifact: u8[>..] = [];
@@ -303,11 +318,13 @@ fn run_aot_compile(
     } else if backend == "c" {
         var dir: u8[>..]=[];
         if is_build {
-            if !env("WTIME_C_STAGE",dir) || dir.len==0 { fail_aot(1,"missing C staging directory"); }
+            if tools { dir.append(tools.stage); }
+            else if !env("WTIME_C_STAGE",dir) || dir.len==0 { fail_aot(1,"missing C staging directory"); }
         } else { dir.append(out_path); }
         ce=waot::compile_c99(m,dir,guards,spectre,start,options.budget_ns);
         if !wtype::err_is_ok(ce) {
             if is_build {
+                if tools { wbuild::cleanup(tools); }
                 var msg: u8[>..]=[];
                 format(msg,"wtime-aot build: ",ce.msg,"\n");
                 write_stderr(msg);
@@ -320,6 +337,7 @@ fn run_aot_compile(
                 c_opt='2';
                 for body in m.bodies { if body.insns_len>=3000 { c_opt='1'; break; } }
             }
+            if tools { wbuild::finish(tools,options,argv,cpu,c_opt,out_path,start); exit(0); }
             var reply: u8[>..]=[];
             reply.append("cc ");
             reply.push(c_opt);
@@ -333,7 +351,8 @@ fn run_aot_compile(
         var rust_name: u8[>..] = [];
         if options.name != 0 { rust_name.append(argv[options.name]); }
         var rt: u8[>..] = [];
-        if options.rt != 0 {
+        if tools { rt.append(tools.runtime); }
+        else if options.rt != 0 {
             let path = argv[options.rt];
             if path.len > 0 && path[0] != '/' && env("PWD", rt) && rt.len > 0 { rt.push('/'); }
             rt.append(path);
@@ -343,19 +362,21 @@ fn run_aot_compile(
         else {
             var base: i64 = 0;
             if is_build {
-                for b, i in input_path { if b == '/' { base = i + 1; } }
+                for b, i in input_path { if b == '/' || b == wpath::SEPARATOR { base = i + 1; } }
             }
             module_path.append(input_path[base..]);
         }
         var dir: u8[>..]=[];
         if is_build {
-            if !env("WTIME_RUST_STAGE",dir) || dir.len==0 { fail_aot(1,"missing Rust staging directory"); }
+            if tools { dir.append(tools.stage); }
+            else if !env("WTIME_RUST_STAGE",dir) || dir.len==0 { fail_aot(1,"missing Rust staging directory"); }
             rust_name.clear();
             rust_name.append("aot-guest");
         } else { dir.append(out_path); }
         ce=waot::compile_rust(m,cdylib,input_path,rust_name,dir,module_path,rt,flat,start,options.budget_ns);
         if !wtype::err_is_ok(ce) {
             if is_build {
+                if tools { wbuild::cleanup(tools); }
                 var msg: u8[>..]=[];
                 format(msg,"wtime-aot build: ",ce.msg,"\n");
                 write_stderr(msg);
@@ -364,6 +385,7 @@ fn run_aot_compile(
             fail_aot(1,ce.msg);
         }
         if is_build {
+            if tools { wbuild::finish(tools,options,argv,cpu,c_opt,out_path,start); exit(0); }
             var reply: u8[>..]=[];
             format(reply,"rust ",out_path);
             write_stdout(reply);
@@ -465,9 +487,17 @@ fn run_with_cache(
     } else {
         format(tag, false, "/0//", profile_data.len, "/");
     }
+    var driver = wbuild::Toolchain {};
+    let desktop = wpath::DESKTOP && (backend=="c" || backend=="rust");
+    if desktop {
+        if options.train!=0 && cdylib { waot::option_error(true,1,"--train requires an executable guest"); }
+        wbuild::identify(driver,options,argv,cache_dir,cpu,start);
+        tag.append(AOT_ID);
+    }
     if backend=="c" {
         var toolchain: u8[>..]=[];
-        if !launcher || !env("WTIME_C_TOOLCHAIN",toolchain) || toolchain.len==0 {
+        if desktop { toolchain.append(driver.identity); }
+        else if !launcher || !env("WTIME_C_TOOLCHAIN",toolchain) || toolchain.len==0 {
             fail_aot(1,"C builds require the wtime-aot launcher and a C compiler");
         }
         tag.push(c_opt);
@@ -485,11 +515,12 @@ fn run_with_cache(
         if options.module_path!=0 { mp_tmp.append(argv[options.module_path]); }
         else {
             var base: i64=0;
-            for b,i in input_path { if b=='/' { base=i+1; } }
+            for b,i in input_path { if b=='/' || b==wpath::SEPARATOR { base=i+1; } }
             mp_tmp.append(input_path[base..]);
         }
         var toolchain: u8[>..]=[];
-        if !launcher || !env("WTIME_RUST_TOOLCHAIN",toolchain) || toolchain.len==0 {
+        if desktop { toolchain.append(driver.identity); }
+        else if !launcher || !env("WTIME_RUST_TOOLCHAIN",toolchain) || toolchain.len==0 {
             fail_aot(1,"Rust builds require the wtime-aot launcher and a Rust compiler");
         }
         format(tag,"/",cpu.len,"/",cpu,"/",toolchain.len,"/",toolchain,"/");
@@ -507,16 +538,26 @@ fn run_with_cache(
     build_out_path.append(cache_dir);
     build_out_path.push(wpath::SEPARATOR);
     build_out_path.append(key);
-    if !make_dir(build_out_path) { fail_aot(1,"failed to create cache entry"); }
+    let training = desktop && options.train != 0;
+    if !training && !make_dir(build_out_path) {
+        if desktop { wbuild::cleanup(driver); }
+        fail_aot(1,"failed to create cache entry");
+    }
     build_out_path.push(wpath::SEPARATOR);
     build_out_path.append(if cdylib { "library.so" } else { "program" });
     var refresh: u8[>..]=[];
+    if desktop && clock_ns()-start >= options.budget_ns { wbuild::cleanup(driver); }
     waot::check_time(options,start);
-    if !(launcher && env("WTIME_CACHE_REFRESH",refresh)) && waot::cache_hit(build_out_path) {
+    if !training && !(launcher && env("WTIME_CACHE_REFRESH",refresh)) && waot::cache_hit(build_out_path) {
+        if desktop { wbuild::cleanup(driver); }
         waot::check_time(options,start);
         if launcher { write_stdout("hit "); write_stdout(build_out_path); }
         else { write_stdout(build_out_path); write_stdout("\n"); }
         exit(0);
+    }
+    if desktop {
+        run_aot_compile(options, argv, start, backend, native, true, launcher, input_path, cpu, c_opt, init_export, profile, raw, build_out_path, profile_data, pgo, cache_dir, tag[..config_length], &driver);
+        return;
     }
     run_aot_compile(options, argv, start, backend, native, true, launcher, input_path, cpu, c_opt, init_export, profile, raw, build_out_path, profile_data, pgo, cache_dir, tag[..config_length]);
 }

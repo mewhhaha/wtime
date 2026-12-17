@@ -19,7 +19,7 @@ static int matches(Name n, const char *p, size_t len) {
     return n.len == len && (!len || (p && !memcmp(n.text,p,len)));
 }
 
-// A handle can move between pthreads. Cache the calling thread's stack
+// A handle can move between threads. Cache the calling thread's stack
 // bounds in TLS so repeated entries avoid parsing /proc/self/maps while
 // still tracking thread moves and alternate stacks safely.
 static __thread uintptr_t tls_stack_low = 0, tls_stack_high = 0, tls_stack_floor = 0;
@@ -30,6 +30,18 @@ static NOINLINE uintptr_t stack_floor(void) {
     if (sp >= tls_stack_low && sp < tls_stack_high) {
         return tls_stack_floor > budget ? tls_stack_floor : budget;
     }
+#if defined(_WIN32)
+    ULONG_PTR low, high;
+    GetCurrentThreadStackLimits(&low,&high);
+    if (!low || high <= low) return UINTPTR_MAX;
+    size_t size = high - low;
+#elif defined(__APPLE__)
+    pthread_t thread = pthread_self();
+    size_t size = pthread_get_stacksize_np(thread);
+    uintptr_t high = (uintptr_t)pthread_get_stackaddr_np(thread);
+    if (!size || high < size) return UINTPTR_MAX;
+    uintptr_t low = high - size;
+#else
     pthread_attr_t attr;
     void *addr;
     size_t size;
@@ -39,6 +51,7 @@ static NOINLINE uintptr_t stack_floor(void) {
     if (err || !addr || !size) return UINTPTR_MAX;
     uintptr_t low = (uintptr_t)addr;
     uintptr_t high = low + (uintptr_t)size;
+#endif
     uintptr_t floor = low + (size < 262144 ? size/2 : 131072);
     if (high > low && sp >= low && sp < high) {
         tls_stack_low = low;
@@ -187,7 +200,11 @@ PUBLIC void wtime_aot_drop(Ctx *ctx) {
 #ifdef WT_SPECTRE_MITIGATIONS
     scrub_bytes(ctx->mem[0].base,ctx->mem[0].len);
 #endif
+#ifdef _WIN32
+    VirtualFree(ctx->mem[0].base,0,MEM_RELEASE);
+#else
     munmap(ctx->mem[0].base,allocation(ctx));
+#endif
     release_context(ctx);
 }
 
@@ -202,7 +219,13 @@ PUBLIC Ctx *wtime_aot_new(void *user, Callback callback, uint64_t limit, uint8_t
     ctx->callback=callback;
     ctx->user=user;
     size_t bytes=allocation(ctx);
-#ifdef WT_GUARD_ACTIVE
+#ifdef _WIN32
+    uint8_t *base=VirtualAlloc(NULL,bytes,MEM_RESERVE,PAGE_NOACCESS);
+    if (!base) { release_context(ctx); status(12,trap); return NULL; }
+    if (MIN_PAGES && !VirtualAlloc(base,(size_t)(MIN_PAGES<<16),MEM_COMMIT,PAGE_READWRITE)) {
+        VirtualFree(base,0,MEM_RELEASE); release_context(ctx); status(12,trap); return NULL;
+    }
+#elif defined(WT_GUARD_ACTIVE)
     size_t init_bytes=(size_t)(MIN_PAGES<<16);
     int mflags=MAP_PRIVATE|MAP_ANONYMOUS;
 #ifdef MAP_NORESERVE

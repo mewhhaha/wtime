@@ -421,13 +421,12 @@ fn signature_text(msg: u8[>..]&, m: const wdec::Module&, ft: wtype::SubTypeRec) 
     msg.append("] }");
 }
 
-fn check_callbacks(o: const Options&, m: const wdec::Module&) {
+fn callback_error(o: const Options&, m: const wdec::Module&, msg: u8[>..]&) -> bool {
     let native=o.backend=="x64" || o.backend=="aarch64";
     for imp in m.imports {
         if imp.kind!=wdec::ImportKindTag.Func && imp.kind!=wdec::ImportKindTag.ExactFunc { continue; }
         let problem=callback_mismatch(m,imp,o.backend=="rust");
         if problem.len==0 { continue; }
-        var msg: u8[>..]=[];
         if native { msg.append("x64: "); }
         msg.append("cdylib import ");
         option_quote(msg,wdec::mod_slice(m,imp.module_span));
@@ -438,8 +437,9 @@ fn check_callbacks(o: const Options&, m: const wdec::Module&) {
             msg.append("signature ");
             signature_text(msg,m,m.subtypes[imp.type_idx]);
         } else { msg.append(problem); }
-        option_error(o.build,if native { 4 } else { 1 },msg);
+        return true;
     }
+    return false;
 }
 
 // Both native targets share main's standalone admission diagnostics.

@@ -68,9 +68,10 @@ The system linker resolves calls to libSystem. On Linux, supply
 `--sdk` to the link command to use ld64.lld for cross-linking.
 
 The additional Mac tool, `wtime-goose`, runs trusted Goose programs with the
-caller's environment and file access. The private linker supplies the
-environment only for this direct host. The other nine tools still start
-with an empty environment. Windows builds omit the direct host. The Rust
+caller's environment and file access. The private Mac linker also supplies
+the environment to the compiler driver for toolchain lookup. This does
+not grant guest programs access to the caller's environment. Windows
+builds omit the direct host. The Rust
 reference at `6946bfe6` uses Unix-only path and argument conversions in
 `tools/wtime-goose` and fails to compile for `x86_64-pc-windows-gnu`.
 
@@ -87,10 +88,29 @@ and shared libraries with `--backend aarch64`. Both support
 Direct output uses an exclusive temporary file and an atomic rename.
 The command rejects `--backend x64` after checking the CPU option, as in
 Rust. The default Rust backend and `--backend c --cdylib` write source
-projects. Cached C and Rust builds still require the Linux launcher.
+projects. Both can also compile projects with the
+[desktop driver](../src/aot/desktop_driver.goose) using `build --cache DIR`.
+It runs the compiler directly with an absolute-only search path, an
+isolated working directory and a time limit. A Windows job object or a
+Mac process group covers any subprocesses. For `--train`, only the fresh
+instrumented executable runs. It receives the explicit arguments and a
+private LLVM profile destination. The merged profile contributes to the
+optimized program's cache key. Install `llvm-tools` for the selected Rust
+toolchain before training.
+
+Like the Rust reference, the driver looks for exact executable names.
+On Windows a PATH containing only `rustc.exe` can therefore produce
+the missing `rustc` diagnostic. In that case, generate the project with
+`-o DIR` and use the installed compiler directly. Both generated library
+backends use the native thread stack bounds on Mac and Windows.
+
 Run `python3 -B scripts/check_desktop_aot.py --oracle <rust-binary> --aot <goose-binary>`
 to compare error messages, output files, cache reuse, digest checks and
-project layouts. The Linux Wine comparison also accepts `--wine --qemu
+project layouts. On Windows the check builds the generated C and Rust
+libraries with Clang and Cargo. On Mac it also tests both compiler
+drivers, cache repair and a profile-guided executable. Both systems
+exercise memory growth through the public library ABI. The Linux Wine
+comparison also accepts `--wine --qemu
 /path/to/qemu-aarch64` to run the generated programs.
 
 Both desktop builds also include `wtime-wasi-run` and `wtime-run`.

@@ -449,6 +449,7 @@ jobs:
           PYTHONUTF8: '1'
           PYTHONDONTWRITEBYTECODE: '1'
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           # The Rust corpus selector invokes python3 by name.
           if (!(Test-Path "$env:pythonLocation\python3.exe")) {
             Copy-Item "$env:pythonLocation\python.exe" "$env:pythonLocation\python3.exe"
@@ -487,6 +488,7 @@ jobs:
           cargo +1.99.0 build --locked --manifest-path reference/tools/wtime-bindgen/Cargo.toml --bin wtime-bindgen
           python -B scripts/check_bindgen.py --oracle reference/tools/wtime-bindgen/target/debug/wtime-bindgen --bindgen "$tools/wtime-bindgen"
           cargo +1.99.0 build --locked --manifest-path reference/tools/wtime-aot/Cargo.toml --bin wtime-aot
+          rustup component add llvm-tools --toolchain 1.99.0
           python -B scripts/check_desktop_aot.py --oracle reference/tools/wtime-aot/target/debug/wtime-aot --aot "$tools/wtime-aot"
           python -B scripts/check_arm_runner.py reference/tools/wtime-component-host/target/debug/wtime-run "$tools/wtime-run" images --desktop ${{ matrix.target }}
           python -B scripts/check_store_cache.py --commands-only reference/tools/wtime-component-host/target/debug/wtime-run "$tools/wtime-run"

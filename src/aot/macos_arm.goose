@@ -64,7 +64,7 @@ fn tool_prefix(a: A64Asm&, m: ToolImports&) {
             if i == wosapi::DARWIN_openat { a64_str64_uoff(a,3,31,0); }
             if i == wosapi::DARWIN_fcntl { a64_str64_uoff(a,2,31,0); }
             mac_call(a,m,name);
-            let wide = i >= wosapi::DARWIN_dispatch_semaphore_create || i == wosapi::DARWIN_pread || i == wosapi::DARWIN_pwrite || i == wosapi::DARWIN_lseek ||
+            let wide = (i >= wosapi::DARWIN_dispatch_semaphore_create && i <= wosapi::DARWIN_dispatch_release) || i == wosapi::DARWIN_pread || i == wosapi::DARWIN_pwrite || i == wosapi::DARWIN_lseek ||
                        i == wosapi::DARWIN_write || i == wosapi::DARWIN_readlinkat || i == wosapi::DARWIN_getdirentries64;
             a64_b(a,if wide { result } else { integer });
             a64_bind(a,next);

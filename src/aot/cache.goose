@@ -52,7 +52,13 @@ fn cache_hit(path: const u8[:]) -> bool {
     var expected: u8[>..] = [];
     var artifact: u8[>..] = [];
     if !file_exists(sidecar) || !file_exists(path) { return false; }
-    if !read_file(sidecar, expected) || (expected.len != 65 && expected.len != 76) || !read_file(path, artifact) { return false; }
+    if wpath::DESKTOP {
+        var size: u64 = 0;
+        if wpath::read_regular(sidecar,76,expected,size) != 0 ||
+            (expected.len != 65 && expected.len != 76) ||
+            wpath::read_regular(path,2147483647,artifact,size) != 0 || artifact.len == 0 { return false; }
+    } else if !read_file(sidecar,expected) || (expected.len != 65 && expected.len != 76) ||
+              !read_file(path,artifact) { return false; }
     var digest: u8[>..] = [];
     sidecar_digest(artifact, digest);
     digest.push('\n');

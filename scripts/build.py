@@ -261,9 +261,20 @@ def build_goose(goosew: str, src: str, flags: list[str], *, runner: bool = False
             run([goosew, str(source), "--library", "--target", "wasm-direct",
                  "--wasm-memory64", "--wasm-max-pages", "32", "-O2", "-o", str(stage / f"{library}.wasm")])
         if src == "src/wtime_aot.goose":
+            driver = "desktop_driver" if tool_os else "launcher_driver"
+            shutil.copyfile(ROOT / "src/aot" / f"{driver}.goose", stage / "build_driver.goose")
+            if tool_os:
+                family = "windows" if tool_os == "windows" else "darwin"
+                shutil.copyfile(ROOT / f"src/aot/{family}_process.goose", stage / "tool_process.goose")
+                with (stage / "tool_process.goose").open("a") as out:
+                    out.write(f"\nlet ARM64 = {str(tool_os == 'macos_arm').lower()};\n")
             # Never relink code emitted by a different compiler build.
             identity = hashlib.sha256(bundle_build_id())
             identity.update(tool_digest(goosew).encode())
+            identity.update(tool_os.encode())
+            for template in sorted((ROOT / "src/aot/templates").glob("*.in")):
+                identity.update(template.name.encode() + b"\0")
+                identity.update(hashlib.sha256(template.read_bytes()).digest())
             for file in (entry, stage / "numbers.wasm", stage / "process.wasm"):
                 identity.update(hashlib.sha256(file.read_bytes()).digest())
             identity.update(tool_os.encode())
@@ -631,7 +642,7 @@ def build_all(stage: Path) -> int:
         )
         if tool_os:
             exe = out_dir / (f"{name}.exe" if args.windows else f"{name}.macos.o")
-            env_args = ["--host-env"] if name == "wtime-goose" else []
+            env_args = ["--host-env"] if name in ("wtime-goose", "wtime-aot") else []
             run([str(tool_linker), "--allow-files", "/", "--", str(wasm_path), str(exe), *env_args])
             if args.windows and name == "wtime-conformance":
                 write_conformance_manifest(exe)

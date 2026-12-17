@@ -7,12 +7,24 @@
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0602
+#endif
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#include <math.h>
+#define PUBLIC __declspec(dllexport)
+#define PRIVATE
+#else
 #include <pthread.h>
 #include <sys/mman.h>
 #include <math.h>
 
 #define PUBLIC __attribute__((visibility("default")))
 #define PRIVATE __attribute__((visibility("hidden")))
+#endif
 #define NOINLINE __attribute__((noinline))
 #define WT_UNLIKELY(x) __builtin_expect(!!(x), 0)
 #define WT_LIKELY(x) __builtin_expect(!!(x), 1)

@@ -26,7 +26,10 @@ PRIVATE uint8_t host_call(Ctx *,uint32_t,uint64_t,uint64_t,V *,int,int);
 static inline uint64_t grow(Ctx *ctx, uint64_t extra) {
     uint64_t old = ctx->mem[0].len >> 16;
     if (extra > ctx->max_pages-old) return UINT64_MAX;
-#ifdef WT_GUARD_ACTIVE
+#ifdef _WIN32
+    if (extra && !VirtualAlloc(ctx->mem[0].base + ctx->mem[0].len, (size_t)(extra << 16), MEM_COMMIT, PAGE_READWRITE))
+        return UINT64_MAX;
+#elif defined(WT_GUARD_ACTIVE)
     if (extra && mprotect(ctx->mem[0].base + ctx->mem[0].len, (size_t)(extra << 16), PROT_READ | PROT_WRITE) != 0)
         return UINT64_MAX;
 #endif

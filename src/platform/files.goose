@@ -1,7 +1,7 @@
 namespace wosapi;
 
 // Slots shared by the cross-linker and the trusted platform adapters.
-let DARWIN: const u8[:][27] = [
+let DARWIN: const u8[:][41] = [
     "_openat",
     "_close",
     "_dup",
@@ -29,6 +29,20 @@ let DARWIN: const u8[:][27] = [
     "_dispatch_semaphore_wait",
     "_dispatch_semaphore_signal",
     "_dispatch_release",
+    "_access",
+    "_posix_spawnattr_init",
+    "_posix_spawnattr_destroy",
+    "_posix_spawnattr_setflags",
+    "_posix_spawnattr_setpgroup",
+    "_posix_spawn_file_actions_init",
+    "_posix_spawn_file_actions_destroy",
+    "_posix_spawn_file_actions_addopen",
+    "_posix_spawn_file_actions_addinherit_np",
+    "_posix_spawn_file_actions_addchdir_np",
+    "_posix_spawn",
+    "_waitpid",
+    "_kill",
+    "_usleep",
 ];
 let DARWIN_openat: i64 = 0;
 let DARWIN_close: i64 = 1;
@@ -59,7 +73,7 @@ let DARWIN_dispatch_semaphore_wait: i64 = 24;
 let DARWIN_dispatch_semaphore_signal: i64 = 25;
 let DARWIN_dispatch_release: i64 = 26;
 
-let WINDOWS: const u8[:][26] = [
+let WINDOWS: const u8[:][35] = [
     "CreateFileW",
     "CloseHandle",
     "DuplicateHandle",
@@ -86,6 +100,15 @@ let WINDOWS: const u8[:][26] = [
     "CreateSemaphoreW",
     "WaitForSingleObject",
     "ReleaseSemaphore",
+    "GetEnvironmentVariableW",
+    "CreateProcessW",
+    "CreateJobObjectW",
+    "AssignProcessToJobObject",
+    "TerminateJobObject",
+    "ResumeThread",
+    "TerminateProcess",
+    "GetExitCodeProcess",
+    "GetStdHandle",
 ];
 let WINDOWS_CreateFileW: i64 = 0;
 let WINDOWS_CloseHandle: i64 = 1;
@@ -118,3 +141,28 @@ let WINDOWS_ReleaseSemaphore: i64 = 25;
 
 let NTDLL: i64 = 11;
 let NTDLL_END: i64 = 23;
+
+let DARWIN_access: i64 = 27;
+let DARWIN_posix_spawnattr_init: i64 = 28;
+let DARWIN_posix_spawnattr_destroy: i64 = 29;
+let DARWIN_posix_spawnattr_setflags: i64 = 30;
+let DARWIN_posix_spawnattr_setpgroup: i64 = 31;
+let DARWIN_posix_spawn_file_actions_init: i64 = 32;
+let DARWIN_posix_spawn_file_actions_destroy: i64 = 33;
+let DARWIN_posix_spawn_file_actions_addopen: i64 = 34;
+let DARWIN_posix_spawn_file_actions_addinherit_np: i64 = 35;
+let DARWIN_posix_spawn_file_actions_addchdir_np: i64 = 36;
+let DARWIN_posix_spawn: i64 = 37;
+let DARWIN_waitpid: i64 = 38;
+let DARWIN_kill: i64 = 39;
+let DARWIN_usleep: i64 = 40;
+
+let WINDOWS_GetEnvironmentVariableW: i64 = 26;
+let WINDOWS_CreateProcessW: i64 = 27;
+let WINDOWS_CreateJobObjectW: i64 = 28;
+let WINDOWS_AssignProcessToJobObject: i64 = 29;
+let WINDOWS_TerminateJobObject: i64 = 30;
+let WINDOWS_ResumeThread: i64 = 31;
+let WINDOWS_TerminateProcess: i64 = 32;
+let WINDOWS_GetExitCodeProcess: i64 = 33;
+let WINDOWS_GetStdHandle: i64 = 34;

@@ -1,5 +1,5 @@
-// Linux shared library bridge. Guest code runs in the safe p0 crate.
-// Only this bridge works with host pointers, pthreads and floating point state.
+// Shared library bridge. Guest code runs in the safe p0 crate.
+// Only this bridge works with host pointers, OS threads and floating point state.
 use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::ffi::c_void;
 use std::ptr;
@@ -77,30 +77,62 @@ pub struct Active {
     memory: *mut u8,
 }
 
+#[cfg(target_os = "linux")]
 unsafe extern "C" {
     fn pthread_self() -> usize;
     fn pthread_getattr_np(id: usize, attr: *mut c_void) -> i32;
     fn pthread_attr_getstack(attr: *const c_void, base: *mut usize, size: *mut usize) -> i32;
     fn pthread_attr_destroy(attr: *mut c_void) -> i32;
 }
-#[inline(never)]
-fn stack_floor() -> usize {
+#[cfg(target_os = "linux")]
+fn stack_bounds() -> Option<(usize, usize)> {
     // Opaque storage aligned for pthread_attr_t on Linux x86_64 and aarch64.
     let mut buffer = [0u128; 16];
     let attr = buffer.as_mut_ptr().cast();
     let (mut base, mut size) = (0, 0usize);
     unsafe {
         if pthread_getattr_np(pthread_self(), attr) != 0 {
-            return usize::MAX;
+            return None;
         }
         let rc = pthread_attr_getstack(attr, &mut base, &mut size);
         pthread_attr_destroy(attr);
         if rc != 0 {
-            return usize::MAX;
+            return None;
         }
     }
+    Some((base, size))
+}
+#[cfg(target_os = "macos")]
+fn stack_bounds() -> Option<(usize, usize)> {
+    unsafe extern "C" {
+        fn pthread_self() -> usize;
+        fn pthread_get_stackaddr_np(thread: usize) -> usize;
+        fn pthread_get_stacksize_np(thread: usize) -> usize;
+    }
+    unsafe {
+        let thread = pthread_self();
+        let size = pthread_get_stacksize_np(thread);
+        Some((pthread_get_stackaddr_np(thread).checked_sub(size)?, size))
+    }
+}
+#[cfg(target_os = "windows")]
+fn stack_bounds() -> Option<(usize, usize)> {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentThreadStackLimits(low: *mut usize, high: *mut usize);
+    }
+    let (mut low, mut high) = (0, 0usize);
+    unsafe { GetCurrentThreadStackLimits(&mut low, &mut high); }
+    Some((low, high.checked_sub(low)?))
+}
+#[inline(never)]
+fn stack_floor() -> usize {
+    let probe = 0u8;
+    let sp = &probe as *const u8 as usize;
+    let Some((base, size)) = stack_bounds() else { return usize::MAX };
+    if sp < base || sp - base >= size { return usize::MAX; }
     let headroom = if size < 262144 { size / 2 } else { 131072 };
-    (base + headroom).max((attr as usize).saturating_sub(8388608))
+    (base + headroom).max(sp.saturating_sub(8388608))
 }
 #[cfg(target_arch = "x86_64")]
 fn fp_get() -> u64 {
