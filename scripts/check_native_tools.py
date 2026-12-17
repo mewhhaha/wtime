@@ -1,11 +1,13 @@
 """Compare the native probe, encoder and WAST reports with Rust."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
 from pathlib import Path
 import subprocess
 import tempfile
+import time
 
 from check_cli import cli_command
 from check_reports import IDENTITY, SUITES, original_scripts
@@ -20,6 +22,7 @@ def main():
     parser.add_argument("build", type=Path)
     parser.add_argument("--wine", action="store_true")
     parser.add_argument("--locked", action="store_true", help="also compare the pinned suites in .cache")
+    parser.add_argument("--jobs", type=int, default=1, help="parallel report comparisons")
     args = parser.parse_args()
     suffix = ".exe" if os.name == "nt" or args.wine else ""
     hosts = [args.oracle.resolve(), args.build.resolve()]
@@ -64,9 +67,12 @@ def main():
             report = tmp / f"result {index}" / "nested" / "report.json"
             results = []
             for host, digest in zip(hosts, hashes):
+                start = time.monotonic()
                 # Require directory creation and the requested path on both hosts.
                 status = run(host, "conformance", "run", "--profile", profile,
                              "--suite", suite, "--report", report)
+                if isinstance(index, str):
+                    print(f"{index} on {host.name} took {time.monotonic() - start:.1f}s", flush=True)
                 assert report.is_file(), (name, status)
                 data = json.loads(report.read_bytes())
                 assert data["binary_sha256"] == digest, (name, host, digest, data["binary_sha256"])
@@ -79,19 +85,27 @@ def main():
             assert results[0] == results[1], (name, results)
             return data
 
-        script = tmp / "original.wast"
-        for index, (name, profile, text) in enumerate(original_scripts(args.reference), 1):
+        def original(case):
+            index, (name, profile, text) = case
+            script = tmp / f"original-{index}.wast"
             script.write_bytes(text.encode())
             compare_report(index, name, profile, script)
-        print(f"Matched {index} original WAST reports and checked 4 Goose component inputs", flush=True)
-        # Rust invokes fetch_corpus.py even for local fixtures. On POSIX the
-        # .cache component of .cache/../tests must exist before walking "..".
-        (ROOT / ".cache").mkdir(exist_ok=True)
-        for suite, profile, expected in SUITES if args.locked else SUITES[:1]:
+
+        def locked(case):
+            suite, profile, expected = case
             data = compare_report(suite, suite, profile, suite)
             assert data["selected"] == data["executed"] == expected, data
             assert not (data["failed"] or data["skipped"] or data["unsupported"] or data["errors"]), data
             print(f"{suite} matched {expected} assertions", flush=True)
+
+        # Both tools must use the same path for each report. Different
+        # comparisons own separate inputs and output directories.
+        (ROOT / ".cache").mkdir(exist_ok=True)
+        originals = original_scripts(args.reference)
+        with ThreadPoolExecutor(max_workers=args.jobs) as pool:
+            list(pool.map(original, enumerate(originals, 1)))
+            print(f"Matched {len(originals)} original WAST reports and checked 4 Goose component inputs", flush=True)
+            list(pool.map(locked, SUITES if args.locked else SUITES[:1]))
 
 
 if __name__ == "__main__":

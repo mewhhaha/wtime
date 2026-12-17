@@ -1,5 +1,6 @@
 """Run hash-locked WAST files independently, optionally checking counts against Rust."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 from pathlib import Path
@@ -101,17 +102,30 @@ def main():
     parser.add_argument("--fetch", action="store_true", help="fetch missing repositories at locked commits")
     parser.add_argument("--runner", type=Path, default=ROOT / "build/wtime-conformance")
     parser.add_argument("--oracle", type=Path, help="previous Rust wtime-conformance executable")
+    parser.add_argument("--jobs", type=int, default=1, help="parallel WAST processes")
     parser.add_argument("--timeout", type=float, default=30)
     parser.add_argument("--report", type=Path)
     args = parser.parse_args()
+    if args.jobs < 1:
+        parser.error("--jobs must be positive")
     profile = PROFILES.get(args.suite, "all-phase3-core")
     paths = inputs(args, lock)
     report = args.report or ROOT / "build" / f"{args.suite}.json"
     report.parent.mkdir(parents=True, exist_ok=True)
     records = {}
-    with tempfile.TemporaryDirectory(dir=report.parent) as temp:
-        for name, path in paths.items():
-            row = run_file(args, path, profile, Path(temp))
+
+    def execute(path):
+        # The optional reference runner writes rust.json for each input.
+        with tempfile.TemporaryDirectory(dir=report.parent) as temp:
+            return run_file(args, path, profile, Path(temp))
+
+    # Start the million-call scripts early, but keep the lock's report order.
+    slow = {"return_call.wast", "return_call_ref.wast"}
+    with ThreadPoolExecutor(max_workers=args.jobs) as pool:
+        order = sorted(paths, key=lambda name: paths[name].name not in slow) if args.jobs > 1 else paths
+        pending = {name: pool.submit(execute, paths[name]) for name in order}
+        for name in paths:
+            row = pending[name].result()
             records[name] = row
             if not row["ok"]:
                 print(f"{name}: {row['error']} {row.get('diagnostic','').split(chr(10))[0]}", flush=True)
