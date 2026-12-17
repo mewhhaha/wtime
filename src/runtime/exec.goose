@@ -306,9 +306,13 @@ fn push_guest_frame(eng: const Engine&, s: Store&, faddr: u32, arg_start: i64) -
     }
     s.stack.resize(arg_start, wtype::Value {});
     // Default-initialize declared locals
-    for i in 0..body.locals_len {
-        let lt = eng.pool.local_types[body.locals_start + i];
-        s.locals.push(wtype::val_default(lt));
+    if eng.fast_fns[me.bodies_start + fi.local_idx].i32_locals {
+        s.locals.resize(locs_base + total_locs,wtype::val_i32(0));
+    } else {
+        for i in 0..body.locals_len {
+            let lt = eng.pool.local_types[body.locals_start + i];
+            s.locals.push(wtype::val_default(lt));
+        }
     }
 
     let lbl_base = s.labels.len;
@@ -1037,8 +1041,9 @@ fn invoke_inner<H>(eng: Engine&, s: Store&, func_addr: u32, args: const wtype::V
         // A trap from register execution is final and must never be replayed.
         let counters = s.perf;
         if counters && args.len > 0 { counter_add(counters.argument_allocations,1); }
-        if !s.cursor_request.pending && s.perf == null {
-            let outcome, handled = fast_try_invoke(eng, s, fi0, args, H);
+        if !s.cursor_request.pending && s.perf == null &&
+            eng.fast_fns[eng.modules[fi0.mod_id].bodies_start + fi0.local_idx].has_loop_or_call {
+            let outcome, handled = fast_try_invoke(eng, s, fi0, args, -1, H);
             if handled { return outcome; }
         }
     }
@@ -1438,7 +1443,43 @@ fn run_operands(eng: Engine&, s: Store&, fi: i64, base: i64, capacity: i64&) -> 
     while s.stack.len <= s.limits.max_stack_height {
         let op = eng.pool.insns[pc].opcode;
         if op == 0x20 {
-            s.stack.push(s.locals[locals+eng.pool.insns[pc].a]);
+            // Keep simple field transfers in locals across unsupported
+            // control flow. Check the original stack peak before skipping
+            // any pushes. Use the same checked memory helpers as the stack path.
+            let index = locals+eng.pool.insns[pc].a;
+            let next = eng.pool.insns[pc+1].opcode;
+            if next == 0x21 && s.stack.len < s.limits.max_stack_height {
+                s.locals[locals+eng.pool.insns[pc+1].a] = s.locals[index];
+                capacity = retained_capacity(capacity,s.stack.len-base+1);
+                pc += 2;
+                continue;
+            }
+            if (next == 0x28 || next == 0x20) && s.limits.max_stack_height-s.stack.len >= 2 {
+                let last = eng.pool.insns[pc+2].opcode;
+                let load = next == 0x28 && last == 0x21;
+                if load || (next == 0x20 && last == 0x36) {
+                    let access = pc + (if load { 1 } else { 2 });
+                    let addr = store_inst_mem(s,inst,eng.pool.insns[access].b);
+                    let wide = s.mems[addr].ty.index_type == wtype::IndexType.I64;
+                    let ea,ok = mem_effective_addr(s.locals[index].lo,eng.pool.insns[access].u64_val,wide);
+                    if ok {
+                        var err = wtype::err_ok();
+                        if load {
+                            let word,e = mem_load_u32(s,addr,ea);
+                            err = e;
+                            if wtype::err_is_ok(err) { s.locals[locals+eng.pool.insns[pc+2].a] = wtype::val_u32(word); }
+                        } else {
+                            err = mem_store_u32(s,addr,ea,s.locals[locals+eng.pool.insns[pc+1].a].lo as! u32);
+                        }
+                        if !wtype::err_is_ok(err) { s.frames[fi].ip = access; return err; }
+                        capacity = retained_capacity(capacity,s.stack.len-base+1);
+                        if !load { capacity = retained_capacity(capacity,s.stack.len-base+2); }
+                        pc += 3;
+                        continue;
+                    }
+                }
+            }
+            s.stack.push(s.locals[index]);
         } else if op == 0x21 {
             s.locals[locals+eng.pool.insns[pc].a] = s.stack.pop();
         } else if op == 0x22 {
@@ -1477,6 +1518,36 @@ fn run_operands(eng: Engine&, s: Store&, fi: i64, base: i64, capacity: i64&) -> 
         } else if op == 0xfd00 || op == 0xfd0b {
             let e = exec_simd(s,inst,eng.pool.insns[pc]);
             if !wtype::err_is_ok(e) { s.frames[fi].ip = pc; return e; }
+        } else if op == 0x02 && eng.pool.insns[pc+1].opcode != 0x03 && remaining_labels(s) > 0 {
+            // Keep nested block dispatch in this frame. A block enclosing
+            // a loop must still visit the register loop compiler.
+            let bi = frame_body(eng,s,s.frames[fi]);
+            ensure_controls(eng,bi);
+            let pn,rn = block_param_result_counts(eng,s.frames[fi].mod_id,eng.pool.insns[pc]);
+            s.frames[fi].label_capacity = retained_capacity(s.frames[fi].label_capacity,s.labels.len-s.frames[fi].labels_base);
+            s.labels.push(LabelFrame { opcode: op, stack_height: s.stack.len-pn, arity: rn,
+                target_ip: control_end(eng,bi,pc), open_ip: pc });
+        } else if op >= 0x0c && op <= 0x0e {
+            let ins = eng.pool.insns[pc];
+            var depth = ins.a as i64;
+            if op != 0x0c {
+                let selector = wtype::val_as_u32(s.stack[s.stack.len-1]) as i64;
+                if op == 0x0d && selector == 0 {
+                    let _ = s.stack.pop();
+                    pc += 1;
+                    continue;
+                }
+                if op == 0x0e {
+                    depth = if selector < wdec::pool_len(ins) { eng.pool.u32_pool[ins.pool_start+selector] } else { ins.b };
+                }
+            }
+            // Let the outer dispatcher handle function exits and back edges.
+            let target = s.labels.len-1-depth;
+            if target == s.frames[fi].labels_base || s.labels[target].opcode == 0x03 { break; }
+            if op != 0x0c { let _ = s.stack.pop(); }
+            do_branch(s,fi,depth);
+            pc = s.frames[fi].ip;
+            continue;
         } else if op == 0x0b && s.labels.len-1 > s.frames[fi].labels_base {
             let _ = s.labels.pop();
         } else if op == 0x04 && remaining_labels(s) > 0 {
@@ -2256,7 +2327,26 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
                     event = call_host(eng, s, cfi, arg_start, false) { k, id => H(k, id) };
                     step_err = event.err;
                 } else {
-                    step_err = push_guest_frame(eng, s, callee_addr, arg_start);
+                    // A decoded caller can enter a closed register-compiled
+                    // subtree, even through call_indirect or call_ref. Leave
+                    // scheduling and observable source events to the dispatcher.
+                    let bi = eng.modules[cfi.mod_id].bodies_start + cfi.local_idx;
+                    var handled = false;
+                    if quantum == 0 && !s.budget_active && !s.fuel_active && !s.cursor_request.pending
+                        && s.perf == null && eng.fast_fns[bi].entry != -2
+                        && (s.instances[cfi.inst_id].mems_len == 0 || (s.mems[0].is_flat0 && store_inst_mem(s,cfi.inst_id,0) == 0))
+                        && (eng.fast_fns[bi].has_loop_or_call || eng.pool.bodies[bi].insns_len >= 8) {
+                        let out,ran = fast_try_invoke(eng,s,cfi,[],arg_start,H);
+                        handled = ran;
+                        if ran {
+                            step_err = out.err;
+                            s.stack.resize(arg_start,wtype::Value {});
+                            if out.kind == OutcomeKind.Returned && out.results_len == 1 {
+                                s.stack.push(s.last_results.pop());
+                            }
+                        }
+                    }
+                    if !handled { step_err = push_guest_frame(eng, s, callee_addr, arg_start); }
                 }
                 // A cooperative host may park a completed call. The result
                 // is already checked and the caller points past the call.

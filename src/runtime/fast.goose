@@ -82,6 +82,30 @@ let FOP_ACC_STEP64: u8 = 63;    // self-loop: regs[a] += regs[b]; regs[b] += s20
 let FOP_STORE_STEP32: u8 = 64;  // self-loop: mem0[regs[a]] = regs[a] + regs[b]; regs[a] += 4; repeat while regs[a] <u consts[aux]
 let FOP_LOAD_ADD_STEP32: u8 = 65; // self-loop: regs[a] += mem0[regs[b]]; regs[b] += 4; repeat while regs[b] <u consts[aux]
 let FOP_CALL1_SUB_IMM: u8 = 66; // a=dst, b=src, c=caller_nregs|(imm<<6), aux=callee_entry_ip (skips next slot on return)
+let FOP_GLOBAL_GET: u8 = 67;
+let FOP_GLOBAL_SET: u8 = 68;
+
+// Cache module indices only. The same code may run against several
+// instances with distinct local globals or aliased imports.
+fn fast_global_supported(eng: const Engine&, me: ModuleEntry, index: u32) -> bool {
+    if index > 0xfffff { return false; }
+    if index >= me.imported_globals {
+        let _,ok = fast_val_kind_ok(eng.pool.globals[me.globals_start + (index-me.imported_globals)].ty.value);
+        return ok;
+    }
+    var n: u32 = 0;
+    for imp in eng.pool.imports[me.imports_start..me.imports_start+me.imports_len] {
+        if imp.kind == wdec::ImportKindTag.Global {
+            if n == index {
+                let _,ok = fast_val_kind_ok(imp.global_type.value);
+                return ok;
+            }
+            n += 1;
+        }
+    }
+    return false;
+}
+
 fn fpack(op: u8, a: i64, b: i64, c: i64, aux: i64) -> u64 {
     (op as u64)
         | (((a as! u64) & 0xFFF) << 8)
@@ -582,6 +606,21 @@ fn fast_lower(eng: Engine&, me: ModuleEntry, g_bi: i64, total_locs: i64, nresult
             fast_emit_store_to(eng, dst, sv);
             vstack.push(VSlot { kind: VK_LOCAL, reg: dst, .. });
             ip += 1;
+        } else if op == 0x23 || op == 0x24 {
+            if !fast_global_supported(eng,me,ins.a) { ok_all = false; break; }
+            if op == 0x23 {
+                // Capture the value now, even across a later set or call.
+                let dst = next_temp;
+                next_temp += 1;
+                if next_temp > max_regs { max_regs = next_temp; }
+                eng.fast_code.push(fpack(FOP_GLOBAL_GET,dst,0,0,ins.a));
+                vstack.push(VSlot { kind: VK_TEMP, reg: dst, .. });
+            } else {
+                let src = fast_materialize(eng,vstack.pop(),next_temp,max_regs);
+                eng.fast_code.push(fpack(FOP_GLOBAL_SET,src,0,0,ins.a));
+                if vstack.len == blocks[cur_b].stack_base { next_temp = blocks[cur_b].temp_base; }
+            }
+            ip += 1;
         } else if op == 0x41 {
             vstack.push(VSlot { kind: VK_CONST, imm: ins.a as u64, .. });
             ip += 1;
@@ -1000,7 +1039,7 @@ fn fast_compile_reachable(eng: Engine&, mod_id: i64, root_idx: i64) {
 fn fast_trap(eng: const Engine&, s: Store&, inst_id: i64, ip: i64, csp: i64, err: wtype::Error) -> RunOutcome, bool, i64 {
     // Inline loops already have a source frame. Its normal unwind records
     // both the faulting function and its callers.
-    if s.frames.len == 0 && err.kind == wtype::ErrorKind.Trap {
+    if inst_id >= 0 && err.kind == wtype::ErrorKind.Trap {
         let me = eng.modules[s.instances[inst_id].mod_id];
         var depth = csp;
         while depth >= 0 {
@@ -1020,22 +1059,36 @@ fn fast_trap(eng: const Engine&, s: Store&, inst_id: i64, ip: i64, csp: i64, err
     return RunOutcome { kind: OutcomeKind.Error, err: err, .. }, true, 0;
 }
 
+// Called only after resolving the target, including table bounds, null
+// checks and signature checks. Unsupported targets retain their source PC.
 fn fast_try_invoke<H>(
     eng: Engine&,
     s: Store&,
     fi0: FuncInst,
     args: const wtype::Value[:],
+    stack_base: i64,
 ) -> RunOutcome, bool {
-    if s.budget_active || s.fuel_active || (s.quantum != 0 && !s.poll_interrupt) || s.wasi_exited || s.frames.len != 0 || s.stack.len != 0 || s.locals.len != 0
+    let nested = stack_base >= 0;
+    if s.budget_active || s.fuel_active || (s.quantum != 0 && !s.poll_interrupt) || s.wasi_exited
+        || (!nested && (s.frames.len != 0 || s.stack.len != 0 || s.locals.len != 0))
         || eng.config.limits.max_call_depth <= 0 || s.limits.max_call_depth > eng.config.limits.max_call_depth
         || s.limits.max_call_depth <= 0 || s.limits.max_stack_height < eng.config.limits.max_stack_height
         || control_label_limit(s.limits) < control_label_limit(eng.config.limits)
         || local_slot_limit(s.limits) < local_slot_limit(eng.config.limits) { return RunOutcome {}, false; }
     let mod_id = fi0.mod_id;
     let g_bi = eng.modules[mod_id].bodies_start + fi0.local_idx;
-    // A straight-line callee may have cached code. Keep the same policy
-    // for direct invocation regardless of which export was called first.
-    if !eng.fast_fns[g_bi].has_loop_or_call { return RunOutcome {}, false; }
+    if eng.fast_fns[g_bi].entry == -2 { return RunOutcome {}, false; }
+    if nested {
+        // Lowering bounds each register frame by its share of the engine
+        // limits. Reserve that share only for the remaining call depth.
+        let depth = eng.config.limits.max_call_depth;
+        let left = s.limits.max_call_depth - s.frames.len;
+        if left <= 0 || left * (eng.config.limits.max_stack_height/depth) > s.limits.max_stack_height - stack_base
+            || left * (local_slot_limit(eng.config.limits)/depth) > local_slot_limit(s.limits)-s.locals.len
+            || left * (control_label_limit(eng.config.limits)/depth) > remaining_labels(s) {
+            return RunOutcome {},false;
+        }
+    }
     let inst_id = fi0.inst_id;
 
     // Fast tier requires flat memory 0 if module has memory
@@ -1065,7 +1118,7 @@ fn fast_try_invoke<H>(
     let nparams0 = eng.fast_fns[g_bi].nparams;
     let nlocals0 = eng.fast_fns[g_bi].nlocals;
     for i in 0..nparams0 {
-        s.fast_regs[i] = args[i].lo;
+        s.fast_regs[i] = if nested { s.stack[stack_base+i].lo } else { args[i].lo };
     }
     for i in nparams0..nparams0 + nlocals0 {
         s.fast_regs[i] = 0;
@@ -1095,7 +1148,7 @@ fn fast_compile_loop(eng: Engine&, frame: CallFrame, bi: i64, start: i64, end: i
         } else if op == 0x0D {
             if ins.a > 1 { return -1; }
             if ins.a == 0 { back = true; }
-        } else if op != 0x01 && op != 0x1A && op != 0x1B && !(op >= 0x20 && op <= 0x22)
+        } else if op != 0x01 && op != 0x1A && op != 0x1B && !(op >= 0x20 && op <= 0x24)
             && !(op >= 0x28 && op <= 0x3E) && !(op >= 0x41 && op <= 0x5A)
             && !(op >= 0x67 && op <= 0x8A) && op != 0xA7 && op != 0xAC && op != 0xAD
             && !(op >= 0xC0 && op <= 0xC4) { return -1; }
@@ -1181,7 +1234,7 @@ fn fast_slice(eng: Engine&, s: Store&, inst_id: i64, g_bi: i64, cursor: FastCurs
     var ret_val: u64 = 0;
     loop {
         let out, handled, grow_need = fast_exec_loop(
-            eng, s, inst_id, cursor, remaining, ret_val, mem0_bytes, mem0_is64,
+            eng, s, inst_id, g_bi, cursor, remaining, ret_val, mem0_bytes, mem0_is64,
         );
         if grow_need == 0 {
             if out.kind != OutcomeKind.Returned || g_bi < 0 {
@@ -1222,6 +1275,8 @@ fn fast_exec_core(
     consts: const u64[:],
     regs: u64[:],
     mem0: u32[:],
+    globals: GlobalInst[:],
+    global_indices: const u32[:],
     ret_ip: i64[:],
     ret_fp: i64[:],
     ret_dst: i64[:],
@@ -1476,6 +1531,14 @@ fn fast_exec_core(
                     return 1, 0;
                 }
             },
+            67 => {
+                let addr = global_indices[(w >> 44) as i64];
+                regs[fp + (((w >> 8) & 0xFFF) as i64)] = globals[addr].val.lo;
+            },
+            68 => {
+                let addr = global_indices[(w >> 44) as i64];
+                globals[addr].val.lo = regs[fp + (((w >> 8) & 0xFFF) as i64)];
+            },
             66 => {
                 let c = ((w >> 32) & 0xFFF) as i64;
                 let nfp = fp + (c & 63);
@@ -1501,14 +1564,18 @@ fn fast_exec_core(
     return 0, 0;
 }
 
-fn fast_exec_loop(eng: Engine&, s: Store&, inst_id: i64, cursor: FastCursor&,
+fn fast_exec_loop(eng: Engine&, s: Store&, inst_id: i64, g_bi: i64, cursor: FastCursor&,
     remaining: i64&, ret_val: u64&, mem0_bytes: u64, mem0_is64: bool) -> RunOutcome, bool, i64 {
-    let max_depth = s.limits.max_call_depth - 1;
+    let max_depth = s.limits.max_call_depth - s.frames.len - 1;
+    // Inlined loops already have a source frame. A nested register call
+    // needs its own trace before the ordinary dispatcher unwinds callers.
+    let trace_inst = if g_bi < 0 { -1 } else { inst_id };
 
     if remaining < 0 {
         while true {
             let status, grow = fast_exec_core(
                 eng.fast_code, eng.fast_consts, s.fast_regs, s.fast_mem0,
+                s.globals, s.inst_u32s[s.instances[inst_id].globals_start..],
                 s.fast_ret_ip, s.fast_ret_fp, s.fast_ret_dst,
                 max_depth, mem0_bytes, mem0_is64, cursor, ret_val,
             );
@@ -1664,7 +1731,7 @@ fn fast_exec_loop(eng: Engine&, s: Store&, inst_id: i64, cursor: FastCursor&,
                 else if aux == 1 { if y == 0 { te = wtype::err_trap(wtype::TrapCode.IntegerDivisionByZero, "integer divide by zero"); } else { r = x / y; } }
                 else if aux == 2 { let v, e = i32_rem_s(x as! i32, y as! i32); r = v as! u32; te = e; }
                 else { if y == 0 { te = wtype::err_trap(wtype::TrapCode.IntegerDivisionByZero, "integer divide by zero"); } else { r = x % y; } }
-                if !wtype::err_is_ok(te) { return fast_trap(eng, s, inst_id, ip, csp, te); }
+                if !wtype::err_is_ok(te) { return fast_trap(eng, s, trace_inst, ip, csp, te); }
                 regs[fp + a] = r as u64;
             },
             34 => {
@@ -1704,7 +1771,7 @@ fn fast_exec_loop(eng: Engine&, s: Store&, inst_id: i64, cursor: FastCursor&,
                 else if aux == 1 { if y == 0 { te = wtype::err_trap(wtype::TrapCode.IntegerDivisionByZero, "integer divide by zero"); } else { r = x / y; } }
                 else if aux == 2 { let v, e = i64_rem_s(x as! i64, y as! i64); r = v as! u64; te = e; }
                 else { if y == 0 { te = wtype::err_trap(wtype::TrapCode.IntegerDivisionByZero, "integer divide by zero"); } else { r = x % y; } }
-                if !wtype::err_is_ok(te) { return fast_trap(eng, s, inst_id, ip, csp, te); }
+                if !wtype::err_is_ok(te) { return fast_trap(eng, s, trace_inst, ip, csp, te); }
                 regs[fp + a] = r;
             },
             47 => {
@@ -1729,11 +1796,11 @@ fn fast_exec_loop(eng: Engine&, s: Store&, inst_id: i64, cursor: FastCursor&,
                 var ea: u64 = if mem0_is64 { regs[fp + b] } else { regs[fp + b] & 0xFFFFFFFF };
                 if c != 0 {
                     let sum = ea + consts[aux];
-                    if sum < ea { return fast_trap(eng, s, inst_id, ip, csp, wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "address overflow")); }
+                    if sum < ea { return fast_trap(eng, s, trace_inst, ip, csp, wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "address overflow")); }
                     ea = sum;
                 }
                 if ea > mem0_bytes || 4 > mem0_bytes - ea {
-                    return fast_trap(eng, s, inst_id, ip, csp, wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds"));
+                    return fast_trap(eng, s, trace_inst, ip, csp, wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds"));
                 }
                 let wi = (ea >> 2) as i64;
                 if (ea & 3) == 0 {
@@ -1748,11 +1815,11 @@ fn fast_exec_loop(eng: Engine&, s: Store&, inst_id: i64, cursor: FastCursor&,
                 var ea: u64 = if mem0_is64 { regs[fp + b] } else { regs[fp + b] & 0xFFFFFFFF };
                 if c != 0 {
                     let sum = ea + consts[aux];
-                    if sum < ea { return fast_trap(eng, s, inst_id, ip, csp, wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "address overflow")); }
+                    if sum < ea { return fast_trap(eng, s, trace_inst, ip, csp, wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "address overflow")); }
                     ea = sum;
                 }
                 if ea > mem0_bytes || 8 > mem0_bytes - ea {
-                    return fast_trap(eng, s, inst_id, ip, csp, wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds"));
+                    return fast_trap(eng, s, trace_inst, ip, csp, wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds"));
                 }
                 if (ea & 3) == 0 {
                     let wi = (ea >> 2) as i64;
@@ -1768,7 +1835,7 @@ fn fast_exec_loop(eng: Engine&, s: Store&, inst_id: i64, cursor: FastCursor&,
                 var ea: u64 = if mem0_is64 { regs[fp + b] } else { regs[fp + b] & 0xFFFFFFFF };
                 if (c & 0x10) != 0 {
                     let sum = ea + consts[aux];
-                    if sum < ea { return fast_trap(eng, s, inst_id, ip, csp, wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "address overflow")); }
+                    if sum < ea { return fast_trap(eng, s, trace_inst, ip, csp, wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "address overflow")); }
                     ea = sum;
                 }
                 var te = wtype::err_ok();
@@ -1783,7 +1850,7 @@ fn fast_exec_loop(eng: Engine&, s: Store&, inst_id: i64, cursor: FastCursor&,
                 else if sub == 7 { let v, e = mem_load_u16(s, 0, ea); te = e; rv = v as u64; }
                 else if sub == 8 { let v, e = mem_load_u32(s, 0, ea); te = e; rv = ((v as! i32) as! i64) as! u64; }
                 else { let v, e = mem_load_u32(s, 0, ea); te = e; rv = v as u64; }
-                if !wtype::err_is_ok(te) { return fast_trap(eng, s, inst_id, ip, csp, te); }
+                if !wtype::err_is_ok(te) { return fast_trap(eng, s, trace_inst, ip, csp, te); }
                 regs[fp + a] = rv;
             },
             51 => {
@@ -1791,11 +1858,11 @@ fn fast_exec_loop(eng: Engine&, s: Store&, inst_id: i64, cursor: FastCursor&,
                 var ea: u64 = if mem0_is64 { regs[fp + a] } else { regs[fp + a] & 0xFFFFFFFF };
                 if c != 0 {
                     let sum = ea + consts[aux];
-                    if sum < ea { return fast_trap(eng, s, inst_id, ip, csp, wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "address overflow")); }
+                    if sum < ea { return fast_trap(eng, s, trace_inst, ip, csp, wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "address overflow")); }
                     ea = sum;
                 }
                 if ea > mem0_bytes || 4 > mem0_bytes - ea {
-                    return fast_trap(eng, s, inst_id, ip, csp, wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds"));
+                    return fast_trap(eng, s, trace_inst, ip, csp, wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds"));
                 }
                 let v = regs[fp + b] as! u32;
                 let wi = (ea >> 2) as i64;
@@ -1813,11 +1880,11 @@ fn fast_exec_loop(eng: Engine&, s: Store&, inst_id: i64, cursor: FastCursor&,
                 var ea: u64 = if mem0_is64 { regs[fp + a] } else { regs[fp + a] & 0xFFFFFFFF };
                 if c != 0 {
                     let sum = ea + consts[aux];
-                    if sum < ea { return fast_trap(eng, s, inst_id, ip, csp, wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "address overflow")); }
+                    if sum < ea { return fast_trap(eng, s, trace_inst, ip, csp, wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "address overflow")); }
                     ea = sum;
                 }
                 if ea > mem0_bytes || 8 > mem0_bytes - ea {
-                    return fast_trap(eng, s, inst_id, ip, csp, wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds"));
+                    return fast_trap(eng, s, trace_inst, ip, csp, wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds"));
                 }
                 let v = regs[fp + b];
                 if (ea & 3) == 0 {
@@ -1833,7 +1900,7 @@ fn fast_exec_loop(eng: Engine&, s: Store&, inst_id: i64, cursor: FastCursor&,
                 var ea: u64 = if mem0_is64 { regs[fp + a] } else { regs[fp + a] & 0xFFFFFFFF };
                 if (c & 0x10) != 0 {
                     let sum = ea + consts[aux];
-                    if sum < ea { return fast_trap(eng, s, inst_id, ip, csp, wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "address overflow")); }
+                    if sum < ea { return fast_trap(eng, s, trace_inst, ip, csp, wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "address overflow")); }
                     ea = sum;
                 }
                 let v = regs[fp + b];
@@ -1841,7 +1908,7 @@ fn fast_exec_loop(eng: Engine&, s: Store&, inst_id: i64, cursor: FastCursor&,
                 if sub == 0 { te = mem_store_u8(s, 0, ea, v as! u8); }
                 else if sub == 1 { te = mem_store_u16(s, 0, ea, v as! u16); }
                 else { te = mem_store_u32(s, 0, ea, v as! u32); }
-                if !wtype::err_is_ok(te) { return fast_trap(eng, s, inst_id, ip, csp, te); }
+                if !wtype::err_is_ok(te) { return fast_trap(eng, s, trace_inst, ip, csp, te); }
             },
             54 => {
                 let v = (regs[fp + a] as! u32) + (s12_of(w >> 32) as! u32);
@@ -1898,7 +1965,7 @@ fn fast_exec_loop(eng: Engine&, s: Store&, inst_id: i64, cursor: FastCursor&,
                 // FOP_ADD_I32_STORE_MEM0: mem0[a] = (c + b) as u32
                 let ea: u64 = if mem0_is64 { regs[fp + a] } else { regs[fp + a] & 0xFFFFFFFF };
                 if ea > mem0_bytes || 4 > mem0_bytes - ea {
-                    return fast_trap(eng, s, inst_id, ip, csp, wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds"));
+                    return fast_trap(eng, s, trace_inst, ip, csp, wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds"));
                 }
                 let v = (regs[fp + c] as! u32) + (regs[fp + b] as! u32);
                 let wi = (ea >> 2) as i64;
@@ -1915,7 +1982,7 @@ fn fast_exec_loop(eng: Engine&, s: Store&, inst_id: i64, cursor: FastCursor&,
                 // FOP_LOAD_I32_ADD_MEM0: regs[a] = regs[c] + mem0[b]
                 let ea: u64 = if mem0_is64 { regs[fp + b] } else { regs[fp + b] & 0xFFFFFFFF };
                 if ea > mem0_bytes || 4 > mem0_bytes - ea {
-                    return fast_trap(eng, s, inst_id, ip, csp, wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds"));
+                    return fast_trap(eng, s, trace_inst, ip, csp, wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds"));
                 }
                 let wi = (ea >> 2) as i64;
                 var loaded: u32 = 0;
@@ -1967,7 +2034,7 @@ fn fast_exec_loop(eng: Engine&, s: Store&, inst_id: i64, cursor: FastCursor&,
                 } else {
                     let ea: u64 = if mem0_is64 { regs[fp + a] } else { idx as u64 };
                     if ea > mem0_bytes || 4 > mem0_bytes - ea {
-                        return fast_trap(eng, s, inst_id, ip, csp, wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds"));
+                        return fast_trap(eng, s, trace_inst, ip, csp, wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds"));
                     }
                     let v = idx + bv;
                     let wi = (ea >> 2) as i64;
@@ -2002,7 +2069,7 @@ fn fast_exec_loop(eng: Engine&, s: Store&, inst_id: i64, cursor: FastCursor&,
                 } else {
                     let ea: u64 = if mem0_is64 { regs[fp + b] } else { idx as u64 };
                     if ea > mem0_bytes || 4 > mem0_bytes - ea {
-                        return fast_trap(eng, s, inst_id, ip, csp, wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds"));
+                        return fast_trap(eng, s, trace_inst, ip, csp, wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds"));
                     }
                     let wi = (ea >> 2) as i64;
                     var loaded: u32 = 0;
@@ -2018,6 +2085,8 @@ fn fast_exec_loop(eng: Engine&, s: Store&, inst_id: i64, cursor: FastCursor&,
                     if idx < bound { ip -= 1; }
                 }
             },
+            67 => { regs[fp+a] = s.globals[store_inst_global(s,inst_id,aux as u32)].val.lo; },
+            68 => { s.globals[store_inst_global(s,inst_id,aux as u32)].val.lo = regs[fp+a]; },
             66 => {
                 // FOP_CALL1_SUB_IMM: a=dst, b=src, c=caller_nregs|(imm<<6), aux=callee_entry_ip
                 if csp >= max_depth {
@@ -2038,7 +2107,7 @@ fn fast_exec_loop(eng: Engine&, s: Store&, inst_id: i64, cursor: FastCursor&,
                 ip = aux;
             },
             _ => {
-                return fast_trap(eng, s, inst_id, ip, csp, wtype::err_trap(wtype::TrapCode.Other, "invalid fast op"));
+                return fast_trap(eng, s, trace_inst, ip, csp, wtype::err_trap(wtype::TrapCode.Other, "invalid fast op"));
             },
         }
     }

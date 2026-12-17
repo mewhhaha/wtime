@@ -571,7 +571,56 @@ fn memory_limits(path: const u8[:]) {
     }
 }
 
+// The table contains (i32)->i32, ()->() and null. The numeric callee
+// saves its private global, increments an imported counter, replaces the
+// private global with the argument, then divides the saved value by it.
+fn mixed_register_calls() {
+    var pool = wdec::Module {};
+    var eng = wrt::Engine { pool: pool, .. };
+    let _ = wrt::engine_init(eng,wtype::config_all_phase3());
+    var s = wrt::Store {};
+    wrt::store_init(s,eng);
+    let bytes: u8[129] = [0,97,115,109,1,0,0,0,1,15,3,96,1,127,1,127,96,0,0,96,2,127,127,1,127,2,
+        8,1,1,104,1,103,3,127,1,3,5,4,0,1,2,0,4,4,1,112,0,3,6,6,1,127,
+        1,65,5,11,7,19,2,6,105,110,118,111,107,101,0,2,6,100,105,114,101,99,116,0,3,9,
+        8,1,0,65,0,11,2,0,1,10,40,4,18,0,35,1,35,0,65,1,106,36,0,32,0,36,
+        1,32,0,110,11,2,0,11,9,0,32,0,32,1,17,0,0,11,6,0,32,0,16,0,11];
+    let m = compile(eng,bytes);
+    let g,e = wrt::store_create_global(eng,s,wtype::GlobalType {value: wtype::vt_i32(),mutable: true},wtype::val_i32(0));
+    check(wtype::err_is_ok(e),"shared counter");
+    wrt::store_define_link(s,"h","g",wrt::ExternVal {kind: wtype::ExternalKind.Global,addr: g.addr});
+    let first = instantiate(eng,s,m);
+    let second = instantiate(eng,s,m);
+    let f,_ = wrt::store_instance_export(s,first,"invoke");
+    let direct,_ = wrt::store_instance_export(s,second,"direct");
+    let one = wtype::val_i32(1);
+    let zero = wtype::val_i32(0);
+    for index in 1..4 {
+        let rejected = wrt::invoke_func(eng,s,f.addr,[one,wtype::val_i32(index as i32)]);
+        check(rejected.err.kind == wtype::ErrorKind.Trap,"indirect call rejected before entry");
+    }
+    let out = wrt::invoke_func(eng,s,f.addr,[one,zero]);
+    check(out.kind == wrt::OutcomeKind.Returned && s.last_results[out.results_start] == wtype::val_i32(5),"indirect result");
+    check(eng.fast_fns[0].entry >= 0 && s.last_results.len == 1,"mixed register execution");
+    let trapped = wrt::invoke_func(eng,s,f.addr,[zero,zero]);
+    check(trapped.err.kind == wtype::ErrorKind.Trap && s.trap_funcs.len == 2 &&
+          s.trap_funcs[0].local_idx == 0 && s.trap_funcs[1].local_idx == 2,"mixed trap trace");
+    check(s.globals[g.addr].val == wtype::val_i32(2),"no replay on trap");
+    let recovered = wrt::invoke_func(eng,s,f.addr,[one,zero]);
+    check(recovered.kind == wrt::OutcomeKind.Returned && s.last_results[recovered.results_start] == zero,"trap writes persist");
+    s.quantum = 2;
+    s.poll_interrupt = true;
+    let other = wrt::invoke_func_with_host(eng,s,direct.addr,[one]) { kind,id => wtype::err_ok() };
+    check(other.kind == wrt::OutcomeKind.Returned && s.last_results[other.results_start] == wtype::val_i32(5)
+          && s.globals[g.addr].val == wtype::val_i32(4),"per-instance globals under polling");
+    s.quantum = 0;
+    s.limits.max_call_depth = 1;
+    let deep = wrt::invoke_func(eng,s,f.addr,[one,zero]);
+    check(deep.err.kind == wtype::ErrorKind.ResourceLimit && s.globals[g.addr].val == wtype::val_i32(4),"mixed depth limit");
+}
+
 fn main() {
+    mixed_register_calls();
     old_packed_pages();
     if args().len > 1 { memory_boundaries(); retired_slots(); memory_limits(args()[1]); }
     memory32_limit();
