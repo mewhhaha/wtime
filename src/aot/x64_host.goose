@@ -657,7 +657,7 @@ let SUPPORT_SAVED: i32 = SUPPORT_FRAME + 32;
 
 fn support_enter(a: X64Asm&, init: i64) {
     x64_push(a, R12); x64_push(a, R13); x64_push(a, R14); x64_push(a, R15);
-    x64_sub_ri(a, true, RSP, SUPPORT_FRAME);
+    x64_reserve_stack(a,SUPPORT_FRAME,a.windows_abi);
     x64_mov_rr(a, true, R12, RSP);
     x64_mov_ri32(a, R13, 65536);
     x64_mov_rr(a, true, R15, RSP);

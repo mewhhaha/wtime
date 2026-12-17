@@ -191,15 +191,7 @@ fn win_dispatch(a: X64Asm&, w: ToolImports&) {
     for r in saved { x64_push(a,r); }
     x64_alu_ri(a,true,4,RSP,-16);
     // Home space, outgoing args, result, six XMM spills, UTF-16 path.
-    if w.embedding {
-        // The embedding borrows the caller's stack. Touch every page
-        // while extending it, including on the very first DLL call.
-        for _ in 2 {
-            x64_sub_ri(a,true,RSP,4096);
-            x64_cmp_mi8(a,false,RSP,0,0);
-        }
-        x64_sub_ri(a,true,RSP,192);
-    } else { x64_sub_ri(a,true,RSP,192+8192); }
+    x64_reserve_stack(a,192+8192,w.embedding);
     for i in 6 { x64_movdqu_mr(a,RSP,96+16*(i as i32),i as u8); }
     let fail = x64_new_label(a);
     let done = x64_new_label(a);

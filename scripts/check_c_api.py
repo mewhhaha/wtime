@@ -268,7 +268,10 @@ def compare_core(tmp, source, libraries, build_client=None):
     def exercise(label, path, output, other="-"):
         # Only pass native images just produced in this temporary directory.
         result = subprocess.run([clients[label], path, output, label + ".snap", other, "host.wasm", "-"], cwd=tmp,
-                                check=True, text=True, capture_output=True, timeout=30)
+                                text=True, capture_output=True, timeout=30)
+        if result.returncode:
+            raise RuntimeError(f"{label} failed on {path} (status {result.returncode}): "
+                               f"{result.stdout!r} {result.stderr!r}")
         return result.stdout, result.stderr
 
     reference = None

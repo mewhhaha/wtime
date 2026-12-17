@@ -679,6 +679,21 @@ fn x64_add_ri(a: X64Asm&, w64: bool, dst: u8, imm: i32) {
     if a.outlining && dst != RSP { a.leaf_instructions.push(X64LeafInstruction { start: start,end: a.code.len, .. }); }
 }
 
+// Win64 embedders borrow an arbitrary caller's stack. A single large
+// subtraction can skip the guard page that extends its committed extent.
+// Each 4 KiB step must touch memory before the next stack adjustment.
+fn x64_reserve_stack(a: X64Asm&, bytes: i32, probe: bool) {
+    var left = bytes;
+    if probe {
+        while left >= 4096 {
+            x64_sub_ri(a,true,RSP,4096);
+            x64_cmp_mi8(a,false,RSP,0,0);
+            left -= 4096;
+        }
+    }
+    if left != 0 { x64_sub_ri(a,true,RSP,left); }
+}
+
 fn x64_sub_ri(a: X64Asm&, w64: bool, dst: u8, imm: i32) {
     let start = a.code.len;
     x64_rex(a, w64, 0, 0, dst);

@@ -412,7 +412,7 @@ fn x64_compile_func_body(
     }
     let alloc_bytes = frame_bytes + save_bytes;
     if alloc_bytes > 0 {
-        x64_sub_ri(a, true, RSP, alloc_bytes);
+        x64_reserve_stack(a,alloc_bytes,a.windows_abi);
     }
     if save_bytes > 0 {
         let v_save = vs;
@@ -557,7 +557,7 @@ fn x64_compile_func_body(
         }
     }
 
-    if controls { x64_sub_ri(a,true,RSP,control_bytes as i32); }
+    if controls { x64_reserve_stack(a,control_bytes as i32,a.windows_abi); }
     let native_slot = -frame_bytes-(control_bytes as i32)-24;
     native_gc_enter(a,native_slot,local_roots);
     let epilogue_lbl = x64_new_label(a);
