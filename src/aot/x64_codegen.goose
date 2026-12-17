@@ -2554,8 +2554,8 @@ fn compile_x64_elf(m: const wdec::Module&, cdylib: bool, guards: bool, support: 
     compile_x64_with_linker(m,cdylib,guards,support,process_lib,pgo,out,"","",spectre,debug_info,small,null,pre_hr,isa,session,direct_exports) { asm, module, imp, trap, init, functions => -1 as i64 }
 }
 
-fn compile_x64_elf_parallel(m: const wdec::Module&, guards: bool, support: const u8[:], process_lib: const u8[:], blobs: const X64ParallelBlobs&, out: u8[>..]&, isa: i32) -> wtype::Error {
-    compile_x64_with_linker(m,false,guards,support,process_lib,null,out,"","",false,false,false,&blobs,[],isa) { asm, module, imp, trap, init, functions => -1 as i64 }
+fn compile_x64_elf_parallel(m: const wdec::Module&, guards: bool, support: const u8[:], process_lib: const u8[:], blobs: const X64ParallelBlobs&, out: u8[>..]&, isa: i32, library: bool) -> wtype::Error {
+    compile_x64_with_linker(m,library,guards,support,process_lib,null,out,"","",false,false,false,&blobs,[],isa) { asm, module, imp, trap, init, functions => -1 as i64 }
 }
 
 fn x64_merge_parallel_chunks(
@@ -2565,6 +2565,7 @@ fn x64_merge_parallel_chunks(
     traps: X64Traps,
     dispatch: i64[>..]&,
     blobs: const X64ParallelBlobs&,
+    stack_trap: i64,
 ) {
     let total_funcs = wdec::mod_total_funcs(m);
     var fast_lbls: i64[>..] = [];
@@ -2578,7 +2579,7 @@ fn x64_merge_parallel_chunks(
     let memcpy_lbl: i64 = if m.memories.len > 0 { x64_new_label(a) } else { -1 };
     dispatch.resize(m.subtypes.len, -1);
     let base_sym = 2 * total_funcs;
-    let base_dispatch = base_sym + 9;
+    let base_dispatch = base_sym + (if stack_trap >= 0 { 10 } else { 9 });
     var any_memcpy = false;
 
     for ci in 0..blobs.starts.len {
@@ -2637,7 +2638,8 @@ fn x64_merge_parallel_chunks(
                     else if t == 5 { main_lbl = traps.unreachable; }
                     else if t == 6 { main_lbl = traps.invalid_conversion; }
                     else if t == 7 { main_lbl = traps.unaligned; }
-                    else { main_lbl = memcpy_lbl; }
+                    else if t == 8 { main_lbl = memcpy_lbl; }
+                    else { main_lbl = stack_trap; }
                 } else {
                     let ty = sym - base_dispatch;
                     if dispatch[ty] < 0 { dispatch[ty] = x64_new_label(a); }
@@ -2867,7 +2869,7 @@ fn compile_x64_emit_all(
         if inc.lane != 0 { return wtype::err_ok(); }
         a.first_local_label = 0;
     } else if pb {
-        x64_merge_parallel_chunks(a, m, func_lbls, traps, dispatch, pb);
+        x64_merge_parallel_chunks(a, m, func_lbls, traps, dispatch, pb, stack_trap);
     } else if m.bodies.len >= 4 && !host_tail && !a.exceptions && !a.native_gc && !has_pgo_rec && !has_pgo_mixed && !debug_info {
         var guard_funcs: GuardFuncInfo[>..] = [];
         vs_detect_guard_funcs(m, vectors, guard_funcs);

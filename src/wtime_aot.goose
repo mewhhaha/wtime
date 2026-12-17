@@ -235,7 +235,7 @@ fn run_aot_compile(
     let spectre = options.spectre;
     var c_opt = c_opt_in;
     let validating = clock_ns();
-    if backend == "x64" && !options.incremental && !cdylib && !options.debug && !spectre && !options.small
+    if backend == "x64" && !options.incremental && (!cdylib || !direct_exports()) && !options.debug && !spectre && !options.small
         && options.generate == 0 && options.profile == 0 && raw.len >= 131072 {
         var pm = wdec::Module {};
         var partifact: u8[>..] = [];

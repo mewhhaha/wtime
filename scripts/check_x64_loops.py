@@ -6,7 +6,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 
-from check_x64_sparse import DRIVER_C, run_driver
+from check_x64_sparse import DRIVER_C, run_driver, sec
 
 
 def variant(template, src, dst, start, divisor):
@@ -79,12 +79,68 @@ def check_heap(args, root, driver):
     print(f"Matched {len(lines)*len(cases)} heap repairs, traps and memory hashes per mode")
 
 
+def check_parallel(args, root, driver):
+    # Cross several worker boundaries and return through an indirect call.
+    # A custom section controls input size without depending on huge functions.
+    chain = "".join(
+        f"(func $f{i} (type $t) (param i32) (result i32) "
+        f"(i32.add (call $f{i-1} (local.get 0)) (i32.const {i})))"
+        for i in range(1, 45)
+    )
+    text = """(module
+      (type $t (func (param i32) (result i32)))
+      (memory (export "memory") 1)
+      (table 1 funcref)
+      (elem (i32.const 0) $f44)
+      (global $seed (mut i32) (i32.const 47))
+      (global $v v128 (v128.const i32x4 123 67 31 5))
+      (func $f0 (type $t) (param i32) (result i32)
+        (drop (select (global.get $v) (v128.const i32x4 4 2 6 8) (local.get 0)))
+        (i32.store (local.get 0) (global.get $seed))
+        (global.set $seed (i32.add (global.get $seed) (i32.const 7)))
+        (i32.add (i32.load (local.get 0)) (i32x4.extract_lane 1 (global.get $v))))
+    """ + chain + """
+      (func (export "invoke") (type $t) (param i32) (result i32)
+        (call_indirect (type $t) (local.get 0) (i32.const 0)))
+      (func $recur (export "recur") (type $t) (param i32) (result i32)
+        (if (result i32) (local.get 0)
+          (then (i32.add (call $recur (i32.sub (local.get 0) (i32.const 1))) (i32.const 1)))
+          (else (i32.const 123)))))
+    """
+    wasm = root / 'workers.wasm'
+    wat = root / 'workers.wat'
+    commands = "invoke 0\ninvoke fffc\ninvoke fffd\nrecur 100\nrecur 7fffffff\ninvoke 7\n"
+    for valid in (True, False):
+        wat.write_text(text if valid else text.replace('(i32.const 37)', '(f32.const 37)'))
+        subprocess.run(["wat2wasm", wat, "--no-check", "-o", wasm], check=True)
+        with wasm.open('ab') as stream:
+            stream.write(sec(0, bytes(131072)))
+        for jobs in (1, 2, 0):
+            library = root / f"workers{jobs}.so"
+            result = subprocess.run([args.compiler, wasm, "--backend", "x64", "--cdylib", "--jobs", str(jobs),
+                                     "-o", library], text=True, capture_output=True, timeout=30)
+            if valid:
+                assert result.returncode == 0, result.stderr
+                rows = run_driver(driver, library, commands)
+                assert len(rows) == 6 and "tr=2 " in rows[2] and "tr=8 " in rows[4], rows
+                assert "rc=0 " in rows[5]
+            else:
+                assert result.returncode == 1 and 'operand type mismatch' in result.stderr, result.stderr
+                rows = result.stderr
+            if jobs == 1:
+                expected = rows
+            else:
+                assert rows == expected, (jobs, rows, expected)
+    print("Parallel library calls, vector globals, stack and memory traps, recovery and invalid input matched")
+
+
 def check(args, root):
     fixture = args.reference / 'tools/wtime-aot/fixtures/image_filter.wat'
     source = root / 'driver.c'
     source.write_text(DRIVER_C)
     driver = root / 'driver'
     subprocess.run(['cc', '-O2', source, '-ldl', '-o', driver], check=True)
+    check_parallel(args, root, driver)
     check_heap(args, root, driver)
     widths = [*range(132), 255, 256, 257, 1024, 4096, 4097, 65536]
     commands = ''.join(f'run {n:x}\n' for n in widths)
