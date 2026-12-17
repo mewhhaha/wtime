@@ -39,9 +39,12 @@ def check_windows_permissions(cache):
         $ErrorActionPreference = 'Stop'
         $uid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
         $sid = [System.Security.Principal.SecurityIdentifier]
-        $items = @(Get-Item -LiteralPath $env:WT_CHECK_CACHE) + @(Get-ChildItem -Force -LiteralPath $env:WT_CHECK_CACHE)
+        # Windows PowerShell can inherit the runner's PowerShell Core module
+        # path. Use the framework ACL reader directly, without Get-Acl autoload.
+        $directory = [System.IO.DirectoryInfo]::new($env:WT_CHECK_CACHE)
+        $items = @($directory) + $directory.GetFileSystemInfos()
         foreach ($item in $items) {
-            $acl = Get-Acl -LiteralPath $item.FullName
+            $acl = $item.GetAccessControl()
             if (!$acl.AreAccessRulesProtected -or $acl.GetOwner($sid) -ne $uid) { throw $item.FullName }
             $rules = $acl.GetAccessRules($true, $true, $sid)
             if (!$rules.Count) { throw $item.FullName }
