@@ -13,4 +13,9 @@ __pycache__/
 !tests/fixtures/component/*.wasm
 !tests/fixtures/component/async/*.wasm
 !tests/fixtures/aot/c/*.wasm
-!tests/fixtures/aot/graph_bfs.wasm
+!tests/fixtures/aot/*.wasm
+
+# Local runtime state and build outputs from earlier checkouts
+/store/
+/target/
+/tools/**/target/
