@@ -1,7 +1,7 @@
 namespace wosapi;
 
 // Slots shared by the cross-linker and the trusted platform adapters.
-let DARWIN: const u8[:][55] = [
+let DARWIN: const u8[:][62] = [
     "_openat",
     "_close",
     "_dup",
@@ -57,6 +57,13 @@ let DARWIN: const u8[:][55] = [
     "_setsockopt",
     "_sendto",
     "_recvfrom",
+    "_DNSServiceGetAddrInfo",
+    "_DNSServiceRefSockFD",
+    "_DNSServiceProcessResult",
+    "_DNSServiceRefDeallocate",
+    "_calloc",
+    "_free",
+    "_memcpy",
 ];
 let DARWIN_openat: i64 = 0;
 let DARWIN_close: i64 = 1;
@@ -87,7 +94,7 @@ let DARWIN_dispatch_semaphore_wait: i64 = 24;
 let DARWIN_dispatch_semaphore_signal: i64 = 25;
 let DARWIN_dispatch_release: i64 = 26;
 
-let WINDOWS: const u8[:][56] = [
+let WINDOWS: const u8[:][64] = [
     "CreateFileW",
     "CloseHandle",
     "DuplicateHandle",
@@ -144,6 +151,14 @@ let WINDOWS: const u8[:][56] = [
     "setsockopt",
     "sendto",
     "recvfrom",
+    "GetAddrInfoExW",
+    "GetAddrInfoExOverlappedResult",
+    "GetAddrInfoExCancel",
+    "FreeAddrInfoExW",
+    "CreateEventW",
+    "VirtualAlloc",
+    "VirtualFree",
+    "RtlMoveMemory",
 ];
 let WINDOWS_CreateFileW: i64 = 0;
 let WINDOWS_CloseHandle: i64 = 1;
@@ -241,3 +256,22 @@ let WINDOWS_recvfrom: i64 = 55;
 
 // WASI poll records carry a signed 32-bit descriptor on all hosts.
 let SOCKET_TAG: i64 = 0x40000000;
+
+let DARWIN_DNSServiceGetAddrInfo: i64 = 55;
+let DARWIN_DNSServiceRefSockFD: i64 = 56;
+let DARWIN_DNSServiceProcessResult: i64 = 57;
+let DARWIN_DNSServiceRefDeallocate: i64 = 58;
+let DARWIN_calloc: i64 = 59;
+let DARWIN_free: i64 = 60;
+let DARWIN_memcpy: i64 = 61;
+
+let WINDOWS_GetAddrInfoExW: i64 = 56;
+let WINDOWS_GetAddrInfoExOverlappedResult: i64 = 57;
+let WINDOWS_GetAddrInfoExCancel: i64 = 58;
+let WINDOWS_FreeAddrInfoExW: i64 = 59;
+let WINDOWS_CreateEventW: i64 = 60;
+let WINDOWS_VirtualAlloc: i64 = 61;
+let WINDOWS_VirtualFree: i64 = 62;
+let WINDOWS_RtlMoveMemory: i64 = 63;
+
+let DNS_EVENT: i64 = 0x20000000;

@@ -103,11 +103,17 @@ struct Resolver {
     error: u64 = 0,
 }
 
+fn add_address(r: Resolver&, ip: ResolvedAddress) {
+    if r.answers.len >= 32 { return; }
+    for old in r.answers { if old.addr[..24] == ip.addr[..24] { return; } }
+    r.answers.push(ip);
+}
+
 struct DnsCandidate {
     name: u8[..253] = "",
 }
 
-enum DnsPhase { Service, ResolveWrite, ResolveRead, Begin, Send, Datagram, Connect, Write, Length, Read, Done }
+enum DnsPhase { System, Service, ResolveWrite, ResolveRead, Begin, Send, Datagram, Connect, Write, Length, Read, Done }
 
 enum NameSource { Missing, Files, Resolve, Dns }
 
@@ -118,6 +124,10 @@ struct NameService {
 }
 
 struct DnsLookup {
+    // Desktop system resolvers keep an OS-owned operation until completion
+    // or cancellation. The record itself can move while a lookup is live.
+    system_state: i64 = 0,
+    system_ref: i64 = 0,
     token: u64 = 0,
     host: u8[..254] = "",
     services: NameService[..32] = [],

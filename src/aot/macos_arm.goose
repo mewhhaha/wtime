@@ -41,6 +41,40 @@ fn embedding_arm_prefix(host: A64Asm&, object: EmbeddingObject&) {
     embedding_calls(m,object);
 }
 
+// DNSServiceGetAddrInfoReply supplies the address in x5 and context in
+// x7. Keep this leaf independent of the guest stack and linear memory.
+fn mac_dns_reply(a: A64Asm&) {
+    let end = a64_new_label(a);
+    a64_str64_uoff(a,1,7,8);
+    a64_mov_rr(a,false,3,3);
+    a64_cmp(a,3,31,1,end);
+    a64_mov_imm64(a,9,2);
+    a64_and(a,false,9,1,9);
+    a64_cmp(a,9,31,0,end);
+    a64_cmp(a,5,31,0,end);
+    a64_ldr64_uoff(a,10,7,0);
+    a64_mov_imm64(a,9,32);
+    a64_cmp(a,10,9,2,end);
+    a64_add_imm(a,true,10,10,1);
+    a64_str64_uoff(a,10,7,0);
+    a64_mov_imm64(a,9,5);
+    a64_lslv(a,true,10,10,9);
+    a64_add_rr(a,true,7,7,10);
+    for off in 2 {
+        a64_ldr64_uoff(a,10,5,(off*8) as u32);
+        a64_str64_uoff(a,10,7,(off*8) as u32);
+    }
+    a64_emit(a,0x394000aa); // ldrb w10,[x5] (sa_len)
+    a64_mov_imm64(a,9,28);
+    a64_cmp(a,10,9,3,end);
+    a64_ldr64_uoff(a,10,5,16);
+    a64_str64_uoff(a,10,7,16);
+    a64_emit(a,0xb94018aa); // ldr w10,[x5,#24]
+    a64_emit(a,0xb90018ea); // str w10,[x7,#24]
+    a64_bind(a,end);
+    a64_ret(a);
+}
+
 fn tool_prefix(a: A64Asm&, m: ToolImports&) {
     m.arm = true;
     m.names.append("\x00_main\x00");
@@ -63,8 +97,16 @@ fn tool_prefix(a: A64Asm&, m: ToolImports&) {
             // Variadic arguments on Apple Silicon travel on the stack.
             if i == wosapi::DARWIN_openat { a64_str64_uoff(a,3,31,0); }
             if i == wosapi::DARWIN_fcntl || i == wosapi::DARWIN_ioctl { a64_str64_uoff(a,2,31,0); }
+            if i == wosapi::DARWIN_DNSServiceGetAddrInfo {
+                let schedule = a64_new_label(a);
+                a64_emit(a,0x10000045); // adr x5,.+8
+                a64_b(a,schedule);
+                mac_dns_reply(a);
+                a64_bind(a,schedule);
+            }
             mac_call(a,m,name);
-            let wide = (i >= wosapi::DARWIN_dispatch_semaphore_create && i <= wosapi::DARWIN_dispatch_release) || i == wosapi::DARWIN_pread || i == wosapi::DARWIN_pwrite || i == wosapi::DARWIN_lseek ||
+            let wide = i == wosapi::DARWIN_calloc || i == wosapi::DARWIN_memcpy ||
+                       (i >= wosapi::DARWIN_dispatch_semaphore_create && i <= wosapi::DARWIN_dispatch_release) || i == wosapi::DARWIN_pread || i == wosapi::DARWIN_pwrite || i == wosapi::DARWIN_lseek ||
                        i == wosapi::DARWIN_sendto || i == wosapi::DARWIN_recvfrom ||
                        i == wosapi::DARWIN_write || i == wosapi::DARWIN_readlinkat || i == wosapi::DARWIN_getdirentries64;
             a64_b(a,if wide { result } else { integer });

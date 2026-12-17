@@ -17,6 +17,8 @@ import wasi.filesystem;
 import wasi.context;
 import wasi.preview2;
 import wasi.sockets;
+import wasi.name_service;
+import wasi.resolver;
 import wasi.net_types;
 import wasi.http_fields;
 import dictionary;
@@ -295,8 +297,34 @@ fn async_dns(port: i64) {
     wwasi::close_sockets(ctx);
 }
 
+// Bypass the literal "localhost" shortcut for this check only. Verify
+// that the platform resolver runs, and that cancellation releases its
+// operation even when another lookup is active.
+fn system_names() {
+    var ctx = wwasi::Preview2 {};
+    var denied = wwasi::Resolver {};
+    ctx.allow_loopback = true;
+    assert(wwasi::resolve_name(ctx,"alias.test",denied) == 1);
+    var storage: u8[>..] = [];
+    var retained = wwasi::DnsLookup {};
+    wwasi::system_plan("localhost",retained,clock_ns()+3000000000);
+    let _ = wwasi::dns_step(retained,storage,0);
+    for _ in 4 {
+        var q = wwasi::DnsLookup {};
+        wwasi::system_plan("localhost",q,clock_ns()+3000000000);
+        let _ = wwasi::dns_step(q,storage,0);
+        wwasi::dns_close(q);
+        assert(q.tcp == -1 && q.udp == -1 && q.system_state == 0 && q.system_ref == 0);
+    }
+    var r = wwasi::Resolver {};
+    wwasi::dns_wait(retained,r);
+    assert(r.answers.len > 0);
+    for ip in r.answers { assert(wwasi::net_allowed(ctx,ip.addr)); }
+}
+
 fn main() {
     let argv = args();
+    if argv.len == 2 && argv[1] == "system-dns" { system_names(); return; }
     if argv.len == 3 && argv[1] == "dns" {
         let dns_port, valid = parse_int(argv[2]);
         assert(valid);

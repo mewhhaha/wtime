@@ -5,6 +5,7 @@ import os;
 import json;
 import wasi.context;
 import wasi.native;
+import wasi.system_lookup;
 
 fn dns_lower(b: u8) -> u8 {
     if b >= 'A' && b <= 'Z' { return b+32; }
@@ -15,12 +16,6 @@ fn dns_equal(a: const u8[:], b: const u8[:]) -> bool {
     if a.len != b.len { return false; }
     for i in a.len { if dns_lower(a[i]) != dns_lower(b[i]) { return false; } }
     return true;
-}
-
-fn add_address(r: Resolver&, ip: ResolvedAddress) {
-    if r.answers.len >= 32 { return; }
-    for old in r.answers { if old.addr[..24] == ip.addr[..24] { return; } }
-    r.answers.push(ip);
 }
 
 let NS_SUCCESS: u8 = 1;
@@ -105,6 +100,11 @@ fn system_plan(host: const u8[:], q: DnsLookup&, deadline: i64) {
     q.deadline = if deadline < budget { deadline } else { budget };
     if host.len == 0 || host.len > 254 || host == "." { q.phase = DnsPhase.Done; return; }
     q.host.append(host);
+    if SYSTEM_LOOKUP {
+        q.phase = DnsPhase.System;
+        q.until = q.deadline;
+        return;
+    }
     var config: u8[>..] = [];
     if !read_file("/etc/nsswitch.conf",config) || config.len > 65536 { config.clear(); }
     service_order(config,q);
@@ -112,6 +112,7 @@ fn system_plan(host: const u8[:], q: DnsLookup&, deadline: i64) {
 }
 
 fn dns_close(q: DnsLookup&) {
+    if q.system_state != 0 { system_lookup_close(q); }
     if q.tcp >= 0 { let _ = native_ctl(q.tcp,0,0); q.tcp = -1; }
     if q.udp >= 0 { let _ = native_ctl(q.udp,0,0); q.udp = -1; }
 }

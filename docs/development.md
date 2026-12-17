@@ -124,6 +124,15 @@ build. Link the objects on Mac and run
 `python3 -B scripts/check_desktop_network.py <output-directory>`.
 The Windows comparison under Wine accepts `--wine`.
 
+After checking the network grant, the desktop resolver starts a Winsock
+`GetAddrInfoExW` request with an event on Windows or a
+`DNSServiceGetAddrInfo` request with a pollable socket on Mac. Each
+outstanding lookup owns its result storage. Cancellation retires that
+lookup and leaves other requests active. The network check exercises
+the system resolver with a local name, keeps one lookup alive across
+four cancellations, and uses a separate local DNS server for delayed
+and concurrent replies. It needs no public DNS service.
+
 Both desktop builds also include `wtime-wasi-run` and `wtime-run`.
 Their private host maps native Store ABI 5 code and provides the import
 callbacks, memory growth, guest stack switching, exception handling,

@@ -7,6 +7,7 @@ import wasi.context;
 import wasi.native;
 import wasi.socket_io;
 import wasi.name_service;
+import wasi.system_lookup;
 
 fn numeric_ipv4(text: const u8[:], out: u8[:]) -> bool {
     var start: i64 = 0;
@@ -260,6 +261,12 @@ fn dns_step(q: DnsLookup&, tcp_data: u8[>..]&, slot: i64) -> bool {
     for _ in 32 {
         let now = clock_ns();
         if q.phase == DnsPhase.Done || now >= q.deadline {
+            dns_close(q);
+            q.phase = DnsPhase.Done;
+            return true;
+        }
+        if q.phase == DnsPhase.System {
+            if !system_lookup_step(q) { return false; }
             dns_close(q);
             q.phase = DnsPhase.Done;
             return true;

@@ -22,6 +22,40 @@ fn embedding_x64_prefix(host: X64Asm&, object: EmbeddingObject&) {
     embedding_calls(m,object);
 }
 
+// DNSServiceGetAddrInfoReply receives the context as its eighth argument.
+// Retain only successful additions. The returned sockaddr belongs to the
+// DNS service and must be copied before the callback returns.
+fn mac_dns_reply(a: X64Asm&) {
+    let end = x64_new_label(a);
+    x64_mov_rm(a,true,RDI,RSP,16);
+    x64_mov_mr(a,false,RDI,8,RSI);
+    x64_test_rr(a,false,RCX,RCX);
+    x64_jcc(a,CC_NE,end);
+    x64_test_ri(a,false,RSI,2);
+    x64_jcc(a,CC_E,end);
+    x64_test_rr(a,true,R9,R9);
+    x64_jcc(a,CC_E,end);
+    x64_mov_rm(a,true,RAX,RDI,0);
+    x64_cmp_ri(a,true,RAX,32);
+    x64_jcc(a,CC_AE,end);
+    x64_add_ri(a,true,RAX,1);
+    x64_mov_mr(a,true,RDI,0,RAX);
+    x64_shift_imm(a,true,4,RAX,5);
+    x64_add_rr(a,true,RDI,RAX);
+    x64_movdqu_rm(a,0,R9,0);
+    x64_movdqu_mr(a,RDI,0,0);
+    x64_mov_rm(a,false,RAX,R9,0);
+    x64_alu_ri(a,false,4,RAX,255);
+    x64_cmp_ri(a,false,RAX,28);
+    x64_jcc(a,CC_B,end);
+    x64_mov_rm(a,true,RAX,R9,16);
+    x64_mov_mr(a,true,RDI,16,RAX);
+    x64_mov_rm(a,false,RAX,R9,24);
+    x64_mov_mr(a,false,RDI,24,RAX);
+    x64_bind(a,end);
+    x64_ret(a);
+}
+
 fn tool_prefix(a: X64Asm&, m: ToolImports&) {
     m.names.append("\x00_main\x00");
     // Preserve all registers a system call would keep live. The internal
@@ -58,10 +92,23 @@ fn tool_prefix(a: X64Asm&, m: ToolImports&) {
             x64_cmp_ri(a,true,R10,i as i32);
             x64_jcc(a,CC_NE,next);
             x64_xor_rr(a,false,RAX,RAX);
-            if i == wosapi::DARWIN_fstat { mac_call(a,m,"_fstat$INODE64"); }
+            if i == wosapi::DARWIN_DNSServiceGetAddrInfo {
+                let callback = x64_new_label(a);
+                x64_lea_rip(a,R9,0,callback);
+                x64_mov_rm(a,true,RAX,R11,48);
+                x64_sub_ri(a,true,RSP,16);
+                x64_mov_mr(a,true,RSP,0,RAX);
+                mac_call(a,m,name);
+                x64_add_ri(a,true,RSP,16);
+                x64_jmp(a,integer);
+                x64_bind(a,callback);
+                mac_dns_reply(a);
+            }
+            else if i == wosapi::DARWIN_fstat { mac_call(a,m,"_fstat$INODE64"); }
             else if i == wosapi::DARWIN_fstatat { mac_call(a,m,"_fstatat$INODE64"); }
             else { mac_call(a,m,name); }
-            let wide = (i >= wosapi::DARWIN_dispatch_semaphore_create && i <= wosapi::DARWIN_dispatch_release) || i == wosapi::DARWIN_pread || i == wosapi::DARWIN_pwrite || i == wosapi::DARWIN_lseek ||
+            let wide = i == wosapi::DARWIN_calloc || i == wosapi::DARWIN_memcpy ||
+                       (i >= wosapi::DARWIN_dispatch_semaphore_create && i <= wosapi::DARWIN_dispatch_release) || i == wosapi::DARWIN_pread || i == wosapi::DARWIN_pwrite || i == wosapi::DARWIN_lseek ||
                        i == wosapi::DARWIN_sendto || i == wosapi::DARWIN_recvfrom ||
                        i == wosapi::DARWIN_write || i == wosapi::DARWIN_readlinkat || i == wosapi::DARWIN_getdirentries64;
             x64_jmp(a,if wide { result } else { integer });

@@ -223,7 +223,7 @@ fn win_dispatch(a: X64Asm&, w: ToolImports&) {
             let next = x64_new_label(a);
             x64_cmp_ri(a,true,RDI,i as i32);
             x64_jcc(a,CC_NE,next);
-            let lib: u8 = if i >= wosapi::WINDOWS_WSAStartup { 4 }
+            let lib: u8 = if i >= wosapi::WINDOWS_WSAStartup && i <= wosapi::WINDOWS_FreeAddrInfoExW { 4 }
                           else if i >= wosapi::NTDLL && i < wosapi::NTDLL_END { 3 }
                           else { 0 };
             win_call(a,w,name,lib);
