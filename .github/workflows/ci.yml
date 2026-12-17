@@ -83,6 +83,7 @@ jobs:
           python3 -B tools/checks/differential.py --target build/wtime-probe --output build/differential
 
   linux-runtime:
+    needs: typecheck
     name: CLI, embedding and interpreter comparisons
     runs-on: ubuntu-24.04
     steps:
@@ -211,6 +212,7 @@ jobs:
             --wtime-aot "$HOME/.local/opt/prev-wtime/wtime-aot"
 
   linux-http:
+    needs: typecheck
     name: HTTP, threads and precompiled commands
     runs-on: ubuntu-24.04
     steps:
@@ -306,6 +308,7 @@ jobs:
           python3 -B scripts/check_reports.py --locked --jobs 3
 
   linux-matrix:
+    needs: typecheck
     name: AOT trace generation and mitigation checks
     runs-on: ubuntu-24.04
     steps:
@@ -369,6 +372,7 @@ jobs:
           retention-days: 1
 
   linux-native:
+    needs: typecheck
     name: Standalone execution, x64 CPU features and caching
     runs-on: ubuntu-24.04
     steps:
@@ -443,6 +447,7 @@ jobs:
             --oracle "$reference/target/debug/wtime-aot" --aot build/wtime-aot --runner build/wtime-run
 
   linux-c-api:
+    needs: typecheck
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_DEV_INCREMENTAL: "false"
@@ -534,7 +539,12 @@ jobs:
       - *wabt
       - &llvm
         name: Install LLVM for ARM64 checks and cross-platform C libraries
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends llvm lld
+        run: |
+          # Some runner images already provide the full LLVM tool suite.
+          if ! command -v llvm-mc || ! command -v llvm-ar || ! command -v llvm-dlltool || ! command -v lld-link; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends llvm lld
+          fi
       - run: |
           goosew src/test_store_compile.goose --target wasm-direct --wasm-memory64 --wasm-max-pages 1048576 -O2 -o compiler.wasm
           "$HOME/.local/opt/prev-wtime/wtime-aot" compiler.wasm --backend x64 -o compiler.elf
@@ -672,6 +682,12 @@ jobs:
         with:
           name: ci-tools-${{ env.TARGET }}
           path: images
+      - name: Check Windows Store cache ownership, permissions and recovery
+        env:
+          PYTHONUTF8: "1"
+          PYTHONDONTWRITEBYTECODE: "1"
+        if: runner.os == 'Windows'
+        run: python -B scripts/check_store_cache.py --commands-only reference/tools/wtime-component-host/target/debug/wtime-run.exe images/wtime-run.exe
       - name: Build the reference C library
         if: env.TARGET != 'x86_64-linux'
         run: cargo +1.99.0 build --locked --manifest-path reference/tools/wtime-c-api/Cargo.toml
@@ -718,7 +734,6 @@ jobs:
           cargo +1.99.0 build --locked --manifest-path reference/tools/wtime-aot/Cargo.toml --bin wtime-aot
           python -B scripts/check_desktop_aot.py --oracle reference/tools/wtime-aot/target/debug/wtime-aot.exe --aot "images/wtime-aot.exe"
           python -B scripts/check_arm_runner.py reference/tools/wtime-component-host/target/debug/wtime-run.exe images/wtime-run.exe images --desktop ${{ env.TARGET }}
-          python -B scripts/check_store_cache.py --commands-only reference/tools/wtime-component-host/target/debug/wtime-run.exe images/wtime-run.exe
       - name: Link and compare native Mac tools
         if: endsWith(env.TARGET, '-macos')
         env:
