@@ -225,7 +225,15 @@ fn regressions(raw: const u8[:], udp: bool, port: i64) {
         let sender = inst.children[other.first+1];
         let _ = call(sockets, check, [sender], 0);
         if call(sockets, send, [sender, packets], 0).bits != 1 { exit(1); }
-        let incoming = call(sockets, receive, [inst.children[fresh.first], word(1)], 0);
+        // A successful send only queues the packet. Wait on the new
+        // stream before reading it, including on asynchronous loopback.
+        // The UDP fixture imports sockets but does not import wasi:io/poll.
+        let receiver = inst.children[fresh.first];
+        let readable = call(sockets, "[method]incoming-datagram-stream.subscribe", [receiver], -1);
+        var result = wcomp::ComponentVal {};
+        success(wwasi::p2_poll(ctx, store, inst, wwasi::P2_BLOCK, readable, result, false));
+        drop(ctx.pollable, readable);
+        let incoming = call(sockets, receive, [receiver, word(1)], 0);
         if incoming.length != 1 { print("datagram lost after disconnect"); exit(1); }
         let record = inst.children[incoming.first];
         if wcomp::byte_contents(inst, inst.children[record.first]) != "from-peer2" { exit(1); }
