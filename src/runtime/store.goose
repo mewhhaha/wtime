@@ -23,19 +23,20 @@ fn eng_mod_slice(eng: const Engine&, mod_id: i64, sp: wtype::Span) -> const u8[:
 
 // The pool and per-body metadata use the same indices in both compile paths.
 fn register_body(eng: Engine&, body: wdec::FunctionBodyRec) {
-    var has_loop_or_call = false;
+    var register_candidate = false;
     // A loop or ordinary call ends the side-effect-free entry path.
     var has_entry_tail = false;
     for ip in body.insns_start..body.insns_start+body.insns_len {
         let op = eng.pool.insns[ip].opcode;
-        if op == 0x03 || op == 0x10 { has_loop_or_call = true; break; }
+        if op == 0x0E { register_candidate = true; }
+        if op == 0x03 || op == 0x10 { register_candidate = true; break; }
         if op == 0x12 || op == 0x15 { has_entry_tail = true; }
     }
     var i32_locals = body.locals_len > 0;
     for i in body.locals_len {
         if eng.pool.local_types[body.locals_start+i].kind != wtype::ValKind.I32 { i32_locals = false; break; }
     }
-    eng.fast_fns.push(FastFunction { i32_locals: i32_locals, has_loop_or_call: has_loop_or_call, has_entry_tail: has_entry_tail, .. });
+    eng.fast_fns.push(FastFunction { i32_locals: i32_locals, register_candidate: register_candidate, has_entry_tail: has_entry_tail, .. });
 }
 
 fn frame_body(eng: const Engine&, s: const Store&, frame: CallFrame) -> i64 {

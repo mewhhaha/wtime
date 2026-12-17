@@ -176,7 +176,7 @@ struct FastFunction {
     nlocals: i64 = 0,
     nresults: i64 = 0,
     res_kind: u8 = 0,
-    has_loop_or_call: bool = false,
+    register_candidate: bool = false,
     has_entry_tail: bool = false,
     i32_locals: bool = false,
 }

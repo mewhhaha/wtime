@@ -360,6 +360,10 @@ fn pop_active_frame(s: Store&) {
 
 // ---- Helper: branch to relative label depth ----
 
+fn table_depth(eng: const Engine&, ins: const wdec::Instruction&, selector: i64) -> i64 {
+    return if selector < wdec::pool_len(ins) { eng.pool.u32_pool[ins.pool_start+selector] } else { ins.b };
+}
+
 fn do_branch(s: Store&, frame_idx: i64, depth: i64) {
     let f = s.frames[frame_idx];
     let target_lbl_idx = s.labels.len - 1 - depth;
@@ -1042,7 +1046,7 @@ fn invoke_inner<H>(eng: Engine&, s: Store&, func_addr: u32, args: const wtype::V
         let counters = s.perf;
         if counters && args.len > 0 { counter_add(counters.argument_allocations,1); }
         if !s.cursor_request.pending && s.perf == null &&
-            eng.fast_fns[eng.modules[fi0.mod_id].bodies_start + fi0.local_idx].has_loop_or_call {
+            eng.fast_fns[eng.modules[fi0.mod_id].bodies_start + fi0.local_idx].register_candidate {
             let outcome, handled = fast_try_invoke(eng, s, fi0, args, -1, H);
             if handled { return outcome; }
         }
@@ -1432,6 +1436,31 @@ fn run_tail_blocks(eng: Engine&, s: Store&, fi: i64, base: i64, capacity: i64&) 
     }
 }
 
+// Consecutive empty blocks share a stack height and consecutive opening
+// PCs. A switch can discard most of them before anything observes them.
+struct BlockRun {
+    first: i64 = 0,
+    height: i64 = 0,
+    count: i64 = 0,
+}
+
+fn exit_blocks(eng: const Engine&, s: Store&, fi: i64, run: BlockRun&, depth: i64) -> i64 {
+    run.count -= depth+1;
+    let bi = frame_body(eng,s,s.frames[fi]);
+    if s.stack.len != run.height { s.stack.resize(run.height,wtype::Value {}); }
+    return control_end(eng,bi,run.first+run.count)+1;
+}
+
+fn publish_blocks(eng: const Engine&, s: Store&, fi: i64, run: BlockRun&) {
+    if run.count == 0 { return; }
+    let bi = frame_body(eng,s,s.frames[fi]);
+    for ip in run.first..run.first+run.count {
+        s.labels.push(LabelFrame { opcode: 0x02, stack_height: run.height, arity: 0,
+            target_ip: control_end(eng,bi,ip), open_ip: ip });
+    }
+    run.count = 0;
+}
+
 // Stay in one frame until an instruction needs the full dispatcher.
 // The caller excludes fuel, budgets, scheduling, counters and cursor stops.
 // A failing load or store has consumed its operands. Leave pc at that
@@ -1439,6 +1468,8 @@ fn run_tail_blocks(eng: Engine&, s: Store&, fi: i64, base: i64, capacity: i64&) 
 fn run_operands(eng: Engine&, s: Store&, fi: i64, base: i64, capacity: i64&) -> wtype::Error {
     let locals = s.frames[fi].locals_base;
     let inst = s.frames[fi].inst_id;
+    var run = BlockRun {};
+    var failure = wtype::err_ok();
     var pc = s.frames[fi].ip;
     while s.stack.len <= s.limits.max_stack_height {
         let op = eng.pool.insns[pc].opcode;
@@ -1456,22 +1487,32 @@ fn run_operands(eng: Engine&, s: Store&, fi: i64, base: i64, capacity: i64&) -> 
             }
             if (next == 0x28 || next == 0x20) && s.limits.max_stack_height-s.stack.len >= 2 {
                 let last = eng.pool.insns[pc+2].opcode;
-                let load = next == 0x28 && last == 0x21;
+                let load = next == 0x28 && (last == 0x21 || last == 0x0e);
                 if load || (next == 0x20 && last == 0x36) {
                     let access = pc + (if load { 1 } else { 2 });
                     let addr = store_inst_mem(s,inst,eng.pool.insns[access].b);
                     let wide = s.mems[addr].ty.index_type == wtype::IndexType.I64;
                     let ea,ok = mem_effective_addr(s.locals[index].lo,eng.pool.insns[access].u64_val,wide);
                     if ok {
-                        var err = wtype::err_ok();
                         if load {
                             let word,e = mem_load_u32(s,addr,ea);
-                            err = e;
-                            if wtype::err_is_ok(err) { s.locals[locals+eng.pool.insns[pc+2].a] = wtype::val_u32(word); }
+                            if !wtype::err_is_ok(e) { pc = access; failure = e; break; }
+                            if last == 0x0e {
+                                // Dispatch a loaded selector directly when its label is
+                                // still pending. Otherwise hand the value to br_table.
+                                capacity = retained_capacity(capacity,s.stack.len-base+1);
+                                pc += 2;
+                                let depth = table_depth(eng,eng.pool.insns[pc],word as i64);
+                                if depth < run.count {
+                                    pc = exit_blocks(eng,s,fi,run,depth);
+                                } else { s.stack.push(wtype::val_u32(word)); }
+                                continue;
+                            }
+                            s.locals[locals+eng.pool.insns[pc+2].a] = wtype::val_u32(word);
                         } else {
-                            err = mem_store_u32(s,addr,ea,s.locals[locals+eng.pool.insns[pc+1].a].lo as! u32);
+                            let err = mem_store_u32(s,addr,ea,s.locals[locals+eng.pool.insns[pc+1].a].lo as! u32);
+                            if !wtype::err_is_ok(err) { pc = access; failure = err; break; }
                         }
-                        if !wtype::err_is_ok(err) { s.frames[fi].ip = access; return err; }
                         capacity = retained_capacity(capacity,s.stack.len-base+1);
                         if !load { capacity = retained_capacity(capacity,s.stack.len-base+2); }
                         pc += 3;
@@ -1514,15 +1555,31 @@ fn run_operands(eng: Engine&, s: Store&, fi: i64, base: i64, capacity: i64&) -> 
             exec_compare(s,op);
         } else if op >= 0x28 && op <= 0x3e {
             let e = exec_memory(s,inst,eng.pool.insns[pc]);
-            if !wtype::err_is_ok(e) { s.frames[fi].ip = pc; return e; }
+            if !wtype::err_is_ok(e) { failure = e; break; }
         } else if op == 0xfd00 || op == 0xfd0b {
             let e = exec_simd(s,inst,eng.pool.insns[pc]);
-            if !wtype::err_is_ok(e) { s.frames[fi].ip = pc; return e; }
-        } else if op == 0x02 && eng.pool.insns[pc+1].opcode != 0x03 && remaining_labels(s) > 0 {
-            // Keep nested block dispatch in this frame. A block enclosing
-            // a loop must still visit the register loop compiler.
+            if !wtype::err_is_ok(e) { failure = e; break; }
+        } else if op == 0x02 && eng.pool.insns[pc+1].opcode != 0x03 {
+            publish_blocks(eng,s,fi,run);
+            let room = remaining_labels(s);
+            if room < 1 { break; }
             let bi = frame_body(eng,s,s.frames[fi]);
             ensure_controls(eng,bi);
+            // Leave a block enclosing a loop to the register loop compiler.
+            let first = pc;
+            while pc-first < room && eng.pool.insns[pc].opcode == 0x02 &&
+                eng.pool.insns[pc].imm_kind != wdec::IMM_BLOCK_TYPE &&
+                eng.pool.insns[pc].u64_val as! i64 == -64 && eng.pool.insns[pc+1].opcode != 0x03 {
+                pc += 1;
+            }
+            if pc > first {
+                run = BlockRun { first: first, height: s.stack.len, count: pc-first };
+                let peak = s.labels.len-s.frames[fi].labels_base-1+run.count;
+                var cap = s.frames[fi].label_capacity;
+                while cap < peak { cap = retained_capacity(cap,cap+1); }
+                s.frames[fi].label_capacity = cap;
+                continue;
+            }
             let pn,rn = block_param_result_counts(eng,s.frames[fi].mod_id,eng.pool.insns[pc]);
             s.frames[fi].label_capacity = retained_capacity(s.frames[fi].label_capacity,s.labels.len-s.frames[fi].labels_base);
             s.labels.push(LabelFrame { opcode: op, stack_height: s.stack.len-pn, arity: rn,
@@ -1538,19 +1595,29 @@ fn run_operands(eng: Engine&, s: Store&, fi: i64, base: i64, capacity: i64&) -> 
                     continue;
                 }
                 if op == 0x0e {
-                    depth = if selector < wdec::pool_len(ins) { eng.pool.u32_pool[ins.pool_start+selector] } else { ins.b };
+                    depth = table_depth(eng,ins,selector);
                 }
             }
+            if depth < run.count {
+                pc = exit_blocks(eng,s,fi,run,depth);
+                continue;
+            }
+            depth -= run.count;
             // Let the outer dispatcher handle function exits and back edges.
             let target = s.labels.len-1-depth;
             if target == s.frames[fi].labels_base || s.labels[target].opcode == 0x03 { break; }
             if op != 0x0c { let _ = s.stack.pop(); }
+            run.count = 0;
             do_branch(s,fi,depth);
             pc = s.frames[fi].ip;
             continue;
+        } else if op == 0x0b && run.count > 0 {
+            run.count -= 1;
         } else if op == 0x0b && s.labels.len-1 > s.frames[fi].labels_base {
             let _ = s.labels.pop();
-        } else if op == 0x04 && remaining_labels(s) > 0 {
+        } else if op == 0x04 {
+            publish_blocks(eng,s,fi,run);
+            if remaining_labels(s) < 1 { break; }
             let bi = frame_body(eng,s,s.frames[fi]);
             ensure_controls(eng,bi);
             let pn,rn = block_param_result_counts(eng,s.frames[fi].mod_id,eng.pool.insns[pc]);
@@ -1562,8 +1629,9 @@ fn run_operands(eng: Engine&, s: Store&, fi: i64, base: i64, capacity: i64&) -> 
         pc += 1;
         if s.stack.len-base > capacity { capacity = retained_capacity(capacity,s.stack.len-base); }
     }
+    publish_blocks(eng,s,fi,run);
     s.frames[fi].ip = pc;
-    return wtype::err_ok();
+    return failure;
 }
 
 // The dispatch loop is specialized for each host callback. Keep the
@@ -2236,12 +2304,7 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
         } else if op == 0x0E {
             // br_table
             let idx = wtype::val_as_u32(s.stack.pop()) as i64;
-            let depth: i64 = if idx < wdec::pool_len(ins) {
-                eng.pool.u32_pool[ins.pool_start + idx]
-            } else {
-                ins.b
-            };
-            do_branch(s, fi_idx, depth);
+            do_branch(s,fi_idx,table_depth(eng,ins,idx));
         } else if op == 0x0F {
             // return
             pop_active_frame(s);
@@ -2335,7 +2398,7 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
                     if quantum == 0 && !s.budget_active && !s.fuel_active && !s.cursor_request.pending
                         && s.perf == null && eng.fast_fns[bi].entry != -2
                         && (s.instances[cfi.inst_id].mems_len == 0 || (s.mems[0].is_flat0 && store_inst_mem(s,cfi.inst_id,0) == 0))
-                        && (eng.fast_fns[bi].has_loop_or_call || eng.pool.bodies[bi].insns_len >= 8) {
+                        && (eng.fast_fns[bi].register_candidate || eng.pool.bodies[bi].insns_len >= 8) {
                         let out,ran = fast_try_invoke(eng,s,cfi,[],arg_start,H);
                         handled = ran;
                         if ran {

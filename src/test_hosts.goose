@@ -619,7 +619,63 @@ fn mixed_register_calls() {
     check(deep.err.kind == wtype::ErrorKind.ResourceLimit && s.globals[g.addr].val == wtype::val_i32(4),"mixed depth limit");
 }
 
+// select branches with a payload to two result blocks or the function.
+// repeat targets a loop, mixed uses forward exits, empty has only a default.
+// fallback forces the stack interpreter with a floating-point conversion.
+fn branch_tables() {
+    var pool = wdec::Module {};
+    var eng = wrt::Engine { pool: pool, .. };
+    let _ = wrt::engine_init(eng,wtype::config_all_phase3());
+    var s = wrt::Store {};
+    wrt::store_init(s,eng);
+    let bytes: u8[300] = [0,97,115,109,1,0,0,0,1,6,1,96,1,127,1,127,3,8,7,0,0,0,0,0,0,0,5,3,1,0,
+        1,7,63,7,6,115,101,108,101,99,116,0,0,6,114,101,112,101,97,116,0,1,5,109,105,120,101,100,0,2,
+        5,101,109,112,116,121,0,3,8,102,97,108,108,98,97,99,107,0,4,6,108,111,97,100,101,100,0,5,5,103,
+        117,97,114,100,0,6,10,192,1,7,25,0,2,127,2,127,65,5,32,0,14,3,0,1,0,2,0,11,65,2,
+        106,11,65,3,106,11,30,1,1,127,2,64,3,64,32,1,65,1,106,33,1,32,0,65,1,107,34,0,14,1,
+        1,0,11,11,32,1,11,30,0,2,64,2,64,2,64,32,0,14,2,0,1,2,11,65,2,33,0,12,1,11,
+        32,0,13,0,11,32,0,11,22,0,2,127,65,6,32,0,13,0,65,7,106,32,0,14,0,1,11,65,2,106,
+        11,35,0,2,64,2,64,2,64,32,0,14,2,0,1,2,11,65,2,33,0,12,1,11,32,0,65,2,110,33,
+        0,11,32,0,178,168,11,25,0,2,64,2,64,32,0,40,2,0,14,1,0,1,11,65,9,33,0,11,32,0,
+        178,168,11,17,0,2,64,2,64,32,0,14,1,1,0,11,0,11,65,42,11,11,7,1,0,65,4,11,1,1];
+    let m = compile(eng,bytes);
+    let inst = instantiate(eng,s,m);
+    let inputs: i32[5] = [0,1,2,3,-1];
+    let selected: i32[5] = [10,8,10,5,5];
+    let mixed: i32[5] = [2,1,2,3,-1];
+    let fallback: i32[5] = [2,0,2,3,-1];
+    for pass in 0..2 {
+        if pass == 1 { s.quantum = 2; s.poll_interrupt = true; }
+        for name,idx in ["select","repeat","mixed","empty","fallback"] {
+            let f,_ = wrt::store_instance_export(s,inst,name);
+            for input,i in inputs {
+                let arg = if idx == 1 { i+1 } else { input as i64 };
+                let expected = if idx == 0 { selected[i] } else if idx == 1 { arg as i32 }
+                    else if idx == 2 { mixed[i] } else if idx == 3 { if i == 0 { 13 } else { 8 } }
+                    else { fallback[i] };
+                let out = wrt::invoke_func_with_host(eng,s,f.addr,[wtype::val_i32(arg as i32)]) { kind,id => wtype::err_ok() };
+                check(out.kind == wrt::OutcomeKind.Returned && s.last_results[out.results_start] == wtype::val_i32(expected),name);
+            }
+            check((eng.fast_fns[idx].entry >= 0) == (idx != 4),"branch table tier");
+        }
+        let loaded,_ = wrt::store_instance_export(s,inst,"loaded");
+        let checked,_ = wrt::store_instance_export(s,inst,"guard");
+        let invalid = wrt::invoke_func_with_host(eng,s,checked.addr,[wtype::val_i32(-1)]) { kind,id => wtype::err_ok() };
+        check(invalid.err.trap_code == wtype::TrapCode.Unreachable && eng.fast_fns[6].entry >= 0,"default arm trap");
+        let valid = wrt::invoke_func_with_host(eng,s,checked.addr,[wtype::val_i32(0)]) { kind,id => wtype::err_ok() };
+        check(valid.kind == wrt::OutcomeKind.Returned && s.last_results[valid.results_start] == wtype::val_i32(42),"recover after default trap");
+        let oob = wrt::invoke_func_with_host(eng,s,loaded.addr,[wtype::val_i32(65535)]) { kind,id => wtype::err_ok() };
+        check(oob.err.trap_code == wtype::TrapCode.MemoryOutOfBounds,"selector load trap");
+        for ptr in 0..2 {
+            let out = wrt::invoke_func_with_host(eng,s,loaded.addr,[wtype::val_i32((4*ptr) as i32)]) { kind,id => wtype::err_ok() };
+            let expected = if ptr == 0 { 9 } else { 4 };
+            check(out.kind == wrt::OutcomeKind.Returned && s.last_results[out.results_start] == wtype::val_i32(expected as i32),"loaded selector");
+        }
+    }
+}
+
 fn main() {
+    branch_tables();
     mixed_register_calls();
     old_packed_pages();
     if args().len > 1 { memory_boundaries(); retired_slots(); memory_limits(args()[1]); }

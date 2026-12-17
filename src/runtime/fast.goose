@@ -84,6 +84,8 @@ let FOP_LOAD_ADD_STEP32: u8 = 65; // self-loop: regs[a] += mem0[regs[b]]; regs[b
 let FOP_CALL1_SUB_IMM: u8 = 66; // a=dst, b=src, c=caller_nregs|(imm<<6), aux=callee_entry_ip (skips next slot on return)
 let FOP_GLOBAL_GET: u8 = 67;
 let FOP_GLOBAL_SET: u8 = 68;
+let FOP_BR_TABLE: u8 = 69;
+let FOP_UNREACHABLE: u8 = 70;
 
 // Cache module indices only. The same code may run against several
 // instances with distinct local globals or aliased imports.
@@ -159,6 +161,8 @@ struct LowerBlock {
     temp_base: i64 = 0,
     start_ip: i64 = 0,
     else_fixup: i64 = -1,
+    then_exit: i64 = -1,
+    exit_head: i64 = -1,
 }
 
 struct CallPatch {
@@ -311,12 +315,36 @@ fn fast_compile_body(
     return true;
 }
 
+// Loop headers are known immediately. Thread unresolved forward edges
+// through the spare target field until the matching end. Zero ends the list.
+fn fast_edge(eng: Engine&, target: LowerBlock&, op: u8, a: i64) {
+    var dest = target.start_ip;
+    if target.opcode != 0x03 {
+        dest = target.exit_head+1;
+        target.exit_head = eng.fast_code.len;
+    }
+    eng.fast_code.push(fpack(op,a,0,0,dest));
+}
+
+fn fast_resolve_edges(eng: Engine&, blk: LowerBlock) {
+    var site = blk.exit_head;
+    while site >= 0 {
+        let prev = ((eng.fast_code[site] >> 44) as i64)-1;
+        fpatch_aux(eng.fast_code,site,eng.fast_code.len);
+        site = prev;
+    }
+}
+
+// Simple loop types have no parameters, even when they return a value.
+fn fast_label_reg(blk: LowerBlock) -> i64 {
+    return if blk.opcode == 0x03 { -1 } else { blk.res_reg };
+}
+
 fn fast_lower(eng: Engine&, me: ModuleEntry, g_bi: i64, total_locs: i64, nresults: i64,
     ins_start: i64, ins_end: i64, region: bool, call_patches: CallPatch[>..]&) -> i64 {
     let code_start = eng.fast_code.len;
     var vstack: VSlot[>..] = [];
     var blocks: LowerBlock[>..] = [];
-    var patches: i64[>..] = [];
     var next_temp = total_locs;
     var max_regs = total_locs;
 
@@ -336,7 +364,6 @@ fn fast_lower(eng: Engine&, me: ModuleEntry, g_bi: i64, total_locs: i64, nresult
         ..
     });
 
-    var exits: i64[>..] = [];
     var ip = ins_start;
     var ok_all = true;
     var needs_control = !region && eng.fast_fns[g_bi].control_start < 0;
@@ -407,8 +434,7 @@ fn fast_lower(eng: Engine&, me: ModuleEntry, g_bi: i64, total_locs: i64, nresult
                 let rv = vstack.pop();
                 fast_emit_store_to(eng, blk.res_reg, rv);
             }
-            if patches.len <= cur_b { patches.resize(cur_b + 1, -1); }
-            patches[cur_b] = eng.fast_code.len;
+            blocks[cur_b].then_exit = eng.fast_code.len;
             eng.fast_code.push(fpack(FOP_BR, 0, 0, 0, 0));
             if blk.else_fixup >= 0 {
                 fpatch_aux(eng.fast_code, blk.else_fixup, eng.fast_code.len);
@@ -423,13 +449,15 @@ fn fast_lower(eng: Engine&, me: ModuleEntry, g_bi: i64, total_locs: i64, nresult
             if blocks.len == 0 {
                 if nresults == 1 {
                     let rv = vstack.pop();
-                    if rv.kind != VK_CONST {
+                    if rv.kind != VK_CONST && blk.exit_head < 0 {
                         eng.fast_code.push(fpack(FOP_RET1, rv.reg, 0, 0, 0));
                     } else {
                         fast_emit_store_to(eng, blk.res_reg, rv);
+                        fast_resolve_edges(eng,blk);
                         eng.fast_code.push(fpack(FOP_RET1, blk.res_reg, 0, 0, 0));
                     }
                 } else {
+                    fast_resolve_edges(eng,blk);
                     eng.fast_code.push(fpack(FOP_RET0, 0, 0, 0, 0));
                 }
                 ip += 1;
@@ -442,17 +470,17 @@ fn fast_lower(eng: Engine&, me: ModuleEntry, g_bi: i64, total_locs: i64, nresult
             if blk.else_fixup >= 0 {
                 fpatch_aux(eng.fast_code, blk.else_fixup, eng.fast_code.len);
             }
-            if blocks.len < patches.len && patches[blocks.len] >= 0 {
+            fast_resolve_edges(eng,blk);
+            if blk.then_exit >= 0 {
                 // Only the matching end tells us if the then arm can
                 // return directly, without consulting an unexecuted map.
-                let at = patches[blocks.len];
+                let at = blk.then_exit;
                 if blocks.len == 1 && ip+2 == ins_end && blk.arity == nresults {
                     eng.fast_code[at] = if blk.arity == 1 { fpack(FOP_RET1,blk.res_reg,0,0,0) }
                         else { fpack(FOP_RET0,0,0,0,0) };
                 } else {
                     fpatch_aux(eng.fast_code,at,eng.fast_code.len);
                 }
-                patches[blocks.len] = -1;
             }
             vstack.resize(blk.stack_base, VSlot {});
             next_temp = blk.temp_base;
@@ -460,22 +488,52 @@ fn fast_lower(eng: Engine&, me: ModuleEntry, g_bi: i64, total_locs: i64, nresult
                 vstack.push(VSlot { kind: VK_TEMP, reg: blk.res_reg, .. });
             }
             ip += 1;
-        } else if region && op == 0x0C {
-            eng.fast_code.push(fpack(FOP_BR,0,0,0,code_start));
+        } else if op == 0x00 || (op >= 0x0C && op <= 0x0F) {
+            var selector: i64 = 0;
+            if op == 0x0D || op == 0x0E {
+                selector = fast_materialize(eng,vstack.pop(),next_temp,max_regs);
+            }
+            if op == 0x00 {
+                eng.fast_code.push(fpack(FOP_UNREACHABLE,0,0,0,0));
+            } else if op == 0x0E {
+                let count = wdec::pool_len(ins);
+                if eng.fast_code.len+count+2 >= 900000 { ok_all = false; break; }
+                // Validation guarantees the same argument types on every
+                // edge. Only the selected edge writes its result register.
+                var src: i64 = 0;
+                if fast_label_reg(blocks[cur_b-ins.b]) >= 0 {
+                    src = fast_materialize(eng,vstack.pop(),next_temp,max_regs);
+                }
+                eng.fast_code.push(fpack(FOP_BR_TABLE,selector,src,0,count));
+                for k in 0..count+1 {
+                    let depth = if k == count { ins.b } else { eng.pool.u32_pool[ins.pool_start+k] };
+                    let dst = fast_label_reg(blocks[cur_b-depth]);
+                    fast_edge(eng,blocks[cur_b-depth],FOP_BR,dst);
+                }
+            } else {
+                let target = if op == 0x0F { 0 } else { cur_b-ins.a };
+                let dst = fast_label_reg(blocks[target]);
+                // A label's private result slot is dead until the join.
+                // Keep the stack operand for a non-taken br_if.
+                if dst >= 0 { fast_emit_store_to(eng,dst,vstack[vstack.len-1]); }
+                fast_edge(eng,blocks[target],if op == 0x0D { FOP_BR_IF_NZ } else { FOP_BR },selector);
+            }
             ip += 1;
-        } else if region && op == 0x0D && ins.a == 1 {
-            let cv = vstack.pop();
-            let cr = fast_materialize(eng,cv,next_temp,max_regs);
-            exits.push(eng.fast_code.len);
-            eng.fast_code.push(fpack(FOP_BR_IF_NZ,cr,0,0,0));
-            ip += 1;
-        } else if op == 0x0D {
-            let target = blocks[cur_b - (ins.a as i64)];
-            if target.opcode != 0x03 { ok_all = false; break; }
-            let cv = vstack.pop();
-            let cr = fast_materialize(eng, cv, next_temp, max_regs);
-            eng.fast_code.push(fpack(FOP_BR_IF_NZ, cr, 0, 0, target.start_ip));
-            ip += 1;
+            if op != 0x0D {
+                // No fallthrough value. Skip the stack-polymorphic suffix
+                // and let the normal else/end handling resolve incoming edges.
+                let blk = blocks[cur_b];
+                vstack.resize(blk.stack_base,VSlot {});
+                if blk.arity == 1 { vstack.push(VSlot { kind: VK_TEMP, reg: blk.res_reg, .. }); }
+                var nested: i64 = 0;
+                while ip < ins_end {
+                    let dead = eng.pool.insns[ip].opcode;
+                    if nested == 0 && (dead == 0x05 || dead == 0x0B) { break; }
+                    if (dead >= 2 && dead <= 4) || dead == 0x1F { nested += 1; }
+                    if dead == 0x0B { nested -= 1; }
+                    ip += 1;
+                }
+            }
         } else if op == 0x10 {
             // call direct within same module (no imported/host calls in fast tier)
             if ins.a < me.imported_funcs {
@@ -983,7 +1041,6 @@ fn fast_lower(eng: Engine&, me: ModuleEntry, g_bi: i64, total_locs: i64, nresult
         return -1;
     }
 
-    for site in exits { fpatch_aux(eng.fast_code,site,eng.fast_code.len-1); }
     return max_regs;
 }
 
@@ -1264,7 +1321,18 @@ fn fast_slice(eng: Engine&, s: Store&, inst_id: i64, g_bi: i64, cursor: FastCurs
     return RunOutcome { kind: OutcomeKind.Returned, results_start: rstart, results_len: nres, .. }, true;
 }
 
-// Zero-call, zero-fuel-check leaf interpreter loop for hot unthrottled execution.
+// Inline edge words follow the table header, default last. They are data,
+// so dispatch and polling must both advance directly to the chosen PC.
+fn fast_table_target(code: const u64[:], regs: u64[:], fp: i64, ip: i64, w: u64) -> i64 {
+    let index = (regs[fp+(((w >> 8) & 4095) as i64)] as! u32) as i64;
+    let count = (w >> 44) as i64;
+    let edge = code[ip+(if index < count { index } else { count })];
+    let dst = ((edge >> 8) & 4095) as i64;
+    if dst != 4095 { regs[fp+dst] = regs[fp+(((w >> 20) & 4095) as i64)]; }
+    return (edge >> 44) as i64;
+}
+
+// Unthrottled interpreter loop for hot unthrottled execution.
 // Returns (status, grow_need):
 //   0 = normal return at csp == 0 (ret_val written)
 //   1 = fall back to full loop for slow/trapping op at cursor.ip
@@ -1308,6 +1376,7 @@ fn fast_exec_core(
                 regs[fp + (((w >> 8) & 0xFFF) as i64)] = consts[((w >> 44) & 0xFFFFF) as i64];
             },
             4 => { ip = ((w >> 44) & 0xFFFFF) as i64; },
+            69 => { ip = fast_table_target(code,regs,fp,ip,w); },
             5 => { if (regs[fp + (((w >> 8) & 0xFFF) as i64)] as! u32) != 0 { ip = ((w >> 44) & 0xFFFFF) as i64; } },
             6 => { if (regs[fp + (((w >> 8) & 0xFFF) as i64)] as! u32) == 0 { ip = ((w >> 44) & 0xFFFFF) as i64; } },
             7 => {
@@ -1633,6 +1702,7 @@ fn fast_exec_loop(eng: Engine&, s: Store&, inst_id: i64, g_bi: i64, cursor: Fast
             2 => { regs[fp + a] = s20_of(w >> 44) as! u64; },
             3 => { regs[fp + a] = consts[aux]; },
             4 => { ip = aux; },
+            69 => { ip = fast_table_target(code,regs,fp,ip,w); },
             5 => { if (regs[fp + a] as! u32) != 0 { ip = aux; } },
             6 => { if (regs[fp + a] as! u32) == 0 { ip = aux; } },
             7 => { if (regs[fp + a] as! i32) < (s12_of(w >> 32) as! i32) { ip = aux; } },
@@ -2086,6 +2156,7 @@ fn fast_exec_loop(eng: Engine&, s: Store&, inst_id: i64, g_bi: i64, cursor: Fast
                 }
             },
             67 => { regs[fp+a] = s.globals[store_inst_global(s,inst_id,aux as u32)].val.lo; },
+            70 => { return fast_trap(eng,s,trace_inst,ip,csp,wtype::err_trap(wtype::TrapCode.Unreachable,"unreachable")); },
             68 => { s.globals[store_inst_global(s,inst_id,aux as u32)].val.lo = regs[fp+a]; },
             66 => {
                 // FOP_CALL1_SUB_IMM: a=dst, b=src, c=caller_nregs|(imm<<6), aux=callee_entry_ip

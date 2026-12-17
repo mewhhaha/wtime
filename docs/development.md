@@ -1005,11 +1005,15 @@ A start function and a subsequent export each receive the configured fuel allowa
 
 ## Automatic optimization
 
-All Store callers use the same execution policy. The engine records loops and direct calls while mapping control flow. On first invocation of a candidate it tries to lower the reachable guest functions to register bytecode and caches the result by function body. Numeric global reads and writes resolve the module's global index in the current instance on every access. This keeps shared imports and instance-local state distinct when reusing compiled code.
+All Store callers use the same execution policy. The engine records loops, direct calls and branch tables while mapping control flow. On first invocation of a candidate it tries to lower the reachable guest functions to register bytecode and caches the result by function body. Numeric global reads and writes resolve the module's global index in the current instance on every access. This keeps shared imports and instance-local state distinct when reusing compiled code.
+
+Register bytecode stores each `br_table` as a selector and inline destinations with the default last. The unsigned index selects one destination and copies any scalar result to its label register. A loop branch jumps to the header. Forward branches share a list of fixups resolved at the matching end. Both execution loops treat the table as one operation, so a poll cannot resume inside its data.
 
 An unsupported caller runs in the general interpreter. At an ordinary guest call it can enter register bytecode for an eligible callee and its direct callees, then resume the caller. Indirect calls and reference calls retain their normal target and type checks. A guest trap preserves prior writes and reports the register and interpreted frames in order. The dispatcher never retries an executed call.
 
 This transition requires sufficient remaining stack, local, label and call-depth budgets. The callee must have no linear memory or use flat memory zero. Fuel, execution budgets, active scheduling, counters and cursor stops keep nested calls on the general path. Larger memories can still use grouped local and memory operations with the usual bounds checks.
+
+The general interpreter groups consecutive parameterless, result-free blocks that share a stack height. It charges the original peak label count, then materializes only surviving labels before leaving the operand loop or entering another control construct. A branch table can consume a checked `i32.load` directly from a local address. If the load traps, the saved instruction is the load. Metered and observed execution retain the individual instructions.
 
 The interpreter can also lower a self-contained loop inside a void block even when the enclosing function makes host calls. The loop must have scalar locals, no calls, no nested control constructs and no branch past the block. The [Store tests](../tests/fixtures/conformance/store_calls.wast) check early exits, a live operand below the block and the effects of stores before a trap. The [host tests](../src/test_hosts.goose) cover indirect dispatch, instance-local and imported globals, interruption and mixed call stacks.
 
