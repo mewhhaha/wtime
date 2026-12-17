@@ -302,6 +302,48 @@ def call_export(api, ctx, name, value):
     return status, trap.value if status else answer.value
 
 
+def check_large_units(compiler, tmp):
+    # Keep a large body between two small callees. Calls prevent the
+    # straight-line outliner from moving the body into helper files.
+    steps = 13000
+    source = """(module
+      (func $inc (param i32) (result i32) local.get 0 i32.const 1 i32.add)
+      (func $large (param i32) (result i32) local.get 0 if nop end local.get 0 STEPS)
+      (func (export "invoke") (param i32) (result i32) local.get 0 call $large call $inc))
+    """.replace("STEPS", "call $inc " * steps)
+    api = compile_numeric(compiler, tmp, "large", source)
+    trap = ctypes.c_uint8()
+    ctx = api.wtime_aot_new(None, None, 0, ctypes.byref(trap))
+    assert ctx and not trap.value
+    try:
+        assert call_export(api, ctx, b"invoke", 7) == (0, 7 + steps + 1)
+    finally:
+        api.wtime_aot_drop(ctx)
+    cache = tmp / "numeric-cache"
+    objects = list((cache / "c-obj").glob("*.o"))
+    assert len(objects) >= 4
+    for obj in objects:
+        artifact(obj)
+    library = Path(api._name)
+    original = artifact(library)
+    library.unlink()
+    again = subprocess.check_output([compiler, "build", tmp / "large.wasm", "--backend", "c",
+                                     "--cdylib", "--jobs", "1", "--cache", cache], text=True, timeout=120)
+    assert artifact(Path(again.strip())) == original
+    # Editing the preceding callee must leave the large function's
+    # internal branch labels (and its object cache key) unchanged.
+    changed = source.replace("i32.const 1 i32.add", "nop i32.const 2 i32.add")
+    revised = compile_numeric(compiler, tmp, "changed", changed)
+    ctx = revised.wtime_aot_new(None, None, 0, ctypes.byref(trap))
+    assert ctx and not trap.value
+    try:
+        assert call_export(revised, ctx, b"invoke", 7) == (0, 7 + 2 * (steps + 1))
+    finally:
+        revised.wtime_aot_drop(ctx)
+    assert len(set((cache / "c-obj").glob("*.o")) - set(objects)) == 1
+    print("Large C function linked across units, executed and reused after a callee edit")
+
+
 def check_tables(compiler, tmp):
     """Fixed externrefs and a separate, immutable indirect-call table."""
     source = """(module
@@ -445,6 +487,8 @@ def main():
             source_library_probe(tmp, compiler.resolve(), "c", args.reference.resolve(), compiler == args.aot)
             if compiler == args.aot:
                 check_workers(compiler.resolve(), tmp)
+                with tempfile.TemporaryDirectory() as work:
+                    check_large_units(compiler.resolve(), Path(work))
 
 
 if __name__ == "__main__":

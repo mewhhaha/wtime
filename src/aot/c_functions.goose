@@ -762,15 +762,18 @@ fn c_ssa_emit_insn(
                 for j in r_len { ltypes.push(if m.val_types[bft.start2 + j].kind == wtype::ValKind.V128 { 1 } else { 0 }); }
             }
             let r_start = a_start + a_len;
+            // Keep unrelated translation units identical after earlier
+            // bodies change length. Zero denotes the function label.
+            let label_id = 1 + ip - m.bodies[bi].insns_start;
             let pfx = if fast_mode { "F" } else { "" };
             if op == 4 {
                 let _, _ = c_ssa_b_pop(st, b);
-                format(code, "    if (!su", st.len, ") goto E", pfx, ip, ";\n");
+                format(code, "    if (!su", st.len, ") goto E", pfx, label_id, ";\n");
             }
             let base = st.len - a_len;
-            if op == 3 { format(code, "L", pfx, ip, ": ;\n"); }
+            if op == 3 { format(code, "L", pfx, label_id, ": ;\n"); }
             labels.push(CSsaLabel {
-                id: ip, base: base, looped: op == 3, otherwise: op == 4, fast: fast_mode,
+                id: label_id, base: base, looped: op == 3, otherwise: op == 4, fast: fast_mode,
                 arg_start: a_start, arg_len: a_len, res_start: r_start, res_len: r_len,
             });
         } else if op == 5 {
@@ -1377,9 +1380,10 @@ fn c_function(m: const wdec::Module&, bi: i64, roles: const u8[:], spectre: bool
             }
             if op==4 { code.append("    a=s[--sp].u;\n"); }
             format(code,"    base[",level+1,"]=sp-",args,";\n");
-            if op==3 { format(code,"L",ip,": ;\n"); }
-            if op==4 { format(code,"    if (!a) goto E",ip,";\n"); }
-            labels.push(CLabel {id: ip,count: if op==3 { args } else { results },looped: op==3,otherwise: op==4});
+            let label_id=1+ip-body.insns_start;
+            if op==3 { format(code,"L",label_id,": ;\n"); }
+            if op==4 { format(code,"    if (!a) goto E",label_id,";\n"); }
+            labels.push(CLabel {id: label_id,count: if op==3 { args } else { results },looped: op==3,otherwise: op==4});
         } else if op==5 {
             format(code,"    goto L",labels[level].id,";\nE",labels[level].id,": ;\n");
             labels[level].otherwise=false;

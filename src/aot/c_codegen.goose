@@ -219,8 +219,23 @@ fn c_tables(m: const wdec::Module&, slots: u32[>..]&, types: u8[>..]&) -> wtype:
     return wtype::err_ok();
 }
 
+// The Linux build driver owns an empty private staging directory. Split
+// only at complete function boundaries, including all of a function's
+// outlined helpers. Source exports keep their fixed file list.
+fn c_write_unit(dir: const u8[:], prefix: const u8[:], index: i64, data: const u8[:]) -> bool {
+    var name: u8[>..]=[];
+    format(name,prefix,index,".c");
+    if prefix=="sc_big" {
+        var source: u8[>..]=[];
+        source.append("#include \"types.h\"\n");
+        source.append(data);
+        return c_file(dir,name,source);
+    }
+    return c_file(dir,name,data);
+}
+
 fn compile_c99(m: const wdec::Module&, dir: const u8[:], guards: bool, spectre: bool,
-               start: i64, budget_ns: i64) -> wtype::Error {
+               start: i64, budget_ns: i64, split: bool, adaptive: bool) -> wtype::Error {
     if m.imports.len!=(m.imported_funcs as i64) { return c_error("unsupported non-function import"); }
     if m.memories.len>0 && (m.memories[0].shared || m.memories[0].page_size_log2!=16) {
         return c_error("unsupported C memory layout");
@@ -272,24 +287,44 @@ fn compile_c99(m: const wdec::Module&, dir: const u8[:], guards: bool, spectre: 
     if !c_metadata(m,roles,slots,rt,code) { return c_error("unsupported C import signature"); }
     if !c_initialization(m,rt,code) { return c_error("unsupported C constant expression"); }
     rt.append(C_EXPORTS);
+    var unit: i64=0;
+    var helper: i64=0;
+    if !make_dir(dir) { return c_error("failed to create C output directory"); }
     for i in m.bodies.len {
         if (i & 63) == 0 && clock_ns()-start >= budget_ns {
             return c_error("cgen function emission: exceeded build time limit");
         }
+        if split && code.len >= 1048576 {
+            if !c_write_unit(dir,"sc",unit,code) { return c_error("failed writing C functions"); }
+            unit+=1;
+            code.clear();
+            code.append("#include \"types.h\"\n");
+        }
+        if split && chunks.len >= 1048576 {
+            if !c_write_unit(dir,"sh",helper,chunks) { return c_error("failed writing outlined C functions"); }
+            helper+=1;
+            chunks.clear();
+        }
         var frame: u8[>..]=[];
+        let begin=code.len;
         let e=c_function(m,i,roles,spectre,code,chunks,frame);
         if !wtype::err_is_ok(e) { return e; }
+        // The stack-based fallback for very large functions can consume
+        // more optimizer time than all the other units combined. Isolate
+        // just that definition, leaving its outlined helpers optimized.
+        if split && adaptive && code.len-begin >= 262144 {
+            if !c_write_unit(dir,"sc_big",i,code[begin..]) { return c_error("failed writing large C function"); }
+            code.resize(begin,0);
+        }
         if frame.len>0 {
-            if !make_dir(dir) { return c_error("failed to create C output directory"); }
             var name: u8[>..]=[];
             format(name,"f",i+(m.imported_funcs as i64),"_st.h");
             if !c_file(dir,name,frame) { return c_error("failed writing outlined C frame"); }
         }
     }
     if clock_ns()-start >= budget_ns { return c_error("cgen write: exceeded build time limit"); }
-    if !make_dir(dir) { return c_error("failed to create C output directory"); }
     if !c_file(dir,"wtime_aot_rt.h",header) || !c_file(dir,"types.h",types) ||
-        !c_file(dir,"rt_exports.c",rt) || !c_file(dir,"sc0.c",code) || !c_file(dir,"sh0.c",chunks) {
+        !c_file(dir,"rt_exports.c",rt) || !c_write_unit(dir,"sc",unit,code) || !c_write_unit(dir,"sh",helper,chunks) {
         return c_error("failed writing C sources");
     }
     return wtype::err_ok();

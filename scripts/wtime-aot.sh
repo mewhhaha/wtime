@@ -159,11 +159,12 @@ if [ -n "$input" ]; then
     export WTIME_INPUT_SIZE
 fi
 c_toolchain() {
+    printf 'large-unit-cgp=%s\n' "$skip_cgp"
     sha256sum < "$cc_path"
     sha256sum < "$AOT_ELF"
-    cc --version
-    cc -dumpmachine
-    cc -march=native -dM -E -x c /dev/null | LC_ALL=C sort
+    "$cc_path" --version
+    "$cc_path" -dumpmachine
+    "$cc_path" -march=native -dM -E -x c /dev/null | LC_ALL=C sort
     ld --version | head -1
 }
 
@@ -201,7 +202,18 @@ if [ "${1-}" = build ] && [ -f "$input" ]; then
         export WTIME_CACHE_ROOT
     fi
     if [ "$backend" = c ]; then
-        cc_path=$(command -v cc)
+        # On large guests GCC can spend minutes optimizing individual
+        # functions. Use Clang when available, as in the Rust driver.
+        skip_cgp=0
+        if [ "$WTIME_INPUT_SIZE" -ge 131072 ] && command -v clang >/dev/null 2>&1; then
+            cc_path=$(command -v clang)
+            # This LLVM switch is optional and varies between Clang releases.
+            if "$cc_path" -Werror -O1 -mllvm -disable-cgp -x c -c /dev/null -o /dev/null 2>/dev/null; then
+                skip_cgp=1
+            fi
+        else
+            cc_path=$(command -v cc)
+        fi
         WTIME_C_TOOLCHAIN=$(c_toolchain)
         # New objects and their digests must stay on the cache filesystem
         # for atomic renames after a successful link.
@@ -246,7 +258,11 @@ compile_unit() {
     unit=$1
     shift
     pp=$WTIME_C_STAGE/$unit.i
-    cc "$@" -E -P "$WTIME_C_STAGE/$unit.c" -o "$pp"
+    "$cc_path" "$@" -E -P "$WTIME_C_STAGE/$unit.c" -o "$pp"
+    # CodeGenPrepare dominates compilation on very large stack-based
+    # functions. Retain the requested optimizer and skip only that pass.
+    # Only automatic mode emits sc_big units.
+    case "$unit:$skip_cgp" in sc_big*:1) set -- "$@" -mllvm -disable-cgp ;; esac
     key=$( { printf '%s\0' "$WTIME_C_TOOLCHAIN" "$unit" "$@"; cat "$pp"; } | sha256sum)
     obj=$objects/${key%% *}.o
     local_obj=$WTIME_C_STAGE/$unit.o
@@ -254,32 +270,46 @@ compile_unit() {
         return
     fi
     rm -f -- "$local_obj"
-    cc "$@" -c "$pp" -o "$local_obj"
+    "$cc_path" "$@" -c "$pp" -o "$local_obj"
     digest "$local_obj" > "$local_obj.sha256"
     chmod 444 -- "$local_obj" "$local_obj.sha256"
     printf '%s\n' "${key%% *}" > "$local_obj.key"
 }
 
+compile_lane() {
+    slot=$1
+    shift
+    for name in $units; do
+        if [ "$slot" -eq 0 ]; then
+            compile_unit "$name" "$@"
+            slot=$lanes
+        fi
+        slot=$((slot - 1))
+    done
+}
+
 compile_units() {
-    # There are three translation units. Start the longer two first and
-    # let the second worker handle the small helper unit with --jobs 2.
+    # Only generated basenames, never the user-supplied cache path, are
+    # split into words. Keep source and object order independent of --jobs.
+    units=rt_exports
+    total=1
+    for source in "$WTIME_C_STAGE"/sc*.c "$WTIME_C_STAGE"/sh*.c; do
+        base=${source##*/}
+        units="$units ${base%.c}"
+        total=$((total + 1))
+    done
     lanes=${jobs:-0}
-    if [ "$lanes" -eq 0 ]; then lanes=$(nproc); fi
-    if [ "$lanes" -le 1 ]; then
-        for name in sc0 rt_exports sh0; do compile_unit "$name" "$@"; done
-        return
-    fi
-    compile_unit sc0 "$@" &
-    children=$!
-    if [ "$lanes" -eq 2 ]; then
-        (compile_unit rt_exports "$@"; compile_unit sh0 "$@") &
+    # Normalize leading zeroes before using a job count in shell arithmetic.
+    while [ "${lanes#0}" != "$lanes" ]; do lanes=${lanes#0}; done
+    if [ -z "$lanes" ]; then lanes=$(nproc); fi
+    if [ "${#lanes}" -gt 9 ] || [ "$lanes" -gt "$total" ]; then lanes=$total; fi
+    children=
+    lane=0
+    while [ "$lane" -lt "$lanes" ]; do
+        compile_lane "$lane" "$@" &
         children="$children $!"
-    else
-        for name in rt_exports sh0; do
-            compile_unit "$name" "$@" &
-            children="$children $!"
-        done
-    fi
+        lane=$((lane + 1))
+    done
     # Join all workers before cleanup, even if an earlier compiler failed.
     status=0
     for pid in $children; do wait "$pid" || status=$?; done
@@ -287,7 +317,7 @@ compile_units() {
 }
 
 publish_units() {
-    for name in rt_exports sc0 sh0; do
+    for name in $units; do
         local_obj=$WTIME_C_STAGE/$name.o
         if [ -f "$local_obj.key" ]; then
             read -r key < "$local_obj.key"
@@ -452,15 +482,15 @@ case "$reply" in
         set -- -std=c99 -fPIC -pthread -ffp-contract=off "-O$opt"
         if [ "$cpu" != generic ]; then set -- "$@" "-march=$cpu"; fi
         cet=
-        case "$(cc -dumpmachine)" in
+        case "$("$cc_path" -dumpmachine)" in
             x86_64*)
-                if cc -fcf-protection=return -Werror -x c -c /dev/null -o /dev/null 2>/dev/null; then
+                if "$cc_path" -fcf-protection=return -Werror -x c -c /dev/null -o /dev/null 2>/dev/null; then
                     set -- "$@" -fcf-protection=return
                     cet=-Wl,-z,shstk
                 fi ;;
         esac
         compile_units "$@"
-        cc -shared -pthread $cet "$WTIME_C_STAGE/rt_exports.o" "$WTIME_C_STAGE/sc0.o" "$WTIME_C_STAGE/sh0.o" -lm -o "$stage"
+        "$cc_path" -shared -pthread $cet "$WTIME_C_STAGE/rt_exports.o" "$WTIME_C_STAGE"/sc*.o "$WTIME_C_STAGE"/sh*.o -lm -o "$stage"
         current=$(c_toolchain)
         if [ "$current" != "$WTIME_C_TOOLCHAIN" ]; then
             echo 'wtime-aot build: C toolchain changed during build' >&2

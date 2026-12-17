@@ -367,7 +367,9 @@ fn run_aot_compile(
             if tools { dir.append(tools.stage); }
             else if !env("WTIME_C_STAGE",dir) || dir.len==0 { fail_aot(1,"missing C staging directory"); }
         } else { dir.append(out_path); }
-        ce=waot::compile_c99(m,dir,guards,spectre,start,options.budget_ns);
+        var split = is_build;
+        if tools { split = false; }
+        ce=waot::compile_c99(m,dir,guards,spectre,start,options.budget_ns,split,c_opt=='a');
         if !wtype::err_is_ok(ce) {
             if is_build {
                 if tools { wbuild::cleanup(tools); }
