@@ -6,6 +6,9 @@ typedef struct {
     unsigned depth;
     Memory mem[NM];
     V globals[NG+1];
+#if WT_REFS
+    uint64_t refs[WT_REFS];
+#endif
     size_t sizes[ND+1];
 } Ctx;
 
@@ -18,7 +21,7 @@ typedef struct { Name name; unsigned index, kind, writable; } Global;
 typedef struct { Fn run; uint32_t type, width, ref; } Slot;
 typedef struct { const uint8_t *bytes; size_t len; } Segment;
 
-PRIVATE extern const Slot slots[NTABLE+1];
+PRIVATE extern const Slot slots[WT_SLOTS+1];
 PRIVATE extern const Segment segments[ND+1];
 PRIVATE uint8_t initialize(Ctx *,V *);
 PRIVATE uint8_t host_call(Ctx *,uint32_t,uint64_t,uint64_t,V *,int,int);

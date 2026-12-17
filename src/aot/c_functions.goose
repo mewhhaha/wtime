@@ -71,18 +71,29 @@ fn c_jump(out: u8[>..]&, label: CLabel, level: i64) {
     format(out,"sp=base[",level,"]+",label.count,"; goto L",label.id,";");
 }
 
+fn c_extern_table(m: const wdec::Module&, table: u32) -> bool {
+    let kind = m.tables[table].ty.element.heap.kind;
+    return kind == wtype::HeapKind.Extern || kind == wtype::HeapKind.NoExtern;
+}
+
+fn c_indirect_check(out: u8[>..]&, m: const wdec::Module&, ins: wdec::Instruction) {
+    format(out,"    if (WT_UNLIKELY(a>=",m.tables[ins.b].ty.limits.min,"ULL)) return 3;\n",
+        "    WT_SPEC_BARRIER(); a+=WT_BASE",ins.b,"; if (WT_UNLIKELY(!slots[a].run)) return 4;\n",
+        "    switch(slots[a].type) {\n");
+    for i in m.subtypes.len {
+        if wval::defined_subtype(m,0,i as u32,0,ins.a) { format(out,"    case ",i,": break;\n"); }
+    }
+    out.append("    default: return 4;\n    }\n    WT_SPEC_BARRIER();\n");
+}
+
 fn c_call(out: u8[>..]&, m: const wdec::Module&, ins: wdec::Instruction) {
     var ty=ins.a;
     if ins.opcode==0x10 {
         let idx,_=wdec::mod_func_type_idx(m,ins.a);
         ty=idx;
     } else {
-        out.append("    a=s[--sp].u; if (a>=NTABLE) return 3;\n    WT_SPEC_BARRIER(); if (!slots[a].run) return 4;\n");
-        out.append("    switch(slots[a].type) {\n");
-        for i in m.subtypes.len {
-            if wval::defined_subtype(m,0,i as u32,0,ty) { format(out,"    case ",i,": break;\n"); }
-        }
-        out.append("    default: return 4;\n    }\n    WT_SPEC_BARRIER();\n");
+        out.append("    a=s[--sp].u;\n");
+        c_indirect_check(out,m,ins);
     }
     let ft=m.subtypes[ty];
     format(out,"    sp-=",ft.len1,"; tr=");
@@ -838,20 +849,15 @@ fn c_ssa_emit_insn(
             dead_depth = 0;
         } else if op == 0x01 {
             // nop
-        } else if op == 0x10 || (op == 0x11 && ins.b == 0) {
+        } else if op == 0x10 || op == 0x11 {
             var ty = ins.a;
             if op == 0x10 {
                 let idx, _ = wdec::mod_func_type_idx(m, ins.a);
                 ty = idx;
             } else {
                 let _, _ = c_ssa_b_pop(st, b);
-                format(code, "    a=su", st.len, "; if (WT_UNLIKELY(a>=NTABLE)) return 3;\n",
-                    "    WT_SPEC_BARRIER(); if (WT_UNLIKELY(!slots[a].run)) return 4;\n",
-                    "    switch(slots[a].type) {\n");
-                for i in m.subtypes.len {
-                    if wval::defined_subtype(m, 0, i as u32, 0, ty) { format(code, "    case ", i, ": break;\n"); }
-                }
-                code.append("    default: return 4;\n    }\n    WT_SPEC_BARRIER();\n");
+                format(code,"    a=su",st.len,";\n");
+                c_indirect_check(code,m,ins);
             }
             let cft = m.subtypes[ty];
             let base = st.len - cft.len1;
@@ -934,6 +940,11 @@ fn c_ssa_emit_insn(
             let src = st.len;
             if is_v { format(code, "    ctx->globals[", ins.a, "].v=sv", src, ";\n"); }
             else { format(code, "    ctx->globals[", ins.a, "].u=su", src, ";\n"); }
+        } else if op == 0x26 {
+            let _, _ = c_ssa_b_pop(st,b);
+            let _, _ = c_ssa_b_pop(st,b);
+            format(code,"    a=su",st.len,"; if (WT_UNLIKELY(a>=",m.tables[ins.a].ty.limits.min,"ULL)) return 3;\n",
+                "    WT_SPEC_BARRIER(); WT_TABLE",ins.a,"(a)=su",st.len+1,";\n");
         } else if op == 0x25 || op == 0xfc10 {
             let count = m.tables[ins.a].ty.limits.min;
             if op == 0xfc10 {
@@ -946,7 +957,7 @@ fn c_ssa_emit_insn(
                 b.st_c[dst] = -1;
                 b.st_m[dst] = -1;
                 format(code, "    a=su", dst, "; if (WT_UNLIKELY(a>=", count, "ULL)) return 3;\n",
-                    "    WT_SPEC_BARRIER(); su", dst, "=", if ins.a == 0 { "slots[a].ref" } else { "0" }, ";\n");
+                    "    WT_SPEC_BARRIER(); su", dst, "=WT_TABLE",ins.a,"(a);\n");
             }
         } else if (op >= 0x28 && op <= 0x3e) || op == 0xfd00 || op == 0xfd0b || (op >= 0xfd54 && op <= 0xfd5b) {
             c_ssa_memory(code, m, ins, st, b, max_u, max_v);
@@ -1303,6 +1314,12 @@ fn c_function_ssa(m: const wdec::Module&, bi: i64, roles: const u8[:], spectre: 
     return wtype::err_ok();
 }
 
+// Calls and table operations need the module layout. Keep them in
+// the parent function when outlining large straight-line spans.
+fn c_chunk_op(op: u16) -> bool {
+    return op >= 0x1a && op != 0x25 && op != 0x26 && op != 0xfc10;
+}
+
 fn c_function(m: const wdec::Module&, bi: i64, roles: const u8[:], spectre: bool, out: u8[>..]&, chunks: u8[>..]&, header: u8[>..]&) -> wtype::Error {
     let body=m.bodies[bi];
     if body.insns_len < 3000 {
@@ -1327,9 +1344,9 @@ fn c_function(m: const wdec::Module&, bi: i64, roles: const u8[:], spectre: bool
         let level=labels.len-1;
         // Only split straight-line spans. Branches and their target labels
         // stay together. The helper shares the live locals and operand stack.
-        if body.insns_len>=3000 && op>=0x1a && op!=0x25 && op!=0xfc10 {
+        if c_chunk_op(op) {
             var end=ip;
-            while end<last && end-ip<384 && m.insns[end].opcode>=0x1a && m.insns[end].opcode!=0x25 && m.insns[end].opcode!=0xfc10 { end+=1; }
+            while end<last && end-ip<384 && c_chunk_op(m.insns[end].opcode) { end+=1; }
             if end-ip>=128 {
                 if sub==0 {
                     format(header,"#include \"types.h\"\ntypedef struct { V l[",locals,"],s[",capacity,"]; size_t sp; } Frame",id,";\n");
@@ -1389,17 +1406,14 @@ fn c_function(m: const wdec::Module&, bi: i64, roles: const u8[:], spectre: bool
             }
             code.append("    }\n");
         } else if op==0x0f { code.append("    goto done;\n"); }
-        else if op==0x10 || (op==0x11 && ins.b==0) { c_call(code,m,ins); }
-        else if op==0x25 || op==0xfc10 {
-            let count=m.tables[ins.a].ty.limits.min;
-            if op==0xfc10 { format(code,"    s[sp++].u=",count,"ULL;\n"); }
-            else {
-                // Initializers of extra tables and every table mutation are
-                // rejected. Only table zero can contain non-null entries.
-                format(code,"    a=s[sp-1].u; if (a>=",count,"ULL) return 3;\n",
-                    "    WT_SPEC_BARRIER(); s[sp-1].u=",if ins.a==0 { "slots[a].ref" } else { "0" },";\n");
-            }
+        else if op==0x10 || op==0x11 { c_call(code,m,ins); }
+        else if op==0x25 || op==0x26 {
+            if op==0x26 { code.append("    b=s[--sp].u;\n"); }
+            format(code,"    a=s[sp-1].u; if (a>=",m.tables[ins.a].ty.limits.min,"ULL) return 3;\n    WT_SPEC_BARRIER(); ");
+            if op==0x26 { format(code,"WT_TABLE",ins.a,"(a)=b; --sp;\n"); }
+            else { format(code,"s[sp-1].u=WT_TABLE",ins.a,"(a);\n"); }
         }
+        else if op==0xfc10 { format(code,"    s[sp++].u=",m.tables[ins.a].ty.limits.min,"ULL;\n"); }
         else if !c_basic(code,ins,wide) { return c_instruction_error(op); }
         ip+=1;
     }

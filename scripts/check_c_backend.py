@@ -277,6 +277,102 @@ os.execv(real, [real, *sys.argv[1:]])
     print("C workers honored jobs 1/2/3 and discarded private objects after link failures and cancellation")
 
 
+def compile_numeric(compiler, tmp, stem, source):
+    src = tmp / (stem + ".wat")
+    wasm = tmp / (stem + ".wasm")
+    src.write_text(source)
+    subprocess.run(["wat2wasm", src, "-o", wasm], check=True)
+    lib = subprocess.check_output([compiler, "build", wasm, "--backend", "c", "--cdylib",
+                                   "--cache", tmp / "numeric-cache"], text=True, timeout=120).strip()
+    api = ctypes.CDLL(lib)
+    ptr, byte, word = ctypes.c_void_p, ctypes.c_uint8, ctypes.c_uint64
+    api.wtime_aot_new.argtypes = [ptr, ptr, word, ctypes.POINTER(byte)]
+    api.wtime_aot_new.restype = ptr
+    api.wtime_aot_call_export.argtypes = [ptr, ctypes.c_char_p, ctypes.c_size_t, word,
+                                          ctypes.POINTER(word), ctypes.POINTER(byte)]
+    api.wtime_aot_drop.argtypes = [ptr]
+    api.wtime_aot_drop.restype = None
+    return api
+
+
+def call_export(api, ctx, name, value):
+    answer, trap = ctypes.c_uint64(), ctypes.c_uint8()
+    status = api.wtime_aot_call_export(ctx, name, len(name), value,
+                                       ctypes.byref(answer), ctypes.byref(trap))
+    return status, trap.value if status else answer.value
+
+
+def check_tables(compiler, tmp):
+    """Fixed externrefs and a separate, immutable indirect-call table."""
+    source = """(module
+      (type $t (func (param i64) (result i64)))
+      (memory 1)
+      (table $ref 2 2 externref)
+      (table $fun 3 3 funcref)
+      (table $ref2 1 1 externref)
+      (table $empty 0 0 externref)
+      (table $fun2 1 1 funcref)
+      (func $f (type $t) local.get 0 i64.const 10 i64.add)
+      (func $wrong (param i64) (result i32) i32.const 5)
+      (elem (table $fun) (i32.const 1) func $f $wrong)
+      (elem (table $fun2) (i32.const 0) func $f)
+      (func (export "second") (param i32) (result i64)
+        i64.const 29 local.get 0 call_indirect $fun2 (type $t))
+      (func (export "empty") (param i32) (result externref)
+        local.get 0 table.get $empty)
+      (func (export "put") (param externref)
+        i32.const 0 local.get 0 table.set $ref)
+      (func (export "copy") (param i32)
+        i32.const 0 local.get 0 table.get $ref table.set $ref2)
+      (func (export "get") (param i32) (result externref)
+        local.get 0 table.get $ref2)
+      (func (export "clear") (param i32)
+        local.get 0 ref.null extern table.set $ref2)
+      (func (export "indirect") (param i32) (result i64)
+        i64.const 17 local.get 0 call_indirect $fun (type $t))
+      (func (export "outlined") (param i32) (result i64)
+        PAD
+        i32.const 0 i32.const 0 table.get $ref table.set $ref2
+        i64.const 17 local.get 0 call_indirect $fun (type $t)))"""
+    api = compile_numeric(compiler, tmp, "tables", source.replace("PAD", "i32.const 0 drop " * 1500))
+    token = 0xfedcba9876543210
+
+    def call(ctx, name, value, expected=0, trap_code=0):
+        status, actual = call_export(api, ctx, name, value)
+        if (status, actual) != (int(bool(trap_code)), trap_code or expected):
+            raise AssertionError((name, value, status, actual, expected, trap_code))
+
+    first = api.wtime_aot_new(None, None, 65536, None)
+    other = api.wtime_aot_new(None, None, 65536, None)
+    if not first or not other:
+        raise RuntimeError("C table module failed to instantiate")
+    try:
+        call(first, b"empty", 0, trap_code=3)
+        call(first, b"second", 0, 39)
+        call(first, b"second", 1, trap_code=3)
+        call(first, b"put", token)
+        call(first, b"get", 0)
+        call(first, b"copy", 0)
+        call(first, b"get", 0, token)
+        call(other, b"copy", 0)
+        call(other, b"get", 0)
+        call(first, b"copy", 2, trap_code=3)
+        call(first, b"clear", 1, trap_code=3)
+        call(first, b"get", 0, token)
+        for name in (b"indirect", b"outlined"):
+            call(first, b"clear", 0)
+            call(first, b"get", 0)
+            call(first, name, 0, trap_code=4)
+            call(first, name, 2, trap_code=4)
+            call(first, name, 3, trap_code=3)
+            call(first, name, 1, 27)
+        call(first, b"get", 0, token)
+    finally:
+        api.wtime_aot_drop(first)
+        api.wtime_aot_drop(other)
+    print("C externref isolation, indirect calls and post-trap table values passed")
+
+
 def scalar_floats(compiler, tmp):
     """Use raw bits across ABI 8, including after a trapping conversion."""
     funcs = []
@@ -310,32 +406,17 @@ def scalar_floats(compiler, tmp):
             op = f"f{bits}.{action}"
             rhs = f"f{bits}.const -0 " if action in ("min", "max", "copysign") else ""
             add(op, f"{rhs}{op} i{bits}.reinterpret_f{bits}", bits)
-    src = tmp / "scalar.wat"
-    wasm = tmp / "scalar.wasm"
-    src.write_text("(module (memory 1) " + "\n".join(funcs) + ")")
-    subprocess.run(["wat2wasm", src, "-o", wasm], check=True)
-    lib = subprocess.check_output([compiler, "build", wasm, "--backend", "c", "--cdylib",
-                                   "--cache", tmp / "numeric-cache"], text=True, timeout=120).strip()
-    api = ctypes.CDLL(lib)
-    ptr, byte, word = ctypes.c_void_p, ctypes.c_uint8, ctypes.c_uint64
-    api.wtime_aot_new.argtypes = [ptr, ptr, word, ctypes.POINTER(byte)]
-    api.wtime_aot_new.restype = ptr
-    api.wtime_aot_call_export.argtypes = [ptr, ctypes.c_char_p, ctypes.c_size_t, word,
-                                          ctypes.POINTER(word), ctypes.POINTER(byte)]
-    api.wtime_aot_drop.argtypes = [ptr]
-    api.wtime_aot_drop.restype = None
+    api = compile_numeric(compiler, tmp, "scalar", "(module (memory 1) " + "\n".join(funcs) + ")")
     ctx = api.wtime_aot_new(None, None, 65536, None)
     if not ctx:
         raise RuntimeError("C scalar module failed to instantiate")
     results = {}
     try:
         for name, value in calls:
-            answer, trap = word(), byte()
-            status = api.wtime_aot_call_export(ctx, name, len(name), value,
-                                               ctypes.byref(answer), ctypes.byref(trap))
-            if status and (status != 1 or trap.value not in (6, 7)):
-                raise AssertionError((name, value, status, trap.value))
-            results[name, value] = (status, trap.value if status else answer.value)
+            status, result = call_export(api, ctx, name, value)
+            if status and (status != 1 or result not in (6, 7)):
+                raise AssertionError((name, value, status, result))
+            results[name, value] = (status, result)
     finally:
         api.wtime_aot_drop(ctx)
     return results
@@ -350,6 +431,7 @@ def main():
     for compiler in (args.oracle, args.aot):
         with tempfile.TemporaryDirectory() as work:
             tmp = Path(work)
+            check_tables(compiler.resolve(), tmp)
             numeric = scalar_floats(compiler.resolve(), tmp)
             if compiler == args.oracle:
                 expected = numeric

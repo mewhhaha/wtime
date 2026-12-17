@@ -93,13 +93,13 @@ fn c_metadata(m: const wdec::Module&, roles: const u8[:], slots: const u32[:], r
     for i in 1..roles.len { format(rt,",",roles[i]); }
     rt.append("};\nstatic const uint64_t limits[NM]={0");
     for i in 1..roles.len { format(rt,",",m.memories[i].limits.max*65536,"ULL"); }
-    rt.append("};\nconst Slot slots[NTABLE+1]={\n");
+    rt.append("};\nconst Slot slots[WT_SLOTS+1]={\n");
     for entry,i in slots {
         if entry==0 { continue; }
         let idx,_=wdec::mod_func_type_idx(m,entry-1);
         format(rt,"    [",i,"]={f",entry-1,",",idx,",",library_worker_width(m,entry),",",entry,"},\n");
     }
-    rt.append("    [NTABLE]={0}};\nstatic const Import imports[NIMP+1]={\n");
+    rt.append("    [WT_SLOTS]={0}};\nstatic const Import imports[NIMP+1]={\n");
     for imp,i in m.imports {
         let module=wdec::mod_slice(m,imp.module_span);
         let field=wdec::mod_slice(m,imp.name_span);
@@ -157,6 +157,68 @@ fn c_metadata(m: const wdec::Module&, roles: const u8[:], slots: const u32[:], r
 
 fn c_error(msg: const u8[:]) -> wtype::Error { return wtype::err_new(wtype::ErrorKind.Link,msg); }
 
+// Function slots are immutable module data. Externref slots belong to
+// each instance, including any private copy made for a pure worker.
+// Keep NTABLE as table zero's size for the worker ABI.
+fn c_tables(m: const wdec::Module&, slots: u32[>..]&, types: u8[>..]&) -> wtype::Error {
+    var used: bool[>..] = [];
+    used.resize(m.tables.len,false);
+    for ins in m.insns {
+        if ins.opcode == 0x11 { used[ins.b] = true; }
+        if ins.opcode == 0x25 || ins.opcode == 0x26 {
+            used[ins.a] = true;
+            if ins.opcode == 0x26 && !c_extern_table(m,ins.a) {
+                return c_error("unsupported C function table mutation");
+            }
+        }
+    }
+    for el in m.elements {
+        if el.mode == wdec::SegmentModeKind.Active { used[el.table_idx] = true; }
+    }
+    var bases: i64[>..] = [];
+    var refs: u64 = 0;
+    var workers: u64 = 0;
+    for t,i in m.tables {
+        bases.push(slots.len);
+        if t.has_init { return c_error("unsupported C table initializer"); }
+        let external = c_extern_table(m,i as u32);
+        if !used[i] && (i != 0 || external) { continue; }
+        let lim = t.ty.limits;
+        if t.ty.index_type != wtype::IndexType.I32 { return c_error("unsupported C table layout"); }
+        if external {
+            if !lim.has_max || lim.max != lim.min || lim.min > 4096 {
+                return c_error("C externref tables must be fixed size with at most 4096 entries");
+            }
+            format(types,"#define WT_TABLE",i,"(i) ctx->refs[",refs,"ULL+(i)]\n");
+            // Even a zero-length table needs a valid C lvalue in the
+            // unreachable branch following its unconditional bounds trap.
+            refs += if lim.min == 0 { 1 } else { lim.min };
+        } else {
+            if lim.min > 65536 { return c_error("unsupported C table layout"); }
+            if i == 0 { workers = lim.min; }
+            format(types,"#define WT_BASE",i," ",slots.len,"ULL\n",
+                "#define WT_TABLE",i,"(i) slots[WT_BASE",i,"+(i)].ref\n");
+            slots.resize(slots.len+(lim.min as i64),0);
+        }
+    }
+    for el in m.elements {
+        if el.mode != wdec::SegmentModeKind.Active { continue; }
+        let size = m.tables[el.table_idx].ty.limits.min;
+        let off,ok = c_constant(m,el.offset_expr);
+        if !ok || off > size || (el.items_len as u64) > size-off { return c_error("invalid C element offset"); }
+        for j in el.items_len {
+            let expr = m.elem_exprs[el.items_start+j];
+            let entry,valid = c_constant(m,expr);
+            if !valid { return c_error("unsupported C table initializer"); }
+            if !c_extern_table(m,el.table_idx) {
+                slots[bases[el.table_idx]+(off as i64)+j] = entry as u32;
+            }
+        }
+    }
+    format(types,"#define NTABLE ",workers,"\n#define WT_SLOTS ",slots.len,"\n#define WT_REFS ",refs,"\n");
+    return wtype::err_ok();
+}
+
 fn compile_c99(m: const wdec::Module&, dir: const u8[:], guards: bool, spectre: bool,
                start: i64, budget_ns: i64) -> wtype::Error {
     if m.imports.len!=(m.imported_funcs as i64) { return c_error("unsupported non-function import"); }
@@ -167,24 +229,6 @@ fn compile_c99(m: const wdec::Module&, dir: const u8[:], guards: bool, spectre: 
     let admitted=library_views(m,roles,true);
     if !wtype::err_is_ok(admitted) { return admitted; }
     var slots: u32[>..]=[];
-    let size=library_workers(m,slots);
-    if (m.tables.len>0 && (m.tables[0].ty.limits.min!=size ||
-        m.tables[0].has_init || m.tables[0].ty.index_type!=wtype::IndexType.I32)) || size>65536 {
-        return c_error("unsupported C table layout");
-    }
-    // Tables without initializers or users need no emitted storage.
-    for t in m.tables { if t.has_init { return c_error("unsupported C table initializer"); } }
-    for el in m.elements {
-        if el.mode!=wdec::SegmentModeKind.Active { continue; }
-        if el.table_idx!=0 { return c_error("unsupported C element table"); }
-        let off,ok=c_constant(m,el.offset_expr);
-        if !ok || off>size || (el.items_len as u64)>size-off { return c_error("invalid C element offset"); }
-        for j in el.items_len {
-            let expr=m.elem_exprs[el.items_start+j];
-            let op=m.insns[expr.start].opcode;
-            if expr.len!=2 || (op!=0xd0 && op!=0xd2) { return c_error("unsupported C table initializer"); }
-        }
-    }
     var minimum: u64=0;
     var maximum: u64=0;
     if m.memories.len>0 {
@@ -217,8 +261,10 @@ fn compile_c99(m: const wdec::Module&, dir: const u8[:], guards: bool, spectre: 
         header.append("#endif\n");
     }
     format(types,"#ifndef WT_TYPES_H\n#define WT_TYPES_H\n#include \"wtime_aot_rt.h\"\n#define NM ",if m.memories.len>0 { m.memories.len } else { 1 },
-        "\n#define NG ",m.globals.len,"\n#define ND ",m.data.len,"\n#define NTABLE ",size,"\n#define NIMP ",m.imported_funcs,
+        "\n#define NG ",m.globals.len,"\n#define ND ",m.data.len,"\n#define NIMP ",m.imported_funcs,
         "\n#define MIN_PAGES ",minimum,"ULL\n#define MAX_PAGES ",maximum,"ULL\n");
+    let table_error = c_tables(m,slots,types);
+    if !wtype::err_is_ok(table_error) { return table_error; }
     types.append(C_TYPES);
     for i in wdec::mod_total_funcs(m) { format(types,"PRIVATE uint8_t f",i,"(Ctx *,V *);\n"); }
     types.append("#endif\n");
