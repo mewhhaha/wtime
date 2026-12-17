@@ -1,0 +1,18 @@
+(module
+  (import "h" "next" (func $next (result i32)))
+  (memory 1 3)
+  (global $value (mut i32) (i32.const -1))
+  (data $seed "\09")
+  (func $init
+    (global.set $value (call $next))
+    (drop (memory.grow (i32.const 1)))
+    (memory.init $seed (i32.const 65536) (i32.const 0) (i32.const 1))
+    (data.drop $seed))
+  (start $init)
+  (func (export "run") (result i32)
+    (if (i32.ne (memory.size) (i32.const 2)) (then unreachable))
+    (i32.add (i32.add (i32.load (i32.const 65536)) (global.get $value)) (call $next))
+    (global.set $value (i32.const -2))
+    (i32.store (i32.const 65536) (i32.const 0)))
+  (func (export "reuse")
+    (memory.init $seed (i32.const 0) (i32.const 0) (i32.const 1))))

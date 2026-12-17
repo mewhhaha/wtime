@@ -474,11 +474,98 @@ Adding a module-local `#[unsafe(naked)]` GPR-only `cont_fiber_switch` stub (skip
 
 ## X64 cold builds
 
-### FastCompile for x64 Store modules
+<a id="fastcompile-for-x64-store-modules"></a>
 
-[FastCompile](../tools/wtime-aot/README.md#short-lived-x64-store-modules)
-cut median compile and load time by 40% on Goose and 50% on Gdev relative
-to the updated Speed mode. Speed remains the default for repeated execution.
+### Default Speed for x64 Store modules
+
+These measurements cover the Rust v0.15.0 [Store optimizer](https://github.com/mewhhaha/wtime/blob/2fe6f48/tools/wtime-aot/README.md#store-optimization-levels).
+Its default `OptLevel::Speed` uses per-function compilation on eligible uncached x64 Store builds.
+See [automatic optimization](development.md#automatic-optimization) for the Goose implementation.
+The reference is the whole-module Speed build immediately before the
+switch. Both builds include the same allocator and loop rotation fixes.
+
+| Local x64 measurement | Previous Speed | New Speed |
+| --- | ---: | ---: |
+| Goose Memory64, compile and load (ms) | 329 | 241 |
+| Goose Memory64, compile and setup instructions (billions) | 21.027 | 16.508 |
+| Goose Memory64, guest wall time (ms) | 1,235 | 1,238 |
+| Goose Memory64, guest instructions (billions) | 20.0475 | 20.0615 |
+| Goose Memory64, serialized bytes | 20,579,061 | 19,804,917 |
+| Gdev routes, compile and load (ms) | 211 | 144 |
+| Gdev routes, compilation instructions (billions) | 13.622 | 9.094 |
+| Gdev routes, peak compilation RSS (MiB) | 349 | 368 |
+| Gdev routes, 2,400 batches (ms of thread CPU) | 153.5 | 152.3 |
+| Gdev routes, 2,400 batches (billions of guest instructions) | 3.476 | 3.379 |
+| Gdev routes, serialized bytes | 12,321,525 | 11,051,765 |
+
+These are local release builds with Rust 1.99.0 on a shared Linux Ryzen 7
+7800X3D. Cold figures are medians of four interleaved runs after one warmup.
+Goose used two jobs and produced byte-identical Wasm. All 16 example and
+address-width combinations matched their expected output. Gdev execution
+used 20 timed pairs after a warmup on a pinned CPU and six separate
+hardware-counter rounds. All route hashes matched. CPU contention caused
+large timing swings. The small guest time differences do not establish a
+speedup. Guest instruction counts changed by +0.07% on Goose and −2.77%
+on Gdev.
+
+Following one direct call from each entry point missed a hot loop in Gdev,
+raising guest instructions to 4.60 billion. Five calls recovered the
+3.38 billion result. Speed follows up to eight, measuring distance from
+the nearest entry point independently of export order. Optimizing every
+loop instead cost 13.32 billion compiler instructions on Gdev.
+
+In the 64-copy heapsort workload below, adding 200 Wasm `nop` instructions
+before each sift-down helper's first assignment pushed the helpers past
+the compact-loop cutoff. Before the switch, FastCompile used 15.0 million
+guest instructions for the first export and 26.0 million for the last.
+The new default used 13.9 million for both, matching whole-module Speed.
+Compiling that module cost about 178 million instructions, close to the
+179 million whole-module reference.
+
+#### Before consolidating the Store modes
+
+The next table uses the historical mode names. Its final column is the
+per-function implementation just before the export-order change.
+
+| Local x64 measurement | Speed | Previous FastCompile | FastCompile |
+| --- | ---: | ---: | ---: |
+| Goose Memory64, compile and load (ms) | 804 | 351 | 373 |
+| Goose Memory64, compile and setup instructions (billions) | 21.026 | 14.769 | 16.462 |
+| Goose Memory64, guest instructions (billions) | 20.048 | 20.830 | 20.062 |
+| Goose Memory64, cached guest wall time (ms) | 1,462 | 1,615 | 1,446 |
+| Goose Memory64, serialized bytes | 20,579,061 | 20,775,669 | 19,804,917 |
+| Gdev routes, compile and load (ms) | 1356 | 752 | 853 |
+| Gdev routes, compilation instructions (billions) | 13.621 | 8.422 | 9.054 |
+| Gdev routes, peak compilation RSS (MiB) | 340 | 321 | 367 |
+| Gdev routes, 2,400 batches (billions of guest instructions) | 3.476 | 3.391 | 3.379 |
+| Gdev routes, 2,400 batches (ms of thread CPU) | 163.42 | 158.38 | 159.84 |
+| Gdev routes, serialized bytes | 12,321,525 | 11,600,629 | 11,047,669 |
+
+The middle column uses the same local build series immediately before
+the per-function optimizer and loop selection changes. All three builds
+include the new allocator and shared compiler improvements. The first and
+last columns also include a correction to loop rotation when one loop
+produces the next loop's bound.
+
+These are interleaved release-build medians on a shared Linux Ryzen 7
+7800X3D with Rust 1.99.0. Each series discarded one warmup. We measured
+five fresh processes per mode for cold compilation, seven cached Goose
+self-builds on four logical CPUs and nine Gdev execution rounds on a
+pinned CPU. Goose used two jobs and produced byte-identical Wasm. All
+Gdev route hashes matched. CPU contention caused substantial timing
+variation, so small timing differences do not establish a speedup.
+Hardware counters measured user-space instructions across workers.
+
+The additional optimization cost 11% more compiler instructions on Goose
+and 8% more on Gdev than the previous FastCompile. On the 64-copy
+[heapsort](../tools/wtime-aot/fixtures/heapsort_i32.wat) workload described
+below, FastCompile and Speed both used 13.9 million guest instructions
+for either the first or the last export. Optimizing all those small loops
+raised FastCompile's compilation work from about 90 million to 170 million
+instructions, close to Speed's 172 million. Larger functions still depend
+on the bounded search for full loop optimization.
+
+#### Earlier measurements at 4017e61
 
 | Local x64 measurement | Speed v0.14.0 | Updated Speed | Updated FastCompile |
 | --- | ---: | ---: | ---: |
@@ -519,7 +606,8 @@ FastCompile also considers single loops and small wrappers, reuses pure
 expressions, and skips saving the Store context for local callees that
 cannot switch instances.
 
-The search budget still matters. A synthetic module repeated the
+In that earlier build, export order affected which functions received
+full optimization. A synthetic module repeated the
 [heapsort fixture](../tools/wtime-aot/fixtures/heapsort_i32.wat) 64 times
 with separate exported sort functions and helpers sharing one initializer.
 For 25 sorts of 2,048 keys, the first export used 13.9 million instructions
@@ -781,8 +869,8 @@ The baseline emitter groups adjacent, disjoint local copies, reuses short
 branches to the same trap, and keeps frequently accessed locals in registers
 across loops that make no calls. It can also use comparison flags directly
 for `select` and encode constant stores without an intermediate register.
-The default optimizing compiler and the opt-in Store short-run mode are
-outside this comparison.
+This comparison excludes the default optimizing compiler and the Store
+short-run mode available at the time.
 
 On a shared Ryzen 7 7800X3D running Linux x64, the Gdev tutorial library
 shrank by 1,126,400 bytes (7.2%). Builds with one worker, eight workers,

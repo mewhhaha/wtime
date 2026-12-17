@@ -1,0 +1,21 @@
+(component
+  (core module $owner
+    (type $item (sub (struct (field i32))))
+    (type $child (sub $item (struct (field i32) (field i64))))
+    (global (export "seed") (ref $child) (struct.new $child (i32.const 5) (i64.const 42)))
+    (global $v (export "value") (mut (ref $item)) (struct.new $item (i32.const 7)))
+    (func (export "read") (result i32) (struct.get $item 0 (global.get $v))))
+  (core instance $lib (instantiate $owner))
+  (core module $command
+    (type $other (struct (field i64)))
+    (type $item (struct (field (mut i32))))
+    (import "state" "seed" (global $s (ref $item)))
+    (import "state" "read" (func $read (result i32)))
+    (import "state" "value" (global $v (mut (ref $item))))
+    (func (export "run") (result i32)
+      (global.set $v (struct.new $item (i32.add (call $read) (struct.get $item 0 (global.get $s)))))
+      (i32.ne (call $read) (i32.const 12))))
+  (core instance $app (instantiate $command (with "state" (instance $lib))))
+  (func $run (result (result)) (canon lift (core func $app "run")))
+  (instance $cli (export "run" (func $run)))
+  (export "wasi:cli/run@0.2.0" (instance $cli)))

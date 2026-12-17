@@ -1,0 +1,53 @@
+(component
+  (core module $owner
+    (type $bytes (array (mut i8)))
+    (type $node (struct (field (mut (ref null $node))) (field i32)))
+    (global $scratch (mut (ref null $bytes)) (ref.null $bytes))
+    (global $root (mut (ref null $node)) (ref.null $node))
+    (func (export "make") (result (ref $node))
+      ;; Leave a hole ahead of the live cycle so collection must move it.
+      (global.set $scratch (array.new_default $bytes (i32.const 64000)))
+      (global.set $root (struct.new $node (ref.null $node) (i32.const 123)))
+      (struct.set $node 0 (global.get $root)
+        (struct.new $node (global.get $root) (i32.const 456)))
+      (ref.as_non_null (global.get $root)))
+    (func (export "new") (param i32) (result (ref $node))
+      (struct.new $node (ref.null $node) (local.get 0)))
+    (func (export "read") (param (ref null $node)) (result i32)
+      (struct.get $node 1 (local.get 0)))
+    (func (export "churn") (result (ref null $node))
+      (local $i i32)
+      (loop $again
+        (global.set $scratch (array.new_default $bytes (i32.const 64000)))
+        (br_if $again (i32.lt_u (local.tee $i (i32.add (local.get $i) (i32.const 1))) (i32.const 600))))
+      (struct.get $node 0 (struct.get $node 0 (global.get $root)))))
+  (core instance $lib (instantiate $owner))
+  (core module $command
+    (type $node (struct (field (mut (ref null $node))) (field i32)))
+    (type $nodes (array (mut (ref null $node))))
+    (import "state" "make" (func $make (result (ref $node))))
+    (import "state" "new" (func $new (param i32) (result (ref $node))))
+    (import "state" "read" (func $read (param (ref null $node)) (result i32)))
+    (import "state" "churn" (func $churn (result (ref null $node))))
+    (table 2 (ref null $nodes))
+    (func (export "run") (result i32)
+      (local $r (ref null $node))
+      (local $extra (ref null $node))
+      (local.set $r (call $make))
+      ;; The table is the only owner of the array and its first entry.
+      (table.set (i32.const 1) (array.new_fixed $nodes 2
+        (struct.new $node (local.get $r) (i32.const 789)) (local.get $r)))
+      ;; The peer creates and later reads this object. Only the caller
+      ;; keeps it live, and neither compiler can defer its allocation.
+      (local.set $extra (call $new (i32.const 321)))
+      (if (i32.eqz (ref.eq (local.get $r) (call $churn))) (then unreachable))
+      (if (i32.ne (call $read (local.get $extra)) (i32.const 321)) (then unreachable))
+      (if (i32.ne (struct.get $node 1 (struct.get $node 0 (local.get $r))) (i32.const 456)) (then unreachable))
+      (local.set $extra (array.get $nodes (table.get (i32.const 1)) (i32.const 0)))
+      (if (i32.ne (struct.get $node 1 (local.get $extra)) (i32.const 789)) (then unreachable))
+      (if (i32.eqz (ref.eq (local.get $r) (struct.get $node 0 (local.get $extra)))) (then unreachable))
+      (i32.ne (struct.get $node 1 (array.get $nodes (table.get (i32.const 1)) (i32.const 1))) (i32.const 123))))
+  (core instance $app (instantiate $command (with "state" (instance $lib))))
+  (func $run (result (result)) (canon lift (core func $app "run")))
+  (instance $cli (export "run" (func $run)))
+  (export "wasi:cli/run@0.2.0" (instance $cli)))

@@ -11,6 +11,7 @@ EXTRA_BINARIES = ("wtime-aot", "wtime-run", "wtime-bindgen")
 ALL_BINARIES = (PRIMARY_BINARY, *EXTRA_BINARIES)
 TARGETS = (
     "aarch64-apple-darwin",
+    "x86_64-apple-darwin",
     "aarch64-unknown-linux-gnu",
     "x86_64-unknown-linux-gnu",
 )
@@ -99,9 +100,14 @@ def generate_formula(version_raw: str, checksums_text: str, repo: str = DEFAULT_
         f'  version "{version}"',
         '  license any_of: ["MIT", "Apache-2.0"]',
         "",
+        '  depends_on "openssl@3"',
+        "",
         "  on_macos do",
         "    on_arm do",
         *_emit_target_block(repo, tag, "aarch64-apple-darwin", digests, "      "),
+        "    end",
+        "    on_intel do",
+        *_emit_target_block(repo, tag, "x86_64-apple-darwin", digests, "      "),
         "    end",
         "  end",
         "",
@@ -123,6 +129,8 @@ def generate_formula(version_raw: str, checksums_text: str, repo: str = DEFAULT_
             [
                 f'    resource("{extra}").stage do',
                 f'      bin.install "{extra}"',
+                *(['      doc.install "LICENSE.roots"'] if extra == "wtime-run" else []),
+                *(['      lib.install "libwtime_tier.so" if File.exist?("libwtime_tier.so")'] if extra == "wtime-aot" else []),
                 "    end",
             ]
         )

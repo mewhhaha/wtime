@@ -2,6 +2,81 @@
 
 All notable changes to `wtime` are documented in this file.
 
+## Unreleased
+
+- **Breaking**. Removed Rust output from `wtime-aot` and `wtime-bindgen`, including generated projects, guest shims and host bindings. Linux AOT builds default to the selected native architecture. Desktop builds default to C library generation. WIT output defaults to Goose.
+- CI bootstraps with the v0.17.1 Goose compiler. Recorded fixtures and native Goose tests replace the live comparison checkout. The release gate requires every verification job to succeed.
+
+## [0.17.3] - 2026-12-17
+
+### Fixed
+
+- The packaged Linux x64 `wtime-aot` now targets x86-64-v2. Earlier
+  archives could require AVX2 or AVX-512 at startup depending on the
+  release builder. The release check runs the installed compiler and a
+  generated executable on an emulated Nehalem CPU. The v0.17.2 tag
+  did not ship because QEMU 8.2 lacked the required `openat2` syscall.
+
+## [0.17.1] - 2026-12-17
+
+### Fixed
+
+- Linux x64 standalone AOT executables now return the working directory
+  and resolve paths through `getcwd` and `gs_os_realpath` when the caller
+  grants access. This restores relative symlink and configuration path
+  resolution for memory32 and memory64 guests. Recompile affected
+  executables with v0.17.1 to pick up the fix. ([#30](https://github.com/mewhhaha/wtime/pull/30))
+
+## [0.17.0] - 2026-12-17
+
+### First Goose release
+
+- The runtime, compilers, WASI hosts, component tools and bindings now
+  build from Goose source with `goosew` and the previous `wtime-aot`.
+  Only the optional host TLS build links to a system TLS provider.
+- The release includes the CLI, runner, AOT compiler, binding generator
+  and C SDK. Linux x64 also ships the optional tier compiler.
+- The public C header and AOT cdylib ABI 8 remain compatible. The Rust
+  workspace ends at v0.16.0. Consumers of the Rust crates should pin that
+  release or migrate to the C or Goose interfaces.
+- Rebuild native caches when upgrading. The Goose reader recognizes
+  [specific trusted Rust producers](docs/development.md#reading-trusted-rust-bundles-with-goose).
+  An unmodified Rust receiver rejects Goose bundles. Keep a matching
+  reader and writer when exchanging precompiled components.
+- [Benchmark results](https://github.com/mewhhaha/wtime/issues/25) include
+  remaining regressions in Pen execution and large C builds.
+
+## [0.16.0] - 2026-12-17
+
+### Final Rust release
+
+- The Linux C backend supports guard pages for 32-bit memory zero.
+  Static range checks can also remove redundant bounds checks on known
+  addresses without guard pages.
+- Generated C keeps more SIMD operations in vector registers, including
+  bit selection, lane updates and integer dot products.
+- The C and x64 backends recognize more read-only host input loops,
+  including multiple cursors, variable strides, multiple exits and
+  checked slices. The shared library interface remains ABI 8.
+
+## [0.15.0] - 2026-12-13
+
+### Faster default x64 Store compilation
+
+- The default `OptLevel::Speed` now compiles eligible uncached x64 Store
+  modules one function at a time. `ShortRun` and `FastCompile` are deprecated.
+  Remove those settings or use `Speed`. Both configuration setters accept
+  the old names and the engine reports `Speed`.
+- In [local measurements](docs/benchmarks.md#default-speed-for-x64-store-modules),
+  compile and load time fell by 27% on Goose and 32% on Gdev compared
+  with the previous whole-module optimizer. Serialized images shrank by
+  4% and 10%. Guest execution times were within measurement noise.
+- Cached builds retain whole-module optimization. Turning caching on or
+  off can change serialized bytes. Gdev peak compilation memory increased
+  by about 19 MiB.
+- Loop optimization no longer depends on the order of Store exports.
+  The compiler CLI, other architectures and cdylib ABI 8 are unchanged.
+
 ## [0.14.0] - 2026-12-12
 
 ### Faster compilation for short-lived x64 Store modules

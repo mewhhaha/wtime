@@ -1,7 +1,7 @@
 # `wtime-aot --backend x64` Architecture & wtime-aot cdylib ABI 8 Contract
 
 This document specifies the target envelope, admission rules, internal ABI,
-runtime stack/memory model, and security/CET guarantees of `tools/wtime-aot`'s
+runtime stack/memory model, and security/CET guarantees of `wtime-aot`'s
 direct Linux x86-64 backend (`--backend x64`, emitting both `--cdylib`
 shared libraries and standalone static Linux x86-64 `ET_EXEC` executables).
 
@@ -13,7 +13,7 @@ shared libraries and standalone static Linux x86-64 `ET_EXEC` executables).
 - **Zero external build/runtime dependencies**:
   - The compiler crate (`tools/wtime-aot`) is `#![forbid(unsafe_code)]` and
     depends only on in-tree `wtime-types` and `wtime-validate` (zero external
-    crates, zero `clang`/`rustc`/`ld.lld` subprocesses).
+    crates, zero `clang`/`ld.lld` subprocesses).
   - Emitted ELF64 `.so` shared libraries and standalone static ELF64 `ET_EXEC`
     executables have zero `DT_NEEDED`, zero `PT_INTERP`, zero dynamic
     relocations, and zero `libc` dependency (direct Linux x86-64 syscalls).
@@ -21,47 +21,24 @@ shared libraries and standalone static Linux x86-64 `ET_EXEC` executables).
   `pmaddubsw`, `pmulhrsw`) + SSE4.1 (`round*`, `pextr*`/`pinsr*`, `pmovsx*`/
   `pmovzx*`, `pmulld`, `pmin*`/`pmax*`, `ptest`, `pcmpeqq`) + SSE4.2 (`pcmpgtq`)
   + POPCNT.
-- **Optional ISA (`TargetIsa { has_abm_bmi1, has_bmi2, has_avx2 }`)**:
-  - `x64-v3` (`has_abm_bmi1 = true, has_bmi2 = true, has_avx2 = true`): emits
-    `lzcnt`/`tzcnt` for `clz`/`ctz`, BMI2 `shlx`/`shrx`/`sarx` for variable
-    shifts (eliminating `RCX` clobbers and extra copies on `shl`/`shr_s`/
-    `shr_u`), 3-operand `rorx` for immediate rotates (variable `rotl`/`rotr`
-    still use `CL`/`RCX`), 3-operand 128-bit VEX scalar/SIMD FP & vector ops
-    (`v{add,sub,mul,div}{ss,sd,pd}`, `v{min,max}pd`, `vmovdqu`, `vpshufd`), and
-    256-bit AVX2 VEX loops (`vmovdqu`, `vmovupd`, `vbroadcastsd`, `vpbroadcastb`,
-    `vpmovzxbw`, `vpaddw`, `vpmulhuw`, `vpsrlw`, `vpackuswb`, `vpermq`, `vpxor`,
-    `vpsadbw`, `vpaddq`, `vextracti128`) for bulk memory copy/fill, byte-sum
-    reductions, 3-tap byte blur+divide loops, bit-exact 256-bit `f64x4` SLP,
-    and 2×-unrolled `F64AxpyLoop` auto-vectorization (strictly no FMA
-    contraction), with mandatory `vzeroupper` before every external/helper call
-    and return boundary.
-  - `x64-v2` (`has_abm_bmi1 = false, has_bmi2 = false, has_avx2 = false`):
-    emits branchless `bsr`/`bsf` + `cmovz`, legacy `shl`/`shr`/`sar`/`rol`/
-    `ror`, and 128-bit SSE2 memory/reduction loops.
-  - `--target-cpu native` probes host features (`lzcnt`, `bmi1`, `bmi2`,
-    `avx2`); `generic` / `x86-64-v2` select `x64-v2`; `x86-64-v3`,
-    `x86-64-v4`, `znver<digits>`, and listed Intel Haswell+ profiles select
-    `x64-v3`; unrecognized CPU names are rejected.
-  - Cache keys bind the resolved profile (`x64-v2` vs `x64-v3`), never raw
-    `"native"`.
-- **Mandatory runtime CPUID, OSXSAVE/XCR0 & CET shadow-stack (`SHSTK`) gate**:
-  - `wtime_aot_new` (and standalone `_start`) probes CPUID leaves `0`, `1`
-    (`ECX[27]` OSXSAVE, `ECX[28]` AVX), `0x8000_0000`/`0x8000_0001` (unsigned
-    comparison), and `7` (`EBX[3]` BMI1, `EBX[5]` AVX2, `EBX[8]` BMI2,
-    `ECX[7]` `CET_SS`) to verify baseline/optional ISA features and records
-    `CET_SS` in `Ctx`. When `has_avx2` is enabled, startup also executes
-    `xgetbv(0)` and requires `(XCR0 & 0x6) == 0x6` (OS XMM/YMM state enabled)
-    before running any AVX2 code, failing closed with `TRAP_UNSUPPORTED_ISA (22)`
-    if the CPU or OS lacks AVX2 support.
-  - Because generated `.so` code switches `rsp` to a dedicated 8 MiB guest stack
-    without emitting `GNU_PROPERTY_X86_FEATURE_1_SHSTK`, **both `wtime_aot_new`
-    and every top-level `wtime_aot_call_*` wrapper** check `rdsspq rax` whenever
-    `cpu_has_cet_ss != 0`. If hardware shadow stacks are active on the calling
-    thread (`rax != 0`), the call fails closed with `TRAP_UNSUPPORTED_ISA (22)`
-    (`"Unsupported CPU ISA"`) without switching `rsp`. (Callers on CET-active
-    threads should use `--backend c`, which compiles and links with
-    `-fcf-protection=return` and verifies `GNU_PROPERTY_X86_FEATURE_1_SHSTK` on
-    the resulting `.so`.)
+- **Optional ISA profiles** are selected once for each compilation.
+  - `generic` and `x86-64-v2` use the baseline. Leading and trailing zero
+    counts use `bsr` or `bsf` with a conditional move for zero input.
+  - `x86-64-v3` adds LZCNT, BMI1, BMI2 and AVX2. The Goose register emitter
+    uses `lzcnt`, `tzcnt`, variable `shlx`, `shrx`, `sarx`, immediate
+    `rorx` and VEX-encoded 128-bit bit selection.
+  - `x86-64-v4` also requires AVX512F, DQ, BW and VL. The register emitter
+    uses `vpternlogd` for vector bit selection.
+  - The [resolver](../../src/aot/cache.goose) maps Intel aliases and
+    `znver<N>` to these profiles. The launcher supplies Linux feature flags
+    for `native`. Aliases of the same profile share a build cache key.
+- **Runtime checks** apply to standalone executables and Library Protocol
+  constructors. Both check CPUID and require OSXSAVE, AVX and enabled
+  vector state in XCR0 for v3 and v4. The v3 mask is `0x06` and the v4
+  mask is `0xe6`. Incompatible libraries return a null handle with trap 22.
+  Before a top-level guest stack switch the library also checks the
+  calling thread with `rdsspq` and reports the same trap when a hardware
+  shadow stack is active.
 
 ## 2. Admission Contract & Compiler Caps
 
@@ -179,10 +156,7 @@ the cached CLI default or setting `verify: false`). - Cached `build --cache` inv
 
 ### Baseline compilation
 
-`--baseline` selects a build-time tier. It preserves ABI 8, including stack
-limits, trap propagation, and the calling convention between functions in
-different tiers. The [baseline guide](../../tools/wtime-aot/README.md#fast-x64-cold-builds)
-lists eligibility rules and profile options.
+The [Goose compiler](../development.md#automatic-optimization) uses one automatic policy and accepts `--baseline` as a compatibility spelling.
 
 - `module::needs_admission` controls both the projection and the admission
   scan. Keep operations that contribute target checks, resource charges,
@@ -228,7 +202,7 @@ lists eligibility rules and profile options.
     signal handlers and always enforce explicit software memory bounds checks.
   - Passing `--guard-pages` with `--cdylib` on `--backend x64` or
     `--backend aarch64` (mutually exclusive with `--spectre-mitigations`,
-    rejected with exit code `2` on `--backend rust`/`--backend c`, and bound
+    rejected with exit code `2` on `--backend c`, and bound
     into build and incremental cache keys) enables `8 GiB + 64 KiB` `PROT_NONE`
     virtual guard reservations around `memory32` linear memory 0 (even when
     `max_pages == 0`), emits `DT_FLAGS_1 = DF_1_NODELETE` in `.dynamic` so
@@ -250,7 +224,7 @@ lists eligibility rules and profile options.
     with `SIG_DFL`.
 
 ### wtime-aot cdylib ABI 8 Exports (23 Symbols)
-All four cdylib backends (`x64`, `aarch64`, `c`, `rust`) expose the 18 core Library Protocol v1 C-ABI symbols plus 5 additive symbols (RO and RW host view bind/unbind and parallel worker dispatch):
+All three cdylib backends (`x64`, `aarch64`, `c`) expose the 18 core Library Protocol v1 C-ABI symbols plus 5 additive symbols (RO and RW host view bind/unbind and parallel worker dispatch):
 - Metadata: `wtime_aot_abi_version` (returns `1`), `wtime_aot_trap_message`,
   `wtime_aot_import_count`, `wtime_aot_import_name` (exact byte lengths, preserving
   embedded NULs).
@@ -264,7 +238,7 @@ All four cdylib backends (`x64`, `aarch64`, `c`, `rust`) expose the 18 core Libr
   `in_call != 0`, or limit failure), `wtime_aot_get_global` (returns `1` on
   `NULL` handle or while `in_call != 0`), `wtime_aot_set_global` (returns `1` on
   `NULL` handle or while `in_call != 0`).
-- **Host memories.** C, Rust, AArch64 and x64 support non-shared 32-bit extra memories with 64 KiB
+- **Host memories.** C, AArch64 and x64 support non-shared 32-bit extra memories with 64 KiB
   pages, minimum zero and an explicit maximum. A memory export named
   `squid:host_ro` or prefixed `squid:host_ro_` declares a read-only host view;
   `squid:host_rw` or `squid:host_rw_` declares exclusive writable destination memory.
@@ -292,13 +266,12 @@ All four cdylib backends (`x64`, `aarch64`, `c`, `rust`) expose the 18 core Libr
 - **Parallel pure worker dispatch**: `wtime_aot_call_pure_worker(ac, table_slot, args4, res_out, trap_out)`
   invokes a static `table 0` defined function matching `(i32×4) -> i32` or `(i64×4) -> i64`
   on any host worker thread while the parent thread is synchronously inside a `host_fn`
-  callback (`ac->ctx->in_call != 0`). On C, Rust, AArch64 and x64 any bound RW slot, including
+  callback (`ac->ctx->in_call != 0`). On C, AArch64 and x64 any bound RW slot, including
   an empty binding, blocks this entry point and the `squid:par.dispatch` import
   with host failure 2 and `TRAP_HOST` (19). Each allowed call takes a private snapshot of `ac->ctx`,
   clamps `stack_floor` to the worker stack, disables `host_fn` (`TRAP_HOST`) and
   `memory.grow` (`-1`), and shares read/write `ac->mem` and bound `squid:host_ro*` views
-  zero-copy across concurrent threads. Rust checks byte ranges explicitly and synchronizes
-  worker accesses to memory 0. Guard-page backends recover traps independently on each thread.
+  zero-copy across concurrent threads. Guard-page backends recover traps independently on each thread.
 - **Handle lifetime & serialization**: a `WtimeHandle` is single-threaded and
   must not be called concurrently from multiple host threads. During a
   synchronous `host_fn` callback, the handle is marked `in_call != 0`; all
@@ -312,7 +285,7 @@ All four cdylib backends (`x64`, `aarch64`, `c`, `rust`) expose the 18 core Libr
   `wtime_aot_active_allocate`, `wtime_aot_active_reset`,
   `wtime_aot_active_get_global`. Synchronous callback reentry is capped at
   `MAX_ACTIVE_REENTRY_DEPTH = 16` on `--backend x64` (`TRAP_CALL_STACK = 8`).
-- **MXCSR isolation**: all three x86-64 cdylib backends (`x64`, `c`, `rust`) save host MXCSR on entry, execute Wasm
+- **MXCSR isolation**: both x86-64 cdylib backends (`x64`, `c`) save host MXCSR on entry, execute Wasm
   under canonical `0x1f80` (subnormals preserved, round-to-nearest-even), restore
   host MXCSR around `host_fn` callbacks, and restore host MXCSR on normal or
   trapping return.
@@ -347,8 +320,6 @@ See [`docs/architecture/security-model.md`](../architecture/security-model.md) f
     `call_indirect`, and `br_table` checks (failing compilation with `#error` on unsupported
     architectures), and volatile-zeroes committed memory and `Ctx` in `wtime_aot_drop` and failing
     `wtime_aot_new` cleanup.
-  - `--backend rust`: rejects `--spectre-mitigations` fail-closed (safe Rust cannot emit hardware
-    speculation barriers).
 - **Standalone clock controls**: standalone `x64`, `aarch64`, and Goose (`wtime-aot-rt`) runners
   accept `--no-clock` (returns WASI `EACCES` / `0`; standalone `x64`/`aarch64` ELFs omit
   `clock_gettime` syscalls completely when `--timing-json` is absent, and Goose skips internal
@@ -361,7 +332,7 @@ In native Store ABI v3 modules, instance header offset 216 holds a non-null poin
 to a Store-owned, aligned 32-bit interrupt word (pointing to a zero word when
 polling is inactive). x64 and AArch64 loop headers read the word directly without a
 null check and propagate a nonzero trap code through the ordinary trap epilogue. The
-Rust host retains the word across calls and preserves the pointer when it restores an
+host retains the word across calls and preserves the pointer when it restores an
 instance from a snapshot.
 
 ### Restoring a Store instance

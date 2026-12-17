@@ -1,0 +1,372 @@
+PUBLIC uint32_t wtime_aot_abi_version(void) { return 1; }
+PUBLIC int32_t wtime_aot_trap_message(uint8_t code, const char **text, size_t *len) {
+    if (!code || code > sizeof messages / sizeof *messages) return 1;
+    if (text) *text = messages[code-1];
+    if (len) *len = strlen(messages[code-1]);
+    return 0;
+}
+PUBLIC uint32_t wtime_aot_import_count(void) { return NIMP; }
+PUBLIC int32_t wtime_aot_import_name(uint32_t i, const char **m, size_t *ml, const char **s, size_t *sl) {
+    if (i >= NIMP) return 1;
+    if (m) *m = imports[i].module.text;
+    if (ml) *ml = imports[i].module.len;
+    if (s) *s = imports[i].field.text;
+    if (sl) *sl = imports[i].field.len;
+    return 0;
+}
+
+static int matches(Name n, const char *p, size_t len) {
+    return n.len == len && (!len || (p && !memcmp(n.text,p,len)));
+}
+
+// A handle can move between threads. Cache the calling thread's stack
+// bounds in TLS so repeated entries avoid parsing /proc/self/maps while
+// still tracking thread moves and alternate stacks safely.
+static __thread uintptr_t tls_stack_low = 0, tls_stack_high = 0, tls_stack_floor = 0;
+static NOINLINE uintptr_t stack_floor(void) {
+    volatile uint8_t probe = 0;
+    uintptr_t sp = (uintptr_t)&probe;
+    uintptr_t budget = sp > 8388608 ? sp - 8388608 : 0;
+    if (sp >= tls_stack_low && sp < tls_stack_high) {
+        return tls_stack_floor > budget ? tls_stack_floor : budget;
+    }
+#if defined(_WIN32)
+    ULONG_PTR low, high;
+    GetCurrentThreadStackLimits(&low,&high);
+    if (!low || high <= low) return UINTPTR_MAX;
+    size_t size = high - low;
+#elif defined(__APPLE__)
+    pthread_t thread = pthread_self();
+    size_t size = pthread_get_stacksize_np(thread);
+    uintptr_t high = (uintptr_t)pthread_get_stackaddr_np(thread);
+    if (!size || high < size) return UINTPTR_MAX;
+    uintptr_t low = high - size;
+#else
+    pthread_attr_t attr;
+    void *addr;
+    size_t size;
+    if (pthread_getattr_np(pthread_self(),&attr)) return UINTPTR_MAX;
+    int err = pthread_attr_getstack(&attr,&addr,&size);
+    pthread_attr_destroy(&attr);
+    if (err || !addr || !size) return UINTPTR_MAX;
+    uintptr_t low = (uintptr_t)addr;
+    uintptr_t high = low + (uintptr_t)size;
+#endif
+    uintptr_t floor = low + (size < 262144 ? size/2 : 131072);
+    if (high > low && sp >= low && sp < high) {
+        tls_stack_low = low;
+        tls_stack_high = high;
+        tls_stack_floor = floor;
+    }
+    return floor > budget ? floor : budget;
+}
+static int status(uint8_t code, uint8_t *trap) {
+    if (!code) return 0;
+    if (trap) *trap = code;
+    return code == 19 ? 2 : 1;
+}
+
+#ifdef WT_GUARD_ACTIVE
+typedef struct {
+    sigjmp_buf env;
+    volatile uintptr_t base;
+    volatile sig_atomic_t active;
+} WtGuardFrame;
+static __thread WtGuardFrame wt_guard_tls;
+static struct sigaction wt_prev_segv;
+static struct sigaction wt_prev_bus;
+static pthread_once_t wt_guard_once = PTHREAD_ONCE_INIT;
+
+static void wt_guard_handler(int sig, siginfo_t *info, void *uc) {
+    if (wt_guard_tls.active && info != NULL) {
+        uintptr_t base = wt_guard_tls.base;
+        uintptr_t fa = (uintptr_t)info->si_addr;
+        if (fa >= base && fa < base + (uintptr_t)WT_GUARD_SPAN) {
+            wt_guard_tls.active = 0;
+            siglongjmp(wt_guard_tls.env, 1);
+        }
+    }
+    const struct sigaction *prev = (sig == SIGBUS) ? &wt_prev_bus : &wt_prev_segv;
+    if ((prev->sa_flags & SA_SIGINFO) && prev->sa_sigaction != NULL) {
+        prev->sa_sigaction(sig, info, uc);
+        return;
+    }
+    if (prev->sa_handler == SIG_IGN) return;
+    if (prev->sa_handler != SIG_DFL && prev->sa_handler != NULL) {
+        prev->sa_handler(sig);
+        return;
+    }
+    struct sigaction dfl;
+    memset(&dfl, 0, sizeof(dfl));
+    dfl.sa_handler = SIG_DFL;
+    sigaction(sig, &dfl, NULL);
+    raise(sig);
+}
+
+static void wt_guard_install_once(void) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_sigaction = wt_guard_handler;
+    sa.sa_flags = SA_SIGINFO | SA_NODEFER;
+    sigemptyset(&sa.sa_mask);
+    (void)sigaction(SIGSEGV, &sa, &wt_prev_segv);
+    (void)sigaction(SIGBUS, &sa, &wt_prev_bus);
+}
+#endif
+
+static uint8_t invoke(Ctx *ctx, Fn run, V *args) {
+    if (!ctx->depth) ctx->floor = stack_floor();
+    if (ctx->depth > 16 || !room(ctx,0)) return 8;
+    uint64_t prev = ctx->host_fp;
+    ctx->host_fp = fp_get();
+    ++ctx->depth;
+    fp_set(GUEST_MODE);
+    Fn volatile callee = run;
+#ifdef WT_GUARD_ACTIVE
+    WtGuardFrame prev_g = wt_guard_tls;
+    pthread_once(&wt_guard_once, wt_guard_install_once);
+    uint8_t code;
+    if (WT_UNLIKELY(sigsetjmp(wt_guard_tls.env, 0) != 0)) {
+        code = 2;
+    } else {
+        wt_guard_tls.base = (uintptr_t)ctx->mem[0].base;
+        __asm__ __volatile__("" ::: "memory");
+        wt_guard_tls.active = 1;
+        __asm__ __volatile__("" ::: "memory");
+        code = callee(ctx, args);
+    }
+    wt_guard_tls.active = 0;
+    __asm__ __volatile__("" ::: "memory");
+    wt_guard_tls = prev_g;
+#else
+    uint8_t code = callee(ctx,args);
+#endif
+    fp_set(ctx->host_fp);
+    --ctx->depth;
+    ctx->host_fp = prev;
+    return code;
+}
+
+static int writable(Ctx *ctx) {
+    for (unsigned i=1;i<NM;i++) if (roles[i]==2 && ctx->mem[i].bound) return 1;
+    return 0;
+}
+uint8_t host_call(Ctx *ctx, uint32_t i, uint64_t token, uint64_t arg, V *out, int narrow, int parallel) {
+    if (!ctx->callback || (parallel && writable(ctx))) return 19;
+    Active ac = {ctx,ctx->mem[0].base};
+    uint64_t value=0;
+    fp_set(ctx->host_fp);
+#ifdef WT_GUARD_ACTIVE
+    sig_atomic_t prev_ga = wt_guard_tls.active;
+    wt_guard_tls.active = 0;
+    __asm__ __volatile__("" ::: "memory");
+#endif
+    int rc = ctx->callback(ctx->user,&ac,i,token,arg,&value);
+#ifdef WT_GUARD_ACTIVE
+    __asm__ __volatile__("" ::: "memory");
+    wt_guard_tls.active = prev_ga;
+#endif
+    fp_set(GUEST_MODE);
+    if (rc) return 19;
+    if (out) out->u = narrow ? (uint32_t)value : value;
+    return 0;
+}
+
+static size_t allocation(Ctx *ctx) {
+#ifdef WT_GUARD_ACTIVE
+    (void)ctx;
+    return WT_GUARD_SPAN;
+#else
+    return ctx->max_pages ? ctx->max_pages << 16 : 1;
+#endif
+}
+#ifdef WT_SPECTRE_MITIGATIONS
+static void scrub_bytes(void *ptr, size_t count) {
+    volatile uint8_t *bytes = ptr;
+    for (size_t i=0; i<count; i++) bytes[i]=0;
+}
+#endif
+
+// Workers own their copied context, but borrow all memory from the parent.
+static void release_context(Ctx *ctx) {
+#ifdef WT_SPECTRE_MITIGATIONS
+    scrub_bytes(ctx,sizeof *ctx);
+#endif
+    free(ctx);
+}
+
+PUBLIC void wtime_aot_drop(Ctx *ctx) {
+    if (!ctx || ctx->depth) return;
+#ifdef WT_SPECTRE_MITIGATIONS
+    scrub_bytes(ctx->mem[0].base,ctx->mem[0].len);
+#endif
+#ifdef _WIN32
+    VirtualFree(ctx->mem[0].base,0,MEM_RELEASE);
+#else
+    munmap(ctx->mem[0].base,allocation(ctx));
+#endif
+    release_context(ctx);
+}
+
+PUBLIC Ctx *wtime_aot_new(void *user, Callback callback, uint64_t limit, uint8_t *trap) {
+    if (!limit) limit=1048576;
+    if (MIN_PAGES > limit) { status(11,trap); return NULL; }
+    if (limit > MAX_PAGES) limit=MAX_PAGES;
+    if (limit > (SIZE_MAX>>16)) { status(10,trap); return NULL; }
+    Ctx *ctx=calloc(1,sizeof *ctx);
+    if (!ctx) { status(12,trap); return NULL; }
+    ctx->max_pages=limit;
+    ctx->callback=callback;
+    ctx->user=user;
+    size_t bytes=allocation(ctx);
+#ifdef _WIN32
+    uint8_t *base=VirtualAlloc(NULL,bytes,MEM_RESERVE,PAGE_NOACCESS);
+    if (!base) { release_context(ctx); status(12,trap); return NULL; }
+    if (MIN_PAGES && !VirtualAlloc(base,(size_t)(MIN_PAGES<<16),MEM_COMMIT,PAGE_READWRITE)) {
+        VirtualFree(base,0,MEM_RELEASE); release_context(ctx); status(12,trap); return NULL;
+    }
+#elif defined(WT_GUARD_ACTIVE)
+    size_t init_bytes=(size_t)(MIN_PAGES<<16);
+    int mflags=MAP_PRIVATE|MAP_ANONYMOUS;
+#ifdef MAP_NORESERVE
+    mflags|=MAP_NORESERVE;
+#endif
+    uint8_t *base=mmap(NULL,bytes,PROT_NONE,mflags,-1,0);
+    if (base==MAP_FAILED) { release_context(ctx); status(12,trap); return NULL; }
+    if (init_bytes && mprotect(base,init_bytes,PROT_READ|PROT_WRITE)!=0) {
+        munmap(base,bytes); release_context(ctx); status(12,trap); return NULL;
+    }
+#else
+    uint8_t *base=mmap(NULL,bytes,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+    if (base==MAP_FAILED) { release_context(ctx); status(12,trap); return NULL; }
+#endif
+#ifdef WT_LINEAR_MEMORY_NO_THP
+    madvise(base,bytes,MADV_NOHUGEPAGE);
+#endif
+    ctx->mem[0]=(Memory){base,MIN_PAGES<<16,1};
+    for (size_t i=1;i<NM;i++) ctx->mem[i].base=base;
+    V arg={0};
+    uint8_t code=invoke(ctx,initialize,&arg);
+    if (code) { status(code,trap); wtime_aot_drop(ctx); return NULL; }
+    return ctx;
+}
+
+PUBLIC int32_t wtime_aot_call_export(Ctx *ctx, const char *p, size_t n, uint64_t arg, uint64_t *result, uint8_t *trap) {
+    if (!ctx) return 3;
+    if (ctx->depth) return status(19,trap);
+    for (const Export *e=exports;e->run;e++) {
+        if (!matches(e->name,p,n)) continue;
+        V a={e->narrow ? (uint32_t)arg : arg};
+        uint8_t code=invoke(ctx,e->run,&a);
+        if (!code && result) *result=e->has_result ? a.u : 0;
+        return status(code,trap);
+    }
+    return 3;
+}
+
+static Ctx *active_context(const Active *ac) {
+    return ac && ac->ctx && ac->ctx->depth && ac->base==ac->ctx->mem[0].base ? ac->ctx : NULL;
+}
+static int fixed(Ctx *ctx, int active, Fn fn, uint32_t arg, uint32_t *out, uint8_t *trap) {
+    if (!ctx || (!active && ctx->depth)) return status(19,trap);
+    if (!fn) return 3;
+    V a={arg};
+    uint8_t code=invoke(ctx,fn,&a);
+    if (!code && out) *out=(uint32_t)a.u;
+    return status(code,trap);
+}
+PUBLIC int32_t wtime_aot_call_allocate(Ctx *h,uint32_t a,uint32_t *out,uint8_t *t) {
+    return fixed(h,0,allocate_fn,a,out,t);
+}
+PUBLIC int32_t wtime_aot_call_reset(Ctx *h,uint32_t a,uint32_t *out,uint8_t *t) {
+    return fixed(h,0,reset_fn,a,out,t);
+}
+PUBLIC int32_t wtime_aot_call_finish_invocation(Ctx *h,uint32_t *out,uint8_t *t) {
+    return fixed(h,0,finish_fn,0,out,t);
+}
+PUBLIC int32_t wtime_aot_active_allocate(Active *ac,uint32_t a,uint32_t *out,uint8_t *t) {
+    return fixed(active_context(ac),1,allocate_fn,a,out,t);
+}
+PUBLIC int32_t wtime_aot_active_reset(Active *ac,uint32_t a,uint32_t *out,uint8_t *t) {
+    return fixed(active_context(ac),1,reset_fn,a,out,t);
+}
+static void memory(Ctx *ctx, uint8_t **base, size_t *size) {
+    if (base) *base=ctx ? ctx->mem[0].base : NULL;
+    if (size) *size=ctx ? ctx->mem[0].len : 0;
+}
+PUBLIC void wtime_aot_mem_data(Ctx *ctx,uint8_t **p,size_t *n) {
+    memory(ctx && !ctx->depth ? ctx : NULL,p,n);
+}
+PUBLIC void wtime_aot_active_mem_data(Active *ac,uint8_t **p,size_t *n) {
+    memory(active_context(ac),p,n);
+}
+PUBLIC int64_t wtime_aot_mem_grow(Ctx *ctx,uint64_t delta) {
+    return ctx && !ctx->depth ? (int64_t)grow(ctx,delta) : -1;
+}
+static int get_global(Ctx *ctx,const char *p,size_t n,uint64_t *v,uint8_t *k) {
+    if (!ctx) return 1;
+    for (const Global *g=globals;g->name.text;g++) {
+        if (!matches(g->name,p,n)) continue;
+        if (v) *v=ctx->globals[g->index].u;
+        if (k) *k=g->kind;
+        return 0;
+    }
+    return 1;
+}
+PUBLIC int32_t wtime_aot_get_global(Ctx *ctx,const char *p,size_t n,uint64_t *v,uint8_t *k) {
+    return get_global(ctx && !ctx->depth ? ctx : NULL,p,n,v,k);
+}
+PUBLIC int32_t wtime_aot_active_get_global(Active *ac,const char *p,size_t n,uint64_t *v,uint8_t *k) {
+    return get_global(active_context(ac),p,n,v,k);
+}
+PUBLIC int32_t wtime_aot_set_global(Ctx *ctx,const char *p,size_t n,uint64_t v) {
+    if (!ctx || ctx->depth) return 1;
+    for (const Global *g=globals;g->name.text;g++) {
+        if (!g->writable || !matches(g->name,p,n)) continue;
+        ctx->globals[g->index].u=(g->kind==0 || g->kind==2) ? (uint32_t)v : v;
+        return 0;
+    }
+    return 1;
+}
+
+static int bind_view(Ctx *ctx,unsigned i,const uint8_t *p,size_t n,unsigned role,unsigned bind) {
+    if (!ctx || ctx->depth || i>=NM || roles[i]!=role || (!p && n) || n>limits[i]) return 1;
+    uintptr_t lo=(uintptr_t)p;
+    if (n>UINTPTR_MAX-lo) return 1;
+    for (unsigned j=0;n && j<NM;j++) {
+        if (i==j || (role==1 && roles[j]==1)) continue;
+        uintptr_t other=(uintptr_t)ctx->mem[j].base;
+        size_t size=j ? ctx->mem[j].len : allocation(ctx);
+        if (size && other<lo+n && lo<other+size) return 1;
+    }
+    ctx->mem[i]=(Memory){n ? (uint8_t *)p : ctx->mem[0].base,n,bind};
+    return 0;
+}
+PUBLIC int32_t wtime_aot_bind_ro_memory(Ctx *h,uint32_t i,const uint8_t *p,size_t n) {
+    return bind_view(h,i,p,n,1,1);
+}
+PUBLIC int32_t wtime_aot_bind_rw_memory(Ctx *h,uint32_t i,uint8_t *p,size_t n) {
+    return bind_view(h,i,p,n,2,1);
+}
+PUBLIC int32_t wtime_aot_unbind_ro_memory(Ctx *h,uint32_t i) { return bind_view(h,i,NULL,0,1,0); }
+PUBLIC int32_t wtime_aot_unbind_rw_memory(Ctx *h,uint32_t i) { return bind_view(h,i,NULL,0,2,0); }
+
+PUBLIC int32_t wtime_aot_call_pure_worker(const Active *ac,uint32_t index,const uint64_t *args,uint64_t *out,uint8_t *trap) {
+    if (!active_context(ac) || !args || writable(ac->ctx)) return status(19,trap);
+    if (index>=NTABLE) return status(3,trap);
+    WT_SPEC_BARRIER();
+    Slot s=slots[index];
+    if (!s.width) return status(4,trap);
+    Ctx *ctx=malloc(sizeof *ctx);
+    if (!ctx) return status(12,trap);
+    *ctx=*ac->ctx;
+    ctx->callback=NULL;
+    ctx->depth=0;
+    ctx->max_pages=ctx->mem[0].len>>16;
+    V a[4];
+    for (unsigned i=0;i<4;i++) a[i].u=s.width==4 ? (uint32_t)args[i] : args[i];
+    uint8_t code=invoke(ctx,s.run,a);
+    release_context(ctx);
+    if (!code && out) *out=a[0].u;
+    return status(code,trap);
+}

@@ -1,0 +1,28 @@
+(component
+  (core module $heap
+    (type $item (sub (struct (field (mut i32)))))
+    (type $cell (sub $item (struct (field (mut i32)) (field i64))))
+    (table $items 1 anyref)
+    (elem $initial anyref (item (struct.new $cell (i32.const 5) (i64.const 77))))
+    (func (export "reset")
+      (table.init $items $initial (i32.const 0) (i32.const 0) (i32.const 1))
+      (elem.drop $initial))
+    (func (export "add") (param i32) (result i32)
+      (local $v (ref null $item))
+      (local.set $v (ref.cast (ref $item) (table.get $items (i32.const 0))))
+      (struct.set $item 0 (local.get $v)
+        (i32.add (local.get 0) (struct.get $item 0 (local.get $v))))
+      (struct.get $item 0 (local.get $v))))
+  (core instance $lib (instantiate $heap))
+  (core module $command
+    (import "state" "reset" (func $reset))
+    (import "state" "add" (func $add (param i32) (result i32)))
+    (func (export "run") (result i32)
+      (call $reset)
+      (i32.or
+        (i32.ne (call $add (i32.const 2)) (i32.const 7))
+        (i32.ne (call $add (i32.const 4)) (i32.const 11)))))
+  (core instance $app (instantiate $command (with "state" (instance $lib))))
+  (func $run (result (result)) (canon lift (core func $app "run")))
+  (instance $cli (export "run" (func $run)))
+  (export "wasi:cli/run@0.2.0" (instance $cli)))

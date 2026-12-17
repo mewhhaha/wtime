@@ -1,0 +1,41 @@
+{
+  "add": [
+    "a4f5f5c1d9ce18516be264cd0652ba467539df091a57da07d019a522b3cbc1fb",
+    [
+      0,
+      "{\"execution_mode\":\"decoded\",\"status\":\"returned\",\"results\":[{\"name\":\"run\",\"values\":[{\"type\":\"i32\",\"bits\":\"42\"}]}]}\n",
+      ""
+    ]
+  ],
+  "trap": [
+    "17dc0b5ef1bc192036c9f8bb6dfc95a38af3517baa2a3d626ae65df4d7322611",
+    [
+      0,
+      "{\"execution_mode\":\"decoded\",\"status\":\"trap\",\"message\":\"Trap: unreachable\\nwasm backtrace:\\n  0: run (func 0, instance 0)\",\"trap\":\"Unreachable\"}\n",
+      ""
+    ]
+  ],
+  "import": [
+    "4df3927e573460584ea4b30f416e248ba5882fda85433bebee1b12c272d7114c",
+    [
+      0,
+      "{\"execution_mode\":\"decoded\",\"status\":\"link-error\",\"message\":\"Link: missing import missing.f\",\"trap\":null}\n",
+      ""
+    ]
+  ],
+  "mvp": [
+    0,
+    "{\"execution_mode\":\"decoded\",\"status\":\"unsupported\",\"message\":\"DisabledFeature: memory64 disabled at byte 31\",\"trap\":null}\n",
+    ""
+  ],
+  "stable-core": [
+    0,
+    "{\"execution_mode\":\"decoded\",\"status\":\"returned\",\"results\":[{\"name\":\"memory_roundtrip\",\"values\":[{\"type\":\"i32\",\"bits\":\"42\"}]}]}\n",
+    ""
+  ],
+  "all-phase3-core": [
+    0,
+    "{\"execution_mode\":\"decoded\",\"status\":\"returned\",\"results\":[{\"name\":\"memory_roundtrip\",\"values\":[{\"type\":\"i32\",\"bits\":\"42\"}]}]}\n",
+    ""
+  ]
+}
