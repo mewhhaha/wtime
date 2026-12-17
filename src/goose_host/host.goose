@@ -27,6 +27,8 @@ struct Binding {
 }
 
 root struct Host {
+    output_count: u64 = 0,
+    skip_output: u64 = 0,
     bindings: Binding[>..] = [],
     reserve: i64 = -1,
     origin: i64 = 0,
@@ -37,6 +39,14 @@ root struct Host {
     failure: u8[>..] = [],
     // Stacked by offset so nested reserve calls may reallocate this buffer.
     pending: u8[>..] = [],
+}
+
+// On a native trap the interpreter reconstructs the exact Wasm backtrace.
+// Suppress writes that have already reached stdout on the first attempt.
+fn output(host: Host&, bytes: const u8[:]) {
+    if host.skip_output > 0 { host.skip_output -= 1; return; }
+    host.output_count += 1;
+    write_stdout(bytes);
 }
 
 fn operation(module: const u8[:], name: const u8[:]) -> Op {
@@ -378,17 +388,17 @@ fn handle(s: wrt::Store&, host: Host&, op: Op, args: const Params&, reply: Reply
                 reply.value = bits as! i64;
             }
         },
-        PrintI64 => { format(buf, a[0]); write_stdout(buf); },
-        PrintU64 => { format(buf, a[0] as! u64); write_stdout(buf); },
+        PrintI64 => { format(buf, a[0]); output(host,buf); },
+        PrintU64 => { format(buf, a[0] as! u64); output(host,buf); },
         PrintBool => {
             let yes = if args.floating { args.number != 0.0 } else { a[0] != 0 };
-            write_stdout(if yes { "true" } else { "false" });
+            output(host,if yes { "true" } else { "false" });
         },
         PrintF64, PrintF32, FormatF64, FormatF32 => {
             let narrow = op == Op.PrintF32 || op == Op.FormatF32;
             let bits = if narrow { binary::bits_of_f32(args.number as f32) as u64 } else { binary::bits_of_f64(args.number) };
             let _ = decimal::render(bits, if narrow { 0 } else { 1 }) { index, byte => buf.push(byte as u8); };
-            if op == Op.PrintF64 || op == Op.PrintF32 { write_stdout(buf); }
+            if op == Op.PrintF64 || op == Op.PrintF32 { output(host,buf); }
             else {
                 if buf.len > 32 { return failure("formatted float exceeds host buffer"); }
                 let ptr = address(a[0]);
@@ -409,9 +419,9 @@ fn handle(s: wrt::Store&, host: Host&, op: Op, args: const Params&, reply: Reply
             else if op == Op.Abort {
                 format(host.failure, "goose runtime error: ", buf, " (line ", a[2], ")");
                 return failure(host.failure);
-            } else { write_stdout(buf); }
+            } else { output(host,buf); }
         },
-        Newline => { write_stdout("\n"); },
+        Newline => { output(host,"\n"); },
         Exit => { s.wasi_exited = true; s.wasi_exit_code = a[0] as! i32; },
         Barrier => {
             reply.kind = if args.floating { ResultKind.Float } else { ResultKind.Integer };
@@ -518,7 +528,7 @@ fn standalone_wasi(s: wrt::Store&, host: Host&, op: Op, args: const Params&, rep
             buf.clear();
             let e = read(s, ptr as i64, len as i64, buf);
             if !wtype::err_is_ok(e) { return e; }
-            if fd == 1 { write_stdout(buf); } else { host.stderr.append(buf); }
+            if fd == 1 { output(host,buf); } else { host.stderr.append(buf); }
             total += buf.len;
         }
     }

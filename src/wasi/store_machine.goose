@@ -129,7 +129,7 @@ fn native_value(kind: wtype::ValKind, bits: u64) -> wtype::Value {
 fn native_host_slot(m: const wdec::Module&, meta: const waot::StoreMeta&, ty: wtype::SubTypeRec,
     s: const wrt::Store&, host: wrt::FuncInst) -> i64 {
     if !host.is_host || (host.host_kind != wrt::HOST_WASI && host.host_kind != wrt::HOST_COMPONENT &&
-        host.host_kind != wrt::HOST_NATIVE) ||
+        host.host_kind != wrt::HOST_NATIVE && host.host_kind != wrt::HOST_GOOSE) ||
         ty.len1 != host.host_params_len || ty.len2 != host.host_results_len { return -1; }
     for i in ty.len1 {
         if m.val_types[ty.start1+i].kind != s.host_val_types[host.host_params_start+i].kind { return -1; }
@@ -315,9 +315,11 @@ fn native_type_map(m: const wdec::Module&, meta: const waot::StoreMeta&, ids: co
     }
 }
 
+let SHORT_STACK: i64 = 131072;
+
 fn native_layout(m: const wdec::Module&, meta: const waot::StoreMeta&, code: const waot::StoreCode&,
     s: const wrt::Store&, memory: i64, f: u8[:], error: u8[>..]&, external_frame: i64 = 0,
-    linked: const u64[:] = [], shared: bool = false, peer_tail: i64 = 0, heap: i64 = 0) -> bool {
+    linked: const u64[:] = [], shared: bool = false, peer_tail: i64 = 0, heap: i64 = 0, short_stack: bool = false) -> bool {
     if shared && linked.len != m.imported_funcs+m.imported_globals {
         error.append("invalid native component links");
         return false;
@@ -340,7 +342,8 @@ fn native_layout(m: const wdec::Module&, meta: const waot::StoreMeta&, code: con
     let floor = bounds.floor;
     // External callers own a full native frame and copy just this
     // initialized prefix. The private guest stack occupies the rest.
-    if f.len < floor || (external_frame == 0 && f.len < bounds.size) {
+    let required = if short_stack { floor+SHORT_STACK+16 } else { bounds.size };
+    if f.len < floor || (external_frame == 0 && f.len < required) {
         error.append("native Store frame too large");
         return false;
     }
@@ -619,7 +622,7 @@ fn commit_native_memory(s: const wrt::Store&, base: i64, size: i64, shared: bool
 
 fn map_memories(m: const wdec::Module&, meta: const waot::StoreMeta&, s: wrt::Store&,
     f: u8[:], begin: i64, bounds: FrameBounds, memories: NativeMemory[>..]&, indices: u32[>..]&,
-    pool: NativePool&? = null) -> const u8[:] {
+    pool: NativePool&? = null, direct: bool = false) -> const u8[:] {
     if !native_key_ready(s) { return "expected native Store key on owner thread"; }
     let count = meta.memory_max.len;
     if indices.len != m.imported_memories || count != indices.len+m.memories.len || count > 65 ||
@@ -628,7 +631,7 @@ fn map_memories(m: const wdec::Module&, meta: const waot::StoreMeta&, s: wrt::St
     let first = memories.len;
     let used = s.total_mem_bytes;
     let keyed = s.keyed_bases.len;
-    let error = map_definitions(m,meta,s,f,begin,bounds,memories,indices,pool);
+    let error = map_definitions(m,meta,s,f,begin,bounds,memories,indices,pool,direct);
     if error.len != 0 {
         // No initializer has run yet. Reclaim every reservation from this
         // attempt, including the Store slot if the OS reservation failed.
@@ -650,7 +653,7 @@ fn map_memories(m: const wdec::Module&, meta: const waot::StoreMeta&, s: wrt::St
 
 fn map_definitions(m: const wdec::Module&, meta: const waot::StoreMeta&, s: wrt::Store&,
     f: u8[:], begin: i64, bounds: FrameBounds, memories: NativeMemory[>..]&, indices: u32[>..]&,
-    pool: NativePool&?) -> const u8[:] {
+    pool: NativePool&?, direct: bool) -> const u8[:] {
     let count = meta.memory_max.len;
     let base = binary::u64le(f,CTX+144);
     let at = bounds.memories;
@@ -660,10 +663,10 @@ fn map_definitions(m: const wdec::Module&, meta: const waot::StoreMeta&, s: wrt:
         if mt.limits.min > (STORE_MIRROR_MAX>>mt.page_size_log2) || mt.limits.min > max {
             return "unsupported native memory layout";
         }
-        let addr,err = wrt::mem_alloc(s,mt);
+        let addr,err = wrt::mem_alloc(s,mt,direct);
         if !wtype::err_is_ok(err) { return "failed to allocate native memory"; }
         let size = s.mems[addr].byte_len;
-        if addr == 0 {
+        if !direct && addr == 0 {
             // A one-byte page can grow to a partial word. Mirror it in chunks.
             s.mems[0].is_flat0 = mt.page_size_log2 == 16;
             if s.mems[0].is_flat0 { s.fast_mem0.resize((size>>2) as i64,0); }
@@ -677,6 +680,9 @@ fn map_definitions(m: const wdec::Module&, meta: const waot::StoreMeta&, s: wrt:
         let memory = commit_native_memory(s,reservation,size as i64,mt.shared);
         if memory <= 0 && reservation > 0 { let _ = native_store_release(reservation,4328521728); }
         if memory <= 0 { return "failed to reserve native linear memory"; }
+        // A single-use host with synchronous byte access can borrow the
+        // mapping for the lifetime of this image. No mirror is required.
+        if direct { s.mems[addr].view_base = memory; }
         let desc = at+8*count+32*i;
         put64(f,desc,memory as u64);
         put64(f,desc+8,size);
@@ -712,6 +718,7 @@ fn sync_memories(s: wrt::Store&, memories: const NativeMemory[:], write: i64) ->
             if !wrt::sync_view_length(s,i as u32) { return false; }
             continue;
         }
+        if mem.base > 0 && s.mems[i].view_base == mem.base { continue; }
         if s.mems[i].is_flat0 {
             if native_store_sync(s.fast_mem0,mem.base,write) != 0 { return false; }
         } else {
@@ -961,7 +968,7 @@ fn native_grow(frames: u8[:], begin: i64, s: wrt::Store&, memories: const Native
         if size > s.limits.max_memory_bytes || total > s.limits.max_store_memory_bytes ||
             (shift == 16 && old+delta > s.limits.max_memory_pages) || commit_native_memory(s,mem.base,size as i64,s.mems[i].ty.shared) != mem.base { return fail; }
         if s.mems[i].is_flat0 { s.fast_mem0.resize((size>>2) as i64,0); }
-        else { wrt::extend_sparse_tail(s,i as u32,size); }
+        else if s.mems[i].view_base == 0 { wrt::extend_sparse_tail(s,i as u32,size); }
         s.mems[i].cur_pages = old+delta;
         s.mems[i].byte_len = size;
         s.total_mem_bytes = total;

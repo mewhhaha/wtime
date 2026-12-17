@@ -1437,7 +1437,7 @@ fn mem_fill(s: Store&, dest: u32, dst: u64, byte: u8, n: u64) -> wtype::Error {
 // of the guest's page size. A larger declared maximum is still legal.
 let SHARED_DIRECTORY_BYTES: u64 = (1 as u64) << 42;
 
-fn mem_alloc(s: Store&, mt: wtype::MemoryType) -> u32, wtype::Error {
+fn mem_alloc(s: Store&, mt: wtype::MemoryType, mapped: bool = false) -> u32, wtype::Error {
     if s.max_declared_memory_bytes != -1 {
         let problem = pool_memory_error(s.max_declared_memory_bytes,mt);
         if problem.len != 0 { return 0,wtype::err_new(wtype::ErrorKind.ResourceLimit,problem); }
@@ -1466,7 +1466,7 @@ fn mem_alloc(s: Store&, mt: wtype::MemoryType) -> u32, wtype::Error {
     var flat0 = false;
     // Eager dense allocation is reserved for small memory32 modules; memory64
     // starts sparse (4 KiB demand chunks) to avoid zeroing unused 64 KiB pages.
-    if addr == 0 && mt.index_type == wtype::IndexType.I32 && byte_len <= 1048576 && (byte_len & 3) == 0 {
+    if !mapped && addr == 0 && mt.index_type == wtype::IndexType.I32 && byte_len <= 1048576 && (byte_len & 3) == 0 {
         flat0 = true;
         s.fast_mem0.resize((byte_len >> 2) as i64, 0);
     }

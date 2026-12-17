@@ -57,6 +57,7 @@ pub fn bitmask(value: V) -> V {
         .fold(0, |bits, (i, x)| bits | (((x >> 7) as V) << i))
 }
 
+#[inline]
 pub fn checked_range(start: u64, n: u64, len: u64) -> R<usize> {
     if start > len || n > len - start {
         Err(2)

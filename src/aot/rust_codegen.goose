@@ -194,7 +194,7 @@ fn rust_metadata(m: const wdec::Module&, roles: const u8[:], out: u8[>..]&) -> b
             (ft.len1>0 && m.val_types[ft.start1].kind==wtype::ValKind.V128) ||
             (ft.len2>0 && m.val_types[ft.start2].kind==wtype::ValKind.V128) { continue; }
         out.append("    Export{name:"); rust_bytes(out,wdec::mod_slice(m,ex.name));
-        format(out,",run:f",ex.index,",narrow:",rust_bool(ft.len1>0 && library_narrow(m.val_types[ft.start1].kind)),
+        format(out,",run:|g,a|f",ex.index,"(g,a),narrow:",rust_bool(ft.len1>0 && library_narrow(m.val_types[ft.start1].kind)),
             ",result:",rust_bool(ft.len2==1),"},\n");
     }
     out.append("];\nstruct Global { name:&'static [u8],index:usize,kind:u8,writable:bool }\nstatic GLOBALS:&[Global]=&[\n");
@@ -217,7 +217,7 @@ fn rust_metadata(m: const wdec::Module&, roles: const u8[:], out: u8[>..]&) -> b
     for entry in slots {
         let width=library_worker_width(m,entry);
         if width==0 { out.append("    None,\n"); }
-        else { format(out,"    Some((f",entry-1,",",rust_bool(width==4),")),\n"); }
+        else { format(out,"    Some((|g,a|f",entry-1,"(g,a),",rust_bool(width==4),")),\n"); }
     }
     out.append("];\n");
     var funcs: i64[>..]=[];
@@ -227,7 +227,7 @@ fn rust_metadata(m: const wdec::Module&, roles: const u8[:], out: u8[>..]&) -> b
     for name,i in names {
         let target=library_fixed_target(m,funcs,name,i!=2);
         format(out,"const ",labels[i],":Option<Func>=");
-        if target<0 { out.append("None;\n"); } else { format(out,"Some(f",target,");\n"); }
+        if target<0 { out.append("None;\n"); } else { format(out,"Some(|g,a|f",target,"(g,a));\n"); }
     }
     return true;
 }
@@ -323,7 +323,7 @@ fn compile_rust(m: const wdec::Module&, lib: bool, input: const u8[:], name: con
     var data: u8[>..]=[];
     code.append("#![allow(unused)]\nuse wasm_core::*;\n");
     for i in m.imported_funcs {
-        format(code,"pub fn f",i,"(ctx:&mut dyn Guest,args:&mut [V])->R<()> { ctx.import(",i,",args) }\n");
+        format(code,"pub fn f",i,"<G:Guest+?Sized>(ctx:&mut G,args:&mut [V])->R<()> { ctx.import(",i,",args) }\n");
     }
     for bi in m.bodies.len {
         if (bi & 63) == 0 && clock_ns()-start >= budget_ns {
@@ -340,6 +340,7 @@ fn compile_rust(m: const wdec::Module&, lib: bool, input: const u8[:], name: con
     root.append("];\nstatic MESSAGES:&[&[u8]]=&[\n");
     for msg in LIBRARY_TRAPS { rust_bytes(root,msg); root.append(",\n"); }
     root.append("];\n");
+    if lib { root.append("type Func = fn(&mut Call<'_>, &mut [V]) -> R<()>;\n"); }
     if !rust_init(m,root,data) { return rust_error("unsupported Rust constant expression"); }
     if lib {
         if !rust_metadata(m,roles,root) { return rust_error("unsupported Rust import signature"); }

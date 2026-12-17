@@ -315,7 +315,8 @@ def build_host(goosew: str, flags: list[str], entrypoint: str, *, linux: bool, a
         stage = Path(tmp)
         # Only hosts that dispatch map workers from main may start them.
         for directory in (ROOT / "src").iterdir():
-            if (memory_views and directory.name == "runtime") or (parallel and directory.name == "types"):
+            if ((memory_views and directory.name == "runtime") or (parallel and directory.name == "types")
+                    or (linux and directory.name == "goose_host" and entrypoint == "wtime_goose.goose")):
                 (stage / directory.name).mkdir()
                 for source in directory.glob("*.goose"):
                     selected = directory / "linux" / source.name
@@ -574,7 +575,7 @@ def build_all(stage: Path) -> int:
         shutil.rmtree(out_dir)
 
     goosew = find_goosew(args.goosew)
-    native_hosts = {"wtime-cli", "wtime-aot", "wtime-wasi", "wtime-wasi-run", "wtime-run"}
+    native_hosts = {"wtime-goose", "wtime-cli", "wtime-aot", "wtime-wasi", "wtime-wasi-run", "wtime-run"}
     linux_x64 = args.backend == "x64" and sys.platform == "linux" and platform.machine() == "x86_64"
     if not linux_x64 or tool_os:
         native_hosts.clear()
@@ -641,7 +642,7 @@ def build_all(stage: Path) -> int:
                     elif name == "wtime-aot":
                         build_goose(goosew, src, ["--check"], parallel=True)
                     else:
-                        build_linux_host(goosew, ["--check"], Path(src).name, memory_views=name == "wtime-run", parallel=name == "wtime-cli",
+                        build_linux_host(goosew, ["--check"], Path(src).name, memory_views=name in ("wtime-run", "wtime-goose"), parallel=name == "wtime-cli",
                                  system_tls=args.system_tls and name == "wtime-run")
             build_goose(goosew, "src/wtime_aot.goose", ["--check"], runner=True, system_tls=args.system_tls)
         print(f"checked {len(selected) + int(tier)} Goose targets cleanly with {goosew}")
@@ -731,12 +732,12 @@ def build_all(stage: Path) -> int:
                 # for the larger Store images used by the runner.
                 # Standalone ARM64 currently reserves at most 64 GiB.
                 host_pages = 1048576 if arm_store else {
-                    "wtime-run": 8388608, "wtime-wasi-run": 8388608, "wtime-cli": 1048576,
+                    "wtime-run": 8388608, "wtime-wasi-run": 8388608, "wtime-cli": 1048576, "wtime-goose": 1048576,
                 }.get(name, 262144)
                 build_host(goosew, ["--target", "wasm-direct", "--wasm-memory64",
                                  "--wasm-max-pages", str(host_pages), "--cache-dir", str(cache_dir),
                                  args.opt, "-o", str(host_wasm)], Path(src).name, linux=linux_x64, arm_store=arm_store,
-                                 memory_views=name == "wtime-run" and linux_x64, parallel=linux_x64 and name == "wtime-cli",
+                                 memory_views=name in ("wtime-run", "wtime-goose") and linux_x64, parallel=linux_x64 and name == "wtime-cli",
                                  system_tls=args.system_tls and name == "wtime-run")
             elf_path = out_dir / f"{name}.host.elf"
             compiler = host_compiler(args.system_tls and name == "wtime-run")

@@ -536,7 +536,7 @@ fn run_with_cache(
         format(tag,"/",cpu.len,"/",cpu,"/",toolchain.len,"/",toolchain,"/");
         if !cdylib { format(tag,mp_tmp.len,"/",mp_tmp,"/",rt_tmp.len,"/",rt_tmp,"/"); }
     }
-    if backend == "x64" { tag.append(AOT_ID); }
+    if backend == "x64" || (backend == "rust" && !desktop) { tag.append(AOT_ID); }
     if backend == "x64" && options.baseline {
         tag.append(if options.incremental { "/baseline-inc/" } else { "/baseline/" });
     }

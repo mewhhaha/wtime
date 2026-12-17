@@ -29,7 +29,7 @@ fn rust_call(out: u8[>..]&, m: const wdec::Module&, ins: wdec::Instruction) {
         ty=idx;
     } else {
         format(out,"    sp-=1; let target=ctx.table_get(",ins.b,",s[sp] as u64)?;\n",
-            "    let callee: Func=match target {\n");
+            "    let callee: fn(&mut G, &mut [V]) -> R<()>=match target {\n");
         for i in wdec::mod_total_funcs(m) {
             let idx,_=wdec::mod_func_type_idx(m,i as u32);
             if wval::defined_subtype(m,0,idx,0,ty) { format(out,"        ",i+1,"=>f",i,",\n"); }
@@ -61,10 +61,14 @@ fn rust_function(m: const wdec::Module&, bi: i64, out: u8[>..]&) -> wtype::Error
     let bytes=(locals+capacity)*16;
     var labels: RustLabel[>..]=[];
     labels.push(RustLabel {id: -1,count: ft.len2,looped: false,conditional: false});
-    format(out,"#[inline(never)]\npub fn f",id,"(ctx:&mut dyn Guest,args:&mut [V])->R<()> {\n",
+    format(out,"#[inline(never)]\npub fn f",id,"<G:Guest+?Sized>(ctx:&mut G,args:&mut [V])->R<()> {\n",
         "    if !ctx.room(",bytes,") { return Err(8); }\n    body",id,"(ctx,args)\n}\n",
-        "#[inline(never)]\nfn body",id,"(ctx:&mut dyn Guest,args:&mut [V])->R<()> {\n",
-        "    let mut l=slots::<V>(",locals,")?;\n    let mut s=slots::<V>(",capacity,")?;\n");
+        "#[inline(never)]\nfn body",id,"<G:Guest+?Sized>(ctx:&mut G,args:&mut [V])->R<()> {\n");
+    if bytes <= 1024 {
+        format(out,"    let mut l=[0 as V;",locals,"];\n    let mut s=[0 as V;",capacity,"];\n");
+    } else {
+        format(out,"    let mut l=slots::<V>(",locals,")?;\n    let mut s=slots::<V>(",capacity,")?;\n");
+    }
     if ft.len1>0 { format(out,"    l[..",ft.len1,"].copy_from_slice(&args[..",ft.len1,"]);\n"); }
     out.append(RUST_STACK);
     out.append("    'done: {\n");

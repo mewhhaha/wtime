@@ -3577,6 +3577,9 @@ Run `python3 -B scripts/check_bindgen_macro.py "$RUST"` on Linux x64 to test the
 
 ## Direct Goose interpreter host
 
+On Linux x64, `wtime-goose` can compile a single-use guest with loops to a private native Store image after validation and import binding. This path requires one bounded, unshared memory32, a zero-argument, void `_start`, and only deterministic `goose` imports. The host accesses the mapped memory through the same bounds-checked byte operations during callbacks. A native trap or stack exhaustion discards the private state and replays in the interpreter for the exact Wasm diagnostic, suppressing writes already sent to stdout. Filesystem, input, clock, shared-memory, and relaxed SIMD workloads stay on the ordinary runtime. There is no new user-selectable execution mode.
+
+
 Build the Rust oracle in the 2fe6f48 checkout with `cargo build --locked --manifest-path tools/wtime-goose/Cargo.toml`. Run `python3 -B scripts/check_goose_host.py --oracle /path/to/rust/tools/wtime-goose/target/debug/wtime-goose` in the Goose checkout. It compares process exit codes and both byte streams for the same Wasm binaries. For timing reports it checks field names, value types, engine and tier labels and the sum of phase durations.
 
 The first run matched 1/30 cases. After aligning argument parsing, tier diagnostics, timing, entrypoints, traps and unsupported imports, all 30 match. Three additional memory and abort cases also pass. As in the Rust default build only the decoded tier name is accepted for execution. The runtime keeps its automatic execution policy. The bootstrap exposes file operations as booleans, so only common file errors can be inferred.
@@ -3768,7 +3771,21 @@ python3 -B scripts/compare.py /path/to/rust/release --runs 9 \
     --before-build /path/to/earlier/build --module /path/to/fixed.wasm
 ```
 
-The script rotates execution order and discards two warmups. It reports median elapsed and child CPU time in milliseconds, including process startup. It runs the Goose ELFs directly, checks CLI results against Rust and checks the exit status of both native programs. The native loop tests a case that x64 can reduce to arithmetic, so its time includes very little guest execution. Compare other loop shapes before extrapolating.
+To include the installed Linux x64 compiler's entry point and file handling, package the executable first. Use a fixed Wasm module and a release build of the reference checkout. The direct host comparison uses the prebuilt input modules in `$MODULES`.
+
+```sh
+python3 -B scripts/package_aot.py --compiler build/wtime-aot.host.elf build/installed-aot
+python3 -B scripts/compare.py "$RUST_TOOLS" --installed-aot build/installed-aot \
+    --module "$FIXED_WASM" --runs 11 --report build/paired.json
+python3 -B scripts/check_main_kernels.py "$RUST" --compiler build/installed-aot \
+    --rounds 5 --report build/kernels.json
+python3 -B scripts/check_goose_workloads.py "$RUST" "$GOOSE_SOURCE" \
+    --modules "$MODULES" --rounds 3 --report build/direct.json
+```
+
+`compare.py --verify-only` skips timing. A second loop with a nonzero result detects compilers that accidentally return success without computing the sum. The installed compiler must produce executable files on its own. Kernel comparisons start with fresh caches each round and check the returned artifact on a hit. Direct host comparisons require the same status, stdout, stderr and generated Wasm. Keep the JSON reports for individual timings and tool identities.
+
+The script rotates execution order and discards two warmups. It reports median elapsed and child CPU time in milliseconds, including process startup. By default it runs the Goose ELFs directly, checks CLI results against Rust and checks the exit status of both native programs. The native loop tests a case that x64 can reduce to arithmetic, so its time includes very little guest execution. Compare other loop shapes before extrapolating.
 
 * `check` and `exports` validate common bodies directly from the input using the leaf scanner (`sv_scan_fast`) with pre-packed call signatures and deterministic largest-first parallel scheduling (`sv_body_order`) across worker lanes. Unsupported bodies and failed checks go through the full decoder and validator. `hints` retains instruction offsets.
 * `wtime-cli run` executes small (`<= 4096` B), import-free, single-shot scalar/memory/table modules (including memory64/table64) through the zero-heap-region [direct_run](../src/runtime/direct_run.goose) path after strict validation, falling back to the full `Engine` + `Store` on any trap, fuel limit, error, or unsupported construct.

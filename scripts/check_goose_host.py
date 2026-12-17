@@ -51,6 +51,27 @@ def main() -> None:
           (func (export "_start") i32.const 0 i32.const 4 i32.const 42 call $abort)''',
         "invalid": '(func (export "_start") i32.const 1)',
     }
+    # Native candidates must retain the decoded engine's output ordering,
+    # even when an exact Wasm trap backtrace requires interpreting again.
+    for name, end in {
+        "print-trap": "unreachable",
+        "grow-write": "i32.const 1 memory.grow drop i32.const 65536 i32.const 90 i32.store8 "
+                      "i32.const 65536 i32.const 1 call $write",
+        "grow-oob": "i32.const 1 memory.grow drop i32.const 131072 i32.load drop",
+        "print-exit": "i32.const 77 call $exit unreachable",
+        "host-error": "i32.const 65536 i32.const 1 call $write",
+    }.items():
+        programs[name] = f"""
+          (import "goose" "write" (func $write (param i32 i32)))
+          (import "goose" "exit" (func $exit (param i32)))
+          (memory (export "memory") 1 2)
+          (data (i32.const 0) "abc")
+          (func (export "_start") (local $i i32)
+            (loop $l
+              local.get $i i32.const 1 call $write
+              local.get $i i32.const 1 i32.add local.tee $i
+              i32.const 3 i32.lt_u br_if $l)
+            {end})"""
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
         for key, body in programs.items():
