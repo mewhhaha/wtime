@@ -1,0 +1,134 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    uses: ./.github/workflows/ci.yml
+
+  publish:
+    needs: verify
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: wtime-release
+          path: dist
+      - name: Publish the tested archives, checksums and Homebrew formula
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd dist
+          sha256sum --strict -c SHA256SUMS.txt
+          gh release create "$GITHUB_REF_NAME" ./* --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --title "wtime $GITHUB_REF_NAME" --generate-notes
+
+  publish-docker-arch:
+    needs: publish
+    if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            platform: linux/amd64
+            arch: amd64
+            cpu: x86_64
+          - os: ubuntu-24.04-arm
+            platform: linux/arm64
+            arch: arm64
+            cpu: aarch64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: actions/download-artifact@v4
+        with:
+          name: wtime-release
+          path: dist
+      - name: Stage the verified host for this platform
+        run: |
+          cd dist
+          sha256sum --strict -c SHA256SUMS.txt
+          mkdir -p ../runner/out
+          tar -xf "wtime-run-$GITHUB_REF_NAME-${{ matrix.cpu }}-unknown-linux-gnu.tar.gz" -C ../runner/out
+          test "$(../runner/out/wtime-run --version)" = "wtime-run ${GITHUB_REF_NAME#v}"
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Compute lowercase GHCR image repository
+        id: repo
+        run: |
+          OWNER="${GITHUB_REPOSITORY_OWNER,,}"
+          echo "image=ghcr.io/${OWNER}/wtime-run" >> "$GITHUB_OUTPUT"
+      - name: Build and push arch image by digest
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          build-contexts: builder=./runner
+          platforms: ${{ matrix.platform }}
+          outputs: type=image,name=${{ steps.repo.outputs.image }},push-by-digest=true,name-canonical=true,push=true
+          provenance: false
+      - name: Export image digest
+        run: |
+          mkdir -p /tmp/digests
+          digest="${{ steps.build.outputs.digest }}"
+          touch "/tmp/digests/${digest#sha256:}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: docker-digest-${{ matrix.arch }}
+          path: /tmp/digests/*
+          retention-days: 1
+
+  publish-docker-manifest:
+    needs: [publish-docker-arch]
+    if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: read
+      packages: write
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: docker-digest-*
+          path: /tmp/digests
+          merge-multiple: true
+      - name: Create and push multi-arch GHCR manifest
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          VERSION="${TAG#v}"
+          OWNER="${GITHUB_REPOSITORY_OWNER,,}"
+          IMAGE="ghcr.io/${OWNER}/wtime-run"
+          DIGEST_REFS=()
+          for f in /tmp/digests/*; do
+            DIGEST_REFS+=("${IMAGE}@sha256:$(basename "$f")")
+          done
+          test "${#DIGEST_REFS[@]}" -eq 2
+          TAG_ARGS=(-t "${IMAGE}:${TAG}" -t "${IMAGE}:${VERSION}")
+          case "${VERSION}" in
+            *-*) ;;
+            *) TAG_ARGS+=(-t "${IMAGE}:latest") ;;
+          esac
+          docker buildx imagetools create "${TAG_ARGS[@]}" "${DIGEST_REFS[@]}"
+          docker buildx imagetools inspect "${IMAGE}:${TAG}"

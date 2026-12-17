@@ -1,9 +1,13 @@
 name: CI
 
 on:
+  workflow_call:
   push:
     branches: [main]
   pull_request:
+
+env:
+  RELEASE_TAG: v0.15.0
 
 jobs:
   goose-build-and-test:
@@ -215,8 +219,17 @@ jobs:
 
       - name: Check Linux x64 release archives
         run: |
-          python3 -B scripts/package_release.py --target x86_64-unknown-linux-gnu --tag v0.15.0 --tls-dir build/tls
-          python3 -B scripts/check_release_archives.py --target x86_64-unknown-linux-gnu --tag v0.15.0
+          python3 -B scripts/package_release.py --target x86_64-unknown-linux-gnu --tag ${{ env.RELEASE_TAG }} --tls-dir build/tls
+          python3 -B scripts/check_release_archives.py --target x86_64-unknown-linux-gnu --tag ${{ env.RELEASE_TAG }}
+          build/wtime-conformance encode tests/fixtures/native-wasi/io.wat -o build/io.wasm
+          sh scripts/check_container.sh "dist/wtime-run-$RELEASE_TAG-x86_64-unknown-linux-gnu.tar.gz" build/io.wasm
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-x86_64-linux
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 3
 
       - name: Run the original Rust proc macro tests with the Goose generator
         run: |
@@ -360,7 +373,7 @@ jobs:
             --wtime-aot "$HOME/.local/opt/prev-wtime/wtime-aot"
           python3 -B scripts/build.py --backend aarch64 --target wtime-run --system-tls --out-dir build/tls \
             --wtime-aot "$HOME/.local/opt/prev-wtime/wtime-aot"
-          python3 -B scripts/package_release.py --target aarch64-unknown-linux-gnu --tag v0.15.0 --tls-dir build/tls --out-dir images/archives-arm64
+          python3 -B scripts/package_release.py --target aarch64-unknown-linux-gnu --tag ${{ env.RELEASE_TAG }} --tls-dir build/tls --out-dir images/archives-arm64
           mkdir -p images/tls
           cp build/tls/wtime-run.host.elf build/tls/wtime-run build/tls/LICENSE.roots images/tls/
           WTIME_AOT_BIN="$HOME/.local/opt/prev-wtime/wtime-aot" python3 -B scripts/check_arm_runner.py --build-guard images/guard.elf
@@ -386,7 +399,7 @@ jobs:
           tls_tools=(--target wtime-run --target wtime-tls-policy --target wtime-tls-p2 --target wtime-tls-p3)
           for os in windows mac intel; do
             case "$os" in
-              windows) flags=(--windows --windows-openssl 'C:\wtime-test-openssl3'); dest=images/tls-windows ;;
+              windows) flags=(--windows); dest=images/tls-windows ;;
               mac) flags=(--macos-objects --backend aarch64); dest=images/arm64/tls-macos ;;
               intel) flags=(--macos-objects); dest=images/tls-macos ;;
             esac
@@ -467,7 +480,8 @@ jobs:
       - name: Exercise HTTPS on Linux ARM64
         if: matrix.target == 'aarch64-linux'
         run: |
-          python3 -B scripts/check_release_archives.py --target aarch64-unknown-linux-gnu --tag v0.15.0 --directory images/archives-arm64
+          python3 -B scripts/check_release_archives.py --target aarch64-unknown-linux-gnu --tag ${{ env.RELEASE_TAG }} --directory images/archives-arm64
+          sh scripts/check_container.sh "images/archives-arm64/wtime-run-$RELEASE_TAG-aarch64-unknown-linux-gnu.tar.gz" images/wasi-io.wasm
           chmod +x images/tls/wtime-run images/tls/wtime-run.host.elf
           python3 -B scripts/check_tls.py --runner images/tls/wtime-run
       - name: Fetch and verify the locked native tool suites
@@ -545,13 +559,16 @@ jobs:
         if: runner.os == 'Windows'
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
-          # Use the OpenSSL 3 pair installed with setup-python on this host.
-          # No DLLs are bundled into the cross-built artifact.
-          $provider = Join-Path $env:pythonLocation DLLs
-          Get-Item "$provider\libcrypto-3.dll", "$provider\libssl-3.dll" -ErrorAction Stop
-          New-Item -ItemType Junction -Path C:\wtime-test-openssl3 -Target $provider
-          python -B scripts/package_release.py --target x86_64-pc-windows-msvc --tag v0.15.0 --bin-dir images --tls-dir images/tls-windows
-          python -B scripts/check_release_archives.py --target x86_64-pc-windows-msvc --tag v0.15.0
+          # Exercise the actual install path. Never bundle provider DLLs.
+          $provider = Join-Path $env:ProgramFiles OpenSSL-Win64\bin
+          if (-not (Test-Path $provider)) {
+            New-Item -ItemType Directory -Force -Path $provider
+            foreach ($dll in @("libcrypto-3.dll", "libssl-3.dll")) {
+              Copy-Item "$env:pythonLocation\DLLs\$dll" $provider -ErrorAction Stop
+            }
+          }
+          python -B scripts/package_release.py --target x86_64-pc-windows-msvc --tag ${{ env.RELEASE_TAG }} --bin-dir images --tls-dir images/tls-windows
+          python -B scripts/check_release_archives.py --target x86_64-pc-windows-msvc --tag ${{ env.RELEASE_TAG }}
           python -B scripts/check_tls.py --desktop-clients --desktop-server --runner images/tls-windows/wtime-run.exe --oracle reference/tools/wtime-component-host/target/debug/wtime-run.exe
       - name: Check Mac HTTPS clients and servers
         if: runner.os == 'macOS'
@@ -563,8 +580,8 @@ jobs:
           python -B scripts/link_macos.py "$tools" --arch "$(uname -m)" --system-tls "$prefix"
           target=x86_64-apple-darwin
           if [ "$(uname -m)" = arm64 ]; then target=aarch64-apple-darwin; fi
-          python -B scripts/package_release.py --target "$target" --tag v0.15.0 --bin-dir "${tools%/*}" --tls-dir "$tools"
-          python -B scripts/check_release_archives.py --target "$target" --tag v0.15.0
+          python -B scripts/package_release.py --target "$target" --tag ${{ env.RELEASE_TAG }} --bin-dir "${tools%/*}" --tls-dir "$tools"
+          python -B scripts/check_release_archives.py --target "$target" --tag ${{ env.RELEASE_TAG }}
           python -B scripts/check_tls.py --desktop-clients --desktop-server --runner "$tools/wtime-run" --oracle reference/tools/wtime-component-host/target/debug/wtime-run
       - name: Run raw Preview 1 commands in both ARM64 hosts
         if: matrix.target == 'aarch64-linux'
@@ -596,6 +613,45 @@ jobs:
           path: fixtures/
           if-no-files-found: error
           retention-days: 1
+
+      - uses: actions/upload-artifact@v4
+        if: matrix.target != 'x86_64-linux'
+        with:
+          name: dist-${{ matrix.target }}
+          path: ${{ matrix.target == 'aarch64-linux' && 'images/archives-arm64/*' || 'dist/*' }}
+          if-no-files-found: error
+          retention-days: 3
+
+  release-bundle:
+    name: Verify the release bundle
+    needs: [goose-build-and-test, store-fixtures]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+      - run: |
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then test "$RELEASE_TAG" = "$GITHUB_REF_NAME"; fi
+          (
+            cd dist
+            cat SHA256SUMS-*.txt | LC_ALL=C sort -k2 > SHA256SUMS.txt
+            rm SHA256SUMS-*.txt
+            test "$(wc -l < SHA256SUMS.txt)" -eq 25
+            sha256sum --strict -c SHA256SUMS.txt
+          )
+          python3 -B tools/checks/tests/test_homebrew_formula.py
+          python3 -B tools/checks/homebrew_formula.py --version "$RELEASE_TAG" \
+            --checksums dist/SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" --output dist/wtime.rb
+          ruby -c dist/wtime.rb
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wtime-release
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 3
 
   store-metadata:
     name: Read foreign Store artifacts with Goose

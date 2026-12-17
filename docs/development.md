@@ -140,8 +140,8 @@ test programs. On Windows the target machine needs OpenSSL 3 in
 specified at build time with `--windows-openssl`. The loader resolves a
 fixed list of functions from `libcrypto-3-x64.dll` and `libssl-3-x64.dll`.
 If the first library cannot load, it tries `libcrypto-3.dll` and
-`libssl-3.dll` together in that same directory. The Windows CI job uses
-the second pair from the installed Python 3.12 distribution.
+`libssl-3.dll` together in that same directory. The Windows CI job tests this default path and installs the second pair
+from Python 3.12 if the provider directory is absent.
 It limits [dependency searches](https://learn.microsoft.com/en-us/windows/win32/api/libloaderapi/nf-libloaderapi-loadlibraryexw)
 to that directory and System32. The Mac link step takes an installation
 prefix containing `lib/libssl.3.dylib` and `lib/libcrypto.3.dylib`.
@@ -3288,6 +3288,23 @@ the target OS and architecture. It verifies checksums, extracts each
 archive separately, loads the shared library and invokes each executable.
 The Linux compiler includes its shell driver and still uses `/bin/sh` and
 the system utilities described above. Neither command publishes a release.
+
+The [release workflow](../.github/workflows/release.yml) runs the full CI
+workflow for version tags. It checks that the tag matches the package
+version and gathers five archives each for Linux x64 and ARM64, Intel
+and ARM64 macOS and Windows x64. PR builds stage the same 25 files,
+combined checksums and Homebrew formula without publishing. Only a
+tag build can publish the GitHub release and the two Linux images.
+The formula requires OpenSSL 3 for the host. Windows consumers must
+install a provider in the directory described above.
+
+The [Dockerfile](../Dockerfile) builds the Linux runner from source
+with the same pinned bootstrap pair. Build on Linux x64 with
+`docker build -t wtime-run .` or `podman build --build-arg TARGETARCH=amd64 -t wtime-run .`.
+Release builds supply the verified runner and license as a named build
+context. [The container check](../scripts/check_container.sh) compares
+the installed runner's hash to its archive, then runs the WASI I/O fixture
+as UID 65532 with a read-only root filesystem and networking disabled.
 
 #### Native Scriptw commands on Linux x64
 
