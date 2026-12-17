@@ -11,6 +11,13 @@ import wasi.channel;
 import wasi.file_platform;
 
 let HTTP_REEXEC = true;
+// On Windows the process handle and the Winsock channel are separate
+// sources of completion. Recheck the former during shutdown, just as
+// worker_begin does while waiting for the initial socket handshake.
+let DRAIN_POLL_MS: i64 = if DESK_WIN { 50 } else { -1 };
+
+fn listener_exited(pid: i64) -> bool { return DESK_WIN && worker_exited(pid); }
+
 let WORKER_MARK = "wtime-http-worker";
 let STREAM_MARK = "wtime-http-stream";
 

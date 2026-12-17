@@ -339,7 +339,7 @@ fn coordinate_http<H>(children: HttpChild[:], worker: HttpWorker&, options: Http
             binary::write_u32le(poll,options.shutdown_fd as u32);
             binary::write_u32le(poll,1);
         }
-        let ready = poll_network(poll,-1);
+        let ready = poll_network(poll,if draining { DRAIN_POLL_MS } else { -1 });
         if ready == -4 { continue; }
         if ready < 0 { return 1; }
         if watch && poll[signal+6] != 0 {
@@ -351,8 +351,11 @@ fn coordinate_http<H>(children: HttpChild[:], worker: HttpWorker&, options: Http
             for c in children { if c.fd >= 0 { let _ = send_packet(c.fd,stop); } }
         }
         for i in children.len {
-            if poll[i*8+6] == 0 && poll[i*8+7] == 0 { continue; }
             let c = children[i];
+            if c.fd < 0 { continue; }
+            // Drain any queued metrics and pool releases before reaping,
+            // even when the process handle indicated exit before socket EOF.
+            if poll[i*8+6] == 0 && poll[i*8+7] == 0 && !(draining && listener_exited(c.pid)) { continue; }
             let n = read_packet(c.fd,msg);
             if n == 0 || n == -104 {
                 close_file(c.fd);

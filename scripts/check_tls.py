@@ -581,7 +581,11 @@ def main():
             if not args.desktop_clients or args.desktop_server:
                 server(cmd.resolve(), root)
                 streaming(cmd.resolve(), root)
-                shared_pool(cmd.resolve(), root)
+                # Exercise the race between the final response, listener
+                # exit and the coordinator's last Winsock wait. Each pass
+                # starts a fresh process group and retains the 5 s deadline.
+                for _ in range(10 if os.name == "nt" and cmd == args.runner else 1):
+                    shared_pool(cmd.resolve(), root)
         if args.desktop_clients or args.harnesses:
             if args.desktop_clients:
                 def tool(name):
