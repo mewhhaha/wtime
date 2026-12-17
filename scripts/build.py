@@ -402,7 +402,12 @@ def build_host(goosew: str, flags: list[str], entrypoint: str, *, linux: bool, a
             # Discover the Windows process imports before traversing the
             # Store. The deeper path overflows goosew v2026.6-2's native
             # stack on the networking tests and slows the server build.
-            entry.write_text("import wasi.http_platform;\n" + source.read_text())
+            # In the Windows TLS runner, loading TLS after the Store
+            # overflows goosew v2026.6-7's 2 GiB data stack.
+            imports = "import wasi.http_platform;\n"
+            if system_tls and entry.name == "wtime_run.goose":
+                imports = "import wasi.tls;\n" + imports
+            entry.write_text(imports + source.read_text())
         else:
             shutil.copyfile(source, entry)
         run([goosew, str(entry), *flags])
