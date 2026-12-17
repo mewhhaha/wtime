@@ -144,6 +144,14 @@ fn store_init(a: X64Asm&, m: const wdec::Module&, labels: const i64[:], trap: i6
     store_save(a);
     x64_mov_rr(a,true,RBX,RSP);
     x64_mov_rr(a,true,R15,RDI);
+    let bytes = store_init_bytes(m);
+    if bytes > STORE_INIT_LIMIT { return false; }
+    if bytes > 4096 {
+        x64_mov_ri32(a,R11,8);
+        x64_lea_disp(a,RAX,RSP,-(bytes as i32)-512);
+        x64_alu_rm(a,true,0x3b,RAX,R15,40); // cmp rax,[ctx.stack_floor]
+        x64_jcc(a,CC_B,done);
+    }
     store_mem_regs(a);
     x64_mov_rr(a,true,R14,R15);
     x64_add_ri(a,true,R14,256);

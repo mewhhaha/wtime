@@ -2,6 +2,7 @@ namespace waot;
 
 import types.types;
 import aot.store_encode;
+import aot.store_layout;
 import decode.module;
 import aot.x64_asm;
 import aot.x64_tables;
@@ -33,7 +34,9 @@ fn store_global_get(a: X64Asm&, m: const wdec::Module&, index: u32) {
 // same stack representation and allocation rules as function bodies.
 fn store_const_expr(a: X64Asm&, m: const wdec::Module&, expr: wdec::ExprSpan,
     plan: const StorePlan&, failed: i64, null_trap: i64, spectre: bool) -> bool {
-    if expr.len < 2 || expr.len > 4096 { return false; }
+    if expr.len < 2 { return false; }
+    // Standalone GC also uses this emitter, outside store_init.
+    if a.native_gc && expr.len > STORE_INIT_LIMIT/16 && store_expr_bytes(m,expr) > STORE_INIT_LIMIT { return false; }
     for j in expr.start..expr.start+expr.len-1 {
         let ins = m.insns[j];
         let op = ins.opcode;

@@ -2619,7 +2619,7 @@ short-guard case omits the x64 JNE sequence check. An additional variant
 of the Unix guard test uses 2,500 i64 locals in each recursive frame.
 
 These tests use the Rust loader, stack recovery, typed calls and callbacks.
-The adapter runs 46 cases with each producer, including a nine-vector
+The adapter runs 49 cases with each producer, including a nine-vector
 callback, 25 mixed values across an indirect call and Store memory budget
 checks with private and shared imports. Build `wtime-conformance` before
 `--prepare` to encode the managed modules. The 13 additional cases in
@@ -2632,7 +2632,12 @@ The custom descriptor test builds its original two binaries, collects
 and restores the described object, then checks the feature gate. Three
 additional cases exercise segment offsets and dropped segments, collection
 during indirect calls and `call_ref`, and calls through a non-final function
-type. The linked exception test uses the same
+type. A continuation subtype resumes through its parent signature.
+Two more tests cover an extended constant expression with 8,193
+additions and a fixed array of 4,097 vectors. Both x64 and ARM64
+size the initializer frame from live operands, with an upper bound
+of 2 MiB. The ARM64 initializer probes the frame in page-sized steps.
+The linked exception test uses the same
 engine construction for both producers, without varying the context
 restore policy. The compiler reads live memory
 descriptors and delegates growth to the Store. It accepts multiple

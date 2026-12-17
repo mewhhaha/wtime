@@ -82,7 +82,7 @@ fn arm_store_host(a: A64Asm&, m: const wdec::Module&, ty: wtype::SubTypeRec) {
 // initial arena and report exhaustion before entering a collecting call.
 fn arm_store_const(a: A64Asm&, m: const wdec::Module&, expr: wdec::ExprSpan,
                    entry: const ArmStoreEntries&) -> bool {
-    if expr.len < 2 || expr.len > 4096 { return false; }
+    if expr.len < 2 { return false; }
     for i in expr.start..expr.start+expr.len-1 {
         let ins = m.insns[i];
         let op = ins.opcode;
@@ -123,21 +123,21 @@ fn arm_store_initialize(a: A64Asm&, m: const wdec::Module&, entry: ArmStoreEntri
     let alloc_fail = a64_new_label(a);
     let guest_oom = a.traps[9];
     a.traps[9] = alloc_fail;
-    // Reserve the largest initializer once, including its vector halves.
-    var n: i64 = 0;
-    for g in m.globals { if g.init.len > n { n = g.init.len; } }
-    for t in m.tables { if t.has_init && t.init.len > n { n = t.init.len; } }
-    for el in m.elements { if el.offset_expr.len > n { n = el.offset_expr.len; } }
-    for e in m.elem_exprs { if e.len > n { n = e.len; } }
-    for d in m.data { if d.offset_expr.len > n { n = d.offset_expr.len; } }
-    if n > 4096 { return false; }
+    let peak = store_init_bytes(m);
+    if peak > STORE_INIT_LIMIT { return false; }
+    let bytes = peak as u32;
     a64_get_sp(a,22);
-    for _ in n/256 {
-        a64_frame(a,4096,true);
-        a64_str64_uoff(a,31,31,0);
+    if bytes > 4096 {
+        let fits = a64_new_label(a);
+        a64_ldr64_uoff(a,9,28,40); // ctx.stack_floor
+        a64_mov_imm64(a,10,(bytes as u64)+512);
+        a64_add_rr(a,true,9,9,10);
+        a64_cmp(a,22,9,2,fits);
+        a64_mov_imm64(a,0,8);
+        arm_store_restore(a,96);
+        a64_bind(a,fits);
     }
-    let bytes = (n as u32)*16;
-    a64_frame(a,bytes&4095,true);
+    arm_store_frame(a,bytes);
     for g,i in m.globals {
         if !arm_store_const(a,m,g.init,entry) { return false; }
         arm_store_global(a,m,entry.vectors,m.imported_globals+(i as u32),true);
@@ -320,8 +320,7 @@ fn arm_store_admit(m: const wdec::Module&) -> bool {
         if store_type_depth(m.subtypes,i) < 0 { return false; }
         if store_object_type(t.comp_kind) {
             if t.len1 > 4096 { return false; }
-        } else if (t.comp_kind == wtype::CompositeKind.Cont && (!t.final_ || t.has_super)) ||
-            (t.comp_kind != wtype::CompositeKind.Func &&
+        } else if (t.comp_kind != wtype::CompositeKind.Func &&
             t.comp_kind != wtype::CompositeKind.Cont) || t.len1 > 524288 || t.len2 > 524288 { return false; }
     }
     for ins in m.insns {

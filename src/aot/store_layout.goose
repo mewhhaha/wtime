@@ -165,3 +165,55 @@ fn x64_global_layout(m: const wdec::Module&, base: u32, start: u32, vectors: u32
     }
     return size;
 }
+
+// Initializers run without a collecting guest frame. Count live machine
+// words, including both halves of each v128. The number of instructions
+// is a poor bound for long chains of extended constant arithmetic.
+let STORE_INIT_LIMIT: i64 = 2097152;
+
+fn store_expr_bytes(m: const wdec::Module&, expr: wdec::ExprSpan) -> i64 {
+    if expr.len == 0 { return 0; }
+    var live: i64 = 0;
+    var peak: i64 = 0;
+    for ip in expr.start..expr.start+expr.len-1 {
+        let ins = m.insns[ip];
+        let op = ins.opcode;
+        var consumed: i64 = 0;
+        var result: i64 = 1;
+        if op == 0xfd0c { result = 2; }
+        else if op == 0x23 {
+            let g, _ = wdec::mod_global_type(m,ins.a);
+            if g.value.kind == wtype::ValKind.V128 { result = 2; }
+        } else if (op >= 0x6a && op <= 0x6c) || (op >= 0x7c && op <= 0x7e) { consumed = 2; }
+        else if op == 0xfb1a || op == 0xfb1b || op == 0xfb1c || op == 0xfb07 { consumed = 1; }
+        else if op == 0xfb00 || op == 0xfb20 || op == 0xfb21 {
+            if op != 0xfb00 { consumed = 1; } // descriptor operand
+            if op != 0xfb21 {
+                let t = m.subtypes[ins.a];
+                for j in t.start1..t.start1+t.len1 {
+                    consumed += if gc_width(m,m.fields[j].storage) == 16 { 2 } else { 1 };
+                }
+            }
+        } else if op == 0xfb06 || op == 0xfb08 {
+            let width = gc_width(m,m.fields[m.subtypes[ins.a].start1].storage);
+            let words: i64 = if width == 16 { 2 } else { 1 };
+            consumed = if op == 0xfb06 { words+1 } else { words*(ins.b as i64) };
+        }
+        if consumed > live { return STORE_INIT_LIMIT+1; }
+        live += result-consumed;
+        if live > peak { peak = live; }
+    }
+    return (peak*8+15)& -16;
+}
+
+fn store_init_bytes(m: const wdec::Module&) -> i64 {
+    var peak: i64 = 0;
+    for g in m.globals { let n = store_expr_bytes(m,g.init); if n > peak { peak = n; } }
+    for t in m.tables {
+        if t.has_init { let n = store_expr_bytes(m,t.init); if n > peak { peak = n; } }
+    }
+    for el in m.elements { let n = store_expr_bytes(m,el.offset_expr); if n > peak { peak = n; } }
+    for e in m.elem_exprs { let n = store_expr_bytes(m,e); if n > peak { peak = n; } }
+    for d in m.data { let n = store_expr_bytes(m,d.offset_expr); if n > peak { peak = n; } }
+    return peak;
+}

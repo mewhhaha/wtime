@@ -213,6 +213,38 @@ def extra_managed(root):
         (func (export "f") (result i64)
           {" ".join(f"i64.const {i+1}" for i in range(n))}
           ref.func $work cont.new $k resume $k))"""
+    # Operand depth and instruction count diverge in opposite directions.
+    # The long expression needs just two slots. The array needs both
+    # halves of each vector to stay live across its entire initializer.
+    for name, result, wat in [
+        ("open_continuation", 77, """(module
+            (type $sig (func (result i32)))
+            (type $base (sub (cont $sig)))
+            (type $child (sub $base (cont $sig)))
+            (func $work (type $sig) i32.const 77)
+            (elem declare func $work)
+            (func (export "f") (result i32)
+              ref.func $work cont.new $child resume $base))"""),
+        ("long_initializer", 8203, f"""(module
+            (global $n i32 i32.const 10 {"i32.const 1 i32.add " * 8193})
+            (func (export "f") (result i32) global.get $n))"""),
+        ("vector_initializer", 42, f"""(module
+            (type $a (array v128))
+            (global $v v128 v128.const i32x4 7 11 13 19)
+            (global $values (ref $a) v128.const i32x4 23 0 0 0
+              {"global.get $v " * 4096} array.new_fixed $a 4097)
+            (func (export "f") (result i32)
+              global.get $values i32.const 0 array.get $a i32x4.extract_lane 0
+              global.get $values i32.const 4096 array.get $a i32x4.extract_lane 3 i32.add))"""),
+    ]:
+        yield name, f"""fn {name}() {{
+            let engine = default_engine();
+            let module = load(&engine, "{name}");
+            let mut store = Store::new(&engine, ());
+            let inst = Instance::new(&mut store, &module, &[]).unwrap();
+            let f = inst.get_typed_func::<(), i32>(&mut store, "f").unwrap();
+            assert_eq!(f.call(&mut store, ()).unwrap(), {result});
+        }}""", wat
     yield "numeric_edges", """fn numeric_edges() {
         let engine = default_engine();
         let module = load(&engine, "numeric_edges");
@@ -778,7 +810,8 @@ def prepare(compiler, reference, folder, conf):
             descriptor_guests(reference,folder)
         elif name == "plain":
             assert src.is_file()
-        elif name in MANAGED or name in ("init_segments", "indirect_gc", "indirect_subtype", "numeric_edges", "large_indices", "large_continuation"):
+        elif name in MANAGED or name in ("init_segments", "indirect_gc", "indirect_subtype", "numeric_edges", "large_indices", "large_continuation",
+                                         "open_continuation", "long_initializer", "vector_initializer"):
             wat_file = src.with_suffix(".wat")
             wat_file.write_text(wat)
             subprocess.run([conf, "encode", wat_file, "-o", src], check=True)
