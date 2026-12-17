@@ -1,4 +1,4 @@
-"""Exercise both directions of the Linux ARM64 Store CLI interchange."""
+"""Exercise Store CLI interchange on Linux ARM64, macOS and Windows."""
 import argparse
 import re
 from pathlib import Path
@@ -86,7 +86,7 @@ def check_managed(rust, goose, tmp):
                 assert same == expected, (name, fuel, expected, same)
                 actual = invoke(goose, *args, images[1])
                 assert native_diagnostic(actual) == native_diagnostic(expected), (name, fuel, expected, actual)
-        print(f"{name} matched both ARM64 producers without fuel and at {budget} and {budget - 1}")
+        print(f"{name} matched both producers without fuel and at {budget} and {budget - 1}")
 
 
 def check_continuations(rust, goose, folder, tmp):
@@ -126,16 +126,21 @@ def main():
         return
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("reference", type=Path)
-    parser.add_argument("goose", type=Path, help="ARM64 wtime-run.host.elf")
+    parser.add_argument("goose", type=Path, help="wtime-run.host.elf on Linux ARM64 or a desktop wtime-run")
     parser.add_argument("images", type=Path, help="trusted companion job outputs")
     parser.add_argument("--continuations", type=Path, help="commands from arm_continuations.py")
     parser.add_argument("--poll", type=Path, help="exercise native fuel polling and recovery")
     parser.add_argument("--guard", type=Path, help="run the private ARM64 guard probe on native Linux")
+    parser.add_argument("--desktop", choices=["x86_64-windows", "x86_64-macos", "aarch64-macos"])
     parser.add_argument("--qemu", type=Path)
     parser.add_argument("--sysroot", type=Path)
     args = parser.parse_args()
     rust = [args.reference.resolve()]
-    goose = [args.goose.resolve(), "--allow-files", "/", "--"]
+    goose = [args.goose.resolve()]
+    if not args.desktop:
+        goose += ["--allow-files", "/", "--"]
+    elif args.guard or args.poll or args.qemu:
+        parser.error("Linux probes require the Linux tool")
     if args.qemu:
         if not args.sysroot:
             parser.error("--qemu needs --sysroot for the Rust runner")
@@ -164,6 +169,17 @@ def main():
             print("ARM64 fuel polling, cancellation, stack and heap reuse passed with and without recovery")
         if args.continuations:
             check_continuations(rust, goose, args.continuations, Path(td))
+        # A long deadline exercises timer setup. Also prove that a short
+        # deadline interrupts a guest with no host calls.
+        if args.desktop:
+            spin = Path(td) / "spin.wasm"
+            spin.write_bytes(bytes.fromhex(
+                "0061736d0100000001040160000003020100070a01065f73746172740000"
+                "0a0901070003400c000b0b"))
+            expected = invoke(rust, "--epoch-ms", "5", spin)
+            assert expected[:2] == (1, b"") and b"execution interrupted" in expected[2], expected
+            actual = invoke(goose, "--epoch-ms", "5", spin)
+            assert native_diagnostic(actual) == native_diagnostic(expected), (expected, actual)
         check_managed(rust, goose, Path(td))
         for name in ("p1", "p2", "p3"):
             src = INPUTS / f"{name}.wasm"
@@ -203,7 +219,7 @@ def main():
                     for target in STORE_TARGETS:
                         image = args.images / f"{target}-{option}.cwasm"
                         result = invoke(goose, "--allow-precompiled", *flags, image)
-                        if target == "aarch64-linux":
+                        if target == (args.desktop or "aarch64-linux"):
                             assert result == expected, result
                         else:
                             assert result[:2] == (1, b"") and b"version mismatch" in result[2], result

@@ -63,6 +63,29 @@ fn tool_prefix(a: X64Asm&, m: ToolImports&) {
         x64_jmp(a,done);
         x64_bind(a,skip);
     }
+    let ordinary = x64_new_label(a);
+    x64_cmp_ri(a,false,RAX,0x10004);
+    x64_jcc(a,CC_NE,ordinary);
+    // dispatch_after_f(time, queue, context, function). The callback
+    // writes the Store interrupt code without touching guest state.
+    let callback = x64_new_label(a);
+    x64_xor_rr(a,false,RDI,RDI);
+    mac_call(a,m,"_dispatch_time");
+    x64_mov_mr(a,true,RSP,256,RAX);
+    x64_xor_rr(a,false,RDI,RDI);
+    x64_xor_rr(a,false,RSI,RSI);
+    mac_call(a,m,"_dispatch_get_global_queue");
+    x64_mov_rr(a,true,RSI,RAX);
+    x64_mov_rm(a,true,RDI,RSP,256);
+    x64_mov_rm(a,true,RDX,RBP,-56);
+    x64_lea_rip(a,RCX,0,callback);
+    mac_call(a,m,"_dispatch_after_f");
+    x64_xor_rr(a,false,RAX,RAX);
+    x64_jmp(a,done);
+    x64_bind(a,callback);
+    x64_mov_mi32(a,false,RDI,0,0x7fff0002);
+    x64_ret(a);
+    x64_bind(a,ordinary);
     let numbers: i32[9] = [5,9,60,228,231,437,0x10000,0x10001,318];
     let targets: i64[9] = [stat,alloc,quit,clock,quit,open,message,mkdir,random];
     for n,i in numbers {

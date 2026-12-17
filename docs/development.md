@@ -45,7 +45,8 @@ The direct bootstrap has no socket or shutdown signal imports. Its [serve entryp
 
 On Linux x64, run `python3 -B scripts/build.py --windows` to cross-compile
 `wtime-cli.exe`, `wtime-probe.exe`, `wtime-wasi.exe`, `wtime-conformance.exe`,
-`wtime-bindgen.exe`, `wtime-aot.exe` and `wtime-component.exe`. Select one with `--target wtime-cli`, for example.
+`wtime-bindgen.exe`, `wtime-aot.exe`, `wtime-run.exe`, `wtime-wasi-run.exe` and
+`wtime-component.exe`. Select one with `--target wtime-cli`, for example.
 The [private linker](../src/tool_link.goose) is built by goosew and the
 previous x64 wtime-aot. It links the [Windows host](../src/aot/windows.goose)
 and the tool's Wasm into a PE32+ console executable. Only Windows system
@@ -53,7 +54,7 @@ DLLs are imported. Keep the matching `wtime-conformance.exe.json` next to
 the executable for source revision and hash reporting.
 
 Cross-compile on Linux x64 and link on a Mac at the same source revision.
-Each build produces eight `*.macos.o` files. Copy them to the Mac's
+Each build produces ten `*.macos.o` files. Copy them to the Mac's
 `build/` directory before running the link command.
 
 | Mac | Linux build command | Mac link command |
@@ -68,7 +69,7 @@ The system linker resolves calls to libSystem. On Linux, supply
 
 The additional Mac tool, `wtime-goose`, runs trusted Goose programs with the
 caller's environment and file access. The private linker supplies the
-environment only for this direct host. The other seven tools still start
+environment only for this direct host. The other nine tools still start
 with an empty environment. Windows builds omit the direct host. The Rust
 reference at `6946bfe6` uses Unix-only path and argument conversions in
 `tools/wtime-goose` and fails to compile for `x86_64-pc-windows-gnu`.
@@ -91,6 +92,27 @@ Run `python3 -B scripts/check_desktop_aot.py --oracle <rust-binary> --aot <goose
 to compare error messages, output files, cache reuse, digest checks and
 project layouts. The Linux Wine comparison also accepts `--wine --qemu
 /path/to/qemu-aarch64` to run the generated programs.
+
+Both desktop builds also include `wtime-wasi-run` and `wtime-run`.
+Their private host maps native Store ABI 5 code and provides the import
+callbacks, memory growth, guest stack switching, exception handling,
+fuel and timer operations used by commands. Windows reserves inaccessible
+address space and commits guest memory on growth. The tool's own
+Wasm64 heap has large gaps between allocation regions. The Windows
+launcher commits 64 KiB on first read or write inside the grown extent
+of that heap. The exception handler ignores execution faults and
+addresses outside that extent, including every guest mapping.
+On Apple Silicon the linker
+flushes the instruction cache before entering newly mapped code.
+Commands read precompiled input only with `--allow-precompiled`. Component
+bundles must match the target, profile and a recognized compiler identity.
+The stock Rust reader rejects Goose component fingerprints. The
+[interchange check](../scripts/check_arm_runner.py) tests that rejection
+as well as running both producers' core modules and executing Rust
+component bundles with Goose. Pass `--desktop` and the target name
+(`x86_64-windows`, `x86_64-macos` or `aarch64-macos`) to that check.
+The desktop hosts do not yet provide the Store disk cache, process
+workers, a private protection key policy or a network server.
 
 On both platforms `wtime-wasi` interprets Preview 1 commands. Pass
 `--dir HOST[::GUEST]` or `--ro-dir HOST[::GUEST]` for writable or read-only

@@ -231,7 +231,7 @@ fn run_trusted_core(eng: wrt::Engine&, lane: CommandLane, path: const u8[:], dat
 // artifact after checking its envelope, host ISA and configuration.
 fn run_core_image(eng: wrt::Engine&, request: CommandLane, raw: const u8[:], files: Preview1Files&, s: wrt::Store&, limits: wrt::ExecutionLimits,
     error: u8[>..]&) -> i32 {
-    let arm = STORE_TARGET == waot::StoreTarget.LinuxA64;
+    let arm = waot::store_arch(STORE_TARGET) == "aarch64";
     var elf = waot::StoreElf {};
     if !waot::store_elf(raw,elf,arm) { error.append("invalid native Store ELF"); return 1; }
     var desc: u8[96] = [0;96];

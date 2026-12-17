@@ -501,6 +501,7 @@ fn process_primitive(a: X64Asm&, name: const u8[:], reserve: i64, wide: bool, fa
         host_return(a,2,true);
     }
     else if name == "store_advise" { process_syscall(a,28,3,0); }
+    else if name == "tool_timer" && a.platform_call >= 0 { process_syscall(a,0x10004,2,0); }
     else if name == "store_protect" { process_syscall(a,10,3,0); }
     else if name == "store_address" {
         x64_mov_rm(a,true,RAX,R15,SAVED_BASE);
@@ -591,10 +592,10 @@ fn process_primitive(a: X64Asm&, name: const u8[:], reserve: i64, wide: bool, fa
     else if name == "sys_openat2" { process_syscall(a, 437, 4, 6); }
     else if name == "sys_unlinkat" { process_syscall(a, 263, 3, 2); }
     else if name == "sys_renameat" { process_syscall(a, 264, 4, 10); }
-    else if name == "alloc_buffer" || name == "alloc_shared_buffer" {
+    else if name == "alloc_buffer" || name == "alloc_shared_buffer" || name == "store_reserve" {
         x64_xor_rr(a, false, RDI, RDI);
         x64_mov_rm(a, true, RSI, RSP, 8);
-        x64_mov_ri32(a, RDX, 3);
+        x64_mov_ri32(a, RDX, if name == "store_reserve" { 0 } else { 3 });
         // The private runner needs a shareable reservation only for views.
         x64_mov_ri32(a, R10, if name == "alloc_shared_buffer" { 0x4021 } else { 0x4022 });
         x64_mov_ri64(a, R8, 0xffffffffffffffff);

@@ -21,7 +21,7 @@ ROOT = Path(__file__).resolve().parent.parent
 # The AOT compiler holds the guest and two independently decoded support
 # modules. goosew partitions address space among allocation regions. The
 # instruction array for the HTTP integration guest exceeds its 16 GiB build's
-# partition. Reserve 32 GiB virtually for the public and private AOT compilers.
+# partition. Reserve 64 GiB virtually for the public and private AOT compilers.
 AOT_PAGES = "1048576"
 
 TARGETS = [
@@ -245,6 +245,11 @@ def build_goose(goosew: str, src: str, flags: list[str], *, runner: bool = False
             if (runner or embedding or src == "src/tool_link.goose") and library == "process":
                 with source.open("ab") as out:
                     out.write((ROOT / "src/aot/support/cli_input.goose").read_bytes())
+            if (runner or embedding or src == "src/tool_link.goose") and library == "process":
+                with source.open("ab") as out:
+                    out.write((ROOT / "src/aot/support/store_core.goose").read_bytes())
+                    if src == "src/tool_link.goose":
+                        out.write((ROOT / "src/aot/support/tool_store.goose").read_bytes())
             if (runner or embedding) and library == "process":
                 with source.open("ab") as out:
                     out.write((ROOT / "src/aot/support/runner.goose").read_bytes())
@@ -269,7 +274,7 @@ def build_linux_host(goosew: str, flags: list[str], entrypoint: str = "wtime_run
     build_host(goosew, flags, entrypoint, linux=True, memory_views=memory_views, parallel=parallel, system_tls=system_tls)
 
 
-def tool_io(directory: Path, windows: bool) -> dict[str, Path]:
+def tool_io(directory: Path, windows: bool, apple_arm: bool = False) -> dict[str, Path]:
     family = "windows" if windows else "darwin"
     sources = {"file_platform.goose": directory / family / "file_platform.goose"}
     for source in directory.glob("*.goose"):
@@ -277,11 +282,15 @@ def tool_io(directory: Path, windows: bool) -> dict[str, Path]:
             path for path in (directory / family / source.name, directory / "tool" / source.name, source)
             if path.is_file()
         )
+    if apple_arm:
+        for name in ("command_compile.goose", "runner_compile.goose"):
+            sources[name] = directory / "arm64" / name
+        sources["store_target.goose"] = directory / "darwin_arm64/store_target.goose"
     return sources
 
 
 def build_host(goosew: str, flags: list[str], entrypoint: str, *, linux: bool, arm_store: bool = False, tool: bool = False,
-               windows: bool = False, memory_views: bool = False, parallel: bool = False, system_tls: bool = False) -> None:
+               windows: bool = False, apple_arm: bool = False, memory_views: bool = False, parallel: bool = False, system_tls: bool = False) -> None:
     with tempfile.TemporaryDirectory(prefix="wtime-stdio-") as tmp:
         stage = Path(tmp)
         # Only hosts that dispatch map workers from main may start them.
@@ -294,7 +303,7 @@ def build_host(goosew: str, flags: list[str], entrypoint: str, *, linux: bool, a
             elif directory.is_dir() and directory.name != "wasi":
                 (stage / directory.name).symlink_to(directory, target_is_directory=True)
         (stage / "wasi").mkdir()
-        desktop = tool_io(ROOT / "src/wasi", windows) if tool else {}
+        desktop = tool_io(ROOT / "src/wasi", windows, apple_arm) if tool else {}
         if tool:
             (stage / "wasi/file_platform.goose").symlink_to(desktop["file_platform.goose"])
         for source in (ROOT / "src/wasi").glob("*.goose"):
@@ -454,7 +463,8 @@ def build_all(stage: Path) -> int:
     if args.macos_objects and args.backend == "aarch64":
         tool_os = "macos_arm"
     if tool_os:
-        supported = ["wtime-cli", "wtime-component", "wtime-conformance", "wtime-probe", "wtime-wasi", "wtime-bindgen", "wtime-aot"]
+        supported = ["wtime-cli", "wtime-component", "wtime-conformance", "wtime-probe", "wtime-wasi",
+                     "wtime-bindgen", "wtime-aot", "wtime-run", "wtime-wasi-run"]
         if args.macos_objects:
             supported.append("wtime-goose")
         if args.target and not set(args.target).issubset(supported):
@@ -488,8 +498,10 @@ def build_all(stage: Path) -> int:
             raise SystemExit(f"error: no matching targets for {args.target}")
 
     def build_entry(src: str, flags: list[str]) -> None:
-        if tool_os and src in ("src/wtime_cli.goose", "src/wtime_wasi.goose", "src/wtime_bindgen.goose"):
-            build_host(goosew, flags, Path(src).name, linux=False, tool=True, windows=args.windows)
+        if tool_os and src in ("src/wtime_cli.goose", "src/wtime_wasi.goose", "src/wtime_bindgen.goose",
+                              "src/wtime_run.goose", "src/wtime_wasi_run.goose"):
+            build_host(goosew, flags, Path(src).name, linux=False, tool=True,
+                       windows=args.windows, apple_arm=tool_os == "macos_arm")
         elif src == "src/wtime_conformance.goose" and (args.windows or args.opcode_coverage or args.performance_counters):
             build_conformance(goosew, src, flags, args.opcode_coverage, args.performance_counters, args.windows)
         else:

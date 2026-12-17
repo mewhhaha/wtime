@@ -95,7 +95,7 @@ fn native_modules(eng: wrt::Engine&, inst: ComponentInstance&, bytes: const u8[:
         if (image.isa & (mask as u32)) != image.isa { return link_error("unsupported native CPU features"); }
         let raw = bytes[image.start..image.start+image.length];
         var elf = waot::StoreElf {};
-        let arm = wwasi::STORE_TARGET == waot::StoreTarget.LinuxA64;
+        let arm = waot::store_arch(wwasi::STORE_TARGET) == "aarch64";
         if !waot::store_elf(raw,elf,arm) { return link_error("invalid native Store ELF"); }
         var desc: u8[96] = [0;96];
         let base = wwasi::map_store_image(raw,elf,desc);

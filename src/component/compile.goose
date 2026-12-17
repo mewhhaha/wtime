@@ -6,7 +6,6 @@ import runtime.digest;
 import component.binary;
 import component.sections;
 import aot.serialized;
-import aot.store_compile;
 import wasi.runner_compile;
 import wasi.store_target;
 import wasi.native;

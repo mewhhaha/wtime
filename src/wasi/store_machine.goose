@@ -971,7 +971,7 @@ fn native_grow(frames: u8[:], begin: i64, s: wrt::Store&, memories: const Native
 fn native_call_site(pc: u64, first: u64) -> bool {
     if pc < first+2 { return false; }
     var bytes: u8[5] = [0;5];
-    if STORE_TARGET == waot::StoreTarget.LinuxA64 {
+    if waot::store_arch(STORE_TARGET) == "aarch64" {
         if pc < first+4 || (pc&3) != 0 || !heap_copy(bytes[..4],pc-4,0) { return false; }
         let ins = binary::u32le(bytes,0);
         return (ins&0xfc000000) == 0x94000000 || (ins&0xfffffc1f) == 0xd63f0000; // BL or BLR

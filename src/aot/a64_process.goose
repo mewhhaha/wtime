@@ -391,16 +391,17 @@ fn a64_primitive(a: A64Asm&, lib: const wdec::Module&, imp: wdec::ImportRec,
         a64_cmp(a,0,1,8,trap);
         a64_sub_rr(a,true,1,1,0);
         a64_str64_uoff(a,1,26,ARM_REMAINING);
-    } else if name == "alloc_buffer" {
+    } else if name == "alloc_buffer" || name == "store_reserve" {
         a64_mov_rr(a,true,1,0);
         a64_mov_imm64(a,0,0);
-        a64_mov_imm64(a,2,3);
+        a64_mov_imm64(a,2,if name == "store_reserve" { 0 } else { 3 });
         a64_mov_imm64(a,3,0x4022);
         a64_mov_imm64(a,4,0xffffffffffffffff);
         a64_mov_imm64(a,5,0);
         a64_syscall(a,222);
     } else if name == "free_buffer" { a64_syscall(a,215); }
     else if name == "store_cpu_mask" { a64_mov_imm64(a,0,0); }
+    else if name == "tool_timer" && a.platform_call >= 0 { a64_syscall(a,0x7004); }
     else if name == "store_protect" { a64_syscall(a,226); }
     else if name == "store_advise" { a64_syscall(a,233); }
     else if name == "store_address" {

@@ -1,6 +1,7 @@
 namespace waot;
 
 import std;
+import aot.compile_error;
 import types.error;
 import types.features;
 import types.types;
@@ -566,20 +567,6 @@ fn store_compile_session(session: StoreSession&, raw: const u8[:], profile: Stor
                           inlines: const CrossModuleInline[:], pgo_data: const u8[:],
                           placement: StorePlacement = StorePlacement {}) -> bool {
     return try_store_compile(session,raw,profile,elf,error,component,defined_order,inlines,pgo_data,placement) == CompileOutcome.Compiled;
-}
-
-fn format_compile_error(error: u8[>..]&, err: const wtype::Error&, stage: wrt::CompileStage) {
-    error.append("wtime-aot x64 compile failed: ");
-    if stage == wrt::CompileStage.Intern && err.kind == wtype::ErrorKind.Validation {
-        format(error, "x64: ", err.msg);
-        return;
-    }
-    if err.kind == wtype::ErrorKind.DisabledFeature || err.kind == wtype::ErrorKind.ResourceLimit {
-        error.append("x64: ");
-    } else {
-        error.append("invalid wasm: ");
-    }
-    wtype::format_error(error,err);
 }
 
 fn try_store_compile(session: StoreSession&, raw: const u8[:], profile: StoreProfile,

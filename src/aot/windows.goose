@@ -12,6 +12,7 @@ root struct ToolImports {
     host_env: bool = false,
     platform: bool = false,
     calls: i64[>..] = [],
+    linear_refs: i64[>..] = [],
     names: u8[>..] = [],
     offsets: i64[>..] = [],
     libraries: u8[>..] = [],
@@ -130,6 +131,55 @@ fn win_clock(a: X64Asm&, w: ToolImports&, done: i64, ok: i64) {
     x64_jmp(a,ok);
 }
 
+// goosew separates its growable arrays with large virtual gaps. A tiny
+// compilation can grow past 38 GiB without actually using those bytes.
+// Only the private tool's first MAP_NORESERVE linear mapping participates.
+// Keep its base, logical end and reservation end outside the Wasm heap.
+fn win_linear(a: X64Asm&, w: ToolImports&, dst: u8) {
+    x64_rex(a,true,dst,0,0);
+    a.code.push(0x8d);
+    a.code.push(((dst&7)<<3)|5);
+    w.linear_refs.push(a.code.len);
+    binary::write_u32le(a.code,0);
+}
+
+// LONG CALLBACK handler(EXCEPTION_POINTERS *). Commit one Wasm page in
+// the existing reservation on a read or write. No heap, locks, logging,
+// guest callbacks or execution permission changes in the exception path.
+fn win_fault(a: X64Asm&, w: ToolImports&) {
+    let pass = x64_new_label(a);
+    x64_mov_rm(a,true,RDX,RCX,0); // EXCEPTION_RECORD
+    x64_mov_rm(a,false,RAX,RDX,0);
+    x64_cmp_ri(a,false,RAX,0xc0000005 as! i32); // EXCEPTION_ACCESS_VIOLATION
+    x64_jcc(a,CC_NE,pass);
+    x64_cmp_mi8(a,false,RDX,4,0); // continuable
+    x64_jcc(a,CC_NE,pass);
+    x64_cmp_mi8(a,false,RDX,24,2);
+    x64_jcc(a,CC_NE,pass);
+    x64_cmp_mi8(a,true,RDX,32,1); // read or write, never execute
+    x64_jcc(a,CC_A,pass);
+    x64_mov_rm(a,true,RCX,RDX,40);
+    win_linear(a,w,R8);
+    x64_alu_rm(a,true,0x3b,RCX,R8,0);
+    x64_jcc(a,CC_B,pass);
+    x64_alu_rm(a,true,0x3b,RCX,R8,8);
+    x64_jcc(a,CC_AE,pass);
+    x64_alu_ri(a,true,4,RCX,-65536);
+    x64_mov_ri32(a,RDX,65536);
+    x64_mov_ri32(a,R8,0x1000); // MEM_COMMIT
+    x64_mov_ri32(a,R9,4); // PAGE_READWRITE
+    x64_sub_ri(a,true,RSP,40);
+    win_call(a,w,"VirtualAlloc");
+    x64_add_ri(a,true,RSP,40);
+    x64_test_rr(a,true,RAX,RAX);
+    x64_jcc(a,CC_E,pass);
+    x64_mov_ri32(a,RAX,0xffffffff); // EXCEPTION_CONTINUE_EXECUTION
+    x64_ret(a);
+    x64_bind(a,pass);
+    x64_xor_rr(a,false,RAX,RAX); // EXCEPTION_CONTINUE_SEARCH
+    x64_ret(a);
+}
+
 fn win_dispatch(a: X64Asm&, w: ToolImports&) {
     // Adapt the internal register convention to Win64. The caller can
     // have live vector registers and a non-aligned operand stack.
@@ -178,6 +228,36 @@ fn win_dispatch(a: X64Asm&, w: ToolImports&) {
         x64_jmp(a,fail);
         x64_bind(a,skip);
     }
+    let ordinary = x64_new_label(a);
+    x64_cmp_ri(a,false,RAX,0x10004);
+    x64_jcc(a,CC_NE,ordinary);
+    // The timer and interrupt word belong to the single-command process.
+    // The callback on a pool thread does not reenter Goose.
+    let callback = x64_new_label(a);
+    x64_lea_rip(a,RCX,0,callback);
+    x64_mov_rr(a,true,RDX,RDI);
+    x64_xor_rr(a,false,R8,R8);
+    win_call(a,w,"CreateThreadpoolTimer");
+    x64_test_rr(a,true,RAX,RAX);
+    x64_jcc(a,CC_E,fail);
+    x64_mov_rr(a,true,RCX,RAX);
+    x64_mov_rr(a,true,RAX,RSI);
+    x64_add_ri(a,true,RAX,99);
+    x64_xor_rr(a,false,RDX,RDX);
+    x64_mov_ri32(a,R8,100);
+    x64_div(a,true,R8);
+    x64_xor_rr(a,false,RDX,RDX);
+    x64_sub_rr(a,true,RDX,RAX);
+    x64_mov_mr(a,true,RSP,80,RDX);
+    x64_lea_disp(a,RDX,RSP,80);
+    x64_xor_rr(a,false,R8,R8);
+    x64_xor_rr(a,false,R9,R9);
+    win_call(a,w,"SetThreadpoolTimer");
+    x64_jmp(a,ok);
+    x64_bind(a,callback);
+    x64_mov_mi32(a,false,RDX,0,0x7fff0002);
+    x64_ret(a);
+    x64_bind(a,ordinary);
     let numbers: i32[11] = [0,1,3,5,9,10,11,60,228,231,437];
     let targets: i64[11] = [read,write,close,stat,alloc,protect,release,quit,clock,quit,open];
     for n,i in numbers {
@@ -263,8 +343,67 @@ fn win_dispatch(a: X64Asm&, w: ToolImports&) {
     win_call(a,w,"VirtualAlloc");
     x64_test_rr(a,true,RAX,RAX);
     x64_jcc(a,CC_E,fail);
+    // The standalone tool reserves its linear address space before
+    // entering Goose. Other mappings, including guest Store memories,
+    // keep the ordinary commit and protection paths.
+    x64_cmp_mi8(a,true,RBP,-16,0); // original protection
+    x64_jcc(a,CC_NE,done);
+    x64_mov_rm(a,false,RCX,RBP,-40);
+    x64_cmp_ri(a,false,RCX,0x4022);
+    x64_jcc(a,CC_NE,done);
+    x64_cmp_ri(a,true,RSI,0x40000000);
+    x64_jcc(a,CC_B,done);
+    win_linear(a,w,RDX);
+    x64_cmp_mi8(a,true,RDX,0,0);
+    x64_jcc(a,CC_NE,done);
+    x64_mov_mr(a,true,RDX,0,RAX);
+    x64_mov_mr(a,true,RDX,8,RAX);
+    x64_mov_rr(a,true,RCX,RAX);
+    x64_add_rr(a,true,RCX,RSI);
+    x64_mov_mr(a,true,RDX,16,RCX);
     x64_jmp(a,done);
     x64_bind(a,protect);
+    // Initial linear-memory commitment uses PAGE_READWRITE. Store
+    // images are sealed read-only before enabling execution on text.
+    let commit = x64_new_label(a);
+    let sealed = x64_new_label(a);
+    x64_cmp_ri(a,false,RDX,3);
+    x64_jcc(a,CC_E,commit);
+    x64_mov_ri32(a,R8,2); // PAGE_READONLY
+    x64_cmp_ri(a,false,RDX,1);
+    x64_jcc(a,CC_E,sealed);
+    x64_cmp_ri(a,false,RDX,5);
+    x64_jcc(a,CC_NE,fail);
+    x64_mov_ri32(a,R8,32); // PAGE_EXECUTE_READ
+    x64_bind(a,sealed);
+    x64_mov_rr(a,true,RCX,RDI);
+    x64_mov_rr(a,true,RDX,RSI);
+    x64_lea_disp(a,R9,RSP,80);
+    win_call(a,w,"VirtualProtect");
+    x64_test_rr(a,false,RAX,RAX);
+    x64_jcc(a,CC_E,fail);
+    x64_mov_ri64(a,RCX,0xffffffffffffffff); // current process
+    x64_mov_rr(a,true,RDX,RDI);
+    x64_mov_rr(a,true,R8,RSI);
+    win_call(a,w,"FlushInstructionCache");
+    x64_jmp(a,boolean);
+    x64_bind(a,commit);
+    let ordinary = x64_new_label(a);
+    win_linear(a,w,RDX);
+    x64_alu_rm(a,true,0x3b,R12,RDX,0);
+    x64_jcc(a,CC_NE,ordinary);
+    x64_alu_rm(a,true,0x3b,RDI,RDX,8);
+    x64_jcc(a,CC_NE,ordinary);
+    x64_test_ri(a,true,RSI,65535);
+    x64_jcc(a,CC_NE,fail);
+    x64_mov_rr(a,true,RCX,RDI);
+    x64_add_rr(a,true,RCX,RSI);
+    x64_jcc(a,CC_B,fail);
+    x64_alu_rm(a,true,0x3b,RCX,RDX,16);
+    x64_jcc(a,CC_A,fail);
+    x64_mov_mr(a,true,RDX,8,RCX);
+    x64_jmp(a,ok);
+    x64_bind(a,ordinary);
     x64_mov_rr(a,true,RCX,RDI);
     x64_mov_rr(a,true,RDX,RSI);
     x64_mov_ri32(a,R8,0x1000);
@@ -402,14 +541,22 @@ fn win_dispatch(a: X64Asm&, w: ToolImports&) {
 
 // Build argc, argv and a null environment on the process stack.
 fn win_start(a: X64Asm&, w: ToolImports&) {
+    let handler = x64_new_label(a);
+    x64_bind(a,handler);
+    win_fault(a,w);
     w.startup = a.code.len;
     x64_alu_ri(a,true,4,RSP,-16);
     x64_sub_ri(a,true,RSP,524288);
+    let fail = x64_new_label(a);
+    x64_mov_ri32(a,RCX,1);
+    x64_lea_rip(a,RDX,0,handler);
+    win_call(a,w,"AddVectoredExceptionHandler");
+    x64_test_rr(a,true,RAX,RAX);
+    x64_jcc(a,CC_E,fail);
     win_call(a,w,"GetCommandLineW");
     x64_mov_rr(a,true,RCX,RAX);
     x64_lea_disp(a,RDX,RSP,64);
     win_call(a,w,"CommandLineToArgvW",1);
-    let fail = x64_new_label(a);
     let next_arg = x64_new_label(a);
     let done = x64_new_label(a);
     x64_test_rr(a,true,RAX,RAX);
@@ -490,14 +637,16 @@ fn tool_image(w: ToolImports&, image: const u8[:], out: u8[>..]&) -> bool {
     let dlls = iat+table;
     let names = dlls+16*libs;
     let reloc = (names+w.names.len+3)& -4;
-    let total = (reloc+12+4095)& -4096;
+    // Keep the mutable range on a page separate from the import table.
+    let linear = (reloc+12+4095)& -4096;
+    let total = linear+4096;
     out.resize(4096,0);
     out.append(image[4096..ro+size]);
     out.resize(total,0);
     tool_patch(out,0,0x5a4d);
     tool_patch(out,60,128);
     tool_patch(out,128,0x4550);
-    tool_patch(out,132,0x38664); // three sections, AMD64
+    tool_patch(out,132,0x48664); // four sections, AMD64
     tool_patch(out,148,0x002200f0);
     let opt: i64 = 152;
     tool_patch(out,opt,0x20b);
@@ -528,6 +677,8 @@ fn tool_image(w: ToolImports&, image: const u8[:], out: u8[>..]&) -> bool {
     win_section(out,392,".text",4096,text,0x60000020);
     win_section(out,432,".rdata",ro,size,0x40000040);
     win_section(out,472,".idata",data,reloc+12-data,0xc0000040);
+    win_section(out,512,".data",linear,24,0xc0000040);
+    for pos in w.linear_refs { tool_patch(out,4096+pos,linear-(4096+pos+4)); }
     tool_patch(out,reloc,4096);
     tool_patch(out,reloc+4,12);
     // Each DLL needs a zero-terminated list of lookup and address slots.

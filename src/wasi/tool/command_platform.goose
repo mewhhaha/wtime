@@ -1,7 +1,7 @@
 namespace wwasi;
 
 import std;
-import wasi.store_unavailable;
+import wasi.store_api;
 import wasi.file_platform;
 
 // Anchor each traversal at the granted handle. Each OS opens a single

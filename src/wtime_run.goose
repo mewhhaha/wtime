@@ -3,7 +3,7 @@ import std;
 // v2026.6-2, loading it after the hosts made --check over 10x slower.
 import wasi.store_machine;
 import aot.serialized;
-import aot.store_compile;
+import aot.compile_error;
 import wasi.command_compile;
 import wasi.runner_compile;
 import os;

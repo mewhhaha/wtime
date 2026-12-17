@@ -228,7 +228,7 @@ fn trace_frame(data: const u8[:], pc: u32, cur: i64, stop: i64,
 }
 
 fn root_save_gap() -> i64 {
-    return if STORE_TARGET == waot::StoreTarget.LinuxA64 { 8 } else { 0 };
+    return if waot::store_arch(STORE_TARGET) == "aarch64" { 8 } else { 0 };
 }
 
 fn trace_stack(t: NativeTrace&, frames: const u8[:], base: u64, sp: u64, end: u64, slots: i64[>..]&) -> bool {

@@ -64,7 +64,7 @@ fn cached_elf(dir: i64, name: const u8[:], fp: const u8[:], key: const u8[:], ve
         payload[image.identity..image.identity+32] != identity { return false; }
     var layout = waot::StoreElf {};
     let raw = payload[image.start..image.start+image.length];
-    if !waot::store_elf(raw,layout,STORE_TARGET == waot::StoreTarget.LinuxA64) { return false; }
+    if !waot::store_elf(raw,layout,waot::store_arch(STORE_TARGET) == "aarch64") { return false; }
     elf.append(raw);
     return true;
 }

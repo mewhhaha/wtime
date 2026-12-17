@@ -64,6 +64,30 @@ fn tool_prefix(a: A64Asm&, m: ToolImports&) {
         a64_b(a,done);
         a64_bind(a,skip);
     }
+    let ordinary = a64_new_label(a);
+    a64_mov_imm64(a,9,0x7004);
+    a64_cmp(a,8,9,1,ordinary);
+    a64_str64_uoff(a,0,31,160);
+    a64_mov_imm64(a,0,0);
+    mac_call(a,m,"_dispatch_time");
+    a64_str64_uoff(a,0,31,168);
+    a64_mov_imm64(a,0,0);
+    a64_mov_imm64(a,1,0);
+    mac_call(a,m,"_dispatch_get_global_queue");
+    a64_mov_rr(a,true,1,0);
+    a64_ldr64_uoff(a,0,31,168);
+    a64_ldr64_uoff(a,2,31,160);
+    let schedule = a64_new_label(a);
+    a64_emit(a,0x10000043); // adr x3,.+8
+    a64_b(a,schedule);
+    a64_mov_imm64(a,1,0x7fff0002);
+    a64_emit(a,0x889ffc01); // stlr w1,[x0]
+    a64_ret(a);
+    a64_bind(a,schedule);
+    mac_call(a,m,"_dispatch_after_f");
+    a64_mov_imm64(a,0,0);
+    a64_b(a,done);
+    a64_bind(a,ordinary);
     let calls: u64[14] = [94,63,64,57,101,113,222,215,226,437,80,0x7000,0x7001,278];
     for nr in calls {
         let next = a64_new_label(a);
@@ -91,7 +115,20 @@ fn tool_prefix(a: A64Asm&, m: ToolImports&) {
             mac_call(a,m,"_mmap");
         }
         if nr == 215 { mac_call(a,m,"_munmap"); }
-        if nr == 226 { mac_call(a,m,"_mprotect"); }
+        if nr == 226 {
+            a64_str64_uoff(a,0,31,160);
+            mac_call(a,m,"_mprotect");
+            a64_emit(a,0x93407c00); // sxtw x0,w0
+            a64_cmp(a,0,31,1,integer);
+            a64_ldr64_uoff(a,1,31,24); // saved protection
+            a64_mov_imm64(a,9,5);
+            a64_cmp(a,1,9,1,done);
+            a64_ldr64_uoff(a,0,31,160);
+            a64_ldr64_uoff(a,1,31,16); // saved byte count
+            mac_call(a,m,"_sys_icache_invalidate");
+            a64_mov_imm64(a,0,0);
+            a64_b(a,done);
+        }
         if nr == 437 {
             a64_mov_rr(a,true,0,1);
             a64_mov_imm64(a,1,0x01000000); // O_RDONLY | O_CLOEXEC

@@ -11,3 +11,4 @@ fn native_store_enter(frame: u8[:], resume: i64) -> i64 { return -38; }
 fn native_store_memory(base: i64, size: i64) -> i64 { return -38; }
 fn native_store_sync(data: u32[:], addr: i64, write: i64) -> i64 { return -38; }
 fn native_store_sync_page(data: u8[:], addr: i64, write: i64) -> i64 { return -38; }
+fn command_timer(timeout: i64) -> i64 { return -38; }
