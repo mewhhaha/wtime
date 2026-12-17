@@ -2,6 +2,16 @@
 
 All notable changes to `wtime` are documented in this file.
 
+## [0.17.1] - 2026-12-17
+
+### Fixed
+
+- Linux x64 standalone AOT executables now return the working directory
+  and resolve paths through `getcwd` and `gs_os_realpath` when the caller
+  grants access. This restores relative symlink and configuration path
+  resolution for memory32 and memory64 guests. Recompile affected
+  executables with v0.17.1 to pick up the fix. ([#30](https://github.com/mewhhaha/wtime/pull/30))
+
 ## [0.17.0] - 2026-12-17
 
 ### First Goose release

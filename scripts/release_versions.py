@@ -1,6 +1,6 @@
 """Version-specific expectations for comparisons with the pinned Rust tools."""
 
-GOOSE_VERSION = "0.17.0"
+GOOSE_VERSION = "0.17.1"
 RUST_VERSIONS = ("0.15.0", "0.16.0")
 
 

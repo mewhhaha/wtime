@@ -30,7 +30,7 @@ let PROCESS_SUPPORT = embed_file("process.wasm");
 let NUMBER_SUPPORT = embed_file("numbers.wasm");
 let AOT_ID = embed_file("aot.id");
 
-let WTIME_AOT_VERSION: const u8[:] = "0.17.0-goose";
+let WTIME_AOT_VERSION: const u8[:] = "0.17.1-goose";
 
 fn fail_aot(code: i32, msg: const u8[:]) {
     var out: u8[>..] = [];
