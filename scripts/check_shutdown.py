@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise the Linux x64 shutdown listener with real process signals."""
+"""Exercise host shutdown flags, callbacks and native notifications."""
 import argparse
 import ctypes
 from pathlib import Path
@@ -8,6 +8,7 @@ import select
 import signal
 import shutil
 import subprocess
+import sys
 import tempfile
 from unittest.mock import patch
 
@@ -134,9 +135,35 @@ fn main() {
                 p.kill()
 
 
+def check_desktop(directory):
+    if sys.platform == "win32":
+        # A service or CI runner may not have an attached Windows console.
+        # The test sends notifications to the console callback's event.
+        exe = directory / "wtime-shutdown.exe"
+        result = subprocess.check_output([exe], text=True, timeout=20)
+        if result.strip() != "ok":
+            raise AssertionError(result)
+        print("Windows shutdown event, flags and ordered callbacks passed")
+        return
+    with subprocess.Popen([directory / "wtime-shutdown"], stdout=subprocess.PIPE) as proc:
+        try:
+            for sig in (signal.SIGTERM, signal.SIGINT):
+                if not select.select([proc.stdout], [], [], 10)[0] or proc.stdout.readline().strip() != b"ready":
+                    raise AssertionError(f"Missing listener before {sig.name}")
+                proc.send_signal(sig)
+            out, _ = proc.communicate(timeout=10)
+            if proc.returncode != 0 or out.strip() != b"ok":
+                raise AssertionError((proc.returncode, out))
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+    print("Desktop SIGTERM, SIGINT, flags and ordered callbacks passed")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("reference", nargs="?", type=Path, help="Rust checkout at 2fe6f48")
+    parser.add_argument("reference", nargs="?", type=Path, help="Rust reference checkout")
+    parser.add_argument("--desktop", type=Path)
     parser.add_argument("--goosew")
     parser.add_argument("--wtime-aot")
     args = parser.parse_args()
@@ -145,9 +172,13 @@ def main():
             ["cargo", "test", "--locked", "--lib", "shutdown_signal::tests::"],
             cwd=args.reference / "tools/wtime-wasi-host", text=True,
         )
-        if "4 passed; 0 failed; 0 ignored;" not in rust:
+        count = 1 if sys.platform == "win32" else 4
+        if f"{count} passed; 0 failed; 0 ignored;" not in rust:
             raise AssertionError(rust)
-        print("All four Rust shutdown tests passed")
+        print(f"All {count} Rust shutdown tests passed")
+    if args.desktop:
+        check_desktop(args.desktop.resolve())
+        return
     with tempfile.TemporaryDirectory() as directory:
         goosew = build.find_goosew(args.goosew)
         bootstrap = build.find_prev_wtime_aot(args.wtime_aot)

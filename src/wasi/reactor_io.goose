@@ -19,6 +19,10 @@ fn reactor_store(p: i64, off: u64, value: u64) {
     let _ = wrt::view_atomic(p,off,8,1,value,0);
 }
 
+// Shared registries use the first word as an inline lock on Linux.
+fn registry_init(p: i64) -> bool { return true; }
+fn registry_destroy(p: i64) {}
+
 fn reactor_lock(p: i64, off: u64 = 0) {
     while wrt::view_atomic(p,off,8,8,0,1) != 0 { sleep_ms(1); }
 }

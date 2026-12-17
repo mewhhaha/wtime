@@ -32,7 +32,7 @@ fn desktop_release_shutdown(state: DesktopShutdown&, fd: i64) {
     let _ = native_ctl(fd,0,0);
 }
 
-fn desktop_shutdown(state: DesktopShutdown&) -> i64 {
+fn desktop_shutdown(state: DesktopShutdown&, repeat: bool = false) -> i64 {
     let kq = wosapi::call(wosapi::DARWIN_kqueue);
     if kq < 0 { return -1; }
     var changes: u8[>..] = [];
@@ -57,6 +57,17 @@ fn desktop_shutdown(state: DesktopShutdown&) -> i64 {
         return -1;
     }
     return kq;
+}
+
+fn desktop_take_shutdown(fd: i64, ms: i64) -> i64 {
+    var events: u8[64] = [0;64];
+    var wait: u8[>..] = [];
+    binary::write_i64le(wait,ms/1000);
+    binary::write_i64le(wait,(ms%1000)*1000000);
+    let rc = wosapi::call(wosapi::DARWIN_kevent,fd,0,0,wosapi::address(events),2,
+        if ms < 0 { 0 } else { wosapi::address(wait) }) as! i32;
+    if rc < 0 { return -5; }
+    return if rc == 0 { 0 } else { 1 };
 }
 
 fn desktop_parallelism() -> i64 {

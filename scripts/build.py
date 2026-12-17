@@ -548,6 +548,7 @@ def build_all(stage: Path) -> int:
     if args.macos_objects and args.backend == "aarch64":
         tool_os = "macos_arm"
     desktop_tests = {f"wtime-network-{p}": f"src/test_preview{p}_network.goose" for p in (2, 3)}
+    desktop_tests["wtime-shutdown"] = "src/test_desktop_shutdown.goose"
     desktop_tests["wtime-reactor"] = "src/test_reactor.goose"
     if args.windows_openssl and not (args.windows and args.system_tls):
         parser.error("--windows-openssl requires --windows --system-tls")

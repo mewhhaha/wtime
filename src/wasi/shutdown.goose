@@ -16,7 +16,7 @@ const SHUTDOWN_JOB: i64 = 0x57415353;
 const SHUTDOWN_NOTIFY: i64 = 0x5741534e;
 const HUB_BYTES: i64 = 72;
 const LISTENER_BYTES: i64 = 32;
-const FLAG_BYTES: i64 = 16;
+const FLAG_BYTES: i64 = 24;
 
 // Shared words in a hub: registry lock, reactor, eventfd, list
 // head, installing thread, worker, stop request, last callback error,
@@ -26,23 +26,38 @@ const FLAG_BYTES: i64 = 16;
 fn shutdown_new_flag() -> ShutdownFlag {
     let p = native_store_heap(FLAG_BYTES);
     if p <= 0 { return ShutdownFlag {}; }
+    if !registry_init(p) {
+        let _ = native_store_release(p,FLAG_BYTES);
+        return ShutdownFlag {};
+    }
     reactor_store(p,8,1);
     return ShutdownFlag { p };
 }
 
 fn shutdown_clone_flag(flag: ShutdownFlag) -> ShutdownFlag {
-    if flag.address > 0 { let _ = wrt::view_atomic(flag.address,8,8,2,1,0); }
+    if flag.address > 0 { reactor_retain(flag.address,8); }
     return flag;
 }
 
 fn shutdown_drop_flag(flag: ShutdownFlag&) {
     let p = flag.address;
     flag.address = 0;
-    if p > 0 && wrt::view_atomic(p,8,8,3,1,0) == 1 { let _ = native_store_release(p,FLAG_BYTES); }
+    if p == 0 { return; }
+    reactor_lock(p);
+    let last = reactor_last(p,8);
+    reactor_unlock(p);
+    if last {
+        registry_destroy(p);
+        let _ = native_store_release(p,FLAG_BYTES);
+    }
 }
 
 fn shutdown_flag_set(flag: ShutdownFlag) -> bool {
-    return flag.address > 0 && reactor_load(flag.address,0) != 0;
+    if flag.address == 0 { return false; }
+    reactor_lock(flag.address);
+    let set = reactor_load(flag.address,16) != 0;
+    reactor_unlock(flag.address);
+    return set;
 }
 
 // The caller owns a reference independent of the listener.
@@ -72,14 +87,14 @@ fn shutdown_install(hub: ShutdownHub, token: u64 = 0, flag: ShutdownFlag = Shutd
     reactor_store(node,16,token);
     reactor_lock(p);
     if reactor_load(p,48) != 0 {
-        reactor_store(p,0,0);
+        reactor_unlock(p);
         shutdown_drop_flag(held);
         let _ = native_store_release(node,LISTENER_BYTES);
         return empty,-9;
     }
     reactor_store(node,0,reactor_load(p,24));
     reactor_store(p,24,node as u64);
-    reactor_store(p,0,0);
+    reactor_unlock(p);
     return ShutdownSignal { hub,node },0;
 }
 
@@ -104,19 +119,22 @@ fn shutdown_drop(signal: ShutdownSignal&) {
         link = next;
         off = 0;
     }
-    reactor_store(p,0,0);
+    reactor_unlock(p);
 }
 
 // Copy tokens while holding the lock, then let callbacks freely install
 // and remove listeners. An error in one callback must not skip the rest.
-fn shutdown_fire(hub: ShutdownHub, only: i64) {
+fn shutdown_deliver<Notify>(hub: ShutdownHub, only: i64) {
     let p = hub.address;
     var tokens: u64[>..] = [];
     reactor_lock(p);
     var node = reactor_load(p,24) as i64;
     while node != 0 {
         if only == 0 || node == only {
-            reactor_store(reactor_load(node,8) as i64,0,1);
+            let flag = reactor_load(node,8) as i64;
+            reactor_lock(flag);
+            reactor_store(flag,16,1);
+            reactor_unlock(flag);
             if reactor_load(node,24) == 0 {
                 reactor_store(node,24,1);
                 let token = reactor_load(node,16);
@@ -125,15 +143,26 @@ fn shutdown_fire(hub: ShutdownHub, only: i64) {
         }
         node = reactor_load(node,0) as i64;
     }
-    reactor_store(p,0,0);
+    reactor_unlock(p);
     // The intrusive list starts with the most recent registration.
+    for i in tokens.len {
+        let rc = Notify(hub,tokens[tokens.len-1-i]);
+        if rc != 0 {
+            reactor_lock(p);
+            reactor_store(p,56,rc as! u64);
+            reactor_unlock(p);
+        }
+    }
+}
+
+fn shutdown_fire(hub: ShutdownHub, only: i64) {
     // Join each callback before dispatching the next. A Goose assertion
     // terminates its worker with status -1, leaving the dispatcher alive.
-    for i in tokens.len {
-        let worker = wrt::view_spawn(SHUTDOWN_NOTIFY,p,tokens[tokens.len-1-i] as! i64,0);
-        let rc = if worker > 0 { wrt::view_join(worker) } else { worker };
-        if rc != 0 { reactor_store(p,56,rc as! u64); }
+    fn run_callback(owner: ShutdownHub, token: u64) -> i64 {
+        let worker = wrt::view_spawn(SHUTDOWN_NOTIFY,owner.address,token as! i64,0);
+        return if worker > 0 { wrt::view_join(worker) } else { worker };
     }
+    shutdown_deliver(hub,only,run_callback);
 }
 
 fn shutdown_trigger(signal: ShutdownSignal) {
@@ -141,7 +170,11 @@ fn shutdown_trigger(signal: ShutdownSignal) {
 }
 
 fn shutdown_callback_error(hub: ShutdownHub) -> i64 {
-    return reactor_load(hub.address,56) as! i64;
+    if hub.address == 0 { return -9; }
+    reactor_lock(hub.address);
+    let error = reactor_load(hub.address,56) as! i64;
+    reactor_unlock(hub.address);
+    return error;
 }
 
 fn dispatch_shutdown_worker<Notify>() -> bool {
@@ -210,11 +243,11 @@ fn shutdown_close(hub: ShutdownHub&) -> i64 {
     if reactor_load(p,32) != (wrt::view_io(15,0,0,0) as u64) { return -1; }
     reactor_lock(p);
     if reactor_load(p,24) != 0 {
-        reactor_store(p,0,0);
+        reactor_unlock(p);
         return -16;
     }
     reactor_store(p,48,1);
-    reactor_store(p,0,0);
+    reactor_unlock(p);
     var r = OsReactor { reactor_load(p,8) as i64 };
     var wake = reactor_waker(r);
     let rc = reactor_wake(wake);

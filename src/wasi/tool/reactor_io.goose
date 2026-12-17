@@ -29,6 +29,17 @@ fn reactor_store(p: i64, off: u64, value: u64) {
     let _ = native_store_sync_page(word,p+(off as i64),1);
 }
 
+fn registry_init(p: i64) -> bool {
+    let lock = native_pool(-1,1);
+    if lock < 0 { return false; }
+    reactor_store(p,0,lock as u64);
+    return true;
+}
+
+fn registry_destroy(p: i64) {
+    let _ = close_native_pool(reactor_load(p,0) as i64);
+}
+
 fn reactor_lock(p: i64, off: u64 = 0) {
     let lock = reactor_load(p,off) as i64;
     while native_pool(lock,0) == -11 { sleep_ms(1); }

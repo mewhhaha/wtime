@@ -12,8 +12,8 @@ import aot.windows_process;
 
 struct DesktopShutdown { drained: i64 = 0, }
 
-fn desktop_shutdown(state: DesktopShutdown&) -> i64 {
-    let ev = wosapi::call(wosapi::WINDOWS_CreateEventW,0,1,0,0);
+fn desktop_shutdown(state: DesktopShutdown&, repeat: bool = false) -> i64 {
+    let ev = wosapi::call(wosapi::WINDOWS_CreateEventW,0,if repeat { 0 } else { 1 },0,0);
     if ev <= 0 { return -1; }
     let drained = wosapi::call(wosapi::WINDOWS_CreateEventW,0,1,0,0);
     if drained <= 0 || ev >= wosapi::WAIT_EVENT ||
@@ -31,6 +31,14 @@ fn desktop_release_shutdown(state: DesktopShutdown&, fd: i64) {
     let _ = wosapi::call(wosapi::WINDOWS_SetConsoleCtrlHandler,0,0);
     // One installation per serve process. An in-flight console callback
     // can still access either handle after removal, so let exit close them.
+}
+
+// The listener loop uses an auto-reset event, so each wake is consumed
+// by just one wait. The HTTP server keeps its manual-reset event.
+fn desktop_take_shutdown(fd: i64, ms: i64) -> i64 {
+    let rc = wosapi::call(wosapi::WINDOWS_WaitForSingleObject,fd-wosapi::WAIT_EVENT,ms)&0xffffffff;
+    if rc == 258 { return 0; }
+    return if rc == 0 { 1 } else { -5 };
 }
 
 fn desktop_parallelism() -> i64 {

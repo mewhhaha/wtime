@@ -362,7 +362,7 @@ fn win_dispatch(a: X64Asm&, w: ToolImports&) {
             let next = x64_new_label(a);
             x64_cmp_ri(a,true,RDI,i as i32);
             x64_jcc(a,CC_NE,next);
-            // The console callback uses two manual-reset events. It
+            // The console callback uses notification and drain events. It
             // never enters Goose or borrows a pointer into its linear heap.
             if i == wosapi::WINDOWS_SetConsoleCtrlHandler {
                 if w.embedding { x64_jmp(a,fail); x64_bind(a,next); continue; }

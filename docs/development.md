@@ -3360,6 +3360,37 @@ The comparison also checks `compile` and `compose` output on Linux x64. All 22 p
 
 The Linux check also invokes `wtime-run.host.elf` directly with a grant limited to one directory. The path resolver and input reader share one page of host memory. With a 16 KiB read buffer the host failed while opening a file inside the grant. With 4 KiB reads, a command with a 16 KiB custom section runs and compiles. The test verifies mounts and output in the granted directory and rejection in its parent. The smaller buffer may increase the number of reads for large files.
 
+### Desktop shutdown signals
+
+A standalone Goose host on Windows or macOS can import `wasi.shutdown`
+and `wasi.desktop_shutdown`. Keep one `ShutdownLoop` per process on its
+owning thread. Call `shutdown_loop_open(owner)`, then register listeners
+with `shutdown_install(owner.hub, token)`. Use the same flag, listener and
+callback-error functions as on Linux. Call `shutdown_request(signal, notify)`
+for synchronous delivery to one listener. During OS event dispatch use
+`shutdown_loop_poll(owner, timeout_ms, notify)`. It returns 1 for a
+notification, 0 for timeout and a negative code on error. Use -1 to wait
+indefinitely. Each callback receives the hub and token and returns an
+`i64` status. Later callbacks run even after a nonzero return.
+
+The desktop owner drives dispatch. Unlike the Linux worker, it cannot
+recover from a callback assertion. Use status returns for recoverable
+errors. Drop listeners and finish using the hub before calling
+`shutdown_loop_close(owner)`. A retained flag may outlive its listener.
+Mac uses a kqueue for SIGINT and SIGTERM. Windows uses a console handler
+with notification and drain events. Those handles stay valid through
+process exit for in-flight callbacks. Windows DLLs cannot own the
+process console handler.
+
+Build the desktop test with `--target wtime-shutdown`. Run
+`python3 -B scripts/check_shutdown.py reference --desktop images`
+on the target, substituting the linked directory on Mac.
+The [test program](../src/test_desktop_shutdown.goose) exercises
+programmatic delivery, callbacks that install and remove listeners,
+an error followed by a successful callback, flag ownership and a
+second notification. The Mac check sends both signals. On Windows,
+where CI can lack a console, it sets the handler's event directly.
+
 ### Linux shutdown signals
 
 The [shutdown API](../src/wasi/shutdown.goose) uses a Linux x64 host built with memory views. Call `dispatch_shutdown_worker(notify)` at the start of the program and return when it handles a worker. Open a single `ShutdownHub` with `shutdown_open`. A second concurrent open returns -16. The owner installs SIGINT and SIGTERM handlers without changing its signal mask. The dispatcher unblocks the two signals on its own thread.
