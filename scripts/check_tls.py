@@ -240,7 +240,15 @@ def serve_tls(runner, root, module, *, h2=True, workers=1, flags=()):
                         for method, route in ((b"GET", b"/first"), (b"POST", b"/second"), (b"GET", b"/close")):
                             expected = b"method=" + method + b" path=" + route + b" status=200 "
                             assert sum(expected in entry for entry in log) == 1, (expected, log)
-                except (OSError, subprocess.TimeoutExpired):
+                except subprocess.TimeoutExpired:
+                    # Windows communicate() omits partial output on timeout.
+                    # Retain the drain notice and any worker diagnostics.
+                    status = proc.poll()
+                    proc.kill()
+                    _, stderr = proc.communicate(timeout=5)
+                    print(f"HTTPS shutdown timed out (status before kill {status}): {stderr!r}", flush=True)
+                    raise
+                except OSError:
                     proc.kill()
                     raise
             elif not completed:
