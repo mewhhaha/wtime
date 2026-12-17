@@ -1218,10 +1218,89 @@ fn record_operands(m: const wdec::Module&, st: ValState&, ip: i64) {
     st.root_maps.push(wdec::RootMap { ip,words,start,st.root_words.len });
 }
 
+// Batch common operations with known, concrete stack types. Stop before
+// changing the stack on a mismatch so the full validator reports the exact
+// instruction, including polymorphic operands and budget failures.
+fn validate_plain(m: const wdec::Module&, st: ValState&, ip0: i64, end: i64, max_stack: i64) -> i64 {
+    var ip = ip0;
+    let floor = st.ctrls[st.ctrls.len-1].height;
+    var peak = st.current.stack_peak;
+    var work = st.type_work_left;
+    while ip < end {
+        let op = m.insns[ip].opcode;
+        let top = st.stack.len;
+        if op == 0x41 || op == 0x42 {
+            if top >= max_stack { break; }
+            st.stack.push(op_val(if op == 0x41 { wtype::vt_i32() } else { wtype::vt_i64() }));
+        } else if op >= 0x20 && op <= 0x22 {
+            let idx = m.insns[ip].a as i64;
+            if idx >= st.locals.len || !st.local_init[idx] { break; }
+            let vt = st.locals[idx];
+            if op == 0x20 {
+                if top >= max_stack { break; }
+                st.stack.push(op_val(vt));
+            } else {
+                if top <= floor || work < 1 || vt.kind == wtype::ValKind.Ref ||
+                    st.stack[top-1].unknown || st.stack[top-1].vt.kind != vt.kind { break; }
+                work -= 1;
+                if op == 0x21 { let _ = st.stack.pop(); }
+            }
+        } else if op == 0x10 && !st.record_roots {
+            let idx = m.insns[ip].a;
+            if idx < m.imported_funcs || idx-m.imported_funcs >= m.functions.len { break; }
+            let t = m.functions[idx-m.imported_funcs];
+            let n = m.subtypes[t].len1;
+            let r = m.subtypes[t].len2;
+            if top-floor < n || work < n+r || r > max_stack-(top-n) { break; }
+            let start = m.subtypes[t].start1;
+            var i: i64 = 0;
+            while i < n {
+                let kind = m.val_types[start+i].kind;
+                if kind == wtype::ValKind.Ref || st.stack[top-n+i].unknown || st.stack[top-n+i].vt.kind != kind { break; }
+                i += 1;
+            }
+            if i != n { break; }
+            work -= n+r;
+            st.stack.resize(top-n,op_unknown());
+            for j in r { st.stack.push(op_val(m.val_types[m.subtypes[t].start2+j])); }
+        } else if (op >= 0x45 && op <= 0x5a) || (op >= 0x67 && op <= 0x8a) {
+            let unary = op == 0x45 || op == 0x50 || (op >= 0x67 && op <= 0x69) || (op >= 0x79 && op <= 0x7b);
+            let n: i64 = if unary { 1 } else { 2 };
+            let kind = if (op >= 0x50 && op <= 0x5a) || op >= 0x79 { wtype::ValKind.I64 } else { wtype::ValKind.I32 };
+            if top-floor < n || work < n || st.stack[top-1].unknown || st.stack[top-1].vt.kind != kind { break; }
+            if !unary {
+                if st.stack[top-2].unknown || st.stack[top-2].vt.kind != kind { break; }
+                let _ = st.stack.pop();
+            }
+            if op <= 0x5a { st.stack[top-n].vt.kind = wtype::ValKind.I32; }
+            work -= n;
+        } else { break; }
+        if st.stack.len > peak { peak = st.stack.len; }
+        ip += 1;
+    }
+    if ip != ip0 {
+        st.instruction = ip-1;
+        st.type_work_left = work;
+        if st.collect_bounds {
+            st.current.stack_peak = peak;
+            if st.current.maximum_nesting < st.ctrls.len { st.current.maximum_nesting = st.ctrls.len; }
+        }
+    }
+    return ip;
+}
+
 // A streamed projection feeds this same validator one instruction at a time.
 fn validate_body_ops(m: const wdec::Module&, features: const wtype::FeatureSet&, max_stack: i64,
                      st: ValState&, start_ip: i64, count_ops: i64) -> wtype::Error {
-    for ip in start_ip..start_ip + count_ops {
+    var cursor = start_ip;
+    let end = start_ip+count_ops;
+    while cursor < end {
+        if st.ctrls.len != 0 && st.ctrls.len <= max_stack && count_ops > 1 {
+            cursor = validate_plain(m,st,cursor,end,max_stack);
+            if cursor == end { break; }
+        }
+        let ip = cursor;
+        cursor += 1;
         st.instruction = ip;
         let ins = m.insns[ip];
         let op = ins.opcode;
