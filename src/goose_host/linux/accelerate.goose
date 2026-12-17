@@ -66,6 +66,9 @@ fn start_image(eng: wrt::Engine&, s: wrt::Store&, host: Host&, m: const wdec::Mo
     if !wwasi::native_layout(m,meta,code,s,0,frame,error,0,[],false,0,0,true) { return false; }
     var indices: u32[>..] = [];
     if wwasi::map_memories(m,meta,s,frame,begin,bounds,memories,indices,null,true).len != 0 { return false; }
+    // The only memory belongs to this single-use image. Synchronous
+    // callbacks can borrow it until run_native releases the mapping.
+    s.mems[0].view_base = memories[0].base;
     s.wasi_memory = 0;
     var types: wwasi::FiberType[>..] = [];
     var tags: wwasi::FiberTag[>..] = [];

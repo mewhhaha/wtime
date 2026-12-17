@@ -680,9 +680,6 @@ fn map_definitions(m: const wdec::Module&, meta: const waot::StoreMeta&, s: wrt:
         let memory = commit_native_memory(s,reservation,size as i64,mt.shared);
         if memory <= 0 && reservation > 0 { let _ = native_store_release(reservation,4328521728); }
         if memory <= 0 { return "failed to reserve native linear memory"; }
-        // A single-use host with synchronous byte access can borrow the
-        // mapping for the lifetime of this image. No mirror is required.
-        if direct { s.mems[addr].view_base = memory; }
         let desc = at+8*count+32*i;
         put64(f,desc,memory as u64);
         put64(f,desc+8,size);
