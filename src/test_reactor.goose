@@ -62,6 +62,8 @@ fn pair() -> i64,i64 {
     var addr: u8[28] = [0;28];
     let listener = bound_socket(addr);
     let client = connect_to(addr);
+    // A nonblocking client can finish connecting before the listener is readable.
+    assert(wwasi::wait_socket(listener,1,2000) == 1);
     let server = wwasi::native_socket(4,listener,0,addr);
     assert(server >= 0);
     close_fd(listener);
