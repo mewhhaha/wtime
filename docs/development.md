@@ -1126,6 +1126,22 @@ Generated C headers define `wt_v128` as a 16-byte vector type (`uint64_t __attri
 
 Run `python3 -B scripts/check_c_backend.py "$RUST" --oracle "$RUST_AOT" --aot build/wtime-aot`. The [adapter](../scripts/check_c_backend.py) uses the original Rust builders and four unmodified C drivers from `cgen/tests.rs` at `6946bfe6`. Both compilers pass the semantics driver using the cached build and an independent mapped build from the generated project. The vector driver runs in default, guard-page and hardened builds. Hardened code retains the static classification and the runtime range checks and barriers. A separate driver adds 64 round trips and two more vector masks. Coverage includes 65,536 sign masks, unaligned access, partial writes on traps, multi-result indirect calls, large frames, 128 KiB pthreads, outlining with live operands, mapping reclamation, `--guard-pages` (dead-load traps, trap ordering, `memory.grow`, 4-thread OOB isolation, `min=0` memory, cache key separation), and variable-step `host_range` fast/fallback paths with guard-span overlap rejection. It also checks four escaped names, header selection, the unsupported-architecture diagnostic, cached object digests and the shadow stack ELF property when supported. The Goose check additionally corrupts an object and the final library and verifies reconstruction.
 
+The scalar comparison passes raw bits through 38 exports. It checks
+1,350 results and trap codes including signed zero, NaN, infinities,
+rounding at half integers and conversion boundaries at powers of two.
+Both the scalar-slot and outlined large-function emitters use the same
+float lowering. Conversion checks precede any out-of-range C cast.
+
+To check the original benchmark inputs independently of timing, build the
+reference release compiler and run
+`python3 -B scripts/check_main_kernels.py "$RUST" --compiler /path/to/installed/wtime-aot`.
+The [comparison](../scripts/check_main_kernels.py) loads the ECS generator,
+five fixtures and ABI driver from Rust `6946bfe6`. Each compiler builds
+each kernel in a fresh cache with x64, C and Rust output. A second build
+must preserve the library path, contents and modification time. The
+driver warms up, resets and runs the same iteration counts as Rust's
+benchmark. All six result hashes per kernel must match.
+
 The x64 adapter above exercises seven cross-backend callers with the generated C libraries and compares the 18 rejected host view cases on C too. The full end-to-end suite runs the 18-function protocol probe on both forms of Goose C output. The reference C and Rust generators reject this probe's `memory.init`. With that part removed, their generated code exposes 100 to the callback until a cached global is written back. The two native backends and Goose-generated C expose 101.
 
 These are public CLI replays. The original C tests also inspect private compiler and linker fingerprints and the specific coalesced guard emitted by Rust. Those checks remain separate. The Goose generator currently supports static indirect targets, selected numeric and vector instructions and straight-line outlining. Unsupported instructions fail compilation. Mutable tables, broader instruction coverage, parallel compilation, full toolchain change detection and instruction-level mitigation parity are still open.

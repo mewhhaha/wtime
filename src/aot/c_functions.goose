@@ -434,14 +434,14 @@ fn c_ssa_numeric(out: u8[>..]&, op: u16, st: u8[>..]&, b: CSsaBounds&, max_u: i6
         b.st_m[lhs] = nm;
         return true;
     }
-    if (op >= 0x92 && op <= 0x95) || (op >= 0xa0 && op <= 0xa3) {
-        let ops: const u8[:][4] = ["+","-","*","/"];
-        let w = if op >= 0xa0 { "64" } else { "32" };
-        let j = if op >= 0xa0 { op - 0xa0 } else { op - 0x92 };
-        let _, _ = c_ssa_b_pop(st, b);
-        let rhs = st.len;
-        let lhs = rhs - 1;
-        format(out, "    su", lhs, "=bits", w, "(wt_f", w, "_bits(su", lhs, ")", ops[j], "wt_f", w, "_bits(su", rhs, "));\n");
+    let arity = c_float_arity(op);
+    if arity != 0 {
+        if arity == 2 { let _, _ = c_ssa_b_pop(st,b); }
+        let lhs = st.len-1;
+        format(out,"    { uint64_t fp_dst=su",lhs,";\n");
+        if arity == 2 { format(out,"    uint64_t fp_rhs=su",st.len,";\n"); }
+        c_float(out,op,"fp_dst","fp_rhs");
+        format(out,"    su",lhs,"=fp_dst; }\n");
         b.st_c[lhs] = -1;
         b.st_m[lhs] = -1;
         return true;

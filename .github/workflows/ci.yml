@@ -277,6 +277,7 @@ jobs:
             --oracle "$reference/target/debug/wtime-aot" --aot build/wtime-aot
           python3 -B scripts/check_c_backend.py .cache/rust-oracle \
             --oracle "$reference/target/debug/wtime-aot" --aot build/wtime-aot
+          python3 -B scripts/check_main_kernels.py .cache/rust-oracle --oracle "$reference/target/debug/wtime-aot"
           python3 -B scripts/check_rust_training.py .cache/rust-oracle
           python3 -B scripts/check_rust_backend.py .cache/rust-oracle \
             --oracle "$reference/target/debug/wtime-aot" --aot build/wtime-aot

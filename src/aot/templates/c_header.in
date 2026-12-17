@@ -132,4 +132,48 @@ static inline double wt_f64_bits(uint64_t x) { double v; memcpy(&v,&x,8); return
 static inline uint32_t bits32(float v) { volatile float t=v; float r=t; uint32_t x; memcpy(&x,&r,4); return x; }
 static inline uint64_t bits64(double v) { volatile double t=v; double r=t; uint64_t x; memcpy(&x,&r,8); return x; }
 
+static inline float wt_f32_min(float a, float b) {
+    if (isnan(a) || isnan(b)) return wt_f32_bits(0x7fc00000u);
+    if (a == b) return signbit(a) ? a : b;
+    return a < b ? a : b;
+}
+static inline float wt_f32_max(float a, float b) {
+    if (isnan(a) || isnan(b)) return wt_f32_bits(0x7fc00000u);
+    if (a == b) return !signbit(a) ? a : b;
+    return a > b ? a : b;
+}
+static inline double wt_f64_min(double a, double b) {
+    if (isnan(a) || isnan(b)) return wt_f64_bits(0x7ff8000000000000ULL);
+    if (a == b) return signbit(a) ? a : b;
+    return a < b ? a : b;
+}
+static inline double wt_f64_max(double a, double b) {
+    if (isnan(a) || isnan(b)) return wt_f64_bits(0x7ff8000000000000ULL);
+    if (a == b) return !signbit(a) ? a : b;
+    return a > b ? a : b;
+}
+
+// Promote f32 exactly. Compare the truncated value with powers of two
+// before casting, including for -1 < x < 0 and either side of INT64_MAX.
+static inline uint8_t wt_truncate(double value, int wide, int uns, int sat, uint64_t *out) {
+    if (isnan(value)) {
+        if (!sat) return 7;
+        *out = 0;
+        return 0;
+    }
+    double t = __builtin_trunc(value);
+    double top = wide ? 0x1p63 : 0x1p31;
+    if (t < (uns ? 0.0 : -top)) {
+        if (!sat) return 6;
+        *out = uns ? 0 : (wide ? UINT64_C(1)<<63 : UINT64_C(1)<<31);
+    } else if (t >= (uns ? 2*top : top)) {
+        if (!sat) return 6;
+        *out = (wide ? UINT64_MAX : UINT32_MAX) >> !uns;
+    } else {
+        *out = uns ? (uint64_t)t : (uint64_t)(int64_t)t;
+        if (!wide) *out = (uint32_t)*out;
+    }
+    return 0;
+}
+
 #endif

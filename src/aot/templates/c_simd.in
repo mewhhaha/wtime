@@ -9,26 +9,6 @@
 #include <arm_neon.h>
 #endif
 
-static inline float wt_f32_min(float a, float b) {
-    if (isnan(a) || isnan(b)) return wt_f32_bits(0x7fc00000u);
-    if (a == b) return signbit(a) ? a : b;
-    return a < b ? a : b;
-}
-static inline float wt_f32_max(float a, float b) {
-    if (isnan(a) || isnan(b)) return wt_f32_bits(0x7fc00000u);
-    if (a == b) return !signbit(a) ? a : b;
-    return a > b ? a : b;
-}
-static inline double wt_f64_min(double a, double b) {
-    if (isnan(a) || isnan(b)) return wt_f64_bits(0x7ff8000000000000ULL);
-    if (a == b) return signbit(a) ? a : b;
-    return a < b ? a : b;
-}
-static inline double wt_f64_max(double a, double b) {
-    if (isnan(a) || isnan(b)) return wt_f64_bits(0x7ff8000000000000ULL);
-    if (a == b) return !signbit(a) ? a : b;
-    return a > b ? a : b;
-}
 static inline int32_t wt_i32_trunc_sat_f32_s(float a) {
     if (isnan(a)) return 0;
     if (a <= -2147483648.0f) return INT32_MIN;

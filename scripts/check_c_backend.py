@@ -1,11 +1,13 @@
 """Replay main's C emitter fixtures and native callers through the public CLI."""
 import argparse
+import ctypes
 import hashlib
 import os
 from pathlib import Path
 import re
 import shutil
 import stat
+import struct
 import subprocess
 import tempfile
 
@@ -275,6 +277,70 @@ os.execv(real, [real, *sys.argv[1:]])
     print("C workers honored jobs 1/2/3 and discarded private objects after link failures and cancellation")
 
 
+def scalar_floats(compiler, tmp):
+    """Use raw bits across ABI 8, including after a trapping conversion."""
+    funcs = []
+    calls = []
+    for bits, fmt in ((32, "<f"), (64, "<d")):
+        values = [float("nan"), -float("inf"), float("inf"), -0.0, 0.0,
+                  -1.0, -0.5, 0.5, 1.5, 2.5, -2.5, -2147483648.75]
+        for n in (31, 32, 63, 64):
+            for sign in (-1, 1):
+                edge = float(sign * (1 << n))
+                step = 2.0 ** (n - (23 if bits == 32 else 52))
+                values.extend((edge - step, edge, edge + step))
+        inputs = sorted({int.from_bytes(struct.pack(fmt, v), "little") for v in values})
+        read = "local.get 0 " + ("i32.wrap_i64 " if bits == 32 else "") + f"f{bits}.reinterpret_i{bits}"
+
+        def add(op, expr, width, large=False):
+            name = op + ("_large" if large else "")
+            pad = "i32.const 0 drop " * 1500 if large else ""
+            extend = "i64.extend_i32_u" if width == 32 else ""
+            funcs.append(f'(func (export "{name}") (param i64) (result i64) {pad}{read} {expr} {extend})')
+            calls.extend((name.encode(), v) for v in inputs)
+
+        for out in (32, 64):
+            for sign in ("s", "u"):
+                for kind in ("trunc", "trunc_sat"):
+                    op = f"i{out}.{kind}_f{bits}_{sign}"
+                    add(op, op, out)
+                    if bits == 64 and out == 32 and sign == "s":
+                        add(op, op, out, large=True)
+        for action in ("abs", "neg", "ceil", "floor", "trunc", "nearest", "sqrt", "min", "max", "copysign"):
+            op = f"f{bits}.{action}"
+            rhs = f"f{bits}.const -0 " if action in ("min", "max", "copysign") else ""
+            add(op, f"{rhs}{op} i{bits}.reinterpret_f{bits}", bits)
+    src = tmp / "scalar.wat"
+    wasm = tmp / "scalar.wasm"
+    src.write_text("(module (memory 1) " + "\n".join(funcs) + ")")
+    subprocess.run(["wat2wasm", src, "-o", wasm], check=True)
+    lib = subprocess.check_output([compiler, "build", wasm, "--backend", "c", "--cdylib",
+                                   "--cache", tmp / "numeric-cache"], text=True, timeout=120).strip()
+    api = ctypes.CDLL(lib)
+    ptr, byte, word = ctypes.c_void_p, ctypes.c_uint8, ctypes.c_uint64
+    api.wtime_aot_new.argtypes = [ptr, ptr, word, ctypes.POINTER(byte)]
+    api.wtime_aot_new.restype = ptr
+    api.wtime_aot_call_export.argtypes = [ptr, ctypes.c_char_p, ctypes.c_size_t, word,
+                                          ctypes.POINTER(word), ctypes.POINTER(byte)]
+    api.wtime_aot_drop.argtypes = [ptr]
+    api.wtime_aot_drop.restype = None
+    ctx = api.wtime_aot_new(None, None, 65536, None)
+    if not ctx:
+        raise RuntimeError("C scalar module failed to instantiate")
+    results = {}
+    try:
+        for name, value in calls:
+            answer, trap = word(), byte()
+            status = api.wtime_aot_call_export(ctx, name, len(name), value,
+                                               ctypes.byref(answer), ctypes.byref(trap))
+            if status and (status != 1 or trap.value not in (6, 7)):
+                raise AssertionError((name, value, status, trap.value))
+            results[name, value] = (status, trap.value if status else answer.value)
+    finally:
+        api.wtime_aot_drop(ctx)
+    return results
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("reference", type=Path)
@@ -284,6 +350,14 @@ def main():
     for compiler in (args.oracle, args.aot):
         with tempfile.TemporaryDirectory() as work:
             tmp = Path(work)
+            numeric = scalar_floats(compiler.resolve(), tmp)
+            if compiler == args.oracle:
+                expected = numeric
+            else:
+                for key, result in numeric.items():
+                    if result != expected[key]:
+                        raise AssertionError((key, result, expected[key]))
+                print(f"C scalar floats matched {len(numeric)} results and traps")
             fixtures(args.reference, tmp)
             check(compiler.resolve(), tmp, compiler == args.aot)
             source_library_probe(tmp, compiler.resolve(), "c", args.reference.resolve(), compiler == args.aot)

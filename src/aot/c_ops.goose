@@ -49,6 +49,45 @@ fn c_extended_load(out: u8[>..]&, ins: wdec::Instruction) {
 
 // Operands are normalized when produced. Keep all integer arithmetic
 // unsigned except signed comparisons, shifts, and checked division.
+// Stack chunks and scalar slots must agree on arity and trap behavior.
+fn c_float_arity(op: u16) -> i64 {
+    if (op >= 0x92 && op <= 0x98) || (op >= 0xa0 && op <= 0xa6) { return 2; }
+    if (op >= 0x8b && op <= 0x91) || (op >= 0x99 && op <= 0x9f)
+        || (op >= 0xa8 && op <= 0xab) || (op >= 0xae && op <= 0xb1)
+        || (op >= 0xfc00 && op <= 0xfc07) { return 1; }
+    return 0;
+}
+
+fn c_float(out: u8[>..]&, op: u16, dst: const u8[:], rhs: const u8[:]) {
+    if op >= 0xa8 {
+        let sat = op >= 0xfc00;
+        let kind = if sat { op-0xfc00 } else if op >= 0xae { op-0xae+4 } else { op-0xa8 };
+        format(out,"    { uint8_t err=wt_truncate(wt_f",if (kind&2)!=0 { "64" } else { "32" },
+            "_bits(",dst,"),",kind>>2,",",kind&1,",",if sat { "1" } else { "0" },
+            ",&",dst,"); if(err) return err; }\n");
+        return;
+    }
+    let wide = op >= 0x99;
+    let w = if wide { "64" } else { "32" };
+    let suffix = if wide { "" } else { "f" };
+    let kind = if wide { op-0x99 } else { op-0x8b };
+    format(out,"    ",dst,"=bits",w,"(");
+    if kind < 7 {
+        let names: const u8[:][7] = ["fabs","","ceil","floor","trunc","roundeven","sqrt"];
+        if kind == 1 { out.push('-'); }
+        else { format(out,"__builtin_",names[kind],suffix); }
+        format(out,"(wt_f",w,"_bits(",dst,"))");
+    } else if kind < 11 {
+        let ops: const u8[:][4] = ["+","-","*","/"];
+        format(out,"wt_f",w,"_bits(",dst,")",ops[kind-7],"wt_f",w,"_bits(",rhs,")");
+    } else {
+        if kind == 13 { format(out,"__builtin_copysign",suffix); }
+        else { format(out,"wt_f",w,if kind == 11 { "_min" } else { "_max" }); }
+        format(out,"(wt_f",w,"_bits(",dst,"),wt_f",w,"_bits(",rhs,"))");
+    }
+    out.append(");\n");
+}
+
 fn c_numeric(out: u8[>..]&, op: u16) -> bool {
     if op == 0x45 || op == 0x50 { out.append("    s[sp-1].u=!s[sp-1].u;\n"); return true; }
     if op >= 0x46 && op <= 0x66 {
@@ -92,11 +131,10 @@ fn c_numeric(out: u8[>..]&, op: u16) -> bool {
         }
         return true;
     }
-    if (op>=0x92 && op<=0x95) || (op>=0xa0 && op<=0xa3) {
-        let ops: const u8[:][4] = ["+","-","*","/"];
-        let w = if op>=0xa0 { "64" } else { "32" };
-        let j = if op>=0xa0 { op-0xa0 } else { op-0x92 };
-        format(out,"    b=s[--sp].u; a=s[sp-1].u; s[sp-1].u=bits",w,"(wt_f",w,"_bits(a)",ops[j],"wt_f",w,"_bits(b));\n");
+    let arity = c_float_arity(op);
+    if arity != 0 {
+        if arity == 2 { out.append("    b=s[--sp].u;\n"); }
+        c_float(out,op,"s[sp-1].u","b");
         return true;
     }
     if op>=0xb2 && op<=0xbb {
