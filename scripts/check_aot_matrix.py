@@ -40,14 +40,20 @@ def matches(expected, actual):
             matching_value(expected[0], expected[1], actual[2]))
 
 
-def replay(case, aot, flags, driver, runner, out):
+def replay(case, aot, flags, driver, runner, out, backend):
     image = out / "guest.so"
     image.unlink(missing_ok=True)
     proc = subprocess.run([aot, case / "guest.wasm", *flags, "--cdylib", "-o", image],
                           capture_output=True, timeout=60)
+    rejection = case / f"{backend}.stderr"
+    if rejection.exists():
+        if (proc.returncode, proc.stdout, proc.stderr) != (4, b"", rejection.read_bytes()) or image.exists():
+            return f"expected rejection {rejection.read_bytes()!r}, got {proc!r}"
+        return ""
     if proc.returncode:
         return f"compiler {proc.returncode} {proc.stderr.decode(errors='replace').strip()[:200]}"
-    lines = (case / "expected").read_text().splitlines()
+    expected = case / f"{backend}.expected"
+    lines = (expected if expected.exists() else case / "expected").read_text().splitlines()
     script = (case / "input").read_bytes()
     return check_driver(runner, driver, image, script, lines)
 
@@ -90,7 +96,7 @@ def compare(args, trace, work):
     subprocess.run([*shlex.split(args.cc), "-O1", "-o", driver, ROOT / "tests/fixtures/aot/driver.c", "-ldl", "-lm"],
                    check=True, timeout=60)
     tests, failures = Counter(), Counter()
-    passed = failed = calls = matched = 0
+    passed = failed = calls = matched = rejected = skipped_calls = 0
     flags = ["--backend", args.backend]
     if args.flag:
         flags.append("--" + args.flag)
@@ -105,7 +111,7 @@ def compare(args, trace, work):
         count = (case / "input").read_bytes().count(b"call ")
         calls += count
         try:
-            error = replay(case, args.aot, flags, driver, runner, work)
+            error = replay(case, args.aot, flags, driver, runner, work, args.backend)
             if not error and args.backend == "x64" and name == "x64_wasm_gc_cheney_4kib_stress":
                 failure = gc_pressure(case, driver, runner, work)
                 if failure:
@@ -118,15 +124,22 @@ def compare(args, trace, work):
             failed += 1
             failures[test] += 1
             print(f"FAIL {case.name} {name} {error}", flush=True)
+        elif (case / f"{args.backend}.stderr").exists():
+            rejected += 1
+            skipped_calls += count
         else:
             passed += 1
             matched += count
             if args.verbose:
                 print(f"PASS {case.name} {name} {count}", flush=True)
-    print(f"{args.backend}: {passed}/{passed+failed} sequences, {matched}/{calls} calls in passing sequences, "
+    print(f"{args.backend}: {passed}/{passed+failed} executed sequences, {rejected} expected rejections, "
+          f"{matched}/{calls-skipped_calls} calls in passing sequences, "
           f"{len(tests)-len(failures)}/{len(tests)} test groups with all captured sequences passing")
-    if not args.filter and (passed + failed, calls, len(tests)) != (62, 1508, 52):
+    if not args.filter and (passed + failed + rejected, calls, len(tests)) != (62, 1508, 52):
         raise SystemExit("unexpected v0.15.0 sequence, call or group count")
+    if args.backend == "aarch64" and not args.filter and not failed:
+        if (passed, rejected, matched, skipped_calls) != (52, 10, 1100, 408):
+            raise SystemExit("unexpected ARM64 execution or rejection count")
     if args.backend == "x64" and not args.filter and not failed:
         if not pressure:
             raise SystemExit("missing recorded GC stress trace")

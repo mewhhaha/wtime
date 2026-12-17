@@ -10,10 +10,10 @@ shared libraries and standalone static Linux x86-64 `ET_EXEC` executables).
 - **Supported target**: **Linux x86-64 SysV LP64 only**
   (`target_os = "linux"`, `target_arch = "x86_64"`, `target_pointer_width = "64"`;
   Linux x32 ILP32 is explicitly excluded).
-- **Zero external build/runtime dependencies**:
-  - The compiler crate (`tools/wtime-aot`) is `#![forbid(unsafe_code)]` and
-    depends only on in-tree `wtime-types` and `wtime-validate` (zero external
-    crates, zero `clang`/`ld.lld` subprocesses).
+- **Direct code generation**
+  - The [Goose compiler](../../src/wtime_aot.goose) uses the in-tree decoder
+    and validator. The x64 backend emits ELF directly without invoking a
+    separate assembler or linker.
   - Emitted ELF64 `.so` shared libraries and standalone static ELF64 `ET_EXEC`
     executables have zero `DT_NEEDED`, zero `PT_INTERP`, zero dynamic
     relocations, and zero `libc` dependency (direct Linux x86-64 syscalls).
@@ -43,9 +43,15 @@ shared libraries and standalone static Linux x86-64 `ET_EXEC` executables).
 ## 2. Admission Contract & Compiler Caps
 
 The CLI bounds x64 input files at 64 MiB and checks the deadline while
-reading in 1 MiB chunks. The compiler validates Wasm before target admission
-using [`x64_validate_features` and `x64_validate_limits`](../../tools/wtime-aot/src/x64/module.rs).
+reading in 1 MiB chunks. The compiler validates Wasm before applying the
+[native module and entry checks](../../src/aot/options.goose).
+The [Store compiler](../../src/aot/store_compile.goose) checks its own limits.
 The validator accepts a broader set of modules than a given target can compile.
+
+For `memory.copy`, [the generated code](../../src/aot/x64_codegen.goose)
+checks both ranges even for zero-length copies. The [copy helper](../../src/aot/x64_asm.goose)
+copies backward only when the destination starts strictly inside the source
+range. Disjoint copies use forward byte moves in either address order.
 
 Admitted constructs:
 - Plain final function types (no GC subtypes or descriptors), including typed
