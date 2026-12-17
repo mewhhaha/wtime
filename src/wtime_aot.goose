@@ -121,6 +121,16 @@ fn read_module(input: const u8[:], native: bool, build: bool, launcher: bool, ra
             size=size*10+(b-'0');
         }
         if size > limit { size_error(msg,input,native,size,limit); }
+        var inherited: u8[>..] = [];
+        if env("WTIME_INPUT_FD",inherited) && inherited == "1" {
+            if size > 0 { let _ = read_stdin(raw,size as i64); }
+            if (raw.len as u64) != size {
+                format(msg,"failed to read ",input,"\n");
+                write_stderr(msg);
+                exit(1);
+            }
+            return;
+        }
     }
     if !file_exists(path) || !read_file(path,raw) {
         format(msg,"failed to read ",input,"\n");

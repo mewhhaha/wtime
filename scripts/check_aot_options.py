@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import platform
 import re
+import shutil
 import subprocess
 import tempfile
 
@@ -400,24 +401,25 @@ def deadlines(oracle, goose, tmp):
     # to the launcher. Cancellation must discard even a complete staged output.
     slow = tmp / "slow-native"
     slow.mkdir()
-    launcher = slow / "wtime-aot"
-    launcher.write_bytes(goose.read_bytes())
-    launcher.chmod(0o755)
-    native = slow / "wtime-aot.host.elf"
-    native.write_text("""#!/bin/sh
+    # Wrap the timed command, so the exact installed tool is exercised
+    # whether the launcher and compiler are packaged together or separate.
+    timer = slow / "timeout"
+    timer.write_text("""#!/bin/sh
 for arg do
     if [ "$arg" = --host-publish ]; then
-        "$REAL_AOT" "$@" || exit $?
-        touch emitted
-        exec sleep 30
+        options=$1 limit=$2
+        shift 2
+        exec "$REAL_TIMER" "$options" "$limit" sh -c '
+            "$@" || exit $?
+            touch emitted
+            exec sleep 30
+        ' slow-emitter "$@"
     fi
 done
-exec "$REAL_AOT" "$@"
+exec "$REAL_TIMER" "$@"
 """)
-    native.chmod(0o755)
-    real = goose.with_name("wtime-aot.host.elf")
-    if not real.exists():
-        real = goose.with_name("wtime-aot.elf")
+    timer.chmod(0o755)
+    env = {**os.environ, "PATH": f"{slow}:{os.environ['PATH']}", "REAL_TIMER": shutil.which("timeout")}
     for backend in ("x64", "aarch64", "c", "rust"):
         project = backend in ("c", "rust")
         destination = slow / (backend + " output\n")
@@ -431,8 +433,8 @@ exec "$REAL_AOT" "$@"
                  "-o", slow / "unused", "-o", destination]
         if project:
             flags.append("--cdylib")
-        proc = subprocess.run([launcher, *flags, "--time-limit", "2"], cwd=slow,
-                              env={**os.environ, "REAL_AOT": str(real)}, capture_output=True, timeout=10)
+        proc = subprocess.run([goose, *flags, "--time-limit", "2"], cwd=slow,
+                              env=env, capture_output=True, timeout=10)
         assert (slow / "emitted").exists() and proc.returncode == 1, proc
         (slow / "emitted").unlink()
         phase = {"c": "cgen", "rust": "rust codegen"}.get(backend)

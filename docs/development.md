@@ -976,6 +976,32 @@ The Rust workspace excludes the following standalone suites. These counts come f
 
 Run each with `cargo test --locked --no-fail-fast --manifest-path tools/wtime-<name>/Cargo.toml`, adding `--example auto_tier` or `--features tls` where indicated. Set `WTIME_REQUIRE_C_API_TESTS=1`, `WTIME_AOT_REQUIRE_NATIVE_TESTS=1`, `WTIME_REQUIRE_WASIP2_TESTS=1`, `CARGO_BUILD_JOBS=4` and `RUST_TEST_THREADS=4`. Install the wasm32-wasip2 target. The default component host’s concurrent timer and TCP echo test passed at `6946bfe6`. At `2fe6f48` it took 116.25 ms and 83.97 ms on retry against a 50 ms limit. The TLS configuration passed it. The ignored workloads require external game and Scriptw modules, a differential batch driver, or opt-in continuation and HTTP benchmarks.
 
+### Installing the Linux tools
+
+After a Linux x64 build, create an archive or install the compiler alone with
+
+```sh
+python3 -B scripts/package_aot.py dist/wtime-aot-linux-x64.tar.gz
+python3 -B scripts/package_aot.py --compiler build/wtime-aot.host.elf dist/bin/wtime-aot
+python3 -B scripts/package_aot.py --tool build/wtime-run.host.elf dist/bin/wtime-run
+```
+
+The [Goose release linker](../src/linux_release.goose) runs on Linux x64 and
+accepts x64 and ARM64 images from the Goose compiler. It preserves the tool's
+existing mappings and adds a read-only executable segment for the entry code.
+Use it only for the trusted host tools built here. The runner receives the
+same host arguments as the build-tree launcher. The Linux x64 CLI already has
+its own entry code and can be copied directly.
+
+The compiler embeds [the build script](../scripts/wtime-aot.sh). Its entry
+code runs the script with /bin/sh and passes arguments separately. It reads
+/proc/self/exe to locate its own image. It requires the same Unix utilities as
+the build-tree launcher. There is no separate compiler file to copy and no
+executable to extract at startup. The optional tier library is still a separate
+file for applications that load it. For the ARM64 compiler use
+`--compiler build/arm64/wtime-aot.elf` after cross-compiling the Wasm with
+`build/wtime-aot build/wtime-aot.wasm --backend aarch64 -o build/arm64/wtime-aot.elf`.
+
 ### Standalone AOT comparison
 
 Run `python3 -B scripts/check_aot_cli.py /path/to/rust-checkout` after building Goose. The script runs the original Rust `x64_cli.rs` tests first, then recompiles the same tests with the binary path pointed at the Goose launcher. Rust supplies the independent profile reader. A failure from either suite makes the script exit nonzero.
@@ -3228,6 +3254,25 @@ configurations, checks changed fingerprints and runs all nine original tests wit
 correct pin. The pinned run passes 9/9 with zero filtered tests. A final build with the
 correct pin and a nonempty `WTIME_AOT_BUILD_SALT` must fail with the unsalted-build diagnostic.
 
+#### Staging release archives
+
+Build the default tools and a separate host with `--system-tls` first. Use
+the version reported by the built tools for the staging tag. For Linux x64 run
+
+```sh
+python3 -B scripts/build.py --target wtime-run --system-tls --out-dir build/tls
+python3 -B scripts/package_release.py --target x86_64-unknown-linux-gnu --tag v0.15.0 --tls-dir build/tls
+python3 -B scripts/check_release_archives.py --target x86_64-unknown-linux-gnu --tag v0.15.0
+```
+
+The packager stages four tools, the C SDK and a SHA-256 manifest under
+`dist/`. Only the runner uses the optional host TLS provider. Linux x64
+includes the optional tier library with the compiler. Run the checker on
+the target OS and architecture. It verifies checksums, extracts each
+archive separately, loads the shared library and invokes each executable.
+The Linux compiler includes its shell driver and still uses `/bin/sh` and
+the system utilities described above. Neither command publishes a release.
+
 #### Native Scriptw commands on Linux x64
 
 ```sh
@@ -3243,6 +3288,27 @@ with `wtime-run --allow-precompiled`. Both default and Spectre builds must match
 expected full stdout with no stderr and a successful exit. Live workloads allow the
 recorded seed and result pairs. This checks WASI commands. The separate Store comparison
 covers loading a linked Scriptw runtime and program into one Engine.
+
+To compare native builds of the newer Goose Scriptw compiler, supply the
+same compiler Wasm to both AOT tools. Set `--build` to a directory containing
+the installed wtime-aot and wtime-run executables.
+
+```sh
+python3 -B scripts/check_scriptw.py --compiler-wasm "$SCRIPTW_DIR/build/scriptw-compiler.wasm" \
+  --oracle "$RUST_AOT" --build dist/bin --corpus "$SCRIPTW_DIR/target/peers/fast"
+```
+
+The check prints the compiler Wasm digest and compares CLI output and the
+bytes generated for each program. The two native builds of Scriptw
+0.2.0-preview.2 both reject the legacy `stdin` module import with exit 3.
+The test records this as a matched diagnostic. It counts only the array
+example and the 58 corpus programs as executed. Scriptw uses packed
+memory32 slices for console output. The [process comparison](../scripts/check_aot_process.py)
+also checks separate arguments, optional integer status results and a live
+operand across calls. The [cache comparison](../scripts/check_aot_cache.py)
+uses an inherited anonymous regular file at EOF as the input, as in
+`scriptw precompile`. The launcher reopens the descriptor for each invocation
+and caps the read at the checked module size.
 
 For the linked Scriptw path, use a trusted stock Scriptw release executable and a checkout
 containing the revision in its `compiler-identity` output.

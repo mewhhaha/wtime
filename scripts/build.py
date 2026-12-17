@@ -614,7 +614,10 @@ def build_all(stage: Path) -> int:
     # Normal Wasm compilation already type-checks its input.
     embedding = any(name == "wtime-c-api" for name, _ in selected)
     entries = [(name, src) for name, src in selected if not tool_os or name != "wtime-c-api"]
+    release_linker = not tool_os and (linux_x64 or arm_store) and any(name == "wtime-aot" for name, _ in entries)
     if args.check_only:
+        if release_linker:
+            run([goosew, "--check", "src/linux_release.goose"])
         for _, src in entries:
             build_entry(src, ["--check"])
         if tool_os:
@@ -651,6 +654,14 @@ def build_all(stage: Path) -> int:
 
     def host_compiler(tls: bool = False) -> tuple[str, str]:
         return linux_linker(goosew, prev_aot, compiler_hash, cache_dir, args.opt, stage, system_tls=tls)
+
+    if release_linker:
+        linker = out_dir / "linux-release"
+        module = linker.with_suffix(".wasm")
+        run([goosew, "src/linux_release.goose", "--target", "wasm-direct", "--wasm-memory64",
+             "--wasm-max-pages", "65536", "--cache-dir", str(cache_dir), args.opt, "-o", str(module)])
+        compile_native(prev_aot, compiler_hash, module, "x64", linker)
+        linker.chmod(0o700)
 
     if tool_os and entries:
         tool_linker = cache_dir / f"{tool_os}-linker"

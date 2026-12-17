@@ -5,8 +5,10 @@ set -eu
 case "$0" in */*) DIR=${0%/*} ;; *) DIR=. ;; esac
 AOT_ELF="$DIR/wtime-aot.host.elf"
 [ -x "$AOT_ELF" ] || AOT_ELF="$DIR/wtime-aot.elf"
+host_entry=--allow-files
+# End launcher configuration
 # The bootstrap reads files by stat size, which is zero for procfs.
-unset WTIME_HOST_FLAGS
+unset WTIME_HOST_FLAGS WTIME_INPUT_FD
 if [ -r /proc/cpuinfo ]; then
     while IFS= read -r line; do
         case "$line" in flags*) WTIME_HOST_FLAGS=$line; break ;; esac
@@ -30,11 +32,20 @@ unset WTIME_C_STAGE WTIME_C_TOOLCHAIN WTIME_RUST_STAGE WTIME_RUST_TOOLCHAIN
 direct_limit=
 direct_dest=
 compile() {
+    if [ -n "${WTIME_INPUT_FD-}" ]; then
+        # Reopen at byte zero, even when the producer left its offset at EOF.
+        # Limit the redirect to the compiler, including retries on cache hits.
+        invoke_compiler "$@" < "$input"
+    else
+        invoke_compiler "$@"
+    fi
+}
+invoke_compiler() {
     if [ -n "$direct_limit" ]; then
         # Supervise validation, worker joins and all writes to the private
         # staging directory. A killed worker can't leave a partial project.
         status=0
-        reply=$(timeout --kill-after=5 "$direct_limit" "$AOT_ELF" --allow-files / --allow-env '*' -- "$@" && printf .) || status=$?
+        reply=$(timeout --kill-after=5 "$direct_limit" "$AOT_ELF" "$host_entry" / --allow-env '*' -- "$@" && printf .) || status=$?
         if [ "$status" = 124 ]; then
             case "$backend" in
                 c) phase='cgen function emission: exceeded build time limit' ;;
@@ -48,7 +59,7 @@ compile() {
         reply=${reply%.}
         return
     fi
-    reply=$("$AOT_ELF" --allow-files / --allow-env '*' -- "$@" && printf .)
+    reply=$("$AOT_ELF" "$host_entry" / --allow-env '*' -- "$@" && printf .)
     reply=${reply%.}
 }
 input= cache= rt= jobs= toolchain=1.99.0 cpu=native limit=3600
@@ -104,7 +115,7 @@ fi
 if [ "${1-}" = build ] && { [ "$limit_arg" -gt 0 ] || [ "$train_arg" -gt 0 ]; } && [ -f "$input" ]; then
     if [ "${WTIME_AOT_TIMER-}" != "$PPID" ]; then
         status=0
-        timeout --kill-after=5 "$limit" sh -c 'WTIME_AOT_TIMER=$PPID; export WTIME_AOT_TIMER; exec sh "$0" "$@"' "$0" "$@" || status=$?
+        timeout --kill-after=5 "$limit" sh -c 'WTIME_AOT_TIMER=$PPID; export WTIME_AOT_TIMER; exec "$0" "$@"' "$0" "$@" || status=$?
         if [ "$status" = 124 ]; then
             printf 'wtime-aot build: the build exceeded its time limit of %s\n' "$duration" >&2
             exit 1
@@ -128,7 +139,16 @@ unset WTIME_INPUT_SIZE WTIME_INPUT_REAL WTIME_CACHE_ROOT WTIME_CACHE_REFRESH
 if [ -n "$input" ]; then
     if [ -f "$input" ]; then
         WTIME_INPUT_SIZE=$(stat -Lc %s -- "$input")
-        if [ -L "$input" ]; then
+        # Scriptw passes a regular anonymous file through an inherited fd.
+        # A memfd has no canonical filesystem name for realpath to return.
+        case "${input%/*}" in
+            /proc/self/fd|/dev/fd)
+                case "${input##*/}" in
+                    ''|*[!0-9]*) ;;
+                    *) export WTIME_INPUT_FD=1 ;;
+                esac ;;
+        esac
+        if [ -z "${WTIME_INPUT_FD-}" ] && [ -L "$input" ]; then
             resolved=$(realpath -e -- "$input" && printf .)
             WTIME_INPUT_REAL=${resolved%??}
             export WTIME_INPUT_REAL
@@ -210,7 +230,7 @@ fi
 # Store immutable C objects by the preprocessed unit, compiler and flags.
 # The same Goose digest routine verifies small and large cache entries.
 digest() {
-    "$AOT_ELF" --allow-files / -- --host-digest "$1"
+    "$AOT_ELF" "$host_entry" / -- --host-digest "$1"
 }
 
 # Check both files before reusing a digest match. A mode change alone

@@ -1,5 +1,6 @@
 """Compile Scriptw JavaScript to WASI, then run Linux x64 executables and Store images."""
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -51,24 +52,70 @@ def cases(tmp, corpus):
                 yield source, [(b"", expected)]
 
 
+def native_compilers(tmp, wasm, compilers):
+    print("Scriptw compiler Wasm SHA-256", hashlib.sha256(wasm.read_bytes()).hexdigest())
+    tools = []
+    for name, compiler in compilers.items():
+        exe = tmp / f"scriptw-{name}"
+        command([compiler, wasm, "--backend", "x64", "-o", exe])
+        exe.chmod(0o700)
+        check_elf(exe, 2)
+        tools.append(exe)
+    for mode in ("version", "--help"):
+        outputs = [command([exe, mode]) for exe in tools]
+        if not outputs[0].stdout or outputs[0].stdout != outputs[1].stdout or any(p.stderr for p in outputs):
+            raise AssertionError((mode, outputs))
+    return tools
+
+
+def compile_javascript(tools, source, wasm):
+    flags = ["--module"] if source.suffix == ".mjs" else []
+    runs = [subprocess.run([exe, "--allow-files", source.resolve().parent, "--", "build", "wasi",
+                            *flags, source.resolve()], capture_output=True, timeout=120) for exe in tools]
+    first, second = runs
+    if (first.returncode, first.stdout, first.stderr) != (second.returncode, second.stdout, second.stderr):
+        raise AssertionError(f"Native Scriptw compilers disagree on {source}")
+    # Goose Scriptw preview 2 lacks the old Rust CLI's built-in stdin module.
+    if (source.name == "input.mjs" and first.returncode == 3 and not first.stdout and
+            first.stderr == b"SyntaxError (1:1): cannot resolve module or exported binding\n"):
+        print("Matched Scriptw stdin import rejection on both builds. No guest executed.")
+        return False
+    if first.returncode or first.stderr or not first.stdout.startswith(b"\0asm"):
+        raise AssertionError((source, first.returncode, first.stderr[:300]))
+    wasm.write_bytes(first.stdout)
+    return True
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--scriptw", default="scriptw")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--scriptw", default="scriptw", help="Original Scriptw CLI with compiler-identity")
+    mode.add_argument("--compiler-wasm", type=Path, help="Build and compare native Goose Scriptw compilers")
     parser.add_argument("--build", type=Path, default=Path(__file__).resolve().parents[1] / "build")
     parser.add_argument("--oracle", type=Path, help="Also compile the same Wasm with Rust wtime-aot")
     parser.add_argument("--corpus", type=Path, help="Scriptw target/peers/fast directory")
     args = parser.parse_args()
-    identity = json.loads(command([args.scriptw, "compiler-identity"]).stdout)
-    print("Scriptw", identity["source_revision"], identity["executable_sha256"])
+    if args.compiler_wasm:
+        if not args.oracle:
+            parser.error("--compiler-wasm requires --oracle")
+    else:
+        identity = json.loads(command([args.scriptw, "compiler-identity"]).stdout)
+        print("Scriptw", identity["source_revision"], identity["executable_sha256"])
     compilers = {"goose": args.build / "wtime-aot"}
     if args.oracle:
         compilers["rust"] = args.oracle
     runner = args.build / "wtime-run"
     with tempfile.TemporaryDirectory() as work:
         tmp = Path(work)
+        tools = native_compilers(tmp, args.compiler_wasm, compilers) if args.compiler_wasm else None
+        executed = 0
         for index, (source, vectors) in enumerate(cases(tmp, args.corpus), 1):
             wasm = tmp / f"{index}.wasm"
-            command([args.scriptw, "--jobs", "1", "build", "wasi", "--pruning", "static", source, "-o", wasm])
+            if tools:
+                if not compile_javascript(tools, source, wasm):
+                    continue
+            else:
+                command([args.scriptw, "--jobs", "1", "build", "wasi", "--pruning", "static", source, "-o", wasm])
             for hardened in (False, True):
                 for name, compiler in compilers.items():
                     build = [compiler, "build", wasm, "--backend", "x64", "--jobs", "1", "--cache", tmp / name]
@@ -85,8 +132,9 @@ def main():
                 command([runner, "compile", *flags, wasm, "-o", image])
                 check_elf(image, 3)
                 execute([runner, "--allow-precompiled", *flags, image], vectors)
+            executed += 1
             print("PASS", source)
-        print(f"{index} Scriptw programs passed default and Spectre builds, cache replays and Store execution")
+        print(f"{executed} of {index} Scriptw programs passed default and Spectre builds, cache replays and Store execution")
 
 
 if __name__ == "__main__":

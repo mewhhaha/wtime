@@ -42,6 +42,32 @@ def inputs(compilers, root):
     print(f"Matched {count} directory, FIFO, missing and oversized input diagnostics", flush=True)
 
 
+def descriptor_inputs(compilers, root, module):
+    # Scriptw writes to a memfd and passes the descriptor at EOF. Both
+    # a direct compilation and a cache replay must leave its offset intact.
+    with os.fdopen(os.memfd_create("scriptw.wasm"), "wb", buffering=0) as stream:
+        fd = stream.fileno()
+        data = module.read_bytes()
+        stream.write(data)
+        name = f"/proc/self/fd/{fd}"
+        for i, compiler in enumerate(compilers):
+            direct = root / f"native-{i}"
+            cached = [compiler, "build", name, "--backend", "x64", "--cache", root / f"cache-{i}"]
+            for cmd in ([compiler, name, "--backend", "x64", "-o", direct], cached, cached):
+                result = subprocess.run(cmd, check=True, capture_output=True, timeout=30, pass_fds=(fd,))
+                exe = Path(os.fsdecode(result.stdout.strip())) if cmd is cached else direct
+                assert not result.stderr and exe.read_bytes()[:4] == b"\x7fELF", result
+                subprocess.run([exe], check=True, timeout=5)
+                assert stream.tell() == len(data)
+        stream.truncate((64 << 20) + 1)
+        for compiler in compilers:
+            result = subprocess.run([compiler, name, "--backend", "x64", "-o", root / "oversized"],
+                                    capture_output=True, timeout=10, pass_fds=(fd,))
+            assert result.returncode == 4 and b"maximum module limit" in result.stderr, result
+        assert not (root / "oversized").exists()
+    print("Both compilers passed direct, cached, replayed and oversized Scriptw descriptor inputs")
+
+
 def outputs(compiler, root, module):
     cache = Path("nested") / "cache with spaces"
     for backend in ("x64", "aarch64", "c", "rust"):
@@ -81,6 +107,7 @@ def main():
         wat.write_text('(module (memory 1 1) (func (export "_start")))')
         module = wat.with_suffix(".wasm")
         subprocess.run(["wat2wasm", wat, "-o", module], check=True)
+        descriptor_inputs(compilers, root, module)
         for i, compiler in enumerate(compilers):
             folder = root / str(i)
             folder.mkdir()

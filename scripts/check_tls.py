@@ -519,7 +519,8 @@ def deadlines(harness, root):
 
 def check_linkage(runner, regular, root):
     def deps(path):
-        image = path.with_suffix(".host.elf")
+        with path.open("rb") as stream:
+            image = path if stream.read(4) == b"\x7fELF" else path.with_suffix(".host.elf")
         dynamic = subprocess.check_output(["readelf", "-d", image])
         return re.findall(rb"\(NEEDED\).*?\[([^]]+)\]", dynamic)
 

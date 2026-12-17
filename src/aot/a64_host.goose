@@ -349,20 +349,18 @@ fn a64_host_import(a: A64Asm&, m: const wdec::Module&, imp: wdec::ImportRec, wid
         a64_clock(a,false,name == "gs_os_time_ns");
         return true;
     }
-    if ft.len2 == 1 && m.val_types[ft.start2].kind != wtype::ValKind.I32 { return false; }
-    if (group == "wasi_snapshot_preview1" && name == "proc_exit") || (group == "goose" && name == "exit") {
-        if ft.len1 != 1 || ft.len2 != 0 { return false; }
-        a64_pop_x22(a,0);
-        a64_syscall(a,94);
-        a64_b(a,trap);
-        return true;
-    }
-    if group == "env" && ft.len2 == 0 && (name == "gs_os_write_stdout" || name == "gs_os_write_stderr") {
+    if group == "env" && (name == "gs_os_write_stdout" || name == "gs_os_write_stderr") {
+        if ft.len2 > 1 { return false; }
+        if ft.len2 == 1 && m.val_types[ft.start2].kind != wtype::ValKind.I32 &&
+           m.val_types[ft.start2].kind != wtype::ValKind.I64 { return false; }
         if ft.len1 == 2 {
             a64_pop_x22(a,2);
             a64_pop_x22(a,1);
-        } else if ft.len1 == 1 && m.val_types[ft.start1].kind == wtype::ValKind.I64 {
+            if m.val_types[ft.start1].kind == wtype::ValKind.I32 { a64_mov_rr(a,false,1,1); }
+            if m.val_types[ft.start1+1].kind == wtype::ValKind.I32 { a64_mov_rr(a,false,2,2); }
+        } else if ft.len1 == 1 && !wide {
             a64_pop_x22(a,1);
+            if m.val_types[ft.start1].kind == wtype::ValKind.I32 { a64_mov_rr(a,false,1,1); }
             a64_mov_imm64(a,2,32);
             a64_lsrv(a,true,2,1,2);
             a64_mov_rr(a,false,1,1);
@@ -370,7 +368,16 @@ fn a64_host_import(a: A64Asm&, m: const wdec::Module&, imp: wdec::ImportRec, wid
         a64_range(a,1,2,trap);
         a64_add_rr(a,true,1,19,1);
         a64_write_fd(a,if name == "gs_os_write_stdout" { 1 } else { 2 },trap);
+        if ft.len2 == 1 { a64_push_x22(a,31); }
         a64_host_return(a);
+        return true;
+    }
+    if ft.len2 == 1 && m.val_types[ft.start2].kind != wtype::ValKind.I32 { return false; }
+    if (group == "wasi_snapshot_preview1" && name == "proc_exit") || (group == "goose" && name == "exit") {
+        if ft.len1 != 1 || ft.len2 != 0 { return false; }
+        a64_pop_x22(a,0);
+        a64_syscall(a,94);
+        a64_b(a,trap);
         return true;
     }
     if group == "goose" && ft.len2 == 0 {

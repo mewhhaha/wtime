@@ -119,9 +119,14 @@ def main():
         package(archive, binaries)
         with tarfile.open(archive) as tar:
             tar.extractall(lib, filter='data')
+        # Scriptw installs only this file, under a path chosen by the user.
+        installed = stage / 'installed tools'
+        installed.mkdir()
+        compiler = installed / 'wtime-aot'
+        shutil.copy2(lib / 'wtime-aot', compiler)
         sample = stage / 'guest.wasm'
         sample.write_bytes(admission(lib / 'libwtime_tier.so'))
-        subprocess.run([lib / 'wtime-aot', sample, '--backend', 'x64', '--cdylib',
+        subprocess.run([compiler, sample, '--backend', 'x64', '--cdylib',
                         '-o', stage / 'guest.so'], check=True)
         (stage / 'src/native').mkdir(parents=True)
         adapt(host / 'examples/auto_tier', stage)

@@ -106,18 +106,28 @@ fn x64_emit_wasi_proc_exit(a: X64Asm&, exit_lbl: i64) -> i64 {
     return lbl;
 }
 
-// Helper: emit generic Goose stdout/stderr writer (ptr, len) -> ()
-fn x64_emit_goose_write(a: X64Asm&, fd: u32, trap_lbl: i64) -> i64 {
+// Goose memory32 OS writes pass one slice (len << 32 | ptr). Memory64
+// and goose.write use separate arguments. The return stack must consume
+// the declared number of slots and optionally produce a zero status.
+fn x64_emit_goose_write(a: X64Asm&, fd: u32, trap_lbl: i64,
+                        m: const wdec::Module&, st: wtype::SubTypeRec) -> i64 {
     let lbl = x64_new_label(a);
-    x64_bind(a, lbl);
-    // [RSP+8] = len, [RSP+16] = ptr
-    x64_mov_rm(a, true, RDX, RSP, 8);
-    x64_mov_rm(a, true, RSI, RSP, 16);
-    host_range(a, RSI, RDX, trap_lbl);
-    x64_add_rr(a, true, RSI, R12);
-    x64_mov_ri32(a, RDI, fd);
+    x64_bind(a,lbl);
+    let ptr64 = m.val_types[st.start1].kind == wtype::ValKind.I64;
+    if st.len1 == 1 {
+        x64_mov_rm(a,ptr64,RDX,RSP,8);
+        x64_mov_rr(a,false,RSI,RDX);
+        x64_shift_imm(a,true,5,RDX,32);
+    } else {
+        x64_mov_rm(a,m.val_types[st.start1+1].kind == wtype::ValKind.I64,RDX,RSP,8);
+        x64_mov_rm(a,ptr64,RSI,RSP,16);
+    }
+    host_range(a,RSI,RDX,trap_lbl);
+    x64_add_rr(a,true,RSI,R12);
+    x64_mov_ri32(a,RDI,fd);
     host_write(a);
-    host_return(a, 2, false);
+    if st.len2 != 0 { x64_xor_rr(a,false,RAX,RAX); }
+    host_return(a,st.len1 as i32,st.len2 != 0);
     return lbl;
 }
 
@@ -128,8 +138,6 @@ fn x64_emit_import_stub(
     trap_lbl: i64,
     exit_lbl: i64,
     wasi_exit_lbl: i64,
-    goose_stdout_lbl: i64,
-    goose_stderr_lbl: i64,
     numbers: SupportCode,
 ) -> i64 {
     let mname = wdec::mod_slice(m, imp.module_span);
@@ -137,12 +145,11 @@ fn x64_emit_import_stub(
     if mname == "wasi_snapshot_preview1" {
         if iname == "proc_exit" { return wasi_exit_lbl; }
     }
-    if mname == "env" {
-        if iname == "gs_os_write_stdout" { return goose_stdout_lbl; }
-        if iname == "gs_os_write_stderr" { return goose_stderr_lbl; }
-    }
     let st = m.subtypes[imp.type_idx];
-    if mname == "goose" && iname == "write" && st.len1 == 2 && st.len2 == 0 { return goose_stdout_lbl; }
+    if (mname == "env" && (iname == "gs_os_write_stdout" || iname == "gs_os_write_stderr")) ||
+       (mname == "goose" && iname == "write" && st.len1 == 2 && st.len2 == 0) {
+        return x64_emit_goose_write(a,if iname == "gs_os_write_stderr" { 2 } else { 1 },trap_lbl,m,st);
+    }
     if mname == "goose" && iname == "exit" && st.len1 == 1 && st.len2 == 0 { return wasi_exit_lbl; }
     let lbl = x64_new_label(a);
     x64_bind(a, lbl);
@@ -3369,8 +3376,6 @@ fn compile_x64_with_labels<Bind>(
     }
     let allocation = if library { xl_trap(a,landing,12) } else { trap_lbl };
     let wasi_exit_lbl = x64_emit_wasi_proc_exit(a, exit_lbl);
-    let goose_stdout_lbl = x64_emit_goose_write(a, 1, trap_lbl);
-    let goose_stderr_lbl = x64_emit_goose_write(a, 2, trap_lbl);
     let library_init = if cdylib { x64_new_label(a) } else { -1 };
     if m.imported_tags != 0 { return wtype::err_new(wtype::ErrorKind.Link,"tag imports require a Store"); }
     a.exceptions = m.tags.len != 0;
@@ -3383,7 +3388,7 @@ fn compile_x64_with_labels<Bind>(
             if imp.kind == wdec::ImportKindTag.Func || imp.kind == wdec::ImportKindTag.ExactFunc {
                 var stub_lbl = Bind(a,m,imp,trap_lbl,library_init,func_lbls);
                 if stub_lbl < 0 {
-                    stub_lbl = x64_emit_import_stub(a, m, imp, trap_lbl, exit_lbl, wasi_exit_lbl, goose_stdout_lbl, goose_stderr_lbl, numbers);
+                    stub_lbl = x64_emit_import_stub(a, m, imp, trap_lbl, exit_lbl, wasi_exit_lbl, numbers);
                 }
                 x64_bind(a, func_lbls[imp_f_idx]);
                 x64_jmp(a, stub_lbl);
@@ -3445,7 +3450,7 @@ fn compile_x64_with_labels<Bind>(
             }
             var stub_lbl = Bind(a,m,imp,trap_lbl,library_init,func_lbls);
             if stub_lbl < 0 {
-                stub_lbl = if i < wrappers.len && wrappers[i] >= 0 { wrappers[i] } else { x64_emit_import_stub(a, m, imp, trap_lbl, exit_lbl, wasi_exit_lbl, goose_stdout_lbl, goose_stderr_lbl, numbers) };
+                stub_lbl = if i < wrappers.len && wrappers[i] >= 0 { wrappers[i] } else { x64_emit_import_stub(a, m, imp, trap_lbl, exit_lbl, wasi_exit_lbl, numbers) };
             }
             x64_bind(a, func_lbls[imp_f_idx]);
             x64_jmp(a, stub_lbl);
