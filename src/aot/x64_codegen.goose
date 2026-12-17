@@ -36,6 +36,7 @@ import aot.store_arrays;
 import aot.store_gc;
 import aot.x64_loops;
 import aot.x64_sparse;
+import aot.x64_byte_loops;
 import aot.x64_scalar;
 import aot.x64_vreg;
 import aot.host_range;
@@ -919,6 +920,11 @@ fn x64_compile_func_body(
             if op == 0x03 && optimize && !store && !recording && !a.outlining && !a.recording_layout { x64_align16(a); }
             x64_bind(a, sl);
             if v_st && vs_active { vs_enter_block(v_st, op == 0x03, ip); }
+            if op == 3 && a.isa >= 4 && optimize && !store && !spectre && !controls && !hr_active &&
+                !recording && !a.recording_layout && !a.outlining && !debug_info && !inline_body &&
+                !primary64 && m.imported_memories == 0 && !first_memory.shared && steps.len == 0 && v_st && vs_active {
+                x64_byte_loop(a,v_st,offsets,m.insns[ip..body.insns_start+body.insns_len]);
+            }
             if a.recording_layout && op == 3 { x64_region(a,body_idx,true,last_guard); }
             if controls && op == 0x03 {
                 store_restore_height(a,save_slot,params);

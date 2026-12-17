@@ -283,6 +283,7 @@ jobs:
           sudo apt-get "${ubuntu[@]}" install -y --no-install-recommends qemu-user
           python3 -B scripts/check_x64_cpu.py --oracle "$reference/target/debug/wtime-aot" --qemu qemu-x86_64
           python3 -B scripts/check_x64_sparse.py --oracle "$reference/target/debug/wtime-aot" --reference .cache/rust-oracle
+          python3 -B scripts/check_x64_bytes.py --oracle "$reference/target/debug/wtime-aot" --reference .cache/rust-oracle
           python3 -B scripts/check_x64_incremental.py --oracle "$reference/target/debug/wtime-aot"
           python3 -B scripts/check_aot_profiles.py --backend x64 \
             --oracle "$reference/target/debug/wtime-aot"
