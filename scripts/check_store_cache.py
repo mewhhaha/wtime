@@ -2,7 +2,6 @@
 import argparse
 import ctypes
 import hashlib
-import json
 import os
 from pathlib import Path
 import socket
@@ -158,6 +157,7 @@ def check_library(library, cache, inputs):
         compile_image = bind(kind + "_new", ptr, ptr, string, ctypes.c_size_t, error_out)
         delete = bind(kind + "_delete", None, ptr)
         raw = (inputs / file).read_bytes()
+        first = None
         for attempt in range(2):
             config = new_config()
             assert config and not set_dir(config, bytes(cache))
@@ -177,69 +177,16 @@ def check_library(library, cache, inputs):
     print(f"{library} reused native module and component cache entries across Engines")
 
 
-def original_workloads(checkout, libraries, root):
-    """Use Rust's own module generator and the two public C embeddings."""
-    host = checkout.resolve() / "tools/wtime-aot/host"
-    source = (host / "tests/artifact_cache.rs").read_text()
-    generator = source[source.index("fn build_compute_wasm("):source.index("fn eval_run(")]
-    src = root / "generator.rs"
-    src.write_text(generator + """
-fn main() {
-    for n in [16, 48] {
-        std::fs::write(format!("{n}.wasm"), build_compute_wasm(n)).unwrap();
-    }
-}
-""")
-    # Use the same wat dependency as the reference test build.
-    cargo = subprocess.run(["cargo", "test", "--locked", "--test", "artifact_cache", "--no-run",
-                            "--message-format=json"], cwd=host, stdout=subprocess.PIPE, check=True)
-    records = (json.loads(line) for line in cargo.stdout.splitlines())
-    wat, = (Path(rlib) for record in records if record["reason"] == "compiler-artifact"
-            and record["target"]["name"] == "wat" for rlib in record["filenames"] if rlib.endswith(".rlib"))
-    binary = root / "generator"
-    subprocess.run(["rustc", "--edition=2024", src, "-L", f"dependency={wat.parent}", "--extern",
-                    f"wat={wat}", "-o", binary], check=True)
-    subprocess.run([binary], check=True, cwd=root)
-    repo = Path(__file__).resolve().parents[1]
-    for i, library in enumerate(libraries):
-        client = root / f"cache-test-{i}"
-        subprocess.run(["cc", "-std=c99", "-pthread", "-Wall", "-Wextra", "-Werror",
-                        "-I", repo / "include", repo / "tests/fixtures/c-api/cache.c",
-                        library.resolve(), "-o", client], check=True)
-        for helpers, threads, arg in [(48, 1, 12345), (16, 8, 42)]:
-            cache = root / f"original-{helpers}-{i}"
-            expected = arg
-            for j in range(helpers):
-                for k in range(8):
-                    expected = ((expected * 31 + 17*j + 7) ^ k) & 0xffffffff
-            for fresh in (0, 1):
-                proc = subprocess.run([client, root / f"{helpers}.wasm", cache, str(threads),
-                                       str(fresh), str(arg)], capture_output=True, timeout=60)
-                assert proc.returncode == 0 and not proc.stderr, (library, helpers, proc)
-                assert int(proc.stdout) == ctypes.c_int32(expected).value
-                current = snapshot(cache, 1)
-                if fresh:
-                    assert current == cold
-                else:
-                    cold = current
-            print(f"{library} ran the original {helpers}-helper guest twice with {threads} caller(s)")
-
-
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("tools", nargs="*", type=Path)
     parser.add_argument("--library", type=Path, action="append", default=[])
-    parser.add_argument("--rust-checkout", type=Path, help="replay original cache guests with each --library")
     parser.add_argument("--commands-only", action="store_true", help="run the command cache suite without the server")
     parser.add_argument("--inputs", type=Path, default=Path("tests/fixtures/precompiled"))
     args = parser.parse_args()
     if not args.tools and not args.library:
         parser.error("provide at least one runner or --library")
-    if args.rust_checkout and not args.library:
-        parser.error("--rust-checkout requires --library")
     with tempfile.TemporaryDirectory() as td:
-        if args.rust_checkout:
-            original_workloads(args.rust_checkout, args.library, Path(td))
         for i, tool in enumerate(args.tools):
             check(tool, Path(td)/str(i), args.inputs, args.commands_only)
         for i, library in enumerate(args.library):

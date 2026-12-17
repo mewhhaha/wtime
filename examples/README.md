@@ -7,7 +7,7 @@ python3 -B scripts/build.py --target wtime-conformance --target wtime-cli
 python3 -B scripts/check_examples.py
 ```
 
-The script compiles each host with `goosew` and the previous `wtime-aot`. Set `GOOSEW` and `WTIME_AOT_BIN` if needed. The executables and the generated guest module go into `build/examples`. Pass `--reference /path/to/rust-checkout` to compare the guest bytes and both programs' output against Rust v0.15.0.
+The script compiles each host with `goosew` and the previous `wtime-aot`. Set `GOOSEW` and `WTIME_AOT_BIN` if needed. The executables and the generated guest module go into `build/examples`.
 
 - [Host functions](embedding.goose) defines `host.add`, invokes it with two integers and prints `20 + 22 = 42`.
 - [Suspension](suspension.goose) loads [a guest](suspension.wat) that suspends with 7. The host retains the continuation across garbage collection, resumes with 9 and releases the root. A second collection checks that no objects remain live.

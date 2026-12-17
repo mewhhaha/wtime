@@ -75,7 +75,7 @@ def compile_javascript(tools, source, wasm):
     first, second = runs
     if (first.returncode, first.stdout, first.stderr) != (second.returncode, second.stdout, second.stderr):
         raise AssertionError(f"Native Scriptw compilers disagree on {source}")
-    # Goose Scriptw preview 2 lacks the old Rust CLI's built-in stdin module.
+    # Goose Scriptw preview 2 lacks the previous compiler CLI's built-in stdin module.
     if (source.name == "input.mjs" and first.returncode == 3 and not first.stdout and
             first.stderr == b"SyntaxError (1:1): cannot resolve module or exported binding\n"):
         print("Matched Scriptw stdin import rejection on both builds. No guest executed.")
@@ -92,18 +92,18 @@ def main():
     mode.add_argument("--scriptw", default="scriptw", help="Original Scriptw CLI with compiler-identity")
     mode.add_argument("--compiler-wasm", type=Path, help="Build and compare native Goose Scriptw compilers")
     parser.add_argument("--build", type=Path, default=Path(__file__).resolve().parents[1] / "build")
-    parser.add_argument("--oracle", type=Path, help="Also compile the same Wasm with Rust wtime-aot")
+    parser.add_argument("--bootstrap", type=Path, help="Also compile the same Wasm with the previous compiler wtime-aot")
     parser.add_argument("--corpus", type=Path, help="Scriptw target/peers/fast directory")
     args = parser.parse_args()
     if args.compiler_wasm:
-        if not args.oracle:
-            parser.error("--compiler-wasm requires --oracle")
+        if not args.bootstrap:
+            parser.error("--compiler-wasm requires --bootstrap")
     else:
         identity = json.loads(command([args.scriptw, "compiler-identity"]).stdout)
         print("Scriptw", identity["source_revision"], identity["executable_sha256"])
     compilers = {"goose": args.build / "wtime-aot"}
-    if args.oracle:
-        compilers["rust"] = args.oracle
+    if args.bootstrap:
+        compilers["previous"] = args.bootstrap
     runner = args.build / "wtime-run"
     with tempfile.TemporaryDirectory() as work:
         tmp = Path(work)

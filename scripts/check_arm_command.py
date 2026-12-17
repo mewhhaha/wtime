@@ -87,16 +87,12 @@ MOUNT = """(module
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("reference", type=Path)
     parser.add_argument("host", type=Path)
     parser.add_argument("--qemu", type=Path)
-    parser.add_argument("--sysroot", type=Path)
     args = parser.parse_args()
-    rust = [args.reference.resolve()]
-    goose = [args.host.resolve(), "--allow-files", "/", "--"]
+    host = [args.host.resolve(), "--allow-files", "/", "--"]
     if args.qemu:
-        rust = [args.qemu, "-L", args.sysroot, *rust]
-        goose.insert(0, args.qemu)
+        host.insert(0, args.qemu)
     with tempfile.TemporaryDirectory() as td:
         help_text = subprocess.check_output(["wat2wasm", "--help"], text=True)
         tail_flags = ["--enable-tail-call"] if "--enable-tail-call" in help_text else []
@@ -107,25 +103,16 @@ def main():
                 subprocess.run(["wat2wasm", "--enable-threads", *tail_flags, "-", "-o", wasm], input=src.encode(), check=True)
             else:
                 wasm = src
-            for host in (rust, goose):
-                # Rust 6946bfe6 can miss the epoch at a tail transfer. Always
-                # check Goose and report a reference timeout as a difference.
-                try:
-                    p = subprocess.run([*host, *flags, wasm], timeout=10 if name == "tail-epoch" else 45,
-                                       capture_output=True)
-                except subprocess.TimeoutExpired:
-                    if name != "tail-epoch" or host != rust:
-                        raise
-                    print(f"{name} Rust host timed out, checking Goose independently")
-                    continue
-                actual = p.returncode, p.stdout, p.stderr
-                assert (p.returncode, p.stdout) == (status, stdout), (name, host, actual)
-                if diagnostic:
-                    # Each compiler has its own instruction offsets.
-                    assert diagnostic in p.stderr, (name, host, actual)
-                else:
-                    assert not p.stderr, (name, host, actual)
-                print(f"{name} passed on {'Rust' if host == rust else 'Goose'} ARM64")
+            p = subprocess.run([*host, *flags, wasm], timeout=10 if name == "tail-epoch" else 45,
+                               capture_output=True)
+            actual = p.returncode, p.stdout, p.stderr
+            assert (p.returncode, p.stdout) == (status, stdout), (name, host, actual)
+            if diagnostic:
+                # Each compiler has its own instruction offsets.
+                assert diagnostic in p.stderr, (name, host, actual)
+            else:
+                assert not p.stderr, (name, host, actual)
+            print(f"{name} passed on Goose ARM64")
 
         (Path(td) / "sample").write_bytes(b"sample")
         check("read-only", ["--ro-dir", td], MOUNT, 0, b"sample")

@@ -2,6 +2,11 @@
 
 All notable changes to `wtime` are documented in this file.
 
+## Unreleased
+
+- **Breaking**. Removed Rust output from `wtime-aot` and `wtime-bindgen`, including generated projects, guest shims and host bindings. Linux AOT builds default to the selected native architecture. Desktop builds default to C library generation. WIT output defaults to Goose.
+- CI bootstraps with the v0.17.1 Goose compiler. Recorded fixtures and native Goose tests replace the live comparison checkout. The release gate requires every verification job to succeed.
+
 ## [0.17.3] - 2026-12-17
 
 ### Fixed

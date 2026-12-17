@@ -50,7 +50,7 @@ def heap_variant(template, order, base, extra=""):
 
 
 def check_heap(args, root, driver):
-    template = (args.reference / 'tools/wtime-aot/fixtures/heapsort_i32.wat').read_text()
+    template = (Path('tests/fixtures/aot') / 'heapsort_i32.wat').read_text()
     commands = ''.join(f'repair {start << 16 | n:x}\n'
                        for n in [*range(66), 127, 128, 129, 511, 4095, 8192, 16384, 16385]
                        for start in sorted({0, 1, n // 4, n // 2, n, n + 1}))
@@ -62,7 +62,7 @@ def check_heap(args, root, driver):
         wasm = root / 'heap.wasm'
         wat.write_text(heap_variant(template, order, base, extra))
         subprocess.run(["wat2wasm", wat, "-o", wasm], check=True)
-        for name, tool, flags in [('rust', args.oracle, []), ('baseline', args.compiler, ['--baseline']),
+        for name, tool, flags in [('previous', args.bootstrap, []), ('baseline', args.compiler, ['--baseline']),
                                   ('goose', args.compiler, [])]:
             library = root / (name + ".so")
             subprocess.run([tool, wasm, "--backend", "x64", "--cdylib", *flags, "-o", library], check=True)
@@ -71,7 +71,7 @@ def check_heap(args, root, driver):
                 assert ("0x4(%rbx,%rcx,8)" in asm) == (not extra), (order, base, extra)
             lines = run_driver(driver, library, commands)
             assert len(lines) == commands.count("\n")
-            if name == 'rust':
+            if name == 'previous':
                 expected = lines
             else:
                 for left, right in zip(expected, lines):
@@ -144,7 +144,7 @@ def check_parallel(args, root, driver):
 
 
 def check(args, root):
-    fixture = args.reference / 'tools/wtime-aot/fixtures/image_filter.wat'
+    fixture = Path('tests/fixtures/aot') / 'image_filter.wat'
     source = root / 'driver.c'
     source.write_text(DRIVER_C)
     driver = root / 'driver'
@@ -161,11 +161,11 @@ def check(args, root):
         wasm = root / "byte.wasm"
         wat.write_text(variant(fixture.read_text(), *case))
         subprocess.run(["wat2wasm", wat, "-o", wasm], check=True)
-        for cpu in ("oracle", "native", "generic", "x86-64-v4"):
+        for cpu in ("bootstrap", "native", "generic", "x86-64-v4"):
             library = root / (cpu + ".so")
-            cmd = [args.oracle] if cpu == "oracle" else [args.compiler, "--target-cpu", cpu]
+            cmd = [args.bootstrap] if cpu == "bootstrap" else [args.compiler, "--target-cpu", cpu]
             subprocess.run([cmd[0], wasm, "--backend", "x64", "--cdylib", *cmd[1:], "-o", library], check=True)
-            if cpu != "oracle":
+            if cpu != "bootstrap":
                 asm = subprocess.check_output(["objdump", "-d", library], text=True)
                 if cpu == "x86-64-v4":
                     assert "vpsadbw" in asm, case
@@ -175,7 +175,7 @@ def check(args, root):
                     assert "vpsadbw" not in asm and "vpmovwb" not in asm
             lines = run_driver(driver, library, commands)
             assert len(lines) == len(widths)
-            if cpu == "oracle":
+            if cpu == "bootstrap":
                 expected = lines
             else:
                 for left, right in zip(expected, lines):
@@ -186,7 +186,6 @@ def check(args, root):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--compiler", type=Path, default=Path("build/wtime-aot"))
-    parser.add_argument("--oracle", type=Path, required=True)
-    parser.add_argument("--reference", type=Path, required=True)
+    parser.add_argument("--bootstrap", type=Path, required=True)
     with tempfile.TemporaryDirectory() as temp:
         check(parser.parse_args(), Path(temp))

@@ -10,9 +10,7 @@ run each trust domain in a separate, restricted process or container with its ow
 Keep native artifacts and caches under the control of the trusted host.
 
 The Goose compiler accepts `--spectre-mitigations` on x64, ARM64 and C.
-The default is off. Rust output and combinations with guard pages or incremental
-builds reject the option. The [native comparison](../development.md#native-mitigation-checks)
-covers Linux libraries and standalone memory32 and memory64 guests.
+The default is off. Combinations with guard pages or incremental builds reject the option.
 For private memory32 scalar operations on x64, the compiler masks the
 effective address after a bounds check when a full page is guaranteed.
 The ARM64 emitter uses conditional selection and CSDB
@@ -47,12 +45,7 @@ fault both directly and after a suspended host call. They check the faulting
 instruction, host permissions and reuse of the Store. This option is off by default.
 
 The task shares the host address space. The key does not isolate shared memory,
-the GC heap, executable code or host resources. The [dd integration check](../../scripts/check_dd_workers.py)
-uses a Rust host with Goose-compiled guests and separately replays the pure Wasm
-worker on the Goose Store. An additional [snapshot exchange](../../scripts/check_dd_snapshot.py)
-passes the pure Wasm worker between dd and the Goose C API. These tests do
-not establish isolation of a deployed Goose
-host in `dd` or migration of a live Store across arbitrary host threads.
+the GC heap, executable code or host resources.
 
 In the Linux x64 Goose embedding, a [native pool](../development.md#native-pool-limits-and-epochs)
 can limit Stores, core instances, memories, tables and continuation stacks
@@ -110,7 +103,6 @@ Default is off (zero performance cost for normal local builds). Passing `--spect
 - **`--backend x64`** (`StandaloneExec`, `Cdylib`, and `StoreCdylib`): Disables unchecked guard-page bounds elision (`use_guard_pages = false`) and Stage 2 loop BCE/vectorization, applies branchless Speculative Load Hardening (`cmp + jae + sbb + and`) or `lfence` (`0x0f 0xae 0xe8`) on the in-bounds path after linear memory (`memory32`, `memory64`, extra memories, shared memories), table (`table.get`/`set`), indirect call (`call_indirect`/`call_ref`), `br_table`, GC `array.get`/`set`, and all shared bulk memory/table runtime helper bounds checks (`memory.copy`/`fill`/`init`, extra-memory `copy`/`fill`, `table.init`/`copy`/`grow`/`fill`). On `StandaloneExec` and `Cdylib`, teardown (`wtime_aot_drop` and failing `wtime_aot_new`) also zeroes the private guest stack, committed linear memory, extra memories, active dynamic tables, used exception-slab bytes, mapped GC allocations, and `Ctx` before `munmap`.
 - **`--backend aarch64`** (`StandaloneExec`, `Cdylib`, and `StoreCdylib`): Disables unchecked guard-page bounds elision and Stage 2 loop BCE/vectorization, emits branchless `csel + csdb` clamping or `dsb nsh; isb` (`0xd503379f; 0xd5033fdf`) after linear memory, table, indirect call, `br_table`, GC `array.get`/`set`, and all shared bulk memory/table runtime helper checks, and performs full teardown scrubbing on `StandaloneExec` / `Cdylib`.
 - **`--backend c`**: Defines `WT_SPECTRE_MITIGATIONS`, inserts `WT_SPEC_BARRIER()` (`lfence` on x86-64, `dsb nsh; isb` on AArch64; fails compilation with `#error` on unsupported architectures) after memory, table, `call_indirect`, and `br_table` checks, and volatile-scrubs committed `mem` and `ctx` before freeing in `wtime_aot_drop` and failing `wtime_aot_new` cleanup.
-- **`--backend rust`**: Fails closed (safe `#![forbid(unsafe_code)]` Rust cannot emit hardware speculation barriers; use `--backend x64`, `aarch64`, or `c` when `--spectre-mitigations` is required).
 
 ### `wtime-aot-host` Runtime Preemption, Fibers, Signal Stack, Pooling & MPK
 - **Altstack signal recovery (`SA_ONSTACK`)**: `wtime-aot-host` registers process-wide signal handlers with `SA_ONSTACK` and provisions a dedicated per-thread signal altstack (`sigaltstack`), allowing host-stack overflow and fiber guard-page `SIGSEGV`/`SIGBUS`, linear-memory guard traps, and fault-based interrupts to unwind cleanly without colliding with an exhausted guest stack (capturing a 1-frame fault-PC-only backtrace on stack-guard overflows).

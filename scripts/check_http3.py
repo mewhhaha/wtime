@@ -1,4 +1,4 @@
-"""Run the Preview 3 HTTP/1.1 handler from v070_production_server.rs."""
+"""Run the Preview 3 HTTP/1.1 handler from v070_production_server."""
 import argparse
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
@@ -64,7 +64,7 @@ def check_inflight(runner: Path, *, simultaneous=False, timeout=180):
             assert select.select([proc.stderr], [], [], 5)[0], "missing /fast access log"
             fast = proc.stderr.readline()
             # For the Goose regression case, pause only this listener so
-            # that it observes both events in one poll. The Rust host can
+            # that it observes both events in one poll. The original host can
             # dispatch either event first, so compare it at the original delay.
             if simultaneous:
                 proc.send_signal(signal.SIGSTOP)
@@ -162,10 +162,7 @@ def check(runner: Path):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--runner", type=Path, default=ROOT / "build/wtime-run")
-    parser.add_argument("--oracle", type=Path)
     args = parser.parse_args()
-    if args.oracle:
-        check(args.oracle)
     check(args.runner)
     for timeout in (0, 180):
         check_inflight(args.runner, simultaneous=True, timeout=timeout)

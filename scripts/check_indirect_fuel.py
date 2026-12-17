@@ -1,5 +1,6 @@
 """Measure Store fuel boundaries for constant expressions and indirect calls."""
 import argparse
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -103,20 +104,16 @@ def programs():
 
 
 def images(args, wasm, component, threshold):
-    """Check both sides of the raw threshold for all supported image exchanges."""
-    for producer in (args.oracle, args.runner):
-        image = wasm.with_suffix(".cwasm")
-        image.unlink(missing_ok=True)
-        subprocess.run([producer, "compile", "--fuel", wasm, "-o", image], check=True, timeout=30)
-        for consumer in (args.oracle, args.runner):
-            if component and producer == args.runner and consumer == args.oracle:
-                # The Rust component reader accepts only its own producer fingerprint.
-                continue
-            for n in (threshold - 1, threshold):
-                actual = execute(consumer, image, "--allow-precompiled", "--fuel", str(n))
-                ok = actual == (0, b"", b"") if n == threshold else (
-                    actual[:2] == (1, b"") and b"out of fuel" in actual[2])
-                if not ok:
+    """Check both sides of the recorded threshold for precompiled commands."""
+    producer = consumer = args.runner
+    image = wasm.with_suffix(".cwasm")
+    image.unlink(missing_ok=True)
+    subprocess.run([producer, "compile", "--fuel", wasm, "-o", image], check=True, timeout=30)
+    for n in (threshold - 1, threshold):
+        actual = execute(consumer, image, "--allow-precompiled", "--fuel", str(n))
+        ok = actual == (0, b"", b"") if n == threshold else (
+            actual[:2] == (1, b"") and b"out of fuel" in actual[2])
+        if not ok:
                     raise RuntimeError(f"{producer} -> {consumer} {wasm.name} at {n} units: {actual!r}")
 
 
@@ -156,10 +153,10 @@ def check_edit(args, tmp, bridge, direct, expected):
         raise RuntimeError(f"expected {expected} reused bodies with {direct=}, got {stats!r}")
     if warm.read_bytes() != cold.read_bytes():
         raise RuntimeError(f"warm and cold images differ with {direct=}")
-    for host in (args.oracle, args.runner):
-        result = execute(host, warm, "--allow-precompiled", "--fuel", "50")
-        if result != (0, b"", b""):
-            raise RuntimeError(f"wrong target after incremental compilation on {host}: {result!r}")
+    host = args.runner
+    result = execute(host, warm, "--allow-precompiled", "--fuel", "50")
+    if result != (0, b"", b""):
+        raise RuntimeError(f"wrong target after incremental compilation on {host}: {result!r}")
     print(f"Changed table slot with {direct=}, {expected} reused, cold and warm outputs identical")
 
 
@@ -175,11 +172,11 @@ def minimum(runner, path):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--oracle", type=Path, required=True)
     parser.add_argument("--runner", type=Path, default=ROOT / "build/wtime-run")
     parser.add_argument("--encoder", type=Path, default=ROOT / "build/wtime-conformance")
     parser.add_argument("--images", action="store_true", help="also check precompiled exchange and incremental reuse")
     args = parser.parse_args()
+    thresholds = json.loads((ROOT / "tests/fixtures/runtime/fuel.json").read_bytes())
     passed = count = 0
     with tempfile.TemporaryDirectory() as work:
         if args.images:
@@ -191,14 +188,15 @@ def main():
             subprocess.run([args.encoder, "encode", wat, "-o", wasm], check=True)
             if component:
                 wasm.write_bytes(command(wasm.read_bytes()))
-            reference = minimum(args.oracle, wasm)
+            reference = thresholds.pop(name)
             actual = minimum(args.runner, wasm)
-            print(f"{name} Rust {reference} Goose {actual}")
+            print(f"{name} expected {reference} Goose {actual}")
             count += 1
             passed += actual == reference
             if args.images:
                 images(args, wasm, component, reference)
     print(f"{passed}/{count} matched fuel thresholds")
+    assert not thresholds
     return int(passed != count)
 
 

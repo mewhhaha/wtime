@@ -162,20 +162,10 @@ def check_desktop(directory):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("reference", nargs="?", type=Path, help="Rust reference checkout")
     parser.add_argument("--desktop", type=Path)
     parser.add_argument("--goosew")
     parser.add_argument("--wtime-aot")
     args = parser.parse_args()
-    if args.reference:
-        rust = subprocess.check_output(
-            ["cargo", "test", "--locked", "--lib", "shutdown_signal::tests::"],
-            cwd=args.reference / "tools/wtime-wasi-host", text=True,
-        )
-        count = 1 if sys.platform == "win32" else 4
-        if f"{count} passed; 0 failed; 0 ignored;" not in rust:
-            raise AssertionError(rust)
-        print(f"All {count} Rust shutdown tests passed")
     if args.desktop:
         check_desktop(args.desktop.resolve())
         return

@@ -1,7 +1,7 @@
 # `wtime-aot --backend x64` Architecture & wtime-aot cdylib ABI 8 Contract
 
 This document specifies the target envelope, admission rules, internal ABI,
-runtime stack/memory model, and security/CET guarantees of `tools/wtime-aot`'s
+runtime stack/memory model, and security/CET guarantees of `wtime-aot`'s
 direct Linux x86-64 backend (`--backend x64`, emitting both `--cdylib`
 shared libraries and standalone static Linux x86-64 `ET_EXEC` executables).
 
@@ -13,7 +13,7 @@ shared libraries and standalone static Linux x86-64 `ET_EXEC` executables).
 - **Zero external build/runtime dependencies**:
   - The compiler crate (`tools/wtime-aot`) is `#![forbid(unsafe_code)]` and
     depends only on in-tree `wtime-types` and `wtime-validate` (zero external
-    crates, zero `clang`/`rustc`/`ld.lld` subprocesses).
+    crates, zero `clang`/`ld.lld` subprocesses).
   - Emitted ELF64 `.so` shared libraries and standalone static ELF64 `ET_EXEC`
     executables have zero `DT_NEEDED`, zero `PT_INTERP`, zero dynamic
     relocations, and zero `libc` dependency (direct Linux x86-64 syscalls).
@@ -156,12 +156,7 @@ the cached CLI default or setting `verify: false`). - Cached `build --cache` inv
 
 ### Baseline compilation
 
-The [Goose compiler](../development.md#automatic-optimization) uses one automatic policy and accepts `--baseline` as a compatibility spelling. The following tier details apply to the previous Rust bootstrap compiler.
-
-In the Rust compiler, `--baseline` selects a build-time tier. It preserves ABI 8, including stack
-limits, trap propagation, and the calling convention between functions in
-different tiers. The [baseline guide](https://github.com/mewhhaha/wtime/blob/2fe6f48/tools/wtime-aot/README.md#fast-x64-cold-builds)
-lists eligibility rules and profile options.
+The [Goose compiler](../development.md#automatic-optimization) uses one automatic policy and accepts `--baseline` as a compatibility spelling.
 
 - `module::needs_admission` controls both the projection and the admission
   scan. Keep operations that contribute target checks, resource charges,
@@ -207,7 +202,7 @@ lists eligibility rules and profile options.
     signal handlers and always enforce explicit software memory bounds checks.
   - Passing `--guard-pages` with `--cdylib` on `--backend x64` or
     `--backend aarch64` (mutually exclusive with `--spectre-mitigations`,
-    rejected with exit code `2` on `--backend rust`/`--backend c`, and bound
+    rejected with exit code `2` on `--backend c`, and bound
     into build and incremental cache keys) enables `8 GiB + 64 KiB` `PROT_NONE`
     virtual guard reservations around `memory32` linear memory 0 (even when
     `max_pages == 0`), emits `DT_FLAGS_1 = DF_1_NODELETE` in `.dynamic` so
@@ -229,7 +224,7 @@ lists eligibility rules and profile options.
     with `SIG_DFL`.
 
 ### wtime-aot cdylib ABI 8 Exports (23 Symbols)
-All four cdylib backends (`x64`, `aarch64`, `c`, `rust`) expose the 18 core Library Protocol v1 C-ABI symbols plus 5 additive symbols (RO and RW host view bind/unbind and parallel worker dispatch):
+All three cdylib backends (`x64`, `aarch64`, `c`) expose the 18 core Library Protocol v1 C-ABI symbols plus 5 additive symbols (RO and RW host view bind/unbind and parallel worker dispatch):
 - Metadata: `wtime_aot_abi_version` (returns `1`), `wtime_aot_trap_message`,
   `wtime_aot_import_count`, `wtime_aot_import_name` (exact byte lengths, preserving
   embedded NULs).
@@ -243,7 +238,7 @@ All four cdylib backends (`x64`, `aarch64`, `c`, `rust`) expose the 18 core Libr
   `in_call != 0`, or limit failure), `wtime_aot_get_global` (returns `1` on
   `NULL` handle or while `in_call != 0`), `wtime_aot_set_global` (returns `1` on
   `NULL` handle or while `in_call != 0`).
-- **Host memories.** C, Rust, AArch64 and x64 support non-shared 32-bit extra memories with 64 KiB
+- **Host memories.** C, AArch64 and x64 support non-shared 32-bit extra memories with 64 KiB
   pages, minimum zero and an explicit maximum. A memory export named
   `squid:host_ro` or prefixed `squid:host_ro_` declares a read-only host view;
   `squid:host_rw` or `squid:host_rw_` declares exclusive writable destination memory.
@@ -271,13 +266,12 @@ All four cdylib backends (`x64`, `aarch64`, `c`, `rust`) expose the 18 core Libr
 - **Parallel pure worker dispatch**: `wtime_aot_call_pure_worker(ac, table_slot, args4, res_out, trap_out)`
   invokes a static `table 0` defined function matching `(i32×4) -> i32` or `(i64×4) -> i64`
   on any host worker thread while the parent thread is synchronously inside a `host_fn`
-  callback (`ac->ctx->in_call != 0`). On C, Rust, AArch64 and x64 any bound RW slot, including
+  callback (`ac->ctx->in_call != 0`). On C, AArch64 and x64 any bound RW slot, including
   an empty binding, blocks this entry point and the `squid:par.dispatch` import
   with host failure 2 and `TRAP_HOST` (19). Each allowed call takes a private snapshot of `ac->ctx`,
   clamps `stack_floor` to the worker stack, disables `host_fn` (`TRAP_HOST`) and
   `memory.grow` (`-1`), and shares read/write `ac->mem` and bound `squid:host_ro*` views
-  zero-copy across concurrent threads. Rust checks byte ranges explicitly and synchronizes
-  worker accesses to memory 0. Guard-page backends recover traps independently on each thread.
+  zero-copy across concurrent threads. Guard-page backends recover traps independently on each thread.
 - **Handle lifetime & serialization**: a `WtimeHandle` is single-threaded and
   must not be called concurrently from multiple host threads. During a
   synchronous `host_fn` callback, the handle is marked `in_call != 0`; all
@@ -291,7 +285,7 @@ All four cdylib backends (`x64`, `aarch64`, `c`, `rust`) expose the 18 core Libr
   `wtime_aot_active_allocate`, `wtime_aot_active_reset`,
   `wtime_aot_active_get_global`. Synchronous callback reentry is capped at
   `MAX_ACTIVE_REENTRY_DEPTH = 16` on `--backend x64` (`TRAP_CALL_STACK = 8`).
-- **MXCSR isolation**: all three x86-64 cdylib backends (`x64`, `c`, `rust`) save host MXCSR on entry, execute Wasm
+- **MXCSR isolation**: both x86-64 cdylib backends (`x64`, `c`) save host MXCSR on entry, execute Wasm
   under canonical `0x1f80` (subnormals preserved, round-to-nearest-even), restore
   host MXCSR around `host_fn` callbacks, and restore host MXCSR on normal or
   trapping return.
@@ -326,8 +320,6 @@ See [`docs/architecture/security-model.md`](../architecture/security-model.md) f
     `call_indirect`, and `br_table` checks (failing compilation with `#error` on unsupported
     architectures), and volatile-zeroes committed memory and `Ctx` in `wtime_aot_drop` and failing
     `wtime_aot_new` cleanup.
-  - `--backend rust`: rejects `--spectre-mitigations` fail-closed (safe Rust cannot emit hardware
-    speculation barriers).
 - **Standalone clock controls**: standalone `x64`, `aarch64`, and Goose (`wtime-aot-rt`) runners
   accept `--no-clock` (returns WASI `EACCES` / `0`; standalone `x64`/`aarch64` ELFs omit
   `clock_gettime` syscalls completely when `--timing-json` is absent, and Goose skips internal
@@ -340,7 +332,7 @@ In native Store ABI v3 modules, instance header offset 216 holds a non-null poin
 to a Store-owned, aligned 32-bit interrupt word (pointing to a zero word when
 polling is inactive). x64 and AArch64 loop headers read the word directly without a
 null check and propagate a nonzero trap code through the ordinary trap epilogue. The
-Rust host retains the word across calls and preserves the pointer when it restores an
+host retains the word across calls and preserves the pointer when it restores an
 instance from a snapshot.
 
 ### Restoring a Store instance

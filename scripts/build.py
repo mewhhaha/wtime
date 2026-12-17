@@ -230,7 +230,7 @@ def source_stage(flags: list[str], prefix: str):
         yield Path(tmp)
 
 
-def build_goose(goosew: str, src: str, flags: list[str], *, runner: bool = False, system_tls: bool = False, parallel: bool = False, tool_os: str = "") -> None:
+def build_goose(goosew: str, src: str, flags: list[str], *, backend: str = "x64", runner: bool = False, system_tls: bool = False, parallel: bool = False, tool_os: str = "") -> None:
     if src in ("src/wtime_run.goose", "src/wtime_c_api.goose"):
         build_host(goosew, flags, Path(src).name, linux=False)
         return
@@ -292,6 +292,9 @@ def build_goose(goosew: str, src: str, flags: list[str], *, runner: bool = False
         if src == "src/wtime_aot.goose":
             driver = "desktop_driver" if tool_os else "launcher_driver"
             shutil.copyfile(ROOT / "src/aot" / f"{driver}.goose", stage / "build_driver.goose")
+            if not tool_os:
+                with (stage / "build_driver.goose").open("a") as out:
+                    out.write(f'\nlet DEFAULT_BACKEND = "{backend}";\n')
             if tool_os:
                 family = "windows" if tool_os == "windows" else "darwin"
                 # Import the same process module as the HTTP workers. Copying
@@ -645,7 +648,7 @@ def build_all(stage: Path) -> int:
         elif src == "src/wtime_conformance.goose" and (args.windows or args.opcode_coverage or args.performance_counters):
             build_conformance(goosew, src, flags, args.opcode_coverage, args.performance_counters, args.windows)
         else:
-            build_goose(goosew, src, flags, tool_os=tool_os)
+            build_goose(goosew, src, flags, tool_os=tool_os, backend=args.backend)
 
     t_all = time.monotonic()
     # Normal Wasm compilation already type-checks its input.

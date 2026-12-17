@@ -260,15 +260,14 @@ def check_guard_calls(tmp, compilers):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--aot", type=Path, default=ROOT / "build/wtime-aot")
-    parser.add_argument("--oracle", type=Path, required=True)
+    parser.add_argument("--bootstrap", type=Path, required=True)
     parser.add_argument("--cli", type=Path, default=ROOT / "build/wtime-cli")
-    parser.add_argument("--oracle-cli", type=Path, required=True)
     parser.add_argument("--cache", type=Path, default=ROOT / ".cache")
     args = parser.parse_args()
     lock = json.loads((ROOT / "docs/architecture/corpus-lock.json").read_text())
     hashes = {f["path"]: f["sha256"] for f in lock["files"]}
     total = Counter()
-    compilers = args.oracle, args.aot
+    compilers = args.bootstrap, args.aot
     with tempfile.TemporaryDirectory() as directory:
         tmp = Path(directory)
         check_guard_calls(tmp, compilers)
@@ -284,7 +283,7 @@ def main():
             commands = json.loads(out.read_text())["commands"]
             for cmd in commands:
                 if cmd["type"] == "assert_invalid":
-                    check_invalid(tmp, compilers, (args.oracle_cli, args.cli), cmd)
+                    check_invalid(tmp, compilers, (args.cli,), cmd)
                 elif cmd["type"] == "assert_malformed" and cmd["module_type"] != "text":
                     raise ValueError(cmd)
             for module, batch in cases(commands, counts):

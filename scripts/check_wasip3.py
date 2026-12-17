@@ -1,4 +1,4 @@
-"""Compare Preview 3 commands from Rust component-host v0.15.0."""
+"""Compare Preview 3 commands from component-host v0.15.0."""
 import argparse
 from pathlib import Path
 import select
@@ -36,7 +36,7 @@ CASES = {
 
 
 def check_http(elf: Path) -> None:
-    """Replay the plain HTTP client cases in wasi_p3.rs with a local peer."""
+    """Replay the plain HTTP client cases in wasi_p3 with a local peer."""
     def expect(conn, request):
         data = bytearray()
         while b"\r\n\r\n" not in data:
@@ -175,22 +175,18 @@ def check_http(elf: Path) -> None:
     print("  [PASS] Preview 3 HTTP denial, POST, trailers, completion, cancellation, timeouts and pooling")
 
 
-def check(runner: Path, oracle: Path | None = None) -> None:
+def check(runner: Path) -> None:
     for name, expected in CASES.items():
         path = GUESTS / f"p3-{name}.wasm"
-        for tool in (oracle, runner):
-            if tool is None:
-                continue
-            p = subprocess.run([tool, path], input=b"", capture_output=True, timeout=15)
-            actual = p.returncode, p.stdout, p.stderr
-            if actual != expected:
-                raise AssertionError(f"{tool} {path.name} expected {expected!r}, got {actual!r}")
+        p = subprocess.run([runner, path], input=b"", capture_output=True, timeout=15)
+        actual = p.returncode, p.stdout, p.stderr
+        if actual != expected:
+            raise AssertionError(f"{runner} {path.name} expected {expected!r}, got {actual!r}")
     print(f"{len(CASES)} Preview 3 CLI results matched, including {sum(v == NO_RUN for v in CASES.values())} libraries without run exports")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--runner", type=Path, default=ROOT / "build/wtime-run")
-    parser.add_argument("--oracle", type=Path)
     args = parser.parse_args()
-    check(args.runner, args.oracle)
+    check(args.runner)

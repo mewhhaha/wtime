@@ -1,4 +1,4 @@
-"""Interleave Rust release and bootstrapped Goose binaries on identical Wasm inputs."""
+"""Interleave previous release and bootstrapped Goose binaries on identical Wasm inputs."""
 
 import argparse
 import hashlib
@@ -104,7 +104,7 @@ def compare(name, commands, runs, status=0, expected=None, *, products=(), sampl
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("rust_release", type=Path, help="directory with wtime-cli and wtime-aot")
+    parser.add_argument("release", type=Path, help="directory with wtime-cli and wtime-aot")
     parser.add_argument("--report", type=Path, help="save raw paired samples and tool identities as JSON")
     parser.add_argument("--module", type=Path, default=BUILD / "wtime-cli.wasm")
     parser.add_argument("--before-build", type=Path, help="also measure an earlier Goose build directory")
@@ -126,8 +126,8 @@ def main():
         builds.append(args.before_build)
     extra = "    Before" if args.before_build else ""
     if args.runs:
-        print("Medians in ms. Ratios compare current Goose to Rust.")
-        print(f"{'Wall time':20}      Rust     Goose{extra}   ratio    CPU Rust     Goose{extra}   ratio")
+        print("Medians in ms. Ratios compare current Goose to previous.")
+        print(f"{'Wall time':20}      previous     Goose{extra}   ratio    CPU previous     Goose{extra}   ratio")
     with tempfile.TemporaryDirectory() as d:
         tmp = Path(d)
         if args.only != "aot":
@@ -143,7 +143,7 @@ def main():
                 ("fib(26)", ["run", fib, "fib26"], b"I32(121393)\n"),
                 ("memory 10x64KiB", ["run", mem, "mem_bench"], b"I32(1074151424)\n"),
             ]:
-                commands = [[args.rust_release / "wtime-cli", *params]]
+                commands = [[args.release / "wtime-cli", *params]]
                 for build in builds:
                     commands.append([build / "wtime-cli", *params])
                 compare(name, commands, args.runs, expected=expected, samples=samples)
@@ -160,9 +160,9 @@ def main():
                 ("loop 50M", native_loop(50000000), 0, args.runs),
                 ("fib(36)", fib, 52, args.runs),
             ]:
-                outputs = [tmp / "rust"]
+                outputs = [tmp / "previous"]
                 options = [wasm, "--backend", "x64", "-o"]
-                commands = [[args.rust_release / "wtime-aot", *options, outputs[0]]]
+                commands = [[args.release / "wtime-aot", *options, outputs[0]]]
                 for idx, build in enumerate(builds):
                     outputs.append(tmp / f"goose-{idx}")
                     compiler = ([args.installed_aot] if args.installed_aot else

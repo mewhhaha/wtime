@@ -1,50 +1,19 @@
 #!/usr/bin/env python3
-"""Replay v0.15.0's annotation tests and compare both conformance encoders."""
+"""Verify WAT acceptance, rejection and exact binary encodings."""
 
 import argparse
 import json
-import os
+import gzip
+from hashlib import sha256
 from pathlib import Path
-import re
 import subprocess
 import tempfile
 
 
-def annotations(root, target, tmp, flags=()):
-    build = subprocess.run(
-        ["cargo", "test", "--locked", "-p", "wtime-conformance", *flags, "--test", "annotations",
-         "--no-run", "--message-format=json"],
-        cwd=root, stdout=subprocess.PIPE, text=True, check=True,
-    )
-    artifacts = [json.loads(line) for line in build.stdout.splitlines()]
-    targets = {a["target"]["name"]: a for a in artifacts if a["reason"] == "compiler-artifact"}
-    library = next(Path(p) for p in targets["wtime_runtime"]["filenames"] if p.endswith(".rlib"))
-    subprocess.run([targets["annotations"]["executable"]], cwd=root, check=True, timeout=30)
-    # Keep Rust's own decoder, validator and runtime for the compile and invocation assertions.
-    replay = tmp / "annotations"
-    subprocess.run(
-        ["rustc", "--edition=2024", "--test", "tests/annotations.rs", "-L", f"dependency={library.parent}",
-         "--extern", f"wtime_runtime={library}", "-o", replay],
-        cwd=root, env={**os.environ, "CARGO_BIN_EXE_wtime-conformance": str(target)}, check=True,
-    )
-    subprocess.run([replay], cwd=root, check=True, timeout=30)
-    return Path(targets["wtime-conformance"]["executable"])
+FIXTURE = Path(__file__).resolve().parents[1] / "tests/fixtures/conformance/encodings.json.gz"
 
 
-def original_inputs(root):
-    annotation = (root / "tests/annotations.rs").read_text()
-    cli = (root / "src/cli.rs").read_text()
-    originals = re.findall(r'r#"(.*?)"#', annotation, re.S)
-    compact = re.findall(r'r#"(.*?)"#', cli.split("fn t089_case_01()")[1], re.S)
-    if len(originals) != 3 or len(compact) != 6 or 'std::fs::write(&wat, "(module)")' not in cli:
-        raise RuntimeError("Unexpected Rust WAT fixtures")
-    yield "(module)"
-    yield from originals
-    yield from compact
-
-
-def inputs(root):
-    yield from original_inputs(root)
+def inputs():
     # Compare the *encoder* outcome. Some malformed binaries (including
     # duplicate starts) must be emitted for the decoder to reject later.
     cases = Path(__file__).resolve().parents[1] / "tests/fixtures/conformance/encoder-cases.txt"
@@ -110,57 +79,22 @@ def inputs(root):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("reference", type=Path, help="Rust checkout at 2fe6f48")
     parser.add_argument("--target", type=Path, default=Path("build/wtime-conformance"))
     args = parser.parse_args()
-    root = args.reference.resolve() / "tools/wtime-conformance"
-    target = args.target.resolve(strict=True)
+    recorded = json.loads(gzip.decompress(FIXTURE.read_bytes()))
+    generated = iter(inputs())
     with tempfile.TemporaryDirectory() as directory:
-        tmp = Path(directory)
-        oracle = annotations(root, target, tmp)
-        wat = tmp / "input.wat"
-        wasm = tmp / "output.wasm"
-
-        def encode(encoder):
+        wat = Path(directory) / "input.wat"
+        wasm = wat.with_suffix(".wasm")
+        for key, source, status, stdout, stderr, digest in recorded:
+            wat.write_text(next(generated) if source is None else source)
             wasm.unlink(missing_ok=True)
-            result = subprocess.run([encoder, "encode", wat, "-o", wasm], capture_output=True, timeout=10)
-            return result.returncode, result.stdout, result.stderr, wasm.read_bytes() if wasm.exists() else None
-
-        passed = failed = 0
-        for source in inputs(root):
-            wat.write_text(source)
-            expected = encode(oracle)
-            actual = encode(target)
-            if actual != expected:
-                raise AssertionError(f"{source!r}\nRust {expected}\nGoose {actual}")
-            if expected[0]:
-                failed += 1
-            else:
-                passed += 1
-        print(f"Matched {passed} encoded modules and {failed} rejections, including output files and diagnostics")
-
-        # These directories also work with source archives without a .git directory.
-        repo = root.parents[1]
-        trees = ("crates/wtime-runtime/examples", "crates/wtime-runtime/tests",
-                 "crates/wtime-validate/tests", "examples", "tools/checks/fixtures",
-                 "tools/wtime-aot/fixtures")
-        fixtures = sorted(p for tree in trees for p in (repo / tree).rglob("*.wat"))
-        if len(fixtures) != 223:
-            raise RuntimeError(f"Expected 223 Rust WAT fixtures, found {len(fixtures)}")
-        rejected = 0
-        for fixture in fixtures:
-            wat.write_bytes(fixture.read_bytes())
-            expected = encode(oracle)
-            actual = encode(target)
-            if expected != actual:
-                details = f"Rust {expected[:3]!r}, Goose {actual[:3]!r}"
-                if expected[:3] == actual[:3]:
-                    a, b = expected[3] or b"", actual[3] or b""
-                    offset = next((i for i, pair in enumerate(zip(a, b)) if pair[0] != pair[1]), min(len(a), len(b)))
-                    details = f"first difference at byte {offset}, sizes {len(a)} and {len(b)}"
-                raise AssertionError(f"{fixture.relative_to(repo)}: {details}")
-            rejected += expected[0] != 0
-        print(f"Rust WAT fixtures matched ({len(fixtures) - rejected} encoded, {rejected} rejected)")
+            result = subprocess.run([args.target, "encode", wat, "-o", wasm], capture_output=True, timeout=10)
+            actual = (result.returncode, result.stdout.decode(), result.stderr.decode().replace(directory, "<tmp>"),
+                      sha256(wasm.read_bytes()).hexdigest() if wasm.exists() else None)
+            assert actual == (status, stdout, stderr, digest), (key, actual)
+    assert next(generated, None) is None and len(recorded) == 436
+    print(f"Matched {len(recorded)} WAT encodings and rejections")
 
 
 if __name__ == "__main__":

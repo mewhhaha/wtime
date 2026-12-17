@@ -12,3 +12,5 @@ __pycache__/
 !tests/fixtures/precompiled/*.wasm
 !tests/fixtures/component/*.wasm
 !tests/fixtures/component/async/*.wasm
+!tests/fixtures/aot/c/*.wasm
+!tests/fixtures/aot/graph_bfs.wasm

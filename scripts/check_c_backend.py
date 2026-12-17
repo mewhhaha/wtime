@@ -11,60 +11,16 @@ import struct
 import subprocess
 import tempfile
 
-from aot_library import between, call_export, check_protocol, compile_numeric, source_library_probe
+from aot_library import call_export, check_protocol, compile_numeric
 
 
-def fixtures(reference, tmp):
-    directory = reference / "tools/wtime-aot/src"
-    tests = (directory / "cgen/tests.rs").read_text()
-    helpers = (directory / "x64/tests_unit/helpers.rs").read_text()
-    pieces = [between(tests, "fn leb_u32(", "#[test]"), "mod shared {",
-              helpers[:helpers.index("pub(crate) fn spectre_bulk_and_scrub_wasm")], "}", "fn main() {",
-              'std::fs::write("semantics.wasm",sample_c_backend_wasm()).unwrap();',
-              'std::fs::write("barriers.wasm",shared::spectre_mitigations_wasm()).unwrap();']
-    drivers = {"driver": between(tests, 'r#"\n#include <stdio.h>', '"#,')[3:]}
-    # Use the actual binaries and dlopen clients from the same reference
-    # revision as the compiler. Each test has its own local variable names.
-    cases = {
-        "guard_pages": ("let build_mem_wasm", "let gen_off", {"guard0": "wasm0", "guard1": "wasm1"}),
-        "host_range_direct": ("let mut wasm", "let generated", {"host_range_var": "wasm"}),
-        "vector_v128": ("let mut wasm", "let generated", {"vec_inbounds": "wasm"}),
-    }
-    for case, (first, last, inputs) in cases.items():
-        test = tests[tests.index("fn c_backend_" + case):].split("\n#[test]", 1)[0]
-        pieces += ["{", between(test, first, last)]
-        for name, variable in inputs.items():
-            pieces.append(f'std::fs::write("{name}.wasm", {variable}).unwrap();')
-        pieces.append("}")
-        drivers[case] = between(test, 'r#"', '"#,')[3:]
-    pieces.append("}")
-    source = tmp / "builders.rs"
-    source.write_text("\n".join(pieces))
-    subprocess.run(["rustc", "--edition=2024", "-Adead_code", source, "-o", tmp / "builders"], check=True, timeout=60)
-    subprocess.run([tmp / "builders"], cwd=tmp, check=True, timeout=30)
-
-    # Keep the additional 64 round trips and two masks alongside the
-    # unchanged upstream vector driver.
-    extra = r"""
-    for (uint64_t i = 0; i < 64; i++) {
-        uint64_t val = (i * 0x0101010101010101ULL) ^ 0xdeadbeefULL;
-        if (f_call(h, (const uint8_t *)"inbounds", 8, val, &res, &trap) != 0 || res != val) return 62;
-    }
-    if (f_call(h, (const uint8_t *)"oob", 3, 0, &res, &trap) != 1 || trap != 2) return 63;
-    if (f_call(h, (const uint8_t *)"simd_ops", 8, 0x12345678ULL, &res, &trap) != 0 || res != 0x04080c11ULL) return 64;
-    if (f_call(h, (const uint8_t *)"simd_ops", 8, 0ULL, &res, &trap) != 0 || res != 0ULL) return 65;
-"""
-    vector = drivers["vector_v128"]
-    pos = vector.index("    f_drop(h);")
-    drivers["vector_extra"] = vector[:pos] + extra + vector[pos:]
-    for name, code in drivers.items():
-        driver = tmp / (name + ".c")
-        driver.write_text(code)
-        subprocess.run(["cc", "-O1", "-o", tmp / name, driver, "-ldl", "-pthread"],
+def fixtures(tmp):
+    source = Path(__file__).resolve().parents[1] / "tests/fixtures/aot/c"
+    for module in source.glob("*.wasm"):
+        shutil.copyfile(module, tmp / module.name)
+    for driver in source.glob("*.c"):
+        subprocess.run(["cc", "-O1", "-o", tmp / driver.stem, driver, "-ldl", "-pthread"],
                        check=True, timeout=60)
-    names = tmp / "names.wat"
-    names.write_text(r'(module (func (export "\01a") (export "\017") (export "a??=b") (export "éf")))')
-    subprocess.run(["wat2wasm", names, "-o", tmp / "names.wasm"], check=True, timeout=30)
 
 
 def artifact(path):
@@ -82,7 +38,7 @@ def artifact(path):
     return data
 
 
-def check(compiler, tmp, goose):
+def check(compiler, tmp):
     project = tmp / "generated"
     cache = tmp / "cache with spaces"
     common = ["--backend", "c", "--cdylib"]
@@ -111,15 +67,14 @@ def check(compiler, tmp, goose):
         if "SHSTK" not in notes:
             raise AssertionError("missing SHSTK property")
 
-    if goose:
-        # Force an object cache lookup after invalidating the final artifact.
-        old = artifact(objects[0])
-        for damaged in (objects[0], library):
-            damaged.unlink()
-            damaged.write_bytes(b"corrupt")
-        rebuilt = Path(subprocess.check_output(build, text=True, timeout=120).strip())
-        if rebuilt != library or artifact(rebuilt) != image or artifact(objects[0]) != old:
-            raise AssertionError("failed to restore a damaged object or library")
+    # Force an object cache lookup after invalidating the final artifact.
+    old = artifact(objects[0])
+    for damaged in (objects[0], library):
+        damaged.unlink()
+        damaged.write_bytes(b"corrupt")
+    rebuilt = Path(subprocess.check_output(build, text=True, timeout=120).strip())
+    if rebuilt != library or artifact(rebuilt) != image or artifact(objects[0]) != old:
+        raise AssertionError("failed to restore a damaged object or library")
 
     for enabled in (False, True):
         flags = ["--spectre-mitigations"] if enabled else []
@@ -162,14 +117,11 @@ def check(compiler, tmp, goose):
     if "+24ULL<=n1" not in hr_c and "+ 24ULL <= wt_ro_len_1" not in hr_c:
         raise AssertionError("missing direct-limit +24 host_ro range guard in generated C")
 
-    if goose:
-        # Only count direct reads from the view. A memcpy in the checked
-        # fallback is insufficient and temporary slot numbers can change.
-        for kind, width in (("sv", 16), ("su", 8)):
-            if not re.search(rf"p=m1\+[^;]+;\s*memcpy\(&{kind}\d+,p,{width}\);", hr_c):
-                raise AssertionError(f"missing direct {width}-byte host view load")
-    elif not all(op in hr_c for op in ("memcpy(&wt_span_v128, wt_ro_ptr_1", "memcpy(&tm64, wt_ro_ptr_1")):
-        raise AssertionError("missing direct vector or scalar host view load")
+    # Only count direct reads from the view. A memcpy in the checked
+    # fallback is insufficient and temporary slot numbers can change.
+    for kind, width in (("sv", 16), ("su", 8)):
+        if not re.search(rf"p=m1\+[^;]+;\s*memcpy\(&{kind}\d+,p,{width}\);", hr_c):
+            raise AssertionError(f"missing direct {width}-byte host view load")
 
     g1_def = Path(subprocess.check_output([compiler, "build", tmp / "guard1.wasm", *common, "--cache", cache], text=True, timeout=120).strip())
     g1_gp = Path(subprocess.check_output([compiler, "build", tmp / "guard1.wasm", *common, "--guard-pages", "--cache", cache], text=True, timeout=120).strip())
@@ -188,14 +140,14 @@ def check(compiler, tmp, goose):
         wasm = tmp / "vec_inbounds.wasm"
         subprocess.run([compiler, wasm, *common, *flags, "-o", vi_src_dir], check=True, timeout=60)
         vi_c = "".join(p.read_text() for p in sorted(vi_src_dir.glob("*.c")))
-        prefix = "WT_M0_" if goose else "WT_"
+        prefix = "WT_M0_"
         if any(prefix + op + "_INBOUNDS(" not in vi_c for op in ("L", "S")):
             raise AssertionError(f"missing static mem0 INBOUNDS macros in {mode} generated C")
         header = (vi_src_dir / "wtime_aot_rt.h").read_text()
         if mode == "hardened":
             if not header.startswith("#define WT_SPECTRE_MITIGATIONS 1\n") or "#define WT_GUARD_PAGES 1\n" in header:
                 raise AssertionError("wrong hardened vector build policy")
-            if goose and vi_c.count("WT_SPEC_BARRIER();") < vi_c.count("_INBOUNDS("):
+            if vi_c.count("WT_SPEC_BARRIER();") < vi_c.count("_INBOUNDS("):
                 raise AssertionError("missing barriers on hardened memory accesses")
         if "vector_size(16)" not in header:
             raise AssertionError("missing vector wt_v128 typedef in wtime_aot_rt.h")
@@ -453,25 +405,23 @@ def scalar_floats(compiler, tmp):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("reference", type=Path)
-    parser.add_argument("--oracle", type=Path, required=True)
+    parser.add_argument("--bootstrap", type=Path, required=True)
     parser.add_argument("--aot", type=Path, required=True)
     args = parser.parse_args()
-    for compiler in (args.oracle, args.aot):
+    for compiler in (args.bootstrap, args.aot):
         with tempfile.TemporaryDirectory() as work:
             tmp = Path(work)
             check_tables(compiler.resolve(), tmp)
             numeric = scalar_floats(compiler.resolve(), tmp)
-            if compiler == args.oracle:
+            if compiler == args.bootstrap:
                 expected = numeric
             else:
                 for key, result in numeric.items():
                     if result != expected[key]:
                         raise AssertionError((key, result, expected[key]))
                 print(f"C scalar floats matched {len(numeric)} results and traps")
-            fixtures(args.reference, tmp)
-            check(compiler.resolve(), tmp, compiler == args.aot)
-            source_library_probe(tmp, compiler.resolve(), "c", args.reference.resolve(), compiler == args.aot)
+            fixtures(tmp)
+            check(compiler.resolve(), tmp)
             if compiler == args.aot:
                 check_workers(compiler.resolve(), tmp)
                 with tempfile.TemporaryDirectory() as work:

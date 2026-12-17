@@ -12,7 +12,6 @@ let REENTER = "--wt-inner\x00";
 let DIRECT = "--wt-direct\x00";
 let BUILD = "build\x00";
 let LIMIT = "--time-limit\x00";
-let TRAIN = "--train\x00";
 let BACKEND = "--backend\x00";
 let X64_NAME = "x64\x00";
 let AARCH64_NAME = "aarch64\x00";
@@ -56,9 +55,7 @@ fn linux_x64_entry(data: u64, old: u64, compiler: bool, out: u8[>..]&) {
         x64_mov_ri64(a,RAX,old);
         a.code.push(0xff); a.code.push(0xe0); // jmp rax
 
-        // Route native x64/aarch64 `build` runs (without --time-limit or --train)
-        // directly into the compiler; fall back to the embedded launcher for C,
-        // Rust, default backend, --train, or externally supervised --time-limit runs.
+        // Route native x64/aarch64 `build` runs without --time-limit directly.
         x64_bind(a,check_build);
         x64_cmp_cstr(a,RCX,BUILD,scan_init);
         x64_xor_rr(a,false,RSI,RSI); // native = 0
@@ -71,10 +68,6 @@ fn linux_x64_entry(data: u64, old: u64, compiler: bool, out: u8[>..]&) {
         x64_cmp_cstr(a,RCX,LIMIT,not_limit);
         x64_jmp(a,shell);
         x64_bind(a,not_limit);
-        let not_train = x64_new_label(a);
-        x64_cmp_cstr(a,RCX,TRAIN,not_train);
-        x64_jmp(a,shell);
-        x64_bind(a,not_train);
         let not_backend = x64_new_label(a);
         x64_cmp_cstr(a,RCX,BACKEND,not_backend);
         x64_add_ri(a,true,RDX,8);
@@ -92,8 +85,8 @@ fn linux_x64_entry(data: u64, old: u64, compiler: bool, out: u8[>..]&) {
         x64_jmp(a,build_next);
         x64_bind(a,not_backend);
         // Skip values of value-taking `build` options so a path or name cannot spoof --backend.
-        let value_flags: const u8[:][9] = [
-            "--cache\x00", "--toolchain\x00", "--module-path\x00", "--rt\x00",
+        let value_flags: const u8[:][6] = [
+            "--cache\x00",
             "--jobs\x00", "--target-cpu\x00", "--pgo-gen\x00", "--pgo-use\x00", "--c-opt\x00",
         ];
         for flag in value_flags {

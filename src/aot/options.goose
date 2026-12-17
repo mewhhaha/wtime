@@ -8,9 +8,9 @@ import decode.module;
 import aot.library;
 
 let AOT_USAGE: const u8[:] =
-    "usage: wtime-aot module.wasm -o out [--name NAME] [--rt PATH] [--module-path PATH] [--flat-memory64] [--cdylib] [--backend rust|c|x64|aarch64] [--baseline] [--guard-pages] [--spectre-mitigations] [--opt-size] [--debug-info] [--pgo-gen PATH | --pgo-use PATH] [--c-opt auto|O2|O1|O0] [--target-cpu NAME] [--jobs N] [--time-limit SECONDS]\n       wtime-aot build module.wasm --cache DIR [--toolchain NAME] [--module-path NAME] [--rt PATH] [--jobs N] [--time-limit SECONDS] [--target-cpu NAME] [--cdylib] [--backend rust|c|x64|aarch64] [--baseline [--incremental]] [--guard-pages] [--spectre-mitigations] [--pgo-gen PATH | --pgo-use PATH] [--c-opt auto|O2|O1|O0] [--train PROGRAM-ARGUMENTS...]\n";
+    "usage: wtime-aot module.wasm -o out [--cdylib] [--backend x64|aarch64|c] [--baseline] [--guard-pages] [--spectre-mitigations] [--opt-size] [--debug-info] [--pgo-gen PATH | --pgo-use PATH] [--c-opt auto|O2|O1|O0] [--target-cpu NAME] [--jobs N] [--time-limit SECONDS]\n       wtime-aot build module.wasm --cache DIR [--jobs N] [--time-limit SECONDS] [--target-cpu NAME] [--cdylib] [--backend x64|aarch64|c] [--baseline [--incremental]] [--guard-pages] [--spectre-mitigations] [--pgo-gen PATH | --pgo-use PATH] [--c-opt auto|O2|O1|O0]\n";
 let BUILD_USAGE: const u8[:] =
-    "usage: wtime-aot build module.wasm --cache DIR [--toolchain NAME] [--module-path NAME] [--rt PATH] [--jobs N] [--time-limit SECONDS] [--target-cpu NAME] [--cdylib] [--backend rust|c|x64|aarch64] [--baseline [--incremental]] [--guard-pages] [--spectre-mitigations] [--pgo-gen PATH | --pgo-use PATH] [--c-opt auto|O2|O1|O0] [--train PROGRAM-ARGUMENTS...]\n";
+    "usage: wtime-aot build module.wasm --cache DIR [--jobs N] [--time-limit SECONDS] [--target-cpu NAME] [--cdylib] [--backend x64|aarch64|c] [--baseline [--incremental]] [--guard-pages] [--spectre-mitigations] [--pgo-gen PATH | --pgo-use PATH] [--c-opt auto|O2|O1|O0]\n";
 
 // Keep argument indices instead of joining paths and flags into a command
 // string. The launcher can recover values verbatim, including newlines.
@@ -20,22 +20,16 @@ root struct Options {
     input: i64 = 0,
     output: i64 = 0,
     cache: i64 = 0,
-    rt: i64 = 0,
-    name: i64 = 0,
-    module_path: i64 = 0,
     init: i64 = 0,
     cpu: i64 = 0,
     limit: i64 = 0,
     budget_ns: i64 = 3600000000000,
     jobs: i64 = 0,
-    toolchain: i64 = 0,
     generate: i64 = 0,
     profile: i64 = 0,
-    train: i64 = 0,
     cdylib: bool = false,
     guards: bool = false,
     spectre: bool = false,
-    flat: bool = false,
     baseline: bool = false,
     incremental: bool = false,
     debug: bool = false,
@@ -80,7 +74,6 @@ fn option_quote(out: u8[>..]&, value: const u8[:]) {
 }
 
 fn backend_label(name: const u8[:]) -> const u8[:] {
-    if name=="rust" { return "Rust"; }
     if name=="x64" { return "X64"; }
     if name=="aarch64" { return "Aarch64"; }
     return "C";
@@ -106,10 +99,10 @@ fn job_count(s: const u8[:]) -> bool {
     return first<s.len;
 }
 
-fn parse_options(argv: u8[:][:], start: i64, o: Options&) {
+fn parse_options(argv: u8[:][:], start: i64, o: Options&, default_backend: const u8[:]) {
     let build=start<argv.len && argv[start]=="build";
     o.build=build;
-    o.backend.append("rust");
+    o.backend.append(default_backend);
     var i=start;
     if build { i+=1; }
     while i<argv.len {
@@ -120,16 +113,14 @@ fn parse_options(argv: u8[:][:], start: i64, o: Options&) {
         if a=="--baseline" { o.baseline=true; continue; }
         if a=="--guard-pages" { o.guards=true; continue; }
         if a=="--spectre-mitigations" { o.spectre=true; continue; }
-        if !build && a=="--flat-memory64" { o.flat=true; continue; }
         if !build && a=="--debug-info" { o.debug=true; continue; }
         if !build && a=="--opt-size" { o.small=true; continue; }
         if build && a=="--incremental" { o.incremental=true; continue; }
-        if build && a=="--train" { o.train=i; break; }
         if o.input==0 && (a.len==0 || a[0]!='-') { o.input=i-1; continue; }
         let common=a=="--target-cpu" || a=="--jobs" || a=="--time-limit" || a=="--backend" ||
-            a=="--pgo-gen" || a=="--pgo-use" || a=="--rt" || a=="--module-path" || a=="--c-opt";
-        let specific=if build { a=="--cache" || a=="--toolchain" }
-            else { a=="-o" || a=="--name" || a=="--init-export" };
+            a=="--pgo-gen" || a=="--pgo-use" || a=="--c-opt";
+        let specific=if build { a=="--cache" }
+            else { a=="-o" || a=="--init-export" };
         if !common && !specific { bad_syntax(build,"unrecognized argument ",a); }
         if i==argv.len {
             if build || a=="--c-opt" { bad_syntax(build,a," needs a value"); }
@@ -141,14 +132,11 @@ fn parse_options(argv: u8[:][:], start: i64, o: Options&) {
             if a=="--pgo-use" { bad_syntax(false,"--pgo-use needs a WTPGO1 profile path"); }
             if a=="--init-export" { option_error(false,1,"missing --init-export name"); }
             if a=="-o" { o.output=0; }
-            if a=="--name" { o.name=0; }
-            if a=="--rt" { o.rt=0; }
-            if a=="--module-path" { o.module_path=0; }
             break;
         }
         let v=argv[i];
         if a=="--backend" {
-            if v!="rust" && v!="x64" && v!="aarch64" && v!="c" {
+            if v!="x64" && v!="aarch64" && v!="c" {
                 var msg: u8[>..]=[];
                 msg.append("invalid --backend ");
                 if !build { msg.append("Some("); }
@@ -193,18 +181,11 @@ fn parse_options(argv: u8[:][:], start: i64, o: Options&) {
         } else if a=="--init-export" {
             if v.len==0 { option_error(false,1,"missing --init-export name"); }
             o.init=i;
-        } else if a=="--name" { o.name=i; }
-        else if a=="--rt" { o.rt=i; }
-        else if a=="--module-path" { o.module_path=i; }
-        else if a=="--cache" { o.cache=i; }
-        else if a=="--toolchain" { o.toolchain=i; }
+        } else if a=="--cache" { o.cache=i; }
         else if a=="-o" { o.output=i; }
         i+=1;
     }
     let native=o.backend=="x64" || o.backend=="aarch64";
-    if o.spectre && o.backend=="rust" {
-        option_error(build,2,"--spectre-mitigations requires hardware speculation barriers, which safe Rust cannot emit; use --backend x64, --backend aarch64, or --backend c");
-    }
     if o.incremental && (!o.baseline || o.generate>0 || o.profile>0 || o.spectre) {
         option_error(build,2,"--incremental requires --baseline without PGO or Spectre mitigations");
     }
@@ -239,19 +220,13 @@ fn check_target(o: const Options&) {
         format(msg,"--c-opt is only supported with --backend c (got ",backend_label(o.backend),")");
         option_error(true,1,msg);
     }
-    if o.flat && o.backend!="rust" { option_error(false,2,"--flat-memory64 is only supported with --backend rust"); }
-    if o.train!=0 && o.backend!="rust" {
-        var msg: u8[>..]=[];
-        format(msg,"--train is not supported with --backend ",backend_label(o.backend));
-        option_error(true,1,msg);
-    }
     if o.init!=0 && (o.backend!="x64" || !o.cdylib) { option_error(false,1,"--init-export requires --backend x64 --cdylib"); }
 }
 
 fn launcher_plan(o: const Options&) {
     var msg: u8[>..]=[];
-    format(msg,"plan ",o.backend," ",if o.cdylib { 1 } else { 0 }," ",o.input-1," ",o.cache-1," ",o.rt-1,
-           " ",o.cpu-1," ",o.jobs-1," ",o.limit-1," ",o.toolchain-1," ",o.train-1," ",o.output-1);
+    format(msg,"plan ",o.backend," ",o.input-1," ",o.cache-1," ",
+           " ",o.cpu-1," ",o.jobs-1," ",o.limit-1," ",o.output-1);
     msg.push(' ');
     duration_text(msg,o.budget_ns);
     write_stdout(msg);
@@ -380,7 +355,6 @@ fn needs_continuation_host(m: const wdec::Module&) -> bool {
     return m.saw_cont_op;
 }
 
-// Rust shares the x64 admission pass (including its error prefix) with AArch64.
 fn check_native_module(o: const Options&, m: const wdec::Module&) {
     for imp in m.imports {
         if imp.kind == wdec::ImportKindTag.Func { continue; }
@@ -425,7 +399,7 @@ fn callback_error(o: const Options&, m: const wdec::Module&, msg: u8[>..]&) -> b
     let native=o.backend=="x64" || o.backend=="aarch64";
     for imp in m.imports {
         if imp.kind!=wdec::ImportKindTag.Func && imp.kind!=wdec::ImportKindTag.ExactFunc { continue; }
-        let problem=callback_mismatch(m,imp,o.backend=="rust");
+        let problem=callback_mismatch(m,imp);
         if problem.len==0 { continue; }
         if native { msg.append("x64: "); }
         msg.append("cdylib import ");

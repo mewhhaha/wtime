@@ -109,9 +109,9 @@ fn main() {
     expect(wrt::capture_host_roots(eng,m,s,[big],data),"capture");
     check(write_file(argv[1],data),"write snapshot");
     restore(data,false);
-    var rust: u8[>..] = [];
-    check(read_file(argv[2],rust),"read snapshot");
-    restore(rust,false);
+    var recorded: u8[>..] = [];
+    check(read_file(argv[2],recorded),"read snapshot");
+    restore(recorded,false);
     let cycle,lookup = wrt::root_ref(s,owned);
     expect(lookup,"self reference");
     expect(wrt::host_set_field(eng,s,owned,0,wtype::val_ref(cycle)),"self cycle");
@@ -120,9 +120,9 @@ fn main() {
     expect(wrt::capture_host_roots(eng,m,s,[big,owned],graph),"capture graph");
     restore(graph,true);
     check(write_file(argv[3],graph),"write graph");
-    var rust_graph: u8[>..] = [];
-    check(read_file(argv[4],rust_graph),"read graph");
-    restore(rust_graph,true);
+    var recorded_graph: u8[>..] = [];
+    check(read_file(argv[4],recorded_graph),"read graph");
+    restore(recorded_graph,true);
 
     var empty = wrt::Store {};
     wrt::store_init(empty,eng);

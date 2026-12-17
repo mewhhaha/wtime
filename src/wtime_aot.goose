@@ -24,7 +24,6 @@ import aot.x64_parallel;
 import aot.library;
 import aot.a64_codegen;
 import aot.c_codegen;
-import aot.rust_codegen;
 
 let PROCESS_SUPPORT = embed_file("process.wasm");
 let NUMBER_SUPPORT = embed_file("numbers.wasm");
@@ -230,7 +229,6 @@ fn run_aot_compile(
     cache_key: const u8[:] = "",
 ) {
     let cdylib = options.cdylib;
-    let flat = options.flat;
     let guards = options.guards;
     let spectre = options.spectre;
     var c_opt = c_opt_in;
@@ -385,7 +383,7 @@ fn run_aot_compile(
                 c_opt='2';
                 for body in m.bodies { if body.insns_len>=3000 { c_opt='1'; break; } }
             }
-            if tools { wbuild::finish(tools,options,argv,cpu,c_opt,out_path,start); exit(0); }
+            if tools { wbuild::finish(tools,options,cpu,c_opt,out_path,start); exit(0); }
             var reply: u8[>..]=[];
             reply.append("cc ");
             reply.push(c_opt);
@@ -394,53 +392,8 @@ fn run_aot_compile(
             write_stdout(reply);
         }
         exit(0);
-    } else if backend == "rust" {
-        if options.train!=0 && cdylib { waot::option_error(true,1,"--train requires an executable guest"); }
-        var rust_name: u8[>..] = [];
-        if options.name != 0 { rust_name.append(argv[options.name]); }
-        var rt: u8[>..] = [];
-        if tools { rt.append(tools.runtime); }
-        else if options.rt != 0 {
-            let path = argv[options.rt];
-            if path.len > 0 && path[0] != '/' && env("PWD", rt) && rt.len > 0 { rt.push('/'); }
-            rt.append(path);
-        }
-        var module_path: u8[>..] = [];
-        if options.module_path != 0 { module_path.append(argv[options.module_path]); }
-        else {
-            var base: i64 = 0;
-            if is_build {
-                for b, i in input_path { if b == '/' || b == wpath::SEPARATOR { base = i + 1; } }
-            }
-            module_path.append(input_path[base..]);
-        }
-        var dir: u8[>..]=[];
-        if is_build {
-            if tools { dir.append(tools.stage); }
-            else if !env("WTIME_RUST_STAGE",dir) || dir.len==0 { fail_aot(1,"missing Rust staging directory"); }
-            rust_name.clear();
-            rust_name.append("aot-guest");
-        } else { dir.append(out_path); }
-        ce=waot::compile_rust(m,cdylib,input_path,rust_name,dir,module_path,rt,flat,start,options.budget_ns);
-        if !wtype::err_is_ok(ce) {
-            if is_build {
-                if tools { wbuild::cleanup(tools); }
-                var msg: u8[>..]=[];
-                format(msg,"wtime-aot build: ",ce.msg,"\n");
-                write_stderr(msg);
-                exit(1);
-            }
-            fail_aot(1,ce.msg);
-        }
-        if is_build {
-            if tools { wbuild::finish(tools,options,argv,cpu,c_opt,out_path,start); exit(0); }
-            var reply: u8[>..]=[];
-            format(reply,"rust ",out_path);
-            write_stdout(reply);
-        }
-        exit(0);
     } else {
-        fail_aot(1, "backend must be x64, aarch64, c, or rust");
+        fail_aot(1, "backend must be x64, aarch64, or c");
     }
     if !wtype::err_is_ok(ce) {
         if native && ce.kind == wtype::ErrorKind.Link { fail_aot(4,ce.msg); }
@@ -497,7 +450,6 @@ fn run_with_cache(
     pgo: waot::Pgo&?,
 ) {
     let cdylib = options.cdylib;
-    let flat = options.flat;
     let guards = options.guards;
     let spectre = options.spectre;
     var cache_dir: u8[>..] = [];
@@ -535,7 +487,7 @@ fn run_with_cache(
         if !cdylib { "/25/" } else if spectre { "/22/" } else { "/21/" }
     } else if backend == "c" && spectre { "/9/" } else { "/8/" };
     format(tag, WTIME_AOT_VERSION, revision, backend, "/", profile, "/", cdylib,
-        "/", guards, "/", spectre, "/", flat, "/", init_export.len, "/", init_export, "/");
+        "/", guards, "/", spectre, "/false/", init_export.len, "/", init_export, "/");
     if backend == "x64" && cdylib {
         tag.append(if direct_exports() { "direct/" } else { "protocol/" });
     }
@@ -547,10 +499,9 @@ fn run_with_cache(
         format(tag, false, "/0//", profile_data.len, "/");
     }
     var driver = wbuild::Toolchain {};
-    let desktop = wpath::DESKTOP && (backend=="c" || backend=="rust");
+    let desktop = wpath::DESKTOP && backend=="c";
     if desktop {
-        if options.train!=0 && cdylib { waot::option_error(true,1,"--train requires an executable guest"); }
-        wbuild::identify(driver,options,argv,cache_dir,cpu,start);
+        wbuild::identify(driver,options,cache_dir,cpu,start);
         tag.append(AOT_ID);
     }
     if backend=="c" {
@@ -562,30 +513,7 @@ fn run_with_cache(
         tag.push(c_opt);
         format(tag,"/",cpu.len,"/",cpu,"/",toolchain.len,"/",toolchain,"/");
     }
-    if backend=="rust" {
-        if options.train!=0 && cdylib { waot::option_error(true,1,"--train requires an executable guest"); }
-        var rt_tmp: u8[>..] = [];
-        if options.rt!=0 {
-            let path=argv[options.rt];
-            if path.len>0 && path[0]!='/' && env("PWD",rt_tmp) && rt_tmp.len>0 { rt_tmp.push('/'); }
-            rt_tmp.append(path);
-        }
-        var mp_tmp: u8[>..] = [];
-        if options.module_path!=0 { mp_tmp.append(argv[options.module_path]); }
-        else {
-            var base: i64=0;
-            for b,i in input_path { if b=='/' || b==wpath::SEPARATOR { base=i+1; } }
-            mp_tmp.append(input_path[base..]);
-        }
-        var toolchain: u8[>..]=[];
-        if desktop { toolchain.append(driver.identity); }
-        else if !launcher || !env("WTIME_RUST_TOOLCHAIN",toolchain) || toolchain.len==0 {
-            fail_aot(1,"Rust builds require the wtime-aot launcher and a Rust compiler");
-        }
-        format(tag,"/",cpu.len,"/",cpu,"/",toolchain.len,"/",toolchain,"/");
-        if !cdylib { format(tag,mp_tmp.len,"/",mp_tmp,"/",rt_tmp.len,"/",rt_tmp,"/"); }
-    }
-    if backend == "x64" || (backend == "rust" && !desktop) { tag.append(AOT_ID); }
+    if backend == "x64" { tag.append(AOT_ID); }
     if backend == "x64" && options.baseline {
         tag.append(if options.incremental { "/baseline-inc/" } else { "/baseline/" });
     }
@@ -598,8 +526,7 @@ fn run_with_cache(
     build_out_path.push(wpath::SEPARATOR);
     build_out_path.append(key);
     let artifact_name: const u8[:] = if cdylib { "library.so" } else { "program" };
-    let training = desktop && options.train != 0;
-    if !native_cache && !training && !make_dir(build_out_path) {
+    if !native_cache && !make_dir(build_out_path) {
         if desktop { wbuild::cleanup(driver); }
         fail_aot(1,"failed to create cache entry");
     }
@@ -622,7 +549,7 @@ fn run_with_cache(
                 exit(0);
             }
         }
-    } else if !training && !(launcher && env("WTIME_CACHE_REFRESH",refresh)) && waot::cache_hit(build_out_path) {
+    } else if !(launcher && env("WTIME_CACHE_REFRESH",refresh)) && waot::cache_hit(build_out_path) {
         if desktop { wbuild::cleanup(driver); }
         waot::check_time(options,start);
         if launcher { write_stdout("hit "); write_stdout(build_out_path); }
@@ -678,7 +605,7 @@ fn main() {
     let plan=argv.len>1 && argv[1]=="--host-plan";
     let launcher=argv.len>1 && argv[1]=="--host-publish";
     var options=waot::Options {};
-    waot::parse_options(argv,if direct || launcher || plan { 2 } else { 1 },options);
+    waot::parse_options(argv,if direct || launcher || plan { 2 } else { 1 },options,wbuild::DEFAULT_BACKEND);
     let is_build=options.build;
     if options.profile == 0 {
         waot::check_target(options);

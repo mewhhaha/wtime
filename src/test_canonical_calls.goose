@@ -512,7 +512,7 @@ fn check_model(allocator: const u8[:], snapshot: const u8[:]) {
     let bad = wcomp::lower_flat(eng, s, inst, opts, nums, list, slots, depth, unexpected);
     let marker, _ = wrt::mem_load_u32(s, mem.addr, 0);
     check(bad.kind == wcomp::ComponentErrorKind.CanonicalAbi && marker == 0xefbeadde, "allocator wraparound");
-    print("matched Rust memory, 30 typed slots and 15 rejected inputs");
+    print("matched recorded memory, 30 typed slots and 15 rejected inputs");
 }
 
 fn main() {

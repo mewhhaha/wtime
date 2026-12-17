@@ -1,4 +1,4 @@
-"""Replay v070_integration.rs P2 and P3 h2c requests with Node's HTTP/2 client."""
+"""Replay v070_integration P2 and P3 h2c requests with Node's HTTP/2 client."""
 import argparse
 from pathlib import Path
 import re
@@ -272,13 +272,10 @@ def check_disabled(runner: Path):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--runner", type=Path, default=ROOT / "build/wtime-run")
-    parser.add_argument("--oracle", type=Path)
     args = parser.parse_args()
-    for tool in (args.oracle, args.runner):
-        if tool:
-            for version in (2, 3):
-                check(tool, version)
-            check_extra(tool)
-            check_overlap(tool)
-            check_windows(tool)
-            check_disabled(tool)
+    for version in (2, 3):
+        check(args.runner, version)
+    check_extra(args.runner)
+    check_overlap(args.runner)
+    check_windows(args.runner)
+    check_disabled(args.runner)

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check parallel body validation against the original Rust tests and CLI."""
+"""Check parallel body validation with recorded validator cases and the CLI."""
 import argparse
 from pathlib import Path
 import subprocess
@@ -64,7 +64,7 @@ def cases():
     yield "data-count", module(bodies, tail=b"\x0b\x04\x01\x01\x01\x00"), 2
 
 
-def compare(tmp, rust, goose):
+def compare(tmp, goose):
     count = 0
 
     def check(args, status, data=None):
@@ -74,9 +74,9 @@ def compare(tmp, rust, goose):
             p = subprocess.run([exe, *args], input=data, capture_output=True, timeout=120)
             return p.returncode, p.stdout, p.stderr
 
-        expected, actual = run(rust), run(goose)
-        if expected[0] != status or actual != expected:
-            raise AssertionError(f"{args} expected status {status}, Rust {expected}, Goose {actual}")
+        actual = run(goose)
+        if actual[0] != status:
+            raise AssertionError(f"{args} expected status {status}, Goose {actual}")
         count += 1
 
     for label, blob, status in cases():
@@ -105,31 +105,20 @@ def compare(tmp, rust, goose):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("reference", type=Path)
     parser.add_argument("--build", type=Path, default=ROOT / "build")
     parser.add_argument("--goosew")
     parser.add_argument("--wtime-aot")
     args = parser.parse_args()
-    root = args.reference.resolve()
-    for package, name, count in (("wtime-types", "parallel::tests::", 1),
-                                 ("wtime-validate", "parallel_bodies", 2)):
-        p = subprocess.run(["cargo", "test", "--locked", "-p", package, "--lib", name],
-                           cwd=root, stdout=subprocess.PIPE, text=True, check=True)
-        print(p.stdout, end="")
-        if f"{count} passed; 0 failed; 0 ignored;" not in p.stdout:
-            raise AssertionError(f"unexpected number of Rust tests in {package}")
     with tempfile.TemporaryDirectory() as directory:
         tmp = Path(directory)
         goosew = build.find_goosew(args.goosew)
         bootstrap = build.find_prev_wtime_aot(args.wtime_aot)
-        harness = build_linux_test(tmp, "parallel", goosew, bootstrap, parallel=True)
-        subprocess.run([harness, "--"], check=True, timeout=30)
-        # Run the recorded one- and four-thread Rust validator inputs
+        # Run the recorded one- and four-thread validator inputs
         # through a native host in addition to the portable bootstrap.
         frontend = build_linux_test(tmp, "frontend", goosew, bootstrap, parallel=True)
         subprocess.run([sys.executable, "-B", ROOT / "scripts/check_frontend.py",
                         "--harness", frontend], check=True)
-        compare(tmp, root / "target/debug/wtime-cli", args.build / "wtime-cli")
+        compare(tmp, args.build / "wtime-cli")
 
 
 if __name__ == "__main__":

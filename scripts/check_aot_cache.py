@@ -1,4 +1,4 @@
-"""Replay the two build.rs tests through each compiler's Linux CLI."""
+"""Replay cache recovery tests through each compiler's Linux CLI."""
 import argparse
 import os
 from pathlib import Path
@@ -24,7 +24,7 @@ def inputs(compilers, root):
     fifo = root / "input.wasm"
     os.mkfifo(fifo)
     count = 0
-    for backend in ("x64", "aarch64", "c", "rust"):
+    for backend in ("x64", "aarch64", "c"):
         native = backend in ("x64", "aarch64")
         large = root / "oversized.wasm"
         # Sparse file, one byte beyond the corresponding allocation limit.
@@ -70,7 +70,7 @@ def descriptor_inputs(compilers, root, module):
 
 def outputs(compiler, root, module):
     cache = Path("nested") / "cache with spaces"
-    for backend in ("x64", "aarch64", "c", "rust"):
+    for backend in ("x64", "aarch64", "c"):
         flags = ["--backend", backend, "--cdylib"] if backend in ("aarch64", "c") else ["--backend", backend]
         cmd = [compiler, "build", module, *flags, "--cache", cache]
 
@@ -120,10 +120,10 @@ def outputs(compiler, root, module):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--oracle", type=Path, required=True)
+    parser.add_argument("--bootstrap", type=Path, required=True)
     parser.add_argument("--aot", type=Path, required=True)
     args = parser.parse_args()
-    compilers = args.oracle.resolve(), args.aot.resolve()
+    compilers = args.bootstrap.resolve(), args.aot.resolve()
     with tempfile.TemporaryDirectory() as work:
         root = Path(work).resolve()
         inputs(compilers, root)

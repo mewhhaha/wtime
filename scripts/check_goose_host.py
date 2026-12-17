@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
-"""Replay direct Goose host invocations against a default-feature Rust wtime-goose."""
+"""Replay direct Goose host invocations against recorded results."""
 import argparse
+import base64
+from check_runtime import load
 import json
 import os
 from pathlib import Path
@@ -26,8 +28,8 @@ def large_module():
 
 
 def main() -> None:
+    recorded = load("goose_host")
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--oracle", type=Path, required=True)
     parser.add_argument("--build", type=Path, default=Path("build"))
     args = parser.parse_args()
     programs = {
@@ -106,18 +108,11 @@ def main() -> None:
                     assert timing["compile_instantiate_ns"] + timing["start_function_ns"] == total
                 timing = {k: type(v).__name__ if k.endswith("_ns") else v for k, v in timing.items()}
             return out.returncode, out.stdout, out.stderr, timing
-        passed = 0
-        for argv in cases:
-            expected, actual = [run(exe, argv) for exe in (args.oracle, args.build / "wtime-goose")]
-            if argv == ["large"] and expected != (0, b"", b"", None):
-                raise RuntimeError(f"Rust rejected large module: {expected}")
-            if expected != actual:
-                print(argv, expected[:3], actual[:3], "timing differs" if expected[3] != actual[3] else "")
-            else:
-                passed += 1
-        print(f"Matched {passed}/{len(cases)} direct Goose host cases")
-        if passed != len(cases):
-            raise SystemExit(1)
+        for argv, (code, out, err, timing) in zip(cases, recorded, strict=True):
+            expected = code, base64.b64decode(out), base64.b64decode(err), timing
+            actual = run(args.build / "wtime-goose", argv)
+            assert actual == expected, (argv, actual, expected)
+        print(f"Matched {len(cases)} direct Goose host cases")
 
 
 if __name__ == "__main__":

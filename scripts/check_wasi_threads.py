@@ -1,4 +1,4 @@
-"""Check shared-memory WASI command behavior against the Rust launcher."""
+"""Check shared-memory WASI command behavior against expected command results."""
 import argparse
 from pathlib import Path
 import subprocess
@@ -211,10 +211,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--runner", type=Path, default=Path("build/wtime-run"))
     parser.add_argument("--conf", type=Path, default=Path("build/wtime-conformance"))
-    parser.add_argument("--oracle", type=Path)
     parser.add_argument("--images", action="store_true", help="replay each command with each compiler's image")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as td:
-        tools = [args.oracle, args.runner] if args.oracle else [args.runner]
+        tools = [args.runner]
         for tool in tools:
             check(tool, args.conf, Path(td), tools if args.images else ())

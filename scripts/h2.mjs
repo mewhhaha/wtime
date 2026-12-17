@@ -1,4 +1,4 @@
-// Exercise the original Preview 2 and Preview 3 components from v070_integration.rs
+// Exercise the original Preview 2 and Preview 3 components from v070 integration tests
 // with an independent HTTP/2 client and multiple requests on one TCP connection.
 import assert from 'node:assert/strict';
 import { once } from 'node:events';

@@ -7,7 +7,7 @@ import re
 import subprocess
 
 from check_native_arrays import action
-from check_native_scalars import ROOT, bindings, invoke, message
+from check_native_scalars import ROOT, invoke, message
 
 
 def locked(cache, name):
@@ -138,22 +138,9 @@ def goose_store(lib, case, images, call=invoke):
             lib.wtime_instance_delete(inst)
         lib.wtime_store_delete(store)
         lib.wtime_engine_delete(engine)
-    expected = {"type-subtyping": (46, 7, 8, 29), "i31": (7, 2, 0, 65), "i31-rust": (6, 1, 0, 62),
+    expected = {"type-subtyping": (46, 7, 8, 29), "i31": (7, 2, 0, 65),
                 "global-links": (4, 3, 2, 3)}
     got = len(instances), linked, rejected, calls
     if got != expected[case.stem]:
         raise RuntimeError((got, expected[case.stem]))
     print(f"Goose Store passed {calls}/{calls} {case.stem} calls, {linked} links and {rejected} incompatible imports")
-
-
-def rust_subset(case):
-    # The reference compiler cannot lower the table initializer on line
-    # 128. Only omit this module for its own images, never for Goose.
-    commands = json.loads(case.read_text())["commands"]
-    at = next(i for i, cmd in enumerate(commands) if cmd["line"] == 128)
-    if [cmd["type"] for cmd in commands[at:at+5]] != ["module"] + ["assert_return"]*3 + ["module"]:
-        raise ValueError("unexpected i31 module boundary")
-    del commands[at:at+4]
-    subset = case.with_name("i31-rust.json")
-    subset.write_text(json.dumps({"commands": commands}))
-    return subset

@@ -1,4 +1,4 @@
-"""Check all per-file counts against the pinned Rust decoded runner."""
+"""Check all per-file counts against the frozen baseline."""
 import hashlib
 import json
 from pathlib import Path
@@ -8,10 +8,10 @@ SUITES = {"mvp": "mvp", "core3": "stable-core", "phase3": "all-phase3-core", "in
 
 
 def verify(reports):
-    baseline = json.loads((ROOT / "tests/fixtures/conformance/rust-counts.json").read_bytes())
+    baseline = json.loads((ROOT / "tests/fixtures/conformance/counts.json").read_bytes())
     lock = (ROOT / "docs/architecture/corpus-lock.json").read_bytes()
     if hashlib.sha256(lock).hexdigest() != baseline["lock_sha256"]:
-        raise ValueError("Corpus lock differs from the Rust reference")
+        raise ValueError("Corpus lock differs from the reference")
     suites = json.loads(lock)["suites"]
     for suite, profile in SUITES.items():
         report = reports[suite]
@@ -24,7 +24,7 @@ def verify(reports):
             actual = row.get("passed"), row.get("compatibility")
             if not row["ok"] or actual != expected:
                 raise ValueError(f"{suite} {path} expected {expected}, got {actual}, ok={row['ok']}")
-        print(f"{suite} matched {len(report['results'])} files against Rust {baseline['rust_revision'][:7]}")
+        print(f"{suite} matched {len(report['results'])} files against {baseline['revision'][:7]}")
 
 
 if __name__ == "__main__":

@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Check conformance report output with an optional default Rust v0.15.0 runner."""
+"""Check conformance report output against frozen expected reports."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 import json
 from pathlib import Path
-import re
+import gzip
 import shlex
 import subprocess
 import tempfile
@@ -20,42 +20,51 @@ SUITES = [
 ]
 
 
-def original_scripts(root):
-    """Extract the WAST inputs embedded in the v0.15.0 script tests."""
-    src = (root / "tools/wtime-conformance/src/script.rs").read_text()
-    wide = re.search(r'const WIDE: &str = r#"(.*?)"#;', src)[1]
-    cases = []
-    for name, body in re.findall(r'\n    fn (t\d+_\w+)\(\) \{(.*?)\n    \}', src, re.S):
-        if name == "t135_case_02":
-            # Requires the 10 ms library watchdog exercised by test_workers.
-            continue
-        if name == "t013_case_01":
-            profile = "stable-core"
-        elif name.startswith(("t012_", "t034_")) or name in ("t013_case_02", "t013_case_03"):
-            profile = "mvp"
-        else:
-            profile = "all-phase3-core"
-        for raw, quoted in re.findall(r'r#"(.*?)"#|("(?:[^"\\]|\\.)*")', body, re.S):
-            script = raw or json.loads(quoted)
-            if script.startswith(("(", "{WIDE}")):
-                cases.append((name, profile, script.replace("{WIDE}", wide)))
-        if name == "t013_thread_shared_memory":
-            script = (root / "tests/fixtures/conformance/thread.wast").read_text()
-            cases.append((name, profile, script))
-    assert len(cases) == 25 and len({name for name, _, _ in cases}) == 19
-    return cases
+FIXTURES = ROOT / "tests/fixtures/conformance"
+
+
+def frozen_reports(run, digest, include_cases=False, wine=False):
+    """Check status, diagnostics and every portable field from the recorded reports."""
+    expected = json.loads(gzip.decompress((FIXTURES / "reports.json.gz").read_bytes()))
+    scripts = json.loads((FIXTURES / "originals.json").read_bytes())
+    if include_cases:
+        cases = (FIXTURES / "report-cases.txt").read_text().splitlines()
+        scripts.extend((f"case-{i}", "stable-core", text) for i, text in enumerate(cases))
+    with tempfile.TemporaryDirectory(dir=ROOT) as folder:
+        source = Path(folder) / "input.wast"
+        report = Path(folder) / "result.json"
+
+        if wine:
+            folder = "Z:" + folder.replace("/", "\\")
+
+        def normalize(text):
+            return text.replace(folder, "<tmp>").replace("<tmp>\\", "<tmp>/")
+
+        for name, profile, text in scripts:
+            source.write_bytes(text.encode())
+            report.unlink(missing_ok=True)
+            code, out, err = run("run", "--profile", profile, "--suite", source, "--report", report)
+            key = profile + ":" + sha256(source.read_bytes()).hexdigest()
+            status, fields = expected[key]
+            actual = [code, normalize(out.decode()), normalize(err.decode())]
+            assert actual == status, (name, actual, status)
+            data = json.loads(report.read_bytes())
+            assert data["binary_sha256"] == digest and data["implementation_sources"], name
+            assert data.keys() == fields.keys() | IDENTITY, name
+            for field, value in fields.items():
+                # Normalize host paths even when embedded in nested diagnostics.
+                portable = json.dumps(data[field]).replace(json.dumps(folder)[1:-1], "<tmp>")
+                result = json.loads(portable.replace("<tmp>\\\\", "<tmp>/"))
+                assert result == value, (name, field, result, value)
+    print(f"Matched {len(scripts)} frozen WAST reports", flush=True)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--target", type=Path, default=ROOT / "build/wtime-conformance")
-    parser.add_argument("--oracle", type=Path)
     parser.add_argument("--locked", action="store_true", help="Also run all named suites from .cache")
-    parser.add_argument("--rust-source", type=Path, help="Compare WAST inputs from the Rust checkout")
     parser.add_argument("--jobs", type=int, default=1, help="parallel locked suite reports")
     args = parser.parse_args()
-    if args.rust_source and not args.oracle:
-        parser.error("--rust-source requires --oracle")
     elf = args.target.with_suffix(".elf")
     binary_hash = sha256(elf.read_bytes()).hexdigest()
 
@@ -68,24 +77,12 @@ def main():
             data = json.loads(report.read_bytes()) if report.exists() else None
             return (result.returncode, result.stdout, result.stderr), data
 
-        def check(command, status=None, selected=None, failed=0, *, destination=report):
+        def check(command, status, selected=None, failed=0, *, destination=report):
             output, result = run(args.target, command, destination)
-            if status is None:
-                # The oracle supplies the full expected report for each script.
-                assert args.oracle and result is not None, (command, output)
-            else:
-                assert output[0] == status, (command, output)
-                assert (result is None) == (selected is None), (command, output)
-            if args.oracle:
-                expected, reference = run(args.oracle, command, destination)
-                assert output == expected, (command, output, expected)
-                assert (reference is None) == (result is None), command
-                if result is not None:
-                    assert result.keys() == reference.keys()
-                    for key in result.keys() - IDENTITY:
-                        assert result[key] == reference[key], (command, key, result[key], reference[key])
+            assert output[0] == status, (command, output)
+            assert (result is None) == (selected is None), (command, output)
             if result is not None:
-                if status is not None:
+                if selected is not None:
                     assert result["selected"] == result["executed"] == selected
                     assert result["failed"] == failed and result["skipped"] == result["unsupported"] == 0
                 assert result["binary_sha256"] == binary_hash
@@ -143,38 +140,29 @@ def main():
         bad.write_text('(assert_malformed (module quote "(func unknown)") "bad")')
         check(suite(bad), 0, 1)
         print("CLI options, filters, empty selection, failures and report metadata passed")
-        if args.oracle:
-            root = Path(tmp)
-            invalid = root / "invalid.wast"
-            invalid.write_bytes(b"\xff")
-            directory = root / "directory"
-            directory.mkdir()
-            missing = root / "missing"
-            out = root / "out.wasm"
-            for path in (missing, directory, invalid, empty / "child"):
-                check(["encode", str(path), "-o", str(out)], 1)
-                assert not out.exists()
-            for path in (missing / "child", directory, empty / "child"):
-                check(["encode", str(empty), "-o", str(path)], 1)
-            for path in (directory, empty / "child", empty / "subdir" / "child"):
-                check([*suite(empty)[:-1], str(path)], 1)
-            check(suite(invalid), 1)
-            check(suite(missing), 1, 0, 1)
-            print("12 input, output and report path checks matched the oracle")
-            cases = ROOT / "tests/fixtures/conformance/report-cases.txt"
-            scripts = cases.read_text().splitlines()
-            for number, script in enumerate(scripts, 1):
-                path = Path(tmp) / f"case-{number}.wast"
-                path.write_text(script)
-                check(suite(path))
-            print(len(scripts), "individual WAST reports matched the oracle")
-        if args.rust_source:
-            originals = original_scripts(args.rust_source)
-            for i, (name, profile, source) in enumerate(originals):
-                path = root / f"{name}-{i}.wast"
-                path.write_text(source)
-                check(suite(path, profile))
-            print(len(originals), "inputs from 19 Rust script tests matched the oracle")
+        root = Path(tmp)
+        invalid = root / "invalid.wast"
+        invalid.write_bytes(b"\xff")
+        directory = root / "directory"
+        directory.mkdir()
+        missing = root / "missing"
+        out = root / "out.wasm"
+        for path in (missing, directory, invalid, empty / "child"):
+            check(["encode", str(path), "-o", str(out)], 1)
+            assert not out.exists()
+        for path in (missing / "child", directory, empty / "child"):
+            check(["encode", str(empty), "-o", str(path)], 1)
+        for path in (directory, empty / "child", empty / "subdir" / "child"):
+            check([*suite(empty)[:-1], str(path)], 1)
+        check(suite(invalid), 1)
+        check(suite(missing), 1, 0, 1)
+        print("12 input, output and report path checks passed")
+
+        def invoke(*command):
+            result = subprocess.run([args.target, *command], cwd=ROOT, capture_output=True, timeout=300)
+            return result.returncode, result.stdout, result.stderr
+
+        frozen_reports(invoke, binary_hash, include_cases=True)
 
         def locked(case):
             name, profile, count = case

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare Linux x64 standalone file and directory imports with the Rust runtime."""
+"""Compare Linux x64 standalone file and directory imports with the bootstrap runtime."""
 
 import argparse
 import os
@@ -8,7 +8,7 @@ import subprocess
 import tempfile
 
 
-def compare(tmp: Path, build: Path, oracle: Path) -> None:
+def compare(tmp: Path, build: Path, bootstrap: Path) -> None:
     root = tmp / "granted"
     root.mkdir()
     folder = root / "files"
@@ -40,7 +40,7 @@ def compare(tmp: Path, build: Path, oracle: Path) -> None:
         if i64.const 65536 global.get $size call $write end))""")
     subprocess.run([build / "wtime-conformance", "encode", wat, "-o", wasm], check=True)
     executables = []
-    for name, compiler in [("rust", oracle), ("goose", build / "wtime-aot")]:
+    for name, compiler in [("bootstrap", bootstrap), ("goose", build / "wtime-aot")]:
         exe = tmp / name
         subprocess.run([compiler, wasm, "--backend", "x64", "-o", exe], check=True)
         executables.append(exe)
@@ -60,7 +60,7 @@ def compare(tmp: Path, build: Path, oracle: Path) -> None:
     print(f"Matched {cases} file and listing cases with memory growth, grants and byte limits")
 
 
-def compare_writes(tmp, build, oracle, backend="x64", prefix=()):
+def compare_writes(tmp, build, bootstrap, backend="x64", prefix=()):
     # Scriptw emits packed memory32 slices. A value live across both calls
     # detects a host that pops two slots for a one-argument import.
     for memory, params, offset, first, second in (
@@ -84,7 +84,7 @@ def compare_writes(tmp, build, oracle, backend="x64", prefix=()):
                 i64.const 99 i64.ne if unreachable end))""")
             subprocess.run([build / "wtime-conformance", "encode", wat, "-o", wasm], check=True)
             exe = tmp / "writer"
-            for compiler in (oracle, build / "wtime-aot"):
+            for compiler in (bootstrap, build / "wtime-aot"):
                 subprocess.run([compiler, wasm, "--backend", backend, "-o", exe], check=True)
                 exe.chmod(0o700)
                 r = subprocess.run([*prefix, exe], capture_output=True, timeout=15)
@@ -93,7 +93,7 @@ def compare_writes(tmp, build, oracle, backend="x64", prefix=()):
     print(f"Matched 9 {backend} packed and separate stdout/stderr cases")
 
 
-def compare_paths(tmp: Path, build: Path, oracle: Path) -> None:
+def compare_paths(tmp: Path, build: Path, bootstrap: Path) -> None:
     root = tmp / "paths"
     root.mkdir()
     (root / "file").touch()
@@ -118,7 +118,7 @@ def compare_paths(tmp: Path, build: Path, oracle: Path) -> None:
             {args} call $real local.tee $n i64.const -1 i64.ne
             if i64.const 8192 local.get $n i32.wrap_i64 call $write end))""")
         subprocess.run([build / "wtime-conformance", "encode", wat, "-o", wasm], check=True)
-        for compiler in (oracle, build / "wtime-aot"):
+        for compiler in (bootstrap, build / "wtime-aot"):
             exe = tmp / "paths-exe"
             subprocess.run([compiler, wasm, "--backend", "x64", "-o", exe], check=True)
             for flags, expected in (([], b""), (["--allow-files", str(root)], cwd + b"\0" + target)):
@@ -130,13 +130,13 @@ def compare_paths(tmp: Path, build: Path, oracle: Path) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--oracle", type=Path, required=True, help="Rust wtime-aot binary")
+    parser.add_argument("--bootstrap", type=Path, required=True, help="bootstrap wtime-aot binary")
     parser.add_argument("--build", type=Path, default=Path("build"))
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as tmp:
-        compare(Path(tmp).resolve(), args.build, args.oracle)
-        compare_paths(Path(tmp).resolve(), args.build, args.oracle)
-        compare_writes(Path(tmp).resolve(), args.build, args.oracle)
+        compare(Path(tmp).resolve(), args.build, args.bootstrap)
+        compare_paths(Path(tmp).resolve(), args.build, args.bootstrap)
+        compare_writes(Path(tmp).resolve(), args.build, args.bootstrap)
 
 
 if __name__ == "__main__":

@@ -1,6 +1,6 @@
 # Linux x86-64 tier compiler
 
-The optional `libwtime_tier.so` companion uses the same five host functions as Rust wtime. It requires a mounted `/proc`, executable sealed memfds and a single owner per instance. The ordinary compiler and guest ABI 8 work independently of this library.
+The optional `libwtime_tier.so` companion exposes five host functions. It requires a mounted `/proc`, executable sealed memfds and a single owner per instance. The ordinary compiler and guest ABI 8 work independently of this library.
 
 ## Use with Pen
 
@@ -24,4 +24,4 @@ The check requires a promotion and compares every frame of the full and tiered r
 
 The Goose compiler emits both versions into the same sealed image. This avoids background executable mappings and keeps suspended return addresses valid. It increases initial compilation work and image size relative to compiling only the baseline. Publication is synchronous and may perform local file I/O.
 
-For optional reuse, set `WTIME_AOT_TIER_CACHE` to a private directory before launching the process. The Linux plugin reads the initial environment through `/proc/self/environ`. Changes via `setenv` after launch have no effect. Hot selections in `x64-inc` are keyed by Wasm and CPU profile and checked before use. They contain no machine code or instance state. Rust and Goose use separate cache formats. Missing, truncated or invalid records leave counter-based promotion active. Concurrent writers can replace one another's selections.
+For optional reuse, set `WTIME_AOT_TIER_CACHE` to a private directory before launching the process. The Linux plugin reads the initial environment through `/proc/self/environ`. Changes via `setenv` after launch have no effect. Hot selections in `x64-inc` are keyed by Wasm and CPU profile and checked before use. They contain no machine code or instance state. Missing, truncated or invalid records leave counter-based promotion active. Concurrent writers can replace one another's selections.

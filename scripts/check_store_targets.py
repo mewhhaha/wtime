@@ -1,4 +1,4 @@
-"""Check Store metadata and cross-compiled images against native Rust hosts."""
+"""Check Store metadata and cross-compiled images against native hosts."""
 import argparse
 from pathlib import Path
 import platform
@@ -14,7 +14,7 @@ FLAGS = {"default": [], "spectre": ["--spectre"], "fuel": ["--fuel", "14"], "epo
 
 
 def check_arm_pages(data, *, store=True):
-    # The Rust loader maps the three PT_LOAD ranges on separate host pages.
+    # The loader maps the three PT_LOAD ranges on separate host pages.
     # Check every supported granule even on the 4 KiB build machine.
     phoff, = struct.unpack_from("<Q", data, 32)
     width, count = struct.unpack_from("<HH", data, 54)
@@ -104,11 +104,11 @@ def execute_images(runner, folder, target):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group(required=True)
-    mode.add_argument("--capture", type=Path, help="directory containing the local Rust wtime-run")
+    mode.add_argument("--capture", type=Path, help="directory containing the local wtime-run")
     mode.add_argument("--reader", type=Path, help="local Goose metadata reader ELF")
     mode.add_argument("--compile", type=Path, help="Goose test_store_compile ELF on Linux x64")
     mode.add_argument("--arm-compiler", type=Path, help="Goose test_arm_store compiler on Linux x64")
-    mode.add_argument("--execute", type=Path, help="native Rust wtime-run, trusted build outputs only")
+    mode.add_argument("--execute", type=Path, help="native wtime-run, trusted build outputs only")
     parser.add_argument("target", choices=STORE_TARGETS)
     parser.add_argument("folder", type=Path)
     args = parser.parse_args()

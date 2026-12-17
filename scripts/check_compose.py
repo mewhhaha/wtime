@@ -1,12 +1,13 @@
-"""Compare complete component wrappers from the original Rust and Goose CLIs."""
+"""Compare complete component wrappers against recorded output."""
 import argparse
+import hashlib
 import gzip
 import json
 from pathlib import Path
 import subprocess
 import tempfile
 
-from check_component import FIXTURE, read_records
+from check_component import FIXTURE
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -24,13 +25,9 @@ def wrap(tool, tmp, *args):
     return p.returncode, p.stdout, p.stderr, data
 
 
-def check(tmp, rust, runner, records):
+def check(tmp, runner):
     rows = json.loads(gzip.decompress(FIXTURE.read_bytes()))["calls"]
-    if records:
-        extra = read_records(records)
-        if not extra:
-            raise RuntimeError(f"No component records found in {records}")
-        rows.extend(extra)
+    results = iter(json.loads((ROOT / "tests/fixtures/conformance/compose.json").read_bytes()))
     unique = {}
     for name, _, raw, _, verdict in rows:
         if verdict.startswith("valid "):
@@ -39,10 +36,12 @@ def check(tmp, rust, runner, records):
 
     def compare(name, *args):
         nonlocal matched, rejected
-        expected = wrap(rust, tmp, *args)
+        expected = next(results)
         actual = wrap(runner, tmp, *args)
-        if expected != actual:
-            raise AssertionError((name, expected[:3], actual[:3], "output bytes equal", expected[3] == actual[3]))
+        status, stdout, stderr, data = actual
+        stderr = stderr.replace(str(tmp).encode(), b"<tmp>").replace(str(ROOT).encode(), b"<root>")
+        observed = [status, *(hashlib.sha256(part).hexdigest() for part in (stdout, stderr, data))]
+        assert expected == observed, (name, expected, observed)
         if expected[0]:
             rejected += 1
         else:
@@ -66,14 +65,13 @@ def check(tmp, rust, runner, records):
     assert compare("core plug", "--plug", samples / "p1.wasm", socket)[0] == 1
     for preview in ("p2", "p3"):
         assert compare(preview, samples / f"{preview}.wasm")[0] == 0
+    assert next(results, None) is None
     print("Matched six composition cases including named and automatic wiring and preservation on failure")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--runner", type=Path, default=Path("build/wtime-run"))
-    parser.add_argument("--oracle", type=Path, required=True)
-    parser.add_argument("--records", type=Path, help="additional Rust host decoder records")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as td:
-        check(Path(td), args.oracle, args.runner, args.records)
+        check(Path(td), args.runner)

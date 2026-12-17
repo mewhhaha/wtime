@@ -1,4 +1,4 @@
-"""Replay edits through the Rust and Goose x64 baseline build caches."""
+"""Replay edits through the the previous compiler and Goose x64 baseline build caches."""
 import argparse
 import ctypes as ct
 import os
@@ -168,16 +168,16 @@ def replay(compiler, root, goose):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--oracle", type=Path, required=True)
+    parser.add_argument("--bootstrap", type=Path, required=True)
     parser.add_argument("--aot", type=Path, default=Path("build/wtime-aot"))
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
-        for folder in ("rust", "goose"):
+        for folder in ("previous", "goose"):
             (root / folder).mkdir()
-        rust = replay(args.oracle, root / "rust", False)
+        previous = replay(args.bootstrap, root / "previous", False)
         goose = replay(args.aot, root / "goose", True)
-        assert goose == rust, (goose, rust)
+        assert goose == previous, (goose, previous)
         print("Matched six 4/5 and four 3/4 reuse counts across executables and libraries, returns, traps and cache separation, plus eight parallel builds, worker contributions, cold links and recovery")
 
 

@@ -1,0 +1,127 @@
+[
+  [
+    "t012_case_01",
+    "mvp",
+    "(assert_unknown)"
+  ],
+  [
+    "t012_case_02",
+    "mvp",
+    "(module)"
+  ],
+  [
+    "t012_case_02",
+    "mvp",
+    "(module) (thread $t) (wait $t)"
+  ],
+  [
+    "t012_case_03",
+    "mvp",
+    "(assert_invalid (module (func unreachable) (start 0)) \"invalid\")"
+  ],
+  [
+    "t034_decode_and_validation_stages",
+    "mvp",
+    "(assert_malformed (module binary \"\\00asm\\02\\00\\00\\00\") \"unknown version\")\n            (assert_invalid (module (func (result i32))) \"type mismatch\")"
+  ],
+  [
+    "t034_decode_and_validation_stages",
+    "mvp",
+    "(assert_malformed (module (func (result i32))) \"type mismatch\")"
+  ],
+  [
+    "t034_decode_and_validation_stages",
+    "mvp",
+    "(assert_invalid (module binary \"\\00asm\\02\\00\\00\\00\") \"unknown version\")"
+  ],
+  [
+    "t012_real_assertions",
+    "mvp",
+    "(module (func (export \"answer\") (result i32) i32.const 42)) (assert_return (invoke \"answer\") (i32.const 42))"
+  ],
+  [
+    "t012_real_assertions",
+    "mvp",
+    "(module (func (export \"answer\") (result i32) i32.const 42)) (assert_return (invoke \"answer\") (i32.const 43))"
+  ],
+  [
+    "t013_case_01",
+    "stable-core",
+    "(module $a (global (export \"g\") (mut i32) (i32.const 7))) (register \"a\" $a) (module (import \"a\" \"g\" (global (mut i32))) (func (export \"read\") (result i32) global.get 0)) (assert_return (invoke \"read\") (i32.const 7))"
+  ],
+  [
+    "t013_case_02",
+    "mvp",
+    "(assert_unlinkable (module (import \"spectest\" \"print_i32\" (func (param i64)))) \"incompatible import type\")"
+  ],
+  [
+    "t013_case_03",
+    "mvp",
+    "(module (import \"spectest\" \"print_i32\" (func $p (param i32))) (func (export \"print\") i32.const 42 call $p)) (invoke \"print\")"
+  ],
+  [
+    "t012_legacy_nan",
+    "mvp",
+    "(module (func (export \"nan\") (result f32) f32.const nan)) (assert_return_canonical_nan (invoke \"nan\"))"
+  ],
+  [
+    "t013_thread_shared_memory",
+    "all-phase3-core",
+    ";; Locally authored, CC0. A real worker writes to the shared memory.\n(module $Mem (memory (export \"shared\") 1 1 shared))\n(thread $Worker (shared (module $Mem))\n  (register \"mem\" $Mem)\n  (module (import \"mem\" \"shared\" (memory 1 1 shared))\n    (func (export \"write\") i32.const 0 i32.const 42 i32.atomic.store))\n  (invoke \"write\"))\n(wait $Worker)\n(register \"mem\" $Mem)\n(module (import \"mem\" \"shared\" (memory 1 1 shared))\n  (func (export \"read\") (result i32) i32.const 0 i32.atomic.load))\n(assert_return (invoke \"read\") (i32.const 42))\n"
+  ],
+  [
+    "t135_case_01",
+    "all-phase3-core",
+    "(module) (thread $t (module (func (export \"x\") (result i32) i32.const 1)) (assert_return (invoke \"x\") (i32.const 2))) (wait $t)"
+  ],
+  [
+    "t135_case_03",
+    "all-phase3-core",
+    "(module) (thread $t (module (func (export \"x\") (result i32) i32.const 1)) (assert_return (invoke \"x\") (i32.const 1)))"
+  ],
+  [
+    "t092_case_01",
+    "all-phase3-core",
+    "(module (func (export \"add\") (param i64 i64 i64 i64) (result i64 i64) local.get 0 local.get 1 local.get 2 local.get 3 i64.add128)) (assert_return (invoke \"add\" (i64.const -1) (i64.const 0) (i64.const 1) (i64.const 0)) (i64.const 0) (i64.const 1))"
+  ],
+  [
+    "t092_case_02",
+    "all-phase3-core",
+    "(module (func (export \"add\") (param i64 i64 i64 i64) (result i64 i64) local.get 0 local.get 1 local.get 2 local.get 3 i64.add128)) (assert_return (invoke \"add\" (i64.const -1) (i64.const -1) (i64.const 1) (i64.const 0)) (i64.const 0) (i64.const 0))"
+  ],
+  [
+    "t092_case_03",
+    "all-phase3-core",
+    "(module (func (export \"add\") (param i64 i64 i64 i64) (result i64 i64) local.get 0 local.get 1 local.get 2 local.get 3 i64.add128)) (assert_return (invoke \"add\" (i64.const -1) (i64.const 0) (i64.const 1) (i64.const 0)) (i64.const 1) (i64.const 0))"
+  ],
+  [
+    "t058_case_02",
+    "all-phase3-core",
+    "(assert_trap (module (func unreachable) (start 0)) \"unreachable\")"
+  ],
+  [
+    "t058_case_02",
+    "all-phase3-core",
+    "(assert_unlinkable (module (func unreachable) (start 0)) \"unreachable\")"
+  ],
+  [
+    "t101_case_02",
+    "all-phase3-core",
+    "(module (func (export \"v\") (result v128) v128.const i32x4 1 2 3 4)) (assert_return (invoke \"v\") (v128.const i32x4 1 2 3 5))"
+  ],
+  [
+    "t160_case_03",
+    "all-phase3-core",
+    "(module (func (export \"x\") unreachable)) (assert_exception (invoke \"x\"))"
+  ],
+  [
+    "t160_case_03",
+    "all-phase3-core",
+    "(module (tag $e) (func (export \"x\") throw $e)) (assert_exception (invoke \"x\"))"
+  ],
+  [
+    "t136_case_03",
+    "all-phase3-core",
+    "(module (type (shared (struct))))"
+  ]
+]

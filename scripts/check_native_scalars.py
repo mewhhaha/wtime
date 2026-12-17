@@ -259,7 +259,7 @@ def reference_cases(tmp, conformance):
     return fixture
 
 
-def replay(lib, engine, file, images, *, load, rust_reference=False, call=invoke, diagnostics=None):
+def replay(lib, engine, file, images, *, load, call=invoke, diagnostics=None):
     mod = store = inst = linker = None
     err = c.c_void_p()
     counts = Counter()
@@ -322,16 +322,8 @@ def replay(lib, engine, file, images, *, load, rust_reference=False, call=invoke
                         inst = lib.wtime_instance_new(store, mod, c.byref(err))
                 if not inst:
                     reason = message(lib, err)
-                    # The Rust v0.15.0 C API has no memory cap setting.
-                    # Keep these modules in the exchange and count the
-                    # default-host failure separately. The client below
-                    # must replay the entire file with a capped Store.
-                    if (rust_reference and file.stem == "memory_init64" and mod and store
-                            and reason == "failed to reserve virtual address space for linear memory"):
-                        counts["reservation_errors"] += 1
-                    else:
-                        failures[reason] += 1
-                        first = first or (cmd["line"], cmd["filename"], reason)
+                    failures[reason] += 1
+                    first = first or (cmd["line"], cmd["filename"], reason)
                 counts["modules"] += 1
             elif op == "register":
                 if linker or cmd["as"] != "a" or file.stem not in ("table_copy", "table_init", "table_init64"):
@@ -362,7 +354,7 @@ def replay(lib, engine, file, images, *, load, rust_reference=False, call=invoke
     return counts
 
 
-def check(path, cases, fixture, images, *, load=False, rust_library=None, diagnostics=None):
+def check(path, cases, fixture, images, *, load=False, diagnostics=None):
     lib = bindings(path)
     err = c.c_void_p()
     engine = lib.wtime_engine_new(None, c.byref(err))
@@ -371,7 +363,7 @@ def check(path, cases, fixture, images, *, load=False, rust_library=None, diagno
     counts = Counter()
     try:
         for file in cases:
-            counts.update(replay(lib, engine, file, images, load=load, rust_reference=path.resolve() == rust_library,
+            counts.update(replay(lib, engine, file, images, load=load,
                                  diagnostics=diagnostics))
         extra = replay(lib, engine, fixture, images, load=load)
     finally:
@@ -386,11 +378,7 @@ def check(path, cases, fixture, images, *, load=False, rust_library=None, diagno
         raise SystemExit("unexpected native test count")
     if not load and (counts["invalid"], counts["excluded"]) != (610, 97):
         raise SystemExit("unexpected validation case count")
-    reservations = counts["reservation_errors"]
-    if reservations:
-        print(f"Rust C host failed to reserve unbounded memory64 in {reservations} modules. "
-              "See the separate 4 GiB Rust Store replay.")
-    return (not counts["failures"] and (reservations, counts["blocked"]) in ((0, 0), (21, 22))
+    return (not counts["failures"] and not counts["blocked"]
             and counts["passed"] + counts["blocked"] == counts["actions"]
             and not extra["failures"] and extra["passed"] == extra["actions"] == 40)
 
@@ -427,55 +415,9 @@ def audit_tables(path, cases):
     return total == compiled == 105
 
 
-def build_store_client(root, tmp, fixture="table_growth"):
-    from check_run_original import dependencies
-
-    checkout = root.resolve() / "tools/wtime-c-api"
-    host = dependencies(checkout)["wtime_aot_host"]
-    deps = host.parent
-    exe = tmp / fixture
-    subprocess.run(["rustc", "--edition", "2024", "--crate-name", fixture, "-L", f"dependency={deps}",
-                    "--extern", f"wtime_aot_host={host}", ROOT / f"tests/fixtures/c-api/{fixture}.rs.in",
-                    "-o", exe], cwd=checkout, check=True)
-    return exe
-
-
-def check_store(exe, file, images):
-    # The input comes from the same hash-locked script as the C comparison.
-    # Run the entire sequence, including both registrations and every trap.
-    def value(v):
-        return f'{v["type"]}:{v["value"]}'
-
-    lines = []
-    for cmd in json.loads(file.read_text())["commands"]:
-        op = cmd["type"]
-        if op in ("module", "assert_unlinkable"):
-            current = cmd.get("name")
-            path = file.parent / cmd["filename"]
-            image = path.with_suffix(".cwasm")
-            image.write_bytes(images[path])
-            lines.append(f"{op} {image.name}")
-        elif op == "register":
-            assert cmd["name"] == current
-            lines.append(f'register {cmd["as"]}')
-        elif op in ("action", "assert_trap", "assert_return"):
-            action = cmd["action"]
-            assert action["type"] == "invoke" and action.get("module") == current
-            if op == "assert_trap":
-                expected = cmd["text"].replace(" ", "_")
-            else:
-                expected = ",".join(map(value, cmd["expected"])) or "void"
-            lines.append(" ".join(["invoke", action["field"], expected, str(len(cmd["expected"])),
-                                   *map(value, action["args"])]))
-        elif op != "assert_invalid":
-            raise ValueError(cmd)
-    subprocess.run([exe, file.stem], cwd=file.parent, input="\n".join(lines), text=True, timeout=30, check=True)
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--library", type=Path, action="append", required=True)
-    parser.add_argument("--rust-store", type=Path, help="run table_grow and memory_init64 with the Rust checkout's Store")
     parser.add_argument("--cache", type=Path, default=ROOT / ".cache")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--audit-tables", action="store_true", help="check valid table module creation only")
@@ -483,8 +425,6 @@ def main():
                         help="encode modules using Wasm GC")
     mode.add_argument("--exchange", action="store_true", help="also load every producer's images on every host")
     args = parser.parse_args()
-    if args.rust_store and not args.exchange:
-        parser.error("--rust-store requires --exchange")
     lock = json.loads((ROOT / "docs/architecture/corpus-lock.json").read_text())
     hashes = {f["path"]: f["sha256"] for f in lock["files"]}
     with tempfile.TemporaryDirectory() as tmp:
@@ -521,10 +461,6 @@ def main():
             else:
                 subprocess.run(["wast2json", source, "-o", out], check=True)
             cases.append(out)
-        rust_library = None
-        if args.rust_store:
-            rust_library = (args.rust_store / "tools/wtime-c-api/target/debug/libwtime_c_api.so").resolve()
-            client = build_store_client(args.rust_store, Path(tmp))
         if not args.audit_tables:
             fixture = reference_cases(Path(tmp), args.conformance)
             print("table_grow: C replay excludes 23/41 actions for reference values, dependent state or table imports")
@@ -537,18 +473,15 @@ def main():
                     failed = True
                 continue
             images = {} if args.exchange else None
-            if not check(path, cases, fixture, images, rust_library=rust_library, diagnostics=diagnostics):
+            if not check(path, cases, fixture, images, diagnostics=diagnostics):
                 failed = True
                 if args.exchange:
                     print("Skipping image exchange for this failed producer")
                 continue
-            if args.rust_store:
-                for name in ("table_grow", "memory_init64"):
-                    check_store(client, Path(tmp) / (name + ".json"), images)
             if args.exchange:
                 for host in args.library:
                     print(f"Loading {path} images with {host}")
-                    if not check(host, cases, fixture, images, load=True, rust_library=rust_library):
+                    if not check(host, cases, fixture, images, load=True):
                         failed = True
         if not failed and not args.audit_tables and len(args.library) > 1:
             if len(diagnostics) != 610:

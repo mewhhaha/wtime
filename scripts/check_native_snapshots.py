@@ -2,39 +2,10 @@
 from contextlib import ExitStack
 import ctypes as c
 from hashlib import sha256
-import re
 import struct
 import subprocess
 
 from check_native_scalars import Bytes, Val, bindings, message
-
-
-def store_fixtures(root, tmp, conf, fixtures):
-    tests = root / "tools/wtime-aot/host/tests"
-    guest, = re.findall(r'r#"(.*?)"#', (tests / "prepared_snapshot.rs").read_text(), re.S)
-    fixtures["prepared"] = tmp / "prepared.wat"
-    fixtures["prepared"].write_text(guest)
-    source = (tests / "store_suite.rs").read_text()
-    for key, name, init in (
-        ("closure", "store_snapshot_roundtrips_gc_heap_funcrefs_globals_memory_and_weak_state", "init_state"),
-        ("portable", "store_snapshot_portable_bytes_roundtrip_across_engines_with_shifted_canon_ids", "seed"),
-    ):
-        test = source.split(f"fn {name}() {{", 1)[1].split("#[test]", 1)[0]
-        modules = re.findall(r'r#"(.*?)"#', test, re.S)
-        if key == "portable":
-            decoy, wat = modules
-            src = tmp / "decoy.wat"
-            src.write_text(decoy)
-            subprocess.run([conf, "encode", src, "-o", tmp / "decoy.wasm"], check=True)
-        else:
-            wat, = modules
-        # The C call interface returns scalars. Keep the guest global root
-        # and drop the duplicate EqRef that Rust retains in a host scope.
-        src = tmp / f"{key}.wat"
-        original = f'(func (export "{init}") (result eqref)'
-        assert wat.count(original) == 1
-        src.write_text(wat.replace(original, f'(func (export "{init}") (drop (call $init))) (func $init (result eqref)'))
-        fixtures[key] = src
 
 
 def prepared_snapshots(client, fixtures):
@@ -70,7 +41,7 @@ def c_snapshots(libraries, image, case, decoy=None):
             assert engine, message(lib, err)
             cleanup.callback(lib.wtime_engine_delete, engine)
             if case == "portable" and not clients:
-                # Register unrelated types before loading the module in Rust.
+                # Register unrelated types before loading the module in the original host.
                 raw = decoy.read_bytes()
                 other = lib.wtime_module_new(engine, raw, len(raw), c.byref(err))
                 assert other, message(lib, err)
@@ -346,7 +317,7 @@ def c_snapshots(libraries, image, case, decoy=None):
             assert content(wires[0]) == content(wires[1])
             for client, peer in zip(clients, reversed(wires)):
                 assert restore(client, peer) is None
-                # Replay the two type and generation checks from stack_switching.rs.
+                # Replay the two type and generation checks from stack_switching.
                 pos = peer.index(struct.pack("<Q", (1 << 32) | 1))
                 for key, reason in (((1 << 32) | 2, "mismatch"), ((2 << 32) | 1, "outside arena")):
                     payload = bytearray(peer[:-32])
@@ -356,7 +327,7 @@ def c_snapshots(libraries, image, case, decoy=None):
             print("Both hosts rejected mismatched and future-generation handles before mutation")
             return
 
-        # The C ABI exposes scalar globals but cannot publish the Rust
+        # The C ABI exposes scalar globals but cannot publish the original
         # test's separate Rooted<EqRef>. Check the counter before and after.
         if counter:
             for client in clients:

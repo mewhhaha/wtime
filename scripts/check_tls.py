@@ -1,4 +1,4 @@
-"""Loopback HTTPS tests for the tls-feature Rust host and system TLS Goose host."""
+"""Loopback HTTPS tests for the system TLS host."""
 
 import argparse
 import hashlib
@@ -60,8 +60,8 @@ def guest(version):
     # The original builders differ in precisely this i32.const when given
     # Some(HTTPS) rather than Some(HTTP). Keep the request and all checks.
     name, instruction = {
-        2: ("http-command", "200241014100410041001005"),  # wasi_http_sockets_async.rs
-        3: ("p3-http", "200741014100410041001006"),  # wasi_p3.rs build_http_p3_component_exact
+        2: ("http-command", "200241014100410041001005"),  # wasi_http_sockets_async
+        3: ("p3-http", "200741014100410041001006"),  # wasi_p3 build_http_p3_component_exact
     }[version]
     data = (GUESTS / (name + ".wasm")).read_bytes()
     pattern = bytes.fromhex(instruction)
@@ -560,7 +560,6 @@ def check_linkage(runner, regular, root):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--runner", required=True, type=Path, help="wtime-run built with --system-tls")
-    parser.add_argument("--oracle", type=Path, help="Rust wtime-run built with --features tls")
     parser.add_argument("--bin-dir", type=Path, help="Default build to check for unchanged linkage")
     parser.add_argument("--desktop-clients", action="store_true",
                         help="Check desktop runner and native Preview 2 and 3 HTTPS client harnesses")
@@ -575,24 +574,18 @@ def main():
         certificates(root)
         if args.bin_dir:
             check_linkage(args.runner, args.bin_dir, root)
-        errors = None
-        for cmd in (args.oracle, args.runner):
-            if not cmd:
-                continue
-            print(f"Testing {cmd}", flush=True)
-            actual = client(cmd.resolve(), root)
-            if errors is not None:
-                assert errors == actual, [(a, b) for a, b in zip(errors, actual) if a != b]
-            errors = actual
-            if not args.desktop_clients or args.desktop_server:
-                server(cmd.resolve(), root)
-                streaming(cmd.resolve(), root)
-                # Exercise the race between the final response, listener
-                # exit and the coordinator's last Winsock wait. Each pass
-                # starts a fresh process group and retains the 5 s deadline.
-                trace = os.name == "nt" and cmd == args.runner
-                for _ in range(25 if trace else 1):
-                    shared_pool(cmd.resolve(), root, trace=trace)
+        cmd = args.runner
+        print(f"Testing {cmd}", flush=True)
+        client(cmd.resolve(), root)
+        if not args.desktop_clients or args.desktop_server:
+            server(cmd.resolve(), root)
+            streaming(cmd.resolve(), root)
+            # Exercise the race between the final response, listener
+            # exit and the coordinator's last Winsock wait. Each pass
+            # starts a fresh process group and retains the 5 s deadline.
+            trace = os.name == "nt" and cmd == args.runner
+            for _ in range(25 if trace else 1):
+                shared_pool(cmd.resolve(), root, trace=trace)
         if args.desktop_clients or args.harnesses:
             if args.desktop_clients:
                 def tool(name):
