@@ -83,6 +83,19 @@ jobs:
           platforms: ${{ matrix.platform }}
           outputs: type=image,name=${{ steps.repo.outputs.image }},push-by-digest=true,name-canonical=true,push=true
           provenance: false
+      - name: Verify the pushed runner on its native platform
+        env:
+          REF: ${{ steps.repo.outputs.image }}@${{ steps.build.outputs.digest }}
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          docker pull --platform "$PLATFORM" "$REF"
+          test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$REF")" = "$PLATFORM"
+          run=(docker run --rm --read-only --network none --platform "$PLATFORM")
+          test "$("${run[@]}" "$REF" --version)" = "wtime-run ${GITHUB_REF_NAME#v}"
+          expected=$(sha256sum runner/out/wtime-run)
+          actual=$("${run[@]}" --entrypoint sha256sum "$REF" /usr/local/bin/wtime-run)
+          test "${expected%% *}" = "${actual%% *}"
       - name: Export image digest
         run: |
           mkdir -p /tmp/digests

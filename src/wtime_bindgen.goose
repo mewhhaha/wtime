@@ -28,7 +28,7 @@ fn main() {
         let a = argv[i];
         i += 1;
         if a == "--help" || a == "-h" { write_stdout(USAGE); exit(0); }
-        else if a == "--version" || a == "-V" { write_stdout("wtime-bindgen 0.17.3\n"); exit(0); }
+        else if a == "--version" || a == "-V" { write_stdout("wtime-bindgen 0.17.4\n"); exit(0); }
         else if a == "--async-exports" { opts.async_exports = true; }
         else if a == "--async-imports" { opts.async_imports = true; }
         else if a == "--derive-serde" { opts.serde = true; }

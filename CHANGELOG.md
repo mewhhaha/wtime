@@ -2,6 +2,15 @@
 
 All notable changes to `wtime` are documented in this file.
 
+## [0.17.4] - 2026-12-17
+
+### Fixed
+
+- Linux x64 `wtime-run` and `wtime-cli` now target x86-64-v2, including
+  the TLS runner used in the Docker image. The release checker runs the
+  packaged tools on an emulated Nehalem CPU. This backports [#34](https://github.com/mewhhaha/wtime/pull/34)
+  and preserves the 0.17 series' compiler backends.
+
 ## [0.17.3] - 2026-12-17
 
 ### Fixed

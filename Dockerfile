@@ -30,7 +30,7 @@ LABEL org.opencontainers.image.title="wtime-run" \
       org.opencontainers.image.licenses="MIT OR Apache-2.0"
 RUN apt-get update && apt-get install -y --no-install-recommends libssl3 \
     && rm -rf /var/lib/apt/lists/*
-COPY --from=builder /out/wtime-run /usr/local/bin/wtime-run
-COPY --from=builder /out/LICENSE.roots /usr/share/doc/wtime-run/LICENSE.roots
+COPY --from=builder --chmod=0755 /out/wtime-run /usr/local/bin/wtime-run
+COPY --from=builder --chmod=0644 /out/LICENSE.roots /usr/share/doc/wtime-run/LICENSE.roots
 USER 65532:65532
 ENTRYPOINT ["/usr/local/bin/wtime-run"]
