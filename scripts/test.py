@@ -570,6 +570,27 @@ def test_optimized_execution(build_dir: Path, tmp: Path) -> None:
         assert run([cli, "--fuel", "100000", *args]).stdout.strip() == expected
         run([cli, "--fuel", "3", *args], expect=5)
 
+    # Swap live arguments under a surplus operand and a nested label. Each
+    # transfer costs ten instructions and the final invocation costs nine.
+    flip = encode("flip", """(module
+      (type $step (func (param i32 i32 i32) (result i32)))
+      (global $next (mut (ref null $step)) (ref.func $flip))
+      (elem declare func $flip)
+      (func $flip (export "flip") (type $step)
+        local.get 0 if
+          i32.const 77
+          local.get 0 i32.const 1 i32.sub
+          local.get 2 local.get 1
+          global.get $next return_call_ref $step
+        end
+        local.get 1 i32.const 10 i32.mul local.get 2 i32.add)
+      (func (export "null") (result i32)
+        ref.null $step global.set $next
+        i32.const 1 i32.const 2 i32.const 3 call $flip))""")
+    args = ["run", flip, "flip", "i32:3", "i32:2", "i32:3"]
+    assert run([cli, "--fuel", "39", *args]).stdout.strip() == "I32(32)"
+    run([cli, "--fuel", "38", *args], expect=5)
+    run([cli, "--fuel", "100", "run", flip, "null"], expect=3)
 
     # A branch keeps the target arguments and discards intermediate values.
     # Test the taken and untaken paths with a value below the target block.
