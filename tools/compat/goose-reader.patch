@@ -29,13 +29,14 @@
  /// `.cwasm` bundles built by one executable (e.g. `wtime-run compile`) remain compatible with any
  /// consumer executable linked against the same `wtime-aot-host` build.
  fn hash_engine_codegen_config(h: &mut Sha256, engine: &Engine) {
-+    hash_producer_config(h, engine, bundle_build_id::BUNDLE_COMPILER_BUILD_SHA256, engine.compile_isa_mask());
++    hash_producer_config(h, engine, bundle_build_id::BUNDLE_COMPILER_BUILD_SHA256, engine.compile_isa_mask(), env!("CARGO_PKG_VERSION"));
 +}
 +
-+fn hash_producer_config(h: &mut Sha256, engine: &Engine, build_id: [u8; 32], isa: u32) {
++fn hash_producer_config(h: &mut Sha256, engine: &Engine, build_id: [u8; 32], isa: u32, version: &str) {
      let c = engine.config();
      h.update(STORE_ABI_VERSION.to_le_bytes());
-     h.update(env!("CARGO_PKG_VERSION").as_bytes());
+-    h.update(env!("CARGO_PKG_VERSION").as_bytes());
++    h.update(version.as_bytes());
      h.update([0u8]);
 -    h.update(bundle_build_id::BUNDLE_COMPILER_BUILD_SHA256);
 +    h.update(build_id);
@@ -66,7 +67,7 @@
 +    let mut h = Sha256::new();
 +    h.update(b"WTIME-AOT-BUNDLE-FP-V1\0");
 +    // Goose Store images target baseline x64 with no optional ISA features.
-+    hash_producer_config(&mut h, engine, id, 0);
++    hash_producer_config(&mut h, engine, id, 0, "0.15.0");
 +    ct_eq_32(actual, &h.finalize().into())
  }
 

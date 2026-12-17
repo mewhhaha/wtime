@@ -190,6 +190,7 @@ jobs:
           python3 -B scripts/check_precompiled.py .cache/rust-oracle --bin-dir build \
             --wtime-aot "$HOME/.local/opt/prev-wtime/wtime-aot"
           python3 -B scripts/check_run_original.py .cache/rust-oracle --suite native_component --suite real_wasip2 --suite v070_production_server --suite component_composition
+          python3 -B scripts/check_store_producers.py "$reference/target/debug/wtime-run" build/wtime-run
           python3 -B scripts/check_rust_receiver.py .cache/rust-oracle
           python3 -B scripts/check_run_args.py .cache/rust-oracle --strict-usage
           python3 -B scripts/check_compose.py --oracle "$reference/target/debug/wtime-run"

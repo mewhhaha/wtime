@@ -233,7 +233,7 @@ fn store_version(profile: StoreProfile, out: u8[>..]&, omit_version: bool = fals
 // A build identity is supplied by the embedding. Never infer compatibility
 // from the fingerprint made by the artifact's producer.
 fn store_fingerprint(profile: StoreProfile, build_id: const u8[:], out: u8[>..]&, salt: const u8[:] = "",
-                     target: StoreTarget = StoreTarget.LinuxX64) {
+                     target: StoreTarget = StoreTarget.LinuxX64, producer_version: const u8[:] = "0.15.0") {
     var b: u8[>..] = [];
     if salt.len == 0 { b.append("WTIME-AOT-BUNDLE-FP-V1\x00"); }
     else {
@@ -241,7 +241,8 @@ fn store_fingerprint(profile: StoreProfile, build_id: const u8[:], out: u8[>..]&
         wrt::sha256(salt,b);
     }
     binary::write_u32le(b,5);
-    b.append("0.15.0\x00");
+    b.append(producer_version);
+    b.push(0);
     b.append(build_id);
     let arch = store_arch(target);
     let system = store_os(target);

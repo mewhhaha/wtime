@@ -3243,10 +3243,25 @@ suite with Goose therefore reports 7/9, with both failures in `precompile_cwasm`
 Both tests get through compilation before the separate consumer rejects the bundle.
 Keep this comparison as a control when testing compatibility.
 
+#### Reading trusted Rust bundles with Goose
+
+For each platform the unsalted reader pins the package version and
+compiler ID together for the original Rust v0.15.0 release, its
+`6946bfe6` successor and the final Rust v0.16.0 build. The host build
+script computes these IDs from source and target information. A
+trusted artifact must also match the engine profile and CPU. The
+Goose writer retains its own identity and its original ABI 5 version
+field. Cache reads continue to require the local compiler identity.
+
+Run `python3 -B scripts/check_store_producers.py "$RUST_RUN" build/wtime-run`
+with each trusted Rust executable. For each producer this runs all
+four matching configurations, rejects the other twelve combinations
+and rejects four altered fingerprints.
+
 #### Reading Goose bundles in an existing Rust host
 
 Use [the optional reader patch](../tools/compat/goose-reader.patch) in a separate
-Rust v0.15.0 checkout when migrating a trusted application. It adds a second, explicit
+Rust v0.15.0 or v0.16.0 checkout when migrating a trusted application. It adds a second, explicit
 compiler identity to the Rust component bundle reader on Linux x64. The patch leaves
 the Rust writer, disk cache keys and Goose output unchanged. Both builds must be unsalted.
 In the exact Goose checkout used to build the producer, run the following with
