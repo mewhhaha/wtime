@@ -2,7 +2,13 @@
 
 All notable changes to `wtime` are documented in this file.
 
-## Unreleased
+## [0.18.0] - 2026-12-17
+
+- ARM64 AOT code keeps more values in registers through scalar memory operations
+  and direct calls. Bulk copies and fills use 16-byte chunks. Recompile existing
+  programs to pick up these improvements. The public ABI remains at version 8.
+- The interpreter handles common recursive tail calls with less dispatch work.
+- Packaged Linux x64 CLI and runner binaries now target x86-64-v2.
 
 - **Breaking**. Removed Rust output from `wtime-aot` and `wtime-bindgen`, including generated projects, guest shims and host bindings. Linux AOT builds default to the selected native architecture. Desktop builds default to C library generation. WIT output defaults to Goose.
 - CI bootstraps with the v0.17.1 Goose compiler. Recorded fixtures and native Goose tests replace the live comparison checkout. The release gate requires every verification job to succeed.
