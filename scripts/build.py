@@ -14,6 +14,8 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections.abc import Callable
+from contextlib import contextmanager
 from pathlib import Path, PureWindowsPath
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -155,7 +157,7 @@ def write_conformance_manifest(elf: Path) -> None:
     elf.with_suffix(elf.suffix + ".json").write_text(json.dumps(manifest, separators=(",", ":")))
 
 
-def compile_native(compiler: str, compiler_hash: str, wasm: Path, backend: str, elf: Path,
+def compile_native(compiler: str | Callable[[], str], compiler_hash: str, wasm: Path, backend: str, elf: Path,
                    *options: str) -> bool:
     """Reuse an intact ELF only if its compiler, input and backend still match."""
     stamp = elf.with_suffix(".elf.sha256")
@@ -163,6 +165,8 @@ def compile_native(compiler: str, compiler_hash: str, wasm: Path, backend: str, 
     if elf.is_file() and stamp.is_file() and stamp.read_bytes() == f"{key} {digest(elf)}".encode():
         return False
 
+    if callable(compiler):
+        compiler = compiler()
     run([compiler, str(wasm), "--backend", backend, *options, "-o", str(elf)])
     stamp.write_text(f"{key} {digest(elf)}", encoding="ascii")
     return True
@@ -205,6 +209,27 @@ def build_conformance(goosew: str, src: str, flags: list[str], coverage: bool, c
         run([goosew, str(entry), *flags])
 
 
+@contextmanager
+def source_stage(flags: list[str], prefix: str):
+    """Keep staged source paths stable for goosew's content-addressed cache."""
+    if "--cache-dir" in flags:
+        root = Path(flags[flags.index("--cache-dir") + 1])
+        stage = root.resolve() / prefix
+        try:
+            stage.mkdir(mode=0o700)
+        except (FileExistsError, FileNotFoundError):
+            # Leave concurrent or interrupted builds untouched.
+            pass
+        else:
+            try:
+                yield stage
+            finally:
+                shutil.rmtree(stage)
+            return
+    with tempfile.TemporaryDirectory(prefix=prefix) as tmp:
+        yield Path(tmp)
+
+
 def build_goose(goosew: str, src: str, flags: list[str], *, runner: bool = False, system_tls: bool = False, parallel: bool = False, tool_os: str = "") -> None:
     if src in ("src/wtime_run.goose", "src/wtime_c_api.goose"):
         build_host(goosew, flags, Path(src).name, linux=False)
@@ -215,8 +240,7 @@ def build_goose(goosew: str, src: str, flags: list[str], *, runner: bool = False
         return
     # Stage the entrypoint next to its embedded support module. Keep generated
     # files out of src/ and allow concurrent builds with separate output dirs.
-    with tempfile.TemporaryDirectory(prefix="wtime-support-") as tmp:
-        stage = Path(tmp)
+    with source_stage(flags, "wtime-support") as stage:
         for directory in (ROOT / "src").iterdir():
             if tool_os and src == "src/wtime_aot.goose" and directory.name == "wasi":
                 (stage / "wasi").mkdir()
@@ -316,8 +340,7 @@ def tool_io(directory: Path, windows: bool, apple_arm: bool = False) -> dict[str
 
 def build_host(goosew: str, flags: list[str], entrypoint: str, *, linux: bool, arm_store: bool = False, tool: bool = False,
                windows: bool = False, apple_arm: bool = False, memory_views: bool = False, parallel: bool = False, system_tls: bool = False) -> None:
-    with tempfile.TemporaryDirectory(prefix="wtime-stdio-") as tmp:
-        stage = Path(tmp)
+    with source_stage(flags, "wtime-stdio") as stage:
         # Only hosts that dispatch map workers from main may start them.
         for directory in (ROOT / "src").iterdir():
             if ((memory_views and directory.name == "runtime") or (parallel and directory.name == "types")
@@ -383,21 +406,28 @@ def build_host(goosew: str, flags: list[str], entrypoint: str, *, linux: bool, a
 
 
 def linux_linker(goosew: str, prev_aot: str, compiler_hash: str, cache_dir: Path,
-                 opt: str, stage: Path, *, system_tls: bool = False) -> tuple[str, str]:
+                 opt: str, stage: Path, *, system_tls: bool = False) -> tuple[Callable[[], str], str]:
     # Only trusted programs use this linker. Share it within this build
     # and keep the TLS imports in a separate, host-only variant.
     linker = stage / ("tls" if system_tls else "plain") / "wtime-aot"
     wasm = linker.with_suffix(".wasm")
-    if not linker.exists():
+    if not wasm.exists():
         linker.parent.mkdir()
         build_goose(goosew, "src/wtime_aot.goose", [
             "--target", "wasm-direct", "--wasm-memory64", "--wasm-max-pages", AOT_PAGES,
             "--cache-dir", str(cache_dir), opt, "-o", str(wasm),
         ], runner=True, system_tls=system_tls)
-        run([prev_aot, str(wasm), "--backend", "x64", "-o", str(linker.with_suffix(".elf"))])
-        linker.with_suffix(".elf").chmod(0o700)
-        write_launcher(linker, "wtime-aot.elf")
-    return str(linker), compiler_hash + digest(wasm) + digest(ROOT / "scripts/wtime-aot.sh")
+
+    # Hash the actual linker module even on a hit. Only materialize its
+    # private bootstrap executable when a host image needs rebuilding.
+    def executable() -> str:
+        if not linker.exists():
+            run([prev_aot, str(wasm), "--backend", "x64", "-o", str(linker.with_suffix(".elf"))])
+            linker.with_suffix(".elf").chmod(0o700)
+            write_launcher(linker, "wtime-aot.elf")
+        return str(linker)
+
+    return executable, compiler_hash + digest(wasm) + digest(ROOT / "scripts/wtime-aot.sh")
 
 
 def link_linux_host(goosew: str, prev_aot: str, compiler_hash: str, cache_dir: Path,
@@ -659,7 +689,7 @@ def build_all(stage: Path) -> int:
     cache_dir = out_dir / "goosew-cache"
     cache_dir.mkdir(exist_ok=True)
 
-    def host_compiler(tls: bool = False) -> tuple[str, str]:
+    def host_compiler(tls: bool = False) -> tuple[Callable[[], str], str]:
         return linux_linker(goosew, prev_aot, compiler_hash, cache_dir, args.opt, stage, system_tls=tls)
 
     if release_linker:
