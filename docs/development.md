@@ -765,12 +765,17 @@ Use `--plug [IMPORT=]PATH` repeatedly with `wtime-run`, `serve`, `compose` or `c
 #### Staging release archives
 
 Build the default tools and a separate host with `--system-tls` first. Use
-the version reported by the built tools for the staging tag. For Linux x64 run
+the version reported by the built tools for the staging tag. Linux x64
+requires `qemu-x86_64` with `openat2` support (CI uses 10.0.13).
+The archive checker starts the
+packaged compiler under Nehalem (x86-64-v2), compiles a minimal module
+and runs its output there. This baseline applies to the compiler itself.
+Guest compilation still defaults to the current host CPU. For Linux x64 run
 
 ```sh
 python3 -B scripts/build.py --target wtime-run --system-tls --out-dir build/tls
-python3 -B scripts/package_release.py --target x86_64-unknown-linux-gnu --tag v0.17.1 --tls-dir build/tls
-python3 -B scripts/check_release_archives.py --target x86_64-unknown-linux-gnu --tag v0.17.1
+python3 -B scripts/package_release.py --target x86_64-unknown-linux-gnu --tag v0.17.3 --tls-dir build/tls
+python3 -B scripts/check_release_archives.py --target x86_64-unknown-linux-gnu --tag v0.17.3
 ```
 
 The packager stages four tools, the C SDK and a SHA-256 manifest under

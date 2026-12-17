@@ -7,6 +7,16 @@ All notable changes to `wtime` are documented in this file.
 - **Breaking**. Removed Rust output from `wtime-aot` and `wtime-bindgen`, including generated projects, guest shims and host bindings. Linux AOT builds default to the selected native architecture. Desktop builds default to C library generation. WIT output defaults to Goose.
 - CI bootstraps with the v0.17.1 Goose compiler. Recorded fixtures and native Goose tests replace the live comparison checkout. The release gate requires every verification job to succeed.
 
+## [0.17.3] - 2026-12-17
+
+### Fixed
+
+- The packaged Linux x64 `wtime-aot` now targets x86-64-v2. Earlier
+  archives could require AVX2 or AVX-512 at startup depending on the
+  release builder. The release check runs the installed compiler and a
+  generated executable on an emulated Nehalem CPU. The v0.17.2 tag
+  did not ship because QEMU 8.2 lacked the required `openat2` syscall.
+
 ## [0.17.1] - 2026-12-17
 
 ### Fixed
