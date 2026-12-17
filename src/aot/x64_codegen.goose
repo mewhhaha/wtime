@@ -35,6 +35,7 @@ import aot.store_segments;
 import aot.store_arrays;
 import aot.store_gc;
 import aot.x64_loops;
+import aot.x64_sparse;
 import aot.x64_scalar;
 import aot.x64_vreg;
 import aot.host_range;
@@ -381,12 +382,20 @@ fn x64_compile_func_body(
     // at most two words. Use the validator's peaks even for long, flat
     // bodies and calls returning multiple vectors in one instruction.
     let control_bytes = 8*(body.maximum_nesting as i64);
+    var sparse_set = SparsePlanSet {};
+    let v_sp_init = vs;
+    if optimize && !controls && fuel_trap < 0 && steps.len == 0 && !recording
+        && !a.recording_layout && !a.outlining && !debug_info && !inline_body
+        && v_sp_init && v_sp_init.active {
+        sparse_analyze_func(m, body_idx, sparse_set);
+    }
+    let sparse_bytes: i32 = if sparse_set.max_depth > 0 { sparse_set.max_depth * 16 } else { 0 };
     if checked {
         if store { store_poll_interrupt(a,interrupt_exit); }
         // Mapped direct calls can reserve space for a wider tail target
         // before the callee checks its own stack.
         let margin: i64 = if store { 4096 } else { 4160 };
-        let needed = (frame_bytes as i64)+control_bytes+16*(body.stack_peak as i64)+margin+a.tail_args;
+        let needed = (frame_bytes as i64)+(sparse_bytes as i64)+control_bytes+16*(body.stack_peak as i64)+margin+a.tail_args;
         x64_lea_disp(a,RAX,RSP,-(needed as i32));
         x64_mov_rm(a,true,RDX,R15,if store { 40 } else { XL_FLOOR });
         x64_cmp_rr(a,true,RAX,RDX);
@@ -418,7 +427,8 @@ fn x64_compile_func_body(
         save_bytes = (v_init.saved_regs.len * 8) as! i32;
         vs_active = v_init.active;
     }
-    let alloc_bytes = frame_bytes + save_bytes;
+    let alloc_bytes = frame_bytes + save_bytes + sparse_bytes;
+    let sparse_slot_base: i32 = 0 - (frame_bytes + save_bytes + 8);
     if alloc_bytes > 0 {
         x64_reserve_stack(a,alloc_bytes,a.windows_abi);
     }
@@ -599,6 +609,7 @@ fn x64_compile_func_body(
     var hr_end_ip: i64 = 0;
     var hr_fallback: i64 = -1;
     var hr_done_ip: i64 = -1;
+    var sparse_active: ActiveSparseLoop[>..] = [];
     let count = if steps.len == 0 { body.insns_len } else { steps.len };
     var step: i64 = 0;
     while step < count {
@@ -606,6 +617,24 @@ fn x64_compile_func_body(
         step += 1;
         let ip = if steps.len == 0 { body.insns_start+cur_step } else { steps[cur_step] };
         if ip < skip_until { continue; }
+        if sparse_active.len > 0 && ip == sparse_set.plans[sparse_active[sparse_active.len - 1].plan_idx].body_end {
+            let v_sp = vs;
+            if v_sp {
+                skip_until = sparse_emit_latch(a, v_sp, offsets, sparse_set, blocks, sparse_active);
+                continue;
+            }
+        }
+        if !hr_active && sparse_set.plans.len > 0 && m.insns[ip].opcode == 0x02 {
+            let sp_idx = sparse_find_plan(sparse_set, ip);
+            if sp_idx >= 0 {
+                let v_sp = vs;
+                if v_sp {
+                    skip_until = sparse_emit_enter(a, v_sp, offsets, sparse_set, sp_idx,
+                        sparse_slot_base, sparse_active.len as! i32, traps, blocks, sparse_active);
+                    continue;
+                }
+            }
+        }
         if !hr_active && ip != hr_done_ip && vs_active && steps.len == 0 && !spectre && !store && !recording && !controls && roles.len > 1 && m.insns[ip].opcode == 0x03 {
             let v_hr = vs;
             if v_hr && hr_load_pre_plan(a.pre_hr_words, body_idx, ip, hr) && (hr.is_counted || hr.is_direct_limit || hr.head_cond_start >= 0) {
