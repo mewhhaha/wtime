@@ -2,6 +2,25 @@
 
 All notable changes to `wtime` are documented in this file.
 
+## [0.18.1] - 2026-12-17
+
+### Performance
+
+- The x64 AOT compiler inlines small numeric helpers and passes eligible
+  arguments in registers across parallel compilation workers. It also
+  vectorizes selected double-precision loops while preserving separate
+  rounding for multiplication and addition. Recompile existing libraries
+  to pick up these improvements. The public ABI remains at version 8.
+- The interpreter can keep more calls in registers, lower branch tables
+  directly and reuse sparse page lookups for consecutive field transfers.
+- The [benchmark suite](docs/benchmarks.md) restores six kernels and
+  adds a two-worker ECS check. CI verifies their results on every change.
+
+### Fixed
+
+- The macOS reactor test waits for listener readiness before accepting
+  connections, addressing an intermittent failure on busy runners.
+
 ## [0.18.0] - 2026-12-17
 
 - ARM64 AOT code keeps more values in registers through scalar memory operations
