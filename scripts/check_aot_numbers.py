@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare self-contained Rust and Goose AOT executables on identical numeric input."""
+"""Compare self-contained bootstrap and Goose AOT executables on identical numeric input."""
 
 import argparse
 from pathlib import Path
@@ -23,7 +23,7 @@ def patterns(width: int, rng: random.Random) -> list[int]:
     return cases
 
 
-def compare(tmp: Path, build: Path, oracle: Path, width: int, cases: list[int]) -> None:
+def compare(tmp: Path, build: Path, bootstrap: Path, width: int, cases: list[int]) -> None:
     wat = tmp / f"numbers{width}.wat"
     wasm = wat.with_suffix(".wasm")
     unpack = "i32.wrap_i64 f32.reinterpret_i32" if width == 32 else "f64.reinterpret_i64"
@@ -41,7 +41,7 @@ def compare(tmp: Path, build: Path, oracle: Path, width: int, cases: list[int]) 
         call $decimal i64.reinterpret_f64 call $bits call $nl))""")
     subprocess.run([build / "wtime-conformance", "encode", wat, "-o", wasm], check=True)
     executables = []
-    for name, compiler in [("rust", oracle), ("goose", build / "wtime-aot")]:
+    for name, compiler in [("bootstrap", bootstrap), ("goose", build / "wtime-aot")]:
         exe = tmp / name
         subprocess.run([compiler, wasm, "--backend", "x64", "-o", exe], check=True)
         executables.append(exe)
@@ -66,13 +66,13 @@ def compare(tmp: Path, build: Path, oracle: Path, width: int, cases: list[int]) 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--oracle", type=Path, required=True, help="Rust wtime-aot binary")
+    parser.add_argument("--bootstrap", type=Path, required=True, help="bootstrap wtime-aot binary")
     parser.add_argument("--build", type=Path, default=Path("build"))
     args = parser.parse_args()
     rng = random.Random(0x5754494D45)
     with tempfile.TemporaryDirectory() as tmp:
         for width in (32, 64):
-            compare(Path(tmp), args.build, args.oracle, width, patterns(width, rng))
+            compare(Path(tmp), args.build, args.bootstrap, width, patterns(width, rng))
 
 
 if __name__ == "__main__":

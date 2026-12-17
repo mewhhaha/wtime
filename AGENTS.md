@@ -11,13 +11,13 @@
 - Keep core library layering acyclic:
   `types` -> `decode` -> `validate` -> `runtime` -> tools (`aot`, `wasi`, `goose_host`,
   `conformance`, `component`, `bindgen`, `c_api`).
-- Keep `--backend x64`, `--backend aarch64`, `--backend c`, and `--backend rust` in
+- Keep `--backend x64`, `--backend aarch64`, and `--backend c` in
   `src/aot/` aligned on the `wtime-aot` cdylib ABI 8 contract documented in
   `docs/wtime-aot/x64-abi.md`.
 
 ## Verification
 
-- Type-check all 11 entrypoints with `python3 -B scripts/build.py --check-only`.
+- Type-check all 12 entrypoints with `python3 -B scripts/build.py --check-only`.
 - Build all binaries via `goosew` + previous `wtime-aot` and run the full end-to-end
   test suite with `python3 -B scripts/test.py` (pass `--goosew` / `--wtime-aot` if
   not on `PATH`).

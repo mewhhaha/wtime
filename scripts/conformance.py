@@ -1,4 +1,4 @@
-"""Run hash-locked WAST files independently, optionally checking counts against Rust."""
+"""Run hash-locked WAST files independently."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
@@ -6,7 +6,6 @@ import json
 from pathlib import Path
 import re
 import subprocess
-import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 LOCK = ROOT / "docs/architecture/corpus-lock.json"
@@ -46,25 +45,8 @@ def inputs(args, lock):
     return paths
 
 
-def run_file(args, path, profile, scratch):
+def run_file(args, path, profile):
     record = {"ok": False}
-    if args.oracle:
-        report = scratch / "rust.json"
-        report.unlink(missing_ok=True)
-        ref = subprocess.run([args.oracle, "run", "--mode", "decoded", "--profile", profile,
-                              "--suite", path, "--filter", "all", "--report", report],
-                             capture_output=True, timeout=args.timeout)
-        if not report.is_file():
-            raise RuntimeError(f"Rust reference failed on {path}: {ref.stderr[:500]!r}")
-        original = json.loads(report.read_bytes())
-        # A standalone module-only file returns 1 for an empty selection.
-        # Such files still contribute setup checks inside a complete suite.
-        empty = ref.returncode == 1 and original["selected"] == 0 and not original["errors"]
-        if (ref.returncode and not empty) or original["executed"] != original["selected"] or any(
-                original[key] for key in ("skipped", "failed", "unsupported", "text_tool_errors")):
-            raise RuntimeError(f"Incomplete Rust reference on {path}")
-        record["expected"] = original["selected"]
-        record["expected_compatibility"] = original["compatibility_assertions"]
     try:
         result = subprocess.run([args.runner, "run", "--profile", profile, path],
                                 capture_output=True, timeout=args.timeout)
@@ -84,10 +66,6 @@ def run_file(args, path, profile, scratch):
         record["error"] = "script failed"
     elif not passed and not setup:
         record["error"] = "no checks or setup"
-    elif args.oracle and passed != record["expected"]:
-        record["error"] = "assertion count mismatch"
-    elif args.oracle and record["compatibility"] != record["expected_compatibility"]:
-        record["error"] = "compatibility assertion count mismatch"
     else:
         record["ok"] = True
     return record
@@ -101,7 +79,6 @@ def main():
     parser.add_argument("--cache", type=Path, default=ROOT / ".cache")
     parser.add_argument("--fetch", action="store_true", help="fetch missing repositories at locked commits")
     parser.add_argument("--runner", type=Path, default=ROOT / "build/wtime-conformance")
-    parser.add_argument("--oracle", type=Path, help="previous Rust wtime-conformance executable")
     parser.add_argument("--jobs", type=int, default=1, help="parallel WAST processes")
     parser.add_argument("--timeout", type=float, default=30)
     parser.add_argument("--report", type=Path)
@@ -115,9 +92,7 @@ def main():
     records = {}
 
     def execute(path):
-        # The optional reference runner writes rust.json for each input.
-        with tempfile.TemporaryDirectory(dir=report.parent) as temp:
-            return run_file(args, path, profile, Path(temp))
+        return run_file(args, path, profile)
 
     # Start the million-call scripts early, but keep the lock's report order.
     slow = {"return_call.wast", "return_call_ref.wast"}
@@ -135,9 +110,6 @@ def main():
                "compatibility_assertions": sum(x.get("compatibility", 0) for x in records.values()),
                "reported_passes": sum(x.get("passed", 0) for x in records.values()),
                "incomplete_files": sum("passed" not in x for x in records.values())}
-    if args.oracle:
-        summary["expected"] = sum(x["expected"] for x in records.values())
-        summary["matched_in_clean_files"] = sum(x["expected"] for x in records.values() if x["ok"])
     report.write_text(json.dumps({**summary, "results": records}, indent=2) + "\n")
     print(json.dumps(summary))
     return int(summary["files"] != summary["clean_files"])

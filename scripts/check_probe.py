@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Replay Rust v0.15.0's release inputs and compare complete probe responses."""
+"""Replay v0.15.0's release inputs and compare complete probe responses."""
 from __future__ import annotations
 
 import argparse
@@ -15,8 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools/checks"))
 import fuzz_decode as generator
 
-# SHA-256 of ordered, canonical JSON response arrays from Rust 2fe6f48.
-# Running with --oracle also checks each response and identifies differing inputs.
+# SHA-256 of ordered, canonical JSON response arrays from revision 2fe6f48.
 RELEASE = "711780031d5807be5c9d71a15ef8db1da40a080c146b8ad090c406828a002485"
 PROFILES = "e2d4e0a4333072a62de310a00f75c0423052981b91020f56d49abb938ded1a38"
 
@@ -31,7 +30,6 @@ def verify(path: Path, expected: str) -> bytes:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--target", type=Path, default=ROOT / "build/wtime-probe")
-    parser.add_argument("--oracle", type=Path, help="Rust wtime-probe from 2fe6f48")
     args = parser.parse_args()
     baseline = json.loads((ROOT / "docs/verification/fuzz.json").read_bytes())
     verify(Path(generator.__file__), baseline["generator_sha256"])
@@ -47,15 +45,8 @@ def main() -> int:
         path = Path(tmp) / "case.wasm"
 
         def probe(name: str, profile: str, data: bytes) -> dict:
-            nonlocal failures
             path.write_bytes(data)
             result = generator.run_process([args.target, profile, path])
-            if args.oracle:
-                expected = generator.run_process([args.oracle, profile, path])
-                if result != expected:
-                    failures += 1
-                    if failures <= 10:
-                        print(name, profile, "expected", expected, "got", result, file=sys.stderr)
             return result
 
         release = []
@@ -76,7 +67,7 @@ def main() -> int:
         digest = hashlib.sha256(payload).hexdigest()
         print(f"{name} ({len(results)}) {dict(counts)} sha256={digest}")
         if digest != expected or (name == "release" and counts != baseline["statuses"]):
-            print(f"{name} differs from Rust 2fe6f48. Use --oracle for details.", file=sys.stderr)
+            print(f"{name} differs from revision 2fe6f48. Check the recorded digest.", file=sys.stderr)
             failures += 1
     return int(failures != 0)
 

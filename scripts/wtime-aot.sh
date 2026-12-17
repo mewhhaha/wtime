@@ -15,17 +15,7 @@ if [ -r /proc/cpuinfo ]; then
     done < /proc/cpuinfo
     export WTIME_HOST_FLAGS
 fi
-# Only source backends need a host compiler. Run Cargo away from the
-# caller's project, with explicit flags and the same environment for
-# toolchain identification and compilation.
-rust_tool() (
-    cd /
-    env -i PATH="$PATH" HOME="$HOME" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" \
-        CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" RUSTUP_TOOLCHAIN="$toolchain" \
-        TMPDIR="$WTIME_RUST_STAGE" RUST_MIN_STACK=268435456 \
-        CARGO_ENCODED_RUSTFLAGS="$rust_flags" "$@"
-)
-unset WTIME_C_STAGE WTIME_C_TOOLCHAIN WTIME_RUST_STAGE WTIME_RUST_TOOLCHAIN
+unset WTIME_C_STAGE WTIME_C_TOOLCHAIN
 # The compiler validates build options before any cache or toolchain
 # work. Its plan holds only flags and indices into the original argv.
 # Preserve trailing newlines in filenames through command substitution.
@@ -49,7 +39,6 @@ invoke_compiler() {
         if [ "$status" = 124 ]; then
             case "$backend" in
                 c) phase='cgen function emission: exceeded build time limit' ;;
-                rust) phase='rust codegen function emission: exceeded build time limit' ;;
                 *) phase='x64: compilation time limit exceeded' ;;
             esac
             printf 'wtime-aot: %s\n' "$phase" >&2
@@ -62,7 +51,7 @@ invoke_compiler() {
     reply=$("$AOT_ELF" "$host_entry" / --allow-env '*' -- "$@" && printf .)
     reply=${reply%.}
 }
-input= cache= rt= jobs= toolchain=1.99.0 cpu=native limit=3600
+input= cache= jobs= cpu=native limit=3600
 unset WTIME_PGO_SIZE
 plan=false
 case "${1-}" in build|-*|'') plan=true ;; esac
@@ -89,7 +78,7 @@ if "$plan"; then
         "plan "*) ;;
         *) printf '%s' "$reply"; exit 0 ;;
     esac
-    read -r backend lib module_arg cache_arg rt_arg cpu_arg jobs_arg limit_arg toolchain_arg train_arg output_arg duration <<EOF
+    read -r backend module_arg cache_arg cpu_arg jobs_arg limit_arg output_arg duration <<EOF
 ${reply#plan }
 EOF
     i=0
@@ -98,12 +87,10 @@ EOF
         case "$i" in
             "$module_arg") input=$item ;;
             "$cache_arg") cache=$item ;;
-            "$rt_arg") rt=$item ;;
             "$cpu_arg") cpu=$item ;;
             "$jobs_arg") jobs=${item#+} ;;
             "$limit_arg") limit=$item ;;
             "$output_arg") direct_dest=$item ;;
-            "$toolchain_arg") toolchain=$item ;;
         esac
     done
 else
@@ -112,7 +99,7 @@ fi
 # Bound the whole cached build as a group. This includes the external
 # compiler probes, every object and the final link. The child reparses
 # argv itself, and handles TERM via its normal staging cleanup traps.
-if [ "${1-}" = build ] && { [ "$limit_arg" -gt 0 ] || [ "$train_arg" -gt 0 ]; } && [ -f "$input" ]; then
+if [ "${1-}" = build ] && [ "$limit_arg" -gt 0 ] && [ -f "$input" ]; then
     if [ "${WTIME_AOT_TIMER-}" != "$PPID" ]; then
         status=0
         timeout --kill-after=5 "$limit" sh -c 'WTIME_AOT_TIMER=$PPID; export WTIME_AOT_TIMER; exec "$0" "$@"' "$0" "$@" || status=$?
@@ -201,14 +188,14 @@ if [ "${1-}" = build ] && [ -f "$input" ]; then
         fi
         export WTIME_CACHE_ROOT
     fi
-    # read_module rejects C and Rust inputs over 256 MiB before codegen.
+    # read_module rejects C inputs over 256 MiB before codegen.
     # Let Goose report that error without invoking external tools whose
     # CPU probe warnings could change the diagnostic.
     if [ "$WTIME_INPUT_SIZE" -gt 268435456 ]; then
         :
     elif [ "$backend" = c ]; then
         # On large guests GCC can spend minutes optimizing individual
-        # functions. Use Clang when available, as in the Rust driver.
+        # functions. Use Clang when available.
         skip_cgp=0
         if [ "$WTIME_INPUT_SIZE" -ge 131072 ] && command -v clang >/dev/null 2>&1; then
             cc_path=$(command -v clang)
@@ -225,23 +212,6 @@ if [ "${1-}" = build ] && [ -f "$input" ]; then
         WTIME_C_STAGE=$(mktemp -d -- "$WTIME_CACHE_ROOT/.c.stage-XXXXXXXXXXXX")
         trap 'rm -rf -- "$WTIME_C_STAGE"' EXIT
         export WTIME_C_STAGE WTIME_C_TOOLCHAIN
-    elif [ "$backend" = rust ]; then
-        rust_flags="-Ctarget-cpu=$cpu"
-        WTIME_RUST_STAGE=$(realpath -- "$(mktemp -d)")
-        trap 'rm -rf -- "$WTIME_RUST_STAGE"' EXIT
-        WTIME_RUST_TOOLCHAIN=$(
-            sha256sum < "$AOT_ELF"
-            rust_tool rustc -Vv
-            rust_tool cargo -V
-            rust_tool rustc --print cfg -Ctarget-cpu="$cpu"
-            for config in "${CARGO_HOME:-$HOME/.cargo}"/config "${CARGO_HOME:-$HOME/.cargo}"/config.toml; do
-                if [ -f "$config" ]; then sha256sum -- "$config"; fi
-            done
-            if [ "$lib" = 0 ] && [ -n "$rt" ]; then
-                (cd -- "$rt" && sha256sum Cargo.toml && find src -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum)
-            fi
-        )
-        export WTIME_RUST_STAGE WTIME_RUST_TOOLCHAIN
     fi
 fi
 # Store immutable C objects by the preprocessed unit, compiler and flags.
@@ -387,70 +357,7 @@ publish_cache() {
     mv -fT -- "$stage.sha256" "$dest.sha256"
 }
 
-build_rust() {
-    dest=${reply#rust }
-    set -- build --release --quiet --offline --manifest-path "$WTIME_RUST_STAGE/Cargo.toml" --target-dir "$WTIME_RUST_STAGE/target"
-    if [ -n "$jobs" ] && [ "$jobs" != 0 ]; then set -- "$@" --jobs "$jobs"; fi
-    if [ "$limit_arg" -le 0 ] && [ "$train_arg" -le 0 ]; then
-        rust_tool timeout --kill-after=5 "$limit" cargo "$@" </dev/null
-    else
-        rust_tool cargo "$@" </dev/null
-    fi
-    case "$dest" in
-        */library.so) file=libaot_guest.so ;;
-        */program) file=aot-guest ;;
-        *) exit 1 ;;
-    esac
-    stage=$(mktemp -- "$dest.stage-XXXXXXXXXXXX")
-    trap 'rm -rf -- "$WTIME_RUST_STAGE"; rm -f -- "$stage" "$stage.sha256"' EXIT
-    cp -- "$WTIME_RUST_STAGE/target/release/$file" "$stage"
-    digest "$stage" > "$stage.sha256"
-    publish_cache
-}
-
-# The training command receives only the explicitly supplied arguments
-# and LLVM's private output pattern. Nonzero guest exits can be normal.
-train_rust() {
-    shift "$((train_arg-1))"
-    raw=$WTIME_RUST_STAGE/profiles
-    mkdir -- "$raw"
-    env -i LLVM_PROFILE_FILE="$raw/%m-%p.profraw" "$dest" "$@" </dev/null >/dev/null 2>&1 || :
-    set -- "$raw"/*.profraw
-    if [ ! -f "$1" ]; then
-        echo 'wtime-aot build: the training run wrote no profile' >&2
-        exit 1
-    fi
-    sysroot=$(rust_tool rustc --print sysroot)
-    host=$(rust_tool rustc -vV | sed -n 's/^host: //p')
-    merge=$sysroot/lib/rustlib/$host/bin/llvm-profdata
-    if [ ! -f "$merge" ]; then
-        printf 'wtime-aot build: %s is missing: install it with `rustup component add llvm-tools --toolchain %s`\n' "$merge" "$toolchain" >&2
-        exit 1
-    fi
-    merged=$WTIME_RUST_STAGE/merged.profdata
-    env -i PATH="$PATH" HOME="$HOME" TMPDIR="$WTIME_RUST_STAGE" \
-        "$merge" merge -o "$merged" "$@" </dev/null >/dev/null
-    hash=$(sha256sum < "$merged")
-    WTIME_RUST_TOOLCHAIN="$identity/profile-use/${hash%% *}"
-    rust_flags="$target_flags$separator-Cprofile-use=$merged"
-}
-
-if [ "${train_arg:-0}" -gt 0 ] && [ -n "${WTIME_RUST_STAGE-}" ]; then
-    identity=$WTIME_RUST_TOOLCHAIN
-    WTIME_RUST_TOOLCHAIN="$identity/profile-generate"
-    target_flags=$rust_flags
-    separator=$(printf '\037')
-    rust_flags="$target_flags$separator-Cprofile-generate"
-    prepare_artifact "$@"
-    case "$reply" in
-        "hit "*) dest=${reply#hit } ;;
-        "rust "*) build_rust ;;
-        *) exit 1 ;;
-    esac
-    train_rust "$@"
-fi
-
-# Keep unrelated files (including Cargo's target directory) on regeneration.
+# Keep unrelated files on regeneration.
 # A new project can be published with one rename. In an existing tree replace
 # individual files atomically, without writing through directory symlinks.
 publish_project() (
@@ -473,7 +380,7 @@ publish_project() (
 
 if [ -n "$direct_limit" ]; then
     case "$backend" in
-        c|rust)
+        c)
             while [ "${direct_dest%/}" != "$direct_dest" ] && [ "$direct_dest" != / ]; do
                 direct_dest=${direct_dest%/}
             done ;;
@@ -481,7 +388,7 @@ if [ -n "$direct_limit" ]; then
     parent=${direct_dest%/*}
     if [ "$parent" = "$direct_dest" ]; then parent=.; fi
     case "$backend" in
-        c|rust) if [ -d "$direct_dest" ]; then parent=$direct_dest; fi ;;
+        c) if [ -d "$direct_dest" ]; then parent=$direct_dest; fi ;;
     esac
     work=$(mktemp -d -- "$parent/.wtime-aot.stage-XXXXXXXXXXXX")
     trap 'rm -rf -- "$work"' EXIT
@@ -497,11 +404,10 @@ if [ -n "$direct_limit" ]; then
 fi
 prepare_artifact "$@"
 case "$direct_limit:${backend-}" in
-    ?*:c|?*:rust) publish_project "$work/out" "$direct_dest"; exit 0 ;;
+    ?*:c) publish_project "$work/out" "$direct_dest"; exit 0 ;;
 esac
 case "$reply" in
     "hit "*) printf '%s\n' "${reply#hit }"; exit 0 ;;
-    "rust "*) build_rust; printf '%s\n' "$dest"; exit 0 ;;
     "cc "[012]" "*)
         rest=${reply#cc }
         opt=${rest%% *}

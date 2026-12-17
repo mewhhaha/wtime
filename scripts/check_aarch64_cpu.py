@@ -1,4 +1,4 @@
-"""Check ARM64 target names, cache grouping and execution against Rust."""
+"""Check ARM64 target names, cache grouping and execution against the previous compiler."""
 import argparse
 from pathlib import Path
 import shlex
@@ -8,7 +8,7 @@ import tempfile
 from check_x64_cpu import DRIVER, WAT, execute, run
 
 
-# Rust accepts syntactically valid CPU names but has a single ARM64 profile.
+# the previous compiler accepts syntactically valid CPU names but has a single ARM64 profile.
 # Exercise that contract with generic, vendor, foreign and unknown names.
 TARGETS = ("native", "generic", "cortex-a53", "cortex-a76", "neoverse-n1",
            "apple-m2", "x86-64-v4", "unknown-cpu")
@@ -35,7 +35,7 @@ def compare(tmp, compiler, wasm, driver, runners):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--oracle", type=Path, required=True)
+    parser.add_argument("--bootstrap", type=Path, required=True)
     parser.add_argument("--aot", type=Path, default=Path("build/wtime-aot"))
     parser.add_argument("--cc", default="cc")
     parser.add_argument("--qemu", help="qemu-aarch64 for cross compilation")
@@ -51,7 +51,7 @@ def main():
         wat.write_text(WAT)
         wasm = wat.with_suffix(".wasm")
         run("wat2wasm", wat, "-o", wasm)
-        for label, compiler in (("rust", args.oracle), ("goose", args.aot)):
+        for label, compiler in (("previous", args.bootstrap), ("goose", args.aot)):
             tmp = root / label
             tmp.mkdir()
             compare(tmp, compiler, wasm, driver, runners)
@@ -60,7 +60,7 @@ def main():
                 flags = ["--backend", "aarch64", "--target-cpu", bad]
                 command = ["build", wasm, "--cache", root / "bad"] if cached else [wasm, "-o", root / "bad"]
                 results = []
-                for compiler in (args.oracle, args.aot):
+                for compiler in (args.bootstrap, args.aot):
                     proc = subprocess.run([compiler, *command, *flags], capture_output=True, timeout=30)
                     results.append((proc.returncode, proc.stdout, proc.stderr))
                 assert results[0] == results[1] and results[0][0] != 0, (bad, results)

@@ -8,9 +8,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates curl python3 libgcc-s1 && rm -rf /var/lib/apt/lists/*
 RUN set -eu; mkdir -p /opt/goose; \
     curl -fsSL --retry 4 -o goose.tar.gz https://github.com/mewhhaha/goose-to-wasm/releases/download/v2026.6-7/goose-to-wasm-v2026.6-7-linux-x64.tar.gz; \
-    curl -fsSL --retry 4 -o aot.tar.gz https://github.com/mewhhaha/wtime/releases/download/v0.14.0/wtime-aot-v0.14.0-x86_64-unknown-linux-gnu.tar.gz; \
+    curl -fsSL --retry 4 -o aot.tar.gz https://github.com/mewhhaha/wtime/releases/download/v0.17.1/wtime-aot-v0.17.1-x86_64-unknown-linux-gnu.tar.gz; \
     echo '42ac0899442e0c2ce5f45a7e8e16fe8de497879ae0df7d9281136a34ab9f3851  goose.tar.gz' | sha256sum -c -; \
-    echo 'a644f9a08e5052436e789c1bdd5c9bfed0be24699f2f9012e5482bda67516e44  aot.tar.gz' | sha256sum -c -; \
+    echo '519a30f17d9cb67b3e5a09ca599949aaf8daab8eb390638099bc9f990c8a9285  aot.tar.gz' | sha256sum -c -; \
     tar -xf goose.tar.gz --strip-components=1 -C /opt/goose; \
     tar -xf aot.tar.gz -C /usr/local/bin wtime-aot; \
     chmod +x /opt/goose/bin/goosew /usr/local/bin/wtime-aot

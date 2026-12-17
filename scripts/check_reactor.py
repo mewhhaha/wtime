@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check Linux and desktop Goose reactor behavior against the original Rust integration suite."""
+"""Check Linux and desktop Goose reactor behavior against the original integration suite."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import os
@@ -64,30 +64,12 @@ def desktop_run(tools, wine):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("reference", nargs="?", type=Path, help="Rust checkout at 2fe6f48")
     parser.add_argument("--desktop", type=Path, help="directory of cross-built tools")
     parser.add_argument("--wine", action="store_true")
     parser.add_argument("--threads", action="store_true", help="run the native two-instance fixture")
     parser.add_argument("--goosew")
     parser.add_argument("--wtime-aot")
     args = parser.parse_args()
-    expected = None
-    if args.reference:
-        rust = subprocess.check_output(
-            ["cargo", "test", "--locked", "--test", "reactor"],
-            cwd=args.reference / "tools/wtime-wasi-host", text=True,
-        )
-        expected = sorted(re.findall(r"^test (\w+) \.\.\. ok$", rust, re.MULTILINE))
-        count = 13 if os.name == "nt" else 14
-        if f"{count} passed; 0 failed; 0 ignored;" not in rust or len(expected) != count:
-            raise AssertionError(rust)
-        units = subprocess.check_output(
-            ["cargo", "test", "--locked", "--lib", "os_reactor::tests::"],
-            cwd=args.reference / "tools/wtime-wasi-host", text=True,
-        )
-        names = set(re.findall(r"^test os_reactor::tests::(\w+) \.\.\. ok$", units, re.MULTILINE))
-        if names != LINUX_CASES | OTHER_PLATFORMS or "7 passed; 0 failed; 0 ignored;" not in units:
-            raise AssertionError(units)
     threads = args.threads
     if threads and (not args.desktop or args.wine):
         parser.error("--threads requires a native --desktop directory")
@@ -98,12 +80,6 @@ def main():
             driver = Path(__file__).with_name("check_reactor_threads.py")
             output += subprocess.check_output([sys.executable, "-B", driver, args.desktop],
                                               text=True, timeout=30)
-        if expected is not None:
-            if not threads:
-                expected.remove("waker_interrupts_blocked_poll_across_threads")
-            if os.name == "nt":
-                # The adapted descriptor test also exercises Winsock handles.
-                expected = sorted([*expected, "unix_as_fd_and_raw_fd_registration"])
     else:
         with tempfile.TemporaryDirectory() as directory:
             tmp = Path(directory)
@@ -115,8 +91,6 @@ def main():
     actual = sorted(re.findall(r"^ok (\w+)$", output, re.MULTILINE))
     if rc or len(set(actual)) != count or len(actual) != count:
         raise AssertionError(f"Goose reactor exited with {rc}\n{output}")
-    if expected is not None and actual != expected:
-        raise AssertionError(f"Rust {expected}\nGoose {actual}")
     matched = sorted(re.findall(r"^unit (\w+)$", output, re.MULTILINE))
     if matched != sorted(LINUX_CASES):
         raise AssertionError(f"Goose reactor library cases {matched}")
@@ -126,8 +100,6 @@ def main():
     print(f"{host} reactor passed {count} integration cases, four library cases, component wakeup and the 513-entry poll check")
     if args.desktop and not threads:
         print("Desktop exclusion: waking a blocked poll from a second Goose thread")
-    if expected:
-        print("Three implementation-specific platform helper tests ran on Rust only")
 
 
 if __name__ == "__main__":

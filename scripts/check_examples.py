@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Build and run the core embedding examples, optionally comparing Rust main."""
+"""Build and run the core embedding examples."""
 import argparse
+import hashlib
 from pathlib import Path
 import subprocess
 
@@ -11,7 +12,6 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--reference", type=Path)
     parser.add_argument("--out-dir", type=Path, default=ROOT / "build")
     parser.add_argument("--goosew")
     parser.add_argument("--wtime-aot")
@@ -23,10 +23,7 @@ def main():
     guest = out / "suspension.wasm"
     subprocess.run([out.parent / "wtime-conformance", "encode", ROOT / "examples/suspension.wat",
                     "-o", guest], check=True)
-    if args.reference:
-        original = args.reference / "crates/wtime-runtime/examples/suspension.wasm"
-        if guest.read_bytes() != original.read_bytes():
-            raise AssertionError("suspension fixture differs from Rust")
+    assert hashlib.sha256(guest.read_bytes()).hexdigest() == "468832dbb3e8083aafc5b27f7c0a142904cef4272d4c86fc6e0bc9997f68f431"
     for name in ("embedding", "suspension"):
         wasm = out / f"{name}.host.wasm"
         exe = out / name
@@ -37,12 +34,8 @@ def main():
         exe.chmod(0o755)
         command = [exe] if name == "embedding" else [exe, "--allow-files", out, "--", guest]
         result = subprocess.check_output(command, timeout=10)
-        if args.reference:
-            expected = subprocess.check_output(
-                ["cargo", "run", "--quiet", "--locked", "-p", "wtime-runtime", "--example", name],
-                cwd=args.reference)
-            if result != expected:
-                raise AssertionError((name, result, expected))
+        expected = b"20 + 22 = 42\n" if name == "embedding" else b"suspended with 7; resumed with 9\n"
+        assert result == expected, (name, result)
         print(result.decode(), end="")
 
 

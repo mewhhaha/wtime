@@ -1,4 +1,4 @@
-"""Replay HTTP portions of the Rust wasi_http_sockets_async integration tests."""
+"""Replay HTTP portions of the wasi_http_sockets_async integration tests."""
 import argparse
 from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor
@@ -243,7 +243,7 @@ def check_shutdown(runner):
 
 
 def check_graceful_drain(runner):
-    """Replay the 220 ms and 1500 ms handlers from v070_production_server.rs."""
+    """Replay the 220 ms and 1500 ms handlers from v070_production_server."""
     for guest, timeout, cancel in (("http-drain.wasm", "5000", False), ("http-cancel.wasm", "120", True)):
         flags = ("--access-log", "--shutdown-timeout-ms", timeout)
         with server_process(runner, guest, flags=flags) as (addr, proc):
@@ -772,7 +772,7 @@ def read_metrics(proc, guest_output=b""):
 
 
 def check_metrics(harness):
-    """Match the callback assertions in v070_production_server.rs."""
+    """Match the callback assertions in v070_production_server."""
     def exchange(path):
         with socket.create_connection(addr, timeout=5) as conn, conn.makefile("rb") as stream:
             request(conn, b"GET", path, b"Connection: close\r\n")
@@ -829,7 +829,7 @@ def check_metrics(harness):
 
 
 def check_contexts(harness):
-    # streaming_https_server.rs checks that a failed factory on HEAD
+    # streaming_https_server checks that a failed factory on HEAD
     # returns 500 with no body. Also check GET, recovery and a local quota.
     with server_process(harness, "http-framing.wasm", mode="factory") as (addr, proc):
         def exchange(method, path):
@@ -1049,26 +1049,25 @@ def check_client(harness):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--runner", type=Path, default=ROOT / "build/wtime-run")
-    parser.add_argument("--oracle", type=Path)
     args = parser.parse_args()
-    for runner in filter(None, (args.oracle, args.runner)):
-        check_serve_errors(runner)
-        check_command(runner)
-        check_localhost(runner)
-        check_server(runner)
-        check_server(runner, regression=True)
-        check_persistent(runner)
-        check_streaming(runner)
-        check_framing(runner)
-        check_uploads(runner)
-        check_shutdown(runner)
-        check_graceful_drain(runner)
-        check_execution_limits(runner)
-        check_workers(runner)
-        check_pooling(runner)
-        check_access_log(runner)
-        print(f"{runner}: 6 serve errors, 2 pool option errors, 1 timer and HTTP command, "
-              "91 HTTP/1.x server exchanges matched", flush=True)
+    runner = args.runner
+    check_serve_errors(runner)
+    check_command(runner)
+    check_localhost(runner)
+    check_server(runner)
+    check_server(runner, regression=True)
+    check_persistent(runner)
+    check_streaming(runner)
+    check_framing(runner)
+    check_uploads(runner)
+    check_shutdown(runner)
+    check_graceful_drain(runner)
+    check_execution_limits(runner)
+    check_workers(runner)
+    check_pooling(runner)
+    check_access_log(runner)
+    print(f"{runner}: 6 serve errors, 2 pool option errors, 1 timer and HTTP command, "
+          "91 HTTP/1.x server exchanges matched", flush=True)
 
 
 if __name__ == "__main__":

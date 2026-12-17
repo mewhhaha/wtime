@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
-"""Compare the Rust and Goose direct hosts with identical guest modules and input."""
+"""Replay direct imports against recorded output and file effects."""
 
 import argparse
+import base64
+from check_runtime import load
 import os
 from pathlib import Path
 import random
@@ -101,7 +103,7 @@ def other_imports():
 
 
 def numeric():
-    # Input and display cases from tools/wtime-goose/src/{pytext,float}.rs.
+    # Input and display cases from the direct host formatter.
     for token in (b"12", b"+1_0", b"-9223372036854775808", b"\xa0+5\x85", b"0"*30+b"7",
                   b"9223372036854775808", b"1__0", b"\x1f12", b"a'b", b"a'b\"c", b"\xe9", b"9"*4301,
                   b"", b"-9223372036854775809", b"-0", b"  \t\r\n\v\f-2_000", b"a"*320):
@@ -231,11 +233,11 @@ def replay():
 
 
 def main():
+    recorded = load("goose_imports")
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--oracle", type=Path, required=True)
     parser.add_argument("--build", type=Path, default=Path("build"))
     options = parser.parse_args()
-    hosts = [options.oracle.resolve(), (options.build / "wtime-goose").resolve()]
+    host = (options.build / "wtime-goose").resolve()
     env = dict(os.environ, WTIME_TEST_VALUE="value with spaces")
     env.pop("WTIME_TEST_NONE", None)
     matched = total = 0
@@ -256,17 +258,13 @@ def main():
                                       capture_output=True, timeout=10)
                 return proc.returncode, proc.stdout, proc.stderr, output.read_bytes() if output.exists() else None
 
-            rust, goose = map(outcome, hosts)
-            if label.startswith("reserve-") and label != "reserve-error":
-                assert rust[1] == b"330" and rust[3] == b"!!", (label,rust)
-            if rust == goose and rust[0] >= 0:
-                matched += 1
-                continue
-
-            def summary(result):
-                rc, out, err, file = result
-                return rc, len(out), out[:50], err[:150], file
-            print(label, summary(rust), summary(goose))
+            code, out, err, file = recorded[total - 1]
+            expected = (code, base64.b64decode(out), base64.b64decode(err),
+                        None if file is None else base64.b64decode(file))
+            actual = outcome(host)
+            assert actual == expected, (label, str(actual)[:300], str(expected)[:300])
+            matched += 1
+    assert total == len(recorded)
     print(f"Matched {matched}/{total} direct import cases")
     if matched != total:
         raise SystemExit(1)

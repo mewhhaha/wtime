@@ -2,7 +2,6 @@
 import argparse
 import os
 from pathlib import Path
-import struct
 import subprocess
 import tempfile
 
@@ -632,7 +631,7 @@ def run_driver(driver: Path, so: Path, script: str) -> list[str]:
     return out.splitlines()
 
 
-def check(aot: Path, oracle: Path | None, reference: Path | None) -> None:
+def check(aot: Path, bootstrap: Path | None, reference: Path | None) -> None:
     wasm_bytes = build_test_wasm()
     script = build_input_script()
     n_cases = script.count("\n")
@@ -680,10 +679,10 @@ def check(aot: Path, oracle: Path | None, reference: Path | None) -> None:
         sos.append(("goose-pgo-gen", pgo_gen_so))
         sos.append(("goose-pgo-use", pgo_use_so))
 
-        if oracle is not None:
+        if bootstrap is not None:
             ref_so = tmp / "ref.so"
-            subprocess.run([str(oracle), str(wasm), "--backend", "x64", "--cdylib", "-o", str(ref_so)], check=True, timeout=60)
-            sos.insert(0, ("rust-oracle", ref_so))
+            subprocess.run([str(bootstrap), str(wasm), "--backend", "x64", "--cdylib", "-o", str(ref_so)], check=True, timeout=60)
+            sos.insert(0, ("bootstrap", ref_so))
 
         baseline_label, baseline_so = sos[0]
         expected = run_driver(driver, baseline_so, script)
@@ -699,7 +698,7 @@ def check(aot: Path, oracle: Path | None, reference: Path | None) -> None:
 
         # Verify sparse narrowing actually fired on graph_bfs (zero `call` inside `run`).
         if reference is not None:
-            gbfs = reference / "tools/wtime-aot/fixtures/graph_bfs.wasm"
+            gbfs = reference / "graph_bfs.wasm"
             gbfs_so = tmp / "gbfs.so"
             subprocess.run([str(aot), str(gbfs), "--backend", "x64", "--cdylib", "-o", str(gbfs_so)], check=True, timeout=60)
             dis = subprocess.check_output(["objdump", "-d", "-M", "intel", str(gbfs_so)], text=True)
@@ -711,7 +710,7 @@ def check(aot: Path, oracle: Path | None, reference: Path | None) -> None:
                 if "\tret" in l:
                     break
             assert not any("\tcall " in l for l in fn_lines), "graph_bfs run() still contains a call instruction!"
-        # Standalone executable parity check (opt vs baseline vs oracle).
+        # Standalone executable parity check (opt vs baseline vs bootstrap).
         st_wasm = tmp / "standalone_sparse.wasm"
         st_wasm.write_bytes(build_standalone_wasm())
         st_bins: list[tuple[str, Path]] = []
@@ -719,10 +718,10 @@ def check(aot: Path, oracle: Path | None, reference: Path | None) -> None:
             out_bin = tmp / f"st_{label}.elf"
             subprocess.run([str(aot), str(st_wasm), "--backend", "x64", *extra, "-o", str(out_bin)], check=True, timeout=60)
             st_bins.append((label, out_bin))
-        if oracle is not None:
+        if bootstrap is not None:
             ref_bin = tmp / "st_ref.elf"
-            subprocess.run([str(oracle), str(st_wasm), "--backend", "x64", "-o", str(ref_bin)], check=True, timeout=60)
-            st_bins.insert(0, ("rust-oracle", ref_bin))
+            subprocess.run([str(bootstrap), str(st_wasm), "--backend", "x64", "-o", str(ref_bin)], check=True, timeout=60)
+            st_bins.insert(0, ("bootstrap", ref_bin))
         st_rcs = [(label, subprocess.run([str(b)], timeout=30).returncode) for label, b in st_bins]
         assert len({rc for _, rc in st_rcs}) == 1 and st_rcs[0][1] > 0, f"Standalone mismatch: {st_rcs}"
 
@@ -732,7 +731,6 @@ def check(aot: Path, oracle: Path | None, reference: Path | None) -> None:
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--aot", type=Path, default=Path("build/wtime-aot"))
-    p.add_argument("--oracle", type=Path)
-    p.add_argument("--reference", type=Path)
+    p.add_argument("--bootstrap", type=Path)
     args = p.parse_args()
-    check(args.aot.resolve(), args.oracle.resolve() if args.oracle else None, args.reference.resolve() if args.reference else None)
+    check(args.aot.resolve(), args.bootstrap.resolve() if args.bootstrap else None, Path("tests/fixtures/aot"))

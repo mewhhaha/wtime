@@ -1,4 +1,4 @@
-"""Link native C clients against Rust and both Goose library formats."""
+"""Link native C clients against both Goose library formats."""
 import argparse
 import ctypes
 import os
@@ -8,8 +8,7 @@ import subprocess
 import sys
 import tempfile
 
-from check_c_api import ROOT, compare_core, inventory
-from release_versions import lifecycle_output
+from check_c_api import ROOT, header_names
 
 
 def client(tmp, label, source, library):
@@ -32,13 +31,10 @@ def client(tmp, label, source, library):
     return exe
 
 
-def compare(tmp, checkout, tools, inputs):
-    host = checkout / "tools/wtime-c-api"
-    rust = host / "target/debug"
-    source = host / "tests/c_smoke.rs"
+def compare(tmp, tools, inputs):
     header = ROOT / "include/wtime.h"
-    assert header.read_bytes() == (host / "include/wtime.h").read_bytes()
-    api, used = inventory(header, source)
+    api = header_names(header)
+    assert len(api) == 77, api
     shutil.copytree(header.parent, tmp / "include")
     if os.name == "nt":
         shared = "wtime_c_api.dll"
@@ -50,9 +46,8 @@ def compare(tmp, checkout, tools, inputs):
     lib = ctypes.CDLL(str(tools / shared))
     missing = sorted(name for name in api if not getattr(lib, name, None))
     assert not missing, missing
-    print(f"Goose shared library supplies {len(api)} API names including {len(used)} original references", flush=True)
-    libraries = {"Rust": rust / link, "Goose": tools / link, "Static": tools / archive}
-    compare_core(tmp, source, libraries, client)
+    print(f"Goose shared library supplies {len(api)} API names", flush=True)
+    libraries = {"Goose": tools / link, "Static": tools / archive}
     fixture = ROOT / "tests/fixtures/c-api"
     for name in ("lifecycle", "callback", "core", "generations", "command"):
         guest = "core" if name == "generations" else name
@@ -63,21 +58,20 @@ def compare(tmp, checkout, tools, inputs):
             p = subprocess.run([exe, *args], cwd=tmp, capture_output=True, timeout=60)
             if p.returncode:
                 raise RuntimeError(f"{label} {name} failed ({p.returncode}): {p.stderr!r}")
-            if label == "Rust":
-                reference = lifecycle_output(p.stdout) if name == "lifecycle" else p.stdout
+            if reference is None:
+                reference = p.stdout
             elif p.stdout != reference:
                 raise AssertionError((name, label, p.stdout, reference))
-        print(f"Rust, Goose shared and Goose static passed {name}", flush=True)
+        print(f"Goose shared and Goose static passed {name}", flush=True)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("reference", type=Path)
     parser.add_argument("tools", type=Path)
     parser.add_argument("inputs", type=Path)
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as td:
-        compare(Path(td), args.reference.resolve(), args.tools.resolve(), args.inputs.resolve())
+        compare(Path(td), args.tools.resolve(), args.inputs.resolve())
 
 
 if __name__ == "__main__":

@@ -1,4 +1,4 @@
-;; Based on the protocol cases in aarch64/tests_aarch64/cdylib_abi.rs.
+;; AArch64 library protocol cases.
 (module
   (import "env" "cb" (func $cb (param i32) (result i32)))
   (memory (export "wtime:memory") 1 4)

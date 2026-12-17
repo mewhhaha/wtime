@@ -1,4 +1,4 @@
-"""Compare x64 target selection, generated instructions and guest entry against Rust."""
+"""Compare x64 target selection, generated instructions and guest entry against the previous compiler."""
 import argparse
 from pathlib import Path
 import re
@@ -107,7 +107,7 @@ def check(tmp, compiler, wasm, large, driver, qemu):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--oracle", required=True, type=Path)
+    parser.add_argument("--bootstrap", required=True, type=Path)
     parser.add_argument("--aot", default=Path("build/wtime-aot"), type=Path)
     parser.add_argument("--cc", default="cc", help="C compiler targeting the oldest CPU tested")
     parser.add_argument("--qemu", help="qemu-x86_64 for additional CPU compatibility checks")
@@ -127,7 +127,7 @@ def main():
         with large.open("ab") as out:
             out.write(b"\x00\x80\x80\x08" + bytes(131072))
         results = []
-        for i, compiler in enumerate((args.oracle, args.aot)):
+        for i, compiler in enumerate((args.bootstrap, args.aot)):
             folder = tmp / str(i)
             folder.mkdir()
             results.append(check(folder, compiler, wasm, large, driver, args.qemu))

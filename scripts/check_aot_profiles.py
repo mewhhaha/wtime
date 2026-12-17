@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exchange executable and Library Protocol profiles with Rust on Linux x64 and ARM64."""
+"""Exchange executable and Library Protocol profiles with bootstrap on Linux x64 and ARM64."""
 
 import argparse
 from hashlib import sha256
@@ -284,7 +284,7 @@ def ranked_targets(tmp, wasm, compilers, backend, runner):
     profile = tmp / "ranked.wtpgo"
     train = tmp / "ranked-train"
     flags = [wasm, "--backend", backend]
-    subprocess.run([compilers["rust"], *flags, "--pgo-gen", profile, "-o", train], check=True, timeout=30)
+    subprocess.run([compilers["bootstrap"], *flags, "--pgo-gen", profile, "-o", train], check=True, timeout=30)
     invoke(train, 1, runner)
     data = bytearray(profile.read_bytes())
     assert struct.unpack_from("<II", data, 8) == (5, 1)
@@ -339,13 +339,13 @@ def clock_policy(tmp, build, compilers, backend, runner):
     print(f"{backend} matched standalone clock policy and guest argument boundaries")
 
 
-def compare(tmp: Path, build: Path, oracle: Path, backend, runner, cc) -> None:
+def compare(tmp: Path, build: Path, bootstrap: Path, backend, runner, cc) -> None:
     wat = tmp / "dispatch.wat"
     wasm = tmp / "dispatch.wasm"
     wat.write_text(PROGRAM)
     encode(build, wat, wasm)
     inputs = wasm.read_bytes()
-    compilers = {"rust": oracle, "goose": build / "wtime-aot"}
+    compilers = {"bootstrap": bootstrap, "goose": build / "wtime-aot"}
     clock_policy(tmp, build, compilers, backend, runner)
     for size in (0, 262144):
         # A custom section crosses a leaf boundary without changing execution.
@@ -385,11 +385,11 @@ def compare(tmp: Path, build: Path, oracle: Path, backend, runner, cc) -> None:
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--oracle", type=Path, required=True, help="Rust wtime-aot binary")
+    parser.add_argument("--bootstrap", type=Path, required=True, help="bootstrap wtime-aot binary")
     parser.add_argument("--build", type=Path, default=Path("build"))
     parser.add_argument("--backend", choices=("x64", "aarch64"), default="x64")
     parser.add_argument("--qemu", help="qemu-aarch64 executable when cross testing")
     parser.add_argument("--cc", default="cc", help="C compiler for the library caller")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as tmp:
-        compare(Path(tmp), args.build, args.oracle, args.backend, [args.qemu] if args.qemu else [], args.cc)
+        compare(Path(tmp), args.build, args.bootstrap, args.backend, [args.qemu] if args.qemu else [], args.cc)

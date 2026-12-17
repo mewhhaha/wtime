@@ -45,8 +45,6 @@ def stable(result):
 
 def compare(args, directory):
     tools = [args.runner]
-    if args.oracle:
-        tools.append(args.oracle)
     image = directory / "program.cwasm"
 
     def encode(name, source):
@@ -61,7 +59,7 @@ def compare(args, directory):
         return subprocess.run([tool, "compile", "--fuel", path, "-o", image],
                               capture_output=True, timeout=15)
 
-    count = exact = 0
+    count = 0
     for name, source, expected in inputs():
         path = encode(name, source)
         raw = []
@@ -83,10 +81,7 @@ def compare(args, directory):
         traces = [re.sub(rb"module\[1\]\+0x[0-9a-f]+", b"module[1]+PC", r[2]) for r in raw]
         assert traces[0] == traces[-1], (name, raw)
         count += 1
-        exact += raw[0] == raw[-1]
     print(f"{count} source and precompiled cases agreed per producer, including return PCs")
-    if args.oracle:
-        print(f"{exact}/{count} agreed across compilers after normalizing exception addresses")
 
     malformed = directory / "truncated.wasm"
     malformed.write_bytes(b"\0asm\1\0\0\0\1\1\3")
@@ -121,7 +116,6 @@ def compare(args, directory):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--oracle", type=Path)
     parser.add_argument("--runner", type=Path, default=ROOT / "build/wtime-run")
     parser.add_argument("--encoder", type=Path, default=ROOT / "build/wtime-conformance")
     with tempfile.TemporaryDirectory() as work:

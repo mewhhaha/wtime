@@ -8,8 +8,8 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 GLOBAL = "(global (mut i32) (i32.const 0))"
-# Minimum successful --fuel from Rust 2fe6f48. Verify both sides of each
-# boundary again with --oracle, including initialization and the first call.
+# Minimum successful --fuel from revision 2fe6f48. Verify both sides of each
+# boundary, including initialization and the first call.
 GC_GLOBALS = ('(type $node (struct (field i32))) (global $flag (export "flag") (mut i32) (i32.const 0)) '
               '(global $keep (mut (ref null $node)) (ref.null $node))')
 GC_LOCAL = '(local $p (ref null $node)) (local.set $p (struct.new $node (i32.const 42))) '
@@ -120,19 +120,17 @@ def check_commands(runner, conf, tmp):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--oracle", type=Path)
     parser.add_argument("--runner", type=Path, default=ROOT / "build/wtime-run")
     parser.add_argument("--encoder", type=Path, default=ROOT / "build/wtime-conformance")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
-        for runner in filter(None, (args.oracle, args.runner)):
-            check_commands(runner, args.encoder, tmp)
+        runner = args.runner
+        check_commands(runner, args.encoder, tmp)
         for name, (reference, prefix, body) in CASES.items():
             path = encode(args.encoder, tmp, prefix, body)
-            for runner in filter(None, (args.oracle, args.runner)):
-                assert not succeeds(runner, path, reference - 1), (name, runner)
-                assert succeeds(runner, path, reference), (name, runner)
+            assert not succeeds(runner, path, reference - 1), (name, runner)
+            assert succeeds(runner, path, reference), (name, runner)
         print(f"Matched {len(CASES)} core fuel boundaries and 10 command cases")
 
 

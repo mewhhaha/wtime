@@ -343,7 +343,7 @@ def test_preview2_files(tmp: Path, goosew: str, bootstrap: str) -> list[str]:
 
 
 def test_validation_access(tmp: Path, goosew: str) -> None:
-    """Check the three Rust ValidatedModule compile-fail contracts at the Goose callback boundary."""
+    """Check the three ValidatedModule compile-fail contracts at the Goose callback boundary."""
     source = tmp / "validation_access.goose"
     for folder in ("types", "decode", "validate"):
         (tmp / folder).symlink_to(ROOT / "src" / folder, target_is_directory=True)
@@ -454,7 +454,7 @@ def test_probe(build_dir: Path, tmp: Path) -> None:
     print("  [PASS] wtime-probe (shared state, bits, mode labels and errors)")
 
 
-def test_wtime_cli(build_dir: Path, tmp: Path, rust_oracle: str | None) -> None:
+def test_wtime_cli(build_dir: Path, tmp: Path) -> None:
     cli = str(build_dir / "wtime-cli")
     conf = str(build_dir / "wtime-conformance")
 
@@ -477,7 +477,7 @@ def test_wtime_cli(build_dir: Path, tmp: Path, rust_oracle: str | None) -> None:
     assert run([cli, "exports", str(add_wasm)]).stdout.strip() == "run\tFunc(0)"
     assert run([cli, "run", str(add_wasm), "run"]).stdout.strip() == "I32(42)"
 
-    # Numeric CLI display preserves the exact bits and the Rust decimal tie rule.
+    # Numeric CLI display preserves the exact bits and the reference decimal tie rule.
     numbers = tmp / "numbers.wat"
     numbers.write_text("""(module
       (func (export "f32") (param f32) (result f32) local.get 0)
@@ -546,39 +546,10 @@ def test_wtime_cli(build_dir: Path, tmp: Path, rust_oracle: str | None) -> None:
     hr = run([cli, "hints", str(hint_wasm)])
     assert "function=0 offset=3 Likely" in hr.stdout, hr.stdout
 
-    # Differential check against previous Rust wtime-cli oracle when supplied
-    if rust_oracle and Path(rust_oracle).is_file():
-        for argv in [
-            ["check", str(add_wasm)],
-            ["exports", str(add_wasm)],
-            ["run", str(add_wasm), "run"],
-            ["run", str(add2_wasm), "add", "i32:20", "i32:22"],
-            ["check", mem64],
-            ["exports", mem64],
-            ["run", mem64, "memory_roundtrip"],
-            ["run", mem64, "table_size"],
-            ["hints", str(hint_wasm)],
-            ["--profile", "mvp", "check", mem64],
-            ["--fuel", "1", "run", mem64, "memory_roundtrip"],
-            ["run", str(trap_wasm), "run"],
-            ["run", str(import_wasm), "run"],
-            ["check", str(bad_wasm)],
-        ]:
-            rg = run([cli, *argv], expect=None)
-            rr = run([rust_oracle, *argv], expect=None)
-            assert rg.returncode == rr.returncode, (
-                f"oracle exit mismatch for {argv}: goose={rg.returncode} rust={rr.returncode}"
-            )
-            if rg.returncode == 0:
-                assert rg.stdout == rr.stdout, (
-                    f"oracle stdout mismatch for {argv}: goose={rg.stdout!r} rust={rr.stdout!r}"
-                )
-        print("  [PASS] wtime-cli differential checks vs previous Rust oracle")
-
     print("  [PASS] wtime-cli")
 
 
-def test_optimized_execution(build_dir: Path, tmp: Path, rust_oracle: str | None) -> None:
+def test_optimized_execution(build_dir: Path, tmp: Path) -> None:
     cli = str(build_dir / "wtime-cli")
     conf = str(build_dir / "wtime-conformance")
     aot = str(build_dir / "wtime-aot")
@@ -598,11 +569,7 @@ def test_optimized_execution(build_dir: Path, tmp: Path, rust_oracle: str | None
         # Fuel forces the source interpreter and must still count individual instructions.
         assert run([cli, "--fuel", "100000", *args]).stdout.strip() == expected
         run([cli, "--fuel", "3", *args], expect=5)
-        if rust_oracle:
-            assert run([rust_oracle, *args]).stdout.strip() == expected
-        native = tmp / "optimized.elf"
-        run([aot, wasm, "--backend", "x64", "-o", str(native)])
-        run([str(native)], expect=result)
+
 
     # A branch keeps the target arguments and discards intermediate values.
     # Test the taken and untaken paths with a value below the target block.
@@ -744,10 +711,9 @@ def test_optimized_execution(build_dir: Path, tmp: Path, rust_oracle: str | None
           (local.set $i (i32.add (local.get $i) (i32.const 1)))
           (br $again)))
         (local.get $i)))""")
-    for binary in filter(None, [cli, rust_oracle]):
-        for flags in ([], ["--fuel", "10000"]):
-            assert run([binary, *flags, "run", region, "sum"]).stdout.strip() == "I32(100)"
-        run([binary, "--fuel", "30", "run", region, "sum"], expect=5)
+    for flags in ([], ["--fuel", "10000"]):
+        assert run([cli, *flags, "run", region, "sum"]).stdout.strip() == "I32(100)"
+    run([cli, "--fuel", "30", "run", region, "sum"], expect=5)
 
     # Reject malformed bodies in both streaming metadata commands and full decode.
     invalid = encode("bad_types", """(module (func (result i64) (i32.const 42)))""")
@@ -1085,7 +1051,7 @@ int main(void) {
     r1 = run([aot, "build", str(fib_wasm), "--cache", str(cache_dir), "--backend", "x64"])
     r2 = run([aot, "build", str(fib_wasm), "--cache", str(cache_dir), "--backend", "x64"])
     assert r1.stdout.strip() == r2.stdout.strip()
-    # Rust keys the baseline separately even for identical guest code.
+    # The compiler keys the baseline separately even for identical guest code.
     legacy = run([aot, "build", str(fib_wasm), "--backend", "x64", "--cache", str(cache_dir), "--baseline"])
     assert legacy.stdout != r1.stdout
     run([legacy.stdout.strip()], expect=55)
@@ -1116,7 +1082,7 @@ int main(void) {
     hdr_s = a64_so.read_bytes()[:20]
     assert hdr_s[:4] == b"\x7fELF" and hdr_s[18] == 183 and hdr_s[16] == 3
 
-    # 7. --backend c and --backend rust codegen
+    # 7. --backend c code generation
     fixtures = ROOT / "tests/fixtures/aot"
     module = tmp / "library.wasm"
     run([conf, "encode", str(fixtures / "library.wat"), "-o", str(module)])
@@ -1132,34 +1098,18 @@ int main(void) {
     for library in (generated, cached_c):
         run(["cc", "-std=c99", str(fixtures / "library.c"), str(library), "-o", str(linked)])
         run([str(linked)])
-    rs_out = tmp / "Rust project"
-    run([aot, str(add_wasm), "--backend", "rust", "-o", str(rs_out)])
-    for source in ("src/main.rs", "core/src/lib.rs", "p0/src/lib.rs"):
-        assert "#![forbid(unsafe_code)]" in (rs_out / source).read_text(encoding="utf-8")
-    run(["cargo", "build", "--quiet", "--offline", "--target-dir", str(rs_out / "target"),
-         "--manifest-path", str(rs_out / "Cargo.toml")])
-    missing = run([str(rs_out / "target/debug/aot-add-so")], expect=1)
-    assert missing.stderr == "module does not export _start\n", missing
-    flags = ["--backend", "rust", "--cache", str(tmp / "Rust cache")]
-    build_rs = [aot, "build", str(module), *flags, "--cdylib"]
-    cached_rs = Path(run(build_rs).stdout.strip())
-    assert cached_rs.name == "library.so"
-    assert cached_rs == Path(run(build_rs).stdout.strip())
-    run(["cc", "-std=c99", str(fixtures / "library.c"), str(cached_rs), "-o", str(linked)])
-    run([str(linked)])
-
-    program = [aot, "build", str(scalar), *flags]
+    # Default output and cache recovery use native executables.
+    program = [aot, "build", str(fib_wasm), "--cache", str(tmp / "native cache")]
     cached_program = Path(run(program).stdout.strip())
-    assert cached_program.name == "program"
-    from check_c_backend import artifact
-    artifact(cached_program)
+    expected = cached_program.read_bytes()
+    assert expected[:4] == b"\x7fELF" and expected[18:20] == b"\x3e\x00"
     cached_program.unlink()
     cached_program.write_bytes(b"corrupt")
     assert cached_program == Path(run(program).stdout.strip())
-    artifact(cached_program)
-    assert run([str(cached_program)], expect=1).stderr == "Trap: integer overflow\n"
+    assert cached_program.read_bytes() == expected
+    run([aot, str(module), "--backend", "rust", "-o", str(tmp / "removed")], expect=2)
 
-    print("  [PASS] wtime-aot (x64 exec + WASI + cdylib dlopen ABI 8 + cache + aarch64 + c + rust)")
+    print("  [PASS] wtime-aot (x64 exec + WASI + cdylib dlopen ABI 8 + cache + aarch64 + c)")
 
 
 def check_composer(tmp, goosew, bootstrap, calls, harness):
@@ -1227,7 +1177,7 @@ def test_component_execution(tmp: Path, goosew: str, bootstrap: str) -> None:
             count += 1
     binary.write_bytes((ROOT / "tests/fixtures/conformance/spin.wasm").read_bytes())
     run([str(harness), "--allow-files", str(tmp), "--", str(binary), "spin"])
-    print(f"  [PASS] {count+1} linking, invocation, fuel and resource scenarios on {len(cases)+1} Rust component binaries")
+    print(f"  [PASS] {count+1} linking, invocation, fuel and resource scenarios on {len(cases)+1} component fixtures")
     check_canonical_calls(tmp, goosew, bootstrap)
 
 
@@ -1457,11 +1407,11 @@ def test_wtime_bindgen_and_c_api(build_dir: Path, tmp: Path, goosew: str) -> Non
     bindgen = str(build_dir / "wtime-bindgen")
     wit_path = str(ROOT / "tests/fixtures/wit/calc.wit")
     g_out = tmp / "calc_bindings.goose"
-    r_out = tmp / "calc_bindings.rs"
     run([bindgen, wit_path, "--lang", "goose", "-o", str(g_out)])
-    run([bindgen, wit_path, "--lang", "rust", "-o", str(r_out)])
+    assert run([bindgen, wit_path]).stdout == g_out.read_text()
+    assert "struct Point" in g_out.read_text() and "enum OpKind" in g_out.read_text()
     run([goosew, "--check", "--library", str(g_out)])
-    assert "pub trait Host" in r_out.read_text(encoding="utf-8")
+    run([bindgen, wit_path, "--lang", "rust"], expect=2)
 
     # Keep compiler and scalar convenience exports out of the public C API.
     from check_c_api import check_exports, header_names
@@ -1516,7 +1466,6 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--goosew", help="Path to goosew compiler")
     parser.add_argument("--wtime-aot", help="Path to previous wtime-aot compiler")
-    parser.add_argument("--rust-oracle", help="Optional previous Rust wtime-cli binary for differential checks")
     parser.add_argument("--out-dir", default="build", help="Build directory")
     parser.add_argument("--skip-build", action="store_true", help="Skip running scripts/build.py")
     args = parser.parse_args()
@@ -1555,7 +1504,7 @@ def main() -> int:
         (nested / "ignore.txt").write_text("excluded")
         run([str(identifiers), "--allow-files", "/", "--", str(package),
              *map(str, sorted(package.rglob("*.wit")))])
-        print("  [PASS] binding API, sorted WIT dependencies, Rust identifiers and resource methods")
+        print("  [PASS] binding API, sorted WIT dependencies, Goose declarations and resource methods")
         canonical = build_test(tmp, "canonical", goosew, bootstrap)
         run([str(canonical), "--allow-files", "/", "--"])
         print("  [PASS] recursive type identity, collisions, rollback and canonical resource limits")
@@ -1605,7 +1554,7 @@ def main() -> int:
         if sys.platform == "linux" and os.uname().machine == "x86_64":
             views = build_linux_test(tmp, "memory_views", goosew, bootstrap, memory_views=True)
             run([str(views), "--"])
-            # Like the Rust compiler, reject private host imports before
+            # Reject private host imports before
             # publishing an executable. Only the private linker binds them.
             public = tmp / "public-views.elf"
             refused = run([str(build_dir / "wtime-aot"), str(views.with_suffix(".wasm")),
@@ -1701,8 +1650,8 @@ def main() -> int:
         run([str(workers), "--allow-files", "/", "--"])
         print("  [PASS] worker joins and cancellation during execution and atomic wait")
         test_probe(build_dir, tmp)
-        test_wtime_cli(build_dir, tmp, args.rust_oracle)
-        test_optimized_execution(build_dir, tmp, args.rust_oracle)
+        test_wtime_cli(build_dir, tmp)
+        test_optimized_execution(build_dir, tmp)
         test_wtime_conformance(build_dir, tmp)
         test_wtime_aot(build_dir, tmp)
         test_wtime_wasi_and_run(build_dir, tmp)

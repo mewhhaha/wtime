@@ -58,7 +58,7 @@ def action(line, number, module, native_refs):
         decl = next(s for s in module.splitlines() if f'(export "{field}")' in s)
         cmd["expected"] = [{}] if "(result " in decl else []
         reason = json.loads(expected)
-        # Rust ABI 5 reports bounds failures in array operations, including
+        # ABI 5 reports bounds failures in array operations, including
         # element segment reads, as trap 2. Compare the C-visible text.
         cmd["text"] = {
             "uninitialized element": "indirect call type mismatch",

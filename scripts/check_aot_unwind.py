@@ -76,7 +76,7 @@ def check(tmp, compiler, backend, qemu, *, goose=False, variant="scalar"):
     ranges = [(int(a, 16), int(b, 16)) for a, b in re.findall(r"FDE cie=\w+ pc=(\w+)\.\.(\w+)", info)]
     rows = [(int(line), int(at, 16)) for line, at in re.findall(r"^module\.wasm\s+(\d+)\s+(0x\w+)", info, re.M)]
     lines = sorted({line for line, _ in rows})
-    # Rust may give an ARM64 epilogue a separate frame description.
+    # the previous compiler may give an ARM64 epilogue a separate frame description.
     assert len(lines) == 2 and len(ranges) >= 2, (compiler, ranges, rows)
     sites = sorted({pc for line, pc in rows if line == lines[0]})
     assert len(sites) >= 2, rows
@@ -116,7 +116,7 @@ def check(tmp, compiler, backend, qemu, *, goose=False, variant="scalar"):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--oracle", type=Path, required=True)
+    parser.add_argument("--bootstrap", type=Path, required=True)
     parser.add_argument("--aot", type=Path, default=Path("build/wtime-aot"))
     parser.add_argument("--qemu", type=Path, help="also check ARM64 with qemu-aarch64 and multiarch GDB")
     args = parser.parse_args()
@@ -133,7 +133,7 @@ def main():
             for variant, wat in variants.items():
                 source.write_text(wat)
                 subprocess.run(["wat2wasm", source], cwd=tmp, check=True)
-                reference = check(tmp, args.oracle, backend, qemu, variant=variant)
+                reference = check(tmp, args.bootstrap, backend, qemu, variant=variant)
                 assert check(tmp, args.aot, backend, qemu, goose=True, variant=variant) == reference
 
 

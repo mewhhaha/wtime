@@ -1,5 +1,6 @@
-"""Compare CLI status and both output streams with the Rust v0.15.0 binaries."""
+"""Compare CLI status and both output streams against recorded command results."""
 import argparse
+import ctypes
 import os
 from pathlib import Path
 import platform
@@ -8,7 +9,9 @@ import subprocess
 import sys
 import tempfile
 
-from release_versions import version_line
+import json
+import gzip
+from release_versions import GOOSE_VERSION
 
 ROOT = Path(__file__).resolve().parents[1]
 NUMBERS = ["-7", "1.5", "-0", "0.1", "1e-14", "-1e+21", "NaN", "inf", "Infinity",
@@ -17,13 +20,13 @@ NUMBERS = ["-7", "1.5", "-0", "0.1", "1e-14", "-1e+21", "NaN", "inf", "Infinity"
 INTEGERS = ["-7", "-0", "-9223372036854775808", "9223372036854775807", "2147483648", "1.5", "x", ""]
 
 
-def encode(oracle, path, source):
+def encode(encoder, path, source):
     wat = path.with_suffix(".wat")
     wat.write_text(source)
-    subprocess.run([oracle / "wtime-conformance", "encode", wat, "-o", path], check=True)
+    subprocess.run([encoder / "wtime-conformance", "encode", wat, "-o", path], check=True)
 
 
-def execution_edges(oracle, tmp):
+def execution_edges(encoder, tmp):
     # Reinterpret the result before display. Printing the float would hide
     # changes to the sign, quiet bit and payload of a NaN.
     module = tmp / "bits.wasm"
@@ -56,7 +59,7 @@ def execution_edges(oracle, tmp):
             ops.append(f"(i{other}x{128 // other}.extract_lane 0 ({vc} ({vector}.splat {x})))")
             results.append(f"i{other}")
             functions.append(f'(func (export "bits{width}-{flavor}") (result {" ".join(results)}) {" ".join(ops)})')
-    encode(oracle, module, "(module " + "".join(functions) + ")")
+    encode(encoder, module, "(module " + "".join(functions) + ")")
     for width in (32, 64):
         for flavor in ("quiet", "signaling"):
             yield ["run", module, f"bits{width}-{flavor}"]
@@ -76,7 +79,7 @@ def execution_edges(oracle, tmp):
         for name, insn in accesses.items():
             for label, (addr, offset) in addresses.items():
                 bodies.append(f'(func (export "{name}-{label}") (result i32) i64.const {addr} {insn} offset={offset})')
-        encode(oracle, module, f'(module (memory i64 1 1 {"shared" if shared else ""}) {" ".join(bodies)})')
+        encode(encoder, module, f'(module (memory i64 1 1 {"shared" if shared else ""}) {" ".join(bodies)})')
         for name in accesses:
             for label in addresses:
                 yield ["--profile", "all-phase3-core", "run", module, f"{name}-{label}"]
@@ -91,16 +94,16 @@ def execution_edges(oracle, tmp):
         "store": "i32.const 65521 i32.const 0 i32x4.splat v128.store",
     }
     bodies = "".join(f'(func (export "{name}") {insn})' for name, insn in ranges.items())
-    encode(oracle, module, f'(module (memory 1) (data "x") {bodies})')
+    encode(encoder, module, f'(module (memory 1) (data "x") {bodies})')
     for name in ranges:
         yield ["run", module, name]
 
 
-def cases(oracle, tmp):
+def cases(encoder, tmp):
     module = tmp / "values.wasm"
     memory = ROOT / "examples/memory64-table64.wasm"
     types = ("i32", "i64", "f32", "f64")
-    encode(oracle, module, "(module " + "".join(
+    encode(encoder, module, "(module " + "".join(
         f'(func (export "{t}") (param {t}) (result {t}) local.get 0)' for t in types
     ) + """(func (export "v") (result v128) v128.const i64x2 33 4)
       (func (export "n") (result funcref) ref.null func)
@@ -112,7 +115,7 @@ def cases(oracle, tmp):
         ["run", module, "un"], ["run", module, "v"], ["run", module, "n"], ["exports", module],
         ["run", module, "i32", "ref:0"],
     ]
-    # The default and explicit stable-core differ in the Rust executable.
+    # The default and explicit stable-core differ in the original executable.
     suspended = ROOT / "tests/fixtures/continuations/unhandled.wasm"
     for profile in ([], ["--profile", "stable-core"], ["--profile", "all-phase3-core"]):
         yield [*profile, "check", suspended]
@@ -120,10 +123,10 @@ def cases(oracle, tmp):
     for name in ("generator", "nested", "throw", "switch"):
         yield ["run", ROOT / "tests/fixtures/continuations" / f"{name}.wasm", "run"]
     boundary = tmp / "boundary.wasm"
-    encode(oracle, boundary, (ROOT / "tests/fixtures/continuations/boundary.wat").read_text())
+    encode(encoder, boundary, (ROOT / "tests/fixtures/continuations/boundary.wat").read_text())
     yield ["run", boundary, "new"]
     outcomes = tmp / "outcomes.wasm"
-    encode(oracle, outcomes, """(module
+    encode(encoder, outcomes, """(module
       (type $s (struct))
       (tag $a)
       (tag $b (param i32 i64 f32 f64 v128 funcref))
@@ -138,24 +141,24 @@ def cases(oracle, tmp):
     for name in ("ex", "sus", "ref", "i31", "gc", "caught"):
         yield ["run", outcomes, name]
     branches = tmp / "if-end.wasm"
-    encode(oracle, branches, """(module
+    encode(encoder, branches, """(module
       (func (export "empty") i32.const 0 if nop end)
       (func (export "skip") i32.const 1 if nop else nop end))""")
     for name, cost in (("empty", 4), ("skip", 6)):
         for fuel in (cost - 1, cost):
             yield ["--fuel", str(fuel), "run", branches, name]
     start = tmp / "start.wasm"
-    encode(oracle, start, '(module (func $init (nop)) (start $init) (func (export "f") (result i32) (i32.const 77)))')
+    encode(encoder, start, '(module (func $init (nop)) (start $init) (func (export "f") (result i32) (i32.const 77)))')
     for fuel in range(1, 5):
         yield ["--fuel", str(fuel), "run", start, "f"]
-    encode(oracle, start, '(module (tag $a) (func $init (suspend $a)) (start $init) (func (export "f")))')
+    encode(encoder, start, '(module (tag $a) (func $init (suspend $a)) (start $init) (func (export "f")))')
     yield ["run", start, "f"]
-    encode(oracle, start, '(module (func $init unreachable) (start $init) (func (export "f")))')
+    encode(encoder, start, '(module (func $init unreachable) (start $init) (func (export "f")))')
     yield ["run", start, "f"]
     # Original cli_smoke.py fixtures and the invalid-header path.
     for stem in ("add", "trap", "import"):
         fixture = tmp / f"{stem}.wasm"
-        encode(oracle, fixture, (ROOT / "tests/fixtures/cli" / f"{stem}.wat").read_text())
+        encode(encoder, fixture, (ROOT / "tests/fixtures/cli" / f"{stem}.wat").read_text())
         yield ["run", fixture, "run"]
     invalid = tmp / "invalid.wasm"
     for data in (b"bad", b"\0asm\x09\0\0\0"):
@@ -173,7 +176,7 @@ def cases(oracle, tmp):
         yield ["run", target, "f"]
         yield ["hints", target]
     unlinked = tmp / "unlinked.wasm"
-    encode(oracle, unlinked, '(module (import "m" "i" (func)) (func (export "f") unreachable) (start 1))')
+    encode(encoder, unlinked, '(module (import "m" "i" (func)) (func (export "f") unreachable) (start 1))')
     yield ["exports", unlinked]
     limit = tmp / "oversized.wasm"
     with limit.open("wb") as stream:
@@ -183,7 +186,7 @@ def cases(oracle, tmp):
         for value in (NUMBERS if kind.startswith("f") else INTEGERS):
             yield ["run", module, kind, f"{kind}:{value}"]
     trap = tmp / "trap.wasm"
-    encode(oracle, trap, """(module $numbers
+    encode(encoder, trap, """(module $numbers
       (func $broken (param i32) (result i32) local.get 0 i32.const 0 i32.div_u)
       (func $second (param i32) (result i32) local.get 0 call $broken)
       (func $first (export "start") (result i32) i32.const 20 call $second)
@@ -195,7 +198,7 @@ def cases(oracle, tmp):
                   ["--profile", "untrusted-worker", "--fuel", "1"]):
         yield [*flags, "run", module, "i32", "42"]
 
-    yield from execution_edges(oracle, tmp)
+    yield from execution_edges(encoder, tmp)
 
     # Test output independently of argument parsing, including subnormals,
     # NaN payloads, and ties between two shortest decimal representations.
@@ -208,7 +211,7 @@ def cases(oracle, tmp):
             values = "".join(f"(f{width}.reinterpret_i{width} (i{width}.const {rng.getrandbits(width)}))"
                              for _ in range(64))
             functions.append(f'(func (export "f{width}_{i}") (result {results}) {values})')
-    encode(oracle, samples, "(module " + "".join(functions) + ")")
+    encode(encoder, samples, "(module " + "".join(functions) + ")")
     for width in (32, 64):
         for i in range(50):
             yield ["run", samples, f"f{width}_{i}"]
@@ -229,15 +232,15 @@ def path_cases(tmp):
 def cli_command(executable, args, wine):
     if not wine:
         return [executable, *args]
-    # The encoder runs natively on Linux. Only the two CLI processes
-    # consume Windows paths, using Wine's default mapping for /.
+    # The encoder runs natively on Linux. Only the CLI process
+    # consumes Windows paths, using Wine's default mapping for /.
     return ["wine", executable, *[
         "Z:" + str(arg).replace("/", "\\") if isinstance(arg, Path) and arg.is_absolute() else arg
         for arg in args
     ]]
 
 
-def check_io(oracle, build, tmp):
+def check_io(build, tmp):
     """Compare OS-level failures with identical file and pipe descriptors."""
     module = tmp / "io.wasm"
     module.write_bytes(b"\0asm\1\0\0\0")
@@ -251,11 +254,9 @@ def check_io(oracle, build, tmp):
 
     def compare(args, status, *, data=None, output=subprocess.PIPE):
         nonlocal count
-        results = [subprocess.run([root / "wtime-cli", *args], input=data, stdout=output,
-                                  stderr=subprocess.PIPE, timeout=30) for root in (oracle, build)]
-        rust, goose = [(r.returncode, r.stdout, r.stderr) for r in results]
-        if rust[0] != status or rust != goose:
-            raise AssertionError(f"{args} expected status {status}, Rust {rust}, Goose {goose}")
+        result = subprocess.run([build / "wtime-cli", *args], input=data, stdout=output,
+                                stderr=subprocess.PIPE, timeout=30)
+        assert result.returncode == status, (args, status, result)
         count += 1
 
     compare(["check", tmp], 1)
@@ -278,49 +279,37 @@ def check_io(oracle, build, tmp):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("oracle", type=Path, help="directory with Rust wtime-cli and wtime-conformance")
     parser.add_argument("--build", type=Path, default=ROOT / "build")
-    parser.add_argument("--wine-oracle", type=Path,
-                        help="run both Windows executables under Wine, using the native encoder")
     opts = parser.parse_args()
-    windows = os.name == "nt" or opts.wine_oracle is not None
-    cli = "wtime-cli.exe" if windows else "wtime-cli"
-    binaries = (opts.wine_oracle or opts.oracle / cli, opts.build / cli)
-    failed = 0
-    # Windows CI may have a system temp directory on another drive.
-    with tempfile.TemporaryDirectory(dir=ROOT if windows else None) as directory:
-        def comparisons():
-            yield from cases(opts.oracle, Path(directory))
-            if windows or sys.platform == "darwin":
-                yield from path_cases(Path(directory))
+    windows = os.name == "nt"
+    cli = opts.build / ("wtime-cli.exe" if windows else "wtime-cli")
+    fixtures = ROOT / "tests/fixtures/cli/commands.json.gz"
+    expected = json.loads(gzip.decompress(fixtures.read_bytes()))
+    with tempfile.TemporaryDirectory(dir=ROOT) as directory:
+        tmp = Path(directory)
 
-        for count, args in enumerate(comparisons(), start=1):
-            rust, goose = [subprocess.run(cli_command(binary, args, opts.wine_oracle),
-                                          capture_output=True, timeout=30) for binary in binaries]
-            if count == 1 and (rust.returncode or not rust.stdout.startswith(b"wtime-cli ")):
-                raise RuntimeError(f"Rust CLI could not start: {rust.stderr!r}")
+        def normalize(text):
+            return text.replace(str(tmp), "<tmp>").replace(os.path.relpath(tmp), "<tmp>").replace(os.sep, "/")
+
+        def commands():
+            yield from cases(opts.build, tmp)
+            yield from path_cases(tmp)
+
+        for count, (args, (command, output)) in enumerate(zip(commands(), expected, strict=True), 1):
+            assert [normalize(str(a)) for a in args] == command, (args, command)
+            result = subprocess.run([cli, *args], capture_output=True, timeout=30)
             if args == ["--version"]:
-                rust.stdout = version_line("wtime-cli", rust.stdout)
-            if len(args) > 1 and args[1] == Path(directory) / "samples.wasm":
-                if rust.returncode or len(rust.stdout.splitlines()) != 64:
-                    raise RuntimeError(f"Rust sample did not return 64 results for {args}")
-            if len(args) > 1 and args[1] == Path(directory) / "bits.wasm":
-                if rust.returncode or len(rust.stdout.splitlines()) != 40:
-                    raise RuntimeError(f"Rust bit comparison did not return 40 results for {args}")
-            for key in ("returncode", "stdout", "stderr"):
-                if getattr(rust, key) != getattr(goose, key):
-                    print(f"{args} {key} mismatch")
-                    for result in (rust, goose):
-                        print(str(getattr(result, key))[:500])
-                    failed += 1
-                    break
-        if not windows and sys.platform == "linux" and platform.machine().lower() in {"x86_64", "aarch64", "arm64"}:
-            check_io(opts.oracle, opts.build, Path(directory))
-        else:
-            print("Skipped 18 I/O comparisons requiring the Linux x64 CLI host")
-    print(f"Matched {count - failed}/{count} CLI cases")
-    return int(failed != 0)
+                output[1] = f"wtime-cli {GOOSE_VERSION}\n"
+            if windows and "(os error " in output[2]:
+                path = command[-1]
+                code = 5 if path == "<tmp>" else 3 if "missing parent" in path else 2
+                output[2] = f"wtime-cli: {path}: {ctypes.FormatError(code).strip()} (os error {code})\n"
+            actual = [result.returncode, normalize(result.stdout.decode()), normalize(result.stderr.decode())]
+            assert actual == output, (args, str(actual)[:500], str(output)[:500])
+        if sys.platform == "linux" and platform.machine().lower() in {"x86_64", "aarch64", "arm64"}:
+            check_io(opts.build, tmp)
+    print(f"Matched {count} CLI cases")
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    main()

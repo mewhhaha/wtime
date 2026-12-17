@@ -58,10 +58,10 @@ fn main() {
     let active = exercise(true);
     let argv = args();
     if argv.len > 1 {
-        check(argv[1] == (if active { "active" } else { "unsupported" }),"Rust and Goose kernel support");
+        check(argv[1] == (if active { "active" } else { "unsupported" }),"kernel support");
     }
     check(exercise(false) == active,"required and auto agree on kernel support");
-    if argv.len >= 3 { check_native(eng,argv[2],active,argv.len == 4 && argv[3] == "rust"); }
+    if argv.len >= 3 { check_native(eng,argv[2],active); }
     if active { check_access(eng); check_mapping(eng); print("MPK guard, exclusive leases, exhaustion, fallback and reuse passed"); }
     else { print("MPK unavailable, checked required rejection and automatic fallback only"); }
 }
@@ -205,7 +205,7 @@ fn mapping_key(address: i64) -> i64 {
 
 // Exercise a fresh native image through the component host, including
 // a real host yield between memory.grow and a store to the new page.
-fn check_native(eng: wrt::Engine&, path: const u8[:], active: bool, rust: bool) {
+fn check_native(eng: wrt::Engine&, path: const u8[:], active: bool) {
     var raw: u8[>..] = [];
     var version: u8[>..] = [];
     var image = waot::ModuleImage {};
@@ -333,11 +333,8 @@ fn check_native(eng: wrt::Engine&, path: const u8[:], active: bool, rust: bool) 
                 poll.fault_pc == 0 && has_mask(mask),"park before fault");
             check(change_mask(other) && wrt::view_io(26,address,131072,peer) == address,"retag parked page");
             let resumed = wcomp::drive_native_export(s,inst,resume,0,previous,[],poll,wtype::err_ok(),touch);
-            // The optimizing Rust producer can inline read into resume_read.
             let direct = poll.fault_pc == site && find(resumed.msg,"`read`+0x") >= 0;
-            let inlined = rust && poll.fault_pc != 0 && poll.fault_pc != site &&
-                find(resumed.msg,"`resume_read`+0x") >= 0;
-            check(!ok(resumed) && starts_with(resumed.msg,"out of bounds memory access") && (direct || inlined) &&
+            check(!ok(resumed) && starts_with(resumed.msg,"out of bounds memory access") && direct &&
                 !poll.waiting && inst.native_depth == 0 && has_mask(other),"recover nested fault after resume");
             check(wrt::view_io(26,address,131072,key) == address,"restore owner key");
         }
