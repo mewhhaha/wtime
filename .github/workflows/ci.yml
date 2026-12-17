@@ -445,6 +445,7 @@ jobs:
           cargo +1.99.0 build --locked --manifest-path reference/tools/wtime-aot/Cargo.toml --bin wtime-aot
           python -B scripts/check_desktop_aot.py --oracle reference/tools/wtime-aot/target/debug/wtime-aot.exe --aot "images/wtime-aot.exe"
           python -B scripts/check_arm_runner.py reference/tools/wtime-component-host/target/debug/wtime-run.exe images/wtime-run.exe images --desktop ${{ matrix.target }}
+          python -B scripts/check_store_cache.py --commands-only reference/tools/wtime-component-host/target/debug/wtime-run.exe images/wtime-run.exe
       - name: Link and compare native Mac tools
         if: endsWith(matrix.target, '-macos')
         env:
@@ -468,6 +469,7 @@ jobs:
           cargo +1.99.0 build --locked --manifest-path reference/tools/wtime-aot/Cargo.toml --bin wtime-aot
           python -B scripts/check_desktop_aot.py --oracle reference/tools/wtime-aot/target/debug/wtime-aot --aot "$tools/wtime-aot"
           python -B scripts/check_arm_runner.py reference/tools/wtime-component-host/target/debug/wtime-run "$tools/wtime-run" images --desktop ${{ matrix.target }}
+          python -B scripts/check_store_cache.py --commands-only reference/tools/wtime-component-host/target/debug/wtime-run "$tools/wtime-run"
       - name: Run raw Preview 1 commands in both ARM64 hosts
         if: matrix.target == 'aarch64-linux'
         run: |

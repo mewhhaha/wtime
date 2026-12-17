@@ -1,19 +1,7 @@
 namespace wwasi;
 
 import wasi.command_platform;
-
-let CACHE_BUILD_ID: const u8[:] = "";
-fn native_cache_dir(path: const u8[:], embedding: i64) -> i64 {
-    let _ = path;
-    let _ = embedding;
-    return -38;
-}
-fn native_cache_entry(dir: i64, name: const u8[:], data: const u8[:]) -> i64 {
-    let _ = dir;
-    let _ = name;
-    let _ = data;
-    return -38;
-}
+import wasi.cache_platform;
 
 fn native_reactor(op: i64, ep: i64, fd: i64, arg: i64, data: u8[:]) -> i64 { return -38; }
 fn native_socket(op: i64, fd: i64, arg: i64, data: u8[:]) -> i64 {

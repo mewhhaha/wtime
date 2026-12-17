@@ -3,6 +3,7 @@ import argparse
 import ctypes
 import hashlib
 import json
+import os
 from pathlib import Path
 import socket
 import stat
@@ -12,11 +13,14 @@ import tempfile
 
 
 def snapshot(cache, size):
-    assert stat.S_IMODE(cache.stat().st_mode) == 0o700
+    if os.name != "nt":
+        assert stat.S_IMODE(cache.stat().st_mode) == 0o700
     entries = {}
     for path in cache.iterdir():
         metadata = path.lstat()
-        assert stat.S_ISREG(metadata.st_mode) and stat.S_IMODE(metadata.st_mode) == 0o444, path
+        assert stat.S_ISREG(metadata.st_mode) and not path.is_symlink(), path
+        if os.name != "nt":
+            assert stat.S_IMODE(metadata.st_mode) == 0o444, path
         raw = path.read_bytes()
         assert raw[:16] == struct.pack("<8sII", b"WTAOTC01", 1, 5)
         assert path.name == raw[48:80].hex() + ".wtaot"
@@ -28,7 +32,30 @@ def snapshot(cache, size):
     return entries
 
 
-def check(tool, root, inputs):
+def check_windows_permissions(cache):
+    # Check the result independently of either producer's ACL parser.
+    subprocess.run([
+        "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", r"""
+        $ErrorActionPreference = 'Stop'
+        $uid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+        $sid = [System.Security.Principal.SecurityIdentifier]
+        $items = @(Get-Item -LiteralPath $env:WT_CHECK_CACHE) + @(Get-ChildItem -Force -LiteralPath $env:WT_CHECK_CACHE)
+        foreach ($item in $items) {
+            $acl = Get-Acl -LiteralPath $item.FullName
+            if (!$acl.AreAccessRulesProtected -or $acl.GetOwner($sid) -ne $uid) { throw $item.FullName }
+            $rules = $acl.GetAccessRules($true, $true, $sid)
+            if (!$rules.Count) { throw $item.FullName }
+            foreach ($ace in $rules) {
+                if ($ace.IsInherited -or $ace.IdentityReference -ne $uid -or $ace.AccessControlType -ne 'Allow') {
+                    throw $item.FullName
+                }
+            }
+        }
+        """,
+    ], check=True, timeout=30, env={**os.environ, "WT_CHECK_CACHE": str(cache)})
+
+
+def check(tool, root, inputs, commands_only=False):
     root.mkdir()
     cache = root / "nested" / "images"
     out = root / "command.cwasm"
@@ -56,8 +83,14 @@ def check(tool, root, inputs):
     assert first.items() <= extra.items()
     path, = extra.keys() - first.keys()
     good = extra[path][2]
-    path.unlink()
+    if os.name == "nt":
+        # Keep the protected descriptor on the truncated Windows file.
+        path.chmod(stat.S_IWRITE)
+    else:
+        path.unlink()
     path.write_bytes(good[:120])
+    if os.name == "nt":
+        path.chmod(stat.S_IREAD)
     run("--cache-dir", cache, "--fuel", "1000", p1, expected=(7, b"hello-cwasm-p1\n", b""))
     assert snapshot(cache, 4)[path][2] == good
     file = root / "regular"
@@ -66,12 +99,21 @@ def check(tool, root, inputs):
         expected = 1, b"", f"wtime-run: failed to compile `{source}`: artifact cache path is not a directory\n".encode()
         run("--cache-dir", file, source, expected=expected)
         run("compile", "--cache-dir", file, source, "-o", out, expected=expected)
-    link = root / "link"
-    link.symlink_to(cache)
-    run("--cache-dir", str(link) + "/.", p1, expected=(
-        1, b"", f"wtime-run: failed to compile `{p1}`: artifact cache directory must not be a symlink\n".encode()))
+    if os.name == "nt":
+        check_windows_permissions(cache)
+        run("--cache-dir", cache / ".." / "other", p1, expected=(
+            1, b"", f"wtime-run: failed to compile `{p1}`: artifact cache directory path must not contain '..' components\n".encode()))
+        run("--cache-dir", file / "child", p1, expected=(
+            1, b"", f"wtime-run: failed to compile `{p1}`: artifact cache ancestor path is not a directory\n".encode()))
+    else:
+        link = root / "link"
+        link.symlink_to(cache)
+        run("--cache-dir", str(link) + "/.", p1, expected=(
+            1, b"", f"wtime-run: failed to compile `{p1}`: artifact cache directory must not be a symlink\n".encode()))
     print(f"{tool} passed cache creation, reuse, profile isolation, truncation recovery and path errors")
 
+    if commands_only:
+        return
     from check_http import server_process, shutdown_log
     directory = root / "http"
     for attempt in range(2):
@@ -185,6 +227,7 @@ if __name__ == "__main__":
     parser.add_argument("tools", nargs="*", type=Path)
     parser.add_argument("--library", type=Path, action="append", default=[])
     parser.add_argument("--rust-checkout", type=Path, help="replay original cache guests with each --library")
+    parser.add_argument("--commands-only", action="store_true", help="run the command cache suite without the server")
     parser.add_argument("--inputs", type=Path, default=Path("tests/fixtures/precompiled"))
     args = parser.parse_args()
     if not args.tools and not args.library:
@@ -195,6 +238,6 @@ if __name__ == "__main__":
         if args.rust_checkout:
             original_workloads(args.rust_checkout, args.library, Path(td))
         for i, tool in enumerate(args.tools):
-            check(tool, Path(td)/str(i), args.inputs)
+            check(tool, Path(td)/str(i), args.inputs, args.commands_only)
         for i, library in enumerate(args.library):
             check_library(library, Path(td)/f"library-{i}", args.inputs)

@@ -317,9 +317,6 @@ def build_host(goosew: str, flags: list[str], entrypoint: str, *, linux: bool, a
             if source.name == "build_id.goose":
                 identity = "".join(f"\\x{b:02x}" for b in bundle_build_id())
                 salted = "true" if os.getenv("WTIME_AOT_BUILD_SALT") else "false"
-                dest.write_text(f'namespace wwasi;\nlet BUNDLE_BUILD_ID: const u8[:] = "{identity}";\n'
-                                f'let SALTED_BUILD: bool = {salted};\n')
-            elif (linux or arm_store) and source.name == "native.goose":
                 # Bind disk entries to the actual compiler sources, host and
                 # build configuration. Exclude ephemeral output and cache paths.
                 salt = hashlib.sha256()
@@ -338,7 +335,9 @@ def build_host(goosew: str, flags: list[str], entrypoint: str, *, linux: bool, a
                 for path in sorted((ROOT / "src").rglob("*.goose")):
                     salt.update(path.relative_to(ROOT).as_posix().encode())
                     salt.update(bytes.fromhex(digest(path)))
-                dest.write_text(selected.read_text() + f'\nlet CACHE_BUILD_ID: const u8[:] = "{salt.hexdigest()}";\n')
+                dest.write_text(f'namespace wwasi;\nlet BUNDLE_BUILD_ID: const u8[:] = "{identity}";\n'
+                                f'let SALTED_BUILD: bool = {salted};\n'
+                                f'let CACHE_BUILD_ID: const u8[:] = "{salt.hexdigest()}";\n')
             else:
                 dest.symlink_to(selected if selected.exists() else source)
         entry = stage / Path(entrypoint).name

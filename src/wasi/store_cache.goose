@@ -20,9 +20,11 @@ fn cache_identity(profile: waot::StoreProfile, src: const u8[:], fp: u8[>..]&, k
     if component { b.append("component-gc-v1"); }
     binary::write_u32le(b,5);
     let arch = waot::store_arch(STORE_TARGET);
-    binary::write_u32le(b,(arch.len+6) as u32);
+    let system = waot::store_os(STORE_TARGET);
+    binary::write_u32le(b,(arch.len+1+system.len) as u32);
     b.append(arch);
-    b.append("-linux");
+    b.push('-');
+    b.append(system);
     b.push(0); // inline context restore
     binary::write_u32le(b,0); // default order
     binary::write_u64le(b,src.len as u64);
@@ -107,6 +109,13 @@ fn cache_open(path: const u8[:], embedding: bool, msg: u8[>..]&) -> i64 {
     if dir == -20 { msg.append("artifact cache path is not a directory"); }
     else if dir == -40 { msg.append("artifact cache directory must not be a symlink"); }
     else if dir == -13 { msg.append("artifact cache directory is not owned by the current user"); }
+    else if dir == -100 { msg.append("artifact cache directory path must not contain '..' components"); }
+    else if dir == -101 { msg.append("artifact cache directory path traverses a symlink or reparse point"); }
+    else if dir == -102 { msg.append("artifact cache directory must not be a symlink or reparse point"); }
+    else if dir == -103 { msg.append("private artifact cache subdirectory does not enforce an owner-only protected DACL"); }
+    else if dir == -104 { msg.append("artifact cache ancestor path is not a directory"); }
+    else if dir == -105 { msg.append("artifact cache directory path must have a valid Windows root directory"); }
+    else if dir == -106 { msg.append("artifact cache directory path contains an invalid component"); }
     else { format(msg,"failed to open artifact cache directory '",path,"'"); }
     return -2;
 }

@@ -111,8 +111,18 @@ The stock Rust reader rejects Goose component fingerprints. The
 as well as running both producers' core modules and executing Rust
 component bundles with Goose. Pass `--desktop` and the target name
 (`x86_64-windows`, `x86_64-macos` or `aarch64-macos`) to that check.
-The desktop hosts do not yet provide the Store disk cache, process
-workers, a private protection key policy or a network server.
+
+The command cache uses the OS and architecture of the local Store,
+the compiler sources, profile and input bytes. On macOS the host
+publishes read-only files under an owner-only directory. On Windows
+the host opens each directory component relative to the parent handle,
+rejects reparse points, and checks the owner and protected access list.
+A shared directory owned by the caller gets a separate private
+subdirectory. Existing files in the shared parent are never adopted.
+Run `scripts/check_store_cache.py --commands-only RUST_RUN GOOSE_RUN`
+to compare cold and warm runs, repair and file diagnostics. The
+desktop hosts still lack process workers, a private protection key
+policy and a network server.
 
 On both platforms `wtime-wasi` interprets Preview 1 commands. Pass
 `--dir HOST[::GUEST]` or `--ro-dir HOST[::GUEST]` for writable or read-only

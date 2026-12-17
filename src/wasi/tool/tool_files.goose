@@ -44,22 +44,24 @@ fn file_error(path: const u8[:], out: u8[>..]&) {
 
 let DESKTOP = true;
 
+fn write_buffer(fd: i64, data: const u8[:]) -> i64 {
+    var pos: i64 = 0;
+    while pos < data.len {
+        let end = if data.len-pos > 67108864 { pos+67108864 } else { data.len };
+        let n = wwasi::native_write(data[pos..end],fd,pos,0);
+        if n <= 0 || n > end-pos { return if n < 0 { n } else { -5 }; }
+        pos += n;
+    }
+    return 0;
+}
+
 // Keep both names relative to the same parent handle. The temporary
 // file is created exclusively and the destination only changes at rename.
 fn write_leaf(dir: i64, leaf: const u8[:], tmp: const u8[:], data: const u8[:], executable: bool) -> i64, bool {
     if wwasi::platform_name(leaf) < 0 || leaf == "." || leaf == ".." || leaf == tmp { return -22, true; }
     let fd = wwasi::native_open(tmp,dir,0x200c1);
     if fd < 0 { return fd, false; }
-    var pos: i64 = 0;
-    var rc: i64 = 0;
-    while pos < data.len {
-        let n = wwasi::native_write(data[pos..],fd,pos,0);
-        if n <= 0 || n > data.len-pos {
-            rc = if n < 0 { n } else { -5 };
-            break;
-        }
-        pos += n;
-    }
+    var rc = write_buffer(fd,data);
     if rc == 0 && !wwasi::tool_finish(fd,executable) { rc = -13; }
     let closed = wwasi::native_ctl(fd,0,0);
     if rc == 0 { rc = closed; }

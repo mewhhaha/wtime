@@ -113,7 +113,7 @@ fn native_preopen(path: const u8[:]) -> i64 {
     return fd;
 }
 
-fn nt_file(root: i64, part: const u8[:], access: i64, disposition: i64, options: i64) -> i64 {
+fn nt_file(root: i64, part: const u8[:], access: i64, disposition: i64, options: i64, security: const u8[:] = []) -> i64 {
     var wide: u8[>..] = [];
     if part != "." { win_wide(wide,part); }
     if wide.len > 65532 { return -36; }
@@ -128,6 +128,7 @@ fn nt_file(root: i64, part: const u8[:], access: i64, disposition: i64, options:
     file_word(object,8,root as! u64);
     file_word(object,16,wosapi::address(name) as! u64);
     file_word(object,24,64,4);
+    if security.len > 0 { file_word(object,32,wosapi::address(security) as! u64); }
     var handle: u8[8] = [0;8];
     var status: u8[16] = [0;16];
     // SYNCHRONIZE, FILE_SYNCHRONOUS_IO_NONALERT, FILE_OPEN_REPARSE_POINT.
