@@ -1,4 +1,6 @@
 // Round-trip a component value through lift, a core adapter and lower.
+// Resolve the Store first to keep goosew from revisiting its dependencies.
+import wasi.store_machine;
 import std;
 import os;
 import binary;

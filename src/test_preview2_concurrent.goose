@@ -1,4 +1,6 @@
 // Port of async_component_runtime_interleaves_four_concurrent_wasi_p2_components_single_thread.
+// Resolve the Store first to keep goosew from revisiting its dependencies.
+import wasi.store_machine;
 import component.linker;
 import std;
 import os;

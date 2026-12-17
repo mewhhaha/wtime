@@ -28,7 +28,14 @@ fn map_store_image(raw: const u8[:], elf: waot::StoreElf, desc: u8[:]) -> i64 {
     mapped.append(raw[..elf.ro_end]);
     mapped.resize(elf.rx,0);
     mapped.append(raw[elf.rx-elf.text_gap..elf.end-elf.text_gap]);
-    return native_store_image(mapped,desc,elf.rx,elf.end,elf.entry);
+    // Serialized ARM64 text keeps its 4 KiB file alignment, even when
+    // the kernel requires 16 KiB (Apple Silicon) or up to 64 KiB (Linux).
+    // Extend the protection range into zero padding only. Keep the actual
+    // text, descriptor offsets and entry point fixed for both producers.
+    let page: i64 = if STORE_TARGET == waot::StoreTarget.MacA64 { 16384 } else { 65536 };
+    let first = elf.rx & ~(page-1);
+    if first < elf.ro_end { return -22; }
+    return native_store_image(mapped,desc,first,elf.end,elf.entry);
 }
 
 // A command and an HTTP handler each run in a single-use process.

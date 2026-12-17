@@ -1,5 +1,6 @@
-// Check the collector first to keep goosew v2026.6-2 within its native stack.
-import wasi.store_collect;
+// Resolve the Store dependencies before the component linker. Otherwise
+// goosew v2026.6-2 exhausts its 2 GiB data stack during type checking.
+import wasi.store_machine;
 import std;
 import os;
 import types.features;

@@ -1,4 +1,6 @@
 // Canonical ABI scenarios from the Rust v0.15.0 component host tests.
+// Resolve the Store first to keep goosew from revisiting its dependencies.
+import wasi.store_machine;
 import std;
 import types.error;
 import types.types;

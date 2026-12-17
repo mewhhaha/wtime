@@ -2598,8 +2598,14 @@ ELF writer with x64. The virtual mappings are separated for hosts with
 also use 64 KiB segment alignment, with compact file offsets. The
 [page layout check](../scripts/check_store_targets.py) verifies congruent
 file and virtual addresses and separate virtual pages for each mapping
-at all three page sizes. The execution tests use the runner's kernel
-page size. Integers and function references use the general register bank.
+at all three page sizes. When installing serialized text, the
+[Store loader](../src/wasi/store_machine.goose) aligns the start of the
+executable range down to 16 KiB on Apple Silicon and 64 KiB on Linux ARM64.
+Only zero padding may precede text in that range. The entry point and
+read-only data keep their original addresses. The execution tests use the
+runner's kernel page size.
+
+Integers and function references use the general register bank.
 Typed function references use the same stable Store descriptors as
 plain funcref values, including in global initializers. Integers and floating-point or vector values use
 independent banks of eight registers. Extra arguments go on the caller's
