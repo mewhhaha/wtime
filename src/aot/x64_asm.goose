@@ -266,12 +266,12 @@ fn x64_modrm_sib(a: X64Asm&, reg: u8, base: u8, idx: u8) {
     }
 }
 
-fn x64_modrm_sib_disp(a: X64Asm&, reg: u8, base: u8, idx: u8, disp: i32) {
-    // [base + idx * 1 + disp]; idx must not be RSP/R12
+fn x64_modrm_sib_disp(a: X64Asm&, reg: u8, base: u8, idx: u8, disp: i32, scale: u8 = 0) {
+    // [base + idx * (1 << scale) + disp]; idx must not be RSP/R12
     let b7 = base & 7;
     let i7 = idx & 7;
     let r7 = (reg & 7) << 3;
-    let sib = (i7 << 3) | b7;
+    let sib = (scale << 6) | (i7 << 3) | b7;
     if disp == 0 && b7 != 5 {
         a.code.push(0x04 | r7);
         a.code.push(sib);
