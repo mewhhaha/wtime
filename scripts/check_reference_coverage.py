@@ -142,6 +142,13 @@ def observations(rows, root, output, scriptw):
         for name in cases:
             record(tool, target, name, status)
 
+    tier = run("tier_library").split("Goose tier library\n", 1)[1]
+    cases = re.findall(r"^test (\S+) \.\.\. ok$", tier, re.M)
+    if len(cases) != 7:
+        raise RuntimeError("Incomplete auto_tier replay")
+    for case in cases:
+        record("aot/host", "examples/auto_tier/main.rs", case, "goose-tier-library", "examples",
+               fixture="tier_adapter")
     libtest("aot", "tests/x64_cli.rs", "Goose launcher", run("aot_cli"), 9, "goose-cli")
     libtest("bindgen-macro", "tests/macro_bindgen.rs", "Running original macro consumer with the Goose generator",
             run("bindgen_macro"), 6, "goose-generator-rust-macro")
@@ -959,7 +966,7 @@ def replay_calls(rows, root, output):
 
 
 def save(rows, output, rust, errors):
-    tested = {"goose-cli", "goose-c-library"}
+    tested = {"goose-cli", "goose-c-library", "goose-tier-library"}
     selected = {key[:3] for key, row in rows.items() if row["goose"] != "unmapped"}
     for key, row in rows.items():
         if row["goose"] == "unmapped":

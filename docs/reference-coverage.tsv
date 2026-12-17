@@ -1710,13 +1710,13 @@ tools/wtime-aot/host	all-features	tests/wave2_runtime.rs	profiler_jitdump_emits_
 tools/wtime-aot/host	all-features	tests/wave2_runtime.rs	resident_incremental_cache_reuses_unchanged_functions_in_ram	ok	goose-compiler-rust-store	3 producer calls	-	24
 tools/wtime-aot/host	all-features	tests/wave2_runtime.rs	small_fiber_clamps_stack_floor_for_large_wasm_frames_without_skipping_guard_page	ok	goose-compiler-rust-store	1 producer calls	-	24
 tools/wtime-aot/host	all-features	tests/wave2_runtime.rs	typed_func_call_steady_state_fast_path_is_exact_and_fast	ok	goose-compiler-rust-store	1 producer calls	-	24
-tools/wtime-aot/host	examples	examples/auto_tier/main.rs	native::callbacks::suspended_main_can_promote_reenter_and_unload_during_compilation	ok	unmapped	-	-	24
-tools/wtime-aot/host	examples	examples/auto_tier/main.rs	tests::cached_tiers_relocate_and_keep_instance_state_private	ok	unmapped	-	-	24
-tools/wtime-aot/host	examples	examples/auto_tier/main.rs	tests::large_frame_keeps_mixed_width_locals_across_calls	ok	unmapped	-	-	24
-tools/wtime-aot/host	examples	examples/auto_tier/main.rs	tests::later_hot_calls_patch_existing_callers_without_losing_pending_work	ok	unmapped	-	-	24
-tools/wtime-aot/host	examples	examples/auto_tier/main.rs	tests::promoted_loads_preserve_bounds_and_observe_writes_and_growth	ok	unmapped	-	-	24
-tools/wtime-aot/host	examples	examples/auto_tier/main.rs	tests::promotion_preserves_live_state_and_traps	ok	unmapped	-	-	24
-tools/wtime-aot/host	examples	examples/auto_tier/main.rs	tests::widened_load_checks_respect_traps_and_address_changes	ok	unmapped	-	-	24
+tools/wtime-aot/host	examples	examples/auto_tier/main.rs	native::callbacks::suspended_main_can_promote_reenter_and_unload_during_compilation	ok	goose-tier-library	tier_adapter	-	-
+tools/wtime-aot/host	examples	examples/auto_tier/main.rs	tests::cached_tiers_relocate_and_keep_instance_state_private	ok	goose-tier-library	tier_adapter	-	-
+tools/wtime-aot/host	examples	examples/auto_tier/main.rs	tests::large_frame_keeps_mixed_width_locals_across_calls	ok	goose-tier-library	tier_adapter	-	-
+tools/wtime-aot/host	examples	examples/auto_tier/main.rs	tests::later_hot_calls_patch_existing_callers_without_losing_pending_work	ok	goose-tier-library	tier_adapter	-	-
+tools/wtime-aot/host	examples	examples/auto_tier/main.rs	tests::promoted_loads_preserve_bounds_and_observe_writes_and_growth	ok	goose-tier-library	tier_adapter	-	-
+tools/wtime-aot/host	examples	examples/auto_tier/main.rs	tests::promotion_preserves_live_state_and_traps	ok	goose-tier-library	tier_adapter	-	-
+tools/wtime-aot/host	examples	examples/auto_tier/main.rs	tests::widened_load_checks_respect_traps_and_address_changes	ok	goose-tier-library	tier_adapter	-	-
 tools/wtime-aot/rt	all-features	src/lib.rs	float::tests::f32_layouts	ok	unmapped	-	-	24
 tools/wtime-aot/rt	all-features	src/lib.rs	float::tests::f64_layouts	ok	unmapped	-	-	24
 tools/wtime-aot/rt	all-features	src/lib.rs	float::tests::wide_division	ok	unmapped	-	-	24

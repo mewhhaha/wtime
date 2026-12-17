@@ -475,7 +475,8 @@ def build_c_library(goosew: str, prev_aot: str, opt: str, cache_dir: Path, dest:
         image = stage / "library.so"
         assembly = stage / "library.s"
         extra = [str(assembly)] if static or tool_os else []
-        run([str(linker), "--allow-files", "/", "--", str(library), str(image), *extra])
+        mode = ["--tier"] if entrypoint == "tier_compiler.goose" else extra
+        run([str(linker), "--allow-files", "/", "--", str(library), str(image), *mode])
         if extra:
             package_c_library(stage, dest.parent, tool_os, arm)
         if not tool_os:
@@ -518,7 +519,7 @@ def build_all(stage: Path) -> int:
     parser.add_argument(
         "--target",
         action="append",
-        help="Build specific target name(s) only (repeatable)",
+        help="Build specific target name(s) only, including wtime-tier on Linux x64 (repeatable)",
     )
     parser.add_argument(
         "--clean", action="store_true", help="Remove output directory before building"
@@ -585,6 +586,9 @@ def build_all(stage: Path) -> int:
     tls_entries = {desktop_tests.get(name, "src/wtime_run.goose") for name in tls_hosts}
     if args.system_tls and not tls_hosts.intersection(args.target if tool_os else native_hosts):
         parser.error("--system-tls requires the native wtime-run host")
+    tier = linux_x64 and not tool_os and (not args.target or "wtime-tier" in args.target)
+    if args.target and "wtime-tier" in args.target and not tier:
+        parser.error("wtime-tier requires Linux x86-64")
     selected = TARGETS
     if args.target:
         wanted = set(args.target)
@@ -592,7 +596,7 @@ def build_all(stage: Path) -> int:
             wanted.add("wtime-aot")
         targets = TARGETS + list(desktop_tests.items()) if tool_os else TARGETS
         selected = [t for t in targets if t[0] in wanted]
-        if not selected:
+        if not selected and not tier:
             raise SystemExit(f"error: no matching targets for {args.target}")
 
     def build_entry(src: str, flags: list[str]) -> None:
@@ -615,6 +619,10 @@ def build_all(stage: Path) -> int:
             build_entry(src, ["--check"])
         if tool_os:
             build_goose(goosew, "src/tool_link.goose", ["--check"], tool_os=tool_os)
+        if tier:
+            build_linux_host(goosew, ["--check"], "tier_compiler.goose")
+            if not embedding:
+                build_goose(goosew, "src/c_api_link.goose", ["--check"])
         if (tool_os or linux_x64 or arm_store) and embedding:
             build_host(goosew, ["--check"], "c_api_linux.goose", linux=linux_x64 and not tool_os, arm_store=arm_store,
                        tool=bool(tool_os), windows=args.windows, apple_arm=tool_os == "macos_arm")
@@ -632,7 +640,7 @@ def build_all(stage: Path) -> int:
                         build_linux_host(goosew, ["--check"], Path(src).name, memory_views=name == "wtime-run", parallel=name == "wtime-cli",
                                  system_tls=args.system_tls and name == "wtime-run")
             build_goose(goosew, "src/wtime_aot.goose", ["--check"], runner=True, system_tls=args.system_tls)
-        print(f"checked {len(selected)} Goose targets cleanly with {goosew}")
+        print(f"checked {len(selected) + int(tier)} Goose targets cleanly with {goosew}")
         return 0
 
     prev_aot = find_prev_wtime_aot(args.wtime_aot)
@@ -759,8 +767,13 @@ def build_all(stage: Path) -> int:
              "--cdylib", *init, "-o", str(so_path)])
         print(f"built {display_path(so_path)} via Goose wtime-aot ({so_path.stat().st_size // 1024} KiB)")
 
+    if tier:
+        plugin = out_dir / "libwtime_tier.so"
+        build_c_library(goosew, prev_aot, args.opt, cache_dir, plugin, entrypoint="tier_compiler.goose")
+        print(f"built {display_path(plugin)} via Goose embedding linker")
+
     total_s = time.monotonic() - t_all
-    print(f"all {len(selected)} targets ready via goosew + previous wtime-aot in {total_s:.2f}s")
+    print(f"{len(selected) + int(tier)} targets ready via goosew + previous wtime-aot in {total_s:.2f}s")
     return 0
 
 

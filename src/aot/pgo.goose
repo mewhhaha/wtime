@@ -63,6 +63,10 @@ fn profile_targets(data: const u8[:], pos: i64, v2: bool) -> ProfileTargets {
 }
 
 root struct Pgo {
+    tiered: bool = false,
+    tier_start: i64 = 0,
+    tier_timeout: u64 = 0,
+    tier_bytes: u64[>..] = [],
     path: u8[>..] = [],
     small: bool = false,
     mixed: bool = false,

@@ -248,6 +248,7 @@ jobs:
         run: |
           reference=.cache/rust-oracle/tools/wtime-aot
           (cd "$reference" && cargo build --locked --bin wtime-aot)
+          python3 -B scripts/check_tier_library.py .cache/rust-oracle
           python3 -B scripts/check_standalone.py --oracle "$reference/target/debug/wtime-aot" \
             --oracle-cli .cache/rust-oracle/target/debug/wtime-cli
           python3 -B scripts/check_aot_matrix.py --reference .cache/rust-oracle --save build/aot-traces

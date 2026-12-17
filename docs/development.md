@@ -624,6 +624,7 @@ The Rust result column records what the harness reported.
 | Goose evidence | Rows | Interpretation |
 | --- | ---: | --- |
 | `goose-cli` | 25 | Original subprocess tests passed with the Goose launcher. |
+| `goose-tier-library` | 7 | The original auto_tier tests used the packaged Goose library through a Rust test adapter. |
 | `goose-c-library` | 6 | C clients and adapted unit tests linked against the Goose library. |
 | `goose-generator-rust-macro` | 6 | The Rust macro used the Goose generator. |
 | `goose-compiler-rust-store` | 135 | The Rust Store used the Goose compiler in a passing test. This includes the external Scriptw pair. |
@@ -639,7 +640,7 @@ The Rust result column records what the harness reported.
 | `opt-in-pair` | 7 | The two decoder audits in both configurations, AOT batch driver, gdev compiler and Scriptw metadata tests ran separately with Goose comparisons. |
 | `ignored` | 3 | The continuation and HTTP throughput benchmarks remain deferred to #25. |
 | `not-selected` | 323 | Other tests in the same target have evidence. This case was outside the recorded selection. |
-| `unmapped` | 129 | The report has no per-case evidence for this target and configuration. |
+| `unmapped` | 122 | The report has no per-case evidence for this target and configuration. |
 
 The [comparison script](../scripts/check_reference_coverage.py) reruns
 both Rust selections by exact name for 302 shared rows. The last
@@ -678,7 +679,20 @@ within each compiler. The Scriptw test compares 12 fields from Rust's
 metadata decoder for each of three Store images. Neither test runs the
 generated application. The Scriptw execution checks are separate.
 
-The 452 unselected or unmapped rows and 310 shared rows leave 762 entries
+Run `python3 -B scripts/check_tier_library.py /path/to/rust-checkout`
+after a Linux x64 build. The check runs the seven original `auto_tier` tests
+and replays them through the five exported host functions in a fresh archive.
+The adapter replaces private compiler calls, redirects the cache location and
+reads the Goose counters for white-box checks. It leaves the original WAT,
+guest calls and expected results intact. Two baseline-only tests use a fresh
+image without attaching a session. The cache replay runs in its own process.
+The [host guide](wtime-aot/host/examples/auto_tier/README.md) explains
+lifetime rules, the eager compilation tradeoff and the Pen comparison.
+The Goose full and tiered runs matched the Rust `6946bfe6` full and tiered
+frame traces for Bounce, Showcase, Citadel and gdev, 64 frames per game
+with empty input. Publication timing, patch size, and file formats differ.
+
+The 445 unselected or unmapped rows and 310 shared rows leave 755 entries
 without a separate Goose comparison in those three categories. Other
 scripts may exercise some of them. The inventory tracks these gaps in
 [#24](https://github.com/mewhhaha/wtime/issues/24). The two stock reader

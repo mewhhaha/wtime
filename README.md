@@ -39,6 +39,8 @@ The build script bootstraps all eleven entrypoints in two stages.
 1. **`goosew`** compiles each `src/wtime_*.goose` entrypoint to direct WebAssembly (`--target wasm-direct --wasm-memory64 --wasm-max-pages 262144 -O2`). The probe uses 3,072 pages to fit the test harness’s address space limit. The direct x64 `wtime-run.elf` bootstrap uses `-O1` to fit the previous compiler’s signature limit. The Linux x64 launcher uses the second-stage host built at `-O2` by default.
 2. **Previous `wtime-aot`** compiles each `.wasm` module to a statically linked native Linux ELF64 executable at `build/<name>.elf`.
 
+The Linux x64 build also produces [`libwtime_tier.so`](docs/wtime-aot/host/examples/auto_tier/README.md) for hosts that opt into per-instance code promotion. To build just the compiler and its companion, run `python3 -B scripts/build.py --target wtime-aot --target wtime-tier`. Package the launcher, its native executable, the library and the Pen check with `python3 -B scripts/package_aot.py dist/wtime-aot-linux-x64.tar.gz`.
+
 On Linux x64 a private Goose linker builds `libwtime_c_api.so` and `libwtime_c_api.a`. Both provide the 77 public functions in `include/wtime.h`. Link legacy scalar calls against `build/libwtime_scalar.so`. For generated x64 guest libraries, set `WTIME_AOT_DIRECT_EXPORTS=1` during compilation to request legacy direct integer exports alongside the Library Protocol. Its native module compiler supports a subset of Wasm. Linux ARM64 also ships the separate scalar library.
 
 On Linux x64, `build/wtime-cli` uses a second-stage host for bounded file and stream reads and stdout error handling. The direct bootstrap executable checks the module size after reading the file.

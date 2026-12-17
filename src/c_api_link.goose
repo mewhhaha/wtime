@@ -33,9 +33,10 @@ fn main() {
     let argv = args();
     var raw: u8[>..] = [];
     let scalar = argv.len == 4 && argv[3] == "--scalar";
-    let archive = !scalar && argv.len == 4;
+    let tier = argv.len == 4 && argv[3] == "--tier";
+    let archive = !scalar && !tier && argv.len == 4;
     var object = waot::EmbeddingObject {};
-    if (!scalar && !archive && argv.len != 3) || !read_file(argv[1],raw) { exit(1); }
+    if (argv.len != 3 && argv.len != 4) || !read_file(argv[1],raw) { exit(1); }
     var m = wdec::Module {};
     let features = wtype::features_all_phase3_core();
     let limits = wtype::limits_default();
@@ -58,8 +59,8 @@ fn main() {
     waot::embedding_x64_prefix(host,object);
     var direct = waot::X64Asm {};
     if scalar { waot::xl_status(direct,8); }
-    else { waot::epoch_entry(direct,object.windows); }
-    let symbol = if scalar { "wtime_aot_abi_version" } else { "wtime_engine_increment_epoch" };
+    else if !tier { waot::epoch_entry(direct,object.windows); }
+    let symbol = if tier { "" } else if scalar { "wtime_aot_abi_version" } else { "wtime_engine_increment_epoch" };
     check(waot::compile_x64_with_linker(m,true,host.code.len == 0,NUMBERS,PROCESS,&pgo,out,
         symbol,direct.code,false,false,false,null,[],2,null,false,host.code,&object,waot::c_binding));
     if !write_file_atomic(argv[2],out) { exit(1); }

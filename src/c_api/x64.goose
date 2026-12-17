@@ -69,6 +69,16 @@ fn c_binding(a: X64Asm&, m: const wdec::Module&, imp: wdec::ImportRec, fault: i6
         }
         exit(1);
     }
+    if name == "wt_c_fstat" { process_syscall(a,5,2,0); return lbl; }
+    if name == "wt_c_geteuid" { process_syscall(a,107,0,0); return lbl; }
+    if name == "wt_c_mkdirat" { process_syscall(a,258,3,0); return lbl; }
+    if name == "wt_c_renameat" { process_syscall(a,264,4,0); return lbl; }
+    if name == "wt_c_unlinkat" { process_syscall(a,263,3,0); return lbl; }
+    if name == "wt_c_getrandom" { process_syscall(a,318,3,0); return lbl; }
+    if name == "wt_c_memfd" { process_syscall(a,319,2,0); return lbl; }
+    if name == "wt_c_fcntl" { process_syscall(a,72,3,0); return lbl; }
+    if name == "wt_c_write" { process_syscall(a,1,3,0); return lbl; }
+    if name == "wt_c_close" { process_syscall(a,3,1,0); return lbl; }
     if name == "wt_c_wait" { process_syscall(a,202,4,0); return lbl; }
     if name == "wt_c_read_signal" { process_syscall(a,0,3,0); return lbl; }
     if name == "wt_c_signal_mask" { process_syscall(a,14,4,0); return lbl; }

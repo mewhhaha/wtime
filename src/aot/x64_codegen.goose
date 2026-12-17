@@ -1,6 +1,7 @@
 namespace waot;
 
 import std;
+import os;
 import binary;
 import types.error;
 import types.types;
@@ -1848,6 +1849,7 @@ fn x64_compile_func(
     cold_stubs: ColdStubPool&? = null,
     roles: const u8[:] = [],
     fast_lbls: const i64[:] = [],
+    tier_label: i64 = -1,
 ) -> wtype::Error {
     let tidx = m.functions[body_idx];
     let fn_ty = m.subtypes[tidx];
@@ -1857,7 +1859,7 @@ fn x64_compile_func(
     let primary64 = first_memory.index_type == wtype::IndexType.I64;
 
     let fidx = (m.imported_funcs as i64) + body_idx;
-    let fn_lbl = if inline_body { x64_new_label(a) } else { func_lbls[fidx] };
+    let fn_lbl = if tier_label >= 0 { tier_label } else if inline_body { x64_new_label(a) } else { func_lbls[fidx] };
     let fast_lbl: i64 = if !inline_body && fidx < fast_lbls.len { fast_lbls[fidx] } else { -1 };
     let fast_res_slots = x64_value_slots(m, fn_ty.start2, fn_ty.len2);
     let fast_ret_kind: u8 = if fast_lbl < 0 { 0 }
@@ -2748,7 +2750,43 @@ fn compile_x64_emit_all(
     let fields: const u32[:] = if heap { heap.fields } else { empty_u32 };
     let pb = pblobs;
     let inc = session;
-    if inc && inc.enabled && !host_tail && !a.exceptions && !a.native_gc && !debug_info {
+    let tier = pgo;
+    if tier && tier.tiered {
+        // Both versions share one sealed image. Route even recursive calls
+        // through the entry, keeping suspended frames in their original code.
+        // Unattached instances use the baseline and have no counter array.
+        var cold = Pgo { mixed: true, .. };
+        cold.hot.resize(m.bodies.len,false);
+        for bi in m.bodies.len {
+            if ((clock_ns()-tier.tier_start) as u64) >= tier.tier_timeout {
+                return wtype::err_new(wtype::ErrorKind.ResourceLimit,"tier compilation time limit exceeded");
+            }
+            let base = x64_new_label(a);
+            let hot = x64_new_label(a);
+            x64_bind(a,func_lbls[(m.imported_funcs as i64)+bi]);
+            x64_mov_rm(a,true,R11,R15,a.profile_base);
+            x64_test_rr(a,true,R11,R11);
+            x64_jcc(a,CC_E,base);
+            let off = 8+8*(bi as i32);
+            x64_mov_rm(a,true,RAX,R11,off+8*(m.bodies.len as i32));
+            x64_cmp_ri(a,true,RAX,2);
+            x64_jcc(a,CC_E,hot);
+            x64_mov_rm(a,true,RAX,R11,off);
+            x64_add_ri(a,true,RAX,1);
+            x64_mov_mr(a,true,R11,off,RAX);
+            x64_cmp_ri(a,true,RAX,4);
+            x64_jcc(a,CC_NE,base);
+            x64_mov_mi32(a,true,R11,0,1);
+            let baseline = x64_compile_func(a,m,bi,func_lbls,traps,grow_guards,dispatch,&cold,vectors,
+                -1,-1,[],spectre,-1,slots,segments,0,allocation,fields,false,stack_trap,false,[],host_tail,null,roles,[],base);
+            if !wtype::err_is_ok(baseline) { return baseline; }
+            let start = a.code.len;
+            let optimized = x64_compile_func(a,m,bi,func_lbls,traps,grow_guards,dispatch,null,vectors,
+                -1,-1,[],spectre,-1,slots,segments,0,allocation,fields,false,stack_trap,false,[],host_tail,null,roles,[],hot);
+            if !wtype::err_is_ok(optimized) { return optimized; }
+            tier.tier_bytes.push((a.code.len-start) as u64);
+        }
+    } else if inc && inc.enabled && !host_tail && !a.exceptions && !a.native_gc && !debug_info {
         // Keep the baseline ABI stable across edits. Cross-body stubs,
         // inlining and fast-entry aliases depend on other bodies.
         inc.body_constants = true;
@@ -2885,9 +2923,13 @@ fn compile_x64_emit_all(
         if embedding {
             // This entrypoint must remain callable while guest code is
             // running. It operates independently of Goose linear memory.
-            syms.push(ElfSym { 0,direct_name.len,a.code.len as u64,direct_code.len as u64 });
-            sym_names.append(direct_name);
-            a.code.append(direct_code);
+            if direct_name.len > 0 {
+                if direct_code.len > 0 {
+                syms.push(ElfSym { 0,direct_name.len,a.code.len as u64,direct_code.len as u64 });
+                    sym_names.append(direct_name);
+                    a.code.append(direct_code);
+                }
+            }
         } else {
             let pg_lib = pgo;
             a.scrub_library = spectre;
@@ -3240,7 +3282,7 @@ fn compile_x64_with_linker<Bind>(m: const wdec::Module&, cdylib: bool, guards: b
     direct_name: const u8[:], direct_code: const u8[:], spectre: bool, debug_info: bool = false, small: bool = false,
     pblobs: const X64ParallelBlobs&? = null, pre_hr: const u64[:] = [], isa: i32 = 2,
     session: StoreSession&? = null, direct_exports: bool = false, platform: const u8[:] = [], object: EmbeddingObject&? = null) -> wtype::Error {
-    let embedding = direct_code.len > 0;
+    let embedding = if object { cdylib } else { false };
     let library = cdylib && !embedding;
     let needs_sup = x64_needs_support(m, cdylib, embedding, library);
     var a = X64Asm { object: object, isa: isa, direct_exports: direct_exports, .. };
