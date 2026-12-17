@@ -64,6 +64,9 @@ fn desktop_parallelism() -> i64 {
     return if count > 0 { count } else { 1 };
 }
 
+// The channel reports EOF directly when the last child descriptor closes.
+fn worker_exited(pid: i64) -> bool { return false; }
+
 fn desktop_join(pid: i64, cancel: bool) -> i64 {
     if pid <= 0 { return -1; }
     if cancel { let _ = wosapi::call(wosapi::DARWIN_kill,pid,9); }

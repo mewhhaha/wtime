@@ -6,6 +6,7 @@ import binary;
 import wasi.native;
 import wasi.http_platform;
 import wasi.socket_io;
+import wasi.network_platform;
 import wasi.channel;
 import wasi.file_platform;
 
@@ -43,7 +44,10 @@ fn channel_read(fd: i64, data: u8[:], deadline: i64) -> i64 {
         let left = deadline-clock_ns();
         if left <= 0 { return -110; }
         if n == -4 { continue; }
-        if n != -11 || wait_socket(fd,1,(left+999999)/1000000) <= 0 { return -5; }
+        if n != -11 { return -5; }
+        let rc = wait_socket(fd,1,(left+999999)/1000000);
+        if rc == 0 { return -110; }
+        if rc < 0 && rc != -4 { return -5; }
     }
     return pos;
 }
@@ -78,16 +82,34 @@ fn worker_begin(fd: i64, data: const u8[:], channel: u8[:]) -> i64 {
     let local = binary::u32le(pair,0) as i64;
     let peer = binary::u32le(pair,4) as i64;
     let child = desktop_start(peer,fd,if fd < 0 { STREAM_MARK } else { WORKER_MARK });
-    // Do not release the second endpoint until the new Winsock handles exist.
+    // Darwin has already duplicated the socket at spawn. On Windows we
+    // must keep the original open until WSASocket completes in the child.
+    // That also hides EOF, so check the child handle during the wait.
+    if !DESK_WIN { let _ = native_ctl(peer,0,0); }
     var ack: u8[1] = [0];
-    let ok = child > 0 && channel_read(local,ack,clock_ns()+10000000000) == 1 && ack[0] == 1;
-    let _ = native_ctl(peer,0,0);
+    let deadline = clock_ns()+10000000000;
+    var ok = false;
+    while child > 0 {
+        let now = clock_ns();
+        if now >= deadline { break; }
+        let until = if DESK_WIN && deadline-now > 50000000 { now+50000000 } else { deadline };
+        let rc = channel_read(local,ack,until);
+        if rc == -110 && DESK_WIN && !worker_exited(child) { continue; }
+        ok = rc == 1 && ack[0] == 1;
+        break;
+    }
+    if DESK_WIN { let _ = native_ctl(peer,0,0); }
     if ok && send_packet(local,data) {
         channel[..4].move_from(pair[..4]);
         return child;
     }
     let _ = native_ctl(local,0,0);
-    if child > 0 { let _ = desktop_join(child,true); }
+    if child > 0 {
+        let code = desktop_join(child,!worker_exited(child));
+        var line: u8[>..] = [];
+        format(line,"wtime-run: HTTP worker failed during ",if ok { "dispatch" } else { "startup" }," (exit ",code,")\n");
+        write_stderr(line);
+    } else { write_stderr("wtime-run: HTTP worker launch failed\n"); }
     return -1;
 }
 

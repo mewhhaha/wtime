@@ -210,6 +210,7 @@ def serve_tls(runner, root, module, *, h2=True, workers=1, flags=()):
         group = subprocess.CREATE_NEW_PROCESS_GROUP
     with subprocess.Popen([*cmd, GUESTS.resolve() / module], stderr=subprocess.PIPE,
                           stdout=subprocess.PIPE, creationflags=group) as proc:
+        completed = False
         try:
             # Windows select only accepts sockets, not the stderr pipe.
             with ThreadPoolExecutor(max_workers=1) as pool:
@@ -224,6 +225,7 @@ def serve_tls(runner, root, module, *, h2=True, workers=1, flags=()):
             addr = ("127.0.0.1", int(match[1]))
             yield addr
             assert proc.poll() is None, "HTTPS server exited before shutdown"
+            completed = True
         finally:
             if proc.poll() is None:
                 try:
@@ -232,13 +234,17 @@ def serve_tls(runner, root, module, *, h2=True, workers=1, flags=()):
                     else:
                         proc.terminate()
                     log = shutdown_log(proc)
-                    if check_access:
+                    if not completed and log:
+                        print("HTTPS server diagnostics", log, flush=True)
+                    if completed and check_access:
                         for method, route in ((b"GET", b"/first"), (b"POST", b"/second"), (b"GET", b"/close")):
                             expected = b"method=" + method + b" path=" + route + b" status=200 "
                             assert sum(expected in entry for entry in log) == 1, (expected, log)
                 except (OSError, subprocess.TimeoutExpired):
                     proc.kill()
                     raise
+            elif not completed:
+                print("HTTPS server exited", proc.returncode, proc.communicate(), flush=True)
 
 
 def connect(root, addr, protocols=("h2", "http/1.1")):

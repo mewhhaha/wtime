@@ -64,6 +64,14 @@ fn worker_output(which: i64) -> i64 {
 // Only the read end of the initialization pipe and standard output/error
 // cross CreateProcess. Transfer sockets separately to the assigned PID.
 fn worker_create(input: i64, output: i64, err: i64, marker: const u8[:], pi: u8[:]) -> bool {
+    // Winsock can expand %SystemRoot% when loading service providers.
+    // Keep the worker environment separate from both parent and guest.
+    var root: u8[>..] = [];
+    if !wproc::variable("SystemRoot",root) || !wproc::absolute(root) { return false; }
+    var env: u8[>..] = [];
+    win_wide(env,"SystemRoot=");
+    win_wide(env,root);
+    binary::write_u32le(env,0);
     var image: u8[>..] = [];
     image.resize(65536,0);
     let len = wosapi::call(wosapi::WINDOWS_GetModuleFileNameW,0,wosapi::address(image),32768)&0xffffffff;
@@ -92,7 +100,6 @@ fn worker_create(input: i64, output: i64, err: i64, marker: const u8[:], pi: u8[
     si[61] = 1;
     si[80..104].move_from(handles);
     file_word(si,104,attrs as u64);
-    var env: u8[4] = [0;4];
     let ok = (wosapi::call(wosapi::WINDOWS_UpdateProcThreadAttribute,attrs,0,0x20002,wosapi::address(handles),24,0,0)&0xffffffff) != 0 &&
         (wosapi::call(wosapi::WINDOWS_CreateProcessW,wosapi::address(image),wosapi::address(line),0,0,
              1,0x80604,wosapi::address(env),0,wosapi::address(si),wosapi::address(pi))&0xffffffff) != 0;
@@ -146,9 +153,15 @@ fn worker_socket(input: i64) -> i64 {
     var info: u8[628] = [0;628];
     var n: u8[4] = [0;4];
     if (wosapi::call(wosapi::WINDOWS_ReadFile,input,wosapi::address(info),info.len,wosapi::address(n),0)&0xffffffff) == 0 ||
-        binary::u32le(n,0) != info.len || win_start_socket() < 0 { return -1; }
+        binary::u32le(n,0) != info.len { return -1; }
+    let start = win_start_socket();
+    if start < 0 { return start; }
     let socket = wosapi::call(wosapi::WINDOWS_WSASocketW,-1,-1,-1,wosapi::address(info),0,0x81);
-    if socket == -1 { let _ = wosapi::call(wosapi::WINDOWS_WSACleanup); return -1; }
+    if socket == -1 {
+        let error = socket_result(socket);
+        let _ = wosapi::call(wosapi::WINDOWS_WSACleanup);
+        return error;
+    }
     return win_prepare_socket(socket);
 }
 
@@ -157,5 +170,14 @@ fn desktop_receive(with_data: bool) -> i64, i64 {
     let control = worker_socket(input);
     let data = if control >= 0 && with_data { worker_socket(input) } else { -1 };
     wproc::close_handle(input);
+    if control < 0 || (with_data && data < 0) {
+        var line: u8[>..] = [];
+        format(line,"wtime-run: HTTP worker failed to receive socket: ",if control < 0 { control } else { data },"\n");
+        write_stderr(line);
+    }
     return control,data;
+}
+
+fn worker_exited(id: i64) -> bool {
+    return (wosapi::call(wosapi::WINDOWS_WaitForSingleObject,id&0xffffffff,0)&0xffffffff) == 0;
 }

@@ -799,9 +799,7 @@ fn run_http_server<Make,H>(listener: i64, raw: const u8[:], eng: wrt::Engine&, p
             worker.shared_pool.limit = options.pooling_max_instances as i64;
         } else if worker.shared_pool.limit == 0 {
             worker.shared_pool = open_slot_pool(options.pooling_max_instances as i64);
-            if http_child() {
-            worker.shared_pool.limit = options.pooling_max_instances as i64;
-        } else if worker.shared_pool.limit == 0 { return 1; }
+            if worker.shared_pool.limit == 0 { return 1; }
         }
         worker.demand = SlotRequest { stores: 1, instances: plan.core_instances, memories: plan.memories, tables: plan.tables };
         ctx.pool.limit = worker.shared_pool.limit;
