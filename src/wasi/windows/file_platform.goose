@@ -230,6 +230,11 @@ fn win_duplicate(fd: i64) -> i64 {
 fn native_ctl(fd: i64, op: i64, arg: i64) -> i64 {
     var word: u8[8] = [0;8];
     if op == 0 {
+        if fd >= wosapi::SOCKET_TAG && fd <= 0x7fffffff {
+            let rc = wosapi::call(wosapi::WINDOWS_closesocket,fd-wosapi::SOCKET_TAG);
+            let _ = wosapi::call(wosapi::WINDOWS_WSACleanup);
+            return if (rc&0xffffffff) == 0 { 0 } else { -9 };
+        }
         if wosapi::call(wosapi::WINDOWS_CloseHandle,fd) == 0 { return win_last(); }
         return 0;
     }

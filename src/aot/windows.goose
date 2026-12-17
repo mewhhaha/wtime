@@ -223,7 +223,10 @@ fn win_dispatch(a: X64Asm&, w: ToolImports&) {
             let next = x64_new_label(a);
             x64_cmp_ri(a,true,RDI,i as i32);
             x64_jcc(a,CC_NE,next);
-            win_call(a,w,name,if i >= wosapi::NTDLL && i < wosapi::NTDLL_END { 3 } else { 0 });
+            let lib: u8 = if i >= wosapi::WINDOWS_WSAStartup { 4 }
+                          else if i >= wosapi::NTDLL && i < wosapi::NTDLL_END { 3 }
+                          else { 0 };
+            win_call(a,w,name,lib);
             x64_jmp(a,done);
             x64_bind(a,next);
         }
@@ -692,7 +695,7 @@ fn tool_image(w: ToolImports&, image: const u8[:], out: u8[>..]&) -> bool {
     let size = binary::u64le(image,176+32) as i64;
     if ro != ((4096+text+4095)& -4096) || ro+size > image.len { return false; }
     let data = (ro+size+4095)& -4096;
-    let libs: i64 = if w.platform { 4 } else { 3 };
+    let libs: i64 = if w.platform { 5 } else { 3 };
     let directory = (libs+1)*20;
     let ilt = data+((directory+7)& -8);
     let table = 8*(w.calls.len+libs);
@@ -745,7 +748,7 @@ fn tool_image(w: ToolImports&, image: const u8[:], out: u8[>..]&) -> bool {
     tool_patch(out,reloc,4096);
     tool_patch(out,reloc+4,12);
     // Each DLL needs a zero-terminated list of lookup and address slots.
-    let dlls_names: const u8[:][4] = ["kernel32.dll","shell32.dll","bcrypt.dll","ntdll.dll"];
+    let dlls_names: const u8[:][5] = ["kernel32.dll","shell32.dll","bcrypt.dll","ntdll.dll","ws2_32.dll"];
     for c,i in w.names { out[names+i] = c; }
     var start: i64 = 0;
     for lib in libs {

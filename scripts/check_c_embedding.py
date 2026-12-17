@@ -22,7 +22,7 @@ def client(tmp, label, source, library):
             shutil.copyfile(dll, folder / dll.name)
         exe = folder / (name + ".exe")
         cmd = ["clang", "-std=c11", "-UNDEBUG", "-D_CRT_SECURE_NO_WARNINGS", "-Iinclude",
-               source, library, "-lntdll", "-lbcrypt", "-o", exe]
+               source, library, "-lntdll", "-lbcrypt", "-lws2_32", "-o", exe]
     else:
         exe = folder / name
         cmd = ["cc", "-std=c11", "-UNDEBUG", "-Iinclude", source, library,

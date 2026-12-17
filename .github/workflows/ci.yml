@@ -357,14 +357,17 @@ jobs:
           WTIME_AOT_BIN="$HOME/.local/opt/prev-wtime/wtime-aot" python3 -B scripts/check_arm_runner.py --build-guard images/guard.elf
           WTIME_AOT_BIN="$HOME/.local/opt/prev-wtime/wtime-aot" python3 -B scripts/check_arm_runner.py --build-poll images/poll.elf
           python3 -B scripts/build.py --windows --wtime-aot "$HOME/.local/opt/prev-wtime/wtime-aot"
+          python3 -B scripts/build.py --windows --wtime-aot "$HOME/.local/opt/prev-wtime/wtime-aot" --target wtime-network-2 --target wtime-network-3
           cp build/*.exe build/wtime-conformance.exe.json images/
           cp build/wtime_c_api.dll build/wtime_c_api*.lib images/
           for guest in clock random io files links; do
             wat2wasm "tests/fixtures/native-wasi/$guest.wat" -o "images/wasi-$guest.wasm"
           done
           python3 -B scripts/build.py --macos-objects --wtime-aot "$HOME/.local/opt/prev-wtime/wtime-aot"
+          python3 -B scripts/build.py --macos-objects --wtime-aot "$HOME/.local/opt/prev-wtime/wtime-aot" --target wtime-network-2 --target wtime-network-3
           cp build/*.macos.o images/
           python3 -B scripts/build.py --macos-objects --backend aarch64 --out-dir build/apple --wtime-aot "$HOME/.local/opt/prev-wtime/wtime-aot"
+          python3 -B scripts/build.py --macos-objects --backend aarch64 --out-dir build/apple --wtime-aot "$HOME/.local/opt/prev-wtime/wtime-aot" --target wtime-network-2 --target wtime-network-3
           mkdir -p images/arm64
           cp build/apple/*.macos.o images/arm64/
       - uses: actions/upload-artifact@v4
@@ -450,6 +453,7 @@ jobs:
           PYTHONDONTWRITEBYTECODE: '1'
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
+          python -B scripts/check_desktop_network.py images
           # The Rust corpus selector invokes python3 by name.
           if (!(Test-Path "$env:pythonLocation\python3.exe")) {
             Copy-Item "$env:pythonLocation\python.exe" "$env:pythonLocation\python3.exe"
@@ -475,6 +479,7 @@ jobs:
           if [ "$(uname -m)" = arm64 ]; then tools=images/arm64; fi
           python -B scripts/link_macos.py "$tools" --arch "$(uname -m)"
           python -B scripts/check_c_embedding.py reference "$tools" images/clients
+          python -B scripts/check_desktop_network.py "$tools"
           cargo +1.99.0 build --locked --manifest-path reference/Cargo.toml -p wtime-cli -p wtime-conformance
           cargo +1.99.0 build --locked --manifest-path reference/tools/wtime-goose/Cargo.toml
           oracle=reference/tools/wtime-goose/target/debug/wtime-goose

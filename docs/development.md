@@ -113,6 +113,17 @@ exercise memory growth through the public library ABI. The Linux Wine
 comparison also accepts `--wine --qemu
 /path/to/qemu-aarch64` to run the generated programs.
 
+The desktop WASI socket hosts translate the common IPv4 and IPv6 records
+at the system call boundary. Windows uses Winsock and converts WSAPoll
+events back to the same poll records used on Mac and Linux. Mac sockets
+are nonblocking, close on exec and suppress SIGPIPE on individual sockets.
+The Preview 2 and Preview 3 components run with explicit loopback access
+and also exercise denied calls. To repeat these checks, add
+`--target wtime-network-2 --target wtime-network-3` to a separate desktop
+build. Link the objects on Mac and run
+`python3 -B scripts/check_desktop_network.py <output-directory>`.
+The Windows comparison under Wine accepts `--wine`.
+
 Both desktop builds also include `wtime-wasi-run` and `wtime-run`.
 Their private host maps native Store ABI 5 code and provides the import
 callbacks, memory growth, guest stack switching, exception handling,
@@ -2011,7 +2022,7 @@ The [Goose linker](../src/aot/embedding_object.goose) reuses the linked
 instruction stream, emitting assembler relocations for the writable context
 and platform calls. Linux x64 uses GNU as and ar. Cross builds need LLVM
 (`llvm-mc`, `llvm-ar` and, on Windows targets, `llvm-dlltool` and `lld-link`).
-Windows static clients link kernel32, bcrypt and ntdll. The Windows adapter
+Windows static clients link kernel32, bcrypt, ntdll and ws2_32. The Windows adapter
 preserves the nonvolatile SIMD registers and translates register and stack
 arguments on calls in both directions. The desktop pool uses system
 semaphores. Epoch interrupts can still enter from a second thread.

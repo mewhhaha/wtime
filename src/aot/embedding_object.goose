@@ -56,7 +56,7 @@ fn embedding_asm(obj: const EmbeddingObject&, image: const u8[:], out: u8[>..]&)
             while obj.imports[end] != 0 { end += 1; }
             let name = obj.imports[start..end];
             if win {
-                let libs: const u8[:][4] = ["kernel32","shell32","bcrypt","ntdll"];
+                let libs: const u8[:][5] = ["kernel32","shell32","bcrypt","ntdll","ws2_32"];
                 format(out,"# import ",libs[obj.libraries[call]]," ",name,"\n");
                 format(out,"callq *__imp_",name,"(%rip)\n");
                 at += 6;

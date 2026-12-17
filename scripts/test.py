@@ -290,75 +290,18 @@ def async_dns(elf: Path) -> None:
 
 
 def test_preview2_network(tmp: Path, goosew: str, bootstrap: str) -> None:
-    import socket
-    import time
-
+    from check_desktop_network import preview2
     elf = build_linux_test(tmp, "preview2_network", goosew, bootstrap)
     async_dns(elf)
     root = ROOT / "tests/fixtures/wasi"
-    with socket.socket() as server:
-        server.bind(("127.0.0.1", 0))
-        server.listen()
-        server.settimeout(15)
-        cmd = [elf, "--allow-files", root, "--", root / "network.wasm", root / "udp.wasm",
-               root / "tcp.wasm", str(server.getsockname()[1])]
-        with subprocess.Popen(cmd) as proc:
-            try:
-                with server.accept()[0] as conn:
-                    conn.settimeout(15)
-                    time.sleep(0.06)
-                    received = bytearray()
-                    while chunk := conn.recv(8192):
-                        received.extend(chunk)
-                        if len(received) % (256 * 1024) < len(chunk):
-                            time.sleep(0.005)
-                assert proc.wait(timeout=15) == 0
-            finally:
-                if proc.poll() is None:
-                    proc.kill()
-    pattern = bytes(((i * 31) ^ (i >> 7)) & 255 for i in range(32768))
-    assert received == pattern * 64 + pattern[:137], f"TCP payload mismatch ({len(received)} bytes)"
-    print("  [PASS] Preview 2 slow TCP reader, stream quota, UDP reassociation, permits, localhost and denial")
+    preview2([elf, "--allow-files", root, "--"], root)
 
 
 def test_preview3_network(tmp: Path, goosew: str, bootstrap: str) -> None:
-    import socket
-    import time
-
+    from check_desktop_network import preview3
     elf = build_linux_test(tmp, "preview3_network", goosew, bootstrap)
     root = ROOT / "tests/fixtures/wasi"
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        sock.listen()
-        sock.settimeout(0.1)
-        cmd = [elf, "--allow-files", root, "--", root / "p3-sockets.wasm",
-               str(sock.getsockname()[1]), root / "p3-socket-api.wasm"]
-        with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
-            try:
-                for payload in (b"ping-p3", b"hello-fin"):
-                    deadline = time.monotonic() + 15
-                    while proc.poll() is None and time.monotonic() < deadline:
-                        try:
-                            conn, _ = sock.accept()
-                        except TimeoutError:
-                            continue
-                        with conn:
-                            conn.settimeout(5)
-                            # Wait for EOF to prove that the writer sent FIN.
-                            with conn.makefile("rb") as incoming:
-                                assert incoming.read() == payload
-                            time.sleep(0.02)
-                            conn.sendall(b"pong-p3" if payload == b"ping-p3" else bytes(i % 251 for i in range(4096)))
-                        break
-                    else:
-                        raise AssertionError(f"missing TCP connection for {payload!r}")
-                output = proc.communicate(timeout=15)
-                assert proc.returncode == 0 and output == (b"", b""), output
-            finally:
-                if proc.poll() is None:
-                    proc.kill()
-                    proc.wait()
-    print("  [PASS] Preview 3 denial, TCP FIN, accept quota, derived streams, tight buffers and UDP loopback")
+    preview3([elf, "--allow-files", root, "--"], root)
 
 
 def test_preview3_files(tmp: Path, goosew: str, bootstrap: str) -> None:

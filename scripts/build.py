@@ -290,7 +290,8 @@ def build_linux_host(goosew: str, flags: list[str], entrypoint: str = "wtime_run
 
 def tool_io(directory: Path, windows: bool, apple_arm: bool = False) -> dict[str, Path]:
     family = "windows" if windows else "darwin"
-    sources = {"file_platform.goose": directory / family / "file_platform.goose"}
+    sources = {f"{kind}_platform.goose": directory / family / f"{kind}_platform.goose"
+               for kind in ("file", "network")}
     for source in directory.glob("*.goose"):
         sources[source.name] = next(
             path for path in (directory / family / source.name, directory / "tool" / source.name, source)
@@ -319,7 +320,8 @@ def build_host(goosew: str, flags: list[str], entrypoint: str, *, linux: bool, a
         (stage / "wasi").mkdir()
         desktop = tool_io(ROOT / "src/wasi", windows, apple_arm) if tool else {}
         if tool:
-            (stage / "wasi/file_platform.goose").symlink_to(desktop["file_platform.goose"])
+            for name in ("file_platform.goose", "network_platform.goose"):
+                (stage / "wasi" / name).symlink_to(desktop[name])
         for source in (ROOT / "src/wasi").glob("*.goose"):
             selected = source.parent / "linux" / source.name if linux else desktop.get(source.name, source)
             if arm_store:
@@ -527,12 +529,13 @@ def build_all(stage: Path) -> int:
     tool_os = "windows" if args.windows else "macos" if args.macos_objects else ""
     if args.macos_objects and args.backend == "aarch64":
         tool_os = "macos_arm"
+    desktop_tests = {f"wtime-network-{p}": f"src/test_preview{p}_network.goose" for p in (2, 3)}
     if tool_os:
         supported = ["wtime-cli", "wtime-component", "wtime-conformance", "wtime-probe", "wtime-wasi",
                      "wtime-bindgen", "wtime-aot", "wtime-run", "wtime-wasi-run", "wtime-c-api"]
         if args.macos_objects:
             supported.append("wtime-goose")
-        if args.target and not set(args.target).issubset(supported):
+        if args.target and not set(args.target).issubset(set(supported) | desktop_tests.keys()):
             parser.error(f"{tool_os} supports " + ", ".join(supported))
         if (args.windows and args.backend != "x64") or sys.platform != "linux" or platform.machine() != "x86_64":
             parser.error(f"{tool_os} requires the Linux x64 bootstrap")
@@ -558,13 +561,14 @@ def build_all(stage: Path) -> int:
         wanted = set(args.target)
         if linux_x64 and native_hosts - {"wtime-cli", "wtime-aot"}:
             wanted.add("wtime-aot")
-        selected = [t for t in TARGETS if t[0] in wanted]
+        targets = TARGETS + list(desktop_tests.items()) if tool_os else TARGETS
+        selected = [t for t in targets if t[0] in wanted]
         if not selected:
             raise SystemExit(f"error: no matching targets for {args.target}")
 
     def build_entry(src: str, flags: list[str]) -> None:
-        if tool_os and src in ("src/wtime_cli.goose", "src/wtime_wasi.goose", "src/wtime_bindgen.goose",
-                              "src/wtime_run.goose", "src/wtime_wasi_run.goose"):
+        if tool_os and (src in desktop_tests.values() or src in ("src/wtime_cli.goose", "src/wtime_wasi.goose", "src/wtime_bindgen.goose",
+                              "src/wtime_run.goose", "src/wtime_wasi_run.goose")):
             build_host(goosew, flags, Path(src).name, linux=False, tool=True,
                        windows=args.windows, apple_arm=tool_os == "macos_arm")
         elif src == "src/wtime_conformance.goose" and (args.windows or args.opcode_coverage or args.performance_counters):
