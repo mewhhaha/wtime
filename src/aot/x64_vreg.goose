@@ -762,9 +762,49 @@ fn vs_emit_cold_push_arg(a: X64Asm&, mode: u8, reg: u8, disp: i32, imm: u64, tmp
     }
 }
 
+// The normal path falls through a single conditional branch. Only the
+// cold edge pays for calling a shared save/call/restore sequence. Match
+// the complete calling convention, including live registers and spills.
+fn vs_share_guards(a: X64Asm&, guards: const ColdGuardStub[:], shared: i64[>..]&) {
+    var cache: i64[>..] = [];
+    cache.resize(4096, -1);
+    shared.resize(guards.len, -1);
+    for i in guards.len {
+        let stub = guards[i];
+        if stub.chain_len != 0 { continue; }
+        let h = stub.arg1_imm ^ (stub.arg0_imm << 3) ^ ((stub.dst as u64) << 6) ^
+            ((stub.arg0_reg as u64) << 5) ^ ((stub.arg1_reg as u64) << 9) ^
+            ((stub.live_below as u64) << 2) ^ (stub.vcache_mask as u64) ^ (stub.func_lbl as u64);
+        let slot = ((h ^ (h >> 8) ^ (h >> 13)) & 4095) as i64;
+        let found = cache[slot];
+        if found >= 0 {
+            var candidate = guards[found];
+            candidate.cold_lbl = stub.cold_lbl;
+            candidate.resume_lbl = stub.resume_lbl;
+            candidate.chain_start = stub.chain_start; // neither uses the chain
+            if candidate == stub {
+                if shared[found] < 0 { shared[found] = x64_new_label(a); }
+                shared[i] = shared[found];
+                continue;
+            }
+        }
+        cache[slot] = i;
+    }
+}
+
 fn vs_emit_cold_stubs(a: X64Asm&, pool: const ColdStubPool&) {
-    for stub in pool.guards {
+    var shared: i64[>..] = [];
+    if pool.allow_traps && pool.guards.len >= 16 { vs_share_guards(a, pool.guards, shared); }
+    for i in pool.guards.len {
+        let stub = pool.guards[i];
         x64_bind(a, stub.cold_lbl);
+        let common = if shared.len > 0 { shared[i] } else { -1 };
+        if common >= 0 {
+            x64_call(a, common);
+            x64_jmp(a, stub.resume_lbl);
+            if a.labels[common] >= 0 { continue; }
+            x64_bind(a, common);
+        }
         // Save any live scratch regs that were below args at the call site
         for r in VS_SCRATCH_REGS {
             if (stub.live_below & vs_reg_bit(r)) != 0 { x64_push(a, r); }
@@ -815,7 +855,7 @@ fn vs_emit_cold_stubs(a: X64Asm&, pool: const ColdStubPool&) {
             if (stub.live_below & vs_reg_bit(r)) != 0 { x64_pop(a, r); }
             idx -= 1;
         }
-        x64_jmp(a, stub.resume_lbl);
+        if common >= 0 { x64_ret(a); } else { x64_jmp(a, stub.resume_lbl); }
     }
     for t in pool.traps {
         x64_bind(a, t.cold_lbl);

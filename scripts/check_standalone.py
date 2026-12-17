@@ -213,6 +213,50 @@ def check_invalid(tmp, compilers, clis, cmd):
         expected = proc.stderr
 
 
+def check_guard_calls(tmp, compilers):
+    """Run repeated guarded calls on both sides of a mutable global change."""
+    wat, wasm = tmp / "guards.wat", tmp / "guards.wasm"
+    # Same call signatures at distinct return sites. Keep a value live across
+    # the returning helper and interleave a void helper with a visible effect.
+    calls = "".join(f"""
+        local.get 0 i64.const {i} i64.add
+        local.get 0 i64.const {i % 3} call $add i64.add local.set 0
+        local.get 0 i64.const {i % 5} call $record
+    """ for i in range(32))
+    wat.write_text(f"""(module
+      (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+      (memory (export "memory") 1)
+      (global $enabled (mut i32) (i32.const 0))
+      (global $sum (mut i64) (i64.const 0))
+      (func $add (param i64 i64) (result i64) (local i32)
+        block loop global.get $enabled local.set 2 loop
+          local.get 2 i32.eqz br_if 2
+          local.get 0 local.get 1 i64.add return
+        end end end local.get 0)
+      (func $record (param i64 i64) (local i32)
+        block loop global.get $enabled local.set 2 loop
+          local.get 2 i32.eqz br_if 2
+          global.get $sum local.get 0 local.get 1 i64.xor i64.add global.set $sum
+        end end end)
+      (func $batch (param i64) (result i64) {calls} local.get 0)
+      (func (export "_start")
+        i64.const 7 call $batch
+        i32.const 1 global.set $enabled
+        call $batch global.get $sum i64.xor i32.wrap_i64 i32.const 127 i32.and call $exit))""")
+    subprocess.run(["wat2wasm", wat, "-o", wasm], check=True)
+    value, total = 7, 0
+    for enabled in (False, True):
+        for i in range(32):
+            value = (2 * value + i + (i % 3 if enabled else 0)) % (1 << 64)
+            if enabled:
+                total += value ^ (i % 5)
+    for i, compiler in enumerate(compilers):
+        exe = tmp / f"guard-{i}"
+        subprocess.run([compiler, wasm, "--backend", "x64", "-o", exe], check=True)
+        status = subprocess.run([exe], timeout=10).returncode
+        assert status == ((value ^ total) & 127), (compiler, status, value, total)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--aot", type=Path, default=ROOT / "build/wtime-aot")
@@ -227,6 +271,7 @@ def main():
     compilers = args.oracle, args.aot
     with tempfile.TemporaryDirectory() as directory:
         tmp = Path(directory)
+        check_guard_calls(tmp, compilers)
         for suite in SUITES:
             name = f"spec/test/core/{suite}.wast"
             source = args.cache / name
