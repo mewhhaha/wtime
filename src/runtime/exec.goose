@@ -1335,6 +1335,34 @@ fn exec_compare(s: Store&, op: u16) {
     }
 }
 
+fn transfer_tail(eng: const Engine&, s: Store&, fi: i64, addr: u32, args: const wtype::Value[:],
+                 cost: u64, peak: i64, base: i64, capacity: i64&) -> i64 {
+    let count = s.frames[fi].locals_count;
+    let locals = s.frames[fi].locals_base;
+    let mid = s.frames[fi].mod_id;
+    let inst = s.frames[fi].inst_id;
+    let depth = args.len;
+    // Keep the existing function sentinel, result arity and
+    // continuation prompt. A different local layout needs the
+    // ordinary dispatcher's argument move and initialization.
+    if depth < count || s.funcs[addr].is_host || s.funcs[addr].inst_id != inst ||
+        s.funcs[addr].mod_id != mid { return -1; }
+    let bi = eng.modules[mid].bodies_start+s.funcs[addr].local_idx;
+    let ti = eng.modules[mid].subtypes_start+s.funcs[addr].type_idx;
+    if eng.pool.bodies[bi].locals_len != 0 || eng.pool.subtypes[ti].len1 != count { return -1; }
+    if s.fuel_active { s.fuel_remaining -= cost; }
+    while capacity < s.stack.len-base+peak { capacity = retained_capacity(capacity,capacity+1); }
+    for k in 0..count { s.locals[locals+k] = args[depth-count+k]; }
+    let entry = eng.pool.bodies[bi].insns_start;
+    let end = entry+eng.pool.bodies[bi].insns_len-1;
+    s.frames[fi].func_addr = addr;
+    s.frames[fi].ip = entry;
+    s.frames[fi].entry_ip = entry;
+    s.frames[fi].end_ip = end;
+    s.labels[s.frames[fi].labels_base].target_ip = end;
+    return bi;
+}
+
 // Follow side-effect-free paths from function entry to a tail transfer.
 // Scratch operands let us abandon an incomplete path without undoing any
 // guest state. In particular the dispatcher still sees the original entry
@@ -1343,7 +1371,6 @@ fn run_tail_blocks(eng: Engine&, s: Store&, fi: i64, base: i64, capacity: i64&) 
     let locals = s.frames[fi].locals_base;
     let count = s.frames[fi].locals_count;
     let inst = s.frames[fi].inst_id;
-    let mid = s.frames[fi].mod_id;
     let room = remaining_labels(s);
     if s.frames.len > s.limits.max_call_depth || s.locals.len > local_slot_limit(s.limits) { return; }
     var bi = frame_body(eng,s,s.frames[fi]);
@@ -1401,25 +1428,8 @@ fn run_tail_blocks(eng: Engine&, s: Store&, fi: i64, base: i64, capacity: i64&) 
                     if args[depth].ref_val.kind == wtype::RefKind.Null { return; }
                     addr = args[depth].ref_val.idx;
                 } else { addr = store_inst_func(s,inst,eng.pool.insns[pc].a); }
-                // Keep the existing function sentinel, result arity and
-                // continuation prompt. A different local layout needs the
-                // ordinary dispatcher's argument move and initialization.
-                if depth < count || s.funcs[addr].is_host || s.funcs[addr].inst_id != inst ||
-                    s.funcs[addr].mod_id != mid { return; }
-                bi = eng.modules[mid].bodies_start+s.funcs[addr].local_idx;
-                let ti = eng.modules[mid].subtypes_start+s.funcs[addr].type_idx;
-                if eng.pool.bodies[bi].locals_len != 0 || eng.pool.subtypes[ti].len1 != count { return; }
-
-                if s.fuel_active { s.fuel_remaining -= cost; }
-                while capacity < s.stack.len-base+peak { capacity = retained_capacity(capacity,capacity+1); }
-                for k in 0..count { s.locals[locals+k] = args[depth-count+k]; }
-                let entry = eng.pool.bodies[bi].insns_start;
-                let end = entry+eng.pool.bodies[bi].insns_len-1;
-                s.frames[fi].func_addr = addr;
-                s.frames[fi].ip = entry;
-                s.frames[fi].entry_ip = entry;
-                s.frames[fi].end_ip = end;
-                s.labels[s.frames[fi].labels_base].target_ip = end;
+                bi = transfer_tail(eng,s,fi,addr,args[..depth],cost,peak,base,capacity);
+                if bi < 0 { return; }
                 break;
             } else { return; }
             pc += 1;
