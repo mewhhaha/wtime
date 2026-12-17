@@ -2,14 +2,15 @@
 
 All notable changes to `wtime` are documented in this file.
 
-## [0.17.2] - 2026-12-17
+## [0.17.3] - 2026-12-17
 
 ### Fixed
 
 - The packaged Linux x64 `wtime-aot` now targets x86-64-v2. Earlier
   archives could require AVX2 or AVX-512 at startup depending on the
   release builder. The release check runs the installed compiler and a
-  generated executable on an emulated Nehalem CPU.
+  generated executable on an emulated Nehalem CPU. The v0.17.2 tag
+  did not ship because QEMU 8.2 lacked the required `openat2` syscall.
 
 ## [0.17.1] - 2026-12-17
 
