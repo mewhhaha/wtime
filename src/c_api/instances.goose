@@ -431,9 +431,17 @@ fn initialize_slot(s: u64, mod: u64, slot: u64, linker: u64, published: bool&,
     var meta = waot::StoreMeta {};
     var code = waot::StoreCode {};
     var raw: u8[>..] = [];
-    raw.resize(load(mod+RAW_SIZE) as i64,0);
-    copy_in(load(mod+IMAGE)+load(mod+RAW_START),raw);
-    if !descriptor(mod,raw,m,meta,code) { return error("invalid native Store descriptor"); }
+    // map_module already checked the full ELF. store_descriptor reads
+    // only its read-only segment and bounds-checks addresses against RX.
+    let elf = waot::StoreElf { ro_end: load(mod+MOD_RO) as i64,
+        rx: load(mod+MOD_RX) as i64, end: load(mod+MOD_END) as i64, .. };
+    raw.resize(elf.ro_end,0);
+    copy_in(load(mod+CODE),raw);
+    var desc: u8[96] = [0;96];
+    copy_in(mod+DESCRIPTOR,desc);
+    if !waot::store_descriptor(raw,elf,load(mod+CODE),desc,m,meta,code) {
+        return error("invalid native Store descriptor");
+    }
     if m.imports.len > 0 && linker == 0 && provider == 0 { return error(str("import count mismatch: expected ",m.imports.len,", got 0")); }
     if m.imported_funcs+m.imported_globals != m.imports.len || !wwasi::native_tables_supported(m,meta,provider != 0,false,linker != 0) || m.memories.len > 65 || meta.ctx_bytes > 67108864 ||
         (meta.continuations && provider != 0) {

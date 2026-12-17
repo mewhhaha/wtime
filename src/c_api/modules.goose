@@ -33,7 +33,11 @@ let DESCRIPTOR: u64 = 64;
 let MOD_MEMORIES: u64 = 160;
 let MOD_TABLES: u64 = 168;
 let CODE_SIZE: u64 = 176;
-let MOD_SIZE: u64 = 184;
+// Immutable, validated descriptor bounds for subsequent instances.
+let MOD_RO: u64 = 184;
+let MOD_RX: u64 = 192;
+let MOD_END: u64 = 200;
+let MOD_SIZE: u64 = 208;
 
 fn profile(eng: u64) -> waot::StoreProfile {
     waot::StoreProfile { fuel: load(eng+FUEL) != 0, epoch: load(eng+EPOCH) != 0, .. }
@@ -61,7 +65,7 @@ export fn wtime_module_delete(mod: u64) {
     if count > 0 { save(mod+MOD_REFS,count); return; }
     let code = load(mod+CODE);
     if code != 0 { let _ = unmap(code,load(mod+CODE_SIZE)); }
-    release(load(mod+IMAGE));
+    if load(mod+IMAGE) != code { release(load(mod+IMAGE)); }
     release(load(mod+EXPORTS));
     wtime_engine_delete(load(mod+MOD_ENGINE));
     release(mod);
@@ -156,11 +160,16 @@ fn map_module(mod: u64, data: const u8[:], image: waot::ModuleImage) -> const u8
     // File and virtual offsets can differ in ARM64 images. Keep the
     // serialized size for snapshots and the mapped length for unmap.
     var desc: u8[96] = [0;96];
-    let base = wwasi::map_store_image(raw,elf,desc);
+    // Current Linux x64 images are a position-independent ELF with a
+    // version trailer. Keep both in the same R/RX mapping. Other layouts
+    // retain a separate serialized copy for transfer to another engine.
+    let direct = image.start == 0 && elf.text_gap == 0;
+    let mapped = if direct { data } else { raw };
+    let base = wwasi::map_store_image(mapped,elf,desc);
     if base == -13 { return "failed to protect native Store ELF"; }
     if base <= 0 { return "failed to map native Store ELF"; }
     save(mod+CODE,base as u64);
-    save(mod+CODE_SIZE,wwasi::store_mapping_length(raw.len,elf) as u64);
+    save(mod+CODE_SIZE,wwasi::store_mapping_length(mapped.len,elf) as u64);
     save(mod+RAW_START,image.start as u64);
     save(mod+RAW_SIZE,image.length as u64);
     copy_out(mod+DESCRIPTOR,desc);
@@ -181,11 +190,14 @@ fn map_module(mod: u64, data: const u8[:], image: waot::ModuleImage) -> const u8
     if buf == 0 { return "failed to allocate export directory"; }
     save(mod+EXPORTS,buf);
     copy_out(buf,directory);
-    let bytes = alloc(data.len as u64);
+    save(mod+MOD_RO,elf.ro_end as u64);
+    save(mod+MOD_RX,elf.rx as u64);
+    save(mod+MOD_END,elf.end as u64);
+    let bytes = if direct { base as u64 } else { alloc(data.len as u64) };
     if bytes == 0 { return "failed to allocate serialized module"; }
     save(mod+IMAGE,bytes);
     save(mod+IMAGE_SIZE,data.len as u64);
-    copy_out(bytes,data);
+    if !direct { copy_out(bytes,data); }
     return "";
 }
 
