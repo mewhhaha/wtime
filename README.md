@@ -2,7 +2,7 @@
 
 **A WebAssembly Core 3.0 + Phase 3–5 runtime, ahead-of-time compiler, WASI host, Component Model toolkit, and conformance runner — rewritten entirely in [Goose](https://github.com/aardappel/goose), compiled with [`goosew`](https://github.com/mewhhaha/goose-to-wasm) and the previous `wtime-aot`.**
 
-**Migrating from Rust?** [v0.16.0](https://github.com/mewhhaha/wtime/releases/tag/v0.16.0) is the final Rust release. The v0.17.1 Goose tools keep the C API and AOT library ABI 8. Projects that import the Rust crates directly should keep a Rust checkout or migrate to the [C header](include/wtime.h) or Goose APIs. Rebuild cached native code after upgrading. See [trusted bundle compatibility](docs/development.md#reading-trusted-rust-bundles-with-goose) before exchanging precompiled artifacts.
+**Migrating from Rust?** [v0.16.0](https://github.com/mewhhaha/wtime/releases/tag/v0.16.0) is the final Rust release. The v0.17.2 Goose tools keep the C API and AOT library ABI 8. Projects that import the Rust crates directly should keep a Rust checkout or migrate to the [C header](include/wtime.h) or Goose APIs. Rebuild cached native code after upgrading. See [trusted bundle compatibility](docs/development.md#reading-trusted-rust-bundles-with-goose) before exchanging precompiled artifacts.
 
 The [locked conformance suites](docs/development.md#locked-conformance-suites) cover 145,760 assertions. The [test inventory](docs/reference-coverage.tsv) distinguishes direct comparisons, shared coverage and unmapped Rust tests. [Performance comparisons](https://github.com/mewhhaha/wtime/issues/25) are ongoing. The reports in `docs/verification` describe Rust v0.16.0.
 

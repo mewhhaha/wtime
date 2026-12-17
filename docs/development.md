@@ -400,7 +400,7 @@ python3 -B scripts/test.py --rust-oracle /path/to/rust/target/release/wtime-cli
 python3 -B scripts/check_cli.py /path/to/rust/target/release
 ```
 
-The [version expectations](../scripts/release_versions.py) distinguish the Rust v0.15.0 and v0.16.0 references from Goose v0.17.1. They adjust the expected CLI version line, the generator attribution on the first line of bindings and the C version string. The C smoke client is compiled separately for each expected version. The Store ABI 5 fingerprint keeps its original version field.
+The [version expectations](../scripts/release_versions.py) distinguish the Rust v0.15.0 and v0.16.0 references from Goose v0.17.2. They adjust the expected CLI version line, the generator attribution on the first line of bindings and the C version string. The C smoke client is compiled separately for each expected version. The Store ABI 5 fingerprint keeps its original version field.
 
 The CLI comparison uses a single Rust-encoded module for both programs in each case. It compares stdout and stderr byte for byte as well as exit codes. The 263 comparisons include metadata on unlinked modules, implicit and explicit feature selection, fuel at startup and the end of conditional blocks, suspended and trapping starts, reference values, named frames, tail calls and 6,400 deterministic floating-point results. Four more exports return 160 integer bit patterns for scalar and SIMD operations on quiet and signaling NaNs. Another 46 cases check memory access, including which trap wins when alignment, bounds, overflow and sharing checks overlap. The CLI reports version `0.15.0` for compatibility.
 
@@ -3322,12 +3322,16 @@ correct pin and a nonempty `WTIME_AOT_BUILD_SALT` must fail with the unsalted-bu
 #### Staging release archives
 
 Build the default tools and a separate host with `--system-tls` first. Use
-the version reported by the built tools for the staging tag. For Linux x64 run
+the version reported by the built tools for the staging tag. Linux x64
+requires `qemu-x86_64` from qemu-user. The archive checker starts the
+packaged compiler under Nehalem (x86-64-v2), compiles a minimal module
+and runs its output there. This baseline applies to the compiler itself.
+Guest compilation still defaults to the current host CPU. For Linux x64 run
 
 ```sh
 python3 -B scripts/build.py --target wtime-run --system-tls --out-dir build/tls
-python3 -B scripts/package_release.py --target x86_64-unknown-linux-gnu --tag v0.17.1 --tls-dir build/tls
-python3 -B scripts/check_release_archives.py --target x86_64-unknown-linux-gnu --tag v0.17.1
+python3 -B scripts/package_release.py --target x86_64-unknown-linux-gnu --tag v0.17.2 --tls-dir build/tls
+python3 -B scripts/check_release_archives.py --target x86_64-unknown-linux-gnu --tag v0.17.2
 ```
 
 The packager stages four tools, the C SDK and a SHA-256 manifest under

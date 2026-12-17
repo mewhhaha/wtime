@@ -777,6 +777,10 @@ def build_all(stage: Path) -> int:
             elf_path = out_dir / f"{name}.host.elf"
             compiler = host_compiler(args.system_tls and name == "wtime-run")
             options = ["--guard-pages"] if args.backend == "x64" else []
+            if linux_x64 and name == "wtime-aot":
+                # This host image becomes the distributed compiler. Its startup
+                # guard runs before the user can choose an output CPU.
+                options.extend(["--target-cpu", "x86-64-v2"])
             rebuilt = compile_native(*compiler, host_wasm, args.backend, elf_path, *options)
             elf_path.chmod(elf_path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
         if name == "wtime-run" and args.system_tls:

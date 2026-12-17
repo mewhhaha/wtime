@@ -7,7 +7,7 @@ on:
   pull_request:
 
 env:
-  RELEASE_TAG: v0.17.1
+  RELEASE_TAG: v0.17.2
   GOOSEW_VERSION: v2026.6-7
   GOOSEW_SHA256: 42ac0899442e0c2ce5f45a7e8e16fe8de497879ae0df7d9281136a34ab9f3851
   PREV_WTIME_VERSION: v0.14.0
@@ -277,6 +277,9 @@ jobs:
 
       - name: Check Linux x64 release archives
         run: |
+          ubuntu=(-o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=-)
+          sudo apt-get "${ubuntu[@]}" update
+          sudo apt-get "${ubuntu[@]}" install -y --no-install-recommends qemu-user
           python3 -B scripts/package_release.py --target x86_64-unknown-linux-gnu --tag ${{ env.RELEASE_TAG }} --tls-dir build/tls
           python3 -B scripts/check_release_archives.py --target x86_64-unknown-linux-gnu --tag ${{ env.RELEASE_TAG }}
           build/wtime-conformance encode tests/fixtures/native-wasi/io.wat -o build/io.wasm

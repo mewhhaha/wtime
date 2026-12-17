@@ -11,6 +11,21 @@ import zipfile
 from package_release import TARGETS
 
 
+def check_x64_compiler(exe):
+    """Run the installed compiler and its output on an x86-64-v2 CPU."""
+    emulator = ["qemu-x86_64", "-cpu", "Nehalem"]
+    # (module (func (export "_start")))
+    module = exe.parent / "start.wasm"
+    module.write_bytes(bytes.fromhex(
+        "0061736d01000000 010401600000 03020100 070a01065f73746172740000 0a040102000b"))
+    program = exe.parent / "start.elf"
+    for cmd in ([exe, "--help"],
+                [exe, module, "--backend", "x64", "--target-cpu", "generic", "-o", program],
+                [program]):
+        subprocess.run([*emulator, *cmd], cwd=exe.parent, check=True, timeout=60)
+    print("Verified packaged compiler startup, compilation and execution on Nehalem")
+
+
 def check(directory, tag, target):
     manifest = directory / f"SHA256SUMS-{target}.txt"
     windows = "windows" in target
@@ -51,6 +66,8 @@ def check(directory, tag, target):
                 exe = dest / (tool + (".exe" if windows else ""))
                 if tool == "wtime-aot":
                     subprocess.run([exe, "--help"], cwd=dest, capture_output=True, check=True, timeout=30)
+                    if target == "x86_64-unknown-linux-gnu":
+                        check_x64_compiler(exe)
                     continue
                 cmd = [exe, "--version"]
                 expected = f"{tool} {tag[1:]}"
