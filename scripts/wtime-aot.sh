@@ -201,7 +201,12 @@ if [ "${1-}" = build ] && [ -f "$input" ]; then
         fi
         export WTIME_CACHE_ROOT
     fi
-    if [ "$backend" = c ]; then
+    # read_module rejects C and Rust inputs over 256 MiB before codegen.
+    # Let Goose report that error without invoking external tools whose
+    # CPU probe warnings could change the diagnostic.
+    if [ "$WTIME_INPUT_SIZE" -gt 268435456 ]; then
+        :
+    elif [ "$backend" = c ]; then
         # On large guests GCC can spend minutes optimizing individual
         # functions. Use Clang when available, as in the Rust driver.
         skip_cgp=0
