@@ -30,9 +30,15 @@ struct CSsaLabel {
 root struct CSsaBounds {
     mem0_min: u64 = 0,
     spectre: bool = false,
+    guard_variant: bool = false,
     local_is_i32: bool[>..] = [],
     st_c: i64[>..] = [],
     st_m: i64[>..] = [],
+    // Only facts written since the last control-flow join are usable.
+    // The counter resets for each function, so invalidation is constant
+    // time even with thousands of locals. Zero means never written.
+    generation: i64 = 1,
+    written: i64[>..] = [],
     loc_c: i64[>..] = [],
     loc_m: i64[>..] = [],
 }
@@ -57,10 +63,7 @@ fn c_ssa_b_resize(st: u8[>..]&, b: CSsaBounds&, n: i64) {
 }
 
 fn c_ssa_b_clear_locals(b: CSsaBounds&) {
-    for i in 0..b.loc_c.len {
-        b.loc_c[i] = -1;
-        b.loc_m[i] = -1;
-    }
+    b.generation += 1;
 }
 
 fn c_jump(out: u8[>..]&, label: CLabel, level: i64) {
@@ -156,27 +159,30 @@ fn c_ssa_jump(
     format(out, "goto L", if label.fast { "F" } else { "" }, label.id, ";");
 }
 
-fn c_ssa_addr(out: u8[>..]&, m: const wdec::Module&, mem: u32, idx_slot: i64, off: u64, width: i64, addr_max: i64, mem0_min: u64, spectre: bool) -> u8 {
+fn c_ssa_addr(out: u8[>..]&, m: const wdec::Module&, mem: u32, idx_slot: i64, off: u64, width: i64, addr_max: i64, b: const CSsaBounds&) -> u8 {
     let mem64 = (mem as i64) < m.memories.len && m.memories[mem].index_type == wtype::IndexType.I64;
     if !mem64 && off <= 0xFFFFFFFF {
         if mem == 0 {
             // Classify the access independently of the memory policy. In
             // hardened builds the inbounds macros use ordinary loads/stores
             // and still need the checked address and barrier below.
-            let in_bounds = addr_max >= 0 && ((addr_max as u64) + off + (width as u64)) <= mem0_min;
-            if in_bounds && !spectre {
+            let in_bounds = addr_max >= 0 && ((addr_max as u64) + off + (width as u64)) <= b.mem0_min;
+            if in_bounds && !b.spectre {
                 format(out, "    p=m0+((uint64_t)(uint32_t)su", idx_slot);
                 if off != 0 { format(out, "+", off, "ULL"); }
                 out.append(");\n");
                 return 2;
             }
-            out.append("#ifdef WT_GUARD_ACTIVE\n");
-            format(out, "    p=m0+((uint64_t)(uint32_t)su", idx_slot);
-            if off != 0 { format(out, "+", off, "ULL"); }
-            out.append(");\n#else\n");
+            if b.guard_variant {
+                out.append("#ifdef WT_GUARD_ACTIVE\n");
+                format(out, "    p=m0+((uint64_t)(uint32_t)su", idx_slot);
+                if off != 0 { format(out, "+", off, "ULL"); }
+                out.append(");\n#else\n");
+            }
             format(out, "    a=(uint32_t)su", idx_slot, "; if (WT_UNLIKELY(a+", off + (width as u64), "ULL>n0)) return 2; WT_SPEC_BARRIER(); p=m0+a");
             if off != 0 { format(out, "+", off, "ULL"); }
-            out.append(";\n#endif\n");
+            out.append(";\n");
+            if b.guard_variant { out.append("#endif\n"); }
             return if in_bounds { 2 } else { 1 };
         }
         format(out, "    a=(uint32_t)su", idx_slot, "; if (WT_UNLIKELY(a+", off + (width as u64), "ULL>n", mem, ")) return 2; WT_SPEC_BARRIER(); p=m", mem, "+a");
@@ -209,7 +215,7 @@ fn c_ssa_memory(
     }
     let _, addr_max = c_ssa_b_pop(st, b);
     let addr_slot = st.len;
-    let mode = c_ssa_addr(out, m, ins.b, addr_slot, ins.u64_val, width, addr_max, b.mem0_min, b.spectre);
+    let mode = c_ssa_addr(out, m, ins.b, addr_slot, ins.u64_val, width, addr_max, b);
     let lm = if mode == 2 { "WT_M0_L_INBOUNDS" } else { "WT_M0_L" };
     let sm = if mode == 2 { "WT_M0_S_INBOUNDS" } else { "WT_M0_S" };
     if store {
@@ -321,7 +327,7 @@ fn c_ssa_extended_load(
     let bytes = if extend { 8 } else { width };
     let _, addr_max = c_ssa_b_pop(st, b);
     let dst = st.len;
-    let mode = c_ssa_addr(out, m, ins.b, dst, ins.u64_val, bytes, addr_max, b.mem0_min, b.spectre);
+    let mode = c_ssa_addr(out, m, ins.b, dst, ins.u64_val, bytes, addr_max, b);
     let lm = if mode == 2 { "WT_M0_L_INBOUNDS" } else { "WT_M0_L" };
     c_ssa_b_push(st, b, 1);
     c_ssa_note_slot(true, dst, max_u, max_v);
@@ -903,8 +909,9 @@ fn c_ssa_emit_insn(
         } else if op == 0x20 {
             let is_v = local_is_v[ins.a];
             let dst = st.len;
-            let lc = if b.local_is_i32[ins.a] { b.loc_c[ins.a] } else { -1 };
-            let lm = if b.local_is_i32[ins.a] { b.loc_m[ins.a] } else { -1 };
+            let known = b.written[ins.a] == b.generation;
+            let lc = if known { b.loc_c[ins.a] } else { -1 };
+            let lm = if known { b.loc_m[ins.a] } else { -1 };
             c_ssa_b_push(st, b, if is_v { 1 } else { 0 }, lc, lm);
             c_ssa_note_slot(is_v, dst, max_u, max_v);
             code.append("    ");
@@ -919,11 +926,9 @@ fn c_ssa_emit_insn(
             let vm = b.st_m[src];
             if op == 0x21 { let _, _ = c_ssa_b_pop(st, b); }
             if b.local_is_i32[ins.a] {
+                b.written[ins.a] = b.generation;
                 b.loc_c[ins.a] = vc;
                 b.loc_m[ins.a] = vm;
-            } else {
-                b.loc_c[ins.a] = -1;
-                b.loc_m[ins.a] = -1;
             }
             code.append("    ");
             c_ssa_local(code, is_v, ins.a);
@@ -1174,7 +1179,7 @@ fn c_ssa_emit_fast_loop(
     return wtype::err_ok();
 }
 
-fn c_function_ssa(m: const wdec::Module&, bi: i64, roles: const u8[:], spectre: bool, out: u8[>..]&) -> wtype::Error {
+fn c_function_ssa(m: const wdec::Module&, bi: i64, roles: const u8[:], spectre: bool, guard_variant: bool, out: u8[>..]&) -> wtype::Error {
     let ft = m.subtypes[m.functions[bi]];
     let id = bi + (m.imported_funcs as i64);
     let body = m.bodies[bi];
@@ -1187,9 +1192,11 @@ fn c_function_ssa(m: const wdec::Module&, bi: i64, roles: const u8[:], spectre: 
     var bounds = CSsaBounds {
         mem0_min: if m.memories.len > 0 && !wide { m.memories[0].limits.min * 65536 } else { 0 },
         spectre: spectre,
+        guard_variant: guard_variant,
         ..
     };
     bounds.local_is_i32.resize(total_locals, false);
+    bounds.written.resize(total_locals, 0);
     bounds.loc_c.resize(total_locals, -1);
     bounds.loc_m.resize(total_locals, -1);
     for i in ft.len1 {
@@ -1323,10 +1330,15 @@ fn c_chunk_op(op: u16) -> bool {
     return op >= 0x1a && op != 0x25 && op != 0x26 && op != 0xfc10;
 }
 
-fn c_function(m: const wdec::Module&, bi: i64, roles: const u8[:], spectre: bool, out: u8[>..]&, chunks: u8[>..]&, header: u8[>..]&) -> wtype::Error {
+fn c_function(m: const wdec::Module&, bi: i64, roles: const u8[:], spectre: bool, isolated: bool, guard_variant: bool, out: u8[>..]&, chunks: u8[>..]&, header: u8[>..]&) -> wtype::Error {
     let body=m.bodies[bi];
-    if body.insns_len < 3000 {
-        return c_function_ssa(m, bi, roles, spectre, out);
+    // Automatic Linux builds isolate large definitions in their own
+    // translation units. Keep operands in typed slots there instead of
+    // materializing the value stack. Bound both code and frame growth.
+    // Direct source exports retain their outlined helpers and headers.
+    let slots = body.locals_len + m.subtypes[m.functions[bi]].len1 + (body.stack_peak as i64);
+    if body.insns_len < 3000 || (isolated && body.insns_len < 65536 && slots <= 8192) {
+        return c_function_ssa(m, bi, roles, spectre, guard_variant, out);
     }
     let ft=m.subtypes[m.functions[bi]];
     let id=bi+(m.imported_funcs as i64);

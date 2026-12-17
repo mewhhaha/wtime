@@ -284,12 +284,23 @@ compile_unit() {
 compile_lane() {
     slot=$1
     shift
-    for name in $units; do
-        if [ "$slot" -eq 0 ]; then
-            compile_unit "$name" "$@"
-            slot=$lanes
+    # Start with a distinct job per process. After the first wave, a
+    # worker can claim any remaining unit. The staging directory is
+    # private to this build, so claims disappear on failure or retry.
+    index=0
+    for name in $schedule; do
+        index=$((index + 1))
+        if [ "$index" -le "$lanes" ]; then
+            if [ "$index" -ne "$((slot + 1))" ]; then continue; fi
+        elif [ "$lanes" -gt 1 ]; then
+            ticket=$WTIME_C_STAGE/$name.claim
+            if [ -f "$ticket" ]; then continue; fi
+            if ! (set -C; : > "$ticket") 2>/dev/null; then
+                [ -f "$ticket" ] || return 1
+                continue
+            fi
         fi
-        slot=$((slot - 1))
+        compile_unit "$name" "$@"
     done
 }
 
@@ -308,6 +319,24 @@ compile_units() {
     while [ "${lanes#0}" != "$lanes" ]; do lanes=${lanes#0}; done
     if [ -z "$lanes" ]; then lanes=$(nproc); fi
     if [ "${#lanes}" -gt 9 ] || [ "$lanes" -gt "$total" ]; then lanes=$total; fi
+    schedule=$units
+    if [ "$lanes" -gt 1 ] && [ "$total" -gt "$lanes" ]; then
+        # The isolated functions and outlined helpers dominate compile
+        # time. Start the largest of these first, preserving link order.
+        sizes=$(cd -- "$WTIME_C_STAGE" && stat -c '%s %n' -- sc*.c sh*.c)
+        ordered=$(printf '%s\n' "$sizes" | LC_ALL=C sort -rn)
+        priority=
+        regular=rt_exports
+        while read -r bytes file; do
+            case "$file" in
+                sc_big*|sh*) priority="$priority ${file%.c}" ;;
+                *) regular="$regular ${file%.c}" ;;
+            esac
+        done <<EOF
+$ordered
+EOF
+        schedule="$priority $regular"
+    fi
     children=
     lane=0
     while [ "$lane" -lt "$lanes" ]; do
