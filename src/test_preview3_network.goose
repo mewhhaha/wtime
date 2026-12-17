@@ -200,15 +200,26 @@ fn socket_api(eng: wrt::Engine&, raw: const u8[:], port: i64) {
     drop(ctx.net.tcp, peer);
     close(incoming, true);
 
-    // Keep clients outside the reduced quota, as in the Rust test.
+    // Create both clients before reducing the quota.
     let server = tcp();
     let pending = index(call("[method]tcp-socket.listen", [server]));
     let address = call("[method]tcp-socket.get-local-address", [server]);
     let a = tcp();
     let b = tcp();
     ctx.max_sockets = 5;
-    let _ = call("[method]tcp-socket.connect", [a,address]);
-    let _ = call("[method]tcp-socket.connect", [b,address]);
+    // A client can finish connecting before the listener is readable.
+    // Queue the first connection and leave the second for create to poll.
+    fn connect_ready(client: wcomp::ComponentVal) {
+        let _ = call("[method]tcp-socket.connect", [client,address]);
+        let listener = ctx.sockets.get(inst.channels[pending].host_key);
+        if listener {
+            check(wwasi::p3_wait(s,listener.fd,1,clock_ns()+2000000000) == 0, "listener not ready");
+        } else { check(false, "missing listener"); }
+    }
+    connect_ready(a);
+    wwasi::p3_poll_listeners(ctx,inst);
+    check(inst.buffered_items == 1, "first pending connection");
+    connect_ready(b);
     let _ = call("[static]tcp-socket.create", [family], 4);
     check(inst.buffered_items == 2, "queue size");
     close(pending, true);
