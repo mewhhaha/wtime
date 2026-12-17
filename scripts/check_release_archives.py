@@ -10,10 +10,17 @@ import zipfile
 
 from package_release import TARGETS
 
+X64_V2 = ("qemu-x86_64", "-cpu", "Nehalem")
+
+
+def check_version(cmd, dest, expected):
+    actual = subprocess.check_output(cmd, cwd=dest, text=True, timeout=30).strip()
+    if actual != expected:
+        raise ValueError(f"{cmd} returned {actual!r}, expected {expected!r}")
+
 
 def check_x64_compiler(exe):
     """Run the installed compiler and its output on an x86-64-v2 CPU."""
-    emulator = ["qemu-x86_64", "-cpu", "Nehalem"]
     # (module (func (export "_start")))
     module = exe.parent / "start.wasm"
     module.write_bytes(bytes.fromhex(
@@ -22,7 +29,7 @@ def check_x64_compiler(exe):
     for cmd in ([exe, "--help"],
                 [exe, module, "--backend", "x64", "--target-cpu", "generic", "-o", program],
                 [program]):
-        subprocess.run([*emulator, *cmd], cwd=exe.parent, check=True, timeout=60)
+        subprocess.run([*X64_V2, *cmd], cwd=exe.parent, check=True, timeout=60)
     print("Verified packaged compiler startup, compilation and execution on Nehalem")
 
 
@@ -71,9 +78,9 @@ def check(directory, tag, target):
                     continue
                 cmd = [exe, "--version"]
                 expected = f"{tool} {tag[1:]}"
-            actual = subprocess.check_output(cmd, cwd=dest, text=True, timeout=30).strip()
-            if actual != expected:
-                raise ValueError(f"{archive.name} returned {actual!r}, expected {expected!r}")
+                if target == "x86_64-unknown-linux-gnu":
+                    check_version([*X64_V2, *cmd], dest, expected)
+            check_version(cmd, dest, expected)
     print(f"Verified five {target} archives, checksums and installed tools for {tag}")
 
 
