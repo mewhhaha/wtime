@@ -93,6 +93,41 @@ def compare_writes(tmp, build, oracle, backend="x64", prefix=()):
     print(f"Matched 9 {backend} packed and separate stdout/stderr cases")
 
 
+def compare_paths(tmp: Path, build: Path, oracle: Path) -> None:
+    root = tmp / "paths"
+    root.mkdir()
+    (root / "file").touch()
+    (root / "link").symlink_to("file")
+    cwd = os.fsencode(root)
+    target = os.fsencode(root / "file")
+    wat, wasm = tmp / "paths.wat", tmp / "paths.wasm"
+    for memory, ptr, params, args in (
+        ("1", "i32", "i64 i64", "i64.const 0x400000010 i64.const 0x100000002000"),
+        ("i64 1", "i64", "i64 i64 i64 i64", "i64.const 16 i64.const 4 i64.const 8192 i64.const 4096"),
+    ):
+        wat.write_text(f"""(module
+          (import "env" "getcwd" (func $cwd (param {ptr} i64) (result i64)))
+          (import "env" "gs_os_realpath" (func $real (param {params}) (result i64)))
+          (import "goose" "write" (func $write (param i64 i32)))
+          (memory {memory})
+          (data ({ptr}.const 16) "link")
+          (func (export "_start") (local $n i64)
+            {ptr}.const 128 i64.const 1 call $cwd i64.eqz if else unreachable end
+            {ptr}.const 128 i64.const 4096 call $cwd i64.const 128 i64.eq
+            if i64.const 128 i32.const {len(cwd) + 1} call $write end
+            {args} call $real local.tee $n i64.const -1 i64.ne
+            if i64.const 8192 local.get $n i32.wrap_i64 call $write end))""")
+        subprocess.run([build / "wtime-conformance", "encode", wat, "-o", wasm], check=True)
+        for compiler in (oracle, build / "wtime-aot"):
+            exe = tmp / "paths-exe"
+            subprocess.run([compiler, wasm, "--backend", "x64", "-o", exe], check=True)
+            for flags, expected in (([], b""), (["--allow-files", str(root)], cwd + b"\0" + target)):
+                out = subprocess.run([exe, *flags], cwd=root, capture_output=True, timeout=15, check=True)
+                if out.stdout != expected or out.stderr:
+                    raise AssertionError((compiler, memory, flags, expected, out.stdout, out.stderr))
+    print("Matched x64 cwd and canonical paths for memory32 and memory64 with and without grants")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--oracle", type=Path, required=True, help="Rust wtime-aot binary")
@@ -100,6 +135,7 @@ def main() -> None:
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as tmp:
         compare(Path(tmp).resolve(), args.build, args.oracle)
+        compare_paths(Path(tmp).resolve(), args.build, args.oracle)
         compare_writes(Path(tmp).resolve(), args.build, args.oracle)
 
 

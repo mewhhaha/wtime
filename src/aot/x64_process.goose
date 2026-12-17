@@ -33,6 +33,7 @@ fn process_import(name: const u8[:]) -> bool {
         name == "gs_os_random_u64" || name == "gs_os_random_bytes" || name == "gs_os_sleep_ms" ||
         name == "gs_trim_memory" || name == "gs_os_read_line" || name == "gs_os_read_stdin" ||
         name == "gs_os_read_stdin_max" || name == "gs_os_rename_file" ||
+        name == "getcwd" || name == "gs_os_realpath" ||
         name == "gs_os_remove_file" || name == "gs_os_remove_dir" ||
         name == "gs_os_make_dir" || name == "gs_os_write_file_atomic" || name == "gs_os_list_dir" ||
         name == "gs_os_file_exists" || name == "gs_os_is_dir" || name == "gs_os_read_file" ||

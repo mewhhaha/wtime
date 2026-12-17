@@ -306,6 +306,31 @@ fn check_kind(ptr: i64, len: i64, directory: bool) -> i32 {
 export fn gs_os_file_exists(ptr: i64, len: i64) -> i32 { return check_kind(ptr, len, false); }
 export fn gs_os_is_dir(ptr: i64, len: i64) -> i32 { return check_kind(ptr, len, true); }
 
+// getcwd returns the guest buffer pointer and includes the terminating NUL.
+export fn getcwd(dst: i64, size: i64) -> i64 {
+    if dst == 0 || size <= 0 { return 0; }
+    var path: u8[4096] = [0; 4096];
+    let n = sys_cwd(path);
+    if n <= 1 || n > path.len || n > size { return 0; }
+    let fd = open_granted(path, n - 1, 0x290000, 0, false);
+    if fd < 0 { return 0; }
+    let _ = sys_close(fd);
+    guest_store(dst, path[..n]);
+    return dst;
+}
+
+// Resolve through a granted descriptor, using the same policy as read_file.
+export fn gs_os_realpath(ptr: i64, len: i64, dst: i64, size: i64) -> i64 {
+    let fd = open_path(ptr, len, true, 0x280000, 0);
+    if fd < 0 { return -1; }
+    var path: u8[4096] = [0; 4096];
+    let n = descriptor_path(fd, path);
+    let _ = sys_close(fd);
+    if n <= 0 || n > size { return -1; }
+    guest_store(dst, path[..n]);
+    return n;
+}
+
 export fn gs_os_read_file(ptr: i64, len: i64, control: i64) -> i32 {
     let fd = open_path(ptr, len, false, 0x80000, 0);
     if fd < 0 { return 0; }
