@@ -1403,6 +1403,470 @@ fn run_operands(eng: Engine&, s: Store&, fi: i64, base: i64, capacity: i64&) -> 
     return wtype::err_ok();
 }
 
+// The dispatch loop is specialized for each host callback. Keep the
+// host-independent extended instructions shared between specializations.
+fn exec_bulk(eng: Engine&, s: Store&, inst_id: i64, ins: wdec::Instruction) -> wtype::Error {
+    var step_err = wtype::err_ok();
+    let op = ins.opcode;
+    let counters = s.perf;
+    let sub = op & 0xFF;
+    if sub <= 7 {
+        let v = s.stack.pop();
+        if sub == 0 { s.stack.push(wtype::val_i32(i32_trunc_sat_f64_s(binary::f32_of_bits(wtype::val_as_f32_bits(v))))); }
+        else if sub == 1 { s.stack.push(wtype::val_u32(i32_trunc_sat_f64_u(binary::f32_of_bits(wtype::val_as_f32_bits(v))))); }
+        else if sub == 2 { s.stack.push(wtype::val_i32(i32_trunc_sat_f64_s(binary::f64_of_bits(wtype::val_as_f64_bits(v))))); }
+        else if sub == 3 { s.stack.push(wtype::val_u32(i32_trunc_sat_f64_u(binary::f64_of_bits(wtype::val_as_f64_bits(v))))); }
+        else if sub == 4 { s.stack.push(wtype::val_i64(i64_trunc_sat_f64_s(binary::f32_of_bits(wtype::val_as_f32_bits(v))))); }
+        else if sub == 5 { s.stack.push(wtype::val_u64(i64_trunc_sat_f64_u(binary::f32_of_bits(wtype::val_as_f32_bits(v))))); }
+        else if sub == 6 { s.stack.push(wtype::val_i64(i64_trunc_sat_f64_s(binary::f64_of_bits(wtype::val_as_f64_bits(v))))); }
+        else { s.stack.push(wtype::val_u64(i64_trunc_sat_f64_u(binary::f64_of_bits(wtype::val_as_f64_bits(v))))); }
+    } else if sub == 8 {
+        // memory.init
+        let daddr = store_inst_data(s, inst_id, ins.a);
+        let maddr = store_inst_mem(s, inst_id, ins.b);
+        let is64 = s.mems[maddr].ty.index_type == wtype::IndexType.I64;
+        let n: u64 = wtype::val_as_u32(s.stack.pop());
+        let src: u64 = wtype::val_as_u32(s.stack.pop());
+        let dst_v = s.stack.pop();
+        let dst: u64 = if is64 { wtype::val_as_u64(dst_v) } else { wtype::val_as_u32(dst_v) };
+        let d = s.datas[daddr];
+        let dlen: u64 = if d.dropped { 0 } else { wtype::span_len(d.span) as u64 };
+        if src > dlen || n > dlen - src || !mem_check_range(s, maddr, dst, n) {
+            step_err = wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds");
+        } else if n > 0 {
+            let bytes = eng_mod_slice(eng, d.mod_id, d.span);
+            let s64 = src as i64;
+            let n64 = n as i64;
+            step_err = mem_write_slice(s, maddr, dst, bytes[s64..s64 + n64]);
+        }
+    } else if sub == 9 {
+        let daddr = store_inst_data(s, inst_id, ins.a);
+        s.datas[daddr].dropped = true;
+    } else if sub == 10 {
+        // memory.copy
+        let dst_m = store_inst_mem(s, inst_id, ins.a);
+        let src_m = store_inst_mem(s, inst_id, ins.b);
+        let d64 = s.mems[dst_m].ty.index_type == wtype::IndexType.I64;
+        let s64 = s.mems[src_m].ty.index_type == wtype::IndexType.I64;
+        let n_v = s.stack.pop();
+        let src_v = s.stack.pop();
+        let dst_v = s.stack.pop();
+        let n: u64 = if d64 && s64 { wtype::val_as_u64(n_v) } else { wtype::val_as_u32(n_v) };
+        let src: u64 = if s64 { wtype::val_as_u64(src_v) } else { wtype::val_as_u32(src_v) };
+        let dst: u64 = if d64 { wtype::val_as_u64(dst_v) } else { wtype::val_as_u32(dst_v) };
+        step_err = mem_copy(s,dst_m,dst,src_m,src,n);
+    } else if sub == 11 {
+        // memory.fill
+        let maddr = store_inst_mem(s, inst_id, ins.a);
+        let is64 = s.mems[maddr].ty.index_type == wtype::IndexType.I64;
+        let n_v = s.stack.pop();
+        let val_b = wtype::val_as_u32(s.stack.pop()) as! u8;
+        let dst_v = s.stack.pop();
+        let n: u64 = if is64 { wtype::val_as_u64(n_v) } else { wtype::val_as_u32(n_v) };
+        let dst: u64 = if is64 { wtype::val_as_u64(dst_v) } else { wtype::val_as_u32(dst_v) };
+        step_err = mem_fill(s,maddr,dst,val_b,n);
+    } else if sub == 12 {
+        // table.init
+        let eaddr = store_inst_elem(s, inst_id, ins.a);
+        let taddr = store_inst_table(s, inst_id, ins.b);
+        let is64 = s.tables[taddr].ty.index_type == wtype::IndexType.I64;
+        let n: u64 = wtype::val_as_u32(s.stack.pop());
+        let src: u64 = wtype::val_as_u32(s.stack.pop());
+        let dst_v = s.stack.pop();
+        let dst: u64 = if is64 { wtype::val_as_u64(dst_v) } else { wtype::val_as_u32(dst_v) };
+        let el = s.elems[eaddr];
+        let elen: u64 = if el.dropped { 0 } else { el.len as u64 };
+        let tlen = s.tables[taddr].cur_len;
+        if src > elen || n > elen - src || dst > tlen || n > tlen - dst {
+            step_err = wtype::err_trap(wtype::TrapCode.TableOutOfBounds, "out of bounds table.init");
+        } else {
+            var i: u64 = 0;
+            while i < n {
+                let rv = s.elem_vals[el.start + ((src + i) as i64)];
+                let _ = table_set(s, taddr, dst + i, rv);
+                i += 1;
+            }
+        }
+    } else if sub == 13 {
+        let eaddr = store_inst_elem(s, inst_id, ins.a);
+        s.elems[eaddr].dropped = true;
+    } else if sub == 14 {
+        // table.copy
+        let dst_t = store_inst_table(s, inst_id, ins.a);
+        let src_t = store_inst_table(s, inst_id, ins.b);
+        let d64 = s.tables[dst_t].ty.index_type == wtype::IndexType.I64;
+        let s64 = s.tables[src_t].ty.index_type == wtype::IndexType.I64;
+        let n_v = s.stack.pop();
+        let src_v = s.stack.pop();
+        let dst_v = s.stack.pop();
+        let n: u64 = if d64 && s64 { wtype::val_as_u64(n_v) } else { wtype::val_as_u32(n_v) };
+        let src: u64 = if s64 { wtype::val_as_u64(src_v) } else { wtype::val_as_u32(src_v) };
+        let dst: u64 = if d64 { wtype::val_as_u64(dst_v) } else { wtype::val_as_u32(dst_v) };
+        if src > s.tables[src_t].cur_len || n > s.tables[src_t].cur_len - src
+            || dst > s.tables[dst_t].cur_len || n > s.tables[dst_t].cur_len - dst {
+            step_err = wtype::err_trap(wtype::TrapCode.TableOutOfBounds, "out of bounds table.copy");
+        } else if dst <= src || dst_t != src_t {
+            if counters && dst_t != src_t && n != 0 {
+                counter_add(counters.table_copy_snapshot_chunks,1+(n-1)/4096);
+            }
+            var i: u64 = 0;
+            while i < n {
+                let rv, _ = table_get(s, src_t, src + i);
+                let _ = table_set(s, dst_t, dst + i, rv);
+                i += 1;
+            }
+        } else {
+            var i = n;
+            while i > 0 {
+                i -= 1;
+                let rv, _ = table_get(s, src_t, src + i);
+                let _ = table_set(s, dst_t, dst + i, rv);
+            }
+        }
+    } else if sub == 15 {
+        // table.grow
+        let taddr = store_inst_table(s, inst_id, ins.a);
+        let is64 = s.tables[taddr].ty.index_type == wtype::IndexType.I64;
+        let dv = s.stack.pop();
+        let delta: u64 = if is64 { wtype::val_as_u64(dv) } else { wtype::val_as_u32(dv) };
+        let init = s.stack.pop().ref_val;
+        let prev, ok = table_grow(s, taddr, delta, init);
+        if is64 { s.stack.push(wtype::val_u64(if ok { prev } else { 0xFFFFFFFFFFFFFFFF })); }
+        else { s.stack.push(wtype::val_u32(if ok { prev as! u32 } else { 0xFFFFFFFF })); }
+    } else if sub == 16 {
+        let taddr = store_inst_table(s, inst_id, ins.a);
+        let len = s.tables[taddr].cur_len;
+        if s.tables[taddr].ty.index_type == wtype::IndexType.I64 { s.stack.push(wtype::val_u64(len)); }
+        else { s.stack.push(wtype::val_u32(len as! u32)); }
+    } else if sub == 17 {
+        // table.fill
+        let taddr = store_inst_table(s, inst_id, ins.a);
+        let is64 = s.tables[taddr].ty.index_type == wtype::IndexType.I64;
+        let n_v = s.stack.pop();
+        let val = s.stack.pop().ref_val;
+        let dst_v = s.stack.pop();
+        let n: u64 = if is64 { wtype::val_as_u64(n_v) } else { wtype::val_as_u32(n_v) };
+        let dst: u64 = if is64 { wtype::val_as_u64(dst_v) } else { wtype::val_as_u32(dst_v) };
+        if dst > s.tables[taddr].cur_len || n > s.tables[taddr].cur_len - dst {
+            step_err = wtype::err_trap(wtype::TrapCode.TableOutOfBounds, "out of bounds table.fill");
+        } else {
+            var i: u64 = 0;
+            while i < n { let _ = table_set(s, taddr, dst + i, val); i += 1; }
+        }
+    } else if sub == 19 || sub == 20 {
+        // i64.add128 / i64.sub128
+        let b_hi = wtype::val_as_u64(s.stack.pop());
+        let b_lo = wtype::val_as_u64(s.stack.pop());
+        let a_hi = wtype::val_as_u64(s.stack.pop());
+        let a_lo = wtype::val_as_u64(s.stack.pop());
+        let r_lo, r_hi = if sub == 19 { u64_add128(a_lo, a_hi, b_lo, b_hi) } else { u64_sub128(a_lo, a_hi, b_lo, b_hi) };
+        s.stack.push(wtype::val_u64(r_lo));
+        s.stack.push(wtype::val_u64(r_hi));
+    } else if sub == 21 || sub == 22 {
+        // i64.mul_wide_s / i64.mul_wide_u
+        let b = wtype::val_as_u64(s.stack.pop());
+        let a = wtype::val_as_u64(s.stack.pop());
+        let r_lo, r_hi = if sub == 21 { i64_mul_wide_s(a as! i64, b as! i64) } else { u64_mul_wide_u(a, b) };
+        s.stack.push(wtype::val_u64(r_lo));
+        s.stack.push(wtype::val_u64(r_hi));
+    }
+    return step_err;
+}
+
+fn exec_gc(eng: Engine&, s: Store&, fi_idx: i64, ins: wdec::Instruction) -> wtype::Error {
+    var step_err = wtype::err_ok();
+    let op = ins.opcode;
+    let mod_id = s.frames[fi_idx].mod_id;
+    let inst_id = s.frames[fi_idx].inst_id;
+    // GC & Custom Descriptors
+    let sub = op & 0xFF;
+    if sub == 0 || sub == 1 || sub == 32 || sub == 33 {
+        let sr = eng_subtype(eng, mod_id, ins.a);
+        var has_desc = false;
+        var desc_ref = wtype::RefVal {};
+        if sub == 32 || sub == 33 {
+            desc_ref = s.stack[s.stack.len-1].ref_val;
+            if desc_ref.kind == wtype::RefKind.Null {
+                step_err = wtype::err_trap(wtype::TrapCode.NullReference, "null reference");
+            } else { has_desc = true; }
+        }
+        if wtype::err_is_ok(step_err) { step_err = guest_payload(s, sr.len1, false); }
+        if has_desc { let _ = s.stack.pop(); }
+        if wtype::err_is_ok(step_err) {
+            var fvals: wtype::Value[>..] = [];
+            if sub == 0 || sub == 32 {
+                fvals.resize(sr.len1, wtype::Value {});
+                var k = sr.len1 - 1;
+                while k >= 0 { fvals[k] = s.stack.pop(); k -= 1; }
+            } else {
+                for k in 0..sr.len1 {
+                    fvals.push(wtype::val_default(wtype::storage_unpacked(eng.pool.fields[sr.start1 + k].storage)));
+                }
+            }
+            let rv, e = gc_alloc_struct(eng, s, mod_id, ins.a, fvals, has_desc, desc_ref);
+            step_err = e;
+            if wtype::err_is_ok(e) { s.stack.push(wtype::val_ref(rv)); }
+        }
+    } else if sub >= 2 && sub <= 4 {
+        // struct.get / get_s / get_u
+        let rv = s.stack.pop().ref_val;
+        if rv.kind == wtype::RefKind.Null {
+            step_err = wtype::err_trap(wtype::TrapCode.NullReference, "null reference");
+        } else {
+            let obj = s.gc_objs[rv.idx];
+            let v = s.gc_vals[obj.fields_start + (ins.b as i64)];
+            let sr = eng_subtype(eng, mod_id, ins.a);
+            let ft = eng.pool.fields[sr.start1 + (ins.b as i64)];
+            if sub == 2 { s.stack.push(v); }
+            else if sub == 3 {
+                if ft.storage.kind == wtype::StorageKind.I8 { s.stack.push(wtype::val_i32((wtype::val_as_u32(v) as! i8))); }
+                else { s.stack.push(wtype::val_i32((wtype::val_as_u32(v) as! i16))); }
+            } else {
+                if ft.storage.kind == wtype::StorageKind.I8 { s.stack.push(wtype::val_u32(wtype::val_as_u32(v) & 0xFF)); }
+                else { s.stack.push(wtype::val_u32(wtype::val_as_u32(v) & 0xFFFF)); }
+            }
+        }
+    } else if sub == 5 {
+        let v = s.stack.pop();
+        let rv = s.stack.pop().ref_val;
+        if rv.kind == wtype::RefKind.Null {
+            step_err = wtype::err_trap(wtype::TrapCode.NullReference, "null reference");
+        } else {
+            let obj = s.gc_objs[rv.idx];
+            s.gc_vals[obj.fields_start + (ins.b as i64)] = v;
+        }
+    } else if sub == 6 || sub == 7 || sub == 8 {
+        let ft = eng.pool.fields[eng_subtype(eng, mod_id, ins.a).start1];
+        let n: i64 = if sub == 8 { ins.b as i64 } else { wtype::val_as_u32(s.stack.pop()) as i64 };
+        step_err = guest_payload(s, n, true);
+        if wtype::err_is_ok(step_err) {
+            var evals: wtype::Value[>..] = [];
+            if sub == 8 {
+                evals.resize(n, wtype::Value {});
+                var k = n;
+                while k > 0 { k -= 1; evals[k] = s.stack.pop(); }
+            } else {
+                let init = if sub == 6 { s.stack.pop() } else { wtype::val_default(wtype::storage_unpacked(ft.storage)) };
+                evals.resize(n, init);
+            }
+            let rv, e = gc_alloc_array(s, mod_id, ins.a, evals);
+            step_err = e;
+            if wtype::err_is_ok(e) { s.stack.push(wtype::val_ref(rv)); }
+        }
+    } else if sub == 9 || sub == 10 || sub == 18 || sub == 19 {
+        // Both new and init require a complete, in-bounds source.
+        // Validate the destination first and commit only after both checks.
+        let init = sub == 18 || sub == 19;
+        let n = wtype::val_as_u32(s.stack.pop()) as i64;
+        let off = wtype::val_as_u32(s.stack.pop()) as i64;
+        var dst: i64 = 0;
+        var dest_obj = GcObjRec {};
+        if init {
+            let start = wtype::val_as_u32(s.stack.pop()) as i64;
+            let array = s.stack.pop().ref_val;
+            if array.kind == wtype::RefKind.Null {
+                step_err = wtype::err_trap(wtype::TrapCode.NullReference, "null reference");
+            } else {
+                let obj = s.gc_objs[array.idx];
+                if start > obj.fields_len || n > obj.fields_len - start {
+                    step_err = array_bounds_trap();
+                }
+                dst = start;
+                dest_obj = obj;
+            }
+        }
+        // Source bounds take precedence over a new object's allocation budget.
+        let budget = if init { wtype::err_ok() } else { guest_payload(s, n, true) };
+        var evals: wtype::Value[>..] = [];
+        if wtype::err_is_ok(step_err) && (sub == 9 || sub == 18) {
+            let daddr = store_inst_data(s, inst_id, ins.b);
+            let d = s.datas[daddr];
+            let ft = eng.pool.fields[eng_subtype(eng, mod_id, ins.a).start1];
+            var elem_sz: i64 = 4;
+            if ft.storage.kind == wtype::StorageKind.I8 { elem_sz = 1; }
+            else if ft.storage.kind == wtype::StorageKind.I16 { elem_sz = 2; }
+            else if ft.storage.val_type.kind == wtype::ValKind.I64 || ft.storage.val_type.kind == wtype::ValKind.F64 { elem_sz = 8; }
+            else if ft.storage.val_type.kind == wtype::ValKind.V128 { elem_sz = 16; }
+            let dlen = if d.dropped { 0 } else { wtype::span_len(d.span) };
+            if off > dlen || n * elem_sz > dlen - off {
+                step_err = wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds");
+            } else if !wtype::err_is_ok(budget) {
+                step_err = budget;
+            } else {
+                let bytes = eng_mod_slice(eng, d.mod_id, d.span);
+                for k in 0..n {
+                    let p = off + k * elem_sz;
+                    if elem_sz == 1 { evals.push(wtype::val_u32(bytes[p])); }
+                    else if elem_sz == 2 { evals.push(wtype::val_u32(binary::u16le(bytes, p))); }
+                    else if elem_sz == 4 {
+                        let w = binary::u32le(bytes, p);
+                        evals.push(if ft.storage.val_type.kind == wtype::ValKind.F32 { wtype::val_f32_bits(w) } else { wtype::val_u32(w) });
+                    } else if elem_sz == 8 {
+                        let qw = binary::u64le(bytes, p);
+                        evals.push(if ft.storage.val_type.kind == wtype::ValKind.F64 { wtype::val_f64_bits(qw) } else { wtype::val_u64(qw) });
+                    } else {
+                        evals.push(wtype::val_v128(binary::u64le(bytes, p), binary::u64le(bytes, p + 8)));
+                    }
+                }
+            }
+        } else if wtype::err_is_ok(step_err) {
+            let eaddr = store_inst_elem(s, inst_id, ins.b);
+            let el = s.elems[eaddr];
+            let elen = if el.dropped { 0 } else { el.len };
+            if off > elen || n > elen - off {
+                step_err = wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds table access");
+            } else if !wtype::err_is_ok(budget) {
+                step_err = budget;
+            } else {
+                for k in 0..n { evals.push(wtype::val_ref(s.elem_vals[el.start + off + k])); }
+            }
+        }
+        if init && wtype::err_is_ok(step_err) {
+            for k in 0..n { array_write(s,dest_obj,dst+k,evals[k]); }
+        } else if wtype::err_is_ok(step_err) {
+            let rv, e = gc_alloc_array(s, mod_id, ins.a, evals);
+            step_err = e;
+            if wtype::err_is_ok(e) { s.stack.push(wtype::val_ref(rv)); }
+        }
+    } else if sub >= 11 && sub <= 13 {
+        let idx = wtype::val_as_u32(s.stack.pop()) as i64;
+        let rv = s.stack.pop().ref_val;
+        if rv.kind == wtype::RefKind.Null {
+            step_err = wtype::err_trap(wtype::TrapCode.NullReference, "null reference");
+        } else {
+            let obj = s.gc_objs[rv.idx];
+            if idx >= obj.fields_len {
+                step_err = array_bounds_trap("array out of bounds");
+            } else {
+                let v = array_read(s,obj,idx);
+                let ft = eng.pool.fields[eng_subtype(eng, mod_id, ins.a).start1];
+                if sub == 11 { s.stack.push(v); }
+                else if sub == 12 {
+                    if ft.storage.kind == wtype::StorageKind.I8 { s.stack.push(wtype::val_i32((wtype::val_as_u32(v) as! i8))); }
+                    else { s.stack.push(wtype::val_i32((wtype::val_as_u32(v) as! i16))); }
+                } else {
+                    if ft.storage.kind == wtype::StorageKind.I8 { s.stack.push(wtype::val_u32(wtype::val_as_u32(v) & 0xFF)); }
+                    else { s.stack.push(wtype::val_u32(wtype::val_as_u32(v) & 0xFFFF)); }
+                }
+            }
+        }
+    } else if sub == 14 {
+        let v = s.stack.pop();
+        let idx = wtype::val_as_u32(s.stack.pop()) as i64;
+        let rv = s.stack.pop().ref_val;
+        if rv.kind == wtype::RefKind.Null {
+            step_err = wtype::err_trap(wtype::TrapCode.NullReference, "null reference");
+        } else {
+            let obj = s.gc_objs[rv.idx];
+            if idx >= obj.fields_len {
+                step_err = array_bounds_trap("array out of bounds");
+            } else {
+                array_write(s,obj,idx,v);
+            }
+        }
+    } else if sub == 15 {
+        let rv = s.stack.pop().ref_val;
+        if rv.kind == wtype::RefKind.Null {
+            step_err = wtype::err_trap(wtype::TrapCode.NullReference, "null reference");
+        } else {
+            s.stack.push(wtype::val_u32(s.gc_objs[rv.idx].fields_len as u32));
+        }
+    } else if sub == 16 {
+        // array.fill
+        let n = wtype::val_as_u32(s.stack.pop()) as i64;
+        let val = s.stack.pop();
+        let d = wtype::val_as_u32(s.stack.pop()) as i64;
+        let rv = s.stack.pop().ref_val;
+        if rv.kind == wtype::RefKind.Null {
+            step_err = wtype::err_trap(wtype::TrapCode.NullReference, "null reference");
+        } else {
+            let obj = s.gc_objs[rv.idx];
+            if d > obj.fields_len || n > obj.fields_len - d {
+                step_err = array_bounds_trap();
+            } else {
+                for k in 0..n { array_write(s,obj,d+k,val); }
+            }
+        }
+    } else if sub == 17 {
+        // array.copy
+        let n = wtype::val_as_u32(s.stack.pop()) as i64;
+        let src_off = wtype::val_as_u32(s.stack.pop()) as i64;
+        let src_ref = s.stack.pop().ref_val;
+        let dst_off = wtype::val_as_u32(s.stack.pop()) as i64;
+        let dst_ref = s.stack.pop().ref_val;
+        if src_ref.kind == wtype::RefKind.Null || dst_ref.kind == wtype::RefKind.Null {
+            step_err = wtype::err_trap(wtype::TrapCode.NullReference, "null reference");
+        } else {
+            step_err = gc_copy_fields(s, src_ref, src_off, src_off + n, dst_ref, dst_off, dst_off + n);
+            if step_err.kind == wtype::ErrorKind.Trap { step_err = array_bounds_trap(); }
+        }
+    } else if sub == 20 || sub == 21 {
+        let rv = s.stack.pop().ref_val;
+        let ok = ref_matches_heap_runtime(eng, s, mod_id, rv, sub == 21, wdec::heap_immediate(ins));
+        s.stack.push(wtype::val_u32(if ok { 1 } else { 0 }));
+    } else if sub == 22 || sub == 23 {
+        let v = s.stack[s.stack.len - 1];
+        if !ref_matches_heap_runtime(eng, s, mod_id, v.ref_val, sub == 23, wdec::heap_immediate(ins)) {
+            step_err = wtype::err_trap(wtype::TrapCode.Other, "reference cast failed");
+        }
+    } else if sub == 24 || sub == 25 {
+        let v = s.stack[s.stack.len - 1];
+        let ok = ref_matches_heap_runtime(eng, s, mod_id, v.ref_val, (ins.aux & 2) != 0, wdec::cast_target(ins));
+        if (sub == 24 && ok) || (sub == 25 && !ok) {
+            do_branch(s, fi_idx, ins.a);
+        }
+    } else if sub == 26 || sub == 27 {
+        convert_extern(s.stack[s.stack.len - 1].ref_val, sub == 27);
+    } else if sub == 28 {
+        let v = wtype::val_as_u32(s.stack.pop());
+        s.stack.push(wtype::val_ref(wtype::ref_i31(v)));
+    } else if sub == 29 || sub == 30 {
+        let rv = s.stack.pop().ref_val;
+        if rv.kind == wtype::RefKind.Null {
+            step_err = wtype::err_trap(wtype::TrapCode.NullReference, "null i31 reference");
+        } else if sub == 29 {
+            let s31 = (((rv.idx << 1) as! i32) >> 1);
+            s.stack.push(wtype::val_i32(s31));
+        } else {
+            s.stack.push(wtype::val_u32(rv.idx & 0x7FFFFFFF));
+        }
+    } else if sub == 34 {
+        // ref.get_desc
+        let rv = s.stack.pop().ref_val;
+        if rv.kind == wtype::RefKind.Null {
+            step_err = wtype::err_trap(wtype::TrapCode.NullReference, "null reference");
+        } else {
+            let obj = s.gc_objs[rv.idx];
+            s.stack.push(wtype::val_ref(obj.desc_ref));
+        }
+    } else if sub == 35 || sub == 36 {
+        // ref.cast_desc_eq / ref.cast_desc_eq_null
+        let desc = s.stack.pop().ref_val;
+        let v = s.stack[s.stack.len - 1];
+        if desc.kind == wtype::RefKind.Null {
+            step_err = wtype::err_trap(wtype::TrapCode.NullReference, "null reference");
+        } else if v.ref_val.kind == wtype::RefKind.Null {
+            if sub == 35 { step_err = wtype::err_trap(wtype::TrapCode.Other, "descriptor cast failed"); }
+        } else if !descriptor_matches(s, v.ref_val, desc) {
+            step_err = wtype::err_trap(wtype::TrapCode.Other, "descriptor cast failed");
+        }
+    } else if sub == 37 || sub == 38 {
+        let desc = s.stack.pop().ref_val;
+        let v = s.stack[s.stack.len - 1];
+        if desc.kind == wtype::RefKind.Null {
+            step_err = wtype::err_trap(wtype::TrapCode.NullReference, "null descriptor");
+        } else {
+            var ok = false;
+            if v.ref_val.kind == wtype::RefKind.Null { ok = (ins.aux & 2) != 0; }
+            else { ok = descriptor_matches(s, v.ref_val, desc); }
+            if (sub == 37 && ok) || (sub == 38 && !ok) {
+                do_branch(s, fi_idx, ins.a);
+            }
+        }
+    }
+    return step_err;
+}
+
 // Run until the invocation completes or its scheduler needs the stacks.
 // A zero quantum is the normal uninterrupted invocation path.
 fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames: i64, start_locals: i64, start_labels: i64) -> RunOutcome {
@@ -1981,454 +2445,9 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
                 do_branch(s, fi_idx, ins.a);
             }
         } else if op >= 0xFC00 && op <= 0xFC16 {
-            let sub = op & 0xFF;
-            if sub <= 7 {
-                let v = s.stack.pop();
-                if sub == 0 { s.stack.push(wtype::val_i32(i32_trunc_sat_f64_s(binary::f32_of_bits(wtype::val_as_f32_bits(v))))); }
-                else if sub == 1 { s.stack.push(wtype::val_u32(i32_trunc_sat_f64_u(binary::f32_of_bits(wtype::val_as_f32_bits(v))))); }
-                else if sub == 2 { s.stack.push(wtype::val_i32(i32_trunc_sat_f64_s(binary::f64_of_bits(wtype::val_as_f64_bits(v))))); }
-                else if sub == 3 { s.stack.push(wtype::val_u32(i32_trunc_sat_f64_u(binary::f64_of_bits(wtype::val_as_f64_bits(v))))); }
-                else if sub == 4 { s.stack.push(wtype::val_i64(i64_trunc_sat_f64_s(binary::f32_of_bits(wtype::val_as_f32_bits(v))))); }
-                else if sub == 5 { s.stack.push(wtype::val_u64(i64_trunc_sat_f64_u(binary::f32_of_bits(wtype::val_as_f32_bits(v))))); }
-                else if sub == 6 { s.stack.push(wtype::val_i64(i64_trunc_sat_f64_s(binary::f64_of_bits(wtype::val_as_f64_bits(v))))); }
-                else { s.stack.push(wtype::val_u64(i64_trunc_sat_f64_u(binary::f64_of_bits(wtype::val_as_f64_bits(v))))); }
-            } else if sub == 8 {
-                // memory.init
-                let daddr = store_inst_data(s, inst_id, ins.a);
-                let maddr = store_inst_mem(s, inst_id, ins.b);
-                let is64 = s.mems[maddr].ty.index_type == wtype::IndexType.I64;
-                let n: u64 = wtype::val_as_u32(s.stack.pop());
-                let src: u64 = wtype::val_as_u32(s.stack.pop());
-                let dst_v = s.stack.pop();
-                let dst: u64 = if is64 { wtype::val_as_u64(dst_v) } else { wtype::val_as_u32(dst_v) };
-                let d = s.datas[daddr];
-                let dlen: u64 = if d.dropped { 0 } else { wtype::span_len(d.span) as u64 };
-                if src > dlen || n > dlen - src || !mem_check_range(s, maddr, dst, n) {
-                    step_err = wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds");
-                } else if n > 0 {
-                    let bytes = eng_mod_slice(eng, d.mod_id, d.span);
-                    let s64 = src as i64;
-                    let n64 = n as i64;
-                    step_err = mem_write_slice(s, maddr, dst, bytes[s64..s64 + n64]);
-                }
-            } else if sub == 9 {
-                let daddr = store_inst_data(s, inst_id, ins.a);
-                s.datas[daddr].dropped = true;
-            } else if sub == 10 {
-                // memory.copy
-                let dst_m = store_inst_mem(s, inst_id, ins.a);
-                let src_m = store_inst_mem(s, inst_id, ins.b);
-                let d64 = s.mems[dst_m].ty.index_type == wtype::IndexType.I64;
-                let s64 = s.mems[src_m].ty.index_type == wtype::IndexType.I64;
-                let n_v = s.stack.pop();
-                let src_v = s.stack.pop();
-                let dst_v = s.stack.pop();
-                let n: u64 = if d64 && s64 { wtype::val_as_u64(n_v) } else { wtype::val_as_u32(n_v) };
-                let src: u64 = if s64 { wtype::val_as_u64(src_v) } else { wtype::val_as_u32(src_v) };
-                let dst: u64 = if d64 { wtype::val_as_u64(dst_v) } else { wtype::val_as_u32(dst_v) };
-                step_err = mem_copy(s,dst_m,dst,src_m,src,n);
-            } else if sub == 11 {
-                // memory.fill
-                let maddr = store_inst_mem(s, inst_id, ins.a);
-                let is64 = s.mems[maddr].ty.index_type == wtype::IndexType.I64;
-                let n_v = s.stack.pop();
-                let val_b = wtype::val_as_u32(s.stack.pop()) as! u8;
-                let dst_v = s.stack.pop();
-                let n: u64 = if is64 { wtype::val_as_u64(n_v) } else { wtype::val_as_u32(n_v) };
-                let dst: u64 = if is64 { wtype::val_as_u64(dst_v) } else { wtype::val_as_u32(dst_v) };
-                step_err = mem_fill(s,maddr,dst,val_b,n);
-            } else if sub == 12 {
-                // table.init
-                let eaddr = store_inst_elem(s, inst_id, ins.a);
-                let taddr = store_inst_table(s, inst_id, ins.b);
-                let is64 = s.tables[taddr].ty.index_type == wtype::IndexType.I64;
-                let n: u64 = wtype::val_as_u32(s.stack.pop());
-                let src: u64 = wtype::val_as_u32(s.stack.pop());
-                let dst_v = s.stack.pop();
-                let dst: u64 = if is64 { wtype::val_as_u64(dst_v) } else { wtype::val_as_u32(dst_v) };
-                let el = s.elems[eaddr];
-                let elen: u64 = if el.dropped { 0 } else { el.len as u64 };
-                let tlen = s.tables[taddr].cur_len;
-                if src > elen || n > elen - src || dst > tlen || n > tlen - dst {
-                    step_err = wtype::err_trap(wtype::TrapCode.TableOutOfBounds, "out of bounds table.init");
-                } else {
-                    var i: u64 = 0;
-                    while i < n {
-                        let rv = s.elem_vals[el.start + ((src + i) as i64)];
-                        let _ = table_set(s, taddr, dst + i, rv);
-                        i += 1;
-                    }
-                }
-            } else if sub == 13 {
-                let eaddr = store_inst_elem(s, inst_id, ins.a);
-                s.elems[eaddr].dropped = true;
-            } else if sub == 14 {
-                // table.copy
-                let dst_t = store_inst_table(s, inst_id, ins.a);
-                let src_t = store_inst_table(s, inst_id, ins.b);
-                let d64 = s.tables[dst_t].ty.index_type == wtype::IndexType.I64;
-                let s64 = s.tables[src_t].ty.index_type == wtype::IndexType.I64;
-                let n_v = s.stack.pop();
-                let src_v = s.stack.pop();
-                let dst_v = s.stack.pop();
-                let n: u64 = if d64 && s64 { wtype::val_as_u64(n_v) } else { wtype::val_as_u32(n_v) };
-                let src: u64 = if s64 { wtype::val_as_u64(src_v) } else { wtype::val_as_u32(src_v) };
-                let dst: u64 = if d64 { wtype::val_as_u64(dst_v) } else { wtype::val_as_u32(dst_v) };
-                if src > s.tables[src_t].cur_len || n > s.tables[src_t].cur_len - src
-                    || dst > s.tables[dst_t].cur_len || n > s.tables[dst_t].cur_len - dst {
-                    step_err = wtype::err_trap(wtype::TrapCode.TableOutOfBounds, "out of bounds table.copy");
-                } else if dst <= src || dst_t != src_t {
-                    if counters && dst_t != src_t && n != 0 {
-                        counter_add(counters.table_copy_snapshot_chunks,1+(n-1)/4096);
-                    }
-                    var i: u64 = 0;
-                    while i < n {
-                        let rv, _ = table_get(s, src_t, src + i);
-                        let _ = table_set(s, dst_t, dst + i, rv);
-                        i += 1;
-                    }
-                } else {
-                    var i = n;
-                    while i > 0 {
-                        i -= 1;
-                        let rv, _ = table_get(s, src_t, src + i);
-                        let _ = table_set(s, dst_t, dst + i, rv);
-                    }
-                }
-            } else if sub == 15 {
-                // table.grow
-                let taddr = store_inst_table(s, inst_id, ins.a);
-                let is64 = s.tables[taddr].ty.index_type == wtype::IndexType.I64;
-                let dv = s.stack.pop();
-                let delta: u64 = if is64 { wtype::val_as_u64(dv) } else { wtype::val_as_u32(dv) };
-                let init = s.stack.pop().ref_val;
-                let prev, ok = table_grow(s, taddr, delta, init);
-                if is64 { s.stack.push(wtype::val_u64(if ok { prev } else { 0xFFFFFFFFFFFFFFFF })); }
-                else { s.stack.push(wtype::val_u32(if ok { prev as! u32 } else { 0xFFFFFFFF })); }
-            } else if sub == 16 {
-                let taddr = store_inst_table(s, inst_id, ins.a);
-                let len = s.tables[taddr].cur_len;
-                if s.tables[taddr].ty.index_type == wtype::IndexType.I64 { s.stack.push(wtype::val_u64(len)); }
-                else { s.stack.push(wtype::val_u32(len as! u32)); }
-            } else if sub == 17 {
-                // table.fill
-                let taddr = store_inst_table(s, inst_id, ins.a);
-                let is64 = s.tables[taddr].ty.index_type == wtype::IndexType.I64;
-                let n_v = s.stack.pop();
-                let val = s.stack.pop().ref_val;
-                let dst_v = s.stack.pop();
-                let n: u64 = if is64 { wtype::val_as_u64(n_v) } else { wtype::val_as_u32(n_v) };
-                let dst: u64 = if is64 { wtype::val_as_u64(dst_v) } else { wtype::val_as_u32(dst_v) };
-                if dst > s.tables[taddr].cur_len || n > s.tables[taddr].cur_len - dst {
-                    step_err = wtype::err_trap(wtype::TrapCode.TableOutOfBounds, "out of bounds table.fill");
-                } else {
-                    var i: u64 = 0;
-                    while i < n { let _ = table_set(s, taddr, dst + i, val); i += 1; }
-                }
-            } else if sub == 19 || sub == 20 {
-                // i64.add128 / i64.sub128
-                let b_hi = wtype::val_as_u64(s.stack.pop());
-                let b_lo = wtype::val_as_u64(s.stack.pop());
-                let a_hi = wtype::val_as_u64(s.stack.pop());
-                let a_lo = wtype::val_as_u64(s.stack.pop());
-                let r_lo, r_hi = if sub == 19 { u64_add128(a_lo, a_hi, b_lo, b_hi) } else { u64_sub128(a_lo, a_hi, b_lo, b_hi) };
-                s.stack.push(wtype::val_u64(r_lo));
-                s.stack.push(wtype::val_u64(r_hi));
-            } else if sub == 21 || sub == 22 {
-                // i64.mul_wide_s / i64.mul_wide_u
-                let b = wtype::val_as_u64(s.stack.pop());
-                let a = wtype::val_as_u64(s.stack.pop());
-                let r_lo, r_hi = if sub == 21 { i64_mul_wide_s(a as! i64, b as! i64) } else { u64_mul_wide_u(a, b) };
-                s.stack.push(wtype::val_u64(r_lo));
-                s.stack.push(wtype::val_u64(r_hi));
-            }
+            step_err = exec_bulk(eng,s,inst_id,ins);
         } else if op >= 0xFB00 && op <= 0xFBFF {
-            // GC & Custom Descriptors
-            let sub = op & 0xFF;
-            if sub == 0 || sub == 1 || sub == 32 || sub == 33 {
-                let sr = eng_subtype(eng, mod_id, ins.a);
-                var has_desc = false;
-                var desc_ref = wtype::RefVal {};
-                if sub == 32 || sub == 33 {
-                    desc_ref = s.stack[s.stack.len-1].ref_val;
-                    if desc_ref.kind == wtype::RefKind.Null {
-                        step_err = wtype::err_trap(wtype::TrapCode.NullReference, "null reference");
-                    } else { has_desc = true; }
-                }
-                if wtype::err_is_ok(step_err) { step_err = guest_payload(s, sr.len1, false); }
-                if has_desc { let _ = s.stack.pop(); }
-                if wtype::err_is_ok(step_err) {
-                    var fvals: wtype::Value[>..] = [];
-                    if sub == 0 || sub == 32 {
-                        fvals.resize(sr.len1, wtype::Value {});
-                        var k = sr.len1 - 1;
-                        while k >= 0 { fvals[k] = s.stack.pop(); k -= 1; }
-                    } else {
-                        for k in 0..sr.len1 {
-                            fvals.push(wtype::val_default(wtype::storage_unpacked(eng.pool.fields[sr.start1 + k].storage)));
-                        }
-                    }
-                    let rv, e = gc_alloc_struct(eng, s, mod_id, ins.a, fvals, has_desc, desc_ref);
-                    step_err = e;
-                    if wtype::err_is_ok(e) { s.stack.push(wtype::val_ref(rv)); }
-                }
-            } else if sub >= 2 && sub <= 4 {
-                // struct.get / get_s / get_u
-                let rv = s.stack.pop().ref_val;
-                if rv.kind == wtype::RefKind.Null {
-                    step_err = wtype::err_trap(wtype::TrapCode.NullReference, "null reference");
-                } else {
-                    let obj = s.gc_objs[rv.idx];
-                    let v = s.gc_vals[obj.fields_start + (ins.b as i64)];
-                    let sr = eng_subtype(eng, mod_id, ins.a);
-                    let ft = eng.pool.fields[sr.start1 + (ins.b as i64)];
-                    if sub == 2 { s.stack.push(v); }
-                    else if sub == 3 {
-                        if ft.storage.kind == wtype::StorageKind.I8 { s.stack.push(wtype::val_i32((wtype::val_as_u32(v) as! i8))); }
-                        else { s.stack.push(wtype::val_i32((wtype::val_as_u32(v) as! i16))); }
-                    } else {
-                        if ft.storage.kind == wtype::StorageKind.I8 { s.stack.push(wtype::val_u32(wtype::val_as_u32(v) & 0xFF)); }
-                        else { s.stack.push(wtype::val_u32(wtype::val_as_u32(v) & 0xFFFF)); }
-                    }
-                }
-            } else if sub == 5 {
-                let v = s.stack.pop();
-                let rv = s.stack.pop().ref_val;
-                if rv.kind == wtype::RefKind.Null {
-                    step_err = wtype::err_trap(wtype::TrapCode.NullReference, "null reference");
-                } else {
-                    let obj = s.gc_objs[rv.idx];
-                    s.gc_vals[obj.fields_start + (ins.b as i64)] = v;
-                }
-            } else if sub == 6 || sub == 7 || sub == 8 {
-                let ft = eng.pool.fields[eng_subtype(eng, mod_id, ins.a).start1];
-                let n: i64 = if sub == 8 { ins.b as i64 } else { wtype::val_as_u32(s.stack.pop()) as i64 };
-                step_err = guest_payload(s, n, true);
-                if wtype::err_is_ok(step_err) {
-                    var evals: wtype::Value[>..] = [];
-                    if sub == 8 {
-                        evals.resize(n, wtype::Value {});
-                        var k = n;
-                        while k > 0 { k -= 1; evals[k] = s.stack.pop(); }
-                    } else {
-                        let init = if sub == 6 { s.stack.pop() } else { wtype::val_default(wtype::storage_unpacked(ft.storage)) };
-                        evals.resize(n, init);
-                    }
-                    let rv, e = gc_alloc_array(s, mod_id, ins.a, evals);
-                    step_err = e;
-                    if wtype::err_is_ok(e) { s.stack.push(wtype::val_ref(rv)); }
-                }
-            } else if sub == 9 || sub == 10 || sub == 18 || sub == 19 {
-                // Both new and init require a complete, in-bounds source.
-                // Validate the destination first and commit only after both checks.
-                let init = sub == 18 || sub == 19;
-                let n = wtype::val_as_u32(s.stack.pop()) as i64;
-                let off = wtype::val_as_u32(s.stack.pop()) as i64;
-                var dst: i64 = 0;
-                var dest_obj = GcObjRec {};
-                if init {
-                    let start = wtype::val_as_u32(s.stack.pop()) as i64;
-                    let array = s.stack.pop().ref_val;
-                    if array.kind == wtype::RefKind.Null {
-                        step_err = wtype::err_trap(wtype::TrapCode.NullReference, "null reference");
-                    } else {
-                        let obj = s.gc_objs[array.idx];
-                        if start > obj.fields_len || n > obj.fields_len - start {
-                            step_err = array_bounds_trap();
-                        }
-                        dst = start;
-                        dest_obj = obj;
-                    }
-                }
-                // Source bounds take precedence over a new object's allocation budget.
-                let budget = if init { wtype::err_ok() } else { guest_payload(s, n, true) };
-                var evals: wtype::Value[>..] = [];
-                if wtype::err_is_ok(step_err) && (sub == 9 || sub == 18) {
-                    let daddr = store_inst_data(s, inst_id, ins.b);
-                    let d = s.datas[daddr];
-                    let ft = eng.pool.fields[eng_subtype(eng, mod_id, ins.a).start1];
-                    var elem_sz: i64 = 4;
-                    if ft.storage.kind == wtype::StorageKind.I8 { elem_sz = 1; }
-                    else if ft.storage.kind == wtype::StorageKind.I16 { elem_sz = 2; }
-                    else if ft.storage.val_type.kind == wtype::ValKind.I64 || ft.storage.val_type.kind == wtype::ValKind.F64 { elem_sz = 8; }
-                    else if ft.storage.val_type.kind == wtype::ValKind.V128 { elem_sz = 16; }
-                    let dlen = if d.dropped { 0 } else { wtype::span_len(d.span) };
-                    if off > dlen || n * elem_sz > dlen - off {
-                        step_err = wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds");
-                    } else if !wtype::err_is_ok(budget) {
-                        step_err = budget;
-                    } else {
-                        let bytes = eng_mod_slice(eng, d.mod_id, d.span);
-                        for k in 0..n {
-                            let p = off + k * elem_sz;
-                            if elem_sz == 1 { evals.push(wtype::val_u32(bytes[p])); }
-                            else if elem_sz == 2 { evals.push(wtype::val_u32(binary::u16le(bytes, p))); }
-                            else if elem_sz == 4 {
-                                let w = binary::u32le(bytes, p);
-                                evals.push(if ft.storage.val_type.kind == wtype::ValKind.F32 { wtype::val_f32_bits(w) } else { wtype::val_u32(w) });
-                            } else if elem_sz == 8 {
-                                let qw = binary::u64le(bytes, p);
-                                evals.push(if ft.storage.val_type.kind == wtype::ValKind.F64 { wtype::val_f64_bits(qw) } else { wtype::val_u64(qw) });
-                            } else {
-                                evals.push(wtype::val_v128(binary::u64le(bytes, p), binary::u64le(bytes, p + 8)));
-                            }
-                        }
-                    }
-                } else if wtype::err_is_ok(step_err) {
-                    let eaddr = store_inst_elem(s, inst_id, ins.b);
-                    let el = s.elems[eaddr];
-                    let elen = if el.dropped { 0 } else { el.len };
-                    if off > elen || n > elen - off {
-                        step_err = wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds table access");
-                    } else if !wtype::err_is_ok(budget) {
-                        step_err = budget;
-                    } else {
-                        for k in 0..n { evals.push(wtype::val_ref(s.elem_vals[el.start + off + k])); }
-                    }
-                }
-                if init && wtype::err_is_ok(step_err) {
-                    for k in 0..n { array_write(s,dest_obj,dst+k,evals[k]); }
-                } else if wtype::err_is_ok(step_err) {
-                    let rv, e = gc_alloc_array(s, mod_id, ins.a, evals);
-                    step_err = e;
-                    if wtype::err_is_ok(e) { s.stack.push(wtype::val_ref(rv)); }
-                }
-            } else if sub >= 11 && sub <= 13 {
-                let idx = wtype::val_as_u32(s.stack.pop()) as i64;
-                let rv = s.stack.pop().ref_val;
-                if rv.kind == wtype::RefKind.Null {
-                    step_err = wtype::err_trap(wtype::TrapCode.NullReference, "null reference");
-                } else {
-                    let obj = s.gc_objs[rv.idx];
-                    if idx >= obj.fields_len {
-                        step_err = array_bounds_trap("array out of bounds");
-                    } else {
-                        let v = array_read(s,obj,idx);
-                        let ft = eng.pool.fields[eng_subtype(eng, mod_id, ins.a).start1];
-                        if sub == 11 { s.stack.push(v); }
-                        else if sub == 12 {
-                            if ft.storage.kind == wtype::StorageKind.I8 { s.stack.push(wtype::val_i32((wtype::val_as_u32(v) as! i8))); }
-                            else { s.stack.push(wtype::val_i32((wtype::val_as_u32(v) as! i16))); }
-                        } else {
-                            if ft.storage.kind == wtype::StorageKind.I8 { s.stack.push(wtype::val_u32(wtype::val_as_u32(v) & 0xFF)); }
-                            else { s.stack.push(wtype::val_u32(wtype::val_as_u32(v) & 0xFFFF)); }
-                        }
-                    }
-                }
-            } else if sub == 14 {
-                let v = s.stack.pop();
-                let idx = wtype::val_as_u32(s.stack.pop()) as i64;
-                let rv = s.stack.pop().ref_val;
-                if rv.kind == wtype::RefKind.Null {
-                    step_err = wtype::err_trap(wtype::TrapCode.NullReference, "null reference");
-                } else {
-                    let obj = s.gc_objs[rv.idx];
-                    if idx >= obj.fields_len {
-                        step_err = array_bounds_trap("array out of bounds");
-                    } else {
-                        array_write(s,obj,idx,v);
-                    }
-                }
-            } else if sub == 15 {
-                let rv = s.stack.pop().ref_val;
-                if rv.kind == wtype::RefKind.Null {
-                    step_err = wtype::err_trap(wtype::TrapCode.NullReference, "null reference");
-                } else {
-                    s.stack.push(wtype::val_u32(s.gc_objs[rv.idx].fields_len as u32));
-                }
-            } else if sub == 16 {
-                // array.fill
-                let n = wtype::val_as_u32(s.stack.pop()) as i64;
-                let val = s.stack.pop();
-                let d = wtype::val_as_u32(s.stack.pop()) as i64;
-                let rv = s.stack.pop().ref_val;
-                if rv.kind == wtype::RefKind.Null {
-                    step_err = wtype::err_trap(wtype::TrapCode.NullReference, "null reference");
-                } else {
-                    let obj = s.gc_objs[rv.idx];
-                    if d > obj.fields_len || n > obj.fields_len - d {
-                        step_err = array_bounds_trap();
-                    } else {
-                        for k in 0..n { array_write(s,obj,d+k,val); }
-                    }
-                }
-            } else if sub == 17 {
-                // array.copy
-                let n = wtype::val_as_u32(s.stack.pop()) as i64;
-                let src_off = wtype::val_as_u32(s.stack.pop()) as i64;
-                let src_ref = s.stack.pop().ref_val;
-                let dst_off = wtype::val_as_u32(s.stack.pop()) as i64;
-                let dst_ref = s.stack.pop().ref_val;
-                if src_ref.kind == wtype::RefKind.Null || dst_ref.kind == wtype::RefKind.Null {
-                    step_err = wtype::err_trap(wtype::TrapCode.NullReference, "null reference");
-                } else {
-                    step_err = gc_copy_fields(s, src_ref, src_off, src_off + n, dst_ref, dst_off, dst_off + n);
-                    if step_err.kind == wtype::ErrorKind.Trap { step_err = array_bounds_trap(); }
-                }
-            } else if sub == 20 || sub == 21 {
-                let rv = s.stack.pop().ref_val;
-                let ok = ref_matches_heap_runtime(eng, s, mod_id, rv, sub == 21, wdec::heap_immediate(ins));
-                s.stack.push(wtype::val_u32(if ok { 1 } else { 0 }));
-            } else if sub == 22 || sub == 23 {
-                let v = s.stack[s.stack.len - 1];
-                if !ref_matches_heap_runtime(eng, s, mod_id, v.ref_val, sub == 23, wdec::heap_immediate(ins)) {
-                    step_err = wtype::err_trap(wtype::TrapCode.Other, "reference cast failed");
-                }
-            } else if sub == 24 || sub == 25 {
-                let v = s.stack[s.stack.len - 1];
-                let ok = ref_matches_heap_runtime(eng, s, mod_id, v.ref_val, (ins.aux & 2) != 0, wdec::cast_target(ins));
-                if (sub == 24 && ok) || (sub == 25 && !ok) {
-                    do_branch(s, fi_idx, ins.a);
-                }
-            } else if sub == 26 || sub == 27 {
-                convert_extern(s.stack[s.stack.len - 1].ref_val, sub == 27);
-            } else if sub == 28 {
-                let v = wtype::val_as_u32(s.stack.pop());
-                s.stack.push(wtype::val_ref(wtype::ref_i31(v)));
-            } else if sub == 29 || sub == 30 {
-                let rv = s.stack.pop().ref_val;
-                if rv.kind == wtype::RefKind.Null {
-                    step_err = wtype::err_trap(wtype::TrapCode.NullReference, "null i31 reference");
-                } else if sub == 29 {
-                    let s31 = (((rv.idx << 1) as! i32) >> 1);
-                    s.stack.push(wtype::val_i32(s31));
-                } else {
-                    s.stack.push(wtype::val_u32(rv.idx & 0x7FFFFFFF));
-                }
-            } else if sub == 34 {
-                // ref.get_desc
-                let rv = s.stack.pop().ref_val;
-                if rv.kind == wtype::RefKind.Null {
-                    step_err = wtype::err_trap(wtype::TrapCode.NullReference, "null reference");
-                } else {
-                    let obj = s.gc_objs[rv.idx];
-                    s.stack.push(wtype::val_ref(obj.desc_ref));
-                }
-            } else if sub == 35 || sub == 36 {
-                // ref.cast_desc_eq / ref.cast_desc_eq_null
-                let desc = s.stack.pop().ref_val;
-                let v = s.stack[s.stack.len - 1];
-                if desc.kind == wtype::RefKind.Null {
-                    step_err = wtype::err_trap(wtype::TrapCode.NullReference, "null reference");
-                } else if v.ref_val.kind == wtype::RefKind.Null {
-                    if sub == 35 { step_err = wtype::err_trap(wtype::TrapCode.Other, "descriptor cast failed"); }
-                } else if !descriptor_matches(s, v.ref_val, desc) {
-                    step_err = wtype::err_trap(wtype::TrapCode.Other, "descriptor cast failed");
-                }
-            } else if sub == 37 || sub == 38 {
-                let desc = s.stack.pop().ref_val;
-                let v = s.stack[s.stack.len - 1];
-                if desc.kind == wtype::RefKind.Null {
-                    step_err = wtype::err_trap(wtype::TrapCode.NullReference, "null descriptor");
-                } else {
-                    var ok = false;
-                    if v.ref_val.kind == wtype::RefKind.Null { ok = (ins.aux & 2) != 0; }
-                    else { ok = descriptor_matches(s, v.ref_val, desc); }
-                    if (sub == 37 && ok) || (sub == 38 && !ok) {
-                        do_branch(s, fi_idx, ins.a);
-                    }
-                }
-            }
+            step_err = exec_gc(eng,s,fi_idx,ins);
         } else if (op >= 0xFD00 && op <= 0xFDFF) || (op >= 0xFA00 && op <= 0xFAFF) {
             step_err = exec_simd(s,inst_id,ins);
         } else if op >= 0xFE00 && op <= 0xFEFF {
