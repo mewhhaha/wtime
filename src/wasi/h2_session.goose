@@ -1,5 +1,8 @@
 namespace wwasi;
 
+import wasi.http_backend;
+import wasi.http_job;
+
 import std;
 import os;
 import binary;
@@ -495,7 +498,16 @@ fn h2_spawn<Handle>(c: H2Session&, s: H2Stream&) {
         return;
     }
     var channel: u8[4] = [0;4];
-    let child = native_request_worker(0,channel);
+    var req = s.request;
+    req.exchange.streaming = !s.input_done || req.body.len != 0 || req.trailers.len != 0;
+    req.body = HttpBuf {};
+    req.trailers = HttpBuf {};
+    var job: u8[>..] = [];
+    if HTTP_REEXEC {
+        job_header(job,STREAM_JOB,c.worker.id,c.worker.digest);
+        job_message(job,c.arena,req,HttpBuf {},false,s.deadline,0,0);
+    }
+    let child = worker_begin(-1,job,channel);
     if child < 0 {
         release_http_slot(c.worker,s.bridge);
         h2_reject(c,s,503,"Service Unavailable");
@@ -512,10 +524,6 @@ fn h2_spawn<Handle>(c: H2Session&, s: H2Stream&) {
     close_file(c.worker.channel);
     close_slot_pool(c.worker.shared_pool);
     for other in c.streams { if other.channel >= 0 { close_file(other.channel); } }
-    var req = s.request;
-    req.exchange.streaming = !s.input_done || req.body.len != 0 || req.trailers.len != 0;
-    req.body = HttpBuf {};
-    req.trailers = HttpBuf {};
     Handle(c.arena,req,fd as i64,s.deadline);
     close_file(fd);
     exit(0);

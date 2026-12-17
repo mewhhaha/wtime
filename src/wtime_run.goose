@@ -291,6 +291,12 @@ fn run_command(argv: u8[:][:]) {
     // The server sets up its context before reading the component.
     // A command identifies the input format and checks trust first.
     if serve {
+        // Serve contexts use private streams. Only command mode inherits
+        // the launcher’s terminal and standard descriptors.
+        store.wasi_inherit_stdin = false;
+        ctx.detect_terminals = false;
+        ctx.stdout_mode = 0;
+        ctx.stderr_mode = 0;
         open_mounts(argv,mounts,ctx);
         read_ca_inputs(argv,ca,ctx);
         if cert.arg >= 0 {

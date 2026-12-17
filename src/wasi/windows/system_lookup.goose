@@ -24,11 +24,11 @@ fn system_lookup_begin(q: DnsLookup&) -> bool {
     }
     q.system_state = ptr;
     let event = wosapi::call(wosapi::WINDOWS_CreateEventW,0,1,0,0);
-    if event <= 0 || event >= wosapi::DNS_EVENT {
+    if event <= 0 || event >= wosapi::WAIT_EVENT {
         if event != 0 { let _ = wosapi::call(wosapi::WINDOWS_CloseHandle,event); }
         return false;
     }
-    q.tcp = event+wosapi::DNS_EVENT;
+    q.tcp = event+wosapi::WAIT_EVENT;
     var state: u8[>..] = [];
     state.resize(128,0);
     file_word(state,24,event as u64);
@@ -54,13 +54,13 @@ fn system_lookup_close(q: DnsLookup&) {
     if q.system_ref != 0 {
         // A cancellation still completes through the supplied event.
         let _ = wosapi::call(wosapi::WINDOWS_GetAddrInfoExCancel,ptr+40);
-        let _ = wosapi::call(wosapi::WINDOWS_WaitForSingleObject,q.tcp-wosapi::DNS_EVENT,0xffffffff);
+        let _ = wosapi::call(wosapi::WINDOWS_WaitForSingleObject,q.tcp-wosapi::WAIT_EVENT,0xffffffff);
         q.system_ref = 0;
     }
     let head = system_lookup_word(ptr+32);
     if head != 0 { let _ = wosapi::call(wosapi::WINDOWS_FreeAddrInfoExW,head); }
     if q.tcp >= 0 {
-        let _ = wosapi::call(wosapi::WINDOWS_CloseHandle,q.tcp-wosapi::DNS_EVENT);
+        let _ = wosapi::call(wosapi::WINDOWS_CloseHandle,q.tcp-wosapi::WAIT_EVENT);
         q.tcp = -1;
     }
     let _ = wosapi::call(wosapi::WINDOWS_VirtualFree,ptr,0,0x8000);
@@ -71,7 +71,7 @@ fn system_lookup_close(q: DnsLookup&) {
 fn system_lookup_step(q: DnsLookup&) -> bool {
     if q.system_state == 0 && !system_lookup_begin(q) { return true; }
     if q.system_ref != 0 {
-        let rc = wosapi::call(wosapi::WINDOWS_WaitForSingleObject,q.tcp-wosapi::DNS_EVENT,0)&0xffffffff;
+        let rc = wosapi::call(wosapi::WINDOWS_WaitForSingleObject,q.tcp-wosapi::WAIT_EVENT,0)&0xffffffff;
         if rc == 258 { return false; }
         if rc != 0 { return true; }
         q.system_ref = 0;

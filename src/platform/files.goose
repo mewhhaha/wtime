@@ -1,7 +1,7 @@
 namespace wosapi;
 
 // Slots shared by the cross-linker and the trusted platform adapters.
-let DARWIN: const u8[:][63] = [
+let DARWIN: const u8[:][69] = [
     "_openat",
     "_close",
     "_dup",
@@ -65,6 +65,12 @@ let DARWIN: const u8[:][63] = [
     "_free",
     "_memcpy",
     "_socketpair",
+    "__NSGetExecutablePath",
+    "_posix_spawn_file_actions_adddup2",
+    "_kqueue",
+    "_kevent",
+    "_signal",
+    "_sysconf",
 ];
 let DARWIN_openat: i64 = 0;
 let DARWIN_close: i64 = 1;
@@ -95,7 +101,7 @@ let DARWIN_dispatch_semaphore_wait: i64 = 24;
 let DARWIN_dispatch_semaphore_signal: i64 = 25;
 let DARWIN_dispatch_release: i64 = 26;
 
-let WINDOWS: const u8[:][64] = [
+let WINDOWS: const u8[:][76] = [
     "CreateFileW",
     "CloseHandle",
     "DuplicateHandle",
@@ -160,6 +166,18 @@ let WINDOWS: const u8[:][64] = [
     "VirtualAlloc",
     "VirtualFree",
     "RtlMoveMemory",
+    "WSADuplicateSocketW",
+    "CreatePipe",
+    "ReadFile",
+    "WriteFile",
+    "GetModuleFileNameW",
+    "SetInformationJobObject",
+    "InitializeProcThreadAttributeList",
+    "UpdateProcThreadAttribute",
+    "DeleteProcThreadAttributeList",
+    "SetEvent",
+    "SetConsoleCtrlHandler",
+    "GetActiveProcessorCount",
 ];
 let WINDOWS_CreateFileW: i64 = 0;
 let WINDOWS_CloseHandle: i64 = 1;
@@ -275,6 +293,26 @@ let WINDOWS_VirtualAlloc: i64 = 61;
 let WINDOWS_VirtualFree: i64 = 62;
 let WINDOWS_RtlMoveMemory: i64 = 63;
 
-let DNS_EVENT: i64 = 0x20000000;
+let WAIT_EVENT: i64 = 0x20000000;
 
 let DARWIN_socketpair: i64 = 62;
+
+let WINDOWS_WSADuplicateSocketW: i64 = 64;
+let WINDOWS_CreatePipe: i64 = 65;
+let WINDOWS_ReadFile: i64 = 66;
+let WINDOWS_WriteFile: i64 = 67;
+let WINDOWS_GetModuleFileNameW: i64 = 68;
+let WINDOWS_SetInformationJobObject: i64 = 69;
+let WINDOWS_InitializeProcThreadAttributeList: i64 = 70;
+let WINDOWS_UpdateProcThreadAttribute: i64 = 71;
+let WINDOWS_DeleteProcThreadAttributeList: i64 = 72;
+let WINDOWS_SetEvent: i64 = 73;
+let WINDOWS_SetConsoleCtrlHandler: i64 = 74;
+let WINDOWS_GetActiveProcessorCount: i64 = 75;
+
+let DARWIN_NSGetExecutablePath: i64 = 63;
+let DARWIN_posix_spawn_file_actions_adddup2: i64 = 64;
+let DARWIN_kqueue: i64 = 65;
+let DARWIN_kevent: i64 = 66;
+let DARWIN_signal: i64 = 67;
+let DARWIN_sysconf: i64 = 68;

@@ -39,7 +39,7 @@ python3 -B scripts/test.py
 
 Raw sandboxed ELF64 binaries live at `build/<tool>.elf` (invoked with `--allow-files DIR -- ...`). Convenience launchers live at `build/<tool>`. On Linux x64, `--target wtime-run` also builds Goose `wtime-aot` using the previous compiler. The [build script](../scripts/build.py) retains the bootstrap executable at `build/wtime-run.elf` and uses the new compiler for `build/wtime-run.host.elf`. The latter runs through the normal `build/wtime-run` launcher. This additional compilation supplies the standard stream imports missing from the previous compiler. It adds a second Wasm and native artifact and requires a Linux x64 build host. Other platforms use the bootstrap executable.
 
-The direct bootstrap has no socket or shutdown signal imports. Its [serve entrypoint](../src/wasi/serve_command.goose) reports the existing signal setup failure without linking the unreachable server. Only the [Linux host](../src/wasi/linux/serve_command.goose) installs the handler and starts the listener. Both use the requested optimization level. On the stream changes, `goosew` v2026.6-2 produced 1,001,838 parameter and result slots across functions and direct calls with the previous layout at `-O1`. The previous x64 compiler limits this to 1,000,000. The separate entrypoints and signature diagnostics brought the direct module to 928,401 slots at `-O2`. Sharing the polling helper in the async harness reduced its direct build from 1,025,075 to 921,996 slots at the same optimization level.
+The direct bootstrap has no socket or shutdown signal imports. Its [serve entrypoint](../src/wasi/serve_command.goose) reports the existing signal setup failure without linking the unreachable server. The [Linux host](../src/wasi/linux/serve_command.goose) and [desktop hosts](../src/wasi/tool/serve_command.goose) install shutdown handlers before starting their listeners. Both use the requested optimization level. On the stream changes, `goosew` v2026.6-2 produced 1,001,838 parameter and result slots across functions and direct calls with the previous layout at `-O1`. The previous x64 compiler limits this to 1,000,000. The separate entrypoints and signature diagnostics brought the direct module to 928,401 slots at `-O2`. Sharing the polling helper in the async harness reduced its direct build from 1,025,075 to 921,996 slots at the same optimization level.
 
 ### Windows and Mac command-line tools
 
@@ -133,7 +133,7 @@ the system resolver with a local name, keeps one lookup alive across
 four cancellations, and uses a separate local DNS server for delayed
 and concurrent replies. It needs no public DNS service.
 
-The optional desktop HTTPS client uses the [same certificate policy](#optional-system-tls-on-linux)
+The optional desktop HTTPS host uses the [same certificate policy](#optional-system-tls-on-linux)
 as Linux. The build flag applies only to the trusted runner and its explicit
 test programs. On Windows the target machine needs OpenSSL 3 in
 `C:\Program Files\OpenSSL-Win64\bin` or the absolute local directory
@@ -154,13 +154,16 @@ python3 -B scripts/link_macos.py build/mac-tls --system-tls "$(brew --prefix ope
 ```
 
 Include `LICENSE.roots` when distributing the HTTPS host. To repeat the
-desktop client comparison, add `--target wtime-tls-policy --target wtime-tls-p2
+desktop comparisons, add `--target wtime-tls-policy --target wtime-tls-p2
 --target wtime-tls-p3` to the build. Link all Mac objects, then run
-`python -B scripts/check_tls.py --desktop-clients --runner GOOSE_RUN
+`python -B scripts/check_tls.py --desktop-clients --desktop-server --runner GOOSE_RUN
 --oracle RUST_RUN` on the target with a TLS-enabled Rust runner and
 the OpenSSL 3 command on PATH. This checks SNI, IP certificates, ALPN,
 error diagnostics, permitted names on a test trust anchor, deadlines,
 connection reuse and HTTP/1.1 and HTTP/2 from both component previews.
+The server cases hold a handshake open, check access logs, multiplex 16
+streams, checksum a 256 KiB upload, check trailers and aborted transfers,
+and exercise shutdown and shared admission with two listeners.
 
 Both desktop builds also include `wtime-wasi-run` and `wtime-run`.
 Their private host maps native Store ABI 5 code and provides the import
@@ -190,8 +193,29 @@ A shared directory owned by the caller gets a separate private
 subdirectory. Existing files in the shared parent are never adopted.
 Run `scripts/check_store_cache.py --commands-only RUST_RUN GOOSE_RUN`
 to compare cold and warm runs, repair and file diagnostics. The
-desktop hosts still lack process workers, a private protection key
-policy and a network server.
+Linux x64 protection key policy does not apply to desktop hosts.
+
+#### Desktop HTTP workers
+
+`wtime-run serve` supports plain HTTP in the default build. TLS needs
+`--system-tls` at build time and a certificate and key at startup.
+The listener owns the TLS connection. The [worker protocol](../src/wasi/http_job.goose)
+passes parsed requests and framing state over private channels. A worker
+restarts the same executable with the original options and verifies
+the component digest before dispatch. Keep the executable, component,
+mounts, keys and other inputs stable for the lifetime of the server.
+Restarting a process and preparing the component for each request adds
+latency. Each handler has its own Store and private guest standard streams.
+
+[macOS](../src/wasi/darwin/http_platform.goose) uses `posix_spawn`,
+socket pairs and a kqueue for SIGINT and SIGTERM.
+[Windows](../src/wasi/windows/http_platform.goose) uses a child process
+in a job object, an explicit handle list and Winsock socket duplication.
+Ctrl+C and Ctrl+Break signal a manual-reset event. A coordinator
+accounts for instance and memory reservations across listeners and
+HTTP/2 connections and reclaims outstanding reservations on disconnect.
+These workers run with the host's OS privileges. Use separate OS isolation
+for mutually untrusted tenants.
 
 On both platforms `wtime-wasi` interprets Preview 1 commands. Pass
 `--dir HOST[::GUEST]` or `--ro-dir HOST[::GUEST]` for writable or read-only
@@ -266,9 +290,8 @@ distribution with a copy of `python.exe` named `python3.exe`, and MinGit
 2.49.0. Neither tool is linked into Goose.
 
 These tools use ordinary host file access. The CLI runs guest
-instructions through the portable interpreter. The cross-built tools do
-not provide a tenant process boundary, a shared embedding library, a
-network server or a Windows compiler for arbitrary guest executables.
+instructions through the portable interpreter. The tool process has ordinary user privileges. The Windows build does
+not include a compiler for arbitrary guest executables.
 The 18 Linux descriptor cases in the CLI comparison remain Linux-only.
 
 ## Locked conformance suites

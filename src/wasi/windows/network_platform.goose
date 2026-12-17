@@ -97,8 +97,8 @@ fn net_available(fd: i64, kind: bool) -> i64 {
 
 fn win_stream_events(fd: i64, events: u8) -> u8 {
     let handle = win_stream(fd);
-    if fd >= wosapi::DNS_EVENT && fd < wosapi::SOCKET_TAG {
-        let status = wosapi::call(wosapi::WINDOWS_WaitForSingleObject,fd-wosapi::DNS_EVENT,0)&0xffffffff;
+    if fd >= wosapi::WAIT_EVENT && fd < wosapi::SOCKET_TAG {
+        let status = wosapi::call(wosapi::WINDOWS_WaitForSingleObject,fd-wosapi::WAIT_EVENT,0)&0xffffffff;
         return if status == 0 { 1 } else if status == 258 { 0 } else { 32 };
     }
     let kind = wosapi::call(wosapi::WINDOWS_GetFileType,handle)&0xffffffff;

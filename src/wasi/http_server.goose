@@ -1,5 +1,9 @@
 namespace wwasi;
 
+import wasi.http_backend;
+import wasi.http_job;
+import runtime.digest;
+
 import std;
 import wasi.pool;
 import binary;
@@ -83,8 +87,8 @@ fn http_respond(ctx: Preview2&, env: const wrt::Store&, template: HttpTemplate&,
         store.quantum = 4096;
         store.poll_interrupt = true;
     }
-    if plan.native_images.len != 0 && (limits.timeout_ns >= 0 || ctx.interrupt_fd >= 0) {
-        let word = watch_native_store(ctx.interrupt_fd,limits.timeout_ns);
+    if plan.native_images.len != 0 && (limits.timeout_ns >= 0 || (!HTTP_REEXEC && ctx.interrupt_fd >= 0)) {
+        let word = if HTTP_REEXEC { command_timer(limits.timeout_ns) } else { watch_native_store(ctx.interrupt_fd,limits.timeout_ns) };
         if word <= 0 { return wcomp::canon_error("cannot start request deadline watcher"); }
         store.budget.interrupt_word = word as u64;
     }
@@ -113,6 +117,7 @@ struct HttpAccess {
 }
 
 struct HttpPeer {
+    held: HttpReservations = HttpReservations {},
     relay: TlsRelay = TlsRelay {},
     h2: bool = false,
     bridge: bool = false,
@@ -169,6 +174,7 @@ fn http_close_peer<H>(arena: Preview2&, peer: HttpPeer&, w: HttpWorker&, log: bo
             if native_recv(peer.fd,discard,empty) <= 0 { break; }
         }
     }
+    if HTTP_REEXEC { reclaim_http(w,peer.held); }
     close_file(peer.fd);
     relay_close(arena,peer.relay);
     if peer.worker > 0 {
@@ -319,7 +325,12 @@ fn http_start_handler(arena: Preview2&, peer: HttpPeer&, peers: const HttpPeer[:
     template: HttpTemplate&, store: wrt::Store&,
     plan: const wcomp::ComponentPre&, config: const Preview2&, env: const wrt::Store&, options: HttpServerConfig, w: HttpWorker) -> bool {
     var channel: u8[4] = [0;4];
-    let child = native_request_worker(0,channel);
+    var job: u8[>..] = [];
+    if HTTP_REEXEC {
+        job_header(job,HANDLER_JOB,w.id,w.digest);
+        job_message(job,arena,peer.request,peer.pending,peer.keep,peer.deadline,peer.access.received,peer.access.sent);
+    }
+    let child = worker_begin(peer.fd,job,channel);
     if child < 0 { return false; }
     let fd, _ = binary::read_u32le(channel,0);
     if child > 0 {
@@ -348,6 +359,14 @@ fn http_start_handler(arena: Preview2&, peer: HttpPeer&, peers: const HttpPeer[:
         if other.channel >= 0 { close_file(other.channel); }
     }
     if options.shutdown_fd >= 0 || w.channel >= 0 { template.context.interrupt_fd = fd as i64; }
+    http_run_handler(arena,peer,template,store,plan,config,env,options,w,fd);
+    exit(0);
+    return false;
+}
+
+fn http_run_handler(arena: Preview2&, peer: HttpPeer&, template: HttpTemplate&, store: wrt::Store&,
+    plan: const wcomp::ComponentPre&, config: const Preview2&, env: const wrt::Store&, options: HttpServerConfig,
+    w: HttpWorker, fd: i64) {
     http_dispatch_request(arena,peer,template,store,plan,config,env,0,options,"");
     let rc = http_send_until(peer.fd,http_bytes(arena,peer.output),clock_ns()+options.write_timeout_ns,peer.access.sent);
     close_file(peer.fd);
@@ -366,19 +385,14 @@ fn http_start_handler(arena: Preview2&, peer: HttpPeer&, peers: const HttpPeer[:
         if rc < 0 { packet.append("HTTP response transmission failed"); }
         else { packet.append(peer.access.error); }
     }
-    loop {
-        let n = native_send(fd,packet,"");
-        if n != -4 { break; }
-    }
+    let _ = send_packet(fd,packet);
     close_file(fd);
-    exit(0);
-    return false;
 }
 
 fn http_join_handler<H>(arena: Preview2&, peer: HttpPeer&, options: HttpServerConfig, w: HttpWorker&) -> bool {
     var packet: u8[8533] = [0;8533];
     var empty: u8[0] = [];
-    let n = native_recv(peer.channel,packet,empty);
+    let n = read_packet(peer.channel,packet);
     if n == -4 || n == -11 { return true; }
     if n == 1 && packet[0] == BRIDGE_REQUEST { return grant_bridge(w,peer.channel,peer.bridge); }
     close_file(peer.channel);
@@ -458,7 +472,12 @@ fn http_start_h2<Make>(peer: HttpPeer&, peers: const HttpPeer[:], listener: i64,
     config: const Preview2&, env: const wrt::Store&, options: HttpServerConfig,
     w: HttpWorker, initial: const u8[:]) -> bool {
     var channel: u8[4] = [0;4];
-    let child = native_request_worker(0,channel);
+    var job: u8[>..] = [];
+    if HTTP_REEXEC {
+        job_header(job,CONNECTION_JOB,w.id,w.digest);
+        job.append(initial);
+    }
+    let child = worker_begin(peer.fd,job,channel);
     if child < 0 { return false; }
     let fd,_ = binary::read_u32le(channel,0);
     if child > 0 {
@@ -495,6 +514,9 @@ fn http_h2_event<H>(peer: HttpPeer&, options: HttpServerConfig, w: HttpWorker&) 
     if n >= 32 && packet[0] == METRICS {
         if w.channel >= 0 { return send_packet(w.channel,packet[..n]); }
         return receive_metrics(w.id,packet[..n],options.access_log,H);
+    }
+    if HTTP_REEXEC && n == 1 && packet[0] >= TAKE_REQUEST {
+        return http_pool_event(w,peer.channel,peer.held,packet[0]);
     }
     if n == 1 && packet[0] == CLAIM {
         let granted = claim_request(w,options.max_requests);
@@ -755,7 +777,7 @@ fn http_worker_loop<Make,H>(listener: i64, template: HttpTemplate&, store: wrt::
     return status;
 }
 
-fn run_http_server<Make,H>(listener: i64, eng: wrt::Engine&, plan: wcomp::ComponentPre&,
+fn run_http_server<Make,H>(listener: i64, raw: const u8[:], eng: wrt::Engine&, plan: wcomp::ComponentPre&,
     config: const Preview2&, env: const wrt::Store&, options: HttpServerConfig, observe: bool) -> i32 {
     var linker = wcomp::ComponentLinker {};
     var ctx = Preview2 {};
@@ -773,9 +795,13 @@ fn run_http_server<Make,H>(listener: i64, eng: wrt::Engine&, plan: wcomp::Compon
     var store = wrt::Store {};
     if options.pooling_max_instances > 0 {
         worker.shared_pool = options.shared_pool;
-        if worker.shared_pool.limit == 0 {
+        if http_child() {
+            worker.shared_pool.limit = options.pooling_max_instances as i64;
+        } else if worker.shared_pool.limit == 0 {
             worker.shared_pool = open_slot_pool(options.pooling_max_instances as i64);
-            if worker.shared_pool.limit == 0 { return 1; }
+            if http_child() {
+            worker.shared_pool.limit = options.pooling_max_instances as i64;
+        } else if worker.shared_pool.limit == 0 { return 1; }
         }
         worker.demand = SlotRequest { stores: 1, instances: plan.core_instances, memories: plan.memories, tables: plan.tables };
         ctx.pool.limit = worker.shared_pool.limit;
@@ -789,6 +815,14 @@ fn run_http_server<Make,H>(listener: i64, eng: wrt::Engine&, plan: wcomp::Compon
         store.frames.clear();
     }
     var template = HttpTemplate { engine: eng, context: ctx };
+    if HTTP_REEXEC {
+        var digest: u8[>..] = [];
+        wrt::sha256(raw,digest);
+        worker.digest[..].move_from(digest);
+        if http_child() {
+            return http_reenter(template,store,plan,config,env,options,worker,Make,H);
+        }
+    }
     let status = start_http_listeners(listener,template,store,plan,config,env,options,worker,Make,H);
     if options.shared_pool.limit == 0 { close_slot_pool(worker.shared_pool); }
     return status;
@@ -808,7 +842,7 @@ fn start_http_listeners<Make,H>(listener: i64, template: HttpTemplate&, store: w
     let count = worker_count(options);
     if count == 1 { return http_worker_loop(listener,template,store,plan,config,env,options,worker,Make,H); }
     var children: HttpChild[>..] = [];
-    let id = start_workers(children,count,worker);
+    let id = start_workers(listener,children,count,worker);
     if id < 0 { return 1; }
     if id < count {
         var local = options;
@@ -820,7 +854,8 @@ fn start_http_listeners<Make,H>(listener: i64, template: HttpTemplate&, store: w
         finish_http_channel(worker.channel);
         exit(status);
     }
-    let status = coordinate_http(children,options,H);
+    let status = coordinate_http(children,worker,options,H);
+    if HTTP_REEXEC { for i in children.len { reclaim_http(worker,children[i].held); } }
     if status != 0 { stop_workers(children); }
     return status;
 }
@@ -924,7 +959,7 @@ fn http_server_inner<Make,H>(existing: i64, bind: bool, address: const u8[:], pa
             return 1;
         }
     }
-    if !bind { return run_http_server(existing,eng,plan,config,env,options,observe,Make,H); }
+    if !bind || http_child() { return run_http_server(existing,raw,eng,plan,config,env,options,observe,Make,H); }
     let version = http_handler_export(component);
     if version == 0 {
         format(msg,"wtime-run: `",path,"` does not export 'wasi:http/incoming-handler@0.2.0' (0.2.x) or 'wasi:http/handler@0.3.0' (0.3.x)\n");
@@ -956,7 +991,53 @@ fn http_server_inner<Make,H>(existing: i64, bind: bool, address: const u8[:], pa
         if config.tls.server != 0 { "https://" } else { "http://" },
         if host == "localhost" { "127.0.0.1" } else { host },":",actual,"\n");
     write_stderr(msg);
-    let status = run_http_server(listener,eng,plan,config,env,options,observe,Make,H);
+    let status = run_http_server(listener,raw,eng,plan,config,env,options,observe,Make,H);
     close_file(listener);
     return status;
+}
+
+// Desktop processes re-enter through the normal CLI, including its
+// trust checks. A file replaced after startup must never be dispatched.
+fn http_reenter<Make,H>(template: HttpTemplate&, store: wrt::Store&, plan: const wcomp::ComponentPre&,
+    config: const Preview2&, env: const wrt::Store&, options: HttpServerConfig, worker: HttpWorker&) -> i32 {
+    var job: u8[>..] = [];
+    let ctl,fd = worker_receive(job);
+    if ctl < 0 || job.len < JOB_HEADER || job[9..JOB_HEADER] != worker.digest[..] { return 1; }
+    let id = binary::u64le(job,1) as! i64;
+    let count = worker_count(options);
+    if id < 0 || id >= count || (fd < 0) != (job[0] == STREAM_JOB) { return 1; }
+    worker.id = id;
+    worker.channel = ctl;
+    let data = job[JOB_HEADER..];
+    if job[0] == LISTENER_JOB {
+        var local = options;
+        local.max_concurrent_connections = options.max_concurrent_connections/count;
+        if id < options.max_concurrent_connections%count { local.max_concurrent_connections += 1; }
+        let status = http_worker_loop(fd,template,store,plan,config,env,local,worker,Make,H);
+        close_file(fd);
+        finish_http_channel(ctl);
+        return status;
+    }
+    var arena = Preview2 {};
+    http_configure(arena,config);
+    if job[0] == CONNECTION_JOB {
+        h2_serve(fd,worker,options,arena,data) { target,req,stream_fd,deadline =>
+            http_h2_dispatch(target,req,stream_fd,deadline,template,store,plan,config,env,options,Make);
+        };
+        finish_http_channel(ctl);
+        close_file(fd);
+        return 0;
+    }
+    var peer = HttpPeer { fd: fd, .. };
+    if worker.collect { peer.access.started = clock_ns(); }
+    if !job_decode(data,arena,peer.request,peer.pending,peer.keep,peer.deadline,peer.access.received,peer.access.sent) { return 1; }
+    if job[0] == STREAM_JOB {
+        http_h2_dispatch(arena,peer.request,ctl,peer.deadline,template,store,plan,config,env,options,Make);
+        close_file(ctl);
+    } else if job[0] == HANDLER_JOB {
+        template.context.bridge_channel = ctl;
+        template.context.interrupt_fd = ctl;
+        http_run_handler(arena,peer,template,store,plan,config,env,options,worker,ctl);
+    } else { return 1; }
+    return 0;
 }

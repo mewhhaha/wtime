@@ -8,6 +8,7 @@ from pathlib import Path
 import os
 import re
 import select
+import signal
 import socket
 import ssl
 import subprocess
@@ -190,25 +191,52 @@ def secure(cmd, root, *, hostname="127.0.0.1", case="local", version=2, alpn="ht
 
 
 @contextmanager
-def serve_tls(runner, root, module, *, h2=True, workers=1):
+def serve_tls(runner, root, module, *, h2=True, workers=1, flags=()):
     cmd = [runner, "serve", "--addr", "127.0.0.1:0", "--tls-cert", root / "local.pem",
-           "--tls-key", root / "local.key", "--workers", str(workers)]
+           "--tls-key", root / "local.key", "--workers", str(workers), *flags]
     if not h2:
         cmd.append("--no-http2")
-    with subprocess.Popen([*cmd, GUESTS.resolve() / module], stderr=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
+    check_access = module == "http-keep.wasm"
+    if check_access:
+        cmd.append("--access-log")
+    group = 0
+    if os.name == "nt":
+        # A service runner may have no console. Target only the test server
+        # group when sending CTRL_BREAK, never the CI agent's own group.
+        import ctypes
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        if not kernel.GetConsoleCP() and not kernel.AllocConsole():
+            raise ctypes.WinError(ctypes.get_last_error())
+        group = subprocess.CREATE_NEW_PROCESS_GROUP
+    with subprocess.Popen([*cmd, GUESTS.resolve() / module], stderr=subprocess.PIPE,
+                          stdout=subprocess.PIPE, creationflags=group) as proc:
         try:
-            assert select.select([proc.stderr], [], [], 15)[0], "no HTTPS startup message"
-            line = proc.stderr.readline()
+            # Windows select only accepts sockets, not the stderr pipe.
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                startup = pool.submit(proc.stderr.readline)
+                try:
+                    line = startup.result(timeout=15)
+                except TimeoutError:
+                    proc.kill()
+                    raise
             match = re.search(rb" on https://127\.0\.0\.1:(\d+)", line)
             assert match, line
             addr = ("127.0.0.1", int(match[1]))
             yield addr
+            assert proc.poll() is None, "HTTPS server exited before shutdown"
         finally:
             if proc.poll() is None:
-                proc.terminate()
                 try:
-                    shutdown_log(proc)
-                except subprocess.TimeoutExpired:
+                    if os.name == "nt":
+                        proc.send_signal(signal.CTRL_BREAK_EVENT)
+                    else:
+                        proc.terminate()
+                    log = shutdown_log(proc)
+                    if check_access:
+                        for method, route in ((b"GET", b"/first"), (b"POST", b"/second"), (b"GET", b"/close")):
+                            expected = b"method=" + method + b" path=" + route + b" status=200 "
+                            assert sum(expected in entry for entry in log) == 1, (expected, log)
+                except (OSError, subprocess.TimeoutExpired):
                     proc.kill()
                     raise
 
@@ -326,6 +354,31 @@ def pooled(harness, root, h2):
     print(f"HTTPS {alpn} request reuse and deadlines passed", flush=True)
 
 
+def shared_pool(runner, root):
+    """The first request occupies the fixture's two core instances across listeners."""
+    with serve_tls(runner, root, "http-framing.wasm", workers=2, h2=False,
+                   flags=("--pooling-max-instances", "2")) as addr:
+        def other():
+            with connect(root, addr) as client, client.makefile("rb") as response:
+                request(client, b"GET", b"/ok", b"Connection: close\r\n")
+                return response.read()
+
+        with connect(root, addr) as conn, conn.makefile("rb") as stream:
+            request(conn, b"POST", b"/s", b"Content-Length: 16\r\nConnection: close\r\n")
+            prefix = (b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n"
+                      b"6\r\nchunk1\r\n")
+            assert stream.read(len(prefix)) == prefix
+            for _ in range(4):
+                busy = other()
+                assert busy.startswith(b"HTTP/1.1 500 ") and busy.endswith(
+                    b"maximum concurrent core instances limit of 2 reached"), busy
+            conn.sendall(b"0123456789abcdef")
+            assert stream.read() == b"10\r\n0123456789abcdef\r\n0\r\n\r\n"
+        reply = other()
+        assert reply.startswith(b"HTTP/1.1 200 ") and reply.endswith(b"\r\n\r\nok"), reply
+    print("Both HTTPS listeners enforced the same instance limit and released it", flush=True)
+
+
 def streaming(runner, root):
     with serve_tls(runner, root, "http-sse.wasm", workers=2) as addr:
         with connect(root, addr, ("http/1.1",)) as conn, conn.makefile("rb") as stream:
@@ -417,8 +470,7 @@ def deadlines(harness, root):
     ctx.load_cert_chain(root / "local.pem", root / "local.key")
     ctx.set_alpn_protocols(["http/1.1"])
 
-    def serve(listener, handshake):
-        raw = listener.accept()[0]
+    def serve(raw, handshake):
         raw.settimeout(4)
         with raw if handshake else ctx.wrap_socket(raw, server_side=True) as conn:
             assert conn.recv(4096)
@@ -427,7 +479,9 @@ def deadlines(harness, root):
             data = (b"\x16" if handshake else b"\x17") + b"\x03\x03\x40\x00" + bytes(18)
             for byte in data:
                 try:
-                    os.write(conn.fileno(), bytes([byte]))
+                    # Send raw record bytes even after the TLS handshake.
+                    # Winsock SOCKET values cannot be passed to os.write.
+                    socket.socket.sendall(conn, bytes([byte]))
                 except ConnectionError:
                     return
                 time.sleep(.025)
@@ -442,8 +496,13 @@ def deadlines(harness, root):
                addr, "tls-deadline", root / "ca.pem"]
         with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
             try:
-                serve(listener, True)
-                serve(listener, False)
+                # A peer can continue accepting buffered writes after a timeout.
+                # Accept the next handshake without waiting for the first
+                # connection to report a broken pipe.
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    first = pool.submit(serve, listener.accept()[0], True)
+                    serve(listener.accept()[0], False)
+                    first.result()
                 out, err = proc.communicate(timeout=5)
                 assert proc.returncode == 0, (proc.returncode, out, err)
             finally:
@@ -484,6 +543,8 @@ def main():
     parser.add_argument("--bin-dir", type=Path, help="Default build to check for unchanged linkage")
     parser.add_argument("--desktop-clients", action="store_true",
                         help="Check desktop runner and native Preview 2 and 3 HTTPS client harnesses")
+    parser.add_argument("--desktop-server", action="store_true",
+                        help="Also compare desktop HTTP/1.1 and HTTP/2 serving and graceful shutdown")
     parser.add_argument("--harnesses", action="store_true", help="Build and run the Goose embedding tests")
     parser.add_argument("--goosew")
     parser.add_argument("--wtime-aot")
@@ -502,9 +563,10 @@ def main():
             if errors is not None:
                 assert errors == actual, [(a, b) for a, b in zip(errors, actual) if a != b]
             errors = actual
-            if not args.desktop_clients:
+            if not args.desktop_clients or args.desktop_server:
                 server(cmd.resolve(), root)
                 streaming(cmd.resolve(), root)
+                shared_pool(cmd.resolve(), root)
         if args.desktop_clients or args.harnesses:
             if args.desktop_clients:
                 def tool(name):

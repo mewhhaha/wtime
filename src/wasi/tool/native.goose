@@ -8,6 +8,7 @@ import wasi.command_platform;
 import wasi.pool_platform;
 import wasi.cache_platform;
 import wasi.network_platform;
+import wasi.http_platform;
 
 // WASI and the HTTP implementation share the same 28-byte address and
 // errno representation. Only this boundary knows the host's AF_INET6
@@ -129,11 +130,9 @@ fn native_recv(fd: i64, data: u8[:], from: u8[:]) -> i64 {
 }
 fn native_reactor(op: i64, ep: i64, fd: i64, arg: i64, data: u8[:]) -> i64 { return -38; }
 fn native_request_worker(pid: i64, channel: u8[:]) -> i64 {
-    let _ = pid;
-    let _ = channel;
-    return -38;
+    return desktop_join(pid,false);
 }
 fn native_shutdown_control(op: i64, handle: i64) -> i64 { return -38; }
 fn native_shutdown_fd() -> i64 { return -38; }
-fn native_cancel_worker(pid: i64) -> i64 { let _ = pid; return -38; }
-fn native_parallelism() -> i64 { return 1; }
+fn native_cancel_worker(pid: i64) -> i64 { return desktop_join(pid,true); }
+fn native_parallelism() -> i64 { return desktop_parallelism(); }

@@ -292,6 +292,8 @@ def tool_io(directory: Path, windows: bool, apple_arm: bool = False) -> dict[str
     family = "windows" if windows else "darwin"
     sources = {f"{kind}_platform.goose": directory / family / f"{kind}_platform.goose"
                for kind in ("file", "network")}
+    sources["http_platform.goose"] = directory / family / "http_platform.goose"
+    sources["channel.goose"] = directory / "tool/channel.goose"
     for source in directory.glob("*.goose"):
         sources[source.name] = next(
             path for path in (directory / family / source.name, directory / "tool" / source.name, source)
@@ -320,7 +322,7 @@ def build_host(goosew: str, flags: list[str], entrypoint: str, *, linux: bool, a
         (stage / "wasi").mkdir()
         desktop = tool_io(ROOT / "src/wasi", windows, apple_arm) if tool else {}
         if tool:
-            for name in ("file_platform.goose", "network_platform.goose"):
+            for name in ("file_platform.goose", "network_platform.goose", "http_platform.goose", "channel.goose"):
                 (stage / "wasi" / name).symlink_to(desktop[name])
         if system_tls:
             platform_dir = "tool" if tool else "linux"
@@ -360,7 +362,13 @@ def build_host(goosew: str, flags: list[str], entrypoint: str, *, linux: bool, a
             else:
                 dest.symlink_to(selected if selected.exists() else source)
         entry = stage / Path(entrypoint).name
-        shutil.copyfile(ROOT / "src" / entrypoint, entry)
+        source = ROOT / "src" / entrypoint
+        if windows and entry.name == "wtime_run.goose":
+            # goosew v2026.6-2 can spend minutes checking the Windows host
+            # when it discovers the process imports through the Store.
+            entry.write_text("import wasi.http_platform;\n" + source.read_text())
+        else:
+            shutil.copyfile(source, entry)
         run([goosew, str(entry), *flags])
 
 

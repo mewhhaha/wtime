@@ -107,7 +107,8 @@ fn tool_prefix(a: A64Asm&, m: ToolImports&) {
                 a64_bind(a,schedule);
             }
             mac_call(a,m,name);
-            let wide = i == wosapi::DARWIN_calloc || i == wosapi::DARWIN_memcpy ||
+            let wide = i == wosapi::DARWIN_signal || i == wosapi::DARWIN_sysconf ||
+                       i == wosapi::DARWIN_calloc || i == wosapi::DARWIN_memcpy ||
                        (i >= wosapi::DARWIN_dispatch_semaphore_create && i <= wosapi::DARWIN_dispatch_release) || i == wosapi::DARWIN_pread || i == wosapi::DARWIN_pwrite || i == wosapi::DARWIN_lseek ||
                        i == wosapi::DARWIN_sendto || i == wosapi::DARWIN_recvfrom ||
                        i == wosapi::DARWIN_write || i == wosapi::DARWIN_readlinkat || i == wosapi::DARWIN_getdirentries64;

@@ -1,5 +1,8 @@
 namespace wwasi;
 
+import wasi.http_backend;
+import wasi.http_job;
+
 import std;
 import http2.config;
 import wasi.pool;
@@ -77,8 +80,9 @@ fn http_access_log(a: HttpRequestMetrics) {
 
 // Each listener worker owns one poll loop and a share of the connection
 // limit. The parent owns the caller's callback and the total request cap.
-// Private AF_UNIX sequenced packets carry claims and completed reports.
+// Private control channels carry claims and completed reports.
 struct HttpWorker {
+    digest: u8[32] = [0;32],
     id: i64 = 0,
     channel: i64 = -1,
     shared_pool: SlotPool = SlotPool {},
@@ -90,7 +94,13 @@ struct HttpWorker {
     failed: bool = false,
 }
 
+struct HttpReservations {
+    requests: i64 = 0,
+    bridges: i64 = 0,
+}
+
 struct HttpChild {
+    held: HttpReservations = HttpReservations {},
     pid: i64,
     fd: i64,
 }
@@ -107,41 +117,98 @@ let METRICS: u8 = 6;
 // even if the child dies between receiving the grant and sending a result.
 let BRIDGE_REQUEST: u8 = 7;
 
+// Re-exec workers cannot share a process-local dispatch semaphore. Charge
+// the original listener's pool, tracking the balance on each control channel
+// so cancellation can reclaim outstanding reservations. Linux inherits
+// eventfds directly and never needs these messages.
+let TAKE_REQUEST: u8 = 8;
+let TAKE_BRIDGE: u8 = 9;
+let DROP_REQUEST: u8 = 10;
+let DROP_BOTH: u8 = 11;
+let SLOT_RESULT: u8 = 12;
+
+fn http_notice(w: HttpWorker&, packet: const u8[:]) -> bool {
+    if packet.len == 1 && packet[0] == CAP { w.capped = true; return true; }
+    if packet.len == 9 && packet[0] == DRAIN {
+        w.stop_at = binary::u64le(packet,1) as! i64;
+        return true;
+    }
+    return false;
+}
+
+fn reserve_http(w: HttpWorker&, bridge: bool) -> i64 {
+    if w.shared_pool.limit == 0 { return 0; }
+    if !HTTP_REEXEC || w.channel < 0 {
+        if bridge { return take_slots(w.shared_pool,SlotRequest { memories: 1,.. }); }
+        return take_slots(w.shared_pool,w.demand);
+    }
+    let op = if bridge { TAKE_BRIDGE } else { TAKE_REQUEST };
+    if !send_packet(w.channel,[op]) { return -1; }
+    var reply: u8[9] = [0;9];
+    loop {
+        let n = read_packet(w.channel,reply);
+        if n == 2 && reply[0] == SLOT_RESULT { return reply[1] as i64; }
+        // A cap or drain broadcast stops new requests. This request
+        // already won admission, so wait for its separate pool decision.
+        if n <= 0 || !http_notice(w,reply[..n]) { return -1; }
+    }
+}
+
+fn http_pool_event(w: HttpWorker&, channel: i64, held: HttpReservations&, op: u8) -> bool {
+    if w.shared_pool.limit == 0 { return false; }
+    if op == TAKE_REQUEST || op == TAKE_BRIDGE {
+        let bridge = op == TAKE_BRIDGE;
+        if bridge && held.bridges >= held.requests { return false; }
+        let rc = reserve_http(w,bridge);
+        if rc < 0 { w.failed = true; return false; }
+        if rc == 0 {
+            if bridge { held.bridges += 1; } else { held.requests += 1; }
+        }
+        return send_packet(channel,[SLOT_RESULT,rc as u8]);
+    }
+    if op != DROP_REQUEST && op != DROP_BOTH { return false; }
+    if held.requests == 0 || (op == DROP_BOTH && held.bridges == 0) ||
+        (op == DROP_REQUEST && held.requests == held.bridges) { return false; }
+    held.requests -= 1;
+    if op == DROP_BOTH { held.bridges -= 1; }
+    release_http_slot(w,op == DROP_BOTH);
+    return !w.failed;
+}
+
+fn reclaim_http(w: HttpWorker&, held: HttpReservations&) {
+    while held.requests > 0 {
+        release_http_slot(w,held.bridges > 0);
+        held.requests -= 1;
+        if held.bridges > 0 { held.bridges -= 1; }
+    }
+}
+
 fn grant_bridge(w: HttpWorker&, channel: i64, held: bool&) -> bool {
     if held || w.shared_pool.limit == 0 { return false; }
-    let rc = take_slots(w.shared_pool,SlotRequest { memories: 1,.. });
+    let rc = reserve_http(w,true);
     if rc < 0 { w.failed = true; return false; }
     held = rc == 0;
     return send_packet(channel,[BRIDGE_REQUEST,if held { 1 } else { 0 }]);
 }
 
 fn release_http_slot(w: HttpWorker&, bridge: bool = false) {
+    if w.shared_pool.limit == 0 { return; }
+    if HTTP_REEXEC && w.channel >= 0 {
+        let op = if bridge { DROP_BOTH } else { DROP_REQUEST };
+        if !send_packet(w.channel,[op]) { w.failed = true; }
+        return;
+    }
     var held = w.demand;
     if bridge { held.memories += 1; }
     if !return_slots(w.shared_pool,held) { w.failed = true; }
 }
 
 fn acquire_http_slot(w: HttpWorker&, cause: u8[>..]&) -> bool {
-    let rc = take_slots(w.shared_pool,w.demand);
+    let rc = reserve_http(w,false);
     if rc == 0 { return true; }
     if rc < 0 { w.failed = true; return false; }
     format(cause,"component error: maximum concurrent ",slot_name(rc)," limit of ",w.shared_pool.limit," reached");
     return false;
-}
-
-fn send_packet(fd: i64, data: const u8[:]) -> bool {
-    loop {
-        let n = native_send(fd,data,"");
-        if n != -4 { return n == data.len; }
-    }
-}
-
-fn read_packet(fd: i64, data: u8[:]) -> i64 {
-    var empty: u8[0] = [];
-    loop {
-        let n = native_recv(fd,data,empty);
-        if n != -4 { return n; }
-    }
 }
 
 fn drain_deadline(options: HttpServerConfig) -> i64 {
@@ -156,12 +223,7 @@ fn drain_deadline(options: HttpServerConfig) -> i64 {
 fn http_admission(w: HttpWorker&, claiming: bool) -> bool {
     var reply: u8[9] = [0;9];
     let n = read_packet(w.channel,reply);
-    if n == 1 && reply[0] == CAP { w.capped = true; return false; }
-    if n == 9 && reply[0] == DRAIN {
-        let stop, _ = binary::read_i64le(reply,1);
-        w.stop_at = stop;
-        return false;
-    }
+    if n > 0 && http_notice(w,reply[..n]) { return false; }
     if claiming && n == 1 {
         if reply[0] == GRANT { return true; }
         if reply[0] == FINAL_GRANT { w.capped = true; return true; }
@@ -239,10 +301,12 @@ fn stop_workers(children: HttpChild[:]) {
 }
 
 // Return the child index in a worker and count in the coordinator.
-fn start_workers(children: HttpChild[>..]&, count: i64, worker: HttpWorker&) -> i64 {
+fn start_workers(listener: i64, children: HttpChild[>..]&, count: i64, worker: HttpWorker&) -> i64 {
     for i in count {
         var channel: u8[4] = [0;4];
-        let child = native_request_worker(0,channel);
+        var job: u8[>..] = [];
+        if HTTP_REEXEC { job_header(job,LISTENER_JOB,i,worker.digest); }
+        let child = worker_begin(listener,job,channel);
         if child < 0 { stop_workers(children); return -1; }
         let fd, _ = binary::read_u32le(channel,0);
         if child == 0 {
@@ -251,12 +315,12 @@ fn start_workers(children: HttpChild[>..]&, count: i64, worker: HttpWorker&) -> 
             worker.channel = fd as i64;
             return i;
         }
-        children.push(HttpChild { pid: child, fd: fd as i64 });
+        children.push(HttpChild { pid: child, fd: fd as i64, .. });
     }
     return count;
 }
 
-fn coordinate_http<H>(children: HttpChild[:], options: HttpServerConfig) -> i32 {
+fn coordinate_http<H>(children: HttpChild[:], worker: HttpWorker&, options: HttpServerConfig) -> i32 {
     var active = children.len;
     var served: i64 = 0;
     var draining = false;
@@ -294,7 +358,10 @@ fn coordinate_http<H>(children: HttpChild[:], options: HttpServerConfig) -> i32 
                 close_file(c.fd);
                 children[i].fd = -1;
                 active -= 1;
+                if HTTP_REEXEC { reclaim_http(worker,children[i].held); }
                 if native_request_worker(c.pid,empty) != 0 { return 1; }
+            } else if HTTP_REEXEC && n == 1 && msg[0] >= TAKE_REQUEST {
+                if !http_pool_event(worker,c.fd,children[i].held,msg[0]) { return 1; }
             } else if n >= 32 && msg[0] == METRICS {
                 if !receive_metrics(i,msg[..n],options.access_log,H) { return 1; }
             } else if n == 1 && msg[0] == CLAIM {

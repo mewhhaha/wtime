@@ -362,7 +362,37 @@ fn win_dispatch(a: X64Asm&, w: ToolImports&) {
             let next = x64_new_label(a);
             x64_cmp_ri(a,true,RDI,i as i32);
             x64_jcc(a,CC_NE,next);
-            let lib: u8 = if i >= wosapi::WINDOWS_WSAStartup && i <= wosapi::WINDOWS_FreeAddrInfoExW { 4 }
+            // The console callback only signals a manual-reset event. It
+            // never enters Goose or borrows a pointer into its linear heap.
+            if i == wosapi::WINDOWS_SetConsoleCtrlHandler {
+                if w.embedding { x64_jmp(a,fail); x64_bind(a,next); continue; }
+                let callback = x64_new_label(a);
+                let remove = x64_new_label(a);
+                let ignored = x64_new_label(a);
+                x64_test_rr(a,false,RDX,RDX);
+                x64_jcc(a,CC_E,remove);
+                win_linear(a,w,R10);
+                x64_mov_mr(a,true,R10,32,RCX);
+                x64_bind(a,remove);
+                x64_lea_rip(a,RCX,0,callback);
+                win_call(a,w,name);
+                x64_jmp(a,done);
+                x64_bind(a,callback);
+                x64_xor_rr(a,false,RAX,RAX);
+                x64_cmp_ri(a,false,RCX,1); // CTRL_C_EVENT or CTRL_BREAK_EVENT
+                x64_jcc(a,CC_A,ignored);
+                x64_sub_ri(a,true,RSP,40);
+                win_linear(a,w,R10);
+                x64_mov_rm(a,true,RCX,R10,32);
+                win_call(a,w,"SetEvent");
+                x64_add_ri(a,true,RSP,40);
+                x64_bind(a,ignored);
+                x64_ret(a);
+                x64_bind(a,next);
+                continue;
+            }
+            let lib: u8 = if (i >= wosapi::WINDOWS_WSAStartup && i <= wosapi::WINDOWS_FreeAddrInfoExW) ||
+                            i == wosapi::WINDOWS_WSADuplicateSocketW { 4 }
                           else if i >= wosapi::NTDLL && i < wosapi::NTDLL_END { 3 }
                           else { 0 };
             win_call(a,w,name,lib);

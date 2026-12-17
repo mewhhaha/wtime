@@ -1,5 +1,7 @@
 namespace wwasi;
 
+import wasi.http_backend;
+
 import std;
 import os;
 import binary;
