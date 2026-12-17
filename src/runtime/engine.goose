@@ -159,14 +159,21 @@ root struct Engine {
 
     // Fast register-bytecode tier (compiled on demand per module/body)
     block_costs: dictionary<u64,u64> = dictionary<u64,u64> {},
-    fast_loops: dictionary<u64,i64> = dictionary<u64,i64> {},
+    fast_loops: dictionary<u64,FastLoop> = dictionary<u64,FastLoop> {},
     fast_code: u64[>..] = [],
     fast_consts: u64[>..] = [],
     fast_body_order: i64[>..] = [],
     fast_fns: FastFunction[>..] = [],
 }
 
+struct FastLoop {
+    entry: i64 = -1,
+    uses_memory: bool = false,
+}
+
 struct FastFunction {
+    guarded: bool = false, // can decline at a call, never a register callee
+    uses_memory: bool = false,
     heat: i64 = 0,
     lower_start: i64 = -1,
     control_start: i64 = -1,

@@ -674,7 +674,52 @@ fn branch_tables() {
     }
 }
 
+// pure calls a scalar increment. cycle reaches a load through mutually
+// recursive helpers. mixed calls pure alongside a load. wrapped takes a
+// conditional memory.size slow path, while writer updates a counter first.
+// region contains a closed loop after memory.size. store fuses add/store.
+fn sparse_register_calls() {
+    var pool = wdec::Module {};
+    var eng = wrt::Engine { pool: pool, .. };
+    let _ = wrt::engine_init(eng,wtype::config_all_phase3());
+    var s = wrt::Store {};
+    wrt::store_init(s,eng);
+    let bytes: u8[261] = [0,97,115,109,1,0,0,0,1,10,2,96,1,127,1,127,96,0,1,127,3,12,11,0,0,0,0,1,0,1,
+        0,0,0,0,5,3,1,0,1,6,6,1,127,1,65,0,11,7,60,7,4,112,117,114,101,0,1,5,99,121,
+        99,108,101,0,2,5,109,105,120,101,100,0,5,7,119,114,97,112,112,101,100,0,7,6,119,114,105,116,101,114,
+        0,8,6,114,101,103,105,111,110,0,9,5,115,116,111,114,101,0,10,10,149,1,11,7,0,32,0,65,1,106,
+        11,6,0,32,0,16,0,11,6,0,32,0,16,3,11,17,0,32,0,4,127,32,0,65,1,107,16,2,5,16,
+        4,11,11,7,0,65,0,40,2,0,11,12,0,32,0,16,1,65,0,40,2,0,106,11,11,0,35,0,65,1,
+        106,36,0,63,0,11,12,0,32,0,4,64,16,6,15,11,35,0,11,21,0,35,0,65,10,106,36,0,32,0,
+        4,64,32,0,16,7,15,11,65,10,11,22,0,63,0,26,2,64,3,64,32,0,65,1,107,34,0,13,0,11,
+        11,32,0,11,16,0,65,0,32,0,65,3,106,54,2,0,32,0,16,0,11];
+    let m = compile(eng,bytes);
+    let inst = instantiate(eng,s,m);
+    fn verify(name: const u8[:], input: i32, expected: i32, registers: bool) {
+        let f,_ = wrt::store_instance_export(s,inst,name);
+        s.fast_regs.clear();
+        let out = wrt::invoke_func(eng,s,f.addr,[wtype::val_i32(input)]);
+        check(out.kind == wrt::OutcomeKind.Returned && s.last_results[out.results_start] == wtype::val_i32(expected),name);
+        check((s.fast_regs.len > 0) == registers,name);
+    }
+    verify("store",39,40,true);
+    verify("cycle",3,42,true);
+    verify("mixed",5,48,true);
+    let pages,ok = wrt::mem_grow(s,0,16);
+    check(ok && pages == 1 && !s.mems[0].is_flat0,"migrated memory");
+    verify("cycle",3,42,false);
+    verify("store",14,15,false);
+    verify("pure",4,5,true);
+    verify("mixed",6,24,true);
+    verify("region",9,0,true);
+    verify("wrapped",0,0,true);
+    verify("wrapped",1,17,true);
+    verify("writer",1,17,true);
+    verify("wrapped",0,12,true);
+}
+
 fn main() {
+    sparse_register_calls();
     branch_tables();
     mixed_register_calls();
     old_packed_pages();

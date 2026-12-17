@@ -1047,8 +1047,11 @@ fn invoke_inner<H>(eng: Engine&, s: Store&, func_addr: u32, args: const wtype::V
         if counters && args.len > 0 { counter_add(counters.argument_allocations,1); }
         if !s.cursor_request.pending && s.perf == null &&
             eng.fast_fns[eng.modules[fi0.mod_id].bodies_start + fi0.local_idx].register_candidate {
-            let outcome, handled = fast_try_invoke(eng, s, fi0, args, -1, H);
-            if handled { return outcome; }
+            let entry = fast_prepare_invoke(eng,s,fi0,args,-1);
+            if entry.ip >= 0 {
+                let outcome,handled = fast_execute(eng,s,fi0.inst_id,entry,H);
+                if handled { return outcome; }
+            }
         }
     }
     for a in args { s.stack.push(a); }
@@ -2253,9 +2256,18 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
             // losing the enclosing interpreter's locals or control stack.
             var lowered = false;
             if !s.cursor_request.pending && s.perf == null && op == 0x02 && eng.pool.insns[ip+1].opcode == 0x03 {
-                let handled, err = fast_try_loop(eng,s,s.frames[fi_idx],bi,ip,end_ip,H);
-                lowered = handled;
-                step_err = err;
+                let frame = s.frames[fi_idx];
+                let entry = fast_prepare_loop(eng,s,frame,bi,ip,end_ip);
+                if entry.ip >= 0 {
+                    var out = RunOutcome {};
+                    if execution_quantum(s) == 0 { out,lowered = fast_unpolled(eng,s,frame.inst_id,entry); }
+                    else { out,lowered = fast_execute(eng,s,frame.inst_id,entry,H); }
+                    // A trap is final. Never replay stores from this loop.
+                    step_err = out.err;
+                    if out.kind == OutcomeKind.Returned {
+                        for i in frame.locals_count { s.locals[frame.locals_base+i].lo = s.fast_regs[i]; }
+                    }
+                }
             }
             if lowered { s.frames[fi_idx].ip = end_ip+1; }
             else {
@@ -2397,11 +2409,10 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
                     var handled = false;
                     if quantum == 0 && !s.budget_active && !s.fuel_active && !s.cursor_request.pending
                         && s.perf == null && eng.fast_fns[bi].entry != -2
-                        && (s.instances[cfi.inst_id].mems_len == 0 || (s.mems[0].is_flat0 && store_inst_mem(s,cfi.inst_id,0) == 0))
                         && (eng.fast_fns[bi].register_candidate || eng.pool.bodies[bi].insns_len >= 8) {
-                        let out,ran = fast_try_invoke(eng,s,cfi,[],arg_start,H);
+                        let out,ran = fast_try_nested(eng,s,cfi,arg_start);
                         handled = ran;
-                        if ran {
+                        if handled {
                             step_err = out.err;
                             s.stack.resize(arg_start,wtype::Value {});
                             if out.kind == OutcomeKind.Returned && out.results_len == 1 {
