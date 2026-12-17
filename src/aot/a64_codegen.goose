@@ -39,7 +39,7 @@ fn a64_leave(a: A64Asm&, bytes: u32) {
 // The source and destination may overlap. Copy from high to low addresses.
 // Preserve X0 for a pending tail transfer via the type dispatcher.
 fn a64_unwind(a: A64Asm&, slot: u32, count: i64) {
-    a64_ldr64_uoff(a,3,29,slot);
+    a64_ldr_slot(a,3,29,slot);
     if count > 0 {
         a64_mov_imm64(a,4,(count as u64)*8);
         a64_add_rr(a,true,5,22,4);
@@ -175,7 +175,7 @@ fn a64_definitions(a: A64Asm&, m: const wdec::Module&, func_lbls: const i64[:], 
             loc.push(loc[i]+(if vt.kind == wtype::ValKind.V128 { 16 } else { 8 }));
         }
         let base = loc[total_locs];
-        if base > 32760 || body.maximum_nesting > (32768-base)/8 { return wtype::err_new(wtype::ErrorKind.ResourceLimit,"AArch64 local limit"); }
+        if base > 8388480 || body.maximum_nesting > (8388480-base)/8 { return wtype::err_new(wtype::ErrorKind.ResourceLimit,"AArch64 local limit"); }
         var frame_bytes: u32 = (base+(body.maximum_nesting as u32)*8+15)&~15;
 
         // The public entry must precede its private body. The Store
@@ -220,16 +220,7 @@ fn a64_definitions(a: A64Asm&, m: const wdec::Module&, func_lbls: const i64[:], 
         if store {
             // The embedding thread can have a smaller stack than the
             // configured Wasm limit. Touch every intervening page.
-            if frame_bytes > 4096 {
-                a64_mov_imm64(a,9,(frame_bytes as u64)/4096);
-                let probe = a64_new_label(a);
-                a64_bind(a,probe);
-                a64_frame(a,4096,true);
-                a64_str64_uoff(a,31,31,0);
-                a64_sub_imm(a,true,9,9,1);
-                a64_cmp(a,9,31,1,probe);
-                a64_frame(a,frame_bytes&4095,true);
-            } else { a64_frame(a,frame_bytes,true); }
+            arm_store_frame(a,frame_bytes);
         } else { a64_frame(a,frame_bytes,true); }
         let allocated = a.words.len*4;
         a64_str64_uoff(a, 29, 31, 0);
@@ -241,14 +232,14 @@ fn a64_definitions(a: A64Asm&, m: const wdec::Module&, func_lbls: const i64[:], 
         while p > 16 {
             p -= 8;
             a64_pop_x22(a,0);
-            a64_str64_uoff(a,0,29,p);
+            a64_str_slot(a,0,29,p);
         }
         p = loc[ft.len1];
         while p < base {
-            a64_str64_uoff(a,31,29,p);
+            a64_str_slot(a,31,29,p);
             p += 8;
         }
-        a64_str64_uoff(a,22,29,base);
+        a64_str_slot(a,22,29,base);
         if store {
             // Unwind copies results back to the saved caller stack.
             a64_mov_imm64(a,22,frame_bytes as u64);
@@ -427,7 +418,7 @@ fn a64_definitions(a: A64Asm&, m: const wdec::Module&, func_lbls: const i64[:], 
                 }
                 if ins.opcode == 0xd2 {
                     a64_ldr64_uoff(a,0,28,160);
-                    a64_ldr64_uoff(a,0,0,ins.a*8);
+                    a64_ldr_slot(a,0,0,ins.a*8);
                     a64_push_x22(a,0);
                     continue;
                 }
@@ -457,7 +448,7 @@ fn a64_definitions(a: A64Asm&, m: const wdec::Module&, func_lbls: const i64[:], 
                 if slot >= frame_bytes { return wtype::err_new(wtype::ErrorKind.ResourceLimit,"AArch64 block limit"); }
                 a64_mov_imm64(a,1,(args as u64)*8);
                 a64_add_rr(a,true,1,1,22);
-                a64_str64_uoff(a,1,29,slot);
+                a64_str_slot(a,1,29,slot);
                 arities.push(if op == 3 { args } else { results });
                 let sl = a64_new_label(a);
                 let el = a64_new_label(a);
@@ -500,7 +491,7 @@ fn a64_definitions(a: A64Asm&, m: const wdec::Module&, func_lbls: const i64[:], 
                             a64_mov_imm64(a,1,c.tag as u64);
                             a64_cmp(a,0,1,1,miss);
                         }
-                        a64_ldr64_uoff(a,22,29,slot);
+                        a64_ldr_slot(a,22,29,slot);
                         if c.has_tag {
                             var words: i32[>..] = [];
                             let size = native_exn_words(m,c.tag,words);
@@ -639,13 +630,13 @@ fn a64_definitions(a: A64Asm&, m: const wdec::Module&, func_lbls: const i64[:], 
                 let at = loc[ins.a];
                 let pair = loc[ins.a+1]-at == 16;
                 if op == 0x20 {
-                    a64_ldr64_uoff(a,0,29,at);
+                    a64_ldr_slot(a,0,29,at);
                     a64_push_x22(a,0);
-                    if pair { a64_ldr64_uoff(a,0,29,at+8); a64_push_x22(a,0); }
+                    if pair { a64_ldr_slot(a,0,29,at+8); a64_push_x22(a,0); }
                 } else {
-                    if pair { a64_ldr64_uoff(a,0,22,0); a64_str64_uoff(a,0,29,at+8); }
+                    if pair { a64_ldr64_uoff(a,0,22,0); a64_str_slot(a,0,29,at+8); }
                     a64_ldr64_uoff(a,0,22,if pair { 8 } else { 0 });
-                    a64_str64_uoff(a,0,29,at);
+                    a64_str_slot(a,0,29,at);
                     if op == 0x21 { a64_add_imm(a,true,22,22,if pair { 16 } else { 8 }); }
                 }
             } else if op == 0x23 {
@@ -1049,7 +1040,7 @@ fn compile_aarch64_elf(m: const wdec::Module&, cdylib: bool, numbers: const u8[:
             return wtype::err_new(wtype::ErrorKind.Link,"unsupported AArch64 library layout");
         }
         let frame = guest_frames(debug,a.rodata);
-        if !a64_patch(a) { return wtype::err_new(wtype::ErrorKind.ResourceLimit,"AArch64 relocation out of range"); }
+        if !a64_patch(a,false,0,ELF_ARM_GAP) { return wtype::err_new(wtype::ErrorKind.ResourceLimit,"AArch64 relocation out of range"); }
         var code_bytes: u8[>..] = [];
         for w in a.words { binary::write_u32le(code_bytes, w); }
         emit_cdylib_elf64(EM_AARCH64, code_bytes, a.rodata, sym_names, syms, out,false,debug.defs,frame,small);
@@ -1074,13 +1065,15 @@ fn compile_aarch64_elf(m: const wdec::Module&, cdylib: bool, numbers: const u8[:
     a64_syscall(a,94);
     a64_brk(a);
     let frame = guest_frames(debug,a.rodata);
+    let flat_tool = platform.len != 0;
+    let gap: u64 = if flat_tool { 0 } else { ELF_ARM_GAP };
     let pack = small && a.tls_table < 0;
-    if a.tls_table >= 0 { a.ro_refs[a.tls_table] = align_up(a.rodata.len as u64,4096) as i64; }
+    if a.tls_table >= 0 { a.ro_refs[a.tls_table] = (align_up(a.rodata.len as u64,4096)+gap) as i64; }
     let ro = static_ro_offset((a.words.len*4) as u64,a.rodata.len as u64,pack);
-    if !a64_patch(a,ro == ELF_PACKED_RO) { return wtype::err_new(wtype::ErrorKind.ResourceLimit,"AArch64 relocation out of range"); }
+    if !a64_patch(a,ro == ELF_PACKED_RO,0,gap) { return wtype::err_new(wtype::ErrorKind.ResourceLimit,"AArch64 relocation out of range"); }
     var code_bytes: u8[>..] = [];
     for w in a.words { binary::write_u32le(code_bytes, w); }
-    let _ = emit_static_elf64(EM_AARCH64, code_bytes, a.rodata, (a.labels[entry_lbl] * 4) as u64, out,debug.defs,frame,pack,0,a.tls_table >= 0);
+    let _ = emit_static_elf64(EM_AARCH64, code_bytes, a.rodata, (a.labels[entry_lbl] * 4) as u64, out,debug.defs,frame,pack,0,a.tls_table >= 0,flat_tool);
     return wtype::err_ok();
 }
 

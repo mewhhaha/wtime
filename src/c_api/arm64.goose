@@ -4,6 +4,7 @@ import std;
 import types.types;
 import decode.module;
 import aot.a64_asm;
+import aot.elf;
 import aot.a64_host;
 import aot.a64_process;
 import aot.a64_store_host;
@@ -238,7 +239,7 @@ fn arm_c_wrapper(a: A64Asm&, argc: i64, result: bool, enter: i64, target: i64, l
     for i in 8 { a64_emit(a,0xfd0053e8 + ((i as u32)<<10) + (i as u32)); } // str d8..d15
     for i in 8 { if i < argc { a64_str64_uoff(a,i as u32,31,(96+8*i) as u32); } }
     a64_get_sp(a,25);
-    a64_rodata_at(a,26,align_up(a.rodata.len as u64,4096) as i64);
+    a64_rodata_at(a,26,(align_up(a.rodata.len as u64,4096)+ELF_ARM_GAP) as i64);
     a64_bl(a,enter);
     for i in argc {
         let slot = if i < 8 { 96+8*i } else { (C_ARM_FRAME as i64)+8*(i-8) };

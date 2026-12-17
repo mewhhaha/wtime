@@ -288,7 +288,7 @@ def build_host(goosew: str, flags: list[str], entrypoint: str, *, linux: bool, a
             if windows and (source.parent / "windows" / source.name).is_file():
                 selected = source.parent / "windows" / source.name
             if arm_store:
-                variant = "linux" if source.name in {"command_platform.goose", "native.goose", "serve_command.goose"} else "arm64"
+                variant = "linux" if source.name in {"command_platform.goose", "native.goose", "serve_command.goose", "cli_io.goose"} else "arm64"
                 selected = source.parent / variant / source.name
             if source.name == "tls.goose":
                 selected = source.parent / "linux" / source.name if system_tls else source
@@ -461,7 +461,7 @@ def build_all(stage: Path) -> int:
         native_hosts.clear()
     arm_store = not tool_os and args.backend == "aarch64" and sys.platform == "linux" and platform.machine() == "x86_64"
     if arm_store:
-        native_hosts.update(("wtime-wasi-run", "wtime-run"))
+        native_hosts.update(("wtime-cli", "wtime-wasi", "wtime-wasi-run", "wtime-run"))
     if args.target:
         native_hosts.intersection_update(args.target)
     if args.system_tls and "wtime-run" not in native_hosts:
@@ -585,7 +585,7 @@ def build_all(stage: Path) -> int:
                 build_host(goosew, ["--target", "wasm-direct", "--wasm-memory64",
                                  "--wasm-max-pages", str(host_pages), "--cache-dir", str(cache_dir),
                                  args.opt, "-o", str(host_wasm)], Path(src).name, linux=linux_x64, arm_store=arm_store,
-                                 memory_views=name == "wtime-run" and linux_x64, parallel=name == "wtime-cli",
+                                 memory_views=name == "wtime-run" and linux_x64, parallel=linux_x64 and name == "wtime-cli",
                                  system_tls=args.system_tls and name == "wtime-run")
             elf_path = out_dir / f"{name}.host.elf"
             compiler = host_compiler(args.system_tls and name == "wtime-run")

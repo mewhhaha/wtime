@@ -13,22 +13,27 @@ X64 = tuple(target for target in STORE_TARGETS if target.startswith("x86_64-"))
 FLAGS = {"default": [], "spectre": ["--spectre"], "fuel": ["--fuel", "14"], "epoch": ["--epoch-ms", "2000"]}
 
 
-def check_arm_pages(data):
+def check_arm_pages(data, *, store=True):
     # The Rust loader maps the three PT_LOAD ranges on separate host pages.
     # Check every supported granule even on the 4 KiB build machine.
     phoff, = struct.unpack_from("<Q", data, 32)
     width, count = struct.unpack_from("<HH", data, 54)
     loads = []
     for i in range(count):
-        kind, _, offset, address, _, size = struct.unpack_from("<IIQQQQ", data, phoff + width*i)
+        kind, flags, offset, address, _, length, size, align = struct.unpack_from("<IIQQQQQQ", data, phoff + width*i)
         if kind == 1:
-            loads.append((offset, address, size))
-    assert len(loads) == 3
+            assert length <= size and offset + length <= len(data)
+            if not store:
+                assert align == 65536, (offset, address, align)
+            loads.append((offset, address, size, flags))
+    assert len(loads) == 3 if store else len(loads) >= 2
     for page in (4096, 16384, 65536):
         end = 0
-        for offset, address, size in loads:
+        for offset, address, size, _ in loads:
             assert address % page == offset % page and address // page >= end, (page, loads)
             end = (address + size + page - 1) // page
+
+    return [(v, v + n) for _, v, n, flags in loads if flags & 1]
 
 
 def compile_images(compiler, folder, arm=False):

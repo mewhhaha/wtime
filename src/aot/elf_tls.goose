@@ -5,14 +5,15 @@ import tls.openssl;
 
 // Only the private Linux host linker emits these program headers. The
 // runtime, generated guests and both compilers keep their static layout.
-fn tls_phdr(out: u8[>..]&, kind: u32, flags: u32, off: u64, size: u64, alignment: u64) {
+fn tls_phdr(out: u8[>..]&, kind: u32, flags: u32, off: u64, size: u64, alignment: u64,
+             shift: u64 = 0, memory: u64 = 0) {
     binary::write_u32le(out,kind);
     binary::write_u32le(out,flags);
     binary::write_u64le(out,off);
-    binary::write_u64le(out,0x400000+off);
-    binary::write_u64le(out,0x400000+off);
+    binary::write_u64le(out,0x400000+off+shift);
+    binary::write_u64le(out,0x400000+off+shift);
     binary::write_u64le(out,size);
-    binary::write_u64le(out,size);
+    binary::write_u64le(out,if memory == 0 { size } else { memory });
     binary::write_u64le(out,alignment);
 }
 

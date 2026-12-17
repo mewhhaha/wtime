@@ -18,7 +18,7 @@ fn wait_library(path: const u8[:]) {
     waot::a64_resident_wait(a);
     waot::a64_symbol(a,names,syms,"store_notify");
     waot::a64_resident_notify(a);
-    if !waot::a64_patch(a) { exit(1); }
+    if !waot::a64_patch(a,false,0,waot::ELF_ARM_GAP) { exit(1); }
     var text: u8[>..] = [];
     for w in a.words { binary::write_u32le(text,w); }
     syms[1].size = (text.len as u64)-syms[1].code_off;

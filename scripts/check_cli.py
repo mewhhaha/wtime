@@ -310,7 +310,7 @@ def main():
                         print(str(getattr(result, key))[:500])
                     failed += 1
                     break
-        if not windows and sys.platform == "linux" and platform.machine() == "x86_64":
+        if not windows and sys.platform == "linux" and platform.machine().lower() in {"x86_64", "aarch64", "arm64"}:
             check_io(opts.oracle, opts.build, Path(directory))
         else:
             print("Skipped 18 I/O comparisons requiring the Linux x64 CLI host")

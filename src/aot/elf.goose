@@ -14,6 +14,11 @@ let ELF_BASE_VADDR: u64 = 0x400000;
 let ELF_CODE_OFFSET: u64 = 0x1000;
 let ELF_CODE_VADDR: u64 = 0x401000;
 
+// Linux AArch64 kernels use 4, 16 or 64 KiB pages. Add one whole
+// 64 KiB page between adjacent virtual segments, leaving file offsets
+// compact and congruent on every kernel. x64 uses the file offsets.
+let ELF_ARM_GAP: u64 = 65536;
+
 fn align_up(v: u64, align: u64) -> u64 {
     (v + align - 1) & ~(align - 1)
 }
@@ -32,7 +37,7 @@ fn static_ro_offset(code: u64, ro: u64, small: bool) -> u64 {
 
 // Emit a statically linked Linux ELF64 executable (ET_EXEC) with:
 //   - Segment 0 (PT_LOAD, PF_R): ELF header + phdrs at [0..0x1000]
-//   - Segment 1 (PT_LOAD, PF_R|PF_X): code at [0x1000..], vaddr = 0x401000
+//   - Segment 1 (PT_LOAD, PF_R|PF_X): code at [0x1000..], vaddr = 0x401000 + gap
 //   - Segment 2 (PT_LOAD, PF_R): rodata page-aligned after code
 fn emit_static_elf64(
     machine: u16,
@@ -45,11 +50,17 @@ fn emit_static_elf64(
     small: bool,
     state_bytes: u64 = 0,
     tls: bool = false,
+    flat_tool: bool = false,
 ) -> u64 {
     let code_len: u64 = code.len as u64;
     let ro_off = static_ro_offset(code_len,rodata.len as u64,small);
     let packed = ro_off == ELF_PACKED_RO;
-    let ro_vaddr: u64 = ELF_BASE_VADDR + ro_off;
+    // A Mach-O tool consumes the code and constants as one flat section.
+    let gap: u64 = if machine == EM_AARCH64 && !flat_tool { ELF_ARM_GAP } else { 0 };
+    let segment_align: u64 = if gap == 0 { 4096 } else { gap };
+    let text_base = ELF_BASE_VADDR+gap;
+    let ro_base = if packed { ELF_BASE_VADDR } else { ELF_BASE_VADDR+2*gap };
+    let ro_vaddr = ro_base+ro_off;
     let ro_len: u64 = rodata.len as u64;
     var phnum: u16 = if ro_len > 0 && !packed { 3 } else { 2 };
     if state_bytes != 0 { phnum += 1; }
@@ -71,7 +82,7 @@ fn emit_static_elf64(
     binary::write_u16le(out, ET_EXEC);
     binary::write_u16le(out, machine);
     binary::write_u32le(out, 1); // e_version
-    binary::write_u64le(out, ELF_CODE_VADDR + entry_code_off); // e_entry
+    binary::write_u64le(out, ELF_CODE_VADDR + gap + entry_code_off); // e_entry
     binary::write_u64le(out, 64); // e_phoff
     binary::write_u64le(out, 0);  // e_shoff
     binary::write_u32le(out, 0);  // e_flags
@@ -95,17 +106,17 @@ fn emit_static_elf64(
     let header_len = if packed { ro_off+ro_len } else if tls { interp_off+(interp.len as u64) } else { interp_off };
     binary::write_u64le(out,header_len);
     binary::write_u64le(out,header_len);
-    binary::write_u64le(out, 0x1000);
+    binary::write_u64le(out, segment_align);
 
     // PHDR 1: .text (PF_R | PF_X = 5)
     binary::write_u32le(out, 1); // PT_LOAD
     binary::write_u32le(out, 5); // PF_R | PF_X
     binary::write_u64le(out, ELF_CODE_OFFSET);
-    binary::write_u64le(out, ELF_CODE_VADDR);
-    binary::write_u64le(out, ELF_CODE_VADDR);
+    binary::write_u64le(out, ELF_CODE_VADDR+gap);
+    binary::write_u64le(out, ELF_CODE_VADDR+gap);
     binary::write_u64le(out, code_len);
     binary::write_u64le(out, code_len);
-    binary::write_u64le(out, 0x1000);
+    binary::write_u64le(out, segment_align);
 
     // PHDR 2: .rodata (PF_R = 4) if non-empty
     if packed { out.append(rodata); }
@@ -117,7 +128,7 @@ fn emit_static_elf64(
         binary::write_u64le(out, ro_vaddr);
         binary::write_u64le(out, ro_len);
         binary::write_u64le(out, ro_len);
-        binary::write_u64le(out, 0x1000);
+        binary::write_u64le(out, segment_align);
     }
 
     // A trusted host may need zero-initialized process state outside
@@ -135,13 +146,16 @@ fn emit_static_elf64(
     }
 
     if tls {
-        let dyn = tls_dynamic(binding,ELF_BASE_VADDR+tls_off,machine == EM_AARCH64);
+        let shift = 3*gap;
+        let dyn = tls_dynamic(binding,ELF_BASE_VADDR+tls_off+shift,machine == EM_AARCH64);
         let size = (binding.len as u64)-dyn;
         let page_end = align_up(binding.len as u64,4096);
         binding.resize(page_end as i64,0);
-        tls_phdr(out,1,6,tls_off,page_end,4096);
-        tls_phdr(out,2,6,tls_off+dyn,size,8); // PT_DYNAMIC
-        tls_phdr(out,0x6474e552,4,tls_off,page_end,1); // GNU_RELRO
+        // The entire last page is read-only once bindings are resolved.
+        let memory = align_up(tls_off+page_end,segment_align)-tls_off;
+        tls_phdr(out,1,6,tls_off,page_end,segment_align,shift,memory);
+        tls_phdr(out,2,6,tls_off+dyn,size,8,shift); // PT_DYNAMIC
+        tls_phdr(out,0x6474e552,4,tls_off,page_end,1,shift,memory); // GNU_RELRO
         tls_phdr(out,0x6474e551,6,0,0,16); // GNU_STACK
         out.append(interp);
     }
@@ -162,8 +176,8 @@ fn emit_static_elf64(
     if frame >= 0 {
         var sections = ElfSections {};
         elf_section(sections,"",0,0,0,0,0,0,0,0);
-        elf_section(sections,".text",1,6,ELF_CODE_OFFSET,code_len,16,0,0,0,ELF_BASE_VADDR);
-        elf_debug(sections,machine,ELF_BASE_VADDR,ELF_CODE_OFFSET,ro_off,ro_len,frame,defs,out);
+        elf_section(sections,".text",1,6,ELF_CODE_OFFSET,code_len,16,0,0,0,text_base);
+        elf_debug(sections,machine,text_base,ro_base,ELF_CODE_OFFSET,ro_off,ro_len,frame,defs,out);
         elf_finish(sections,out);
     }
     return ro_vaddr;
@@ -218,16 +232,16 @@ fn elf_section(t: ElfSections&, name: const u8[:], kind: u32, flags: u64,
     binary::write_u64le(t.headers,entry);
 }
 
-fn elf_debug(t: ElfSections&, machine: u16, base: u64, text: u64, ro: u64, size: u64,
+fn elf_debug(t: ElfSections&, machine: u16, text_base: u64, ro_base: u64, text: u64, ro: u64, size: u64,
              frame: i64, defs: const DebugDefinition[:], out: u8[>..]&) {
     let data = if frame < 0 { size } else { frame as u64 };
-    if data > 0 { elf_section(t,".rodata",1,2,ro,data,16,0,0,0,base); }
+    if data > 0 { elf_section(t,".rodata",1,2,ro,data,16,0,0,0,ro_base); }
     if frame < 0 { return; }
     let kind: u32 = if machine == EM_X86_64 { 0x70000001 } else { 1 };
-    elf_section(t,".eh_frame",kind,2,ro+data,size-data,8,0,0,0,base);
-    dwarf_relocate(out[((ro+data) as i64)..((ro+size) as i64)],base+ro+data,base+text);
+    elf_section(t,".eh_frame",kind,2,ro+data,size-data,8,0,0,0,ro_base);
+    dwarf_relocate(out[((ro+data) as i64)..((ro+size) as i64)],ro_base+ro+data,text_base+text);
     var lines: u8[>..] = [];
-    dwarf_lines(defs,base+text,lines);
+    dwarf_lines(defs,text_base+text,lines);
     elf_section(t,".debug_line",1,0,out.len as u64,lines.len as u64,1,0,0,0);
     out.append(lines);
 }
@@ -267,6 +281,9 @@ fn emit_cdylib_elf64(
     let ro_len: u64 = rodata.len as u64;
     let actual_code_off, actual_ro_off, actual_bss_off = cdylib_layout(code_len, ro_len, sym_names.len, syms.len,nodelete);
 
+    let gap: u64 = if machine == EM_AARCH64 { ELF_ARM_GAP } else { 0 };
+    let segment_align: u64 = if gap == 0 { 4096 } else { gap };
+
     // Build .dynstr
     var dynstr: u8[>..] = [];
     dynstr.push(0); // empty string at index 0
@@ -287,7 +304,7 @@ fn emit_cdylib_elf64(
         dynsym.push(0x12); // STB_GLOBAL | STT_FUNC
         dynsym.push(0);    // STV_DEFAULT
         binary::write_u16le(dynsym, 1); // shndx = 1 (.text)
-        binary::write_u64le(dynsym, actual_code_off + s.code_off);
+        binary::write_u64le(dynsym, actual_code_off + gap + s.code_off);
         binary::write_u64le(dynsym, if s.size > 0 { s.size } else { 4 });
     }
 
@@ -327,7 +344,7 @@ fn emit_cdylib_elf64(
     // link to .dynstr (3), and .hash indexes .dynsym (2).
     var sections = ElfSections {};
     elf_section(sections,"",0,0,0,0,0,0,0,0);
-    elf_section(sections,".text",1,6,actual_code_off,code_len,16,0,0,0);
+    elf_section(sections,".text",1,6,actual_code_off,code_len,16,0,0,0,gap);
     elf_section(sections,".dynsym",11,2,dynsym_off,dynsym.len as u64,8,3,1,24);
     elf_section(sections,".dynstr",3,2,dynstr_off,dynstr.len as u64,1,0,0,0);
     elf_section(sections,".hash",5,2,hash_off,hash_sec.len as u64,4,2,0,4);
@@ -356,13 +373,13 @@ fn emit_cdylib_elf64(
     binary::write_u32le(out, 1); binary::write_u32le(out, 6);
     binary::write_u64le(out, 0); binary::write_u64le(out, 0); binary::write_u64le(out, 0);
     binary::write_u64le(out, meta_end); binary::write_u64le(out, meta_end);
-    binary::write_u64le(out, 0x1000);
+    binary::write_u64le(out, segment_align);
 
     // PHDR 1: .text (PF_R | PF_X)
     binary::write_u32le(out, 1); binary::write_u32le(out, 5);
-    binary::write_u64le(out, actual_code_off); binary::write_u64le(out, actual_code_off); binary::write_u64le(out, actual_code_off);
+    binary::write_u64le(out, actual_code_off); binary::write_u64le(out, actual_code_off+gap); binary::write_u64le(out, actual_code_off+gap);
     binary::write_u64le(out, code_len); binary::write_u64le(out, code_len);
-    binary::write_u64le(out, 0x1000);
+    binary::write_u64le(out, segment_align);
 
     // PHDR 2: PT_DYNAMIC (2)
     binary::write_u32le(out, 2); binary::write_u32le(out, 6);
@@ -379,16 +396,16 @@ fn emit_cdylib_elf64(
     // PHDR 4: .rodata if non-empty
     if ro_len > 0 {
         binary::write_u32le(out, 1); binary::write_u32le(out, 4);
-        binary::write_u64le(out, actual_ro_off); binary::write_u64le(out, actual_ro_off); binary::write_u64le(out, actual_ro_off);
+        binary::write_u64le(out, actual_ro_off); binary::write_u64le(out, actual_ro_off+2*gap); binary::write_u64le(out, actual_ro_off+2*gap);
         binary::write_u64le(out, ro_len); binary::write_u64le(out, ro_len);
-        binary::write_u64le(out, 0x1000);
+        binary::write_u64le(out, segment_align);
     }
 
     // PHDR 5 (or 4): persistent RW .data/.bss state (16 KiB, 4 KiB file-backed zero page)
     binary::write_u32le(out, 1); binary::write_u32le(out, 6);
-    binary::write_u64le(out, actual_bss_off); binary::write_u64le(out, actual_bss_off); binary::write_u64le(out, actual_bss_off);
+    binary::write_u64le(out, actual_bss_off); binary::write_u64le(out, actual_bss_off+3*gap); binary::write_u64le(out, actual_bss_off+3*gap);
     binary::write_u64le(out, initialized); binary::write_u64le(out, 0x4000);
-    binary::write_u64le(out, 0x1000);
+    binary::write_u64le(out, segment_align);
 
     push_zeros(out, (dynsym_off as i64) - out.len); out.append(dynsym);
     push_zeros(out, (hash_off as i64) - out.len); out.append(hash_sec);
@@ -401,8 +418,8 @@ fn emit_cdylib_elf64(
     }
     push_zeros(out, (actual_bss_off as i64) - out.len);
     push_zeros(out,initialized as i64);
-    elf_debug(sections,machine,0,actual_code_off,actual_ro_off,ro_len,frame,defs,out);
-    if initialized > 0 { elf_section(sections,".data",1,3,actual_bss_off,initialized,16,0,0,0); }
-    elf_section(sections,".bss",8,3,actual_bss_off+initialized,0x4000-initialized,16,0,0,0);
+    elf_debug(sections,machine,gap,2*gap,actual_code_off,actual_ro_off,ro_len,frame,defs,out);
+    if initialized > 0 { elf_section(sections,".data",1,3,actual_bss_off,initialized,16,0,0,0,3*gap); }
+    elf_section(sections,".bss",8,3,actual_bss_off+initialized,0x4000-initialized,16,0,0,0,3*gap);
     elf_finish(sections,out);
 }

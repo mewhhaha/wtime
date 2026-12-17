@@ -42,6 +42,7 @@ root struct A64Asm {
     tls_table: i64 = -1,
     spectre: bool = false,
     store_memory: bool = false,
+    long_forward: bool = false,
     store_elements: i64[>..] = [],
     store_mapped: bool = false,
     store_maps: u8[>..] = [],
@@ -122,14 +123,27 @@ fn a64_subs_rr(a: A64Asm&, sf64: bool, rd: u32, rn: u32, rm: u32) {
     a64_emit(a, sf | 0x6B000000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31));
 }
 
-fn a64_add_imm(a: A64Asm&, sf64: bool, rd: u32, rn: u32, imm12: u32) {
-    let sf: u32 = if sf64 { 0x80000000 } else { 0 };
-    a64_emit(a, sf | 0x11000000 | ((imm12 & 0xFFF) << 10) | ((rn & 31) << 5) | (rd & 31));
+// The shifted form of ADD/SUB can advance up to 4095 pages. Keep
+// register 31 as SP, including when both parts of the offset are used.
+fn a64_offset(a: A64Asm&, op: u32, rd: u32, rn: u32, bytes: u32) {
+    var src = rn;
+    var pages = bytes>>12;
+    while pages != 0 {
+        let step = if pages > 4095 { 4095 } else { pages };
+        a64_emit(a,op|0x00400000|(step<<10)|(src<<5)|rd);
+        pages -= step;
+        src = rd;
+    }
+    let low = bytes&4095;
+    if low != 0 || bytes == 0 { a64_emit(a,op|(low<<10)|(src<<5)|rd); }
 }
 
-fn a64_sub_imm(a: A64Asm&, sf64: bool, rd: u32, rn: u32, imm12: u32) {
-    let sf: u32 = if sf64 { 0x80000000 } else { 0 };
-    a64_emit(a, sf | 0x51000000 | ((imm12 & 0xFFF) << 10) | ((rn & 31) << 5) | (rd & 31));
+fn a64_add_imm(a: A64Asm&, sf64: bool, rd: u32, rn: u32, bytes: u32) {
+    a64_offset(a,if sf64 { 0x91000000 } else { 0x11000000 },rd,rn,bytes);
+}
+
+fn a64_sub_imm(a: A64Asm&, sf64: bool, rd: u32, rn: u32, bytes: u32) {
+    a64_offset(a,if sf64 { 0xd1000000 } else { 0x51000000 },rd,rn,bytes);
 }
 
 fn a64_mul(a: A64Asm&, sf64: bool, rd: u32, rn: u32, rm: u32) {
@@ -197,6 +211,24 @@ fn a64_str64_uoff(a: A64Asm&, rt: u32, rn: u32, off_bytes: u32) {
     a64_emit(a, 0xF9000000 | (imm12 << 10) | ((rn & 31) << 5) | (rt & 31));
 }
 
+// Large local and ABI buffers can exceed the scaled 12-bit displacement.
+// Only callers that reserve X14 as a temporary use these slot helpers.
+fn a64_slot(a: A64Asm&, base: u32, offset: u32) -> u32, u32 {
+    if offset < 32768 { return base,offset; }
+    a64_add_imm(a,true,14,base,offset & 0xffff8000);
+    return 14,offset & 32767;
+}
+
+fn a64_ldr_slot(a: A64Asm&, rt: u32, base: u32, offset: u32) {
+    let reg,disp = a64_slot(a,base,offset);
+    a64_ldr64_uoff(a,rt,reg,disp);
+}
+
+fn a64_str_slot(a: A64Asm&, rt: u32, base: u32, offset: u32) {
+    let reg,disp = a64_slot(a,base,offset);
+    a64_str64_uoff(a,rt,reg,disp);
+}
+
 fn a64_push_x22(a: A64Asm&, rt: u32) {
     // STR Rt, [X22, #-8]! (pre-index)
     a64_emit(a, 0xF81F8EC0 | (rt & 31));
@@ -220,7 +252,8 @@ fn a64_bl(a: A64Asm&, lbl: i64) {
 fn a64_bcond(a: A64Asm&, cond: u8, lbl: i64) {
     // A conditional branch has only 19 displacement bits. Trap landings
     // near the beginning of a large image can require a full B immediate.
-    if a.labels[lbl] >= 0 && a.words.len-a.labels[lbl] > 262144 {
+    if (a.labels[lbl] < 0 && a.long_forward) ||
+        (a.labels[lbl] >= 0 && a.words.len-a.labels[lbl] > 262144) {
         a64_emit(a,0x54000040 | ((cond as u32)^1));
         a64_b(a,lbl);
         return;
@@ -244,8 +277,12 @@ fn a64_rodata_at(a: A64Asm&, rd: u32, offset: i64) {
     a64_add_imm(a,true,rd,rd,0);
 }
 
-fn a64_patch(a: A64Asm&, packed: bool = false, store_code: i64 = 0) -> bool {
-    let ro = if store_code != 0 { -store_code/4096 } else if packed { -1 } else { (a.words.len*4+4095)/4096 };
+fn a64_patch(a: A64Asm&, packed: bool = false, store_code: i64 = 0, gap: u64 = 0) -> bool {
+    // ADRP addresses 4 KiB pages even on a 64 KiB kernel. Packed
+    // constants precede the text segment, regular constants follow it.
+    let distance = (gap as i64)/4096;
+    let ro = if store_code != 0 { -store_code/4096 } else if packed { -1-distance }
+        else { (a.words.len*4+4095)/4096+distance };
     for i in a.ro_refs.len/2 {
         let w = a.ro_refs[i*2];
         let offset = a.ro_refs[i*2+1] + (if packed { ELF_PACKED_RO as i64 } else { 0 });
@@ -258,7 +295,10 @@ fn a64_patch(a: A64Asm&, packed: bool = false, store_code: i64 = 0) -> bool {
     for fx in a.fixups {
         let target = a.labels[fx.label];
         let range = if fx.kind == 2 { 262144 } else { 33554432 };
-        if target < 0 || target-fx.word_idx < -range || target-fx.word_idx >= range { return false; }
+        if target < 0 || target-fx.word_idx < -range || target-fx.word_idx >= range {
+            if fx.kind == 2 && target-fx.word_idx >= range { a.long_forward = true; }
+            return false;
+        }
         let diff = (target - fx.word_idx) as! i32;
         if fx.kind == 0 {
             a.words[fx.word_idx] = 0x14000000 | ((diff as! u32) & 0x03FFFFFF);
@@ -301,9 +341,19 @@ fn a64_get_sp(a: A64Asm&, rd: u32) {
 }
 
 fn a64_frame(a: A64Asm&, size: u32, enter: bool) {
-    let hi = size >> 12;
-    let lo = size & 4095;
-    let base: u32 = if enter { 0xD10003FF } else { 0x910003FF };
-    if hi > 0 { a64_emit(a,base | 0x400000 | (hi<<10)); }
-    if lo > 0 { a64_emit(a,base | (lo<<10)); }
+    if size != 0 { a64_offset(a,if enter { 0xd1000000 } else { 0x91000000 },31,31,size); }
+}
+
+// Probe large ABI frames in the same page-sized steps as function bodies.
+// X0..7, X9 and the incoming vector registers are live across entry.
+fn arm_store_frame(a: A64Asm&, bytes: u32) {
+    if bytes <= 4096 { a64_frame(a,bytes,true); return; }
+    a64_mov_imm64(a,14,(bytes as u64)/4096);
+    let probe = a64_new_label(a);
+    a64_bind(a,probe);
+    a64_frame(a,4096,true);
+    a64_str64_uoff(a,31,31,0);
+    a64_sub_imm(a,true,14,14,1);
+    a64_cmp(a,14,31,1,probe);
+    a64_frame(a,bytes&4095,true);
 }

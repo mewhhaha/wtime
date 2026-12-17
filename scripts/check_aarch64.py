@@ -3,11 +3,45 @@ import argparse
 import os
 from pathlib import Path
 import platform
+import re
 import shlex
 import subprocess
 import tempfile
 
+from check_store_targets import check_arm_pages
 from aot_library import compare_rejection, extended_views, host_ro_inputs, library_probe, replay_host_ro, view_cases
+
+
+def check_layout(compiler, tmp, qemu, selection):
+    # Read a nonzero data byte so a broken ADRP on the compact layout
+    # cannot accidentally pass by returning zero.
+    source = tmp / "pages.wat"
+    source.write_text("""(module
+      (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+      (memory 1)
+      (data (i32.const 123) "Q")
+      (func (export "_start") (call $exit (i32.load8_u (i32.const 123)))))""")
+    wasm = source.with_suffix(".wasm")
+    subprocess.run(["wat2wasm", source, "-o", wasm], check=True)
+    for mode in ("cdylib", "standalone"):
+        if selection and selection != mode:
+            continue
+        flags = ["--cdylib"] if mode == "cdylib" else []
+        image = tmp / f"pages-{mode}"
+        for option in ([], ["--opt-size"], ["--debug-info"]):
+            subprocess.run([compiler, wasm, "--backend", "aarch64", *flags, *option, "-o", image], check=True)
+            code = check_arm_pages(image.read_bytes(), store=False)
+            if option == ["--debug-info"]:
+                frames = subprocess.check_output(["readelf", "-W", "-wF", image], text=True,
+                                                 env=dict(os.environ, LC_ALL="C"))
+                pcs = re.findall(r"FDE .*pc=([\da-f]+)\.\.([\da-f]+)", frames)
+                assert pcs and all(any(lo <= int(a, 16) < int(b, 16) <= hi for lo, hi in code)
+                                   for a, b in pcs), (code, pcs)
+            if mode == "standalone":
+                image.chmod(0o700)
+                result = subprocess.run([*([qemu] if qemu else []), image], timeout=10)
+                assert result.returncode == ord("Q"), (image, option, result)
+        print(f"{mode} passed 4, 16 and 64 KiB layouts, compact output and debug addresses", flush=True)
 
 
 def check_views(reference, tmp, env, compilers, qemu):
@@ -83,6 +117,7 @@ def main():
             env["PATH"] = f"{tmp}:{env['PATH']}"
         for label, compiler in (("Rust", args.oracle), ("Goose", args.aot)):
             print(label, "under QEMU" if args.qemu else "on AArch64", flush=True)
+            check_layout(compiler.resolve(), tmp, args.qemu, args.suite)
             test = tmp / label
             subprocess.run(["rustc", "--edition=2024", "--test", source, "-o", test],
                            env={**env, "PATH": os.environ["PATH"], "CARGO_BIN_EXE_wtime-aot": str(compiler.resolve(strict=True))}, check=True)

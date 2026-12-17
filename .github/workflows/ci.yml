@@ -338,7 +338,9 @@ jobs:
           python3 -B scripts/build.py --target wtime-conformance --wtime-aot "$HOME/.local/opt/prev-wtime/wtime-aot"
           python3 -B scripts/check_arm_store.py --prepare ./arm-compiler.elf reference images
           python3 -B scripts/arm_continuations.py reference build/wtime-conformance images/continuations
-          python3 -B scripts/build.py --backend aarch64 --target wtime-wasi-run --target wtime-run --target wtime-c-api --wtime-aot "$HOME/.local/opt/prev-wtime/wtime-aot"
+          python3 -B scripts/build.py --backend aarch64 --target wtime-cli --target wtime-wasi \
+            --target wtime-wasi-run --target wtime-run --target wtime-c-api --wtime-aot "$HOME/.local/opt/prev-wtime/wtime-aot"
+          cp build/wtime-cli{,.host.elf} build/wtime-wasi{,.host.elf} images/
           cp build/wtime-wasi-run.host.elf build/wtime-run.host.elf build/wtime-run images/
           cp build/libwtime_c_api.so build/libwtime_scalar.so images/
           python3 -B scripts/check_c_api.py reference --prepare-arm-config images/config \
@@ -463,6 +465,10 @@ jobs:
           LD_LIBRARY_PATH="$PWD/images" images/arm_wait
           chmod +x images/wtime-wasi-run.host.elf
           python3 -B scripts/check_arm_command.py reference/tools/wtime-wasi-host/target/debug/wtime-wasi-run images/wtime-wasi-run.host.elf
+          chmod +x images/wtime-cli{,.host.elf} images/wtime-wasi{,.host.elf}
+          cargo +1.99.0 build --locked --manifest-path reference/Cargo.toml -p wtime-cli -p wtime-conformance
+          python3 -B scripts/check_cli.py reference/target/debug --build images
+          python3 -B scripts/check_native_wasi.py reference/tools/wtime-wasi-host/target/debug/wtime-wasi-run images/wtime-wasi images
       - name: Exchange core modules and run original C clients on Linux ARM64
         if: matrix.target == 'aarch64-linux'
         env:

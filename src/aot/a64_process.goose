@@ -199,7 +199,8 @@ fn a64_process_call(a: A64Asm&, m: const wdec::Module&, imp: wdec::ImportRec,
     lib: const wdec::Module&, labels: const i64[:], trap: i64) -> bool {
     let name = wdec::mod_slice(m,imp.name_span);
     // Only the private linker exports wt_store_* in its embedded helper.
-    let command = (a.platform_call >= 0 && (name == "wt_cli_input" || name == "wt_cli_message" ||
+    let command = name == "wt_cli_input" || name == "wt_command_output" ||
+        (a.platform_call >= 0 && (name == "wt_cli_message" ||
         name == "wt_tool_address" || name == "wt_tool_call")) ||
         name == "wt_tls_pair" || name == "wt_tls_address" || name == "wt_tls_call" || starts_with(name,"wt_store_") || name == "wt_cache_dir" || name == "wt_cache_entry" ||
         name == "wt_preopen" || name == "wt_open" || name == "wt_shutdown_fd" ||

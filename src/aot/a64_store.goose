@@ -94,7 +94,7 @@ fn arm_store_const(a: A64Asm&, m: const wdec::Module&, expr: wdec::ExprSpan,
         if op == 0xd0 { a64_mov_imm64(a,0,0); }
         else if op == 0xd2 {
             a64_ldr64_uoff(a,0,28,160);
-            a64_ldr64_uoff(a,0,0,ins.a*8);
+            a64_ldr_slot(a,0,0,ins.a*8);
         } else if op == 0xfd0c {
             a64_mov_imm64(a,1,ins.u64_val2);
             a64_push_x22(a,1);
@@ -203,7 +203,7 @@ fn arm_store_initialize(a: A64Asm&, m: const wdec::Module&, entry: ArmStoreEntri
         a64_cmp(a,9,31,1,done);
         if m.start_func < m.imported_funcs {
             a64_ldr64_uoff(a,9,28,160);
-            a64_ldr64_uoff(a,9,9,m.start_func*8);
+            a64_ldr_slot(a,9,9,m.start_func*8);
             a64_ldr64_uoff(a,28,9,8);
             a64_ldr64_uoff(a,9,9,0);
             a64_emit(a,0xd63f0120);
@@ -239,7 +239,7 @@ fn arm_store_pointer(a: A64Asm&, slot: u32, offset: i64) {
     a.ro_refs.push(offset);
     a64_emit(a,0x90000001);
     a64_add_imm(a,true,1,1,0);
-    a64_str64_uoff(a,1,0,slot);
+    a64_str_slot(a,1,0,slot);
 }
 
 fn arm_store_finish(a: A64Asm&, plan: const StorePlan&, has_start: bool, metadata: i64, end: i64, init: i64,
@@ -313,17 +313,16 @@ fn arm_store_finish(a: A64Asm&, plan: const StorePlan&, has_start: bool, metadat
 // Do not admit code paths that depend on the standalone process layout
 // or a Store service not yet implemented for this architecture.
 fn arm_store_admit(m: const wdec::Module&) -> bool {
-    if m.imported_funcs+m.functions.len > 4096 ||
-        m.imported_funcs+m.imported_memories+m.imported_globals+m.imported_tables+m.imported_tags != m.imports.len ||
+    if m.imported_funcs+m.imported_memories+m.imported_globals+m.imported_tables+m.imported_tags != m.imports.len ||
         m.memories.len+m.imported_memories > 4096 || m.tables.len+m.imported_tables > 4096 ||
-        wdec::mod_total_tags(m) > 4096 || m.subtypes.len > 4096 { return false; }
+        wdec::mod_total_tags(m) > 4096 { return false; }
     for t,i in m.subtypes {
         if store_type_depth(m.subtypes,i) < 0 { return false; }
         if store_object_type(t.comp_kind) {
-            if t.len1 > 1024 { return false; }
+            if t.len1 > 4096 { return false; }
         } else if (t.comp_kind == wtype::CompositeKind.Cont && (!t.final_ || t.has_super)) ||
             (t.comp_kind != wtype::CompositeKind.Func &&
-            t.comp_kind != wtype::CompositeKind.Cont) || t.len1 > 64 || t.len2 > 64 { return false; }
+            t.comp_kind != wtype::CompositeKind.Cont) || t.len1 > 524288 || t.len2 > 524288 { return false; }
     }
     for ins in m.insns {
         let op = ins.opcode;
@@ -335,7 +334,8 @@ fn arm_store_admit(m: const wdec::Module&) -> bool {
         if (op >= 0xfb00 && op <= 0xfb13) || (op >= 0xfb1a && op <= 0xfb1e) || (op >= 0xfb20 && op <= 0xfb22) { continue; }
         if op <= 5 || op == 8 || op == 10 || op == 0x1f || (op >= 0x0b && op <= 0x15) || (op >= 0x1a && op <= 0x1c) ||
            (op >= 0x20 && op <= 0x26) || (op >= 0x28 && op <= 0xc4) ||
-           (op >= 0xd0 && op <= 0xd6) || (op >= 0xe0 && op <= 0xe6) || (op >= 0xfc08 && op <= 0xfc11) ||
+           (op >= 0xd0 && op <= 0xd6) || (op >= 0xe0 && op <= 0xe6) || (op >= 0xfc00 && op <= 0xfc11) ||
+           (op >= 0xfc13 && op <= 0xfc16) ||
            (op >= 0xfe00 && op <= 0xfe03) || (op >= 0xfe10 && op <= 0xfe4e) ||
            (op >= 0xfd00 && op <= 0xfdff) || (op >= 0xfa00 && op <= 0xfa13) { continue; }
         return false;
@@ -344,9 +344,18 @@ fn arm_store_admit(m: const wdec::Module&) -> bool {
 }
 
 fn arm_store_emit(eng: wrt::Engine&, profile: StoreProfile, elf: u8[>..]&, resident: bool) -> bool {
+    if !arm_store_admit(eng.pool) { return false; }
+    var wide = false;
+    if arm_store_pass(eng,profile,elf,resident,wide) { return true; }
+    // A forward target may only become known after a megabyte of code.
+    // Retry once with inverted conditions over full-range branches. Rebuild
+    // stack maps and debug ranges with the final PCs before writing the ELF.
+    return wide && elf.len == 0 && arm_store_pass(eng,profile,elf,resident,wide);
+}
+
+fn arm_store_pass(eng: wrt::Engine&, profile: StoreProfile, elf: u8[>..]&, resident: bool, wide: bool&) -> bool {
     let m = eng.pool;
-    if !arm_store_admit(m) { return false; }
-    var a = A64Asm { spectre: profile.spectre, store_memory: true, store_drop_base: store_drop_base(m), .. };
+    var a = A64Asm { spectre: profile.spectre, store_memory: true, long_forward: wide, store_drop_base: store_drop_base(m), .. };
     var plan = StorePlan { canon_count: eng.canonical_parents.len as u32, .. };
     plan.slots.append(eng.canonical_ids);
     if !encode_store_metadata(m,plan,a.rodata,false) { return false; }
@@ -415,7 +424,7 @@ fn arm_store_emit(eng: wrt::Engine&, profile: StoreProfile, elf: u8[>..]&, resid
     a64_add_imm(a,true,31,25,0);
     if a.store_mapped {
         a64_ldr64_uoff(a,9,28,144);
-        a64_ldr64_uoff(a,10,31,entry.frame-112);
+        a64_ldr_slot(a,10,31,entry.frame-112);
         a64_str64_uoff(a,10,9,64);
     }
     arm_store_restore(a,entry.frame);
@@ -432,7 +441,9 @@ fn arm_store_emit(eng: wrt::Engine&, profile: StoreProfile, elf: u8[>..]&, resid
     }
     let init = a.words.len*4;
     if !arm_store_initialize(a,m,entry) { return false; }
-    return arm_store_finish(a,plan,m.has_start,metadata,end,init,defs,hosts,exports,elf,resident,debug,profile.debug_info);
+    let ok = arm_store_finish(a,plan,m.has_start,metadata,end,init,defs,hosts,exports,elf,resident,debug,profile.debug_info);
+    wide = a.long_forward;
+    return ok;
 }
 
 fn arm_store_precompile(raw: const u8[:], profile: StoreProfile, out: u8[>..]&, error: u8[>..]&,

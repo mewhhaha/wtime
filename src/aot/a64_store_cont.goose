@@ -48,16 +48,16 @@ fn arm_cont_result(a: A64Asm&, m: const wdec::Module&, at: i64, count: i64, extr
     for i in count {
         let low = off;
         if m.val_types[at+i].kind == wtype::ValKind.V128 {
-            a64_ldr64_uoff(a,9,31,off+8);
+            a64_ldr_slot(a,9,31,off+8);
             a64_push_x22(a,9);
             off += 8;
         }
-        a64_ldr64_uoff(a,9,31,low);
+        a64_ldr_slot(a,9,31,low);
         a64_push_x22(a,9);
         off += 8;
     }
     if extra {
-        a64_ldr64_uoff(a,9,31,off);
+        a64_ldr_slot(a,9,31,off);
         a64_push_x22(a,9);
     }
 }
@@ -70,7 +70,7 @@ fn arm_cont_tag(a: A64Asm&, tag: u32, dst: u32) {
 fn arm_cont_call(a: A64Asm&, m: const wdec::Module&, ins: wdec::Instruction, frame: u32,
                  handler: i64, failed: i64, targets: const i64[:]) -> bool {
     let l = cont_layout(m,ins);
-    if l.words > 4096 || l.handle+l.inputs > 511 { return false; }
+    if l.words > 1048576 { return false; }
     let bytes = ((l.words*8+15)& -16) as u32;
     if bytes > 256 {
         a64_ldr64_uoff(a,9,28,40);
@@ -79,7 +79,7 @@ fn arm_cont_call(a: A64Asm&, m: const wdec::Module&, ins: wdec::Instruction, fra
         a64_get_sp(a,10);
         a64_cmp(a,10,9,3,a.traps[8]);
     }
-    a64_frame(a,bytes,true);
+    arm_store_frame(a,bytes);
     if l.handle != 0 {
         a64_ldr64_uoff(a,9,22,0);
         a64_str64_uoff(a,9,31,8);
@@ -91,27 +91,27 @@ fn arm_cont_call(a: A64Asm&, m: const wdec::Module&, ins: wdec::Instruction, fra
         for target,i in targets {
             let at = (24+i*16) as u32;
             arm_cont_tag(a,m.resume_handlers[ins.pool_start+i].tag,10);
-            a64_str64_uoff(a,10,31,at);
+            a64_str_slot(a,10,31,at);
             a64_mov_imm64(a,10,if target < 0 { 1 } else { 0 });
-            a64_str64_uoff(a,10,31,at+8);
+            a64_str_slot(a,10,31,at+8);
         }
     }
     var cursor = ((l.inputs+l.handle)*8) as u32;
     var dest = (l.first*8) as u32;
     if op == 0xe5 {
         a64_ldr64_uoff(a,9,22,8);
-        a64_str64_uoff(a,9,31,dest);
+        a64_str_slot(a,9,31,dest);
     }
     for i in l.n {
         let kind = m.val_types[l.at+i].kind;
         let size: u32 = if kind == wtype::ValKind.V128 { 16 } else { 8 };
         cursor -= size;
-        a64_ldr64_uoff(a,9,22,cursor);
+        a64_ldr_slot(a,9,22,cursor);
         if kind == wtype::ValKind.I32 || kind == wtype::ValKind.F32 { a64_mov_rr(a,false,9,9); }
-        a64_str64_uoff(a,9,31,dest);
+        a64_str_slot(a,9,31,dest);
         if size == 16 {
-            a64_ldr64_uoff(a,9,22,cursor+8);
-            a64_str64_uoff(a,9,31,dest+8);
+            a64_ldr_slot(a,9,22,cursor+8);
+            a64_str_slot(a,9,31,dest+8);
         }
         dest += size;
     }

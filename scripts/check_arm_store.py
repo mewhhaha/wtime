@@ -141,6 +141,123 @@ def extra_managed(root):
         (elem (i32.const 0) $a $b $c)
         (func (export "call") (param i32) (result i32)
           (call_indirect (type $base) (local.get 0))))"""
+    # Cross the unscaled 4 KiB add, 32 KiB X-register load, and 64 KiB
+    # Q-register save ranges in a single guest -> host -> guest round trip.
+    count = 2049
+    types = " ".join(["v128"] * count)
+    gets = " ".join(f"local.get {i}" for i in range(count))
+    yield "large_signature", """fn large_signature() {
+        use wtime_aot_host::{Func, FuncType, Error};
+        let engine = default_engine();
+        let module = load(&engine, "large_signature");
+        let mut store = Store::new(&engine, ());
+        let n = COUNT;
+        let ty = FuncType::new(&engine, (0..n).map(|_| ValType::V128), (0..n).map(|_| ValType::V128));
+        let callback = Func::new(&mut store, ty, |_, args, results| {
+            if matches!(args[0], Val::V128(0)) { return Err(Error::msg("host trap")); }
+            results.copy_from_slice(args);
+            results.reverse();
+            Ok(())
+        });
+        let mut linker = Linker::new(&engine);
+        linker.define(&store, "host", "reverse", callback).unwrap();
+        let inst = linker.instantiate(&mut store, &module).unwrap();
+        let f = inst.get_func(&mut store, "reverse").unwrap();
+        let mut results = vec![Val::V128(0); n];
+        let mut args = vec![Val::V128(0); n];
+        assert!(f.call(&mut store, &args, &mut results).is_err());
+        let bits = |i| ((i as u128 + 1) << 72) | (i as u128);
+        for (i, v) in args.iter_mut().enumerate() { *v = Val::V128(bits(i)); }
+        f.call(&mut store, &args, &mut results).unwrap();
+        for (i, v) in results.into_iter().rev().enumerate() {
+            assert!(matches!(v, Val::V128(b) if b == bits(i)), "slot {}", i);
+        }
+    }""".replace("COUNT", str(count)), f"""(module
+        (type $sig (func (param {types}) (result {types})))
+        (import "host" "reverse" (func $reverse (type $sig)))
+        (func (export "reverse") (type $sig) {gets} call $reverse))"""
+    # Keep the canonical function type beyond the 12-bit slot range and
+    # put the trap landings beyond the reach of a conditional branch.
+    yield "large_indices", """fn large_indices() {
+        let engine = default_engine();
+        let module = load(&engine, "large_indices");
+        let mut store = Store::new(&engine, ());
+        let inst = Instance::new(&mut store, &module, &[]).unwrap();
+        let first = inst.get_typed_func::<i32,i32>(&mut store,"first").unwrap();
+        assert!(first.call(&mut store,1).is_err());
+        assert_eq!(first.call(&mut store,0).unwrap(),77);
+    }""", f"""(module
+        (rec {"(type (struct))" * 4096})
+        (type $sig (func (result i32)))
+        (type $big (struct {"(field i32)" * 4096}))
+        (table 1 funcref)
+        (elem (i32.const 0) $end)
+        (func (export "first") (param i32) (result i32)
+          local.get 0 return_call_indirect (type $sig))
+        {"(func)" * 8192}
+        (func $end (type $sig)
+          (i32.add (i32.const 77) (struct.get $big 4095 (struct.new_default $big)))))"""
+    n = 4097
+    yield "large_continuation", """fn large_continuation() {
+        let engine = default_engine();
+        let module = load(&engine, "large_continuation");
+        let mut store = Store::new(&engine, ());
+        let inst = Instance::new(&mut store, &module, &[]).unwrap();
+        let f = inst.get_typed_func::<(), i64>(&mut store, "f").unwrap();
+        assert_eq!(f.call(&mut store, ()).unwrap(), 4098);
+    }""", f"""(module
+        (type $signature (func (param {"i64 " * n}) (result i64)))
+        (type $k (cont $signature))
+        (func $work (type $signature) local.get 0 local.get {n-1} i64.add)
+        (elem declare func $work)
+        (func (export "f") (result i64)
+          {" ".join(f"i64.const {i+1}" for i in range(n))}
+          ref.func $work cont.new $k resume $k))"""
+    yield "numeric_edges", """fn numeric_edges() {
+        let engine = default_engine();
+        let module = load(&engine, "numeric_edges");
+        let mut store = Store::new(&engine, ());
+        let inst = Instance::new(&mut store, &module, &[]).unwrap();
+        macro_rules! saturate {
+            ($name:literal, $float:ty, $int:ty, $lo:expr, $hi:expr) => {{
+                let f = inst.get_typed_func::<$float, $int>(&mut store, $name).unwrap();
+                for (n, expected) in [(<$float>::NAN, 0), (<$float>::NEG_INFINITY, $lo),
+                                      (<$float>::INFINITY, $hi), (32.75, 32)] {
+                    assert_eq!(f.call(&mut store, n).unwrap(), expected, "{}", $name);
+                }
+            }}
+        }
+        saturate!("ss", f32, i32, i32::MIN, i32::MAX);
+        saturate!("su", f32, i32, 0, -1);
+        saturate!("ds", f64, i32, i32::MIN, i32::MAX);
+        saturate!("du", f64, i32, 0, -1);
+        saturate!("sls", f32, i64, i64::MIN, i64::MAX);
+        saturate!("slu", f32, i64, 0, -1);
+        saturate!("dls", f64, i64, i64::MIN, i64::MAX);
+        saturate!("dlu", f64, i64, 0, -1);
+        let add = inst.get_typed_func::<(i64,i64,i64,i64),(i64,i64)>(&mut store,"add").unwrap();
+        let sub = inst.get_typed_func::<(i64,i64,i64,i64),(i64,i64)>(&mut store,"sub").unwrap();
+        let mul_s = inst.get_typed_func::<(i64,i64),(i64,i64)>(&mut store,"mul_s").unwrap();
+        let mul_u = inst.get_typed_func::<(i64,i64),(i64,i64)>(&mut store,"mul_u").unwrap();
+        assert_eq!(add.call(&mut store,(-1,4,1,7)).unwrap(), (0,12));
+        assert_eq!(sub.call(&mut store,(0,4,1,7)).unwrap(), (-1,-4));
+        assert_eq!(mul_s.call(&mut store,(-3,4)).unwrap(), (-12,-1));
+        assert_eq!(mul_u.call(&mut store,(-3,4)).unwrap(), (-12,3));
+    }""", r"""(module
+        (func (export "ss") (param f32) (result i32) local.get 0 i32.trunc_sat_f32_s)
+        (func (export "su") (param f32) (result i32) local.get 0 i32.trunc_sat_f32_u)
+        (func (export "ds") (param f64) (result i32) local.get 0 i32.trunc_sat_f64_s)
+        (func (export "du") (param f64) (result i32) local.get 0 i32.trunc_sat_f64_u)
+        (func (export "sls") (param f32) (result i64) local.get 0 i64.trunc_sat_f32_s)
+        (func (export "slu") (param f32) (result i64) local.get 0 i64.trunc_sat_f32_u)
+        (func (export "dls") (param f64) (result i64) local.get 0 i64.trunc_sat_f64_s)
+        (func (export "dlu") (param f64) (result i64) local.get 0 i64.trunc_sat_f64_u)
+        (func (export "add") (param i64 i64 i64 i64) (result i64 i64)
+          local.get 0 local.get 1 local.get 2 local.get 3 i64.add128)
+        (func (export "sub") (param i64 i64 i64 i64) (result i64 i64)
+          local.get 0 local.get 1 local.get 2 local.get 3 i64.sub128)
+        (func (export "mul_s") (param i64 i64) (result i64 i64) local.get 0 local.get 1 i64.mul_wide_s)
+        (func (export "mul_u") (param i64 i64) (result i64 i64) local.get 0 local.get 1 i64.mul_wide_u))"""
     yield "init_segments", """fn init_segments() {
         let engine = default_engine();
         let module = load(&engine,"init_segments");
@@ -661,7 +778,7 @@ def prepare(compiler, reference, folder, conf):
             descriptor_guests(reference,folder)
         elif name == "plain":
             assert src.is_file()
-        elif name in MANAGED or name in ("init_segments", "indirect_gc", "indirect_subtype"):
+        elif name in MANAGED or name in ("init_segments", "indirect_gc", "indirect_subtype", "numeric_edges", "large_indices", "large_continuation"):
             wat_file = src.with_suffix(".wat")
             wat_file.write_text(wat)
             subprocess.run([conf, "encode", wat_file, "-o", src], check=True)

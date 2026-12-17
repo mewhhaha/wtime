@@ -2543,8 +2543,12 @@ versions. Use only trusted outputs from the same build for this step.
 The [ARM64 Store compiler](../src/aot/a64_store.goose) emits a core
 module image for Linux ARM64 or Apple Silicon. It shares the metadata and
 ELF writer with x64. The virtual mappings are separated for hosts with
-4, 16 or 64 KiB pages. Public entry points accept up to 64 arguments
-and 64 results. Integers and function references use the general register bank.
+4, 16 or 64 KiB pages. Linux ARM64 executables and shared objects
+also use 64 KiB segment alignment, with compact file offsets. The
+[page layout check](../scripts/check_store_targets.py) verifies congruent
+file and virtual addresses and separate virtual pages for each mapping
+at all three page sizes. The execution tests use the runner's kernel
+page size. Integers and function references use the general register bank.
 Typed function references use the same stable Store descriptors as
 plain funcref values, including in global initializers. Integers and floating-point or vector values use
 independent banks of eight registers. Extra arguments go on the caller's
@@ -2564,7 +2568,7 @@ short-guard case omits the x64 JNE sequence check. An additional variant
 of the Unix guard test uses 2,500 i64 locals in each recursive frame.
 
 These tests use the Rust loader, stack recovery, typed calls and callbacks.
-The adapter runs 42 cases with each producer, including a nine-vector
+The adapter runs 46 cases with each producer, including a nine-vector
 callback, 25 mixed values across an indirect call and Store memory budget
 checks with private and shared imports. Build `wtime-conformance` before
 `--prepare` to encode the managed modules. The 13 additional cases in
@@ -2604,9 +2608,20 @@ branches, the trap from a failed non-null assertion and a successful
 call after the trap. The scalar exception adapter checks linked tag identity, a host
 throw, host inspection of an uncaught guest payload and a second successful
 call. The managed test also passes a box across the module boundary.
-Remaining compiler limits include descriptor types, non-final function
-types, segment-backed array creation and initialization, and signatures
-with more than 64 parameters or results.
+The numeric comparison covers all eight saturating float-to-integer
+conversions plus 128-bit carry, borrow and both wide products. The
+large-signature comparison sends 2,049 vectors through a guest and a host
+callback, checks recovery after a host trap and verifies both halves of
+every reversed vector. A second guest resumes a continuation with 4,097
+arguments. Stack allocation probes each intervening page on these paths.
+
+A larger module exercises a tail call beyond function index 8,192, a
+4,096-field struct and a conditional branch over more than 1 MiB of
+generated code. If a forward branch exceeds its range the compiler emits
+the module again, including its stack maps and debug ranges, using the
+inverse condition followed by a full-range branch. Non-final continuation
+types and casts targeting an indexed continuation remain outside this
+comparison.
 
 The `debug` option on the ARM64 test compiler enables Store debug info.
 The original Rust `wave2_runtime` test checks the two DWARF sections,
@@ -2623,6 +2638,22 @@ and invoke the exported function before and after two traps. A second
 module checks the return value and the stored bytes for every RMW width.
 The compiler uses exclusive load and store pairs for updates and delegates
 wait and notify to the owning Store.
+
+#### Linux ARM64 command-line tools
+
+Cross-compile on Linux x64 and copy the launchers and their adjacent
+`.host.elf` files to Linux ARM64. The CLI uses the bounded Linux reader
+and handles a closed stdout pipe. The interpreter uses the same Preview 1
+directory operations as the ARM64 Store host. To compare on the target,
+use native Rust reference binaries and the five guest binaries prepared
+from [the Preview 1 fixtures](../tests/fixtures/native-wasi).
+
+```sh
+python3 -B scripts/build.py --backend aarch64 --target wtime-cli --target wtime-wasi --out-dir images
+# On Linux ARM64
+python3 -B scripts/check_cli.py reference/target/debug --build images
+python3 -B scripts/check_native_wasi.py reference/tools/wtime-wasi-host/target/debug/wtime-wasi-run images/wtime-wasi images
+```
 
 #### ARM64 Preview 1 commands
 

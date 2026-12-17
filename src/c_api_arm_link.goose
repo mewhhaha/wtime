@@ -112,7 +112,7 @@ fn main() {
         waot::arm_c_wrapper(a,ty.len1,ty.len2 == 1,enter,labels[ex.index],leave,fault);
     }
     syms[syms.len-1].size = (a.words.len as u64)*4-syms[syms.len-1].code_off;
-    if !waot::a64_patch(a) { print("ARM64 relocation out of range"); exit(1); }
+    if !waot::a64_patch(a,false,0,waot::ELF_ARM_GAP) { print("ARM64 relocation out of range"); exit(1); }
     var code: u8[>..] = [];
     for word in a.words { binary::write_u32le(code,word); }
     var out: u8[>..] = [];
