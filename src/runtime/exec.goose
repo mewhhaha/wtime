@@ -1024,18 +1024,26 @@ fn invoke_host_body<H>(eng: const Engine&, s: Store&, fi0: FuncInst, start_stack
 // no block parameters or values below these call arguments. Every active
 // label therefore has the same stack height. Resume at the instruction
 // after each call, including any local.set folded into the register op.
-fn restore_callers(eng: Engine&, s: Store&, inst: i64, depth: i64, base: i64) -> wtype::Error {
+fn restore_callers(eng: Engine&, s: Store&, inst: i64, cursor: FastCursor, base: i64) -> wtype::Error {
+    let depth = cursor.csp;
+    let pending = eng.fast_code[cursor.ip];
+    let retry = (pending & 255) == FOP_CALL_INDIRECT;
     let mod_id = s.instances[inst].mod_id;
     let me = eng.modules[mod_id];
     s.stack.resize(base,wtype::Value {});
-    for d in depth {
-        let ret = s.fast_ret_ip[d];
-        let saved = eng.fast_calls.get(ret as u64);
-        assert(saved);
-        let site: i64 = saved;
+    for d in 0..depth+(if retry { 1 } else { 0 }) {
+        let ret = if d == depth { cursor.ip+1 } else { s.fast_ret_ip[d] };
+        let word = eng.fast_code[ret-1];
+        var site: i64 = 0;
+        if (word & 255) == FOP_CALL_INDIRECT { site = (word >> 44) as i64; }
+        else {
+            let saved = eng.fast_calls.get(ret as u64);
+            assert(saved);
+            site = saved;
+        }
         let bi = fast_body_at(eng,ret-1);
         let addr = store_inst_func(s,inst,(bi-me.bodies_start+me.imported_funcs) as u32);
-        let fp = s.fast_ret_fp[d];
+        let fp = if d == depth { cursor.fp } else { s.fast_ret_fp[d] };
         let st = eng_subtype(eng,mod_id,s.funcs[addr].type_idx);
         for i in st.len1 {
             var v = wtype::val_default(eng.pool.val_types[st.start1+i]);
@@ -1048,6 +1056,7 @@ fn restore_callers(eng: Engine&, s: Store&, inst: i64, depth: i64, base: i64) ->
         let locals = s.frames[fi].locals_base;
         for i in st.len1..s.frames[fi].locals_count { s.locals[locals+i].lo = s.fast_regs[fp+i]; }
         s.frames[fi].ip = site+1;
+        if d < depth { s.frames[fi].fast_return = ret; }
         ensure_controls(eng,bi);
         var ip = s.frames[fi].entry_ip;
         while ip < site {
@@ -1064,12 +1073,33 @@ fn restore_callers(eng: Engine&, s: Store&, inst: i64, depth: i64, base: i64) ->
         }
     }
 
+    // A table target can change between calls. Recreate just the pending
+    // instruction's operands and let normal dispatch perform the full call.
+    if retry {
+        let ip = (pending >> 44) as i64;
+        s.frames[s.frames.len-1].ip = ip;
+        let ins = eng.pool.insns[ip];
+        let st = eng_subtype(eng,mod_id,ins.a);
+        let arg = cursor.fp+(((pending >> 20) & 4095) as i64);
+        for i in st.len1 {
+            var v = wtype::val_default(eng.pool.val_types[st.start1+i]);
+            v.lo = s.fast_regs[arg+i];
+            s.stack.push(v);
+        }
+        let selector = s.fast_regs[cursor.fp+(((pending >> 32) & 4095) as i64)];
+        let table = store_inst_table(s,inst,ins.b);
+        s.stack.push(if s.tables[table].ty.index_type == wtype::IndexType.I64 {
+            wtype::val_u64(selector)
+        } else { wtype::val_u32(selector as! u32) });
+        return wtype::err_ok();
+    }
+
     // Only the guarded leaf can restart. It has not made visible writes
     // and its original arguments still live in its caller's registers.
     let ret = s.fast_ret_ip[depth-1];
     let word = eng.fast_code[ret-1];
     let arg = s.fast_ret_fp[depth-1]+(((word >> 20) & 4095) as i64);
-    let callee = ((word >> 44) & 0xFFFFF) as i64;
+    let callee = fast_body_at(eng,cursor.ip);
     let addr = store_inst_func(s,inst,(callee-me.bodies_start+me.imported_funcs) as u32);
     let st = eng_subtype(eng,mod_id,s.funcs[addr].type_idx);
     for i in st.len1 {
@@ -1083,11 +1113,11 @@ fn restore_callers(eng: Engine&, s: Store&, inst: i64, depth: i64, base: i64) ->
 fn fast_guest(eng: Engine&, s: Store&, inst: i64, entry: FastEntry, base: i64) -> RunOutcome,bool {
     var cursor = FastCursor { ip: entry.ip, .. };
     let out,handled = fast_slice(eng,s,inst,entry.bi,cursor,entry.wide);
-    if handled || cursor.csp == 0 { return out,handled; }
+    if handled || (cursor.csp == 0 && (eng.fast_code[cursor.ip] & 255) == FOP_DEFER_CALL) { return out,handled; }
     let frames = s.frames.len;
     let labels = s.labels.len;
     let locals = s.locals.len;
-    let err = restore_callers(eng,s,inst,cursor.csp,base);
+    let err = restore_callers(eng,s,inst,cursor,base);
     if !wtype::err_is_ok(err) {
         s.frames.resize(frames,CallFrame {});
         s.labels.resize(labels,LabelFrame {});
@@ -2266,6 +2296,67 @@ fn exec_gc(eng: Engine&, s: Store&, fi_idx: i64, ins: wdec::Instruction) -> wtyp
 
 // Run until the invocation completes or its scheduler needs the stacks.
 // A zero quantum is the normal uninterrupted invocation path.
+fn finish_fast_call(s: Store&, out: RunOutcome, base: i64) -> wtype::Error {
+    s.stack.resize(base,wtype::Value {});
+    if out.kind == OutcomeKind.Returned {
+        if out.results_len == 1 { s.stack.push(s.last_results.pop()); }
+        else if out.results_len > 1 {
+            for i in out.results_len { s.stack.push(s.last_results[out.results_start+i]); }
+            s.last_results.resize(out.results_start,wtype::Value {});
+        }
+    }
+    return out.err;
+}
+
+// Restorable calls have no live operands below their arguments. Once a
+// slow callee returns, locals and its result span are the complete state
+// at the saved register PC, even when local.set was folded into the call.
+fn resume_fast_caller(eng: Engine&, s: Store&, f: CallFrame) -> bool,wtype::Error {
+    let bi = frame_body(eng,s,f);
+    let ret = f.fast_return;
+    if f.is_cont_root || ret <= 0 || ret >= eng.fast_code.len || eng.fast_fns[bi].entry < 0 ||
+        fast_body_at(eng,ret-1) != bi || s.fast_regs.len < 512 || s.fast_ret_ip.len == 0 {
+        return false,wtype::err_ok();
+    }
+    let wide,ok = fast_memory(eng.fast_fns[bi].uses_memory,s,f.inst_id);
+    if !ok { return false,wtype::err_ok(); }
+    let word = eng.fast_code[ret-1];
+    let dst = ((word >> 8) & 4095) as i64;
+    let count = s.stack.len-f.stack_base;
+    if (word & 255) == FOP_CALL_INDIRECT {
+        if (word >> 44) as i64 != f.ip-1 { return false,wtype::err_ok(); }
+    } else {
+        let site = eng.fast_calls.get(ret as u64);
+        if !site || site != f.ip-1 { return false,wtype::err_ok(); }
+    }
+    if count > 0 && dst+count > eng.fast_fns[bi].nregs { return false,wtype::err_ok(); }
+    for i in f.locals_count { s.fast_regs[i] = s.locals[f.locals_base+i].lo; }
+    for i in f.stack_base..s.stack.len { s.fast_regs[dst+i-f.stack_base] = s.stack[i].lo; }
+    let _ = s.frames.pop();
+    s.locals.resize(f.locals_base,wtype::Value {});
+    s.labels.resize(f.labels_base,LabelFrame {});
+    s.stack.resize(f.stack_base,wtype::Value {});
+    let entry = FastEntry { bi: bi, ip: ret, wide: wide };
+    let out,ran = fast_guest(eng,s,f.inst_id,entry,f.stack_base);
+    if !ran { return true,wtype::err_ok(); }
+    return true,finish_fast_call(s,out,f.stack_base);
+}
+
+fn fail_frames(s: Store&, step_err: wtype::Error, start_stack: i64, start_frames: i64, start_locals: i64, start_labels: i64) -> RunOutcome {
+    if step_err.kind == wtype::ErrorKind.Trap || (s.budget_active && step_err.kind == wtype::ErrorKind.ResourceLimit) {
+        var depth = s.frames.len;
+        while depth > start_frames {
+            depth -= 1;
+            record_trap_frame(s,s.funcs[s.frames[depth].func_addr]);
+        }
+    }
+    s.frames.resize(start_frames, CallFrame {});
+    s.locals.resize(start_locals, wtype::Value {});
+    s.labels.resize(start_labels, LabelFrame {});
+    s.stack.resize(start_stack, wtype::Value {});
+    return RunOutcome { kind: OutcomeKind.Error, err: step_err, .. };
+}
+
 fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames: i64, start_locals: i64, start_labels: i64) -> RunOutcome {
     var event = RunOutcome {};
     var caps = CaptureCaps {};
@@ -2341,6 +2432,15 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
             }
         }
         let fi_idx = s.frames.len - 1;
+        if s.frames[fi_idx].fast_return >= 0 {
+            let frame = s.frames[fi_idx];
+            s.frames[fi_idx].fast_return = -1;
+            if quantum == 0 && !s.budget_active && !s.fuel_active && !s.cursor_request.pending && s.perf == null {
+                let resumed,err = resume_fast_caller(eng,s,frame);
+                if !wtype::err_is_ok(err) { return fail_frames(s,err,start_stack,start_frames,start_locals,start_labels); }
+                if resumed { continue; }
+            }
+        }
         var tail = LoweredOp {};
         var step_err = wtype::err_ok();
         if quantum == 0 && !s.budget_active && !s.cursor_request.pending && s.perf == null && s.frames[fi_idx].entry_ip >= 0 {
@@ -2578,11 +2678,7 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
                             let out,ran = fast_guest(eng,s,cfi.inst_id,entry,arg_start);
                             handled = ran || s.frames.len > fi_idx+1;
                             if ran {
-                                step_err = out.err;
-                                s.stack.resize(arg_start,wtype::Value {});
-                                if out.kind == OutcomeKind.Returned && out.results_len == 1 {
-                                    s.stack.push(s.last_results.pop());
-                                }
+                                step_err = finish_fast_call(s,out,arg_start);
                             }
                         }
                     }
@@ -3176,18 +3272,7 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
             return event;
         }
         if !wtype::err_is_ok(step_err) {
-            if step_err.kind == wtype::ErrorKind.Trap || (s.budget_active && step_err.kind == wtype::ErrorKind.ResourceLimit) {
-                var depth = s.frames.len;
-                while depth > start_frames {
-                    depth -= 1;
-                    record_trap_frame(s,s.funcs[s.frames[depth].func_addr]);
-                }
-            }
-            s.frames.resize(start_frames, CallFrame {});
-            s.locals.resize(start_locals, wtype::Value {});
-            s.labels.resize(start_labels, LabelFrame {});
-            s.stack.resize(start_stack, wtype::Value {});
-            return RunOutcome { kind: OutcomeKind.Error, err: step_err, .. };
+            return fail_frames(s,step_err,start_stack,start_frames,start_locals,start_labels);
         }
     }
 

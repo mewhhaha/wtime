@@ -721,6 +721,68 @@ fn sparse_register_calls() {
 // write stores three adjacent words. read returns first - second + third.
 // alias replaces the address local with the second word. mixed reads
 // the third word from a different memory at the same offset.
+fn register_results() {
+    var pool = wdec::Module {};
+    var eng = wrt::Engine { pool: pool, .. };
+    let _ = wrt::engine_init(eng,wtype::config_all_phase3());
+    var s = wrt::Store {};
+    wrt::store_init(s,eng);
+    // run calls pick, which increments writes and consumes the pair at
+    // table[input] as 10*first+second. The last two targets are a guarded
+    // call and a null. six forwards a mixed tuple across a conditional exit.
+    let bytes: u8[307] = [0,97,115,109,1,0,0,0,1,22,3,96,1,127,2,127,127,96,1,127,1,127,96,1,127,6,127,126,125,124,127,127,
+        3,13,12,0,0,0,1,0,1,1,2,2,2,1,1,4,4,1,112,0,6,5,3,1,0,17,6,6,1,127,1,65,
+        0,11,7,53,7,5,116,97,98,108,101,1,0,6,119,114,105,116,101,115,3,0,3,114,117,110,0,6,3,115,105,120,
+        0,8,6,110,101,115,116,101,100,0,9,4,99,111,112,121,0,10,4,108,97,115,116,0,11,9,11,1,0,65,0,11,
+        5,0,1,2,3,4,10,170,1,12,6,0,32,0,65,3,11,6,0,32,0,65,5,11,6,0,32,0,63,0,11,4,
+        0,32,0,11,16,0,32,0,4,64,32,0,16,2,15,11,65,1,65,2,11,30,1,2,127,35,0,65,1,106,36,0,
+        65,8,32,0,17,0,0,33,2,33,1,32,1,65,10,108,32,2,106,11,9,0,32,0,16,5,65,1,106,11,31,0,
+        65,127,66,126,67,0,0,192,63,68,0,0,0,0,0,0,0,128,65,4,65,5,32,0,13,0,65,1,106,11,6,0,
+        32,0,16,7,11,9,0,63,0,26,32,0,16,8,11,27,0,65,0,65,129,132,140,32,54,2,0,32,0,65,0,65,
+        3,252,10,0,0,65,0,40,2,0,11,7,0,32,0,45,0,0,11];
+    let m = compile(eng,bytes);
+    let inst = instantiate(eng,s,m);
+    let n,_ = wrt::store_instance_export(s,inst,"writes");
+    let table,_ = wrt::store_instance_export(s,inst,"table");
+    fn call(name: const u8[:], input: i32) -> wrt::RunOutcome {
+        let f,_ = wrt::store_instance_export(s,inst,name);
+        return wrt::invoke_func(eng,s,f.addr,[wtype::val_i32(input)]);
+    }
+    fn verify(name: const u8[:], input: i32, expected: i32) {
+        let out = call(name,input);
+        check(out.kind == wrt::OutcomeKind.Returned && s.last_results[out.results_start] == wtype::val_i32(expected),name);
+    }
+    verify("run",0,84);
+    check(eng.fast_fns[6].entry >= 0 && eng.fast_fns[5].entry >= 0 && eng.fast_fns[0].entry >= 0,"register indirect call");
+    let replacement,_ = wrt::table_get(s,table.addr,1);
+    let err = wrt::table_set(s,table.addr,0,replacement);
+    check(wtype::err_is_ok(err),"replace table slot");
+    verify("run",0,86);
+    verify("run",2,98);
+    verify("run",4,98);
+    check(eng.fast_fns[4].may_defer && eng.fast_fns[4].entry >= 0,"guarded indirect target");
+    check(call("run",3).err.trap_code == wtype::TrapCode.IndirectCallTypeMismatch,"signature mismatch");
+    check(call("run",5).err.trap_code == wtype::TrapCode.NullReference,"null table slot");
+    check(call("run",-1).err.trap_code == wtype::TrapCode.TableOutOfBounds,"unsigned selector");
+    check(s.globals[n.addr].val == wtype::val_i32(7),"never replay a write before an indirect call");
+    fn tuple(name: const u8[:], input: i32) {
+        let out = call(name,input);
+        let i = out.results_start;
+        check(out.kind == wrt::OutcomeKind.Returned && out.results_len == 6 &&
+            s.last_results[i] == wtype::val_i32(-1) && s.last_results[i+1] == wtype::val_i64(-2) &&
+            s.last_results[i+2] == wtype::val_f32_bits(0x3fc00000) &&
+            s.last_results[i+3] == wtype::val_f64_bits(0x8000000000000000) &&
+            s.last_results[i+4] == wtype::val_i32(4) && s.last_results[i+5] == wtype::val_i32(6-input),name);
+    }
+    tuple("six",1);
+    tuple("nested",0);
+    check(eng.fast_fns[8].entry >= 0 && eng.fast_fns[9].entry < 0,"mixed register and interpreted results");
+    verify("copy",1,0x03020101);
+    check(eng.fast_fns[10].entry >= 0,"register bulk copy");
+    check(call("copy",17*65536-2).err.trap_code == wtype::TrapCode.MemoryOutOfBounds,"check whole copy");
+    verify("last",17*65536-2,0);
+}
+
 fn register_recovery() {
     var pool = wdec::Module {};
     var eng = wrt::Engine { pool: pool, .. };
@@ -810,6 +872,7 @@ fn sparse_field_transfers() {
 }
 
 fn main() {
+    register_results();
     register_recovery();
     sparse_field_transfers();
     sparse_register_calls();

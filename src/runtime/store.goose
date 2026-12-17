@@ -28,8 +28,8 @@ fn register_body(eng: Engine&, body: wdec::FunctionBodyRec) {
     var has_entry_tail = false;
     for ip in body.insns_start..body.insns_start+body.insns_len {
         let op = eng.pool.insns[ip].opcode;
-        if op == 0x0E { register_candidate = true; }
-        if op == 0x03 || op == 0x10 { register_candidate = true; break; }
+        if op == 0x0E || op == 0xfc0a { register_candidate = true; }
+        if op == 0x03 || op == 0x10 || op == 0x11 { register_candidate = true; break; }
         if op == 0x12 || op == 0x15 { has_entry_tail = true; }
     }
     var i32_locals = body.locals_len > 0;
@@ -573,6 +573,7 @@ struct ContRec {
 }
 
 struct CallFrame {
+    fast_return: i64 = -1, // restored caller awaiting results at a register return PC
     label_capacity: i64 = 0,
     paused_caps: CaptureCaps = CaptureCaps {},
     func_addr: u32 = 0,
@@ -1405,6 +1406,27 @@ fn bulk_committed(s: Store&, done: u64) {
     }
 }
 
+// Bulk copies often move short records between resident sparse pages.
+// Resolve both pages once. Preserve lazy allocation for absent pages and
+// leave crossings, host views and flat memory to the byte accessors.
+fn copy_resident(s: Store&, dest: u32, dst: u64, source: u32, src: u64, count: u64) -> bool {
+    if s.mems[dest].is_flat0 || s.mems[source].is_flat0 ||
+        s.mems[dest].view_base != 0 || s.mems[source].view_base != 0 ||
+        (dst & 65535)+count > MEM_CHUNK_SIZE || (src & 65535)+count > MEM_CHUNK_SIZE { return false; }
+    let from = mem_find_chunk(s,source,src >> MEM_CHUNK_SHIFT);
+    let to = mem_find_chunk(s,dest,dst >> MEM_CHUNK_SHIFT);
+    if from < 0 || to < 0 { return false; }
+    let a = from + ((src & 65535) as i64);
+    let b = to + ((dst & 65535) as i64);
+    if b > a && b-a < (count as i64) {
+        var i = count as i64;
+        while i > 0 { i -= 1; s.mem_chunks[b+i] = s.mem_chunks[a+i]; }
+    } else {
+        for i in count as i64 { s.mem_chunks[b+i] = s.mem_chunks[a+i]; }
+    }
+    return true;
+}
+
 fn mem_copy(s: Store&, dest: u32, dst: u64, source: u32, src: u64, n: u64) -> wtype::Error {
     if !mem_check_range(s,dest,dst,n) || !mem_check_range(s,source,src,n) {
         return wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds,"out of bounds");
@@ -1430,12 +1452,14 @@ fn mem_copy(s: Store&, dest: u32, dst: u64, source: u32, src: u64, n: u64) -> wt
         } else {
             let counters = s.perf;
             if counters { counter_add(counters.bulk_slice_chunks,1); }
-            var j: u64 = 0;
-            while j < count {
-                let i = if dst > src { n - done - j - 1 } else { done + j };
-                let b = mem_read_u8(s,source,src + i);
-                mem_write_u8(s,dest,dst + i,b);
-                j += 1;
+            if !copy_resident(s,dest,dst+start,source,src+start,count) {
+                var j: u64 = 0;
+                while j < count {
+                    let i = if dst > src { n - done - j - 1 } else { done + j };
+                    let b = mem_read_u8(s,source,src + i);
+                    mem_write_u8(s,dest,dst + i,b);
+                    j += 1;
+                }
             }
         }
         done += count;

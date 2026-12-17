@@ -88,6 +88,9 @@ let FOP_GLOBAL_SET: u8 = 68;
 let FOP_BR_TABLE: u8 = 69;
 let FOP_UNREACHABLE: u8 = 70;
 let FOP_DEFER_CALL: u8 = 71;
+let FOP_RET_MANY: u8 = 72; // a=first result register, b=count
+let FOP_CALL_INDIRECT: u8 = 73; // a=destination, b=arguments, c=selector, aux=source PC
+let FOP_MEMORY_COPY: u8 = 74; // a=destination, b=source, c=length, memory zero
 
 // Cache module indices only. The same code may run against several
 // instances with distinct local globals or aliased imports.
@@ -275,7 +278,7 @@ fn fast_compile_body(
 
     let tidx = eng.pool.functions[me.functions_start + local_bi];
     let st = eng.pool.subtypes[me.subtypes_start + (tidx as i64)];
-    if st.len2 > 1 {
+    if st.len1+st.len2+eng.pool.bodies[g_bi].locals_len > 256 {
         eng.fast_fns[g_bi].entry = -2;
         return false;
     }
@@ -284,8 +287,8 @@ fn fast_compile_body(
         if !ok { eng.fast_fns[g_bi].entry = -2; return false; }
     }
     var res_kind: u8 = 0;
-    if st.len2 == 1 {
-        let rk, ok = fast_val_kind_ok(eng.pool.val_types[st.start2]);
+    for i in st.len2 {
+        let rk, ok = fast_val_kind_ok(eng.pool.val_types[st.start2+i]);
         if !ok { eng.fast_fns[g_bi].entry = -2; return false; }
         res_kind = rk;
     }
@@ -296,11 +299,12 @@ fn fast_compile_body(
         if !ok { eng.fast_fns[g_bi].entry = -2; return false; }
     }
     let total_locs = st.len1 + body.locals_len;
-    if total_locs > 256 || total_locs > local_slot_limit(eng.config.limits) {
+    if total_locs > local_slot_limit(eng.config.limits) {
         eng.fast_fns[g_bi].entry = -2;
         return false;
     }
 
+    eng.fast_fns[g_bi].may_defer = false;
     let code_start = eng.fast_code.len;
     let max_regs,uses_memory = fast_lower(eng,me,g_bi,total_locs,st.len2,body.insns_start,
         body.insns_start+body.insns_len,false,call_patches);
@@ -310,7 +314,6 @@ fn fast_compile_body(
     }
     eng.fast_body_order.push(g_bi);
     eng.fast_fns[g_bi].entry = code_start;
-    eng.fast_fns[g_bi].may_defer = false;
     eng.fast_fns[g_bi].uses_memory = uses_memory;
     eng.fast_fns[g_bi].nregs = if max_regs < 1 { 1 } else { max_regs };
     eng.fast_fns[g_bi].nparams = st.len1;
@@ -345,6 +348,15 @@ fn fast_label_reg(blk: LowerBlock) -> i64 {
     return if blk.opcode == 0x03 { -1 } else { blk.res_reg };
 }
 
+// Label results have a private span, separate from locals and scratch
+// registers. A conditional branch must leave the fallthrough stack intact.
+fn fast_label_values(eng: Engine&, stack: const VSlot[:], target: LowerBlock) {
+    if target.opcode == 0x03 { return; }
+    for i in target.arity {
+        fast_emit_store_to(eng,target.res_reg+i,stack[stack.len-target.arity+i]);
+    }
+}
+
 fn fast_lower(eng: Engine&, me: ModuleEntry, g_bi: i64, total_locs: i64, nresults: i64,
     ins_start: i64, ins_end: i64, region: bool, call_patches: CallPatch[>..]&) -> i64,bool {
     var uses_memory = false;
@@ -355,9 +367,9 @@ fn fast_lower(eng: Engine&, me: ModuleEntry, g_bi: i64, total_locs: i64, nresult
     var max_regs = total_locs;
 
     var fn_res_reg: i64 = -1;
-    if nresults == 1 {
+    if nresults > 0 {
         fn_res_reg = next_temp;
-        next_temp += 1;
+        next_temp += nresults;
         max_regs = next_temp;
     }
     blocks.push(LowerBlock {
@@ -456,7 +468,11 @@ fn fast_lower(eng: Engine&, me: ModuleEntry, g_bi: i64, total_locs: i64, nresult
         } else if op == 0x0B {
             let blk = blocks.pop();
             if blocks.len == 0 {
-                if nresults == 1 {
+                if nresults > 1 {
+                    fast_label_values(eng,vstack,blk);
+                    fast_resolve_edges(eng,blk);
+                    eng.fast_code.push(fpack(FOP_RET_MANY,blk.res_reg,nresults,0,0));
+                } else if nresults == 1 {
                     let rv = vstack.pop();
                     if rv.kind != VK_CONST && blk.exit_head < 0 {
                         eng.fast_code.push(fpack(FOP_RET1, rv.reg, 0, 0, 0));
@@ -504,6 +520,11 @@ fn fast_lower(eng: Engine&, me: ModuleEntry, g_bi: i64, total_locs: i64, nresult
             }
             if op == 0x00 {
                 eng.fast_code.push(fpack(FOP_UNREACHABLE,0,0,0,0));
+            } else if op == 0x0E && blocks[cur_b-ins.b].arity > 1 {
+                // Only the function label can have multiple results here.
+                // All validated targets must therefore return to it.
+                fast_label_values(eng,vstack,blocks[0]);
+                fast_edge(eng,blocks[0],FOP_BR,0);
             } else if op == 0x0E {
                 let count = wdec::pool_len(ins);
                 if eng.fast_code.len+count+2 >= 900000 { ok_all = false; break; }
@@ -521,10 +542,7 @@ fn fast_lower(eng: Engine&, me: ModuleEntry, g_bi: i64, total_locs: i64, nresult
                 }
             } else {
                 let target = if op == 0x0F { 0 } else { cur_b-ins.a };
-                let dst = fast_label_reg(blocks[target]);
-                // A label's private result slot is dead until the join.
-                // Keep the stack operand for a non-taken br_if.
-                if dst >= 0 { fast_emit_store_to(eng,dst,vstack[vstack.len-1]); }
+                fast_label_values(eng,vstack,blocks[target]);
                 fast_edge(eng,blocks[target],if op == 0x0D { FOP_BR_IF_NZ } else { FOP_BR },selector);
             }
             ip += 1;
@@ -533,7 +551,7 @@ fn fast_lower(eng: Engine&, me: ModuleEntry, g_bi: i64, total_locs: i64, nresult
                 // and let the normal else/end handling resolve incoming edges.
                 let blk = blocks[cur_b];
                 vstack.resize(blk.stack_base,VSlot {});
-                if blk.arity == 1 { vstack.push(VSlot { kind: VK_TEMP, reg: blk.res_reg, .. }); }
+                for i in blk.arity { vstack.push(VSlot { kind: VK_TEMP, reg: blk.res_reg+i, .. }); }
                 var nested: i64 = 0;
                 while ip < ins_end {
                     let dead = eng.pool.insns[ip].opcode;
@@ -543,17 +561,36 @@ fn fast_lower(eng: Engine&, me: ModuleEntry, g_bi: i64, total_locs: i64, nresult
                     ip += 1;
                 }
             }
-        } else if op == 0x10 {
-            // call direct within same module (no imported/host calls in fast tier)
-            if ins.a < me.imported_funcs {
-                ok_all = false;
-                break;
+        } else if op == 0xfc0a && ins.a == 0 && ins.b == 0 {
+            uses_memory = true;
+            let count = fast_materialize(eng,vstack.pop(),next_temp,max_regs);
+            let src = fast_materialize(eng,vstack.pop(),next_temp,max_regs);
+            let dst = fast_materialize(eng,vstack.pop(),next_temp,max_regs);
+            eng.fast_code.push(fpack(FOP_MEMORY_COPY,dst,src,count,0));
+            if vstack.len == 0 { next_temp = blocks[cur_b].temp_base; }
+            ip += 1;
+        } else if op == 0x10 || op == 0x11 {
+            let indirect = op == 0x11;
+            if !indirect && ins.a < me.imported_funcs { ok_all = false; break; }
+            let callee_local = if indirect { 0 } else { (ins.a-me.imported_funcs) as i64 };
+            let callee_g_bi = me.bodies_start+callee_local;
+            let ctidx = if indirect { ins.a } else { eng.pool.functions[me.functions_start+callee_local] };
+            let cst = eng.pool.subtypes[me.subtypes_start+ctidx];
+            if cst.len1+cst.len2 > 256 { ok_all = false; break; }
+            var selector: i64 = 0;
+            if indirect {
+                // On an unsupported target we can reconstruct the call from
+                // its arguments and selector, with no other live operands.
+                if region || ip > 0xfffff || vstack.len != cst.len1+1 { ok_all = false; break; }
+                for k in cst.len1+cst.len2 {
+                    let at = if k < cst.len1 { cst.start1+k } else { cst.start2+k-cst.len1 };
+                    let _,ok = fast_val_kind_ok(eng.pool.val_types[at]);
+                    if !ok { ok_all = false; break; }
+                }
+                if !ok_all { break; }
+                selector = fast_materialize(eng,vstack.pop(),next_temp,max_regs);
+                eng.fast_fns[g_bi].may_defer = true;
             }
-            let callee_local = (ins.a - me.imported_funcs) as i64;
-            let callee_g_bi = me.bodies_start + callee_local;
-            let ctidx = eng.pool.functions[me.functions_start + callee_local];
-            let cst = eng.pool.subtypes[me.subtypes_start + (ctidx as i64)];
-            if cst.len1 > 256 || cst.len2 > 1 { ok_all = false; break; }
 
             // Pop arguments in reverse
             var args_r: i64[>..] = [];
@@ -564,24 +601,28 @@ fn fast_lower(eng: Engine&, me: ModuleEntry, g_bi: i64, total_locs: i64, nresult
                 args_r[ai] = fast_materialize(eng, av, next_temp, max_regs);
                 ai -= 1;
             }
-            // Choose destination register (steer directly into next local.set if safe!)
+            // Wasm pops results in reverse order. A descending run of
+            // local.set instructions can receive the whole span directly.
             var dst_r: i64 = 4095;
-            var consumed_set = false;
-            if cst.len2 == 1 {
-                if ip + 1 < ins_end && eng.pool.insns[ip + 1].opcode == 0x21 {
-                    let ldst = eng.pool.insns[ip + 1].a as i64;
-                    if !fast_has_local_alias(vstack, ldst) {
-                        dst_r = ldst;
-                        consumed_set = true;
+            var consumed: i64 = 0;
+            if cst.len2 > 0 {
+                if ip+cst.len2 < ins_end {
+                    let first = eng.pool.insns[ip+cst.len2].a as i64;
+                    for k in cst.len2 {
+                        let set = eng.pool.insns[ip+cst.len2-k];
+                        if set.opcode != 0x21 || set.a != first+k || fast_has_local_alias(vstack,first+k) { break; }
+                        consumed += 1;
                     }
+                    if consumed == cst.len2 { dst_r = first; }
+                    else { consumed = 0; }
                 }
-                if dst_r == 4095 {
+                if consumed == 0 {
                     dst_r = next_temp;
-                    next_temp += 1;
-                    if next_temp > max_regs { max_regs = next_temp; }
+                    next_temp += cst.len2;
+                    max_regs = max(max_regs,next_temp);
                 }
             }
-            if cst.len1 == 1 && cst.len2 == 1 {
+            if !indirect && cst.len1 == 1 && cst.len2 == 1 {
                 // Tentatively emit FOP_CALL_BODY; module patcher upgrades to FOP_CALL1_FAST or FOP_CALL1_SUB_IMM
                 var sprev: i64 = -1;
                 var ssrc: i64 = 0;
@@ -622,23 +663,28 @@ fn fast_lower(eng: Engine&, me: ModuleEntry, g_bi: i64, total_locs: i64, nresult
                 for k in 0..cst.len1 {
                     eng.fast_code.push(fpack(FOP_MOV, arg_base + k, args_r[k], 0, 0));
                 }
-                let cidx = eng.fast_code.len;
-                eng.fast_code.push(fpack(FOP_CALL_BODY, dst_r, arg_base, 0, callee_g_bi));
-                call_patches.push(CallPatch {
-                    resume_at: if vstack.len == 0 { ip } else { -1 },
-                    code_idx: cidx,
-                    callee_body_idx: callee_g_bi,
-                    dst_reg: dst_r,
-                    arg0_reg: arg_base,
-                    caller_idx: g_bi,
-                    is_single_arg: false,
-                });
+                if indirect {
+                    eng.fast_code.push(fpack(FOP_CALL_INDIRECT,dst_r,arg_base,selector,ip));
+                } else {
+                    let cidx = eng.fast_code.len;
+                    eng.fast_code.push(fpack(FOP_CALL_BODY, dst_r, arg_base, 0, callee_g_bi));
+                    call_patches.push(CallPatch {
+                        resume_at: if vstack.len == 0 { ip } else { -1 },
+                        code_idx: cidx,
+                        callee_body_idx: callee_g_bi,
+                        dst_reg: dst_r,
+                        arg0_reg: arg_base,
+                        caller_idx: g_bi,
+                        is_single_arg: false,
+                    });
+                }
                 next_temp = arg_base;
             }
-            if cst.len2 == 1 && !consumed_set {
-                vstack.push(VSlot { kind: VK_TEMP, reg: dst_r, .. });
+            if consumed == 0 {
+                for k in cst.len2 { vstack.push(VSlot { kind: VK_TEMP, reg: dst_r+k, .. }); }
             }
-            ip += if consumed_set { 2 } else { 1 };
+            if vstack.len == 0 { next_temp = blocks[cur_b].temp_base; }
+            ip += 1+consumed;
         } else if op == 0x1A {
             let _ = vstack.pop();
             ip += 1;
@@ -1053,7 +1099,7 @@ fn fast_lower(eng: Engine&, me: ModuleEntry, g_bi: i64, total_locs: i64, nresult
             vstack.push(VSlot { kind: VK_TEMP, reg: dst, .. });
             ip += 1;
         } else {
-            // Unsupported op (floats, SIMD, GC, exceptions, table, indirect call, etc.) -> fall back cleanly
+            // Unsupported op (floats, SIMD, GC, exceptions, table mutation, etc.) -> fall back cleanly
             ok_all = false;
             break;
         }
@@ -1114,8 +1160,7 @@ fn fast_dependencies(eng: Engine&, patches: const CallPatch[:]) {
 // A memory-independent wrapper may have a conditional call into code
 // we cannot lower. If the branch reaches that call, the dispatcher can
 // restart the wrapper from the original arguments. Require a single call,
-// no backward edge and no guest-visible writes leading up to it. The
-// register compiler has already rejected imports and indirect calls.
+// no indirect calls, no backward edge and no guest-visible writes before it.
 fn fast_can_defer_call(eng: const Engine&, bi: i64) -> bool {
     if eng.fast_fns[bi].uses_memory { return false; }
     let body = eng.pool.bodies[bi];
@@ -1123,7 +1168,7 @@ fn fast_can_defer_call(eng: const Engine&, bi: i64) -> bool {
     var seen = false;
     for ip in body.insns_start..body.insns_start+body.insns_len {
         let op = eng.pool.insns[ip].opcode;
-        if op == 0x03 || (!seen && op == 0x24) { return false; }
+        if op == 0x03 || op == 0x11 || (!seen && op == 0x24) { return false; }
         if op == 0x04 || op == 0x0D || op == 0x0E { conditional = true; }
         if op == 0x10 {
             if seen || !conditional { return false; }
@@ -1271,7 +1316,7 @@ fn fast_trap(eng: const Engine&, s: Store&, inst_id: i64, ip: i64, csp: i64, err
 // Storage belongs to the current instance and can change on memory.grow.
 // Cache the code's requirement, never the result of this binding check.
 fn fast_memory(needed: bool, s: const Store&, inst_id: i64) -> bool,bool {
-    if !needed { return false,true; }
+    if !needed { return s.mems.len > 0 && s.mems[0].ty.index_type == wtype::IndexType.I64,true; }
     let inst = s.instances[inst_id];
     if inst.mems_len == 0 || s.inst_u32s[inst.mems_start] != 0 ||
         s.mems[0].view_base != 0 || synchronized_access(s.mems[0]) {
@@ -1450,6 +1495,12 @@ fn fast_slice(eng: Engine&, s: Store&, inst_id: i64, g_bi: i64, cursor: FastCurs
         let out, handled, grow_need = fast_exec_loop(
             eng, s, inst_id, g_bi, cursor, remaining, ret_val, mem0_is64,
         );
+        // Release all bytecode slices before compiling a newly selected
+        // target. Retry the lookup, never the caller's prior instructions.
+        if grow_need < 0 {
+            fast_compile_reachable(eng,s.instances[inst_id].mod_id,-grow_need-1);
+            continue;
+        }
         if grow_need == 0 {
             if !handled || out.kind != OutcomeKind.Returned || g_bi < 0 {
                 return out, handled;
@@ -1468,7 +1519,18 @@ fn fast_slice(eng: Engine&, s: Store&, inst_id: i64, g_bi: i64, cursor: FastCurs
     }
     let rstart = s.last_results.len;
     let nres = eng.fast_fns[g_bi].nresults;
-    if nres == 1 {
+    if nres > 1 {
+        let me = eng.modules[s.instances[inst_id].mod_id];
+        let sig = eng.pool.functions[me.functions_start+g_bi-me.bodies_start];
+        let st = eng.pool.subtypes[me.subtypes_start+sig];
+        let base = eng.fast_fns[g_bi].nparams+eng.fast_fns[g_bi].nlocals;
+        for i in nres {
+            var v = wtype::val_default(eng.pool.val_types[st.start2+i]);
+            v.lo = s.fast_regs[base+i];
+            if v.kind == wtype::ValKind.I32 || v.kind == wtype::ValKind.F32 { v.lo &= 0xffffffff; }
+            s.last_results.push(v);
+        }
+    } else if nres == 1 {
         let rk = eng.fast_fns[g_bi].res_kind;
         if rk == 0 { s.last_results.push(wtype::val_u32(ret_val as! u32)); }
         else if rk == 1 { s.last_results.push(wtype::val_u64(ret_val)); }
@@ -1944,15 +2006,52 @@ fn fast_exec_loop(eng: Engine&, s: Store&, inst_id: i64, g_bi: i64, cursor: Fast
                 fp = nfp;
                 ip = aux;
             },
-            21 => {
-                // FOP_CALL_BODY: a=dst(4095=void), b=arg_base, c=caller_nregs, aux=callee_body_idx
+            74 => {
+                let mask = if mem0_is64 { ~(0 as u64) } else { 0xffffffff as u64 };
+                let err = mem_copy(s,0,regs[fp+a] & mask,0,regs[fp+b] & mask,regs[fp+c] & mask);
+                if !wtype::err_is_ok(err) { return fast_trap(eng,s,trace_inst,ip,csp,err); }
+            },
+            72 => {
+                if csp == 0 { break; }
+                csp -= 1;
+                for k in b { regs[ret_dst[csp]+k] = regs[fp+a+k]; }
+                fp = ret_fp[csp];
+                ip = ret_ip[csp];
+            },
+            21, 73 => {
+                var callee = aux;
+                var bump = c;
+                if op == FOP_CALL_INDIRECT {
+                    let ins = eng.pool.insns[aux];
+                    let table = store_inst_table(s,inst_id,ins.b);
+                    let raw = regs[fp+c];
+                    let slot = if s.tables[table].ty.index_type == wtype::IndexType.I64 { raw } else { raw & 0xffffffff };
+                    let rv,err = table_get(s,table,slot);
+                    cursor = FastCursor { ip: ip-1, fp: fp, csp: csp };
+                    if !wtype::err_is_ok(err) { return fast_trap(eng,s,trace_inst,ip,csp,err); }
+                    if rv.kind == wtype::RefKind.Null {
+                        return fast_trap(eng,s,trace_inst,ip,csp,wtype::err_trap(wtype::TrapCode.NullReference,"null indirect call"));
+                    }
+                    let fi = s.funcs[rv.idx];
+                    // The dispatcher handles imports, other instances and
+                    // canonical subtype checks for non-identical signatures.
+                    if fi.is_host || fi.inst_id != inst_id || fi.type_idx != ins.a { return RunOutcome {},false,0; }
+                    callee = eng.modules[fi.mod_id].bodies_start+fi.local_idx;
+                    if eng.fast_fns[callee].entry == -1 { return RunOutcome {},true,-callee-1; }
+                    if eng.fast_fns[callee].entry < 0 { return RunOutcome {},false,0; }
+                    if eng.fast_fns[callee].uses_memory {
+                        let _,ok = fast_memory(true,s,inst_id);
+                        if !ok { return RunOutcome {},false,0; }
+                    }
+                    bump = eng.fast_fns[fast_body_at(eng,ip-1)].nregs;
+                }
                 if csp >= max_depth {
                     return RunOutcome { kind: OutcomeKind.Error, err: wtype::err_new(wtype::ErrorKind.ResourceLimit, "call depth exhausted"), .. }, true, 0;
                 }
-                let nfp = fp + c;
-                let cnregs = eng.fast_fns[aux].nregs;
-                let cnparams = eng.fast_fns[aux].nparams;
-                let cnlocals = eng.fast_fns[aux].nlocals;
+                let nfp = fp + bump;
+                let cnregs = eng.fast_fns[callee].nregs;
+                let cnparams = eng.fast_fns[callee].nparams;
+                let cnlocals = eng.fast_fns[callee].nlocals;
                 if nfp+cnparams+cnlocals > local_budget && !fast_locals_fit(eng,s,csp,ip-1,local_budget-(cnparams+cnlocals)) {
                     return RunOutcome { kind: OutcomeKind.Error, err: wtype::err_new(wtype::ErrorKind.ResourceLimit,"active local slots limit"), .. },true,0;
                 }
@@ -1972,7 +2071,7 @@ fn fast_exec_loop(eng: Engine&, s: Store&, inst_id: i64, g_bi: i64, cursor: Fast
                 ret_dst[csp] = fp + a;
                 csp += 1;
                 fp = nfp;
-                ip = eng.fast_fns[aux].entry;
+                ip = eng.fast_fns[callee].entry;
             },
             22 => { regs[fp + a] = ((regs[fp + b] as! u32) + (regs[fp + c] as! u32)) as u64; },
             23 => { regs[fp + a] = ((regs[fp + b] as! u32) - (regs[fp + c] as! u32)) as u64; },

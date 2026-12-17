@@ -1,5 +1,8 @@
 // Canonical ABI scenarios from the Rust v0.15.0 component host tests.
-// Resolve the Store first to keep goosew from revisiting its dependencies.
+// Resolve the core runtime before the WASI Store and component linker.
+// Starting at wasi.store_machine makes goosew revisit their dependencies.
+import runtime.store;
+import runtime.exec;
 import wasi.store_machine;
 import std;
 import types.error;
@@ -10,8 +13,6 @@ import os;
 import types.features;
 import binary;
 import decode.module;
-import runtime.store;
-import runtime.exec;
 import component.linker;
 import component.resource;
 import component.canonical;
