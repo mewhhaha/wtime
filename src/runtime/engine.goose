@@ -177,6 +177,7 @@ struct FastFunction {
     nresults: i64 = 0,
     res_kind: u8 = 0,
     has_loop_or_call: bool = false,
+    has_entry_tail: bool = false,
 }
 
 // Match the feature set of the default Rust library. The adaptive paths

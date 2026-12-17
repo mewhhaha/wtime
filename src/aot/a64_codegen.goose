@@ -139,6 +139,85 @@ fn a64_throw(a: A64Asm&, m: const wdec::Module&, ins: wdec::Instruction) {
     for j in words.len { a64_exception_word(a,words[words.len-1-j] as u32,true); }
 }
 
+// X0..X7 hold the top scalar slots, oldest first. All other operations
+// see the canonical stack, including branches, calls and trapping division.
+fn a64_flush(a: A64Asm&, depth: u32&) {
+    for r in 0..depth { a64_push_x22(a,r as u32); }
+    depth = 0;
+}
+
+fn a64_scalar(a: A64Asm&, ins: const wdec::Instruction&, loc: const u32[:], depth: u32&) -> bool {
+    let op = ins.opcode;
+    if op >= 0x20 && op <= 0x22 {
+        let at = loc[ins.a];
+        if loc[ins.a+1]-at != 8 { return false; }
+        if op == 0x20 {
+            if depth == 8 { a64_flush(a,depth); }
+            a64_ldr_slot(a,depth,29,at);
+            depth += 1;
+        } else {
+            if depth == 0 { a64_pop_x22(a,0); depth = 1; }
+            a64_str_slot(a,depth-1,29,at);
+            if op == 0x21 { depth -= 1; }
+        }
+        return true;
+    }
+    if op >= 0x41 && op <= 0x44 {
+        if depth == 8 { a64_flush(a,depth); }
+        if op == 0x41 || op == 0x43 { a64_mov_imm64(a,depth,ins.a); }
+        else { a64_mov_imm64(a,depth,ins.u64_val); }
+        depth += 1;
+        return true;
+    }
+    if op == 0x45 || op == 0x50 {
+        if depth == 0 { a64_pop_x22(a,0); depth = 1; }
+        a64_subs_rr(a,op == 0x50,31,depth-1,31);
+        a64_cset(a,depth-1,0);
+        return true;
+    }
+    let compare = op >= 0x46 && op <= 0x5a;
+    if !compare && !(op >= 0x6a && op <= 0x6c) && !(op >= 0x71 && op <= 0x78) &&
+        !(op >= 0x7c && op <= 0x7e) && !(op >= 0x83 && op <= 0x8a) { return false; }
+    if depth < 2 {
+        if depth == 0 { a64_pop_x22(a,1); }
+        else { a64_mov_rr(a,true,1,0); }
+        a64_pop_x22(a,0);
+        depth = 2;
+    }
+    let lhs = depth-2;
+    let rhs = depth-1;
+    depth -= 1;
+    if compare {
+        let w64 = op >= 0x51;
+        let k = if w64 { op-0x51 } else { op-0x46 };
+        a64_subs_rr(a,w64,31,lhs,rhs);
+        var cond: u32 = 0; // EQ
+        if k == 0 { cond = 0; } else if k == 1 { cond = 1; }
+        else if k == 2 { cond = 11; } else if k == 3 { cond = 3; }
+        else if k == 4 { cond = 12; } else if k == 5 { cond = 8; }
+        else if k == 6 { cond = 13; } else if k == 7 { cond = 9; }
+        else if k == 8 { cond = 10; } else { cond = 2; }
+        a64_cset(a,lhs,cond);
+    } else {
+        let w64 = op >= 0x7c;
+        let k = if w64 { op-0x7c } else { op-0x6a };
+        if k == 0 { a64_add_rr(a, w64, lhs, lhs, rhs); }
+        else if k == 1 { a64_sub_rr(a, w64, lhs, lhs, rhs); }
+        else if k == 2 { a64_mul(a, w64, lhs, lhs, rhs); }
+        else if k == 7 { a64_and(a, w64, lhs, lhs, rhs); }
+        else if k == 8 { a64_orr(a, w64, lhs, lhs, rhs); }
+        else if k == 9 { a64_eor(a, w64, lhs, lhs, rhs); }
+        else if k == 10 { a64_lslv(a, w64, lhs, lhs, rhs); }
+        else if k == 11 { a64_asrv(a, w64, lhs, lhs, rhs); }
+        else if k == 12 { a64_lsrv(a, w64, lhs, lhs, rhs); }
+        else {
+            if k == 13 { a64_sub_rr(a,w64,rhs,31,rhs); }
+            a64_rorv(a,w64,lhs,lhs,rhs);
+        }
+    }
+    return true;
+}
+
 fn a64_definitions(a: A64Asm&, m: const wdec::Module&, func_lbls: const i64[:], debug: GuestDebug&, debug_info: bool, pgo: Pgo&,
                    store: const ArmStoreEntries&? = null) -> wtype::Error {
     var dispatch: i64[>..] = [];
@@ -267,6 +346,7 @@ fn a64_definitions(a: A64Asm&, m: const wdec::Module&, func_lbls: const i64[:], 
         var steps: i64[>..] = [];
         if recording && !pgo.small { pgo_unroll(m,bi,steps); }
         let count = if steps.len == 0 { body.insns_len } else { steps.len };
+        var cached: u32 = 0;
         for step in count {
             let ip = if steps.len == 0 { body.insns_start+step } else { steps[step] };
             var ins = m.insns[ip];
@@ -426,6 +506,13 @@ fn a64_definitions(a: A64Asm&, m: const wdec::Module&, func_lbls: const i64[:], 
             if steps.len > 0 && ins.opcode == 0x0d && step+1 < steps.len && steps[step+1] != ip+1 { ins.opcode = 0x1a; }
             let op = ins.opcode;
             if recording { profile_control(pgo,flow,bi,op,ins.a); }
+            if a64_scalar(a,ins,loc,cached) {
+                // Store stack maps and PGO probes observe instruction boundaries.
+                if store { a64_flush(a,cached); }
+                else if recording { a64_flush(a,cached); }
+                continue;
+            }
+            if cached != 0 { a64_flush(a,cached); }
             if op == 0x00 { a64_b(a,a.traps[1]); }
             else if op == 0x01 || (op >= 0xBC && op <= 0xBF) { a64_nop(a); }
             else if op == 0x08 || op == 0x0a {
@@ -627,17 +714,19 @@ fn a64_definitions(a: A64Asm&, m: const wdec::Module&, func_lbls: const i64[:], 
                 a64_emit(a,0x9A811000); // csel x0,x0,x1,ne
                 a64_push_x22(a,0);
             } else if op >= 0x20 && op <= 0x22 {
+                // Vector locals occupy two slots.
                 let at = loc[ins.a];
-                let pair = loc[ins.a+1]-at == 16;
                 if op == 0x20 {
                     a64_ldr_slot(a,0,29,at);
                     a64_push_x22(a,0);
-                    if pair { a64_ldr_slot(a,0,29,at+8); a64_push_x22(a,0); }
+                    a64_ldr_slot(a,0,29,at+8);
+                    a64_push_x22(a,0);
                 } else {
-                    if pair { a64_ldr64_uoff(a,0,22,0); a64_str_slot(a,0,29,at+8); }
-                    a64_ldr64_uoff(a,0,22,if pair { 8 } else { 0 });
+                    a64_ldr64_uoff(a,0,22,0);
+                    a64_str_slot(a,0,29,at+8);
+                    a64_ldr64_uoff(a,0,22,8);
                     a64_str_slot(a,0,29,at);
-                    if op == 0x21 { a64_add_imm(a,true,22,22,if pair { 16 } else { 8 }); }
+                    if op == 0x21 { a64_add_imm(a,true,22,22,16); }
                 }
             } else if op == 0x23 {
                 if m.globals[ins.a].ty.value.kind == wtype::ValKind.V128 {
@@ -759,71 +848,31 @@ fn a64_definitions(a: A64Asm&, m: const wdec::Module&, func_lbls: const i64[:], 
                 if op == 0xAC { a64_emit(a,0x93407C00); }
                 else { a64_mov_rr(a,false,0,0); }
                 a64_push_x22(a,0);
-            } else if op == 0x41 || op == 0x43 {
-                a64_mov_imm64(a, 0, ins.a);
-                a64_push_x22(a, 0);
-            } else if op == 0x42 || op == 0x44 {
-                a64_mov_imm64(a, 0, ins.u64_val);
-                a64_push_x22(a, 0);
-            } else if op == 0x45 || op == 0x50 {
-                a64_pop_x22(a, 0);
-                a64_subs_rr(a, op == 0x50, 31, 0, 31);
-                a64_cset(a, 0, 0);
-                a64_push_x22(a, 0);
-            } else if (op >= 0x46 && op <= 0x4F) || (op >= 0x51 && op <= 0x5A) {
-                let w64 = op >= 0x51;
-                let k = if w64 { op - 0x51 } else { op - 0x46 };
-                a64_pop_x22(a, 1);
-                a64_pop_x22(a, 0);
-                a64_subs_rr(a, w64, 31, 0, 1);
-                var cond: u32 = 0; // EQ
-                if k == 0 { cond = 0; } else if k == 1 { cond = 1; }
-                else if k == 2 { cond = 11; } else if k == 3 { cond = 3; }
-                else if k == 4 { cond = 12; } else if k == 5 { cond = 8; }
-                else if k == 6 { cond = 13; } else if k == 7 { cond = 9; }
-                else if k == 8 { cond = 10; } else { cond = 2; }
-                a64_cset(a, 0, cond);
-                a64_push_x22(a, 0);
             } else if op == 0x67 || op == 0x68 || op == 0x79 || op == 0x7A {
                 let sf: u32 = if op >= 0x79 { 0x80000000 } else { 0 };
                 a64_pop_x22(a,0);
                 if op == 0x68 || op == 0x7A { a64_emit(a,sf|0x5AC00000); } // rbit
                 a64_emit(a,sf|0x5AC01000); // clz
                 a64_push_x22(a,0);
-            } else if (op >= 0x6A && op <= 0x78) || (op >= 0x7C && op <= 0x8A) {
+            } else if (op >= 0x6D && op <= 0x70) || (op >= 0x7F && op <= 0x82) {
                 let w64 = op >= 0x7C;
                 let k = if w64 { op - 0x7C } else { op - 0x6A };
                 a64_pop_x22(a, 1);
                 a64_pop_x22(a, 0);
-                if k == 0 { a64_add_rr(a, w64, 0, 0, 1); }
-                else if k == 1 { a64_sub_rr(a, w64, 0, 0, 1); }
-                else if k == 2 { a64_mul(a, w64, 0, 0, 1); }
-                else if k <= 6 {
-                    a64_subs_rr(a,w64,31,1,31);
-                    a64_bcond(a,0,a.traps[5]);
-                    if k == 3 {
-                        let safe = a64_new_label(a);
-                        a64_mov_imm64(a,2,if w64 { 0x8000000000000000 } else { 0x80000000 });
-                        a64_cmp(a,0,2,1,safe);
-                        a64_add_imm(a,w64,2,1,1);
-                        a64_cmp(a,2,31,0,a.traps[6]);
-                        a64_bind(a,safe);
-                    }
-                    if k == 3 || k == 5 { a64_sdiv(a,w64,2,0,1); }
-                    else { a64_udiv(a,w64,2,0,1); }
-                    if k >= 5 { a64_emit(a,if w64 { 0x9B018040 } else { 0x1B018040 }); } // msub
-                    else { a64_mov_rr(a,w64,0,2); }
+                a64_subs_rr(a,w64,31,1,31);
+                a64_bcond(a,0,a.traps[5]);
+                if k == 3 {
+                    let safe = a64_new_label(a);
+                    a64_mov_imm64(a,2,if w64 { 0x8000000000000000 } else { 0x80000000 });
+                    a64_cmp(a,0,2,1,safe);
+                    a64_add_imm(a,w64,2,1,1);
+                    a64_cmp(a,2,31,0,a.traps[6]);
+                    a64_bind(a,safe);
                 }
-                else if k == 7 { a64_and(a, w64, 0, 0, 1); }
-                else if k == 8 { a64_orr(a, w64, 0, 0, 1); }
-                else if k == 9 { a64_eor(a, w64, 0, 0, 1); }
-                else if k == 10 { a64_lslv(a, w64, 0, 0, 1); }
-                else if k == 11 { a64_asrv(a, w64, 0, 0, 1); }
-                else if k == 12 { a64_lsrv(a, w64, 0, 0, 1); }
-                else {
-                    if k == 13 { a64_sub_rr(a,w64,1,31,1); }
-                    a64_rorv(a,w64,0,0,1);
-                }
+                if k == 3 || k == 5 { a64_sdiv(a,w64,2,0,1); }
+                else { a64_udiv(a,w64,2,0,1); }
+                if k >= 5 { a64_emit(a,if w64 { 0x9B018040 } else { 0x1B018040 }); } // msub
+                else { a64_mov_rr(a,w64,0,2); }
                 a64_push_x22(a, 0);
             } else {
                 return wtype::err_new(wtype::ErrorKind.Link,"unsupported AArch64 instruction");

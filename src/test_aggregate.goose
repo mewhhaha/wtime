@@ -1,5 +1,6 @@
 // Round-trip a component value through lift, a core adapter and lower.
-// Resolve the Store first to keep goosew from revisiting its dependencies.
+// Resolve component bundles first to bound goosew lifetime analysis in this harness.
+import wasi.store_component;
 import wasi.store_machine;
 import std;
 import os;
@@ -23,7 +24,6 @@ import component.objects;
 import component.channels;
 import component.waitables;
 import component.transfers;
-import wasi.store_component;
 
 fn check(ok: bool, label: const u8[:]) {
     if !ok { print("aggregate ABI: ", label); exit(1); }

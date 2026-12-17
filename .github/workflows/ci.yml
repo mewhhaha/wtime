@@ -61,6 +61,9 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends wabt gdb qemu-user
       - name: Check standalone AOT and profile compatibility with the last Goose release
         run: |
+          wat2wasm tests/fixtures/aot/scalar-stack.wat -o build/scalar-stack.wasm
+          build/wtime-aot build/scalar-stack.wasm --backend aarch64 -o build/scalar-stack
+          qemu-aarch64 build/scalar-stack
           python3 -B scripts/check_aot_numbers.py --bootstrap "$WTIME_AOT_BIN"
           python3 -B scripts/check_aot_process.py --bootstrap "$WTIME_AOT_BIN"
           python3 -B scripts/check_aot_profiles.py --bootstrap "$WTIME_AOT_BIN"
