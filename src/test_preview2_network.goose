@@ -39,16 +39,15 @@ fn run(raw: const u8[:], allow: bool, quota: i64) {
     var bindings = wcomp::ComponentLinker {};
     var table = wcomp::ResourceTable {};
     var inst = wcomp::ComponentInstance { bindings: bindings, resources: table, .. };
-    let err = wcomp::instantiate_component(eng, store, linker, raw, inst) { event, params, out =>
-        wwasi::preview2_call(ctx, store, inst, event, params, out)
-    };
+    fn host(event: wcomp::ComponentHostCall, params: const wcomp::ComponentVal[:], out: wcomp::ComponentVal&) -> wcomp::ComponentError {
+        return wwasi::preview2_call(ctx, store, inst, event, params, out);
+    }
+    let err = wcomp::instantiate_component(eng, store, linker, raw, inst, host);
     success(err);
     fn expect(name: const u8[:], want: u64) {
         let none: wcomp::ComponentVal[0] = [];
         var result = wcomp::ComponentVal {};
-        let e = wcomp::call_interface(eng, store, inst, "", name, none, result) { event, params, out =>
-            wwasi::preview2_call(ctx, store, inst, event, params, out)
-        };
+        let e = wcomp::call_interface(eng, store, inst, "", name, none, result, host);
         success(e);
         if result.ty != wcomp::U32 || result.bits != want { print(name, " expected ", want, " got ", result.bits); exit(1); }
     }
@@ -75,9 +74,10 @@ fn regressions(raw: const u8[:], udp: bool, port: i64) {
     var bindings = wcomp::ComponentLinker {};
     var table = wcomp::ResourceTable {};
     var inst = wcomp::ComponentInstance { bindings: bindings, resources: table, .. };
-    let err = wcomp::instantiate_component(eng, store, linker, raw, inst) { event, params, out =>
-        wwasi::preview2_call(ctx, store, inst, event, params, out)
-    };
+    fn host(event: wcomp::ComponentHostCall, params: const wcomp::ComponentVal[:], out: wcomp::ComponentVal&) -> wcomp::ComponentError {
+        return wwasi::preview2_call(ctx, store, inst, event, params, out);
+    }
+    let err = wcomp::instantiate_component(eng, store, linker, raw, inst, host);
     success(err);
     let sockets = if udp { "wasi:sockets/udp@0.2.0" } else { "wasi:sockets/tcp@0.2.0" };
     let create = if udp { "wasi:sockets/udp-create-socket@0.2.0" } else { "wasi:sockets/tcp-create-socket@0.2.0" };
@@ -94,9 +94,7 @@ fn regressions(raw: const u8[:], udp: bool, port: i64) {
     // compare a result's network error code (0 expects success).
     fn call(group: const u8[:], name: const u8[:], inputs: const wcomp::ComponentVal[:], code: i64) -> wcomp::ComponentVal {
         var result = wcomp::ComponentVal {};
-        let e = wcomp::call_interface(eng, store, inst, group, name, inputs, result) { event, params, out =>
-            wwasi::preview2_call(ctx, store, inst, event, params, out)
-        };
+        let e = wcomp::call_interface(eng, store, inst, group, name, inputs, result, host);
         if code == -2 {
             if e.kind != wcomp::ComponentErrorKind.CanonicalAbi { print(name, " should trap"); exit(1); }
             return result;
@@ -110,9 +108,7 @@ fn regressions(raw: const u8[:], udp: bool, port: i64) {
     fn drop(kind: u32, val: wcomp::ComponentVal) {
         let entry, lookup = wcomp::get_checked(table, kind, val.bits as u32);
         success(lookup);
-        let e = wcomp::drop_resource(eng, store, inst, entry.handle) { event, params, out =>
-            wwasi::preview2_call(ctx, store, inst, event, params, out)
-        };
+        let e = wcomp::drop_resource(eng, store, inst, entry.handle, host);
         success(e);
     }
     fn addr(n: i64) -> wcomp::ComponentVal {
