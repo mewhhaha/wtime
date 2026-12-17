@@ -38,7 +38,9 @@ def check(tmp, runner):
         nonlocal matched, rejected
         expected = next(results)
         actual = wrap(runner, tmp, *args)
-        observed = [actual[0], *(hashlib.sha256(part.replace(str(tmp).encode(), b"<tmp>")).hexdigest() for part in actual[1:])]
+        status, stdout, stderr, data = actual
+        stderr = stderr.replace(str(tmp).encode(), b"<tmp>").replace(str(ROOT).encode(), b"<root>")
+        observed = [status, *(hashlib.sha256(part).hexdigest() for part in (stdout, stderr, data))]
         assert expected == observed, (name, expected, observed)
         if expected[0]:
             rejected += 1
