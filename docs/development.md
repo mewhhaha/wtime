@@ -999,8 +999,17 @@ descriptor, and publishes completed native images by renaming a temporary
 file in the destination directory. CPU selection for `--target-cpu native`
 uses CPUID and OS vector state. These operations are private to the host.
 
-Cached builds and `--time-limit` still use [the embedded script](../scripts/wtime-aot.sh)
-for toolchain selection, cache checks and external deadline supervision.
+The installed Linux x64 compiler also handles `build --backend x64` and
+`build --backend aarch64` in process. It checks directory ownership and modes,
+reads the artifact and digest through open descriptors and verifies the digest
+before returning a hit. It publishes the executable and sidecar by separate
+renames in the checked entry directory. An incomplete pair requires a rebuild.
+The [cache comparison](../scripts/check_aot_cache.py) checks reuse across
+the supervised and direct paths, damaged contents and writable directories.
+
+Builds with external toolchains, training or `--time-limit` still use
+[the embedded script](../scripts/wtime-aot.sh) for toolchain selection,
+cache checks and external deadline supervision.
 The ARM64 package uses the script for every invocation. It runs with /bin/sh,
 passes arguments separately, and uses /proc/self/exe to locate its own image.
 Those paths require the same Unix utilities as the build-tree launcher.

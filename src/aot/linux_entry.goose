@@ -12,8 +12,21 @@ let REENTER = "--wt-inner\x00";
 let DIRECT = "--wt-direct\x00";
 let BUILD = "build\x00";
 let LIMIT = "--time-limit\x00";
+let TRAIN = "--train\x00";
+let BACKEND = "--backend\x00";
+let X64_NAME = "x64\x00";
+let AARCH64_NAME = "aarch64\x00";
 let FILES = "--allow-files\x00/\x00--allow-env\x00*\x00--\x00";
 let SHELL = "/bin/sh\x00-c\x00/proc/self/exe\x00";
+
+fn x64_cmp_cstr(a: X64Asm&, reg: u8, lit: const u8[:], mismatch: i64) {
+    for i in lit.len {
+        a.code.push(0x80);
+        x64_modrm_disp(a,7,reg,i as i32);
+        a.code.push(lit[i]);
+        x64_jcc(a,CC_NE,mismatch);
+    }
+}
 
 // At process entry, argv[1] and the remainder of the kernel stack stay
 // in place. sh -c receives the script, resolved executable name and the
@@ -23,6 +36,9 @@ fn linux_x64_entry(data: u64, old: u64, compiler: bool, out: u8[>..]&) {
     x64_mov_rm(a,true,RBX,RSP,0);
     if compiler {
         let check_build = x64_new_label(a);
+        let build_scan = x64_new_label(a);
+        let build_next = x64_new_label(a);
+        let build_done = x64_new_label(a);
         let scan_init = x64_new_label(a);
         let scan = x64_new_label(a);
         let next_arg = x64_new_label(a);
@@ -34,26 +50,68 @@ fn linux_x64_entry(data: u64, old: u64, compiler: bool, out: u8[>..]&) {
         x64_cmp_ri(a,true,RBX,2);
         x64_jcc(a,CC_B,direct);
         x64_mov_rm(a,true,RCX,RSP,16);
-        for i in REENTER.len {
-            a.code.push(0x80);
-            x64_modrm_disp(a,7,RCX,i as i32);
-            a.code.push(REENTER[i]);
-            x64_jcc(a,CC_NE,check_build);
-        }
+        x64_cmp_cstr(a,RCX,REENTER,check_build);
         x64_mov_ri64(a,RAX,data);
         x64_mov_mr(a,true,RSP,16,RAX);
         x64_mov_ri64(a,RAX,old);
         a.code.push(0xff); a.code.push(0xe0); // jmp rax
 
-        // Route cached builds and externally supervised --time-limit runs
-        // through the embedded launcher; enter the compiler directly otherwise.
+        // Route native x64/aarch64 `build` runs (without --time-limit or --train)
+        // directly into the compiler; fall back to the embedded launcher for C,
+        // Rust, default backend, --train, or externally supervised --time-limit runs.
         x64_bind(a,check_build);
-        for i in BUILD.len {
-            a.code.push(0x80);
-            x64_modrm_disp(a,7,RCX,i as i32);
-            a.code.push(BUILD[i]);
-            x64_jcc(a,CC_NE,scan_init);
+        x64_cmp_cstr(a,RCX,BUILD,scan_init);
+        x64_xor_rr(a,false,RSI,RSI); // native = 0
+        x64_lea_disp(a,RDX,RSP,24);  // &argv[2]
+        x64_bind(a,build_scan);
+        x64_mov_rm(a,true,RCX,RDX,0);
+        x64_test_rr(a,true,RCX,RCX);
+        x64_jcc(a,CC_E,build_done);
+        let not_limit = x64_new_label(a);
+        x64_cmp_cstr(a,RCX,LIMIT,not_limit);
+        x64_jmp(a,shell);
+        x64_bind(a,not_limit);
+        let not_train = x64_new_label(a);
+        x64_cmp_cstr(a,RCX,TRAIN,not_train);
+        x64_jmp(a,shell);
+        x64_bind(a,not_train);
+        let not_backend = x64_new_label(a);
+        x64_cmp_cstr(a,RCX,BACKEND,not_backend);
+        x64_add_ri(a,true,RDX,8);
+        x64_mov_rm(a,true,RCX,RDX,0);
+        x64_test_rr(a,true,RCX,RCX);
+        x64_jcc(a,CC_E,shell);
+        x64_xor_rr(a,false,RSI,RSI);
+        let not_x64 = x64_new_label(a);
+        x64_cmp_cstr(a,RCX,X64_NAME,not_x64);
+        x64_mov_ri32(a,RSI,1);
+        x64_jmp(a,build_next);
+        x64_bind(a,not_x64);
+        x64_cmp_cstr(a,RCX,AARCH64_NAME,build_next);
+        x64_mov_ri32(a,RSI,1);
+        x64_jmp(a,build_next);
+        x64_bind(a,not_backend);
+        // Skip values of value-taking `build` options so a path or name cannot spoof --backend.
+        let value_flags: const u8[:][9] = [
+            "--cache\x00", "--toolchain\x00", "--module-path\x00", "--rt\x00",
+            "--jobs\x00", "--target-cpu\x00", "--pgo-gen\x00", "--pgo-use\x00", "--c-opt\x00",
+        ];
+        for flag in value_flags {
+            let miss = x64_new_label(a);
+            x64_cmp_cstr(a,RCX,flag,miss);
+            x64_add_ri(a,true,RDX,8);
+            x64_mov_rm(a,true,RCX,RDX,0);
+            x64_test_rr(a,true,RCX,RCX);
+            x64_jcc(a,CC_E,build_done);
+            x64_jmp(a,build_next);
+            x64_bind(a,miss);
         }
+        x64_bind(a,build_next);
+        x64_add_ri(a,true,RDX,8);
+        x64_jmp(a,build_scan);
+        x64_bind(a,build_done);
+        x64_test_rr(a,false,RSI,RSI);
+        x64_jcc(a,CC_NE,direct);
         x64_jmp(a,shell);
 
         x64_bind(a,scan_init);
@@ -62,12 +120,7 @@ fn linux_x64_entry(data: u64, old: u64, compiler: bool, out: u8[>..]&) {
         x64_mov_rm(a,true,RCX,RDX,0);
         x64_test_rr(a,true,RCX,RCX);
         x64_jcc(a,CC_E,direct);
-        for i in LIMIT.len {
-            a.code.push(0x80);
-            x64_modrm_disp(a,7,RCX,i as i32);
-            a.code.push(LIMIT[i]);
-            x64_jcc(a,CC_NE,next_arg);
-        }
+        x64_cmp_cstr(a,RCX,LIMIT,next_arg);
         x64_jmp(a,shell);
         x64_bind(a,next_arg);
         x64_add_ri(a,true,RDX,8);

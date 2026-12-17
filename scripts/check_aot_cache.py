@@ -84,6 +84,30 @@ def outputs(compiler, root, module):
         artifact(path)
         before = path.stat()
         assert build() == path and path.stat().st_mtime_ns == before.st_mtime_ns
+        if backend in ("x64", "aarch64"):
+            # The packaged compiler delegates deadlines to its supervisor.
+            # Both routes must reuse the same verified immutable files.
+            timed = [*cmd, "--time-limit", "60"]
+            hit = subprocess.check_output(timed, cwd=root, text=True, timeout=70)
+            assert Path(hit.strip()) == path and path.stat().st_mtime_ns == before.st_mtime_ns
+            path.parent.chmod(0o777)
+            try:
+                refused = subprocess.run(cmd, cwd=root, text=True, capture_output=True, timeout=30)
+                assert refused.returncode == 1 and not refused.stdout, refused
+                assert refused.stderr == (
+                    f"wtime-aot build: {path.parent}: refusing pre-existing "
+                    "group/world-writable cache directory (mode 777)\n"
+                ), refused
+                assert stat.S_IMODE(path.parent.stat().st_mode) == 0o777
+                assert path.stat().st_mtime_ns == before.st_mtime_ns
+            finally:
+                path.parent.chmod(0o700)
+            # Repair same-mode content damage before trusting another hit.
+            path.chmod(0o755)
+            path.write_bytes(b"damaged")
+            path.chmod(0o555)
+            assert build() == path
+            artifact(path)
         digest = path.with_name(path.name + ".sha256")
         for damaged, mode in ((digest, 0o664), (path, 0o755)):
             damaged.chmod(mode)

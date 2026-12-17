@@ -161,8 +161,22 @@ fn read_pgo_direct(path: const u8[:], build: bool, data: u8[>..]&) {
     if msg.len > 0 { waot::option_error(build, 1, msg); }
 }
 
-fn write_artifact(path: const u8[:], artifact: const u8[:], cached: bool, stage: bool) {
+fn write_artifact(path: const u8[:], artifact: const u8[:], cached: bool, stage: bool,
+                  cache_dir: const u8[:] = "", cache_key: const u8[:] = "") {
     var msg: u8[>..] = [];
+    if cached && !stage && wpath::NATIVE_HOST && cache_dir.len > 0 && cache_key.len > 0 {
+        var digest: u8[>..] = [];
+        waot::sidecar_digest(artifact, digest);
+        digest.push('\n');
+        let name = path[cache_dir.len + 1 + cache_key.len + 1 ..];
+        if wpath::publish_cache_entry(cache_dir, cache_key, name, artifact, digest, msg) {
+            write_stdout(path);
+            write_stdout("\n");
+            return;
+        }
+        if msg.len == 0 { format(msg, "failed to write ", path); }
+        waot::option_error(true, 1, msg);
+    }
     if (wpath::DESKTOP || (wpath::NATIVE_HOST && !stage)) && !cached {
         if wpath::write_output(path,artifact,msg) { return; }
     } else if waot::publish(path,artifact,cached,stage) { return; }
@@ -213,6 +227,7 @@ fn run_aot_compile(
     inc_root: const u8[:] = "",
     inc_config: const u8[:] = "",
     tools: wbuild::Toolchain&? = null,
+    cache_key: const u8[:] = "",
 ) {
     let cdylib = options.cdylib;
     let flat = options.flat;
@@ -234,7 +249,7 @@ fn run_aot_compile(
             }
             waot::check_time(options, start);
             let writing = clock_ns();
-            write_artifact(out_path, partifact, is_build, launcher);
+            write_artifact(out_path, partifact, is_build, launcher, inc_root, cache_key);
             let end = clock_ns();
             raw.clear();
             if env("WTIME_AOT_TIMINGS", raw) && raw == "1" {
@@ -442,7 +457,7 @@ fn run_aot_compile(
         waot::check_time(options,start);
     }
     let writing = clock_ns();
-    write_artifact(out_path, artifact, is_build, launcher && (native || is_build));
+    write_artifact(out_path, artifact, is_build, launcher && (native || is_build), inc_root, cache_key);
     let end = clock_ns();
     raw.clear();
     if env("WTIME_AOT_TIMINGS", raw) && raw == "1" {
@@ -485,18 +500,29 @@ fn run_with_cache(
     let spectre = options.spectre;
     var cache_dir: u8[>..] = [];
     cache_dir.append(argv[options.cache]);
-    if cache_dir.len == 0 { fail_aot(1, "build requires --cache DIR"); }
-    var root: u8[>..]=[];
-    if launcher && env("WTIME_CACHE_ROOT",root) {
+    if cache_dir.len == 0 { waot::option_error(true, 1, "build requires --cache DIR"); }
+    let native_cache = !launcher && wpath::NATIVE_HOST;
+    if native_cache {
+        var resolved: u8[>..] = [];
+        var err_msg: u8[>..] = [];
+        if !wpath::ensure_cache_dir(cache_dir, resolved, err_msg) {
+            waot::option_error(true, 1, err_msg);
+        }
         cache_dir.clear();
-        cache_dir.append(root);
-    }
-    if !make_dir(cache_dir) { fail_aot(1,"failed to create cache directory"); }
-    if wpath::DESKTOP {
-        var absolute: u8[>..] = [];
-        if !wpath::canonical_directory(cache_dir,absolute) { waot::option_error(true,1,"failed to resolve cache directory"); }
-        cache_dir.clear();
-        cache_dir.append(absolute);
+        cache_dir.append(resolved);
+    } else {
+        var root: u8[>..]=[];
+        if launcher && env("WTIME_CACHE_ROOT",root) {
+            cache_dir.clear();
+            cache_dir.append(root);
+        }
+        if !make_dir(cache_dir) { fail_aot(1,"failed to create cache directory"); }
+        if wpath::DESKTOP {
+            var absolute: u8[>..] = [];
+            if !wpath::canonical_directory(cache_dir,absolute) { waot::option_error(true,1,"failed to resolve cache directory"); }
+            cache_dir.clear();
+            cache_dir.append(absolute);
+        }
     }
     var key: u8[>..] = [];
     var tag: u8[>..] = [];
@@ -569,17 +595,32 @@ fn run_with_cache(
     build_out_path.append(cache_dir);
     build_out_path.push(wpath::SEPARATOR);
     build_out_path.append(key);
+    let artifact_name: const u8[:] = if cdylib { "library.so" } else { "program" };
     let training = desktop && options.train != 0;
-    if !training && !make_dir(build_out_path) {
+    if !native_cache && !training && !make_dir(build_out_path) {
         if desktop { wbuild::cleanup(driver); }
         fail_aot(1,"failed to create cache entry");
     }
     build_out_path.push(wpath::SEPARATOR);
-    build_out_path.append(if cdylib { "library.so" } else { "program" });
+    build_out_path.append(artifact_name);
     var refresh: u8[>..]=[];
     if desktop && clock_ns()-start >= options.budget_ns { wbuild::cleanup(driver); }
     waot::check_time(options,start);
-    if !training && !(launcher && env("WTIME_CACHE_REFRESH",refresh)) && waot::cache_hit(build_out_path) {
+    if native_cache {
+        var expected_sha: u8[>..] = [];
+        var cached_art: u8[>..] = [];
+        if wpath::read_cache_entry(cache_dir, key, artifact_name, expected_sha, cached_art) {
+            var digest: u8[>..] = [];
+            waot::sidecar_digest(cached_art, digest);
+            digest.push('\n');
+            if digest == expected_sha {
+                waot::check_time(options, start);
+                write_stdout(build_out_path);
+                write_stdout("\n");
+                exit(0);
+            }
+        }
+    } else if !training && !(launcher && env("WTIME_CACHE_REFRESH",refresh)) && waot::cache_hit(build_out_path) {
         if desktop { wbuild::cleanup(driver); }
         waot::check_time(options,start);
         if launcher { write_stdout("hit "); write_stdout(build_out_path); }
@@ -587,10 +628,10 @@ fn run_with_cache(
         exit(0);
     }
     if desktop {
-        run_aot_compile(options, argv, start, backend, native, true, launcher, input_path, cpu, c_opt, init_export, profile, raw, build_out_path, profile_data, pgo, cache_dir, tag[..config_length], &driver);
+        run_aot_compile(options, argv, start, backend, native, true, launcher, input_path, cpu, c_opt, init_export, profile, raw, build_out_path, profile_data, pgo, cache_dir, tag[..config_length], &driver, key);
         return;
     }
-    run_aot_compile(options, argv, start, backend, native, true, launcher, input_path, cpu, c_opt, init_export, profile, raw, build_out_path, profile_data, pgo, cache_dir, tag[..config_length]);
+    run_aot_compile(options, argv, start, backend, native, true, launcher, input_path, cpu, c_opt, init_export, profile, raw, build_out_path, profile_data, pgo, cache_dir, tag[..config_length], null, key);
 }
 
 fn compile_worker(slot: i64, total: i64, input: const u8[:], tag: i64, out: u8[>..]&) -> bool {

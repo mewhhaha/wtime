@@ -969,6 +969,32 @@ fn store_u64le(dst: i64, value: u64) {
     guest_store(dst, bytes);
 }
 
+fn read_pinned_fd(fd: i64, size_hint: i64, limit: i64, control: i64, out_total: i64&) -> i64 {
+    // Small inputs fit on the support stack. For larger files, batch
+    // appends into a reusable buffer, including growth after fstat.
+    var data: u8[4096] = [0; 4096];
+    let capacity = if size_hint > 1048576 { 1048576 } else { size_hint + 1 };
+    let buf = if size_hint > data.len { alloc_buffer(capacity) } else { 0 };
+    var total: i64 = 0;
+    var rc: i64 = 0;
+    loop {
+        let left = limit - total + 1;
+        let room = if buf > 0 { capacity } else { data.len };
+        let want = if left < room { left } else { room };
+        let n = if buf > 0 { pread_buffer(fd, buf, want, total) }
+                else { sys_pread(fd, data[..want], total) };
+        if n == -4 { continue; }
+        if n <= 0 { rc = n; break; }
+        if n == left { rc = -10002; break; }
+        if buf > 0 { append_buffer(control, buf, n); }
+        else { guest_append(control, data[..n]); }
+        total += n;
+    }
+    if buf > 0 { let _ = free_buffer(buf, capacity); }
+    out_total = total;
+    return rc;
+}
+
 // Open a regular file without blocking on FIFOs or acquiring a controlling
 // terminal. Keep any inherited /proc/self/fd/N offset intact via pread on
 // the newly opened file description.
@@ -993,27 +1019,8 @@ export fn wt_aot_read(ptr: i64, len: i64, meta: i64, mlen: i64, limit: i64, cont
         let _ = sys_close(fd);
         return -10002;
     }
-    // Small inputs fit on the support stack. For larger files, batch
-    // appends into a reusable buffer, including growth after fstat.
-    var data: u8[4096] = [0; 4096];
-    let capacity = if stat[6] > 1048576 { 1048576 } else { stat[6] + 1 };
-    let buf = if stat[6] > data.len { alloc_buffer(capacity) } else { 0 };
     var total: i64 = 0;
-    var rc: i64 = 0;
-    loop {
-        let left = limit - total + 1;
-        let room = if buf > 0 { capacity } else { data.len };
-        let want = if left < room { left } else { room };
-        let n = if buf > 0 { pread_buffer(fd, buf, want, total) }
-                else { sys_pread(fd, data[..want], total) };
-        if n == -4 { continue; }
-        if n <= 0 { rc = n; break; }
-        if n == left { rc = -10002; break; }
-        if buf > 0 { append_buffer(control, buf, n); }
-        else { guest_append(control, data[..n]); }
-        total += n;
-    }
-    if buf > 0 { let _ = free_buffer(buf, capacity); }
+    let rc = read_pinned_fd(fd, stat[6], limit, control, total);
     let _ = sys_close(fd);
     if rc == 0 { store_u64le(meta, total as! u64); }
     return rc;
@@ -1092,6 +1099,441 @@ export fn wt_aot_write(ptr: i64, len: i64, src: i64, size: i64) -> i64 {
         break;
     }
     let _ = sys_close(dir);
+    return rc;
+}
+
+fn store_cache_info(dst: i64, uid: i64, euid: i64, mode: i64) {
+    store_u64le(dst, uid as! u64);
+    store_u64le(dst + 8, euid as! u64);
+    store_u64le(dst + 16, mode as! u64);
+}
+
+fn next_path_component(buf: const u8[4096]&, len: i64, pos: i64&) -> i64, i64 {
+    while pos < len {
+        while pos < len && buf[pos] == '/' { pos += 1; }
+        let s = pos;
+        while pos < len && buf[pos] != '/' { pos += 1; }
+        if pos > s && !(pos - s == 1 && buf[s] == '.') { return s, pos; }
+    }
+    return -1, -1;
+}
+
+fn check_trusted_ancestor(st: const i64[18]&, euid: i64) -> i64 {
+    let uid = (st[3] >> 32) & 0xffffffff;
+    if uid != 0 && uid != euid { return -20007; }
+    let mode = st[3] & 0xfff;
+    // Reject non-sticky group/world-writable ancestors (0o022 without 0o1000).
+    if (mode & 0x12) != 0 && (mode & 0x200) == 0 { return -20008; }
+    return 0;
+}
+
+// Enforce an owner-controlled (0700), symlink-free private cache directory
+// hierarchy with pinned directory descriptors before creating any missing tail.
+fn open_cache_dir(ptr: i64, len: i64, out_control: i64, info: i64, ilen: i64) -> i64 {
+    if ilen != 24 { return -22; }
+    guest_check(ptr, len);
+    guest_check(info, 24);
+    store_cache_info(info, 0, 0, 0);
+    let root = grant_fd(0);
+    if root < 0 { return -13; }
+    var raw: u8[4096] = [0; 4096];
+    if descriptor_path(root, raw) != 1 || raw[0] != '/' { return -13; }
+    if len <= 0 { return -20001; }
+    if len >= raw.len { return -36; }
+    guest_copy(ptr, raw[..len]);
+    var scan: i64 = 0;
+    while scan < len {
+        while scan < len && raw[scan] == '/' { scan += 1; }
+        let s = scan;
+        while scan < len && raw[scan] != '/' {
+            if raw[scan] == 0 { return -22; }
+            scan += 1;
+        }
+        if scan - s == 2 && raw[s] == '.' && raw[s + 1] == '.' { return -20002; }
+    }
+    var abs: u8[4096] = [0; 4096];
+    var abs_len: i64 = 0;
+    if raw[0] == '/' {
+        for i in len { abs[i] = raw[i]; }
+        abs_len = len;
+    } else {
+        let cwd_n = sys_cwd(abs) - 1;
+        if cwd_n <= 0 || cwd_n + 1 + len >= abs.len { return -36; }
+        var p = cwd_n;
+        if abs[p - 1] != '/' { abs[p] = '/'; p += 1; }
+        for i in len { abs[p + i] = raw[i]; }
+        abs_len = p + len;
+    }
+    var pos: i64 = 0;
+    var s, e = next_path_component(abs, abs_len, pos);
+    if s < 0 { return -20003; }
+
+    var slash: u8[256] = [0; 256];
+    slash[0] = '/';
+    var dir = sys_openat(-100, slash, 0x290000, 0); // O_PATH | O_DIRECTORY | O_CLOEXEC
+    if dir < 0 { return dir; }
+    let euid = sys_geteuid();
+    var st: i64[18] = [0; 18];
+    let rst = sys_fstat(dir, st);
+    if rst < 0 { let _ = sys_close(dir); return rst; }
+    let r_anc = check_trusted_ancestor(st, euid);
+    if r_anc != 0 {
+        store_cache_info(info, (st[3] >> 32) & 0xffffffff, euid, st[3] & 0xfff);
+        guest_append(out_control, slash[..1]);
+        let _ = sys_close(dir);
+        return r_anc;
+    }
+
+    var built: u8[4096] = [0; 4096];
+    var built_len: i64 = 0;
+    var comp: u8[256] = [0; 256];
+    var in_missing = false;
+    while s >= 0 {
+        let comp_len = e - s;
+        if comp_len >= comp.len || built_len + 1 + comp_len >= built.len {
+            let _ = sys_close(dir);
+            return -36;
+        }
+        for i in comp_len { comp[i] = abs[s + i]; }
+        comp[comp_len] = 0;
+        built[built_len] = '/';
+        built_len += 1;
+        for i in comp_len { built[built_len + i] = abs[s + i]; }
+        built_len += comp_len;
+        let ns, ne = next_path_component(abs, abs_len, pos);
+        let is_last = ns < 0;
+
+        if !in_missing {
+            var child = sys_openat(dir, comp, 0x2a0000, 0); // O_PATH | O_NOFOLLOW | O_CLOEXEC
+            if child == -2 {
+                in_missing = true;
+            } else if child < 0 {
+                guest_append(out_control, built[..built_len]);
+                let _ = sys_close(dir);
+                return child;
+            } else {
+                let st_rc = sys_fstat(child, st);
+                if st_rc < 0 {
+                    guest_append(out_control, built[..built_len]);
+                    let _ = sys_close(child);
+                    let _ = sys_close(dir);
+                    return st_rc;
+                }
+                let kind = st[3] & 0xf000;
+                let mode = st[3] & 0xfff;
+                let uid = (st[3] >> 32) & 0xffffffff;
+                if kind == 0xa000 {
+                    let _ = sys_close(child);
+                    if uid != 0 {
+                        guest_append(out_control, built[..built_len]);
+                        let _ = sys_close(dir);
+                        return -20004;
+                    }
+                    if is_last {
+                        let _ = sys_close(dir);
+                        return -20005;
+                    }
+                    // Root-owned ancestor symlink: follow into target directory and verify it.
+                    let target = sys_openat(dir, comp, 0x90000, 0);
+                    if target < 0 {
+                        guest_append(out_control, built[..built_len]);
+                        let _ = sys_close(dir);
+                        return target;
+                    }
+                    let t_st = sys_fstat(target, st);
+                    if t_st < 0 || (st[3] & 0xf000) != 0x4000 {
+                        guest_append(out_control, built[..built_len]);
+                        let _ = sys_close(target);
+                        let _ = sys_close(dir);
+                        return if t_st < 0 { t_st } else { -20006 };
+                    }
+                    let anc = check_trusted_ancestor(st, euid);
+                    if anc != 0 {
+                        store_cache_info(info, (st[3] >> 32) & 0xffffffff, euid, st[3] & 0xfff);
+                        guest_append(out_control, built[..built_len]);
+                        let _ = sys_close(target);
+                        let _ = sys_close(dir);
+                        return anc;
+                    }
+                    let _ = sys_close(dir);
+                    dir = target;
+                    s = ns; e = ne;
+                    continue;
+                }
+                if kind != 0x4000 {
+                    let _ = sys_close(child);
+                    let _ = sys_close(dir);
+                    guest_append(out_control, built[..built_len]);
+                    return -20006;
+                }
+                if !is_last {
+                    let anc = check_trusted_ancestor(st, euid);
+                    if anc != 0 {
+                        store_cache_info(info, uid, euid, mode);
+                        guest_append(out_control, built[..built_len]);
+                        let _ = sys_close(child);
+                        let _ = sys_close(dir);
+                        return anc;
+                    }
+                    let _ = sys_close(dir);
+                    dir = child;
+                    s = ns; e = ne;
+                    continue;
+                }
+                if uid != euid {
+                    store_cache_info(info, uid, euid, mode);
+                    let _ = sys_close(child);
+                    let _ = sys_close(dir);
+                    return -20009;
+                }
+                if (mode & 0x12) != 0 {
+                    store_cache_info(info, uid, euid, mode);
+                    let _ = sys_close(child);
+                    let _ = sys_close(dir);
+                    return -20010;
+                }
+                if (mode & 0x3f) != 0 {
+                    let real_fd = sys_openat(dir, comp, 0xb0000, 0);
+                    if real_fd < 0 {
+                        let _ = sys_close(child);
+                        let _ = sys_close(dir);
+                        return real_fd;
+                    }
+                    var st2: i64[18] = [0; 18];
+                    if sys_fstat(real_fd, st2) < 0 || st2[0] != st[0] || st2[1] != st[1] ||
+                       ((st2[3] >> 32) & 0xffffffff) != euid || (st2[3] & 0x12) != 0 {
+                        let _ = sys_close(real_fd);
+                        let _ = sys_close(child);
+                        let _ = sys_close(dir);
+                        return -20011;
+                    }
+                    var ch = sys_fchmod(real_fd, 448); // 0700
+                    while ch == -4 { ch = sys_fchmod(real_fd, 448); }
+                    if ch < 0 || sys_fstat(real_fd, st2) < 0 || (st2[3] & 0x3f) != 0 ||
+                       ((st2[3] >> 32) & 0xffffffff) != euid {
+                        let _ = sys_close(real_fd);
+                        let _ = sys_close(child);
+                        let _ = sys_close(dir);
+                        return if ch < 0 { ch } else { -20011 };
+                    }
+                    let _ = sys_close(child);
+                    child = real_fd;
+                }
+                let _ = sys_close(dir);
+                dir = child;
+                break;
+            }
+        }
+        if in_missing {
+            let mk = sys_mkdirat(dir, comp, 448); // 0700
+            if mk < 0 && mk != -17 {
+                guest_append(out_control, built[..built_len]);
+                let _ = sys_close(dir);
+                return mk;
+            }
+            let child = sys_openat(dir, comp, 0xb0000, 0); // O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
+            if child < 0 {
+                guest_append(out_control, built[..built_len]);
+                let _ = sys_close(dir);
+                return child;
+            }
+            let st_rc = sys_fstat(child, st);
+            if st_rc < 0 {
+                guest_append(out_control, built[..built_len]);
+                let _ = sys_close(child);
+                let _ = sys_close(dir);
+                return st_rc;
+            }
+            let mode = st[3] & 0xfff;
+            let uid = (st[3] >> 32) & 0xffffffff;
+            if (st[3] & 0xf000) != 0x4000 || uid != euid || (mode & 0x12) != 0 {
+                guest_append(out_control, built[..built_len]);
+                let _ = sys_close(child);
+                let _ = sys_close(dir);
+                return -20011;
+            }
+            if (mode & 0x3f) != 0 {
+                var ch = sys_fchmod(child, 448);
+                while ch == -4 { ch = sys_fchmod(child, 448); }
+                if ch < 0 || sys_fstat(child, st) < 0 || (st[3] & 0x3f) != 0 {
+                    guest_append(out_control, built[..built_len]);
+                    let _ = sys_close(child);
+                    let _ = sys_close(dir);
+                    return if ch < 0 { ch } else { -20011 };
+                }
+            }
+            let _ = sys_close(dir);
+            dir = child;
+            s = ns; e = ne;
+        }
+    }
+    let canon_n = descriptor_path(dir, raw);
+    if canon_n <= 1 || raw[0] != '/' { let _ = sys_close(dir); return -20003; }
+    guest_append(out_control, raw[..canon_n]);
+    return dir;
+}
+
+export fn wt_aot_cache_dir(ptr: i64, len: i64, out_control: i64, info: i64, ilen: i64) -> i64 {
+    let dir = open_cache_dir(ptr,len,out_control,info,ilen);
+    if dir < 0 { return dir; }
+    let _ = sys_close(dir);
+    return 0;
+}
+
+fn copy_leaf_name(ptr: i64, len: i64, out: u8[256]&) -> bool {
+    if len <= 0 || len >= 240 { return false; }
+    guest_check(ptr, len);
+    guest_copy(ptr, out[..len]);
+    if out[0] == '.' && (len == 1 || (len == 2 && out[1] == '.')) { return false; }
+    for i in len { if out[i] == 0 || out[i] == '/' { return false; } }
+    out[len] = 0;
+    return true;
+}
+
+fn append_sha_ext(name: const u8[256]&, len: i64, out: u8[256]&) {
+    for i in len { out[i] = name[i]; }
+    let ext = ".sha256";
+    for i in ext.len { out[len + i] = ext[i]; }
+    out[len + ext.len] = 0;
+}
+
+// Verify entry directory (0700), artifact (0555), and sidecar (0444) ownership,
+// types, and permissions on pinned descriptors, reading both payloads for digest verification.
+export fn wt_aot_cache_hit(dir_ptr: i64, dir_len: i64, key_ptr: i64, key_len: i64,
+                           name_ptr: i64, name_len: i64, sha_control: i64, art_control: i64) -> i64 {
+    var key: u8[256] = [0; 256];
+    var name: u8[256] = [0; 256];
+    if !copy_leaf_name(key_ptr, key_len, key) || !copy_leaf_name(name_ptr, name_len, name) { return 0; }
+    let cache_fd = cli_open(dir_ptr, dir_len, 0xb0000);
+    if cache_fd < 0 { return 0; }
+    let euid = sys_geteuid();
+    var st: i64[18] = [0; 18];
+    if sys_fstat(cache_fd, st) < 0 || ((st[3] >> 32) & 0xffffffff) != euid || (st[3] & 0x3f) != 0 {
+        let _ = sys_close(cache_fd);
+        return 0;
+    }
+    let entry_fd = sys_openat(cache_fd, key, 0xb0000, 0);
+    let _ = sys_close(cache_fd);
+    if entry_fd < 0 { return 0; }
+    if sys_fstat(entry_fd, st) < 0 || (st[3] & 0xf000) != 0x4000 ||
+       ((st[3] >> 32) & 0xffffffff) != euid || (st[3] & 0xfff) != 448 {
+        let _ = sys_close(entry_fd);
+        return 0;
+    }
+    var sha_name: u8[256] = [0; 256];
+    append_sha_ext(name, name_len, sha_name);
+    let sha_fd = sys_openat(entry_fd, sha_name, 0xa0900, 0);
+    if sha_fd < 0 { let _ = sys_close(entry_fd); return 0; }
+    if sys_fstat(sha_fd, st) < 0 || (st[3] & 0xf000) != 0x8000 ||
+       ((st[3] >> 32) & 0xffffffff) != euid || (st[3] & 0xfff) != 292 ||
+       (st[6] != 65 && st[6] != 76) {
+        let _ = sys_close(sha_fd);
+        let _ = sys_close(entry_fd);
+        return 0;
+    }
+    let art_fd = sys_openat(entry_fd, name, 0xa0900, 0);
+    let _ = sys_close(entry_fd);
+    if art_fd < 0 { let _ = sys_close(sha_fd); return 0; }
+    if sys_fstat(art_fd, st) < 0 || (st[3] & 0xf000) != 0x8000 ||
+       ((st[3] >> 32) & 0xffffffff) != euid || (st[3] & 0xfff) != 365 ||
+       st[6] <= 0 || st[6] > 2147483647 {
+        let _ = sys_close(art_fd);
+        let _ = sys_close(sha_fd);
+        return 0;
+    }
+    var sha_buf: u8[80] = [0; 80];
+    var sha_total: i64 = 0;
+    loop {
+        let rem = 77 - sha_total;
+        let n = sys_pread(sha_fd, sha_buf[sha_total..sha_total + rem], sha_total);
+        if n == -4 { continue; }
+        if n < 0 { let _ = sys_close(art_fd); let _ = sys_close(sha_fd); return 0; }
+        if n == 0 { break; }
+        sha_total += n;
+        if sha_total > 76 { let _ = sys_close(art_fd); let _ = sys_close(sha_fd); return 0; }
+    }
+    let _ = sys_close(sha_fd);
+    if sha_total != 65 && sha_total != 76 { let _ = sys_close(art_fd); return 0; }
+    guest_append(sha_control, sha_buf[..sha_total]);
+    var art_total: i64 = 0;
+    let rc = read_pinned_fd(art_fd, st[6], 2147483647, art_control, art_total);
+    let _ = sys_close(art_fd);
+    return if rc == 0 && art_total > 0 { 1 } else { 0 };
+}
+
+fn stage_immutable_file(dir: i64, prefix: const u8[:], src: i64, size: i64, mode: i64,
+                        avoid: const u8[256]&, tmp_out: u8[256]&) -> i64 {
+    let digits = "0123456789abcdef";
+    for i in prefix.len { tmp_out[i] = prefix[i]; }
+    var bytes: u8[8] = [0; 8];
+    for _ in 64 {
+        if !random_fill(bytes) { return -5; }
+        for i in bytes.len {
+            tmp_out[prefix.len + i * 2] = digits[bytes[i] >> 4];
+            tmp_out[prefix.len + i * 2 + 1] = digits[bytes[i] & 15];
+        }
+        tmp_out[prefix.len + 16] = 0;
+        var same = true;
+        for i in prefix.len + 17 {
+            if tmp_out[i] != avoid[i] { same = false; break; }
+        }
+        if same { continue; }
+        let fd = sys_openat(dir, tmp_out, 0xa00c1, 384); // 0600 exclusive
+        if fd == -17 { continue; }
+        if fd < 0 { return fd; }
+        var rc = write_all_direct(fd, src, size);
+        if rc == 0 {
+            rc = sys_fchmod(fd, mode);
+            while rc == -4 { rc = sys_fchmod(fd, mode); }
+        }
+        let closed = sys_close(fd);
+        if rc == 0 { rc = closed; }
+        if rc != 0 { let _ = sys_unlinkat(dir, tmp_out, 0); }
+        return rc;
+    }
+    return -17;
+}
+
+// Create/verify the 0700 entry directory and atomically publish immutable
+// 0555 artifact + 0444 sidecar with rollback on partial failure.
+export fn wt_aot_cache_publish(dir_ptr: i64, dir_len: i64, out_control: i64, info: i64, ilen: i64,
+                               name_ptr: i64, name_len: i64, art_ptr: i64, art_len: i64,
+                               sha_ptr: i64, sha_len: i64) -> i64 {
+    guest_check(art_ptr, art_len);
+    guest_check(sha_ptr, sha_len);
+    charge_output(art_len);
+    charge_output(sha_len);
+    var name: u8[256] = [0; 256];
+    if !copy_leaf_name(name_ptr, name_len, name) { return -22; }
+    // Hold the checked directory until both renames have completed.
+    let entry_fd = open_cache_dir(dir_ptr,dir_len,out_control,info,ilen);
+    if entry_fd < 0 { return entry_fd; }
+    var sha_name: u8[256] = [0; 256];
+    append_sha_ext(name, name_len, sha_name);
+    var tmp_art: u8[256] = [0; 256];
+    var tmp_sha: u8[256] = [0; 256];
+    var rc = stage_immutable_file(entry_fd, ".wtime-art-", art_ptr, art_len, 365, name, tmp_art); // 0555
+    if rc != 0 { let _ = sys_close(entry_fd); return rc; }
+    rc = stage_immutable_file(entry_fd, ".wtime-sha-", sha_ptr, sha_len, 292, sha_name, tmp_sha); // 0444
+    if rc != 0 {
+        let _ = sys_unlinkat(entry_fd, tmp_art, 0);
+        let _ = sys_close(entry_fd);
+        return rc;
+    }
+    rc = sys_renameat(entry_fd, tmp_art, entry_fd, name);
+    if rc != 0 {
+        let _ = sys_unlinkat(entry_fd, tmp_art, 0);
+        let _ = sys_unlinkat(entry_fd, tmp_sha, 0);
+        let _ = sys_close(entry_fd);
+        return rc;
+    }
+    rc = sys_renameat(entry_fd, tmp_sha, entry_fd, sha_name);
+    if rc != 0 {
+        let _ = sys_unlinkat(entry_fd, tmp_sha, 0);
+        let _ = sys_unlinkat(entry_fd, sha_name, 0);
+        let _ = sys_unlinkat(entry_fd, name, 0);
+    }
+    let _ = sys_close(entry_fd);
     return rc;
 }
 

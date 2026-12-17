@@ -161,3 +161,20 @@ fn read_regular(path: const u8[:], limit: u64, out: u8[>..]&, size: u64&) -> i64
     let _ = wwasi::native_ctl(fd,0,0);
     return rc;
 }
+
+fn ensure_cache_dir(path: const u8[:], resolved: u8[>..]&, msg: u8[>..]&) -> bool {
+    let _ = path; let _ = resolved; let _ = msg;
+    return false;
+}
+
+fn read_cache_entry(dir: const u8[:], key: const u8[:], name: const u8[:],
+                    sha: u8[>..]&, art: u8[>..]&) -> bool {
+    let _ = dir; let _ = key; let _ = name; let _ = sha; let _ = art;
+    return false;
+}
+
+fn publish_cache_entry(dir: const u8[:], key: const u8[:], name: const u8[:],
+                       art: const u8[:], sha: const u8[:], msg: u8[>..]&) -> bool {
+    let _ = dir; let _ = key; let _ = name; let _ = art; let _ = sha; let _ = msg;
+    return false;
+}
