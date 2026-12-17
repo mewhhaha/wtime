@@ -1,0 +1,17 @@
+(module
+  (import "env" "mem" (memory 1 8 shared))
+  (func (export "add") (local $i i32)
+    (loop $again
+      (drop (i64.atomic.rmw.add (i32.const 0) (i64.const 1)))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br_if $again (i32.lt_u (local.get $i) (i32.const 1000)))))
+  (func (export "wait") (param i32 i64) (result i32)
+    (memory.atomic.wait32 (i32.const 0) (local.get 0) (local.get 1)))
+  (func (export "wide") (param i64) (result i32)
+    (memory.atomic.wait64 (i32.const 0) (i64.const 0) (local.get 0)))
+  (func (export "notify") (param i32 i32) (result i32)
+    (memory.atomic.notify (local.get 0) (local.get 1)))
+  (func (export "read") (param i32) (result i32) (i32.atomic.load (local.get 0)))
+  (func (export "grow") (param i32) (result i32) (memory.grow (local.get 0)))
+  (func (export "size") (result i32) (memory.size))
+  (func (export "fence") atomic.fence))

@@ -1,0 +1,13 @@
+(module
+  (memory $a 1 4)
+  (memory $b 1 4 shared)
+  (memory $c 1 4)
+  (func (export "grow_and_write") (param i32)
+    (drop (memory.grow $b (i32.const 1)))
+    (drop (memory.grow $c (i32.const 1)))
+    (i32.store $a (i32.const 0) (local.get 0))
+    (i32.store $b (i32.const 65536) (i32.const 20))
+    (i32.store $c (i32.const 65536) (i32.const 3)))
+  (func (export "read") (param i32) (result i32)
+    (i32.add (i32.add (i32.load $a (i32.const 0)) (local.get 0))
+             (i32.add (i32.load $b (i32.const 65536)) (i32.load $c (i32.const 65536))))))

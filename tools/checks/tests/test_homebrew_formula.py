@@ -12,18 +12,19 @@ spec.loader.exec_module(hb)
 
 
 def make_full_checksums(tag: str = "v0.7.0") -> tuple[str, dict[str, str]]:
-    """Build a complete 16-entry release SHA256SUMS.txt matching `.github/workflows/release.yml`."""
+    """Build a complete 25-entry release SHA256SUMS.txt matching `.github/workflows/release.yml`."""
     entries: dict[str, str] = {}
     lines: list[str] = []
     counter = 1
     for target in (
+        "x86_64-apple-darwin",
         "aarch64-apple-darwin",
         "aarch64-unknown-linux-gnu",
         "x86_64-unknown-linux-gnu",
         "x86_64-pc-windows-msvc",
     ):
         ext = "zip" if "windows" in target else "tar.gz"
-        for binary in ("wtime-cli", "wtime-aot", "wtime-run", "wtime-bindgen"):
+        for binary in ("wtime-cli", "wtime-aot", "wtime-run", "wtime-bindgen", "wtime-c-api"):
             filename = f"{binary}-{tag}-{target}.{ext}"
             digest = f"{counter:064x}"
             counter += 1
@@ -54,6 +55,7 @@ class HomebrewFormulaTests(unittest.TestCase):
             self.assertIn(f'bin.install "{extra}"', formula)
 
         for target in (
+            "x86_64-apple-darwin",
             "aarch64-apple-darwin",
             "aarch64-unknown-linux-gnu",
             "x86_64-unknown-linux-gnu",

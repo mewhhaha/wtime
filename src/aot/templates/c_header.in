@@ -1,0 +1,179 @@
+#ifndef WTIME_AOT_RT_H
+#define WTIME_AOT_RT_H
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#include <stdint.h>
+#include <stddef.h>
+#include <stdlib.h>
+#include <string.h>
+#ifdef _WIN32
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0602
+#endif
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#include <math.h>
+#define PUBLIC __declspec(dllexport)
+#define PRIVATE
+#else
+#include <pthread.h>
+#include <sys/mman.h>
+#include <math.h>
+
+#define PUBLIC __attribute__((visibility("default")))
+#define PRIVATE __attribute__((visibility("hidden")))
+#endif
+#define NOINLINE __attribute__((noinline))
+#define WT_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#define WT_LIKELY(x) __builtin_expect(!!(x), 1)
+
+#if (defined(__clang__) || defined(__GNUC__)) && defined(WT_MEM0_MIN_BYTES) && (WT_MEM0_MIN_BYTES > 0ULL)
+#define WT_ASSUME_MEM0_MIN(ml) do { if ((uint64_t)(ml) < WT_MEM0_MIN_BYTES) __builtin_unreachable(); } while (0)
+#else
+#define WT_ASSUME_MEM0_MIN(ml) ((void)0)
+#endif
+
+#if defined(WT_GUARD_PAGES) && defined(__linux__) && (defined(__clang__) || defined(__GNUC__)) && !defined(WT_SPECTRE_MITIGATIONS)
+#define WT_GUARD_ACTIVE 1
+#include <signal.h>
+#include <setjmp.h>
+#define WT_GUARD_SPAN ((size_t)((1ULL << 33) + 65536ULL))
+#endif
+
+#if __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
+#error "This Wasm target requires little-endian memory"
+#endif
+
+#if defined(__x86_64__)
+#include <xmmintrin.h>
+static inline uint64_t fp_get(void) { return _mm_getcsr(); }
+static inline void fp_set(uint64_t mode) { _mm_setcsr(mode); }
+#define GUEST_MODE 0x1f80u
+#elif defined(__aarch64__)
+static inline uint64_t fp_get(void) {
+    uint64_t mode;
+    __asm__ volatile ("mrs %0, fpcr" : "=r"(mode));
+    return mode;
+}
+static inline void fp_set(uint64_t mode) { __asm__ volatile ("msr fpcr, %0" :: "r"(mode)); }
+#define GUEST_MODE 0u
+#else
+#error "Unsupported floating point environment"
+#endif
+
+#ifdef WT_SPECTRE_MITIGATIONS
+#if defined(__x86_64__)
+#define WT_SPEC_BARRIER() _mm_lfence()
+#elif defined(__aarch64__)
+#define WT_SPEC_BARRIER() __asm__ volatile ("dsb sy; isb" ::: "memory")
+#else
+#error "WT_SPECTRE_MITIGATIONS requires x86-64 or AArch64 hardware speculation barriers"
+#endif
+#else
+#define WT_SPEC_BARRIER() ((void)0)
+#endif
+
+#if defined(__clang__) || defined(__GNUC__)
+typedef uint64_t wt_v128 __attribute__((vector_size(16)));
+#define WT_V128_ZERO ((wt_v128){0ULL, 0ULL})
+#define WT_V128_PAIR(lo, hi) ((wt_v128){(uint64_t)(lo), (uint64_t)(hi)})
+#else
+__extension__ typedef unsigned __int128 wt_v128;
+#define WT_V128_ZERO ((wt_v128)0)
+#define WT_V128_PAIR(lo, hi) (((wt_v128)(uint64_t)(hi) << 64) | (uint64_t)(lo))
+#endif
+typedef union { uint64_t u; uint64_t words[2]; uint8_t bytes[16]; wt_v128 v; } V;
+typedef struct { uint8_t *base; size_t len; unsigned bound; } Memory;
+typedef int32_t (*Callback)(void *,void *,uint32_t,uint64_t,uint64_t,uint64_t *);
+
+#if defined(__clang__) || defined(__GNUC__)
+typedef uint8_t  wt_u8u   __attribute__((aligned(1), may_alias));
+typedef uint16_t wt_u16u  __attribute__((aligned(1), may_alias));
+typedef uint32_t wt_u32u  __attribute__((aligned(1), may_alias));
+typedef uint64_t wt_u64u  __attribute__((aligned(1), may_alias));
+typedef uint64_t wt_u128u __attribute__((vector_size(16), aligned(1), may_alias));
+#endif
+
+#ifdef WT_GUARD_ACTIVE
+#define WT_M0_L(uty, p, dst) do { (dst) = *(const volatile uty *)(p); } while (0)
+#define WT_M0_S(uty, p, val) do { *(volatile uty *)(p) = (uty)(val); } while (0)
+#else
+#define WT_M0_L(uty, p, dst) do { uty _v; memcpy(&_v, (p), sizeof(uty)); (dst) = _v; } while (0)
+#define WT_M0_S(uty, p, val) do { uty _v = (uty)(val); memcpy((p), &_v, sizeof(uty)); } while (0)
+#endif
+#if defined(__clang__) || defined(__GNUC__)
+#ifdef WT_SPECTRE_MITIGATIONS
+#define WT_M0_L_INBOUNDS(uty, p, dst) WT_M0_L(uty, p, dst)
+#define WT_M0_S_INBOUNDS(uty, p, val) WT_M0_S(uty, p, val)
+#elif defined(WT_GUARD_ACTIVE)
+#define WT_M0_L_INBOUNDS(uty, p, dst) do { (dst) = *(const uty *)(p); } while (0)
+#define WT_M0_S_INBOUNDS(uty, p, val) do { *(volatile uty *)(p) = (uty)(val); } while (0)
+#else
+#define WT_M0_L_INBOUNDS(uty, p, dst) do { (dst) = *(const uty *)(p); } while (0)
+#define WT_M0_S_INBOUNDS(uty, p, val) do { *(uty *)(p) = (uty)(val); } while (0)
+#endif
+#else
+#define WT_M0_L_INBOUNDS(uty, p, dst) WT_M0_L(uty, p, dst)
+#define WT_M0_S_INBOUNDS(uty, p, val) WT_M0_S(uty, p, val)
+#endif
+
+static inline uint8_t *range(Memory m, uint64_t pos, uint64_t off, uint64_t size) {
+    if (pos > m.len || off > m.len-pos || size > m.len-pos-off) return NULL;
+    WT_SPEC_BARRIER();
+    return m.base + pos + off;
+}
+
+static inline float wt_f32_bits(uint32_t x) { float v; memcpy(&v,&x,4); return v; }
+static inline double wt_f64_bits(uint64_t x) { double v; memcpy(&v,&x,8); return v; }
+// Materialize the result of each distinct Wasm operation even when a
+// client compiles without -ffp-contract=off.
+static inline uint32_t bits32(float v) { volatile float t=v; float r=t; uint32_t x; memcpy(&x,&r,4); return x; }
+static inline uint64_t bits64(double v) { volatile double t=v; double r=t; uint64_t x; memcpy(&x,&r,8); return x; }
+
+static inline float wt_f32_min(float a, float b) {
+    if (isnan(a) || isnan(b)) return wt_f32_bits(0x7fc00000u);
+    if (a == b) return signbit(a) ? a : b;
+    return a < b ? a : b;
+}
+static inline float wt_f32_max(float a, float b) {
+    if (isnan(a) || isnan(b)) return wt_f32_bits(0x7fc00000u);
+    if (a == b) return !signbit(a) ? a : b;
+    return a > b ? a : b;
+}
+static inline double wt_f64_min(double a, double b) {
+    if (isnan(a) || isnan(b)) return wt_f64_bits(0x7ff8000000000000ULL);
+    if (a == b) return signbit(a) ? a : b;
+    return a < b ? a : b;
+}
+static inline double wt_f64_max(double a, double b) {
+    if (isnan(a) || isnan(b)) return wt_f64_bits(0x7ff8000000000000ULL);
+    if (a == b) return !signbit(a) ? a : b;
+    return a > b ? a : b;
+}
+
+// Promote f32 exactly. Compare the truncated value with powers of two
+// before casting, including for -1 < x < 0 and either side of INT64_MAX.
+static inline uint8_t wt_truncate(double value, int wide, int uns, int sat, uint64_t *out) {
+    if (isnan(value)) {
+        if (!sat) return 7;
+        *out = 0;
+        return 0;
+    }
+    double t = __builtin_trunc(value);
+    double top = wide ? 0x1p63 : 0x1p31;
+    if (t < (uns ? 0.0 : -top)) {
+        if (!sat) return 6;
+        *out = uns ? 0 : (wide ? UINT64_C(1)<<63 : UINT64_C(1)<<31);
+    } else if (t >= (uns ? 2*top : top)) {
+        if (!sat) return 6;
+        *out = (wide ? UINT64_MAX : UINT32_MAX) >> !uns;
+    } else {
+        *out = uns ? (uint64_t)t : (uint64_t)(int64_t)t;
+        if (!wide) *out = (uint32_t)*out;
+    }
+    return 0;
+}
+
+#endif

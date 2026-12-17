@@ -1,33 +1,36 @@
 # syntax=docker/dockerfile:1.7
-# Multi-stage production container image for `wtime-run` (native AOT Component Model + WASI P1/P2 + TLS).
-
-FROM rust:1.99-bookworm AS builder
-
+# The bootstrap compiler runs on Linux x64 and cross-compiles the ARM64 host.
+# Release automation supplies the already verified runner as a named build
+# context called "builder", with the same /out layout as this stage.
+FROM --platform=linux/amd64 docker.io/library/debian:trixie-slim AS builder
 WORKDIR /src
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates curl python3 libgcc-s1 && rm -rf /var/lib/apt/lists/*
+RUN set -eu; mkdir -p /opt/goose; \
+    curl -fsSL --retry 4 -o goose.tar.gz https://github.com/mewhhaha/goose-to-wasm/releases/download/v2026.6-7/goose-to-wasm-v2026.6-7-linux-x64.tar.gz; \
+    curl -fsSL --retry 4 -o aot.tar.gz https://github.com/mewhhaha/wtime/releases/download/v0.17.1/wtime-aot-v0.17.1-x86_64-unknown-linux-gnu.tar.gz; \
+    echo '42ac0899442e0c2ce5f45a7e8e16fe8de497879ae0df7d9281136a34ab9f3851  goose.tar.gz' | sha256sum -c -; \
+    echo '519a30f17d9cb67b3e5a09ca599949aaf8daab8eb390638099bc9f990c8a9285  aot.tar.gz' | sha256sum -c -; \
+    tar -xf goose.tar.gz --strip-components=1 -C /opt/goose; \
+    tar -xf aot.tar.gz -C /usr/local/bin wtime-aot; \
+    chmod +x /opt/goose/bin/goosew /usr/local/bin/wtime-aot
+COPY scripts ./scripts
+COPY src ./src
+ARG TARGETARCH
+RUN set -eu; case "$TARGETARCH" in amd64) arch=x64 ;; arm64) arch=aarch64 ;; *) exit 1 ;; esac; \
+    python3 -B scripts/build.py --goosew /opt/goose/bin/goosew --backend "$arch" \
+      --target wtime-aot --target wtime-run --system-tls; \
+    python3 -B scripts/package_aot.py --tool build/wtime-run.host.elf /out/wtime-run; \
+    cp build/LICENSE.roots /out/
 
-COPY Cargo.toml Cargo.lock rust-toolchain.toml LICENSE-MIT LICENSE-APACHE README.md ./
-COPY crates ./crates
-COPY tools/wtime-aot ./tools/wtime-aot
-COPY tools/wtime-wasi ./tools/wtime-wasi
-COPY tools/wtime-wasi-host ./tools/wtime-wasi-host
-COPY tools/wtime-component ./tools/wtime-component
-COPY tools/wtime-bindgen ./tools/wtime-bindgen
-COPY tools/wtime-component-host ./tools/wtime-component-host
-
-RUN cargo build --release --locked --features tls \
-      --manifest-path tools/wtime-component-host/Cargo.toml \
-      --bin wtime-run \
-    && strip /src/tools/wtime-component-host/target/release/wtime-run
-
-FROM gcr.io/distroless/cc-debian12:nonroot
-
+FROM docker.io/library/debian:bookworm-slim AS runtime
 LABEL org.opencontainers.image.title="wtime-run" \
       org.opencontainers.image.description="Native AOT WebAssembly Component Model and WASI runtime" \
       org.opencontainers.image.source="https://github.com/mewhhaha/wtime" \
       org.opencontainers.image.licenses="MIT OR Apache-2.0"
-
-COPY --from=builder /src/tools/wtime-component-host/target/release/wtime-run /usr/local/bin/wtime-run
-
-USER nonroot:nonroot
-
+RUN apt-get update && apt-get install -y --no-install-recommends libssl3 \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=builder /out/wtime-run /usr/local/bin/wtime-run
+COPY --from=builder /out/LICENSE.roots /usr/share/doc/wtime-run/LICENSE.roots
+USER 65532:65532
 ENTRYPOINT ["/usr/local/bin/wtime-run"]

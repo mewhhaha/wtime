@@ -2,400 +2,36 @@ name: Release
 
 on:
   push:
-    tags:
-      - 'v*'
-  workflow_dispatch:
-    inputs:
-      tag:
-        description: 'Release tag (e.g. v0.1.19) when running manually'
-        required: false
-        default: ''
+    tags: ['v*']
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  build:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-24.04
-            target: x86_64-unknown-linux-gnu
-          - os: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-gnu
-          - os: macos-15
-            target: aarch64-apple-darwin
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: 1.99.0
-      - name: Determine release tag
-        id: meta
-        run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ -n "${{ inputs.tag }}" ]; then
-            TAG="${{ inputs.tag }}"
-          else
-            TAG="${GITHUB_REF_NAME}"
-          fi
-          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
-      - name: Build release binaries
-        run: |
-          set -euo pipefail
-          cargo build --release --locked -p wtime-cli
-          cargo build --release --locked --manifest-path tools/wtime-aot/Cargo.toml
-          cargo build --release --locked --features tls --manifest-path tools/wtime-component-host/Cargo.toml --bin wtime-run
-          cargo build --release --locked --manifest-path tools/wtime-bindgen/Cargo.toml --bin wtime-bindgen
-          cargo build --release --locked --manifest-path tools/wtime-c-api/Cargo.toml
-          strip target/release/wtime-cli tools/wtime-aot/target/release/wtime-aot tools/wtime-component-host/target/release/wtime-run tools/wtime-bindgen/target/release/wtime-bindgen
-          if [ "${{ runner.os }}" = "macOS" ]; then
-            install_name_tool -id @rpath/libwtime_c_api.dylib tools/wtime-c-api/target/release/libwtime_c_api.dylib
-            strip -x tools/wtime-c-api/target/release/libwtime_c_api.dylib
-            codesign --force --sign - target/release/wtime-cli tools/wtime-aot/target/release/wtime-aot tools/wtime-component-host/target/release/wtime-run tools/wtime-bindgen/target/release/wtime-bindgen tools/wtime-c-api/target/release/libwtime_c_api.dylib
-          else
-            strip --strip-unneeded tools/wtime-c-api/target/release/libwtime_c_api.so
-          fi
-      - name: Build and verify the optional Linux x64 tier compiler
-        if: matrix.target == 'x86_64-unknown-linux-gnu'
-        run: |
-          set -euo pipefail
-          host=tools/wtime-aot/host
-          cargo test --locked --manifest-path "$host/Cargo.toml" --example auto_tier
-          cargo build --release --locked --manifest-path "$host/Cargo.toml" --example wtime_tier
-          plugin="$host/target/release/examples/libwtime_tier.so"
-          strip --strip-unneeded "$plugin"
-          python3 -B - "$plugin" <<'PY'
-          import ctypes, sys
-          plugin = ctypes.CDLL(sys.argv[1])
-          for entry in ("compile", "module_drop", "attach", "poll", "session_drop"):
-              getattr(plugin, f"wtime_tier_{entry}_v1")
-          PY
-      - name: Smoke test built binaries
-        run: |
-          set -euo pipefail
-          TAG="${{ steps.meta.outputs.tag }}"
-          ./target/release/wtime-cli --help >/dev/null
-          CLI_VER="$(./target/release/wtime-cli --version)"
-          ./tools/wtime-aot/target/release/wtime-aot --help >/dev/null
-          ./tools/wtime-component-host/target/release/wtime-run --help >/dev/null
-          ./tools/wtime-component-host/target/release/wtime-run compile --help >/dev/null
-          ./tools/wtime-component-host/target/release/wtime-run compose --help >/dev/null
-          RUN_VER="$(./tools/wtime-component-host/target/release/wtime-run --version)"
-          ./tools/wtime-bindgen/target/release/wtime-bindgen --help >/dev/null
-          BINDGEN_VER="$(./tools/wtime-bindgen/target/release/wtime-bindgen --version)"
-
-          C_API_LIB_DIR="$(pwd)/tools/wtime-c-api/target/release"
-          cat <<'EOF' > /tmp/wtime_c_api_ver.c
-          #include <stdio.h>
-          #include "wtime.h"
-          int main(void) {
-              puts(wtime_version());
-              return 0;
-          }
-          EOF
-          cc -std=c99 -Wall -Wextra -Werror \
-            -I"tools/wtime-c-api/include" /tmp/wtime_c_api_ver.c \
-            -L"${C_API_LIB_DIR}" -lwtime_c_api -Wl,-rpath,"${C_API_LIB_DIR}" \
-            -o /tmp/wtime_c_api_ver
-          C_API_VER="$(/tmp/wtime_c_api_ver)"
-          rm -f /tmp/wtime_c_api_ver.c /tmp/wtime_c_api_ver
-
-          case "${TAG}" in
-            v*)
-              EXPECTED="${TAG#v}"
-              echo "${CLI_VER}" | grep -Fq "${EXPECTED}" || {
-                echo "error: wtime-cli --version ('${CLI_VER}') does not match tag '${TAG}'" >&2
-                exit 1
-              }
-              echo "${RUN_VER}" | grep -Fq "${EXPECTED}" || {
-                echo "error: wtime-run --version ('${RUN_VER}') does not match tag '${TAG}'" >&2
-                exit 1
-              }
-              echo "${BINDGEN_VER}" | grep -Fq "${EXPECTED}" || {
-                echo "error: wtime-bindgen --version ('${BINDGEN_VER}') does not match tag '${TAG}'" >&2
-                exit 1
-              }
-              echo "${C_API_VER}" | grep -Fq "${EXPECTED}" || {
-                echo "error: wtime-c-api wtime_version() ('${C_API_VER}') does not match tag '${TAG}'" >&2
-                exit 1
-              }
-              ;;
-          esac
-      - name: Package tarballs and checksums
-        run: |
-          set -euo pipefail
-          TAG="${{ steps.meta.outputs.tag }}"
-          TARGET="${{ matrix.target }}"
-          mkdir -p dist
-
-          mkdir -p "stage/wtime-cli"
-          cp target/release/wtime-cli LICENSE-MIT LICENSE-APACHE README.md "stage/wtime-cli/"
-          tar -C "stage/wtime-cli" -czf "dist/wtime-cli-${TAG}-${TARGET}.tar.gz" wtime-cli LICENSE-MIT LICENSE-APACHE README.md
-
-          mkdir -p "stage/wtime-aot"
-          cp tools/wtime-aot/target/release/wtime-aot LICENSE-MIT LICENSE-APACHE tools/wtime-aot/README.md "stage/wtime-aot/"
-          aot_files=(wtime-aot LICENSE-MIT LICENSE-APACHE README.md)
-          if [[ "$TARGET" == x86_64-unknown-linux-gnu ]]; then
-            cp tools/wtime-aot/host/target/release/examples/libwtime_tier.so stage/wtime-aot/
-            guide=host/examples/auto_tier
-            mkdir -p "stage/wtime-aot/$guide"
-            cp "tools/wtime-aot/$guide/README.md" "tools/wtime-aot/$guide/check_pen.sh" "stage/wtime-aot/$guide/"
-            aot_files+=(libwtime_tier.so "$guide/README.md" "$guide/check_pen.sh")
-          fi
-          tar -C "stage/wtime-aot" -czf "dist/wtime-aot-${TAG}-${TARGET}.tar.gz" "${aot_files[@]}"
-
-          mkdir -p "stage/wtime-run"
-          cp tools/wtime-component-host/target/release/wtime-run LICENSE-MIT LICENSE-APACHE tools/wtime-component-host/README.md "stage/wtime-run/"
-          tar -C "stage/wtime-run" -czf "dist/wtime-run-${TAG}-${TARGET}.tar.gz" wtime-run LICENSE-MIT LICENSE-APACHE README.md
-
-          mkdir -p "stage/wtime-bindgen"
-          cp tools/wtime-bindgen/target/release/wtime-bindgen LICENSE-MIT LICENSE-APACHE tools/wtime-bindgen/README.md "stage/wtime-bindgen/"
-          tar -C "stage/wtime-bindgen" -czf "dist/wtime-bindgen-${TAG}-${TARGET}.tar.gz" wtime-bindgen LICENSE-MIT LICENSE-APACHE README.md
-
-          mkdir -p "stage/wtime-c-api/include" "stage/wtime-c-api/lib"
-          cp tools/wtime-c-api/include/wtime.h "stage/wtime-c-api/include/"
-          cp tools/wtime-c-api/target/release/libwtime_c_api.a "stage/wtime-c-api/lib/"
-          if [ "${{ runner.os }}" = "macOS" ]; then
-            cp tools/wtime-c-api/target/release/libwtime_c_api.dylib "stage/wtime-c-api/lib/"
-          else
-            cp tools/wtime-c-api/target/release/libwtime_c_api.so "stage/wtime-c-api/lib/"
-          fi
-          cp LICENSE-MIT LICENSE-APACHE tools/wtime-c-api/README.md "stage/wtime-c-api/"
-          tar -C "stage/wtime-c-api" -czf "dist/wtime-c-api-${TAG}-${TARGET}.tar.gz" include lib LICENSE-MIT LICENSE-APACHE README.md
-
-          (
-            cd dist
-            if command -v sha256sum >/dev/null 2>&1; then
-              sha256sum "wtime-cli-${TAG}-${TARGET}.tar.gz" "wtime-aot-${TAG}-${TARGET}.tar.gz" "wtime-run-${TAG}-${TARGET}.tar.gz" "wtime-bindgen-${TAG}-${TARGET}.tar.gz" "wtime-c-api-${TAG}-${TARGET}.tar.gz" > "SHA256SUMS-${TARGET}.txt"
-            else
-              shasum -a 256 "wtime-cli-${TAG}-${TARGET}.tar.gz" "wtime-aot-${TAG}-${TARGET}.tar.gz" "wtime-run-${TAG}-${TARGET}.tar.gz" "wtime-bindgen-${TAG}-${TARGET}.tar.gz" "wtime-c-api-${TAG}-${TARGET}.tar.gz" > "SHA256SUMS-${TARGET}.txt"
-            fi
-          )
-      - uses: actions/upload-artifact@v4
-        with:
-          name: dist-${{ matrix.target }}
-          path: dist/*
-
-  build-windows:
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: 1.99.0
-      - name: Determine release tag
-        id: meta
-        shell: pwsh
-        run: |
-          if ("${{ github.event_name }}" -eq "workflow_dispatch" -and -not [string]::IsNullOrEmpty("${{ inputs.tag }}")) {
-            $tag = "${{ inputs.tag }}"
-          } else {
-            $tag = $env:GITHUB_REF_NAME
-          }
-          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
-      - name: Build Windows release binaries
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          cargo build --release --locked -p wtime-cli
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo build --release --locked --manifest-path tools/wtime-aot/Cargo.toml
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo build --release --locked --features tls --manifest-path tools/wtime-component-host/Cargo.toml --bin wtime-run
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo build --release --locked --manifest-path tools/wtime-bindgen/Cargo.toml --bin wtime-bindgen
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo build --release --locked --manifest-path tools/wtime-c-api/Cargo.toml
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Smoke test built Windows binaries
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          $tag = "${{ steps.meta.outputs.tag }}"
-          .\target\release\wtime-cli.exe --help | Out-Null
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $cliVer = (.\target\release\wtime-cli.exe --version | Out-String).Trim()
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          .\tools\wtime-aot\target\release\wtime-aot.exe --help | Out-Null
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          .\tools\wtime-component-host\target\release\wtime-run.exe --help | Out-Null
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          .\tools\wtime-component-host\target\release\wtime-run.exe compile --help | Out-Null
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          .\tools\wtime-component-host\target\release\wtime-run.exe compose --help | Out-Null
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $runVer = (.\tools\wtime-component-host\target\release\wtime-run.exe --version | Out-String).Trim()
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          .\tools\wtime-bindgen\target\release\wtime-bindgen.exe --help | Out-Null
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $bindgenVer = (.\tools\wtime-bindgen\target\release\wtime-bindgen.exe --version | Out-String).Trim()
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-          $cApiDll = (Resolve-Path tools\wtime-c-api\target\release\wtime_c_api.dll).Path
-          $cApiDllEsc = $cApiDll.Replace('\', '\\')
-          Add-Type -TypeDefinition @"
-          using System;
-          using System.Runtime.InteropServices;
-          public static class WtimeCApiProbe {
-              [DllImport("$cApiDllEsc", CallingConvention = CallingConvention.Cdecl)]
-              private static extern IntPtr wtime_version();
-              public static string Version() {
-                  return Marshal.PtrToStringUTF8(wtime_version());
-              }
-          }
-          "@
-          $cApiVer = [WtimeCApiProbe]::Version()
-          if ([string]::IsNullOrEmpty($cApiVer)) {
-            throw "wtime_c_api.dll wtime_version() returned empty string"
-          }
-
-          if ($tag.StartsWith("v")) {
-            $expected = $tag.Substring(1)
-            if (-not $cliVer.Contains($expected)) {
-              throw "wtime-cli.exe --version ('$cliVer') does not match tag '$tag'"
-            }
-            if (-not $runVer.Contains($expected)) {
-              throw "wtime-run.exe --version ('$runVer') does not match tag '$tag'"
-            }
-            if (-not $bindgenVer.Contains($expected)) {
-              throw "wtime-bindgen.exe --version ('$bindgenVer') does not match tag '$tag'"
-            }
-            if (-not $cApiVer.Contains($expected)) {
-              throw "wtime_c_api.dll wtime_version() ('$cApiVer') does not match tag '$tag'"
-            }
-          }
-      - name: Package zip archives and checksums
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          $tag = "${{ steps.meta.outputs.tag }}"
-          $target = "x86_64-pc-windows-msvc"
-          $cliArchive = "wtime-cli-$tag-$target.zip"
-          $aotArchive = "wtime-aot-$tag-$target.zip"
-          $runArchive = "wtime-run-$tag-$target.zip"
-          $bindgenArchive = "wtime-bindgen-$tag-$target.zip"
-          $cApiArchive = "wtime-c-api-$tag-$target.zip"
-          New-Item -ItemType Directory -Force -Path dist, stage\wtime-cli, stage\wtime-aot, stage\wtime-run, stage\wtime-bindgen, stage\wtime-c-api\include, stage\wtime-c-api\lib | Out-Null
-          Copy-Item target\release\wtime-cli.exe, LICENSE-MIT, LICENSE-APACHE, README.md -Destination stage\wtime-cli\
-          Compress-Archive -Path stage\wtime-cli\wtime-cli.exe, stage\wtime-cli\LICENSE-MIT, stage\wtime-cli\LICENSE-APACHE, stage\wtime-cli\README.md -DestinationPath "dist\$cliArchive" -Force
-          Copy-Item tools\wtime-aot\target\release\wtime-aot.exe, LICENSE-MIT, LICENSE-APACHE, tools\wtime-aot\README.md -Destination stage\wtime-aot\
-          Compress-Archive -Path stage\wtime-aot\wtime-aot.exe, stage\wtime-aot\LICENSE-MIT, stage\wtime-aot\LICENSE-APACHE, stage\wtime-aot\README.md -DestinationPath "dist\$aotArchive" -Force
-          Copy-Item tools\wtime-component-host\target\release\wtime-run.exe, LICENSE-MIT, LICENSE-APACHE, tools\wtime-component-host\README.md -Destination stage\wtime-run\
-          Compress-Archive -Path stage\wtime-run\wtime-run.exe, stage\wtime-run\LICENSE-MIT, stage\wtime-run\LICENSE-APACHE, stage\wtime-run\README.md -DestinationPath "dist\$runArchive" -Force
-          Copy-Item tools\wtime-bindgen\target\release\wtime-bindgen.exe, LICENSE-MIT, LICENSE-APACHE, tools\wtime-bindgen\README.md -Destination stage\wtime-bindgen\
-          Compress-Archive -Path stage\wtime-bindgen\wtime-bindgen.exe, stage\wtime-bindgen\LICENSE-MIT, stage\wtime-bindgen\LICENSE-APACHE, stage\wtime-bindgen\README.md -DestinationPath "dist\$bindgenArchive" -Force
-          Copy-Item tools\wtime-c-api\include\wtime.h -Destination stage\wtime-c-api\include\
-          Copy-Item tools\wtime-c-api\target\release\wtime_c_api.dll, tools\wtime-c-api\target\release\wtime_c_api.dll.lib, tools\wtime-c-api\target\release\wtime_c_api.lib -Destination stage\wtime-c-api\lib\
-          Copy-Item LICENSE-MIT, LICENSE-APACHE, tools\wtime-c-api\README.md -Destination stage\wtime-c-api\
-          Compress-Archive -Path stage\wtime-c-api\include, stage\wtime-c-api\lib, stage\wtime-c-api\LICENSE-MIT, stage\wtime-c-api\LICENSE-APACHE, stage\wtime-c-api\README.md -DestinationPath "dist\$cApiArchive" -Force
-          $cliHash = (Get-FileHash -Algorithm SHA256 -Path "dist\$cliArchive").Hash.ToLowerInvariant()
-          $aotHash = (Get-FileHash -Algorithm SHA256 -Path "dist\$aotArchive").Hash.ToLowerInvariant()
-          $runHash = (Get-FileHash -Algorithm SHA256 -Path "dist\$runArchive").Hash.ToLowerInvariant()
-          $bindgenHash = (Get-FileHash -Algorithm SHA256 -Path "dist\$bindgenArchive").Hash.ToLowerInvariant()
-          $cApiHash = (Get-FileHash -Algorithm SHA256 -Path "dist\$cApiArchive").Hash.ToLowerInvariant()
-          $distDir = (Resolve-Path dist).Path
-          [System.IO.File]::WriteAllText(
-            (Join-Path $distDir "SHA256SUMS-$target.txt"),
-            "$cliHash  $cliArchive`n$aotHash  $aotArchive`n$runHash  $runArchive`n$bindgenHash  $bindgenArchive`n$cApiHash  $cApiArchive`n",
-            (New-Object System.Text.UTF8Encoding($false))
-          )
-      - uses: actions/upload-artifact@v4
-        with:
-          name: dist-x86_64-pc-windows-msvc
-          path: dist/*
+  verify:
+    uses: ./.github/workflows/ci.yml
 
   publish:
-    needs: [build, build-windows]
+    needs: verify
     runs-on: ubuntu-24.04
+    permissions:
+      contents: write
     steps:
-      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
-          pattern: dist-*
+          name: wtime-release
           path: dist
-          merge-multiple: true
-      - name: Assemble SHA256SUMS.txt, Homebrew formula, and publish GitHub Release
+      - name: Publish the tested archives, checksums and Homebrew formula
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          set -euo pipefail
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ -n "${{ inputs.tag }}" ]; then
-            TAG="${{ inputs.tag }}"
-          else
-            TAG="${GITHUB_REF_NAME}"
-          fi
-          (
-            cd dist
-            cat SHA256SUMS-*.txt | LC_ALL=C sort -k2 > SHA256SUMS.txt
-            rm -f SHA256SUMS-*.txt
-            test "$(wc -l < SHA256SUMS.txt)" -eq 20
-            sha256sum -c SHA256SUMS.txt
-          )
-          case "${TAG}" in
-            v*)
-              python3 -B tools/checks/homebrew_formula.py \
-                --version "${TAG}" \
-                --checksums dist/SHA256SUMS.txt \
-                --repo "${GITHUB_REPOSITORY}" \
-                --output dist/wtime.rb
-              if command -v ruby >/dev/null 2>&1; then
-                ruby -c dist/wtime.rb
-              fi
-              ;;
-          esac
-          if gh release view "${TAG}" >/dev/null 2>&1; then
-            gh release upload "${TAG}" dist/* --clobber
-          else
-            gh release create "${TAG}" dist/* \
-              --title "wtime ${TAG}" \
-              --generate-notes
-          fi
-      - name: Update Homebrew tap repository (optional)
-        env:
-          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
-          HOMEBREW_TAP_REPO: ${{ vars.HOMEBREW_TAP_REPO }}
-        run: |
-          set -euo pipefail
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ -n "${{ inputs.tag }}" ]; then
-            TAG="${{ inputs.tag }}"
-          else
-            TAG="${GITHUB_REF_NAME}"
-          fi
-          case "${TAG}" in
-            v*) ;;
-            *)
-              echo "Non-release tag '${TAG}'; skipping Homebrew tap update."
-              exit 0
-              ;;
-          esac
-          if [ -z "${HOMEBREW_TAP_TOKEN}" ]; then
-            echo "HOMEBREW_TAP_TOKEN is not configured; skipping Homebrew tap push (dist/wtime.rb is attached to the GitHub Release)."
-            exit 0
-          fi
-          if [ ! -f dist/wtime.rb ]; then
-            echo "error: dist/wtime.rb was not generated" >&2
-            exit 1
-          fi
-          TAP_REPO="${HOMEBREW_TAP_REPO:-${GITHUB_REPOSITORY_OWNER}/homebrew-tap}"
-          TAP_DIR="$(mktemp -d)"
-          trap 'rm -rf "${TAP_DIR}"' EXIT
-          git clone --depth 1 "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/${TAP_REPO}.git" "${TAP_DIR}"
-          mkdir -p "${TAP_DIR}/Formula"
-          cp dist/wtime.rb "${TAP_DIR}/Formula/wtime.rb"
-          cd "${TAP_DIR}"
-          if git diff --quiet -- Formula/wtime.rb && [ -z "$(git status --porcelain -- Formula/wtime.rb)" ]; then
-            echo "Homebrew tap Formula/wtime.rb already up to date for ${TAG}."
-            exit 0
-          fi
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add Formula/wtime.rb
-          git commit -m "wtime ${TAG}"
-          git push origin HEAD
+          cd dist
+          sha256sum --strict -c SHA256SUMS.txt
+          gh release create "$GITHUB_REF_NAME" ./* --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --title "wtime $GITHUB_REF_NAME" --generate-notes
 
   publish-docker-arch:
+    needs: publish
     if: startsWith(github.ref, 'refs/tags/v')
     permissions:
       contents: read
@@ -407,13 +43,26 @@ jobs:
           - os: ubuntu-24.04
             platform: linux/amd64
             arch: amd64
+            cpu: x86_64
           - os: ubuntu-24.04-arm
             platform: linux/arm64
             arch: arm64
+            cpu: aarch64
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: docker/setup-buildx-action@v3
+      - uses: actions/download-artifact@v4
+        with:
+          name: wtime-release
+          path: dist
+      - name: Stage the verified host for this platform
+        run: |
+          cd dist
+          sha256sum --strict -c SHA256SUMS.txt
+          mkdir -p ../runner/out
+          tar -xf "wtime-run-$GITHUB_REF_NAME-${{ matrix.cpu }}-unknown-linux-gnu.tar.gz" -C ../runner/out
+          test "$(../runner/out/wtime-run --version)" = "wtime-run ${GITHUB_REF_NAME#v}"
       - uses: docker/login-action@v3
         with:
           registry: ghcr.io
@@ -430,6 +79,7 @@ jobs:
         with:
           context: .
           file: ./Dockerfile
+          build-contexts: builder=./runner
           platforms: ${{ matrix.platform }}
           outputs: type=image,name=${{ steps.repo.outputs.image }},push-by-digest=true,name-canonical=true,push=true
           provenance: false

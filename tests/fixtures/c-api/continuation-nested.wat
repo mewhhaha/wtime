@@ -1,0 +1,20 @@
+(module
+  (type $step (func (param i32) (result i32)))
+  (type $inner (cont $step))
+  (type $work (func (param (ref $inner) (ref $step) i32 i32) (result i32)))
+  (type $outer (cont $work))
+  (global $saved (mut (ref null $inner)) (ref.null $inner))
+  (func $triple (type $step) (i32.mul (local.get 0) (i32.const 3)))
+  (func $plus (type $step) (i32.add (local.get 0) (i32.const 3)))
+  (func $worker (type $work)
+    (i32.add (resume $inner (local.get 2) (local.get 0))
+             (call_ref $step (local.get 3) (local.get 1))))
+  (elem declare func $triple $plus $worker)
+  (func (export "bind") (param i32)
+    (global.set $saved (cont.bind $outer $inner
+      (cont.new $inner (ref.func $triple)) (ref.func $plus) (local.get 0)
+      (cont.new $outer (ref.func $worker))))
+    ;; The unreachable start must be swept without losing the inner one.
+    (drop (cont.new $inner (ref.func $plus))))
+  (func (export "finish") (param i32) (result i32)
+    (resume $inner (local.get 0) (global.get $saved))))
