@@ -1020,6 +1020,84 @@ fn invoke_host_body<H>(eng: const Engine&, s: Store&, fi0: FuncInst, start_stack
     return RunOutcome { kind: OutcomeKind.Returned, results_start: rstart, results_len: rlen, .. };
 }
 
+// Rebuild ordinary Wasm frames only on a deferred edge. Lowering permits
+// no block parameters or values below these call arguments. Every active
+// label therefore has the same stack height. Resume at the instruction
+// after each call, including any local.set folded into the register op.
+fn restore_callers(eng: Engine&, s: Store&, inst: i64, depth: i64, base: i64) -> wtype::Error {
+    let mod_id = s.instances[inst].mod_id;
+    let me = eng.modules[mod_id];
+    s.stack.resize(base,wtype::Value {});
+    for d in depth {
+        let ret = s.fast_ret_ip[d];
+        let saved = eng.fast_calls.get(ret as u64);
+        assert(saved);
+        let site: i64 = saved;
+        let bi = fast_body_at(eng,ret-1);
+        let addr = store_inst_func(s,inst,(bi-me.bodies_start+me.imported_funcs) as u32);
+        let fp = s.fast_ret_fp[d];
+        let st = eng_subtype(eng,mod_id,s.funcs[addr].type_idx);
+        for i in st.len1 {
+            var v = wtype::val_default(eng.pool.val_types[st.start1+i]);
+            v.lo = s.fast_regs[fp+i];
+            s.stack.push(v);
+        }
+        let err = push_guest_frame(eng,s,addr,base);
+        if !wtype::err_is_ok(err) { return err; }
+        let fi = s.frames.len-1;
+        let locals = s.frames[fi].locals_base;
+        for i in st.len1..s.frames[fi].locals_count { s.locals[locals+i].lo = s.fast_regs[fp+i]; }
+        s.frames[fi].ip = site+1;
+        ensure_controls(eng,bi);
+        var ip = s.frames[fi].entry_ip;
+        while ip < site {
+            let ins = eng.pool.insns[ip];
+            if ins.opcode >= 0x02 && ins.opcode <= 0x04 {
+                let end = control_end(eng,bi,ip);
+                if end < site { ip = end+1; continue; }
+                let pn,rn = block_param_result_counts(eng,mod_id,ins);
+                let is_loop = ins.opcode == 0x03;
+                s.labels.push(LabelFrame { opcode: ins.opcode, stack_height: base,
+                    arity: if is_loop { pn } else { rn }, target_ip: if is_loop { ip } else { end }, open_ip: ip });
+            }
+            ip += 1;
+        }
+    }
+
+    // Only the guarded leaf can restart. It has not made visible writes
+    // and its original arguments still live in its caller's registers.
+    let ret = s.fast_ret_ip[depth-1];
+    let word = eng.fast_code[ret-1];
+    let arg = s.fast_ret_fp[depth-1]+(((word >> 20) & 4095) as i64);
+    let callee = ((word >> 44) & 0xFFFFF) as i64;
+    let addr = store_inst_func(s,inst,(callee-me.bodies_start+me.imported_funcs) as u32);
+    let st = eng_subtype(eng,mod_id,s.funcs[addr].type_idx);
+    for i in st.len1 {
+        var v = wtype::val_default(eng.pool.val_types[st.start1+i]);
+        v.lo = s.fast_regs[arg+i];
+        s.stack.push(v);
+    }
+    return push_guest_frame(eng,s,addr,base);
+}
+
+fn fast_guest(eng: Engine&, s: Store&, inst: i64, entry: FastEntry, base: i64) -> RunOutcome,bool {
+    var cursor = FastCursor { ip: entry.ip, .. };
+    let out,handled = fast_slice(eng,s,inst,entry.bi,cursor,entry.wide);
+    if handled || cursor.csp == 0 { return out,handled; }
+    let frames = s.frames.len;
+    let labels = s.labels.len;
+    let locals = s.locals.len;
+    let err = restore_callers(eng,s,inst,cursor.csp,base);
+    if !wtype::err_is_ok(err) {
+        s.frames.resize(frames,CallFrame {});
+        s.labels.resize(labels,LabelFrame {});
+        s.locals.resize(locals,wtype::Value {});
+        s.stack.resize(base,wtype::Value {});
+        return stack_result(err),true;
+    }
+    return RunOutcome {},false;
+}
+
 fn invoke_inner<H>(eng: Engine&, s: Store&, func_addr: u32, args: const wtype::Value[:]) -> RunOutcome {
     let start_stack = s.stack.len;
     let start_frames = s.frames.len;
@@ -1049,19 +1127,26 @@ fn invoke_inner<H>(eng: Engine&, s: Store&, func_addr: u32, args: const wtype::V
             eng.fast_fns[eng.modules[fi0.mod_id].bodies_start + fi0.local_idx].register_candidate {
             let entry = fast_prepare_invoke(eng,s,fi0,args,-1);
             if entry.ip >= 0 {
-                let outcome,handled = fast_execute(eng,s,fi0.inst_id,entry,H);
-                if handled { return outcome; }
+                if eng.fast_fns[entry.bi].may_defer {
+                    let outcome,handled = fast_guest(eng,s,fi0.inst_id,entry,start_stack);
+                    if handled { return outcome; }
+                } else {
+                    let outcome,handled = fast_execute(eng,s,fi0.inst_id,entry,H);
+                    if handled { return outcome; }
+                }
             }
         }
     }
-    for a in args { s.stack.push(a); }
+    if s.frames.len == start_frames {
+        for a in args { s.stack.push(a); }
 
-    if fi0.is_host { return invoke_host_body(eng,s,fi0,start_stack,H); }
+        if fi0.is_host { return invoke_host_body(eng,s,fi0,start_stack,H); }
 
-    let epush = push_guest_frame(eng, s, func_addr, start_stack);
-    if !wtype::err_is_ok(epush) {
-        s.stack.resize(start_stack, wtype::Value {});
-        return RunOutcome { kind: OutcomeKind.Error, err: epush, .. };
+        let epush = push_guest_frame(eng, s, func_addr, start_stack);
+        if !wtype::err_is_ok(epush) {
+            s.stack.resize(start_stack, wtype::Value {});
+            return RunOutcome { kind: OutcomeKind.Error, err: epush, .. };
+        }
     }
 
     return run_active_frames(eng, s, start_stack, start_frames, start_locals, start_labels) { k, id => H(k, id) };
@@ -1547,6 +1632,12 @@ fn run_operands(eng: Engine&, s: Store&, fi: i64, base: i64, capacity: i64&) -> 
                 s.locals[locals+eng.pool.insns[pc+1].a] = s.locals[index];
                 capacity = retained_capacity(capacity,s.stack.len-base+1);
                 pc += 2;
+                // Consecutive copies have the same stack peak. A later source
+                // can name an earlier destination, so keep the original order.
+                while eng.pool.insns[pc].opcode == 0x20 && eng.pool.insns[pc+1].opcode == 0x21 {
+                    s.locals[locals+eng.pool.insns[pc+1].a] = s.locals[locals+eng.pool.insns[pc].a];
+                    pc += 2;
+                }
                 continue;
             }
             if (next == 0x28 || next == 0x20) && s.limits.max_stack_height-s.stack.len >= 2 {
@@ -2482,13 +2573,16 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
                     if quantum == 0 && !s.budget_active && !s.fuel_active && !s.cursor_request.pending
                         && s.perf == null && eng.fast_fns[bi].entry != -2
                         && (eng.fast_fns[bi].register_candidate || eng.pool.bodies[bi].insns_len >= 8) {
-                        let out,ran = fast_try_nested(eng,s,cfi,arg_start);
-                        handled = ran;
-                        if handled {
-                            step_err = out.err;
-                            s.stack.resize(arg_start,wtype::Value {});
-                            if out.kind == OutcomeKind.Returned && out.results_len == 1 {
-                                s.stack.push(s.last_results.pop());
+                        let entry = fast_prepare_invoke(eng,s,cfi,[],arg_start);
+                        if entry.ip >= 0 {
+                            let out,ran = fast_guest(eng,s,cfi.inst_id,entry,arg_start);
+                            handled = ran || s.frames.len > fi_idx+1;
+                            if ran {
+                                step_err = out.err;
+                                s.stack.resize(arg_start,wtype::Value {});
+                                if out.kind == OutcomeKind.Returned && out.results_len == 1 {
+                                    s.stack.push(s.last_results.pop());
+                                }
                             }
                         }
                     }

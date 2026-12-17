@@ -707,8 +707,8 @@ fn sparse_register_calls() {
     verify("mixed",5,48,true);
     let pages,ok = wrt::mem_grow(s,0,16);
     check(ok && pages == 1 && !s.mems[0].is_flat0,"migrated memory");
-    verify("cycle",3,42,false);
-    verify("store",14,15,false);
+    verify("cycle",3,42,true);
+    verify("store",14,15,true);
     verify("pure",4,5,true);
     verify("mixed",6,24,true);
     verify("region",9,0,true);
@@ -721,6 +721,52 @@ fn sparse_register_calls() {
 // write stores three adjacent words. read returns first - second + third.
 // alias replaces the address local with the second word. mixed reads
 // the third word from a different memory at the same offset.
+fn register_recovery() {
+    var pool = wdec::Module {};
+    var eng = wrt::Engine { pool: pool, .. };
+    var cfg = wtype::config_all_phase3();
+    cfg.limits.max_locals = 240;
+    cfg.limits.max_call_depth = 100;
+    cfg.limits.max_total_locals = 240;
+    let _ = wrt::engine_init(eng,cfg);
+    var s = wrt::Store {};
+    wrt::store_init(s,eng);
+    // outer writes a global, mid stores across pages, and guard changes
+    // its parameter before calling an unsupported memory.size helper.
+    let bytes: u8[226] = [0,97,115,109,1,0,0,0,1,6,1,96,1,127,1,127,3,8,7,0,0,0,0,0,0,0,5,3,
+        1,0,17,6,6,1,127,1,65,0,11,7,33,5,1,110,3,0,5,111,117,116,101,114,0,3,4,100,101,101,112,0,4,3,
+        115,117,109,0,5,4,107,101,112,116,0,6,10,149,1,7,7,0,63,0,32,0,106,11,19,0,32,0,4,64,32,0,65,1,
+        106,34,0,16,0,15,11,65,3,11,34,1,1,127,65,255,255,3,65,40,54,2,0,2,127,32,0,16,1,33,1,65,255,255,
+        3,40,2,0,32,1,106,12,0,11,11,22,1,1,127,35,0,65,1,106,36,0,65,7,33,1,32,0,16,2,32,1,106,11,
+        19,1,119,127,32,0,4,127,32,0,65,1,107,16,4,5,65,42,11,11,31,1,2,127,32,0,40,2,0,33,1,32,0,40,
+        2,4,33,2,32,0,40,2,8,32,2,106,32,1,106,16,1,11,9,0,65,5,32,0,16,1,106,11];
+    let m = compile(eng,bytes);
+    let inst = instantiate(eng,s,m);
+    let n,_ = wrt::store_instance_export(s,inst,"n");
+    fn call(name: const u8[:], input: i32) -> wrt::RunOutcome {
+        let f,_ = wrt::store_instance_export(s,inst,name);
+        return wrt::invoke_func(eng,s,f.addr,[wtype::val_i32(input)]);
+    }
+    fn verify(name: const u8[:], input: i32, expected: i32) {
+        let out = call(name,input);
+        check(out.kind == wrt::OutcomeKind.Returned && s.last_results[out.results_start] == wtype::val_i32(expected),name);
+    }
+    verify("outer",2,67);
+    check(eng.fast_fns[3].entry >= 0 && eng.fast_fns[3].may_defer &&
+        s.globals[n.addr].val == wtype::val_i32(1),"resume two callers without replay");
+    verify("outer",0,50);
+    check(s.globals[n.addr].val == wtype::val_i32(2),"common path after resume");
+    verify("kept",1,24);
+    verify("sum",65535,58);
+    verify("sum",65536*8,3);
+    check(call("sum",17*65536-8).err.trap_code == wtype::TrapCode.MemoryOutOfBounds,"last word faults");
+    // Two 120-slot frames exactly fill the budget, even with temporaries.
+    verify("deep",1,42);
+    check(eng.fast_fns[4].entry >= 0,"wide register frame");
+    check(call("deep",2).err.kind == wtype::ErrorKind.ResourceLimit,"recursive locals limit");
+    verify("deep",1,42);
+}
+
 fn sparse_field_transfers() {
     var pool = wdec::Module {};
     var eng = wrt::Engine { pool: pool, .. };
@@ -764,6 +810,7 @@ fn sparse_field_transfers() {
 }
 
 fn main() {
+    register_recovery();
     sparse_field_transfers();
     sparse_register_calls();
     branch_tables();

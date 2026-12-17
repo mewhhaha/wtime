@@ -1,6 +1,7 @@
 namespace wrt;
 
 import std;
+import binary;
 import dictionary;
 import runtime.engine;
 import types.error;
@@ -167,6 +168,7 @@ struct LowerBlock {
 }
 
 struct CallPatch {
+    resume_at: i64 = -1,
     code_idx: i64 = 0,
     callee_body_idx: i64 = 0,
     dst_reg: i64 = 0,
@@ -268,7 +270,7 @@ fn fast_compile_body(
     let me = eng.modules[mod_id];
     let g_bi = me.bodies_start + local_bi;
     if eng.fast_fns[g_bi].entry != -1 {
-        return eng.fast_fns[g_bi].entry >= 0 && !eng.fast_fns[g_bi].guarded;
+        return eng.fast_fns[g_bi].entry >= 0;
     }
 
     let tidx = eng.pool.functions[me.functions_start + local_bi];
@@ -294,7 +296,7 @@ fn fast_compile_body(
         if !ok { eng.fast_fns[g_bi].entry = -2; return false; }
     }
     let total_locs = st.len1 + body.locals_len;
-    if total_locs > 256 || total_locs > local_slot_limit(eng.config.limits) / eng.config.limits.max_call_depth {
+    if total_locs > 256 || total_locs > local_slot_limit(eng.config.limits) {
         eng.fast_fns[g_bi].entry = -2;
         return false;
     }
@@ -308,6 +310,7 @@ fn fast_compile_body(
     }
     eng.fast_body_order.push(g_bi);
     eng.fast_fns[g_bi].entry = code_start;
+    eng.fast_fns[g_bi].may_defer = false;
     eng.fast_fns[g_bi].uses_memory = uses_memory;
     eng.fast_fns[g_bi].nregs = if max_regs < 1 { 1 } else { max_regs };
     eng.fast_fns[g_bi].nparams = st.len1;
@@ -369,6 +372,9 @@ fn fast_lower(eng: Engine&, me: ModuleEntry, g_bi: i64, total_locs: i64, nresult
 
     var ip = ins_start;
     var ok_all = true;
+    var first_load: i64 = -1;
+    var last_load: i64 = -2;
+    var last_offset: u64 = 0;
     var needs_control = !region && eng.fast_fns[g_bi].control_start < 0;
 
     let labels_per_frame = control_label_limit(eng.config.limits) / eng.config.limits.max_call_depth;
@@ -597,6 +603,7 @@ fn fast_lower(eng: Engine&, me: ModuleEntry, g_bi: i64, total_locs: i64, nresult
                 let cidx = eng.fast_code.len;
                 eng.fast_code.push(fpack(FOP_CALL_BODY, dst_r, args_r[0], 0, callee_g_bi));
                 call_patches.push(CallPatch {
+                    resume_at: if vstack.len == 0 { ip } else { -1 },
                     code_idx: cidx,
                     callee_body_idx: callee_g_bi,
                     dst_reg: dst_r,
@@ -618,6 +625,7 @@ fn fast_lower(eng: Engine&, me: ModuleEntry, g_bi: i64, total_locs: i64, nresult
                 let cidx = eng.fast_code.len;
                 eng.fast_code.push(fpack(FOP_CALL_BODY, dst_r, arg_base, 0, callee_g_bi));
                 call_patches.push(CallPatch {
+                    resume_at: if vstack.len == 0 { ip } else { -1 },
                     code_idx: cidx,
                     callee_body_idx: callee_g_bi,
                     dst_reg: dst_r,
@@ -732,6 +740,16 @@ fn fast_lower(eng: Engine&, me: ModuleEntry, g_bi: i64, total_locs: i64, nresult
                 dst = next_temp; next_temp += 1; if next_temp > max_regs { max_regs = next_temp; }
             }
             if op == 0x28 || op == 0x2A {
+                // Keep every instruction as a valid branch target. The high
+                // bits of c on the first load count adjacent extra words.
+                let at = eng.fast_code.len;
+                if at == last_load+1 && at-first_load < 2048 && ins.u64_val > last_offset &&
+                    ins.u64_val-last_offset == 4 && ((eng.fast_code[last_load] >> 20) & 4095) == (ar as u64) &&
+                    ((eng.fast_code[last_load] >> 8) & 4095) != (ar as u64) {
+                    eng.fast_code[first_load] += (2 as u64) << 32;
+                } else { first_load = at; }
+                last_load = at;
+                last_offset = ins.u64_val;
                 eng.fast_code.push(fpack(FOP_LOAD_I32_MEM0, dst, ar, has_off, off_ci));
             } else if op == 0x29 || op == 0x2B {
                 eng.fast_code.push(fpack(FOP_LOAD_I64_MEM0, dst, ar, has_off, off_ci));
@@ -1050,16 +1068,25 @@ fn fast_lower(eng: Engine&, me: ModuleEntry, g_bi: i64, total_locs: i64, nresult
     return max_regs,uses_memory;
 }
 
-// A register call never rechecks the instance. Propagate memory use back
-// through the whole batch, including cycles and calls to cached bodies.
-// Only build the reverse edges when there is a memory user to propagate.
-fn fast_memory_dependencies(eng: Engine&, patches: const CallPatch[:]) {
+// A caller inherits both the memory binding and the possibility of a
+// deferred call. Propagate changes through cycles and cached callees.
+fn inherit_fast_requirements(eng: Engine&, caller: i64, callee: i64) -> bool {
+    var changed = false;
+    if eng.fast_fns[callee].uses_memory && !eng.fast_fns[caller].uses_memory {
+        eng.fast_fns[caller].uses_memory = true;
+        changed = true;
+    }
+    if eng.fast_fns[callee].may_defer && !eng.fast_fns[caller].may_defer {
+        eng.fast_fns[caller].may_defer = true;
+        changed = true;
+    }
+    return changed;
+}
+
+fn fast_dependencies(eng: Engine&, patches: const CallPatch[:]) {
     var work: i64[>..] = [];
     for cp in patches {
-        if eng.fast_fns[cp.callee_body_idx].uses_memory && !eng.fast_fns[cp.caller_idx].uses_memory {
-            eng.fast_fns[cp.caller_idx].uses_memory = true;
-            work.push(cp.caller_idx);
-        }
+        if inherit_fast_requirements(eng,cp.caller_idx,cp.callee_body_idx) { work.push(cp.caller_idx); }
     }
     if work.len == 0 { return; }
     var heads = dictionary<u64,i64> {};
@@ -1076,8 +1103,7 @@ fn fast_memory_dependencies(eng: Engine&, patches: const CallPatch[:]) {
         var edge: i64 = head;
         while edge >= 0 {
             let caller = patches[edge].caller_idx;
-            if !eng.fast_fns[caller].uses_memory {
-                eng.fast_fns[caller].uses_memory = true;
+            if inherit_fast_requirements(eng,caller,patches[edge].callee_body_idx) {
                 work.push(caller);
             }
             edge = prev[edge];
@@ -1122,7 +1148,22 @@ fn fast_compile_reachable(eng: Engine&, mod_id: i64, root_idx: i64) {
     var current = root_idx;
     var cursor: i64 = 0;
     while true {
-        if current > 0xFFFFF || !fast_compile_body(eng, mod_id, current - me.bodies_start, call_patches) {
+        let edges = call_patches.len;
+        let constants = eng.fast_consts.len;
+        let compiled = current <= 0xFFFFF && fast_compile_body(eng,mod_id,current-me.bodies_start,call_patches);
+        if !compiled && cursor > 0 && fast_can_defer_call(eng,call_patches[cursor-1].caller_idx) {
+            // The wrapper may be encountered for the first time through
+            // this graph. Drop only the failed body's tentative additions
+            // and replace its incoming call with a guarded exit.
+            eng.fast_consts.resize(constants,0);
+            call_patches.resize(edges,CallPatch {});
+            cursor -= 1;
+            let edge = call_patches[cursor];
+            eng.fast_fns[edge.caller_idx].may_defer = true;
+            eng.fast_code[edge.code_idx] = fpack(FOP_DEFER_CALL,0,0,0,0);
+            let last = call_patches.pop();
+            if cursor < call_patches.len { call_patches[cursor] = last; }
+        } else if !compiled {
             for cp in call_patches {
                 if eng.fast_fns[cp.callee_body_idx].entry >= code_start {
                     eng.fast_fns[cp.callee_body_idx].entry = -1;
@@ -1134,7 +1175,7 @@ fn fast_compile_reachable(eng: Engine&, mod_id: i64, root_idx: i64) {
                 eng.fast_consts.resize(root_consts,0);
                 eng.fast_code[call_patches[0].code_idx] = fpack(FOP_DEFER_CALL,0,0,0,0);
                 eng.fast_fns[root_idx].entry = code_start;
-                eng.fast_fns[root_idx].guarded = true;
+                eng.fast_fns[root_idx].may_defer = true;
                 return;
             }
             eng.fast_fns[root_idx].entry = -2;
@@ -1143,7 +1184,7 @@ fn fast_compile_reachable(eng: Engine&, mod_id: i64, root_idx: i64) {
             eng.fast_consts.resize(const_start, 0);
             return;
         }
-        if cursor == 0 && call_patches.len == 1 {
+        if current == root_idx && cursor == 0 && call_patches.len == 1 {
             root_end = eng.fast_code.len;
             root_consts = eng.fast_consts.len;
         }
@@ -1151,11 +1192,27 @@ fn fast_compile_reachable(eng: Engine&, mod_id: i64, root_idx: i64) {
         current = call_patches[cursor].callee_body_idx;
         cursor += 1;
     }
-    fast_memory_dependencies(eng,call_patches);
+    fast_dependencies(eng,call_patches);
+    // The source stack below the arguments must be empty at every
+    // resumable edge. Otherwise a lost temporary could affect the result.
+    for cp in call_patches {
+        if eng.fast_fns[cp.callee_body_idx].may_defer && cp.resume_at < 0 {
+            for i in order_start..eng.fast_body_order.len { eng.fast_fns[eng.fast_body_order[i]].entry = -1; }
+            eng.fast_fns[root_idx].entry = -2;
+            eng.fast_code.resize(code_start,0);
+            eng.fast_body_order.resize(order_start,0);
+            eng.fast_consts.resize(const_start,0);
+            return;
+        }
+    }
     for cp in call_patches {
         let callee_entry = eng.fast_fns[cp.callee_body_idx].entry;
         let caller_nregs = eng.fast_fns[cp.caller_idx].nregs;
-        if cp.is_single_arg && eng.fast_fns[cp.callee_body_idx].nregs <= 64 && eng.fast_fns[cp.callee_body_idx].nlocals == 0 && callee_entry <= 0xFFFFF {
+        if eng.fast_fns[cp.callee_body_idx].may_defer {
+            // Keep the argument registers intact for the cold path.
+            let _ = eng.fast_calls.insert((cp.code_idx+1) as u64,cp.resume_at);
+            eng.fast_code[cp.code_idx] = fpack(FOP_CALL_BODY,cp.dst_reg,cp.arg0_reg,caller_nregs,cp.callee_body_idx);
+        } else if cp.is_single_arg && eng.fast_fns[cp.callee_body_idx].nregs <= 64 && eng.fast_fns[cp.callee_body_idx].nlocals == 0 && callee_entry <= 0xFFFFF {
             if cp.sub_prev >= 0 && caller_nregs < 64 {
                 eng.fast_code[cp.sub_prev] = fpack(FOP_CALL1_SUB_IMM, cp.dst_reg, cp.sub_src, caller_nregs | (cp.sub_imm << 6), callee_entry);
                 eng.fast_code[cp.code_idx] = fpack(FOP_CALL1_FAST, cp.dst_reg, cp.arg0_reg, caller_nregs, callee_entry);
@@ -1170,8 +1227,31 @@ fn fast_compile_reachable(eng: Engine&, mod_id: i64, root_idx: i64) {
 
 // ---- Fast Register-Bytecode Execution Loop ----
 
-// Look up fault and return PCs only on traps. Compiled body entries are
-// ordered by emission, independent of the order of guest definitions.
+// Recover a source body on cold exits without storing a body ID on
+// every register call. Entries are ordered by emission.
+fn fast_body_at(eng: const Engine&, pc: i64) -> i64 {
+    var lo: i64 = 0;
+    var hi = eng.fast_body_order.len;
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2;
+        if eng.fast_fns[eng.fast_body_order[mid]].entry <= pc { lo = mid; }
+        else { hi = mid; }
+    }
+    return eng.fast_body_order[lo];
+}
+
+// The register offset includes temporaries, so it bounds the number of
+// live source locals. Only walk return PCs near the resource limit.
+fn fast_locals_fit(eng: const Engine&, s: const Store&, csp: i64, pc: i64, budget: i64) -> bool {
+    var left = budget;
+    for i in 0..csp+1 {
+        let f = eng.fast_fns[fast_body_at(eng,if i == csp { pc } else { s.fast_ret_ip[i]-1 })];
+        left -= f.nparams+f.nlocals;
+        if left < 0 { return false; }
+    }
+    return true;
+}
+
 fn fast_trap(eng: const Engine&, s: Store&, inst_id: i64, ip: i64, csp: i64, err: wtype::Error) -> RunOutcome, bool, i64 {
     // Inline loops already have a source frame. Its normal unwind records
     // both the faulting function and its callers.
@@ -1180,14 +1260,7 @@ fn fast_trap(eng: const Engine&, s: Store&, inst_id: i64, ip: i64, csp: i64, err
         var depth = csp;
         while depth >= 0 {
             let pc = if depth == csp { ip - 1 } else { s.fast_ret_ip[depth] - 1 };
-            var lo: i64 = 0;
-            var hi = eng.fast_body_order.len;
-            while lo + 1 < hi {
-                let mid = (lo + hi) / 2;
-                if eng.fast_fns[eng.fast_body_order[mid]].entry <= pc { lo = mid; }
-                else { hi = mid; }
-            }
-            let idx = eng.fast_body_order[lo] - me.bodies_start + me.imported_funcs;
+            let idx = fast_body_at(eng,pc) - me.bodies_start + me.imported_funcs;
             record_trap_frame(s,s.funcs[store_inst_func(s, inst_id, idx as u32)]);
             depth -= 1;
         }
@@ -1197,13 +1270,14 @@ fn fast_trap(eng: const Engine&, s: Store&, inst_id: i64, ip: i64, csp: i64, err
 
 // Storage belongs to the current instance and can change on memory.grow.
 // Cache the code's requirement, never the result of this binding check.
-fn fast_memory(needed: bool, s: const Store&, inst_id: i64) -> u64,bool,bool {
-    if !needed { return 0,false,true; }
+fn fast_memory(needed: bool, s: const Store&, inst_id: i64) -> bool,bool {
+    if !needed { return false,true; }
     let inst = s.instances[inst_id];
-    if inst.mems_len == 0 || s.inst_u32s[inst.mems_start] != 0 || !s.mems[0].is_flat0 {
-        return 0,false,false;
+    if inst.mems_len == 0 || s.inst_u32s[inst.mems_start] != 0 ||
+        s.mems[0].view_base != 0 || synchronized_access(s.mems[0]) {
+        return false,false;
     }
-    return s.mems[0].byte_len,s.mems[0].ty.index_type == wtype::IndexType.I64,true;
+    return s.mems[0].ty.index_type == wtype::IndexType.I64,true;
 }
 
 // Preparing an entry does not capture the host callback. Nested calls
@@ -1211,7 +1285,6 @@ fn fast_memory(needed: bool, s: const Store&, inst_id: i64) -> u64,bool,bool {
 struct FastEntry {
     bi: i64 = -1,
     ip: i64 = -1,
-    size: u64 = 0,
     wide: bool = false,
 }
 
@@ -1235,12 +1308,11 @@ fn fast_prepare_invoke(
     let g_bi = eng.modules[mod_id].bodies_start + fi0.local_idx;
     if eng.fast_fns[g_bi].entry == -2 { return FastEntry {}; }
     if nested {
-        // Lowering bounds each register frame by its share of the engine
-        // limits. Reserve that share only for the remaining call depth.
+        // Reserve operand and label space for the remaining call depth.
+        // Local slots are accounted for as each function enters.
         let depth = eng.config.limits.max_call_depth;
         let left = s.limits.max_call_depth - s.frames.len;
         if left <= 0 || left * (eng.config.limits.max_stack_height/depth) > s.limits.max_stack_height - stack_base
-            || left * (local_slot_limit(eng.config.limits)/depth) > local_slot_limit(s.limits)-s.locals.len
             || left * (control_label_limit(eng.config.limits)/depth) > remaining_labels(s) {
             return FastEntry {};
         }
@@ -1249,9 +1321,11 @@ fn fast_prepare_invoke(
 
     fast_compile_reachable(eng, mod_id, g_bi);
     let entry_ip = eng.fast_fns[g_bi].entry;
-    if entry_ip < 0 { return FastEntry {}; }
-    if (nested || eng.fast_fns[g_bi].guarded) && execution_quantum(s) != 0 { return FastEntry {}; }
-    let size,wide,ok = fast_memory(eng.fast_fns[g_bi].uses_memory,s,inst_id);
+    if entry_ip < 0 || eng.fast_fns[g_bi].nparams+eng.fast_fns[g_bi].nlocals > local_slot_limit(s.limits)-s.locals.len {
+        return FastEntry {};
+    }
+    if (nested || eng.fast_fns[g_bi].may_defer) && execution_quantum(s) != 0 { return FastEntry {}; }
+    let wide,ok = fast_memory(eng.fast_fns[g_bi].uses_memory,s,inst_id);
     if !ok { return FastEntry {}; }
 
     if s.fast_regs.len < 512 { s.fast_regs.resize(512, 0); }
@@ -1270,7 +1344,7 @@ fn fast_prepare_invoke(
         s.fast_regs[i] = 0;
     }
 
-    return FastEntry { bi: g_bi, ip: entry_ip, size: size, wide: wide };
+    return FastEntry { bi: g_bi, ip: entry_ip, wide: wide };
 }
 
 // A function that crosses the host boundary cannot run as a whole in the
@@ -1326,7 +1400,7 @@ fn fast_prepare_loop(eng: Engine&, s: Store&, frame: CallFrame, bi: i64, start: 
         let _ = eng.fast_loops.insert(start as u64,region);
     }
     if region.entry < 0 { return FastEntry {}; }
-    let size,wide,ok = fast_memory(region.uses_memory,s,frame.inst_id);
+    let wide,ok = fast_memory(region.uses_memory,s,frame.inst_id);
     if !ok { return FastEntry {}; }
     for i in frame.locals_count {
         let k = s.locals[frame.locals_base+i].kind;
@@ -1336,7 +1410,7 @@ fn fast_prepare_loop(eng: Engine&, s: Store&, frame: CallFrame, bi: i64, start: 
     }
     if s.fast_regs.len < 512 { s.fast_regs.resize(512,0); }
     for i in frame.locals_count { s.fast_regs[i] = s.locals[frame.locals_base+i].lo; }
-    return FastEntry { ip: region.entry, size: size, wide: wide, .. };
+    return FastEntry { ip: region.entry, wide: wide, .. };
 }
 
 // Save only dispatch state at an interrupt boundary. Registers, caller
@@ -1348,21 +1422,15 @@ struct FastCursor {
     csp: i64 = 0,
 }
 
-fn fast_try_nested(eng: Engine&, s: Store&, fi: FuncInst, arg_start: i64) -> RunOutcome,bool {
-    let entry = fast_prepare_invoke(eng,s,fi,[],arg_start);
-    if entry.ip < 0 { return RunOutcome {},false; }
-    return fast_unpolled(eng,s,fi.inst_id,entry);
-}
-
 fn fast_unpolled(eng: Engine&, s: Store&, inst_id: i64, entry: FastEntry) -> RunOutcome,bool {
     var cursor = FastCursor { ip: entry.ip, .. };
-    return fast_slice(eng,s,inst_id,entry.bi,cursor,entry.size,entry.wide);
+    return fast_slice(eng,s,inst_id,entry.bi,cursor,entry.wide);
 }
 
 fn fast_execute<H>(eng: Engine&, s: Store&, inst_id: i64, entry: FastEntry) -> RunOutcome,bool {
     var cursor = FastCursor { ip: entry.ip, .. };
     loop {
-        let out,handled = fast_slice(eng,s,inst_id,entry.bi,cursor,entry.size,entry.wide);
+        let out,handled = fast_slice(eng,s,inst_id,entry.bi,cursor,entry.wide);
         if out.kind != OutcomeKind.Paused { return out,handled; }
         if store_is_cancelled(s) {
             return RunOutcome {kind: OutcomeKind.Error, err: wtype::err_new(wtype::ErrorKind.ResourceLimit,"execution cancelled"), ..},true;
@@ -1374,13 +1442,13 @@ fn fast_execute<H>(eng: Engine&, s: Store&, inst_id: i64, entry: FastEntry) -> R
 }
 
 fn fast_slice(eng: Engine&, s: Store&, inst_id: i64, g_bi: i64, cursor: FastCursor&,
-    mem0_bytes: u64, mem0_is64: bool) -> RunOutcome, bool {
+    mem0_is64: bool) -> RunOutcome, bool {
     let quantum = execution_quantum(s);
     var remaining = if quantum > 0 { quantum } else { -1 };
     var ret_val: u64 = 0;
     loop {
         let out, handled, grow_need = fast_exec_loop(
-            eng, s, inst_id, g_bi, cursor, remaining, ret_val, mem0_bytes, mem0_is64,
+            eng, s, inst_id, g_bi, cursor, remaining, ret_val, mem0_is64,
         );
         if grow_need == 0 {
             if !handled || out.kind != OutcomeKind.Returned || g_bi < 0 {
@@ -1454,7 +1522,7 @@ fn fast_exec_core(
     ret_fp: i64[:],
     ret_dst: i64[:],
     max_depth: i64,
-    mem0_bytes: u64,
+    local_budget: i64,
     mem0_is64: bool,
     cursor: FastCursor&,
     ret_val: u64&,
@@ -1562,6 +1630,10 @@ fn fast_exec_core(
             },
             20 => {
                 let nfp = fp + (((w >> 32) & 0xFFF) as i64);
+                if nfp >= local_budget {
+                    cursor = FastCursor { ip: ip - 1, fp: fp, csp: csp };
+                    return 1, 0;
+                }
                 if csp >= ret_lim || nfp >= reg_lim {
                     cursor = FastCursor { ip: ip - 1, fp: fp, csp: csp };
                     if csp >= max_depth { return 3, 0; }
@@ -1675,7 +1747,7 @@ fn fast_exec_core(
                 let bound = consts[((w >> 44) & 0xFFFFF) as i64] as! u32;
                 let bound_u64 = bound as u64;
                 if !mem0_is64 && (idx & 3) == 0 && idx < bound
-                    && bound_u64 <= 0xFFFFFFFC && ((bound_u64 + 3) & ~3) <= mem0_bytes {
+                    && bound_u64 <= 0xFFFFFFFC && ((bound_u64 + 3) >> 2) <= (mem0.len as u64) {
                     var wi = (idx >> 2) as i64;
                     while idx < bound {
                         mem0[wi] = idx + bv;
@@ -1696,7 +1768,7 @@ fn fast_exec_core(
                 let bound = consts[((w >> 44) & 0xFFFFF) as i64] as! u32;
                 let bound_u64 = bound as u64;
                 if !mem0_is64 && (idx & 3) == 0 && idx < bound
-                    && bound_u64 <= 0xFFFFFFFC && ((bound_u64 + 3) & ~3) <= mem0_bytes {
+                    && bound_u64 <= 0xFFFFFFFC && ((bound_u64 + 3) >> 2) <= (mem0.len as u64) {
                     var wi = (idx >> 2) as i64;
                     while idx < bound {
                         sum += mem0[wi];
@@ -1721,6 +1793,10 @@ fn fast_exec_core(
             66 => {
                 let c = ((w >> 32) & 0xFFF) as i64;
                 let nfp = fp + (c & 63);
+                if nfp >= local_budget {
+                    cursor = FastCursor { ip: ip - 1, fp: fp, csp: csp };
+                    return 1, 0;
+                }
                 if csp >= ret_lim || nfp >= reg_lim {
                     cursor = FastCursor { ip: ip - 1, fp: fp, csp: csp };
                     if csp >= max_depth { return 3, 0; }
@@ -1744,8 +1820,9 @@ fn fast_exec_core(
 }
 
 fn fast_exec_loop(eng: Engine&, s: Store&, inst_id: i64, g_bi: i64, cursor: FastCursor&,
-    remaining: i64&, ret_val: u64&, mem0_bytes: u64, mem0_is64: bool) -> RunOutcome, bool, i64 {
+    remaining: i64&, ret_val: u64&, mem0_is64: bool) -> RunOutcome, bool, i64 {
     let max_depth = s.limits.max_call_depth - s.frames.len - 1;
+    let local_budget = local_slot_limit(s.limits)-s.locals.len;
     // Inlined loops already have a source frame. A nested register call
     // needs its own trace before the ordinary dispatcher unwinds callers.
     let trace_inst = if g_bi < 0 { -1 } else { inst_id };
@@ -1756,7 +1833,7 @@ fn fast_exec_loop(eng: Engine&, s: Store&, inst_id: i64, g_bi: i64, cursor: Fast
                 eng.fast_code, eng.fast_consts, s.fast_regs, s.fast_mem0,
                 s.globals, s.inst_u32s[s.instances[inst_id].globals_start..],
                 s.fast_ret_ip, s.fast_ret_fp, s.fast_ret_dst,
-                max_depth, mem0_bytes, mem0_is64, cursor, ret_val,
+                max_depth, local_budget, mem0_is64, cursor, ret_val,
             );
             if status == 0 { return RunOutcome { kind: OutcomeKind.Returned, .. }, true, 0; }
             if status == 2 { return RunOutcome {}, true, grow; }
@@ -1851,6 +1928,9 @@ fn fast_exec_loop(eng: Engine&, s: Store&, inst_id: i64, g_bi: i64, cursor: Fast
                     return RunOutcome { kind: OutcomeKind.Error, err: wtype::err_new(wtype::ErrorKind.ResourceLimit, "call depth exhausted"), .. }, true, 0;
                 }
                 let nfp = fp + c;
+                if nfp+1 > local_budget && !fast_locals_fit(eng,s,csp,ip-1,local_budget-1) {
+                    return RunOutcome { kind: OutcomeKind.Error, err: wtype::err_new(wtype::ErrorKind.ResourceLimit,"active local slots limit"), .. },true,0;
+                }
                 if nfp + 64 >= regs.len || csp >= ret_ip.len {
                     cursor = FastCursor { ip: ip - 1, fp: fp, csp: csp };
                     if remaining >= 0 { remaining += 1; }
@@ -1873,6 +1953,9 @@ fn fast_exec_loop(eng: Engine&, s: Store&, inst_id: i64, g_bi: i64, cursor: Fast
                 let cnregs = eng.fast_fns[aux].nregs;
                 let cnparams = eng.fast_fns[aux].nparams;
                 let cnlocals = eng.fast_fns[aux].nlocals;
+                if nfp+cnparams+cnlocals > local_budget && !fast_locals_fit(eng,s,csp,ip-1,local_budget-(cnparams+cnlocals)) {
+                    return RunOutcome { kind: OutcomeKind.Error, err: wtype::err_new(wtype::ErrorKind.ResourceLimit,"active local slots limit"), .. },true,0;
+                }
                 if nfp + cnregs + 16 >= regs.len || csp >= ret_ip.len {
                     cursor = FastCursor { ip: ip - 1, fp: fp, csp: csp };
                     if remaining >= 0 { remaining += 1; }
@@ -1958,21 +2041,29 @@ fn fast_exec_loop(eng: Engine&, s: Store&, inst_id: i64, g_bi: i64, cursor: Fast
             48 => {
                 // FOP_LOAD_I32_MEM0
                 var ea: u64 = if mem0_is64 { regs[fp + b] } else { regs[fp + b] & 0xFFFFFFFF };
-                if c != 0 {
+                if (c & 1) != 0 {
                     let sum = ea + consts[aux];
                     if sum < ea { return fast_trap(eng, s, trace_inst, ip, csp, wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "address overflow")); }
                     ea = sum;
                 }
-                if ea > mem0_bytes || 4 > mem0_bytes - ea {
-                    return fast_trap(eng, s, trace_inst, ip, csp, wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds"));
+                if c >= 2 && remaining < 0 && !s.mems[0].is_flat0 {
+                    let count = (c >> 1)+1;
+                    let off = ea & ((MEM_CHUNK_SIZE as u64)-1);
+                    let bytes = (count as u64)*4;
+                    if ea <= s.mems[0].byte_len && bytes <= s.mems[0].byte_len-ea &&
+                        bytes <= (MEM_CHUNK_SIZE as u64)-off {
+                        let page = mem_find_chunk(s,0,ea >> MEM_CHUNK_SHIFT);
+                        for j in count {
+                            let dst = ((code[ip-1+j] >> 8) & 4095) as i64;
+                            regs[fp+dst] = if page < 0 { 0 } else { binary::u32le(s.mem_chunks,page+(off as i64)+4*j) as u64 };
+                        }
+                        ip += count-1;
+                        continue;
+                    }
                 }
-                let wi = (ea >> 2) as i64;
-                if (ea & 3) == 0 {
-                    regs[fp + a] = mem0[wi] as u64;
-                } else {
-                    let sh = ((ea & 3) * 8) as u32;
-                    regs[fp + a] = ((mem0[wi] >> sh) | (mem0[wi + 1] << (32 - sh))) as u64;
-                }
+                let v,err = mem_load_u32(s,0,ea);
+                if !wtype::err_is_ok(err) { return fast_trap(eng,s,trace_inst,ip,csp,err); }
+                regs[fp+a] = v as u64;
             },
             49 => {
                 // FOP_LOAD_I64_MEM0
@@ -1982,16 +2073,9 @@ fn fast_exec_loop(eng: Engine&, s: Store&, inst_id: i64, g_bi: i64, cursor: Fast
                     if sum < ea { return fast_trap(eng, s, trace_inst, ip, csp, wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "address overflow")); }
                     ea = sum;
                 }
-                if ea > mem0_bytes || 8 > mem0_bytes - ea {
-                    return fast_trap(eng, s, trace_inst, ip, csp, wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds"));
-                }
-                if (ea & 3) == 0 {
-                    let wi = (ea >> 2) as i64;
-                    regs[fp + a] = (mem0[wi] as u64) | ((mem0[wi + 1] as u64) << 32);
-                } else {
-                    let v, _ = mem_load_u64(s, 0, ea);
-                    regs[fp + a] = v;
-                }
+                let v,err = mem_load_u64(s,0,ea);
+                if !wtype::err_is_ok(err) { return fast_trap(eng,s,trace_inst,ip,csp,err); }
+                regs[fp+a] = v;
             },
             50 => {
                 // FOP_LOAD_SUB_MEM0
@@ -2025,19 +2109,8 @@ fn fast_exec_loop(eng: Engine&, s: Store&, inst_id: i64, g_bi: i64, cursor: Fast
                     if sum < ea { return fast_trap(eng, s, trace_inst, ip, csp, wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "address overflow")); }
                     ea = sum;
                 }
-                if ea > mem0_bytes || 4 > mem0_bytes - ea {
-                    return fast_trap(eng, s, trace_inst, ip, csp, wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds"));
-                }
-                let v = regs[fp + b] as! u32;
-                let wi = (ea >> 2) as i64;
-                if (ea & 3) == 0 {
-                    mem0[wi] = v;
-                } else {
-                    let sh = ((ea & 3) * 8) as u32;
-                    let lo_m = ((1 as u32) << sh) - 1;
-                    mem0[wi] = (mem0[wi] & lo_m) | (v << sh);
-                    mem0[wi + 1] = (mem0[wi + 1] & ~lo_m) | (v >> (32 - sh));
-                }
+                let err = mem_store_u32(s,0,ea,regs[fp+b] as! u32);
+                if !wtype::err_is_ok(err) { return fast_trap(eng,s,trace_inst,ip,csp,err); }
             },
             52 => {
                 // FOP_STORE_I64_MEM0
@@ -2047,17 +2120,8 @@ fn fast_exec_loop(eng: Engine&, s: Store&, inst_id: i64, g_bi: i64, cursor: Fast
                     if sum < ea { return fast_trap(eng, s, trace_inst, ip, csp, wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "address overflow")); }
                     ea = sum;
                 }
-                if ea > mem0_bytes || 8 > mem0_bytes - ea {
-                    return fast_trap(eng, s, trace_inst, ip, csp, wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds"));
-                }
-                let v = regs[fp + b];
-                if (ea & 3) == 0 {
-                    let wi = (ea >> 2) as i64;
-                    mem0[wi] = v as! u32;
-                    mem0[wi + 1] = (v >> 32) as! u32;
-                } else {
-                    let _ = mem_store_u64(s, 0, ea, v);
-                }
+                let err = mem_store_u64(s,0,ea,regs[fp+b]);
+                if !wtype::err_is_ok(err) { return fast_trap(eng,s,trace_inst,ip,csp,err); }
             },
             53 => {
                 let sub = c & 0xF;
@@ -2128,35 +2192,15 @@ fn fast_exec_loop(eng: Engine&, s: Store&, inst_id: i64, g_bi: i64, cursor: Fast
             61 => {
                 // FOP_ADD_I32_STORE_MEM0: mem0[a] = (c + b) as u32
                 let ea: u64 = if mem0_is64 { regs[fp + a] } else { regs[fp + a] & 0xFFFFFFFF };
-                if ea > mem0_bytes || 4 > mem0_bytes - ea {
-                    return fast_trap(eng, s, trace_inst, ip, csp, wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds"));
-                }
-                let v = (regs[fp + c] as! u32) + (regs[fp + b] as! u32);
-                let wi = (ea >> 2) as i64;
-                if (ea & 3) == 0 {
-                    mem0[wi] = v;
-                } else {
-                    let sh = ((ea & 3) * 8) as u32;
-                    let lo_m = ((1 as u32) << sh) - 1;
-                    mem0[wi] = (mem0[wi] & lo_m) | (v << sh);
-                    mem0[wi + 1] = (mem0[wi + 1] & ~lo_m) | (v >> (32 - sh));
-                }
+                let err = mem_store_u32(s,0,ea,(regs[fp+c] as! u32)+(regs[fp+b] as! u32));
+                if !wtype::err_is_ok(err) { return fast_trap(eng,s,trace_inst,ip,csp,err); }
             },
             62 => {
                 // FOP_LOAD_I32_ADD_MEM0: regs[a] = regs[c] + mem0[b]
                 let ea: u64 = if mem0_is64 { regs[fp + b] } else { regs[fp + b] & 0xFFFFFFFF };
-                if ea > mem0_bytes || 4 > mem0_bytes - ea {
-                    return fast_trap(eng, s, trace_inst, ip, csp, wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds"));
-                }
-                let wi = (ea >> 2) as i64;
-                var loaded: u32 = 0;
-                if (ea & 3) == 0 {
-                    loaded = mem0[wi];
-                } else {
-                    let sh = ((ea & 3) * 8) as u32;
-                    loaded = (mem0[wi] >> sh) | (mem0[wi + 1] << (32 - sh));
-                }
-                regs[fp + a] = ((regs[fp + c] as! u32) + loaded) as u64;
+                let v,err = mem_load_u32(s,0,ea);
+                if !wtype::err_is_ok(err) { return fast_trap(eng,s,trace_inst,ip,csp,err); }
+                regs[fp+a] = ((regs[fp+c] as! u32)+v) as u64;
             },
             63 => {
                 // FOP_ACC_STEP64: regs[a] += regs[b]; regs[b] += step; repeat while regs[b] <u consts[c]
@@ -2187,7 +2231,7 @@ fn fast_exec_loop(eng: Engine&, s: Store&, inst_id: i64, g_bi: i64, cursor: Fast
                 let bound = consts[aux] as! u32;
                 let bound_u64 = bound as u64;
                 if remaining < 0 && !mem0_is64 && (idx & 3) == 0 && idx < bound
-                    && bound_u64 <= 0xFFFFFFFC && ((bound_u64 + 3) & ~3) <= mem0_bytes {
+                    && bound_u64 <= 0xFFFFFFFC && ((bound_u64 + 3) >> 2) <= (mem0.len as u64) {
                     var wi = (idx >> 2) as i64;
                     while idx < bound {
                         mem0[wi] = idx + bv;
@@ -2197,18 +2241,8 @@ fn fast_exec_loop(eng: Engine&, s: Store&, inst_id: i64, g_bi: i64, cursor: Fast
                     regs[fp + a] = idx as u64;
                 } else {
                     let ea: u64 = if mem0_is64 { regs[fp + a] } else { idx as u64 };
-                    if ea > mem0_bytes || 4 > mem0_bytes - ea {
-                        return fast_trap(eng, s, trace_inst, ip, csp, wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds"));
-                    }
-                    let v = idx + bv;
-                    let wi = (ea >> 2) as i64;
-                    if (ea & 3) == 0 { mem0[wi] = v; }
-                    else {
-                        let sh = ((ea & 3) * 8) as u32;
-                        let lo_m = ((1 as u32) << sh) - 1;
-                        mem0[wi] = (mem0[wi] & lo_m) | (v << sh);
-                        mem0[wi + 1] = (mem0[wi + 1] & ~lo_m) | (v >> (32 - sh));
-                    }
+                    let err = mem_store_u32(s,0,ea,idx+bv);
+                    if !wtype::err_is_ok(err) { return fast_trap(eng,s,trace_inst,ip,csp,err); }
                     idx += 4;
                     regs[fp + a] = idx as u64;
                     if idx < bound { ip -= 1; }
@@ -2221,7 +2255,7 @@ fn fast_exec_loop(eng: Engine&, s: Store&, inst_id: i64, g_bi: i64, cursor: Fast
                 let bound = consts[aux] as! u32;
                 let bound_u64 = bound as u64;
                 if remaining < 0 && !mem0_is64 && (idx & 3) == 0 && idx < bound
-                    && bound_u64 <= 0xFFFFFFFC && ((bound_u64 + 3) & ~3) <= mem0_bytes {
+                    && bound_u64 <= 0xFFFFFFFC && ((bound_u64 + 3) >> 2) <= (mem0.len as u64) {
                     var wi = (idx >> 2) as i64;
                     while idx < bound {
                         sum += mem0[wi];
@@ -2232,17 +2266,9 @@ fn fast_exec_loop(eng: Engine&, s: Store&, inst_id: i64, g_bi: i64, cursor: Fast
                     regs[fp + b] = idx as u64;
                 } else {
                     let ea: u64 = if mem0_is64 { regs[fp + b] } else { idx as u64 };
-                    if ea > mem0_bytes || 4 > mem0_bytes - ea {
-                        return fast_trap(eng, s, trace_inst, ip, csp, wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds"));
-                    }
-                    let wi = (ea >> 2) as i64;
-                    var loaded: u32 = 0;
-                    if (ea & 3) == 0 { loaded = mem0[wi]; }
-                    else {
-                        let sh = ((ea & 3) * 8) as u32;
-                        loaded = (mem0[wi] >> sh) | (mem0[wi + 1] << (32 - sh));
-                    }
-                    sum += loaded;
+                    let v,err = mem_load_u32(s,0,ea);
+                    if !wtype::err_is_ok(err) { return fast_trap(eng,s,trace_inst,ip,csp,err); }
+                    sum += v;
                     idx += 4;
                     regs[fp + a] = sum as u64;
                     regs[fp + b] = idx as u64;
@@ -2250,7 +2276,10 @@ fn fast_exec_loop(eng: Engine&, s: Store&, inst_id: i64, g_bi: i64, cursor: Fast
                 }
             },
             67 => { regs[fp+a] = s.globals[store_inst_global(s,inst_id,aux as u32)].val.lo; },
-            71 => { return RunOutcome {},false,0; },
+            71 => {
+                cursor = FastCursor { ip: ip-1, fp: fp, csp: csp };
+                return RunOutcome {},false,0;
+            },
             70 => { return fast_trap(eng,s,trace_inst,ip,csp,wtype::err_trap(wtype::TrapCode.Unreachable,"unreachable")); },
             68 => { s.globals[store_inst_global(s,inst_id,aux as u32)].val.lo = regs[fp+a]; },
             66 => {
@@ -2259,6 +2288,9 @@ fn fast_exec_loop(eng: Engine&, s: Store&, inst_id: i64, g_bi: i64, cursor: Fast
                     return RunOutcome { kind: OutcomeKind.Error, err: wtype::err_new(wtype::ErrorKind.ResourceLimit, "call depth exhausted"), .. }, true, 0;
                 }
                 let nfp = fp + (c & 63);
+                if nfp+1 > local_budget && !fast_locals_fit(eng,s,csp,ip-1,local_budget-1) {
+                    return RunOutcome { kind: OutcomeKind.Error, err: wtype::err_new(wtype::ErrorKind.ResourceLimit,"active local slots limit"), .. },true,0;
+                }
                 if nfp + 64 >= regs.len || csp >= ret_ip.len {
                     cursor = FastCursor { ip: ip - 1, fp: fp, csp: csp };
                     if remaining >= 0 { remaining += 1; }

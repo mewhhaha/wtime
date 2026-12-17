@@ -164,6 +164,7 @@ root struct Engine {
     fast_consts: u64[>..] = [],
     fast_body_order: i64[>..] = [],
     fast_fns: FastFunction[>..] = [],
+    fast_calls: dictionary<u64,i64> = dictionary<u64,i64> {}, // return PC to Wasm call site
     field_runs: u8[>..] = [],
 }
 
@@ -174,7 +175,7 @@ struct FastLoop {
 
 struct FastFunction {
     field_start: i64 = -1,
-    guarded: bool = false, // can decline at a call, never a register callee
+    may_defer: bool = false, // this function or a callee can leave register execution
     uses_memory: bool = false,
     heat: i64 = 0,
     lower_start: i64 = -1,
