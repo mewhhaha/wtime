@@ -191,8 +191,8 @@ struct ElfSym {
 }
 
 // Emit a Linux ELF64 shared library (ET_DYN) exporting dynamic symbols for wtime-aot cdylib ABI 8
-fn cdylib_layout(code_len: u64, ro_len: u64, sym_names_len: i64, syms_len: i64, nodelete: bool = false) -> u64, u64, u64 {
-    let phnum: u64 = if ro_len > 0 { 6 } else { 5 };
+fn cdylib_layout(code_len: u64, ro_len: u64, sym_names_len: i64, syms_len: i64, nodelete: bool = false, compact: bool = false) -> u64, u64, u64 {
+    let phnum: u64 = if !compact && ro_len > 0 { 6 } else { 5 };
     let hdr_end: u64 = align_up(64 + phnum * 56, 8);
     let dynsym_len: u64 = ((syms_len + 1) as u64) * 24;
     let hash_len: u64 = ((3 + syms_len + 1) as u64) * 4;
@@ -201,6 +201,13 @@ fn cdylib_layout(code_len: u64, ro_len: u64, sym_names_len: i64, syms_len: i64, 
     let dynsym_off: u64 = hdr_end;
     let hash_off: u64 = align_up(dynsym_off + dynsym_len, 8);
     let dynstr_off: u64 = align_up(hash_off + hash_len, 8);
+    if compact {
+        // Read-only tables and constants, RX text, then the writable
+        // dynamic array followed by zero-initialized state in the same load.
+        let ro = align_up(dynstr_off + dynstr_len, 16);
+        let text = align_up(ro + ro_len, 4096);
+        return text, ro, align_up(text + code_len, 4096) + dynamic_len;
+    }
     let dynamic_off: u64 = align_up(dynstr_off + dynstr_len, 8);
     let meta_end: u64 = dynamic_off + dynamic_len;
     let actual_code_off: u64 = align_up(if meta_end > 0x1000 { meta_end } else { 0x1000 }, 0x1000);
@@ -271,15 +278,16 @@ fn emit_cdylib_elf64(
     defs: const DebugDefinition[:] = [],
     frame: i64 = -1,
     small: bool = false,
+    compact: bool = false,
 ) {
-    // Layout:
+    // The embedding and ARM64 layout keeps text before constants.
     // 0x0000: ELF64 header (64) + PHDRs -> .dynsym, .dynstr, .hash, .dynamic (PF_R | PF_W)
     // code_off: .text (PF_R | PF_X)
     // ro_off:   .rodata (PF_R, if non-empty)
     // bss_off:  .data/.bss (PF_R | PF_W, 4 KiB file-backed zero page + 12 KiB BSS = 16 KiB)
     let code_len: u64 = code.len as u64;
     let ro_len: u64 = rodata.len as u64;
-    let actual_code_off, actual_ro_off, actual_bss_off = cdylib_layout(code_len, ro_len, sym_names.len, syms.len,nodelete);
+    let actual_code_off, actual_ro_off, actual_bss_off = cdylib_layout(code_len, ro_len, sym_names.len, syms.len,nodelete,compact);
 
     let gap: u64 = if machine == EM_AARCH64 { ELF_ARM_GAP } else { 0 };
     let segment_align: u64 = if gap == 0 { 4096 } else { gap };
@@ -319,12 +327,13 @@ fn emit_cdylib_elf64(
         binary::write_u32le(hash_sec, next_idx);
     }
 
-    let phnum: u16 = if ro_len > 0 { 6 } else { 5 };
+    let phnum: u16 = if !compact && ro_len > 0 { 6 } else { 5 };
     let hdr_end: u64 = align_up(64 + (phnum as u64) * 56, 8);
     let dynsym_off: u64 = hdr_end;
     let hash_off: u64 = align_up(dynsym_off + (dynsym.len as u64), 8);
     let dynstr_off: u64 = align_up(hash_off + (hash_sec.len as u64), 8);
-    let dynamic_off: u64 = align_up(dynstr_off + (dynstr.len as u64), 8);
+    let dynamic_off = if compact { align_up(actual_code_off + code_len,4096) }
+                      else { align_up(dynstr_off + (dynstr.len as u64), 8) };
 
     // Build .dynamic with an optional DT_FLAGS_1 for guarded libraries.
     var dynamic: u8[>..] = [];
@@ -338,7 +347,7 @@ fn emit_cdylib_elf64(
         binary::write_u64le(dynamic,8); // DF_1_NODELETE
     }
     binary::write_u64le(dynamic, 0); binary::write_u64le(dynamic, 0);   // DT_NULL
-    let meta_end: u64 = dynamic_off + (dynamic.len as u64);
+    let meta_end = if compact { actual_ro_off + ro_len } else { dynamic_off + (dynamic.len as u64) };
 
     // Exported symbols refer to .text (1). Both .dynsym and .dynamic
     // link to .dynstr (3), and .hash indexes .dynsym (2).
@@ -369,8 +378,8 @@ fn emit_cdylib_elf64(
     binary::write_u16le(out, 0);
     binary::write_u16le(out, 0);
 
-    // PHDR 0: metadata + .dynamic (PF_R | PF_W so ld.so can relocate DT_* pointers in place)
-    binary::write_u32le(out, 1); binary::write_u32le(out, 6);
+    // Only the segment containing .dynamic needs loader write access.
+    binary::write_u32le(out, 1); binary::write_u32le(out, if compact { 4 } else { 6 });
     binary::write_u64le(out, 0); binary::write_u64le(out, 0); binary::write_u64le(out, 0);
     binary::write_u64le(out, meta_end); binary::write_u64le(out, meta_end);
     binary::write_u64le(out, segment_align);
@@ -392,6 +401,30 @@ fn emit_cdylib_elf64(
     binary::write_u64le(out, 0); binary::write_u64le(out, 0); binary::write_u64le(out, 0);
     binary::write_u64le(out, 0); binary::write_u64le(out, 0);
     binary::write_u64le(out, 16);
+
+    if compact {
+        // The loader zeros the difference between p_memsz and p_filesz.
+        binary::write_u32le(out,1); binary::write_u32le(out,6);
+        for _ in 3 { binary::write_u64le(out,dynamic_off); }
+        binary::write_u64le(out,dynamic.len as u64);
+        binary::write_u64le(out,(dynamic.len as u64)+0x4000);
+        binary::write_u64le(out,4096);
+        out.resize(dynsym_off as i64,0); out.append(dynsym);
+        out.resize(hash_off as i64,0); out.append(hash_sec);
+        out.resize(dynstr_off as i64,0); out.append(dynstr);
+        out.resize(actual_ro_off as i64,0); out.append(rodata);
+        if ro_len > 0 { elf_section(sections,".rodata",1,2,actual_ro_off,ro_len,16,0,0,0); }
+        elf_section(sections,".bss",8,3,actual_bss_off,0x4000,16,0,0,0);
+        // Keep the section directory outside the mapped ranges. It often
+        // fits in the alignment gap after .text, even for large modules.
+        out.resize(actual_code_off as i64,0); out.append(code);
+        let names_end = out.len + sections.names.len + ".shstrtab".len + 1;
+        let fits = align_up(names_end as u64,8) + (sections.headers.len as u64) + 64 <= dynamic_off;
+        if fits { elf_finish(sections,out); }
+        out.resize(dynamic_off as i64,0); out.append(dynamic);
+        if !fits { elf_finish(sections,out); }
+        return;
+    }
 
     // PHDR 4: .rodata if non-empty
     if ro_len > 0 {

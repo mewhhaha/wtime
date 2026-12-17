@@ -3103,8 +3103,9 @@ fn compile_x64_emit_all(
 
         let dg_cd = debug;
         let frame = if dg_cd { guest_frames(dg_cd,a.rodata) } else { -1 };
-        let c_code_vaddr, c_ro_vaddr, c_bss_vaddr = cdylib_layout(a.code.len as u64, a.rodata.len as u64, sym_names.len, syms.len,library && guards);
         let object = a.object;
+        let compact = object == null && frame < 0;
+        let c_code_vaddr, c_ro_vaddr, c_bss_vaddr = cdylib_layout(a.code.len as u64, a.rodata.len as u64, sym_names.len, syms.len,library && guards,compact);
         if object {
             embedding_layout(object,a.code.len as u64,a.rodata.len as u64,sym_names,syms);
             for fx in a.fixups {
@@ -3116,9 +3117,9 @@ fn compile_x64_emit_all(
         }
         x64_patch_fixups_pic(a, c_code_vaddr, c_ro_vaddr, c_bss_vaddr);
         if dg_cd {
-            emit_cdylib_elf64(EM_X86_64, a.code, a.rodata, sym_names, syms, out,library && guards,dg_cd.defs,frame,small);
+            emit_cdylib_elf64(EM_X86_64, a.code, a.rodata, sym_names, syms, out,library && guards,dg_cd.defs,frame,small,compact);
         } else {
-            emit_cdylib_elf64(EM_X86_64, a.code, a.rodata, sym_names, syms, out,library && guards,[],frame,small);
+            emit_cdylib_elf64(EM_X86_64, a.code, a.rodata, sym_names, syms, out,library && guards,[],frame,small,compact);
         }
         return wtype::err_ok();
     }
