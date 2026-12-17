@@ -18,6 +18,9 @@ fn file_error(path: const u8[:], out: u8[>..]&) {
 }
 
 let DESKTOP = false;
+let NATIVE_HOST = false;
+
+fn host_cpu_mask() -> i64 { return -1; }
 
 fn replace_file(path: const u8[:], data: const u8[:], executable: bool = false) -> bool {
     let _ = executable;

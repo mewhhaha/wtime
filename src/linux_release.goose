@@ -63,6 +63,7 @@ fn main() {
     image.resize((offset+4096) as i64,0);
     image.append(waot::FILES);
     if compiler {
+        image.append(waot::DIRECT);
         image.append(waot::SHELL);
         image.append(script);
         image.push(0);

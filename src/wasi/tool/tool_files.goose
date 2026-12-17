@@ -43,6 +43,9 @@ fn file_error(path: const u8[:], out: u8[>..]&) {
 }
 
 let DESKTOP = true;
+let NATIVE_HOST = false;
+
+fn host_cpu_mask() -> i64 { return -1; }
 
 fn write_buffer(fd: i64, data: const u8[:]) -> i64 {
     var pos: i64 = 0;

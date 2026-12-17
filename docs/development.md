@@ -993,11 +993,19 @@ Use it only for the trusted host tools built here. The runner receives the
 same host arguments as the build-tree launcher. The Linux x64 CLI already has
 its own entry code and can be copied directly.
 
-The compiler embeds [the build script](../scripts/wtime-aot.sh). Its entry
-code runs the script with /bin/sh and passes arguments separately. It reads
-/proc/self/exe to locate its own image. It requires the same Unix utilities as
-the build-tree launcher. There is no separate compiler file to copy and no
-executable to extract at startup. The optional tier library is still a separate
+On Linux x64 the installed compiler handles direct compilation in process.
+It checks a regular file's size before allocating, caps reads on the same
+descriptor, and publishes completed native images by renaming a temporary
+file in the destination directory. CPU selection for `--target-cpu native`
+uses CPUID and OS vector state. These operations are private to the host.
+
+Cached builds and `--time-limit` still use [the embedded script](../scripts/wtime-aot.sh)
+for toolchain selection, cache checks and external deadline supervision.
+The ARM64 package uses the script for every invocation. It runs with /bin/sh,
+passes arguments separately, and uses /proc/self/exe to locate its own image.
+Those paths require the same Unix utilities as the build-tree launcher.
+There is no companion executable to copy or extract at startup.
+The optional tier library is still a separate
 file for applications that load it. For the ARM64 compiler use
 `--compiler build/arm64/wtime-aot.elf` after cross-compiling the Wasm with
 `build/wtime-aot build/wtime-aot.wasm --backend aarch64 -o build/arm64/wtime-aot.elf`.

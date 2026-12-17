@@ -9,6 +9,9 @@ import aot.a64_asm;
 // compiler's existing toolchain script in the image. Only the script uses
 // the private re-entry argument in place of its --allow-files option.
 let REENTER = "--wt-inner\x00";
+let DIRECT = "--wt-direct\x00";
+let BUILD = "build\x00";
+let LIMIT = "--time-limit\x00";
 let FILES = "--allow-files\x00/\x00--allow-env\x00*\x00--\x00";
 let SHELL = "/bin/sh\x00-c\x00/proc/self/exe\x00";
 
@@ -19,24 +22,75 @@ fn linux_x64_entry(data: u64, old: u64, compiler: bool, out: u8[>..]&) {
     var a = X64Asm {};
     x64_mov_rm(a,true,RBX,RSP,0);
     if compiler {
+        let check_build = x64_new_label(a);
+        let scan_init = x64_new_label(a);
+        let scan = x64_new_label(a);
+        let next_arg = x64_new_label(a);
+        let direct = x64_new_label(a);
         let shell = x64_new_label(a);
         let fail = x64_new_label(a);
+        x64_cmp_ri(a,true,RBX,1);
+        x64_jcc(a,CC_B,fail);
         x64_cmp_ri(a,true,RBX,2);
-        x64_jcc(a,CC_B,shell);
+        x64_jcc(a,CC_B,direct);
         x64_mov_rm(a,true,RCX,RSP,16);
         for i in REENTER.len {
             a.code.push(0x80);
             x64_modrm_disp(a,7,RCX,i as i32);
             a.code.push(REENTER[i]);
-            x64_jcc(a,CC_NE,shell);
+            x64_jcc(a,CC_NE,check_build);
         }
         x64_mov_ri64(a,RAX,data);
         x64_mov_mr(a,true,RSP,16,RAX);
         x64_mov_ri64(a,RAX,old);
         a.code.push(0xff); a.code.push(0xe0); // jmp rax
 
+        // Route cached builds and externally supervised --time-limit runs
+        // through the embedded launcher; enter the compiler directly otherwise.
+        x64_bind(a,check_build);
+        for i in BUILD.len {
+            a.code.push(0x80);
+            x64_modrm_disp(a,7,RCX,i as i32);
+            a.code.push(BUILD[i]);
+            x64_jcc(a,CC_NE,scan_init);
+        }
+        x64_jmp(a,shell);
+
+        x64_bind(a,scan_init);
+        x64_lea_disp(a,RDX,RSP,16);
+        x64_bind(a,scan);
+        x64_mov_rm(a,true,RCX,RDX,0);
+        x64_test_rr(a,true,RCX,RCX);
+        x64_jcc(a,CC_E,direct);
+        for i in LIMIT.len {
+            a.code.push(0x80);
+            x64_modrm_disp(a,7,RCX,i as i32);
+            a.code.push(LIMIT[i]);
+            x64_jcc(a,CC_NE,next_arg);
+        }
+        x64_jmp(a,shell);
+        x64_bind(a,next_arg);
+        x64_add_ri(a,true,RDX,8);
+        x64_jmp(a,scan);
+
+        // Prepend six pointers (--allow-files / --allow-env * -- --wt-direct).
+        // Six 8-byte slots preserve 16-byte stack alignment without moving argv/envp.
+        x64_bind(a,direct);
+        x64_mov_rm(a,true,RCX,RSP,8);
+        x64_sub_ri(a,true,RSP,48);
+        x64_add_ri(a,true,RBX,6);
+        x64_mov_mr(a,true,RSP,0,RBX);
+        x64_mov_mr(a,true,RSP,8,RCX);
+        let direct_offsets: u64[6] = [0,14,16,28,30,FILES.len as u64];
+        for i in 6 {
+            x64_mov_ri64(a,RAX,data+direct_offsets[i]);
+            x64_mov_mr(a,true,RSP,16+8*(i as i32),RAX);
+        }
+        x64_mov_ri64(a,RAX,old);
+        a.code.push(0xff); a.code.push(0xe0); // jmp rax
+
         x64_bind(a,shell);
-        let sh = data+(FILES.len as u64);
+        let sh = data+((FILES.len+DIRECT.len) as u64);
         x64_mov_rr(a,true,RBP,RSP);
         x64_sub_ri(a,true,RSP,4128);
         x64_mov_ri64(a,RDI,sh+11);
@@ -113,7 +167,7 @@ fn linux_arm_entry(data: u64, old: u64, compiler: bool, out: u8[>..]&) {
         a64_mov_imm64(a,0,old);
         a64_emit(a,0xd61f0000); // br x0
         a64_bind(a,shell);
-        let sh = data+(FILES.len as u64);
+        let sh = data+((FILES.len+DIRECT.len) as u64);
         a64_sub_imm(a,true,31,31,4128);
         a64_mov_imm64(a,0,(-100) as! u64);
         a64_mov_imm64(a,1,sh+11);

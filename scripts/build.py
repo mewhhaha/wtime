@@ -222,6 +222,11 @@ def build_goose(goosew: str, src: str, flags: list[str], *, runner: bool = False
                 (stage / "wasi").mkdir()
                 for name, selected in tool_io(directory, tool_os == "windows").items():
                     (stage / "wasi" / name).symlink_to(selected)
+            elif parallel and src == "src/wtime_aot.goose" and directory.name == "wasi":
+                (stage / "wasi").mkdir()
+                for source in directory.glob("*.goose"):
+                    selected = directory / "linux/aot_files.goose" if source.name == "tool_files.goose" else source
+                    (stage / "wasi" / source.name).symlink_to(selected)
             elif parallel and directory.name == "types":
                 (stage / directory.name).mkdir()
                 for source in directory.glob("*.goose"):

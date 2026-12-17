@@ -2,6 +2,8 @@
 // Private addition to process.goose for linking trusted Linux hosts only.
 extern fn sys_pread(fd: i64, data: u8[:], offset: i64) -> i64;
 extern fn sys_pwrite(fd: i64, data: const u8[:], offset: i64) -> i64;
+extern fn write_buffer(fd: i64, buf: i64, size: i64) -> i64;
+extern fn pread_buffer(fd: i64, buf: i64, size: i64, offset: i64) -> i64;
 extern fn sys_dup(fd: i64) -> i64;
 extern fn sys_lseek(fd: i64, off: i64, whence: i64) -> i64;
 extern fn sys_truncate(fd: i64, size: i64) -> i64;
@@ -959,6 +961,138 @@ export fn wt_command_output(ptr: i64, len: i64, src: i64, size: i64) -> i64 {
     let status = atomic_replace(dir, name, src, size);
     let _ = sys_close(dir);
     return status;
+}
+
+fn store_u64le(dst: i64, value: u64) {
+    var bytes: u8[8] = [0; 8];
+    for i in 8 { bytes[i] = (value >> ((8 * i) as u32)) as! u8; }
+    guest_store(dst, bytes);
+}
+
+// Open a regular file without blocking on FIFOs or acquiring a controlling
+// terminal. Keep any inherited /proc/self/fd/N offset intact via pread on
+// the newly opened file description.
+export fn wt_aot_read(ptr: i64, len: i64, meta: i64, mlen: i64, limit: i64, control: i64) -> i64 {
+    if mlen != 8 || limit < 0 { return -22; }
+    guest_check(meta, 8);
+    store_u64le(meta, 0);
+    let fd = cli_open(ptr, len, 0x80900); // O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOCTTY
+    if fd < 0 { return fd; }
+    var stat: i64[18] = [0; 18];
+    let st = sys_fstat(fd, stat);
+    if st < 0 {
+        let _ = sys_close(fd);
+        return st;
+    }
+    if (stat[3] & 0xf000) != 0x8000 {
+        let _ = sys_close(fd);
+        return -10001;
+    }
+    if stat[6] < 0 || stat[6] > limit {
+        store_u64le(meta, stat[6] as! u64);
+        let _ = sys_close(fd);
+        return -10002;
+    }
+    // Small inputs fit on the support stack. For larger files, batch
+    // appends into a reusable buffer, including growth after fstat.
+    var data: u8[4096] = [0; 4096];
+    let capacity = if stat[6] > 1048576 { 1048576 } else { stat[6] + 1 };
+    let buf = if stat[6] > data.len { alloc_buffer(capacity) } else { 0 };
+    var total: i64 = 0;
+    var rc: i64 = 0;
+    loop {
+        let left = limit - total + 1;
+        let room = if buf > 0 { capacity } else { data.len };
+        let want = if left < room { left } else { room };
+        let n = if buf > 0 { pread_buffer(fd, buf, want, total) }
+                else { sys_pread(fd, data[..want], total) };
+        if n == -4 { continue; }
+        if n <= 0 { rc = n; break; }
+        if n == left { rc = -10002; break; }
+        if buf > 0 { append_buffer(control, buf, n); }
+        else { guest_append(control, data[..n]); }
+        total += n;
+    }
+    if buf > 0 { let _ = free_buffer(buf, capacity); }
+    let _ = sys_close(fd);
+    if rc == 0 { store_u64le(meta, total as! u64); }
+    return rc;
+}
+
+fn write_all_direct(fd: i64, src: i64, size: i64) -> i64 {
+    let base = store_address(src);
+    var pos: i64 = 0;
+    while pos < size {
+        let rem = size - pos;
+        let chunk = if rem > 0x7ffff000 { 0x7ffff000 } else { rem };
+        let k = write_buffer(fd, base + pos, chunk);
+        if k == -4 { continue; }
+        if k <= 0 { return if k == 0 { -5 } else { k }; }
+        pos += k;
+    }
+    return 0;
+}
+
+// Publish a direct native artifact atomically in the destination's pinned
+// parent directory: exclusive 0600 temp file, direct write, fchmod 0755,
+// close, renameat. Cleans up temp on any failure, preserving any existing dest.
+export fn wt_aot_write(ptr: i64, len: i64, src: i64, size: i64) -> i64 {
+    guest_check(ptr, len);
+    guest_check(src, size);
+    charge_output(size);
+    if len <= 0 { return -2; }
+    if len >= 4096 { return -36; }
+    var path: u8[4096] = [0; 4096];
+    guest_copy(ptr, path[..len]);
+    for i in len { if path[i] == 0 { return -22; } }
+    var end = len;
+    while end > 0 && path[end - 1] == '/' { end -= 1; }
+    if end == 0 { return -21; }
+    var start = end;
+    while start > 0 && path[start - 1] != '/' { start -= 1; }
+    let dir = cli_open(ptr, start, 0x290000); // O_PATH | O_DIRECTORY | O_CLOEXEC
+    if dir < 0 { return dir; }
+    var name: u8[256] = [0; 256];
+    let count = end - start;
+    if count >= name.len || (end < len && count + 1 == name.len) {
+        let _ = sys_close(dir);
+        return if count >= name.len { -36 } else { -20 };
+    }
+    for i in count { name[i] = path[start + i]; }
+    if end < len { name[count] = '/'; }
+    var tmp: u8[256] = [0; 256];
+    let prefix = ".wtime-aot-";
+    let digits = "0123456789abcdef";
+    for i in prefix.len { tmp[i] = prefix[i]; }
+    var bytes: u8[8] = [0; 8];
+    var rc: i64 = -17;
+    for _ in 64 {
+        if !random_fill(bytes) { rc = -5; break; }
+        for i in bytes.len {
+            tmp[prefix.len + i * 2] = digits[bytes[i] >> 4];
+            tmp[prefix.len + i * 2 + 1] = digits[bytes[i] & 15];
+        }
+        var same = true;
+        for i in prefix.len + 17 {
+            if tmp[i] != name[i] { same = false; break; }
+        }
+        if same { continue; }
+        let fd = sys_openat(dir, tmp, 0xa00c1, 384); // O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600
+        if fd == -17 { continue; }
+        if fd < 0 { rc = fd; break; }
+        rc = write_all_direct(fd, src, size);
+        if rc == 0 {
+            rc = sys_fchmod(fd, 493); // 0755
+            while rc == -4 { rc = sys_fchmod(fd, 493); }
+        }
+        let closed = sys_close(fd);
+        if rc == 0 { rc = closed; }
+        if rc == 0 { rc = sys_renameat(dir, tmp, dir, name); }
+        if rc != 0 { let _ = sys_unlinkat(dir, tmp, 0); }
+        break;
+    }
+    let _ = sys_close(dir);
+    return rc;
 }
 
 // Apply a single Wasm atomic operation to one naturally aligned lane.

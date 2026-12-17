@@ -71,16 +71,16 @@ fn size_error(msg: u8[>..]&, input: const u8[:], native: bool, size: u64, limit:
 // supplies stat information before that read and resolves input symlinks.
 fn read_module(input: const u8[:], native: bool, build: bool, launcher: bool, raw: u8[>..]&) {
     let limit: u64=if native { 67108864 } else { 268435456 };
-    if !launcher && wpath::DESKTOP {
+    if !launcher && (wpath::DESKTOP || wpath::NATIVE_HOST) {
         var size: u64 = 0;
         let rc = wpath::read_regular(input,limit,raw,size);
         if rc >= 0 { return; }
         var msg: u8[>..] = [];
         if build { msg.append("wtime-aot build: "); }
         else if native { msg.append("wtime-aot: "); }
-        if rc == -27 { size_error(msg,input,native,size,limit); }
+        if rc == -27 || rc == -10002 { size_error(msg,input,native,size,limit); }
         format(msg,input,": ");
-        if rc == -1 { msg.append("input must be a regular file (refusing FIFO, device, or directory)"); }
+        if (wpath::DESKTOP && rc == -1) || rc == -10001 { msg.append("input must be a regular file (refusing FIFO, device, or directory)"); }
         else { wwasi::cli_os_error(msg,rc); }
         msg.push(10);
         write_stderr(msg);
@@ -140,9 +140,30 @@ fn read_module(input: const u8[:], native: bool, build: bool, launcher: bool, ra
     if (raw.len as u64)>limit { fail_aot(if native { 4 } else { 1 },"input size exceeds maximum module limit"); }
 }
 
+fn read_pgo_direct(path: const u8[:], build: bool, data: u8[>..]&) {
+    var msg: u8[>..] = [];
+    var size: u64 = 0;
+    let rc = wpath::read_regular(path, waot::PGO_LIMIT as u64, data, size);
+    if rc == -10002 {
+        if size > (waot::PGO_LIMIT as u64) {
+            format(msg, "pgo: ", path, " (", size, " B) exceeds cap ", waot::PGO_LIMIT, " B");
+        } else {
+            format(msg, "pgo: ", path, " exceeds cap ", waot::PGO_LIMIT, " B");
+        }
+    } else if rc == -10001 {
+        format(msg, "pgo: ", path, " must be a regular file");
+    } else if rc < 0 {
+        format(msg, "pgo: failed to open ", path, ": ");
+        wwasi::cli_os_error(msg, rc);
+    } else {
+        waot::check_profile(data, msg);
+    }
+    if msg.len > 0 { waot::option_error(build, 1, msg); }
+}
+
 fn write_artifact(path: const u8[:], artifact: const u8[:], cached: bool, stage: bool) {
     var msg: u8[>..] = [];
-    if wpath::DESKTOP && !cached {
+    if (wpath::DESKTOP || (wpath::NATIVE_HOST && !stage)) && !cached {
         if wpath::write_output(path,artifact,msg) { return; }
     } else if waot::publish(path,artifact,cached,stage) { return; }
     if msg.len == 0 { format(msg,"failed to write ",path); }
@@ -601,6 +622,7 @@ fn main() {
     if wtype::dispatch_blob_worker(compile_worker) { return; }
     let start = clock_ns();
     var argv = args();
+    let direct = argv.len > 1 && argv[1] == "--wt-direct";
     if argv.len==3 && argv[1]=="--host-digest" {
         var image: u8[>..]=[];
         if !read_file(argv[2],image) { fail_aot(1,"failed to read linked library"); }
@@ -613,7 +635,7 @@ fn main() {
     let plan=argv.len>1 && argv[1]=="--host-plan";
     let launcher=argv.len>1 && argv[1]=="--host-publish";
     var options=waot::Options {};
-    waot::parse_options(argv,if launcher || plan { 2 } else { 1 },options);
+    waot::parse_options(argv,if direct || launcher || plan { 2 } else { 1 },options);
     let is_build=options.build;
     if options.profile == 0 {
         waot::check_target(options);
@@ -655,13 +677,17 @@ fn main() {
     }
 
     var profile_data: u8[>..]=[];
-    var size: u8[>..]=[];
-    if (launcher || plan) && !env("WTIME_PGO_SIZE",size) && plan {
-        write_stdout("profile ");
-        write_stdout(argv[options.profile]);
-        exit(0);
+    if !launcher && !plan && wpath::NATIVE_HOST {
+        read_pgo_direct(argv[options.profile], is_build, profile_data);
+    } else {
+        var size: u8[>..]=[];
+        if (launcher || plan) && !env("WTIME_PGO_SIZE",size) && plan {
+            write_stdout("profile ");
+            write_stdout(argv[options.profile]);
+            exit(0);
+        }
+        waot::read_pgo_file(argv[options.profile],is_build,size,profile_data);
     }
-    waot::read_pgo_file(argv[options.profile],is_build,size,profile_data);
     waot::check_target(options);
     if is_build { waot::check_time(options,start); }
     if plan { waot::launcher_plan(options); exit(0); }

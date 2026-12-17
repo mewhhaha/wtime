@@ -26,7 +26,7 @@ fn process_import(name: const u8[:]) -> bool {
         name == "wt_shutdown_fd" || name == "wt_shutdown_control" || name == "wt_cancel_worker" ||
         name == "wt_request_worker" || name == "wt_socket" || name == "wt_reactor" || name == "wt_send" || name == "wt_recv" ||
         name == "wt_cache_dir" || name == "wt_cache_entry" ||
-        name == "wt_cli_input" || name == "wt_command_output" || name == "wt_preopen" || name == "wt_open" || name == "wt_mutate" ||
+        name == "wt_cli_input" || name == "wt_command_output" || name == "wt_aot_read" || name == "wt_aot_write" || name == "wt_preopen" || name == "wt_open" || name == "wt_mutate" ||
         name == "wt_read" || name == "wt_write" || name == "wt_ctl" ||
         name == "gs_os_poll_stdio" || name == "gs_os_read_available" || name == "gs_os_is_terminal" ||
         name == "gs_os_random_u64" || name == "gs_os_random_bytes" || name == "gs_os_sleep_ms" ||
@@ -583,6 +583,8 @@ fn process_primitive(a: X64Asm&, name: const u8[:], reserve: i64, wide: bool, fa
     else if name == "sys_fsync" { process_syscall(a, 74, 1, 0); }
     else if name == "sys_getdents" { process_syscall(a, 217, 3, 2); }
     else if name == "read_buffer" { process_syscall(a, 0, 3, 0); }
+    else if name == "write_buffer" { process_syscall(a, 1, 3, 0); }
+    else if name == "pread_buffer" { process_syscall(a, 17, 4, 0); }
     else if name == "free_buffer" { process_syscall(a, 11, 2, 0); }
     else if name == "sys_close" { process_syscall(a, 3, 1, 0); }
     else if name == "sys_random" { process_syscall(a, 318, 3, 1); }

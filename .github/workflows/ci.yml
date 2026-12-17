@@ -285,10 +285,12 @@ jobs:
           python3 -B scripts/check_x64_incremental.py --oracle "$reference/target/debug/wtime-aot"
           python3 -B scripts/check_aot_profiles.py --backend x64 \
             --oracle "$reference/target/debug/wtime-aot"
+          # Exercise the shipped entry point for direct builds, deadlines and cache hits.
+          python3 -B scripts/package_aot.py --compiler build/wtime-aot.host.elf build/installed-aot
           python3 -B scripts/check_aot_cache.py \
-            --oracle "$reference/target/debug/wtime-aot" --aot build/wtime-aot
+            --oracle "$reference/target/debug/wtime-aot" --aot build/installed-aot
           python3 -B scripts/check_aot_options.py \
-            --oracle "$reference/target/debug/wtime-aot" --aot build/wtime-aot
+            --oracle "$reference/target/debug/wtime-aot" --aot build/installed-aot
           python3 -B scripts/check_c_backend.py .cache/rust-oracle \
             --oracle "$reference/target/debug/wtime-aot" --aot build/wtime-aot
           python3 -B scripts/check_main_kernels.py .cache/rust-oracle --oracle "$reference/target/debug/wtime-aot"

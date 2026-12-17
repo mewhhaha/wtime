@@ -424,6 +424,8 @@ fn a64_primitive(a: A64Asm&, lib: const wdec::Module&, imp: wdec::ImportRec,
         a64_frame(a,16,false);
     }
     else if name == "read_buffer" { a64_syscall(a,63); }
+    else if name == "write_buffer" { a64_syscall(a,64); }
+    else if name == "pread_buffer" { a64_syscall(a,67); }
     else if name == "sys_read" { a64_process_syscall(a,63,2); }
     else if name == "sys_write" { a64_process_syscall(a,64,2); }
     else if name == "tool_message" && a.platform_call >= 0 { a64_process_syscall(a,0x7000,2); }

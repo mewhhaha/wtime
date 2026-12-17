@@ -9,6 +9,12 @@ import runtime.digest;
 // Cache keys, instruction selection and entry checks share this profile.
 fn x64_profile(cpu: const u8[:]) -> i32 {
     if cpu == "native" {
+        let mask = wpath::host_cpu_mask();
+        if mask >= 0 {
+            if (mask & 7) != 7 { return 2; }
+            if (mask & 15) != 15 { return 3; }
+            return 4;
+        }
         var flags: u8[>..] = [];
         if !env("WTIME_HOST_FLAGS", flags) { return 2; }
         flags.push(' ');
