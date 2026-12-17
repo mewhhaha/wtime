@@ -10,19 +10,27 @@ import wasi.file_platform;
 import wasi.network_platform;
 import aot.windows_process;
 
-fn desktop_shutdown() -> i64 {
+struct DesktopShutdown { drained: i64 = 0, }
+
+fn desktop_shutdown(state: DesktopShutdown&) -> i64 {
     let ev = wosapi::call(wosapi::WINDOWS_CreateEventW,0,1,0,0);
     if ev <= 0 { return -1; }
-    if ev >= wosapi::WAIT_EVENT || (wosapi::call(wosapi::WINDOWS_SetConsoleCtrlHandler,ev,1)&0xffffffff) == 0 {
+    let drained = wosapi::call(wosapi::WINDOWS_CreateEventW,0,1,0,0);
+    if drained <= 0 || ev >= wosapi::WAIT_EVENT ||
+        (wosapi::call(wosapi::WINDOWS_SetConsoleCtrlHandler,ev,1,drained)&0xffffffff) == 0 {
+        if drained > 0 { wproc::close_handle(drained); }
         wproc::close_handle(ev);
         return -1;
     }
+    state.drained = drained;
     return ev+wosapi::WAIT_EVENT;
 }
 
-fn desktop_release_shutdown(fd: i64) {
+fn desktop_release_shutdown(state: DesktopShutdown&, fd: i64) {
+    let _ = wosapi::call(wosapi::WINDOWS_SetEvent,state.drained);
     let _ = wosapi::call(wosapi::WINDOWS_SetConsoleCtrlHandler,0,0);
-    wproc::close_handle(fd-wosapi::WAIT_EVENT);
+    // One installation per serve process. An in-flight console callback
+    // can still access either handle after removal, so let exit close them.
 }
 
 fn desktop_parallelism() -> i64 {

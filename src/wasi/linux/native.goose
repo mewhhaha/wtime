@@ -2,6 +2,8 @@ namespace wwasi;
 
 import wasi.command_platform;
 
+let SUPPORTS_RSYNC = true;
+
 // Only the temporary compiler used to link trusted WASI runners has these imports.
 // Descriptors never cross the component resource boundary.
 extern fn native_cache_dir(path: const u8[:], embedding: i64) -> i64 = "wt_cache_dir";

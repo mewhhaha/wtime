@@ -19,6 +19,7 @@ import wasi.preview1;
 struct P1File {
     fd: i64 = -1,
     append_fd: i64 = -1,
+    write_through: bool = false,
     stdio: i64 = -1,
     base: u64 = 0,
     inherit: u64 = 0,
@@ -194,6 +195,10 @@ fn p1_stat(fd: i64, fields: u64[18]&) -> u32 {
 
 fn p1_flags(f: P1File&, flags: u64) -> u32 {
     if flags > 31 { return ERRNO_INVAL; }
+    if f.stdio < 0 && !SUPPORTS_RSYNC && (flags & 8) != 0 { return 58; }
+    // A Windows handle opened with FILE_WRITE_THROUGH cannot turn it
+    // off. Validate before mutating the flags or making an append copy.
+    if f.write_through && (flags & 18) == 0 { return 58; }
     if (flags & 1) != 0 && (f.base & 64) != 0 && f.append_fd < 0 {
         let fd = native_ctl(f.fd, 5, 0);
         if fd < 0 { return p1_errno(fd); }
@@ -219,7 +224,11 @@ fn p1_open(files: Preview1Files&, s: wrt::Store&, mem: u32, parent: P1File, a: c
     let write = !dir && ((base & 0xc00151) != 0 || (flags & 9) != 0);
     if write && !parent.writable { return ERRNO_NOTCAPABLE; }
     if !wrt::mem_check_range(s, mem, a[8], 4) { return ERRNO_FAULT; }
+    // Check RSYNC before opening, creating or truncating the path.
+    if !SUPPORTS_RSYNC && (a[7] & 8) != 0 { return 58; }
+    let write_through = WINDOWS_PATHS && (a[7] & 18) != 0;
     var mode: i64 = 0x800;
+    if write_through { mode |= 0x1000; }
     if (a[1] & 1) == 0 { mode |= 0x20000; }
     if dir { mode |= 65536; }
     if write { mode |= if (base & 2) != 0 { 2 } else { 1 }; }
@@ -241,7 +250,7 @@ fn p1_open(files: Preview1Files&, s: wrt::Store&, mem: u32, parent: P1File, a: c
     if status != 0 { let _ = native_ctl(fd, 0, 0); return status; }
     let directory = p1_kind(stat[3] >> 12) == 3;
     let allowed = if directory { p1_dir_rights(parent.writable) } else { p1_file_rights(parent.writable) };
-    var f = P1File { fd: fd,
+    var f = P1File { fd: fd, write_through: write_through,
         base: base & parent.inherit & allowed, inherit: a[6] & parent.inherit, directory: directory, writable: parent.writable, .. };
     let code = p1_flags(f, a[7]);
     if code != 0 { p1_close(f); return code; }
@@ -295,7 +304,7 @@ fn p1_io(s: wrt::Store&, mem: u32, f: P1File&, op: u32, a: const u64[:]) -> u32 
         }
         f.cursor = offset;
     }
-    if write && (f.flags & 18) != 0 {
+    if write && !f.write_through && (f.flags & 18) != 0 {
         let rc = native_ctl(fd, if (f.flags & 16) != 0 { 3 } else { 4 }, 0);
         if rc < 0 { return p1_errno(rc); }
     }

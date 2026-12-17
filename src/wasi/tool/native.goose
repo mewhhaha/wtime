@@ -10,6 +10,8 @@ import wasi.cache_platform;
 import wasi.network_platform;
 import wasi.http_platform;
 
+let SUPPORTS_RSYNC = false;
+
 // WASI and the HTTP implementation share the same 28-byte address and
 // errno representation. Only this boundary knows the host's AF_INET6
 // number and the Darwin length byte. Port and IP octets stay in wire order.

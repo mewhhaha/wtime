@@ -202,7 +202,8 @@ fn platform_open(dir: i64, part: const u8[:], flags: i64, target: u8[>..]&) -> i
     if write { access |= 0x106; }
     let disposition: i64 = if (flags&64) == 0 { 1 } else if (flags&128) != 0 { 2 } else { 3 };
     // Defer truncation until the opened handle has been classified.
-    let fd = nt_file(dir,part,access,disposition,0);
+    let options: i64 = if (flags&0x1000) != 0 { 2 } else { 0 }; // FILE_WRITE_THROUGH
+    let fd = nt_file(dir,part,access,disposition,options);
     if fd < 0 { return fd; }
     var info: u8[56] = [0;56];
     var rc = win_info(fd,info);

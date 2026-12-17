@@ -11,16 +11,40 @@ import aot.darwin_process;
 
 // SIGINT and SIGTERM wake the listener through its regular poll loop.
 // No signal handler needs access to a Goose activation or a heap address.
-fn desktop_shutdown() -> i64 {
+// Darwin user sigaction records hold handler, 32-bit mask and flags.
+struct DesktopShutdown {
+    saved: u8[32] = [0;32],
+    installed: i64 = 0,
+}
+
+let TERMINATION_SIGNALS: i64[2] = [2,15];
+
+fn desktop_release_shutdown(state: DesktopShutdown&, fd: i64) {
+    var current: u8[16] = [0;16];
+    for i in state.installed {
+        let sig = TERMINATION_SIGNALS[i];
+        if wosapi::call(wosapi::DARWIN_sigaction,sig,0,wosapi::address(current)) == 0 &&
+            binary::u64le(current,0) == 1 {
+            let _ = wosapi::call(wosapi::DARWIN_sigaction,sig,wosapi::address(state.saved[i*16..]),0);
+        }
+    }
+    state.installed = 0;
+    let _ = native_ctl(fd,0,0);
+}
+
+fn desktop_shutdown(state: DesktopShutdown&) -> i64 {
     let kq = wosapi::call(wosapi::DARWIN_kqueue);
     if kq < 0 { return -1; }
     var changes: u8[>..] = [];
-    let signals: i64[2] = [2,15];
-    for sig in signals {
-        if wosapi::call(wosapi::DARWIN_signal,sig,1) == -1 {
-            let _ = native_ctl(kq,0,0);
+    var ignore: u8[16] = [0;16];
+    ignore[0] = 1; // SIG_IGN
+    for sig,i in TERMINATION_SIGNALS {
+        if wosapi::call(wosapi::DARWIN_sigaction,sig,wosapi::address(ignore),
+            wosapi::address(state.saved[i*16..])) != 0 {
+            desktop_release_shutdown(state,kq);
             return -1;
         }
+        state.installed += 1;
         binary::write_i64le(changes,sig);
         binary::write_u16le(changes,0xfffa); // EVFILT_SIGNAL
         binary::write_u16le(changes,1); // EV_ADD
@@ -29,16 +53,10 @@ fn desktop_shutdown() -> i64 {
         binary::write_u64le(changes,0);
     }
     if wosapi::call(wosapi::DARWIN_kevent,kq,wosapi::address(changes),2,0,0,0) < 0 {
-        let _ = native_ctl(kq,0,0);
+        desktop_release_shutdown(state,kq);
         return -1;
     }
     return kq;
-}
-
-fn desktop_release_shutdown(fd: i64) {
-    let _ = native_ctl(fd,0,0);
-    let _ = wosapi::call(wosapi::DARWIN_signal,2,0);
-    let _ = wosapi::call(wosapi::DARWIN_signal,15,0);
 }
 
 fn desktop_parallelism() -> i64 {

@@ -362,7 +362,7 @@ fn win_dispatch(a: X64Asm&, w: ToolImports&) {
             let next = x64_new_label(a);
             x64_cmp_ri(a,true,RDI,i as i32);
             x64_jcc(a,CC_NE,next);
-            // The console callback only signals a manual-reset event. It
+            // The console callback uses two manual-reset events. It
             // never enters Goose or borrows a pointer into its linear heap.
             if i == wosapi::WINDOWS_SetConsoleCtrlHandler {
                 if w.embedding { x64_jmp(a,fail); x64_bind(a,next); continue; }
@@ -373,18 +373,35 @@ fn win_dispatch(a: X64Asm&, w: ToolImports&) {
                 x64_jcc(a,CC_E,remove);
                 win_linear(a,w,R10);
                 x64_mov_mr(a,true,R10,32,RCX);
+                x64_mov_mr(a,true,R10,40,R8);
                 x64_bind(a,remove);
                 x64_lea_rip(a,RCX,0,callback);
                 win_call(a,w,name);
                 x64_jmp(a,done);
                 x64_bind(a,callback);
                 x64_xor_rr(a,false,RAX,RAX);
-                x64_cmp_ri(a,false,RCX,1); // CTRL_C_EVENT or CTRL_BREAK_EVENT
-                x64_jcc(a,CC_A,ignored);
+                let accept = x64_new_label(a);
+                let handled = x64_new_label(a);
+                x64_cmp_ri(a,false,RCX,2); // Ctrl+C, Ctrl+Break and close
+                x64_jcc(a,CC_BE,accept);
+                x64_cmp_ri(a,false,RCX,6); // system shutdown
+                x64_jcc(a,CC_NE,ignored);
+                x64_bind(a,accept);
                 x64_sub_ri(a,true,RSP,40);
+                x64_mov_mr(a,false,RSP,32,RCX);
                 win_linear(a,w,R10);
                 x64_mov_rm(a,true,RCX,R10,32);
                 win_call(a,w,"SetEvent");
+                // Windows may terminate the process on callback return for
+                // close and shutdown. Match the Rust four-second grace window.
+                x64_cmp_mi8(a,false,RSP,32,2);
+                x64_jcc(a,CC_B,handled);
+                win_linear(a,w,R10);
+                x64_mov_rm(a,true,RCX,R10,40);
+                x64_mov_ri32(a,RDX,4000);
+                win_call(a,w,"WaitForSingleObject");
+                x64_bind(a,handled);
+                x64_mov_ri32(a,RAX,1);
                 x64_add_ri(a,true,RSP,40);
                 x64_bind(a,ignored);
                 x64_ret(a);

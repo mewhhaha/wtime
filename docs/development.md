@@ -208,10 +208,15 @@ Restarting a process and preparing the component for each request adds
 latency. Each handler has its own Store and private guest standard streams.
 
 [macOS](../src/wasi/darwin/http_platform.goose) uses `posix_spawn`,
-socket pairs and a kqueue for SIGINT and SIGTERM.
+socket pairs and a kqueue for SIGINT and SIGTERM. The listener saves and
+restores the previous signal dispositions, including on installation failure.
 [Windows](../src/wasi/windows/http_platform.goose) uses a child process
 in a job object, an explicit handle list and Winsock socket duplication.
-Ctrl+C and Ctrl+Break signal a manual-reset event. A coordinator
+Ctrl+C and Ctrl+Break signal a manual-reset event. Console close and system
+shutdown also wait up to four seconds for active handlers to drain. The two
+event handles live until process exit so a pending callback can finish.
+
+A coordinator
 accounts for instance and memory reservations across listeners and
 HTTP/2 connections and reclaims outstanding reservations on disconnect.
 These workers run with the host's OS privileges. Use separate OS isolation
@@ -231,12 +236,15 @@ Those imports belong to the private tool linker.
 
 The comparison checks guest results and the resulting files for positional
 I/O, timestamps, Unicode names, read-only grants, directory listing,
-renames, relative symlinks, loops, hard links and parent traversal. It
-also compares clocks, random bytes, Unicode arguments, binary pipes, EOF
+renames, relative symlinks, loops, hard links and parent traversal.
+The flags guest checks that rejected changes preserve the prior flags.
+Windows and Mac reject RSYNC before creating a file. Windows also rejects
+clearing SYNC and DSYNC together on a handle opened with write-through.
+The comparison also checks clocks, random bytes, Unicode arguments, binary pipes, EOF
 and exit status. Prepare the guests with WABT and run on the target OS.
 
 ```sh
-for guest in clock random io files links; do
+for guest in clock random io files links flags; do
     wat2wasm "tests/fixtures/native-wasi/$guest.wat" -o "build/wasi-$guest.wasm"
 done
 cargo build --locked --manifest-path reference/tools/wtime-wasi-host/Cargo.toml --bin wtime-wasi-run
@@ -3309,9 +3317,15 @@ linking the Mac objects, run
 `python -B scripts/check_reactor.py RUST_CHECKOUT --desktop TOOLS`.
 Use `--wine` when testing a Windows build on Linux. The driver starts
 64 concurrent echo clients and checks all 4,096 bytes per connection.
-The desktop tests use a live waker after closing the reactor in the
-same thread. They exclude the Linux test that wakes a blocked poll
-from a second Goose thread. The raw descriptor test uses Winsock sockets
+For the cross-thread case, build a private test library with
+`python3 -B scripts/check_reactor_threads.py TOOLS --build windows`
+(or `macos` or `macos_arm`). On Mac run the same link step on
+`TOOLS/reactor-threads` as on `TOOLS`. Add `--threads` to the native
+desktop check. Two host threads enter separate Goose instances because
+each embedding library serializes its calls. They share only the native
+reactor registry and handles. The test wakes both timed and indefinite
+polls and checks that waking after close succeeds. The test exports stay
+out of the public library. The raw descriptor test uses Winsock sockets
 on Windows, where Rust only runs that case on Unix.
 
 ### WASI threads in core commands
@@ -3476,7 +3490,7 @@ The [host comparison](../scripts/check_wasi_run.py) runs all 29 Rust host librar
 | Thread ID allocation | 1 | [Wrap, exhaustion and reuse](#wasi-threads-in-core-commands) exercised on Goose. |
 | Shutdown | 4 | [Process and thread signals, failed callbacks and replacement handlers](#linux-shutdown-signals) tested in an adapted Goose embedding. |
 | Reactor | 7 | [Four Linux library cases](#linux-socket-reactor) passed on both hosts for interests, reserved tokens, timeouts and registration. The kqueue receipt, Windows wake and WSAPoll layout tests remain Rust-only. |
-| Windows files and clocks | 10 | Nine filesystem helper tests and one CPU clock conversion test remain Rust-only. |
+| Windows files and clocks | 10 | The [flags guest](../tests/fixtures/native-wasi/flags.wat) exercises the Windows flag update cases and checks errors, retained flags and file creation on both desktop hosts. Eight filesystem helper tests and one CPU clock conversion test remain Rust-only. |
 
 ### Incremental directory reads
 

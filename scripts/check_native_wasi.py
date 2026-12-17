@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import struct
 import subprocess
+import sys
 import time
 import tempfile
 
@@ -18,6 +19,7 @@ def main():
     parser.add_argument("--wine", action="store_true")
     args = parser.parse_args()
     windows = args.wine or os.name == "nt"
+    linux = sys.platform.startswith("linux") and not windows
 
     def run(host, name, *argv, data=b"", flags=()):
         guest = args.images.resolve() / f"wasi-{name}.wasm"
@@ -51,7 +53,7 @@ def main():
             assert result == (7, data, argument.encode()), (host, result)
     assert resolutions[0] == resolutions[1], resolutions
     print("Both hosts passed four clocks, random_get, arguments, binary stdio, EOF and exit status")
-    for case in ("files", "links"):
+    for case in ("files", "links", "flags"):
         outputs = []
         for host in (args.reference, args.host):
             with tempfile.TemporaryDirectory() as tmp:
@@ -66,7 +68,21 @@ def main():
                 status, output, err = run(host, case, flags=("--dir", f"{base}::data", "--ro-dir", f"{base}::read"))
                 assert (status, err) == (0, b""), (host, status, err)
                 assert outside.read_bytes() == b"sentinel"
-                if case == "files":
+                if case == "flags":
+                    # set/get errno and the retained descriptor flags.
+                    values = struct.unpack("<32I", output)
+                    assert values[:10] == (0, 0, 0, 1, 0, 0, 16, 0, 0, 3), (host, values)
+                    rsync = (0, 0, 8) if linux else (58, 0, 3)
+                    assert values[10:21] == (*rsync, 0, 0, 0, 0, 0, 0, 0, 3), (host, values)
+                    if windows:
+                        current = (58, 0, 3, 58, 0, 3, 58, 0, 3)
+                    else:
+                        both = (0, 0, 24) if linux else (58, 0, 1)
+                        current = (0, 0, 0, 0, 0, 1, *both)
+                    assert values[21:] == (*current, 0, 0 if linux else 58), (host, values)
+                    files = {"file", "rsync"} if linux else {"file"}
+                    assert {path.name for path in root.iterdir()} == files
+                elif case == "files":
                     values = struct.unpack("<29I", output)
                     assert values[0:4] == (0, int.from_bytes(b"data", "little"), 0, 20), (host, values)
                     assert values[4:14] == (0, 0, 12, 0, 0, 0, 0, 4, 5, 1700000000), (host, values)

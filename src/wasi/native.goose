@@ -4,6 +4,8 @@ import wasi.command_platform;
 import wasi.pool_platform;
 import wasi.cache_platform;
 
+let SUPPORTS_RSYNC = true;
+
 fn native_reactor(op: i64, ep: i64, fd: i64, arg: i64, data: u8[:]) -> i64 { return -38; }
 fn native_socket(op: i64, fd: i64, arg: i64, data: u8[:]) -> i64 {
     let _ = op;

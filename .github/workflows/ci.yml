@@ -360,7 +360,7 @@ jobs:
           python3 -B scripts/build.py --windows --wtime-aot "$HOME/.local/opt/prev-wtime/wtime-aot" --target wtime-network-2 --target wtime-network-3 --target wtime-reactor
           cp build/*.exe build/wtime-conformance.exe.json images/
           cp build/wtime_c_api.dll build/wtime_c_api*.lib images/
-          for guest in clock random io files links; do
+          for guest in clock random io files links flags; do
             wat2wasm "tests/fixtures/native-wasi/$guest.wat" -o "images/wasi-$guest.wasm"
           done
           python3 -B scripts/build.py --macos-objects --wtime-aot "$HOME/.local/opt/prev-wtime/wtime-aot"
@@ -370,6 +370,10 @@ jobs:
           python3 -B scripts/build.py --macos-objects --backend aarch64 --out-dir build/apple --wtime-aot "$HOME/.local/opt/prev-wtime/wtime-aot" --target wtime-network-2 --target wtime-network-3 --target wtime-reactor
           mkdir -p images/arm64
           cp build/apple/*.macos.o images/arm64/
+          export WTIME_AOT_BIN="$HOME/.local/opt/prev-wtime/wtime-aot"
+          python3 -B scripts/check_reactor_threads.py images --build windows
+          python3 -B scripts/check_reactor_threads.py images --build macos
+          python3 -B scripts/check_reactor_threads.py images/arm64 --build macos_arm
           tls_tools=(--target wtime-run --target wtime-tls-policy --target wtime-tls-p2 --target wtime-tls-p3)
           for os in windows mac intel; do
             case "$os" in
@@ -491,6 +495,7 @@ jobs:
           tools=images
           if [ "$(uname -m)" = arm64 ]; then tools=images/arm64; fi
           python -B scripts/link_macos.py "$tools" --arch "$(uname -m)"
+          python -B scripts/link_macos.py "$tools/reactor-threads" --arch "$(uname -m)"
           python -B scripts/check_c_embedding.py reference "$tools" images/clients
           python -B scripts/check_desktop_network.py "$tools"
           cargo +1.99.0 build --locked --manifest-path reference/Cargo.toml -p wtime-cli -p wtime-conformance
@@ -514,7 +519,7 @@ jobs:
         if: runner.os == 'Windows' || runner.os == 'macOS'
         env:
           RUSTUP_TOOLCHAIN: '1.99.0'
-        run: python -B scripts/check_reactor.py reference --desktop ${{ matrix.target == 'aarch64-macos' && 'images/arm64' || 'images' }}
+        run: python -B scripts/check_reactor.py reference --threads --desktop ${{ matrix.target == 'aarch64-macos' && 'images/arm64' || 'images' }}
       - name: Compare desktop HTTPS with the TLS-enabled Rust host
         if: runner.os == 'Windows' || runner.os == 'macOS'
         env:

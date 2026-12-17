@@ -69,7 +69,7 @@ let DARWIN: const u8[:][69] = [
     "_posix_spawn_file_actions_adddup2",
     "_kqueue",
     "_kevent",
-    "_signal",
+    "_sigaction",
     "_sysconf",
 ];
 let DARWIN_openat: i64 = 0;
@@ -314,5 +314,5 @@ let DARWIN_NSGetExecutablePath: i64 = 63;
 let DARWIN_posix_spawn_file_actions_adddup2: i64 = 64;
 let DARWIN_kqueue: i64 = 65;
 let DARWIN_kevent: i64 = 66;
-let DARWIN_signal: i64 = 67;
+let DARWIN_sigaction: i64 = 67;
 let DARWIN_sysconf: i64 = 68;

@@ -4,6 +4,7 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 import os
 import socket
+import sys
 from pathlib import Path
 import re
 import subprocess
@@ -66,6 +67,7 @@ def main():
     parser.add_argument("reference", nargs="?", type=Path, help="Rust checkout at 2fe6f48")
     parser.add_argument("--desktop", type=Path, help="directory of cross-built tools")
     parser.add_argument("--wine", action="store_true")
+    parser.add_argument("--threads", action="store_true", help="run the native two-instance fixture")
     parser.add_argument("--goosew")
     parser.add_argument("--wtime-aot")
     args = parser.parse_args()
@@ -86,11 +88,19 @@ def main():
         names = set(re.findall(r"^test os_reactor::tests::(\w+) \.\.\. ok$", units, re.MULTILINE))
         if names != LINUX_CASES | OTHER_PLATFORMS or "7 passed; 0 failed; 0 ignored;" not in units:
             raise AssertionError(units)
+    threads = args.threads
+    if threads and (not args.desktop or args.wine):
+        parser.error("--threads requires a native --desktop directory")
     if args.desktop:
         rc, output = desktop_run(args.desktop, args.wine)
-        count = 13
+        count = 13 + int(threads)
+        if threads:
+            driver = Path(__file__).with_name("check_reactor_threads.py")
+            output += subprocess.check_output([sys.executable, "-B", driver, args.desktop],
+                                              text=True, timeout=30)
         if expected is not None:
-            expected.remove("waker_interrupts_blocked_poll_across_threads")
+            if not threads:
+                expected.remove("waker_interrupts_blocked_poll_across_threads")
             if os.name == "nt":
                 # The adapted descriptor test also exercises Winsock handles.
                 expected = sorted([*expected, "unix_as_fd_and_raw_fd_registration"])
@@ -114,7 +124,7 @@ def main():
         raise AssertionError("Missing component buffer wakeup check")
     host = "Desktop" if args.desktop else "Linux"
     print(f"{host} reactor passed {count} integration cases, four library cases, component wakeup and the 513-entry poll check")
-    if args.desktop:
+    if args.desktop and not threads:
         print("Desktop exclusion: waking a blocked poll from a second Goose thread")
     if expected:
         print("Three implementation-specific platform helper tests ran on Rust only")
