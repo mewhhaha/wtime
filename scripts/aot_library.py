@@ -1,6 +1,32 @@
 """Shared Library Protocol fixtures for the native AOT test adapters."""
+import ctypes
 from pathlib import Path
 import subprocess
+
+
+def compile_numeric(compiler, tmp, stem, source, backend="c"):
+    src = tmp / (stem + ".wat")
+    wasm = tmp / (stem + ".wasm")
+    src.write_text(source)
+    subprocess.run(["wat2wasm", "--enable-all", src, "-o", wasm], check=True)
+    lib = subprocess.check_output([compiler, "build", wasm, "--backend", backend, "--cdylib",
+                                   "--cache", tmp / "numeric-cache"], text=True, timeout=120).strip()
+    api = ctypes.CDLL(lib)
+    ptr, byte, word = ctypes.c_void_p, ctypes.c_uint8, ctypes.c_uint64
+    api.wtime_aot_new.argtypes = [ptr, ptr, word, ctypes.POINTER(byte)]
+    api.wtime_aot_new.restype = ptr
+    api.wtime_aot_call_export.argtypes = [ptr, ctypes.c_char_p, ctypes.c_size_t, word,
+                                          ctypes.POINTER(word), ctypes.POINTER(byte)]
+    api.wtime_aot_drop.argtypes = [ptr]
+    api.wtime_aot_drop.restype = None
+    return api
+
+
+def call_export(api, ctx, name, value):
+    answer, trap = ctypes.c_uint64(), ctypes.c_uint8()
+    status = api.wtime_aot_call_export(ctx, name, len(name), value,
+                                       ctypes.byref(answer), ctypes.byref(trap))
+    return status, trap.value if status else answer.value
 
 
 def check_protocol(library):

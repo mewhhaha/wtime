@@ -5,13 +5,15 @@ The C drivers run verbatim, including their C and Rust backend comparisons.
 Each x64 producer builds its own C and Rust comparison libraries.
 """
 import argparse
+import ctypes
 import os
 from pathlib import Path
 import re
 import subprocess
 import tempfile
 
-from aot_library import between, compare_rejection, extended_views, host_ro_inputs, library_probe, replay_host_ro, view_cases
+from aot_library import (between, call_export, compare_rejection, compile_numeric, extended_views,
+                         host_ro_inputs, library_probe, replay_host_ro, view_cases)
 
 
 def builders(reference, tmp):
@@ -291,6 +293,39 @@ int main(int argc, char **argv) {
     print("In-register x64 SIMD shuffle/swizzle/shift/mul/bitselect parity and codegen checks passed", flush=True)
 
 
+def check_field_loads(compiler, tmp):
+    for ty in ("i32", "i64"):
+        memory = "i64 1" if ty == "i64" else "1"
+        source = f"""(module
+          (memory {memory})
+          (data ({ty}.const 65535) "\\01")
+          (global $seen (mut i32) (i32.const 0))
+          (func (export "fields") (param $p {ty}) (result i64) (local $v i64)
+            local.get $p i64.load8_u local.set $v
+            local.get $p i64.load offset=9 local.get $v i64.add)
+          (func (export "replace") (param $p {ty}) (result i64)
+            local.get $p {ty}.load8_u local.set $p
+            local.get $p i64.load offset=9)
+          (func (export "write") (param $p {ty}) (result i64)
+            local.get $p i32.load8_u global.set $seen
+            local.get $p i64.load offset=9)
+          (func (export "seen") (param i32) (result i32) global.get $seen))"""
+        api = compile_numeric(compiler, tmp, f"fields-{ty}", source, "x64")
+        trap = ctypes.c_uint8()
+        ctx = api.wtime_aot_new(None, None, 0, ctypes.byref(trap))
+        assert ctx and not trap.value
+        try:
+            assert call_export(api, ctx, b"fields", 65519) == (0, 1 << 56)
+            assert call_export(api, ctx, b"fields", 65520) == (1, 2)
+            assert call_export(api, ctx, b"fields", (1 << 64) - 9) == (1, 2)
+            assert call_export(api, ctx, b"replace", 65535) == (0, 0)
+            assert call_export(api, ctx, b"write", 65535) == (1, 2)
+            assert call_export(api, ctx, b"seen", 0) == (0, 1)
+        finally:
+            api.wtime_aot_drop(ctx)
+    print(compiler, "passed memory32/64 field bounds, base changes and trap ordering")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("reference", type=Path)
@@ -301,6 +336,7 @@ def main():
     with tempfile.TemporaryDirectory() as work:
         tmp = Path(work)
         for compiler in (args.oracle, args.aot):
+            check_field_loads(compiler.resolve(), tmp)
             library_probe(tmp, None, compiler.resolve(), None, "x64")
         check(args.reference.resolve(), args.oracle.resolve(), args.aot.resolve(), tmp)
         check_views(args.reference.resolve(), args.oracle.resolve(), args.aot.resolve(), tmp)

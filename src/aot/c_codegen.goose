@@ -307,11 +307,12 @@ fn compile_c99(m: const wdec::Module&, dir: const u8[:], guards: bool, spectre: 
         }
         var frame: u8[>..]=[];
         let begin=code.len;
-        let e=c_function(m,i,roles,spectre,code,chunks,frame);
+        // Source exports allow guard pages to be selected by the C compiler.
+        // Cached builds already know when only the checked path is possible.
+        let e=c_function(m,i,roles,spectre,split && adaptive,!split || use_guard_pages,code,chunks,frame);
         if !wtype::err_is_ok(e) { return e; }
-        // The stack-based fallback for very large functions can consume
-        // more optimizer time than all the other units combined. Isolate
-        // just that definition, leaving its outlined helpers optimized.
+        // Large functions can dominate a worker's optimizer time.
+        // Schedule them independently of adjacent smaller definitions.
         if split && adaptive && code.len-begin >= 262144 {
             if !c_write_unit(dir,"sc_big",i,code[begin..]) { return c_error("failed writing large C function"); }
             code.resize(begin,0);

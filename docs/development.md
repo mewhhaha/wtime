@@ -1025,6 +1025,10 @@ file for applications that load it. For the ARM64 compiler use
 `--compiler build/arm64/wtime-aot.elf` after cross-compiling the Wasm with
 `build/wtime-aot build/wtime-aot.wasm --backend aarch64 -o build/arm64/wtime-aot.elf`.
 
+### Consecutive field loads on Linux x64
+
+The native emitter can check the furthest byte of several consecutive scalar loads from the same memory-zero address local. It looks ahead at most 32 instructions for repeated `local.get` and load pairs, optionally saving each result to a different local. A change to the address local or any other intervening instruction ends the search. The [library tests](../scripts/check_x64_library.py) check both address widths, an exact end-of-page read, a one-byte overrun, address replacement and visible writes before a trap.
+
 ### Standalone AOT comparison
 
 Run `python3 -B scripts/check_aot_cli.py /path/to/rust-checkout` after building Goose. The script runs the original Rust `x64_cli.rs` tests first, then recompiles the same tests with the binary path pointed at the Goose launcher. Rust supplies the independent profile reader. A failure from either suite makes the script exit nonzero.
@@ -1071,7 +1075,14 @@ The public native compilers check standalone import names and signatures before 
 
 The comparison also checks 24 expired deadlines and stalls all four direct compilers after writing their outputs. With an explicit budget of at least one millisecond and regular input, the launcher uses GNU `timeout` and a private staging directory. Cancellation discards the directory. Successful publication replaces a native file or creates a whole new project by rename. When regenerating an existing project it replaces only generated files individually. Readers can observe mixed versions during those renames. Sub-millisecond limits use cooperative clock checks. The C and Rust emitters poll every 64 functions and before their final writes. Whole-file reads, exact timeout phase diagnostics and interruption during the last rename still have limits.
 
-For cached C builds on Linux, `--jobs` bounds concurrent compilation. The compiler splits generated functions and helpers at function boundaries after each MiB of source. Direct C exports and desktop builds retain the original three translation units. For modules of at least 128 KiB, the Linux driver prefers Clang when available. In automatic mode it isolates individual functions with at least 256 KiB of generated code. It probes for the LLVM switch that skips CodeGenPrepare and uses it only on those units. Explicit optimization levels keep their usual passes. Function-local branch labels allow unchanged units to reuse their cached objects after edits to earlier functions. Zero or an omitted count selects the available CPU count. Workers copy verified cache hits and keep new objects private until the link and toolchain recheck succeed. [The C backend comparison](../scripts/check_c_backend.py) synchronizes the first wave of jobs, forces link failures at one, two and three workers and checks publication after retry. The native incremental emitter still runs serially. See [native profiles](#native-executable-and-library-profiles) and [Rust guest training](#rust-source-backend-on-linux) for separate checks.
+Cached Linux C builds split the generated source at function boundaries after each MiB. Direct C exports and desktop builds keep three translation units. For modules of at least 128 KiB, the Linux driver prefers Clang when available.
+
+* Automatic optimization keeps operands in typed C locals for functions under 3,000 Wasm instructions. Cached Linux builds also do this for functions under 65,536 instructions with at most 8,192 parameter, local and peak operand slots combined. Larger bodies use the outlined stack implementation. At control-flow joins a generation counter invalidates all local bounds facts in constant time.
+* In automatic mode the compiler isolates definitions of at least 256 KiB. It probes for the LLVM switch that skips CodeGenPrepare and uses it only on those units. Explicit optimization levels keep their usual passes.
+* `--jobs` bounds concurrent compilers. Zero or an omitted count selects the available CPU count. When there are more units than workers, workers start with the largest isolated functions and helpers. Each free worker claims its next file in the private staging directory. Scheduling leaves the link order unchanged.
+* Function-local branch labels allow unchanged units to reuse cached objects after edits to earlier functions. Workers copy verified cache hits and keep new objects private until the link and toolchain recheck succeed. [The C backend comparison](../scripts/check_c_backend.py) checks for duplicate claims, forces link failures at one, two and three workers and checks publication after retry.
+
+The native incremental emitter still runs serially. See [native profiles](#native-executable-and-library-profiles) and [Rust guest training](#rust-source-backend-on-linux) for separate checks.
 
 #### Linux x64 target selection
 
@@ -3854,6 +3865,14 @@ Use the same game directory and Pen executable for both runs. Build each library
 python3 -B scripts/profile_pen.py --pen "$PEN" --game "$GAME" --cpu 0 \
     --rounds 5 --frames 6000 --sample --report build/pen-profile.json \
     "$RUST_LIBRARY" "$GOOSE_LIBRARY"
+```
+
+To include C compilation, give the profiler the adapted module and two or more compiler executables. Each compiler gets an empty cache. The profiler measures elapsed and CPU time, repeats the build, verifies that the artifact path and content match, then runs the resulting library.
+
+```sh
+python3 -B scripts/profile_pen.py --pen "$PEN" --game "$GAME" --cpu 0 \
+    --compile-c "$ADAPTED_WASM" --jobs 0 --report build/pen-c-profile.json \
+    "$PREVIOUS_AOT" build/wtime-aot "$RUST_AOT"
 ```
 
 The profiler compares the complete packet trees for 120 frames before collecting timings. It pins the benchmark to one CPU and alternates library order. The report keeps all rounds and library hashes. Linux `perf stat` counts user-space events for the entire Pen process, including startup and snapshots. Pen reports guest timing separately. Compare the same number of frames. A slower wall time with similar cycles can reflect scheduling delays.

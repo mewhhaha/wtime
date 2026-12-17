@@ -3687,6 +3687,37 @@ fn vs_emit_fast_bounds(a: X64Asm&, vs: X64VState&, offsets: const i32[:],
     vs_free_reg(vs, tmp);
 }
 
+fn vs_scalar_load_width(op: u16) -> u64 {
+    if op == 0x29 || op == 0x2B { return 8; }
+    if op == 0x2C || op == 0x2D || op == 0x30 || op == 0x31 { return 1; }
+    if op == 0x2E || op == 0x2F || op == 0x32 || op == 0x33 { return 2; }
+    return 4;
+}
+
+// For consecutive fields of a record, check the furthest byte once.
+// Only skip local assignments of load results. Changing the base, an
+// observable write, a different trap or any control transfer ends the run.
+fn vs_field_span(m: const wdec::Module&, ip: i64, end: i64, base: u32, first: u64) -> u64 {
+    var span = first;
+    var next = ip + 1;
+    while next + 1 < end && next - ip <= 32 {
+        if m.insns[next].opcode == 0x21 {
+            if m.insns[next].a == base { break; }
+            next += 1;
+            if next + 1 >= end { break; }
+        }
+        if m.insns[next].opcode != 0x20 || m.insns[next].a != base { break; }
+        let load = m.insns[next+1];
+        if load.opcode < 0x28 || load.opcode > 0x35 || load.b != 0 { break; }
+        let width = vs_scalar_load_width(load.opcode);
+        if load.u64_val > 0x7FFFFFFF - width { break; }
+        let size = load.u64_val + width;
+        if size > span { span = size; }
+        next += 2;
+    }
+    return span;
+}
+
 // Subsuming memory-0 bounds check: skips check if dominating check already proved headroom >= offset + width.
 fn vs_check_mem0_bounds(a: X64Asm&, vs: X64VState&, offsets: const i32[:],
     memory64: bool, offset: u64, width: u64, areg: u8, addr: VVal, avoid_mask: u32, trap_lbl: i64) {
@@ -6537,10 +6568,7 @@ fn vs_step(
 
     // Scalar memory loads (memory 0 or extra memory with extra_off != 0, !spectre)
     if op >= 0x28 && op <= 0x35 && (memory == 0 || extra_off != 0) && !spectre {
-        var w: u64 = 4;
-        if op == 0x29 || op == 0x2B { w = 8; }
-        else if op == 0x2C || op == 0x2D || op == 0x30 || op == 0x31 { w = 1; }
-        else if op == 0x2E || op == 0x2F || op == 0x32 || op == 0x33 { w = 2; }
+        let w = vs_scalar_load_width(op);
         let off = ins.u64_val;
         if off <= 0x7FFFFFFF && off + w <= 0x7FFFFFFF {
             let addr = vs_pop_raw(a, vs, offsets);
@@ -6578,7 +6606,12 @@ fn vs_step(
             var base_reg: u8 = R12;
             var bown = false;
             if memory == 0 {
-                vs_check_mem0_bounds(a, vs, offsets, memory64, off, w, areg, addr, 0, traps.bounds);
+                var span = off + w;
+                if !vs.in_hr && addr.kind == VK_LOCAL && addr.local_idx < vs.bound_val.len
+                    && vs.bound_val[addr.local_idx] < span {
+                    span = vs_field_span(m, ip, ins_end, addr.local_idx, span);
+                }
+                vs_check_mem0_bounds(a, vs, offsets, memory64, 0, span, areg, addr, 0, traps.bounds);
             } else {
                 vs_emit_extra_bounds(a, vs, offsets, memory64, off, w, areg, extra_off, 0, traps.bounds);
                 base_reg = vs_alloc_reg(a, vs, offsets, vs_reg_bit(areg));

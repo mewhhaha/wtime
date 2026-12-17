@@ -11,7 +11,7 @@ import struct
 import subprocess
 import tempfile
 
-from aot_library import between, check_protocol, source_library_probe
+from aot_library import between, call_export, check_protocol, compile_numeric, source_library_probe
 
 
 def fixtures(reference, tmp):
@@ -228,6 +228,10 @@ if "-shared" in sys.argv:
     if os.environ.get("FAIL_LINK") == "error":
         sys.exit(12)
 if "-c" in sys.argv and any(arg.endswith(".i") for arg in sys.argv):
+    # Each build uses a fresh staging directory. A second worker taking
+    # the same job must fail even if it writes identical object bytes.
+    unit = next(Path(arg) for arg in sys.argv if arg.endswith(".i"))
+    unit.with_suffix(".seen").touch(exist_ok=False)
     marker = work / str(os.getpid())
     limit = int(os.environ["LANES"])
     ready = work.parent / "ready"
@@ -277,38 +281,18 @@ os.execv(real, [real, *sys.argv[1:]])
     print("C workers honored jobs 1/2/3 and discarded private objects after link failures and cancellation")
 
 
-def compile_numeric(compiler, tmp, stem, source):
-    src = tmp / (stem + ".wat")
-    wasm = tmp / (stem + ".wasm")
-    src.write_text(source)
-    subprocess.run(["wat2wasm", src, "-o", wasm], check=True)
-    lib = subprocess.check_output([compiler, "build", wasm, "--backend", "c", "--cdylib",
-                                   "--cache", tmp / "numeric-cache"], text=True, timeout=120).strip()
-    api = ctypes.CDLL(lib)
-    ptr, byte, word = ctypes.c_void_p, ctypes.c_uint8, ctypes.c_uint64
-    api.wtime_aot_new.argtypes = [ptr, ptr, word, ctypes.POINTER(byte)]
-    api.wtime_aot_new.restype = ptr
-    api.wtime_aot_call_export.argtypes = [ptr, ctypes.c_char_p, ctypes.c_size_t, word,
-                                          ctypes.POINTER(word), ctypes.POINTER(byte)]
-    api.wtime_aot_drop.argtypes = [ptr]
-    api.wtime_aot_drop.restype = None
-    return api
-
-
-def call_export(api, ctx, name, value):
-    answer, trap = ctypes.c_uint64(), ctypes.c_uint8()
-    status = api.wtime_aot_call_export(ctx, name, len(name), value,
-                                       ctypes.byref(answer), ctypes.byref(trap))
-    return status, trap.value if status else answer.value
-
-
 def check_large_units(compiler, tmp):
     # Keep a large body between two small callees. Calls prevent the
     # straight-line outliner from moving the body into helper files.
     steps = 13000
     source = """(module
+      (memory 1)
       (func $inc (param i32) (result i32) local.get 0 i32.const 1 i32.add)
-      (func $large (param i32) (result i32) local.get 0 if nop end local.get 0 STEPS)
+      (func $large (param i32) (result i32) (local $p i32)
+        local.get 0 i32.const 0 i32.lt_s
+        if i32.const 65536 local.set $p else i32.const 0 local.set $p end
+        local.get $p i32.load drop
+        local.get 0 STEPS)
       (func (export "invoke") (param i32) (result i32) local.get 0 call $large call $inc))
     """.replace("STEPS", "call $inc " * steps)
     api = compile_numeric(compiler, tmp, "large", source)
@@ -316,6 +300,9 @@ def check_large_units(compiler, tmp):
     ctx = api.wtime_aot_new(None, None, 0, ctypes.byref(trap))
     assert ctx and not trap.value
     try:
+        # The in-bounds constant in the else arm cannot justify removing
+        # the check after the join, even though the load result is dead.
+        assert call_export(api, ctx, b"invoke", 0xffffffff) == (1, 2)
         assert call_export(api, ctx, b"invoke", 7) == (0, 7 + steps + 1)
     finally:
         api.wtime_aot_drop(ctx)

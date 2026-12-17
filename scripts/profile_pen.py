@@ -1,4 +1,4 @@
-"""Profile precompiled Pen games on Linux, verifying packets before timing."""
+"""Profile Pen games on Linux, verifying packets before timing guest execution."""
 
 import argparse
 from collections import Counter
@@ -6,9 +6,11 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import resource
 import statistics
 import subprocess
 import tempfile
+import time
 
 
 EVENTS = "cycles:u,instructions:u,branches:u,branch-misses:u,cache-misses:u"
@@ -51,9 +53,38 @@ def sample(args, env, bench, tmp, library):
                 file_offsets={hex(k): n for k, n in offsets.most_common()})
 
 
+def build_c(compiler, module, cache, jobs):
+    """Measure an empty cache and a repeat of exactly the same build."""
+    cmd = [compiler, "build", module, "--backend", "c", "--cdylib", "--cache", cache,
+           "--target-cpu", "native", "--jobs", str(jobs)]
+    measurements = dict(compiler=str(compiler), jobs=jobs)
+    for phase in ("cold", "repeat"):
+        before = resource.getrusage(resource.RUSAGE_CHILDREN)
+        start = time.perf_counter()
+        path = subprocess.check_output(cmd, text=True).strip()
+        elapsed = time.perf_counter() - start
+        after = resource.getrusage(resource.RUSAGE_CHILDREN)
+        measurements[phase] = dict(wall_s=elapsed, user_s=after.ru_utime - before.ru_utime,
+                                   system_s=after.ru_stime - before.ru_stime)
+        library = Path(path).resolve(strict=True)
+        digest = hashlib.sha256(library.read_bytes()).hexdigest()
+        if phase == "cold":
+            original = (library, digest)
+        elif (library, digest) != original:
+            raise RuntimeError(f"Repeat build changed the artifact for {compiler}")
+    print(compiler, measurements, library.stat().st_size, "bytes", flush=True)
+    return library, measurements
+
+
 def compare(args, tmp):
     if args.rounds < 1 or args.frames <= 120 or len(args.libraries) < 2 or len(set(args.libraries)) != len(args.libraries):
-        raise ValueError("Provide two different libraries, positive rounds and over 120 frames")
+        raise ValueError("Provide distinct inputs, positive rounds and over 120 frames")
+    builds = {}
+    if args.compile_c:
+        for i, compiler in enumerate(args.libraries):
+            lib, stats = build_c(compiler, args.compile_c, tmp / f"build-{i}", args.jobs)
+            builds[lib] = stats
+        args.libraries = list(builds)
     results = {}
     environments = {}
     baseline = None
@@ -70,6 +101,8 @@ def compare(args, tmp):
         environments[library] = env
         results[str(library)] = dict(sha256=hashlib.sha256(library.read_bytes()).hexdigest(),
                                      bytes=library.stat().st_size, rounds=[])
+        if builds:
+            results[str(library)]["build"] = builds[library]
     bench = ["taskset", "-c", str(args.cpu), args.pen, "bench", "--game", args.game,
              "--frames", str(args.frames), "--json"]
     counts = tmp / "counters.csv"
@@ -90,7 +123,7 @@ def compare(args, tmp):
         rounds = result["rounds"]
         result["medians"] = {key: statistics.median(r[key] for r in rounds)
                              for key in rounds[0] if isinstance(rounds[0][key], (int, float))}
-        print(lib.name, result["medians"], flush=True)
+        print(builds[lib]["compiler"] if builds else lib.name, result["medians"], flush=True)
         if args.sample:
             result["samples"] = sample(args, env, bench, tmp, lib)
     return dict(cpu=args.cpu, frames=args.frames, packet_proof=baseline, libraries=results)
@@ -98,7 +131,10 @@ def compare(args, tmp):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("libraries", type=Path, nargs="+")
+    parser.add_argument("libraries", type=Path, nargs="+", help="shared libraries or, with --compile-c, wtime-aot executables")
+    parser.add_argument("--compile-c", type=Path, metavar="ADAPTED_WASM",
+                        help="build a Pen-adapted module with each compiler before profiling")
+    parser.add_argument("--jobs", type=int, default=0, help="compiler workers for --compile-c (0 uses all available)")
     parser.add_argument("--game", type=Path, required=True)
     parser.add_argument("--pen", default="pen")
     parser.add_argument("--perf", default="perf")
@@ -111,4 +147,6 @@ if __name__ == "__main__":
     args.libraries = [p.resolve(strict=True) for p in args.libraries]
     with tempfile.TemporaryDirectory() as work:
         result = compare(args, Path(work))
+    if args.compile_c:
+        result["module_sha256"] = hashlib.sha256(args.compile_c.read_bytes()).hexdigest()
     args.report.write_text(json.dumps(result, indent=2) + "\n")
