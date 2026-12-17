@@ -289,7 +289,8 @@ def main():
         tmp = Path(directory)
 
         def normalize(text):
-            return text.replace(str(tmp), "<tmp>").replace(os.path.relpath(tmp), "<tmp>").replace(os.sep, "/")
+            return (text.replace(str(tmp), "<tmp>").replace(os.path.relpath(tmp), "<tmp>")
+                    .replace(str(ROOT), "<root>").replace(os.sep, "/"))
 
         def commands():
             yield from cases(opts.build, tmp)
