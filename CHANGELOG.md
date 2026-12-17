@@ -2,6 +2,19 @@
 
 All notable changes to `wtime` are documented in this file.
 
+## [0.16.0] - 2026-12-17
+
+### Final Rust release
+
+- The Linux C backend supports guard pages for 32-bit memory zero.
+  Static range checks can also remove redundant bounds checks on known
+  addresses without guard pages.
+- Generated C keeps more SIMD operations in vector registers, including
+  bit selection, lane updates and integer dot products.
+- The C and x64 backends recognize more read-only host input loops,
+  including multiple cursors, variable strides, multiple exits and
+  checked slices. The shared library interface remains ABI 8.
+
 ## [0.15.0] - 2026-12-13
 
 ### Faster default x64 Store compilation
