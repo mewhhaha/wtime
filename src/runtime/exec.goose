@@ -1335,115 +1335,95 @@ fn exec_compare(s: Store&, op: u16) {
     }
 }
 
-fn tail_body(eng: const Engine&, s: const Store&, fi: i64, addr: u32, depth: i64) -> i64 {
-    let count = s.frames[fi].locals_count;
-    let mid = s.frames[fi].mod_id;
-    let inst = s.frames[fi].inst_id;
-    // Keep the existing function sentinel, result arity and
-    // continuation prompt. A different local layout needs the
-    // ordinary dispatcher's argument move and initialization.
-    if depth < count || s.funcs[addr].is_host || s.funcs[addr].inst_id != inst ||
-        s.funcs[addr].mod_id != mid { return -1; }
-    let bi = eng.modules[mid].bodies_start+s.funcs[addr].local_idx;
-    let ti = eng.modules[mid].subtypes_start+s.funcs[addr].type_idx;
-    if eng.pool.bodies[bi].locals_len != 0 || eng.pool.subtypes[ti].len1 != count { return -1; }
-    return bi;
-}
-
-fn transfer_tail(eng: const Engine&, s: Store&, fi: i64, addr: u32, args: const wtype::Value[:],
-                 cost: u64, peak: i64, base: i64, capacity: i64&) -> i64 {
-    let depth = args.len;
-    let bi = tail_body(eng,s,fi,addr,depth);
-    if bi < 0 { return -1; }
-    let count = s.frames[fi].locals_count;
-    let locals = s.frames[fi].locals_base;
-    if s.fuel_active { s.fuel_remaining -= cost; }
-    while capacity < s.stack.len-base+peak { capacity = retained_capacity(capacity,capacity+1); }
-    for k in 0..count { s.locals[locals+k] = args[depth-count+k]; }
-    let entry = eng.pool.bodies[bi].insns_start;
-    let end = entry+eng.pool.bodies[bi].insns_len-1;
-    s.frames[fi].func_addr = addr;
-    s.frames[fi].ip = entry;
-    s.frames[fi].entry_ip = entry;
-    s.frames[fi].end_ip = end;
-    s.labels[s.frames[fi].labels_base].target_ip = end;
-    return bi;
-}
-
 // Follow side-effect-free paths from function entry to a tail transfer.
 // Scratch operands let us abandon an incomplete path without undoing any
 // guest state. In particular the dispatcher still sees the original entry
 // on a trap, a resource boundary or an unsupported instruction.
 fn run_tail_blocks(eng: Engine&, s: Store&, fi: i64, base: i64, capacity: i64&) {
+    let locals = s.frames[fi].locals_base;
     let count = s.frames[fi].locals_count;
+    let inst = s.frames[fi].inst_id;
+    let mid = s.frames[fi].mod_id;
     let room = remaining_labels(s);
     if s.frames.len > s.limits.max_call_depth || s.locals.len > local_slot_limit(s.limits) { return; }
     var bi = frame_body(eng,s,s.frames[fi]);
     var args: wtype::Value[8] = [wtype::Value {}; 8];
     if count > args.len { return; }
-    while bi >= 0 && eng.fast_fns[bi].has_entry_tail {
-        bi = tail_block(eng,s,fi,bi,room,base,capacity,args);
-    }
-}
-
-fn tail_block(eng: Engine&, s: Store&, fi: i64, bi: i64, room: i64, base: i64,
-              capacity: i64&, args: wtype::Value[:]) -> i64 {
-    let locals = s.frames[fi].locals_base;
-    let inst = s.frames[fi].inst_id;
-    var pc = s.frames[fi].entry_ip;
-    var depth: i64 = 0;
-    var peak: i64 = 0;
-    var labels: i64 = 0;
-    var cost: u64 = 0;
-    loop {
-        let op = eng.pool.insns[pc].opcode;
-        cost += 1;
-        if op == 0x20 || op == 0x23 || op == 0x41 || op == 0x42 {
-            if depth == args.len { return -1; }
-            let index = eng.pool.insns[pc].a;
-            if op == 0x20 { args[depth] = s.locals[locals+index]; }
-            else if op == 0x23 { args[depth] = s.globals[store_inst_global(s,inst,index)].val; }
-            else if op == 0x41 { args[depth] = wtype::val_u32(index); }
-            else { args[depth] = wtype::val_u64(eng.pool.insns[pc].u64_val); }
-            depth += 1;
-            if depth > peak { peak = depth; }
-        } else if op == 0x45 || op == 0x50 {
-            let v = args[depth-1].lo;
-            let zero = if op == 0x45 { (v as! u32) == 0 } else { v == 0 };
-            args[depth-1] = wtype::val_u32(if zero { 1 } else { 0 });
-        } else if op >= 0x6a && op <= 0x6c {
-            depth -= 1;
-            let a = args[depth-1].lo as! u32;
-            let b = args[depth].lo as! u32;
-            args[depth-1].lo = if op == 0x6a { a+b } else if op == 0x6b { a-b } else { a*b };
-        } else if op >= 0x7c && op <= 0x7e {
-            depth -= 1;
-            let a = args[depth-1].lo;
-            let b = args[depth].lo;
-            args[depth-1].lo = if op == 0x7c { a+b } else if op == 0x7d { a-b } else { a*b };
-        } else if op == 0x04 {
-            labels += 1;
-            if labels > room { return -1; }
-            depth -= 1;
-            if (args[depth].lo as! u32) == 0 {
-                ensure_controls(eng,bi);
-                pc = control_else(eng,bi,pc);
-                if pc < 0 { return -1; }
-            }
-        } else if op == 0x12 || op == 0x15 {
-            // The caller prepaid the entry instruction. Charge the path
-            // only if the next entry can also be prepaid.
-            if (s.fuel_active && s.fuel_remaining < cost) ||
-                peak > s.limits.max_stack_height-s.stack.len { return -1; }
-            var addr: u32 = 0;
-            if op == 0x15 {
+    while eng.fast_fns[bi].has_entry_tail {
+        var pc = s.frames[fi].entry_ip;
+        var depth: i64 = 0;
+        var peak: i64 = 0;
+        var labels: i64 = 0;
+        var cost: u64 = 0;
+        loop {
+            let op = eng.pool.insns[pc].opcode;
+            cost += 1;
+            if op == 0x20 || op == 0x23 || op == 0x41 || op == 0x42 {
+                if depth == args.len { return; }
+                let index = eng.pool.insns[pc].a;
+                if op == 0x20 { args[depth] = s.locals[locals+index]; }
+                else if op == 0x23 { args[depth] = s.globals[store_inst_global(s,inst,index)].val; }
+                else if op == 0x41 { args[depth] = wtype::val_u32(index); }
+                else { args[depth] = wtype::val_u64(eng.pool.insns[pc].u64_val); }
+                depth += 1;
+                if depth > peak { peak = depth; }
+            } else if op == 0x45 || op == 0x50 {
+                let v = args[depth-1].lo;
+                let zero = if op == 0x45 { (v as! u32) == 0 } else { v == 0 };
+                args[depth-1] = wtype::val_u32(if zero { 1 } else { 0 });
+            } else if op >= 0x6a && op <= 0x6c {
                 depth -= 1;
-                if args[depth].ref_val.kind == wtype::RefKind.Null { return -1; }
-                addr = args[depth].ref_val.idx;
-            } else { addr = store_inst_func(s,inst,eng.pool.insns[pc].a); }
-            return transfer_tail(eng,s,fi,addr,args[..depth],cost,peak,base,capacity);
-        } else { return -1; }
-        pc += 1;
+                let a = args[depth-1].lo as! u32;
+                let b = args[depth].lo as! u32;
+                args[depth-1].lo = if op == 0x6a { a+b } else if op == 0x6b { a-b } else { a*b };
+            } else if op >= 0x7c && op <= 0x7e {
+                depth -= 1;
+                let a = args[depth-1].lo;
+                let b = args[depth].lo;
+                args[depth-1].lo = if op == 0x7c { a+b } else if op == 0x7d { a-b } else { a*b };
+            } else if op == 0x04 {
+                labels += 1;
+                if labels > room { return; }
+                depth -= 1;
+                if (args[depth].lo as! u32) == 0 {
+                    ensure_controls(eng,bi);
+                    pc = control_else(eng,bi,pc);
+                    if pc < 0 { return; }
+                }
+            } else if op == 0x12 || op == 0x15 {
+                // The caller prepaid the entry instruction. Charge the path
+                // only if the next entry can also be prepaid.
+                if (s.fuel_active && s.fuel_remaining < cost) ||
+                    peak > s.limits.max_stack_height-s.stack.len { return; }
+                var addr: u32 = 0;
+                if op == 0x15 {
+                    depth -= 1;
+                    if args[depth].ref_val.kind == wtype::RefKind.Null { return; }
+                    addr = args[depth].ref_val.idx;
+                } else { addr = store_inst_func(s,inst,eng.pool.insns[pc].a); }
+                // Keep the existing function sentinel, result arity and
+                // continuation prompt. A different local layout needs the
+                // ordinary dispatcher's argument move and initialization.
+                if depth < count || s.funcs[addr].is_host || s.funcs[addr].inst_id != inst ||
+                    s.funcs[addr].mod_id != mid { return; }
+                bi = eng.modules[mid].bodies_start+s.funcs[addr].local_idx;
+                let ti = eng.modules[mid].subtypes_start+s.funcs[addr].type_idx;
+                if eng.pool.bodies[bi].locals_len != 0 || eng.pool.subtypes[ti].len1 != count { return; }
+
+                if s.fuel_active { s.fuel_remaining -= cost; }
+                while capacity < s.stack.len-base+peak { capacity = retained_capacity(capacity,capacity+1); }
+                for k in 0..count { s.locals[locals+k] = args[depth-count+k]; }
+                let entry = eng.pool.bodies[bi].insns_start;
+                let end = entry+eng.pool.bodies[bi].insns_len-1;
+                s.frames[fi].func_addr = addr;
+                s.frames[fi].ip = entry;
+                s.frames[fi].entry_ip = entry;
+                s.frames[fi].end_ip = end;
+                s.labels[s.frames[fi].labels_base].target_ip = end;
+                break;
+            } else { return; }
+            pc += 1;
+        }
     }
 }
 
