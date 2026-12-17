@@ -21,47 +21,24 @@ shared libraries and standalone static Linux x86-64 `ET_EXEC` executables).
   `pmaddubsw`, `pmulhrsw`) + SSE4.1 (`round*`, `pextr*`/`pinsr*`, `pmovsx*`/
   `pmovzx*`, `pmulld`, `pmin*`/`pmax*`, `ptest`, `pcmpeqq`) + SSE4.2 (`pcmpgtq`)
   + POPCNT.
-- **Optional ISA (`TargetIsa { has_abm_bmi1, has_bmi2, has_avx2 }`)**:
-  - `x64-v3` (`has_abm_bmi1 = true, has_bmi2 = true, has_avx2 = true`): emits
-    `lzcnt`/`tzcnt` for `clz`/`ctz`, BMI2 `shlx`/`shrx`/`sarx` for variable
-    shifts (eliminating `RCX` clobbers and extra copies on `shl`/`shr_s`/
-    `shr_u`), 3-operand `rorx` for immediate rotates (variable `rotl`/`rotr`
-    still use `CL`/`RCX`), 3-operand 128-bit VEX scalar/SIMD FP & vector ops
-    (`v{add,sub,mul,div}{ss,sd,pd}`, `v{min,max}pd`, `vmovdqu`, `vpshufd`), and
-    256-bit AVX2 VEX loops (`vmovdqu`, `vmovupd`, `vbroadcastsd`, `vpbroadcastb`,
-    `vpmovzxbw`, `vpaddw`, `vpmulhuw`, `vpsrlw`, `vpackuswb`, `vpermq`, `vpxor`,
-    `vpsadbw`, `vpaddq`, `vextracti128`) for bulk memory copy/fill, byte-sum
-    reductions, 3-tap byte blur+divide loops, bit-exact 256-bit `f64x4` SLP,
-    and 2×-unrolled `F64AxpyLoop` auto-vectorization (strictly no FMA
-    contraction), with mandatory `vzeroupper` before every external/helper call
-    and return boundary.
-  - `x64-v2` (`has_abm_bmi1 = false, has_bmi2 = false, has_avx2 = false`):
-    emits branchless `bsr`/`bsf` + `cmovz`, legacy `shl`/`shr`/`sar`/`rol`/
-    `ror`, and 128-bit SSE2 memory/reduction loops.
-  - `--target-cpu native` probes host features (`lzcnt`, `bmi1`, `bmi2`,
-    `avx2`); `generic` / `x86-64-v2` select `x64-v2`; `x86-64-v3`,
-    `x86-64-v4`, `znver<digits>`, and listed Intel Haswell+ profiles select
-    `x64-v3`; unrecognized CPU names are rejected.
-  - Cache keys bind the resolved profile (`x64-v2` vs `x64-v3`), never raw
-    `"native"`.
-- **Mandatory runtime CPUID, OSXSAVE/XCR0 & CET shadow-stack (`SHSTK`) gate**:
-  - `wtime_aot_new` (and standalone `_start`) probes CPUID leaves `0`, `1`
-    (`ECX[27]` OSXSAVE, `ECX[28]` AVX), `0x8000_0000`/`0x8000_0001` (unsigned
-    comparison), and `7` (`EBX[3]` BMI1, `EBX[5]` AVX2, `EBX[8]` BMI2,
-    `ECX[7]` `CET_SS`) to verify baseline/optional ISA features and records
-    `CET_SS` in `Ctx`. When `has_avx2` is enabled, startup also executes
-    `xgetbv(0)` and requires `(XCR0 & 0x6) == 0x6` (OS XMM/YMM state enabled)
-    before running any AVX2 code, failing closed with `TRAP_UNSUPPORTED_ISA (22)`
-    if the CPU or OS lacks AVX2 support.
-  - Because generated `.so` code switches `rsp` to a dedicated 8 MiB guest stack
-    without emitting `GNU_PROPERTY_X86_FEATURE_1_SHSTK`, **both `wtime_aot_new`
-    and every top-level `wtime_aot_call_*` wrapper** check `rdsspq rax` whenever
-    `cpu_has_cet_ss != 0`. If hardware shadow stacks are active on the calling
-    thread (`rax != 0`), the call fails closed with `TRAP_UNSUPPORTED_ISA (22)`
-    (`"Unsupported CPU ISA"`) without switching `rsp`. (Callers on CET-active
-    threads should use `--backend c`, which compiles and links with
-    `-fcf-protection=return` and verifies `GNU_PROPERTY_X86_FEATURE_1_SHSTK` on
-    the resulting `.so`.)
+- **Optional ISA profiles** are selected once for each compilation.
+  - `generic` and `x86-64-v2` use the baseline. Leading and trailing zero
+    counts use `bsr` or `bsf` with a conditional move for zero input.
+  - `x86-64-v3` adds LZCNT, BMI1, BMI2 and AVX2. The Goose register emitter
+    uses `lzcnt`, `tzcnt`, variable `shlx`, `shrx`, `sarx`, immediate
+    `rorx` and VEX-encoded 128-bit bit selection.
+  - `x86-64-v4` also requires AVX512F, DQ, BW and VL. The register emitter
+    uses `vpternlogd` for vector bit selection.
+  - The [resolver](../../src/aot/cache.goose) maps Intel aliases and
+    `znver<N>` to these profiles. The launcher supplies Linux feature flags
+    for `native`. Aliases of the same profile share a build cache key.
+- **Runtime checks** apply to standalone executables and Library Protocol
+  constructors. Both check CPUID and require OSXSAVE, AVX and enabled
+  vector state in XCR0 for v3 and v4. The v3 mask is `0x06` and the v4
+  mask is `0xe6`. Incompatible libraries return a null handle with trap 22.
+  Before a top-level guest stack switch the library also checks the
+  calling thread with `rdsspq` and reports the same trap when a hardware
+  shadow stack is active.
 
 ## 2. Admission Contract & Compiler Caps
 
@@ -179,9 +156,11 @@ the cached CLI default or setting `verify: false`). - Cached `build --cache` inv
 
 ### Baseline compilation
 
-`--baseline` selects a build-time tier. It preserves ABI 8, including stack
+The [Goose compiler](../development.md#automatic-optimization) uses one automatic policy and accepts `--baseline` as a compatibility spelling. The following tier details apply to the previous Rust bootstrap compiler.
+
+In the Rust compiler, `--baseline` selects a build-time tier. It preserves ABI 8, including stack
 limits, trap propagation, and the calling convention between functions in
-different tiers. The [baseline guide](../../tools/wtime-aot/README.md#fast-x64-cold-builds)
+different tiers. The [baseline guide](https://github.com/mewhhaha/wtime/blob/2fe6f48/tools/wtime-aot/README.md#fast-x64-cold-builds)
 lists eligibility rules and profile options.
 
 - `module::needs_admission` controls both the projection and the admission

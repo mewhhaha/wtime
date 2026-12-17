@@ -1,0 +1,21 @@
+package wtime:demo@0.1.0;
+
+interface calculator {
+    record point {
+        x: f64,
+        y: f64,
+    }
+
+    enum op-kind {
+        add,
+        sub,
+        mul,
+    }
+
+    eval: func(kind: op-kind, a: s32, b: s32) -> s32;
+    distance-sq: func(p: point) -> f64;
+}
+
+world calc-app {
+    export calculator;
+}

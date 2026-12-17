@@ -1,0 +1,54 @@
+// Additional lifecycle check compiled against each host in an isolated dd archive.
+#[test]
+fn cancel_one_invocation_then_reuse_the_tenant() {
+    use dd_v8::{PureWasmCancellation, PureWasmInstance, PureWasmModule, PureWasmRequest};
+    fn request(body: &[u8]) -> PureWasmRequest<'_> {
+        PureWasmRequest {
+            method: "POST",
+            url: "http://worker/",
+            headers: &[],
+            body,
+        }
+    }
+    let module = PureWasmModule::compile(&pure_wasm_handle_test_module()).unwrap();
+    let new = || PureWasmInstance::new(module.clone(), 16 << 20, None).unwrap();
+    let mut first = new();
+    let mut peer = new();
+    assert_eq!(
+        first.invoke(request(b"first"), 1, 128).unwrap().body,
+        b"1T:first"
+    );
+    let cancel = PureWasmCancellation::default();
+    let token = cancel.clone();
+    let stop = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        token.cancel();
+    });
+    let err = first
+        .invoke_cancelable(request(b"SPIN"), 1, 128, &cancel)
+        .unwrap_err();
+    stop.join().unwrap();
+    assert!(err.to_string().contains("aborted"), "{err}");
+    assert!(!first.is_terminated());
+    assert_eq!(
+        peer.invoke(request(b"peer"), 0, 128).unwrap().body,
+        b"1F:peer"
+    );
+    assert_eq!(
+        first.invoke(request(b"again"), 1, 128).unwrap().body,
+        b"2T:again"
+    );
+    let err = first.invoke(request(b"overflow"), 1, 2).unwrap_err();
+    assert!(err.to_string().contains("exceeds limit"), "{err}");
+    let handle = first.handle();
+    drop(first);
+    assert!(!handle.terminate_execution());
+    assert_eq!(
+        new().invoke(request(b"fresh"), 1, 128).unwrap().body,
+        b"1T:fresh"
+    );
+    assert_eq!(
+        peer.invoke(request(b"alive"), 1, 128).unwrap().body,
+        b"2T:alive"
+    );
+}

@@ -1,0 +1,31 @@
+
+        Ok(res) => {
+            if let Ok((image, _)) = &res {
+                if matches!(opts.target, X64Target::Cdylib) {
+                    static ID: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+                    let dir = std::path::PathBuf::from(std::env::var_os("WTIME_TRACE_DIR").unwrap())
+                        .join(format!("image-{:05}",ID.fetch_add(1,std::sync::atomic::Ordering::Relaxed)));
+                    std::fs::create_dir(&dir).unwrap();
+                    std::fs::write(dir.join("guest.wasm"),wasm).unwrap();
+                    std::fs::write(dir.join("library.so"),image).unwrap();
+                    std::fs::write(dir.join("test"),std::thread::current().name().unwrap()).unwrap();
+                    let mut flags = vec!["--target-cpu", if opts.isa.has_avx512 { "x86-64-v4" }
+                        else if opts.isa.has_avx2 { "x86-64-v3" } else { "x86-64-v2" }];
+                    if opts.guard_pages { flags.push("--guard-pages"); }
+                    if opts.spectre_mitigations { flags.push("--spectre-mitigations"); }
+                    if opts.optimize_for_size { flags.push("--opt-size"); }
+                    if opts.debug_info { flags.push("--debug-info"); }
+                    std::fs::write(dir.join("flags"),flags.join(" ")).unwrap();
+                    let mut leaves = Vec::new();
+                    for entry in &opts.cross_module_inlines {
+                        leaves.extend_from_slice(&entry.import_idx.to_le_bytes());
+                        leaves.extend_from_slice(&entry.export_func_idx.to_le_bytes());
+                        leaves.extend_from_slice(&(entry.wasm_body_module_bytes.len() as u32).to_le_bytes());
+                        leaves.extend_from_slice(&entry.wasm_body_module_bytes);
+                    }
+                    std::fs::write(dir.join("bindings"),leaves).unwrap();
+                    std::fs::write(dir.join("fault"),format!("{:?}", opts.hooks.syscall_fault)).unwrap();
+                }
+            }
+            res
+        },

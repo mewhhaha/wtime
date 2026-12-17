@@ -1,0 +1,27 @@
+// Test-only replacement for the guest compiler, never installed in dd.
+// Every test gets a fresh directory, even when it runs in a separate process.
+fn goose_worker_module(engine: &Engine, bytes: &[u8]) -> Module {
+    if std::env::var_os("WTIME_DD_REQUIRE_MPK").is_some() {
+        assert!(engine.is_mpk_active(), "MPK was requested but is inactive");
+    }
+    static SERIAL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let id = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let root = std::path::PathBuf::from(std::env::var_os("WTIME_DD_WORK").unwrap());
+    let dir = root.join(format!("{}-{id}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let input = dir.join("worker.wasm");
+    let output = dir.join("worker.cwasm");
+    std::fs::write(&input, bytes).unwrap();
+    let status = std::process::Command::new(std::env::var_os("WTIME_DD_COMPILER").unwrap())
+        .arg("--allow-files").arg(&dir).arg("--")
+        .arg(input).arg(&output).arg("--module-version").arg(GOOSE_VERSION)
+        .status().unwrap();
+    assert!(status.success(), "Goose worker compilation failed");
+    let image = std::fs::read(output).unwrap();
+    assert!(image.starts_with(b"\x7fELF") && image.ends_with(b"WTMS0003"));
+    // SAFETY: this test owns the fresh directory and just created the native
+    // image with the trusted Goose compiler. No external caches are read.
+    let module = unsafe { Module::deserialize(engine, &image) }.unwrap();
+    eprintln!("Loaded Goose worker");
+    module
+}

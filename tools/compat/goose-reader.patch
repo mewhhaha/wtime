@@ -1,0 +1,86 @@
+--- a/tools/wtime-aot/host/build.rs
++++ b/tools/wtime-aot/host/build.rs
+@@ -218,5 +218,22 @@
+         code.push_str(&format!("0x{b:02x}"));
+     }
+     code.push_str("\n];\n");
++    // Pin a second producer at build time only. Never read an ID from the artifact.
++    println!("cargo:rerun-if-env-changed=WTIME_GOOSE_BUNDLE_ID");
++    let goose_id = env::var_os("WTIME_GOOSE_BUNDLE_ID").map(|value| {
++        assert!(env::var_os("WTIME_AOT_BUILD_SALT").is_none_or(|v| v.is_empty()),
++            "Goose interop requires an unsalted build");
++        assert_eq!(env::var("CARGO_CFG_TARGET_OS").unwrap(), "linux");
++        assert_eq!(env::var("CARGO_CFG_TARGET_ARCH").unwrap(), "x86_64");
++        let text = value.to_str().expect("expected a hexadecimal Goose build ID");
++        assert!(text.len() == 64 && text.bytes().all(|c| c.is_ascii_hexdigit()),
++            "WTIME_GOOSE_BUNDLE_ID must contain 64 hex digits");
++        let mut bytes = [0u8; 32];
++        for (i, b) in bytes.iter_mut().enumerate() {
++            *b = u8::from_str_radix(&text[i * 2..i * 2 + 2], 16).unwrap();
++        }
++        bytes
++    });
++    code.push_str(&format!("pub const GOOSE_BUNDLE_ID: Option<[u8; 32]> = {goose_id:?};\n"));
+     fs::write(out_dir.join("bundle_build_id.rs"), code).expect("writing bundle_build_id.rs");
+ }
+--- a/tools/wtime-aot/host/src/cache.rs
++++ b/tools/wtime-aot/host/src/cache.rs
+@@ -75,11 +75,15 @@
+ /// `.cwasm` bundles built by one executable (e.g. `wtime-run compile`) remain compatible with any
+ /// consumer executable linked against the same `wtime-aot-host` build.
+ fn hash_engine_codegen_config(h: &mut Sha256, engine: &Engine) {
++    hash_producer_config(h, engine, bundle_build_id::BUNDLE_COMPILER_BUILD_SHA256, engine.compile_isa_mask(), env!("CARGO_PKG_VERSION"));
++}
++
++fn hash_producer_config(h: &mut Sha256, engine: &Engine, build_id: [u8; 32], isa: u32, version: &str) {
+     let c = engine.config();
+     h.update(STORE_ABI_VERSION.to_le_bytes());
+-    h.update(env!("CARGO_PKG_VERSION").as_bytes());
++    h.update(version.as_bytes());
+     h.update([0u8]);
+-    h.update(bundle_build_id::BUNDLE_COMPILER_BUILD_SHA256);
++    h.update(build_id);
+     let triple = target_triple();
+     h.update((triple.len() as u32).to_le_bytes());
+     h.update(triple.as_bytes());
+@@ -89,7 +93,7 @@
+     #[cfg(target_arch = "x86_64")]
+     {
+         h.update(b"x64-isa-v2");
+-        h.update(engine.inner.compile_isa_mask.to_le_bytes());
++        h.update(isa.to_le_bytes());
+     }
+     #[cfg(target_arch = "aarch64")]
+     {
+@@ -221,6 +225,19 @@
+     h.update(b"WTIME-AOT-BUNDLE-FP-V1\0");
+     hash_engine_codegen_config(&mut h, engine);
+     h.finalize().into()
++}
++
++/// Only bundle reads opt in. Disk caches and Rust writers retain the native identity.
++pub(crate) fn matches_bundle_producer(engine: &Engine, actual: &[u8]) -> bool {
++    if ct_eq_32(actual, &bundle_config_fingerprint(engine)) {
++        return true;
++    }
++    let Some(id) = bundle_build_id::GOOSE_BUNDLE_ID else { return false };
++    let mut h = Sha256::new();
++    h.update(b"WTIME-AOT-BUNDLE-FP-V1\0");
++    // Goose Store images target baseline x64 with no optional ISA features.
++    hash_producer_config(&mut h, engine, id, 0, "0.15.0");
++    ct_eq_32(actual, &h.finalize().into())
+ }
+
+ /// Computes a deterministic 32-byte SHA-256 fingerprint for the local on-disk `.wtaot` artifact
+--- a/tools/wtime-aot/host/src/bundle.rs
++++ b/tools/wtime-aot/host/src/bundle.rs
+@@ -304,8 +304,7 @@
+             ));
+         }
+
+-        let expected_fp = bundle_config_fingerprint(engine);
+-        if !ct_eq_32(&bytes[20..52], &expected_fp) {
++        if !crate::cache::matches_bundle_producer(engine, &bytes[20..52]) {
+             return Err(Error::msg(
+                 "precompiled component bundle configuration fingerprint mismatch with Engine",
+             ));

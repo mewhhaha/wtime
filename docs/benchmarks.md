@@ -478,8 +478,9 @@ Adding a module-local `#[unsafe(naked)]` GPR-only `cont_fiber_switch` stub (skip
 
 ### Default Speed for x64 Store modules
 
-The default [`OptLevel::Speed`](../tools/wtime-aot/README.md#store-optimization-levels)
-now uses per-function compilation on eligible uncached x64 Store builds.
+These measurements cover the Rust v0.15.0 [Store optimizer](https://github.com/mewhhaha/wtime/blob/2fe6f48/tools/wtime-aot/README.md#store-optimization-levels).
+Its default `OptLevel::Speed` uses per-function compilation on eligible uncached x64 Store builds.
+See [automatic optimization](development.md#automatic-optimization) for the Goose implementation.
 The reference is the whole-module Speed build immediately before the
 switch. Both builds include the same allocator and loop rotation fixes.
 

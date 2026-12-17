@@ -1,0 +1,1088 @@
+namespace waot;
+
+import std;
+import binary;
+import types.error;
+import types.types;
+import decode.module;
+import decode.decoder;
+import types.features;
+import validate.validator;
+import aot.a64_process;
+import aot.number_imports;
+import aot.a64_numbers;
+import aot.a64_float;
+import aot.a64_simd;
+import aot.elf;
+import aot.guest_dwarf;
+import aot.a64_asm;
+import aot.a64_store_abi;
+import aot.a64_store_cont;
+import aot.a64_store_gc;
+import aot.native_exceptions;
+import aot.pgo;
+import aot.a64_pgo;
+import aot.a64_host;
+import aot.a64_tables;
+import aot.a64_segments;
+import aot.a64_atomic;
+import aot.a64_library;
+import aot.library;
+
+fn a64_leave(a: A64Asm&, bytes: u32) {
+    a64_ldr64_uoff(a,29,31,0);
+    a64_ldr64_uoff(a,30,31,8);
+    a64_frame(a,bytes,false);
+}
+
+// Move label arguments to the saved stack height, discarding temporaries.
+// The source and destination may overlap. Copy from high to low addresses.
+// Preserve X0 for a pending tail transfer via the type dispatcher.
+fn a64_unwind(a: A64Asm&, slot: u32, count: i64) {
+    a64_ldr_slot(a,3,29,slot);
+    if count > 0 {
+        a64_mov_imm64(a,4,(count as u64)*8);
+        a64_add_rr(a,true,5,22,4);
+        let copy = a64_new_label(a);
+        a64_bind(a,copy);
+        a64_sub_imm(a,true,5,5,8);
+        a64_ldr64_uoff(a,6,5,0);
+        a64_sub_imm(a,true,3,3,8);
+        a64_str64_uoff(a,6,3,0);
+        a64_cmp(a,5,22,1,copy);
+    }
+    a64_mov_rr(a,true,22,3);
+}
+
+// X15 carries a nonzero arena offset on an exceptional return.
+// X21 points to the globals at the high end of the operand stack.
+fn a64_exception_base(a: A64Asm&, m: const wdec::Module&) {
+    a64_mov_imm64(a,2,native_globals_bytes(m));
+    a64_add_rr(a,true,2,21,2);
+}
+
+fn a64_exception_word(a: A64Asm&, off: u32, write: bool) {
+    var base: u32 = 2;
+    var disp = off;
+    if off >= 32768 {
+        a64_mov_imm64(a,3,off as u64);
+        a64_add_rr(a,true,3,2,3);
+        base = 3;
+        disp = 0;
+    }
+    if write {
+        a64_pop_x22(a,0);
+        a64_str64_uoff(a,0,base,disp);
+    } else {
+        a64_ldr64_uoff(a,0,base,disp);
+        a64_push_x22(a,0);
+    }
+}
+
+// A Store tag is identified by its linked ID, including imported tags.
+fn arm_store_tag_id(a: A64Asm&, tag: u32) {
+    a64_ldr64_uoff(a,1,28,176);
+    a64_emit(a,0xb9400021|(tag<<10)); // ldr w1,[x1,#tag*4]
+}
+
+fn arm_store_throw(a: A64Asm&, m: const wdec::Module&, ins: wdec::Instruction) {
+    if ins.opcode == 10 {
+        a64_pop_x22(a,15);
+        a64_cmp(a,15,31,0,a.traps[4]);
+    } else {
+        var words: i32[>..] = [];
+        let size = native_exn_words(m,ins.a,words);
+        a64_ldr64_uoff(a,0,28,144);
+        arm_store_tag_id(a,ins.a);
+        a64_mov_imm64(a,2,size as u64);
+        a64_ldr64_uoff(a,9,0,168);
+        a64_frame(a,128,true);
+        arm_store_vectors(a,0,true);
+        a64_emit(a,0xd63f0120); // blr x9
+        arm_store_vectors(a,0,false);
+        a64_frame(a,128,false);
+        a64_cmp(a,0,31,0,a.traps[12]);
+        a64_mov_rr(a,true,2,0);
+        a64_mov_rr(a,true,15,0);
+        for j in words.len { a64_exception_word(a,words[words.len-1-j] as u32,true); }
+    }
+    a64_ldr64_uoff(a,9,28,144);
+    a64_str64_uoff(a,15,9,128);
+}
+
+fn a64_throw(a: A64Asm&, m: const wdec::Module&, ins: wdec::Instruction) {
+    if ins.opcode == 10 {
+        a64_pop_x22(a,15);
+        if m.tags.len == 0 { a64_b(a,a.traps[4]); return; }
+        a64_exception_base(a,m);
+        a64_ldr64_uoff(a,1,2,0);
+        a64_cmp(a,15,31,0,a.traps[4]);
+        a64_cmp(a,15,1,8,a.traps[4]);
+        a64_mov_imm64(a,0,15);
+        a64_and(a,true,0,0,15);
+        a64_cmp(a,0,31,1,a.traps[4]);
+        return;
+    }
+    var words: i32[>..] = [];
+    let size = native_exn_words(m,ins.a,words);
+    a64_exception_base(a,m);
+    a64_ldr64_uoff(a,15,2,0);
+    a64_mov_imm64(a,1,size as u64);
+    a64_add_rr(a,true,1,1,15);
+    a64_mov_imm64(a,0,NATIVE_EXN_BYTES as u64);
+    a64_cmp(a,1,0,8,a.traps[12]);
+    a64_str64_uoff(a,1,2,0);
+    a64_add_imm(a,true,15,15,NATIVE_EXN_HEADER);
+    a64_add_rr(a,true,2,2,15);
+    a64_mov_imm64(a,0,ins.a as u64);
+    a64_str64_uoff(a,0,2,0);
+    for j in words.len { a64_exception_word(a,words[words.len-1-j] as u32,true); }
+}
+
+fn a64_definitions(a: A64Asm&, m: const wdec::Module&, func_lbls: const i64[:], debug: GuestDebug&, debug_info: bool, pgo: Pgo&,
+                   store: const ArmStoreEntries&? = null) -> wtype::Error {
+    var dispatch: i64[>..] = [];
+    dispatch.resize(m.subtypes.len,-1);
+    var tail_dispatch: i64 = -1;
+    var tail_space: u32 = 0;
+    if store {
+        // A tail callee can have more arguments than the original call.
+        // Leave that space below the lowest possible operand in a caller.
+        for ins in m.insns {
+            if ins.opcode == 0x12 || ins.opcode == 0x13 || ins.opcode == 0x15 {
+                tail_space = store.frame-96;
+                break;
+            }
+        }
+    }
+    // Compile defined functions
+    let recording = pgo.path.len != 0;
+    for ordinal in m.bodies.len {
+        let bi = pgo_body(pgo,ordinal);
+        var flow = ProfileFlow {};
+        let tidx = m.functions[bi];
+        let ft = m.subtypes[tidx];
+        let body = m.bodies[bi];
+        let total_locs = ft.len1 + body.locals_len;
+        var loc: u32[>..] = [];
+        loc.push(16);
+        a.store_locals.clear();
+        a.store_operands.clear();
+        var loop_map: i64 = -1;
+        for i in total_locs {
+            let vt = if i < ft.len1 { m.val_types[ft.start1+i] } else { m.local_types[body.locals_start+i-ft.len1] };
+            if a.store_mapped && !a.store_trace_only && wval::traced_value(m,vt) { a.store_locals.push(loc[i]); }
+            loc.push(loc[i]+(if vt.kind == wtype::ValKind.V128 { 16 } else { 8 }));
+        }
+        let base = loc[total_locs];
+        if base > 8388480 || body.maximum_nesting > (8388480-base)/8 { return wtype::err_new(wtype::ErrorKind.ResourceLimit,"AArch64 local limit"); }
+        var frame_bytes: u32 = (base+(body.maximum_nesting as u32)*8+15)&~15;
+
+        // The public entry must precede its private body. The Store
+        // maps fault PCs to functions using these ranges.
+        if store {
+            a64_bind(a,store.defs[bi]);
+            let exhausted = a64_new_label(a);
+            a64_store_debit(a,store.external[bi],store.refill,exhausted);
+            arm_store_definition(a,m,ft,func_lbls[m.imported_funcs+bi],store.done,store.frame,store.exceptions);
+            a64_bind(a,exhausted);
+            if store.external[bi] != 0 {
+                a64_ret(a);
+            }
+        }
+        a64_bind(a, func_lbls[(m.imported_funcs as i64) + bi]);
+        let first = a.words.len*4;
+        if recording { a64_count(a,40+bi*8); }
+        if store {
+            // A Store shares the host stack. Keep the operand area inside
+            // this frame, above the locals and below the caller's SP.
+            if body.stack_peak > 524288 { return wtype::err_new(wtype::ErrorKind.ResourceLimit,"AArch64 operand limit"); }
+            frame_bytes += (body.stack_peak as u32)*16+96+tail_space;
+            if a.store_mapped { frame_bytes += 16; }
+            a64_ldr64_uoff(a,0,28,40); // ctx.stack_floor
+            a64_mov_imm64(a,1,(frame_bytes as u64)+512);
+            a64_add_rr(a,true,0,0,1);
+            a64_get_sp(a,1);
+            a64_cmp(a,1,0,3,a.traps[8]);
+        } else {
+            // Check the validated operand peak once for this frame. Vectors
+            // take two slots, with room for host argument expansion.
+            a64_sub_rr(a,true,0,22,27);
+            a64_mov_imm64(a,1,(body.stack_peak as u64)*16 + 96);
+            a64_cmp(a,0,1,3,a.traps[8]);
+            a64_get_sp(a,0);
+            a64_sub_rr(a,true,0,27,0);
+            a64_mov_imm64(a,1,8388608-(frame_bytes as u64)-128);
+            a64_cmp(a,0,1,8,a.traps[8]);
+        }
+        // Save X29, X30 and allocate locals on SP
+        let alloc = a.words.len*4;
+        if store {
+            // The embedding thread can have a smaller stack than the
+            // configured Wasm limit. Touch every intervening page.
+            arm_store_frame(a,frame_bytes);
+        } else { a64_frame(a,frame_bytes,true); }
+        let allocated = a.words.len*4;
+        a64_str64_uoff(a, 29, 31, 0);
+        a64_str64_uoff(a, 30, 31, 8);
+        a64_get_sp(a,29);
+
+        // Pop params from X22 stack (in reverse order) into [SP + 16 + 8*i]
+        var p = loc[ft.len1];
+        while p > 16 {
+            p -= 8;
+            a64_pop_x22(a,0);
+            a64_str_slot(a,0,29,p);
+        }
+        p = loc[ft.len1];
+        while p < base {
+            a64_str_slot(a,31,29,p);
+            p += 8;
+        }
+        a64_str_slot(a,22,29,base);
+        if store {
+            // Unwind copies results back to the saved caller stack.
+            a64_mov_imm64(a,22,frame_bytes as u64);
+            a64_add_rr(a,true,22,29,22);
+            if a.store_mapped {
+                a64_sub_imm(a,true,22,22,16);
+                a64_str64_uoff(a,30,22,8);
+            }
+        }
+        let escape = a64_new_label(a);
+        var handlers: i64[>..<] = [];
+        handlers.push(escape);
+        var arities: i64[>..<] = [];
+        arities.push(a64_slots(m,ft.start2,ft.len2));
+        let epi_lbl = a64_new_label(a);
+        var blk_starts: i64[>..<] = [];
+        var blk_ends: i64[>..<] = [];
+        var blk_elses: i64[>..<] = [];
+        var blk_loops: bool[>..<] = [];
+        blk_starts.push(func_lbls[(m.imported_funcs as i64) + bi]);
+        blk_ends.push(epi_lbl);
+        blk_elses.push(-1);
+        blk_loops.push(false);
+
+        var steps: i64[>..] = [];
+        if recording && !pgo.small { pgo_unroll(m,bi,steps); }
+        let count = if steps.len == 0 { body.insns_len } else { steps.len };
+        for step in count {
+            let ip = if steps.len == 0 { body.insns_start+step } else { steps[step] };
+            var ins = m.insns[ip];
+            if store {
+                if store.costs.len != 0 {
+                    if store.costs[ip] != 0 {
+                        arm_operand_map(a,m,loop_map,frame_bytes);
+                        a64_store_debit(a,store.costs[ip],store.refill,store.done,frame_bytes);
+                    }
+                    if ins.opcode == 3 { loop_map = ip; }
+                }
+                if ins.opcode == 0x10 || ins.opcode == 0x11 || ins.opcode == 0x14 || (ins.opcode >= 0xe0 && ins.opcode <= 0xe6) ||
+                    ins.opcode == 0xfb1a || ins.opcode == 0xfb20 || ins.opcode == 0xfb21 ||
+                    ins.opcode == 0xfb00 || ins.opcode == 0xfb01 || (ins.opcode >= 0xfb06 && ins.opcode <= 0xfb0a) {
+                    arm_operand_map(a,m,ip,frame_bytes);
+                }
+                if ins.opcode == 0xfb1a || ins.opcode == 0xfb1b {
+                    arm_convert_ref(a,ins.opcode == 0xfb1a,frame_bytes);
+                    continue;
+                }
+                if ins.opcode >= 0xfb1c && ins.opcode <= 0xfb1e {
+                    arm_i31(a,ins.opcode);
+                    continue;
+                }
+                if ins.opcode == 0xfb22 {
+                    a64_pop_x22(a,9);
+                    a64_cmp(a,9,31,0,a.traps[4]);
+                    a64_spec_barrier(a);
+                    a64_emit(a,0xb940092b); // ldr w11,[x9,#8]
+                    arm_expand(a,false);
+                    a64_push_x22(a,11);
+                    continue;
+                }
+                if (ins.opcode >= 0xfb00 && ins.opcode <= 0xfb05) || ins.opcode == 0xfb20 || ins.opcode == 0xfb21 {
+                    arm_store_struct(a,m,ins,store,frame_bytes);
+                    continue;
+                }
+                if ins.opcode == 0xfb09 || ins.opcode == 0xfb0a || ins.opcode == 0xfb12 || ins.opcode == 0xfb13 {
+                    if !arm_array_segment(a,m,ins,store,frame_bytes) {
+                        return wtype::err_new(wtype::ErrorKind.Link,"unsupported AArch64 array initializer");
+                    }
+                    continue;
+                }
+                if ins.opcode >= 0xfb06 && ins.opcode <= 0xfb11 {
+                    arm_store_array(a,m,ins,store,frame_bytes);
+                    continue;
+                }
+                if (ins.opcode >= 0xfb14 && ins.opcode <= 0xfb17) || ins.opcode == 0xfb23 || ins.opcode == 0xfb24 {
+                    let hit = a64_new_label(a);
+                    let test = ins.opcode <= 0xfb15;
+                    let miss = if test { a64_new_label(a) } else { a.traps[4] };
+                    let nullable = ins.opcode == 0xfb15 || ins.opcode == 0xfb17 || ins.opcode == 0xfb24;
+                    arm_ref_check(a,m,store.slots,wdec::heap_immediate(ins),nullable,hit,miss,ins.opcode >= 0xfb23);
+                    a64_bind(a,hit);
+                    if test {
+                        let after = a64_new_label(a);
+                        a64_mov_imm64(a,0,1);
+                        a64_b(a,after);
+                        a64_bind(a,miss);
+                        a64_mov_imm64(a,0,0);
+                        a64_bind(a,after);
+                        a64_str64_uoff(a,0,22,0);
+                    }
+                    continue;
+                }
+                if ins.opcode == 0xfb18 || ins.opcode == 0xfb19 || ins.opcode == 0xfb25 || ins.opcode == 0xfb26 {
+                    let tid = blk_ends.len-1-(ins.a as i64);
+                    let taken = a64_new_label(a);
+                    let skip = a64_new_label(a);
+                    let yes = ins.opcode == 0xfb18 || ins.opcode == 0xfb25;
+                    arm_ref_check(a,m,store.slots,wdec::cast_target(ins),(ins.aux&2) != 0,
+                        if yes { taken } else { skip },if yes { skip } else { taken },ins.opcode >= 0xfb25);
+                    a64_bind(a,taken);
+                    if tid != 0 { a64_unwind(a,base+(tid as u32)*8,arities[tid]); }
+                    a64_b(a,if blk_loops[tid] { blk_starts[tid] } else { blk_ends[tid] });
+                    a64_bind(a,skip);
+                    continue;
+                }
+                if ins.opcode >= 0xe0 && ins.opcode <= 0xe6 {
+                    var targets: i64[>..] = [];
+                    if ins.opcode >= 0xe3 && ins.opcode <= 0xe5 {
+                        for h in m.resume_handlers[ins.pool_start..ins.pool_start+wdec::pool_len(ins)] {
+                            targets.push(if h.is_switch { -1 } else { a64_new_label(a) });
+                        }
+                    }
+                    if !arm_cont_call(a,m,ins,frame_bytes,handlers[handlers.len-1],store.done,targets) {
+                        return wtype::err_new(wtype::ErrorKind.ResourceLimit,"ARM64 continuation payload limit");
+                    }
+                    if targets.len > 0 {
+                        let after = a64_new_label(a);
+                        a64_b(a,after);
+                        for label,j in targets {
+                            if label < 0 { continue; }
+                            a64_bind(a,label);
+                            let tid = blk_ends.len-1-(m.resume_handlers[ins.pool_start+j].label as i64);
+                            if tid != 0 { a64_unwind(a,base+(tid as u32)*8,arities[tid]); }
+                            a64_b(a,if blk_loops[tid] { blk_starts[tid] } else { blk_ends[tid] });
+                        }
+                        a64_bind(a,after);
+                    }
+                    continue;
+                }
+                if ins.opcode == 0x23 || ins.opcode == 0x24 {
+                    arm_store_global(a,m,store.vectors,ins.a,ins.opcode == 0x24);
+                    continue;
+                }
+                if (ins.opcode>>8) == 0xfe { arm_store_atomic(a,m,ins); continue; }
+                if ins.opcode == 0x12 {
+                    arm_store_poll(a,store.done);
+                    // The ordinary direct tail transfer below already
+                    // restores the caller's link and operand stack.
+                }
+                if ins.opcode == 0x11 || (ins.opcode >= 0x13 && ins.opcode <= 0x15) {
+                    let ty = m.subtypes[ins.a];
+                    if ins.opcode == 0x11 || ins.opcode == 0x13 {
+                        arm_store_lookup(a,m,ins.a,store.slots[ins.a],ins.b);
+                    } else {
+                        // Validation already established the call_ref signature.
+                        a64_pop_x22(a,9);
+                        a64_cmp(a,9,31,0,a.traps[4]);
+                        a64_spec_barrier(a);
+                    }
+                    let tail = ins.opcode == 0x13 || ins.opcode == 0x15;
+                    if tail {
+                        arm_store_poll(a,store.done);
+                        a64_unwind(a,base,a64_slots(m,ty.start1,ty.len1));
+                        if debug_info { debug.exits.push(a.words.len*4); }
+                        a64_leave(a,frame_bytes);
+                        if tail_dispatch < 0 { tail_dispatch = a64_new_label(a); }
+                        a64_mov_rr(a,true,17,30);
+                        a64_bl(a,tail_dispatch);
+                        a64_mov_rr(a,true,30,17);
+                        arm_store_invoke(a,m,ty,-1,store.done,store.exceptions);
+                        if debug_info { debug.exits.push(a.words.len*4); }
+                    } else {
+                        // Give the ABI bridge an actual guest return PC. The
+                        // Store walks from that PC across a collecting call.
+                        let bridge = a64_new_label(a);
+                        let resume = a64_new_label(a);
+                        a64_bl(a,bridge);
+                        arm_return_site(a,frame_bytes);
+                        a64_b(a,resume);
+                        a64_bind(a,bridge);
+                        arm_store_invoke(a,m,ty,-1,store.done,store.exceptions);
+                        a64_bind(a,resume);
+                        if store.exceptions { a64_cmp(a,15,31,1,handlers[handlers.len-1]); }
+                    }
+                    continue;
+                }
+                if ins.opcode == 0xd2 {
+                    a64_ldr64_uoff(a,0,28,160);
+                    a64_ldr_slot(a,0,0,ins.a*8);
+                    a64_push_x22(a,0);
+                    continue;
+                }
+            }
+            if steps.len > 0 && ins.opcode == 0x0d && step+1 < steps.len && steps[step+1] != ip+1 { ins.opcode = 0x1a; }
+            let op = ins.opcode;
+            if recording { profile_control(pgo,flow,bi,op,ins.a); }
+            if op == 0x00 { a64_b(a,a.traps[1]); }
+            else if op == 0x01 || (op >= 0xBC && op <= 0xBF) { a64_nop(a); }
+            else if op == 0x08 || op == 0x0a {
+                if store { arm_store_throw(a,m,ins); }
+                else { a64_throw(a,m,ins); }
+                a64_b(a,handlers[handlers.len-1]);
+            } else if (op >= 0x02 && op <= 0x04) || op == 0x1F {
+                if op == 0x04 { a64_pop_x22(a,0); }
+                let bt = ins.u64_val as! i64;
+                var args: i64 = 0;
+                var results: i64 = 0;
+                if ins.imm_kind == wdec::IMM_BLOCK_TYPE || (op == 0x1F && ins.aux == 1) || bt < 0 {
+                    if bt != -64 { results = if bt == -5 { 2 } else { 1 }; }
+                } else {
+                    let ty = m.subtypes[bt];
+                    args = a64_slots(m,ty.start1,ty.len1);
+                    results = a64_slots(m,ty.start2,ty.len2);
+                }
+                let slot = base+(arities.len as u32)*8;
+                if slot >= frame_bytes { return wtype::err_new(wtype::ErrorKind.ResourceLimit,"AArch64 block limit"); }
+                a64_mov_imm64(a,1,(args as u64)*8);
+                a64_add_rr(a,true,1,1,22);
+                a64_str_slot(a,1,29,slot);
+                arities.push(if op == 3 { args } else { results });
+                let sl = a64_new_label(a);
+                let el = a64_new_label(a);
+                var els: i64 = -1;
+                if op == 4 {
+                    els = a64_new_label(a);
+                    a64_subs_rr(a,false,31,0,31);
+                    if recording {
+                        let yes = a64_new_label(a);
+                        a64_bcond(a,1,yes);
+                        a64_count(a,flow.skipped);
+                        a64_b(a,els);
+                        a64_bind(a,yes);
+                        a64_count(a,flow.taken);
+                    } else { a64_bcond(a,0,els); }
+                }
+                let outer = handlers[handlers.len-1];
+                if op == 0x1F {
+                    let landing = a64_new_label(a);
+                    handlers.push(landing);
+                    a64_b(a,sl);
+                    a64_bind(a,landing);
+                    for c in m.catches[ins.pool_start..ins.pool_start+wdec::pool_len(ins)] {
+                        let miss = a64_new_label(a);
+                        if store {
+                            a64_ldr64_uoff(a,9,28,144);
+                            a64_ldr64_uoff(a,2,9,128);
+                            if c.has_tag {
+                                a64_emit(a,0xb9400040); // ldr w0,[x2]
+                                arm_store_tag_id(a,c.tag);
+                                a64_cmp(a,0,1,1,miss);
+                                a64_spec_barrier(a);
+                            }
+                            a64_str64_uoff(a,31,9,128);
+                            a64_mov_rr(a,true,15,2);
+                        } else if c.has_tag {
+                            a64_exception_base(a,m);
+                            a64_add_rr(a,true,2,2,15);
+                            a64_ldr64_uoff(a,0,2,0);
+                            a64_mov_imm64(a,1,c.tag as u64);
+                            a64_cmp(a,0,1,1,miss);
+                        }
+                        a64_ldr_slot(a,22,29,slot);
+                        if c.has_tag {
+                            var words: i32[>..] = [];
+                            let size = native_exn_words(m,c.tag,words);
+                            if !a.store_memory {
+                                a64_mov_imm64(a,0,(NATIVE_EXN_BYTES+NATIVE_EXN_HEADER) as u64);
+                                a64_mov_imm64(a,1,size as u64);
+                                a64_add_rr(a,true,1,15,1);
+                                a64_cmp(a,1,0,8,a.traps[4]);
+                            }
+                            for off in words { a64_exception_word(a,off as u32,false); }
+                        }
+                        if (c.kind&1) != 0 { a64_push_x22(a,15); }
+                        a64_mov_imm64(a,15,0);
+                        let tid = blk_ends.len-1-(c.label as i64);
+                        if tid != 0 { a64_unwind(a,base+(tid as u32)*8,arities[tid]); }
+                        a64_b(a,if blk_loops[tid] { blk_starts[tid] } else { blk_ends[tid] });
+                        a64_bind(a,miss);
+                    }
+                    a64_b(a,outer);
+                } else { handlers.push(outer); }
+                a64_bind(a,sl);
+                if store {
+                    if op == 3 { arm_store_poll(a,store.done); }
+                }
+                blk_starts.push(sl); blk_ends.push(el); blk_elses.push(els); blk_loops.push(op == 3);
+            } else if op == 0x05 {
+                let idx = blk_ends.len - 1;
+                a64_b(a, blk_ends[idx]);
+                a64_bind(a, blk_elses[idx]);
+                blk_elses[idx] = -1;
+            } else if op == 0x0B {
+                let _ = handlers.pop();
+                let _ = arities.pop();
+                let _ = blk_starts.pop();
+                let el = blk_ends.pop();
+                let els = blk_elses.pop();
+                let _ = blk_loops.pop();
+                if els >= 0 { a64_bind(a, els); }
+                if blk_ends.len > 0 { a64_bind(a, el); }
+            } else if op == 0x0C || op == 0x0D {
+                let tid = blk_ends.len - 1 - (ins.a as i64);
+                let tgt = if blk_loops[tid] { blk_starts[tid] } else { blk_ends[tid] };
+                let skip = a64_new_label(a);
+                if op == 0x0D {
+                    a64_pop_x22(a,0);
+                    a64_subs_rr(a,false,31,0,31);
+                    a64_bcond(a,0,skip);
+                    if recording { a64_count(a,flow.taken); }
+                }
+                if tid != 0 { a64_unwind(a,base+(tid as u32)*8,arities[tid]); }
+                a64_b(a,tgt);
+                a64_bind(a,skip);
+                if recording && op == 0x0D { a64_count(a,flow.skipped); }
+            } else if op == 0x0E {
+                a64_pop_x22(a,0);
+                a64_mov_rr(a,false,0,0);
+                let n = wdec::pool_len(ins);
+                for k in n+1 {
+                    let skip = a64_new_label(a);
+                    if k < n {
+                        a64_mov_imm64(a,1,k as u64);
+                        a64_cmp(a,0,1,1,skip);
+                    }
+                    let depth = if k < n { m.u32_pool[ins.pool_start+k] } else { ins.b };
+                    let tid = blk_ends.len-1-(depth as i64);
+                    if tid != 0 { a64_unwind(a,base+(tid as u32)*8,arities[tid]); }
+                    a64_b(a,if blk_loops[tid] { blk_starts[tid] } else { blk_ends[tid] });
+                    a64_bind(a,skip);
+                }
+            } else if op == 0x0F { a64_b(a,epi_lbl); }
+            else if op >= 0x10 && op <= 0x15 {
+                var target: i64 = -1;
+                var ty = ins.a;
+                if op == 0x10 || op == 0x12 {
+                    target = func_lbls[ins.a];
+                    let index,_ = wdec::mod_func_type_idx(m,ins.a);
+                    ty = index;
+                } else {
+                    if op == 0x11 || op == 0x13 { a64_table_access(a,m,ins.b,false,a.traps[3]); }
+                    else { a64_pop_x22(a,0); }
+                    if dispatch[ty] < 0 { dispatch[ty] = a64_new_label(a); }
+                    target = dispatch[ty];
+                }
+                if op == 0x12 || op == 0x13 || op == 0x15 {
+                    let callee = m.subtypes[ty];
+                    a64_unwind(a,base,a64_slots(m,callee.start1,callee.len1));
+                    if debug_info { debug.exits.push(a.words.len*4); }
+                    a64_leave(a,frame_bytes);
+                    a64_b(a,target);
+                    if debug_info { debug.exits.push(a.words.len*4); }
+                } else {
+                    var choices = ProfileTargets {};
+                    if op == 0x11 || op == 0x14 {
+                        let site = pgo.next_site;
+                        pgo.next_site += 1;
+                        if recording { a64_count_target(a,pgo.sites_offset+64*site); }
+                        if site < pgo.preferred.len { choices = pgo.preferred[site]; }
+                    }
+                    var done: i64 = -1;
+                    for k in choices.count {
+                        let likely = choices.ids[k];
+                        let tid,ok = wdec::mod_func_type_idx(m,likely);
+                        if !ok || !wval::defined_subtype(m,0,tid,0,ty) { continue; }
+                        if done < 0 { done = a64_new_label(a); }
+                        let miss = a64_new_label(a);
+                        a64_mov_imm64(a,1,(likely+1) as u64);
+                        a64_cmp(a,0,1,1,miss);
+                        a64_bl(a,func_lbls[likely]);
+                        a64_b(a,done);
+                        a64_bind(a,miss);
+                    }
+                    a64_bl(a,target);
+                    arm_return_site(a,frame_bytes);
+                    if done >= 0 { a64_bind(a,done); }
+                    if store {
+                        if store.exceptions { a64_cmp(a,15,31,1,handlers[handlers.len-1]); }
+                    } else if m.tags.len > 0 { a64_cmp(a,15,31,1,handlers[handlers.len-1]); }
+                }
+            } else if op == 0x1A {
+                a64_add_imm(a,true,22,22,if ins.aux == 1 { 16 } else { 8 });
+            } else if op == 0x1B || op == 0x1C {
+                a64_pop_x22(a,2);
+                a64_subs_rr(a,false,31,2,31);
+                let vector = ins.aux == 1 || (op == 0x1C && m.val_types[ins.pool_start].kind == wtype::ValKind.V128);
+                a64_pop_x22(a,1);
+                if vector { a64_pop_x22(a,4); }
+                a64_pop_x22(a,0);
+                if vector {
+                    a64_pop_x22(a,3);
+                    a64_emit(a,0x9A841063); // csel x3,x3,x4,ne
+                    a64_push_x22(a,3);
+                }
+                a64_emit(a,0x9A811000); // csel x0,x0,x1,ne
+                a64_push_x22(a,0);
+            } else if op >= 0x20 && op <= 0x22 {
+                let at = loc[ins.a];
+                let pair = loc[ins.a+1]-at == 16;
+                if op == 0x20 {
+                    a64_ldr_slot(a,0,29,at);
+                    a64_push_x22(a,0);
+                    if pair { a64_ldr_slot(a,0,29,at+8); a64_push_x22(a,0); }
+                } else {
+                    if pair { a64_ldr64_uoff(a,0,22,0); a64_str_slot(a,0,29,at+8); }
+                    a64_ldr64_uoff(a,0,22,if pair { 8 } else { 0 });
+                    a64_str_slot(a,0,29,at);
+                    if op == 0x21 { a64_add_imm(a,true,22,22,if pair { 16 } else { 8 }); }
+                }
+            } else if op == 0x23 {
+                if m.globals[ins.a].ty.value.kind == wtype::ValKind.V128 {
+                    a64_high_bank(a,m);
+                    a64_ldr64_uoff(a,0,2,ins.a*8);
+                    a64_push_x22(a,0);
+                }
+                a64_ldr64_uoff(a,0,21,ins.a*8);
+                a64_push_x22(a,0);
+            } else if op == 0x24 {
+                a64_pop_x22(a,0);
+                a64_str64_uoff(a,0,21,ins.a*8);
+                if m.globals[ins.a].ty.value.kind == wtype::ValKind.V128 {
+                    a64_high_bank(a,m);
+                    a64_pop_x22(a,0);
+                    a64_str64_uoff(a,0,2,ins.a*8);
+                }
+            } else if op == 0x25 || op == 0x26 {
+                a64_table_access(a,m,ins.a,op == 0x26,a.traps[3]);
+                if op == 0x25 { a64_push_x22(a,0); }
+            } else if op == 0xd1 || op == 0xd3 {
+                a64_pop_x22(a,0);
+                if op == 0xd3 { a64_pop_x22(a,1); }
+                a64_subs_rr(a,true,31,0,if op == 0xd3 { 1 } else { 31 });
+                a64_emit(a,0x1A9F17E0); // cset w0,eq
+                a64_push_x22(a,0);
+            } else if op == 0xd4 {
+                a64_ldr64_uoff(a,0,22,0);
+                a64_cmp(a,0,31,0,a.traps[4]);
+            } else if op == 0xd5 || op == 0xd6 {
+                let tid = blk_ends.len-1-(ins.a as i64);
+                let skip = a64_new_label(a);
+                if op == 0xd5 { a64_pop_x22(a,0); }
+                else { a64_ldr64_uoff(a,0,22,0); }
+                a64_cmp(a,0,31,if op == 0xd5 { 1 } else { 0 },skip);
+                if tid != 0 { a64_unwind(a,base+(tid as u32)*8,arities[tid]); }
+                a64_b(a,if blk_loops[tid] { blk_starts[tid] } else { blk_ends[tid] });
+                a64_bind(a,skip);
+                if op == 0xd5 { a64_push_x22(a,0); }
+                else { a64_add_imm(a,true,22,22,8); }
+            } else if op == 0xD0 || op == 0xD2 {
+                a64_mov_imm64(a,0,if op == 0xD0 { 0 } else { (ins.a as u64)+1 });
+                a64_push_x22(a,0);
+            } else if op >= 0x28 && op <= 0x3E {
+                let mt,_ = wdec::mod_memory_type(m,ins.b);
+                a64_memory_access(a,ins,mt.index_type == wtype::IndexType.I64,
+                    if ins.b == 0 { a.memory_trap } else { a.traps[2] });
+            } else if op == 0x3F || op == 0x40 {
+                let mt,_ = wdec::mod_memory_type(m,ins.a);
+                a64_memory_pages(a,op,mt.index_type == wtype::IndexType.I64,mt.page_size_log2,ins.a);
+            } else if op == 0xfc13 || op == 0xfc14 {
+                // Both operands have low word first. Preserve NZCV
+                // between the low limb and the high carry or borrow.
+                a64_pop_x22(a,3);
+                a64_pop_x22(a,2);
+                a64_pop_x22(a,1);
+                a64_pop_x22(a,0);
+                if op == 0xfc13 {
+                    a64_emit(a,0xab020000); // adds x0,x0,x2
+                    a64_emit(a,0x9a030021); // adc x1,x1,x3
+                } else {
+                    a64_subs_rr(a,true,0,0,2);
+                    a64_emit(a,0xda030021); // sbc x1,x1,x3
+                }
+                a64_push_x22(a,0);
+                a64_push_x22(a,1);
+            } else if op == 0xfc15 || op == 0xfc16 {
+                a64_pop_x22(a,1);
+                a64_pop_x22(a,0);
+                a64_mul(a,true,2,0,1);
+                // smulh/umulh x3,x0,x1
+                a64_emit(a,if op == 0xfc15 { 0x9b417c03 } else { 0x9bc17c03 });
+                a64_push_x22(a,2);
+                a64_push_x22(a,3);
+            } else if op == 0xFC08 || op == 0xFC0C {
+                if !a64_init_segment(a,m,ins.a,ins.b,op == 0xFC0C,a.traps[if op == 0xFC0C { 3 } else { 2 }]) {
+                    return wtype::err_new(wtype::ErrorKind.Link,"unsupported AArch64 element initializer");
+                }
+            } else if op == 0xFC09 || op == 0xFC0D {
+                a64_segment(a,m,ins.a,op == 0xFC0D,true);
+            } else if op >= 0xFC0E && op <= 0xFC11 {
+                a64_table_bulk(a,m,op,ins.a,ins.b,a.traps[3]);
+            } else if op == 0xFC0A || op == 0xFC0B {
+                a64_bulk(a,m,ins,a.traps[2]);
+            } else if (op >= 0xfd00 && op <= 0xfd0b) || (op >= 0xfd54 && op <= 0xfd5d) {
+                let mt,_ = wdec::mod_memory_type(m,ins.b);
+                a64_memory_access(a,ins,mt.index_type == wtype::IndexType.I64,
+                    if ins.b == 0 { a.memory_trap } else { a.traps[2] });
+            } else if op == 0xFD0C {
+                a64_mov_imm64(a,0,ins.u64_val2);
+                a64_push_x22(a,0);
+                a64_mov_imm64(a,0,ins.u64_val);
+                a64_push_x22(a,0);
+            } else if (op >= 0xfd0d && op <= 0xfdff) || (op >= 0xfa00 && op <= 0xfa13) {
+                if !a64_vector(a,ins) { return wtype::err_new(wtype::ErrorKind.Link,"unsupported AArch64 vector operation"); }
+            } else if (op >= 0xB2 && op <= 0xB5) || (op >= 0xB7 && op <= 0xBA) {
+                // SCVTF / UCVTF from W0 or X0 to S0 or D0.
+                let double = op >= 0xB7;
+                let form = op - (if double { 0xB7 } else { 0xB2 });
+                let width: u32 = if form >= 2 { 0x80000000 } else { 0 };
+                let precision: u32 = if double { 0x00400000 } else { 0 };
+                a64_pop_x22(a,0);
+                a64_emit(a,0x1E220000|width|precision|(((form as u32)&1)<<16));
+                a64_emit(a,if double { 0x9E660000 } else { 0x1E260000 });
+                a64_push_x22(a,0);
+            } else if op == 0xb6 || op == 0xbb {
+                a64_pop_x22(a,0);
+                a64_float_convert(a,op == 0xb6);
+                a64_push_x22(a,0);
+            } else if (op >= 0x5b && op <= 0x66) || (op >= 0x8b && op <= 0xa6) {
+                a64_float(a,op);
+            } else if (op >= 0xa8 && op <= 0xab) || (op >= 0xae && op <= 0xb1) ||
+                (op >= 0xfc00 && op <= 0xfc07) {
+                a64_truncate(a,op);
+            } else if op == 0x69 || op == 0x7b || (op >= 0xc0 && op <= 0xc4) {
+                a64_integer_unary(a,op);
+            } else if op == 0xA7 || op == 0xAC || op == 0xAD {
+                a64_pop_x22(a,0);
+                if op == 0xAC { a64_emit(a,0x93407C00); }
+                else { a64_mov_rr(a,false,0,0); }
+                a64_push_x22(a,0);
+            } else if op == 0x41 || op == 0x43 {
+                a64_mov_imm64(a, 0, ins.a);
+                a64_push_x22(a, 0);
+            } else if op == 0x42 || op == 0x44 {
+                a64_mov_imm64(a, 0, ins.u64_val);
+                a64_push_x22(a, 0);
+            } else if op == 0x45 || op == 0x50 {
+                a64_pop_x22(a, 0);
+                a64_subs_rr(a, op == 0x50, 31, 0, 31);
+                a64_cset(a, 0, 0);
+                a64_push_x22(a, 0);
+            } else if (op >= 0x46 && op <= 0x4F) || (op >= 0x51 && op <= 0x5A) {
+                let w64 = op >= 0x51;
+                let k = if w64 { op - 0x51 } else { op - 0x46 };
+                a64_pop_x22(a, 1);
+                a64_pop_x22(a, 0);
+                a64_subs_rr(a, w64, 31, 0, 1);
+                var cond: u32 = 0; // EQ
+                if k == 0 { cond = 0; } else if k == 1 { cond = 1; }
+                else if k == 2 { cond = 11; } else if k == 3 { cond = 3; }
+                else if k == 4 { cond = 12; } else if k == 5 { cond = 8; }
+                else if k == 6 { cond = 13; } else if k == 7 { cond = 9; }
+                else if k == 8 { cond = 10; } else { cond = 2; }
+                a64_cset(a, 0, cond);
+                a64_push_x22(a, 0);
+            } else if op == 0x67 || op == 0x68 || op == 0x79 || op == 0x7A {
+                let sf: u32 = if op >= 0x79 { 0x80000000 } else { 0 };
+                a64_pop_x22(a,0);
+                if op == 0x68 || op == 0x7A { a64_emit(a,sf|0x5AC00000); } // rbit
+                a64_emit(a,sf|0x5AC01000); // clz
+                a64_push_x22(a,0);
+            } else if (op >= 0x6A && op <= 0x78) || (op >= 0x7C && op <= 0x8A) {
+                let w64 = op >= 0x7C;
+                let k = if w64 { op - 0x7C } else { op - 0x6A };
+                a64_pop_x22(a, 1);
+                a64_pop_x22(a, 0);
+                if k == 0 { a64_add_rr(a, w64, 0, 0, 1); }
+                else if k == 1 { a64_sub_rr(a, w64, 0, 0, 1); }
+                else if k == 2 { a64_mul(a, w64, 0, 0, 1); }
+                else if k <= 6 {
+                    a64_subs_rr(a,w64,31,1,31);
+                    a64_bcond(a,0,a.traps[5]);
+                    if k == 3 {
+                        let safe = a64_new_label(a);
+                        a64_mov_imm64(a,2,if w64 { 0x8000000000000000 } else { 0x80000000 });
+                        a64_cmp(a,0,2,1,safe);
+                        a64_add_imm(a,w64,2,1,1);
+                        a64_cmp(a,2,31,0,a.traps[6]);
+                        a64_bind(a,safe);
+                    }
+                    if k == 3 || k == 5 { a64_sdiv(a,w64,2,0,1); }
+                    else { a64_udiv(a,w64,2,0,1); }
+                    if k >= 5 { a64_emit(a,if w64 { 0x9B018040 } else { 0x1B018040 }); } // msub
+                    else { a64_mov_rr(a,w64,0,2); }
+                }
+                else if k == 7 { a64_and(a, w64, 0, 0, 1); }
+                else if k == 8 { a64_orr(a, w64, 0, 0, 1); }
+                else if k == 9 { a64_eor(a, w64, 0, 0, 1); }
+                else if k == 10 { a64_lslv(a, w64, 0, 0, 1); }
+                else if k == 11 { a64_asrv(a, w64, 0, 0, 1); }
+                else if k == 12 { a64_lsrv(a, w64, 0, 0, 1); }
+                else {
+                    if k == 13 { a64_sub_rr(a,w64,1,31,1); }
+                    a64_rorv(a,w64,0,0,1);
+                }
+                a64_push_x22(a, 0);
+            } else {
+                return wtype::err_new(wtype::ErrorKind.Link,"unsupported AArch64 instruction");
+            }
+        }
+
+        a64_bind(a, epi_lbl);
+        a64_unwind(a,base,a64_slots(m,ft.start2,ft.len2));
+        a64_mov_imm64(a,15,0);
+        a64_bind(a,escape);
+        let epilogue = a.words.len*4;
+        a64_leave(a,frame_bytes);
+        a64_ret(a);
+        if debug_info {
+            guest_arm_frame(debug,first,alloc,frame_bytes as i64,epilogue,a.words.len*4,
+                m.imported_funcs+(bi as u32),body.body_span.start as i64,
+                if a.store_memory && frame_bytes > 4096 { allocated } else { 0 });
+        }
+    }
+
+    if store {
+        if tail_dispatch >= 0 {
+            a64_bind(a,tail_dispatch);
+            arm_store_tail_dispatch(a,m,store,func_lbls);
+        }
+    }
+    a64_dispatch(a,m,func_lbls,dispatch,a.traps[4]);
+    return wtype::err_ok();
+}
+
+fn a64_link_helper(a: A64Asm&, m: const wdec::Module&, funcs: const i64[:], bytes: const u8[:], numbers: bool,
+    lib: wdec::Module&, labels: i64[>..]&, trap: i64) -> wtype::Error {
+    let features = wtype::features_all_phase3_core();
+    let limits = wtype::limits_default();
+    let decoded = wdec::decode_module(bytes,features,limits,lib);
+    if !wtype::err_is_ok(decoded) { return decoded; }
+    let valid = wval::validate_for_codegen(lib,features,limits);
+    if !wtype::err_is_ok(valid) { return valid; }
+    for i in wdec::mod_total_funcs(lib) { labels.push(a64_new_label(a)); }
+    var reserve: i64 = -1;
+    var wide = false;
+    for ex in m.exports {
+        if ex.kind != wtype::ExternalKind.Func || ex.index < m.imported_funcs ||
+            wdec::mod_slice(m,ex.name) != "goose.reserve" { continue; }
+        let idx,_ = wdec::mod_func_type_idx(m,ex.index);
+        let ty = m.subtypes[idx];
+        if ty.len1 != 2 || ty.len2 != 1 { continue; }
+        let k = m.val_types[ty.start1].kind;
+        if (k == wtype::ValKind.I32 || k == wtype::ValKind.I64) &&
+            m.val_types[ty.start1+1].kind == k && m.val_types[ty.start2].kind == k {
+            reserve = funcs[ex.index];
+            wide = k == wtype::ValKind.I64;
+        }
+    }
+    for imp,i in lib.imports {
+        a64_bind(a,labels[i]);
+        if numbers { a64_number_primitive(a,wdec::mod_slice(lib,imp.name_span),trap); }
+        else { a64_primitive(a,lib,imp,reserve,wide,trap); }
+    }
+    var ignored = GuestDebug {};
+    var private_pgo = Pgo {};
+    return a64_definitions(a,lib,labels,ignored,false,private_pgo);
+}
+
+// Library and program targets have no ARM64 Store services for these
+// proposals. Match the reference admission check even on unused types.
+fn a64_gc_heap(h: wtype::HeapType) -> bool {
+    let k = h.kind;
+    return k == wtype::HeapKind.Any || k == wtype::HeapKind.Eq || k == wtype::HeapKind.I31 ||
+        k == wtype::HeapKind.Struct || k == wtype::HeapKind.Array || k == wtype::HeapKind.None ||
+        k == wtype::HeapKind.NoFunc || k == wtype::HeapKind.NoExtern || k == wtype::HeapKind.NoExn;
+}
+
+fn a64_needs_gc(m: const wdec::Module&) -> bool {
+    for group in m.type_groups { if group.explicit { return true; } }
+    for ty in m.subtypes {
+        if ty.has_super || !ty.final_ || ty.comp_kind == wtype::CompositeKind.Struct ||
+            ty.comp_kind == wtype::CompositeKind.Array { return true; }
+    }
+    for v in m.val_types {
+        if v.kind == wtype::ValKind.Ref && a64_gc_heap(v.ref_type.heap) { return true; }
+    }
+    for v in m.local_types {
+        if v.kind == wtype::ValKind.Ref && a64_gc_heap(v.ref_type.heap) { return true; }
+    }
+    for g in m.globals {
+        if g.ty.value.kind == wtype::ValKind.Ref && a64_gc_heap(g.ty.value.ref_type.heap) { return true; }
+    }
+    for table in m.tables { if a64_gc_heap(table.ty.element.heap) { return true; } }
+    for el in m.elements { if a64_gc_heap(el.ref_type.heap) { return true; } }
+    for ins in m.insns {
+        if (ins.opcode>>8) == 0xfb || (ins.opcode == 0xd0 && a64_gc_heap(wdec::heap_immediate(ins))) { return true; }
+    }
+    return false;
+}
+
+fn a64_needs_threads(m: const wdec::Module&) -> bool {
+    for mt in m.memories { if mt.shared { return true; } }
+    for ins in m.insns { if (ins.opcode>>8) == 0xfe { return true; } }
+    return false;
+}
+
+fn compile_aarch64_elf(m: const wdec::Module&, cdylib: bool, numbers: const u8[:], process: const u8[:], pgo: Pgo&, out: u8[>..]&, debug_info: bool = false, small: bool = false,
+    spectre: bool = false, platform: const u32[:] = []) -> wtype::Error {
+    var a = A64Asm { spectre: spectre, .. };
+    if platform.len != 0 {
+        a.platform_call = a64_new_label(a);
+        a64_bind(a,a.platform_call);
+        a.words.append(platform);
+    }
+    if !cdylib { a.extra_base = 8192; }
+    if cdylib { a.profile_base = 72; } // after LIB_DEPTH, before the views
+    let total_funcs: i64 = wdec::mod_total_funcs(m);
+    var func_lbls: i64[>..] = [];
+    for _ in 0..total_funcs { func_lbls.push(a64_new_label(a)); }
+    let trap_lbl = a64_new_label(a);
+    let entry_lbl = a64_new_label(a);
+
+    let landing = a64_new_label(a);
+    if cdylib {
+        for i in a.traps.len {
+            let code = a64_new_label(a);
+            a.traps[i] = code;
+            a64_bind(a,code);
+            a64_mov_imm64(a,16,i as u64);
+            a64_b(a,landing);
+        }
+        a.memory_trap = a.traps[2];
+        a64_bind(a,trap_lbl);
+        a64_b(a,a.traps[1]);
+    } else {
+        // Match the separate Linux signal diagnostic only where the
+        // reference standalone emitter uses memory32 guard pages.
+        let finish = a64_new_label(a);
+        let write = a64_new_label(a);
+        for i in a.traps.len {
+            if (i >= 1 && i <= 8) || i == 11 {
+                a.traps[i] = a64_message(a,LIBRARY_TRAPS[i-1],write);
+            } else { a.traps[i] = trap_lbl; }
+        }
+        a.memory_trap = a.traps[2];
+        if !spectre && m.memories.len != 0 && m.memories[0].index_type == wtype::IndexType.I32 &&
+            m.memories[0].page_size_log2 == 16 {
+            a.memory_trap = a64_message(a,"out of bounds memory access",write);
+        }
+        a64_bind(a,write);
+        a64_write_fd(a,2,finish);
+        a64_bind(a,finish);
+        a64_mov_imm64(a,0,1);
+        a64_syscall(a,94);
+        a64_brk(a);
+        a64_bind(a,trap_lbl);
+        a64_mov_imm64(a,0,3);
+        a64_syscall(a,94);
+        a64_brk(a);
+    }
+
+    if m.imported_funcs != (m.imports.len as u32) || m.memories.len > 65 || m.globals.len > 4096 {
+        return wtype::err_new(wtype::ErrorKind.Link,"unsupported AArch64 instance layout");
+    }
+    var roles: u8[>..] = [];
+    if cdylib {
+        let views = library_views(m,roles);
+        if !wtype::err_is_ok(views) { return views; }
+    }
+    // Validate host view declarations before checking target features.
+    if a64_needs_gc(m) {
+        return wtype::err_new(wtype::ErrorKind.Link,"aarch64: Wasm GC is only supported for StoreCdylib target");
+    }
+    if a64_needs_threads(m) {
+        return wtype::err_new(wtype::ErrorKind.Link,"aarch64: Wasm Threads / shared memory is only supported for StoreCdylib target");
+    }
+    let wide = m.memories.len > 0 && m.memories[0].index_type == wtype::IndexType.I64;
+    var lib = wdec::Module {};
+    var labels: i64[>..] = [];
+    var num = wdec::Module {};
+    var num_labels: i64[>..] = [];
+    for imp in m.imports {
+        if cdylib { break; }
+        let group = wdec::mod_slice(m,imp.module_span);
+        if number_import(group,wdec::mod_slice(m,imp.name_span)) {
+            if num_labels.len > 0 { continue; }
+            let linked = a64_link_helper(a,m,func_lbls,numbers,true,num,num_labels,trap_lbl);
+            if !wtype::err_is_ok(linked) { return linked; }
+        } else if group == "env" && labels.len == 0 {
+            let linked = a64_link_helper(a,m,func_lbls,process,false,lib,labels,trap_lbl);
+            if !wtype::err_is_ok(linked) { return linked; }
+        }
+    }
+    for imp,i in m.imports {
+        a64_bind(a,func_lbls[i]);
+        if cdylib {
+            if !a64_callback(a,m,imp,i as u32,a.traps[19],roles) {
+                return wtype::err_new(wtype::ErrorKind.Link,"unsupported AArch64 callback signature");
+            }
+            continue;
+        }
+        if num_labels.len > 0 && number_import(wdec::mod_slice(m,imp.module_span),wdec::mod_slice(m,imp.name_span)) &&
+            a64_number_call(a,m,imp,num,num_labels,trap_lbl) { continue; }
+        if labels.len > 0 && wdec::mod_slice(m,imp.module_span) == "env" &&
+            a64_process_call(a,m,imp,lib,labels,trap_lbl) { continue; }
+        if !a64_host_import(a,m,imp,wide,trap_lbl) {
+            return wtype::err_new(wtype::ErrorKind.Link,"unsupported AArch64 host import");
+        }
+    }
+
+    var debug = GuestDebug {};
+    let emitted = a64_definitions(a,m,func_lbls,debug,debug_info,pgo);
+    if !wtype::err_is_ok(emitted) { return emitted; }
+    if cdylib {
+        var sym_names: u8[>..] = [];
+        var syms: ElfSym[>..] = [];
+        if !a64_library(a,m,func_lbls,landing,roles,sym_names,syms,pgo) {
+            return wtype::err_new(wtype::ErrorKind.Link,"unsupported AArch64 library layout");
+        }
+        let frame = guest_frames(debug,a.rodata);
+        if !a64_patch(a,false,0,ELF_ARM_GAP) { return wtype::err_new(wtype::ErrorKind.ResourceLimit,"AArch64 relocation out of range"); }
+        var code_bytes: u8[>..] = [];
+        for w in a.words { binary::write_u32le(code_bytes, w); }
+        emit_cdylib_elf64(EM_AARCH64, code_bytes, a.rodata, sym_names, syms, out,false,debug.defs,frame,small);
+        return wtype::err_ok();
+    }
+
+    // Standalone Linux AArch64 _start
+    a64_bind(a, entry_lbl);
+    a64_map(a,8192+24*(m.memories.len as u64),trap_lbl);
+    a64_mov_rr(a,true,26,0);
+    a64_get_sp(a,25);
+    a64_options(a);
+    if (labels.len > 0 && !a64_private_init(a,lib,32,ARM_GLOBALS,trap_lbl)) ||
+        (num_labels.len > 0 && !a64_private_init(a,num,ARM_NUM_CTX,4096,trap_lbl)) {
+        return wtype::err_new(wtype::ErrorKind.Link,"unsupported AArch64 process layout");
+    }
+    if pgo.path.len != 0 { a64_profile_init(a,pgo,trap_lbl); }
+    if !a64_tables(a,m,trap_lbl,false) || !a64_start(a,m,func_lbls,trap_lbl) {
+        return wtype::err_new(wtype::ErrorKind.Link,"unsupported AArch64 memory or entry point");
+    }
+    if pgo.path.len != 0 { a64_profile_finish(a,pgo,26); }
+    a64_syscall(a,94);
+    a64_brk(a);
+    let frame = guest_frames(debug,a.rodata);
+    let flat_tool = platform.len != 0;
+    let gap: u64 = if flat_tool { 0 } else { ELF_ARM_GAP };
+    let pack = small && a.tls_table < 0;
+    if a.tls_table >= 0 { a.ro_refs[a.tls_table] = (align_up(a.rodata.len as u64,4096)+gap) as i64; }
+    let ro = static_ro_offset((a.words.len*4) as u64,a.rodata.len as u64,pack);
+    if !a64_patch(a,ro == ELF_PACKED_RO,0,gap) { return wtype::err_new(wtype::ErrorKind.ResourceLimit,"AArch64 relocation out of range"); }
+    var code_bytes: u8[>..] = [];
+    for w in a.words { binary::write_u32le(code_bytes, w); }
+    let _ = emit_static_elf64(EM_AARCH64, code_bytes, a.rodata, (a.labels[entry_lbl] * 4) as u64, out,debug.defs,frame,pack,0,a.tls_table >= 0,flat_tool);
+    return wtype::err_ok();
+}
+
+fn a64_message(a: A64Asm&, message: const u8[:], write: i64) -> i64 {
+    let label = a64_new_label(a);
+    a64_bind(a,label);
+    a64_rodata(a,1,message);
+    a.rodata.push('\n');
+    a64_mov_imm64(a,2,(message.len+1) as u64);
+    a64_b(a,write);
+    return label;
+}

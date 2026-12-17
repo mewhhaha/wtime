@@ -1,0 +1,27 @@
+(component
+  (core module $owner
+    (type $item (sub (struct (field (mut i32)))))
+    (type $child (sub $item (struct (field (mut i32)) (field i64))))
+    (type $box (struct (field (ref $item))))
+    (func (export "make") (param i32) (result (ref $item))
+      (struct.new $child (local.get 0) (i64.const 77)))
+    (func (export "read") (param (ref $box)) (result i32)
+      (struct.get $item 0 (struct.get $box 0 (local.get 0)))))
+  (core instance $lib (instantiate $owner))
+  (core module $command
+    (type $padding (struct (field f64)))
+    (type $item (sub (struct (field (mut i32)))))
+    (type $box (struct (field (ref $item))))
+    (import "state" "make" (func $make (param i32) (result (ref $item))))
+    (import "state" "read" (func $read (param (ref $box)) (result i32)))
+    (func (export "run") (result i32)
+      (local $v (ref null $item))
+      (local.set $v (call $make (i32.const 5)))
+      (struct.set $item 0 (local.get $v) (i32.const 17))
+      (i32.or
+        (i32.ne (call $read (struct.new $box (ref.as_non_null (local.get $v)))) (i32.const 17))
+        (ref.eq (local.get $v) (call $make (i32.const 17))))))
+  (core instance $app (instantiate $command (with "state" (instance $lib))))
+  (func $run (result (result)) (canon lift (core func $app "run")))
+  (instance $cli (export "run" (func $run)))
+  (export "wasi:cli/run@0.2.0" (instance $cli)))

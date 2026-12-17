@@ -1,0 +1,250 @@
+use wtime_aot_host::{Config, Engine, Store};
+use wtime_component::{
+    Component, ComponentFuncType, ComponentLinker, ComponentVal as V, ValType as T,
+};
+use wtime_component_host::NativeComponent;
+use wtime_component_host::NativeComponentLinker;
+
+fn main() {
+    let rt = wtime_runtime::Engine::new(wtime_runtime::Config::default()).unwrap();
+    let engine = Engine::new(&Config::new()).unwrap();
+    {
+        let bytes = std::fs::read(std::env::args_os().nth(2).unwrap()).unwrap();
+        let arg = [V::String("café".to_owned())];
+        let mut interp = wtime_runtime::Store::new(&rt);
+        let mut store = Store::new(&engine, ());
+        let guest = Component::from_binary(&bytes).unwrap();
+        let compiled = NativeComponent::from_binary(&engine, &bytes).unwrap();
+        let a = ComponentLinker::new(&rt)
+            .instantiate(&mut interp, &guest)
+            .unwrap();
+        let b = NativeComponentLinker::<()>::new(&engine)
+            .instantiate(&mut store, &compiled)
+            .unwrap();
+        assert_eq!(a.call(&mut interp, "take", &arg).unwrap(), Some(V::U32(1)));
+        assert_eq!(b.call(&mut store, "take", &arg).unwrap(), Some(V::U32(2)));
+    }
+    let mut cases = vec![
+        (
+            "one-tuple".into(),
+            T::Tuple(vec![T::F64]),
+            V::Tuple(vec![V::F64(-12.5)]),
+        ),
+        (
+            "one-record".into(),
+            T::Record(vec![("x".into(), T::U64)]),
+            V::Record(vec![("x".into(), V::U64(0xf0123456789abcde))]),
+        ),
+    ];
+    for n in [5usize, 32, 64, 65, 512, 513] {
+        let labels = (0..n).map(|i| format!("f{i}")).collect();
+        cases.push((
+            format!("flags-{n}"),
+            T::Flags(labels),
+            V::Flags(
+                (0..n.div_ceil(32))
+                    .map(|i| u32::MAX - 2 * i as u32)
+                    .collect(),
+            ),
+        ));
+    }
+    let dir = std::path::PathBuf::from(std::env::args_os().nth(1).unwrap());
+    for (name, ty, arg) in cases {
+        let bytes = std::fs::read(dir.join(format!("{name}.wasm"))).unwrap();
+        let sig = ComponentFuncType::new(vec![("x".into(), ty.clone())], Some(ty));
+        let mut raw = ComponentLinker::new(&rt);
+        let mut native = NativeComponentLinker::<()>::new(&engine);
+        raw.func("echo", sig.clone(), |_, args| Ok(Some(args[0].clone())))
+            .unwrap();
+        native
+            .func("echo", sig, |_, args| Ok(Some(args[0].clone())))
+            .unwrap();
+        let mut interp = wtime_runtime::Store::new(&rt);
+        let mut store = Store::new(&engine, ());
+        let guest = Component::from_binary(&bytes).unwrap();
+        let compiled = NativeComponent::from_binary(&engine, &bytes).unwrap();
+        let a = raw.instantiate(&mut interp, &guest).unwrap();
+        let b = native.instantiate(&mut store, &compiled).unwrap();
+        let mut expected = arg.clone();
+        if let V::Flags(words) = &mut expected {
+            match name.as_str() {
+                "flags-5" => words[0] = 31,
+                "flags-65" | "flags-513" => *words.last_mut().unwrap() = 1,
+                _ => {}
+            }
+        }
+        let x = a.call(&mut interp, "run", std::slice::from_ref(&arg));
+        let y = b.call(&mut store, "run", &[arg]);
+        assert_eq!(x.unwrap(), Some(expected.clone()), "{name} interpreter");
+        assert_eq!(y.unwrap(), Some(expected), "{name} native");
+    }
+    for (name, ty) in [
+        ("error", T::ErrorContext),
+        ("error-tuple", T::Tuple(vec![T::ErrorContext])),
+        (
+            "error-pair",
+            T::Tuple(vec![T::ErrorContext, T::ErrorContext]),
+        ),
+    ] {
+        let bytes = std::fs::read(dir.join(format!("{name}.wasm"))).unwrap();
+        let sig = ComponentFuncType::new(vec![("x".into(), ty.clone())], Some(ty));
+        let mut raw = ComponentLinker::new(&rt);
+        let mut native = NativeComponentLinker::<()>::new(&engine);
+        raw.func("echo", sig.clone(), |_, args| Ok(Some(args[0].clone())))
+            .unwrap();
+        native
+            .func("echo", sig, |_, args| Ok(Some(args[0].clone())))
+            .unwrap();
+        let mut interp = wtime_runtime::Store::new(&rt);
+        let mut store = Store::new(&engine, ());
+        let guest = Component::from_binary(&bytes).unwrap();
+        let compiled = NativeComponent::from_binary(&engine, &bytes).unwrap();
+        let a = raw.instantiate(&mut interp, &guest).unwrap();
+        let b = native.instantiate(&mut store, &compiled).unwrap();
+        macro_rules! exercise {
+            ($inst:ident, $store:ident) => {{
+                let h = $inst
+                    .async_state()
+                    .lock()
+                    .unwrap()
+                    .error_context_new("hello")
+                    .unwrap();
+                let arg = match name {
+                    "error" => V::ErrorContext(h),
+                    "error-tuple" => V::Tuple(vec![V::ErrorContext(h)]),
+                    _ => V::Tuple(vec![V::ErrorContext(h), V::ErrorContext(h)]),
+                };
+                let result = $inst.call(&mut $store, "run", &[arg]);
+                let expected = match name {
+                    "error" => V::ErrorContext(3),
+                    "error-tuple" => V::Tuple(vec![V::ErrorContext(3)]),
+                    _ => V::Tuple(vec![V::ErrorContext(4), V::ErrorContext(5)]),
+                };
+                $inst
+                    .async_state()
+                    .lock()
+                    .unwrap()
+                    .error_context_drop(h)
+                    .unwrap();
+                let out = result.unwrap().unwrap();
+                assert_eq!(out, expected);
+                let handles = match out {
+                    V::Tuple(v) => v,
+                    v => vec![v],
+                };
+                let mut table = $inst.async_state().lock().unwrap();
+                for handle in handles {
+                    let V::ErrorContext(i) = handle else { panic!() };
+                    assert_ne!(h, i);
+                    assert_eq!(table.error_context_debug_message(i).unwrap(), "hello");
+                    table.error_context_drop(i).unwrap();
+                }
+                let copies = if name == "error-pair" { 2 } else { 1 };
+                let root = table.root_instance_id();
+                assert_eq!(table.live_handles(), 3 * copies);
+                for i in 2..2 + copies {
+                    table.error_context_drop(i as u32).unwrap();
+                }
+                for i in 1..1 + 2 * copies {
+                    table.error_context_drop_in(root, i as u32).unwrap();
+                }
+                assert_eq!(table.live_handles(), 0);
+                if copies == 2 {
+                    let live = table.error_context_new("still live").unwrap();
+                    drop(table);
+                    let invalid = V::Tuple(vec![V::ErrorContext(live), V::ErrorContext(h)]);
+                    let error = $inst.call(&mut $store, "run", &[invalid]).unwrap_err();
+                    assert!(
+                        error.to_string().contains("invalid error-context handle 1"),
+                        "{error}"
+                    );
+                    let mut table = $inst.async_state().lock().unwrap();
+                    assert_eq!(table.live_handles(), 1);
+                    assert_eq!(
+                        table.error_context_debug_message(live).unwrap(),
+                        "still live"
+                    );
+                    table.error_context_drop(live).unwrap();
+                }
+            }};
+        }
+        exercise!(a, interp);
+        exercise!(b, store);
+    }
+    for (name, ty) in [
+        ("future", T::Future(Some(Box::new(T::U32)))),
+        ("stream", T::Stream(Some(Box::new(T::U32)))),
+    ] {
+        let bytes = std::fs::read(dir.join(format!("{name}.wasm"))).unwrap();
+        let sig = ComponentFuncType::new(vec![("x".into(), ty.clone())], Some(ty));
+        let mut raw = ComponentLinker::new(&rt);
+        let mut native = NativeComponentLinker::<()>::new(&engine);
+        raw.func("echo", sig.clone(), |_, args| Ok(Some(args[0].clone())))
+            .unwrap();
+        native
+            .func("echo", sig, |_, args| Ok(Some(args[0].clone())))
+            .unwrap();
+        let mut interp = wtime_runtime::Store::new(&rt);
+        let mut store = Store::new(&engine, ());
+        let guest = Component::from_binary(&bytes).unwrap();
+        let compiled = NativeComponent::from_binary(&engine, &bytes).unwrap();
+        let a = raw.instantiate(&mut interp, &guest).unwrap();
+        let b = native.instantiate(&mut store, &compiled).unwrap();
+        macro_rules! exercise {
+            ($inst:ident, $store:ident) => {{
+                let future = name == "future";
+                let (h, w) = {
+                    let mut table = $inst.async_state().lock().unwrap();
+                    if future {
+                        table.future_new(Some(T::U32))
+                    } else {
+                        table.stream_new(Some(T::U32))
+                    }
+                    .unwrap()
+                };
+                let arg = if future { V::Future(h) } else { V::Stream(h) };
+                let result = $inst.call(&mut $store, "run", std::slice::from_ref(&arg));
+                assert_eq!((h, w), (1, 2));
+                let val = result.unwrap().unwrap();
+                assert_eq!(val, if future { V::Future(4) } else { V::Stream(4) });
+                assert!($inst.call(&mut $store, "run", &[arg]).is_err());
+                let mut table = $inst.async_state().lock().unwrap();
+                if let V::Future(i) = val {
+                    assert!(table.future_drop_readable(h).is_err());
+                    table.future_drop_readable(i).unwrap();
+                    table.future_drop_writable(w).unwrap();
+                } else if let V::Stream(i) = val {
+                    assert!(table.stream_drop_readable(h).is_err());
+                    table.stream_drop_readable(i).unwrap();
+                    table.stream_drop_writable(w).unwrap();
+                } else {
+                    panic!()
+                }
+            }};
+        }
+        exercise!(a, interp);
+        exercise!(b, store);
+    }
+    for kind in ["future", "stream"] {
+        for n in ["tuple", "string", "bytes", "optional"] {
+            for delayed in 0..=1 {
+                let bytes = std::fs::read(dir.join(format!("{kind}-{n}-{delayed}.wasm"))).unwrap();
+                let mut interp = wtime_runtime::Store::new(&rt);
+                let mut store = Store::new(&engine, ());
+                let guest = Component::from_binary(&bytes).unwrap();
+                let compiled = NativeComponent::from_binary(&engine, &bytes).unwrap();
+                let a = ComponentLinker::new(&rt)
+                    .instantiate(&mut interp, &guest)
+                    .unwrap();
+                let b = NativeComponentLinker::<()>::new(&engine)
+                    .instantiate(&mut store, &compiled)
+                    .unwrap();
+                let expected = Some(V::U32(if n == "tuple" { 64 } else { 0x64636261 }));
+                for _ in 0..2 {
+                    assert_eq!(a.call(&mut interp, "run", &[]).unwrap(), expected);
+                    assert_eq!(b.call(&mut store, "run", &[]).unwrap(), expected);
+                }
+            }
+        }
+    }
+}

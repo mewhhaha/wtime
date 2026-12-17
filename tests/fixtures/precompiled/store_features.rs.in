@@ -1,0 +1,60 @@
+#[test]
+fn matching_feature_profiles() {
+    let default = Engine::new(&Config::new()).unwrap();
+    let empty = wat::parse_str("(module)").unwrap();
+    let settings: &[(&str, fn(&mut Config, bool) -> &mut Config, &str)] = &[
+        ("gc_support", Config::gc_support, "(type (struct))"),
+        ("reference_types", Config::wasm_reference_types, "(global externref (ref.null extern))"),
+        ("function_references", Config::wasm_function_references, "(type (struct))"),
+        ("gc", Config::wasm_gc, "(type (struct))"),
+        ("exceptions", Config::wasm_exceptions, "(tag)"),
+        ("threads", Config::wasm_threads, "(memory 1 1 shared)"),
+        ("shared_memory", Config::shared_memory, "(memory 1 1 shared)"),
+        ("multi_memory", Config::wasm_multi_memory, "(memory 0) (memory 0)"),
+        ("tail_call", Config::wasm_tail_call, "(func return_call 0)"),
+        ("branch_hinting", Config::wasm_branch_hinting, r#"(@custom "metadata.code.branch_hint" "\00")"#),
+        ("simd128", Config::wasm_simd, "(func (param v128))"),
+        ("relaxed_simd", Config::wasm_relaxed_simd, "(func (param v128) local.get 0 local.get 0 i8x16.relaxed_swizzle drop)"),
+        ("memory64", Config::wasm_memory64, "(memory i64 1)"),
+        ("custom_page_sizes", Config::wasm_custom_page_sizes, "(memory 1 (pagesize 1))"),
+        ("custom_descriptors", Config::wasm_custom_descriptors, "(rec (type $s (sub (descriptor $d) (struct))) (type $d (sub (describes $s) (struct))))"),
+        ("stack_switching", Config::wasm_stack_switching, "(type $f (func)) (type (cont $f))"),
+    ];
+    for &(name, set, body) in settings {
+        let engine = Engine::new(set(&mut Config::new(), false)).unwrap();
+        let image = feature_image(&empty, name).unwrap();
+        unsafe {
+            Module::deserialize(&engine, &image).unwrap_or_else(|e| panic!("{name} {e}"));
+            assert!(Module::deserialize(&default, &image).is_err(), "{name}");
+        }
+        let wasm = wat::parse_str(format!("(module {body})")).unwrap();
+        Module::new(&default, &wasm).unwrap_or_else(|e| panic!("{name} {e}"));
+        assert!(Module::new(&engine, &wasm).is_err(), "Rust accepted {name}");
+        checked_image(&default, &wasm, "none").unwrap_or_else(|e| panic!("{name} {e}"));
+        assert!(feature_image(&wasm, name).is_err(), "Goose accepted {name}");
+    }
+}
+
+#[test]
+fn explicit_levels_execute() {
+    let wasm = wat::parse_str(r#"(module
+        (type $box (struct (field i32)))
+        (func (export "leaf") (result i32) i32.const 16 i32.const 26 i32.add)
+        (func (export "boxes") (result i32)
+            (i32.add (struct.get $box 0 (struct.new $box (i32.const 19)))
+                     (struct.get $box 0 (struct.new $box (i32.const 23))))))"#).unwrap();
+    let mut sizes = vec![];
+    for level in [OptLevel::None, OptLevel::Speed, OptLevel::SpeedAndSize] {
+        let engine = Engine::new(Config::new().opt_level(level)).unwrap();
+        let image = level_image(&wasm, 0, level).unwrap();
+        let module = unsafe { Module::deserialize(&engine, &image) }.unwrap();
+        sizes.push(module.text().len());
+        let mut store = Store::new(&engine, ());
+        let instance = Linker::new(&engine).instantiate(&mut store, &module).unwrap();
+        for name in ["leaf", "boxes"] {
+            let f = instance.get_typed_func::<(), i32>(&mut store, name).unwrap();
+            assert_eq!(f.call(&mut store, ()).unwrap(), 42);
+        }
+    }
+    assert!(sizes[0] > sizes[1] && sizes[1] > sizes[2], "{sizes:?}");
+}

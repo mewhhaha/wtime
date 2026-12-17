@@ -1,0 +1,395 @@
+// Shared library bridge. Guest code runs in the safe p0 crate.
+// Only this bridge works with host pointers, OS threads and floating point state.
+use std::alloc::{Layout, alloc_zeroed, dealloc};
+use std::ffi::c_void;
+use std::ptr;
+use std::sync::{Arc, Mutex, MutexGuard};
+
+type Host = extern "C" fn(*mut c_void, *mut Active, u32, u64, u64, *mut u64) -> i32;
+
+struct Allocation {
+    addr: usize,
+    layout: Layout,
+    access: Mutex<()>,
+}
+impl Drop for Allocation {
+    fn drop(&mut self) {
+        unsafe {
+            dealloc(self.addr as *mut u8, self.layout);
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct View {
+    addr: usize,
+    len: usize,
+    bound: bool,
+}
+impl View {
+    #[inline(always)]
+    fn span(self, start: u64, n: u64) -> R<*mut u8> {
+        let offset = checked_range(start, n, self.len as u64)?;
+        Ok((self.addr as *mut u8).wrapping_add(offset))
+    }
+}
+#[derive(Clone)]
+struct State {
+    views: Vec<View>,
+    globals: Vec<V>,
+    tables: Vec<Vec<u64>>,
+    sizes: Vec<u64>,
+    max: u64,
+    depth: usize,
+}
+impl State {
+    fn writable(&self) -> bool {
+        self.views
+            .iter()
+            .zip(ROLES)
+            .any(|(m, r)| m.bound && *r == 2)
+    }
+    fn grow(&mut self, pages: u64) -> u64 {
+        let old = self.views[0].len as u64 >> 16;
+        if pages > self.max - old {
+            return u64::MAX;
+        }
+        self.views[0].len += (pages as usize) << 16;
+        old
+    }
+}
+pub struct Handle {
+    allocation: Arc<Allocation>,
+    inner: Mutex<State>,
+    user: usize,
+    callback: Option<Host>,
+}
+impl Handle {
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.inner.lock().unwrap()
+    }
+    fn busy(&self) -> bool {
+        self.state().depth != 0
+    }
+}
+#[repr(C)]
+pub struct Active {
+    handle: *const Handle,
+    memory: *mut u8,
+}
+
+#[cfg(target_os = "linux")]
+unsafe extern "C" {
+    fn pthread_self() -> usize;
+    fn pthread_getattr_np(id: usize, attr: *mut c_void) -> i32;
+    fn pthread_attr_getstack(attr: *const c_void, base: *mut usize, size: *mut usize) -> i32;
+    fn pthread_attr_destroy(attr: *mut c_void) -> i32;
+}
+#[cfg(target_os = "linux")]
+fn stack_bounds() -> Option<(usize, usize)> {
+    // Opaque storage aligned for pthread_attr_t on Linux x86_64 and aarch64.
+    let mut buffer = [0u128; 16];
+    let attr = buffer.as_mut_ptr().cast();
+    let (mut base, mut size) = (0, 0usize);
+    unsafe {
+        if pthread_getattr_np(pthread_self(), attr) != 0 {
+            return None;
+        }
+        let rc = pthread_attr_getstack(attr, &mut base, &mut size);
+        pthread_attr_destroy(attr);
+        if rc != 0 {
+            return None;
+        }
+    }
+    Some((base, size))
+}
+#[cfg(target_os = "macos")]
+fn stack_bounds() -> Option<(usize, usize)> {
+    unsafe extern "C" {
+        fn pthread_self() -> usize;
+        fn pthread_get_stackaddr_np(thread: usize) -> usize;
+        fn pthread_get_stacksize_np(thread: usize) -> usize;
+    }
+    unsafe {
+        let thread = pthread_self();
+        let size = pthread_get_stacksize_np(thread);
+        Some((pthread_get_stackaddr_np(thread).checked_sub(size)?, size))
+    }
+}
+#[cfg(target_os = "windows")]
+fn stack_bounds() -> Option<(usize, usize)> {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentThreadStackLimits(low: *mut usize, high: *mut usize);
+    }
+    let (mut low, mut high) = (0, 0usize);
+    unsafe { GetCurrentThreadStackLimits(&mut low, &mut high); }
+    Some((low, high.checked_sub(low)?))
+}
+#[inline(never)]
+fn stack_floor() -> usize {
+    let probe = 0u8;
+    let sp = &probe as *const u8 as usize;
+    // Linux pthread_getattr_np can parse /proc/self/maps on every
+    // entry. Cache only the bounds for this thread, and re-check the
+    // actual stack pointer and guest budget on every invocation.
+    #[cfg(target_os = "linux")]
+    thread_local! {
+        static BOUNDS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+    }
+    #[cfg(target_os = "linux")]
+    let cached = BOUNDS.with(|b| b.get());
+    #[cfg(not(target_os = "linux"))]
+    let cached = (0, 0);
+    let (base, size) = if sp >= cached.0 && sp - cached.0 < cached.1 {
+        cached
+    } else {
+        let Some((base, size)) = stack_bounds() else { return usize::MAX };
+        if sp < base || sp - base >= size { return usize::MAX; }
+        #[cfg(target_os = "linux")]
+        BOUNDS.with(|b| b.set((base, size)));
+        (base, size)
+    };
+    let headroom = if size < 262144 { size / 2 } else { 131072 };
+    (base + headroom).max(sp.saturating_sub(8388608))
+}
+#[cfg(target_arch = "x86_64")]
+fn fp_get() -> u64 {
+    let mut mode = 0u32;
+    unsafe {
+        std::arch::asm!("stmxcsr [{}]",in(reg) &mut mode,options(nostack));
+    }
+    mode as u64
+}
+#[cfg(target_arch = "x86_64")]
+fn fp_set(mode: u64) {
+    let bits = mode as u32;
+    unsafe {
+        std::arch::asm!("ldmxcsr [{}]",in(reg) &bits,options(nostack));
+    }
+}
+#[cfg(target_arch = "x86_64")]
+const GUEST_FP: u64 = 0x1f80;
+#[cfg(target_arch = "aarch64")]
+fn fp_get() -> u64 {
+    let mode: u64;
+    unsafe {
+        std::arch::asm!("mrs {}, fpcr",out(reg) mode,options(nostack));
+    }
+    mode
+}
+#[cfg(target_arch = "aarch64")]
+fn fp_set(mode: u64) {
+    unsafe {
+        std::arch::asm!("msr fpcr, {}",in(reg) mode,options(nostack));
+    }
+}
+#[cfg(target_arch = "aarch64")]
+const GUEST_FP: u64 = 0;
+
+struct Call<'a> {
+    h: &'a Handle,
+    state: Option<MutexGuard<'a, State>>,
+    worker: bool,
+    floor: usize,
+    host_fp: u64,
+}
+impl Call<'_> {
+    fn state(&self) -> &State { self.state.as_deref().unwrap() }
+    fn state_mut(&mut self) -> &mut State { self.state.as_deref_mut().unwrap() }
+
+    // Only pure workers may access one allocation concurrently. The
+    // parent is suspended for the entire synchronous worker callback.
+    fn memory_guard(&self) -> Option<MutexGuard<'_, ()>> {
+        self.worker.then(|| self.h.allocation.access.lock().unwrap())
+    }
+}
+impl Guest for Call<'_> {
+    fn room(&self, bytes: usize) -> bool {
+        let marker = 0u8;
+        (&marker as *const u8 as usize).saturating_sub(self.floor) > bytes + 2048
+    }
+    fn global(&self, i: usize) -> V {
+        self.state().globals[i]
+    }
+    fn set_global(&mut self, i: usize, x: V) {
+        self.state_mut().globals[i] = x;
+    }
+    fn size(&self, i: usize) -> u64 {
+        (self.state().views[i].len >> 16) as u64
+    }
+    fn grow(&mut self, pages: u64) -> u64 {
+        self.state_mut().grow(pages)
+    }
+    #[inline(always)]
+    fn load(&self, i: usize, pos: u64, n: usize) -> R<V> {
+        let p = self.state().views[i].span(pos, n as u64)?;
+        let mut bytes = [0u8; 16];
+        let _access = self.memory_guard();
+        unsafe {
+            ptr::copy_nonoverlapping(p, bytes.as_mut_ptr(), n);
+        }
+        Ok(V::from_le_bytes(bytes))
+    }
+    #[inline(always)]
+    fn store(&mut self, i: usize, pos: u64, n: usize, x: V) -> R<()> {
+        let p = self.state().views[i].span(pos, n as u64)?;
+        let _access = self.memory_guard();
+        unsafe {
+            ptr::copy_nonoverlapping(x.to_le_bytes().as_ptr(), p, n);
+        }
+        Ok(())
+    }
+    fn copy(&mut self, d: usize, s: usize, to: u64, from: u64, n: u64) -> R<()> {
+        let st = self.state();
+        let dst = st.views[d].span(to, n)?;
+        let src = st.views[s].span(from, n)?;
+        let _access = self.memory_guard();
+        if n > 0 {
+            unsafe {
+                ptr::copy(src, dst, n as usize);
+            }
+        }
+        Ok(())
+    }
+    fn fill(&mut self, d: usize, to: u64, b: u8, n: u64) -> R<()> {
+        let dst = self.state().views[d].span(to, n)?;
+        let _access = self.memory_guard();
+        if n > 0 {
+            unsafe {
+                ptr::write_bytes(dst, b, n as usize);
+            }
+        }
+        Ok(())
+    }
+    fn data(&mut self, i: usize, to: u64, from: u64, n: u64) -> R<()> {
+        let st = self.state();
+        let dst = st.views[0].span(to, n)?;
+        let start = checked_range(from, n, st.sizes[i])?;
+        let _access = self.memory_guard();
+        unsafe {
+            ptr::copy_nonoverlapping(DATA[i].as_ptr().add(start), dst, n as usize);
+        }
+        Ok(())
+    }
+    fn drop_data(&mut self, i: usize) {
+        self.state_mut().sizes[i] = 0;
+    }
+    fn table_get(&self, t: usize, i: u64) -> R<u64> {
+        self.state().tables[t].get(i as usize).copied().ok_or(3)
+    }
+    fn table_set(&mut self, t: usize, i: u64, x: u64) -> R<()> {
+        *self.state_mut().tables[t].get_mut(i as usize).ok_or(3u8)? = x;
+        Ok(())
+    }
+    fn table_size(&self, t: usize) -> u64 {
+        self.state().tables[t].len() as u64
+    }
+    fn import(&mut self, i: usize, a: &mut [V]) -> R<()> {
+        let cb = self.h.callback.ok_or(19u8)?;
+        let desc = &IMPORTS[i];
+        if desc.parallel && self.state().writable() {
+            return Err(19);
+        }
+        let mut ac = Active {
+            handle: self.h,
+            memory: self.h.allocation.addr as *mut u8,
+        };
+        let tok = if desc.token { a[0] as u64 } else { 0 };
+        let arg = if desc.arg {
+            a[desc.token as usize] as u64
+        } else {
+            0
+        };
+        let mut out = 0u64;
+        // Never hold the memory or state lock across a host callback.
+        drop(self.state.take());
+        fp_set(self.host_fp);
+        let rc = cb(
+            self.h.user as *mut c_void,
+            &mut ac,
+            i as u32,
+            tok,
+            arg,
+            &mut out,
+        );
+        fp_set(GUEST_FP);
+        self.state = Some(self.h.state());
+        if rc != 0 {
+            return Err(19);
+        }
+        if desc.result {
+            a[0] = if desc.narrow {
+                out as u32 as V
+            } else {
+                out as V
+            };
+        }
+        Ok(())
+    }
+}
+
+fn invoke(h: &Handle, run: Func, args: &mut [V]) -> R<()> {
+    let mut st = h.state();
+    if st.depth > 16 {
+        return Err(8);
+    }
+    st.depth += 1;
+    let mut call = Call {
+        h,
+        state: Some(st),
+        worker: !WORKERS.is_empty() && Arc::strong_count(&h.allocation) > 1,
+        floor: stack_floor(),
+        host_fp: fp_get(),
+    };
+    fp_set(GUEST_FP);
+    let r = run(&mut call, args);
+    fp_set(call.host_fp);
+    call.state_mut().depth -= 1;
+    r
+}
+
+fn instantiate(user: *mut c_void, cb: Option<Host>, limit: u64) -> R<Box<Handle>> {
+    let limit = if limit == 0 { 1048576 } else { limit };
+    if MIN_PAGES > limit {
+        return Err(11);
+    }
+    let max = limit.min(MAX_PAGES);
+    let size = max.checked_mul(65536).ok_or(10u8)?.max(1) as usize;
+    let layout = Layout::from_size_align(size, 16).map_err(|_| 10u8)?;
+    let ptr = unsafe { alloc_zeroed(layout) };
+    if ptr.is_null() {
+        return Err(12);
+    }
+    let allocation = Arc::new(Allocation {
+        addr: ptr as usize,
+        layout,
+        access: Mutex::new(()),
+    });
+    let mut views = slots::<View>(ROLES.len())?;
+    views[0] = View {
+        addr: ptr as usize,
+        len: (MIN_PAGES << 16) as usize,
+        bound: true,
+    };
+    let mut tables = Vec::new();
+    for &n in TABLES {
+        tables.push(slots::<u64>(n)?);
+    }
+    let state = State {
+        views,
+        globals: slots(NGLOBALS)?,
+        tables,
+        sizes: DATA.iter().map(|d| d.len() as u64).collect(),
+        max,
+        depth: 0,
+    };
+    let h = Box::new(Handle {
+        allocation,
+        inner: Mutex::new(state),
+        user: user as usize,
+        callback: cb,
+    });
+    invoke(&h, |ctx, args| initialize(ctx, args), &mut [])?;
+    Ok(h)
+}

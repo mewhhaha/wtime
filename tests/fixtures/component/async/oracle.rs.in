@@ -1,0 +1,254 @@
+// Reference-only comparison for the additional guests in test_component_async.goose.
+// Link directly to the checkout supplied to check_precompiled.py.
+use std::future::Future;
+use std::task::{Context, Poll, Waker};
+use wtime_aot_host::{Config, Engine, Store};
+use wtime_component_host::{
+    AsyncComponentRuntime, ComponentErrorKind, ComponentVal, NativeComponent,
+    NativeComponentLinker, ValType, component_error_kind,
+};
+
+fn task_resolutions(bytes: &[u8], cancel: bool) {
+    let guest = wtime_component::Component::from_binary(bytes).unwrap();
+    let runtime = wtime_runtime::Engine::new(wtime_runtime::Config::default()).unwrap();
+    let mut interpreter = wtime_runtime::Store::new(&runtime);
+    let raw = wtime_component::ComponentLinker::new(&runtime)
+        .instantiate(&mut interpreter, &guest)
+        .unwrap();
+
+    let engine = Engine::new(&Config::new()).unwrap();
+    let component = NativeComponent::from_binary(&engine, bytes).unwrap();
+    let linker = NativeComponentLinker::<()>::new(&engine);
+    let mut store = Store::new(&engine, ());
+    let native = linker.instantiate(&mut store, &component).unwrap();
+    let rt = AsyncComponentRuntime::new();
+    for name in ["missing", "double-ret", "ok-void"] {
+        let expected = match (name, cancel) {
+            ("missing", _) => {
+                "async lifted function exited without calling task.return or task.cancel"
+            }
+            ("double-ret", false) => {
+                "canon task.return called more than once for the active async task"
+            }
+            ("double-ret", true) => {
+                "canon task.cancel called after task already returned or cancelled"
+            }
+            (_, true) => "async lifted task was cancelled via task.cancel",
+            (_, false) => "",
+        };
+        let result = raw.call(&mut interpreter, name, &[]);
+        if expected.is_empty() {
+            assert_eq!(result.unwrap(), None);
+        } else {
+            let error = result.unwrap_err();
+            let kind = if name == "double-ret" {
+                ComponentErrorKind::Runtime
+            } else {
+                ComponentErrorKind::CanonicalAbi
+            };
+            assert_eq!(error.kind, kind);
+            assert_eq!(error.message, expected);
+        }
+        for result in [
+            native.call(&mut store, name, &[]),
+            rt.block_on(native.call_async(&mut store, name, &[])),
+        ] {
+            if expected.is_empty() {
+                assert_eq!(result.unwrap(), None);
+            } else {
+                let error = result.unwrap_err();
+                assert_eq!(
+                    component_error_kind(&error),
+                    Some(ComponentErrorKind::CanonicalAbi)
+                );
+                assert_eq!(
+                    error.to_string().lines().next().unwrap(),
+                    format!("CanonicalAbi: {expected}")
+                );
+            }
+        }
+    }
+}
+
+fn delayed_callback(bytes: &[u8]) {
+    let engine = Engine::new(&Config::new()).unwrap();
+    let component = NativeComponent::from_binary(&engine, bytes).unwrap();
+    let linker = NativeComponentLinker::<()>::new(&engine);
+    let mut store = Store::new(&engine, ());
+    let inst = linker.instantiate(&mut store, &component).unwrap();
+    let mut cx = Context::from_waker(Waker::noop());
+    for delay in [0, 2] {
+        let (reader, writer) = inst
+            .async_state()
+            .lock()
+            .unwrap()
+            .future_new(Some(ValType::U32))
+            .unwrap();
+        let args = [ComponentVal::Future(reader)];
+        let mut call = Box::pin(inst.call_async(&mut store, "run-cb", &args));
+        for _ in 0..=delay {
+            assert!(call.as_mut().poll(&mut cx).is_pending());
+        }
+        {
+            let mut table = inst.async_state().lock().unwrap();
+            table
+                .future_write(writer, Some(ComponentVal::U32(9876)))
+                .unwrap();
+            table.future_drop_writable(writer).unwrap();
+        }
+        let Poll::Ready(result) = call.as_mut().poll(&mut cx) else {
+            panic!("callback remained parked after delivery");
+        };
+        assert_eq!(result.unwrap(), Some(ComponentVal::U32(9880)));
+        assert_eq!(inst.async_state().lock().unwrap().live_handles(), 0);
+    }
+}
+
+fn streams() {
+    use wtime_component::{Component, ComponentFuncType, ComponentLinker};
+    let rt = wtime_runtime::Engine::new(wtime_runtime::Config::default()).unwrap();
+    let engine = Engine::new(&Config::new()).unwrap();
+    let mut raw = ComponentLinker::new(&rt);
+    let mut native = NativeComponentLinker::<()>::new(&engine);
+    let add = ComponentFuncType::new_async(
+        vec![("a".into(), ValType::U32), ("b".into(), ValType::U32)],
+        Some(ValType::U32),
+    );
+    let sum = |args: &[ComponentVal]| {
+        let [ComponentVal::U32(a), ComponentVal::U32(b)] = args else {
+            unreachable!()
+        };
+        Some(ComponentVal::U32(a + b))
+    };
+    raw.func("host-add", add.clone(), move |_, args| Ok(sum(args)))
+        .unwrap();
+    native
+        .func("host-add", add, move |_, args| Ok(sum(args)))
+        .unwrap();
+    let paths = std::env::args_os().skip(1).collect::<Vec<_>>();
+    let sums = [62, 63, 69, 62 + 0x7fc00000, 62 + 0x7ff80000, 0];
+    assert_eq!(paths.len(), sums.len());
+    for (path, sum) in paths.iter().zip(sums) {
+        let bytes = std::fs::read(path).unwrap();
+        let mut interp = wtime_runtime::Store::new(&rt);
+        let mut store = Store::new(&engine, ());
+        let guest = Component::from_binary(&bytes).unwrap();
+        let compiled = NativeComponent::from_binary(&engine, &bytes).unwrap();
+        let a = raw.instantiate(&mut interp, &guest).unwrap();
+        let b = native.instantiate(&mut store, &compiled).unwrap();
+        let arg = [ComponentVal::U32(20)];
+        let x = a.call(&mut interp, "run-async", &arg);
+        let y = b.call(&mut store, "run-async", &arg);
+        if sum == 0 {
+            let msg = "invalid Unicode scalar value 0xffffffff for char";
+            let err = x.unwrap_err();
+            assert_eq!(err.kind, ComponentErrorKind::Runtime);
+            assert_eq!(err.message, msg);
+            let err = y.unwrap_err();
+            assert_eq!(
+                component_error_kind(&err),
+                Some(ComponentErrorKind::CanonicalAbi)
+            );
+            assert_eq!(
+                err.to_string().lines().next().unwrap(),
+                format!("CanonicalAbi: {msg}")
+            );
+        } else {
+            let expected = Some(ComponentVal::U32(sum));
+            assert_eq!(x.unwrap(), expected);
+            assert_eq!(y.unwrap(), expected);
+            assert_eq!(a.async_state().lock().unwrap().live_handles(), 0);
+            assert_eq!(b.async_state().lock().unwrap().live_handles(), 0);
+        }
+        assert_eq!(a.async_state().lock().unwrap().buffered_items(), 0);
+        assert_eq!(b.async_state().lock().unwrap().buffered_items(), 0);
+    }
+    println!("Rust matched six stream guests in the interpreter and native host");
+}
+
+fn import_errors() {
+    use wtime_component::{Component, ComponentFuncType, ComponentLinker};
+    let rt = wtime_runtime::Engine::new(wtime_runtime::Config::default()).unwrap();
+    let engine = Engine::new(&Config::new()).unwrap();
+    let add = ComponentFuncType::new(
+        vec![("a".into(), ValType::U32), ("b".into(), ValType::U32)],
+        Some(ValType::U32),
+    );
+    for (name, bytes, ty) in [
+        ("host-add", include_bytes!("builtins.wasm").as_slice(), add),
+        ("ping", include_bytes!("interp-ping.wasm").as_slice(), ComponentFuncType::new(vec![], None)),
+    ] {
+        let mut raw = ComponentLinker::new(&rt);
+        let mut native = NativeComponentLinker::<()>::new(&engine);
+        raw.func(name, ty.clone(), |_, _| unreachable!()).unwrap();
+        native.func(name, ty.clone(), |_, _| unreachable!()).unwrap();
+        let guest = Component::from_binary(bytes).unwrap();
+        let compiled = NativeComponent::from_binary(&engine, bytes).unwrap();
+        let mut interp = wtime_runtime::Store::new(&rt);
+        let mut store = Store::new(&engine, ());
+        let err = raw.instantiate(&mut interp, &guest).unwrap_err();
+        let other = native.instantiate(&mut store, &compiled).err().unwrap();
+        assert_eq!(err.kind, ComponentErrorKind::Link);
+        assert_eq!(component_error_kind(&other), Some(ComponentErrorKind::Link));
+        let expected = ComponentFuncType::new_async(ty.params.clone(), ty.result.clone());
+        let message = format!(
+            "function import '{name}' type mismatch: host provides {ty:?}, component expects {expected:?}"
+        );
+        assert_eq!(err.message, message);
+        assert_eq!(other.to_string(), format!("Link: {message}"));
+    }
+    println!("Rust matched both async import diagnostics in the interpreter and native host");
+}
+
+// Exercise the reference state table separately from the native guest
+// fixtures. Each scope has its own handle space, including after reuse.
+fn scoped_children_and_streams() {
+    use wtime_component::{AsyncResultCode, AsyncStateTable};
+    let mut t = AsyncStateTable::new(32, 8);
+    let [a, b, c, d] = std::array::from_fn(|_| t.new_instance());
+    let slow = t.subtask_new_in(a).unwrap();
+    let fast = t.subtask_new_in(b).unwrap();
+    let cancel = t.subtask_new_in(c).unwrap();
+    assert_eq!((slow, fast), (cancel, cancel));
+    t.subtask_start_in(a, slow).unwrap();
+    assert_eq!(t.subtask_cancel_in(c, cancel).unwrap(), 3);
+    t.subtask_drop_in(c, cancel).unwrap();
+    let late = t.subtask_new_in(d).unwrap();
+    assert_eq!(late, cancel);
+    let tuple = |s: &str| Some(ComponentVal::Tuple(vec![ComponentVal::String(s.into())]));
+    for (scope, handle, label) in [(b, fast, "fast"), (d, late, "late"), (a, slow, "slow")] {
+        if scope != a { t.subtask_start_in(scope, handle).unwrap(); }
+        t.subtask_complete_in(scope, handle, tuple(label)).unwrap();
+    }
+    t.subtask_drop_in(b, fast).unwrap();
+    for (scope, handle, label) in [(a, slow, "slow"), (d, late, "late")] {
+        assert_eq!(t.subtask_take_result_in(scope, handle).unwrap(), tuple(label));
+        assert_eq!(t.subtask_take_result_in(scope, handle).unwrap(), None);
+        t.subtask_drop_in(scope, handle).unwrap();
+    }
+
+    let context = t.error_context_new("queued").unwrap();
+    let pair = ComponentVal::Tuple(vec![ComponentVal::ErrorContext(context); 2]);
+    let ty = ValType::Tuple(vec![ValType::ErrorContext; 2]);
+    let (reader, writer) = t.stream_new_with_capacity(Some(ty), 2).unwrap();
+    assert_eq!(t.stream_write(writer, vec![pair.clone(); 2]).unwrap(), 32);
+    assert_eq!(t.stream_write(writer, vec![pair.clone()]).unwrap(), AsyncResultCode::BLOCKED);
+    assert_eq!(t.stream_cancel_write_with_items(writer).unwrap(), (2, vec![pair.clone()]));
+    assert_eq!(t.stream_read(reader, 1).unwrap(), (16, vec![pair.clone()]));
+    t.stream_drop_readable(reader).unwrap();
+    t.stream_drop_writable(writer).unwrap();
+    assert_eq!(t.error_context_debug_message(context).unwrap(), "queued");
+    t.error_context_drop(context).unwrap();
+    assert_eq!(t.buffered_items(), 0);
+}
+
+fn main() {
+    scoped_children_and_streams();
+    import_errors();
+    streams();
+    task_resolutions(include_bytes!("task-void.wasm"), false);
+    task_resolutions(include_bytes!("task-cancel.wasm"), true);
+    delayed_callback(include_bytes!("callback-wait.wasm"));
+    delayed_callback(include_bytes!("callback-yield.wasm"));
+    println!("Rust matched 18 task resolutions and four delayed callbacks");
+}

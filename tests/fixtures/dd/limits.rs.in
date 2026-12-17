@@ -1,0 +1,35 @@
+#[test]
+fn worker_memory_budget_and_restore() {
+    use dd_v8::{PureWasmInstance, PureWasmModule, PureWasmRequest};
+    let module = PureWasmModule::compile(include_bytes!("fetch.wasm")).unwrap();
+    let new = |limit| PureWasmInstance::new(module.clone(), limit, None);
+    let grow = |guest: &mut PureWasmInstance| {
+        let response = guest
+            .invoke(
+                PureWasmRequest {
+                    method: "GROW",
+                    url: "http://worker/",
+                    headers: &[],
+                    body: &[],
+                },
+                42,
+                1024,
+            )
+            .unwrap();
+        i32::from_le_bytes(response.body.try_into().unwrap())
+    };
+    const PAGE: usize = 65536;
+    assert!(new(PAGE - 1).is_err());
+    let mut guest = new(3 * PAGE - 1).unwrap();
+    assert_eq!(grow(&mut guest), 1);
+    assert_eq!(grow(&mut guest), -1);
+    let snapshot = guest.hibernate().unwrap();
+    assert!(PureWasmInstance::wake(module.clone(), PAGE, None, &snapshot).is_err());
+    let mut restored = PureWasmInstance::wake(module.clone(), 3 * PAGE, None, &snapshot).unwrap();
+    assert_eq!(grow(&mut restored), 2);
+    assert_eq!(grow(&mut restored), -1);
+    let mut default = new(0).unwrap();
+    for previous in [1, 2, 3, -1] {
+        assert_eq!(grow(&mut default), previous);
+    }
+}

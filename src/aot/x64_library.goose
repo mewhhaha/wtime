@@ -1,0 +1,898 @@
+namespace waot;
+
+import types.types;
+import decode.module;
+import aot.elf;
+import aot.library;
+import aot.native_exceptions;
+import aot.x64_asm;
+import aot.x64_host;
+import aot.store_calls;
+import aot.pgo;
+import aot.x64_pgo;
+import aot.x64_tables;
+
+// SysV Library Protocol v1. The first 128 bytes of each mapping are the
+// existing R15 context, followed by globals, drop flags and a guest stack.
+// The lazy direct wrappers have their own context with a null host frame.
+let XL_LIMIT: i32 = 16;
+let XL_MEMORY: i32 = 32;
+let XL_LENGTH: i32 = 40;
+let XL_USER: i32 = 56;
+let XL_CALLBACK: i32 = 64;
+let XL_HOST_SP: i32 = 72;
+let XL_STATE: i32 = 80; // 0 idle, 1 guest executing, 2 host callback
+let XL_FLOOR: i32 = 88;
+let XL_DEPTH: i32 = 96;
+let XL_RESERVED: i32 = 104;
+let XL_WORKER_LEN: i32 = 112;
+let XL_CONTEXT: i32 = 16384;
+let XL_STACK_BASE: i32 = XL_CONTEXT+4096;
+let XL_STACK_SIZE: i32 = 8388608;
+let XL_STACK_TOP: i32 = XL_STACK_BASE+XL_STACK_SIZE;
+
+fn xl_symbol(a: X64Asm&, names: u8[>..]&, syms: ElfSym[>..]&, name: const u8[:]) {
+    let pos = a.code.len as u64;
+    if syms.len > 0 { syms[syms.len-1].size = pos-syms[syms.len-1].code_off; }
+    syms.push(ElfSym { name_start: names.len, name_len: name.len, code_off: pos, .. });
+    names.append(name);
+}
+
+fn xl_status(a: X64Asm&, code: u32) {
+    x64_mov_ri32(a,RAX,code);
+    x64_ret(a);
+}
+
+fn xl_zero(a: X64Asm&, reg: u8, target: i64) {
+    x64_test_rr(a,true,reg,reg);
+    x64_jcc(a,CC_E,target);
+}
+
+fn xl_optional(a: X64Asm&, ptr: u8, src: u8, width: u8) {
+    let skip = x64_new_label(a);
+    xl_zero(a,ptr,skip);
+    if width == 1 {
+        x64_rex_byte(a,false,src,0,ptr);
+        a.code.push(0x88);
+        x64_modrm_disp(a,src,ptr,0);
+    } else { x64_mov_mr(a,width == 8,ptr,0,src); }
+    x64_bind(a,skip);
+}
+
+fn xl_string(a: X64Asm&, ptr: u8, length: u8, bytes: const u8[:]) {
+    let offset = x64_add_rodata(a,bytes);
+    x64_lea_rip(a,RAX,2,offset);
+    xl_optional(a,ptr,RAX,8);
+    x64_mov_ri32(a,RAX,bytes.len as u32);
+    xl_optional(a,length,RAX,8);
+}
+
+fn xl_metadata(a: X64Asm&, m: const wdec::Module&, names: u8[>..]&, syms: ElfSym[>..]&) {
+    xl_symbol(a,names,syms,"wtime_aot_abi_version");
+    xl_status(a,1);
+    xl_symbol(a,names,syms,"wtime_aot_import_count");
+    xl_status(a,m.imported_funcs);
+    xl_symbol(a,names,syms,"wtime_aot_import_name");
+    for imp,i in m.imports {
+        let next = x64_new_label(a);
+        x64_cmp_ri(a,false,RDI,i as i32);
+        x64_jcc(a,CC_NE,next);
+        xl_string(a,RSI,RDX,wdec::mod_slice(m,imp.module_span));
+        xl_string(a,RCX,R8,wdec::mod_slice(m,imp.name_span));
+        xl_status(a,0);
+        x64_bind(a,next);
+    }
+    xl_status(a,1);
+    xl_symbol(a,names,syms,"wtime_aot_trap_message");
+    x64_movzx_r8(a,RDI,RDI);
+    for msg,i in LIBRARY_TRAPS {
+        let next = x64_new_label(a);
+        x64_cmp_ri(a,false,RDI,(i+1) as i32);
+        x64_jcc(a,CC_NE,next);
+        xl_string(a,RSI,RDX,msg);
+        xl_status(a,0);
+        x64_bind(a,next);
+    }
+    xl_status(a,1);
+}
+
+// Compare RSI[0..RDX], restoring every argument before the next candidate.
+fn xl_match(a: X64Asm&, name: const u8[:], miss: i64) {
+    x64_cmp_ri(a,true,RDX,name.len as i32);
+    x64_jcc(a,CC_NE,miss);
+    if name.len == 0 { return; }
+    xl_zero(a,RSI,miss);
+    x64_push(a,RDI); x64_push(a,RSI); x64_push(a,RCX);
+    let offset = x64_add_rodata(a,name);
+    x64_lea_rip(a,RDI,2,offset);
+    x64_mov_rr(a,true,RCX,RDX);
+    a.code.append([0xf3,0xa6]); // repe cmpsb
+    x64_pop(a,RCX); x64_pop(a,RSI); x64_pop(a,RDI);
+    x64_jcc(a,CC_NE,miss);
+}
+
+fn xl_handle(a: X64Asm&, active: bool, fail: i64) {
+    xl_zero(a,RDI,fail);
+    if active {
+        x64_mov_rr(a,true,R10,RDI);
+        x64_mov_rm(a,true,RDI,R10,0);
+        xl_zero(a,RDI,fail);
+    }
+    x64_mov_rm(a,true,RAX,RDI,XL_STATE);
+    x64_cmp_ri(a,true,RAX,if active { 2 } else { 0 });
+    x64_jcc(a,CC_NE,fail);
+}
+
+fn xl_global(a: X64Asm&, m: const wdec::Module&, active: bool, set: bool) {
+    let fail = x64_new_label(a);
+    xl_handle(a,active,fail);
+    for ex in m.exports {
+        if ex.kind != wtype::ExternalKind.Global { continue; }
+        let ty = m.globals[ex.index].ty;
+        let k = ty.value.kind;
+        if (set && !ty.mutable) || k == wtype::ValKind.V128 { continue; }
+        let miss = x64_new_label(a);
+        xl_match(a,wdec::mod_slice(m,ex.name),miss);
+        let off = 128+8*(ex.index as i32);
+        if set {
+            if library_narrow(k) { x64_mov_rr(a,false,RCX,RCX); }
+            x64_mov_mr(a,true,RDI,off,RCX);
+        } else {
+            x64_mov_rm(a,!library_narrow(k),RAX,RDI,off);
+            xl_optional(a,RCX,RAX,8);
+            x64_mov_ri32(a,RAX,if k == wtype::ValKind.I32 { 0 } else if k == wtype::ValKind.I64 { 1 }
+                else if k == wtype::ValKind.F32 { 2 } else if k == wtype::ValKind.F64 { 3 } else { 4 });
+            xl_optional(a,R8,RAX,1);
+        }
+        xl_status(a,0);
+        x64_bind(a,miss);
+    }
+    x64_bind(a,fail);
+    xl_status(a,1);
+}
+
+fn xl_memory(a: X64Asm&, active: bool) {
+    let out = x64_new_label(a);
+    x64_mov_ri32(a,RCX,0);
+    x64_mov_ri32(a,R8,0);
+    xl_handle(a,active,out);
+    x64_mov_rm(a,true,RCX,RDI,XL_MEMORY);
+    x64_mov_rm(a,true,R8,RDI,XL_LENGTH);
+    x64_bind(a,out);
+    xl_optional(a,RSI,RCX,8);
+    xl_optional(a,RDX,R8,8);
+    x64_ret(a);
+}
+
+fn xl_grow(a: X64Asm&, m: const wdec::Module&, guards: bool) {
+    let fail = x64_new_label(a);
+    if m.memories.len > 0 {
+        xl_handle(a,false,fail);
+        x64_mov_rm(a,true,R8,RDI,0);
+        x64_mov_rm(a,true,RAX,RDI,8);
+        x64_add_rr(a,true,RSI,R8);
+        x64_jcc(a,CC_B,fail);
+        x64_cmp_rr(a,true,RSI,RAX);
+        x64_jcc(a,CC_A,fail);
+        x64_mov_rr(a,true,R9,RSI);
+        x64_shift_imm(a,true,4,RSI,m.memories[0].page_size_log2);
+        if guards {
+            x64_mov_rr(a,true,R10,RDI);
+            x64_mov_rm(a,true,RDI,RDI,XL_MEMORY);
+            x64_mprotect_rw(a,fail);
+            x64_mov_rr(a,true,RDI,R10);
+        }
+        x64_mov_mr(a,true,RDI,0,R9);
+        x64_mov_mr(a,true,RDI,XL_LENGTH,RSI);
+        x64_mov_rr(a,true,RAX,R8);
+        x64_ret(a);
+    }
+    x64_bind(a,fail);
+    x64_mov_ri64(a,RAX,0xffffffffffffffff);
+    x64_ret(a);
+}
+
+// Host frame (16-byte aligned): saved and guest MXCSR, result and trap
+// pointers, previous host frame, entry kind (0 new, 1 call, 2 active).
+fn xl_enter(a: X64Asm&, result: u8, trap: u8, kind: u32) {
+    // A Store may move to another thread. Check the caller before each
+    // top-level guest stack switch, after resolving the requested export.
+    // RDSSPQ leaves its operand unchanged when shadow stacks are inactive.
+    if kind != 2 {
+        let ready = x64_new_label(a);
+        x64_xor_rr(a,false,RAX,RAX);
+        a.code.append([0xf3,0x48,0x0f,0x1e,0xc8]);
+        xl_zero(a,RAX,ready);
+        x64_mov_ri32(a,RAX,22);
+        xl_optional(a,trap,RAX,1);
+        xl_status(a,if kind == 0 { 0 } else { 1 });
+        x64_bind(a,ready);
+    }
+    x64_push(a,RBP); x64_push(a,RBX);
+    x64_push(a,R12); x64_push(a,R13); x64_push(a,R14); x64_push(a,R15);
+    x64_sub_ri(a,true,RSP,if a.native_gc { 56 } else { 40 });
+    a.code.append([0x0f,0xae,0x1c,0x24]); // stmxcsr [rsp]
+    x64_mov_ri32(a,RAX,0x1f80);
+    x64_mov_mr(a,false,RSP,4,RAX);
+    a.code.append([0x0f,0xae,0x54,0x24,4]); // ldmxcsr [rsp+4]
+    x64_mov_mr(a,true,RSP,8,result);
+    x64_mov_mr(a,true,RSP,16,trap);
+    x64_mov_ri32(a,RAX,kind);
+    x64_mov_mr(a,true,RSP,32,RAX);
+}
+
+fn xl_leave(a: X64Asm&) {
+    a.code.append([0x0f,0xae,0x14,0x24]); // ldmxcsr [rsp]
+    x64_add_ri(a,true,RSP,if a.native_gc { 56 } else { 40 });
+    x64_pop(a,R15); x64_pop(a,R14); x64_pop(a,R13); x64_pop(a,R12);
+    x64_pop(a,RBX); x64_pop(a,RBP);
+    x64_ret(a);
+}
+
+fn xl_switch(a: X64Asm&, active: bool) {
+    if a.native_gc {
+        // A trap abandons all intervening frames, including inside a
+        // nested active call. Resume the suspended caller's root chain.
+        x64_mov_rm(a,true,RAX,R15,a.gc_state+16);
+        x64_mov_mr(a,true,RSP,40,RAX);
+    }
+    x64_mov_rm(a,true,RAX,R15,XL_HOST_SP);
+    x64_mov_mr(a,true,RSP,24,RAX);
+    x64_mov_mr(a,true,R15,XL_HOST_SP,RSP);
+    x64_mov_ri32(a,RAX,1);
+    x64_mov_mr(a,true,R15,XL_STATE,RAX);
+    x64_lea_disp(a,R14,R15,128);
+    x64_mov_rm(a,true,R12,R15,XL_MEMORY);
+    x64_mov_rm(a,true,R13,R15,XL_LENGTH);
+    if active { x64_mov_rm(a,true,RSP,R10,24); }
+    else { x64_lea_disp(a,RSP,R15,XL_STACK_TOP); }
+}
+
+// Guest returns and traps use the same path to resume a suspended callback.
+fn xl_resume(a: X64Asm&) {
+    let normal = x64_new_label(a);
+    x64_mov_rm(a,true,RSI,R15,XL_WORKER_LEN);
+    xl_zero(a,RSI,normal);
+    x64_mov_rr(a,true,R8,RAX);
+    x64_mov_rr(a,true,RDI,R15);
+    xl_unmap(a);
+    x64_mov_rr(a,true,RAX,R8);
+    xl_leave(a);
+    x64_bind(a,normal);
+    if a.native_gc {
+        x64_mov_rm(a,true,RDX,RSP,40);
+        x64_mov_mr(a,true,R15,a.gc_state+16,RDX);
+    }
+    let save = x64_new_label(a);
+    x64_mov_mr(a,true,R15,XL_LENGTH,R13);
+    x64_mov_rm(a,true,RDX,RSP,24);
+    x64_mov_mr(a,true,R15,XL_HOST_SP,RDX);
+    x64_mov_ri32(a,RCX,0);
+    xl_zero(a,RDX,save);
+    x64_mov_rm(a,true,RDX,R15,XL_DEPTH);
+    x64_sub_ri(a,true,RDX,1);
+    x64_mov_mr(a,true,R15,XL_DEPTH,RDX);
+    x64_mov_ri32(a,RCX,2);
+    x64_bind(a,save);
+    x64_mov_mr(a,true,R15,XL_STATE,RCX);
+    xl_leave(a);
+}
+
+fn xl_callback(a: X64Asm&, m: const wdec::Module&, imp: wdec::ImportRec, index: u32, fail: i64, roles: const u8[:]) -> bool {
+    let ft = m.subtypes[imp.type_idx];
+    if ft.len1 > 2 || ft.len2 > 1 { return false; }
+    // Direct scalar exports have no callback channel. Preserve their
+    // unknown-import stub, including for private linker operation names.
+    let protocol = x64_new_label(a);
+    x64_mov_rm(a,true,RAX,R15,XL_HOST_SP);
+    x64_test_rr(a,true,RAX,RAX);
+    x64_jcc(a,CC_NE,protocol);
+    host_return(a,ft.len1 as i32,ft.len2 > 0);
+    x64_bind(a,protocol);
+    if wdec::mod_slice(m,imp.module_span) == "squid:par" && wdec::mod_slice(m,imp.name_span) == "dispatch" {
+        xl_check_rw(a,roles,R15,fail);
+    }
+    x64_mov_rm(a,true,RAX,R15,XL_CALLBACK);
+    xl_zero(a,RAX,fail);
+    x64_mov_ri32(a,RCX,0);
+    x64_mov_ri32(a,R8,0);
+    if ft.len1 > 0 {
+        let k = m.val_types[ft.start1+ft.len1-1].kind;
+        if k == wtype::ValKind.V128 { return false; }
+        x64_mov_rm(a,!library_narrow(k),if ft.len1 == 1 && k == wtype::ValKind.Ref { RCX } else { R8 },RSP,8);
+        if ft.len1 == 2 {
+            if m.val_types[ft.start1].kind != wtype::ValKind.Ref { return false; }
+            x64_mov_rm(a,true,RCX,RSP,16);
+        }
+    }
+    // Allocate ActiveCall and its result on the host stack. The suspended
+    // guest SP is the upper bound of a reentrant allocator's stack.
+    x64_mov_mr(a,true,R15,XL_LENGTH,R13);
+    x64_mov_ri32(a,RDX,2);
+    x64_mov_mr(a,true,R15,XL_STATE,RDX);
+    x64_mov_rr(a,true,R11,RSP);
+    x64_mov_rm(a,true,RSP,R15,XL_HOST_SP);
+    a.code.append([0x0f,0xae,0x14,0x24]);
+    x64_sub_ri(a,true,RSP,32);
+    x64_mov_mr(a,true,RSP,0,R15);
+    x64_mov_mr(a,true,RSP,8,R12); // ActiveCall.mem
+    x64_mov_mr(a,true,RSP,24,R11);
+    x64_mov_ri32(a,RDX,0);
+    x64_mov_mr(a,true,RSP,16,RDX);
+    x64_mov_rm(a,true,RDI,R15,XL_USER);
+    x64_mov_rr(a,true,RSI,RSP);
+    x64_mov_ri32(a,RDX,index);
+    x64_lea_disp(a,R9,RSP,16);
+    a.code.append([0xff,0xd0]); // call rax
+    a.code.append([0x0f,0xae,0x54,0x24,36]); // restore guest MXCSR
+    x64_mov_rm(a,true,R13,R15,XL_LENGTH);
+    x64_mov_rm(a,true,RCX,RSP,16);
+    x64_mov_rm(a,true,RSP,RSP,24);
+    x64_mov_ri32(a,RDX,1);
+    x64_mov_mr(a,true,R15,XL_STATE,RDX);
+    x64_test_rr(a,false,RAX,RAX);
+    x64_jcc(a,CC_NE,fail);
+    if ft.len2 > 0 {
+        let k = m.val_types[ft.start2].kind;
+        if k == wtype::ValKind.V128 { return false; }
+        x64_mov_rr(a,!library_narrow(k),RAX,RCX);
+    }
+    host_return(a,ft.len1 as i32,ft.len2 > 0);
+    return true;
+}
+
+// These are private anonymous mappings. Discarding the resident pages
+// avoids allocating the entire guest reservation on teardown. Keep R8
+// (context or worker result) and the original munmap arguments intact.
+fn xl_unmap(a: X64Asm&, live_length: i32 = -1, stack_gap: bool = false) {
+    if a.scrub_library {
+        let done = x64_new_label(a);
+        a.code.append([0x0f,0xae,0xe8]); // lfence
+        x64_mov_ri32(a,RAX,28); // madvise
+        x64_mov_ri32(a,RDX,4); // MADV_DONTNEED
+        x64_syscall(a);
+        xl_zero(a,RAX,done);
+        // If discard is unavailable, scrub committed bytes in place.
+        if stack_gap {
+            // The context and the guest stack are separated by a guard.
+            // If discard failed, only scrub the two committed ranges.
+            x64_mov_ri32(a,RCX,XL_CONTEXT as u32);
+            x64_mov_rr(a,true,RDX,RDI);
+            x64_xor_rr(a,false,RAX,RAX);
+            a.code.append([0xf3,0xaa]); // rep stosb
+            x64_lea_disp(a,RDI,RDX,XL_STACK_BASE);
+            x64_mov_ri32(a,RCX,XL_STACK_SIZE as u32);
+        } else if live_length >= 0 { x64_mov_rm(a,true,RCX,R8,live_length); }
+        else { x64_mov_rr(a,true,RCX,RSI); }
+        if !stack_gap { x64_mov_rr(a,true,RDX,RDI); }
+        x64_xor_rr(a,false,RAX,RAX);
+        a.code.append([0xf3,0xaa]); // rep stosb
+        x64_mov_rr(a,true,RDI,RDX);
+        x64_bind(a,done);
+        a.code.append([0x0f,0xae,0xe8]); // lfence
+    }
+    x64_mov_ri32(a,RAX,11); // munmap
+    x64_syscall(a);
+}
+
+fn xl_drop(a: X64Asm&, m: const wdec::Module&, guards: bool, release: i64, pgo: const Pgo&, roles: const u8[:]) {
+    let done = x64_new_label(a);
+    xl_handle(a,false,done);
+    if pgo.path.len != 0 {
+        x64_push(a,R15);
+        x64_mov_rr(a,true,R15,RDI);
+        x64_profile_finish(a,pgo,true);
+        x64_pop(a,R15);
+    }
+    // Failed constructors also release their mapping, without publishing it.
+    x64_bind(a,release);
+    x64_mov_rr(a,true,R8,RDI);
+    if a.native_gc {
+        let empty = x64_new_label(a);
+        x64_mov_rm(a,true,RDI,R8,a.gc_state);
+        xl_zero(a,RDI,empty);
+        x64_mov_ri64(a,RSI,a.gc_reserve_bytes);
+        xl_unmap(a);
+        x64_bind(a,empty);
+    }
+    if a.exceptions {
+        let empty = x64_new_label(a);
+        x64_mov_rm(a,true,RDI,R8,a.exception_offset);
+        xl_zero(a,RDI,empty);
+        x64_mov_ri32(a,RSI,NATIVE_EXN_HEADER+NATIVE_EXN_BYTES);
+        xl_unmap(a);
+        x64_bind(a,empty);
+    }
+    for i in 1..roles.len {
+        if roles[i] != 0 { continue; }
+        let off = xl_view_offset(i as u32);
+        let empty = x64_new_label(a);
+        x64_mov_rm(a,true,RDI,R8,off);
+        xl_zero(a,RDI,empty);
+        x64_mov_rm(a,true,RSI,R8,off+16);
+        xl_unmap(a,off+8);
+        x64_bind(a,empty);
+    }
+    if pgo.path.len != 0 {
+        let empty = x64_new_label(a);
+        x64_mov_rm(a,true,RDI,R8,a.profile_base);
+        xl_zero(a,RDI,empty);
+        x64_mov_ri32(a,RSI,pgo.image.len as u32);
+        xl_unmap(a);
+        x64_bind(a,empty);
+    }
+    let next = x64_new_label(a);
+    x64_mov_rm(a,true,RDI,R8,XL_MEMORY);
+    xl_zero(a,RDI,next);
+    if guards { x64_sub_ri(a,true,RDI,65536); }
+    x64_mov_rm(a,true,RSI,R8,XL_RESERVED);
+    xl_unmap(a,XL_LENGTH);
+    x64_bind(a,next);
+    if m.tables.len > 0 {
+        let skip = x64_new_label(a);
+        x64_mov_rm(a,true,RDI,R8,TABLE_BASE);
+        xl_zero(a,RDI,skip);
+        let size = table_offset(m,m.tables.len);
+        x64_mov_ri64(a,RSI,if size == 0 { 1 } else { size });
+        xl_unmap(a);
+        x64_bind(a,skip);
+    }
+    x64_mov_rr(a,true,RDI,R8);
+    x64_mov_ri32(a,RSI,XL_STACK_TOP as u32);
+    xl_unmap(a,-1,true);
+    x64_bind(a,done);
+    x64_ret(a);
+}
+
+fn xl_new(a: X64Asm&, init: i64) {
+    let failed = x64_new_label(a);
+    xl_enter(a,RDI,RCX,0);
+    x64_mov_rr(a,true,R12,RDI);
+    x64_mov_rr(a,true,R13,RSI);
+    x64_mov_rr(a,true,R14,RDX);
+    let unsupported = x64_new_label(a);
+    x64_require_isa(a,unsupported);
+    x64_mov_ri32(a,RAX,9);
+    x64_mov_ri32(a,RDI,0);
+    x64_mov_ri32(a,RSI,XL_STACK_TOP as u32);
+    x64_mov_ri32(a,RDX,0); // PROT_NONE until the two commitments succeed
+    x64_mov_ri32(a,R10,0x22);
+    x64_mov_ri64(a,R8,0xffffffffffffffff);
+    x64_mov_ri32(a,R9,0);
+    x64_syscall(a);
+    x64_cmp_ri(a,true,RAX,-4095);
+    x64_jcc(a,CC_AE,failed);
+    x64_mov_rr(a,true,R15,RAX);
+    let uncommitted = x64_new_label(a);
+    x64_mov_rr(a,true,RDI,R15);
+    x64_mov_ri32(a,RSI,XL_CONTEXT as u32);
+    x64_mprotect_rw(a,uncommitted);
+    x64_lea_disp(a,RDI,R15,XL_STACK_BASE);
+    x64_mov_ri32(a,RSI,XL_STACK_SIZE as u32);
+    x64_mprotect_rw(a,uncommitted); // guest stack
+    x64_mov_mr(a,true,R15,XL_USER,R12);
+    x64_mov_mr(a,true,R15,XL_CALLBACK,R13);
+    x64_mov_mr(a,true,R15,XL_LIMIT,R14);
+    x64_lea_disp(a,RAX,R15,XL_STACK_BASE);
+    x64_mov_mr(a,true,R15,XL_FLOOR,RAX);
+    xl_switch(a,false);
+    x64_call(a,init);
+    x64_mov_rm(a,true,RSP,R15,XL_HOST_SP);
+    x64_mov_rr(a,true,RAX,R15);
+    xl_resume(a);
+    let report = x64_new_label(a);
+    // No guest data exists yet. Do not enter the normal scrub path
+    // when the guest stack may still be inaccessible.
+    x64_bind(a,uncommitted);
+    x64_mov_rr(a,true,RDI,R15);
+    x64_mov_ri32(a,RSI,XL_STACK_TOP as u32);
+    x64_mov_ri32(a,RAX,11); // munmap
+    x64_syscall(a);
+    x64_bind(a,failed);
+    x64_mov_ri32(a,RAX,12);
+    x64_jmp(a,report);
+    x64_bind(a,unsupported);
+    x64_mov_ri32(a,RAX,22);
+    x64_bind(a,report);
+    x64_mov_rm(a,true,RDX,RSP,16);
+    xl_optional(a,RDX,RAX,1);
+    x64_mov_ri32(a,RAX,0);
+    xl_leave(a);
+}
+
+fn xl_trap(a: X64Asm&, landing: i64, code: u32) -> i64 {
+    let label = x64_new_label(a);
+    x64_bind(a,label);
+    x64_mov_ri32(a,RAX,code);
+    x64_jmp(a,landing);
+    return label;
+}
+
+fn xl_failure(a: X64Asm&, landing: i64, release: i64, exit: i64) {
+    x64_bind(a,landing);
+    x64_mov_rm(a,true,RDX,R15,XL_HOST_SP);
+    x64_mov_ri32(a,RDI,1);
+    xl_zero(a,RDX,exit); // legacy direct wrapper, no trap channel
+    x64_mov_rr(a,true,RSP,RDX);
+    x64_mov_rm(a,true,RDX,RSP,16);
+    xl_optional(a,RDX,RAX,1);
+    let constructing = x64_new_label(a);
+    x64_mov_rm(a,true,RDX,RSP,32);
+    xl_zero(a,RDX,constructing);
+    let resume = x64_new_label(a);
+    x64_cmp_ri(a,false,RAX,19);
+    x64_mov_ri32(a,RAX,1);
+    x64_jcc(a,CC_NE,resume);
+    x64_mov_ri32(a,RAX,2);
+    x64_bind(a,resume);
+    // A failed access may still have the host view in R12/R13.
+    x64_mov_rm(a,true,R13,R15,XL_LENGTH);
+    xl_resume(a);
+    x64_bind(a,constructing);
+    x64_mov_rr(a,true,RDI,R15);
+    x64_call(a,release);
+    x64_mov_ri32(a,RAX,0);
+    xl_leave(a);
+}
+
+fn xl_success(a: X64Asm&, width: u8) {
+    x64_mov_rm(a,true,RSP,R15,XL_HOST_SP);
+    x64_mov_rm(a,true,RDX,RSP,8);
+    xl_optional(a,RDX,RAX,width);
+    x64_mov_ri32(a,RAX,0);
+    xl_resume(a);
+}
+
+fn xl_error(a: X64Asm&, ptr: u8, code: u32) {
+    x64_mov_ri32(a,RAX,code);
+    xl_optional(a,ptr,RAX,1);
+    xl_status(a,if code == 19 { 2 } else { 1 });
+}
+
+fn xl_call(a: X64Asm&, m: const wdec::Module&, funcs: const i64[:]) {
+    let missing = x64_new_label(a);
+    let busy = x64_new_label(a);
+    let done = x64_new_label(a);
+    xl_zero(a,RDI,missing);
+    xl_handle(a,false,busy);
+    for ex in m.exports {
+        if ex.kind != wtype::ExternalKind.Func { continue; }
+        let idx,_ = wdec::mod_func_type_idx(m,ex.index);
+        let ty = m.subtypes[idx];
+        if ty.len1 > 1 || ty.len2 > 1 ||
+            (ty.len1 == 1 && m.val_types[ty.start1].kind == wtype::ValKind.V128) ||
+            (ty.len2 == 1 && m.val_types[ty.start2].kind == wtype::ValKind.V128) { continue; }
+        let miss = x64_new_label(a);
+        xl_match(a,wdec::mod_slice(m,ex.name),miss);
+        xl_enter(a,R8,R9,1);
+        x64_mov_rr(a,true,R15,RDI);
+        xl_switch(a,false);
+        if ty.len1 == 1 {
+            if library_narrow(m.val_types[ty.start1].kind) { x64_mov_rr(a,false,RCX,RCX); }
+            x64_push(a,RCX);
+        }
+        x64_call(a,funcs[ex.index]);
+        store_check_exception(a,a.uncaught);
+        if ty.len2 == 1 {
+            x64_pop(a,RAX);
+            if library_narrow(m.val_types[ty.start2].kind) { x64_mov_rr(a,false,RAX,RAX); }
+        } else { x64_mov_ri32(a,RAX,0); }
+        x64_jmp(a,done);
+        x64_bind(a,miss);
+    }
+    x64_bind(a,missing);
+    xl_status(a,3);
+    x64_bind(a,busy);
+    xl_error(a,R9,19);
+    x64_bind(a,done);
+    xl_success(a,8);
+}
+
+fn xl_fixed(a: X64Asm&, m: const wdec::Module&, funcs: const i64[:], name: const u8[:], active: bool) {
+    let arg = name != "wtime:finish_invocation";
+    let target = library_fixed_target(m,funcs,name,arg);
+    if target < 0 { xl_status(a,3); return; }
+    let fail = x64_new_label(a);
+    let deep = x64_new_label(a);
+    let trap = if arg { RCX } else { RDX };
+    xl_handle(a,active,fail);
+    if active {
+        x64_mov_rm(a,true,RAX,RDI,XL_DEPTH);
+        x64_cmp_ri(a,true,RAX,16);
+        x64_jcc(a,CC_AE,deep);
+        x64_add_ri(a,true,RAX,1);
+        x64_mov_mr(a,true,RDI,XL_DEPTH,RAX);
+    }
+    xl_enter(a,if arg { RDX } else { RSI },trap,if active { 2 } else { 1 });
+    x64_mov_rr(a,true,R15,RDI);
+    xl_switch(a,active);
+    if arg { x64_mov_rr(a,false,RSI,RSI); x64_push(a,RSI); }
+    x64_call(a,target);
+    store_check_exception(a,a.uncaught);
+    x64_pop(a,RAX);
+    xl_success(a,4);
+    x64_bind(a,fail);
+    xl_error(a,trap,19);
+    x64_bind(a,deep);
+    xl_error(a,trap,8);
+}
+
+fn xl_library(a: X64Asm&, m: const wdec::Module&, funcs: const i64[:], guards: bool,
+    init: i64, landing: i64, exit: i64, roles: const u8[:], names: u8[>..]&, syms: ElfSym[>..]&, pgo: const Pgo&) {
+    let release = x64_new_label(a);
+    xl_failure(a,landing,release,exit);
+    xl_metadata(a,m,names,syms);
+    xl_symbol(a,names,syms,"wtime_aot_new");
+    xl_new(a,init);
+    xl_symbol(a,names,syms,"wtime_aot_drop");
+    xl_drop(a,m,guards,release,pgo,roles);
+    xl_symbol(a,names,syms,"wtime_aot_call_export");
+    xl_call(a,m,funcs);
+    xl_symbol(a,names,syms,"wtime_aot_call_allocate");
+    xl_fixed(a,m,funcs,"wtime:allocate",false);
+    xl_symbol(a,names,syms,"wtime_aot_call_reset");
+    xl_fixed(a,m,funcs,"wtime:reset",false);
+    xl_symbol(a,names,syms,"wtime_aot_call_finish_invocation");
+    xl_fixed(a,m,funcs,"wtime:finish_invocation",false);
+    xl_symbol(a,names,syms,"wtime_aot_mem_data");
+    xl_memory(a,false);
+    xl_symbol(a,names,syms,"wtime_aot_mem_grow");
+    xl_grow(a,m,guards);
+    xl_symbol(a,names,syms,"wtime_aot_get_global");
+    xl_global(a,m,false,false);
+    xl_symbol(a,names,syms,"wtime_aot_set_global");
+    xl_global(a,m,false,true);
+    xl_symbol(a,names,syms,"wtime_aot_active_mem_data");
+    xl_memory(a,true);
+    xl_symbol(a,names,syms,"wtime_aot_active_allocate");
+    xl_fixed(a,m,funcs,"wtime:allocate",true);
+    xl_symbol(a,names,syms,"wtime_aot_active_reset");
+    xl_fixed(a,m,funcs,"wtime:reset",true);
+    xl_symbol(a,names,syms,"wtime_aot_active_get_global");
+    xl_global(a,m,true,false);
+    xl_symbol(a,names,syms,"wtime_aot_bind_ro_memory");
+    xl_bind_view(a,m,roles,VIEW_RO,true,guards);
+    xl_symbol(a,names,syms,"wtime_aot_unbind_ro_memory");
+    xl_bind_view(a,m,roles,VIEW_RO,false,guards);
+    xl_symbol(a,names,syms,"wtime_aot_bind_rw_memory");
+    xl_bind_view(a,m,roles,VIEW_RW,true,guards);
+    xl_symbol(a,names,syms,"wtime_aot_unbind_rw_memory");
+    xl_bind_view(a,m,roles,VIEW_RW,false,guards);
+    xl_symbol(a,names,syms,"wtime_aot_call_pure_worker");
+    xl_worker(a,m,funcs,roles);
+    syms[syms.len-1].size = (a.code.len as u64)-syms[syms.len-1].code_off;
+}
+
+// Clamp the reservation itself to the caller's page budget. A zero
+// request uses the target default, including the memory64 minimum.
+fn xl_reservation(a: X64Asm&, m: const wdec::Module&, guards: bool, limit: i64, too_large: i64) {
+    let mt = m.memories[0];
+    let wide = mt.index_type == wtype::IndexType.I64;
+    let shift = mt.page_size_log2;
+    var cap: u64 = if wide { (17592186044416 as u64)>>shift } else if shift == 0 { 4294967295 } else { 65536 };
+    var default_pages: u64 = if wide { (8589934592 as u64)>>shift } else { cap };
+    if mt.limits.min > default_pages { default_pages = mt.limits.min; }
+    if mt.limits.has_max && mt.limits.max < cap { cap = mt.limits.max; }
+    let have = x64_new_label(a);
+    let ready = x64_new_label(a);
+    x64_mov_rm(a,true,RSI,R15,XL_LIMIT);
+    x64_test_rr(a,true,RSI,RSI);
+    x64_jcc(a,CC_NE,have);
+    x64_mov_ri64(a,RSI,default_pages);
+    x64_bind(a,have);
+    x64_mov_ri64(a,RDX,mt.limits.min);
+    x64_cmp_rr(a,true,RSI,RDX);
+    x64_jcc(a,CC_B,limit);
+    if mt.limits.min > cap { x64_jmp(a,too_large); }
+    x64_mov_ri64(a,RAX,cap);
+    x64_cmp_rr(a,true,RSI,RAX);
+    x64_jcc(a,CC_BE,ready);
+    x64_mov_rr(a,true,RSI,RAX);
+    x64_bind(a,ready);
+    x64_mov_mr(a,true,R15,8,RSI);
+    x64_shift_imm(a,true,4,RSI,shift);
+    if guards {
+        // The entire memory32 effective address range, including the
+        // maximum offset and the guard, must be disjoint from host views.
+        if !wide { x64_mov_ri64(a,RSI,8589934592); }
+        x64_add_ri(a,true,RSI,131072);
+    }
+}
+
+// Extra memories use descriptors at the top of the context, in reverse
+// index order. Each records base, live byte length and the RW bound bit.
+fn xl_view_offset(index: u32) -> i32 {
+    if index == 0 { return XL_MEMORY; }
+    return 16384-24*(index as i32);
+}
+
+fn xl_check_rw(a: X64Asm&, roles: const u8[:], ctx: u8, fail: i64) {
+    for role,i in roles {
+        if role != VIEW_RW { continue; }
+        x64_mov_rm(a,true,RAX,ctx,xl_view_offset(i as u32)+16);
+        x64_test_rr(a,true,RAX,RAX);
+        x64_jcc(a,CC_NE,fail);
+    }
+}
+
+// Candidate [RDX,R8) is nonempty. Strict comparisons allow adjacent
+// spans. An empty binding still prevents dispatch when the role is RW.
+fn xl_disjoint(a: X64Asm&, base: i32, length: i32, leading: i32, fail: i64) {
+    let next = x64_new_label(a);
+    x64_mov_rm(a,true,RAX,RDI,length);
+    xl_zero(a,RAX,next);
+    x64_mov_rm(a,true,R10,RDI,base);
+    if leading != 0 { x64_sub_ri(a,true,R10,leading); }
+    x64_cmp_rr(a,true,R8,R10);
+    x64_jcc(a,CC_BE,next);
+    x64_add_rr(a,true,RAX,R10);
+    x64_cmp_rr(a,true,RDX,RAX);
+    x64_jcc(a,CC_B,fail);
+    x64_bind(a,next);
+}
+
+fn xl_bind_view(a: X64Asm&, m: const wdec::Module&, roles: const u8[:], role: u8, bind: bool, guards: bool) {
+    let fail = x64_new_label(a);
+    let selected = x64_new_label(a);
+    let publish = x64_new_label(a);
+    xl_handle(a,false,fail);
+    for kind,i in roles {
+        if kind != role { continue; }
+        let next = x64_new_label(a);
+        x64_cmp_ri(a,false,RSI,i as i32);
+        x64_jcc(a,CC_NE,next);
+        x64_lea_disp(a,R9,RDI,xl_view_offset(i as u32));
+        if bind { x64_mov_ri64(a,R8,m.memories[i].limits.max<<16); }
+        x64_jmp(a,selected);
+        x64_bind(a,next);
+    }
+    x64_bind(a,fail);
+    xl_status(a,1);
+    x64_bind(a,selected);
+    if bind {
+        x64_cmp_rr(a,true,RCX,R8);
+        x64_jcc(a,CC_A,fail);
+        xl_zero(a,RCX,publish);
+        xl_zero(a,RDX,fail);
+        x64_mov_rr(a,true,R8,RDX);
+        x64_add_rr(a,true,R8,RCX);
+        x64_jcc(a,CC_B,fail);
+        xl_disjoint(a,XL_MEMORY,XL_RESERVED,if guards { 65536 } else { 0 },fail);
+        for kind,i in roles {
+            if i == 0 || (role == VIEW_RO && kind == VIEW_RO) { continue; }
+            let next = x64_new_label(a);
+            x64_cmp_ri(a,false,RSI,i as i32);
+            x64_jcc(a,CC_E,next);
+            let off = xl_view_offset(i as u32);
+            xl_disjoint(a,off,off+(if kind == 0 { 16 } else { 8 }),0,fail);
+            x64_bind(a,next);
+        }
+    } else {
+        x64_mov_ri32(a,RDX,0);
+        x64_mov_ri32(a,RCX,0);
+    }
+    x64_bind(a,publish);
+    x64_mov_mr(a,true,R9,0,RDX);
+    x64_mov_mr(a,true,R9,8,RCX);
+    if role == VIEW_RW {
+        x64_mov_ri32(a,RAX,if bind { 1 } else { 0 });
+        x64_mov_mr(a,true,R9,16,RAX);
+    }
+    xl_status(a,0);
+}
+
+// Worker threads share linear memory with the suspended guest. Each gets
+// a separate context, table copy, stack and trap return frame. The mapping
+// is released on both the normal and trap path by xl_resume.
+fn xl_worker(a: X64Asm&, m: const wdec::Module&, funcs: const i64[:], roles: const u8[:]) {
+    let fail = x64_new_label(a);
+    let bounds = x64_new_label(a);
+    let invalid = x64_new_label(a);
+    let enter = x64_new_label(a);
+    let failed = x64_new_label(a);
+    let done = x64_new_label(a);
+    xl_handle(a,true,fail);
+    xl_zero(a,RDX,fail);
+    xl_check_rw(a,roles,RDI,fail);
+    var slots: u32[>..] = [];
+    let size: u64 = if a.native_gc { 0 } else { library_workers(m,slots) };
+    if size < 4294967296 {
+        x64_mov_ri32(a,RAX,size as u32);
+        x64_cmp_rr(a,false,RSI,RAX);
+        x64_jcc(a,CC_AE,bounds);
+    }
+    let table_bytes = table_offset(m,m.tables.len);
+    var targets: i64[>..] = [];
+    for entry,i in slots {
+        let width = library_worker_width(m,entry);
+        if width == 0 { continue; }
+        let next = x64_new_label(a);
+        x64_cmp_ri(a,false,RSI,i as i32);
+        x64_jcc(a,CC_NE,next);
+        x64_mov_ri32(a,R9,targets.len as u32);
+        x64_jmp(a,enter);
+        x64_bind(a,next);
+        targets.push(i);
+    }
+    x64_jmp(a,invalid);
+    x64_bind(a,fail);
+    xl_error(a,R8,19);
+    x64_bind(a,bounds);
+    xl_error(a,R8,3);
+    x64_bind(a,invalid);
+    xl_error(a,R8,4);
+    if targets.len == 0 { return; }
+    x64_bind(a,enter);
+    xl_enter(a,RCX,R8,3);
+    x64_mov_rr(a,true,RBP,RDI);
+    x64_mov_rr(a,true,RBX,RDX);
+    x64_mov_rr(a,false,R14,R9);
+    let reserve: u64 = if a.exceptions { (NATIVE_EXN_HEADER+NATIVE_EXN_BYTES) as u64 } else { 0 };
+    let length = (XL_STACK_TOP as u64)+table_bytes+reserve;
+    x64_mov_ri32(a,RAX,9);
+    x64_mov_ri32(a,RDI,0);
+    x64_mov_ri64(a,RSI,length);
+    x64_mov_ri32(a,RDX,3);
+    x64_mov_ri32(a,R10,0x22);
+    x64_mov_ri64(a,R8,0xffffffffffffffff);
+    x64_mov_ri32(a,R9,0);
+    x64_syscall(a);
+    x64_cmp_ri(a,true,RAX,-4095);
+    x64_jcc(a,CC_AE,failed);
+    x64_mov_rr(a,true,R15,RAX);
+    x64_mov_rr(a,true,RDI,RAX);
+    x64_mov_rr(a,true,RSI,RBP);
+    x64_mov_ri32(a,RCX,16384/8);
+    a.code.append([0xf3,0x48,0xa5]); // rep movsq
+    x64_mov_rm(a,true,RSI,R15,TABLE_BASE);
+    x64_lea_disp(a,RDI,R15,XL_STACK_TOP);
+    x64_mov_mr(a,true,R15,TABLE_BASE,RDI);
+    x64_mov_ri64(a,RCX,table_bytes/8);
+    a.code.append([0xf3,0x48,0xa5]);
+    if a.exceptions {
+        // RDI now points just past the private tables.
+        x64_mov_rm(a,true,RSI,R15,a.exception_offset);
+        x64_mov_mr(a,true,R15,a.exception_offset,RDI);
+        x64_mov_rm(a,true,RCX,RSI,0);
+        x64_add_ri(a,true,RCX,NATIVE_EXN_HEADER as i32);
+        a.code.append([0xf3,0xa4]);
+    }
+    x64_mov_ri64(a,RAX,length);
+    x64_mov_mr(a,true,R15,XL_WORKER_LEN,RAX);
+    x64_mov_ri32(a,RAX,0);
+    x64_mov_mr(a,true,R15,XL_CALLBACK,RAX);
+    x64_mov_mr(a,true,R15,XL_HOST_SP,RAX);
+    x64_mov_rm(a,true,RAX,R15,0);
+    x64_mov_mr(a,true,R15,8,RAX);
+    x64_lea_disp(a,RAX,R15,XL_STACK_BASE);
+    x64_mov_mr(a,true,R15,XL_FLOOR,RAX);
+    x64_mov_rr(a,false,R9,R14);
+    xl_switch(a,false);
+    for slot,i in targets {
+        let next = x64_new_label(a);
+        let entry = slots[slot];
+        let wide = library_worker_width(m,entry) == 8;
+        if i+1 < targets.len {
+            x64_cmp_ri(a,false,R9,i as i32);
+            x64_jcc(a,CC_NE,next);
+        }
+        for arg in 4 {
+            x64_mov_rm(a,wide,RAX,RBX,(8*arg) as i32);
+            x64_push(a,RAX);
+        }
+        x64_call(a,funcs[entry-1]);
+        store_check_exception(a,a.uncaught);
+        x64_pop(a,RAX);
+        if !wide { x64_mov_rr(a,false,RAX,RAX); }
+        x64_jmp(a,done);
+        x64_bind(a,next);
+    }
+    x64_bind(a,done);
+    xl_success(a,8);
+    x64_bind(a,failed);
+    x64_mov_rm(a,true,RDX,RSP,16);
+    x64_mov_ri32(a,RAX,19);
+    xl_optional(a,RDX,RAX,1);
+    x64_mov_ri32(a,RAX,2);
+    xl_leave(a);
+}
