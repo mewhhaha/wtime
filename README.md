@@ -2,7 +2,9 @@
 
 **A WebAssembly Core 3.0 + Phase 3–5 runtime, ahead-of-time compiler, WASI host, Component Model toolkit, and conformance runner — rewritten entirely in [Goose](https://github.com/aardappel/goose), compiled with [`goosew`](https://github.com/mewhhaha/goose-to-wasm) and the previous `wtime-aot`.**
 
-**Conformance is in progress.** The Goose implementation does not yet match the Rust v0.15.0 release. The [locked corpus comparison](docs/development.md#locked-conformance-suites) measures the remaining gaps. Historical release evidence in `docs/verification` describes Rust.
+**Migrating from Rust?** [v0.16.0](https://github.com/mewhhaha/wtime/releases/tag/v0.16.0) is the final Rust release. The v0.17.0 Goose tools keep the C API and AOT library ABI 8. Projects that import the Rust crates directly should keep a Rust checkout or migrate to the [C header](include/wtime.h) or Goose APIs. Rebuild cached native code after upgrading. See [trusted bundle compatibility](docs/development.md#reading-trusted-rust-bundles-with-goose) before exchanging precompiled artifacts.
+
+The [locked conformance suites](docs/development.md#locked-conformance-suites) cover 145,760 assertions. The [test inventory](docs/reference-coverage.tsv) distinguishes direct comparisons, shared coverage and unmapped Rust tests. [Performance comparisons](https://github.com/mewhhaha/wtime/issues/25) are ongoing. The reports in `docs/verification` describe Rust v0.16.0.
 
 No Rust toolchain required to build wtime · Static default Linux tools with optional host-only TLS · Direct `goosew` -> Wasm64 -> `wtime-aot` native ELF64 bootstrap
 
@@ -108,6 +110,6 @@ build/wtime-bindgen tests/fixtures/wit/calc.wit --lang goose
 
 - [Development & Verification Guide](docs/development.md)
 - [Core Wasm Spec Scope](docs/architecture/scope.md)
-- [API & Ownership Contract](docs/architecture/api.md)
+- [Rust API & Ownership Reference](docs/architecture/api.md)
 - [`wtime-aot` x64 ABI 8 Contract](docs/wtime-aot/x64-abi.md)
 - [Changelog](CHANGELOG.md) · [Security](SECURITY.md)

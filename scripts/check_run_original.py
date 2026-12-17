@@ -7,6 +7,8 @@ import re
 import subprocess
 import tempfile
 
+from release_versions import GOOSE_VERSION
+
 # Also inventory the original files below, so new tests and filtered tests are visible.
 SUITES = {
     "native_component": [
@@ -56,7 +58,7 @@ def dependencies(host):
 def original_tests(host, runner, suites, tmp):
     inventory(host)
     libs = dependencies(host)
-    env = dict(os.environ, CARGO_PKG_VERSION="0.15.0", WTIME_REQUIRE_WASIP2_TESTS="1",
+    env = dict(os.environ, CARGO_PKG_VERSION=GOOSE_VERSION, WTIME_REQUIRE_WASIP2_TESTS="1",
                **{"CARGO_BIN_EXE_wtime-run": str(runner.resolve(strict=True))})
     passed = attempted = 0
     for suite, cases in SUITES.items():

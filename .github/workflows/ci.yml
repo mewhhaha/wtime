@@ -7,7 +7,7 @@ on:
   pull_request:
 
 env:
-  RELEASE_TAG: v0.15.0
+  RELEASE_TAG: v0.17.0
 
 jobs:
   goose-build-and-test:

@@ -2,6 +2,25 @@
 
 All notable changes to `wtime` are documented in this file.
 
+## [0.17.0] - Unreleased
+
+### First Goose release
+
+- The runtime, compilers, WASI hosts, component tools and bindings now
+  build from Goose source with `goosew` and the previous `wtime-aot`.
+  Only the optional host TLS build links to a system TLS provider.
+- The release includes the CLI, runner, AOT compiler, binding generator
+  and C SDK. Linux x64 also ships the optional tier compiler.
+- The public C header and AOT cdylib ABI 8 remain compatible. The Rust
+  workspace ends at v0.16.0. Consumers of the Rust crates should pin that
+  release or migrate to the C or Goose interfaces.
+- Rebuild native caches when upgrading. The Goose reader recognizes
+  [specific trusted Rust producers](docs/development.md#reading-trusted-rust-bundles-with-goose).
+  An unmodified Rust receiver rejects Goose bundles. Keep a matching
+  reader and writer when exchanging precompiled components.
+- [Benchmark results](https://github.com/mewhhaha/wtime/issues/25) include
+  remaining regressions in Pen execution and large C builds.
+
 ## [0.16.0] - 2026-12-17
 
 ### Final Rust release

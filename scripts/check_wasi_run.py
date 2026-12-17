@@ -8,6 +8,8 @@ import re
 import subprocess
 import tempfile
 
+from release_versions import version_line
+
 import build
 from test import build_linux_test
 
@@ -231,6 +233,8 @@ def compare(reference, runner, encoder, tmp):
     errors = []
     for args in cases:
         expected = invoke(reference, args)
+        if args and args[0] in ("--version", "-V") and expected[0] == 0:
+            expected = (0, version_line("wtime-wasi-run", expected[1]), expected[2])
         actual = invoke(runner, args)
         if expected != actual:
             errors.append(f"{args}\nRust {expected!r}\nGoose {actual!r}")

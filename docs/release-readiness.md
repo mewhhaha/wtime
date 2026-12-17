@@ -1,4 +1,6 @@
-# Release readiness (`v0.16.0`)
+# Rust release readiness (`v0.16.0`)
+
+This historical report describes the [final Rust checkout](https://github.com/mewhhaha/wtime/tree/v0.16.0). Run the commands below there. See [staging Goose release archives](development.md#staging-release-archives) for the current process.
 
 The release decision is verified by `python3 -B tools/checks/release_audit.py`.
 It joins the frozen proposal/source lock ([spec-lock.json](architecture/spec-lock.json)),

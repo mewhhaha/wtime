@@ -8,6 +8,8 @@ import subprocess
 import sys
 import tempfile
 
+from release_versions import version_line
+
 ROOT = Path(__file__).resolve().parents[1]
 NUMBERS = ["-7", "1.5", "-0", "0.1", "1e-14", "-1e+21", "NaN", "inf", "Infinity",
            "+0", "+000.5", "2.2250738585072014e-308", "3.4028235e38", "-9223372036854775808",
@@ -297,6 +299,8 @@ def main():
                                           capture_output=True, timeout=30) for binary in binaries]
             if count == 1 and (rust.returncode or not rust.stdout.startswith(b"wtime-cli ")):
                 raise RuntimeError(f"Rust CLI could not start: {rust.stderr!r}")
+            if args == ["--version"]:
+                rust.stdout = version_line("wtime-cli", rust.stdout)
             if len(args) > 1 and args[1] == Path(directory) / "samples.wasm":
                 if rust.returncode or len(rust.stdout.splitlines()) != 64:
                     raise RuntimeError(f"Rust sample did not return 64 results for {args}")

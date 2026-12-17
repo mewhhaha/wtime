@@ -212,6 +212,10 @@ socket pairs and a kqueue for SIGINT and SIGTERM. The listener saves and
 restores the previous signal dispositions, including on installation failure.
 [Windows](../src/wasi/windows/http_platform.goose) uses a child process
 in a job object, an explicit handle list and Winsock socket duplication.
+When several listener processes share one socket, only one at a time
+can recheck readiness and call `accept`. Each listener receives a private
+handle to the same semaphore and releases it before handling the client.
+Other workers continue processing control messages and existing connections.
 Ctrl+C and Ctrl+Break signal a manual-reset event. Console close and system
 shutdown also wait up to four seconds for active handlers to drain. The two
 event handles live until process exit so a pending callback can finish.
@@ -304,7 +308,7 @@ The 18 Linux descriptor cases in the CLI comparison remain Linux-only.
 
 ## Locked conformance suites
 
-The smoke suite runs repository fixtures. To compare the wider corpus, use a Rust `wtime-conformance` binary built from `main` (v0.15.0 at `2fe6f48`). Build that binary with `cargo build --locked --release -p wtime-conformance` in the reference checkout. The Goose runtime and compiler do not link to the reference.
+The smoke suite runs repository fixtures. To compare the wider corpus, use a Rust `wtime-conformance` binary built from the pinned Rust revision `2fe6f48` (v0.15.0). Build that binary with `cargo build --locked --release -p wtime-conformance` in the reference checkout. The Goose runtime and compiler do not link to the reference.
 
 ```sh
 for suite in mvp core3 phase3 interactions; do
@@ -395,6 +399,8 @@ Use the release tools from a separate checkout of Rust v0.15.0 (`2fe6f48`). Buil
 python3 -B scripts/test.py --rust-oracle /path/to/rust/target/release/wtime-cli
 python3 -B scripts/check_cli.py /path/to/rust/target/release
 ```
+
+The [version expectations](../scripts/release_versions.py) distinguish the Rust v0.15.0 and v0.16.0 references from Goose v0.17.0. They adjust the expected CLI version line, the generator attribution on the first line of bindings and the C version string. The C smoke client is compiled separately for each expected version. The Store ABI 5 fingerprint keeps its original version field.
 
 The CLI comparison uses a single Rust-encoded module for both programs in each case. It compares stdout and stderr byte for byte as well as exit codes. The 263 comparisons include metadata on unlinked modules, implicit and explicit feature selection, fuel at startup and the end of conditional blocks, suspended and trapping starts, reference values, named frames, tail calls and 6,400 deterministic floating-point results. Four more exports return 160 integer bit patterns for scalar and SIMD operations on quiet and signaling NaNs. Another 46 cases check memory access, including which trap wins when alignment, bounds, overflow and sharing checks overlap. The CLI reports version `0.15.0` for compatibility.
 
@@ -3309,8 +3315,8 @@ the version reported by the built tools for the staging tag. For Linux x64 run
 
 ```sh
 python3 -B scripts/build.py --target wtime-run --system-tls --out-dir build/tls
-python3 -B scripts/package_release.py --target x86_64-unknown-linux-gnu --tag v0.15.0 --tls-dir build/tls
-python3 -B scripts/check_release_archives.py --target x86_64-unknown-linux-gnu --tag v0.15.0
+python3 -B scripts/package_release.py --target x86_64-unknown-linux-gnu --tag v0.17.0 --tls-dir build/tls
+python3 -B scripts/check_release_archives.py --target x86_64-unknown-linux-gnu --tag v0.17.0
 ```
 
 The packager stages four tools, the C SDK and a SHA-256 manifest under

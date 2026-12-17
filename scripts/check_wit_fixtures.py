@@ -7,6 +7,8 @@ import re
 import subprocess
 import tempfile
 
+from release_versions import generated_source
+
 
 LITERAL = r'(r#".*?"#|"(?:\\.|[^"\\])*")'
 
@@ -88,7 +90,8 @@ def main():
             raise SystemExit(f"Unexpected integration coverage of {len(extra)} WIT inputs")
         paths.extend(extra)
         for path in paths:
-            expected = run(tmp, rust, path)
+            code, stdout, stderr = run(tmp, rust, path)
+            expected = code, generated_source(stdout), stderr
             actual = run(tmp, goose, path)
             if expected == actual and expected[0] in (0, 1):
                 passed += 1

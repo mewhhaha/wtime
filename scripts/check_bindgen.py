@@ -5,6 +5,8 @@ from pathlib import Path
 import subprocess
 import tempfile
 
+from release_versions import generated_source, version_line
+
 
 def execute_variant(tmp, source):
     """Call an export which forwards four joined payloads to its host import."""
@@ -472,6 +474,10 @@ def main():
 
         for argv in cases:
             rust, goose = (run(exe, argv) for exe in (args.oracle, args.bindgen))
+            if rust[0] == 0:
+                stdout = (version_line("wtime-bindgen", rust[1]) if argv in (["-V"], ["--version"])
+                          else generated_source(rust[1]))
+                rust = (0, stdout, rust[2], generated_source(rust[3]))
             if rust == goose and rust[0] in (0, 1, 2):
                 if args.serde and argv == ["serde.wit", "--derive-serde"]:
                     assert goose[0] == 0, goose[2]

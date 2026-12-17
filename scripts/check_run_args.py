@@ -8,6 +8,8 @@ import subprocess
 import sys
 import tempfile
 
+from release_versions import version_line
+
 
 def rejected(source):
     # Literal parse_args(s(&[...])) rejections, including multiline tests.
@@ -74,7 +76,9 @@ def check(args, tmp):
             for tool in (rust, runner):
                 assert run(tool, *cmd, flag) == (0, help_text[tool], b""), (tool, cmd, flag)
         for flag in ("--version", "-V"):
-            assert run(runner, *cmd, flag) == run(rust, *cmd, flag) == (0, b"wtime-run 0.15.0\n", b"")
+            code, out, err = run(rust, *cmd, flag)
+            assert code == 0 and not err
+            assert run(runner, *cmd, flag) == (0, version_line("wtime-run", out), b"")
     print("Matched four command forms, 40 option signatures and version output")
 
     inputs = rejected(host / "src/main.rs")
@@ -223,6 +227,8 @@ def check_scoped(tmp, runner, run):
 def check_options(tmp, rust, runner, run):
     def compare(argv):
         expected = run(rust, *argv)
+        if "--version" in argv and expected[0] == 0:
+            expected = (0, version_line("wtime-run", expected[1]), expected[2])
         actual = run(runner, *argv)
         assert actual == expected, (argv, actual, expected)
 

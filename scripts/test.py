@@ -460,7 +460,7 @@ def test_wtime_cli(build_dir: Path, tmp: Path, rust_oracle: str | None) -> None:
 
     # Help & version
     r = run([cli, "--version"])
-    assert r.stdout == "wtime-cli 0.15.0\n", r.stdout
+    assert r.stdout == "wtime-cli 0.17.0\n", r.stdout
     r = run([cli, "--help"])
     assert "Commands:" in r.stdout, r.stdout
 

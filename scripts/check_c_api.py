@@ -9,6 +9,8 @@ import re
 import subprocess
 import tempfile
 
+from release_versions import GOOSE_VERSION, RUST_VERSIONS
+
 import build
 
 from check_component_commands import FIXTURE, REVISION, frame_cases, variations
@@ -481,6 +483,10 @@ def compare_ownership(tmp, rust, candidate):
             # Rust's panic hook also writes source locations to stderr.
             # Compare the exact errors returned to the C caller.
             outputs.append(result.stdout)
+        if name == "lifecycle":
+            version, rest = outputs[0].split(b"\n", 1)
+            assert version in [f"version={v}".encode() for v in RUST_VERSIONS]
+            outputs[0] = f"version={GOOSE_VERSION}\n".encode() + rest
         assert outputs[0] == outputs[1], (name, outputs)
         if name == "generations":
             assert outputs[0].count(b"Instance belongs to another Store") == 64
@@ -513,7 +519,10 @@ def compare(tmp, checkout, candidate, core, poll, goosew, bootstrap, config_libr
     command.extend(["-L", f"native={rust.parent}"])
     for lib in ("wtime_c_api", "wtime_component_host"):
         command.extend(["--extern", f"{lib}={libs[lib]}"])
-    env = dict(os.environ, CARGO_MANIFEST_DIR=str(tmp), CARGO_PKG_VERSION="0.15.0")
+    import tomllib
+    rust_version = tomllib.loads((host / "Cargo.toml").read_text())["package"]["version"]
+    assert rust_version in RUST_VERSIONS
+    env = dict(os.environ, CARGO_MANIFEST_DIR=str(tmp), CARGO_PKG_VERSION=rust_version)
     subprocess.run(command, cwd=host, env=env, check=True, timeout=180)
     # Verify the test executable imports the server entrypoint dynamically.
     symbols = subprocess.check_output(["nm", "-D", "--undefined-only", executable], text=True)
@@ -521,6 +530,12 @@ def compare(tmp, checkout, candidate, core, poll, goosew, bootstrap, config_libr
         raise RuntimeError("The live request test did not link the public ABI dynamically")
     if not check(tmp, executable, "Rust", rust, api, used):
         raise RuntimeError("Rust C99 reference failed")
+    # The original smoke client embeds the expected version at compile time.
+    # Build a separate client because the reference is still linked on disk.
+    executable = tmp / "goose-smoke"
+    command[command.index("-o") + 1] = executable
+    env["CARGO_PKG_VERSION"] = GOOSE_VERSION
+    subprocess.run(command, cwd=host, env=env, check=True, timeout=180)
     if not check(tmp, executable, "Goose", candidate, api, used):
         raise SystemExit(1)
     private_config(tmp, host, implementation, libs, goosew, bootstrap, config_library)

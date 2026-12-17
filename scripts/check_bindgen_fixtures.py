@@ -10,6 +10,8 @@ import re
 import subprocess
 import tempfile
 
+from release_versions import generated_source
+
 
 GUEST_CHECKS = Path(__file__).resolve().parents[1] / "tests/fixtures/bindgen"
 
@@ -155,7 +157,7 @@ def main():
             label = " ".join(argv)
             if rust.returncode not in (0, 1):
                 raise RuntimeError(f"reference failed on {label}: {rust.stderr!r}")
-            if (rust.returncode, rust.stdout, rust.stderr) == (goose.returncode, goose.stdout, goose.stderr):
+            if (rust.returncode, generated_source(rust.stdout), rust.stderr) == (goose.returncode, goose.stdout, goose.stderr):
                 passed += 1
                 print("PASS", label)
                 if args.execute_hosts and "--guest" not in argv and goose.returncode == 0:
