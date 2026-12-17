@@ -11,6 +11,7 @@ import wasi.channel;
 import wasi.file_platform;
 
 let HTTP_REEXEC = true;
+let SERIAL_ACCEPT = DESK_WIN;
 // A listener polls a shared accept socket alongside a private TCP
 // control stream. On Windows check the stream itself after an idle
 // wait. Never start a blocking packet read based on process state.
@@ -85,7 +86,7 @@ fn read_packet(fd: i64, data: u8[:]) -> i64 {
     return channel_read(fd,data[..n],deadline);
 }
 
-fn worker_begin(fd: i64, data: const u8[:], channel: u8[:]) -> i64 {
+fn worker_begin(fd: i64, data: const u8[:], channel: u8[:], accept_gate: i64 = -1) -> i64 {
     var pair: u8[8] = [0;8];
     if stream_pair(pair) != 0 { return -1; }
     let local = binary::u32le(pair,0) as i64;
@@ -108,7 +109,16 @@ fn worker_begin(fd: i64, data: const u8[:], channel: u8[:]) -> i64 {
         break;
     }
     if DESK_WIN { let _ = native_ctl(peer,0,0); }
-    if ok && send_packet(local,data) {
+    // Transfer the semaphore only to listener processes, after the socket
+    // handshake. The handle is valid in that child and is not inheritable.
+    var job: u8[>..] = [];
+    if ok && accept_gate >= 0 {
+        let handle = desktop_copy_gate(child,accept_gate);
+        ok = handle > 0;
+        job.append(data);
+        binary::write_u64le(job,handle as! u64);
+    }
+    if ok && (if accept_gate >= 0 { send_packet(local,job) } else { send_packet(local,data) }) {
         channel[..4].move_from(pair[..4]);
         return child;
     }

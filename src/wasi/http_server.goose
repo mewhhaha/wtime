@@ -644,6 +644,23 @@ fn http_peer_step<Make,H>(arena: Preview2&, peer: HttpPeer&, peers: const HttpPe
     return true;
 }
 
+// WSAPoll can wake every process sharing a Winsock listener for one
+// connection. Recheck under the shared semaphore so only one process
+// enters accept for that connection. Losers keep servicing their control
+// channel. Never hold the semaphore during TLS or request handling.
+fn accept_http_peer(listener: i64, gate: i64, addr: u8[:]) -> i64 {
+    if gate < 0 { return native_socket(4,listener,0,addr); }
+    let status = native_pool(gate,0);
+    if status != 0 { return status; }
+    let ready = wait_socket(listener,1,0);
+    let fd = if ready > 0 { native_socket(4,listener,0,addr) } else if ready == 0 { -11 } else { ready };
+    if native_pool(gate,1) != 0 {
+        if fd >= 0 { close_file(fd); }
+        return -5;
+    }
+    return fd;
+}
+
 fn http_worker_loop<Make,H>(listener: i64, template: HttpTemplate&, store: wrt::Store&,
     plan: const wcomp::ComponentPre&, config: const Preview2&, env: const wrt::Store&,
     options: HttpServerConfig, w: HttpWorker&) -> i32 {
@@ -778,7 +795,7 @@ fn http_worker_loop<Make,H>(listener: i64, template: HttpTemplate&, store: wrt::
         }
         if w.stop_at < 0 && !w.capped && accept && poll[offset+6] != 0 {
             trace_drain(w.trace_drain,"accept",w.id,peers.len);
-            let fd = native_socket(4,listener,0,addr);
+            let fd = accept_http_peer(listener,w.accept_gate,addr);
             trace_drain(w.trace_drain,"accepted",w.id,fd);
             if fd == -4 || fd == -11 { continue; }
             if fd < 0 { status = 1; break; }
@@ -857,7 +874,15 @@ fn start_http_listeners<Make,H>(listener: i64, template: HttpTemplate&, store: w
     let count = worker_count(options);
     if count == 1 { return http_worker_loop(listener,template,store,plan,config,env,options,worker,Make,H); }
     var children: HttpChild[>..] = [];
+    if SERIAL_ACCEPT {
+        worker.accept_gate = native_pool(-1,1);
+        if worker.accept_gate < 0 { return 1; }
+    }
     let id = start_workers(listener,children,count,worker);
+    if worker.accept_gate >= 0 {
+        let _ = close_native_pool(worker.accept_gate);
+        worker.accept_gate = -1;
+    }
     if id < 0 { return 1; }
     if id < count {
         var local = options;
@@ -1028,8 +1053,14 @@ fn http_reenter<Make,H>(template: HttpTemplate&, store: wrt::Store&, plan: const
         var local = options;
         local.max_concurrent_connections = options.max_concurrent_connections/count;
         if id < options.max_concurrent_connections%count { local.max_concurrent_connections += 1; }
-        worker.trace_drain = data.len == 1 && data[0] == 1;
+        if data.len != (if SERIAL_ACCEPT { 9 } else { 1 }) { return 1; }
+        if SERIAL_ACCEPT {
+            worker.accept_gate = binary::u64le(data,1) as! i64;
+            if worker.accept_gate <= 0 { return 1; }
+        }
+        worker.trace_drain = data[0] == 1;
         let status = http_worker_loop(fd,template,store,plan,config,env,local,worker,Make,H);
+        if worker.accept_gate >= 0 { let _ = close_native_pool(worker.accept_gate); }
         trace_drain(worker.trace_drain,"finished",id,status);
         close_file(fd);
         let _ = send_packet(ctl,[LISTENER_DONE]);

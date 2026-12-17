@@ -61,6 +61,13 @@ fn desktop_join(id: i64, cancel: bool) -> i64 {
     return if ok { binary::u32le(code,0) as i64 } else { -1 };
 }
 
+fn desktop_copy_gate(id: i64, gate: i64) -> i64 {
+    var copy: u8[8] = [0;8];
+    if (wosapi::call(wosapi::WINDOWS_DuplicateHandle,-1,gate,id&0xffffffff,
+        wosapi::address(copy),0,0,2)&0xffffffff) == 0 { return -1; }
+    return binary::u64le(copy,0) as! i64;
+}
+
 fn worker_output(which: i64) -> i64 {
     let src = wosapi::call(wosapi::WINDOWS_GetStdHandle,which);
     var copy: u8[8] = [0;8];

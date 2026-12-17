@@ -76,6 +76,7 @@ fn desktop_parallelism() -> i64 {
 }
 
 // The channel reports EOF directly when the last child descriptor closes.
+fn desktop_copy_gate(id: i64, gate: i64) -> i64 { return -1; }
 fn worker_trace_enabled() -> bool { return false; }
 fn worker_exited(pid: i64) -> bool { return false; }
 

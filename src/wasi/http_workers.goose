@@ -82,6 +82,7 @@ fn http_access_log(a: HttpRequestMetrics) {
 // limit. The parent owns the caller's callback and the total request cap.
 // Private control channels carry claims and completed reports.
 struct HttpWorker {
+    accept_gate: i64 = -1,
     digest: u8[32] = [0;32],
     id: i64 = 0,
     channel: i64 = -1,
@@ -317,9 +318,9 @@ fn start_workers(listener: i64, children: HttpChild[>..]&, count: i64, worker: H
         var job: u8[>..] = [];
         if HTTP_REEXEC {
             job_header(job,LISTENER_JOB,i,worker.digest);
-            if trace_listeners() { job.push(1); }
+            job.push(if trace_listeners() { 1 } else { 0 });
         }
-        let child = worker_begin(listener,job,channel);
+        let child = worker_begin(listener,job,channel,worker.accept_gate);
         if child < 0 { stop_workers(children); return -1; }
         let fd, _ = binary::read_u32le(channel,0);
         if child == 0 {
