@@ -1,7 +1,7 @@
 namespace wosapi;
 
 // Slots shared by the cross-linker and the trusted platform adapters.
-let DARWIN: const u8[:][23] = [
+let DARWIN: const u8[:][27] = [
     "_openat",
     "_close",
     "_dup",
@@ -25,6 +25,10 @@ let DARWIN: const u8[:][23] = [
     "_fchmod",
     "_getpid",
     "_geteuid",
+    "_dispatch_semaphore_create",
+    "_dispatch_semaphore_wait",
+    "_dispatch_semaphore_signal",
+    "_dispatch_release",
 ];
 let DARWIN_openat: i64 = 0;
 let DARWIN_close: i64 = 1;
@@ -50,7 +54,12 @@ let DARWIN_fchmod: i64 = 20;
 let DARWIN_getpid: i64 = 21;
 let DARWIN_geteuid: i64 = 22;
 
-let WINDOWS: const u8[:][23] = [
+let DARWIN_dispatch_semaphore_create: i64 = 23;
+let DARWIN_dispatch_semaphore_wait: i64 = 24;
+let DARWIN_dispatch_semaphore_signal: i64 = 25;
+let DARWIN_dispatch_release: i64 = 26;
+
+let WINDOWS: const u8[:][26] = [
     "CreateFileW",
     "CloseHandle",
     "DuplicateHandle",
@@ -74,6 +83,9 @@ let WINDOWS: const u8[:][23] = [
     "NtOpenProcessToken",
     "NtQueryInformationToken",
     "NtQuerySecurityObject",
+    "CreateSemaphoreW",
+    "WaitForSingleObject",
+    "ReleaseSemaphore",
 ];
 let WINDOWS_CreateFileW: i64 = 0;
 let WINDOWS_CloseHandle: i64 = 1;
@@ -100,4 +112,9 @@ let WINDOWS_NtOpenProcessToken: i64 = 20;
 let WINDOWS_NtQueryInformationToken: i64 = 21;
 let WINDOWS_NtQuerySecurityObject: i64 = 22;
 
+let WINDOWS_CreateSemaphoreW: i64 = 23;
+let WINDOWS_WaitForSingleObject: i64 = 24;
+let WINDOWS_ReleaseSemaphore: i64 = 25;
+
 let NTDLL: i64 = 11;
+let NTDLL_END: i64 = 23;

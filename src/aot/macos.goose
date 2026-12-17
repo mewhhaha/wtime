@@ -4,6 +4,7 @@ import std;
 import binary;
 import aot.x64_asm;
 import aot.mach_object;
+import aot.embedding_layout;
 import platform.files;
 
 fn mac_call(a: X64Asm&, m: ToolImports&, name: const u8[:]) {
@@ -13,6 +14,12 @@ fn mac_call(a: X64Asm&, m: ToolImports&, name: const u8[:]) {
     m.offsets.push(m.names.len);
     m.names.append(name);
     m.names.push(0);
+}
+
+fn embedding_x64_prefix(host: X64Asm&, object: EmbeddingObject&) {
+    var m = ToolImports { platform: true, embedding: true, .. };
+    tool_prefix(host,m);
+    embedding_calls(m,object);
 }
 
 fn tool_prefix(a: X64Asm&, m: ToolImports&) {
@@ -54,7 +61,7 @@ fn tool_prefix(a: X64Asm&, m: ToolImports&) {
             if i == wosapi::DARWIN_fstat { mac_call(a,m,"_fstat$INODE64"); }
             else if i == wosapi::DARWIN_fstatat { mac_call(a,m,"_fstatat$INODE64"); }
             else { mac_call(a,m,name); }
-            let wide = i == wosapi::DARWIN_pread || i == wosapi::DARWIN_pwrite || i == wosapi::DARWIN_lseek ||
+            let wide = i >= wosapi::DARWIN_dispatch_semaphore_create || i == wosapi::DARWIN_pread || i == wosapi::DARWIN_pwrite || i == wosapi::DARWIN_lseek ||
                        i == wosapi::DARWIN_write || i == wosapi::DARWIN_readlinkat || i == wosapi::DARWIN_getdirentries64;
             x64_jmp(a,if wide { result } else { integer });
             x64_bind(a,next);
@@ -86,6 +93,32 @@ fn tool_prefix(a: X64Asm&, m: ToolImports&) {
     x64_mov_mi32(a,false,RDI,0,0x7fff0002);
     x64_ret(a);
     x64_bind(a,ordinary);
+    if m.embedding {
+        let discard = x64_new_label(a);
+        x64_cmp_ri(a,false,RAX,186);
+        x64_jcc(a,CC_NE,discard);
+        mac_call(a,m,"_pthread_self");
+        x64_mov_rr(a,true,RDI,RAX);
+        mac_call(a,m,"_pthread_mach_thread_np");
+        x64_jmp(a,done);
+        x64_bind(a,discard);
+        // Replacing an owned anonymous mapping restores zero-filled
+        // pages for snapshots and pool reuse. MADV_DONTNEED on Darwin
+        // is only a hint and does not provide this guarantee.
+        let other = x64_new_label(a);
+        x64_cmp_ri(a,false,RAX,28);
+        x64_jcc(a,CC_NE,other);
+        x64_mov_ri32(a,RDX,3);
+        x64_mov_ri32(a,RCX,0x1012);
+        x64_mov_ri64(a,R8,0xffffffffffffffff);
+        x64_xor_rr(a,false,R9,R9);
+        mac_call(a,m,"_mmap");
+        x64_cmp_ri(a,true,RAX,-1);
+        x64_jcc(a,CC_E,failure);
+        x64_xor_rr(a,false,RAX,RAX);
+        x64_jmp(a,done);
+        x64_bind(a,other);
+    }
     let numbers: i32[9] = [5,9,60,228,231,437,0x10000,0x10001,318];
     let targets: i64[9] = [stat,alloc,quit,clock,quit,open,message,mkdir,random];
     for n,i in numbers {
@@ -202,6 +235,8 @@ fn tool_prefix(a: X64Asm&, m: ToolImports&) {
     for i in saved.len { x64_pop(a,saved[saved.len-1-i]); }
     x64_pop(a,RBP);
     x64_ret(a);
+
+    if m.embedding { x64_patch_fixups_pic(a,0,0,0); return; }
 
     // main(argc, argv, envp). The slot following argv's null terminator
     // is an optional environment vector pointer for the direct Goose host.

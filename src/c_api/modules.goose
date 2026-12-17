@@ -143,7 +143,7 @@ fn lookup_export(mod: u64, name: const u8[:], func: bool) -> u64 {
 
 fn descriptor(mod: u64, raw: const u8[:], m: wdec::Module&, meta: waot::StoreMeta&, code: waot::StoreCode&) -> bool {
     var layout = waot::StoreElf {};
-    if !waot::store_elf(raw,layout,wwasi::STORE_TARGET == waot::StoreTarget.LinuxA64) { return false; }
+    if !waot::store_elf(raw,layout,waot::store_arch(wwasi::STORE_TARGET) == "aarch64") { return false; }
     var desc: u8[96] = [0;96];
     copy_in(mod+DESCRIPTOR,desc);
     return waot::store_descriptor(raw,layout,load(mod+CODE),desc,m,meta,code);
@@ -152,7 +152,7 @@ fn descriptor(mod: u64, raw: const u8[:], m: wdec::Module&, meta: waot::StoreMet
 fn map_module(mod: u64, data: const u8[:], image: waot::ModuleImage) -> const u8[:] {
     let raw = data[image.start..image.start+image.length];
     var elf = waot::StoreElf {};
-    if !waot::store_elf(raw,elf,wwasi::STORE_TARGET == waot::StoreTarget.LinuxA64) { return "invalid native Store ELF"; }
+    if !waot::store_elf(raw,elf,waot::store_arch(wwasi::STORE_TARGET) == "aarch64") { return "invalid native Store ELF"; }
     // File and virtual offsets can differ in ARM64 images. Keep the
     // serialized size for snapshots and the mapped length for unmap.
     var desc: u8[96] = [0;96];

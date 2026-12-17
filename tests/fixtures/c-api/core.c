@@ -1,7 +1,11 @@
 #define _POSIX_C_SOURCE 200809L
 #include "wtime.h"
 #include <assert.h>
+#ifdef _WIN32
+#include <windows.h>
+#else
 #include <pthread.h>
+#endif
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
@@ -13,12 +17,20 @@ static void expect(wtime_error_t *e, const char *text) {
     wtime_error_delete(e);
 }
 
+#ifdef _WIN32
+static DWORD WINAPI tick(void *engine) {
+    Sleep(20);
+    wtime_engine_increment_epoch(engine);
+    return 0;
+}
+#else
 static void *tick(void *engine) {
     struct timespec delay = {0, 20000000};
     nanosleep(&delay, NULL);
     wtime_engine_increment_epoch(engine);
     return NULL;
 }
+#endif
 
 int main(int argc, char **argv) {
     assert(argc == 2);
@@ -78,10 +90,20 @@ int main(int argc, char **argv) {
     assert(result.kind == WTIME_F64 && result.of.f64 == -42.25);
     expect(wtime_instance_call(s, i, "add", p, 2, &result, 1), "host value does not match the Wasm type");
     assert(!wtime_store_set_epoch_deadline(s, 1));
+#ifdef _WIN32
+    HANDLE worker = CreateThread(NULL, 0, tick, eng, 0, NULL);
+    assert(worker);
+#else
     pthread_t worker;
     assert(!pthread_create(&worker, NULL, tick, eng));
+#endif
     expect(wtime_instance_call(s, i, "spin", NULL, 0, NULL, 0), "execution interrupted");
+#ifdef _WIN32
+    assert(WaitForSingleObject(worker, INFINITE) == WAIT_OBJECT_0);
+    assert(CloseHandle(worker));
+#else
     assert(!pthread_join(worker, NULL));
+#endif
     wtime_engine_delete(eng);
     int32_t sum = 0;
     expect(wtime_instance_call_i32_i32_to_i32(s, i, "add", 10, 32, &sum), "execution interrupted");

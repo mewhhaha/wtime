@@ -54,7 +54,7 @@ DLLs are imported. Keep the matching `wtime-conformance.exe.json` next to
 the executable for source revision and hash reporting.
 
 Cross-compile on Linux x64 and link on a Mac at the same source revision.
-Each build produces ten `*.macos.o` files. Copy them to the Mac's
+Each full build produces ten tool objects and one C library object (`*.macos.o`). Copy them to the Mac's
 `build/` directory before running the link command.
 
 | Mac | Linux build command | Mac link command |
@@ -1976,6 +1976,45 @@ The direct interpreter and AOT hosts share the [exact decimal formatter](../src/
 Run `python3 -B scripts/check_aot_numbers.py --oracle /path/to/rust/wtime-aot`. Both compilers receive the same Wasm. Their native executables read signed decimal bit patterns at runtime and print the reinterpreted floats. The comparison covers 4,132 values per width, decimal input, EOF and malformed integer input.
 
 ### C linking and embedding
+
+The C API uses the same [public header](../include/wtime.h) for shared and
+static linking. Add `--target wtime-c-api` to build just the embedding outputs.
+Start from Linux x64 with goosew and the previous x64 wtime-aot.
+
+| Build flags | Target | Libraries |
+| --- | --- | --- |
+| Default or `--backend aarch64` | Linux x64 or ARM64 | `libwtime_c_api.so`, `libwtime_c_api.a` |
+| `--windows` | Windows x64 | `wtime_c_api.dll`, `wtime_c_api.dll.lib` (import), `wtime_c_api.lib` (static) |
+| `--macos-objects`, optionally `--backend aarch64` | Intel Mac or Apple Silicon | `libwtime_c_api.dylib`, `libwtime_c_api.a` after [linking on the Mac](#windows-and-mac-command-line-tools) |
+
+The [Goose linker](../src/aot/embedding_object.goose) reuses the linked
+instruction stream, emitting assembler relocations for the writable context
+and platform calls. Linux x64 uses GNU as and ar. Cross builds need LLVM
+(`llvm-mc`, `llvm-ar` and, on Windows targets, `llvm-dlltool` and `lld-link`).
+Windows static clients link kernel32, bcrypt and ntdll. The Windows adapter
+preserves the nonvolatile SIMD registers and translates register and stack
+arguments on calls in both directions. The desktop pool uses system
+semaphores. Epoch interrupts can still enter from a second thread.
+
+To compare both libraries with Rust `6946bfe6`, prepare the three guest inputs
+with WABT and run the client check on the target. On Windows use Python 3
+and Clang with the MSVC SDK. Set `RUST` to the Rust checkout and `TOOLS` to
+the directory containing the finished libraries.
+
+```sh
+mkdir -p clients
+for guest in core command callback; do
+  wat2wasm "tests/fixtures/c-api/$guest.wat" -o "clients/$guest.wasm"
+done
+cargo +1.99.0 build --locked --manifest-path "$RUST/tools/wtime-c-api/Cargo.toml"
+python3 -B scripts/check_c_embedding.py "$RUST" "$TOOLS" clients
+```
+
+The check uses sections 0, 1, 1c and 6 of the original C client. It exchanges
+modules and snapshots in all nine producer/reader combinations and compares
+fuel. Five additional clients cover lifecycle, reentrant callbacks, epoch
+interruption, stale handles and Preview 1 commands. This check excludes
+components and HTTP.
 
 The Linux ELF shared library writer emits section headers for the link editor as well as program headers for the dynamic loader. The section table adds 712 bytes to a library with read-only data and leaves the load segments unchanged. The end-to-end suite uses `cc` to link a C99 program to a generated x64 library and checks arithmetic, persistent globals, memory and data initialization in a fresh process. Its ten-argument call exercises all six System V integer argument registers and four stack arguments during lazy initialization and on a second invocation. Floating-point parameters use a separate calling convention and are outside this check. Cached x64 and AArch64 shared libraries use a new cache revision. The ten-argument direct call is specific to x64.
 

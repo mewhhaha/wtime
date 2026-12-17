@@ -3,6 +3,7 @@ namespace waot;
 import std;
 import aot.a64_asm;
 import aot.mach_object;
+import aot.embedding_layout;
 import platform.files;
 
 fn mac_call(a: A64Asm&, m: ToolImports&, name: const u8[:]) {
@@ -32,6 +33,14 @@ fn mac_frame(a: A64Asm&, enter: bool) {
     if !enter { a64_frame(a,832,false); }
 }
 
+fn embedding_arm_prefix(host: A64Asm&, object: EmbeddingObject&) {
+    var m = ToolImports { platform: true, embedding: true, .. };
+    host.platform_call = a64_new_label(host);
+    a64_bind(host,host.platform_call);
+    tool_prefix(host,m);
+    embedding_calls(m,object);
+}
+
 fn tool_prefix(a: A64Asm&, m: ToolImports&) {
     m.arm = true;
     m.names.append("\x00_main\x00");
@@ -55,7 +64,7 @@ fn tool_prefix(a: A64Asm&, m: ToolImports&) {
             if i == wosapi::DARWIN_openat { a64_str64_uoff(a,3,31,0); }
             if i == wosapi::DARWIN_fcntl { a64_str64_uoff(a,2,31,0); }
             mac_call(a,m,name);
-            let wide = i == wosapi::DARWIN_pread || i == wosapi::DARWIN_pwrite || i == wosapi::DARWIN_lseek ||
+            let wide = i >= wosapi::DARWIN_dispatch_semaphore_create || i == wosapi::DARWIN_pread || i == wosapi::DARWIN_pwrite || i == wosapi::DARWIN_lseek ||
                        i == wosapi::DARWIN_write || i == wosapi::DARWIN_readlinkat || i == wosapi::DARWIN_getdirentries64;
             a64_b(a,if wide { result } else { integer });
             a64_bind(a,next);
@@ -88,6 +97,29 @@ fn tool_prefix(a: A64Asm&, m: ToolImports&) {
     a64_mov_imm64(a,0,0);
     a64_b(a,done);
     a64_bind(a,ordinary);
+    if m.embedding {
+        let discard = a64_new_label(a);
+        a64_mov_imm64(a,9,178);
+        a64_cmp(a,8,9,1,discard);
+        mac_call(a,m,"_pthread_self");
+        mac_call(a,m,"_pthread_mach_thread_np");
+        a64_b(a,done);
+        a64_bind(a,discard);
+        // Restore zero-filled anonymous pages for snapshots and pool reuse.
+        let other = a64_new_label(a);
+        a64_mov_imm64(a,9,233);
+        a64_cmp(a,8,9,1,other);
+        a64_mov_imm64(a,2,3);
+        a64_mov_imm64(a,3,0x1012);
+        a64_mov_imm64(a,4,0xffffffffffffffff);
+        a64_mov_imm64(a,5,0);
+        mac_call(a,m,"_mmap");
+        a64_mov_imm64(a,9,0xffffffffffffffff);
+        a64_cmp(a,0,9,0,failure);
+        a64_mov_imm64(a,0,0);
+        a64_b(a,done);
+        a64_bind(a,other);
+    }
     let calls: u64[14] = [94,63,64,57,101,113,222,215,226,437,80,0x7000,0x7001,278];
     for nr in calls {
         let next = a64_new_label(a);
@@ -195,6 +227,8 @@ fn tool_prefix(a: A64Asm&, m: ToolImports&) {
     a64_bind(a,done);
     mac_frame(a,false);
     a64_ret(a);
+
+    if m.embedding { return; }
 
     // main(argc, argv, envp). Preserve the environment vector only for
     // the direct Goose host. The private stack ends with argv's null and envp.

@@ -3,18 +3,27 @@ namespace waot;
 import std;
 import binary;
 import aot.tool_layout;
+import aot.embedding_layout;
 
 // Keep the generated tool and its constants in one position-independent
 // section. Only calls to the OS need external branch relocations.
 root struct ToolImports {
     host_env: bool = false,
     platform: bool = false,
+    embedding: bool = false,
     arm: bool = false,
     calls: i64[>..] = [],
     names: u8[>..] = [],
     offsets: i64[>..] = [],
     startup: i64 = 0,
     guest: i64 = 0,
+}
+
+fn embedding_calls(m: const ToolImports&, obj: EmbeddingObject&) {
+    obj.mac = true;
+    obj.imports.append(m.names);
+    obj.offsets.append(m.offsets);
+    for pos in m.calls { obj.calls.push(if m.arm { pos } else { pos-1 }); }
 }
 
 fn tool_image(m: ToolImports&, image: const u8[:], out: u8[>..]&) -> bool {

@@ -2,6 +2,9 @@
 // deliberately absent from the installed compiler's import namespace.
 import std;
 import os;
+import aot.embedding_object;
+import aot.embedding_layout;
+import tool_platform;
 import binary;
 import types.features;
 import types.types;
@@ -37,7 +40,9 @@ fn main() {
     let argv = args();
     var raw: u8[>..] = [];
     let scalar = argv.len == 4 && argv[3] == "--scalar";
-    if (!scalar && argv.len != 3) || !read_file(argv[1],raw) { exit(1); }
+    let archive = !scalar && argv.len == 4;
+    var object = waot::EmbeddingObject {};
+    if (!scalar && !archive && argv.len != 3) || !read_file(argv[1],raw) { exit(1); }
     var m = wdec::Module {};
     let features = wtype::features_all_phase3_core();
     let limits = wtype::limits_default();
@@ -45,6 +50,7 @@ fn main() {
     check(wval::validate_for_codegen(m,features,limits));
     if m.has_start || m.memories.len != 1 || m.memories[0].index_type != wtype::IndexType.I64 { exit(1); }
     var a = waot::A64Asm {};
+    waot::embedding_arm_prefix(a,object);
     var labels: i64[>..] = [];
     for _ in wdec::mod_total_funcs(m) { labels.push(waot::a64_new_label(a)); }
     let fault = waot::a64_new_label(a);
@@ -116,6 +122,19 @@ fn main() {
     var code: u8[>..] = [];
     for word in a.words { binary::write_u32le(code,word); }
     var out: u8[>..] = [];
+    if archive {
+        object.arm = true;
+        object.gap = waot::ELF_ARM_GAP as i64;
+        waot::embedding_layout(object,code.len as u64,a.rodata.len as u64,names,syms);
+        for i in a.ro_refs.len/2 {
+            if a.ro_refs[2*i+1] == (waot::align_up(a.rodata.len as u64,4096)+waot::ELF_ARM_GAP) as i64 { object.state.push(4*a.ro_refs[2*i]); }
+        }
+    }
     waot::emit_cdylib_elf64(waot::EM_AARCH64,code,a.rodata,names,syms,out);
     if !write_file_atomic(argv[2],out) { exit(1); }
+    if archive {
+        var assembly: u8[>..] = [];
+        waot::embedding_asm(object,out,assembly);
+        if !write_file_atomic(argv[3],assembly) { exit(1); }
+    }
 }

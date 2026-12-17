@@ -8,6 +8,8 @@ import types.error;
 import runtime.engine;
 import runtime.canonical;
 import aot.store_layout;
+import aot.serialized;
+import wasi.store_target;
 import decode.module;
 import runtime.store;
 import aot.store_metadata;
@@ -80,7 +82,10 @@ fn recycle_memory(eng: u64, base: u64, size: u64) -> bool {
     let keep: u64 = if size < 262144 { size & ~4095 } else { 262144 };
     let zero: u8[4096] = [0;4096];
     for i in keep/4096 { copy_out(base+4096*i,zero); }
-    if advise(base+keep,RESERVATION-keep,4) != 0 || protect(base,RESERVATION,0) != 0 { return false; }
+    // Windows decommits the whole reservation in the protection call.
+    if wwasi::STORE_TARGET != waot::StoreTarget.WindowsX64 &&
+        advise(base+keep,RESERVATION-keep,4) != 0 { return false; }
+    if protect(base,RESERVATION,0) != 0 { return false; }
     let node = alloc(16);
     if node == 0 { return false; }
     save(node,load(eng+WARM_MEMORY));

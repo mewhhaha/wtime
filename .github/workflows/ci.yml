@@ -323,8 +323,8 @@ jobs:
           path: reference
           persist-credentials: false
       - *wabt
-      - name: Install LLVM for ARM64 instruction checks
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends llvm
+      - name: Install LLVM for ARM64 checks and cross-platform C libraries
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends llvm lld
       - run: |
           goosew src/test_store_compile.goose --target wasm-direct --wasm-memory64 --wasm-max-pages 1048576 -O2 -o compiler.wasm
           "$HOME/.local/opt/prev-wtime/wtime-aot" compiler.wasm --backend x64 -o compiler.elf
@@ -343,6 +343,11 @@ jobs:
           cp build/wtime-cli{,.host.elf} build/wtime-wasi{,.host.elf} images/
           cp build/wtime-wasi-run.host.elf build/wtime-run.host.elf build/wtime-run images/
           cp build/libwtime_c_api.so build/libwtime_scalar.so images/
+          cp build/libwtime_c_api.a images/libwtime_c_api.arm64.a
+          mkdir -p images/clients
+          for guest in core command callback; do
+            wat2wasm "tests/fixtures/c-api/$guest.wat" -o "images/clients/$guest.wasm"
+          done
           python3 -B scripts/check_c_api.py reference --prepare-arm-config images/config \
             --wtime-aot "$HOME/.local/opt/prev-wtime/wtime-aot"
           python3 -B scripts/build.py --backend aarch64 --target wtime-run --system-tls --out-dir build/tls \
@@ -353,6 +358,7 @@ jobs:
           WTIME_AOT_BIN="$HOME/.local/opt/prev-wtime/wtime-aot" python3 -B scripts/check_arm_runner.py --build-poll images/poll.elf
           python3 -B scripts/build.py --windows --wtime-aot "$HOME/.local/opt/prev-wtime/wtime-aot"
           cp build/*.exe build/wtime-conformance.exe.json images/
+          cp build/wtime_c_api.dll build/wtime_c_api*.lib images/
           for guest in clock random io files links; do
             wat2wasm "tests/fixtures/native-wasi/$guest.wat" -o "images/wasi-$guest.wasm"
           done
@@ -388,7 +394,7 @@ jobs:
     runs-on: ${{ matrix.runner }}
     # On a busy Apple Silicon host the locked suites alone took 14 min.
     # Allow time for the native Store replay and artifact capture as well.
-    timeout-minutes: ${{ matrix.target == 'aarch64-macos' && 40 || 20 }}
+    timeout-minutes: ${{ matrix.target == 'aarch64-macos' && 40 || 30 }}
     steps:
       - name: Preserve the locked corpus bytes
         if: matrix.target == 'x86_64-windows'
@@ -408,6 +414,19 @@ jobs:
         with:
           name: goose-images
           path: images
+      - name: Build the reference C library
+        if: matrix.target != 'x86_64-linux'
+        run: cargo +1.99.0 build --locked --manifest-path reference/tools/wtime-c-api/Cargo.toml
+      - name: Compare DLL and static library clients on Windows
+        if: runner.os == 'Windows'
+        env:
+          PYTHONUTF8: '1'
+        run: python -B scripts/check_c_embedding.py reference images images/clients
+      - name: Compare shared and static library clients on Linux ARM64
+        if: matrix.target == 'aarch64-linux'
+        run: |
+          mv images/libwtime_c_api.arm64.a images/libwtime_c_api.a
+          python3 -B scripts/check_c_embedding.py reference images images/clients
       - name: Execute matching Goose Store images and reject foreign versions
         run: python -B scripts/check_store_targets.py --execute reference/tools/wtime-component-host/target/debug/wtime-run${{ runner.os == 'Windows' && '.exe' || '' }} ${{ matrix.target }} images
       - name: Compare raw and precompiled commands on Linux ARM64
@@ -454,6 +473,7 @@ jobs:
           tools=images
           if [ "$(uname -m)" = arm64 ]; then tools=images/arm64; fi
           python -B scripts/link_macos.py "$tools" --arch "$(uname -m)"
+          python -B scripts/check_c_embedding.py reference "$tools" images/clients
           cargo +1.99.0 build --locked --manifest-path reference/Cargo.toml -p wtime-cli -p wtime-conformance
           cargo +1.99.0 build --locked --manifest-path reference/tools/wtime-goose/Cargo.toml
           oracle=reference/tools/wtime-goose/target/debug/wtime-goose

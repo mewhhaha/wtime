@@ -3,8 +3,8 @@ namespace wwasi;
 import std;
 import wasi.native;
 
-// The embedding owns these eventfd semaphores. Listener threads and
-// forked workers share the kernel counters even with private Wasm heaps.
+// The embedding owns the counters shared between its private Wasm heaps.
+// Linux uses eventfd, macOS uses dispatch semaphores and Windows uses HANDLEs.
 struct SlotPool {
     limit: i64 = 0,
     fds: i64[4] = [-1;4],
@@ -19,7 +19,7 @@ struct SlotRequest {
 
 fn close_slot_pool(pool: SlotPool) {
     for fd in pool.fds {
-        if fd >= 0 { let _ = native_ctl(fd,0,0); }
+        if fd >= 0 { let _ = close_native_pool(fd); }
     }
 }
 

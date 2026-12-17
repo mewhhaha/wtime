@@ -2,6 +2,9 @@ namespace wcapi;
 
 import std;
 import wasi.pool;
+import wasi.store_target;
+import aot.serialized;
+import wasi.command_platform;
 import types.types;
 import types.features;
 import types.error;
@@ -39,6 +42,8 @@ fn command_budget(eng: u64, cfg: u64, limits: wrt::ExecutionLimits&) -> u64 {
 // Only paths explicitly supplied by the embedder can become preopens.
 // Guest-relative operations continue to use the normal WASI file table.
 fn host_dir(path: const u8[:]) -> i64 {
+    if waot::store_os(wwasi::STORE_TARGET) != "linux" { return wwasi::native_preopen(path); }
+    // There is no command-line grant descriptor in a Linux C embedder.
     var name: u8[>..] = [];
     name.append(path);
     name.push(0);

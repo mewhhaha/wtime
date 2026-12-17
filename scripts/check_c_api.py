@@ -211,7 +211,7 @@ def check(tmp, executable, label, library, api, used):
     return passed
 
 
-def compare_core(tmp, source, libraries):
+def compare_core(tmp, source, libraries, build_client=None):
     # Reuse the original fixture builder, all assertions from sections
     # 0, 1 and 1c, and the same public header. Add file exchange points
     # and compare the precise balance in addition to the original check.
@@ -224,7 +224,7 @@ def compare_core(tmp, source, libraries):
         + 'std::fs::write("host.wasm", build_core_host_import_wasm()).unwrap(); }\n'
     )
     subprocess.run(["rustc", "--edition", "2024", fixture], cwd=tmp, check=True)
-    subprocess.run([tmp / "fixture"], cwd=tmp, check=True)
+    subprocess.run([tmp / ("fixture.exe" if os.name == "nt" else "fixture")], cwd=tmp, check=True)
     client = src.split('const C_SMOKE_PROGRAM: &str = r#"', 1)[1].split('"#;', 1)[0]
     client = (client[:client.index("    /* 2.")] +
               client[client.index("    /* 6."):client.index("    /* 7.")] +
@@ -263,16 +263,22 @@ def compare_core(tmp, source, libraries):
                             'puts(wtime_error_message(err)); wtime_error_delete(err);')
     (tmp / "core.c").write_text(client)
 
+    clients = {}
+
     def exercise(label, path, output, other="-"):
         # Only pass native images just produced in this temporary directory.
-        result = subprocess.run([tmp / label, path, output, label + ".snap", other, "host.wasm", "-"], cwd=tmp,
+        result = subprocess.run([clients[label], path, output, label + ".snap", other, "host.wasm", "-"], cwd=tmp,
                                 check=True, text=True, capture_output=True, timeout=30)
         return result.stdout, result.stderr
 
     reference = None
     for label, library in libraries.items():
-        subprocess.run(["cc", "-std=c99", "-Iinclude", "core.c", library, "-lm", "-o", label],
-                       cwd=tmp, check=True)
+        if build_client:
+            clients[label] = build_client(tmp, label, tmp / "core.c", library)
+        else:
+            subprocess.run(["cc", "-std=c99", "-Iinclude", "core.c", library, "-lm", "-o", label],
+                           cwd=tmp, check=True)
+            clients[label] = tmp / label
         result = exercise(label, "math.wasm", label + ".cwasm")
         (tmp / (label + ".snap")).rename(tmp / (label + ".original"))
         print(f"{label} raw module passed, {result[0].splitlines()[0]}")

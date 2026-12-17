@@ -3,6 +3,7 @@ namespace waot;
 import std;
 import binary;
 import aot.store_dwarf;
+import aot.embedding_layout;
 
 // x86-64 GP registers
 let RAX: u8 = 0;
@@ -105,6 +106,8 @@ struct X64LeafInstruction {
 
 root struct X64Asm {
     platform_call: i64 = -1,
+    object: EmbeddingObject&? = null,
+    windows_abi: bool = false,
     tls_table: i64 = -1,
     isa: i32 = 2,
     // Preserve rel32 fixups when an incremental body branches into
@@ -424,6 +427,7 @@ fn x64_cmp_mi8(a: X64Asm&, w64: bool, base: u8, disp: i32, imm: i8) {
 }
 
 fn x64_mov_rodata_addr(a: X64Asm&, dst: u8, ro_off: i64) {
+    if a.object { x64_lea_rip(a,dst,2,ro_off); return; }
     if a.platform_call >= 0 { x64_lea_rip(a,dst,2,ro_off); return; }
     x64_rex(a, true, 0, 0, dst);
     a.code.push(0xB8 | (dst & 7));

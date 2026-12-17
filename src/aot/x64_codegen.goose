@@ -12,6 +12,7 @@ import aot.x64_numbers;
 import aot.number_imports;
 import aot.x64_process;
 import aot.elf;
+import aot.embedding_layout;
 import aot.guest_dwarf;
 import aot.x64_asm;
 import aot.store_incremental;
@@ -2722,7 +2723,7 @@ fn compile_x64_emit_all(
     if cdylib { a.profile_base = 24; }
     let precommit_host = guards && !library && (if cdylib { embedding } else { sparse_host });
     var lazy_sparse = false;
-    if !cdylib && !precommit_host && m.memories.len > 0 {
+    if !library && !precommit_host && m.memories.len > 0 {
         let sh = m.memories[0].page_size_log2;
         var mp: u64 = (67108864 as u64) >> sh;
         if m.memories[0].limits.has_max {
@@ -2922,6 +2923,19 @@ fn compile_x64_emit_all(
                     for c in name { if c == 0 { nul = true; break; } }
                     if nul { continue; }
                 }
+                if a.windows_abi {
+                    // Win64 makes RSI, RDI and XMM6..15 nonvolatile. Repack
+                    // the first six arguments for the common integer wrapper.
+                    x64_push(a,RDI); x64_push(a,RSI);
+                    x64_sub_ri(a,true,RSP,160);
+                    for i in 10 { x64_movdqu_mr(a,RSP,16*(i as i32),6+(i as u8)); }
+                    x64_mov_rr(a,true,RDI,RCX);
+                    x64_mov_rr(a,true,RSI,RDX);
+                    x64_mov_rr(a,true,RDX,R8);
+                    x64_mov_rr(a,true,RCX,R9);
+                    if ft.len1 >= 5 { x64_mov_rm(a,true,R8,RSP,176+40); }
+                    if ft.len1 >= 6 { x64_mov_rm(a,true,R9,RSP,176+48); }
+                }
                 // Save callee-saved regs R12..R15
                 x64_push(a, R12); x64_push(a, R13); x64_push(a, R14); x64_push(a, R15);
                 x64_lea_rip(a,R15,3,0);
@@ -2945,6 +2959,16 @@ fn compile_x64_emit_all(
                     x64_jmp(a,retry);
                     x64_bind(a,acquired);
                     a.code.append([0x41,0xff,0x47,0x74]); // inc dword [r15+116]
+                    if a.windows_abi {
+                        let ready = x64_new_label(a);
+                        x64_cmp_mi8(a,false,R15,116,1);
+                        x64_jcc(a,CC_NE,ready);
+                        x64_mov_ri32(a,RAX,0x10005);
+                        x64_syscall(a);
+                        x64_test_rr(a,true,RAX,RAX);
+                        x64_jcc(a,CC_NE,allocation);
+                        x64_bind(a,ready);
+                    }
                 }
                 x64_call(a, init_lbl);
                 // Stack arguments start above the four saved registers
@@ -2958,7 +2982,10 @@ fn compile_x64_emit_all(
                 if ft.len1 >= 5 { x64_push(a, R8); }
                 if ft.len1 >= 6 { x64_push(a, R9); }
                 for i in 6..ft.len1 {
-                    x64_mov_rm(a,true,RAX,R11,(40 + (i-6)*8) as i32);
+                    // On Windows also skip the extra register saves, the
+                    // 32-byte shadow space and arguments 5 and 6.
+                    let base = if a.windows_abi { 40+176+32+16 } else { 40 };
+                    x64_mov_rm(a,true,RAX,R11,(base + (i-6)*8) as i32);
                     x64_push(a,RAX);
                 }
                 x64_call(a, func_lbls[ex.index]);
@@ -2970,11 +2997,24 @@ fn compile_x64_emit_all(
                     let nested = x64_new_label(a);
                     a.code.append([0x41,0xff,0x4f,0x74]); // dec dword [r15+116]
                     x64_jcc(a,CC_NE,nested);
+                    if a.windows_abi {
+                        x64_push(a,RAX);
+                        x64_mov_ri32(a,RAX,0x10006);
+                        x64_syscall(a);
+                        x64_test_rr(a,true,RAX,RAX);
+                        x64_jcc(a,CC_NE,allocation);
+                        x64_pop(a,RAX);
+                    }
                     x64_xor_rr(a,false,R11,R11);
                     x64_mov_mr(a,false,R15,112,R11);
                     x64_bind(a,nested);
                 }
                 x64_pop(a, R15); x64_pop(a, R14); x64_pop(a, R13); x64_pop(a, R12);
+                if a.windows_abi {
+                    for i in 10 { x64_movdqu_rm(a,6+(i as u8),RSP,16*(i as i32)); }
+                    x64_add_ri(a,true,RSP,160);
+                    x64_pop(a,RSI); x64_pop(a,RDI);
+                }
                 x64_ret(a);
                 let nm = wdec::mod_slice(m, ex.name);
                 let nstart = sym_names.len;
@@ -2986,6 +3026,16 @@ fn compile_x64_emit_all(
         let dg_cd = debug;
         let frame = if dg_cd { guest_frames(dg_cd,a.rodata) } else { -1 };
         let c_code_vaddr, c_ro_vaddr, c_bss_vaddr = cdylib_layout(a.code.len as u64, a.rodata.len as u64, sym_names.len, syms.len,library && guards);
+        let object = a.object;
+        if object {
+            embedding_layout(object,a.code.len as u64,a.rodata.len as u64,sym_names,syms);
+            for fx in a.fixups {
+                if fx.kind == 1 || (fx.kind == 3 && fx.label != 0) {
+                    return wtype::err_new(wtype::ErrorKind.Link,"invalid static embedding relocation");
+                }
+                if fx.kind == 3 { object.state.push(fx.pos-3); }
+            }
+        }
         x64_patch_fixups_pic(a, c_code_vaddr, c_ro_vaddr, c_bss_vaddr);
         if dg_cd {
             emit_cdylib_elf64(EM_X86_64, a.code, a.rodata, sym_names, syms, out,library && guards,dg_cd.defs,frame,small);
@@ -3189,11 +3239,13 @@ fn compile_x64_with_linker<Bind>(m: const wdec::Module&, cdylib: bool, guards: b
     support: const u8[:], process_lib: const u8[:], pgo: Pgo&?, out: u8[>..]&,
     direct_name: const u8[:], direct_code: const u8[:], spectre: bool, debug_info: bool = false, small: bool = false,
     pblobs: const X64ParallelBlobs&? = null, pre_hr: const u64[:] = [], isa: i32 = 2,
-    session: StoreSession&? = null, direct_exports: bool = false, platform: const u8[:] = []) -> wtype::Error {
+    session: StoreSession&? = null, direct_exports: bool = false, platform: const u8[:] = [], object: EmbeddingObject&? = null) -> wtype::Error {
     let embedding = direct_code.len > 0;
     let library = cdylib && !embedding;
     let needs_sup = x64_needs_support(m, cdylib, embedding, library);
-    var a = X64Asm { isa: isa, direct_exports: direct_exports, .. };
+    var a = X64Asm { object: object, isa: isa, direct_exports: direct_exports, .. };
+    let embedding_object = object;
+    if embedding_object { a.windows_abi = embedding_object.windows; }
     // A private tool linker may supply a position-independent host prefix.
     // Its first instruction handles the process support library's system calls.
     if platform.len != 0 {

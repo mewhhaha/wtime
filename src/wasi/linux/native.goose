@@ -16,3 +16,5 @@ extern fn native_shutdown_fd() -> i64 = "wt_shutdown_fd";
 extern fn native_cancel_worker(pid: i64) -> i64 = "wt_cancel_worker";
 extern fn native_parallelism() -> i64 = "wt_parallelism";
 extern fn native_pool(fd: i64, op: i64) -> i64 = "wt_pool";
+
+fn close_native_pool(fd: i64) -> i64 { return native_ctl(fd,0,0); }

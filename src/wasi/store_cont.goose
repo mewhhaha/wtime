@@ -74,7 +74,7 @@ fn open_stack_budget(limit: i64) -> StackBudget {
 }
 
 fn close_stack_budget(budget: StackBudget&) -> bool {
-    if budget.fd < 0 || native_ctl(budget.fd,0,0) != 0 { return false; }
+    if budget.fd < 0 || close_native_pool(budget.fd) != 0 { return false; }
     budget.fd = -1;
     return true;
 }

@@ -231,7 +231,10 @@ def build_goose(goosew: str, src: str, flags: list[str], *, runner: bool = False
                 (stage / directory.name).symlink_to(directory, target_is_directory=True)
         entry = stage / Path(src).name
         shutil.copyfile(ROOT / src, entry)
-        if src == "src/tool_link.goose":
+        desktop = src == "src/tool_link.goose" or (embedding and tool_os)
+        if embedding and not desktop:
+            shutil.copyfile(ROOT / "src/aot/embedding_linux.goose", stage / "tool_platform.goose")
+        if desktop:
             shutil.copyfile(ROOT / "src/aot" / f"{tool_os}.goose", stage / "tool_platform.goose")
             backend = "a64" if tool_os == "macos_arm" else "x64"
             shutil.copyfile(ROOT / "src/aot" / f"tool_{backend}.goose", stage / "tool_backend.goose")
@@ -239,7 +242,7 @@ def build_goose(goosew: str, src: str, flags: list[str], *, runner: bool = False
             source = stage / f"{library}.goose"
             shutil.copyfile(ROOT / "src/aot/support" / source.name, source)
             if library == "process":
-                paths = "tool_path.goose" if src == "src/tool_link.goose" else "linux_path.goose"
+                paths = "tool_path.goose" if desktop else "linux_path.goose"
                 with source.open("ab") as out:
                     out.write((ROOT / "src/aot/support" / paths).read_bytes())
             if (runner or embedding or src == "src/tool_link.goose") and library == "process":
@@ -248,9 +251,9 @@ def build_goose(goosew: str, src: str, flags: list[str], *, runner: bool = False
             if (runner or embedding or src == "src/tool_link.goose") and library == "process":
                 with source.open("ab") as out:
                     out.write((ROOT / "src/aot/support/store_core.goose").read_bytes())
-                    if src == "src/tool_link.goose":
+                    if desktop:
                         out.write((ROOT / "src/aot/support/tool_store.goose").read_bytes())
-            if (runner or embedding) and library == "process":
+            if (runner or embedding) and not desktop and library == "process":
                 with source.open("ab") as out:
                     out.write((ROOT / "src/aot/support/runner.goose").read_bytes())
                     if runner and system_tls:
@@ -371,9 +374,51 @@ def link_linux_host(goosew: str, prev_aot: str, compiler_hash: str, cache_dir: P
         return compile_native(*compiler, host_wasm, backend, elf_path, *options)
 
 
+def package_c_library(stage: Path, output: Path, tool_os: str, arm: bool) -> None:
+    """Assemble the private linker's relocation records and archive its PIC code."""
+    apple = tool_os.startswith("macos")
+    cpu = "aarch64" if arm else "x86_64"
+    target = "apple-macos12" if apple else "pc-windows-msvc" if tool_os else "linux-gnu"
+    obj = "wtime.obj" if tool_os == "windows" else "wtime.o"
+    if not tool_os and not arm:
+        run(["as", "--64", "-o", obj, "library.s"], cwd=stage)
+    else:
+        run(["llvm-mc", f"--triple={cpu}-{target}", "-filetype=obj", "library.s", "-o", obj], cwd=stage)
+    if tool_os == "windows":
+        # Explicit import libraries let lld cross-link without a Windows SDK.
+        # Both the import set and the exports come from the trusted linker.
+        exports = []
+        imports: dict[str, set[str]] = {}
+        for line in (stage / "library.s").read_text().splitlines():
+            if line.startswith(".globl "):
+                exports.append(line.split()[1])
+            elif line.startswith("# import "):
+                _, _, dll, name = line.split()
+                imports.setdefault(dll, set()).add(name)
+        (stage / "wtime.def").write_text("EXPORTS\n" + "\n".join(exports) + "\n")
+        libs = []
+        for dll, names in sorted(imports.items()):
+            definition = f"{dll}.def"
+            (stage / definition).write_text(f"LIBRARY {dll}.dll\nEXPORTS\n" + "\n".join(sorted(names)) + "\n")
+            libs.append(f"{dll}.lib")
+            run(["llvm-dlltool", "-m", "i386:x86-64", "-d", definition, "-l", libs[-1]], cwd=stage)
+        run(["lld-link", "/dll", "/noentry", "/out:wtime_c_api.dll", "/implib:wtime_c_api.dll.lib",
+             "/def:wtime.def", obj, *libs], cwd=stage)
+        run(["lld-link", "/lib", "/out:wtime_c_api.lib", obj], cwd=stage)
+        for name in ("wtime_c_api.dll", "wtime_c_api.dll.lib", "wtime_c_api.lib"):
+            shutil.copyfile(stage / name, output / name)
+    elif apple:
+        # link_macos.py completes the archive and signed dylib on the target.
+        shutil.copyfile(stage / obj, output / "libwtime_c_api.macos.o")
+    else:
+        # A host-only GNU ar may omit the symbol index for foreign ELF.
+        run(["llvm-ar" if arm else "ar", "rcs", "libwtime_c_api.a", obj], cwd=stage)
+        shutil.copyfile(stage / "libwtime_c_api.a", output / "libwtime_c_api.a")
+
+
 def build_c_library(goosew: str, prev_aot: str, opt: str, cache_dir: Path, dest: Path,
                     *, entrypoint: str = "c_api_linux.goose", scalar: Path | None = None,
-                    arm_store: bool = False) -> None:
+                    arm_store: bool = False, tool_os: str = "", static: bool = False) -> None:
     # Keep both the native-pointer imports and the tool that links them
     # private. The shipped wtime-aot has no resolver for these imports.
     # Give the library enough virtual space for a 256 MiB native
@@ -388,16 +433,26 @@ def build_c_library(goosew: str, prev_aot: str, opt: str, cache_dir: Path, dest:
         linker = stage / "linker"
         # Match the ARM64 private host's 64 GiB memory64 ceiling. The
         # x64 host has room for a 256 GiB reservation.
-        pages = 1048576 if arm_store else 4194304
-        build_host(goosew, flags(pages, library), entrypoint, linux=not arm_store, arm_store=arm_store)
+        arm = arm_store or tool_os == "macos_arm"
+        pages = 1048576 if arm else 4194304
+        build_host(goosew, flags(pages, library), entrypoint, linux=not (arm_store or tool_os),
+                   arm_store=arm_store, tool=bool(tool_os), windows=tool_os == "windows",
+                   apple_arm=tool_os == "macos_arm")
         # Like wtime-aot this linker decodes every instruction into a
         # single pool before emitting the native library.
-        link_source = "src/c_api_arm_link.goose" if arm_store else "src/c_api_link.goose"
-        build_goose(goosew, link_source, flags(int(AOT_PAGES), stage / "linker.wasm"))
+        link_source = "src/c_api_arm_link.goose" if arm else "src/c_api_link.goose"
+        build_goose(goosew, link_source, flags(int(AOT_PAGES), stage / "linker.wasm"), tool_os=tool_os)
         run([prev_aot, str(stage / "linker.wasm"), "--backend", "x64", "-o", str(linker)])
         linker.chmod(0o700)
-        run([str(linker), "--allow-files", "/", "--", str(library), str(dest)])
-        dest.chmod(0o644)
+        image = stage / "library.so"
+        assembly = stage / "library.s"
+        extra = [str(assembly)] if static or tool_os else []
+        run([str(linker), "--allow-files", "/", "--", str(library), str(image), *extra])
+        if extra:
+            package_c_library(stage, dest.parent, tool_os, arm)
+        if not tool_os:
+            shutil.copyfile(image, dest)
+            dest.chmod(0o644)
         if scalar is not None:
             compat = dest.with_name("libwtime_scalar.so")
             run([str(linker), "--allow-files", "/", "--", str(scalar), str(compat), "--scalar"])
@@ -463,7 +518,7 @@ def build_all(stage: Path) -> int:
         tool_os = "macos_arm"
     if tool_os:
         supported = ["wtime-cli", "wtime-component", "wtime-conformance", "wtime-probe", "wtime-wasi",
-                     "wtime-bindgen", "wtime-aot", "wtime-run", "wtime-wasi-run"]
+                     "wtime-bindgen", "wtime-aot", "wtime-run", "wtime-wasi-run", "wtime-c-api"]
         if args.macos_objects:
             supported.append("wtime-goose")
         if args.target and not set(args.target).issubset(supported):
@@ -508,14 +563,19 @@ def build_all(stage: Path) -> int:
 
     t_all = time.monotonic()
     # Normal Wasm compilation already type-checks its input.
+    embedding = any(name == "wtime-c-api" for name, _ in selected)
+    entries = [(name, src) for name, src in selected if not tool_os or name != "wtime-c-api"]
     if args.check_only:
-        for _, src in selected:
+        for _, src in entries:
             build_entry(src, ["--check"])
         if tool_os:
             build_goose(goosew, "src/tool_link.goose", ["--check"], tool_os=tool_os)
-        if (linux_x64 or arm_store) and any(name == "wtime-c-api" for name, _ in selected):
-            build_host(goosew, ["--check"], "c_api_linux.goose", linux=linux_x64, arm_store=arm_store)
-            build_goose(goosew, "src/c_api_arm_link.goose" if arm_store else "src/c_api_link.goose", ["--check"])
+        if (tool_os or linux_x64 or arm_store) and embedding:
+            build_host(goosew, ["--check"], "c_api_linux.goose", linux=linux_x64 and not tool_os, arm_store=arm_store,
+                       tool=bool(tool_os), windows=args.windows, apple_arm=tool_os == "macos_arm")
+            link_arm = arm_store or tool_os == "macos_arm"
+            link_src = "src/c_api_arm_link.goose" if link_arm else "src/c_api_link.goose"
+            build_goose(goosew, link_src, ["--check"], tool_os=tool_os)
         if native_hosts:
             for name, src in selected:
                 if name in native_hosts:
@@ -539,7 +599,7 @@ def build_all(stage: Path) -> int:
     def host_compiler(tls: bool = False) -> tuple[str, str]:
         return linux_linker(goosew, prev_aot, compiler_hash, cache_dir, args.opt, stage, system_tls=tls)
 
-    if tool_os:
+    if tool_os and entries:
         tool_linker = cache_dir / f"{tool_os}-linker"
         build_goose(goosew, "src/tool_link.goose", [
             "--target", "wasm-direct", "--wasm-memory64", "--wasm-max-pages", AOT_PAGES,
@@ -548,7 +608,7 @@ def build_all(stage: Path) -> int:
         compile_native(prev_aot, compiler_hash, tool_linker.with_suffix(".wasm"), "x64", tool_linker)
         tool_linker.chmod(0o700)
 
-    for name, src in selected:
+    for name, src in entries:
         t0 = time.monotonic()
         wasm_path = out_dir / (f"{name}.{tool_os}.wasm" if tool_os else f"{name}.wasm")
         build_entry(
@@ -631,16 +691,20 @@ def build_all(stage: Path) -> int:
             f"({elf_path.stat().st_size // 1024} KiB, {dt:.0f} ms)"
         )
 
-    # Also emit libwtime_c_api.so via our freshly compiled Goose wtime-aot --cdylib!
+    # Build the private native embedding separately from the command-line tools.
     goose_aot_launcher = out_dir / "wtime-aot"
     capi_wasm = out_dir / "wtime-c-api.wasm"
     needs_library = not args.target or bool({"wtime-aot", "wtime-c-api"}.intersection(args.target))
-    if (linux_x64 or arm_store) and any(name == "wtime-c-api" for name, _ in selected):
+    if tool_os and embedding:
+        name = "wtime_c_api.dll" if args.windows else "libwtime_c_api.macos.o"
+        build_c_library(goosew, prev_aot, args.opt, cache_dir, out_dir / name, tool_os=tool_os)
+        print(f"built {display_path(out_dir / name)} via Goose embedding linker")
+    elif (linux_x64 or arm_store) and embedding:
         so_path = out_dir / "libwtime_c_api.so"
-        build_c_library(goosew, prev_aot, args.opt, cache_dir, so_path, scalar=capi_wasm, arm_store=arm_store)
+        build_c_library(goosew, prev_aot, args.opt, cache_dir, so_path, scalar=capi_wasm, arm_store=arm_store, static=True)
         print(f"built {display_path(so_path)} via Goose embedding linker ({so_path.stat().st_size // 1024} KiB)")
         print(f"built {display_path(out_dir / 'libwtime_scalar.so')} for scalar compatibility")
-    elif not linux_x64 and needs_library and goose_aot_launcher.is_file() and capi_wasm.is_file():
+    elif not tool_os and not linux_x64 and needs_library and goose_aot_launcher.is_file() and capi_wasm.is_file():
         so_path = out_dir / "libwtime_c_api.so"
         init = ["--init-export", "_start", "--guard-pages"] if args.backend == "x64" else []
         run([str(goose_aot_launcher), str(capi_wasm), "--backend", args.backend,

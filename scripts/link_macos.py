@@ -21,8 +21,20 @@ def main():
     else:
         parser.error("link on macOS or provide a macOS --sdk")
     objects = sorted(args.directory.glob("wtime-*.macos.o"))
-    if not objects:
+    library = args.directory / "libwtime_c_api.macos.o"
+    if not objects and not library.is_file():
         parser.error("no macOS objects in the specified directory")
+    if library.is_file():
+        dylib = args.directory / "libwtime_c_api.dylib"
+        archive = args.directory / "libwtime_c_api.a"
+        subprocess.run([linker, "-arch", args.arch, "-platform_version", "macos", "12.0", "12.0",
+                        "-syslibroot", sdk, "-dylib", "-install_name", "@rpath/" + dylib.name,
+                        "-lSystem", "-o", dylib, library], check=True)
+        if args.sdk:
+            subprocess.run(["llvm-ar", "--format=darwin", "rcs", archive, library], check=True)
+        else:
+            subprocess.run(["xcrun", "libtool", "-static", "-o", archive, library], check=True)
+            subprocess.run(["codesign", "--force", "--sign", "-", dylib], check=True)
     for obj in objects:
         tool = obj.with_name(obj.name.removesuffix(".macos.o"))
         subprocess.run([linker, "-arch", args.arch, "-platform_version", "macos", "12.0", "12.0",

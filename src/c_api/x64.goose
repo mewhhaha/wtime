@@ -21,7 +21,11 @@ fn epoch_gate(a: X64Asm&) {
     x64_jcc(a,CC_NE,retry);
 }
 
-fn epoch_entry(a: X64Asm&) {
+fn epoch_entry(a: X64Asm&, windows: bool = false) {
+    if windows {
+        x64_push(a,RDI);
+        x64_mov_rr(a,true,RDI,RCX);
+    }
     let done = x64_new_label(a);
     let unlock = x64_new_label(a);
     x64_test_rr(a,true,RDI,RDI);
@@ -42,6 +46,7 @@ fn epoch_entry(a: X64Asm&) {
     x64_xor_rr(a,false,RAX,RAX);
     x64_mov_mr(a,false,RDI,wcapi::EPOCH_GATE as i32,RAX);
     x64_bind(a,done);
+    if windows { x64_pop(a,RDI); }
     x64_ret(a);
     x64_patch_fixups_pic(a,0,0,0);
 }
@@ -82,18 +87,23 @@ fn c_binding(a: X64Asm&, m: const wdec::Module&, imp: wdec::ImportRec, fault: i6
     if name == "wt_c_write_pkru" { process_primitive(a,"store_write_pkru",-1,true,fault); return lbl; }
     if name == "wt_c_copy" { process_primitive(a,"store_copy",-1,true,fault); return lbl; }
     if name == "wt_c_callback" || name == "wt_c_finalize" {
-        // SysV callback(user_data, params, nparams, results, nresults)
+        // callback(user_data, params, nparams, results, nresults)
         // or finalizer(user_data). A nested library call can grow the
         // Goose heap, so synchronize its committed size on both sides.
-        let regs: u8[5] = [RDI,RSI,RDX,RCX,R8];
+        let sysv: u8[5] = [RDI,RSI,RDX,RCX,R8];
+        let win: u8[5] = [RCX,RDX,R8,R9,R10];
         x64_mov_rm(a,true,RAX,RSP,(st.len1*8) as i32);
         for i in st.len1-1 {
-            x64_mov_rm(a,true,regs[i],RSP,((st.len1-1-i)*8) as i32);
+            x64_mov_rm(a,true,if a.windows_abi { win[i] } else { sysv[i] },RSP,((st.len1-1-i)*8) as i32);
         }
         x64_mov_mr(a,true,R15,40,R13);
         x64_push(a,RBP);
         x64_mov_rr(a,true,RBP,RSP);
         a.code.append([0x48,0x83,0xe4,0xf0]); // and rsp,-16
+        if a.windows_abi {
+            x64_sub_ri(a,true,RSP,48);
+            if st.len1 == 6 { x64_mov_mr(a,true,RSP,32,R10); }
+        }
         a.code.append([0xff,0xd0]); // call rax
         x64_mov_rr(a,true,RSP,RBP);
         x64_pop(a,RBP);

@@ -4,6 +4,7 @@ import std;
 import binary;
 import aot.x64_asm;
 import aot.tool_layout;
+import aot.embedding_layout;
 import platform.files;
 
 // Private host for the trusted, statically linked tools. Guest Wasm runs
@@ -11,6 +12,7 @@ import platform.files;
 root struct ToolImports {
     host_env: bool = false,
     platform: bool = false,
+    embedding: bool = false,
     calls: i64[>..] = [],
     linear_refs: i64[>..] = [],
     names: u8[>..] = [],
@@ -189,7 +191,15 @@ fn win_dispatch(a: X64Asm&, w: ToolImports&) {
     for r in saved { x64_push(a,r); }
     x64_alu_ri(a,true,4,RSP,-16);
     // Home space, outgoing args, result, six XMM spills, UTF-16 path.
-    x64_sub_ri(a,true,RSP,192+8192);
+    if w.embedding {
+        // The embedding borrows the caller's stack. Touch every page
+        // while extending it, including on the very first DLL call.
+        for _ in 2 {
+            x64_sub_ri(a,true,RSP,4096);
+            x64_cmp_mi8(a,false,RSP,0,0);
+        }
+        x64_sub_ri(a,true,RSP,192);
+    } else { x64_sub_ri(a,true,RSP,192+8192); }
     for i in 6 { x64_movdqu_mr(a,RSP,96+16*(i as i32),i as u8); }
     let fail = x64_new_label(a);
     let done = x64_new_label(a);
@@ -221,12 +231,61 @@ fn win_dispatch(a: X64Asm&, w: ToolImports&) {
             let next = x64_new_label(a);
             x64_cmp_ri(a,true,RDI,i as i32);
             x64_jcc(a,CC_NE,next);
-            win_call(a,w,name,if i >= wosapi::NTDLL { 3 } else { 0 });
+            win_call(a,w,name,if i >= wosapi::NTDLL && i < wosapi::NTDLL_END { 3 } else { 0 });
             x64_jmp(a,done);
             x64_bind(a,next);
         }
         x64_jmp(a,fail);
         x64_bind(a,skip);
+    }
+    if w.embedding {
+        let handler = x64_new_label(a);
+        let other = x64_new_label(a);
+        let tid = x64_new_label(a);
+        let enter = x64_new_label(a);
+        let leave = x64_new_label(a);
+        let decommit = x64_new_label(a);
+        x64_cmp_ri(a,false,RAX,186);
+        x64_jcc(a,CC_E,tid);
+        x64_cmp_ri(a,false,RAX,0x10005);
+        x64_jcc(a,CC_E,enter);
+        x64_cmp_ri(a,false,RAX,0x10006);
+        x64_jcc(a,CC_E,leave);
+        x64_cmp_ri(a,false,RAX,10);
+        x64_jcc(a,CC_NE,other);
+        x64_test_rr(a,false,RDX,RDX);
+        x64_jcc(a,CC_E,decommit);
+        x64_jmp(a,other);
+        x64_bind(a,tid);
+        win_call(a,w,"GetCurrentThreadId");
+        x64_jmp(a,done);
+        x64_bind(a,decommit);
+        // Keep the address reservation but release the committed pages.
+        x64_mov_rr(a,true,RCX,RDI);
+        x64_mov_rr(a,true,RDX,RSI);
+        x64_mov_ri32(a,R8,0x4000);
+        win_call(a,w,"VirtualFree");
+        x64_jmp(a,boolean);
+        // A DLL can be unloaded. Keep the handler registered only while
+        // an outermost native entry owns the Goose runtime. Nested calls
+        // through a callback use that same entry and reservation.
+        x64_bind(a,handler);
+        win_fault(a,w);
+        x64_bind(a,enter);
+        x64_mov_ri32(a,RCX,1);
+        x64_lea_rip(a,RDX,0,handler);
+        win_call(a,w,"AddVectoredExceptionHandler");
+        x64_test_rr(a,true,RAX,RAX);
+        x64_jcc(a,CC_E,fail);
+        win_linear(a,w,RDX);
+        x64_mov_mr(a,true,RDX,24,RAX);
+        x64_jmp(a,ok);
+        x64_bind(a,leave);
+        win_linear(a,w,RCX);
+        x64_mov_rm(a,true,RCX,RCX,24);
+        win_call(a,w,"RemoveVectoredExceptionHandler");
+        x64_jmp(a,boolean);
+        x64_bind(a,other);
     }
     let ordinary = x64_new_label(a);
     x64_cmp_ri(a,false,RAX,0x10004);
@@ -601,6 +660,18 @@ fn win_start(a: X64Asm&, w: ToolImports&) {
     a.code.push(0xe9);
     w.guest = a.code.len;
     binary::write_u32le(a.code,0);
+}
+
+fn embedding_x64_prefix(a: X64Asm&, obj: EmbeddingObject&) {
+    var w = ToolImports { platform: true, embedding: true, .. };
+    win_dispatch(a,w);
+    x64_patch_fixups_pic(a,0,0,0);
+    obj.windows = true;
+    obj.imports.append(w.names);
+    obj.libraries.append(w.libraries);
+    for pos in w.calls { obj.calls.push(pos-2); }
+    for off in w.offsets { obj.offsets.push(off+2); }
+    for pos in w.linear_refs { obj.linear.push(pos-3); }
 }
 
 fn tool_prefix(a: X64Asm&, w: ToolImports&) {
