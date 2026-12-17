@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Check conformance report output with an optional default Rust v0.15.0 runner."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -51,6 +52,7 @@ def main():
     parser.add_argument("--oracle", type=Path)
     parser.add_argument("--locked", action="store_true", help="Also run all named suites from .cache")
     parser.add_argument("--rust-source", type=Path, help="Compare WAST inputs from the Rust checkout")
+    parser.add_argument("--jobs", type=int, default=1, help="parallel locked suite reports")
     args = parser.parse_args()
     if args.rust_source and not args.oracle:
         parser.error("--rust-source requires --oracle")
@@ -60,14 +62,14 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         report = Path(tmp) / "nested dir" / "report's file.json"
 
-        def run(binary, command):
+        def run(binary, command, report):
             report.unlink(missing_ok=True)
             result = subprocess.run([binary, *command], cwd=ROOT, capture_output=True, timeout=300)
             data = json.loads(report.read_bytes()) if report.exists() else None
             return (result.returncode, result.stdout, result.stderr), data
 
-        def check(command, status=None, selected=None, failed=0):
-            output, result = run(args.target, command)
+        def check(command, status=None, selected=None, failed=0, *, destination=report):
+            output, result = run(args.target, command, destination)
             if status is None:
                 # The oracle supplies the full expected report for each script.
                 assert args.oracle and result is not None, (command, output)
@@ -75,7 +77,7 @@ def main():
                 assert output[0] == status, (command, output)
                 assert (result is None) == (selected is None), (command, output)
             if args.oracle:
-                expected, reference = run(args.oracle, command)
+                expected, reference = run(args.oracle, command, destination)
                 assert output == expected, (command, output, expected)
                 assert (reference is None) == (result is None), command
                 if result is not None:
@@ -105,8 +107,8 @@ def main():
         for mode in ("decoded", "portable", "compact", "reference"):
             check(["run", "--mode", mode, "--register-entry-threshold", "3"], 1)
 
-        def suite(name, profile="stable-core"):
-            return ["run", "--profile", profile, "--suite", str(name), "--report", str(report)]
+        def suite(name, profile="stable-core", destination=report):
+            return ["run", "--profile", profile, "--suite", str(name), "--report", str(destination)]
 
         scalar = suite("tests/fixtures/conformance/scalar.wast")
         for mode in ("compact", "reference", "register"):
@@ -173,10 +175,16 @@ def main():
                 path.write_text(source)
                 check(suite(path, profile))
             print(len(originals), "inputs from 19 Rust script tests matched the oracle")
-        for name, profile, count in SUITES if args.locked else SUITES[:1]:
-            result = check(suite(name, profile), 0, count)
+
+        def locked(case):
+            name, profile, count = case
+            path = report.with_name(f"{name} {report.name}")
+            result = check(suite(name, profile, path), 0, count, destination=path)
             assert not result["errors"] and not result["text_tool_errors"]
             print(name, count, "assertions passed")
+
+        with ThreadPoolExecutor(max_workers=args.jobs) as pool:
+            list(pool.map(locked, SUITES if args.locked else SUITES[:1]))
 
 
 if __name__ == "__main__":

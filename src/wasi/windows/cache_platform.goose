@@ -14,11 +14,15 @@ import wasi.tool_files;
 // The Rust cache names a user's private directory after the process
 // TokenUser, even when the default token owner is Administrators.
 fn cache_user(sid: u8[>..]&) -> bool {
-    var handle: u8[8] = [0;8];
+    // Byte arrays can start at any address. Align the native HANDLE,
+    // TOKEN_USER and return length before passing them to Windows.
+    var storage: u8[147] = [0;147]; // 8 + 128 + 4 bytes, plus up to 7 bytes of padding
+    let start = (8 - (wosapi::address(storage) & 7)) & 7;
+    let handle = storage[start..start+8];
+    let info = storage[start+8..start+136];
+    let n = storage[start+136..start+140];
     if nt_result(wosapi::call(wosapi::WINDOWS_NtOpenProcessToken,-1,8,wosapi::address(handle))) != 0 { return false; }
     let token = binary::u64le(handle,0) as! i64;
-    var info: u8[128] = [0;128];
-    var n: u8[4] = [0;4];
     let base = wosapi::address(info);
     let status = nt_result(wosapi::call(wosapi::WINDOWS_NtQueryInformationToken,token,1,base,info.len,wosapi::address(n)));
     let _ = native_ctl(token,0,0);
