@@ -1,6 +1,7 @@
 namespace wtssl;
 
-// Linux host-only table in the private linker. Order must agree with the slots below.
+// Host-only table in the private linker. Order must agree with the slots below.
+let TOOL_SLOT: i64 = 256;
 let SYMBOLS: const u8[:][50] = [
     "TLS_client_method",
     "TLS_server_method",

@@ -133,6 +133,32 @@ the system resolver with a local name, keeps one lookup alive across
 four cancellations, and uses a separate local DNS server for delayed
 and concurrent replies. It needs no public DNS service.
 
+The optional desktop HTTPS client uses the [same certificate policy](#optional-system-tls-on-linux)
+as Linux. The build flag applies only to the trusted runner and its explicit
+test programs. On Windows the target machine needs OpenSSL 3 in
+`C:\Program Files\OpenSSL-Win64\bin` or the absolute local directory
+specified at build time with `--windows-openssl`. The loader resolves a
+fixed list of functions from `libcrypto-3-x64.dll` and `libssl-3-x64.dll`.
+It limits [dependency searches](https://learn.microsoft.com/en-us/windows/win32/api/libloaderapi/nf-libloaderapi-loadlibraryexw)
+to that directory and System32. The Mac link step takes an installation
+prefix containing `lib/libssl.3.dylib` and `lib/libcrypto.3.dylib`.
+
+```sh
+python3 -B scripts/build.py --target wtime-run --system-tls --windows --out-dir build/win-tls
+python3 -B scripts/build.py --target wtime-run --system-tls --macos-objects --out-dir build/mac-tls
+# On an Intel Mac. For Apple Silicon build with --backend aarch64 and link with --arch arm64.
+python3 -B scripts/link_macos.py build/mac-tls --system-tls "$(brew --prefix openssl@3)"
+```
+
+Include `LICENSE.roots` when distributing the HTTPS host. To repeat the
+desktop client comparison, add `--target wtime-tls-policy --target wtime-tls-p2
+--target wtime-tls-p3` to the build. Link all Mac objects, then run
+`python -B scripts/check_tls.py --desktop-clients --runner GOOSE_RUN
+--oracle RUST_RUN` on the target with a TLS-enabled Rust runner and
+the OpenSSL 3 command on PATH. This checks SNI, IP certificates, ALPN,
+error diagnostics, permitted names on a test trust anchor, deadlines,
+connection reuse and HTTP/1.1 and HTTP/2 from both component previews.
+
 Both desktop builds also include `wtime-wasi-run` and `wtime-run`.
 Their private host maps native Store ABI 5 code and provides the import
 callbacks, memory growth, guest stack switching, exception handling,

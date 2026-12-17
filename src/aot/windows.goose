@@ -6,11 +6,14 @@ import aot.x64_asm;
 import aot.tool_layout;
 import aot.embedding_layout;
 import platform.files;
+import tls.openssl;
 
 // Private host for the trusted, statically linked tools. Guest Wasm runs
 // inside the tool's interpreter and has no access to these imports.
 root struct ToolImports {
     host_env: bool = false,
+    tls: bool = false,
+    tls_dir: u8[>..] = [],
     platform: bool = false,
     embedding: bool = false,
     calls: i64[>..] = [],
@@ -182,6 +185,118 @@ fn win_fault(a: X64Asm&, w: ToolImports&) {
     x64_ret(a);
 }
 
+// Populate a private procedure table once, before entering the Wasm host.
+// Paths are selected at build time. Never search the caller's working
+// directory or PATH for libraries or their dependencies.
+let WIN_TLS_TABLE: i32 = 64;
+fn win_tls_init(a: X64Asm&, w: ToolImports&, fail: i64) {
+    let code = x64_new_label(a);
+    x64_jmp(a,code);
+    var paths: i64[2] = [0;2];
+    let libraries: const u8[:][2] = ["\\libcrypto-3-x64.dll","\\libssl-3-x64.dll"];
+    for dll,i in libraries {
+        if (a.code.len&1) != 0 { a.code.push(0); }
+        paths[i] = x64_new_label(a);
+        x64_bind(a,paths[i]);
+        each_utf8(w.tls_dir) { cp =>
+            if cp < 65536 { binary::write_u16le(a.code,cp as u16); }
+            else {
+                binary::write_u16le(a.code,(0xd800+((cp-65536)>>10)) as u16);
+                binary::write_u16le(a.code,(0xdc00+(cp&1023)) as u16);
+            }
+        };
+        for ch in dll { binary::write_u16le(a.code,ch as u16); }
+        binary::write_u16le(a.code,0);
+    }
+    var symbols: i64[>..] = [];
+    for name in wtssl::SYMBOLS {
+        let label = x64_new_label(a);
+        symbols.push(label);
+        x64_bind(a,label);
+        a.code.append(name);
+        a.code.push(0);
+    }
+    x64_bind(a,code);
+    let modules: u8[2] = [R12,R13];
+    for label,i in paths {
+        x64_lea_rip(a,RCX,0,label);
+        x64_xor_rr(a,false,RDX,RDX);
+        x64_mov_ri32(a,R8,0x900); // DLL_LOAD_DIR | SYSTEM32
+        win_call(a,w,"LoadLibraryExW");
+        x64_test_rr(a,true,RAX,RAX);
+        x64_jcc(a,CC_E,fail);
+        x64_mov_rr(a,true,modules[i],RAX);
+    }
+    win_linear(a,w,RBX);
+    for name,i in wtssl::SYMBOLS {
+        x64_mov_rr(a,true,RCX,if name[..4] == "TLS_" || name[..4] == "SSL_" { R13 } else { R12 });
+        x64_lea_rip(a,RDX,0,symbols[i]);
+        win_call(a,w,"GetProcAddress");
+        x64_test_rr(a,true,RAX,RAX);
+        x64_jcc(a,CC_E,fail);
+        x64_mov_mr(a,true,RBX,WIN_TLS_TABLE+8*(i as i32),RAX);
+    }
+}
+
+fn win_tls_dispatch(a: X64Asm&, w: ToolImports&, done: i64) {
+    let other = x64_new_label(a);
+    let callback = x64_new_label(a);
+    let password = x64_new_label(a);
+    x64_cmp_ri(a,true,RDI,wtssl::TOOL_SLOT as i32);
+    x64_jcc(a,CC_B,other);
+    x64_cmp_ri(a,true,RDI,(wtssl::TOOL_SLOT+wtssl::ALPN_CALLBACK) as i32);
+    x64_jcc(a,CC_AE,callback);
+    win_linear(a,w,R11);
+    x64_add_ri(a,true,R11,WIN_TLS_TABLE-8*(wtssl::TOOL_SLOT as i32));
+    a.code.append("\x41\xff\x14\xfb"); // call [r11+rdi*8]
+    x64_jmp(a,done);
+    x64_bind(a,callback);
+    x64_jcc(a,CC_A,password);
+    let alpn = x64_new_label(a);
+    let protocols = x64_new_label(a);
+    x64_lea_rip(a,RAX,0,alpn);
+    x64_jmp(a,done);
+    x64_bind(a,protocols);
+    a.code.append("\x02h2\x08http/1.1");
+
+    // Win64 ALPN callback, including the two stack arguments. The
+    // selected string points into the executable for the entire session.
+    x64_bind(a,alpn);
+    x64_mov_rm(a,false,R10,RSP,40);
+    x64_mov_rm(a,true,R11,RSP,48);
+    x64_sub_ri(a,true,RSP,56);
+    x64_mov_mr(a,true,RSP,32,R9);
+    x64_mov_mr(a,true,RSP,40,R10);
+    x64_mov_rr(a,true,RCX,RDX);
+    x64_mov_rr(a,true,RDX,R8);
+    x64_lea_rip(a,R8,0,protocols);
+    x64_mov_ri32(a,R9,12);
+    let offer = x64_new_label(a);
+    x64_test_rr(a,true,R11,R11);
+    x64_jcc(a,CC_E,offer);
+    x64_add_ri(a,true,R8,3);
+    x64_mov_ri32(a,R9,9);
+    x64_bind(a,offer);
+    win_linear(a,w,R11);
+    x64_mov_rm(a,true,R11,R11,WIN_TLS_TABLE+8*(wtssl::SSL_select_next_proto as i32));
+    a.code.append("\x41\xff\xd3"); // call r11
+    x64_add_ri(a,true,RSP,56);
+    x64_cmp_ri(a,false,RAX,1);
+    a.code.append("\x0f\x95\xc0\x0f\xb6\xc0");
+    x64_add_rr(a,false,RAX,RAX);
+    x64_ret(a);
+    x64_bind(a,password);
+    x64_cmp_ri(a,true,RDI,(wtssl::TOOL_SLOT+wtssl::REJECT_PASSWORD) as i32);
+    x64_jcc(a,CC_NE,other);
+    let reject = x64_new_label(a);
+    x64_lea_rip(a,RAX,0,reject);
+    x64_jmp(a,done);
+    x64_bind(a,reject);
+    x64_xor_rr(a,false,RAX,RAX);
+    x64_ret(a);
+    x64_bind(a,other);
+}
+
 fn win_dispatch(a: X64Asm&, w: ToolImports&) {
     // Adapt the internal register convention to Win64. The caller can
     // have live vector registers and a non-aligned operand stack.
@@ -219,6 +334,7 @@ fn win_dispatch(a: X64Asm&, w: ToolImports&) {
         }
         let regs: u8[4] = [RCX,RDX,R8,R9];
         for r,i in regs { x64_mov_rm(a,true,r,RSI,8*(i as i32)); }
+        if w.tls { win_tls_dispatch(a,w,done); }
         for name,i in wosapi::WINDOWS {
             let next = x64_new_label(a);
             x64_cmp_ri(a,true,RDI,i as i32);
@@ -607,6 +723,7 @@ fn win_start(a: X64Asm&, w: ToolImports&) {
     win_call(a,w,"AddVectoredExceptionHandler");
     x64_test_rr(a,true,RAX,RAX);
     x64_jcc(a,CC_E,fail);
+    if w.tls { win_tls_init(a,w,fail); }
     win_call(a,w,"GetCommandLineW");
     x64_mov_rr(a,true,RCX,RAX);
     x64_lea_disp(a,RDX,RSP,64);

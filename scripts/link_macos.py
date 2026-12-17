@@ -12,6 +12,8 @@ def main():
     parser.add_argument("directory", type=Path)
     parser.add_argument("--arch", choices=["x86_64", "arm64"], default="x86_64")
     parser.add_argument("--sdk", type=Path, help="SDK root for ld64.lld on Linux")
+    parser.add_argument("--system-tls", type=Path, metavar="PREFIX",
+                        help="OpenSSL 3 prefix used by the optional TLS host")
     args = parser.parse_args()
     if args.sdk:
         linker, sdk = "ld64.lld", args.sdk
@@ -37,8 +39,12 @@ def main():
             subprocess.run(["codesign", "--force", "--sign", "-", dylib], check=True)
     for obj in objects:
         tool = obj.with_name(obj.name.removesuffix(".macos.o"))
+        libraries = []
+        if args.system_tls and (tool.name == "wtime-run" or tool.name.startswith("wtime-tls-")):
+            lib = args.system_tls.resolve() / "lib"
+            libraries = [lib / "libssl.3.dylib", lib / "libcrypto.3.dylib"]
         subprocess.run([linker, "-arch", args.arch, "-platform_version", "macos", "12.0", "12.0",
-                        "-syslibroot", sdk, "-lSystem", "-e", "_main", "-o", tool, obj], check=True)
+                        "-syslibroot", sdk, "-lSystem", "-e", "_main", "-o", tool, obj, *libraries], check=True)
         if tool.name == "wtime-conformance":
             write_conformance_manifest(tool)
 

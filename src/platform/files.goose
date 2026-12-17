@@ -1,7 +1,7 @@
 namespace wosapi;
 
 // Slots shared by the cross-linker and the trusted platform adapters.
-let DARWIN: const u8[:][62] = [
+let DARWIN: const u8[:][63] = [
     "_openat",
     "_close",
     "_dup",
@@ -64,6 +64,7 @@ let DARWIN: const u8[:][62] = [
     "_calloc",
     "_free",
     "_memcpy",
+    "_socketpair",
 ];
 let DARWIN_openat: i64 = 0;
 let DARWIN_close: i64 = 1;
@@ -275,3 +276,5 @@ let WINDOWS_VirtualFree: i64 = 62;
 let WINDOWS_RtlMoveMemory: i64 = 63;
 
 let DNS_EVENT: i64 = 0x20000000;
+
+let DARWIN_socketpair: i64 = 62;

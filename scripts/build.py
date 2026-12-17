@@ -14,7 +14,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -322,6 +322,9 @@ def build_host(goosew: str, flags: list[str], entrypoint: str, *, linux: bool, a
         if tool:
             for name in ("file_platform.goose", "network_platform.goose"):
                 (stage / "wasi" / name).symlink_to(desktop[name])
+        if system_tls:
+            platform_dir = "tool" if tool else "linux"
+            (stage / "wasi/tls_platform.goose").symlink_to(ROOT / "src/wasi" / platform_dir / "tls_platform.goose")
         for source in (ROOT / "src/wasi").glob("*.goose"):
             selected = source.parent / "linux" / source.name if linux else desktop.get(source.name, source)
             if arm_store:
@@ -514,7 +517,9 @@ def build_all(stage: Path) -> int:
     cross.add_argument("--windows", action="store_true",
                         help="Cross-link the x64 Windows tools on Linux using the previous x64 bootstrap")
     parser.add_argument("--system-tls", action="store_true",
-                        help="Use system OpenSSL 3 in the Linux wtime-run host only")
+                        help="Use system OpenSSL 3 in the wtime-run host only")
+    parser.add_argument("--windows-openssl", type=PureWindowsPath, metavar="BIN",
+                        help="Absolute installed OpenSSL 3 directory on the target Windows machine")
     parser.add_argument("--opcode-coverage", action="store_true",
                         help="Include executed opcode keys in wtime-conformance reports")
     parser.add_argument("--performance-counters", action="store_true",
@@ -530,7 +535,16 @@ def build_all(stage: Path) -> int:
     if args.macos_objects and args.backend == "aarch64":
         tool_os = "macos_arm"
     desktop_tests = {f"wtime-network-{p}": f"src/test_preview{p}_network.goose" for p in (2, 3)}
+    if args.windows_openssl and not (args.windows and args.system_tls):
+        parser.error("--windows-openssl requires --windows --system-tls")
+    win_ssl = args.windows_openssl or PureWindowsPath(r"C:\Program Files\OpenSSL-Win64\bin")
+    if not win_ssl.is_absolute() or len(win_ssl.drive) != 2 or ".." in win_ssl.parts:
+        parser.error("--windows-openssl requires an absolute local directory")
     if tool_os:
+        if args.system_tls:
+            desktop_tests.update({"wtime-tls-policy": "src/test_tls_policy.goose",
+                                  "wtime-tls-p2": "src/test_preview2_http.goose",
+                                  "wtime-tls-p3": "src/test_preview3_http.goose"})
         supported = ["wtime-cli", "wtime-component", "wtime-conformance", "wtime-probe", "wtime-wasi",
                      "wtime-bindgen", "wtime-aot", "wtime-run", "wtime-wasi-run", "wtime-c-api"]
         if args.macos_objects:
@@ -554,8 +568,10 @@ def build_all(stage: Path) -> int:
         native_hosts.update(("wtime-cli", "wtime-wasi", "wtime-wasi-run", "wtime-run"))
     if args.target:
         native_hosts.intersection_update(args.target)
-    if args.system_tls and "wtime-run" not in native_hosts:
-        parser.error("--system-tls requires the Linux x64 or ARM64 wtime-run host")
+    tls_hosts = {"wtime-run", "wtime-tls-policy", "wtime-tls-p2", "wtime-tls-p3"} if args.system_tls else set()
+    tls_entries = {desktop_tests.get(name, "src/wtime_run.goose") for name in tls_hosts}
+    if args.system_tls and not tls_hosts.intersection(args.target if tool_os else native_hosts):
+        parser.error("--system-tls requires the native wtime-run host")
     selected = TARGETS
     if args.target:
         wanted = set(args.target)
@@ -570,7 +586,8 @@ def build_all(stage: Path) -> int:
         if tool_os and (src in desktop_tests.values() or src in ("src/wtime_cli.goose", "src/wtime_wasi.goose", "src/wtime_bindgen.goose",
                               "src/wtime_run.goose", "src/wtime_wasi_run.goose")):
             build_host(goosew, flags, Path(src).name, linux=False, tool=True,
-                       windows=args.windows, apple_arm=tool_os == "macos_arm")
+                       windows=args.windows, apple_arm=tool_os == "macos_arm",
+                       system_tls=src in tls_entries)
         elif src == "src/wtime_conformance.goose" and (args.windows or args.opcode_coverage or args.performance_counters):
             build_conformance(goosew, src, flags, args.opcode_coverage, args.performance_counters, args.windows)
         else:
@@ -647,6 +664,9 @@ def build_all(stage: Path) -> int:
         if tool_os:
             exe = out_dir / (f"{name}.exe" if args.windows else f"{name}.macos.o")
             env_args = ["--host-env"] if name in ("wtime-goose", "wtime-aot") else []
+            if name in tls_hosts:
+                env_args = ["--system-tls", str(win_ssl)] if args.windows else ["--system-tls"]
+                shutil.copyfile(ROOT / "src/tls/LICENSE.roots", out_dir / "LICENSE.roots")
             run([str(tool_linker), "--allow-files", "/", "--", str(wasm_path), str(exe), *env_args])
             if args.windows and name == "wtime-conformance":
                 write_conformance_manifest(exe)

@@ -25,13 +25,15 @@ fn main() {
     let argv = args();
     var raw: u8[>..] = [];
     let inherit = argv.len == 4 && argv[3] == "--host-env";
-    if (!inherit && argv.len != 3) || !read_file(argv[1],raw) { exit(1); }
+    let tls = (argv.len == 4 || argv.len == 5) && argv[3] == "--system-tls";
+    if (!inherit && !tls && argv.len != 3) || !read_file(argv[1],raw) { exit(1); }
     var m = wdec::Module {};
     let features = wtype::features_all_phase3_core();
     let limits = wtype::limits_default();
     check(wdec::decode_module(raw,features,limits,m));
     check(wval::validate_for_codegen(m,features,limits));
-    var imports = waot::ToolImports { host_env: inherit, .. };
+    var imports = waot::ToolImports { host_env: inherit, tls: tls, .. };
+    if tls && argv.len == 5 { imports.tls_dir.append(argv[4]); }
     for imp in m.imports {
         if wdec::mod_slice(m,imp.name_span) == "wt_tool_call" { imports.platform = true; }
     }

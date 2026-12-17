@@ -42,14 +42,15 @@ def certificates(root):
     (root / "bad.pem").write_bytes(b"not PEM\n")
 
 
-def anchor_policy(harness, root):
+def anchor_policy(harness, root, *, desktop=False):
+    prefix = [harness] if desktop else [harness, "--allow-files", root, "--"]
     ca = ssl.PEM_cert_to_DER_cert((root / "ca.pem").read_text())
     fingerprint = root / "digest"
     fingerprint.write_bytes(hashlib.sha256(ca).digest())
     for name, host, expected in (("in-scope", "allowed.example.tr", "allow"),
                                  ("other", "other.invalid", "reject"),
                                  ("mixed", "allowed.example.tr", "reject")):
-        subprocess.run([harness, "--allow-files", root, "--", root / "ca.pem", root / (name + ".pem"),
+        subprocess.run([*prefix, root / "ca.pem", root / (name + ".pem"),
                         root / (name + ".key"), fingerprint, host, expected], timeout=10, check=True)
     print("Verified restricted CA on allowed, disallowed and mixed SAN chains", flush=True)
 
@@ -166,7 +167,7 @@ def secure(cmd, root, *, hostname="127.0.0.1", case="local", version=2, alpn="ht
             args += ["--tls-ca-cert", ca]
         args.append(path)
         if version == 3:
-            args = [*cmd, "--allow-files", root, "--", path, authority, ca]
+            args = [*cmd, path, authority, ca]
         with ThreadPoolExecutor(max_workers=1) as pool:
             result = pool.submit(serve, listener) if case != "bad-ca" else None
             try:
@@ -310,7 +311,7 @@ def pooled(harness, root, h2):
         listener.listen()
         listener.settimeout(8)
         addr = f"127.0.0.1:{listener.getsockname()[1]}"
-        cmd = [*harness, "--allow-files", "/", "--", GUESTS.resolve() / "http-options.wasm",
+        cmd = [*harness, GUESTS.resolve() / "http-options.wasm",
                addr, "tls-h2" if h2 else "tls", root / "ca.pem"]
         with ThreadPoolExecutor(max_workers=1) as pool:
             result = pool.submit(serve, listener)
@@ -348,7 +349,7 @@ def streaming(runner, root):
 
 def capped(harness, root):
     """Reaching max_requests must wake a worker stalled on an incomplete handshake."""
-    cmd = [*harness, "--allow-files", "/", "--", GUESTS.resolve() / "http-keep.wasm", "tls-cap",
+    cmd = [*harness, GUESTS.resolve() / "http-keep.wasm", "tls-cap",
            root / "local.pem", root / "local.key"]
     with subprocess.Popen(cmd, stderr=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
         try:
@@ -432,7 +433,7 @@ def deadlines(harness, root):
         listener.listen()
         listener.settimeout(5)
         addr = f"127.0.0.1:{listener.getsockname()[1]}"
-        cmd = [*harness, "--allow-files", "/", "--", GUESTS.resolve() / "http-options.wasm",
+        cmd = [*harness, GUESTS.resolve() / "http-options.wasm",
                addr, "tls-deadline", root / "ca.pem"]
         with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
             try:
@@ -476,6 +477,8 @@ def main():
     parser.add_argument("--runner", required=True, type=Path, help="wtime-run built with --system-tls")
     parser.add_argument("--oracle", type=Path, help="Rust wtime-run built with --features tls")
     parser.add_argument("--bin-dir", type=Path, help="Default build to check for unchanged linkage")
+    parser.add_argument("--desktop-clients", action="store_true",
+                        help="Check desktop runner and native Preview 2 and 3 HTTPS client harnesses")
     parser.add_argument("--harnesses", action="store_true", help="Build and run the Goose embedding tests")
     parser.add_argument("--goosew")
     parser.add_argument("--wtime-aot")
@@ -494,21 +497,35 @@ def main():
             if errors is not None:
                 assert errors == actual, [(a, b) for a, b in zip(errors, actual) if a != b]
             errors = actual
-            server(cmd.resolve(), root)
-            streaming(cmd.resolve(), root)
-        if args.harnesses:
-            import build
-            from test import build_linux_test
+            if not args.desktop_clients:
+                server(cmd.resolve(), root)
+                streaming(cmd.resolve(), root)
+        if args.desktop_clients or args.harnesses:
+            if args.desktop_clients:
+                def tool(name):
+                    return args.runner.resolve().with_name("wtime-tls-" + name + args.runner.suffix)
 
-            goosew = build.find_goosew(args.goosew)
-            bootstrap = build.find_prev_wtime_aot(args.wtime_aot)
-            anchor_policy(build_linux_test(root, "tls_policy", goosew, bootstrap, system_tls=True), root)
-            p2 = [build_linux_test(root, "preview2_http", goosew, bootstrap, system_tls=True)]
+                anchor_policy(tool("policy"), root, desktop=True)
+                p2 = [tool("p2")]
+                p3 = [tool("p3")]
+            else:
+                import build
+                from test import build_linux_test
+
+                goosew = build.find_goosew(args.goosew)
+                bootstrap = build.find_prev_wtime_aot(args.wtime_aot)
+
+                def harness(name):
+                    return build_linux_test(root, name, goosew, bootstrap, system_tls=True)
+
+                anchor_policy(harness("tls_policy"), root)
+                p2 = [harness("preview2_http"), "--allow-files", "/", "--"]
+                p3 = [harness("preview3_http"), "--allow-files", "/", "--"]
             pooled(p2, root, False)
             pooled(p2, root, True)
-            capped(p2, root)
+            if not args.desktop_clients:
+                capped(p2, root)
             deadlines(p2, root)
-            p3 = [build_linux_test(root, "preview3_http", goosew, bootstrap, system_tls=True)]
             for transport in ("http/1.1", "h2"):
                 result, names = secure(p3, root, hostname="localhost", version=3, alpn=transport)
                 assert result == (0, b"hello-https-p3", b"") and names == ["localhost"], (result, names)

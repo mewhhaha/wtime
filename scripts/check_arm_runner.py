@@ -176,9 +176,12 @@ def main():
             spin.write_bytes(bytes.fromhex(
                 "0061736d0100000001040160000003020100070a01065f73746172740000"
                 "0a0901070003400c000b0b"))
-            expected = invoke(rust, "--epoch-ms", "5", spin)
+            # A cold Rust debug build can spend 5 ms instantiating the
+            # module on a shared runner. Compare the same interrupt site.
+            expected = invoke(rust, "--epoch-ms", "150", spin)
             assert expected[:2] == (1, b"") and b"execution interrupted" in expected[2], expected
-            actual = invoke(goose, "--epoch-ms", "5", spin)
+            assert b"_start" in expected[2], expected
+            actual = invoke(goose, "--epoch-ms", "150", spin)
             assert native_diagnostic(actual) == native_diagnostic(expected), (expected, actual)
         check_managed(rust, goose, Path(td))
         for name in ("p1", "p2", "p3"):

@@ -370,6 +370,19 @@ jobs:
           python3 -B scripts/build.py --macos-objects --backend aarch64 --out-dir build/apple --wtime-aot "$HOME/.local/opt/prev-wtime/wtime-aot" --target wtime-network-2 --target wtime-network-3
           mkdir -p images/arm64
           cp build/apple/*.macos.o images/arm64/
+          tls_tools=(--target wtime-run --target wtime-tls-policy --target wtime-tls-p2 --target wtime-tls-p3)
+          for os in windows mac intel; do
+            case "$os" in
+              windows) flags=(--windows --windows-openssl 'C:\Program Files\Git\mingw64\bin'); dest=images/tls-windows ;;
+              mac) flags=(--macos-objects --backend aarch64); dest=images/arm64/tls-macos ;;
+              intel) flags=(--macos-objects); dest=images/tls-macos ;;
+            esac
+            python3 -B scripts/build.py --system-tls "${tls_tools[@]}" "${flags[@]}" --out-dir "build/tls-$os" \
+              --wtime-aot "$HOME/.local/opt/prev-wtime/wtime-aot"
+            mkdir -p "$dest"
+            if [ "$os" = windows ]; then cp "build/tls-$os/"*.exe "$dest/"; else cp "build/tls-$os/"*.macos.o "$dest/"; fi
+            cp "build/tls-$os/LICENSE.roots" "$dest/"
+          done
       - uses: actions/upload-artifact@v4
         with:
           name: goose-images
@@ -497,6 +510,26 @@ jobs:
           python -B scripts/check_desktop_aot.py --oracle reference/tools/wtime-aot/target/debug/wtime-aot --aot "$tools/wtime-aot"
           python -B scripts/check_arm_runner.py reference/tools/wtime-component-host/target/debug/wtime-run "$tools/wtime-run" images --desktop ${{ matrix.target }}
           python -B scripts/check_store_cache.py --commands-only reference/tools/wtime-component-host/target/debug/wtime-run "$tools/wtime-run"
+      - name: Compare desktop HTTPS with the TLS-enabled Rust host
+        if: runner.os == 'Windows' || runner.os == 'macOS'
+        env:
+          PYTHONUTF8: '1'
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: cargo +1.99.0 build --locked --manifest-path reference/tools/wtime-component-host/Cargo.toml --features tls --bin wtime-run
+      - name: Check Winsock HTTPS clients
+        if: runner.os == 'Windows'
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          python -B scripts/check_tls.py --desktop-clients --runner images/tls-windows/wtime-run.exe --oracle reference/tools/wtime-component-host/target/debug/wtime-run.exe
+      - name: Check Mac HTTPS clients
+        if: runner.os == 'macOS'
+        run: |
+          tools=images/tls-macos
+          if [ "$(uname -m)" = arm64 ]; then tools=images/arm64/tls-macos; fi
+          prefix=$(brew --prefix openssl@3)
+          export PATH="$prefix/bin:$PATH"
+          python -B scripts/link_macos.py "$tools" --arch "$(uname -m)" --system-tls "$prefix"
+          python -B scripts/check_tls.py --desktop-clients --runner "$tools/wtime-run" --oracle reference/tools/wtime-component-host/target/debug/wtime-run
       - name: Run raw Preview 1 commands in both ARM64 hosts
         if: matrix.target == 'aarch64-linux'
         run: |

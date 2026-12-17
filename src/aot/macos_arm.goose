@@ -5,6 +5,8 @@ import aot.a64_asm;
 import aot.mach_object;
 import aot.embedding_layout;
 import platform.files;
+import tls.openssl;
+import aot.a64_alpn;
 
 fn mac_call(a: A64Asm&, m: ToolImports&, name: const u8[:]) {
     m.calls.push(4*a.words.len);
@@ -111,6 +113,35 @@ fn tool_prefix(a: A64Asm&, m: ToolImports&) {
                        i == wosapi::DARWIN_write || i == wosapi::DARWIN_readlinkat || i == wosapi::DARWIN_getdirentries64;
             a64_b(a,if wide { result } else { integer });
             a64_bind(a,next);
+        }
+        if m.tls {
+            for symbol,i in wtssl::SYMBOLS {
+                let next = a64_new_label(a);
+                a64_mov_imm64(a,9,(wtssl::TOOL_SLOT+i) as u64);
+                a64_cmp(a,10,9,1,next);
+                var name: u8[..96] = "_";
+                name.append(symbol);
+                mac_call(a,m,name);
+                a64_b(a,done);
+                a64_bind(a,next);
+            }
+            let password = a64_new_label(a);
+            let other = a64_new_label(a);
+            a64_mov_imm64(a,9,(wtssl::TOOL_SLOT+wtssl::ALPN_CALLBACK) as u64);
+            a64_cmp(a,10,9,1,password);
+            a64_emit(a,0x10000040); // adr x0,.+8
+            a64_b(a,done);
+            a64_alpn_args(a);
+            mac_call(a,m,"_SSL_select_next_proto");
+            a64_alpn_result(a);
+            a64_bind(a,password);
+            a64_mov_imm64(a,9,(wtssl::TOOL_SLOT+wtssl::REJECT_PASSWORD) as u64);
+            a64_cmp(a,10,9,1,other);
+            a64_emit(a,0x10000040);
+            a64_b(a,done);
+            a64_mov_imm64(a,0,0);
+            a64_ret(a);
+            a64_bind(a,other);
         }
         a64_mov_imm64(a,0,0xffffffffffffffff);
         a64_b(a,done);

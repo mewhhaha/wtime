@@ -5,13 +5,11 @@ import binary;
 import tls.openssl;
 import tls.roots;
 import wasi.tls_types;
+import wasi.tls_platform;
 
 // Staged only in the component host. No TLS handle or pointer is a guest
 // value. Buffers passed by address are borrowed for one synchronous call.
 let TLS_AVAILABLE = true;
-extern fn tls_address(bytes: const u8[:]) -> i64 = "wt_tls_address";
-extern fn tls_call(a: i64,b: i64,c: i64,d: i64,e: i64,slot: i64) -> i64 = "wt_tls_call";
-extern fn tls_pair(pair: u8[:]) -> i64 = "wt_tls_pair";
 
 fn ssl(slot: i64,a: i64 = 0,b: i64 = 0,c: i64 = 0,d: i64 = 0) -> i64 {
     return tls_call(a,b,c,d,0,slot);

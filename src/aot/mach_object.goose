@@ -9,6 +9,8 @@ import aot.embedding_layout;
 // section. Only calls to the OS need external branch relocations.
 root struct ToolImports {
     host_env: bool = false,
+    tls: bool = false,
+    tls_dir: u8[>..] = [],
     platform: bool = false,
     embedding: bool = false,
     arm: bool = false,

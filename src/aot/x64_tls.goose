@@ -3,6 +3,7 @@ namespace waot;
 import aot.x64_asm;
 import aot.x64_host;
 import tls.openssl;
+import aot.x64_alpn;
 
 // A call from the trusted process helper to one of the enumerated
 // libssl/libcrypto functions. All arguments are integer or pointer slots.
@@ -22,31 +23,11 @@ fn x64_host_tls(a: X64Asm&, fail: i64) {
     // SSL_CTX_set_alpn_select_cb. Use the supported protocol list in
     // server order. A non-overlapping offer is a fatal negotiation error.
     x64_bind(a,select);
-    x64_push(a,RBX);
-    x64_mov_rr(a,true,RDI,RSI);
-    x64_mov_rr(a,true,RSI,RDX);
-    x64_mov_rr(a,true,R10,R9);
-    x64_mov_rr(a,false,R9,R8);
-    x64_mov_rr(a,true,R8,RCX);
-    let protocols = "\x02h2\x08http/1.1";
-    let at = x64_add_rodata(a,protocols);
-    x64_lea_rip(a,RDX,2,at);
-    x64_mov_ri32(a,RCX,protocols.len as u32);
-    // A non-null callback argument restricts ALPN to HTTP/1.1.
-    let offer = x64_new_label(a);
-    x64_cmp_ri(a,true,R10,0);
-    x64_jcc(a,CC_E,offer);
-    x64_add_ri(a,true,RDX,3);
-    x64_mov_ri32(a,RCX,protocols.len as u32-3);
-    x64_bind(a,offer);
+    x64_alpn_args(a);
     x64_call(a,table);
     x64_mov_rm(a,true,R11,R11,(wtssl::SSL_select_next_proto*8) as i32);
     a.code.append("\x41\xff\xd3"); // call r11
-    x64_cmp_ri(a,false,RAX,1);
-    a.code.append("\x0f\x95\xc0\x0f\xb6\xc0"); // setne al; movzx eax,al
-    x64_add_rr(a,false,RAX,RAX);
-    x64_pop(a,RBX);
-    x64_ret(a);
+    x64_alpn_result(a);
     x64_bind(a,password);
     x64_xor_rr(a,false,RAX,RAX); // never prompt on a server's stdin
     x64_ret(a);
