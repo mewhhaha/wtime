@@ -312,7 +312,7 @@ fn arm_store_finish(a: A64Asm&, plan: const StorePlan&, has_start: bool, metadat
 
 // Do not admit code paths that depend on the standalone process layout
 // or a Store service not yet implemented for this architecture.
-fn arm_store_admit(m: const wdec::Module&) -> bool {
+fn arm_store_admit(m: const wdec::Module&, callbacks: bool&) -> bool {
     if m.imported_funcs+m.imported_memories+m.imported_globals+m.imported_tables+m.imported_tags != m.imports.len ||
         m.memories.len+m.imported_memories > 4096 || m.tables.len+m.imported_tables > 4096 ||
         wdec::mod_total_tags(m) > 4096 { return false; }
@@ -325,6 +325,9 @@ fn arm_store_admit(m: const wdec::Module&) -> bool {
     }
     for ins in m.insns {
         let op = ins.opcode;
+        // A table or a function reference can reach a host even when
+        // this module declares no function imports of its own.
+        if op == 0x11 || (op >= 0x13 && op <= 0x15) { callbacks = true; }
         if (op >= 0xfb14 && op <= 0xfb19) || (op >= 0xfb23 && op <= 0xfb26) {
             let h = if op == 0xfb18 || op == 0xfb19 || op >= 0xfb25 { wdec::cast_target(ins) } else { wdec::heap_immediate(ins) };
             if store_heap_tag(h.kind) == 255 || (store_indexed(h.kind) && store_cont_ref(m,h)) { return false; }
@@ -343,23 +346,27 @@ fn arm_store_admit(m: const wdec::Module&) -> bool {
 }
 
 fn arm_store_emit(eng: wrt::Engine&, profile: StoreProfile, elf: u8[>..]&, resident: bool) -> bool {
-    if !arm_store_admit(eng.pool) { return false; }
+    var callbacks = eng.pool.imported_funcs > 0;
+    if !arm_store_admit(eng.pool,callbacks) { return false; }
     var wide = false;
-    if arm_store_pass(eng,profile,elf,resident,wide) { return true; }
+    if arm_store_pass(eng,profile,elf,resident,callbacks,wide) { return true; }
     // A forward target may only become known after a megabyte of code.
     // Retry once with inverted conditions over full-range branches. Rebuild
     // stack maps and debug ranges with the final PCs before writing the ELF.
-    return wide && elf.len == 0 && arm_store_pass(eng,profile,elf,resident,wide);
+    return wide && elf.len == 0 && arm_store_pass(eng,profile,elf,resident,callbacks,wide);
 }
 
-fn arm_store_pass(eng: wrt::Engine&, profile: StoreProfile, elf: u8[>..]&, resident: bool, wide: bool&) -> bool {
+fn arm_store_pass(eng: wrt::Engine&, profile: StoreProfile, elf: u8[>..]&, resident: bool, callbacks: bool, wide: bool&) -> bool {
     let m = eng.pool;
     var a = A64Asm { spectre: profile.spectre, store_memory: true, long_forward: wide, store_drop_base: store_drop_base(m), .. };
     var plan = StorePlan { canon_count: eng.canonical_parents.len as u32, .. };
     plan.slots.append(eng.canonical_ids);
     if !encode_store_metadata(m,plan,a.rodata,false) { return false; }
     if plan.gc && !plan.mapped { return false; }
-    a.store_mapped = plan.mapped;
+    // A failed callback still needs the return PCs and exact frame
+    // strides, even when there are no live GC roots to describe.
+    a.store_trace_only = !plan.mapped && callbacks;
+    a.store_mapped = plan.mapped || a.store_trace_only;
     a.store_elements.append(plan.elem_offsets);
     let metadata = a.rodata.len;
     for i in a.traps.len { a.traps[i] = a64_new_label(a); }

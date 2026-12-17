@@ -85,11 +85,15 @@ fn trace_register(t: NativeTrace&, m: const wdec::Module&, meta: const waot::Sto
     trace_register_frame(t,m,meta,code,ids,begin,tables,elements);
 }
 
-fn trace_register_frame(t: NativeTrace&, m: const wdec::Module&, meta: const waot::StoreMeta&,
-    code: const waot::StoreCode&, ids: const u32[:], begin: i64, tables: i64, elements: i64) {
+fn trace_register_image(t: NativeTrace&, code: const waot::StoreCode&, begin: i64) {
     let start = t.maps.len;
     t.maps.append(code.maps);
     t.images.push(TraceImage { code.first,code.last,start,t.maps.len,begin });
+}
+
+fn trace_register_frame(t: NativeTrace&, m: const wdec::Module&, meta: const waot::StoreMeta&,
+    code: const waot::StoreCode&, ids: const u32[:], begin: i64, tables: i64, elements: i64) {
+    trace_register_image(t,code,begin);
     for ty,i in m.subtypes {
         if ty.comp_kind != wtype::CompositeKind.Struct && ty.comp_kind != wtype::CompositeKind.Array { continue; }
         let id = ids[i] as i64;

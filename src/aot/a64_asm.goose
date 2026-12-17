@@ -45,6 +45,7 @@ root struct A64Asm {
     long_forward: bool = false,
     store_elements: i64[>..] = [],
     store_mapped: bool = false,
+    store_trace_only: bool = false,
     store_maps: u8[>..] = [],
     store_roots: u32[>..] = [],
     store_locals: u32[>..] = [],

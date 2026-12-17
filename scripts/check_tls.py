@@ -180,7 +180,12 @@ def secure(cmd, root, *, hostname="127.0.0.1", case="local", version=2, alpn="ht
             finally:
                 listener.close()
             if result:
-                result.result()
+                try:
+                    result.result()
+                except OSError as exc:
+                    # A startup failure can close the listener during accept.
+                    # Keep both the server error and the actual host diagnostic.
+                    raise AssertionError((cmd, case, p.returncode, p.stdout, p.stderr)) from exc
         return (p.returncode, p.stdout, p.stderr), names
 
 

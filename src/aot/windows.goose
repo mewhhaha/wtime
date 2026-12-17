@@ -192,8 +192,9 @@ let WIN_TLS_TABLE: i32 = 64;
 fn win_tls_init(a: X64Asm&, w: ToolImports&, fail: i64) {
     let code = x64_new_label(a);
     x64_jmp(a,code);
-    var paths: i64[2] = [0;2];
-    let libraries: const u8[:][2] = ["\\libcrypto-3-x64.dll","\\libssl-3-x64.dll"];
+    var paths: i64[4] = [0;4];
+    let libraries: const u8[:][4] = ["\\libcrypto-3-x64.dll","\\libssl-3-x64.dll",
+        "\\libcrypto-3.dll","\\libssl-3.dll"];
     for dll,i in libraries {
         if (a.code.len&1) != 0 { a.code.push(0); }
         paths[i] = x64_new_label(a);
@@ -216,24 +217,46 @@ fn win_tls_init(a: X64Asm&, w: ToolImports&, fail: i64) {
         a.code.append(name);
         a.code.push(0);
     }
+    let missing = x64_new_label(a);
+    let message = x64_new_label(a);
+    let diagnostic = "wtime-run: cannot load the required OpenSSL 3 libraries or symbols from the configured directory\n";
+    x64_bind(a,message);
+    a.code.append(diagnostic);
+    x64_bind(a,missing);
+    x64_mov_ri32(a,RCX,0xfffffff4); // STD_ERROR_HANDLE
+    win_call(a,w,"GetStdHandle");
+    x64_mov_rr(a,true,RCX,RAX);
+    x64_lea_rip(a,RDX,0,message);
+    x64_mov_ri32(a,R8,diagnostic.len as u32);
+    x64_lea_disp(a,R9,RSP,64);
+    x64_mov_mi32(a,true,RSP,32,0);
+    win_call(a,w,"WriteFile");
+    x64_jmp(a,fail);
     x64_bind(a,code);
+    // Both naming conventions use the same build-time absolute directory.
+    // Once crypto loads, require the matching SSL library from that pair.
+    let alternate = x64_new_label(a);
+    let linked = x64_new_label(a);
     let modules: u8[2] = [R12,R13];
     for label,i in paths {
+        if i == 2 { x64_bind(a,alternate); }
         x64_lea_rip(a,RCX,0,label);
         x64_xor_rr(a,false,RDX,RDX);
         x64_mov_ri32(a,R8,0x900); // DLL_LOAD_DIR | SYSTEM32
         win_call(a,w,"LoadLibraryExW");
         x64_test_rr(a,true,RAX,RAX);
-        x64_jcc(a,CC_E,fail);
-        x64_mov_rr(a,true,modules[i],RAX);
+        x64_jcc(a,CC_E,if i == 0 { alternate } else { missing });
+        x64_mov_rr(a,true,modules[i%2],RAX);
+        if i == 1 { x64_jmp(a,linked); }
     }
+    x64_bind(a,linked);
     win_linear(a,w,RBX);
     for name,i in wtssl::SYMBOLS {
         x64_mov_rr(a,true,RCX,if name[..4] == "TLS_" || name[..4] == "SSL_" { R13 } else { R12 });
         x64_lea_rip(a,RDX,0,symbols[i]);
         win_call(a,w,"GetProcAddress");
         x64_test_rr(a,true,RAX,RAX);
-        x64_jcc(a,CC_E,fail);
+        x64_jcc(a,CC_E,missing);
         x64_mov_mr(a,true,RBX,WIN_TLS_TABLE+8*(i as i32),RAX);
     }
 }

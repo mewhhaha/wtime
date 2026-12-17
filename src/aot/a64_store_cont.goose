@@ -25,7 +25,7 @@ fn arm_return_site(a: A64Asm&, frame: u32, padding: u32 = 0) {
 
 fn arm_operand_map(a: A64Asm&, m: const wdec::Module&, ip: i64, frame: u32) {
     a.store_operands.clear();
-    if !a.store_mapped || ip < 0 { return; }
+    if !a.store_mapped || a.store_trace_only || ip < 0 { return; }
     var lo: i64 = 0;
     var hi = m.root_maps.len;
     while lo < hi {

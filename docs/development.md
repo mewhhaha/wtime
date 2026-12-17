@@ -139,6 +139,9 @@ test programs. On Windows the target machine needs OpenSSL 3 in
 `C:\Program Files\OpenSSL-Win64\bin` or the absolute local directory
 specified at build time with `--windows-openssl`. The loader resolves a
 fixed list of functions from `libcrypto-3-x64.dll` and `libssl-3-x64.dll`.
+If the first library cannot load, it tries `libcrypto-3.dll` and
+`libssl-3.dll` together in that same directory. The Windows CI job uses
+the second pair from the installed Python 3.12 distribution.
 It limits [dependency searches](https://learn.microsoft.com/en-us/windows/win32/api/libloaderapi/nf-libloaderapi-loadlibraryexw)
 to that directory and System32. The Mac link step takes an installation
 prefix containing `lib/libssl.3.dylib` and `lib/libcrypto.3.dylib`.

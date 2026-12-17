@@ -373,7 +373,7 @@ jobs:
           tls_tools=(--target wtime-run --target wtime-tls-policy --target wtime-tls-p2 --target wtime-tls-p3)
           for os in windows mac intel; do
             case "$os" in
-              windows) flags=(--windows --windows-openssl 'C:\Program Files\Git\mingw64\bin'); dest=images/tls-windows ;;
+              windows) flags=(--windows --windows-openssl 'C:\wtime-test-openssl3'); dest=images/tls-windows ;;
               mac) flags=(--macos-objects --backend aarch64); dest=images/arm64/tls-macos ;;
               intel) flags=(--macos-objects); dest=images/tls-macos ;;
             esac
@@ -520,6 +520,11 @@ jobs:
         if: runner.os == 'Windows'
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
+          # Use the OpenSSL 3 pair installed with setup-python on this host.
+          # No DLLs are bundled into the cross-built artifact.
+          $provider = Join-Path $env:pythonLocation DLLs
+          Get-Item "$provider\libcrypto-3.dll", "$provider\libssl-3.dll" -ErrorAction Stop
+          New-Item -ItemType Junction -Path C:\wtime-test-openssl3 -Target $provider
           python -B scripts/check_tls.py --desktop-clients --runner images/tls-windows/wtime-run.exe --oracle reference/tools/wtime-component-host/target/debug/wtime-run.exe
       - name: Check Mac HTTPS clients
         if: runner.os == 'macOS'

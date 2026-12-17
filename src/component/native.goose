@@ -541,7 +541,7 @@ fn bind_native_with<Prepare,Initialize>(eng: wrt::Engine&, s: wrt::Store&, inst:
     if inst.native_heap != 0 || inst.native_continuations {
         wwasi::trace_register_frame(trace,m,meta,code,inst.native_ids[entry.types..entry.types+m.subtypes.len],pos,bounds.tables,bounds.elements);
     } else {
-        trace.images.push(wwasi::TraceImage { code.first,code.last,0,0,pos });
+        wwasi::trace_register_image(trace,code,pos);
     }
     let initialized = Initialize(m,meta,code,index,pos,bounds);
     if initialized.kind != ComponentErrorKind.None { return initialized; }

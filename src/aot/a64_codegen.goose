@@ -171,7 +171,7 @@ fn a64_definitions(a: A64Asm&, m: const wdec::Module&, func_lbls: const i64[:], 
         var loop_map: i64 = -1;
         for i in total_locs {
             let vt = if i < ft.len1 { m.val_types[ft.start1+i] } else { m.local_types[body.locals_start+i-ft.len1] };
-            if a.store_mapped && wval::traced_value(m,vt) { a.store_locals.push(loc[i]); }
+            if a.store_mapped && !a.store_trace_only && wval::traced_value(m,vt) { a.store_locals.push(loc[i]); }
             loc.push(loc[i]+(if vt.kind == wtype::ValKind.V128 { 16 } else { 8 }));
         }
         let base = loc[total_locs];
