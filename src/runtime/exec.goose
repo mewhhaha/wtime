@@ -1265,6 +1265,144 @@ fn finish_group(s: Store&, fi: i64, group: LoweredOp) {
     }
 }
 
+fn exec_memory(s: Store&, inst_id: i64, ins: wdec::Instruction) -> wtype::Error {
+    let op = ins.opcode;
+    let counters = s.perf;
+    var step_err = wtype::err_ok();
+    if op <= 0x35 {
+        // Memory loads
+        let mem_addr = store_inst_mem(s, inst_id, ins.b);
+        let is64 = s.mems[mem_addr].ty.index_type == wtype::IndexType.I64;
+        let base_v = s.stack.pop();
+        let base: u64 = if is64 { wtype::val_as_u64(base_v) } else { wtype::val_as_u32(base_v) };
+        let ea, ok = mem_effective_addr(base, ins.u64_val, is64);
+        if !ok {
+            step_err = wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "address overflow");
+        } else { step_err = scalar_load(s,mem_addr,ea,op); }
+        // The Decoded API records ReadVec even for a fixed scalar
+        // load, after the memory bounds check succeeds.
+        if counters && wtype::err_is_ok(step_err) { counter_add(counters.read_vec_operations,1); }
+    } else {
+        // Memory stores
+        let mem_addr = store_inst_mem(s, inst_id, ins.b);
+        let is64 = s.mems[mem_addr].ty.index_type == wtype::IndexType.I64;
+        let val = s.stack.pop();
+        let base_v = s.stack.pop();
+        let base: u64 = if is64 { wtype::val_as_u64(base_v) } else { wtype::val_as_u32(base_v) };
+        let ea, ok = mem_effective_addr(base, ins.u64_val, is64);
+        if !ok {
+            step_err = wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "address overflow");
+        } else { step_err = scalar_store(s,mem_addr,ea,op,val); }
+    }
+    return step_err;
+}
+
+fn exec_compare(s: Store&, op: u16) {
+    if op <= 0x4F {
+        // i32 comparisons
+        if op == 0x45 {
+            let a = wtype::val_as_u32(s.stack.pop());
+            s.stack.push(wtype::val_u32(if a == 0 { 1 } else { 0 }));
+        } else {
+            let b = wtype::val_as_u32(s.stack.pop());
+            let a = wtype::val_as_u32(s.stack.pop());
+            let r = compare_i32(op,a,b);
+            s.stack.push(wtype::val_u32(if r { 1 } else { 0 }));
+        }
+    } else {
+        // i64 comparisons
+        if op == 0x50 {
+            let a = wtype::val_as_u64(s.stack.pop());
+            s.stack.push(wtype::val_u32(if a == 0 { 1 } else { 0 }));
+        } else {
+            let b = wtype::val_as_u64(s.stack.pop());
+            let a = wtype::val_as_u64(s.stack.pop());
+            let sa = a as! i64;
+            let sb = b as! i64;
+            var r = false;
+            if op == 0x51 { r = a == b; }
+            else if op == 0x52 { r = a != b; }
+            else if op == 0x53 { r = sa < sb; }
+            else if op == 0x54 { r = a < b; }
+            else if op == 0x55 { r = sa > sb; }
+            else if op == 0x56 { r = a > b; }
+            else if op == 0x57 { r = sa <= sb; }
+            else if op == 0x58 { r = a <= b; }
+            else if op == 0x59 { r = sa >= sb; }
+            else { r = a >= b; }
+            s.stack.push(wtype::val_u32(if r { 1 } else { 0 }));
+        }
+    }
+}
+
+// Stay in one frame until an instruction needs the full dispatcher.
+// The caller excludes fuel, budgets, scheduling, counters and cursor stops.
+// A failing load or store has consumed its operands. Leave pc at that
+// instruction so the caller can record the trap without executing it again.
+fn run_operands(eng: Engine&, s: Store&, fi: i64, base: i64, capacity: i64&) -> wtype::Error {
+    let locals = s.frames[fi].locals_base;
+    let inst = s.frames[fi].inst_id;
+    var pc = s.frames[fi].ip;
+    while s.stack.len <= s.limits.max_stack_height {
+        let op = eng.pool.insns[pc].opcode;
+        if op == 0x20 {
+            s.stack.push(s.locals[locals+eng.pool.insns[pc].a]);
+        } else if op == 0x21 {
+            s.locals[locals+eng.pool.insns[pc].a] = s.stack.pop();
+        } else if op == 0x22 {
+            s.locals[locals+eng.pool.insns[pc].a] = s.stack[s.stack.len-1];
+        } else if op == 0x23 {
+            let g = store_inst_global(s,inst,eng.pool.insns[pc].a);
+            s.stack.push(s.globals[g].val);
+        } else if op == 0x24 {
+            let g = store_inst_global(s,inst,eng.pool.insns[pc].a);
+            s.globals[g].val = s.stack.pop();
+        } else if op == 0x41 {
+            s.stack.push(wtype::val_u32(eng.pool.insns[pc].a));
+        } else if op == 0x42 {
+            s.stack.push(wtype::val_u64(eng.pool.insns[pc].u64_val));
+        } else if op >= 0x6a && op <= 0x6c {
+            let b = s.stack.pop().lo as! u32;
+            let t = s.stack.len-1;
+            let a = s.stack[t].lo as! u32;
+            s.stack[t] = wtype::val_u32(if op == 0x6a { a+b } else if op == 0x6b { a-b } else { a*b });
+        } else if op == 0x7c || op == 0x7d || op == 0x88 {
+            let b = s.stack.pop().lo;
+            let t = s.stack.len-1;
+            let a = s.stack[t].lo;
+            s.stack[t] = wtype::val_u64(if op == 0x7c { a+b } else if op == 0x7d { a-b } else { a >> ((b & 63) as u32) });
+        } else if op == 0xa7 {
+            let v = s.stack.pop().lo as! u32;
+            s.stack.push(wtype::val_u32(v));
+        } else if op == 0xad {
+            let v = s.stack.pop().lo as! u32;
+            s.stack.push(wtype::val_u64(v));
+        } else if op >= 0x45 && op <= 0x5a {
+            exec_compare(s,op);
+        } else if op >= 0x28 && op <= 0x3e {
+            let e = exec_memory(s,inst,eng.pool.insns[pc]);
+            if !wtype::err_is_ok(e) { s.frames[fi].ip = pc; return e; }
+        } else if op == 0xfd00 || op == 0xfd0b {
+            let e = exec_simd(s,inst,eng.pool.insns[pc]);
+            if !wtype::err_is_ok(e) { s.frames[fi].ip = pc; return e; }
+        } else if op == 0x0b && s.labels.len-1 > s.frames[fi].labels_base {
+            let _ = s.labels.pop();
+        } else if op == 0x04 && remaining_labels(s) > 0 {
+            let bi = frame_body(eng,s,s.frames[fi]);
+            ensure_controls(eng,bi);
+            let pn,rn = block_param_result_counts(eng,s.frames[fi].mod_id,eng.pool.insns[pc]);
+            s.frames[fi].ip = pc+1;
+            enter_if(s,fi,pc,pn,rn,control_else(eng,bi,pc),control_end(eng,bi,pc));
+            pc = s.frames[fi].ip;
+            continue;
+        } else { break; }
+        pc += 1;
+        if s.stack.len-base > capacity { capacity = retained_capacity(capacity,s.stack.len-base); }
+    }
+    s.frames[fi].ip = pc;
+    return wtype::err_ok();
+}
+
 // Run until the invocation completes or its scheduler needs the stacks.
 // A zero quantum is the normal uninterrupted invocation path.
 fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames: i64, start_locals: i64, start_labels: i64) -> RunOutcome {
@@ -1343,11 +1481,17 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
         }
         let fi_idx = s.frames.len - 1;
         var tail = LoweredOp {};
+        var step_err = wtype::err_ok();
         if quantum == 0 && !s.budget_active && !s.cursor_request.pending && s.perf == null && s.frames[fi_idx].entry_ip >= 0 {
-            let group = warm_op(eng,s,fi_idx);
-            if group.form != 0 {
-                if begin_group(s,fi_idx,group) { tail = group; }
-                caps.operands = retained_capacity(caps.operands,s.stack.len-start_stack);
+            if !s.fuel_active {
+                step_err = run_operands(eng,s,fi_idx,start_stack,caps.operands);
+                if s.stack.len > s.limits.max_stack_height { continue; }
+            } else {
+                let group = warm_op(eng,s,fi_idx);
+                if group.form != 0 {
+                    if begin_group(s,fi_idx,group) { tail = group; }
+                    caps.operands = retained_capacity(caps.operands,s.stack.len-start_stack);
+                }
             }
         }
         let ip = s.frames[fi_idx].ip;
@@ -1363,8 +1507,6 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
             record_opcode(s, op);
         }
 
-        var step_err = wtype::err_ok();
-
         // All branches to a loop land immediately after its opener.
         // Test the destination, including initial fallthrough, once.
         if s.budget_active {
@@ -1377,8 +1519,8 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
                 if cost { step_err = charge(s,cost); }
             } else if s.epoch_deadline >= 0 && (ip & 255) == 0 { step_err = charge(s,0); }
         }
-        if s.budget_active && !wtype::err_is_ok(step_err) {
-            // Unwind through the same path as an instruction trap.
+        if !wtype::err_is_ok(step_err) {
+            // Budget errors and batched memory traps both unwind below.
         } else if ((op >= 0x02 && op <= 0x04) || op == 0x1F) && remaining_labels(s) < 1 {
             step_err = wtype::err_new(wtype::ErrorKind.ResourceLimit, "active control labels limit");
         } else if op == 0x20 {
@@ -1604,30 +1746,8 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
             let idx_v = s.stack.pop();
             let idx: u64 = if s.tables[tbl_addr].ty.index_type == wtype::IndexType.I64 { wtype::val_as_u64(idx_v) } else { wtype::val_as_u32(idx_v) };
             step_err = table_set(s, tbl_addr, idx, val);
-        } else if op >= 0x28 && op <= 0x35 {
-            // Memory loads
-            let mem_addr = store_inst_mem(s, inst_id, ins.b);
-            let is64 = s.mems[mem_addr].ty.index_type == wtype::IndexType.I64;
-            let base_v = s.stack.pop();
-            let base: u64 = if is64 { wtype::val_as_u64(base_v) } else { wtype::val_as_u32(base_v) };
-            let ea, ok = mem_effective_addr(base, ins.u64_val, is64);
-            if !ok {
-                step_err = wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "address overflow");
-            } else { step_err = scalar_load(s,mem_addr,ea,op); }
-            // The Decoded API records ReadVec even for a fixed scalar
-            // load, after the memory bounds check succeeds.
-            if counters && wtype::err_is_ok(step_err) { counter_add(counters.read_vec_operations,1); }
-        } else if op >= 0x36 && op <= 0x3E {
-            // Memory stores
-            let mem_addr = store_inst_mem(s, inst_id, ins.b);
-            let is64 = s.mems[mem_addr].ty.index_type == wtype::IndexType.I64;
-            let val = s.stack.pop();
-            let base_v = s.stack.pop();
-            let base: u64 = if is64 { wtype::val_as_u64(base_v) } else { wtype::val_as_u32(base_v) };
-            let ea, ok = mem_effective_addr(base, ins.u64_val, is64);
-            if !ok {
-                step_err = wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "address overflow");
-            } else { step_err = scalar_store(s,mem_addr,ea,op,val); }
+        } else if op >= 0x28 && op <= 0x3E {
+            step_err = exec_memory(s,inst_id,ins);
         } else if op == 0x3F {
             // memory.size
             let mem_addr = store_inst_mem(s, inst_id, ins.a);
@@ -1649,40 +1769,8 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
             } else {
                 s.stack.push(wtype::val_u32(if ok { prev as! u32 } else { 0xFFFFFFFF }));
             }
-        } else if op >= 0x45 && op <= 0x4F {
-            // i32 comparisons
-            if op == 0x45 {
-                let a = wtype::val_as_u32(s.stack.pop());
-                s.stack.push(wtype::val_u32(if a == 0 { 1 } else { 0 }));
-            } else {
-                let b = wtype::val_as_u32(s.stack.pop());
-                let a = wtype::val_as_u32(s.stack.pop());
-                let r = compare_i32(op,a,b);
-                s.stack.push(wtype::val_u32(if r { 1 } else { 0 }));
-            }
-        } else if op >= 0x50 && op <= 0x5A {
-            // i64 comparisons
-            if op == 0x50 {
-                let a = wtype::val_as_u64(s.stack.pop());
-                s.stack.push(wtype::val_u32(if a == 0 { 1 } else { 0 }));
-            } else {
-                let b = wtype::val_as_u64(s.stack.pop());
-                let a = wtype::val_as_u64(s.stack.pop());
-                let sa = a as! i64;
-                let sb = b as! i64;
-                var r = false;
-                if op == 0x51 { r = a == b; }
-                else if op == 0x52 { r = a != b; }
-                else if op == 0x53 { r = sa < sb; }
-                else if op == 0x54 { r = a < b; }
-                else if op == 0x55 { r = sa > sb; }
-                else if op == 0x56 { r = a > b; }
-                else if op == 0x57 { r = sa <= sb; }
-                else if op == 0x58 { r = a <= b; }
-                else if op == 0x59 { r = sa >= sb; }
-                else { r = a >= b; }
-                s.stack.push(wtype::val_u32(if r { 1 } else { 0 }));
-            }
+        } else if op >= 0x45 && op <= 0x5A {
+            exec_compare(s,op);
         } else if op >= 0x5B && op <= 0x60 {
             let b = binary::f32_of_bits(wtype::val_as_f32_bits(s.stack.pop()));
             let a = binary::f32_of_bits(wtype::val_as_f32_bits(s.stack.pop()));

@@ -57,13 +57,13 @@ struct Phases {
 }
 
 fn run_module(eng: wrt::Engine&, store: wrt::Store&, host: wgoose::Host&, raw: const u8[:], phases: Phases&, msg: u8[>..]&) {
-    let mod_id, ec = wrt::engine_compile_single(eng, raw);
+    let mod_id, ec, native = wgoose::compile_guest(eng,raw);
     if !wtype::err_is_ok(ec) { wtype::format_error(msg, ec); return; }
     phases.compiled = clock_ns();
     let hosts = wgoose::goose_bind_module_imports(eng, mod_id, store, host);
     if hosts.kind == wtype::ErrorKind.Host { msg.append(hosts.msg); return; }
     if !wtype::err_is_ok(hosts) { wtype::format_error(msg, hosts); return; }
-    if wgoose::run_native(eng,store,host,raw,phases.compiled,phases.ready) { return; }
+    if native && wgoose::run_native(eng,store,host,raw,phases.compiled,phases.ready) { return; }
     let inst_id, ei = wrt::instantiate_module_with_host(eng, store, mod_id) { hk, hid =>
         wgoose::goose_dispatch(eng, store, host, hid)
     };

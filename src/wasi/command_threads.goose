@@ -182,7 +182,7 @@ fn bind_command_memories(m: const wdec::Module&, meta: const waot::StoreMeta&, l
         s.mems[addr].concurrent = true;
         s.has_concurrent_memory = true;
         if !wrt::sync_view_length(s,addr) { return false; }
-        memories.push(NativeMemory { base,-1,0,false });
+        memories.push(NativeMemory { base,-1,0,false,4294967296 });
         indices.push(addr);
     }
     return true;

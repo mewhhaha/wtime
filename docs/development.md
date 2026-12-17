@@ -3594,8 +3594,11 @@ Run `python3 -B scripts/check_bindgen_macro.py "$RUST"` on Linux x64 to test the
 
 ## Direct Goose interpreter host
 
-On Linux x64, `wtime-goose` can compile a single-use guest with loops to a private native Store image after validation and import binding. This path requires one bounded, unshared memory32, a zero-argument, void `_start`, and only deterministic `goose` imports. The host accesses the mapped memory through the same bounds-checked byte operations during callbacks. A native trap or stack exhaustion discards the private state and replays in the interpreter for the exact Wasm diagnostic, suppressing writes already sent to stdout. Filesystem, input, clock, shared-memory, and relaxed SIMD workloads stay on the ordinary runtime. There is no new user-selectable execution mode.
+On Linux x64, `wtime-goose` can compile a single-use guest with loops to a private native Store image after validation and import binding. It requires a zero-argument, void `_start`, one bounded unshared memory with 64 KiB pages and supported `goose` or `env` imports. The host can reserve up to 64 GiB of virtual address space for memory64 and commits pages on demand. Callbacks use bounds-checked memory access. File, environment and argument imports can reenter `goose.reserve` on the suspended guest stack. The host checks the returned pointer after any memory growth.
 
+On a native trap, the interpreter can reconstruct the Wasm backtrace. It reuses recorded file, environment and clock results and suppresses writes already sent to stdout. After 65,536 recorded calls or 16 MiB of recorded data, the next external operation transfers execution back to the interpreter. Shared memories, relaxed SIMD and unsupported imports stay on the ordinary runtime. There is no new user-selectable execution mode.
+
+[The import comparison](../scripts/check_goose_imports.py) checks file contents as well as output and exit status. Its memory32 and memory64 cases append to a file, read it back through a callback that grows memory, append again, then return, trap or exit. The memory64 callback writes above 4 GiB.
 
 Build the Rust oracle in the 2fe6f48 checkout with `cargo build --locked --manifest-path tools/wtime-goose/Cargo.toml`. Run `python3 -B scripts/check_goose_host.py --oracle /path/to/rust/tools/wtime-goose/target/debug/wtime-goose` in the Goose checkout. It compares process exit codes and both byte streams for the same Wasm binaries. For timing reports it checks field names, value types, engine and tier labels and the sum of phase durations.
 

@@ -471,6 +471,7 @@ struct NativeMemory {
     // A nonzero owner holds the reservation until the key scope ends.
     owner: u64,
     can_recycle: bool,
+    capacity: u64,
 }
 
 // The embedding can share this pool across Stores on one host thread.
@@ -602,7 +603,7 @@ fn release_memories(memories: NativeMemory[>..]&, pool: NativePool&? = null) {
                 continue;
             }
         }
-        let _ = native_store_release(mem.base,4328521728);
+        let _ = native_store_release(mem.base,(mem.capacity as i64)+33554432);
     }
     memories.clear();
 }
@@ -636,13 +637,13 @@ fn map_memories(m: const wdec::Module&, meta: const waot::StoreMeta&, s: wrt::St
         // No initializer has run yet. Reclaim every reservation from this
         // attempt, including the Store slot if the OS reservation failed.
         for mem in memories[first..] {
-            if mem.owner == 0 { let _ = native_store_release(mem.base,4328521728); }
+            if mem.owner == 0 { let _ = native_store_release(mem.base,(mem.capacity as i64)+33554432); }
         }
         while s.keyed_bases.len > keyed {
             if wrt::view_io(27,s.keyed_bases[s.keyed_bases.len-1],0,0) != 0 { break; }
             let _ = s.keyed_bases.pop();
         }
-        memories.resize(first,NativeMemory { 0,0,0,false });
+        memories.resize(first,NativeMemory { 0,0,0,false,0 });
         indices.resize(m.imported_memories,0);
         s.mems.resize(first,wrt::MemInst {});
         s.total_mem_bytes = used;
@@ -660,7 +661,15 @@ fn map_definitions(m: const wdec::Module&, meta: const waot::StoreMeta&, s: wrt:
     put64(f,CTX+168,base+(at as u64));
     for mt,i in m.memories {
         let max = meta.memory_max[m.imported_memories+i];
-        if mt.limits.min > (STORE_MIRROR_MAX>>mt.page_size_log2) || mt.limits.min > max {
+        // The direct Goose host owns an unshared mapping with no mirror.
+        // Ordinary Store instances retain their fixed 4 GiB reservation.
+        var capacity: u64 = 4294967296;
+        if direct && mt.index_type == wtype::IndexType.I64 {
+            if mt.shared || mt.page_size_log2 != 16 || s.private_key != 0 { return "unsupported direct memory"; }
+            if mt.limits.max > 65536 { capacity = min(mt.limits.max,1048576 as u64)<<16; }
+        }
+        let limit = if direct { capacity } else { STORE_MIRROR_MAX };
+        if mt.limits.min > (limit>>mt.page_size_log2) || mt.limits.min > max {
             return "unsupported native memory layout";
         }
         let addr,err = wrt::mem_alloc(s,mt,direct);
@@ -672,12 +681,13 @@ fn map_definitions(m: const wdec::Module&, meta: const waot::StoreMeta&, s: wrt:
             if s.mems[0].is_flat0 { s.fast_mem0.resize((size>>2) as i64,0); }
             else { s.fast_mem0.clear(); }
         }
-        let can_recycle = s.private_key == 0 && !mt.shared;
+        let can_recycle = !direct && s.private_key == 0 && !mt.shared;
         var reservation: i64 = 0;
         if pool {
             if can_recycle && pool.warm.len != 0 { reservation = pool.warm.pop(); }
         }
-        let memory = commit_native_memory(s,reservation,size as i64,mt.shared);
+        let memory = if capacity > 4294967296 { wrt::view_io(30,0,size as i64,capacity as i64) }
+            else { commit_native_memory(s,reservation,size as i64,mt.shared) };
         if memory <= 0 && reservation > 0 { let _ = native_store_release(reservation,4328521728); }
         if memory <= 0 { return "failed to reserve native linear memory"; }
         let desc = at+8*count+32*i;
@@ -687,7 +697,7 @@ fn map_definitions(m: const wdec::Module&, meta: const waot::StoreMeta&, s: wrt:
         put64(f,desc+24,(mt.shared as u64)|(((mt.index_type == wtype::IndexType.I64) as u64)<<1));
         let owned = s.private_key != 0 && !mt.shared;
         if owned { s.keyed_bases.push(memory); }
-        memories.push(NativeMemory { memory,begin+desc,if owned { s.store_id } else { 0 },can_recycle });
+        memories.push(NativeMemory { memory,begin+desc,if owned { s.store_id } else { 0 },can_recycle,capacity });
         indices.push(addr);
     }
     for addr,i in indices {
@@ -958,12 +968,16 @@ fn native_grow(frames: u8[:], begin: i64, s: wrt::Store&, memories: const Native
         let max = binary::u64le(frames,mem.descriptor+16);
         let declared = s.mems[i].ty.limits;
         let shift = s.mems[i].ty.page_size_log2;
-        if old > max || delta > max-old || delta > (STORE_MIRROR_MAX>>shift)-old ||
+        let limit: u64 = if s.mems[i].view_base == mem.base { mem.capacity } else { STORE_MIRROR_MAX };
+        if old > max || delta > max-old || delta > (limit>>shift)-old ||
             (declared.has_max && old+delta > declared.max) { return fail; }
         let size = (old+delta)<<shift;
         let total = s.total_mem_bytes+(delta<<shift);
         if size > s.limits.max_memory_bytes || total > s.limits.max_store_memory_bytes ||
-            (shift == 16 && old+delta > s.limits.max_memory_pages) || commit_native_memory(s,mem.base,size as i64,s.mems[i].ty.shared) != mem.base { return fail; }
+            (shift == 16 && old+delta > s.limits.max_memory_pages) { return fail; }
+        let mapped = if mem.capacity > 4294967296 { wrt::view_io(30,mem.base,size as i64,mem.capacity as i64) }
+            else { commit_native_memory(s,mem.base,size as i64,s.mems[i].ty.shared) };
+        if mapped != mem.base { return fail; }
         if s.mems[i].is_flat0 { s.fast_mem0.resize((size>>2) as i64,0); }
         else if s.mems[i].view_base == 0 { wrt::extend_sparse_tail(s,i as u32,size); }
         s.mems[i].cur_pages = old+delta;
@@ -1204,7 +1218,16 @@ fn native_call_with_error<GetFibers,H>(frames: u8[>..]&, begin: i64, end: i64, s
             let status = collect_native(trace,frames[..],begin,fibers);
             put64(frames[begin..end],336,status);
         }
-        else if result == -2 { put64(frames[begin..end],336,native_grow(frames,begin,s,memories)); }
+        else if result == -2 {
+            let previous = native_grow(frames,begin,s,memories);
+            // The direct host can restart in sparse memory if the requested
+            // growth exceeds its native reservation or cannot be committed.
+            if kind == wrt::HOST_GOOSE && previous == 0xffffffffffffffff {
+                result = 0x7fff0005;
+                break;
+            }
+            put64(frames[begin..end],336,previous);
+        }
         else if result != -1 { break; }
         else {
             end_slice(frames[begin..end],reserve);

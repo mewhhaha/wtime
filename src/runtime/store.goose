@@ -1,6 +1,7 @@
 namespace wrt;
 
 import std;
+import binary;
 import types.error;
 import types.features;
 import types.types;
@@ -114,6 +115,12 @@ fn engine_compile_single_stage(eng: Engine&, raw: const u8[:], codegen: bool, fu
                                native_boxes: bool = false) -> i64, wtype::Error, CompileStage {
     let ed = wdec::decode_module(raw, eng.config.features, eng.config.limits, eng.pool);
     if !wtype::err_is_ok(ed) { return -1, ed, CompileStage.Decode; }
+    return validate_single(eng,codegen,fuel,native_boxes);
+}
+
+// Complete a freshly decoded module. Failed codegen validation never
+// publishes partial bounds, so an interpreter can retry on the same input.
+fn validate_single(eng: Engine&, codegen: bool, fuel: bool, native_boxes: bool) -> i64, wtype::Error, CompileStage {
     let ev = if codegen { wval::validate_for_codegen(eng.pool,eng.config.features,eng.config.limits,fuel,native_boxes) }
         else { wval::validate_for_runtime(eng.pool, eng.config.features, eng.config.limits) };
     if !wtype::err_is_ok(ev) { return -1, ev, CompileStage.Validate; }
@@ -1260,6 +1267,11 @@ fn mem_load_u64(s: const Store&, mem_addr: u32, ea: u64) -> u64, wtype::Error {
         let wi = (ea >> 2) as i64;
         return (s.fast_mem0[wi] as u64) | ((s.fast_mem0[wi + 1] as u64) << 32), wtype::err_ok();
     }
+    if !s.mems[mem_addr].is_flat0 && s.mems[mem_addr].view_base == 0 && (ea & 65535) <= 65528 {
+        let base = mem_find_chunk(s,mem_addr,ea >> MEM_CHUNK_SHIFT);
+        if base < 0 { return 0,wtype::err_ok(); }
+        return binary::u64le(s.mem_chunks,base+((ea & 65535) as i64)),wtype::err_ok();
+    }
     let lo, e1 = mem_load_u32(s, mem_addr, ea);
     if !wtype::err_is_ok(e1) { return 0, e1; }
     let hi, e2 = mem_load_u32(s, mem_addr, ea + 4);
@@ -1328,6 +1340,14 @@ fn mem_store_u64(s: Store&, mem_addr: u32, ea: u64, v: u64) -> wtype::Error {
         let wi = (ea >> 2) as i64;
         s.fast_mem0[wi] = v as! u32;
         s.fast_mem0[wi + 1] = (v >> 32) as! u32;
+        return wtype::err_ok();
+    }
+    if !s.mems[mem_addr].is_flat0 && s.mems[mem_addr].view_base == 0 && (ea & 65535) <= 65528 {
+        let idx = ea >> MEM_CHUNK_SHIFT;
+        let base = if v == 0 { mem_find_chunk(s,mem_addr,idx) } else { mem_ensure_chunk(s,mem_addr,idx) };
+        if base < 0 { return wtype::err_ok(); }
+        let p = base+((ea & 65535) as i64);
+        for i in 8 { s.mem_chunks[p+i] = (v >> ((i*8) as u32)) as! u8; }
         return wtype::err_ok();
     }
     let e1 = mem_store_u32(s, mem_addr, ea, v as! u32);

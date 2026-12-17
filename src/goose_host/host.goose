@@ -26,7 +26,18 @@ struct Binding {
     result: wtype::ValKind = wtype::ValKind.I32,
 }
 
+struct Observation {
+    op: Op,
+    reply: Reply,
+    start: i64,
+    length: i64,
+}
+
 root struct Host {
+    recording: bool = false,
+    observations: Observation[>..] = [],
+    observed: u8[>..] = [],
+    replay: i64 = 0,
     output_count: u64 = 0,
     skip_output: u64 = 0,
     bindings: Binding[>..] = [],
@@ -448,13 +459,41 @@ fn handle(s: wrt::Store&, host: Host&, op: Op, args: const Params&, reply: Reply
     return wtype::err_ok();
 }
 
+// A native trap may require the decoded engine to reconstruct a backtrace.
+// Feed it the original external results and never repeat a completed write.
+// Return to decoded execution before another effect once the log is full.
+fn dispatch_effect(s: wrt::Store&, host: Host&, op: Op, params: const Params&, reply: Reply&) -> wtype::Error {
+    let external = op == Op.Clock || op == Op.Time || op == Op.Getenv || op == Op.ReadFile ||
+        op == Op.WriteFile || op == Op.AppendFile || op == Op.FileExists || op == Op.IsDir;
+    if !external { return handle(s,host,op,params,reply); }
+    if !host.recording {
+        if host.replay == host.observations.len { return handle(s,host,op,params,reply); }
+        let item = host.observations[host.replay];
+        if item.op != op { return failure("inconsistent native callback sequence"); }
+        host.replay += 1;
+        reply = item.reply;
+        if item.length > 0 { host.pending.append(host.observed[item.start..item.start+item.length]); }
+        return wtype::err_ok();
+    }
+    if host.observations.len >= 65536 || host.observed.len >= 16777216 {
+        return failure("native callback history full");
+    }
+    let prev = host.pending.len;
+    let err = handle(s,host,op,params,reply);
+    if wtype::err_is_ok(err) {
+        host.observations.push(Observation {op,reply,host.observed.len,host.pending.len-prev});
+        if host.pending.len > prev { host.observed.append(host.pending[prev..]); }
+    }
+    return err;
+}
+
 recursive fn goose_dispatch(eng: wrt::Engine&, s: wrt::Store&, host: Host&, id: u32) -> wtype::Error {
     let binding = host.bindings[id];
     var params = Params {};
     var reply = Reply {};
     var err = arguments(s, binding, params);
     let saved = host.pending.len;
-    if wtype::err_is_ok(err) { err = handle(s, host, binding.op, params, reply); }
+    if wtype::err_is_ok(err) { err = dispatch_effect(s, host, binding.op, params, reply); }
     if wtype::err_is_ok(err) && reply.append {
         err = append_bytes(eng, s, host, reply.control, saved);
         host.pending.resize(saved, 0);

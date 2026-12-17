@@ -198,6 +198,38 @@ def callbacks():
     yield "nested-arg", guest(imp, "i32.const 0 i32.const 0 call $get i32.const 0 i32.const 9 call $write i32.const 128 i32.const 6 call $write", reserve=reserve), b"", ["--", "nested"]
 
 
+def replay():
+    # A guest may append, read the result, append again and then trap.
+    # A second read would observe different bytes, a second write would
+    # corrupt the file. Check both the guest trace and final contents.
+    for width in (32, 64):
+        word = f"i{width}"
+        memory = "i64 1 65537" if width == 64 else "1 2"
+        dest = 2**32 if width == 64 else 65536
+        for mode, end in (("normal", ""), ("trap", "unreachable"),
+                          ("exit", "i32.const 45 call $exit call $save")):
+            module = f'''(module
+              (import "env" "gs_os_append_file" (func $append (param i64 i64 i64 i64) (result i64)))
+              (import "env" "gs_os_read_file" (func $read (param i64 i64 {word}) (result i64)))
+              (import "goose" "print_i64" (func $print (param i64)))
+              (import "goose" "exit" (func $exit (param i32)))
+              (memory (export "memory") {memory})
+              (data ({word}.const 0) "out!")
+              (func $save
+                i64.const 0 i64.const 3 i64.const 3 i64.const 1 call $append drop)
+              (func (export "goose.reserve") (param {word} {word}) (result {word})
+                {word}.const {dest // 65536} memory.grow drop
+                {word}.const {dest})
+              (func (export "_start")
+                (loop call $save)
+                i64.const 0 i64.const 3 {word}.const 0 call $read drop
+                call $save
+                {word}.const {dest} i64.load8_u call $print
+                {word}.const {dest + 1} i64.load8_u call $print
+                {end}))'''
+            yield f"reserve-{width}-{mode}", module, b"", []
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--oracle", type=Path, required=True)
@@ -213,7 +245,7 @@ def main():
         (tmp / "large").write_bytes(bytes(range(256)) * 300)
         wat = tmp / "test.wat"
         wasm = tmp / "test.wasm"
-        for label, module, stdin, args in chain(buffers(), files(), other_imports(), numeric(), direct_wasi(), callbacks()):
+        for label, module, stdin, args in chain(buffers(), files(), other_imports(), numeric(), direct_wasi(), callbacks(), replay()):
             total += 1
             wat.write_text(module)
             subprocess.run([options.build / "wtime-conformance", "encode", wat, "-o", wasm], check=True)
@@ -225,6 +257,8 @@ def main():
                 return proc.returncode, proc.stdout, proc.stderr, output.read_bytes() if output.exists() else None
 
             rust, goose = map(outcome, hosts)
+            if label.startswith("reserve-") and label != "reserve-error":
+                assert rust[1] == b"330" and rust[3] == b"!!", (label,rust)
             if rust == goose and rust[0] >= 0:
                 matched += 1
                 continue

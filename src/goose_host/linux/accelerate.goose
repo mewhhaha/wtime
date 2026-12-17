@@ -1,6 +1,8 @@
 namespace wgoose;
 
 import std;
+import binary;
+import aot.store_layout;
 import wasi.store_machine;
 import wasi.store_cont;
 import wasi.store_collect;
@@ -8,7 +10,6 @@ import wasi.native;
 import wasi.runner_compile;
 import types.types;
 import types.error;
-import validate.validator;
 import decode.module;
 import runtime.store;
 import goose_host.host;
@@ -16,17 +17,16 @@ import aot.serialized;
 import aot.store_metadata;
 import aot.store_elf;
 
-
-// Only deterministic, isolated programs can restart in the interpreter
-// to recover an exact trap offset. No input, clocks, files, shared state,
-// or imports that call back into a guest are allowed on this path.
+// Single-use images may replay to recover a precise trap backtrace.
+// Only admit host calls whose external effects are captured by dispatch_effect.
 fn eligible(m: const wdec::Module&) -> bool {
     if m.has_start || m.memories.len != 1 || m.memories[0].shared ||
-        m.memories[0].index_type != wtype::IndexType.I32 || m.memories[0].page_size_log2 != 16 ||
-        !m.memories[0].limits.has_max || m.memories[0].limits.max > 65536 ||
+        m.memories[0].page_size_log2 != 16 ||
+        !m.memories[0].limits.has_max || m.memories[0].limits.min > 65536 ||
         m.tags.len != 0 { return false; }
     for imp in m.imports {
-        if imp.kind != wdec::ImportKindTag.Func || wdec::mod_slice(m,imp.module_span) != "goose" { return false; }
+        let name = wdec::mod_slice(m,imp.module_span);
+        if imp.kind != wdec::ImportKindTag.Func || (name != "goose" && name != "env") { return false; }
     }
     var start = false;
     var memory = false;
@@ -93,25 +93,87 @@ fn start_image(eng: wrt::Engine&, s: wrt::Store&, host: Host&, m: const wdec::Mo
         goose_dispatch(eng,s,host,id)
     };
     if init != 0 { return false; }
+    var reserve: i64 = -1;
+    let wide = m.memories[0].index_type == wtype::IndexType.I64;
+    let width = if wide { wtype::ValKind.I64 } else { wtype::ValKind.I32 };
+    var target: u64 = 0;
+    for ex,i in m.exports {
+        if wdec::mod_slice(m,ex.name) != "goose.reserve" { continue; }
+        if ex.kind != wtype::ExternalKind.Func || ex.index < m.imported_funcs { return false; }
+        let ty = eng.pool.subtypes[eng.pool.functions[ex.index-m.imported_funcs]];
+        if ty.len1 != 2 || ty.len2 != 1 || eng.pool.val_types[ty.start1].kind != width ||
+            eng.pool.val_types[ty.start1+1].kind != width ||
+            eng.pool.val_types[ty.start2].kind != width { return false; }
+        reserve = i;
+        target = code.defs[ex.index-m.imported_funcs];
+    }
+    fn callback(k: u32, id: u32) -> wtype::Error {
+        let binding = host.bindings[id];
+        var params = Params {};
+        var reply = Reply {};
+        var err = arguments(s,binding,params);
+        if wtype::err_is_ok(err) { err = dispatch_effect(s,host,binding.op,params,reply); }
+        // Exit is nonreturning, including when another import follows it.
+        if s.wasi_exited { return failure("guest exited"); }
+        if wtype::err_is_ok(err) && reply.append {
+            if reserve < 0 { return failure("missing native reserve"); }
+            // Follow the Store reentry convention. The suspended caller
+            // owns the stack above sp. Place two inputs and one result
+            // below it, then restore its registers even on a nested trap.
+            let f = frames[begin..end];
+            let base = binary::u64le(f,wwasi::CTX+144);
+            let sp = binary::u64le(f,256);
+            if sp < base+(bounds.floor as u64)+(waot::STORE_CALL_BYTES as u64) || sp > binary::u64le(f,288) {
+                return failure("insufficient stack for native reserve");
+            }
+            let offset = (((sp-base) as i64)-24)& -16;
+            var parked: u8[104] = [0;104];
+            for j in parked.len { parked[j] = f[248+j]; }
+            let args = base+(offset as u64);
+            wwasi::put64(f,288,args);
+            wwasi::put64(f,320,args);
+            wwasi::put64(f,328,args+16);
+            wwasi::put64(f,offset,if wide { reply.control as! u64 } else { (reply.control as! u32) as u64 });
+            wwasi::put64(f,offset+8,host.pending.len as u64);
+            let rc = wwasi::native_call(frames,begin,end,s,memories,code.exports[meta.export_slots[reserve]],
+                target,wrt::HOST_GOOSE,trace,get_fibers) { kind,nested =>
+                failure("nested import during native reserve")
+            };
+            for j in parked.len { frames[begin+248+j] = parked[j]; }
+            if rc != 0 { return failure("native reserve trapped"); }
+            let result = binary::u64le(frames,begin+offset+16);
+            let dest = if wide { address(result as! i64) } else { (result as! u32) as i64 };
+            err = write(s,dest,host.pending);
+            host.pending.clear();
+        }
+        if wtype::err_is_ok(err) { err = deliver(s,binding,reply); }
+        return err;
+    }
+    host.recording = true;
     ready = clock_ns();
     for ex,i in m.exports {
         if wdec::mod_slice(m,ex.name) != "_start" { continue; }
         let status = wwasi::native_call(frames,begin,end,s,memories,code.exports[meta.export_slots[i]],
-            code.defs[ex.index-m.imported_funcs],wrt::HOST_GOOSE,trace,get_fibers) { k,id =>
-            goose_dispatch(eng,s,host,id)
-        };
+            code.defs[ex.index-m.imported_funcs],wrt::HOST_GOOSE,trace,get_fibers,callback);
         return status == 0 || s.wasi_exited;
     }
     return false;
 }
 
+// Collect codegen bounds in the first validation pass. Only inspect the
+// exports and indices in eligible() after successful validation.
+fn compile_guest(eng: wrt::Engine&, raw: const u8[:]) -> i64, wtype::Error, bool {
+    let native = wwasi::native_store_cpu() >= 0;
+    let mid,err,stage = wrt::engine_compile_single_stage(eng,raw,native,false);
+    if native && stage == wrt::CompileStage.Validate {
+        let fallback,problem,_ = wrt::validate_single(eng,false,false,false);
+        return fallback,problem,false;
+    }
+    return mid,err,native && wtype::err_is_ok(err) && eligible(eng.pool);
+}
+
 fn run_native(eng: wrt::Engine&, s: wrt::Store&, host: Host&, raw: const u8[:],
               compiled: i64&, ready: i64&) -> bool {
-    if wwasi::native_store_cpu() < 0 || !eligible(eng.pool) { return false; }
-    // Only the native candidate needs vector widths and frame metadata.
-    // Codegen limits must not reject an otherwise valid interpreted guest.
-    let checked = wval::validate_for_codegen(eng.pool,eng.config.features,eng.config.limits);
-    if !wtype::err_is_ok(checked) { return false; }
     var image: u8[>..] = [];
     var error: u8[>..] = [];
     if wwasi::runner_module(eng,raw,waot::StoreProfile {},image,error) != waot::CompileOutcome.Compiled { return false; }
@@ -134,6 +196,10 @@ fn run_native(eng: wrt::Engine&, s: wrt::Store&, host: Host&, raw: const u8[:],
     wwasi::release_memories(memories);
     let _ = wwasi::native_store_release(base,wwasi::store_mapping_length(image.len,elf));
     if !ok {
+        host.recording = false;
+        host.token_at = 0;
+        host.pending.clear();
+        host.stderr.clear();
         // Only the imports have been linked. Leave those intact for the
         // interpreter and discard the private image's memory and operands.
         s.mems.clear();

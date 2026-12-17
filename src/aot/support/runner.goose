@@ -617,15 +617,15 @@ export fn wt_store_enter(ptr: i64, n: i64, resume: i64) -> i64 {
     return result;
 }
 
-// Reserve 4 GiB plus the Store's 32 MiB guard. Only committed pages
+// Reserve 4 GiB by default plus a 32 MiB guard. Only committed pages
 // are accessible. Growing memory never changes its base.
 export fn wt_store_memory(base: i64, size: i64) -> i64 {
     return store_memory(base,size,0);
 }
 
-fn store_memory(base: i64, size: i64, key: i64) -> i64 {
-    if size < 0 || size > 4294967296 { return -22; }
-    let reserve: i64 = 4328521728;
+fn store_memory(base: i64, size: i64, key: i64, capacity: i64 = 4294967296) -> i64 {
+    if capacity < 4294967296 || capacity > 68719476736 || size < 0 || size > capacity { return -22; }
+    let reserve = capacity+33554432;
     var addr = base;
     if addr == 0 {
         addr = alloc_buffer(reserve);
@@ -763,6 +763,12 @@ extern fn store_exchange_byte(addr: i64, value: i64) -> i64;
 
 export fn wt_view(op: i64, base: i64, n: i64, arg: i64) -> i64 {
     let reserve: i64 = 4294967296+4096;
+    // Private direct-host views can exceed the shared memory32 reservation.
+    if op == 30 { return store_memory(base,n,0,arg); }
+    if base > 4096 && n >= 4294967296 && n < 68719476736 {
+        if op == 3 { return buffer_byte(base+n); }
+        if op == 4 { buffer_put(base+n,arg as! u8); return 0; }
+    }
     if n < 0 || n > 4294967296 { return -22; }
     if op == 15 { return view_tid(); }
     if op == 28 {
