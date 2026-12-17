@@ -164,6 +164,7 @@ root struct Engine {
     fast_consts: u64[>..] = [],
     fast_body_order: i64[>..] = [],
     fast_fns: FastFunction[>..] = [],
+    field_runs: u8[>..] = [],
 }
 
 struct FastLoop {
@@ -172,6 +173,7 @@ struct FastLoop {
 }
 
 struct FastFunction {
+    field_start: i64 = -1,
     guarded: bool = false, // can decline at a call, never a register callee
     uses_memory: bool = false,
     heat: i64 = 0,

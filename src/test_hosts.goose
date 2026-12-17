@@ -718,7 +718,53 @@ fn sparse_register_calls() {
     verify("wrapped",0,12,true);
 }
 
+// write stores three adjacent words. read returns first - second + third.
+// alias replaces the address local with the second word. mixed reads
+// the third word from a different memory at the same offset.
+fn sparse_field_transfers() {
+    var pool = wdec::Module {};
+    var eng = wrt::Engine { pool: pool, .. };
+    let _ = wrt::engine_init(eng,wtype::config_all_phase3());
+    var s = wrt::Store {};
+    wrt::store_init(s,eng);
+    let bytes: u8[189] = [0,97,115,109,1,0,0,0,1,13,2,96,4,127,127,127,127,0,96,1,127,1,127,3,5,4,0,1,1,1,
+        5,5,2,0,17,0,1,7,32,4,5,119,114,105,116,101,0,0,4,114,101,97,100,0,1,5,97,108,105,97,
+        115,0,2,5,109,105,120,101,100,0,3,10,116,4,23,0,32,0,32,1,54,2,0,32,0,32,2,54,2,4,
+        32,0,32,3,54,2,8,11,33,1,3,127,32,0,40,2,0,33,1,32,0,40,2,4,33,2,32,0,40,2,
+        8,33,3,32,1,32,2,107,32,3,106,11,27,1,2,127,32,0,40,2,0,33,1,32,0,40,2,4,33,0,
+        32,0,40,2,8,33,2,32,2,11,28,1,3,127,32,0,40,2,0,33,1,32,0,40,2,4,33,2,32,0,
+        40,66,1,8,33,3,32,3,11];
+    let m = compile(eng,bytes);
+    let inst = instantiate(eng,s,m);
+    let write,_ = wrt::store_instance_export(s,inst,"write");
+    fn read(name: const u8[:], at: i32, expected: i32) {
+        let f,_ = wrt::store_instance_export(s,inst,name);
+        let out = wrt::invoke_func(eng,s,f.addr,[wtype::val_i32(at)]);
+        check(out.kind == wrt::OutcomeKind.Returned && s.last_results[out.results_start] == wtype::val_i32(expected),name);
+    }
+    fn put(at: i32, a: i32, b: i32, c: i32) -> wrt::RunOutcome {
+        return wrt::invoke_func(eng,s,write.addr,[wtype::val_i32(at),wtype::val_i32(a),wtype::val_i32(b),wtype::val_i32(c)]);
+    }
+    read("read",1,0);
+    check(put(1,0,0,0).kind == wrt::OutcomeKind.Returned && s.mem_pages.len == 0,"sparse zeroes");
+    check(put(1,13,91,120).kind == wrt::OutcomeKind.Returned,"unaligned fields");
+    read("read",1,42);
+    read("mixed",1,0);
+    check(put(91,1,2,37).kind == wrt::OutcomeKind.Returned,"indirect address");
+    read("alias",1,37);
+    check(put(65526,4,8,7).kind == wrt::OutcomeKind.Returned,"split word");
+    read("read",65526,3);
+    check(put(65528,32,8,9).kind == wrt::OutcomeKind.Returned,"two pages");
+    read("read",65528,33);
+    let end: i32 = 17*65536;
+    check(put(end-12,9,10,11).kind == wrt::OutcomeKind.Returned,"last page");
+    let trap = put(end-8,20,50,100);
+    check(trap.err.trap_code == wtype::TrapCode.MemoryOutOfBounds,"last field traps");
+    read("read",end-12,39);
+}
+
 fn main() {
+    sparse_field_transfers();
     sparse_register_calls();
     branch_tables();
     mixed_register_calls();

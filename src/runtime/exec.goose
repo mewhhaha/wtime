@@ -1464,6 +1464,67 @@ fn publish_blocks(eng: const Engine&, s: Store&, fi: i64, run: BlockRun&) {
     run.count = 0;
 }
 
+// Cache only the instruction pattern, never an address or a page.
+// Each additional word must use the same local and memory. Stop after
+// a load that changes the base, and before an offset could wrap.
+fn field_count(eng: Engine&, bi: i64, pc: i64, load: bool) -> i64 {
+    let body = eng.pool.bodies[bi];
+    if eng.fast_fns[bi].field_start < 0 {
+        eng.fast_fns[bi].field_start = eng.field_runs.len;
+        eng.field_runs.resize(eng.field_runs.len+body.insns_len,0);
+    }
+    let slot = eng.fast_fns[bi].field_start+pc-body.insns_start;
+    if eng.field_runs[slot] != 0 { return eng.field_runs[slot] as i64; }
+    let local = eng.pool.insns[pc].a;
+    let mem_op = if load { 1 } else { 2 };
+    let memory = eng.pool.insns[pc+mem_op].b;
+    var offset = eng.pool.insns[pc+mem_op].u64_val;
+    var count: i64 = 1;
+    while count < 255 {
+        let next = offset+4;
+        if next < offset { break; }
+        let at = pc+count*3;
+        if (load && eng.pool.insns[at-1].a == local) ||
+            eng.pool.insns[at].opcode != 0x20 || eng.pool.insns[at].a != local ||
+            eng.pool.insns[at+1].opcode != (if load { 0x28 } else { 0x20 }) ||
+            eng.pool.insns[at+2].opcode != (if load { 0x21 } else { 0x36 }) ||
+            eng.pool.insns[at+mem_op].b != memory ||
+            eng.pool.insns[at+mem_op].u64_val != next { break; }
+        count += 1;
+        offset = next;
+    }
+    eng.field_runs[slot] = count as u8;
+    return count;
+}
+
+// Batch only the complete words in this page. The next access may cross
+// a page or trap after preceding stores have become visible.
+fn sparse_fields(eng: Engine&, s: Store&, fi: i64, pc: i64, addr: u32, ea: u64, load: bool) -> i64 {
+    let len = s.mems[addr].byte_len;
+    let offset = ea & ((MEM_CHUNK_SIZE as u64)-1);
+    if ea > len { return pc; }
+    let room = min(len-ea,(MEM_CHUNK_SIZE as u64)-offset) >> 2;
+    if room < 2 { return pc; }
+    let count = min(field_count(eng,frame_body(eng,s,s.frames[fi]),pc,load),room as i64);
+    if count < 2 { return pc; }
+    let page = mem_find_chunk(s,addr,ea >> MEM_CHUNK_SHIFT);
+    // The scalar store decides when the first nonzero write allocates a page.
+    if page < 0 && !load { return pc; }
+    let start = page+(offset as i64);
+    let locals = s.frames[fi].locals_base;
+    if load {
+        for i in count {
+            let word = if page < 0 { 0 as u32 } else { binary::u32le(s.mem_chunks,start+4*i) };
+            s.locals[locals+eng.pool.insns[pc+3*i+2].a] = wtype::val_u32(word);
+        }
+    } else {
+        for i in count {
+            write_chunk_u32(s,start+4*i,s.locals[locals+eng.pool.insns[pc+3*i+1].a].lo as! u32);
+        }
+    }
+    return pc+3*count;
+}
+
 // Stay in one frame until an instruction needs the full dispatcher.
 // The caller excludes fuel, budgets, scheduling, counters and cursor stops.
 // A failing load or store has consumed its operands. Leave pc at that
@@ -1497,6 +1558,17 @@ fn run_operands(eng: Engine&, s: Store&, fi: i64, base: i64, capacity: i64&) -> 
                     let wide = s.mems[addr].ty.index_type == wtype::IndexType.I64;
                     let ea,ok = mem_effective_addr(s.locals[index].lo,eng.pool.insns[access].u64_val,wide);
                     if ok {
+                        if last != 0x0e && !s.mems[addr].is_flat0 && s.mems[addr].view_base == 0 &&
+                            eng.pool.insns[pc+3].opcode == 0x20 && eng.pool.insns[pc+3].a == eng.pool.insns[pc].a &&
+                            !synchronized_access(s.mems[addr]) {
+                            let end = sparse_fields(eng,s,fi,pc,addr,ea,load);
+                            if end > pc {
+                                capacity = retained_capacity(capacity,s.stack.len-base+1);
+                                if !load { capacity = retained_capacity(capacity,s.stack.len-base+2); }
+                                pc = end;
+                                continue;
+                            }
+                        }
                         if load {
                             let word,e = mem_load_u32(s,addr,ea);
                             if !wtype::err_is_ok(e) { pc = access; failure = e; break; }

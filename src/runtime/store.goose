@@ -1235,6 +1235,13 @@ fn mem_load_u16(s: const Store&, mem_addr: u32, ea: u64) -> u16, wtype::Error {
     return b0 | (b1 << 8), wtype::err_ok();
 }
 
+fn write_chunk_u32(s: Store&, p: i64, v: u32) {
+    s.mem_chunks[p] = v as! u8;
+    s.mem_chunks[p + 1] = (v >> 8) as! u8;
+    s.mem_chunks[p + 2] = (v >> 16) as! u8;
+    s.mem_chunks[p + 3] = (v >> 24) as! u8;
+}
+
 fn mem_load_u32(s: const Store&, mem_addr: u32, ea: u64) -> u32, wtype::Error {
     if !mem_check_range(s, mem_addr, ea, 4) {
         return 0, wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds");
@@ -1256,9 +1263,7 @@ fn mem_load_u32(s: const Store&, mem_addr: u32, ea: u64) -> u32, wtype::Error {
         let base = mem_find_chunk(s, mem_addr, cidx);
         if base < 0 { return 0, wtype::err_ok(); }
         let p = base + coff;
-        let v: u32 = s.mem_chunks[p] | ((s.mem_chunks[p + 1] as u32) << 8)
-            | ((s.mem_chunks[p + 2] as u32) << 16) | ((s.mem_chunks[p + 3] as u32) << 24);
-        return v, wtype::err_ok();
+        return binary::u32le(s.mem_chunks,p), wtype::err_ok();
     }
     var v: u32 = 0;
     for i in 4 {
@@ -1328,10 +1333,7 @@ fn mem_store_u32(s: Store&, mem_addr: u32, ea: u64, v: u32) -> wtype::Error {
         let base = if v == 0 { mem_find_chunk(s,mem_addr,cidx) } else { mem_ensure_chunk(s,mem_addr,cidx) };
         if base < 0 { return wtype::err_ok(); }
         let p = base + coff;
-        s.mem_chunks[p] = v as! u8;
-        s.mem_chunks[p + 1] = (v >> 8) as! u8;
-        s.mem_chunks[p + 2] = (v >> 16) as! u8;
-        s.mem_chunks[p + 3] = (v >> 24) as! u8;
+        write_chunk_u32(s,p,v);
         return wtype::err_ok();
     }
     for i in 4 {
