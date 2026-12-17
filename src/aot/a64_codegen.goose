@@ -1,6 +1,7 @@
 namespace waot;
 
 import std;
+import aot.native_guards;
 import binary;
 import types.error;
 import types.types;
@@ -139,8 +140,8 @@ fn a64_throw(a: A64Asm&, m: const wdec::Module&, ins: wdec::Instruction) {
     for j in words.len { a64_exception_word(a,words[words.len-1-j] as u32,true); }
 }
 
-// X0..X7 hold the top scalar slots, oldest first. All other operations
-// see the canonical stack, including branches, calls and trapping division.
+// X0..X7 hold the top scalar slots, oldest first. Materialize the stack
+// at joins, trapping division and operations without a register path.
 fn a64_flush(a: A64Asm&, depth: u32&) {
     for r in 0..depth { a64_push_x22(a,r as u32); }
     depth = 0;
@@ -218,11 +219,45 @@ fn a64_scalar(a: A64Asm&, ins: const wdec::Instruction&, loc: const u32[:], dept
     return true;
 }
 
+// A direct call enters after the stack adapter. Leave older operands on
+// X22 and slide the arguments into X0..X7, filling missing slots from X22.
+// The two directions of overlap require opposite traversal orders.
+fn a64_arguments(a: A64Asm&, depth: u32, args: u32) {
+    if depth > args {
+        let older = depth-args;
+        for i in 0..older { a64_push_x22(a,i as u32); }
+        for i in 0..args { a64_mov_rr(a,true,i as u32,older+(i as u32)); }
+    } else if depth < args {
+        for i in 0..depth { a64_mov_rr(a,true,args-1-(i as u32),depth-1-(i as u32)); }
+        for i in 0..args-depth { a64_pop_x22(a,args-depth-1-(i as u32)); }
+    }
+}
+
+// A tail transfer can return directly from an import or a dispatcher.
+// Only promise an X0 result when every successful return uses our epilogue.
+fn a64_register_entries(a: A64Asm&, m: const wdec::Module&, labels: i64[>..]&) {
+    for body,bi in m.bodies {
+        let ft = m.subtypes[m.functions[bi]];
+        if ft.len1 > 8 || ft.len2 > 1 || a64_slots(m,ft.start1,ft.len1) != ft.len1 ||
+            a64_slots(m,ft.start2,ft.len2) != ft.len2 { continue; }
+        if ft.len2 == 1 {
+            var tail = false;
+            for ins in m.insns[body.insns_start..body.insns_start+body.insns_len] {
+                if ins.opcode == 0x12 || ins.opcode == 0x13 || ins.opcode == 0x15 { tail = true; break; }
+            }
+            if tail { continue; }
+        }
+        labels[m.imported_funcs+bi] = a64_new_label(a);
+    }
+}
+
 fn a64_definitions(a: A64Asm&, m: const wdec::Module&, func_lbls: const i64[:], debug: GuestDebug&, debug_info: bool, pgo: Pgo&,
                    store: const ArmStoreEntries&? = null) -> wtype::Error {
     var dispatch: i64[>..] = [];
     dispatch.resize(m.subtypes.len,-1);
     var tail_dispatch: i64 = -1;
+    var copy: i64 = -1;
+    var fill: i64 = -1;
     var tail_space: u32 = 0;
     if store {
         // A tail callee can have more arguments than the original call.
@@ -234,8 +269,17 @@ fn a64_definitions(a: A64Asm&, m: const wdec::Module&, func_lbls: const i64[:], 
             }
         }
     }
-    // Compile defined functions
+    // Store maps and PGO probes observe instruction boundaries.
     let recording = pgo.path.len != 0;
+    var registers = !recording && !debug_info;
+    if store { registers = false; }
+    var fast: i64[>..] = [];
+    fast.resize(func_lbls.len,-1);
+    var guards: GuardFuncInfo[>..] = [];
+    if registers {
+        a64_register_entries(a,m,fast);
+        native_detect_guard_funcs(m,[],guards);
+    }
     for ordinal in m.bodies.len {
         let bi = pgo_body(pgo,ordinal);
         var flow = ProfileFlow {};
@@ -270,6 +314,12 @@ fn a64_definitions(a: A64Asm&, m: const wdec::Module&, func_lbls: const i64[:], 
             }
         }
         a64_bind(a, func_lbls[(m.imported_funcs as i64) + bi]);
+        let entry = fast[m.imported_funcs+bi];
+        let result = entry >= 0 && ft.len2 == 1;
+        if entry >= 0 {
+            a64_arguments(a,0,ft.len1 as u32);
+            a64_bind(a,entry);
+        }
         let first = a.words.len*4;
         if recording { a64_count(a,40+bi*8); }
         if store {
@@ -286,13 +336,31 @@ fn a64_definitions(a: A64Asm&, m: const wdec::Module&, func_lbls: const i64[:], 
         } else {
             // Check the validated operand peak once for this frame. Vectors
             // take two slots, with room for host argument expansion.
-            a64_sub_rr(a,true,0,22,27);
-            a64_mov_imm64(a,1,(body.stack_peak as u64)*16 + 96);
-            a64_cmp(a,0,1,3,a.traps[8]);
-            a64_get_sp(a,0);
-            a64_sub_rr(a,true,0,27,0);
-            a64_mov_imm64(a,1,8388608-(frame_bytes as u64)-128);
-            a64_cmp(a,0,1,8,a.traps[8]);
+            // Count the incoming parameters even on the register path, so
+            // both entries enforce the original operand limit.
+            let args = if entry >= 0 { (ft.len1 as u64)*8 } else { 0 };
+            a64_sub_rr(a,true,9,22,27);
+            a64_mov_imm64(a,10,(body.stack_peak as u64)*16 + 96 + args);
+            a64_cmp(a,9,10,3,a.traps[8]);
+            a64_get_sp(a,9);
+            a64_sub_rr(a,true,9,27,9);
+            a64_mov_imm64(a,10,8388608-(frame_bytes as u64)-128);
+            a64_cmp(a,9,10,8,a.traps[8]);
+        }
+        // The global can change between calls. Test it after both limit
+        // checks but before building a frame. X0 already holds argument 0.
+        if entry >= 0 {
+            let info = guards[m.imported_funcs+bi];
+            if info.global_idx >= 0 {
+                let slow = a64_new_label(a);
+                a64_ldr64_uoff(a,9,21,(info.global_idx as u32)*8);
+                a64_subs_rr(a,info.is64,31,9,31);
+                a64_bcond(a,1,slow);
+                if !info.is_void { a64_push_x22(a,0); }
+                a64_mov_imm64(a,15,0);
+                a64_ret(a);
+                a64_bind(a,slow);
+            }
         }
         // Save X29, X30 and allocate locals on SP
         let alloc = a.words.len*4;
@@ -306,12 +374,15 @@ fn a64_definitions(a: A64Asm&, m: const wdec::Module&, func_lbls: const i64[:], 
         a64_str64_uoff(a, 30, 31, 8);
         a64_get_sp(a,29);
 
-        // Pop params from X22 stack (in reverse order) into [SP + 16 + 8*i]
+        // Materialize the register or stack arguments in their local slots.
         var p = loc[ft.len1];
         while p > 16 {
             p -= 8;
-            a64_pop_x22(a,0);
-            a64_str_slot(a,0,29,p);
+            if entry >= 0 { a64_str_slot(a,(p-16)/8,29,p); }
+            else {
+                a64_pop_x22(a,0);
+                a64_str_slot(a,0,29,p);
+            }
         }
         p = loc[ft.len1];
         while p < base {
@@ -346,6 +417,7 @@ fn a64_definitions(a: A64Asm&, m: const wdec::Module&, func_lbls: const i64[:], 
         var steps: i64[>..] = [];
         if recording && !pgo.small { pgo_unroll(m,bi,steps); }
         let count = if steps.len == 0 { body.insns_len } else { steps.len };
+        var checked = A64Range {};
         var cached: u32 = 0;
         for step in count {
             let ip = if steps.len == 0 { body.insns_start+step } else { steps[step] };
@@ -507,10 +579,56 @@ fn a64_definitions(a: A64Asm&, m: const wdec::Module&, func_lbls: const i64[:], 
             let op = ins.opcode;
             if recording { profile_control(pgo,flow,bi,op,ins.a); }
             if a64_scalar(a,ins,loc,cached) {
-                // Store stack maps and PGO probes observe instruction boundaries.
-                if store { a64_flush(a,cached); }
-                else if recording { a64_flush(a,cached); }
+                if !registers { a64_flush(a,cached); }
+                if (op == 0x21 || op == 0x22) && ins.a == checked.local { checked.local = -1; }
                 continue;
+            }
+            if registers && (op == 0x23 || op == 0x24) && m.globals[ins.a].ty.value.kind != wtype::ValKind.V128 {
+                if op == 0x23 {
+                    if cached == 8 { a64_flush(a,cached); }
+                    a64_ldr64_uoff(a,cached,21,ins.a*8);
+                    cached += 1;
+                } else {
+                    if cached == 0 { a64_pop_x22(a,0); cached = 1; }
+                    cached -= 1;
+                    a64_str64_uoff(a,cached,21,ins.a*8);
+                }
+                continue;
+            }
+            if registers && cached != 0 && (op == 0xa7 || op == 0xac || op == 0xad) {
+                let r = cached-1;
+                if op == 0xac { a64_emit(a,0x93407c00|(r<<5)|r); } // sxtw
+                else { a64_mov_rr(a,false,r,r); }
+                continue;
+            }
+            if registers && !a.spectre && op >= 0x28 && op <= 0x3e && ins.b == 0 && ins.u64_val <= 4087 {
+                let mt,_ = wdec::mod_memory_type(m,0);
+                var local: i64 = -1;
+                if op < 0x36 && step > 0 {
+                    let prev = m.insns[ip-1];
+                    if prev.opcode == 0x20 || prev.opcode == 0x22 { local = prev.a; }
+                }
+                a64_register_access(a,ins,mt.index_type == wtype::IndexType.I64,cached,local,checked);
+                continue;
+            }
+            checked.local = -1;
+            if op == 0x10 && fast[ins.a] >= 0 {
+                let callee = m.subtypes[m.functions[ins.a-m.imported_funcs]];
+                a64_arguments(a,cached,callee.len1 as u32);
+                a64_bl(a,fast[ins.a]);
+                if m.tags.len > 0 { a64_cmp(a,15,31,1,handlers[handlers.len-1]); }
+                // X0 mirrors the stack result for the ordinary entry. Skip
+                // the reload on this path and keep it in the scalar cache.
+                cached = callee.len2 as u32;
+                if cached != 0 { a64_add_imm(a,true,22,22,8); }
+                continue;
+            }
+            // Consume a branch condition in place while spilling the live
+            // values below it. The block-height calculation reserves X8.
+            var condition: u32 = 0;
+            if op == 0x04 || op == 0x0d {
+                if cached == 0 { a64_pop_x22(a,0); }
+                else { cached -= 1; condition = cached; }
             }
             if cached != 0 { a64_flush(a,cached); }
             if op == 0x00 { a64_b(a,a.traps[1]); }
@@ -520,7 +638,6 @@ fn a64_definitions(a: A64Asm&, m: const wdec::Module&, func_lbls: const i64[:], 
                 else { a64_throw(a,m,ins); }
                 a64_b(a,handlers[handlers.len-1]);
             } else if (op >= 0x02 && op <= 0x04) || op == 0x1F {
-                if op == 0x04 { a64_pop_x22(a,0); }
                 let bt = ins.u64_val as! i64;
                 var args: i64 = 0;
                 var results: i64 = 0;
@@ -533,16 +650,18 @@ fn a64_definitions(a: A64Asm&, m: const wdec::Module&, func_lbls: const i64[:], 
                 }
                 let slot = base+(arities.len as u32)*8;
                 if slot >= frame_bytes { return wtype::err_new(wtype::ErrorKind.ResourceLimit,"AArch64 block limit"); }
-                a64_mov_imm64(a,1,(args as u64)*8);
-                a64_add_rr(a,true,1,1,22);
-                a64_str_slot(a,1,29,slot);
+                if args == 0 { a64_str_slot(a,22,29,slot); }
+                else {
+                    a64_add_imm(a,true,8,22,(args as u32)*8);
+                    a64_str_slot(a,8,29,slot);
+                }
                 arities.push(if op == 3 { args } else { results });
                 let sl = a64_new_label(a);
                 let el = a64_new_label(a);
                 var els: i64 = -1;
                 if op == 4 {
                     els = a64_new_label(a);
-                    a64_subs_rr(a,false,31,0,31);
+                    a64_subs_rr(a,false,31,condition,31);
                     if recording {
                         let yes = a64_new_label(a);
                         a64_bcond(a,1,yes);
@@ -623,8 +742,7 @@ fn a64_definitions(a: A64Asm&, m: const wdec::Module&, func_lbls: const i64[:], 
                 let tgt = if blk_loops[tid] { blk_starts[tid] } else { blk_ends[tid] };
                 let skip = a64_new_label(a);
                 if op == 0x0D {
-                    a64_pop_x22(a,0);
-                    a64_subs_rr(a,false,31,0,31);
+                    a64_subs_rr(a,false,31,condition,31);
                     a64_bcond(a,0,skip);
                     if recording { a64_count(a,flow.taken); }
                 }
@@ -810,7 +928,10 @@ fn a64_definitions(a: A64Asm&, m: const wdec::Module&, func_lbls: const i64[:], 
             } else if op >= 0xFC0E && op <= 0xFC11 {
                 a64_table_bulk(a,m,op,ins.a,ins.b,a.traps[3]);
             } else if op == 0xFC0A || op == 0xFC0B {
-                a64_bulk(a,m,ins,a.traps[2]);
+                if !registers { a64_bulk(a,m,ins,a.traps[2],-1); continue; }
+                if op == 0xFC0A && copy < 0 { copy = a64_new_label(a); }
+                if op == 0xFC0B && fill < 0 { fill = a64_new_label(a); }
+                a64_bulk(a,m,ins,a.traps[2],if op == 0xFC0A { copy } else { fill });
             } else if (op >= 0xfd00 && op <= 0xfd0b) || (op >= 0xfd54 && op <= 0xfd5d) {
                 let mt,_ = wdec::mod_memory_type(m,ins.b);
                 a64_memory_access(a,ins,mt.index_type == wtype::IndexType.I64,
@@ -880,7 +1001,11 @@ fn a64_definitions(a: A64Asm&, m: const wdec::Module&, func_lbls: const i64[:], 
         }
 
         a64_bind(a, epi_lbl);
-        a64_unwind(a,base,a64_slots(m,ft.start2,ft.len2));
+        if result {
+            a64_ldr64_uoff(a,0,22,0);
+            a64_ldr_slot(a,22,29,base);
+            a64_push_x22(a,0);
+        } else { a64_unwind(a,base,a64_slots(m,ft.start2,ft.len2)); }
         a64_mov_imm64(a,15,0);
         a64_bind(a,escape);
         let epilogue = a.words.len*4;
@@ -899,6 +1024,9 @@ fn a64_definitions(a: A64Asm&, m: const wdec::Module&, func_lbls: const i64[:], 
             arm_store_tail_dispatch(a,m,store,func_lbls);
         }
     }
+    // Guest prologues save LR. Share the loops across all bulk operations.
+    if copy >= 0 { a64_bind(a,copy); a64_copy(a,false,true,true); a64_ret(a); }
+    if fill >= 0 { a64_bind(a,fill); a64_copy(a,true,false,true); a64_ret(a); }
     a64_dispatch(a,m,func_lbls,dispatch,a.traps[4]);
     return wtype::err_ok();
 }

@@ -1,6 +1,7 @@
 namespace waot;
 
 import std;
+import aot.native_guards;
 import os;
 import binary;
 import types.error;
@@ -2872,7 +2873,7 @@ fn compile_x64_emit_all(
         x64_merge_parallel_chunks(a, m, func_lbls, traps, dispatch, pb, stack_trap);
     } else if m.bodies.len >= 4 && !host_tail && !a.exceptions && !a.native_gc && !has_pgo_rec && !has_pgo_mixed && !debug_info {
         var guard_funcs: GuardFuncInfo[>..] = [];
-        vs_detect_guard_funcs(m, vectors, guard_funcs);
+        native_detect_guard_funcs(m, vectors, guard_funcs);
         var fast_lbls: i64[>..] = [];
         if stack_trap < 0 { vs_prepare_fast_abi(a, m, fast_lbls); }
         var all_cold_stubs = ColdStubPool {

@@ -52,21 +52,71 @@ fn a64_address(a: A64Asm&, memory: u32, reg: u32, length: u32, trap: i64) {
     }
 }
 
+fn a64_scalar_code(op: u16) -> u32 {
+    let codes: u32[23] = [
+        0xB9400000,0xF9400000,0xB9400000,0xF9400000,
+        0x39C00000,0x39400000,0x79C00000,0x79400000,
+        0x39800000,0x39400000,0x79800000,0x79400000,0xB9800000,0xB9400000,
+        0xB9000000,0xF9000000,0xB9000000,0xF9000000,
+        0x39000000,0x79000000,0x39000000,0x79000000,0xB9000000
+    ];
+    return codes[op-0x28];
+}
+
+// Memory zero has a stable base and bound between calls and growth. Track a
+// successful end check relative to an unchanged local in this basic block.
+struct A64Range {
+    local: i64 = -1,
+    end: u32 = 0,
+}
+
+fn a64_register_access(a: A64Asm&, ins: const wdec::Instruction&, wide: bool,
+                       depth: u32&, local: i64, checked: A64Range&) {
+    let store = ins.opcode >= 0x36;
+    let code = a64_scalar_code(ins.opcode);
+    let shift = code>>30;
+    let width: u32 = 1<<shift;
+    let off = ins.u64_val as u32;
+    let end = off+width;
+    if store {
+        if depth == 0 { a64_pop_x22(a,1); }
+        else if depth == 1 { a64_mov_rr(a,true,1,0); }
+        if depth < 2 { a64_pop_x22(a,0); depth = 2; }
+        depth -= 2;
+    } else if depth == 0 { a64_pop_x22(a,0); depth = 1; }
+    let addr = if store { depth } else { depth-1 };
+    let data = if store { addr+1 } else { addr };
+    if !wide { a64_mov_rr(a,false,addr,addr); }
+    if local < 0 || local != checked.local || end > checked.end {
+        // ADDS X16,addr,#end. On unsigned wrap, CCMP forces C=0.
+        // Otherwise C=1 iff the complete access fits in X20.
+        a64_emit(a,0xb1000010|(end<<10)|(addr<<5));
+        a64_emit(a,0xfa503280); // ccmp x20,x16,#0,lo
+        a64_bcond(a,3,a.memory_trap);
+        if local >= 0 { checked.local = local; checked.end = end; }
+    }
+    if off == 0 {
+        // Register offset [X19,Xaddr] instead of scaled immediate.
+        a64_emit(a,(code^0x01206800)|(addr<<16)|(19<<5)|data);
+    } else {
+        a64_add_rr(a,true,16,19,addr);
+        if (off&(width-1)) == 0 {
+            a64_emit(a,code|((off>>shift)<<10)|(16<<5)|data);
+        } else {
+            a64_add_imm(a,true,16,16,off);
+            a64_emit(a,code|(16<<5)|data);
+        }
+    }
+}
+
 fn a64_memory_access(a: A64Asm&, ins: wdec::Instruction, wide: bool, trap: i64) {
     let op = ins.opcode;
     let offset = ins.u64_val;
     // All accesses use [X0]. For a load the destination is W0/X0, for
     // a store the source is W1/X1. Signed narrow loads extend exactly once.
-    let codes: u32[23] = [
-        0xB9400000,0xF9400000,0xB9400000,0xF9400000,
-        0x39C00000,0x39400000,0x79C00000,0x79400000,
-        0x39800000,0x39400000,0x79800000,0x79400000,0xB9800000,0xB9400000,
-        0xB9000001,0xF9000001,0xB9000001,0xF9000001,
-        0x39000001,0x79000001,0x39000001,0x79000001,0xB9000001
-    ];
     let vector = (op >= 0xfd00 && op <= 0xfd0b) || op == 0xfd5c || op == 0xfd5d;
     let lane = op >= 0xfd54 && op <= 0xfd5b;
-    let code: u32 = if vector || lane { 0 } else { codes[op-0x28] };
+    let code: u32 = if vector || lane { 0 } else { a64_scalar_code(op) };
     if op == 0xFD0B { a64_emit(a,0x3CC106C0); } // ldr q0,[x22],#16
     else if lane { a64_add_imm(a,true,22,22,16); }
     else if !vector && op >= 0x36 { a64_pop_x22(a,1); }
@@ -120,7 +170,7 @@ fn a64_memory_access(a: A64Asm&, ins: wdec::Instruction, wide: bool, trap: i64) 
         a64_emit(a,0x3D8002C0); // str q0,[x22]
     } else if op == 0xFD0B { a64_emit(a,0x3D800000); } // str q0,[x0]
     else {
-        a64_emit(a,code);
+        a64_emit(a,code|(if op < 0x36 { 0 } else { 1 }));
         if op < 0x36 { a64_push_x22(a,0); }
     }
 }
@@ -625,8 +675,32 @@ fn a64_start(a: A64Asm&, m: const wdec::Module&, funcs: const i64[:], trap: i64)
     return true;
 }
 
+// Load a whole vector before storing it, including for overlaps shorter
+// than 16 bytes. The byte loop handles the remainder without overreading.
+fn a64_copy_vectors(a: A64Asm&, fill: bool, backward: bool, done: i64) {
+    let chunks = a64_new_label(a);
+    let bytes = a64_new_label(a);
+    a64_emit(a,0xf100405f); // cmp x2,#16
+    a64_bcond(a,3,bytes);
+    if fill { a64_emit(a,0x4e010c20); } // dup v0.16b,w1
+    a64_bind(a,chunks);
+    if backward {
+        a64_emit(a,0x3cdf0c20); // ldr q0,[x1,#-16]!
+        a64_emit(a,0x3c9f0c00); // str q0,[x0,#-16]!
+    } else {
+        if !fill { a64_emit(a,0x3cc10420); } // ldr q0,[x1],#16
+        a64_emit(a,0x3c810400); // str q0,[x0],#16
+    }
+    a64_sub_imm(a,true,2,2,16);
+    a64_emit(a,0xf100405f); // cmp x2,#16
+    a64_bcond(a,2,chunks);
+    a64_cmp(a,2,31,0,done);
+    a64_bind(a,bytes);
+}
+
 // X0 = destination, X1 = source or fill byte, X2 = length.
-fn a64_copy(a: A64Asm&, fill: bool, overlap: bool) {
+// Only the guest bulk helpers may clobber V0.
+fn a64_copy(a: A64Asm&, fill: bool, overlap: bool, vectors: bool = false) {
     let next = a64_new_label(a);
     let done = a64_new_label(a);
     a64_cmp(a,2,31,0,done);
@@ -634,6 +708,7 @@ fn a64_copy(a: A64Asm&, fill: bool, overlap: bool) {
         a64_cmp(a,0,1,9,next);
         a64_add_rr(a,true,0,0,2);
         a64_add_rr(a,true,1,1,2);
+        if vectors { a64_copy_vectors(a,false,true,done); }
         let back = a64_new_label(a);
         a64_bind(a,back);
         a64_emit(a,0x385FFC23); // ldrb w3,[x1,#-1]!
@@ -643,14 +718,17 @@ fn a64_copy(a: A64Asm&, fill: bool, overlap: bool) {
         a64_b(a,done);
     }
     a64_bind(a,next);
+    if vectors { a64_copy_vectors(a,fill,false,done); }
+    let byte_loop = a64_new_label(a);
+    a64_bind(a,byte_loop);
     if fill { a64_emit(a,0x38001401); }
     else { a64_emit(a,0x38401423); a64_emit(a,0x38001403); }
     a64_sub_imm(a,true,2,2,1);
-    a64_cmp(a,2,31,1,next);
+    a64_cmp(a,2,31,1,byte_loop);
     a64_bind(a,done);
 }
 
-fn a64_bulk(a: A64Asm&, m: const wdec::Module&, ins: wdec::Instruction, trap: i64) {
+fn a64_bulk(a: A64Asm&, m: const wdec::Module&, ins: wdec::Instruction, trap: i64, helper: i64) {
     let fill = ins.opcode == 0xfc0b;
     a64_pop_x22(a,2);
     a64_pop_x22(a,1);
@@ -664,5 +742,6 @@ fn a64_bulk(a: A64Asm&, m: const wdec::Module&, ins: wdec::Instruction, trap: i6
     if !dst64 || !src64 { a64_mov_rr(a,false,2,2); }
     a64_address(a,ins.a,0,2,trap);
     if !fill { a64_address(a,ins.b,1,2,trap); }
-    a64_copy(a,fill,true);
+    if helper < 0 { a64_copy(a,fill,true); }
+    else { a64_bl(a,helper); }
 }

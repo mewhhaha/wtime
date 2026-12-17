@@ -1,6 +1,7 @@
 namespace waot;
 
 import std;
+import aot.native_guards;
 import os;
 import binary;
 import types.error;
@@ -144,7 +145,7 @@ fn x64_scan_guard_funcs_streaming(
         var tmp_locs: i64 = 0;
         let ed = wdec::decode_single_body_into(raw, feats, lims, m, bi, tmp_locs);
         if wtype::err_is_ok(ed) {
-            vs_check_guard_body(m, bi, vector_globals, out);
+            native_check_guard_body(m, bi, vector_globals, out);
         }
     }
     m.local_types.clear();
