@@ -1912,6 +1912,50 @@ fn fast_exec_core(
     return 0, 0;
 }
 
+// The register loop only binds private memory zero. Cache offsets, not
+// pointers, since appending a sparse page may relocate mem_chunks.
+// A zero tag is empty. Page indices have at most 48 bits.
+struct WordPages {
+    tags: u64[4] = [0; 4],
+    bases: i64[4] = [0; 4],
+}
+
+fn fast_page(s: const Store&, pages: WordPages&, index: u64) -> i64 {
+    let slot = index & 3;
+    if pages.tags[slot] == index+1 { return pages.bases[slot]; }
+    let base = mem_find_chunk(s,0,index);
+    if base >= 0 {
+        pages.tags[slot] = index+1;
+        pages.bases[slot] = base;
+    }
+    return base;
+}
+
+fn fast_load_word(s: const Store&, pages: WordPages&, ea: u64) -> u32,bool {
+    let off = ea & ((MEM_CHUNK_SIZE as u64)-1);
+    if s.mems[0].is_flat0 || off > (MEM_CHUNK_SIZE as u64)-4 { return mem_try_load_u32(s,0,ea); }
+    if !mem_check_range(s,0,ea,4) { return 0,false; }
+    let base = fast_page(s,pages,ea >> MEM_CHUNK_SHIFT);
+    if base < 0 { return 0,true; }
+    return binary::u32le(s.mem_chunks,base+(off as i64)),true;
+}
+
+fn fast_store_word(s: Store&, pages: WordPages&, ea: u64, v: u32) -> bool {
+    let off = ea & ((MEM_CHUNK_SIZE as u64)-1);
+    if s.mems[0].is_flat0 || off > (MEM_CHUNK_SIZE as u64)-4 { return mem_try_store_u32(s,0,ea,v); }
+    if !mem_check_range(s,0,ea,4) { return false; }
+    let index = ea >> MEM_CHUNK_SHIFT;
+    var base = fast_page(s,pages,index);
+    if base < 0 {
+        if v == 0 { return true; }
+        base = mem_ensure_chunk(s,0,index);
+        pages.tags[index & 3] = index+1;
+        pages.bases[index & 3] = base;
+    }
+    write_chunk_u32(s,base+(off as i64),v);
+    return true;
+}
+
 fn fast_exec_loop(eng: Engine&, s: Store&, inst_id: i64, g_bi: i64, cursor: FastCursor&,
     remaining: i64&, ret_val: u64&, mem0_is64: bool) -> RunOutcome, bool, i64 {
     let max_depth = s.limits.max_call_depth - s.frames.len - 1;
@@ -1943,6 +1987,10 @@ fn fast_exec_loop(eng: Engine&, s: Store&, inst_id: i64, g_bi: i64, cursor: Fast
             break;
         }
     }
+
+    // Growth, rollback and host re-entry require leaving this loop.
+    // Discard cached page offsets on every exit, including fallback.
+    var pages = WordPages {};
 
     // Bind local slice views so inner dispatch avoids Store/Engine struct reloads.
     let code: const u64[:] = eng.fast_code;
@@ -2182,7 +2230,7 @@ fn fast_exec_loop(eng: Engine&, s: Store&, inst_id: i64, g_bi: i64, cursor: Fast
                     let bytes = (count as u64)*4;
                     if ea <= s.mems[0].byte_len && bytes <= s.mems[0].byte_len-ea &&
                         bytes <= (MEM_CHUNK_SIZE as u64)-off {
-                        let page = mem_find_chunk(s,0,ea >> MEM_CHUNK_SHIFT);
+                        let page = fast_page(s,pages,ea >> MEM_CHUNK_SHIFT);
                         for j in count {
                             let dst = ((code[ip-1+j] >> 8) & 4095) as i64;
                             regs[fp+dst] = if page < 0 { 0 } else { binary::u32le(s.mem_chunks,page+(off as i64)+4*j) as u64 };
@@ -2191,7 +2239,7 @@ fn fast_exec_loop(eng: Engine&, s: Store&, inst_id: i64, g_bi: i64, cursor: Fast
                         continue;
                     }
                 }
-                let v,ok = mem_try_load_u32(s,0,ea);
+                let v,ok = fast_load_word(s,pages,ea);
                 if !ok { return fast_trap(eng,s,trace_inst,ip,csp,mem_bounds_error()); }
                 regs[fp+a] = v as u64;
             },
@@ -2217,7 +2265,7 @@ fn fast_exec_loop(eng: Engine&, s: Store&, inst_id: i64, g_bi: i64, cursor: Fast
                     ea = sum;
                 }
                 if sub >= 8 {
-                    let v,ok = mem_try_load_u32(s,0,ea);
+                    let v,ok = fast_load_word(s,pages,ea);
                     if !ok { return fast_trap(eng,s,trace_inst,ip,csp,mem_bounds_error()); }
                     regs[fp+a] = if sub == 8 { ((v as! i32) as! i64) as! u64 } else { v as u64 };
                     continue;
@@ -2243,7 +2291,7 @@ fn fast_exec_loop(eng: Engine&, s: Store&, inst_id: i64, g_bi: i64, cursor: Fast
                     if sum < ea { return fast_trap(eng, s, trace_inst, ip, csp, wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "address overflow")); }
                     ea = sum;
                 }
-                let ok = mem_try_store_u32(s,0,ea,regs[fp+b] as! u32);
+                let ok = fast_store_word(s,pages,ea,regs[fp+b] as! u32);
                 if !ok { return fast_trap(eng,s,trace_inst,ip,csp,mem_bounds_error()); }
             },
             52 => {
@@ -2267,7 +2315,7 @@ fn fast_exec_loop(eng: Engine&, s: Store&, inst_id: i64, g_bi: i64, cursor: Fast
                 }
                 let v = regs[fp + b];
                 if sub >= 2 {
-                    if !mem_try_store_u32(s,0,ea,v as! u32) { return fast_trap(eng,s,trace_inst,ip,csp,mem_bounds_error()); }
+                    if !fast_store_word(s,pages,ea,v as! u32) { return fast_trap(eng,s,trace_inst,ip,csp,mem_bounds_error()); }
                     continue;
                 }
                 let te = if sub == 0 { mem_store_u8(s,0,ea,v as! u8) } else { mem_store_u16(s,0,ea,v as! u16) };
@@ -2327,13 +2375,13 @@ fn fast_exec_loop(eng: Engine&, s: Store&, inst_id: i64, g_bi: i64, cursor: Fast
             61 => {
                 // FOP_ADD_I32_STORE_MEM0: mem0[a] = (c + b) as u32
                 let ea: u64 = if mem0_is64 { regs[fp + a] } else { regs[fp + a] & 0xFFFFFFFF };
-                let ok = mem_try_store_u32(s,0,ea,(regs[fp+c] as! u32)+(regs[fp+b] as! u32));
+                let ok = fast_store_word(s,pages,ea,(regs[fp+c] as! u32)+(regs[fp+b] as! u32));
                 if !ok { return fast_trap(eng,s,trace_inst,ip,csp,mem_bounds_error()); }
             },
             62 => {
                 // FOP_LOAD_I32_ADD_MEM0: regs[a] = regs[c] + mem0[b]
                 let ea: u64 = if mem0_is64 { regs[fp + b] } else { regs[fp + b] & 0xFFFFFFFF };
-                let v,ok = mem_try_load_u32(s,0,ea);
+                let v,ok = fast_load_word(s,pages,ea);
                 if !ok { return fast_trap(eng,s,trace_inst,ip,csp,mem_bounds_error()); }
                 regs[fp+a] = ((regs[fp+c] as! u32)+v) as u64;
             },
@@ -2376,7 +2424,7 @@ fn fast_exec_loop(eng: Engine&, s: Store&, inst_id: i64, g_bi: i64, cursor: Fast
                     regs[fp + a] = idx as u64;
                 } else {
                     let ea: u64 = if mem0_is64 { regs[fp + a] } else { idx as u64 };
-                    let ok = mem_try_store_u32(s,0,ea,idx+bv);
+                    let ok = fast_store_word(s,pages,ea,idx+bv);
                     if !ok { return fast_trap(eng,s,trace_inst,ip,csp,mem_bounds_error()); }
                     idx += 4;
                     regs[fp + a] = idx as u64;
@@ -2401,7 +2449,7 @@ fn fast_exec_loop(eng: Engine&, s: Store&, inst_id: i64, g_bi: i64, cursor: Fast
                     regs[fp + b] = idx as u64;
                 } else {
                     let ea: u64 = if mem0_is64 { regs[fp + b] } else { idx as u64 };
-                    let v,ok = mem_try_load_u32(s,0,ea);
+                    let v,ok = fast_load_word(s,pages,ea);
                     if !ok { return fast_trap(eng,s,trace_inst,ip,csp,mem_bounds_error()); }
                     sum += v;
                     idx += 4;

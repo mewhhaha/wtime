@@ -674,6 +674,28 @@ fn branch_tables() {
     }
 }
 
+fn sparse_page_conflicts() {
+    var pool = wdec::Module {};
+    var eng = wrt::Engine { pool: pool, .. };
+    let _ = wrt::engine_init(eng,wtype::config_all_phase3());
+    var s = wrt::Store {};
+    wrt::store_init(s,eng);
+    // mix writes adjacent unaligned words on page 0, reads a zero on
+    // absent page 8, then allocates and overwrites page 4. All three
+    // share one slot. Sum the pair, page 4 and the cleared first word.
+    let bytes: u8[129] = [0,97,115,109,1,0,0,0,1,6,1,96,1,127,1,127,3,3,2,0,0,5,3,1,0,17,7,7,1,3,109,105,
+        120,0,1,10,92,2,4,0,32,0,11,85,0,32,0,65,12,54,2,0,32,0,65,17,54,2,4,32,0,65,0,54,
+        2,128,128,32,32,0,40,2,128,128,32,32,0,65,31,54,2,128,128,16,32,0,65,39,54,2,128,128,16,32,0,40,
+        2,0,32,0,40,2,4,106,106,32,0,40,2,128,128,16,106,32,0,65,0,54,2,0,32,0,40,2,0,106,16,0,
+        11];
+    let m = compile(eng,bytes);
+    let inst = instantiate(eng,s,m);
+    let f,_ = wrt::store_instance_export(s,inst,"mix");
+    let out = wrt::invoke_func(eng,s,f.addr,[wtype::val_i32(1)]);
+    check(out.kind == wrt::OutcomeKind.Returned && s.last_results[out.results_start] == wtype::val_i32(68),"colliding sparse pages");
+    check(s.fast_regs.len > 0 && s.mem_pages.len == 2,"register sparse allocation");
+}
+
 // pure calls a scalar increment. cycle reaches a load through mutually
 // recursive helpers. mixed calls pure alongside a load. wrapped takes a
 // conditional memory.size slow path, while writer updates a counter first.
@@ -923,6 +945,7 @@ fn main() {
     register_recovery();
     sparse_field_transfers();
     sparse_register_calls();
+    sparse_page_conflicts();
     branch_tables();
     mixed_register_calls();
     old_packed_pages();
