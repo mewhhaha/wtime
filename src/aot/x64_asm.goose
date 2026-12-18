@@ -113,6 +113,8 @@ struct X64NumericLeaf {
 }
 
 root struct X64Asm {
+    stable_pairs: bool[>..] = [],
+    checked_leaves: bool[>..] = [],
     numeric_leaves: X64NumericLeaf[>..] = [],
     numeric_code: u8[>..] = [],
     platform_call: i64 = -1,

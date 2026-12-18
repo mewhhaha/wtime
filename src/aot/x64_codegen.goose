@@ -17,6 +17,7 @@ import aot.elf;
 import aot.embedding_layout;
 import aot.guest_dwarf;
 import aot.x64_asm;
+import aot.x64_reuse;
 import aot.store_incremental;
 import aot.x64_simd;
 import aot.x64_host;
@@ -41,6 +42,7 @@ import aot.x64_byte_loops;
 import aot.x64_axpy;
 import aot.x64_heap;
 import aot.x64_scalar;
+import aot.x64_frameless;
 import aot.x64_vreg;
 import aot.host_range;
 import aot.x64_float;
@@ -409,6 +411,21 @@ fn x64_compile_func_body(
             x64_cmp_rr(a,true,RAX,RDX);
         }
         x64_jcc(a,CC_B,if store { store_stack_trap } else { library_stack_trap });
+        // Keep the normal stack floor even when all locals fit in volatile
+        // registers. Failed attempts emit only text and shared-trap fixups.
+        if library_stack_trap >= 0 && fast_ret_kind == 2 && optimize && !controls &&
+            !spectre && !debug_info && !a.outlining && !a.recording_layout && !inline_body &&
+            fuel_trap < 0 && !store && a.store_finish < 0 {
+            let start = a.code.len;
+            let fx = a.fixups.len;
+            if x64_guarded_leaf(a,m,body_idx,traps) {
+                a.frame_end = a.code.len;
+                x64_ret(a);
+                return wtype::err_ok();
+            }
+            a.code.resize(start,0);
+            a.fixups.resize(fx,X64Fixup {});
+        }
         if store && a.optimize_store && fuel_trap < 0 && !inline_body {
             let start = a.code.len;
             let first_arg = if a.store_finish >= 0 { incoming-8 } else { incoming };
@@ -815,6 +832,9 @@ fn x64_compile_func_body(
                 let g1 = hr_find_guard(hr, ip - hr_base + 1);
                 if g1 >= 0 && hr.guards[g1].pops_cond { vs_end = ip + 1; }
             }
+            // An outlined then arm must not absorb the cache invalidation
+            // at its end. Stop instruction fusion before that boundary.
+            if ip < v_st.reuse.clear_ip && v_st.reuse.clear_ip < vs_end { vs_end = v_st.reuse.clear_ip; }
             v_st.in_hr = hr_active;
             let handled, next_ip = vs_step(a, v_st, m, ip, vs_end, offsets, blocks, traps, memory, memory64, extra_off, spectre, vector_globals, INTEGER_CC, guard_funcs, func_lbls, cold_stubs, fast_lbls, library_stack_trap);
             if handled {
@@ -925,6 +945,11 @@ fn x64_compile_func_body(
             let sl = x64_new_label(a);
             let el = x64_new_label(a);
             if controls { store_save_height(a,save_slot,params); }
+            if op == 3 && library_stack_trap >= 0 && !spectre && !controls && !hr_active &&
+                !recording && !a.recording_layout && !a.outlining && !debug_info && !inline_body &&
+                steps.len == 0 && v_st && vs_active && v_st.callee_saved_calls {
+                vs_plan_checked_loop(a,v_st.reuse,m.insns[ip..body.insns_start+body.insns_len],ip);
+            }
             if op == 0x03 && optimize && !store && !recording && !a.outlining && !a.recording_layout { x64_align16(a); }
             x64_bind(a, sl);
             if v_st && vs_active { vs_enter_block(v_st, op == 0x03, ip); }
@@ -973,6 +998,7 @@ fn x64_compile_func_body(
             if a.recording_layout { x64_region(a,body_idx,false,last_guard); }
             blocks[bidx].else_lbl = -1;
         } else if op == 0x0B {
+            if v_st && ip == v_st.reuse.clear_ip { x64_mov_mi32(a,true,RBP,v_st.reuse.spare_disp,0); }
             let blk = blocks.pop();
             if blk.opcode == 0x1f { handler = blk.outer_handler; }
             if blk.else_lbl >= 0 {

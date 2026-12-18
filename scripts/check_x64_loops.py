@@ -308,6 +308,241 @@ def check_scalar_calls(args, root, driver):
     print(f"Matched {len(commands)} scalar calls, inlining, FP selections and trap recovery cases per mode")
 
 
+def check_field_guards(args, root, driver):
+    # A true left-hand comparison cannot suppress a later bounds or
+    # division trap. Compare the first trap, memory and subsequent calls.
+    for width in (32, 64):
+        addr = "i32" if width == 32 else "i64"
+        cast = "(local.get 0)" if width == 32 else "(i64.extend_i32_u (local.get 0))"
+        wat, wasm = root / "guards.wat", root / "guards.wasm"
+        wat.write_text(f"""(module
+          (memory (export "memory") {"i64 " if width == 64 else ""}1)
+          (func $mark (i32.store ({addr}.const 20) (i32.const 77)))
+          (func (export "pair") (param i32) (result i32) (local $p {addr})
+            (local.set $p {cast})
+            (i32.store ({addr}.const 8) (i32.const 1))
+            (i32.store ({addr}.const 12) (i32.const 7))
+            (if (i32.or
+              (i32.eqz (i32.and (i32.load offset=8 (local.get $p)) (i32.const 1)))
+              (i32.ne (i32.load offset=12 (local.get $p)) (i32.const 7)))
+              (then unreachable))
+            (i32.const 42))
+          (func (export "write") (param i32) (local $p {addr})
+            (local.set $p {cast})
+            (drop (i32.load (local.get $p)))
+            (i32.store ({addr}.const 16) (i32.const 99))
+            (drop (i32.load offset=4 (local.get $p))))
+          (func (export "divide") (param i32) (local $p {addr})
+            (local.set $p {cast})
+            (i32.load (local.get $p)) i32.eqz
+            (i32.div_u (i32.const 13) (i32.const 0)) i32.or
+            (i32.load offset=4 (local.get $p)) i32.or
+            if unreachable end)
+          (func (export "change") (param i32) (result i32) (local $p {addr})
+            (local.set $p {cast})
+            (drop (i32.load (local.get $p)))
+            (local.set $p ({addr}.const 0))
+            (i32.load offset=4 (local.get $p)))
+          (func (export "call") (param i32)
+            (if (i32.or (i32.eqz (local.get 0)) (i32.gt_u (local.get 0) (i32.const 7)))
+              (then (call $mark) unreachable)))
+          {"(func)" * 16})""")
+        subprocess.run(["wat2wasm", "--enable-all", wat, "-o", wasm], check=True)
+        with wasm.open("ab") as stream:
+            stream.write(sec(0, bytes(131072)))
+        commands = "pair fff4\npair 4\npair 0\nwrite fffc\ndivide fffc\nchange fffc\ncall 0\ncall 4\n"
+        commands += "".join(f"pair {p:x}\n" for p in [1, 8, 0xffffffff, *range(65515, 65536), 0])
+        for mode, jobs in (("bootstrap", 1), ("serial", 1), ("parallel", 2), ("spectre", 1)):
+            lib = root / f"guards-{width}-{mode}.so"
+            tool = args.bootstrap if mode == "bootstrap" else args.compiler
+            flags = ["--spectre-mitigations"] if mode == "spectre" else []
+            subprocess.run([tool, wasm, "--backend", "x64", "--cdylib", "--jobs", str(jobs),
+                            *flags, "-o", lib], check=True)
+            rows = run_driver(driver, lib, commands)
+            if mode == "bootstrap":
+                expected = rows
+                assert len(rows) == len(commands.splitlines())
+                assert all(f"tr={tr} " in rows[i] for i, tr in enumerate((2, 1, 0, 2, 5, 0, 1, 0))), rows[:8]
+            else:
+                assert len(rows) == len(expected), (width, mode, len(rows))
+                for command, actual, oracle in zip(commands.splitlines(), rows, expected):
+                    assert actual == oracle, (width, mode, command, actual, oracle)
+    print("Memory32 and memory64 field guards preserved trap order, writes and recovery")
+
+
+def check_leaf_frames(args, root, driver):
+    # A pointer and generation check like those in compiled games. Preserve
+    # the argument register and a live value in the caller across each call.
+    wat, wasm = root / "leaves.wat", root / "leaves.wasm"
+    wat.write_text("""(module
+      (type $t (func (param i32 i32) (result i32)))
+      (memory (export "memory") 1)
+      (table 1 funcref) (elem (i32.const 0) $check)
+      (func $check (type $t) (local $p i32) (local $slot i32)
+        (if (i32.or (i32.ge_u (i32.sub (local.get 0) (i32.const 1)) (i32.const 65535))
+                    (i32.eqz (local.get 1))) (then unreachable))
+        (local.tee $p (i32.load offset=1024
+          (i32.shl (i32.shr_u (local.get 0) (i32.const 8)) (i32.const 2))))
+        i32.eqz if unreachable end
+        (local.tee $slot (i32.add (local.get $p)
+          (i32.shl (i32.and (local.get 0) (i32.const 255)) (i32.const 4))))
+        i32.load offset=8 i32.const 0xabc00000 i32.and i32.eqz
+        local.get $slot i32.load offset=12 local.get 1 i32.ne i32.or
+        if unreachable end local.get $slot)
+      (func (export "lookup") (param i32) (result i32)
+        (i32.store (i32.const 1024) (i32.const 65024))
+        (i32.store (i32.const 65048) (i32.const 0x80000000))
+        (i32.store (i32.const 65052) (i32.const 7))
+        (i32.add (local.get 0) (i32.add
+          (call $check (local.get 0) (i32.const 7))
+          (call_indirect (type $t) (local.get 0) (i32.const 7) (i32.const 0)))))
+      (func $alias (param i32 i32 i32) (result i32) (local i32)
+        (if (i32.eqz (local.get 0)) (then unreachable))
+        (local.set 3 (local.get 0))
+        local.get 0
+        (local.set 0 (i32.sub (local.get 3) (local.get 1)))
+        local.get 0 i32.xor local.get 3 i32.add local.get 2 i32.add i32.const 5 i32.shl)
+      (func (export "aliases") (param i32) (result i32)
+        (call $alias (local.get 0) (i32.const -31) (i32.const 5)))
+      (func $load (param i32) (result i32)
+        (if (i32.eqz (local.get 0)) (then unreachable))
+        (i32.load (local.get 0)))
+      (func (export "wrapped") (param i32) (result i32)
+        (i32.store (i32.const 4) (i32.const 101))
+        (call $load (i32.wrap_i64 (i64.or (i64.const 0x700000000)
+                                          (i64.extend_i32_u (local.get 0))))))"""
+        + "(func)" * 16 + ")")
+    subprocess.run(["wat2wasm", wat, "-o", wasm], check=True)
+    with wasm.open("ab") as stream:
+        stream.write(sec(0, bytes(131072)))
+    commands = "lookup 1\nlookup 2\nlookup 20\nlookup 1\n"
+    commands += "".join(f"{name} {n:x}\n" for name in ("lookup", "aliases", "wrapped")
+                        for n in (0, 1, 4, 31, 32, 255, 256, 65532, 65533, 65535, 65536, 0x80000000, 0xffffffff, 4))
+    for mode, jobs in (("bootstrap", 1), ("serial", 1), ("parallel", 2), ("spectre", 1)):
+        lib = root / f"leaves-{mode}.so"
+        tool = args.bootstrap if mode == "bootstrap" else args.compiler
+        flags = ["--spectre-mitigations"] if mode == "spectre" else []
+        subprocess.run([tool, wasm, "--backend", "x64", "--cdylib", "--jobs", str(jobs),
+                        *flags, "-o", lib], check=True)
+        if mode in ("serial", "parallel"):
+            # Locate the checked helper by its mask. A fallback prologue
+            # would hide a regression in the frameless path.
+            asm = subprocess.check_output(["objdump", "-d", "--no-show-raw-insn", lib], text=True)
+            prefix, marker, suffix = asm.partition("$0xabc00000")
+            entry = prefix.rsplit("ret", 1)[-1]
+            assert marker and "%rsp" in entry and "%rbp" not in entry, mode
+            assert "leave" not in suffix.split("ret", 1)[0], mode
+        rows = run_driver(driver, lib, commands)
+        assert len(rows) == len(commands.splitlines())
+        if mode == "bootstrap":
+            expected = rows
+            assert all(f"tr={tr} " in rows[i] for i, tr in enumerate((0, 1, 2, 0))), rows[:4]
+        else:
+            for cmd, actual, oracle in zip(commands.splitlines(), rows, expected):
+                assert actual == oracle, (mode, cmd, actual, oracle)
+    print("Frameless helpers matched direct and indirect calls, aliases, traps and recovery")
+
+
+def check_repeated_guards(args, root, driver):
+    # A successful check depends on both its inputs and the contents of
+    # guest memory. An invalidating call must be visible on the next use.
+    wat, wasm = root / "reuse.wat", root / "reuse.wasm"
+    bodies = ["""(module
+      (memory (export "memory") 1)
+      (func $read (param $ptr i32) (param $tag i32) (result i32)
+        (if (i32.ne (i32.load (local.get $ptr)) (local.get $tag)) (then unreachable))
+        (i32.load offset=4 (local.get $ptr)))
+      (func $write (param i32) (i32.store (i32.const 0) (local.get 0)))
+      (func $replace (param i32) (i32.store (i32.const 4) (local.get 0)))"""]
+    commands = []
+    for name, effect in [
+        ("pure", "local.get 1 local.get 2 i32.const 0 i32.add call $read local.set 4"),
+        ("write", "i32.const 4 local.get 0 i32.store"),
+        ("call", "local.get 0 call $write"),
+        ("input", "local.get 0 local.set 2"),
+        ("result", "local.get 0 local.set 3"),
+        ("branch", "local.get 0 if local.get 0 call $replace end"),
+    ]:
+        bodies.append(f"""(func (export "{name}") (param i32) (result i32)
+          (local i32 i32 i32 i32)
+          i32.const 0 local.set 1
+          i32.const 7 local.set 2
+          local.get 2 call $write
+          i32.const 13 call $replace
+          local.get 1 local.get 2 call $read local.tee 3 local.set 4
+          {effect}
+          local.get 1 local.get 2 call $read local.get 3 i32.add)""")
+        commands.extend(f"{name} {n:x}\n" for n in (7, 0, 0xffffffff, 7))
+    for name, effect in [
+        ("mutate", "local.get 0 call $replace"),
+        ("invalidate", "i32.const 0 local.get 0 i32.store"),
+        ("change", "local.get 0 local.set 2"),
+        ("jump", "local.get 0 call $write br $again"),
+    ]:
+        bodies.append(f"""(func (export "{name}") (param i32) (result i32)
+          (local i32 i32 i32 i32 i32)
+          i32.const 0 local.set 1
+          i32.const 7 local.set 2
+          local.get 2 call $write
+          i32.const 0 call $replace
+          loop $again
+            local.get 1 local.get 2 call $read local.get 3 i32.add local.set 3
+            local.get 4 i32.const 1 i32.add local.set 4
+            local.get 4 i32.const 2 i32.eq if {effect} end
+            local.get 4 i32.const 5 i32.lt_u br_if $again
+          end local.get 3)""")
+        commands.extend(f"{name} {n:x}\n" for n in (7, 0, 0xffffffff, 7))
+    # A provider may initialize memory on the first call. Its result can be
+    # reused only when every normal path sets the flag and the return values
+    # are independent of locals written during initialization.
+    bodies.append("(global $ready (mut i32) (i32.const 0))")
+    for name, early, tail, between, tag in [
+        ("stable", "", "", "", "i32.const 7"),
+        ("bypass", "br 0", "", "", "i32.const 7"),
+        ("reset", "", "", "i32.const 0 global.set $ready", "i32.const 7"),
+        ("dirty", "", "i32.const 4 i32.load i32.const 1 i32.add call $replace", "", "i32.const 7"),
+        ("different", "", "", "", "local.get 0"),
+    ]:
+        bodies.append(f"""(func ${name} (result i32 i32) (local i32)
+          global.get $ready i32.const 1 i32.ne if
+            i32.const 7 local.set 0
+            i32.const 4 i32.load i32.const 1 i32.add call $replace
+            {early}
+            i32.const 1 global.set $ready
+          end
+          {tail}
+          i32.const 0 {tag})
+        (func (export "{name}") (param i32) (result i32)
+          (local i32 i32 i32 i32 i32 i32)
+          i32.const 7 call $write
+          local.get 0 call $replace
+          i32.const 0 global.set $ready
+          call ${name} local.set 2 local.set 1
+          local.get 1 local.get 2 call $read local.tee 3 local.set 4
+          {between}
+          call ${name} local.set 6 local.set 5
+          local.get 5 local.get 6 call $read local.get 3 i32.add)""")
+        commands.extend(f"{name} {n:x}\n" for n in (0, 7, 0xffffffff))
+    wat.write_text("".join(bodies) + "(func)" * 16 + ")")
+    subprocess.run(["wat2wasm", wat, "-o", wasm], check=True)
+    with wasm.open("ab") as stream:
+        stream.write(sec(0, bytes(131072)))
+    for mode, jobs in (("bootstrap", 1), ("serial", 1), ("parallel", 2), ("spectre", 1)):
+        lib = root / f"reuse-{mode}.so"
+        flags = ["--spectre-mitigations"] if mode == "spectre" else []
+        tool = args.bootstrap if mode == "bootstrap" else args.compiler
+        subprocess.run([tool, wasm, "--backend", "x64", "--cdylib", "--jobs", str(jobs),
+                        *flags, "-o", lib], check=True)
+        rows = run_driver(driver, lib, "".join(commands))
+        assert len(rows) == len(commands)
+        if mode == "bootstrap":
+            expected = rows
+        else:
+            for cmd, actual, oracle in zip(commands, rows, expected):
+                assert actual == oracle, (mode, cmd, actual, oracle)
+    print("Repeated checks preserved results and traps across calls, writes and loop backedges")
+
+
 def check_axpy(args, root, driver):
     # The driver compares all memory (including writes before a trap) and
     # the final cursor. Exercise both directions of byte-granular overlap.
@@ -392,6 +627,9 @@ def check(args, root):
     subprocess.run(['cc', '-O2', source, '-ldl', '-o', driver], check=True)
     check_parallel(args, root, driver)
     check_scalar_calls(args, root, driver)
+    check_field_guards(args, root, driver)
+    check_leaf_frames(args, root, driver)
+    check_repeated_guards(args, root, driver)
     check_heap(args, root, driver)
     check_axpy(args, root, driver)
     check_loop_stride(args, root, driver)

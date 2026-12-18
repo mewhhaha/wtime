@@ -6,6 +6,7 @@ import binary;
 import types.types;
 import decode.module;
 import aot.x64_asm;
+import aot.x64_reuse;
 import aot.x64_numeric;
 import aot.x64_simd;
 import aot.host_range;
@@ -112,6 +113,7 @@ const IL_BB_ONLY: u8 = 2;
 const IL_LAST_USE: u8 = 4;
 
 root struct X64VState {
+    reuse: X64CheckReuse = X64CheckReuse {},
     inline_budget: i64 = 384,
     active: bool = false,
     save_heights: bool = false,
@@ -966,9 +968,15 @@ fn vs_emit_fast_memcpy_helper(a: X64Asm&, lbl: i64, trap_lbl: i64) {
     x64_ret(a);
 }
 
+// Standalone code may also move a call into the trap stub. For libraries
+// only fold a bare unreachable, keeping calls and their stack checks intact.
+fn vs_can_fold_trap(cs: const ColdStubPool&, vs: const X64VState&, spectre: bool) -> bool {
+    return cs.allow_traps || (cs.traps_unreachable >= 0 && !spectre && !vs.save_heights);
+}
+
 // Match `if(void) { [i32.const imm; call f | call f]; unreachable } end`.
 // Returns (consumed_insns, func_idx_or_neg1, arg0, has_arg).
-fn vs_match_cold_trap(m: const wdec::Module&, ip: i64, ins_end: i64) -> i64, i64, u32, bool {
+fn vs_match_cold_trap(m: const wdec::Module&, ip: i64, ins_end: i64, calls: bool = true) -> i64, i64, u32, bool {
     if ip >= ins_end { return 0, -1, 0, false; }
     let i0 = m.insns[ip];
     if i0.opcode != 0x04 || i0.imm_kind != wdec::IMM_BLOCK || (i0.u64_val as! i64) != -64 {
@@ -977,6 +985,7 @@ fn vs_match_cold_trap(m: const wdec::Module&, ip: i64, ins_end: i64) -> i64, i64
     if ip + 2 < ins_end && m.insns[ip + 1].opcode == 0x00 && m.insns[ip + 2].opcode == 0x0B {
         return 3, -1, 0, false;
     }
+    if !calls { return 0, -1, 0, false; }
     if ip + 3 < ins_end && m.insns[ip + 1].opcode == 0x10 && m.insns[ip + 2].opcode == 0x00 && m.insns[ip + 3].opcode == 0x0B {
         let fi = m.insns[ip + 1].a;
         let tidx, ok = wdec::mod_func_type_idx(m, fi);
@@ -996,9 +1005,10 @@ fn vs_match_cold_trap(m: const wdec::Module&, ip: i64, ins_end: i64) -> i64, i64
     return 0, -1, 0, false;
 }
 
-// Match `[cmp_result] <pure non-trapping ops> 0x71(i32.or) [<pure ops> 0x71]* <cold_trap>`.
+// Match `[cmp_result] <pure non-trapping ops> 0x72(i32.or) [<pure ops> 0x72]* <cold_trap>`.
 // Returns (matched, tfi, targ, thas).
-fn vs_match_or_cold_trap(m: const wdec::Module&, start_ip: i64, ins_end: i64) -> bool, i64, u32, bool {
+fn vs_match_or_cold_trap(vs: const X64VState&, m: const wdec::Module&,
+                         start_ip: i64, ins_end: i64, calls: bool) -> bool, i64, u32, bool {
     let lim = if start_ip + 48 < ins_end { start_ip + 48 } else { ins_end };
     var h: i64 = 1;
     var or_count: i64 = 0;
@@ -1007,6 +1017,16 @@ fn vs_match_or_cold_trap(m: const wdec::Module&, start_ip: i64, ins_end: i64) ->
         let op = m.insns[p].opcode;
         if op == 0x20 || op == 0x23 || op == 0x41 || op == 0x42 {
             h += 1;
+        } else if op >= 0x28 && op <= 0x35 && p > start_ip && m.insns[p-1].opcode == 0x20 {
+            // Only skip a non-shared read already covered by a dominating
+            // memory-0 check. Otherwise its trap must precede unreachable.
+            let idx = m.insns[p-1].a;
+            let load = m.insns[p];
+            let width = vs_scalar_load_width(op);
+            if calls || vs.in_hr || load.b != 0 || m.memories[0].shared || idx >= vs.bound_val.len ||
+                load.u64_val > 0x7FFFFFFF - width || vs.bound_val[idx] < load.u64_val + width {
+                return false, -1, 0, false;
+            }
         } else if op == 0x45 || op == 0x50 || op == 0xA7 || op == 0xAC || op == 0xAD || (op >= 0xC0 && op <= 0xC4) {
             if h < 2 { return false, -1, 0, false; }
         } else if op == 0x6A || op == 0x6B || op == 0x6C || (op >= 0x71 && op <= 0x76)
@@ -1021,7 +1041,7 @@ fn vs_match_or_cold_trap(m: const wdec::Module&, start_ip: i64, ins_end: i64) ->
                 return false, -1, 0, false;
             }
         } else if op == 0x04 && h == 1 && or_count >= 1 {
-            let tn, tfi, targ, thas = vs_match_cold_trap(m, p, ins_end);
+            let tn, tfi, targ, thas = vs_match_cold_trap(m, p, ins_end, calls);
             if tn > 0 { return true, tfi, targ, thas; }
             return false, -1, 0, false;
         } else {
@@ -1340,9 +1360,14 @@ fn vs_prepare_fast_abi(a: X64Asm&, m: const wdec::Module&, fast_lbls: i64[>..]&,
         if !vs_is_fast_sig(m, ty) { continue; }
         let body = m.bodies[bi];
         if library {
-            if !direct[fidx] || !vs_library_signature(m, ty) { continue; }
+            if !direct[fidx] { continue; }
+            if ty.len1 == 0 && ty.len2 == 2 {
+                vs_note_provider(a,m,fidx,ty,m.insns[body.insns_start..body.insns_start+body.insns_len]);
+            }
+            if !vs_library_signature(m, ty) { continue; }
             let code = m.insns[body.insns_start..body.insns_start+body.insns_len];
-            if !vs_numeric_leaf(code) { continue; }
+            if !vs_numeric_leaf(code) && !vs_guarded_leaf(code) { continue; }
+            vs_note_checked(a,m,fidx,ty,code);
             if body.locals_len == 0 { numeric_plan(a, m, fidx, ty, code); }
             fast_lbls[fidx] = x64_new_label(a);
             continue;
@@ -1627,6 +1652,7 @@ fn vs_init(
     // Identify single-use temporaries that can be forwarded directly on the virtual stack.
     for i in nparams..total_locs {
         vs.local_ro[i] = false;
+        if last_ip[i] < 0 && vs.reuse.spare_disp == 0 { vs.reuse.spare_disp = 0-offsets[i+1]; }
         if def_count[i] == 1 && use_count[i] == 1 && def_ip[i] >= 0 && m.insns[def_ip[i]].opcode == 0x21 {
             let dip = def_ip[i];
             let uip = use_ip[i];
@@ -3657,19 +3683,30 @@ fn vs_scalar_load_width(op: u16) -> u64 {
     return 4;
 }
 
-// For consecutive fields of a record, check the furthest byte once.
-// Only skip local assignments of load results. Changing the base, an
-// observable write, a different trap or any control transfer ends the run.
+// A failed check may move ahead of pure operations and local assignments,
+// but never ahead of a different trap, a write to memory, or control flow.
 fn vs_field_span(m: const wdec::Module&, ip: i64, end: i64, base: u32, first: u64) -> u64 {
+    if m.memories[0].shared { return first; }
     var span = first;
     var next = ip + 1;
     while next + 1 < end && next - ip <= 32 {
-        if m.insns[next].opcode == 0x21 {
-            if m.insns[next].a == base { break; }
+        let ins = m.insns[next];
+        let op = ins.opcode;
+        if op == 0x21 || op == 0x22 {
+            if ins.a == base { break; }
             next += 1;
-            if next + 1 >= end { break; }
+            continue;
         }
-        if m.insns[next].opcode != 0x20 || m.insns[next].a != base { break; }
+        // Constants, comparisons, integer arithmetic (except div/rem),
+        // shifts and non-trapping conversions cannot interrupt the reads.
+        if op == 0x1A || op == 0x1B || (op >= 0x41 && op <= 0x6C) ||
+           (op >= 0x71 && op <= 0x7E) || (op >= 0x83 && op <= 0x8A) ||
+           op == 0xA7 || op == 0xAC || op == 0xAD {
+            next += 1;
+            continue;
+        }
+        if op != 0x20 { break; }
+        if ins.a != base { next += 1; continue; }
         let load = m.insns[next+1];
         if load.opcode < 0x28 || load.opcode > 0x35 || load.b != 0 { break; }
         let width = vs_scalar_load_width(load.opcode);
@@ -4289,8 +4326,8 @@ fn vs_finish_cmp(
             x64_jcc(a, cc, if target.is_loop { target.start_lbl } else { target.end_lbl });
             return nip + 1;
         }
-        if next.opcode == 0x04 && cs && cs.allow_traps {
-            let tn, tfi, targ, thas = vs_match_cold_trap(m, nip, ins_end);
+        if next.opcode == 0x04 && cs && vs_can_fold_trap(cs, vs, spectre) {
+            let tn, tfi, targ, thas = vs_match_cold_trap(m, nip, ins_end, cs.allow_traps);
             if tn > 0 {
                 let tlbl = vs_alloc_cold_trap(a, cs, func_lbls, tfi, targ, thas);
                 vs_emit_cmp_vvals(a, vs, offsets, w64, lhs, rhs);
@@ -4298,11 +4335,11 @@ fn vs_finish_cmp(
                 return nip + tn;
             }
         }
-        if cs && cs.allow_traps {
+        if cs && vs_can_fold_trap(cs, vs, spectre) {
             if next.opcode == 0x72 && vs.stack.len >= 1
                 && vs.stack[vs.stack.len - 1].kind == VK_IMM && vs.stack[vs.stack.len - 1].imm == 0 {
                 if nip + 1 < ins_end && m.insns[nip + 1].opcode == 0x04 {
-                    let tn, tfi, targ, thas = vs_match_cold_trap(m, nip + 1, ins_end);
+                    let tn, tfi, targ, thas = vs_match_cold_trap(m, nip + 1, ins_end, cs.allow_traps);
                     if tn > 0 {
                         let _ = vs.stack.pop();
                         let tlbl = vs_alloc_cold_trap(a, cs, func_lbls, tfi, targ, thas);
@@ -4311,7 +4348,7 @@ fn vs_finish_cmp(
                         return nip + 1 + tn;
                     }
                 }
-                let or_ok, tfi, targ, thas = vs_match_or_cold_trap(m, nip + 1, ins_end);
+                let or_ok, tfi, targ, thas = vs_match_or_cold_trap(vs, m, nip + 1, ins_end, cs.allow_traps);
                 if or_ok {
                     let tlbl = vs_alloc_cold_trap(a, cs, func_lbls, tfi, targ, thas);
                     vs_emit_cmp_vvals(a, vs, offsets, w64, lhs, rhs);
@@ -4319,7 +4356,7 @@ fn vs_finish_cmp(
                     return nip + 1;
                 }
             }
-            let or_ok, tfi, targ, thas = vs_match_or_cold_trap(m, nip, ins_end);
+            let or_ok, tfi, targ, thas = vs_match_or_cold_trap(vs, m, nip, ins_end, cs.allow_traps);
             if or_ok {
                 let tlbl = vs_alloc_cold_trap(a, cs, func_lbls, tfi, targ, thas);
                 vs_emit_cmp_vvals(a, vs, offsets, w64, lhs, rhs);
@@ -4731,8 +4768,41 @@ fn vs_step(
         vs_gpcache_clear(vs);
         if vs.pinned_vlocals.len > 0 { vs_spill_xmm_caller(a, vs, offsets, ip); }
         let in_loop = blocks.len > 0 && blocks[blocks.len-1].is_loop;
-        if !numeric_inline(a, fidx, library_stack_trap, vs.inline_budget, in_loop) {
+        if ip == vs.reuse.cached_ip {
+            // The high word marks success even for a zero result. A miss
+            // executes the normal stack check and all traps before saving.
+            let hit = x64_new_label(a);
+            x64_mov_rm(a,true,RAX,RBP,vs.reuse.spare_disp);
+            x64_test_rr(a,true,RAX,RAX);
+            x64_jcc(a,CC_NE,hit);
+            x64_call(a,fast_lbls[fidx]);
+            x64_mov_mr(a,false,RBP,vs.reuse.spare_disp,RAX);
+            x64_mov_mi32(a,false,RBP,vs.reuse.spare_disp+4,1);
+            x64_bind(a,hit);
+            x64_mov_rr(a,false,RAX,RAX);
+        } else if ip == vs.reuse.repeat_ip {
+            x64_mov_rm(a,false,RAX,RBP,vs.reuse.repeat_disp);
+        } else if !numeric_inline(a, fidx, library_stack_trap, vs.inline_budget, in_loop) {
             x64_call(a, fast_lbls[fidx]);
+        }
+        if library_stack_trap >= 0 && !spectre && !vs.in_hr && !vs.save_heights &&
+            fidx < a.checked_leaves.len && a.checked_leaves[fidx] && ip >= vs.body_start+2 &&
+            vs.stack.len == 0 && ip >= vs.reuse.repeat_ip {
+            if ip != vs.reuse.repeat_ip {
+                let site = vs_pair_source(m,vs.body_start,ip);
+                vs.reuse.source = -1;
+                if site >= 0 {
+                    let fi = m.insns[site].a;
+                    if fi < a.stable_pairs.len && a.stable_pairs[fi] { vs.reuse.source = fi as i64; }
+                }
+            }
+            let target = vs_repeat_target(a,m,ip,ins_end,vs.reuse.source);
+            if target >= 0 {
+                vs.reuse.repeat_ip = target;
+                vs.reuse.repeat_disp = vs_local_disp(offsets,m.insns[ip+1].a);
+                // The tee may otherwise be kept entirely in a register.
+                x64_mov_mr(a,true,RBP,vs.reuse.repeat_disp,RAX);
+            }
         }
         if extra_s > 0 { x64_add_ri(a, true, RSP, (extra_s * 8) as! i32); }
         if vs.pinned_vlocals.len > 0 { vs_reload_xmm_caller(a, vs, offsets, ip); }
@@ -5264,8 +5334,8 @@ fn vs_step(
 
     // Out-of-line cold trap guard: `if(void) { [i32.const; call f]; unreachable } end`
     // Never returns to `end`, so the hot fallthrough keeps the virtual stack live without flushing!
-    if op == 0x04 && cs && cs.allow_traps {
-        let tn, tfi, targ, thas = vs_match_cold_trap(m, ip, ins_end);
+    if op == 0x04 && cs && vs_can_fold_trap(cs, vs, spectre) {
+        let tn, tfi, targ, thas = vs_match_cold_trap(m, ip, ins_end, cs.allow_traps);
         if tn > 0 {
             let cond = vs_pop_raw(a, vs, offsets);
             if cond.kind == VK_IMM {
@@ -5404,8 +5474,8 @@ fn vs_step(
                         x64_jcc(a, CC_NE, if target.is_loop { target.start_lbl } else { target.end_lbl });
                         return true, nip2 + 1;
                     }
-                    if n2.opcode == 0x04 && cs && cs.allow_traps {
-                        let tn, tfi, targ, thas = vs_match_cold_trap(m, nip2, ins_end);
+                    if n2.opcode == 0x04 && cs && vs_can_fold_trap(cs, vs, spectre) {
+                        let tn, tfi, targ, thas = vs_match_cold_trap(m, nip2, ins_end, cs.allow_traps);
                         if tn > 0 {
                             let tlbl = vs_alloc_cold_trap(a, cs, func_lbls, tfi, targ, thas);
                             let lr, lown = vs_vval_to_readonly(a, vs, offsets, lhs, w64);
@@ -5476,8 +5546,8 @@ fn vs_step(
                 x64_jcc(a, CC_E, if target.is_loop { target.start_lbl } else { target.end_lbl });
                 return true, nip + 1;
             }
-            if next.opcode == 0x04 && cs && cs.allow_traps {
-                let tn, tfi, targ, thas = vs_match_cold_trap(m, nip, ins_end);
+            if next.opcode == 0x04 && cs && vs_can_fold_trap(cs, vs, spectre) {
+                let tn, tfi, targ, thas = vs_match_cold_trap(m, nip, ins_end, cs.allow_traps);
                 if tn > 0 {
                     let tlbl = vs_alloc_cold_trap(a, cs, func_lbls, tfi, targ, thas);
                     let lr, lown = vs_vval_to_readonly(a, vs, offsets, lhs, w64);
@@ -5487,11 +5557,11 @@ fn vs_step(
                     return true, nip + tn;
                 }
             }
-            if cs && cs.allow_traps {
+            if cs && vs_can_fold_trap(cs, vs, spectre) {
                 if next.opcode == 0x72 && vs.stack.len >= 1
                     && vs.stack[vs.stack.len - 1].kind == VK_IMM && vs.stack[vs.stack.len - 1].imm == 0 {
                     if nip + 1 < ins_end && m.insns[nip + 1].opcode == 0x04 {
-                        let tn, tfi, targ, thas = vs_match_cold_trap(m, nip + 1, ins_end);
+                        let tn, tfi, targ, thas = vs_match_cold_trap(m, nip + 1, ins_end, cs.allow_traps);
                         if tn > 0 {
                             let _ = vs.stack.pop();
                             let tlbl = vs_alloc_cold_trap(a, cs, func_lbls, tfi, targ, thas);
@@ -5502,7 +5572,7 @@ fn vs_step(
                             return true, nip + 1 + tn;
                         }
                     }
-                    let or_ok, tfi, targ, thas = vs_match_or_cold_trap(m, nip + 1, ins_end);
+                    let or_ok, tfi, targ, thas = vs_match_or_cold_trap(vs, m, nip + 1, ins_end, cs.allow_traps);
                     if or_ok {
                         let tlbl = vs_alloc_cold_trap(a, cs, func_lbls, tfi, targ, thas);
                         let lr, lown = vs_vval_to_readonly(a, vs, offsets, lhs, w64);
@@ -5512,7 +5582,7 @@ fn vs_step(
                         return true, nip + 1;
                     }
                 }
-                let or_ok, tfi, targ, thas = vs_match_or_cold_trap(m, nip, ins_end);
+                let or_ok, tfi, targ, thas = vs_match_or_cold_trap(vs, m, nip, ins_end, cs.allow_traps);
                 if or_ok {
                     let tlbl = vs_alloc_cold_trap(a, cs, func_lbls, tfi, targ, thas);
                     let lr, lown = vs_vval_to_readonly(a, vs, offsets, lhs, w64);
@@ -5694,8 +5764,8 @@ fn vs_step(
                             x64_jcc(a, cc, if target.is_loop { target.start_lbl } else { target.end_lbl });
                             return true, nip + 1;
                         }
-                        if next.opcode == 0x04 && cs && cs.allow_traps {
-                            let tn, tfi, targ, thas = vs_match_cold_trap(m, nip, ins_end);
+                        if next.opcode == 0x04 && cs && vs_can_fold_trap(cs, vs, spectre) {
+                            let tn, tfi, targ, thas = vs_match_cold_trap(m, nip, ins_end, cs.allow_traps);
                             if tn > 0 {
                                 let tlbl = vs_alloc_cold_trap(a, cs, func_lbls, tfi, targ, thas);
                                 let vr, vown = vs_vval_to_readonly(a, vs, offsets, val_v, tw64);

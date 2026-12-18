@@ -16,6 +16,7 @@ import aot.options;
 import aot.standalone_imports;
 import aot.library;
 import aot.x64_asm;
+import aot.x64_reuse;
 import aot.x64_numeric;
 import aot.x64_vreg;
 import aot.store_layout;
@@ -169,15 +170,16 @@ fn x64_patch_i32_at(buf: u8[>..]&, pos: i64, val: i32) {
 // and accounting. Never trust an instruction prefix cut off by a limit.
 fn x64_scan_library_leaves(a: X64Asm&, raw: const u8[:], feats: const wtype::FeatureSet&,
                            m: const wdec::Module&, fast_lbls: i64[>..]&) {
-    let limits = wtype::ResourceLimits { max_locals: 8, max_instructions: 32, .. };
+    let limits = wtype::ResourceLimits { max_locals: 16, max_instructions: 64, .. };
     var scratch = wdec::Module {};
     scratch.bodies.push(wdec::FunctionBodyRec {});
     let total = wdec::mod_total_funcs(m);
     for bi in m.bodies.len {
         let sp = m.bodies[bi].body_span;
-        if sp.end - sp.start < 3 || sp.end - sp.start > 96 { continue; }
         let ty = m.subtypes[m.functions[bi]];
-        if !vs_library_signature(m, ty) { continue; }
+        let pair = ty.len1 == 0 && ty.len2 == 2;
+        if !pair && !vs_library_signature(m, ty) { continue; }
+        if sp.end - sp.start < 3 || sp.end - sp.start > (if pair { 128 } else { 96 }) { continue; }
         scratch.bodies[0].body_span = sp;
         scratch.local_types.clear();
         scratch.insns.clear();
@@ -189,9 +191,14 @@ fn x64_scan_library_leaves(a: X64Asm&, raw: const u8[:], feats: const wtype::Fea
         var locals: i64 = 0;
         let err = wdec::decode_single_body_into(raw, feats, limits, scratch, 0, locals);
         let budget = wdec::budget_error(scratch.budget);
-        if !wtype::err_is_ok(err) || !wtype::err_is_ok(budget) ||
-            !vs_numeric_leaf(scratch.insns) { continue; }
+        if !wtype::err_is_ok(err) || !wtype::err_is_ok(budget) { continue; }
         let fidx = (m.imported_funcs as i64) + bi;
+        if pair {
+            vs_note_provider(a,m,fidx,ty,scratch.insns);
+            continue;
+        }
+        if locals > 8 || (!vs_numeric_leaf(scratch.insns) && !vs_guarded_leaf(scratch.insns)) { continue; }
+        vs_note_checked(a,m,fidx,ty,scratch.insns);
         if locals == 0 { numeric_plan(a, m, fidx, ty, scratch.insns); }
         fast_lbls[fidx] = total + fidx;
     }
