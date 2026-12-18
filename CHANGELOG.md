@@ -2,6 +2,21 @@
 
 All notable changes to `wtime` are documented in this file.
 
+## [0.18.2] - 2026-12-18
+
+### Performance
+
+- The x64 AOT compiler keeps small checked helpers in registers and skips
+  redundant stack frames. It reuses successful checks in loops and across
+  calls when it can prove the inputs and memory are unchanged. Recompile
+  existing libraries to pick up these improvements. The public ABI remains
+  at version 8.
+- The interpreter keeps more direct and indirect calls in registers and
+  resumes callers after falling back to the dispatcher. Sparse memory
+  operations reuse page lookups across consecutive loads and copies.
+- Creating a Store instance reuses the executable mapping for compatible
+  serialized images and reads only the metadata needed to initialize a slot.
+
 ## [0.18.1] - 2026-12-17
 
 ### Performance

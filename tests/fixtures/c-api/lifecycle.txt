@@ -1,4 +1,4 @@
-version=0.18.1
+version=0.18.2
 copied
 host error
 bad �� end
