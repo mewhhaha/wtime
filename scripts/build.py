@@ -407,6 +407,11 @@ def build_host(goosew: str, flags: list[str], entrypoint: str, *, linux: bool, a
             imports = "import wasi.http_platform;\n"
             if system_tls and entry.name == "wtime_run.goose":
                 imports = "import wasi.tls;\n" + imports
+            elif entry.name == "wtime_run.goose":
+                # Load the serialized format before the Windows process
+                # imports. With goosew v2026.6-7 the reverse order makes
+                # the non-TLS runner take minutes to compile.
+                imports = "import aot.serialized;\n" + imports
             entry.write_text(imports + source.read_text())
         else:
             shutil.copyfile(source, entry)
