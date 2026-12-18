@@ -2,6 +2,19 @@
 
 All notable changes to `wtime` are documented in this file.
 
+## [0.18.4] - 2026-12-18
+
+### Performance
+
+- The x64 AOT compiler feeds paired fields and cached helper results
+  directly into floating-point arithmetic on AVX targets. Consecutive
+  inlined expressions can reuse a successful stack check.
+- Paired field loads in fixed-size private memories use simpler bounds
+  checks. Eligible small copies reuse the preceding stores’ address and values.
+- Some i32 multiplications by constants such as 31 now use a shift and
+  subtraction. Recompile x64 libraries to pick up these changes. The
+  public ABI remains at version 8.
+
 ## [0.18.3] - 2026-12-18
 
 ### Performance

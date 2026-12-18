@@ -51,7 +51,7 @@ fn parse(argv: u8[:][:], limits: wrt::ExecutionLimits&, mounts: Mount[>..]&, s: 
     while i < argv.len {
         let arg = argv[i];
         if arg == "-h" || arg == "--help" { write_stdout(usage()); exit(0); }
-        if arg == "-V" || arg == "--version" { write_stdout("wtime-wasi-run 0.18.3\n"); exit(0); }
+        if arg == "-V" || arg == "--version" { write_stdout("wtime-wasi-run 0.18.4\n"); exit(0); }
         if arg == "--spectre" { spectre = true; i += 1; continue; }
         if arg == "--" {
             if i+1 == argv.len { fail("missing <module.wasm> after \x60--\x60",true); }
