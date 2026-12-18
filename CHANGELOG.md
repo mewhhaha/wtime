@@ -2,6 +2,21 @@
 
 All notable changes to `wtime` are documented in this file.
 
+## [0.18.3] - 2026-12-18
+
+### Performance
+
+- The x64 AOT compiler keeps floating-point sums and adjacent field pairs
+  in SIMD registers across eligible loop updates. It reuses repeated numeric
+  results, simplifies constant clamps and avoids reloading fields for small
+  overlapping copies in private memory.
+- Integer loops can keep an accumulator in a register across inlined helpers.
+  Unsigned division and remainder by constants use multiplication and shifts
+  where safe. Recompile existing libraries to pick up these changes. The
+  public ABI remains at version 8.
+- The interpreter caches sparse page offsets and reuses checked word readers
+  for register loads and decoding.
+
 ## [0.18.2] - 2026-12-18
 
 ### Performance
