@@ -1,6 +1,7 @@
 namespace wdec;
 
 import std;
+import binary;
 import types.error;
 import types.features;
 import types.types;
@@ -222,16 +223,13 @@ fn r_bool(r: Reader&) -> bool, wtype::Error {
 fn r_u32le(r: Reader&) -> u32, wtype::Error {
     let s, e = r_take(r, 4);
     if !wtype::err_is_ok(e) { return 0, e; }
-    let v: u32 = s[0] | ((s[1] as u32) << 8) | ((s[2] as u32) << 16) | ((s[3] as u32) << 24);
-    return v, wtype::err_ok();
+    return binary::u32le(s, 0), wtype::err_ok();
 }
 
 fn r_u64le(r: Reader&) -> u64, wtype::Error {
     let s, e = r_take(r, 8);
     if !wtype::err_is_ok(e) { return 0, e; }
-    let lo: u64 = s[0] | ((s[1] as u64) << 8) | ((s[2] as u64) << 16) | ((s[3] as u64) << 24);
-    let hi: u64 = s[4] | ((s[5] as u64) << 8) | ((s[6] as u64) << 16) | ((s[7] as u64) << 24);
-    return lo | (hi << 32), wtype::err_ok();
+    return binary::u64le(s, 0), wtype::err_ok();
 }
 
 // Replace one maximal invalid subsequence

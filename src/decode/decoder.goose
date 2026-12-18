@@ -1,6 +1,7 @@
 namespace wdec;
 
 import std;
+import binary;
 import types.error;
 import types.features;
 import types.types;
@@ -787,22 +788,14 @@ fn fast_i64(data: const u8[:], pos: i64&) -> u64, bool {
     return result, true;
 }
 
+// Keep the inline library readers outside decode_expr. Expanding them
+// there overflows goosew’s native stack when compiling component_async.
 fn fast_u32le(data: const u8[:], p: i64) -> u32 {
-    return (data[p] as u32)
-        | ((data[p + 1] as u32) << 8)
-        | ((data[p + 2] as u32) << 16)
-        | ((data[p + 3] as u32) << 24);
+    return binary::u32le(data, p);
 }
 
 fn fast_u64le(data: const u8[:], p: i64) -> u64 {
-    return (data[p] as u64)
-        | ((data[p + 1] as u64) << 8)
-        | ((data[p + 2] as u64) << 16)
-        | ((data[p + 3] as u64) << 24)
-        | ((data[p + 4] as u64) << 32)
-        | ((data[p + 5] as u64) << 40)
-        | ((data[p + 6] as u64) << 48)
-        | ((data[p + 7] as u64) << 56);
+    return binary::u64le(data, p);
 }
 
 fn decode_expr(r: Reader&, m: Module&, max_insns: i64) -> ExprSpan, wtype::Error {

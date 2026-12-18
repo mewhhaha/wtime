@@ -1,6 +1,7 @@
 namespace wrt;
 
 import std;
+import binary;
 import dictionary;
 import runtime.engine;
 import types.error;
@@ -1930,20 +1931,15 @@ fn fast_page(s: const Store&, pages: WordPages&, index: u64) -> i64 {
     return base;
 }
 
-// A checked four-byte slice lets the native compiler combine the bytes
-// into one load, even for an unaligned word. Wasm is little-endian.
-fn fast_page_u32le(data: const u8[:], at: i64) -> u32 {
-    let b = data[at..at+4];
-    return (b[0] as u32) | ((b[1] as u32) << 8) | ((b[2] as u32) << 16) | ((b[3] as u32) << 24);
-}
-
-fn fast_load_word(s: const Store&, pages: WordPages&, ea: u64) -> u32,bool {
+// Inline the checked access as well as binary::u32le so individual
+// loads stay in the register loop alongside grouped loads.
+inline fn fast_load_word(s: const Store&, pages: WordPages&, ea: u64) -> u32,bool {
     let off = ea & ((MEM_CHUNK_SIZE as u64)-1);
     if s.mems[0].is_flat0 || off > (MEM_CHUNK_SIZE as u64)-4 { return mem_try_load_u32(s,0,ea); }
     if !mem_check_range(s,0,ea,4) { return 0,false; }
     let base = fast_page(s,pages,ea >> MEM_CHUNK_SHIFT);
     if base < 0 { return 0,true; }
-    return fast_page_u32le(s.mem_chunks,base+(off as i64)),true;
+    return binary::u32le(s.mem_chunks,base+(off as i64)),true;
 }
 
 fn fast_store_word(s: Store&, pages: WordPages&, ea: u64, v: u32) -> bool {
@@ -2239,7 +2235,7 @@ fn fast_exec_loop(eng: Engine&, s: Store&, inst_id: i64, g_bi: i64, cursor: Fast
                         let page = fast_page(s,pages,ea >> MEM_CHUNK_SHIFT);
                         for j in count {
                             let dst = ((code[ip-1+j] >> 8) & 4095) as i64;
-                            regs[fp+dst] = if page < 0 { 0 } else { fast_page_u32le(s.mem_chunks,page+(off as i64)+4*j) as u64 };
+                            regs[fp+dst] = if page < 0 { 0 } else { binary::u32le(s.mem_chunks,page+(off as i64)+4*j) as u64 };
                         }
                         ip += count-1;
                         continue;
