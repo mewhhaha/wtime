@@ -721,6 +721,52 @@ fn sparse_register_calls() {
 // write stores three adjacent words. read returns first - second + third.
 // alias replaces the address local with the second word. mixed reads
 // the third word from a different memory at the same offset.
+fn register_assignments() {
+    var pool = wdec::Module {};
+    var eng = wrt::Engine { pool: pool, .. };
+    let _ = wrt::engine_init(eng,wtype::config_all_phase3());
+    var s = wrt::Store {};
+    wrt::store_init(s,eng);
+    // join copies a branch result after the block. In skip one branch
+    // jumps past the assignment, so the destination must stay zero.
+    // saved and tee hold an older local value on the operand stack.
+    let bytes: u8[279] = [0,97,115,109,1,0,0,0,1,15,3,96,1,127,1,127,96,0,1,127,96,1,127,1,126,3,11,10,0,1,0,0,
+        0,0,0,0,2,0,5,3,1,0,17,7,50,7,4,106,111,105,110,0,3,4,115,107,105,112,0,4,5,115,97,118,
+        101,100,0,5,3,116,101,101,0,6,4,115,108,111,119,0,7,4,119,111,114,100,0,8,4,112,101,101,107,0,9,10,
+        181,1,10,4,0,32,0,11,4,0,63,0,11,12,0,32,0,4,64,16,1,15,11,65,5,11,32,1,2,127,2,64,
+        2,64,32,0,13,0,65,40,33,1,12,1,11,65,10,33,1,11,32,1,33,2,32,2,16,0,11,32,1,2,127,2,
+        64,2,64,32,0,13,0,65,40,33,1,12,1,11,65,10,33,1,32,1,33,2,11,32,2,16,0,11,19,1,2,127,
+        32,0,65,17,33,1,32,1,33,0,32,0,106,16,0,11,17,0,32,0,32,0,65,1,106,34,0,106,32,0,106,16,
+        0,11,19,1,2,127,65,42,33,1,32,0,16,2,26,32,1,33,2,32,2,11,22,0,32,0,16,0,66,126,62,2,
+        0,32,0,52,2,0,32,0,53,2,0,124,11,9,0,32,0,40,2,0,16,0,11];
+    let m = compile(eng,bytes);
+    let inst = instantiate(eng,s,m);
+    fn call(name: const u8[:], input: i32) -> wrt::RunOutcome {
+        let f,_ = wrt::store_instance_export(s,inst,name);
+        return wrt::invoke_func(eng,s,f.addr,[wtype::val_i32(input)]);
+    }
+    fn verify(name: const u8[:], input: i32, expected: i32) {
+        let out = call(name,input);
+        check(out.kind == wrt::OutcomeKind.Returned && s.last_results[out.results_start] == wtype::val_i32(expected),name);
+    }
+    verify("join",0,40);
+    verify("join",1,10);
+    verify("skip",0,0);
+    verify("skip",1,10);
+    verify("saved",9,26);
+    verify("tee",7,23);
+    verify("slow",1,42);
+    verify("slow",0,42);
+    // Unaligned store32 and both load32 extensions cross a sparse page.
+    let word = call("word",65535);
+    check(word.kind == wrt::OutcomeKind.Returned && s.last_results[word.results_start] == wtype::val_i64(4294967292),"word extensions");
+    let end: i32 = 17*65536;
+    check(call("word",end-3).err.trap_code == wtype::TrapCode.MemoryOutOfBounds,"store32 range");
+    verify("peek",end-4,0);
+    check(call("peek",end-3).err.trap_code == wtype::TrapCode.MemoryOutOfBounds,"load range");
+    for i in 3..10 { check(eng.fast_fns[i].entry >= 0,"checked register path"); }
+}
+
 fn register_results() {
     var pool = wdec::Module {};
     var eng = wrt::Engine { pool: pool, .. };
@@ -872,6 +918,7 @@ fn sparse_field_transfers() {
 }
 
 fn main() {
+    register_assignments();
     register_results();
     register_recovery();
     sparse_field_transfers();

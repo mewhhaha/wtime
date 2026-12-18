@@ -306,7 +306,7 @@ fn fast_compile_body(
 
     eng.fast_fns[g_bi].may_defer = false;
     let code_start = eng.fast_code.len;
-    let max_regs,uses_memory = fast_lower(eng,me,g_bi,total_locs,st.len2,body.insns_start,
+    let max_regs,uses_memory = fast_lower(eng,me,g_bi,total_locs,st.len1,st.len2,body.insns_start,
         body.insns_start+body.insns_len,false,call_patches);
     if max_regs < 0 {
         eng.fast_fns[g_bi].entry = -2;
@@ -357,12 +357,96 @@ fn fast_label_values(eng: Engine&, stack: const VSlot[:], target: LowerBlock) {
     }
 }
 
-fn fast_lower(eng: Engine&, me: ModuleEntry, g_bi: i64, total_locs: i64, nresults: i64,
+struct FastLocal {
+    reg: i64 = 0,
+    first: i64 = -1,
+    last: i64 = -1,
+    read: i64 = -1,
+}
+
+// A temporary whose sole read is get src / set dst can use dst from
+// its first definition. Work backwards so a chain uses its final slot.
+// Do not change any local visible to a resumed interpreter or loop exit.
+fn fast_local_plan(eng: const Engine&, count: i64, params: i64, start: i64, end: i64, region: bool) -> FastLocal[>..] {
+    var slots: FastLocal[>..] = [];
+    for i in count { slots.push(FastLocal { reg: i, .. }); }
+    if region { return slots; }
+    for ip in start..end {
+        let ins = eng.pool.insns[ip];
+        if ins.opcode == 0x03 { return slots; }
+        if ins.opcode < 0x20 || ins.opcode > 0x22 { continue; }
+        let r = ins.a;
+        if slots[r].first < 0 { slots[r].first = ip; }
+        slots[r].last = ip;
+        if ins.opcode != 0x21 && slots[r].read < 0 { slots[r].read = ip; }
+    }
+    var ip = end-1;
+    while ip > start {
+        ip -= 1;
+        let get = eng.pool.insns[ip];
+        if get.opcode != 0x20 || get.a < params { continue; }
+        let src = slots[get.a];
+        let set = eng.pool.insns[ip+1];
+        if set.opcode != 0x21 || src.read != ip || src.last != ip || src.first == ip { continue; }
+        let dst = slots[set.a].reg;
+        // Bound compile work per local. In straight-line code the set
+        // always executes. At a join a path could skip every definition,
+        // so both slots must still have matching initial zero values.
+        if ip-src.first > 256 { continue; }
+        let fresh = dst >= params && slots[dst].first >= ip+1;
+        var ends: i64 = 0;
+        var pos = ip;
+        while pos > src.first {
+            let item = eng.pool.insns[pos-1];
+            let op = item.opcode;
+            if op >= 0x20 && op <= 0x22 && slots[item.a].reg == dst { break; }
+            if op >= 0x02 && op <= 0x11 {
+                // A forward branch must land before the copy. Calls can
+                // expose the original frame, so never span a call.
+                if fresh && op == 0x0B { ends += 1; }
+                else if !fresh || op != 0x0C || item.a >= ends { break; }
+            }
+            pos -= 1;
+        }
+        if pos == src.first {
+            slots[get.a].reg = dst;
+            slots[dst].first = min(slots[dst].first,src.first);
+        }
+    }
+    return slots;
+}
+
+// Scalar producers can target a local directly when no older operand
+// needs its old value. A tee also leaves an alias on the operand stack.
+fn fast_result_slot(eng: const Engine&, slots: const FastLocal[:], stack: VSlot[>..]&,
+    blk: LowerBlock, ip: i64&, end: i64, next_temp: i64&, max_regs: i64&) -> i64 {
+    ip += 1;
+    if ip < end {
+        let ins = eng.pool.insns[ip];
+        if ins.opcode == 0x21 || ins.opcode == 0x22 {
+            let dst = slots[ins.a].reg;
+            if !fast_has_local_alias(stack,dst) {
+                if ins.opcode == 0x22 { stack.push(VSlot { kind: VK_LOCAL, reg: dst, .. }); }
+                else if stack.len == blk.stack_base { next_temp = blk.temp_base; }
+                ip += 1;
+                return dst;
+            }
+        }
+    }
+    let dst = next_temp;
+    next_temp += 1;
+    max_regs = max(max_regs,next_temp);
+    stack.push(VSlot { kind: VK_TEMP, reg: dst, .. });
+    return dst;
+}
+
+fn fast_lower(eng: Engine&, me: ModuleEntry, g_bi: i64, total_locs: i64, params: i64, nresults: i64,
     ins_start: i64, ins_end: i64, region: bool, call_patches: CallPatch[>..]&) -> i64,bool {
     var uses_memory = false;
     let code_start = eng.fast_code.len;
     var vstack: VSlot[>..] = [];
     var blocks: LowerBlock[>..] = [];
+    let slots = fast_local_plan(eng,total_locs,params,ins_start,ins_end,region);
     var next_temp = total_locs;
     var max_regs = total_locs;
 
@@ -607,10 +691,11 @@ fn fast_lower(eng: Engine&, me: ModuleEntry, g_bi: i64, total_locs: i64, nresult
             var consumed: i64 = 0;
             if cst.len2 > 0 {
                 if ip+cst.len2 < ins_end {
-                    let first = eng.pool.insns[ip+cst.len2].a as i64;
+                    let last = eng.pool.insns[ip+cst.len2];
+                    let first = if last.opcode == 0x21 { slots[last.a].reg } else { -1 };
                     for k in cst.len2 {
                         let set = eng.pool.insns[ip+cst.len2-k];
-                        if set.opcode != 0x21 || set.a != first+k || fast_has_local_alias(vstack,first+k) { break; }
+                        if set.opcode != 0x21 || slots[set.a].reg != first+k || fast_has_local_alias(vstack,first+k) { break; }
                         consumed += 1;
                     }
                     if consumed == cst.len2 { dst_r = first; }
@@ -695,17 +780,16 @@ fn fast_lower(eng: Engine&, me: ModuleEntry, g_bi: i64, total_locs: i64, nresult
             let cr = fast_materialize(eng, cond, next_temp, max_regs);
             let r1 = fast_materialize(eng, v1, next_temp, max_regs);
             let r2 = fast_materialize(eng, v2, next_temp, max_regs);
-            let dst = next_temp; next_temp += 1; if next_temp > max_regs { max_regs = next_temp; }
+            let dst = fast_result_slot(eng,slots,vstack,blocks[cur_b],ip,ins_end,next_temp,max_regs);
             eng.fast_code.push(fpack(FOP_SELECT, dst, r1, cr, r2));
-            vstack.push(VSlot { kind: VK_TEMP, reg: dst, .. });
-            ip += 1;
         } else if op == 0x20 {
-            // local.get (zero instructions emitted!)
+            // The producer already wrote this copy's destination.
+            if slots[ins.a].reg != ins.a { ip += 2; continue; }
             vstack.push(VSlot { kind: VK_LOCAL, reg: ins.a as i64, .. });
             ip += 1;
         } else if op == 0x21 {
             // local.set
-            let dst = ins.a as i64;
+            let dst = slots[ins.a].reg;
             let sv = vstack.pop();
             fast_preserve_local(eng, vstack, dst, next_temp, max_regs);
             fast_emit_store_to(eng, dst, sv);
@@ -715,7 +799,7 @@ fn fast_lower(eng: Engine&, me: ModuleEntry, g_bi: i64, total_locs: i64, nresult
             ip += 1;
         } else if op == 0x22 {
             // local.tee
-            let dst = ins.a as i64;
+            let dst = slots[ins.a].reg;
             let sv = vstack.pop();
             fast_preserve_local(eng, vstack, dst, next_temp, max_regs);
             fast_emit_store_to(eng, dst, sv);
@@ -725,17 +809,14 @@ fn fast_lower(eng: Engine&, me: ModuleEntry, g_bi: i64, total_locs: i64, nresult
             if !fast_global_supported(eng,me,ins.a) { ok_all = false; break; }
             if op == 0x23 {
                 // Capture the value now, even across a later set or call.
-                let dst = next_temp;
-                next_temp += 1;
-                if next_temp > max_regs { max_regs = next_temp; }
+                let dst = fast_result_slot(eng,slots,vstack,blocks[cur_b],ip,ins_end,next_temp,max_regs);
                 eng.fast_code.push(fpack(FOP_GLOBAL_GET,dst,0,0,ins.a));
-                vstack.push(VSlot { kind: VK_TEMP, reg: dst, .. });
             } else {
                 let src = fast_materialize(eng,vstack.pop(),next_temp,max_regs);
                 eng.fast_code.push(fpack(FOP_GLOBAL_SET,src,0,0,ins.a));
                 if vstack.len == blocks[cur_b].stack_base { next_temp = blocks[cur_b].temp_base; }
+                ip += 1;
             }
-            ip += 1;
         } else if op == 0x41 {
             vstack.push(VSlot { kind: VK_CONST, imm: ins.a as u64, .. });
             ip += 1;
@@ -760,7 +841,7 @@ fn fast_lower(eng: Engine&, me: ModuleEntry, g_bi: i64, total_locs: i64, nresult
             // Peephole: `i32.load(addr)` (off=0) + `i32.add` + `local.set acc` (or `acc` already on stack)
             if op == 0x28 && has_off == 0 && vstack.len > blocks[cur_b].stack_base
                 && ip + 2 < ins_end && eng.pool.insns[ip + 1].opcode == 0x6A && eng.pool.insns[ip + 2].opcode == 0x21 {
-                let acc_dst = eng.pool.insns[ip + 2].a as i64;
+                let acc_dst = slots[eng.pool.insns[ip + 2].a].reg;
                 let acc_src_v = vstack.pop();
                 if !fast_has_local_alias(vstack, acc_dst) {
                     let acc_src_r = fast_materialize(eng, acc_src_v, next_temp, max_regs);
@@ -773,18 +854,7 @@ fn fast_lower(eng: Engine&, me: ModuleEntry, g_bi: i64, total_locs: i64, nresult
                 }
             }
 
-            var dst: i64 = -1;
-            var consumed_set = false;
-            if ip + 1 < ins_end && eng.pool.insns[ip + 1].opcode == 0x21 {
-                let ldst = eng.pool.insns[ip + 1].a as i64;
-                if !fast_has_local_alias(vstack, ldst) {
-                    dst = ldst;
-                    consumed_set = true;
-                }
-            }
-            if dst < 0 {
-                dst = next_temp; next_temp += 1; if next_temp > max_regs { max_regs = next_temp; }
-            }
+            let dst = fast_result_slot(eng,slots,vstack,blocks[cur_b],ip,ins_end,next_temp,max_regs);
             if op == 0x28 || op == 0x2A {
                 // Keep every instruction as a valid branch target. The high
                 // bits of c on the first load count adjacent extra words.
@@ -803,12 +873,6 @@ fn fast_lower(eng: Engine&, me: ModuleEntry, g_bi: i64, total_locs: i64, nresult
                 let sub = (op - 0x2C) as i64;
                 eng.fast_code.push(fpack(FOP_LOAD_SUB_MEM0, dst, ar, sub | (has_off << 4), off_ci));
             }
-            if !consumed_set {
-                vstack.push(VSlot { kind: VK_TEMP, reg: dst, .. });
-            } else if vstack.len == blocks[cur_b].stack_base {
-                next_temp = blocks[cur_b].temp_base;
-            }
-            ip += if consumed_set { 2 } else { 1 };
         } else if op >= 0x36 && op <= 0x3E {
             uses_memory = true;
             // Memory 0 stores
@@ -841,10 +905,8 @@ fn fast_lower(eng: Engine&, me: ModuleEntry, g_bi: i64, total_locs: i64, nresult
             if sub == 0 {
                 let lv = vstack.pop();
                 let lr = fast_materialize(eng, lv, next_temp, max_regs);
-                let dst = next_temp; next_temp += 1; if next_temp > max_regs { max_regs = next_temp; }
+                let dst = fast_result_slot(eng,slots,vstack,blocks[cur_b],ip,ins_end,next_temp,max_regs);
                 eng.fast_code.push(fpack(if is64 { FOP_CMP_I64 } else { FOP_CMP_I32 }, dst, lr, 0, 0));
-                vstack.push(VSlot { kind: VK_TEMP, reg: dst, .. });
-                ip += 1;
             } else {
                 let rv = vstack.pop();
                 let lv = vstack.pop();
@@ -993,10 +1055,8 @@ fn fast_lower(eng: Engine&, me: ModuleEntry, g_bi: i64, total_locs: i64, nresult
                 // General comparison
                 let lr = fast_materialize(eng, lv, next_temp, max_regs);
                 let rr = fast_materialize(eng, rv, next_temp, max_regs);
-                let dst = next_temp; next_temp += 1; if next_temp > max_regs { max_regs = next_temp; }
+                let dst = fast_result_slot(eng,slots,vstack,blocks[cur_b],ip,ins_end,next_temp,max_regs);
                 eng.fast_code.push(fpack(if is64 { FOP_CMP_I64 } else { FOP_CMP_I32 }, dst, lr, rr, sub));
-                vstack.push(VSlot { kind: VK_TEMP, reg: dst, .. });
-                ip += 1;
             }
         } else if (op >= 0x6A && op <= 0x78) || (op >= 0x7C && op <= 0x8A) {
             // Integer binary ops (with immediate fusion & destination steering!)
@@ -1021,38 +1081,19 @@ fn fast_lower(eng: Engine&, me: ModuleEntry, g_bi: i64, total_locs: i64, nresult
                 continue;
             }
 
-            // Steer destination straight into immediately following `local.set` if safe
-            var dst: i64 = -1;
-            var consumed_set = false;
-            if ip + 1 < ins_end && eng.pool.insns[ip + 1].opcode == 0x21 {
-                let ldst = eng.pool.insns[ip + 1].a as i64;
-                if !fast_has_local_alias(vstack, ldst) {
-                    dst = ldst;
-                    consumed_set = true;
-                }
-            }
-            if dst < 0 {
-                dst = next_temp; next_temp += 1; if next_temp > max_regs { max_regs = next_temp; }
-            }
-
-            // Immediate add/sub fusion
-            var emitted = false;
-            if (k == 0 || k == 1) && rv.kind == VK_CONST {
-                let sv: i64 = if is64 { rv.imm as! i64 } else { (rv.imm as! i32) as i64 };
-                if fits_s20(sv) {
-                    let lr = fast_materialize(eng, lv, next_temp, max_regs);
-                    let fop: u8 = if is64 {
-                        if k == 0 { FOP_ADD_I64_IMM } else { FOP_SUB_I64_IMM }
-                    } else {
-                        if k == 0 { FOP_ADD_I32_IMM } else { FOP_SUB_I32_IMM }
-                    };
-                    eng.fast_code.push(fpack(fop, dst, lr, 0, sv));
-                    emitted = true;
-                }
-            }
-            if !emitted {
-                let lr = fast_materialize(eng, lv, next_temp, max_regs);
-                let rr = fast_materialize(eng, rv, next_temp, max_regs);
+            let sv: i64 = if is64 { rv.imm as! i64 } else { (rv.imm as! i32) as i64 };
+            let immediate = (k == 0 || k == 1) && rv.kind == VK_CONST && fits_s20(sv);
+            let lr = fast_materialize(eng, lv, next_temp, max_regs);
+            let rr = if immediate { 0 } else { fast_materialize(eng, rv, next_temp, max_regs) };
+            let dst = fast_result_slot(eng,slots,vstack,blocks[cur_b],ip,ins_end,next_temp,max_regs);
+            if immediate {
+                let fop: u8 = if is64 {
+                    if k == 0 { FOP_ADD_I64_IMM } else { FOP_SUB_I64_IMM }
+                } else {
+                    if k == 0 { FOP_ADD_I32_IMM } else { FOP_SUB_I32_IMM }
+                };
+                eng.fast_code.push(fpack(fop, dst, lr, 0, sv));
+            } else {
                 if k == 0 { eng.fast_code.push(fpack(if is64 { FOP_ADD_I64 } else { FOP_ADD_I32 }, dst, lr, rr, 0)); }
                 else if k == 1 { eng.fast_code.push(fpack(if is64 { FOP_SUB_I64 } else { FOP_SUB_I32 }, dst, lr, rr, 0)); }
                 else if k == 2 { eng.fast_code.push(fpack(if is64 { FOP_MUL_I64 } else { FOP_MUL_I32 }, dst, lr, rr, 0)); }
@@ -1066,26 +1107,18 @@ fn fast_lower(eng: Engine&, me: ModuleEntry, g_bi: i64, total_locs: i64, nresult
                 else if k == 13 { eng.fast_code.push(fpack(if is64 { FOP_BIT_I64 } else { FOP_BIT_I32 }, dst, lr, rr, 3)); }
                 else { eng.fast_code.push(fpack(if is64 { FOP_BIT_I64 } else { FOP_BIT_I32 }, dst, lr, rr, 4)); }
             }
-            if !consumed_set {
-                vstack.push(VSlot { kind: VK_TEMP, reg: dst, .. });
-            } else if vstack.len == blocks[cur_b].stack_base {
-                next_temp = blocks[cur_b].temp_base;
-            }
-            ip += if consumed_set { 2 } else { 1 };
         } else if op == 0x67 || op == 0x68 || op == 0x69 || op == 0x79 || op == 0x7A || op == 0x7B {
             let is64 = op >= 0x79;
             let sub: i64 = if is64 { (op - 0x79) as i64 } else { (op - 0x67) as i64 };
             let lv = vstack.pop();
             let lr = fast_materialize(eng, lv, next_temp, max_regs);
-            let dst = next_temp; next_temp += 1; if next_temp > max_regs { max_regs = next_temp; }
+            let dst = fast_result_slot(eng,slots,vstack,blocks[cur_b],ip,ins_end,next_temp,max_regs);
             eng.fast_code.push(fpack(if is64 { FOP_BIT_I64 } else { FOP_BIT_I32 }, dst, lr, 0, sub));
-            vstack.push(VSlot { kind: VK_TEMP, reg: dst, .. });
-            ip += 1;
         } else if op == 0xA7 || op == 0xAC || op == 0xAD || (op >= 0xC0 && op <= 0xC4) {
             // Integer conversions & sign extensions
             let lv = vstack.pop();
             let lr = fast_materialize(eng, lv, next_temp, max_regs);
-            let dst = next_temp; next_temp += 1; if next_temp > max_regs { max_regs = next_temp; }
+            let dst = fast_result_slot(eng,slots,vstack,blocks[cur_b],ip,ins_end,next_temp,max_regs);
             var sub: i64 = 0;
             if op == 0xA7 { sub = 0; }      // i32.wrap_i64
             else if op == 0xAC { sub = 1; } // i64.extend_i32_s
@@ -1096,8 +1129,6 @@ fn fast_lower(eng: Engine&, me: ModuleEntry, g_bi: i64, total_locs: i64, nresult
             else if op == 0xC3 { sub = 6; } // i64.extend16_s
             else { sub = 7; }               // i64.extend32_s
             eng.fast_code.push(fpack(FOP_CONV, dst, lr, 0, sub));
-            vstack.push(VSlot { kind: VK_TEMP, reg: dst, .. });
-            ip += 1;
         } else {
             // Unsupported op (floats, SIMD, GC, exceptions, table mutation, etc.) -> fall back cleanly
             ok_all = false;
@@ -1422,7 +1453,7 @@ fn fast_compile_loop(eng: Engine&, frame: CallFrame, bi: i64, start: i64, end: i
     let entry = eng.fast_code.len;
     let mark = eng.fast_consts.len;
     var calls: CallPatch[>..] = [];
-    let n,uses_memory = fast_lower(eng,eng.modules[frame.mod_id],-1,frame.locals_count,0,start+1,end+1,true,calls);
+    let n,uses_memory = fast_lower(eng,eng.modules[frame.mod_id],-1,frame.locals_count,0,0,start+1,end+1,true,calls);
     if n < 0 {
         eng.fast_consts.resize(mark,0);
         return FastLoop {};
@@ -2160,8 +2191,8 @@ fn fast_exec_loop(eng: Engine&, s: Store&, inst_id: i64, g_bi: i64, cursor: Fast
                         continue;
                     }
                 }
-                let v,err = mem_load_u32(s,0,ea);
-                if !wtype::err_is_ok(err) { return fast_trap(eng,s,trace_inst,ip,csp,err); }
+                let v,ok = mem_try_load_u32(s,0,ea);
+                if !ok { return fast_trap(eng,s,trace_inst,ip,csp,mem_bounds_error()); }
                 regs[fp+a] = v as u64;
             },
             49 => {
@@ -2185,6 +2216,12 @@ fn fast_exec_loop(eng: Engine&, s: Store&, inst_id: i64, g_bi: i64, cursor: Fast
                     if sum < ea { return fast_trap(eng, s, trace_inst, ip, csp, wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "address overflow")); }
                     ea = sum;
                 }
+                if sub >= 8 {
+                    let v,ok = mem_try_load_u32(s,0,ea);
+                    if !ok { return fast_trap(eng,s,trace_inst,ip,csp,mem_bounds_error()); }
+                    regs[fp+a] = if sub == 8 { ((v as! i32) as! i64) as! u64 } else { v as u64 };
+                    continue;
+                }
                 var te = wtype::err_ok();
                 var rv: u64 = 0;
                 if sub == 0 { let v, e = mem_load_u8(s, 0, ea); te = e; rv = ((v as! i8) as! i32 as! u32) as u64; }
@@ -2194,9 +2231,7 @@ fn fast_exec_loop(eng: Engine&, s: Store&, inst_id: i64, g_bi: i64, cursor: Fast
                 else if sub == 4 { let v, e = mem_load_u8(s, 0, ea); te = e; rv = ((v as! i8) as! i64) as! u64; }
                 else if sub == 5 { let v, e = mem_load_u8(s, 0, ea); te = e; rv = v as u64; }
                 else if sub == 6 { let v, e = mem_load_u16(s, 0, ea); te = e; rv = ((v as! i16) as! i64) as! u64; }
-                else if sub == 7 { let v, e = mem_load_u16(s, 0, ea); te = e; rv = v as u64; }
-                else if sub == 8 { let v, e = mem_load_u32(s, 0, ea); te = e; rv = ((v as! i32) as! i64) as! u64; }
-                else { let v, e = mem_load_u32(s, 0, ea); te = e; rv = v as u64; }
+                else { let v, e = mem_load_u16(s, 0, ea); te = e; rv = v as u64; }
                 if !wtype::err_is_ok(te) { return fast_trap(eng, s, trace_inst, ip, csp, te); }
                 regs[fp + a] = rv;
             },
@@ -2208,8 +2243,8 @@ fn fast_exec_loop(eng: Engine&, s: Store&, inst_id: i64, g_bi: i64, cursor: Fast
                     if sum < ea { return fast_trap(eng, s, trace_inst, ip, csp, wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "address overflow")); }
                     ea = sum;
                 }
-                let err = mem_store_u32(s,0,ea,regs[fp+b] as! u32);
-                if !wtype::err_is_ok(err) { return fast_trap(eng,s,trace_inst,ip,csp,err); }
+                let ok = mem_try_store_u32(s,0,ea,regs[fp+b] as! u32);
+                if !ok { return fast_trap(eng,s,trace_inst,ip,csp,mem_bounds_error()); }
             },
             52 => {
                 // FOP_STORE_I64_MEM0
@@ -2231,10 +2266,11 @@ fn fast_exec_loop(eng: Engine&, s: Store&, inst_id: i64, g_bi: i64, cursor: Fast
                     ea = sum;
                 }
                 let v = regs[fp + b];
-                var te = wtype::err_ok();
-                if sub == 0 { te = mem_store_u8(s, 0, ea, v as! u8); }
-                else if sub == 1 { te = mem_store_u16(s, 0, ea, v as! u16); }
-                else { te = mem_store_u32(s, 0, ea, v as! u32); }
+                if sub >= 2 {
+                    if !mem_try_store_u32(s,0,ea,v as! u32) { return fast_trap(eng,s,trace_inst,ip,csp,mem_bounds_error()); }
+                    continue;
+                }
+                let te = if sub == 0 { mem_store_u8(s,0,ea,v as! u8) } else { mem_store_u16(s,0,ea,v as! u16) };
                 if !wtype::err_is_ok(te) { return fast_trap(eng, s, trace_inst, ip, csp, te); }
             },
             54 => {
@@ -2291,14 +2327,14 @@ fn fast_exec_loop(eng: Engine&, s: Store&, inst_id: i64, g_bi: i64, cursor: Fast
             61 => {
                 // FOP_ADD_I32_STORE_MEM0: mem0[a] = (c + b) as u32
                 let ea: u64 = if mem0_is64 { regs[fp + a] } else { regs[fp + a] & 0xFFFFFFFF };
-                let err = mem_store_u32(s,0,ea,(regs[fp+c] as! u32)+(regs[fp+b] as! u32));
-                if !wtype::err_is_ok(err) { return fast_trap(eng,s,trace_inst,ip,csp,err); }
+                let ok = mem_try_store_u32(s,0,ea,(regs[fp+c] as! u32)+(regs[fp+b] as! u32));
+                if !ok { return fast_trap(eng,s,trace_inst,ip,csp,mem_bounds_error()); }
             },
             62 => {
                 // FOP_LOAD_I32_ADD_MEM0: regs[a] = regs[c] + mem0[b]
                 let ea: u64 = if mem0_is64 { regs[fp + b] } else { regs[fp + b] & 0xFFFFFFFF };
-                let v,err = mem_load_u32(s,0,ea);
-                if !wtype::err_is_ok(err) { return fast_trap(eng,s,trace_inst,ip,csp,err); }
+                let v,ok = mem_try_load_u32(s,0,ea);
+                if !ok { return fast_trap(eng,s,trace_inst,ip,csp,mem_bounds_error()); }
                 regs[fp+a] = ((regs[fp+c] as! u32)+v) as u64;
             },
             63 => {
@@ -2340,8 +2376,8 @@ fn fast_exec_loop(eng: Engine&, s: Store&, inst_id: i64, g_bi: i64, cursor: Fast
                     regs[fp + a] = idx as u64;
                 } else {
                     let ea: u64 = if mem0_is64 { regs[fp + a] } else { idx as u64 };
-                    let err = mem_store_u32(s,0,ea,idx+bv);
-                    if !wtype::err_is_ok(err) { return fast_trap(eng,s,trace_inst,ip,csp,err); }
+                    let ok = mem_try_store_u32(s,0,ea,idx+bv);
+                    if !ok { return fast_trap(eng,s,trace_inst,ip,csp,mem_bounds_error()); }
                     idx += 4;
                     regs[fp + a] = idx as u64;
                     if idx < bound { ip -= 1; }
@@ -2365,8 +2401,8 @@ fn fast_exec_loop(eng: Engine&, s: Store&, inst_id: i64, g_bi: i64, cursor: Fast
                     regs[fp + b] = idx as u64;
                 } else {
                     let ea: u64 = if mem0_is64 { regs[fp + b] } else { idx as u64 };
-                    let v,err = mem_load_u32(s,0,ea);
-                    if !wtype::err_is_ok(err) { return fast_trap(eng,s,trace_inst,ip,csp,err); }
+                    let v,ok = mem_try_load_u32(s,0,ea);
+                    if !ok { return fast_trap(eng,s,trace_inst,ip,csp,mem_bounds_error()); }
                     sum += v;
                     idx += 4;
                     regs[fp + a] = sum as u64;

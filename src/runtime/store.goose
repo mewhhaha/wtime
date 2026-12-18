@@ -1244,33 +1244,45 @@ fn write_chunk_u32(s: Store&, p: i64, v: u32) {
 }
 
 fn mem_load_u32(s: const Store&, mem_addr: u32, ea: u64) -> u32, wtype::Error {
+    let v,ok = mem_try_load_u32(s,mem_addr,ea);
+    if !ok { return 0,mem_bounds_error(); }
+    return v,wtype::err_ok();
+}
+
+// A checked word access can fail only on its range check. Keep the
+// diagnostic off the register interpreter's successful path.
+fn mem_bounds_error() -> wtype::Error {
+    return wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds");
+}
+
+fn mem_try_load_u32(s: const Store&, mem_addr: u32, ea: u64) -> u32, bool {
     if !mem_check_range(s, mem_addr, ea, 4) {
-        return 0, wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds");
+        return 0, false;
     }
     if mem_addr == 0 && s.mems[0].is_flat0 {
         let wi = (ea >> 2) as i64;
         let rem = (ea & 3) as u32;
         if rem == 0 {
-            return s.fast_mem0[wi], wtype::err_ok();
+            return s.fast_mem0[wi], true;
         }
         let sh = rem * 8;
         let lo = s.fast_mem0[wi] >> sh;
         let hi = s.fast_mem0[wi + 1] << (32 - sh);
-        return lo | hi, wtype::err_ok();
+        return lo | hi, true;
     }
     let cidx = ea >> MEM_CHUNK_SHIFT;
     let coff = (ea & 0xFFFF) as i64;
     if coff <= 65532 && s.mems[mem_addr].view_base == 0 {
         let base = mem_find_chunk(s, mem_addr, cidx);
-        if base < 0 { return 0, wtype::err_ok(); }
+        if base < 0 { return 0, true; }
         let p = base + coff;
-        return binary::u32le(s.mem_chunks,p), wtype::err_ok();
+        return binary::u32le(s.mem_chunks,p), true;
     }
     var v: u32 = 0;
     for i in 4 {
         v |= (mem_read_u8(s, mem_addr, ea + (i as u64)) as u32) << ((i * 8) as u32);
     }
-    return v, wtype::err_ok();
+    return v, true;
 }
 
 fn mem_load_u64(s: const Store&, mem_addr: u32, ea: u64) -> u64, wtype::Error {
@@ -1311,36 +1323,41 @@ fn mem_store_u16(s: Store&, mem_addr: u32, ea: u64, v: u16) -> wtype::Error {
 }
 
 fn mem_store_u32(s: Store&, mem_addr: u32, ea: u64, v: u32) -> wtype::Error {
+    if !mem_try_store_u32(s,mem_addr,ea,v) { return mem_bounds_error(); }
+    return wtype::err_ok();
+}
+
+fn mem_try_store_u32(s: Store&, mem_addr: u32, ea: u64, v: u32) -> bool {
     if !mem_check_range(s, mem_addr, ea, 4) {
-        return wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds");
+        return false;
     }
     if mem_addr == 0 && s.mems[0].is_flat0 {
         let wi = (ea >> 2) as i64;
         let rem = (ea & 3) as u32;
         if rem == 0 {
             s.fast_mem0[wi] = v;
-            return wtype::err_ok();
+            return true;
         }
         let sh = rem * 8;
         let inv = 32 - sh;
         let lo_mask = ((1 as u32) << sh) - 1;
         s.fast_mem0[wi] = (s.fast_mem0[wi] & lo_mask) | (v << sh);
         s.fast_mem0[wi + 1] = (s.fast_mem0[wi + 1] & ~lo_mask) | (v >> inv);
-        return wtype::err_ok();
+        return true;
     }
     let cidx = ea >> MEM_CHUNK_SHIFT;
     let coff = (ea & 0xFFFF) as i64;
     if coff <= 65532 && s.mems[mem_addr].view_base == 0 {
         let base = if v == 0 { mem_find_chunk(s,mem_addr,cidx) } else { mem_ensure_chunk(s,mem_addr,cidx) };
-        if base < 0 { return wtype::err_ok(); }
+        if base < 0 { return true; }
         let p = base + coff;
         write_chunk_u32(s,p,v);
-        return wtype::err_ok();
+        return true;
     }
     for i in 4 {
         mem_write_u8(s, mem_addr, ea + (i as u64), (v >> ((i * 8) as u32)) as! u8);
     }
-    return wtype::err_ok();
+    return true;
 }
 
 fn mem_store_u64(s: Store&, mem_addr: u32, ea: u64, v: u64) -> wtype::Error {
