@@ -41,9 +41,27 @@ fn x64_div_rem_u32_const(a: X64Asm&, num: u8, tmp: u8, d: u64, rem: bool) {
     }
 }
 
+// For 2^k-1, a shift and subtraction shorten the dependency chain
+// without using the multiply unit. Keep IMUL if preserving the original
+// value would require allocating a register. Both forms wrap at 32 bits.
+fn x64_mul_i32_const(a: X64Asm&, dst: u8, src: u8, factor: u32, scratch: u8) {
+    let original = if src == dst { scratch } else { src };
+    if original != dst && factor >= 7 && factor <= 0x7FFFFFFF && (factor & (factor+1)) == 0 {
+        var shift: u8 = 3;
+        while (factor >> (shift as u32)) != 0 { shift += 1; }
+        if dst == src { x64_mov_rr(a, false, scratch, src); }
+        else { x64_mov_rr(a, false, dst, src); }
+        x64_shift_imm(a, false, 4, dst, shift);
+        x64_sub_rr(a, false, dst, original);
+    } else { x64_imul_rri(a, false, dst, src, factor as! i32); }
+}
+
+fn numeric_float_opcode(k: u16) -> u8 {
+    return if k == 0 { 0x58 } else if k == 1 { 0x5C } else if k == 2 { 0x59 } else { 0x5E };
+}
+
 fn numeric_float_op(a: X64Asm&, prefix: u8, k: u16, dst: u8, src: u8) {
-    let opcode: u8 = if k == 0 { 0x58 } else if k == 1 { 0x5C } else if k == 2 { 0x59 } else { 0x5E };
-    x64_sse_op(a, prefix, opcode, dst, src);
+    x64_sse_op(a, prefix, numeric_float_opcode(k), dst, src);
 }
 
 // Accept register-call arguments or an XMM-only inline site. Compute the
@@ -74,7 +92,7 @@ fn numeric_expression(a: X64Asm&, code: const wdec::Instruction[:], arity: i64,
             if next == 0x6C || div {
                 let num = gp[top-1];
                 if div { x64_div_rem_u32_const(a, num, RCX, ins.a as u64, next == 0x70); }
-                else { x64_imul_rri(a, false, num, num, ins.a as! i32); }
+                else { x64_mul_i32_const(a, num, num, ins.a, if arity <= 2 { RCX } else { num }); }
                 if top+1 > peak { peak = top+1; }
                 i += 1;
                 continue;

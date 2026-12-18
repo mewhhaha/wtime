@@ -549,6 +549,22 @@ def check_constant_division(args, root, driver):
     for n in (0, 1, 7, 31, 0x7fffffff, 0x80000000, limit-1, limit):
         cases.append(("mix", n, (((n // 3) * 79 + limit % 7) ^ (n % 10)) & limit))
         cases.append(("third", n, (n // 7) ^ 1234567))
+    # Keep a third argument live while multiplying and exercise both
+    # sides of the wrap boundary in a two-argument inlined helper.
+    for factor in (7, 31, 127, 0x7fffffff, 0xffffffff):
+        functions.append(f"""
+          (func $mul{factor} (param i32 i32) (result i32)
+            local.get 0 local.get 1 i32.const {factor} i32.mul i32.xor)
+          (func $keep{factor} (param i32 i32 i32) (result i32)
+            local.get 0 i32.const {factor} i32.mul local.get 2 i32.add)
+          (func (export "mul{factor}") (param i32) (result i32)
+            i32.const 41 local.get 0 call $mul{factor})
+          (func (export "keep{factor}") (param i32) (result i32)
+            local.get 0 i32.const 0 i32.const 41 call $keep{factor})
+        """)
+        for n in (0, 1, limit // factor, limit // factor + 1, 0x80000000, limit):
+            cases.append((f"mul{factor}", n, (n * factor ^ 41) & limit))
+            cases.append((f"keep{factor}", n, (n * factor + 41) & limit))
     # The value below the call must survive argument setup. A lazy read of
     # the destination must still see its previous value, even on overflow.
     functions.append("""
@@ -593,7 +609,7 @@ def check_constant_division(args, root, driver):
         assert not re.search(r"\bdiv[lq]?\s", asm), jobs
         # The multiply by 79 must appear in both the leaf and its caller.
         assert len(re.findall(r"\bimull?\s+\$0x4f,", asm)) == 2, jobs
-    print(f"Matched {len(cases)} constant division and remainder cases per mode")
+    print(f"Matched {len(cases)} integer arithmetic cases per mode")
 
 
 def check_copy_forwarding(args, root, driver):
@@ -661,10 +677,10 @@ def check_copy_forwarding(args, root, driver):
 def check_float_fields(args, root, driver):
     # Compare complete memory after successful, overlapping and trapping
     # updates. A destination trap must leave the preceding stores visible.
-    for width, shared in ((32, False), (64, False), (32, True)):
+    for width, limits in ((32, "1"), (32, "1 1"), (64, "1"), (32, "1 1 shared")):
+        shared = "shared" in limits
         w = f"i{width}"
         cast = "(local.get 0)" if width == 32 else "(i64.extend_i32_u (local.get 0))"
-        limits = "1 1 shared" if shared else "1"
         functions = [f"""
           (memory (export "memory") {w} {limits})
           (func $len (param f64 f64) (result f64)
@@ -677,7 +693,7 @@ def check_float_fields(args, root, driver):
         # Include dirty lanes whose values differ from memory, a single-lane
         # write and a call that needs a spare XMM register below its inputs.
         for name, delta, size, before in (
-            ("same", 0, 32, stores), ("forward", 7, 32, stores), ("back", -5, 32, stores),
+            ("same", 0, 32, stores), ("forward", 7, 32, stores), ("next", 32, 32, stores), ("back", -5, 32, stores),
             ("two", 7, 16, stores), ("short", 16, 16, stores), ("tail", 32, 48, stores), ("dirty", 32, 32, ""),
             ("split", 32, 32, "local.get $x f64.const 2 f64.mul local.set $x " + stores),
             ("live", 0, 0, "local.get $v local.get $x local.get $y local.get $u call $mix f64.add local.set $v"),
@@ -709,14 +725,14 @@ def check_float_fields(args, root, driver):
                 {w}.const 528 local.get $z f64.store
                 {w}.const 536 local.get $v f64.store)
             """)
-            commands.extend(f"{name} {p:x}\n" for p in (0, 129, 65472, 65504, 65505, 65521, 0xffffffff, 129))
+            commands.extend(f"{name} {p:x}\n" for p in (0, 129, 65472, 65473, 65504, 65505, 65521, 0xffffffff, 129))
         wat, wasm = root / "fields.wat", root / "fields.wasm"
         wat.write_text("(module" + "".join(functions) + "(func)" * 16 + ")")
         subprocess.run(["wat2wasm", "--enable-all", wat, "-o", wasm], check=True)
         with wasm.open("ab") as stream:
             stream.write(sec(0, bytes(131072)))
         for mode, jobs in (("bootstrap", 1), ("serial", 1), ("parallel", 2), ("native", 4)):
-            lib = root / f"fields-{width}-{shared}-{mode}.so"
+            lib = root / f"fields-{width}-{limits.replace(' ', '-')}-{mode}.so"
             tool = args.bootstrap if mode == "bootstrap" else args.compiler
             cpu = "native" if mode == "native" else "generic"
             subprocess.run([tool, wasm, "--backend", "x64", "--cdylib", "--jobs", str(jobs),

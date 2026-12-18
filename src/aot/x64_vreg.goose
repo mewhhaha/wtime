@@ -6287,7 +6287,8 @@ fn vs_step(
                 if sh < 0 && (!w64 || vs_fits_i32(v)) {
                     let sr, sown = vs_vval_to_readonly(a, vs, offsets, lhs, w64);
                     let dst = if sown && vs.gp_cache[sr] < 0 { sr } else { vs_alloc_reg(a, vs, offsets, vs_reg_bit(sr)) };
-                    x64_imul_rri(a, w64, dst, sr, v as! i32);
+                    if w64 { x64_imul_rri(a, true, dst, sr, v as! i32); }
+                    else { x64_mul_i32_const(a, dst, sr, v as u32, sr); }
                     if sown && sr != dst { vs_free_reg(vs, sr); }
                     vs.stack.push(VVal { kind: VK_REG, reg: dst, .. });
                     return true, ip + 1;

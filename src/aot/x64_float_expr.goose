@@ -13,6 +13,7 @@ import aot.x64_vreg;
 struct FloatSums {
     exit_ip: i64 = -1,
     count: i64 = 0,
+    checked_reserve: u16 = 0,
     cached_call: i64 = -1,
     next_ip: i64 = -1,
     field_count: i64 = 0,
@@ -210,7 +211,19 @@ fn x64_float_fields(a: X64Asm&, vs: X64VState&, m: const wdec::Module&, bi: i64,
     vs_vcache_flush_clear(a, vs, offsets);
     vs_gpcache_evict_reg(a, vs, offsets, RAX);
     x64_mov_rr(a, memory64, RAX, base_reg);
-    vs_check_mem0_bounds(a, vs, offsets, memory64, 0, (n as u64)*8, RAX, addr, 0, bounds);
+    let span = (n as u64)*8;
+    let limits = m.memories[0].limits;
+    let fixed = !memory64 && limits.has_max && limits.max == limits.min &&
+                vs.min_mem0_bytes >= span && vs.min_mem0_bytes <= 0x7FFFFFFF;
+    if fixed {
+        // This private memory cannot grow. Compare the entire field group
+        // with its last legal start address and retain the proof for stores.
+        if vs.bound_val[base] < span {
+            x64_cmp_ri(a, true, RAX, (vs.min_mem0_bytes-span) as i32);
+            x64_jcc(a, CC_A, bounds);
+            vs_bound_record(vs, base, span);
+        }
+    } else { vs_check_mem0_bounds(a, vs, offsets, memory64, 0, span, RAX, addr, 0, bounds); }
     sums.field_count = n;
     sums.field_dirty = 0;
     for lane in n {
@@ -223,6 +236,7 @@ fn x64_float_fields(a: X64Asm&, vs: X64VState&, m: const wdec::Module&, bi: i64,
         if next == pc { break; }
         pc = next;
     }
+    let stores = pc;
     while pc+5 < end && m.insns[pc].opcode == 0x20 && m.insns[pc].a == base &&
           m.insns[pc+1].opcode == 0x20 && m.insns[pc+2].opcode == 0x39 &&
           m.insns[pc+3].opcode == 0x20 && m.insns[pc+3].a == base &&
@@ -237,9 +251,31 @@ fn x64_float_fields(a: X64Asm&, vs: X64VState&, m: const wdec::Module&, bi: i64,
         sums.field_dirty &= ~(1 << (lane as u32));
         pc += 6;
     }
+    let after_stores = pc;
+    // A following copy to base+offset can use the same zero-extended
+    // address as the last store. Both base and offset are below 2 GiB,
+    // so the guest i32.add cannot wrap. Check the destination only after
+    // committing the source stores, even when the ranges overlap.
+    if fixed && pc > stores && sums.field_dirty == 0 && pc+5 < end &&
+        m.insns[pc].opcode == 0x20 && m.insns[pc].a == base &&
+        m.insns[pc+1].opcode == 0x41 && m.insns[pc+2].opcode == 0x6A &&
+        m.insns[pc+3].opcode == 0x20 && m.insns[pc+3].a == base &&
+        m.insns[pc+4].opcode == 0x41 && m.insns[pc+5].opcode == 0xFC0A &&
+        m.insns[pc+5].a == 0 && m.insns[pc+5].b == 0 {
+        let delta = m.insns[pc+1].a as u64;
+        let size = m.insns[pc+4].a as u64;
+        if (size == 16 || size == 32) && size <= span && delta+size <= vs.min_mem0_bytes {
+            x64_cmp_ri(a, true, RAX, (vs.min_mem0_bytes-delta-size) as i32);
+            x64_jcc(a, CC_A, bounds);
+            x64_movdqu_store_idx_d(a, R12, RAX, 8, delta as i32);
+            if size == 32 { x64_movdqu_store_idx_d(a, R12, RAX, 9, (delta+16) as i32); }
+            pc += 6;
+        }
+    }
     // The small-copy emitter may forward these registers only while the
     // values match memory and no intervening instruction can clobber them.
-    vs.packed_store_end = pc;
+    // A fused copy can overlap its source, so never forward past it.
+    vs.packed_store_end = after_stores;
     vs.packed_base = base;
     vs.packed_bytes = if sums.field_dirty == 0 { (n as u64)*8 } else { 0 };
     // Materialize only fields still live when normal emission resumes.
@@ -262,6 +298,15 @@ fn x64_float_fields(a: X64Asm&, vs: X64VState&, m: const wdec::Module&, bi: i64,
     }
     sums.field_count = 0;
     return pc;
+}
+
+// Consecutive expressions leave RSP and the stack floor unchanged. Keep
+// the first check at its original site and recheck only deeper leaves.
+fn float_stack_check(a: X64Asm&, leaf: X64NumericLeaf, trap: i64, sums: FloatSums&) {
+    if leaf.reserve > sums.checked_reserve {
+        numeric_stack_check(a, leaf, trap);
+        sums.checked_reserve = leaf.reserve;
+    }
 }
 
 // Recognize one stack-neutral scalar expression before changing any cache
@@ -375,8 +420,14 @@ fn x64_float_expr(a: X64Asm&, vs: X64VState&, m: const wdec::Module&, bi: i64,
     let prefix: u8 = if pair { 0x66 } else { scalar };
     // Only consecutive expressions in the same flat loop preserve XMM0.
     // The arguments must fill the entire prefix after any elided sum.
-    if sums.next_ip != ip { sums.cached_call = -1; }
+    if sums.next_ip != ip {
+        sums.cached_call = -1;
+        sums.checked_reserve = 0;
+    }
     sums.next_ip = stop+stride;
+    // A borrowed register stays read-only until its consumer. Arithmetic
+    // writes to the usual scratch slot, so a second use still sees the input.
+    var src: u8[12] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
     var top: u8 = 4;
     var start_ip = ip;
     if call >= 0 {
@@ -392,16 +443,22 @@ fn x64_float_expr(a: X64Asm&, vs: X64VState&, m: const wdec::Module&, bi: i64,
                 if lane >= 0 && (lane & 1) == 0 && sums.fields[lane+1] == m.insns[args+1].a {
                     let leaf = a.numeric_leaves[m.insns[call].a];
                     vs.inline_budget -= (leaf.xmm_len as i64)+24;
-                    numeric_stack_check(a, leaf, trap);
-                    x64_sse_op(a, 0x66, 0x6F, 0, 8+((lane/2) as u8));
-                    x64_sse_op(a, 0x66, 0x59, 0, 0); // mulpd
+                    float_stack_check(a, leaf, trap, sums);
+                    let x = 8+((lane/2) as u8);
+                    if a.isa >= 3 { x64_vex_rrr(a, 1, 1, false, 0x59, 0, x, x); }
+                    else {
+                        x64_sse_op(a, 0x66, 0x6F, 0, x);
+                        x64_sse_op(a, 0x66, 0x59, 0, 0);
+                    }
                     x64_sse_op(a, 0, 0x12, 1, 0);    // movhlps
                     x64_sse_op(a, 0xF2, 0x58, 0, 1); // addsd
                     start_ip = call+1;
                 }
             }
             if start_ip == call+1 {
-                x64_sse_op(a, 0x66, 0x6F, 4, 0);
+                if a.isa >= 3 {
+                    src[4] = 0;
+                } else { x64_sse_op(a, 0x66, 0x6F, 4, 0); }
                 top = 5;
             }
             sums.cached_call = call;
@@ -418,11 +475,14 @@ fn x64_float_expr(a: X64Asm&, vs: X64VState&, m: const wdec::Module&, bi: i64,
             if ins.opcode != 0x44 || exp == 0 || exp == 0x7FF { clamp = false; break; }
         }
     }
+    // Paired expressions have no writes before the optional final tee.
+    // Generic inline calls still need their arguments in XMM4..6.
+    let borrow = pair && a.isa >= 3 && (call < 0 || clamp);
     for pc in start_ip..stop {
         if pc == skip { continue; }
         if acc != 0 && pc == stop-2 {
-            if skip == ip { x64_sse_op(a, prefix, 0x58, acc, 4); }
-            else if a.isa >= 3 { x64_vex_rrr(a, 1, if pair { 1 } else if wide { 3 } else { 2 }, false, 0x58, acc, 4, acc); }
+            if skip == ip { x64_sse_op(a, prefix, 0x58, acc, src[4]); }
+            else if a.isa >= 3 { x64_vex_rrr(a, 1, if pair { 1 } else if wide { 3 } else { 2 }, false, 0x58, acc, src[4], acc); }
             else {
                 x64_sse_op(a, prefix, 0x58, 4, acc);
                 x64_sse_op(a, 0x66, 0x6F, acc, 4);
@@ -443,11 +503,12 @@ fn x64_float_expr(a: X64Asm&, vs: X64VState&, m: const wdec::Module&, bi: i64,
             if lane >= 0 {
                 let x = 8+((lane/2) as u8);
                 if op == 0x20 {
-                    if (lane & 1) == 0 { x64_sse_op(a, 0x66, 0x6F, top, x); }
+                    if borrow { src[top] = x; }
+                    else if (lane & 1) == 0 { x64_sse_op(a, 0x66, 0x6F, top, x); }
                     else { x64_sse_op(a, 0, 0x12, top, x); }
                     top += 1;
                 } else {
-                    x64_sse_op(a, 0x66, 0x6F, x, top-1);
+                    if src[top-1] != x { x64_sse_op(a, 0x66, 0x6F, x, src[top-1]); }
                     sums.field_dirty |= 1 << (lane as u32);
                     if op == 0x21 { top -= 1; }
                 }
@@ -480,16 +541,16 @@ fn x64_float_expr(a: X64Asm&, vs: X64VState&, m: const wdec::Module&, bi: i64,
                 let reg = vs.local_reg[idx];
                 // MOVSS loads and MOVD clear the upper word. Scalar
                 // operations preserve it, so both widths fill a full slot.
-                if reg < 0 { x64_sse_op_rm(a, 0x66, 0xD6, top-1, RBP, vs_local_disp(offsets, idx)); }
-                else { x64_movq_gpr_xmm(a, reg as u8, top-1); }
+                if reg < 0 { x64_sse_op_rm(a, 0x66, 0xD6, src[top-1], RBP, vs_local_disp(offsets, idx)); }
+                else { x64_movq_gpr_xmm(a, reg as u8, src[top-1]); }
             }
             if pair && (vs_insn_live(vs, pc+stride) & IL_DEAD_DEF) == 0 {
                 let other = m.insns[pc+stride].a;
                 vs_bound_kill(vs, other);
                 vs_gpcache_kill_local(vs, other);
                 let hi = vs.local_reg[other];
-                if hi < 0 { x64_sse_op_rm(a, 0x66, 0x17, top-1, RBP, vs_local_disp(offsets, other)); }
-                else { x64_pextrq(a, hi as u8, top-1, 1); }
+                if hi < 0 { x64_sse_op_rm(a, 0x66, 0x17, src[top-1], RBP, vs_local_disp(offsets, other)); }
+                else { x64_pextrq(a, hi as u8, src[top-1], 1); }
             }
             if op == 0x21 { top -= 1; }
         } else if op == 0x23 {
@@ -511,11 +572,15 @@ fn x64_float_expr(a: X64Asm&, vs: X64VState&, m: const wdec::Module&, bi: i64,
             let size = if clamp { 16 } else if pair { leaf.pair_len as i64 } else { leaf.xmm_len as i64 };
             vs.inline_budget -= size+24;
             // Both calls have the same floor and no intervening stack change.
-            numeric_stack_check(a, leaf, trap);
+            float_stack_check(a, leaf, trap, sums);
             if clamp {
                 // Both skipped literals are broadcast in aligned read-only data.
                 let lo = m.insns[pc-2].u64_val;
                 let hi = m.insns[pc-1].u64_val;
+                if src[top-1] != top-1 {
+                    x64_sse_op(a, 0x66, 0x6F, top-1, src[top-1]);
+                    src[top-1] = top-1;
+                }
                 x64_sse_rip(a, 0x5F, top-1, x64_add_v128_rodata(a, lo, lo));
                 x64_sse_rip(a, 0x5D, top-1, x64_add_v128_rodata(a, hi, hi));
                 continue;
@@ -531,7 +596,13 @@ fn x64_float_expr(a: X64Asm&, vs: X64VState&, m: const wdec::Module&, bi: i64,
             x64_sse_op(a, 0x66, 0x6F, top, 0);
             top += 1;
         } else {
-            numeric_float_op(a, prefix, op-base, top-2, top-1);
+            let dst = top-2;
+            if src[dst] != dst {
+                let pp: u8 = if pair { 1 } else if wide { 3 } else { 2 };
+                x64_vex_rrr(a, 1, pp, false, numeric_float_opcode(op-base), dst, src[dst], src[top-1]);
+            } else { numeric_float_op(a, prefix, op-base, dst, src[top-1]); }
+            src[dst] = dst;
+            src[top-1] = top-1;
             top -= 1;
         }
     }
