@@ -887,6 +887,13 @@ fn register_recovery() {
     verify("outer",0,50);
     check(s.globals[n.addr].val == wtype::val_i32(2),"common path after resume");
     verify("kept",1,24);
+    // Three unaligned little-endian words sum to 0x12345678. The
+    // nonzero path adds one and the current memory size (17 pages).
+    wrt::mem_write_u8(s,0,1,0x78);
+    wrt::mem_write_u8(s,0,6,0x56);
+    wrt::mem_write_u8(s,0,11,0x34);
+    wrt::mem_write_u8(s,0,12,0x12);
+    verify("sum",1,0x1234568a);
     verify("sum",65535,58);
     verify("sum",65536*8,3);
     check(call("sum",17*65536-8).err.trap_code == wtype::TrapCode.MemoryOutOfBounds,"last word faults");
