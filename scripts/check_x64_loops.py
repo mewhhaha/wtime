@@ -236,6 +236,33 @@ def check_scalar_calls(args, root, driver):
     # Select i64 payloads, including high bits, with both FP widths.
     commands += [f"repeat {n:x}" for n in (0, 1, 0x7fffffff, 0x80000000, 0xffffffff)]
     for width in (32, 64):
+        # Exercise tee in the caller and the inlined callee, a live value
+        # below the arguments, and a fallback when that value is computed.
+        bits_expr = "(local.get 0)"
+        if width == 64:
+            bits_expr = "(i64.shl (i64.extend_i32_u (local.get 0)) (i64.const 32))"
+        functions.append(f"""
+          (global $scale{width} (mut f{width}) (f{width}.const 0.5))
+          (func $choose{width} (param f{width} f{width}) (result f{width})
+            local.get 0 local.get 1 local.get 0 local.get 1 f{width}.ge select
+            local.tee 0 local.get 0 f{width}.mul)
+          (func (export "expr{width}") (param i32)
+            (local $x f{width}) (local $sum f{width}) (local $i i32)
+            (local.set $x (f{width}.reinterpret_i{width} {bits_expr}))
+            (loop $again
+              local.get $x global.get $scale{width} f{width}.mul f{width}.const -0
+              call $choose{width} local.tee $x local.get $sum f{width}.sub local.set $sum
+              local.get $sum local.get $x f{width}.const 2 call $choose{width}
+              f{width}.add local.set $sum
+              local.get $x f{width}.const 1 f{width}.add
+              local.get $sum local.get $x call $choose{width} f{width}.div local.set $x
+              local.get $i i32.const 1 i32.add local.tee $i i32.const 3 i32.lt_u br_if $again)
+            (f{width}.store (i32.const 32) (local.get $sum))
+            (f{width}.store (i32.const 40) (local.get $x)))
+        """)
+        for bits in (0, 0x80000000, 1, 0x3f800000, 0x40100000, 0x7f800000,
+                     0x7fc00001, 0x7ff00000, 0x7ff80001, 0xfff80001):
+            commands.append(f"expr{width} {bits:x}")
         for op in ("lt", "gt", "le", "ge"):
             name = f"cmp{width}{op}"
             functions.append(f"""
@@ -260,6 +287,169 @@ def check_scalar_calls(args, root, driver):
             for bits in (0, 0x80000000, 1, 0x3f800000, 0x3ff00000, 0xbf800000,
                          0x7f800000, 0xff800000, 0x7ff00000, 0x7ff80001, 0xfff80001):
                 commands.append(f"{name} {bits:x}")
+    # Six register reductions, one overflow slot, and a dependency that
+    # consumes its initial value before the last add. Compare every sum.
+    functions.append("""
+      (func $mod (param i32) (result i32) (i32.rem_u (local.get 0) (i32.const 5)))
+    """)
+    for width in (32, 64):
+        fp = f"f{width}"
+        locals_ = " ".join(f"(local $s{i} {fp})" for i in range(8))
+        seeds = " ".join(f"(local.set $s{i} ({fp}.const {i + 1}.125))" for i in range(8))
+        updates = []
+        for i in range(7):
+            delta = f"local.get $x {fp}.const {i + 1}.5 {fp}.mul"
+            pair = f"{delta} local.get $s{i}" if i % 2 else f"local.get $s{i} {delta}"
+            updates.append(f"{pair} {fp}.add local.set $s{i}")
+        stores = " ".join(f"({fp}.store (i32.const {128 + 8*i}) (local.get $s{i}))" for i in range(8))
+        functions.append(f"""
+          (func $sums{width} (export "sums{width}") (param i32)
+            (local $i i32) (local $x {fp}) {locals_}
+            {seeds}
+            (block $done (loop $again
+              local.get $i local.get 0 i32.ge_u br_if $done
+              local.get $i call $mod {fp}.convert_i32_u local.set $x
+              {" ".join(updates)}
+              local.get $s7 {fp}.const -1 {fp}.mul local.get $x {fp}.add local.set $s7
+              local.get $i i32.const 1 i32.add local.set $i br $again))
+            {stores})
+          (func (export "latch{width}") (param i32) (local $total {fp}) (local $i i32)
+            (loop $again
+              local.get $total {fp}.const 1.25 {fp}.add local.set $total
+              local.get $i i32.const 1 i32.add local.tee $i local.get 0 i32.lt_u br_if $again)
+            ({fp}.store (i32.const 224) (local.get $total)))
+          (func (export "nested{width}") (param i32) (local $total {fp}) (local $i i32)
+            (loop $again
+              local.get $total {fp}.const 2.5 {fp}.add local.set $total
+              local.get 0 call $sums{width}
+              local.get $i i32.const 1 i32.add local.tee $i i32.const 3 i32.lt_u br_if $again)
+            ({fp}.store (i32.const 232) (local.get $total)))
+        """)
+        for entry in ("sums", "latch", "nested"):
+            commands.extend(f"{entry}{width} {n:x}" for n in (0, 1, 2, 17, 1003))
+    # Two independent recurrences, including an inline select, a live tee
+    # and both orders of the final addition. Also exercise scalar fallback
+    # when the second update needs the first tee or a different constant.
+    functions.append("""
+      (func $limit (param f64) (result f64)
+        local.get 0 f64.const -0 local.get 0 f64.const -0 f64.le select)
+    """)
+    for entry, source, factor in (("paired", "y", "1.25"), ("dependent", "x", "1.25"),
+                                  ("different", "y", "2")):
+        functions.append(f"""
+          (func (export "{entry}") (param i32)
+            (local $x f64) (local $y f64) (local $s f64) (local $t f64)
+            (local $a f64) (local $b f64) (local $i i32)
+            (local.set $x (f64.reinterpret_i64 (i64.shl (i64.extend_i32_u (local.get 0)) (i64.const 32))))
+            (local.set $y (f64.const -1.5))
+            (local.set $s (f64.const 3))
+            (local.set $t (f64.const -7))
+            (block (loop $again
+              local.get 0 i32.eqz br_if 1
+              local.get $x global.get $scale64 f64.mul f64.const 1.25 f64.mul
+              call $limit local.tee $x local.get $s f64.add local.set $s
+              local.get ${source} global.get $scale64 f64.mul f64.const {factor} f64.mul
+              call $limit local.tee $y local.get $t f64.add local.set $t
+              local.get $a local.get $x f64.add local.set $a
+              local.get $b local.get $y f64.add local.set $b
+              local.get $i i32.const 1 i32.add local.tee $i i32.const 3 i32.lt_u br_if $again))
+            (f64.store (i32.const 0) (local.get $x))
+            (f64.store (i32.const 8) (local.get $y))
+            (f64.store (i32.const 16) (local.get $s))
+            (f64.store (i32.const 24) (local.get $t))
+            (f64.store (i32.const 32) (local.get $a))
+            (f64.store (i32.const 40) (local.get $b)))
+        """)
+        for bits in (0, 1, 0x80000000, 0xbff00003, 0x7ff00000, 0x7ff00001,
+                     0x7ff80003, 0xfff80003):
+            commands.append(f"{entry} {bits:x}")
+    # Keep both selected bit patterns visible. MAXPD/MINPD return the
+    # right operand on ties, which would change the sign of a zero.
+    for helper, fallback in (("clamp", 2), ("near", 0)):
+        functions.append(f"""
+          (func ${helper} (param f64 f64 f64) (result f64)
+            local.get 0 local.get 1 local.get 0 local.get 1 f64.ge select
+            local.tee 0 local.get {fallback} local.get 0 local.get 2 f64.le select)
+        """)
+    for entry, lo, hi in (("normal", "-100", "100"), ("reversed", "5", "-3"),
+                          ("lowerzero", "0", "1"), ("upperzero", "-1", "-0"),
+                          ("tiny", "-0x1p-1074", "1"), ("infinite", "-inf", "inf"),
+                          ("nanbound", "-1", "nan:0x8000000000042"), ("near", "-1", "1"),
+                          ("dynamic", "-1", None)):
+        helper = "near" if entry == "near" else "clamp"
+        upper = f"f64.const {hi}" if hi else "global.get $scale64"
+        functions.append(f"""
+          (func (export "{entry}") (param i32)
+            (local $x f64) (local $y f64) (local $s f64) (local $t f64) (local $i i32)
+            (local.set $x (f64.reinterpret_i64 (i64.shl (i64.extend_i32_u (local.get 0)) (i64.const 32))))
+            (local.set $y (f64.neg (local.get $x)))
+            (loop $again
+              local.get $x f64.const {lo} {upper} call ${helper}
+              local.tee $x local.get $s f64.add local.set $s
+              local.get $y f64.const {lo} {upper} call ${helper}
+              local.tee $y local.get $t f64.add local.set $t
+              local.get $i i32.const 1 i32.add local.tee $i i32.const 2 i32.lt_u br_if $again)
+            (f64.store (i32.const 0) (local.get $x))
+            (f64.store (i32.const 8) (local.get $y))
+            (f64.store (i32.const 16) (local.get $s))
+            (f64.store (i32.const 24) (local.get $t)))
+        """)
+        for bits in (0, 1, 0x3fe00000, 0x40590000, 0x40590001, 0x7ff00000, 0x7ff00001, 0x7ff80003):
+            commands.append(f"{entry} {bits:x}")
+    # Reuse an inline result across another reduction only while its
+    # arguments and XMM0 are intact. Check both sums on every path.
+    functions.append("""
+      (func $norm2 (param f64 f64) (result f64)
+        local.get 0 local.get 0 f64.mul local.get 1 local.get 1 f64.mul f64.add)
+    """)
+    norm = "local.get $x local.get $y call $norm2"
+    for entry, middle, second in (
+        ("reuse", "local.get $mid local.get $y f64.add local.set $mid", norm),
+        ("write", "local.get $y f64.const 2 f64.add local.set $y", norm),
+        ("tee", "local.get $x f64.const 1 f64.sub local.tee $x local.get $mid f64.add local.set $mid", norm),
+        ("other", "local.get $y call $limit local.set $mid", norm),
+        ("gap", "f64.const 2 local.get $x f64.mul local.set $mid", norm),
+        ("args", "", "local.get $y local.get $y call $norm2"),
+        ("computed", "", "local.get $x f64.const 1 f64.add local.get $y call $norm2"),
+    ):
+        functions.append(f"""
+          (func (export "{entry}") (param i32)
+            (local $x f64) (local $y f64) (local $s f64) (local $t f64)
+            (local $mid f64) (local $i i32)
+            (local.set $x (f64.reinterpret_i64 (i64.shl (i64.extend_i32_u (local.get 0)) (i64.const 32))))
+            (local.set $y (f64.const -1.5))
+            (loop $again
+              {norm} local.get $s f64.add local.set $s
+              {middle}
+              local.get $t {second} global.get $scale64 f64.mul f64.add local.set $t
+              local.get $i i32.const 1 i32.add local.tee $i i32.const 3 i32.lt_u br_if $again)
+            (f64.store (i32.const 0) (local.get $s))
+            (f64.store (i32.const 8) (local.get $t))
+            (f64.store (i32.const 16) (local.get $mid)))
+        """)
+        for bits in (0x80000000, 0x40040000, 0x7ff00000, 0x7ff80003):
+            commands.append(f"{entry} {bits:x}")
+    # A vector can occupy XMM4 without crossing a call. Its value must
+    # survive scalar arithmetic in the same loop.
+    functions.append("""
+      (func (export "vector") (param i32) (local $v v128) (local $x f64) (local $i i32)
+        (local.set $x (f64.convert_i32_u (local.get 0)))
+        (loop $again
+          (local.set $v (i32x4.splat (local.get 0)))
+          (local.set $x (f64.mul (local.get $x) (f64.const 2)))
+          (v128.store (i32.const 64) (local.get $v))
+          (local.set $i (i32.add (local.get $i) (i32.const 1)))
+          (br_if $again (i32.lt_u (local.get $i) (i32.const 3))))
+        (f64.store (i32.const 80) (local.get $x)))
+    """)
+    functions.append("""
+      (func $zero (param i32) (result i32) local.get 0 i32.const 0 i32.div_u)
+      (func (export "zero") (param i32) (result i32) local.get 0 call $zero)
+      (func (export "remzero") (param i32) (result i32) local.get 0 i32.const 0 i32.rem_u)
+      (func (export "variable") (param i32) (result i32) i32.const -1 local.get 0 i32.div_u)
+    """)
+    traps = {0, 1, 3, len(commands), len(commands)+1, len(commands)+2}
+    commands.extend(["zero 7", "remzero ffffffff", "variable 0", "variable 7", "vector 12345678"])
     wat, wasm = root / "calls.wat", root / "calls.wasm"
     wat.write_text("(module" + "".join(functions) + ")")
     subprocess.run(["wat2wasm", wat, "-o", wasm], check=True)
@@ -277,6 +467,16 @@ def check_scalar_calls(args, root, driver):
             # The masks occur only in the inlined select. Ordinary calls
             # use ucomis and cmov, so scalar fallback alone cannot pass.
             assert "cmpltss" in asm and "cmplesd" in asm, name
+            assert "mulpd" in asm and "cmplepd" in asm, name
+            # Only the normal and reversed constant limits qualify.
+            assert asm.count("maxpd") == asm.count("minpd") == 2, name
+            # A scalar operation in the caller must keep both operands
+            # in XMM registers outside the leaf's XMM0..3 scratch space.
+            for op in ("mulss", "mulsd"):
+                assert re.search(rf"\b{op}\s+%xmm[4-9],%xmm[4-9]", asm), (name, op)
+            for op in ("addss", "addsd"):
+                regs = set(re.findall(rf"\bv?{op}\s+[^\n]*?%xmm(1[0-5])", asm))
+                assert len(regs) == 6, (name, op, regs)
             # The only signed divide stays out of line. Its checked entry
             # should be called by the stack adapter and both direct callers.
             before, divide, _ = asm.partition("idiv")
@@ -287,8 +487,7 @@ def check_scalar_calls(args, root, driver):
         assert len(rows) == len(commands)
         if name == "bootstrap":
             expected = rows
-            assert all("rc=0 " not in rows[i] for i in (0, 1, 3))
-            assert all("rc=0 " in row for row in [rows[2], *rows[4:]])
+            assert {i for i, row in enumerate(rows) if "rc=0 " not in row} == traps
         else:
             for left, right in zip(expected, rows):
                 assert left == right, (left, right)
@@ -306,6 +505,235 @@ def check_scalar_calls(args, root, driver):
         else:
             assert diagnostic == bad.stderr
     print(f"Matched {len(commands)} scalar calls, inlining, FP selections and trap recovery cases per mode")
+
+
+def check_constant_division(args, root, driver):
+    # Exercise both reciprocal roundings, the full-width n+1 correction,
+    # and signed immediates in the low half of the remainder product.
+    limit = (1 << 32) - 1
+    divisors = sorted({1, 2, 3, 5, 7, 9, 10, 14, 15, 19, 31, 37, 127, 255, 641, 65535,
+                       65536, 65537, 0x40000001, 0x7fffffff, 0x80000000,
+                       0x80000001, 0xaaaaaaab, 0xfffffffe, limit})
+    functions, cases = [], []
+    for d in divisors:
+        # Keep high bits set until i32.wrap_i64. The multiply needs a
+        # zero-extended dividend even if the wrap itself emits no code.
+        for name, op in (("q", "div_u"), ("r", "rem_u")):
+            functions.append(f"""
+              (func (export "{name}{d}") (param i32) (result i32)
+                local.get 0 i64.extend_i32_u i64.const -4294967296 i64.or
+                i32.wrap_i64 i32.const {d} i32.{op})
+            """)
+        last = limit // d * d
+        values = {0, 1, d-1, d, d+1, 2*d-1, 2*d, last-1, last, last+1,
+                  0x7fffffff, 0x80000000, 0xdeadbeef, limit-1, limit}
+        for n in sorted(values):
+            if n <= limit:
+                cases.extend([(f"q{d}", n, n // d), (f"r{d}", n, n % d)])
+    # Keep one operand live while computing a second remainder. A third
+    # parameter occupies the scratch register used by two-argument leaves.
+    functions.append("""
+      (func $mix (param i32 i32) (result i32)
+        local.get 0 i32.const 3 i32.div_u i32.const 79 i32.mul
+        local.get 1 i32.const 7 i32.rem_u i32.add
+        local.get 0 i32.const 10 i32.rem_u i32.xor)
+      (func $third (param i32 i32 i32) (result i32)
+        local.get 0 i32.const 7 i32.div_u local.get 2 i32.xor)
+      (func (export "mix") (param i32) (result i32) (local $v i32)
+        (loop
+          (local.set $v (call $mix (local.get 0) (i32.const -1))))
+        (local.get $v))
+      (func (export "third") (param i32) (result i32)
+        (call $third (local.get 0) (i32.const 0) (i32.const 1234567)))
+    """)
+    for n in (0, 1, 7, 31, 0x7fffffff, 0x80000000, limit-1, limit):
+        cases.append(("mix", n, (((n // 3) * 79 + limit % 7) ^ (n % 10)) & limit))
+        cases.append(("third", n, (n // 7) ^ 1234567))
+    # The value below the call must survive argument setup. A lazy read of
+    # the destination must still see its previous value, even on overflow.
+    functions.append("""
+      (func $step (param i32 i32) (result i32)
+        local.get 0 i32.const 7 i32.rem_u local.get 1 i32.const 10 i32.rem_u i32.add)
+    """)
+    for mode in ("add", "xor", "alias"):
+        op = "add" if mode == "add" else "xor"
+        arg = "local.get $v" if mode == "alias" else "local.get $v i32.const 7 i32.add"
+        functions.append(f"""
+          (func (export "{mode}") (param i32) (result i32) (local $v i32) (local $i i32)
+            local.get 0 local.set $v
+            (loop $again
+              local.get $v i32.const 31 i32.mul
+              {arg} local.get $i i32.const 3 i32.mul i32.const 5 i32.div_u
+              call $step i32.{op} local.set $v
+              local.get $i i32.const 1 i32.add local.tee $i i32.const 41 i32.lt_u br_if $again)
+            local.get $v)
+        """)
+        for n in (0, 1, 7, 0x7fffffff, 0x80000000, limit-7, limit-1, limit):
+            value = n
+            for i in range(41):
+                arg0 = value if mode == "alias" else (value + 7) & limit
+                step = arg0 % 7 + (i * 3 // 5) % 10
+                value = ((value * 31 + step) if op == "add" else (value * 31 ^ step)) & limit
+            cases.append((mode, n, value))
+    wat, wasm = root / "constants.wat", root / "constants.wasm"
+    wat.write_text('(module (memory (export "memory") 1)' + "".join(functions) + ")")
+    subprocess.run(["wat2wasm", wat, "-o", wasm], check=True)
+    with wasm.open("ab") as stream:
+        stream.write(sec(0, bytes(131072)))
+    commands = "".join(f"{name} {n:x}\n" for name, n, _ in cases)
+    for jobs in (1, 2):
+        library = root / f"constants-{jobs}.so"
+        subprocess.run([args.compiler, wasm, "--backend", "x64", "--cdylib", "--jobs", str(jobs),
+                        "--target-cpu", "generic", "-o", library], check=True)
+        rows = run_driver(driver, library, commands)
+        assert len(rows) == len(cases)
+        for case, row in zip(cases, rows):
+            assert f"rc=0 tr=0 res={case[2]:08x}" in row, (jobs, case, row)
+        asm = subprocess.check_output(["objdump", "-d", library], text=True)
+        assert not re.search(r"\bdiv[lq]?\s", asm), jobs
+        # The multiply by 79 must appear in both the leaf and its caller.
+        assert len(re.findall(r"\bimull?\s+\$0x4f,", asm)) == 2, jobs
+    print(f"Matched {len(cases)} constant division and remainder cases per mode")
+
+
+def check_copy_forwarding(args, root, driver):
+    # Compare complete memory hashes even on traps. Source stores must
+    # survive a failed copy, and a shifted destination can alias the tail.
+    for width, shared in ((32, False), (64, False), (32, True)):
+        addr = f"i{width}"
+        src = "(i32.shr_u (local.get 0) (i32.const 16))"
+        dst = "(i32.and (local.get 0) (i32.const 65535))"
+        if width == 64:
+            src, dst = (f"(i64.extend_i32_u {expr})" for expr in (src, dst))
+        functions, commands = [], []
+        cases = [(f"copy{n}", n, "") for n in (16, 17, 31, 32, 33, 48, 64)]
+        cases += [("rewrite", 32, "i64.const 7 local.set $lo"),
+                  ("overwrite", 32, "local.get $src i32.const 11 i32.store8 offset=3"),
+                  ("change", 32, f"{addr}.const 145 local.set $src")]
+        for name, n, extra in cases:
+            functions.append(f"""
+              (func (export "{name}") (param i32)
+                (local $src {addr}) (local $dst {addr}) (local $lo i64) (local $hi f64)
+                (local.set $src {src}) (local.set $dst {dst})
+                i64.const 0x1122334455667788 local.set $lo
+                f64.const -19.75 local.set $hi
+                {addr}.const 144 i64.const 0x123456789abcdef i64.store
+                {addr}.const 152 i64.const 0x76543210fedcba98 i64.store
+                local.get $src local.get $lo i64.store
+                local.get $src local.get $hi f64.store offset=8
+                {extra}
+                local.get $dst local.get $src {addr}.const {n} memory.copy
+                {addr}.const 512 local.get $lo i64.store
+                {addr}.const 520 local.get $hi f64.store)
+            """)
+            pairs = [(128, 128+d) for d in (-33, -16, -7, -1, 0, 1, 7, 8, 15, 16, 31, 64)]
+            pairs += [(129, 263), (128, 65536-n), (128, 65537-n),
+                      (65537-n, 256), (65521, 256), (65529, 256), (128, 128)]
+            commands.extend(f"{name} {(s << 16) | d:x}\n" for s, d in pairs)
+        wat, wasm = root / "copy.wat", root / "copy.wasm"
+        limits = "1 1 shared" if shared else "1"
+        wat.write_text(f'(module (memory (export "memory") {addr} {limits})' +
+                       "".join(functions) + "(func)" * 16 + ")")
+        subprocess.run(["wat2wasm", "--enable-all", wat, "-o", wasm], check=True)
+        with wasm.open("ab") as stream:
+            stream.write(sec(0, bytes(131072)))
+        for mode, jobs in (("bootstrap", 1), ("serial", 1), ("parallel", 2)):
+            lib = root / f"copy-{width}-{mode}.so"
+            tool = args.bootstrap if mode == "bootstrap" else args.compiler
+            subprocess.run([tool, wasm, "--backend", "x64", "--cdylib", "--jobs", str(jobs),
+                            "--target-cpu", "generic", "-o", lib], check=True)
+            rows = run_driver(driver, lib, "".join(commands))
+            assert len(rows) == len(commands)
+            if mode == "bootstrap":
+                expected = rows
+                assert any("tr=2 " in row for row in rows) and "rc=0 " in rows[-1]
+            else:
+                for left, right in zip(expected, rows):
+                    assert left == right, (width, shared, mode, left, right)
+                # Private memory needs prefix loads only for the two short
+                # tails and three invalidations. Shared memory always reloads.
+                asm = subprocess.check_output(["objdump", "-d", lib], text=True)
+                prefixes = re.findall(r"\bmovdqu\s+\(%r12,[^)]+\),%xmm", asm)
+                assert len(prefixes) == (len(cases) if shared else 5), (width, shared, mode, prefixes)
+    print("Memory32, memory64 and shared copies matched overlaps, traps and intervening writes")
+
+
+def check_float_fields(args, root, driver):
+    # Compare complete memory after successful, overlapping and trapping
+    # updates. A destination trap must leave the preceding stores visible.
+    for width, shared in ((32, False), (64, False), (32, True)):
+        w = f"i{width}"
+        cast = "(local.get 0)" if width == 32 else "(i64.extend_i32_u (local.get 0))"
+        limits = "1 1 shared" if shared else "1"
+        functions = [f"""
+          (memory (export "memory") {w} {limits})
+          (func $len (param f64 f64) (result f64)
+            local.get 0 local.get 0 f64.mul local.get 1 local.get 1 f64.mul f64.add)
+          (func $mix (param f64 f64 f64) (result f64)
+            local.get 0 local.get 1 f64.mul local.get 2 f64.sub)
+        """]
+        commands = []
+        stores = "local.get $p local.get $x f64.store local.get $p local.get $y f64.store offset=8"
+        # Include dirty lanes whose values differ from memory, a single-lane
+        # write and a call that needs a spare XMM register below its inputs.
+        for name, delta, size, before in (
+            ("same", 0, 32, stores), ("forward", 7, 32, stores), ("back", -5, 32, stores),
+            ("two", 7, 16, stores), ("short", 16, 16, stores), ("tail", 32, 48, stores), ("dirty", 32, 32, ""),
+            ("split", 32, 32, "local.get $x f64.const 2 f64.mul local.set $x " + stores),
+            ("live", 0, 0, "local.get $v local.get $x local.get $y local.get $u call $mix f64.add local.set $v"),
+        ):
+            velocity = "" if name == "two" else """
+                  local.get $p f64.load offset=16 local.set $u
+                  local.get $p f64.load offset=24 local.set $v"""
+            copy = f"local.get $p {w}.const {delta} {w}.add local.get $p {w}.const {size} memory.copy" if size else ""
+            functions.append(f"""
+              (func (export "{name}") (param i32)
+                (local $p {w}) (local $x f64) (local $y f64) (local $u f64) (local $v f64)
+                (local $s f64) (local $t f64) (local $z f64) (local $i i32)
+                (local.set $p {cast})
+                {w}.const 129 f64.const 2.5 f64.store
+                {w}.const 137 f64.const -3 f64.store
+                {w}.const 145 f64.const 1.25 f64.store
+                {w}.const 153 f64.const -0.75 f64.store
+                (loop $again
+                  local.get $p f64.load local.set $x
+                  local.get $p f64.load offset=8 local.set $y
+                  {velocity}
+                  local.get $x local.get $u f64.add f64.const 1 f64.add local.tee $x local.get $s f64.add local.set $s
+                  local.get $y local.get $v f64.add f64.const 1 f64.add local.tee $y local.get $t f64.add local.set $t
+                  local.get $x local.get $y call $len local.get $z f64.add local.set $z
+                  {before} {copy}
+                  local.get $i i32.const 1 i32.add local.tee $i i32.const 2 i32.lt_u br_if $again)
+                {w}.const 512 local.get $s f64.store
+                {w}.const 520 local.get $t f64.store
+                {w}.const 528 local.get $z f64.store
+                {w}.const 536 local.get $v f64.store)
+            """)
+            commands.extend(f"{name} {p:x}\n" for p in (0, 129, 65472, 65504, 65505, 65521, 0xffffffff, 129))
+        wat, wasm = root / "fields.wat", root / "fields.wasm"
+        wat.write_text("(module" + "".join(functions) + "(func)" * 16 + ")")
+        subprocess.run(["wat2wasm", "--enable-all", wat, "-o", wasm], check=True)
+        with wasm.open("ab") as stream:
+            stream.write(sec(0, bytes(131072)))
+        for mode, jobs in (("bootstrap", 1), ("serial", 1), ("parallel", 2), ("native", 4)):
+            lib = root / f"fields-{width}-{shared}-{mode}.so"
+            tool = args.bootstrap if mode == "bootstrap" else args.compiler
+            cpu = "native" if mode == "native" else "generic"
+            subprocess.run([tool, wasm, "--backend", "x64", "--cdylib", "--jobs", str(jobs),
+                            "--target-cpu", cpu, "-o", lib], check=True)
+            rows = run_driver(driver, lib, "".join(commands))
+            assert len(rows) == len(commands)
+            if mode == "bootstrap":
+                expected = rows
+                assert any("tr=2 " in r for r in rows) and "rc=0 " in rows[-1]
+            else:
+                for left, right in zip(expected, rows):
+                    assert left == right, (width, shared, mode, left, right)
+                asm = subprocess.check_output(["objdump", "-d", lib], text=True)
+                loads = re.findall(r"\bmovdqu\s+[^\n]*\(%r12,[^)]+\),%xmm[89]\b", asm)
+                writes = re.findall(r"\bmovdqu\s+%xmm[89],[^\n]*\(%r12,", asm)
+                assert bool(loads) == bool(writes) == (not shared), (width, shared, mode, loads, writes)
+    print("Paired f64 fields matched live locals, memory32/64, shared memory, overlap and bounds traps")
 
 
 def check_field_guards(args, root, driver):
@@ -627,6 +1055,9 @@ def check(args, root):
     subprocess.run(['cc', '-O2', source, '-ldl', '-o', driver], check=True)
     check_parallel(args, root, driver)
     check_scalar_calls(args, root, driver)
+    check_constant_division(args, root, driver)
+    check_copy_forwarding(args, root, driver)
+    check_float_fields(args, root, driver)
     check_field_guards(args, root, driver)
     check_leaf_frames(args, root, driver)
     check_repeated_guards(args, root, driver)

@@ -110,6 +110,11 @@ struct X64NumericLeaf {
     start: u32 = 0,
     len: u16 = 0,
     reserve: u16 = 0,
+    xmm_len: u16 = 0,
+    pair_len: u8 = 0,
+    clamp_f64: bool = false,
+    sum_squares: bool = false,
+    preserves_high_xmm: bool = false,
 }
 
 root struct X64Asm {
@@ -1077,6 +1082,15 @@ fn x64_pinsrw(a: X64Asm&, xmm: u8, gpr: u8, lane: u8) {
     a.code.push(0x66);
     x64_rex(a, false, xmm, 0, gpr);
     a.code.push(0x0F); a.code.push(0xC4);
+    x64_modrm_reg(a, xmm, gpr);
+    a.code.push(lane);
+}
+
+// SSE4.1 (x86-64-v2 baseline): pinsrq xmm, gpr, lane
+fn x64_pinsrq(a: X64Asm&, xmm: u8, gpr: u8, lane: u8) {
+    a.code.push(0x66);
+    x64_rex(a, true, xmm, 0, gpr);
+    a.code.push(0x0F); a.code.push(0x3A); a.code.push(0x22);
     x64_modrm_reg(a, xmm, gpr);
     a.code.push(lane);
 }

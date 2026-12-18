@@ -44,6 +44,7 @@ import aot.x64_heap;
 import aot.x64_scalar;
 import aot.x64_frameless;
 import aot.x64_vreg;
+import aot.x64_float_expr;
 import aot.host_range;
 import aot.x64_float;
 import aot.x64_tables;
@@ -635,6 +636,7 @@ fn x64_compile_func_body(
     var hr_end_ip: i64 = 0;
     var hr_fallback: i64 = -1;
     var hr_done_ip: i64 = -1;
+    var sums = FloatSums {};
     var sparse_active: ActiveSparseLoop[>..] = [];
     let count = if steps.len == 0 { body.insns_len } else { steps.len };
     var step: i64 = 0;
@@ -836,6 +838,18 @@ fn x64_compile_func_body(
             // at its end. Stop instruction fusion before that boundary.
             if ip < v_st.reuse.clear_ip && v_st.reuse.clear_ip < vs_end { vs_end = v_st.reuse.clear_ip; }
             v_st.in_hr = hr_active;
+            if (op == 0x20 || op == 0x2B) && library_stack_trap >= 0 && fuel_trap < 0 && !controls && !spectre && !hr_active &&
+                !recording && !a.windows_abi && blocks.len > 0 && blocks[blocks.len-1].is_loop &&
+                v_st.live_mask == 0 && v_st.xmm_live_mask == 0 &&
+                v_st.xmm_pinned_mask == 0 && !v_st.save_heights {
+                var next = ip;
+                if op == 0x20 && v_st.stack.len == 0 {
+                    next = x64_float_expr(a, v_st, m, body_idx, ip, vs_end, offsets, library_stack_trap, sums);
+                } else if op == 0x2B && memory == 0 {
+                    next = x64_float_fields(a, v_st, m, body_idx, ip, vs_end, offsets, library_stack_trap, traps.bounds, memory64, sums);
+                }
+                if next > ip { skip_until = next; continue; }
+            }
             let handled, next_ip = vs_step(a, v_st, m, ip, vs_end, offsets, blocks, traps, memory, memory64, extra_off, spectre, vector_globals, INTEGER_CC, guard_funcs, func_lbls, cold_stubs, fast_lbls, library_stack_trap);
             if handled {
                 if next_ip > ip + 1 { skip_until = next_ip; }
@@ -949,6 +963,10 @@ fn x64_compile_func_body(
                 !recording && !a.recording_layout && !a.outlining && !debug_info && !inline_body &&
                 steps.len == 0 && v_st && vs_active && v_st.callee_saved_calls {
                 vs_plan_checked_loop(a,v_st.reuse,m.insns[ip..body.insns_start+body.insns_len],ip);
+                if !a.windows_abi && !v_st.save_heights && v_st.xmm_pinned_mask == 0 &&
+                    v_st.stack.len == 0 && sparse_active.len == 0 && fuel_trap < 0 {
+                    float_sums_enter(a, v_st, m, body_idx, ip, offsets, vector_globals, sums);
+                }
             }
             if op == 0x03 && optimize && !store && !recording && !a.outlining && !a.recording_layout { x64_align16(a); }
             x64_bind(a, sl);
@@ -1006,6 +1024,7 @@ fn x64_compile_func_body(
             }
             if blocks.len > 0 {
                 x64_bind(a, blk.end_lbl);
+                if ip == sums.exit_ip && v_st { float_sums_exit(a, v_st, offsets, sums); }
                 if v_st && vs_active {
                     vs_on_end(v_st);
                     if blk.restore_end_cache && !controls && !a.recording_layout {

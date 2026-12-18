@@ -115,6 +115,10 @@ const IL_LAST_USE: u8 = 4;
 root struct X64VState {
     reuse: X64CheckReuse = X64CheckReuse {},
     inline_budget: i64 = 384,
+    // End of a packed field sequence and its available copy source in XMM8..9.
+    packed_store_end: i64 = -1,
+    packed_base: u32 = 0,
+    packed_bytes: u64 = 0,
     active: bool = false,
     save_heights: bool = false,
     stack: VVal[>..] = [],
@@ -1602,6 +1606,15 @@ fn vs_init(
                 } else { loop_depth };
                 let sh: u32 = if eff > 4 { 12 } else { (eff * 3) as u32 };
                 weights[idx] += (1 as i64) << sh;
+                // Favor integer recurrences over equally frequent temporaries.
+                // Spilling a loop-carried result delays the next iteration.
+                if op == 0x21 && loop_stack.len > 0 && use_count[idx] > 0 &&
+                    use_ip[idx] >= loop_stack[loop_stack.len-1] {
+                    let prev = m.insns[ip-1].opcode;
+                    if (prev >= 0x6A && prev <= 0x78) || (prev >= 0x7C && prev <= 0x8A) {
+                        weights[idx] += (1 as i64) << sh;
+                    }
+                }
                 if op == 0x20 {
                     use_count[idx] += 1;
                     use_ip[idx] = ip;
@@ -4416,6 +4429,45 @@ fn vs_pop_float(a: X64Asm&, vs: X64VState&, offsets: const i32[:], x: u8, wide: 
     if owned { vs_free_reg(vs, r); }
 }
 
+// Look back through pure address arithmetic for a packed snapshot or two
+// adjacent stores. Return either two GP registers or the number of packed
+// chunks in XMM8..9. A shared memory can change between stores and a copy.
+fn vs_copy_prefix(vs: const X64VState&, m: const wdec::Module&, ip: i64,
+                  memory64: bool, n: u64, library: bool) -> i8, i8, i64 {
+    // At 17..31 bytes the tail load would still overlap the prefix.
+    if !library || (n > 16 && n < 32) || vs.in_hr || ip < vs.body_start+9 || m.imported_memories != 0 ||
+        m.memories.len == 0 || m.memories[0].shared { return -1, -1, 0; }
+    let literal: u16 = if memory64 { 0x42 } else { 0x41 };
+    let add: u16 = if memory64 { 0x7C } else { 0x6A };
+    let src = m.insns[ip-2];
+    if src.opcode != 0x20 || m.insns[ip-1].opcode != literal { return -1, -1, 0; }
+    var end = ip-2;
+    while end > vs.body_start && ip-end < 8 {
+        let op = m.insns[end-1].opcode;
+        if op != 0x20 && op != literal && op != add && op != add+1 { break; }
+        end -= 1;
+    }
+    // Address arithmetic leaves XMM8..9 intact. Do not fall back to GP
+    // forwarding here: dead fields may never have reached their GP locals.
+    if end == vs.packed_store_end {
+        if src.a == vs.packed_base && n <= vs.packed_bytes { return -1, -1, (n/16) as i64; }
+        return -1, -1, 0;
+    }
+    if end < vs.body_start+6 { return -1, -1, 0; }
+    var regs: i8[2] = [-1, -1];
+    for i in 0..2 {
+        let pos = end-6+3*i;
+        let addr = m.insns[pos];
+        let val = m.insns[pos+1];
+        let store = m.insns[pos+2];
+        if addr.opcode != 0x20 || addr.a != src.a || val.opcode != 0x20 ||
+            (store.opcode != 0x37 && store.opcode != 0x39) || store.b != 0 ||
+            store.u64_val != (i as u64)*8 || vs.local_reg[val.a] < 0 { return -1, -1, 0; }
+        regs[i] = vs.local_reg[val.a];
+    }
+    return regs[0], regs[1], 0;
+}
+
 // Try to emit one instruction (or fused pair) via the virtual operand stack.
 // Returns (handled, next_ip_after). If handled == false, caller must flush & run legacy path.
 fn vs_step(
@@ -4649,6 +4701,10 @@ fn vs_step(
         var arg_reg_mask: u32 = 0;
         var arg_xmm_mask: u32 = 0;
         let n_on_vs = if vs.stack.len < n { vs.stack.len } else { n };
+        let in_loop = blocks.len > 0 && blocks[blocks.len-1].is_loop;
+        let inline_leaf = ip != vs.reuse.cached_ip && ip != vs.reuse.repeat_ip &&
+                          numeric_can_inline(a, fidx, library_stack_trap, vs.inline_budget, in_loop);
+        var combine: i8 = -1;
         let n_on_rsp = n - n_on_vs;
         var k = n - 1;
         while k >= n_on_rsp {
@@ -4710,6 +4766,27 @@ fn vs_step(
                 }
             }
             if need_flush {
+                // For (lhs op inline_call(...)) -> local, keep lhs in the
+                // destination register across the call. All arguments must
+                // already be in scratch registers so no read sees the early write.
+                if inline_leaf && in_loop && !vs.in_hr && !vs.save_heights && !vs.has_shared_regs &&
+                    vs.stack.len == 1 && vs.stack[0].kind == VK_REG && ip+2 < ins_end {
+                    let op2 = m.insns[ip+1].opcode;
+                    let dest = m.insns[ip+2];
+                    if (op2 == 0x6A || op2 == 0x73) && dest.opcode == 0x21 &&
+                        (vs_insn_live(vs, ip+2) & IL_DEAD_DEF) == 0 &&
+                        !vs.local_forward[dest.a] && vs.local_reg[dest.a] >= 0 {
+                        combine = vs.local_reg[dest.a];
+                        for j in n { if args[j].kind != VK_REG { combine = -1; } }
+                        if combine >= 0 {
+                            let lhs = vs.stack.pop();
+                            x64_mov_rr(a, false, combine as u8, lhs.reg);
+                            vs_free_reg(vs, lhs.reg);
+                            vs_bound_kill(vs, dest.a);
+                            vs_gpcache_kill_local(vs, dest.a);
+                        }
+                    }
+                }
                 vs_flush(a, vs, offsets);
             } else {
                 // Lazy VK_LOCAL / VK_VLOCAL items stay on vs.stack across the call: flush if dirty in cache!
@@ -4767,7 +4844,6 @@ fn vs_step(
         vs.xmm_live_mask &= ~arg_xmm_mask;
         vs_gpcache_clear(vs);
         if vs.pinned_vlocals.len > 0 { vs_spill_xmm_caller(a, vs, offsets, ip); }
-        let in_loop = blocks.len > 0 && blocks[blocks.len-1].is_loop;
         if ip == vs.reuse.cached_ip {
             // The high word marks success even for a zero result. A miss
             // executes the normal stack check and all traps before saving.
@@ -4782,7 +4858,15 @@ fn vs_step(
             x64_mov_rr(a,false,RAX,RAX);
         } else if ip == vs.reuse.repeat_ip {
             x64_mov_rm(a,false,RAX,RBP,vs.reuse.repeat_disp);
-        } else if !numeric_inline(a, fidx, library_stack_trap, vs.inline_budget, in_loop) {
+        } else if inline_leaf {
+            var leaf = a.numeric_leaves[fidx];
+            // Keep the original stack check even when lhs no longer spills.
+            if combine >= 0 { leaf.reserve += 8; }
+            numeric_stack_check(a, leaf, library_stack_trap);
+            vs.inline_budget -= (leaf.len as i64)+24;
+            let start = leaf.start as i64;
+            a.code.append(a.numeric_code[start..start+(leaf.len as i64)]);
+        } else {
             x64_call(a, fast_lbls[fidx]);
         }
         if library_stack_trap >= 0 && !spectre && !vs.in_hr && !vs.save_heights &&
@@ -4806,6 +4890,11 @@ fn vs_step(
         }
         if extra_s > 0 { x64_add_ri(a, true, RSP, (extra_s * 8) as! i32); }
         if vs.pinned_vlocals.len > 0 { vs_reload_xmm_caller(a, vs, offsets, ip); }
+        if combine >= 0 {
+            if m.insns[ip+1].opcode == 0x6A { x64_add_rr(a, false, combine as u8, RAX); }
+            else { x64_xor_rr(a, false, combine as u8, RAX); }
+            return true, ip+3;
+        }
         if fty.len2 == 1 {
             if m.val_types[fty.start2].kind == wtype::ValKind.V128 {
                 vs.xmm_live_mask |= vs_reg_bit(0);
@@ -4915,8 +5004,7 @@ fn vs_step(
         vs_pop_float(a, vs, offsets, 1, wide);
         vs_pop_float(a, vs, offsets, 0, wide);
         let dst = vs_alloc_reg(a, vs, offsets);
-        let opcode: u8 = if k == 0 { 0x58 } else if k == 1 { 0x5C } else if k == 2 { 0x59 } else { 0x5E };
-        x64_sse_op(a, if wide { 0xF2 } else { 0xF3 }, opcode, 0, 1);
+        numeric_float_op(a, if wide { 0xF2 } else { 0xF3 }, k, 0, 1);
         if wide { x64_movq_gpr_xmm(a, dst, 0); }
         else { x64_movd_gpr_xmm(a, dst, 0); }
         vs.stack.push(VVal { kind: VK_REG, reg: dst, .. });
@@ -6228,7 +6316,7 @@ fn vs_step(
             return true, ip + 1;
         }
 
-        // div_u / rem_u with constant power-of-two strength reduction
+        // Constant unsigned division and remainder. Zero still traps below.
         if (k == 4 || k == 6) && rhs.kind == VK_IMM {
             let v = if w64 { rhs.imm } else { rhs.imm & 0xFFFFFFFF };
             let sh = vs_power_of_two(v);
@@ -6248,6 +6336,16 @@ fn vs_step(
                     }
                 }
                 vs.stack.push(VVal { kind: VK_REG, reg: dst, .. });
+                return true, ip + 1;
+            }
+            if !w64 && v != 0 {
+                let num = vs_vval_to_writable(a, vs, offsets, lhs, false);
+                // A wrap or a register result may still carry high bits.
+                if lhs.kind == VK_REG { x64_mov_rr(a, false, num, num); }
+                let tmp = vs_alloc_reg(a, vs, offsets, vs_reg_bit(num));
+                x64_div_rem_u32_const(a, num, tmp, v, k == 6);
+                vs_free_reg(vs, tmp);
+                vs.stack.push(VVal { kind: VK_REG, reg: num, .. });
                 return true, ip + 1;
             }
         }
@@ -6582,20 +6680,31 @@ fn vs_step(
                 } else {
                     offs[0] = 0; offs[1] = 16; offs[2] = 32; offs[3] = (n - 16) as! i32;
                 }
+                let lo, hi, packed = vs_copy_prefix(vs, m, ip, memory64, n, library_stack_trap >= 0);
+                let first: i64 = if lo >= 0 { 1 } else { packed };
                 var xregs: u8[4] = [0, 0, 0, 0];
                 var xmask: u32 = 0;
-                for k in 0..chunks {
+                for k in first..chunks {
                     let xr = vs_alloc_xmm(a, vs, offsets, xmask);
                     xregs[k] = xr;
                     xmask |= vs_reg_bit(xr);
                 }
-                for k in 0..chunks {
+                for k in first..chunks {
                     x64_movdqu_idx_d(a, xregs[k], R12, sreg, offs[k]);
                 }
-                for k in 0..chunks {
+                // All remaining source bytes are in registers before
+                // either destination store, including for overlapping copies.
+                if lo >= 0 {
+                    x64_store_idx64_d(a, R12, dreg, lo as u8, 0);
+                    x64_store_idx64_d(a, R12, dreg, hi as u8, 8);
+                }
+                for k in packed {
+                    x64_movdqu_store_idx_d(a, R12, dreg, 8+(k as u8), offs[k]);
+                }
+                for k in first..chunks {
                     x64_movdqu_store_idx_d(a, R12, dreg, xregs[k], offs[k]);
                 }
-                for k in 0..chunks {
+                for k in first..chunks {
                     vs_free_xmm(vs, xregs[k]);
                 }
             } else if n >= 8 {
