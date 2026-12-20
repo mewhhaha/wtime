@@ -35,10 +35,26 @@ fn library_narrow(k: wtype::ValKind) -> bool {
     return k == wtype::ValKind.I32 || k == wtype::ValKind.F32;
 }
 
-// A callback receives an optional reference token, a scalar payload
+fn callback_code(k: wtype::ValKind) -> u8 {
+    if k == wtype::ValKind.I32 { return 'i'; }
+    if k == wtype::ValKind.I64 { return 'I'; }
+    if k == wtype::ValKind.F32 { return 'f'; }
+    if k == wtype::ValKind.F64 { return 'F'; }
+    return 0;
+}
+
+// A legacy callback receives an optional reference token, a scalar payload
 // and at most one result.
-fn callback_mismatch(m: const wdec::Module&, imp: wdec::ImportRec) -> const u8[:] {
+fn callback_mismatch(m: const wdec::Module&, imp: wdec::ImportRec, typed: bool = false) -> const u8[:] {
     let ft=m.subtypes[imp.type_idx];
+    if typed {
+        if ft.len1 > 64 { return "params"; }
+        for i in ft.len1 {
+            if callback_code(m.val_types[ft.start1+i].kind) == 0 { return "params"; }
+        }
+        if ft.len2 > 1 || (ft.len2 == 1 && callback_code(m.val_types[ft.start2].kind) == 0) { return "results"; }
+        return "";
+    }
     if ft.len1>2 || (ft.len1==2 && m.val_types[ft.start1].kind!=wtype::ValKind.Ref) { return "params"; }
     if ft.len1!=0 {
         let k=m.val_types[ft.start1+ft.len1-1].kind;
@@ -56,6 +72,12 @@ fn library_fixed_target(m: const wdec::Module&, funcs: const i64[:], name: const
         if ex.kind != wtype::ExternalKind.Func || wdec::mod_slice(m,ex.name) != name { continue; }
         let idx,_ = wdec::mod_func_type_idx(m,ex.index);
         let ty = m.subtypes[idx];
+        if name == "goose.reserve" {
+            if ex.index >= m.imported_funcs && ty.len1 == 2 && ty.len2 == 1 &&
+                m.val_types[ty.start1].kind == wtype::ValKind.I64 && m.val_types[ty.start1+1].kind == wtype::ValKind.I64 &&
+                m.val_types[ty.start2].kind == wtype::ValKind.I64 { return funcs[ex.index]; }
+            return -1;
+        }
         if ty.len2 == 1 && m.val_types[ty.start2].kind == wtype::ValKind.I32 &&
             ty.len1 == (if arg { 1 } else { 0 }) && (!arg || m.val_types[ty.start1].kind == wtype::ValKind.I32) {
             target = funcs[ex.index];

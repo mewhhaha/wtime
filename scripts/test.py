@@ -904,9 +904,91 @@ def test_wtime_conformance(build_dir: Path, tmp: Path) -> None:
     print(f"  [PASS] wtime-conformance ({r.stdout.strip().splitlines()[-1]})")
 
 
+def test_typed_callbacks(aot: str, conf: str, tmp: Path) -> None:
+    wasm = tmp / "typed-callbacks.wasm"
+    run([conf, "encode", str(ROOT / "tests/fixtures/aot/typed-callbacks.wat"), "-o", str(wasm)])
+    lib = tmp / "typed.so"
+    args = [aot, str(wasm), "--backend", "x64", "-o", str(lib)]
+    assert "mix" in run(args, expect=4).stderr
+    assert "write" in run([*args, "--cdylib"], expect=4).stderr
+    run([*args, "--typed-callbacks"], expect=2)
+    run(["env", "WTIME_AOT_DIRECT_EXPORTS=1", *args, "--cdylib", "--typed-callbacks"], expect=2)
+    for backend in ("aarch64", "c"):
+        run([aot, str(wasm), "--backend", backend, "--cdylib", "--typed-callbacks", "-o", str(lib)], expect=2)
+    assert not lib.exists()
+    run([*args, "--cdylib", "--typed-callbacks"])
+    api = ctypes.CDLL(lib)
+    assert not hasattr(api, "wtime_aot_new")
+    ptr, byte, word = ctypes.c_void_p, ctypes.c_uint8, ctypes.c_uint64
+    out = ctypes.POINTER(word)
+    error = ctypes.POINTER(byte)
+    api.wtime_aot_import_manifest_v1.argtypes = [ctypes.POINTER(ptr)]
+    api.wtime_aot_import_manifest_v1.restype = ctypes.c_size_t
+    manifest = b"5:goose5:writeIi>;3:env3:mixIIIIIIII>I;3:env5:scalefFi>F;"
+    data = ptr()
+    size = api.wtime_aot_import_manifest_v1(ctypes.byref(data))
+    assert ctypes.string_at(data, size) == manifest
+    api.wtime_aot_new_typed_v1.argtypes = [ptr, ptr, word, error, ptr, word]
+    api.wtime_aot_new_typed_v1.restype = ptr
+    api.wtime_aot_active_mem_data.argtypes = [ptr, ctypes.POINTER(ptr), out]
+    api.wtime_aot_active_mem_data.restype = None
+    api.wtime_aot_active_reserve_v1.argtypes = [ptr, word, word, out, error]
+    api.wtime_aot_call_export.argtypes = [ptr, ptr, word, word, out, error]
+    api.wtime_aot_drop.argtypes = [ptr]
+    api.wtime_aot_drop.restype = None
+    seen = []
+    reject = False
+
+    @ctypes.CFUNCTYPE(ctypes.c_int, ptr, ptr, ctypes.c_uint32, out, word, out)
+    def host(user, active, index, args, count, result):
+        seen.append((user, index, args[:count]))
+        if index == 0:
+            addr, length, offset, trap = ptr(), word(), word(), byte()
+            status = api.wtime_aot_active_reserve_v1(active, 1 << 33, 17, ctypes.byref(offset), ctypes.byref(trap))
+            api.wtime_aot_active_mem_data(active, ctypes.byref(addr), ctypes.byref(length))
+            seen.append((status, offset.value, length.value, ctypes.string_at(addr.value + 42, 5)))
+        result[0] = 0xFEDCBA9876543210
+        return int(reject)
+
+    trap = byte()
+    for fn, expected in [(None, manifest), (host, None), (host, manifest[:-1]),
+                         (host, manifest.replace(b"mix", b"foo")), (host, manifest.replace(b"Ii", b"II"))]:
+        trap.value = 0
+        assert not api.wtime_aot_new_typed_v1(7, fn, 2, ctypes.byref(trap), expected, len(expected or manifest))
+        assert trap.value == 19 and not seen
+    ctx = api.wtime_aot_new_typed_v1(7, host, 2, ctypes.byref(trap), manifest, size)
+    assert ctx and seen == [(7, 0, [42, 5]), (0, (1 << 33) + 17, 131072, b"hello")], seen
+    from aot_library import call_export
+    reject = True
+    assert call_export(api, ctx, b"mix", 1) == (2, 19)
+    reject = False
+    assert call_export(api, ctx, b"mix", 1 << 60) == (0, 0xFEDCBA9876543210)
+    assert seen[-1] == (7, 1, [1 << 60, 2, 3, 4, 5, 6, 7, (1 << 64) - 1])
+    assert call_export(api, ctx, b"scale", 0) == (0, 0xFEDCBA9876543210)
+    assert seen[-1] == (7, 2, [0x80000000, 0x3FF8000000000000, 0xFFFFFFFF])
+    api.wtime_aot_drop(ctx)
+    # A legacy cache hit must never supply a library with a different constructor.
+    source = tmp / "scalar-import.wat"
+    source.write_text('(module (import "env" "f" (func (param i64))) (memory 1))')
+    run([conf, "encode", str(source), "-o", str(wasm)])
+    build = [aot, "build", str(wasm), "--cache", str(tmp / "typed-cache"), "--backend", "x64", "--cdylib"]
+    legacy = run(build).stdout.strip()
+    typed = run([*build, "--typed-callbacks"]).stdout.strip()
+    assert legacy != typed and run([*build, "--typed-callbacks"]).stdout.strip() == typed
+    assert hasattr(ctypes.CDLL(legacy), "wtime_aot_new")
+    assert hasattr(ctypes.CDLL(typed), "wtime_aot_new_typed_v1")
+    for signature in ("(param externref)", "(param v128)", "(result i32 i64)", "(param " + "i64 " * 65 + ")"):
+        source.write_text(f'(module (import "env" "f" (func {signature})))')
+        run([conf, "encode", str(source), "-o", str(wasm)])
+        assert "unsupported signature" in run([*args, "--cdylib", "--typed-callbacks"], expect=4).stderr
+    print("  [PASS] typed x64 callbacks, binding validation, memory64 reserve and trap recovery")
+
+
 def test_wtime_aot(build_dir: Path, tmp: Path) -> None:
     aot = str(build_dir / "wtime-aot")
     conf = str(build_dir / "wtime-conformance")
+
+    test_typed_callbacks(aot, conf, tmp)
 
     # The example is a library. Give the roundtrip function a command
     # export to exercise the same memory64 code in a standalone program.

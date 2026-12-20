@@ -275,6 +275,8 @@ uses CPUID and OS vector state. These operations are private to the host.
 
 `wtime-aot MODULE -o FILE` emits an executable for the selected Linux build architecture. Supply a start section or an exported `_start`. Use `--backend x64` or `--backend aarch64` for an explicit target. Add `--cdylib` for [ABI 8](wtime-aot/x64-abi.md) library output. `--backend c` requires `--cdylib` and writes a source directory. Use `build` and `--cache` to compile and reuse the library.
 
+For numeric host imports such as Goosew memory64 buffers, use [typed x64 callbacks](wtime-aot/x64-abi.md#typed-host-callbacks-on-linux-x64) with `--backend x64 --cdylib --typed-callbacks`.
+
 For a smaller standalone Linux x64 executable, add `--compress` to a direct
 compile. For example, run `build/wtime-aot build/hello.wasm --backend x64 --compress -o build/hello`.
 The compiler packs native code and read-only data with LZMA. Each launch

@@ -300,6 +300,60 @@ All three cdylib backends (`x64`, `aarch64`, `c`) expose the 18 core Library Pro
 - **No cross-frame unwinding**: panics, C++ exceptions, and `longjmp` must never
   unwind across generated frames.
 
+### Typed host callbacks on Linux x64
+
+Use `wtime-aot engine.wasm --backend x64 --cdylib --typed-callbacks -o engine.so`
+for a trusted guest with numeric imports. The flag selects a distinct cache
+entry and replaces `wtime_aot_new` with a versioned constructor. Existing
+libraries, including Pen's reference-token callbacks, keep the 23 symbols
+above. Standalone import rules are unchanged. Incremental builds and
+`WTIME_AOT_DIRECT_EXPORTS=1` are incompatible with this option.
+
+```c
+typedef int32_t (*TypedCallbackV1)(void *user, ActiveCall *active,
+    uint32_t import_index, const uint64_t *args, size_t count, uint64_t *result);
+
+size_t wtime_aot_import_manifest_v1(const uint8_t **bytes);
+WtimeHandle *wtime_aot_new_typed_v1(void *user, TypedCallbackV1 callback,
+    uint64_t max_pages, uint8_t *trap, const uint8_t *expected, size_t length);
+int32_t wtime_aot_active_reserve_v1(ActiveCall *active, uint64_t control,
+    uint64_t count, uint64_t *offset, uint8_t *trap);
+```
+
+The manifest describes each function import in index order. Each record
+contains the module and field names, each prefixed by its decimal byte
+length and `:`, followed by the parameter codes, `>`, the optional result
+code and `;`. Names can include NUL bytes. The codes are `i` (i32), `I`
+(i64), `f` (f32) and `F` (f64). Each import may take 0–64 arguments
+and return at most one result. For example, a write followed by a mixer
+would use this host declaration.
+
+```c
+static const uint8_t expected[] = "5:goose5:writeIi>;3:env3:mixIIIIIIII>I;";
+WtimeHandle *h = wtime_aot_new_typed_v1(user, dispatch, pages, &trap,
+                                         expected, sizeof expected - 1);
+```
+
+The getter returns a byte count and a borrowed pointer valid until library
+unload. Build the expected bytes from the host's supported bindings. Copying
+the guest's manifest without checking it would authorize arbitrary imports.
+Before running any guest code the constructor checks the entire byte sequence
+and requires a callback for nonempty manifests. Failure returns NULL with
+trap 19. Keep the dispatcher and user context alive until drop.
+
+Dispatch by import index. Arguments are in declaration order, one raw bit
+pattern per slot, with narrow values zero-extended. Write the result bits
+to the initially zero slot, leaving it untouched for a void function.
+Return zero on success or nonzero for a host error (status 2, trap 19).
+All callback pointers expire on return.
+
+For Goose memory64 output buffers, the active reserve helper calls the
+guest-defined `goose.reserve(i64, i64) -> i64`. It returns status 3 if
+the export is absent or incompatible. On success reacquire the memory
+view and check both the offset and available byte count before copying.
+The normal active-call depth and trap rules apply. See the
+[Surf integration probe](surf.md) for a complete host example.
+
 ## 4. Opt-In Hardening & Multi-Tenant Controls
 
 See [`docs/architecture/security-model.md`](../architecture/security-model.md) for the full dual-use

@@ -614,6 +614,6 @@ fn try_compile_x64_parallel(
     }
     if !options.cdylib { check_entry(options, m_out); }
 
-    let ce = compile_x64_elf_parallel(m_out, guards, support, process_lib, blobs, out, isa, options.cdylib, options.small, options.compress);
+    let ce = compile_x64_elf_parallel(m_out, guards, support, process_lib, blobs, out, isa, options.cdylib, options.small, options.compress, options.typed_callbacks);
     return true, ce;
 }

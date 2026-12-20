@@ -350,7 +350,7 @@ fn run_aot_compile(
         if cdylib && !spectre && m.memories.len > 1 {
             waot::chr_precompute_x64_plans(m, pre_hr);
         }
-        ce = waot::compile_x64_elf(m, cdylib, guards, NUMBER_SUPPORT, PROCESS_SUPPORT, pgo, artifact, spectre, options.debug, options.small, pre_hr, profile, &inc, cdylib && direct_exports(), options.compress);
+        ce = waot::compile_x64_elf(m, cdylib, guards, NUMBER_SUPPORT, PROCESS_SUPPORT, pgo, artifact, spectre, options.debug, options.small, pre_hr, profile, &inc, cdylib && direct_exports(), options.compress, options.typed_callbacks);
     } else if backend == "aarch64" {
         let pg_a64 = pgo;
         if pg_a64 {
@@ -489,6 +489,7 @@ fn run_with_cache(
     format(tag, WTIME_AOT_VERSION, revision, backend, "/", profile, "/", cdylib,
         "/", guards, "/", spectre, "/false/", init_export.len, "/", init_export, "/");
     if backend == "x64" && cdylib {
+        if options.typed_callbacks { tag.append("typed-v1/"); }
         tag.append(if direct_exports() { "direct/" } else { "protocol/" });
     }
     let pg = pgo;
@@ -607,6 +608,9 @@ fn main() {
     var options=waot::Options {};
     waot::parse_options(argv,if direct || launcher || plan { 2 } else { 1 },options,wbuild::DEFAULT_BACKEND);
     let is_build=options.build;
+    if options.typed_callbacks && direct_exports() {
+        waot::option_error(is_build,2,"--typed-callbacks is incompatible with WTIME_AOT_DIRECT_EXPORTS=1");
+    }
     if options.profile == 0 {
         waot::check_target(options);
         if is_build { waot::check_time(options,start); }

@@ -8,9 +8,9 @@ import decode.module;
 import aot.library;
 
 let AOT_USAGE: const u8[:] =
-    "usage: wtime-aot module.wasm -o out [--cdylib] [--backend x64|aarch64|c] [--baseline] [--guard-pages] [--spectre-mitigations] [--opt-size] [--compress] [--debug-info] [--pgo-gen PATH | --pgo-use PATH] [--c-opt auto|O2|O1|O0] [--target-cpu NAME] [--jobs N] [--time-limit SECONDS]\n       wtime-aot build module.wasm --cache DIR [--jobs N] [--time-limit SECONDS] [--target-cpu NAME] [--cdylib] [--backend x64|aarch64|c] [--baseline [--incremental]] [--guard-pages] [--spectre-mitigations] [--pgo-gen PATH | --pgo-use PATH] [--c-opt auto|O2|O1|O0]\n";
+    "usage: wtime-aot module.wasm -o out [--cdylib [--typed-callbacks]] [--backend x64|aarch64|c] [--baseline] [--guard-pages] [--spectre-mitigations] [--opt-size] [--compress] [--debug-info] [--pgo-gen PATH | --pgo-use PATH] [--c-opt auto|O2|O1|O0] [--target-cpu NAME] [--jobs N] [--time-limit SECONDS]\n       wtime-aot build module.wasm --cache DIR [--jobs N] [--time-limit SECONDS] [--target-cpu NAME] [--cdylib [--typed-callbacks]] [--backend x64|aarch64|c] [--baseline [--incremental]] [--guard-pages] [--spectre-mitigations] [--pgo-gen PATH | --pgo-use PATH] [--c-opt auto|O2|O1|O0]\n";
 let BUILD_USAGE: const u8[:] =
-    "usage: wtime-aot build module.wasm --cache DIR [--jobs N] [--time-limit SECONDS] [--target-cpu NAME] [--cdylib] [--backend x64|aarch64|c] [--baseline [--incremental]] [--guard-pages] [--spectre-mitigations] [--pgo-gen PATH | --pgo-use PATH] [--c-opt auto|O2|O1|O0]\n";
+    "usage: wtime-aot build module.wasm --cache DIR [--jobs N] [--time-limit SECONDS] [--target-cpu NAME] [--cdylib [--typed-callbacks]] [--backend x64|aarch64|c] [--baseline [--incremental]] [--guard-pages] [--spectre-mitigations] [--pgo-gen PATH | --pgo-use PATH] [--c-opt auto|O2|O1|O0]\n";
 
 // Keep argument indices instead of joining paths and flags into a command
 // string. The launcher can recover values verbatim, including newlines.
@@ -28,6 +28,7 @@ root struct Options {
     generate: i64 = 0,
     profile: i64 = 0,
     cdylib: bool = false,
+    typed_callbacks: bool = false,
     guards: bool = false,
     spectre: bool = false,
     baseline: bool = false,
@@ -110,6 +111,7 @@ fn parse_options(argv: u8[:][:], start: i64, o: Options&, default_backend: const
         let a=argv[i];
         i+=1;
         if !build && (a=="--help" || a=="-h") { write_stdout(AOT_USAGE); exit(0); }
+        if a=="--typed-callbacks" { o.typed_callbacks=true; continue; }
         if a=="--cdylib" { o.cdylib=true; continue; }
         if a=="--baseline" { o.baseline=true; continue; }
         if a=="--guard-pages" { o.guards=true; continue; }
@@ -190,6 +192,9 @@ fn parse_options(argv: u8[:][:], start: i64, o: Options&, default_backend: const
     let native=o.backend=="x64" || o.backend=="aarch64";
     if o.incremental && (!o.baseline || o.generate>0 || o.profile>0 || o.spectre) {
         option_error(build,2,"--incremental requires --baseline without PGO or Spectre mitigations");
+    }
+    if o.typed_callbacks && (!o.cdylib || o.backend!="x64" || o.incremental) {
+        option_error(build,2,"--typed-callbacks requires --backend x64 --cdylib without --incremental");
     }
     if build && o.baseline && o.backend!="x64" { option_error(true,2,"--baseline requires --backend x64"); }
     if o.guards && !native && o.backend != "c" {
@@ -404,7 +409,7 @@ fn callback_error(o: const Options&, m: const wdec::Module&, msg: u8[>..]&) -> b
     let native=o.backend=="x64" || o.backend=="aarch64";
     for imp in m.imports {
         if imp.kind!=wdec::ImportKindTag.Func && imp.kind!=wdec::ImportKindTag.ExactFunc { continue; }
-        let problem=callback_mismatch(m,imp);
+        let problem=callback_mismatch(m,imp,o.typed_callbacks);
         if problem.len==0 { continue; }
         if native { msg.append("x64: "); }
         msg.append("cdylib import ");

@@ -159,6 +159,7 @@ root struct X64Asm {
     first_local_label: i64 = 0,
     scrub_library: bool = false,
     integer_library: bool = false,
+    typed_callbacks: bool = false,
     direct_exports: bool = false,
     outlining: bool = false,
     leaf_instructions: X64LeafInstruction[>..] = [],
