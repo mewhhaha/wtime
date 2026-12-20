@@ -1396,8 +1396,29 @@ fn mem_read_slice(s: const Store&, mem_addr: u32, ea: u64, len: u64, out: u8[>..
         return wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds");
     }
     var i: u64 = 0;
+    let mem = s.mems[mem_addr];
+    if mem.is_flat0 && !synchronized_access(mem) && mem.view_base == 0 && len >= 4 {
+        // Keep the existing output prefix. Only the two edges need byte reads.
+        while ((ea+i) & 3) != 0 {
+            out.push(mem_read_u8(s,mem_addr,ea+i));
+            i += 1;
+        }
+        let start = out.len;
+        let size = ((len-i) & ~3) as i64;
+        out.resize(start+size,0);
+        let words = ((ea+i) >> 2) as i64;
+        for j in (size >> 2) {
+            let word = s.fast_mem0[words+j];
+            let at = start+(j<<2);
+            out[at] = word as! u8;
+            out[at+1] = (word >> 8) as! u8;
+            out[at+2] = (word >> 16) as! u8;
+            out[at+3] = (word >> 24) as! u8;
+        }
+        i += size as u64;
+    }
     while i < len {
-        out.push(mem_read_u8(s, mem_addr, ea + i));
+        out.push(mem_read_u8(s,mem_addr,ea+i));
         i += 1;
     }
     return wtype::err_ok();
@@ -1471,10 +1492,54 @@ fn fill_sparse_span(s: Store&, dest: u32, addr: u64, byte: u8, n: i64) {
     fill_span(s.mem_chunks[at..at+n],byte);
 }
 
+fn copy_bytes(s: Store&, dest: u32, dst: u64, source: u32, src: u64, n: u64) {
+    for j in n {
+        let i = if dst > src { n-j-1 } else { j };
+        let byte = mem_read_u8(s,source,src+i);
+        mem_write_u8(s,dest,dst+i,byte);
+    }
+}
+
+// Both ranges have been checked. Align the destination, copying the two
+// edges in memmove order so a short overlap cannot clobber unread bytes.
+fn copy_flat(s: Store&, dst: u64, src: u64, count: u64) {
+    let head = min(count,(4-(dst & 3)) & 3);
+    let n = ((count-head) >> 2) as i64;
+    let end = head + ((n as u64) << 2);
+    if dst > src { copy_bytes(s,0,dst+end,0,src+end,count-end); }
+    else { copy_bytes(s,0,dst,0,src,head); }
+
+    let from = ((src+head) >> 2) as i64;
+    let to = ((dst+head) >> 2) as i64;
+    let shift = (((src+head) & 3)*8) as u32;
+    let words: u32[:] = s.fast_mem0;
+    if shift == 0 {
+        words[to..to+n].move_from(words[from..from+n]);
+    } else if dst > src {
+        // An unaligned source word always spans two backing words.
+        var i = n;
+        while i > 0 {
+            i -= 1;
+            words[to+i] = (words[from+i] >> shift) | (words[from+i+1] << (32-shift));
+        }
+    } else {
+        for i in n {
+            words[to+i] = (words[from+i] >> shift) | (words[from+i+1] << (32-shift));
+        }
+    }
+
+    if dst > src { copy_bytes(s,0,dst,0,src,head); }
+    else { copy_bytes(s,0,dst+end,0,src+end,count-end); }
+}
+
 fn copy_private(s: Store&, dest: u32, dst: u64, source: u32, src: u64, count: u64) -> bool {
     if s.mems[dest].view_base != 0 || s.mems[source].view_base != 0 { return false; }
     if s.mems[dest].is_flat0 || s.mems[source].is_flat0 {
-        if dest != source || ((dst | src | count) & 3) != 0 { return false; }
+        if dest != source { return false; }
+        if ((dst | src | count) & 3) != 0 {
+            copy_flat(s,dst,src,count);
+            return true;
+        }
         let from = (src >> 2) as i64;
         let to = (dst >> 2) as i64;
         let n = (count >> 2) as i64;
@@ -1538,13 +1603,7 @@ fn mem_copy(s: Store&, dest: u32, dst: u64, source: u32, src: u64, n: u64) -> wt
             let counters = s.perf;
             if counters { counter_add(counters.bulk_slice_chunks,1); }
             if !copy_private(s,dest,dst+start,source,src+start,count) {
-                var j: u64 = 0;
-                while j < count {
-                    let i = if dst > src { n - done - j - 1 } else { done + j };
-                    let b = mem_read_u8(s,source,src + i);
-                    mem_write_u8(s,dest,dst + i,b);
-                    j += 1;
-                }
+                copy_bytes(s,dest,dst+start,source,src+start,count);
             }
         }
         done += count;

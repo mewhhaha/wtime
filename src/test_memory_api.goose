@@ -285,9 +285,9 @@ fn bulk_spans(eng: wrt::Engine&) {
         pattern(before,4*65536);
         var after: u8[>..] = [];
         var want: u8[>..] = [];
-        for from in [4,20] {
-            let to = 24-from;
-            let n = 2*65536+12;
+        for from,k in [4,20,1,16,3,15,7,9] {
+            let to = [20,4,16,1,15,3,9,7][k];
+            let n = 2*65536+12+(k % 4);
             expect(wrt::mem_write_slice(s,id,0,before));
             expect(wrt::mem_copy(s,id,to as u64,id,from as u64,n as u64));
             want.clear();
@@ -302,6 +302,36 @@ fn bulk_spans(eng: wrt::Engine&) {
         after.clear();
         expect(wrt::mem_read_slice(s,id,0,want.len as u64,after));
         require(after == want,"bulk fill edges");
+    }
+}
+
+// Exercise short copies at the very end of memory. Check with byte reads
+// so an error in the independent slice reader cannot hide a bad copy.
+fn dense_edges(eng: wrt::Engine&) {
+    var s = wrt::Store {};
+    wrt::store_init(s,eng);
+    let id,e = wrt::mem_alloc(s,wtype::MemoryType {limits:wtype::Limits {min:1,..},..});
+    expect(e);
+    let base: u64 = 65536-24;
+    let data = "abcdefghijklmnopqrstuvwx";
+    for from in 8 {
+        for to in 8 {
+            for n in 0..25-max(from,to) {
+                expect(wrt::mem_write_slice(s,id,base,data));
+                expect(wrt::mem_copy(s,id,base+(to as u64),id,base+(from as u64),n as u64));
+                for i in data.len {
+                    var j = i;
+                    if i >= to && i < to+n { j = from+(i-to); }
+                    require(wrt::mem_read_u8(s,id,base+(i as u64)) == data[j],"dense copy edge");
+                }
+            }
+        }
+        expect(wrt::mem_write_slice(s,id,base,data));
+        for n in 0..25-from {
+            var out: u8[>..] = [99];
+            expect(wrt::mem_read_slice(s,id,base+(from as u64),n as u64,out));
+            require(out[0] == 99 && out[1..] == data[from..from+n],"dense read edge");
+        }
     }
 }
 
@@ -558,6 +588,7 @@ fn main() {
     vectors(eng);
     overlap(eng);
     bulk_spans(eng);
+    dense_edges(eng);
     mixed(eng);
     table_copy(eng);
     let lengths: i32[4] = [64,4096,1048576,131089];

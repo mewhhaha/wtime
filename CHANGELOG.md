@@ -4,6 +4,16 @@ All notable changes to `wtime` are documented in this file.
 
 ## Unreleased
 
+## [0.18.11] - 2026-12-20
+
+### Performance
+
+- The interpreter now copies unaligned ranges in private flat memory
+  a word at a time, including overlapping ranges. Copies with matching
+  alignment use a bulk move between the leading and trailing bytes.
+- Host reads from private flat memory now transfer four bytes at a time
+  where possible. Bounds checks and cancellation intervals are unchanged.
+
 ## [0.18.10] - 2026-12-20
 
 ### Performance

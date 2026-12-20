@@ -460,7 +460,7 @@ def test_wtime_cli(build_dir: Path, tmp: Path) -> None:
 
     # Help & version
     r = run([cli, "--version"])
-    assert r.stdout == "wtime-cli 0.18.10\n", r.stdout
+    assert r.stdout == "wtime-cli 0.18.11\n", r.stdout
     r = run([cli, "--help"])
     assert "Commands:" in r.stdout, r.stdout
 

@@ -82,7 +82,7 @@ fn main() {
     }
     let cmd = argv[1];
     if cmd == "compile" || cmd == "compose" { compile_command(argv); return; }
-    if cmd == "--version" || cmd == "-V" { print("wtime-run 0.18.10"); return; }
+    if cmd == "--version" || cmd == "-V" { print("wtime-run 0.18.11"); return; }
     run_command(argv);
 }
 
@@ -165,7 +165,7 @@ fn run_command(argv: u8[:][:]) {
     while path < argv.len {
         let arg = argv[path];
         if arg == "--help" || arg == "-h" { write_stdout(USAGE); return; }
-        if arg == "--version" || arg == "-V" { print("wtime-run 0.18.10"); return; }
+        if arg == "--version" || arg == "-V" { print("wtime-run 0.18.11"); return; }
         if !serve && arg == "--" {
             path += 1;
             if path == argv.len { usage_error("missing <module.wasm> after \x60--\x60"); }
@@ -665,7 +665,7 @@ fn compile_command(argv: u8[:][:]) {
     while i < argv.len {
         let arg = argv[i];
         if arg == "--help" || arg == "-h" { write_stdout(USAGE); return; }
-        if arg == "--version" || arg == "-V" { print("wtime-run 0.18.10"); return; }
+        if arg == "--version" || arg == "-V" { print("wtime-run 0.18.11"); return; }
         if plug_option(arg) { parse_plug(argv,i,plugs); continue; }
         if !compose && path_flag(arg,false) == "--cache-dir" {
             cache.clear();
