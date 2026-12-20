@@ -1862,7 +1862,6 @@ fn table_grow(s: Store&, tbl_addr: u32, delta: u64, init_val: wtype::RefVal) -> 
 // ---- Linker & Export helpers ----
 
 fn store_define_link(s: Store&, mod_name: const u8[:], item_name: const u8[:], val: ExternVal) {
-    s.link_revision += 1;
     // Overwrite existing entry if present
     for i in s.links.len {
         let l = s.links[i];
@@ -1870,6 +1869,7 @@ fn store_define_link(s: Store&, mod_name: const u8[:], item_name: const u8[:], v
         let em = s.link_bytes[l.mod_start..l.mod_start + l.mod_len];
         let en = s.link_bytes[l.name_start..l.name_start + l.name_len];
         if em == mod_name && en == item_name {
+            s.link_revision += 1;
             s.links[i].val = val;
             return;
         }
@@ -1878,6 +1878,7 @@ fn store_define_link(s: Store&, mod_name: const u8[:], item_name: const u8[:], v
 }
 
 fn append_link(s: Store&, mod_name: const u8[:], item_name: const u8[:], val: ExternVal) {
+    s.link_revision += 1;
     let ms = s.link_bytes.len;
     s.link_bytes.append(mod_name);
     let ns = s.link_bytes.len;

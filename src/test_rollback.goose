@@ -82,7 +82,11 @@ fn imported_table(eng: wrt::Engine&) {
         7,13,2,1,'t',1,0,5,'c','a','l','l','0',0,0,10,9,1,7,0,65,0,17,0,0,11]);
     let inst, ep = wrt::instantiate_module(eng, s, provider);
     require(wtype::err_is_ok(ep), "table provider");
+    let revision = s.link_revision;
     wrt::store_register_instance(s, inst, "m");
+    require(s.link_revision == revision + 2, "fresh links must prevent rollback");
+    wrt::store_register_instance(s, inst, "m");
+    require(s.link_revision == revision + 4 && s.links.len == 2, "replacement links must prevent rollback");
     let failing = compile(eng, [0,97,115,109,1,0,0,0,1,5,1,96,0,1,127,2,9,1,1,'m',1,'t',1,112,0,1,
         3,2,1,0,5,3,1,0,1,9,7,1,0,65,0,11,1,0,10,6,1,4,0,65,42,11,11,9,1,0,65,128,128,4,11,1,170]);
     trap(eng, s, failing);
