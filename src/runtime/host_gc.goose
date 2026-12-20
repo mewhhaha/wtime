@@ -63,15 +63,6 @@ fn set_host_nursery(s: Store&, bytes: i64) -> wtype::Error {
     return wtype::err_ok();
 }
 
-fn field_width(storage: wtype::StorageType) -> i64 {
-    if storage.kind == wtype::StorageKind.I8 { return 1; }
-    if storage.kind == wtype::StorageKind.I16 { return 2; }
-    let kind = storage.val_type.kind;
-    if kind == wtype::ValKind.V128 { return 16; }
-    if kind == wtype::ValKind.I64 || kind == wtype::ValKind.F64 { return 8; }
-    return 4;
-}
-
 fn scope_object(eng: const Engine&, s: Store&, scope: RootScope&, layout: GcLayout,
                 fields: const wtype::Value[:]) -> RootToken, wtype::Error {
     if layout.engine != eng.engine_id || s.engine_id != layout.engine || (scope.owner != 0 && scope.owner != s.store_id) {

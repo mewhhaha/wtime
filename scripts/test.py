@@ -460,7 +460,7 @@ def test_wtime_cli(build_dir: Path, tmp: Path) -> None:
 
     # Help & version
     r = run([cli, "--version"])
-    assert r.stdout == "wtime-cli 0.18.15\n", r.stdout
+    assert r.stdout == "wtime-cli 0.18.16\n", r.stdout
     r = run([cli, "--help"])
     assert "Commands:" in r.stdout, r.stdout
 
@@ -903,6 +903,26 @@ def test_wtime_conformance(build_dir: Path, tmp: Path) -> None:
         ]
     )
     assert "failed=0 unsupported=0" in r.stdout, r.stdout
+    # Force indexed lookup, partial replacement in reverse order and a late miss.
+    script = tmp / "link-batches.wast"
+    modules = []
+    expected = {}
+    for group, names, base in (("x", range(96), 0), ("y", range(96), 100), ("x", range(120, 23, -1), 200)):
+        fields = []
+        for i in names:
+            expected[group, i] = base + i
+            fields.append(f'(func (export "f{i}") (result i32) i32.const {base + i})')
+        modules.append("(module " + "".join(fields) + f')(register "{group}")')
+    imports = "".join(f'(import "{g}" "f{i}" (func (result i32)))' for g, i in expected)
+    exports = "".join(f'(export "g{i}" (func {i}))' for i in range(len(expected)))
+    modules.append(f"(module {imports}{exports})")
+    for i, value in enumerate(expected.values()):
+        modules.append(f'(assert_return (invoke "g{i}") (i32.const {value}))')
+    modules.append(f'(assert_unlinkable (module {imports}(import "y" "f120" (func))) "unknown import")')
+    script.write_text("\n".join(modules))
+    result = run([conf, "run", str(script)])
+    assert f"passed={len(expected) + 1} failed=0 unsupported=0" in result.stdout, result.stdout
+
     # Worker failures must be merged even without an explicit join.
     worker = tmp / "failed_worker.wast"
     worker.write_text("""(module)

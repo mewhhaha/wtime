@@ -424,6 +424,7 @@ fn native_layout(m: const wdec::Module&, meta: const waot::StoreMeta&, code: con
     var imports: i64[>..] = [];
     for imp, i in m.imports { if imp.kind == wdec::ImportKindTag.Func { imports.push(i); } }
     if imports.len != m.imported_funcs { return false; }
+    var batch = wrt::LinkBatch { remaining: imports.len, .. };
     for ty, i in meta.func_types {
         let at = funcs+24*i;
         put64(f,refs+8*i,base+(at as u64));
@@ -438,7 +439,7 @@ fn native_layout(m: const wdec::Module&, meta: const waot::StoreMeta&, code: con
             let imp = m.imports[imports[i]];
             let group = wdec::mod_slice(m,imp.module_span);
             let name = wdec::mod_slice(m,imp.name_span);
-            let ext, found = wrt::store_lookup_link(s,group,name);
+            let ext, found = wrt::store_lookup_link(s,group,name,batch);
             if !found || ext.kind != wtype::ExternalKind.Func {
                 format(error,"unknown import \x60",group,"::",name,"\x60");
                 return false;

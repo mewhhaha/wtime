@@ -16,6 +16,15 @@ struct CollectionStats {
     reclaimed: i64 = 0,
 }
 
+fn field_width(storage: wtype::StorageType) -> i64 {
+    if storage.kind == wtype::StorageKind.I8 { return 1; }
+    if storage.kind == wtype::StorageKind.I16 { return 2; }
+    let kind = storage.val_type.kind;
+    if kind == wtype::ValKind.V128 { return 16; }
+    if kind == wtype::ValKind.I64 || kind == wtype::ValKind.F64 { return 8; }
+    return 4;
+}
+
 fn gc_payload_bytes(s: const Store&) -> i64 { s.gc_bytes }
 
 fn gc_check_payload(s: const Store&, count: i64, array: bool) -> wtype::Error {
@@ -94,11 +103,15 @@ fn gc_alloc_array(s: Store&, mod_id: i64, type_idx: u32, elems: const wtype::Val
 
 // The caller checks the guest payload before popping any rooted operands.
 // Keep small arrays inline when a 4 KiB page would cost more than the values.
-fn new_guest_array(s: Store&, mod_id: i64, ty: u32, n: i64, bytes: bool,
+fn new_guest_array(s: Store&, mod_id: i64, ty: u32, n: i64, storage: wtype::StorageType,
     init: wtype::Value, fixed: const wtype::Value[:]) -> wtype::RefVal,wtype::Error {
-    if !bytes || n < BYTE_PAGE/GC_FIELD {
+    if storage.kind != wtype::StorageKind.I8 || n < BYTE_PAGE/GC_FIELD {
         if n == 0 || fixed.len != 0 { return gc_alloc_array(s,mod_id,ty,fixed); }
-        return gc_allocate(s,mod_id,ty,true,[init],false,wtype::RefVal {},n);
+        let r,e = gc_allocate(s,mod_id,ty,true,[init],false,wtype::RefVal {},n);
+        if wtype::err_is_ok(e) && init.kind != wtype::ValKind.Ref && wtype::storage_unpacked(storage).kind != wtype::ValKind.Ref {
+            s.gc_objs[r.idx].numeric_array = true;
+        }
+        return r,e;
     }
     let budget = gc_check_payload(s,n,true);
     if !wtype::err_is_ok(budget) { return wtype::RefVal {},budget; }
@@ -232,7 +245,7 @@ fn gc_sweep(s: Store&, marked: const u8[:]) -> CollectionStats {
             continue;
         }
         if obj.fields_start != next {
-            for j in obj.fields_len { s.gc_vals[next + j] = s.gc_vals[obj.fields_start + j]; }
+            s.gc_vals[next..next+obj.fields_len].move_from(s.gc_vals[obj.fields_start..obj.fields_start+obj.fields_len]);
             s.gc_objs[idx].fields_start = next;
         }
         next += obj.fields_len;
@@ -520,6 +533,8 @@ fn trace_store(s: Store&, cp: InstantiationCheckpoint, escaped: bool&, minor: bo
                 continue;
             }
             if !cp.exposed { charge(obj.fields_len); }
+            // The mark budget still accounts for every slot.
+            if obj.numeric_array { continue; }
             if obj.weak_table {
                 maps.push(r.idx);
                 for j in (obj.fields_len/2) {
@@ -529,11 +544,13 @@ fn trace_store(s: Store&, cp: InstantiationCheckpoint, escaped: bool&, minor: bo
                 continue;
             }
             for j in obj.fields_len {
-                let v = s.gc_vals[obj.fields_start + j];
-                if v.kind == wtype::ValKind.Ref {
-                    if !cp.exposed && (gc_ref(v.ref_val) || v.ref_val.kind == wtype::RefKind.Cont) { charge(1); }
-                    child(v.ref_val);
-                }
+                let at = obj.fields_start+j;
+                if s.gc_vals[at].kind != wtype::ValKind.Ref { continue; }
+                let kind = s.gc_vals[at].ref_val.kind;
+                if kind == wtype::RefKind.Null || kind == wtype::RefKind.I31 { continue; }
+                let child_ref = s.gc_vals[at].ref_val;
+                if !cp.exposed && (gc_ref(child_ref) || kind == wtype::RefKind.Cont) { charge(1); }
+                child(child_ref);
             }
             if obj.has_desc {
                 if !cp.exposed { charge(1); }
@@ -589,6 +606,8 @@ fn gc_copy_fields(s: Store&, src: wtype::RefVal, from: i64, end: i64,
     }
     let n = end - from;
     if x.byte_handle == 0 && y.byte_handle == 0 {
+        // This low-level copy also accepts untyped host objects.
+        if n > 0 && y.numeric_array && !x.numeric_array { s.gc_objs[dst.idx].numeric_array = false; }
         let start = x.fields_start + from;
         let dest = y.fields_start + to;
         s.gc_vals[dest..dest+n].move_from(s.gc_vals[start..start+n]);

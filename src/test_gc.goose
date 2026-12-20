@@ -90,18 +90,19 @@ fn descriptors(eng: const wrt::Engine&) {
 fn guest_bytes(eng: const wrt::Engine&) {
     var s = wrt::Store {};
     wrt::store_init(s,eng);
+    let bytes = wtype::StorageType { kind: wtype::StorageKind.I8, .. };
     let n: i64 = 8195;
     let cost = wrt::GC_HEADER+n*wrt::GC_FIELD;
     s.limits.max_gc_bytes = cost*2;
-    let _,dead = wrt::new_guest_array(s,0,0,n,true,wtype::val_i32(42),[]);
-    let r,e = wrt::new_guest_array(s,0,0,n,true,wtype::val_i32(256),[]);
+    let _,dead = wrt::new_guest_array(s,0,0,n,bytes,wtype::val_i32(42),[]);
+    let r,e = wrt::new_guest_array(s,0,0,n,bytes,wtype::val_i32(256),[]);
     require(wtype::err_is_ok(dead) && wtype::err_is_ok(e),"allocate packed guest arrays");
     var token = root(s,r);
     let obj = s.gc_objs[r.idx];
     require(obj.byte_handle == wrt::BYTE_GUEST && s.gc_vals.len == 0 && s.byte_pages.len == 6
         && s.byte_pages[3] < 0 && s.byte_pages[5] < 0,"sparse zero pages");
     wrt::fill_bytes(s,obj,4095,3,77);
-    let _,limit = wrt::new_guest_array(s,0,0,n,true,wtype::val_i32(0),[]);
+    let _,limit = wrt::new_guest_array(s,0,0,n,bytes,wtype::val_i32(0),[]);
     require(limit.kind == wtype::ErrorKind.ResourceLimit && s.gc_bytes == cost*2,"guest byte budget");
     let stats,err = wrt::store_collect_minor(s);
     require(wtype::err_is_ok(err) && stats.reclaimed == 1 && s.gc_bytes == cost
@@ -123,22 +124,50 @@ fn repeated_references(eng: const wrt::Engine&) {
     wrt::store_init(s,eng);
     let child = object(s,[]);
     let value = wtype::val_ref(child);
+    let any = wtype::RefType { heap: wtype::heap_abstract(wtype::HeapKind.Any), .. };
+    let refs = wtype::StorageType { val_type: wtype::vt_ref(any), .. };
     let cost = wrt::GC_HEADER + 257*wrt::GC_FIELD;
     s.limits.max_gc_bytes = s.gc_bytes + cost - 1;
-    let _,limit = wrt::new_guest_array(s,0,0,257,false,value,[]);
+    let _,limit = wrt::new_guest_array(s,0,0,257,refs,value,[]);
     require(limit.kind == wtype::ErrorKind.ResourceLimit && s.gc_vals.len == 0,"charge every repeated slot");
     s.limits.max_gc_bytes += 1;
-    let array,err = wrt::new_guest_array(s,0,0,257,false,value,[]);
+    let array,err = wrt::new_guest_array(s,0,0,257,refs,value,[]);
     require(wtype::err_is_ok(err) && s.gc_bytes == s.limits.max_gc_bytes,"exact repeated array budget");
     var token = root(s,array);
     collect(s,2,0);
     require(s.gc_vals.len == 257 && s.gc_vals[0] == value && s.gc_vals[256] == value,"retain repeated child");
     release(s,token);
     collect(s,0,2);
-    let _,stale = wrt::new_guest_array(s,0,0,257,false,value,[]);
+    let _,stale = wrt::new_guest_array(s,0,0,257,refs,value,[]);
     require(stale.kind == wtype::ErrorKind.Host && s.gc_bytes == 0,"reject stale initializer before allocation");
-    let empty,ok = wrt::new_guest_array(s,0,0,0,false,value,[]);
+    let empty,ok = wrt::new_guest_array(s,0,0,0,refs,value,[]);
     require(wtype::err_is_ok(ok) && s.gc_objs[empty.idx].fields_len == 0,"zero length stores no references");
+}
+
+fn numeric_arrays(eng: const wrt::Engine&) {
+    var s = wrt::Store {};
+    wrt::store_init(s,eng);
+    let _ = object(s,[wtype::val_i32(0)]);
+    let a,e = wrt::new_guest_array(s,0,0,128,wtype::StorageType {},wtype::val_u32(42),[]);
+    require(wtype::err_is_ok(e) && s.gc_objs[a.idx].numeric_array,"numeric backing");
+    var token = root(s,a);
+    s.limits.max_gc_mark_work = 129;
+    let _,limit = wrt::store_collect(s);
+    require(limit.kind == wtype::ErrorKind.ResourceLimit && s.gc_vals.len == 129,"charge untraced fields");
+    s.limits.max_gc_mark_work = 130;
+    collect(s,1,1);
+    require(s.gc_objs[a.idx].fields_start == 0 && s.gc_vals[0].lo == 42 && s.gc_vals[127].lo == 42,"overlapping compaction");
+
+    // Raw copies can introduce a reference even though typed guest writes cannot.
+    s.limits.max_gc_mark_work = 256;
+    let child = object(s,[]);
+    let source = object(s,[wtype::val_ref(child)]);
+    let copy = wrt::gc_copy_fields(s,source,0,1,a,127,128);
+    require(wtype::err_is_ok(copy) && !s.gc_objs[a.idx].numeric_array,"scan untyped copies");
+    collect(s,2,1);
+    require(wrt::gc_check(s,child).kind == wtype::ErrorKind.None,"copied reference stays live");
+    release(s,token);
+    collect(s,0,2);
 }
 
 fn budgets(eng: const wrt::Engine&) {
@@ -524,6 +553,7 @@ fn main() {
     descriptors(eng);
     budgets(eng);
     repeated_references(eng);
+    numeric_arrays(eng);
     guest_bytes(eng);
     deep_chain(eng);
     copies(eng);

@@ -4,6 +4,24 @@ All notable changes to `wtime` are documented in this file.
 
 ## Unreleased
 
+## [0.18.16] - 2026-12-20
+
+### Performance
+
+- Index imports by kind while preserving declaration order. Narrow x64
+  named calls by export length and byte before checking the full name.
+- Build a temporary name index when resolving many imports or replacing
+  reordered exports. Keep direct lookups for small batches and ordered replacements.
+- Initialize numeric arrays directly from data segments, preserving
+  floating-point and vector bits. Write element segments directly into existing arrays.
+- Skip tracing numeric array payloads and null or small integer references
+  while retaining collection work limits. Move live fields in bulk during compaction.
+
+### Build
+
+- Load the Store first in three Linux test harnesses to reduce bootstrap
+  compiler stack usage and compilation time.
+
 ## [0.18.15] - 2026-12-20
 
 ### Performance

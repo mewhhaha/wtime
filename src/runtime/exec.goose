@@ -271,7 +271,7 @@ fn eval_const_expr(
             } else {
                 init = if op == 0xFB06 { estack.pop() } else { wtype::val_default(wtype::storage_unpacked(ft.storage)) };
             }
-            let rv, egc = new_guest_array(s,mod_id,ins.a,n,ft.storage.kind == wtype::StorageKind.I8,init,evals);
+            let rv, egc = new_guest_array(s,mod_id,ins.a,n,ft.storage,init,evals);
             if !wtype::err_is_ok(egc) { return wtype::Value {}, egc; }
             estack.push(wtype::val_ref(rv));
         } else if op == 0xFB1A || op == 0xFB1B {
@@ -2084,6 +2084,36 @@ fn exec_bulk(eng: Engine&, s: Store&, inst_id: i64, ins: wdec::Instruction) -> w
     return step_err;
 }
 
+// The caller checked both ranges. Each slot already has its declared kind,
+// so write the raw bits directly, including float NaNs and both vector lanes.
+fn init_array_data(s: Store&, obj: GcObjRec, dst: i64, data: const u8[:], width: i64) {
+    if obj.byte_handle != 0 {
+        byte_write_slice(s,obj,dst,data);
+        return;
+    }
+    let base = obj.fields_start+dst;
+    let values = s.gc_vals[base..base+data.len/width];
+    if width == 1 {
+        for k in values.len { values[k].lo = data[k]; }
+    } else if width == 2 {
+        for k in values.len { values[k].lo = binary::u16le(data,2*k); }
+    } else if width == 4 {
+        for k in values.len {
+            // Keep the word load inline on the bootstrap compiler.
+            let p = 4*k;
+            values[k].lo = (data[p] as u32) | ((data[p+1] as u32)<<8)
+                | ((data[p+2] as u32)<<16) | ((data[p+3] as u32)<<24);
+        }
+    } else if width == 8 {
+        for k in values.len { values[k].lo = binary::u64le(data,8*k); }
+    } else {
+        for k in values.len {
+            values[k].lo = binary::u64le(data,16*k);
+            values[k].hi = binary::u64le(data,16*k+8);
+        }
+    }
+}
+
 fn exec_gc(eng: Engine&, s: Store&, fi_idx: i64, ins: wdec::Instruction) -> wtype::Error {
     var step_err = wtype::err_ok();
     let op = ins.opcode;
@@ -2160,7 +2190,7 @@ fn exec_gc(eng: Engine&, s: Store&, fi_idx: i64, ins: wdec::Instruction) -> wtyp
             } else {
                 init = if sub == 6 { s.stack.pop() } else { wtype::val_default(wtype::storage_unpacked(ft.storage)) };
             }
-            let rv, e = new_guest_array(s,mod_id,ins.a,n,ft.storage.kind == wtype::StorageKind.I8,init,evals);
+            let rv, e = new_guest_array(s,mod_id,ins.a,n,ft.storage,init,evals);
             step_err = e;
             if wtype::err_is_ok(e) { s.stack.push(wtype::val_ref(rv)); }
         }
@@ -2173,84 +2203,52 @@ fn exec_gc(eng: Engine&, s: Store&, fi_idx: i64, ins: wdec::Instruction) -> wtyp
         var dst: i64 = 0;
         var dest_obj = GcObjRec {};
         if init {
-            let start = wtype::val_as_u32(s.stack.pop()) as i64;
+            dst = wtype::val_as_u32(s.stack.pop()) as i64;
             let array = s.stack.pop().ref_val;
             if array.kind == wtype::RefKind.Null {
-                step_err = wtype::err_trap(wtype::TrapCode.NullReference, "null reference");
-            } else {
-                let obj = s.gc_objs[array.idx];
-                if start > obj.fields_len || n > obj.fields_len - start {
-                    step_err = array_bounds_trap();
-                }
-                dst = start;
-                dest_obj = obj;
+                return wtype::err_trap(wtype::TrapCode.NullReference, "null reference");
             }
+            dest_obj = s.gc_objs[array.idx];
+            if dst > dest_obj.fields_len || n > dest_obj.fields_len-dst { return array_bounds_trap(); }
         }
         // Source bounds take precedence over a new object's allocation budget.
-        let budget = if init { wtype::err_ok() } else { guest_payload(s, n, true) };
-        var evals: wtype::Value[>..] = [];
-        if wtype::err_is_ok(step_err) && (sub == 9 || sub == 18) {
-            let daddr = store_inst_data(s, inst_id, ins.b);
-            let d = s.datas[daddr];
-            let ft = eng.pool.fields[eng_subtype(eng, mod_id, ins.a).start1];
-            var elem_sz: i64 = 4;
-            if ft.storage.kind == wtype::StorageKind.I8 { elem_sz = 1; }
-            else if ft.storage.kind == wtype::StorageKind.I16 { elem_sz = 2; }
-            else if ft.storage.val_type.kind == wtype::ValKind.I64 || ft.storage.val_type.kind == wtype::ValKind.F64 { elem_sz = 8; }
-            else if ft.storage.val_type.kind == wtype::ValKind.V128 { elem_sz = 16; }
+        if sub == 9 || sub == 18 {
+            let d = s.datas[store_inst_data(s,inst_id,ins.b)];
+            let storage = eng.pool.fields[eng_subtype(eng,mod_id,ins.a).start1].storage;
+            let width = field_width(storage);
             let dlen = if d.dropped { 0 } else { wtype::span_len(d.span) };
-            if off > dlen || n * elem_sz > dlen - off {
-                step_err = wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds");
-            } else if !wtype::err_is_ok(budget) {
-                step_err = budget;
-            } else {
-                let bytes = eng_mod_slice(eng, d.mod_id, d.span);
-                if elem_sz == 1 {
-                    if !init && n >= BYTE_PAGE/GC_FIELD {
-                        let rv,e = new_guest_array(s,mod_id,ins.a,n,true,wtype::Value {},[]);
-                        if !wtype::err_is_ok(e) { return e; }
-                        dest_obj = s.gc_objs[rv.idx];
-                        s.stack.push(wtype::val_ref(rv));
-                    }
-                    if dest_obj.byte_handle != 0 {
-                        byte_write_slice(s,dest_obj,dst,bytes[off..off+n]);
-                        return wtype::err_ok();
-                    }
-                }
-                for k in 0..n {
-                    let p = off + k * elem_sz;
-                    if elem_sz == 1 { evals.push(wtype::val_u32(bytes[p])); }
-                    else if elem_sz == 2 { evals.push(wtype::val_u32(binary::u16le(bytes, p))); }
-                    else if elem_sz == 4 {
-                        let w = binary::u32le(bytes, p);
-                        evals.push(if ft.storage.val_type.kind == wtype::ValKind.F32 { wtype::val_f32_bits(w) } else { wtype::val_u32(w) });
-                    } else if elem_sz == 8 {
-                        let qw = binary::u64le(bytes, p);
-                        evals.push(if ft.storage.val_type.kind == wtype::ValKind.F64 { wtype::val_f64_bits(qw) } else { wtype::val_u64(qw) });
-                    } else {
-                        evals.push(wtype::val_v128(binary::u64le(bytes, p), binary::u64le(bytes, p + 8)));
-                    }
-                }
+            if off > dlen || n*width > dlen-off {
+                return wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds");
             }
-        } else if wtype::err_is_ok(step_err) {
-            let eaddr = store_inst_elem(s, inst_id, ins.b);
-            let el = s.elems[eaddr];
-            let elen = if el.dropped { 0 } else { el.len };
-            if off > elen || n > elen - off {
-                step_err = wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds table access");
-            } else if !wtype::err_is_ok(budget) {
-                step_err = budget;
-            } else {
-                for k in 0..n { evals.push(wtype::val_ref(s.elem_vals[el.start + off + k])); }
+            if !init {
+                let budget = guest_payload(s,n,true);
+                if !wtype::err_is_ok(budget) { return budget; }
+                let zero = wtype::val_default(wtype::storage_unpacked(storage));
+                let rv,e = new_guest_array(s,mod_id,ins.a,n,storage,zero,[]);
+                if !wtype::err_is_ok(e) { return e; }
+                dest_obj = s.gc_objs[rv.idx];
+                s.stack.push(wtype::val_ref(rv));
             }
+            let bytes = eng_mod_slice(eng,d.mod_id,d.span);
+            init_array_data(s,dest_obj,dst,bytes[off..off+n*width],width);
+            return wtype::err_ok();
         }
-        if init && wtype::err_is_ok(step_err) {
-            for k in 0..n { array_write(s,dest_obj,dst+k,evals[k]); }
-        } else if wtype::err_is_ok(step_err) {
-            let rv, e = gc_alloc_array(s, mod_id, ins.a, evals);
-            step_err = e;
-            if wtype::err_is_ok(e) { s.stack.push(wtype::val_ref(rv)); }
+        let el = s.elems[store_inst_elem(s,inst_id,ins.b)];
+        let elen = if el.dropped { 0 } else { el.len };
+        if off > elen || n > elen-off {
+            return wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds table access");
         }
+        if init {
+            for k in n { array_write(s,dest_obj,dst+k,wtype::val_ref(s.elem_vals[el.start+off+k])); }
+            return wtype::err_ok();
+        }
+        let budget = guest_payload(s,n,true);
+        if !wtype::err_is_ok(budget) { return budget; }
+        var evals: wtype::Value[>..] = [];
+        for k in n { evals.push(wtype::val_ref(s.elem_vals[el.start+off+k])); }
+        let rv,e = gc_alloc_array(s,mod_id,ins.a,evals);
+        if !wtype::err_is_ok(e) { return e; }
+        s.stack.push(wtype::val_ref(rv));
     } else if sub >= 11 && sub <= 13 {
         let idx = wtype::val_as_u32(s.stack.pop()) as i64;
         let rv = s.stack.pop().ref_val;
@@ -3622,11 +3620,12 @@ fn instantiate_prepare(eng: Engine&, s: Store&, mod_id: i64, cp: InstantiationCh
     var tg_addrs: u32[>..] = [];
 
     // 1. Resolve imports
+    var batch = LinkBatch { remaining: me.imports_len, .. };
     for i in me.imports_start..me.imports_start + me.imports_len {
         let imp = eng.pool.imports[i];
         let mname = eng_mod_slice(eng, mod_id, imp.module_span);
         let iname = eng_mod_slice(eng, mod_id, imp.name_span);
-        let ext,ok = resolve_import(s,links,mname,iname);
+        let ext,ok = resolve_import(s,links,mname,iname,batch);
         if !ok {
             var msg: u8[>..] = [];
             format(msg, "missing import ", mname, ".", iname);

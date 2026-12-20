@@ -63,9 +63,9 @@ fn instance_valid(s: const Store&, inst: InstanceHandle) -> bool {
         && inst.generation == s.instances[inst.index].generation
 }
 
-fn resolve_import(s: const Store&, l: const Linker&, group: const u8[:], field: const u8[:]) -> HostHandle,bool {
+fn resolve_import(s: const Store&, l: const Linker&, group: const u8[:], field: const u8[:], batch: LinkBatch&) -> HostHandle,bool {
     if l.pool != 0 { return linker_lookup(l,group,field); }
-    let value,ok = store_lookup_link(s,group,field);
+    let value,ok = store_lookup_link(s,group,field,batch);
     if !ok { return HostHandle {},false; }
     return handle(s,value.kind,value.addr),true;
 }

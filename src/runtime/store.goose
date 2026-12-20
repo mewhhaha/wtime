@@ -486,6 +486,8 @@ struct GcObjRec {
     // Nonzero for byte arrays. fields_start indexes byte_pages instead
     // of gc_vals. Guest arrays use BYTE_GUEST and host handles are even.
     byte_handle: u32 = 0,
+    // Set only for guest arrays whose declared elements cannot hold references.
+    numeric_array: bool = false,
     weak_table: bool = false,
     continuation: bool = false,
     is_array: bool = false,
@@ -1861,19 +1863,72 @@ fn table_grow(s: Store&, tbl_addr: u32, delta: u64, init_val: wtype::RefVal) -> 
 
 // ---- Linker & Export helpers ----
 
-fn find_link(s: const Store&, mod_name: const u8[:], item_name: const u8[:], hint: i64 = -1) -> i64 {
+// A batch sees one scope and stable link indices. During registration new
+// names need no index updates because a module's export names are unique.
+root struct LinkBatch {
+    remaining: i64,
+    scanned: i64 = 0,
+    slots: u32[>..] = [],
+}
+
+fn link_bucket(group: const u8[:], name: const u8[:], mask: i64) -> i64 {
+    (((hash(group) << 1) ^ hash(name)) & (mask as u64)) as i64
+}
+
+fn index_links(s: const Store&, slots: u32[>..]&) {
+    var size: i64 = 128;
+    while size < 2*s.links.len { size *= 2; }
+    slots.resize(size,0);
+    for link,i in s.links {
+        if link.scope != s.scope { continue; }
+        let group = s.link_bytes[link.mod_start..link.mod_start+link.mod_len];
+        let name = s.link_bytes[link.name_start..link.name_start+link.name_len];
+        var k = link_bucket(group,name,size-1);
+        while slots[k] != 0 { k = (k+1) & (size-1); }
+        slots[k] = (i+1) as u32;
+    }
+}
+
+fn find_link(s: const Store&, mod_name: const u8[:], item_name: const u8[:],
+    hint: i64 = -1, batch: LinkBatch&? = null) -> i64 {
     fn matches(i: i64) -> bool {
         let l = s.links[i];
         return l.scope == s.scope && s.link_bytes[l.mod_start..l.mod_start + l.mod_len] == mod_name
             && s.link_bytes[l.name_start..l.name_start + l.name_len] == item_name;
     }
+    if batch { batch.remaining -= 1; }
     if hint >= 0 && hint < s.links.len && matches(hint) { return hint; }
-    for i in s.links.len { if matches(i) { return i; } }
+    if batch {
+        // Repeated hits near the front cost less than building an index.
+        // Wait for two full scans' worth of work and at least seven more lookups.
+        if batch.slots.len == 0 && s.links.len >= 64 && s.links.len <= 0xffffffff
+            && batch.scanned >= 2*s.links.len && batch.remaining >= 7 {
+            index_links(s,batch.slots);
+        }
+        if batch.slots.len > 0 {
+            let mask = batch.slots.len-1;
+            var k = link_bucket(mod_name,item_name,mask);
+            while batch.slots[k] != 0 {
+                let i = (batch.slots[k] as i64)-1;
+                if matches(i) { return i; }
+                k = (k+1) & mask;
+            }
+            return -1;
+        }
+    }
+    for i in s.links.len {
+        if matches(i) {
+            if batch { batch.scanned += i+1; }
+            return i;
+        }
+    }
+    if batch { batch.scanned += s.links.len; }
     return -1;
 }
 
-fn store_define_link(s: Store&, mod_name: const u8[:], item_name: const u8[:], val: ExternVal, hint: i64 = -1) {
-    let i = find_link(s, mod_name, item_name, hint);
+fn store_define_link(s: Store&, mod_name: const u8[:], item_name: const u8[:], val: ExternVal,
+    hint: i64 = -1, batch: LinkBatch&? = null) {
+    let i = find_link(s, mod_name, item_name, hint, batch);
     if i < 0 {
         append_link(s, mod_name, item_name, val);
         return;
@@ -1898,8 +1953,8 @@ fn append_link(s: Store&, mod_name: const u8[:], item_name: const u8[:], val: Ex
     });
 }
 
-fn store_lookup_link(s: const Store&, mod_name: const u8[:], item_name: const u8[:]) -> ExternVal, bool {
-    let i = find_link(s, mod_name, item_name);
+fn store_lookup_link(s: const Store&, mod_name: const u8[:], item_name: const u8[:], batch: LinkBatch&? = null) -> ExternVal, bool {
+    let i = find_link(s, mod_name, item_name, -1, batch);
     if i >= 0 { return s.links[i].val, true; }
     return ExternVal {}, false;
 }
@@ -2004,12 +2059,13 @@ fn store_register_instance(s: Store&, inst_id: i64, as_name: const u8[:]) {
             break;
         }
     }
+    var batch = LinkBatch { remaining: inst.exports_len, .. };
     for i in inst.exports_len {
         let ex = s.inst_exports[inst.exports_start + i];
         let name = s.name_bytes[ex.name_start..ex.name_start + ex.name_len];
         // Repeated registrations usually keep their export order. Check
         // the candidate slot before falling back to a full name search.
-        if start >= 0 { store_define_link(s, as_name, name, ex.val, start + i); }
+        if start >= 0 { store_define_link(s, as_name, name, ex.val, start + i, batch); }
         else { append_link(s, as_name, name, ex.val); }
     }
 }
