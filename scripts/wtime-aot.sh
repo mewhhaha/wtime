@@ -19,7 +19,9 @@ unset WTIME_C_STAGE WTIME_C_TOOLCHAIN
 # Fast path: the native Linux host handles regular file I/O, atomic output,
 # PGO reads, and native cache directories directly without shell supervision.
 case "$AOT_ELF:$host_entry" in
-    *.host.elf:*|*:--wt-inner)
+    # Packaged x64 already dispatches native commands before entering sh.
+    # Packaged ARM64 needs the staging path below to set executable modes.
+    *.host.elf:--allow-files)
         if [ $# -gt 0 ] && [ -z "${WTIME_CACHE_REFRESH-}" ]; then
             wt_fast=1
             wt_prev=
