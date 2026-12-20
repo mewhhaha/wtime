@@ -120,7 +120,7 @@ fn xl_metadata(a: X64Asm&, m: const wdec::Module&, names: u8[>..]&, syms: ElfSym
 }
 
 // Compare RSI[0..RDX], restoring every argument before the next candidate.
-fn xl_match(a: X64Asm&, name: const u8[:], miss: i64, checked: bool = false) {
+fn xl_match(a: X64Asm&, name: const u8[:], miss: i64, checked: bool = false, inline_words: bool = false) {
     if !checked {
         x64_cmp_ri(a,true,RDX,name.len as i32);
         x64_jcc(a,CC_NE,miss);
@@ -129,14 +129,15 @@ fn xl_match(a: X64Asm&, name: const u8[:], miss: i64, checked: bool = false) {
     }
     // Compare short names in place, keeping all argument registers live.
     // The first and last loads can overlap but never cross the name.
-    if name.len <= 8 {
+    if name.len <= 8 || (inline_words && name.len <= 24) {
         if name.len >= 4 {
-            let first,_ = binary::read_u32le(name,0);
-            x64_alu_mi(a,false,7,RSI,0,first as! i32);
-            if name.len > 4 {
-                x64_jcc(a,CC_NE,miss);
-                let last,_ = binary::read_u32le(name,name.len-4);
-                x64_alu_mi(a,false,7,RSI,(name.len-4) as i32,last as! i32);
+            var pos: i64 = 0;
+            while pos < name.len {
+                let at = min(pos,name.len-4);
+                let word,_ = binary::read_u32le(name,at);
+                x64_alu_mi(a,false,7,RSI,at as i32,word as! i32);
+                pos += 4;
+                if pos < name.len { x64_jcc(a,CC_NE,miss); }
             }
         } else {
             if name.len >= 2 {
@@ -174,29 +175,72 @@ fn xl_handle(a: X64Asm&, active: bool, fail: i64) {
     x64_jcc(a,CC_NE,fail);
 }
 
-fn xl_global(a: X64Asm&, m: const wdec::Module&, active: bool, set: bool) {
+fn xl_global_tag(k: wtype::ValKind) -> u32 {
+    if k == wtype::ValKind.I32 { return 0; }
+    if k == wtype::ValKind.I64 { return 1; }
+    if k == wtype::ValKind.F32 { return 2; }
+    if k == wtype::ValKind.F64 { return 3; }
+    return 4;
+}
+
+fn xl_global_value(a: X64Asm&, tag: u32, off: i32, set: bool) {
+    let narrow = tag == 0 || tag == 2;
+    if set {
+        if narrow { x64_mov_rr(a,false,RCX,RCX); }
+        x64_mov_mr(a,true,RDI,off,RCX);
+    } else {
+        x64_mov_rm(a,!narrow,RAX,RDI,off);
+        xl_optional(a,RCX,RAX,8);
+        x64_mov_ri32(a,RAX,tag);
+        xl_optional(a,R8,RAX,1);
+    }
+    xl_status(a,0);
+}
+
+fn xl_global(a: X64Asm&, m: const wdec::Module&, active: bool, set: bool,
+    order: const u32[:], shared: i64) {
     let fail = x64_new_label(a);
     xl_handle(a,active,fail);
-    for ex in m.exports {
-        if ex.kind != wtype::ExternalKind.Global { continue; }
+    for i in order {
+        let ex = m.exports[i];
         let ty = m.globals[ex.index].ty;
-        let k = ty.value.kind;
-        if (set && !ty.mutable) || k == wtype::ValKind.V128 { continue; }
-        let miss = x64_new_label(a);
-        xl_match(a,wdec::mod_slice(m,ex.name),miss);
-        let off = 128+8*(ex.index as i32);
-        if set {
-            if library_narrow(k) { x64_mov_rr(a,false,RCX,RCX); }
-            x64_mov_mr(a,true,RDI,off,RCX);
-        } else {
-            x64_mov_rm(a,!library_narrow(k),RAX,RDI,off);
-            xl_optional(a,RCX,RAX,8);
-            x64_mov_ri32(a,RAX,if k == wtype::ValKind.I32 { 0 } else if k == wtype::ValKind.I64 { 1 }
-                else if k == wtype::ValKind.F32 { 2 } else if k == wtype::ValKind.F64 { 3 } else { 4 });
-            xl_optional(a,R8,RAX,1);
+        if !set || ty.mutable {
+            let miss = x64_new_label(a);
+            xl_match(a,wdec::mod_slice(m,ex.name),miss,false,shared >= 0);
+            xl_global_value(a,xl_global_tag(ty.value.kind),128+8*(ex.index as i32),set);
+            x64_bind(a,miss);
         }
-        xl_status(a,0);
-        x64_bind(a,miss);
+        // Keep the first export direct even when the tail uses a tree.
+        if shared >= 0 {
+            x64_mov_ri32(a,R9,if set { 1 } else { 0 });
+            x64_jmp(a,shared);
+            break;
+        }
+    }
+    x64_bind(a,fail);
+    xl_status(a,1);
+}
+
+// All three entry points have checked their handles. R9 selects get or set,
+// RCX retains the output pointer or new value. Each hit puts the slot in RDI.
+fn xl_shared_globals(a: X64Asm&, m: const wdec::Module&, order: u32[>..]&) {
+    let fail = x64_new_label(a);
+    var targets: i64[>..] = [];
+    // Five ABI tags for immutable globals followed by the mutable variants.
+    for _ in 10 { targets.push(x64_new_label(a)); }
+    xl_sort_tail(m,order);
+    xl_named_exports(a,m,targets,order,fail,-1,0,false);
+    x64_jmp(a,fail);
+    for label,i in targets {
+        x64_bind(a,label);
+        x64_test_rr(a,false,R9,R9);
+        if i >= 5 {
+            x64_jcc(a,CC_E,targets[i-5]);
+            xl_global_value(a,(i-5) as u32,0,true);
+        } else {
+            x64_jcc(a,CC_NE,fail);
+            xl_global_value(a,i as u32,0,false);
+        }
     }
     x64_bind(a,fail);
     xl_status(a,1);
@@ -356,9 +400,21 @@ fn xl_resume(a: X64Asm&) {
     xl_leave(a);
 }
 
-fn xl_callback(a: X64Asm&, m: const wdec::Module&, imp: wdec::ImportRec, index: u32, fail: i64, roles: const u8[:]) -> bool {
+fn xl_callback(a: X64Asm&, m: const wdec::Module&, imp: wdec::ImportRec, index: u32, fail: i64, roles: const u8[:], shared: i64[:]) -> bool {
     let ft = m.subtypes[imp.type_idx];
     if callback_mismatch(m,imp,a.typed_callbacks).len != 0 { return false; }
+    let dispatch = wdec::mod_slice(m,imp.module_span) == "squid:par" && wdec::mod_slice(m,imp.name_span) == "dispatch";
+    // Each import keeps a distinct entry and passes its ordinal in R10.
+    // Dispatch has an extra view check, so it cannot share an ordinary stub.
+    let share = shared.len > 0 && !dispatch;
+    if share {
+        x64_mov_ri32(a,R10,index);
+        let target = shared[imp.type_idx];
+        if target >= 0 { x64_jmp(a,target); return true; }
+        let entry = x64_new_label(a);
+        shared[imp.type_idx] = entry;
+        x64_bind(a,entry);
+    }
     // Direct scalar exports have no callback channel. Preserve their
     // unknown-import stub, including for private linker operation names.
     let protocol = x64_new_label(a);
@@ -367,7 +423,7 @@ fn xl_callback(a: X64Asm&, m: const wdec::Module&, imp: wdec::ImportRec, index: 
     x64_jcc(a,CC_NE,protocol);
     host_return(a,ft.len1 as i32,ft.len2 > 0);
     x64_bind(a,protocol);
-    if wdec::mod_slice(m,imp.module_span) == "squid:par" && wdec::mod_slice(m,imp.name_span) == "dispatch" {
+    if dispatch {
         xl_check_rw(a,roles,R15,fail);
     }
     x64_mov_rm(a,true,RAX,R15,XL_CALLBACK);
@@ -413,7 +469,8 @@ fn xl_callback(a: X64Asm&, m: const wdec::Module&, imp: wdec::ImportRec, index: 
     x64_mov_mr(a,true,RSP,16,RDX);
     x64_mov_rm(a,true,RDI,R15,XL_USER);
     x64_mov_rr(a,true,RSI,RSP);
-    x64_mov_ri32(a,RDX,index);
+    if share { x64_mov_rr(a,false,RDX,R10); }
+    else { x64_mov_ri32(a,RDX,index); }
     x64_lea_disp(a,R9,RSP,16);
     a.code.append([0xff,0xd0]); // call rax
     a.code.append([0x0f,0xae]); // restore guest MXCSR
@@ -683,9 +740,18 @@ fn xl_error(a: X64Asm&, ptr: u8, code: u32) {
     xl_status(a,if code == 19 { 2 } else { 1 });
 }
 
+fn xl_sort_tail(m: const wdec::Module&, order: u32[>..]&) {
+    let _ = swap_remove(order,0);
+    sort(order) { x,y =>
+        let l = wdec::mod_slice(m,m.exports[x].name);
+        let r = wdec::mod_slice(m,m.exports[y].name);
+        l.len < r.len || (l.len == r.len && compare(l,r) < 0)
+    };
+}
+
 // Order by length, then bytes. Within a single length the first differing
 // byte is monotone. Each branch narrows the candidates, never proving a hit.
-recursive fn xl_named_calls(a: X64Asm&, m: const wdec::Module&, funcs: const i64[:],
+recursive fn xl_named_exports(a: X64Asm&, m: const wdec::Module&, targets: const i64[:],
     order: const u32[:], missing: i64, done: i64, depth: i64, checked: bool) {
     fn name(i: i64) -> const u8[:] {
         return wdec::mod_slice(m,m.exports[order[i]].name);
@@ -719,18 +785,28 @@ recursive fn xl_named_calls(a: X64Asm&, m: const wdec::Module&, funcs: const i64
             x64_cmp_ri(a,true,RDX,cutoff as i32);
         }
         x64_jcc(a,CC_AE,high);
-        xl_named_calls(a,m,funcs,order[..mid],missing,done,depth+1,same);
+        xl_named_exports(a,m,targets,order[..mid],missing,done,depth+1,same);
         x64_jmp(a,missing);
         x64_bind(a,high);
-        xl_named_calls(a,m,funcs,order[mid..],missing,done,depth+1,same);
+        xl_named_exports(a,m,targets,order[mid..],missing,done,depth+1,same);
         return;
     }
     for i in order {
         let ex = m.exports[i];
+        let miss = x64_new_label(a);
+        let global = ex.kind == wtype::ExternalKind.Global;
+        xl_match(a,wdec::mod_slice(m,ex.name),miss,checked,global);
+        if global {
+            let ty = m.globals[ex.index].ty;
+            var slot = xl_global_tag(ty.value.kind);
+            if ty.mutable { slot += 5; }
+            x64_lea_disp(a,RDI,RDI,128+8*(ex.index as i32));
+            x64_jmp(a,targets[slot]);
+            x64_bind(a,miss);
+            continue;
+        }
         let idx,_ = wdec::mod_func_type_idx(m,ex.index);
         let ty = m.subtypes[idx];
-        let miss = x64_new_label(a);
-        xl_match(a,wdec::mod_slice(m,ex.name),miss,checked);
         xl_enter(a,R8,R9,1);
         x64_mov_rr(a,true,R15,RDI);
         xl_switch(a,false);
@@ -738,7 +814,7 @@ recursive fn xl_named_calls(a: X64Asm&, m: const wdec::Module&, funcs: const i64
             if library_narrow(m.val_types[ty.start1].kind) { x64_mov_rr(a,false,RCX,RCX); }
             x64_push(a,RCX);
         }
-        x64_call(a,funcs[ex.index]);
+        x64_call(a,targets[ex.index]);
         store_check_exception(a,a.uncaught);
         if ty.len2 == 1 {
             x64_pop(a,RAX);
@@ -768,15 +844,10 @@ fn xl_call(a: X64Asm&, m: const wdec::Module&, funcs: const i64[:]) {
     }
     if order.len > 7 {
         // Keep the first callable export on the original direct path.
-        xl_named_calls(a,m,funcs,order[..1],missing,done,0,false);
-        let _ = swap_remove(order,0);
-        sort(order) { x,y =>
-            let l = wdec::mod_slice(m,m.exports[x].name);
-            let r = wdec::mod_slice(m,m.exports[y].name);
-            l.len < r.len || (l.len == r.len && compare(l,r) < 0)
-        };
+        xl_named_exports(a,m,funcs,order[..1],missing,done,0,false);
+        xl_sort_tail(m,order);
     }
-    xl_named_calls(a,m,funcs,order,missing,done,0,false);
+    xl_named_exports(a,m,funcs,order,missing,done,0,false);
     x64_bind(a,missing);
     xl_status(a,3);
     x64_bind(a,busy);
@@ -867,10 +938,18 @@ fn xl_library(a: X64Asm&, m: const wdec::Module&, funcs: const i64[:], guards: b
     xl_memory(a,false);
     xl_symbol(a,names,syms,"wtime_aot_mem_grow");
     xl_grow(a,m,guards);
+    var globals: u32[>..] = [];
+    for ex,i in m.exports {
+        if ex.kind == wtype::ExternalKind.Global && m.globals[ex.index].ty.value.kind != wtype::ValKind.V128 {
+            globals.push(i as u32);
+        }
+    }
+    var shared: i64 = -1;
+    if globals.len >= 16 { shared = x64_new_label(a); }
     xl_symbol(a,names,syms,"wtime_aot_get_global");
-    xl_global(a,m,false,false);
+    xl_global(a,m,false,false,globals,shared);
     xl_symbol(a,names,syms,"wtime_aot_set_global");
-    xl_global(a,m,false,true);
+    xl_global(a,m,false,true,globals,shared);
     xl_symbol(a,names,syms,"wtime_aot_active_mem_data");
     xl_memory(a,true);
     xl_symbol(a,names,syms,"wtime_aot_active_allocate");
@@ -878,7 +957,11 @@ fn xl_library(a: X64Asm&, m: const wdec::Module&, funcs: const i64[:], guards: b
     xl_symbol(a,names,syms,"wtime_aot_active_reset");
     xl_fixed(a,m,funcs,"wtime:reset",true);
     xl_symbol(a,names,syms,"wtime_aot_active_get_global");
-    xl_global(a,m,true,false);
+    xl_global(a,m,true,false,globals,shared);
+    if shared >= 0 {
+        x64_bind(a,shared);
+        xl_shared_globals(a,m,globals);
+    }
     xl_symbol(a,names,syms,"wtime_aot_bind_ro_memory");
     xl_bind_view(a,m,roles,VIEW_RO,true,guards);
     xl_symbol(a,names,syms,"wtime_aot_unbind_ro_memory");

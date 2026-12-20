@@ -4,6 +4,17 @@ All notable changes to `wtime` are documented in this file.
 
 ## Unreleased
 
+## [0.18.17] - 2026-12-21
+
+### Performance
+
+- Share one name lookup across global reads, writes and callback reads in
+  x64 libraries with at least 16 accessible global exports. Keep the first
+  export on a direct path.
+- Share callback code by function type in x64 libraries with at least 128
+  imported functions. Each callback keeps its import index. Squid dispatch
+  retains its separate writable memory check.
+
 ## [0.18.16] - 2026-12-20
 
 ### Performance

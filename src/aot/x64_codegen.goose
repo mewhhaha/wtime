@@ -3755,6 +3755,8 @@ fn compile_x64_with_labels<Bind>(
             }
         }
     }
+    var shared_callbacks: i64[>..] = [];
+    if library && m.imported_funcs >= 128 { shared_callbacks.resize(m.subtypes.len,-1); }
     // Bind import stubs
     var imp_f_idx: i64 = 0;
     var sparse_host = false;
@@ -3764,7 +3766,7 @@ fn compile_x64_with_labels<Bind>(
         if imp.kind == wdec::ImportKindTag.Func || imp.kind == wdec::ImportKindTag.ExactFunc {
             if library {
                 x64_bind(a,func_lbls[imp_f_idx]);
-                if !xl_callback(a,m,imp,imp_f_idx as u32,host_trap,roles) {
+                if !xl_callback(a,m,imp,imp_f_idx as u32,host_trap,roles,shared_callbacks) {
                     return wtype::err_new(wtype::ErrorKind.Link,"unsupported x64 library callback signature");
                 }
                 imp_f_idx += 1;

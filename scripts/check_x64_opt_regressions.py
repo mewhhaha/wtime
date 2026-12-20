@@ -77,6 +77,87 @@ def check_named_calls(aot: str, conf: str, tmp: Path) -> None:
         assert call_cdylib_i32(lib, name, 41)[0] == 3, name
 
 
+def check_shared_lookups(aot: str, conf: str, tmp: Path) -> None:
+    from aot_library import call_export
+
+    ptr, byte, word = ctypes.c_void_p, ctypes.c_uint8, ctypes.c_uint64
+    out = ctypes.POINTER(word)
+    # Exercise both sides of the thresholds. Imports deliberately reuse one
+    # type, but the host must still see the original ordinal for each call.
+    for count, imports in ((15, 127), (16, 128)):
+        names = ["first", "", "a\0b", "åβ", "a" * 40]
+        names.extend(f"common_prefix_{i:03}" for i in range(count - len(names)))
+        fields = ['(type $cb (func (param i32) (result i32)))']
+        fields.extend(f'(import "env" "f{i}" (func (type $cb)))' for i in range(imports - 2))
+        fields.extend(['(import "squid:par" "dispatch" (func (type $cb)))',
+                       '(import "env" "last" (func (type $cb)))',
+                       '(memory 1)', '(memory (export "squid:host_rw") 0 1)'])
+        for i, name in enumerate(names):
+            escaped = name.replace("\0", r"\00")
+            kind = ("i32", "i64", "f32", "f64")[i % 4]
+            ty = kind
+            if i % 8 >= 4:
+                ty = f"(mut {kind})"
+            fields.append(f'(global (export "{escaped}") {ty} ({kind}.const 0))')
+        fields.append(f'(func (export "run") (result i32) i32.const 41 call 0 call {imports - 1})')
+        fields.append(f'(func (export "dispatch") (result i32) i32.const 7 call {imports - 2})')
+        stem = f"shared-{count}"
+        wasm = encode(conf, tmp, stem, "(module " + " ".join(fields) + ")")
+        lib = tmp / f"{stem}.so"
+        run([aot, str(wasm), "--backend", "x64", "--cdylib", "-o", str(lib)])
+        api = ctypes.CDLL(str(lib))
+        api.wtime_aot_new.argtypes = [ptr, ptr, word, ptr]
+        api.wtime_aot_new.restype = ptr
+        api.wtime_aot_call_export.argtypes = [ptr, ptr, word, word, out, ptr]
+        api.wtime_aot_drop.argtypes = [ptr]
+        api.wtime_aot_drop.restype = None
+        api.wtime_aot_set_global.argtypes = [ptr, ptr, word, word]
+        api.wtime_aot_bind_rw_memory.argtypes = [ptr, ctypes.c_uint32, ptr, word]
+        api.wtime_aot_unbind_rw_memory.argtypes = [ptr, ctypes.c_uint32]
+        get, active_get = api.wtime_aot_get_global, api.wtime_aot_active_get_global
+        get.argtypes = active_get.argtypes = [ptr, ptr, word, out, ptr]
+        seen = []
+
+        @ctypes.CFUNCTYPE(ctypes.c_int, ptr, ptr, ctypes.c_uint32, word, word, out)
+        def host(user, active, index, token, value, result):
+            bits, tag = word(), byte()
+            key = names[7].encode()
+            status = active_get(active, key, len(key), ctypes.byref(bits), ctypes.byref(tag))
+            seen.append((index, value, status, bits.value, tag.value))
+            result[0] = value + 1
+            return 0
+
+        ctx = api.wtime_aot_new(None, host, 0, ctypes.byref(byte()))
+        assert ctx
+        try:
+            for i, name in enumerate(names):
+                key = name.encode()
+                bits, tag = word(), byte(255)
+                value = 0x1122334455667700 + i
+                assert api.wtime_aot_set_global(ctx, key, len(key), value) == int(i % 8 < 4)
+                if i % 8 < 4:
+                    value = 0
+                if i % 2 == 0:
+                    value &= 0xffffffff
+                assert get(ctx, key, len(key), ctypes.byref(bits), ctypes.byref(tag)) == 0
+                assert (bits.value, tag.value) == (value, i % 4)
+            assert get(ctx, None, 3, None, None) == 1
+            assert get(ctx, b"common_prefix_099", 17, None, None) == 1
+            assert api.wtime_aot_set_global(ctx, b"a\0c", 3, 5) == 1
+            # Only dispatch must reject a bound writable view, even though
+            # all three imports share a signature.
+            assert api.wtime_aot_bind_rw_memory(ctx, 1, None, 0) == 0
+            assert call_export(api, ctx, b"dispatch", 0) == (2, 19)
+            assert call_export(api, ctx, b"run", 0) == (0, 43)
+            assert api.wtime_aot_unbind_rw_memory(ctx, 1) == 0
+            assert call_export(api, ctx, b"dispatch", 0) == (0, 8)
+            expected = (0, 0x1122334455667707, 3)
+            assert seen == [(0, 41, *expected), (imports - 1, 42, *expected),
+                            (imports - 2, 7, *expected)]
+        finally:
+            api.wtime_aot_drop(ctx)
+
+
 def check_byte_hash(aot: str, conf: str, cli: str, tmp: Path) -> None:
     # Arbitrary odd prime (0x9e3779b1), sub_const=48, store8 to dst=4096, plus dynamic fallback tests.
     # Packed arg: n = arg & 0xFFFF, bad_pos = (arg >> 16) - 1 (-1 means none).
@@ -485,6 +566,7 @@ def main() -> int:
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
         check_named_calls(aot, conf, tmp)
+        check_shared_lookups(aot, conf, tmp)
         check_backward_copies(aot, conf, tmp)
         check_compact_initializers(aot, conf, tmp)
         check_byte_hash(aot, conf, cli, tmp)
@@ -492,7 +574,7 @@ def main() -> int:
         check_byte_filter_fused(aot, conf, cli, tmp)
         check_gemm_and_heap(aot, conf, cli, tmp)
         check_ecs_and_dce_and_compress(aot, conf, cli, tmp)
-    print("x64 opt regressions passed (named calls, backward copies, compact initializers, switches, byte_hash, word_hash, fused_filter, gemm, heapsort, ecs, dce, compressed_elf)")
+    print("x64 opt regressions passed (named calls, shared lookups, backward copies, compact initializers, switches, byte_hash, word_hash, fused_filter, gemm, heapsort, ecs, dce, compressed_elf)")
     return 0
 
 
