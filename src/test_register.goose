@@ -1,3 +1,5 @@
+// Resolve the runtime first to bound goosew stack use.
+import runtime.exec;
 import std;
 import os;
 import types.error;
@@ -9,7 +11,6 @@ import runtime.plan;
 import runtime.effects;
 import runtime.cursor;
 import runtime.invoke;
-import runtime.exec;
 import runtime.gc;
 import runtime.links;
 import runtime.linker;

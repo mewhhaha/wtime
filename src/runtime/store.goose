@@ -484,7 +484,7 @@ struct WeakEntry {
 
 struct GcObjRec {
     // Nonzero for byte arrays. fields_start indexes byte_pages instead
-    // of gc_vals, and the raw handle selects an old or nursery slot.
+    // of gc_vals. Guest arrays use BYTE_GUEST and host handles are even.
     byte_handle: u32 = 0,
     weak_table: bool = false,
     continuation: bool = false,

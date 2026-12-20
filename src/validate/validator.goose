@@ -2348,6 +2348,16 @@ fn first_duplicate_export(m: const wdec::Module&, bytes: const u8[:]) -> i64 {
         return count;
     }
 
+    // Already ordered exports need neither the index nor a second pass.
+    var next: i64 = 1;
+    while next < count {
+        let cmp = compare(name(next-1),name(next));
+        if cmp == 0 { return next; }
+        if cmp > 0 { break; }
+        next += 1;
+    }
+    if next == count { return count; }
+
     var order: u32[>..] = [];
     order_exports(m, bytes, order);
     var first = count;

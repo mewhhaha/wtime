@@ -8,6 +8,7 @@ import runtime.store;
 import runtime.exec;
 import runtime.host;
 import runtime.gc;
+import runtime.packed;
 import runtime.externals;
 import conformance.workers;
 
@@ -84,6 +85,37 @@ fn descriptors(eng: const wrt::Engine&) {
     require(wrt::descriptor_matches(s, a, desc) && wrt::descriptor_matches(s, b, desc), "shared descriptor");
     release(s, clone);
     collect(s, 0, 4);
+}
+
+fn guest_bytes(eng: const wrt::Engine&) {
+    var s = wrt::Store {};
+    wrt::store_init(s,eng);
+    let n: i64 = 8195;
+    let cost = wrt::GC_HEADER+n*wrt::GC_FIELD;
+    s.limits.max_gc_bytes = cost*2;
+    let _,dead = wrt::new_guest_array(s,0,0,n,true,wtype::val_i32(42),[]);
+    let r,e = wrt::new_guest_array(s,0,0,n,true,wtype::val_i32(256),[]);
+    require(wtype::err_is_ok(dead) && wtype::err_is_ok(e),"allocate packed guest arrays");
+    var token = root(s,r);
+    let obj = s.gc_objs[r.idx];
+    require(obj.byte_handle == wrt::BYTE_GUEST && s.gc_vals.len == 0 && s.byte_pages.len == 6
+        && s.byte_pages[3] < 0 && s.byte_pages[5] < 0,"sparse zero pages");
+    wrt::fill_bytes(s,obj,4095,3,77);
+    let _,limit = wrt::new_guest_array(s,0,0,n,true,wtype::val_i32(0),[]);
+    require(limit.kind == wtype::ErrorKind.ResourceLimit && s.gc_bytes == cost*2,"guest byte budget");
+    let stats,err = wrt::store_collect_minor(s);
+    require(wtype::err_is_ok(err) && stats.reclaimed == 1 && s.gc_bytes == cost
+        && s.byte_old.len == 0 && s.byte_young.len == 0,"guest bytes in minor collection");
+    wrt::reclaim_inactive_gc_space(s);
+    let moved = s.gc_objs[r.idx];
+    require(moved.fields_start == 0 && wrt::array_read(s,moved,4094).lo == 0
+        && wrt::array_read(s,moved,4095).lo == 77 && wrt::array_read(s,moved,4097).lo == 77
+        && wrt::array_read(s,moved,4098).lo == 0,"packed compaction");
+    collect(s,1,0);
+    require(s.gc_bytes == cost,"full collection retained byte charge");
+    release(s,token);
+    collect(s,0,1);
+    require(s.gc_bytes == 0 && s.byte_pages.len == 0,"released guest bytes");
 }
 
 fn budgets(eng: const wrt::Engine&) {
@@ -468,6 +500,7 @@ fn main() {
     cycles(eng);
     descriptors(eng);
     budgets(eng);
+    guest_bytes(eng);
     deep_chain(eng);
     copies(eng);
     providers(eng);

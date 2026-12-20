@@ -88,6 +88,35 @@ fn gc_alloc_array(s: Store&, mod_id: i64, type_idx: u32, elems: const wtype::Val
     return gc_allocate(s, mod_id, type_idx, true, elems, false, wtype::RefVal {});
 }
 
+// The caller checks the guest payload before popping any rooted operands.
+// Keep small arrays inline when a 4 KiB page would cost more than the values.
+fn new_guest_array(s: Store&, mod_id: i64, ty: u32, n: i64, bytes: bool,
+    init: wtype::Value, fixed: const wtype::Value[:]) -> wtype::RefVal,wtype::Error {
+    if !bytes || n < BYTE_PAGE/GC_FIELD {
+        if fixed.len != 0 { return gc_alloc_array(s,mod_id,ty,fixed); }
+        var values: wtype::Value[>..] = [];
+        values.resize(n,init);
+        return gc_alloc_array(s,mod_id,ty,values);
+    }
+    let budget = gc_check_payload(s,n,true);
+    if !wtype::err_is_ok(budget) { return wtype::RefVal {},budget; }
+    let r,err = gc_alloc_array(s,mod_id,ty,[]);
+    if !wtype::err_is_ok(err) { return r,err; }
+    let at = s.byte_pages.len;
+    s.gc_objs[r.idx].byte_handle = BYTE_GUEST;
+    s.gc_objs[r.idx].fields_start = at;
+    s.gc_objs[r.idx].fields_len = n;
+    s.gc_bytes += n*GC_FIELD;
+    s.byte_pages.resize(at+byte_page_count(n),-1);
+    let obj = s.gc_objs[r.idx];
+    if fixed.len != 0 {
+        for v,i in fixed { array_write(s,obj,i,v); }
+    } else if (init.lo as! u8) != 0 {
+        fill_bytes(s,obj,0,n,init.lo as! u8);
+    }
+    return r,err;
+}
+
 fn publish_value(s: Store&, v: wtype::Value) {
     if v.kind == wtype::ValKind.Ref && v.ref_val.kind != wtype::RefKind.Null { s.published.push(v); }
 }
@@ -195,7 +224,8 @@ fn gc_sweep(s: Store&, marked: const u8[:]) -> CollectionStats {
                 let handle = byte_register(s,idx,false);
                 s.gc_objs[idx].byte_handle = handle;
             }
-            packed_bytes += obj.fields_len;
+            if obj.byte_handle == BYTE_GUEST { packed_bytes += GC_FIELD * obj.fields_len; }
+            else { packed_bytes += obj.fields_len; }
             pages += count_pages;
             continue;
         }
@@ -421,7 +451,7 @@ fn trace_store(s: Store&, cp: InstantiationCheckpoint, escaped: bool&, minor: bo
         for j in s.gc_promoted..s.gc_order.len {
             let idx = s.gc_order[j];
             let h = s.gc_objs[idx].byte_handle;
-            if h != 0 && (h & BYTE_YOUNG) == 0 { objects[idx] = 1; }
+            if h != 0 && h != BYTE_GUEST && (h & BYTE_YOUNG) == 0 { objects[idx] = 1; }
         }
         for c,i in s.conts {
             if c.alive && objects[c.gc_slot] != 0 {
@@ -483,7 +513,10 @@ fn trace_store(s: Store&, cp: InstantiationCheckpoint, escaped: bool&, minor: bo
             }
         } else {
             let obj = s.gc_objs[r.idx];
-            if obj.byte_handle != 0 { continue; }
+            if obj.byte_handle != 0 {
+                if obj.byte_handle == BYTE_GUEST && !cp.exposed { charge(obj.fields_len); }
+                continue;
+            }
             if !cp.exposed { charge(obj.fields_len); }
             if obj.weak_table {
                 maps.push(r.idx);
@@ -557,6 +590,8 @@ fn gc_copy_fields(s: Store&, src: wtype::RefVal, from: i64, end: i64,
         let start = x.fields_start + from;
         let dest = y.fields_start + to;
         s.gc_vals[dest..dest+n].move_from(s.gc_vals[start..start+n]);
+    } else if x.byte_handle != 0 && y.byte_handle != 0 {
+        copy_bytes_paged(s,x,from,y,to,n);
     } else if dst.idx == src.idx && to > from {
         var i = n;
         while i > 0 {

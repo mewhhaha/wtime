@@ -55,3 +55,33 @@
   (import "untouched" "a" (func $orig (result i32)))
   (func (export "read") (result i32 i32 i32) call $a call $b call $orig))
 (assert_return (invoke "read") (i32.const 17) (i32.const 6) (i32.const 5))
+
+;; The same i8 type can have small and paged backing storage.
+(module
+  (type $b (array (mut i8)))
+  (data $d "\01\ff\03\04")
+  (global $v (ref $b) (array.new_default $b (i32.const 8200)))
+  (func (export "bytes") (result i32 i32 i32 i32)
+    (local $tiny (ref null $b))
+    (local.set $tiny (array.new_fixed $b 3 (i32.const 7) (i32.const 8) (i32.const 9)))
+    (array.init_data $b $d (global.get $v) (i32.const 4094) (i32.const 0) (i32.const 4))
+    (array.copy $b $b (global.get $v) (i32.const 4095) (global.get $v) (i32.const 4094) (i32.const 4))
+    (array.copy $b $b (global.get $v) (i32.const 8191) (local.get $tiny) (i32.const 0) (i32.const 3))
+    (array.copy $b $b (local.get $tiny) (i32.const 0) (global.get $v) (i32.const 4095) (i32.const 3))
+    (array.fill $b (global.get $v) (i32.const 8192) (i32.const 256) (i32.const 8))
+    (array.get_s $b (local.get $tiny) (i32.const 1))
+    (array.get_u $b (global.get $v) (i32.const 4098))
+    (array.get_u $b (global.get $v) (i32.const 8191))
+    (array.get_u $b (global.get $v) (i32.const 8192))))
+(assert_return (invoke "bytes") (i32.const -1) (i32.const 4) (i32.const 7) (i32.const 0))
+
+(module
+  (type $b (array (mut i8)))
+  (data $d "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+           "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef!")
+  (func (export "data") (result i32 i32)
+    (local $v (ref null $b))
+    (local.set $v (array.new_data $b $d (i32.const 1) (i32.const 128)))
+    (array.get_u $b (local.get $v) (i32.const 0))
+    (array.get_u $b (local.get $v) (i32.const 127))))
+(assert_return (invoke "data") (i32.const 49) (i32.const 33))

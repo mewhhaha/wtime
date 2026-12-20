@@ -262,16 +262,16 @@ fn eval_const_expr(
             let n: i64 = if op == 0xFB08 { ins.b as i64 } else { wtype::val_as_u32(estack.pop()) as i64 };
             let budget = gc_check_payload(s, n, true);
             if !wtype::err_is_ok(budget) { return wtype::Value {}, budget; }
+            var init = wtype::Value {};
             var evals: wtype::Value[>..] = [];
             if op == 0xFB08 {
                 evals.resize(n, wtype::Value {});
                 var ei = n;
                 while ei > 0 { ei -= 1; evals[ei] = estack.pop(); }
             } else {
-                let init = if op == 0xFB06 { estack.pop() } else { wtype::val_default(wtype::storage_unpacked(ft.storage)) };
-                evals.resize(n, init);
+                init = if op == 0xFB06 { estack.pop() } else { wtype::val_default(wtype::storage_unpacked(ft.storage)) };
             }
-            let rv, egc = gc_alloc_array(s, mod_id, ins.a, evals);
+            let rv, egc = new_guest_array(s,mod_id,ins.a,n,ft.storage.kind == wtype::StorageKind.I8,init,evals);
             if !wtype::err_is_ok(egc) { return wtype::Value {}, egc; }
             estack.push(wtype::val_ref(rv));
         } else if op == 0xFB1A || op == 0xFB1B {
@@ -2151,16 +2151,16 @@ fn exec_gc(eng: Engine&, s: Store&, fi_idx: i64, ins: wdec::Instruction) -> wtyp
         let n: i64 = if sub == 8 { ins.b as i64 } else { wtype::val_as_u32(s.stack.pop()) as i64 };
         step_err = guest_payload(s, n, true);
         if wtype::err_is_ok(step_err) {
+            var init = wtype::Value {};
             var evals: wtype::Value[>..] = [];
             if sub == 8 {
                 evals.resize(n, wtype::Value {});
                 var k = n;
                 while k > 0 { k -= 1; evals[k] = s.stack.pop(); }
             } else {
-                let init = if sub == 6 { s.stack.pop() } else { wtype::val_default(wtype::storage_unpacked(ft.storage)) };
-                evals.resize(n, init);
+                init = if sub == 6 { s.stack.pop() } else { wtype::val_default(wtype::storage_unpacked(ft.storage)) };
             }
-            let rv, e = gc_alloc_array(s, mod_id, ins.a, evals);
+            let rv, e = new_guest_array(s,mod_id,ins.a,n,ft.storage.kind == wtype::StorageKind.I8,init,evals);
             step_err = e;
             if wtype::err_is_ok(e) { s.stack.push(wtype::val_ref(rv)); }
         }
@@ -2205,6 +2205,18 @@ fn exec_gc(eng: Engine&, s: Store&, fi_idx: i64, ins: wdec::Instruction) -> wtyp
                 step_err = budget;
             } else {
                 let bytes = eng_mod_slice(eng, d.mod_id, d.span);
+                if elem_sz == 1 {
+                    if !init && n >= BYTE_PAGE/GC_FIELD {
+                        let rv,e = new_guest_array(s,mod_id,ins.a,n,true,wtype::Value {},[]);
+                        if !wtype::err_is_ok(e) { return e; }
+                        dest_obj = s.gc_objs[rv.idx];
+                        s.stack.push(wtype::val_ref(rv));
+                    }
+                    if dest_obj.byte_handle != 0 {
+                        byte_write_slice(s,dest_obj,dst,bytes[off..off+n]);
+                        return wtype::err_ok();
+                    }
+                }
                 for k in 0..n {
                     let p = off + k * elem_sz;
                     if elem_sz == 1 { evals.push(wtype::val_u32(bytes[p])); }
@@ -2298,7 +2310,7 @@ fn exec_gc(eng: Engine&, s: Store&, fi_idx: i64, ins: wdec::Instruction) -> wtyp
                 let start = obj.fields_start+d;
                 fill_span(s.gc_vals[start..start+n],val);
             } else {
-                for k in 0..n { array_write(s,obj,d+k,val); }
+                fill_bytes(s,obj,d,n,val.lo as! u8);
             }
         }
     } else if sub == 17 {

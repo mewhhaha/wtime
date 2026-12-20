@@ -236,19 +236,7 @@ fn scope_i8_array(eng: const Engine&, s: Store&, scope: RootScope&, layout: GcLa
     if !wtype::err_is_ok(e) { return token,e; }
     let obj,read = rooted_object(eng,s,token);
     if !wtype::err_is_ok(read) { return RootToken {},read; }
-    for j in byte_page_count(bytes.len) {
-        let start = j*BYTE_PAGE;
-        let count = min(bytes.len-start,BYTE_PAGE);
-        let pos = obj.fields_start+j;
-        // Untouched pages read as zero without occupying backing storage.
-        if s.byte_pages[pos] < 0 {
-            var k: i64 = 0;
-            while k < count && bytes[start+k] == 0 { k += 1; }
-            if k == count { continue; }
-        }
-        let base = byte_page(s,pos);
-        s.byte_data[base..base+count].move_from(bytes[start..start+count]);
-    }
+    byte_write_slice(s,obj,0,bytes);
     return token,e;
 }
 

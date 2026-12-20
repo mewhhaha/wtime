@@ -480,19 +480,20 @@ def test_wtime_cli(build_dir: Path, tmp: Path) -> None:
     # Report the earliest error in source order and list valid exports by name.
     names = tmp / "names.wat"
     module = tmp / "names.wasm"
-    aliases = "".join(f'(export "x{i}" (func 0))' for i in reversed(range(32)))
-    for suffix, error in [
-        ("", ""),
-        ('(export "x2" (func 1))', "duplicate export"),
-        ('(export "bad" (func 1)) (export "x2" (func 0))', "export index out of bounds"),
-    ]:
-        names.write_text(f"(module (func) {aliases} {suffix})")
-        run([conf, "encode", str(names), "-o", str(module)])
-        if error:
-            assert error in run([cli, "check", str(module)], expect=2).stderr
-        else:
-            listing = run([cli, "exports", str(module)]).stdout.splitlines()
-            assert listing == sorted(f"x{i}\tFunc(0)" for i in range(32))
+    for indices in (range(32), reversed(range(32))):
+        aliases = "".join(f'(export "x{i:02}" (func 0))' for i in indices)
+        for suffix, error in [
+            ("", ""),
+            ('(export "x31" (func 1))', "duplicate export"),
+            ('(export "bad" (func 1)) (export "x02" (func 0))', "export index out of bounds"),
+        ]:
+            names.write_text(f"(module (func) {aliases} {suffix})")
+            run([conf, "encode", str(names), "-o", str(module)])
+            if error:
+                assert error in run([cli, "check", str(module)], expect=2).stderr
+            else:
+                listing = run([cli, "exports", str(module)]).stdout.splitlines()
+                assert listing == [f"x{i:02}\tFunc(0)" for i in range(32)]
 
     # Numeric CLI display preserves the exact bits and the reference decimal tie rule.
     numbers = tmp / "numbers.wat"
