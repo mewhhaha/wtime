@@ -1126,12 +1126,52 @@ def check_axpy(args, root, driver):
     print(f"Matched {len(commands)} f64 AXPY results, traps and memory hashes per supported CPU profile")
 
 
+def check_escape(args, root, driver):
+    source = Path("tests/fixtures/aot/escape_f32.wat").read_text()
+    start = source.index("          (local.set $xx")
+    stop = source.index("          (br_if $step")
+    second = source[start:stop].replace("(br $done (local.get $it))",
+                                        "(br $done (i32.add (local.get $it) (i32.const 1)))")
+    unrolled = source[:stop] + second + source[stop:].replace("i32.const 1)", "i32.const 2)", 1)
+    variants = [source, unrolled, source.replace("0.125", "nan"), source.replace("0.125", "-inf"),
+                source.replace("0.125", "-0.0"), source.replace("(local.get $width))))", "(i32.const 35))))")]
+    variants.extend(source.replace("f32.gt", "f32." + op) for op in ("eq", "ne", "lt", "le", "ge"))
+    # Carrying x between pixels or introducing a side effect forbids the transformation.
+    rejected = [source.replace("(local.set $x (f32.const 0))", ""),
+                source[:start] + "(i32.store (i32.const 0) (local.get $it))" + source[start:],
+                source.replace("(local.set $it (i32.const 0))", "(local.set $it (i32.const 1))")]
+    widths = [*range(35), 63, 64, 65, 1024, 4095, 4096, 4097]
+    commands = "".join(f"run {n:x}\n" for n in widths)
+    wat, wasm = root / "escape.wat", root / "escape.wasm"
+    for index, text in enumerate(variants + rejected):
+        wat.write_text(text)
+        subprocess.run(["wat2wasm", wat, "-o", wasm], check=True)
+        for cpu in ("bootstrap", "generic", "native", "x86-64-v3", "x86-64-v4"):
+            lib = root / ("escape-" + cpu + ".so")
+            cmd = [args.bootstrap] if cpu == "bootstrap" else [args.compiler, "--target-cpu", cpu]
+            subprocess.run([cmd[0], wasm, "--backend", "x64", "--cdylib", *cmd[1:], "-o", lib], check=True)
+            if cpu == "bootstrap":
+                expected = run_driver(driver, lib, commands)
+                continue
+            asm = subprocess.check_output(["objdump", "-d", lib], text=True)
+            assert "(bad)" not in asm, (index, cpu)
+            vector = "vcvtdq2ps" in asm and ("vptest" in asm or "kortestw" in asm)
+            if cpu == "x86-64-v4" and index < len(variants):
+                assert "zmm" in asm and "kortestw" in asm and "vextracti64x4" in asm
+            if cpu != "native":
+                assert vector == (cpu != "generic" and index < len(variants)), (index, cpu)
+            if cpu in ("native", "generic"):
+                assert run_driver(driver, lib, commands) == expected, (index, cpu)
+    print(f"Matched {len(widths)*(len(variants)+len(rejected))} escape-loop results and memory hashes per mode")
+
+
 def check(args, root):
     fixture = Path('tests/fixtures/aot') / 'image_filter.wat'
     source = root / 'driver.c'
     source.write_text(DRIVER_C)
     driver = root / 'driver'
     subprocess.run(['cc', '-O2', source, '-ldl', '-o', driver], check=True)
+    check_escape(args, root, driver)
     check_parallel(args, root, driver)
     check_export_calls(args, root, driver)
     check_packed_loop(args, root, driver)
@@ -1153,7 +1193,14 @@ def check(args, root):
     for case in cases:
         wat = root / "byte.wat"
         wasm = root / "byte.wasm"
-        wat.write_text(variant(fixture.read_text(), *case))
+        text = variant(fixture.read_text(), *case)
+        if case[2] == 7:
+            # Exercise the commuted addition with nonzero start and offset.
+            load = f"(i32.load8_u offset={case[1]} (local.get $i))"
+            original = f"(i32.add (local.get $sum)\n                   {load})"
+            assert original in text
+            text = text.replace(original, f"(i32.add {load} (local.get $sum))")
+        wat.write_text(text)
         subprocess.run(["wat2wasm", wat, "-o", wasm], check=True)
         for cpu in ("bootstrap", "native", "generic", "x86-64-v3", "x86-64-v4"):
             library = root / (cpu + ".so")

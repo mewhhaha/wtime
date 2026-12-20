@@ -85,6 +85,15 @@ def c_snapshots(libraries, image, case, decoy=None):
             raw = c.string_at(data.data, data.len)
             lib.wtime_bytes_delete(c.byref(data))
             assert sha256(raw[:-32]).digest() == raw[-32:]
+            if case == "gc-growth":
+                # Exported bytes are independent of the reusable local handle.
+                bad = raw[:-1] + bytes([raw[-1] ^ 1])
+                assert not lib.wtime_snapshot_from_bytes(bad, len(bad), c.byref(err))
+                assert "checksum mismatch" in message(lib, err)
+                status = lib.wtime_snapshot_to_bytes(snap, c.byref(data))
+                assert not status, message(lib, status)
+                assert c.string_at(data.data, data.len) == raw
+                lib.wtime_bytes_delete(c.byref(data))
             if case == "pool":
                 assert len(raw) == 4065
             return raw

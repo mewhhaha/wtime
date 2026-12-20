@@ -1103,8 +1103,10 @@ recursive fn invoke_component<H>(eng: wrt::Engine&, s: wrt::Store&, inst: Compon
         format(msg, "argument count mismatch: expected ", sig.end-sig.first, ", got ", args.len);
         return canon_error(msg);
     }
+    var scalar_args = args.len <= 16 && inst.limits.max_type_depth > 0;
     for i in args.len {
         if !argument_matches(inst.bindings, inst.bindings.fields[sig.first+i].ty, args[i].ty) { return canon_error("component argument type mismatch"); }
+        if args[i].ty < CHAR || args[i].ty > BOOL { scalar_args = false; }
         if args[i].ty == CHAR && !valid_char(args[i].bits) { return canon_error("invalid Unicode scalar value"); }
     }
     result = ComponentVal {};
@@ -1126,13 +1128,19 @@ recursive fn invoke_component<H>(eng: wrt::Engine&, s: wrt::Store&, inst: Compon
     let base = inst.transfers.len;
     let width = abi_layout(inst.bindings, f.signature).flat;
     let n: i64 = if width > 16 { 1 } else { width };
-    // Guest allocation may invoke core code. Keep only offsets into the
-    // instance arena across calls so nested frames cannot invalidate slices.
-    let first = inst.arguments.len;
-    for arg in args { inst.arguments.push(arg); }
-    let lowered = lower_params(eng, s, inst, f, first, raw[..n], H);
-    inst.arguments.resize(first, ComponentVal {});
-    if lowered.kind != ComponentErrorKind.None { finish_transfers(inst, base, true); return lowered; }
+    if scalar_args && width == args.len {
+        // Already checked above. Primitive arguments each occupy one core
+        // slot and cannot allocate guest storage or transfer resources.
+        for i in args.len { raw[i] = lower_scalar(args[i]); }
+    } else {
+        // Guest allocation may invoke core code. Keep only offsets into the
+        // instance arena across calls so nested frames cannot invalidate slices.
+        let first = inst.arguments.len;
+        for arg in args { inst.arguments.push(arg); }
+        let lowered = lower_params(eng, s, inst, f, first, raw[..n], H);
+        inst.arguments.resize(first, ComponentVal {});
+        if lowered.kind != ComponentErrorKind.None { finish_transfers(inst, base, true); return lowered; }
+    }
     if f.options.asynchronous { inst.tasks.push(TaskFrame { mark: base, expected: sig.result,
         callback: f.options.callback, scope: f.scope, .. }); }
     inst.call_depth += 1;

@@ -387,12 +387,8 @@ root struct SnapshotIndex {
 }
 
 fn index_snapshot(data: const u8[:], index: SnapshotIndex&) -> u64 {
-    if data.len == 0 { return error("empty store snapshot buffer"); }
-    if data.len < 49 { return error("StoreSnapshot bytes too short"); }
-    let end = data.len-32;
-    var digest: u8[>..] = [];
-    wrt::sha256(data[..end],digest);
-    if digest != data[end..] { return error("StoreSnapshot SHA-256 checksum mismatch"); }
+    let end = data.len;
+    if end < 17 { return error("StoreSnapshot bytes too short"); }
     if data[..8] != "WTSN0001" { return error("invalid StoreSnapshot magic"); }
     let version = binary::u32le(data,8);
     let abi = binary::u32le(data,12);
@@ -496,10 +492,20 @@ export fn wtime_snapshot_from_bytes(ptr: u64, n: u64, err: u64) -> u64 {
     var data: u8[>..] = [];
     let e = read_slice(ptr,n,"bytes",data);
     if e != 0 { return propagate(err,e); }
-    var index = SnapshotIndex {};
-    let invalid = index_snapshot(data,index);
+    let invalid = validate_snapshot_wire(data);
     if invalid != 0 { return propagate(err,invalid); }
     return snapshot_handle(data,err,true);
+}
+
+fn validate_snapshot_wire(data: const u8[:]) -> u64 {
+    if data.len == 0 { return error("empty store snapshot buffer"); }
+    if data.len < 49 { return error("StoreSnapshot bytes too short"); }
+    let end = data.len-32;
+    var digest: u8[>..] = [];
+    wrt::sha256(data[..end],digest);
+    if digest != data[end..] { return error("StoreSnapshot SHA-256 checksum mismatch"); }
+    var index = SnapshotIndex {};
+    return index_snapshot(data[..end],index);
 }
 
 // Resolve every function against the destination instance. Only publish
@@ -577,7 +583,10 @@ export fn wtime_store_restore_snapshot(s: u64, handle: u64) -> u64 {
     if !worker_ready(s) { return error("worker protection key unavailable"); }
     if handle == 0 { return error("null wtime_snapshot_t handle"); }
     var data: u8[>..] = [];
-    append_native(data,handle+8,load(handle));
+    // The opaque handle owns a private, immutable copy, checksummed at
+    // capture or verified on import. Rebuild the layout index and check
+    // the destination on every restore, without hashing the payload again.
+    append_native(data,handle+8,load(handle)-32);
     var index = SnapshotIndex {};
     index.from_wire = load(handle+8+load(handle)) != 0;
     let e = index_snapshot(data,index);

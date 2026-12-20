@@ -39,6 +39,7 @@ import aot.store_gc;
 import aot.x64_loops;
 import aot.x64_sparse;
 import aot.x64_byte_loops;
+import aot.x64_outer;
 import aot.x64_axpy;
 import aot.x64_heap;
 import aot.x64_scalar;
@@ -1064,6 +1065,10 @@ fn x64_compile_func_body(
                 let rest = m.insns[ip..body.insns_start+body.insns_len];
                 if v_st.stack.len == 0 { x64_axpy_loop(a,v_st,offsets,rest); }
                 if a.isa >= 3 { x64_byte_loop(a,v_st,offsets,rest); }
+                if a.isa >= 3 && fuel_trap < 0 && !a.windows_abi && !a.small && blocks.len == 1 &&
+                    v_st.stack.len == 0 && v_st.xmm_pinned_mask == 0 && v_st.xmm_live_mask == 0 && sums.count == 0 {
+                    x64_escape_loop(a,v_st,offsets,m,body_idx,rest);
+                }
                 if blocks.len == 2 && blocks[1].opcode == 2 && fn_ty.len2 == 0 && ip > body.insns_start &&
                     (m.insns[ip-1].u64_val as! i64) == -64 && m.insns[ip-1].opcode == 2 && v_st.stack.len == 0 {
                     heap_walk(a,v_st,offsets,rest,blocks[1].end_lbl);

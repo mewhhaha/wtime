@@ -41,10 +41,18 @@ fn byte_address(code: const wdec::Instruction[:], pos: i64&, cursor: u32, op: u1
 
 fn byte_sum_plan(code: const wdec::Instruction[:], pos: i64&, plan: ByteLoop&) -> bool {
     if code[pos].opcode != 0x20 { return false; }
-    plan.sum = code[pos].a;
+    var off: i64 = -1;
+    if code[pos].a == plan.cursor {
+        off = byte_address(code,pos,plan.cursor,0x2d);
+        if off < 0 || pos >= code.len || code[pos].opcode != 0x20 { return false; }
+        plan.sum = code[pos].a;
+        pos += 1;
+    } else {
+        plan.sum = code[pos].a;
+        pos += 1;
+        off = byte_address(code,pos,plan.cursor,0x2d);
+    }
     if plan.sum == plan.cursor || plan.sum == plan.limit { return false; }
-    pos += 1;
-    let off = byte_address(code,pos,plan.cursor,0x2d);
     if off < 0 || pos+1 >= code.len || code[pos].opcode != 0x6a || !byte_op(code[pos+1],0x21,plan.sum) { return false; }
     plan.src = off as u32;
     pos += 2;

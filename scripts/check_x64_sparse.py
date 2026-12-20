@@ -125,7 +125,7 @@ def ltee(i: int) -> bytes:
     return b"\x22" + leb_u32(i)
 
 
-def build_test_wasm() -> bytes:
+def build_test_wasm(use_select=False) -> bytes:
     # Types:
     # 0: (i32) -> i32
     # 1: (i32, i32, i32) -> i32   (edge / pure callee helpers)
@@ -139,16 +139,21 @@ def build_test_wasm() -> bytes:
 
     # Helper functions (indices 0..4):
     # f0 ($edge): (u, v, n) -> ((v == (u+1)%n) | (v == (u+3)%n))
+    def either(a, b):
+        if use_select:
+            return i32c(1) + a + b + b"\x1b"
+        return a + b + b"\x72"
+
     h_edge = (
         lget(0) + i32c(1) + b"\x6a" + lget(2) + b"\x70" + lset(3)
         + lget(0) + i32c(3) + b"\x6a" + lget(2) + b"\x70" + lset(4)
-        + lget(1) + lget(3) + b"\x46" + lget(1) + lget(4) + b"\x46\x72"
+        + either(lget(1) + lget(3) + b"\x46", lget(1) + lget(4) + b"\x46")
     )
     # f1 ($trap_order): (v, a, b, c, d) -> k1 = a /s b, k2 = c /s d; (v == k1) | (v == k2)
     h_trap_order = (
         lget(1) + lget(2) + b"\x6d" + lset(5)
         + lget(3) + lget(4) + b"\x6d" + lset(6)
-        + lget(0) + lget(5) + b"\x46" + lget(0) + lget(6) + b"\x46\x72"
+        + either(lget(0) + lget(5) + b"\x46", lget(0) + lget(6) + b"\x46")
     )
     # f2 ($trap_rev): (v, a, b, c, d) -> t1 = a /s b; t2 = c /s d; k = t2 + t1; v == k (reversed inside binop!)
     h_trap_rev = (
@@ -688,6 +693,12 @@ def check(aot: Path, bootstrap: Path | None, reference: Path | None) -> None:
             subprocess.run([str(bootstrap), str(wasm), "--backend", "x64", "--cdylib", "-o", str(ref_so)], check=True, timeout=60)
             sos.insert(0, ("bootstrap", ref_so))
 
+        # Select evaluates both keys, including divisions that can trap.
+        conditional = tmp / "conditional.wasm"
+        conditional.write_bytes(build_test_wasm(use_select=True))
+        library = tmp / "conditional.so"
+        subprocess.run([aot, conditional, "--backend", "x64", "--cdylib", "-o", library], check=True)
+        sos.append(("select", library))
         baseline_label, baseline_so = sos[0]
         expected = run_driver(driver, baseline_so, script)
         assert len(expected) == n_cases, (len(expected), n_cases)

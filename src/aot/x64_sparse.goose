@@ -158,6 +158,18 @@ fn sparse_eval_step(
         if op == 0x21 { let _ = stk.pop(); }
         return true;
     }
+    // select(1, v == k2, v == k1) equals (v == k1) | (v == k2).
+    if op == 0x1B {
+        if stk.len < 3 { return false; }
+        let cond = nodes[stk.pop()];
+        let alt = nodes[stk.pop()];
+        let yes = nodes[stk.pop()];
+        if cond.kind != SN_EQ || alt.kind != SN_EQ || yes.kind != SN_CONST || yes.val != 1 { return false; }
+        let id = sparse_push_node(nodes, SparseNode { kind: SN_OR2, a: alt.a, b: cond.a, .. });
+        if id < 0 { return false; }
+        stk.push(id);
+        return true;
+    }
     if op == 0x45 {
         if stk.len < 1 { return false; }
         let x = stk.pop();
