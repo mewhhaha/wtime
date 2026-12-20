@@ -786,8 +786,8 @@ Guest compilation still defaults to the current host CPU. For Linux x64 run
 
 ```sh
 python3 -B scripts/build.py --target wtime-run --system-tls --out-dir build/tls
-python3 -B scripts/package_release.py --target x86_64-unknown-linux-gnu --tag v0.18.8 --tls-dir build/tls
-python3 -B scripts/check_release_archives.py --target x86_64-unknown-linux-gnu --tag v0.18.8
+python3 -B scripts/package_release.py --target x86_64-unknown-linux-gnu --tag v0.18.9 --tls-dir build/tls
+python3 -B scripts/check_release_archives.py --target x86_64-unknown-linux-gnu --tag v0.18.9
 ```
 
 The packager stages four tools, the C SDK and a SHA-256 manifest under
@@ -1035,7 +1035,7 @@ Register calls account for local slots using the active frames. The register off
 
 A call-free loop with no parameters or results can use a local register region even when its function stays in the general interpreter. A bare loop may branch back to its own header. A loop inside a matching empty block can also exit to that block. Other destinations stay in the general interpreter.
 
-For instruction fuel, the dispatcher has already paid for the opening instruction. A straight-line loop that increments an i32 local by a positive constant and branches while it is below a constant unsigned bound can pay the remaining cost up front. Each iteration pays for the source body through the conditional branch. A bare loop pays one final end. A wrapped loop pays for the inner opener and both ends. The interpreter checks for counter wrap, counter writes, earlier branches, trapping arithmetic and memory bounds before debiting fuel. Insufficient fuel, uncertain accesses, scheduling and separate execution budgets keep per-instruction execution. See [the counted sum](benchmarks.md#metered-interpreter-loops-in-v0188) for an exact boundary.
+For instruction fuel, the dispatcher has already paid for the opening instruction. A straight-line loop that increments an i32 local by a positive constant and branches while it is below a constant unsigned bound can pay the remaining cost up front. Each iteration pays for the source body through the conditional branch. A bare loop pays one final end. A wrapped loop pays for the inner opener and both ends. The interpreter checks for counter wrap, counter writes, earlier branches, trapping arithmetic and memory bounds before debiting fuel. Insufficient fuel, uncertain accesses, scheduling and separate execution budgets keep per-instruction execution. See [the counted sum](benchmarks.md#metered-interpreter-loops-in-v0189) for an exact boundary.
 
 The compiler propagates memory requirements through recursive cycles and calls into previously compiled code. Each invocation checks the current binding. Register word loads and stores use the general interpreter’s checked 32-bit accessors for flat memory and words that cross a sparse page boundary. A successful access returns a compact status. Only a failed range check constructs the out-of-bounds diagnostic in the register interpreter.
 

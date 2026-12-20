@@ -4,7 +4,11 @@ All notable changes to `wtime` are documented in this file.
 
 ## Unreleased
 
-## [0.18.8] - 2026-12-20
+## [0.18.9] - 2026-12-20
+
+This release supersedes the unpublished v0.18.8 tag. The worker tests
+now cover cancellation of both locally compiled loops and loops that
+remain in the general interpreter.
 
 ### Performance
 

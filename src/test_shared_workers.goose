@@ -100,15 +100,16 @@ fn wtime_thread(job: i64, lane: i64) -> i64 {
     require(e);
     let base = s.mems[h.addr].view_base;
     if job == LOOP {
-        // Poll br, br_if and br_table backedges in registers. A fourth
-        // worker uses f32.convert_i32_s before the original T045 loop
-        // to keep cancellation coverage in the general interpreter.
+        // Poll br, br_if and br_table backedges in registers. A conversion
+        // before the T045 loop forces local loop lowering. Moving it inside
+        // the loop keeps cancellation coverage in the general interpreter.
         var bytes: u8[>..] = [];
         bytes.append([0,97,115,109,1,0,0,0,1,4,1,96,0,0,3,2,1,0,7,5,1,1,'f',0,0,10]);
         if lane == 0 { bytes.append([9,1,7,0,3,64,12,0,11,11]); }
         else if lane == 1 { bytes.append([11,1,9,0,3,64,65,1,13,0,11,11]); }
         else if lane == 2 { bytes.append([12,1,10,0,3,64,65,0,14,0,0,11,11]); }
-        else { bytes.append([13,1,11,0,65,0,178,26,3,64,12,0,11,11]); }
+        else if lane == 3 { bytes.append([13,1,11,0,65,0,178,26,3,64,12,0,11,11]); }
+        else { bytes.append([13,1,11,0,3,64,65,0,178,26,12,0,11,11]); }
         let m,ec = wrt::engine_compile_module(eng,bytes);
         require(ec);
         let i,ei = wrt::instantiate_module(eng,s,m);
@@ -123,7 +124,7 @@ fn wtime_thread(job: i64, lane: i64) -> i64 {
         let out = wrt::invoke_func_with_host(eng,s,f.addr,empty) { kind,id =>
             let _ = id;
             check(kind == wrt::HOST_INTERRUPT && s.poll_interrupt,"worker poll");
-            check((eng.fast_code.len > 0) == (lane < 3),"worker execution path");
+            check((eng.fast_code.len > 0) == (lane < 4),"worker execution path");
             s.quantum = 0;
             s.poll_interrupt = false;
             barrier(base,2);
@@ -263,7 +264,7 @@ fn suite(eng: wrt::Engine&, s: wrt::Store&, v: wrt::MemoryViews&) {
     check(wrt::join_memory_worker(v,foreign) == 0 && wrt::mem_read_u8(s,a.owner.addr,7) == 42,"shared import");
     check(wrt::join_memory_worker(v,foreign) == -1 && !wrt::cancel_memory_worker(v,foreign),"expired worker");
     write(base,0);
-    for mode in 4 {
+    for mode in 5 {
         write(base,0,128);
         let worker = spawn(s,v,LOOP,mode,a);
         barrier(base,2);
