@@ -1551,6 +1551,8 @@ fn x64_backward_blocks(a: X64Asm&, src: u8) {
     let copy16 = x64_new_label(a);
     let check = x64_new_label(a);
     x64_jmp(a,check);
+    // Keep the hot backward copy loop aligned as the host image changes.
+    x64_align16(a);
     x64_bind(a,copy16);
     x64_movdqu_idx_d(a,0,src,RCX,0);
     x64_movdqu_store_idx_d(a,RDI,RCX,0,0);
