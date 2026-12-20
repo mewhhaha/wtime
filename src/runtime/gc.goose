@@ -47,8 +47,11 @@ fn guest_payload(s: Store&, count: i64, array: bool) -> wtype::Error {
 }
 
 fn gc_allocate(s: Store&, mod_id: i64, type_idx: u32, array: bool, fields: const wtype::Value[:],
-    has_desc: bool, desc: wtype::RefVal) -> wtype::RefVal, wtype::Error {
-    let budget = gc_check_payload(s, fields.len, array);
+    has_desc: bool, desc: wtype::RefVal, fill_count: i64 = 0) -> wtype::RefVal, wtype::Error {
+    var count = fields.len;
+    // A filled array has a single initializer to validate, but pays for every slot.
+    if fill_count > 0 { count = fill_count; }
+    let budget = gc_check_payload(s, count, array);
     if !wtype::err_is_ok(budget) { return wtype::RefVal {}, budget; }
     let limit = reserve_objects(s, 1);
     if !wtype::err_is_ok(limit) { return wtype::RefVal {}, limit; }
@@ -70,10 +73,11 @@ fn gc_allocate(s: Store&, mod_id: i64, type_idx: u32, array: bool, fields: const
     else { s.gc_objs.push(GcObjRec {}); }
     let gen = s.gc_objs[idx].gen;
     s.gc_objs[idx] = GcObjRec { is_array: array, mod_id: mod_id, type_idx: type_idx, fields_start: s.gc_vals.len,
-        fields_len: fields.len, has_desc: has_desc, desc_ref: desc, gen: gen, alive: true, .. };
+        fields_len: count, has_desc: has_desc, desc_ref: desc, gen: gen, alive: true, .. };
     s.gc_order.push(idx);
-    s.gc_vals.append(fields);
-    s.gc_bytes += GC_HEADER + fields.len * GC_FIELD;
+    if fill_count > 0 { s.gc_vals.resize(s.gc_vals.len + count, fields[0]); }
+    else { s.gc_vals.append(fields); }
+    s.gc_bytes += GC_HEADER + count * GC_FIELD;
     let kind = if array { wtype::RefKind.Array } else { wtype::RefKind.Struct };
     return wtype::RefVal { kind: kind, heap: wtype::heap_defined(type_idx), idx: idx, gen: gen, owner: s.store_id, .. }, wtype::err_ok();
 }
@@ -93,10 +97,8 @@ fn gc_alloc_array(s: Store&, mod_id: i64, type_idx: u32, elems: const wtype::Val
 fn new_guest_array(s: Store&, mod_id: i64, ty: u32, n: i64, bytes: bool,
     init: wtype::Value, fixed: const wtype::Value[:]) -> wtype::RefVal,wtype::Error {
     if !bytes || n < BYTE_PAGE/GC_FIELD {
-        if fixed.len != 0 { return gc_alloc_array(s,mod_id,ty,fixed); }
-        var values: wtype::Value[>..] = [];
-        values.resize(n,init);
-        return gc_alloc_array(s,mod_id,ty,values);
+        if n == 0 || fixed.len != 0 { return gc_alloc_array(s,mod_id,ty,fixed); }
+        return gc_allocate(s,mod_id,ty,true,[init],false,wtype::RefVal {},n);
     }
     let budget = gc_check_payload(s,n,true);
     if !wtype::err_is_ok(budget) { return wtype::RefVal {},budget; }

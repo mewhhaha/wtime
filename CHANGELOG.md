@@ -4,6 +4,19 @@ All notable changes to `wtime` are documented in this file.
 
 ## Unreleased
 
+## [0.18.15] - 2026-12-20
+
+### Performance
+
+- Validate and list large export sets without comparing every pair of names.
+  Preserve the first validation error in declaration order.
+- Register new module namespaces in one pass and reuse matching link slots
+  when a replacement provider keeps its export order.
+- Initialize repeated array references directly in the guest heap. Copy and
+  fill contiguous arrays in bulk and keep untouched byte pages sparse.
+- Resolve simple function references directly during table initialization
+  and align the x64 loop for overlapping backward copies.
+
 ## [0.18.14] - 2026-12-20
 
 ### Build

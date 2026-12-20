@@ -118,6 +118,29 @@ fn guest_bytes(eng: const wrt::Engine&) {
     require(s.gc_bytes == 0 && s.byte_pages.len == 0,"released guest bytes");
 }
 
+fn repeated_references(eng: const wrt::Engine&) {
+    var s = wrt::Store {};
+    wrt::store_init(s,eng);
+    let child = object(s,[]);
+    let value = wtype::val_ref(child);
+    let cost = wrt::GC_HEADER + 257*wrt::GC_FIELD;
+    s.limits.max_gc_bytes = s.gc_bytes + cost - 1;
+    let _,limit = wrt::new_guest_array(s,0,0,257,false,value,[]);
+    require(limit.kind == wtype::ErrorKind.ResourceLimit && s.gc_vals.len == 0,"charge every repeated slot");
+    s.limits.max_gc_bytes += 1;
+    let array,err = wrt::new_guest_array(s,0,0,257,false,value,[]);
+    require(wtype::err_is_ok(err) && s.gc_bytes == s.limits.max_gc_bytes,"exact repeated array budget");
+    var token = root(s,array);
+    collect(s,2,0);
+    require(s.gc_vals.len == 257 && s.gc_vals[0] == value && s.gc_vals[256] == value,"retain repeated child");
+    release(s,token);
+    collect(s,0,2);
+    let _,stale = wrt::new_guest_array(s,0,0,257,false,value,[]);
+    require(stale.kind == wtype::ErrorKind.Host && s.gc_bytes == 0,"reject stale initializer before allocation");
+    let empty,ok = wrt::new_guest_array(s,0,0,0,false,value,[]);
+    require(wtype::err_is_ok(ok) && s.gc_objs[empty.idx].fields_len == 0,"zero length stores no references");
+}
+
 fn budgets(eng: const wrt::Engine&) {
     var s = wrt::Store {};
     wrt::store_init(s, eng);
@@ -500,6 +523,7 @@ fn main() {
     cycles(eng);
     descriptors(eng);
     budgets(eng);
+    repeated_references(eng);
     guest_bytes(eng);
     deep_chain(eng);
     copies(eng);

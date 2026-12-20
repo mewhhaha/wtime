@@ -56,6 +56,20 @@
   (func (export "read") (result i32 i32 i32) call $a call $b call $orig))
 (assert_return (invoke "read") (i32.const 17) (i32.const 6) (i32.const 5))
 
+;; Reordered exports and a new name must not overwrite an adjacent namespace.
+(module
+  (func (export "b") (result i32) i32.const 12)
+  (func (export "a") (result i32) i32.const 11)
+  (func (export "c") (result i32) i32.const 13))
+(register "provider")
+(module
+  (import "provider" "a" (func $a (result i32)))
+  (import "provider" "b" (func $b (result i32)))
+  (import "provider" "c" (func $c (result i32)))
+  (import "untouched" "a" (func $orig (result i32)))
+  (func (export "check") (result i32 i32 i32 i32) call $a call $b call $c call $orig))
+(assert_return (invoke "check") (i32.const 11) (i32.const 12) (i32.const 13) (i32.const 5))
+
 ;; The same i8 type can have small and paged backing storage.
 (module
   (type $b (array (mut i8)))

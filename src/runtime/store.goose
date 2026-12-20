@@ -1861,20 +1861,25 @@ fn table_grow(s: Store&, tbl_addr: u32, delta: u64, init_val: wtype::RefVal) -> 
 
 // ---- Linker & Export helpers ----
 
-fn store_define_link(s: Store&, mod_name: const u8[:], item_name: const u8[:], val: ExternVal) {
-    // Overwrite existing entry if present
-    for i in s.links.len {
+fn find_link(s: const Store&, mod_name: const u8[:], item_name: const u8[:], hint: i64 = -1) -> i64 {
+    fn matches(i: i64) -> bool {
         let l = s.links[i];
-        if l.scope != s.scope { continue; }
-        let em = s.link_bytes[l.mod_start..l.mod_start + l.mod_len];
-        let en = s.link_bytes[l.name_start..l.name_start + l.name_len];
-        if em == mod_name && en == item_name {
-            s.link_revision += 1;
-            s.links[i].val = val;
-            return;
-        }
+        return l.scope == s.scope && s.link_bytes[l.mod_start..l.mod_start + l.mod_len] == mod_name
+            && s.link_bytes[l.name_start..l.name_start + l.name_len] == item_name;
     }
-    append_link(s, mod_name, item_name, val);
+    if hint >= 0 && hint < s.links.len && matches(hint) { return hint; }
+    for i in s.links.len { if matches(i) { return i; } }
+    return -1;
+}
+
+fn store_define_link(s: Store&, mod_name: const u8[:], item_name: const u8[:], val: ExternVal, hint: i64 = -1) {
+    let i = find_link(s, mod_name, item_name, hint);
+    if i < 0 {
+        append_link(s, mod_name, item_name, val);
+        return;
+    }
+    s.link_revision += 1;
+    s.links[i].val = val;
 }
 
 fn append_link(s: Store&, mod_name: const u8[:], item_name: const u8[:], val: ExternVal) {
@@ -1894,15 +1899,8 @@ fn append_link(s: Store&, mod_name: const u8[:], item_name: const u8[:], val: Ex
 }
 
 fn store_lookup_link(s: const Store&, mod_name: const u8[:], item_name: const u8[:]) -> ExternVal, bool {
-    for i in s.links.len {
-        let l = s.links[i];
-        if l.scope != s.scope { continue; }
-        let em = s.link_bytes[l.mod_start..l.mod_start + l.mod_len];
-        let en = s.link_bytes[l.name_start..l.name_start + l.name_len];
-        if em == mod_name && en == item_name {
-            return l.val, true;
-        }
-    }
+    let i = find_link(s, mod_name, item_name);
+    if i >= 0 { return s.links[i].val, true; }
     return ExternVal {}, false;
 }
 
@@ -1999,17 +1997,19 @@ fn store_register_instance(s: Store&, inst_id: i64, as_name: const u8[:]) {
     let inst = s.instances[inst_id];
     // Validation guarantees unique export names. Only an existing
     // namespace can require replacing an earlier definition.
-    var existing = false;
-    for link in s.links {
+    var start: i64 = -1;
+    for link,i in s.links {
         if link.scope == s.scope && s.link_bytes[link.mod_start..link.mod_start+link.mod_len] == as_name {
-            existing = true;
+            start = i;
             break;
         }
     }
-    for i in inst.exports_start..inst.exports_start + inst.exports_len {
-        let ex = s.inst_exports[i];
+    for i in inst.exports_len {
+        let ex = s.inst_exports[inst.exports_start + i];
         let name = s.name_bytes[ex.name_start..ex.name_start + ex.name_len];
-        if existing { store_define_link(s, as_name, name, ex.val); }
+        // Repeated registrations usually keep their export order. Check
+        // the candidate slot before falling back to a full name search.
+        if start >= 0 { store_define_link(s, as_name, name, ex.val, start + i); }
         else { append_link(s, as_name, name, ex.val); }
     }
 }
