@@ -910,6 +910,20 @@ def test_wtime_aot(build_dir: Path, tmp: Path) -> None:
     run([aot, str(tagged_wasm), "--backend", "x64", "-o", str(tagged_elf)])
     run([str(tagged_elf)], expect=42)
 
+    # A rejected constructor jumps into the shared drop body after its
+    # public entry checks. Shortened branches must move that target too.
+    limited = tmp / "limited.wat"
+    limited.write_text("(module (memory 2) (tag (param i32)))", encoding="utf-8")
+    limited_wasm = limited.with_suffix(".wasm")
+    limited_so = limited.with_suffix(".so")
+    run([conf, "encode", str(limited), "-o", str(limited_wasm)])
+    run([aot, str(limited_wasm), "--backend", "x64", "--cdylib", "-o", str(limited_so)])
+    create = ctypes.CDLL(str(limited_so)).wtime_aot_new
+    create.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint64, ctypes.POINTER(ctypes.c_uint8)]
+    create.restype = ctypes.c_void_p
+    trap = ctypes.c_uint8()
+    assert create(None, None, 1, ctypes.byref(trap)) is None and trap.value == 11
+
     # 3. Compile a WASI fd_write hello-world module -> native x86-64 ELF and execute it natively!
     wasi_wat = tmp / "wasi_hello.wat"
     wasi_wat.write_text(

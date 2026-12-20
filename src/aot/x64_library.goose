@@ -705,15 +705,16 @@ fn xl_library(a: X64Asm&, m: const wdec::Module&, funcs: const i64[:], guards: b
     xl_symbol(a,names,syms,"wtime_aot_new");
     xl_new(a,init);
     x64_relax_branches(a,sc,sf,sl);
-    sc = a.code.len; sf = a.fixups.len; sl = a.labels.len;
+    sc = a.code.len; sf = a.fixups.len;
     xl_symbol(a,names,syms,"wtime_aot_drop");
     xl_drop(a,m,guards,release,pgo,roles);
-    x64_relax_branches(a,sc,sf,sl);
+    // The failed constructor calls a label allocated before this span.
+    // Move it with the drop body when its initial checks shrink.
+    x64_relax_branches(a,sc,sf,release);
     sc = a.code.len; sf = a.fixups.len; sl = a.labels.len;
     xl_symbol(a,names,syms,"wtime_aot_call_export");
     xl_call(a,m,funcs);
     x64_relax_branches(a,sc,sf,sl);
-    sc = a.code.len; sf = a.fixups.len; sl = a.labels.len;
     a.relax_branches = false;
     xl_symbol(a,names,syms,"wtime_aot_call_allocate");
     xl_fixed(a,m,funcs,"wtime:allocate",false);

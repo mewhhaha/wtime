@@ -7,6 +7,8 @@ All notable changes to `wtime` are documented in this file.
 - The native x64 compiler keeps values in registers in ordinary functions
   even when the module declares exception tags. Calls still propagate
   exceptions to their enclosing handlers.
+- Fixed an x64 shared library crash when an instance's memory limit is
+  below its initial size. The constructor now reports the limit trap.
 
 ## [0.18.4] - 2026-12-18
 
