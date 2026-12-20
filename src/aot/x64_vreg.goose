@@ -1585,7 +1585,6 @@ fn vs_init(
     var loop_starts: i64[>..] = [];
     var loop_ends: i64[>..] = [];
     var gp_clobber_ips: i64[>..] = [];
-    var xmm_clobber_ips: i64[>..] = [];
     var f_kind: u8[>..] = [];
     var f_lid: i64[>..] = [];
     var end_kinds: u8[>..] = [];
@@ -1713,7 +1712,6 @@ fn vs_init(
                 gp_clobber_ips.push(ip);
             }
             if vs_clobbers_xmm(ins) {
-                xmm_clobber_ips.push(ip);
                 let eff = if if_in_loop > 0 {
                     if loop_depth > if_in_loop { loop_depth - if_in_loop } else { 1 }
                 } else { loop_depth };
@@ -1750,43 +1748,34 @@ fn vs_init(
         }
     }
 
-    // Unified structured-CFG backward liveness over all non-forward locals:
-    //   1. Exact entry_live -> eliminates spurious prologue zero-stores (`local_needs_zero`)
-    //   2. Exact `v_crosses` + `v_bb_only` -> for all v128 locals
-    //   3. Per-instruction `insn_liveness` (`IL_DEAD_DEF`, `IL_BB_ONLY`, `IL_LAST_USE`) ->
-    //      eliminates dead & BB-only scalar/v128 stores to [RBP] via write-back caching!
     var v_crosses: bool[>..] = [];
-    v_crosses.resize(total_locs, false);
-    var u_slot: i32[>..] = [];
-    u_slot.resize(total_locs, -1);
-    var u_list: u32[>..] = [];
-    for i in 0..total_locs {
-        if last_ip[i] >= 0 && !vs.local_forward[i] {
-            u_slot[i] = u_list.len as! i32;
-            u_list.push(i as u32);
-        }
-    }
-    let nu = u_list.len;
-    if nu > 0 {
-        if has_try {
-            if xmm_clobber_ips.len > 0 {
-                for k in 0..nu {
-                    let i = u_list[k] as i64;
-                    if !vs_is_v128_local(offsets, i as u32) { continue; }
-                    var lo: i64 = 0;
-                    var hi: i64 = xmm_clobber_ips.len;
-                    while lo < hi {
-                        let mid = (lo + hi) >> 1;
-                        if xmm_clobber_ips[mid] < first_ip[i] { lo = mid + 1; } else { hi = mid; }
-                    }
-                    if lo < xmm_clobber_ips.len && xmm_clobber_ips[lo] < last_ip[i] {
-                        v_crosses[i] = true;
-                    }
-                }
+    // A throw jumps directly to a catch target, bypassing normal call
+    // reloads. Keep both scalar and vector locals in the frame and flush
+    // temporaries at control edges. The liveness pass below only models
+    // normal successors, so it cannot discard writes needed by a catch.
+    if has_try {
+        vs.save_heights = true;
+        return;
+    } else {
+        // Unified structured-CFG backward liveness over all non-forward locals:
+        //   1. Exact entry_live -> eliminates spurious prologue zero-stores (`local_needs_zero`)
+        //   2. Exact `v_crosses` + `v_bb_only` -> for all v128 locals
+        //   3. Per-instruction `insn_liveness` (`IL_DEAD_DEF`, `IL_BB_ONLY`, `IL_LAST_USE`) ->
+        //      eliminates dead & BB-only scalar/v128 stores to [RBP] via write-back caching!
+        v_crosses.resize(total_locs, false);
+        var u_slot: i32[>..] = [];
+        u_slot.resize(total_locs, -1);
+        var u_list: u32[>..] = [];
+        for i in 0..total_locs {
+            if last_ip[i] >= 0 && !vs.local_forward[i] {
+                u_slot[i] = u_list.len as! i32;
+                u_list.push(i as u32);
             }
-        } else {
+        }
+        let nu = u_list.len;
+        if nu > 0 {
             let nw = (nu + 63) >> 6;
-            let has_xmm_clob = xmm_clobber_ips.len > 0;
+            let has_xmm_clob = xmm_clobber_weight > 0;
             let use_cold_traps = allow_cold_traps && !vs.save_heights;
             var loop_live_in: u64[>..] = [];
             loop_live_in.resize(nloops * nw, 0);
@@ -2254,7 +2243,7 @@ fn vs_init(
             slot_ends.push(li);
             slot_locs.push(i as u32);
             slot_weight += weights[i] + (if i < nparams { 1 } else { 0 });
-            if (slot > 0 || vs.store_mode) && (lc > 0 || has_try) { slot_needs_spill = true; }
+            if (slot > 0 || vs.store_mode) && lc > 0 { slot_needs_spill = true; }
             if primary < 0 { primary = i; }
         }
         if primary < 0 { break; }
@@ -2273,7 +2262,7 @@ fn vs_init(
         if slot_needs_spill { vs.pinned_locals.push(primary as u32); }
     }
     // Pure leaf functions without globals/ctx ops can also pin R14 and R15 (saved/restored in prologue/epilogue).
-    if !has_any_call && !vs.has_clobbers && !has_try && !vs.save_heights && !vs.store_mode {
+    if !has_any_call && !vs.has_clobbers && !vs.save_heights && !vs.store_mode {
         var extra_regs: u8[2] = [0, 0];
         var n_extra: i64 = 0;
         if !uses_r14 { extra_regs[n_extra] = R14; n_extra += 1; }
@@ -2330,8 +2319,8 @@ fn vs_init(
         vs.vlocal_reg[best] = xreg as! i8;
         vs.xmm_pinned_mask |= vs_reg_bit(xreg);
         vs.pinned_vlocals.push(best as u32);
-        vs.vpin_first.push(if has_try { -1 } else { first_ip[best] });
-        vs.vpin_last.push(if has_try { 0x7FFFFFFF } else { last_ip[best] });
+        vs.vpin_first.push(first_ip[best]);
+        vs.vpin_last.push(last_ip[best]);
         next_xslot += 1;
     }
     var v_cands: u32[>..] = [];

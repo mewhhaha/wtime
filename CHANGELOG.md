@@ -4,6 +4,14 @@ All notable changes to `wtime` are documented in this file.
 
 ## Unreleased
 
+## [0.18.6] - 2026-12-20
+
+### Performance
+
+- Native x64 code can keep intermediate values in registers inside
+  functions that catch or throw WebAssembly exceptions. Catch targets
+  recover scalar and vector locals from the function's stack frame.
+
 ## [0.18.5] - 2026-12-20
 
 ### Performance

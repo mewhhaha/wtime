@@ -2038,15 +2038,6 @@ fn x64_compile_func_body(
     return wtype::err_ok();
 }
 
-fn x64_has_exception_ops(m: const wdec::Module&, body_idx: i64) -> bool {
-    let body = m.bodies[body_idx];
-    for i in 0..body.insns_len {
-        let op = m.insns[body.insns_start + i].opcode;
-        if op == 0x08 || op == 0x0a || op == 0x1f { return true; }
-    }
-    return false;
-}
-
 fn x64_compile_func(
     a: X64Asm&,
     m: const wdec::Module&,
@@ -2114,14 +2105,13 @@ fn x64_compile_func(
     let use_store_vs = store && a.optimize_store && !a.exceptions && !a.native_gc && a.collect < 0
         && fuel_trap < 0 && !a.outlining && !debug_info && !inline_body && !spectre
         && !first_memory.shared && m.imported_memories + m.memories.len <= 1 && !a.recording_layout && !recording;
-    // A tag alone does not require the handler stack. Ordinary functions can
-    // keep values in registers, but must still check R11 after every call.
+    // Keep exception checks on the stack calling convention, including
+    // when the virtual stack holds intermediate results in registers.
     let use_eh_vs = a.exceptions && !checked && !a.native_gc && !recording && (!pgo_mixed || pgo_hot)
-        && !a.recording_layout && !debug_info && !inline_body && !spectre && a.leaves.len == 0
-        && !x64_has_exception_ops(m, body_idx);
+        && !a.recording_layout && !debug_info && !inline_body && !spectre && a.leaves.len == 0;
     // A callee with a handler can clobber the virtual stack's pinned locals.
     let callee_saved_calls = (!a.exceptions && !host_tail && !pgo_mixed && !recording) || use_store_vs;
-    let controls = (managed && !use_store_vs && !use_eh_vs) || body.needs_stack_restore;
+    let controls = (managed && !use_store_vs) || body.needs_stack_restore;
     let optimize = !managed && !recording && (!pgo_mixed || pgo_hot);
     // The recursive scalar lowering has multiple untracked stack frames.
     if !checked && optimize && !debug_info && x64_try_scalar(a, m, body_idx) {
@@ -2217,7 +2207,7 @@ fn x64_compile_func(
             return x64_compile_func_body(a, m, body_idx, func_lbls, traps, guards, dispatch, pgo, vector_globals,
                 store_stack_trap, fuel_trap, costs, spectre, interrupt_exit, store_slots, segments, canon_count,
                 alloc_fail, field_offsets, inline_body, library_stack_trap, debug_info, guard_funcs, cold_stubs,
-                offs, [], &vs, null, null, [], recording, optimize, store, checked, controls, primary64, fn_lbl, roles, fast_lbls, body_fast_ret);
+                offs, [], &vs, null, null, [], recording, optimize, store, checked, vs.save_heights, primary64, fn_lbl, roles, fast_lbls, body_fast_ret);
         }
         let e_nv = x64_compile_func_body(a, m, body_idx, func_lbls, traps, guards, dispatch, pgo, vector_globals,
             store_stack_trap, fuel_trap, costs, spectre, interrupt_exit, store_slots, segments, canon_count,
@@ -2255,7 +2245,7 @@ fn x64_compile_func(
         return x64_compile_func_body(a, m, body_idx, func_lbls, traps, guards, dispatch, pgo, vector_globals,
             store_stack_trap, fuel_trap, costs, spectre, interrupt_exit, store_slots, segments, canon_count,
             alloc_fail, field_offsets, inline_body, library_stack_trap, debug_info, guard_funcs, cold_stubs,
-            offsets, local_roots, &vs, &flow, &helpers, steps, recording, optimize, store, checked, controls, primary64, fn_lbl, roles, fast_lbls, body_fast_ret);
+            offsets, local_roots, &vs, &flow, &helpers, steps, recording, optimize, store, checked, vs.save_heights, primary64, fn_lbl, roles, fast_lbls, body_fast_ret);
     }
     let e_gen = x64_compile_func_body(a, m, body_idx, func_lbls, traps, guards, dispatch, pgo, vector_globals,
         store_stack_trap, fuel_trap, costs, spectre, interrupt_exit, store_slots, segments, canon_count,

@@ -460,7 +460,7 @@ def test_wtime_cli(build_dir: Path, tmp: Path) -> None:
 
     # Help & version
     r = run([cli, "--version"])
-    assert r.stdout == "wtime-cli 0.18.5\n", r.stdout
+    assert r.stdout == "wtime-cli 0.18.6\n", r.stdout
     r = run([cli, "--help"])
     assert "Commands:" in r.stdout, r.stdout
 
@@ -909,6 +909,66 @@ def test_wtime_aot(build_dir: Path, tmp: Path) -> None:
     run([conf, "encode", str(tagged), "-o", str(tagged_wasm)])
     run([aot, str(tagged_wasm), "--backend", "x64", "-o", str(tagged_elf)])
     run([str(tagged_elf)], expect=42)
+
+    # The caller and callee both use a hot vector local. A throw skips the
+    # normal register reload, but the caller must still see its last writes.
+    # Stack values 5 and 3 survive only when below the chosen catch target.
+    nested = tmp / "nested-handlers.wat"
+    nested.write_text("""(module
+      (type $step (func (param i32) (result i32)))
+      (tag $inner (param i32))
+      (tag $outer (param i32))
+      (table 1 funcref)
+      (elem (i32.const 0) $step)
+      (func $step (type $step) (local $v v128)
+        i32.const 21 i32x4.splat local.set $v
+        local.get 0 i32.const 1 i32.eq
+        if local.get $v i32x4.extract_lane 1 throw $inner end
+        local.get 0 i32.const 2 i32.eq
+        if local.get $v i32x4.extract_lane 2 throw $outer end
+        i32.const 1)
+      (func $probe (param $mode i32) (result i32) (local $i i32) (local $v v128)
+        i32.const 5
+        block $outside (result i32)
+          try_table (result i32) (catch $outer $outside)
+            i32.const 3
+            block $inside (result i32)
+              try_table (result i32) (catch $inner $inside)
+                loop $again
+                  local.get $v i32.const 3 i32x4.splat i32x4.add local.set $v
+                  local.get $i i32.const 1 i32.add local.tee $i
+                  i32.const 4 i32.lt_u br_if $again
+                end
+                i32.const 7
+                local.get $mode i32.const 2 i32.eq
+                if (result i32)
+                  local.get $mode i32.const 0 call_indirect (type $step)
+                else
+                  local.get $mode call $step
+                end
+                i32.add
+              end
+            end
+            i32.add
+          end
+        end
+        i32.add local.get $i i32.add local.get $v i32x4.extract_lane 3 i32.add)
+      (func (export "_start") (result i32)
+        i32.const 0 call $probe i32.const 32 i32.ne if unreachable end
+        i32.const 1 call $probe i32.const 45 i32.ne if unreachable end
+        i32.const 2 call $probe))""", encoding="utf-8")
+    nested_wasm = nested.with_suffix(".wasm")
+    nested_elf = nested.with_suffix("")
+    run([conf, "encode", str(nested), "-o", str(nested_wasm)])
+    run([aot, str(nested_wasm), "--backend", "x64", "-o", str(nested_elf)])
+    run([str(nested_elf)], expect=42)
+
+    # Reuse the cross-architecture fixtures for repeated throws, mixed
+    # vector payloads, indirect calls and catch_all_ref followed by throw_ref.
+    for name in ("exception-slabs", "exception-rethrow"):
+        module = ROOT / "tests/fixtures/precompiled" / f"{name}.wasm"
+        run([aot, str(module), "--backend", "x64", "-o", str(tmp / name)])
+        run([str(tmp / name)], expect=42)
 
     # A rejected constructor jumps into the shared drop body after its
     # public entry checks. Shortened branches must move that target too.
