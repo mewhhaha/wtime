@@ -41,6 +41,8 @@ import aot.x64_sparse;
 import aot.x64_byte_loops;
 import aot.x64_outer;
 import aot.x64_axpy;
+import aot.x64_dce;
+import aot.x64_compress;
 import aot.x64_heap;
 import aot.x64_scalar;
 import aot.x64_frameless;
@@ -706,6 +708,8 @@ fn x64_compile_func_body(
     var hr_end_ip: i64 = 0;
     var hr_fallback: i64 = -1;
     var hr_done_ip: i64 = -1;
+    var heap_sort_done_ip: i64 = -1;
+    var heap_sort_done_lbl: i64 = -1;
     var sums = FloatSums {};
     var sparse_active: ActiveSparseLoop[>..] = [];
     var saved_blocks: u8[>..] = [];
@@ -718,6 +722,17 @@ fn x64_compile_func_body(
         let cur_step = step;
         step += 1;
         let ip = if steps.len == 0 { body.insns_start+cur_step } else { steps[cur_step] };
+        if ip == heap_sort_done_ip {
+            x64_bind(a, heap_sort_done_lbl);
+            let v_hs = vs;
+            if v_hs && vs_active {
+                vs_gpcache_clear(v_hs);
+                vs_vcache_clear(v_hs);
+                vs_bound_reset_all(v_hs);
+            }
+            heap_sort_done_ip = -1;
+            heap_sort_done_lbl = -1;
+        }
         if ip < skip_until { continue; }
         if sparse_active.len > 0 && ip == sparse_set.plans[sparse_active[sparse_active.len - 1].plan_idx].body_end {
             let v_sp = vs;
@@ -913,6 +928,20 @@ fn x64_compile_func_body(
             // at its end. Stop instruction fusion before that boundary.
             if ip < v_st.reuse.clear_ip && v_st.reuse.clear_ip < vs_end { vs_end = v_st.reuse.clear_ip; }
             v_st.in_hr = hr_active;
+            if op == 0x20 && !a.streaming && heap_sort_done_ip < 0 && optimize && !store && !spectre && !controls && !hr_active &&
+                !recording && !a.recording_layout && !a.outlining && !debug_info && !inline_body &&
+                !primary64 && m.imported_memories == 0 && !first_memory.shared && fuel_trap < 0 &&
+                !a.windows_abi && v_st.stack.len == 0 && v_st.live_mask == 0 && v_st.xmm_live_mask == 0 &&
+                v_st.xmm_pinned_mask == 0 && !v_st.save_heights {
+                heap_sort_region(a, v_st, m, ip, vs_end, offsets, library_stack_trap >= 0, heap_sort_done_ip, heap_sort_done_lbl);
+            }
+            if op == 0x02 && heap_sort_done_ip < 0 && a.isa >= 3 && optimize && !store && !spectre && !controls && !hr_active &&
+                !recording && !a.recording_layout && !a.outlining && !debug_info && !inline_body &&
+                !primary64 && m.imported_memories == 0 && !first_memory.shared && fuel_trap < 0 &&
+                !a.windows_abi && v_st.stack.len == 0 && v_st.live_mask == 0 && v_st.xmm_live_mask == 0 &&
+                v_st.xmm_pinned_mask == 0 && !v_st.save_heights {
+                byte_filter_reduce_region(a, v_st, m, ip, vs_end, offsets, heap_sort_done_ip, heap_sort_done_lbl);
+            }
             if (op == 0x20 || op == 0x2B) && library_stack_trap >= 0 && fuel_trap < 0 && !controls && !spectre && !hr_active &&
                 !recording && !a.windows_abi && blocks.len > 0 && blocks[blocks.len-1].is_loop &&
                 v_st.live_mask == 0 && v_st.xmm_live_mask == 0 &&
@@ -1063,8 +1092,17 @@ fn x64_compile_func_body(
                 !recording && !a.recording_layout && !a.outlining && !debug_info && !inline_body &&
                 !primary64 && m.imported_memories == 0 && !first_memory.shared && steps.len == 0 && v_st && vs_active {
                 let rest = m.insns[ip..body.insns_start+body.insns_len];
-                if v_st.stack.len == 0 { x64_axpy_loop(a,v_st,offsets,rest); }
-                if a.isa >= 3 { x64_byte_loop(a,v_st,offsets,rest); }
+                if v_st.stack.len == 0 {
+                    if a.isa >= 3 && !a.windows_abi && fuel_trap < 0 && v_st.xmm_pinned_mask == 0 &&
+                       (library_stack_trap < 0 || (v_st.pinned_mask & vs_reg_bit(R15)) == 0) {
+                        x64_gemm_loop(a, v_st, offsets, rest, library_stack_trap >= 0);
+                    }
+                    if !a.windows_abi && fuel_trap < 0 { x64_word_hash_loop(a, v_st, offsets, rest); }
+                    x64_axpy_loop(a,v_st,offsets,rest);
+                }
+                if a.isa >= 3 && !a.windows_abi && fuel_trap < 0 && v_st.stack.len == 0 && v_st.xmm_pinned_mask == 0 {
+                    x64_byte_loop(a,v_st,offsets,rest,library_stack_trap >= 0);
+                }
                 if a.isa >= 3 && fuel_trap < 0 && !a.windows_abi && !a.small && blocks.len == 1 &&
                     v_st.stack.len == 0 && v_st.xmm_pinned_mask == 0 && v_st.xmm_live_mask == 0 && sums.count == 0 {
                     x64_escape_loop(a,v_st,offsets,m,body_idx,rest);
@@ -1748,6 +1786,23 @@ fn x64_compile_func_body(
                 x64_jcc(a, CC_A, trap_lbl);
                 if spectre { store_fence(a); }
                 x64_add_rr(a, true, RDI, R12);
+                if a.isa >= 3 && !spectre {
+                    let fill_small = x64_new_label(a);
+                    let fill_vec = x64_new_label(a);
+                    x64_cmp_ri(a, true, RCX, 64);
+                    x64_jcc(a, CC_B, fill_small);
+                    x64_movd_xmm_gpr(a, 0, RAX);
+                    a.code.append([0xc4, 0xe2, 0x7d, 0x78, 0xc0]); // vpbroadcastb ymm0, xmm0
+                    x64_bind(a, fill_vec);
+                    a.code.append([0xc5, 0xfe, 0x7f, 0x07]);       // vmovdqu [rdi], ymm0
+                    a.code.append([0xc5, 0xfe, 0x7f, 0x47, 0x20]); // vmovdqu [rdi+32], ymm0
+                    x64_add_ri(a, true, RDI, 64);
+                    x64_sub_ri(a, true, RCX, 64);
+                    x64_cmp_ri(a, true, RCX, 64);
+                    x64_jcc(a, CC_AE, fill_vec);
+                    a.code.append([0xc5, 0xf8, 0x77]); // vzeroupper
+                    x64_bind(a, fill_small);
+                }
                 a.code.append("\xf3\xaa"); // rep stosb
             } else if ins.a == ins.b {
                 // Same-memory copy preserves RSI and uses only RAX/RCX/RDX/RDI/R11.
@@ -2719,12 +2774,12 @@ fn x64_link_support(a: X64Asm&, bytes: const u8[:], traps: X64Traps, exit_lbl: i
 }
 
 fn compile_x64_elf(m: const wdec::Module&, cdylib: bool, guards: bool, support: const u8[:], process_lib: const u8[:], pgo: Pgo&?, out: u8[>..]&, spectre: bool = false, debug_info: bool = false, small: bool = false, pre_hr: const u64[:] = [], isa: i32 = 2,
-    session: StoreSession&? = null, direct_exports: bool = false) -> wtype::Error {
-    compile_x64_with_linker(m,cdylib,guards,support,process_lib,pgo,out,"","",spectre,debug_info,small,null,pre_hr,isa,session,direct_exports) { asm, module, imp, trap, init, functions => -1 as i64 }
+    session: StoreSession&? = null, direct_exports: bool = false, compress: bool = false) -> wtype::Error {
+    compile_x64_with_linker(m,cdylib,guards,support,process_lib,pgo,out,"","",spectre,debug_info,small,null,pre_hr,isa,session,direct_exports,[],null,compress) { asm, module, imp, trap, init, functions => -1 as i64 }
 }
 
-fn compile_x64_elf_parallel(m: const wdec::Module&, guards: bool, support: const u8[:], process_lib: const u8[:], blobs: const X64ParallelBlobs&, out: u8[>..]&, isa: i32, library: bool, small: bool = false) -> wtype::Error {
-    compile_x64_with_linker(m,library,guards,support,process_lib,null,out,"","",false,false,small,&blobs,[],isa) { asm, module, imp, trap, init, functions => -1 as i64 }
+fn compile_x64_elf_parallel(m: const wdec::Module&, guards: bool, support: const u8[:], process_lib: const u8[:], blobs: const X64ParallelBlobs&, out: u8[>..]&, isa: i32, library: bool, small: bool = false, compress: bool = false) -> wtype::Error {
+    compile_x64_with_linker(m,library,guards,support,process_lib,null,out,"","",false,false,small,&blobs,[],isa,null,false,[],null,compress) { asm, module, imp, trap, init, functions => -1 as i64 }
 }
 
 fn x64_merge_parallel_chunks(
@@ -2831,6 +2886,10 @@ fn x64_merge_parallel_chunks(
         let upd = stack_trap >= 0 || (a.native_program && m.memories.len > 1);
         vs_emit_mem0_grow_helper(a, mem_grow_lbl, fm.index_type == wtype::IndexType.I64,
             grow_guards, fm.page_size_log2, upd, x64_extra_offset(a, 0) + 8);
+    }
+    for bi in 0..m.bodies.len {
+        let fidx = (m.imported_funcs as i64) + bi;
+        if a.labels[func_lbls[fidx]] < 0 { a.labels[func_lbls[fidx]] = a.labels[traps.unreachable]; }
     }
 }
 
@@ -3050,7 +3109,10 @@ fn compile_x64_emit_all(
         a.first_local_label = 0;
     } else if pb {
         x64_merge_parallel_chunks(a, m, func_lbls, traps, dispatch, pb, stack_trap, grow_guards);
-    } else if m.bodies.len >= 4 && !host_tail && !a.exceptions && !a.native_gc && !has_pgo_rec && !has_pgo_mixed && !debug_info {
+    } else if m.bodies.len >= 1 && !host_tail && !a.exceptions && !a.native_gc && !has_pgo_rec && !has_pgo_mixed && !debug_info {
+        var live_funcs: u8[>..] = [];
+        let use_dce = pgo == null;
+        if use_dce { x64_compute_live_decoded(m, live_funcs); }
         var guard_funcs: GuardFuncInfo[>..] = [];
         native_detect_guard_funcs(m, vectors, guard_funcs);
         var fast_lbls: i64[>..] = [];
@@ -3065,6 +3127,10 @@ fn compile_x64_emit_all(
         for ordinal in m.bodies.len {
             let pg_ord = pgo;
             let bi = if pg_ord { pgo_body(pg_ord, ordinal) } else { ordinal };
+            if use_dce && live_funcs[bi] == 0 {
+                a.labels[func_lbls[(m.imported_funcs as i64) + bi]] = a.labels[traps.unreachable];
+                continue;
+            }
             let e = x64_compile_func(a, m, bi, func_lbls, traps, grow_guards, dispatch, pgo, vectors,
                 -1,-1,[],spectre,-1,slots,segments,0,allocation,fields,false,stack_trap,debug_info,guard_funcs,host_tail,&all_cold_stubs,roles,fast_lbls);
             if !wtype::err_is_ok(e) { return e; }
@@ -3388,6 +3454,15 @@ fn compile_x64_emit_all(
     // Compute rodata vaddr, patch all fixups, and emit final ELF64
     let dg_st = debug;
     let frame = if dg_st { guest_frames(dg_st,a.rodata) } else { -1 };
+    if a.compress && !dg_st && frame < 0 && a.tls_table < 0 && a.platform_call < 0 && (a.code.len as u64) >= 8192 {
+        let c_ro_vaddr = align_up(ELF_CODE_VADDR + (a.code.len as u64) + 64, 0x1000);
+        let c_state: u64 = if a.signal_state { align_up(c_ro_vaddr + (a.rodata.len as u64), 0x1000) } else { 0 };
+        x64_patch_fixups_pic(a, ELF_CODE_VADDR, c_ro_vaddr, c_state);
+        if x64_emit_compressed_elf64(a.code, a.rodata, a.labels[entry_lbl] as u64, c_ro_vaddr,
+            if a.signal_state { 96 } else { 0 }, out) {
+            return wtype::err_ok();
+        }
+    }
     let pack = !a.signal_state && a.tls_table < 0;
     let ro_off = static_ro_offset(a.code.len as u64,a.rodata.len as u64,pack);
     let ro_vaddr = ELF_BASE_VADDR + ro_off;
@@ -3519,11 +3594,11 @@ fn compile_x64_with_linker<Bind>(m: const wdec::Module&, cdylib: bool, guards: b
     support: const u8[:], process_lib: const u8[:], pgo: Pgo&?, out: u8[>..]&,
     direct_name: const u8[:], direct_code: const u8[:], spectre: bool, debug_info: bool = false, small: bool = false,
     pblobs: const X64ParallelBlobs&? = null, pre_hr: const u64[:] = [], isa: i32 = 2,
-    session: StoreSession&? = null, direct_exports: bool = false, platform: const u8[:] = [], object: EmbeddingObject&? = null) -> wtype::Error {
+    session: StoreSession&? = null, direct_exports: bool = false, platform: const u8[:] = [], object: EmbeddingObject&? = null, compress: bool = false) -> wtype::Error {
     let embedding = if object { cdylib } else { false };
     let library = cdylib && !embedding;
     let needs_sup = x64_needs_support(m, cdylib, embedding, library);
-    var a = X64Asm { object: object, isa: isa, small: small, direct_exports: direct_exports, .. };
+    var a = X64Asm { object: object, isa: isa, small: small, compress: compress, direct_exports: direct_exports, .. };
     let embedding_object = object;
     if embedding_object { a.windows_abi = embedding_object.windows; }
     // A private tool linker may supply a position-independent host prefix.

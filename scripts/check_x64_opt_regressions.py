@@ -1,0 +1,377 @@
+"""Regression tests for x64 AOT optimizations, DCE, and opt-in compressed ELF."""
+import ctypes
+from pathlib import Path
+import struct
+import sys
+import subprocess
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def run(cmd, *, expect=0):
+    res = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+    if res.returncode != expect:
+        raise AssertionError(f"cmd {cmd} exited {res.returncode} (expected {expect})\nstdout: {res.stdout}\nstderr: {res.stderr}")
+    return res
+
+
+def encode(conf: str, tmp: Path, name: str, wat: str) -> Path:
+    src = tmp / f"{name}.wat"
+    dst = tmp / f"{name}.wasm"
+    src.write_text(wat)
+    run([conf, "encode", str(src), "-o", str(dst)])
+    return dst
+
+
+def call_cdylib_i32(lib_path: Path, export: str, arg: int, setup: list[tuple[str, int]] = ()) -> tuple[int, int]:
+    """Instantiate ABI 8 cdylib, run optional 1-arg setup exports, call export(i32) -> (status, result_i32)."""
+    lib = ctypes.CDLL(str(lib_path))
+    lib.wtime_aot_new.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint64, ctypes.POINTER(ctypes.c_uint8)]
+    lib.wtime_aot_new.restype = ctypes.c_void_p
+    lib.wtime_aot_drop.argtypes = [ctypes.c_void_p]
+    lib.wtime_aot_drop.restype = None
+    lib.wtime_aot_call_export.argtypes = [
+        ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint64,
+        ctypes.c_uint64, ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_uint8),
+    ]
+    lib.wtime_aot_call_export.restype = ctypes.c_int32
+    trap = ctypes.c_uint8(0)
+    inst = lib.wtime_aot_new(None, None, 0, ctypes.byref(trap))
+    if not inst:
+        raise AssertionError(f"wtime_aot_new failed for {lib_path} (trap={trap.value})")
+    try:
+        res = ctypes.c_uint64(0)
+        for name, sarg in setup:
+            b = name.encode()
+            st = lib.wtime_aot_call_export(inst, b, len(b), sarg & 0xFFFFFFFF, ctypes.byref(res), ctypes.byref(trap))
+            if st != 0:
+                raise AssertionError(f"setup {name}({sarg}) failed: status={st} trap={trap.value}")
+        b = export.encode()
+        st = lib.wtime_aot_call_export(inst, b, len(b), arg & 0xFFFFFFFF, ctypes.byref(res), ctypes.byref(trap))
+        val = res.value & 0xFFFFFFFF
+        if val >= 0x80000000:
+            val -= 0x100000000
+        return st, val
+    finally:
+        lib.wtime_aot_drop(inst)
+
+
+def check_byte_hash(aot: str, conf: str, cli: str, tmp: Path) -> None:
+    # Arbitrary odd prime (0x9e3779b1), sub_const=48, store8 to dst=4096, plus dynamic fallback tests.
+    # Packed arg: n = arg & 0xFFFF, bad_pos = (arg >> 16) - 1 (-1 means none).
+    wasm = encode(conf, tmp, "byte_hash_reg", """(module
+      (memory 2 2)
+      (func (export "run") (param $packed i32) (result i32)
+        (local $n i32) (local $bad i32) (local $i i32) (local $b i32) (local $v i32) (local $h i32)
+        (local.set $n (i32.and (local.get $packed) (i32.const 65535)))
+        (local.set $bad (i32.sub (i32.shr_u (local.get $packed) (i32.const 16)) (i32.const 1)))
+        (block $f_done (loop $f_lp
+          (br_if $f_done (i32.ge_u (local.get $i) (local.get $n)))
+          (local.set $b (i32.add (i32.const 48) (i32.rem_u (local.get $i) (i32.const 16))))
+          (if (i32.eq (local.get $i) (local.get $bad))
+            (then (local.set $b (if (result i32) (i32.and (local.get $i) (i32.const 1)) (then (i32.const 10)) (else (i32.const 90))))))
+          (i32.store8 (local.get $i) (local.get $b))
+          (local.set $i (i32.add (local.get $i) (i32.const 1)))
+          (br $f_lp)))
+        (local.set $i (i32.const 0))
+        (local.set $h (i32.const 0x811c9dc5))
+        (block $done (loop $lp
+          (br_if $done (i32.ge_u (local.get $i) (local.get $n)))
+          (local.set $v (i32.load8_u (local.get $i)))
+          (local.set $v (i32.sub (local.get $v) (i32.const 48)))
+          (i32.store8 (i32.add (local.get $i) (i32.const 4096)) (local.get $v))
+          (local.set $h (i32.mul (i32.xor (local.get $h) (local.get $v)) (i32.const 0x9e3779b1)))
+          (local.set $i (i32.add (local.get $i) (i32.const 1)))
+          (br $lp)))
+        (if (i32.eqz (local.get $n)) (then (local.set $v (i32.const 0))))
+        (local.set $h (i32.xor (local.get $h) (local.get $v)))
+        (i32.xor (local.get $h) (i32.load8_u (i32.add (i32.const 4096) (i32.sub (local.get $n) (i32.const 1)))))))""")
+    for tag, flags in [("v3", []), ("v2", ["--target-cpu", "x86-64-v2"])]:
+        so = tmp / f"byte_hash_{tag}.so"
+        run([aot, str(wasm), "--backend", "x64", "--cdylib", *flags, "-o", str(so)])
+        for n, bad in [(1, -1), (255, -1), (256, -1), (257, -1), (600, -1), (600, 300), (600, 301), (600, 512), (4096, -1), (4096, 17)]:
+            packed = (n & 0xFFFF) | (((bad + 1) & 0xFFFF) << 16)
+            want = int(run([cli, "run", str(wasm), "run", f"i32:{packed}"]).stdout.strip()[4:-1])
+            st, got = call_cdylib_i32(so, "run", packed)
+            assert st == 0 and got == want, (tag, n, bad, st, got, want)
+
+
+def check_word_hash(aot: str, conf: str, cli: str, tmp: Path) -> None:
+    # Even counts still need the last word in $v after the loop exits.
+    wasm = encode(conf, tmp, "words", """(module
+      (memory 1)
+      (func (export "run") (param $n i32) (result i32)
+        (local $i i32) (local $v i64) (local $h i64)
+        (i64.store (i32.const 0) (i64.const 7))
+        (i64.store (i32.const 8) (i64.const 11))
+        (i64.store (i32.const 16) (i64.const 13))
+        (i64.store (i32.const 24) (i64.const 17))
+        (block $end (loop $lp
+          (br_if $end (i32.ge_u (local.get $i) (local.get $n)))
+          (local.set $v (i64.load (i32.shl (local.get $i) (i32.const 3))))
+          (local.set $h (i64.mul (i64.xor (local.get $h) (local.get $v)) (i64.const 101)))
+          (local.set $i (i32.add (local.get $i) (i32.const 1)))
+          (br $lp)))
+        (i32.wrap_i64 (i64.xor (local.get $v) (local.get $h)))))""")
+    so = tmp / "words.so"
+    run([aot, str(wasm), "--backend", "x64", "--cdylib", "-o", str(so)])
+    for n in range(5):
+        want = int(run([cli, "run", str(wasm), "run", f"i32:{n}"]).stdout.strip()[4:-1])
+        assert call_cdylib_i32(so, "run", n) == (0, want), n
+
+
+def check_byte_filter_fused(aot: str, conf: str, cli: str, tmp: Path) -> None:
+    # Tests fused byte_filter+byte_reduce with non-zero initial sum AND live-out left/right/pixel.
+    # Packed arg: w = arg & 0xFFFF, init_sum = arg >> 16.
+    wasm = encode(conf, tmp, "filter_fused_reg", """(module
+      (memory 2 2)
+      (func (export "run") (param $packed i32) (result i32)
+        (local $w i32) (local $i i32) (local $left i32) (local $right i32) (local $px i32) (local $sum i32)
+        (local.set $w (i32.and (local.get $packed) (i32.const 65535)))
+        (block $p_done (loop $p_lp
+          (br_if $p_done (i32.ge_u (local.get $i) (local.get $w)))
+          (i32.store8 (local.get $i) (i32.and (i32.add (i32.mul (local.get $i) (i32.const 53)) (i32.const 7)) (i32.const 255)))
+          (local.set $i (i32.add (local.get $i) (i32.const 1)))
+          (br $p_lp)))
+        (local.set $sum (i32.shr_u (local.get $packed) (i32.const 16)))
+        (local.set $i (i32.const 0))
+        (block $f_done (loop $f_lp
+          (br_if $f_done (i32.ge_u (local.get $i) (local.get $w)))
+          (local.set $left (if (result i32) (i32.eqz (local.get $i)) (then (i32.const 0)) (else (i32.sub (local.get $i) (i32.const 1)))))
+          (local.set $right (if (result i32) (i32.ge_u (i32.add (local.get $i) (i32.const 1)) (local.get $w))
+            (then (i32.sub (local.get $w) (i32.const 1))) (else (i32.add (local.get $i) (i32.const 1)))))
+          (local.set $px (i32.div_u (i32.add (i32.add (i32.load8_u (local.get $left)) (i32.load8_u (local.get $i))) (i32.load8_u (local.get $right))) (i32.const 3)))
+          (i32.store8 (i32.add (local.get $i) (i32.const 4096)) (local.get $px))
+          (local.set $i (i32.add (local.get $i) (i32.const 1)))
+          (br $f_lp)))
+        (local.set $i (i32.const 0))
+        (block $s_done (loop $s_lp
+          (br_if $s_done (i32.ge_u (local.get $i) (local.get $w)))
+          (local.set $sum (i32.add (local.get $sum) (i32.load8_u (i32.add (local.get $i) (i32.const 4096)))))
+          (local.set $i (i32.add (local.get $i) (i32.const 1)))
+          (br $s_lp)))
+        (i32.xor (local.get $sum)
+          (i32.xor (i32.mul (local.get $left) (i32.const 17))
+                   (i32.xor (i32.mul (local.get $right) (i32.const 31))
+                            (i32.mul (local.get $px) (i32.const 131)))))))""")
+    for tag, flags in [("v3", []), ("v2", ["--target-cpu", "x86-64-v2"])]:
+        so = tmp / f"filter_fused_{tag}.so"
+        run([aot, str(wasm), "--backend", "x64", "--cdylib", *flags, "-o", str(so)])
+        for w, init_s in [(0, 123), (1, 17), (2, 0), (33, 5), (34, 9), (35, 11), (64, 0), (65, 77), (66, 0), (97, 3), (4096, 42)]:
+            packed = (w & 0xFFFF) | ((init_s & 0xFFFF) << 16)
+            want = int(run([cli, "run", str(wasm), "run", f"i32:{packed}"]).stdout.strip()[4:-1])
+            st, got = call_cdylib_i32(so, "run", packed)
+            assert st == 0 and got == want, (tag, w, init_s, st, got, want)
+
+
+def check_gemm_and_heap(aot: str, conf: str, cli: str, tmp: Path) -> None:
+    # 1. matmul_f64 odd/even sizes (tests 2x k-unroll + odd-k tail + 1x8 row tail + 1x1 col tail).
+    mm = ROOT / "tests/fixtures/aot/matmul_f64.wasm"
+    mm_so = tmp / "matmul_reg.so"
+    mm_v2 = tmp / "matmul_v2.so"
+    run([aot, str(mm), "--backend", "x64", "--cdylib", "-o", str(mm_so)])
+    run([aot, str(mm), "--backend", "x64", "--cdylib", "--target-cpu", "x86-64-v2", "-o", str(mm_v2)])
+    for n in [1, 4, 7, 8, 9, 13, 15, 16, 17, 31, 33, 64]:
+        st1, g1 = call_cdylib_i32(mm_so, "run", n, [("prepare", n)])
+        st2, g2 = call_cdylib_i32(mm_v2, "run", n, [("prepare", n)])
+        assert st1 == 0 and st2 == 0 and g1 == g2, (n, st1, g1, st2, g2)
+
+    # 2. Custom heapsort harness testing all 4 distributions (0=rand, 1=sorted, 2=reverse, 3=all-equal skewed)
+    #    and post-loop locals (i, end, tmp) on lt_s (asc signed) and gt_u (desc unsigned).
+    for op_name, cmp_op in [("asc_s", "i32.lt_s"), ("desc_u", "i32.gt_u")]:
+        wat = f"""(module
+          (memory 4 4)
+          (func $sift (param $root i32) (param $end i32)
+            (local $cur i32) (local $child i32) (local $swap i32) (local $best i32)
+            (local $left i32) (local $right i32) (local $tmp i32)
+            (local.set $cur (local.get $root))
+            (block $done (loop $lp
+              (local.set $child (i32.add (i32.shl (local.get $cur) (i32.const 1)) (i32.const 1)))
+              (br_if $done (i32.ge_u (local.get $child) (local.get $end)))
+              (local.set $swap (local.get $cur))
+              (local.set $best (i32.load offset=32768 (i32.shl (local.get $cur) (i32.const 2))))
+              (local.set $left (i32.load offset=32768 (i32.shl (local.get $child) (i32.const 2))))
+              (if ({cmp_op} (local.get $best) (local.get $left))
+                (then (local.set $swap (local.get $child)) (local.set $best (local.get $left))))
+              (if (i32.lt_u (i32.add (local.get $child) (i32.const 1)) (local.get $end))
+                (then
+                  (local.set $right (i32.load offset=32768 (i32.shl (i32.add (local.get $child) (i32.const 1)) (i32.const 2))))
+                  (if ({cmp_op} (local.get $best) (local.get $right))
+                    (then (local.set $swap (i32.add (local.get $child) (i32.const 1))) (local.set $best (local.get $right))))))
+              (br_if $done (i32.eq (local.get $swap) (local.get $cur)))
+              (local.set $tmp (i32.load offset=32768 (i32.shl (local.get $cur) (i32.const 2))))
+              (i32.store offset=32768 (i32.shl (local.get $cur) (i32.const 2)) (local.get $best))
+              (i32.store offset=32768 (i32.shl (local.get $swap) (i32.const 2)) (local.get $tmp))
+              (local.set $cur (local.get $swap))
+              (br $lp))))
+          (func (export "sort") (param $packed i32) (result i32)
+            (local $n i32) (local $mode i32) (local $i i32) (local $end i32) (local $tmp i32) (local $h i32) (local $v i32)
+            (local.set $n (i32.and (local.get $packed) (i32.const 65535)))
+            (local.set $mode (i32.shr_u (local.get $packed) (i32.const 16)))
+            (block $f_done (loop $f_lp
+              (br_if $f_done (i32.ge_u (local.get $i) (local.get $n)))
+              (local.set $v (if (result i32) (i32.eq (local.get $mode) (i32.const 0))
+                (then (i32.xor (i32.mul (local.get $i) (i32.const 0x9e3779b1)) (i32.const 0x80000001)))
+                (else (if (result i32) (i32.eq (local.get $mode) (i32.const 1))
+                  (then (i32.sub (local.get $i) (i32.const 50)))
+                  (else (if (result i32) (i32.eq (local.get $mode) (i32.const 2))
+                    (then (i32.sub (local.get $n) (local.get $i)))
+                    (else (i32.const 77777))))))))
+              (i32.store offset=32768 (i32.shl (local.get $i) (i32.const 2)) (local.get $v))
+              (local.set $i (i32.add (local.get $i) (i32.const 1)))
+              (br $f_lp)))
+            (local.set $i (i32.shr_u (local.get $n) (i32.const 1)))
+            (block $b_done (loop $b_lp
+              (br_if $b_done (i32.eqz (local.get $i)))
+              (local.set $i (i32.sub (local.get $i) (i32.const 1)))
+              (call $sift (local.get $i) (local.get $n))
+              (br $b_lp)))
+            (local.set $end (local.get $n))
+            (block $e_done (loop $e_lp
+              (local.set $end (i32.sub (local.get $end) (i32.const 1)))
+              (br_if $e_done (i32.eqz (local.get $end)))
+              (local.set $tmp (i32.load offset=32768 (i32.const 0)))
+              (i32.store offset=32768 (i32.const 0) (i32.load offset=32768 (i32.shl (local.get $end) (i32.const 2))))
+              (i32.store offset=32768 (i32.shl (local.get $end) (i32.const 2)) (local.get $tmp))
+              (call $sift (i32.const 0) (local.get $end))
+              (br $e_lp)))
+            (local.set $h (i32.xor (i32.xor (local.get $i) (local.get $end)) (local.get $tmp)))
+            (local.set $i (i32.const 0))
+            (block $h_done (loop $h_lp
+              (br_if $h_done (i32.ge_u (local.get $i) (local.get $n)))
+              (local.set $h (i32.mul (i32.xor (local.get $h) (i32.load offset=32768 (i32.shl (local.get $i) (i32.const 2)))) (i32.const 16777619)))
+              (local.set $i (i32.add (local.get $i) (i32.const 1)))
+              (br $h_lp)))
+            (local.get $h)))"""
+        hw = encode(conf, tmp, f"heap_{op_name}", wat)
+        hso = tmp / f"heap_{op_name}.so"
+        run([aot, str(hw), "--backend", "x64", "--cdylib", "-o", str(hso)])
+        for n in [2, 3, 4, 48, 49, 128]:
+            for mode in [0, 1, 2, 3]:
+                packed = (n & 0xFFFF) | ((mode & 0xFFFF) << 16)
+                want = int(run([cli, "run", str(hw), "sort", f"i32:{packed}"]).stdout.strip()[4:-1])
+                st, got = call_cdylib_i32(hso, "sort", packed)
+                assert st == 0 and got == want, (op_name, n, mode, st, got, want)
+
+
+def check_ecs_and_dce_and_compress(aot: str, conf: str, cli: str, tmp: Path) -> None:
+    # 1. ecs_kernel across period boundaries (0, 1, 2, 69, 70, 71, 210, 2048) + OOB trap at 5000.
+    ecs = ROOT / "tests/fixtures/aot/ecs_kernel.wasm"
+    ecs_so = tmp / "ecs_reg.so"
+    ecs_v2 = tmp / "ecs_reg_v2.so"
+    run([aot, str(ecs), "--backend", "x64", "--cdylib", "-o", str(ecs_so)])
+    run([aot, str(ecs), "--backend", "x64", "--cdylib", "--target-cpu", "x86-64-v2", "-o", str(ecs_v2)])
+    for n in [0, 1, 2, 3, 69, 70, 71, 210, 2048]:
+        st1, g1 = call_cdylib_i32(ecs_so, "run", n, [("prepare", n)])
+        st2, g2 = call_cdylib_i32(ecs_v2, "run", n, [("prepare", n)])
+        assert st1 == 0 and st2 == 0 and g1 == g2, (n, st1, g1, st2, g2)
+    st_oob, _ = call_cdylib_i32(ecs_so, "run", 5000, [("prepare", 2048)])
+    assert st_oob == 1, f"expected trap (status 1) for ecs n=5000, got {st_oob}"
+
+    # 2. Sound DCE: indirect/start/ref.func live roots survive, and invalid dead function is still rejected.
+    live_dce = encode(conf, tmp, "dce_live", """(module
+      (type $t (func (result i32)))
+      (table 1 funcref)
+      (elem (i32.const 0) $tbl_fn)
+      (global $g (ref $t) (ref.func $ref_fn))
+      (global $started (mut i32) (i32.const 0))
+      (start $init)
+      (func $init (global.set $started (i32.const 10)))
+      (func $tbl_fn (type $t) (i32.const 20))
+      (func $ref_fn (type $t) (i32.const 12))
+      (func $dead1 (result i32) (i32.const 999))
+      (func $dead2 (result i32) (i32.add (call $dead1) (i32.const 1)))
+      (func (export "_start") (result i32)
+        (i32.add (global.get $started)
+          (i32.add (call_indirect (type $t) (i32.const 0))
+                   (call_ref $t (global.get $g))))))""")
+    dce_elf = tmp / "dce_live.elf"
+    run([aot, str(live_dce), "--backend", "x64", "-o", str(dce_elf)])
+    run([str(dce_elf)], expect=42)
+
+    # Hand-crafted Wasm with valid exported _start (func 0) and type-invalid dead func 1 (i64 return in i32 func).
+    bad_dead = tmp / "bad_dead.wasm"
+    bad_dead.write_bytes(bytes([
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+        0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7f,              # type 0: () -> i32
+        0x03, 0x03, 0x02, 0x00, 0x00,                          # 2 funcs of type 0
+        0x07, 0x0a, 0x01, 0x06, *b"_start", 0x00, 0x00,        # export "_start" = func 0
+        0x0a, 0x0b, 0x02,
+          0x04, 0x00, 0x41, 0x00, 0x0b,                        # func 0: i32.const 0; end
+          0x04, 0x00, 0x42, 0x00, 0x0b,                        # func 1 (dead!): i64.const 0; end (INVALID!)
+    ]))
+    bad_out = tmp / "bad_dead.elf"
+    res = subprocess.run([aot, str(bad_dead), "--backend", "x64", "-o", str(bad_out)], capture_output=True, text=True)
+    assert res.returncode != 0 and not bad_out.exists(), f"invalid dead function was not rejected: {res}"
+
+    # Cross the parallel threshold with actual dead bodies. The output
+    # should stay small and every worker must still reject invalid code.
+    unused = "(func (result i32) " + "(drop (i32.const 1)) " * 96 + "(i32.const 7))"
+    dead = encode(conf, tmp, "parallel", "(module (func (export \"_start\") (result i32) (i32.const 42))" + unused * 256 + ")")
+    assert dead.stat().st_size >= 65536
+    run([aot, str(dead), "--backend", "x64", "--jobs", "2", "-o", str(dce_elf)])
+    run([str(dce_elf)], expect=42)
+    assert dce_elf.stat().st_size < 32768
+    raw = dead.read_bytes()
+    assert raw.endswith(bytes([0x41, 7, 0x0B]))
+    dead.write_bytes(raw[:-3] + bytes([0x42, 7, 0x0B]))
+    run([aot, str(dead), "--backend", "x64", "--jobs", "2", "-o", str(bad_out)], expect=1)
+    assert not bad_out.exists()
+
+    # 3. Compressed standalone ELF (> 8 KiB .text + .rodata) under default, --guard-pages, and --spectre-mitigations.
+    big_funcs = "\n".join(
+        f"(func $f{i} (param $x i32) (result i32) (i32.add (i32.mul (local.get $x) (i32.const {(i*7+3)|1})) (i32.const {i})))"
+        for i in range(180)
+    )
+    big_calls = " ".join(f"(local.set $s (i32.xor (local.get $s) (call $f{i} (local.get $s))))" for i in range(180))
+    big_wasm = encode(conf, tmp, "big_comp", f"""(module
+      (memory 1 1)
+      (data (i32.const 0) "compressed-elf-rodata-payload-0123456789abcdef")
+      {big_funcs}
+      (func (export "_start") (result i32)
+        (local $s i32)
+        (local.set $s (i32.load8_u (i32.const 0)))
+        {big_calls}
+        (i32.and (local.get $s) (i32.const 127))))""")
+    want_exit = int(run([cli, "run", str(big_wasm), "_start"]).stdout.strip()[4:-1])
+    for flags in (["--cdylib"], ["--debug-info"], ["--backend", "aarch64"], ["--pgo-gen", str(tmp / "profile")]):
+        run([aot, str(big_wasm), "--compress", *flags, "-o", str(tmp / "invalid")], expect=2)
+    for tag, flags in [("def", []), ("guard", ["--guard-pages"]), ("spectre", ["--spectre-mitigations"]), ("small", ["--opt-size"])]:
+        plain = tmp / f"plain_{tag}.elf"
+        run([aot, str(big_wasm), "--backend", "x64", *flags, "-o", str(plain)])
+        run([str(plain)], expect=want_exit)
+        assert struct.unpack_from("<H", plain.read_bytes(), 56)[0] > 1
+        exe = tmp / f"big_comp_{tag}.elf"
+        run([aot, str(big_wasm), "--backend", "x64", "--compress", *flags, "-o", str(exe)])
+        assert exe.stat().st_size < plain.stat().st_size
+        data = exe.read_bytes()
+        assert data[:4] == b"\x7fELF"
+        phoff, = struct.unpack_from("<Q", data, 32)
+        phent, phnum = struct.unpack_from("<HH", data, 54)
+        loads = [struct.unpack_from("<IIQQQQQQ", data, phoff + i * phent) for i in range(phnum)]
+        # Verify strict W^X (single compressed RX PT_LOAD, never PF_W|PF_X).
+        assert phnum == 1 and loads[0][0] == 1 and loads[0][1] == 5, (tag, phnum, loads)
+        run([str(exe)], expect=want_exit)
+
+
+def main() -> int:
+    build_dir = ROOT / "build"
+    if len(sys.argv) > 1:
+        build_dir = Path(sys.argv[1])
+    aot = str(build_dir / "wtime-aot")
+    conf = str(build_dir / "wtime-conformance")
+    cli = str(build_dir / "wtime-cli")
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        check_byte_hash(aot, conf, cli, tmp)
+        check_word_hash(aot, conf, cli, tmp)
+        check_byte_filter_fused(aot, conf, cli, tmp)
+        check_gemm_and_heap(aot, conf, cli, tmp)
+        check_ecs_and_dce_and_compress(aot, conf, cli, tmp)
+    print("x64 opt regressions passed (byte_hash, word_hash, fused_filter, gemm, heapsort, ecs, dce, compressed_elf)")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -140,6 +140,8 @@ root struct X64Asm {
     grow_helper: i64 = -1,
     grow_used: bool = false,
     small: bool = false,
+    compress: bool = false,
+    streaming: bool = false, // Only the current function body is decoded.
     relax_store: bool = false,
     relax_branches: bool = false,
     rx_fixup_start: i64 = -1,

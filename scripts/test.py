@@ -460,7 +460,7 @@ def test_wtime_cli(build_dir: Path, tmp: Path) -> None:
 
     # Help & version
     r = run([cli, "--version"])
-    assert r.stdout == "wtime-cli 0.18.4\n", r.stdout
+    assert r.stdout == "wtime-cli 0.18.5\n", r.stdout
     r = run([cli, "--help"])
     assert "Commands:" in r.stdout, r.stdout
 
@@ -1170,6 +1170,9 @@ int main(void) {
     assert cached_program == Path(run(program).stdout.strip())
     assert cached_program.read_bytes() == expected
     run([aot, str(module), "--backend", "rust", "-o", str(tmp / "removed")], expect=2)
+    if sys.platform == "linux" and os.uname().machine == "x86_64":
+        reg = run([sys.executable, "-B", str(ROOT / "scripts/check_x64_opt_regressions.py"), str(build_dir)])
+        print("  [PASS] " + reg.stdout.strip())
 
     print("  [PASS] wtime-aot (x64 exec + WASI + cdylib dlopen ABI 8 + cache + aarch64 + c)")
 

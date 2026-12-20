@@ -16,6 +16,7 @@ import aot.options;
 import aot.standalone_imports;
 import aot.library;
 import aot.x64_asm;
+import aot.x64_dce;
 import aot.x64_reuse;
 import aot.x64_numeric;
 import aot.x64_vreg;
@@ -31,7 +32,7 @@ fn x64_lpt_before(m: const wdec::Module&, a: i32, b: i32) -> bool {
     return a < b;
 }
 
-fn x64_lpt_assign(m: const wdec::Module&, lanes: i64, owner: i32[>..]&) {
+fn x64_lpt_assign(m: const wdec::Module&, lanes: i64, owner: i32[>..]&, live: const u8[:] = []) {
     let n = m.bodies.len;
     owner.clear();
     owner.resize(n, 0);
@@ -89,7 +90,9 @@ fn x64_lpt_assign(m: const wdec::Module&, lanes: i64, owner: i32[>..]&) {
             }
         }
         owner[bi] = best_w as! i32;
-        loads[best_w] += (m.bodies[bi].body_span.end - m.bodies[bi].body_span.start) + 64;
+        let sz = m.bodies[bi].body_span.end - m.bodies[bi].body_span.start;
+        let is_live = live.len == 0 || live[bi] != 0;
+        loads[best_w] += if is_live { sz + 64 } else { (sz >> 4) + 8 };
     }
 }
 
@@ -206,20 +209,23 @@ fn x64_scan_library_leaves(a: X64Asm&, raw: const u8[:], feats: const wtype::Fea
 
 // Worker routine: validate, decode body-by-body, compile x64 for all bodies in `slot`,
 // patch all intra-chunk fixups, and serialize the chunk into `out`.
-fn x64_aot_worker(slot: i64, total_slots: i64, raw: const u8[:], tag: i64, out: u8[>..]&) -> bool {
+fn x64_aot_worker(slot: i64, total_slots: i64, input: const u8[:], tag: i64, out: u8[>..]&) -> bool {
     out.clear();
+    let split = input.len - 4 - (binary::u32le(input, input.len - 4) as i64);
+    let raw = input[..split];
+    let live_funcs = input[split..input.len - 4];
     let grow_guards = (tag & 1) != 0;
     let library = (tag & 0x20) != 0;
     let feats = wtype::features_all_phase3_core();
     let lims = wtype::limits_default();
     var m = wdec::Module {};
     let ed_mod = wdec::decode_module_opt(raw, feats, lims, m, true);
-    if !wtype::err_is_ok(ed_mod) {
+    if !wtype::err_is_ok(ed_mod) || live_funcs.len != m.bodies.len {
         out.push(0);
         return true;
     }
 
-    var local_a = X64Asm { isa: ((tag & 31) >> 1) as i32, small: (tag & 0x40) != 0, native_program: !library, .. };
+    var local_a = X64Asm { isa: ((tag & 31) >> 1) as i32, small: (tag & 0x40) != 0, streaming: true, native_program: !library, .. };
     if library { local_a.profile_base = 24; }
     var vectors: u32[>..] = [];
     let scalar_end = segment_base(local_a, m) + ((m.elements.len + m.data.len) as u32);
@@ -244,7 +250,7 @@ fn x64_aot_worker(slot: i64, total_slots: i64, raw: const u8[:], tag: i64, out: 
     x64_scan_guard_funcs_streaming(raw, feats, lims, m, vectors, guard_funcs);
 
     var owner: i32[>..] = [];
-    x64_lpt_assign(m, total_slots, owner);
+    x64_lpt_assign(m, total_slots, owner, live_funcs);
 
     // Pre-allocate global symbol IDs shared with x64_merge_parallel_chunks:
     //   0..total_funcs-1:           func_lbls
@@ -323,6 +329,7 @@ fn x64_aot_worker(slot: i64, total_slots: i64, raw: const u8[:], tag: i64, out: 
             m.bodies[bi].needs_stack_restore = ctx.needs_stack_restore;
             m.bodies[bi].maximum_nesting = ctx.maximum_nesting;
             m.bodies[bi].stack_peak = ctx.stack_peak;
+            if live_funcs[bi] == 0 { continue; }
         }
         m.local_types.clear();
         m.insns.clear();
@@ -359,6 +366,7 @@ fn x64_aot_worker(slot: i64, total_slots: i64, raw: const u8[:], tag: i64, out: 
             m.bodies[bi].stack_peak = state.current.stack_peak;
             chunk_locals += tmp_locs;
             chunk_insns += m.budget.instructions;
+            if live_funcs[bi] == 0 { continue; }
         }
         let ce = x64_compile_func(local_a, m, bi, func_lbls, traps, grow_guards, dispatch, null, vectors,
             -1, -1, [], false, -1, [], segments, 0, traps.bounds, [], false, stack_trap, false,
@@ -531,15 +539,22 @@ fn try_compile_x64_parallel(
     let grow_guards = (guards || lazy_sparse) && !precommit_host;
     let tag = (if options.small { 0x40 } else { 0 }) | (if options.cdylib { 0x20 } else { 0 }) | ((isa as i64) << 1) | (if grow_guards { 1 } else { 0 });
 
+    // Scan once, after resolving the requested initializer. Each worker
+    // receives the same reachability map and still validates its dead bodies.
+    var live: u8[>..] = [];
+    x64_compute_live_raw(raw, m_out, live);
+    m_out.bytes.append(live);
+    binary::write_u32le(m_out.bytes, live.len as u32);
     var workers: i64[>..] = [];
     var handle: i64 = -1;
     if lanes > 1 {
-        handle = wtype::spawn_blob_workers(raw, tag, lanes, workers);
+        handle = wtype::spawn_blob_workers(m_out.bytes, tag, lanes, workers);
         if handle <= 0 { lanes = 1; }
     }
 
     var blobs = X64ParallelBlobs {};
-    var ok0 = x64_aot_worker(0, lanes, raw, tag, blobs.data);
+    var ok0 = x64_aot_worker(0, lanes, m_out.bytes, tag, blobs.data);
+    m_out.bytes.resize(raw.len, 0);
     blobs.starts.push(0);
     blobs.ends.push(blobs.data.len);
     var ok_all = ok0 && blobs.data.len >= 37 && blobs.data[0] == 1;
@@ -599,6 +614,6 @@ fn try_compile_x64_parallel(
     }
     if !options.cdylib { check_entry(options, m_out); }
 
-    let ce = compile_x64_elf_parallel(m_out, guards, support, process_lib, blobs, out, isa, options.cdylib, options.small);
+    let ce = compile_x64_elf_parallel(m_out, guards, support, process_lib, blobs, out, isa, options.cdylib, options.small, options.compress);
     return true, ce;
 }

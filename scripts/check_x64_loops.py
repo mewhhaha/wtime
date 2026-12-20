@@ -536,7 +536,7 @@ def check_scalar_calls(args, root, driver):
             # A scalar operation in the caller must keep both operands
             # in XMM registers outside the leaf's XMM0..3 scratch space.
             for op in ("mulss", "mulsd"):
-                assert re.search(rf"\b{op}\s+%xmm[4-9],%xmm[4-9]", asm), (name, op)
+                assert re.search(rf"\bv?{op}\s+%xmm[4-9],%xmm[4-9](?:,%xmm[4-9])?\s*$", asm, re.M), (name, op)
             for op in ("addss", "addsd"):
                 regs = set(re.findall(rf"\bv?{op}\s+[^\n]*?%xmm(1[0-5])", asm))
                 assert len(regs) == 6, (name, op, regs)

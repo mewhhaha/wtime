@@ -597,7 +597,7 @@ fn x64_float_expr(a: X64Asm&, vs: X64VState&, m: const wdec::Module&, bi: i64,
             top += 1;
         } else {
             let dst = top-2;
-            if src[dst] != dst {
+            if a.isa >= 3 {
                 let pp: u8 = if pair { 1 } else if wide { 3 } else { 2 };
                 x64_vex_rrr(a, 1, pp, false, numeric_float_opcode(op-base), dst, src[dst], src[top-1]);
             } else { numeric_float_op(a, prefix, op-base, dst, src[top-1]); }

@@ -104,6 +104,10 @@ build/hello
 build/wtime-bindgen tests/fixtures/wit/calc.wit --lang goose
 ```
 
+For Linux x64 distribution, add [`--compress`](docs/development.md) to a standalone
+`wtime-aot` command for smaller files at the cost of longer builds and startup.
+Compression is off by default, including with `--opt-size`.
+
 ---
 
 ## Documentation

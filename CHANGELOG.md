@@ -4,9 +4,29 @@ All notable changes to `wtime` are documented in this file.
 
 ## Unreleased
 
+## [0.18.5] - 2026-12-20
+
+### Performance
+
+- The x64 compiler skips native code generation for unreachable function
+  bodies while validating the whole module. Parallel workers share a single
+  reachability analysis.
+- Recompile x64 modules to pick up faster graph traversals, sparse scans,
+  byte sums, hashes, image filters, matrix multiplication, heap sorting and
+  escape-time loops. Eligible loops use AVX2 on supported CPUs.
+- Builds share compiler work and reuse support modules. Short export calls
+  and snapshots have less overhead. The shared library ABI remains at 8.
+- Use `wtime-aot module.wasm --backend x64 --compress -o app` to trade
+  compilation and startup time for smaller standalone Linux executables.
+  Compression is off by default and independent of `--opt-size`.
 - The native x64 compiler keeps values in registers in ordinary functions
   even when the module declares exception tags. Calls still propagate
   exceptions to their enclosing handlers.
+
+### Fixes
+
+- The packaged ARM64 compiler preserves executable permissions when
+  staging output through its launcher.
 - Fixed an x64 shared library crash when an instance's memory limit is
   below its initial size. The constructor now reports the limit trap.
 

@@ -2272,12 +2272,15 @@ fn vs_init(
         }
         if slot_needs_spill { vs.pinned_locals.push(primary as u32); }
     }
-    // Pure leaf functions without globals/ctx ops can also pin R14 and R15 (saved/restored in prologue/epilogue).
-    if !has_any_call && !vs.has_clobbers && !has_try && !vs.save_heights && !vs.store_mode {
+    // Pure leaf functions without globals/ctx ops (or zero-global/zero-import callee-saved functions for R14)
+    // can also pin R14 and R15 (saved/restored in prologue/epilogue).
+    let can_pin_r14_nonleaf = !uses_r14 && m.imported_funcs == 0 && m.globals.len == 0 && m.imported_globals == 0
+        && vs.callee_saved_calls && !vs.has_clobbers && !has_try && !vs.save_heights && !vs.store_mode;
+    if ((!has_any_call && !vs.has_clobbers && !has_try && !vs.save_heights && !vs.store_mode) || can_pin_r14_nonleaf) {
         var extra_regs: u8[2] = [0, 0];
         var n_extra: i64 = 0;
         if !uses_r14 { extra_regs[n_extra] = R14; n_extra += 1; }
-        if allow_cold_traps && !uses_r15 && roles.len <= 1 { extra_regs[n_extra] = R15; n_extra += 1; }
+        if !has_any_call && allow_cold_traps && !uses_r15 && roles.len <= 1 { extra_regs[n_extra] = R15; n_extra += 1; }
         for es in 0..n_extra {
             let reg = extra_regs[es];
             slot_starts.clear();

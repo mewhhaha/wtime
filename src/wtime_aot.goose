@@ -29,7 +29,7 @@ let PROCESS_SUPPORT = embed_file("process.wasm");
 let NUMBER_SUPPORT = embed_file("numbers.wasm");
 let AOT_ID = embed_file("aot.id");
 
-let WTIME_AOT_VERSION: const u8[:] = "0.18.4-goose";
+let WTIME_AOT_VERSION: const u8[:] = "0.18.5-goose";
 
 fn fail_aot(code: i32, msg: const u8[:]) {
     var out: u8[>..] = [];
@@ -350,7 +350,7 @@ fn run_aot_compile(
         if cdylib && !spectre && m.memories.len > 1 {
             waot::chr_precompute_x64_plans(m, pre_hr);
         }
-        ce = waot::compile_x64_elf(m, cdylib, guards, NUMBER_SUPPORT, PROCESS_SUPPORT, pgo, artifact, spectre, options.debug, options.small, pre_hr, profile, &inc, cdylib && direct_exports());
+        ce = waot::compile_x64_elf(m, cdylib, guards, NUMBER_SUPPORT, PROCESS_SUPPORT, pgo, artifact, spectre, options.debug, options.small, pre_hr, profile, &inc, cdylib && direct_exports(), options.compress);
     } else if backend == "aarch64" {
         let pg_a64 = pgo;
         if pg_a64 {

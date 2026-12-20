@@ -275,6 +275,18 @@ uses CPUID and OS vector state. These operations are private to the host.
 
 `wtime-aot MODULE -o FILE` emits an executable for the selected Linux build architecture. Supply a start section or an exported `_start`. Use `--backend x64` or `--backend aarch64` for an explicit target. Add `--cdylib` for [ABI 8](wtime-aot/x64-abi.md) library output. `--backend c` requires `--cdylib` and writes a source directory. Use `build` and `--cache` to compile and reuse the library.
 
+For a smaller standalone Linux x64 executable, add `--compress` to a direct
+compile. For example, run `build/wtime-aot build/hello.wasm --backend x64 --compress -o build/hello`.
+The compiler packs native code and read-only data with LZMA. Each launch
+unpacks them in memory before entering the program, so compilation and
+startup take longer and peak memory can rise. Keep compression off for tools
+that run frequently, including the compiler itself.
+
+`--opt-size` selects smaller instructions and can be used alone or with
+`--compress`. Code under 8 KiB and outputs with no clear size saving stay
+uncompressed. Cached builds, shared libraries, debug info, profile generation
+and profile use do not support compression.
+
 ```sh
 build/wtime-conformance encode tests/fixtures/cli/add.wat -o build/add.wasm
 build/wtime-aot build/add.wasm --backend c --cdylib -o build/add-source
@@ -774,8 +786,8 @@ Guest compilation still defaults to the current host CPU. For Linux x64 run
 
 ```sh
 python3 -B scripts/build.py --target wtime-run --system-tls --out-dir build/tls
-python3 -B scripts/package_release.py --target x86_64-unknown-linux-gnu --tag v0.18.4 --tls-dir build/tls
-python3 -B scripts/check_release_archives.py --target x86_64-unknown-linux-gnu --tag v0.18.4
+python3 -B scripts/package_release.py --target x86_64-unknown-linux-gnu --tag v0.18.5 --tls-dir build/tls
+python3 -B scripts/check_release_archives.py --target x86_64-unknown-linux-gnu --tag v0.18.5
 ```
 
 The packager stages four tools, the C SDK and a SHA-256 manifest under
