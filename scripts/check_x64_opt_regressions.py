@@ -57,6 +57,26 @@ def call_cdylib_i32(lib_path: Path, export: str, arg: int, setup: list[tuple[str
         lib.wtime_aot_drop(inst)
 
 
+def check_named_calls(aot: str, conf: str, tmp: Path) -> None:
+    # Shuffle equal-length names. The split byte alone must never prove a match.
+    names = ["first", "", "a\0b", "åβ", "a", "ab", "abc", "alias"]
+    names.extend(f"common_prefix_{i * 37 % 97:03}" for i in range(97))
+    names.extend(f"s{i:02}" for i in range(32))
+    fields = ['(global (export "global") i32 (i32.const 0))',
+              '(func (export "wide") (param i32 i32))']
+    for i, name in enumerate(names):
+        escaped = name.replace("\0", r"\00")
+        fields.append(f'(func (export "{escaped}") (param i32) (result i32) '
+                      f'local.get 0 i32.const {i} i32.add)')
+    wasm = encode(conf, tmp, "named", "(module " + " ".join(fields) + ")")
+    lib = tmp / "named.so"
+    run([aot, str(wasm), "--backend", "x64", "--cdylib", "-o", str(lib)])
+    for i, name in enumerate(names):
+        assert call_cdylib_i32(lib, name, 41) == (0, i + 41), name
+    for name in ("global", "wide", "common_prefix_097", "common_prefix_00", "a\0c", "s99"):
+        assert call_cdylib_i32(lib, name, 41)[0] == 3, name
+
+
 def check_byte_hash(aot: str, conf: str, cli: str, tmp: Path) -> None:
     # Arbitrary odd prime (0x9e3779b1), sub_const=48, store8 to dst=4096, plus dynamic fallback tests.
     # Packed arg: n = arg & 0xFFFF, bad_pos = (arg >> 16) - 1 (-1 means none).
@@ -464,6 +484,7 @@ def main() -> int:
     cli = str(build_dir / "wtime-cli")
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
+        check_named_calls(aot, conf, tmp)
         check_backward_copies(aot, conf, tmp)
         check_compact_initializers(aot, conf, tmp)
         check_byte_hash(aot, conf, cli, tmp)
@@ -471,7 +492,7 @@ def main() -> int:
         check_byte_filter_fused(aot, conf, cli, tmp)
         check_gemm_and_heap(aot, conf, cli, tmp)
         check_ecs_and_dce_and_compress(aot, conf, cli, tmp)
-    print("x64 opt regressions passed (backward copies, compact initializers, switches, byte_hash, word_hash, fused_filter, gemm, heapsort, ecs, dce, compressed_elf)")
+    print("x64 opt regressions passed (named calls, backward copies, compact initializers, switches, byte_hash, word_hash, fused_filter, gemm, heapsort, ecs, dce, compressed_elf)")
     return 0
 
 

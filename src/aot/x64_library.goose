@@ -120,11 +120,13 @@ fn xl_metadata(a: X64Asm&, m: const wdec::Module&, names: u8[>..]&, syms: ElfSym
 }
 
 // Compare RSI[0..RDX], restoring every argument before the next candidate.
-fn xl_match(a: X64Asm&, name: const u8[:], miss: i64) {
-    x64_cmp_ri(a,true,RDX,name.len as i32);
-    x64_jcc(a,CC_NE,miss);
-    if name.len == 0 { return; }
-    xl_zero(a,RSI,miss);
+fn xl_match(a: X64Asm&, name: const u8[:], miss: i64, checked: bool = false) {
+    if !checked {
+        x64_cmp_ri(a,true,RDX,name.len as i32);
+        x64_jcc(a,CC_NE,miss);
+        if name.len == 0 { return; }
+        xl_zero(a,RSI,miss);
+    }
     // Compare short names in place, keeping all argument registers live.
     // The first and last loads can overlap but never cross the name.
     if name.len <= 8 {
@@ -681,22 +683,54 @@ fn xl_error(a: X64Asm&, ptr: u8, code: u32) {
     xl_status(a,if code == 19 { 2 } else { 1 });
 }
 
-fn xl_call(a: X64Asm&, m: const wdec::Module&, funcs: const i64[:]) {
-    let missing = x64_new_label(a);
-    let busy = x64_new_label(a);
-    let done = x64_new_label(a);
-    xl_zero(a,RDI,missing);
-    x64_cmp_mi8(a,true,RDI,XL_STATE,0);
-    x64_jcc(a,CC_NE,busy);
-    for ex in m.exports {
-        if ex.kind != wtype::ExternalKind.Func { continue; }
+// Order by length, then bytes. Within a single length the first differing
+// byte is monotone. Each branch narrows the candidates, never proving a hit.
+recursive fn xl_named_calls(a: X64Asm&, m: const wdec::Module&, funcs: const i64[:],
+    order: const u32[:], missing: i64, done: i64, depth: i64, checked: bool) {
+    fn name(i: i64) -> const u8[:] {
+        return wdec::mod_slice(m,m.exports[order[i]].name);
+    }
+    // Cap code generation depth for very skewed names. Short tails retain
+    // the exact byte comparisons, including embedded zeros.
+    if order.len > 7 && depth < 24 {
+        let first = name(0);
+        let last = name(order.len-1);
+        let high = x64_new_label(a);
+        var mid = order.len/2;
+        let same = first.len == last.len;
+        if same {
+            if !checked {
+                x64_cmp_ri(a,true,RDX,first.len as i32);
+                x64_jcc(a,CC_NE,missing);
+                xl_zero(a,RSI,missing);
+            }
+            // Export names are unique after validation.
+            var col: i64 = 0;
+            while first[col] == last[col] { col += 1; }
+            let cutoff = max(first[col]+1,name(mid)[col]);
+            while name(mid-1)[col] >= cutoff { mid -= 1; }
+            while name(mid)[col] < cutoff { mid += 1; }
+            x64_load_disp8_zx(a,RAX,RSI,col as i32);
+            x64_cmp_ri(a,false,RAX,cutoff as i32);
+        } else {
+            let cutoff = max(first.len+1,name(mid).len);
+            while name(mid-1).len >= cutoff { mid -= 1; }
+            while name(mid).len < cutoff { mid += 1; }
+            x64_cmp_ri(a,true,RDX,cutoff as i32);
+        }
+        x64_jcc(a,CC_AE,high);
+        xl_named_calls(a,m,funcs,order[..mid],missing,done,depth+1,same);
+        x64_jmp(a,missing);
+        x64_bind(a,high);
+        xl_named_calls(a,m,funcs,order[mid..],missing,done,depth+1,same);
+        return;
+    }
+    for i in order {
+        let ex = m.exports[i];
         let idx,_ = wdec::mod_func_type_idx(m,ex.index);
         let ty = m.subtypes[idx];
-        if ty.len1 > 1 || ty.len2 > 1 ||
-            (ty.len1 == 1 && m.val_types[ty.start1].kind == wtype::ValKind.V128) ||
-            (ty.len2 == 1 && m.val_types[ty.start2].kind == wtype::ValKind.V128) { continue; }
         let miss = x64_new_label(a);
-        xl_match(a,wdec::mod_slice(m,ex.name),miss);
+        xl_match(a,wdec::mod_slice(m,ex.name),miss,checked);
         xl_enter(a,R8,R9,1);
         x64_mov_rr(a,true,R15,RDI);
         xl_switch(a,false);
@@ -713,6 +747,36 @@ fn xl_call(a: X64Asm&, m: const wdec::Module&, funcs: const i64[:]) {
         x64_jmp(a,done);
         x64_bind(a,miss);
     }
+}
+
+fn xl_call(a: X64Asm&, m: const wdec::Module&, funcs: const i64[:]) {
+    let missing = x64_new_label(a);
+    let busy = x64_new_label(a);
+    let done = x64_new_label(a);
+    xl_zero(a,RDI,missing);
+    x64_cmp_mi8(a,true,RDI,XL_STATE,0);
+    x64_jcc(a,CC_NE,busy);
+    var order: u32[>..] = [];
+    for ex,i in m.exports {
+        if ex.kind != wtype::ExternalKind.Func { continue; }
+        let idx,_ = wdec::mod_func_type_idx(m,ex.index);
+        let ty = m.subtypes[idx];
+        if ty.len1 > 1 || ty.len2 > 1 ||
+            (ty.len1 == 1 && m.val_types[ty.start1].kind == wtype::ValKind.V128) ||
+            (ty.len2 == 1 && m.val_types[ty.start2].kind == wtype::ValKind.V128) { continue; }
+        order.push(i as u32);
+    }
+    if order.len > 7 {
+        // Keep the first callable export on the original direct path.
+        xl_named_calls(a,m,funcs,order[..1],missing,done,0,false);
+        let _ = swap_remove(order,0);
+        sort(order) { x,y =>
+            let l = wdec::mod_slice(m,m.exports[x].name);
+            let r = wdec::mod_slice(m,m.exports[y].name);
+            l.len < r.len || (l.len == r.len && compare(l,r) < 0)
+        };
+    }
+    xl_named_calls(a,m,funcs,order,missing,done,0,false);
     x64_bind(a,missing);
     xl_status(a,3);
     x64_bind(a,busy);

@@ -1338,6 +1338,7 @@ fn decode_with_body_filter(
                     push_import(m, imp);
                 }
             }
+            index_imports(m);
         } else if id == 3 {
             // Function section
             let n, en = r_count(s);

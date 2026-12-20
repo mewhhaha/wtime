@@ -368,16 +368,8 @@ fn validate_mem_access(
 fn function_reference_heap(m: const wdec::Module&, features: const wtype::FeatureSet&, func: u32, type_idx: u32) -> wtype::HeapType {
     if !features.function_references { return wtype::heap_abstract(wtype::HeapKind.Func); }
     if features.custom_descriptors {
-        if func >= m.imported_funcs { return wtype::heap_exact(type_idx); }
-        var index: u32 = 0;
-        for imp in m.imports {
-            if imp.kind == wdec::ImportKindTag.Func || imp.kind == wdec::ImportKindTag.ExactFunc {
-                if index == func {
-                    if imp.kind == wdec::ImportKindTag.ExactFunc { return wtype::heap_exact(type_idx); }
-                    break;
-                }
-                index += 1;
-            }
+        if func >= m.imported_funcs || m.imports[wdec::func_import(m, func)].kind == wdec::ImportKindTag.ExactFunc {
+            return wtype::heap_exact(type_idx);
         }
     }
     return wtype::heap_defined(type_idx);

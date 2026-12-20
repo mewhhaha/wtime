@@ -252,7 +252,8 @@ root struct Module {
     root_maps: RootMap[>..] = [],
     root_words: u32[>..] = [],
 
-    // Precomputed import counts
+    // Declaration positions grouped by Wasm index space. Empty for identity order.
+    import_order: u32[>..] = [],
     imported_funcs: u32 = 0,
     imported_tables: u32 = 0,
     imported_memories: u32 = 0,
@@ -264,18 +265,37 @@ fn mod_slice(m: const Module&, sp: wtype::Span) -> const u8[:] {
     m.bytes[sp.start..sp.end]
 }
 
+// Keep imports in declaration order for linking. A single directory maps each
+// kind's local index back to the original record, including compact imports.
+fn index_imports(m: Module&) {
+    if m.imported_funcs == m.imports.len { return; }
+    var func: u32 = 0;
+    var table = m.imported_funcs;
+    var memory = table + m.imported_tables;
+    var global = memory + m.imported_memories;
+    var tag = global + m.imported_globals;
+    m.import_order.resize(m.imports.len, 0);
+    for imp,i in m.imports {
+        match imp.kind {
+            Func => { m.import_order[func] = i as u32; func += 1; },
+            ExactFunc => { m.import_order[func] = i as u32; func += 1; },
+            Table => { m.import_order[table] = i as u32; table += 1; },
+            Memory => { m.import_order[memory] = i as u32; memory += 1; },
+            Global => { m.import_order[global] = i as u32; global += 1; },
+            Tag => { m.import_order[tag] = i as u32; tag += 1; },
+        }
+    }
+}
+
+fn func_import(m: const Module&, index: u32) -> u32 {
+    if m.import_order.len == 0 { return index; }
+    return m.import_order[index];
+}
+
 fn mod_func_type_idx(m: const Module&, func_idx: u32) -> u32, bool {
     if func_idx < m.imported_funcs {
-        var seen: u32 = 0;
-        for imp in m.imports {
-            if imp.kind == ImportKindTag.Func || imp.kind == ImportKindTag.ExactFunc {
-                if seen == func_idx {
-                    return imp.type_idx, true;
-                }
-                seen += 1;
-            }
-        }
-        return 0, false;
+        let pos = func_import(m, func_idx);
+        return m.imports[pos].type_idx, true;
     }
     let local: i64 = func_idx - m.imported_funcs;
     if local < 0 || local >= m.functions.len {
@@ -286,14 +306,8 @@ fn mod_func_type_idx(m: const Module&, func_idx: u32) -> u32, bool {
 
 fn mod_table_type(m: const Module&, table_idx: u32) -> wtype::TableType, bool {
     if table_idx < m.imported_tables {
-        var seen: u32 = 0;
-        for imp in m.imports {
-            if imp.kind == ImportKindTag.Table {
-                if seen == table_idx { return imp.table_type, true; }
-                seen += 1;
-            }
-        }
-        return wtype::TableType {}, false;
+        let pos = m.import_order[m.imported_funcs + table_idx];
+        return m.imports[pos].table_type, true;
     }
     let local: i64 = table_idx - m.imported_tables;
     if local < 0 || local >= m.tables.len {
@@ -304,14 +318,8 @@ fn mod_table_type(m: const Module&, table_idx: u32) -> wtype::TableType, bool {
 
 fn mod_memory_type(m: const Module&, mem_idx: u32) -> wtype::MemoryType, bool {
     if mem_idx < m.imported_memories {
-        var seen: u32 = 0;
-        for imp in m.imports {
-            if imp.kind == ImportKindTag.Memory {
-                if seen == mem_idx { return imp.mem_type, true; }
-                seen += 1;
-            }
-        }
-        return wtype::MemoryType {}, false;
+        let pos = m.import_order[m.imported_funcs + m.imported_tables + mem_idx];
+        return m.imports[pos].mem_type, true;
     }
     let local: i64 = mem_idx - m.imported_memories;
     if local < 0 || local >= m.memories.len {
@@ -322,14 +330,8 @@ fn mod_memory_type(m: const Module&, mem_idx: u32) -> wtype::MemoryType, bool {
 
 fn mod_global_type(m: const Module&, glob_idx: u32) -> wtype::GlobalType, bool {
     if glob_idx < m.imported_globals {
-        var seen: u32 = 0;
-        for imp in m.imports {
-            if imp.kind == ImportKindTag.Global {
-                if seen == glob_idx { return imp.global_type, true; }
-                seen += 1;
-            }
-        }
-        return wtype::GlobalType {}, false;
+        let pos = m.import_order[m.import_order.len - m.imported_tags - m.imported_globals + glob_idx];
+        return m.imports[pos].global_type, true;
     }
     let local: i64 = glob_idx - m.imported_globals;
     if local < 0 || local >= m.globals.len {
@@ -340,14 +342,8 @@ fn mod_global_type(m: const Module&, glob_idx: u32) -> wtype::GlobalType, bool {
 
 fn mod_tag_type(m: const Module&, tag_idx: u32) -> wtype::TagType, bool {
     if tag_idx < m.imported_tags {
-        var seen: u32 = 0;
-        for imp in m.imports {
-            if imp.kind == ImportKindTag.Tag {
-                if seen == tag_idx { return imp.tag_type, true; }
-                seen += 1;
-            }
-        }
-        return wtype::TagType {}, false;
+        let pos = m.import_order[m.import_order.len - m.imported_tags + tag_idx];
+        return m.imports[pos].tag_type, true;
     }
     let local: i64 = tag_idx - m.imported_tags;
     if local < 0 || local >= m.tags.len {

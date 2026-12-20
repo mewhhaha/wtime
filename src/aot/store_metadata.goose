@@ -241,6 +241,7 @@ fn meta_imports(d: MetaReader&, m: wdec::Module&, meta: StoreMeta&) -> bool {
         next[kind] += 1;
         m.imports.push(grouped[start[kind]+index]);
     }
+    wdec::index_imports(m);
     return d.ok;
 }
 

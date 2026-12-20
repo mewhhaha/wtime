@@ -477,6 +477,24 @@ def test_wtime_cli(build_dir: Path, tmp: Path) -> None:
     assert run([cli, "exports", str(add_wasm)]).stdout.strip() == "run\tFunc(0)"
     assert run([cli, "run", str(add_wasm), "run"]).stdout.strip() == "I32(42)"
 
+    # Mixed imports retain declaration order while each kind has its own indices.
+    mixed = tmp / "mixed.wat"
+    mixed.write_text("""(module
+      (import "h" "g" (global i64))
+      (import "h" "f" (func (param i64)))
+      (import "h" "m" (memory 1))
+      (import "h" "e" (tag (param i32)))
+      (import "h" "t" (table 1 funcref))
+      (import "h" "r" (func (result i32)))
+      (import "h" "v" (global i32))
+      (func (export "run")
+        global.get 0 call 0 call 1 table.get 0 drop
+        global.get 1 i32.load drop memory.size throw 0))""")
+    mixed_wasm = str(mixed.with_suffix(".wasm"))
+    run([conf, "encode", str(mixed), "-o", mixed_wasm])
+    assert run([cli, "check", mixed_wasm]).stdout.strip() == "valid"
+    assert "missing import h.g" in run([cli, "run", mixed_wasm, "run"], expect=1).stderr
+
     # Report the earliest error in source order and list valid exports by name.
     names = tmp / "names.wat"
     module = tmp / "names.wasm"
