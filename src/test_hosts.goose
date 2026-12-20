@@ -674,6 +674,40 @@ fn branch_tables() {
     }
 }
 
+// f(limit) repeatedly adds two to local 1, branching on its comparison
+// with the parameter. Check both the chosen tier and the exact fuel charge.
+fn metered_limits() {
+    fn run(cmp: u8, limit: i32, fuel: u64, registers: bool, result: i32) {
+        var pool = wdec::Module {};
+        var eng = wrt::Engine {pool: pool,..};
+        var cfg = wtype::config_all_phase3();
+        cfg.limits.has_fuel = true;
+        cfg.limits.fuel = fuel;
+        let _ = wrt::engine_init(eng,cfg);
+        var s = wrt::Store {};
+        wrt::store_init(s,eng);
+        let m = compile(eng,[0,97,115,109,1,0,0,0,1,6,1,96,1,127,1,127,3,2,1,0,7,5,1,1,'f',0,0,
+            10,23,1,21,1,1,127,3,64,32,1,65,2,106,34,1,32,0,cmp,13,0,11,32,1,11]);
+        let inst = instantiate(eng,s,m);
+        let f,_ = wrt::store_instance_export(s,inst,"f");
+        let out = wrt::invoke_func(eng,s,f.addr,[wtype::val_i32(limit)]);
+        check((s.fast_regs.len > 0) == registers,"metered loop tier");
+        check(s.fuel_remaining == 0,"metered loop charge");
+        if result == 0 {
+            check(out.err.kind == wtype::ErrorKind.ResourceLimit,"metered loop exhaustion");
+        } else {
+            check(out.kind == wrt::OutcomeKind.Returned && s.last_results[out.results_start] == wtype::val_i32(result),"metered loop result");
+        }
+    }
+    // Four framing instructions and seven instructions per iteration.
+    run(0x49,5,25,true,6);
+    run(0x48,5,25,true,6);
+    run(0x47,6,25,true,6);
+    run(0x48,-1,11,false,2);
+    run(0x47,5,25,false,0);
+    run(0x49,5,20,false,0);
+}
+
 fn sparse_page_conflicts() {
     var pool = wdec::Module {};
     var eng = wrt::Engine { pool: pool, .. };
@@ -953,6 +987,7 @@ fn main() {
     sparse_field_transfers();
     sparse_register_calls();
     sparse_page_conflicts();
+    metered_limits();
     branch_tables();
     mixed_register_calls();
     old_packed_pages();

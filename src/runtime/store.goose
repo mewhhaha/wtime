@@ -1403,10 +1403,35 @@ fn mem_read_slice(s: const Store&, mem_addr: u32, ea: u64, len: u64, out: u8[>..
     return wtype::err_ok();
 }
 
+// A zero write to an absent page must leave it unallocated. Check the
+// source before growing mem_chunks, since the source may itself live there.
+fn sparse_target(s: Store&, dest: u32, addr: u64, data: const u8[:]) -> i64 {
+    let page = addr >> MEM_CHUNK_SHIFT;
+    var base = mem_find_chunk(s,dest,page);
+    if base < 0 {
+        var i: i64 = 0;
+        while i < data.len && data[i] == 0 { i += 1; }
+        if i == data.len { return -1; }
+        base = mem_ensure_chunk(s,dest,page);
+    }
+    return base + ((addr & 65535) as i64);
+}
+
 fn mem_write_slice(s: Store&, mem_addr: u32, ea: u64, data: const u8[:]) -> wtype::Error {
-    let len: u64 = data.len as u64;
-    if !mem_check_range(s, mem_addr, ea, len) {
+    if !mem_check_range(s,mem_addr,ea,data.len as u64) {
         return wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds");
+    }
+    let mem = s.mems[mem_addr];
+    if !synchronized_access(mem) && !mem.is_flat0 && mem.view_base == 0 {
+        var at: i64 = 0;
+        while at < data.len {
+            let addr = ea + (at as u64);
+            let n = min(data.len-at,MEM_CHUNK_SIZE-((addr & 65535) as i64));
+            let to = sparse_target(s,mem_addr,addr,data[at..at+n]);
+            if to >= 0 { s.mem_chunks[to..to+n].move_from(data[at..at+n]); }
+            at += n;
+        }
+        return wtype::err_ok();
     }
     for i in data.len {
         mem_write_u8(s, mem_addr, ea + (i as u64), data[i]);
@@ -1423,23 +1448,66 @@ fn bulk_committed(s: Store&, done: u64) {
     }
 }
 
-// Bulk copies often move short records between resident sparse pages.
-// Resolve both pages once. Preserve lazy allocation for absent pages and
-// leave crossings, host views and flat memory to the byte accessors.
-fn copy_resident(s: Store&, dest: u32, dst: u64, source: u32, src: u64, count: u64) -> bool {
-    if s.mems[dest].is_flat0 || s.mems[source].is_flat0 ||
-        s.mems[dest].view_base != 0 || s.mems[source].view_base != 0 ||
-        (dst & 65535)+count > MEM_CHUNK_SIZE || (src & 65535)+count > MEM_CHUNK_SIZE { return false; }
-    let from = mem_find_chunk(s,source,src >> MEM_CHUNK_SHIFT);
-    let to = mem_find_chunk(s,dest,dst >> MEM_CHUNK_SHIFT);
-    if from < 0 || to < 0 { return false; }
-    let a = from + ((src & 65535) as i64);
-    let b = to + ((dst & 65535) as i64);
-    if b > a && b-a < (count as i64) {
-        var i = count as i64;
-        while i > 0 { i -= 1; s.mem_chunks[b+i] = s.mem_chunks[a+i]; }
-    } else {
-        for i in count as i64 { s.mem_chunks[b+i] = s.mem_chunks[a+i]; }
+// Double the initialized prefix with bulk moves for both bytes and words.
+fn fill_span<T>(buf: T[:], value: T) {
+    if buf.len == 0 { return; }
+    buf[0] .= value;
+    var n: i64 = 1;
+    while n < buf.len {
+        let width = min(n,buf.len-n);
+        buf[n..n+width].move_from(buf[..width]);
+        n += width;
+    }
+}
+
+fn fill_sparse_span(s: Store&, dest: u32, addr: u64, byte: u8, n: i64) {
+    let page = addr >> MEM_CHUNK_SHIFT;
+    var base = mem_find_chunk(s,dest,page);
+    if base < 0 {
+        if byte == 0 { return; }
+        base = mem_ensure_chunk(s,dest,page);
+    }
+    let at = base + ((addr & 65535) as i64);
+    fill_span(s.mem_chunks[at..at+n],byte);
+}
+
+fn copy_private(s: Store&, dest: u32, dst: u64, source: u32, src: u64, count: u64) -> bool {
+    if s.mems[dest].view_base != 0 || s.mems[source].view_base != 0 { return false; }
+    if s.mems[dest].is_flat0 || s.mems[source].is_flat0 {
+        if dest != source || ((dst | src | count) & 3) != 0 { return false; }
+        let from = (src >> 2) as i64;
+        let to = (dst >> 2) as i64;
+        let n = (count >> 2) as i64;
+        s.fast_mem0[to..to+n].move_from(s.fast_mem0[from..from+n]);
+        return true;
+    }
+
+    // Split a cancellation chunk at both page boundaries. Keep the outer
+    // copy direction across spans and let move_from handle overlap within one.
+    var lo: u64 = 0;
+    var hi = count;
+    while lo < hi {
+        var start = lo;
+        var end = hi;
+        if dst > src {
+            let last = hi-1;
+            let room = 1 + min((dst+last) & 65535,(src+last) & 65535);
+            start = hi - min(hi-lo,room);
+        } else {
+            let room = 65536 - max((dst+lo) & 65535,(src+lo) & 65535);
+            end = lo + min(hi-lo,room);
+        }
+        let n = (end-start) as i64;
+        let base = mem_find_chunk(s,source,(src+start) >> MEM_CHUNK_SHIFT);
+        if base < 0 {
+            fill_sparse_span(s,dest,dst+start,0,n);
+        } else {
+            // Keep an offset, not a slice, across possible page allocation.
+            let from = base + (((src+start) & 65535) as i64);
+            let to = sparse_target(s,dest,dst+start,s.mem_chunks[from..from+n]);
+            if to >= 0 { s.mem_chunks[to..to+n].move_from(s.mem_chunks[from..from+n]); }
+        }
+        if dst > src { hi = start; } else { lo = end; }
     }
     return true;
 }
@@ -1469,7 +1537,7 @@ fn mem_copy(s: Store&, dest: u32, dst: u64, source: u32, src: u64, n: u64) -> wt
         } else {
             let counters = s.perf;
             if counters { counter_add(counters.bulk_slice_chunks,1); }
-            if !copy_resident(s,dest,dst+start,source,src+start,count) {
+            if !copy_private(s,dest,dst+start,source,src+start,count) {
                 var j: u64 = 0;
                 while j < count {
                     let i = if dst > src { n - done - j - 1 } else { done + j };
@@ -1489,12 +1557,32 @@ fn mem_fill(s: Store&, dest: u32, dst: u64, byte: u8, n: u64) -> wtype::Error {
     if !mem_check_range(s,dest,dst,n) {
         return wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds,"out of bounds");
     }
+    let mem = s.mems[dest];
+    let private = !synchronized_access(mem);
     var done: u64 = 0;
     while done < n {
         if store_is_cancelled(s) { return wtype::err_new(wtype::ErrorKind.ResourceLimit,"execution cancelled"); }
         let counters = s.perf;
-        if counters && !synchronized_access(s.mems[dest]) { counter_add(counters.bulk_slice_chunks,1); }
-        let end = done + min(n - done,BULK_CHUNK);
+        if counters && private { counter_add(counters.bulk_slice_chunks,1); }
+        let end = done + min(n-done,BULK_CHUNK);
+        if private && mem.view_base == 0 && !mem.is_flat0 {
+            while done < end {
+                let addr = dst+done;
+                let width = min(end-done,65536-(addr & 65535));
+                fill_sparse_span(s,dest,addr,byte,width as i64);
+                done += width;
+            }
+        } else if private && mem.view_base == 0 {
+            // Only the unaligned edges need byte writes.
+            while done < end && ((dst+done) & 3) != 0 {
+                mem_write_u8(s,dest,dst+done,byte);
+                done += 1;
+            }
+            let start = ((dst+done) >> 2) as i64;
+            let words = ((end-done) >> 2) as i64;
+            fill_span(s.fast_mem0[start..start+words],(byte as u32)*0x01010101);
+            done += (words as u64)*4;
+        }
         while done < end {
             mem_write_u8(s,dest,dst + done,byte);
             done += 1;

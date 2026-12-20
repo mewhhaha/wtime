@@ -1476,29 +1476,74 @@ fn fast_compile_loop(eng: Engine&, frame: CallFrame, bi: i64, start: i64, end: i
 // let source dispatch stop at the exact failing instruction, including traps.
 fn loop_fuel(s: const Store&, frame: CallFrame, code: const wdec::Instruction[:], wrapped: bool) -> u64 {
     let n = code.len;
-    if n < 7 || code[n-1].opcode != 0x0d || code[n-1].a != 0 ||
-       code[n-2].opcode != 0x49 || code[n-3].opcode != 0x41 { return 0; }
+    if n < 5 || code[n-1].opcode != 0x0d || code[n-1].a != 0 { return 0; }
 
-    // i = i + step; br_if 0 (i < bound), with local.tee or set/get.
-    let cursor = code[n-4].a;
-    var set = n-4;
-    if code[set].opcode == 0x20 {
-        set -= 1;
-        if code[set].opcode != 0x21 || code[set].a != cursor { return 0; }
-    } else if code[set].opcode != 0x22 { return 0; }
+    // Locate the counter update before br_if. Clang also emits the bound
+    // first for !=, or branches directly on the decremented count.
+    let countdown = code[n-2].opcode == 0x22;
+    var set = n-2;
+    var bound_at: i64 = -1;
+    if !countdown {
+        let cmp = code[n-2].opcode;
+        if n < 7 || (cmp != 0x49 && cmp != 0x48 && cmp != 0x47) { return 0; }
+        if cmp == 0x47 && code[n-3].opcode == 0x22 {
+            set = n-3;
+            bound_at = n-7;
+        } else {
+            bound_at = n-3;
+            set = n-4;
+            if code[set].opcode == 0x20 {
+                set -= 1;
+                if code[set].opcode != 0x21 || code[set].a != code[set+1].a { return 0; }
+            } else if code[set].opcode != 0x22 { return 0; }
+        }
+    }
+    let cursor = code[set].a;
     if set < 3 || code[set-3].opcode != 0x20 || code[set-3].a != cursor ||
-       code[set-2].opcode != 0x41 || code[set-1].opcode != 0x6a { return 0; }
+       code[set-2].opcode != 0x41 { return 0; }
     let step = code[set-2].a as u64;
-    let bound = code[n-3].a as u64;
     let initial = s.locals[frame.locals_base+cursor].lo & 0xffffffff;
-    if step == 0 || initial >= bound { return 0; }
-    let trips = (bound-initial+step-1)/step;
-    let next = initial+trips*step;
-    if next > 0xffffffff { return 0; }
+    var end = set-3;
+    var limit = cursor;
+    var trips = initial;
+    var highest = initial;
+    if countdown {
+        if code[set-1].opcode != 0x6b || step != 1 || initial == 0 { return 0; }
+    } else {
+        if code[set-1].opcode != 0x6a || step == 0 { return 0; }
+        if bound_at < end { end = bound_at; }
+        let rhs = code[bound_at];
+        var bound = rhs.a as u64;
+        if rhs.opcode == 0x20 {
+            limit = rhs.a;
+            if limit == cursor { return 0; }
+            bound = s.locals[frame.locals_base+limit].lo & 0xffffffff;
+        } else if rhs.opcode != 0x41 { return 0; }
+        if initial >= bound { return 0; }
+        trips = (bound-initial+step-1)/step;
+        let next = initial+trips*step;
+        if next > 0xffffffff { return 0; }
+        if code[n-2].opcode == 0x48 && next > 0x7fffffff { return 0; }
+        if code[n-2].opcode == 0x47 && next != bound { return 0; }
+        highest = next-step;
+    }
 
-    for ip in 0..set-3 {
+    // An unrolled loop can advance a separate pointer after its accesses.
+    // Prove the largest address used before any fuel is charged.
+    var pointer = cursor;
+    if end >= 4 && code[end-1].opcode == 0x21 && code[end-2].opcode == 0x6a &&
+       code[end-3].opcode == 0x41 && code[end-4].opcode == 0x20 && code[end-4].a == code[end-1].a {
+        pointer = code[end-1].a;
+        if pointer == cursor || pointer == limit { return 0; }
+        let start = s.locals[frame.locals_base+pointer].lo & 0xffffffff;
+        highest = start + (trips-1)*(code[end-3].a as u64);
+        if highest > 0xffffffff { return 0; }
+        end -= 4;
+    }
+    for ip in end {
         let op = code[ip].opcode;
-        if (op == 0x21 || op == 0x22) && code[ip].a == cursor { return 0; }
+        if (op == 0x21 || op == 0x22) &&
+           (code[ip].a == cursor || code[ip].a == limit || code[ip].a == pointer) { return 0; }
         if op == 0x0c || op == 0x0d || (op >= 0x6d && op <= 0x70) ||
            (op >= 0x7f && op <= 0x82) { return 0; }
         if op < 0x28 || op > 0x3e { continue; }
@@ -1517,9 +1562,15 @@ fn loop_fuel(s: const Store&, frame: CallFrame, code: const wdec::Instruction[:]
                 addr -= 1;
             }
         }
-        if addr < 0 || code[addr].opcode != 0x20 || code[addr].a != cursor { return 0; }
+        var last = highest;
+        if addr >= 2 && code[addr].opcode == 0x6a && code[addr-1].opcode == 0x41 {
+            last += code[addr-1].a as u64;
+            if last > 0xffffffff { return 0; }
+            addr -= 2;
+        }
+        if addr < 0 || code[addr].opcode != 0x20 || code[addr].a != pointer { return 0; }
         let offset = code[ip].u64_val;
-        if offset > 0xffffffff || !mem_check_range(s,0,next-step+offset,scalar_memory_width(op)) { return 0; }
+        if offset > 0xffffffff || !mem_check_range(s,0,last+offset,scalar_memory_width(op)) { return 0; }
     }
     // The dispatcher already paid for the opening instruction. Each end
     // executes once, as does the loop opener inside an enclosing block.

@@ -154,6 +154,28 @@ fn spanning() {
     check(s,id,PAGE-100,data[1..300]);
 }
 
+fn bulk_spans() {
+    var s = wrt::Store {};
+    let id = sparse(s,3*PAGE+3);
+    // Materialize the destination tail while copying backwards. The
+    // absent middle page must clear old bytes without allocating zeros.
+    ok(wrt::mem_write_slice(s,id,PAGE-2,[1,2]));
+    ok(wrt::mem_write_slice(s,id,2*PAGE,[3,4,5]));
+    ok(wrt::mem_copy(s,id,2*PAGE-2,id,PAGE-2,PAGE+5));
+    check(s,id,2*PAGE-3,[0,1,2,0,0,0]);
+    check(s,id,3*PAGE,[3,4,5]);
+    assert(s.mem_chunks.len == 3*PAGE+3);
+    ok(wrt::mem_fill(s,id,3*PAGE-2,0xff,5));
+    check(s,id,3*PAGE-3,[0,255,255,255,255,255]);
+
+    // The source is resident but this subrange contains only zeros.
+    let other = sparse(s,PAGE+3);
+    ok(wrt::mem_copy(s,other,2,id,0,PAGE-2));
+    assert(wrt::mem_find_chunk(s,other,0) < 0);
+    ok(wrt::mem_copy(s,other,PAGE-1,id,3*PAGE-1,4));
+    check(s,other,PAGE-2,[0,255,255,255,255]);
+}
+
 fn growth() {
     var s = wrt::Store {};
     let id = sparse(s,10);
@@ -179,6 +201,10 @@ fn dense() {
     check(s,id,PAGE-2,[0xaa,0xbb,0xcc,0xdd]);
     ok(wrt::mem_copy(s,id,PAGE-1,id,PAGE-2,4));
     check(s,id,PAGE-2,[0xaa,0xaa,0xbb,0xcc,0xdd]);
+    ok(wrt::mem_fill(s,id,101,0xfe,13));
+    check(s,id,100,[0,254,254,254,254,254,254,254,254,254,254,254,254,254,0]);
+    ok(wrt::mem_copy(s,id,104,id,100,12));
+    check(s,id,103,[254,0,254,254,254,254,254,254,254,254,254,254,254,0]);
     ok(wrt::mem_fill(s,id,100,0x55,16));
     let _,first = wrt::mem_grow(s,id,1);
     assert(first && s.mems[id].is_flat0 && (s.fast_mem0.len as u64)*4 == 4*PAGE);
@@ -223,6 +249,7 @@ fn interleaved() {
 fn main() {
     edges();
     spanning();
+    bulk_spans();
     partial();
     zeros();
     small_grows();

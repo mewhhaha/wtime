@@ -272,6 +272,39 @@ fn overlap(eng: wrt::Engine&) {
     image(s,h,before);
 }
 
+// Compare the entire backing range with a snapshot. Both directions cross
+// two cancellation intervals, with different page splits on sparse memory.
+fn bulk_spans(eng: wrt::Engine&) {
+    for pages in [4,17] {
+        var s = wrt::Store {};
+        wrt::store_init(s,eng);
+        let id,e = wrt::mem_alloc(s,wtype::MemoryType {limits: wtype::Limits {min: pages as u64,..},..});
+        expect(e);
+        require(s.mems[id].is_flat0 == (pages == 4),"bulk backing");
+        var before: u8[>..] = [];
+        pattern(before,4*65536);
+        var after: u8[>..] = [];
+        var want: u8[>..] = [];
+        for from in [4,20] {
+            let to = 24-from;
+            let n = 2*65536+12;
+            expect(wrt::mem_write_slice(s,id,0,before));
+            expect(wrt::mem_copy(s,id,to as u64,id,from as u64,n as u64));
+            want.clear();
+            want.append(before);
+            for j in n { want[to+j] = before[from+j]; }
+            after.clear();
+            expect(wrt::mem_read_slice(s,id,0,want.len as u64,after));
+            require(after == want,"overlap across bulk spans");
+        }
+        expect(wrt::mem_fill(s,id,65533,219,65542));
+        for j in 65533..131075 { want[j] = 219; }
+        after.clear();
+        expect(wrt::mem_read_slice(s,id,0,want.len as u64,after));
+        require(after == want,"bulk fill edges");
+    }
+}
+
 fn distinct(eng: wrt::Engine&, n: i32, fill: bool) {
     var s = wrt::Store {};
     wrt::store_init(s,eng);
@@ -524,6 +557,7 @@ fn main() {
     scalar(eng);
     vectors(eng);
     overlap(eng);
+    bulk_spans(eng);
     mixed(eng);
     table_copy(eng);
     let lengths: i32[4] = [64,4096,1048576,131089];

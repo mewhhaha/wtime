@@ -788,8 +788,8 @@ Guest compilation still defaults to the current host CPU. For Linux x64 run
 
 ```sh
 python3 -B scripts/build.py --target wtime-run --system-tls --out-dir build/tls
-python3 -B scripts/package_release.py --target x86_64-unknown-linux-gnu --tag v0.18.9 --tls-dir build/tls
-python3 -B scripts/check_release_archives.py --target x86_64-unknown-linux-gnu --tag v0.18.9
+python3 -B scripts/package_release.py --target x86_64-unknown-linux-gnu --tag v0.18.10 --tls-dir build/tls
+python3 -B scripts/check_release_archives.py --target x86_64-unknown-linux-gnu --tag v0.18.10
 ```
 
 The packager stages four tools, the C SDK and a SHA-256 manifest under
@@ -1037,7 +1037,9 @@ Register calls account for local slots using the active frames. The register off
 
 A call-free loop with no parameters or results can use a local register region even when its function stays in the general interpreter. A bare loop may branch back to its own header. A loop inside a matching empty block can also exit to that block. Other destinations stay in the general interpreter.
 
-For instruction fuel, the dispatcher has already paid for the opening instruction. A straight-line loop that increments an i32 local by a positive constant and branches while it is below a constant unsigned bound can pay the remaining cost up front. Each iteration pays for the source body through the conditional branch. A bare loop pays one final end. A wrapped loop pays for the inner opener and both ends. The interpreter checks for counter wrap, counter writes, earlier branches, trapping arithmetic and memory bounds before debiting fuel. Insufficient fuel, uncertain accesses, scheduling and separate execution budgets keep per-instruction execution. See [the counted sum](benchmarks.md#metered-interpreter-loops-in-v0189) for an exact boundary.
+A counted loop can pay its exact instruction fuel up front. The interpreter recognizes a countdown to zero and nonwrapping i32 increments toward a constant or an unchanged local. A signed comparison must stay in the nonnegative signed range. A loop that tests for inequality must reach its bound exactly, including when the compiler places the bound first. Unrolled loops can advance a separate pointer after the last access in each iteration.
+
+The dispatcher has already paid for the opening instruction. Each iteration pays for the source body through the conditional branch. A bare loop pays one final end. A wrapped loop pays for the inner opener and both ends. The interpreter checks for unexpected counter, bound or pointer writes, earlier branches, trapping arithmetic and memory bounds before debiting fuel. Insufficient fuel, uncertain accesses, scheduling and separate execution budgets keep per-instruction execution. See [the counted sum](benchmarks.md#metered-interpreter-loops-in-v0189) for an exact boundary.
 
 The compiler propagates memory requirements through recursive cycles and calls into previously compiled code. Each invocation checks the current binding. Register word loads and stores use the general interpreter’s checked 32-bit accessors for flat memory and words that cross a sparse page boundary. A successful access returns a compact status. Only a failed range check constructs the out-of-bounds diagnostic in the register interpreter.
 
@@ -1045,7 +1047,7 @@ For private sparse memory zero, the register loop keeps four resident page offse
 
 Individual and grouped sparse reads use the Goose standard library’s `binary::u32le`. The register loop inlines the checked word access so single loads also benefit from the library’s native word load. The Wasm decoder uses the same readers for 32-bit and 64-bit little-endian immediates after validating their lengths.
 
-Register loads, stores and same-memory `memory.copy` can use private flat or sparse memory zero, including memory64. Copies validate both full ranges before writing. A chunk contained in two resident sparse pages resolves each page once and preserves overlap direction. Shared, synchronized or mapped memory and other Store memory indices use the general interpreter. Memory-independent code needs no binding. Register code can share a page lookup for a sequence of adjacent 32-bit loads when the complete range fits. It keeps individual instructions for branch targets, polling, page crossings and precise traps.
+Register loads, stores and same-memory `memory.copy` can use private flat or sparse memory zero, including memory64. Copies validate both full ranges before writing. The runtime splits each 64 KiB copy interval at both source and destination page boundaries. It processes overlapping spans in copy order and uses an overlap-safe move within each span. A zero fill or a copy of all zeros leaves absent sparse pages unallocated. Aligned copies within flat memory move whole words. Both copies and fills keep cancellation checks at the original interval boundaries. Shared, synchronized or mapped memory and other Store memory indices use the general interpreter. Memory-independent code needs no binding. Register code can share a page lookup for a sequence of adjacent 32-bit loads when the complete range fits. It keeps individual instructions for branch targets, polling, page crossings and precise traps.
 
 A conditional wrapper can run in registers even when its single direct callee cannot. The wrapper must have no loop, no linear memory access and no global writes before that call. Only this wrapper may restart from its original arguments. Register callers can use it when the operand stack below the call arguments is empty at each affected call site. On the slow path the engine reconstructs the callers' typed locals and control labels from saved return PCs and registers. When the slow callee returns, the dispatcher can reload the caller’s locals and results and resume at its register return address. That preserves prior writes and folded assignments without forcing an enclosing loop to stay in the interpreter. Polling disables this optimization. The [host tests](../src/test_hosts.goose) cover nested recovery, recursive slot limits and migration to sparse memory.
 

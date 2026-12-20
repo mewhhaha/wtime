@@ -4,6 +4,24 @@ All notable changes to `wtime` are documented in this file.
 
 ## Unreleased
 
+## [0.18.10] - 2026-12-20
+
+### Performance
+
+- Private memory copies and fills now move whole spans. Sparse copies
+  split at source and destination page boundaries, preserve overlapping
+  writes and leave untouched zero pages unallocated. Cancellation still
+  takes effect at the same 64 KiB intervals.
+- With instruction fuel enabled, the interpreter can run more counted
+  loops in registers, including Clang countdowns and unrolled loops with
+  a separate pointer. It charges the exact instruction count when it can
+  prove the loop bounds and memory accesses are safe.
+
+### Added
+
+- The x64 AOT backend supports opt-in typed host callbacks for Goosew
+  memory64 modules. The existing callback ABI remains the default.
+
 ## [0.18.9] - 2026-12-20
 
 This release supersedes the unpublished v0.18.8 tag. The worker tests

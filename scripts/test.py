@@ -460,7 +460,7 @@ def test_wtime_cli(build_dir: Path, tmp: Path) -> None:
 
     # Help & version
     r = run([cli, "--version"])
-    assert r.stdout == "wtime-cli 0.18.9\n", r.stdout
+    assert r.stdout == "wtime-cli 0.18.10\n", r.stdout
     r = run([cli, "--help"])
     assert "Commands:" in r.stdout, r.stdout
 
@@ -757,6 +757,41 @@ def test_optimized_execution(build_dir: Path, tmp: Path) -> None:
             for flags in ([], ["--fuel", str(cost)]):
                 assert run([cli, *flags, *args]).stdout.strip() == "I32(22)"
             run([cli, "--fuel", str(cost - 1), *args], expect=5)
+
+    # Clang uses both a decrementing count and bound != (index += step).
+    # In either case the memory pointer advances independently.
+    clang = encode("clang_loops", """(module (memory 1)
+      (data (i32.const 0) "\\01\\00\\00\\00\\02\\00\\00\\00\\03\\00\\00\\00\\04\\00\\00\\00\\05\\00\\00\\00\\06")
+      (func (export "paint") (param $p i32) (param $n i32) (result i32)
+        loop
+          local.get $p i32.const 37 i32.store
+          local.get $p i32.const 4 i32.add local.set $p
+          local.get $n i32.const 1 i32.sub local.tee $n br_if 0
+        end i32.const 8 i32.load)
+      (func (export "sum") (param $n i32) (result i32) (local $i i32) (local $p i32) (local $s i32)
+        loop
+          local.get $p i32.load local.get $p i32.const 4 i32.add i32.load
+          i32.add local.get $s i32.add local.set $s
+          local.get $p i32.const 8 i32.add local.set $p
+          local.get $n local.get $i i32.const 2 i32.add local.tee $i i32.ne br_if 0
+        end local.get $s)
+      (func (export "changing") (param $n i32) (result i32) (local $i i32)
+        loop
+          i32.const 2 local.set $n
+          local.get $n local.get $i i32.const 2 i32.add local.tee $i i32.ne br_if 0
+        end local.get $i))""")
+    for args, cost, result in [
+        (["paint", "i32:0", "i32:3"], 5 + 3 * 12, 37),
+        (["sum", "i32:6"], 4 + 3 * 21, 21),
+        (["changing", "i32:6"], 4 + 9, 2),
+    ]:
+        call = ["run", clang, *args]
+        assert run([cli, "--fuel", str(cost), *call]).stdout.strip() == f"I32({result})"
+        run([cli, "--fuel", str(cost - 1), *call], expect=5)
+    trap = ["run", clang, "paint", "i32:65532", "i32:2"]
+    run([cli, "--fuel", "15", *trap], expect=5)
+    run([cli, "--fuel", "16", *trap], expect=3)
+    run([cli, "--fuel", "100", "run", clang, "sum", "i32:5"], expect=5)
 
     # Read populated chunks on either side of a hole. memory.size keeps
     # whole-function lowering out of this local loop test.
