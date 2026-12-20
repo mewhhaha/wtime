@@ -440,10 +440,10 @@ def build_host(goosew: str, flags: list[str], entrypoint: str, *, linux: bool, a
             imports = "import wasi.http_platform;\n"
             if system_tls and entry.name == "wtime_run.goose":
                 imports = "import wasi.tls;\n" + imports
-            elif entry.name in ("wtime_run.goose", "test_preview2_network.goose"):
+            elif entry.name in ("wtime_run.goose", "test_preview2_network.goose", "test_preview3_network.goose"):
                 # Load the serialized format before the Windows process
                 # imports. With goosew v2026.6-7 the reverse order makes
-                # the non-TLS runner slow and overflows the Preview 2 test stack.
+                # the non-TLS runner slow and overflows both network test stacks.
                 imports = "import aot.serialized;\n" + imports
             entry.write_text(imports + source.read_text())
         else:
