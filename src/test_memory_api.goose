@@ -335,6 +335,49 @@ fn dense_edges(eng: wrt::Engine&) {
     }
 }
 
+fn mixed_layouts(eng: wrt::Engine&) {
+    var s = wrt::Store {};
+    wrt::store_init(s,eng);
+    let ty = wtype::MemoryType {limits:wtype::Limits {min:4,..},..};
+    let flat,e = wrt::mem_alloc(s,ty);
+    expect(e);
+    let sparse,err = wrt::mem_alloc(s,ty);
+    expect(err);
+    require(s.mems[flat].is_flat0 && !s.mems[sparse].is_flat0,"mixed storage");
+    expect(wrt::mem_copy(s,sparse,5,flat,3,200000));
+    require(s.mem_pages.len == 0,"zero copy allocated sparse pages");
+
+    var data: u8[>..] = [];
+    pattern(data,131085);
+    expect(wrt::mem_write_slice(s,flat,3,data));
+    s.bulk_cancel_after = 65536;
+    let stop = wrt::mem_copy(s,sparse,5,flat,3,data.len as u64);
+    require(stop.kind == wtype::ErrorKind.ResourceLimit,"mixed cancellation");
+    wrt::store_reset_cancellation(s);
+    for j in data.len {
+        var want: u8 = 0;
+        if j >= data.len-65536 { want = data[j]; }
+        require(wrt::mem_read_u8(s,sparse,5+(j as u64)) == want,"mixed partial copy");
+    }
+
+    expect(wrt::mem_copy(s,sparse,5,flat,3,data.len as u64));
+    expect(wrt::mem_fill(s,flat,0,255,262144));
+    expect(wrt::mem_copy(s,flat,1,sparse,5,data.len as u64));
+    for v,j in data {
+        require(wrt::mem_read_u8(s,flat,1+(j as u64)) == v,"mixed round trip");
+    }
+    require(wrt::mem_read_u8(s,flat,0) == 255 && wrt::mem_read_u8(s,flat,131086) == 255,"mixed edges");
+
+    // Grow past 1 MiB with an empty middle chunk and a nonzero final byte.
+    expect(wrt::mem_fill(s,flat,65536,0,65536));
+    let pages = s.mem_pages.len;
+    let old,ok = wrt::mem_grow(s,flat,13);
+    require(ok && old == 4 && !s.mems[flat].is_flat0 && s.mem_pages.len == pages+3,"sparse migration");
+    require(wrt::mem_read_u8(s,flat,65535) == data[65534] && wrt::mem_read_u8(s,flat,65536) == 0
+        && wrt::mem_read_u8(s,flat,131072) == data[131071] && wrt::mem_read_u8(s,flat,262143) == 255
+        && wrt::mem_read_u8(s,flat,262144) == 0,"migration boundaries");
+}
+
 fn distinct(eng: wrt::Engine&, n: i32, fill: bool) {
     var s = wrt::Store {};
     wrt::store_init(s,eng);
@@ -589,6 +632,7 @@ fn main() {
     overlap(eng);
     bulk_spans(eng);
     dense_edges(eng);
+    mixed_layouts(eng);
     mixed(eng);
     table_copy(eng);
     let lengths: i32[4] = [64,4096,1048576,131089];

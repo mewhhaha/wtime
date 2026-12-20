@@ -1462,7 +1462,8 @@ fn mem_write_slice(s: Store&, mem_addr: u32, ea: u64, data: const u8[:]) -> wtyp
         return wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds, "out of bounds");
     }
     let mem = s.mems[mem_addr];
-    if !synchronized_access(mem) && !mem.is_flat0 && mem.view_base == 0 {
+    let private = !synchronized_access(mem) && mem.view_base == 0;
+    if private && !mem.is_flat0 {
         var at: i64 = 0;
         while at < data.len {
             let addr = ea + (at as u64);
@@ -1473,8 +1474,25 @@ fn mem_write_slice(s: Store&, mem_addr: u32, ea: u64, data: const u8[:]) -> wtyp
         }
         return wtype::err_ok();
     }
-    for i in data.len {
-        mem_write_u8(s, mem_addr, ea + (i as u64), data[i]);
+    var i: i64 = 0;
+    if private && data.len >= 4 {
+        while ((ea+(i as u64)) & 3) != 0 {
+            mem_write_u8(s,mem_addr,ea+(i as u64),data[i]);
+            i += 1;
+        }
+        let start = ((ea+(i as u64)) >> 2) as i64;
+        let n = (data.len-i)>>2;
+        for j in n {
+            // The pinned compiler keeps the generic reader call in this loop.
+            let at = i+(j<<2);
+            s.fast_mem0[start+j] = (data[at] as u32) | ((data[at+1] as u32)<<8)
+                | ((data[at+2] as u32)<<16) | ((data[at+3] as u32)<<24);
+        }
+        i += n<<2;
+    }
+    while i < data.len {
+        mem_write_u8(s,mem_addr,ea+(i as u64),data[i]);
+        i += 1;
     }
     return wtype::err_ok();
 }
@@ -1603,27 +1621,29 @@ fn mem_copy(s: Store&, dest: u32, dst: u64, source: u32, src: u64, n: u64) -> wt
     // Distinct handles can import the same backing memory. Copy from the
     // far end whenever dst > src, even across different index spaces.
     let shared = synchronized_access(s.mems[dest]) || synchronized_access(s.mems[source]);
+    let mixed = s.mems[dest].is_flat0 != s.mems[source].is_flat0
+        && s.mems[dest].view_base == 0 && s.mems[source].view_base == 0;
     var scratch: u8[>..] = [];
     var done: u64 = 0;
     while done < n {
         if store_is_cancelled(s) { return wtype::err_new(wtype::ErrorKind.ResourceLimit,"execution cancelled"); }
         let count = min(n - done,BULK_CHUNK);
         let start = if dst > src { n - done - count } else { done };
-        if shared {
-            // Complete the read of this chunk before publishing any writes.
-            let counters = s.perf;
-            if counters { counter_add(counters.read_vec_operations,1); }
+        let counters = s.perf;
+        if counters {
+            if shared { counter_add(counters.read_vec_operations,1); }
+            else { counter_add(counters.bulk_slice_chunks,1); }
+        }
+        if shared || mixed {
+            // Reuse one chunk across storage layouts. For shared memory the
+            // entire chunk must be read before publishing any writes.
             scratch.clear();
             let read = mem_read_slice(s,source,src + start,count,scratch);
             if !wtype::err_is_ok(read) { return read; }
             let write = mem_write_slice(s,dest,dst + start,scratch);
             if !wtype::err_is_ok(write) { return write; }
-        } else {
-            let counters = s.perf;
-            if counters { counter_add(counters.bulk_slice_chunks,1); }
-            if !copy_private(s,dest,dst+start,source,src+start,count) {
-                copy_bytes(s,dest,dst+start,source,src+start,count);
-            }
+        } else if !copy_private(s,dest,dst+start,source,src+start,count) {
+            copy_bytes(s,dest,dst+start,source,src+start,count);
         }
         done += count;
         bulk_committed(s,done);
@@ -1739,16 +1759,16 @@ fn mem_grow(s: Store&, mem_addr: u32, delta: u64) -> u64, bool {
         if new_bytes <= 1048576 && (new_bytes & 3) == 0 {
             s.fast_mem0.resize((new_bytes >> 2) as i64, 0);
         } else {
-            // Migrate non-zero flat words to sparse chunk table before exceeding 1 MiB
+            // Allocate each chunk once, on its first nonzero word.
             s.mems[0].is_flat0 = false;
+            var base: i64 = -1;
             for wi in s.fast_mem0.len {
+                let pos = (wi << 2) & (MEM_CHUNK_SIZE-1);
+                if pos == 0 { base = -1; }
                 let w = s.fast_mem0[wi];
                 if w != 0 {
-                    let ea = (wi as u64) << 2;
-                    mem_write_u8(s, 0, ea, (w & 0xFF) as! u8);
-                    mem_write_u8(s, 0, ea + 1, ((w >> 8) & 0xFF) as! u8);
-                    mem_write_u8(s, 0, ea + 2, ((w >> 16) & 0xFF) as! u8);
-                    mem_write_u8(s, 0, ea + 3, ((w >> 24) & 0xFF) as! u8);
+                    if base < 0 { base = mem_ensure_chunk(s,0,((wi as u64) << 2) >> MEM_CHUNK_SHIFT); }
+                    write_chunk_u32(s,base+pos,w);
                 }
             }
             s.fast_mem0.clear();

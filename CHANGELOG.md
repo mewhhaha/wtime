@@ -4,6 +4,19 @@ All notable changes to `wtime` are documented in this file.
 
 ## Unreleased
 
+## [0.18.13] - 2026-12-20
+
+### Performance
+
+- Copy between flat and sparse private memories in 64 KiB chunks. Sparse
+  reads resolve each page once. Unwritten zero pages stay unallocated.
+- Write full words to private flat memory when loading data segments or
+  receiving host input. Unaligned edges still use individual bytes.
+- When memory grows beyond 1 MiB, migrate nonzero words into sparse
+  storage with one allocation per populated chunk.
+- Reuse table capacity across growth and rollback, accelerate x64 copies
+  and scans, and shrink generated code for repeated data and table entries.
+
 ## [0.18.12] - 2026-12-20
 
 ### Build
