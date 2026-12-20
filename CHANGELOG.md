@@ -4,7 +4,7 @@ All notable changes to `wtime` are documented in this file.
 
 ## Unreleased
 
-## [0.18.17] - 2026-12-21
+## [0.18.18] - 2026-12-21
 
 ### Performance
 
@@ -14,6 +14,11 @@ All notable changes to `wtime` are documented in this file.
 - Share callback code by function type in x64 libraries with at least 128
   imported functions. Each callback keeps its import index. Squid dispatch
   retains its separate writable memory check.
+
+### Packaging
+
+- Align the archive checks with the tool version. The v0.18.17 tag failed
+  verification before publication.
 
 ## [0.18.16] - 2026-12-20
 
