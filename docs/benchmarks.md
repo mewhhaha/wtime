@@ -49,6 +49,39 @@ done
 
 Choose an available CPU in place of 3. The columns give load time in milliseconds, mean microseconds per call and the checksum. Both targets should return `9638dadf2dc0b20c`. This extra fixture is separate from the six original kernels.
 
+### Counting bytes and testing loop limits in v0.18.7
+
+On x64 with AVX2, the compiler can count occurrences of a constant byte in
+32-byte groups. The [line counter](../tests/fixtures/aot/count_byte.wat)
+prepares 3 MiB of log records in memory before timing. Each call counts
+196,608 newlines. Use the driver built above to compare CPU targets.
+
+```sh
+wat2wasm tests/fixtures/aot/count_byte.wat -o build/count.wasm
+for cpu in generic native; do
+  build/wtime-aot build/count.wasm --backend x64 --cdylib --target-cpu "$cpu" -o "build/count-$cpu.so"
+  taskset -c 3 build/bench-escape "build/count-$cpu.so" 3145728 32
+done
+```
+
+Both targets should return `f03fa6d255600000`. To test the escape loop
+variants, replace both `i32.ne` instructions in a copy of the Mandelbrot
+fixture with `i32.lt_u` or `i32.lt_s` before assembling it. All three
+forms give the same checksum at width 4,096.
+
+| Workload | v0.18.6 µs | v0.18.7 µs | Speedup |
+|---|---:|---:|---:|
+| Count newlines in 3 MiB of log records | 4,096.33 | 93.17 | 43.97× |
+| Mandelbrot row, unsigned less-than | 1,546.53 | 114.98 | 13.45× |
+| Mandelbrot row, signed less-than | 1,476.86 | 107.33 | 13.76× |
+
+These are median thread CPU times per call on a Ryzen 7 3800X, Linux x64
+with AVX2, in five batches of 31 alternating rounds on logical CPU 3.
+The v0.18.6 release and the local v0.18.7 build compiled the same Wasm.
+The harness checked each result against Node WebAssembly and excluded
+loading, preparation and file I/O. The original `i32.ne` row produced
+byte-identical libraries.
+
 ### Focused runtime comparisons against b3455bc7
 
 Linux x64, Ryzen 7 3800X, native AVX2, goosew v2026.6-7 and bootstrap wtime-aot v0.17.1. The table compares median thread CPU time in microseconds on logical CPU 3 over 31 alternating rounds. The libraries were already loaded. Each pair used the same Wasm input and matched an independent Node WebAssembly checksum.

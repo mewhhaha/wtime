@@ -4,6 +4,17 @@ All notable changes to `wtime` are documented in this file.
 
 ## Unreleased
 
+## [0.18.7] - 2026-12-20
+
+### Performance
+
+- On x64 with AVX2, loops that count occurrences of a constant byte can
+  compare 32 bytes at once. Both orders of addition are supported. Short
+  tails and accesses outside the proven memory range use the scalar loop.
+- Independent floating-point escape loops can now process several pixels
+  at once with signed or unsigned less-than conditions on either counter.
+  The compiler keeps the original loop when the counter range is unsafe.
+
 ## [0.18.6] - 2026-12-20
 
 ### Performance

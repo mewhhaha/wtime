@@ -1135,11 +1135,18 @@ def check_escape(args, root, driver):
     unrolled = source[:stop] + second + source[stop:].replace("i32.const 1)", "i32.const 2)", 1)
     variants = [source, unrolled, source.replace("0.125", "nan"), source.replace("0.125", "-inf"),
                 source.replace("0.125", "-0.0"), source.replace("(local.get $width))))", "(i32.const 35))))")]
+    for cmp in ("i32.lt_u", "i32.lt_s"):
+        variants.extend([source.replace("i32.ne", cmp), unrolled.replace("i32.ne", cmp),
+                         source.replace("i32.ne", cmp, 1),
+                         source.replace("i32.ne (local.tee $i ", cmp + " (local.tee $i ")])
     variants.extend(source.replace("f32.gt", "f32." + op) for op in ("eq", "ne", "lt", "le", "ge"))
+    # A negative signed width must bypass the vector path at runtime.
+    variants.append(source.replace("i32.ne", "i32.lt_s").replace("(local.get $width))))", "(i32.const -1))))"))
     # Carrying x between pixels or introducing a side effect forbids the transformation.
     rejected = [source.replace("(local.set $x (f32.const 0))", ""),
                 source[:start] + "(i32.store (i32.const 0) (local.get $it))" + source[start:],
-                source.replace("(local.set $it (i32.const 0))", "(local.set $it (i32.const 1))")]
+                source.replace("(local.set $it (i32.const 0))", "(local.set $it (i32.const 1))"),
+                source.replace("i32.ne", "i32.lt_s", 1).replace("i32.const 80", "i32.const -1")]
     widths = [*range(35), 63, 64, 65, 1024, 4095, 4096, 4097]
     commands = "".join(f"run {n:x}\n" for n in widths)
     wat, wasm = root / "escape.wat", root / "escape.wasm"
@@ -1190,6 +1197,11 @@ def check(args, root):
     cases = [(0, 4096, 0, 3), (9, 400, 7, 2), (400, 7, 1, 7),
              (0, 64, 0, 3), (19, 19, 2, 3), (0, 65470, 0, 3),
              (65470, 0, 1, 3), (0, 256, 1, 0), (0, 256, 0, 1000)]
+    # Count matches after the filter. Fusing this as a plain sum would
+    # produce the wrong result. Also exercise the commuted addition.
+    counts = {(0, 4096, 0, 2): 10, (9, 400, 7, 3): 255, (0, 65470, 0, 2): 0,
+              (0, 256, 1, 3): 256, (0, 256, 0, 2): -1}
+    cases.extend(counts)
     for case in cases:
         wat = root / "byte.wat"
         wasm = root / "byte.wasm"
@@ -1200,6 +1212,10 @@ def check(args, root):
             original = f"(i32.add (local.get $sum)\n                   {load})"
             assert original in text
             text = text.replace(original, f"(i32.add {load} (local.get $sum))")
+        if case in counts:
+            load = f"(i32.load8_u offset={case[1]} (local.get $i))"
+            assert text.count(load) == 1
+            text = text.replace(load, f"(i32.eq {load} (i32.const {counts[case]}))")
         wat.write_text(text)
         subprocess.run(["wat2wasm", wat, "-o", wasm], check=True)
         for cpu in ("bootstrap", "native", "generic", "x86-64-v3", "x86-64-v4"):
@@ -1214,7 +1230,9 @@ def check(args, root):
                     assert "vpsadbw" not in asm and "vpmulhuw" not in asm
                 else:
                     filtered = case[0] != case[1] and case[3] in (2, 3, 7)
-                    assert "vpsadbw" in asm, case
+                    count = case in counts and 0 <= counts[case] <= 255
+                    assert ("vpcmpeqb" in asm) == count, case
+                    assert ("vpsadbw" in asm) == (case not in counts or count), case
                     if cpu == "x86-64-v4":
                         assert ("vpmovwb" in asm) == filtered, case
                         continue  # Native already covers v4 on supported CPUs.

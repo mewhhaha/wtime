@@ -17,6 +17,7 @@ struct ByteLoop {
     src: u32 = 0,
     dst: u32 = 0,
     multiplier: u32 = 0,
+    needle: i32 = -1,
     // Parallel multiplicative-XOR byte hash fields (prime != 0)
     prime: u32 = 0,
     sub_const: u32 = 0,
@@ -121,21 +122,28 @@ fn byte_address(code: const wdec::Instruction[:], pos: i64&, cursor: u32, op: u1
     return if off <= 0x7fffffff { off } else { -1 };
 }
 
-fn byte_sum_plan(code: const wdec::Instruction[:], pos: i64&, plan: ByteLoop&) -> bool {
+fn byte_sum_plan(code: const wdec::Instruction[:], pos: i64&, plan: ByteLoop&, allow_count: bool = false) -> bool {
     if code[pos].opcode != 0x20 { return false; }
-    var off: i64 = -1;
-    if code[pos].a == plan.cursor {
-        off = byte_address(code,pos,plan.cursor,0x2d);
-        if off < 0 || pos >= code.len || code[pos].opcode != 0x20 { return false; }
+    let load_first = code[pos].a == plan.cursor;
+    if !load_first {
         plan.sum = code[pos].a;
         pos += 1;
-    } else {
+    }
+    let off = byte_address(code,pos,plan.cursor,0x2d);
+    if off < 0 { return false; }
+    // A fused filter and sum must accumulate every byte, never a comparison.
+    if allow_count && pos+1 < code.len && code[pos].opcode == 0x41 &&
+       code[pos].a <= 255 && code[pos+1].opcode == 0x46 {
+        plan.needle = code[pos].a as i32;
+        pos += 2;
+    }
+    if load_first {
+        if pos >= code.len || code[pos].opcode != 0x20 { return false; }
         plan.sum = code[pos].a;
         pos += 1;
-        off = byte_address(code,pos,plan.cursor,0x2d);
     }
     if plan.sum == plan.cursor || plan.sum == plan.limit { return false; }
-    if off < 0 || pos+1 >= code.len || code[pos].opcode != 0x6a || !byte_op(code[pos+1],0x21,plan.sum) { return false; }
+    if pos+1 >= code.len || code[pos].opcode != 0x6a || !byte_op(code[pos+1],0x21,plan.sum) { return false; }
     plan.src = off as u32;
     pos += 2;
     return true;
@@ -204,9 +212,21 @@ fn byte_reduce(a: X64Asm&, vs: const X64VState&, offsets: const i32[:], plan: By
     // VEX zeroing also clears the upper half of the ZMM registers.
     a.code.append([0xc5,0xfd,0xef,0xc0]); // vpxor ymm0,ymm0,ymm0
     a.code.append([0xc5,0xf5,0xef,0xc9]); // vpxor ymm1,ymm1,ymm1
+    if plan.needle >= 0 {
+        x64_mov_ri32(a,RDX,plan.needle as u32);
+        a.code.append([0xc5,0xf9,0x6e,0xda]); // vmovd xmm3,edx
+        a.code.append([0xc4,0xe2,0x7d,0x78,0xdb]); // vpbroadcastb ymm3,xmm3
+    }
     x64_bind(a,more);
     // Sum groups of eight bytes. Dword addition wraps like i32.add.
-    if a.isa >= 4 {
+    if plan.needle >= 0 {
+        // Turn each 0xff equality mask into 1 before summing the bytes.
+        a.code.append([0xc4,0xc1,0x65,0x74,0x94,4]); // vpcmpeqb ymm2,ymm3,[r12+rax+src]
+        binary::write_u32le(a.code,plan.src);
+        a.code.append([0xc5,0xfd,0xf8,0xd2]); // vpsubb ymm2,ymm0,ymm2
+        a.code.append([0xc5,0xed,0xf6,0xd0]); // vpsadbw ymm2,ymm2,ymm0
+        a.code.append([0xc5,0xf5,0xfe,0xca]); // vpaddd ymm1,ymm1,ymm2
+    } else if stride == 64 {
         a.code.append([0x62,0xd1,0x7d,0x48,0xf6,0x94,4]); // vpsadbw zmm2,zmm0,[r12+rax+src]
         binary::write_u32le(a.code,plan.src);
         a.code.append([0x62,0xf1,0x75,0x48,0xfe,0xca]); // vpaddd zmm1,zmm1,zmm2
@@ -218,7 +238,7 @@ fn byte_reduce(a: X64Asm&, vs: const X64VState&, offsets: const i32[:], plan: By
     x64_add_ri(a,false,RAX,stride);
     x64_cmp_rr(a,false,RAX,RCX);
     x64_jcc(a,CC_BE,more);
-    if a.isa >= 4 {
+    if stride == 64 {
         a.code.append([0x62,0xf3,0xfd,0x48,0x3b,0xca,1]); // vextracti64x4 ymm2,zmm1,1
         a.code.append([0xc5,0xf5,0xfe,0xca]); // vpaddd ymm1,ymm1,ymm2
     }
@@ -700,7 +720,7 @@ fn x64_byte_loop(a: X64Asm&, vs: X64VState&, offsets: const i32[:], code: const 
     var pos: i64 = 5;
     if code[6].opcode == 0x45 {
         if !byte_filter_plan(code,pos,plan) { return; }
-    } else if !byte_sum_plan(code,pos,plan) {
+    } else if !byte_sum_plan(code,pos,plan,true) {
         pos = 5;
         if a.isa < 3 || !byte_hash_plan(code,pos,plan) { return; }
     }
@@ -716,7 +736,7 @@ fn x64_byte_loop(a: X64Asm&, vs: X64VState&, offsets: const i32[:], code: const 
     }
     let filter = plan.multiplier != 0;
     let lanes: i32 = if a.isa >= 4 { 32 } else { 16 };
-    let stride: i32 = if filter { lanes+1 } else { lanes*2 };
+    let stride: i32 = if plan.needle >= 0 { 32 } else if filter { lanes+1 } else { lanes*2 };
     let base = if plan.dst > plan.src { plan.dst } else { plan.src };
     let bound = if vs.min_mem0_bytes > 0x7fffffff { 0x7fffffff } else { vs.min_mem0_bytes };
     if bound <= base { return; }

@@ -28,23 +28,31 @@ fn escape_slot(p: const EscapeLoop&, idx: u32) -> i64 {
     return -1;
 }
 
+// A zero-based inner counter hits its positive bound exactly. The outer
+// vector path already checks that cursor < bound <= INT32_MAX and leaves
+// a scalar tail. On those ranges both less-than tests agree with !=.
+fn escape_continue(op: u16) -> bool {
+    return op == 0x47 || op == 0x48 || op == 0x49;
+}
+
 fn escape_match(m: const wdec::Module&, bi: i64, c: const wdec::Instruction[:], p: EscapeLoop&) -> bool {
     // Match the two latches backwards. No intermediate local is live
     // after the outer loop, and neither counter is used as float state.
     let tail = c[c.len-ESCAPE_TAIL..];
     if tail[0].opcode != 0x20 || tail[1].opcode != 0x41 || tail[2].opcode != 0x6a ||
        tail[3].opcode != 0x22 || tail[3].a != p.iter || tail[4].opcode != 0x41 ||
-       tail[5].opcode != 0x47 || tail[6].opcode != 0x0d || tail[6].a != 0 ||
+       !escape_continue(tail[5].opcode) || tail[6].opcode != 0x0d || tail[6].a != 0 ||
        tail[7].opcode != 0x0b || tail[8].opcode != 0x41 || tail[8].a != p.trips ||
        tail[9].opcode != 0x0b || tail[10].opcode != 0x20 || tail[11].opcode != 0x6a ||
        tail[12].opcode != 0x21 || tail[12].a != p.sum || tail[13].opcode != 0x20 ||
        tail[14].opcode != 0x41 || tail[14].a != 1 || tail[15].opcode != 0x6a ||
        tail[16].opcode != 0x22 || tail[16].a != p.cursor ||
-       (tail[17].opcode != 0x20 && tail[17].opcode != 0x41) || tail[18].opcode != 0x47 ||
+       (tail[17].opcode != 0x20 && tail[17].opcode != 0x41) || !escape_continue(tail[18].opcode) ||
        tail[19].opcode != 0x0d || tail[19].a != 0 || tail[20].opcode != 0x0b ||
        tail[21].opcode != 0x20 || tail[21].a != p.sum || tail[22].opcode != 0x0b { return false; }
     if p.iter == p.cursor || p.iter == p.sum || p.sum == p.cursor ||
        (!p.constant && (p.bound == p.iter || p.bound == p.sum || p.bound == p.cursor)) { return false; }
+    if tail[5].opcode == 0x48 && p.trips > 0x7fffffff { return false; }
     let stride = tail[1].a;
     if stride == 0 || p.trips == 0 || p.trips % stride != 0 { return false; }
     let ty = m.subtypes[m.functions[bi]];
