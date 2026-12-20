@@ -963,17 +963,8 @@ fn vs_emit_fast_memcpy_helper(a: X64Asm&, lbl: i64, trap_lbl: i64) {
     x64_jmp(a, l_dispatch);
     // Rare backward overlap (dst > src && dst - src < len)
     x64_bind(a, l_bwd);
-    x64_push(a, RSI);
-    x64_mov_rr(a, true, RSI, R11);
-    x64_add_rr(a, true, RSI, RCX);
-    x64_add_rr(a, true, RDI, RCX);
-    x64_sub_ri(a, true, RSI, 1);
-    x64_sub_ri(a, true, RDI, 1);
-    a.code.push(0xFD); // std
-    a.code.append("\xf3\xa4"); // rep movsb
-    a.code.push(0xFC); // cld
-    x64_pop(a, RSI);
-    x64_ret(a);
+    x64_backward_blocks(a,R11);
+    x64_jmp(a,l_dispatch);
 }
 
 // Emit memory.grow for memory 0, inline when there is no shared helper.

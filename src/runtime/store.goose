@@ -384,10 +384,11 @@ struct MemInst {
 struct TableInst {
     generation: u64 = 1,
     mod_id: i64 = -1,
+    // A live table's type reports its current length as the minimum.
+    // The module keeps the original declaration.
     ty: wtype::TableType = wtype::TableType {},
-    cur_len: u64 = 0,
     slots_start: i64 = 0,
-    slots_cap: i64 = 0,
+    slots_end: i64 = 0, // Exclusive end of reserved storage.
 }
 
 struct GlobalInst {
@@ -1383,6 +1384,20 @@ fn mem_store_u64(s: Store&, mem_addr: u32, ea: u64, v: u64) -> wtype::Error {
     return mem_store_u32(s, mem_addr, ea + 4, (v >> 32) as! u32);
 }
 
+fn append_sparse(s: const Store&, mem_addr: u32, ea: u64, len: u64, out: u8[>..]&) {
+    var i: u64 = 0;
+    // Resolve each sparse page once and leave holes unallocated.
+    while i < len {
+        let addr = ea+i;
+        let base = mem_find_chunk(s,mem_addr,addr >> MEM_CHUNK_SHIFT);
+        let off = (addr & 65535) as i64;
+        let n = min(len-i,(MEM_CHUNK_SIZE-off) as u64) as i64;
+        if base < 0 { out.resize(out.len+n,0); }
+        else { out.append(s.mem_chunks[base+off..base+off+n]); }
+        i += n as u64;
+    }
+}
+
 fn mem_read_slice(s: const Store&, mem_addr: u32, ea: u64, len: u64, out: u8[>..]&) -> wtype::Error {
     if !mem_check_range(s, mem_addr, ea, len) {
         // The shared backend diagnoses read overflow separately. Host
@@ -1397,7 +1412,8 @@ fn mem_read_slice(s: const Store&, mem_addr: u32, ea: u64, len: u64, out: u8[>..
     }
     var i: u64 = 0;
     let mem = s.mems[mem_addr];
-    if mem.is_flat0 && !synchronized_access(mem) && mem.view_base == 0 && len >= 4 {
+    let private = !synchronized_access(mem) && mem.view_base == 0;
+    if private && mem.is_flat0 && len >= 4 {
         // Keep the existing output prefix. Only the two edges need byte reads.
         while ((ea+i) & 3) != 0 {
             out.push(mem_read_u8(s,mem_addr,ea+i));
@@ -1416,6 +1432,9 @@ fn mem_read_slice(s: const Store&, mem_addr: u32, ea: u64, len: u64, out: u8[>..
             out[at+3] = (word >> 24) as! u8;
         }
         i += size as u64;
+    } else if private && !mem.is_flat0 {
+        append_sparse(s,mem_addr,ea,len,out);
+        return wtype::err_ok();
     }
     while i < len {
         out.push(mem_read_u8(s,mem_addr,ea+i));
@@ -1748,18 +1767,22 @@ fn table_alloc(s: Store&, tt: wtype::TableType, init_val: wtype::RefVal) -> u32,
     }
     let start = s.table_slots.len;
     let n = tt.limits.min as i64;
-    for _ in 0..n {
-        s.table_slots.push(init_val);
-    }
+    s.table_slots.resize(start+n,init_val);
     let addr = s.tables.len as u32;
-    s.tables.push(TableInst { generation: s.slot_generation, mod_id: -1, ty: tt, cur_len: tt.limits.min, slots_start: start, slots_cap: n });
+    s.tables.push(TableInst { generation: s.slot_generation, mod_id: -1, ty: tt, slots_start: start, slots_end: start+n });
     s.total_table_elems += tt.limits.min;
     return addr, wtype::err_ok();
 }
 
+// The caller checks both ranges before making any references visible.
+fn table_init_range(s: Store&, addr: u32, dst: u64, from: i64, count: i64) {
+    let to = s.tables[addr].slots_start + (dst as i64);
+    s.table_slots[to..to+count].move_from(s.elem_vals[from..from+count]);
+}
+
 fn table_get(s: const Store&, tbl_addr: u32, idx: u64) -> wtype::RefVal, wtype::Error {
     let t = s.tables[tbl_addr];
-    if idx >= t.cur_len {
+    if idx >= t.ty.limits.min {
         return wtype::RefVal {}, wtype::err_trap(wtype::TrapCode.TableOutOfBounds, "table out of bounds");
     }
     return s.table_slots[t.slots_start + (idx as i64)], wtype::err_ok();
@@ -1767,7 +1790,7 @@ fn table_get(s: const Store&, tbl_addr: u32, idx: u64) -> wtype::RefVal, wtype::
 
 fn table_set(s: Store&, tbl_addr: u32, idx: u64, v: wtype::RefVal) -> wtype::Error {
     let t = s.tables[tbl_addr];
-    if idx >= t.cur_len {
+    if idx >= t.ty.limits.min {
         return wtype::err_trap(wtype::TrapCode.TableOutOfBounds, "table out of bounds");
     }
     s.table_slots[t.slots_start + (idx as i64)] = v;
@@ -1776,7 +1799,7 @@ fn table_set(s: Store&, tbl_addr: u32, idx: u64, v: wtype::RefVal) -> wtype::Err
 
 fn table_grow(s: Store&, tbl_addr: u32, delta: u64, init_val: wtype::RefVal) -> u64, bool {
     let t = s.tables[tbl_addr];
-    let old_len = t.cur_len;
+    let old_len = t.ty.limits.min;
     let new_len = old_len + delta;
     if new_len < old_len { return 0, false; }
     if t.ty.index_type == wtype::IndexType.I32 && new_len > 0xFFFFFFFF { return 0, false; }
@@ -1785,24 +1808,33 @@ fn table_grow(s: Store&, tbl_addr: u32, delta: u64, init_val: wtype::RefVal) -> 
         return 0, false;
     }
     if delta == 0 { return old_len, true; }
-    let new_n = new_len as i64;
-    if new_n > t.slots_cap {
-        let new_start = s.table_slots.len;
-        let old_n = old_len as i64;
-        for i in 0..old_n {
-            s.table_slots.push(s.table_slots[t.slots_start + i]);
+    let old_end = t.slots_start + (old_len as i64);
+    let new_end = t.slots_start + (new_len as i64);
+    let tail = s.table_slots.len;
+    if new_end <= t.slots_end || t.slots_end == tail {
+        if new_end > tail {
+            s.table_slots.resize(new_end,init_val);
+            s.tables[tbl_addr].slots_end = new_end;
         }
-        for _ in old_n..new_n {
-            s.table_slots.push(init_val);
+        // resize only initializes new storage. Previously reserved entries
+        // must receive the initializer from this particular grow.
+        if old_end < t.slots_end {
+            fill_span(s.table_slots[old_end..min(new_end,t.slots_end)],init_val);
         }
-        s.tables[tbl_addr].slots_start = new_start;
-        s.tables[tbl_addr].slots_cap = new_n;
     } else {
-        for i in (old_len as i64)..new_n {
-            s.table_slots[t.slots_start + i] = init_val;
-        }
+        // Alternating grows would otherwise relocate the entire table every time.
+        // Reserve extra slots only on relocation, bounded by the table's limits.
+        var limit = min(s.limits.max_table_elements,s.limits.max_store_table_elements-s.total_table_elems+old_len);
+        if t.ty.limits.has_max { limit = min(limit,t.ty.limits.max); }
+        let capacity = max(new_len,min(old_len*2,limit)) as i64;
+        s.table_slots.resize(tail+capacity,wtype::RefVal {});
+        let split = tail+(old_len as i64);
+        s.table_slots[tail..split].move_from(s.table_slots[t.slots_start..old_end]);
+        fill_span(s.table_slots[split..tail+(new_len as i64)],init_val);
+        s.tables[tbl_addr].slots_start = tail;
+        s.tables[tbl_addr].slots_end = tail+capacity;
     }
-    s.tables[tbl_addr].cur_len = new_len;
+    s.tables[tbl_addr].ty.limits.min = new_len;
     s.total_table_elems += delta;
     return old_len, true;
 }

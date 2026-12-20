@@ -712,21 +712,91 @@ fn byte_hash_256(a: X64Asm&, vs: const X64VState&, offsets: const i32[:], plan: 
     x64_bind(a, scalar);
 }
 
-fn x64_byte_loop(a: X64Asm&, vs: X64VState&, offsets: const i32[:], code: const wdec::Instruction[:], stack_checked: bool = false) {
-    if code.len < 16 || (code[0].u64_val as! i64) != -64 || code[1].opcode != 0x20 ||
-        code[2].opcode != 0x20 || code[3].opcode != 0x4f || !byte_op(code[4],0x0d,1) { return; }
-    var plan = ByteLoop { cursor: code[1].a, limit: code[2].a, .. };
-    if plan.cursor == plan.limit { return; }
-    var pos: i64 = 5;
-    if code[6].opcode == 0x45 {
-        if !byte_filter_plan(code,pos,plan) { return; }
-    } else if !byte_sum_plan(code,pos,plan,true) {
-        pos = 5;
-        if a.isa < 3 || !byte_hash_plan(code,pos,plan) { return; }
+// Clang unrolls sums and equality counts four ways. Validated Wasm with
+// only these operands and i32.add can group the additions in any order.
+fn byte_unrolled(code: const wdec::Instruction[:], plan: ByteLoop&) -> bool {
+    var i: i64 = 1;
+    var sums: i64 = 0;
+    var adds: i64 = 0;
+    var loads: i64 = 0;
+    var offsets: i64[4] = [0;4];
+    var lo: i64 = 0x7fffffff;
+    while i < code.len {
+        if byte_op(code[i],0x20,plan.sum) { sums += 1; i += 1; continue; }
+        if code[i].opcode == 0x6a { adds += 1; i += 1; continue; }
+        let off = byte_address(code,i,plan.cursor,0x2d);
+        if off < 0 || loads >= 4 { return false; }
+        offsets[loads] = off;
+        lo = min(lo,off);
+        var needle: i32 = -1;
+        if i+1 < code.len && code[i].opcode == 0x41 && code[i].a <= 255 && code[i+1].opcode == 0x46 {
+            needle = code[i].a as i32;
+            i += 2;
+        }
+        if loads > 0 && needle != plan.needle { return false; }
+        plan.needle = needle;
+        loads += 1;
     }
-    if pos+5 >= code.len || !byte_op(code[pos],0x20,plan.cursor) || !byte_op(code[pos+1],0x41,1) ||
-       code[pos+2].opcode != 0x6a || !byte_op(code[pos+3],0x21,plan.cursor) ||
-       !byte_op(code[pos+4],0x0c,0) || code[pos+5].opcode != 0xb { return; }
+    if sums != 1 || adds != 4 || loads != 4 { return false; }
+    var mask: u32 = 0;
+    for off in offsets {
+        if off-lo > 3 { return false; }
+        mask |= (1 as u32) << ((off-lo) as u32);
+    }
+    plan.src = lo as u32;
+    return mask == 15;
+}
+
+// Return the increment for a recognized post-tested scan. At most one
+// accumulator and four loads with up to seven instructions each precede set.
+fn byte_post_step(code: const wdec::Instruction[:], plan: ByteLoop&) -> i32 {
+    var pos: i64 = 1;
+    while pos <= 30 && pos+8 < code.len && code[pos].opcode != 0x21 { pos += 1; }
+    if pos+8 >= code.len || code[pos].opcode != 0x21 || code[pos+1].opcode != 0x20 ||
+       !byte_op(code[pos+7],0x0d,0) || code[pos+8].opcode != 0xb { return 0; }
+
+    if code[pos+2].opcode == 0x20 {
+        // limit != (i += 4)
+        plan.sum = code[pos].a;
+        plan.limit = code[pos+1].a;
+        plan.cursor = code[pos+2].a;
+        if plan.sum == plan.cursor || plan.sum == plan.limit || plan.cursor == plan.limit ||
+           !byte_op(code[pos+3],0x41,4) || code[pos+4].opcode != 0x6a ||
+           !byte_op(code[pos+5],0x22,plan.cursor) || code[pos+6].opcode != 0x47 ||
+           !byte_unrolled(code[..pos],plan) { return 0; }
+        return 4;
+    }
+
+    // (i += 1) < limit
+    plan.cursor = code[pos+1].a;
+    plan.limit = code[pos+5].a;
+    var body: i64 = 1;
+    if plan.cursor == plan.limit || !byte_op(code[pos+2],0x41,1) || code[pos+3].opcode != 0x6a ||
+       !byte_op(code[pos+4],0x22,plan.cursor) || code[pos+5].opcode != 0x20 ||
+       code[pos+6].opcode != 0x49 || !byte_sum_plan(code,body,plan,true) || body != pos+1 { return 0; }
+    return 1;
+}
+
+fn x64_byte_loop(a: X64Asm&, vs: X64VState&, offsets: const i32[:], code: const wdec::Instruction[:], stack_checked: bool = false) {
+    if code.len < 15 || (code[0].u64_val as! i64) != -64 || code[1].opcode != 0x20 { return; }
+    var plan = ByteLoop { cursor: code[1].a, limit: code[2].a, .. };
+    var post_step: i32 = 0;
+    if code[2].opcode != 0x20 || code[3].opcode != 0x4f || !byte_op(code[4],0x0d,1) {
+        post_step = byte_post_step(code,plan);
+        if post_step == 0 { return; }
+    } else {
+        if plan.cursor == plan.limit { return; }
+        var pos: i64 = 5;
+        if code[6].opcode == 0x45 {
+            if !byte_filter_plan(code,pos,plan) { return; }
+        } else if !byte_sum_plan(code,pos,plan,true) {
+            pos = 5;
+            if a.isa < 3 || !byte_hash_plan(code,pos,plan) { return; }
+        }
+        if pos+5 >= code.len || !byte_op(code[pos],0x20,plan.cursor) || !byte_op(code[pos+1],0x41,1) ||
+           code[pos+2].opcode != 0x6a || !byte_op(code[pos+3],0x21,plan.cursor) ||
+           !byte_op(code[pos+4],0x0c,0) || code[pos+5].opcode != 0xb { return; }
+    }
     if plan.prime != 0 {
         if stack_checked && (vs.pinned_mask & vs_reg_bit(R15)) != 0 { return; }
         byte_hash_256(a, vs, offsets, plan, stack_checked);
@@ -755,7 +825,15 @@ fn x64_byte_loop(a: X64Asm&, vs: X64VState&, offsets: const i32[:], code: const 
     sparse_load_local32(a,vs,offsets,RCX,plan.limit);
     x64_cmp_ri(a,false,RCX,cap as i32);
     x64_jcc(a,CC_A,scalar);
-    x64_sub_ri(a,false,RCX,stride);
+    if post_step == 4 {
+        // A != loop can only finish if the limit is reachable by this step.
+        x64_mov_rr(a,false,RDX,RCX);
+        x64_sub_rr(a,false,RDX,RAX);
+        x64_test_ri(a,false,RDX,3);
+        x64_jcc(a,CC_NE,scalar);
+    }
+    // Leave one iteration for the original post-test, even on exact multiples.
+    x64_sub_ri(a,false,RCX,stride+post_step);
     x64_jcc(a,CC_B,scalar);
     x64_cmp_rr(a,false,RAX,RCX);
     x64_jcc(a,CC_A,scalar);

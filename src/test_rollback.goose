@@ -6,6 +6,7 @@ import types.types;
 import types.features;
 import decode.module;
 import runtime.store;
+import runtime.rollback;
 import runtime.host;
 import runtime.externals;
 import runtime.exec;
@@ -326,10 +327,99 @@ fn compare_work(eng: wrt::Engine&, path: const u8[:]) {
     }
 }
 
+fn retained_tables(eng: wrt::Engine&) {
+    var s = wrt::Store {};
+    wrt::store_init(s,eng);
+    let ty = wtype::TableType {element: wtype::ref_funcref(),limits: wtype::Limits {min: 1,..},..};
+    let a,ea = wrt::table_alloc(s,ty,wtype::ref_func(10));
+    let b,eb = wrt::table_alloc(s,ty,wtype::ref_func(11));
+    require(wtype::err_is_ok(ea) && wtype::err_is_ok(eb),"allocate imports");
+    let cp = wrt::checkpoint(s);
+    for i in 64 {
+        let old,ok = wrt::table_grow(s,b,1,wtype::ref_func(12));
+        require(ok && old == (i+1) as u64 && s.table_slots.len == i+3,"extend in place");
+    }
+    let _,ep = wrt::table_alloc(s,ty,wtype::ref_func(13));
+    let old,ok = wrt::table_grow(s,a,1,wtype::ref_func(14));
+    require(wtype::err_is_ok(ep) && ok && old == 1,"relocate import");
+    wrt::retire_tables(s,cp);
+    let av,_ = wrt::table_get(s,a,0);
+    let ax,_ = wrt::table_get(s,a,1);
+    let bv,_ = wrt::table_get(s,b,0);
+    let bx,_ = wrt::table_get(s,b,64);
+    require(av.idx == 10 && ax.idx == 14 && bv.idx == 11 && bx.idx == 12
+        && s.total_table_elems == 67 && s.tables.len == 2,"retain both growth paths");
+}
+
+fn alternating_tables(eng: wrt::Engine&) {
+    var s = wrt::Store {};
+    wrt::store_init(s,eng);
+    let ty = wtype::TableType {element: wtype::ref_funcref(),
+        limits: wtype::Limits {min: 4,has_max: true,max: 70},..};
+    let a,ea = wrt::table_alloc(s,ty,wtype::ref_func(10));
+    let b,eb = wrt::table_alloc(s,ty,wtype::ref_func(11));
+    require(wtype::err_is_ok(ea) && wtype::err_is_ok(eb),"allocate alternating tables");
+    let cp = wrt::checkpoint(s);
+    let _,ep = wrt::table_alloc(s,ty,wtype::ref_func(12));
+    require(wtype::err_is_ok(ep),"private table");
+    for i in 33 {
+        for addr in [a,b] {
+            let old,ok = wrt::table_grow(s,addr,1,wtype::ref_func((i as u32)+100*addr));
+            require(ok && old == (4+i) as u64,"alternating grow");
+        }
+    }
+    require(s.table_slots.len < 4*75,"bounded alternating storage");
+    wrt::retire_tables(s,cp);
+    let _,bounds = wrt::table_get(s,a,37);
+    require(!wtype::err_is_ok(bounds) && s.total_table_elems == 74,"hidden reserved entries");
+    let slots = s.table_slots.len;
+    for addr in [a,b] {
+        let old,ok = wrt::table_grow(s,addr,3,wtype::ref_func(77));
+        require(ok && old == 37 && s.table_slots.len == slots,"reuse after rollback");
+        for i in 33 {
+            let v,e = wrt::table_get(s,addr,(4+i) as u64);
+            require(wtype::err_is_ok(e) && v.idx == (i as u32)+100*addr,"distinct initializers");
+        }
+    }
+    s.limits.max_store_table_elements = 110;
+    let _,too_big = wrt::table_grow(s,b,31,wtype::ref_func(99));
+    let _,ok = wrt::table_grow(s,b,30,wtype::ref_func(88));
+    let _,over_budget = wrt::table_grow(s,a,1,wtype::ref_func(99));
+    require(!too_big && ok && !over_budget && s.total_table_elems == 110,"logical growth limits");
+    for i in 37..70 {
+        let v,e = wrt::table_get(s,b,i as u64);
+        var expected: u32 = 88;
+        if i < 40 { expected = 77; }
+        require(wtype::err_is_ok(e) && v.idx == expected,"grow across reservation");
+    }
+}
+
+fn relocated_roots(eng: wrt::Engine&) {
+    var s = wrt::Store {};
+    wrt::store_init(s,eng);
+    let heap = wtype::heap_abstract(wtype::HeapKind.Any);
+    let ty = wtype::TableType {element: wtype::RefType {heap: heap,..},limits: wtype::Limits {min: 4,..},..};
+    let nil = wtype::ref_null(heap);
+    let a,ea = wrt::table_alloc(s,ty,nil);
+    let _,eb = wrt::table_alloc(s,ty,nil);
+    let obj,eo = wrt::gc_alloc_array(s,0,0,[]);
+    require(wtype::err_is_ok(ea) && wtype::err_is_ok(eb) && wtype::err_is_ok(eo),"allocate table root");
+    let put = wrt::table_set(s,a,2,obj);
+    let _,ok = wrt::table_grow(s,a,1,nil);
+    let keep,ek = wrt::store_collect(s);
+    require(wtype::err_is_ok(put) && ok && wtype::err_is_ok(ek) && keep.live == 1,"relocated root");
+    let clear = wrt::table_set(s,a,2,nil);
+    let drop,ed = wrt::store_collect(s);
+    require(wtype::err_is_ok(clear) && wtype::err_is_ok(ed) && drop.reclaimed == 1,"abandoned slots are not roots");
+}
+
 fn main() {
     var pool = wdec::Module {};
     var eng = wrt::Engine { pool: pool, .. };
     let _ = wrt::engine_init(eng, wtype::config_default());
+    retained_tables(eng);
+    alternating_tables(eng);
+    relocated_roots(eng);
     imported_table(eng);
     let argv = args();
     private_allocations(eng,argv.len > 2);

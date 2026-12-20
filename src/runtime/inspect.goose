@@ -99,7 +99,6 @@ fn store_external_type(eng: const Engine&, s: const Store&, h: HostHandle, out: 
         out.memory.limits.min = mem_byte_length(s,h.addr) >> out.memory.page_size_log2;
     } else if h.kind == wtype::ExternalKind.Table && h.addr < s.tables.len {
         out.table = s.tables[h.addr].ty;
-        out.table.limits.min = s.tables[h.addr].cur_len;
     } else if h.kind == wtype::ExternalKind.Global && h.addr < s.globals.len {
         out.global_type = s.globals[h.addr].ty;
     } else {

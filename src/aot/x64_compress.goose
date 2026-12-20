@@ -1038,8 +1038,11 @@ fn x64_emit_compressed_elf64(
 
     // Patch tramp_len and stub_map_len now that exact stub length is known.
     let total_file_len: u64 = 120 + (s.code.len as u64) + (comp.len as u64);
-    // Even when all read-only data fits in the header page, save space.
-    if total_file_len >= ELF_CODE_OFFSET + code_len { return false; }
+    // Count page padding only when constants need their own mapping.
+    let ro_off = static_ro_offset(code_len,ro_len,state_bytes == 0);
+    var plain_len = ELF_CODE_OFFSET + code_len;
+    if ro_len != 0 && ro_off != ELF_PACKED_RO { plain_len = ro_off + ro_len; }
+    if total_file_len >= plain_len { return false; }
     let stub_map_len = align_up(total_file_len, 4096);
     s.code[tramp_len_imm_pos] = tramp_len as! u8;
     s.code[tramp_len_imm_pos + 1] = (tramp_len >> 8) as! u8;

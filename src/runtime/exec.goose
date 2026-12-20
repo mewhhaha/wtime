@@ -1998,16 +1998,11 @@ fn exec_bulk(eng: Engine&, s: Store&, inst_id: i64, ins: wdec::Instruction) -> w
         let dst: u64 = if is64 { wtype::val_as_u64(dst_v) } else { wtype::val_as_u32(dst_v) };
         let el = s.elems[eaddr];
         let elen: u64 = if el.dropped { 0 } else { el.len as u64 };
-        let tlen = s.tables[taddr].cur_len;
+        let tlen = s.tables[taddr].ty.limits.min;
         if src > elen || n > elen - src || dst > tlen || n > tlen - dst {
             step_err = wtype::err_trap(wtype::TrapCode.TableOutOfBounds, "out of bounds table.init");
         } else {
-            var i: u64 = 0;
-            while i < n {
-                let rv = s.elem_vals[el.start + ((src + i) as i64)];
-                let _ = table_set(s, taddr, dst + i, rv);
-                i += 1;
-            }
+            table_init_range(s,taddr,dst,el.start+(src as i64),n as i64);
         }
     } else if sub == 13 {
         let eaddr = store_inst_elem(s, inst_id, ins.a);
@@ -2024,26 +2019,19 @@ fn exec_bulk(eng: Engine&, s: Store&, inst_id: i64, ins: wdec::Instruction) -> w
         let n: u64 = if d64 && s64 { wtype::val_as_u64(n_v) } else { wtype::val_as_u32(n_v) };
         let src: u64 = if s64 { wtype::val_as_u64(src_v) } else { wtype::val_as_u32(src_v) };
         let dst: u64 = if d64 { wtype::val_as_u64(dst_v) } else { wtype::val_as_u32(dst_v) };
-        if src > s.tables[src_t].cur_len || n > s.tables[src_t].cur_len - src
-            || dst > s.tables[dst_t].cur_len || n > s.tables[dst_t].cur_len - dst {
+        let src_len = s.tables[src_t].ty.limits.min;
+        let dst_len = s.tables[dst_t].ty.limits.min;
+        if src > src_len || n > src_len - src || dst > dst_len || n > dst_len - dst {
             step_err = wtype::err_trap(wtype::TrapCode.TableOutOfBounds, "out of bounds table.copy");
-        } else if dst <= src || dst_t != src_t {
+        } else {
             if counters && dst_t != src_t && n != 0 {
                 counter_add(counters.table_copy_snapshot_chunks,1+(n-1)/4096);
             }
-            var i: u64 = 0;
-            while i < n {
-                let rv, _ = table_get(s, src_t, src + i);
-                let _ = table_set(s, dst_t, dst + i, rv);
-                i += 1;
-            }
-        } else {
-            var i = n;
-            while i > 0 {
-                i -= 1;
-                let rv, _ = table_get(s, src_t, src + i);
-                let _ = table_set(s, dst_t, dst + i, rv);
-            }
+            let to = s.tables[dst_t].slots_start + (dst as i64);
+            let from = s.tables[src_t].slots_start + (src as i64);
+            // move_from handles both overlap directions, including aliased imports.
+            let count = n as i64;
+            s.table_slots[to..to+count].move_from(s.table_slots[from..from+count]);
         }
     } else if sub == 15 {
         // table.grow
@@ -2057,7 +2045,7 @@ fn exec_bulk(eng: Engine&, s: Store&, inst_id: i64, ins: wdec::Instruction) -> w
         else { s.stack.push(wtype::val_u32(if ok { prev as! u32 } else { 0xFFFFFFFF })); }
     } else if sub == 16 {
         let taddr = store_inst_table(s, inst_id, ins.a);
-        let len = s.tables[taddr].cur_len;
+        let len = s.tables[taddr].ty.limits.min;
         if s.tables[taddr].ty.index_type == wtype::IndexType.I64 { s.stack.push(wtype::val_u64(len)); }
         else { s.stack.push(wtype::val_u32(len as! u32)); }
     } else if sub == 17 {
@@ -2069,11 +2057,12 @@ fn exec_bulk(eng: Engine&, s: Store&, inst_id: i64, ins: wdec::Instruction) -> w
         let dst_v = s.stack.pop();
         let n: u64 = if is64 { wtype::val_as_u64(n_v) } else { wtype::val_as_u32(n_v) };
         let dst: u64 = if is64 { wtype::val_as_u64(dst_v) } else { wtype::val_as_u32(dst_v) };
-        if dst > s.tables[taddr].cur_len || n > s.tables[taddr].cur_len - dst {
+        let tlen = s.tables[taddr].ty.limits.min;
+        if dst > tlen || n > tlen - dst {
             step_err = wtype::err_trap(wtype::TrapCode.TableOutOfBounds, "out of bounds table.fill");
         } else {
-            var i: u64 = 0;
-            while i < n { let _ = table_set(s, taddr, dst + i, val); i += 1; }
+            let start = s.tables[taddr].slots_start + (dst as i64);
+            fill_span(s.table_slots[start..start+(n as i64)],val);
         }
     } else if sub == 19 || sub == 20 {
         // i64.add128 / i64.sub128
@@ -3652,7 +3641,7 @@ fn instantiate_prepare(eng: Engine&, s: Store&, mod_id: i64, cp: InstantiationCh
                     || !linked_ref_matches(eng, mod_id, imp.table_type.element, actual.mod_id, actual.ty.element) {
                     return -1, 0, false, import_mismatch(imp.kind,mname,iname,i-me.imports_start,component);
                 }
-                if actual.cur_len < imp.table_type.limits.min { return -1, 0, false, import_mismatch(imp.kind,mname,iname,i-me.imports_start,component); }
+                if actual.ty.limits.min < imp.table_type.limits.min { return -1, 0, false, import_mismatch(imp.kind,mname,iname,i-me.imports_start,component); }
                 if imp.table_type.limits.has_max && (!actual.ty.limits.has_max || actual.ty.limits.max > imp.table_type.limits.max) {
                     return -1, 0, false, import_mismatch(imp.kind,mname,iname,i-me.imports_start,component);
                 }
@@ -3851,15 +3840,12 @@ fn instantiate_prepare(eng: Engine&, s: Store&, mod_id: i64, cp: InstantiationCh
             let eaddr = store_inst_elem(s, inst_id, i as u32);
             let ei = s.elems[eaddr];
             let n: u64 = ei.len as u64;
-            if off > s.tables[taddr].cur_len || n > s.tables[taddr].cur_len - off {
+            let tlen = s.tables[taddr].ty.limits.min;
+            if off > tlen || n > tlen - off {
                 return -1, 0, false, wtype::err_trap(wtype::TrapCode.TableOutOfBounds, "table out of bounds");
             }
             if taddr < cp.tables && n != 0 { cp.exposed = true; }
-            var k: u64 = 0;
-            while k < n {
-                let _ = table_set(s, taddr, off + k, s.elem_vals[ei.start + (k as i64)]);
-                k += 1;
-            }
+            table_init_range(s,taddr,off,ei.start,ei.len);
             s.elems[eaddr].dropped = true;
         }
     }

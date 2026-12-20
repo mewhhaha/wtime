@@ -75,11 +75,25 @@ fn x64_init_tables(a: X64Asm&, m: const wdec::Module&, trap: i64) -> wtype::Erro
         }
         x64_mov_ri64(a, RDI, table_offset(m, el.table_idx) + offset * 8);
         x64_add_rr(a, true, RDI, RDX);
-        for i in el.items_len {
-            let value, ok = table_ref(m, m.elem_exprs[el.items_start + i]);
+        var i: i64 = 0;
+        while i < el.items_len {
+            let value, ok = table_ref(m,m.elem_exprs[el.items_start+i]);
             if !ok { return wtype::err_new(wtype::ErrorKind.DisabledFeature, "unsupported x64 element expression"); }
-            x64_mov_ri64(a, RAX, value);
-            a.code.push(0x48); a.code.push(0xab); // stosq
+            var end = i+1;
+            while end < el.items_len {
+                let v,valid = table_ref(m,m.elem_exprs[el.items_start+end]);
+                if !valid || v != value { break; }
+                end += 1;
+            }
+            x64_mov_ri64(a,RAX,value);
+            // Four stores cost as much as loading a count and using rep stosq.
+            if end-i >= 4 {
+                x64_mov_ri32(a,RCX,(end-i) as u32);
+                a.code.append([0xf3,0x48,0xab]);
+            } else {
+                for j in end-i { a.code.append([0x48,0xab]); }
+            }
+            i = end;
         }
     }
     return wtype::err_ok();

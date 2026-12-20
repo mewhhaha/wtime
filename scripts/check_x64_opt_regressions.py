@@ -355,6 +355,106 @@ def check_ecs_and_dce_and_compress(aot: str, conf: str, cli: str, tmp: Path) -> 
         run([str(exe)], expect=want_exit)
 
 
+def check_compact_initializers(aot: str, conf: str, tmp: Path) -> None:
+    targets = ["0"] * 8192
+    targets[7] = targets[-1] = "1"
+    sparse = " ".join(targets)
+    targets[1024:4096] = ["1"] * 3072
+    refs = ["$first"] * 4096
+    refs[17] = "$second"
+    # Odd edges, an unaligned destination, and a zero run overwriting live data.
+    data = b"abc" + b"ab" * 2048 + b"RGBA" * 1024 + bytes(range(248, 256)) * 512 + b"xyz"
+    payload = "".join(f"\\{b:02x}" for b in data)
+    zeros = "\\00" * 256
+    wasm = encode(conf, tmp, "compact", f"""(module
+      (type $t (func (result i32)))
+      (memory 1)
+      (data (i32.const 5) "{payload}")
+      (data (i32.const 256) "{zeros}")
+      (table 4096 funcref)
+      (func $first (type $t) i32.const 42)
+      (func $second (type $t) i32.const 9)
+      (elem (i32.const 0) {' '.join(refs)})
+      (func $lookup (export "lookup") (param i32) (result i32)
+        local.get 0 call_indirect (type $t))
+      (func $read (export "read") (param i32) (result i32) local.get 0 i32.load8_u)
+      (func (export "sparse") (param i32) (result i32)
+        block block local.get 0 br_table {sparse} 0 end
+          i32.const 1 return
+        end i32.const 42)
+      (func $pick (export "pick") (param i32) (result i32)
+        block block local.get 0 br_table {' '.join(targets)} 0 end
+          i32.const 1 return
+        end i32.const 42)
+      (func (export "_start") (result i32)
+        i32.const 8191 call $pick i32.const 42 i32.ne if unreachable end
+        i32.const 4104 call $read i32.const 82 i32.ne if unreachable end
+        i32.const 4095 call $lookup))""")
+    cmd = [aot, str(wasm), "--backend", "x64"]
+    plain = tmp / "compact.elf"
+    small = tmp / "compact-small.elf"
+    run([*cmd, "-o", str(plain)])
+    run([*cmd, "--compress", "-o", str(small)])
+    assert small.stat().st_size < plain.stat().st_size < 16384
+    for exe in (plain, small):
+        run([str(exe)], expect=42)
+    lib = tmp / "compact.so"
+    run([*cmd, "--cdylib", "-o", str(lib)])
+    assert lib.stat().st_size < 16384
+    for index in (0, 7, 18, 4095):
+        assert call_cdylib_i32(lib, "lookup", index) == (0, 42)
+    assert call_cdylib_i32(lib, "lookup", 17) == (0, 9)
+    for index in (7, 8191):
+        assert call_cdylib_i32(lib, "sparse", index) == (0, 42)
+    for index in (0, 8, 1024, 4095, 8192, -1):
+        assert call_cdylib_i32(lib, "sparse", index) == (0, 1)
+    for index in (7, 1024, 4095, 8191):
+        assert call_cdylib_i32(lib, "pick", index) == (0, 42)
+    for index in (0, 8, 1023, 4096, 8190, 8192, -1):
+        assert call_cdylib_i32(lib, "pick", index) == (0, 1)
+    image = bytearray(5) + data + bytes(1)
+    image[256:512] = bytes(256)
+    for edge in (5, 8, 256, 512, 4104, 8200, 12296, len(image) - 1):
+        for index in range(edge - 1, min(edge + 2, len(image))):
+            assert call_cdylib_i32(lib, "read", index) == (0, image[index])
+
+
+def check_backward_copies(aot: str, conf: str, tmp: Path) -> None:
+    # A one-byte shift requires each block to be loaded before it is stored.
+    # Keep vector data live across the copy and check both untouched edges.
+    data = "".join(f"\\{i:02x}" for i in range(160))
+    wasm = encode(conf, tmp, "backward", f"""(module
+      (type $t (func (result i32)))
+      (memory 1)
+      (data (i32.const 0) "{data}")
+      (func (export "copy") (param $n i32) (result i32) (local $i i32)
+        i32.const 0 v128.load
+        i32.const 1 i32.const 0 local.get $n memory.copy
+        i8x16.extract_lane_u 1 i32.const 1 i32.ne if unreachable end
+        i32.const 0 i32.load8_u if unreachable end
+        local.get $n i32.load8_u offset=1
+        local.get $n i32.const 1 i32.add i32.ne if unreachable end
+        block loop
+          local.get $i local.get $n i32.ge_u br_if 1
+          local.get $i i32.load8_u offset=1 local.get $i i32.ne if unreachable end
+          local.get $i i32.const 1 i32.add local.set $i br 0
+        end end local.get $i)
+      (table 6 funcref)
+      (func $a (type $t) i32.const 11)
+      (func $b (type $t) i32.const 22)
+      (elem (i32.const 0) $a $b $a $b $a $b)
+      (func (export "table") (param i32) (result i32)
+        i32.const 1 i32.const 0 i32.const 5 table.copy
+        local.get 0 call_indirect (type $t)))""")
+    for mode, flags in (("normal", []), ("guarded", ["--spectre-mitigations"])):
+        lib = tmp / f"backward-{mode}.so"
+        run([aot, str(wasm), "--backend", "x64", "--cdylib", *flags, "-o", str(lib)])
+        for n in (0, 1, 2, 15, 16, 17, 31, 32, 63, 64, 65, 79, 80, 81, 127, 128, 129):
+            assert call_cdylib_i32(lib, "copy", n) == (0, n), (mode, n)
+        for i, value in enumerate((11, 11, 22, 11, 22, 11)):
+            assert call_cdylib_i32(lib, "table", i) == (0, value), (mode, i)
+
+
 def main() -> int:
     build_dir = ROOT / "build"
     if len(sys.argv) > 1:
@@ -364,12 +464,14 @@ def main() -> int:
     cli = str(build_dir / "wtime-cli")
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
+        check_backward_copies(aot, conf, tmp)
+        check_compact_initializers(aot, conf, tmp)
         check_byte_hash(aot, conf, cli, tmp)
         check_word_hash(aot, conf, cli, tmp)
         check_byte_filter_fused(aot, conf, cli, tmp)
         check_gemm_and_heap(aot, conf, cli, tmp)
         check_ecs_and_dce_and_compress(aot, conf, cli, tmp)
-    print("x64 opt regressions passed (byte_hash, word_hash, fused_filter, gemm, heapsort, ecs, dce, compressed_elf)")
+    print("x64 opt regressions passed (backward copies, compact initializers, switches, byte_hash, word_hash, fused_filter, gemm, heapsort, ecs, dce, compressed_elf)")
     return 0
 
 

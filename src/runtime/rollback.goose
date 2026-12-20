@@ -46,18 +46,24 @@ fn retire_memories(s: Store&, cp: InstantiationCheckpoint) {
 
 fn retire_tables(s: Store&, cp: InstantiationCheckpoint) {
     if s.tables.len == cp.tables { return; }
-    for i in cp.tables..s.tables.len { s.total_table_elems -= s.tables[i].cur_len; }
+    for i in cp.tables..s.tables.len { s.total_table_elems -= s.tables[i].ty.limits.min; }
     s.tables.resize(cp.tables, TableInst {});
-    // A growing imported table moves into the newly allocated suffix.
-    // Copy it before releasing any of that suffix.
+    // A pre-existing table can extend across the checkpoint in place.
+    // Keep that prefix and gather any relocated imports after it.
+    var keep = cp.slots;
+    for t in s.tables {
+        if t.slots_start < cp.slots { keep = max(keep,t.slots_end); }
+    }
     var grown: wtype::RefVal[>..] = [];
     for i in cp.tables {
         let t = s.tables[i];
-        if t.slots_start < cp.slots || t.cur_len == 0 { continue; }
-        s.tables[i].slots_start = cp.slots + grown.len;
-        grown.append(s.table_slots[t.slots_start..t.slots_start + (t.cur_len as i64)]);
+        if t.slots_start < cp.slots || t.ty.limits.min == 0 { continue; }
+        s.tables[i].slots_start = keep + grown.len;
+        // Preserve the reservation across repeated failures of the same start.
+        grown.append(s.table_slots[t.slots_start..t.slots_end]);
+        s.tables[i].slots_end = keep + grown.len;
     }
-    s.table_slots.resize(cp.slots, wtype::RefVal {});
+    s.table_slots.resize(keep, wtype::RefVal {});
     s.table_slots.append(grown);
 }
 

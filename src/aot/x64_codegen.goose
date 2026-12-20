@@ -1805,7 +1805,7 @@ fn x64_compile_func_body(
                 }
                 a.code.append("\xf3\xaa"); // rep stosb
             } else if ins.a == ins.b {
-                // Same-memory copy preserves RSI and uses only RAX/RCX/RDX/RDI/R11.
+                // Same-memory copy preserves RSI and uses scratch GP and XMM registers.
                 x64_pop(a, RCX); // n
                 x64_pop(a, R11); // src
                 x64_pop(a, RDI); // dst
@@ -2498,6 +2498,15 @@ fn x64_init_drop_flags(a: X64Asm&, m: const wdec::Module&) {
 }
 
 
+fn x64_data_literal(a: X64Asm&, bytes: const u8[:], pic: bool, reload_count: bool) {
+    let ro = x64_add_rodata(a,bytes);
+    if pic { x64_lea_rip(a,RSI,2,ro); }
+    else { x64_mov_rodata_addr(a,RSI,ro); }
+    // The full length is still in RCX for an unsplit segment.
+    if reload_count { x64_mov_ri32(a,RCX,bytes.len as u32); }
+    a.code.append([0xf3,0xa4]); // rep movsb
+}
+
 fn x64_init_data(a: X64Asm&, m: const wdec::Module&, pic: bool, trap: i64) {
     for d in m.data {
         if d.mode != wdec::SegmentModeKind.Active { continue; }
@@ -2517,11 +2526,31 @@ fn x64_init_data(a: X64Asm&, m: const wdec::Module&, pic: bool, trap: i64) {
         x64_cmp_rr(a,true,RAX,if d.mem_idx == 0 { R13 } else { R10 });
         x64_jcc(a, CC_A, trap);
         if bytes.len == 0 { continue; }
-        let ro = x64_add_rodata(a, bytes);
-        if pic { x64_lea_rip(a, RSI, 2, ro); }
-        else { x64_mov_rodata_addr(a, RSI, ro); }
         x64_add_rr(a,true,RDI,if d.mem_idx == 0 { R12 } else { R9 });
-        a.code.append([0xf3,0xa4]); // rep movsb
+        // A repeated word also covers byte fills, UTF-16 pairs and RGBA pixels.
+        // Keep literal edges intact. Even zero runs must overwrite earlier segments.
+        var literal: i64 = 0;
+        var i: i64 = 0;
+        while i+128 <= bytes.len {
+            // Every qualifying run starting in the first 15 words must
+            // include both of the last two. Skip those starts on a mismatch.
+            if binary::u64le(bytes,i+112) != binary::u64le(bytes,i+120) {
+                i += 120;
+                continue;
+            }
+            let word = binary::u64le(bytes,i);
+            var end = i+8;
+            while end+8 <= bytes.len && binary::u64le(bytes,end) == word { end += 8; }
+            if end-i >= 128 {
+                if literal < i { x64_data_literal(a,bytes[literal..i],pic,true); }
+                x64_mov_ri64(a,RAX,word);
+                x64_mov_ri32(a,RCX,((end-i)/8) as u32);
+                a.code.append([0xf3,0x48,0xab]); // rep stosq
+                literal = end;
+            }
+            i = end;
+        }
+        if literal < bytes.len { x64_data_literal(a,bytes[literal..],pic,literal != 0); }
     }
 }
 
@@ -3444,7 +3473,10 @@ fn compile_x64_emit_all(
     // Compute rodata vaddr, patch all fixups, and emit final ELF64
     let dg_st = debug;
     let frame = if dg_st { guest_frames(dg_st,a.rodata) } else { -1 };
-    if a.compress && !dg_st && frame < 0 && a.tls_table < 0 && a.platform_call < 0 && (a.code.len as u64) >= 8192 {
+    // Also try modest data-heavy images without running LZMA over huge blobs for tiny programs.
+    let payload = a.code.len + a.rodata.len;
+    let try_compress = a.code.len >= 8192 || (payload >= 1536 && payload <= 65536);
+    if a.compress && try_compress && !dg_st && frame < 0 && a.tls_table < 0 && a.platform_call < 0 {
         let c_ro_vaddr = align_up(ELF_CODE_VADDR + (a.code.len as u64) + 64, 0x1000);
         let c_state: u64 = if a.signal_state { align_up(c_ro_vaddr + (a.rodata.len as u64), 0x1000) } else { 0 };
         x64_patch_fixups_pic(a, ELF_CODE_VADDR, c_ro_vaddr, c_state);

@@ -393,7 +393,7 @@ fn trace_store(s: Store&, cp: InstantiationCheckpoint, escaped: bool&, minor: bo
     for i in globals { provider(s.globals[i].val); }
     for i in tables {
         let t = s.tables[i];
-        for j in 0..t.cur_len as i64 { provider(wtype::val_ref(s.table_slots[t.slots_start + j])); }
+        for j in 0..t.ty.limits.min as i64 { provider(wtype::val_ref(s.table_slots[t.slots_start + j])); }
     }
     for i in elems {
         let e = s.elems[i];

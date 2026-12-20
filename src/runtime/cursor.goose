@@ -164,8 +164,8 @@ fn observe_state(eng: const Engine&, s: Store&, state: const MaterializedState&,
     // Reference numbering follows the Rust observer's traversal order.
     for i in min(s.tables.len,8) {
         let t = s.tables[i];
-        if t.cur_len > 64 { h.truncated = true; }
-        let n = min(t.cur_len,64) as i64;
+        if t.ty.limits.min > 64 { h.truncated = true; }
+        let n = min(t.ty.limits.min,64) as i64;
         s.snapshot_table_prefix_lengths.push(n);
         for j in n {
             let e = diagnostic_value(s,ids,wtype::val_ref(s.table_slots[t.slots_start+j]),s.snapshot_table_prefixes);

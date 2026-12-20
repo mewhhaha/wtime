@@ -246,7 +246,33 @@ fn interleaved() {
     print("dense demotion, sparse growth, overlapping copies and rollback passed");
 }
 
+fn read_ranges() {
+    var s = wrt::Store {};
+    let flat,e = wrt::mem_alloc(s,wtype::MemoryType {limits: wtype::Limits {min: 3,..},..});
+    ok(e);
+    let other = sparse(s,3*PAGE);
+    for id in [flat,other] {
+        let start = PAGE-8;
+        ok(wrt::mem_write_slice(s,id,start,"abcdefghijklmnop"));
+        for offset in 4 {
+            for n in 13 {
+                var out: u8[>..] = [99];
+                ok(wrt::mem_read_slice(s,id,start+(offset as u64),n as u64,out));
+                assert(out.len == n+1 && out[0] == 99);
+                for i in n { assert(out[i+1] == (97+offset+i) as u8); }
+            }
+        }
+        let pages = s.mem_pages.len;
+        check(s,id,2*PAGE-1,[0,0,0,0,0]);
+        check(s,id,3*PAGE,[]);
+        var out: u8[>..] = [7];
+        let err = wrt::mem_read_slice(s,id,3*PAGE-1,2,out);
+        assert(!wtype::err_is_ok(err) && out.len == 1 && s.mem_pages.len == pages);
+    }
+}
+
 fn main() {
+    read_ranges();
     edges();
     spanning();
     bulk_spans();

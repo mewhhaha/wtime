@@ -831,8 +831,34 @@ fn x64_cmovcc(a: X64Asm&, w64: bool, cc: u8, dst: u8, src: u8) {
     x64_modrm_reg(a, dst, src);
 }
 
-// PIC O(1) jump table indexed by EAX; emits relative i32 offsets from each slot.
+// Use equality tests for sparse exceptions or unsigned upper bounds for
+// consecutive ranges. Dense switches and wide selectors keep the jump table.
 fn x64_emit_br_table_pic(a: X64Asm&, targets: const i64[:], def_lbl: i64, spectre: bool, store: bool = false, wide: bool = false) {
+    if targets.len >= 128 && !wide {
+        var runs: i64 = 1;
+        var exceptions: i64 = 0;
+        for t,i in targets {
+            if i > 0 && t != targets[i-1] { runs += 1; }
+            if t != def_lbl { exceptions += 1; }
+            if min(runs,exceptions) > 16 { break; }
+        }
+        if min(runs,exceptions) <= 16 {
+            for t,i in targets {
+                var cc = CC_E;
+                if exceptions <= runs {
+                    if t == def_lbl { continue; }
+                } else {
+                    if i+1 < targets.len && targets[i+1] == t { continue; }
+                    if i+1 == targets.len && t == def_lbl { break; }
+                    cc = CC_BE;
+                }
+                x64_cmp_ri(a,false,RAX,i as i32);
+                x64_jcc(a,cc,t);
+            }
+            x64_jmp(a,def_lbl);
+            return;
+        }
+    }
     let tbl_lbl = if store { -1 } else { x64_new_label(a) };
     x64_cmp_ri(a, wide, RAX, targets.len as! i32);
     x64_jcc(a, CC_AE, def_lbl);
@@ -1519,6 +1545,21 @@ fn x64_patch_fixups(a: X64Asm&, rodata_vaddr: u64) {
     x64_patch_fixups_pic(a, 0, rodata_vaddr, 0);
 }
 
+// Copy a checked rightward overlap from the end. Each load precedes its
+// store even for a one-byte shift. RCX counts bytes, XMM0 is scratch.
+fn x64_backward_blocks(a: X64Asm&, src: u8) {
+    let copy16 = x64_new_label(a);
+    let check = x64_new_label(a);
+    x64_jmp(a,check);
+    x64_bind(a,copy16);
+    x64_movdqu_idx_d(a,0,src,RCX,0);
+    x64_movdqu_store_idx_d(a,RDI,RCX,0,0);
+    x64_bind(a,check);
+    x64_sub_ri(a,true,RCX,16);
+    x64_jcc(a,CC_AE,copy16);
+    x64_add_ri(a,true,RCX,16); // Restore the 0..15 byte prefix after underflow.
+}
+
 // RSI and RDI are checked source and destination pointers. RCX is the
 // byte count. Use addresses so distinct imports of one table can alias.
 fn x64_memmove(a: X64Asm&) {
@@ -1529,11 +1570,15 @@ fn x64_memmove(a: X64Asm&) {
     x64_jcc(a,CC_BE,forward);
     x64_cmp_rr(a,true,RAX,RCX);
     x64_jcc(a,CC_AE,forward);
-    x64_add_rr(a,true,RSI,RCX);
-    x64_add_rr(a,true,RDI,RCX);
-    x64_sub_ri(a,true,RSI,1);
-    x64_sub_ri(a,true,RDI,1);
-    a.code.append("\xfd\xf3\xa4\xfc"); // std; rep movsb; cld
+    x64_backward_blocks(a,RSI);
+    x64_test_rr(a,true,RCX,RCX);
+    x64_jcc(a,CC_E,done);
+    let prefix = x64_new_label(a);
+    x64_bind(a,prefix);
+    x64_sub_ri(a,true,RCX,1);
+    x64_load_idx8_zx(a,RAX,RSI,RCX);
+    x64_store_idx8(a,RDI,RCX,RAX);
+    x64_jcc(a,CC_NE,prefix);
     x64_jmp(a,done);
     x64_bind(a,forward);
     a.code.append("\xf3\xa4");

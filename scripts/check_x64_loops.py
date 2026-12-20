@@ -207,6 +207,56 @@ def check_packed_loop(args, root, driver):
             assert f"rc=0 tr=0 res={expected:08x}" in row, row
 
 
+def check_post_scans(args, root, driver):
+    # The single-byte loop tests after advancing. Clang -O2 also groups
+    # four adjacent terms, with a different addition order for plain sums.
+    widths = [*range(132), 255, 256, 257, 65532, 65535, 65536, 65537]
+    commands = "".join(f"run {n:x}\n" for n in widths)
+    cases = [
+        ([0], [], True),
+        ([0], [10], True),
+        ([3, 2, 1, 0], [], True),
+        ([0, 1, 2, 3], [10] * 4, True),
+        ([0, 1, 1, 3], [], False),
+        ([0, 1, 2, 3], [10, 10, 9, 10], False),
+    ]
+    for offsets, needles, eligible in cases:
+        expr = "(local.get $sum)"
+        for i, offset in enumerate(offsets):
+            term = f"(i32.load8_u (i32.add (local.get $i) (i32.const {offset})))"
+            if needles:
+                term = f"(i32.eq {term} (i32.const {needles[i]}))"
+            expr = f"(i32.add {expr} {term})"
+        test = "(i32.lt_u (local.tee $i (i32.add (local.get $i) (i32.const 1))) (local.get $n))"
+        if len(offsets) == 4:
+            test = "(i32.ne (local.get $n) (local.tee $i (i32.add (local.get $i) (i32.const 4))))"
+        wat = root / "scan.wat"
+        wasm = root / "scan.wasm"
+        wat.write_text(f"""(module (memory (export "memory") 1)
+          (func (export "run") (param $n i32) (result i32) (local $i i32) (local $sum i32)
+            (memory.fill (i32.const 0) (i32.const 10) (i32.const 65536))
+            (i32.store (i32.const 0) (i32.const 0x01020304))
+            (local.set $sum (i32.const -17))
+            (loop (local.set $sum {expr}) (br_if 0 {test}))
+            (i32.xor (local.get $i) (local.get $sum))))""")
+        subprocess.run(["wat2wasm", wat, "-o", wasm], check=True)
+        for cpu in ("generic", "native", "x86-64-v3", "x86-64-v4"):
+            library = root / f"scan-{cpu}.so"
+            subprocess.run([args.compiler, wasm, "--backend", "x64", "--cdylib",
+                            "--target-cpu", cpu, "-o", library], check=True)
+            asm = subprocess.check_output(["objdump", "-d", library], text=True)
+            if cpu != "native":
+                vector = eligible and cpu != "generic"
+                assert ("vpsadbw" in asm) == vector, (cpu, offsets, needles)
+                assert ("vpcmpeqb" in asm) == (vector and bool(needles)), (cpu, offsets, needles)
+            if cpu == "generic":
+                expected = run_driver(driver, library, commands)
+                assert len(expected) == len(widths)
+            elif cpu == "native":
+                assert run_driver(driver, library, commands) == expected, (offsets, needles)
+    print(f"Matched {len(widths)*len(cases)} post-tested scans, scalar tails and traps")
+
+
 def check_loop_stride(args, root, driver):
     # Four live accumulators leave one register for the single-use stride.
     # A rare call forces all five values to survive across the call.
@@ -1192,6 +1242,7 @@ def check(args, root):
     check_heap(args, root, driver)
     check_axpy(args, root, driver)
     check_loop_stride(args, root, driver)
+    check_post_scans(args, root, driver)
     widths = [*range(132), 255, 256, 257, 1024, 4096, 4097, 65536]
     commands = ''.join(f'run {n:x}\n' for n in widths)
     cases = [(0, 4096, 0, 3), (9, 400, 7, 2), (400, 7, 1, 7),

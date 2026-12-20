@@ -277,6 +277,26 @@ uses CPUID and OS vector state. These operations are private to the host.
 
 For numeric host imports such as Goosew memory64 buffers, use [typed x64 callbacks](wtime-aot/x64-abi.md#typed-host-callbacks-on-linux-x64) with `--backend x64 --cdylib --typed-callbacks`.
 
+On x64 with AVX2, the [byte loop optimizer](../src/aot/x64_byte_loops.goose)
+can sum bytes or count matches for a constant byte in groups of 32.
+It recognizes loops that test the limit after each byte and Clang's
+four-byte unrolling. The four loads must cover adjacent bytes exactly once,
+and the loop must reach its limit in steps of four. The compiler leaves
+the final iteration to the original loop so the exit test still runs on
+exact vector multiples. The [loop tests](../scripts/check_x64_loops.py)
+compare native and generic builds at vector boundaries and on traps.
+
+The x64 compiler emits repeated stores for long runs of identical eight-byte
+words in active data segments and repeated references in element segments.
+It checks each segment before writing and preserves initialization order,
+including zero runs that overwrite earlier data. Large `br_table` switches
+use direct comparisons when at most 16 exceptions or ranges suffice.
+
+For overlapping copies that shift data to higher addresses, the x64
+backend loads each 16-byte block before writing it and works from the end
+toward the start. The same loop handles memory, table and array copies.
+Any remaining bytes at the start stay within the checked range.
+
 For a smaller standalone Linux x64 executable, add `--compress` to a direct
 compile. For example, run `build/wtime-aot build/hello.wasm --backend x64 --compress -o build/hello`.
 The compiler packs native code and read-only data with LZMA. Each launch
@@ -285,8 +305,10 @@ startup take longer and peak memory can rise. Keep compression off for tools
 that run frequently, including the compiler itself.
 
 `--opt-size` selects smaller instructions and can be used alone or with
-`--compress`. Code under 8 KiB and outputs with no clear size saving stay
-uncompressed. Cached builds, shared libraries, debug info, profile generation
+`--compress`. The compiler tries compression for at least 8 KiB of code or
+1.5–64 KiB of combined code and constants. It keeps the ordinary executable
+if that file is as small or smaller, including page padding and constants
+packed in the header. Cached builds, shared libraries, debug info, profile generation
 and profile use do not support compression.
 
 ```sh
@@ -406,6 +428,21 @@ following [the systemd client](https://github.com/systemd/systemd/blob/main/src/
 Other providers are treated as unavailable. No native NSS plugins are loaded.
 
 DNS uses connected UDP and retries a matching truncated response over TCP to the same server. Both address families and their retries share one second per nameserver, with at most three nameservers and 32 addresses. The loopback test checks the TCP query, split and incomplete responses, a stalled length prefix, and a mismatched UDP question. The last `search` or `domain` directive in `/etc/resolv.conf` supplies up to 32 suffixes. The resolver tries the bare name first when it contains at least `ndots` dots (default 1, capped at 15). A trailing dot always suppresses expansion. Negative answers advance to the next candidate. The entire lookup shares a three-second cap and any earlier caller deadline. The loopback fixture checks the order of ten candidates, including the fallback after two negative suffixes.
+
+### Interpreter bulk operations
+
+Reads from private sparse memory look up each page once. Missing pages
+supply zeros without allocating storage. Flat memory reads use aligned
+words between the first and last partial words. Shared and mapped memory
+keep their existing access paths.
+
+The interpreter checks both ranges before copying table entries, including
+overlapping entries reached through different imports. The last table in
+storage grows in place. When a table must move, the runtime reserves up to
+twice its old length so tables that grow in turn can reuse storage. Only
+live slots count toward the guest limit or keep objects alive. Each grow
+uses its own initializer, including when it occupies reserved slots.
+Rollback preserves the growth and reservations of imported tables.
 
 ### Runner fuel and deadlines
 
