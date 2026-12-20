@@ -62,7 +62,7 @@ fn byte_page(s: Store&, pos: i64) -> i64 {
     var offset = s.byte_data.len;
     if s.byte_free.len > 0 {
         offset = s.byte_free.pop();
-        for j in BYTE_PAGE { s.byte_data[offset+j] = 0; }
+        fill_span(s.byte_data[offset..offset+BYTE_PAGE],0);
     } else { s.byte_data.resize(offset+BYTE_PAGE,0); }
     s.byte_pages[pos] = offset;
     return offset;
@@ -82,7 +82,7 @@ fn reclaim_inactive_gc_space(s: Store&) {
         if pos < 0 { continue; }
         let base = i*BYTE_PAGE;
         if base != next {
-            for j in BYTE_PAGE { s.byte_data[next+j] = s.byte_data[base+j]; }
+            s.byte_data[next..next+BYTE_PAGE].move_from(s.byte_data[base..base+BYTE_PAGE]);
             s.byte_pages[pos] = next;
         }
         next += BYTE_PAGE;

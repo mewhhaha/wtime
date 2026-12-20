@@ -1874,6 +1874,10 @@ fn store_define_link(s: Store&, mod_name: const u8[:], item_name: const u8[:], v
             return;
         }
     }
+    append_link(s, mod_name, item_name, val);
+}
+
+fn append_link(s: Store&, mod_name: const u8[:], item_name: const u8[:], val: ExternVal) {
     let ms = s.link_bytes.len;
     s.link_bytes.append(mod_name);
     let ns = s.link_bytes.len;
@@ -1992,11 +1996,20 @@ fn store_instance_export(s: const Store&, inst_id: i64, name: const u8[:]) -> Ex
 
 fn store_register_instance(s: Store&, inst_id: i64, as_name: const u8[:]) {
     let inst = s.instances[inst_id];
+    // Validation guarantees unique export names. Only an existing
+    // namespace can require replacing an earlier definition.
+    var existing = false;
+    for link in s.links {
+        if link.scope == s.scope && s.link_bytes[link.mod_start..link.mod_start+link.mod_len] == as_name {
+            existing = true;
+            break;
+        }
+    }
     for i in inst.exports_start..inst.exports_start + inst.exports_len {
         let ex = s.inst_exports[i];
-        var nm: u8[>..] = [];
-        nm.append(s.name_bytes[ex.name_start..ex.name_start + ex.name_len]);
-        store_define_link(s, as_name, nm, ex.val);
+        let name = s.name_bytes[ex.name_start..ex.name_start + ex.name_len];
+        if existing { store_define_link(s, as_name, name, ex.val); }
+        else { append_link(s, as_name, name, ex.val); }
     }
 }
 

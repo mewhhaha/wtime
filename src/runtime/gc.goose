@@ -553,7 +553,11 @@ fn gc_copy_fields(s: Store&, src: wtype::RefVal, from: i64, end: i64,
         return wtype::err_trap(wtype::TrapCode.Other, "out of bounds array access");
     }
     let n = end - from;
-    if dst.idx == src.idx && to > from {
+    if x.byte_handle == 0 && y.byte_handle == 0 {
+        let start = x.fields_start + from;
+        let dest = y.fields_start + to;
+        s.gc_vals[dest..dest+n].move_from(s.gc_vals[start..start+n]);
+    } else if dst.idx == src.idx && to > from {
         var i = n;
         while i > 0 {
             i -= 1;

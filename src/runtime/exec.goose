@@ -2294,6 +2294,9 @@ fn exec_gc(eng: Engine&, s: Store&, fi_idx: i64, ins: wdec::Instruction) -> wtyp
             let obj = s.gc_objs[rv.idx];
             if d > obj.fields_len || n > obj.fields_len - d {
                 step_err = array_bounds_trap();
+            } else if obj.byte_handle == 0 {
+                let start = obj.fields_start+d;
+                fill_span(s.gc_vals[start..start+n],val);
             } else {
                 for k in 0..n { array_write(s,obj,d+k,val); }
             }
@@ -3773,7 +3776,15 @@ fn instantiate_prepare(eng: Engine&, s: Store&, mod_id: i64, cp: InstantiationCh
         let el = eng.pool.elements[me.elements_start + i];
         let vstart = s.elem_vals.len;
         for j in el.items_start..el.items_start + el.items_len {
-            let v, ev = eval_const_expr(eng, s, mod_id, inst_id, eng.pool.elem_exprs[j]);
+            let expr = eng.pool.elem_exprs[j];
+            if expr.len == 2 && eng.pool.insns[expr.start].opcode == 0xd2 {
+                record_opcode(s,0xd2);
+                record_opcode(s,0x0b);
+                let addr = store_inst_func(s,inst_id,eng.pool.insns[expr.start].a);
+                s.elem_vals.push(store_func_ref(s,addr));
+                continue;
+            }
+            let v, ev = eval_const_expr(eng,s,mod_id,inst_id,expr);
             if !wtype::err_is_ok(ev) { return -1, 0, false, ev; }
             s.elem_vals.push(v.ref_val);
         }

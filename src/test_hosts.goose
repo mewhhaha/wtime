@@ -1313,6 +1313,19 @@ fn packed_storage() {
     }
     fn close() { check(succeeded(wrt::close_roots(s,scope)),"close packed scope"); }
     check(succeeded(wrt::set_host_nursery(s,1024*1024)),"packed nursery");
+    // A nonzero byte at the end of one page, a hole, and a padded tail.
+    var input: u8[>..] = [];
+    input.resize(8195,0);
+    input[4095] = 17;
+    input[8194] = 42;
+    let packed,loaded = wrt::scope_i8_array(eng,s,scope,layout,input,true);
+    check(succeeded(loaded) && s.byte_data.len == 8192,"skip untouched middle page");
+    input.resize(8200,0);
+    var output: u8[>..] = [];
+    output.resize(input.len,0xff);
+    check(succeeded(wrt::copy_to_i8_slice(eng,s,packed,output)) && output == input,"sparse padded copy");
+    close();
+    check_gc(s);
     let n: i64 = 2147483664;
     let big = alloc(n,0);
     let before = raw(big);

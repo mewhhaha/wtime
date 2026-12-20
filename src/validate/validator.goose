@@ -2320,6 +2320,43 @@ fn mark_const_expr_refs(m: const wdec::Module&, expr: wdec::ExprSpan, declared: 
     }
 }
 
+// Keep the module in declaration order. Breaking ties by source position
+// puts each repeated name after its first declaration.
+fn order_exports(m: const wdec::Module&, bytes: const u8[:], order: u32[>..]&) {
+    for i in m.exports.len { order.push(i as u32); }
+    sort(order) { a,b =>
+        let x = m.exports[a].name;
+        let y = m.exports[b].name;
+        let cmp = compare(bytes[x.start..x.end], bytes[y.start..y.end]);
+        cmp < 0 || (cmp == 0 && a < b)
+    };
+}
+
+// Keep diagnostics in declaration order, even when an invalid export
+// index precedes the first repeated name. Small lists need no scratch.
+fn first_duplicate_export(m: const wdec::Module&, bytes: const u8[:]) -> i64 {
+    fn name(i: i64) -> const u8[:] {
+        let span = m.exports[i].name;
+        return bytes[span.start..span.end];
+    }
+    let count = m.exports.len;
+    if count <= 16 {
+        for i in count {
+            let current = name(i);
+            for j in i { if name(j) == current { return i; } }
+        }
+        return count;
+    }
+
+    var order: u32[>..] = [];
+    order_exports(m, bytes, order);
+    var first = count;
+    for i in 1..count {
+        if name(order[i-1]) == name(order[i]) { first = min(first,order[i] as i64); }
+    }
+    return first;
+}
+
 fn validate_module_sections(
     m: const wdec::Module&,
     features: const wtype::FeatureSet&,
@@ -2461,13 +2498,10 @@ fn validate_module_sections(
     }
 
     // Validate exports (unique names + valid indices)
-    for i in m.exports.len {
-        let exp = m.exports[i];
-        let name_i = bytes[exp.name.start..exp.name.end];
-        for j in 0..i {
-            if name_i == bytes[m.exports[j].name.start..m.exports[j].name.end] {
-                return wtype::err_new(wtype::ErrorKind.Validation, "duplicate export");
-            }
+    let duplicate = first_duplicate_export(m, bytes);
+    for exp,i in m.exports {
+        if i == duplicate {
+            return wtype::err_new(wtype::ErrorKind.Validation, "duplicate export");
         }
         match exp.kind {
             Func => { if exp.index >= total_funcs { return wtype::err_new(wtype::ErrorKind.Validation, "export index out of bounds"); } },

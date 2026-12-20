@@ -192,37 +192,8 @@ fn run_metadata(cfg: wtype::Config, cmd: const u8[:], raw: const u8[:]) {
         }
         exit(0);
     }
-    // exports (sorted lexicographically)
-    var order: i64[>..] = [];
-    for i in m.exports.len { order.push(i); }
-    // Insertion sort by name bytes
-    for i in 1..order.len {
-        let key = order[i];
-        let kname = raw[m.exports[key].name.start..m.exports[key].name.end];
-        var j = i - 1;
-        while j >= 0 {
-            let jname = raw[m.exports[order[j]].name.start..m.exports[order[j]].name.end];
-            // Bytewise comparison
-            var less = false;
-            let min_l = if kname.len < jname.len { kname.len } else { jname.len };
-            var decided = false;
-            for c in 0..min_l {
-                if kname[c] != jname[c] {
-                    less = kname[c] < jname[c];
-                    decided = true;
-                    break;
-                }
-            }
-            if !decided { less = kname.len < jname.len; }
-            if less {
-                order[j + 1] = order[j];
-                j -= 1;
-            } else {
-                break;
-            }
-        }
-        order[j + 1] = key;
-    }
+    var order: u32[>..] = [];
+    wval::order_exports(m, raw, order);
     var out: u8[>..] = [];
     for idx_e in order {
         let ex = m.exports[idx_e];

@@ -1,11 +1,11 @@
-// Load the native Store before the component graph to bound goosew v2026.6-2 stack use.
+// Resolve the runtime before the native machine and component graph to bound goosew stack use.
+import runtime.exec;
+import runtime.store;
 import wasi.store_machine;
 import std;
 import os;
 import types.features;
 import decode.module;
-import runtime.store;
-import runtime.exec;
 import component.linker;
 import component.resource;
 import component.canonical;

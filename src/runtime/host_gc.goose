@@ -218,7 +218,7 @@ fn scope_i8_fill(eng: const Engine&, s: Store&, scope: RootScope&, layout: GcLay
     if materialize {
         for j in count {
             let base = byte_page(s,at+j);
-            if fill != 0 { for k in BYTE_PAGE { s.byte_data[base+k] = fill; } }
+            if fill != 0 { fill_span(s.byte_data[base..base+BYTE_PAGE],fill); }
         }
     }
     let token,e = gc_root(s,r);
@@ -236,7 +236,19 @@ fn scope_i8_array(eng: const Engine&, s: Store&, scope: RootScope&, layout: GcLa
     if !wtype::err_is_ok(e) { return token,e; }
     let obj,read = rooted_object(eng,s,token);
     if !wtype::err_is_ok(read) { return RootToken {},read; }
-    for b,i in bytes { array_write(s,obj,i,wtype::val_u32(b)); }
+    for j in byte_page_count(bytes.len) {
+        let start = j*BYTE_PAGE;
+        let count = min(bytes.len-start,BYTE_PAGE);
+        let pos = obj.fields_start+j;
+        // Untouched pages read as zero without occupying backing storage.
+        if s.byte_pages[pos] < 0 {
+            var k: i64 = 0;
+            while k < count && bytes[start+k] == 0 { k += 1; }
+            if k == count { continue; }
+        }
+        let base = byte_page(s,pos);
+        s.byte_data[base..base+count].move_from(bytes[start..start+count]);
+    }
     return token,e;
 }
 
@@ -272,8 +284,9 @@ fn copy_to_i8_slice(eng: const Engine&, s: const Store&, token: RootToken, dst: 
     for j in byte_page_count(dst.len) {
         let start = j*BYTE_PAGE;
         let base = s.byte_pages[obj.fields_start+j];
-        let count = if dst.len-start < BYTE_PAGE { dst.len-start } else { BYTE_PAGE };
-        for k in count { dst[start+k] = if base < 0 { 0 } else { s.byte_data[base+k] }; }
+        let count = min(dst.len-start,BYTE_PAGE);
+        if base < 0 { fill_span(dst[start..start+count],0); }
+        else { dst[start..start+count].move_from(s.byte_data[base..base+count]); }
     }
     return wtype::err_ok();
 }
