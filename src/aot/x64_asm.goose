@@ -41,6 +41,7 @@ let CC_G: u8 = 0xF;
 struct X64Fixup {
     pos: i64 = 0,       // offset of rel32 or imm64 to patch
     label: i64 = 0,     // label index (kind 0/4/5), rodata offset (kind 1/2), or bss offset (kind 3)
+    // Kinds 6 and 7 mark conditional and unconditional branches until compaction.
     kind: u8 = 0,       // 0 = rel32 code label, 1 = imm64 rodata, 2 = rip-rel32 rodata, 3 = rip-rel32 bss, 4 = inline table, 5 = Store table
 }
 
@@ -57,6 +58,7 @@ struct X64Block {
     end_lbl: i64 = 0,
     arity: i64 = 0,
     is_loop: bool = false,
+    save_height: bool = true,
     outer_handler: i64 = -1,
     res_mode: u8 = 0, // 0=stack [RSP], 1=scalar in RAX, 2=v128 in XMM0
     has_else_cache: bool = false,
@@ -117,6 +119,14 @@ struct X64NumericLeaf {
     preserves_high_xmm: bool = false,
 }
 
+struct X64Branch {
+    fixup: i64,
+    pos: i64,
+    target: i64,
+    saved: i64,
+    short: bool = false,
+}
+
 root struct X64Asm {
     stable_pairs: bool[>..] = [],
     checked_leaves: bool[>..] = [],
@@ -127,10 +137,26 @@ root struct X64Asm {
     windows_abi: bool = false,
     tls_table: i64 = -1,
     isa: i32 = 2,
+    grow_helper: i64 = -1,
+    grow_used: bool = false,
+    small: bool = false,
+    relax_store: bool = false,
+    relax_branches: bool = false,
+    rx_fixup_start: i64 = -1,
+    rx_bounds_lbl: i64 = -1,
+    rx_island_lbl: i64 = -1,
+    rx_island_pos: i64 = -1,
+    branches: X64Branch[>..] = [],
+    rx_prefix: i64[>..] = [],
+    last_push_end: i64 = -1,
+    last_push_len: u8 = 0,
+    last_push_reg: u8 = 0,
+    last_label_end: i64 = -1,
     // Preserve rel32 fixups when an incremental body branches into
     // another body or a shared stub. Local short jumps can move intact.
     first_local_label: i64 = 0,
     scrub_library: bool = false,
+    integer_library: bool = false,
     direct_exports: bool = false,
     outlining: bool = false,
     leaf_instructions: X64LeafInstruction[>..] = [],
@@ -203,10 +229,12 @@ fn x64_new_label(a: X64Asm&) -> i64 {
 
 fn x64_bind(a: X64Asm&, lbl: i64) {
     a.labels[lbl] = a.code.len;
+    a.last_label_end = a.code.len;
 }
 
 // Pad with canonical multi-byte NOPs so next instruction starts at a 16-byte boundary.
 fn x64_align16(a: X64Asm&) {
+    if a.small { return; }
     let rem = (16 - (a.code.len & 15)) & 15;
     if rem == 0 { return; }
     var left = rem;
@@ -304,11 +332,23 @@ fn x64_modrm_sib_disp(a: X64Asm&, reg: u8, base: u8, idx: u8, disp: i32, scale: 
 }
 
 fn x64_push(a: X64Asm&, r: u8) {
+    let start = a.code.len;
     if (r & 8) != 0 { a.code.push(0x41); }
     a.code.push(0x50 | (r & 7));
+    a.last_push_end = a.code.len;
+    a.last_push_len = (a.code.len - start) as u8;
+    a.last_push_reg = r;
 }
 
 fn x64_pop(a: X64Asm&, r: u8) {
+    if !a.recording_layout && !a.splitting && !a.outlining && !a.debug_info
+        && a.last_push_end == a.code.len && a.last_label_end < a.code.len
+        && a.last_push_reg == r && a.code.len >= (a.last_push_len as i64) {
+        let _ = a.code.pop();
+        if a.last_push_len == 2 { let _ = a.code.pop(); }
+        a.last_push_end = -1;
+        return;
+    }
     if (r & 8) != 0 { a.code.push(0x41); }
     a.code.push(0x58 | (r & 7));
 }
@@ -390,9 +430,20 @@ fn x64_xchg_rr(a: X64Asm&, r1: u8, r2: u8) {
 
 fn x64_mov_ri64(a: X64Asm&, dst: u8, imm: u64) {
     let start = a.code.len;
-    x64_rex(a, true, 0, 0, dst);
-    a.code.push(0xB8 | (dst & 7));
-    binary::write_u64le(a.code, imm);
+    if imm <= 0xFFFFFFFF {
+        x64_rex(a, false, 0, 0, dst);
+        a.code.push(0xB8 | (dst & 7));
+        binary::write_u32le(a.code, imm as! u32);
+    } else if ((imm as! i32) as i64 as! u64) == imm {
+        x64_rex(a, true, 0, 0, dst);
+        a.code.push(0xC7);
+        x64_modrm_reg(a, 0, dst);
+        binary::write_i32le(a.code, imm as! i32);
+    } else {
+        x64_rex(a, true, 0, 0, dst);
+        a.code.push(0xB8 | (dst & 7));
+        binary::write_u64le(a.code, imm);
+    }
     if a.outlining && dst != RSP { a.leaf_instructions.push(X64LeafInstruction { start: start,end: a.code.len, .. }); }
 }
 
@@ -407,13 +458,8 @@ fn x64_mov_ri32(a: X64Asm&, dst: u8, imm: u32) {
 fn x64_mov_ri_opt(a: X64Asm&, w64: bool, dst: u8, imm: u64) {
     if imm == 0 {
         x64_xor_rr(a, false, dst, dst);
-    } else if !w64 || imm <= 0xFFFFFFFF {
+    } else if !w64 {
         x64_mov_ri32(a, dst, imm as! u32);
-    } else if ((imm as! i32) as i64 as! u64) == imm {
-        x64_rex(a, true, 0, 0, dst);
-        a.code.push(0xC7);
-        x64_modrm_reg(a, 0, dst);
-        binary::write_i32le(a.code, imm as! i32);
     } else {
         x64_mov_ri64(a, dst, imm);
     }
@@ -444,12 +490,7 @@ fn x64_cmp_mi8(a: X64Asm&, w64: bool, base: u8, disp: i32, imm: i8) {
 }
 
 fn x64_mov_rodata_addr(a: X64Asm&, dst: u8, ro_off: i64) {
-    if a.object { x64_lea_rip(a,dst,2,ro_off); return; }
-    if a.platform_call >= 0 { x64_lea_rip(a,dst,2,ro_off); return; }
-    x64_rex(a, true, 0, 0, dst);
-    a.code.push(0xB8 | (dst & 7));
-    a.fixups.push(X64Fixup { pos: a.code.len, label: ro_off, kind: 1 });
-    binary::write_u64le(a.code, 0);
+    x64_lea_rip(a, dst, 2, ro_off);
 }
 
 fn x64_lea_rip(a: X64Asm&, dst: u8, kind: u8, off: i64) {
@@ -990,6 +1031,12 @@ fn x64_bsf(a: X64Asm&, w64: bool, dst: u8, src: u8) {
 
 // Jumps & calls
 fn x64_jmp(a: X64Asm&, lbl: i64) {
+    if a.relax_branches {
+        a.code.push(0xE9);
+        a.fixups.push(X64Fixup { pos: a.code.len, label: lbl, kind: 7 });
+        binary::write_i32le(a.code, 0);
+        return;
+    }
     if !a.recording_layout && !a.splitting && !a.outlining && lbl >= a.first_local_label && lbl < a.labels.len && a.labels[lbl] >= 0 {
         let d = a.labels[lbl] - (a.code.len + 2);
         if d >= -128 && d <= 127 {
@@ -1010,6 +1057,17 @@ fn x64_jmp_rel32(a: X64Asm&, lbl: i64) {
 }
 
 fn x64_jcc(a: X64Asm&, cc: u8, lbl: i64) {
+    if a.relax_branches {
+        var target = lbl;
+        if lbl == a.rx_bounds_lbl && a.rx_island_lbl >= 0 && (a.code.len - a.rx_island_pos) <= 124 {
+            target = a.rx_island_lbl;
+        }
+        a.code.push(0x0F);
+        a.code.push(0x80 | cc);
+        a.fixups.push(X64Fixup { pos: a.code.len, label: target, kind: 6 });
+        binary::write_i32le(a.code, 0);
+        return;
+    }
     if !a.recording_layout && !a.splitting && !a.outlining && lbl >= a.first_local_label && lbl < a.labels.len && a.labels[lbl] >= 0 {
         let d = a.labels[lbl] - (a.code.len + 2);
         if d >= -128 && d <= 127 {
@@ -1022,6 +1080,141 @@ fn x64_jcc(a: X64Asm&, cc: u8, lbl: i64) {
     a.code.push(0x80 | cc);
     a.fixups.push(X64Fixup { pos: a.code.len, label: lbl, kind: 0 });
     binary::write_i32le(a.code, 0);
+}
+
+// Emit a dead-zone `jmp traps.bounds` trampoline if >= 2 nearby branches target traps.bounds.
+// Must ONLY be called immediately after an unconditional ret/jmp.
+fn x64_flush_bounds_island(a: X64Asm&) {
+    if !a.relax_branches || a.rx_bounds_lbl < 0 || a.rx_fixup_start < 0 { return; }
+    let here = a.code.len;
+    let blbl = a.rx_bounds_lbl;
+    var count: i64 = 0;
+    var fi = a.fixups.len - 1;
+    while fi >= a.rx_fixup_start {
+        let fx = a.fixups[fi];
+        let op_pos = fx.pos - (if fx.kind == 6 { 2 } else { 1 });
+        if here - op_pos > 124 { break; }
+        if fx.kind == 6 && fx.label == blbl { count += 1; }
+        fi -= 1;
+    }
+    if count < 2 { return; }
+    let isl = x64_new_label(a);
+    x64_bind(a, isl);
+    x64_jmp_rel32(a, blbl);
+    fi = a.fixups.len - 1;
+    while fi >= a.rx_fixup_start {
+        let fx = a.fixups[fi];
+        let op_pos = fx.pos - (if fx.kind == 6 { 2 } else { 1 });
+        if here - op_pos > 124 { break; }
+        if fx.kind == 6 && fx.label == blbl { a.fixups[fi].label = isl; }
+        fi -= 1;
+    }
+    a.rx_island_lbl = isl;
+    a.rx_island_pos = here;
+}
+
+// Bytes removed strictly before a label. Each pass only shortens branches,
+// so distances can never grow and stopping early is always safe.
+fn x64_shifted_pos(pos: i64, branches: const X64Branch[:], prefix: const i64[:]) -> i64 {
+    var lo: i64 = 0;
+    var hi = branches.len;
+    while lo < hi {
+        let mid = (lo + hi) >> 1;
+        if branches[mid].pos < pos { lo = mid + 1; } else { hi = mid; }
+    }
+    return pos - prefix[lo];
+}
+
+fn x64_relax_branches(a: X64Asm&, code_start: i64, fixup_start: i64, lbl_start: i64) {
+    a.last_push_end = -1;
+    let code_end = a.code.len;
+    let fx_end = a.fixups.len;
+    a.branches.clear();
+    for fi in fixup_start..fx_end {
+        let fx = a.fixups[fi];
+        if fx.kind != 6 && fx.kind != 7 { continue; }
+        a.fixups[fi].kind = 0;
+        if fx.label < lbl_start { continue; }
+        let target = a.labels[fx.label];
+        if target < code_start || target > code_end { continue; }
+        let saved: i64 = if fx.kind == 6 { 4 } else { 3 };
+        let pos = fx.pos + 2 - saved;
+        if pos < code_start { continue; }
+        a.branches.push(X64Branch { fixup: fi, pos: pos, target: target, saved: saved, .. });
+    }
+    let count = a.branches.len;
+    if count == 0 { return; }
+    a.rx_prefix.clear();
+    a.rx_prefix.resize(count + 1, 0);
+    for pass in 4 {
+        var changed = false;
+        for branch, i in a.branches {
+            if branch.short { continue; }
+            var target = branch.target;
+            if pass != 0 { target = x64_shifted_pos(target, a.branches, a.rx_prefix); }
+            // A forward target also moves when this instruction shrinks.
+            if branch.target > branch.pos { target -= branch.saved; }
+            let disp = target - (branch.pos - a.rx_prefix[i] + 2);
+            if disp >= -128 && disp <= 127 {
+                a.branches[i].short = true;
+                changed = true;
+            }
+        }
+        if !changed { break; }
+        var removed: i64 = 0;
+        for branch, i in a.branches {
+            if branch.short { removed += branch.saved; }
+            a.rx_prefix[i + 1] = removed;
+        }
+    }
+    if a.rx_prefix[count] == 0 { return; }
+    for l in lbl_start..a.labels.len {
+        let pos = a.labels[l];
+        if pos >= code_start && pos <= code_end {
+            a.labels[l] = x64_shifted_pos(pos, a.branches, a.rx_prefix);
+        }
+    }
+
+    // Fixups are ordered by instruction. Move the code and the remaining
+    // relocations together, keeping repeated jump-table positions intact.
+    var src = code_start;
+    var dst = code_start;
+    var write = fixup_start;
+    var next: i64 = 0;
+    for fi in fixup_start..fx_end {
+        var fx = a.fixups[fi];
+        if next < count && a.branches[next].fixup == fi {
+            let branch = a.branches[next];
+            next += 1;
+            if branch.short {
+                if src == dst {
+                    dst = branch.pos;
+                } else {
+                    while src < branch.pos {
+                        a.code[dst] = a.code[src];
+                        src += 1;
+                        dst += 1;
+                    }
+                }
+                let disp = a.labels[fx.label] - (dst + 2);
+                a.code[dst] = if branch.saved == 4 { 0x70 | (a.code[branch.pos + 1] & 15) } else { 0xEB };
+                a.code[dst + 1] = (disp as i8) as! u8;
+                src = branch.pos + branch.saved + 2;
+                dst += 2;
+                continue;
+            }
+        }
+        fx.pos -= src - dst;
+        a.fixups[write] = fx;
+        write += 1;
+    }
+    while src < code_end {
+        a.code[dst] = a.code[src];
+        src += 1;
+        dst += 1;
+    }
+    a.code.resize(dst, 0);
+    a.fixups.resize(write, X64Fixup {});
 }
 
 fn x64_call(a: X64Asm&, lbl: i64) {

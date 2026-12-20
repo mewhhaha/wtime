@@ -179,17 +179,8 @@ fn move_events(inst: ComponentInstance&, scope: i64, handle: u32, set: u32) {
     }
 }
 
-// A blocked read retains a guest address, never a borrowed memory slice.
-// Validate it again on delivery. A writer may have grown memory in between.
-fn commit_read_with<F>(s: wrt::Store&, inst: ComponentInstance&, ev: WaitEvent) -> ComponentError {
-    let index = ev.channel;
-    let ch = inst.channels[index];
-    var read = ch.read;
-    if ev.code == 2 { read.count = (ev.payload>>4) as i64; }
-    if ev.code == 4 || (ev.payload != CHANNEL_DROPPED && stream_width(inst,index) == 0) {
-        let e = F(s, inst, index, read);
-        if e.kind != ComponentErrorKind.None { return e; }
-    } else if ev.payload != CHANNEL_DROPPED {
+fn commit_read_stream(s: wrt::Store&, inst: ComponentInstance&, index: i64, ev: WaitEvent, read: WaitTarget) -> ComponentError {
+    if ev.payload != CHANNEL_DROPPED {
         let width = stream_width(inst, index);
         let size = ((ev.payload>>4) as i64)*width;
         let err = deliver_stream(s, inst, index, read.memory, read.ptr, size);
@@ -199,6 +190,35 @@ fn commit_read_with<F>(s: wrt::Store&, inst: ComponentInstance&, ev: WaitEvent) 
     inst.channels[index].delivered = false;
     inst.channels[index].read = WaitTarget { set: read.set, .. };
     return ComponentError {};
+}
+
+fn check_wait_deadlock(inst: const ComponentInstance&, set: u32, scope: i64) -> ComponentError {
+    for t in inst.subtasks {
+        if t.scope == scope && t.handle != 0 && t.set == set && t.state < SUBTASK_RETURNED { return ComponentError {}; }
+    }
+    for ch in inst.channels {
+        if (ch.reader_scope == scope && ch.read.set == set && ch.read.pending) ||
+            (ch.writer_scope == scope && ch.write_set == set && (ch.staged > 0 || ch.rendezvous)) {
+            return ComponentError {};
+        }
+    }
+    return canon_error("deadlock waiting on waitable-set");
+}
+
+// A blocked read retains a guest address, never a borrowed memory slice.
+// Validate it again on delivery. A writer may have grown memory in between.
+fn commit_read_with<F>(s: wrt::Store&, inst: ComponentInstance&, ev: WaitEvent) -> ComponentError {
+    let index = ev.channel;
+    var read = inst.channels[index].read;
+    if ev.code == 2 { read.count = (ev.payload>>4) as i64; }
+    if ev.code == 4 || (ev.payload != CHANNEL_DROPPED && stream_width(inst,index) == 0) {
+        let e = F(s, inst, index, read);
+        if e.kind != ComponentErrorKind.None { return e; }
+        inst.channels[index].delivered = false;
+        inst.channels[index].read = WaitTarget { set: read.set, .. };
+        return ComponentError {};
+    }
+    return commit_read_stream(s, inst, index, ev, read);
 }
 
 fn next_event_with<F>(s: wrt::Store&, inst: ComponentInstance&, set: u32, wait: bool, scope: i64) -> WaitEvent, ComponentError {
@@ -213,18 +233,7 @@ fn next_event_with<F>(s: wrt::Store&, inst: ComponentInstance&, set: u32, wait: 
         inst.events.resize(inst.events.len-1, WaitEvent {});
         return ev, ComponentError {};
     }
-    if wait {
-        for t in inst.subtasks {
-            if t.scope == scope && t.handle != 0 && t.set == set && t.state < SUBTASK_RETURNED { return WaitEvent {}, ComponentError {}; }
-        }
-        for ch in inst.channels {
-            if (ch.reader_scope == scope && ch.read.set == set && ch.read.pending) ||
-                (ch.writer_scope == scope && ch.write_set == set && (ch.staged > 0 || ch.rendezvous)) {
-                return WaitEvent {}, ComponentError {};
-            }
-        }
-        return WaitEvent {}, canon_error("deadlock waiting on waitable-set");
-    }
+    if wait { return WaitEvent {}, check_wait_deadlock(inst, set, scope); }
     return WaitEvent {}, ComponentError {};
 }
 

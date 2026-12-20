@@ -183,7 +183,12 @@ fn http_end(ctx: Preview2&, inst: wcomp::ComponentInstance&, key: u64, m: HttpMe
     if fields {
         var ok = !(ctx.transport.key == key && ctx.transport.committed && ctx.transport.fixed >= 0);
         let data = http_bytes(ctx,fields.headers);
-        each_header(data) { k, v => let _ = v; if !http_trailer(k) { ok = false; } };
+        var hp: i64 = 0;
+        while hp < data.len {
+            let ne, ve = header_bounds(data, hp);
+            if !http_trailer(data[hp..ne]) { ok = false; }
+            hp = ve + 1;
+        }
         if ok { http_put(ctx,m.trailers,data); }
         else {
             m.error = 35;
@@ -200,8 +205,9 @@ fn http_call(ctx: Preview2&, inst: wcomp::ComponentInstance&, id: u32, args: con
     if id == HTTP_ERR {
         let key, e = wcomp::get_payload(inst.resources,ctx.error_id,args[0].bits as u32,ctx.error_id);
         if e.kind != wcomp::ComponentErrorKind.None { return e; }
-        let failure = ctx.failures.get(key);
-        if failure {
+        let fslot = slot_get(ctx.slot_map, SLOT_TAG_FAIL, key);
+        if fslot >= 0 {
+            let failure = ctx.failures.items[fslot];
             if failure.http >= 0 {
                 let v = http_error_value(ctx,inst,failure.http,failure.limit);
                 out = wcomp::variant_value(inst,out.ty,1,v);
@@ -267,12 +273,15 @@ fn http_call(ctx: Preview2&, inst: wcomp::ComponentInstance&, id: u32, args: con
                 ctx.next_output += 1;
                 let err = p2_handle(inst,stream,ctx.output,ctx.own_output,ctx.next_output);
                 if err.kind != wcomp::ComponentErrorKind.None { return err; }
-                let _ = ctx.outputs.insert(ctx.next_output, Output { http: key, stream: 0, .. });
+                let oslot, ois_new = slot_put(ctx.slot_map, ctx.slot_free, SLOT_TAG_OUTPUT, ctx.next_output, ctx.outputs.items.len);
+                let oval = Output { http: key, stream: 0, .. };
+                if ois_new { ctx.outputs.items.push(oval); } else { ctx.outputs.items[oslot] = oval; }
+                ctx.outputs.count += 1;
             } else {
                 ctx.next_input += 1;
                 let err = p2_handle(inst,stream,ctx.input,ctx.own_input,ctx.next_input);
                 if err.kind != wcomp::ComponentErrorKind.None { return err; }
-                let _ = ctx.http_inputs.insert(ctx.next_input,key);
+                let _ = ctx.http_inputs.insert(ctx.next_input, key as i64);
             }
             m.refs += 1;
             m.stream_taken = true;

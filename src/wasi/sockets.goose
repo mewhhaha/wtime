@@ -65,21 +65,23 @@ fn unref_socket(ctx: Preview2&, key: u64) {
 }
 
 fn unref_resolver(ctx: Preview2&, key: u64) {
-    {
-        let r = ctx.resolvers.get(key);
-        if !r { return; }
-        r.refs -= 1;
-        if r.refs > 0 { return; }
-        dns_cancel(ctx,r.token);
+    let slot = slot_get(ctx.slot_map, SLOT_TAG_RESOLVER, key);
+    if slot < 0 { return; }
+    ctx.resolvers.items[slot].refs -= 1;
+    if ctx.resolvers.items[slot].refs > 0 { return; }
+    dns_cancel(ctx, ctx.resolvers.items[slot].token);
+    if slot_remove(ctx.slot_map, ctx.slot_free, SLOT_TAG_RESOLVER, key) >= 0 {
+        ctx.resolvers.count -= 1;
     }
-    let _ = ctx.resolvers.remove(key);
 }
 
 // A pollable keeps the stream alive after the original handle is dropped.
 // Consuming a result only advances its cursor, never another stream's.
 fn resolver_ready(ctx: Preview2&, key: u64) -> bool {
-    let r = ctx.resolvers.get(key);
-    if !r || r.token == 0 { return true; }
+    let slot = slot_get(ctx.slot_map, SLOT_TAG_RESOLVER, key);
+    if slot < 0 { return true; }
+    let r = &ctx.resolvers.items[slot];
+    if r.token == 0 { return true; }
     var answer = Resolver {};
     if !dns_poll(ctx,r.token,answer) { return false; }
     r.token = 0;
@@ -88,25 +90,22 @@ fn resolver_ready(ctx: Preview2&, key: u64) -> bool {
     return true;
 }
 
-fn release_socket_ref(ctx: Preview2&, table: dictionary<u64,SocketRef>&, id: u64) {
-    var resolver = false;
-    var key: u64 = 0;
-    {
-        let r = table.get(id);
-        if r { key = r.key; resolver = r.resolver; } else { return; }
-    }
-    let _ = table.remove(id);
-    if resolver { unref_resolver(ctx,key); }
-    else { unref_socket(ctx, key); }
+fn release_socket_ref(ctx: Preview2&, table: SocketRefMap&, tag: i64, id: u64) {
+    let slot = slot_remove(ctx.slot_map, ctx.slot_free, tag, id);
+    if slot < 0 { return; }
+    table.count -= 1;
+    let r = table.items[slot];
+    if r.resolver { unref_resolver(ctx, r.key); }
+    else { unref_socket(ctx, r.key); }
 }
 
 fn release_socket(ctx: Preview2&, kind: u32, key: u64) {
     if kind == ctx.net.tcp || kind == ctx.net.udp { unref_socket(ctx, key); }
     else if kind == ctx.net.resolver { unref_resolver(ctx,key); }
-    else if kind == ctx.net.wait { release_socket_ref(ctx, ctx.socket_waits, key); }
-    else if kind == ctx.net.send || kind == ctx.net.receive { release_socket_ref(ctx, ctx.datagram_streams, key); }
-    else if kind == ctx.input { release_socket_ref(ctx, ctx.socket_inputs, key); }
-    else if kind == ctx.output { release_socket_ref(ctx, ctx.socket_outputs, key); }
+    else if kind == ctx.net.wait { release_socket_ref(ctx, ctx.socket_waits, SLOT_TAG_WAIT, key); }
+    else if kind == ctx.net.send || kind == ctx.net.receive { release_socket_ref(ctx, ctx.datagram_streams, SLOT_TAG_DGRAM, key); }
+    else if kind == ctx.input { release_socket_ref(ctx, ctx.socket_inputs, SLOT_TAG_SOCK_IN, key); }
+    else if kind == ctx.output { release_socket_ref(ctx, ctx.socket_outputs, SLOT_TAG_SOCK_OUT, key); }
 }
 
 fn close_sockets(ctx: Preview2&) {
@@ -138,11 +137,11 @@ fn close_sockets(ctx: Preview2&) {
     ctx.inflight_http = 0;
     ctx.send_buffers.clear();
     ctx.free_buffers.clear();
-    ctx.socket_waits.clear();
-    ctx.socket_inputs.clear();
-    ctx.socket_outputs.clear();
-    ctx.datagram_streams.clear();
-    ctx.resolvers.clear();
+    slot_clear_tag(ctx.slot_map, ctx.slot_free, SLOT_TAG_WAIT); ctx.socket_waits.items.clear(); ctx.socket_waits.count = 0;
+    slot_clear_tag(ctx.slot_map, ctx.slot_free, SLOT_TAG_SOCK_IN); ctx.socket_inputs.items.clear(); ctx.socket_inputs.count = 0;
+    slot_clear_tag(ctx.slot_map, ctx.slot_free, SLOT_TAG_SOCK_OUT); ctx.socket_outputs.items.clear(); ctx.socket_outputs.count = 0;
+    slot_clear_tag(ctx.slot_map, ctx.slot_free, SLOT_TAG_DGRAM); ctx.datagram_streams.items.clear(); ctx.datagram_streams.count = 0;
+    slot_clear_tag(ctx.slot_map, ctx.slot_free, SLOT_TAG_RESOLVER); ctx.resolvers.items.clear(); ctx.resolvers.count = 0;
     for i in ctx.dns_jobs.len { dns_close(ctx.dns_jobs[i]); }
     ctx.dns_jobs.clear();
     ctx.dns_tcp.clear();
@@ -219,9 +218,9 @@ fn new_socket(ctx: Preview2&, inst: wcomp::ComponentInstance&, sock: Socket, ty:
 
 fn net_pollable(ctx: Preview2&, inst: wcomp::ComponentInstance&, out: wcomp::ComponentVal&, r: SocketRef) -> wcomp::ComponentError {
     if r.resolver {
-        let lookup = ctx.resolvers.get(r.key);
-        if !lookup { return wcomp::resource_error("unknown resolver"); }
-        lookup.refs += 1;
+        let rslot = slot_get(ctx.slot_map, SLOT_TAG_RESOLVER, r.key);
+        if rslot < 0 { return wcomp::resource_error("unknown resolver"); }
+        ctx.resolvers.items[rslot].refs += 1;
     } else {
         let sock = ctx.sockets.get(r.key);
         if !sock { return wcomp::resource_error("unknown socket"); }
@@ -233,7 +232,9 @@ fn net_pollable(ctx: Preview2&, inst: wcomp::ComponentInstance&, out: wcomp::Com
         if r.resolver { unref_resolver(ctx,r.key); } else { unref_socket(ctx,r.key); }
         return e;
     }
-    let _ = ctx.socket_waits.insert(ctx.next_net, r);
+    let wslot, wis_new = slot_put(ctx.slot_map, ctx.slot_free, SLOT_TAG_WAIT, ctx.next_net, ctx.socket_waits.items.len);
+    if wis_new { ctx.socket_waits.items.push(r); } else { ctx.socket_waits.items[wslot] = r; }
+    ctx.socket_waits.count += 1;
     out.ty = ctx.own_poll;
     out.bits = h.table_id as u64;
     return wcomp::ComponentError {};
@@ -433,11 +434,22 @@ fn socket_streams(ctx: Preview2&, inst: wcomp::ComponentInstance&, sock: Socket&
         let e = p2_handle(inst, stream, kind, et, serial);
         if e.kind != wcomp::ComponentErrorKind.None { return e; }
         let ref = SocketRef { key: target, generation: sock.generation, events: if input { 1 } else { 4 }, .. };
-        if sock.udp { let _ = ctx.datagram_streams.insert(serial, ref); }
-        else if input { let _ = ctx.socket_inputs.insert(serial, ref); }
-        else {
-            let _ = ctx.socket_outputs.insert(serial, ref);
-            let _ = ctx.outputs.insert(serial, Output { stream: 0, .. });
+        if sock.udp {
+            let sslot, snew = slot_put(ctx.slot_map, ctx.slot_free, SLOT_TAG_DGRAM, serial, ctx.datagram_streams.items.len);
+            if snew { ctx.datagram_streams.items.push(ref); } else { ctx.datagram_streams.items[sslot] = ref; }
+            ctx.datagram_streams.count += 1;
+        } else if input {
+            let sslot, snew = slot_put(ctx.slot_map, ctx.slot_free, SLOT_TAG_SOCK_IN, serial, ctx.socket_inputs.items.len);
+            if snew { ctx.socket_inputs.items.push(ref); } else { ctx.socket_inputs.items[sslot] = ref; }
+            ctx.socket_inputs.count += 1;
+        } else {
+            let sslot, snew = slot_put(ctx.slot_map, ctx.slot_free, SLOT_TAG_SOCK_OUT, serial, ctx.socket_outputs.items.len);
+            if snew { ctx.socket_outputs.items.push(ref); } else { ctx.socket_outputs.items[sslot] = ref; }
+            ctx.socket_outputs.count += 1;
+            let oslot, onew = slot_put(ctx.slot_map, ctx.slot_free, SLOT_TAG_OUTPUT, serial, ctx.outputs.items.len);
+            let oval = Output { stream: 0, .. };
+            if onew { ctx.outputs.items.push(oval); } else { ctx.outputs.items[oslot] = oval; }
+            ctx.outputs.count += 1;
         }
         if !accept { sock.refs += 1; }
         inst.children.push(stream);
@@ -453,16 +465,16 @@ fn datagram_call(ctx: Preview2&, inst: wcomp::ComponentInstance&, id: u32,
     if e.kind != wcomp::ComponentErrorKind.None { return e; }
     var r = SocketRef {};
     {
-        let entry = ctx.datagram_streams.get(key);
-        if entry {
-            r = entry;
+        let dslot = slot_get(ctx.slot_map, SLOT_TAG_DGRAM, key);
+        if dslot >= 0 {
+            r = ctx.datagram_streams.items[dslot];
             if id == UDP_SEND {
                 if (args[1].length as u64) > r.permit {
                     var msg: u8[..128] = "";
                     format(msg, "outgoing-datagram-stream.send count ", args[1].length, " exceeds check-send permit ", r.permit);
                     return wcomp::canon_error(msg);
                 }
-                entry.permit = 0;
+                ctx.datagram_streams.items[dslot].permit = 0;
             }
         } else { return wcomp::resource_error("unknown datagram stream"); }
     }
@@ -477,7 +489,9 @@ fn datagram_call(ctx: Preview2&, inst: wcomp::ComponentInstance&, id: u32,
     var addr: u8[28] = [0; 28];
     if id == UDP_CHECK {
         r.permit = 64;
-        let _ = ctx.datagram_streams.insert(key, r);
+        let dslot, dnew = slot_put(ctx.slot_map, ctx.slot_free, SLOT_TAG_DGRAM, key, ctx.datagram_streams.items.len);
+        if dnew { ctx.datagram_streams.items.push(r); } else { ctx.datagram_streams.items[dslot] = r; }
+        if dnew { ctx.datagram_streams.count += 1; }
         value.bits = r.permit;
     } else if id == UDP_SEND {
         let list = args[1];
@@ -547,12 +561,15 @@ fn resolve_call(ctx: Preview2&, inst: wcomp::ComponentInstance&, id: u32,
         ctx.next_net += 1;
         let err = p2_handle(inst, value, ctx.net.resolver, value.ty, ctx.next_net);
         if err.kind != wcomp::ComponentErrorKind.None { dns_cancel(ctx,r.token); return err; }
-        let _ = ctx.resolvers.insert(ctx.next_net, r);
+        let rslot, rnew = slot_put(ctx.slot_map, ctx.slot_free, SLOT_TAG_RESOLVER, ctx.next_net, ctx.resolvers.items.len);
+        if rnew { ctx.resolvers.items.push(r); } else { ctx.resolvers.items[rslot] = r; }
+        ctx.resolvers.count += 1;
         if r.token != 0 { let _ = resolver_ready(ctx,ctx.next_net); }
     } else {
         if !resolver_ready(ctx,key) { return net_fail(ctx,inst,out,ty,8); }
-        let r = ctx.resolvers.get(key);
-        if r {
+        let rslot = slot_get(ctx.slot_map, SLOT_TAG_RESOLVER, key);
+        if rslot >= 0 {
+            let r = &ctx.resolvers.items[rslot];
             if r.error != 0 { return net_fail(ctx, inst, out, ty, r.error); }
             if r.cursor < r.answers.len {
                 let ip = net_address(inst, ctx.net.ip, r.answers[r.cursor].addr, false);

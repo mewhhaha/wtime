@@ -632,7 +632,7 @@ fn sparse_load_local32(a: X64Asm&, vs: const X64VState&, offsets: const i32[:], 
         let r = lr as! u8;
         if dst != r { x64_mov_rr(a, false, dst, r); }
     } else {
-        x64_mov_rm(a, false, dst, RBP, vs_local_disp(offsets, idx));
+        x64_mov_rm(a, false, dst, RBP, vs_ldisp(vs, offsets, idx));
     }
 }
 
@@ -642,7 +642,7 @@ fn sparse_store_local32(a: X64Asm&, vs: const X64VState&, offsets: const i32[:],
         let r = lr as! u8;
         if r != src { x64_mov_rr(a, false, r, src); }
     } else {
-        x64_mov_mr(a, true, RBP, vs_local_disp(offsets, idx), src);
+        x64_mov_mr(a, true, RBP, vs_ldisp(vs, offsets, idx), src);
     }
 }
 
@@ -749,19 +749,26 @@ recursive fn sparse_emit_node(
     // Entry check `init <u limit` already proved `limit >= 1`.
     let rhs_nonzero = (rn.kind == SN_CONST && rn.val != 0)
         || (!plan.limit_is_const && rn.kind == SN_LOCAL && rn.val == plan.limit_local);
+    if !rhs_nonzero {
+        x64_test_rr(a, false, RCX, RCX);
+        x64_jcc(a, CC_E, traps.divide);
+    }
     if op == 0x6E || op == 0x70 {
-        if !rhs_nonzero {
-            x64_test_rr(a, false, RCX, RCX);
-            x64_jcc(a, CC_E, traps.divide);
+        // Sparse neighbors often wrap at most once. Subtracting one
+        // divisor preserves the remainder even on the slow path.
+        let done = x64_new_label(a);
+        if op == 0x70 {
+            x64_cmp_rr(a, false, RAX, RCX);
+            x64_jcc(a, CC_B, done);
+            x64_sub_rr(a, false, RAX, RCX);
+            x64_cmp_rr(a, false, RAX, RCX);
+            x64_jcc(a, CC_B, done);
         }
         x64_xor_rr(a, false, RDX, RDX);
         x64_div(a, false, RCX);
         if op == 0x70 { x64_mov_rr(a, false, RAX, RDX); }
+        x64_bind(a, done);
     } else {
-        if !rhs_nonzero {
-            x64_test_rr(a, false, RCX, RCX);
-            x64_jcc(a, CC_E, traps.divide);
-        }
         let l_go = x64_new_label(a);
         let l_done = x64_new_label(a);
         x64_cmp_ri(a, false, RCX, -1);

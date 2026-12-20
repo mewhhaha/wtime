@@ -60,38 +60,65 @@ fn close_file(fd: i64) {
 
 fn release_file(ctx: Preview2&, kind: u32, key: u64) {
     if kind == ctx.input {
-        let input = ctx.file_inputs.get(key);
-        if input { close_file(input.fd); }
-        let _ = ctx.file_inputs.remove(key);
+        let slot = slot_remove(ctx.slot_map, ctx.slot_free, SLOT_TAG_FILE_IN, key);
+        if slot >= 0 {
+            ctx.file_inputs.count -= 1;
+            close_file(ctx.file_inputs.items[slot].fd);
+        }
     } else if kind == ctx.output {
-        let output = ctx.outputs.get(key);
-        if output { close_file(output.file.fd); }
+        let slot = slot_get(ctx.slot_map, SLOT_TAG_OUTPUT, key);
+        if slot >= 0 { close_file(ctx.outputs.items[slot].file.fd); }
     } else if kind == ctx.descriptor {
-        if ctx.descriptors.remove(key) { close_file(key as i64); }
+        if slot_remove(ctx.slot_map, ctx.slot_free, SLOT_TAG_DESC, key) >= 0 {
+            ctx.descriptors.count -= 1;
+            close_file(key as i64);
+        }
     } else if kind == ctx.dir_stream {
-        if ctx.directories.remove(key) { close_file(key as i64); }
+        if slot_remove(ctx.slot_map, ctx.slot_free, SLOT_TAG_DIR, key) >= 0 {
+            ctx.directories.count -= 1;
+            close_file(key as i64);
+        }
     }
 }
 
 // Clean up also on proc_exit, instantiation errors and guest traps.
 fn close_files(ctx: Preview2&) {
-    ctx.fs_streams.each() { key, stream =>
-        let _ = key;
-        // A directory cursor shares the stream descriptor.
-        if !ctx.directories.contains(stream.fd as u64) { close_file(stream.fd); }
-    };
-    ctx.fs_streams.clear();
-    ctx.descriptors.each() { fd, rights => let _ = rights; close_file(fd as i64); };
-    ctx.directories.each() { fd, stream => let _ = stream; close_file(fd as i64); };
-    ctx.file_inputs.each() { key, input => let _ = key; close_file(input.fd); };
-    ctx.outputs.each() { key, output => let _ = key; close_file(output.file.fd); };
+    var keys: u64[>..] = [];
+    slot_collect_keys(ctx.slot_map, SLOT_TAG_FS_STREAM, keys);
+    for k in keys {
+        let slot = slot_get(ctx.slot_map, SLOT_TAG_FS_STREAM, k);
+        if slot >= 0 {
+            let stream = ctx.fs_streams.items[slot];
+            // A directory cursor shares the stream descriptor.
+            if slot_get(ctx.slot_map, SLOT_TAG_DIR, stream.fd as u64) < 0 { close_file(stream.fd); }
+        }
+    }
+    slot_clear_tag(ctx.slot_map, ctx.slot_free, SLOT_TAG_FS_STREAM); ctx.fs_streams.items.clear(); ctx.fs_streams.count = 0;
+    keys.clear();
+    slot_collect_keys(ctx.slot_map, SLOT_TAG_DESC, keys);
+    for fd in keys { close_file(fd as i64); }
+    keys.clear();
+    slot_collect_keys(ctx.slot_map, SLOT_TAG_DIR, keys);
+    for fd in keys { close_file(fd as i64); }
+    keys.clear();
+    slot_collect_keys(ctx.slot_map, SLOT_TAG_FILE_IN, keys);
+    for k in keys {
+        let slot = slot_get(ctx.slot_map, SLOT_TAG_FILE_IN, k);
+        if slot >= 0 { close_file(ctx.file_inputs.items[slot].fd); }
+    }
+    keys.clear();
+    slot_collect_keys(ctx.slot_map, SLOT_TAG_OUTPUT, keys);
+    for k in keys {
+        let slot = slot_get(ctx.slot_map, SLOT_TAG_OUTPUT, k);
+        if slot >= 0 { close_file(ctx.outputs.items[slot].file.fd); }
+    }
     for mount in ctx.mounts { close_file(mount.fd); }
     ctx.mounts.clear();
     ctx.mount_names.clear();
-    ctx.descriptors.clear();
-    ctx.directories.clear();
-    ctx.file_inputs.clear();
-    ctx.outputs.clear();
+    slot_clear_tag(ctx.slot_map, ctx.slot_free, SLOT_TAG_DESC); ctx.descriptors.items.clear(); ctx.descriptors.count = 0;
+    slot_clear_tag(ctx.slot_map, ctx.slot_free, SLOT_TAG_DIR); ctx.directories.items.clear(); ctx.directories.count = 0;
+    slot_clear_tag(ctx.slot_map, ctx.slot_free, SLOT_TAG_FILE_IN); ctx.file_inputs.items.clear(); ctx.file_inputs.count = 0;
+    slot_clear_tag(ctx.slot_map, ctx.slot_free, SLOT_TAG_OUTPUT); ctx.outputs.items.clear(); ctx.outputs.count = 0;
 }
 
 fn file_error(code: i64) -> u64 {
@@ -129,7 +156,9 @@ fn file_result(inst: wcomp::ComponentInstance&, result: wcomp::ComponentVal&, ty
 fn file_handle(ctx: Preview2&, inst: wcomp::ComponentInstance&, fd: i64, access: FileAccess, out: wcomp::ComponentVal&, ty: i64) -> wcomp::ComponentError {
     let e = p2_handle(inst, out, ctx.descriptor, ty, fd as u64);
     if e.kind != wcomp::ComponentErrorKind.None { close_file(fd); return e; }
-    let _ = ctx.descriptors.insert(fd as u64, access);
+    let dslot, dnew = slot_put(ctx.slot_map, ctx.slot_free, SLOT_TAG_DESC, fd as u64, ctx.descriptors.items.len);
+    if dnew { ctx.descriptors.items.push(access); } else { ctx.descriptors.items[dslot] = access; }
+    ctx.descriptors.count += 1;
     return e;
 }
 
@@ -293,7 +322,7 @@ fn same_file(ctx: Preview2&, inst: wcomp::ComponentInstance&, args: const wcomp:
     let b, eb = wcomp::get_payload(inst.resources, ctx.descriptor, args[1].bits as u32, ctx.descriptor);
     if eb.kind != wcomp::ComponentErrorKind.None { return eb; }
     result.ty = wcomp::BOOL;
-    if !ctx.descriptors.contains(a) || !ctx.descriptors.contains(b) {
+    if slot_get(ctx.slot_map, SLOT_TAG_DESC, a) < 0 || slot_get(ctx.slot_map, SLOT_TAG_DESC, b) < 0 {
         return wcomp::resource_error("unknown file descriptor");
     }
     if a == b { result.bits = 1; return wcomp::ComponentError {}; }
@@ -343,8 +372,9 @@ fn file_call(ctx: Preview2&, s: const wrt::Store&, inst: wcomp::ComponentInstanc
         let failure_key, err = wcomp::get_payload(inst.resources, ctx.error_id, args[0].bits as u32, ctx.error_id);
         if err.kind != wcomp::ComponentErrorKind.None { return err; }
         result.ty = ctx.fs_error_option;
-        let failure = ctx.failures.get(failure_key);
-        if failure {
+        let fslot = slot_get(ctx.slot_map, SLOT_TAG_FAIL, failure_key);
+        if fslot >= 0 {
+            let failure = ctx.failures.items[fslot];
             if failure.http >= 0 || failure.http_output || failure.errno == 0 { return wcomp::ComponentError {}; }
             let item = wcomp::ComponentVal { ty: field_type(inst, result.ty, 0), bits: file_error(failure.errno), .. };
             result = wcomp::variant_value(inst, result.ty, 1, item);
@@ -359,13 +389,13 @@ fn file_call(ctx: Preview2&, s: const wrt::Store&, inst: wcomp::ComponentInstanc
     let fd = key as i64;
     var rc: i64 = -9;
     if id == FS_NEXT {
-        let cursor = ctx.directories.get(key);
-        if cursor { rc = read_directory(inst, cursor, fd, value); }
+        let cslot = slot_get(ctx.slot_map, SLOT_TAG_DIR, key);
+        if cslot >= 0 { rc = read_directory(inst, &ctx.directories.items[cslot], fd, value); }
         return file_result(inst, result, ty, rc, value);
     }
-    let found = ctx.descriptors.get(key);
+    let dslot = slot_get(ctx.slot_map, SLOT_TAG_DESC, key);
     var access = FileAccess { flags: 0, directory: false, writable_mount: false };
-    if found { access = found; } else { return file_result(inst, result, ty, rc, value); }
+    if dslot >= 0 { access = ctx.descriptors.items[dslot]; } else { return file_result(inst, result, ty, rc, value); }
     let rights = access.flags;
     if id == FS_FLAGS { value.bits = rights; rc = 0; }
     else if id == FS_PREAD || id == FS_PWRITE || id == FS_ADVISE {
@@ -399,8 +429,16 @@ fn file_call(ctx: Preview2&, s: const wrt::Store&, inst: wcomp::ComponentInstanc
             let serial = if input { ctx.next_input } else { ctx.next_output };
             let made = p2_handle(inst, value, if input { ctx.input } else { ctx.output }, value.ty, serial);
             if made.kind != wcomp::ComponentErrorKind.None { close_file(rc); return made; }
-            if input { let _ = ctx.file_inputs.insert(serial, stream); }
-            else { let _ = ctx.outputs.insert(serial, Output { file: stream, stream: 0, .. }); }
+            if input {
+                let sslot, snew = slot_put(ctx.slot_map, ctx.slot_free, SLOT_TAG_FILE_IN, serial, ctx.file_inputs.items.len);
+                if snew { ctx.file_inputs.items.push(stream); } else { ctx.file_inputs.items[sslot] = stream; }
+                ctx.file_inputs.count += 1;
+            } else {
+                let oslot, onew = slot_put(ctx.slot_map, ctx.slot_free, SLOT_TAG_OUTPUT, serial, ctx.outputs.items.len);
+                let oval = Output { file: stream, stream: 0, .. };
+                if onew { ctx.outputs.items.push(oval); } else { ctx.outputs.items[oslot] = oval; }
+                ctx.outputs.count += 1;
+            }
         }
     } else if id == FS_STAT || id == FS_HASH || id == FS_TYPE {
         rc = file_stat(inst, fd, id, value);
@@ -443,7 +481,10 @@ fn file_call(ctx: Preview2&, s: const wrt::Store&, inst: wcomp::ComponentInstanc
         if rc >= 0 {
             let made = p2_handle(inst, value, ctx.dir_stream, value.ty, rc as u64);
             if made.kind != wcomp::ComponentErrorKind.None { close_file(rc); return made; }
-            let _ = ctx.directories.insert(rc as u64, DirectoryCursor {});
+            let cslot, cnew = slot_put(ctx.slot_map, ctx.slot_free, SLOT_TAG_DIR, rc as u64, ctx.directories.items.len);
+            let cval = DirectoryCursor {};
+            if cnew { ctx.directories.items.push(cval); } else { ctx.directories.items[cslot] = cval; }
+            ctx.directories.count += 1;
         }
     } else if !access.directory { rc = -20; }
     else if (rights & 32) == 0 { rc = -1; }
@@ -461,8 +502,9 @@ fn file_call(ctx: Preview2&, s: const wrt::Store&, inst: wcomp::ComponentInstanc
         let pos: i64 = if id == FS_RENAME { 2 } else { 3 };
         let other, err = wcomp::get_payload(inst.resources, kind, args[pos].bits as u32, kind);
         if err.kind != wcomp::ComponentErrorKind.None { return err; }
-        let target = ctx.descriptors.get(other);
-        if target {
+        let tslot = slot_get(ctx.slot_map, SLOT_TAG_DESC, other);
+        if tslot >= 0 {
+            let target = ctx.descriptors.items[tslot];
             if !target.directory { rc = -20; }
             else if (target.flags & 32) == 0 { rc = -1; }
             else {

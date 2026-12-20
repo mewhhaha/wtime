@@ -759,10 +759,11 @@ fn native_export<H>(s: wrt::Store&, inst: ComponentInstance&, id: u32) -> wtype:
     return start_native_export(s,inst,id,poll,H);
 }
 
-fn start_native_export<H>(s: wrt::Store&, inst: ComponentInstance&, id: u32, poll: wwasi::NativePoll&) -> wtype::Error {
-    if id >= inst.native_funcs.len { return wtype::err_new(wtype::ErrorKind.Host,"foreign native export"); }
+fn start_native_export_prep(s: wrt::Store&, inst: ComponentInstance&, id: u32,
+    poll: wwasi::NativePoll&, parked: u8[104]&) -> wtype::Error, i64, i64, bool {
+    if id >= inst.native_funcs.len { return wtype::err_new(wtype::ErrorKind.Host,"foreign native export"),0,0,false; }
     let ex = inst.native_funcs[id];
-    if ex.trampoline == 0 { return wtype::err_new(wtype::ErrorKind.Host,"reference call requires a native peer"); }
+    if ex.trampoline == 0 { return wtype::err_new(wtype::ErrorKind.Host,"reference call requires a native peer"),0,0,false; }
     let nested = inst.native_busy[ex.index];
     let at = inst.native_offsets[ex.index];
     // Distinct instances can park one another via canonical lowerings.
@@ -770,7 +771,7 @@ fn start_native_export<H>(s: wrt::Store&, inst: ComponentInstance&, id: u32, pol
     if !nested {
         let start = inst.native_stack_base+inst.native_depth*ROOT_STACK;
         if start > inst.native_frames.len-ROOT_STACK {
-            return wtype::err_new(wtype::ErrorKind.Host,"call stack exhausted");
+            return wtype::err_new(wtype::ErrorKind.Host,"call stack exhausted"),0,0,false;
         }
         inst.native_layouts[ex.index].floor = start-at;
     }
@@ -781,35 +782,29 @@ fn start_native_export<H>(s: wrt::Store&, inst: ComponentInstance&, id: u32, pol
         wwasi::put64(f,wwasi::CTX+40,layout.base+(layout.floor as u64));
         wwasi::put64(f,288,(layout.base+((layout.floor+ROOT_STACK) as u64))&0xfffffffffffffff0);
     }
-    // A canonical lowering can call the guest's realloc while that same
-    // instance waits for its import. Preserve the parked stack switch and
-    // put nested argument/result buffers below its saved registers.
-    var parked: u8[104] = [0;104];
     let func = s.funcs[ex.handle];
     let base = s.stack.len-func.host_params_len;
-    if base < 0 { return wtype::err_new(wtype::ErrorKind.Host,"missing native argument"); }
+    if base < 0 { return wtype::err_new(wtype::ErrorKind.Host,"missing native argument"),0,0,false; }
     for v,i in s.stack[base..] {
         if v.kind != s.host_val_types[func.host_params_start+i].kind {
-            return wtype::err_new(wtype::ErrorKind.Host,"wrong native argument type");
+            return wtype::err_new(wtype::ErrorKind.Host,"wrong native argument type"),0,0,false;
         }
     }
     let input_bytes = wwasi::native_value_bytes(s.host_val_types[func.host_params_start..func.host_params_start+func.host_params_len]);
     let bytes = input_bytes+wwasi::native_value_bytes(s.host_val_types[func.host_results_start..func.host_results_start+func.host_results_len]);
-    if bytes > waot::STORE_CALL_BYTES { return wtype::err_new(wtype::ErrorKind.ResourceLimit,"native call buffer exhausted"); }
+    if bytes > waot::STORE_CALL_BYTES { return wtype::err_new(wtype::ErrorKind.ResourceLimit,"native call buffer exhausted"),0,0,false; }
     var offset = inst.native_offsets[ex.index+1]-at-waot::STORE_CALL_BYTES;
     if nested {
         let sp = binary::u64le(f,256);
         if sp < layout.base+(layout.floor as u64)+(waot::STORE_CALL_BYTES as u64) || sp > binary::u64le(f,288) {
-            return wtype::err_new(wtype::ErrorKind.Host,"call stack exhausted");
+            return wtype::err_new(wtype::ErrorKind.Host,"call stack exhausted"),0,0,false;
         }
         offset = (((sp-layout.base) as i64)-bytes)& -16;
         for i in parked.len { parked[i] = f[248+i]; }
     }
-    // The frame arena owns the root stack, but an async call still
-    // consumes one of the Engine's stack slots until its final poll.
     if poll.enabled && !nested {
         let err = wwasi::acquire_async_root(inst.native_pool,poll);
-        if !wtype::err_is_ok(err) { return err; }
+        if !wtype::err_is_ok(err) { return err,0,0,false; }
         if poll.charged { inst.native_async_roots += 1; }
     }
     let args = layout.base+(offset as u64);
@@ -827,23 +822,24 @@ fn start_native_export<H>(s: wrt::Store&, inst: ComponentInstance&, id: u32, pol
     activate_native(inst,ex.index);
     inst.native_busy[ex.index] = true;
     if !nested { inst.native_depth += 1; }
+    return wtype::err_ok(),base,previous,nested;
+}
+
+fn start_native_export<H>(s: wrt::Store&, inst: ComponentInstance&, id: u32, poll: wwasi::NativePoll&) -> wtype::Error {
+    var parked: u8[104] = [0;104];
+    let err, base, previous, nested = start_native_export_prep(s,inst,id,poll,parked);
+    if !wtype::err_is_ok(err) { return err; }
     return drive_native_export(s,inst,id,base,previous,parked[..if nested { parked.len } else { 0 }],poll,wtype::err_ok(),H);
 }
 
-fn drive_native_export<H>(s: wrt::Store&, inst: ComponentInstance&, id: u32, base: i64,
-    previous: i64, parked: const u8[:], poll: wwasi::NativePoll&, failed: wtype::Error) -> wtype::Error {
+fn drive_native_export_finish(s: wrt::Store&, inst: ComponentInstance&, id: u32, base: i64,
+    previous: i64, parked: const u8[:], poll: wwasi::NativePoll&, failure: wtype::Error, result: i64) -> wtype::Error {
     let ex = inst.native_funcs[id];
     let func = s.funcs[ex.handle];
     let nested = parked.len != 0;
     let at = inst.native_offsets[ex.index];
     let layout = inst.native_layouts[ex.index];
     let end = at+layout.floor+ROOT_STACK;
-    fn get_fibers() -> wwasi::FiberStore { return native_fibers(inst); }
-    var trace = native_trace(inst);
-    inst.native_callers.len = 0;
-    var failure = failed;
-    let result = wwasi::native_call_with_error(inst.native_frames,at,end,s,inst.native_memories,
-        ex.trampoline,ex.code,wrt::HOST_COMPONENT,trace,failure,poll,get_fibers,H);
     if result != 0x7fff0001 && poll.fault_pc == 0 { inst.native_callers.len = 0; }
     if poll.waiting { return wtype::err_ok(); }
     if poll.charged {
@@ -853,9 +849,6 @@ fn drive_native_export<H>(s: wrt::Store&, inst: ComponentInstance&, id: u32, bas
     }
     if !nested { inst.native_depth -= 1; }
     let finished = inst.native_frames[at..end];
-    // At poll entry the active continuation can own a separate output
-    // buffer. Read the root slot after unwinding and before restoring a
-    // reentrant caller's saved registers.
     let output = binary::u64le(finished,328);
     if nested {
         for i in parked.len { finished[248+i] = parked[i]; }
@@ -897,7 +890,6 @@ fn drive_native_export<H>(s: wrt::Store&, inst: ComponentInstance&, id: u32, bas
         }
         let bits = binary::u64le(finished,result_at);
         result_at += 8;
-        // Never expose a native code pointer as a Store handle.
         if bits == 0 && vt.ref_type.nullable {
             s.stack.push(wtype::val_default(vt));
             continue;
@@ -916,6 +908,21 @@ fn drive_native_export<H>(s: wrt::Store&, inst: ComponentInstance&, id: u32, bas
         }
     }
     return wtype::err_ok();
+}
+
+fn drive_native_export<H>(s: wrt::Store&, inst: ComponentInstance&, id: u32, base: i64,
+    previous: i64, parked: const u8[:], poll: wwasi::NativePoll&, failed: wtype::Error) -> wtype::Error {
+    let ex = inst.native_funcs[id];
+    let at = inst.native_offsets[ex.index];
+    let layout = inst.native_layouts[ex.index];
+    let end = at+layout.floor+ROOT_STACK;
+    fn get_fibers() -> wwasi::FiberStore { return native_fibers(inst); }
+    var trace = native_trace(inst);
+    inst.native_callers.len = 0;
+    var failure = failed;
+    let result = wwasi::native_call_with_error(inst.native_frames,at,end,s,inst.native_memories,
+        ex.trampoline,ex.code,wrt::HOST_COMPONENT,trace,failure,poll,get_fibers,H);
+    return drive_native_export_finish(s,inst,id,base,previous,parked,poll,failure,result);
 }
 
 fn native_trace(inst: ComponentInstance&) -> wwasi::NativeTrace {

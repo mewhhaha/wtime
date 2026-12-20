@@ -285,8 +285,9 @@ fn error_debug(ctx: Preview2&, inst: wcomp::ComponentInstance&, arg: wcomp::Comp
     result: wcomp::ComponentVal&) -> wcomp::ComponentError {
     let key,e = wcomp::get_payload(inst.resources,ctx.error_id,arg.bits as u32,ctx.error_id);
     if e.kind != wcomp::ComponentErrorKind.None { return e; }
-    let failure = ctx.failures.get(key);
-    if failure {
+    let fslot = slot_get(ctx.slot_map, SLOT_TAG_FAIL, key);
+    if fslot >= 0 {
+        let failure = ctx.failures.items[fslot];
         var msg: u8[..256] = "";
         if failure.http >= 0 {
             msg.append("HTTP incoming body error: ");
@@ -322,7 +323,9 @@ fn stream_failed(ctx: Preview2&, inst: wcomp::ComponentInstance&, result: wcomp:
     ctx.next_error += 1;
     let e = p2_handle(inst, error, ctx.error_id, ctx.own_error, ctx.next_error);
     if e.kind != wcomp::ComponentErrorKind.None { return e; }
-    let _ = ctx.failures.insert(ctx.next_error,failure);
+    let fslot, fnew = slot_put(ctx.slot_map, ctx.slot_free, SLOT_TAG_FAIL, ctx.next_error, ctx.failures.items.len);
+    if fnew { ctx.failures.items.push(failure); } else { ctx.failures.items[fslot] = failure; }
+    ctx.failures.count += 1;
     let failed = wcomp::variant_value(inst, ctx.stream_error, 0, error);
     result = wcomp::variant_value(inst, ty, 1, failed);
     return wcomp::ComponentError {};
@@ -361,13 +364,15 @@ fn p2_output(ctx: Preview2&, inst: wcomp::ComponentInstance&, id: u32, args: con
     let key, found = wcomp::get_payload(inst.resources, ctx.output, args[0].bits as u32, ctx.output);
     if found.kind != wcomp::ComponentErrorKind.None { return found; }
     var socket: u64 = 0;
-    let target = ctx.socket_outputs.get(key);
-    if target {
+    let tslot = slot_get(ctx.slot_map, SLOT_TAG_SOCK_OUT, key);
+    if tslot >= 0 {
+        let target = ctx.socket_outputs.items[tslot];
         if id == P2_OUT_SUBSCRIBE { return net_pollable(ctx, inst, result, target); }
         socket = target.key;
     }
-    let entry = ctx.outputs.get(key);
-    if entry {
+    let oslot = slot_get(ctx.slot_map, SLOT_TAG_OUTPUT, key);
+    if oslot >= 0 {
+        let entry = &ctx.outputs.items[oslot];
         if id == P2_OUT_SUBSCRIBE && entry.http != 0 { return http_pollable(ctx,inst,entry.http,result,true); }
         if id == P2_OUT_SUBSCRIBE && entry.file.fd >= 0 { return p2_handle(inst, result, ctx.pollable, ctx.own_poll, 0); }
         if id == P2_OUT_SUBSCRIBE { return p2_stdio_pollable(ctx, inst, result, entry.stream as u64); }
@@ -489,15 +494,15 @@ fn p2_read(ctx: Preview2&, s: wrt::Store&, inst: wcomp::ComponentInstance&, id: 
     args: const wcomp::ComponentVal[:], result: wcomp::ComponentVal&) -> wcomp::ComponentError {
     let key, found = wcomp::get_payload(inst.resources, ctx.input, args[0].bits as u32, ctx.input);
     if found.kind != wcomp::ComponentErrorKind.None { return found; }
-    let target = ctx.socket_inputs.get(key);
+    let tslot = slot_get(ctx.slot_map, SLOT_TAG_SOCK_IN, key);
     if id == P2_IN_SUBSCRIBE {
-        if target { return net_pollable(ctx, inst, result, target); }
+        if tslot >= 0 { return net_pollable(ctx, inst, result, ctx.socket_inputs.items[tslot]); }
         let http = ctx.http_inputs.get(key);
-        if http { return http_pollable(ctx,inst,http,result); }
-        if ctx.file_inputs.contains(key) || !s.wasi_inherit_stdin { return p2_handle(inst, result, ctx.pollable, ctx.own_poll, 0); }
+        if http { return http_pollable(ctx,inst,http as u64,result); }
+        if slot_get(ctx.slot_map, SLOT_TAG_FILE_IN, key) >= 0 || !s.wasi_inherit_stdin { return p2_handle(inst, result, ctx.pollable, ctx.own_poll, 0); }
         return p2_stdio_pollable(ctx, inst, result, 0);
     }
-    if !target && !ctx.http_inputs.contains(key) && !take_bridge(ctx) { return bridge_limit(ctx); }
+    if tslot < 0 && !ctx.http_inputs.contains(key) && !take_bridge(ctx) { return bridge_limit(ctx); }
     let skip = id == P2_SKIP || id == P2_BLOCK_SKIP;
     let blocking = id == P2_BLOCK_READ || id == P2_BLOCK_SKIP;
     let ty = if skip { ctx.check_result } else { ctx.read_result };
@@ -506,19 +511,20 @@ fn p2_read(ctx: Preview2&, s: wrt::Store&, inst: wcomp::ComponentInstance&, id: 
     var n: i64 = 0;
     var closed = ctx.closed_inputs.contains(key);
     if !closed && want > 0 {
-        let file = ctx.file_inputs.get(key);
+        let fslot = slot_get(ctx.slot_map, SLOT_TAG_FILE_IN, key);
         let http = ctx.http_inputs.get(key);
         if http {
-            n = http_read(ctx,inst,http,want,skip,blocking);
-            if n < 0 && n != -11 { return stream_failed(ctx,inst,result,ty,n,http); }
-        } else if target {
+            n = http_read(ctx,inst,http as u64,want,skip,blocking);
+            if n < 0 && n != -11 { return stream_failed(ctx,inst,result,ty,n,http as u64); }
+        } else if tslot >= 0 {
+            let target = ctx.socket_inputs.items[tslot];
             inst.bytes.resize(start+want, 0);
             n = tcp_read(ctx, s, target.key, inst.bytes[start..], blocking);
             inst.bytes.resize(if !skip && n > 0 { start+n } else { start }, 0);
             if n < 0 && n != -11 { return stream_failed(ctx, inst, result, ty, n); }
-        } else if file {
+        } else if fslot >= 0 {
             inst.bytes.resize(start+want, 0);
-            n = read_file_stream(file, inst.bytes[start..]);
+            n = read_file_stream(&ctx.file_inputs.items[fslot], inst.bytes[start..]);
             inst.bytes.resize(if !skip && n > 0 { start+n } else { start }, 0);
             if n < 0 { return stream_failed(ctx, inst, result, ty, n); }
         } else if !s.wasi_inherit_stdin {
@@ -546,7 +552,7 @@ fn p2_read(ctx: Preview2&, s: wrt::Store&, inst: wcomp::ComponentInstance&, id: 
             }
         }
         // Zero bytes means EOF. EAGAIN means the stream is still open.
-        if n == 0 { closed = true; let _ = ctx.closed_inputs.insert(key, true); }
+        if n == 0 { closed = true; let _ = ctx.closed_inputs.insert(key, 1); }
         if n == -11 { n = 0; }
     }
     if closed {
@@ -565,8 +571,9 @@ fn p2_splice(ctx: Preview2&, s: wrt::Store&, inst: wcomp::ComponentInstance&, bl
     args: const wcomp::ComponentVal[:], result: wcomp::ComponentVal&) -> wcomp::ComponentError {
     let key, found = wcomp::get_payload(inst.resources,ctx.output,args[0].bits as u32,ctx.output);
     if found.kind != wcomp::ComponentErrorKind.None { return found; }
-    let dst = ctx.outputs.get(key);
-    if dst {
+    let oslot = slot_get(ctx.slot_map, SLOT_TAG_OUTPUT, key);
+    if oslot >= 0 {
+        let dst = &ctx.outputs.items[oslot];
         var want = args[2].bits;
         if blocking && want == 0 && dst.http != 0 {
             let msg = ctx.messages.get(dst.http);
@@ -578,9 +585,9 @@ fn p2_splice(ctx: Preview2&, s: wrt::Store&, inst: wcomp::ComponentInstance&, bl
                 }
             }
         }
-        let target = ctx.socket_outputs.get(key);
+        let tslot = slot_get(ctx.slot_map, SLOT_TAG_SOCK_OUT, key);
         var socket: u64 = 0;
-        if target { socket = target.key; }
+        if tslot >= 0 { socket = ctx.socket_outputs.items[tslot].key; }
         loop {
             let start = inst.children.len;
             let e = p2_output(ctx,inst,P2_CHECK_WRITE,args[..1],result);
@@ -657,9 +664,9 @@ fn p2_poll(ctx: Preview2&, s: wrt::Store&, inst: wcomp::ComponentInstance&, id: 
         } else if p.kind == ctx.http.wait {
             events.push(Subscription { http: p.key, .. });
         } else if p.kind == ctx.net.wait {
-            let item = ctx.socket_waits.get(p.key);
-            if item && item.resolver {
-                events.push(Subscription { resolver: item.key, .. });
+            let wslot = slot_get(ctx.slot_map, SLOT_TAG_WAIT, p.key);
+            if wslot >= 0 && ctx.socket_waits.items[wslot].resolver {
+                events.push(Subscription { resolver: ctx.socket_waits.items[wslot].key, .. });
                 continue;
             }
             let pos = network_event(ctx, p.key, sockets);
@@ -696,8 +703,8 @@ fn p2_poll(ctx: Preview2&, s: wrt::Store&, inst: wcomp::ComponentInstance&, id: 
                 events[i].done = resolver_ready(ctx,key);
                 if events[i].done { transfer_ready = true; }
                 else {
-                    let r = ctx.resolvers.get(key);
-                    if r { dns_interest(ctx,r.token,sockets); }
+                    let rslot = slot_get(ctx.slot_map, SLOT_TAG_RESOLVER, key);
+                    if rslot >= 0 { dns_interest(ctx, ctx.resolvers.items[rslot].token, sockets); }
                 }
                 continue;
             }
@@ -805,12 +812,20 @@ fn preview2_call(ctx: Preview2&, s: wrt::Store&, inst: wcomp::ComponentInstance&
 fn preview2_dispatch(ctx: Preview2&, s: wrt::Store&, inst: wcomp::ComponentInstance&, event: wcomp::ComponentHostCall,
     args: const wcomp::ComponentVal[:], result: wcomp::ComponentVal&) -> wcomp::ComponentError {
     if event.destructor.callback.kind == wcomp::DestructorKind.Payload {
-        if event.destructor.payload.kind == ctx.error_id { let _ = ctx.failures.remove(event.destructor.payload.key); }
+        if event.destructor.payload.kind == ctx.error_id {
+            if slot_remove(ctx.slot_map, ctx.slot_free, SLOT_TAG_FAIL, event.destructor.payload.key) >= 0 {
+                ctx.failures.count -= 1;
+            }
+        }
         release_http(ctx, event.destructor.payload.kind, event.destructor.payload.key);
         release_socket(ctx, event.destructor.payload.kind, event.destructor.payload.key);
         release_file(ctx, event.destructor.payload.kind, event.destructor.payload.key);
         if event.destructor.payload.kind == ctx.input { let _ = ctx.closed_inputs.remove(event.destructor.payload.key); }
-        if event.destructor.payload.kind == ctx.output { let _ = ctx.outputs.remove(event.destructor.payload.key); }
+        if event.destructor.payload.kind == ctx.output {
+            if slot_remove(ctx.slot_map, ctx.slot_free, SLOT_TAG_OUTPUT, event.destructor.payload.key) >= 0 {
+                ctx.outputs.count -= 1;
+            }
+        }
         return wcomp::ComponentError {};
     }
     let id = event.id;
@@ -827,7 +842,10 @@ fn preview2_dispatch(ctx: Preview2&, s: wrt::Store&, inst: wcomp::ComponentInsta
         ctx.next_output += 1;
         let err = p2_handle(inst, result, ctx.output, ctx.own_output, ctx.next_output);
         if err.kind != wcomp::ComponentErrorKind.None { return err; }
-        let _ = ctx.outputs.insert(ctx.next_output, Output { stream: id, .. });
+        let oslot, onew = slot_put(ctx.slot_map, ctx.slot_free, SLOT_TAG_OUTPUT, ctx.next_output, ctx.outputs.items.len);
+        let oval = Output { stream: id, .. };
+        if onew { ctx.outputs.items.push(oval); } else { ctx.outputs.items[oslot] = oval; }
+        ctx.outputs.count += 1;
     } else if id == P2_STDIN {
         ctx.next_input += 1;
         return p2_handle(inst, result, ctx.input, ctx.own_input, ctx.next_input);

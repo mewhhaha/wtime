@@ -672,7 +672,20 @@ fn p1_sorted(fd: i64, f: P1File, cookie: u64, cap: i64, buf: u8[>..]&) -> u32 {
         names.append(cursor.data[rec.start..rec.end]);
         entries.push(P1Entry { rec.ino,p1_kind(rec.mode),start,names.len });
     }
-    sort(entries[2..]) { x, y => compare(names[x.start..x.end], names[y.start..y.end]) < 0 };
+    // Shell sort avoids pulling a generic std::sort instantiation into WASI hosts.
+    var gap = (entries.len - 2) / 2;
+    while gap > 0 {
+        for i in 2 + gap..entries.len {
+            let item = entries[i];
+            var j = i;
+            while j >= 2 + gap && compare(names[entries[j - gap].start..entries[j - gap].end], names[item.start..item.end]) > 0 {
+                entries[j] = entries[j - gap];
+                j -= gap;
+            }
+            entries[j] = item;
+        }
+        gap /= 2;
+    }
     var index = cookie;
     while index < (entries.len as u64) && buf.len < cap {
         let entry = entries[index as i64];

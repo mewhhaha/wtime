@@ -1503,15 +1503,23 @@ fn fast_unpolled(eng: Engine&, s: Store&, inst_id: i64, entry: FastEntry) -> Run
     return fast_slice(eng,s,inst_id,entry.bi,cursor,entry.wide);
 }
 
-fn fast_execute<H>(eng: Engine&, s: Store&, inst_id: i64, entry: FastEntry) -> RunOutcome,bool {
-    var cursor = FastCursor { ip: entry.ip, .. };
+fn fast_step_until_interrupt(eng: Engine&, s: Store&, inst_id: i64, bi: i64, cursor: FastCursor&, wide: bool) -> RunOutcome,bool {
     loop {
-        let out,handled = fast_slice(eng,s,inst_id,entry.bi,cursor,entry.wide);
+        let out,handled = fast_slice(eng,s,inst_id,bi,cursor,wide);
         if out.kind != OutcomeKind.Paused { return out,handled; }
         if store_is_cancelled(s) {
             return RunOutcome {kind: OutcomeKind.Error, err: wtype::err_new(wtype::ErrorKind.ResourceLimit,"execution cancelled"), ..},true;
         }
         if s.quantum == 0 { continue; }
+        return out,handled;
+    }
+}
+
+fn fast_execute<H>(eng: Engine&, s: Store&, inst_id: i64, entry: FastEntry) -> RunOutcome,bool {
+    var cursor = FastCursor { ip: entry.ip, .. };
+    loop {
+        let out,handled = fast_step_until_interrupt(eng,s,inst_id,entry.bi,cursor,entry.wide);
+        if out.kind != OutcomeKind.Paused { return out,handled; }
         let signal = H(HOST_INTERRUPT,0 as u32);
         if signal.kind != OutcomeKind.Returned { return signal,true; }
     }

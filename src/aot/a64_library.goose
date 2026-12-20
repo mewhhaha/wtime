@@ -603,6 +603,9 @@ fn a64_disjoint(a: A64Asm&, base: u32, length: u32, fail: i64) {
 }
 
 fn a64_bind_view(a: A64Asm&, m: const wdec::Module&, roles: const u8[:], role: u8, bind: bool) {
+    var has_role = false;
+    for kind in roles { if kind == role { has_role = true; break; } }
+    if !has_role { a64_status(a,1); return; }
     let fail = a64_new_label(a);
     let selected = a64_new_label(a);
     let publish = a64_new_label(a);

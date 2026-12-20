@@ -821,16 +821,16 @@ fn end_slice(f: u8[:], reserve: u64) {
     if reserve != 0 { put64(f,232,binary::u64le(f,232)+reserve); }
 }
 
-fn native_callback<H>(frames: u8[>..]&, begin: i64, end: i64, s: wrt::Store&, memories: const NativeMemory[:], expected_kind: u32,
-    failure: wtype::Error&, poll: NativePoll&) -> bool {
+fn native_callback_begin(frames: u8[>..]&, begin: i64, end: i64, s: wrt::Store&, memories: const NativeMemory[:],
+    expected_kind: u32) -> bool, u64, i64, u64, u64, bool {
     let f = frames[begin..end];
     let addr = binary::u64le(f,264);
-    if addr >= (s.funcs.len as u64) { return false; }
+    if addr >= (s.funcs.len as u64) { return false,0,0,0,0,false; }
     let func = s.funcs[addr as i64];
     // Native core instances can import earlier instances' core exports.
     // The component dispatcher enters the callee on its own native frame.
     let peer = expected_kind == wrt::HOST_COMPONENT && func.host_kind == wrt::HOST_NATIVE;
-    if !func.is_host || (!peer && func.host_kind != expected_kind) { return false; }
+    if !func.is_host || (!peer && func.host_kind != expected_kind) { return false,0,0,0,0,false; }
     let base = binary::u64le(f,CTX+144);
     let floor = binary::u64le(f,CTX+40);
     let ceiling = binary::u64le(f,288);
@@ -846,9 +846,9 @@ fn native_callback<H>(frames: u8[>..]&, begin: i64, end: i64, s: wrt::Store&, me
     let output_bytes = native_value_bytes(s.host_val_types[func.host_results_start..func.host_results_start+func.host_results_len]);
     if child {
         if input < floor || input > ceiling || output < floor || output > ceiling ||
-            ceiling-input < (input_bytes as u64) || ceiling-output < (output_bytes as u64) { return false; }
-    } else if !binary::range_ok(f,args,input_bytes) || !binary::range_ok(f,results,output_bytes) { return false; }
-    if !sync_memories(s,memories,0) { return false; }
+            ceiling-input < (input_bytes as u64) || ceiling-output < (output_bytes as u64) { return false,0,0,0,0,false; }
+    } else if !binary::range_ok(f,args,input_bytes) || !binary::range_ok(f,results,output_bytes) { return false,0,0,0,0,false; }
+    if !sync_memories(s,memories,0) { return false,0,0,0,0,false; }
     let top = s.stack.len;
     var consumed: i64 = 0;
     var window = -buffer.len;
@@ -862,7 +862,7 @@ fn native_callback<H>(frames: u8[>..]&, begin: i64, end: i64, s: wrt::Store&, me
             let n = if left < buffer.len { left } else { buffer.len };
             if native_store_sync_page(buffer[..n],(input as i64)+consumed,0) != 0 {
                 s.stack.resize(top,wtype::Value {});
-                return false;
+                return false,0,0,0,0,false;
             }
         }
         let v = if child { read_native_value(buffer,consumed-window,kind) }
@@ -874,7 +874,12 @@ fn native_callback<H>(frames: u8[>..]&, begin: i64, end: i64, s: wrt::Store&, me
     // Only the active host call may publish a throw. The ABI uses a
     // separate pointer from the pending record retained by the embedding.
     put64(f,128,0);
-    let err = H(func.host_kind,func.host_id);
+    return true,addr,top,floor,output,child;
+}
+
+fn native_callback_end(frames: u8[>..]&, begin: i64, end: i64, s: wrt::Store&, memories: const NativeMemory[:],
+    addr: u64, top: i64, floor: u64, output: u64, child: bool, err: wtype::Error,
+    failure: wtype::Error&, poll: NativePoll&) -> bool {
     if poll.enabled && s.pause_after_host {
         s.pause_after_host = false;
         if wtype::err_is_ok(err) {
@@ -888,7 +893,16 @@ fn native_callback<H>(frames: u8[>..]&, begin: i64, end: i64, s: wrt::Store&, me
         }
     }
     if !wtype::err_is_ok(err) { failure = err; }
-    return finish_native_callback(frames[begin..end],s,memories,func,top,floor,output,child,err);
+    return finish_native_callback(frames[begin..end],s,memories,s.funcs[addr as i64],top,floor,output,child,err);
+}
+
+fn native_callback<H>(frames: u8[>..]&, begin: i64, end: i64, s: wrt::Store&, memories: const NativeMemory[:], expected_kind: u32,
+    failure: wtype::Error&, poll: NativePoll&) -> bool {
+    let ok, addr, top, floor, output, child = native_callback_begin(frames,begin,end,s,memories,expected_kind);
+    if !ok { return false; }
+    let func = s.funcs[addr as i64];
+    let err = H(func.host_kind,func.host_id);
+    return native_callback_end(frames,begin,end,s,memories,addr,top,floor,output,child,err,failure,poll);
 }
 
 fn finish_native_callback(current: u8[:], s: wrt::Store&, memories: const NativeMemory[:], func: wrt::FuncInst,
@@ -1126,18 +1140,10 @@ fn native_call<GetFibers,H>(frames: u8[>..]&, begin: i64, end: i64, s: wrt::Stor
     return native_call_with_error(frames,begin,end,s,memories,entry,func,kind,trace,failure,poll,GetFibers,H);
 }
 
-fn native_call_with_error<GetFibers,H>(frames: u8[>..]&, begin: i64, end: i64, s: wrt::Store&,
-    memories: const NativeMemory[:], entry: u64, func: u64, kind: u32, trace: NativeTrace&, failure: wtype::Error&, poll: NativePoll&) -> i64 {
-    var result: i64 = 0;
-    if !native_key_ready(s) { return 0x7fff0005; }
-    // Private runner ABI. The low bit remains the fiber resume flag.
-    let sliced = poll.enabled && poll.fuel_interval != 0 && s.budget.has_fuel;
-    poll.fault_pc = 0;
-    let mode = (s.private_key<<1) | (if s.keyed_worker { 32 } else { 0 }) |
-        (if sliced { 64 } else { 0 }) | (if s.native_signal_recovery { 128 } else { 0 });
+fn native_call_enter(frames: u8[>..]&, begin: i64, end: i64, s: wrt::Store&,
+    memories: const NativeMemory[:], entry: u64, func: u64, mode: i64, sliced: bool,
+    failure: wtype::Error&, poll: NativePoll&) -> i64, u64, bool, bool {
     var reserve: u64 = 0;
-    var root = poll.root;
-    var current = poll.current;
     if poll.waiting {
         poll.waiting = false;
         let f = frames[begin..end];
@@ -1153,33 +1159,74 @@ fn native_call_with_error<GetFibers,H>(frames: u8[>..]&, begin: i64, end: i64, s
                 put64(f,336,0x7fff0005);
             } else { put64(f,336,0); }
         } else if !finish_native_callback(f,s,memories,s.funcs[poll.host],poll.top,poll.floor,poll.output,poll.child,failure) {
-            capture_callers(trace,f,current,GetFibers());
-            put64(f,336,0x7fff0001);
+            return 0,0,true,false;
         }
         if sliced { reserve = begin_slice(f,poll.fuel_interval,debit); }
+        return native_store_enter(f,mode|1),reserve,false,true;
+    }
+    // Leaf functions in Rust-produced images can omit the entry poll.
+    // A suspended call must still go through its resume/unwind path.
+    if s.native_epoch_node != 0 && wrt::view_atomic(s.native_epoch_node as i64,0,4,0,0,0) != 0 {
+        return 0x7fff0002,0,false,false;
+    }
+    if !sync_memories(s,memories,1) { return 0x7fff0005,0,false,false; }
+    // Preserve the outer activation across yields. A signal bypasses
+    // the epilogue that normally restores these two Store fields.
+    if s.native_signal_recovery {
+        poll.saved_stop = binary::u64le(frames,begin+64);
+        poll.saved_chain = binary::u64le(frames,begin+72);
+    }
+    put64(frames[begin..end],296,entry);
+    put64(frames[begin..end],312,func);
+    put64(frames[begin..end],344,0);
+    if sliced {
+        // The Store's u64 budget can exceed the guest's signed slot.
+        put64(frames[begin..end],232,s.budget.fuel);
+        reserve = begin_slice(frames[begin..end],poll.fuel_interval,0);
+    }
+    return native_store_enter(frames[begin..end],mode),reserve,false,true;
+}
+
+fn native_call_fuel_step(f: u8[:], s: wrt::Store&, memories: const NativeMemory[:],
+    reserve: u64, poll: NativePoll&) {
+    end_slice(f,reserve);
+    s.budget.fuel = binary::u64le(f,232);
+    let cost = binary::u64le(f,280);
+    if cost == 0 || !sync_memories(s,memories,0) { put64(f,336,0x7fff0005); }
+    else if s.cancelled { put64(f,336,0x7fff0002); }
+    else if cost > s.budget.fuel { put64(f,336,0x7fff0004); }
+    else {
+        poll.pending_debit = cost;
+        poll.waiting = true;
+    }
+}
+
+fn native_call_exit(frames: u8[>..]&, begin: i64, end: i64, s: wrt::Store&,
+    memories: const NativeMemory[:], reserve: u64, result: i64) -> i64 {
+    end_slice(frames[begin..end],reserve);
+    if !sync_memories(s,memories,0) { return 0x7fff0005; }
+    return result;
+}
+
+fn native_call_with_error<GetFibers,H>(frames: u8[>..]&, begin: i64, end: i64, s: wrt::Store&,
+    memories: const NativeMemory[:], entry: u64, func: u64, kind: u32, trace: NativeTrace&, failure: wtype::Error&, poll: NativePoll&) -> i64 {
+    if !native_key_ready(s) { return 0x7fff0005; }
+    // Private runner ABI. The low bit remains the fiber resume flag.
+    let sliced = poll.enabled && poll.fuel_interval != 0 && s.budget.has_fuel;
+    poll.fault_pc = 0;
+    let mode = (s.private_key<<1) | (if s.keyed_worker { 32 } else { 0 }) |
+        (if sliced { 64 } else { 0 }) | (if s.native_signal_recovery { 128 } else { 0 });
+    var root = poll.root;
+    var current = poll.current;
+    var result, reserve, trace_fail, cont = native_call_enter(frames,begin,end,s,memories,entry,func,mode,sliced,failure,poll);
+    if trace_fail {
+        let f = frames[begin..end];
+        capture_callers(trace,f,current,GetFibers());
+        put64(f,336,0x7fff0001);
+        if sliced { reserve = begin_slice(f,poll.fuel_interval,0); }
         result = native_store_enter(f,mode|1);
-    } else {
-        // Leaf functions in Rust-produced images can omit the entry poll.
-        // A suspended call must still go through its resume/unwind path.
-        if s.native_epoch_node != 0 && wrt::view_atomic(s.native_epoch_node as i64,0,4,0,0,0) != 0 {
-            return 0x7fff0002;
-        }
-        if !sync_memories(s,memories,1) { return 0x7fff0005; }
-        // Preserve the outer activation across yields. A signal bypasses
-        // the epilogue that normally restores these two Store fields.
-        if s.native_signal_recovery {
-            poll.saved_stop = binary::u64le(frames,begin+64);
-            poll.saved_chain = binary::u64le(frames,begin+72);
-        }
-        put64(frames[begin..end],296,entry);
-        put64(frames[begin..end],312,func);
-        put64(frames[begin..end],344,0);
-        if sliced {
-            // The Store's u64 budget can exceed the guest's signed slot.
-            put64(frames[begin..end],232,s.budget.fuel);
-            reserve = begin_slice(frames[begin..end],poll.fuel_interval,0);
-        }
-        result = native_store_enter(frames[begin..end],mode);
+    } else if !cont {
+        return result;
     }
     loop {
         if result == 0x7fff0007 && s.native_signal_recovery {
@@ -1193,42 +1240,26 @@ fn native_call_with_error<GetFibers,H>(frames: u8[>..]&, begin: i64, end: i64, s
         }
         if result >= 0 && current == root { break; }
         if result == -3 || result >= 0 {
-            // Re-entry can grow the instance's arenas. Borrow only for
-            // this transition, never across a host callback.
             var fibers = GetFibers();
             let resume = transition_with_trace(trace,fibers,frames,begin,end,root,current,result);
             result = native_store_enter(frames[begin..end],mode|resume);
             continue;
         }
         if result == -5 && sliced {
-            let f = frames[begin..end];
-            end_slice(f,reserve);
+            native_call_fuel_step(frames[begin..end],s,memories,reserve,poll);
             reserve = 0;
-            s.budget.fuel = binary::u64le(f,232);
-            let cost = binary::u64le(f,280);
-            if cost == 0 || !sync_memories(s,memories,0) { put64(f,336,0x7fff0005); }
-            else if s.cancelled { put64(f,336,0x7fff0002); }
-            else if cost > s.budget.fuel { put64(f,336,0x7fff0004); }
-            else {
-                poll.pending_debit = cost;
-                poll.waiting = true;
-            }
         } else if result == -4 {
             var fibers = GetFibers();
             let status = collect_native(trace,frames[..],begin,fibers);
             put64(frames[begin..end],336,status);
-        }
-        else if result == -2 {
+        } else if result == -2 {
             let previous = native_grow(frames,begin,s,memories);
-            // The direct host can restart in sparse memory if the requested
-            // growth exceeds its native reservation or cannot be committed.
             if kind == wrt::HOST_GOOSE && previous == 0xffffffffffffffff {
                 result = 0x7fff0005;
                 break;
             }
             put64(frames[begin..end],336,previous);
-        }
-        else if result != -1 { break; }
+        } else if result != -1 { break; }
         else {
             end_slice(frames[begin..end],reserve);
             if !native_callback(frames,begin,end,s,memories,kind,failure,poll,H) {
@@ -1248,14 +1279,10 @@ fn native_call_with_error<GetFibers,H>(frames: u8[>..]&, begin: i64, end: i64, s
     if root >= 0 {
         var fibers = GetFibers();
         fibers.stacks[root] = Fiber {};
-        // A completed poll can start a different export. Neither the
-        // root nor the last suspended child owns a stack slot anymore.
         poll.root = -1;
         poll.current = -1;
     }
-    end_slice(frames[begin..end],reserve);
-    if !sync_memories(s,memories,0) { return 0x7fff0005; }
-    return result;
+    return native_call_exit(frames,begin,end,s,memories,reserve,result);
 }
 
 fn release_exceptions(f: u8[:]) {

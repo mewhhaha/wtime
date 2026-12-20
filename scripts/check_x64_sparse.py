@@ -12,6 +12,7 @@ DRIVER_C = r"""
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <xmmintrin.h>
 
 typedef int32_t (*host_fn_t)(void *, void *, uint32_t, uint64_t, uint64_t, uint64_t *);
 typedef void *(*fn_new)(void *, host_fn_t, uint64_t, uint8_t *);
@@ -54,7 +55,10 @@ int main(int argc, char **argv) {
         memset(mem, 0, mem_len);
         uint64_t res = 0;
         tr = 0;
+        // Round upward in the host to expose missing Wasm rounding isolation.
+        _mm_setcsr(0x5f80);
         int32_t rc = b_call(h, (const uint8_t *)name, strlen(name), (uint64_t)arg, &res, &tr);
+        if (_mm_getcsr() != 0x5f80) { fprintf(stderr, "host MXCSR changed in %s\n", name); return 7; }
         uint64_t mh = hash_mem(mem, mem_len);
         printf("%s %08llx rc=%d tr=%u res=%08llx mem=%016llx\n",
                name, arg, rc, (unsigned)tr, (unsigned long long)(uint32_t)res, (unsigned long long)mh);

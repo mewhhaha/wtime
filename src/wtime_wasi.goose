@@ -12,26 +12,15 @@ import wasi.native;
 
 fn main() {
     let argv = args();
-    if argv.len < 2 {
+    if argv.len < 2 || argv[1] == "--help" || argv[1] == "-h" {
         write_stdout("usage: wtime-wasi [--dir HOST[::GUEST]] [--ro-dir HOST[::GUEST]] module.wasm [-- args...]\n");
         exit(0);
     }
 
-    var module_pool = wdec::Module {};
-    var eng = wrt::Engine { pool: module_pool, .. };
-    let _ = wrt::engine_init(eng, wtype::config_all_phase3());
-    var store = wrt::Store {};
-    wrt::store_init(store, eng);
-    let hosts = wwasi::wasi_register_imports(eng, store);
-    if !wtype::err_is_ok(hosts) {
-        write_stderr("wtime-wasi: ");
-        write_stderr(hosts.msg);
-        write_stderr("\n");
-        exit(wtype::cli_exit_code(hosts.kind));
-    }
-
     var files = wwasi::Preview1Files { standalone: true, .. };
     var mod_path: u8[>..] = [];
+    var preopens: i64[>..] = [];
+    var arg_indices: i64[>..] = [];
     var idx: i64 = 1;
     var after_sep = false;
     while idx < argv.len {
@@ -62,8 +51,10 @@ fn main() {
             let guest = spec[at..];
             if dir.len == 0 || guest.len == 0 { write_stderr("wtime-wasi: empty mount path\n"); exit(1); }
             let fd = wwasi::native_preopen(dir);
-            if fd == -38 { wwasi::wasi_add_preopen(store, guest); }
-            else if !wwasi::p1_preopen(files, fd, guest, !readonly) {
+            if fd == -38 {
+                preopens.push(idx);
+                preopens.push(at + start);
+            } else if !wwasi::p1_preopen(files, fd, guest, !readonly) {
                 write_stderr("wtime-wasi: failed to preopen directory\n");
                 exit(1);
             }
@@ -72,9 +63,9 @@ fn main() {
         }
         if mod_path.len == 0 && !after_sep {
             mod_path.append(a);
-            wwasi::wasi_add_arg(store, a);
+            arg_indices.push(idx);
         } else {
-            wwasi::wasi_add_arg(store, a);
+            arg_indices.push(idx);
         }
         idx += 1;
     }
@@ -90,6 +81,24 @@ fn main() {
         write_stderr(msg);
         exit(1);
     }
+    var module_pool = wdec::Module {};
+    var eng = wrt::Engine { pool: module_pool, .. };
+    let _ = wrt::engine_init(eng, wtype::config_all_phase3());
+    var store = wrt::Store {};
+    wrt::store_init(store, eng);
+    let hosts = wwasi::wasi_register_imports(eng, store);
+    if !wtype::err_is_ok(hosts) {
+        write_stderr("wtime-wasi: ");
+        write_stderr(hosts.msg);
+        write_stderr("\n");
+        exit(wtype::cli_exit_code(hosts.kind));
+    }
+    var p: i64 = 0;
+    while p < preopens.len {
+        wwasi::wasi_add_preopen(store, argv[preopens[p]][preopens[p+1]..]);
+        p += 2;
+    }
+    for ai in arg_indices { wwasi::wasi_add_arg(store, argv[ai]); }
     let mod_id, ec = wrt::engine_compile_single(eng, raw);
     if !wtype::err_is_ok(ec) {
         var msg: u8[>..] = [];

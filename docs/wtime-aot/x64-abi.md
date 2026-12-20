@@ -294,7 +294,9 @@ All three cdylib backends (`x64`, `aarch64`, `c`) expose the 18 core Library Pro
 - **MXCSR isolation**: both x86-64 cdylib backends (`x64`, `c`) save host MXCSR on entry, execute Wasm
   under canonical `0x1f80` (subnormals preserved, round-to-nearest-even), restore
   host MXCSR around `host_fn` callbacks, and restore host MXCSR on normal or
-  trapping return.
+  trapping return. For fully decoded x64 libraries without function imports,
+  the compiler can omit the save and restore when all bodies use only integer
+  operations that leave the host floating-point environment untouched.
 - **No cross-frame unwinding**: panics, C++ exceptions, and `longjmp` must never
   unwind across generated frames.
 

@@ -1,5 +1,6 @@
 namespace waot;
 
+import binary;
 import types.types;
 import decode.module;
 import aot.elf;
@@ -40,7 +41,7 @@ fn xl_symbol(a: X64Asm&, names: u8[>..]&, syms: ElfSym[>..]&, name: const u8[:])
 }
 
 fn xl_status(a: X64Asm&, code: u32) {
-    x64_mov_ri32(a,RAX,code);
+    if code == 0 { x64_xor_rr(a,false,RAX,RAX); } else { x64_mov_ri32(a,RAX,code); }
     x64_ret(a);
 }
 
@@ -85,15 +86,35 @@ fn xl_metadata(a: X64Asm&, m: const wdec::Module&, names: u8[>..]&, syms: ElfSym
     }
     xl_status(a,1);
     xl_symbol(a,names,syms,"wtime_aot_trap_message");
+    let fail = x64_new_label(a);
     x64_movzx_r8(a,RDI,RDI);
+    x64_sub_ri(a,false,RDI,1);
+    x64_cmp_ri(a,false,RDI,LIBRARY_TRAPS.len as i32);
+    x64_jcc(a,CC_AE,fail);
+    // Align table to 4 bytes; each entry is (u32 offset_from_table, u32 byte_len).
+    while (a.rodata.len & 3) != 0 { a.rodata.push(0); }
+    let table_off = a.rodata.len;
+    let header_bytes = LIBRARY_TRAPS.len * 8;
+    for _ in 0..header_bytes { a.rodata.push(0); }
     for msg,i in LIBRARY_TRAPS {
-        let next = x64_new_label(a);
-        x64_cmp_ri(a,false,RDI,(i+1) as i32);
-        x64_jcc(a,CC_NE,next);
-        xl_string(a,RSI,RDX,msg);
-        xl_status(a,0);
-        x64_bind(a,next);
+        let rel = (a.rodata.len - table_off) as u32;
+        let len = msg.len as u32;
+        a.rodata.append(msg);
+        let at = table_off + i * 8;
+        for k in 4 {
+            a.rodata[at + k] = (rel >> (k * 8)) as! u8;
+            a.rodata[at + 4 + k] = (len >> (k * 8)) as! u8;
+        }
     }
+    x64_lea_rip(a,RCX,2,table_off);
+    x64_shift_imm(a,false,4,RDI,3);
+    x64_load_idx32(a,RAX,RCX,RDI);
+    x64_add_rr(a,true,RAX,RCX);
+    xl_optional(a,RSI,RAX,8);
+    x64_load_idx32_d(a,RAX,RCX,RDI,4);
+    xl_optional(a,RDX,RAX,8);
+    xl_status(a,0);
+    x64_bind(a,fail);
     xl_status(a,1);
 }
 
@@ -103,6 +124,32 @@ fn xl_match(a: X64Asm&, name: const u8[:], miss: i64) {
     x64_jcc(a,CC_NE,miss);
     if name.len == 0 { return; }
     xl_zero(a,RSI,miss);
+    // Compare short names in place, keeping all argument registers live.
+    // The first and last loads can overlap but never cross the name.
+    if name.len <= 8 {
+        if name.len >= 4 {
+            let first,_ = binary::read_u32le(name,0);
+            x64_alu_mi(a,false,7,RSI,0,first as! i32);
+            if name.len > 4 {
+                x64_jcc(a,CC_NE,miss);
+                let last,_ = binary::read_u32le(name,name.len-4);
+                x64_alu_mi(a,false,7,RSI,(name.len-4) as i32,last as! i32);
+            }
+        } else {
+            if name.len >= 2 {
+                let first,_ = binary::read_u16le(name,0);
+                x64_load_disp16_zx(a,RAX,RSI,0);
+                x64_cmp_ri(a,false,RAX,first as i32);
+                if name.len == 3 { x64_jcc(a,CC_NE,miss); }
+            }
+            if name.len != 2 {
+                x64_load_disp8_zx(a,RAX,RSI,(name.len-1) as i32);
+                x64_cmp_ri(a,false,RAX,name[name.len-1] as i32);
+            }
+        }
+        x64_jcc(a,CC_NE,miss);
+        return;
+    }
     x64_push(a,RDI); x64_push(a,RSI); x64_push(a,RCX);
     let offset = x64_add_rodata(a,name);
     x64_lea_rip(a,RDI,2,offset);
@@ -193,6 +240,29 @@ fn xl_grow(a: X64Asm&, m: const wdec::Module&, guards: bool) {
     x64_ret(a);
 }
 
+// If every body is present and only executes integer operations, no
+// guest instruction can observe or modify the caller's floating-point
+// environment. Keep the full protocol for callbacks and mixed modules.
+fn xl_integer_only(m: const wdec::Module&) -> bool {
+    if m.imported_funcs != 0 || m.bodies.len == 0 { return false; }
+    var end: i64 = 0;
+    for body in m.bodies {
+        if body.insns_len == 0 || body.insns_start < end { return false; }
+        end = body.insns_start + body.insns_len;
+        if end > m.insns.len { return false; }
+        for ip in body.insns_start..end {
+            let op = m.insns[ip].opcode;
+            if op <= 0x05 || (op >= 0x0b && op <= 0x10) || op == 0x1a || op == 0x1b ||
+               (op >= 0x20 && op <= 0x24) || op == 0x28 || op == 0x29 ||
+               (op >= 0x2c && op <= 0x37) || (op >= 0x3a && op <= 0x42) ||
+               (op >= 0x45 && op <= 0x5a) || (op >= 0x67 && op <= 0x8a) ||
+               op == 0xa7 || op == 0xac || op == 0xad || (op >= 0xc0 && op <= 0xc4) { continue; }
+            return false;
+        }
+    }
+    return true;
+}
+
 // Host frame (16-byte aligned): saved and guest MXCSR, result and trap
 // pointers, previous host frame, entry kind (0 new, 1 call, 2 active).
 fn xl_enter(a: X64Asm&, result: u8, trap: u8, kind: u32) {
@@ -212,10 +282,12 @@ fn xl_enter(a: X64Asm&, result: u8, trap: u8, kind: u32) {
     x64_push(a,RBP); x64_push(a,RBX);
     x64_push(a,R12); x64_push(a,R13); x64_push(a,R14); x64_push(a,R15);
     x64_sub_ri(a,true,RSP,if a.native_gc { 56 } else { 40 });
-    a.code.append([0x0f,0xae,0x1c,0x24]); // stmxcsr [rsp]
-    x64_mov_ri32(a,RAX,0x1f80);
-    x64_mov_mr(a,false,RSP,4,RAX);
-    a.code.append([0x0f,0xae,0x54,0x24,4]); // ldmxcsr [rsp+4]
+    if !a.integer_library {
+        a.code.append([0x0f,0xae,0x1c,0x24]); // stmxcsr [rsp]
+        x64_mov_ri32(a,RAX,0x1f80);
+        x64_mov_mr(a,false,RSP,4,RAX);
+        a.code.append([0x0f,0xae,0x54,0x24,4]); // ldmxcsr [rsp+4]
+    }
     x64_mov_mr(a,true,RSP,8,result);
     x64_mov_mr(a,true,RSP,16,trap);
     x64_mov_ri32(a,RAX,kind);
@@ -223,7 +295,9 @@ fn xl_enter(a: X64Asm&, result: u8, trap: u8, kind: u32) {
 }
 
 fn xl_leave(a: X64Asm&) {
-    a.code.append([0x0f,0xae,0x14,0x24]); // ldmxcsr [rsp]
+    if !a.integer_library {
+        a.code.append([0x0f,0xae,0x14,0x24]); // ldmxcsr [rsp]
+    }
     x64_add_ri(a,true,RSP,if a.native_gc { 56 } else { 40 });
     x64_pop(a,R15); x64_pop(a,R14); x64_pop(a,R13); x64_pop(a,R12);
     x64_pop(a,RBX); x64_pop(a,RBP);
@@ -540,7 +614,7 @@ fn xl_success(a: X64Asm&, width: u8) {
     x64_mov_rm(a,true,RSP,R15,XL_HOST_SP);
     x64_mov_rm(a,true,RDX,RSP,8);
     xl_optional(a,RDX,RAX,width);
-    x64_mov_ri32(a,RAX,0);
+    x64_xor_rr(a,false,RAX,RAX);
     xl_resume(a);
 }
 
@@ -555,7 +629,8 @@ fn xl_call(a: X64Asm&, m: const wdec::Module&, funcs: const i64[:]) {
     let busy = x64_new_label(a);
     let done = x64_new_label(a);
     xl_zero(a,RDI,missing);
-    xl_handle(a,false,busy);
+    x64_cmp_mi8(a,true,RDI,XL_STATE,0);
+    x64_jcc(a,CC_NE,busy);
     for ex in m.exports {
         if ex.kind != wtype::ExternalKind.Func { continue; }
         let idx,_ = wdec::mod_func_type_idx(m,ex.index);
@@ -620,15 +695,26 @@ fn xl_fixed(a: X64Asm&, m: const wdec::Module&, funcs: const i64[:], name: const
 
 fn xl_library(a: X64Asm&, m: const wdec::Module&, funcs: const i64[:], guards: bool,
     init: i64, landing: i64, exit: i64, roles: const u8[:], names: u8[>..]&, syms: ElfSym[>..]&, pgo: const Pgo&) {
+    a.integer_library = xl_integer_only(m);
     let release = x64_new_label(a);
     xl_failure(a,landing,release,exit);
     xl_metadata(a,m,names,syms);
+    // Keep per-symbol offsets exact: only relax single-symbol spans below.
+    a.relax_branches = true;
+    var sc = a.code.len; var sf = a.fixups.len; var sl = a.labels.len;
     xl_symbol(a,names,syms,"wtime_aot_new");
     xl_new(a,init);
+    x64_relax_branches(a,sc,sf,sl);
+    sc = a.code.len; sf = a.fixups.len; sl = a.labels.len;
     xl_symbol(a,names,syms,"wtime_aot_drop");
     xl_drop(a,m,guards,release,pgo,roles);
+    x64_relax_branches(a,sc,sf,sl);
+    sc = a.code.len; sf = a.fixups.len; sl = a.labels.len;
     xl_symbol(a,names,syms,"wtime_aot_call_export");
     xl_call(a,m,funcs);
+    x64_relax_branches(a,sc,sf,sl);
+    sc = a.code.len; sf = a.fixups.len; sl = a.labels.len;
+    a.relax_branches = false;
     xl_symbol(a,names,syms,"wtime_aot_call_allocate");
     xl_fixed(a,m,funcs,"wtime:allocate",false);
     xl_symbol(a,names,syms,"wtime_aot_call_reset");
@@ -733,6 +819,9 @@ fn xl_disjoint(a: X64Asm&, base: i32, length: i32, leading: i32, fail: i64) {
 }
 
 fn xl_bind_view(a: X64Asm&, m: const wdec::Module&, roles: const u8[:], role: u8, bind: bool, guards: bool) {
+    var has_role = false;
+    for kind in roles { if kind == role { has_role = true; break; } }
+    if !has_role { xl_status(a,1); return; }
     let fail = x64_new_label(a);
     let selected = x64_new_label(a);
     let publish = x64_new_label(a);

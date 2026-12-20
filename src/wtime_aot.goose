@@ -233,8 +233,8 @@ fn run_aot_compile(
     let spectre = options.spectre;
     var c_opt = c_opt_in;
     let validating = clock_ns();
-    if backend == "x64" && !options.incremental && (!cdylib || !direct_exports()) && !options.debug && !spectre && !options.small
-        && options.generate == 0 && options.profile == 0 && raw.len >= 131072 {
+    if backend == "x64" && !options.incremental && (!cdylib || !direct_exports()) && !options.debug && !spectre
+        && options.generate == 0 && options.profile == 0 && raw.len >= 65536 {
         var pm = wdec::Module {};
         var partifact: u8[>..] = [];
         let p_ok, p_err = waot::try_compile_x64_parallel(raw, options, argv, init_export, NUMBER_SUPPORT, PROCESS_SUPPORT, partifact, pm, profile);

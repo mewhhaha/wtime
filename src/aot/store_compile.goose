@@ -14,6 +14,7 @@ import decode.module;
 import decode.decoder;
 import validate.validator;
 import aot.x64_asm;
+import aot.x64_vreg;
 import aot.x64_codegen;
 import aot.library;
 import aot.pgo;
@@ -248,6 +249,15 @@ fn store_emit(session: StoreSession&, eng: wrt::Engine&, profile: StoreProfile, 
     a.debug_info = profile.debug_info;
     a.optimize_store = get_opt_level(profile) != OptLevel.None;
     a.compact_store = get_opt_level(profile) == OptLevel.SpeedAndSize;
+    a.relax_store = !profile.debug_info && !session.enabled && !placement.layout && !placement.outline;
+    let first_mem_unshared = m.imported_memories == 0 && m.memories.len > 0 && !m.memories[0].shared;
+    if !session.enabled && m.imported_memories + m.memories.len > 0 { a.grow_helper = x64_new_label(a); }
+    var all_cold_stubs = ColdStubPool {
+        allow_traps: false,
+        traps_unreachable: -1,
+        memcpy_lbl: if !profile.spectre && !session.enabled && first_mem_unshared { x64_new_label(a) } else { -1 },
+        ..
+    };
     var plan = StorePlan { canon_count: eng.canonical_parents.len as u32, .. };
     plan.slots.append(eng.canonical_ids);
     let outline = placement.outline;
@@ -437,7 +447,7 @@ fn store_emit(session: StoreSession&, eng: wrt::Engine&, profile: StoreProfile, 
                 a.short_guards.clear();
                 a.outlining = true;
             }
-            let err = x64_compile_func(a,m,i,labels,traps,false,dispatch,&pgo,plan.vectors,stack,fuel_trap,costs,profile.spectre,done,plan.slots,segments,plan.canon_count,alloc_fail,plan.fields);
+            let err = x64_compile_func(a,m,i,labels,traps,false,dispatch,&pgo,plan.vectors,stack,fuel_trap,costs,profile.spectre,done,plan.slots,segments,plan.canon_count,alloc_fail,plan.fields,false,-1,false,[],true,&all_cold_stubs);
             if !wtype::err_is_ok(err) { return false; }
             if outline {
                 if a.outlining && !outline_body(a,outline.functions[pool.index[i]],pool,body,local_labels,
@@ -463,6 +473,14 @@ fn store_emit(session: StoreSession&, eng: wrt::Engine&, profile: StoreProfile, 
         if a.splitting && profile.debug_info { startup_debug(a,layout,debug,m.imported_funcs); }
     }
     emit_outline_pool(a,pool);
+    if all_cold_stubs.memcpy_used {
+        vs_emit_fast_memcpy_helper(a, all_cold_stubs.memcpy_lbl, traps.bounds);
+    }
+    if a.grow_used {
+        x64_bind(a,a.grow_helper);
+        store_grow_body(a,0);
+        x64_ret(a);
+    }
     for i in m.imported_funcs {
         x64_bind(a,labels[i]);
         store_import(a,m,m.subtypes[plan.func_types[i]],i,done,shared,stack);

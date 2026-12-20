@@ -585,9 +585,7 @@ fn store_select_memory(a: X64Asm&, index: u32) {
     x64_mov_rm(a,true,R13,R10,8);
 }
 
-fn store_grow(a: X64Asm&, wide: bool, index: u32) {
-    x64_pop(a,RDX);
-    if !wide { x64_mov_rr(a,false,RDX,RDX); }
+fn store_grow_body(a: X64Asm&, index: u32) {
     x64_push(a,RBP);
     x64_mov_rr(a,true,RBP,RSP);
     a.code.append("\x48\x83\xe4\xf0");
@@ -601,6 +599,17 @@ fn store_grow(a: X64Asm&, wide: bool, index: u32) {
     x64_mov_rr(a,true,RSP,RBP);
     x64_pop(a,RBP);
     store_mem_regs(a);
+}
+
+fn store_grow(a: X64Asm&, wide: bool, index: u32) {
+    x64_pop(a,RDX);
+    if !wide { x64_mov_rr(a,false,RDX,RDX); }
+    if a.grow_helper >= 0 && index == 0 {
+        a.grow_used = true;
+        x64_call(a,a.grow_helper);
+    } else {
+        store_grow_body(a,index);
+    }
     x64_push(a,RAX);
 }
 

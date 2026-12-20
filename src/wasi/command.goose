@@ -105,37 +105,38 @@ fn run_planned_command(eng: wrt::Engine&, s: wrt::Store&, ctx: Preview2&, limits
     return status,linked,result;
 }
 
-fn execute_component_command<H>(eng: wrt::Engine&, s: wrt::Store&, ctx: Preview2&, l: wcomp::ComponentLinker&,
-    inst: wcomp::ComponentInstance&, plan: wcomp::ComponentPre&) -> i32, bool, wcomp::ComponentError {
-    var linked = wcomp::prelink_component(eng,l,plan);
-    if linked.kind == wcomp::ComponentErrorKind.None && ctx.pool.limit > 0 {
+fn prepare_component_command(eng: wrt::Engine&, ctx: Preview2&, l: wcomp::ComponentLinker&,
+    plan: wcomp::ComponentPre&) -> wcomp::ComponentError {
+    let linked = wcomp::prelink_component(eng,l,plan);
+    if linked.kind != wcomp::ComponentErrorKind.None {
+        close_sockets(ctx);
+        return wcomp::component_error(linked.kind, linked.message);
+    }
+    if ctx.pool.limit > 0 {
         let needs = SlotRequest { stores: 1, instances: plan.core_instances, memories: plan.memories, tables: plan.tables };
         let rc = take_slots(ctx.pool,needs);
         if rc != 0 {
             close_sockets(ctx);
-            if rc < 0 { return 1,false,wcomp::component_error(wcomp::ComponentErrorKind.Runtime,"failed to reserve pooling resources"); }
-            return 1,false,wcomp::component_error(wcomp::ComponentErrorKind.Runtime,
+            if rc < 0 { return wcomp::component_error(wcomp::ComponentErrorKind.Runtime,"failed to reserve pooling resources"); }
+            return wcomp::component_error(wcomp::ComponentErrorKind.Runtime,
                 str("maximum concurrent ",slot_name(rc)," limit of ",ctx.pool.limit," reached"));
         }
         ctx.held = needs;
     }
-    if linked.kind == wcomp::ComponentErrorKind.None {
-        linked = wcomp::instantiate_prepared(eng,s,plan,inst,H);
-    }
-    if linked.kind != wcomp::ComponentErrorKind.None { close_sockets(ctx); return 1, false, wcomp::component_error(linked.kind, linked.message); }
-    let argv: wcomp::ComponentVal[0] = [];
-    var result = wcomp::ComponentVal {};
-    var interface: const u8[:] = P2_RUN;
-    if ctx.preview3 {
-        interface = P3_RUN;
-        let id, _ = wcomp::get_func(inst, "run", P3_RUN);
-        if id < 0 {
-            let top, _ = wcomp::get_func(inst, "run");
-            if top < 0 { return 1, true, wcomp::link_error("component does not export 'wasi:cli/run@0.3.0::run'"); }
-            interface = "";
-        }
-    }
-    let err = wcomp::call_interface(eng, s, inst, interface, "run", argv, result,H);
+    return wcomp::ComponentError {};
+}
+
+fn select_run_interface(ctx: const Preview2&, inst: const wcomp::ComponentInstance&) -> const u8[:], wcomp::ComponentError {
+    if !ctx.preview3 { return P2_RUN, wcomp::ComponentError {}; }
+    let id, _ = wcomp::get_func(inst, "run", P3_RUN);
+    if id >= 0 { return P3_RUN, wcomp::ComponentError {}; }
+    let top, _ = wcomp::get_func(inst, "run");
+    if top < 0 { return "", wcomp::link_error("component does not export 'wasi:cli/run@0.3.0::run'"); }
+    return "", wcomp::ComponentError {};
+}
+
+fn finish_component_command(ctx: Preview2&, inst: const wcomp::ComponentInstance&,
+    result: wcomp::ComponentVal, err: wcomp::ComponentError) -> i32, bool, wcomp::ComponentError {
     close_sockets(ctx);
     if ctx.exited { return ctx.code, true, wcomp::ComponentError {}; }
     if err.kind != wcomp::ComponentErrorKind.None { return 1, true, wcomp::component_error(err.kind, err.message); }
@@ -146,4 +147,18 @@ fn execute_component_command<H>(eng: wrt::Engine&, s: wrt::Store&, ctx: Preview2
     }
     if result.ty == ctx.unit_result { return result.bits as i32, true, wcomp::ComponentError {}; }
     return 1, true, wcomp::canon_error("unexpected return value from wasi:cli/run@0.2.0::run");
+}
+
+fn execute_component_command<H>(eng: wrt::Engine&, s: wrt::Store&, ctx: Preview2&, l: wcomp::ComponentLinker&,
+    inst: wcomp::ComponentInstance&, plan: wcomp::ComponentPre&) -> i32, bool, wcomp::ComponentError {
+    let prep = prepare_component_command(eng, ctx, l, plan);
+    if prep.kind != wcomp::ComponentErrorKind.None { return 1, false, prep; }
+    let linked = wcomp::instantiate_prepared(eng,s,plan,inst,H);
+    if linked.kind != wcomp::ComponentErrorKind.None { close_sockets(ctx); return 1, false, wcomp::component_error(linked.kind, linked.message); }
+    let interface, sel_err = select_run_interface(ctx, inst);
+    if sel_err.kind != wcomp::ComponentErrorKind.None { return 1, true, sel_err; }
+    let argv: wcomp::ComponentVal[0] = [];
+    var result = wcomp::ComponentVal {};
+    let err = wcomp::call_interface(eng, s, inst, interface, "run", argv, result, H);
+    return finish_component_command(ctx, inst, result, err);
 }

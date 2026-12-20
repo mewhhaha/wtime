@@ -403,6 +403,127 @@ struct CliStreams {
     cwd: i64 = 0,
 }
 
+// Shared u64->slot index so Preview2 host maps share a single dictionary<u64, i64>
+// instantiation instead of monomorphizing hash-table code per value type.
+let SLOT_TAG_FAIL: i64 = 1;
+let SLOT_TAG_WAIT: i64 = 2;
+let SLOT_TAG_SOCK_IN: i64 = 3;
+let SLOT_TAG_SOCK_OUT: i64 = 4;
+let SLOT_TAG_DGRAM: i64 = 5;
+let SLOT_TAG_RESOLVER: i64 = 6;
+let SLOT_TAG_DESC: i64 = 7;
+let SLOT_TAG_DIR: i64 = 8;
+let SLOT_TAG_FILE_IN: i64 = 9;
+let SLOT_TAG_FS_STREAM: i64 = 10;
+let SLOT_TAG_OUTPUT: i64 = 11;
+let SLOT_KEY_MASK: u64 = 0x03ffffffffffffff;
+let SLOT_FREE_BIT: u64 = 0x0400000000000000;
+let SLOT_TAG_MASK: u64 = 0xf800000000000000;
+
+fn slot_tkey(tag: i64, key: u64) -> u64 {
+    return ((tag as u64) << 59) | (key & SLOT_KEY_MASK);
+}
+
+fn slot_fkey(tag: i64, slot: i64) -> u64 {
+    return ((tag as u64) << 59) | SLOT_FREE_BIT | ((slot as u64) & SLOT_KEY_MASK);
+}
+
+fn slot_get(map: const dictionary<u64, i64>&, tag: i64, key: u64) -> i64 {
+    let found = map.get(slot_tkey(tag, key));
+    if found { return found; }
+    return -1;
+}
+
+fn slot_put(map: dictionary<u64, i64>&, heads: i64[12]&, tag: i64, key: u64, next_len: i64) -> i64, bool {
+    let tk = slot_tkey(tag, key);
+    let existing = map.get(tk);
+    if existing { return existing, false; }
+    let head = heads[tag];
+    if head >= 0 {
+        let fk = slot_fkey(tag, head);
+        var prev: i64 = -1;
+        {
+            let link = map.get(fk);
+            if link { prev = link; }
+        }
+        let _ = map.remove(fk);
+        heads[tag] = prev;
+        let _ = map.insert(tk, head);
+        return head, false;
+    }
+    let _ = map.insert(tk, next_len);
+    return next_len, true;
+}
+
+fn slot_remove(map: dictionary<u64, i64>&, heads: i64[12]&, tag: i64, key: u64) -> i64 {
+    let tk = slot_tkey(tag, key);
+    var slot: i64 = -1;
+    {
+        let found = map.get(tk);
+        if !found { return -1; }
+        slot = found;
+    }
+    let _ = map.remove(tk);
+    let fk = slot_fkey(tag, slot);
+    let _ = map.insert(fk, heads[tag]);
+    heads[tag] = slot;
+    return slot;
+}
+
+fn slot_clear_tag(map: dictionary<u64, i64>&, heads: i64[12]&, tag: i64) {
+    let prefix = (tag as u64) << 59;
+    var stale: u64[>..] = [];
+    map.each() { k, v =>
+        let _ = v;
+        if (k & SLOT_TAG_MASK) == prefix { stale.push(k); }
+    };
+    for k in stale { let _ = map.remove(k); }
+    heads[tag] = -1;
+}
+
+fn slot_collect_keys(map: const dictionary<u64, i64>&, tag: i64, out: u64[>..]&) {
+    let prefix = (tag as u64) << 59;
+    map.each() { k, v =>
+        let _ = v;
+        if (k & SLOT_TAG_MASK) == prefix && (k & SLOT_FREE_BIT) == 0 { out.push(k & SLOT_KEY_MASK); }
+    };
+}
+
+struct FailureMap {
+    count: i64 = 0,
+    items: StreamFailure[>..] = [],
+}
+
+struct SocketRefMap {
+    count: i64 = 0,
+    items: SocketRef[>..] = [],
+}
+
+struct ResolverMap {
+    count: i64 = 0,
+    items: Resolver[>..] = [],
+}
+
+struct DescriptorMap {
+    count: i64 = 0,
+    items: FileAccess[>..] = [],
+}
+
+struct DirectoryMap {
+    count: i64 = 0,
+    items: DirectoryCursor[>..] = [],
+}
+
+struct FileStreamMap {
+    count: i64 = 0,
+    items: FileStream[>..] = [],
+}
+
+struct OutputMap {
+    count: i64 = 0,
+    items: Output[>..] = [],
+}
+
 root struct Preview2 {
     pool: SlotPool = SlotPool {},
     held: SlotRequest = SlotRequest {},
@@ -417,8 +538,10 @@ root struct Preview2 {
     epoch_deadline: i64 = -1,
     epoch_expired: bool = false,
     interrupt_fd: i64 = -1,
+    slot_map: dictionary<u64, i64> = dictionary<u64, i64> {},
+    slot_free: i64[12] = [-1; 12],
     next_error: u64 = 0,
-    failures: dictionary<u64, StreamFailure> = dictionary<u64, StreamFailure> {},
+    failures: FailureMap = FailureMap {},
     transport: HttpTransport = HttpTransport {},
     http: HttpTypes = HttpTypes {},
     max_http_headers: i64 = 256,
@@ -437,7 +560,7 @@ root struct Preview2 {
     http_pool: u8[>..] = [],
     http_free: FreeHttpBlock[>..] = [],
     messages: dictionary<u64, HttpMessage> = dictionary<u64, HttpMessage> {},
-    http_inputs: dictionary<u64, u64> = dictionary<u64, u64> {},
+    http_inputs: dictionary<u64, i64> = dictionary<u64, i64> {},
     // Network access is denied unless the embedder explicitly opts in.
     allow_loopback: bool = false,
     allow_net: bool = false,
@@ -447,22 +570,22 @@ root struct Preview2 {
     sockets: dictionary<u64, Socket> = dictionary<u64, Socket> {},
     send_buffers: u8[>..] = [],
     free_buffers: i64[>..] = [],
-    socket_waits: dictionary<u64, SocketRef> = dictionary<u64, SocketRef> {},
-    socket_inputs: dictionary<u64, SocketRef> = dictionary<u64, SocketRef> {},
-    socket_outputs: dictionary<u64, SocketRef> = dictionary<u64, SocketRef> {},
-    datagram_streams: dictionary<u64, SocketRef> = dictionary<u64, SocketRef> {},
+    socket_waits: SocketRefMap = SocketRefMap {},
+    socket_inputs: SocketRefMap = SocketRefMap {},
+    socket_outputs: SocketRefMap = SocketRefMap {},
+    datagram_streams: SocketRefMap = SocketRefMap {},
     dns_jobs: DnsLookup[>..] = [],
     dns_tcp: u8[>..] = [],
     dns_next_token: u64 = 0,
     dns_config: u8[>..] = [],
     dns_port: i64 = 53,
-    resolvers: dictionary<u64, Resolver> = dictionary<u64, Resolver> {},
+    resolvers: ResolverMap = ResolverMap {},
     net: NetworkTypes = NetworkTypes {},
     mounts: Mount[>..] = [],
     mount_names: u8[>..] = [],
-    descriptors: dictionary<u64, FileAccess> = dictionary<u64, FileAccess> {},
-    directories: dictionary<u64, DirectoryCursor> = dictionary<u64, DirectoryCursor> {},
-    file_inputs: dictionary<u64, FileStream> = dictionary<u64, FileStream> {},
+    descriptors: DescriptorMap = DescriptorMap {},
+    directories: DirectoryMap = DirectoryMap {},
+    file_inputs: FileStreamMap = FileStreamMap {},
     descriptor: u32 = 0,
     dir_stream: u32 = 0,
     fs_future: i64 = 0,
@@ -471,13 +594,13 @@ root struct Preview2 {
     fs_next: i64 = 0,
     fs_read: i64 = 0,
     fs_list: i64 = 0,
-    fs_streams: dictionary<u64, FileStream> = dictionary<u64, FileStream> {},
+    fs_streams: FileStreamMap = FileStreamMap {},
     fs_results: i64[28] = [0; 28],
     fs_error_option: i64 = 0,
     input: u32 = 0,
     own_input: i64 = 0,
     next_input: u64 = 0,
-    closed_inputs: dictionary<u64, bool> = dictionary<u64, bool> {},
+    closed_inputs: dictionary<u64, i64> = dictionary<u64, i64> {},
     error_id: u32 = 0,
     own_error: i64 = 0,
     stream_error: i64 = 0,
@@ -489,7 +612,7 @@ root struct Preview2 {
     output: u32 = 0,
     own_output: i64 = 0,
     next_output: u64 = 0,
-    outputs: dictionary<u64, Output> = dictionary<u64, Output> {},
+    outputs: OutputMap = OutputMap {},
     stdio_wait: u32 = 0,
     pollable: u32 = 0,
     own_poll: i64 = 0,

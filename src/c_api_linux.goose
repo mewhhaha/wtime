@@ -1,5 +1,6 @@
-// Resolve the Store before the component linker. Otherwise goosew
-// repeatedly checks the runtime dependencies through the C entrypoints.
+// Resolve the interpreter and Store before the component linker. Otherwise
+// goosew repeatedly checks the runtime dependencies through the C entrypoints.
+import runtime.exec;
 import wasi.store_machine;
 import wasi.store_collect;
 import component.canonical;

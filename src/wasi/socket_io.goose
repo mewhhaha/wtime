@@ -116,8 +116,9 @@ fn tcp_read(ctx: Preview2&, s: const wrt::Store&, key: u64, data: u8[:], blockin
 // Return the pollfd offset, or -1 for operations which can progress now.
 // Multiple subscriptions may refer to a single fd and must all be reported.
 fn network_event(ctx: Preview2&, key: u64, events: u8[>..]&) -> i64 {
-    let wait = ctx.socket_waits.get(key);
-    if wait {
+    let wslot = slot_get(ctx.slot_map, SLOT_TAG_WAIT, key);
+    if wslot >= 0 {
+        let wait = ctx.socket_waits.items[wslot];
         let sock = ctx.sockets.get(wait.key);
         if sock {
             if sock.fd < 0 || (wait.events != 0 && wait.generation != sock.generation) { return -1; }

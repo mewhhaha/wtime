@@ -31,7 +31,12 @@ fn h2_publish(tx: HttpTransport&, status: u64, headers: const u8[:], body: const
         packet.append(headers);
         if tx.head && status != 204 && status != 304 {
             var length = false;
-            each_header(headers) { k,v => if k == "content-length" { length = true; } };
+            var hp: i64 = 0;
+            while hp < headers.len {
+                let ne, ve = header_bounds(headers, hp);
+                if headers[hp..ne] == "content-length" { length = true; }
+                hp = ve + 1;
+            }
             if !length {
                 packet.append("content-length");
                 packet.push(0);

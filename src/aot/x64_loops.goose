@@ -16,23 +16,24 @@ struct LocalUpdate {
     source_update: i64 = -1,
 }
 
-fn local_offset(idx: u32) -> i32 {
+fn local_offset(idx: u32, packed: const i32[:]) -> i32 {
+    if packed.len != 0 { return packed[idx]; }
     (0 - ((idx as i64) + 1) * 8) as! i32
 }
 
-fn load_delta(a: X64Asm&, update: LocalUpdate, reg: u8) {
+fn load_delta(a: X64Asm&, update: LocalUpdate, reg: u8, packed: const i32[:]) {
     if update.immediate {
         x64_mov_ri64(a, reg, update.value);
     } else {
-        x64_mov_rm(a, true, reg, RBP, local_offset(update.src));
+        x64_mov_rm(a, true, reg, RBP, local_offset(update.src, packed));
     }
 }
 
-fn update_slot(a: X64Asm&, wide: bool, update: LocalUpdate) {
-    x64_mov_rm(a, wide, RAX, RBP, local_offset(update.dst));
+fn update_slot(a: X64Asm&, wide: bool, update: LocalUpdate, packed: const i32[:]) {
+    x64_mov_rm(a, wide, RAX, RBP, local_offset(update.dst, packed));
     if update.subtract { x64_sub_rr(a, wide, RAX, RCX); }
     else { x64_add_rr(a, wide, RAX, RCX); }
-    x64_mov_mr(a, true, RBP, local_offset(update.dst), RAX);
+    x64_mov_mr(a, true, RBP, local_offset(update.dst, packed), RAX);
 }
 
 // Return the first instruction after the loop if it matches the counted-loop form, else 0.
@@ -88,7 +89,7 @@ fn x64_is_counted_loop(m: const wdec::Module&, ip: i64, end: i64) -> i64 {
 
 // Return the first instruction after the loop, or zero without emitting
 // anything when the dependencies or exit test require ordinary lowering.
-fn x64_try_counted_loop(a: X64Asm&, m: const wdec::Module&, ip: i64, end: i64) -> i64 {
+fn x64_try_counted_loop(a: X64Asm&, m: const wdec::Module&, ip: i64, end: i64, packed: const i32[:]) -> i64 {
     if (m.insns[ip].u64_val as! i64) != -64 { return 0; }
     var updates: LocalUpdate[16] = [LocalUpdate {}; 16];
     var n_updates: i64 = 0;
@@ -145,11 +146,11 @@ fn x64_try_counted_loop(a: X64Asm&, m: const wdec::Module&, ip: i64, end: i64) -
     // Peel the mandatory first iteration to preserve do-while semantics.
     for i in 0..n_updates {
         let u = updates[i];
-        load_delta(a, u, RCX);
-        update_slot(a, wide, u);
+        load_delta(a, u, RCX, packed);
+        update_slot(a, wide, u, packed);
     }
     let done = x64_new_label(a);
-    x64_mov_rm(a, wide, RCX, RBP, local_offset(counter));
+    x64_mov_rm(a, wide, RCX, RBP, local_offset(counter, packed));
     x64_mov_ri64(a, R8, bound);
     x64_cmp_rr(a, wide, RCX, R8);
     x64_jcc(a, CC_AE, done);
@@ -185,22 +186,22 @@ fn x64_try_counted_loop(a: X64Asm&, m: const wdec::Module&, ip: i64, end: i64) -
         let j = u.source_update;
         if j < 0 { continue; }
         let source = updates[j];
-        load_delta(a, u, RCX);
+        load_delta(a, u, RCX, packed);
         x64_imul_rr(a, wide, RCX, R8);
-        load_delta(a, source, RDX);
+        load_delta(a, source, RDX, packed);
         x64_mov_rr(a, wide, R10, R9);
         if j < i { x64_add_rr(a, wide, R10, R8); }
         x64_imul_rr(a, wide, RDX, R10);
         if source.subtract { x64_sub_rr(a, wide, RCX, RDX); }
         else { x64_add_rr(a, wide, RCX, RDX); }
-        update_slot(a, wide, u);
+        update_slot(a, wide, u, packed);
     }
     for i in 0..n_updates {
         let u = updates[i];
         if u.source_update >= 0 { continue; }
-        load_delta(a, u, RCX);
+        load_delta(a, u, RCX, packed);
         x64_imul_rr(a, wide, RCX, R8);
-        update_slot(a, wide, u);
+        update_slot(a, wide, u, packed);
     }
     x64_bind(a, done);
     return pos + 5;

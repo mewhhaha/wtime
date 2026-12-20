@@ -596,7 +596,7 @@ fn a64_init_memory(a: A64Asm&, m: const wdec::Module&, trap: i64, library: bool,
     }
     else { a64_mov_imm64(a,0,0); }
     a64_mov_rr(a,true,19,0);
-    if !library && a.platform_call < 0 && limit > 4294967296 && m.memories[0].index_type == wtype::IndexType.I64 {
+    if !library && a.platform_call < 0 && limit >= 67108864 && m.memories[0].index_type == wtype::IndexType.I64 {
         // Sparse memory64 regions can touch hundreds of distinct huge
         // pages just to start a request. Keep the reservation lazy even
         // on Linux systems configured with transparent_hugepage=always.

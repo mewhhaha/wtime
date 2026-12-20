@@ -81,16 +81,37 @@ fn r_finish(r: const Reader&) -> wtype::Error {
 }
 
 fn r_u32(r: Reader&) -> u32, wtype::Error {
+    if r.pos < r.data.len {
+        let b = r.data[r.pos];
+        if b < 0x80 {
+            r.pos += 1;
+            return b as u32, wtype::err_ok();
+        }
+    }
     let v, e = r_unsigned(r, 32);
     return v as u32, e;
 }
 
 fn r_u64(r: Reader&) -> u64, wtype::Error {
+    if r.pos < r.data.len {
+        let b = r.data[r.pos];
+        if b < 0x80 {
+            r.pos += 1;
+            return b as u64, wtype::err_ok();
+        }
+    }
     return r_unsigned(r, 64);
 }
 
 fn r_unsigned(r: Reader&, bits: u32) -> u64, wtype::Error {
     if bits == 0 || bits > 64 { return 0, r_err(r, "unsupported integer width"); }
+    if r.pos < r.data.len {
+        let b = r.data[r.pos];
+        if b < 0x80 && (bits >= 7 || (b >> bits) == 0) {
+            r.pos += 1;
+            return b as u64, wtype::err_ok();
+        }
+    }
     var result: u64 = 0;
     var shift: u32 = 0;
     while shift < bits {
@@ -109,6 +130,13 @@ fn r_unsigned(r: Reader&, bits: u32) -> u64, wtype::Error {
 
 fn r_signed(r: Reader&, bits: u32) -> i64, wtype::Error {
     if bits == 0 || bits > 64 { return 0, r_err(r, "unsupported integer width"); }
+    if bits >= 7 && r.pos < r.data.len {
+        let b = r.data[r.pos];
+        if b < 0x80 {
+            r.pos += 1;
+            return if b < 0x40 { b as i64 } else { (b as i64) - 128 }, wtype::err_ok();
+        }
+    }
     var result: u64 = 0;
     var shift: u32 = 0;
     var b: u8 = 0;

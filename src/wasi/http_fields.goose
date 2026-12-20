@@ -63,10 +63,10 @@ fn release_http(ctx: Preview2&, kind: u32, key: u64) {
     } else if kind == ctx.http.wait { unref_message(ctx,key); }
     else if kind == ctx.input {
         let p = ctx.http_inputs.get(key);
-        if p { unref_message(ctx, p); let _ = ctx.http_inputs.remove(key); }
+        if p { unref_message(ctx, p as u64); let _ = ctx.http_inputs.remove(key); }
     } else if kind == ctx.output {
-        let p = ctx.outputs.get(key);
-        if p { unref_message(ctx, p.http); }
+        let slot = slot_get(ctx.slot_map, SLOT_TAG_OUTPUT, key);
+        if slot >= 0 { unref_message(ctx, ctx.outputs.items[slot].http); }
     } else {
         for rid in ctx.http.ids {
             if rid == kind { unref_message(ctx,key); return; }
@@ -130,17 +130,21 @@ fn http_trailer(name: const u8[:]) -> bool {
 
 // Names and values cannot contain NUL. Keep the two delimiters out of
 // the byte quota and preserve the insertion order of repeated fields.
+fn header_bounds(data: const u8[:], pos: i64) -> i64, i64 {
+    var p = pos;
+    while data[p] != 0 { p += 1; }
+    let name_end = p;
+    p += 1;
+    while data[p] != 0 { p += 1; }
+    return name_end, p;
+}
+
 fn each_header<H>(data: const u8[:]) {
-    var p: i64 = 0;
-    while p < data.len {
-        let start = p;
-        while data[p] != 0 { p += 1; }
-        let name = data[start..p];
-        p += 1;
-        let value = p;
-        while data[p] != 0 { p += 1; }
-        H(name, data[value..p]);
-        p += 1;
+    var pos: i64 = 0;
+    while pos < data.len {
+        let name_end, val_end = header_bounds(data, pos);
+        H(data[pos..name_end], data[name_end+1..val_end]);
+        pos = val_end + 1;
     }
 }
 
@@ -205,31 +209,47 @@ fn http_fields(ctx: Preview2&, inst: wcomp::ComponentInstance&, id: u32, args: c
     if id == HTTP_ENTRIES || id == HTTP_GET || id == HTTP_HAS {
         let name = if id == HTTP_ENTRIES { "" } else { wcomp::byte_contents(inst,args[1]) };
         let raw = http_bytes(ctx,fields);
-        each_header(raw) { k, v => let _ = v; if id == HTTP_ENTRIES || http_eq(k,name) { count += 1; } };
+        var hp: i64 = 0;
+        while hp < raw.len {
+            let ne, ve = header_bounds(raw, hp);
+            if id == HTTP_ENTRIES || http_eq(raw[hp..ne], name) { count += 1; }
+            hp = ve + 1;
+        }
         if id == HTTP_HAS { out.bits = if count > 0 { 1 } else { 0 }; return wcomp::ComponentError {}; }
         out.first = inst.children.len;
         out.length = count;
         if id == HTTP_ENTRIES { inst.children.resize(out.first+count,wcomp::ComponentVal {}); }
         var index = out.first;
-        each_header(raw) { k, v =>
+        hp = 0;
+        while hp < raw.len {
+            let ne, ve = header_bounds(raw, hp);
+            let k = raw[hp..ne];
+            let v = raw[ne+1..ve];
+            hp = ve + 1;
             if id == HTTP_ENTRIES {
                 inst.children[index] = wcomp::ComponentVal { ty: ctx.http.pair, first: inst.children.len, length: 2, .. };
                 index += 1;
                 p2_string(inst,k);
             }
             if id == HTTP_ENTRIES || http_eq(k,name) { inst.children.push(http_scalar(inst,ctx.bytes_ty,v)); }
-        };
+        }
         return wcomp::ComponentError {};
     }
     if code < 0 {
         let name = wcomp::byte_contents(inst,args[1]);
         if !http_token(name) { code = 0; }
         else {
-            each_header(http_bytes(ctx,fields)) { k, v =>
+            let raw = http_bytes(ctx,fields);
+            var hp: i64 = 0;
+            while hp < raw.len {
+                let ne, ve = header_bounds(raw, hp);
+                let k = raw[hp..ne];
+                let v = raw[ne+1..ve];
+                hp = ve + 1;
                 if id == HTTP_APPEND || !http_eq(name,k) {
                     data.append(k); data.push(0); data.append(v); data.push(0); count += 1;
                 }
-            };
+            }
             if id == HTTP_APPEND { code = add_header(ctx,data,count,name,wcomp::byte_contents(inst,args[2])); }
             if id == HTTP_SET {
                 for i in args[2].length {

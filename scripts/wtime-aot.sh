@@ -16,6 +16,25 @@ if [ -r /proc/cpuinfo ]; then
     export WTIME_HOST_FLAGS
 fi
 unset WTIME_C_STAGE WTIME_C_TOOLCHAIN
+# Fast path: the native Linux host handles regular file I/O, atomic output,
+# PGO reads, and native cache directories directly without shell supervision.
+case "$AOT_ELF:$host_entry" in
+    *.host.elf:*|*:--wt-inner)
+        if [ $# -gt 0 ] && [ -z "${WTIME_CACHE_REFRESH-}" ]; then
+            wt_fast=1
+            wt_prev=
+            for wt_arg do
+                case "$wt_prev:$wt_arg" in
+                    --backend:c|*:--time-limit|*:--incremental|*:--host-*|*:/proc/self/fd/*|*:/dev/fd/*)
+                        wt_fast=0; break ;;
+                esac
+                wt_prev=$wt_arg
+            done
+            if [ "$wt_fast" = 1 ]; then
+                exec "$AOT_ELF" "$host_entry" / --allow-env '*' -- "$@"
+            fi
+        fi ;;
+esac
 # The compiler validates build options before any cache or toolchain
 # work. Its plan holds only flags and indices into the original argv.
 # Preserve trailing newlines in filenames through command substitution.

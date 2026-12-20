@@ -109,20 +109,29 @@ fn byte_filter_plan(code: const wdec::Instruction[:], pos: i64&, plan: ByteLoop&
     return true;
 }
 
-fn byte_reduce(a: X64Asm&, vs: const X64VState&, offsets: const i32[:], plan: ByteLoop) {
+fn byte_reduce(a: X64Asm&, vs: const X64VState&, offsets: const i32[:], plan: ByteLoop, stride: i32) {
     let more = x64_new_label(a);
-    a.code.append([0x62,0xf1,0x7d,0x48,0xef,0xc0]); // vpxord zmm0,zmm0,zmm0
-    a.code.append([0x62,0xf1,0x75,0x48,0xef,0xc9]); // vpxord zmm1,zmm1,zmm1
+    // VEX zeroing also clears the upper half of the ZMM registers.
+    a.code.append([0xc5,0xfd,0xef,0xc0]); // vpxor ymm0,ymm0,ymm0
+    a.code.append([0xc5,0xf5,0xef,0xc9]); // vpxor ymm1,ymm1,ymm1
     x64_bind(a,more);
-    // Sum eight groups of eight bytes. Dword addition wraps like i32.add.
-    a.code.append([0x62,0xd1,0x7d,0x48,0xf6,0x94,0x04]); // vpsadbw zmm2,zmm0,[r12+rax+src]
-    binary::write_u32le(a.code,plan.src);
-    a.code.append([0x62,0xf1,0x75,0x48,0xfe,0xca]); // vpaddd zmm1,zmm1,zmm2
-    x64_add_ri(a,false,RAX,64);
+    // Sum groups of eight bytes. Dword addition wraps like i32.add.
+    if a.isa >= 4 {
+        a.code.append([0x62,0xd1,0x7d,0x48,0xf6,0x94,4]); // vpsadbw zmm2,zmm0,[r12+rax+src]
+        binary::write_u32le(a.code,plan.src);
+        a.code.append([0x62,0xf1,0x75,0x48,0xfe,0xca]); // vpaddd zmm1,zmm1,zmm2
+    } else {
+        a.code.append([0xc4,0xc1,0x7d,0xf6,0x94,4]); // vpsadbw ymm2,ymm0,[r12+rax+src]
+        binary::write_u32le(a.code,plan.src);
+        a.code.append([0xc5,0xf5,0xfe,0xca]); // vpaddd ymm1,ymm1,ymm2
+    }
+    x64_add_ri(a,false,RAX,stride);
     x64_cmp_rr(a,false,RAX,RCX);
     x64_jcc(a,CC_BE,more);
-    a.code.append([0x62,0xf3,0xfd,0x48,0x3b,0xca,1]); // vextracti64x4 ymm2,zmm1,1
-    a.code.append([0xc5,0xf5,0xfe,0xca]); // vpaddd ymm1,ymm1,ymm2
+    if a.isa >= 4 {
+        a.code.append([0x62,0xf3,0xfd,0x48,0x3b,0xca,1]); // vextracti64x4 ymm2,zmm1,1
+        a.code.append([0xc5,0xf5,0xfe,0xca]); // vpaddd ymm1,ymm1,ymm2
+    }
     a.code.append([0xc4,0xe3,0x7d,0x39,0xca,1]); // vextracti128 xmm2,ymm1,1
     a.code.append([0xc5,0xf1,0xfe,0xca]); // vpaddd xmm1,xmm1,xmm2
     a.code.append([0xc5,0xe9,0x73,0xd9,8]); // vpsrldq xmm2,xmm1,8
@@ -133,32 +142,54 @@ fn byte_reduce(a: X64Asm&, vs: const X64VState&, offsets: const i32[:], plan: By
     sparse_store_local32(a,vs,offsets,plan.sum,RDX);
 }
 
-fn byte_filter(a: X64Asm&, plan: ByteLoop) {
+fn byte_filter(a: X64Asm&, plan: ByteLoop, lanes: i32) {
     x64_mov_ri32(a,RDX,plan.multiplier);
-    a.code.append([0x62,0xf2,0x7d,0x48,0x7b,0xda]); // vpbroadcastw zmm3,edx
+    if a.isa >= 4 {
+        a.code.append([0x62,0xf2,0x7d,0x48,0x7b,0xda]); // vpbroadcastw zmm3,edx
+    } else {
+        a.code.append([0xc5,0xf9,0x6e,0xda]); // vmovd xmm3,edx
+        a.code.append([0xc4,0xe2,0x7d,0x79,0xdb]); // vpbroadcastw ymm3,xmm3
+    }
     let more = x64_new_label(a);
     x64_bind(a,more);
     for j in 3 {
-        a.code.append([0x62,0xd2,0x7d,0x48,0x30,0x84+8*(j as u8),4]); // vpmovzxbw
+        // vpmovzxbw widens one adjacent window into word lanes.
+        if a.isa >= 4 { a.code.append([0x62,0xd2,0x7d,0x48,0x30]); }
+        else { a.code.append([0xc4,0xc2,0x7d,0x30]); }
+        a.code.append([0x84+8*(j as u8),4]);
         binary::write_u32le(a.code,((plan.src as i64)+j-1) as! u32);
     }
-    a.code.append([0x62,0xf1,0x7d,0x48,0xfd,0xc1]); // vpaddw zmm0,zmm0,zmm1
-    a.code.append([0x62,0xf1,0x7d,0x48,0xfd,0xc2]); // vpaddw zmm0,zmm0,zmm2
-    a.code.append([0x62,0xf1,0x7d,0x48,0xe4,0xc3]); // vpmulhuw zmm0,zmm0,zmm3
-    a.code.append([0x62,0xd2,0x7e,0x48,0x30,0x84,4]); // vpmovwb [r12+rax+dst],zmm0
+    if a.isa >= 4 {
+        a.code.append([0x62,0xf1,0x7d,0x48,0xfd,0xc1]); // vpaddw zmm0,zmm0,zmm1
+        a.code.append([0x62,0xf1,0x7d,0x48,0xfd,0xc2]); // vpaddw zmm0,zmm0,zmm2
+        a.code.append([0x62,0xf1,0x7d,0x48,0xe4,0xc3]); // vpmulhuw zmm0,zmm0,zmm3
+        a.code.append([0x62,0xd2,0x7e,0x48,0x30,0x84,4]); // vpmovwb [r12+rax+dst],zmm0
+    } else {
+        a.code.append([0xc5,0xfd,0xfd,0xc1]); // vpaddw ymm0,ymm0,ymm1
+        a.code.append([0xc5,0xfd,0xfd,0xc2]); // vpaddw ymm0,ymm0,ymm2
+        a.code.append([0xc5,0xfd,0xe4,0xc3]); // vpmulhuw ymm0,ymm0,ymm3
+        // Only division by two can exceed 255. Wasm store8 truncates.
+        if plan.multiplier == 32768 {
+            a.code.append([0xc5,0xfd,0x71,0xf0,8]); // vpsllw ymm0,ymm0,8
+            a.code.append([0xc5,0xfd,0x71,0xd0,8]); // vpsrlw ymm0,ymm0,8
+        }
+        a.code.append([0xc4,0xe3,0x7d,0x39,0xc1,1]); // vextracti128 xmm1,ymm0,1
+        a.code.append([0xc5,0xf9,0x67,0xc1]); // vpackuswb xmm0,xmm0,xmm1
+        a.code.append([0xc4,0xc1,0x7a,0x7f,0x84,4]); // vmovdqu [r12+rax+dst],xmm0
+    }
     binary::write_u32le(a.code,plan.dst);
-    // If fewer than 32 interior bytes remain, overlap the previous
+    // If less than a full vector remains, overlap the previous
     // vector. Only rewrite bytes we already produced. The range guard
     // proves that no output byte can affect any input byte.
     let done = x64_new_label(a);
     x64_cmp_rr(a,false,RAX,RCX);
     x64_jcc(a,CC_E,done);
-    x64_add_ri(a,false,RAX,32);
+    x64_add_ri(a,false,RAX,lanes);
     x64_cmp_rr(a,false,RAX,RCX);
     x64_cmovcc(a,false,CC_A,RAX,RCX);
     x64_jmp(a,more);
     x64_bind(a,done);
-    x64_add_ri(a,false,RAX,32);
+    x64_add_ri(a,false,RAX,lanes);
 }
 
 fn x64_byte_loop(a: X64Asm&, vs: X64VState&, offsets: const i32[:], code: const wdec::Instruction[:]) {
@@ -174,7 +205,8 @@ fn x64_byte_loop(a: X64Asm&, vs: X64VState&, offsets: const i32[:], code: const 
        code[pos+2].opcode != 0x6a || !byte_op(code[pos+3],0x21,plan.cursor) ||
        !byte_op(code[pos+4],0x0c,0) || code[pos+5].opcode != 0xb { return; }
     let filter = plan.multiplier != 0;
-    let stride: i32 = if filter { 33 } else { 64 };
+    let lanes: i32 = if a.isa >= 4 { 32 } else { 16 };
+    let stride: i32 = if filter { lanes+1 } else { lanes*2 };
     let base = if plan.dst > plan.src { plan.dst } else { plan.src };
     let bound = if vs.min_mem0_bytes > 0x7fffffff { 0x7fffffff } else { vs.min_mem0_bytes };
     if bound <= base { return; }
@@ -197,8 +229,8 @@ fn x64_byte_loop(a: X64Asm&, vs: X64VState&, offsets: const i32[:], code: const 
     x64_jcc(a,CC_B,scalar);
     x64_cmp_rr(a,false,RAX,RCX);
     x64_jcc(a,CC_A,scalar);
-    if filter { byte_filter(a,plan); }
-    else { byte_reduce(a,vs,offsets,plan); }
+    if filter { byte_filter(a,plan,lanes); }
+    else { byte_reduce(a,vs,offsets,plan,stride); }
     a.code.append([0xc5,0xf8,0x77]); // vzeroupper
     sparse_store_local32(a,vs,offsets,plan.cursor,RAX);
     x64_bind(a,scalar);

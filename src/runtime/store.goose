@@ -207,23 +207,23 @@ fn engine_compile_index(eng: Engine&, raw: const u8[:]) -> i64, wtype::Error {
         group.start += st_base;
         eng.pool.type_groups.push(group);
     }
-    for vt in m.val_types { eng.pool.val_types.push(vt); }
-    for f in m.fields { eng.pool.fields.push(f); }
-    for imp in m.imports { eng.pool.imports.push(imp); }
-    for fn_t in m.functions { eng.pool.functions.push(fn_t); }
+    eng.pool.val_types.append(m.val_types);
+    eng.pool.fields.append(m.fields);
+    eng.pool.imports.append(m.imports);
+    eng.pool.functions.append(m.functions);
     for tb in m.tables {
         var r = tb;
         r.init.start += in_base;
         eng.pool.tables.push(r);
     }
-    for mem in m.memories { eng.pool.memories.push(mem); }
+    eng.pool.memories.append(m.memories);
     for gl in m.globals {
         var r = gl;
         r.init.start += in_base;
         eng.pool.globals.push(r);
     }
-    for custom in m.customs { eng.pool.customs.push(custom); }
-    for exp in m.exports { eng.pool.exports.push(exp); }
+    eng.pool.customs.append(m.customs);
+    eng.pool.exports.append(m.exports);
     for el in m.elements {
         var r = el;
         r.offset_expr.start += in_base;
@@ -244,7 +244,7 @@ fn engine_compile_index(eng: Engine&, raw: const u8[:]) -> i64, wtype::Error {
         r.insns_start += in_base;
         eng.pool.bodies.push(r);
     }
-    for t in m.tags { eng.pool.tags.push(t); }
+    eng.pool.tags.append(m.tags);
     for ins in m.insns {
         var r = ins;
         if r.imm_kind == wdec::IMM_BR_TABLE { r.pool_start += u32_base; }
@@ -253,10 +253,10 @@ fn engine_compile_index(eng: Engine&, raw: const u8[:]) -> i64, wtype::Error {
         else if r.imm_kind == wdec::IMM_RESUME { r.pool_start += res_base; }
         eng.pool.insns.push(r);
     }
-    for u in m.u32_pool { eng.pool.u32_pool.push(u); }
-    for c in m.catches { eng.pool.catches.push(c); }
-    for rh in m.resume_handlers { eng.pool.resume_handlers.push(rh); }
-    for lt in m.local_types { eng.pool.local_types.push(lt); }
+    eng.pool.u32_pool.append(m.u32_pool);
+    eng.pool.catches.append(m.catches);
+    eng.pool.resume_handlers.append(m.resume_handlers);
+    eng.pool.local_types.append(m.local_types);
 
     for bi in bo_base..eng.pool.bodies.len {
         register_body(eng,eng.pool.bodies[bi]);

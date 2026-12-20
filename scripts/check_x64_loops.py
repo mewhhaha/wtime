@@ -91,7 +91,7 @@ def check_parallel(args, root, driver):
     )
     text = """(module
       (type $t (func (param i32) (result i32)))
-      (memory (export "memory") 1)
+      (memory (export "memory") 1 2)
       (table 6 funcref)
       (elem (i32.const 0) $f44 $f0 $wrong $before $after)
       (func $before)
@@ -111,6 +111,8 @@ def check_parallel(args, root, driver):
         (if (result i32) (local.get 0)
           (then (i32.add (call $recur (i32.sub (local.get 0) (i32.const 1))) (i32.const 1)))
           (else (i32.const 123))))
+      (func (export "grow") (type $t) (param i32) (result i32)
+        (memory.grow (local.get 0)))
       (func $after))
     """
     wasm = root / 'workers.wasm'
@@ -119,21 +121,25 @@ def check_parallel(args, root, driver):
     # Call a late and the first compatible function, a hole, mismatching
     # references below and above its range, then null and a valid target.
     commands += "".join(f"pick {i}\n" for i in (0, 1, 2, 3, 4, 5, 0))
+    commands += "grow 1\ngrow 1\ngrow 0\ninvoke 10000\n"
     for valid in (True, False):
         wat.write_text(text if valid else text.replace('(i32.const 37)', '(f32.const 37)'))
         subprocess.run(["wat2wasm", wat, "--no-check", "-o", wasm], check=True)
         with wasm.open('ab') as stream:
             stream.write(sec(0, bytes(131072)))
-        for jobs in (1, 2, 0):
+        for jobs, flags in [(1, []), (2, []), (0, []), (2, ["--opt-size", "--guard-pages"])]:
             library = root / f"workers{jobs}.so"
-            result = subprocess.run([args.compiler, wasm, "--backend", "x64", "--cdylib", "--jobs", str(jobs),
+            result = subprocess.run([args.compiler, wasm, "--backend", "x64", "--cdylib", "--jobs", str(jobs), *flags,
                                      "-o", library], text=True, capture_output=True, timeout=30)
             if valid:
                 assert result.returncode == 0, result.stderr
                 rows = run_driver(driver, library, commands)
-                assert len(rows) == 13 and "tr=2 " in rows[2] and "tr=8 " in rows[4], rows
+                assert len(rows) == 17 and "tr=2 " in rows[2] and "tr=8 " in rows[4], rows
                 assert all("rc=0 " in rows[i] for i in (5, 6, 7, 12)), rows
                 assert all("tr=4 " in rows[i] for i in (8, 9, 10, 11)), rows
+                for row, pages in zip(rows[13:16], [1, 0xffffffff, 2], strict=True):
+                    assert f"rc=0 tr=0 res={pages:08x}" in row, row
+                assert "rc=0 tr=0" in rows[16], rows[16]
             else:
                 assert result.returncode == 1 and 'operand type mismatch' in result.stderr, result.stderr
                 rows = result.stderr
@@ -142,6 +148,63 @@ def check_parallel(args, root, driver):
             else:
                 assert rows == expected, (jobs, rows, expected)
     print("Parallel library calls, vector globals, stack and memory traps, recovery and invalid input matched")
+
+
+def check_export_calls(args, root, driver):
+    # A mismatch at either end of a short name must leave arguments intact.
+    names = ["a" * n for n in range(1, 10)] + ["aaaaaaab", "baaaaaaa"]
+    exports = "".join(f'(func (export "{name}") (param i32) (result i32) '
+                      f'(i32.add (local.get 0) (i32.const {i})))' for i, name in enumerate(names))
+    wat, wasm, lib = root / "entry.wat", root / "entry.wasm", root / "entry.so"
+    cases = [(name, 0x1234 + i) for i, name in enumerate(names)]
+    commands = "".join(f"{name} 1234\n" for name in names) + "aaaabaaa 0\n"
+    for mixed in (False, True):
+        # The integer entrypoint calls a helper. Only the mixed variant
+        # can observe the rounding mode and must preserve the MXCSR protocol.
+        helper = '(i32.const 5)'
+        if mixed:
+            helper = '(i32.reinterpret_f32 (f32.add (f32.const 1) (f32.const 0x1p-24)))'
+        wat.write_text(f'''(module (memory (export "memory") 1)
+          {exports}
+          (func (export "get") (result i32) (call $helper))
+          (func $helper (result i32) {helper})
+          (func (export "bad") unreachable))''')
+        subprocess.run(["wat2wasm", wat, "-o", wasm], check=True)
+        subprocess.run([args.compiler, wasm, "--backend", "x64", "--cdylib", "-o", lib], check=True)
+        asm = subprocess.check_output(["objdump", "-d", lib], text=True)
+        assert ("stmxcsr" in asm) == mixed and ("ldmxcsr" in asm) == mixed
+        rows = run_driver(driver, lib, commands + "get 0\nbad 0\nget 0\n")
+        for (name, value), row in zip(cases, rows[:-4], strict=True):
+            assert f"rc=0 tr=0 res={value:08x}" in row, (name, row)
+        assert "rc=3 " in rows[-4] and "rc=1 " in rows[-2], rows[-4:]
+        expected = 0x3f800000 if mixed else 5
+        for row in (rows[-3], rows[-1]):
+            assert f"rc=0 tr=0 res={expected:08x}" in row, row
+    print("Short export names, integer and floating-point entry paths and trap recovery matched")
+
+
+def check_packed_loop(args, root, driver):
+    # Force a frame beyond the short displacement range. The counted-loop
+    # shortcut and ordinary local.get must agree on the reordered slots.
+    wat = root / "packed.wat"
+    wasm = root / "packed.wasm"
+    wat.write_text(f"""(module (memory (export "memory") 1)
+      (func (export "counted") (param $seed i32) (result i32)
+        (local $i i32) (local $sum i32) (local {"i32 " * 24})
+        (local.set $sum (local.get $seed))
+        (loop
+          (local.set $sum (i32.add (local.get $sum) (local.get $i)))
+          (local.set $i (i32.add (local.get $i) (i32.const 1)))
+          (br_if 0 (i32.lt_u (local.get $i) (i32.const 100))))
+        (local.get $sum)))""")
+    subprocess.run(["wat2wasm", wat, "-o", wasm], check=True)
+    for flags in ([], ["--opt-size"]):
+        library = root / "packed.so"
+        subprocess.run([args.compiler, wasm, "--backend", "x64", "--cdylib", *flags, "-o", library], check=True)
+        rows = run_driver(driver, library, "counted 2\ncounted ffffffff\n")
+        for row, seed in zip(rows, [2, 0xffffffff], strict=True):
+            expected = (seed + sum(range(100))) & 0xffffffff
+            assert f"rc=0 tr=0 res={expected:08x}" in row, row
 
 
 def check_loop_stride(args, root, driver):
@@ -1070,6 +1133,8 @@ def check(args, root):
     driver = root / 'driver'
     subprocess.run(['cc', '-O2', source, '-ldl', '-o', driver], check=True)
     check_parallel(args, root, driver)
+    check_export_calls(args, root, driver)
+    check_packed_loop(args, root, driver)
     check_scalar_calls(args, root, driver)
     check_constant_division(args, root, driver)
     check_copy_forwarding(args, root, driver)
@@ -1090,18 +1155,25 @@ def check(args, root):
         wasm = root / "byte.wasm"
         wat.write_text(variant(fixture.read_text(), *case))
         subprocess.run(["wat2wasm", wat, "-o", wasm], check=True)
-        for cpu in ("bootstrap", "native", "generic", "x86-64-v4"):
+        for cpu in ("bootstrap", "native", "generic", "x86-64-v3", "x86-64-v4"):
             library = root / (cpu + ".so")
             cmd = [args.bootstrap] if cpu == "bootstrap" else [args.compiler, "--target-cpu", cpu]
             subprocess.run([cmd[0], wasm, "--backend", "x64", "--cdylib", *cmd[1:], "-o", library], check=True)
             if cpu != "bootstrap":
                 asm = subprocess.check_output(["objdump", "-d", library], text=True)
-                if cpu == "x86-64-v4":
+                if cpu == "native":
+                    can_run_v3 = "vpsadbw" in asm
+                elif cpu == "generic":
+                    assert "vpsadbw" not in asm and "vpmulhuw" not in asm
+                else:
+                    filtered = case[0] != case[1] and case[3] in (2, 3, 7)
                     assert "vpsadbw" in asm, case
-                    assert ("vpmovwb" in asm) == (case[0] != case[1] and case[3] in (2, 3, 7)), case
-                    continue  # Execute via native only where the CPU and OS support v4.
-                if cpu == "generic":
-                    assert "vpsadbw" not in asm and "vpmovwb" not in asm
+                    if cpu == "x86-64-v4":
+                        assert ("vpmovwb" in asm) == filtered, case
+                        continue  # Native already covers v4 on supported CPUs.
+                    assert "zmm" not in asm and ("vpackuswb" in asm) == filtered, case
+                    if not can_run_v3:
+                        continue
             lines = run_driver(driver, library, commands)
             assert len(lines) == len(widths)
             if cpu == "bootstrap":

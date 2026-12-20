@@ -1221,20 +1221,31 @@ fn record_operands(m: const wdec::Module&, st: ValState&, ip: i64) {
 // Batch common operations with known, concrete stack types. Stop before
 // changing the stack on a mismatch so the full validator reports the exact
 // instruction, including polymorphic operands and budget failures.
-fn validate_plain(m: const wdec::Module&, st: ValState&, ip0: i64, end: i64, max_stack: i64) -> i64 {
+fn validate_plain(m: const wdec::Module&, st: ValState&, ip0: i64, end: i64, max_stack: i64, sign_ext: bool) -> i64 {
     var ip = ip0;
     let floor = st.ctrls[st.ctrls.len-1].height;
     var peak = st.current.stack_peak;
     var work = st.type_work_left;
+    let mt0, has_mem0 = wdec::mod_memory_type(m, 0);
+    let mem0_idx_kind = if has_mem0 && mt0.index_type == wtype::IndexType.I64 { wtype::ValKind.I64 } else { wtype::ValKind.I32 };
+    let insns: const wdec::Instruction[:] = m.insns;
+    let n_locals = st.locals.len;
     while ip < end {
-        let op = m.insns[ip].opcode;
+        let ins = insns[ip];
+        let op = ins.opcode;
         let top = st.stack.len;
-        if op == 0x41 || op == 0x42 {
+        if op == 0x01 {
+            // nop
+        } else if op == 0x41 || op == 0x42 || op == 0x43 || op == 0x44 {
             if top >= max_stack { break; }
-            st.stack.push(op_val(if op == 0x41 { wtype::vt_i32() } else { wtype::vt_i64() }));
+            let k = if op == 0x41 { wtype::ValKind.I32 } else if op == 0x42 { wtype::ValKind.I64 } else if op == 0x43 { wtype::ValKind.F32 } else { wtype::ValKind.F64 };
+            st.stack.push(op_val(wtype::ValType { kind: k, .. }));
+        } else if op == 0x1A && !st.record_codegen {
+            if top <= floor { break; }
+            let _ = st.stack.pop();
         } else if op >= 0x20 && op <= 0x22 {
-            let idx = m.insns[ip].a as i64;
-            if idx >= st.locals.len || !st.local_init[idx] { break; }
+            let idx = ins.a as i64;
+            if idx >= n_locals || !st.local_init[idx] { break; }
             let vt = st.locals[idx];
             if op == 0x20 {
                 if top >= max_stack { break; }
@@ -1245,8 +1256,49 @@ fn validate_plain(m: const wdec::Module&, st: ValState&, ip0: i64, end: i64, max
                 work -= 1;
                 if op == 0x21 { let _ = st.stack.pop(); }
             }
+        } else if op == 0x23 || op == 0x24 {
+            let gt, ok = wdec::mod_global_type(m, ins.a);
+            if !ok || gt.value.kind == wtype::ValKind.Ref { break; }
+            if op == 0x23 {
+                if top >= max_stack { break; }
+                st.stack.push(op_val(gt.value));
+            } else {
+                if !gt.mutable || top <= floor || work < 1 ||
+                    st.stack[top-1].unknown || st.stack[top-1].vt.kind != gt.value.kind { break; }
+                work -= 1;
+                let _ = st.stack.pop();
+            }
+        } else if op >= 0x28 && op <= 0x3E {
+            var idx_kind = mem0_idx_kind;
+            if ins.b == 0 {
+                if !has_mem0 { break; }
+            } else {
+                let mt, ok = wdec::mod_memory_type(m, ins.b);
+                if !ok { break; }
+                idx_kind = if mt.index_type == wtype::IndexType.I64 { wtype::ValKind.I64 } else { wtype::ValKind.I32 };
+            }
+            let nat: u32 = if op == 0x2C || op == 0x2D || op == 0x30 || op == 0x31 || op == 0x3A || op == 0x3C { 0 }
+                else if op == 0x2E || op == 0x2F || op == 0x32 || op == 0x33 || op == 0x3B || op == 0x3D { 1 }
+                else if op == 0x29 || op == 0x2B || op == 0x37 || op == 0x39 { 3 }
+                else { 2 };
+            if ins.a > nat { break; }
+            if idx_kind == wtype::ValKind.I32 && ins.u64_val > 0xFFFFFFFF { break; }
+            if op <= 0x35 {
+                if top <= floor || work < 1 || st.stack[top-1].unknown || st.stack[top-1].vt.kind != idx_kind { break; }
+                let rk = if op == 0x29 || op >= 0x30 { wtype::ValKind.I64 } else if op == 0x2A { wtype::ValKind.F32 } else if op == 0x2B { wtype::ValKind.F64 } else { wtype::ValKind.I32 };
+                st.stack[top-1].vt.kind = rk;
+                work -= 1;
+            } else {
+                if top - floor < 2 || work < 2 { break; }
+                let vk = if op == 0x37 || op >= 0x3C { wtype::ValKind.I64 } else if op == 0x38 { wtype::ValKind.F32 } else if op == 0x39 { wtype::ValKind.F64 } else { wtype::ValKind.I32 };
+                if st.stack[top-1].unknown || st.stack[top-1].vt.kind != vk ||
+                    st.stack[top-2].unknown || st.stack[top-2].vt.kind != idx_kind { break; }
+                let _ = st.stack.pop();
+                let _ = st.stack.pop();
+                work -= 2;
+            }
         } else if op == 0x10 && !st.record_roots {
-            let idx = m.insns[ip].a;
+            let idx = ins.a;
             if idx < m.imported_funcs || idx-m.imported_funcs >= m.functions.len { break; }
             let t = m.functions[idx-m.imported_funcs];
             let n = m.subtypes[t].len1;
@@ -1274,6 +1326,12 @@ fn validate_plain(m: const wdec::Module&, st: ValState&, ip0: i64, end: i64, max
             }
             if op <= 0x5a { st.stack[top-n].vt.kind = wtype::ValKind.I32; }
             work -= n;
+        } else if op == 0xA7 || op == 0xAC || op == 0xAD || (sign_ext && op >= 0xC0 && op <= 0xC4) {
+            let sk = if op == 0xA7 || op >= 0xC2 { wtype::ValKind.I64 } else { wtype::ValKind.I32 };
+            let dk = if op == 0xAC || op == 0xAD || op >= 0xC2 { wtype::ValKind.I64 } else { wtype::ValKind.I32 };
+            if top <= floor || work < 1 || st.stack[top-1].unknown || st.stack[top-1].vt.kind != sk { break; }
+            st.stack[top-1].vt.kind = dk;
+            work -= 1;
         } else { break; }
         if st.stack.len > peak { peak = st.stack.len; }
         ip += 1;
@@ -1289,6 +1347,280 @@ fn validate_plain(m: const wdec::Module&, st: ValState&, ip0: i64, end: i64, max
     return ip;
 }
 
+fn validate_try_table(m: const wdec::Module&, features: const wtype::FeatureSet&, st: ValState&, ins: wdec::Instruction, max_stack: i64) -> wtype::Error {
+    if !features.exception_handling {
+        return disabled_feature();
+    }
+    let ps, pl, rs2, rl, eb = decode_block_sig(
+        m,
+        features,
+        st,
+        ins.aux == 1,
+        ins.u64_val as! i64,
+        wdec::block_ref_type(ins),
+    );
+    if !wtype::err_is_ok(eb) { return eb; }
+    for ci in ins.pool_start..ins.pool_start + wdec::pool_len(ins) {
+        let c = m.catches[ci];
+        if (c.label as i64) >= st.ctrls.len {
+            return wtype::err_new(wtype::ErrorKind.Validation, "invalid branch depth");
+        }
+        let target_cf = st.ctrls[st.ctrls.len - 1 - (c.label as i64)];
+        let lstart, llen = label_types_span(target_cf);
+        var expected_cnt: i64 = 0;
+        if c.has_tag {
+            let tg, ok = wdec::mod_tag_type(m, c.tag);
+            if !ok { return wtype::err_new(wtype::ErrorKind.Validation, "catch tag index out of bounds"); }
+            let tft = m.subtypes[tg.function];
+            expected_cnt = tft.len1;
+            if c.kind == 1 { expected_cnt += 1; }
+            if llen != expected_cnt {
+                return wtype::err_new(wtype::ErrorKind.Validation, "catch target type mismatch");
+            }
+            for k in 0..tft.len1 {
+                if !val_matches(m, m.val_types[tft.start1 + k], st.block_types[lstart + k]) {
+                    return wtype::err_new(wtype::ErrorKind.Validation, "catch target type mismatch");
+                }
+            }
+            if c.kind == 1 {
+                let exn_vt = wtype::vt_ref(wtype::RefType { nullable: false, heap: wtype::heap_abstract(wtype::HeapKind.Exn) });
+                if !val_matches(m, exn_vt, st.block_types[lstart + tft.len1]) {
+                    return wtype::err_new(wtype::ErrorKind.Validation, "catch target type mismatch");
+                }
+            }
+        } else {
+            expected_cnt = if c.kind == 3 { 1 } else { 0 };
+            if llen != expected_cnt {
+                return wtype::err_new(wtype::ErrorKind.Validation, "catch target type mismatch");
+            }
+            if c.kind == 3 {
+                let exn_vt = wtype::vt_ref(wtype::RefType { nullable: false, heap: wtype::heap_abstract(wtype::HeapKind.Exn) });
+                if !val_matches(m, exn_vt, st.block_types[lstart]) {
+                    return wtype::err_new(wtype::ErrorKind.Validation, "catch target type mismatch");
+                }
+            }
+        }
+    }
+    let ep = pop_block_types(m, st, ps, pl);
+    if !wtype::err_is_ok(ep) { return ep; }
+    let h = st.stack.len;
+    st.ctrls.push(CtrlFrame {
+        opcode: 0x1F,
+        params_start: ps,
+        params_len: pl,
+        results_start: rs2,
+        results_len: rl,
+        height: h,
+        unreachable: false,
+        init_mark: st.init_undo.len,
+    });
+    return push_block_types(st, ps, pl, max_stack);
+}
+
+fn validate_cont_insn(m: const wdec::Module&, features: const wtype::FeatureSet&, st: ValState&, ins: wdec::Instruction, max_stack: i64) -> wtype::Error {
+    let op = ins.opcode;
+    if !features.stack_switching {
+        return disabled_feature();
+    }
+    if op == 0xE0 {
+        if (ins.a as i64) >= m.subtypes.len || m.subtypes[ins.a].comp_kind != wtype::CompositeKind.Cont {
+            return wtype::err_new(wtype::ErrorKind.Validation, "expected continuation type");
+        }
+        let fn_t = m.subtypes[ins.a].cont_func;
+        let _, e = pop_expect(m, st, wtype::vt_ref(wtype::RefType { nullable: true, heap: wtype::heap_defined(fn_t) }));
+        if !wtype::err_is_ok(e) { return e; }
+        return push_op(st, op_val(wtype::vt_ref(wtype::RefType { nullable: false, heap: wtype::heap_defined(ins.a) })), max_stack);
+    } else if op == 0xE1 {
+        if ins.a >= m.subtypes.len || ins.b >= m.subtypes.len
+            || m.subtypes[ins.a].comp_kind != wtype::CompositeKind.Cont || m.subtypes[ins.b].comp_kind != wtype::CompositeKind.Cont {
+            return wtype::err_new(wtype::ErrorKind.Validation, "expected continuation type");
+        }
+        let src_ft = m.subtypes[m.subtypes[ins.a].cont_func];
+        let dst_ft = m.subtypes[m.subtypes[ins.b].cont_func];
+        if src_ft.len1 < dst_ft.len1 { return wtype::err_new(wtype::ErrorKind.Validation, "continuation binding arity"); }
+        let bound = src_ft.len1 - dst_ft.len1;
+        if !pool_subtype(m, dst_ft.start1, dst_ft.len1, src_ft.start1 + bound, src_ft.len1 - bound)
+            || !pool_subtype(m, src_ft.start2, src_ft.len2, dst_ft.start2, dst_ft.len2) {
+            return wtype::err_new(wtype::ErrorKind.Validation, "continuation binding variance");
+        }
+        let _, ec = pop_expect(m, st, wtype::vt_ref(wtype::RefType { nullable: true, heap: wtype::heap_defined(ins.a) }));
+        if !wtype::err_is_ok(ec) { return ec; }
+        let ep = pop_pool_types(m, st, src_ft.start1, bound);
+        if !wtype::err_is_ok(ep) { return ep; }
+        return push_op(st, op_val(wtype::vt_ref(wtype::RefType { nullable: false, heap: wtype::heap_defined(ins.b) })), max_stack);
+    } else if op == 0xE2 {
+        let tg, ok = wdec::mod_tag_type(m, ins.a);
+        if !ok { return wtype::err_new(wtype::ErrorKind.Validation, "suspend tag index out of bounds"); }
+        let tft = m.subtypes[tg.function];
+        let ep = pop_pool_types(m, st, tft.start1, tft.len1);
+        if !wtype::err_is_ok(ep) { return ep; }
+        return push_pool_types(m, st, tft.start2, tft.len2, max_stack);
+    } else if op >= 0xE3 && op <= 0xE5 {
+        if (ins.a as i64) >= m.subtypes.len || m.subtypes[ins.a].comp_kind != wtype::CompositeKind.Cont {
+            return wtype::err_new(wtype::ErrorKind.Validation, "expected continuation type");
+        }
+        let cft = m.subtypes[m.subtypes[ins.a].cont_func];
+        let handlers = validate_handlers(m, st, ins, cft);
+        if !wtype::err_is_ok(handlers) { return handlers; }
+        let _, ec = pop_expect(m, st, wtype::vt_ref(wtype::RefType { nullable: true, heap: wtype::heap_defined(ins.a) }));
+        if !wtype::err_is_ok(ec) { return ec; }
+        if op == 0xE3 {
+            let ep = pop_pool_types(m, st, cft.start1, cft.len1);
+            if !wtype::err_is_ok(ep) { return ep; }
+        } else if op == 0xE4 {
+            let tg, ok = wdec::mod_tag_type(m, ins.b);
+            if !ok { return wtype::err_new(wtype::ErrorKind.Validation, "resume_throw tag out of bounds"); }
+            let tft = m.subtypes[tg.function];
+            if tft.len2 != 0 { return wtype::err_new(wtype::ErrorKind.Validation, "resume_throw requires exception tag"); }
+            let ep = pop_pool_types(m, st, tft.start1, tft.len1);
+            if !wtype::err_is_ok(ep) { return ep; }
+        } else {
+            let _, er = pop_expect(m, st, wtype::vt_ref(wtype::RefType { nullable: true, heap: wtype::heap_abstract(wtype::HeapKind.Exn) }));
+            if !wtype::err_is_ok(er) { return er; }
+        }
+        return push_pool_types(m, st, cft.start2, cft.len2, max_stack);
+    } else {
+        let tag, found = wdec::mod_tag_type(m, ins.b);
+        if !found { return wtype::err_new(wtype::ErrorKind.Validation, "switch tag out of bounds"); }
+        let tt = m.subtypes[tag.function];
+        if tt.len1 != 0 { return wtype::err_new(wtype::ErrorKind.Validation, "switch tag must have no parameters"); }
+        if ins.a >= m.subtypes.len || m.subtypes[ins.a].comp_kind != wtype::CompositeKind.Cont {
+            return wtype::err_new(wtype::ErrorKind.Validation, "expected continuation type");
+        }
+        let cft = m.subtypes[m.subtypes[ins.a].cont_func];
+        if cft.len1 == 0 { return wtype::err_new(wtype::ErrorKind.Validation, "switch continuation requires peer parameter"); }
+        let peer, err = continuation_signature(m, m.val_types[cft.start1 + cft.len1 - 1], "switch peer must be continuation");
+        if !wtype::err_is_ok(err) { return err; }
+        if !pool_subtype(m, cft.start2, cft.len2, tt.start2, tt.len2)
+            || !pool_subtype(m, tt.start2, tt.len2, peer.start2, peer.len2) {
+            return wtype::err_new(wtype::ErrorKind.Validation, "switch result types mismatch");
+        }
+        let _, ec = pop_expect(m, st, wtype::vt_ref(wtype::RefType { nullable: true, heap: wtype::heap_defined(ins.a) }));
+        if !wtype::err_is_ok(ec) { return ec; }
+        let ep = pop_pool_types(m, st, cft.start1, cft.len1 - 1);
+        if !wtype::err_is_ok(ep) { return ep; }
+        return push_pool_types(m, st, peer.start1, peer.len1, max_stack);
+    }
+}
+
+fn validate_bulk_insn(m: const wdec::Module&, features: const wtype::FeatureSet&, st: ValState&, ins: wdec::Instruction, max_stack: i64) -> wtype::Error {
+    let sub = ins.opcode & 0xFF;
+    if sub <= 7 {
+        if !features.saturating_float_to_int { return disabled_feature(); }
+        let src = if sub == 0 || sub == 1 || sub == 4 || sub == 5 { wtype::vt_f32() } else { wtype::vt_f64() };
+        let dst = if sub <= 3 { wtype::vt_i32() } else { wtype::vt_i64() };
+        let _, e = pop_expect(m, st, src);
+        if !wtype::err_is_ok(e) { return e; }
+        return push_op(st, op_val(dst), max_stack);
+    } else if sub == 8 {
+        if !features.bulk_memory { return disabled_feature(); }
+        if (ins.a as i64) >= m.data.len { return wtype::err_new(wtype::ErrorKind.Validation, "data index out of bounds"); }
+        let mt, ok = wdec::mod_memory_type(m, ins.b);
+        if !ok { return wtype::err_new(wtype::ErrorKind.Validation, "memory index out of bounds"); }
+        let _, e1 = pop_expect(m, st, wtype::vt_i32());
+        if !wtype::err_is_ok(e1) { return e1; }
+        let _, e2 = pop_expect(m, st, wtype::vt_i32());
+        if !wtype::err_is_ok(e2) { return e2; }
+        let _, e3 = pop_expect(m, st, wtype::index_val_type(mt.index_type));
+        return e3;
+    } else if sub == 9 {
+        if !features.bulk_memory { return disabled_feature(); }
+        if (ins.a as i64) >= m.data.len { return wtype::err_new(wtype::ErrorKind.Validation, "invalid data.drop index"); }
+    } else if sub == 10 {
+        if !features.bulk_memory { return disabled_feature(); }
+        let dst_mt, ok1 = wdec::mod_memory_type(m, ins.a);
+        let src_mt, ok2 = wdec::mod_memory_type(m, ins.b);
+        if !ok1 || !ok2 { return wtype::err_new(wtype::ErrorKind.Validation, "memory index out of bounds"); }
+        let len_t = if dst_mt.index_type == wtype::IndexType.I64 && src_mt.index_type == wtype::IndexType.I64 { wtype::vt_i64() } else { wtype::vt_i32() };
+        let _, e1 = pop_expect(m, st, len_t);
+        if !wtype::err_is_ok(e1) { return e1; }
+        let _, e2 = pop_expect(m, st, wtype::index_val_type(src_mt.index_type));
+        if !wtype::err_is_ok(e2) { return e2; }
+        let _, e3 = pop_expect(m, st, wtype::index_val_type(dst_mt.index_type));
+        return e3;
+    } else if sub == 11 {
+        if !features.bulk_memory { return disabled_feature(); }
+        let mt, ok = wdec::mod_memory_type(m, ins.a);
+        if !ok { return wtype::err_new(wtype::ErrorKind.Validation, "memory index out of bounds"); }
+        let it = wtype::index_val_type(mt.index_type);
+        let _, e1 = pop_expect(m, st, it);
+        if !wtype::err_is_ok(e1) { return e1; }
+        let _, e2 = pop_expect(m, st, wtype::vt_i32());
+        if !wtype::err_is_ok(e2) { return e2; }
+        let _, e3 = pop_expect(m, st, it);
+        return e3;
+    } else if sub == 12 {
+        if !features.bulk_memory { return disabled_feature(); }
+        if (ins.a as i64) >= m.elements.len { return wtype::err_new(wtype::ErrorKind.Validation, "element index out of bounds"); }
+        let tt, ok = wdec::mod_table_type(m, ins.b);
+        if !ok { return wtype::err_new(wtype::ErrorKind.Validation, "table index out of bounds"); }
+        if !ref_matches(m, m.elements[ins.a].ref_type, tt.element) {
+            return wtype::err_new(wtype::ErrorKind.Validation, "table.init type mismatch");
+        }
+        let _, e1 = pop_expect(m, st, wtype::vt_i32());
+        if !wtype::err_is_ok(e1) { return e1; }
+        let _, e2 = pop_expect(m, st, wtype::vt_i32());
+        if !wtype::err_is_ok(e2) { return e2; }
+        let _, e3 = pop_expect(m, st, wtype::index_val_type(tt.index_type));
+        return e3;
+    } else if sub == 13 {
+        if !features.bulk_memory { return disabled_feature(); }
+        if (ins.a as i64) >= m.elements.len { return wtype::err_new(wtype::ErrorKind.Validation, "element index out of bounds"); }
+    } else if sub == 14 {
+        if !features.bulk_memory { return disabled_feature(); }
+        let dst_tt, ok1 = wdec::mod_table_type(m, ins.a);
+        let src_tt, ok2 = wdec::mod_table_type(m, ins.b);
+        if !ok1 || !ok2 { return wtype::err_new(wtype::ErrorKind.Validation, "table index out of bounds"); }
+        if !ref_matches(m, src_tt.element, dst_tt.element) {
+            return wtype::err_new(wtype::ErrorKind.Validation, "table.copy type mismatch");
+        }
+        let len_t = if dst_tt.index_type == wtype::IndexType.I64 && src_tt.index_type == wtype::IndexType.I64 { wtype::vt_i64() } else { wtype::vt_i32() };
+        let _, e1 = pop_expect(m, st, len_t);
+        if !wtype::err_is_ok(e1) { return e1; }
+        let _, e2 = pop_expect(m, st, wtype::index_val_type(src_tt.index_type));
+        if !wtype::err_is_ok(e2) { return e2; }
+        let _, e3 = pop_expect(m, st, wtype::index_val_type(dst_tt.index_type));
+        return e3;
+    } else if sub == 15 {
+        if !features.reference_types { return disabled_feature(); }
+        let tt, ok = wdec::mod_table_type(m, ins.a);
+        if !ok { return wtype::err_new(wtype::ErrorKind.Validation, "table index out of bounds"); }
+        let it = wtype::index_val_type(tt.index_type);
+        let _, e1 = pop_expect(m, st, it);
+        if !wtype::err_is_ok(e1) { return e1; }
+        let _, e2 = pop_expect(m, st, wtype::vt_ref(tt.element));
+        if !wtype::err_is_ok(e2) { return e2; }
+        return push_op(st, op_val(it), max_stack);
+    } else if sub == 16 {
+        if !features.reference_types { return disabled_feature(); }
+        let tt, ok = wdec::mod_table_type(m, ins.a);
+        if !ok { return wtype::err_new(wtype::ErrorKind.Validation, "table index out of bounds"); }
+        return push_op(st, op_val(wtype::index_val_type(tt.index_type)), max_stack);
+    } else if sub == 17 {
+        if !features.reference_types { return disabled_feature(); }
+        let tt, ok = wdec::mod_table_type(m, ins.a);
+        if !ok { return wtype::err_new(wtype::ErrorKind.Validation, "table index out of bounds"); }
+        let it = wtype::index_val_type(tt.index_type);
+        let _, e1 = pop_expect(m, st, it);
+        if !wtype::err_is_ok(e1) { return e1; }
+        let _, e2 = pop_expect(m, st, wtype::vt_ref(tt.element));
+        if !wtype::err_is_ok(e2) { return e2; }
+        let _, e3 = pop_expect(m, st, it);
+        return e3;
+    } else if sub >= 19 && sub <= 22 {
+        if !features.wide_arithmetic { return disabled_feature(); }
+        let n_pops = if sub == 19 || sub == 20 { 4 } else { 2 };
+        for _ in 0..n_pops {
+            let _, e = pop_expect(m, st, wtype::vt_i64());
+            if !wtype::err_is_ok(e) { return e; }
+        }
+        let ep1 = push_op(st, op_val(wtype::vt_i64()), max_stack);
+        if !wtype::err_is_ok(ep1) { return ep1; }
+        return push_op(st, op_val(wtype::vt_i64()), max_stack);
+    }
+    return wtype::err_ok();
+}
+
 // A streamed projection feeds this same validator one instruction at a time.
 fn validate_body_ops(m: const wdec::Module&, features: const wtype::FeatureSet&, max_stack: i64,
                      st: ValState&, start_ip: i64, count_ops: i64) -> wtype::Error {
@@ -1296,7 +1628,7 @@ fn validate_body_ops(m: const wdec::Module&, features: const wtype::FeatureSet&,
     let end = start_ip+count_ops;
     while cursor < end {
         if st.ctrls.len != 0 && st.ctrls.len <= max_stack && count_ops > 1 {
-            cursor = validate_plain(m,st,cursor,end,max_stack);
+            cursor = validate_plain(m,st,cursor,end,max_stack,features.sign_extension);
             if cursor == end { break; }
         }
         let ip = cursor;
@@ -1344,76 +1676,8 @@ fn validate_body_ops(m: const wdec::Module&, features: const wtype::FeatureSet&,
             let epu = push_block_types(st, ps, pl, max_stack);
             if !wtype::err_is_ok(epu) { return epu; }
         } else if op == 0x1F {
-            // try_table
-            if !features.exception_handling {
-                return disabled_feature();
-            }
-            let ps, pl, rs2, rl, eb = decode_block_sig(
-                m,
-                features,
-                st,
-                ins.aux == 1,
-                ins.u64_val as! i64,
-                wdec::block_ref_type(ins),
-            );
-            if !wtype::err_is_ok(eb) { return eb; }
-            // Validate catch clauses against enclosing labels
-            for ci in ins.pool_start..ins.pool_start + wdec::pool_len(ins) {
-                let c = m.catches[ci];
-                if (c.label as i64) >= st.ctrls.len {
-                    return wtype::err_new(wtype::ErrorKind.Validation, "invalid branch depth");
-                }
-                let target_cf = st.ctrls[st.ctrls.len - 1 - (c.label as i64)];
-                let lstart, llen = label_types_span(target_cf);
-                var expected_cnt: i64 = 0;
-                if c.has_tag {
-                    let tg, ok = wdec::mod_tag_type(m, c.tag);
-                    if !ok { return wtype::err_new(wtype::ErrorKind.Validation, "catch tag index out of bounds"); }
-                    let tft = m.subtypes[tg.function];
-                    expected_cnt = tft.len1;
-                    if c.kind == 1 { expected_cnt += 1; }
-                    if llen != expected_cnt {
-                        return wtype::err_new(wtype::ErrorKind.Validation, "catch target type mismatch");
-                    }
-                    for k in 0..tft.len1 {
-                        if !val_matches(m, m.val_types[tft.start1 + k], st.block_types[lstart + k]) {
-                            return wtype::err_new(wtype::ErrorKind.Validation, "catch target type mismatch");
-                        }
-                    }
-                    if c.kind == 1 {
-                        let exn_vt = wtype::vt_ref(wtype::RefType { nullable: false, heap: wtype::heap_abstract(wtype::HeapKind.Exn) });
-                        if !val_matches(m, exn_vt, st.block_types[lstart + tft.len1]) {
-                            return wtype::err_new(wtype::ErrorKind.Validation, "catch target type mismatch");
-                        }
-                    }
-                } else {
-                    expected_cnt = if c.kind == 3 { 1 } else { 0 };
-                    if llen != expected_cnt {
-                        return wtype::err_new(wtype::ErrorKind.Validation, "catch target type mismatch");
-                    }
-                    if c.kind == 3 {
-                        let exn_vt = wtype::vt_ref(wtype::RefType { nullable: false, heap: wtype::heap_abstract(wtype::HeapKind.Exn) });
-                        if !val_matches(m, exn_vt, st.block_types[lstart]) {
-                            return wtype::err_new(wtype::ErrorKind.Validation, "catch target type mismatch");
-                        }
-                    }
-                }
-            }
-            let ep = pop_block_types(m, st, ps, pl);
-            if !wtype::err_is_ok(ep) { return ep; }
-            let h = st.stack.len;
-            st.ctrls.push(CtrlFrame {
-                opcode: op,
-                params_start: ps,
-                params_len: pl,
-                results_start: rs2,
-                results_len: rl,
-                height: h,
-                unreachable: false,
-                init_mark: st.init_undo.len,
-            });
-            let epu = push_block_types(st, ps, pl, max_stack);
-            if !wtype::err_is_ok(epu) { return epu; }
+            let e = validate_try_table(m, features, st, ins, max_stack);
+            if !wtype::err_is_ok(e) { return e; }
         } else if op == 0x05 {
             // else
             let idx = st.ctrls.len - 1;
@@ -1975,234 +2239,11 @@ fn validate_body_ops(m: const wdec::Module&, features: const wtype::FeatureSet&,
                 if !wtype::err_is_ok(epu) { return epu; }
             }
         } else if op >= 0xE0 && op <= 0xE6 {
-            // Stack switching
-            if !features.stack_switching {
-                return disabled_feature();
-            }
-            if op == 0xE0 {
-                // cont.new
-                if (ins.a as i64) >= m.subtypes.len || m.subtypes[ins.a].comp_kind != wtype::CompositeKind.Cont {
-                    return wtype::err_new(wtype::ErrorKind.Validation, "expected continuation type");
-                }
-                let fn_t = m.subtypes[ins.a].cont_func;
-                let _, e = pop_expect(m, st, wtype::vt_ref(wtype::RefType { nullable: true, heap: wtype::heap_defined(fn_t) }));
-                if !wtype::err_is_ok(e) { return e; }
-                let ep = push_op(st, op_val(wtype::vt_ref(wtype::RefType { nullable: false, heap: wtype::heap_defined(ins.a) })), max_stack);
-                if !wtype::err_is_ok(ep) { return ep; }
-            } else if op == 0xE1 {
-                // cont.bind
-                if ins.a >= m.subtypes.len || ins.b >= m.subtypes.len
-                    || m.subtypes[ins.a].comp_kind != wtype::CompositeKind.Cont || m.subtypes[ins.b].comp_kind != wtype::CompositeKind.Cont {
-                    return wtype::err_new(wtype::ErrorKind.Validation, "expected continuation type");
-                }
-                let src_ft = m.subtypes[m.subtypes[ins.a].cont_func];
-                let dst_ft = m.subtypes[m.subtypes[ins.b].cont_func];
-                if src_ft.len1 < dst_ft.len1 { return wtype::err_new(wtype::ErrorKind.Validation, "continuation binding arity"); }
-                let bound = src_ft.len1 - dst_ft.len1;
-                if !pool_subtype(m, dst_ft.start1, dst_ft.len1, src_ft.start1 + bound, src_ft.len1 - bound)
-                    || !pool_subtype(m, src_ft.start2, src_ft.len2, dst_ft.start2, dst_ft.len2) {
-                    return wtype::err_new(wtype::ErrorKind.Validation, "continuation binding variance");
-                }
-                let _, ec = pop_expect(m, st, wtype::vt_ref(wtype::RefType { nullable: true, heap: wtype::heap_defined(ins.a) }));
-                if !wtype::err_is_ok(ec) { return ec; }
-                let ep = pop_pool_types(m, st, src_ft.start1, bound);
-                if !wtype::err_is_ok(ep) { return ep; }
-                let epu = push_op(st, op_val(wtype::vt_ref(wtype::RefType { nullable: false, heap: wtype::heap_defined(ins.b) })), max_stack);
-                if !wtype::err_is_ok(epu) { return epu; }
-            } else if op == 0xE2 {
-                // suspend
-                let tg, ok = wdec::mod_tag_type(m, ins.a);
-                if !ok { return wtype::err_new(wtype::ErrorKind.Validation, "suspend tag index out of bounds"); }
-                let tft = m.subtypes[tg.function];
-                let ep = pop_pool_types(m, st, tft.start1, tft.len1);
-                if !wtype::err_is_ok(ep) { return ep; }
-                let er = push_pool_types(m, st, tft.start2, tft.len2, max_stack);
-                if !wtype::err_is_ok(er) { return er; }
-            } else if op >= 0xE3 && op <= 0xE5 {
-                // resume / resume_throw / resume_throw_ref
-                if (ins.a as i64) >= m.subtypes.len || m.subtypes[ins.a].comp_kind != wtype::CompositeKind.Cont {
-                    return wtype::err_new(wtype::ErrorKind.Validation, "expected continuation type");
-                }
-                let cft = m.subtypes[m.subtypes[ins.a].cont_func];
-                let handlers = validate_handlers(m, st, ins, cft);
-                if !wtype::err_is_ok(handlers) { return handlers; }
-                let _, ec = pop_expect(m, st, wtype::vt_ref(wtype::RefType { nullable: true, heap: wtype::heap_defined(ins.a) }));
-                if !wtype::err_is_ok(ec) { return ec; }
-                if op == 0xE3 {
-                    let ep = pop_pool_types(m, st, cft.start1, cft.len1);
-                    if !wtype::err_is_ok(ep) { return ep; }
-                } else if op == 0xE4 {
-                    let tg, ok = wdec::mod_tag_type(m, ins.b);
-                    if !ok { return wtype::err_new(wtype::ErrorKind.Validation, "resume_throw tag out of bounds"); }
-                    let tft = m.subtypes[tg.function];
-                    if tft.len2 != 0 { return wtype::err_new(wtype::ErrorKind.Validation, "resume_throw requires exception tag"); }
-                    let ep = pop_pool_types(m, st, tft.start1, tft.len1);
-                    if !wtype::err_is_ok(ep) { return ep; }
-                } else {
-                    let _, er = pop_expect(m, st, wtype::vt_ref(wtype::RefType { nullable: true, heap: wtype::heap_abstract(wtype::HeapKind.Exn) }));
-                    if !wtype::err_is_ok(er) { return er; }
-                }
-                let er = push_pool_types(m, st, cft.start2, cft.len2, max_stack);
-                if !wtype::err_is_ok(er) { return er; }
-            } else {
-                // switch (0xE6). Validate the tag and both signatures before consuming operands.
-                let tag, found = wdec::mod_tag_type(m, ins.b);
-                if !found { return wtype::err_new(wtype::ErrorKind.Validation, "switch tag out of bounds"); }
-                let tt = m.subtypes[tag.function];
-                if tt.len1 != 0 { return wtype::err_new(wtype::ErrorKind.Validation, "switch tag must have no parameters"); }
-                if ins.a >= m.subtypes.len || m.subtypes[ins.a].comp_kind != wtype::CompositeKind.Cont {
-                    return wtype::err_new(wtype::ErrorKind.Validation, "expected continuation type");
-                }
-                let cft = m.subtypes[m.subtypes[ins.a].cont_func];
-                if cft.len1 == 0 { return wtype::err_new(wtype::ErrorKind.Validation, "switch continuation requires peer parameter"); }
-                let peer, err = continuation_signature(m, m.val_types[cft.start1 + cft.len1 - 1], "switch peer must be continuation");
-                if !wtype::err_is_ok(err) { return err; }
-                if !pool_subtype(m, cft.start2, cft.len2, tt.start2, tt.len2)
-                    || !pool_subtype(m, tt.start2, tt.len2, peer.start2, peer.len2) {
-                    return wtype::err_new(wtype::ErrorKind.Validation, "switch result types mismatch");
-                }
-                let _, ec = pop_expect(m, st, wtype::vt_ref(wtype::RefType { nullable: true, heap: wtype::heap_defined(ins.a) }));
-                if !wtype::err_is_ok(ec) { return ec; }
-                let ep = pop_pool_types(m, st, cft.start1, cft.len1 - 1);
-                if !wtype::err_is_ok(ep) { return ep; }
-                let er = push_pool_types(m, st, peer.start1, peer.len1, max_stack);
-                if !wtype::err_is_ok(er) { return er; }
-            }
+            let e = validate_cont_insn(m, features, st, ins, max_stack);
+            if !wtype::err_is_ok(e) { return e; }
         } else if op >= 0xFC00 && op <= 0xFC16 {
-            let sub = op & 0xFF;
-            if sub <= 7 {
-                // Saturating trunc
-                if !features.saturating_float_to_int {
-                    return disabled_feature();
-                }
-                let src = if sub == 0 || sub == 1 || sub == 4 || sub == 5 { wtype::vt_f32() } else { wtype::vt_f64() };
-                let dst = if sub <= 3 { wtype::vt_i32() } else { wtype::vt_i64() };
-                let _, e = pop_expect(m, st, src);
-                if !wtype::err_is_ok(e) { return e; }
-                let ep = push_op(st, op_val(dst), max_stack);
-                if !wtype::err_is_ok(ep) { return ep; }
-            } else if sub == 8 {
-                // memory.init
-                if !features.bulk_memory { return disabled_feature(); }
-                if (ins.a as i64) >= m.data.len { return wtype::err_new(wtype::ErrorKind.Validation, "data index out of bounds"); }
-                let mt, ok = wdec::mod_memory_type(m, ins.b);
-                if !ok { return wtype::err_new(wtype::ErrorKind.Validation, "memory index out of bounds"); }
-                let _, e1 = pop_expect(m, st, wtype::vt_i32());
-                if !wtype::err_is_ok(e1) { return e1; }
-                let _, e2 = pop_expect(m, st, wtype::vt_i32());
-                if !wtype::err_is_ok(e2) { return e2; }
-                let _, e3 = pop_expect(m, st, wtype::index_val_type(mt.index_type));
-                if !wtype::err_is_ok(e3) { return e3; }
-            } else if sub == 9 {
-                // data.drop
-                if !features.bulk_memory { return disabled_feature(); }
-                if (ins.a as i64) >= m.data.len { return wtype::err_new(wtype::ErrorKind.Validation, "invalid data.drop index"); }
-            } else if sub == 10 {
-                // memory.copy
-                if !features.bulk_memory { return disabled_feature(); }
-                let dst_mt, ok1 = wdec::mod_memory_type(m, ins.a);
-                let src_mt, ok2 = wdec::mod_memory_type(m, ins.b);
-                if !ok1 || !ok2 { return wtype::err_new(wtype::ErrorKind.Validation, "memory index out of bounds"); }
-                let len_t = if dst_mt.index_type == wtype::IndexType.I64 && src_mt.index_type == wtype::IndexType.I64 { wtype::vt_i64() } else { wtype::vt_i32() };
-                let _, e1 = pop_expect(m, st, len_t);
-                if !wtype::err_is_ok(e1) { return e1; }
-                let _, e2 = pop_expect(m, st, wtype::index_val_type(src_mt.index_type));
-                if !wtype::err_is_ok(e2) { return e2; }
-                let _, e3 = pop_expect(m, st, wtype::index_val_type(dst_mt.index_type));
-                if !wtype::err_is_ok(e3) { return e3; }
-            } else if sub == 11 {
-                // memory.fill
-                if !features.bulk_memory { return disabled_feature(); }
-                let mt, ok = wdec::mod_memory_type(m, ins.a);
-                if !ok { return wtype::err_new(wtype::ErrorKind.Validation, "memory index out of bounds"); }
-                let it = wtype::index_val_type(mt.index_type);
-                let _, e1 = pop_expect(m, st, it);
-                if !wtype::err_is_ok(e1) { return e1; }
-                let _, e2 = pop_expect(m, st, wtype::vt_i32());
-                if !wtype::err_is_ok(e2) { return e2; }
-                let _, e3 = pop_expect(m, st, it);
-                if !wtype::err_is_ok(e3) { return e3; }
-            } else if sub == 12 {
-                // table.init
-                if !features.bulk_memory { return disabled_feature(); }
-                if (ins.a as i64) >= m.elements.len { return wtype::err_new(wtype::ErrorKind.Validation, "element index out of bounds"); }
-                let tt, ok = wdec::mod_table_type(m, ins.b);
-                if !ok { return wtype::err_new(wtype::ErrorKind.Validation, "table index out of bounds"); }
-                if !ref_matches(m, m.elements[ins.a].ref_type, tt.element) {
-                    return wtype::err_new(wtype::ErrorKind.Validation, "table.init type mismatch");
-                }
-                let _, e1 = pop_expect(m, st, wtype::vt_i32());
-                if !wtype::err_is_ok(e1) { return e1; }
-                let _, e2 = pop_expect(m, st, wtype::vt_i32());
-                if !wtype::err_is_ok(e2) { return e2; }
-                let _, e3 = pop_expect(m, st, wtype::index_val_type(tt.index_type));
-                if !wtype::err_is_ok(e3) { return e3; }
-            } else if sub == 13 {
-                // elem.drop
-                if !features.bulk_memory { return disabled_feature(); }
-                if (ins.a as i64) >= m.elements.len { return wtype::err_new(wtype::ErrorKind.Validation, "element index out of bounds"); }
-            } else if sub == 14 {
-                // table.copy
-                if !features.bulk_memory { return disabled_feature(); }
-                let dst_tt, ok1 = wdec::mod_table_type(m, ins.a);
-                let src_tt, ok2 = wdec::mod_table_type(m, ins.b);
-                if !ok1 || !ok2 { return wtype::err_new(wtype::ErrorKind.Validation, "table index out of bounds"); }
-                if !ref_matches(m, src_tt.element, dst_tt.element) {
-                    return wtype::err_new(wtype::ErrorKind.Validation, "table.copy type mismatch");
-                }
-                let len_t = if dst_tt.index_type == wtype::IndexType.I64 && src_tt.index_type == wtype::IndexType.I64 { wtype::vt_i64() } else { wtype::vt_i32() };
-                let _, e1 = pop_expect(m, st, len_t);
-                if !wtype::err_is_ok(e1) { return e1; }
-                let _, e2 = pop_expect(m, st, wtype::index_val_type(src_tt.index_type));
-                if !wtype::err_is_ok(e2) { return e2; }
-                let _, e3 = pop_expect(m, st, wtype::index_val_type(dst_tt.index_type));
-                if !wtype::err_is_ok(e3) { return e3; }
-            } else if sub == 15 {
-                // table.grow
-                if !features.reference_types { return disabled_feature(); }
-                let tt, ok = wdec::mod_table_type(m, ins.a);
-                if !ok { return wtype::err_new(wtype::ErrorKind.Validation, "table index out of bounds"); }
-                let it = wtype::index_val_type(tt.index_type);
-                let _, e1 = pop_expect(m, st, it);
-                if !wtype::err_is_ok(e1) { return e1; }
-                let _, e2 = pop_expect(m, st, wtype::vt_ref(tt.element));
-                if !wtype::err_is_ok(e2) { return e2; }
-                let ep = push_op(st, op_val(it), max_stack);
-                if !wtype::err_is_ok(ep) { return ep; }
-            } else if sub == 16 {
-                // table.size
-                if !features.reference_types { return disabled_feature(); }
-                let tt, ok = wdec::mod_table_type(m, ins.a);
-                if !ok { return wtype::err_new(wtype::ErrorKind.Validation, "table index out of bounds"); }
-                let ep = push_op(st, op_val(wtype::index_val_type(tt.index_type)), max_stack);
-                if !wtype::err_is_ok(ep) { return ep; }
-            } else if sub == 17 {
-                // table.fill
-                if !features.reference_types { return disabled_feature(); }
-                let tt, ok = wdec::mod_table_type(m, ins.a);
-                if !ok { return wtype::err_new(wtype::ErrorKind.Validation, "table index out of bounds"); }
-                let it = wtype::index_val_type(tt.index_type);
-                let _, e1 = pop_expect(m, st, it);
-                if !wtype::err_is_ok(e1) { return e1; }
-                let _, e2 = pop_expect(m, st, wtype::vt_ref(tt.element));
-                if !wtype::err_is_ok(e2) { return e2; }
-                let _, e3 = pop_expect(m, st, it);
-                if !wtype::err_is_ok(e3) { return e3; }
-            } else if sub >= 19 && sub <= 22 {
-                // wide arithmetic: add128, sub128, mul_wide_s, mul_wide_u
-                if !features.wide_arithmetic {
-                    return disabled_feature();
-                }
-                let n_pops = if sub == 19 || sub == 20 { 4 } else { 2 };
-                for _ in 0..n_pops {
-                    let _, e = pop_expect(m, st, wtype::vt_i64());
-                    if !wtype::err_is_ok(e) { return e; }
-                }
-                let ep1 = push_op(st, op_val(wtype::vt_i64()), max_stack);
-                if !wtype::err_is_ok(ep1) { return ep1; }
-                let ep2 = push_op(st, op_val(wtype::vt_i64()), max_stack);
-                if !wtype::err_is_ok(ep2) { return ep2; }
-            }
+            let e = validate_bulk_insn(m, features, st, ins, max_stack);
+            if !wtype::err_is_ok(e) { return e; }
         } else if op >= 0xFB00 && op <= 0xFBFF {
             let e = validate_gc_insn(m, features, st, ins, max_stack);
             if !wtype::err_is_ok(e) { return e; }

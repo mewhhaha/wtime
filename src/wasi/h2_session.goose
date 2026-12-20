@@ -137,12 +137,17 @@ fn h2_response_fields(c: H2Session&, s: H2Stream&, status: u16, raw: const u8[:]
         s.status = status;
         size = 16;
     }
-    each_header(raw) { k,v =>
+    var hp: i64 = 0;
+    while hp < raw.len {
+        let ne, ve = header_bounds(raw, hp);
+        let k = raw[hp..ne];
+        let v = raw[ne+1..ve];
+        hp = ve + 1;
         if !wh2::forbidden(k,v,wh2::MessageKind.Response) {
             wh2::add_field(c.fields,k,v);
             size += k.len+v.len+4;
         }
-    };
+    }
     var head = wh2::Head {};
     let kind = if status == 0 { wh2::MessageKind.Trailers } else { wh2::MessageKind.Response };
     if !wh2::validate_headers(c.fields,kind,finish,head) { return false; }

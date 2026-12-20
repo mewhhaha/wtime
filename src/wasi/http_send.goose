@@ -23,14 +23,19 @@ fn http_response_head(out: u8[>..]&, code: u64, headers: const u8[:], head: bool
     keep: bool, size: i64, chunked: bool) {
     format(out,"HTTP/1.1 ",code," ",http_reason(code),"\r\n");
     var length = false;
-    each_header(headers) { k,v =>
+    var hp: i64 = 0;
+    while hp < headers.len {
+        let ne, ve = header_bounds(headers, hp);
+        let k = headers[hp..ne];
+        let v = headers[ne+1..ve];
+        hp = ve + 1;
         if k == "content-length" {
             if !length && code != 204 && (head || code == 304) {
                 format(out,"content-length: ",v,"\r\n");
                 length = true;
             }
         } else if k != "transfer-encoding" && k != "connection" { format(out,k,": ",v,"\r\n"); }
-    };
+    }
     if code != 204 && code != 304 && !length {
         if chunked { out.append("transfer-encoding: chunked\r\n"); }
         else if size >= 0 { format(out,"content-length: ",size,"\r\n"); }
@@ -105,14 +110,19 @@ fn http_flush(ctx: Preview2&, key: u64, blocking: bool = true) -> i64 {
             var fixed: i64 = -1;
             var valid = true;
             var trailers = false;
-            each_header(headers) { name,value =>
+            var hp: i64 = 0;
+            while hp < headers.len {
+                let ne, ve = header_bounds(headers, hp);
+                let name = headers[hp..ne];
+                let value = headers[ne+1..ve];
+                hp = ve + 1;
                 if name == "content-length" {
                     let n = http_number(http_trim(value),10);
                     if n < 0 || fixed >= 0 { valid = false; }
                     fixed = n;
                 }
                 if name == "trailer" { trailers = true; }
-            };
+            }
             if !valid { m.error = 35; return -22; }
             tx.fixed = if trailers && !tx.old { -1 } else { fixed };
             tx.keep = tx.keep && http_persistent(headers,tx.old);

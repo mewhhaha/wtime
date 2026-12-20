@@ -25,28 +25,27 @@ fn http_trim(s: const u8[:]) -> const u8[:] {
     return s[a..b];
 }
 
-fn http_tokens<H>(headers: const u8[:], field: const u8[:]) {
-    each_header(headers) { k,v =>
-        if k == field {
+fn http_persistent(headers: const u8[:], old: bool) -> bool {
+    var keep = !old;
+    var close = false;
+    var hp: i64 = 0;
+    while hp < headers.len {
+        let ne, ve = header_bounds(headers, hp);
+        let k = headers[hp..ne];
+        let v = headers[ne+1..ve];
+        hp = ve + 1;
+        if k == "connection" {
             var start: i64 = 0;
             for i in v.len+1 {
                 if i == v.len || v[i] == ',' {
                     let token = http_trim(v[start..i]);
-                    if token.len != 0 { H(token); }
+                    if http_eq(token,"close") { close = true; }
+                    if http_eq(token,"keep-alive") { keep = true; }
                     start = i+1;
                 }
             }
         }
-    };
-}
-
-fn http_persistent(headers: const u8[:], old: bool) -> bool {
-    var keep = !old;
-    var close = false;
-    http_tokens(headers,"connection") { token =>
-        if http_eq(token,"close") { close = true; }
-        if http_eq(token,"keep-alive") { keep = true; }
-    };
+    }
     return keep && !close;
 }
 
@@ -108,7 +107,12 @@ fn http_chunk_data(out: u8[>..]&, body: const u8[:]) {
 fn http_chunk(out: u8[>..]&, body: const u8[:], trailers: const u8[:]) {
     http_chunk_data(out,body);
     out.append("0\r\n");
-    each_header(trailers) { k,v => format(out,k,": ",v,"\r\n"); };
+    var tp: i64 = 0;
+    while tp < trailers.len {
+        let ne, ve = header_bounds(trailers, tp);
+        format(out, trailers[tp..ne], ": ", trailers[ne+1..ve], "\r\n");
+        tp = ve + 1;
+    }
     out.append("\r\n");
 }
 
@@ -127,19 +131,27 @@ fn http_serialize(ctx: Preview2&, req: HttpMessage&, x: HttpExchange&) -> i64 {
     // RFC 9110 methods are case sensitive, including custom WIT variants.
     x.retryable = x.head || method == "GET" || method == "OPTIONS" || method == "PUT" ||
         method == "DELETE" || method == "TRACE";
-    each_header(headers) { k,v =>
-        let _ = v;
+    var hp: i64 = 0;
+    while hp < headers.len {
+        let ne, ve = header_bounds(headers, hp);
+        let k = headers[hp..ne];
+        hp = ve + 1;
         if k == "host" { host = true; }
         if k == "connection" { connection = true; }
         if k == "content-length" { length = true; }
         if k == "transfer-encoding" { transfer = true; }
-    };
+    }
     if length && transfer { return 35; }
     format(buf,method," ",path," HTTP/1.1\r\n");
     if !host { format(buf,"host: ",http_bytes(ctx,req.authority),"\r\n"); }
-    each_header(headers) { k,v =>
+    hp = 0;
+    while hp < headers.len {
+        let ne, ve = header_bounds(headers, hp);
+        let k = headers[hp..ne];
+        let v = headers[ne+1..ve];
+        hp = ve + 1;
         if k != "content-length" && k != "transfer-encoding" { format(buf,k,": ",v,"\r\n"); }
-    };
+    }
     if req.trailers.len > 0 { buf.append("transfer-encoding: chunked\r\n"); }
     else if req.body.len > 0 || length { format(buf,"content-length: ",req.body.len,"\r\n"); }
     if !connection && !x.connect { buf.append("connection: keep-alive\r\n"); }
@@ -227,21 +239,43 @@ fn http_line(ctx: Preview2&, m: HttpMessage&, line: const u8[:]) -> i64 {
         var expect = false;
         if m.exchange.incoming {
             var hosts: i64 = 0;
-            each_header(http_bytes(ctx,m.headers)) { key,value =>
+            let hdrs = http_bytes(ctx,m.headers);
+            var hp: i64 = 0;
+            while hp < hdrs.len {
+                let ne, ve = header_bounds(hdrs, hp);
+                let key = hdrs[hp..ne];
+                let value = hdrs[ne+1..ve];
+                hp = ve + 1;
                 if key == "host" {
                     hosts += 1;
                     let _, port = http_authority(value);
                     if port < 0 { hosts += 1; }
                     http_put(ctx,m.authority,value);
                 }
-            };
+            }
             if hosts > 1 || (hosts == 0 && !m.exchange.http10) { return 35; }
             if hosts == 0 { http_put(ctx,m.authority,"localhost"); }
             if m.exchange.remaining > ctx.max_http_body_bytes { return 35; }
             var invalid = false;
-            http_tokens(http_bytes(ctx,m.headers),"expect") { token =>
-                if http_eq(token,"100-continue") { expect = true; } else { invalid = true; }
-            };
+            hp = 0;
+            while hp < hdrs.len {
+                let ne, ve = header_bounds(hdrs, hp);
+                let k = hdrs[hp..ne];
+                let v = hdrs[ne+1..ve];
+                hp = ve + 1;
+                if k == "expect" {
+                    var start: i64 = 0;
+                    for i in v.len+1 {
+                        if i == v.len || v[i] == ',' {
+                            let token = http_trim(v[start..i]);
+                            if token.len != 0 {
+                                if http_eq(token,"100-continue") { expect = true; } else { invalid = true; }
+                            }
+                            start = i+1;
+                        }
+                    }
+                }
+            }
             if invalid { return -4; }
             if !m.exchange.chunked && m.exchange.remaining < 0 { return -2; }
         }

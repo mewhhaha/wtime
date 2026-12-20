@@ -219,7 +219,7 @@ fn x64_aot_worker(slot: i64, total_slots: i64, raw: const u8[:], tag: i64, out: 
         return true;
     }
 
-    var local_a = X64Asm { isa: ((tag & 31) >> 1) as i32, native_program: !library, .. };
+    var local_a = X64Asm { isa: ((tag & 31) >> 1) as i32, small: (tag & 0x40) != 0, native_program: !library, .. };
     if library { local_a.profile_base = 24; }
     var vectors: u32[>..] = [];
     let scalar_end = segment_base(local_a, m) + ((m.elements.len + m.data.len) as u32);
@@ -251,7 +251,8 @@ fn x64_aot_worker(slot: i64, total_slots: i64, raw: const u8[:], tag: i64, out: 
     //   total_funcs..2*total_funcs: fast_lbls
     //   base_sym + 0..7:            traps (bounds, overflow, divide, table_bounds, bad_call, unreachable, invalid_conversion, unaligned)
     //   base_sym + 8:               memcpy_lbl
-    //   base_sym + 9:               library stack exhaustion (cdylib only)
+    //   base_sym + 9:               memory.grow
+    //   base_sym + 10:              library stack exhaustion (cdylib only)
     //   base_dispatch + 0..ntypes:  dispatch[ty]
     let total_funcs = wdec::mod_total_funcs(m);
     var func_lbls: i64[>..] = [];
@@ -280,9 +281,11 @@ fn x64_aot_worker(slot: i64, total_slots: i64, raw: const u8[:], tag: i64, out: 
         unaligned: x64_new_label(local_a),
     };
     let memcpy_sym = x64_new_label(local_a);
+    let mem_grow_sym = x64_new_label(local_a);
     // The stack floor applies to both register and stack entries.
     let stack_trap = if library { x64_new_label(local_a) } else { -1 };
     let memcpy_lbl: i64 = if m.memories.len > 0 { memcpy_sym } else { -1 };
+    let mem_grow_lbl: i64 = if m.memories.len > 0 { mem_grow_sym } else { -1 };
     var dispatch: i64[>..] = [];
     for _ in 0..m.subtypes.len { dispatch.push(x64_new_label(local_a)); }
 
@@ -290,6 +293,7 @@ fn x64_aot_worker(slot: i64, total_slots: i64, raw: const u8[:], tag: i64, out: 
         allow_traps: !library,
         traps_unreachable: traps.unreachable,
         memcpy_lbl: memcpy_lbl,
+        mem_grow_lbl: mem_grow_lbl,
         ..
     };
     var segments: i64[>..] = [];
@@ -400,7 +404,8 @@ fn x64_aot_worker(slot: i64, total_slots: i64, raw: const u8[:], tag: i64, out: 
     out.push(1);
     binary::write_u64le(out, chunk_locals as u64);
     binary::write_u64le(out, chunk_insns as u64);
-    let flags: u32 = if all_cold_stubs.memcpy_used { 2 } else { 0 };
+    let flags: u32 = (if all_cold_stubs.memcpy_used { 2 } else { 0 })
+        | (if all_cold_stubs.mem_grow_used { 4 } else { 0 });
     binary::write_u32le(out, flags);
     binary::write_u32le(out, body_ids.len as u32);
     binary::write_u32le(out, local_a.code.len as u32);
@@ -449,8 +454,8 @@ fn try_compile_x64_parallel(
     m_out: wdec::Module&,
     isa: i32,
 ) -> bool, wtype::Error {
-    if options.debug || options.spectre || options.small
-        || options.generate != 0 || options.profile != 0 || raw.len < 131072 {
+    if options.debug || options.spectre
+        || options.generate != 0 || options.profile != 0 || raw.len < 65536 {
         return false, wtype::err_ok();
     }
     var avail = wtype::map_available();
@@ -459,7 +464,7 @@ fn try_compile_x64_parallel(
     if req > 0 {
         if req < lanes { lanes = req; }
     } else {
-        var target = raw.len / 262144;
+        var target = raw.len / 65536;
         if target < 2 { target = 2; }
         if target < lanes { lanes = target; }
     }
@@ -524,7 +529,7 @@ fn try_compile_x64_parallel(
         if (mp << sh) >= 67108864 { lazy_sparse = true; }
     }
     let grow_guards = (guards || lazy_sparse) && !precommit_host;
-    let tag = (if options.cdylib { 0x20 } else { 0 }) | ((isa as i64) << 1) | (if grow_guards { 1 } else { 0 });
+    let tag = (if options.small { 0x40 } else { 0 }) | (if options.cdylib { 0x20 } else { 0 }) | ((isa as i64) << 1) | (if grow_guards { 1 } else { 0 });
 
     var workers: i64[>..] = [];
     var handle: i64 = -1;
@@ -594,6 +599,6 @@ fn try_compile_x64_parallel(
     }
     if !options.cdylib { check_entry(options, m_out); }
 
-    let ce = compile_x64_elf_parallel(m_out, guards, support, process_lib, blobs, out, isa, options.cdylib);
+    let ce = compile_x64_elf_parallel(m_out, guards, support, process_lib, blobs, out, isa, options.cdylib, options.small);
     return true, ce;
 }

@@ -79,11 +79,17 @@ fn https_submit(ctx: Preview2&, m: HttpMessage&, key: u64, io: H2ClientSocket&, 
     wh2::add_field(h,":authority",io.authority);
     wh2::add_field(h,":path",if req.path.len > 0 { http_bytes(ctx,req.path) } else { "/" });
     var length = false;
-    each_header(http_bytes(ctx,req.headers)) { k,v =>
+    let req_hdrs = http_bytes(ctx,req.headers);
+    var hp: i64 = 0;
+    while hp < req_hdrs.len {
+        let ne, ve = header_bounds(req_hdrs, hp);
+        let k = req_hdrs[hp..ne];
+        let v = req_hdrs[ne+1..ve];
+        hp = ve + 1;
         if k == "content-length" { length = true; }
         else if k != "host" && k != "connection" && k != "transfer-encoding" && k != "keep-alive" &&
                 k != "proxy-connection" && k != "upgrade" { wh2::add_field(h,k,v); }
-    };
+    }
     if length || req.body.len != 0 {
         var count: u8[>..] = [];
         format(count,req.body.len);
@@ -112,7 +118,13 @@ fn https_send_body(ctx: Preview2&, m: HttpMessage&, io: H2ClientSocket&, req: co
     if req.trailers.len > 0 {
         if io.client.wire.len > 131072 { return -1; }
         var trailers = wh2::Headers {};
-        each_header(http_bytes(ctx,req.trailers)) { k,v => wh2::add_field(trailers,k,v); };
+        let req_tr = http_bytes(ctx,req.trailers);
+        var tp: i64 = 0;
+        while tp < req_tr.len {
+            let ne, ve = header_bounds(req_tr, tp);
+            wh2::add_field(trailers, req_tr[tp..ne], req_tr[ne+1..ve]);
+            tp = ve + 1;
+        }
         if !wh2::client_trailers(io.client,id,trailers) { return 35; }
     }
     m.exchange.deadline = http_deadline(ctx,m,1);

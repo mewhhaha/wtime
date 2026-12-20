@@ -267,7 +267,7 @@ root struct Evacuation {
     forwarding: u64 = 0,
     chunk: u8[>..] = [],
     live_len: i64 = 0,
-    registered: dictionary<u64,bool> = dictionary<u64,bool> {},
+    registered: dictionary<u64,i64> = dictionary<u64,i64> {},
     tables: i64[>..] = [],
     next_table: i64 = 0,
     pairs: i64[>..] = [],
@@ -656,7 +656,7 @@ fn trace_roots(t: NativeTrace&, frames: const u8[:], begin: i64, e: Evacuation&,
     let weak = t.weak;
     if weak {
         for edge in weak {
-            if edge.id != 0 && edge.key == 0 { let _ = e.registered.insert(edge.owner,true); }
+            if edge.id != 0 && edge.key == 0 { let _ = e.registered.insert(edge.owner,1); }
         }
     }
     let base = binary::u64le(frames,begin+CTX+144)-(begin as u64);

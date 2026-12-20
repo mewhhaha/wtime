@@ -145,7 +145,13 @@ fn p3_h2_submit(c: P3H2Connection&, ctx: Preview2&, store: u64, reply: u64,
         wh2::add_field(h,":path",if req.path.len > 0 { http_bytes(ctx,req.path) } else { "/" });
     }
     wh2::add_field(h,":authority",c.authority);
-    each_header(http_bytes(ctx,req.headers)) { k,v => wh2::add_field(h,k,v); };
+    let req_hdrs = http_bytes(ctx,req.headers);
+    var hp: i64 = 0;
+    while hp < req_hdrs.len {
+        let ne, ve = header_bounds(req_hdrs, hp);
+        wh2::add_field(h, req_hdrs[hp..ne], req_hdrs[ne+1..ve]);
+        hp = ve + 1;
+    }
     let done = req.body.len == 0 && req.trailers.len == 0;
     let id = wh2::client_open(c.io.client,h,done,if done { http_deadline(ctx,msg,1) } else { msg.exchange.deadline });
     if id == 0 { return 35; }
@@ -188,7 +194,13 @@ fn p3_h2_step(c: P3H2Connection&, ctx: Preview2&, store: u64, reply: u64, msg: H
             if req.trailers.len > 0 {
                 if c.io.client.wire.len > 131072 { return -2; }
                 var trailers = wh2::Headers {};
-                each_header(http_bytes(ctx,req.trailers)) { k,v => wh2::add_field(trailers,k,v); };
+                let req_tr = http_bytes(ctx,req.trailers);
+                var tp: i64 = 0;
+                while tp < req_tr.len {
+                    let ne, ve = header_bounds(req_tr, tp);
+                    wh2::add_field(trailers, req_tr[tp..ne], req_tr[ne+1..ve]);
+                    tp = ve + 1;
+                }
                 if !wh2::client_trailers(c.io.client,id,trailers) { return 35; }
             }
             c.io.client.streams[slot].deadline = http_deadline(ctx,msg,1);

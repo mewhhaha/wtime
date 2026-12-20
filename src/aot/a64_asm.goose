@@ -96,7 +96,17 @@ fn a64_movk(a: A64Asm&, sf64: bool, rd: u32, imm16: u32, hw: u32) {
     a64_emit(a, sf | 0x72800000 | ((hw & 3) << 21) | ((imm16 & 0xFFFF) << 5) | (rd & 31));
 }
 
+fn a64_movn(a: A64Asm&, sf64: bool, rd: u32, imm16: u32, hw: u32) {
+    let sf: u32 = if sf64 { 0x80000000 } else { 0 };
+    a64_emit(a, sf | 0x12800000 | ((hw & 3) << 21) | ((imm16 & 0xFFFF) << 5) | (rd & 31));
+}
+
 fn a64_mov_imm64(a: A64Asm&, rd: u32, v: u64) {
+    let inv = ~v;
+    if inv <= 0xFFFF {
+        a64_movn(a, true, rd, inv as u32, 0);
+        return;
+    }
     a64_movz(a, true, rd, (v & 0xFFFF) as u32, 0);
     if ((v >> 16) & 0xFFFF) != 0 { a64_movk(a, true, rd, ((v >> 16) & 0xFFFF) as u32, 1); }
     if ((v >> 32) & 0xFFFF) != 0 { a64_movk(a, true, rd, ((v >> 32) & 0xFFFF) as u32, 2); }

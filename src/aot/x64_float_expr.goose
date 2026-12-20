@@ -86,7 +86,7 @@ fn float_sums_enter(a: X64Asm&, vs: const X64VState&, m: const wdec::Module&, bi
         sums.exit_ip = if outer { stop+1 } else { stop };
         let x = 10+(slot as u8);
         if reg < 0 {
-            x64_sse_op_rm(a, if add == 0xA0 { 0xF2 } else { 0xF3 }, 0x10, x, RBP, vs_local_disp(offsets, ins.a));
+            x64_sse_op_rm(a, if add == 0xA0 { 0xF2 } else { 0xF3 }, 0x10, x, RBP, vs_ldisp(vs, offsets, ins.a));
         } else if add == 0xA0 { x64_movq_xmm_gpr(a, x, reg as u8); }
         else { x64_movd_xmm_gpr(a, x, reg as u8); }
         // Preserve the scalar in each low lane and seed its predecessor's
@@ -107,7 +107,7 @@ fn float_sums_exit(a: X64Asm&, vs: const X64VState&, offsets: const i32[:], sums
             let x = 10+(slot as u8);
             // Paired updates leave the second sum in the preceding register.
             if sums.high[slot] { x64_sse_op(a, 0, 0x12, x, x-1); } // movhlps
-            if reg < 0 { x64_sse_op_rm(a, 0x66, 0xD6, x, RBP, vs_local_disp(offsets, idx)); }
+            if reg < 0 { x64_sse_op_rm(a, 0x66, 0xD6, x, RBP, vs_ldisp(vs, offsets, idx)); }
             else { x64_movq_gpr_xmm(a, reg as u8, x); }
         }
     }
@@ -292,7 +292,7 @@ fn x64_float_fields(a: X64Asm&, vs: X64VState&, m: const wdec::Module&, bi: i64,
         let x = 8+((lane/2) as u8);
         let high = (lane & 1) != 0;
         if reg < 0 {
-            x64_sse_op_rm(a, 0x66, if high { 0x17 } else { 0xD6 }, x, RBP, vs_local_disp(offsets, idx));
+            x64_sse_op_rm(a, 0x66, if high { 0x17 } else { 0xD6 }, x, RBP, vs_ldisp(vs, offsets, idx));
         } else if high { x64_pextrq(a, reg as u8, x, 1); }
         else { x64_movq_gpr_xmm(a, reg as u8, x); }
     }
@@ -519,7 +519,7 @@ fn x64_float_expr(a: X64Asm&, vs: X64VState&, m: const wdec::Module&, bi: i64,
             let reg = vs.local_reg[idx];
             if reg < 0 {
                 vs_gpcache_flush_local(a, vs, offsets, idx);
-                x64_sse_op_rm(a, scalar, 0x10, top, RBP, vs_local_disp(offsets, idx));
+                x64_sse_op_rm(a, scalar, 0x10, top, RBP, vs_ldisp(vs, offsets, idx));
             } else if wide { x64_movq_xmm_gpr(a, top, reg as u8); }
             else { x64_movd_xmm_gpr(a, top, reg as u8); }
             if pair {
@@ -528,7 +528,7 @@ fn x64_float_expr(a: X64Asm&, vs: X64VState&, m: const wdec::Module&, bi: i64,
                 if idx == other { x64_sse_op(a, 0x66, 0x14, top, top); }
                 else if hi < 0 {
                     vs_gpcache_flush_local(a, vs, offsets, other);
-                    x64_sse_op_rm(a, 0x66, 0x16, top, RBP, vs_local_disp(offsets, other));
+                    x64_sse_op_rm(a, 0x66, 0x16, top, RBP, vs_ldisp(vs, offsets, other));
                 } else {
                     x64_pinsrq(a, top, hi as u8, 1);
                 }
@@ -541,7 +541,7 @@ fn x64_float_expr(a: X64Asm&, vs: X64VState&, m: const wdec::Module&, bi: i64,
                 let reg = vs.local_reg[idx];
                 // MOVSS loads and MOVD clear the upper word. Scalar
                 // operations preserve it, so both widths fill a full slot.
-                if reg < 0 { x64_sse_op_rm(a, 0x66, 0xD6, src[top-1], RBP, vs_local_disp(offsets, idx)); }
+                if reg < 0 { x64_sse_op_rm(a, 0x66, 0xD6, src[top-1], RBP, vs_ldisp(vs, offsets, idx)); }
                 else { x64_movq_gpr_xmm(a, reg as u8, src[top-1]); }
             }
             if pair && (vs_insn_live(vs, pc+stride) & IL_DEAD_DEF) == 0 {
@@ -549,7 +549,7 @@ fn x64_float_expr(a: X64Asm&, vs: X64VState&, m: const wdec::Module&, bi: i64,
                 vs_bound_kill(vs, other);
                 vs_gpcache_kill_local(vs, other);
                 let hi = vs.local_reg[other];
-                if hi < 0 { x64_sse_op_rm(a, 0x66, 0x17, src[top-1], RBP, vs_local_disp(offsets, other)); }
+                if hi < 0 { x64_sse_op_rm(a, 0x66, 0x17, src[top-1], RBP, vs_ldisp(vs, offsets, other)); }
                 else { x64_pextrq(a, hi as u8, src[top-1], 1); }
             }
             if op == 0x21 { top -= 1; }

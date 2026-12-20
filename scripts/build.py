@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import Future, ThreadPoolExecutor
+from functools import cache
 import hashlib
 import json
 import os
@@ -13,12 +15,22 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from collections.abc import Callable
 from contextlib import contextmanager
 from pathlib import Path, PureWindowsPath
 
 ROOT = Path(__file__).resolve().parent.parent
+
+WASM_OPT_FLAGS = ["--wasm-outline", "--reachable-program", "--jobs", "2"]
+WASM_BIG_FLAGS = ["--wasm-outline", "--reachable-program", "--jobs", "3"]
+
+# Reuse embedded support modules during this invocation. Only one
+# compiler may produce a given variant, even on a concurrent cache miss.
+_SUPPORT_LOCK = threading.Lock()
+_SUPPORT_CACHE: dict[tuple, bytes] = {}
+
 
 # The AOT compiler holds the guest and two independently decoded support
 # modules. goosew partitions address space among allocation regions. The
@@ -127,6 +139,7 @@ def display_path(path: Path) -> Path:
     return path.relative_to(ROOT) if path.is_relative_to(ROOT) else path
 
 
+@cache
 def tool_digest(command: str) -> str:
     """Hash the executable subprocess will run, including bare names on PATH."""
     path = shutil.which(command)
@@ -137,6 +150,16 @@ def tool_digest(command: str) -> str:
 
 def digest(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+@cache
+def src_tree_digest(root: Path) -> bytes:
+    """Hash all Goose source files once per process/root for CACHE_BUILD_ID."""
+    h = hashlib.sha256()
+    for path in sorted((root / "src").rglob("*.goose")):
+        h.update(path.relative_to(root).as_posix().encode())
+        h.update(bytes.fromhex(digest(path)))
+    return h.digest()
 
 
 def write_conformance_manifest(elf: Path) -> None:
@@ -174,6 +197,11 @@ def compile_native(compiler: str | Callable[[], str], compiler_hash: str, wasm: 
 
 def bundle_build_id() -> bytes:
     """Identify the compiler and component runtime independently of the executable."""
+    return _bundle_build_id(ROOT, os.getenv("WTIME_AOT_BUILD_SALT", ""))
+
+
+@cache
+def _bundle_build_id(root: Path, salt_env: str) -> bytes:
     h = hashlib.sha256()
 
     def field(name: str, data: bytes) -> None:
@@ -182,12 +210,12 @@ def bundle_build_id() -> bytes:
             h.update(item)
 
     field("wtime-goose-x64-store-v5", b"")
-    field("WTIME_AOT_BUILD_SALT", os.fsencode(os.getenv("WTIME_AOT_BUILD_SALT", "")))
+    field("WTIME_AOT_BUILD_SALT", os.fsencode(salt_env))
     # Hosts built from the same implementation must interoperate regardless
     # of entrypoint, optimization level, checkout path or local cache salt.
     for directory in ("aot", "component", "decode", "runtime", "types", "validate", "wasi"):
-        for path in sorted((ROOT / "src" / directory).rglob("*.goose")):
-            field(path.relative_to(ROOT).as_posix(), path.read_bytes())
+        for path in sorted((root / "src" / directory).rglob("*.goose")):
+            field(path.relative_to(root).as_posix(), path.read_bytes())
     return h.digest()
 
 
@@ -240,7 +268,8 @@ def build_goose(goosew: str, src: str, flags: list[str], *, backend: str = "x64"
         return
     # Stage the entrypoint next to its embedded support module. Keep generated
     # files out of src/ and allow concurrent builds with separate output dirs.
-    with source_stage(flags, "wtime-support") as stage:
+    stage_key = f"wtime-support-{Path(src).stem}-{backend}-{int(runner)}-{int(system_tls)}-{int(parallel)}-{tool_os}"
+    with source_stage(flags, stage_key) as stage:
         for directory in (ROOT / "src").iterdir():
             if tool_os and src == "src/wtime_aot.goose" and directory.name == "wasi":
                 (stage / "wasi").mkdir()
@@ -267,28 +296,26 @@ def build_goose(goosew: str, src: str, flags: list[str], *, backend: str = "x64"
             shutil.copyfile(ROOT / "src/aot" / f"{tool_os}.goose", stage / "tool_platform.goose")
             backend = "a64" if tool_os == "macos_arm" else "x64"
             shutil.copyfile(ROOT / "src/aot" / f"tool_{backend}.goose", stage / "tool_backend.goose")
-        for library in ("numbers", "process"):
-            source = stage / f"{library}.goose"
-            shutil.copyfile(ROOT / "src/aot/support" / source.name, source)
-            if library == "process":
-                paths = "tool_path.goose" if desktop else "linux_path.goose"
-                with source.open("ab") as out:
-                    out.write((ROOT / "src/aot/support" / paths).read_bytes())
-            if (runner or embedding or src == "src/tool_link.goose") and library == "process":
-                with source.open("ab") as out:
-                    out.write((ROOT / "src/aot/support/cli_input.goose").read_bytes())
-            if (runner or embedding or src == "src/tool_link.goose") and library == "process":
-                with source.open("ab") as out:
-                    out.write((ROOT / "src/aot/support/store_core.goose").read_bytes())
-                    if desktop:
-                        out.write((ROOT / "src/aot/support/tool_store.goose").read_bytes())
-            if (runner or embedding) and not desktop and library == "process":
-                with source.open("ab") as out:
-                    out.write((ROOT / "src/aot/support/runner.goose").read_bytes())
-                    if runner and system_tls:
-                        out.write((ROOT / "src/aot/support/tls.goose").read_bytes())
-            run([goosew, str(source), "--library", "--target", "wasm-direct",
-                 "--wasm-memory64", "--wasm-max-pages", "32", "-O2", "-o", str(stage / f"{library}.wasm")])
+        # Key the cache by the exact source list. Only trusted hosts get
+        # the Store imports, and only the TLS runner gets the TLS imports.
+        process = ["process", "tool_path" if desktop else "linux_path"]
+        if runner or embedding or src == "src/tool_link.goose":
+            process.extend(["cli_input", "store_core", "tool_store" if desktop else "runner"])
+            if runner and system_tls:
+                process.append("tls")
+        for parts in (["numbers"], process):
+            wasm_out = stage / f"{parts[0]}.wasm"
+            key = (ROOT, goosew, *parts)
+            with _SUPPORT_LOCK:
+                if key in _SUPPORT_CACHE:
+                    wasm_out.write_bytes(_SUPPORT_CACHE[key])
+                    continue
+                source = wasm_out.with_suffix(".goose")
+                source.write_bytes(b"".join((ROOT / "src/aot/support" / f"{part}.goose").read_bytes()
+                                            for part in parts))
+                run([goosew, str(source), "--library", "--target", "wasm-direct",
+                     "--wasm-memory64", "--wasm-max-pages", "32", "--wasm-outline", "-O2", "-o", str(wasm_out)])
+                _SUPPORT_CACHE[key] = wasm_out.read_bytes()
         if src == "src/wtime_aot.goose":
             driver = "desktop_driver" if tool_os else "launcher_driver"
             shutil.copyfile(ROOT / "src/aot" / f"{driver}.goose", stage / "build_driver.goose")
@@ -343,7 +370,8 @@ def tool_io(directory: Path, windows: bool, apple_arm: bool = False) -> dict[str
 
 def build_host(goosew: str, flags: list[str], entrypoint: str, *, linux: bool, arm_store: bool = False, tool: bool = False,
                windows: bool = False, apple_arm: bool = False, memory_views: bool = False, parallel: bool = False, system_tls: bool = False) -> None:
-    with source_stage(flags, "wtime-stdio") as stage:
+    stage_key = f"wtime-stdio-{Path(entrypoint).stem}-{int(linux)}-{int(arm_store)}-{int(tool)}-{int(windows)}-{int(apple_arm)}-{int(memory_views)}-{int(parallel)}-{int(system_tls)}"
+    with source_stage(flags, stage_key) as stage:
         # Only hosts that dispatch map workers from main may start them.
         for directory in (ROOT / "src").iterdir():
             if ((memory_views and directory.name == "runtime") or (parallel and directory.name == "types")
@@ -386,11 +414,9 @@ def build_host(goosew: str, flags: list[str], entrypoint: str, *, linux: bool, a
                 if parallel:
                     salt.update(b"ordered-map")
                 for flag in flags:
-                    if flag.startswith("-O"):
+                    if flag.startswith("-O") or flag in ("--wasm-outline", "--reachable-program"):
                         salt.update(flag.encode())
-                for path in sorted((ROOT / "src").rglob("*.goose")):
-                    salt.update(path.relative_to(ROOT).as_posix().encode())
-                    salt.update(bytes.fromhex(digest(path)))
+                salt.update(src_tree_digest(ROOT))
                 dest.write_text(f'namespace wwasi;\nlet BUNDLE_BUILD_ID: const u8[:] = "{identity}";\n'
                                 f'let SALTED_BUILD: bool = {salted};\n'
                                 f'let CACHE_BUILD_ID: const u8[:] = "{salt.hexdigest()}";\n')
@@ -424,20 +450,22 @@ def linux_linker(goosew: str, prev_aot: str, compiler_hash: str, cache_dir: Path
     # and keep the TLS imports in a separate, host-only variant.
     linker = stage / ("tls" if system_tls else "plain") / "wtime-aot"
     wasm = linker.with_suffix(".wasm")
-    if not wasm.exists():
-        linker.parent.mkdir()
-        build_goose(goosew, "src/wtime_aot.goose", [
-            "--target", "wasm-direct", "--wasm-memory64", "--wasm-max-pages", AOT_PAGES,
-            "--cache-dir", str(cache_dir), opt, "-o", str(wasm),
-        ], runner=True, system_tls=system_tls)
+    linker.parent.mkdir(exist_ok=True)
+    build_goose(goosew, "src/wtime_aot.goose", [
+        "--target", "wasm-direct", "--wasm-memory64", "--wasm-max-pages", AOT_PAGES,
+        "--cache-dir", str(cache_dir), *WASM_OPT_FLAGS, opt, "-o", str(wasm),
+    ], runner=True, system_tls=system_tls)
+
+    link_lock = threading.Lock()
 
     # Hash the actual linker module even on a hit. Only materialize its
     # private bootstrap executable when a host image needs rebuilding.
     def executable() -> str:
-        if not linker.exists():
-            run([prev_aot, str(wasm), "--backend", "x64", "-o", str(linker.with_suffix(".elf"))])
-            linker.with_suffix(".elf").chmod(0o700)
-            write_launcher(linker, "wtime-aot.elf")
+        with link_lock:
+            if not linker.exists():
+                run([prev_aot, str(wasm), "--backend", "x64", "-o", str(linker.with_suffix(".elf"))])
+                linker.with_suffix(".elf").chmod(0o700)
+                write_launcher(linker, "wtime-aot.elf")
         return str(linker)
 
     return executable, compiler_hash + digest(wasm) + digest(ROOT / "scripts/wtime-aot.sh")
@@ -493,21 +521,36 @@ def package_c_library(stage: Path, output: Path, tool_os: str, arm: bool) -> Non
         shutil.copyfile(stage / "libwtime_c_api.a", output / "libwtime_c_api.a")
 
 
+def build_c_linker(goosew: str, prev_aot: str, opt: str, cache_dir: Path, stage: Path,
+                   *, arm: bool = False, tool_os: str = "") -> Path:
+    linker = stage / f"c-api-linker-{'arm' if arm else 'x64'}-{tool_os or 'linux'}"
+    wasm = linker.with_suffix(".wasm")
+    link_source = "src/c_api_arm_link.goose" if arm else "src/c_api_link.goose"
+    build_goose(goosew, link_source, [
+        "--target", "wasm-direct", "--wasm-memory64", "--wasm-max-pages", AOT_PAGES,
+        "--cache-dir", str(cache_dir), *WASM_OPT_FLAGS, opt, "-o", str(wasm),
+    ], tool_os=tool_os)
+    run([prev_aot, str(wasm), "--backend", "x64", "-o", str(linker)])
+    linker.chmod(0o700)
+    return linker
+
+
 def build_c_library(goosew: str, prev_aot: str, opt: str, cache_dir: Path, dest: Path,
-                    *, entrypoint: str = "c_api_linux.goose", scalar: Path | None = None,
-                    arm_store: bool = False, tool_os: str = "", static: bool = False) -> None:
+                    *, entrypoint: str = "c_api_linux.goose",
+                    arm_store: bool = False, tool_os: str = "", static: bool = False,
+                    get_linker: Callable[[], Path] | None = None) -> None:
     # Keep both the native-pointer imports and the tool that links them
     # private. The shipped wtime-aot has no resolver for these imports.
     # Give the library enough virtual space for a 256 MiB native
     # component frame arena. goosew partitions memory among region owners.
     def flags(pages: int, output: Path) -> list[str]:
+        jflags = WASM_BIG_FLAGS if entrypoint == "c_api_linux.goose" else WASM_OPT_FLAGS
         return ["--target", "wasm-direct", "--wasm-memory64", "--wasm-max-pages", str(pages),
-                "--cache-dir", str(cache_dir), opt, "-o", str(output)]
+                "--cache-dir", str(cache_dir), *jflags, opt, "-o", str(output)]
 
     with tempfile.TemporaryDirectory(prefix="wtime-embedding-") as tmp:
         stage = Path(tmp)
         library = stage / "library.wasm"
-        linker = stage / "linker"
         # Match the ARM64 private host's 64 GiB memory64 ceiling. The
         # x64 host has room for a 256 GiB reservation.
         arm = arm_store or tool_os == "macos_arm"
@@ -515,12 +558,18 @@ def build_c_library(goosew: str, prev_aot: str, opt: str, cache_dir: Path, dest:
         build_host(goosew, flags(pages, library), entrypoint, linux=not (arm_store or tool_os),
                    arm_store=arm_store, tool=bool(tool_os), windows=tool_os == "windows",
                    apple_arm=tool_os == "macos_arm")
-        # Like wtime-aot this linker decodes every instruction into a
-        # single pool before emitting the native library.
-        link_source = "src/c_api_arm_link.goose" if arm else "src/c_api_link.goose"
-        build_goose(goosew, link_source, flags(int(AOT_PAGES), stage / "linker.wasm"), tool_os=tool_os)
-        run([prev_aot, str(stage / "linker.wasm"), "--backend", "x64", "-o", str(linker)])
-        linker.chmod(0o700)
+        if get_linker is not None:
+            linker = get_linker()
+        else:
+            linker = build_c_linker(goosew, prev_aot, opt, cache_dir, stage, arm=arm, tool_os=tool_os)
+        archive_path = dest.parent / "libwtime_c_api.a"
+        stamp = dest.with_suffix(dest.suffix + ".sha256")
+        key = f"{entrypoint} {tool_os} {int(arm)} {int(static)} {digest(linker)} {digest(library)}"
+        if (not tool_os and dest.is_file() and stamp.is_file()
+                and (not static or archive_path.is_file())):
+            expected = f"{key} {digest(dest)}" + (f" {digest(archive_path)}" if static else "")
+            if stamp.read_bytes() == expected.encode():
+                return
         image = stage / "library.so"
         assembly = stage / "library.s"
         extra = [str(assembly)] if static or tool_os else []
@@ -531,10 +580,8 @@ def build_c_library(goosew: str, prev_aot: str, opt: str, cache_dir: Path, dest:
         if not tool_os:
             shutil.copyfile(image, dest)
             dest.chmod(0o644)
-        if scalar is not None:
-            compat = dest.with_name("libwtime_scalar.so")
-            run([str(linker), "--allow-files", "/", "--", str(scalar), str(compat), "--scalar"])
-            compat.chmod(0o644)
+            rec = f"{key} {digest(dest)}" + (f" {digest(archive_path)}" if static and archive_path.is_file() else "")
+            stamp.write_text(rec, encoding="ascii")
 
 
 def main() -> int:
@@ -544,6 +591,8 @@ def main() -> int:
 
 def build_all(stage: Path) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("-j", "--jobs", type=int, default=0,
+                        help="Maximum concurrent build tasks (default: automatic)")
     parser.add_argument("--goosew", help="Path to goosew compiler binary")
     parser.add_argument(
         "--wtime-aot", help="Path to previous wtime-aot bootstrap compiler binary"
@@ -665,39 +714,49 @@ def build_all(stage: Path) -> int:
     embedding = any(name == "wtime-c-api" for name, _ in selected)
     entries = [(name, src) for name, src in selected if not tool_os or name != "wtime-c-api"]
     release_linker = not tool_os and (linux_x64 or arm_store) and any(name == "wtime-aot" for name, _ in entries)
+    if args.jobs < 0:
+        parser.error("--jobs must be nonnegative")
+    max_workers = args.jobs or min(os.cpu_count() or 4, 16)
     if args.check_only:
+        check_jobs: list[Callable[[], None]] = []
         if release_linker:
-            run([goosew, "--check", "src/linux_release.goose"])
+            check_jobs.append(lambda: run([goosew, "--check", "src/linux_release.goose"]))
         for _, src in entries:
-            build_entry(src, ["--check"])
+            check_jobs.append(lambda s=src: build_entry(s, ["--check"]))
         if tool_os:
-            build_goose(goosew, "src/tool_link.goose", ["--check"], tool_os=tool_os)
+            check_jobs.append(lambda: build_goose(goosew, "src/tool_link.goose", ["--check"], tool_os=tool_os))
         if tier:
-            build_linux_host(goosew, ["--check"], "tier_compiler.goose")
+            check_jobs.append(lambda: build_linux_host(goosew, ["--check"], "tier_compiler.goose"))
             if not embedding:
-                build_goose(goosew, "src/c_api_link.goose", ["--check"])
+                check_jobs.append(lambda: build_goose(goosew, "src/c_api_link.goose", ["--check"]))
         if (tool_os or linux_x64 or arm_store) and embedding:
-            build_host(goosew, ["--check"], "c_api_linux.goose", linux=linux_x64 and not tool_os, arm_store=arm_store,
-                       tool=bool(tool_os), windows=args.windows, apple_arm=tool_os == "macos_arm")
+            check_jobs.append(lambda: build_host(goosew, ["--check"], "c_api_linux.goose", linux=linux_x64 and not tool_os, arm_store=arm_store,
+                       tool=bool(tool_os), windows=args.windows, apple_arm=tool_os == "macos_arm"))
             link_arm = arm_store or tool_os == "macos_arm"
             link_src = "src/c_api_arm_link.goose" if link_arm else "src/c_api_link.goose"
-            build_goose(goosew, link_src, ["--check"], tool_os=tool_os)
+            check_jobs.append(lambda ls=link_src: build_goose(goosew, ls, ["--check"], tool_os=tool_os))
         if native_hosts:
             for name, src in selected:
                 if name in native_hosts:
                     if arm_store:
-                        build_host(goosew, ["--check"], Path(src).name, linux=False, arm_store=True, system_tls=args.system_tls and name == "wtime-run")
+                        check_jobs.append(lambda n=name, s=src: build_host(goosew, ["--check"], Path(s).name, linux=False, arm_store=True, system_tls=args.system_tls and n == "wtime-run"))
                     elif name == "wtime-aot":
-                        build_goose(goosew, src, ["--check"], parallel=True)
+                        check_jobs.append(lambda s=src: build_goose(goosew, s, ["--check"], parallel=True))
                     else:
-                        build_linux_host(goosew, ["--check"], Path(src).name, memory_views=name in ("wtime-run", "wtime-goose"), parallel=name == "wtime-cli",
-                                 system_tls=args.system_tls and name == "wtime-run")
-            build_goose(goosew, "src/wtime_aot.goose", ["--check"], runner=True, system_tls=args.system_tls)
+                        check_jobs.append(lambda n=name, s=src: build_linux_host(goosew, ["--check"], Path(s).name, memory_views=n in ("wtime-run", "wtime-goose"), parallel=n == "wtime-cli",
+                                 system_tls=args.system_tls and n == "wtime-run"))
+            check_jobs.append(lambda: build_goose(goosew, "src/wtime_aot.goose", ["--check"], runner=True, system_tls=args.system_tls))
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            for fut in [pool.submit(fn) for fn in check_jobs]:
+                fut.result()
         print(f"checked {len(selected) + int(tier)} Goose targets cleanly with {goosew}")
         return 0
 
     prev_aot = find_prev_wtime_aot(args.wtime_aot)
     compiler_hash = tool_digest(prev_aot)
+    tool_digest(goosew)
+    bundle_build_id()
+    src_tree_digest(ROOT)
     out_dir.mkdir(parents=True, exist_ok=True)
     cache_dir = out_dir / "goosew-cache"
     cache_dir.mkdir(exist_ok=True)
@@ -705,75 +764,102 @@ def build_all(stage: Path) -> int:
     def host_compiler(tls: bool = False) -> tuple[Callable[[], str], str]:
         return linux_linker(goosew, prev_aot, compiler_hash, cache_dir, args.opt, stage, system_tls=tls)
 
-    if release_linker:
-        linker = out_dir / "linux-release"
-        module = linker.with_suffix(".wasm")
-        run([goosew, "src/linux_release.goose", "--target", "wasm-direct", "--wasm-memory64",
-             "--wasm-max-pages", "65536", "--cache-dir", str(cache_dir), args.opt, "-o", str(module)])
-        compile_native(prev_aot, compiler_hash, module, "x64", linker)
-        linker.chmod(0o700)
+    arm_emb = arm_store or tool_os == "macos_arm"
+    needs_c_linker = ((tool_os or linux_x64 or arm_store) and embedding) or tier
 
-    if tool_os and entries:
-        tool_linker = cache_dir / f"{tool_os}-linker"
-        build_goose(goosew, "src/tool_link.goose", [
-            "--target", "wasm-direct", "--wasm-memory64", "--wasm-max-pages", AOT_PAGES,
-            "--cache-dir", str(cache_dir), args.opt, "-o", str(tool_linker.with_suffix(".wasm")),
-        ], tool_os=tool_os)
-        compile_native(prev_aot, compiler_hash, tool_linker.with_suffix(".wasm"), "x64", tool_linker)
-        tool_linker.chmod(0o700)
-
-    for name, src in entries:
-        t0 = time.monotonic()
-        wasm_path = out_dir / (f"{name}.{tool_os}.wasm" if tool_os else f"{name}.wasm")
-        build_entry(
-            src,
-            [
-                "--target",
-                "wasm-direct",
-                "--wasm-memory64",
-                "--wasm-max-pages",
-                # goosew partitions the virtual address space across owners.
-                # Store.locals needs room for one million active Value slots.
-                # The isolated probe runs under a 256 MiB address space cap.
-                "3072" if name == "wtime-probe" else AOT_PAGES if name == "wtime-aot" else "262144",
-                "--cache-dir",
-                str(cache_dir),
-                args.opt,
-                "-o",
-                str(wasm_path),
-            ]
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        # Queue dependencies before their consumers so -j1 also makes progress.
+        c_linker_fut = (
+            pool.submit(build_c_linker, goosew, prev_aot, args.opt, cache_dir, stage, arm=arm_emb, tool_os=tool_os)
+            if needs_c_linker
+            else None
         )
-        if tool_os:
-            exe = out_dir / (f"{name}.exe" if args.windows else f"{name}.macos.o")
-            env_args = ["--host-env"] if name in ("wtime-goose", "wtime-aot") else []
-            if name in tls_hosts:
-                env_args = ["--system-tls", str(win_ssl)] if args.windows else ["--system-tls"]
-                shutil.copyfile(ROOT / "src/tls/LICENSE.roots", out_dir / "LICENSE.roots")
-            run([str(tool_linker), "--allow-files", "/", "--", str(wasm_path), str(exe), *env_args])
-            if args.windows and name == "wtime-conformance":
-                write_conformance_manifest(exe)
-            print(f"built {name} -> {display_path(exe)} ({exe.stat().st_size // 1024} KiB)")
-            continue
-        elf_path = out_dir / f"{name}.elf"
-        # The bootstrap ARM64 compiler cannot resolve all host imports
-        # and exceeds its liveness budget on larger entrypoints. Bootstrap
-        # the Goose cross-compiler on x64 once for this build instead.
-        if not (arm_store and name in native_hosts):
-            compiler = host_compiler() if arm_store else (prev_aot, compiler_hash)
-            rebuilt = compile_native(*compiler, wasm_path, args.backend, elf_path)
-            elf_path.chmod(
-                elf_path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH
+        plain_host_fut = (
+            pool.submit(host_compiler, False)
+            if (native_hosts or arm_store) and not tool_os
+            else None
+        )
+        tls_host_fut = (
+            pool.submit(host_compiler, True)
+            if args.system_tls and "wtime-run" in native_hosts and not tool_os
+            else None
+        )
+
+        def build_release_linker() -> None:
+            linker = out_dir / "linux-release"
+            module = linker.with_suffix(".wasm")
+            run([goosew, "src/linux_release.goose", "--target", "wasm-direct", "--wasm-memory64",
+                 "--wasm-max-pages", "65536", "--cache-dir", str(cache_dir), *WASM_OPT_FLAGS, args.opt, "-o", str(module)])
+            compile_native(prev_aot, compiler_hash, module, "x64", linker)
+            linker.chmod(0o700)
+
+        def build_tool_linker() -> Path:
+            tl = cache_dir / f"{tool_os}-linker"
+            build_goose(goosew, "src/tool_link.goose", [
+                "--target", "wasm-direct", "--wasm-memory64", "--wasm-max-pages", AOT_PAGES,
+                "--cache-dir", str(cache_dir), *WASM_OPT_FLAGS, args.opt, "-o", str(tl.with_suffix(".wasm")),
+            ], tool_os=tool_os)
+            compile_native(prev_aot, compiler_hash, tl.with_suffix(".wasm"), "x64", tl)
+            tl.chmod(0o700)
+            return tl
+
+        tool_linker_fut = pool.submit(build_tool_linker) if (tool_os and entries) else None
+
+        def build_bootstrap_part(name: str, src: str) -> tuple[Path, bool]:
+            wasm_path = out_dir / (f"{name}.{tool_os}.wasm" if tool_os else f"{name}.wasm")
+            build_entry(
+                src,
+                [
+                    "--target",
+                    "wasm-direct",
+                    "--wasm-memory64",
+                    "--wasm-max-pages",
+                    # goosew partitions the virtual address space across owners.
+                    # Store.locals needs room for one million active Value slots.
+                    # The isolated probe runs under a 256 MiB address space cap.
+                    "3072" if name == "wtime-probe" else AOT_PAGES if name == "wtime-aot" else "262144",
+                    "--cache-dir",
+                    str(cache_dir),
+                    *(WASM_BIG_FLAGS if name == "wtime-run" else WASM_OPT_FLAGS),
+                    args.opt,
+                    "-o",
+                    str(wasm_path),
+                ]
             )
-        if name == "wtime-conformance":
-            write_conformance_manifest(elf_path)
-        # Keep the direct bootstrap artifact. The previous compiler has no
-        # readiness or descriptor imports, so Linux uses second-stage hosts.
-        if name in native_hosts:
+            if tool_os:
+                assert tool_linker_fut is not None
+                tl = tool_linker_fut.result()
+                exe = out_dir / (f"{name}.exe" if args.windows else f"{name}.macos.o")
+                env_args = ["--host-env"] if name in ("wtime-goose", "wtime-aot") else []
+                if name in tls_hosts:
+                    env_args = ["--system-tls", str(win_ssl)] if args.windows else ["--system-tls"]
+                    shutil.copyfile(ROOT / "src/tls/LICENSE.roots", out_dir / "LICENSE.roots")
+                run([str(tl), "--allow-files", "/", "--", str(wasm_path), str(exe), *env_args])
+                if args.windows and name == "wtime-conformance":
+                    write_conformance_manifest(exe)
+                print(f"built {name} -> {display_path(exe)} ({exe.stat().st_size // 1024} KiB)")
+                return exe, True
+            elf_path = out_dir / f"{name}.elf"
+            rebuilt = False
+            # The bootstrap ARM64 compiler cannot resolve all host imports
+            # and exceeds its liveness budget on larger entrypoints. Bootstrap
+            # the Goose cross-compiler on x64 once for this build instead.
+            if not (arm_store and name in native_hosts):
+                compiler = plain_host_fut.result() if (arm_store and plain_host_fut is not None) else (prev_aot, compiler_hash)
+                rebuilt = compile_native(*compiler, wasm_path, args.backend, elf_path)
+                elf_path.chmod(
+                    elf_path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH
+                )
+            if name == "wtime-conformance":
+                write_conformance_manifest(elf_path)
+            return elf_path, rebuilt
+
+        def build_host_part(name: str, src: str) -> tuple[Path, bool]:
             host_wasm = out_dir / f"{name}.host.wasm"
             if name == "wtime-aot":
                 build_goose(goosew, src, ["--target", "wasm-direct", "--wasm-memory64",
                             "--wasm-max-pages", AOT_PAGES, "--cache-dir", str(cache_dir),
-                            args.opt, "-o", str(host_wasm)], parallel=True)
+                            *WASM_OPT_FLAGS, args.opt, "-o", str(host_wasm)], parallel=True)
             else:
                 # goosew partitions this sparse address space into fixed regions.
                 # Leave room for 10M decoded CLI instructions in one region and
@@ -784,11 +870,13 @@ def build_all(stage: Path) -> int:
                 }.get(name, 262144)
                 build_host(goosew, ["--target", "wasm-direct", "--wasm-memory64",
                                  "--wasm-max-pages", str(host_pages), "--cache-dir", str(cache_dir),
-                                 args.opt, "-o", str(host_wasm)], Path(src).name, linux=linux_x64, arm_store=arm_store,
+                                 *(WASM_BIG_FLAGS if name == "wtime-run" else WASM_OPT_FLAGS), args.opt, "-o", str(host_wasm)], Path(src).name, linux=linux_x64, arm_store=arm_store,
                                  memory_views=name in ("wtime-run", "wtime-goose") and linux_x64, parallel=linux_x64 and name == "wtime-cli",
                                  system_tls=args.system_tls and name == "wtime-run")
             elf_path = out_dir / f"{name}.host.elf"
-            compiler = host_compiler(args.system_tls and name == "wtime-run")
+            comp_fut = tls_host_fut if (args.system_tls and name == "wtime-run" and tls_host_fut is not None) else plain_host_fut
+            assert comp_fut is not None
+            compiler = comp_fut.result()
             options = ["--guard-pages"] if args.backend == "x64" else []
             if linux_x64 and name in ("wtime-aot", "wtime-cli", "wtime-run"):
                 # These hosts ship in Linux archives. Their startup guards must
@@ -796,46 +884,113 @@ def build_all(stage: Path) -> int:
                 options.extend(["--target-cpu", "x86-64-v2"])
             rebuilt = compile_native(*compiler, host_wasm, args.backend, elf_path, *options)
             elf_path.chmod(elf_path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-        if name == "wtime-run" and args.system_tls:
-            shutil.copyfile(ROOT / "src/tls/LICENSE.roots", out_dir / "LICENSE.roots")
-        if name == "wtime-cli" and linux_x64:
-            cli_out = out_dir / name
-            if cli_out.exists() or cli_out.is_symlink():
-                cli_out.unlink()
-            shutil.copyfile(elf_path, cli_out)
-            cli_out.chmod(cli_out.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-        else:
-            write_launcher(out_dir / name, "wtime-aot.elf" if name == "wtime-aot" else elf_path.name)
-        dt = (time.monotonic() - t0) * 1000.0
-        print(
-            f"{'built' if rebuilt else 'reused'} {name} -> {display_path(elf_path)} "
-            f"({elf_path.stat().st_size // 1024} KiB, {dt:.0f} ms)"
-        )
+            return elf_path, rebuilt
 
-    # Build the private native embedding separately from the command-line tools.
+        c_api_fut = None
+        tier_fut = None
+        if tool_os and embedding:
+            cname = "wtime_c_api.dll" if args.windows else "libwtime_c_api.macos.o"
+            c_api_fut = pool.submit(
+                build_c_library, goosew, prev_aot, args.opt, cache_dir, out_dir / cname,
+                tool_os=tool_os, get_linker=c_linker_fut.result if c_linker_fut else None,
+            )
+        elif (linux_x64 or arm_store) and embedding:
+            so_path = out_dir / "libwtime_c_api.so"
+            c_api_fut = pool.submit(
+                build_c_library, goosew, prev_aot, args.opt, cache_dir, so_path,
+                arm_store=arm_store, static=True, get_linker=c_linker_fut.result if c_linker_fut else None,
+            )
+
+        priority = {"wtime-run": 0, "wtime-goose": 1, "wtime-conformance": 2, "wtime-aot": 3,
+                    "wtime-wasi-run": 4, "wtime-c-api": 5, "wtime-cli": 6, "wtime-wasi": 7}
+        ordered_entries = sorted(entries, key=lambda item: priority.get(item[0], 10))
+        boot_futs: dict[str, tuple[float, Future[tuple[Path, bool]]]] = {}
+        host_futs: dict[str, Future[tuple[Path, bool]]] = {}
+        for name, src in ordered_entries:
+            t0 = time.monotonic()
+            if not tool_os and name in native_hosts:
+                host_futs[name] = pool.submit(build_host_part, name, src)
+            boot_futs[name] = (t0, pool.submit(build_bootstrap_part, name, src))
+
+        release_fut = pool.submit(build_release_linker) if release_linker else None
+
+        scalar_fut = None
+        if "wtime-c-api" in boot_futs and (linux_x64 or arm_store) and embedding and not tool_os and c_linker_fut is not None:
+            capi_boot_fut = boot_futs["wtime-c-api"][1]
+            capi_wasm = out_dir / "wtime-c-api.wasm"
+            def build_scalar() -> None:
+                capi_boot_fut.result()
+                linker = c_linker_fut.result()
+                compat = out_dir / "libwtime_scalar.so"
+                cstamp = compat.with_suffix(compat.suffix + ".sha256")
+                ckey = f"scalar {digest(linker)} {digest(capi_wasm)}"
+                if compat.is_file() and cstamp.is_file() and cstamp.read_bytes() == f"{ckey} {digest(compat)}".encode():
+                    return
+                run([str(linker), "--allow-files", "/", "--", str(capi_wasm), str(compat), "--scalar"])
+                compat.chmod(0o644)
+                cstamp.write_text(f"{ckey} {digest(compat)}", encoding="ascii")
+            scalar_fut = pool.submit(build_scalar)
+
+        if tier:
+            plugin = out_dir / "libwtime_tier.so"
+            tier_fut = pool.submit(
+                build_c_library, goosew, prev_aot, args.opt, cache_dir, plugin,
+                entrypoint="tier_compiler.goose", get_linker=c_linker_fut.result if c_linker_fut else None,
+            )
+
+        for name, src in entries:
+            t0, bfut = boot_futs[name]
+            elf_path, rebuilt = bfut.result()
+            if tool_os:
+                continue
+            if name in host_futs:
+                elf_path, rebuilt = host_futs[name].result()
+            if name == "wtime-run" and args.system_tls:
+                shutil.copyfile(ROOT / "src/tls/LICENSE.roots", out_dir / "LICENSE.roots")
+            if name == "wtime-cli" and linux_x64:
+                # Replace a launcher from an older build without a gap.
+                cli_out = out_dir / name
+                if not cli_out.exists() or cli_out.is_symlink() or not cli_out.samefile(elf_path):
+                    with tempfile.TemporaryDirectory(dir=out_dir) as tmp:
+                        staged = Path(tmp) / name
+                        try:
+                            os.link(elf_path, staged)
+                        except OSError:
+                            shutil.copy(elf_path, staged)
+                        staged.replace(cli_out)
+            else:
+                write_launcher(out_dir / name, "wtime-aot.elf" if name == "wtime-aot" else elf_path.name)
+            dt = (time.monotonic() - t0) * 1000.0
+            action = "built" if rebuilt else "reused"
+            print(f"{action} {name} -> {display_path(elf_path)} ({elf_path.stat().st_size // 1024} KiB, {dt:.0f} ms)")
+
+        if release_fut is not None:
+            release_fut.result()
+        if c_api_fut is not None:
+            c_api_fut.result()
+            if tool_os:
+                cname = "wtime_c_api.dll" if args.windows else "libwtime_c_api.macos.o"
+                print(f"built {display_path(out_dir / cname)} via Goose embedding linker")
+            else:
+                so_path = out_dir / "libwtime_c_api.so"
+                print(f"built {display_path(so_path)} via Goose embedding linker ({so_path.stat().st_size // 1024} KiB)")
+        if scalar_fut is not None:
+            scalar_fut.result()
+            print(f"built {display_path(out_dir / 'libwtime_scalar.so')} for scalar compatibility")
+        if tier_fut is not None:
+            tier_fut.result()
+            print(f"built {display_path(out_dir / 'libwtime_tier.so')} via Goose embedding linker")
+
+    # Non-Linux-x64 / non-arm-store C library fallback
     goose_aot_launcher = out_dir / "wtime-aot"
     capi_wasm = out_dir / "wtime-c-api.wasm"
     needs_library = not args.target or bool({"wtime-aot", "wtime-c-api"}.intersection(args.target))
-    if tool_os and embedding:
-        name = "wtime_c_api.dll" if args.windows else "libwtime_c_api.macos.o"
-        build_c_library(goosew, prev_aot, args.opt, cache_dir, out_dir / name, tool_os=tool_os)
-        print(f"built {display_path(out_dir / name)} via Goose embedding linker")
-    elif (linux_x64 or arm_store) and embedding:
-        so_path = out_dir / "libwtime_c_api.so"
-        build_c_library(goosew, prev_aot, args.opt, cache_dir, so_path, scalar=capi_wasm, arm_store=arm_store, static=True)
-        print(f"built {display_path(so_path)} via Goose embedding linker ({so_path.stat().st_size // 1024} KiB)")
-        print(f"built {display_path(out_dir / 'libwtime_scalar.so')} for scalar compatibility")
-    elif not tool_os and not linux_x64 and needs_library and goose_aot_launcher.is_file() and capi_wasm.is_file():
+    if not tool_os and not linux_x64 and not arm_store and needs_library and goose_aot_launcher.is_file() and capi_wasm.is_file():
         so_path = out_dir / "libwtime_c_api.so"
         init = ["--init-export", "_start", "--guard-pages"] if args.backend == "x64" else []
         run([str(goose_aot_launcher), str(capi_wasm), "--backend", args.backend,
              "--cdylib", *init, "-o", str(so_path)])
         print(f"built {display_path(so_path)} via Goose wtime-aot ({so_path.stat().st_size // 1024} KiB)")
-
-    if tier:
-        plugin = out_dir / "libwtime_tier.so"
-        build_c_library(goosew, prev_aot, args.opt, cache_dir, plugin, entrypoint="tier_compiler.goose")
-        print(f"built {display_path(plugin)} via Goose embedding linker")
 
     total_s = time.monotonic() - t_all
     print(f"{len(selected) + int(tier)} targets ready via goosew + previous wtime-aot in {total_s:.2f}s")

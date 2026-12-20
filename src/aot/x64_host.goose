@@ -156,6 +156,7 @@ fn host_options(a: X64Asm&) {
     let output = x64_new_label(a);
     let rest = x64_new_label(a);
     let invalid = x64_new_label(a);
+    let parse_num = x64_new_label(a);
     let done = x64_new_label(a);
     x64_xor_rr(a, false, RAX, RAX);
     x64_mov_mr(a, true, R15, CLOCK_STEP, RAX);
@@ -195,7 +196,7 @@ fn host_options(a: X64Asm&) {
     x64_mov_rm(a, true, RSI, R9, -8);
     host_option(a, "--clock-coarsen-ns", files);
     host_next_arg(a, invalid);
-    host_parse_number(a, invalid);
+    x64_call(a, parse_num);
     x64_test_rr(a, true, RAX, RAX);
     x64_jcc(a, CC_E, invalid);
     x64_cmp_ri(a, true, RAX, -1);
@@ -241,7 +242,7 @@ fn host_options(a: X64Asm&) {
     let limits = x64_new_label(a);
     host_option(a, "--output-limit", limits);
     host_next_arg(a, invalid);
-    host_parse_number(a, invalid);
+    x64_call(a, parse_num);
     x64_mov_mr(a, true, R15, OUTPUT_LIMIT, RAX);
     x64_jmp(a, next);
     // The launcher owns these limits. Consume their arguments so later
@@ -260,6 +261,9 @@ fn host_options(a: X64Asm&) {
     x64_mov_ri32(a, RDI, 2);
     x64_mov_ri32(a, RAX, 231);
     x64_syscall(a);
+    x64_bind(a, parse_num);
+    host_parse_number(a, invalid);
+    x64_ret(a);
     x64_bind(a, rest);
     x64_sub_ri(a, true, R9, 8);
     x64_add_ri(a, true, R8, 1);
@@ -374,11 +378,11 @@ fn host_write(a: X64Asm&) {
     x64_bind(a, done);
 }
 
-fn host_literal(a: X64Asm&, text: const u8[:]) {
+fn host_literal(a: X64Asm&, text: const u8[:], writer: i64 = -1) {
     let off = x64_add_rodata(a, text);
     x64_mov_rodata_addr(a, RSI, off);
     x64_mov_ri32(a, RDX, text.len as u32);
-    host_write(a);
+    if writer >= 0 { x64_call(a, writer); } else { host_write(a); }
 }
 
 // Format RAX backwards into a private stack buffer. Use unsigned division
@@ -423,11 +427,11 @@ fn host_decimal(a: X64Asm&, signed: bool) {
     x64_add_ri(a, true, RSP, 32);
 }
 
-fn host_duration(a: X64Asm&, begin: i32, end: i32) {
+fn host_duration(a: X64Asm&, begin: i32, end: i32, decimal: i64) {
     x64_mov_rm(a, true, RAX, R15, end);
     x64_mov_rm(a, true, RDX, R15, begin);
     x64_sub_rr(a, true, RAX, RDX);
-    host_decimal(a, false);
+    x64_call(a, decimal);
 }
 
 // Shared normal return, proc_exit and guest trap epilogue. RDI = exit code.
@@ -436,6 +440,8 @@ fn host_exit(a: X64Asm&, standalone: bool) -> i64 {
     x64_bind(a, lbl);
     if standalone {
         let done = x64_new_label(a);
+        let write_fn = x64_new_label(a);
+        let dec_fn = x64_new_label(a);
         x64_push(a, RDI);
         x64_mov_rm(a, true, RSI, R15, TIMING_PATH);
         x64_test_rr(a, true, RSI, RSI);
@@ -449,17 +455,30 @@ fn host_exit(a: X64Asm&, standalone: bool) -> i64 {
         x64_cmp_ri(a, true, RAX, 0);
         x64_jcc(a, CC_L, done);
         x64_mov_rr(a, true, RDI, RAX);
-        host_literal(a, "{\n  \"engine\": \"wtime-aot\",\n  \"compile_instantiate_ns\": ");
-        host_duration(a, CLOCK_ORIGIN, START_NS);
-        host_literal(a, ",\n  \"compile_ns\": 0,\n  \"start_function_ns\": ");
-        host_duration(a, START_NS, END_NS);
-        host_literal(a, ",\n  \"engine_total_ns\": ");
-        host_duration(a, CLOCK_ORIGIN, END_NS);
-        host_literal(a, "\n}\n");
+        host_literal(a, "{\n  \"engine\": \"wtime-aot\",\n  \"compile_instantiate_ns\": ", write_fn);
+        host_duration(a, CLOCK_ORIGIN, START_NS, dec_fn);
+        host_literal(a, ",\n  \"compile_ns\": 0,\n  \"start_function_ns\": ", write_fn);
+        host_duration(a, START_NS, END_NS, dec_fn);
+        host_literal(a, ",\n  \"engine_total_ns\": ", write_fn);
+        host_duration(a, CLOCK_ORIGIN, END_NS, dec_fn);
+        host_literal(a, "\n}\n", write_fn);
         x64_mov_ri32(a, RAX, 3); // close
         x64_syscall(a);
         x64_bind(a, done);
         x64_pop(a, RDI);
+        x64_mov_ri32(a, RAX, 231);
+        x64_syscall(a);
+        x64_ud2(a);
+
+        // Local helpers for --timing-json (unreachable after exit_group)
+        x64_bind(a, dec_fn);
+        host_decimal(a, false);
+        x64_ret(a);
+
+        x64_bind(a, write_fn);
+        host_write(a);
+        x64_ret(a);
+        return lbl;
     }
     x64_mov_ri32(a, RAX, 231);
     x64_syscall(a);

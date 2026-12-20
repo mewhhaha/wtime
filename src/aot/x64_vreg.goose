@@ -101,6 +101,8 @@ root struct ColdStubPool {
     traps_unreachable: i64 = -1,
     memcpy_lbl: i64 = -1,
     memcpy_used: bool = false,
+    mem_grow_lbl: i64 = -1,
+    mem_grow_used: bool = false,
     guards: ColdGuardStub[>..] = [],
     chain: GuardChainStep[>..] = [],
     traps: ColdTrapStub[>..] = [],
@@ -141,10 +143,12 @@ root struct X64VState {
     vpin_last: i64[>..] = [],
     // Exact list of GP regs saved/restored in prologue/epilogue/tail-calls
     saved_regs: u8[>..] = [],
+    local_disp: i32[>..] = [],
     save_base_disp: i32 = 0,
     has_clobbers: bool = false,
     has_shared_regs: bool = false,
     callee_saved_calls: bool = true,
+    store_mode: bool = false,
     min_mem0_bytes: u64 = 0,
     // Fast internal register ABI: 0=stack ABI, 1=fast void, 2=fast scalar(RAX), 3=fast v128(XMM0)
     fast_ret_kind: u8 = 0,
@@ -236,7 +240,7 @@ fn vs_gpconst_flush(a: X64Asm&, vs: X64VState&, offsets: const i32[:], at_cf: bo
         for i in 0..4 {
             let lid = vs.gp_const_loc[i];
             if lid >= 0 {
-                x64_mov_mi32(a, true, RBP, vs_local_disp(offsets, lid as u32), vs.gp_const_val[i] as! i32);
+                x64_mov_mi32(a, true, RBP, vs_ldisp(vs, offsets, lid as u32), vs.gp_const_val[i] as! i32);
             }
         }
     }
@@ -249,7 +253,7 @@ fn vs_gpconst_flush_local(a: X64Asm&, vs: X64VState&, offsets: const i32[:], idx
     let t = idx as i32;
     for i in 0..4 {
         if vs.gp_const_loc[i] == t {
-            x64_mov_mi32(a, true, RBP, vs_local_disp(offsets, idx), vs.gp_const_val[i] as! i32);
+            x64_mov_mi32(a, true, RBP, vs_ldisp(vs, offsets, idx), vs.gp_const_val[i] as! i32);
             vs.gp_const_loc[i] = -1;
             return;
         }
@@ -272,7 +276,7 @@ fn vs_gpconst_set(a: X64Asm&, vs: X64VState&, offsets: const i32[:], idx: u32, i
         vs.gp_const_next = (slot + 1) & 3;
         let old = vs.gp_const_loc[slot];
         if old >= 0 {
-            x64_mov_mi32(a, true, RBP, vs_local_disp(offsets, old as u32), vs.gp_const_val[slot] as! i32);
+            x64_mov_mi32(a, true, RBP, vs_ldisp(vs, offsets, old as u32), vs.gp_const_val[slot] as! i32);
         }
     }
     vs.gp_const_loc[slot] = t;
@@ -295,7 +299,7 @@ fn vs_gpcache_clear(vs: X64VState&) {
 fn vs_gpcache_evict_reg(a: X64Asm&, vs: X64VState&, offsets: const i32[:], r: u8) {
     if !vs.gp_cache_dirty { return; }
     if vs.gp_dirty[r] && vs.gp_cache[r] >= 0 {
-        x64_mov_mr(a, true, RBP, vs_local_disp(offsets, vs.gp_cache[r] as u32), r);
+        x64_mov_mr(a, true, RBP, vs_ldisp(vs, offsets, vs.gp_cache[r] as u32), r);
         vs.gp_dirty[r] = false;
     }
     vs.gp_cache[r] = -1;
@@ -311,7 +315,7 @@ fn vs_gpcache_flush(a: X64Asm&, vs: X64VState&, offsets: const i32[:], at_cf: bo
                 vs.gp_dirty[r] = false;
                 vs.gp_cache[r] = -1;
             } else {
-                x64_mov_mr(a, true, RBP, vs_local_disp(offsets, vs.gp_cache[r] as u32), r);
+                x64_mov_mr(a, true, RBP, vs_ldisp(vs, offsets, vs.gp_cache[r] as u32), r);
                 vs.gp_dirty[r] = false;
             }
         }
@@ -324,7 +328,7 @@ fn vs_gpcache_flush_local(a: X64Asm&, vs: X64VState&, offsets: const i32[:], idx
     let t = idx as i32;
     for r in VS_SCRATCH_REGS {
         if vs.gp_cache[r] == t && vs.gp_dirty[r] {
-            x64_mov_mr(a, true, RBP, vs_local_disp(offsets, idx), r);
+            x64_mov_mr(a, true, RBP, vs_ldisp(vs, offsets, idx), r);
             vs.gp_dirty[r] = false;
             return;
         }
@@ -345,7 +349,7 @@ fn vs_gpcache_kill_local(vs: X64VState&, idx: u32) {
 fn vs_gpcache_set(a: X64Asm&, vs: X64VState&, offsets: const i32[:], r: u8, idx: u32, dirty: bool = false) {
     if (vs.pinned_mask & vs_reg_bit(r)) != 0 || vs.local_reg[idx] >= 0 { return; }
     if vs.gp_dirty[r] && vs.gp_cache[r] >= 0 && vs.gp_cache[r] != (idx as i32) {
-        x64_mov_mr(a, true, RBP, vs_local_disp(offsets, vs.gp_cache[r] as u32), r);
+        x64_mov_mr(a, true, RBP, vs_ldisp(vs, offsets, vs.gp_cache[r] as u32), r);
         vs.gp_dirty[r] = false;
     }
     vs_gpcache_kill_local(vs, idx);
@@ -372,7 +376,7 @@ fn vs_vcache_flush(a: X64Asm&, vs: X64VState&, offsets: const i32[:], at_cf: boo
                 vs.vcache_bb_only[i] = false;
                 vs.vcache_locals[i] = -1;
             } else {
-                x64_movdqu_mr(a, RBP, vs_local_disp(offsets, lid as u32), vs.vcache_regs[i] as! u8);
+                x64_movdqu_mr(a, RBP, vs_ldisp(vs, offsets, lid as u32), vs.vcache_regs[i] as! u8);
                 vs.vcache_dirty[i] = false;
             }
         }
@@ -396,7 +400,7 @@ fn vs_vcache_flush_local(a: X64Asm&, vs: X64VState&, offsets: const i32[:], idx:
     let target = idx as i32;
     for i in 0..vs.vcache_count {
         if vs.vcache_locals[i] == target && vs.vcache_dirty[i] {
-            x64_movdqu_mr(a, RBP, vs_local_disp(offsets, idx), vs.vcache_regs[i] as! u8);
+            x64_movdqu_mr(a, RBP, vs_ldisp(vs, offsets, idx), vs.vcache_regs[i] as! u8);
             vs.vcache_dirty[i] = false;
             return;
         }
@@ -437,7 +441,7 @@ fn vs_vcache_alloc(a: X64Asm&, vs: X64VState&, offsets: const i32[:], idx: u32, 
         slot = vs.vcache_next;
         vs.vcache_next = (slot + 1) % vs.vcache_count;
         if vs.vcache_dirty[slot] && vs.vcache_locals[slot] >= 0 {
-            x64_movdqu_mr(a, RBP, vs_local_disp(offsets, vs.vcache_locals[slot] as u32), vs.vcache_regs[slot] as! u8);
+            x64_movdqu_mr(a, RBP, vs_ldisp(vs, offsets, vs.vcache_locals[slot] as u32), vs.vcache_regs[slot] as! u8);
             vs.vcache_dirty[slot] = false;
         }
     }
@@ -972,6 +976,65 @@ fn vs_emit_fast_memcpy_helper(a: X64Asm&, lbl: i64, trap_lbl: i64) {
     x64_ret(a);
 }
 
+// Emit memory.grow for memory 0, inline when there is no shared helper.
+// Input: RCX = delta pages. Output: RAX = old pages or -1 on failure.
+// Preserves RSI, R8, R9, R10 (and callee-saved registers).
+fn vs_emit_mem0_grow_helper(a: X64Asm&, lbl: i64, memory64: bool, guards: bool,
+    page_size_log2: u8, update_extra0: bool, extra0_off: i32) {
+    if lbl >= 0 {
+        x64_align16(a);
+        x64_bind(a, lbl);
+    }
+    if !memory64 { x64_mov_rr(a, false, RCX, RCX); }
+    x64_mov_rm(a, true, RAX, R15, 0); // old pages
+    x64_mov_rr(a, true, RDX, RAX);
+    x64_add_rr(a, true, RDX, RCX); // new pages
+    let l_fail = x64_new_label(a);
+    x64_jcc(a, CC_B, l_fail);
+    x64_mov_rm(a, true, R11, R15, 8); // max pages
+    x64_cmp_rr(a, true, RDX, R11);
+    x64_jcc(a, CC_A, l_fail);
+    if guards {
+        // Commit only the new pages. Leave the old size intact on failure.
+        let l_mfail = x64_new_label(a);
+        let l_mdone = x64_new_label(a);
+        x64_push(a, RSI);
+        x64_push(a, RDX);
+        x64_push(a, RAX);
+        x64_mov_rr(a, true, RDI, R12);
+        if page_size_log2 == 0 {
+            x64_mov_rr(a, true, RSI, RDX);
+        } else {
+            x64_add_rr(a, true, RDI, R13);
+            x64_mov_rr(a, true, RSI, RCX);
+            x64_shift_imm(a, true, 4, RSI, 16);
+        }
+        x64_mprotect_rw(a, l_mfail);
+        x64_pop(a, RAX);
+        x64_pop(a, RDX);
+        x64_pop(a, RSI);
+        x64_jmp(a, l_mdone);
+        x64_bind(a, l_mfail);
+        x64_pop(a, RAX);
+        x64_pop(a, RDX);
+        x64_pop(a, RSI);
+        x64_jmp(a, l_fail);
+        x64_bind(a, l_mdone);
+    }
+    x64_mov_mr(a, true, R15, 0, RDX);
+    if page_size_log2 != 0 { x64_shift_imm(a, true, 4, RDX, 16); }
+    x64_mov_rr(a, true, R13, RDX);
+    if update_extra0 {
+        x64_mov_mr(a, true, R15, extra0_off, R13);
+    }
+    let done = x64_new_label(a);
+    if lbl >= 0 { x64_ret(a); } else { x64_jmp(a, done); }
+    x64_bind(a, l_fail);
+    x64_mov_ri64(a, RAX, 0xFFFFFFFFFFFFFFFF);
+    x64_bind(a, done);
+    if lbl >= 0 { x64_ret(a); }
+}
+
 // Standalone code may also move a call into the trap stub. For libraries
 // only fold a bare unreachable, keeping calls and their stack checks intact.
 fn vs_can_fold_trap(cs: const ColdStubPool&, vs: const X64VState&, spectre: bool) -> bool {
@@ -1027,7 +1090,7 @@ fn vs_match_or_cold_trap(vs: const X64VState&, m: const wdec::Module&,
             let idx = m.insns[p-1].a;
             let load = m.insns[p];
             let width = vs_scalar_load_width(op);
-            if calls || vs.in_hr || load.b != 0 || m.memories[0].shared || idx >= vs.bound_val.len ||
+            if calls || vs.in_hr || load.b != 0 || m.memories.len == 0 || m.memories[0].shared || idx >= vs.bound_val.len ||
                 load.u64_val > 0x7FFFFFFF - width || vs.bound_val[idx] < load.u64_val + width {
                 return false, -1, 0, false;
             }
@@ -1124,7 +1187,7 @@ fn vs_place_fast_args(a: X64Asm&, vs: X64VState&, offsets: const i32[:], args: c
         if av.kind == VK_LOCAL {
             let lr = vs.local_reg[av.local_idx];
             if lr >= 0 { x64_mov_rr(a, true, dst, lr as! u8); }
-            else { x64_mov_rm(a, true, dst, RBP, vs_local_disp(offsets, av.local_idx)); }
+            else { x64_mov_rm(a, true, dst, RBP, vs_ldisp(vs, offsets, av.local_idx)); }
         } else if av.kind == VK_IMM {
             x64_mov_ri_opt(a, av.is64, dst, av.imm);
         }
@@ -1204,7 +1267,7 @@ fn vs_place_fast_vargs(a: X64Asm&, vs: X64VState&, offsets: const i32[:], vargs:
             } else {
                 let cx = vs_vcache_find(vs, av.local_idx);
                 if cx >= 0 { x64_sse_op(a, 0x66, 0x6F, dst, cx as! u8); }
-                else { x64_movdqu_rm(a, dst, RBP, vs_local_disp(offsets, av.local_idx)); }
+                else { x64_movdqu_rm(a, dst, RBP, vs_ldisp(vs, offsets, av.local_idx)); }
             }
         }
     }
@@ -1240,7 +1303,7 @@ fn vs_emit_load_ret_scalar(a: X64Asm&, vs: const X64VState&, offsets: const i32[
     } else if v.kind == VK_LOCAL {
         let lr = vs.local_reg[v.local_idx];
         if lr >= 0 { x64_mov_rr(a, true, dst, lr as! u8); }
-        else { x64_mov_rm(a, true, dst, RBP, vs_local_disp(offsets, v.local_idx)); }
+        else { x64_mov_rm(a, true, dst, RBP, vs_ldisp(vs, offsets, v.local_idx)); }
     }
 }
 
@@ -1259,7 +1322,7 @@ fn vs_emit_fast_ret_val(a: X64Asm&, vs: X64VState&, offsets: const i32[:], kind:
                 else {
                     let cr = vs_gpcache_find(vs, v.local_idx);
                     if cr >= 0 { x64_mov_rr(a, true, RAX, cr as! u8); }
-                    else { x64_mov_rm(a, true, RAX, RBP, vs_local_disp(offsets, v.local_idx)); }
+                    else { x64_mov_rm(a, true, RAX, RBP, vs_ldisp(vs, offsets, v.local_idx)); }
                 }
             }
         } else {
@@ -1277,7 +1340,7 @@ fn vs_emit_fast_ret_val(a: X64Asm&, vs: X64VState&, offsets: const i32[:], kind:
                 } else {
                     let cx = vs_vcache_find(vs, v.local_idx);
                     if cx >= 0 { x64_sse_op(a, 0x66, 0x6F, 0, cx as! u8); }
-                    else { x64_movdqu_rm(a, 0, RBP, vs_local_disp(offsets, v.local_idx)); }
+                    else { x64_movdqu_rm(a, 0, RBP, vs_ldisp(vs, offsets, v.local_idx)); }
                 }
             }
         } else {
@@ -1413,7 +1476,8 @@ fn vs_clobbers_xmm(ins: const wdec::Instruction&) -> bool {
         || (op >= 0x8D && op <= 0x90) || (op >= 0x9B && op <= 0x9E);
 }
 
-fn vs_local_disp(offsets: const i32[:], idx: u32) -> i32 {
+fn vs_ldisp(vs: const X64VState&, offsets: const i32[:], idx: u32) -> i32 {
+    if vs.local_disp.len != 0 { return vs.local_disp[idx]; }
     return 0 - offsets[(idx as i64) + 1];
 }
 
@@ -1475,8 +1539,10 @@ fn vs_init(
     fast_lbls: const i64[:] = [],
     no_store: bool = false,
     pre_hr_words: const u64[:] = [],
+    allow_pack: bool = false,
 ) {
     vs.active = true;
+    vs.store_mode = !no_store;
     vs.save_heights = m.bodies[body_idx].needs_stack_restore;
     vs.min_mem0_bytes = min_mem0;
     vs.callee_saved_calls = callee_saved_calls;
@@ -1662,10 +1728,11 @@ fn vs_init(
         vs.param_used[i] = last_ip[i] >= 0;
     }
 
+    var spare_idx: i64 = -1;
     // Identify single-use temporaries that can be forwarded directly on the virtual stack.
     for i in nparams..total_locs {
         vs.local_ro[i] = false;
-        if last_ip[i] < 0 && vs.reuse.spare_disp == 0 { vs.reuse.spare_disp = 0-offsets[i+1]; }
+        if last_ip[i] < 0 && spare_idx < 0 { spare_idx = i; }
         if def_count[i] == 1 && use_count[i] == 1 && def_ip[i] >= 0 && m.insns[def_ip[i]].opcode == 0x21 {
             let dip = def_ip[i];
             let uip = use_ip[i];
@@ -2161,6 +2228,7 @@ fn vs_init(
     var slot_locs: u32[>..] = [];
     for slot in 0..5 {
         let reg = VS_PIN_REGS[slot];
+        if vs.store_mode && reg == RBX { continue; }
         slot_starts.clear();
         slot_ends.clear();
         slot_locs.clear();
@@ -2170,7 +2238,7 @@ fn vs_init(
         for ci in 0..gp_cands.len {
             let i = gp_cands[ci] as i64;
             if vs.local_reg[i] >= 0 { continue; }
-            let lc = if slot > 0 { local_lc[i] } else { 0 };
+            let lc = if slot > 0 || vs.store_mode { local_lc[i] } else { 0 };
             if lc > 0 {
                 let req = if lc * 2 > 24 { 24 } else if lc * 2 < 3 { 3 } else { lc * 2 };
                 if weights[i] < req { continue; }
@@ -2186,7 +2254,7 @@ fn vs_init(
             slot_ends.push(li);
             slot_locs.push(i as u32);
             slot_weight += weights[i] + (if i < nparams { 1 } else { 0 });
-            if slot > 0 && (lc > 0 || has_try) { slot_needs_spill = true; }
+            if (slot > 0 || vs.store_mode) && (lc > 0 || has_try) { slot_needs_spill = true; }
             if primary < 0 { primary = i; }
         }
         if primary < 0 { break; }
@@ -2205,7 +2273,7 @@ fn vs_init(
         if slot_needs_spill { vs.pinned_locals.push(primary as u32); }
     }
     // Pure leaf functions without globals/ctx ops can also pin R14 and R15 (saved/restored in prologue/epilogue).
-    if !has_any_call && !vs.has_clobbers && !has_try && !vs.save_heights {
+    if !has_any_call && !vs.has_clobbers && !has_try && !vs.save_heights && !vs.store_mode {
         var extra_regs: u8[2] = [0, 0];
         var n_extra: i64 = 0;
         if !uses_r14 { extra_regs[n_extra] = R14; n_extra += 1; }
@@ -2333,6 +2401,35 @@ fn vs_init(
     }
     if (save_mask & vs_reg_bit(R14)) != 0 { vs.saved_regs.push(R14); }
     if (save_mask & vs_reg_bit(R15)) != 0 { vs.saved_regs.push(R15); }
+    // When frame exceeds the 128-byte disp8 window, place saved_regs at
+    // [-8 .. -save_bytes] and pack the hottest stack-resident locals next
+    // so the most frequently accessed slots use 4-byte disp8 instead of 7-byte disp32.
+    if allow_pack && total_locs > 0 && offsets[total_locs] > 128 {
+        var order: u32[>..] = [];
+        var dweights: i64[>..] = [];
+        order.resize(total_locs, 0);
+        dweights.resize(total_locs, 0);
+        var is_spill: u8[>..] = [];
+        is_spill.resize(total_locs, 0);
+        for p in vs.pinned_locals { is_spill[p] = 1; }
+        for p in vs.pinned_vlocals { is_spill[p] = 1; }
+        for i in 0..total_locs {
+            order[i] = i as u32;
+            let pinned_only = (vs.local_reg[i] >= 0 || vs.vlocal_reg[i] >= 0)
+                && is_spill[i] == 0
+                && !(i < nparams && vs.param_needs_home[i]);
+            dweights[i] = if pinned_only { 0 } else { weights[i] + 1 };
+        }
+        vs_sort_by_weight(order, dweights);
+        vs.local_disp.resize(total_locs, 0);
+        var pos: i32 = (vs.saved_regs.len * 8) as! i32;
+        for idx in order {
+            let w = offsets[(idx as i64) + 1] - offsets[idx as i64];
+            pos += w;
+            vs.local_disp[idx] = 0 - pos;
+        }
+    }
+    if spare_idx >= 0 { vs.reuse.spare_disp = vs_ldisp(vs, offsets, spare_idx as u32); }
 }
 
 fn vs_emit_save_callee(a: X64Asm&, vs: const X64VState&) {
@@ -2390,7 +2487,7 @@ fn vs_push_vval(a: X64Asm&, vs: const X64VState&, offsets: const i32[:], v: VVal
         } else {
             let cr = vs_gpcache_find(vs, v.local_idx);
             if cr >= 0 { x64_push(a, cr as! u8); }
-            else { x64_stack_slot(a, RBP, vs_local_disp(offsets, v.local_idx), true); }
+            else { x64_stack_slot(a, RBP, vs_ldisp(vs, offsets, v.local_idx), true); }
         }
     } else if v.kind == VK_XMM {
         x64_sub_ri(a, true, RSP, 16);
@@ -2406,7 +2503,7 @@ fn vs_push_vval(a: X64Asm&, vs: const X64VState&, offsets: const i32[:], v: VVal
                 x64_sub_ri(a, true, RSP, 16);
                 x64_movdqu_mr(a, RSP, 0, cx as! u8);
             } else {
-                let disp = vs_local_disp(offsets, v.local_idx);
+                let disp = vs_ldisp(vs, offsets, v.local_idx);
                 x64_stack_slot(a, RBP, disp + 8, true);
                 x64_stack_slot(a, RBP, disp, true);
             }
@@ -2532,7 +2629,7 @@ fn vs_detach_local(a: X64Asm&, vs: X64VState&, offsets: const i32[:], idx: u32, 
             else {
                 let cr = vs_gpcache_find(vs, flid, 0);
                 if cr >= 0 { x64_mov_rr(a, true, r, cr as! u8); }
-                else { x64_mov_rm(a, true, r, RBP, vs_local_disp(offsets, flid)); }
+                else { x64_mov_rm(a, true, r, RBP, vs_ldisp(vs, offsets, flid)); }
             }
             vs.stack[found] = VVal { kind: VK_REG, reg: r, .. };
             i = found + 1;
@@ -2558,7 +2655,7 @@ fn vs_spill_caller(a: X64Asm&, vs: const X64VState&, offsets: const i32[:], incl
     if include_rbx {
         for i in 0..vs.local_reg.len {
             let r = vs.local_reg[i];
-            if r >= 0 { x64_mov_mr(a, true, RBP, vs_local_disp(offsets, i as u32), r as! u8); }
+            if r >= 0 { x64_mov_mr(a, true, RBP, vs_ldisp(vs, offsets, i as u32), r as! u8); }
         }
         return;
     }
@@ -2566,7 +2663,7 @@ fn vs_spill_caller(a: X64Asm&, vs: const X64VState&, offsets: const i32[:], incl
         let r = vs.local_reg[idx] as! u8;
         if r == RBX { continue; }
         if vs.local_ro[idx] { continue; }
-        x64_mov_mr(a, true, RBP, vs_local_disp(offsets, idx), r);
+        x64_mov_mr(a, true, RBP, vs_ldisp(vs, offsets, idx), r);
     }
 }
 
@@ -2614,7 +2711,7 @@ fn vs_detach_vlocal(a: X64Asm&, vs: X64VState&, offsets: const i32[:], idx: u32)
             else {
                 let cx = vs_vcache_find(vs, flid);
                 if cx >= 0 { x64_sse_op(a, 0x66, 0x6F, x, cx as! u8); }
-                else { x64_movdqu_rm(a, x, RBP, vs_local_disp(offsets, flid)); }
+                else { x64_movdqu_rm(a, x, RBP, vs_ldisp(vs, offsets, flid)); }
             }
             vs.stack[found] = VVal { kind: VK_XMM, reg: x, .. };
             i = found + 1;
@@ -2640,7 +2737,7 @@ fn vs_spill_xmm_caller(a: X64Asm&, vs: const X64VState&, offsets: const i32[:], 
         if at_ip >= 0 && (at_ip <= vs.vpin_first[k] || at_ip >= vs.vpin_last[k]) { continue; }
         let idx = vs.pinned_vlocals[k];
         let xr = vs.vlocal_reg[idx] as! u8;
-        x64_movdqu_mr(a, RBP, vs_local_disp(offsets, idx), xr);
+        x64_movdqu_mr(a, RBP, vs_ldisp(vs, offsets, idx), xr);
     }
 }
 
@@ -2649,7 +2746,7 @@ fn vs_reload_xmm_caller(a: X64Asm&, vs: const X64VState&, offsets: const i32[:],
         if at_ip >= 0 && (at_ip <= vs.vpin_first[k] || at_ip >= vs.vpin_last[k]) { continue; }
         let idx = vs.pinned_vlocals[k];
         let xr = vs.vlocal_reg[idx] as! u8;
-        x64_movdqu_rm(a, xr, RBP, vs_local_disp(offsets, idx));
+        x64_movdqu_rm(a, xr, RBP, vs_ldisp(vs, offsets, idx));
     }
 }
 
@@ -2675,7 +2772,7 @@ fn vs_vec_to_writable(a: X64Asm&, vs: X64VState&, offsets: const i32[:], v: VVal
     else {
         let cx = vs_vcache_find(vs, v.local_idx);
         if cx >= 0 { x64_sse_op(a, 0x66, 0x6F, x, cx as! u8); }
-        else { x64_movdqu_rm(a, x, RBP, vs_local_disp(offsets, v.local_idx)); }
+        else { x64_movdqu_rm(a, x, RBP, vs_ldisp(vs, offsets, v.local_idx)); }
     }
     return x;
 }
@@ -2699,7 +2796,7 @@ fn vs_vec_to_readonly(a: X64Asm&, vs: X64VState&, offsets: const i32[:], v: VVal
     let x = vs_alloc_xmm(a, vs, offsets, avoid_mask);
     if xr >= 0 { x64_sse_op(a, 0x66, 0x6F, x, xr as! u8); }
     else if cx >= 0 { x64_sse_op(a, 0x66, 0x6F, x, cx as! u8); }
-    else { x64_movdqu_rm(a, x, RBP, vs_local_disp(offsets, v.local_idx)); }
+    else { x64_movdqu_rm(a, x, RBP, vs_ldisp(vs, offsets, v.local_idx)); }
     return x, true;
 }
 
@@ -2760,7 +2857,7 @@ fn vs_load_vec_into(a: X64Asm&, vs: X64VState&, offsets: const i32[:], v: VVal, 
         if cx >= 0 {
             if (cx as! u8) != dx { x64_sse_op(a, 0x66, 0x6F, dx, cx as! u8); }
         } else {
-            x64_movdqu_rm(a, dx, RBP, vs_local_disp(offsets, v.local_idx));
+            x64_movdqu_rm(a, dx, RBP, vs_ldisp(vs, offsets, v.local_idx));
         }
     }
 }
@@ -3459,14 +3556,14 @@ fn vs_reload_caller(a: X64Asm&, vs: const X64VState&, offsets: const i32[:], inc
     if include_rbx {
         for i in 0..vs.local_reg.len {
             let r = vs.local_reg[i];
-            if r >= 0 { x64_mov_rm(a, true, r as! u8, RBP, vs_local_disp(offsets, i as u32)); }
+            if r >= 0 { x64_mov_rm(a, true, r as! u8, RBP, vs_ldisp(vs, offsets, i as u32)); }
         }
         return;
     }
     for idx in vs.pinned_locals {
         let r = vs.local_reg[idx] as! u8;
         if r == RBX { continue; }
-        x64_mov_rm(a, true, r, RBP, vs_local_disp(offsets, idx));
+        x64_mov_rm(a, true, r, RBP, vs_ldisp(vs, offsets, idx));
     }
 }
 
@@ -3498,9 +3595,9 @@ fn vs_pop_writable(a: X64Asm&, vs: X64VState&, offsets: const i32[:], w64: bool,
         else if cr >= 0 {
             let cr2 = vs_gpcache_find(vs, v.local_idx, 0);
             if cr2 >= 0 { x64_mov_rr(a, w64, r, cr2 as! u8); }
-            else { x64_mov_rm(a, w64, r, RBP, vs_local_disp(offsets, v.local_idx)); }
+            else { x64_mov_rm(a, w64, r, RBP, vs_ldisp(vs, offsets, v.local_idx)); }
         }
-        else { x64_mov_rm(a, w64, r, RBP, vs_local_disp(offsets, v.local_idx)); }
+        else { x64_mov_rm(a, w64, r, RBP, vs_ldisp(vs, offsets, v.local_idx)); }
     }
     return r;
 }
@@ -3534,9 +3631,9 @@ fn vs_vval_to_writable(a: X64Asm&, vs: X64VState&, offsets: const i32[:], v: VVa
         else if cr >= 0 {
             let cr2 = vs_gpcache_find(vs, v.local_idx, 0);
             if cr2 >= 0 { x64_mov_rr(a, w64, r, cr2 as! u8); }
-            else { x64_mov_rm(a, w64, r, RBP, vs_local_disp(offsets, v.local_idx)); }
+            else { x64_mov_rm(a, w64, r, RBP, vs_ldisp(vs, offsets, v.local_idx)); }
         }
-        else { x64_mov_rm(a, w64, r, RBP, vs_local_disp(offsets, v.local_idx)); }
+        else { x64_mov_rm(a, w64, r, RBP, vs_ldisp(vs, offsets, v.local_idx)); }
     }
     return r;
 }
@@ -3580,9 +3677,9 @@ fn vs_vval_to_readonly(a: X64Asm&, vs: X64VState&, offsets: const i32[:], v: VVa
         } else if cr_any >= 0 {
             let cr2 = vs_gpcache_find(vs, v.local_idx, 0);
             if cr2 >= 0 { x64_mov_rr(a, w64, r, cr2 as! u8); }
-            else { x64_mov_rm(a, true, r, RBP, vs_local_disp(offsets, v.local_idx)); }
+            else { x64_mov_rm(a, true, r, RBP, vs_ldisp(vs, offsets, v.local_idx)); }
         } else {
-            x64_mov_rm(a, true, r, RBP, vs_local_disp(offsets, v.local_idx));
+            x64_mov_rm(a, true, r, RBP, vs_ldisp(vs, offsets, v.local_idx));
             vs_gpcache_set(a, vs, offsets, r, v.local_idx);
         }
         return r, true;
@@ -3625,7 +3722,7 @@ fn vs_emit_alu_vval(a: X64Asm&, vs: X64VState&, offsets: const i32[:], w64: bool
             else if k == 8 { x64_or_rr(a, w64, dst, r); }
             else { x64_xor_rr(a, w64, dst, r); }
         } else {
-            let disp = vs_local_disp(offsets, rhs.local_idx);
+            let disp = vs_ldisp(vs, offsets, rhs.local_idx);
             let rm_op: u8 = if k == 0 { 0x03 } else if k == 1 { 0x2B } else if k == 7 { 0x23 } else if k == 8 { 0x0B } else { 0x33 };
             x64_alu_rm(a, w64, rm_op, dst, RBP, disp);
         }
@@ -3651,7 +3748,7 @@ fn vs_emit_cmp_vvals(a: X64Asm&, vs: X64VState&, offsets: const i32[:], w64: boo
     } else if rhs.kind == VK_LOCAL && vs.local_reg[rhs.local_idx] < 0 {
         let cr = vs_gpcache_find(vs, rhs.local_idx, 0);
         if cr >= 0 { x64_cmp_rr(a, w64, lr, cr as! u8); }
-        else { x64_alu_rm(a, w64, 0x3B, lr, RBP, vs_local_disp(offsets, rhs.local_idx)); }
+        else { x64_alu_rm(a, w64, 0x3B, lr, RBP, vs_ldisp(vs, offsets, rhs.local_idx)); }
     } else {
         let rr, rown = vs_vval_to_readonly(a, vs, offsets, rhs, w64, lmask);
         x64_cmp_rr(a, w64, lr, rr);
@@ -3699,7 +3796,7 @@ fn vs_scalar_load_width(op: u16) -> u64 {
 // A failed check may move ahead of pure operations and local assignments,
 // but never ahead of a different trap, a write to memory, or control flow.
 fn vs_field_span(m: const wdec::Module&, ip: i64, end: i64, base: u32, first: u64) -> u64 {
-    if m.memories[0].shared { return first; }
+    if m.memories.len == 0 || m.memories[0].shared { return first; }
     var span = first;
     var next = ip + 1;
     while next + 1 < end && next - ip <= 32 {
@@ -4062,7 +4159,7 @@ fn vs_emit_cold_call(
                         cs.call_args.push(ColdCallArg { mode: 0, reg: cr as! u8, .. });
                     } else {
                         vs_gpcache_flush_local(a, vs, offsets, ai.a);
-                        cs.call_args.push(ColdCallArg { mode: 2, disp: vs_local_disp(offsets, ai.a), .. });
+                        cs.call_args.push(ColdCallArg { mode: 2, disp: vs_ldisp(vs, offsets, ai.a), .. });
                     }
                 }
             }
@@ -4521,7 +4618,7 @@ fn vs_step(
                     if cr >= 0 { a1_mode = 0; a1_reg = cr as! u8; }
                     else {
                         vs_gpcache_flush_local(a, vs, offsets, arg1.local_idx);
-                        a1_mode = 2; a1_disp = vs_local_disp(offsets, arg1.local_idx);
+                        a1_mode = 2; a1_disp = vs_ldisp(vs, offsets, arg1.local_idx);
                     }
                 }
             }
@@ -4555,7 +4652,7 @@ fn vs_step(
                     if cr >= 0 { a0_mode = 0; a0_reg = cr as! u8; }
                     else {
                         vs_gpcache_flush_local(a, vs, offsets, arg0.local_idx);
-                        a0_mode = 2; a0_disp = vs_local_disp(offsets, arg0.local_idx);
+                        a0_mode = 2; a0_disp = vs_ldisp(vs, offsets, arg0.local_idx);
                     }
                 }
             }
@@ -4604,7 +4701,7 @@ fn vs_step(
                 if cr >= 0 { a1_mode = 0; a1_reg = cr as! u8; }
                 else {
                     vs_gpcache_flush_local(a, vs, offsets, arg1.local_idx);
-                    a1_mode = 2; a1_disp = vs_local_disp(offsets, arg1.local_idx);
+                    a1_mode = 2; a1_disp = vs_ldisp(vs, offsets, arg1.local_idx);
                 }
             }
         }
@@ -4826,7 +4923,7 @@ fn vs_step(
             } else if av.kind == VK_LOCAL {
                 let lr = vs.local_reg[av.local_idx];
                 if lr >= 0 { x64_push(a, lr as! u8); }
-                else { x64_push_m(a, RBP, vs_local_disp(offsets, av.local_idx)); }
+                else { x64_push_m(a, RBP, vs_ldisp(vs, offsets, av.local_idx)); }
             } else if !av.is64 || vs_fits_i32(av.imm) {
                 x64_push_imm32(a, av.imm as! i32);
             } else {
@@ -4883,7 +4980,7 @@ fn vs_step(
             let target = vs_repeat_target(a,m,ip,ins_end,vs.reuse.source);
             if target >= 0 {
                 vs.reuse.repeat_ip = target;
-                vs.reuse.repeat_disp = vs_local_disp(offsets,m.insns[ip+1].a);
+                vs.reuse.repeat_disp = vs_ldisp(vs, offsets,m.insns[ip+1].a);
                 // The tee may otherwise be kept entirely in a register.
                 x64_mov_mr(a,true,RBP,vs.reuse.repeat_disp,RAX);
             }
@@ -4918,6 +5015,7 @@ fn vs_step(
         vs_vcache_clear(vs);
         vs_gpcache_clear(vs);
         x64_jmp(a, vs.fast_epilogue_lbl);
+        x64_flush_bounds_island(a);
         return true, ip + 1;
     }
 
@@ -4936,6 +5034,7 @@ fn vs_step(
         vs_emit_fast_ret_val(a, vs, offsets, if rm == 1 { 2 } else { 3 });
         vs_vcache_flush(a, vs, offsets, true);
         x64_jmp(a, blocks[bidx].end_lbl);
+        x64_flush_bounds_island(a);
         x64_bind(a, blocks[bidx].else_lbl);
         vs_on_else(vs, blocks[bidx]);
         blocks[bidx].else_lbl = -1;
@@ -5072,7 +5171,7 @@ fn vs_step(
                 x64_pextrq(a, dst, cx as! u8, lane as! u8);
             }
         } else {
-            let disp = (0 - offsets[(ins.a as i64) + 1]) + lane * 8;
+            let disp = vs_ldisp(vs, offsets, ins.a) + lane * 8;
             x64_mov_rm(a, true, dst, RBP, disp);
         }
         vs.stack.push(VVal { kind: VK_REG, reg: dst, .. });
@@ -5158,12 +5257,12 @@ fn vs_step(
                 else {
                     let cx = vs_vcache_find(vs, v.local_idx);
                     if cx >= 0 { x64_sse_op(a, 0x66, 0x6F, dx, cx as! u8); }
-                    else { x64_movdqu_rm(a, dx, RBP, vs_local_disp(offsets, v.local_idx)); }
+                    else { x64_movdqu_rm(a, dx, RBP, vs_ldisp(vs, offsets, v.local_idx)); }
                 }
             }
             if op == 0x22 { vs.stack.push(VVal { kind: VK_VLOCAL, local_idx: idx, .. }); }
         } else {
-            let disp = vs_local_disp(offsets, idx);
+            let disp = vs_ldisp(vs, offsets, idx);
             if v.kind == VK_VLOCAL && v.local_idx == idx {
                 if op == 0x22 { vs.stack.push(VVal { kind: VK_VLOCAL, local_idx: idx, .. }); }
             } else {
@@ -5268,11 +5367,11 @@ fn vs_step(
                     else {
                         let cr = vs_gpcache_find(vs, v.local_idx);
                         if cr >= 0 { x64_mov_rr(a, true, dr, cr as! u8); }
-                        else { x64_mov_rm(a, true, dr, RBP, vs_local_disp(offsets, v.local_idx)); }
+                        else { x64_mov_rm(a, true, dr, RBP, vs_ldisp(vs, offsets, v.local_idx)); }
                     }
                 }
             } else {
-                let disp = vs_local_disp(offsets, idx);
+                let disp = vs_ldisp(vs, offsets, idx);
                 let bb_only = (il & IL_BB_ONLY) != 0;
                 if self_set {
                     // self-assign no-op
@@ -5326,12 +5425,12 @@ fn vs_step(
                 else {
                     let cr = vs_gpcache_find(vs, v.local_idx);
                     if cr >= 0 { x64_mov_rr(a, true, dr, cr as! u8); }
-                    else { x64_mov_rm(a, true, dr, RBP, vs_local_disp(offsets, v.local_idx)); }
+                    else { x64_mov_rm(a, true, dr, RBP, vs_ldisp(vs, offsets, v.local_idx)); }
                 }
             }
             vs.stack.push(VVal { kind: VK_LOCAL, local_idx: idx, .. });
         } else {
-            let disp = vs_local_disp(offsets, idx);
+            let disp = vs_ldisp(vs, offsets, idx);
             let bb_only = (il & IL_BB_ONLY) != 0;
             if self_tee {
                 vs.stack.push(VVal { kind: VK_LOCAL, local_idx: idx, .. });
@@ -5366,8 +5465,9 @@ fn vs_step(
         return true, ip + 1;
     }
 
-    // scalar global.get / global.set (non-vector, non-store)
-    if (op == 0x23 || op == 0x24) && !(ins.a < vector_globals.len && vector_globals[ins.a] != 0) {
+    // scalar global.get / global.set (non-vector, non-store-imported)
+    if (op == 0x23 || op == 0x24) && !(ins.a < vector_globals.len && vector_globals[ins.a] != 0)
+        && !(vs.store_mode && ins.a < m.imported_globals) {
         let disp = ((ins.a as i64) * 8) as! i32;
         if op == 0x23 {
             let r = vs_alloc_reg(a, vs, offsets);
@@ -5397,7 +5497,7 @@ fn vs_step(
     }
 
     // memory.size (memory 0) + fused `memory.size << 16` -> R13 (exact byte size already in register!)
-    if op == 0x3F && memory == 0 {
+    if op == 0x3F && memory == 0 && !vs.store_mode {
         if ip + 2 < ins_end {
             let n1 = m.insns[ip + 1];
             let n2 = m.insns[ip + 2];
@@ -5511,7 +5611,7 @@ fn vs_step(
                 let target = blocks[blocks.len - 1 - (lbl_d as i64)];
                 targets.push(if target.is_loop { target.start_lbl } else { target.end_lbl });
             }
-            x64_emit_br_table_pic(a, targets, def_lbl, spectre);
+            x64_emit_br_table_pic(a, targets, def_lbl, spectre, vs.store_mode);
         } else {
             for k in 0..n {
                 let lbl_d = m.u32_pool[ins.pool_start + k];
@@ -5917,7 +6017,7 @@ fn vs_step(
             if (il1 & (IL_DEAD_DEF | IL_BB_ONLY)) == 0 {
                 let im = rhs.imm as! i32;
                 if im != 0 {
-                    x64_alu_mi(a, true, if k == 0 { 0 } else { 5 }, RBP, vs_local_disp(offsets, lhs.local_idx), im);
+                    x64_alu_mi(a, true, if k == 0 { 0 } else { 5 }, RBP, vs_ldisp(vs, offsets, lhs.local_idx), im);
                 }
                 vs_bound_kill(vs, lhs.local_idx);
                 return true, ip + 2;
@@ -6160,7 +6260,7 @@ fn vs_step(
                             if (il_t & IL_BB_ONLY) != 0 {
                                 vs_gpcache_set(a, vs, offsets, areg, tidx, true);
                             } else {
-                                x64_mov_mr(a, true, RBP, vs_local_disp(offsets, tidx), areg);
+                                x64_mov_mr(a, true, RBP, vs_ldisp(vs, offsets, tidx), areg);
                                 vs_gpcache_set(a, vs, offsets, areg, tidx);
                             }
                         }
@@ -6427,7 +6527,7 @@ fn vs_step(
                         }
                     } else {
                         vs_gpcache_evict_reg(a, vs, offsets, RCX);
-                        x64_mov_rm(a, false, RCX, RBP, vs_local_disp(offsets, rhs.local_idx));
+                        x64_mov_rm(a, false, RCX, RBP, vs_ldisp(vs, offsets, rhs.local_idx));
                     }
                 }
             }
@@ -6468,7 +6568,7 @@ fn vs_step(
                 else {
                     let cr = vs_gpcache_find(vs, lhs.local_idx, 0);
                     if cr >= 0 { x64_mov_rr(a, w64, RAX, cr as! u8); }
-                    else { x64_mov_rm(a, w64, RAX, RBP, vs_local_disp(offsets, lhs.local_idx)); }
+                    else { x64_mov_rm(a, w64, RAX, RBP, vs_ldisp(vs, offsets, lhs.local_idx)); }
                 }
             }
         } else {
@@ -6484,7 +6584,7 @@ fn vs_step(
                 else {
                     let cr = vs_gpcache_find(vs, lhs.local_idx, 0);
                     if cr >= 0 { x64_mov_rr(a, w64, RAX, cr as! u8); }
-                    else { x64_mov_rm(a, w64, RAX, RBP, vs_local_disp(offsets, lhs.local_idx)); }
+                    else { x64_mov_rm(a, w64, RAX, RBP, vs_ldisp(vs, offsets, lhs.local_idx)); }
                 }
             }
             if rhs.kind == VK_REG {
@@ -6498,7 +6598,7 @@ fn vs_step(
                 else {
                     let cr = vs_gpcache_find(vs, rhs.local_idx, 0);
                     if cr >= 0 { x64_mov_rr(a, w64, RCX, cr as! u8); }
-                    else { x64_mov_rm(a, w64, RCX, RBP, vs_local_disp(offsets, rhs.local_idx)); }
+                    else { x64_mov_rm(a, w64, RCX, RBP, vs_ldisp(vs, offsets, rhs.local_idx)); }
                 }
             }
         }
@@ -6536,7 +6636,7 @@ fn vs_step(
     if op == 0xFC0B && memory == 0 && !spectre && vs.stack.len >= 1 && vs.stack[vs.stack.len - 1].kind == VK_IMM {
         let raw_n = vs.stack[vs.stack.len - 1].imm;
         let n = if memory64 { raw_n } else { raw_n & 0xFFFFFFFF };
-        if n <= 64 {
+        if n <= (if a.small { 16 } else { 64 }) {
             let _ = vs_pop_raw(a, vs, offsets); // len
             let val_v = vs_pop_raw(a, vs, offsets);
             let vm = if val_v.kind == VK_REG { vs_reg_bit(val_v.reg) } else { 0 };
@@ -6630,7 +6730,7 @@ fn vs_step(
     if op == 0xFC0A && ins.a == 0 && ins.b == 0 && !spectre && vs.stack.len >= 1 && vs.stack[vs.stack.len - 1].kind == VK_IMM {
         let raw_n = vs.stack[vs.stack.len - 1].imm;
         let n = if memory64 { raw_n } else { raw_n & 0xFFFFFFFF };
-        if n <= 64 {
+        if n <= (if a.small { 16 } else { 64 }) {
             let _ = vs_pop_raw(a, vs, offsets); // len
             let src_v = vs_pop_raw(a, vs, offsets);
             let sm0 = if src_v.kind == VK_REG { vs_reg_bit(src_v.reg) } else { 0 };
@@ -6667,8 +6767,40 @@ fn vs_step(
                 if sown { vs_free_reg(vs, sreg); }
                 return true, ip + 1;
             }
-            vs_check_mem0_bounds(a, vs, offsets, memory64, 0, n, sreg, src_v, both, traps.bounds);
-            vs_check_mem0_bounds(a, vs, offsets, memory64, 0, n, dreg, dst_v, both, traps.bounds);
+            var need_src = true;
+            var need_dst = true;
+            var sidx: i64 = -1;
+            var didx: i64 = -1;
+            if !vs.in_hr {
+                if src_v.kind == VK_LOCAL { sidx = src_v.local_idx as i64; }
+                else if src_v.kind == VK_REG && vs.gp_cache[src_v.reg] >= 0 { sidx = vs.gp_cache[src_v.reg] as i64; }
+                if dst_v.kind == VK_LOCAL { didx = dst_v.local_idx as i64; }
+                else if dst_v.kind == VK_REG && vs.gp_cache[dst_v.reg] >= 0 { didx = vs.gp_cache[dst_v.reg] as i64; }
+                if sidx >= 0 && sidx < vs.bound_val.len && vs.bound_val[sidx] >= n { need_src = false; }
+                if didx >= 0 && didx < vs.bound_val.len && vs.bound_val[didx] >= n { need_dst = false; }
+            }
+            if need_src && need_dst && (vs.min_mem0_bytes >= n || memory64) {
+                let btmp = vs_alloc_reg(a, vs, offsets, both);
+                if vs.min_mem0_bytes >= n {
+                    x64_lea_disp(a, btmp, R13, (0 - (n as i64)) as! i32);
+                } else {
+                    x64_mov_rr(a, true, btmp, R13);
+                    x64_sub_ri(a, true, btmp, n as! i32);
+                    x64_jcc(a, CC_B, traps.bounds);
+                }
+                x64_cmp_rr(a, true, sreg, btmp);
+                x64_jcc(a, CC_A, traps.bounds);
+                x64_cmp_rr(a, true, dreg, btmp);
+                x64_jcc(a, CC_A, traps.bounds);
+                vs_free_reg(vs, btmp);
+                if !vs.in_hr {
+                    if sidx >= 0 && sidx < vs.bound_val.len { vs_bound_record(vs, sidx as u32, n); }
+                    if didx >= 0 && didx < vs.bound_val.len { vs_bound_record(vs, didx as u32, n); }
+                }
+            } else {
+                if need_src { vs_check_mem0_bounds(a, vs, offsets, memory64, 0, n, sreg, src_v, both, traps.bounds); }
+                if need_dst { vs_check_mem0_bounds(a, vs, offsets, memory64, 0, n, dreg, dst_v, both, traps.bounds); }
+            }
             if n >= 16 {
                 let chunks: i64 = if n == 16 { 1 } else if n <= 32 { 2 } else if n <= 48 { 3 } else { 4 };
                 var offs: i32[4] = [0, 0, 0, 0];
@@ -7315,7 +7447,7 @@ fn vs_step(
                     return true, ip + 1;
                 }
                 if cx < 0 {
-                    let disp = vs_local_disp(offsets, v.local_idx) + byte_off;
+                    let disp = vs_ldisp(vs, offsets, v.local_idx) + byte_off;
                     let dst = vs_alloc_reg(a, vs, offsets);
                     if size == 8 { x64_mov_rm(a, true, dst, RBP, disp); }
                     else if size == 4 { x64_mov_rm(a, false, dst, RBP, disp); }
@@ -7663,7 +7795,7 @@ fn vs_step(
                     } else {
                         let cx = vs_vcache_find(vs, lhs.local_idx);
                         if cx >= 0 { x64_sse_op(a, 0x66, 0x6F, dx, cx as! u8); }
-                        else { x64_movdqu_rm(a, dx, RBP, vs_local_disp(offsets, lhs.local_idx)); }
+                        else { x64_movdqu_rm(a, dx, RBP, vs_ldisp(vs, offsets, lhs.local_idx)); }
                     }
                     vs_emit_sse_bin_vval(a, vs, offsets, op_code, dx, rhs, is38);
                     return true, ip + 2;
@@ -7688,7 +7820,7 @@ fn vs_step(
 fn vs_hr_load_u32(a: X64Asm&, vs: const X64VState&, offsets: const i32[:], dst: u8, lid: u32) {
     let lr = vs.local_reg[lid];
     if lr >= 0 { x64_mov_rr(a, false, dst, lr as! u8); }
-    else { x64_mov_rm(a, false, dst, RBP, vs_local_disp(offsets, lid)); }
+    else { x64_mov_rm(a, false, dst, RBP, vs_ldisp(vs, offsets, lid)); }
 }
 
 fn vs_hr_end_calc(a: X64Asm&, vs: const X64VState&, offsets: const i32[:], end: const HrEnd&) {
@@ -7781,14 +7913,14 @@ fn vs_emit_hr_head_if(
     if lr_cut >= 0 {
         x64_lea_disp_w(a, false, RAX, lr_cut as! u8, (0 - (hr.headroom as i64)) as! i32);
     } else {
-        x64_mov_rm(a, false, RAX, RBP, vs_local_disp(offsets, hr.cutoff));
+        x64_mov_rm(a, false, RAX, RBP, vs_ldisp(vs, offsets, hr.cutoff));
         x64_sub_ri(a, false, RAX, hr.headroom as! i32);
     }
     let lr_cur = vs.local_reg[hr.cursor];
     if lr_cur >= 0 {
         x64_cmp_rr(a, false, lr_cur as! u8, RAX);
     } else {
-        x64_mov_rm(a, false, RCX, RBP, vs_local_disp(offsets, hr.cursor));
+        x64_mov_rm(a, false, RCX, RBP, vs_ldisp(vs, offsets, hr.cursor));
         x64_cmp_rr(a, false, RCX, RAX);
     }
     x64_jcc(a, CC_BE, els);
