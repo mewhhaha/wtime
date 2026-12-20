@@ -460,7 +460,7 @@ def test_wtime_cli(build_dir: Path, tmp: Path) -> None:
 
     # Help & version
     r = run([cli, "--version"])
-    assert r.stdout == "wtime-cli 0.18.7\n", r.stdout
+    assert r.stdout == "wtime-cli 0.18.8\n", r.stdout
     r = run([cli, "--help"])
     assert "Commands:" in r.stdout, r.stdout
 
@@ -566,7 +566,7 @@ def test_optimized_execution(build_dir: Path, tmp: Path) -> None:
         args = ["run", wasm, "_start"]
         expected = f"I32({result})"
         assert run([cli, *args]).stdout.strip() == expected
-        # Fuel forces the source interpreter and must still count individual instructions.
+        # Metered calls must count individual source instructions.
         assert run([cli, "--fuel", "100000", *args]).stdout.strip() == expected
         run([cli, "--fuel", "3", *args], expect=5)
 
@@ -735,6 +735,73 @@ def test_optimized_execution(build_dir: Path, tmp: Path) -> None:
     for flags in ([], ["--fuel", "10000"]):
         assert run([cli, *flags, "run", region, "sum"]).stdout.strip() == "I32(100)"
     run([cli, "--fuel", "30", "run", region, "sum"], expect=5)
+
+    # Non-divisible ranges, both counter updates, and every opener/end.
+    for wrapped in (False, True):
+        for tee in (False, True):
+            update = "local.set $i local.get $i"
+            if tee:
+                update = "local.tee $i"
+            body = f"""loop
+              local.get $s local.get $i i32.add local.set $s
+              local.get $i i32.const 3 i32.add {update}
+              i32.const 11 i32.lt_u br_if 0
+            end"""
+            if wrapped:
+                body = f"block {body} end"
+            counted = encode(f"counted_{wrapped}_{tee}", f"""(module (memory 1)
+              (func (export "sum") (result i32) (local $i i32) (local $s i32)
+                memory.size local.set $i {body} local.get $s))""")
+            cost = 6 + 2 * wrapped + 4 * (12 - tee)
+            args = ["run", counted, "sum"]
+            for flags in ([], ["--fuel", str(cost)]):
+                assert run([cli, *flags, *args]).stdout.strip() == "I32(22)"
+            run([cli, "--fuel", str(cost - 1), *args], expect=5)
+
+    # Read populated chunks on either side of a hole. memory.size keeps
+    # whole-function lowering out of this local loop test.
+    scan = encode("sparse_scan", """(module (memory 17)
+      (func (export "sum") (result i32) (local $i i32) (local $s i32)
+        memory.size drop
+        i32.const 0 i32.const 29 i32.store
+        i32.const 131072 i32.const 13 i32.store
+        loop
+          local.get $s local.get $i i32.load i32.add local.set $s
+          local.get $i i32.const 4 i32.add local.set $i
+          local.get $i i32.const 131073 i32.lt_u br_if 0
+        end local.get $s))""")
+    cost = 12 + 32769 * 13
+    for flags in ([], ["--fuel", str(cost)]):
+        assert run([cli, *flags, "run", scan, "sum"]).stdout.strip() == "I32(42)"
+    run([cli, "--fuel", str(cost - 1), "run", scan, "sum"], expect=5)
+
+    # The store address comes from below its value on the operand stack.
+    # An extra write to the counter invalidates the fixed trip count.
+    for extra, steps, result in [("", 4, 17), ("local.get 0 i32.const 4 i32.add local.set 0", 2, 0)]:
+        stores = encode(f"stored_{steps}", f"""(module (memory 1)
+          (func (export "run") (result i32) (local i32)
+            loop
+              local.get 0 local.get 0 i32.const 5 i32.add i32.store
+              {extra}
+              local.get 0 i32.const 4 i32.add local.set 0
+              local.get 0 i32.const 16 i32.lt_u br_if 0
+            end i32.const 12 i32.load))""")
+        cost = 5 + steps * (13 + 4 * bool(extra))
+        args = ["run", stores, "run"]
+        assert run([cli, "--fuel", str(cost), *args]).stdout.strip() == f"I32({result})"
+        run([cli, "--fuel", str(cost - 1), *args], expect=5)
+
+    # An out-of-bounds second load must trap only if its own fuel is paid.
+    oob = encode("bounded_scan", """(module (memory 1)
+      (func (export "sum") (result i32) (local $i i32) (local $s i32)
+        i32.const 65532 local.set $i
+        loop
+          local.get $s local.get $i i32.load i32.add local.set $s
+          local.get $i i32.const 4 i32.add local.set $i
+          local.get $i i32.const 65540 i32.lt_u br_if 0
+        end local.get $s))""")
+    run([cli, "--fuel", "18", "run", oob, "sum"], expect=5)
+    run([cli, "--fuel", "19", "run", oob, "sum"], expect=3)
 
     # Reject malformed bodies in both streaming metadata commands and full decode.
     invalid = encode("bad_types", """(module (func (result i64) (i32.const 42)))""")

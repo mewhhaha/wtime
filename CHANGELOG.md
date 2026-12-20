@@ -4,6 +4,17 @@ All notable changes to `wtime` are documented in this file.
 
 ## Unreleased
 
+## [0.18.8] - 2026-12-20
+
+### Performance
+
+- The interpreter can run call-free loops in registers even when the Wasm
+  omits an enclosing block. Aligned word sums over private sparse memory
+  resolve each 64 KiB chunk once and skip missing chunks.
+- With instruction fuel enabled, eligible counted loops can pay their
+  exact cost up front. When the remaining fuel or safe memory range is
+  insufficient, source execution preserves the original trap and write order.
+
 ## [0.18.7] - 2026-12-20
 
 ### Performance

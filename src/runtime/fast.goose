@@ -9,6 +9,7 @@ import types.types;
 import decode.module;
 import runtime.numeric;
 import runtime.store;
+import runtime.scalar_memory;
 
 // ---- Packed 64-bit Register Bytecode Instruction Format ----
 // bits  0..7 : opcode (integer, control or memory operation)
@@ -456,8 +457,10 @@ fn fast_lower(eng: Engine&, me: ModuleEntry, g_bi: i64, total_locs: i64, params:
         next_temp += nresults;
         max_regs = next_temp;
     }
+    // A standalone loop uses the root label for backedges.
+    let bare = region && eng.pool.insns[ins_start-1].opcode == 0x03;
     blocks.push(LowerBlock {
-        opcode: 0x00,
+        opcode: if bare { 0x03 } else { 0x00 },
         arity: nresults,
         res_reg: fn_res_reg,
         stack_base: 0,
@@ -1425,24 +1428,31 @@ fn fast_prepare_invoke(
 
 // A function that crosses the host boundary cannot run as a whole in the
 // register interpreter. Lower a closed, call-free loop between host calls.
-// Its enclosing void block acts as the synthetic function's return label.
+// A surrounding void block, when present, supplies an exit label.
 fn fast_compile_loop(eng: Engine&, frame: CallFrame, bi: i64, start: i64, end: i64) -> FastLoop {
     let outer = eng.pool.insns[start];
-    let header = eng.pool.insns[start+1];
-    if outer.imm_kind == wdec::IMM_BLOCK_TYPE || header.imm_kind == wdec::IMM_BLOCK_TYPE
-        || outer.u64_val as! i64 != -64 || header.u64_val as! i64 != -64
-        || control_end(eng,bi,start+1) != end-1 { return FastLoop {}; }
+    if outer.imm_kind == wdec::IMM_BLOCK_TYPE || outer.u64_val as! i64 != -64 { return FastLoop {}; }
+    let bare = outer.opcode == 0x03;
+    var first = start+1;
+    var stop = end;
+    if !bare {
+        let header = eng.pool.insns[first];
+        if header.imm_kind == wdec::IMM_BLOCK_TYPE || header.u64_val as! i64 != -64 ||
+           control_end(eng,bi,first) != end-1 { return FastLoop {}; }
+        first += 1;
+        stop -= 1;
+    }
     // Only the last instruction may unconditionally branch. That keeps
     // the stack concrete at every instruction and rules out outside exits.
     var back = false;
-    for ip in start+2..end-1 {
+    for ip in first..stop {
         let ins = eng.pool.insns[ip];
         let op = ins.opcode;
         if op == 0x0C {
-            if ip != end-2 || ins.a != 0 { return FastLoop {}; }
+            if ip != stop-1 || ins.a != 0 { return FastLoop {}; }
             back = true;
         } else if op == 0x0D {
-            if ins.a > 1 { return FastLoop {}; }
+            if ins.a > 1 || (bare && ins.a != 0) { return FastLoop {}; }
             if ins.a == 0 { back = true; }
         } else if op != 0x01 && op != 0x1A && op != 0x1B && !(op >= 0x20 && op <= 0x24)
             && !(op >= 0x28 && op <= 0x3E) && !(op >= 0x41 && op <= 0x5A)
@@ -1461,9 +1471,64 @@ fn fast_compile_loop(eng: Engine&, frame: CallFrame, bi: i64, start: i64, end: i
     return FastLoop { entry: entry, uses_memory: uses_memory };
 }
 
+// A register instruction may represent several source instructions. Prepay
+// only a straight-line counted loop whose entire execution fits. Otherwise
+// let source dispatch stop at the exact failing instruction, including traps.
+fn loop_fuel(s: const Store&, frame: CallFrame, code: const wdec::Instruction[:], wrapped: bool) -> u64 {
+    let n = code.len;
+    if n < 7 || code[n-1].opcode != 0x0d || code[n-1].a != 0 ||
+       code[n-2].opcode != 0x49 || code[n-3].opcode != 0x41 { return 0; }
+
+    // i = i + step; br_if 0 (i < bound), with local.tee or set/get.
+    let cursor = code[n-4].a;
+    var set = n-4;
+    if code[set].opcode == 0x20 {
+        set -= 1;
+        if code[set].opcode != 0x21 || code[set].a != cursor { return 0; }
+    } else if code[set].opcode != 0x22 { return 0; }
+    if set < 3 || code[set-3].opcode != 0x20 || code[set-3].a != cursor ||
+       code[set-2].opcode != 0x41 || code[set-1].opcode != 0x6a { return 0; }
+    let step = code[set-2].a as u64;
+    let bound = code[n-3].a as u64;
+    let initial = s.locals[frame.locals_base+cursor].lo & 0xffffffff;
+    if step == 0 || initial >= bound { return 0; }
+    let trips = (bound-initial+step-1)/step;
+    let next = initial+trips*step;
+    if next > 0xffffffff { return 0; }
+
+    for ip in 0..set-3 {
+        let op = code[ip].opcode;
+        if (op == 0x21 || op == 0x22) && code[ip].a == cursor { return 0; }
+        if op == 0x0c || op == 0x0d || (op >= 0x6d && op <= 0x70) ||
+           (op >= 0x7f && op <= 0x82) { return 0; }
+        if op < 0x28 || op > 0x3e { continue; }
+
+        // Prove the last access in memory zero. For stores, walk back
+        // over a value formed from locals, constants and i32 arithmetic.
+        var addr = ip-1;
+        if op >= 0x36 {
+            var need: i64 = 1;
+            while need > 0 {
+                if addr < 0 { return 0; }
+                let value = code[addr].opcode;
+                if value == 0x20 || value == 0x41 { need -= 1; }
+                else if value >= 0x6a && value <= 0x6c { need += 1; }
+                else { return 0; }
+                addr -= 1;
+            }
+        }
+        if addr < 0 || code[addr].opcode != 0x20 || code[addr].a != cursor { return 0; }
+        let offset = code[ip].u64_val;
+        if offset > 0xffffffff || !mem_check_range(s,0,next-step+offset,scalar_memory_width(op)) { return 0; }
+    }
+    // The dispatcher already paid for the opening instruction. Each end
+    // executes once, as does the loop opener inside an enclosing block.
+    return trips*(n as u64) + (if wrapped { 3 } else { 1 });
+}
+
 fn fast_prepare_loop(eng: Engine&, s: Store&, frame: CallFrame, bi: i64, start: i64, end: i64) -> FastEntry {
-    // fast_compile_loop only accepts one block around one loop.
-    if s.budget_active || s.fuel_active || (s.quantum != 0 && !s.poll_interrupt) || eng.config.limits.max_call_depth <= 0 ||
+    if s.fuel_active && execution_quantum(s) != 0 { return FastEntry {}; }
+    if s.budget_active || (s.quantum != 0 && !s.poll_interrupt) || eng.config.limits.max_call_depth <= 0 ||
         frame.locals_count > 256 || end-start > 256 || remaining_labels(s) < 2
         || end-start > s.limits.max_stack_height-s.stack.len {
         return FastEntry {};
@@ -1483,6 +1548,13 @@ fn fast_prepare_loop(eng: Engine&, s: Store&, frame: CallFrame, bi: i64, start: 
         if k != wtype::ValKind.I32 && k != wtype::ValKind.I64 && k != wtype::ValKind.F32 && k != wtype::ValKind.F64 {
             return FastEntry {};
         }
+    }
+    if s.fuel_active {
+        let wrapped = eng.pool.insns[start].opcode == 0x02;
+        let skip: i64 = if wrapped { 1 } else { 0 };
+        let cost = loop_fuel(s,frame,eng.pool.insns[start+1+skip..end-skip],wrapped);
+        if cost == 0 || cost > s.fuel_remaining { return FastEntry {}; }
+        s.fuel_remaining -= cost;
     }
     if s.fast_regs.len < 512 { s.fast_regs.resize(512,0); }
     for i in frame.locals_count { s.fast_regs[i] = s.locals[frame.locals_base+i].lo; }
@@ -2457,6 +2529,29 @@ fn fast_exec_loop(eng: Engine&, s: Store&, inst_id: i64, g_bi: i64, cursor: Fast
                     }
                     regs[fp + a] = sum as u64;
                     regs[fp + b] = idx as u64;
+                } else if remaining < 0 && !mem0_is64 && !s.mems[0].is_flat0 && (idx & 3) == 0 &&
+                    idx < bound && bound_u64 <= 0xFFFFFFFC &&
+                    mem_check_range(s,0,0,(bound_u64+3) & 0xFFFFFFFC) {
+                    // Range-checked, read-only scan. Resolve each sparse chunk once.
+                    let end = (bound_u64 + 3) & 0xFFFFFFFC;
+                    var at = idx as u64;
+                    while at < end {
+                        let page = at >> MEM_CHUNK_SHIFT;
+                        let base = fast_page(s,pages,page);
+                        var stop = (page+1) << MEM_CHUNK_SHIFT;
+                        if stop > end { stop = end; }
+                        if base >= 0 {
+                            var off = base + ((at & ((MEM_CHUNK_SIZE as u64)-1)) as i64);
+                            let limit = off + ((stop-at) as i64);
+                            while off < limit {
+                                sum += binary::u32le(s.mem_chunks,off);
+                                off += 4;
+                            }
+                        }
+                        at = stop;
+                    }
+                    regs[fp+a] = sum as u64;
+                    regs[fp+b] = end;
                 } else {
                     let ea: u64 = if mem0_is64 { regs[fp + b] } else { idx as u64 };
                     let v,ok = fast_load_word(s,pages,ea);

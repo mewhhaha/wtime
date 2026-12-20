@@ -57,13 +57,6 @@ root struct CompactAccesses {
     entries: CompactMemoryOp[>..<] = [],
 }
 
-fn scalar_memory_width(op: u16) -> u8 {
-    // Loads 0x28..0x35 and stores 0x36..0x3e in opcode order.
-    let widths: u8[23] = [4,8,4,8,1,1,2,2,1,1,2,2,4,4, 4,8,4,8,1,2,1,2,4];
-    if op < 0x28 || op > 0x3e { return 0; }
-    return widths[op-0x28];
-}
-
 fn verify_compact_accesses(eng: const Engine&, m: ModuleHandle, c: const CompactFunction&,
         types: const CompactMemoryTypes&, map: const CompactAccesses&,
         work_limit: i64 = COMPACT_WORK, byte_limit: i64 = COMPACT_BYTES) -> bool {

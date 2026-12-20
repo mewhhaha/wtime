@@ -3142,7 +3142,8 @@ fn step_active_frames(eng: Engine&, s: Store&, start_stack: i64, start_frames: i
             var lowered = false;
             var ran_fast = false;
             var loop_out = RunOutcome {};
-            if !s.cursor_request.pending && s.perf == null && op == 0x02 && eng.pool.insns[ip+1].opcode == 0x03 {
+            let loop_header = op == 0x03 || (op == 0x02 && eng.pool.insns[ip+1].opcode == 0x03);
+            if loop_header && !s.cursor_request.pending && s.perf == null {
                 let frame = s.frames[fi_idx];
                 let entry = fast_prepare_loop(eng,s,frame,bi,ip,end_ip);
                 if entry.ip >= 0 {

@@ -49,6 +49,28 @@ done
 
 Choose an available CPU in place of 3. The columns give load time in milliseconds, mean microseconds per call and the checksum. Both targets should return `9638dadf2dc0b20c`. This extra fixture is separate from the six original kernels.
 
+### Metered interpreter loops in v0.18.8
+
+The [counted sum](../tests/fixtures/aot/counted_sum.wat) visits 65,536 word
+addresses. Four setup instructions, a loop opener, 12 instructions per
+iteration and three final instructions cost exactly 786,440 fuel units.
+
+```sh
+wat2wasm tests/fixtures/aot/counted_sum.wat -o build/counted_sum.wasm
+build/wtime-cli --fuel 786440 run build/counted_sum.wasm run
+build/wtime-cli --fuel 786439 run build/counted_sum.wasm run
+```
+
+The first invocation prints `I32(-131072)`. The second exhausts its fuel
+and exits with status 5. For timing, use `--fuel 10000000` on both versions.
+On Linux x64 with a Ryzen 7 3800X, the median wall time including startup
+fell from 98.87 ms with the published v0.18.7 CLI to 4.96 ms with the local
+v0.18.8 build (19.9×). We randomized 15 paired runs on logical CPU 3 after
+warmup and checked the result against Node WebAssembly. Without fuel the
+same loop took 5.46 and 5.26 ms, respectively. These measurements cover a
+single counted loop. Guest programs with calls or varying exits can spend
+most of their time outside this path.
+
 ### Counting bytes and testing loop limits in v0.18.7
 
 On x64 with AVX2, the compiler can count occurrences of a constant byte in

@@ -4,6 +4,13 @@ import types.error;
 import types.types;
 import runtime.store;
 
+fn scalar_memory_width(op: u16) -> u8 {
+    // Loads 0x28..0x35 and stores 0x36..0x3e in opcode order.
+    let widths: u8[23] = [4,8,4,8,1,1,2,2,1,1,2,2,4,4, 4,8,4,8,1,2,1,2,4];
+    if op < 0x28 || op > 0x3e { return 0; }
+    return widths[op-0x28];
+}
+
 // Both source execution and verified compact accesses use these scalar
 // operations. The caller has already checked address addition.
 fn scalar_load(s: Store&, mem_addr: u32, ea: u64, op: u16) -> wtype::Error {

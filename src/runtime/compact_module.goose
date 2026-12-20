@@ -4,6 +4,7 @@ import std;
 import types.types;
 import decode.module;
 import runtime.store;
+import runtime.scalar_memory;
 import runtime.plan;
 import runtime.effects;
 import runtime.compact;

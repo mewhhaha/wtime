@@ -163,8 +163,8 @@ fn main() {
     var out: u8[>..] = [];
     out.append("{\"execution_mode\":");
     json::format_string(out, mode);
-    // Keep historical request labels in reports. All metered invocations
-    // use the Store's source interpreter.
+    // Keep historical request labels in reports. The Store chooses how
+    // to execute each eligible loop while preserving instruction costs.
     if mode != "decoded" && mode != "portable" && mode != "reference" && mode != "compact" {
         probe_host_error(out, "unknown execution mode");
     } else if n < 2 { probe_host_error(out, "missing profile"); }
