@@ -3109,7 +3109,7 @@ fn compile_x64_emit_all(
         a.first_local_label = 0;
     } else if pb {
         x64_merge_parallel_chunks(a, m, func_lbls, traps, dispatch, pb, stack_trap, grow_guards);
-    } else if m.bodies.len >= 1 && !host_tail && !a.exceptions && !a.native_gc && !has_pgo_rec && !has_pgo_mixed && !debug_info {
+    } else if m.bodies.len >= 4 && !host_tail && !a.exceptions && !a.native_gc && !has_pgo_rec && !has_pgo_mixed && !debug_info {
         var live_funcs: u8[>..] = [];
         let use_dce = pgo == null;
         if use_dce { x64_compute_live_decoded(m, live_funcs); }
