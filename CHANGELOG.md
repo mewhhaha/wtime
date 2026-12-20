@@ -2,6 +2,12 @@
 
 All notable changes to `wtime` are documented in this file.
 
+## Unreleased
+
+- The native x64 compiler keeps values in registers in ordinary functions
+  even when the module declares exception tags. Calls still propagate
+  exceptions to their enclosing handlers.
+
 ## [0.18.4] - 2026-12-18
 
 ### Performance

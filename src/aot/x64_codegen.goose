@@ -1960,7 +1960,11 @@ fn x64_compile_func_body(
         x64_bind(a,unwind);
         native_gc_leave(a,native_slot);
         if store { store_unwind_exception(a); }
-        else { a.code.push(0xc9); x64_ret(a); }
+        else {
+            if v_ep && v_ep.saved_regs.len > 0 { vs_emit_restore_callee(a, v_ep); }
+            a.code.push(0xc9);
+            x64_ret(a);
+        }
     }
     let hl_end = helpers;
     if hl_end {
@@ -1977,6 +1981,15 @@ fn x64_compile_func_body(
         x64_relax_branches(a, code_start, fixup_start, label_start);
     }
     return wtype::err_ok();
+}
+
+fn x64_has_exception_ops(m: const wdec::Module&, body_idx: i64) -> bool {
+    let body = m.bodies[body_idx];
+    for i in 0..body.insns_len {
+        let op = m.insns[body.insns_start + i].opcode;
+        if op == 0x08 || op == 0x0a || op == 0x1f { return true; }
+    }
+    return false;
 }
 
 fn x64_compile_func(
@@ -2046,7 +2059,14 @@ fn x64_compile_func(
     let use_store_vs = store && a.optimize_store && !a.exceptions && !a.native_gc && a.collect < 0
         && fuel_trap < 0 && !a.outlining && !debug_info && !inline_body && !spectre
         && !first_memory.shared && m.imported_memories + m.memories.len <= 1 && !a.recording_layout && !recording;
-    let controls = (managed && !use_store_vs) || body.needs_stack_restore;
+    // A tag alone does not require the handler stack. Ordinary functions can
+    // keep values in registers, but must still check R11 after every call.
+    let use_eh_vs = a.exceptions && !checked && !a.native_gc && !recording && (!pgo_mixed || pgo_hot)
+        && !a.recording_layout && !debug_info && !inline_body && !spectre && a.leaves.len == 0
+        && !x64_has_exception_ops(m, body_idx);
+    // A callee with a handler can clobber the virtual stack's pinned locals.
+    let callee_saved_calls = (!a.exceptions && !host_tail && !pgo_mixed && !recording) || use_store_vs;
+    let controls = (managed && !use_store_vs && !use_eh_vs) || body.needs_stack_restore;
     let optimize = !managed && !recording && (!pgo_mixed || pgo_hot);
     // The recursive scalar lowering has multiple untracked stack frames.
     if !checked && optimize && !debug_info && x64_try_scalar(a, m, body_idx) {
@@ -2057,7 +2077,7 @@ fn x64_compile_func(
     }
     if recording { x64_count(a, 40 + body_idx * 8); }
 
-    var use_vs = ((optimize && (total_locs > 0 || body.insns_len > 12)) || use_store_vs) && a.leaves.len == 0 && !debug_info && !inline_body;
+    var use_vs = (((optimize || use_eh_vs) && (total_locs > 0 || body.insns_len > 12)) || use_store_vs) && a.leaves.len == 0 && !debug_info && !inline_body;
     if use_vs && body.insns_len <= 32 && m.insns[body.insns_start].opcode == 0x03 {
         let after = x64_is_counted_loop(m, body.insns_start, body.insns_start + body.insns_len);
         if after > 0 && (body.insns_start + body.insns_len - after) <= 12 { use_vs = false; }
@@ -2138,7 +2158,7 @@ fn x64_compile_func(
             let cs_traps = cold_stubs;
             var allow_ct = false;
             if cs_traps { allow_ct = cs_traps.allow_traps && !recording && !debug_info && !spectre; }
-            vs_init(vs, m, body_idx, total_locs, fn_ty.len1, offs, min_mem0, (!host_tail && !pgo_mixed && !recording) || use_store_vs, roles, allow_ct, guard_funcs, fast_lbls, !store, a.pre_hr_words, !a.native_gc && a.collect < 0 && !debug_info && !a.recording_layout);
+            vs_init(vs, m, body_idx, total_locs, fn_ty.len1, offs, min_mem0, callee_saved_calls, roles, allow_ct, guard_funcs, fast_lbls, !store, a.pre_hr_words, !a.native_gc && a.collect < 0 && !debug_info && !a.recording_layout);
             return x64_compile_func_body(a, m, body_idx, func_lbls, traps, guards, dispatch, pgo, vector_globals,
                 store_stack_trap, fuel_trap, costs, spectre, interrupt_exit, store_slots, segments, canon_count,
                 alloc_fail, field_offsets, inline_body, library_stack_trap, debug_info, guard_funcs, cold_stubs,
@@ -2176,7 +2196,7 @@ fn x64_compile_func(
         let cs_traps2 = cold_stubs;
         var allow_ct2 = false;
         if cs_traps2 { allow_ct2 = cs_traps2.allow_traps && !recording && !debug_info && !spectre; }
-        vs_init(vs, m, body_idx, total_locs, fn_ty.len1, offsets, min_mem0, (!host_tail && !pgo_mixed && !recording) || use_store_vs, roles, allow_ct2, guard_funcs, fast_lbls, !store, a.pre_hr_words, !a.native_gc && a.collect < 0 && !debug_info && !a.recording_layout);
+        vs_init(vs, m, body_idx, total_locs, fn_ty.len1, offsets, min_mem0, callee_saved_calls, roles, allow_ct2, guard_funcs, fast_lbls, !store, a.pre_hr_words, !a.native_gc && a.collect < 0 && !debug_info && !a.recording_layout);
         return x64_compile_func_body(a, m, body_idx, func_lbls, traps, guards, dispatch, pgo, vector_globals,
             store_stack_trap, fuel_trap, costs, spectre, interrupt_exit, store_slots, segments, canon_count,
             alloc_fail, field_offsets, inline_body, library_stack_trap, debug_info, guard_funcs, cold_stubs,

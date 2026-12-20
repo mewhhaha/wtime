@@ -883,6 +883,33 @@ def test_wtime_aot(build_dir: Path, tmp: Path) -> None:
     run([aot, str(fib_wasm), "--backend", "x64", "-o", str(fib_elf)])
     run([str(fib_elf)], expect=55)
 
+    # Keep a live accumulator across normal calls, then unwind through the
+    # same loop to an outer handler. A lost exception or local changes the exit.
+    tagged = tmp / "tagged.wat"
+    tagged.write_text("""(module
+      (tag $done (param i32))
+      (func $step (param i32) (result i32)
+        local.get 0 i32.const 5 i32.eq
+        if i32.const 12 throw $done end
+        local.get 0 i32.const 3 i32.mul)
+      (func $sum (param i32) (result i32) (local i32)
+        loop $again
+          local.get 1 local.get 0 call $step i32.add local.set 1
+          local.get 0 i32.const 1 i32.sub local.tee 0 br_if $again
+        end
+        local.get 1)
+      (func (export "_start") (result i32)
+        i32.const 4 call $sum
+        (block $caught (result i32)
+          (try_table (catch $done $caught) (drop (call $sum (i32.const 5))))
+          unreachable)
+        i32.add))""", encoding="utf-8")
+    tagged_wasm = tagged.with_suffix(".wasm")
+    tagged_elf = tagged.with_suffix("")
+    run([conf, "encode", str(tagged), "-o", str(tagged_wasm)])
+    run([aot, str(tagged_wasm), "--backend", "x64", "-o", str(tagged_elf)])
+    run([str(tagged_elf)], expect=42)
+
     # 3. Compile a WASI fd_write hello-world module -> native x86-64 ELF and execute it natively!
     wasi_wat = tmp / "wasi_hello.wat"
     wasi_wat.write_text(
