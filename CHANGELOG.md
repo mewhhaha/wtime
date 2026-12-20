@@ -4,6 +4,13 @@ All notable changes to `wtime` are documented in this file.
 
 ## Unreleased
 
+## [0.18.12] - 2026-12-20
+
+### Build
+
+- Load the Store first when cross-compiling the macOS ARM64 C API.
+  This avoids a data stack overflow in goosew v2026.6-7.
+
 ## [0.18.11] - 2026-12-20
 
 ### Performance

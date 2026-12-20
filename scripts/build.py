@@ -424,7 +424,11 @@ def build_host(goosew: str, flags: list[str], entrypoint: str, *, linux: bool, a
                 dest.symlink_to(selected if selected.exists() else source)
         entry = stage / Path(entrypoint).name
         source = ROOT / "src" / entrypoint
-        if windows and (entry.name == "wtime_run.goose" or entry.name.startswith("test_")):
+        if apple_arm and entry.name == "c_api_linux.goose":
+            # Resolve the Store directly. Following runtime.exec first can
+            # overflow the 2 GiB data stack of goosew v2026.6-7 on macOS ARM64.
+            entry.write_text("import runtime.store;\n" + source.read_text())
+        elif windows and (entry.name == "wtime_run.goose" or entry.name.startswith("test_")):
             # Discover the Windows process imports before traversing the
             # Store. The deeper path overflows goosew v2026.6-2's native
             # stack on the networking tests and slows the server build.

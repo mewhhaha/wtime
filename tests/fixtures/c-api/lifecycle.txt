@@ -1,4 +1,4 @@
-version=0.18.11
+version=0.18.12
 copied
 host error
 bad �� end
