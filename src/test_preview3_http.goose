@@ -1,3 +1,5 @@
+// Load TLS before the Store to avoid overflowing goosew v2026.6-7 during the Linux TLS build.
+import wasi.tls;
 import std;
 import os;
 import dictionary;
@@ -8,7 +10,6 @@ import runtime.exec;
 import component.linker;
 import component.tasks;
 import wasi.http_fields;
-import wasi.tls;
 import wasi.http_wire;
 import wasi.http_client;
 import wasi.preview1;

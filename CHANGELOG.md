@@ -4,6 +4,13 @@ All notable changes to `wtime` are documented in this file.
 
 ## Unreleased
 
+## [0.18.14] - 2026-12-20
+
+### Build
+
+- Load the TLS module first in the Preview 3 HTTP test harness to avoid
+  a native compiler stack overflow during Linux release verification.
+
 ## [0.18.13] - 2026-12-20
 
 ### Performance
