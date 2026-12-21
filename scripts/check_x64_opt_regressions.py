@@ -42,7 +42,7 @@ def call_cdylib_i32_trap(lib_path: Path, export: str, arg: int, setup: list[tupl
         ctypes.c_uint64, ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_uint8),
     ]
     lib.wtime_aot_call_export.restype = ctypes.c_int32
-    lib.wtime_aot_trap_message.argtypes = [ctypes.c_uint8, ctypes.POINTER(ctypes.c_char_p), ctypes.POINTER(ctypes.c_size_t)]
+    lib.wtime_aot_trap_message.argtypes = [ctypes.c_uint8, ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_size_t)]
     lib.wtime_aot_trap_message.restype = ctypes.c_int32
     trap = ctypes.c_uint8(0)
     inst = lib.wtime_aot_new(None, None, 0, ctypes.byref(trap))
@@ -60,10 +60,10 @@ def call_cdylib_i32_trap(lib_path: Path, export: str, arg: int, setup: list[tupl
         st = lib.wtime_aot_call_export(inst, b, len(b), arg & 0xFFFFFFFF, ctypes.byref(res), ctypes.byref(trap))
         msg = ""
         if st == 1 and trap.value:
-            text_ptr = ctypes.c_char_p()
+            text_ptr = ctypes.c_void_p()
             text_len = ctypes.c_size_t(0)
             if lib.wtime_aot_trap_message(trap.value, ctypes.byref(text_ptr), ctypes.byref(text_len)) == 0 and text_ptr.value:
-                msg = text_ptr.value[:text_len.value].decode("utf-8", errors="replace")
+                msg = ctypes.string_at(text_ptr.value, text_len.value).decode("utf-8", errors="replace")
         val = res.value & 0xFFFFFFFF
         if val >= 0x80000000:
             val -= 0x100000000
