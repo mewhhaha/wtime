@@ -557,6 +557,26 @@ def check_compact_initializers(aot: str, conf: str, tmp: Path) -> None:
             assert call_cdylib_i32(lib, "read", index) == (0, image[index])
 
 
+def check_global_snapshots(aot: str, conf: str, tmp: Path) -> None:
+    # Only the last snapshot reaches the addition. A later write to the global
+    # must leave that saved value intact, and local.tee still produces a value.
+    sizes = []
+    for copies in (1, 128):
+        saves = "global.get $g local.set $saved " * copies
+        wasm = encode(conf, tmp, f"snapshots-{copies}", f"""(module
+          (global $g (mut i32) (i32.const 37))
+          (func (export "_start") (result i32) (local $saved i32) (local $dead i32)
+            {saves}
+            i32.const 5 global.set $g
+            global.get $g local.tee $dead
+            local.get $saved i32.add))""")
+        exe = tmp / f"snapshots-{copies}"
+        run([aot, str(wasm), "--backend", "x64", "-o", str(exe)])
+        run([str(exe)], expect=42)
+        sizes.append(exe.stat().st_size)
+    assert sizes[0] == sizes[1], sizes
+
+
 def check_loop_carried_local(aot: str, conf: str, tmp: Path) -> None:
     wasm = encode(conf, tmp, "loop_carried", """(module (memory 1)
       (func (export "_start") (result i32) (local $i i32) (local $prev i32) (local $t i32)
@@ -1172,6 +1192,7 @@ def main() -> int:
         check_cold_call_args(aot, conf, tmp)
         check_named_calls(aot, conf, tmp)
         check_shared_lookups(aot, conf, tmp)
+        check_global_snapshots(aot, conf, tmp)
         check_loop_carried_local(aot, conf, tmp)
         check_backward_copies(aot, conf, tmp)
         check_compact_initializers(aot, conf, tmp)
