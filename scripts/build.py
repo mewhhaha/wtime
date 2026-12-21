@@ -426,7 +426,8 @@ def build_host(goosew: str, flags: list[str], entrypoint: str, *, linux: bool, a
         source = ROOT / "src" / entrypoint
         if ((apple_arm and entry.name == "c_api_linux.goose") or
                 (linux and not system_tls and entry.name in (
-                    "test_preview3_network.goose", "test_preview2_http.goose", "test_aggregate.goose",
+                    "test_preview3_network.goose", "test_preview2_http.goose",
+                    "test_preview2_concurrent.goose", "test_aggregate.goose",
                 ))):
             # Resolve the Store directly to bound goosew v2026.6-7's data stack
             # on the macOS ARM64 host and deep Linux test imports.
