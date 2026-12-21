@@ -20,9 +20,9 @@ All notable changes to `wtime` are documented in this file.
   `call_indirect` devirtualization (`2.6×`), and `ecs_kernel` loop hoisting.
 - Overhaul AArch64 standalone codegen with `memory32`/`memory64` guard-page BCE,
   backward-shared local trap trampolines, register-only fast returns, frameless
-  leaves, `X15` 6th local pinning, `LDUR`/`STUR`, and shared bulk copy/fill and
-  `--opt-size` stack-check helpers (`-30.7%` on `wtime-cli`, `-22.2%` on
-  `wtime-aot`, `1.26×` faster under QEMU).
+  leaves, `LDUR`/`STUR`, and shared bulk copy/fill and `--opt-size` stack-check
+  helpers (`-30.7%` on `wtime-cli`, `-22.2%` on `wtime-aot`, `1.26×` faster
+  under QEMU).
 - Emit single-`PT_LOAD` compact tiny x86-64 standalone ELFs (`-55.9%`), upgrade
   the pure-Goose LZMA1 encoder to an 8 MiB dictionary with probability-priced
   forward-DP optimal parsing (`--opt-size --compress`), and switch AArch64

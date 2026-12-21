@@ -553,9 +553,10 @@ fn a64_compile_one_body(
         if total_locs >= 1 { loc_reg[0] = 8; }
         if total_locs >= 2 { loc_reg[1] = 10; }
     } else if registers && !is_store && m.tags.len == 0 && !has_try && !has_tail_call && total_locs > 0 && loc_score.len == total_locs {
-        // Choose up to 6 (standalone) or 5 (cdylib) callee-saved registers for hot scalar locals.
+        // Choose up to 5 (standalone) or 4 (cdylib) callee-saved registers for hot scalar locals.
+        // Never pin X15: a64_host_return and a64_callback zero X15 unconditionally across transitive calls.
         let est_bytes = 16 + (total_locs as u32) * 16 + 80 + (if need_blk_slots { (body.maximum_nesting as u32) * 8 } else { 0 });
-        var pool: u32[6] = [11, 12, 13, 14, 15, 28];
+        var pool: u32[5] = [11, 12, 13, 14, 28];
         var pool_len: i64 = 0;
         let allow_x28 = !cdylib && a.platform_call < 0;
         let allow_x14 = est_bytes < 32000;
@@ -563,7 +564,6 @@ fn a64_compile_one_body(
         pool[pool_len] = 12; pool_len += 1;
         pool[pool_len] = 13; pool_len += 1;
         if allow_x14 { pool[pool_len] = 14; pool_len += 1; }
-        pool[pool_len] = 15; pool_len += 1;
         if allow_x28 { pool[pool_len] = 28; pool_len += 1; }
         let min_score: i64 = if small { 3 } else { 2 };
         for pi in 0..pool_len {

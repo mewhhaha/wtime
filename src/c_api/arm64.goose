@@ -176,7 +176,7 @@ fn arm_c_init(a: A64Asm&, m: const wdec::Module&, lib: const wdec::Module&, num:
     a64_mov_rr(a,true,21,22);
     if !a64_tables(a,m,fault,false) || !a64_init_memory(a,m,fault,false) { return false; }
     a64_bl(a,start);
-    a64_cmp(a,15,31,1,fault);
+    if m.tags.len > 0 { a64_cmp(a,15,31,1,fault); }
     a64_mov_rr(a,true,22,21);
     a64_str64_uoff(a,27,26,C_ARM_STACK);
     arm_c_context(a,true);
@@ -233,7 +233,7 @@ fn arm_c_release(a: A64Asm&) {
 
 // All public handles, values and counts cross the header as integer or
 // pointer arguments. Save the original registers before lazy startup.
-fn arm_c_wrapper(a: A64Asm&, argc: i64, result: bool, enter: i64, target: i64, leave: i64, fault: i64) {
+fn arm_c_wrapper(a: A64Asm&, argc: i64, result: bool, enter: i64, target: i64, leave: i64, fault: i64, exceptions: bool = true) {
     a64_frame(a,C_ARM_FRAME,true);
     for i in 12 { a64_str64_uoff(a,(19+i) as u32,31,(i*8) as u32); }
     for i in 8 { a64_emit(a,0xfd0053e8 + ((i as u32)<<10) + (i as u32)); } // str d8..d15
@@ -247,7 +247,7 @@ fn arm_c_wrapper(a: A64Asm&, argc: i64, result: bool, enter: i64, target: i64, l
         a64_push_x22(a,0);
     }
     a64_bl(a,target);
-    a64_cmp(a,15,31,1,fault);
+    if exceptions { a64_cmp(a,15,31,1,fault); }
     if result { a64_pop_x22(a,0); }
     else { a64_mov_imm64(a,0,0); }
     a64_b(a,leave);

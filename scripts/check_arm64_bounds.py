@@ -34,6 +34,33 @@ def main():
                             "--jobs", jobs, "-o", image], check=True)
             subprocess.run(["qemu-aarch64", image], check=True, timeout=10)
         assert (root / "long-0").read_bytes() == (root / "long-1").read_bytes()
+        # Preserve pinned locals across transitive guest calls to host imports (X15 is zeroed by a64_host_return).
+        (root / "host_pin.wat").write_text("""(module
+          (import "wasi_snapshot_preview1" "fd_write" (func $fd_write (param i32 i32 i32 i32) (result i32)))
+          (memory (export "memory") 1)
+          (func $poke (result i32)
+            i32.const 1 i32.const 0 i32.const 0 i32.const 64 call $fd_write)
+          (func (export "_start") (result i32)
+            (local $a i32) (local $b i32) (local $c i32) (local $d i32) (local $e i32) (local $f i32)
+            i32.const 10 local.set $a i32.const 20 local.set $b i32.const 30 local.set $c
+            i32.const 40 local.set $d i32.const 50 local.set $e i32.const 7 local.set $f
+            (loop $lp
+              local.get $a local.get $b i32.add local.set $a
+              local.get $b local.get $c i32.add local.set $b
+              local.get $c local.get $d i32.add local.set $c
+              local.get $d local.get $e i32.add local.set $d
+              local.get $e i32.const 1 i32.add local.set $e
+              call $poke drop
+              local.get $f i32.const 1 i32.sub local.tee $f br_if $lp)
+            local.get $a local.get $b i32.xor local.get $c i32.xor local.get $d i32.xor local.get $e i32.xor
+            i32.const 127 i32.and))""")
+        subprocess.run(["wat2wasm", root / "host_pin.wat", "-o", root / "host_pin.wasm"], check=True)
+        subprocess.run(["build/wtime-aot", root / "host_pin.wasm", "--backend", "aarch64", "-o", root / "host_pin"], check=True)
+        hp = subprocess.run(["qemu-aarch64", root / "host_pin"], capture_output=True, timeout=10)
+        a, b, c, d, e = 10, 20, 30, 40, 50
+        for _ in range(7):
+            a = (a + b) & 0xFFFFFFFF; b = (b + c) & 0xFFFFFFFF; c = (c + d) & 0xFFFFFFFF; d = (d + e) & 0xFFFFFFFF; e = (e + 1) & 0xFFFFFFFF
+        assert hp.returncode == ((a ^ b ^ c ^ d ^ e) & 127), (hp.returncode, hp.stderr)
     print(f"ARM64 trapped on all {len(cases)} out-of-bounds accesses")
 
 
