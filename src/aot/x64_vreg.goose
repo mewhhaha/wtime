@@ -7929,6 +7929,12 @@ fn vs_store_disp_idx(a: X64Asm&, vs: X64VState&, offsets: const i32[:], idx_v: V
         } else {
             let disp = vs_ldisp(vs, offsets, idx);
             if v.kind == VK_VLOCAL && v.local_idx == idx {
+                if (il & IL_BB_ONLY) == 0 {
+                    let t_idx = idx as i32;
+                    for ci in 0..vs.vcache_count {
+                        if vs.vcache_locals[ci] == t_idx { vs.vcache_bb_only[ci] = false; }
+                    }
+                }
                 if op == 0x22 { vs.stack.push(VVal { kind: VK_VLOCAL, local_idx: idx, .. }); }
             } else {
                 let sx, s_own = vs_vec_to_readonly(a, vs, offsets, v);
@@ -8094,7 +8100,8 @@ fn vs_store_disp_idx(a: X64Asm&, vs: X64VState&, offsets: const i32[:], idx_v: V
                 let disp = vs_ldisp(vs, offsets, idx);
                 let bb_only = (il & IL_BB_ONLY) != 0;
                 if self_set {
-                    // self-assign no-op
+                    // Promote a dirty BB-only cache entry when this self-assign is live past control flow.
+                    if !bb_only { vs_gpcache_flush_local(a, vs, offsets, idx); }
                 } else if v.kind == VK_F32 || v.kind == VK_F64 {
                     if v.kind == VK_F64 { x64_movsd_mr(a, RBP, disp, v.reg); }
                     else { x64_movss_mr(a, RBP, disp, v.reg); }
@@ -8216,6 +8223,7 @@ fn vs_store_disp_idx(a: X64Asm&, vs: X64VState&, offsets: const i32[:], idx_v: V
             let disp = vs_ldisp(vs, offsets, idx);
             let bb_only = (il & IL_BB_ONLY) != 0;
             if self_tee {
+                if !bb_only { vs_gpcache_flush_local(a, vs, offsets, idx); }
                 vs.stack.push(VVal { kind: VK_LOCAL, local_idx: idx, .. });
             } else if v.kind == VK_F32 || v.kind == VK_F64 {
                 if v.kind == VK_F64 { x64_movsd_mr(a, RBP, disp, v.reg); }

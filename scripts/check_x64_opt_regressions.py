@@ -920,6 +920,134 @@ def check_baseline_vreg(aot: str, conf: str, tmp: Path) -> None:
     run([str(eh_exe)])
 
 
+def check_bb_only_self_assign(aot: str, conf: str, wgoose: str, tmp: Path) -> None:
+    """Verify non-IL_BB_ONLY self-assignments promote dirty gp_cache/vcache entries before CF."""
+    # 1. Scalar self_set & self_tee: keep 9 hotter loop locals ($p0..$p7, $i) live across the
+    # whole function so $x/$y stay unpinned in gp_cache. Pre-seed stale addresses (256/288)
+    # before a CF boundary, write 512/544 (IL_BB_ONLY), establish bound_val=21 via memory.fill
+    # so IL_LAST_USE keeps VK_LOCAL, and promote via live self_set/self_tee across `if`.
+    # Check both x64 cdylib/ELF and wtime-goose (printing the value so a bug doesn't trap & replay).
+    scalar_body = """
+        (local $p0 i32) (local $p1 i32) (local $p2 i32) (local $p3 i32)
+        (local $p4 i32) (local $p5 i32) (local $p6 i32) (local $p7 i32)
+        (local $x i32) (local $y i32) (local $base i32) (local $i i32)
+        (block $done
+          (loop $lp
+            (br_if $done (i32.ge_u (local.get $i) (i32.const 8)))
+            (local.set $p0 (i32.add (local.get $p0) (i32.const 1)))
+            (local.set $p1 (i32.add (local.get $p1) (i32.const 2)))
+            (local.set $p2 (i32.add (local.get $p2) (i32.const 3)))
+            (local.set $p3 (i32.add (local.get $p3) (i32.const 4)))
+            (local.set $p4 (i32.add (local.get $p4) (i32.const 5)))
+            (local.set $p5 (i32.add (local.get $p5) (i32.const 6)))
+            (local.set $p6 (i32.add (local.get $p6) (i32.const 7)))
+            (local.set $p7 (i32.add (local.get $p7) (i32.const 8)))
+            (local.set $i (i32.add (local.get $i) (i32.const 1)))
+            (br $lp)))
+        (local.set $base (call $noop (i32.const 0)))
+        (local.set $x (i32.add (local.get $base) (i32.const 256)))
+        (local.set $y (i32.add (local.get $base) (i32.const 288)))
+        (if (local.get $flag)
+          (then
+            (i32.store8 (local.get $x) (i32.const 0xEE))
+            (i32.store8 (local.get $y) (i32.const 0xDD))))
+        ;; scalar self_set
+        (local.set $x (i32.add (local.get $base) (i32.const 512)))
+        (memory.fill (local.get $x) (i32.const 0x41) (i32.const 21))
+        (i32.store8 (local.get $x) (i32.const 0x42))
+        (local.set $x (local.get $x))
+        (if (local.get $flag) (then (i32.store (i32.const 64) (i32.const 1))))
+        (memory.copy (i32.const 768) (local.get $x) (i32.const 21))
+        ;; scalar self_tee
+        (local.set $y (i32.add (local.get $base) (i32.const 544)))
+        (memory.fill (local.get $y) (i32.const 0x51) (i32.const 21))
+        (i32.store8 (local.get $y) (i32.const 0x52))
+        (drop (local.tee $y (local.get $y)))
+        (if (local.get $flag) (then (i32.store (i32.const 68) (i32.const 2))))
+        (memory.copy (i32.const 800) (local.get $y) (i32.const 21))
+        (i32.add (i32.mul (i32.load8_u (i32.const 768)) (i32.const 256))
+          (i32.add (i32.load8_u (i32.const 800)) (i32.add (local.get $i)
+          (i32.add (local.get $p0) (i32.add (local.get $p1) (i32.add (local.get $p2)
+          (i32.add (local.get $p3) (i32.add (local.get $p4) (i32.add (local.get $p5)
+          (i32.add (local.get $p6) (local.get $p7)))))))))))"""
+    expected_scalar = 0x42 * 256 + 0x52 + 296
+    scalar_wat = f"""(module
+      (memory (export "memory") 1 2)
+      (func $noop (param i32) (result i32) (local.get 0))
+      (func $check (param $flag i32) (result i32) {scalar_body})
+      (func (export "run") (param i32) (result i32) (call $check (local.get 0)))
+      (func (export "_start")
+        (if (i32.ne (call $check (i32.const 1)) (i32.const {expected_scalar})) (then (unreachable)))))"""
+    scalar_wasm = encode(conf, tmp, "bb-only-self-assign-scalar", scalar_wat)
+    lib = tmp / "bb-only-self-assign-scalar.so"
+    run([aot, str(scalar_wasm), "--backend", "x64", "--cdylib", "-o", str(lib)])
+    assert call_cdylib_i32(lib, "run", 1) == (0, expected_scalar)
+    assert call_cdylib_i32(lib, "run", 0) == (0, expected_scalar)
+    for extra, tag in (([], "elf"), (["--guard-pages"], "guards")):
+        exe = tmp / f"bb-only-self-assign-scalar-{tag}.elf"
+        run([aot, str(scalar_wasm), "--backend", "x64", *extra, "-o", str(exe)])
+        run([str(exe)])
+
+    if Path(wgoose).is_file():
+        wg_wat = f"""(module
+          (import "goose" "print_i64" (func $print (param i64)))
+          (memory (export "memory") 1 2)
+          (func $noop (param i32) (result i32) (local.get 0))
+          (func (export "_start")
+            (local $flag i32)
+            (local.set $flag (call $noop (i32.const 1)))
+            (call $print (i64.extend_i32_u (block (result i32)
+              (call $check (local.get $flag))))))
+          (func $check (param $flag i32) (result i32) {scalar_body}))"""
+        wg_wasm = encode(conf, tmp, "bb-only-self-assign-wg", wg_wat)
+        res = subprocess.run([wgoose, str(wg_wasm)], input="", capture_output=True, text=True, timeout=60)
+        if res.returncode != 0 or res.stderr or res.stdout.strip() != str(expected_scalar):
+            raise AssertionError(
+                f"wtime-goose bb-only-self-assign failed (rc={res.returncode}): "
+                f"stdout={res.stdout!r} expected={expected_scalar!r} stderr={res.stderr!r}"
+            )
+
+    # 2. Vector v128 self_set & self_tee: cross enough calls so $vx/$vy stay unpinned in vcache
+    # (vcache_count=4), then promote IL_BB_ONLY vcache writes via live self_set/self_tee across `if`.
+    calls = "\n".join("        (drop (call $noop (i32.const 1)))" for _ in range(12))
+    v128_wat = f"""(module
+      (memory (export "memory") 1 2)
+      (func $noop (param i32) (result i32) (local.get 0))
+      (func $check (param $flag i32) (result i32)
+        (local $vx v128) (local $vy v128)
+        (local.set $vx (v128.const i64x2 0x1111111111111111 0x2222222222222222))
+        (local.set $vy (v128.const i64x2 0x3333333333333333 0x4444444444444444))
+        (if (local.get $flag)
+          (then
+{calls}
+            (v128.store (i32.const 128) (local.get $vx))
+            (v128.store (i32.const 144) (local.get $vy))))
+        (v128.store (i32.const 608) (v128.const i64x2 0x0123456789ABCDEF 0x0FEDCBA987654321))
+        (v128.store (i32.const 624) (v128.const i64x2 0x1020304050607080 0x0807060504030201))
+        (local.set $vx (v128.load (i32.const 608)))
+        (local.set $vx (local.get $vx))
+        (local.set $vy (v128.load (i32.const 624)))
+        (drop (local.tee $vy (local.get $vy)))
+        (if (local.get $flag)
+          (then
+{calls}))
+        (i32.add
+          (i32.eq (i32.wrap_i64 (i64x2.extract_lane 0 (local.get $vx))) (i32.const 0x89ABCDEF))
+          (i32.mul (i32.const 2) (i32.eq (i32.wrap_i64 (i64x2.extract_lane 0 (local.get $vy))) (i32.const 0x50607080)))))
+      (func (export "run") (param i32) (result i32) (call $check (local.get 0)))
+      (func (export "_start")
+        (if (i32.ne (call $check (i32.const 1)) (i32.const 3)) (then (unreachable)))))"""
+    v128_wasm = encode(conf, tmp, "bb-only-self-assign-v128", v128_wat)
+    vlib = tmp / "bb-only-self-assign-v128.so"
+    run([aot, str(v128_wasm), "--backend", "x64", "--cdylib", "-o", str(vlib)])
+    assert call_cdylib_i32(vlib, "run", 1) == (0, 3)
+    assert call_cdylib_i32(vlib, "run", 0) == (0, 3)
+    for extra, tag in (([], "elf"), (["--guard-pages"], "guards")):
+        exe = tmp / f"bb-only-self-assign-v128-{tag}.elf"
+        run([aot, str(v128_wasm), "--backend", "x64", *extra, "-o", str(exe)])
+        run([str(exe)])
+
+
 def main() -> int:
     build_dir = ROOT / "build"
     if len(sys.argv) > 1:
@@ -927,8 +1055,10 @@ def main() -> int:
     aot = str(build_dir / "wtime-aot")
     conf = str(build_dir / "wtime-conformance")
     cli = str(build_dir / "wtime-cli")
+    wgoose = str(build_dir / "wtime-goose")
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
+        check_bb_only_self_assign(aot, conf, wgoose, tmp)
         check_scalar_fp_and_sse2_fill(aot, conf, tmp)
         check_baseline_vreg(aot, conf, tmp)
         check_fused_if_locals(aot, conf, tmp)
@@ -943,7 +1073,7 @@ def main() -> int:
         check_byte_filter_fused(aot, conf, cli, tmp)
         check_gemm_and_heap(aot, conf, cli, tmp)
         check_ecs_and_dce_and_compress(aot, conf, cli, tmp)
-    print("x64 opt regressions passed (scalar_fp, sse2_fill, baseline_vreg, named calls, shared lookups, backward copies, compact initializers, switches, byte_hash, word_hash, fused_filter, gemm, heapsort, ecs, dce, compressed_elf)")
+    print("x64 opt regressions passed (bb_only_self_assign, scalar_fp, sse2_fill, baseline_vreg, named calls, shared lookups, backward copies, compact initializers, switches, byte_hash, word_hash, fused_filter, gemm, heapsort, ecs, dce, compressed_elf)")
     return 0
 
 
