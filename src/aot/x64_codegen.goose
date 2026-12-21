@@ -5286,6 +5286,7 @@ fn compile_x64_with_labels<Bind>(
     var direct_cli = a.platform_call >= 0;
     var store_host = false;
     var has_preopen = false;
+    var has_blob = false;
     for imp, i in m.imports {
         if imp.kind == wdec::ImportKindTag.Func || imp.kind == wdec::ImportKindTag.ExactFunc {
             if library {
@@ -5303,6 +5304,7 @@ fn compile_x64_with_labels<Bind>(
                 if name == "wt_cli_input" { direct_cli = true; }
                 if name == "wt_store_enter" { store_host = true; }
                 if name == "wt_preopen" { has_preopen = true; }
+                if name == "wt_blob_open" { has_blob = true; }
             }
             var stub_lbl = Bind(a,m,imp,trap_lbl,library_init,func_lbls);
             if stub_lbl < 0 {
@@ -5328,7 +5330,7 @@ fn compile_x64_with_labels<Bind>(
         a.free_r14 = true;
     }
 
-    let direct_goose = store_host && !has_preopen;
+    let direct_goose = store_host && has_blob && !has_preopen;
     return compile_x64_after_imports(a, m, cdylib, guards, embedding, library, pgo, out, direct_name, direct_code,
         spectre, debug_info, small, func_lbls, entry_lbl, worker, thread, exit_lbl, landing, stack_trap,
         too_large, limit_trap, trap_lbl, traps, allocation, library_init, sparse_host, direct_cli, store_host, direct_goose, roles, pblobs, session);
