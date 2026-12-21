@@ -1714,6 +1714,7 @@ fn x64_compile_func_body(
                                 let val = vs_pop_raw(a, v_st, offsets);
                                 let next_a = m.insns[after].a;
                                 if vs_is_v128_local(offsets, next_a) {
+                                    vs_vpair_materialize_if(a, v_st, offsets, next_a);
                                     v_st.stack.push(VVal { kind: VK_VLOCAL, local_idx: next_a, .. });
                                 } else {
                                     v_st.stack.push(VVal { kind: VK_LOCAL, local_idx: next_a, .. });
@@ -1787,6 +1788,7 @@ fn x64_compile_func_body(
                 continue;
             }
             if op == 0x02 && !controls && !v_st.save_heights {
+                if v_st.vpair_loc >= 0 { vs_vpair_materialize(a, v_st, offsets); }
                 if v_st.stack.len > 0 { vs_spill_prefix(a, v_st, offsets, v_st.stack.len); }
             } else {
                 let is_gf = op == 0x10 && (ins.a as i64) < guard_funcs.len && guard_funcs[ins.a].global_idx >= 0;
@@ -2022,6 +2024,9 @@ fn x64_compile_func_body(
                 a.cold_depth -= 1;
                 x64_bind(a, blk.end_lbl);
                 if ip == sums.exit_ip && v_st { float_sums_exit(a, v_st, offsets, sums); }
+                if v_st && vs_active && blk.cold_keep_vpair {
+                    vs_restore_cold_vpair(v_st, blk);
+                }
                 if v_st && vs_active && blk.restore_end_cache && !blk.save_height && !a.recording_layout {
                     vs_restore_block_cache(v_st, blk);
                 }

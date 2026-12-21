@@ -46,6 +46,7 @@ struct VVal {
     imm: u64 = 0,
     base_loc: i32 = -1,
     base_off: u32 = 0,
+    ubound: u32 = 0, // 0 = unknown; 1..0x7FFFFFFF = proven 0 <= (full 64-bit reg) <= ubound
 }
 
 struct GuardChainStep {
@@ -215,6 +216,11 @@ root struct X64VState {
     vcache_count: i32 = 0,
     vcache_next: i32 = 0,
     v_bb_only: bool[>..] = [],
+    // Basic-block deferred i64x2 scalar-pair local: vpair_lo/hi are always owned VK_REG (in live_mask) or VK_IMM.
+    vpair_loc: i32 = -1,
+    vpair_bb_only: bool = false,
+    vpair_lo: VVal = VVal {},
+    vpair_hi: VVal = VVal {},
     // Basic-block write-back GP scratch-reg local cache: gp_cache[r] = unpinned scalar local idx, or -1
     gp_cache: i32[16] = [-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1],
     gp_dirty: bool[16] = [false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false],
@@ -414,7 +420,377 @@ fn vs_gpcache_find(vs: const X64VState&, idx: u32, avoid_mask: u32 = 0) -> i32 {
     return -1;
 }
 
+fn vs_vpair_kill(vs: X64VState&) {
+    if vs.vpair_loc < 0 { return; }
+    if vs.vpair_lo.kind == VK_REG { vs_free_reg(vs, vs.vpair_lo.reg); }
+    if vs.vpair_hi.kind == VK_REG { vs_free_reg(vs, vs.vpair_hi.reg); }
+    vs.vpair_loc = -1;
+    vs.vpair_bb_only = false;
+}
+
+fn vs_vpair_kill_if(vs: X64VState&, idx: u32) {
+    if vs.vpair_loc == (idx as i32) { vs_vpair_kill(vs); }
+}
+
+// Materialize deferred i64x2 scalar pair into its true home (vlocal_reg, vcache, or [RBP+disp]).
+// Infallible: never allocates a GP reg, never spills vs.stack, never modifies EFLAGS.
+fn vs_vpair_materialize(a: X64Asm&, vs: X64VState&, offsets: const i32[:]) {
+    if vs.vpair_loc < 0 { return; }
+    let vid = vs.vpair_loc as u32;
+    let lo = vs.vpair_lo;
+    let hi = vs.vpair_hi;
+    let bbo = vs.vpair_bb_only;
+    vs.vpair_loc = -1;
+    vs.vpair_bb_only = false;
+    let xr = vs.vlocal_reg[vid];
+    if xr < 0 && vs.vcache_count == 0 {
+        let disp = vs_ldisp(vs, offsets, vid);
+        if lo.kind == VK_REG {
+            x64_mov_mr(a, true, RBP, disp, lo.reg);
+            vs_free_reg(vs, lo.reg);
+        } else if vs_fits_i32(lo.imm) {
+            x64_mov_mi32(a, true, RBP, disp, lo.imm as! i32);
+        } else {
+            x64_mov_mi32(a, false, RBP, disp, lo.imm as! i32);
+            x64_mov_mi32(a, false, RBP, disp + 4, (lo.imm >> 32) as! i32);
+        }
+        if hi.kind == VK_REG {
+            x64_mov_mr(a, true, RBP, disp + 8, hi.reg);
+            vs_free_reg(vs, hi.reg);
+        } else if vs_fits_i32(hi.imm) {
+            x64_mov_mi32(a, true, RBP, disp + 8, hi.imm as! i32);
+        } else {
+            x64_mov_mi32(a, false, RBP, disp + 8, hi.imm as! i32);
+            x64_mov_mi32(a, false, RBP, disp + 12, (hi.imm >> 32) as! i32);
+        }
+        return;
+    }
+    let dx: u8 = if xr >= 0 { xr as! u8 } else { vs_vcache_alloc(a, vs, offsets, vid, bbo) };
+    if lo.kind == VK_IMM && hi.kind == VK_IMM {
+        if lo.imm == 0 && hi.imm == 0 {
+            x64_sse_op(a, 0x66, 0xEF, dx, dx);
+        } else {
+            let ro = vs_add_v128_rodata(a, lo.imm, hi.imm);
+            x64_movdqu_rip(a, dx, ro);
+        }
+        return;
+    }
+    let tx = vs_find_free_xmm(vs, vs_reg_bit(dx));
+    if tx < 0 {
+        let disp = vs_ldisp(vs, offsets, vid);
+        if lo.kind == VK_REG {
+            x64_mov_mr(a, true, RBP, disp, lo.reg);
+            vs_free_reg(vs, lo.reg);
+        } else if vs_fits_i32(lo.imm) {
+            x64_mov_mi32(a, true, RBP, disp, lo.imm as! i32);
+        } else {
+            x64_mov_mi32(a, false, RBP, disp, lo.imm as! i32);
+            x64_mov_mi32(a, false, RBP, disp + 4, (lo.imm >> 32) as! i32);
+        }
+        if hi.kind == VK_REG {
+            x64_mov_mr(a, true, RBP, disp + 8, hi.reg);
+            vs_free_reg(vs, hi.reg);
+        } else if vs_fits_i32(hi.imm) {
+            x64_mov_mi32(a, true, RBP, disp + 8, hi.imm as! i32);
+        } else {
+            x64_mov_mi32(a, false, RBP, disp + 8, hi.imm as! i32);
+            x64_mov_mi32(a, false, RBP, disp + 12, (hi.imm >> 32) as! i32);
+        }
+        x64_movdqu_rm(a, dx, RBP, disp);
+        return;
+    }
+    if lo.kind == VK_REG {
+        x64_movq_xmm_gpr(a, dx, lo.reg);
+        vs_free_reg(vs, lo.reg);
+    } else if lo.imm == 0 {
+        x64_sse_op(a, 0x66, 0xEF, dx, dx);
+    } else {
+        x64_movsd_rip(a, dx, x64_add_u64_rodata(a, lo.imm));
+    }
+    let tmp_x = tx as! u8;
+    if hi.kind == VK_REG {
+        x64_movq_xmm_gpr(a, tmp_x, hi.reg);
+        vs_free_reg(vs, hi.reg);
+    } else if hi.imm == 0 {
+        x64_sse_op(a, 0x66, 0xEF, tmp_x, tmp_x);
+    } else {
+        x64_movsd_rip(a, tmp_x, x64_add_u64_rodata(a, hi.imm));
+    }
+    x64_sse_op(a, 0x66, 0x6C, dx, tmp_x); // punpcklqdq dx, tmp_x
+}
+
+fn vs_vpair_materialize_if(a: X64Asm&, vs: X64VState&, offsets: const i32[:], idx: u32) {
+    if vs.vpair_loc == (idx as i32) { vs_vpair_materialize(a, vs, offsets); }
+}
+
+// Check if `if` at `if_ip` is a pure cold terminating trap (no else, no nested CF, no v128 locals, ends with `unreachable`)
+// that `vs_start_if` will outline to the cold section, allowing deferred `vpair` to stay live across the fallthrough!
+fn vs_can_defer_vpair_across_if(
+    a: const X64Asm&,
+    vs: const X64VState&,
+    m: const wdec::Module&,
+    offsets: const i32[:],
+    if_ip: i64,
+    ins_end: i64,
+) -> bool {
+    if vs.vpair_loc < 0 || vs.stack.len != 0 || vs.in_hr || vs.save_heights || a.recording_layout { return false; }
+    if !a.cold_outlining || a.cold_depth != 0 { return false; }
+    // Ensure at least 2 free GP scratch regs remain so vs_emit_cmp_vvals cannot exhaust scratch regs while vpair is deferred.
+    var free_gp: i32 = 0;
+    let busy_gp = vs.live_mask | vs.pinned_mask;
+    for r in VS_SCRATCH_REGS {
+        if (busy_gp & vs_reg_bit(r)) == 0 { free_gp += 1; }
+    }
+    if free_gp < 2 { return false; }
+    if if_ip >= ins_end { return false; }
+    let i0 = m.insns[if_ip];
+    if i0.opcode != 0x04 || i0.imm_kind != wdec::IMM_BLOCK || (i0.u64_val as! i64) != -64 { return false; }
+    if vs_if_res_mode(vs, m, if_ip, ins_end, vs.in_hr) != 0 { return false; }
+    let lim = if if_ip + 64 < ins_end { if_ip + 64 } else { ins_end };
+    var p = if_ip + 1;
+    while p < lim {
+        let ins = m.insns[p];
+        let op = ins.opcode;
+        if op == 0x0B {
+            return p > if_ip + 1 && m.insns[p - 1].opcode == 0x00;
+        }
+        if op == 0x41 || op == 0x42 || op == 0x10 || op == 0x00 {
+            p += 1;
+            continue;
+        }
+        if (op == 0x20 || op == 0x21 || op == 0x22) && vs_is_scalar_local(offsets, ins.a) {
+            if op == 0x20 && vs.gp_const_dirty && vs_gpconst_find(vs, ins.a) >= 0 { return false; }
+            p += 1;
+            continue;
+        }
+        return false;
+    }
+    return false;
+}
+
+fn vs_restore_cold_vpair(vs: X64VState&, blk: const X64Block&) {
+    if !blk.cold_keep_vpair || blk.cold_vp_loc < 0 { return; }
+    vs.vpair_loc = blk.cold_vp_loc;
+    vs.vpair_bb_only = blk.cold_vp_bbo;
+    vs.vpair_lo = VVal { kind: blk.cold_vp_lo_kind, reg: blk.cold_vp_lo_reg, is64: true, imm: blk.cold_vp_lo_imm, .. };
+    vs.vpair_hi = VVal { kind: blk.cold_vp_hi_kind, reg: blk.cold_vp_hi_reg, is64: true, imm: blk.cold_vp_hi_imm, .. };
+    if vs.vpair_lo.kind == VK_REG { vs.live_mask |= vs_reg_bit(vs.vpair_lo.reg); }
+    if vs.vpair_hi.kind == VK_REG { vs.live_mask |= vs_reg_bit(vs.vpair_hi.reg); }
+}
+
+fn vs_emit_vpair_read_lane(a: X64Asm&, vs: X64VState&, offsets: const i32[:], vid: u32, lane: i32, dr: u8) {
+    if vs.vpair_loc == (vid as i32) {
+        let pr = if lane == 0 { vs.vpair_lo.reg } else { vs.vpair_hi.reg };
+        x64_mov_rr(a, true, dr, pr);
+        return;
+    }
+    let xr = vs.vlocal_reg[vid];
+    if xr >= 0 {
+        if lane == 0 { x64_movq_gpr_xmm(a, dr, xr as! u8); }
+        else { x64_pextrq(a, dr, xr as! u8, lane as! u8); }
+    } else {
+        let cx = vs_vcache_find(vs, vid);
+        if cx >= 0 {
+            if lane == 0 { x64_movq_gpr_xmm(a, dr, cx as! u8); }
+            else { x64_pextrq(a, dr, cx as! u8, lane as! u8); }
+        } else {
+            x64_mov_rm(a, true, dr, RBP, vs_ldisp(vs, offsets, vid) + lane * 8);
+        }
+    }
+}
+
+fn vs_emit_vpair_extract(a: X64Asm&, vs: X64VState&, offsets: const i32[:], vid: u32, lane: i32, is_last: bool) {
+    let picked = if lane == 0 { vs.vpair_lo } else { vs.vpair_hi };
+    let other = if lane == 0 { vs.vpair_hi } else { vs.vpair_lo };
+    if is_last {
+        if other.kind == VK_REG { vs_free_reg(vs, other.reg); }
+        vs.vpair_loc = -1;
+        vs.vpair_bb_only = false;
+        vs.stack.push(picked);
+        return;
+    }
+    if picked.kind == VK_IMM {
+        vs.stack.push(picked);
+        return;
+    }
+    let dst = vs_alloc_reg(a, vs, offsets);
+    vs_emit_vpair_read_lane(a, vs, offsets, vid, lane, dst);
+    vs.stack.push(VVal { kind: VK_REG, reg: dst, .. });
+}
+
+fn vs_emit_vpair_splat_def(
+    a: X64Asm&,
+    vs: X64VState&,
+    m: const wdec::Module&,
+    ip: i64,
+    offsets: const i32[:],
+    vid: u32,
+    is_tee_ext: bool,
+) -> i64 {
+    let p1 = m.insns[ip + 1];
+    let il3 = vs_insn_live(vs, ip + 3);
+    let src0 = vs_pop_raw(a, vs, offsets);
+    let src1 = if p1.opcode == 0x42 {
+        VVal { kind: VK_IMM, is64: true, imm: p1.u64_val, .. }
+    } else {
+        vs_scalar_local_vval(vs, p1.a)
+    };
+    if (il3 & IL_DEAD_DEF) != 0 {
+        vs_vpair_kill_if(vs, vid);
+        if is_tee_ext {
+            let ext_lane = m.insns[ip + 4].a as i32;
+            if ext_lane == 0 {
+                vs.stack.push(src0);
+            } else {
+                if src0.kind == VK_REG { vs_free_reg(vs, src0.reg); }
+                else if src0.kind == VK_F32 || src0.kind == VK_F64 { vs_free_xmm(vs, src0.reg); }
+                vs.stack.push(src1);
+            }
+            return ip + 5;
+        }
+        if src0.kind == VK_REG { vs_free_reg(vs, src0.reg); }
+        else if src0.kind == VK_F32 || src0.kind == VK_F64 { vs_free_xmm(vs, src0.reg); }
+        return ip + 4;
+    }
+    if vs.stack.len > 0 { vs_detach_vlocal(a, vs, offsets, vid); }
+    if vs.vpair_loc >= 0 {
+        if vs.vpair_loc == (vid as i32) { vs_vpair_kill(vs); }
+        else { vs_vpair_materialize(a, vs, offsets); }
+    }
+    var lo = VVal {};
+    if src0.kind == VK_IMM {
+        lo = VVal { kind: VK_IMM, is64: true, imm: src0.imm, .. };
+    } else if src0.kind == VK_REG {
+        vs_gpcache_evict_reg(a, vs, offsets, src0.reg);
+        lo = src0;
+    } else {
+        let lr0 = vs_vval_to_writable(a, vs, offsets, src0, true);
+        lo = VVal { kind: VK_REG, reg: lr0, .. };
+    }
+    let lo_mask = if lo.kind == VK_REG { vs_reg_bit(lo.reg) } else { 0 };
+    var hi = VVal {};
+    if src1.kind == VK_IMM {
+        hi = VVal { kind: VK_IMM, is64: true, imm: src1.imm, .. };
+    } else {
+        var stole_hi = false;
+        if p1.opcode == 0x20 && vs.local_reg[p1.a] < 0
+            && (vs_insn_live(vs, ip + 1) & IL_LAST_USE) != 0
+            && (p1.a as i64) < vs.bound_val.len && vs.bound_val[p1.a] == 0
+            && vs.single_def_ip[p1.a] < 0 && !vs_local_below(vs, p1.a, vs.stack.len) {
+            let cr = vs_gpcache_find(vs, p1.a, lo_mask);
+            if cr >= 0 {
+                let ur = cr as! u8;
+                if vs.gp_dirty[ur] && (vs.live_mask & vs_reg_bit(ur)) == 0 {
+                    vs.gp_cache[ur] = -1;
+                    vs.gp_dirty[ur] = false;
+                    vs.gp_zext32[ur] = false;
+                    vs.live_mask |= vs_reg_bit(ur);
+                    hi = VVal { kind: VK_REG, reg: ur, .. };
+                    stole_hi = true;
+                }
+            }
+        }
+        if !stole_hi {
+            let lr1 = vs_vval_to_writable(a, vs, offsets, src1, true, lo_mask);
+            hi = VVal { kind: VK_REG, reg: lr1, .. };
+        }
+    }
+    vs_vcache_kill(vs, vid);
+    vs.vpair_loc = vid as i32;
+    vs.vpair_bb_only = (il3 & IL_BB_ONLY) != 0;
+    vs.vpair_lo = lo;
+    vs.vpair_hi = hi;
+    if is_tee_ext {
+        let ext_lane = m.insns[ip + 4].a as i32;
+        let picked = if ext_lane == 0 { lo } else { hi };
+        if picked.kind == VK_IMM {
+            vs.stack.push(picked);
+        } else {
+            let dr = vs_alloc_reg(a, vs, offsets);
+            vs_emit_vpair_read_lane(a, vs, offsets, vid, ext_lane, dr);
+            vs.stack.push(VVal { kind: VK_REG, reg: dr, .. });
+        }
+        return ip + 5;
+    }
+    return ip + 4;
+}
+
+fn vs_try_fast_and_imm(
+    a: X64Asm&,
+    vs: X64VState&,
+    m: const wdec::Module&,
+    ip: i64,
+    ins_end: i64,
+    offsets: const i32[:],
+    w64: bool,
+    src_v: VVal,
+    mask: u64,
+) -> bool, i64 {
+    // 1. If 0 <= src <= ubound <= vs_bit_cover(ubound) and mask covers every bit of vs_bit_cover(ubound), AND is a no-op!
+    if src_v.kind == VK_REG && src_v.ubound > 0
+        && ((vs_bit_cover(src_v.ubound) as u64) & ~mask) == 0 {
+        vs.stack.push(src_v);
+        return true, ip + 1;
+    }
+    // 2. `x & 0xFF` or `x & 0xFFFF` -> single `movzx dst32, r8/r16/m8/m16` (zero-extends to full 64 bits!).
+    if (mask == 0xFF || mask == 0xFFFF) && (src_v.kind == VK_REG || src_v.kind == VK_LOCAL) {
+        let is16 = mask == 0xFFFF;
+        let ub_m: u32 = mask as! u32;
+        let pr_z, plid_z, ptee_z = vs_peek_pinned_dest(vs, m, ip + 1, ins_end, offsets);
+        if pr_z >= 0 {
+            let dr = pr_z as! u8;
+            if src_v.kind == VK_REG {
+                if is16 { x64_movzx_r16(a, dr, src_v.reg); } else { x64_movzx_r8(a, dr, src_v.reg); }
+                vs_free_reg(vs, src_v.reg);
+            } else {
+                let sr = vs.local_reg[src_v.local_idx];
+                if sr >= 0 {
+                    if is16 { x64_movzx_r16(a, dr, sr as! u8); } else { x64_movzx_r8(a, dr, sr as! u8); }
+                } else {
+                    let cr = vs_gpcache_find(vs, src_v.local_idx, 0);
+                    if cr >= 0 {
+                        if is16 { x64_movzx_r16(a, dr, cr as! u8); } else { x64_movzx_r8(a, dr, cr as! u8); }
+                    } else {
+                        let disp = vs_ldisp(vs, offsets, src_v.local_idx);
+                        if is16 { x64_load_disp16_zx(a, dr, RBP, disp); } else { x64_load_disp8_zx(a, dr, RBP, disp); }
+                    }
+                }
+            }
+            vs_bound_kill(vs, plid_z);
+            if ptee_z { vs.stack.push(VVal { kind: VK_LOCAL, local_idx: plid_z, .. }); }
+            return true, ip + 2;
+        }
+        if src_v.kind == VK_REG {
+            vs_gpcache_evict_reg(a, vs, offsets, src_v.reg);
+            if is16 { x64_movzx_r16(a, src_v.reg, src_v.reg); } else { x64_movzx_r8(a, src_v.reg, src_v.reg); }
+            vs.stack.push(VVal { kind: VK_REG, reg: src_v.reg, zext32: true, ubound: ub_m, .. });
+            return true, ip + 1;
+        }
+        let sr = vs.local_reg[src_v.local_idx];
+        if sr >= 0 {
+            let dst = vs_alloc_reg(a, vs, offsets, vs_reg_bit(sr as! u8));
+            if is16 { x64_movzx_r16(a, dst, sr as! u8); } else { x64_movzx_r8(a, dst, sr as! u8); }
+            vs.stack.push(VVal { kind: VK_REG, reg: dst, zext32: true, ubound: ub_m, .. });
+            return true, ip + 1;
+        }
+        let cr = vs_gpcache_find(vs, src_v.local_idx, 0);
+        if cr >= 0 {
+            let dst = vs_alloc_reg(a, vs, offsets, vs_reg_bit(cr as! u8));
+            if is16 { x64_movzx_r16(a, dst, cr as! u8); } else { x64_movzx_r8(a, dst, cr as! u8); }
+            vs.stack.push(VVal { kind: VK_REG, reg: dst, zext32: true, ubound: ub_m, .. });
+            return true, ip + 1;
+        }
+        let dst = vs_alloc_reg(a, vs, offsets);
+        let disp = vs_ldisp(vs, offsets, src_v.local_idx);
+        if is16 { x64_load_disp16_zx(a, dst, RBP, disp); } else { x64_load_disp8_zx(a, dst, RBP, disp); }
+        vs.stack.push(VVal { kind: VK_REG, reg: dst, zext32: true, ubound: ub_m, .. });
+        return true, ip + 1;
+    }
+    return false, ip;
+}
+
 fn vs_vcache_flush(a: X64Asm&, vs: X64VState&, offsets: const i32[:], at_cf: bool = false) {
+    if vs.vpair_loc >= 0 { vs_vpair_materialize(a, vs, offsets); }
     for i in 0..vs.vcache_count {
         if vs.vcache_dirty[i] && vs.vcache_locals[i] >= 0 {
             let lid = vs.vcache_locals[i];
@@ -431,6 +807,7 @@ fn vs_vcache_flush(a: X64Asm&, vs: X64VState&, offsets: const i32[:], at_cf: boo
 }
 
 fn vs_vcache_clear(vs: X64VState&) {
+    vs_vpair_kill(vs);
     for i in 0..vs.vcache_count {
         vs.vcache_locals[i] = -1;
         vs.vcache_dirty[i] = false;
@@ -694,6 +1071,7 @@ fn vs_restore_block_cache(vs: X64VState&, blk: const X64Block&) {
         let lid = blk.else_gpc[i];
         if lid >= 0 {
             let r = VS_SCRATCH_REGS[i];
+            if (vs.live_mask & vs_reg_bit(r)) != 0 { continue; }
             vs.gp_cache[r] = lid;
             vs.gp_dirty[r] = false;
             vs.gp_zext32[r] = false;
@@ -3335,6 +3713,8 @@ fn vs_init(
         rx -= 1;
     }
     vs.vcache_count = vc;
+    vs.vpair_loc = -1;
+    vs.vpair_bb_only = false;
 
     if vs.has_clobbers {
         for idx in vs.pinned_locals {
@@ -3544,6 +3924,18 @@ fn vs_alloc_reg(a: X64Asm&, vs: X64VState&, offsets: const i32[:], avoid_mask: u
         vs.live_mask |= vs_reg_bit(r);
         return r;
     }
+    if vs.vpair_loc >= 0
+        && ((vs.vpair_lo.kind == VK_REG && (avoid_mask & vs_reg_bit(vs.vpair_lo.reg)) == 0)
+            || (vs.vpair_hi.kind == VK_REG && (avoid_mask & vs_reg_bit(vs.vpair_hi.reg)) == 0)) {
+        vs_vpair_materialize(a, vs, offsets);
+        let f_vp = vs_find_free_reg(vs, avoid_mask);
+        if f_vp >= 0 {
+            let r = f_vp as! u8;
+            vs_gpcache_evict_reg(a, vs, offsets, r);
+            vs.live_mask |= vs_reg_bit(r);
+            return r;
+        }
+    }
     // Spill up to and including the bottom-most VK_REG not in avoid_mask
     var spill_idx: i64 = -1;
     for i in 0..vs.stack.len {
@@ -3577,6 +3969,22 @@ fn vs_alloc_dst_or_reuse(a: X64Asm&, vs: X64VState&, offsets: const i32[:], areg
 fn vs_evict_reg(a: X64Asm&, vs: X64VState&, offsets: const i32[:], r: u8, avoid_mask: u32 = 0) {
     let bit = vs_reg_bit(r);
     if (vs.live_mask & bit) == 0 { return; }
+    if vs.vpair_loc >= 0
+        && ((vs.vpair_lo.kind == VK_REG && vs.vpair_lo.reg == r)
+            || (vs.vpair_hi.kind == VK_REG && vs.vpair_hi.reg == r)) {
+        let alt = vs_find_free_reg(vs, avoid_mask | bit);
+        if alt >= 0 {
+            let nr = alt as! u8;
+            vs_gpcache_evict_reg(a, vs, offsets, nr);
+            x64_mov_rr(a, true, nr, r);
+            if vs.vpair_lo.kind == VK_REG && vs.vpair_lo.reg == r { vs.vpair_lo.reg = nr; }
+            if vs.vpair_hi.kind == VK_REG && vs.vpair_hi.reg == r { vs.vpair_hi.reg = nr; }
+            vs.live_mask = (vs.live_mask & ~bit) | vs_reg_bit(nr);
+        } else {
+            vs_vpair_materialize(a, vs, offsets);
+        }
+        return;
+    }
     for i in 0..vs.stack.len {
         if vs.stack[i].kind == VK_REG && vs.stack[i].reg == r {
             let alt = vs_find_free_reg(vs, avoid_mask | bit);
@@ -3904,6 +4312,7 @@ fn vs_load_vec_into(a: X64Asm&, vs: X64VState&, offsets: const i32[:], v: VVal, 
 fn vs_pinned_set_target(vs: const X64VState&, m: const wdec::Module&, next_ip: i64, ins_end: i64, offsets: const i32[:]) -> i8 {
     if next_ip >= ins_end || m.insns[next_ip].opcode != 0x21 { return -1; }
     let lid = m.insns[next_ip].a;
+    if (lid as i32) == vs.vpair_loc { return -1; }
     if !vs_is_v128_local(offsets, lid) || vs.vlocal_reg[lid] < 0 { return -1; }
     if vs_vlocal_below(vs, lid, vs.stack.len) { return -1; }
     return vs.vlocal_reg[lid];
@@ -5010,6 +5419,108 @@ fn vs_field_span(m: const wdec::Module&, ip: i64, end: i64, base: u32, first: u6
     return span;
 }
 
+fn vs_bit_cover(x: u32) -> u32 {
+    var v = x;
+    v |= v >> 1;
+    v |= v >> 2;
+    v |= v >> 4;
+    v |= v >> 8;
+    v |= v >> 16;
+    return v;
+}
+
+fn vs_vval_ub(v: VVal, w64: bool) -> bool, u32 {
+    if v.kind == VK_IMM {
+        let iv = if w64 { v.imm } else { v.imm & 0xFFFFFFFF };
+        if iv <= 0x7FFFFFFF { return true, iv as! u32; }
+        return false, 0;
+    }
+    if v.kind == VK_REG && v.ubound > 0 {
+        return true, v.ubound;
+    }
+    return false, 0;
+}
+
+fn vs_load_ubound(op: u16) -> u32 {
+    if op == 0x2D || op == 0x31 { return 255; }
+    if op == 0x2F || op == 0x33 { return 65535; }
+    return 0;
+}
+
+fn vs_is_gp_load(op: u16) -> bool {
+    return op == 0x28 || op == 0x29 || (op >= 0x2C && op <= 0x35);
+}
+
+fn vs_emit_gp_load_idx_d(a: X64Asm&, op: u16, fuse_sx: bool, dst: u8, base: u8, idx: u8, disp: i32, scale: u8 = 0) {
+    if fuse_sx { x64_load_idx32_sx64_d(a, dst, base, idx, disp, scale); }
+    else if op == 0x28 || op == 0x35 { x64_load_idx32_d(a, dst, base, idx, disp, scale); }
+    else if op == 0x29 { x64_load_idx64_d(a, dst, base, idx, disp, scale); }
+    else if op == 0x2C { x64_load_idx8_sx_d(a, false, dst, base, idx, disp, scale); }
+    else if op == 0x2D || op == 0x31 { x64_load_idx8_zx_d(a, dst, base, idx, disp, scale); }
+    else if op == 0x2E { x64_load_idx16_sx_d(a, false, dst, base, idx, disp, scale); }
+    else if op == 0x2F || op == 0x33 { x64_load_idx16_zx_d(a, dst, base, idx, disp, scale); }
+    else if op == 0x30 { x64_load_idx8_sx_d(a, true, dst, base, idx, disp, scale); }
+    else if op == 0x32 { x64_load_idx16_sx_d(a, true, dst, base, idx, disp, scale); }
+    else { x64_load_idx32_sx64_d(a, dst, base, idx, disp, scale); }
+}
+
+fn vs_alu_ubound(k: u16, w64: bool, lhs: VVal, rhs: VVal, alu_noop: bool) -> u32 {
+    if alu_noop {
+        if lhs.kind == VK_REG && lhs.ubound > 0 { return lhs.ubound; }
+        if rhs.kind == VK_REG && rhs.ubound > 0 { return rhs.ubound; }
+        return 0;
+    }
+    let lok, lu = vs_vval_ub(lhs, w64);
+    let rok, ru = vs_vval_ub(rhs, w64);
+    if k == 7 {
+        // Bitwise AND: bounded by min of any known upper bound (result is non-negative & <= bound).
+        if lok && rok { return if lu < ru { lu } else { ru }; }
+        if lok { return lu; }
+        if rok { return ru; }
+        return 0;
+    }
+    if k == 8 || k == 9 {
+        // Bitwise OR / XOR: if both operands are bounded <= 0x7FFFFFFF, result <= bit_cover(lu | ru).
+        if lok && rok { return vs_bit_cover(lu | ru); }
+        return 0;
+    }
+    if k == 0 {
+        if lok && rok {
+            let s: u64 = (lu as u64) + (ru as u64);
+            if s <= 0x7FFFFFFF { return s as! u32; }
+        }
+        return 0;
+    }
+    return 0;
+}
+
+fn vs_shift_ubound(k: u16, w64: bool, lhs: VVal, sh: u8) -> u32 {
+    let lok, lu = vs_vval_ub(lhs, w64);
+    if k == 12 {
+        // Logical right shift (shr_u).
+        if !w64 {
+            if sh >= 1 {
+                let top: u32 = if lok { lu } else { 0xFFFFFFFF };
+                return top >> (sh as u32);
+            }
+            return if lok && lhs.kind == VK_REG && lhs.zext32 { lu } else { 0 };
+        }
+        if lok {
+            return if sh < 32 { lu >> (sh as u32) } else { 0 };
+        }
+        if sh >= 33 {
+            return (0xFFFFFFFFFFFFFFFF >> (sh as u64)) as! u32;
+        }
+        return 0;
+    }
+    if k == 10 && lok && sh <= 30 {
+        if !w64 && sh == 0 && !(lhs.kind == VK_REG && lhs.zext32) { return 0; }
+        let s: u64 = (lu as u64) << (sh as u64);
+        if s <= 0x7FFFFFFF { return s as! u32; }
+    }
+    return 0;
+}
+
 // Subsuming memory-0 bounds check: skips check if implicit guard pages cover the access
 // or if a dominating check already proved headroom >= offset + width.
 fn vs_check_mem0_bounds(a: X64Asm&, vs: X64VState&, offsets: const i32[:],
@@ -5017,6 +5528,10 @@ fn vs_check_mem0_bounds(a: X64Asm&, vs: X64VState&, offsets: const i32[:],
     let sum = offset + width;
     if a.implicit_guards && can_fault && !memory64 && offset <= 0x7FFFFFFF && sum <= 0x7FFFFFFF { return; }
     let g64 = a.implicit_guards64 && can_fault && memory64 && offset <= MEM64_GUARD_TAIL && width <= MEM64_GUARD_TAIL - offset;
+    if memory64 && addr.kind == VK_REG && addr.ubound > 0 {
+        let max_end: u64 = (addr.ubound as u64) + sum;
+        if max_end >= sum && (max_end <= vs.min_mem0_bytes || (g64 && max_end <= MEM64_GUARD_TAIL)) { return; }
+    }
     if !vs.in_hr {
         if memory64 && addr.kind == VK_REG && addr.base_loc >= 0 {
             let b = addr.base_loc as u32;
@@ -5401,6 +5916,7 @@ fn vs_emit_cold_call(
     load_off: u64,
     ins_end: i64 = 0,
 ) -> i64 {
+    if vs.vpair_loc >= 0 { vs_vpair_materialize(a, vs, offsets); }
     let cold_lbl = x64_new_label(a);
     let resume_lbl = x64_new_label(a);
     let astart = cs.call_args.len as i32;
@@ -5445,6 +5961,7 @@ fn vs_emit_cold_call(
         if (n1.opcode == 0x21 || n1.opcode == 0x22)
             && vs_is_v128_local(offsets, n1.a) && !vs.local_forward[n1.a]
             && !vs_vlocal_below(vs, n1.a, vs.stack.len) {
+            vs_vpair_kill_if(vs, n1.a);
             let il_f = vs_insn_live(vs, end_ip + 1);
             let txr = vs.vlocal_reg[n1.a];
             if txr >= 0 {
@@ -5796,11 +6313,39 @@ fn vs_finish_cmp(
                     was_cold_if = true;
                 }
             }
+            let defer_vp = !was_cold_if && vs_can_defer_vpair_across_if(a, vs, m, offsets, nip, ins_end);
+            var sv_loc: i32 = -1;
+            var sv_bbo = false;
+            var sv_lo = VVal {};
+            var sv_hi = VVal {};
+            if defer_vp {
+                sv_loc = vs.vpair_loc;
+                sv_bbo = vs.vpair_bb_only;
+                sv_lo = vs.vpair_lo;
+                sv_hi = vs.vpair_hi;
+                vs.vpair_loc = -1;
+                vs.vpair_bb_only = false;
+            }
             if vs.stack.len > 0 { vs_spill_prefix(a, vs, offsets, vs.stack.len); }
             vs_vcache_flush(a, vs, offsets, !was_cold_if);
             vs_emit_cmp_vvals(a, vs, offsets, w64, lhs, rhs);
             vs_gpcache_flush(a, vs, offsets, !was_cold_if);
-            return vs_start_if(a, vs, m, blocks, nip, ins_end, vs.in_hr, cc);
+            let res_ip = vs_start_if(a, vs, m, blocks, nip, ins_end, vs.in_hr, cc);
+            if defer_vp {
+                if sv_lo.kind == VK_REG { vs_free_reg(vs, sv_lo.reg); }
+                if sv_hi.kind == VK_REG { vs_free_reg(vs, sv_hi.reg); }
+                let bidx = blocks.len - 1;
+                blocks[bidx].cold_keep_vpair = true;
+                blocks[bidx].cold_vp_loc = sv_loc;
+                blocks[bidx].cold_vp_bbo = sv_bbo;
+                blocks[bidx].cold_vp_lo_kind = sv_lo.kind;
+                blocks[bidx].cold_vp_lo_reg = sv_lo.reg;
+                blocks[bidx].cold_vp_lo_imm = sv_lo.imm;
+                blocks[bidx].cold_vp_hi_kind = sv_hi.kind;
+                blocks[bidx].cold_vp_hi_reg = sv_hi.reg;
+                blocks[bidx].cold_vp_hi_imm = sv_hi.imm;
+            }
+            return res_ip;
         }
         if blocks.len > 0 && ((next.opcode == 0x05 && blocks[blocks.len - 1].res_mode == 3)
             || (next.opcode == 0x0B && blocks[blocks.len - 1].res_mode == 4)) {
@@ -6232,6 +6777,7 @@ fn vs_step(
     if cs && op == 0x10 && vs.callee_saved_calls && vs.xmm_live_mask == 0
         && vs.flocal_pinned_mask == 0
         && (ins.a as i64) < guard_funcs.len && guard_funcs[ins.a].global_idx >= 0 {
+        if vs.vpair_loc >= 0 { vs_vpair_materialize(a, vs, offsets); }
         let gi = guard_funcs[ins.a];
         let arg1 = vs_pop_raw(a, vs, offsets);
         let m1 = if arg1.kind == VK_REG { vs_reg_bit(arg1.reg) } else { 0 };
@@ -6466,6 +7012,7 @@ fn vs_step(
             }
         }
         if n_on_rsp > 0 {
+            if vs.vpair_loc >= 0 { vs_vpair_materialize(a, vs, offsets); }
             // vs.stack is empty (and extra_s == 0); pop remaining args from [RSP] into target arg regs where free
             var rk = n_on_rsp - 1;
             while rk >= 0 {
@@ -6820,6 +7367,7 @@ fn vs_store_disp_idx(a: X64Asm&, vs: X64VState&, offsets: const i32[:], idx_v: V
                 }
             }
             if n_on_rsp > 0 {
+                vs_vpair_kill(vs);
                 var rk = n_on_rsp - 1;
                 while rk >= 0 {
                     if m.val_types[fty.start1 + rk].kind == wtype::ValKind.V128 {
@@ -6966,6 +7514,7 @@ fn vs_store_disp_idx(a: X64Asm&, vs: X64VState&, offsets: const i32[:], idx_v: V
                 }
                 let idx_is_const = idx_v.kind == VK_IMM;
                 let idx_const = if m.tables[0].ty.index_type == wtype::IndexType.I32 { idx_v.imm & 0xFFFFFFFF } else { idx_v.imm };
+                if vs.vpair_loc >= 0 { vs_vpair_materialize(a, vs, offsets); }
                 vs_gpcache_clear(vs);
                 if idx_is_const {
                     vs_place_fast_args(a, vs, offsets, s_args[..n], n, i32_m);
@@ -7161,6 +7710,8 @@ fn vs_store_disp_idx(a: X64Asm&, vs: X64VState&, offsets: const i32[:], idx_v: V
                     }
                 }
                 if n_on_rsp > 0 {
+                    if is_tail { vs_vpair_kill(vs); }
+                    else if vs.vpair_loc >= 0 { vs_vpair_materialize(a, vs, offsets); }
                     var rk = n_on_rsp - 1;
                     while rk >= 0 {
                         if m.val_types[fty.start1 + rk].kind == wtype::ValKind.V128 {
@@ -7307,6 +7858,7 @@ fn vs_store_disp_idx(a: X64Asm&, vs: X64VState&, offsets: const i32[:], idx_v: V
 
     // Fast-ABI early return (`0x0F return`): place result in RAX/XMM0 and jump to fast_epilogue_lbl!
     if op == 0x0F && vs.fast_ret_kind != 0 {
+        vs_vpair_kill(vs);
         vs_emit_fast_ret_val(a, vs, offsets, vs.fast_ret_kind, vs.fast_ret_i32);
         vs_vcache_clear(vs);
         vs_gpcache_clear(vs);
@@ -7320,6 +7872,7 @@ fn vs_store_disp_idx(a: X64Asm&, vs: X64VState&, offsets: const i32[:], idx_v: V
         let target = blocks[blocks.len - 1 - (ins.a as i64)];
         if !target.is_loop && target.res_mode != 0 && target.res_mode <= 2 {
             let rm = target.res_mode;
+            if vs.vpair_loc >= 0 { vs_vpair_materialize(a, vs, offsets); }
             vs_emit_fast_ret_val(a, vs, offsets, if rm == 1 { 2 } else { 3 });
             vs_vcache_flush(a, vs, offsets, true);
             vs_gpcache_flush(a, vs, offsets, true);
@@ -7357,6 +7910,7 @@ fn vs_store_disp_idx(a: X64Asm&, vs: X64VState&, offsets: const i32[:], idx_v: V
             if cown { vs_free_reg(vs, cr); }
             return true, vs_finish_sc_branch(a, vs, m, blocks, ip, ins_end, vs.in_hr, CC_NE);
         }
+        if vs.vpair_loc >= 0 { vs_vpair_materialize(a, vs, offsets); }
         vs_emit_fast_ret_val(a, vs, offsets, if rm == 1 { 2 } else { 3 });
         vs_vcache_flush(a, vs, offsets, true);
         x64_jmp(a, blocks[bidx].end_lbl);
@@ -7367,6 +7921,7 @@ fn vs_store_disp_idx(a: X64Asm&, vs: X64VState&, offsets: const i32[:], idx_v: V
         return true, ip + 1;
     }
     if op == 0x0B && blocks.len == 1 && vs.fast_ret_kind != 0 {
+        vs_vpair_kill(vs);
         let _ = blocks.pop();
         return true, ip + 1;
     }
@@ -7390,9 +7945,11 @@ fn vs_store_disp_idx(a: X64Asm&, vs: X64VState&, offsets: const i32[:], idx_v: V
             }
         }
         if !dead_fall {
+            if vs.vpair_loc >= 0 { vs_vpair_materialize(a, vs, offsets); }
             vs_emit_fast_ret_val(a, vs, offsets, if rm == 1 { 2 } else { 3 });
             vs_vcache_flush(a, vs, offsets, true);
         } else {
+            vs_vpair_kill(vs);
             vs.stack.clear();
             vs.live_mask = 0;
             vs.xmm_live_mask = 0;
@@ -7415,6 +7972,7 @@ fn vs_store_disp_idx(a: X64Asm&, vs: X64VState&, offsets: const i32[:], idx_v: V
 
     // block (0x02): no incoming control merge at entry, so keep gp_cache and write-back vcache alive!
     if op == 0x02 && !vs_block_saves_height(vs, ip) && !a.recording_layout {
+        if vs.vpair_loc >= 0 { vs_vpair_materialize(a, vs, offsets); }
         if vs.stack.len > 0 { vs_spill_prefix(a, vs, offsets, vs.stack.len); }
         let brm = vs_block_res_mode(vs, m, ip, ins_end);
         let el = x64_new_label(a);
@@ -7825,6 +8383,13 @@ fn vs_store_disp_idx(a: X64Asm&, vs: X64VState&, offsets: const i32[:], idx_v: V
         return true, ip + 1;
     }
 
+    // Deferred i64x2 scalar-pair local.get + i64x2.extract_lane 0/1 (zero XMM round-trip!)
+    if op == 0x20 && vs_is_v128_local(offsets, ins.a) && (ins.a as i32) == vs.vpair_loc
+        && ip + 1 < ins_end && m.insns[ip + 1].opcode == 0xFD1D {
+        vs_emit_vpair_extract(a, vs, offsets, ins.a, m.insns[ip + 1].a as i32, (vs_insn_live(vs, ip) & IL_LAST_USE) != 0);
+        return true, ip + 2;
+    }
+
     // Fused v128 local.get + i64x2.extract_lane 0/1 (when unpinned on stack; checks vcache first!)
     if op == 0x20 && vs_is_v128_local(offsets, ins.a) && vs.vlocal_reg[ins.a] < 0 && ip + 1 < ins_end
         && m.insns[ip + 1].opcode == 0xFD1D {
@@ -7874,6 +8439,7 @@ fn vs_store_disp_idx(a: X64Asm&, vs: X64VState&, offsets: const i32[:], idx_v: V
     if op >= 0x20 && op <= 0x22 && vs_is_v128_local(offsets, ins.a) {
         let idx = ins.a;
         if op == 0x20 {
+            vs_vpair_materialize_if(a, vs, offsets, idx);
             vs.stack.push(VVal { kind: VK_VLOCAL, local_idx: idx, .. });
             return true, ip + 1;
         }
@@ -7887,6 +8453,7 @@ fn vs_store_disp_idx(a: X64Asm&, vs: X64VState&, offsets: const i32[:], idx_v: V
                 let val = vs_pop_vec_raw(a, vs, offsets);
                 if op1 == 0x20 {
                     if vs_is_v128_local(offsets, ins1.a) {
+                        vs_vpair_materialize_if(a, vs, offsets, ins1.a);
                         vs.stack.push(VVal { kind: VK_VLOCAL, local_idx: ins1.a, .. });
                     } else {
                         vs.stack.push(VVal { kind: VK_LOCAL, local_idx: ins1.a, .. });
@@ -7902,6 +8469,7 @@ fn vs_store_disp_idx(a: X64Asm&, vs: X64VState&, offsets: const i32[:], idx_v: V
         }
         let il = vs_insn_live(vs, ip);
         if (il & IL_DEAD_DEF) != 0 {
+            vs_vpair_kill_if(vs, idx);
             if op == 0x21 {
                 let v = vs_pop_vec_raw(a, vs, offsets);
                 if v.kind == VK_XMM { vs_free_xmm(vs, v.reg); }
@@ -7910,6 +8478,7 @@ fn vs_store_disp_idx(a: X64Asm&, vs: X64VState&, offsets: const i32[:], idx_v: V
         }
         let v = vs_pop_vec_raw(a, vs, offsets);
         if vs.stack.len > 0 { vs_detach_vlocal(a, vs, offsets, idx); }
+        vs_vpair_kill_if(vs, idx);
         let xr = vs.vlocal_reg[idx];
         if xr >= 0 {
             let dx = xr as! u8;
@@ -7998,6 +8567,7 @@ fn vs_store_disp_idx(a: X64Asm&, vs: X64VState&, offsets: const i32[:], idx_v: V
                     let val = vs_pop_raw(a, vs, offsets);
                     if op1 == 0x20 {
                         if vs_is_v128_local(offsets, ins1.a) {
+                            vs_vpair_materialize_if(a, vs, offsets, ins1.a);
                             vs.stack.push(VVal { kind: VK_VLOCAL, local_idx: ins1.a, .. });
                         } else {
                             vs.stack.push(vs_scalar_local_vval(vs, ins1.a));
@@ -8961,7 +9531,8 @@ fn vs_store_disp_idx(a: X64Asm&, vs: X64VState&, offsets: const i32[:], idx_v: V
                     else if nop == 0x32 { x64_load_idx16_sx_d(a, true, dst, R12, areg, d); }
                     else { x64_load_idx32_sx64_d(a, dst, R12, areg, d); }
                     if aown && areg != dst { vs_free_reg(vs, areg); }
-                    vs.stack.push(VVal { kind: VK_REG, reg: dst, .. });
+                    let lub = vs_load_ubound(nop);
+                    vs.stack.push(VVal { kind: VK_REG, reg: dst, zext32: lub > 0, ubound: lub, .. });
                     return true, ip + (if fuse_sx { 3 } else { 2 });
                 }
             }
@@ -9056,7 +9627,8 @@ fn vs_store_disp_idx(a: X64Asm&, vs: X64VState&, offsets: const i32[:], idx_v: V
                         else if nop == 0x32 { x64_load_idx16_sx_d(a, true, dst, R12, breg, d); }
                         else { x64_load_idx32_sx64_d(a, dst, R12, breg, d); }
                         if bown && breg != dst { vs_free_reg(vs, breg); }
-                        vs.stack.push(VVal { kind: VK_REG, reg: dst, .. });
+                        let lub = vs_load_ubound(nop);
+                        vs.stack.push(VVal { kind: VK_REG, reg: dst, zext32: lub > 0, ubound: lub, .. });
                         return true, ip + (if fuse_sx { 3 } else { 2 });
                     }
                     if had_boff && can_fold {
@@ -9073,7 +9645,8 @@ fn vs_store_disp_idx(a: X64Asm&, vs: X64VState&, offsets: const i32[:], idx_v: V
                         else if nop == 0x32 { x64_load_idx16_sx_d(a, true, dst, R12, breg, d); }
                         else { x64_load_idx32_sx64_d(a, dst, R12, breg, d); }
                         if bown && breg != dst { vs_free_reg(vs, breg); }
-                        vs.stack.push(VVal { kind: VK_REG, reg: dst, .. });
+                        let lub = vs_load_ubound(nop);
+                        vs.stack.push(VVal { kind: VK_REG, reg: dst, zext32: lub > 0, ubound: lub, .. });
                         return true, ip + (if fuse_sx { 3 } else { 2 });
                     }
                     let areg = vs_alloc_dst_or_reuse(a, vs, offsets, breg, bown);
@@ -9098,7 +9671,8 @@ fn vs_store_disp_idx(a: X64Asm&, vs: X64VState&, offsets: const i32[:], idx_v: V
                     else if nop == 0x32 { x64_load_idx16_sx_d(a, true, areg, R12, areg, d); }
                     else { x64_load_idx32_sx64_d(a, areg, R12, areg, d); }
                     if bown && breg != areg { vs_free_reg(vs, breg); }
-                    vs.stack.push(VVal { kind: VK_REG, reg: areg, .. });
+                    let lub = vs_load_ubound(nop);
+                    vs.stack.push(VVal { kind: VK_REG, reg: areg, zext32: lub > 0, ubound: lub, .. });
                     return true, ip + (if fuse_sx { 3 } else { 2 });
                 }
             }
@@ -9156,6 +9730,7 @@ fn vs_store_disp_idx(a: X64Asm&, vs: X64VState&, offsets: const i32[:], idx_v: V
                             let tidx = n2.a;
                             if (il2 & IL_DEAD_DEF) == 0 {
                                 if vs.stack.len > 0 { vs_detach_vlocal(a, vs, offsets, tidx); }
+                                vs_vpair_kill_if(vs, tidx);
                                 let txr = vs.vlocal_reg[tidx];
                                 if txr >= 0 {
                                     x64_movdqu_idx_d(a, txr as! u8, R12, lreg, ld);
@@ -9253,6 +9828,69 @@ fn vs_store_disp_idx(a: X64Asm&, vs: X64VState&, offsets: const i32[:], idx_v: V
                 && (w64 || (ip + 1 < ins_end && (m.insns[ip + 1].opcode == 0x04 || m.insns[ip + 1].opcode == 0x0D || m.insns[ip + 1].opcode == 0x72 || m.insns[ip + 1].opcode == 0x45))) {
                 vs.stack.push(lhs);
                 return true, ip + 1;
+            }
+        }
+        // Redundant AND elimination (via bit-cover of proven ubound) + single-instruction movzx for & 0xFF / & 0xFFFF!
+        if k == 7 && (rhs.kind == VK_IMM || lhs.kind == VK_IMM) {
+            let imm_v = if rhs.kind == VK_IMM { rhs } else { lhs };
+            let src_v = if rhs.kind == VK_IMM { lhs } else { rhs };
+            let mask: u64 = if w64 { imm_v.imm } else { imm_v.imm & 0xFFFFFFFF };
+            let ok_and, nip_and = vs_try_fast_and_imm(a, vs, m, ip, ins_end, offsets, w64, src_v, mask);
+            if ok_and { return true, nip_and; }
+        }
+        // Fold static/bounded `const_base + bounded_idx` or `gslack_base + bounded_idx` into a single zero-check GP load!
+        if op == 0x7C && memory64 && !spectre && !vs.in_hr && ip + 1 < ins_end {
+            let next = m.insns[ip + 1];
+            let nop = next.opcode;
+            if vs_is_gp_load(nop) && next.b == 0 && next.u64_val <= 0x7FFFFFFF {
+                let lw = vs_scalar_load_width(nop);
+                let loff = next.u64_val;
+                // Case 1: const_base + bounded_idx (either operand order) -> single `[R12 + idx + eff_base]`!
+                let imm_lhs = lhs.kind == VK_IMM && rhs.kind == VK_REG && rhs.ubound > 0;
+                let imm_rhs = rhs.kind == VK_IMM && lhs.kind == VK_REG && lhs.ubound > 0;
+                if imm_lhs || imm_rhs {
+                    let base_imm = if imm_lhs { lhs.imm } else { rhs.imm };
+                    let idx_v = if imm_lhs { rhs } else { lhs };
+                    if base_imm <= 0x7FFFFFFF && base_imm + loff <= 0x7FFFFFFF {
+                        let eff_base = base_imm + loff;
+                        let max_end: u64 = eff_base + (idx_v.ubound as u64) + lw;
+                        if max_end >= eff_base && (max_end <= vs.min_mem0_bytes || (a.implicit_guards64 && max_end <= MEM64_GUARD_TAIL))
+                            && idx_v.reg != RSP && idx_v.reg != R12 {
+                            let fuse_sx = nop == 0x28 && ip + 2 < ins_end && m.insns[ip + 2].opcode == 0xAC;
+                            let dst = vs_alloc_dst_or_reuse(a, vs, offsets, idx_v.reg, true);
+                            vs_emit_gp_load_idx_d(a, nop, fuse_sx, dst, R12, idx_v.reg, eff_base as! i32, 0);
+                            if idx_v.reg != dst { vs_free_reg(vs, idx_v.reg); }
+                            let is_z32 = !fuse_sx && (nop == 0x28 || nop == 0x2C || nop == 0x2D || nop == 0x2E || nop == 0x2F || nop == 0x31 || nop == 0x33 || nop == 0x35);
+                            let lub = vs_load_ubound(nop);
+                            vs.stack.push(VVal { kind: VK_REG, reg: dst, zext32: is_z32 || lub > 0, ubound: lub, .. });
+                            return true, ip + (if fuse_sx { 3 } else { 2 });
+                        }
+                    }
+                }
+                // Case 2: gslack_base + bounded_idx (either operand order, implicit_guards64) -> `lea` + zero-check load!
+                let loc_lhs = a.implicit_guards64 && lhs.kind == VK_LOCAL && rhs.kind == VK_REG && rhs.ubound > 0;
+                let loc_rhs = a.implicit_guards64 && rhs.kind == VK_LOCAL && lhs.kind == VK_REG && lhs.ubound > 0;
+                if loc_lhs || loc_rhs {
+                    let base_v = if loc_lhs { lhs } else { rhs };
+                    let idx_v = if loc_lhs { rhs } else { lhs };
+                    let bs = vs_gslack_get(vs, base_v.local_idx);
+                    if bs >= 0 {
+                        let max_off: u64 = (bs as u64) + (idx_v.ubound as u64) + loff + lw;
+                        if max_off <= MEM64_GUARD_TAIL {
+                            let breg, bown = vs_vval_to_readonly(a, vs, offsets, base_v, true, vs_reg_bit(idx_v.reg));
+                            let fuse_sx = nop == 0x28 && ip + 2 < ins_end && m.insns[ip + 2].opcode == 0xAC;
+                            let dst = vs_alloc_dst_or_reuse(a, vs, offsets, idx_v.reg, true);
+                            x64_lea_sib_w(a, true, dst, breg, idx_v.reg);
+                            vs_emit_gp_load_idx_d(a, nop, fuse_sx, dst, R12, dst, loff as! i32, 0);
+                            if bown && breg != dst { vs_free_reg(vs, breg); }
+                            if idx_v.reg != dst { vs_free_reg(vs, idx_v.reg); }
+                            let is_z32 = !fuse_sx && (nop == 0x28 || nop == 0x2C || nop == 0x2D || nop == 0x2E || nop == 0x2F || nop == 0x31 || nop == 0x33 || nop == 0x35);
+                            let lub = vs_load_ubound(nop);
+                            vs.stack.push(VVal { kind: VK_REG, reg: dst, zext32: is_z32 || lub > 0, ubound: lub, .. });
+                            return true, ip + (if fuse_sx { 3 } else { 2 });
+                        }
+                    }
+                }
             }
         }
         // Standard add/sub/and/or/xor (with LEA fusion and direct-to-pinned-dest emission!)
@@ -9382,20 +10020,23 @@ fn vs_store_disp_idx(a: X64Asm&, vs: X64VState&, offsets: const i32[:], idx_v: V
             if (k == 0 || k == 7 || k == 8 || k == 9) && rhs.kind == VK_REG && lhs.kind != VK_REG {
                 vs_gpcache_evict_reg(a, vs, offsets, rhs.reg);
                 let alu_noop = lhs.kind == VK_IMM && (k == 0 || k == 8 || k == 9) && (lhs.imm as! i32) == 0;
+                let ub = vs_alu_ubound(k, w64, rhs, lhs, alu_noop);
                 vs_emit_alu_vval(a, vs, offsets, w64, k, rhs.reg, lhs);
-                vs.stack.push(VVal { kind: VK_REG, reg: rhs.reg, zext32: !w64 && (!alu_noop || rhs.zext32), .. });
+                vs.stack.push(VVal { kind: VK_REG, reg: rhs.reg, zext32: (!w64 && (!alu_noop || rhs.zext32)) || ub > 0, ubound: ub, .. });
                 return true, ip + 1;
             }
             let alu_noop = rhs.kind == VK_IMM && (k == 0 || k == 1 || k == 8 || k == 9) && (rhs.imm as! i32) == 0;
+            let ub = vs_alu_ubound(k, w64, lhs, rhs, alu_noop);
             let dst = vs_vval_to_writable(a, vs, offsets, lhs, w64, rm);
             vs_emit_alu_vval(a, vs, offsets, w64, k, dst, rhs);
             let track_bo = memory64 && op == 0x7C && lhs.kind == VK_LOCAL && rhs.kind == VK_IMM && rhs.imm <= 0x7FFFFFFF;
             vs.stack.push(VVal {
                 kind: VK_REG,
                 reg: dst,
-                zext32: !w64 && (!alu_noop || lhs.kind != VK_REG || lhs.zext32),
+                zext32: (!w64 && (!alu_noop || lhs.kind != VK_REG || lhs.zext32)) || ub > 0,
                 base_loc: if track_bo { lhs.local_idx as i32 } else { -1 },
                 base_off: if track_bo { rhs.imm as! u32 } else { 0 },
+                ubound: ub,
                 ..
             });
             return true, ip + 1;
@@ -9556,6 +10197,89 @@ fn vs_store_disp_idx(a: X64Asm&, vs: X64VState&, offsets: const i32[:], idx_v: V
                         }
                     }
                 }
+                // Fused static-table `const_base + (bounded_idx << 1|2|3)` + GP load -> single `[R12 + idx*scale + disp32]`!
+                if w64 && memory64 && !spectre && !vs.in_hr && k == 10 && sh >= 1 && sh <= 3
+                    && lhs.kind == VK_REG && lhs.ubound > 0 && lhs.reg != RSP && lhs.reg != R12 {
+                    // Pattern A: `const_base` on stack; `(idx << sh); i64.add; load`
+                    if ip + 2 < ins_end && m.insns[ip + 1].opcode == 0x7C
+                        && vs.stack.len >= 1 && vs.stack[vs.stack.len - 1].kind == VK_IMM {
+                        let next = m.insns[ip + 2];
+                        let nop = next.opcode;
+                        if vs_is_gp_load(nop) && next.b == 0 && next.u64_val <= 0x7FFFFFFF {
+                            let base_imm = vs.stack[vs.stack.len - 1].imm;
+                            let lw = vs_scalar_load_width(nop);
+                            let loff = next.u64_val;
+                            if base_imm <= 0x7FFFFFFF && base_imm + loff <= 0x7FFFFFFF {
+                                let eff_base = base_imm + loff;
+                                let max_idx: u64 = (lhs.ubound as u64) << (sh as u64);
+                                let max_end: u64 = eff_base + max_idx + lw;
+                                if max_end >= eff_base && (max_end <= vs.min_mem0_bytes || (a.implicit_guards64 && max_end <= MEM64_GUARD_TAIL)) {
+                                    let _ = vs.stack.pop();
+                                    let fuse_sx = nop == 0x28 && ip + 3 < ins_end && m.insns[ip + 3].opcode == 0xAC;
+                                    let dst = vs_alloc_dst_or_reuse(a, vs, offsets, lhs.reg, true);
+                                    vs_emit_gp_load_idx_d(a, nop, fuse_sx, dst, R12, lhs.reg, eff_base as! i32, sh);
+                                    if lhs.reg != dst { vs_free_reg(vs, lhs.reg); }
+                                    let is_z32 = !fuse_sx && (nop == 0x28 || nop == 0x2C || nop == 0x2D || nop == 0x2E || nop == 0x2F || nop == 0x31 || nop == 0x33 || nop == 0x35);
+                                    let lub = vs_load_ubound(nop);
+                                    vs.stack.push(VVal { kind: VK_REG, reg: dst, zext32: is_z32 || lub > 0, ubound: lub, .. });
+                                    return true, ip + (if fuse_sx { 4 } else { 3 });
+                                }
+                            }
+                        }
+                    }
+                    // Pattern B: `(idx << sh); i64.const base; i64.add; load`
+                    if ip + 3 < ins_end && m.insns[ip + 1].opcode == 0x42 && m.insns[ip + 2].opcode == 0x7C {
+                        let next = m.insns[ip + 3];
+                        let nop = next.opcode;
+                        if vs_is_gp_load(nop) && next.b == 0 && next.u64_val <= 0x7FFFFFFF {
+                            let base_imm = m.insns[ip + 1].u64_val;
+                            let lw = vs_scalar_load_width(nop);
+                            let loff = next.u64_val;
+                            if base_imm <= 0x7FFFFFFF && base_imm + loff <= 0x7FFFFFFF {
+                                let eff_base = base_imm + loff;
+                                let max_idx: u64 = (lhs.ubound as u64) << (sh as u64);
+                                let max_end: u64 = eff_base + max_idx + lw;
+                                if max_end >= eff_base && (max_end <= vs.min_mem0_bytes || (a.implicit_guards64 && max_end <= MEM64_GUARD_TAIL)) {
+                                    let fuse_sx = nop == 0x28 && ip + 4 < ins_end && m.insns[ip + 4].opcode == 0xAC;
+                                    let dst = vs_alloc_dst_or_reuse(a, vs, offsets, lhs.reg, true);
+                                    vs_emit_gp_load_idx_d(a, nop, fuse_sx, dst, R12, lhs.reg, eff_base as! i32, sh);
+                                    if lhs.reg != dst { vs_free_reg(vs, lhs.reg); }
+                                    let is_z32 = !fuse_sx && (nop == 0x28 || nop == 0x2C || nop == 0x2D || nop == 0x2E || nop == 0x2F || nop == 0x31 || nop == 0x33 || nop == 0x35);
+                                    let lub = vs_load_ubound(nop);
+                                    vs.stack.push(VVal { kind: VK_REG, reg: dst, zext32: is_z32 || lub > 0, ubound: lub, .. });
+                                    return true, ip + (if fuse_sx { 5 } else { 4 });
+                                }
+                            }
+                        }
+                    }
+                    // Pattern C: `gslack_base` on stack; `(idx << sh); i64.add; load` (implicit_guards64) -> `lea` + zero-check load!
+                    if a.implicit_guards64 && ip + 2 < ins_end && m.insns[ip + 1].opcode == 0x7C
+                        && vs.stack.len >= 1 && vs.stack[vs.stack.len - 1].kind == VK_LOCAL {
+                        let base_v = vs.stack[vs.stack.len - 1];
+                        let bs = vs_gslack_get(vs, base_v.local_idx);
+                        let next = m.insns[ip + 2];
+                        let nop = next.opcode;
+                        if bs >= 0 && vs_is_gp_load(nop) && next.b == 0 && next.u64_val <= 0x7FFFFFFF {
+                            let lw = vs_scalar_load_width(nop);
+                            let loff = next.u64_val;
+                            let max_off: u64 = (bs as u64) + ((lhs.ubound as u64) << (sh as u64)) + loff + lw;
+                            if max_off <= MEM64_GUARD_TAIL {
+                                let _ = vs.stack.pop();
+                                let breg, bown = vs_vval_to_readonly(a, vs, offsets, base_v, true, vs_reg_bit(lhs.reg));
+                                let fuse_sx = nop == 0x28 && ip + 3 < ins_end && m.insns[ip + 3].opcode == 0xAC;
+                                let dst = vs_alloc_dst_or_reuse(a, vs, offsets, lhs.reg, true);
+                                x64_lea_sib_scale_w(a, true, dst, breg, lhs.reg, sh);
+                                vs_emit_gp_load_idx_d(a, nop, fuse_sx, dst, R12, dst, loff as! i32, 0);
+                                if bown && breg != dst { vs_free_reg(vs, breg); }
+                                if lhs.reg != dst { vs_free_reg(vs, lhs.reg); }
+                                let is_z32 = !fuse_sx && (nop == 0x28 || nop == 0x2C || nop == 0x2D || nop == 0x2E || nop == 0x2F || nop == 0x31 || nop == 0x33 || nop == 0x35);
+                                let lub = vs_load_ubound(nop);
+                                vs.stack.push(VVal { kind: VK_REG, reg: dst, zext32: is_z32 || lub > 0, ubound: lub, .. });
+                                return true, ip + (if fuse_sx { 4 } else { 3 });
+                            }
+                        }
+                    }
+                }
                 // Fused `base + (idx << 1|2|3)` -> single-instruction `lea (%base, %idx, 2|4|8), %dst`!
                 if k == 10 && sh >= 1 && sh <= 3 && ip + 1 < ins_end
                     && m.insns[ip + 1].opcode == (if w64 { 0x7C } else { 0x6A })
@@ -9615,14 +10339,15 @@ fn vs_store_disp_idx(a: X64Asm&, vs: X64VState&, offsets: const i32[:], idx_v: V
                     if ptee_sh { vs.stack.push(VVal { kind: VK_LOCAL, local_idx: plid_sh, .. }); }
                     return true, ip + 2;
                 }
+                let ub = vs_shift_ubound(k, w64, lhs, sh);
                 let dst = vs_vval_to_writable(a, vs, offsets, lhs, w64);
                 if a.isa >= 3 && k >= 13 && sh != 0 {
                     x64_vex_rrr(a,3,3,w64,0xf0,dst,0,dst); // rorx
                     a.code.push(if sub == 1 { sh } else if w64 { 64-sh } else { 32-sh });
                 } else if sh != 0 { x64_shift_imm(a, w64, sub, dst, sh); }
                 let z32 = (!w64 && (sh != 0 || lhs.kind != VK_REG || lhs.zext32))
-                    || (w64 && k == 12 && sh >= 32);
-                vs.stack.push(VVal { kind: VK_REG, reg: dst, zext32: z32, .. });
+                    || (w64 && k == 12 && sh >= 32) || ub > 0;
+                vs.stack.push(VVal { kind: VK_REG, reg: dst, zext32: z32, ubound: ub, .. });
                 return true, ip + 1;
             }
             if a.isa >= 3 && k <= 12 {
@@ -10071,6 +10796,7 @@ fn vs_store_disp_idx(a: X64Asm&, vs: X64VState&, offsets: const i32[:], idx_v: V
                 }
             }
         }
+        if vs.vpair_loc >= 0 { vs_vpair_materialize(a, vs, offsets); }
         vs_gpcache_flush(a, vs, offsets, false);
         vs_gpconst_flush(a, vs, offsets, false);
         vs_gpcache_clear(vs);
@@ -10114,6 +10840,7 @@ fn vs_store_disp_idx(a: X64Asm&, vs: X64VState&, offsets: const i32[:], idx_v: V
                 }
             }
         }
+        if vs.vpair_loc >= 0 { vs_vpair_materialize(a, vs, offsets); }
         vs_gpcache_flush(a, vs, offsets, false);
         vs_gpconst_flush(a, vs, offsets, false);
         vs_gpcache_clear(vs);
@@ -10221,7 +10948,8 @@ fn vs_store_disp_idx(a: X64Asm&, vs: X64VState&, offsets: const i32[:], idx_v: V
                         if ptee_c { vs.stack.push(VVal { kind: VK_LOCAL, local_idx: plid_c, .. }); }
                         return true, ip + 2;
                     }
-                    vs.stack.push(VVal { kind: VK_REG, reg: dst, zext32: is_zext32, .. });
+                    let lub = vs_load_ubound(op);
+                    vs.stack.push(VVal { kind: VK_REG, reg: dst, zext32: is_zext32 || lub > 0, ubound: lub, .. });
                     return true, ip + 1;
                 }
             }
@@ -10287,7 +11015,8 @@ fn vs_store_disp_idx(a: X64Asm&, vs: X64VState&, offsets: const i32[:], idx_v: V
                 if ptee_l { vs.stack.push(VVal { kind: VK_LOCAL, local_idx: plid_l, .. }); }
                 return true, after_ip + 1;
             }
-            vs.stack.push(VVal { kind: VK_REG, reg: dst, zext32: is_zext32 && !fuse_sx, .. });
+            let lub = if fuse_sx { 0 } else { vs_load_ubound(op) };
+            vs.stack.push(VVal { kind: VK_REG, reg: dst, zext32: (is_zext32 && !fuse_sx) || lub > 0, ubound: lub, .. });
             return true, after_ip;
         }
     }
@@ -10486,7 +11215,8 @@ fn vs_store_disp_idx(a: X64Asm&, vs: X64VState&, offsets: const i32[:], idx_v: V
             }
             let r = vs_vval_to_writable(a, vs, offsets, v, false);
             if v.kind == VK_REG && r == v.reg { x64_mov_rr(a, false, r, r); }
-            vs.stack.push(VVal { kind: VK_REG, reg: r, zext32: true, .. });
+            let ub = if v.kind == VK_REG && v.ubound > 0 { v.ubound } else { 0 };
+            vs.stack.push(VVal { kind: VK_REG, reg: r, zext32: true, ubound: ub, .. });
             return true, ip + 1;
         }
         let pr_x, plid_x, ptee_x = vs_peek_pinned_dest(vs, m, ip + 1, ins_end, offsets);
@@ -10638,6 +11368,7 @@ fn vs_store_disp_idx(a: X64Asm&, vs: X64VState&, offsets: const i32[:], idx_v: V
                         let tidx = n1.a;
                         if (il1 & IL_DEAD_DEF) == 0 {
                             if vs.stack.len > 0 { vs_detach_vlocal(a, vs, offsets, tidx); }
+                            vs_vpair_kill_if(vs, tidx);
                             let txr = vs.vlocal_reg[tidx];
                             if txr >= 0 {
                                 x64_movdqu_idx_d(a, txr as! u8, base_reg, areg, off as! i32);
@@ -10733,6 +11464,17 @@ fn vs_store_disp_idx(a: X64Asm&, vs: X64VState&, offsets: const i32[:], idx_v: V
             if sub == 18 && ip + 2 < ins_end && m.insns[ip + 2].opcode == 0xFD1E && m.insns[ip + 2].a == 1 {
                 let p1 = m.insns[ip + 1];
                 if (p1.opcode == 0x20 && vs_is_scalar_local(offsets, p1.a)) || p1.opcode == 0x42 {
+                    // Deferred i64x2 scalar-pair fusion for slice creation (`local.tee + extract_lane` or `local.set`)!
+                    if ip + 3 < ins_end {
+                        let p3 = m.insns[ip + 3];
+                        let is_tee_ext = p3.opcode == 0x22 && vs_is_v128_local(offsets, p3.a) && !vs.local_forward[p3.a]
+                            && ip + 4 < ins_end && m.insns[ip + 4].opcode == 0xFD1D;
+                        let is_set_pair = p3.opcode == 0x21 && vs_is_v128_local(offsets, p3.a) && !vs.local_forward[p3.a]
+                            && ip + 4 < ins_end && m.insns[ip + 4].opcode >= 0x20 && (m.insns[ip + 4].opcode >> 8) != 0xFD;
+                        if is_tee_ext || is_set_pair {
+                            return true, vs_emit_vpair_splat_def(a, vs, m, ip, offsets, p3.a, is_tee_ext);
+                        }
+                    }
                     let src0 = vs_pop_raw(a, vs, offsets);
                     let dst_x = vs_alloc_xmm(a, vs, offsets);
                     if src0.kind == VK_IMM && src0.imm == 0 {
@@ -11302,6 +12044,7 @@ fn vs_store_disp_idx(a: X64Asm&, vs: X64VState&, offsets: const i32[:], idx_v: V
                     let dlid = m.insns[ip + 1].a;
                     if vs_is_v128_local(offsets, dlid) && vs.vlocal_reg[dlid] >= 0
                         && !vs_vlocal_below(vs, dlid, vs.stack.len) {
+                        vs_vpair_kill_if(vs, dlid);
                         let dx = vs.vlocal_reg[dlid] as! u8;
                         if lhs.kind == VK_VLOCAL && lhs.local_idx == dlid {
                             let rx, rown = vs_vec_to_readonly(a, vs, offsets, rhs, vs_reg_bit(dx));
@@ -11399,6 +12142,7 @@ fn vs_store_disp_idx(a: X64Asm&, vs: X64VState&, offsets: const i32[:], idx_v: V
                 let dst_lid = m.insns[ip + 1].a;
                 if vs_is_v128_local(offsets, dst_lid) && vs.vlocal_reg[dst_lid] >= 0
                     && !vs_vlocal_below(vs, dst_lid, vs.stack.len) {
+                    vs_vpair_kill_if(vs, dst_lid);
                     let dx = vs.vlocal_reg[dst_lid] as! u8;
                     if a.isa >= 3 {
                         let lx, lown = vs_vec_to_readonly(a, vs, offsets, lhs, rm);
@@ -11591,6 +12335,7 @@ fn vs_emit_hr_load(
         if dst_vlocal >= 0 {
             let tidx = dst_vlocal as u32;
             if vs.stack.len > 0 { vs_detach_vlocal(a, vs, offsets, tidx); }
+            vs_vpair_kill_if(vs, tidx);
             let txr = vs.vlocal_reg[tidx] as! u8;
             x64_movdqu_idx_d(a, txr, base_reg, areg, disp);
             vs_free_reg(vs, base_reg);

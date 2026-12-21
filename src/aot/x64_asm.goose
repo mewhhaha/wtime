@@ -77,6 +77,15 @@ struct X64Block {
     cold_code_start: i64 = 0,
     cold_fx_start: i64 = 0,
     cold_lbl_start: i64 = 0,
+    cold_keep_vpair: bool = false,
+    cold_vp_loc: i32 = -1,
+    cold_vp_bbo: bool = false,
+    cold_vp_lo_kind: u8 = 0,
+    cold_vp_lo_reg: u8 = 0,
+    cold_vp_lo_imm: u64 = 0,
+    cold_vp_hi_kind: u8 = 0,
+    cold_vp_hi_reg: u8 = 0,
+    cold_vp_hi_imm: u64 = 0,
     is_switch_case: bool = false,
 }
 
@@ -645,47 +654,47 @@ fn x64_store_idx8(a: X64Asm&, base: u8, idx: u8, src: u8) {
     x64_modrm_sib(a, src, base, idx);
 }
 
-// Indexed memory loads/stores [base + idx + disp]
-fn x64_load_idx64_d(a: X64Asm&, dst: u8, base: u8, idx: u8, disp: i32) {
+// Indexed memory loads/stores [base + idx * (1 << scale) + disp]
+fn x64_load_idx64_d(a: X64Asm&, dst: u8, base: u8, idx: u8, disp: i32, scale: u8 = 0) {
     x64_rex(a, true, dst, idx, base);
     a.code.push(0x8B);
-    x64_modrm_sib_disp(a, dst, base, idx, disp);
+    x64_modrm_sib_disp(a, dst, base, idx, disp, scale);
 }
 
-fn x64_load_idx32_d(a: X64Asm&, dst: u8, base: u8, idx: u8, disp: i32) {
+fn x64_load_idx32_d(a: X64Asm&, dst: u8, base: u8, idx: u8, disp: i32, scale: u8 = 0) {
     x64_rex(a, false, dst, idx, base);
     a.code.push(0x8B);
-    x64_modrm_sib_disp(a, dst, base, idx, disp);
+    x64_modrm_sib_disp(a, dst, base, idx, disp, scale);
 }
 
-fn x64_load_idx16_zx_d(a: X64Asm&, dst: u8, base: u8, idx: u8, disp: i32) {
+fn x64_load_idx16_zx_d(a: X64Asm&, dst: u8, base: u8, idx: u8, disp: i32, scale: u8 = 0) {
     x64_rex(a, false, dst, idx, base);
     a.code.push(0x0F); a.code.push(0xB7);
-    x64_modrm_sib_disp(a, dst, base, idx, disp);
+    x64_modrm_sib_disp(a, dst, base, idx, disp, scale);
 }
 
-fn x64_load_idx16_sx_d(a: X64Asm&, w64: bool, dst: u8, base: u8, idx: u8, disp: i32) {
+fn x64_load_idx16_sx_d(a: X64Asm&, w64: bool, dst: u8, base: u8, idx: u8, disp: i32, scale: u8 = 0) {
     x64_rex(a, w64, dst, idx, base);
     a.code.push(0x0F); a.code.push(0xBF);
-    x64_modrm_sib_disp(a, dst, base, idx, disp);
+    x64_modrm_sib_disp(a, dst, base, idx, disp, scale);
 }
 
-fn x64_load_idx8_zx_d(a: X64Asm&, dst: u8, base: u8, idx: u8, disp: i32) {
+fn x64_load_idx8_zx_d(a: X64Asm&, dst: u8, base: u8, idx: u8, disp: i32, scale: u8 = 0) {
     x64_rex(a, false, dst, idx, base);
     a.code.push(0x0F); a.code.push(0xB6);
-    x64_modrm_sib_disp(a, dst, base, idx, disp);
+    x64_modrm_sib_disp(a, dst, base, idx, disp, scale);
 }
 
-fn x64_load_idx8_sx_d(a: X64Asm&, w64: bool, dst: u8, base: u8, idx: u8, disp: i32) {
+fn x64_load_idx8_sx_d(a: X64Asm&, w64: bool, dst: u8, base: u8, idx: u8, disp: i32, scale: u8 = 0) {
     x64_rex(a, w64, dst, idx, base);
     a.code.push(0x0F); a.code.push(0xBE);
-    x64_modrm_sib_disp(a, dst, base, idx, disp);
+    x64_modrm_sib_disp(a, dst, base, idx, disp, scale);
 }
 
-fn x64_load_idx32_sx64_d(a: X64Asm&, dst: u8, base: u8, idx: u8, disp: i32) {
+fn x64_load_idx32_sx64_d(a: X64Asm&, dst: u8, base: u8, idx: u8, disp: i32, scale: u8 = 0) {
     x64_rex(a, true, dst, idx, base);
     a.code.push(0x63);
-    x64_modrm_sib_disp(a, dst, base, idx, disp);
+    x64_modrm_sib_disp(a, dst, base, idx, disp, scale);
 }
 
 fn x64_store_idx64_d(a: X64Asm&, base: u8, idx: u8, src: u8, disp: i32) {
@@ -1052,6 +1061,12 @@ fn x64_setcc(a: X64Asm&, cc: u8, dst: u8) {
 fn x64_movzx_r8(a: X64Asm&, dst: u8, src: u8) {
     x64_rex_byte(a, false, dst, 0, src);
     a.code.push(0x0F); a.code.push(0xB6);
+    x64_modrm_reg(a, dst, src);
+}
+
+fn x64_movzx_r16(a: X64Asm&, dst: u8, src: u8) {
+    x64_rex(a, false, dst, 0, src);
+    a.code.push(0x0F); a.code.push(0xB7);
     x64_modrm_reg(a, dst, src);
 }
 
