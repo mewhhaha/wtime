@@ -2132,6 +2132,7 @@ fn vs_init(
     fast_ret_kind: u8 = 0,
     isa: i32 = 2,
     vol_r10_rsi: bool = false,
+    baseline: bool = false,
 ) {
     vs.active = true;
     vs.allow_cold_calls = allow_cold_traps;
@@ -2156,29 +2157,31 @@ fn vs_init(
     vs.local_two_use.resize(total_locs, false);
     vs.local_needs_zero.resize(total_locs, false);
     vs.param_used.resize(nparams, false);
-    vs.param_bb_only.resize(nparams, false);
     vs.param_needs_home.resize(nparams, false);
     vs.vlocal_reg.resize(total_locs, -1);
-    vs.flocal_reg.resize(total_locs, -1);
-    vs.flocal_is64.resize(total_locs, false);
     vs.flocal_pinned_mask = 0;
-    vs.v_bb_only.resize(total_locs, false);
     vs.single_def_ip.resize(total_locs, -1);
     vs.bound_val.resize(total_locs, 0);
     vs.gslack.resize(total_locs, -1);
     vs.bound_alias.resize(total_locs, -1);
 
     var is_float_loc: bool[>..] = [];
-    is_float_loc.resize(total_locs, false);
-    for i in 0..total_locs {
-        let vt = if i < nparams { m.val_types[init_ty.start1 + i] }
-            else { m.local_types[init_body.locals_start + i - nparams] };
-        if vt.kind == wtype::ValKind.F32 {
-            is_float_loc[i] = true;
-            vs.flocal_is64[i] = false;
-        } else if vt.kind == wtype::ValKind.F64 {
-            is_float_loc[i] = true;
-            vs.flocal_is64[i] = true;
+    if !baseline {
+        vs.param_bb_only.resize(nparams, false);
+        vs.flocal_reg.resize(total_locs, -1);
+        vs.flocal_is64.resize(total_locs, false);
+        vs.v_bb_only.resize(total_locs, false);
+        is_float_loc.resize(total_locs, false);
+        for i in 0..total_locs {
+            let vt = if i < nparams { m.val_types[init_ty.start1 + i] }
+                else { m.local_types[init_body.locals_start + i - nparams] };
+            if vt.kind == wtype::ValKind.F32 {
+                is_float_loc[i] = true;
+                vs.flocal_is64[i] = false;
+            } else if vt.kind == wtype::ValKind.F64 {
+                is_float_loc[i] = true;
+                vs.flocal_is64[i] = true;
+            }
         }
     }
 
@@ -2236,8 +2239,8 @@ fn vs_init(
         if op == 0x02 || op == 0x1F {
             block_kind.push(0);
             scope_marks.push(def_log.len);
-            if op == 0x1F { has_try = true; has_any_call = true; vol_clob_ips.push(ip); f_kind.push(3); f_lid.push(ip); }
-            else { f_kind.push(0); f_lid.push(-1); }
+            if op == 0x1F { has_try = true; has_any_call = true; if !baseline { vol_clob_ips.push(ip); f_kind.push(3); f_lid.push(ip); } }
+            else if !baseline { f_kind.push(0); f_lid.push(-1); }
         } else if op == 0x04 {
             if loop_depth > 0 {
                 block_kind.push(2);
@@ -2247,23 +2250,27 @@ fn vs_init(
                 outer_if_depth += 1;
             }
             scope_marks.push(def_log.len);
-            var fk: u8 = 2;
-            if use_cold_calls {
-                let ck, _, _, _, _, _ = vs_match_cold_call(m, offsets, fast_lbls, ip, body_end);
-                if ck != 0 { fk = 4; }
+            if !baseline {
+                var fk: u8 = 2;
+                if use_cold_calls {
+                    let ck, _, _, _, _, _ = vs_match_cold_call(m, offsets, fast_lbls, ip, body_end);
+                    if ck != 0 { fk = 4; }
+                }
+                f_kind.push(fk);
+                f_lid.push(-1);
             }
-            f_kind.push(fk);
-            f_lid.push(-1);
         } else if op == 0x03 {
             block_kind.push(1);
             loop_depth += 1;
             loop_stack.push(ip);
-            loop_id_stack.push(nloops);
-            loop_start_by_id.push(ip);
-            loop_end_by_id.push(ip);
+            if !baseline {
+                loop_id_stack.push(nloops);
+                loop_start_by_id.push(ip);
+                loop_end_by_id.push(ip);
+                f_kind.push(1);
+                f_lid.push(nloops);
+            }
             scope_marks.push(def_log.len);
-            f_kind.push(1);
-            f_lid.push(nloops);
             nloops += 1;
         } else if op == 0x05 {
             if scope_marks.len > 0 {
@@ -2273,7 +2280,7 @@ fn vs_init(
                 }
             }
         } else if op == 0x0B {
-            if f_kind.len > 0 {
+            if !baseline && f_kind.len > 0 {
                 end_kinds.push(f_kind.pop());
                 end_lids.push(f_lid.pop());
             }
@@ -2284,8 +2291,10 @@ fn vs_init(
                     if loop_stack.len > 0 {
                         loop_starts.push(loop_stack.pop());
                         loop_ends.push(ip);
-                        let lid_pop = loop_id_stack.pop();
-                        loop_end_by_id[lid_pop] = ip;
+                        if !baseline {
+                            let lid_pop = loop_id_stack.pop();
+                            loop_end_by_id[lid_pop] = ip;
+                        }
                     }
                 } else if k == 2 { if_in_loop -= 1; }
                 else if k == 3 { outer_if_depth -= 1; }
@@ -2337,13 +2346,13 @@ fn vs_init(
             if op == 0x10 || op == 0x11 || op == 0x12 || op == 0x13 || op == 0x14 || op == 0x15
                 || op == 0x08 || op == 0x0A {
                 has_any_call = true;
-                vol_clob_ips.push(ip);
-            } else if op == 0x0E || op == 0x3F || op == 0x40 || op == 0x25 || op == 0x26
+                if !baseline { vol_clob_ips.push(ip); }
+            } else if !baseline && (op == 0x0E || op == 0x3F || op == 0x40 || op == 0x25 || op == 0x26
                 || op >= 0xFA00 || op == 0xB5 || op == 0xBA
                 || op == 0x96 || op == 0x97 || op == 0xA4 || op == 0xA5
                 || (op >= 0xAE && op <= 0xB1)
                 || (isa < 2 && ((op >= 0x8D && op <= 0x90) || (op >= 0x9B && op <= 0x9E)))
-                || ((ins.imm_kind == wdec::IMM_MEMARG || ins.imm_kind == wdec::IMM_MEMLANE) && ins.b != 0) {
+                || ((ins.imm_kind == wdec::IMM_MEMARG || ins.imm_kind == wdec::IMM_MEMLANE) && ins.b != 0)) {
                 vol_clob_ips.push(ip);
             }
             if op == 0x23 || op == 0x24 { uses_r14 = true; }
@@ -2362,7 +2371,7 @@ fn vs_init(
                 clobber_count += 1;
                 gp_clobber_ips.push(ip);
             }
-            if vs_clobbers_xmm(ins, isa) {
+            if !baseline && vs_clobbers_xmm(ins, isa) {
                 let eff = if if_in_loop > 0 {
                     if loop_depth > if_in_loop { loop_depth - if_in_loop } else { 1 }
                 } else { loop_depth };
@@ -2405,8 +2414,10 @@ fn vs_init(
     var v_crosses: bool[>..] = [];
     var gp_vol_crosses: bool[>..] = [];
     var gp_r10_crosses: bool[>..] = [];
-    gp_vol_crosses.resize(total_locs, false);
-    gp_r10_crosses.resize(total_locs, false);
+    if !baseline {
+        gp_vol_crosses.resize(total_locs, false);
+        gp_r10_crosses.resize(total_locs, false);
+    }
     if has_try {
         vs.save_heights = true;
     }
@@ -2416,7 +2427,7 @@ fn vs_init(
     //   3. Exact `gp_vol_crosses` + `gp_r10_crosses` -> exact volatile GP pinning across calls/bulk ops
     //   4. Per-instruction `insn_liveness` (`IL_DEAD_DEF`, `IL_BB_ONLY`, `IL_LAST_USE`) ->
     //      eliminates dead & BB-only scalar/v128 stores to [RBP] via write-back caching!
-    {
+    if !baseline {
         v_crosses.resize(total_locs, false);
         var u_slot: i32[>..] = [];
         u_slot.resize(total_locs, -1);
@@ -2847,7 +2858,7 @@ fn vs_init(
 
     // Boost locals accessed on the hot top-level path of host-range SIMD scan loops so rare
     // nested hit-verification loops cannot evict scan cursors, cutoffs, or vector splats.
-    if roles.len > 1 {
+    if !baseline && roles.len > 1 {
         var ip = body.insns_start;
         while ip < body_end {
             if m.insns[ip].opcode == 0x03 {
@@ -2928,7 +2939,7 @@ fn vs_init(
     // Detect specialized XMM/AVX2 loop templates (x64_float_expr multi-sum loops, escape_f32 outer loop,
     // gemm_loop) that expect xmm_pinned_mask == 0 and own XMM4..15 directly.
     var has_special_xmm_loop = false;
-    {
+    if !baseline {
         var fp_sum_adds: i64 = 0;
         var has_escape_hdr = false;
         var has_gemm_store = false;
@@ -2949,7 +2960,7 @@ fn vs_init(
             has_special_xmm_loop = true;
         }
     }
-    let allow_flocal = !has_special_xmm_loop && !vs.store_mode;
+    let allow_flocal = !baseline && !has_special_xmm_loop && !vs.store_mode;
 
     // Greedy weighted interval coloring of scalar locals into [RBX, R8, R9, R10, RSI].
     // Direct Wasm calls preserve all 5; per-local GP clobber counts let clobber-free locals
@@ -2971,8 +2982,8 @@ fn vs_init(
     //   registers (surviving mem0 memory.copy/fill!), leaving 5 callee-saved [RBX, R8, R9, R13, R14].
     // - RDI and R11 are additionally volatile-pinned for non-crossing locals in fast-ABI functions
     //   without GP clobbers, giving up to 4 zero-save volatile registers [RDI, R10, RSI, R11]!
-    let can_vol_r10_rsi = vol_r10_rsi && !vs.store_mode && roles.len <= 1;
-    let can_vol_rdi_r11 = vol_r10_rsi && !vs.has_clobbers && !vs.store_mode && roles.len <= 1 && fast_ret_kind != 0;
+    let can_vol_r10_rsi = !baseline && vol_r10_rsi && !vs.store_mode && roles.len <= 1;
+    let can_vol_rdi_r11 = !baseline && vol_r10_rsi && !vs.has_clobbers && !vs.store_mode && roles.len <= 1 && fast_ret_kind != 0;
     if can_vol_r10_rsi || can_vol_rdi_r11 {
         var first_scalar_param: i64 = -1;
         var fifth_scalar_param: i64 = -1;
@@ -3197,6 +3208,7 @@ fn vs_init(
         let s = xmm_clobber_weight * 4;
         if s > 3 { s } else { 3 }
     };
+    if !baseline {
     var next_xslot: i64 = 0;
     while next_xslot < 12 {
         var best: i64 = -1;
@@ -3248,6 +3260,7 @@ fn vs_init(
             any_x = true;
         }
         if !any_x { break; }
+    }
     }
 
     // Pin hot scalar f32/f64 locals (both cross-call and non-crossing) into remaining XMM4..XMM15.
@@ -3364,7 +3377,7 @@ fn vs_init(
     // When frame exceeds the 128-byte disp8 window, place saved_regs at
     // [-8 .. -save_bytes] and pack the hottest stack-resident locals next
     // so the most frequently accessed slots use 4-byte disp8 instead of 7-byte disp32.
-    if allow_pack && total_locs > 0 && offsets[total_locs] > 128 {
+    if !baseline && allow_pack && total_locs > 0 && offsets[total_locs] > 128 {
         var order: u32[>..] = [];
         var dweights: i64[>..] = [];
         order.resize(total_locs, 0);

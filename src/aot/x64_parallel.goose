@@ -321,20 +321,18 @@ fn x64_aot_worker(slot: i64, total_slots: i64, input: const u8[:], tag: i64, out
 
     let total_funcs = wdec::mod_total_funcs(m);
     var guard_funcs: GuardFuncInfo[>..] = [];
-    if !baseline {
-        guard_funcs.resize(total_funcs, GuardFuncInfo {});
-        for gi in 0..nguards {
-            let gp = guards_off + 4 + gi * 12;
-            let fidx = binary::u32le(meta, gp) as i64;
-            let gidx = binary::u32le(meta, gp + 4) as! i32;
-            let gfl = binary::u32le(meta, gp + 8);
-            if fidx >= 0 && fidx < total_funcs {
-                guard_funcs[fidx] = GuardFuncInfo {
-                    global_idx: gidx,
-                    is64: (gfl & 1) != 0,
-                    is_void: (gfl & 2) != 0,
-                };
-            }
+    guard_funcs.resize(total_funcs, GuardFuncInfo {});
+    for gi in 0..nguards {
+        let gp = guards_off + 4 + gi * 12;
+        let fidx = binary::u32le(meta, gp) as i64;
+        let gidx = binary::u32le(meta, gp + 4) as! i32;
+        let gfl = binary::u32le(meta, gp + 8);
+        if fidx >= 0 && fidx < total_funcs {
+            guard_funcs[fidx] = GuardFuncInfo {
+                global_idx: gidx,
+                is64: (gfl & 1) != 0,
+                is_void: (gfl & 2) != 0,
+            };
         }
     }
 
@@ -354,16 +352,14 @@ fn x64_aot_worker(slot: i64, total_slots: i64, input: const u8[:], tag: i64, out
     var fast_lbls: i64[>..] = [];
     for _ in 0..total_funcs { let _ = x64_new_label(local_a); }
     fast_lbls.resize(total_funcs, -1);
-    if !baseline {
-        if library {
-            x64_scan_library_leaves(local_a, raw, feats, m, fast_lbls);
-        } else {
-            for bi in 0..m.bodies.len {
-                let fidx = (m.imported_funcs as i64) + bi;
-                let ty = m.subtypes[m.functions[bi]];
-                if !vs_is_fast_sig(m, ty) { continue; }
-                fast_lbls[fidx] = total_funcs + fidx;
-            }
+    if library {
+        if !baseline { x64_scan_library_leaves(local_a, raw, feats, m, fast_lbls); }
+    } else {
+        for bi in 0..m.bodies.len {
+            let fidx = (m.imported_funcs as i64) + bi;
+            let ty = m.subtypes[m.functions[bi]];
+            if !vs_is_fast_sig(m, ty) { continue; }
+            fast_lbls[fidx] = total_funcs + fidx;
         }
     }
     let traps = X64Traps {
@@ -395,7 +391,7 @@ fn x64_aot_worker(slot: i64, total_slots: i64, input: const u8[:], tag: i64, out
     for _ in 0..m.subtypes.len { dispatch.push(x64_new_label(local_a)); }
 
     var all_cold_stubs = ColdStubPool {
-        allow_traps: !library,
+        allow_traps: !library && !baseline,
         traps_unreachable: traps.unreachable,
         memcpy_lbl: memcpy_lbl,
         memset_lbl: memset_lbl,
@@ -471,7 +467,7 @@ fn x64_aot_worker(slot: i64, total_slots: i64, input: const u8[:], tag: i64, out
             chunk_insns += m.budget.instructions;
             if live_funcs[bi] == 0 || canon[bi] != (bi as i32) { continue; }
         }
-        if !baseline { let _ = x64_scalarize_body(m, bi); }
+        let _ = x64_scalarize_body(m, bi);
         let ce = x64_compile_func(local_a, m, bi, func_lbls, traps, grow_guards, dispatch, null, vectors,
             -1, -1, [], false, -1, [], segments, 0, traps.bounds, [], false, stack_trap, false,
             guard_funcs, false, &all_cold_stubs, [], fast_lbls);
@@ -665,14 +661,8 @@ fn try_compile_x64_parallel(
 
     // Precompute live, canon, owner, and guard_funcs ONCE on main thread.
     var blobs = X64ParallelBlobs {};
-    if baseline {
-        blobs.live.resize(m_out.bodies.len, 1);
-        blobs.canon.resize(m_out.bodies.len, 0);
-        for bi in 0..m_out.bodies.len { blobs.canon[bi] = bi as! i32; }
-    } else {
-        x64_compute_live_raw(raw, m_out, blobs.live);
-        x64_compute_canon_raw(raw, m_out, blobs.live, blobs.canon);
-    }
+    x64_compute_live_raw(raw, m_out, blobs.live);
+    x64_compute_canon_raw(raw, m_out, blobs.live, blobs.canon);
     var owner: i32[>..] = [];
     if options.compress {
         x64_contiguous_assign(m_out, lanes, owner, blobs.live, blobs.canon);
@@ -680,13 +670,11 @@ fn try_compile_x64_parallel(
         x64_lpt_assign(m_out, lanes, owner, blobs.live, blobs.canon);
     }
     var guard_funcs: GuardFuncInfo[>..] = [];
-    if !baseline {
-        var dummy_a = X64Asm { native_program: !options.cdylib, .. };
-        var main_vectors: u32[>..] = [];
-        let scalar_end = segment_base(dummy_a, m_out) + ((m_out.elements.len + m_out.data.len) as u32);
-        let _ = x64_global_layout(m_out, if options.cdylib { 128 } else { 1024 }, scalar_end, main_vectors);
-        x64_scan_guard_funcs_streaming(raw, feats, lims, m_out, main_vectors, guard_funcs);
-    }
+    var dummy_a = X64Asm { native_program: !options.cdylib, .. };
+    var main_vectors: u32[>..] = [];
+    let scalar_end = segment_base(dummy_a, m_out) + ((m_out.elements.len + m_out.data.len) as u32);
+    let _ = x64_global_layout(m_out, if options.cdylib { 128 } else { 1024 }, scalar_end, main_vectors);
+    x64_scan_guard_funcs_streaming(raw, feats, lims, m_out, main_vectors, guard_funcs);
     let meta_start = m_out.bytes.len;
     m_out.bytes.append(blobs.live);
     for c in blobs.canon { binary::write_u32le(m_out.bytes, c as! u32); }
