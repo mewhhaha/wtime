@@ -525,8 +525,7 @@ fn run_with_cache(
     }
     tag.append(profile_data);
     let config_length = tag.len;
-    tag.append(raw);
-    wrt::sha256_hex(tag, key);
+    wrt::sha256_pair_hex(tag, raw, key);
     var build_out_path: u8[>..] = [];
     build_out_path.append(cache_dir);
     build_out_path.push(wpath::SEPARATOR);

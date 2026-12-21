@@ -3346,7 +3346,7 @@ fn vs_init(
     var gp_cands: u32[>..] = [];
     for i in 0..total_locs {
         if !vs.local_forward[i] && last_ip[i] >= 0 && (def_count[i] + use_count[i] >= 2 || weights[i] >= 8)
-            && !(allow_flocal && is_float_loc[i])
+            && !((allow_flocal || has_special_xmm_loop) && is_float_loc[i])
             && vs_is_scalar_local(offsets, i as u32) {
             gp_cands.push(i as u32);
         }
@@ -3375,7 +3375,7 @@ fn vs_init(
         }
         var vol_cands: u32[>..] = [];
         for i in 0..total_locs {
-            if !vs.local_forward[i] && last_ip[i] >= 0 && !(allow_flocal && is_float_loc[i]) && vs_is_scalar_local(offsets, i as u32) {
+            if !vs.local_forward[i] && last_ip[i] >= 0 && !((allow_flocal || has_special_xmm_loop) && is_float_loc[i]) && vs_is_scalar_local(offsets, i as u32) {
                 if (!gp_r10_crosses[i] && can_vol_r10_rsi) || (!gp_vol_crosses[i] && can_vol_rdi_r11) {
                     vol_cands.push(i as u32);
                 }
@@ -3387,7 +3387,7 @@ fn vs_init(
         var vorder: u8[4] = [0, 0, 0, 0];
         var nv: i64 = 0;
         let p0_in_rdi = can_vol_rdi_r11 && first_scalar_param >= 0 && !vs.local_forward[first_scalar_param]
-            && !(allow_flocal && is_float_loc[first_scalar_param])
+            && !((allow_flocal || has_special_xmm_loop) && is_float_loc[first_scalar_param])
             && last_ip[first_scalar_param] >= 0 && !gp_vol_crosses[first_scalar_param];
         if p0_in_rdi { vorder[nv] = RDI; nv += 1; }
         if can_vol_r10_rsi { vorder[nv] = R10; nv += 1; vorder[nv] = RSI; nv += 1; }
@@ -9265,6 +9265,46 @@ fn vs_store_disp_idx(a: X64Asm&, vs: X64VState&, offsets: const i32[:], idx_v: V
                 vs.stack.push(VVal { kind: VK_IMM, is64: false, imm: r32 as u64, .. });
             }
             return true, ip + 1;
+        }
+
+        // Rotate idiom peephole: `(x >> C) | (x << (W - C))` or `(x << C) | (x >> (W - C))` -> `rorx`/`ror`!
+        if (k == 10 || k == 12) && lhs.kind == VK_LOCAL && rhs.kind == VK_IMM && ip + 4 < ins_end {
+            let mask_w: u64 = if w64 { 63 } else { 31 };
+            let c1 = rhs.imm & mask_w;
+            if c1 != 0 {
+                let want_op: u16 = if k == 12 { (if w64 { 0x86 } else { 0x74 }) } else { (if w64 { 0x88 } else { 0x76 }) };
+                let const_op: u16 = if w64 { 0x42 } else { 0x41 };
+                let or_op: u16 = if w64 { 0x84 } else { 0x72 };
+                let xor_op: u16 = if w64 { 0x85 } else { 0x73 };
+                let i1 = m.insns[ip + 1];
+                let i2 = m.insns[ip + 2];
+                let i3 = m.insns[ip + 3];
+                let i4 = m.insns[ip + 4];
+                if i1.opcode == 0x20 && i1.a == lhs.local_idx && i2.opcode == const_op
+                    && i3.opcode == want_op && (i4.opcode == or_op || i4.opcode == xor_op) {
+                    let c2 = (if w64 { i2.u64_val } else { i2.a as u64 }) & mask_w;
+                    let width_w: u64 = if w64 { 64 } else { 32 };
+                    if c1 + c2 == width_w {
+                        let rcnt: u8 = (if k == 12 { c1 } else { width_w - c1 }) as! u8;
+                        let sreg, sown = vs_vval_to_readonly(a, vs, offsets, lhs, w64);
+                        if a.isa >= 3 {
+                            let dreg = if sown { sreg } else { vs_alloc_reg(a, vs, offsets, vs_reg_bit(sreg)) };
+                            x64_vex_rrr(a, 3, 3, w64, 0xF0, dreg, 0, sreg);
+                            a.code.push(rcnt);
+                            vs.stack.push(VVal { kind: VK_REG, is64: w64, reg: dreg, .. });
+                        } else {
+                            let dreg = if sown { sreg } else {
+                                let d = vs_alloc_reg(a, vs, offsets, vs_reg_bit(sreg));
+                                x64_mov_rr(a, w64, d, sreg);
+                                d
+                            };
+                            x64_shift_imm(a, w64, 1, dreg, rcnt);
+                            vs.stack.push(VVal { kind: VK_REG, is64: w64, reg: dreg, .. });
+                        }
+                        return true, ip + 5;
+                    }
+                }
+            }
         }
 
         // Elide redundant `(x & 63)` / `(x & 31)` right before shift (x86-64 hardware already masks CL!)

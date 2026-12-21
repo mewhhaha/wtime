@@ -309,14 +309,10 @@ fn x64_aot_worker(slot: i64, total_slots: i64, input: const u8[:], tag: i64, out
     }
 
     var ctx = wval::FastValCtx {};
+    wval::sv_init_tables(m, ctx);
+    ctx.vstack.resize(2048, 0);
     var state = wval::ValState { collect_bounds: true, record_codegen: true, native_boxes: true, .. };
-    if library {
-        let sections = wval::validate_module_sections(m,feats,raw,state,lims);
-        if !wtype::err_is_ok(sections) { out.push(0); return true; }
-    } else {
-        wval::sv_init_tables(m,ctx);
-        ctx.vstack.resize(2048,0);
-    }
+    var state_ready = false;
     let initial_work = state.type_work_left;
 
     let total_funcs = wdec::mod_total_funcs(m);
@@ -335,6 +331,7 @@ fn x64_aot_worker(slot: i64, total_slots: i64, input: const u8[:], tag: i64, out
             };
         }
     }
+    var mpos = guards_off + 4 + nguards * 12;
 
     // Pre-allocate global symbol IDs shared with x64_merge_parallel_chunks:
     //   0..total_funcs-1:           func_lbls
@@ -353,7 +350,65 @@ fn x64_aot_worker(slot: i64, total_slots: i64, input: const u8[:], tag: i64, out
     for _ in 0..total_funcs { let _ = x64_new_label(local_a); }
     fast_lbls.resize(total_funcs, -1);
     if library {
-        if !baseline { x64_scan_library_leaves(local_a, raw, feats, m, fast_lbls); }
+        if !baseline {
+            if mpos + 4 > meta.len { out.push(0); return true; }
+            let n_fast = binary::u32le(meta, mpos) as i64; mpos += 4;
+            if mpos + n_fast * 4 > meta.len { out.push(0); return true; }
+            for _ in 0..n_fast {
+                let fidx = binary::u32le(meta, mpos) as i64; mpos += 4;
+                if fidx >= 0 && fidx < total_funcs { fast_lbls[fidx] = total_funcs + fidx; }
+            }
+            if mpos + 4 > meta.len { out.push(0); return true; }
+            let n_stable = binary::u32le(meta, mpos) as i64; mpos += 4;
+            if mpos + n_stable * 4 > meta.len { out.push(0); return true; }
+            if n_stable > 0 {
+                local_a.stable_pairs.resize(total_funcs, false);
+                for _ in 0..n_stable {
+                    let fidx = binary::u32le(meta, mpos) as i64; mpos += 4;
+                    if fidx >= 0 && fidx < total_funcs { local_a.stable_pairs[fidx] = true; }
+                }
+            }
+            if mpos + 4 > meta.len { out.push(0); return true; }
+            let n_checked = binary::u32le(meta, mpos) as i64; mpos += 4;
+            if mpos + n_checked * 4 > meta.len { out.push(0); return true; }
+            if n_checked > 0 {
+                local_a.checked_leaves.resize(total_funcs, false);
+                for _ in 0..n_checked {
+                    let fidx = binary::u32le(meta, mpos) as i64; mpos += 4;
+                    if fidx >= 0 && fidx < total_funcs { local_a.checked_leaves[fidx] = true; }
+                }
+            }
+            if mpos + 4 > meta.len { out.push(0); return true; }
+            let n_num = binary::u32le(meta, mpos) as i64; mpos += 4;
+            if mpos + n_num * 16 > meta.len { out.push(0); return true; }
+            if n_num > 0 {
+                local_a.numeric_leaves.resize(total_funcs, X64NumericLeaf {});
+                for _ in 0..n_num {
+                    let fidx = binary::u32le(meta, mpos) as i64;
+                    let nstart = binary::u32le(meta, mpos + 4);
+                    let nlen = binary::u16le(meta, mpos + 8);
+                    let nres = binary::u16le(meta, mpos + 10);
+                    let nxmm = binary::u16le(meta, mpos + 12);
+                    let npair = meta[mpos + 14];
+                    let nfl = meta[mpos + 15];
+                    mpos += 16;
+                    if fidx >= 0 && fidx < total_funcs {
+                        local_a.numeric_leaves[fidx] = X64NumericLeaf {
+                            start: nstart, len: nlen, reserve: nres, xmm_len: nxmm, pair_len: npair,
+                            clamp_f64: (nfl & 1) != 0, sum_squares: (nfl & 2) != 0,
+                            preserves_high_xmm: (nfl & 4) != 0,
+                        };
+                    }
+                }
+            }
+            if mpos + 4 > meta.len { out.push(0); return true; }
+            let ncode_len = binary::u32le(meta, mpos) as i64; mpos += 4;
+            if mpos + ncode_len > meta.len { out.push(0); return true; }
+            if ncode_len > 0 {
+                local_a.numeric_code.append(meta[mpos..mpos + ncode_len]);
+                mpos += ncode_len;
+            }
+        }
     } else {
         for bi in 0..m.bodies.len {
             let fidx = (m.imported_funcs as i64) + bi;
@@ -404,6 +459,10 @@ fn x64_aot_worker(slot: i64, total_slots: i64, input: const u8[:], tag: i64, out
 
     var chunk_locals: i64 = 0;
     var chunk_insns: i64 = 0;
+    let mod_locs = m.local_types.len;
+    let mod_insns = m.insns.len;
+    let mod_offs = m.insn_offsets.len;
+    let mod_u32 = m.u32_pool.len;
     var body_ids: u32[>..] = [];
     var body_fn_offs: u32[>..] = [];
     var body_fast_offs: u32[>..] = [];
@@ -411,13 +470,12 @@ fn x64_aot_worker(slot: i64, total_slots: i64, input: const u8[:], tag: i64, out
     for bi in 0..m.bodies.len {
         if (owner[bi] as i64) != slot { continue; }
         m.saw_data_count_op = false;
-        if !library {
-            let locals_before = chunk_locals;
-            let status = wval::sv_validate_body(raw, m, feats, lims, bi, ctx, chunk_locals, chunk_insns);
-            if status != wval::SV_OK || ctx.saw_tail || m.saw_data_count_op {
-                out.push(0);
-                return true;
-            }
+        let locals_before = chunk_locals;
+        let insns_before = chunk_insns;
+        let status = wval::sv_validate_body(raw, m, feats, lims, bi, ctx, chunk_locals, chunk_insns);
+        let sv_fast_ok = status == wval::SV_OK && !ctx.saw_tail && !m.saw_data_count_op
+            && (!library || !ctx.saw_v128_poly);
+        if sv_fast_ok {
             let nparams = m.subtypes[m.functions[bi]].len1;
             if nparams + (chunk_locals - locals_before) > lims.max_locals {
                 out.push(0);
@@ -428,11 +486,17 @@ fn x64_aot_worker(slot: i64, total_slots: i64, input: const u8[:], tag: i64, out
             m.bodies[bi].maximum_nesting = ctx.maximum_nesting;
             m.bodies[bi].stack_peak = ctx.stack_peak;
             if live_funcs[bi] == 0 || canon[bi] != (bi as i32) { continue; }
+        } else if !library {
+            out.push(0);
+            return true;
+        } else {
+            chunk_locals = locals_before;
+            chunk_insns = insns_before;
         }
-        m.local_types.clear();
-        m.insns.clear();
-        m.insn_offsets.clear();
-        m.u32_pool.clear();
+        m.local_types.resize(mod_locs, wtype::ValType {});
+        m.insns.resize(mod_insns, wdec::Instruction {});
+        m.insn_offsets.resize(mod_offs, 0);
+        m.u32_pool.resize(mod_u32, 0);
         m.catches.clear();
         m.resume_handlers.clear();
         m.budget = wdec::DecodeBudget {};
@@ -447,9 +511,13 @@ fn x64_aot_worker(slot: i64, total_slots: i64, input: const u8[:], tag: i64, out
             out.push(0);
             return true;
         }
-        if library {
-            // Validate decoded bodies once. Preserve vector widths for
-            // drop/select, control heights and the full type-work charge.
+        if library && !sv_fast_ok {
+            // Fallback validation for bodies with v128 drop/select or complex ops.
+            if !state_ready {
+                let sections = wval::validate_module_sections(m,feats,raw,state,lims);
+                if !wtype::err_is_ok(sections) { out.push(0); return true; }
+                state_ready = true;
+            }
             let nparams = m.subtypes[m.functions[bi]].len1;
             if nparams + tmp_locs > lims.max_locals || m.saw_data_count_op {
                 out.push(0);
@@ -578,7 +646,7 @@ fn try_compile_x64_parallel(
         if req < lanes { lanes = req; }
     } else {
         let cap = if avail > 8 { (avail * 3) / 4 } else { avail };
-        var target = raw.len / 131072;
+        var target = raw.len / 65536;
         if target < 2 { target = 2; }
         if target > cap { target = cap; }
         if target < lanes { lanes = target; }
@@ -670,7 +738,7 @@ fn try_compile_x64_parallel(
         x64_lpt_assign(m_out, lanes, owner, blobs.live, blobs.canon);
     }
     var guard_funcs: GuardFuncInfo[>..] = [];
-    var dummy_a = X64Asm { native_program: !options.cdylib, .. };
+    var dummy_a = X64Asm { isa: isa, small: options.small, native_program: !options.cdylib, .. };
     var main_vectors: u32[>..] = [];
     let scalar_end = segment_base(dummy_a, m_out) + ((m_out.elements.len + m_out.data.len) as u32);
     let _ = x64_global_layout(m_out, if options.cdylib { 128 } else { 1024 }, scalar_end, main_vectors);
@@ -689,6 +757,45 @@ fn try_compile_x64_parallel(
             let gfl: u32 = (if gf.is64 { 1 } else { 0 }) | (if gf.is_void { 2 } else { 0 });
             binary::write_u32le(m_out.bytes, gfl);
         }
+    }
+    if options.cdylib && !baseline {
+        let total_funcs = wdec::mod_total_funcs(m_out);
+        var main_fast: i64[>..] = [];
+        main_fast.resize(total_funcs, -1);
+        x64_scan_library_leaves(dummy_a, raw, feats, m_out, main_fast);
+        var n_fast: u32 = 0;
+        for fl in main_fast { if fl >= 0 { n_fast += 1; } }
+        binary::write_u32le(m_out.bytes, n_fast);
+        for fl, fidx in main_fast { if fl >= 0 { binary::write_u32le(m_out.bytes, fidx as u32); } }
+        var n_stable: u32 = 0;
+        for sp_v in dummy_a.stable_pairs { if sp_v { n_stable += 1; } }
+        binary::write_u32le(m_out.bytes, n_stable);
+        for sp_v, fidx in dummy_a.stable_pairs { if sp_v { binary::write_u32le(m_out.bytes, fidx as u32); } }
+        var n_checked: u32 = 0;
+        for ck_v in dummy_a.checked_leaves { if ck_v { n_checked += 1; } }
+        binary::write_u32le(m_out.bytes, n_checked);
+        for ck_v, fidx in dummy_a.checked_leaves { if ck_v { binary::write_u32le(m_out.bytes, fidx as u32); } }
+        var n_num: u32 = 0;
+        for nl in dummy_a.numeric_leaves {
+            if nl.len > 0 || nl.preserves_high_xmm { n_num += 1; }
+        }
+        binary::write_u32le(m_out.bytes, n_num);
+        for nl, fidx in dummy_a.numeric_leaves {
+            if nl.len > 0 || nl.preserves_high_xmm {
+                binary::write_u32le(m_out.bytes, fidx as u32);
+                binary::write_u32le(m_out.bytes, nl.start);
+                binary::write_u16le(m_out.bytes, nl.len);
+                binary::write_u16le(m_out.bytes, nl.reserve);
+                binary::write_u16le(m_out.bytes, nl.xmm_len);
+                m_out.bytes.push(nl.pair_len);
+                let nfl: u8 = (if nl.clamp_f64 { 1 } else { 0 })
+                    | (if nl.sum_squares { 2 } else { 0 })
+                    | (if nl.preserves_high_xmm { 4 } else { 0 });
+                m_out.bytes.push(nfl);
+            }
+        }
+        binary::write_u32le(m_out.bytes, dummy_a.numeric_code.len as u32);
+        if dummy_a.numeric_code.len > 0 { m_out.bytes.append(dummy_a.numeric_code); }
     }
     let meta_len = (m_out.bytes.len - meta_start) as u32;
     binary::write_u32le(m_out.bytes, meta_len);

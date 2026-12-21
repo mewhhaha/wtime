@@ -57,6 +57,7 @@ root struct FastValCtx {
     needs_stack_restore: bool = false,
     has_deep_return: bool = false,
     saw_tail: bool = false,
+    saw_v128_poly: bool = false,
     stack_peak: i64 = 0,
     maximum_nesting: i64 = 1,
 }
@@ -586,7 +587,7 @@ fn sv_scan_fast(
             },
             0x01 => { pc += 1; },
             0x1A => {
-                if top <= h { break; }
+                if top <= h || vstack[top - 1] == SV_V128 { break; }
                 top -= 1;
                 pc += 1;
             },
@@ -764,6 +765,7 @@ fn sv_validate_body(
     ctx.needs_stack_restore = false;
     ctx.has_deep_return = false;
     ctx.saw_tail = false;
+    ctx.saw_v128_poly = false;
     ctx.stack_peak = 0;
     ctx.maximum_nesting = 1;
 
@@ -1319,7 +1321,10 @@ fn sv_validate_body(
                 }
             },
             0x1A => {
-                if vsp > cur_h { vsp -= 1; }
+                if vsp > cur_h {
+                    vsp -= 1;
+                    if ctx.vstack[vsp] == SV_V128 { ctx.saw_v128_poly = true; }
+                }
                 else if !cur_unreach { return SV_FALLBACK; }
             },
             0x1B => {
@@ -1336,6 +1341,7 @@ fn sv_validate_body(
                 if t1 != SV_UNK && t2 != SV_UNK && t1 != t2 {
                     return SV_FALLBACK;
                 }
+                if t1 == SV_V128 || t2 == SV_V128 { ctx.saw_v128_poly = true; }
                 if vsp >= ctx.vstack.len && !sv_grow_stack(ctx.vstack, vsp + 1, max_stack) {
                     return SV_FALLBACK;
                 }

@@ -174,6 +174,7 @@ root struct X64Asm {
     rx_island_pos: i64 = -1,
     branches: X64Branch[>..] = [],
     rx_prefix: i64[>..] = [],
+    rx_fwd: i64[>..] = [],
     last_push_end: i64 = -1,
     last_push_len: u8 = 0,
     last_push_reg: u8 = 0,
@@ -1355,8 +1356,8 @@ fn x64_relax_branches(a: X64Asm&, code_start: i64, fixup_start: i64, lbl_start: 
     // Jump-threading: redirect local jcc/jmp fixups targeting a bare `jmp rel32` to its final local target.
     let n_lbls = a.labels.len - lbl_start;
     if n_lbls > 0 && fx_end > fixup_start {
-        var fwd: i64[>..] = [];
-        fwd.resize(n_lbls, -1);
+        a.rx_fwd.clear();
+        a.rx_fwd.resize(n_lbls, -1);
         for l in lbl_start..a.labels.len {
             let pos = a.labels[l];
             if pos < code_start || pos + 5 > code_end || a.code[pos] != 0xE9 { continue; }
@@ -1372,7 +1373,7 @@ fn x64_relax_branches(a: X64Asm&, code_start: i64, fixup_start: i64, lbl_start: 
                 if (fj.kind == 0 || fj.kind == 7) && fj.label >= lbl_start && fj.label != l {
                     let tpos = a.labels[fj.label];
                     if tpos >= code_start && tpos <= code_end {
-                        fwd[l - lbl_start] = fj.label;
+                        a.rx_fwd[l - lbl_start] = fj.label;
                     }
                 }
             }
@@ -1383,7 +1384,7 @@ fn x64_relax_branches(a: X64Asm&, code_start: i64, fixup_start: i64, lbl_start: 
             var cur = a.fixups[fi].label;
             for _ in 0..4 {
                 if cur < lbl_start { break; }
-                let nxt = fwd[cur - lbl_start];
+                let nxt = a.rx_fwd[cur - lbl_start];
                 if nxt < 0 || nxt == cur { break; }
                 cur = nxt;
             }
