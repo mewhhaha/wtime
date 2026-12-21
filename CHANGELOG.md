@@ -4,6 +4,29 @@ All notable changes to `wtime` are documented in this file.
 
 ## Unreleased
 
+## [0.18.25] - 2026-12-21
+
+### Correctness
+
+- Use tail-aware `vs_prepare_fast_abi(a, m, fast_lbls, false, false)` in
+  sequential x86-64 `--baseline` so functions containing `return_call`,
+  `return_call_indirect`, or `return_call_ref` never receive incompatible
+  register-ABI fast entries or fall through to `x64_tail_frame`.
+- Gate `indirect_safe` directly on `a.first_local_label == 0` so incremental
+  compilation (both parent and worker lanes) preserves pinned scalar locals
+  across `call_indirect` even when a sibling body edit introduces `ref.func`
+  to an imported host function without changing non-code sections.
+
+### Testing
+
+- Add permanent baseline tail-call regressions (`return_call` `<=5` and `>5`
+  scalar args, `return_call_indirect`, `return_call_ref`, chained fast->wide
+  tail calls) and explicit parallel raw ICF/DCE shrinkage vs `<64 KiB`
+  sequential checks to `scripts/check_x64_opt_regressions.py`.
+- Add `import_ref_edit` to `scripts/check_x64_incremental.py` covering
+  single-lane and multi-lane incremental reuse across sibling imported-function
+  `ref.func` edits.
+
 ## [0.18.24] - 2026-12-21
 
 ### Correctness
