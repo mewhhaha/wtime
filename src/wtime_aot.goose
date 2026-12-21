@@ -166,7 +166,7 @@ fn write_artifact(path: const u8[:], artifact: const u8[:], cached: bool, stage:
     var msg: u8[>..] = [];
     if cached && !stage && wpath::NATIVE_HOST && cache_dir.len > 0 && cache_key.len > 0 {
         var digest: u8[>..] = [];
-        waot::sidecar_digest(artifact, digest);
+        waot::sidecar_digest(artifact, digest, true);
         digest.push('\n');
         let name = path[cache_dir.len + 1 + cache_key.len + 1 ..];
         if wpath::publish_cache_entry(cache_dir, cache_key, name, artifact, digest, msg) {
@@ -525,7 +525,7 @@ fn run_with_cache(
     }
     tag.append(profile_data);
     let config_length = tag.len;
-    wrt::sha256_pair_hex(tag, raw, key);
+    waot::sha256_pair_fast_hex(tag, raw, key);
     var build_out_path: u8[>..] = [];
     build_out_path.append(cache_dir);
     build_out_path.push(wpath::SEPARATOR);
@@ -543,9 +543,16 @@ fn run_with_cache(
     if native_cache {
         var expected_sha: u8[>..] = [];
         var cached_art: u8[>..] = [];
-        if wpath::read_cache_entry(cache_dir, key, artifact_name, expected_sha, cached_art) {
+        let hit_rc = wpath::read_cache_entry(cache_dir, key, artifact_name, expected_sha, cached_art);
+        if hit_rc == 2 {
+            waot::check_time(options, start);
+            write_stdout(build_out_path);
+            write_stdout("\n");
+            exit(0);
+        }
+        if hit_rc == 1 {
             var digest: u8[>..] = [];
-            waot::sidecar_digest(cached_art, digest);
+            waot::sidecar_digest(cached_art, digest, true);
             digest.push('\n');
             if digest == expected_sha {
                 waot::check_time(options, start);
@@ -569,6 +576,7 @@ fn run_with_cache(
 }
 
 fn compile_worker(slot: i64, total: i64, input: const u8[:], tag: i64, out: u8[>..]&) -> bool {
+    if tag == waot::MERKLE_JOB { return waot::merkle256k_worker(slot, total, input, tag, out); }
     if (tag & waot::A64_JOB) != 0 { return waot::a64_aot_worker(slot, total, input, tag, out); }
     if (tag&waot::BASELINE_JOB) == 0 { return waot::x64_aot_worker(slot,total,input,tag,out); }
     if input.len < 36 { return false; }
@@ -603,7 +611,7 @@ fn main() {
         var image: u8[>..]=[];
         if !read_file(argv[2],image) { fail_aot(1,"failed to read linked library"); }
         var digest: u8[>..]=[];
-        waot::sidecar_digest(image,digest);
+        waot::sidecar_digest(image,digest,true);
         digest.push('\n');
         write_stdout(digest);
         exit(0);

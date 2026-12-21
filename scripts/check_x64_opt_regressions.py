@@ -1517,6 +1517,103 @@ def check_memory64_probe_and_r14(aot: str, conf: str, tmp: Path) -> None:
         run([str(exe)])
 
 
+def check_min_len_and_ror_peephole(aot: str, conf: str, tmp: Path) -> None:
+    """Verify scoped min_len dominating slice-bounds elimination (pass, short trap, post-mutation invalidation) and stack-resident 0x42+0xA7 ror peephole."""
+    # 1. Valid pass + stack-resident 0x42+0xA7 ror peephole (20 locals force spills into gp_cache).
+    wat_ok = """(module
+      (memory (export "memory") i64 1)
+      (func $sum_checked (param $ptr i64) (param $len i64) (result i32)
+        (local $s i32)
+        (if (i64.ge_u (i64.const 0) (local.get $len)) (then (unreachable)))
+        (local.set $s (i32.load8_u (local.get $ptr)))
+        (if (i64.ge_u (i64.const 63) (local.get $len)) (then (unreachable)))
+        (local.set $s (i32.add (local.get $s) (i32.load8_u (i64.add (local.get $ptr) (i64.const 63)))))
+        ;; Dominated checks on 1, 15, 62 must be folded away cleanly.
+        (if (i64.ge_u (i64.const 1) (local.get $len)) (then (unreachable)))
+        (local.set $s (i32.add (local.get $s) (i32.load8_u (i64.add (local.get $ptr) (i64.const 1)))))
+        (if (i64.le_u (local.get $len) (i64.const 15)) (then (unreachable)))
+        (local.set $s (i32.add (local.get $s) (i32.load8_u (i64.add (local.get $ptr) (i64.const 15)))))
+        (if (i64.lt_u (local.get $len) (i64.const 63)) (then (unreachable)))
+        (local.set $s (i32.add (local.get $s) (i32.load8_u (i64.add (local.get $ptr) (i64.const 62)))))
+        (local.get $s))
+      (func $sigma_stack (param $x i32) (param $y i32) (result i32)
+        (local $l0 i32) (local $l1 i32) (local $l2 i32) (local $l3 i32)
+        (local $l4 i32) (local $l5 i32) (local $l6 i32) (local $l7 i32)
+        (local $l8 i32) (local $l9 i32) (local $l10 i32) (local $l11 i32)
+        (local $l12 i32) (local $l13 i32) (local $l14 i32) (local $l15 i32)
+        (local $acc i32) (local $i i32)
+        (local.set $l0 (local.get $x)) (local.set $l1 (i32.add (local.get $x) (i32.const 1)))
+        (local.set $l2 (i32.add (local.get $x) (i32.const 2))) (local.set $l3 (i32.add (local.get $x) (i32.const 3)))
+        (local.set $l4 (i32.add (local.get $x) (i32.const 4))) (local.set $l5 (i32.add (local.get $x) (i32.const 5)))
+        (local.set $l6 (i32.add (local.get $x) (i32.const 6))) (local.set $l7 (i32.add (local.get $x) (i32.const 7)))
+        (local.set $l8 (i32.add (local.get $x) (i32.const 8))) (local.set $l9 (i32.add (local.get $x) (i32.const 9)))
+        (local.set $l10 (i32.add (local.get $x) (i32.const 10))) (local.set $l11 (i32.add (local.get $x) (i32.const 11)))
+        (local.set $l12 (i32.add (local.get $x) (i32.const 12))) (local.set $l13 (i32.add (local.get $x) (i32.const 13)))
+        (local.set $l14 (i32.add (local.get $x) (i32.const 14))) (local.set $l15 (local.get $y))
+        (block $done (loop $lp
+          (br_if $done (i32.ge_u (local.get $i) (i32.const 4)))
+          ;; Three consecutive Goose-style (i64.const; i32.wrap_i64) rotates on stack-resident $l15:
+          ;; must NOT clobber gp_cache[$l15]!
+          (local.set $acc (i32.xor (local.get $acc)
+            (i32.xor
+              (i32.xor
+                (i32.or (i32.shr_u (local.get $l15) (i32.wrap_i64 (i64.const 2)))
+                        (i32.shl (local.get $l15) (i32.wrap_i64 (i64.const 30))))
+                (i32.or (i32.shr_u (local.get $l15) (i32.wrap_i64 (i64.const 13)))
+                        (i32.shl (local.get $l15) (i32.wrap_i64 (i64.const 19)))))
+              (i32.or (i32.shr_u (local.get $l15) (i32.wrap_i64 (i64.const 22)))
+                      (i32.shl (local.get $l15) (i32.wrap_i64 (i64.const 10)))))))
+          (local.set $l15 (i32.add (local.get $l15)
+            (i32.add (local.get $l0) (i32.add (local.get $l1) (i32.add (local.get $l2)
+              (i32.add (local.get $l3) (i32.add (local.get $l4) (i32.add (local.get $l5)
+                (i32.add (local.get $l6) (i32.add (local.get $l7) (i32.add (local.get $l8)
+                  (i32.add (local.get $l9) (i32.add (local.get $l10) (i32.add (local.get $l11)
+                    (i32.add (local.get $l12) (i32.add (local.get $l13) (local.get $l14)))))))))))))))))
+          (local.set $i (i32.add (local.get $i) (i32.const 1)))
+          (br $lp)))
+        (i32.add (local.get $acc) (local.get $l15)))
+      (func (export "_start")
+        (i32.store8 (i64.const 0) (i32.const 10))
+        (i32.store8 (i64.const 1) (i32.const 20))
+        (i32.store8 (i64.const 15) (i32.const 30))
+        (i32.store8 (i64.const 62) (i32.const 40))
+        (i32.store8 (i64.const 63) (i32.const 50))
+        (if (i32.ne (call $sum_checked (i64.const 0) (i64.const 64)) (i32.const 150)) (then (unreachable)))
+        ;; Exact reference value for sigma_stack(7, 0x6a09e667)
+        (if (i32.ne (call $sigma_stack (i32.const 7) (i32.const 0x6a09e667)) (i32.const 0x69977199)) (then (unreachable)))))"""
+    # Compute reference sigma_stack(7, 0x6a09e667) in Python to keep the expected constant self-evident.
+    def ror32(v: int, n: int) -> int:
+        return ((v >> n) | ((v << (32 - n)) & 0xFFFFFFFF)) & 0xFFFFFFFF
+    x, l15, acc = 7, 0x6A09E667, 0
+    step_sum = sum((x + k) & 0xFFFFFFFF for k in range(15)) & 0xFFFFFFFF
+    for _ in range(4):
+        acc = (acc ^ (ror32(l15, 2) ^ ror32(l15, 13) ^ ror32(l15, 22))) & 0xFFFFFFFF
+        l15 = (l15 + step_sum) & 0xFFFFFFFF
+    exp_sigma = (acc + l15) & 0xFFFFFFFF
+    wat_ok = wat_ok.replace("0x69977199", f"0x{exp_sigma:08x}")
+    wasm_ok = encode(conf, tmp, "minlen-ror-ok", wat_ok)
+    for extra, tag in (([], "opt"), (["--target-cpu", "x86-64-v2"], "v2"), (["--baseline"], "base")):
+        exe = tmp / f"minlen-ror-ok-{tag}.elf"
+        run([aot, str(wasm_ok), "--backend", "x64", *extra, "-o", str(exe)])
+        run([str(exe)])
+
+    # 2. Mutating $len after a dominating check must invalidate min_len so the later check traps!
+    wat_trap = """(module
+      (memory (export "memory") i64 1)
+      (func $mut_trap (param $len i64) (result i32)
+        (if (i64.ge_u (i64.const 63) (local.get $len)) (then (unreachable)))
+        (local.set $len (i64.const 10))
+        (if (i64.ge_u (i64.const 15) (local.get $len)) (then (unreachable)))
+        (i32.const 1))
+      (func (export "_start")
+        (drop (call $mut_trap (i64.const 64)))))"""
+    wasm_trap = encode(conf, tmp, "minlen-mut-trap", wat_trap)
+    exe_trap = tmp / "minlen-mut-trap.elf"
+    run([aot, str(wasm_trap), "--backend", "x64", "-o", str(exe_trap)])
+    res = subprocess.run([str(exe_trap)], capture_output=True)
+    assert res.returncode != 0, "expected min_len invalidation after local.set $len to trap"
+
+
 def main() -> int:
     build_dir = ROOT / "build"
     if len(sys.argv) > 1:
@@ -1528,6 +1625,7 @@ def main() -> int:
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
         check_memory64_probe_and_r14(aot, conf, tmp)
+        check_min_len_and_ror_peephole(aot, conf, tmp)
         check_bb_only_self_assign(aot, conf, wgoose, tmp)
         check_ubound_sib_movzx_and_vpair(aot, conf, tmp)
         check_scalar_fp_and_sse2_fill(aot, conf, tmp)
@@ -1545,7 +1643,7 @@ def main() -> int:
         check_byte_filter_fused(aot, conf, cli, tmp)
         check_gemm_and_heap(aot, conf, cli, tmp)
         check_ecs_and_dce_and_compress(aot, conf, cli, tmp)
-    print("x64 opt regressions passed (memory64_probe_r14, bb_only_self_assign, ubound_sib_movzx_vpair, scalar_fp, sse2_fill, baseline_vreg, named calls, shared lookups, backward copies, compact initializers, switches, byte_hash, word_hash, fused_filter, gemm, heapsort, ecs, dce, compressed_elf)")
+    print("x64 opt regressions passed (memory64_probe_r14, min_len_ror, bb_only_self_assign, ubound_sib_movzx_vpair, scalar_fp, sse2_fill, baseline_vreg, named calls, shared lookups, backward copies, compact initializers, switches, byte_hash, word_hash, fused_filter, gemm, heapsort, ecs, dce, compressed_elf)")
     return 0
 
 

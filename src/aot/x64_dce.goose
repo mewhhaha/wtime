@@ -13,31 +13,45 @@ fn dce_mark_func(m: const wdec::Module&, fidx: u32, live: u8[>..]&, work: i64[>.
     work.push(bi);
 }
 
-fn dce_scan_expr(m: const wdec::Module&, sp: wdec::ExprSpan, live: u8[>..]&, work: i64[>..]&) {
+fn dce_scan_expr_imp(m: const wdec::Module&, sp: wdec::ExprSpan, live: u8[>..]&, work: i64[>..]&, saw_imp_ref: bool&) {
     let end = sp.start + sp.len;
-    if sp.start < 0 || end > m.insns.len { return; }
+    if sp.start < 0 || end > m.insns.len {
+        if m.imported_funcs > 0 { saw_imp_ref = true; }
+        return;
+    }
     for ip in sp.start..end {
         let ins = m.insns[ip];
-        if ins.opcode == 0xD2 { dce_mark_func(m, ins.a, live, work); }
+        if ins.opcode == 0xD2 {
+            if ins.a < m.imported_funcs { saw_imp_ref = true; }
+            dce_mark_func(m, ins.a, live, work);
+        }
     }
 }
 
-fn dce_seed_roots(m: const wdec::Module&, live: u8[>..]&, work: i64[>..]&) {
+fn dce_seed_roots_imp(m: const wdec::Module&, live: u8[>..]&, work: i64[>..]&, saw_imp_ref: bool&) {
+    if m.imported_funcs > 0 && m.imported_tables > 0 { saw_imp_ref = true; }
     if m.has_start { dce_mark_func(m, m.start_func, live, work); }
     for ex in m.exports {
         if ex.kind == wtype::ExternalKind.Func { dce_mark_func(m, ex.index, live, work); }
     }
     for el in m.elements {
-        dce_scan_expr(m, el.offset_expr, live, work);
+        dce_scan_expr_imp(m, el.offset_expr, live, work, saw_imp_ref);
         for k in el.items_start..el.items_start + el.items_len {
             if k >= 0 && k < m.elem_exprs.len {
-                dce_scan_expr(m, m.elem_exprs[k], live, work);
+                dce_scan_expr_imp(m, m.elem_exprs[k], live, work, saw_imp_ref);
+            } else if m.imported_funcs > 0 {
+                saw_imp_ref = true;
             }
         }
     }
-    for g in m.globals { dce_scan_expr(m, g.init, live, work); }
-    for t in m.tables { if t.has_init { dce_scan_expr(m, t.init, live, work); } }
-    for d in m.data { dce_scan_expr(m, d.offset_expr, live, work); }
+    for g in m.globals { dce_scan_expr_imp(m, g.init, live, work, saw_imp_ref); }
+    for t in m.tables { if t.has_init { dce_scan_expr_imp(m, t.init, live, work, saw_imp_ref); } }
+    for d in m.data { dce_scan_expr_imp(m, d.offset_expr, live, work, saw_imp_ref); }
+}
+
+fn dce_seed_roots(m: const wdec::Module&, live: u8[>..]&, work: i64[>..]&) {
+    var unused = false;
+    dce_seed_roots_imp(m, live, work, unused);
 }
 
 // Compute reachable defined bodies from decoded instructions.
@@ -99,7 +113,7 @@ fn dce_skip_memarg(raw: const u8[:], p: i64&, end: i64) -> bool {
 // Fast conservative raw-Wasm call/ref.func scanner for parallel compilation.
 // Returns false on any unknown/GC/exception opcode so caller marks all live.
 fn dce_scan_raw_body(raw: const u8[:], m: const wdec::Module&, bi: i64,
-                     live: u8[>..]&, work: i64[>..]&) -> bool {
+                     live: u8[>..]&, work: i64[>..]&, saw_imp_ref: bool&) -> bool {
     let sp = m.bodies[bi].body_span;
     var p = sp.start;
     let end = sp.end;
@@ -123,6 +137,7 @@ fn dce_scan_raw_body(raw: const u8[:], m: const wdec::Module&, bi: i64,
         if op == 0x10 || op == 0x12 || op == 0xD2 {
             let fidx, okf = dce_uleb32(raw, p, end);
             if !okf { return false; }
+            if op == 0xD2 && fidx < m.imported_funcs { saw_imp_ref = true; }
             dce_mark_func(m, fidx, live, work);
             continue;
         }
@@ -402,23 +417,33 @@ fn x64_table0_immutable_raw(raw: const u8[:], m: const wdec::Module&) -> bool {
     return true;
 }
 
-// Compute reachable defined bodies from raw Wasm bytes (for parallel mode).
-// Must be called before m.insns is cleared by guard-func scanning.
-fn x64_compute_live_raw(raw: const u8[:], m: const wdec::Module&, live: u8[>..]&) {
+// Compute reachable defined bodies (and whether any imported function is referenced via ref.func)
+// from raw Wasm bytes (for parallel mode). Must be called before m.insns is cleared.
+fn x64_compute_live_raw_imp(raw: const u8[:], m: const wdec::Module&, live: u8[>..]&, has_imp_ref: bool&) {
     live.clear();
     live.resize(m.bodies.len, 0);
-    if m.bodies.len == 0 { return; }
+    has_imp_ref = false;
+    if m.bodies.len == 0 {
+        if m.imported_funcs > 0 && m.imported_tables > 0 { has_imp_ref = true; }
+        return;
+    }
     var work: i64[>..] = [];
-    dce_seed_roots(m, live, work);
+    dce_seed_roots_imp(m, live, work, has_imp_ref);
     var head: i64 = 0;
     while head < work.len {
         let bi = work[head];
         head += 1;
-        if !dce_scan_raw_body(raw, m, bi, live, work) {
+        if !dce_scan_raw_body(raw, m, bi, live, work, has_imp_ref) {
             for i in 0..live.len { live[i] = 1; }
+            if m.imported_funcs > 0 { has_imp_ref = true; }
             return;
         }
     }
+}
+
+fn x64_compute_live_raw(raw: const u8[:], m: const wdec::Module&, live: u8[>..]&) {
+    var unused = false;
+    x64_compute_live_raw_imp(raw, m, live, unused);
 }
 
 // Compute canonical body index for identical live Wasm bodies from raw bytes (Wasm-level ICF).

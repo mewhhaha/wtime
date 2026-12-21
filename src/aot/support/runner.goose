@@ -1403,8 +1403,111 @@ fn append_sha_ext(name: const u8[256]&, len: i64, out: u8[256]&) {
     out[len + ext.len] = 0;
 }
 
+extern fn store_sha256_ni(state: i64, src: i64, blocks: i64) -> i64;
+
+export fn wt_sha256_blocks(state_ptr: i64, state_len: i64, src_ptr: i64, src_len: i64) -> i64 {
+    if state_len != 32 || src_len < 64 { return 0; }
+    let blocks = src_len >> 6;
+    guest_check(state_ptr, 32);
+    guest_check(src_ptr, blocks << 6);
+    return store_sha256_ni(store_address(state_ptr), store_address(src_ptr), blocks);
+}
+
+fn shani_hash_host_buf(st_addr: i64, tail_addr: i64, data_addr: i64, len: i64, out_addr: i64) {
+    let iv = "\x67\xe6\x09\x6a\x85\xae\x67\xbb\x72\xf3\x6e\x3c\x3a\xf5\x4f\xa5\x7f\x52\x0e\x51\x8c\x68\x05\x9b\xab\xd9\x83\x1f\x19\xcd\xe0\x5b";
+    for i in 32 { buffer_put(st_addr + i, iv[i]); }
+    let n64 = len & ~63;
+    if n64 > 0 { let _ = store_sha256_ni(st_addr, data_addr, n64 >> 6); }
+    let rem = len - n64;
+    if rem > 0 { store_copy(tail_addr, data_addr + n64, rem); }
+    var tlen = rem;
+    buffer_put(tail_addr + tlen, 0x80);
+    tlen += 1;
+    let final_len: i64 = if tlen <= 56 { 64 } else { 128 };
+    while tlen < final_len - 8 {
+        buffer_put(tail_addr + tlen, 0);
+        tlen += 1;
+    }
+    let bits: u64 = (len as u64) * 8;
+    for i in 8 {
+        buffer_put(tail_addr + final_len - 8 + i, (bits >> ((56 - i * 8) as u32)) as! u8);
+    }
+    let _ = store_sha256_ni(st_addr, tail_addr, final_len >> 6);
+    for w in 8 {
+        let base = w * 4;
+        buffer_put(out_addr + base + 0, buffer_byte(st_addr + base + 3));
+        buffer_put(out_addr + base + 1, buffer_byte(st_addr + base + 2));
+        buffer_put(out_addr + base + 2, buffer_byte(st_addr + base + 1));
+        buffer_put(out_addr + base + 3, buffer_byte(st_addr + base + 0));
+    }
+}
+
+fn shani_verify_pinned_art(art_fd: i64, size_hint: i64, sha_buf: const u8[:]) -> i64 {
+    if size_hint <= 0 || size_hint > 32768000 || store_sha256_ni(0, 0, 0) != 1 { return -1; }
+    let scratch_sz: i64 = 266400;
+    let buf = alloc_buffer(scratch_sz);
+    if buf <= 0 { return -1; }
+    let st_addr = buf + 262144;
+    let tail_addr = buf + 262176;
+    let tree_addr = buf + 262304;
+    var total: i64 = 0;
+    var nleaves: i64 = 0;
+    var eof = false;
+    while !eof {
+        var got: i64 = 0;
+        while got < 262144 {
+            let n = pread_buffer(art_fd, buf + got, 262144 - got, total + got);
+            if n == -4 { continue; }
+            if n < 0 { let _ = free_buffer(buf, scratch_sz); return 0; }
+            if n == 0 { eof = true; break; }
+            got += n;
+        }
+        if got == 0 { break; }
+        if nleaves >= 126 {
+            let _ = free_buffer(buf, scratch_sz);
+            return -1;
+        }
+        shani_hash_host_buf(st_addr, tail_addr, buf, got, tree_addr + 26 + nleaves * 32);
+        nleaves += 1;
+        total += got;
+    }
+    if total <= 0 { let _ = free_buffer(buf, scratch_sz); return 0; }
+    let hex = "0123456789abcdef";
+    var digest_addr = tree_addr + 26;
+    var off: i64 = 0;
+    if total > 262144 {
+        if sha_buf.len != 76 { let _ = free_buffer(buf, scratch_sz); return 0; }
+        let pfx = "merkle256k:";
+        for i in 11 {
+            if sha_buf[i] != pfx[i] { let _ = free_buffer(buf, scratch_sz); return 0; }
+        }
+        let dom = "WTIME-MERKLE256K-1";
+        for i in 18 { buffer_put(tree_addr + i, dom[i]); }
+        let t64 = total as u64;
+        for i in 8 { buffer_put(tree_addr + 18 + i, (t64 >> ((i * 8) as u32)) as! u8); }
+        shani_hash_host_buf(st_addr, tail_addr, tree_addr, 26 + nleaves * 32, buf);
+        digest_addr = buf;
+        off = 11;
+    } else {
+        if sha_buf.len != 65 { let _ = free_buffer(buf, scratch_sz); return 0; }
+    }
+    var ok = sha_buf[off + 64] == 10;
+    if ok {
+        for i in 32 {
+            let b = buffer_byte(digest_addr + i);
+            if sha_buf[off + i * 2] != hex[b >> 4] || sha_buf[off + i * 2 + 1] != hex[b & 15] {
+                ok = false;
+                break;
+            }
+        }
+    }
+    let _ = free_buffer(buf, scratch_sz);
+    return if ok { 2 } else { 0 };
+}
+
 // Verify entry directory (0700), artifact (0555), and sidecar (0444) ownership,
-// types, and permissions on pinned descriptors, reading both payloads for digest verification.
+// types, and permissions on pinned descriptors, verifying via host SHA-NI when available
+// (returning 2) or reading both payloads for guest digest verification (returning 1).
 export fn wt_aot_cache_hit(dir_ptr: i64, dir_len: i64, key_ptr: i64, key_len: i64,
                            name_ptr: i64, name_len: i64, sha_control: i64, art_control: i64) -> i64 {
     var key: u8[256] = [0; 256];
@@ -1460,6 +1563,11 @@ export fn wt_aot_cache_hit(dir_ptr: i64, dir_len: i64, key_ptr: i64, key_len: i6
     }
     let _ = sys_close(sha_fd);
     if sha_total != 65 && sha_total != 76 { let _ = sys_close(art_fd); return 0; }
+    let fast_rc = shani_verify_pinned_art(art_fd, st[6], sha_buf[..sha_total]);
+    if fast_rc >= 0 {
+        let _ = sys_close(art_fd);
+        return fast_rc;
+    }
     guest_append(sha_control, sha_buf[..sha_total]);
     var art_total: i64 = 0;
     let rc = read_pinned_fd(art_fd, st[6], 2147483647, art_control, art_total);

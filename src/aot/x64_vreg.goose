@@ -213,6 +213,12 @@ root struct X64VState {
     boff_add: u64[>..] = [],
     boff_val: u64[>..] = [],
     boff_marks: i64[>..] = [],
+    // Scoped proven unsigned lower bounds (`local[idx] >= min_len[idx]`) from dominating cold traps.
+    min_len: u64[>..] = [],
+    min_len_active: u32[>..] = [],
+    min_len_log_idx: u32[>..] = [],
+    min_len_log_old: u64[>..] = [],
+    min_len_marks: i64[>..] = [],
     // Basic-block write-back v128 cache in unused XMM4..XMM15 (zero call spills; preserved by ColdCallStub!)
     vcache_regs: i8[4] = [-1, -1, -1, -1],
     vcache_locals: i32[4] = [-1, -1, -1, -1],
@@ -948,6 +954,35 @@ fn vs_bound_reset_all(vs: X64VState&) {
     vs.boff_add.clear();
     vs.boff_val.clear();
     vs.boff_marks.clear();
+    for k in vs.min_len_active { vs.min_len[k] = 0; }
+    vs.min_len_active.clear();
+    vs.min_len_log_idx.clear();
+    vs.min_len_log_old.clear();
+    vs.min_len_marks.clear();
+}
+
+fn vs_min_len_set(vs: X64VState&, idx: u32, val: u64) {
+    if vs.in_hr || (idx as i64) >= vs.bound_val.len { return; }
+    if vs.min_len.len == 0 {
+        if val == 0 { return; }
+        vs.min_len.resize(vs.bound_val.len, 0);
+    }
+    let old = vs.min_len[idx];
+    if old == val { return; }
+    if old == 0 && val != 0 { vs.min_len_active.push(idx); }
+    vs.min_len_log_idx.push(idx);
+    vs.min_len_log_old.push(old);
+    vs.min_len[idx] = val;
+}
+
+fn vs_min_len_get(vs: const X64VState&, idx: u32) -> u64 {
+    if vs.in_hr || (idx as i64) >= vs.min_len.len { return 0; }
+    return vs.min_len[idx];
+}
+
+fn vs_min_len_record(vs: X64VState&, idx: u32, val: u64) {
+    if vs.in_hr || val == 0 || (idx as i64) >= vs.bound_val.len { return; }
+    if val > vs_min_len_get(vs, idx) { vs_min_len_set(vs, idx, val); }
 }
 
 fn vs_gslack_set(vs: X64VState&, idx: u32, val: i32) {
@@ -992,6 +1027,7 @@ fn vs_bound_kill(vs: X64VState&, idx: u32) {
     if vs.in_hr || (idx as i64) >= vs.bound_val.len { return; }
     if vs.bound_val[idx] != 0 { vs_bound_set_val(vs, idx, 0); }
     if (idx as i64) < vs.gslack.len && vs.gslack[idx] >= 0 { vs_gslack_set(vs, idx, -1); }
+    if (idx as i64) < vs.min_len.len && vs.min_len[idx] != 0 { vs_min_len_set(vs, idx, 0); }
     vs_boff_kill(vs, idx);
     if vs.bound_alias_list.len > 0 {
         let tid = idx as i32;
@@ -1039,6 +1075,7 @@ fn vs_enter_block(vs: X64VState&, is_loop: bool, loop_ip: i64 = -1) {
     vs.gslack_marks.push(vs.gslack_log_idx.len);
     vs.bound_mod_marks.push(vs.bound_mods.len);
     vs.boff_marks.push(vs.boff_base.len);
+    vs.min_len_marks.push(vs.min_len_log_idx.len);
     if is_loop {
         vs_vcache_clear(vs);
         vs_gpcache_clear(vs);
@@ -1047,6 +1084,13 @@ fn vs_enter_block(vs: X64VState&, is_loop: bool, loop_ip: i64 = -1) {
             let sd = vs.single_def_ip[idx];
             if sd < 0 || (loop_ip >= 0 && sd >= loop_ip) || (loop_ip < 0 && sd != 0) {
                 vs_bound_set_val(vs, idx, 0);
+            }
+        }
+        for idx in vs.min_len_active {
+            if vs.min_len[idx] == 0 { continue; }
+            let sd = vs.single_def_ip[idx];
+            if sd < 0 || (loop_ip >= 0 && sd >= loop_ip) || (loop_ip < 0 && sd != 0) {
+                vs_min_len_set(vs, idx, 0);
             }
         }
         for idx in vs.gslack_active {
@@ -1118,6 +1162,13 @@ fn vs_on_else(vs: X64VState&, blk: const X64Block& = X64Block {}) {
         vs.boff_add.resize(bm, 0);
         vs.boff_val.resize(bm, 0);
     }
+    if vs.min_len_marks.len > 0 {
+        let mlm = vs.min_len_marks[vs.min_len_marks.len - 1];
+        while vs.min_len_log_idx.len > mlm {
+            let idx = vs.min_len_log_idx.pop();
+            vs.min_len[idx] = vs.min_len_log_old.pop();
+        }
+    }
 }
 
 fn vs_seal_block_dom(vs: X64VState&, blocks: X64Block[>..<]&) {
@@ -1127,6 +1178,7 @@ fn vs_seal_block_dom(vs: X64VState&, blocks: X64Block[>..<]&) {
     if vs.bound_marks.len > 0 { vs.bound_marks[vs.bound_marks.len - 1] = vs.bound_log_idx.len; }
     if vs.gslack_marks.len > 0 { vs.gslack_marks[vs.gslack_marks.len - 1] = vs.gslack_log_idx.len; }
     if vs.boff_marks.len > 0 { vs.boff_marks[vs.boff_marks.len - 1] = vs.boff_base.len; }
+    if vs.min_len_marks.len > 0 { vs.min_len_marks[vs.min_len_marks.len - 1] = vs.min_len_log_idx.len; }
 }
 
 fn vs_is_trivial_void_block(m: const wdec::Module&, ip: i64, ins_end: i64) -> i64 {
@@ -1180,12 +1232,20 @@ fn vs_on_end(vs: X64VState&) {
         vs.boff_add.resize(bm, 0);
         vs.boff_val.resize(bm, 0);
     }
+    if vs.min_len_marks.len > 0 {
+        let mlm = vs.min_len_marks.pop();
+        while vs.min_len_log_idx.len > mlm {
+            let idx = vs.min_len_log_idx.pop();
+            vs.min_len[idx] = vs.min_len_log_old.pop();
+        }
+    }
     if vs.bound_mod_marks.len > 0 {
         let mmark = vs.bound_mod_marks.pop();
         for i in mmark..vs.bound_mods.len {
             let idx = vs.bound_mods[i];
             if vs.bound_val[idx] != 0 { vs_bound_set_val(vs, idx, 0); }
             if (idx as i64) < vs.gslack.len && vs.gslack[idx] >= 0 { vs_gslack_set(vs, idx, -1); }
+            if (idx as i64) < vs.min_len.len && vs.min_len[idx] != 0 { vs_min_len_set(vs, idx, 0); }
             vs_boff_kill(vs, idx);
         }
         if vs.bound_mod_marks.len == 0 { vs.bound_mods.clear(); }
@@ -1215,12 +1275,20 @@ fn vs_on_sc_merge(vs: X64VState&) {
         vs.boff_add.resize(bm, 0);
         vs.boff_val.resize(bm, 0);
     }
+    if vs.min_len_marks.len > 0 {
+        let mlm = vs.min_len_marks[vs.min_len_marks.len - 1];
+        while vs.min_len_log_idx.len > mlm {
+            let idx = vs.min_len_log_idx.pop();
+            vs.min_len[idx] = vs.min_len_log_old.pop();
+        }
+    }
     if vs.bound_mod_marks.len > 0 {
         let mmark = vs.bound_mod_marks[vs.bound_mod_marks.len - 1];
         for i in mmark..vs.bound_mods.len {
             let idx = vs.bound_mods[i];
             if vs.bound_val[idx] != 0 { vs_bound_set_val(vs, idx, 0); }
             if (idx as i64) < vs.gslack.len && vs.gslack[idx] >= 0 { vs_gslack_set(vs, idx, -1); }
+            if (idx as i64) < vs.min_len.len && vs.min_len[idx] != 0 { vs_min_len_set(vs, idx, 0); }
             vs_boff_kill(vs, idx);
         }
     }
@@ -2450,6 +2518,13 @@ fn vs_has_import_ref(m: const wdec::Module&) -> bool {
     return false;
 }
 
+fn vs_cached_has_import_ref(a: X64Asm&, m: const wdec::Module&) -> bool {
+    if a.import_ref_state != 0 { return a.import_ref_state == 2; }
+    let r = vs_has_import_ref(m);
+    a.import_ref_state = if r { 2 } else { 1 };
+    return r;
+}
+
 // A tail jump to a host wrapper skips the caller's epilogue on return.
 // Its volatile registers can therefore change across any chain of direct
 // calls ending there. Use caller saves only when a host import can actually be tail-called.
@@ -2806,34 +2881,47 @@ fn vs_init(
     // Detect per-region no-op global save/restore ops (`global.get G; local.set L` ... `local.get L; global.set G`)
     // via a 3-state structured-CFG backward + forward lattice (0=dead, 1=noop-only, 2=real/modified).
     // Works even when the same local slot L is reused across other inlined calls that DO mutate G or call functions!
-    if !baseline && !vs.store_mode && !vs.save_heights && !has_try && uses_r14 && m.globals.len > 0 && body.insns_len > 0 {
+    if !baseline && !vs.store_mode && !vs.save_heights && !has_try && uses_r14 && m.globals.len > 0
+        && body.insns_len > 0 && body.insns_len <= 8192 {
         let last_b_ip = if body_end > body.insns_start && m.insns[body_end - 1].opcode == 0x0B {
             body_end - 2
         } else { body_end - 1 };
         var cand_loc: i64[>..] = [];
         var cand_glob: u32[>..] = [];
         for i in nparams..total_locs {
+            if cand_loc.len >= 8 { break; }
             if def_count[i] < 1 || use_count[i] < 1 || !vs_is_scalar_local(offsets, i as u32) { continue; }
             let fip = first_ip[i];
             let lip = last_ip[i];
             if fip < body.insns_start || lip <= fip || lip + 1 >= body_end { continue; }
             var found_g: i64 = -1;
-            var has_restore = false;
+            var cur_clean = false;
+            var any_clean_pair = false;
             for p in fip..lip + 1 {
                 let pins = m.insns[p];
-                if pins.a != (i as u32) { continue; }
-                if pins.opcode == 0x21 && p > body.insns_start && m.insns[p - 1].opcode == 0x23 {
+                let pop = pins.opcode;
+                if pop == 0x21 && pins.a == (i as u32) && p > body.insns_start && m.insns[p - 1].opcode == 0x23 {
                     let g = m.insns[p - 1].a;
                     if found_g < 0 {
                         let gt, gok = wdec::mod_global_type(m, g);
                         if gok && gt.value.kind != wtype::ValKind.V128 { found_g = g as i64; }
                     }
-                } else if pins.opcode == 0x20 && found_g >= 0
-                    && p + 1 < body_end && m.insns[p + 1].opcode == 0x24 && m.insns[p + 1].a == (found_g as u32) {
-                    has_restore = true;
+                    if found_g >= 0 && g == (found_g as u32) { cur_clean = true; }
+                    else { cur_clean = false; }
+                } else if pop == 0x20 && pins.a == (i as u32) {
+                    if cur_clean && found_g >= 0 && p + 1 < body_end
+                        && m.insns[p + 1].opcode == 0x24 && m.insns[p + 1].a == (found_g as u32) {
+                        any_clean_pair = true;
+                        break;
+                    }
+                } else if cur_clean && (pop == 0x10 || pop == 0x11 || pop == 0x12 || pop == 0x13
+                    || pop == 0x14 || pop == 0x15
+                    || (pop == 0x24 && found_g >= 0 && pins.a == (found_g as u32)
+                        && !(p > body.insns_start && m.insns[p - 1].opcode == 0x20 && m.insns[p - 1].a == (i as u32)))) {
+                    cur_clean = false;
                 }
             }
-            if found_g >= 0 && has_restore {
+            if found_g >= 0 && any_clean_pair {
                 cand_loc.push(i);
                 cand_glob.push(found_g as u32);
             }
@@ -3146,7 +3234,7 @@ fn vs_init(
     // Promote void-block result locals (`block { ... local.set L; [noop_global]; br block ... } end; local.get L`)
     // where L has a single use right after `end` and every exit writes L right before branching to `end`.
     // Returns directly in RAX (via res_mode=1), freeing a pinned register in the block!
-    if !baseline && !vs.store_mode && !vs.save_heights && !has_try && body.insns_len > 0 {
+    if !baseline && !vs.store_mode && !vs.save_heights && !has_try && body.insns_len > 0 && body.insns_len <= 8192 {
         for b_ip in body.insns_start..body_end {
             let bins = m.insns[b_ip];
             if bins.opcode != 0x02 || bins.imm_kind != wdec::IMM_BLOCK || (bins.u64_val as! i64) != -64 { continue; }
@@ -3276,20 +3364,333 @@ fn vs_init(
     //   4. Per-instruction `insn_liveness` (`IL_DEAD_DEF`, `IL_BB_ONLY`, `IL_LAST_USE`) ->
     //      eliminates dead & BB-only scalar/v128 stores to [RBP] via write-back caching!
     if !baseline {
+        let need_gp_vol = !vs.store_mode && roles.len <= 1 && (vol_r10_rsi || allow_vol_rdi_r11);
         v_crosses.resize(total_locs, false);
         var u_slot: i32[>..] = [];
         u_slot.resize(total_locs, -1);
         var u_list: u32[>..] = [];
         for i in 0..total_locs {
             if last_ip[i] >= 0 && !vs.local_forward[i] {
-                u_slot[i] = u_list.len as! i32;
                 u_list.push(i as u32);
             }
         }
+        // Cap tracked locals at 256 (nw <= 4) on giant functions; omitted cold locals keep
+        // conservative defaults (needs_zero unchanged, crosses=true, insn_liveness=0).
+        let has_xmm_clob = xmm_clobber_weight > 0;
+        if u_list.len > 256 {
+            vs_sort_by_weight(u_list, weights);
+            for k in 256..u_list.len {
+                let ci = u_list[k] as i64;
+                if has_xmm_clob { v_crosses[ci] = true; }
+                if need_gp_vol {
+                    gp_vol_crosses[ci] = true;
+                    gp_r10_crosses[ci] = true;
+                }
+            }
+            u_list.resize(256, 0);
+        }
+        for k in 0..u_list.len {
+            u_slot[u_list[k]] = k as! i32;
+        }
         let nu = u_list.len;
-        if nu > 0 {
+        if nu > 0 && nu <= 64 {
+            // Fast scalar-u64 liveness path (handles ~90%+ of functions with zero inner word loops).
+            let use_cold_traps = allow_cold_traps && !vs.save_heights;
+            var loop_live_u: u64[>..] = [];
+            loop_live_u.resize(nloops, 0);
+            var v_crosses_u: u64 = 0;
+            var gp_vol_u: u64 = 0;
+            var gp_r10_u: u64 = 0;
+            var v_cf_live_u: u64 = 0;
+            var live_u: u64 = 0;
+            var cf_live_u: u64 = 0;
+            var tc_u: u64[>..] = [];
+            var b_exit_u: u64[>..] = [];
+            var b_cf_exit_u: u64[>..] = [];
+            var b_else_u: u64[>..] = [];
+            var b_has_else: bool[>..] = [];
+            var b_kind: u8[>..] = [];
+            var b_lid: i64[>..] = [];
+            vs.insn_liveness.resize(body.insns_len, 0);
+            let last_body_ip = if body_end > body.insns_start && m.insns[body_end - 1].opcode == 0x0B {
+                body_end - 2
+            } else { body_end - 1 };
+            var changed = true;
+            var iter: i64 = 0;
+            while changed && iter < 8 {
+                changed = false;
+                iter += 1;
+                v_crosses_u = 0;
+                gp_vol_u = 0;
+                gp_r10_u = 0;
+                v_cf_live_u = 0;
+                live_u = 0;
+                cf_live_u = 0;
+                var ec = end_kinds.len;
+                var bd: i64 = 0;
+                var tc_depth: i64 = 0;
+                b_has_else.clear();
+                b_kind.clear();
+                b_lid.clear();
+                var ip = last_body_ip;
+                while ip >= body.insns_start {
+                    let ins = m.insns[ip];
+                    let op = ins.opcode;
+                    if op == 0x20 {
+                        if (vs.insn_liveness[ip - body.insns_start] & (IL_NOOP_GLOBAL | IL_BLOCK_RES)) != 0 {
+                            ip -= 1; continue;
+                        }
+                        let idx = ins.a as i64;
+                        if idx < total_locs {
+                            let s = u_slot[idx] as i64;
+                            if s >= 0 {
+                                let bit = (1 as u64) << (s as u32);
+                                vs.insn_liveness[ip - body.insns_start] = if (live_u & bit) == 0 { IL_LAST_USE } else { 0 };
+                                live_u |= bit;
+                            }
+                        }
+                    } else if op == 0x21 || op == 0x22 {
+                        if (vs.insn_liveness[ip - body.insns_start] & (IL_NOOP_GLOBAL | IL_BLOCK_RES)) != 0 {
+                            ip -= 1; continue;
+                        }
+                        let idx = ins.a as i64;
+                        if idx < total_locs {
+                            let s = u_slot[idx] as i64;
+                            if s >= 0 {
+                                let bit = (1 as u64) << (s as u32);
+                                if (live_u & bit) == 0 {
+                                    vs.insn_liveness[ip - body.insns_start] = IL_DEAD_DEF | IL_BB_ONLY;
+                                } else if (cf_live_u & bit) == 0 {
+                                    vs.insn_liveness[ip - body.insns_start] = IL_BB_ONLY;
+                                } else {
+                                    vs.insn_liveness[ip - body.insns_start] = 0;
+                                }
+                                live_u &= ~bit;
+                                cf_live_u &= ~bit;
+                            }
+                        }
+                    } else if op == 0x0B {
+                        let is_cold_end = ec > 0 && end_kinds[ec - 1] == 4;
+                        var is_trap_end = false;
+                        if !is_cold_end && use_cold_traps && ip > body.insns_start && m.insns[ip - 1].opcode == 0x00 {
+                            if ip - 2 >= body.insns_start {
+                                let tn, _, _, _ = vs_match_cold_trap(m, ip - 2, body_end);
+                                if tn == 3 { is_trap_end = true; }
+                            }
+                            if !is_trap_end && ip - 3 >= body.insns_start {
+                                let tn, _, _, _ = vs_match_cold_trap(m, ip - 3, body_end);
+                                if tn == 4 { is_trap_end = true; }
+                            }
+                            if !is_trap_end && ip - 4 >= body.insns_start {
+                                let tn, _, _, _ = vs_match_cold_trap(m, ip - 4, body_end);
+                                if tn == 5 { is_trap_end = true; }
+                            }
+                        }
+                        if !is_trap_end && !is_cold_end {
+                            v_cf_live_u |= live_u;
+                            cf_live_u = live_u;
+                        }
+                        if ec > 0 {
+                            ec -= 1;
+                            let ek = end_kinds[ec];
+                            let elid = end_lids[ec];
+                            if bd >= b_exit_u.len {
+                                b_exit_u.push(live_u);
+                                b_cf_exit_u.push(cf_live_u);
+                                b_else_u.push(0);
+                            } else {
+                                b_exit_u[bd] = live_u;
+                                b_cf_exit_u[bd] = cf_live_u;
+                                b_else_u[bd] = 0;
+                            }
+                            if ek == 3 && elid >= 0 {
+                                var tv: u64 = if tc_depth > 0 { tc_u[tc_depth - 1] } else { 0 };
+                                let tins = m.insns[elid];
+                                for ci in tins.pool_start..tins.pool_start + wdec::pool_len(tins) {
+                                    let d = m.catches[ci].label as i64;
+                                    if d < bd {
+                                        let t = bd - 1 - d;
+                                        tv |= if b_kind[t] == 1 { loop_live_u[b_lid[t]] } else { b_exit_u[t] };
+                                    }
+                                }
+                                if tc_depth >= tc_u.len { tc_u.push(tv); } else { tc_u[tc_depth] = tv; }
+                                tc_depth += 1;
+                            }
+                            b_has_else.push(false);
+                            b_kind.push(ek);
+                            b_lid.push(elid);
+                            bd += 1;
+                        }
+                    } else if op == 0x05 {
+                        if bd > 0 {
+                            let top = bd - 1;
+                            let in_cold_call = b_kind[top] == 4;
+                            b_else_u[top] = live_u;
+                            live_u = b_exit_u[top];
+                            if !in_cold_call {
+                                v_cf_live_u |= b_else_u[top] | live_u;
+                                cf_live_u = live_u;
+                            }
+                            b_has_else[top] = true;
+                        }
+                    } else if op == 0x04 {
+                        if bd > 0 {
+                            bd -= 1;
+                            let he = b_has_else.pop();
+                            let bk = b_kind.pop();
+                            let _ = b_lid.pop();
+                            var is_trap_if = false;
+                            if bk != 4 && use_cold_traps && !he && live_u == 0 {
+                                let tn, _, _, _ = vs_match_cold_trap(m, ip, body_end);
+                                if tn > 0 { is_trap_if = true; }
+                            }
+                            if bk == 4 {
+                                live_u |= if he { b_else_u[bd] } else { b_exit_u[bd] };
+                                cf_live_u = b_cf_exit_u[bd];
+                            } else if he {
+                                live_u |= b_else_u[bd];
+                                cf_live_u = live_u;
+                                v_cf_live_u |= live_u;
+                            } else if is_trap_if {
+                                live_u |= b_exit_u[bd];
+                                cf_live_u |= b_cf_exit_u[bd];
+                            } else {
+                                live_u |= b_exit_u[bd];
+                                cf_live_u = live_u;
+                                v_cf_live_u |= live_u;
+                            }
+                        }
+                    } else if op == 0x02 || op == 0x1F {
+                        if bd > 0 {
+                            bd -= 1;
+                            let _ = b_has_else.pop();
+                            let _ = b_kind.pop();
+                            let _ = b_lid.pop();
+                        }
+                        if op == 0x1F && tc_depth > 0 { tc_depth -= 1; }
+                        if op == 0x1F || vs.save_heights {
+                            cf_live_u = live_u;
+                            v_cf_live_u |= live_u;
+                        }
+                    } else if op == 0x03 {
+                        cf_live_u = live_u;
+                        v_cf_live_u |= live_u;
+                        if bd > 0 {
+                            bd -= 1;
+                            let _ = b_has_else.pop();
+                            let _ = b_kind.pop();
+                            let lid = b_lid.pop();
+                            if lid >= 0 {
+                                let nl = loop_live_u[lid] | live_u;
+                                if nl != loop_live_u[lid] {
+                                    loop_live_u[lid] = nl;
+                                    changed = true;
+                                }
+                            }
+                        }
+                    } else if op == 0x0C {
+                        let d = ins.a as i64;
+                        if d >= bd {
+                            live_u = 0;
+                        } else {
+                            let t = bd - 1 - d;
+                            live_u = if b_kind[t] == 1 { loop_live_u[b_lid[t]] } else { b_exit_u[t] };
+                        }
+                        cf_live_u = live_u;
+                        v_cf_live_u |= live_u;
+                    } else if op == 0x0D || op == 0xD5 || op == 0xD6
+                        || op == 0xFB18 || op == 0xFB19 || op == 0xFB25 || op == 0xFB26 {
+                        let d = ins.a as i64;
+                        if d < bd {
+                            let t = bd - 1 - d;
+                            live_u |= if b_kind[t] == 1 { loop_live_u[b_lid[t]] } else { b_exit_u[t] };
+                        }
+                        cf_live_u = live_u;
+                        v_cf_live_u |= live_u;
+                    } else if op == 0x0E {
+                        var tu: u64 = 0;
+                        let dd = ins.b as i64;
+                        if dd < bd {
+                            let t = bd - 1 - dd;
+                            tu |= if b_kind[t] == 1 { loop_live_u[b_lid[t]] } else { b_exit_u[t] };
+                        }
+                        let npl = wdec::pool_len(ins);
+                        for k in 0..npl {
+                            let d = m.u32_pool[ins.pool_start + k] as i64;
+                            if d < bd {
+                                let t = bd - 1 - d;
+                                tu |= if b_kind[t] == 1 { loop_live_u[b_lid[t]] } else { b_exit_u[t] };
+                            }
+                        }
+                        live_u = tu;
+                        cf_live_u = tu;
+                        v_cf_live_u |= tu;
+                    } else if op == 0x00 || op == 0x0F || op == 0x12 || op == 0x13 || op == 0x15 {
+                        live_u = 0;
+                        cf_live_u = 0;
+                    } else if op == 0x08 || op == 0x0A {
+                        if tc_depth > 0 {
+                            live_u = tc_u[tc_depth - 1];
+                            cf_live_u = live_u;
+                            v_cf_live_u |= live_u;
+                        } else {
+                            live_u = 0;
+                            cf_live_u = 0;
+                        }
+                    } else if op == 0x10 || op == 0x11 || op == 0x14
+                        || (has_xmm_clob && vs_clobbers_xmm(ins, isa)) {
+                        if tc_depth > 0 && (op == 0x10 || op == 0x11 || op == 0x14) {
+                            live_u |= tc_u[tc_depth - 1];
+                        }
+                        let xc = has_xmm_clob && vs_clobbers_xmm(ins, isa);
+                        let is_cold_call_op = op == 0x10 && bd > 0 && b_kind[bd - 1] == 4;
+                        let is_cold_guard_op = op == 0x10 && use_cold_guards
+                            && (ins.a as i64) < guard_funcs.len && guard_funcs[ins.a].global_idx >= 0;
+                        let transparent = is_cold_call_op || is_cold_guard_op;
+                        if !transparent { cf_live_u = live_u; }
+                        if xc {
+                            v_crosses_u |= live_u;
+                            if !transparent { v_cf_live_u |= live_u; }
+                        }
+                    }
+                    if need_gp_vol && vs_clobbers_vol(ins, isa) {
+                        gp_vol_u |= live_u;
+                        if vs_clobbers_r10_rsi(ins, isa) { gp_r10_u |= live_u; }
+                    }
+                    ip -= 1;
+                }
+            }
+            if !changed {
+                for k in 0..nu {
+                    let i = u_list[k] as i64;
+                    let bit = (1 as u64) << (k as u32);
+                    if i < nparams && (cf_live_u & bit) == 0 {
+                        vs.param_bb_only[i] = true;
+                    }
+                    if i >= nparams && vs.local_needs_zero[i] && (live_u & bit) == 0 {
+                        vs.local_needs_zero[i] = false;
+                    }
+                    if (v_crosses_u & bit) != 0 { v_crosses[i] = true; }
+                    if vs_is_v128_local(offsets, i as u32) {
+                        if (v_cf_live_u & bit) == 0 { vs.v_bb_only[i] = true; }
+                    } else if need_gp_vol && vs_is_scalar_local(offsets, i as u32) {
+                        if (gp_vol_u & bit) != 0 { gp_vol_crosses[i] = true; }
+                        if (gp_r10_u & bit) != 0 { gp_r10_crosses[i] = true; }
+                    }
+                }
+            } else {
+                for kl in 0..vs.insn_liveness.len { vs.insn_liveness[kl] &= (IL_NOOP_GLOBAL | IL_BLOCK_RES); }
+                for k in 0..nu {
+                    let i = u_list[k] as i64;
+                    if has_xmm_clob { v_crosses[i] = true; }
+                    if need_gp_vol {
+                        gp_vol_crosses[i] = true;
+                        gp_r10_crosses[i] = true;
+                    }
+                }
+            }
+        } else if nu > 64 {
             let nw = (nu + 63) >> 6;
-            let has_xmm_clob = xmm_clobber_weight > 0;
             let use_cold_traps = allow_cold_traps && !vs.save_heights;
             var loop_live_in: u64[>..] = [];
             loop_live_in.resize(nloops * nw, 0);
@@ -3642,7 +4043,7 @@ fn vs_init(
                             }
                         }
                     }
-                    if vs_clobbers_vol(ins, isa) {
+                    if need_gp_vol && vs_clobbers_vol(ins, isa) {
                         let c_r10 = vs_clobbers_r10_rsi(ins, isa);
                         for w in 0..nw {
                             gp_vol_crosses_w[w] |= live_w[w];
@@ -6875,6 +7276,34 @@ fn vs_finish_cmp(
         if next.opcode == 0x04 && cs && vs_can_fold_trap(cs, vs, spectre) {
             let tn, tfi, targ, thas = vs_match_cold_trap(m, nip, ins_end, cs.allow_traps);
             if tn > 0 {
+                // Eliminate dominated unsigned slice-bounds traps (`C >= len`, `len <= C`, `len < N`)
+                // and record newly proven lower bounds on `len` when continuing past the trap.
+                if w64 && !vs.in_hr {
+                    if lhs.kind == VK_IMM && rhs.kind == VK_LOCAL && cc == CC_AE {
+                        if lhs.imm < vs_min_len_get(vs, rhs.local_idx) { return nip + tn; }
+                        let tlbl = vs_alloc_cold_trap(a, cs, func_lbls, tfi, targ, thas);
+                        vs_emit_cmp_vvals(a, vs, offsets, w64, lhs, rhs);
+                        x64_jcc(a, cc, tlbl);
+                        if lhs.imm < 0xFFFFFFFFFFFFFFFF { vs_min_len_record(vs, rhs.local_idx, lhs.imm + 1); }
+                        return nip + tn;
+                    }
+                    if lhs.kind == VK_LOCAL && rhs.kind == VK_IMM && cc == CC_BE {
+                        if rhs.imm < vs_min_len_get(vs, lhs.local_idx) { return nip + tn; }
+                        let tlbl = vs_alloc_cold_trap(a, cs, func_lbls, tfi, targ, thas);
+                        vs_emit_cmp_vvals(a, vs, offsets, w64, lhs, rhs);
+                        x64_jcc(a, cc, tlbl);
+                        if rhs.imm < 0xFFFFFFFFFFFFFFFF { vs_min_len_record(vs, lhs.local_idx, rhs.imm + 1); }
+                        return nip + tn;
+                    }
+                    if lhs.kind == VK_LOCAL && rhs.kind == VK_IMM && cc == CC_B {
+                        if rhs.imm <= vs_min_len_get(vs, lhs.local_idx) { return nip + tn; }
+                        let tlbl = vs_alloc_cold_trap(a, cs, func_lbls, tfi, targ, thas);
+                        vs_emit_cmp_vvals(a, vs, offsets, w64, lhs, rhs);
+                        x64_jcc(a, cc, tlbl);
+                        vs_min_len_record(vs, lhs.local_idx, rhs.imm);
+                        return nip + tn;
+                    }
+                }
                 let tlbl = vs_alloc_cold_trap(a, cs, func_lbls, tfi, targ, thas);
                 vs_emit_cmp_vvals(a, vs, offsets, w64, lhs, rhs);
                 x64_jcc(a, cc, tlbl);
@@ -10082,40 +10511,59 @@ fn vs_store_disp_idx(a: X64Asm&, vs: X64VState&, offsets: const i32[:], idx_v: V
         }
 
         // Rotate idiom peephole: `(x >> C) | (x << (W - C))` or `(x << C) | (x >> (W - C))` -> `rorx`/`ror`!
+        // Handles direct 4-insn, Goose's 5-insn wrapped-const (`i64.const c2; i32.wrap_i64`),
+        // and 6-insn masked-shift (`const c2; const 31|63; and; sh; or|xor`) forms.
         if (k == 10 || k == 12) && lhs.kind == VK_LOCAL && rhs.kind == VK_IMM && ip + 4 < ins_end {
             let mask_w: u64 = if w64 { 63 } else { 31 };
             let c1 = rhs.imm & mask_w;
             if c1 != 0 {
                 let want_op: u16 = if k == 12 { (if w64 { 0x86 } else { 0x74 }) } else { (if w64 { 0x88 } else { 0x76 }) };
                 let const_op: u16 = if w64 { 0x42 } else { 0x41 };
+                let and_op: u16 = if w64 { 0x83 } else { 0x71 };
                 let or_op: u16 = if w64 { 0x84 } else { 0x72 };
                 let xor_op: u16 = if w64 { 0x85 } else { 0x73 };
                 let i1 = m.insns[ip + 1];
                 let i2 = m.insns[ip + 2];
                 let i3 = m.insns[ip + 3];
                 let i4 = m.insns[ip + 4];
-                if i1.opcode == 0x20 && i1.a == lhs.local_idx && i2.opcode == const_op
-                    && i3.opcode == want_op && (i4.opcode == or_op || i4.opcode == xor_op) {
-                    let c2 = (if w64 { i2.u64_val } else { i2.a as u64 }) & mask_w;
+                var rot_adv: i64 = 0;
+                var c2_raw: u64 = 0;
+                if i1.opcode == 0x20 && i1.a == lhs.local_idx {
+                    if i2.opcode == const_op {
+                        c2_raw = if w64 { i2.u64_val } else { i2.a as u64 };
+                        if i3.opcode == want_op && (i4.opcode == or_op || i4.opcode == xor_op) {
+                            rot_adv = 5;
+                        } else if ip + 6 < ins_end && i3.opcode == const_op && i4.opcode == and_op
+                            && m.insns[ip + 5].opcode == want_op
+                            && (m.insns[ip + 6].opcode == or_op || m.insns[ip + 6].opcode == xor_op) {
+                            let mv = if w64 { i3.u64_val } else { i3.a as u64 };
+                            if mv == mask_w { rot_adv = 7; }
+                        }
+                    } else if !w64 && i2.opcode == 0x42 && i3.opcode == 0xA7 && ip + 5 < ins_end {
+                        c2_raw = i2.u64_val;
+                        if i4.opcode == want_op && (m.insns[ip + 5].opcode == or_op || m.insns[ip + 5].opcode == xor_op) {
+                            rot_adv = 6;
+                        }
+                    }
+                }
+                if rot_adv != 0 {
+                    let c2 = c2_raw & mask_w;
                     let width_w: u64 = if w64 { 64 } else { 32 };
                     if c1 + c2 == width_w {
                         let rcnt: u8 = (if k == 12 { c1 } else { width_w - c1 }) as! u8;
-                        let sreg, sown = vs_vval_to_readonly(a, vs, offsets, lhs, w64);
                         if a.isa >= 3 {
+                            let sreg, sown = vs_vval_to_readonly(a, vs, offsets, lhs, w64);
                             let dreg = if sown { sreg } else { vs_alloc_reg(a, vs, offsets, vs_reg_bit(sreg)) };
+                            if sown { vs_gpcache_evict_reg(a, vs, offsets, dreg); }
                             x64_vex_rrr(a, 3, 3, w64, 0xF0, dreg, 0, sreg);
                             a.code.push(rcnt);
                             vs.stack.push(VVal { kind: VK_REG, is64: w64, reg: dreg, .. });
                         } else {
-                            let dreg = if sown { sreg } else {
-                                let d = vs_alloc_reg(a, vs, offsets, vs_reg_bit(sreg));
-                                x64_mov_rr(a, w64, d, sreg);
-                                d
-                            };
+                            let dreg = vs_vval_to_writable(a, vs, offsets, lhs, w64);
                             x64_shift_imm(a, w64, 1, dreg, rcnt);
                             vs.stack.push(VVal { kind: VK_REG, is64: w64, reg: dreg, .. });
                         }
-                        return true, ip + 5;
+                        return true, ip + rot_adv;
                     }
                 }
             }

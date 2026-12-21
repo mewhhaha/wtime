@@ -207,6 +207,7 @@ root struct X64Asm {
     static_table0_slots: i32[>..] = [],
     free_r13_r14: bool = false,
     free_r14: bool = false,
+    import_ref_state: u8 = 0, // 0=unknown, 1=false, 2=true
     cold_outlining: bool = false,
     cold_depth: i32 = 0,
     cold_code: u8[>..] = [],

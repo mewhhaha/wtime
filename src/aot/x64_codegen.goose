@@ -3258,7 +3258,7 @@ fn x64_compile_func(
     let callee_saved_calls = ((!a.baseline || use_base_vs) && (!a.exceptions || use_eh_vs) && !host_tail && !pgo_mixed && !recording) || use_store_vs;
     // Incremental compilation reuses cached bodies across edits without hashing module-wide
     // import references, so keep indirect calls conservative while a session is active.
-    let indirect_safe = callee_saved_calls && !store && !vs_has_import_ref(m) && a.first_local_label == 0;
+    let indirect_safe = callee_saved_calls && !store && !vs_cached_has_import_ref(a, m) && a.first_local_label == 0;
     let controls = (managed && !use_store_vs) || body.needs_stack_restore;
     let optimize = !a.baseline && !managed && !recording && (!pgo_mixed || pgo_hot);
     // The recursive scalar lowering has multiple untracked stack frames.
@@ -4338,8 +4338,9 @@ fn compile_x64_emit_opt_bodies(
     if !a.baseline && !spectre && pgo == null && !a.recording_layout && !a.splitting && !a.outlining {
         x64_init_static_table0(a, m, x64_table0_immutable_decoded(m));
     }
-    let use_fast_disp = (!cdylib || !a.exceptions) && !spectre && pgo == null && !a.recording_layout && !a.splitting && !a.outlining && m.tables.len > 0 && !vs_has_import_ref(m);
-    let allow_fast_tail = !cdylib && !spectre && pgo == null && !a.recording_layout && !a.splitting && !a.outlining && !vs_has_import_ref(m);
+    let has_imp_ref = vs_cached_has_import_ref(a, m);
+    let use_fast_disp = (!cdylib || !a.exceptions) && !spectre && pgo == null && !a.recording_layout && !a.splitting && !a.outlining && m.tables.len > 0 && !has_imp_ref;
+    let allow_fast_tail = !cdylib && !spectre && pgo == null && !a.recording_layout && !a.splitting && !a.outlining && !has_imp_ref;
     var fast_lbls: i64[>..] = [];
     vs_prepare_fast_abi(a, m, fast_lbls, stack_trap >= 0, allow_fast_tail);
     var all_cold_stubs = ColdStubPool {

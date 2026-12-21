@@ -444,7 +444,7 @@ fn x64_inline_module(m: const wdec::Module&, out: wdec::Module&, cdylib: bool = 
 // Per-body Wasm IR optimization:
 // 1. i64x2 (v128) slice scalarization (SROA) for declared v128 locals used purely as (i64, i64) pairs.
 // 2. Depth-0 single-def constant scalar local propagation.
-fn x64_scalarize_body(m: wdec::Module&, bi: i64) -> bool {
+fn x64_scalarize_body(m: wdec::Module&, bi: i64, do_const_prop: bool = true) -> bool {
     let body = m.bodies[bi];
     if body.insns_len < 4 || body.insns_len > 16384 { return false; }
     let ty = m.subtypes[m.functions[bi]];
@@ -458,12 +458,19 @@ fn x64_scalarize_body(m: wdec::Module&, bi: i64) -> bool {
     var has_try = false;
     var is_v128: bool[>..] = [];
     is_v128.resize(total_locs, false);
+    for l in 0..nparams {
+        if m.val_types[ty.start1 + l].kind == wtype::ValKind.V128 {
+            is_v128[l] = true;
+            has_v128_loc = true;
+        }
+    }
     for l in 0..body.locals_len {
         if m.local_types[body.locals_start + l].kind == wtype::ValKind.V128 {
             is_v128[nparams + l] = true;
             has_v128_loc = true;
         }
     }
+    if !has_v128_loc && !do_const_prop { return false; }
     for ip in start..end {
         if m.insns[ip].opcode == 0x1F { has_try = true; break; }
     }
@@ -471,11 +478,17 @@ fn x64_scalarize_body(m: wdec::Module&, bi: i64) -> bool {
 
     var any_changed = false;
 
-    // --- Pass A: i64x2 slice scalarization ---
+    // --- Pass A: i64x2 slice scalarization (including read-only v128 params & multi-extract locals) ---
     if has_v128_loc {
         var elig: bool[>..] = [];
         elig.resize(total_locs, false);
-        for i in nparams..total_locs {
+        var extract_cnt: i32[>..] = [];
+        extract_cnt.resize(total_locs, 0);
+        var copy_cnt: i32[>..] = [];
+        copy_cnt.resize(total_locs, 0);
+        var has_generic_def: bool[>..] = [];
+        has_generic_def.resize(total_locs, false);
+        for i in 0..total_locs {
             if is_v128[i] { elig[i] = true; }
         }
         let nins = body.insns_len;
@@ -496,8 +509,10 @@ fn x64_scalarize_body(m: wdec::Module&, bi: i64) -> bool {
                 if ip + 1 < end {
                     let n1 = m.insns[ip + 1];
                     if n1.opcode == 0xFD1D && (n1.a == 0 || n1.a == 1) {
+                        extract_cnt[lid] += 1;
                     } else if n1.opcode == 0x1A {
                     } else if n1.opcode == 0x21 && (n1.a as i64) < total_locs && is_v128[n1.a] && (n1.a as i64) >= nparams {
+                        copy_cnt[lid] += 1;
                         copy_src.push(lid as i32);
                         copy_dst.push(n1.a as i32);
                     } else {
@@ -513,7 +528,7 @@ fn x64_scalarize_body(m: wdec::Module&, bi: i64) -> bool {
                 } else if rel >= 1 && m.insns[ip - 1].opcode == 0xFD0C {
                     def_kind[rel] = 1;
                 } else if rel >= 1 && m.insns[ip - 1].opcode == 0x20
-                    && (m.insns[ip - 1].a as i64) >= nparams && is_v128[m.insns[ip - 1].a] {
+                    && is_v128[m.insns[ip - 1].a] {
                     def_kind[rel] = 2;
                     copy_src.push(m.insns[ip - 1].a as i32);
                     copy_dst.push(lid as i32);
@@ -528,10 +543,18 @@ fn x64_scalarize_body(m: wdec::Module&, bi: i64) -> bool {
                     && (m.insns[ip - 2].opcode == 0x42 || m.insns[ip - 2].opcode == 0x20) {
                     def_kind[rel] = 5;
                 } else {
-                    elig[lid] = false;
+                    def_kind[rel] = 6;
+                    has_generic_def[lid] = true;
                 }
             }
             ip += 1;
+        }
+        // Only scalarize read-only v128 params with >= 2 extracts/copies and generic-def locals with >= 4 extracts.
+        for i in 0..nparams {
+            if elig[i] && extract_cnt[i] + copy_cnt[i] < 2 { elig[i] = false; }
+        }
+        for i in nparams..total_locs {
+            if elig[i] && has_generic_def[i] && extract_cnt[i] < 4 { elig[i] = false; }
         }
         var prop = true;
         while prop {
@@ -549,7 +572,7 @@ fn x64_scalarize_body(m: wdec::Module&, bi: i64) -> bool {
         map_lo.resize(total_locs, -1);
         map_hi.resize(total_locs, -1);
         var next_loc = total_locs as i32;
-        for i in nparams..total_locs {
+        for i in 0..total_locs {
             if elig[i] {
                 map_lo[i] = next_loc;
                 map_hi[i] = next_loc + 1;
@@ -575,11 +598,34 @@ fn x64_scalarize_body(m: wdec::Module&, bi: i64) -> bool {
                 if dk == 1 || dk == 2 { skip[rel - 1] = dk; }
                 else if dk == 3 || dk == 4 { skip[rel - 5] = dk; skip[rel - 4] = 9; skip[rel - 3] = 9; skip[rel - 2] = 9; skip[rel - 1] = 9; }
                 else if dk == 5 { skip[rel - 3] = 5; skip[rel - 2] = 9; skip[rel - 1] = 9; }
+                else if dk == 6 { skip[rel] = 6; }
             }
             let new_ins_start = m.insns.len;
+            // Unpack scalarized read-only v128 params once at function entry.
+            for i in 0..nparams {
+                if elig[i] {
+                    m.insns.push(wdec::Instruction { opcode: 0x20, imm_kind: wdec::IMM_INDEX, a: i as u32, .. });
+                    m.insns.push(wdec::Instruction { opcode: 0xFD1D, imm_kind: wdec::IMM_INDEX, a: 0, .. });
+                    m.insns.push(wdec::Instruction { opcode: 0x21, imm_kind: wdec::IMM_INDEX, a: map_lo[i] as u32, .. });
+                    m.insns.push(wdec::Instruction { opcode: 0x20, imm_kind: wdec::IMM_INDEX, a: i as u32, .. });
+                    m.insns.push(wdec::Instruction { opcode: 0xFD1D, imm_kind: wdec::IMM_INDEX, a: 1, .. });
+                    m.insns.push(wdec::Instruction { opcode: 0x21, imm_kind: wdec::IMM_INDEX, a: map_hi[i] as u32, .. });
+                }
+            }
             var rel: i64 = 0;
             while rel < nins {
                 let sk = skip[rel];
+                if sk == 6 {
+                    let lid = m.insns[start + rel].a as i64;
+                    m.insns.push(wdec::Instruction { opcode: 0x22, imm_kind: wdec::IMM_INDEX, a: lid as u32, .. });
+                    m.insns.push(wdec::Instruction { opcode: 0xFD1D, imm_kind: wdec::IMM_INDEX, a: 0, .. });
+                    m.insns.push(wdec::Instruction { opcode: 0x21, imm_kind: wdec::IMM_INDEX, a: map_lo[lid] as u32, .. });
+                    m.insns.push(wdec::Instruction { opcode: 0x20, imm_kind: wdec::IMM_INDEX, a: lid as u32, .. });
+                    m.insns.push(wdec::Instruction { opcode: 0xFD1D, imm_kind: wdec::IMM_INDEX, a: 1, .. });
+                    m.insns.push(wdec::Instruction { opcode: 0x21, imm_kind: wdec::IMM_INDEX, a: map_hi[lid] as u32, .. });
+                    rel += 1;
+                    continue;
+                }
                 if sk == 1 {
                     let c = m.insns[start + rel];
                     let lid = m.insns[start + rel + 1].a as i64;
@@ -649,6 +695,7 @@ fn x64_scalarize_body(m: wdec::Module&, bi: i64) -> bool {
     }
 
     // --- Pass B: Single-def depth-0 constant scalar local propagation ---
+    if !do_const_prop { return any_changed; }
     let b2 = m.bodies[bi];
     let s2 = b2.insns_start;
     let e2 = s2 + b2.insns_len;

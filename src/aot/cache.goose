@@ -2,9 +2,27 @@ namespace waot;
 
 import std;
 import os;
+import binary;
 import wasi.tool_files;
 import types.types;
+import types.parallel;
 import runtime.digest;
+
+const MERKLE_JOB: i64 = 0x40000000;
+
+fn merkle256k_worker(slot: i64, total: i64, input: const u8[:], tag: i64, out: u8[>..]&) -> bool {
+    out.clear();
+    if input.len <= 0 || total <= 0 { return false; }
+    let nleaves = (input.len + 262143) / 262144;
+    let start = (slot * nleaves) / total;
+    let end = ((slot + 1) * nleaves) / total;
+    for li in start..end {
+        let lo = li * 262144;
+        let hi = if lo + 262144 < input.len { lo + 262144 } else { input.len };
+        sha256_pair_fast(input[lo..hi], [], out);
+    }
+    return true;
+}
 
 // Cache keys, instruction selection and entry checks share this profile.
 fn x64_profile(cpu: const u8[:]) -> i32 {
@@ -44,10 +62,130 @@ fn x64_profile(cpu: const u8[:]) -> i32 {
     return 0;
 }
 
-fn sidecar_digest(artifact: const u8[:], digest: u8[>..]&) {
-    if artifact.len <= 262144 { wrt::sha256_hex(artifact, digest); return; }
+fn sha256_pair_fast(part1: const u8[:], part2: const u8[:], out: u8[>..]&) {
+    if !wpath::NATIVE_HOST || part1.len + part2.len < 64 {
+        wrt::sha256_pair(part1, part2, out);
+        return;
+    }
+    var st: u8[32] = [0; 32];
+    let iv = "\x67\xe6\x09\x6a\x85\xae\x67\xbb\x72\xf3\x6e\x3c\x3a\xf5\x4f\xa5\x7f\x52\x0e\x51\x8c\x68\x05\x9b\xab\xd9\x83\x1f\x19\xcd\xe0\x5b";
+    for i in 0..32 { st[i] = iv[i]; }
+    var hw_checked = false;
+    let n1 = part1.len & ~63;
+    if n1 > 0 {
+        if !wpath::host_sha256_blocks(st, part1[..n1]) {
+            wrt::sha256_pair(part1, part2, out);
+            return;
+        }
+        hw_checked = true;
+    }
+    var tail: u8[128] = [0; 128];
+    var tlen: i64 = 0;
+    for i in n1..part1.len { tail[tlen] = part1[i]; tlen += 1; }
+    var at2: i64 = 0;
+    if tlen > 0 {
+        while tlen < 64 && at2 < part2.len { tail[tlen] = part2[at2]; tlen += 1; at2 += 1; }
+        if tlen == 64 {
+            if !wpath::host_sha256_blocks(st, tail[..64]) {
+                wrt::sha256_pair(part1, part2, out);
+                return;
+            }
+            hw_checked = true;
+            tlen = 0;
+        }
+    }
+    let rem2 = part2.len - at2;
+    let n2 = rem2 & ~63;
+    if n2 > 0 {
+        if !wpath::host_sha256_blocks(st, part2[at2..at2 + n2]) {
+            wrt::sha256_pair(part1, part2, out);
+            return;
+        }
+        hw_checked = true;
+        at2 += n2;
+    }
+    for i in at2..part2.len { tail[tlen] = part2[i]; tlen += 1; }
+    tail[tlen] = 0x80;
+    tlen += 1;
+    let final_len: i64 = if tlen <= 56 { 64 } else { 128 };
+    while tlen < final_len - 8 { tail[tlen] = 0; tlen += 1; }
+    let bits: u64 = ((part1.len as u64) + (part2.len as u64)) * 8;
+    tail[final_len - 8] = (bits >> 56) as! u8;
+    tail[final_len - 7] = (bits >> 48) as! u8;
+    tail[final_len - 6] = (bits >> 40) as! u8;
+    tail[final_len - 5] = (bits >> 32) as! u8;
+    tail[final_len - 4] = (bits >> 24) as! u8;
+    tail[final_len - 3] = (bits >> 16) as! u8;
+    tail[final_len - 2] = (bits >> 8) as! u8;
+    tail[final_len - 1] = bits as! u8;
+    if !wpath::host_sha256_blocks(st, tail[..final_len]) {
+        if !hw_checked {
+            wrt::sha256_pair(part1, part2, out);
+            return;
+        }
+    }
+    for i in 0..8 { binary::write_u32be(out, binary::u32le(st, i * 4)); }
+}
+
+fn sha256_pair_fast_hex(part1: const u8[:], part2: const u8[:], out: u8[>..]&) {
+    var digest: u8[>..] = [];
+    sha256_pair_fast(part1, part2, digest);
+    wrt::digest_hex(digest, out);
+}
+
+fn merkle256k_fast(src: const u8[:], out: u8[>..]&) {
+    if !wpath::NATIVE_HOST { wrt::merkle256k(src, out); return; }
     var root: u8[>..] = [];
-    wrt::merkle256k(artifact, root);
+    root.append("WTIME-MERKLE256K-1");
+    binary::write_u64le(root, src.len as u64);
+    var at: i64 = 0;
+    while true {
+        let end = if at + 262144 < src.len { at + 262144 } else { src.len };
+        sha256_pair_fast(src[at..end], [], root);
+        if end == src.len { break; }
+        at = end;
+    }
+    sha256_pair_fast(root, [], out);
+}
+
+fn sidecar_digest(artifact: const u8[:], digest: u8[>..]&, allow_parallel: bool = false) {
+    if artifact.len <= 262144 { sha256_pair_fast_hex(artifact, [], digest); return; }
+    var root: u8[>..] = [];
+    // Only parallelize very large artifacts (>= 8 MiB) where leaf hashing outweighs worker input copy.
+    if allow_parallel && artifact.len >= 8388608 {
+        let nleaves = (artifact.len + 262143) / 262144;
+        let avail = wtype::map_available();
+        if nleaves >= 2 && avail >= 2 {
+            var lanes = if nleaves < avail { nleaves } else { avail };
+            if lanes > 8 { lanes = 8; }
+            var workers: i64[>..] = [];
+            let handle = wtype::spawn_blob_workers(artifact, MERKLE_JOB, lanes, workers);
+            if handle > 0 {
+                var tree: u8[>..] = [];
+                tree.append("WTIME-MERKLE256K-1");
+                binary::write_u64le(tree, artifact.len as u64);
+                var leaf0: u8[>..] = [];
+                var ok = merkle256k_worker(0, lanes, artifact, MERKLE_JOB, leaf0);
+                let joined = wtype::join_blob_workers(workers);
+                ok = ok && joined;
+                if ok { tree.append(leaf0); }
+                for slot in 1..lanes {
+                    if !ok { break; }
+                    let expected = (((slot + 1) * nleaves) / lanes - (slot * nleaves) / lanes) * 32;
+                    let sz = wtype::blob_take(tree, handle, slot);
+                    if sz != expected { ok = false; break; }
+                }
+                let _ = wtype::blob_close(handle);
+                if ok && tree.len == 26 + nleaves * 32 {
+                    sha256_pair_fast(tree, [], root);
+                    digest.append("merkle256k:");
+                    wrt::digest_hex(root, digest);
+                    return;
+                }
+            }
+        }
+    }
+    merkle256k_fast(artifact, root);
     digest.append("merkle256k:");
     wrt::digest_hex(root, digest);
 }
