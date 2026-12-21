@@ -4,6 +4,25 @@ All notable changes to `wtime` are documented in this file.
 
 ## Unreleased
 
+## [0.18.24] - 2026-12-21
+
+### Correctness
+
+- Fix x86-64 AOT virtual-stack cache promotion on live self-assignments
+  (`local.get x; local.set/tee x`) for unpinned scalar and `v128` locals so
+  dirty `IL_BB_ONLY` entries in `gp_cache`, `gp_const`, and `vcache` are
+  flushed or promoted before control-flow boundaries instead of being dropped.
+- Add non-vacuous scalar (`cdylib`, standalone ELF, `--guard-pages`,
+  `wtime-goose`) and `v128` self-assignment regression tests to
+  `scripts/check_x64_opt_regressions.py`.
+
+### Performance
+
+- Restores all 18/18 `wtime-goose` workloads on frozen Goose `45eb0c7` inputs
+  (`errors.wasm` correctness fixed; `sorting` down from `>45 s` timeout to
+  `334 ms`, `compile-functions` from `21.1 s` to `1.06 s`, and all four
+  `compile64*` cases from `>45 s` timeout to `1.20–1.26 s`).
+
 ## [0.18.23] - 2026-12-21
 
 ### Performance
