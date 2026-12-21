@@ -4,6 +4,37 @@ All notable changes to `wtime` are documented in this file.
 
 ## Unreleased
 
+## [0.18.21] - 2026-12-21
+
+### Performance
+
+- Keep x86-64 scalar `f32`/`f64` operands natively in XMM registers with
+  RIP-relative constant folding and cross-call/non-crossing `XMM4..XMM15` local
+  pinning, while preserving specialized `float_sums`, GEMM, escape, and
+  heapsort loop templates.
+- Add AVX2 integer dot/reduction/load-op loop auto-vectorization
+  (`x64_vec_loops.goose`), baseline SSE2 64-byte dynamic `memory.fill`,
+  memory64 `base+const` bounds coalescing, and immediate-to-memory store folding.
+- Enable Wasm-level small-function inlining, `v128` slice SROA, constant local
+  propagation, and fast `R11` jump-table `call_indirect` dispatch on `--cdylib`
+  modules.
+- Add Wasm identical-code folding (ICF), shared `memset`/`memmove` and compact
+  `--opt-size` bounds-check helpers, tuned LZMA1 `--compress`, and true
+  single-pass `--baseline` compilation.
+- Overhaul AArch64 codegen with virtual operand stack caching, callee-saved
+  local pinning, fused compare+branch peepholes, canonical-order multi-threaded
+  compilation (`a64_parallel.goose`), and standalone LZMA1+BCJ `--compress`
+  executables (`a64_compress.goose`).
+
+### Correctness
+
+- Fix inverted GC guard (`a.collect < 0`) on unused `v128` parameters in
+  frameless x64 functions and preserve `bytes`/`customs` slices in
+  `inline_clone_module`.
+- Exclude unary `i64.eqz` (`0x50`) from AArch64 binary comparison peepholes,
+  mark wrapped inlined blocks as needing stack restore, and make parallel
+  AArch64 builds bit-exact across worker counts and hosts.
+
 ## [0.18.20] - 2026-12-21
 
 ### Correctness
