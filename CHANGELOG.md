@@ -4,6 +4,22 @@ All notable changes to `wtime` are documented in this file.
 
 ## Unreleased
 
+## [0.18.26] - 2026-12-21
+
+### Performance
+
+- On x64, skip scalar global reads when the following local assignment is
+  dead. Give shorter stack offsets to locals that need reloading. The
+  [Surf lookup benchmark](https://github.com/mewhhaha/wtime/pull/45)
+  improved by 5.9% in one toolchain and 0.1% with the CI bootstrap.
+
+### Testing
+
+- Check that repeated overwritten global snapshots add no code, while live
+  snapshots and the value produced by `local.tee` survive.
+- Exercise incremental import reference edits in multiple workers when two
+  function bodies change.
+
 ## [0.18.25] - 2026-12-21
 
 ### Correctness
