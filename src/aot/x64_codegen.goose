@@ -3116,9 +3116,9 @@ fn x64_compile_func(
     let use_eh_vs = !a.baseline && a.exceptions && !checked && a.native_program && !a.native_gc && !recording && (!pgo_mixed || pgo_hot)
         && !a.recording_layout && !debug_info && !inline_body && !spectre && a.leaves.len == 0;
     let callee_saved_calls = ((!a.baseline || use_base_vs) && (!a.exceptions || use_eh_vs) && !host_tail && !pgo_mixed && !recording) || use_store_vs;
-    // Incremental baseline reuses cached bodies across edits without hashing module-wide
+    // Incremental compilation reuses cached bodies across edits without hashing module-wide
     // import references, so keep indirect calls conservative while a session is active.
-    let indirect_safe = callee_saved_calls && !store && !vs_has_import_ref(m) && !(a.baseline && a.first_local_label > 0);
+    let indirect_safe = callee_saved_calls && !store && !vs_has_import_ref(m) && a.first_local_label == 0;
     let controls = (managed && !use_store_vs) || body.needs_stack_restore;
     let optimize = !a.baseline && !managed && !recording && (!pgo_mixed || pgo_hot);
     // The recursive scalar lowering has multiple untracked stack frames.
@@ -4459,15 +4459,10 @@ fn compile_x64_emit_all(
         var guard_funcs: GuardFuncInfo[>..] = [];
         native_detect_guard_funcs(m, vectors, guard_funcs);
         var fast_lbls: i64[>..] = [];
-        let total_f = wdec::mod_total_funcs(m);
-        fast_lbls.resize(total_f, -1);
         if !cdylib {
-            for bi in 0..m.bodies.len {
-                let fidx = (m.imported_funcs as i64) + bi;
-                let ty = m.subtypes[m.functions[bi]];
-                if !vs_is_fast_sig(m, ty) { continue; }
-                fast_lbls[fidx] = x64_new_label(a);
-            }
+            vs_prepare_fast_abi(a, m, fast_lbls, false, false);
+        } else {
+            fast_lbls.resize(wdec::mod_total_funcs(m), -1);
         }
         var base_stubs = ColdStubPool {
             allow_traps: false,

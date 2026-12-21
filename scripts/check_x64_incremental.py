@@ -122,6 +122,57 @@ def parallel_edits(compiler, root, goose):
     return observations
 
 
+def import_ref_edit(compiler, root):
+    # P1-R15-1: Edit 1 compiles $caller with no imported funcref in any body
+    # (vs_has_import_ref == false). Edit 2 only modifies sibling $setup to store
+    # (ref.func $clock) into table 0; $caller is reused from the incremental cache
+    # and must still preserve its pinned scalar locals (R8, etc.) across the
+    # indirect call to host_guest_clock (which clobbers R8/RDX/RAX).
+    path = root / "import_ref.wasm"
+    cache = root / "import_ref"
+    switches = ["--baseline", "--incremental"]
+    for i, use_import in enumerate((False, True)):
+        target = "$clock" if use_import else "$local_fn"
+        wat = f"""(module
+          (type $tclk (func (result i64)))
+          (import "env" "gs_os_clock_ns" (func $clock (type $tclk)))
+          (export "c" (func $clock))
+          (table 1 funcref)
+          (elem declare func $local_fn)
+          (func $local_fn (type $tclk) (i64.const 1))
+          (func $setup
+            (table.set 0 (i32.const 0) (ref.func {target})))
+          (func $caller (param $x i64) (result i64)
+            (local $a i64) (local $b i64) (local $c i64) (local $d i64) (local $e i64)
+            (local.set $a (i64.add (local.get $x) (i64.const 11)))
+            (local.set $b (i64.add (local.get $x) (i64.const 23)))
+            (local.set $c (i64.add (local.get $x) (i64.const 37)))
+            (local.set $d (i64.add (local.get $x) (i64.const 53)))
+            (local.set $e (i64.add (local.get $x) (i64.const 71)))
+            (drop (call_indirect (type $tclk) (i32.const 0)))
+            (i64.add (local.get $x)
+              (i64.add (local.get $a)
+                (i64.add (local.get $b)
+                  (i64.add (local.get $c)
+                    (i64.add (local.get $d) (local.get $e)))))))
+          (func (export "_start") (result i32)
+            (call $setup)
+            (i32.wrap_i64 (call $caller (i64.const 1)))))"""
+        subprocess.run(["wat2wasm", "-", "-o", path], input=wat, text=True, check=True)
+        for jobs in (1, 2):
+            cdir = cache if jobs == 1 else root / "import_ref_par"
+            artifact, counts = build(compiler, path, cdir, *switches, jobs=jobs)
+            assert counts == ((0, 4) if i == 0 else (3, 1)), (jobs, i, counts)
+            result = subprocess.run([artifact], capture_output=True, timeout=10)
+            # (1 + 12 + 24 + 38 + 54 + 72) = 201
+            assert (result.returncode, result.stdout, result.stderr) == (201, b"", b""), (
+                f"import_ref_edit failed (jobs={jobs}, use_import={use_import}): "
+                f"rc={result.returncode} out={result.stdout!r} err={result.stderr!r}"
+            )
+            cold, cstats = build(compiler, path, root / f"import_ref_cold_{jobs}_{i}", *switches)
+            assert cstats == (0, 4) and cold.read_bytes() == artifact.read_bytes(), (jobs, i)
+
+
 def replay(compiler, root, goose):
     path = root / "input.wasm"
     cache = root / "cache"
@@ -163,6 +214,8 @@ def replay(compiler, root, goose):
         transcript.append(result)
     relocation_edits(compiler, root, goose)
     transcript.extend(parallel_edits(compiler, root, goose))
+    if goose:
+        import_ref_edit(compiler, root)
     return transcript
 
 
