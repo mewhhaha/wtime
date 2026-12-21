@@ -55,6 +55,8 @@ fn a64_aot_worker(slot: i64, total_slots: i64, input: const u8[:], tag: i64, out
     let library = (tag & 1) != 0;
     let small = (tag & 2) != 0;
     let compress = (tag & 4) != 0;
+    let implicit_g32 = (tag & 8) != 0;
+    let implicit_g64 = (tag & 16) != 0;
     let feats = wtype::features_all_phase3_core();
     let lims = wtype::limits_default();
     var m = wdec::Module {};
@@ -107,7 +109,7 @@ fn a64_aot_worker(slot: i64, total_slots: i64, input: const u8[:], tag: i64, out
     }
     let initial_work = state.type_work_left;
 
-    var local_a = A64Asm { streaming: true, .. };
+    var local_a = A64Asm { implicit_guards32: implicit_g32, implicit_guards64: implicit_g64, compress: compress, streaming: true, .. };
     if !library { local_a.extra_base = 8192; }
     if library { local_a.profile_base = 72; }
 
@@ -138,6 +140,9 @@ fn a64_aot_worker(slot: i64, total_slots: i64, input: const u8[:], tag: i64, out
     let global_mem_trap = a64_new_label(local_a);
     var copy_sym = a64_new_label(local_a);
     var fill_sym = a64_new_label(local_a);
+    var copy_mem0_sym = a64_new_label(local_a);
+    var fill_mem0_sym = a64_new_label(local_a);
+    var stack_chk_sym = a64_new_label(local_a);
     var dispatch: i64[>..] = [];
     for _ in 0..m.subtypes.len { dispatch.push(a64_new_label(local_a)); }
 
@@ -247,7 +252,7 @@ fn a64_aot_worker(slot: i64, total_slots: i64, input: const u8[:], tag: i64, out
         let w0 = local_a.words.len;
         let fx_begin = local_a.fixups.len;
         let ce = a64_compile_one_body(local_a, m, bi, func_lbls, fast_lbls, guard_funcs,
-            dispatch, tail_dispatch, copy_sym, fill_sym, 0, true, library, small,
+            dispatch, tail_dispatch, copy_sym, fill_sym, copy_mem0_sym, fill_mem0_sym, stack_chk_sym, 0, true, library, small,
             ignored_dbg, false, empty_pgo, null);
         if !wtype::err_is_ok(ce) || local_a.rodata.len != 0 || local_a.ro_refs.len != 0 {
             out.push(0);
@@ -419,7 +424,11 @@ fn try_compile_a64_parallel(
     let meta_len = (m_out.bytes.len - meta_start) as u32;
     binary::write_u32le(m_out.bytes, meta_len);
 
-    let tag = A64_JOB | (if options.cdylib { 1 } else { 0 }) | (if options.small { 2 } else { 0 }) | (if options.compress { 4 } else { 0 });
+    let can_guards = !options.cdylib && !options.spectre && m_out.imported_memories == 0
+        && m_out.memories.len > 0 && !m_out.memories[0].shared && m_out.memories[0].page_size_log2 == 16;
+    let g32_bit: i64 = if can_guards && m_out.memories[0].index_type == wtype::IndexType.I32 { 8 } else { 0 };
+    let g64_bit: i64 = if can_guards && m_out.memories[0].index_type == wtype::IndexType.I64 { 16 } else { 0 };
+    let tag = A64_JOB | g32_bit | g64_bit | (if options.cdylib { 1 } else { 0 }) | (if options.small { 2 } else { 0 }) | (if options.compress { 4 } else { 0 });
     var workers: i64[>..] = [];
     var handle: i64 = -1;
     if lanes > 1 {

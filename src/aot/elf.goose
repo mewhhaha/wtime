@@ -30,6 +30,13 @@ fn push_zeros(out: u8[>..]&, count: i64) {
 // A compact executable can share the header's read-only page with
 // constants. Keep executable and writable data in separate mappings.
 let ELF_PACKED_RO: u64 = 176; // ELF header and two program headers
+let ELF_TINY_CODE: u64 = 128; // ELF header (64B) + single PT_LOAD (56B) + 8B pad
+
+fn static_is_tiny(machine: u16, code_len: u64, ro_len: u64, frame: i64, state_bytes: u64, tls: bool, flat_tool: bool) -> bool {
+    if machine != EM_X86_64 || tls || state_bytes != 0 || frame >= 0 || flat_tool { return false; }
+    return align_up(ELF_TINY_CODE + code_len, 16) + ro_len <= 4096;
+}
+
 fn static_ro_offset(code: u64, ro: u64, small: bool) -> u64 {
     if small && ro > 0 && ro <= ELF_CODE_OFFSET-ELF_PACKED_RO { return ELF_PACKED_RO; }
     return align_up(ELF_CODE_OFFSET+code,0x1000);
@@ -53,7 +60,45 @@ fn emit_static_elf64(
     flat_tool: bool = false,
 ) -> u64 {
     let code_len: u64 = code.len as u64;
-    let ro_off = static_ro_offset(code_len,rodata.len as u64,small);
+    let ro_len: u64 = rodata.len as u64;
+    if static_is_tiny(machine, code_len, ro_len, frame, state_bytes, tls, flat_tool) {
+        let ro_off = align_up(ELF_TINY_CODE + code_len, 16);
+        let ro_vaddr = ELF_BASE_VADDR + ro_off;
+        let total_len = ro_off + ro_len;
+        out.push(0x7F); out.push('E'); out.push('L'); out.push('F');
+        out.push(2); out.push(1); out.push(1); out.push(0);
+        push_zeros(out, 8);
+        binary::write_u16le(out, ET_EXEC);
+        binary::write_u16le(out, machine);
+        binary::write_u32le(out, 1);
+        binary::write_u64le(out, ELF_BASE_VADDR + ELF_TINY_CODE + entry_code_off);
+        binary::write_u64le(out, 64);
+        binary::write_u64le(out, 0);
+        binary::write_u32le(out, 0);
+        binary::write_u16le(out, 64);
+        binary::write_u16le(out, 56);
+        binary::write_u16le(out, 1);
+        binary::write_u16le(out, 0);
+        binary::write_u16le(out, 0);
+        binary::write_u16le(out, 0);
+        // Single RX PT_LOAD covering ehdr + phdr + code + rodata within one 4 KiB page.
+        binary::write_u32le(out, 1);
+        binary::write_u32le(out, 5);
+        binary::write_u64le(out, 0);
+        binary::write_u64le(out, ELF_BASE_VADDR);
+        binary::write_u64le(out, ELF_BASE_VADDR);
+        binary::write_u64le(out, total_len);
+        binary::write_u64le(out, total_len);
+        binary::write_u64le(out, 4096);
+        push_zeros(out, (ELF_TINY_CODE as i64) - out.len);
+        out.append(code);
+        if ro_len > 0 {
+            push_zeros(out, (ro_off as i64) - out.len);
+            out.append(rodata);
+        }
+        return ro_vaddr;
+    }
+    let ro_off = static_ro_offset(code_len,ro_len,small);
     let packed = ro_off == ELF_PACKED_RO;
     // A Mach-O tool consumes the code and constants as one flat section.
     let gap: u64 = if machine == EM_AARCH64 && !flat_tool { ELF_ARM_GAP } else { 0 };
@@ -61,7 +106,6 @@ fn emit_static_elf64(
     let text_base = ELF_BASE_VADDR+gap;
     let ro_base = if packed { ELF_BASE_VADDR } else { ELF_BASE_VADDR+2*gap };
     let ro_vaddr = ro_base+ro_off;
-    let ro_len: u64 = rodata.len as u64;
     var phnum: u16 = if ro_len > 0 && !packed { 3 } else { 2 };
     if state_bytes != 0 { phnum += 1; }
     // TLS hosts use a separate page for the binding table and dynamic

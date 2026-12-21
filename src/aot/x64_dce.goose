@@ -250,6 +250,158 @@ fn dce_scan_raw_body(raw: const u8[:], m: const wdec::Module&, bi: i64,
     return true;
 }
 
+// Check whether table 0 is never mutated by any instruction (decoded module).
+fn x64_table0_immutable_decoded(m: const wdec::Module&) -> bool {
+    if m.tables.len == 0 || m.imported_tables > 0 { return false; }
+    if m.tables[0].ty.limits.min == 0 || m.tables[0].ty.limits.min > 64 { return false; }
+    for ins in m.insns {
+        let op = ins.opcode;
+        if op == 0x26 && ins.a == 0 { return false; }
+        if op == 0xFC0C && ins.b == 0 { return false; } // table.init (a=elem, b=dst_table)
+        if op == 0xFC0E && ins.a == 0 { return false; } // table.copy (a=dst_table, b=src_table)
+        if op == 0xFC0F && ins.a == 0 { return false; } // table.grow
+        if op == 0xFC11 && ins.a == 0 { return false; } // table.fill
+    }
+    return true;
+}
+
+// Conservative raw-Wasm check matching `x64_table0_immutable_decoded` for parallel mode.
+fn x64_table0_immutable_raw(raw: const u8[:], m: const wdec::Module&) -> bool {
+    if m.tables.len == 0 || m.imported_tables > 0 { return false; }
+    if m.tables[0].ty.limits.min == 0 || m.tables[0].ty.limits.min > 64 { return false; }
+    for bi in 0..m.bodies.len {
+        let sp = m.bodies[bi].body_span;
+        var p = sp.start;
+        let end = sp.end;
+        if p < 0 || end > raw.len || p >= end { return false; }
+        let n_decls, ok0 = dce_uleb32(raw, p, end);
+        if !ok0 { return false; }
+        for _ in 0..n_decls {
+            let _, okc = dce_uleb32(raw, p, end);
+            if !okc || p >= end { return false; }
+            let vt = raw[p];
+            p += 1;
+            if vt == 0x63 || vt == 0x64 { return false; }
+        }
+        while p < end {
+            let op = raw[p];
+            p += 1;
+            if op == 0x00 || op == 0x01 || op == 0x05 || op == 0x0B || op == 0x0F ||
+               op == 0x1A || op == 0x1B || (op >= 0x45 && op <= 0xC4) || op == 0xD1 {
+                continue;
+            }
+            if op == 0x26 {
+                let tidx, okt = dce_uleb32(raw, p, end);
+                if !okt || tidx == 0 { return false; }
+                continue;
+            }
+            if op == 0x10 || op == 0x12 || op == 0xD2 || op == 0x0C || op == 0x0D ||
+               op == 0x14 || op == 0x15 || (op >= 0x20 && op <= 0x25) || op == 0x3F || op == 0x40 {
+                let _, oka = dce_uleb32(raw, p, end);
+                if !oka { return false; }
+                continue;
+            }
+            if op == 0x02 || op == 0x03 || op == 0x04 {
+                if p >= end { return false; }
+                let bt = raw[p];
+                if bt == 0x63 || bt == 0x64 { return false; }
+                if !dce_skip_leb64(raw, p, end) { return false; }
+                continue;
+            }
+            if op == 0x11 || op == 0x13 {
+                let _, ok1 = dce_uleb32(raw, p, end);
+                let _, ok2 = dce_uleb32(raw, p, end);
+                if !ok1 || !ok2 { return false; }
+                continue;
+            }
+            if op == 0x0E {
+                let cnt, okc = dce_uleb32(raw, p, end);
+                if !okc { return false; }
+                for _ in 0..cnt + 1 {
+                    let _, okl = dce_uleb32(raw, p, end);
+                    if !okl { return false; }
+                }
+                continue;
+            }
+            if op == 0x1C {
+                let cnt, okc = dce_uleb32(raw, p, end);
+                if !okc { return false; }
+                for _ in 0..cnt {
+                    if p >= end { return false; }
+                    let vt = raw[p];
+                    p += 1;
+                    if vt == 0x63 || vt == 0x64 { return false; }
+                }
+                continue;
+            }
+            if op >= 0x28 && op <= 0x3E {
+                if !dce_skip_memarg(raw, p, end) { return false; }
+                continue;
+            }
+            if op == 0x41 || op == 0x42 {
+                if !dce_skip_leb64(raw, p, end) { return false; }
+                continue;
+            }
+            if op == 0x43 { p += 4; if p > end { return false; } continue; }
+            if op == 0x44 { p += 8; if p > end { return false; } continue; }
+            if op == 0xD0 {
+                if p >= end || raw[p] == 0x63 || raw[p] == 0x64 { return false; }
+                if !dce_skip_leb64(raw, p, end) { return false; }
+                continue;
+            }
+            if op == 0xFC {
+                let sub, oks = dce_uleb32(raw, p, end);
+                if !oks { return false; }
+                if sub <= 7 { continue; }
+                if sub == 8 || sub == 10 || sub == 12 || sub == 14 {
+                    let a1, ok1 = dce_uleb32(raw, p, end);
+                    let a2, ok2 = dce_uleb32(raw, p, end);
+                    if !ok1 || !ok2 { return false; }
+                    if (sub == 12 && a2 == 0) || (sub == 14 && a1 == 0) { return false; }
+                    continue;
+                }
+                if sub == 9 || sub == 11 || sub == 13 || (sub >= 15 && sub <= 17) {
+                    let a1, ok1 = dce_uleb32(raw, p, end);
+                    if !ok1 { return false; }
+                    if (sub == 15 || sub == 17) && a1 == 0 { return false; }
+                    continue;
+                }
+                return false;
+            }
+            if op == 0xFD {
+                let sub, oks = dce_uleb32(raw, p, end);
+                if !oks { return false; }
+                if sub <= 11 || sub == 92 || sub == 93 {
+                    if !dce_skip_memarg(raw, p, end) { return false; }
+                    continue;
+                }
+                if sub == 12 || sub == 13 { p += 16; if p > end { return false; } continue; }
+                if sub >= 21 && sub <= 34 { p += 1; if p > end { return false; } continue; }
+                if sub >= 84 && sub <= 91 {
+                    if !dce_skip_memarg(raw, p, end) { return false; }
+                    p += 1;
+                    if p > end { return false; }
+                    continue;
+                }
+                if sub <= 276 { continue; }
+                return false;
+            }
+            if op == 0xFE {
+                let sub, oks = dce_uleb32(raw, p, end);
+                if !oks { return false; }
+                if sub == 3 { p += 1; if p > end { return false; } continue; }
+                if sub <= 2 || (sub >= 16 && sub <= 78) {
+                    if !dce_skip_memarg(raw, p, end) { return false; }
+                    continue;
+                }
+                return false;
+            }
+            return false;
+        }
+    }
+    return true;
+}
+
 // Compute reachable defined bodies from raw Wasm bytes (for parallel mode).
 // Must be called before m.insns is cleared by guard-func scanning.
 fn x64_compute_live_raw(raw: const u8[:], m: const wdec::Module&, live: u8[>..]&) {

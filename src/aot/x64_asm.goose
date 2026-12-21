@@ -23,6 +23,7 @@ let R13: u8 = 13;
 let R14: u8 = 14;
 let R15: u8 = 15;
 let MEM0_LEN_SLOT: i32 = 968;
+let MEM64_GUARD_TAIL: u64 = 0x400000; // 4 MiB PROT_NONE tail for standalone memory64 guard-page BCE
 
 // Condition codes (0x80 + cc for jcc rel32, 0x90 + cc for setcc)
 let CC_O: u8 = 0x0;
@@ -183,6 +184,9 @@ root struct X64Asm {
     regions: X64Region[>..] = [],
     native_program: bool = false,
     implicit_guards: bool = false,
+    implicit_guards64: bool = false,
+    static_table0: bool = false,
+    static_table0_slots: i32[>..] = [],
     free_r13_r14: bool = false,
     cold_outlining: bool = false,
     cold_depth: i32 = 0,
@@ -1127,6 +1131,22 @@ fn x64_vex_rrr(a: X64Asm&, map: u8, pp: u8, wide: bool, op: u8, dst: u8, v: u8, 
     a.code.push((if wide { 0x80 } else { 0 }) | ((v ^ 15) << 3) | pp);
     a.code.push(op);
     x64_modrm_reg(a,dst,src);
+}
+
+fn x64_vex_shift_imm(a: X64Asm&, sh_op: u8, ext: u8, dst: u8, src: u8, imm: u8) {
+    x64_vex_rrr(a, 1, 1, false, sh_op, ext, dst, src);
+    a.code.push(imm);
+}
+
+// VEX.128.0F RIP-relative rodata fold: dst = op(v, [rip + ro_off])
+fn x64_vex_rip(a: X64Asm&, pp: u8, op: u8, dst: u8, v: u8, ro_off: i64) {
+    a.code.push(0xc4);
+    a.code.push((0xe0 ^ ((dst & 8) << 4)) | 1);
+    a.code.push(((v ^ 15) << 3) | pp);
+    a.code.push(op);
+    a.code.push(((dst & 7) << 3) | 5);
+    a.fixups.push(X64Fixup { pos: a.code.len, label: ro_off, kind: 2 });
+    binary::write_i32le(a.code, 0);
 }
 
 fn x64_bmi_shift(a: X64Asm&, wide: bool, sub: u8, dst: u8, count: u8) {

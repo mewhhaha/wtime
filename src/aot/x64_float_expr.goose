@@ -16,6 +16,7 @@ struct FloatSums {
     checked_reserve: u16 = 0,
     cached_call: i64 = -1,
     next_ip: i64 = -1,
+    hoisted_glob: i32 = -1,
     field_count: i64 = 0,
     fields: u32[4] = [0; 4],
     field_dirty: u32 = 0, // A bit per updated pair, indexed by its low lane.
@@ -98,6 +99,36 @@ fn float_sums_enter(a: X64Asm&, vs: const X64VState&, m: const wdec::Module&, bi
         previous_gap = gap;
         if sums.count == 6 { break; }
     }
+    // Hoist one loop-invariant read-only f64 global into XMM7 (broadcast via MOVDDUP).
+    // XMM7 is untouched by x64_vreg scratch (XMM0..3), numeric leaves (XMM0..6),
+    // memory.copy <= 64 (XMM0..3), fields (XMM8..9), sums (XMM10..15), and depth <= 3 float exprs.
+    sums.hoisted_glob = -1;
+    if sums.count > 0 && !vs.has_shared_regs && a.isa >= 3 {
+        var cand: i32 = -1;
+        var reads_c: i64 = 0;
+        for pc in ip+1..stop {
+            let ins = m.insns[pc];
+            if ins.opcode == 0x23 {
+                let gt, ok = wdec::mod_global_type(m, ins.a);
+                if ok && gt.value.kind == wtype::ValKind.F64 {
+                    if cand < 0 { cand = ins.a as i32; reads_c = 1; }
+                    else if cand == (ins.a as i32) { reads_c += 1; }
+                }
+            }
+        }
+        if cand >= 0 && reads_c >= 2 {
+            var written = false;
+            for pc in ip+1..stop {
+                if m.insns[pc].opcode == 0x24 && (m.insns[pc].a as i32) == cand {
+                    written = true; break;
+                }
+            }
+            if !written {
+                x64_sse_op_rm(a, 0xF2, 0x12, 7, R14, ((cand as i64) * 8) as! i32);
+                sums.hoisted_glob = cand;
+            }
+        }
+    }
 }
 
 fn float_sums_exit(a: X64Asm&, vs: const X64VState&, offsets: const i32[:], sums: FloatSums&) {
@@ -114,6 +145,7 @@ fn float_sums_exit(a: X64Asm&, vs: const X64VState&, offsets: const i32[:], sums
     }
     sums.count = 0;
     sums.exit_ip = -1;
+    sums.hoisted_glob = -1;
 }
 
 // The first expression has already passed the scalar checks. Match
@@ -303,9 +335,14 @@ fn x64_float_fields(a: X64Asm&, vs: X64VState&, m: const wdec::Module&, bi: i64,
 
 // Consecutive expressions leave RSP and the stack floor unchanged. Keep
 // the first check at its original site and recheck only deeper leaves.
-fn float_stack_check(a: X64Asm&, leaf: X64NumericLeaf, trap: i64, sums: FloatSums&) {
+fn float_stack_check(a: X64Asm&, vs: X64VState&, leaf: X64NumericLeaf, trap: i64, sums: FloatSums&) {
     if leaf.reserve > sums.checked_reserve {
-        numeric_stack_check(a, leaf, trap);
+        if (leaf.reserve as i32) > vs.checked_inline_reserve {
+            numeric_stack_check(a, leaf, trap);
+            if vs.stack.len == 0 && !vs.save_heights {
+                vs.checked_inline_reserve = leaf.reserve as i32;
+            }
+        }
         sums.checked_reserve = leaf.reserve;
     }
 }
@@ -372,7 +409,7 @@ fn x64_float_expr(a: X64Asm&, vs: X64VState&, m: const wdec::Module&, bi: i64,
             depth = depth-arity+1;
             ops += 1;
         } else { return ip; }
-        if depth == 0 || depth > 8 || (sums.count > 0 && depth > 6) || (sums.field_count > 0 && depth > 4) { break; }
+        if depth == 0 || depth > 8 || (sums.count > 0 && depth > 6) || (sums.field_count > 0 && depth > 4) || (sums.hoisted_glob >= 0 && depth > 3) { break; }
     }
     if depth != 0 || ops == 0 { return ip; }
 
@@ -444,7 +481,7 @@ fn x64_float_expr(a: X64Asm&, vs: X64VState&, m: const wdec::Module&, bi: i64,
                 if lane >= 0 && (lane & 1) == 0 && sums.fields[lane+1] == m.insns[args+1].a {
                     let leaf = a.numeric_leaves[m.insns[call].a];
                     vs.inline_budget -= (leaf.xmm_len as i64)+24;
-                    float_stack_check(a, leaf, trap, sums);
+                    float_stack_check(a, vs, leaf, trap, sums);
                     let x = 8+((lane/2) as u8);
                     if a.isa >= 3 { x64_vex_rrr(a, 1, 1, false, 0x59, 0, x, x); }
                     else {
@@ -555,8 +592,14 @@ fn x64_float_expr(a: X64Asm&, vs: X64VState&, m: const wdec::Module&, bi: i64,
             }
             if op == 0x21 { top -= 1; }
         } else if op == 0x23 {
-            // MOVDDUP reads the single global slot into both lanes.
-            x64_sse_op_rm(a, scalar, if pair { 0x12 } else { 0x10 }, top, R14, ((idx as i64)*8) as! i32);
+            // Reuse loop-hoisted broadcast in XMM7 when available; otherwise MOVDDUP/MOVSD.
+            if wide && sums.hoisted_glob == (idx as i32) && a.isa >= 3 && (borrow || call < 0 || start_ip == call + 1) {
+                src[top] = 7;
+            } else if wide && sums.hoisted_glob == (idx as i32) {
+                x64_sse_op(a, 0x66, 0x6F, top, 7);
+            } else {
+                x64_sse_op_rm(a, scalar, if pair { 0x12 } else { 0x10 }, top, R14, ((idx as i64)*8) as! i32);
+            }
             top += 1;
         } else if op == literal {
             if clamp && pc >= call-2 && pc < call { continue; }
@@ -573,17 +616,38 @@ fn x64_float_expr(a: X64Asm&, vs: X64VState&, m: const wdec::Module&, bi: i64,
             let size = if clamp { 16 } else if pair { leaf.pair_len as i64 } else { leaf.xmm_len as i64 };
             vs.inline_budget -= size+24;
             // Both calls have the same floor and no intervening stack change.
-            float_stack_check(a, leaf, trap, sums);
+            float_stack_check(a, vs, leaf, trap, sums);
             if clamp {
                 // Both skipped literals are broadcast in aligned read-only data.
                 let lo = m.insns[pc-2].u64_val;
                 let hi = m.insns[pc-1].u64_val;
-                if src[top-1] != top-1 {
-                    x64_sse_op(a, 0x66, 0x6F, top-1, src[top-1]);
-                    src[top-1] = top-1;
+                let lo_ro = x64_add_v128_rodata(a, lo, lo);
+                let hi_ro = x64_add_v128_rodata(a, hi, hi);
+                var dst_c: u8 = top-1;
+                if a.isa >= 3 && sums.field_count > 0 && pc + 1 < stop
+                    && (m.insns[pc + 1].opcode == 0x21 || m.insns[pc + 1].opcode == 0x22) {
+                    let tlane = float_lane(sums, m.insns[pc + 1].a);
+                    if tlane >= 0 && (tlane & 1) == 0 && sums.fields[tlane + 1] == m.insns[pc + 1 + stride].a {
+                        let tx = 8 + ((tlane / 2) as u8);
+                        var safe_tx = true;
+                        for kk in 4..(top - 1) {
+                            if src[kk] == tx { safe_tx = false; break; }
+                        }
+                        if safe_tx { dst_c = tx; }
+                    }
                 }
-                x64_sse_rip(a, 0x5F, top-1, x64_add_v128_rodata(a, lo, lo));
-                x64_sse_rip(a, 0x5D, top-1, x64_add_v128_rodata(a, hi, hi));
+                if a.isa >= 3 {
+                    x64_vex_rip(a, 1, 0x5F, dst_c, src[top-1], lo_ro);
+                    x64_vex_rip(a, 1, 0x5D, dst_c, dst_c, hi_ro);
+                    src[top-1] = dst_c;
+                } else {
+                    if src[top-1] != top-1 {
+                        x64_sse_op(a, 0x66, 0x6F, top-1, src[top-1]);
+                        src[top-1] = top-1;
+                    }
+                    x64_sse_rip(a, 0x5F, top-1, lo_ro);
+                    x64_sse_rip(a, 0x5D, top-1, hi_ro);
+                }
                 continue;
             }
             top -= arity as u8;

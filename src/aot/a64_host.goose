@@ -63,6 +63,9 @@ fn a64_scalar_code(op: u16) -> u32 {
     return codes[op-0x28];
 }
 
+let A64_MEM64_GUARD_TAIL: u64 = 0x400000;
+let A64_MEM32_GUARD_SIZE: u64 = 0x100400000; // 4 GiB + 4 MiB PROT_NONE
+
 // Memory zero has a stable base and bound between calls and growth. Track a
 // successful end check relative to an unchanged local in this basic block.
 struct A64Range {
@@ -71,40 +74,95 @@ struct A64Range {
 }
 
 fn a64_register_access(a: A64Asm&, ins: const wdec::Instruction&, wide: bool,
-                       depth: u32&, local: i64, checked: A64Range&) {
+                       depth: u32&, local: i64, checked: A64Range&,
+                       pin_addr: i32 = -1, pin_data: i32 = -1, zero_store: bool = false) {
     let store = ins.opcode >= 0x36;
     let code = a64_scalar_code(ins.opcode);
     let shift = code>>30;
     let width: u32 = 1<<shift;
     let off = ins.u64_val as u32;
     let end = off+width;
+    var addr: u32 = 0;
+    var data: u32 = 0;
     if store {
-        if depth == 0 { a64_pop_x22(a,1); }
-        else if depth == 1 { a64_mov_rr(a,true,1,0); }
-        if depth < 2 { a64_pop_x22(a,0); depth = 2; }
-        depth -= 2;
-    } else if depth == 0 { a64_pop_x22(a,0); depth = 1; }
-    let addr = if store { depth } else { depth-1 };
-    let data = if store { addr+1 } else { addr };
-    if !wide { a64_mov_rr(a,false,addr,addr); }
-    if local < 0 || local != checked.local || end > checked.end {
+        if pin_addr >= 0 {
+            addr = pin_addr as u32;
+            if zero_store {
+                data = 31; // XZR/WZR
+            } else if pin_data >= 0 {
+                data = pin_data as u32;
+            } else {
+                if depth == 0 { a64_pop_x22(a, 0); depth = 1; }
+                depth -= 1;
+                data = depth;
+            }
+        } else if zero_store {
+            if depth == 0 { a64_pop_x22(a, 0); depth = 1; }
+            depth -= 1;
+            addr = depth;
+            data = 31;
+        } else {
+            if depth == 0 { a64_pop_x22(a, 1); }
+            else if depth == 1 { a64_mov_rr(a, true, 1, 0); }
+            if depth < 2 { a64_pop_x22(a, 0); depth = 2; }
+            depth -= 2;
+            addr = depth;
+            data = addr + 1;
+        }
+    } else {
+        if pin_addr >= 0 {
+            addr = pin_addr as u32;
+            if depth == 8 {
+                for r in 0..8 { a64_push_x22(a, r as u32); }
+                depth = 0;
+            }
+            data = depth;
+            depth += 1;
+        } else {
+            if depth == 0 { a64_pop_x22(a, 0); depth = 1; }
+            addr = depth - 1;
+            data = addr;
+        }
+    }
+    var a_use = addr;
+    if !wide {
+        if pin_addr >= 0 {
+            a64_mov_rr(a, false, 17, addr);
+            a_use = 17;
+        } else {
+            a64_mov_rr(a, false, addr, addr);
+        }
+    }
+    let g32_cover = !wide && a.implicit_guards32 && (off as u64) + (width as u64) <= A64_MEM64_GUARD_TAIL;
+    let g64_cover = wide && a.implicit_guards64 && (off as u64) + (width as u64) <= A64_MEM64_GUARD_TAIL;
+    if g32_cover {
+        // 4 GiB + 4 MiB PROT_NONE guard catches every out-of-bounds memory32 access in hardware.
+    } else if g64_cover {
+        if local < 0 || local != checked.local || checked.end < 1 {
+            a64_cmp(a, a_use, 20, 2, a.memory_trap); // cmp x_addr, x20; b.hs memory_trap
+            if local >= 0 { checked.local = local; checked.end = 1; }
+        }
+    } else if local < 0 || local != checked.local || end > checked.end {
         // ADDS X16,addr,#end. On unsigned wrap, CCMP forces C=0.
         // Otherwise C=1 iff the complete access fits in X20.
-        a64_emit(a,0xb1000010|(end<<10)|(addr<<5));
-        a64_emit(a,0xfa503280); // ccmp x20,x16,#0,lo
-        a64_bcond(a,3,a.memory_trap);
+        a64_emit(a, 0xb1000010 | (end << 10) | (a_use << 5));
+        a64_emit(a, 0xfa503280); // ccmp x20,x16,#0,lo
+        a64_bcond(a, 3, a.memory_trap);
         if local >= 0 { checked.local = local; checked.end = end; }
     }
     if off == 0 {
-        // Register offset [X19,Xaddr] instead of scaled immediate.
-        a64_emit(a,(code^0x01206800)|(addr<<16)|(19<<5)|data);
+        // Register offset [X19,Xa_use] instead of scaled immediate.
+        a64_emit(a, (code ^ 0x01206800) | (a_use << 16) | (19 << 5) | data);
     } else {
-        a64_add_rr(a,true,16,19,addr);
-        if (off&(width-1)) == 0 {
-            a64_emit(a,code|((off>>shift)<<10)|(16<<5)|data);
+        a64_add_rr(a, true, 16, 19, a_use);
+        if (off & (width - 1)) == 0 {
+            a64_emit(a, code | ((off >> shift) << 10) | (16 << 5) | data);
+        } else if off <= 255 {
+            // Unscaled LDUR/STUR handles unaligned offsets 1..255 in 1 instruction.
+            a64_emit(a, (code ^ 0x01000000) | (off << 12) | (16 << 5) | data);
         } else {
-            a64_add_imm(a,true,16,16,off);
-            a64_emit(a,code|(16<<5)|data);
+            a64_add_imm(a, true, 16, 16, off);
+            a64_emit(a, code | (16 << 5) | data);
         }
     }
 }
@@ -198,6 +256,19 @@ fn a64_memory_pages(a: A64Asm&, op: u16, wide: bool, shift: u8, index: u32) {
         a64_cmp(a,1,3,8,failed);
         a64_spec_barrier(a);
         a64_lslv(a,true,1,1,2);
+        if index == 0 && (a.implicit_guards32 || a.implicit_guards64) {
+            let skip_mp = a64_new_label(a);
+            a64_cbz(a, true, 1, false, skip_mp);
+            a64_mov_rr(a, true, 4, 0); // save old page count
+            a64_mov_rr(a, true, 5, 1); // save delta bytes
+            a64_add_rr(a, true, 0, 19, 20);
+            a64_mov_imm64(a, 2, 3);    // PROT_READ|PROT_WRITE
+            a64_syscall(a, 226);       // mprotect
+            a64_cmp(a, 0, 31, 11, failed); // b.lt failed
+            a64_mov_rr(a, true, 0, 4);
+            a64_mov_rr(a, true, 1, 5);
+            a64_bind(a, skip_mp);
+        }
         a64_add_rr(a,true,20,20,1);
         a64_b(a,done);
         a64_bind(a,failed);
@@ -532,6 +603,48 @@ fn a64_high_bank(a: A64Asm&, m: const wdec::Module&) {
     a64_add_rr(a,true,2,21,2);
 }
 
+fn a64_install_guard_sigsegv(a: A64Asm&, bounds_trap: i64, guard_window: u64) {
+    let handler = a64_new_label(a);
+    let after = a64_new_label(a);
+    let not_guard = a64_new_label(a);
+    // rt_sigaction(SIGSEGV=11, &act, NULL, 8)
+    a64_frame(a, 32, true);
+    a64_adr(a, 9, handler);
+    a64_str64_uoff(a, 9, 31, 0);      // sa_handler
+    a64_mov_imm64(a, 9, 4);           // SA_SIGINFO
+    a64_str64_uoff(a, 9, 31, 8);      // sa_flags
+    a64_stp64(a, 31, 31, 31, 16);     // sa_restorer=0, sa_mask=0
+    a64_mov_imm64(a, 0, 11);
+    a64_get_sp(a, 1);
+    a64_mov_imm64(a, 2, 0);
+    a64_mov_imm64(a, 3, 8);
+    a64_syscall(a, 134);              // rt_sigaction
+    a64_frame(a, 32, false);
+    a64_b(a, after);
+
+    a64_bind(a, handler);
+    // X0=sig, X1=siginfo_t* (si_addr at +16), X2=ucontext_t* (regs[19] at +336)
+    a64_ldr64_uoff(a, 3, 1, 16);      // si_addr
+    a64_ldr64_uoff(a, 4, 2, 336);     // uc_mcontext.regs[19] = mem0 base
+    a64_sub_rr(a, true, 5, 3, 4);     // fault_addr - mem0_base
+    a64_mov_imm64(a, 6, guard_window);
+    a64_cmp(a, 5, 6, 2, not_guard);   // b.hs not_guard
+    a64_b(a, bounds_trap);
+    a64_bind(a, not_guard);
+    a64_frame(a, 32, true);
+    a64_stp64(a, 31, 31, 31, 0);
+    a64_stp64(a, 31, 31, 31, 16);
+    a64_mov_imm64(a, 0, 11);
+    a64_get_sp(a, 1);
+    a64_mov_imm64(a, 2, 0);
+    a64_mov_imm64(a, 3, 8);
+    a64_syscall(a, 134);
+    a64_frame(a, 32, false);
+    a64_ret(a);
+
+    a64_bind(a, after);
+}
+
 fn a64_init_memory(a: A64Asm&, m: const wdec::Module&, trap: i64, library: bool, roles: const u8[:] = []) -> bool {
     for g,i in m.globals {
         let ins = m.insns[g.init.start];
@@ -589,20 +702,44 @@ fn a64_init_memory(a: A64Asm&, m: const wdec::Module&, trap: i64, library: bool,
         a64_lslv(a,true,23,1,2);
         a64_bind(a,done);
     }
-    if limit > 0 {
+    let use_guards = !library && (a.implicit_guards32 || a.implicit_guards64);
+    if use_guards {
+        let guard_window: u64 = if a.implicit_guards32 { A64_MEM32_GUARD_SIZE } else { limit + A64_MEM64_GUARD_TAIL };
+        a64_mov_imm64(a, 0, 0);
+        a64_mov_imm64(a, 1, guard_window);
+        a64_mov_imm64(a, 2, 0);       // PROT_NONE
+        a64_mov_imm64(a, 3, 0x4022);  // MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE
+        a64_mov_imm64(a, 4, 0xffffffffffffffff);
+        a64_mov_imm64(a, 5, 0);
+        a64_syscall(a, 222);
+        a64_cmp(a, 0, 31, 13, trap);
+        a64_mov_rr(a, true, 19, 0);
+        if initial > 0 {
+            a64_mov_imm64(a, 1, initial);
+            a64_mov_imm64(a, 2, 3);   // PROT_READ | PROT_WRITE
+            a64_syscall(a, 226);      // mprotect
+            a64_cmp(a, 0, 31, 11, trap);
+        }
+        if a.platform_call < 0 && limit >= 67108864 && m.memories[0].index_type == wtype::IndexType.I64 {
+            a64_mov_rr(a, true, 0, 19);
+            a64_mov_imm64(a, 1, guard_window);
+            a64_mov_imm64(a, 2, 15);  // MADV_NOHUGEPAGE
+            a64_syscall(a, 233);
+        }
+        a64_install_guard_sigsegv(a, a.memory_trap, guard_window);
+    } else if limit > 0 {
         a64_mov_imm64(a,0,0);
         a64_mov_rr(a,true,1,23);
         a64_map_length(a,trap);
-    }
-    else { a64_mov_imm64(a,0,0); }
-    a64_mov_rr(a,true,19,0);
-    if !library && a.platform_call < 0 && limit >= 67108864 && m.memories[0].index_type == wtype::IndexType.I64 {
-        // Sparse memory64 regions can touch hundreds of distinct huge
-        // pages just to start a request. Keep the reservation lazy even
-        // on Linux systems configured with transparent_hugepage=always.
-        a64_mov_rr(a,true,1,23);
-        a64_mov_imm64(a,2,15); // MADV_NOHUGEPAGE
-        a64_syscall(a,233);
+        a64_mov_rr(a,true,19,0);
+        if !library && a.platform_call < 0 && limit >= 67108864 && m.memories[0].index_type == wtype::IndexType.I64 {
+            a64_mov_rr(a,true,1,23);
+            a64_mov_imm64(a,2,15); // MADV_NOHUGEPAGE
+            a64_syscall(a,233);
+        }
+    } else {
+        a64_mov_imm64(a,0,0);
+        a64_mov_rr(a,true,19,0);
     }
     a64_mov_imm64(a,20,initial);
     if library {
@@ -655,7 +792,7 @@ fn a64_start(a: A64Asm&, m: const wdec::Module&, funcs: const i64[:], trap: i64)
     a64_add_rr(a,true,21,27,1);
     a64_mov_rr(a,true,22,21);
     if !a64_init_memory(a,m,trap,false) { return false; }
-    if m.has_start { a64_bl(a,funcs[m.start_func]); a64_cmp(a,15,31,1,trap); }
+    if m.has_start { a64_bl(a,funcs[m.start_func]); if m.tags.len > 0 { a64_cmp(a,15,31,1,trap); } }
     var entered = m.has_start;
     var returns_code = false;
     for ex in m.exports {
@@ -665,7 +802,7 @@ fn a64_start(a: A64Asm&, m: const wdec::Module&, funcs: const i64[:], trap: i64)
         if ty.len1 != 0 || ty.len2 > 1 || (ty.len2 == 1 && m.val_types[ty.start2].kind != wtype::ValKind.I32) { return false; }
         entered = true;
         a64_bl(a,funcs[ex.index]);
-        a64_cmp(a,15,31,1,trap);
+        if m.tags.len > 0 { a64_cmp(a,15,31,1,trap); }
         returns_code = ty.len2 == 1;
         break;
     }
@@ -726,6 +863,22 @@ fn a64_copy(a: A64Asm&, fill: bool, overlap: bool, vectors: bool = false) {
     a64_sub_imm(a,true,2,2,1);
     a64_cmp(a,2,31,1,byte_loop);
     a64_bind(a,done);
+}
+
+fn a64_emit_bulk_mem0_helper(a: A64Asm&, fill: bool, wide: bool, trap: i64) {
+    if !wide {
+        a64_mov_rr(a, false, 0, 0);
+        if !fill { a64_mov_rr(a, false, 1, 1); }
+        a64_mov_rr(a, false, 2, 2);
+    }
+    a64_range(a, 0, 2, trap);
+    a64_add_rr(a, true, 0, 19, 0);
+    if !fill {
+        a64_range(a, 1, 2, trap);
+        a64_add_rr(a, true, 1, 19, 1);
+    }
+    a64_copy(a, fill, !fill, true);
+    a64_ret(a);
 }
 
 fn a64_bulk(a: A64Asm&, m: const wdec::Module&, ins: wdec::Instruction, trap: i64, helper: i64) {

@@ -45,6 +45,10 @@ fn x64_div_rem_u32_const(a: X64Asm&, num: u8, tmp: u8, d: u64, rem: bool) {
 // without using the multiply unit. Keep IMUL if preserving the original
 // value would require allocating a register. Both forms wrap at 32 bits.
 fn x64_mul_i32_const(a: X64Asm&, dst: u8, src: u8, factor: u32, scratch: u8) {
+    if factor == 3 || factor == 5 || factor == 9 {
+        x64_lea_sib_scale_w(a, false, dst, src, src, if factor == 3 { 1 } else if factor == 5 { 2 } else { 3 });
+        return;
+    }
     let original = if src == dst { scratch } else { src };
     if original != dst && factor >= 7 && factor <= 0x7FFFFFFF && (factor & (factor+1)) == 0 {
         var shift: u8 = 3;
@@ -70,8 +74,8 @@ fn numeric_float_op(a: X64Asm&, prefix: u8, k: u16, dst: u8, src: u8) {
 // and stack depths before use. The owner still validates the original body.
 fn numeric_expression(a: X64Asm&, code: const wdec::Instruction[:], arity: i64,
                       fp: bool, wide: bool, xmm_args: bool = false, pair: bool = false) -> i32 {
-    let gp: u8[2] = [RAX, R11];
-    let capacity: u8 = if fp { 4 } else { 2 };
+    let gp: u8[3] = [RAX, R11, RCX];
+    let capacity: u8 = if fp { 4 } else if arity <= 2 { 3 } else { 2 };
     let literal: u16 = if fp { if wide { 0x44 } else { 0x43 } } else { if wide { 0x42 } else { 0x41 } };
     let base: u16 = if fp { if wide { 0xA0 } else { 0x92 } } else { if wide { 0x7C } else { 0x6A } };
     let cmp: u16 = if wide { 0x63 } else { 0x5D };
@@ -84,18 +88,43 @@ fn numeric_expression(a: X64Asm&, code: const wdec::Instruction[:], arity: i64,
         let op = ins.opcode;
         i += 1;
         // A fused immediate still contributes to the checked stack peak.
-        // RCX is scratch only when there is no third parameter.
-        if !fp && !wide && op == 0x41 && top > 0 && i < code.len-1 {
+        // RCX is scratch only when there is no third parameter and top <= 2.
+        if !fp && op == literal && top > 0 && i < code.len-1 {
             let next = code[i].opcode;
-            let div = (next == 0x6E || next == 0x70) && arity <= 2 &&
-                      ins.a != 0 && (ins.a & (ins.a-1)) != 0;
-            if next == 0x6C || div {
-                let num = gp[top-1];
-                if div { x64_div_rem_u32_const(a, num, RCX, ins.a as u64, next == 0x70); }
-                else { x64_mul_i32_const(a, num, num, ins.a, if arity <= 2 { RCX } else { num }); }
+            let num = gp[top-1];
+            let sh_base: u16 = if wide { 0x86 } else { 0x74 };
+            if next >= sh_base && next <= sh_base + 4 {
+                let mask: u8 = if wide { 63 } else { 31 };
+                let cnt = ((if wide { ins.u64_val } else { ins.a as u64 }) as! u8) & mask;
+                let sub = next - sh_base;
+                if cnt != 0 {
+                    if sub == 0 { x64_shift_imm(a, wide, 4, num, cnt); }
+                    else if sub == 1 { x64_shift_imm(a, wide, 7, num, cnt); }
+                    else if sub == 2 { x64_shift_imm(a, wide, 5, num, cnt); }
+                    else if a.isa >= 3 {
+                        let rcnt: u8 = if sub == 3 { (if wide { 64 } else { 32 }) - cnt } else { cnt };
+                        x64_vex_rrr(a, 3, 3, wide, 0xF0, num, 0, num);
+                        a.code.push(rcnt);
+                    } else {
+                        x64_shift_imm(a, wide, if sub == 3 { 0 } else { 1 }, num, cnt);
+                    }
+                } else if !wide {
+                    x64_mov_rr(a, false, num, num);
+                }
                 if top+1 > peak { peak = top+1; }
                 i += 1;
                 continue;
+            }
+            if !wide {
+                let div = (next == 0x6E || next == 0x70) && arity <= 2 && num != RCX &&
+                          ins.a != 0 && (ins.a & (ins.a-1)) != 0;
+                if next == 0x6C || div {
+                    if div { x64_div_rem_u32_const(a, num, RCX, ins.a as u64, next == 0x70); }
+                    else { x64_mul_i32_const(a, num, num, ins.a, if arity <= 2 && num != RCX { RCX } else { num }); }
+                    if top+1 > peak { peak = top+1; }
+                    i += 1;
+                    continue;
+                }
             }
         }
         if op == 0x20 || op == literal {
@@ -136,16 +165,20 @@ fn numeric_expression(a: X64Asm&, code: const wdec::Instruction[:], arity: i64,
             x64_bitselect(a, 0, 1, mask);
             top = 1;
             i += 1;
-        } else if !fp && op == base+9 && top == 2 {
-            x64_xor_rr(a, wide, RAX, R11);
+        } else if !fp && (op == base+7 || op == base+8 || op == base+9) && top >= 2 {
+            let lhs = gp[top-2];
+            let rhs = gp[top-1];
+            if op == base+7 { x64_alu_rr(a, wide, 0x21, lhs, rhs); }
+            else if op == base+8 { x64_alu_rr(a, wide, 0x09, lhs, rhs); }
+            else { x64_xor_rr(a, wide, lhs, rhs); }
             top -= 1;
         } else if op >= base && op <= base+3 && top >= 2 {
             let k = op - base;
             if fp {
                 numeric_float_op(a, prefix, k, top-2, top-1);
-            } else if k == 0 { x64_add_rr(a, wide, RAX, R11); }
-            else if k == 1 { x64_sub_rr(a, wide, RAX, R11); }
-            else if k == 2 { x64_imul_rr(a, wide, RAX, R11); }
+            } else if k == 0 { x64_add_rr(a, wide, gp[top-2], gp[top-1]); }
+            else if k == 1 { x64_sub_rr(a, wide, gp[top-2], gp[top-1]); }
+            else if k == 2 { x64_imul_rr(a, wide, gp[top-2], gp[top-1]); }
             else { return 0; } // integer division can trap
             top -= 1;
         } else { return 0; }

@@ -33,7 +33,7 @@ let LIB_GLOBALS: u64 = LIB_GUEST_TOP+16777216;
 struct A64Fixup {
     word_idx: i64 = 0,
     label: i64 = 0,
-    kind: u8 = 0, // 0=B imm26, 1=BL imm26, 2=B.cond imm19, 3=CBZ/CBNZ imm19
+    kind: u8 = 0, // 0=B imm26, 1=BL imm26, 2=B.cond imm19, 3=CBZ/CBNZ imm19, 4=ADR imm21
     cond: u8 = 0,
 }
 
@@ -41,6 +41,12 @@ root struct A64Asm {
     platform_call: i64 = -1,
     tls_table: i64 = -1,
     spectre: bool = false,
+    implicit_guards32: bool = false,
+    implicit_guards64: bool = false,
+    compress: bool = false,
+    use_local_traps: bool = false,
+    body_word_start: i64 = 0,
+    local_trap_ids: i64[21] = [-1; 21],
     store_memory: bool = false,
     long_forward: bool = false,
     long_traps_end: i64 = 0,
@@ -104,15 +110,72 @@ fn a64_movn(a: A64Asm&, sf64: bool, rd: u32, imm16: u32, hw: u32) {
 }
 
 fn a64_mov_imm64(a: A64Asm&, rd: u32, v: u64) {
-    let inv = ~v;
-    if inv <= 0xFFFF {
-        a64_movn(a, true, rd, inv as u32, 0);
+    if v == 0 {
+        a64_movz(a, false, rd, 0, 0);
         return;
     }
-    a64_movz(a, true, rd, (v & 0xFFFF) as u32, 0);
-    if ((v >> 16) & 0xFFFF) != 0 { a64_movk(a, true, rd, ((v >> 16) & 0xFFFF) as u32, 1); }
-    if ((v >> 32) & 0xFFFF) != 0 { a64_movk(a, true, rd, ((v >> 32) & 0xFFFF) as u32, 2); }
-    if ((v >> 48) & 0xFFFF) != 0 { a64_movk(a, true, rd, ((v >> 48) & 0xFFFF) as u32, 3); }
+    if v <= 0xFFFFFFFF {
+        let v32 = v as! u32;
+        let inv32 = ~v32;
+        if inv32 <= 0xFFFF {
+            a64_movn(a, false, rd, inv32, 0);
+            return;
+        }
+        if (inv32 & 0xFFFF) == 0 {
+            a64_movn(a, false, rd, inv32 >> 16, 1);
+            return;
+        }
+        let lo = v32 & 0xFFFF;
+        let hi = (v32 >> 16) & 0xFFFF;
+        if lo == 0 {
+            a64_movz(a, false, rd, hi, 1);
+        } else {
+            a64_movz(a, false, rd, lo, 0);
+            if hi != 0 { a64_movk(a, false, rd, hi, 1); }
+        }
+        return;
+    }
+    let inv = ~v;
+    var inv_nz: i64 = 0;
+    var inv_first: u32 = 0;
+    var val_nz: i64 = 0;
+    var val_first: u32 = 0;
+    for hw in 0..4 {
+        let h = ((v >> ((hw * 16) as u64)) & 0xFFFF) as u32;
+        if h != 0 {
+            if val_nz == 0 { val_first = hw as u32; }
+            val_nz += 1;
+        }
+        if h != 0xFFFF {
+            if inv_nz == 0 { inv_first = hw as u32; }
+            inv_nz += 1;
+        }
+    }
+    if inv_nz < val_nz {
+        let h0 = ((inv >> ((inv_first * 16) as u64)) & 0xFFFF) as u32;
+        a64_movn(a, true, rd, h0, inv_first);
+        for hw in (inv_first + 1)..4 {
+            let h = ((v >> ((hw * 16) as u64)) & 0xFFFF) as u32;
+            if h != 0xFFFF { a64_movk(a, true, rd, h, hw); }
+        }
+        return;
+    }
+    let h0 = ((v >> ((val_first * 16) as u64)) & 0xFFFF) as u32;
+    a64_movz(a, true, rd, h0, val_first);
+    for hw in (val_first + 1)..4 {
+        let h = ((v >> ((hw * 16) as u64)) & 0xFFFF) as u32;
+        if h != 0 { a64_movk(a, true, rd, h, hw); }
+    }
+}
+
+fn a64_cmp_imm12_sh12(a: A64Asm&, sf64: bool, rn: u32, imm12: u32) {
+    let base: u32 = if sf64 { 0xF140001F } else { 0x7140001F };
+    a64_emit(a, base | ((imm12 & 0xFFF) << 10) | ((rn & 31) << 5));
+}
+
+fn a64_adr(a: A64Asm&, rd: u32, lbl: i64) {
+    a.fixups.push(A64Fixup { word_idx: a.words.len, label: lbl, kind: 4, cond: 0 });
+    a64_emit(a, 0x10000000 | (rd & 31));
 }
 
 fn a64_mov_rr(a: A64Asm&, sf64: bool, rd: u32, rm: u32) {
@@ -321,7 +384,46 @@ fn a64_bl(a: A64Asm&, lbl: i64) {
     a64_emit(a, 0x94000000);
 }
 
+fn a64_local_trap_target(a: A64Asm&, lbl: i64) -> i64 {
+    if !a.use_local_traps || a.words.len - a.body_word_start >= 200000 { return -1; }
+    if lbl == a.memory_trap && lbl >= 0 {
+        if a.local_trap_ids[20] < 0 { a.local_trap_ids[20] = a64_new_label(a); }
+        return a.local_trap_ids[20];
+    }
+    for i in 0..20 {
+        if lbl == a.traps[i] && lbl >= 0 {
+            if a.local_trap_ids[i] < 0 { a.local_trap_ids[i] = a64_new_label(a); }
+            return a.local_trap_ids[i];
+        }
+    }
+    return -1;
+}
+
+fn a64_emit_local_traps(a: A64Asm&) {
+    if a.local_trap_ids[20] >= 0 {
+        a64_bind(a, a.local_trap_ids[20]);
+        a64_b(a, a.memory_trap);
+        a.local_trap_ids[20] = -1;
+    }
+    for i in 0..20 {
+        if a.local_trap_ids[i] >= 0 {
+            a64_bind(a, a.local_trap_ids[i]);
+            a64_b(a, a.traps[i]);
+            a.local_trap_ids[i] = -1;
+        }
+    }
+}
+
 fn a64_bcond(a: A64Asm&, cond: u8, lbl: i64) {
+    // Redirect far trap labels to a single per-body trampoline (`b.cond local` = 4B
+    // instead of `b.inv +8; b far` = 8B at every trap site!).
+    let local_t = a64_local_trap_target(a, lbl);
+    if local_t >= 0 {
+        a.fixups.push(A64Fixup { word_idx: a.words.len, label: local_t, kind: 2, cond: cond });
+        let c32: u32 = cond;
+        a64_emit(a, 0x54000000 | c32);
+        return;
+    }
     // A conditional branch has only 19 displacement bits. Trap landings
     // near the beginning of a large image can require a full B immediate.
     if (a.long_traps_end > 0 && lbl < a.long_traps_end) ||
@@ -338,6 +440,12 @@ fn a64_bcond(a: A64Asm&, cond: u8, lbl: i64) {
 
 fn a64_cbz(a: A64Asm&, sf64: bool, rt: u32, nz: bool, lbl: i64) {
     let base: u32 = (if sf64 { 0xB4000000 } else { 0x34000000 }) | (if nz { 0x01000000 } else { 0 });
+    let local_t = a64_local_trap_target(a, lbl);
+    if local_t >= 0 {
+        a.fixups.push(A64Fixup { word_idx: a.words.len, label: local_t, kind: 3, cond: 0 });
+        a64_emit(a, base | (rt & 31));
+        return;
+    }
     if (a.long_traps_end > 0 && lbl < a.long_traps_end) ||
         (a.labels[lbl] < 0 && a.long_forward) ||
         (a.labels[lbl] >= 0 && a.words.len-a.labels[lbl] > 262144) {
@@ -381,9 +489,9 @@ fn a64_patch(a: A64Asm&, packed: bool = false, store_code: i64 = 0, gap: u64 = 0
     }
     for fx in a.fixups {
         let target = a.labels[fx.label];
-        let range = if fx.kind >= 2 { 262144 } else { 33554432 };
+        let range = if fx.kind == 4 { 262144 } else if fx.kind >= 2 { 262144 } else { 33554432 };
         if target < 0 || target-fx.word_idx < -range || target-fx.word_idx >= range {
-            if fx.kind >= 2 && target-fx.word_idx >= range { a.long_forward = true; }
+            if fx.kind >= 2 && fx.kind != 4 && target-fx.word_idx >= range { a.long_forward = true; }
             return false;
         }
         let diff = (target - fx.word_idx) as! i32;
@@ -393,8 +501,11 @@ fn a64_patch(a: A64Asm&, packed: bool = false, store_code: i64 = 0, gap: u64 = 0
             a.words[fx.word_idx] = 0x94000000 | ((diff as! u32) & 0x03FFFFFF);
         } else if fx.kind == 2 {
             a.words[fx.word_idx] = 0x54000000 | (((diff as! u32) & 0x7FFFF) << 5) | fx.cond;
-        } else {
+        } else if fx.kind == 3 {
             a.words[fx.word_idx] = (a.words[fx.word_idx] & 0xFF00001F) | (((diff as! u32) & 0x7FFFF) << 5);
+        } else {
+            let bdiff = ((target - fx.word_idx) * 4) as! i32 as! u32;
+            a.words[fx.word_idx] = (a.words[fx.word_idx] & 0x1F) | 0x10000000 | ((bdiff & 3) << 29) | (((bdiff >> 2) & 0x7FFFF) << 5);
         }
     }
     return true;

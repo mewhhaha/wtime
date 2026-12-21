@@ -214,6 +214,45 @@ fn x64_dispatch(a: X64Asm&, m: const wdec::Module&, ty: u32, labels: const i64[:
     x64_jmp(a, trap);
 }
 
+// Populate `a.static_table0` and `a.static_table0_slots` when table 0 is a small
+// immutable internal funcref table initialized purely by static init + active segments.
+fn x64_init_static_table0(a: X64Asm&, m: const wdec::Module&, immutable: bool) {
+    a.static_table0 = false;
+    a.static_table0_slots.clear();
+    if !immutable || a.native_gc || m.tables.len == 0 || m.imported_tables > 0 { return; }
+    let t0 = m.tables[0];
+    let hk = t0.ty.element.heap.kind;
+    if hk != wtype::HeapKind.Func && hk != wtype::HeapKind.Defined && hk != wtype::HeapKind.ExactDefined { return; }
+    if t0.ty.limits.min == 0 || t0.ty.limits.min > 64 { return; }
+    for ex in m.exports {
+        if ex.kind == wtype::ExternalKind.Table && ex.index == 0 { return; }
+    }
+    var init_slot: i32 = -1;
+    if t0.has_init {
+        let v, ok = table_ref(m, t0.init);
+        if !ok { return; }
+        init_slot = if v == 0 { -1 } else { (v - 1) as! i32 };
+    }
+    let tlen = t0.ty.limits.min as i64;
+    var slots: i32[>..] = [];
+    slots.resize(tlen, init_slot);
+    for el in m.elements {
+        if el.mode != wdec::SegmentModeKind.Active || el.table_idx != 0 { continue; }
+        if el.offset_expr.len != 2 { return; }
+        let ins = m.insns[el.offset_expr.start];
+        if ins.opcode != 0x41 && ins.opcode != 0x42 { return; }
+        let off = if ins.opcode == 0x41 { ins.a as u64 } else { ins.u64_val };
+        if off > (tlen as u64) || (el.items_len as u64) > (tlen as u64) - off { return; }
+        for i in 0..el.items_len {
+            let v, ok = table_ref(m, m.elem_exprs[el.items_start + i]);
+            if !ok { return; }
+            slots[(off as i64) + i] = if v == 0 { -1 } else { (v - 1) as! i32 };
+        }
+    }
+    a.static_table0 = true;
+    a.static_table0_slots.append(slots);
+}
+
 // Fast-ABI indirect dispatcher for table 0 (<= 5 scalar args, <= 4 v128 args).
 // Caller stores table-0 index at [R15 + FAST_DISP_SLOT] before `call` (0x11) or `jmp` (0x13)
 // to fast_dispatch[ty], with scalar args in VS_FAST_ARGS[0..ns-1] and v128 args in XMM0..XMM(nv-1).
@@ -238,6 +277,128 @@ fn x64_emit_fast_dispatch(
         else { 3 };
 
     let use_r11_idx = !a.native_program;
+    if a.static_table0 && a.static_table0_slots.len > 0 && a.static_table0_slots.len <= 64 {
+        let tlen = a.static_table0_slots.len;
+        var targets: i64[>..] = [];
+        targets.resize(tlen, traps.bad_call);
+        var adapt_fidx: i64[>..] = [];
+        var adapt_lbls: i64[>..] = [];
+        var any_valid = false;
+        for k in 0..tlen {
+            let fidx = a.static_table0_slots[k] as i64;
+            if fidx < 0 || fidx >= func_lbls.len { continue; }
+            let tid, ok = wdec::mod_func_type_idx(m, fidx as u32);
+            if !ok || !wval::defined_subtype(m, 0, tid, 0, ty) { continue; }
+            any_valid = true;
+            if fidx < fast_lbls.len && fast_lbls[fidx] >= 0 {
+                targets[k] = fast_lbls[fidx];
+            } else {
+                var albl: i64 = -1;
+                for ak in 0..adapt_fidx.len {
+                    if adapt_fidx[ak] == fidx { albl = adapt_lbls[ak]; break; }
+                }
+                if albl < 0 {
+                    albl = x64_new_label(a);
+                    adapt_fidx.push(fidx);
+                    adapt_lbls.push(albl);
+                }
+                targets[k] = albl;
+            }
+        }
+        if use_r11_idx {
+            if table0.index_type == wtype::IndexType.I32 { x64_mov_rr(a, false, R11, R11); }
+            x64_cmp_ri(a, true, R11, tlen as! i32);
+            x64_jcc(a, CC_AE, traps.table_bounds);
+            if !any_valid {
+                x64_jmp(a, traps.bad_call);
+                return;
+            }
+            let tbl_lbl = x64_new_label(a);
+            x64_push(a, RCX);
+            x64_lea_rip(a, RCX, 0, tbl_lbl);
+            x64_rex(a, true, R11, R11, RCX);
+            a.code.push(0x8D);
+            x64_modrm_sib_disp(a, R11, RCX, R11, 0, 2); // lea r11, [rcx + r11*4]
+            x64_rex(a, true, RCX, 0, R11);
+            a.code.push(0x63);
+            x64_modrm_disp(a, RCX, R11, 0);             // movsxd rcx, dword [r11]
+            x64_add_rr(a, true, R11, RCX);
+            x64_pop(a, RCX);
+            a.code.append([0x41, 0xFF, 0xE3]);           // jmp r11
+            x64_bind(a, tbl_lbl);
+            for t in targets {
+                a.fixups.push(X64Fixup { pos: a.code.len, label: t, kind: 4 });
+                binary::write_i32le(a.code, 0);
+            }
+        } else {
+            x64_push(a, RAX);
+            x64_push(a, RCX);
+            x64_push(a, RDX);
+            x64_mov_rm(a, true, RAX, R15, FAST_DISP_SLOT);
+            if table0.index_type == wtype::IndexType.I32 { x64_mov_rr(a, false, RAX, RAX); }
+            x64_cmp_ri(a, true, RAX, tlen as! i32);
+            x64_jcc(a, CC_AE, traps.table_bounds);
+            if !any_valid {
+                x64_jmp(a, traps.bad_call);
+                return;
+            }
+            let tbl_lbl = x64_new_label(a);
+            x64_lea_rip(a, RCX, 0, tbl_lbl);
+            a.code.append([0x48, 0x8D, 0x0C, 0x81]);     // lea rcx, [rcx + rax*4]
+            a.code.append([0x48, 0x63, 0x11]);           // movsxd rdx, dword [rcx]
+            x64_add_rr(a, true, RCX, RDX);
+            x64_mov_mr(a, true, R15, FAST_DISP_SLOT, RCX);
+            x64_pop(a, RDX);
+            x64_pop(a, RCX);
+            x64_pop(a, RAX);
+            x64_rex(a, false, 0, 0, R15);
+            a.code.push(0xFF);
+            x64_modrm_disp(a, 4, R15, FAST_DISP_SLOT);
+            x64_bind(a, tbl_lbl);
+            for t in targets {
+                a.fixups.push(X64Fixup { pos: a.code.len, label: t, kind: 4 });
+                binary::write_i32le(a.code, 0);
+            }
+        }
+        for k in 0..adapt_fidx.len {
+            x64_bind(a, adapt_lbls[k]);
+            x64_push(a, RBP);
+            x64_mov_rr(a, true, RBP, RSP);
+            var si: i64 = 0;
+            var vi: i64 = 0;
+            for pi in 0..fn_ty.len1 {
+                if m.val_types[fn_ty.start1 + pi].kind == wtype::ValKind.V128 {
+                    x64_sub_ri(a, true, RSP, 16);
+                    x64_movdqu_mr(a, RSP, 0, vi as! u8);
+                    vi += 1;
+                } else {
+                    x64_push(a, VS_FAST_ARGS[si]);
+                    si += 1;
+                }
+            }
+            x64_call(a, func_lbls[adapt_fidx[k]]);
+            if a.exceptions {
+                let ok = x64_new_label(a);
+                x64_test_rr(a, false, R11, R11);
+                x64_jcc(a, CC_E, ok);
+                a.code.push(0xc9);
+                x64_ret(a);
+                x64_bind(a, ok);
+            }
+            if fast_ret_kind == 2 {
+                x64_pop(a, RAX);
+                if fn_ty.len2 == 1 && m.val_types[fn_ty.start2].kind == wtype::ValKind.I32 {
+                    x64_mov_rr(a, false, RAX, RAX);
+                }
+            }
+            else if fast_ret_kind == 3 { x64_movdqu_rm(a, 0, RSP, 0); x64_add_ri(a, true, RSP, 16); }
+            else if fast_ret_kind == 4 { x64_pop(a, RDX); x64_pop(a, RAX); }
+            a.code.push(0xc9);
+            if a.exceptions { x64_xor_rr(a, false, R11, R11); }
+            x64_ret(a);
+        }
+        return;
+    }
     if use_r11_idx {
         x64_push(a, RAX);
         x64_push(a, RCX);

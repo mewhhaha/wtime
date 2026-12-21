@@ -78,7 +78,7 @@ fn a64c_cmp_wi(a: A64Asm&, lhs: u32, imm: u32, cond: u8, target: i64) {
 }
 
 // Emit a self-decompressing standalone Linux AArch64 ET_EXEC with a single RX PT_LOAD.
-// Uses pure-AArch64 LZMA1 (lc=3, lp=0, pb=0) decoder + ARM64 un-BCJ + strict W^X mprotect
+// Uses pure-AArch64 LZMA1 (lc=1, lp=2, pb=2) decoder + ARM64 un-BCJ + strict W^X mprotect
 // + I-cache/D-cache maintenance + 2-insn self-unmapping trampoline (0 residual RSS).
 fn a64_emit_compressed_elf64(
     code_in: const u8[:],
@@ -98,22 +98,23 @@ fn a64_emit_compressed_elf64(
     let entry_vaddr = code_vaddr + entry_code_off;
     let tramp_vaddr = code_vaddr + code_len;
 
-    // 1. Apply reversible ARM64 BCJ filter to code and LZMA1-compress [BCJ(code) || rodata].
+    // 1. Apply reversible ARM64 BCJ filter to code and LZMA1(lc=1,lp=2,pb=2)-compress [BCJ(code) || rodata].
     var payload: u8[>..] = [];
     payload.append(code_in);
     a64_bcj_encode(payload);
     if ro_len > 0 { payload.append(rodata); }
     var comp: u8[>..] = [];
-    x64_lzma_encode(payload, comp, high_ratio);
+    x64_lzma_encode(payload, comp, high_ratio, true);
 
-    // 2. Assemble the pure AArch64 LZMA1 decompressor stub.
+    // 2. Assemble the pure AArch64 LZMA1 (lc=1, lp=2, pb=2) decompressor stub.
     // Register map:
-    //   X9  = dst_start (code_vaddr)
+    //   W8  = pos_state (pos & 3)
+    //   X9  = dst_start (code_vaddr, 4-byte aligned)
     //   X19 = src compressed ptr
     //   X20 = dst output ptr
     //   X21 = dst_end (code_vaddr + uncomp_len)
     //   W22 = range, W23 = code
-    //   X24 = probs[7151] base (SP)
+    //   X24 = probs[7319] base (SP)
     //   X25 = saved Linux SP
     //   W26 = state (0..11)
     //   W27 = rep0, W28 = rep1, W15 = rep2, W14 = rep3
@@ -209,7 +210,7 @@ fn a64_emit_compressed_elf64(
         a64_ret(s);
     }
 
-    // --- Helper: dec_len(X11 = coder base) -> W6 = length (2..273), clobbers X0..X7, X16, X17 ---
+    // --- Helper: dec_len(X11 = coder base, W8 = pos_state 0..3) -> W6 = length (2..273) ---
     a64_bind(s, l_dec_len);
     {
         let l_mid = a64_new_label(s);
@@ -219,7 +220,9 @@ fn a64_emit_compressed_elf64(
         a64_mov_rr(s, true, 0, 11);
         a64_bl(s, l_dec_bit);
         a64c_cmp_wi(s, 0, 0, 1, l_mid);
-        a64_add_imm(s, true, 4, 11, 2);
+        a64c_lsl_imm(s, 4, 8, 3);
+        a64_add_rr(s, true, 4, 11, 4);
+        a64_add_imm(s, true, 4, 4, 2);
         a64_movz(s, false, 5, 3, 0);
         a64_bl(s, l_dec_tree);
         a64_add_imm(s, false, 6, 6, 2);
@@ -228,13 +231,15 @@ fn a64_emit_compressed_elf64(
         a64_add_imm(s, true, 0, 11, 1);
         a64_bl(s, l_dec_bit);
         a64c_cmp_wi(s, 0, 0, 1, l_hi);
-        a64_add_imm(s, true, 4, 11, 10);
+        a64c_lsl_imm(s, 4, 8, 3);
+        a64_add_rr(s, true, 4, 11, 4);
+        a64_add_imm(s, true, 4, 4, 34);
         a64_movz(s, false, 5, 3, 0);
         a64_bl(s, l_dec_tree);
         a64_add_imm(s, false, 6, 6, 10);
         a64_b(s, l_ret);
         a64_bind(s, l_hi);
-        a64_add_imm(s, true, 4, 11, 18);
+        a64_add_imm(s, true, 4, 11, 66);
         a64_movz(s, false, 5, 8, 0);
         a64_bl(s, l_dec_tree);
         a64_add_imm(s, false, 6, 6, 18);
@@ -264,14 +269,14 @@ fn a64_emit_compressed_elf64(
     a64_mov_imm64(s, 1, code_vaddr);
     a64_cmp(s, 0, 1, 1, l_fail);
 
-    // Allocate 14,336 B stack frame for probs[7151] and initialize all entries to 1024.
-    a64_frame(s, 14336, true);
+    // Allocate 14,656 B stack frame for probs[7319] and initialize all entries to 1024.
+    a64_frame(s, 14656, true);
     a64_get_sp(s, 24);
     {
         let l_init = a64_new_label(s);
         a64_movz(s, false, 0, 0, 0);
         a64_movz(s, false, 1, 1024, 0);
-        a64_movz(s, false, 2, LZ_PROBS_TOTAL as u32, 0);
+        a64_movz(s, false, 2, LZ2_PROBS_TOTAL as u32, 0);
         a64_bind(s, l_init);
         a64c_strh_idx(s, 1, 24, 0);
         a64_add_imm(s, false, 0, 0, 1);
@@ -313,8 +318,13 @@ fn a64_emit_compressed_elf64(
     a64_bind(s, l_main);
     a64_cmp(s, 20, 21, 2, l_after_lz); // if dst >= dst_end done
 
-    // is_match = dec_bit(LZ_IS_MATCH + state)
-    a64_mov_rr(s, true, 0, 26);
+    // W8 = pos_state = (dst - dst_start) & 3 (code_vaddr is 64 KiB aligned -> dst & 3)
+    a64_movz(s, false, 8, 3, 0);
+    a64_and(s, false, 8, 20, 8);
+
+    // is_match = dec_bit(LZ2_IS_MATCH + (state << 2) + pos_state)
+    a64c_lsl_imm(s, 0, 26, 2);
+    a64_orr(s, false, 0, 0, 8);
     a64_bl(s, l_dec_bit);
     a64c_cmp_wi(s, 0, 0, 1, l_match);
 
@@ -334,11 +344,13 @@ fn a64_emit_compressed_elf64(
         a64_cmp(s, 20, 9, 9, l_prev0); // ls => dst <= dst_start
         a64_emit(s, 0x385FF000 | (20 << 5) | 4); // ldurb w4, [x20, #-1]
         a64_bind(s, l_prev0);
-        // lit_base (X12) = LZ_LITERAL + (prev_b >> 5) * 768
-        a64c_lsr_imm(s, 4, 4, 5);
+        // lit_base (X12) = LZ2_LITERAL + (((pos & 3) << 1) | (prev_b >> 7)) * 768
+        a64c_lsr_imm(s, 4, 4, 7);
+        a64c_lsl_imm(s, 5, 8, 1);
+        a64_orr(s, false, 4, 4, 5);
         a64_movz(s, false, 5, 768, 0);
         a64_mul(s, false, 4, 4, 5);
-        a64_movz(s, true, 12, LZ_LITERAL as u32, 0);
+        a64_movz(s, true, 12, LZ2_LITERAL as u32, 0);
         a64_add_rr(s, true, 12, 12, 4);
 
         a64_movz(s, false, 6, 1, 0); // sym = 1
@@ -391,7 +403,7 @@ fn a64_emit_compressed_elf64(
 
     // === Match or Rep ===
     a64_bind(s, l_match);
-    a64_add_imm(s, true, 0, 26, LZ_IS_REP as u32);
+    a64_add_imm(s, true, 0, 26, LZ2_IS_REP as u32);
     a64_bl(s, l_dec_bit);
     a64c_cmp_wi(s, 0, 0, 1, l_rep);
 
@@ -411,8 +423,8 @@ fn a64_emit_compressed_elf64(
         a64_mov_rr(s, false, 15, 28);
         a64_mov_rr(s, false, 28, 27);
 
-        // W12 = len = dec_len(LZ_LEN_CODER)
-        a64_movz(s, true, 11, LZ_LEN_CODER as u32, 0);
+        // W12 = len = dec_len(LZ2_LEN_CODER)
+        a64_movz(s, true, 11, LZ2_LEN_CODER as u32, 0);
         a64_bl(s, l_dec_len);
         a64_mov_rr(s, false, 12, 6);
 
@@ -422,7 +434,7 @@ fn a64_emit_compressed_elf64(
         a64_subs_rr(s, false, 31, 4, 5);
         a64_emit(s, 0x1A853084); // csel w4, w4, w5, lo
         a64c_lsl_imm(s, 4, 4, 6); // lctx * 64
-        a64_add_imm(s, true, 4, 4, LZ_POS_SLOT as u32);
+        a64_add_imm(s, true, 4, 4, LZ2_POS_SLOT as u32);
         a64_movz(s, false, 5, 6, 0);
         a64_bl(s, l_dec_tree); // W6 = pos_slot (0..63)
 
@@ -437,8 +449,8 @@ fn a64_emit_compressed_elf64(
         a64_lslv(s, false, 27, 27, 13);
 
         a64c_cmp_wi(s, 6, 14, 2, l_slot_big);
-        // slot 4..13: dec_rev(LZ_SPEC_POS + base - slot, fb)
-        a64_movz(s, true, 4, LZ_SPEC_POS as u32, 0);
+        // slot 4..13: dec_rev(LZ2_SPEC_POS + base - slot, fb)
+        a64_movz(s, true, 4, LZ2_SPEC_POS as u32, 0);
         a64_add_rr(s, true, 4, 4, 27);
         a64_sub_rr(s, true, 4, 4, 6);
         a64_mov_rr(s, false, 5, 13);
@@ -468,7 +480,7 @@ fn a64_emit_compressed_elf64(
         a64c_cmp_wi(s, 5, 0, 1, l_dir_lp);
         a64c_lsl_imm(s, 10, 10, 4);
         a64_add_rr(s, false, 27, 27, 10);
-        a64_movz(s, true, 4, LZ_ALIGN as u32, 0);
+        a64_movz(s, true, 4, LZ2_ALIGN as u32, 0);
         a64_movz(s, false, 5, 4, 0);
         a64_bl(s, l_dec_rev);
         a64_add_rr(s, false, 27, 27, 6);
@@ -500,11 +512,13 @@ fn a64_emit_compressed_elf64(
         let l_rl11 = a64_new_label(s);
         let l_rl_done = a64_new_label(s);
 
-        a64_add_imm(s, true, 0, 26, LZ_IS_REP0 as u32);
+        a64_add_imm(s, true, 0, 26, LZ2_IS_REP0 as u32);
         a64_bl(s, l_dec_bit);
         a64c_cmp_wi(s, 0, 0, 1, l_rep_not0);
-        // rep0: check short rep
-        a64_add_imm(s, true, 0, 26, LZ_IS_REP0_LNG as u32);
+        // rep0: check short rep at LZ2_IS_REP0_LNG + (state << 2) + pos_state
+        a64c_lsl_imm(s, 0, 26, 2);
+        a64_orr(s, false, 0, 0, 8);
+        a64_add_imm(s, true, 0, 0, LZ2_IS_REP0_LNG as u32);
         a64_bl(s, l_dec_bit);
         a64c_cmp_wi(s, 0, 0, 1, l_rep_len);
         // Short rep (len = 1):
@@ -518,7 +532,7 @@ fn a64_emit_compressed_elf64(
         a64_b(s, l_copy);
 
         a64_bind(s, l_rep_not0);
-        a64_add_imm(s, true, 0, 26, LZ_IS_REP1 as u32);
+        a64_add_imm(s, true, 0, 26, LZ2_IS_REP1 as u32);
         a64_bl(s, l_dec_bit);
         a64c_cmp_wi(s, 0, 0, 1, l_rep_not1);
         // swap rep0 <-> rep1
@@ -528,7 +542,7 @@ fn a64_emit_compressed_elf64(
         a64_b(s, l_rep_len);
 
         a64_bind(s, l_rep_not1);
-        a64_add_imm(s, true, 0, 26, LZ_IS_REP2 as u32);
+        a64_add_imm(s, true, 0, 26, LZ2_IS_REP2 as u32);
         a64_bl(s, l_dec_bit);
         a64c_cmp_wi(s, 0, 0, 1, l_rep3);
         // rep2 -> rep0
@@ -546,7 +560,7 @@ fn a64_emit_compressed_elf64(
         a64_mov_rr(s, false, 27, 4);
 
         a64_bind(s, l_rep_len);
-        a64_movz(s, true, 11, LZ_REP_LEN as u32, 0);
+        a64_movz(s, true, 11, LZ2_REP_LEN as u32, 0);
         a64_bl(s, l_dec_len);
         a64_mov_rr(s, false, 12, 6);
         a64c_cmp_wi(s, 26, 7, 2, l_rl11);

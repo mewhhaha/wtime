@@ -5,8 +5,7 @@ import binary;
 import aot.elf;
 import aot.x64_asm;
 
-// Standard LZMA1 (lc=3, lp=0, pb=0) probability table offsets (7,151 u16s = 14,302 B).
-// pb=0 is optimal for variable-length x86-64 code and simplifies both encoder and stub.
+// Standard LZMA1 (lc=3, lp=0, pb=0) probability table offsets (7,151 u16s = 14,302 B) for x86-64.
 const LZ_IS_MATCH: i64    = 0;     // 12
 const LZ_IS_REP: i64      = 12;    // 12
 const LZ_IS_REP0: i64     = 24;    // 12
@@ -20,6 +19,80 @@ const LZ_LEN_CODER: i64   = 459;   // 2 + 8 + 8 + 256 = 274
 const LZ_REP_LEN: i64     = 733;   // 274
 const LZ_LITERAL: i64     = 1007;  // 8 * 768 = 6144
 const LZ_PROBS_TOTAL: i64 = 7151;
+
+// 4-byte-aligned LZMA1 (lc=1, lp=2, pb=2) probability table offsets (7,319 u16s = 14,638 B) for AArch64.
+const LZ2_IS_MATCH: i64    = 0;     // 12 * 4 = 48
+const LZ2_IS_REP: i64      = 48;    // 12
+const LZ2_IS_REP0: i64     = 60;    // 12
+const LZ2_IS_REP1: i64     = 72;    // 12
+const LZ2_IS_REP2: i64     = 84;    // 12
+const LZ2_IS_REP0_LNG: i64 = 96;    // 12 * 4 = 48
+const LZ2_POS_SLOT: i64    = 144;   // 4 * 64 = 256
+const LZ2_SPEC_POS: i64    = 400;   // 115
+const LZ2_ALIGN: i64       = 515;   // 16
+const LZ2_LEN_CODER: i64   = 531;   // 2 + 32 + 32 + 256 = 322
+const LZ2_REP_LEN: i64     = 853;   // 322
+const LZ2_LITERAL: i64     = 1175;  // 8 * 768 = 6144
+const LZ2_PROBS_TOTAL: i64 = 7319;
+
+// Fixed-point bit prices (16 = 1.0 bit): round(-log2((i*16 + 8) / 2048) * 16).
+const LZ_PROB_PRICES: i32[128] = [
+    128, 103,  91,  83,  77,  73,  69,  65,  63,  60,  58,  56,  54,  52,  50,  49,
+     47,  46,  45,  43,  42,  41,  40,  39,  38,  37,  36,  35,  35,  34,  33,  32,
+     32,  31,  30,  30,  29,  28,  28,  27,  27,  26,  25,  25,  24,  24,  23,  23,
+     22,  22,  21,  21,  21,  20,  20,  19,  19,  18,  18,  18,  17,  17,  17,  16,
+     16,  15,  15,  15,  14,  14,  14,  13,  13,  13,  12,  12,  12,  12,  11,  11,
+     11,  10,  10,  10,  10,   9,   9,   9,   9,   8,   8,   8,   7,   7,   7,   7,
+      7,   6,   6,   6,   6,   5,   5,   5,   5,   4,   4,   4,   4,   4,   3,   3,
+      3,   3,   3,   2,   2,   2,   2,   2,   1,   1,   1,   1,   1,   0,   0,   0,
+];
+
+struct LzmaCfg {
+    pb2: bool = false,
+    pos_mask: i64 = 0,
+    pos_shift: u64 = 0,
+    n_ps: i64 = 1,
+    is_match: i64 = LZ_IS_MATCH,
+    is_rep: i64 = LZ_IS_REP,
+    is_rep0: i64 = LZ_IS_REP0,
+    is_rep1: i64 = LZ_IS_REP1,
+    is_rep2: i64 = LZ_IS_REP2,
+    is_rep0_lng: i64 = LZ_IS_REP0_LNG,
+    pos_slot: i64 = LZ_POS_SLOT,
+    spec_pos: i64 = LZ_SPEC_POS,
+    align: i64 = LZ_ALIGN,
+    len_coder: i64 = LZ_LEN_CODER,
+    rep_len: i64 = LZ_REP_LEN,
+    len_mid_off: i64 = 10,
+    len_hi_off: i64 = 18,
+    literal: i64 = LZ_LITERAL,
+    total_probs: i64 = LZ_PROBS_TOTAL,
+}
+
+fn lz_make_cfg(pb2: bool) -> LzmaCfg {
+    if !pb2 { return LzmaCfg {}; }
+    return LzmaCfg {
+        pb2: true,
+        pos_mask: 3,
+        pos_shift: 2,
+        n_ps: 4,
+        is_match: LZ2_IS_MATCH,
+        is_rep: LZ2_IS_REP,
+        is_rep0: LZ2_IS_REP0,
+        is_rep1: LZ2_IS_REP1,
+        is_rep2: LZ2_IS_REP2,
+        is_rep0_lng: LZ2_IS_REP0_LNG,
+        pos_slot: LZ2_POS_SLOT,
+        spec_pos: LZ2_SPEC_POS,
+        align: LZ2_ALIGN,
+        len_coder: LZ2_LEN_CODER,
+        rep_len: LZ2_REP_LEN,
+        len_mid_off: 34,
+        len_hi_off: 66,
+        literal: LZ2_LITERAL,
+        total_probs: LZ2_PROBS_TOTAL,
+    };
+}
 
 // Reversible x86-64 BCJ filter: converts rel32 operands of E8/E9 (call/jmp)
 // and 0F 80..8F (jcc rel32) to absolute offsets.
@@ -53,6 +126,8 @@ struct LzmaEncoder {
     range: u32 = 0xFFFFFFFF,
     cache: u8 = 0,
     cache_size: u64 = 1,
+    state: i64 = 0,
+    reps: u32[4] = [0, 0, 0, 0],
     probs: u16[>..] = [],
 }
 
@@ -126,19 +201,19 @@ fn lz_direct(e: LzmaEncoder&, out: u8[>..]&, val: u32, nbits: i64) {
     }
 }
 
-fn lz_enc_len(e: LzmaEncoder&, out: u8[>..]&, base: i64, len: i64) {
+fn lz_enc_len(e: LzmaEncoder&, cfg: const LzmaCfg&, out: u8[>..]&, base: i64, ps: i64, len: i64) {
     let l = len - 2;
     if l < 8 {
         lz_bit(e, out, base, 0);
-        lz_tree(e, out, base + 2, 3, l as u32);
+        lz_tree(e, out, base + 2 + ps * 8, 3, l as u32);
     } else if l < 16 {
         lz_bit(e, out, base, 1);
         lz_bit(e, out, base + 1, 0);
-        lz_tree(e, out, base + 10, 3, (l - 8) as u32);
+        lz_tree(e, out, base + cfg.len_mid_off + ps * 8, 3, (l - 8) as u32);
     } else {
         lz_bit(e, out, base, 1);
         lz_bit(e, out, base + 1, 1);
-        lz_tree(e, out, base + 18, 8, (l - 16) as u32);
+        lz_tree(e, out, base + cfg.len_hi_off, 8, (l - 16) as u32);
     }
 }
 
@@ -154,26 +229,264 @@ fn lz_pos_slot(d: u32) -> i64 {
     return ((msb << 1) + ((d >> (msb - 1)) & 1)) as i64;
 }
 
-fn lz_enc_dist(e: LzmaEncoder&, out: u8[>..]&, len: i64, dist: u32) {
+fn lz_enc_dist(e: LzmaEncoder&, cfg: const LzmaCfg&, out: u8[>..]&, len: i64, dist: u32) {
     let lctx = if len - 2 > 3 { 3 } else { len - 2 };
     let slot = lz_pos_slot(dist);
-    lz_tree(e, out, LZ_POS_SLOT + lctx * 64, 6, slot as u32);
+    lz_tree(e, out, cfg.pos_slot + lctx * 64, 6, slot as u32);
     if slot >= 4 {
         let fb = (slot >> 1) - 1;
         let base = ((2 | ((slot as u32) & 1)) << (fb as u32));
         let rem = dist - base;
         if slot < 14 {
-            lz_rev_tree(e, out, LZ_SPEC_POS + (base as i64) - slot, fb, rem);
+            lz_rev_tree(e, out, cfg.spec_pos + (base as i64) - slot, fb, rem);
         } else {
             lz_direct(e, out, rem >> 4, fb - 4);
-            lz_rev_tree(e, out, LZ_ALIGN, 4, rem & 15);
+            lz_rev_tree(e, out, cfg.align, 4, rem & 15);
         }
     }
 }
 
-fn lz_h4(src: const u8[:], p: i64) -> i64 {
-    let v = binary::u32le(src, p);
-    return ((v * 0x9E3779B1) >> 12) as i64; // 20-bit hash (1M buckets)
+fn lz_bp0(p: u16) -> i32 { LZ_PROB_PRICES[(p as i64) >> 4] }
+fn lz_bp1(p: u16) -> i32 { LZ_PROB_PRICES[(2047 - (p as i64)) >> 4] }
+fn lz_bp(p: u16, bit: u32) -> i32 {
+    if bit == 0 { LZ_PROB_PRICES[(p as i64) >> 4] } else { LZ_PROB_PRICES[(2047 - (p as i64)) >> 4] }
+}
+
+fn lz_rev_tree_price(probs: const u16[:], base: i64, nbits: i64, sym_in: u32) -> i32 {
+    var pr: i32 = 0;
+    var m: i64 = 1;
+    var sym = sym_in;
+    for _ in 0..nbits {
+        let bit = sym & 1;
+        pr += lz_bp(probs[base + m], bit);
+        m = (m << 1) | (bit as i64);
+        sym >>= 1;
+    }
+    return pr;
+}
+
+struct LzmaPrices {
+    len_p: i32[1088] = [0; 1088],     // 4 * 272
+    rep_len_p: i32[1088] = [0; 1088], // 4 * 272
+    slot_p: i32[256] = [0; 256],      // 4 * 64
+    dist_p: i32[512] = [0; 512],      // 4 * 128
+    align_p: i32[16] = [0; 16],
+    tree_tmp: i32[256] = [0; 256],
+}
+
+fn lz_fill_len_prices(probs: const u16[:], cfg: const LzmaCfg&, base: i64, dst: i32[1088]&, tmp: i32[256]&) {
+    let a0 = lz_bp0(probs[base]);
+    let a1 = lz_bp1(probs[base]);
+    let b0 = a1 + lz_bp0(probs[base + 1]);
+    let b1 = a1 + lz_bp1(probs[base + 1]);
+    // Compute 8-bit high tree prices once via top-down BFS.
+    tmp[1] = b1;
+    let hi_base = base + cfg.len_hi_off;
+    for m in 1..128 {
+        let p = probs[hi_base + m];
+        tmp[m << 1] = tmp[m] + lz_bp0(p);
+        tmp[(m << 1) | 1] = tmp[m] + lz_bp1(p);
+    }
+    for ps in 0..cfg.n_ps {
+        let row = ps * 272;
+        let lo_base = base + 2 + ps * 8;
+        let mi_base = base + cfg.len_mid_off + ps * 8;
+        for l in 0..8 {
+            var m: i64 = 1;
+            var pr = a0;
+            var b = 2;
+            while b >= 0 {
+                let bit = ((l as u32) >> (b as u32)) & 1;
+                pr += lz_bp(probs[lo_base + m], bit);
+                m = (m << 1) | (bit as i64);
+                b -= 1;
+            }
+            dst[row + l] = pr;
+        }
+        for l in 0..8 {
+            var m: i64 = 1;
+            var pr = b0;
+            var b = 2;
+            while b >= 0 {
+                let bit = ((l as u32) >> (b as u32)) & 1;
+                pr += lz_bp(probs[mi_base + m], bit);
+                m = (m << 1) | (bit as i64);
+                b -= 1;
+            }
+            dst[row + 8 + l] = pr;
+        }
+        for l in 0..256 {
+            let m = 128 + (l >> 1);
+            let p = probs[hi_base + m];
+            dst[row + 16 + l] = tmp[m] + (if (l & 1) == 0 { lz_bp0(p) } else { lz_bp1(p) });
+        }
+    }
+}
+
+fn lz_refresh_prices(e: const LzmaEncoder&, cfg: const LzmaCfg&, pr: LzmaPrices&) {
+    lz_fill_len_prices(e.probs, cfg, cfg.len_coder, pr.len_p, pr.tree_tmp);
+    lz_fill_len_prices(e.probs, cfg, cfg.rep_len, pr.rep_len_p, pr.tree_tmp);
+    for a in 0..16 {
+        pr.align_p[a] = lz_rev_tree_price(e.probs, cfg.align, 4, a as u32);
+    }
+    for lctx in 0..4 {
+        let sbase = cfg.pos_slot + lctx * 64;
+        pr.tree_tmp[1] = 0;
+        for m in 1..32 {
+            let p = e.probs[sbase + m];
+            pr.tree_tmp[m << 1] = pr.tree_tmp[m] + lz_bp0(p);
+            pr.tree_tmp[(m << 1) | 1] = pr.tree_tmp[m] + lz_bp1(p);
+        }
+        let srow = lctx * 64;
+        for s in 0..64 {
+            let m = 32 + (s >> 1);
+            let p = e.probs[sbase + m];
+            pr.slot_p[srow + s] = pr.tree_tmp[m] + (if (s & 1) == 0 { lz_bp0(p) } else { lz_bp1(p) });
+        }
+        let drow = lctx * 128;
+        for d in 0..4 {
+            pr.dist_p[drow + d] = pr.slot_p[srow + d];
+        }
+        for d in 4..128 {
+            let slot = lz_pos_slot(d as u32);
+            let fb = (slot >> 1) - 1;
+            let base = ((2 | ((slot as u32) & 1)) << (fb as u32));
+            let rem = (d as u32) - base;
+            pr.dist_p[drow + d] = pr.slot_p[srow + slot] + lz_rev_tree_price(e.probs, cfg.spec_pos + (base as i64) - slot, fb, rem);
+        }
+    }
+}
+
+fn lz_dist_price(pr: const LzmaPrices&, len: i64, dist: u32) -> i32 {
+    let lctx = if len - 2 > 3 { 3 } else { len - 2 };
+    if dist < 128 { return pr.dist_p[lctx * 128 + (dist as i64)]; }
+    let slot = lz_pos_slot(dist);
+    let fb = (slot >> 1) - 1;
+    return pr.slot_p[lctx * 64 + slot] + (((fb - 4) << 4) as! i32) + pr.align_p[(dist & 15) as i64];
+}
+
+fn lz_lit_price(probs: const u16[:], cfg: const LzmaCfg&, pos: i64, prev_b: u8, cur_b: u32, st: i64, match_b: u32) -> i32 {
+    let lit_ctx = if cfg.pb2 { ((pos & 3) << 1) | ((prev_b >> 7) as i64) } else { (prev_b >> 5) as i64 };
+    let lit_base = cfg.literal + lit_ctx * 768;
+    var pr: i32 = 0;
+    var sym: i64 = 1;
+    if st >= 7 {
+        var mb = match_b;
+        var i: i64 = 7;
+        while i >= 0 {
+            let mbit = (mb >> 7) & 1;
+            mb = (mb << 1) & 0xFF;
+            let bit = (cur_b >> (i as u32)) & 1;
+            pr += lz_bp(probs[lit_base + (((1 + mbit) << 8) as i64) + sym], bit);
+            sym = (sym << 1) | (bit as i64);
+            if mbit != bit {
+                var j = i - 1;
+                while j >= 0 {
+                    let b2 = (cur_b >> (j as u32)) & 1;
+                    pr += lz_bp(probs[lit_base + sym], b2);
+                    sym = (sym << 1) | (b2 as i64);
+                    j -= 1;
+                }
+                break;
+            }
+            i -= 1;
+        }
+    } else {
+        var i: i64 = 7;
+        while i >= 0 {
+            let bit = (cur_b >> (i as u32)) & 1;
+            pr += lz_bp(probs[lit_base + sym], bit);
+            sym = (sym << 1) | (bit as i64);
+            i -= 1;
+        }
+    }
+    return pr;
+}
+
+fn lz_emit_token(e: LzmaEncoder&, cfg: const LzmaCfg&, out: u8[>..]&, src: const u8[:], pos: i64, len: i64, back: i64) {
+    let ps = pos & cfg.pos_mask;
+    let st_ps = (e.state << cfg.pos_shift) | ps;
+    if back < 0 {
+        lz_bit(e, out, cfg.is_match + st_ps, 0);
+        let prev_b: u8 = if pos > 0 { src[pos - 1] } else { 0 };
+        let lit_ctx = if cfg.pb2 { ((pos & 3) << 1) | ((prev_b >> 7) as i64) } else { (prev_b >> 5) as i64 };
+        let lit_base = cfg.literal + lit_ctx * 768;
+        let cur_b = src[pos] as u32;
+        var sym: i64 = 1;
+        if e.state >= 7 {
+            var mb = src[pos - (e.reps[0] as i64) - 1] as u32;
+            var i: i64 = 7;
+            while i >= 0 {
+                let mbit = (mb >> 7) & 1;
+                mb = (mb << 1) & 0xFF;
+                let bit = (cur_b >> (i as u32)) & 1;
+                lz_bit(e, out, lit_base + (((1 + mbit) << 8) as i64) + sym, bit);
+                sym = (sym << 1) | (bit as i64);
+                if mbit != bit {
+                    var j = i - 1;
+                    while j >= 0 {
+                        let b2 = (cur_b >> (j as u32)) & 1;
+                        lz_bit(e, out, lit_base + sym, b2);
+                        sym = (sym << 1) | (b2 as i64);
+                        j -= 1;
+                    }
+                    break;
+                }
+                i -= 1;
+            }
+        } else {
+            var i: i64 = 7;
+            while i >= 0 {
+                let bit = (cur_b >> (i as u32)) & 1;
+                lz_bit(e, out, lit_base + sym, bit);
+                sym = (sym << 1) | (bit as i64);
+                i -= 1;
+            }
+        }
+        e.state = if e.state < 4 { 0 } else if e.state < 10 { e.state - 3 } else { e.state - 6 };
+    } else if back == 0 && len == 1 {
+        lz_bit(e, out, cfg.is_match + st_ps, 1);
+        lz_bit(e, out, cfg.is_rep + e.state, 1);
+        lz_bit(e, out, cfg.is_rep0 + e.state, 0);
+        lz_bit(e, out, cfg.is_rep0_lng + st_ps, 0);
+        e.state = if e.state < 7 { 9 } else { 11 };
+    } else if back < 4 {
+        lz_bit(e, out, cfg.is_match + st_ps, 1);
+        lz_bit(e, out, cfg.is_rep + e.state, 1);
+        if back == 0 {
+            lz_bit(e, out, cfg.is_rep0 + e.state, 0);
+            lz_bit(e, out, cfg.is_rep0_lng + st_ps, 1);
+        } else {
+            lz_bit(e, out, cfg.is_rep0 + e.state, 1);
+            if back == 1 {
+                lz_bit(e, out, cfg.is_rep1 + e.state, 0);
+                let d = e.reps[1]; e.reps[1] = e.reps[0]; e.reps[0] = d;
+            } else {
+                lz_bit(e, out, cfg.is_rep1 + e.state, 1);
+                if back == 2 {
+                    lz_bit(e, out, cfg.is_rep2 + e.state, 0);
+                    let d = e.reps[2]; e.reps[2] = e.reps[1]; e.reps[1] = e.reps[0]; e.reps[0] = d;
+                } else {
+                    lz_bit(e, out, cfg.is_rep2 + e.state, 1);
+                    let d = e.reps[3]; e.reps[3] = e.reps[2]; e.reps[2] = e.reps[1]; e.reps[1] = e.reps[0]; e.reps[0] = d;
+                }
+            }
+        }
+        lz_enc_len(e, cfg, out, cfg.rep_len, ps, len);
+        e.state = if e.state < 7 { 8 } else { 11 };
+    } else {
+        let dist = (back - 4) as u32;
+        lz_bit(e, out, cfg.is_match + st_ps, 1);
+        lz_bit(e, out, cfg.is_rep + e.state, 0);
+        lz_enc_len(e, cfg, out, cfg.len_coder, ps, len);
+        lz_enc_dist(e, cfg, out, len, dist);
+        e.reps[3] = e.reps[2]; e.reps[2] = e.reps[1]; e.reps[1] = e.reps[0]; e.reps[0] = dist;
+        e.state = if e.state < 7 { 7 } else { 10 };
+    }
+}
+
+fn lz_h2(src: const u8[:], p: i64) -> i64 {
+    ((src[p] as i64) | ((src[p + 1] as i64) << 8))
 }
 
 fn lz_h3(src: const u8[:], p: i64) -> i64 {
@@ -195,115 +508,464 @@ fn lz_match_len_from(src: const u8[:], n: i64, a: i64, b: i64, start_k: i64) -> 
     return k;
 }
 
-fn lz_score(len: i64, dist: u32, is_rep: i64) -> i64 {
-    // True LZMA bit-cost model (~6 bits/literal, ~slot/2 distance extra bits).
-    let cost = if is_rep == 1 { 3 } else if is_rep == 2 { 6 } else { 8 + (lz_pos_slot(dist) >> 1) };
-    return len * 6 - cost;
+struct LzOptNode {
+    price: i32 = 0x3FFFFFFF,
+    pos_prev: i32 = 0,
+    back_prev: i32 = -1,
+    state: i32 = 0,
+    r0: u32 = 0,
+    r1: u32 = 0,
+    r2: u32 = 0,
+    r3: u32 = 0,
 }
 
-// Fast pure-Goose LZMA1 (lc=3, lp=0, pb=0, dict=4 MiB) encoder.
-fn x64_lzma_encode(src: const u8[:], out: u8[>..]&, high_ratio: bool = false) {
+// Pure-Goose LZMA1 encoder supporting x64 (lc=3,lp=0,pb=0) and AArch64 (lc=1,lp=2,pb=2).
+// Default mode uses price-guided lazy-1 matching (8 MiB window); high_ratio uses forward DP optimal parsing.
+fn x64_lzma_encode(src: const u8[:], out: u8[>..]&, high_ratio: bool = false, pb2: bool = false) {
     let n = src.len;
+    let cfg = lz_make_cfg(pb2);
     var e = LzmaEncoder {};
-    e.probs.resize(LZ_PROBS_TOTAL, 1024);
+    e.probs.resize(cfg.total_probs, 1024);
 
-    let wsize: i64 = if n < (1 << 22) {
+    let max_win: i64 = 1 << 23; // 8 MiB dictionary
+    let wsize: i64 = if n < max_win {
         var s: i64 = 65536;
         while s < n { s <<= 1; }
         s
-    } else { 1 << 22 };
+    } else { max_win };
     let wmask = wsize - 1;
     let h4_bits: u32 = if high_ratio {
         if n < 524288 { 18 } else { 20 }
     } else {
-        if n < 524288 { 16 } else { 18 }
+        if n < 524288 { 17 } else { 19 }
     };
     let h4_size: i64 = (1 as i64) << (h4_bits as u64);
     let h4_shift: u32 = 32 - h4_bits;
-    let max_chain: i64 = if high_ratio { 16 } else { 3 };
-    let ins_skip: i64 = if high_ratio { 48 } else { 16 };
+    let max_chain: i64 = if high_ratio { 48 } else { 12 };
+    let ins_skip: i64 = if high_ratio { 128 } else { 48 };
 
     var head4: i32[>..] = [];
     head4.resize(h4_size, -1);
-    var head3: i32[>..] = [];
-    if high_ratio { head3.resize(65536, -1); }
+    var head3a: i32[>..] = [];
+    head3a.resize(65536, -1);
+    var head3b: i32[>..] = [];
+    var head2: i32[>..] = [];
+    if high_ratio {
+        head3b.resize(65536, -1);
+        head2.resize(65536, -1);
+    }
     var prev: i32[>..] = [];
     prev.resize(wsize, -1);
 
-    var reps: u32[4] = [0, 0, 0, 0];
-    var state: i64 = 0;
+    var pr = LzmaPrices {};
+    lz_refresh_prices(e, cfg, pr);
+
     var pos: i64 = 0;
     var ins_pos: i64 = 0;
+    var next_refresh: i64 = 1024;
 
+    if high_ratio {
+        const OPT_MAX: i64 = 512;
+        const OPT_BUF: i64 = 800;
+        var dp: LzOptNode[>..] = [];
+        dp.resize(OPT_BUF, LzOptNode {});
+        var mlens: i64[276] = [0; 276];
+        var mdists: u32[276] = [0; 276];
+        var bt_len: i32[800] = [0; 800];
+        var bt_back: i32[800] = [0; 800];
+
+        while pos < n {
+            if pos >= next_refresh {
+                lz_refresh_prices(e, cfg, pr);
+                next_refresh = pos + 1024;
+            }
+            if ins_pos < pos {
+                if pos - ins_pos > ins_skip {
+                    ins_pos = pos - 8;
+                }
+                while ins_pos < pos {
+                    if ins_pos + 2 <= n { head2[lz_h2(src, ins_pos)] = ins_pos as! i32; }
+                    if ins_pos + 3 <= n {
+                        let k3 = lz_h3(src, ins_pos);
+                        head3b[k3] = head3a[k3];
+                        head3a[k3] = ins_pos as! i32;
+                    }
+                    if ins_pos + 4 <= n {
+                        let k4 = ((binary::u32le(src, ins_pos) * 0x9E3779B1) >> h4_shift) as i64;
+                        prev[ins_pos & wmask] = head4[k4];
+                        head4[k4] = ins_pos as! i32;
+                    }
+                    ins_pos += 1;
+                }
+            }
+
+            let base_pos = pos;
+            dp[0].price = 0;
+            dp[0].pos_prev = -1;
+            dp[0].back_prev = -1;
+            dp[0].state = e.state as! i32;
+            dp[0].r0 = e.reps[0];
+            dp[0].r1 = e.reps[1];
+            dp[0].r2 = e.reps[2];
+            dp[0].r3 = e.reps[3];
+
+            var dp_init: i64 = 1;
+            var cur: i64 = 0;
+            var cur_end: i64 = 0;
+            var fast_len: i64 = 0;
+            var fast_back: i64 = -1;
+
+            loop {
+                let p = base_pos + cur;
+                if p >= n || cur >= OPT_MAX || (cur > 0 && cur == cur_end) { break; }
+
+                // Lazily reconstruct exact (state, reps[0..3]) for cur > 0 from its winning predecessor.
+                if cur > 0 {
+                    let pv = dp[cur].pos_prev as i64;
+                    let bk = dp[cur].back_prev as i64;
+                    let tlen = cur - pv;
+                    let pst = dp[pv].state as i64;
+                    var r0 = dp[pv].r0;
+                    var r1 = dp[pv].r1;
+                    var r2 = dp[pv].r2;
+                    var r3 = dp[pv].r3;
+                    var nst: i64 = 0;
+                    if bk < 0 {
+                        nst = if pst < 4 { 0 } else if pst < 10 { pst - 3 } else { pst - 6 };
+                    } else if bk == 0 && tlen == 1 {
+                        nst = if pst < 7 { 9 } else { 11 };
+                    } else if bk < 4 {
+                        nst = if pst < 7 { 8 } else { 11 };
+                        if bk == 1 { let t = r1; r1 = r0; r0 = t; }
+                        else if bk == 2 { let t = r2; r2 = r1; r1 = r0; r0 = t; }
+                        else if bk == 3 { let t = r3; r3 = r2; r2 = r1; r1 = r0; r0 = t; }
+                    } else {
+                        nst = if pst < 7 { 7 } else { 10 };
+                        r3 = r2; r2 = r1; r1 = r0; r0 = (bk - 4) as u32;
+                    }
+                    dp[cur].state = nst as! i32;
+                    dp[cur].r0 = r0; dp[cur].r1 = r1; dp[cur].r2 = r2; dp[cur].r3 = r3;
+                }
+
+                let cur_price = dp[cur].price;
+                let st = dp[cur].state as i64;
+                let reps_c: u32[4] = [dp[cur].r0, dp[cur].r1, dp[cur].r2, dp[cur].r3];
+                let ps = p & cfg.pos_mask;
+                let st_ps = (st << cfg.pos_shift) | ps;
+                let rem_n = n - p;
+                var max_avail = OPT_BUF - 1 - cur;
+                if max_avail > 273 { max_avail = 273; }
+                if max_avail > rem_n { max_avail = rem_n; }
+
+                // Collect candidate normal matches at p and insert p into hash tables.
+                var mcount: i64 = 0;
+                var max_ml: i64 = 1;
+                if p + 2 <= n {
+                    let k2 = lz_h2(src, p);
+                    let c2 = head2[k2] as i64;
+                    head2[k2] = p as! i32;
+                    if c2 >= 0 && p - c2 <= 256 && src[c2] == src[p] && src[c2 + 1] == src[p + 1] {
+                        let l = lz_match_len_from(src, n, p, c2, 2);
+                        mlens[0] = l;
+                        mdists[0] = (p - c2 - 1) as u32;
+                        mcount = 1;
+                        max_ml = l;
+                    }
+                }
+                if p + 3 <= n {
+                    let k3 = lz_h3(src, p);
+                    let c3a = head3a[k3] as i64;
+                    let c3b = head3b[k3] as i64;
+                    head3b[k3] = head3a[k3];
+                    head3a[k3] = p as! i32;
+                    if c3a >= 0 && p - c3a <= 32768 && src[c3a] == src[p] && src[c3a + 1] == src[p + 1] && src[c3a + 2] == src[p + 2] {
+                        let l = lz_match_len_from(src, n, p, c3a, 3);
+                        if l > max_ml {
+                            mlens[mcount] = l; mdists[mcount] = (p - c3a - 1) as u32;
+                            mcount += 1; max_ml = l;
+                        }
+                    }
+                    if c3b >= 0 && p - c3b <= 32768 && max_ml < 64 && src[c3b] == src[p] && src[c3b + 1] == src[p + 1] && src[c3b + 2] == src[p + 2] {
+                        let l = lz_match_len_from(src, n, p, c3b, 3);
+                        if l > max_ml {
+                            mlens[mcount] = l; mdists[mcount] = (p - c3b - 1) as u32;
+                            mcount += 1; max_ml = l;
+                        }
+                    }
+                }
+                if p + 4 <= n {
+                    let p_u32 = binary::u32le(src, p);
+                    let k4 = ((p_u32 * 0x9E3779B1) >> h4_shift) as i64;
+                    var ch = head4[k4] as i64;
+                    prev[p & wmask] = head4[k4];
+                    head4[k4] = p as! i32;
+                    var steps = max_chain;
+                    let stop_len: i64 = 128;
+                    while ch >= 0 && steps > 0 && max_ml < stop_len {
+                        steps -= 1;
+                        let dist = p - ch;
+                        if dist > wmask { break; }
+                        if (max_ml < 4 || (p + max_ml < n && src[ch + max_ml] == src[p + max_ml] && src[ch + max_ml - 1] == src[p + max_ml - 1]))
+                            && binary::u32le(src, ch) == p_u32 {
+                            let l = lz_match_len_from(src, n, p, ch, 4);
+                            if l > max_ml {
+                                mlens[mcount] = l;
+                                mdists[mcount] = (dist - 1) as u32;
+                                mcount += 1;
+                                max_ml = l;
+                            }
+                        }
+                        let nxt = prev[ch & wmask] as i64;
+                        if nxt >= ch { break; }
+                        ch = nxt;
+                    }
+                }
+                ins_pos = p + 1;
+
+                // Check all 4 rep lengths.
+                var rep_lens: i64[4] = [0, 0, 0, 0];
+                var best_rl: i64 = 0;
+                var best_ri: i64 = -1;
+                for r in 0..4 {
+                    let d = (reps_c[r] as i64) + 1;
+                    if d <= p && src[p - d] == src[p] {
+                        let l = lz_match_len_from(src, n, p, p - d, 1);
+                        rep_lens[r] = l;
+                        if l > best_rl { best_rl = l; best_ri = r; }
+                    }
+                }
+
+                // Fast-skip very long matches at block start (zero quality loss, big speedup).
+                if cur == 0 {
+                    if best_rl >= 128 {
+                        fast_len = best_rl; fast_back = best_ri; break;
+                    }
+                    if max_ml >= 128 {
+                        fast_len = mlens[mcount - 1]; fast_back = 4 + (mdists[mcount - 1] as i64); break;
+                    }
+                }
+
+                let p_match0 = cur_price + lz_bp0(e.probs[cfg.is_match + st_ps]);
+                let p_match1 = cur_price + lz_bp1(e.probs[cfg.is_match + st_ps]);
+                let p_rep0_flag = p_match1 + lz_bp0(e.probs[cfg.is_rep + st]);
+                let p_rep1_flag = p_match1 + lz_bp1(e.probs[cfg.is_rep + st]);
+
+                // 1. Literal transition: cur -> cur + 1
+                {
+                    let t = cur + 1;
+                    while dp_init <= t { dp[dp_init].price = 0x3FFFFFFF; dp_init += 1; }
+                    let prev_b: u8 = if p > 0 { src[p - 1] } else { 0 };
+                    let match_b: u32 = if st >= 7 && (reps_c[0] as i64) < p { src[p - (reps_c[0] as i64) - 1] as u32 } else { 0 };
+                    let lpr = p_match0 + lz_lit_price(e.probs, cfg, p, prev_b, src[p] as u32, st, match_b);
+                    if lpr < dp[t].price {
+                        dp[t].price = lpr;
+                        dp[t].pos_prev = cur as! i32;
+                        dp[t].back_prev = -1;
+                    }
+                    if t > cur_end { cur_end = t; }
+                }
+
+                // 2. Short rep0 transition: cur -> cur + 1
+                if rep_lens[0] >= 1 {
+                    let t = cur + 1;
+                    let sr_pr = p_rep1_flag + lz_bp0(e.probs[cfg.is_rep0 + st]) + lz_bp0(e.probs[cfg.is_rep0_lng + st_ps]);
+                    if sr_pr < dp[t].price {
+                        dp[t].price = sr_pr;
+                        dp[t].pos_prev = cur as! i32;
+                        dp[t].back_prev = 0;
+                    }
+                }
+
+                // 3. Long rep transitions (reps 0..3)
+                let rep_len_row = ps * 272;
+                let p_r0_0 = p_rep1_flag + lz_bp0(e.probs[cfg.is_rep0 + st]);
+                let p_r0_1 = p_rep1_flag + lz_bp1(e.probs[cfg.is_rep0 + st]);
+                let p_r1_1 = p_r0_1 + lz_bp1(e.probs[cfg.is_rep1 + st]);
+                for r in 0..4 {
+                    var rl = rep_lens[r];
+                    if rl < 2 { continue; }
+                    if rl > max_avail { rl = max_avail; }
+                    let hdr = if r == 0 {
+                        p_r0_0 + lz_bp1(e.probs[cfg.is_rep0_lng + st_ps])
+                    } else if r == 1 {
+                        p_r0_1 + lz_bp0(e.probs[cfg.is_rep1 + st])
+                    } else if r == 2 {
+                        p_r1_1 + lz_bp0(e.probs[cfg.is_rep2 + st])
+                    } else {
+                        p_r1_1 + lz_bp1(e.probs[cfg.is_rep2 + st])
+                    };
+                    let t_hi = cur + rl;
+                    while dp_init <= t_hi { dp[dp_init].price = 0x3FFFFFFF; dp_init += 1; }
+                    if t_hi > cur_end { cur_end = t_hi; }
+                    for l in 2..(rl + 1) {
+                        let rpr = hdr + pr.rep_len_p[rep_len_row + l - 2];
+                        let t = cur + l;
+                        if rpr < dp[t].price {
+                            dp[t].price = rpr;
+                            dp[t].pos_prev = cur as! i32;
+                            dp[t].back_prev = r as! i32;
+                        }
+                    }
+                }
+
+                // 4. Normal match transitions
+                if mcount > 0 {
+                    let len_row = ps * 272;
+                    var prev_l: i64 = 1;
+                    for mi in 0..mcount {
+                        var ml = mlens[mi];
+                        if ml > max_avail { ml = max_avail; }
+                        if ml <= prev_l { continue; }
+                        let md = mdists[mi];
+                        let bk = (4 + (md as i64)) as! i32;
+                        let t_hi = cur + ml;
+                        while dp_init <= t_hi { dp[dp_init].price = 0x3FFFFFFF; dp_init += 1; }
+                        if t_hi > cur_end { cur_end = t_hi; }
+                        var l = prev_l + 1;
+                        while l <= ml {
+                            let mpr = p_rep0_flag + pr.len_p[len_row + l - 2] + lz_dist_price(pr, l, md);
+                            let t = cur + l;
+                            if mpr < dp[t].price {
+                                dp[t].price = mpr;
+                                dp[t].pos_prev = cur as! i32;
+                                dp[t].back_prev = bk;
+                            }
+                            l += 1;
+                        }
+                        prev_l = ml;
+                    }
+                }
+
+                cur += 1;
+            }
+
+            if fast_len > 0 {
+                lz_emit_token(e, cfg, out, src, pos, fast_len, fast_back);
+                pos += fast_len;
+            } else {
+                // Backtrack optimal path from cur down to 0 and emit tokens forward.
+                var bt_cnt: i64 = 0;
+                var k = cur;
+                while k > 0 {
+                    let pv = dp[k].pos_prev as i64;
+                    bt_len[bt_cnt] = (k - pv) as! i32;
+                    bt_back[bt_cnt] = dp[k].back_prev;
+                    bt_cnt += 1;
+                    k = pv;
+                }
+                var bi = bt_cnt - 1;
+                while bi >= 0 {
+                    let tl = bt_len[bi] as i64;
+                    let tb = bt_back[bi] as i64;
+                    lz_emit_token(e, cfg, out, src, pos, tl, tb);
+                    pos += tl;
+                    bi -= 1;
+                }
+            }
+        }
+        for _ in 0..5 { lz_shift_low(e, out); }
+        return;
+    }
+
+    // Fast price-guided lazy-1 mode (default --compress): 8 MiB window, head3 + head4, exact bit prices.
     while pos < n {
+        if pos >= next_refresh {
+            lz_refresh_prices(e, cfg, pr);
+            next_refresh = pos + 1024;
+        }
         if ins_pos < pos {
             if pos - ins_pos > ins_skip {
-                // Insert up to 2 positions after the previous match start and up to 2 before pos.
-                if !high_ratio && ins_pos + 5 <= pos && ins_pos + 4 <= n {
+                if ins_pos + 5 <= pos && ins_pos + 4 <= n {
                     let ka = ((binary::u32le(src, ins_pos) * 0x9E3779B1) >> h4_shift) as i64;
                     prev[ins_pos & wmask] = head4[ka];
                     head4[ka] = ins_pos as! i32;
                 }
-                ins_pos = pos - (if high_ratio { 4 } else { 2 });
+                ins_pos = pos - 3;
             }
             while ins_pos < pos {
+                if ins_pos + 3 <= n { head3a[lz_h3(src, ins_pos)] = ins_pos as! i32; }
                 if ins_pos + 4 <= n {
                     let k4 = ((binary::u32le(src, ins_pos) * 0x9E3779B1) >> h4_shift) as i64;
                     prev[ins_pos & wmask] = head4[k4];
                     head4[k4] = ins_pos as! i32;
-                    if high_ratio { head3[lz_h3(src, ins_pos)] = ins_pos as! i32; }
                 }
                 ins_pos += 1;
             }
         }
-        var best_len: i64 = 1;
-        var best_rep: i64 = -1;
-        var best_score: i64 = 0;
-        var best_dist: u32 = 0;
 
-        // 1. Check all 4 rep distances first.
-        var best_rep_len: i64 = 0;
-        var best_rep_idx: i64 = -1;
-        let rep_early: i64 = if high_ratio { 128 } else { 32 };
+        let ps = pos & cfg.pos_mask;
+        let st = e.state;
+        let st_ps = (st << cfg.pos_shift) | ps;
+        let len_row = ps * 272;
+        let prev_b: u8 = if pos > 0 { src[pos - 1] } else { 0 };
+        let match_b: u32 = if st >= 7 && (e.reps[0] as i64) < pos { src[pos - (e.reps[0] as i64) - 1] as u32 } else { 0 };
+        let lit_cost = lz_bp0(e.probs[cfg.is_match + st_ps]) + lz_lit_price(e.probs, cfg, pos, prev_b, src[pos] as u32, st, match_b);
+        let p_m1 = lz_bp1(e.probs[cfg.is_match + st_ps]);
+        let p_m_hdr = p_m1 + lz_bp0(e.probs[cfg.is_rep + st]);
+        let p_r_base = p_m1 + lz_bp1(e.probs[cfg.is_rep + st]);
+
+        var best_len: i64 = 1;
+        var best_back: i64 = -1;
+        // Savings in fixed-point bits vs emitting literals (~112 = 7 bits/byte baseline for multi-byte tokens).
+        var best_gain: i32 = 0;
+
+        // Check short rep0 (len 1).
+        let rep0_d = (e.reps[0] as i64) + 1;
+        if rep0_d <= pos && src[pos - rep0_d] == src[pos] {
+            let sr_cost = p_r_base + lz_bp0(e.probs[cfg.is_rep0 + st]) + lz_bp0(e.probs[cfg.is_rep0_lng + st_ps]);
+            if sr_cost < lit_cost {
+                best_back = 0;
+                best_gain = lit_cost - sr_cost;
+            }
+        }
+
+        // 1. Check all 4 rep distances.
+        let p_r0_0 = p_r_base + lz_bp0(e.probs[cfg.is_rep0 + st]);
+        let p_r0_1 = p_r_base + lz_bp1(e.probs[cfg.is_rep0 + st]);
+        let p_r1_1 = p_r0_1 + lz_bp1(e.probs[cfg.is_rep1 + st]);
         for r in 0..4 {
-            let d = (reps[r] as i64) + 1;
+            let d = (e.reps[r] as i64) + 1;
             if d <= pos && src[pos - d] == src[pos] {
                 let l = lz_match_len_from(src, n, pos, pos - d, 1);
-                if l > best_rep_len {
-                    best_rep_len = l;
-                    best_rep_idx = r;
-                    if l >= rep_early { break; }
+                if l >= 2 {
+                    let hdr = if r == 0 { p_r0_0 + lz_bp1(e.probs[cfg.is_rep0_lng + st_ps]) }
+                        else if r == 1 { p_r0_1 + lz_bp0(e.probs[cfg.is_rep1 + st]) }
+                        else if r == 2 { p_r1_1 + lz_bp0(e.probs[cfg.is_rep2 + st]) }
+                        else { p_r1_1 + lz_bp1(e.probs[cfg.is_rep2 + st]) };
+                    let cost = hdr + pr.rep_len_p[len_row + l - 2];
+                    let gain = (l as! i32) * 112 - cost;
+                    if gain > best_gain {
+                        best_gain = gain;
+                        best_len = l;
+                        best_back = r;
+                    }
+                    if l >= 64 { break; }
                 }
             }
         }
-        if best_rep_len >= 2 {
-            best_len = best_rep_len;
-            best_rep = best_rep_idx;
-            best_score = lz_score(best_len, 0, if best_rep == 0 { 1 } else { 2 });
-        }
 
-        // 2. Check 3-byte hash (high_ratio only) and 4-byte hash chain.
+        // 2. Check 3-byte hash and 4-byte hash chain.
         var pos_u32: u32 = 0;
         var pos_h4: i64 = 0;
         if pos + 4 <= n {
             pos_u32 = binary::u32le(src, pos);
             pos_h4 = ((pos_u32 * 0x9E3779B1) >> h4_shift) as i64;
         }
-        let early_stop: i64 = if high_ratio { 64 } else { 24 };
-        if best_len < early_stop && pos + 4 <= n {
-            if high_ratio {
-                let c3 = head3[lz_h3(src, pos)] as i64;
-                if c3 >= 0 && pos - c3 <= 32768 && src[c3] == src[pos] && src[c3 + 1] == src[pos + 1] && src[c3 + 2] == src[pos + 2] {
-                    let l = lz_match_len_from(src, n, pos, c3, 3);
-                    let sc = lz_score(l, (pos - c3 - 1) as u32, 0);
-                    if sc > best_score {
-                        best_score = sc;
-                        best_len = l;
-                        best_dist = (pos - c3 - 1) as u32;
-                        best_rep = -1;
-                    }
+        if best_len < 64 && pos + 3 <= n {
+            let c3 = head3a[lz_h3(src, pos)] as i64;
+            if c3 >= 0 && pos - c3 <= 32768 && src[c3] == src[pos] && src[c3 + 1] == src[pos + 1] && src[c3 + 2] == src[pos + 2] {
+                let l = lz_match_len_from(src, n, pos, c3, 3);
+                let dist = (pos - c3 - 1) as u32;
+                let cost = p_m_hdr + pr.len_p[len_row + l - 2] + lz_dist_price(pr, l, dist);
+                let gain = (l as! i32) * 112 - cost;
+                if gain > best_gain {
+                    best_gain = gain;
+                    best_len = l;
+                    best_back = 4 + (dist as i64);
                 }
             }
+        }
+        if best_len < 64 && pos + 4 <= n {
             var cur = head4[pos_h4] as i64;
             var steps = max_chain;
             while cur >= 0 && steps > 0 {
@@ -313,13 +975,14 @@ fn x64_lzma_encode(src: const u8[:], out: u8[>..]&, high_ratio: bool = false) {
                 if (best_len < 4 || (pos + best_len < n && (src[cur + best_len - 1] == src[pos + best_len - 1] || src[cur + best_len] == src[pos + best_len])))
                     && binary::u32le(src, cur) == pos_u32 {
                     let l = lz_match_len_from(src, n, pos, cur, 4);
-                    let sc = lz_score(l, (dist - 1) as u32, 0);
-                    if sc > best_score {
-                        best_score = sc;
+                    let d32 = (dist - 1) as u32;
+                    let cost = p_m_hdr + pr.len_p[len_row + l - 2] + lz_dist_price(pr, l, d32);
+                    let gain = (l as! i32) * 112 - cost;
+                    if gain > best_gain {
+                        best_gain = gain;
                         best_len = l;
-                        best_dist = (dist - 1) as u32;
-                        best_rep = -1;
-                        if l >= early_stop { break; }
+                        best_back = 4 + (d32 as i64);
+                        if l >= 64 { break; }
                     }
                 }
                 let nxt = prev[cur & wmask] as i64;
@@ -328,153 +991,68 @@ fn x64_lzma_encode(src: const u8[:], out: u8[>..]&, high_ratio: bool = false) {
             }
         }
 
-        // Insert current position before optional lazy-1 peek.
+        // Insert current position before lazy-1 peek.
+        if pos + 3 <= n { head3a[lz_h3(src, pos)] = pos as! i32; }
         if pos + 4 <= n {
             prev[pos & wmask] = head4[pos_h4];
             head4[pos_h4] = pos as! i32;
-            if high_ratio { head3[lz_h3(src, pos)] = pos as! i32; }
         }
         ins_pos = pos + 1;
 
-        // 3. Lazy-1 peek at pos + 1 (full in high_ratio; single-probe fast peek in default mode).
-        let lazy_lim: i64 = if high_ratio { 32 } else { 12 };
-        if best_len >= 2 && best_len < lazy_lim && pos + 5 <= n {
+        // 3. Lazy-1 peek at pos + 1.
+        if best_len >= 2 && best_len < 32 && pos + 5 <= n {
             let p1 = pos + 1;
-            var nscore: i64 = 0;
-            if high_ratio {
-                for r in 0..4 {
-                    let d = (reps[r] as i64) + 1;
-                    if d <= p1 && src[p1 - d] == src[p1] {
-                        let l = lz_match_len_from(src, n, p1, p1 - d, 1);
-                        if l >= 2 {
-                            let sc = lz_score(l, 0, if r == 0 { 1 } else { 2 });
-                            if sc > nscore { nscore = sc; }
-                        }
-                    }
-                }
-                let c3p = head3[lz_h3(src, p1)] as i64;
-                if c3p >= 0 && p1 - c3p <= 16384 && src[c3p] == src[p1] && src[c3p + 1] == src[p1 + 1] && src[c3p + 2] == src[p1 + 2] {
-                    let l = lz_match_len_from(src, n, p1, c3p, 3);
-                    let sc = lz_score(l, (p1 - c3p - 1) as u32, 0);
-                    if sc > nscore { nscore = sc; }
-                }
-            } else {
-                let d0 = (reps[0] as i64) + 1;
-                if d0 <= p1 && src[p1 - d0] == src[p1] {
-                    let l = lz_match_len_from(src, n, p1, p1 - d0, 1);
+            let ps1 = p1 & cfg.pos_mask;
+            let len_row1 = ps1 * 272;
+            var ngain: i32 = 0;
+            for r in 0..4 {
+                let d = (e.reps[r] as i64) + 1;
+                if d <= p1 && src[p1 - d] == src[p1] {
+                    let l = lz_match_len_from(src, n, p1, p1 - d, 1);
                     if l >= 2 {
-                        let sc = lz_score(l, 0, 1);
-                        if sc > nscore { nscore = sc; }
+                        let cost = p_r_base + 32 + pr.rep_len_p[len_row1 + l - 2];
+                        let g = (l as! i32) * 112 - cost;
+                        if g > ngain { ngain = g; }
                     }
                 }
+            }
+            let c3p = head3a[lz_h3(src, p1)] as i64;
+            if c3p >= 0 && p1 - c3p <= 16384 && src[c3p] == src[p1] && src[c3p + 1] == src[p1 + 1] && src[c3p + 2] == src[p1 + 2] {
+                let l = lz_match_len_from(src, n, p1, c3p, 3);
+                let cost = p_m_hdr + pr.len_p[len_row1 + l - 2] + lz_dist_price(pr, l, (p1 - c3p - 1) as u32);
+                let g = (l as! i32) * 112 - cost;
+                if g > ngain { ngain = g; }
             }
             let p1_u32 = binary::u32le(src, p1);
             let p1_h4 = ((p1_u32 * 0x9E3779B1) >> h4_shift) as i64;
             var cur = head4[p1_h4] as i64;
-            var steps = if high_ratio { max_chain >> 1 } else { 1 };
+            var steps: i64 = 4;
             while cur >= 0 && steps > 0 {
                 steps -= 1;
                 let dist = p1 - cur;
                 if dist > wmask { break; }
                 if binary::u32le(src, cur) == p1_u32 {
                     let l = lz_match_len_from(src, n, p1, cur, 4);
-                    let sc = lz_score(l, (dist - 1) as u32, 0);
-                    if sc > nscore {
-                        nscore = sc;
-                        if l >= lazy_lim { break; }
+                    let cost = p_m_hdr + pr.len_p[len_row1 + l - 2] + lz_dist_price(pr, l, (dist - 1) as u32);
+                    let g = (l as! i32) * 112 - cost;
+                    if g > ngain {
+                        ngain = g;
+                        if l >= 32 { break; }
                     }
                 }
                 let nxt = prev[cur & wmask] as i64;
                 if nxt >= cur { break; }
                 cur = nxt;
             }
-            if nscore > best_score + 4 {
+            if ngain > best_gain + 64 {
                 best_len = 1;
-                best_rep = -1;
+                best_back = if rep0_d <= pos && src[pos - rep0_d] == src[pos] { 0 } else { -1 };
             }
         }
 
         // 4. Emit token.
-        let rep0_d = (reps[0] as i64) + 1;
-        if best_len == 1 && rep0_d <= pos && src[pos - rep0_d] == src[pos] {
-            lz_bit(e, out, LZ_IS_MATCH + state, 1);
-            lz_bit(e, out, LZ_IS_REP + state, 1);
-            lz_bit(e, out, LZ_IS_REP0 + state, 0);
-            lz_bit(e, out, LZ_IS_REP0_LNG + state, 0);
-            state = if state < 7 { 9 } else { 11 };
-            pos += 1;
-        } else if best_len == 1 {
-            lz_bit(e, out, LZ_IS_MATCH + state, 0);
-            let prev_b: u8 = if pos > 0 { src[pos - 1] } else { 0 };
-            let lit_base = LZ_LITERAL + (((prev_b >> 5) as i64) * 768);
-            let cur_b = src[pos] as u32;
-            var sym: i64 = 1;
-            if state >= 7 {
-                var mb = src[pos - (reps[0] as i64) - 1] as u32;
-                var i: i64 = 7;
-                while i >= 0 {
-                    let mbit = (mb >> 7) & 1;
-                    mb = (mb << 1) & 0xFF;
-                    let bit = (cur_b >> (i as u32)) & 1;
-                    lz_bit(e, out, lit_base + (((1 + mbit) << 8) as i64) + sym, bit);
-                    sym = (sym << 1) | (bit as i64);
-                    if mbit != bit {
-                        var j = i - 1;
-                        while j >= 0 {
-                            let b2 = (cur_b >> (j as u32)) & 1;
-                            lz_bit(e, out, lit_base + sym, b2);
-                            sym = (sym << 1) | (b2 as i64);
-                            j -= 1;
-                        }
-                        break;
-                    }
-                    i -= 1;
-                }
-            } else {
-                var i: i64 = 7;
-                while i >= 0 {
-                    let bit = (cur_b >> (i as u32)) & 1;
-                    lz_bit(e, out, lit_base + sym, bit);
-                    sym = (sym << 1) | (bit as i64);
-                    i -= 1;
-                }
-            }
-            state = if state < 4 { 0 } else if state < 10 { state - 3 } else { state - 6 };
-            pos += 1;
-        } else if best_rep >= 0 {
-            lz_bit(e, out, LZ_IS_MATCH + state, 1);
-            lz_bit(e, out, LZ_IS_REP + state, 1);
-            if best_rep == 0 {
-                lz_bit(e, out, LZ_IS_REP0 + state, 0);
-                lz_bit(e, out, LZ_IS_REP0_LNG + state, 1);
-            } else {
-                lz_bit(e, out, LZ_IS_REP0 + state, 1);
-                if best_rep == 1 {
-                    lz_bit(e, out, LZ_IS_REP1 + state, 0);
-                    let d = reps[1]; reps[1] = reps[0]; reps[0] = d;
-                } else {
-                    lz_bit(e, out, LZ_IS_REP1 + state, 1);
-                    if best_rep == 2 {
-                        lz_bit(e, out, LZ_IS_REP2 + state, 0);
-                        let d = reps[2]; reps[2] = reps[1]; reps[1] = reps[0]; reps[0] = d;
-                    } else {
-                        lz_bit(e, out, LZ_IS_REP2 + state, 1);
-                        let d = reps[3]; reps[3] = reps[2]; reps[2] = reps[1]; reps[1] = reps[0]; reps[0] = d;
-                    }
-                }
-            }
-            lz_enc_len(e, out, LZ_REP_LEN, best_len);
-            state = if state < 7 { 8 } else { 11 };
-            pos += best_len;
-        } else {
-            lz_bit(e, out, LZ_IS_MATCH + state, 1);
-            lz_bit(e, out, LZ_IS_REP + state, 0);
-            lz_enc_len(e, out, LZ_LEN_CODER, best_len);
-            lz_enc_dist(e, out, best_len, best_dist);
-            reps[3] = reps[2]; reps[2] = reps[1]; reps[1] = reps[0]; reps[0] = best_dist;
-            state = if state < 7 { 7 } else { 10 };
-            pos += best_len;
-        }
+        lz_emit_token(e, cfg, out, src, pos, best_len, best_back);
+        pos += best_len;
     }
     for _ in 0..5 { lz_shift_low(e, out); }
 }
@@ -1081,9 +1659,14 @@ fn x64_emit_compressed_elf64(
     // Patch tramp_len and stub_map_len now that exact stub length is known.
     let total_file_len: u64 = 120 + (s.code.len as u64) + (comp.len as u64);
     // Count page padding only when constants need their own mapping.
-    let ro_off = static_ro_offset(code_len,ro_len,state_bytes == 0);
-    var plain_len = ELF_CODE_OFFSET + code_len;
-    if ro_len != 0 && ro_off != ELF_PACKED_RO { plain_len = ro_off + ro_len; }
+    var plain_len: u64 = 0;
+    if static_is_tiny(EM_X86_64, code_len, ro_len, -1, state_bytes, false, false) {
+        plain_len = align_up(ELF_TINY_CODE + code_len, 16) + ro_len;
+    } else {
+        let ro_off = static_ro_offset(code_len,ro_len,state_bytes == 0);
+        plain_len = ELF_CODE_OFFSET + code_len;
+        if ro_len != 0 && ro_off != ELF_PACKED_RO { plain_len = ro_off + ro_len; }
+    }
     if total_file_len >= plain_len { return false; }
     let stub_map_len = align_up(total_file_len, 4096);
     s.code[tramp_len_imm_pos] = tramp_len as! u8;

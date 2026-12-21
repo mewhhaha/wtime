@@ -14,12 +14,31 @@ import aot.x64_vreg;
 // and exact Wasm trap semantics (including slice bounds traps and OOB memory traps).
 
 const VEC_NONE: u8 = 0;
-const VEC_I64_SUM: u8 = 1;  // acc += sum_{k} i64.load(base_k + (i << scale) + off_k)
-const VEC_I32_SUM: u8 = 2;  // acc += i32.load(base0 + (i << 2) + off0)
-const VEC_I32_DOT: u8 = 3;  // acc += i32.load(addr0) * i32.load(addr1)
-const VEC_F64_SUM: u8 = 4;  // acc += f64.load(addr0) (strict order)
-const VEC_F64_DOT: u8 = 5;  // acc += f64.load(addr0) * f64.load(addr1) (strict order)
-const VEC_F32_MAP: u8 = 6;  // x = f32.load(addr0); acc += pure_f32_expr(x) (strict order)
+const VEC_I64_SUM: u8 = 1;       // acc += sum_{k} i64.load(base_k + (i << scale) + off_k)
+const VEC_I32_SUM: u8 = 2;       // acc += i32.load(base0 + (i << 2) + off0)
+const VEC_I32_DOT: u8 = 3;       // acc += i32.load(addr0) * i32.load(addr1)
+const VEC_F64_SUM: u8 = 4;       // acc += f64.load(addr0) (strict order)
+const VEC_F64_DOT: u8 = 5;       // acc += f64.load(addr0) * f64.load(addr1) (strict order)
+const VEC_F32_MAP: u8 = 6;       // x = f32.load(addr0); acc += pure_f32_expr(x) (strict order)
+const VEC_I8_MAP: u8 = 7;        // mem8[dst(i)] = op(mem8[src0(i)], const/invar/src1(i))
+const VEC_I32_MAP_STORE: u8 = 8; // mem32[dst(i)] = op(mem32[src0(i)], const/invar/src1(i))
+const VEC_I64_MAP_STORE: u8 = 9; // mem64[dst(i)] = op(mem64[src0(i)], const/invar/src1(i))
+const VEC_F32_MAP_STORE: u8 = 10;// memf32[dst(i)] = pure_f32_expr(memf32[src0..1(i)], consts/invars)
+const VEC_F64_MAP_STORE: u8 = 11;// memf64[dst(i)] = pure_f64_expr(memf64[src0..1(i)], consts/invars)
+
+const VFP_LOAD0: u8 = 1;
+const VFP_LOAD1: u8 = 2;
+const VFP_CONST: u8 = 3;
+const VFP_LOCAL: u8 = 4;
+const VFP_ADD: u8 = 5;
+const VFP_SUB: u8 = 6;
+const VFP_MUL: u8 = 7;
+const VFP_DIV: u8 = 8;
+
+struct VecFpTok {
+    kind: u8 = 0,
+    idx: u8 = 0,
+}
 
 struct VecAddr {
     has_base: bool = false,
@@ -60,6 +79,21 @@ struct VecLoopPlan {
     loads: VecAddr[4] = [VecAddr {}, VecAddr {}, VecAddr {}, VecAddr {}],
     expr_start: i64 = 0,
     expr_end: i64 = 0,
+    // Elementwise store-loop metadata
+    has_binds: bool = false,
+    dst_addr: VecAddr = VecAddr {},
+    map_op: u16 = 0, // 0 = copy, else add/sub/mul/and/or/xor
+    rhs_is_stream: bool = false,
+    rhs_is_const: bool = false,
+    rhs_const: u64 = 0,
+    rhs_loc: u32 = 0,
+    const_on_lhs: bool = false,
+    fp_ntoks: i64 = 0,
+    fp_toks: VecFpTok[32] = [VecFpTok {}; 32],
+    fp_nconsts: i64 = 0,
+    fp_consts: u64[4] = [0; 4],
+    fp_nlocs: i64 = 0,
+    fp_locs: u32[4] = [0; 4],
 }
 
 fn vec_vex3(a: X64Asm&, r: u8, x: u8, b: u8, map: u8, w: u8, vvvv: u8, l: u8, pp: u8, op: u8) {
@@ -91,14 +125,68 @@ fn vec_ymm_rm(a: X64Asm&, map: u8, pp: u8, op: u8, yd: u8, yv: u8, base: u8, dis
 
 fn vec_vpxor_zero(a: X64Asm&, y: u8) { vec_ymm_rrr(a, 1, 1, 0xEF, y, y, y); }
 fn vec_vmovdqu_ld(a: X64Asm&, yd: u8, base: u8, disp: i32) { vec_ymm_rm(a, 1, 2, 0x6F, yd, 0, base, disp); }
+fn vec_vmovdqu_st(a: X64Asm&, base: u8, disp: i32, ys: u8) { vec_ymm_rm(a, 1, 2, 0x7F, ys, 0, base, disp); }
 fn vec_vpaddq_rm(a: X64Asm&, yd: u8, yv: u8, base: u8, disp: i32) { vec_ymm_rm(a, 1, 1, 0xD4, yd, yv, base, disp); }
 fn vec_vpaddq_rr(a: X64Asm&, yd: u8, yv: u8, ys: u8) { vec_ymm_rrr(a, 1, 1, 0xD4, yd, yv, ys); }
 fn vec_vpaddd_rm(a: X64Asm&, yd: u8, yv: u8, base: u8, disp: i32) { vec_ymm_rm(a, 1, 1, 0xFE, yd, yv, base, disp); }
 fn vec_vpaddd_rr(a: X64Asm&, yd: u8, yv: u8, ys: u8) { vec_ymm_rrr(a, 1, 1, 0xFE, yd, yv, ys); }
 fn vec_vpmulld_rm(a: X64Asm&, yd: u8, yv: u8, base: u8, disp: i32) { vec_ymm_rm(a, 2, 1, 0x40, yd, yv, base, disp); }
 fn vec_vmovupd_ld(a: X64Asm&, yd: u8, base: u8, disp: i32) { vec_ymm_rm(a, 1, 1, 0x10, yd, 0, base, disp); }
+fn vec_vmovupd_st(a: X64Asm&, base: u8, disp: i32, ys: u8) { vec_ymm_rm(a, 1, 1, 0x11, ys, 0, base, disp); }
 fn vec_vmulpd_rm(a: X64Asm&, yd: u8, yv: u8, base: u8, disp: i32) { vec_ymm_rm(a, 1, 1, 0x59, yd, yv, base, disp); }
+fn vec_vaddpd_rr(a: X64Asm&, yd: u8, yv: u8, ys: u8) { vec_ymm_rrr(a, 1, 1, 0x58, yd, yv, ys); }
+fn vec_vsubpd_rr(a: X64Asm&, yd: u8, yv: u8, ys: u8) { vec_ymm_rrr(a, 1, 1, 0x5C, yd, yv, ys); }
+fn vec_vmulpd_rr(a: X64Asm&, yd: u8, yv: u8, ys: u8) { vec_ymm_rrr(a, 1, 1, 0x59, yd, yv, ys); }
+fn vec_vdivpd_rr(a: X64Asm&, yd: u8, yv: u8, ys: u8) { vec_ymm_rrr(a, 1, 1, 0x5E, yd, yv, ys); }
 fn vec_vmovups_ld(a: X64Asm&, yd: u8, base: u8, disp: i32) { vec_ymm_rm(a, 1, 0, 0x10, yd, 0, base, disp); }
+fn vec_vmovups_st(a: X64Asm&, base: u8, disp: i32, ys: u8) { vec_ymm_rm(a, 1, 0, 0x11, ys, 0, base, disp); }
+fn vec_vpbroadcastb(a: X64Asm&, yd: u8, xs: u8) { vec_ymm_rrr(a, 2, 1, 0x78, yd, 0, xs); }
+fn vec_vpbroadcastd(a: X64Asm&, yd: u8, xs: u8) { vec_ymm_rrr(a, 2, 1, 0x58, yd, 0, xs); }
+fn vec_vpbroadcastq(a: X64Asm&, yd: u8, xs: u8) { vec_ymm_rrr(a, 2, 1, 0x59, yd, 0, xs); }
+fn vec_vbroadcastss_reg(a: X64Asm&, yd: u8, xs: u8) { vec_ymm_rrr(a, 2, 1, 0x18, yd, 0, xs); }
+fn vec_vbroadcastsd_reg(a: X64Asm&, yd: u8, xs: u8) { vec_ymm_rrr(a, 2, 1, 0x19, yd, 0, xs); }
+fn vec_vbroadcastsd_rip(a: X64Asm&, yd: u8, ro_off: i64) {
+    vec_vex3(a, yd >> 3, 0, 0, 2, 0, 0, 1, 1, 0x19);
+    a.code.push(((yd & 7) << 3) | 5);
+    a.fixups.push(X64Fixup { pos: a.code.len, label: ro_off, kind: 2 });
+    binary::write_i32le(a.code, 0);
+}
+
+fn vec_emit_int_ymm_rrr(a: X64Asm&, elem_bytes: i64, op: u16, yd: u8, yv: u8, ys: u8) {
+    if op == 0x6A || op == 0x7C {
+        let code: u8 = if elem_bytes == 1 { 0xFC } else if elem_bytes == 4 { 0xFE } else { 0xD4 };
+        vec_ymm_rrr(a, 1, 1, code, yd, yv, ys);
+    } else if op == 0x6B || op == 0x7D {
+        let code: u8 = if elem_bytes == 1 { 0xF8 } else if elem_bytes == 4 { 0xFA } else { 0xFB };
+        vec_ymm_rrr(a, 1, 1, code, yd, yv, ys);
+    } else if op == 0x6C {
+        vec_ymm_rrr(a, 2, 1, 0x40, yd, yv, ys);
+    } else if op == 0x71 || op == 0x83 {
+        vec_ymm_rrr(a, 1, 1, 0xDB, yd, yv, ys);
+    } else if op == 0x72 || op == 0x84 {
+        vec_ymm_rrr(a, 1, 1, 0xEB, yd, yv, ys);
+    } else {
+        vec_ymm_rrr(a, 1, 1, 0xEF, yd, yv, ys);
+    }
+}
+
+fn vec_emit_int_ymm_rm(a: X64Asm&, elem_bytes: i64, op: u16, yd: u8, yv: u8, base: u8, disp: i32) {
+    if op == 0x6A || op == 0x7C {
+        let code: u8 = if elem_bytes == 1 { 0xFC } else if elem_bytes == 4 { 0xFE } else { 0xD4 };
+        vec_ymm_rm(a, 1, 1, code, yd, yv, base, disp);
+    } else if op == 0x6B || op == 0x7D {
+        let code: u8 = if elem_bytes == 1 { 0xF8 } else if elem_bytes == 4 { 0xFA } else { 0xFB };
+        vec_ymm_rm(a, 1, 1, code, yd, yv, base, disp);
+    } else if op == 0x6C {
+        vec_ymm_rm(a, 2, 1, 0x40, yd, yv, base, disp);
+    } else if op == 0x71 || op == 0x83 {
+        vec_ymm_rm(a, 1, 1, 0xDB, yd, yv, base, disp);
+    } else if op == 0x72 || op == 0x84 {
+        vec_ymm_rm(a, 1, 1, 0xEB, yd, yv, base, disp);
+    } else {
+        vec_ymm_rm(a, 1, 1, 0xEF, yd, yv, base, disp);
+    }
+}
 fn vec_vmulps_rr(a: X64Asm&, yd: u8, yv: u8, ys: u8) { vec_ymm_rrr(a, 1, 0, 0x59, yd, yv, ys); }
 fn vec_vaddps_rr(a: X64Asm&, yd: u8, yv: u8, ys: u8) { vec_ymm_rrr(a, 1, 0, 0x58, yd, yv, ys); }
 fn vec_vsubps_rr(a: X64Asm&, yd: u8, yv: u8, ys: u8) { vec_ymm_rrr(a, 1, 0, 0x5C, yd, yv, ys); }
@@ -292,6 +380,7 @@ fn vec_parse_addr(
     addr64: bool,
     binds: const VecBind[8]&,
     nbinds: i64,
+    allow_s0: bool = false,
 ) -> VecAddr, bool {
     let start = pos;
     let shl_op: u16 = if addr64 { 0x86 } else { 0x74 };
@@ -353,8 +442,53 @@ fn vec_parse_addr(
         }
     }
 
+    if allow_s0 {
+        // Case 4: `iv` optionally followed by `invar; add`
+        if vec_is_iv(code[pos], iv, binds, nbinds) {
+            var out = VecAddr { scale: 0, .. };
+            pos += 1;
+            if pos + 1 < end && code[pos + 1].opcode == add_op {
+                let rk, rv, rl = vec_resolve_invar(code[pos], iv, addr64, binds, nbinds);
+                if rk == 1 && rv <= 0x7FFFFFFF {
+                    out.off += rv;
+                    pos += 2;
+                } else if rk == 2 {
+                    out.has_base = true;
+                    out.base_loc = rl;
+                    pos += 2;
+                }
+            }
+            return out, true;
+        }
+        // Case 5: `base_local_or_const; iv; add`
+        if pos + 2 < end && vec_is_iv(code[pos + 1], iv, binds, nbinds) && code[pos + 2].opcode == add_op {
+            let rk, rv, rl = vec_resolve_invar(code[pos], iv, addr64, binds, nbinds);
+            if rk == 1 && rv <= 0x7FFFFFFF {
+                pos += 3;
+                return VecAddr { scale: 0, off: rv, .. }, true;
+            }
+            if rk == 2 {
+                pos += 3;
+                return VecAddr { has_base: true, base_loc: rl, scale: 0, .. }, true;
+            }
+        }
+    }
+
     pos = start;
     return VecAddr {}, false;
+}
+
+fn vec_addr_eq(x: VecAddr, y: VecAddr) -> bool {
+    return x.has_base == y.has_base && (!x.has_base || x.base_loc == y.base_loc)
+        && x.scale == y.scale && x.off == y.off;
+}
+
+fn vec_loc_mutated(code: const wdec::Instruction[:], loop_end: i64, loc: u32) -> bool {
+    for p in 1..loop_end {
+        let op = code[p].opcode;
+        if (op == 0x21 || op == 0x22) && code[p].a == loc { return true; }
+    }
+    return false;
 }
 
 fn vec_parse_load(
@@ -366,12 +500,14 @@ fn vec_parse_load(
     binds: const VecBind[8]&,
     nbinds: i64,
     load_op: u16,
+    allow_s0: bool = false,
 ) -> VecAddr, bool {
     let start = pos;
-    let addr, ok = vec_parse_addr(code, pos, end, iv, addr64, binds, nbinds);
+    let addr, ok = vec_parse_addr(code, pos, end, iv, addr64, binds, nbinds, allow_s0);
     if !ok || pos >= end { pos = start; return VecAddr {}, false; }
     let li = code[pos];
-    if li.opcode != load_op || li.b != 0 || li.u64_val > 0x7FFFFFFF {
+    let op_ok = if load_op == 0x2D { li.opcode == 0x2C || li.opcode == 0x2D } else { li.opcode == load_op };
+    if !op_ok || li.b != 0 || li.u64_val > 0x7FFFFFFF {
         pos = start;
         return VecAddr {}, false;
     }
@@ -541,6 +677,131 @@ fn vec_consume_prefix(
     }
 }
 
+fn vec_parse_fp_store_expr(
+    m: const wdec::Module&,
+    bi: i64,
+    code: const wdec::Instruction[:],
+    es: i64,
+    ee: i64,
+    loop_end: i64,
+    iv: u32,
+    addr64: bool,
+    is64: bool,
+    binds: const VecBind[8]&,
+    nbinds: i64,
+    plan: VecLoopPlan&,
+) -> bool {
+    let load_op: u16 = if is64 { 0x2B } else { 0x2A };
+    let const_op: u16 = if is64 { 0x44 } else { 0x43 };
+    let add_op: u16 = if is64 { 0xA0 } else { 0x92 };
+    let req_scale: u8 = if is64 { 3 } else { 2 };
+    let req_kind = if is64 { wtype::ValKind.F64 } else { wtype::ValKind.F32 };
+    let fn_ty = m.subtypes[m.functions[bi]];
+    let nparams = fn_ty.len1;
+    let body = m.bodies[bi];
+
+    var own_stk: bool[8] = [false; 8];
+    var h: i64 = 0;
+    var owned_live: i64 = 0;
+    var p = es;
+    plan.nloads = 0;
+    plan.fp_ntoks = 0;
+    plan.fp_nconsts = 0;
+    plan.fp_nlocs = 0;
+
+    while p < ee {
+        if plan.fp_ntoks >= 32 { return false; }
+        // Try affine load stream first.
+        var tp = p;
+        let la, ok_l = vec_parse_load(code, tp, ee, iv, addr64, binds, nbinds, load_op, false);
+        if ok_l && la.scale == req_scale {
+            if la.has_base && vec_loc_mutated(code, loop_end, la.base_loc) { return false; }
+            var si: i64 = -1;
+            for k in 0..plan.nloads {
+                if vec_addr_eq(plan.loads[k], la) { si = k; break; }
+            }
+            if si < 0 {
+                if plan.nloads >= 2 { return false; }
+                si = plan.nloads;
+                plan.loads[si] = la;
+                plan.nloads += 1;
+            }
+            if h >= 8 { return false; }
+            own_stk[h] = false;
+            h += 1;
+            plan.fp_toks[plan.fp_ntoks] = VecFpTok { kind: if si == 0 { VFP_LOAD0 } else { VFP_LOAD1 }, idx: si as! u8 };
+            plan.fp_ntoks += 1;
+            p = tp;
+            continue;
+        }
+        let ins = code[p];
+        let op = ins.opcode;
+        if op == const_op {
+            let bits = if is64 { ins.u64_val } else { ins.a as u64 };
+            var ci: i64 = -1;
+            for k in 0..plan.fp_nconsts {
+                if plan.fp_consts[k] == bits { ci = k; break; }
+            }
+            if ci < 0 {
+                if plan.fp_nconsts >= 4 { return false; }
+                ci = plan.fp_nconsts;
+                plan.fp_consts[ci] = bits;
+                plan.fp_nconsts += 1;
+            }
+            if h >= 8 { return false; }
+            own_stk[h] = false;
+            h += 1;
+            plan.fp_toks[plan.fp_ntoks] = VecFpTok { kind: VFP_CONST, idx: ci as! u8 };
+            plan.fp_ntoks += 1;
+            p += 1;
+            continue;
+        }
+        if op == 0x20 {
+            let loc = ins.a;
+            if loc == iv || vec_loc_mutated(code, loop_end, loc) { return false; }
+            if (loc as i64) >= nparams + body.locals_len { return false; }
+            let vt = if (loc as i64) < nparams { m.val_types[fn_ty.start1 + (loc as i64)] }
+                else { m.local_types[body.locals_start + (loc as i64) - nparams] };
+            if vt.kind != req_kind { return false; }
+            var li: i64 = -1;
+            for k in 0..plan.fp_nlocs {
+                if plan.fp_locs[k] == loc { li = k; break; }
+            }
+            if li < 0 {
+                if plan.fp_nlocs >= 4 { return false; }
+                li = plan.fp_nlocs;
+                plan.fp_locs[li] = loc;
+                plan.fp_nlocs += 1;
+            }
+            if h >= 8 { return false; }
+            own_stk[h] = false;
+            h += 1;
+            plan.fp_toks[plan.fp_ntoks] = VecFpTok { kind: VFP_LOCAL, idx: li as! u8 };
+            plan.fp_ntoks += 1;
+            p += 1;
+            continue;
+        }
+        if op >= add_op && op <= add_op + 3 {
+            if h < 2 { return false; }
+            let ro = own_stk[h - 1];
+            let lo = own_stk[h - 2];
+            h -= 2;
+            if lo && ro { owned_live -= 1; }
+            else if !lo && !ro { owned_live += 1; }
+            if owned_live > 2 { return false; }
+            own_stk[h] = true;
+            h += 1;
+            let tk: u8 = if op == add_op { VFP_ADD } else if op == add_op + 1 { VFP_SUB } else if op == add_op + 2 { VFP_MUL } else { VFP_DIV };
+            plan.fp_toks[plan.fp_ntoks] = VecFpTok { kind: tk, idx: 0 };
+            plan.fp_ntoks += 1;
+            p += 1;
+            continue;
+        }
+        return false;
+    }
+    return h == 1 && plan.nloads >= 1 && plan.fp_nconsts + plan.fp_nlocs <= 4;
+}
+
 fn vec_analyze_loop(
     m: const wdec::Module&,
     bi: i64,
@@ -553,11 +814,17 @@ fn vec_analyze_loop(
     var depth: i64 = 0;
     var loop_end: i64 = -1;
     var if_count: i64 = 0;
+    var store_count: i64 = 0;
     for p in 1..code.len {
         let op = code[p].opcode;
         if op == 0x03 || op == 0x02 || op == 0x1F || op == 0x10 || op == 0x11 || op == 0x0E
-            || op == 0x0C || op == 0x0F || (op >= 0x36 && op <= 0x3E) || op >= 0xFC00 {
+            || op == 0x0C || op == 0x0F || op >= 0xFC00 {
             return plan;
+        }
+        if op >= 0x36 && op <= 0x3E {
+            if op != 0x36 && op != 0x37 && op != 0x38 && op != 0x39 && op != 0x3A { return plan; }
+            store_count += 1;
+            if store_count > 1 { return plan; }
         }
         if op == 0x04 {
             if depth != 0 || if_count != 0 { return plan; }
@@ -620,10 +887,148 @@ fn vec_analyze_loop(
         }
     }
     if body_end <= 1 { return plan; }
-    if !limit_is_const && limit_loc == cursor { return plan; }
+    if !limit_is_const && (limit_loc == cursor || vec_loc_mutated(code, loop_end, limit_loc)) { return plan; }
 
     for p in 1..body_end {
         if code[p].opcode == 0x0D { return plan; }
+    }
+
+    // Elementwise memory-writing loop: single store right at `body_end - 1`.
+    if store_count == 1 {
+        let st_ins = code[body_end - 1];
+        let st_op = st_ins.opcode;
+        if st_ins.b != 0 || st_ins.u64_val > 0x7FFFFFFF { return plan; }
+        if st_op != 0x36 && st_op != 0x37 && st_op != 0x38 && st_op != 0x39 && st_op != 0x3A { return plan; }
+        let lim_forbid: i32 = if limit_is_const { -1 } else { limit_loc as i32 };
+        var binds: VecBind[8] = [VecBind {}; 8];
+        var nbinds: i64 = 0;
+        var has_guard = false;
+        var guard_is_const = false;
+        var guard_loc: u32 = 0;
+        var guard_const: u64 = 0;
+        var pos: i64 = 1;
+        vec_consume_prefix(code, pos, body_end - 1, cursor, iv64, -1, lim_forbid,
+            binds, nbinds, has_guard, guard_is_const, guard_loc, guard_const);
+        if if_count > 0 && !has_guard { return plan; }
+        if has_guard && !guard_is_const && vec_loc_mutated(code, loop_end, guard_loc) { return plan; }
+        let allow_s0 = st_op == 0x3A;
+        let d_raw, ok_d = vec_parse_addr(code, pos, body_end - 1, cursor, iv64, binds, nbinds, allow_s0);
+        if !ok_d { return plan; }
+        let req_s: u8 = if st_op == 0x3A { 0 } else if st_op == 0x36 || st_op == 0x38 { 2 } else { 3 };
+        if d_raw.scale != req_s { return plan; }
+        if d_raw.off + st_ins.u64_val > 0x7FFFFFFF { return plan; }
+        var dst_addr = d_raw;
+        dst_addr.off += st_ins.u64_val;
+        if dst_addr.has_base && vec_loc_mutated(code, loop_end, dst_addr.base_loc) { return plan; }
+
+        let val_start = pos;
+        let val_end = body_end - 1;
+        if val_start >= val_end { return plan; }
+
+        plan.iv64 = iv64;
+        plan.cursor = cursor;
+        plan.limit_is_const = limit_is_const;
+        plan.limit_loc = limit_loc;
+        plan.limit_const = limit_const;
+        plan.has_guard = has_guard;
+        plan.guard_is_const = guard_is_const;
+        plan.guard_loc = guard_loc;
+        plan.guard_const = guard_const;
+        plan.has_binds = nbinds > 0;
+        plan.dst_addr = dst_addr;
+
+        if st_op == 0x38 || st_op == 0x39 {
+            let is64 = st_op == 0x39;
+            if vec_parse_fp_store_expr(m, bi, code, val_start, val_end, loop_end, cursor, iv64, is64, binds, nbinds, plan) {
+                plan.kind = if is64 { VEC_F64_MAP_STORE } else { VEC_F32_MAP_STORE };
+                return plan;
+            }
+            return VecLoopPlan {};
+        }
+
+        // Integer elementwise map: copy, stream op const/invar, const/invar op stream, or stream0 op stream1.
+        let is64_val = st_op == 0x37;
+        let ld_op: u16 = if st_op == 0x3A { 0x2D } else if st_op == 0x36 { 0x28 } else { 0x29 };
+        let kind_out: u8 = if st_op == 0x3A { VEC_I8_MAP } else if st_op == 0x36 { VEC_I32_MAP_STORE } else { VEC_I64_MAP_STORE };
+        var vp = val_start;
+        let s0, ok0 = vec_parse_load(code, vp, val_end, cursor, iv64, binds, nbinds, ld_op, allow_s0);
+        if ok0 && s0.scale == req_s {
+            if s0.has_base && vec_loc_mutated(code, loop_end, s0.base_loc) { return VecLoopPlan {}; }
+            if vp == val_end {
+                plan.kind = kind_out;
+                plan.nloads = 1;
+                plan.loads[0] = s0;
+                plan.map_op = 0;
+                return plan;
+            }
+            let bop = code[val_end - 1].opcode;
+            let bop_ok = if is64_val { bop == 0x7C || bop == 0x7D || bop == 0x83 || bop == 0x84 || bop == 0x85 }
+                else if st_op == 0x36 { bop == 0x6A || bop == 0x6B || bop == 0x6C || bop == 0x71 || bop == 0x72 || bop == 0x73 }
+                else { bop == 0x6A || bop == 0x6B || bop == 0x71 || bop == 0x72 || bop == 0x73 };
+            if bop_ok {
+                // Try second load stream: `load(src0); load(src1); bop`
+                var vp2 = vp;
+                let s1, ok1 = vec_parse_load(code, vp2, val_end - 1, cursor, iv64, binds, nbinds, ld_op, allow_s0);
+                if ok1 && s1.scale == req_s && vp2 == val_end - 1 {
+                    if s1.has_base && vec_loc_mutated(code, loop_end, s1.base_loc) { return VecLoopPlan {}; }
+                    plan.kind = kind_out;
+                    plan.nloads = 2;
+                    plan.loads[0] = s0;
+                    plan.loads[1] = s1;
+                    plan.map_op = bop;
+                    plan.rhs_is_stream = true;
+                    return plan;
+                }
+                // Try scalar const or invariant local: `load(src0); (const|local); bop`
+                if vp + 1 == val_end - 1 {
+                    let rk, rv, rl = vec_resolve_invar(code[vp], cursor, is64_val, binds, nbinds);
+                    if rk == 1 {
+                        plan.kind = kind_out;
+                        plan.nloads = 1;
+                        plan.loads[0] = s0;
+                        plan.map_op = bop;
+                        plan.rhs_is_const = true;
+                        plan.rhs_const = rv;
+                        return plan;
+                    }
+                    if rk == 2 && !vec_loc_mutated(code, loop_end, rl) {
+                        plan.kind = kind_out;
+                        plan.nloads = 1;
+                        plan.loads[0] = s0;
+                        plan.map_op = bop;
+                        plan.rhs_loc = rl;
+                        return plan;
+                    }
+                }
+            }
+        }
+        // Try `(const|invar); load(src0); bop`
+        if val_start + 2 <= val_end {
+            let bop = code[val_end - 1].opcode;
+            let bop_ok = if is64_val { bop == 0x7C || bop == 0x7D || bop == 0x83 || bop == 0x84 || bop == 0x85 }
+                else if st_op == 0x36 { bop == 0x6A || bop == 0x6B || bop == 0x6C || bop == 0x71 || bop == 0x72 || bop == 0x73 }
+                else { bop == 0x6A || bop == 0x6B || bop == 0x71 || bop == 0x72 || bop == 0x73 };
+            if bop_ok {
+                let rk, rv, rl = vec_resolve_invar(code[val_start], cursor, is64_val, binds, nbinds);
+                if rk == 1 || (rk == 2 && !vec_loc_mutated(code, loop_end, rl)) {
+                    var vp3 = val_start + 1;
+                    let s0b, ok0b = vec_parse_load(code, vp3, val_end - 1, cursor, iv64, binds, nbinds, ld_op, allow_s0);
+                    if ok0b && s0b.scale == req_s && vp3 == val_end - 1
+                        && (!s0b.has_base || !vec_loc_mutated(code, loop_end, s0b.base_loc)) {
+                        plan.kind = kind_out;
+                        plan.nloads = 1;
+                        plan.loads[0] = s0b;
+                        plan.map_op = bop;
+                        plan.rhs_is_const = rk == 1;
+                        plan.rhs_const = rv;
+                        plan.rhs_loc = rl;
+                        plan.const_on_lhs = true;
+                        return plan;
+                    }
+                }
+            }
+        }
+        return VecLoopPlan {};
     }
 
     // Identify `acc` from the final `red_op; local.set $acc` at `body_end - 2 .. body_end`.
@@ -692,6 +1097,7 @@ fn vec_analyze_loop(
     plan.guard_const = guard_const;
     plan.acc = acc;
     plan.elem_loc = elem_loc;
+    plan.has_binds = nbinds > 0;
 
     if red_op == 0x7C && acc_vt.kind == wtype::ValKind.I64 && elem_loc < 0 {
         var rp = rhs_start;
@@ -840,6 +1246,35 @@ fn vec_emit_stream_check_safe(
     x64_jcc(a, CC_A, scalar_lbl);
 }
 
+// Exact pre-loop alias check for memory-writing elementwise loops:
+// Safe iff `src_reg == dst_reg` (exact in-place) OR `[dst, dst+bytes)` disjoint from `[src, src+bytes)`.
+// Otherwise branches to `scalar_lbl`. Uses only `tmp` as scratch.
+fn vec_emit_alias_check(
+    a: X64Asm&,
+    dst_reg: u8,
+    src_reg: u8,
+    scale: u8,
+    tmp: u8,
+    scalar_lbl: i64,
+) {
+    let ok_lbl = x64_new_label(a);
+    x64_cmp_rr(a, true, src_reg, dst_reg);
+    x64_jcc(a, CC_E, ok_lbl);
+    x64_mov_rr(a, true, tmp, RCX);
+    x64_sub_rr(a, true, tmp, RAX);
+    if scale > 0 { x64_shift_imm(a, true, 4, tmp, scale); }
+    x64_add_rr(a, true, tmp, dst_reg);
+    x64_cmp_rr(a, true, tmp, src_reg);
+    x64_jcc(a, CC_BE, ok_lbl);
+    x64_mov_rr(a, true, tmp, RCX);
+    x64_sub_rr(a, true, tmp, RAX);
+    if scale > 0 { x64_shift_imm(a, true, 4, tmp, scale); }
+    x64_add_rr(a, true, tmp, src_reg);
+    x64_cmp_rr(a, true, tmp, dst_reg);
+    x64_jcc(a, CC_A, scalar_lbl);
+    x64_bind(a, ok_lbl);
+}
+
 fn vec_pick_free_xmms(vs: const X64VState&, out: u8[8]&) -> i64 {
     let used = vs.xmm_pinned_mask | vs.flocal_pinned_mask;
     var n: i64 = 0;
@@ -863,6 +1298,7 @@ fn x64_vec_loop(
     bi: i64,
     code: const wdec::Instruction[:],
     memory64: bool,
+    loop_end_lbl: i64 = -1,
 ) {
     if a.isa < 3 || m.memories.len == 0 { return; }
     let plan = vec_analyze_loop(m, bi, code, memory64);
@@ -911,19 +1347,27 @@ fn x64_vec_loop(
         if i64_mode == 0 { return; }
     }
 
+    var free_x: u8[8] = [0; 8];
+    let nfree = vec_pick_free_xmms(vs, free_x);
+    if nfree < 4 { return; }
+    let unroll4_i8 = plan.kind == VEC_I8_MAP && nfree >= 5;
     let step: i64 = if plan.kind == VEC_I64_SUM {
         if i64_mode == 1 { 16 } else if i64_mode == 2 { 8 } else { 4 }
-    } else if plan.kind == VEC_I32_SUM || plan.kind == VEC_I32_DOT {
+    } else if plan.kind == VEC_I32_SUM || plan.kind == VEC_I32_DOT || plan.kind == VEC_I32_MAP_STORE || plan.kind == VEC_F32_MAP_STORE {
         16
+    } else if plan.kind == VEC_I8_MAP {
+        if unroll4_i8 { 128 } else { 64 }
+    } else if plan.kind == VEC_I64_MAP_STORE || plan.kind == VEC_F64_MAP_STORE {
+        8
     } else if plan.kind == VEC_F64_SUM || plan.kind == VEC_F64_DOT {
         4
     } else {
         8
     };
-
-    var free_x: u8[8] = [0; 8];
-    let nfree = vec_pick_free_xmms(vs, free_x);
-    if nfree < 4 { return; }
+    if (plan.kind == VEC_F32_MAP_STORE || plan.kind == VEC_F64_MAP_STORE)
+        && nfree < 4 + plan.fp_nconsts + plan.fp_nlocs {
+        return;
+    }
 
     var const_bits: u32[4] = [0; 4];
     var const_regs: u8[4] = [0; 4];
@@ -974,12 +1418,14 @@ fn x64_vec_loop(
         x64_jcc(a, CC_A, scalar_lbl);
     }
 
-    // 3. Require cursor < limit and leave >= 1 trailing scalar iteration.
+    // 3. Require cursor < limit. If no temp locals need final scalar values and loop_end_lbl >= 0,
+    // allow exact full-chunk exit straight to loop_end_lbl (0 trailing scalar iterations!).
+    let allow_exact_exit = loop_end_lbl >= 0 && !plan.has_binds && plan.elem_loc < 0;
     x64_cmp_rr(a, true, RAX, RCX);
     x64_jcc(a, CC_AE, scalar_lbl);
     x64_mov_rr(a, true, R11, RCX);
     x64_sub_rr(a, true, R11, RAX);
-    x64_sub_ri(a, true, R11, 1);
+    if !allow_exact_exit { x64_sub_ri(a, true, R11, 1); }
     x64_alu_ri(a, true, 4, R11, -(step as i32));
     x64_test_rr(a, true, R11, R11);
     x64_jcc(a, CC_E, scalar_lbl);
@@ -1001,6 +1447,16 @@ fn x64_vec_loop(
         vec_emit_stream_check_safe(a, vs, offsets, plan.loads[1], plan.iv64, 8, RCX, RDI, scalar_lbl, rdi_off, r11_off);
     } else if plan.kind == VEC_F32_MAP {
         vec_emit_stream_check_safe(a, vs, offsets, plan.loads[0], plan.iv64, 4, RCX, RDI, scalar_lbl, rdi_off, r11_off);
+    } else if plan.kind >= VEC_I8_MAP && plan.kind <= VEC_F64_MAP_STORE {
+        let ew: u64 = if plan.kind == VEC_I8_MAP { 1 }
+            else if plan.kind == VEC_I32_MAP_STORE || plan.kind == VEC_F32_MAP_STORE { 4 }
+            else { 8 };
+        vec_emit_stream_check_safe(a, vs, offsets, plan.dst_addr, plan.iv64, ew, RCX, RDI, scalar_lbl, rdi_off, r11_off);
+        for k in 0..plan.nloads {
+            if !vec_addr_eq(plan.loads[k], plan.dst_addr) {
+                vec_emit_stream_check_safe(a, vs, offsets, plan.loads[k], plan.iv64, ew, RCX, RDI, scalar_lbl, rdi_off, r11_off);
+            }
+        }
     }
 
     // 5. Emit vectorized loop body.
@@ -1010,6 +1466,7 @@ fn x64_vec_loop(
         vec_vpxor_zero(a, 1);
         vec_vpxor_zero(a, 2);
         vec_vpxor_zero(a, 3);
+        if !a.small { x64_align16(a); }
         x64_bind(a, more_lbl);
         vec_vpaddq_rm(a, 0, 0, RDI, 0);
         vec_vpaddq_rm(a, 1, 1, RDI, 32);
@@ -1036,6 +1493,7 @@ fn x64_vec_loop(
         vec_emit_ptr_init(a, vs, offsets, plan.loads[0], plan.iv64, RDI, rdi_off, r11_off);
         vec_vpxor_zero(a, 0);
         vec_vpxor_zero(a, 1);
+        if !a.small { x64_align16(a); }
         x64_bind(a, more_lbl);
         vec_vpaddd_rm(a, 0, 0, RDI, 0);
         vec_vpaddd_rm(a, 1, 1, RDI, 32);
@@ -1061,6 +1519,7 @@ fn x64_vec_loop(
         vec_emit_ptr_init(a, vs, offsets, plan.loads[1], plan.iv64, RDX, rdi_off, r11_off);
         vec_vpxor_zero(a, 0);
         vec_vpxor_zero(a, 1);
+        if !a.small { x64_align16(a); }
         x64_bind(a, more_lbl);
         vec_vmovdqu_ld(a, 2, RDI, 0);
         vec_vpmulld_rm(a, 2, 2, RDX, 0);
@@ -1092,6 +1551,7 @@ fn x64_vec_loop(
             vec_emit_ptr_init(a, vs, offsets, plan.loads[1], plan.iv64, RDX, rdi_off, r11_off);
         }
         vec_load_fp(a, vs, offsets, true, 0, plan.acc, rdi_off, r11_off);
+        if !a.small { x64_align16(a); }
         x64_bind(a, more_lbl);
         vec_vmovupd_ld(a, 1, RDI, 0);
         if plan.kind == VEC_F64_DOT {
@@ -1119,6 +1579,7 @@ fn x64_vec_loop(
             vec_vbroadcastss_rip(a, const_regs[c], ro);
         }
         vec_load_fp(a, vs, offsets, false, 0, plan.acc, rdi_off, r11_off);
+        if !a.small { x64_align16(a); }
         x64_bind(a, more_lbl);
         vec_vmovups_ld(a, 1, RDI, 0);
         var stk: u8[8] = [0; 8];
@@ -1190,11 +1651,236 @@ fn x64_vec_loop(
         vec_vzeroupper(a);
         vec_store_fp(a, vs, offsets, false, plan.acc, 0, rdi_off, r11_off);
         vec_store_gp(a, vs, offsets, plan.iv64, plan.cursor, RAX, rdi_off, r11_off);
+    } else if plan.kind == VEC_I8_MAP || plan.kind == VEC_I32_MAP_STORE || plan.kind == VEC_I64_MAP_STORE {
+        let eb: i64 = if plan.kind == VEC_I8_MAP { 1 } else if plan.kind == VEC_I32_MAP_STORE { 4 } else { 8 };
+        let sc = plan.dst_addr.scale;
+        let s0_same = vec_addr_eq(plan.loads[0], plan.dst_addr);
+        let s1_same = plan.rhs_is_stream && vec_addr_eq(plan.loads[1], plan.dst_addr);
+        let s1_eq_s0 = plan.rhs_is_stream && vec_addr_eq(plan.loads[1], plan.loads[0]);
+        vec_emit_ptr_init(a, vs, offsets, plan.dst_addr, plan.iv64, RDI, rdi_off, r11_off);
+        var src0_r: u8 = RDI;
+        var src1_r: u8 = RDI;
+        if !s0_same {
+            vec_emit_ptr_init(a, vs, offsets, plan.loads[0], plan.iv64, RDX, rdi_off, r11_off);
+            vec_emit_alias_check(a, RDI, RDX, sc, R11, scalar_lbl);
+            src0_r = RDX;
+        }
+        if plan.rhs_is_stream {
+            if s1_same {
+                src1_r = RDI;
+            } else if s1_eq_s0 {
+                src1_r = src0_r;
+            } else if src0_r == RDI {
+                vec_emit_ptr_init(a, vs, offsets, plan.loads[1], plan.iv64, RDX, rdi_off, r11_off);
+                vec_emit_alias_check(a, RDI, RDX, sc, R11, scalar_lbl);
+                src1_r = RDX;
+            } else {
+                let pop_fail = x64_new_label(a);
+                let ok_s1 = x64_new_label(a);
+                x64_push(a, RDX);
+                let ro_a: i32 = if rdi_off >= 0 { rdi_off + 8 } else { -1 };
+                let r11_a: i32 = if r11_off >= 0 { r11_off + 8 } else { -1 };
+                vec_emit_ptr_init(a, vs, offsets, plan.loads[1], plan.iv64, RDX, ro_a, r11_a);
+                vec_emit_alias_check(a, RDI, RDX, sc, R11, pop_fail);
+                x64_mov_rr(a, true, R11, RDX);
+                x64_pop(a, RDX);
+                x64_jmp(a, ok_s1);
+                x64_bind(a, pop_fail);
+                x64_pop(a, RDX);
+                x64_jmp(a, scalar_lbl);
+                x64_bind(a, ok_s1);
+                src1_r = R11;
+            }
+        }
+        // Broadcast invariant scalar operand into const_y (YMM10 if 4x-unrolled i8, else YMM2).
+        let const_y: u8 = if unroll4_i8 { free_x[4] } else { 2 };
+        if plan.map_op != 0 && !plan.rhs_is_stream {
+            if plan.rhs_is_const {
+                x64_mov_ri_opt(a, eb == 8, R11, plan.rhs_const);
+            } else {
+                vec_load_gp(a, vs, offsets, eb == 8, R11, plan.rhs_loc, rdi_off, r11_off);
+            }
+            if eb == 8 { x64_movq_xmm_gpr(a, const_y, R11); vec_vpbroadcastq(a, const_y, const_y); }
+            else if eb == 4 { x64_movd_xmm_gpr(a, const_y, R11); vec_vpbroadcastd(a, const_y, const_y); }
+            else { x64_movd_xmm_gpr(a, const_y, R11); vec_vpbroadcastb(a, const_y, const_y); }
+        }
+        let n_unr: i64 = if unroll4_i8 { 4 } else { 2 };
+        let byte_adv: i32 = (n_unr * 32) as! i32;
+        if !a.small { x64_align16(a); }
+        x64_bind(a, more_lbl);
+        for u in 0..n_unr {
+            let yd = u as! u8;
+            let dp = (u * 32) as! i32;
+            vec_vmovdqu_ld(a, yd, src0_r, dp);
+            if plan.map_op != 0 {
+                if plan.rhs_is_stream {
+                    vec_emit_int_ymm_rm(a, eb, plan.map_op, yd, yd, src1_r, dp);
+                } else if plan.const_on_lhs && (plan.map_op == 0x6B || plan.map_op == 0x7D) {
+                    vec_emit_int_ymm_rrr(a, eb, plan.map_op, yd, const_y, yd);
+                } else {
+                    vec_emit_int_ymm_rrr(a, eb, plan.map_op, yd, yd, const_y);
+                }
+            }
+            vec_vmovdqu_st(a, RDI, dp, yd);
+        }
+        x64_add_ri(a, true, RDI, byte_adv);
+        if src0_r != RDI { x64_add_ri(a, true, src0_r, byte_adv); }
+        if plan.rhs_is_stream && src1_r != RDI && src1_r != src0_r { x64_add_ri(a, true, src1_r, byte_adv); }
+        x64_add_ri(a, true, RAX, step as! i32);
+        x64_cmp_rr(a, true, RAX, RCX);
+        x64_jcc(a, CC_B, more_lbl);
+        vec_vzeroupper(a);
+        vec_store_gp(a, vs, offsets, plan.iv64, plan.cursor, RAX, rdi_off, r11_off);
+    } else if plan.kind == VEC_F32_MAP_STORE || plan.kind == VEC_F64_MAP_STORE {
+        let is64 = plan.kind == VEC_F64_MAP_STORE;
+        let sc = plan.dst_addr.scale;
+        let s0_same = vec_addr_eq(plan.loads[0], plan.dst_addr);
+        let s1_same = plan.nloads == 2 && vec_addr_eq(plan.loads[1], plan.dst_addr);
+        vec_emit_ptr_init(a, vs, offsets, plan.dst_addr, plan.iv64, RDI, rdi_off, r11_off);
+        var src0_r: u8 = RDI;
+        var src1_r: u8 = RDI;
+        var have_r11_ptr = false;
+        if !s0_same {
+            vec_emit_ptr_init(a, vs, offsets, plan.loads[0], plan.iv64, RDX, rdi_off, r11_off);
+            vec_emit_alias_check(a, RDI, RDX, sc, R11, scalar_lbl);
+            src0_r = RDX;
+        }
+        if plan.nloads == 2 && !s1_same {
+            if src0_r == RDI {
+                vec_emit_ptr_init(a, vs, offsets, plan.loads[1], plan.iv64, RDX, rdi_off, r11_off);
+                vec_emit_alias_check(a, RDI, RDX, sc, R11, scalar_lbl);
+                src1_r = RDX;
+            } else {
+                // Both src0 (RDX) and src1 (R11) differ from dst (RDI).
+                // Save RDX briefly on stack while initializing + alias-checking src1 in RDX, then move to R11.
+                let pop_fail = x64_new_label(a);
+                let ok_s1 = x64_new_label(a);
+                x64_push(a, RDX);
+                let ro_a: i32 = if rdi_off >= 0 { rdi_off + 8 } else { -1 };
+                let r11_a: i32 = if r11_off >= 0 { r11_off + 8 } else { -1 };
+                vec_emit_ptr_init(a, vs, offsets, plan.loads[1], plan.iv64, RDX, ro_a, r11_a);
+                vec_emit_alias_check(a, RDI, RDX, sc, R11, pop_fail);
+                x64_mov_rr(a, true, R11, RDX);
+                x64_pop(a, RDX);
+                x64_jmp(a, ok_s1);
+                x64_bind(a, pop_fail);
+                x64_pop(a, RDX);
+                x64_jmp(a, scalar_lbl);
+                x64_bind(a, ok_s1);
+                src1_r = R11;
+                have_r11_ptr = true;
+            }
+        }
+        // Broadcast constants and invariant FP locals into free_x[4..].
+        var c_regs: u8[4] = [0; 4];
+        var l_regs: u8[4] = [0; 4];
+        var fx_i: i64 = 4;
+        for c in 0..plan.fp_nconsts {
+            c_regs[c] = free_x[fx_i];
+            fx_i += 1;
+            if is64 {
+                let ro = x64_add_u64_rodata(a, plan.fp_consts[c]);
+                vec_vbroadcastsd_rip(a, c_regs[c], ro);
+            } else {
+                let ro = x64_add_u32_rodata(a, plan.fp_consts[c] as! u32);
+                vec_vbroadcastss_rip(a, c_regs[c], ro);
+            }
+        }
+        for l in 0..plan.fp_nlocs {
+            l_regs[l] = free_x[fx_i];
+            fx_i += 1;
+            vec_load_fp(a, vs, offsets, is64, l_regs[l], plan.fp_locs[l], rdi_off, r11_off);
+            if is64 { vec_vbroadcastsd_reg(a, l_regs[l], l_regs[l]); }
+            else { vec_vbroadcastss_reg(a, l_regs[l], l_regs[l]); }
+        }
+        let _ = have_r11_ptr;
+        if !a.small { x64_align16(a); }
+        x64_bind(a, more_lbl);
+        for unroll in 0..2 {
+            let disp: i32 = (unroll * 32) as! i32;
+            if is64 { vec_vmovupd_ld(a, 0, src0_r, disp); }
+            else { vec_vmovups_ld(a, 0, src0_r, disp); }
+            if plan.nloads == 2 {
+                if is64 { vec_vmovupd_ld(a, 1, src1_r, disp); }
+                else { vec_vmovups_ld(a, 1, src1_r, disp); }
+            }
+            var stk: u8[8] = [0; 8];
+            var stk_own: bool[8] = [false; 8];
+            var sp: i64 = 0;
+            var tmp_used: u32 = 0;
+            for ti in 0..plan.fp_ntoks {
+                let tk = plan.fp_toks[ti];
+                if tk.kind == VFP_LOAD0 {
+                    stk[sp] = 0; stk_own[sp] = false; sp += 1;
+                } else if tk.kind == VFP_LOAD1 {
+                    stk[sp] = 1; stk_own[sp] = false; sp += 1;
+                } else if tk.kind == VFP_CONST {
+                    stk[sp] = c_regs[tk.idx]; stk_own[sp] = false; sp += 1;
+                } else if tk.kind == VFP_LOCAL {
+                    stk[sp] = l_regs[tk.idx]; stk_own[sp] = false; sp += 1;
+                } else {
+                    sp -= 1;
+                    let rhs = stk[sp];
+                    let rhs_own = stk_own[sp];
+                    sp -= 1;
+                    let lhs = stk[sp];
+                    let lhs_own = stk_own[sp];
+                    var dst: u8 = 2;
+                    if lhs_own {
+                        dst = lhs;
+                        if rhs_own { tmp_used &= ~(1 << ((rhs - 2) as u32)); }
+                    } else if rhs_own {
+                        dst = rhs;
+                    } else {
+                        if (tmp_used & 1) == 0 { dst = 2; tmp_used |= 1; }
+                        else { dst = 3; tmp_used |= 2; }
+                    }
+                    if is64 {
+                        if tk.kind == VFP_ADD { vec_vaddpd_rr(a, dst, lhs, rhs); }
+                        else if tk.kind == VFP_SUB { vec_vsubpd_rr(a, dst, lhs, rhs); }
+                        else if tk.kind == VFP_MUL { vec_vmulpd_rr(a, dst, lhs, rhs); }
+                        else { vec_vdivpd_rr(a, dst, lhs, rhs); }
+                    } else {
+                        if tk.kind == VFP_ADD { vec_vaddps_rr(a, dst, lhs, rhs); }
+                        else if tk.kind == VFP_SUB { vec_vsubps_rr(a, dst, lhs, rhs); }
+                        else if tk.kind == VFP_MUL { vec_vmulps_rr(a, dst, lhs, rhs); }
+                        else { vec_vdivps_rr(a, dst, lhs, rhs); }
+                    }
+                    stk[sp] = dst;
+                    stk_own[sp] = true;
+                    sp += 1;
+                }
+            }
+            if is64 { vec_vmovupd_st(a, RDI, disp, stk[0]); }
+            else { vec_vmovups_st(a, RDI, disp, stk[0]); }
+        }
+        x64_add_ri(a, true, RDI, 64);
+        if src0_r != RDI { x64_add_ri(a, true, src0_r, 64); }
+        if plan.nloads == 2 && src1_r != RDI && src1_r != src0_r { x64_add_ri(a, true, src1_r, 64); }
+        x64_add_ri(a, true, RAX, step as! i32);
+        x64_cmp_rr(a, true, RAX, RCX);
+        x64_jcc(a, CC_B, more_lbl);
+        vec_vzeroupper(a);
+        vec_store_gp(a, vs, offsets, plan.iv64, plan.cursor, RAX, rdi_off, r11_off);
+    }
+
+    if allow_exact_exit {
+        // Reload original limit and jump straight to loop_end_lbl if RAX == limit (0 remainder iters!).
+        if plan.limit_is_const {
+            x64_mov_ri_opt(a, plan.iv64, RCX, plan.limit_const);
+        } else {
+            vec_load_gp(a, vs, offsets, plan.iv64, RCX, plan.limit_loc, rdi_off, r11_off);
+        }
+        x64_cmp_rr(a, true, RAX, RCX);
+        x64_jcc(a, CC_NE, scalar_lbl);
+        if save_r11 { x64_pop(a, R11); }
+        if save_rdi { x64_pop(a, RDI); }
+        x64_jmp(a, loop_end_lbl);
     }
 
     x64_bind(a, scalar_lbl);
     if save_r11 { x64_pop(a, R11); }
     if save_rdi { x64_pop(a, RDI); }
     vs_bound_kill(vs, plan.cursor);
-    vs_bound_kill(vs, plan.acc);
+    if plan.kind <= VEC_F32_MAP { vs_bound_kill(vs, plan.acc); }
 }

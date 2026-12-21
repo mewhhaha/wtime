@@ -265,6 +265,8 @@ fn x64_aot_worker(slot: i64, total_slots: i64, input: const u8[:], tag: i64, out
     let library = (tag & 0x20) != 0;
     let implicit_guards = (tag & 0x80) != 0;
     let baseline = (tag & 0x100) != 0;
+    let implicit_guards64 = (tag & 0x200) != 0;
+    let static_table0_ok = (tag & 0x400) != 0;
     let feats = wtype::features_all_phase3_core();
     let lims = wtype::limits_default();
     var m = wdec::Module {};
@@ -292,8 +294,12 @@ fn x64_aot_worker(slot: i64, total_slots: i64, input: const u8[:], tag: i64, out
         owner[bi] = binary::u32le(meta, owner_off + bi * 4) as! i32;
     }
 
-    var local_a = X64Asm { isa: ((tag & 31) >> 1) as i32, small: (tag & 0x40) != 0, streaming: true, native_program: !library, implicit_guards: implicit_guards, baseline: baseline, .. };
+    var local_a = X64Asm { isa: ((tag & 31) >> 1) as i32, small: (tag & 0x40) != 0, streaming: true, native_program: !library, implicit_guards: implicit_guards, implicit_guards64: implicit_guards64, baseline: baseline, .. };
+    local_a.compress = (tag & 0x800) != 0;
     if library { local_a.profile_base = 24; }
+    if !baseline && static_table0_ok {
+        x64_init_static_table0(local_a, m, true);
+    }
     var vectors: u32[>..] = [];
     let scalar_end = segment_base(local_a, m) + ((m.elements.len + m.data.len) as u32);
     var context_bytes = x64_global_layout(m, if library { 128 } else { 1024 }, scalar_end, vectors);
@@ -646,9 +652,15 @@ fn try_compile_x64_parallel(
         && !m_out.memories[0].shared
         && m_out.memories[0].index_type == wtype::IndexType.I32
         && m_out.memories[0].page_size_log2 == 16;
-    let grow_guards = (guards || lazy_sparse || implicit_guards) && !precommit_host;
+    let implicit_guards64 = !options.cdylib && !options.spectre && !sparse_host
+        && m_out.imported_memories == 0 && m_out.memories.len > 0
+        && !m_out.memories[0].shared
+        && m_out.memories[0].index_type == wtype::IndexType.I64
+        && m_out.memories[0].page_size_log2 == 16;
+    let grow_guards = (guards || lazy_sparse || implicit_guards || implicit_guards64) && !precommit_host;
     let baseline = options.baseline;
-    let tag = (if baseline { 0x100 } else { 0 }) | (if implicit_guards { 0x80 } else { 0 }) | (if options.small { 0x40 } else { 0 }) | (if options.cdylib { 0x20 } else { 0 }) | ((isa as i64) << 1) | (if grow_guards { 1 } else { 0 });
+    let static_t0 = !baseline && x64_table0_immutable_raw(raw, m_out);
+    let tag = (if options.compress { 0x800 } else { 0 }) | (if static_t0 { 0x400 } else { 0 }) | (if implicit_guards64 { 0x200 } else { 0 }) | (if baseline { 0x100 } else { 0 }) | (if implicit_guards { 0x80 } else { 0 }) | (if options.small { 0x40 } else { 0 }) | (if options.cdylib { 0x20 } else { 0 }) | ((isa as i64) << 1) | (if grow_guards { 1 } else { 0 });
 
     // Precompute live, canon, owner, and guard_funcs ONCE on main thread.
     var blobs = X64ParallelBlobs {};

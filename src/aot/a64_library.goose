@@ -363,7 +363,7 @@ fn a64_library_new(a: A64Asm&, m: const wdec::Module&, funcs: const i64[:], pgo:
     if pgo.path.len != 0 { a64_profile_init(a,pgo,a.traps[12]); }
     if m.has_start {
         a64_bl(a,funcs[m.start_func]);
-        a64_cmp(a,15,31,1,a.traps[1]);
+        if m.tags.len > 0 { a64_cmp(a,15,31,1,a.traps[1]); }
     }
     a64_str64_uoff(a,20,26,LIB_LENGTH);
     a64_str64_uoff(a,31,26,LIB_STATE);
@@ -446,7 +446,7 @@ fn a64_call_api(a: A64Asm&, m: const wdec::Module&, funcs: const i64[:], entry: 
             a64_push_x22(a,3);
         }
         a64_bl(a,funcs[ex.index]);
-        a64_cmp(a,15,31,1,a.traps[1]);
+        if m.tags.len > 0 { a64_cmp(a,15,31,1,a.traps[1]); }
         if ty.len2 == 1 {
             a64_pop_x22(a,0);
             if library_narrow(m.val_types[ty.start2].kind) { a64_mov_rr(a,false,0,0); }
@@ -511,7 +511,7 @@ fn a64_fixed_call(a: A64Asm&, m: const wdec::Module&, funcs: const i64[:], name:
     }
     if arg { a64_mov_rr(a,false,1,1); a64_push_x22(a,1); }
     a64_bl(a,target);
-    a64_cmp(a,15,31,1,a.traps[1]);
+    if m.tags.len > 0 { a64_cmp(a,15,31,1,a.traps[1]); }
     a64_pop_x22(a,0);
     a64_ldr64_uoff(a,6,28,96);
     let skip = a64_new_label(a);
@@ -759,7 +759,7 @@ fn a64_worker(a: A64Asm&, m: const wdec::Module&, funcs: const i64[:], roles: co
                 a64_push_x22(a,0);
             }
             a64_bl(a,funcs[entry-1]);
-            a64_cmp(a,15,31,1,a.traps[1]);
+            if m.tags.len > 0 { a64_cmp(a,15,31,1,a.traps[1]); }
             a64_pop_x22(a,0);
             if !wide { a64_mov_rr(a,false,0,0); }
             a64_b(a,done);

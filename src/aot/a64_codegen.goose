@@ -437,6 +437,9 @@ fn a64_compile_one_body(
     tail_dispatch: i64&,
     copy: i64&,
     fill: i64&,
+    copy_mem0: i64&,
+    fill_mem0: i64&,
+    stack_chk_small: i64&,
     tail_space: u32,
     registers: bool,
     cdylib: bool,
@@ -457,12 +460,18 @@ fn a64_compile_one_body(
     if recording && !pgo.small { pgo_unroll(m, bi, steps); }
     let count = if steps.len == 0 { body.insns_len } else { steps.len };
     let is_store = if store { true } else { false };
+    let use_loc_traps = !is_store && !debug_info && !recording && !a.compress;
+    a.use_local_traps = use_loc_traps;
+    a.body_word_start = a.words.len;
+    for ti in 0..21 { a.local_trap_ids[ti] = -1; }
 
-    // Fast single-pass prescan for control-slot elision and hot scalar local pinning.
+    // Fast single-pass prescan for control-slot elision, pure-leaf detection, and hot scalar local pinning.
     var has_try = false;
     var has_return_or_tail = false;
     var has_tail_call = false;
+    var has_call = false;
     var has_clobber = false;
+    var leaf_safe = true;
     var is_vec: u8[>..] = [];
     is_vec.resize(total_locs, 0);
     var loc_score: i64[>..] = [];
@@ -473,7 +482,7 @@ fn a64_compile_one_body(
 
     for i in total_locs {
         let vt = if i < ft.len1 { m.val_types[ft.start1 + i] } else { m.local_types[body.locals_start + i - ft.len1] };
-        if vt.kind == wtype::ValKind.V128 { is_vec[i] = 1; }
+        if vt.kind == wtype::ValKind.V128 { is_vec[i] = 1; leaf_safe = false; }
     }
 
     if !is_store && !recording && steps.len == 0 {
@@ -486,27 +495,44 @@ fn a64_compile_one_body(
             let op = ins.opcode;
             if op == 0x02 || op == 0x04 { bkind.push(0); }
             else if op == 0x03 { bkind.push(1); loop_depth += 1; }
-            else if op == 0x1F { has_try = true; bkind.push(0); }
+            else if op == 0x1F { has_try = true; leaf_safe = false; bkind.push(0); }
             else if op == 0x0B {
                 if bkind.len > 0 && bkind.pop() == 1 { loop_depth -= 1; }
             } else if op == 0x0F { has_return_or_tail = true; }
             else if op == 0x12 || op == 0x13 || op == 0x15 {
                 has_return_or_tail = true;
                 has_tail_call = true;
+                has_call = true;
+                leaf_safe = false;
             } else if op == 0x10 {
+                has_call = true;
+                leaf_safe = false;
                 if ins.a < m.imported_funcs { has_clobber = true; }
             } else if op == 0x11 || op == 0x14 || op == 0xFC08 || op == 0xFC0C || (op >= 0xFC0E && op <= 0xFC11) {
+                has_call = true;
                 has_clobber = true;
+                leaf_safe = false;
             } else if (op == 0x3F || op == 0x40) && ins.a != 0 {
                 has_clobber = true;
+                leaf_safe = false;
             } else if op >= 0x20 && op <= 0x22 && loc_score.len > 0 {
                 let sh = if loop_depth > 4 { 12 } else { loop_depth * 3 };
                 loc_score[ins.a] += (1 as i64) << (sh as u64);
+            } else if op >= 0x28 && op <= 0x3E {
+                if ins.b != 0 || ins.u64_val > 4087 || a.spectre { leaf_safe = false; }
+            } else if op == 0x23 || op == 0x24 {
+                if m.globals[ins.a].ty.value.kind == wtype::ValKind.V128 { leaf_safe = false; }
+            } else if op != 0x00 && op != 0x01 && op != 0x05 && op != 0x0C && op != 0x0D
+                && op != 0x1A && op != 0x1B && op != 0x41 && op != 0x42
+                && !(op >= 0x45 && op <= 0x5A) && !(op >= 0x6A && op <= 0x8A)
+                && op != 0xA7 && op != 0xAC && op != 0xAD {
+                leaf_safe = false;
             }
         }
     } else {
         has_try = true;
         has_return_or_tail = true;
+        leaf_safe = false;
     }
 
     let need_blk_slots = is_store || recording || body.needs_stack_restore || has_try;
@@ -517,10 +543,20 @@ fn a64_compile_one_body(
         a64_mark_saved_blocks(m, body, saved_blocks);
     }
 
-    // Choose up to 5 (standalone) or 4 (cdylib) callee-saved registers for hot scalar locals.
-    if registers && !is_store && m.tags.len == 0 && !has_try && !has_tail_call && total_locs > 0 && loc_score.len == total_locs {
+    let entry = fast[m.imported_funcs + bi];
+    let result = entry >= 0 && ft.len2 == 1;
+    let reg_return = entry >= 0 && result && !is_store && !debug_info && m.tags.len == 0;
+    let frameless_leaf = registers && leaf_safe && entry >= 0 && !is_store && !debug_info
+        && !recording && m.tags.len == 0 && !has_try && !has_tail_call && !has_call
+        && !has_clobber && !need_blk_slots && !need_base_restore && total_locs <= 2;
+
+    if frameless_leaf {
+        if total_locs >= 1 { loc_reg[0] = 8; }
+        if total_locs >= 2 { loc_reg[1] = 10; }
+    } else if registers && !is_store && m.tags.len == 0 && !has_try && !has_tail_call && total_locs > 0 && loc_score.len == total_locs {
+        // Choose up to 6 (standalone) or 5 (cdylib) callee-saved registers for hot scalar locals.
         let est_bytes = 16 + (total_locs as u32) * 16 + 80 + (if need_blk_slots { (body.maximum_nesting as u32) * 8 } else { 0 });
-        var pool: u32[5] = [11, 12, 13, 14, 28];
+        var pool: u32[6] = [11, 12, 13, 14, 15, 28];
         var pool_len: i64 = 0;
         let allow_x28 = !cdylib && a.platform_call < 0;
         let allow_x14 = est_bytes < 32000;
@@ -528,6 +564,7 @@ fn a64_compile_one_body(
         pool[pool_len] = 12; pool_len += 1;
         pool[pool_len] = 13; pool_len += 1;
         if allow_x14 { pool[pool_len] = 14; pool_len += 1; }
+        pool[pool_len] = 15; pool_len += 1;
         if allow_x28 { pool[pool_len] = 28; pool_len += 1; }
         let min_score: i64 = if small { 3 } else { 2 };
         for pi in 0..pool_len {
@@ -591,11 +628,21 @@ fn a64_compile_one_body(
         }
     }
     a64_bind(a, func_lbls[(m.imported_funcs as i64) + bi]);
-    let entry = fast[m.imported_funcs + bi];
-    let result = entry >= 0 && ft.len2 == 1;
     if entry >= 0 {
-        a64_arguments(a, 0, ft.len1 as u32);
-        a64_bind(a, entry);
+        if reg_return {
+            a64_frame(a, 16, true);
+            a64_stp64(a, 29, 30, 31, 0);
+            a64_arguments(a, 0, ft.len1 as u32);
+            a64_bl(a, entry);
+            a64_push_x22(a, 0);
+            a64_ldp64(a, 29, 30, 31, 0);
+            a64_frame(a, 16, false);
+            a64_ret(a);
+            a64_bind(a, entry);
+        } else {
+            a64_arguments(a, 0, ft.len1 as u32);
+            a64_bind(a, entry);
+        }
     }
     let first = a.words.len * 4;
     if recording { a64_count(a, 40 + bi * 8); }
@@ -610,13 +657,41 @@ fn a64_compile_one_body(
         a64_cmp(a, 1, 0, 3, a.traps[8]);
     } else {
         let args = if entry >= 0 { (ft.len1 as u64) * 8 } else { 0 };
-        a64_sub_rr(a, true, 9, 22, 27);
-        a64_mov_imm64(a, 10, (body.stack_peak as u64) * 16 + 96 + args);
-        a64_cmp(a, 9, 10, 3, a.traps[8]);
-        a64_get_sp(a, 9);
-        a64_sub_rr(a, true, 9, 27, 9);
-        a64_mov_imm64(a, 10, 8388608 - (frame_bytes as u64) - 128);
-        a64_cmp(a, 9, 10, 8, a.traps[8]);
+        let op_need = (body.stack_peak as u64) * 16 + 96 + args;
+        if frameless_leaf {
+            a64_sub_rr(a, true, 9, 22, 27);
+            if op_need <= 4095 {
+                a64_subs_imm(a, true, 31, 9, op_need as u32);
+                a64_bcond(a, 3, a.traps[8]);
+            } else {
+                a64_mov_imm64(a, 10, op_need);
+                a64_cmp(a, 9, 10, 3, a.traps[8]);
+            }
+        } else if small && !debug_info && !recording && frame_bytes <= 256 && op_need <= 352 {
+            if stack_chk_small < 0 { stack_chk_small = a64_new_label(a); }
+            a64_mov_rr(a, true, 16, 30);
+            a64_bl(a, stack_chk_small);
+            a64_mov_rr(a, true, 30, 16);
+        } else {
+            a64_sub_rr(a, true, 9, 22, 27);
+            if op_need <= 4095 {
+                a64_subs_imm(a, true, 31, 9, op_need as u32);
+                a64_bcond(a, 3, a.traps[8]);
+            } else {
+                a64_mov_imm64(a, 10, op_need);
+                a64_cmp(a, 9, 10, 3, a.traps[8]);
+            }
+            a64_get_sp(a, 9);
+            a64_sub_rr(a, true, 9, 27, 9);
+            if (frame_bytes as u64) + 128 <= 4095 {
+                a64_add_imm(a, true, 9, 9, frame_bytes + 128);
+                a64_cmp_imm12_sh12(a, true, 9, 2048); // 2048 << 12 = 8 MiB
+                a64_bcond(a, 8, a.traps[8]);
+            } else {
+                a64_mov_imm64(a, 10, 8388608 - (frame_bytes as u64) - 128);
+                a64_cmp(a, 9, 10, 8, a.traps[8]);
+            }
+        }
     }
     if entry >= 0 && (m.imported_funcs as i64) + bi < guards.len {
         let info = guards[m.imported_funcs + bi];
@@ -624,25 +699,29 @@ fn a64_compile_one_body(
             let slow = a64_new_label(a);
             a64_ldr64_uoff(a, 9, 21, (info.global_idx as u32) * 8);
             a64_cbz(a, info.is64, 9, true, slow);
-            if !info.is_void { a64_push_x22(a, 0); }
-            a64_mov_imm64(a, 15, 0);
+            if !info.is_void && !reg_return { a64_push_x22(a, 0); }
+            if m.tags.len > 0 || is_store { a64_mov_imm64(a, 15, 0); }
             a64_ret(a);
             a64_bind(a, slow);
         }
     }
     let alloc = a.words.len * 4;
-    if store {
+    if frameless_leaf {
+        // No SP frame allocation or FP/LR save needed.
+    } else if store {
         arm_store_frame(a, frame_bytes);
     } else { a64_frame(a, frame_bytes, true); }
     let allocated = a.words.len * 4;
-    if debug_info {
-        a64_str64_uoff(a, 29, 31, 0);
-        a64_str64_uoff(a, 30, 31, 8);
-    } else {
-        a64_stp64(a, 29, 30, 31, 0);
+    if !frameless_leaf {
+        if debug_info {
+            a64_str64_uoff(a, 29, 31, 0);
+            a64_str64_uoff(a, 30, 31, 8);
+        } else {
+            a64_stp64(a, 29, 30, 31, 0);
+        }
+        a64_get_sp(a, 29);
+        if used_pins.len > 0 { a64_save_regs(a, used_pins, pin_save_off); }
     }
-    a64_get_sp(a, 29);
-    if used_pins.len > 0 { a64_save_regs(a, used_pins, pin_save_off); }
 
     // Materialize the register or stack arguments into pinned registers or local slots.
     if entry >= 0 {
@@ -703,6 +782,7 @@ fn a64_compile_one_body(
     var arities: i64[>..<] = [];
     arities.push(a64_slots(m, ft.start2, ft.len2));
     let epi_lbl = a64_new_label(a);
+    let fast_epi_lbl = if reg_return { a64_new_label(a) } else { epi_lbl };
     var blk_starts: i64[>..<] = [];
     var blk_ends: i64[>..<] = [];
     var blk_elses: i64[>..<] = [];
@@ -879,9 +959,122 @@ fn a64_compile_one_body(
 
             // Fused AArch64 register/immediate/branch peepholes.
             if registers && steps.len == 0 {
+                // 0. Direct zero-copy local moves & constant-to-local / zero-store peepholes.
+                if (op == 0x41 || op == 0x42) && step < count {
+                    let i1 = m.insns[ip + 1];
+                    let o1 = i1.opcode;
+                    let cval: u64 = if op == 0x42 { ins.u64_val } else { ins.a as u64 };
+                    // 0a. const C; local.set $y -> direct movz/movn/str xzr (no scratch reg!)
+                    if o1 == 0x21 && is_vec[i1.a] == 0 {
+                        let dr = loc_reg[i1.a];
+                        if dr >= 0 {
+                            if cval == 0 { a64_mov_rr(a, true, dr as u32, 31); }
+                            else { a64_mov_imm64(a, dr as u32, cval); }
+                        } else if cval == 0 {
+                            a64_str_slot(a, 31, 29, loc[i1.a]);
+                        } else {
+                            a64_mov_imm64(a, 9, cval);
+                            a64_str_slot(a, 9, 29, loc[i1.a]);
+                        }
+                        if i1.a == checked.local { checked.local = -1; }
+                        step += 1;
+                        continue;
+                    }
+                    // 0b. const 0; scalar_store (mem0, off<=4087) -> store XZR/WZR directly!
+                    if cval == 0 && !a.spectre && o1 >= 0x36 && o1 <= 0x3E && i1.b == 0 && i1.u64_val <= 4087 {
+                        let mt,_ = wdec::mod_memory_type(m, 0);
+                        var lbase: i64 = -1;
+                        if cur_step > 0 {
+                            let prev = m.insns[ip - 1];
+                            if prev.opcode == 0x20 || prev.opcode == 0x22 { lbase = prev.a; }
+                        }
+                        a64_register_access(a, i1, mt.index_type == wtype::IndexType.I64, cached, lbase, checked, -1, -1, true);
+                        step += 1;
+                        continue;
+                    }
+                }
+                if op == 0x20 && is_vec[ins.a] == 0 && loc_reg[ins.a] < 0 && step < count {
+                    let i1 = m.insns[ip + 1];
+                    // 0c. local.get $x (slot); local.set $y (pin) -> direct ldr ry, [x29, #loc]
+                    if i1.opcode == 0x21 && is_vec[i1.a] == 0 && loc_reg[i1.a] >= 0 {
+                        a64_ldr_slot(a, loc_reg[i1.a] as u32, 29, loc[ins.a]);
+                        if i1.a == checked.local { checked.local = -1; }
+                        step += 1;
+                        continue;
+                    }
+                }
+                // 0d. local.set $x; local.get $x -> local.tee $x (avoids redundant reload into cached!)
+                if op == 0x21 && is_vec[ins.a] == 0 && cached > 0 && step < count
+                    && m.insns[ip + 1].opcode == 0x20 && m.insns[ip + 1].a == ins.a {
+                    let dr = loc_reg[ins.a];
+                    if dr >= 0 { a64_mov_rr(a, true, dr as u32, cached - 1); }
+                    else { a64_str_slot(a, cached - 1, 29, loc[ins.a]); }
+                    if ins.a == checked.local { checked.local = -1; }
+                    step += 1;
+                    continue;
+                }
                 // 1. Pinned-local patterns starting with local.get $x (pinned rx).
                 if op == 0x20 && is_vec[ins.a] == 0 && loc_reg[ins.a] >= 0 {
                     let rx = loc_reg[ins.a] as u32;
+                    // 1-0. local.get $x (pin); local.set $y -> direct mov/str (no scratch reg!)
+                    if step < count && m.insns[ip + 1].opcode == 0x21 && is_vec[m.insns[ip + 1].a] == 0 {
+                        let y = m.insns[ip + 1].a;
+                        let ry = loc_reg[y];
+                        if ry >= 0 {
+                            if (ry as u32) != rx { a64_mov_rr(a, true, ry as u32, rx); }
+                        } else {
+                            a64_str_slot(a, rx, 29, loc[y]);
+                        }
+                        if y == checked.local { checked.local = -1; }
+                        step += 1;
+                        continue;
+                    }
+                    // 1-1. local.get $x (pin); scalar_load (mem0, off<=4087) -> read rx directly!
+                    if !a.spectre && step < count {
+                        let i1 = m.insns[ip + 1];
+                        if i1.opcode >= 0x28 && i1.opcode <= 0x35 && i1.b == 0 && i1.u64_val <= 4087 {
+                            let mt,_ = wdec::mod_memory_type(m, 0);
+                            a64_register_access(a, i1, mt.index_type == wtype::IndexType.I64, cached, ins.a, checked, rx as i32);
+                            step += 1;
+                            continue;
+                        }
+                    }
+                    // 1-2. local.get $x (pin); (const 0 | local.get $y pin); scalar_store (mem0, off<=4087)
+                    if !a.spectre && step + 1 < count {
+                        let i1 = m.insns[ip + 1];
+                        let i2 = m.insns[ip + 2];
+                        if i2.opcode >= 0x36 && i2.opcode <= 0x3E && i2.b == 0 && i2.u64_val <= 4087 {
+                            let mt,_ = wdec::mod_memory_type(m, 0);
+                            if (i1.opcode == 0x41 && i1.a == 0) || (i1.opcode == 0x42 && i1.u64_val == 0) {
+                                a64_register_access(a, i2, mt.index_type == wtype::IndexType.I64, cached, ins.a, checked, rx as i32, -1, true);
+                                step += 2;
+                                continue;
+                            }
+                            if i1.opcode == 0x20 && is_vec[i1.a] == 0 && loc_reg[i1.a] >= 0 {
+                                a64_register_access(a, i2, mt.index_type == wtype::IndexType.I64, cached, ins.a, checked, rx as i32, loc_reg[i1.a]);
+                                step += 2;
+                                continue;
+                            }
+                        }
+                    }
+                    // 1-3. local.get $x (pin); const shift; shl; i32/i64/f32/f64.load (mem0, off==0, implicit_guards32)
+                    // lsl w_dst, w_rx, #sh preserves exact 32-bit Wasm wraparound AND zero-extends x_dst!
+                    if !a.spectre && a.implicit_guards32 && step + 2 < count {
+                        let i1 = m.insns[ip + 1];
+                        let i2 = m.insns[ip + 2];
+                        let i3 = m.insns[ip + 3];
+                        if i1.opcode == 0x41 && i2.opcode == 0x74 && i3.b == 0 && i3.u64_val == 0
+                            && i3.opcode >= 0x28 && i3.opcode <= 0x35 {
+                            if cached == 8 { a64_flush(a, cached); }
+                            let dst = cached;
+                            a64_lsl_imm(a, false, dst, rx, i1.a & 31);
+                            let code = a64_scalar_code(i3.opcode);
+                            a64_emit(a, (code ^ 0x01206800) | (dst << 16) | (19 << 5) | dst);
+                            cached += 1;
+                            step += 3;
+                            continue;
+                        }
+                    }
                     // 1a. local.get $x; const imm12; add/sub; local.set/tee $x
                     if step + 2 < count {
                         let i1 = m.insns[ip + 1];
@@ -909,13 +1102,16 @@ fn a64_compile_one_body(
                                 else { a64_add_imm(a, w64, rx, rx, imm); }
                                 if ins.a == checked.local { checked.local = -1; }
                                 step += 3;
-                                if o3 == 0x22 {
-                                    // Optionally fuse trailing (local.get $y / const imm12); cmp; br_if!
+                                let set_then_get = o3 == 0x21 && step < count
+                                    && m.insns[ip + 4].opcode == 0x20 && m.insns[ip + 4].a == ins.a;
+                                if o3 == 0x22 || set_then_get {
+                                    let jbase: i64 = if set_then_get { ip + 5 } else { ip + 4 };
+                                    let jneed: i64 = if set_then_get { 3 } else { 2 };
                                     var fused_latch = false;
-                                    if step + 2 < count {
-                                        let j0 = m.insns[ip + 4];
-                                        let j1 = m.insns[ip + 5];
-                                        let j2 = m.insns[ip + 6];
+                                    if step + jneed < count {
+                                        let j0 = m.insns[jbase];
+                                        let j1 = m.insns[jbase + 1];
+                                        let j2 = m.insns[jbase + 2];
                                         let cmp_ok = a64_is_int_cmp(j1.opcode)
                                             && ((j1.opcode >= 0x51) == w64);
                                         if cmp_ok && j2.opcode == 0x0D {
@@ -927,22 +1123,24 @@ fn a64_compile_one_body(
                                                     a64_subs_rr(a, w64, 31, rx, loc_reg[j0.a] as u32);
                                                     a64_bcond(a, a64_cmp_cond(j1.opcode), tgt);
                                                     checked.local = -1;
-                                                    step += 3;
+                                                    step += if set_then_get { 4 } else { 3 };
                                                     fused_latch = true;
-                                                } else if (j0.opcode == 0x41 && !w64 && j0.a <= 4095)
-                                                    || (j0.opcode == 0x42 && w64 && j0.u64_val <= 4095) {
-                                                    let cimm: u32 = if w64 { j0.u64_val as u32 } else { j0.a };
-                                                    if cached != 0 { a64_flush(a, cached); }
-                                                    a64_subs_imm(a, w64, 31, rx, cimm);
-                                                    a64_bcond(a, a64_cmp_cond(j1.opcode), tgt);
-                                                    checked.local = -1;
-                                                    step += 3;
-                                                    fused_latch = true;
+                                                } else if (j0.opcode == 0x41 && !w64) || (j0.opcode == 0x42 && w64) {
+                                                    let cv: u64 = if w64 { j0.u64_val } else { j0.a as u64 };
+                                                    if cv <= 4095 || ((cv & 4095) == 0 && (cv >> 12) <= 4095) {
+                                                        if cached != 0 { a64_flush(a, cached); }
+                                                        if cv <= 4095 { a64_subs_imm(a, w64, 31, rx, cv as u32); }
+                                                        else { a64_cmp_imm12_sh12(a, w64, rx, (cv >> 12) as u32); }
+                                                        a64_bcond(a, a64_cmp_cond(j1.opcode), tgt);
+                                                        checked.local = -1;
+                                                        step += if set_then_get { 4 } else { 3 };
+                                                        fused_latch = true;
+                                                    }
                                                 }
                                             }
                                         }
                                     }
-                                    if !fused_latch {
+                                    if !fused_latch && o3 == 0x22 {
                                         if cached == 8 { a64_flush(a, cached); }
                                         a64_mov_rr(a, true, cached, rx);
                                         cached += 1;
@@ -1251,8 +1449,29 @@ fn a64_compile_one_body(
                 if op < 0x36 && cur_step > 0 {
                     let prev = m.insns[ip-1];
                     if prev.opcode == 0x20 || prev.opcode == 0x22 { local = prev.a; }
+                } else if op >= 0x36 && cur_step >= 2 {
+                    let prev1 = m.insns[ip-1];
+                    let prev2 = m.insns[ip-2];
+                    if (prev2.opcode == 0x20 || prev2.opcode == 0x22)
+                        && (prev1.opcode == 0x20 || (prev1.opcode >= 0x41 && prev1.opcode <= 0x44)) {
+                        local = prev2.a;
+                    }
                 }
                 a64_register_access(a,ins,mt.index_type == wtype::IndexType.I64,cached,local,checked);
+                continue;
+            }
+            if registers && !a.spectre && !a.store_memory && (op == 0xFC0A || op == 0xFC0B)
+                && ins.a == 0 && (op == 0xFC0B || ins.b == 0) {
+                a64_arguments(a, cached, 3);
+                cached = 0;
+                if op == 0xFC0A {
+                    if copy_mem0 < 0 { copy_mem0 = a64_new_label(a); }
+                    a64_bl(a, copy_mem0);
+                } else {
+                    if fill_mem0 < 0 { fill_mem0 = a64_new_label(a); }
+                    a64_bl(a, fill_mem0);
+                }
+                checked.local = -1;
                 continue;
             }
             checked.local = -1;
@@ -1261,10 +1480,24 @@ fn a64_compile_one_body(
                 a64_arguments(a,cached,callee.len1 as u32);
                 a64_bl(a,fast[ins.a]);
                 if m.tags.len > 0 { a64_cmp(a,15,31,1,handlers[handlers.len-1]); }
-                // X0 mirrors the stack result for the ordinary entry. Skip
-                // the reload on this path and keep it in the scalar cache.
                 cached = callee.len2 as u32;
-                if cached != 0 { a64_add_imm(a,true,22,22,8); }
+                if cached != 0 && (is_store || debug_info || m.tags.len > 0) {
+                    a64_add_imm(a,true,22,22,8);
+                }
+                continue;
+            }
+            if reg_return && op == 0x0B && blk_ends.len == 1 && cached == 1 && !need_base_restore {
+                let _ = handlers.pop();
+                let _ = arities.pop();
+                let _ = blk_starts.pop();
+                let _ = blk_ends.pop();
+                let _ = blk_elses.pop();
+                let _ = blk_loops.pop();
+                continue;
+            }
+            if reg_return && op == 0x0F && cached == 1 && !need_base_restore {
+                cached = 0;
+                a64_b(a, fast_epi_lbl);
                 continue;
             }
             // Consume a branch condition in place while spilling the live
@@ -1669,27 +1902,63 @@ fn a64_compile_one_body(
             }
         }
 
-    a64_bind(a, epi_lbl);
-    if result {
-        a64_ldr64_uoff(a, 0, 22, 0);
-        if need_base_restore {
-            a64_ldr_slot(a, 22, 29, base);
-            a64_push_x22(a, 0);
+    if reg_return {
+        if cached == 1 {
+            a64_bind(a, fast_epi_lbl);
+            if !frameless_leaf { a64_leave_body(a, frame_bytes, used_pins, pin_save_off, debug_info); }
+            a64_ret(a);
+            a64_bind(a, epi_lbl);
+            a64_pop_x22(a, 0);
+            if need_base_restore { a64_ldr_slot(a, 22, 29, base); }
+            a64_b(a, fast_epi_lbl);
+        } else {
+            a64_bind(a, epi_lbl);
+            a64_pop_x22(a, 0);
+            if need_base_restore { a64_ldr_slot(a, 22, 29, base); }
+            a64_bind(a, fast_epi_lbl);
+            if !frameless_leaf { a64_leave_body(a, frame_bytes, used_pins, pin_save_off, debug_info); }
+            a64_ret(a);
         }
-    } else if need_base_restore {
-        a64_unwind(a, base, a64_slots(m, ft.start2, ft.len2));
+        a64_bind(a, escape);
+    } else {
+        a64_bind(a, epi_lbl);
+        if result {
+            a64_ldr64_uoff(a, 0, 22, 0);
+            if need_base_restore {
+                a64_ldr_slot(a, 22, 29, base);
+                a64_push_x22(a, 0);
+            }
+        } else if need_base_restore {
+            a64_unwind(a, base, a64_slots(m, ft.start2, ft.len2));
+        }
+        if m.tags.len > 0 || is_store { a64_mov_imm64(a, 15, 0); }
+        a64_bind(a, escape);
+        let epilogue = a.words.len * 4;
+        if !frameless_leaf { a64_leave_body(a, frame_bytes, used_pins, pin_save_off, debug_info); }
+        a64_ret(a);
+        if debug_info {
+            guest_arm_frame(debug, first, alloc, frame_bytes as i64, epilogue, a.words.len * 4,
+                m.imported_funcs + (bi as u32), body.body_span.start as i64,
+                if a.store_memory && frame_bytes > 4096 { allocated } else { 0 });
+        }
     }
-    a64_mov_imm64(a, 15, 0);
-    a64_bind(a, escape);
-    let epilogue = a.words.len * 4;
-    a64_leave_body(a, frame_bytes, used_pins, pin_save_off, debug_info);
-    a64_ret(a);
-    if debug_info {
-        guest_arm_frame(debug, first, alloc, frame_bytes as i64, epilogue, a.words.len * 4,
-            m.imported_funcs + (bi as u32), body.body_span.start as i64,
-            if a.store_memory && frame_bytes > 4096 { allocated } else { 0 });
+    if use_loc_traps {
+        a.use_local_traps = false;
+        a64_emit_local_traps(a);
     }
     return wtype::err_ok();
+}
+
+fn a64_emit_stack_chk_small(a: A64Asm&) {
+    a64_sub_rr(a, true, 9, 22, 27);
+    a64_subs_imm(a, true, 31, 9, 352);
+    a64_bcond(a, 3, a.traps[8]);
+    a64_get_sp(a, 9);
+    a64_sub_rr(a, true, 9, 27, 9);
+    a64_add_imm(a, true, 9, 9, 384);
+    a64_cmp_imm12_sh12(a, true, 9, 2048);
+    a64_bcond(a, 8, a.traps[8]);
+    a64_ret(a);
 }
 
 fn a64_definitions(a: A64Asm&, m: const wdec::Module&, func_lbls: const i64[:], debug: GuestDebug&, debug_info: bool, pgo: Pgo&,
@@ -1699,6 +1968,9 @@ fn a64_definitions(a: A64Asm&, m: const wdec::Module&, func_lbls: const i64[:], 
     var tail_dispatch: i64 = -1;
     var copy: i64 = -1;
     var fill: i64 = -1;
+    var copy_mem0: i64 = -1;
+    var fill_mem0: i64 = -1;
+    var stack_chk_small: i64 = -1;
     var tail_space: u32 = 0;
     let is_store = if store { true } else { false };
     if store {
@@ -1730,7 +2002,7 @@ fn a64_definitions(a: A64Asm&, m: const wdec::Module&, func_lbls: const i64[:], 
         let bi = pgo_body(pgo, ordinal);
         if use_dce_icf && (live[bi] == 0 || canon[bi] != (bi as i32)) { continue; }
         let ce = a64_compile_one_body(a, m, bi, func_lbls, fast, guards, dispatch, tail_dispatch,
-            copy, fill, tail_space, registers, cdylib, small, debug, debug_info, pgo, store);
+            copy, fill, copy_mem0, fill_mem0, stack_chk_small, tail_space, registers, cdylib, small, debug, debug_info, pgo, store);
         if !wtype::err_is_ok(ce) { return ce; }
     }
     if use_dce_icf {
@@ -1756,6 +2028,10 @@ fn a64_definitions(a: A64Asm&, m: const wdec::Module&, func_lbls: const i64[:], 
     // Guest prologues save LR. Share the loops across all bulk operations.
     if copy >= 0 { a64_bind(a, copy); a64_copy(a, false, true, true); a64_ret(a); }
     if fill >= 0 { a64_bind(a, fill); a64_copy(a, true, false, true); a64_ret(a); }
+    let mem0_wide = m.memories.len > 0 && m.memories[0].index_type == wtype::IndexType.I64;
+    if copy_mem0 >= 0 { a64_bind(a, copy_mem0); a64_emit_bulk_mem0_helper(a, false, mem0_wide, a.traps[2]); }
+    if fill_mem0 >= 0 { a64_bind(a, fill_mem0); a64_emit_bulk_mem0_helper(a, true, mem0_wide, a.traps[2]); }
+    if stack_chk_small >= 0 { a64_bind(a, stack_chk_small); a64_emit_stack_chk_small(a); }
     a64_dispatch(a, m, func_lbls, dispatch, a.traps[4]);
     return wtype::err_ok();
 }
@@ -1789,9 +2065,15 @@ fn a64_merge_parallel_chunks(
     let base_sym = 2 * total_funcs;
     let copy_sym = base_sym + 21;
     let fill_sym = base_sym + 22;
-    let base_dispatch = base_sym + 23;
+    let copy_mem0_sym = base_sym + 23;
+    let fill_mem0_sym = base_sym + 24;
+    let stack_chk_sym = base_sym + 25;
+    let base_dispatch = base_sym + 26;
     var copy: i64 = -1;
     var fill: i64 = -1;
+    var copy_mem0: i64 = -1;
+    var fill_mem0: i64 = -1;
+    var stack_chk_small: i64 = -1;
     var dispatch: i64[>..] = [];
     dispatch.resize(m.subtypes.len, -1);
 
@@ -1869,6 +2151,15 @@ fn a64_merge_parallel_chunks(
             } else if sym == fill_sym {
                 if fill < 0 { fill = a64_new_label(a); }
                 main_lbl = fill;
+            } else if sym == copy_mem0_sym {
+                if copy_mem0 < 0 { copy_mem0 = a64_new_label(a); }
+                main_lbl = copy_mem0;
+            } else if sym == fill_mem0_sym {
+                if fill_mem0 < 0 { fill_mem0 = a64_new_label(a); }
+                main_lbl = fill_mem0;
+            } else if sym == stack_chk_sym {
+                if stack_chk_small < 0 { stack_chk_small = a64_new_label(a); }
+                main_lbl = stack_chk_small;
             } else {
                 let ty = sym - base_dispatch;
                 if dispatch[ty] < 0 { dispatch[ty] = a64_new_label(a); }
@@ -1897,6 +2188,10 @@ fn a64_merge_parallel_chunks(
 
     if copy >= 0 { a64_bind(a, copy); a64_copy(a, false, true, true); a64_ret(a); }
     if fill >= 0 { a64_bind(a, fill); a64_copy(a, true, false, true); a64_ret(a); }
+    let mem0_wide_p = m.memories.len > 0 && m.memories[0].index_type == wtype::IndexType.I64;
+    if copy_mem0 >= 0 { a64_bind(a, copy_mem0); a64_emit_bulk_mem0_helper(a, false, mem0_wide_p, a.traps[2]); }
+    if fill_mem0 >= 0 { a64_bind(a, fill_mem0); a64_emit_bulk_mem0_helper(a, true, mem0_wide_p, a.traps[2]); }
+    if stack_chk_small >= 0 { a64_bind(a, stack_chk_small); a64_emit_stack_chk_small(a); }
     a64_dispatch(a, m, func_lbls, dispatch, a.traps[4]);
 }
 
@@ -2016,7 +2311,11 @@ fn a64_needs_threads(m: const wdec::Module&) -> bool {
 
 fn compile_aarch64_elf(m: const wdec::Module&, cdylib: bool, numbers: const u8[:], process: const u8[:], pgo: Pgo&, out: u8[>..]&, debug_info: bool = false, small: bool = false,
     spectre: bool = false, platform: const u32[:] = [], compress: bool = false, blobs: const A64ParallelBlobs&? = null) -> wtype::Error {
-    var a = A64Asm { spectre: spectre, .. };
+    let can_guards = !cdylib && platform.len == 0 && !spectre && m.imported_memories == 0
+        && m.memories.len > 0 && !m.memories[0].shared && m.memories[0].page_size_log2 == 16;
+    let implicit_g32 = can_guards && m.memories[0].index_type == wtype::IndexType.I32;
+    let implicit_g64 = can_guards && m.memories[0].index_type == wtype::IndexType.I64;
+    var a = A64Asm { spectre: spectre, implicit_guards32: implicit_g32, implicit_guards64: implicit_g64, compress: compress, .. };
     if platform.len != 0 {
         a.platform_call = a64_new_label(a);
         a64_bind(a,a.platform_call);
