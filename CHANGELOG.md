@@ -4,6 +4,43 @@ All notable changes to `wtime` are documented in this file.
 
 ## Unreleased
 
+## [0.18.22] - 2026-12-21
+
+### Performance
+
+- Add standalone x86-64 `memory64` guard-page bounds-check elimination with a
+  4 MiB `PROT_NONE` tail and scoped `gslack` propagation (`-9.1%` on `wtime-cli`
+  default, `-15.9%` on `--baseline`).
+- Keep x86-64 Wasm `v128` SIMD operands natively in XMM registers with 3-operand
+  VEX lowering and native `i8x16.popcnt`, `roundps`/`roundpd`, `i64x2`, and
+  conversion sequences.
+- Add AVX2 elementwise store-loop auto-vectorization (`i8`/`i32`/`i64`/`f32`/`f64`)
+  with pre-loop bounds and alias/in-place guards (`32.2×` on `i8_xor_transform`,
+  `8.8×` on `f32_saxpy`, `8.0×` on `i32_map_add`), static `table 0`
+  `call_indirect` devirtualization (`2.6×`), and `ecs_kernel` loop hoisting.
+- Overhaul AArch64 standalone codegen with `memory32`/`memory64` guard-page BCE,
+  backward-shared local trap trampolines, register-only fast returns, frameless
+  leaves, `X15` 6th local pinning, `LDUR`/`STUR`, and shared bulk copy/fill and
+  `--opt-size` stack-check helpers (`-30.7%` on `wtime-cli`, `-22.2%` on
+  `wtime-aot`, `1.26×` faster under QEMU).
+- Emit single-`PT_LOAD` compact tiny x86-64 standalone ELFs (`-55.9%`), upgrade
+  the pure-Goose LZMA1 encoder to an 8 MiB dictionary with probability-priced
+  forward-DP optimal parsing (`--opt-size --compress`), and switch AArch64
+  compression to 4-byte-aligned `lc=1, lp=2, pb=2` (`-17.0%` on compressed
+  `wtime-cli` AArch64, `-10.1%` on x86-64).
+
+### Correctness
+
+- Reject store loops with loop-carried temporary locals read before definition,
+  guard AArch64 local trap trampolines across >1 MiB functions (`imm19` range)
+  with parallel determinism coverage, and use `CTR_EL0` `DminLine`/`IminLine`
+  cache-line maintenance plus `mprotect` and `rt_sigaction` error checks.
+- Harden x86-64/AArch64 guard-page signal handlers (`si_code > 0`), propagate
+  `flat_tool` and `wt_view_spawn` worker checks consistently across serial and
+  parallel compilation, and fix `vs_spill_prefix`, `call_indirect` devirt XMM
+  freeing/stack checks, `v128` alias/displacement folding, `float_stack_check`,
+  and zero-rodata tiny ELF file padding.
+
 ## [0.18.21] - 2026-12-21
 
 ### Performance
