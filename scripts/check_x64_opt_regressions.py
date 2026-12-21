@@ -1,5 +1,6 @@
 """Regression tests for x64 AOT optimizations, DCE, and opt-in compressed ELF."""
 import ctypes
+import os
 from pathlib import Path
 import shutil
 import struct
@@ -823,11 +824,12 @@ def check_scalar_fp_and_sse2_fill(aot: str, conf: str, tmp: Path) -> None:
 
 
 def check_baseline_vreg(aot: str, conf: str, tmp: Path) -> None:
-    """Verify fast single-pass virtual-stack --baseline across sequential, parallel, guard-funcs, v128 slices, ICF/DCE, and EH fallback."""
+    """Verify fast single-pass virtual-stack --baseline across sequential, parallel, tail calls, guard-funcs, v128 slices, ICF/DCE, and EH fallback."""
     # 1. Sequential (< 64 KiB) and parallel (>= 64 KiB via custom section) parity with default mode,
     #    covering register-ABI direct calls, callee-saved locals, guard_funcs (cold path off & on),
     #    v128 i64x2 slice scalarization, identical bodies (ICF), dead bodies (DCE), call_indirect,
-    #    memory.fill/copy/grow, and --opt-size / --target-cpu x86-64-v2 / --spectre-mitigations / --guard-pages.
+    #    memory.fill/copy/grow, and --opt-size / --target-cpu x86-64-v2 / --guard-pages,
+    #    plus intentionally sequential fallbacks (--spectre-mitigations, try_table EH).
     helper_clones = "\n".join(
         f"      (func $dup{k} (param $x i64) (result i64) (i64.add (i64.mul (local.get $x) (i64.const 3)) (i64.const 7)))"
         for k in range(16)
@@ -872,7 +874,7 @@ def check_baseline_vreg(aot: str, conf: str, tmp: Path) -> None:
         (if (i64.ne (call $sum_slice (i64.const 256) (i64.const 128)) (i64.const 1422)) (then (unreachable)))
         (if (i64.ne (i64.load (i32.const 4096)) (i64.const 384)) (then (unreachable)))))"""
     seq_wasm = encode(conf, tmp, "baseline-vreg-seq", wat)
-    # Append a 70 KiB custom section ("pad") to exercise try_compile_x64_parallel (>= 64 KiB, >= 16 bodies).
+    # Append a 70 KiB custom section ("pad") to trigger try_compile_x64_parallel (>= 64 KiB, >= 16 bodies).
     pad_name = b"pad"
     pad_payload = bytes([len(pad_name)]) + pad_name + b"\x00" * 70000
     n = len(pad_payload)
@@ -888,20 +890,125 @@ def check_baseline_vreg(aot: str, conf: str, tmp: Path) -> None:
     par_wasm = tmp / "baseline-vreg-par.wasm"
     par_wasm.write_bytes(seq_wasm.read_bytes() + b"\x00" + bytes(leb) + pad_payload)
 
-    for label, wasm in (("seq", seq_wasm), ("par", par_wasm)):
-        for extra, tag in (
-            (["--baseline"], "base"),
-            (["--baseline", "--guard-pages"], "base-gp"),
-            (["--baseline", "--opt-size"], "base-small"),
-            (["--baseline", "--target-cpu", "x86-64-v2"], "base-v2"),
-            (["--baseline", "--spectre-mitigations"], "base-spectre"),
-            ([], "opt"),
-        ):
-            exe = tmp / f"baseline-vreg-{label}-{tag}.elf"
-            run([aot, str(wasm), "--backend", "x64", *extra, "-o", str(exe)])
-            run([str(exe)])
+    # Sequential (< 64 KiB) baseline and default parity.
+    seq_sizes: dict[str, int] = {}
+    for extra, tag in (
+        (["--baseline"], "base"),
+        (["--baseline", "--guard-pages"], "base-gp"),
+        (["--baseline", "--opt-size"], "base-small"),
+        (["--baseline", "--target-cpu", "x86-64-v2"], "base-v2"),
+        (["--baseline", "--spectre-mitigations"], "base-spectre"),
+        ([], "opt"),
+    ):
+        exe = tmp / f"baseline-vreg-seq-{tag}.elf"
+        run([aot, str(seq_wasm), "--backend", "x64", *extra, "-o", str(exe)])
+        run([str(exe)])
+        seq_sizes[tag] = exe.stat().st_size
 
-    # 2. Exception-handling module still compiles and runs cleanly under --baseline fallback.
+    # Parallel-eligible (>= 64 KiB) baseline modes: verify parallel emission actually ran by
+    # comparing against the identical < 64 KiB sequential build (sequential baseline skips raw
+    # DCE/ICF, whereas parallel baseline folds the 16 identical $dup clones and drops $dead_body,
+    # producing a strictly smaller ELF).
+    for extra, tag in (
+        (["--baseline"], "base"),
+        (["--baseline", "--guard-pages"], "base-gp"),
+        (["--baseline", "--opt-size"], "base-small"),
+        (["--baseline", "--target-cpu", "x86-64-v2"], "base-v2"),
+    ):
+        par_exe = tmp / f"baseline-vreg-par-{tag}.elf"
+        run([aot, str(par_wasm), "--backend", "x64", *extra, "-o", str(par_exe)])
+        run([str(par_exe)])
+        assert par_exe.stat().st_size < seq_sizes[tag], (
+            f"expected parallel baseline ({tag}) raw ICF/DCE to shrink ELF vs sequential <64 KiB: "
+            f"par={par_exe.stat().st_size} seq={seq_sizes[tag]}"
+        )
+
+    # Intentionally sequential fallback on >= 64 KiB module (--spectre-mitigations excludes parallel).
+    sp_seq = tmp / "baseline-vreg-seq-base-spectre.elf"
+    sp_par = tmp / "baseline-vreg-par-base-spectre.elf"
+    run([aot, str(par_wasm), "--backend", "x64", "--baseline", "--spectre-mitigations", "-o", str(sp_par)])
+    run([str(sp_par)])
+    assert sp_par.read_bytes() == sp_seq.read_bytes(), "expected --spectre-mitigations to fall back to sequential emission"
+
+    # Default parallel mode parity on the padded module.
+    par_opt = tmp / "baseline-vreg-par-opt.elf"
+    run([aot, str(par_wasm), "--backend", "x64", "-o", str(par_opt)])
+    run([str(par_opt)])
+
+    # 2. Sequential baseline tail-call ABI safety: direct return_call (<=5 and >5 scalar args),
+    #    return_call_indirect, return_call_ref, and chained fast->wide tail calls must not receive
+    #    incompatible register fast_lbls or frameless lowering.
+    tail_wasm = encode(conf, tmp, "baseline-tail", """(module
+      (type $t2 (func (param i64 i64) (result i64)))
+      (type $t7 (func (param i64 i64 i64 i64 i64 i64 i64) (result i64)))
+      (table 2 funcref)
+      (elem (i32.const 0) $add2 $sum7)
+      (elem declare func $add2 $sum7)
+      (func $add2 (type $t2) (param $a i64) (param $b i64) (result i64)
+        (i64.add (i64.mul (local.get $a) (i64.const 10)) (local.get $b)))
+      (func $sum7 (type $t7)
+        (param $a i64) (param $b i64) (param $c i64) (param $d i64)
+        (param $e i64) (param $f i64) (param $g i64) (result i64)
+        (i64.add (local.get $a)
+          (i64.add (i64.mul (local.get $b) (i64.const 2))
+            (i64.add (i64.mul (local.get $c) (i64.const 3))
+              (i64.add (i64.mul (local.get $d) (i64.const 4))
+                (i64.add (i64.mul (local.get $e) (i64.const 5))
+                  (i64.add (i64.mul (local.get $f) (i64.const 6))
+                    (i64.mul (local.get $g) (i64.const 7)))))))))
+      ;; Fast-signature caller performing a direct >5-arg return_call (P0-R15-1).
+      (func $tc_wide (param $x i64) (param $y i64) (result i64)
+        (return_call $sum7
+          (local.get $x) (local.get $y)
+          (i64.add (local.get $x) (i64.const 1))
+          (i64.add (local.get $y) (i64.const 2))
+          (i64.add (local.get $x) (i64.const 3))
+          (i64.add (local.get $y) (i64.const 4))
+          (i64.add (local.get $x) (local.get $y))))
+      ;; Fast-signature caller performing a direct <=5-arg return_call.
+      (func $tc_narrow (param $x i64) (param $y i64) (result i64)
+        (return_call $add2 (i64.add (local.get $x) (i64.const 1)) (i64.add (local.get $y) (i64.const 2))))
+      ;; Chained direct tail call into $tc_wide.
+      (func $tc_chain (param $x i64) (param $y i64) (result i64)
+        (return_call $tc_wide (local.get $x) (local.get $y)))
+      ;; Fast-signature caller performing return_call_indirect (both narrow and wide targets).
+      (func $tci_narrow (param $x i64) (param $y i64) (result i64)
+        (return_call_indirect (type $t2) (local.get $x) (local.get $y) (i32.const 0)))
+      (func $tci_wide (param $x i64) (param $y i64) (result i64)
+        (return_call_indirect (type $t7)
+          (local.get $x) (local.get $y) (i64.const 3) (i64.const 4)
+          (i64.const 5) (i64.const 6) (i64.const 7) (i32.const 1)))
+      ;; Fast-signature caller performing return_call_ref (narrow and wide).
+      (func $tcr_narrow (param $x i64) (param $y i64) (result i64)
+        (return_call_ref $t2 (local.get $x) (local.get $y) (ref.func $add2)))
+      (func $tcr_wide (param $x i64) (param $y i64) (result i64)
+        (return_call_ref $t7
+          (local.get $x) (local.get $y) (i64.const 3) (i64.const 4)
+          (i64.const 5) (i64.const 6) (i64.const 7) (ref.func $sum7)))
+      (func (export "_start")
+        ;; sum7(2, 5, 3, 7, 5, 9, 7) = 2 + 10 + 9 + 28 + 25 + 54 + 49 = 177
+        (if (i64.ne (call $tc_wide (i64.const 2) (i64.const 5)) (i64.const 177)) (then (unreachable)))
+        (if (i64.ne (call $tc_chain (i64.const 2) (i64.const 5)) (i64.const 177)) (then (unreachable)))
+        ;; add2(3, 7) = 37
+        (if (i64.ne (call $tc_narrow (i64.const 2) (i64.const 5)) (i64.const 37)) (then (unreachable)))
+        ;; add2(4, 9) = 49
+        (if (i64.ne (call $tci_narrow (i64.const 4) (i64.const 9)) (i64.const 49)) (then (unreachable)))
+        ;; sum7(1, 2, 3, 4, 5, 6, 7) = 1 + 4 + 9 + 16 + 25 + 36 + 49 = 140
+        (if (i64.ne (call $tci_wide (i64.const 1) (i64.const 2)) (i64.const 140)) (then (unreachable)))
+        (if (i64.ne (call $tcr_narrow (i64.const 4) (i64.const 9)) (i64.const 49)) (then (unreachable)))
+        (if (i64.ne (call $tcr_wide (i64.const 1) (i64.const 2)) (i64.const 140)) (then (unreachable)))))""")
+    for extra, tag in (
+        (["--baseline"], "base"),
+        (["--baseline", "--guard-pages"], "base-gp"),
+        (["--baseline", "--opt-size"], "base-small"),
+        (["--baseline", "--target-cpu", "x86-64-v2"], "base-v2"),
+        ([], "opt"),
+    ):
+        tail_exe = tmp / f"baseline-tail-{tag}.elf"
+        run([aot, str(tail_wasm), "--backend", "x64", *extra, "-o", str(tail_exe)])
+        run([str(tail_exe)])
+
+    # 3. Exception-handling module (intentionally sequential fallback) still compiles and runs under --baseline.
     eh_wasm = encode(conf, tmp, "baseline-eh", """(module
       (tag $e (param i32))
       (func $boom (param $x i32) (result i32)
