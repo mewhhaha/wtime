@@ -1047,6 +1047,169 @@ def check_baseline_vreg(aot: str, conf: str, tmp: Path) -> None:
     run([str(eh_exe)])
 
 
+def check_ubound_sib_movzx_and_vpair(aot: str, conf: str, tmp: Path) -> None:
+    """Verify memory64 ubound SIB table loads, bit-cover AND/movzx lowering, and deferred i64x2 vpair across cold traps."""
+    # 1. Memory64 ubound + scaled SIB table loads (scales 1/2/4/8) + OOB negative control.
+    sib_wat = """(module
+      (memory (export "memory") i64 1 2)
+      (func $init
+        (local $i i64)
+        (block $done (loop $lp
+          (br_if $done (i64.ge_u (local.get $i) (i64.const 256)))
+          (i32.store8 (i64.add (i64.const 4096) (local.get $i)) (i32.wrap_i64 (local.get $i)))
+          (i32.store16 (i64.add (i64.const 8192) (i64.shl (local.get $i) (i64.const 1)))
+            (i32.add (i32.mul (i32.wrap_i64 (local.get $i)) (i32.const 3)) (i32.const 7)))
+          (i32.store (i64.add (i64.const 12288) (i64.shl (local.get $i) (i64.const 2)))
+            (i32.xor (i32.mul (i32.wrap_i64 (local.get $i)) (i32.const 0x01020305)) (i32.const 0x5A5A5A5A)))
+          (i64.store (i64.add (i64.const 16384) (i64.shl (local.get $i) (i64.const 3)))
+            (i64.add (i64.mul (local.get $i) (i64.const 0x100000003)) (i64.const 0x1122334455667788)))
+          (local.set $i (i64.add (local.get $i) (i64.const 1)))
+          (br $lp))))
+      (func $lookup (param $x i32) (result i64)
+        (local $b0 i64) (local $b1 i64) (local $b2 i64) (local $b3 i64)
+        (local.set $b0 (i64.extend_i32_u (i32.load8_u (i64.add (i64.const 4096)
+          (i64.extend_i32_u (i32.and (local.get $x) (i32.const 255)))))))
+        (local.set $b1 (i64.extend_i32_u (i32.load16_u (i64.add (i64.const 8192)
+          (i64.shl (i64.extend_i32_u (i32.and (i32.shr_u (local.get $x) (i32.const 8)) (i32.const 255))) (i64.const 1))))))
+        (local.set $b2 (i64.extend_i32_u (i32.load (i64.add (i64.const 12288)
+          (i64.shl (i64.extend_i32_u (i32.and (i32.shr_u (local.get $x) (i32.const 24)) (i32.const 255))) (i64.const 2))))))
+        (local.set $b3 (i64.load (i64.add (i64.const 16384)
+          (i64.shl (i64.extend_i32_u (i32.and (i32.shr_u (local.get $x) (i32.const 16)) (i32.const 255))) (i64.const 3)))))
+        (i64.xor (i64.add (local.get $b0) (local.get $b1)) (i64.xor (local.get $b2) (local.get $b3))))
+      (func $oob_near_end (param $idx i32) (result i32)
+        ;; 65532 + (idx & 255)*4 can exceed 65536 (1 page): must still bounds-check & trap when idx >= 1!
+        (i32.load (i64.add (i64.const 65532)
+          (i64.shl (i64.extend_i32_u (i32.and (local.get $idx) (i32.const 255))) (i64.const 2)))))
+      (func (export "run") (param $x i32) (result i64)
+        (call $init)
+        (call $lookup (local.get $x)))
+      (func (export "oob") (param $idx i32) (result i32)
+        (call $oob_near_end (local.get $idx)))
+      (func (export "_start")
+        (call $init)
+        ;; x = 0xAB1234CD -> b0=0xCD, b1=0x34*3+7=163, b2=(0xAB*0x01020305)^0x5A5A5A5A, b3=0x12*0x100000003+0x1122334455667788
+        (if (i64.ne (call $lookup (i32.const 0xAB1234CD))
+                    (i64.const 0x11223356A36428C3))
+          (then (unreachable)))
+        (if (i32.ne (call $oob_near_end (i32.const 0)) (i32.const 0))
+          (then (unreachable)))))"""
+    sib_wasm = encode(conf, tmp, "ubound-sib", sib_wat)
+    for extra, tag in (([], "opt"), (["--guard-pages"], "gp"), (["--opt-size"], "small"), (["--target-cpu", "x86-64-v2"], "v2"), (["--baseline"], "base")):
+        exe = tmp / f"ubound-sib-{tag}.elf"
+        run([aot, str(sib_wasm), "--backend", "x64", *extra, "-o", str(exe)])
+        run([str(exe)])
+    sib_so = tmp / "ubound-sib.so"
+    run([aot, str(sib_wasm), "--backend", "x64", "--cdylib", "-o", str(sib_so)])
+    assert call_cdylib_i32(sib_so, "oob", 0) == (0, 0)
+    rc_oob, _ = call_cdylib_i32(sib_so, "oob", 1)
+    assert rc_oob != 0, f"expected OOB trap for idx=1 near page end, got rc={rc_oob}"
+
+    # 2. Bit-cover AND soundness + movzx (& 0xFF / & 0xFFFF) for i32/i64 & high-bit values.
+    and_wat = """(module
+      (func $bitcover_not_eliminated (param $x i32) (param $y i32) (result i32)
+        ;; (x & 3) + (y & 2) has proven ubound = 5 (0b101), bit_cover = 7 (0b111).
+        ;; When x=2, y=0 the sum is 2 (0b010), so (sum & 5) MUST be 0 (not 2!).
+        (i32.and (i32.add (i32.and (local.get $x) (i32.const 3)) (i32.and (local.get $y) (i32.const 2))) (i32.const 5)))
+      (func $movzx_edges (param $a i32) (param $b i64) (result i64)
+        (local $p i32) (local $q i64)
+        (local.set $p (i32.and (local.get $a) (i32.const 255)))
+        (local.set $q (i64.and (local.get $b) (i64.const 65535)))
+        (i64.add
+          (i64.add (i64.extend_i32_u (local.get $p)) (local.get $q))
+          (i64.add
+            (i64.and (i64.shr_u (local.get $b) (i64.const 56)) (i64.const 255))
+            (i64.extend_i32_u (i32.and (i32.shr_u (local.get $a) (i32.const 24)) (i32.const 255))))))
+      (func (export "_start")
+        (if (i32.ne (call $bitcover_not_eliminated (i32.const 2) (i32.const 0)) (i32.const 0)) (then (unreachable)))
+        (if (i32.ne (call $bitcover_not_eliminated (i32.const 3) (i32.const 2)) (i32.const 5)) (then (unreachable)))
+        (if (i32.ne (call $bitcover_not_eliminated (i32.const 1) (i32.const 2)) (i32.const 1)) (then (unreachable)))
+        ;; a = 0x801234FF -> p=0xFF (255), a>>24=0x80 (128); b = 0xFE00000000008001 -> q=0x8001 (32769), b>>56=0xFE (254)
+        ;; total = 255 + 32769 + 254 + 128 = 33406
+        (if (i64.ne (call $movzx_edges (i32.const 0x801234FF) (i64.const 0xFE00000000008001)) (i64.const 33406))
+          (then (unreachable)))))"""
+    and_wasm = encode(conf, tmp, "bitcover-movzx", and_wat)
+    for extra, tag in (([], "opt"), (["--opt-size"], "small"), (["--target-cpu", "x86-64-v2"], "v2"), (["--baseline"], "base")):
+        exe = tmp / f"bitcover-movzx-{tag}.elf"
+        run([aot, str(and_wasm), "--backend", "x64", *extra, "-o", str(exe)])
+        run([str(exe)])
+
+    # 3. Deferred i64x2 vpair across cold-terminating traps, non-last-use materialization,
+    #    RCX shift eviction, call materialization, and actual cold-trap execution.
+    vpair_wat = """(module
+      (memory (export "memory") i64 1 2)
+      (func $panic3 (param i64 i64 i32) (unreachable))
+      (func $sum_v128 (param $v v128) (result i64)
+        (i64.add (i64x2.extract_lane 0 (local.get $v)) (i64x2.extract_lane 1 (local.get $v))))
+      (func $read_subslice (param $base i64) (param $len i64) (param $off i64) (result i64)
+        (local $sub v128) (local $rem i64)
+        (if (i64.gt_u (local.get $off) (local.get $len))
+          (then (call $panic3 (i64.const 1) (i64.const 2) (i32.const 10)) (unreachable)))
+        (local.set $rem (i64.sub (local.get $len) (local.get $off)))
+        (if (i32.eqz (i64.ge_s
+              (i64x2.extract_lane 1
+                (local.tee $sub (i64x2.replace_lane 1
+                  (i64x2.splat (i64.add (local.get $base) (local.get $off)))
+                  (local.get $rem))))
+              (i64.const 8)))
+          (then (call $panic3 (i64.const 3) (i64.const 4) (i32.const 11)) (unreachable)))
+        (i64.load (i64x2.extract_lane 0 (local.get $sub))))
+      (func $vpair_materialize_cases (param $a i64) (param $b i64) (param $sh i64) (param $flag i32) (result i64)
+        (local $p v128) (local $q v128) (local $acc i64)
+        ;; Case A: vpair live across variable shift (evicts RCX if held) and across non-trapping if + call!
+        (local.set $p (i64x2.replace_lane 1 (i64x2.splat (i64.add (local.get $a) (i64.const 10))) (local.get $b)))
+        (local.set $acc (i64.shl (local.get $a) (local.get $sh)))
+        (if (local.get $flag)
+          (then (local.set $acc (i64.add (local.get $acc) (i64x2.extract_lane 1 (local.get $p))))))
+        (local.set $acc (i64.add (local.get $acc) (call $sum_v128 (local.get $p))))
+        ;; Case B: immediate-lane vpair with high 64-bit constant materialized into SIMD add!
+        (local.set $q (i64x2.replace_lane 1 (i64x2.splat (i64.const 0x1122334455667788)) (i64.const 0x0102030405060708)))
+        (local.set $q (i64x2.add (local.get $q) (local.get $p)))
+        ;; Case C: vpair defined immediately before `block` + `br` must materialize before block entry!
+        (local.set $p (i64x2.replace_lane 1 (i64x2.splat (i64.add (local.get $a) (i64.const 100))) (i64.add (local.get $b) (i64.const 200))))
+        (block $blk
+          (if (local.get $flag)
+            (then
+              (local.set $acc (i64.add (local.get $acc) (i64x2.extract_lane 0 (local.get $p))))
+              (br $blk)))
+          (local.set $acc (i64.add (local.get $acc) (i64.const 9999))))
+        (local.set $acc (i64.add (local.get $acc) (i64x2.extract_lane 1 (local.get $p))))
+        ;; Case D: vpair live across dynamic memory.fill and memory.copy (which clobber RAX/RCX/RDI/R11)!
+        (local.set $p (i64x2.replace_lane 1 (i64x2.splat (i64.add (local.get $a) (i64.const 300))) (i64.add (local.get $b) (i64.const 400))))
+        (memory.fill (i64.const 512) (i32.const 0x2A) (i64.add (local.get $sh) (i64.const 64)))
+        (memory.copy (i64.const 768) (i64.const 512) (i64.add (local.get $sh) (i64.const 64)))
+        (local.set $acc (i64.add (local.get $acc)
+          (i64.add (i64x2.extract_lane 0 (local.get $p))
+            (i64.add (i64x2.extract_lane 1 (local.get $p)) (i64.extend_i32_u (i32.load8_u (i64.const 768)))))))
+        (i64.add (local.get $acc)
+          (i64.add (i64x2.extract_lane 0 (local.get $q)) (i64x2.extract_lane 1 (local.get $q)))))
+      (func (export "read_sub") (param $off i32) (result i32)
+        (i64.store (i64.const 128) (i64.const 0xCAFEBABE12345678))
+        (i32.wrap_i64 (call $read_subslice (i64.const 120) (i64.const 16) (i64.extend_i32_u (local.get $off)))))
+      (func (export "_start")
+        (i64.store (i64.const 128) (i64.const 0xCAFEBABE12345678))
+        (if (i64.ne (call $read_subslice (i64.const 120) (i64.const 16) (i64.const 8)) (i64.const 0xCAFEBABE12345678))
+          (then (unreachable)))
+        ;; a=5, b=9, sh=2, flag=1:
+        ;; p = {15, 9}; acc = (5<<2)=20 + 9 = 29 + (15+9)=53
+        ;; q = {0x1122334455667788+15, 0x0102030405060708+9}
+        ;; Case C: p={105, 209}, flag=1 -> acc += 105 + 209 = +314 (0x13A)
+        ;; Case D: p={305, 409}, byte[768]=0x2A=42 -> acc += 305 + 409 + 42 = +756 (0x2F4)
+        ;; total = 0x122436485A6C7EDD + 0x13A + 0x2F4 = 0x122436485A6C830B
+        (if (i64.ne (call $vpair_materialize_cases (i64.const 5) (i64.const 9) (i64.const 2) (i32.const 1))
+                    (i64.const 0x122436485A6C830B))
+          (then (unreachable)))))"""
+    vpair_wasm = encode(conf, tmp, "vpair-cold", vpair_wat)
+    for extra, tag in (([], "opt"), (["--guard-pages"], "gp"), (["--opt-size"], "small"), (["--target-cpu", "x86-64-v2"], "v2"), (["--baseline"], "base")):
+        exe = tmp / f"vpair-cold-{tag}.elf"
+        run([aot, str(vpair_wasm), "--backend", "x64", *extra, "-o", str(exe)])
+        run([str(exe)])
+    vp_so = tmp / "vpair-cold.so"
+    run([aot, str(vpair_wasm), "--backend", "x64", "--cdylib", "-o", str(vp_so)])
+    assert call_cdylib_i32(vp_so, "read_sub", 8) == (0, 0x12345678)
+    rc_short, _ = call_cdylib_i32(vp_so, "read_sub", 12)
+    assert rc_short != 0, f"expected cold panic trap for short subslice (rem=4 < 8), got rc={rc_short}"
+
+
 def check_bb_only_self_assign(aot: str, conf: str, wgoose: str, tmp: Path) -> None:
     """Verify non-IL_BB_ONLY self-assignments promote dirty gp_cache/vcache entries before CF."""
     # 1. Scalar self_set & self_tee: keep 9 hotter loop locals ($p0..$p7, $i) live across the
@@ -1186,6 +1349,7 @@ def main() -> int:
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
         check_bb_only_self_assign(aot, conf, wgoose, tmp)
+        check_ubound_sib_movzx_and_vpair(aot, conf, tmp)
         check_scalar_fp_and_sse2_fill(aot, conf, tmp)
         check_baseline_vreg(aot, conf, tmp)
         check_fused_if_locals(aot, conf, tmp)
@@ -1201,7 +1365,7 @@ def main() -> int:
         check_byte_filter_fused(aot, conf, cli, tmp)
         check_gemm_and_heap(aot, conf, cli, tmp)
         check_ecs_and_dce_and_compress(aot, conf, cli, tmp)
-    print("x64 opt regressions passed (bb_only_self_assign, scalar_fp, sse2_fill, baseline_vreg, named calls, shared lookups, backward copies, compact initializers, switches, byte_hash, word_hash, fused_filter, gemm, heapsort, ecs, dce, compressed_elf)")
+    print("x64 opt regressions passed (bb_only_self_assign, ubound_sib_movzx_vpair, scalar_fp, sse2_fill, baseline_vreg, named calls, shared lookups, backward copies, compact initializers, switches, byte_hash, word_hash, fused_filter, gemm, heapsort, ecs, dce, compressed_elf)")
     return 0
 
 
