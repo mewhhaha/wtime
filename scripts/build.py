@@ -750,7 +750,7 @@ def build_all(stage: Path) -> int:
                     elif name == "wtime-aot":
                         check_jobs.append(lambda s=src: build_goose(goosew, s, ["--check"], parallel=True))
                     else:
-                        check_jobs.append(lambda n=name, s=src: build_linux_host(goosew, ["--check"], Path(s).name, memory_views=n in ("wtime-run", "wtime-goose"), parallel=n == "wtime-cli",
+                        check_jobs.append(lambda n=name, s=src: build_linux_host(goosew, ["--check"], Path(s).name, memory_views=n in ("wtime-run", "wtime-goose"), parallel=n in ("wtime-cli", "wtime-goose"),
                                  system_tls=args.system_tls and n == "wtime-run"))
             check_jobs.append(lambda: build_goose(goosew, "src/wtime_aot.goose", ["--check"], runner=True, system_tls=args.system_tls))
         with ThreadPoolExecutor(max_workers=max_workers) as pool:
@@ -878,7 +878,7 @@ def build_all(stage: Path) -> int:
                 build_host(goosew, ["--target", "wasm-direct", "--wasm-memory64",
                                  "--wasm-max-pages", str(host_pages), "--cache-dir", str(cache_dir),
                                  *(WASM_BIG_FLAGS if name == "wtime-run" else WASM_OPT_FLAGS), args.opt, "-o", str(host_wasm)], Path(src).name, linux=linux_x64, arm_store=arm_store,
-                                 memory_views=name in ("wtime-run", "wtime-goose") and linux_x64, parallel=linux_x64 and name == "wtime-cli",
+                                 memory_views=name in ("wtime-run", "wtime-goose") and linux_x64, parallel=linux_x64 and name in ("wtime-cli", "wtime-goose"),
                                  system_tls=args.system_tls and name == "wtime-run")
             elf_path = out_dir / f"{name}.host.elf"
             comp_fut = tls_host_fut if (args.system_tls and name == "wtime-run" and tls_host_fut is not None) else plain_host_fut
@@ -954,7 +954,7 @@ def build_all(stage: Path) -> int:
                 elf_path, rebuilt = host_futs[name].result()
             if name == "wtime-run" and args.system_tls:
                 shutil.copyfile(ROOT / "src/tls/LICENSE.roots", out_dir / "LICENSE.roots")
-            if name == "wtime-cli" and linux_x64:
+            if name in ("wtime-cli", "wtime-goose") and linux_x64:
                 # Replace a launcher from an older build without a gap.
                 cli_out = out_dir / name
                 if not cli_out.exists() or cli_out.is_symlink() or not cli_out.samefile(elf_path):

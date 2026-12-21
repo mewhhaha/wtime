@@ -320,7 +320,7 @@ fn host_cli_root(a: X64Asm&) {
     x64_add_ri(a, true, RSP, 32);
 }
 
-fn host_cli_options(a: X64Asm&) {
+fn host_cli_options(a: X64Asm&, allow_env: bool = false) {
     let done = x64_new_label(a);
     host_timestamp(a, CLOCK_ORIGIN);
     x64_mov_mr(a, true, R15, START_NS, RAX);
@@ -348,6 +348,11 @@ fn host_cli_options(a: X64Asm&) {
         x64_mov_mr(a,true,R15,ENV_KEYS,RDX);
         x64_mov_mi32(a,true,R15,ENV_COUNT,1);
         x64_bind(a,empty);
+    } else if allow_env {
+        x64_mov_mi32(a,true,R15,ENV_KEYS+8,42);
+        x64_lea_disp(a,RDX,R15,ENV_KEYS+8);
+        x64_mov_mr(a,true,R15,ENV_KEYS,RDX);
+        x64_mov_mi32(a,true,R15,ENV_COUNT,1);
     }
     x64_mov_mr(a, true, R15, ENVP, RAX);
     x64_xor_rr(a, false, RAX, RAX);

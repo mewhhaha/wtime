@@ -5,6 +5,7 @@ import os;
 import types.error;
 import types.features;
 import types.types;
+import types.parallel;
 import runtime.store;
 import runtime.exec;
 import runtime.backtrace;
@@ -57,13 +58,14 @@ struct Phases {
 }
 
 fn run_module(eng: wrt::Engine&, store: wrt::Store&, host: wgoose::Host&, raw: const u8[:], phases: Phases&, msg: u8[>..]&) {
-    let mod_id, ec, native = wgoose::compile_guest(eng,raw);
+    var native_img = wgoose::NativeImage {};
+    let mod_id, ec, native = wgoose::compile_guest(eng, raw, native_img);
     if !wtype::err_is_ok(ec) { wtype::format_error(msg, ec); return; }
     phases.compiled = clock_ns();
     let hosts = wgoose::goose_bind_module_imports(eng, mod_id, store, host);
     if hosts.kind == wtype::ErrorKind.Host { msg.append(hosts.msg); return; }
     if !wtype::err_is_ok(hosts) { wtype::format_error(msg, hosts); return; }
-    if native && wgoose::run_native(eng,store,host,raw,phases.compiled,phases.ready) { return; }
+    if native && wgoose::run_native(eng, store, host, raw, native_img, phases.compiled, phases.ready) { return; }
     let inst_id, ei = wrt::instantiate_module_with_host(eng, store, mod_id) { hk, hid =>
         wgoose::goose_dispatch(eng, store, host, hid)
     };
@@ -105,6 +107,7 @@ fn run_module(eng: wrt::Engine&, store: wrt::Store&, host: wgoose::Host&, raw: c
 }
 
 fn main() {
+    if wtype::dispatch_blob_worker(wgoose::compile_worker) { return; }
     let argv = args();
     var end = argv.len;
     for i in 1..argv.len { if argv[i] == "--" { end = i; break; } }

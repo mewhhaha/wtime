@@ -4457,6 +4457,7 @@ fn compile_x64_emit_all(
     sparse_host: bool,
     direct_cli: bool,
     store_host: bool,
+    direct_goose: bool,
     roles: const u8[:],
     vectors: const u32[:],
     segments: const i64[:],
@@ -4912,8 +4913,8 @@ fn compile_x64_emit_all(
     x64_mov_rr(a, true, R14, RSP);
     x64_add_ri(a, true, R14, 1024);      // globals at R14
     // The Store runner also imports the CLI reader, but its launcher passes
-    // explicit host grants. Only the standalone CLI takes bare guest args.
-    if direct_cli && !store_host { host_cli_options(a); } else { host_options(a); }
+    // explicit host grants. Only the standalone CLI and direct Goose host take bare guest args.
+    if (direct_cli && !store_host) || direct_goose { host_cli_options(a, direct_goose); } else { host_options(a); }
     if guards { x64_mov_mi32(a,true,R15,OWNER_CONTROL,0); }
     x64_require_isa(a,bad_isa);
     let command = if thread >= 0 { x64_view_worker(a,m,thread,worker,stack_ctx) } else { -1 };
@@ -5027,6 +5028,7 @@ fn compile_x64_after_imports(
     sparse_host: bool,
     direct_cli: bool,
     store_host: bool,
+    direct_goose: bool,
     roles: const u8[:],
     pblobs: const X64ParallelBlobs&? = null,
     session: StoreSession&? = null,
@@ -5052,7 +5054,7 @@ fn compile_x64_after_imports(
         if cdylib && (context_bytes as i64) > context_limit { return wtype::err_new(wtype::ErrorKind.ResourceLimit,"x64 library global area too large"); }
         return compile_x64_emit_all(a, m, cdylib, guards, embedding, library, pgo, out, direct_name, direct_code,
             spectre, debug_info, small, func_lbls, entry_lbl, worker, thread, exit_lbl, landing, stack_trap,
-            too_large, limit_trap, trap_lbl, traps, allocation, library_init, sparse_host, direct_cli, store_host,
+            too_large, limit_trap, trap_lbl, traps, allocation, library_init, sparse_host, direct_cli, store_host, direct_goose,
             roles, [], [], context_bytes, null, null, pblobs, session);
     }
 
@@ -5095,12 +5097,12 @@ fn compile_x64_after_imports(
         var debug = GuestDebug {};
         return compile_x64_emit_all(a, m, cdylib, guards, embedding, library, pgo, out, direct_name, direct_code,
             spectre, debug_info, small, func_lbls, entry_lbl, worker, thread, exit_lbl, landing, stack_trap,
-            too_large, limit_trap, trap_lbl, traps, allocation, library_init, sparse_host, direct_cli, store_host,
+            too_large, limit_trap, trap_lbl, traps, allocation, library_init, sparse_host, direct_cli, store_host, direct_goose,
             roles, vectors, segments, context_bytes, &heap, &debug);
     }
     return compile_x64_emit_all(a, m, cdylib, guards, embedding, library, pgo, out, direct_name, direct_code,
         spectre, debug_info, small, func_lbls, entry_lbl, worker, thread, exit_lbl, landing, stack_trap,
-        too_large, limit_trap, trap_lbl, traps, allocation, library_init, sparse_host, direct_cli, store_host,
+        too_large, limit_trap, trap_lbl, traps, allocation, library_init, sparse_host, direct_cli, store_host, direct_goose,
         roles, vectors, segments, context_bytes, &heap, null, pblobs, session);
 }
 
@@ -5237,7 +5239,7 @@ fn compile_x64_with_labels<Bind>(
             // After support libraries are not needed, compile_x64_after_imports directly.
         return compile_x64_after_imports(a, m, cdylib, guards, embedding, library, pgo, out, direct_name, direct_code,
             spectre, debug_info, small, func_lbls, entry_lbl, worker, thread, exit_lbl, landing, stack_trap,
-            too_large, limit_trap, trap_lbl, traps, allocation, library_init, false, false, false, [], pblobs, session);
+            too_large, limit_trap, trap_lbl, traps, allocation, library_init, false, false, false, false, [], pblobs, session);
     }
 
     var roles: u8[>..] = [];
@@ -5275,6 +5277,7 @@ fn compile_x64_with_labels<Bind>(
     var sparse_host = false;
     var direct_cli = a.platform_call >= 0;
     var store_host = false;
+    var has_preopen = false;
     for imp, i in m.imports {
         if imp.kind == wdec::ImportKindTag.Func || imp.kind == wdec::ImportKindTag.ExactFunc {
             if library {
@@ -5291,6 +5294,7 @@ fn compile_x64_with_labels<Bind>(
                 if name == "wt_store_enter" || name == "wt_cli_input" { sparse_host = true; }
                 if name == "wt_cli_input" { direct_cli = true; }
                 if name == "wt_store_enter" { store_host = true; }
+                if name == "wt_preopen" { has_preopen = true; }
             }
             var stub_lbl = Bind(a,m,imp,trap_lbl,library_init,func_lbls);
             if stub_lbl < 0 {
@@ -5316,7 +5320,8 @@ fn compile_x64_with_labels<Bind>(
         a.free_r14 = true;
     }
 
+    let direct_goose = store_host && !has_preopen;
     return compile_x64_after_imports(a, m, cdylib, guards, embedding, library, pgo, out, direct_name, direct_code,
         spectre, debug_info, small, func_lbls, entry_lbl, worker, thread, exit_lbl, landing, stack_trap,
-        too_large, limit_trap, trap_lbl, traps, allocation, library_init, sparse_host, direct_cli, store_host, roles, pblobs, session);
+        too_large, limit_trap, trap_lbl, traps, allocation, library_init, sparse_host, direct_cli, store_host, direct_goose, roles, pblobs, session);
 }
