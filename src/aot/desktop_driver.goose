@@ -218,8 +218,8 @@ fn finish(s: Toolchain&, o: const waot::Options&, cpu: const u8[:], opt: u8,
     var file: u8[>..] = [];
     arg(args,s.compiler);
     arg(args,"-std=c99");
-    if !wproc::WINDOWS { args.append("-fPIC\x00-pthread\x00"); }
-    args.append("-ffp-contract=off\x00-O");
+    if !wproc::WINDOWS { args.append("-fPIC\x00-pthread\x00-fno-math-errno\x00-fno-trapping-math\x00-fvisibility=hidden\x00"); }
+    args.append("-ffp-contract=off\x00-DWT_FP_CONTRACT_OFF\x00-O");
     args.push(opt);
     args.push(0);
     cpu_flag(cpu,args);

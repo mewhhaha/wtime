@@ -27,6 +27,35 @@ struct CSsaLabel {
     res_len: i64,
 }
 
+root struct CModInfo {
+    mem0_fixed: bool = false,
+    mem0_can_grow: bool = true,
+    global_written: bool[>..] = [],
+    global_const_ok: bool[>..] = [],
+    global_const_val: u64[>..] = [],
+    direct_fn: bool[>..] = [],
+}
+
+fn c_is_direct_sig(m: const wdec::Module&, bi: i64) -> bool {
+    let body = m.bodies[bi];
+    if body.insns_len >= 3000 { return false; }
+    let ft = m.subtypes[m.functions[bi]];
+    if ft.len1 > 6 || ft.len2 > 1 { return false; }
+    for j in ft.len1 {
+        if m.val_types[ft.start1 + j].kind == wtype::ValKind.V128 { return false; }
+    }
+    if ft.len2 == 1 && m.val_types[ft.start2].kind == wtype::ValKind.V128 { return false; }
+    return true;
+}
+
+fn c_direct_decl(out: u8[>..]&, m: const wdec::Module&, bi: i64, id: i64) {
+    let ft = m.subtypes[m.functions[bi]];
+    format(out, "static uint8_t body", id, "(Ctx *restrict ctx");
+    for j in ft.len1 { format(out, ",uint64_t lu", j); }
+    if ft.len2 == 1 { out.append(",uint64_t *restrict _ret"); }
+    out.push(')');
+}
+
 root struct CSsaBounds {
     mem0_min: u64 = 0,
     spectre: bool = false,
@@ -134,9 +163,15 @@ fn c_ssa_jump(
     sp: i64,
     ltypes: const u8[:],
     ret_is_v: const bool[:],
+    direct_sig: bool,
 ) {
     if level == 0 {
         let n = ret_is_v.len;
+        if direct_sig {
+            if n == 1 { format(out, "*_ret=su", sp - 1, "; "); }
+            out.append("return 0;");
+            return;
+        }
         for j in n {
             let src = sp - n + j;
             if ret_is_v[j] { format(out, "args[", j, "].v=sv", src, "; "); }
@@ -691,6 +726,9 @@ fn c_ssa_emit_insn(
     ip: i64,
     wide: bool,
     fast_mode: bool,
+    direct_sig: bool,
+    cmod: const CModInfo&,
+    ro_globals: const bool[:],
     local_is_v: const bool[:],
     ret_is_v: const bool[:],
     used_mems: const bool[:],
@@ -802,10 +840,14 @@ fn c_ssa_emit_insn(
             if level != 0 && !lbl.looped { format(code, "L", pfx, lbl.id, ": ;\n"); }
             labels.resize(level);
             if level == 0 {
-                for j in ft.len2 {
-                    let src = st.len - ft.len2 + j;
-                    if ret_is_v[j] { format(code, "    args[", j, "].v=sv", src, ";\n"); }
-                    else { format(code, "    args[", j, "].u=su", src, ";\n"); }
+                if direct_sig {
+                    if ft.len2 == 1 { format(code, "    *_ret=su", st.len - 1, ";\n"); }
+                } else {
+                    for j in ft.len2 {
+                        let src = st.len - ft.len2 + j;
+                        if ret_is_v[j] { format(code, "    args[", j, "].v=sv", src, ";\n"); }
+                        else { format(code, "    args[", j, "].u=su", src, ";\n"); }
+                    }
                 }
                 code.append("    return 0;\n");
             } else {
@@ -821,11 +863,11 @@ fn c_ssa_emit_insn(
             if op == 0x0d {
                 let _, _ = c_ssa_b_pop(st, b);
                 format(code, "    if (su", st.len, ") { ");
-                c_ssa_jump(code, labels[target], target, st.len, ltypes, ret_is_v);
+                c_ssa_jump(code, labels[target], target, st.len, ltypes, ret_is_v, direct_sig);
                 code.append(" }\n");
             } else {
                 code.append("    { ");
-                c_ssa_jump(code, labels[target], target, st.len, ltypes, ret_is_v);
+                c_ssa_jump(code, labels[target], target, st.len, ltypes, ret_is_v, direct_sig);
                 code.append(" }\n");
                 dead = true;
                 dead_depth = 0;
@@ -840,7 +882,7 @@ fn c_ssa_emit_insn(
                 else { code.append("    default: "); }
                 let distance = if i < count { m.u32_pool[ins.pool_start + i] } else { ins.b };
                 let target = level - (distance as i64);
-                c_ssa_jump(code, labels[target], target, st.len, ltypes, ret_is_v);
+                c_ssa_jump(code, labels[target], target, st.len, ltypes, ret_is_v, direct_sig);
                 code.push('\n');
             }
             code.append("    }\n");
@@ -848,7 +890,7 @@ fn c_ssa_emit_insn(
             dead_depth = 0;
         } else if op == 0x0f {
             code.append("    { ");
-            c_ssa_jump(code, labels[0], 0, st.len, ltypes, ret_is_v);
+            c_ssa_jump(code, labels[0], 0, st.len, ltypes, ret_is_v, direct_sig);
             code.append(" }\n");
             dead = true;
             dead_depth = 0;
@@ -870,24 +912,42 @@ fn c_ssa_emit_insn(
             }
             let cft = m.subtypes[ty];
             let base = st.len - cft.len1;
-            for j in cft.len1 {
-                let is_v = m.val_types[cft.start1 + j].kind == wtype::ValKind.V128;
-                if is_v { format(code, "    ca[", j, "].v=sv", base + j, ";\n"); }
-                else { format(code, "    ca[", j, "].u=su", base + j, ";\n"); }
-            }
-            c_ssa_b_resize(st, b, base);
-            code.append("    tr=");
-            if op == 0x10 { format(code, "f", ins.a); }
-            else { code.append("slots[a].run"); }
-            format(code, "(ctx,", if cft.len1 > 0 || cft.len2 > 0 { "ca" } else { "NULL" }, "); if (WT_UNLIKELY(tr)) return tr;\n");
-            if used_mems[0] { code.append("    n0=ctx->mem[0].len; WT_ASSUME_MEM0_MIN(n0);\n"); }
-            for j in cft.len2 {
-                let is_v = m.val_types[cft.start2 + j].kind == wtype::ValKind.V128;
-                let dst = st.len;
-                c_ssa_b_push(st, b, if is_v { 1 } else { 0 });
-                c_ssa_note_slot(is_v, dst, max_u, max_v);
-                if is_v { format(code, "    sv", dst, "=ca[", j, "].v;\n"); }
-                else { format(code, "    su", dst, "=ca[", j, "].u;\n"); }
+            let use_direct = op == 0x10 && (ins.a as i64) < cmod.direct_fn.len && cmod.direct_fn[ins.a];
+            if use_direct {
+                c_ssa_b_resize(st, b, base);
+                if cft.len2 == 1 {
+                    let dst = st.len;
+                    c_ssa_b_push(st, b, 0);
+                    c_ssa_note_slot(false, dst, max_u, max_v);
+                    format(code, "    { uint64_t _r=0; tr=body", ins.a, "(ctx");
+                    for j in cft.len1 { format(code, ",su", base + j); }
+                    format(code, ",&_r); if (WT_UNLIKELY(tr)) return tr; su", dst, "=_r; }\n");
+                } else {
+                    format(code, "    tr=body", ins.a, "(ctx");
+                    for j in cft.len1 { format(code, ",su", base + j); }
+                    code.append("); if (WT_UNLIKELY(tr)) return tr;\n");
+                }
+                if used_mems[0] && cmod.mem0_can_grow { code.append("    n0=ctx->mem[0].len; WT_ASSUME_MEM0_MIN(n0);\n"); }
+            } else {
+                for j in cft.len1 {
+                    let is_v = m.val_types[cft.start1 + j].kind == wtype::ValKind.V128;
+                    if is_v { format(code, "    ca[", j, "].v=sv", base + j, ";\n"); }
+                    else { format(code, "    ca[", j, "].u=su", base + j, ";\n"); }
+                }
+                c_ssa_b_resize(st, b, base);
+                code.append("    tr=");
+                if op == 0x10 { format(code, "f", ins.a); }
+                else { code.append("slots[a].run"); }
+                format(code, "(ctx,", if cft.len1 > 0 || cft.len2 > 0 { "ca" } else { "NULL" }, "); if (WT_UNLIKELY(tr)) return tr;\n");
+                if used_mems[0] && cmod.mem0_can_grow { code.append("    n0=ctx->mem[0].len; WT_ASSUME_MEM0_MIN(n0);\n"); }
+                for j in cft.len2 {
+                    let is_v = m.val_types[cft.start2 + j].kind == wtype::ValKind.V128;
+                    let dst = st.len;
+                    c_ssa_b_push(st, b, if is_v { 1 } else { 0 });
+                    c_ssa_note_slot(is_v, dst, max_u, max_v);
+                    if is_v { format(code, "    sv", dst, "=ca[", j, "].v;\n"); }
+                    else { format(code, "    su", dst, "=ca[", j, "].u;\n"); }
+                }
             }
         } else if op == 0x1a {
             let _, _ = c_ssa_b_pop(st, b);
@@ -941,7 +1001,11 @@ fn c_ssa_emit_insn(
             c_ssa_b_push(st, b, if is_v { 1 } else { 0 });
             c_ssa_note_slot(is_v, dst, max_u, max_v);
             if is_v { format(code, "    sv", dst, "=ctx->globals[", ins.a, "].v;\n"); }
-            else { format(code, "    su", dst, "=ctx->globals[", ins.a, "].u;\n"); }
+            else if (ins.a as i64) < cmod.global_const_ok.len && cmod.global_const_ok[ins.a] {
+                format(code, "    su", dst, "=", cmod.global_const_val[ins.a], "ULL;\n");
+            } else if (ins.a as i64) < ro_globals.len && ro_globals[ins.a] {
+                format(code, "    su", dst, "=rg", ins.a, ";\n");
+            } else { format(code, "    su", dst, "=ctx->globals[", ins.a, "].u;\n"); }
         } else if op == 0x24 {
             let is_v = m.globals[ins.a].ty.value.kind == wtype::ValKind.V128;
             let _, _ = c_ssa_b_pop(st, b);
@@ -980,7 +1044,9 @@ fn c_ssa_emit_insn(
             let dst = st.len - 1;
             b.st_c[dst] = -1;
             b.st_m[dst] = -1;
-            format(code, "    su", dst, "=", if wide { "" } else { "(uint32_t)" }, "grow(ctx,su", dst, "); n0=ctx->mem[0].len; WT_ASSUME_MEM0_MIN(n0);\n");
+            format(code, "    su", dst, "=", if wide { "" } else { "(uint32_t)" }, "grow(ctx,su", dst, ");");
+            if cmod.mem0_can_grow { code.append(" n0=ctx->mem[0].len; WT_ASSUME_MEM0_MIN(n0);"); }
+            code.push('\n');
         } else if op == 0x41 || op == 0x43 {
             let dst = st.len;
             let cv: i64 = if op == 0x41 { ins.a as i64 } else { -1 };
@@ -1011,20 +1077,26 @@ fn c_ssa_emit_insn(
             format(code, "    ctx->sizes[", ins.a, "]=0;\n");
         } else if op == 0xfc08 || op == 0xfc0a || op == 0xfc0b {
             let dst_m = if op == 0xfc08 { ins.b } else { ins.a };
-            let _, _ = c_ssa_b_pop(st, b);
+            let c_len, _ = c_ssa_b_pop(st, b);
             let s_len = st.len;
             let _, _ = c_ssa_b_pop(st, b);
             let s_src = st.len;
             let _, _ = c_ssa_b_pop(st, b);
             let s_dst = st.len;
-            format(code, "    n=su", s_len, "; b=su", s_src, "; p=range((Memory){m", dst_m, ",n", dst_m, ",1},su", s_dst, ",0,n); if (WT_UNLIKELY(!p)) return 2;\n");
-            if op == 0xfc08 {
-                format(code, "    if (WT_UNLIKELY(b>ctx->sizes[", ins.a, "] || n>ctx->sizes[", ins.a, "]-b)) return 2;\n",
-                    "    WT_SPEC_BARRIER(); memcpy(p,segments[", ins.a, "].bytes+b,n);\n");
-            } else if op == 0xfc0a {
-                format(code, "    q=range((Memory){m", ins.b, ",n", ins.b, ",1},b,0,n); if (WT_UNLIKELY(!q)) return 2; memmove(p,q,n);\n");
+            if op == 0xfc0a && !wide && c_len >= 0 && c_len <= 4096 {
+                format(code, "    a=(uint32_t)su", s_dst, "; b=(uint32_t)su", s_src,
+                    "; if (WT_UNLIKELY(a+", c_len, "ULL>n", dst_m, " || b+", c_len, "ULL>n", ins.b,
+                    ")) return 2; WT_SPEC_BARRIER(); memmove(m", dst_m, "+a,m", ins.b, "+b,", c_len, "ULL);\n");
             } else {
-                code.append("    memset(p,(int)b,n);\n");
+                format(code, "    n=su", s_len, "; b=su", s_src, "; p=range((Memory){m", dst_m, ",n", dst_m, ",1},su", s_dst, ",0,n); if (WT_UNLIKELY(!p)) return 2;\n");
+                if op == 0xfc08 {
+                    format(code, "    if (WT_UNLIKELY(b>ctx->sizes[", ins.a, "] || n>ctx->sizes[", ins.a, "]-b)) return 2;\n",
+                        "    WT_SPEC_BARRIER(); memcpy(p,segments[", ins.a, "].bytes+b,n);\n");
+                } else if op == 0xfc0a {
+                    format(code, "    q=range((Memory){m", ins.b, ",n", ins.b, ",1},b,0,n); if (WT_UNLIKELY(!q)) return 2; memmove(p,q,n);\n");
+                } else {
+                    code.append("    memset(p,(int)b,n);\n");
+                }
             }
         } else if (op >= 0xfd00 && op <= 0xfdff) || (op >= 0xfa00 && op <= 0xfa13) {
             if !c_ssa_simd(code, ins, st, b, max_u, max_v) { return c_instruction_error(op); }
@@ -1040,6 +1112,9 @@ fn c_ssa_emit_fast_loop(
     base_ip: i64,
     hr: const CHrPlan&,
     wide: bool,
+    direct_sig: bool,
+    cmod: const CModInfo&,
+    ro_globals: const bool[:],
     local_is_v: const bool[:],
     ret_is_v: const bool[:],
     used_mems: const bool[:],
@@ -1162,7 +1237,7 @@ fn c_ssa_emit_fast_loop(
             }
         }
         let e = c_ssa_emit_insn(
-            m, bi, ip, wide, true, local_is_v, ret_is_v, used_mems,
+            m, bi, ip, wide, true, direct_sig, cmod, ro_globals, local_is_v, ret_is_v, used_mems,
             ltypes, labels, st, b, max_u, max_v, fdead, fdead_depth, code
         );
         if !wtype::err_is_ok(e) { return e; }
@@ -1179,13 +1254,14 @@ fn c_ssa_emit_fast_loop(
     return wtype::err_ok();
 }
 
-fn c_function_ssa(m: const wdec::Module&, bi: i64, roles: const u8[:], spectre: bool, guard_variant: bool, out: u8[>..]&) -> wtype::Error {
+fn c_function_ssa(m: const wdec::Module&, bi: i64, roles: const u8[:], spectre: bool, guard_variant: bool, cmod: const CModInfo&, out: u8[>..]&) -> wtype::Error {
     let ft = m.subtypes[m.functions[bi]];
     let id = bi + (m.imported_funcs as i64);
     let body = m.bodies[bi];
     let last = body.insns_start + body.insns_len;
     let wide = m.memories.len > 0 && m.memories[0].index_type == wtype::IndexType.I64;
     let total_locals = ft.len1 + body.locals_len;
+    let direct_sig = id < cmod.direct_fn.len && cmod.direct_fn[id];
 
     var local_is_v: bool[>..] = [];
     local_is_v.resize(total_locals, false);
@@ -1217,6 +1293,8 @@ fn c_function_ssa(m: const wdec::Module&, bi: i64, roles: const u8[:], spectre: 
 
     var used_mems: bool[>..] = [];
     used_mems.resize(if m.memories.len > 0 { m.memories.len } else { 1 }, false);
+    var ro_globals: bool[>..] = [];
+    ro_globals.resize(m.globals.len, false);
     var has_calls = false;
     var max_call_arity: i64 = 0;
     for ip in body.insns_start..last {
@@ -1224,14 +1302,23 @@ fn c_function_ssa(m: const wdec::Module&, bi: i64, roles: const u8[:], spectre: 
         let op = ins.opcode;
         if op == 0x10 || op == 0x11 {
             has_calls = true;
-            var ty = ins.a;
-            if op == 0x10 {
-                let idx, _ = wdec::mod_func_type_idx(m, ins.a);
-                ty = idx;
+            let use_direct = op == 0x10 && (ins.a as i64) < cmod.direct_fn.len && cmod.direct_fn[ins.a];
+            if !use_direct {
+                var ty = ins.a;
+                if op == 0x10 {
+                    let idx, _ = wdec::mod_func_type_idx(m, ins.a);
+                    ty = idx;
+                }
+                let cft = m.subtypes[ty];
+                if cft.len1 > max_call_arity { max_call_arity = cft.len1; }
+                if cft.len2 > max_call_arity { max_call_arity = cft.len2; }
             }
-            let cft = m.subtypes[ty];
-            if cft.len1 > max_call_arity { max_call_arity = cft.len1; }
-            if cft.len2 > max_call_arity { max_call_arity = cft.len2; }
+        } else if op == 0x23 {
+            let gi = ins.a as i64;
+            if gi < cmod.global_written.len && !cmod.global_written[gi] && !cmod.global_const_ok[gi] &&
+                m.globals[gi].ty.value.kind != wtype::ValKind.V128 {
+                ro_globals[gi] = true;
+            }
         } else if (op >= 0x28 && op <= 0x3e) || (op >= 0xfd00 && op <= 0xfd0b) || (op >= 0xfd54 && op <= 0xfd5d) || op == 0xfc08 {
             if (ins.b as i64) < used_mems.len { used_mems[ins.b] = true; }
         } else if op == 0x3f || op == 0x40 || op == 0xfc0b {
@@ -1262,22 +1349,32 @@ fn c_function_ssa(m: const wdec::Module&, bi: i64, roles: const u8[:], spectre: 
             var hr = CHrPlan {};
             if chr_plan_loop(m, bi, ip, roles, hr, true) {
                 let fe = c_ssa_emit_fast_loop(
-                    m, bi, ip, hr, wide, local_is_v, ret_is_v, used_mems,
+                    m, bi, ip, hr, wide, direct_sig, cmod, ro_globals, local_is_v, ret_is_v, used_mems,
                     ltypes, labels, st, bounds, max_u, max_v, code
                 );
                 if !wtype::err_is_ok(fe) { return fe; }
             }
         }
         let emit_err = c_ssa_emit_insn(
-            m, bi, ip, wide, false, local_is_v, ret_is_v, used_mems,
+            m, bi, ip, wide, false, direct_sig, cmod, ro_globals, local_is_v, ret_is_v, used_mems,
             ltypes, labels, st, bounds, max_u, max_v, dead, dead_depth, code
         );
         if !wtype::err_is_ok(emit_err) { return emit_err; }
     }
 
     let bytes = (total_locals + (body.stack_peak as i64) + 1) * 16 + ((body.maximum_nesting as i64) + 2) * 8;
-    format(out, "static uint8_t body", id, "(Ctx *ctx,V *args) {\n");
-    out.append("    (void)ctx; (void)args;\n");
+    let need_room = has_calls || bytes > 512;
+    if direct_sig {
+        c_direct_decl(out, m, bi, id);
+        out.append(" {\n    (void)ctx;\n");
+        if ft.len2 == 1 { out.append("    (void)_ret;\n"); }
+    } else {
+        format(out, "static uint8_t body", id, "(Ctx *restrict ctx,V *restrict args) {\n");
+        out.append("    (void)ctx; (void)args;\n");
+    }
+    if need_room {
+        format(out, "    if (WT_UNLIKELY(!room(ctx,", bytes + 512, "))) return 8;\n");
+    }
     out.append("    uint64_t a=0,b=0,n=0; uint8_t tr=0,*p=NULL,*q=NULL; V v={0}; (void)a;(void)b;(void)n;(void)tr;(void)p;(void)q;(void)v;\n");
     if max_call_arity > 0 {
         format(out, "    V ca[", max_call_arity, "];\n");
@@ -1285,12 +1382,24 @@ fn c_function_ssa(m: const wdec::Module&, bi: i64, roles: const u8[:], spectre: 
     for mi in used_mems.len {
         if !used_mems[mi] { continue; }
         if mi == 0 {
-            out.append("    uint8_t *const m0=ctx->mem[0].base; size_t n0=ctx->mem[0].len; WT_ASSUME_MEM0_MIN(n0); (void)m0;(void)n0;\n");
+            if cmod.mem0_fixed {
+                out.append("    uint8_t *const restrict m0=ctx->mem[0].base; const size_t n0=WT_MEM0_MIN_BYTES; (void)m0;(void)n0;\n");
+            } else if !cmod.mem0_can_grow {
+                out.append("    uint8_t *const restrict m0=ctx->mem[0].base; const size_t n0=ctx->mem[0].len; WT_ASSUME_MEM0_MIN(n0); (void)m0;(void)n0;\n");
+            } else {
+                out.append("    uint8_t *const restrict m0=ctx->mem[0].base; size_t n0=ctx->mem[0].len; WT_ASSUME_MEM0_MIN(n0); (void)m0;(void)n0;\n");
+            }
         } else {
             format(out, "    uint8_t *const m", mi, "=ctx->mem[", mi, "].base; const size_t n", mi, "=ctx->mem[", mi, "].len; (void)m", mi, ";(void)n", mi, ";\n");
         }
     }
-    for i in total_locals {
+    for gi in ro_globals.len {
+        if ro_globals[gi] {
+            format(out, "    const uint64_t rg", gi, "=ctx->globals[", gi, "].u;\n");
+        }
+    }
+    let loc_start = if direct_sig { ft.len1 } else { 0 };
+    for i in loc_start..total_locals {
         if local_is_v[i] {
             format(out, "    wt_v128 lv", i, "=");
             if i < ft.len1 { format(out, "args[", i, "].v;\n"); }
@@ -1319,8 +1428,16 @@ fn c_function_ssa(m: const wdec::Module&, bi: i64, roles: const u8[:], spectre: 
     }
     out.append(code);
     out.append("    return 0;\n}\n");
-    format(out, if has_calls { "NOINLINE " } else { "" }, "uint8_t f", id, "(Ctx *ctx,V *args) {\n",
-        "    if (WT_UNLIKELY(!room(ctx,", bytes, "))) return 8;\n    return body", id, "(ctx,args);\n}\n");
+    format(out, if has_calls { "NOINLINE " } else { "" }, "uint8_t f", id, "(Ctx *ctx,V *args) {\n");
+    if direct_sig {
+        out.append("    (void)args;\n    return body");
+        format(out, id, "(ctx");
+        for j in ft.len1 { format(out, ",args[", j, "].u"); }
+        if ft.len2 == 1 { out.append(",&args[0].u"); }
+        out.append(");\n}\n");
+    } else {
+        format(out, "    return body", id, "(ctx,args);\n}\n");
+    }
     return wtype::err_ok();
 }
 
@@ -1330,7 +1447,7 @@ fn c_chunk_op(op: u16) -> bool {
     return op >= 0x1a && op != 0x25 && op != 0x26 && op != 0xfc10;
 }
 
-fn c_function(m: const wdec::Module&, bi: i64, roles: const u8[:], spectre: bool, isolated: bool, guard_variant: bool, out: u8[>..]&, chunks: u8[>..]&, header: u8[>..]&) -> wtype::Error {
+fn c_function(m: const wdec::Module&, bi: i64, roles: const u8[:], spectre: bool, isolated: bool, guard_variant: bool, cmod: const CModInfo&, out: u8[>..]&, chunks: u8[>..]&, header: u8[>..]&) -> wtype::Error {
     let body=m.bodies[bi];
     // Automatic Linux builds isolate large definitions in their own
     // translation units. Keep operands in typed slots there instead of
@@ -1338,7 +1455,7 @@ fn c_function(m: const wdec::Module&, bi: i64, roles: const u8[:], spectre: bool
     // Direct source exports retain their outlined helpers and headers.
     let slots = body.locals_len + m.subtypes[m.functions[bi]].len1 + (body.stack_peak as i64);
     if body.insns_len < 3000 || (isolated && body.insns_len < 65536 && slots <= 8192) {
-        return c_function_ssa(m, bi, roles, spectre, guard_variant, out);
+        return c_function_ssa(m, bi, roles, spectre, guard_variant, cmod, out);
     }
     let ft=m.subtypes[m.functions[bi]];
     let id=bi+(m.imported_funcs as i64);

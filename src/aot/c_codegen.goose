@@ -87,38 +87,46 @@ fn c_initialization(m: const wdec::Module&, rt: u8[>..]&, out: u8[>..]&) -> bool
 }
 
 fn c_metadata(m: const wdec::Module&, roles: const u8[:], slots: const u32[:], rt: u8[>..]&, out: u8[>..]&) -> bool {
-    rt.append("#include \"types.h\"\nstatic const char *const messages[]={\n");
-    for message in LIBRARY_TRAPS { format(rt,"    \"",message,"\",\n"); }
-    rt.append("};\nstatic const uint8_t roles[NM]={0");
-    for i in 1..roles.len { format(rt,",",roles[i]); }
-    rt.append("};\nstatic const uint64_t limits[NM]={0");
-    for i in 1..roles.len { format(rt,",",m.memories[i].limits.max*65536,"ULL"); }
-    rt.append("};\nconst Slot slots[WT_SLOTS+1]={\n");
+    rt.append("#include \"types.h\"\nstatic const char *trap_text(uint8_t code) {\n    switch (code) {\n");
+    for message,i in LIBRARY_TRAPS { format(rt,"    case ",i+1,": return \"",message,"\";\n"); }
+    rt.append("    default: return NULL;\n    }\n}\n");
+    if roles.len > 1 {
+        rt.append("static const uint8_t roles[NM]={0");
+        for i in 1..roles.len { format(rt,",",roles[i]); }
+        rt.append("};\nstatic const uint64_t limits[NM]={0");
+        for i in 1..roles.len { format(rt,",",m.memories[i].limits.max*65536,"ULL"); }
+        rt.append("};\n");
+    }
+    rt.append("const Slot slots[WT_SLOTS+1]={\n");
     for entry,i in slots {
         if entry==0 { continue; }
         let idx,_=wdec::mod_func_type_idx(m,entry-1);
         format(rt,"    [",i,"]={f",entry-1,",",idx,",",library_worker_width(m,entry),",",entry,"},\n");
     }
-    rt.append("    [WT_SLOTS]={0}};\nstatic const Import imports[NIMP+1]={\n");
-    for imp,i in m.imports {
-        let module=wdec::mod_slice(m,imp.module_span);
-        let field=wdec::mod_slice(m,imp.name_span);
-        rt.append("    {");
-        c_name(rt,module);
-        rt.push(',');
-        c_name(rt,field);
-        rt.append("},\n");
-        let ft=m.subtypes[imp.type_idx];
-        let token=ft.len1>0 && m.val_types[ft.start1].kind==wtype::ValKind.Ref;
-        if callback_mismatch(m,imp).len!=0 { return false; }
-        let narrow=ft.len2>0 && library_narrow(m.val_types[ft.start2].kind);
-        let par=module=="squid:par" && field=="dispatch";
-        format(out,"uint8_t f",i,"(Ctx *ctx,V *a) {\n    return host_call(ctx,",i,",",
-            if token { "a[0].u" } else { "0" },",",
-            if ft.len1==2 { "a[1].u" } else if ft.len1==1 && !token { "a[0].u" } else { "0" },",",
-            if ft.len2==1 { "a" } else { "NULL" },",",if narrow { "1" } else { "0" },",",if par { "1" } else { "0" },");\n}\n");
+    rt.append("    [WT_SLOTS]={0}};\n");
+    if m.imports.len > 0 {
+        rt.append("static const Import imports[NIMP+1]={\n");
+        for imp,i in m.imports {
+            let module=wdec::mod_slice(m,imp.module_span);
+            let field=wdec::mod_slice(m,imp.name_span);
+            rt.append("    {");
+            c_name(rt,module);
+            rt.push(',');
+            c_name(rt,field);
+            rt.append("},\n");
+            let ft=m.subtypes[imp.type_idx];
+            let token=ft.len1>0 && m.val_types[ft.start1].kind==wtype::ValKind.Ref;
+            if callback_mismatch(m,imp).len!=0 { return false; }
+            let narrow=ft.len2>0 && library_narrow(m.val_types[ft.start2].kind);
+            let par=module=="squid:par" && field=="dispatch";
+            format(out,"uint8_t f",i,"(Ctx *ctx,V *a) {\n    return host_call(ctx,",i,",",
+                if token { "a[0].u" } else { "0" },",",
+                if ft.len1==2 { "a[1].u" } else if ft.len1==1 && !token { "a[0].u" } else { "0" },",",
+                if ft.len2==1 { "a" } else { "NULL" },",",if narrow { "1" } else { "0" },",",if par { "1" } else { "0" },");\n}\n");
+        }
+        rt.append("    {{0},{0}}};\n");
     }
-    rt.append("    {{0},{0}}};\nstatic const Export exports[]={\n");
+    rt.append("static const Export exports[]={\n");
     for ex in m.exports {
         if ex.kind!=wtype::ExternalKind.Func { continue; }
         let idx,_=wdec::mod_func_type_idx(m,ex.index);
@@ -131,26 +139,34 @@ fn c_metadata(m: const wdec::Module&, roles: const u8[:], slots: const u32[:], r
         c_name(rt,wdec::mod_slice(m,ex.name));
         format(rt,",f",ex.index,",",if narrow { "1" } else { "0" },",",ft.len2,"},\n");
     }
-    rt.append("    {{0},0,0,0}};\nstatic const Global globals[]={\n");
-    for ex in m.exports {
-        if ex.kind!=wtype::ExternalKind.Global { continue; }
-        let ty=m.globals[ex.index].ty;
-        let k=ty.value.kind;
-        let kind=if k==wtype::ValKind.I32 { 0 } else if k==wtype::ValKind.I64 { 1 }
-            else if k==wtype::ValKind.F32 { 2 } else if k==wtype::ValKind.F64 { 3 } else { 4 };
-        rt.append("    {");
-        c_name(rt,wdec::mod_slice(m,ex.name));
-        format(rt,",",ex.index,",",kind,",",if ty.mutable { 1 } else { 0 },"},\n");
-    }
     rt.append("    {{0},0,0,0}};\n");
+    var ng_exp: i64 = 0;
+    for ex in m.exports {
+        if ex.kind==wtype::ExternalKind.Global { ng_exp += 1; }
+    }
+    format(rt,"#define NG_EXP ",ng_exp,"\n");
+    if ng_exp > 0 {
+        rt.append("static const Global globals[]={\n");
+        for ex in m.exports {
+            if ex.kind!=wtype::ExternalKind.Global { continue; }
+            let ty=m.globals[ex.index].ty;
+            let k=ty.value.kind;
+            let kind=if k==wtype::ValKind.I32 { 0 } else if k==wtype::ValKind.I64 { 1 }
+                else if k==wtype::ValKind.F32 { 2 } else if k==wtype::ValKind.F64 { 3 } else { 4 };
+            rt.append("    {");
+            c_name(rt,wdec::mod_slice(m,ex.name));
+            format(rt,",",ex.index,",",kind,",",if ty.mutable { 1 } else { 0 },"},\n");
+        }
+        rt.append("    {{0},0,0,0}};\n");
+    }
     var funcs: i64[>..]=[];
     for i in wdec::mod_total_funcs(m) { funcs.push(i); }
     let names: const u8[:][3]=["wtime:allocate","wtime:reset","wtime:finish_invocation"];
-    let labels: const u8[:][3]=["allocate","reset","finish"];
+    let macros: const u8[:][3]=["WT_ALLOCATE_FN","WT_RESET_FN","WT_FINISH_FN"];
     for name,i in names {
         let target=library_fixed_target(m,funcs,name,i!=2);
-        format(rt,"static const Fn ",labels[i],"_fn=");
-        if target<0 { rt.append("NULL;\n"); } else { format(rt,"f",target,";\n"); }
+        format(rt,"#define ",macros[i]," ");
+        if target<0 { rt.append("((Fn)0)\n"); } else { format(rt,"f",target,"\n"); }
     }
     return true;
 }
@@ -257,13 +273,38 @@ fn compile_c99(m: const wdec::Module&, dir: const u8[:], guards: bool, spectre: 
     var chunks: u8[>..]=[];
     var header: u8[>..]=[];
     var has_simd = false;
+    var has_mem_grow = false;
+    var global_written: bool[>..] = [];
+    global_written.resize(m.globals.len, false);
     for ins in m.insns {
-        if (ins.opcode>=0xfd00 && ins.opcode<=0xfdff) || (ins.opcode>=0xfa00 && ins.opcode<=0xfa13) {
-            has_simd = true;
-            break;
+        let op = ins.opcode;
+        if (op>=0xfd00 && op<=0xfdff) || (op>=0xfa00 && op<=0xfa13) { has_simd = true; }
+        else if op == 0x40 { has_mem_grow = true; }
+        else if op == 0x24 && (ins.a as i64) < global_written.len { global_written[ins.a] = true; }
+    }
+    var global_exported: bool[>..] = [];
+    global_exported.resize(m.globals.len, false);
+    for ex in m.exports {
+        if ex.kind == wtype::ExternalKind.Global && (ex.index as i64) < global_exported.len {
+            global_exported[ex.index] = true;
+        }
+    }
+    var global_const_ok: bool[>..] = [];
+    var global_const_val: u64[>..] = [];
+    global_const_ok.resize(m.globals.len, false);
+    global_const_val.resize(m.globals.len, 0);
+    for g,gi in m.globals {
+        if !global_written[gi] && !global_exported[gi] && g.ty.value.kind != wtype::ValKind.V128 {
+            let v,ok = c_constant(m,g.init);
+            if ok {
+                global_const_ok[gi] = true;
+                global_const_val[gi] = v;
+            }
         }
     }
     let mem0_is64 = m.memories.len > 0 && m.memories[0].index_type == wtype::IndexType.I64;
+    let mem0_fixed = m.memories.len > 0 && m.memories[0].limits.has_max && m.memories[0].limits.min == m.memories[0].limits.max;
+    let mem0_can_grow = !mem0_fixed && has_mem_grow;
     let mem0_min_bytes: u64 = if minimum <= 0xFFFFFFFFFFFF { minimum * 65536 } else { 0xFFFFFFFFFFFFFFFF };
     let use_guard_pages = guards && !mem0_is64 && !spectre && m.memories.len > 0;
     if spectre { header.append("#define WT_SPECTRE_MITIGATIONS 1\n"); }
@@ -284,6 +325,33 @@ fn compile_c99(m: const wdec::Module&, dir: const u8[:], guards: bool, spectre: 
     for i in wdec::mod_total_funcs(m) { format(types,"PRIVATE uint8_t f",i,"(Ctx *,V *);\n"); }
     types.append("#endif\n");
     code.append("#include \"types.h\"\n");
+    // Determine whether all bodies stay in sc0.c so internal scalar calls
+    // can invoke static direct-argument helpers without V ca[] marshaling.
+    var max_body_insns: i64 = 0;
+    for bd in m.bodies {
+        if bd.insns_len > max_body_insns { max_body_insns = bd.insns_len; }
+    }
+    let single_unit = !split || (m.insns.len < 16384 && max_body_insns < 3000);
+    var cmod = CModInfo {
+        mem0_fixed: mem0_fixed,
+        mem0_can_grow: mem0_can_grow,
+        ..
+    };
+    cmod.global_written.append(global_written);
+    cmod.global_const_ok.append(global_const_ok);
+    cmod.global_const_val.append(global_const_val);
+    let total_funcs = wdec::mod_total_funcs(m);
+    cmod.direct_fn.resize(total_funcs, false);
+    if single_unit {
+        for bi in m.bodies.len {
+            let id = bi + (m.imported_funcs as i64);
+            if c_is_direct_sig(m, bi) {
+                cmod.direct_fn[id] = true;
+                c_direct_decl(code, m, bi, id);
+                code.append(";\n");
+            }
+        }
+    }
     if !c_metadata(m,roles,slots,rt,code) { return c_error("unsupported C import signature"); }
     if !c_initialization(m,rt,code) { return c_error("unsupported C constant expression"); }
     rt.append(C_EXPORTS);
@@ -309,7 +377,7 @@ fn compile_c99(m: const wdec::Module&, dir: const u8[:], guards: bool, spectre: 
         let begin=code.len;
         // Source exports allow guard pages to be selected by the C compiler.
         // Cached builds already know when only the checked path is possible.
-        let e=c_function(m,i,roles,spectre,split && adaptive,!split || use_guard_pages,code,chunks,frame);
+        let e=c_function(m,i,roles,spectre,split && adaptive,!split || use_guard_pages,cmod,code,chunks,frame);
         if !wtype::err_is_ok(e) { return e; }
         // Large functions can dominate a worker's optimizer time.
         // Schedule them independently of adjacent smaller definitions.
