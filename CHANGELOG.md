@@ -4,6 +4,26 @@ All notable changes to `wtime` are documented in this file.
 
 ## Unreleased
 
+## [0.18.23] - 2026-12-21
+
+### Performance
+
+- Replace the x86-64 `--baseline` pure hardware-stack fallback with a
+  single-pass virtual-stack path (`vs_init` forward scan with top-5 callee-saved
+  scalar local pinning, standalone register-ABI direct calls, streaming
+  `guard_funcs` cold stubs, `v128` slice scalarization, and raw byte-level
+  parallel DCE/ICF) while keeping default (non-baseline) x86-64 output
+  bit-identical (`1.90×`–`6.61×` faster across the six AOT kernels, `2.65×`
+  faster self-hosted `wtime-aot` runtime, `-44.5%` to `-47.5%` binary size, and
+  `~15%` lower compile CPU than default).
+
+### Testing
+
+- Add `check_baseline_vreg` to `scripts/check_x64_opt_regressions.py` covering
+  sequential and parallel `--baseline` parity across `--guard-pages`,
+  `--opt-size`, `--target-cpu x86-64-v2`, `--spectre-mitigations`,
+  `guard_funcs`, `v128` slices, ICF/DCE, and `try_table` exception fallback.
+
 ## [0.18.22] - 2026-12-21
 
 ### Performance
