@@ -822,6 +822,104 @@ def check_scalar_fp_and_sse2_fill(aot: str, conf: str, tmp: Path) -> None:
         run([str(exe)])
 
 
+def check_baseline_vreg(aot: str, conf: str, tmp: Path) -> None:
+    """Verify fast single-pass virtual-stack --baseline across sequential, parallel, guard-funcs, v128 slices, ICF/DCE, and EH fallback."""
+    # 1. Sequential (< 64 KiB) and parallel (>= 64 KiB via custom section) parity with default mode,
+    #    covering register-ABI direct calls, callee-saved locals, guard_funcs (cold path off & on),
+    #    v128 i64x2 slice scalarization, identical bodies (ICF), dead bodies (DCE), call_indirect,
+    #    memory.fill/copy/grow, and --opt-size / --target-cpu x86-64-v2 / --spectre-mitigations / --guard-pages.
+    helper_clones = "\n".join(
+        f"      (func $dup{k} (param $x i64) (result i64) (i64.add (i64.mul (local.get $x) (i64.const 3)) (i64.const 7)))"
+        for k in range(16)
+    )
+    wat = f"""(module
+      (memory (export "memory") 1 4)
+      (global $guard (mut i64) (i64.const 0))
+      (type $uop (func (param i64) (result i64)))
+      (table 2 funcref)
+      (elem (i32.const 0) $dup0 $dup1)
+      (func $id_guard (param $p i64) (param $n i64) (result i64)
+        (local $g i64)
+        (block (loop (local.set $g (global.get $guard))
+          (loop (br_if 2 (i64.eqz (local.get $g)))
+            (i64.store (i32.const 4096) (i64.add (local.get $p) (local.get $n))) (br 2))))
+        (local.get $p))
+      (func $dead_body (param $x i64) (result i64)
+        (i64.xor (local.get $x) (i64.const 0x12345678)))
+{helper_clones}
+      (func $sum_slice (param $base i64) (param $len i64) (result i64)
+        (local $sl v128) (local $i i64) (local $acc i64) (local $p i64)
+        (local.set $sl (i64x2.replace_lane 1 (i64x2.splat (local.get $base)) (local.get $len)))
+        (block $done (loop $lp
+          (br_if $done (i64.ge_u (local.get $i) (i64x2.extract_lane 1 (local.get $sl))))
+          (local.set $p (call $id_guard (i64.add (i64x2.extract_lane 0 (local.get $sl)) (local.get $i)) (i64.const 1)))
+          (local.set $acc (i64.add (local.get $acc)
+            (i64.extend_i32_u (i32.load8_u (i32.wrap_i64 (local.get $p))))))
+          (local.set $i (i64.add (local.get $i) (i64.const 1)))
+          (br $lp)))
+        (i64.add (local.get $acc)
+          (i64.add (call $dup0 (local.get $len))
+            (call_indirect (type $uop) (local.get $len) (i32.const 1)))))
+      (func (export "_start")
+        (memory.fill (i32.const 64) (i32.const 5) (i32.const 128))
+        (memory.copy (i32.const 256) (i32.const 64) (i32.const 128))
+        (if (i32.ne (memory.grow (i32.const 1)) (i32.const 1)) (then (unreachable)))
+        (global.set $guard (i64.const 0))
+        ;; 128 * 5 = 640; dup0(128) = 391; dup1(128) = 391 => 1422
+        (if (i64.ne (call $sum_slice (i64.const 256) (i64.const 128)) (i64.const 1422)) (then (unreachable)))
+        (if (i64.ne (i64.load (i32.const 4096)) (i64.const 0)) (then (unreachable)))
+        (global.set $guard (i64.const 1))
+        (if (i64.ne (call $sum_slice (i64.const 256) (i64.const 128)) (i64.const 1422)) (then (unreachable)))
+        (if (i64.ne (i64.load (i32.const 4096)) (i64.const 384)) (then (unreachable)))))"""
+    seq_wasm = encode(conf, tmp, "baseline-vreg-seq", wat)
+    # Append a 70 KiB custom section ("pad") to exercise try_compile_x64_parallel (>= 64 KiB, >= 16 bodies).
+    pad_name = b"pad"
+    pad_payload = bytes([len(pad_name)]) + pad_name + b"\x00" * 70000
+    n = len(pad_payload)
+    leb = bytearray()
+    while True:
+        b = n & 0x7F
+        n >>= 7
+        if n:
+            leb.append(b | 0x80)
+        else:
+            leb.append(b)
+            break
+    par_wasm = tmp / "baseline-vreg-par.wasm"
+    par_wasm.write_bytes(seq_wasm.read_bytes() + b"\x00" + bytes(leb) + pad_payload)
+
+    for label, wasm in (("seq", seq_wasm), ("par", par_wasm)):
+        for extra, tag in (
+            (["--baseline"], "base"),
+            (["--baseline", "--guard-pages"], "base-gp"),
+            (["--baseline", "--opt-size"], "base-small"),
+            (["--baseline", "--target-cpu", "x86-64-v2"], "base-v2"),
+            (["--baseline", "--spectre-mitigations"], "base-spectre"),
+            ([], "opt"),
+        ):
+            exe = tmp / f"baseline-vreg-{label}-{tag}.elf"
+            run([aot, str(wasm), "--backend", "x64", *extra, "-o", str(exe)])
+            run([str(exe)])
+
+    # 2. Exception-handling module still compiles and runs cleanly under --baseline fallback.
+    eh_wasm = encode(conf, tmp, "baseline-eh", """(module
+      (tag $e (param i32))
+      (func $boom (param $x i32) (result i32)
+        (if (i32.eq (local.get $x) (i32.const 7)) (then (throw $e (i32.const 42))))
+        (i32.add (local.get $x) (i32.const 1)))
+      (func (export "_start")
+        (local $r i32)
+        (local.set $r
+          (block $catch (result i32)
+            (try_table (result i32) (catch $e $catch)
+              (call $boom (i32.const 7)))))
+        (if (i32.ne (local.get $r) (i32.const 42)) (then (unreachable)))
+        (if (i32.ne (call $boom (i32.const 5)) (i32.const 6)) (then (unreachable)))))""")
+    eh_exe = tmp / "baseline-eh.elf"
+    run([aot, str(eh_wasm), "--backend", "x64", "--baseline", "-o", str(eh_exe)])
+    run([str(eh_exe)])
+
+
 def main() -> int:
     build_dir = ROOT / "build"
     if len(sys.argv) > 1:
@@ -832,6 +930,7 @@ def main() -> int:
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
         check_scalar_fp_and_sse2_fill(aot, conf, tmp)
+        check_baseline_vreg(aot, conf, tmp)
         check_fused_if_locals(aot, conf, tmp)
         check_cold_call_args(aot, conf, tmp)
         check_named_calls(aot, conf, tmp)
@@ -844,7 +943,7 @@ def main() -> int:
         check_byte_filter_fused(aot, conf, cli, tmp)
         check_gemm_and_heap(aot, conf, cli, tmp)
         check_ecs_and_dce_and_compress(aot, conf, cli, tmp)
-    print("x64 opt regressions passed (scalar_fp, sse2_fill, named calls, shared lookups, backward copies, compact initializers, switches, byte_hash, word_hash, fused_filter, gemm, heapsort, ecs, dce, compressed_elf)")
+    print("x64 opt regressions passed (scalar_fp, sse2_fill, baseline_vreg, named calls, shared lookups, backward copies, compact initializers, switches, byte_hash, word_hash, fused_filter, gemm, heapsort, ecs, dce, compressed_elf)")
     return 0
 
 
