@@ -3392,7 +3392,8 @@ fn vs_init(
             let pinned_only = (vs.local_reg[i] >= 0 || vs.vlocal_reg[i] >= 0 || vs.flocal_reg[i] >= 0)
                 && is_spill[i] == 0
                 && !(i < nparams && vs.param_needs_home[i]);
-            dweights[i] = if pinned_only { 0 } else { weights[i] + 1 };
+            // Reserve short stack displacements for locals that need reloads.
+            dweights[i] = if pinned_only || use_count[i] == 0 || vs.local_forward[i] { 0 } else { weights[i] + 1 };
         }
         vs_sort_by_weight(order, dweights);
         vs.local_disp.resize(total_locs, 0);
@@ -8269,6 +8270,11 @@ fn vs_store_disp_idx(a: X64Asm&, vs: X64VState&, offsets: const i32[:], idx_v: V
         let gbase = if a.free_r13_r14 { R15 } else { R14 };
         let disp = (if a.free_r13_r14 { 1024 } else { 0 }) + ((ins.a as i64) * 8) as! i32;
         if op == 0x23 {
+            // An unused local snapshot of a scalar global has no side effects.
+            if ip + 1 < ins_end && m.insns[ip + 1].opcode == 0x21 &&
+                (vs_insn_live(vs, ip + 1) & IL_DEAD_DEF) != 0 {
+                return true, ip + 2;
+            }
             let gt, gok = wdec::mod_global_type(m, ins.a);
             let is_i32_g = gok && gt.value.kind == wtype::ValKind.I32;
             let pr, plid, ptee = vs_peek_pinned_dest(vs, m, ip + 1, ins_end, offsets);
