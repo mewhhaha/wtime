@@ -1435,6 +1435,88 @@ def check_bb_only_self_assign(aot: str, conf: str, wgoose: str, tmp: Path) -> No
         run([str(exe)])
 
 
+def check_memory64_probe_and_r14(aot: str, conf: str, tmp: Path) -> None:
+    """Exercise memory64 probe loop unrolling, loop_tail deduplicated exit outlining,
+    IL_NOOP_GLOBAL per-region reuse, IL_BLOCK_RES void-block promotion, free_r14,
+    allow_vol_rdi_r11 + 12-byte memory.copy under 3 GP scratch regs, dom_active bounds,
+    and single-def constant local propagation."""
+    wat = """(module
+      (memory (export "memory") i64 1 2)
+      (global $sp (mut i64) (i64.const 4096))
+      (func $bump (param i64) (result i64)
+        (global.set $sp (i64.add (global.get $sp) (local.get 0)))
+        (global.get $sp))
+      (func $probe_bench (param $len i64) (param $iters i64) (result i64)
+        (local $save i64) (local $res i64) (local $i i64) (local $sum i64)
+        (local $key i64) (local $mask i64) (local $idx i64) (local $base i64)
+        (local $slot i64) (local $skey i64) (local $sprop i32) (local $lim i64)
+        ;; 1. Reuse $save across a real call (must NOT eliminate) AND a call-free region (eliminated).
+        (local.set $save (global.get $sp))
+        (drop (call $bump (i64.const 16)))
+        (global.set $sp (local.get $save))
+        ;; 2. Exercise 12-byte constant-length memory.copy with high register pressure (RDI+R11 pinned).
+        (i64.store (i64.const 0) (i64.const 0x0102030405060708))
+        (i32.store (i64.const 8) (i32.const 77))
+        (memory.copy (i64.const 128) (i64.const 0) (i64.const 12))
+        (if (i64.ne (i64.load (i64.const 128)) (i64.const 0x0102030405060708)) (then (unreachable)))
+        (if (i32.ne (i32.load (i64.const 136)) (i32.const 77)) (then (unreachable)))
+        ;; Populate a 4-slot table at offset 256: slots 0..2 occupied, slot 3 empty (-1)
+        (i64.store (i64.const 256) (i64.const 10)) (i32.store (i64.const 264) (i32.const 100))
+        (i64.store (i64.const 268) (i64.const 20)) (i32.store (i64.const 276) (i32.const 200))
+        (i64.store (i64.const 280) (i64.const 30)) (i32.store (i64.const 288) (i32.const 300))
+        (i64.store (i64.const 292) (i64.const 0))  (i32.store (i64.const 300) (i32.const -1))
+        (local.set $lim (i64.const 8))
+        (local.set $base (i64.const 256))
+        (local.set $i (i64.const 0))
+        (local.set $sum (i64.const 0))
+        (block $outer_done
+          (loop $outer
+            (br_if $outer_done (i64.ge_s (local.get $i) (local.get $iters)))
+            (local.set $key (i64.mul (i64.add (i64.rem_s (local.get $i) (i64.const 4)) (i64.const 1)) (i64.const 10)))
+            (block $get_done
+              (local.set $save (global.get $sp))
+              (block $non_empty
+                (br_if $non_empty (i64.ne (local.get $len) (i64.const 0)))
+                (local.set $res (i64.const -1))
+                (global.set $sp (local.get $save))
+                (br $get_done))
+              (local.set $mask (i64.sub (local.get $len) (i64.const 1)))
+              (local.set $idx (i64.and (local.get $i) (local.get $mask)))
+              (loop $probe
+                (local.set $slot (i64.add (local.get $base) (i64.mul (local.get $idx) (i64.const 12))))
+                (local.set $skey (i64.load (local.get $slot)))
+                (local.set $sprop (i32.load offset=8 (local.get $slot)))
+                (block $not_empty
+                  (br_if $not_empty (i32.ge_s (local.get $sprop) (i32.const 0)))
+                  (local.set $res (i64.const -1))
+                  (global.set $sp (local.get $save))
+                  (br $get_done))
+                (block $not_hit
+                  (br_if $not_hit (i64.ne (local.get $skey) (local.get $key)))
+                  (local.set $res (i64.extend_i32_s (local.get $sprop)))
+                  (global.set $sp (local.get $save))
+                  (br $get_done))
+                (local.set $idx (i64.and (i64.add (local.get $idx) (i64.const 1)) (local.get $mask)))
+                (br $probe))
+              (unreachable))
+            (local.set $sum (i64.add (local.get $sum) (local.get $res)))
+            (local.set $i (i64.add (local.get $i) (i64.const 1)))
+            (br $outer)))
+        ;; Verify $sp was restored to 4096 and $lim constant survived.
+        (if (i64.ne (global.get $sp) (i64.const 4096)) (then (unreachable)))
+        (i64.add (local.get $sum) (local.get $lim)))
+      (func (export "_start")
+        ;; iters=8, keys=[10,20,30,40,10,20,30,40] -> res=[100,200,300,-1,100,200,300,-1] -> sum=1198 + lim(8) = 1206
+        (if (i64.ne (call $probe_bench (i64.const 4) (i64.const 8)) (i64.const 1206)) (then (unreachable)))
+        ;; empty len=0 -> 3 * -1 + 8 = 5
+        (if (i64.ne (call $probe_bench (i64.const 0) (i64.const 3)) (i64.const 5)) (then (unreachable)))))"""
+    wasm = encode(conf, tmp, "memory64-probe-r14", wat)
+    for extra, tag in (([], "elf"), (["--baseline"], "base")):
+        exe = tmp / f"memory64-probe-r14-{tag}.elf"
+        run([aot, str(wasm), "--backend", "x64", *extra, "-o", str(exe)])
+        run([str(exe)])
+
+
 def main() -> int:
     build_dir = ROOT / "build"
     if len(sys.argv) > 1:
@@ -1445,6 +1527,7 @@ def main() -> int:
     wgoose = str(build_dir / "wtime-goose")
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
+        check_memory64_probe_and_r14(aot, conf, tmp)
         check_bb_only_self_assign(aot, conf, wgoose, tmp)
         check_ubound_sib_movzx_and_vpair(aot, conf, tmp)
         check_scalar_fp_and_sse2_fill(aot, conf, tmp)
@@ -1462,7 +1545,7 @@ def main() -> int:
         check_byte_filter_fused(aot, conf, cli, tmp)
         check_gemm_and_heap(aot, conf, cli, tmp)
         check_ecs_and_dce_and_compress(aot, conf, cli, tmp)
-    print("x64 opt regressions passed (bb_only_self_assign, ubound_sib_movzx_vpair, scalar_fp, sse2_fill, baseline_vreg, named calls, shared lookups, backward copies, compact initializers, switches, byte_hash, word_hash, fused_filter, gemm, heapsort, ecs, dce, compressed_elf)")
+    print("x64 opt regressions passed (memory64_probe_r14, bb_only_self_assign, ubound_sib_movzx_vpair, scalar_fp, sse2_fill, baseline_vreg, named calls, shared lookups, backward copies, compact initializers, switches, byte_hash, word_hash, fused_filter, gemm, heapsort, ecs, dce, compressed_elf)")
     return 0
 
 

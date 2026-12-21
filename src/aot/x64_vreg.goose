@@ -126,6 +126,8 @@ root struct ColdStubPool {
 const IL_DEAD_DEF: u8 = 1;
 const IL_BB_ONLY: u8 = 2;
 const IL_LAST_USE: u8 = 4;
+const IL_NOOP_GLOBAL: u8 = 8;
+const IL_BLOCK_RES: u8 = 16;
 
 root struct X64VState {
     reuse: X64CheckReuse = X64CheckReuse {},
@@ -149,6 +151,9 @@ root struct X64VState {
     // Per-local mapping: -1 = stack slot [RBP - offsets[i+1]], >=0 = GP reg number
     local_reg: i8[>..] = [],
     local_is_i32: bool[>..] = [],
+    local_is_const: bool[>..] = [],
+    local_const_val: u64[>..] = [],
+    local_const_64: bool[>..] = [],
     local_used: bool[>..] = [],
     reg_is_i32: bool[16] = [false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false],
     frameless: bool = false,
@@ -1113,6 +1118,42 @@ fn vs_on_else(vs: X64VState&, blk: const X64Block& = X64Block {}) {
         vs.boff_add.resize(bm, 0);
         vs.boff_val.resize(bm, 0);
     }
+}
+
+fn vs_seal_block_dom(vs: X64VState&, blocks: X64Block[>..<]&) {
+    if blocks.len == 0 || !blocks[blocks.len - 1].dom_active { return; }
+    blocks[blocks.len - 1].dom_active = false;
+    if vs.in_hr { return; }
+    if vs.bound_marks.len > 0 { vs.bound_marks[vs.bound_marks.len - 1] = vs.bound_log_idx.len; }
+    if vs.gslack_marks.len > 0 { vs.gslack_marks[vs.gslack_marks.len - 1] = vs.gslack_log_idx.len; }
+    if vs.boff_marks.len > 0 { vs.boff_marks[vs.boff_marks.len - 1] = vs.boff_base.len; }
+}
+
+fn vs_is_trivial_void_block(m: const wdec::Module&, ip: i64, ins_end: i64) -> i64 {
+    if ip >= ins_end { return -1; }
+    let ins = m.insns[ip];
+    if ins.opcode != 0x02 || ins.imm_kind != wdec::IMM_BLOCK || (ins.u64_val as! i64) != -64 { return -1; }
+    let lim = if ip + 128 < ins_end { ip + 128 } else { ins_end };
+    var depth: i64 = 0;
+    for p in (ip + 1)..lim {
+        let op = m.insns[p].opcode;
+        if op == 0x02 || op == 0x03 || op == 0x04 {
+            depth += 1;
+        } else if op == 0x1F || op == 0x0E {
+            return -1;
+        } else if op == 0x0B {
+            if depth == 0 { return p; }
+            depth -= 1;
+        } else if op == 0x0C {
+            if (m.insns[p].a as i64) == depth {
+                if !(depth == 0 && p + 1 < lim && m.insns[p + 1].opcode == 0x0B) { return -1; }
+            }
+        } else if op == 0x0D || op == 0xD5 || op == 0xD6
+            || op == 0xFB18 || op == 0xFB19 || op == 0xFB25 || op == 0xFB26 {
+            if (m.insns[p].a as i64) == depth { return -1; }
+        }
+    }
+    return -1;
 }
 
 fn vs_on_end(vs: X64VState&) {
@@ -2511,6 +2552,7 @@ fn vs_init(
     isa: i32 = 2,
     vol_r10_rsi: bool = false,
     baseline: bool = false,
+    allow_vol_rdi_r11: bool = false,
 ) {
     vs.active = true;
     vs.allow_cold_calls = allow_cold_traps;
@@ -2760,6 +2802,434 @@ fn vs_init(
     }
     vs.has_clobbers = clobber_count > 0;
     vs.body_start = body.insns_start;
+
+    // Detect per-region no-op global save/restore ops (`global.get G; local.set L` ... `local.get L; global.set G`)
+    // via a 3-state structured-CFG backward + forward lattice (0=dead, 1=noop-only, 2=real/modified).
+    // Works even when the same local slot L is reused across other inlined calls that DO mutate G or call functions!
+    if !baseline && !vs.store_mode && !vs.save_heights && !has_try && uses_r14 && m.globals.len > 0 && body.insns_len > 0 {
+        let last_b_ip = if body_end > body.insns_start && m.insns[body_end - 1].opcode == 0x0B {
+            body_end - 2
+        } else { body_end - 1 };
+        var cand_loc: i64[>..] = [];
+        var cand_glob: u32[>..] = [];
+        for i in nparams..total_locs {
+            if def_count[i] < 1 || use_count[i] < 1 || !vs_is_scalar_local(offsets, i as u32) { continue; }
+            let fip = first_ip[i];
+            let lip = last_ip[i];
+            if fip < body.insns_start || lip <= fip || lip + 1 >= body_end { continue; }
+            var found_g: i64 = -1;
+            var has_restore = false;
+            for p in fip..lip + 1 {
+                let pins = m.insns[p];
+                if pins.a != (i as u32) { continue; }
+                if pins.opcode == 0x21 && p > body.insns_start && m.insns[p - 1].opcode == 0x23 {
+                    let g = m.insns[p - 1].a;
+                    if found_g < 0 {
+                        let gt, gok = wdec::mod_global_type(m, g);
+                        if gok && gt.value.kind != wtype::ValKind.V128 { found_g = g as i64; }
+                    }
+                } else if pins.opcode == 0x20 && found_g >= 0
+                    && p + 1 < body_end && m.insns[p + 1].opcode == 0x24 && m.insns[p + 1].a == (found_g as u32) {
+                    has_restore = true;
+                }
+            }
+            if found_g >= 0 && has_restore {
+                cand_loc.push(i);
+                cand_glob.push(found_g as u32);
+            }
+        }
+        if cand_loc.len > 0 {
+            let blen = body.insns_len;
+            var def_ok: u8[>..] = [];
+            var use_ok: u8[>..] = [];
+            var u_clean: u8[>..] = [];
+            var loop_st: u8[>..] = [];
+            var b_exit_s: u8[>..] = [];
+            var b_else_s: u8[>..] = [];
+            var b_he_s: bool[>..] = [];
+            var b_k_s: u8[>..] = [];
+            var b_lid_s: i64[>..] = [];
+            var loop_f: u8[>..] = [];
+            var f_end_s: u8[>..] = [];
+            var f_ent_s: u8[>..] = [];
+            var f_he_s: bool[>..] = [];
+            var f_k_s: u8[>..] = [];
+            var f_lid_s: i64[>..] = [];
+            for ci in 0..cand_loc.len {
+                let loc_i = cand_loc[ci];
+                let loc_u = loc_i as u32;
+                let g = cand_glob[ci];
+                def_ok.clear(); def_ok.resize(blen, 0);
+                use_ok.clear(); use_ok.resize(blen, 0);
+                loop_st.clear(); loop_st.resize(nloops, 0);
+                // Pass 1: Backward 3-state (0=dead, 1=only_restore_g, 2=real_use_or_g_modified)
+                var ch_b = true;
+                var it_b: i64 = 0;
+                while ch_b && it_b < 6 {
+                    ch_b = false;
+                    it_b += 1;
+                    var st: u8 = 0;
+                    var ec = end_kinds.len;
+                    b_exit_s.clear(); b_else_s.clear(); b_he_s.clear(); b_k_s.clear(); b_lid_s.clear();
+                    var ip = last_b_ip;
+                    while ip >= body.insns_start {
+                        let ins = m.insns[ip];
+                        let op = ins.opcode;
+                        let rel = ip - body.insns_start;
+                        if op == 0x20 && ins.a == loc_u {
+                            if ip + 1 < body_end && m.insns[ip + 1].opcode == 0x24 && m.insns[ip + 1].a == g {
+                                if st <= 1 { st = 1; use_ok[rel] = 1; }
+                                else { use_ok[rel] = 0; }
+                            } else {
+                                st = 2;
+                                use_ok[rel] = 0;
+                            }
+                        } else if op == 0x21 && ins.a == loc_u {
+                            if st == 1 && ip > body.insns_start && m.insns[ip - 1].opcode == 0x23 && m.insns[ip - 1].a == g {
+                                def_ok[rel] = 1;
+                            } else {
+                                def_ok[rel] = 0;
+                            }
+                            st = 0;
+                        } else if op == 0x22 && ins.a == loc_u {
+                            def_ok[rel] = 0;
+                            st = 2;
+                        } else if op == 0x24 && ins.a == g {
+                            if !(ip > body.insns_start && m.insns[ip - 1].opcode == 0x20 && m.insns[ip - 1].a == loc_u) {
+                                if st == 1 { st = 2; }
+                            }
+                        } else if op == 0x0B {
+                            if ec > 0 {
+                                ec -= 1;
+                                b_exit_s.push(st);
+                                b_else_s.push(0);
+                                b_he_s.push(false);
+                                b_k_s.push(end_kinds[ec]);
+                                b_lid_s.push(end_lids[ec]);
+                            }
+                        } else if op == 0x05 {
+                            if b_exit_s.len > 0 {
+                                let top = b_exit_s.len - 1;
+                                b_else_s[top] = st;
+                                st = b_exit_s[top];
+                                b_he_s[top] = true;
+                            }
+                        } else if op == 0x04 {
+                            if b_exit_s.len > 0 {
+                                let ex_s = b_exit_s.pop();
+                                let el_s = b_else_s.pop();
+                                let he = b_he_s.pop();
+                                let _ = b_k_s.pop();
+                                let _ = b_lid_s.pop();
+                                let other = if he { el_s } else { ex_s };
+                                if other > st { st = other; }
+                            }
+                        } else if op == 0x02 {
+                            if b_exit_s.len > 0 {
+                                let _ = b_exit_s.pop(); let _ = b_else_s.pop();
+                                let _ = b_he_s.pop(); let _ = b_k_s.pop(); let _ = b_lid_s.pop();
+                            }
+                        } else if op == 0x03 {
+                            if b_exit_s.len > 0 {
+                                let _ = b_exit_s.pop(); let _ = b_else_s.pop();
+                                let _ = b_he_s.pop(); let _ = b_k_s.pop();
+                                let lid = b_lid_s.pop();
+                                if lid >= 0 && st > loop_st[lid] {
+                                    loop_st[lid] = st;
+                                    ch_b = true;
+                                }
+                            }
+                        } else if op == 0x0C {
+                            let d = ins.a as i64;
+                            if d >= b_exit_s.len { st = 0; }
+                            else {
+                                let t = b_exit_s.len - 1 - d;
+                                st = if b_k_s[t] == 1 { loop_st[b_lid_s[t]] } else { b_exit_s[t] };
+                            }
+                        } else if op == 0x0D || op == 0xD5 || op == 0xD6
+                            || op == 0xFB18 || op == 0xFB19 || op == 0xFB25 || op == 0xFB26 {
+                            let d = ins.a as i64;
+                            if d < b_exit_s.len {
+                                let t = b_exit_s.len - 1 - d;
+                                let ts = if b_k_s[t] == 1 { loop_st[b_lid_s[t]] } else { b_exit_s[t] };
+                                if ts > st { st = ts; }
+                            }
+                        } else if op == 0x0E {
+                            var ms: u8 = 0;
+                            let dd = ins.b as i64;
+                            if dd < b_exit_s.len {
+                                let t = b_exit_s.len - 1 - dd;
+                                let ts = if b_k_s[t] == 1 { loop_st[b_lid_s[t]] } else { b_exit_s[t] };
+                                if ts > ms { ms = ts; }
+                            }
+                            let npl = wdec::pool_len(ins);
+                            for k in 0..npl {
+                                let d = m.u32_pool[ins.pool_start + k] as i64;
+                                if d < b_exit_s.len {
+                                    let t = b_exit_s.len - 1 - d;
+                                    let ts = if b_k_s[t] == 1 { loop_st[b_lid_s[t]] } else { b_exit_s[t] };
+                                    if ts > ms { ms = ts; }
+                                }
+                            }
+                            st = ms;
+                        } else if op == 0x00 || op == 0x0F || op == 0x12 || op == 0x13
+                            || op == 0x15 || op == 0x08 || op == 0x0A {
+                            st = 0;
+                        } else if op == 0x10 || op == 0x11 || op == 0x14 {
+                            if !(op == 0x10 && ip + 1 < body_end && m.insns[ip + 1].opcode == 0x00) {
+                                if st == 1 { st = 2; }
+                            }
+                        }
+                        ip -= 1;
+                    }
+                }
+                if ch_b { continue; }
+                var any_def_ok = false;
+                for rel in 0..blen { if def_ok[rel] == 1 { any_def_ok = true; break; } }
+                if !any_def_ok { continue; }
+
+                // Pass 2: Forward 3-state reachability (0=unreach, 1=only_noop_def, 2=real_def_or_entry)
+                u_clean.clear(); u_clean.resize(blen, 0);
+                loop_f.clear(); loop_f.resize(nloops, 0);
+                var ch_f = true;
+                var it_f: i64 = 0;
+                var has_mixed_use = false;
+                while ch_f && it_f < 6 {
+                    ch_f = false;
+                    it_f += 1;
+                    has_mixed_use = false;
+                    var fst: u8 = 2; // function entry holds 0, NOT a noop def!
+                    var lid_f: i64 = 0;
+                    f_end_s.clear(); f_ent_s.clear(); f_he_s.clear(); f_k_s.clear(); f_lid_s.clear();
+                    for ip in body.insns_start..last_b_ip + 1 {
+                        let ins = m.insns[ip];
+                        let op = ins.opcode;
+                        let rel = ip - body.insns_start;
+                        if op == 0x21 && ins.a == loc_u {
+                            if fst != 0 {
+                                fst = if def_ok[rel] == 1 { 1 } else { 2 };
+                            }
+                        } else if op == 0x22 && ins.a == loc_u {
+                            if fst != 0 { fst = 2; }
+                        } else if op == 0x20 && ins.a == loc_u {
+                            if use_ok[rel] == 1 {
+                                if fst == 1 { u_clean[rel] = 1; }
+                                else if fst == 2 { u_clean[rel] = 0; has_mixed_use = true; }
+                            }
+                        } else if op == 0x02 || op == 0x04 {
+                            f_end_s.push(0);
+                            f_ent_s.push(fst);
+                            f_he_s.push(false);
+                            f_k_s.push(if op == 0x04 { 2 } else { 0 });
+                            f_lid_s.push(-1);
+                        } else if op == 0x03 {
+                            let cur_lid = lid_f;
+                            lid_f += 1;
+                            if fst > loop_f[cur_lid] { loop_f[cur_lid] = fst; ch_f = true; }
+                            fst = loop_f[cur_lid];
+                            f_end_s.push(0);
+                            f_ent_s.push(fst);
+                            f_he_s.push(false);
+                            f_k_s.push(1);
+                            f_lid_s.push(cur_lid);
+                        } else if op == 0x05 {
+                            if f_end_s.len > 0 {
+                                let top = f_end_s.len - 1;
+                                if fst > f_end_s[top] { f_end_s[top] = fst; }
+                                fst = f_ent_s[top];
+                                f_he_s[top] = true;
+                            }
+                        } else if op == 0x0B {
+                            if f_end_s.len > 0 {
+                                var es = f_end_s.pop();
+                                let ens = f_ent_s.pop();
+                                let he = f_he_s.pop();
+                                let fk = f_k_s.pop();
+                                let _ = f_lid_s.pop();
+                                if fk == 2 && !he && ens > es { es = ens; }
+                                if fk != 1 && es > fst { fst = es; }
+                            }
+                        } else if op == 0x0C || op == 0x0D || op == 0xD5 || op == 0xD6
+                            || op == 0xFB18 || op == 0xFB19 || op == 0xFB25 || op == 0xFB26 {
+                            let d = ins.a as i64;
+                            if d < f_end_s.len {
+                                let t = f_end_s.len - 1 - d;
+                                if f_k_s[t] == 1 {
+                                    let tl = f_lid_s[t];
+                                    if fst > loop_f[tl] { loop_f[tl] = fst; ch_f = true; }
+                                } else if fst > f_end_s[t] {
+                                    f_end_s[t] = fst;
+                                }
+                            }
+                            if op == 0x0C { fst = 0; }
+                        } else if op == 0x0E {
+                            let dd = ins.b as i64;
+                            if dd < f_end_s.len {
+                                let t = f_end_s.len - 1 - dd;
+                                if f_k_s[t] == 1 {
+                                    let tl = f_lid_s[t];
+                                    if fst > loop_f[tl] { loop_f[tl] = fst; ch_f = true; }
+                                } else if fst > f_end_s[t] { f_end_s[t] = fst; }
+                            }
+                            let npl = wdec::pool_len(ins);
+                            for k in 0..npl {
+                                let d = m.u32_pool[ins.pool_start + k] as i64;
+                                if d < f_end_s.len {
+                                    let t = f_end_s.len - 1 - d;
+                                    if f_k_s[t] == 1 {
+                                        let tl = f_lid_s[t];
+                                        if fst > loop_f[tl] { loop_f[tl] = fst; ch_f = true; }
+                                    } else if fst > f_end_s[t] { f_end_s[t] = fst; }
+                                }
+                            }
+                            fst = 0;
+                        } else if op == 0x00 || op == 0x0F || op == 0x12 || op == 0x13
+                            || op == 0x15 || op == 0x08 || op == 0x0A {
+                            fst = 0;
+                        }
+                    }
+                }
+                if ch_f || has_mixed_use { continue; }
+                if vs.insn_liveness.len == 0 { vs.insn_liveness.resize(blen, 0); }
+                for rel in 0..blen {
+                    if def_ok[rel] == 1 {
+                        vs.insn_liveness[rel - 1] |= IL_NOOP_GLOBAL;
+                        vs.insn_liveness[rel] |= IL_NOOP_GLOBAL;
+                    }
+                    if u_clean[rel] == 1 {
+                        vs.insn_liveness[rel] |= IL_NOOP_GLOBAL;
+                    }
+                }
+                // Recompute weight & live range for loc_i excluding eliminated IL_NOOP_GLOBAL ops!
+                weights[loc_i] = 0;
+                first_ip[loc_i] = -1;
+                last_ip[loc_i] = -1;
+                def_count[loc_i] = 0;
+                use_count[loc_i] = 0;
+                def_ip[loc_i] = -1;
+                use_ip[loc_i] = -1;
+                var ld_r: i64 = 0;
+                var iil_r: i64 = 0;
+                var oid_r: i64 = 0;
+                var bk_r: u8[>..] = [];
+                for ip in body.insns_start..body_end {
+                    let ins = m.insns[ip];
+                    let op = ins.opcode;
+                    if op == 0x02 || op == 0x1F { bk_r.push(0); }
+                    else if op == 0x04 {
+                        if ld_r > 0 { bk_r.push(2); iil_r += 1; } else { bk_r.push(3); oid_r += 1; }
+                    } else if op == 0x03 { bk_r.push(1); ld_r += 1; }
+                    else if op == 0x0B {
+                        if bk_r.len > 0 {
+                            let k = bk_r.pop();
+                            if k == 1 { ld_r -= 1; } else if k == 2 { iil_r -= 1; } else if k == 3 { oid_r -= 1; }
+                        }
+                    } else if op >= 0x20 && op <= 0x22 && ins.a == loc_u {
+                        if (vs.insn_liveness[ip - body.insns_start] & IL_NOOP_GLOBAL) != 0 { continue; }
+                        if first_ip[loc_i] < 0 { first_ip[loc_i] = ip; }
+                        last_ip[loc_i] = ip;
+                        let base_w: i64 = if oid_r == 0 { 4 } else if oid_r == 1 { 2 } else { 1 };
+                        let eff = if iil_r > 0 { if ld_r > iil_r { ld_r - iil_r } else { 1 } } else { ld_r };
+                        let w_add: i64 = if eff == 0 { base_w }
+                            else if oid_r >= 3 { (1 as i64) << (if eff > 4 { 4 } else { eff as u32 }) }
+                            else if oid_r == 2 { (1 as i64) << (if eff > 4 { 8 } else { (eff * 2) as u32 }) }
+                            else { base_w << (if eff > 4 { 12 } else { (eff * 3) as u32 }) };
+                        weights[loc_i] += w_add;
+                        if op == 0x20 { use_count[loc_i] += 1; use_ip[loc_i] = ip; }
+                        else { def_count[loc_i] += 1; def_ip[loc_i] = ip; }
+                    }
+                }
+            }
+        }
+    }
+
+    // Promote void-block result locals (`block { ... local.set L; [noop_global]; br block ... } end; local.get L`)
+    // where L has a single use right after `end` and every exit writes L right before branching to `end`.
+    // Returns directly in RAX (via res_mode=1), freeing a pinned register in the block!
+    if !baseline && !vs.store_mode && !vs.save_heights && !has_try && body.insns_len > 0 {
+        for b_ip in body.insns_start..body_end {
+            let bins = m.insns[b_ip];
+            if bins.opcode != 0x02 || bins.imm_kind != wdec::IMM_BLOCK || (bins.u64_val as! i64) != -64 { continue; }
+            let lim = if b_ip + 256 < body_end { b_ip + 256 } else { body_end };
+            var depth: i64 = 0;
+            var e_ip: i64 = -1;
+            var ok_br_shape = true;
+            for p in (b_ip + 1)..lim {
+                let op = m.insns[p].opcode;
+                if op == 0x02 || op == 0x03 || op == 0x04 { depth += 1; }
+                else if op == 0x1F || op == 0x0E { ok_br_shape = false; break; }
+                else if op == 0x0B {
+                    if depth == 0 { e_ip = p; break; }
+                    depth -= 1;
+                } else if op == 0x0D || op == 0xD5 || op == 0xD6
+                    || op == 0xFB18 || op == 0xFB19 || op == 0xFB25 || op == 0xFB26 {
+                    if (m.insns[p].a as i64) == depth { ok_br_shape = false; break; }
+                }
+            }
+            if !ok_br_shape || e_ip < 0 || e_ip + 1 >= body_end { continue; }
+            let after = m.insns[e_ip + 1];
+            if after.opcode != 0x20 { continue; }
+            let rl = after.a as i64;
+            if rl < nparams || rl >= total_locs || use_count[rl] != 1 || use_ip[rl] != e_ip + 1
+                || def_count[rl] < 1
+                || !vs_is_scalar_local(offsets, rl as u32) || is_float_loc[rl] { continue; }
+            // Verify every exit targeting e_ip is immediately preceded (skipping IL_NOOP_GLOBAL pairs) by `0x21 rl`,
+            // and that accounts for ALL defs of rl in the body.
+            var br_defs: i64[>..] = [];
+            var ok_res = true;
+            depth = 0;
+            for p in (b_ip + 1)..e_ip {
+                let ins = m.insns[p];
+                let op = ins.opcode;
+                if op == 0x02 || op == 0x03 || op == 0x04 { depth += 1; }
+                else if op == 0x0B { depth -= 1; }
+                else if op == 0x0C && (ins.a as i64) == depth {
+                    var q = p - 1;
+                    while q >= b_ip + 2 && m.insns[q].opcode == 0x24 && m.insns[q - 1].opcode == 0x20
+                        && (vs_insn_live(vs, q - 1) & IL_NOOP_GLOBAL) != 0 {
+                        q -= 2;
+                    }
+                    if q > b_ip && m.insns[q].opcode == 0x21 && m.insns[q].a == (rl as u32) {
+                        br_defs.push(q);
+                    } else { ok_res = false; break; }
+                }
+            }
+            if !ok_res { continue; }
+            let prev_end_op = if e_ip > b_ip + 1 { m.insns[e_ip - 1].opcode } else { 0x01 };
+            let dead_fall = prev_end_op == 0x00 || prev_end_op == 0x0C || prev_end_op == 0x0E
+                || prev_end_op == 0x0F || prev_end_op == 0x12 || prev_end_op == 0x13 || prev_end_op == 0x15;
+            if !dead_fall {
+                var q = e_ip - 1;
+                while q >= b_ip + 2 && m.insns[q].opcode == 0x24 && m.insns[q - 1].opcode == 0x20
+                    && (vs_insn_live(vs, q - 1) & IL_NOOP_GLOBAL) != 0 {
+                    q -= 2;
+                }
+                if q > b_ip && m.insns[q].opcode == 0x21 && m.insns[q].a == (rl as u32) {
+                    br_defs.push(q);
+                } else { ok_res = false; }
+            }
+            if !ok_res || br_defs.len != def_count[rl] { continue; }
+            if vs_is_trivial_void_block(m, b_ip, body_end) >= 0 {
+                // Keep trivial void blocks as `is_noop_block` so outer local.set/local.get
+                // forwarding sees through them, and suppress pinning of the forwarded temp.
+                weights[rl] = 0;
+                continue;
+            }
+            if vs.insn_liveness.len == 0 { vs.insn_liveness.resize(body.insns_len, 0); }
+            vs.insn_liveness[b_ip - body.insns_start] |= IL_BLOCK_RES;
+            for dp in br_defs { vs.insn_liveness[dp - body.insns_start] |= IL_BLOCK_RES; }
+            vs.insn_liveness[(e_ip + 1) - body.insns_start] |= IL_BLOCK_RES;
+            vs.local_needs_zero[rl] = false;
+            weights[rl] = 0;
+            first_ip[rl] = -1;
+            last_ip[rl] = -1;
+            def_count[rl] = 0;
+            use_count[rl] = 0;
+            def_ip[rl] = -1;
+            use_ip[rl] = -1;
+        }
+    }
+
     for i in 0..total_locs {
         vs.local_used[i] = last_ip[i] >= 0;
     }
@@ -2872,6 +3342,10 @@ fn vs_init(
                     let ins = m.insns[ip];
                     let op = ins.opcode;
                     if op == 0x20 {
+                        if (vs.insn_liveness[ip - body.insns_start] & (IL_NOOP_GLOBAL | IL_BLOCK_RES)) != 0 {
+                            ip -= 1;
+                            continue;
+                        }
                         let idx = ins.a as i64;
                         if idx < total_locs {
                             let s = u_slot[idx] as i64;
@@ -2883,6 +3357,10 @@ fn vs_init(
                             }
                         }
                     } else if op == 0x21 || op == 0x22 {
+                        if (vs.insn_liveness[ip - body.insns_start] & (IL_NOOP_GLOBAL | IL_BLOCK_RES)) != 0 {
+                            ip -= 1;
+                            continue;
+                        }
                         let idx = ins.a as i64;
                         if idx < total_locs {
                             let s = u_slot[idx] as i64;
@@ -3194,7 +3672,7 @@ fn vs_init(
                     }
                 }
             } else {
-                vs.insn_liveness.clear();
+                for kl in 0..vs.insn_liveness.len { vs.insn_liveness[kl] &= (IL_NOOP_GLOBAL | IL_BLOCK_RES); }
                 for k in 0..nu {
                     let i = u_list[k] as i64;
                     if has_xmm_clob && (vs_is_v128_local(offsets, i as u32) || is_float_loc[i]) {
@@ -3340,6 +3818,32 @@ fn vs_init(
     }
     let allow_flocal = !baseline && !has_special_xmm_loop && !vs.store_mode;
 
+    // Single-def i32-fitting constant local propagation (keeps home store intact for slow/template paths,
+    // folds all vs_step local.get reads to VK_IMM and suppresses register pinning).
+    if !baseline && !vs.store_mode && !has_try && !vs.save_heights && total_locs > nparams {
+        var any_const = false;
+        for i in nparams..total_locs {
+            if vs.local_needs_zero[i] || def_count[i] != 1 || use_count[i] < 1
+                || vs.local_forward[i] || is_float_loc[i] || !vs_is_scalar_local(offsets, i as u32) {
+                continue;
+            }
+            let dip = def_ip[i];
+            if dip <= body.insns_start || m.insns[dip].opcode != 0x21 { continue; }
+            let prev = m.insns[dip - 1];
+            if prev.opcode != 0x41 && !(prev.opcode == 0x42 && vs_fits_i32(prev.u64_val)) { continue; }
+            if !any_const {
+                vs.local_is_const.resize(total_locs, false);
+                vs.local_const_val.resize(total_locs, 0);
+                vs.local_const_64.resize(total_locs, false);
+                any_const = true;
+            }
+            vs.local_is_const[i] = true;
+            vs.local_const_64[i] = prev.opcode == 0x42;
+            vs.local_const_val[i] = if prev.opcode == 0x41 { prev.a as u64 } else { prev.u64_val };
+            weights[i] = 0;
+        }
+    }
+
     // Greedy weighted interval coloring of scalar locals into [RBX, R8, R9, R10, RSI].
     // Direct Wasm calls preserve all 5; per-local GP clobber counts let clobber-free locals
     // pack all 5 registers with zero extra spills even in large functions!
@@ -3361,7 +3865,7 @@ fn vs_init(
     // - RDI and R11 are additionally volatile-pinned for non-crossing locals in fast-ABI functions
     //   without GP clobbers, giving up to 4 zero-save volatile registers [RDI, R10, RSI, R11]!
     let can_vol_r10_rsi = !baseline && vol_r10_rsi && !vs.store_mode && roles.len <= 1;
-    let can_vol_rdi_r11 = !baseline && vol_r10_rsi && !vs.has_clobbers && !vs.store_mode && roles.len <= 1 && fast_ret_kind != 0;
+    let can_vol_rdi_r11 = !baseline && allow_vol_rdi_r11 && !vs.store_mode && roles.len <= 1 && !has_special_xmm_loop;
     if can_vol_r10_rsi || can_vol_rdi_r11 {
         var first_scalar_param: i64 = -1;
         var fifth_scalar_param: i64 = -1;
@@ -3386,7 +3890,7 @@ fn vs_init(
         // and survive mem0 memory.copy/fill!), then RDI (if unused) and R11.
         var vorder: u8[4] = [0, 0, 0, 0];
         var nv: i64 = 0;
-        let p0_in_rdi = can_vol_rdi_r11 && first_scalar_param >= 0 && !vs.local_forward[first_scalar_param]
+        let p0_in_rdi = can_vol_rdi_r11 && fast_ret_kind != 0 && first_scalar_param >= 0 && !vs.local_forward[first_scalar_param]
             && !((allow_flocal || has_special_xmm_loop) && is_float_loc[first_scalar_param])
             && last_ip[first_scalar_param] >= 0 && !gp_vol_crosses[first_scalar_param];
         if p0_in_rdi { vorder[nv] = RDI; nv += 1; }
@@ -3409,8 +3913,8 @@ fn vs_init(
                 slot_locs.push(first_scalar_param as u32);
                 slot_w += weights[first_scalar_param];
                 primary = first_scalar_param;
-            } else if reg == R11 && fifth_scalar_param >= 0 && !vs.local_forward[fifth_scalar_param]
-                && !(allow_flocal && is_float_loc[fifth_scalar_param])
+            } else if reg == R11 && fast_ret_kind != 0 && vol_r10_rsi && fifth_scalar_param >= 0 && !vs.local_forward[fifth_scalar_param]
+                && !((allow_flocal || has_special_xmm_loop) && is_float_loc[fifth_scalar_param])
                 && last_ip[fifth_scalar_param] >= 0 && !gp_vol_crosses[fifth_scalar_param]
                 && vs.local_reg[fifth_scalar_param] < 0 {
                 slot_starts.push(first_ip[fifth_scalar_param]);
@@ -5060,7 +5564,18 @@ fn vs_peek_pinned_dest(vs: const X64VState&, m: const wdec::Module&, next_ip: i6
     if !vs_is_scalar_local(offsets, lid) || vs.local_forward[lid] { return -1, 0, false; }
     let lr = vs.local_reg[lid];
     if lr < 0 { return -1, 0, false; }
-    if (vs_insn_live(vs, next_ip) & IL_DEAD_DEF) != 0 { return -1, 0, false; }
+    if (vs_insn_live(vs, next_ip) & (IL_DEAD_DEF | IL_BLOCK_RES)) != 0 { return -1, 0, false; }
+    if next_ip + 1 < ins_end && m.insns[next_ip + 1].opcode == 0x20 && m.insns[next_ip + 1].a == lid
+        && (vs_insn_live(vs, next_ip + 1) & IL_LAST_USE) != 0 {
+        return -1, 0, false;
+    }
+    if nins.opcode == 0x21 && next_ip + 3 < ins_end
+        && m.insns[next_ip + 1].opcode == 0x0C && m.insns[next_ip + 1].a == 0
+        && m.insns[next_ip + 2].opcode == 0x0B
+        && m.insns[next_ip + 3].opcode == 0x20 && m.insns[next_ip + 3].a == lid
+        && (vs_insn_live(vs, next_ip + 3) & IL_LAST_USE) != 0 {
+        return -1, 0, false;
+    }
     if vs_local_below(vs, lid, vs.stack.len) { return -1, 0, false; }
     return lr, lid, nins.opcode == 0x22;
 }
@@ -5098,7 +5613,8 @@ fn vs_pop_writable(a: X64Asm&, vs: X64VState&, offsets: const i32[:], w64: bool,
         return r;
     }
     let cr = if v.kind == VK_LOCAL && vs.local_reg[v.local_idx] < 0 { vs_gpcache_find(vs, v.local_idx, 0) } else { -1 };
-    let r = vs_alloc_reg(a, vs, offsets, avoid_mask | (if cr >= 0 { vs_reg_bit(cr as! u8) } else { 0 }));
+    let cr_mask: u32 = if cr >= 0 && ((avoid_mask | vs.pinned_mask | vs_reg_bit(cr as! u8)) & 0x0887) != 0x0887 { vs_reg_bit(cr as! u8) } else { 0 };
+    let r = vs_alloc_reg(a, vs, offsets, avoid_mask | cr_mask);
     if v.kind == VK_IMM {
         x64_mov_ri_opt(a, w64, r, v.imm);
     } else {
@@ -5148,7 +5664,8 @@ fn vs_vval_to_writable(a: X64Asm&, vs: X64VState&, offsets: const i32[:], v: VVa
         return r;
     }
     let cr = if v.kind == VK_LOCAL && vs.local_reg[v.local_idx] < 0 { vs_gpcache_find(vs, v.local_idx, 0) } else { -1 };
-    let r = vs_alloc_reg(a, vs, offsets, avoid_mask | (if cr >= 0 { vs_reg_bit(cr as! u8) } else { 0 }));
+    let cr_mask: u32 = if cr >= 0 && ((avoid_mask | vs.pinned_mask | vs_reg_bit(cr as! u8)) & 0x0887) != 0x0887 { vs_reg_bit(cr as! u8) } else { 0 };
+    let r = vs_alloc_reg(a, vs, offsets, avoid_mask | cr_mask);
     if v.kind == VK_IMM {
         x64_mov_ri_opt(a, w64, r, v.imm);
     } else {
@@ -5211,7 +5728,8 @@ fn vs_vval_to_readonly(a: X64Asm&, vs: X64VState&, offsets: const i32[:], v: VVa
                 return ur, false;
             }
         }
-        let r = vs_alloc_reg(a, vs, offsets, avoid_mask | (if cr_any >= 0 { vs_reg_bit(cr_any as! u8) } else { 0 }));
+        let cr_mask: u32 = if cr_any >= 0 && ((avoid_mask | vs.pinned_mask | vs_reg_bit(cr_any as! u8)) & 0x0887) != 0x0887 { vs_reg_bit(cr_any as! u8) } else { 0 };
+        let r = vs_alloc_reg(a, vs, offsets, avoid_mask | cr_mask);
         if lr >= 0 {
             x64_mov_rr(a, w64, r, lr as! u8);
         } else if cr_any >= 0 {
@@ -6254,7 +6772,99 @@ fn vs_finish_cmp(
                     return vs_emit_cold_call(a, vs, m, offsets, cs, fast_lbls, traps, memory64, cc ^ 1, 1, bcall, bcall, bargs, 0, 0);
                 }
             }
-            let target = blocks[blocks.len - 1 - (next.a as i64)];
+            let top_idx = blocks.len - 1;
+            let target = blocks[top_idx - (next.a as i64)];
+            // Invert `block { ... <cmp>; br_if 0; <short_loop_exit>; } end` so the hot
+            // continuation falls straight through and the short exit is spliced to the
+            // enclosing loop's tail (deduplicated across unrolled copies).
+            if next.a == 0 && blocks.len >= 2 && !vs.store_mode && !a.baseline && !spectre
+                && !a.recording_layout && !a.splitting && !a.outlining && a.cold_depth == 0
+                && vs.stack.len == 0 && vs.vpair_loc < 0 {
+                let btop = blocks[top_idx];
+                if btop.opcode == 0x02 && !btop.is_loop && !btop.is_noop_block && !btop.save_height
+                    && btop.res_mode == 0 && btop.kept_len == 0 && !btop.is_cold_outlined {
+                    var li: i64 = top_idx - 1;
+                    while li >= 0 && !blocks[li].is_loop { li -= 1; }
+                    if li >= 0 && (a.ltail_owner < 0 || a.ltail_owner == li) {
+                        let elim = if nip + 24 < ins_end { nip + 24 } else { ins_end };
+                        var e_end: i64 = -1;
+                        var e_ok = true;
+                        for p in (nip + 1)..elim {
+                            let sop = m.insns[p].opcode;
+                            if sop == 0x0B { e_end = p; break; }
+                            if sop == 0x02 || sop == 0x03 || sop == 0x04 || sop == 0x05 || sop == 0x0E
+                                || sop == 0x1F || sop == 0x08 || sop == 0x0A || sop == 0x10 || sop == 0x11
+                                || sop == 0x12 || sop == 0x13 || sop == 0x15 || (sop >= 0xE0 && sop <= 0xE6)
+                                || sop == 0x0D || sop == 0xD5 || sop == 0xD6
+                                || sop == 0xFB18 || sop == 0xFB19 || sop == 0xFB25 || sop == 0xFB26 {
+                                e_ok = false; break;
+                            }
+                            if sop == 0x0C {
+                                let bd = m.insns[p].a as i64;
+                                if bd < 1 || bd == (top_idx - li)
+                                    || !(p + 1 < elim && m.insns[p + 1].opcode == 0x0B) {
+                                    e_ok = false; break;
+                                }
+                            }
+                        }
+                        if e_ok && e_end > nip + 1
+                            && !(vs.reuse.clear_ip > nip && vs.reuse.clear_ip <= e_end) {
+                            let lins = m.insns[e_end - 1];
+                            let lop = lins.opcode;
+                            let is_loop_exit = lop == 0x0F || lop == 0x00
+                                || (lop == 0x0C && (lins.a as i64) > (top_idx - li));
+                            let is_cold_early = !is_loop_exit && a.cold_outlining
+                                && lop == 0x0C && (lins.a as i64) >= 1 && (lins.a as i64) < (top_idx - li);
+                            if is_loop_exit || is_cold_early {
+                                let was_dom = blocks[top_idx].dom_active;
+                                vs_seal_block_dom(vs, blocks);
+                                vs_vcache_flush(a, vs, offsets, true);
+                                vs_emit_cmp_vvals(a, vs, offsets, w64, lhs, rhs);
+                                vs_gpcache_flush(a, vs, offsets, true);
+                                if was_dom && !vs.in_hr {
+                                    var any_c = false;
+                                    if vs.gp_cache_dirty {
+                                        for ci in 0..5 {
+                                            let r = VS_SCRATCH_REGS[ci];
+                                            if vs.gp_cache[r] >= 0 && !vs.gp_dirty[r] {
+                                                blocks[top_idx].else_gpc[ci] = vs.gp_cache[r];
+                                                any_c = true;
+                                            }
+                                        }
+                                    }
+                                    for ci in 0..vs.vcache_count {
+                                        if vs.vcache_locals[ci] >= 0 && !vs.vcache_dirty[ci] {
+                                            blocks[top_idx].else_vc[ci] = vs.vcache_locals[ci];
+                                            any_c = true;
+                                        }
+                                    }
+                                    if any_c {
+                                        blocks[top_idx].has_else_cache = true;
+                                        blocks[top_idx].restore_end_cache = true;
+                                    }
+                                }
+                                let exit_lbl = x64_new_label(a);
+                                x64_jcc(a, cc ^ 1, exit_lbl);
+                                if is_loop_exit { a.ltail_owner = li; }
+                                blocks[top_idx].is_cold_outlined = true;
+                                blocks[top_idx].is_loop_tail = is_loop_exit;
+                                blocks[top_idx].cold_terminates = true;
+                                blocks[top_idx].cold_saved_relax = a.relax_branches;
+                                blocks[top_idx].cold_saved_first_lbl = a.first_local_label;
+                                blocks[top_idx].cold_lbl = exit_lbl;
+                                blocks[top_idx].cold_code_start = a.code.len;
+                                blocks[top_idx].cold_fx_start = a.fixups.len;
+                                blocks[top_idx].cold_lbl_start = a.labels.len;
+                                a.relax_branches = false;
+                                a.first_local_label = a.labels.len;
+                                a.cold_depth += 1;
+                                return nip + 1;
+                            }
+                        }
+                    }
+                }
+            }
+            vs_seal_block_dom(vs, blocks);
             if vs.stack.len > 0 { vs_spill_prefix(a, vs, offsets, vs.stack.len); }
             vs_vcache_flush(a, vs, offsets, true);
             vs_emit_cmp_vvals(a, vs, offsets, w64, lhs, rhs);
@@ -6302,6 +6912,7 @@ fn vs_finish_cmp(
             }
         }
         if next.opcode == 0x04 && !vs_block_saves_height(vs, nip) {
+            vs_seal_block_dom(vs, blocks);
             var was_cold_if = false;
             if cs && !spectre {
                 let ck, cend, ccall, cargs, cbase, coff = vs_match_cold_call(m, offsets, fast_lbls, nip, ins_end);
@@ -6443,6 +7054,7 @@ fn vs_finish_shift_cmp(
                 }
             }
             let target = blocks[blocks.len - 1 - (next.a as i64)];
+            vs_seal_block_dom(vs, blocks);
             if vs.stack.len > 0 { vs_spill_prefix(a, vs, offsets, vs.stack.len); }
             vs_vcache_flush(a, vs, offsets, true);
             vs_emit_shift_cmp_hi(a, vs, offsets, lhs, sh, c);
@@ -6460,6 +7072,7 @@ fn vs_finish_shift_cmp(
             }
         }
         if next.opcode == 0x04 && !vs_block_saves_height(vs, nip) {
+            vs_seal_block_dom(vs, blocks);
             var was_cold_if = false;
             if cs && !spectre && no_spill_needed {
                 let ck, cend, ccall, cargs, cbase, coff = vs_match_cold_call(m, offsets, fast_lbls, nip, ins_end);
@@ -6841,8 +7454,9 @@ fn vs_step(
             }
             let cold_lbl = x64_new_label(a);
             let resume_lbl = x64_new_label(a);
-            let gbase = if a.free_r13_r14 { R15 } else { R14 };
-            let gdisp = (if a.free_r13_r14 { 1024 } else { 0 }) + gi.global_idx * 8;
+            let use_r15_g = a.free_r13_r14 || a.free_r14;
+            let gbase = if use_r15_g { R15 } else { R14 };
+            let gdisp = (if use_r15_g { 1024 } else { 0 }) + gi.global_idx * 8;
             x64_cmp_mi8(a, gi.is64, gbase, gdisp, 0);
             x64_jcc(a, CC_NE, cold_lbl);
             x64_bind(a, resume_lbl);
@@ -6929,8 +7543,9 @@ fn vs_step(
         }
         let cold_lbl = x64_new_label(a);
         let resume_lbl = x64_new_label(a);
-        let gbase2 = if a.free_r13_r14 { R15 } else { R14 };
-        let gdisp2 = (if a.free_r13_r14 { 1024 } else { 0 }) + gi.global_idx * 8;
+        let use_r15_g2 = a.free_r13_r14 || a.free_r14;
+        let gbase2 = if use_r15_g2 { R15 } else { R14 };
+        let gdisp2 = (if use_r15_g2 { 1024 } else { 0 }) + gi.global_idx * 8;
         x64_cmp_mi8(a, gi.is64, gbase2, gdisp2, 0);
         x64_jcc(a, CC_NE, cold_lbl);
         if total_add != 0 {
@@ -7867,10 +8482,23 @@ fn vs_store_disp_idx(a: X64Asm&, vs: X64VState&, offsets: const i32[:], idx_v: V
         return true, ip + 1;
     }
 
+    // Trailing `br 0` inside a trivial no-op void block right before `end`: zero-cost!
+    if op == 0x0C && ins.a == 0 && blocks.len > 0 && blocks[blocks.len - 1].is_noop_block
+        && ip + 1 < ins_end && m.insns[ip + 1].opcode == 0x0B {
+        return true, ip + 1;
+    }
+
+    // `end` of a trivial no-op void block: keep vs.stack, caches, and proven bounds intact!
+    if op == 0x0B && blocks.len > 0 && blocks[blocks.len - 1].is_noop_block {
+        let _ = blocks.pop();
+        return true, ip + 1;
+    }
+
     // Branch (`0x0C br`) targeting a register-result block (`res_mode == 1|2`)
     if op == 0x0C && blocks.len > (ins.a as i64) {
         let target = blocks[blocks.len - 1 - (ins.a as i64)];
         if !target.is_loop && target.res_mode != 0 && target.res_mode <= 2 {
+            vs_seal_block_dom(vs, blocks);
             let rm = target.res_mode;
             if vs.vpair_loc >= 0 { vs_vpair_materialize(a, vs, offsets); }
             vs_emit_fast_ret_val(a, vs, offsets, if rm == 1 { 2 } else { 3 });
@@ -7881,6 +8509,9 @@ fn vs_store_disp_idx(a: X64Asm&, vs: X64VState&, offsets: const i32[:], idx_v: V
                 if blk.else_lbl >= 0 { x64_bind(a, blk.else_lbl); }
                 x64_bind(a, blk.end_lbl);
                 vs_on_end(vs);
+                for ki in 0..(blk.kept_len as i64) {
+                    vs.stack.push(VVal { kind: blk.kept_kind[ki], is64: blk.kept_is64[ki], local_idx: blk.kept_loc[ki], imm: blk.kept_imm[ki], .. });
+                }
                 if rm == 1 {
                     vs.live_mask = vs_reg_bit(RAX);
                     vs.stack.push(VVal { kind: VK_REG, reg: RAX, .. });
@@ -7955,8 +8586,15 @@ fn vs_store_disp_idx(a: X64Asm&, vs: X64VState&, offsets: const i32[:], idx_v: V
             vs.xmm_live_mask = 0;
         }
         if blk.else_lbl >= 0 { x64_bind(a, blk.else_lbl); }
+        if a.ltail_owner == blocks.len {
+            if !dead_fall { x64_jmp(a, blk.end_lbl); }
+            x64_flush_loop_tail(a, blk.end_lbl);
+        }
         x64_bind(a, blk.end_lbl);
         vs_on_end(vs);
+        for ki in 0..(blk.kept_len as i64) {
+            vs.stack.push(VVal { kind: blk.kept_kind[ki], is64: blk.kept_is64[ki], local_idx: blk.kept_loc[ki], imm: blk.kept_imm[ki], .. });
+        }
         if rm == 1 {
             vs.live_mask = vs_reg_bit(RAX);
             vs.stack.push(VVal { kind: VK_REG, reg: RAX, .. });
@@ -7971,13 +8609,106 @@ fn vs_store_disp_idx(a: X64Asm&, vs: X64VState&, offsets: const i32[:], idx_v: V
     if op == 0x01 { return true, ip + 1; }
 
     // block (0x02): no incoming control merge at entry, so keep gp_cache and write-back vcache alive!
+    // Also skip spilling for trivial fallthrough-only void blocks, and preserve read-only lazy
+    // VK_LOCAL / VK_IMM outer stack entries without pushing onto [RSP].
     if op == 0x02 && !vs_block_saves_height(vs, ip) && !a.recording_layout {
+        let is_res_promoted = (vs_insn_live(vs, ip) & IL_BLOCK_RES) != 0;
+        if !is_res_promoted && vs_is_trivial_void_block(m, ip, ins_end) >= 0 {
+            blocks.push(X64Block { opcode: 0x02, start_lbl: -1, else_lbl: -1, end_lbl: -1, arity: 0, is_loop: false, save_height: false, is_noop_block: true, .. });
+            return true, ip + 1;
+        }
         if vs.vpair_loc >= 0 { vs_vpair_materialize(a, vs, offsets); }
+        let brm: u8 = if is_res_promoted { 1 } else { vs_block_res_mode(vs, m, ip, ins_end) };
+        var kept_n: u8 = 0;
+        var k_kind: u8[2] = [0, 0];
+        var k_loc: u32[2] = [0, 0];
+        var k_imm: u64[2] = [0, 0];
+        var k_is64: bool[2] = [false, false];
+        let bt_k = ins.u64_val as! i64;
+        if vs.stack.len >= 1 && vs.stack.len <= 2 && ins.imm_kind == wdec::IMM_BLOCK
+            && (bt_k == -64 || brm == 1 || brm == 2) {
+            var cand_ok = true;
+            for ki in 0..vs.stack.len {
+                let kv = vs.stack[ki];
+                if kv.kind != VK_IMM && !(kv.kind == VK_LOCAL && vs_is_scalar_local(offsets, kv.local_idx)) {
+                    cand_ok = false;
+                    break;
+                }
+            }
+            if cand_ok {
+                let lim = if ip + 512 < ins_end { ip + 512 } else { ins_end };
+                var depth: i64 = 0;
+                var found_end = false;
+                for p in (ip + 1)..lim {
+                    let pins = m.insns[p];
+                    let pop = pins.opcode;
+                    if pop == 0x02 || pop == 0x03 || pop == 0x04 {
+                        depth += 1;
+                    } else if pop == 0x1F || pop == 0x0E || pop == 0x12 || pop == 0x13 || pop == 0x15 {
+                        cand_ok = false;
+                        break;
+                    } else if pop == 0x0B {
+                        if depth == 0 { found_end = true; break; }
+                        depth -= 1;
+                    } else if pop == 0x0C || pop == 0x0D || pop == 0xD5 || pop == 0xD6
+                        || pop == 0xFB18 || pop == 0xFB19 || pop == 0xFB25 || pop == 0xFB26 {
+                        if (pins.a as i64) > depth { cand_ok = false; break; }
+                    } else if pop == 0x21 || pop == 0x22 {
+                        let wl = pins.a;
+                        let wlr = if (wl as i64) < vs.local_reg.len { vs.local_reg[wl] } else { -1 };
+                        let wflr = if (wl as i64) < vs.flocal_reg.len { vs.flocal_reg[wl] } else { -1 };
+                        for ki in 0..vs.stack.len {
+                            if vs.stack[ki].kind == VK_LOCAL {
+                                let kl = vs.stack[ki].local_idx;
+                                let klr = vs.local_reg[kl];
+                                let kflr = if (kl as i64) < vs.flocal_reg.len { vs.flocal_reg[kl] } else { -1 };
+                                if kl == wl || (klr >= 0 && klr == wlr) || (kflr >= 0 && kflr == wflr) {
+                                    cand_ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if !cand_ok { break; }
+                    } else if vs_clobbers_vol(pins, a.isa) {
+                        for ki in 0..vs.stack.len {
+                            if vs.stack[ki].kind == VK_LOCAL {
+                                let klr = vs.local_reg[vs.stack[ki].local_idx];
+                                if klr >= 0 && (vs.vol_pinned_mask & vs_reg_bit(klr as! u8)) != 0 {
+                                    cand_ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if !cand_ok { break; }
+                    }
+                }
+                if cand_ok && found_end {
+                    kept_n = vs.stack.len as! u8;
+                    for ki in 0..vs.stack.len {
+                        let kv = vs.stack[ki];
+                        if kv.kind == VK_LOCAL && vs.local_reg[kv.local_idx] < 0 {
+                            vs_gpcache_flush_local(a, vs, offsets, kv.local_idx);
+                            if vs.gp_const_dirty {
+                                let cs_i = vs_gpconst_find(vs, kv.local_idx);
+                                if cs_i >= 0 {
+                                    x64_mov_mi32(a, true, RBP, vs_ldisp(vs, offsets, kv.local_idx), vs.gp_const_val[cs_i] as! i32);
+                                    vs.gp_const_loc[cs_i] = -1;
+                                }
+                            }
+                        }
+                        k_kind[ki] = kv.kind;
+                        k_loc[ki] = kv.local_idx;
+                        k_imm[ki] = kv.imm;
+                        k_is64[ki] = kv.is64;
+                    }
+                    vs.stack.clear();
+                }
+            }
+        }
         if vs.stack.len > 0 { vs_spill_prefix(a, vs, offsets, vs.stack.len); }
-        let brm = vs_block_res_mode(vs, m, ip, ins_end);
         let el = x64_new_label(a);
         vs_enter_block(vs, false);
-        blocks.push(X64Block { opcode: 0x02, start_lbl: -1, else_lbl: -1, end_lbl: el, arity: 0, is_loop: false, save_height: false, res_mode: brm, .. });
+        blocks.push(X64Block { opcode: 0x02, start_lbl: -1, else_lbl: -1, end_lbl: el, arity: 0, is_loop: false, save_height: false, res_mode: brm, kept_len: kept_n, kept_kind: k_kind, kept_loc: k_loc, kept_imm: k_imm, kept_is64: k_is64, dom_active: true, .. });
         return true, ip + 1;
     }
 
@@ -8529,6 +9260,16 @@ fn vs_store_disp_idx(a: X64Asm&, vs: X64VState&, offsets: const i32[:], idx_v: V
         let idx = ins.a;
         let il = vs_insn_live(vs, ip);
         if op == 0x20 {
+            if (il & IL_BLOCK_RES) != 0 {
+                return true, ip + 1;
+            }
+            if (il & IL_NOOP_GLOBAL) != 0 && ip + 1 < ins_end && m.insns[ip + 1].opcode == 0x24 {
+                return true, ip + 2;
+            }
+            if (idx as i64) < vs.local_is_const.len && vs.local_is_const[idx] {
+                vs.stack.push(VVal { kind: VK_IMM, is64: vs.local_const_64[idx], imm: vs.local_const_val[idx], .. });
+                return true, ip + 1;
+            }
             if vs.gp_const_dirty && vs.local_reg[idx] < 0 {
                 let cs_idx = vs_gpconst_find(vs, idx);
                 if cs_idx >= 0 {
@@ -8581,11 +9322,66 @@ fn vs_store_disp_idx(a: X64Asm&, vs: X64VState&, offsets: const i32[:], idx_v: V
                     return true, ip + 3;
                 }
             }
+            if (il & IL_BLOCK_RES) != 0 {
+                return true, ip + 1;
+            }
             if (il & IL_DEAD_DEF) != 0 {
                 let v = vs_pop_raw(a, vs, offsets);
                 if v.kind == VK_REG { vs_free_reg(vs, v.reg); }
                 else if v.kind == VK_F32 || v.kind == VK_F64 { vs_free_xmm(vs, v.reg); }
                 return true, ip + 1;
+            }
+            // Forward `local.set X; local.get X` whenever the immediate get is the last use of X!
+            if ip + 1 < ins_end && m.insns[ip + 1].opcode == 0x20 && m.insns[ip + 1].a == idx
+                && (vs_insn_live(vs, ip + 1) & IL_LAST_USE) != 0
+                && (vs.stack.len == 0 || !vs_local_below(vs, idx, vs.stack.len - 1)) {
+                return true, ip + 2;
+            }
+            // Forward `local.set X; [br 0]; end (noop block); local.get X (IL_LAST_USE)`!
+            if ip + 3 < ins_end && blocks.len > 0 && blocks[blocks.len - 1].is_noop_block
+                && m.insns[ip + 1].opcode == 0x0C && m.insns[ip + 1].a == 0
+                && m.insns[ip + 2].opcode == 0x0B
+                && m.insns[ip + 3].opcode == 0x20 && m.insns[ip + 3].a == idx
+                && (vs_insn_live(vs, ip + 3) & IL_LAST_USE) != 0
+                && (vs.stack.len == 0 || !vs_local_below(vs, idx, vs.stack.len - 1)) {
+                let _ = blocks.pop();
+                return true, ip + 4;
+            }
+            if ip + 2 < ins_end && blocks.len > 0 && blocks[blocks.len - 1].is_noop_block
+                && m.insns[ip + 1].opcode == 0x0B
+                && m.insns[ip + 2].opcode == 0x20 && m.insns[ip + 2].a == idx
+                && (vs_insn_live(vs, ip + 2) & IL_LAST_USE) != 0
+                && (vs.stack.len == 0 || !vs_local_below(vs, idx, vs.stack.len - 1)) {
+                let _ = blocks.pop();
+                return true, ip + 3;
+            }
+            // Forward `local.set X; [trivial void block]; local.get X; local.get X (IL_LAST_USE)`!
+            let skip_triv = ip + 3 < ins_end && m.insns[ip + 1].opcode == 0x02
+                && !vs_block_saves_height(vs, ip + 1) && !a.recording_layout
+                && (vs_insn_live(vs, ip + 1) & IL_BLOCK_RES) == 0
+                && vs_is_trivial_void_block(m, ip + 1, ins_end) >= 0;
+            let g1_ip = if skip_triv { ip + 2 } else { ip + 1 };
+            if g1_ip + 1 < ins_end && m.insns[g1_ip].opcode == 0x20 && m.insns[g1_ip].a == idx
+                && m.insns[g1_ip + 1].opcode == 0x20 && m.insns[g1_ip + 1].a == idx
+                && (vs_insn_live(vs, g1_ip + 1) & IL_LAST_USE) != 0
+                && vs.stack.len > 0 && !vs_local_below(vs, idx, vs.stack.len - 1) {
+                let tv = vs.stack[vs.stack.len - 1];
+                if tv.kind == VK_IMM || tv.kind == VK_LOCAL {
+                    if skip_triv {
+                        blocks.push(X64Block { opcode: 0x02, start_lbl: -1, else_lbl: -1, end_lbl: -1, arity: 0, is_loop: false, save_height: false, is_noop_block: true, .. });
+                    }
+                    vs.stack.push(tv);
+                    return true, g1_ip + 2;
+                }
+                if tv.kind == VK_REG && vs_find_free_reg(vs, vs_reg_bit(tv.reg)) >= 0 {
+                    if skip_triv {
+                        blocks.push(X64Block { opcode: 0x02, start_lbl: -1, else_lbl: -1, end_lbl: -1, arity: 0, is_loop: false, save_height: false, is_noop_block: true, .. });
+                    }
+                    let r2 = vs_alloc_reg(a, vs, offsets, vs_reg_bit(tv.reg));
+                    x64_mov_rr(a, !vs.local_is_i32[idx], r2, tv.reg);
+                    vs.stack.push(VVal { kind: VK_REG, reg: r2, zext32: tv.zext32 || vs.local_is_i32[idx], ubound: tv.ubound, .. });
+                    return true, g1_ip + 2;
+                }
             }
             let flr = if (idx as i64) < vs.flocal_reg.len { vs.flocal_reg[idx] } else { -1 };
             if flr >= 0 {
@@ -8710,6 +9506,22 @@ fn vs_store_disp_idx(a: X64Asm&, vs: X64VState&, offsets: const i32[:], idx_v: V
         // local.tee
         if (il & IL_DEAD_DEF) != 0 {
             return true, ip + 1;
+        }
+        // Forward `local.tee X; local.get X` when the immediate get is the last use of X!
+        if ip + 1 < ins_end && m.insns[ip + 1].opcode == 0x20 && m.insns[ip + 1].a == idx
+            && (vs_insn_live(vs, ip + 1) & IL_LAST_USE) != 0
+            && vs.stack.len > 0 && !vs_local_below(vs, idx, vs.stack.len - 1) {
+            let tv = vs.stack[vs.stack.len - 1];
+            if tv.kind == VK_IMM || tv.kind == VK_LOCAL {
+                vs.stack.push(tv);
+                return true, ip + 2;
+            }
+            if tv.kind == VK_REG && vs_find_free_reg(vs, vs_reg_bit(tv.reg)) >= 0 {
+                let r2 = vs_alloc_reg(a, vs, offsets, vs_reg_bit(tv.reg));
+                x64_mov_rr(a, !vs.local_is_i32[idx], r2, tv.reg);
+                vs.stack.push(VVal { kind: VK_REG, reg: r2, zext32: tv.zext32 || vs.local_is_i32[idx], ubound: tv.ubound, .. });
+                return true, ip + 2;
+            }
         }
         let flr_t = if (idx as i64) < vs.flocal_reg.len { vs.flocal_reg[idx] } else { -1 };
         if flr_t >= 0 {
@@ -8837,12 +9649,14 @@ fn vs_store_disp_idx(a: X64Asm&, vs: X64VState&, offsets: const i32[:], idx_v: V
     // scalar global.get / global.set (non-vector, non-store-imported)
     if (op == 0x23 || op == 0x24) && !(ins.a < vector_globals.len && vector_globals[ins.a] != 0)
         && !(vs.store_mode && ins.a < m.imported_globals) {
-        let gbase = if a.free_r13_r14 { R15 } else { R14 };
-        let disp = (if a.free_r13_r14 { 1024 } else { 0 }) + ((ins.a as i64) * 8) as! i32;
+        let use_r15_g = a.free_r13_r14 || a.free_r14;
+        let gbase = if use_r15_g { R15 } else { R14 };
+        let disp = (if use_r15_g { 1024 } else { 0 }) + ((ins.a as i64) * 8) as! i32;
         if op == 0x23 {
-            // An unused local snapshot of a scalar global has no side effects.
-            if ip + 1 < ins_end && m.insns[ip + 1].opcode == 0x21 &&
-                (vs_insn_live(vs, ip + 1) & IL_DEAD_DEF) != 0 {
+            // An unused or no-op save/restore local snapshot of a scalar global has no side effects.
+            if ip + 1 < ins_end && m.insns[ip + 1].opcode == 0x21
+                && ((vs_insn_live(vs, ip + 1) & IL_DEAD_DEF) != 0
+                    || (vs_insn_live(vs, ip) & IL_NOOP_GLOBAL) != 0) {
                 return true, ip + 2;
             }
             let gt, gok = wdec::mod_global_type(m, ins.a);
@@ -9488,6 +10302,41 @@ fn vs_store_disp_idx(a: X64Asm&, vs: X64VState&, offsets: const i32[:], idx_v: V
             }
         }
 
+        // In-place 2-op pinned local update: `local.get X; const C; add/sub; (local.get M | const M); and/or/xor; local.set/tee X`
+        // Turns `i = (i + 1) & mask` into `add dr, 1; and dr, mask` with zero scratch registers or copies!
+        if (k == 0 || k == 1) && lhs.kind == VK_LOCAL
+            && vs.local_reg[lhs.local_idx] >= 0 && rhs.kind == VK_IMM && (!w64 || vs_fits_i32(rhs.imm))
+            && ip + 3 < ins_end {
+            let n1 = m.insns[ip + 1];
+            let n2 = m.insns[ip + 2];
+            let n3 = m.insns[ip + 3];
+            let k2_ok = if w64 { n2.opcode >= 0x83 && n2.opcode <= 0x85 } else { n2.opcode >= 0x71 && n2.opcode <= 0x73 };
+            if k2_ok && (n3.opcode == 0x21 || n3.opcode == 0x22) && n3.a == lhs.local_idx
+                && (vs_insn_live(vs, ip + 3) & IL_DEAD_DEF) == 0
+                && !vs_local_below(vs, lhs.local_idx, vs.stack.len) {
+                let dr = vs.local_reg[lhs.local_idx] as! u8;
+                var m_ok = false;
+                var mv = VVal {};
+                if n1.opcode == (if w64 { 0x42 } else { 0x41 }) {
+                    m_ok = true;
+                    mv = VVal { kind: VK_IMM, is64: w64, imm: if w64 { n1.u64_val } else { n1.a as u64 }, .. };
+                } else if n1.opcode == 0x20 && vs_is_scalar_local(offsets, n1.a)
+                    && n1.a != lhs.local_idx && vs.local_reg[n1.a] != vs.local_reg[lhs.local_idx]
+                    && ((n1.a as i64) >= vs.flocal_reg.len || vs.flocal_reg[n1.a] < 0) {
+                    m_ok = true;
+                    mv = vs_scalar_local_vval(vs, n1.a);
+                }
+                if m_ok {
+                    let k2: u16 = if w64 { n2.opcode - 0x7C } else { n2.opcode - 0x6A };
+                    vs_emit_alu_vval(a, vs, offsets, w64, k, dr, rhs);
+                    vs_emit_alu_vval(a, vs, offsets, w64, k2, dr, mv);
+                    vs_bound_kill(vs, lhs.local_idx);
+                    if n3.opcode == 0x22 { vs.stack.push(VVal { kind: VK_LOCAL, local_idx: lhs.local_idx, .. }); }
+                    return true, ip + 4;
+                }
+            }
+        }
+
         // In-place cached local update: local.get X; <rhs>; add/sub/and/or/xor; local.set/tee X
         if (k == 0 || k == 1 || k == 7 || k == 8 || k == 9) && lhs.kind == VK_LOCAL
             && vs.local_reg[lhs.local_idx] >= 0 && ip + 1 < ins_end
@@ -9506,24 +10355,35 @@ fn vs_store_disp_idx(a: X64Asm&, vs: X64VState&, offsets: const i32[:], idx_v: V
             return true, ip + 2;
         }
 
-        // In-place memory update for unpinned cross-CF i64 local: local.get X; i64.const C; add/sub; local.set X
-        if (k == 0 || k == 1) && w64 && lhs.kind == VK_LOCAL
-            && vs.local_reg[lhs.local_idx] < 0 && rhs.kind == VK_IMM && vs_fits_i32(rhs.imm)
+        // In-place memory update for unpinned cross-CF i64 local:
+        //   local.get X; i64.const C | reg/pinned_local; add/sub/and/or/xor; local.set X
+        if (k == 0 || k == 1 || k == 7 || k == 8 || k == 9) && w64 && lhs.kind == VK_LOCAL
+            && vs.local_reg[lhs.local_idx] < 0
             && ip + 1 < ins_end && m.insns[ip + 1].opcode == 0x21 && m.insns[ip + 1].a == lhs.local_idx
             && !vs_local_below(vs, lhs.local_idx, vs.stack.len)
             && vs_gpcache_find(vs, lhs.local_idx, 0) < 0 {
             let il1 = vs_insn_live(vs, ip + 1);
             if (il1 & (IL_DEAD_DEF | IL_BB_ONLY)) == 0 {
-                let im = rhs.imm as! i32;
-                if im != 0 {
-                    x64_alu_mi(a, true, if k == 0 { 0 } else { 5 }, RBP, vs_ldisp(vs, offsets, lhs.local_idx), im);
+                if (k == 0 || k == 1) && rhs.kind == VK_IMM && vs_fits_i32(rhs.imm) {
+                    let im = rhs.imm as! i32;
+                    if im != 0 {
+                        x64_alu_mi(a, true, if k == 0 { 0 } else { 5 }, RBP, vs_ldisp(vs, offsets, lhs.local_idx), im);
+                    }
+                    if memory64 && k == 0 && rhs.imm <= MEM64_GUARD_TAIL {
+                        vs_bound_add(vs, lhs.local_idx, lhs.local_idx, rhs.imm);
+                    } else {
+                        vs_bound_kill(vs, lhs.local_idx);
+                    }
+                    return true, ip + 2;
                 }
-                if memory64 && k == 0 && rhs.imm <= MEM64_GUARD_TAIL {
-                    vs_bound_add(vs, lhs.local_idx, lhs.local_idx, rhs.imm);
-                } else {
+                if rhs.kind == VK_REG || (rhs.kind == VK_LOCAL && vs.local_reg[rhs.local_idx] >= 0) {
+                    let sr: u8 = if rhs.kind == VK_REG { rhs.reg } else { vs.local_reg[rhs.local_idx] as! u8 };
+                    let mr_op: u8 = if k == 0 { 0x01 } else if k == 1 { 0x29 } else if k == 7 { 0x21 } else if k == 8 { 0x09 } else { 0x31 };
+                    x64_alu_rm(a, true, mr_op, sr, RBP, vs_ldisp(vs, offsets, lhs.local_idx));
+                    if rhs.kind == VK_REG { vs_free_reg(vs, sr); }
                     vs_bound_kill(vs, lhs.local_idx);
+                    return true, ip + 2;
                 }
-                return true, ip + 2;
             }
         }
 
@@ -9936,28 +10796,31 @@ fn vs_store_disp_idx(a: X64Asm&, vs: X64VState&, offsets: const i32[:], idx_v: V
         // Standard add/sub/and/or/xor (with LEA fusion and direct-to-pinned-dest emission!)
         if k == 0 || k == 1 || k == 7 || k == 8 || k == 9 {
             let pr_a, plid_a, ptee_a = vs_peek_pinned_dest(vs, m, ip + 1, ins_end, offsets);
-            // Fast 1-instruction LEA for pinned/cached local or reg +/- imm32
-            if (k == 0 || k == 1) && rhs.kind == VK_IMM && (!w64 || vs_fits_i32(rhs.imm))
-                && (lhs.kind == VK_LOCAL || (lhs.kind == VK_REG && pr_a >= 0)) {
-                let sr_i: i32 = if lhs.kind == VK_REG { lhs.reg as i32 }
-                    else if vs.local_reg[lhs.local_idx] >= 0 { vs.local_reg[lhs.local_idx] as i32 }
-                    else { vs_gpcache_find(vs, lhs.local_idx, 0) };
-                let im = rhs.imm as! i32;
+            // Fast 1-instruction LEA for pinned/cached local or reg +/- imm32 (either operand order for add)
+            let lea_swap = k == 0 && lhs.kind == VK_IMM && rhs.kind != VK_IMM && (!w64 || vs_fits_i32(lhs.imm));
+            let lea_base = if lea_swap { rhs } else { lhs };
+            let lea_imm_v = if lea_swap { lhs } else { rhs };
+            if (k == 0 || k == 1) && lea_imm_v.kind == VK_IMM && (!w64 || vs_fits_i32(lea_imm_v.imm))
+                && (lea_base.kind == VK_LOCAL || (lea_base.kind == VK_REG && pr_a >= 0)) {
+                let sr_i: i32 = if lea_base.kind == VK_REG { lea_base.reg as i32 }
+                    else if vs.local_reg[lea_base.local_idx] >= 0 { vs.local_reg[lea_base.local_idx] as i32 }
+                    else { vs_gpcache_find(vs, lea_base.local_idx, 0) };
+                let im = lea_imm_v.imm as! i32;
                 if sr_i >= 0 && (k == 0 || im != -2147483648) {
                     let sr = sr_i as! u8;
                     let disp = if k == 0 { im } else { 0 - im };
                     if pr_a >= 0 {
                         let dr = pr_a as! u8;
                         if disp == 0 {
-                            if dr != sr || (!w64 && (lhs.kind != VK_REG || !lhs.zext32)) { x64_mov_rr(a, w64, dr, sr); }
+                            if dr != sr || (!w64 && (lea_base.kind != VK_REG || !lea_base.zext32)) { x64_mov_rr(a, w64, dr, sr); }
                         } else {
                             x64_lea_disp_w(a, w64, dr, sr, disp);
                         }
-                        if lhs.kind == VK_REG { vs_free_reg(vs, sr); }
-                        if memory64 && w64 && k == 0 && lhs.kind == VK_LOCAL && rhs.imm <= MEM64_GUARD_TAIL {
-                            vs_bound_add(vs, plid_a, lhs.local_idx, rhs.imm);
-                        } else if memory64 && w64 && k == 0 && lhs.kind == VK_REG && lhs.base_loc >= 0 && (lhs.base_off as u64) + rhs.imm <= MEM64_GUARD_TAIL {
-                            vs_bound_add(vs, plid_a, lhs.base_loc as u32, (lhs.base_off as u64) + rhs.imm);
+                        if lea_base.kind == VK_REG { vs_free_reg(vs, sr); }
+                        if memory64 && w64 && k == 0 && lea_base.kind == VK_LOCAL && lea_imm_v.imm <= MEM64_GUARD_TAIL {
+                            vs_bound_add(vs, plid_a, lea_base.local_idx, lea_imm_v.imm);
+                        } else if memory64 && w64 && k == 0 && lea_base.kind == VK_REG && lea_base.base_loc >= 0 && (lea_base.base_off as u64) + lea_imm_v.imm <= MEM64_GUARD_TAIL {
+                            vs_bound_add(vs, plid_a, lea_base.base_loc as u32, (lea_base.base_off as u64) + lea_imm_v.imm);
                         } else {
                             vs_bound_kill(vs, plid_a);
                         }
@@ -9967,13 +10830,13 @@ fn vs_store_disp_idx(a: X64Asm&, vs: X64VState&, offsets: const i32[:], idx_v: V
                     let dst = vs_alloc_reg(a, vs, offsets, vs_reg_bit(sr));
                     if disp == 0 { x64_mov_rr(a, w64, dst, sr); }
                     else { x64_lea_disp_w(a, w64, dst, sr, disp); }
-                    let track_bo = memory64 && op == 0x7C && lhs.kind == VK_LOCAL && rhs.imm <= 0x7FFFFFFF;
+                    let track_bo = memory64 && op == 0x7C && lea_base.kind == VK_LOCAL && lea_imm_v.imm <= 0x7FFFFFFF;
                     vs.stack.push(VVal {
                         kind: VK_REG,
                         reg: dst,
                         zext32: !w64,
-                        base_loc: if track_bo { lhs.local_idx as i32 } else { -1 },
-                        base_off: if track_bo { rhs.imm as! u32 } else { 0 },
+                        base_loc: if track_bo { lea_base.local_idx as i32 } else { -1 },
+                        base_off: if track_bo { lea_imm_v.imm as! u32 } else { 0 },
                         ..
                     });
                     return true, ip + 1;
@@ -10756,12 +11619,18 @@ fn vs_store_disp_idx(a: X64Asm&, vs: X64VState&, offsets: const i32[:], idx_v: V
                 x64_load_idx64_d(a, t0, R12, sreg, 0);
                 if n == 8 {
                     x64_store_idx64_d(a, R12, dreg, t0, 0);
-                } else {
+                } else if ((both | vs_reg_bit(t0) | vs.pinned_mask) & 0x0887) != 0x0887 {
                     let t1 = vs_alloc_reg(a, vs, offsets, both | vs_reg_bit(t0));
                     x64_load_idx64_d(a, t1, R12, sreg, (n - 8) as! i32);
                     x64_store_idx64_d(a, R12, dreg, t0, 0);
                     x64_store_idx64_d(a, R12, dreg, t1, (n - 8) as! i32);
                     vs_free_reg(vs, t1);
+                } else {
+                    let x0 = vs_alloc_xmm(a, vs, offsets);
+                    x64_movsd_idx_d(a, x0, R12, sreg, (n - 8) as! i32);
+                    x64_store_idx64_d(a, R12, dreg, t0, 0);
+                    x64_movsd_store_idx_d(a, R12, dreg, x0, (n - 8) as! i32);
+                    vs_free_xmm(vs, x0);
                 }
                 vs_free_reg(vs, t0);
             } else if n >= 4 {
@@ -10769,12 +11638,18 @@ fn vs_store_disp_idx(a: X64Asm&, vs: X64VState&, offsets: const i32[:], idx_v: V
                 x64_load_idx32_d(a, t0, R12, sreg, 0);
                 if n == 4 {
                     x64_store_idx32_d(a, R12, dreg, t0, 0);
-                } else {
+                } else if ((both | vs_reg_bit(t0) | vs.pinned_mask) & 0x0887) != 0x0887 {
                     let t1 = vs_alloc_reg(a, vs, offsets, both | vs_reg_bit(t0));
                     x64_load_idx32_d(a, t1, R12, sreg, (n - 4) as! i32);
                     x64_store_idx32_d(a, R12, dreg, t0, 0);
                     x64_store_idx32_d(a, R12, dreg, t1, (n - 4) as! i32);
                     vs_free_reg(vs, t1);
+                } else {
+                    let x0 = vs_alloc_xmm(a, vs, offsets);
+                    x64_movss_idx_d(a, x0, R12, sreg, (n - 4) as! i32);
+                    x64_store_idx32_d(a, R12, dreg, t0, 0);
+                    x64_movss_store_idx_d(a, R12, dreg, x0, (n - 4) as! i32);
+                    vs_free_xmm(vs, x0);
                 }
                 vs_free_reg(vs, t0);
             } else if n >= 2 {
@@ -10782,12 +11657,20 @@ fn vs_store_disp_idx(a: X64Asm&, vs: X64VState&, offsets: const i32[:], idx_v: V
                 x64_load_idx16_zx_d(a, t0, R12, sreg, 0);
                 if n == 2 {
                     x64_store_idx16_d(a, R12, dreg, t0, 0);
-                } else {
+                } else if ((both | vs_reg_bit(t0) | vs.pinned_mask) & 0x0887) != 0x0887 {
                     let t1 = vs_alloc_reg(a, vs, offsets, both | vs_reg_bit(t0));
                     x64_load_idx16_zx_d(a, t1, R12, sreg, 1);
                     x64_store_idx16_d(a, R12, dreg, t0, 0);
                     x64_store_idx16_d(a, R12, dreg, t1, 1);
                     vs_free_reg(vs, t1);
+                } else {
+                    let x0 = vs_alloc_xmm(a, vs, offsets);
+                    x64_movd_xmm_gpr(a, x0, t0);
+                    x64_load_idx16_zx_d(a, t0, R12, sreg, 1);
+                    x64_store_idx16_d(a, R12, dreg, t0, 1);
+                    x64_movd_gpr_xmm(a, t0, x0);
+                    x64_store_idx16_d(a, R12, dreg, t0, 0);
+                    vs_free_xmm(vs, x0);
                 }
                 vs_free_reg(vs, t0);
             } else {
