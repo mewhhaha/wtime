@@ -1133,6 +1133,74 @@ def check_ubound_sib_movzx_and_vpair(aot: str, conf: str, tmp: Path) -> None:
         run([aot, str(and_wasm), "--backend", "x64", *extra, "-o", str(exe)])
         run([str(exe)])
 
+    # 2b. 64-bit high-half immediates with low32 == 0 must NEVER trigger alu_noop
+    #     (preserving stale ubound) for add/sub/or/xor in either operand order!
+    high_imm_wat = """(module
+      (memory (export "memory") i64 1 2)
+      (func $add_rhs_and (param $x i64) (result i64)
+        (i64.and (i64.add (i64.and (local.get $x) (i64.const 255)) (i64.const 0x100000000)) (i64.const 255)))
+      (func $add_lhs_and (param $x i64) (result i64)
+        (i64.and (i64.add (i64.const 0x100000000) (i64.and (local.get $x) (i64.const 255))) (i64.const 255)))
+      (func $sub_rhs_and (param $x i64) (result i64)
+        (i64.and (i64.sub (i64.and (local.get $x) (i64.const 255)) (i64.const 0x100000000)) (i64.const 255)))
+      (func $or_rhs_and (param $x i64) (result i64)
+        (i64.and (i64.or (i64.and (local.get $x) (i64.const 255)) (i64.const 0x100000000)) (i64.const 255)))
+      (func $or_lhs_and (param $x i64) (result i64)
+        (i64.and (i64.or (i64.const 0x100000000) (i64.and (local.get $x) (i64.const 255))) (i64.const 255)))
+      (func $xor_rhs_and (param $x i64) (result i64)
+        (i64.and (i64.xor (i64.and (local.get $x) (i64.const 255)) (i64.const 0x100000000)) (i64.const 255)))
+      (func $xor_lhs_and (param $x i64) (result i64)
+        (i64.and (i64.xor (i64.const 0x100000000) (i64.and (local.get $x) (i64.const 255))) (i64.const 255)))
+      (func $or_br_rhs (param $x i64) (result i32)
+        (if (result i32) (i64.eqz (i64.or (local.get $x) (i64.const 0x100000000)))
+          (then (i32.const 1)) (else (i32.const 0))))
+      (func $or_br_lhs (param $x i64) (result i32)
+        (if (result i32) (i64.eqz (i64.or (i64.const 0x100000000) (i64.add (local.get $x) (i64.const 0))))
+          (then (i32.const 1)) (else (i32.const 0))))
+      (func $xor_br_rhs (param $x i64) (result i32)
+        (if (result i32) (i64.eqz (i64.xor (local.get $x) (i64.const 0x100000000)))
+          (then (i32.const 1)) (else (i32.const 0))))
+      (func (export "oob_add_rhs") (param $x i32) (result i32)
+        (i32.load8_u (i64.add (i64.and (i64.extend_i32_u (local.get $x)) (i64.const 255)) (i64.const 0x100000000))))
+      (func (export "oob_add_lhs") (param $x i32) (result i32)
+        (i32.load8_u (i64.add (i64.const 0x100000000) (i64.and (i64.extend_i32_u (local.get $x)) (i64.const 255)))))
+      (func (export "oob_sub_rhs") (param $x i32) (result i32)
+        (i32.load8_u (i64.sub (i64.and (i64.extend_i32_u (local.get $x)) (i64.const 255)) (i64.const 0x100000000))))
+      (func (export "oob_or_rhs") (param $x i32) (result i32)
+        (i32.load8_u (i64.or (i64.and (i64.extend_i32_u (local.get $x)) (i64.const 255)) (i64.const 0x100000000))))
+      (func (export "oob_xor_lhs") (param $x i32) (result i32)
+        (i32.load8_u (i64.xor (i64.const 0x100000000) (i64.and (i64.extend_i32_u (local.get $x)) (i64.const 255)))))
+      (func (export "_start")
+        (local $x i64) (local $z i64) (local $hi i64)
+        (i64.store (i64.const 0) (i64.const 7))
+        (i64.store (i64.const 8) (i64.const 0))
+        (i64.store (i64.const 16) (i64.const 0x100000000))
+        (local.set $x (i64.load (i64.const 0)))
+        (local.set $z (i64.load (i64.const 8)))
+        (local.set $hi (i64.load (i64.const 16)))
+        (if (i64.ne (call $add_rhs_and (local.get $x)) (i64.const 7)) (then (unreachable)))
+        (if (i64.ne (call $add_lhs_and (local.get $x)) (i64.const 7)) (then (unreachable)))
+        (if (i64.ne (call $sub_rhs_and (local.get $x)) (i64.const 7)) (then (unreachable)))
+        (if (i64.ne (call $or_rhs_and (local.get $x)) (i64.const 7)) (then (unreachable)))
+        (if (i64.ne (call $or_lhs_and (local.get $x)) (i64.const 7)) (then (unreachable)))
+        (if (i64.ne (call $xor_rhs_and (local.get $x)) (i64.const 7)) (then (unreachable)))
+        (if (i64.ne (call $xor_lhs_and (local.get $x)) (i64.const 7)) (then (unreachable)))
+        (if (i32.ne (call $or_br_rhs (local.get $z)) (i32.const 0)) (then (unreachable)))
+        (if (i32.ne (call $or_br_lhs (local.get $z)) (i32.const 0)) (then (unreachable)))
+        (if (i32.ne (call $xor_br_rhs (local.get $z)) (i32.const 0)) (then (unreachable)))
+        (if (i32.ne (call $xor_br_rhs (local.get $hi)) (i32.const 1)) (then (unreachable)))))"""
+    high_imm_wasm = encode(conf, tmp, "high-imm-alu-noop", high_imm_wat)
+    for extra, tag in (([], "opt"), (["--guard-pages"], "gp"), (["--opt-size"], "small"), (["--target-cpu", "x86-64-v2"], "v2"), (["--baseline"], "base")):
+        exe = tmp / f"high-imm-alu-noop-{tag}.elf"
+        run([aot, str(high_imm_wasm), "--backend", "x64", *extra, "-o", str(exe)])
+        run([str(exe)])
+    for extra, tag in (([], "opt"), (["--guard-pages"], "gp")):
+        hi_so = tmp / f"high-imm-alu-noop-{tag}.so"
+        run([aot, str(high_imm_wasm), "--backend", "x64", "--cdylib", *extra, "-o", str(hi_so)])
+        for fn_name in ("oob_add_rhs", "oob_add_lhs", "oob_sub_rhs", "oob_or_rhs", "oob_xor_lhs"):
+            rc_oob, _ = call_cdylib_i32(hi_so, fn_name, 7)
+            assert rc_oob != 0, f"expected OOB trap for {fn_name} ({tag}), got rc={rc_oob}"
+
     # 3. Deferred i64x2 vpair across cold-terminating traps, non-last-use materialization,
     #    RCX shift eviction, call materialization, and actual cold-trap execution.
     vpair_wat = """(module

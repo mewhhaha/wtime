@@ -9427,12 +9427,12 @@ fn vs_store_disp_idx(a: X64Asm&, vs: X64VState&, offsets: const i32[:], idx_v: V
                         } else if rhs.kind == VK_REG && lhs.kind != VK_REG {
                             vs_gpcache_evict_reg(a, vs, offsets, rhs.reg);
                             vs_emit_alu_vval(a, vs, offsets, w64, k, rhs.reg, lhs);
-                            if lhs.kind == VK_IMM && (lhs.imm as! i32) == 0 { x64_test_rr(a, w64, rhs.reg, rhs.reg); }
+                            if lhs.kind == VK_IMM && (if w64 { lhs.imm == 0 } else { (lhs.imm as! u32) == 0 }) { x64_test_rr(a, w64, rhs.reg, rhs.reg); }
                             vs_free_reg(vs, rhs.reg);
                         } else {
                             let dst = vs_vval_to_writable(a, vs, offsets, lhs, w64, rm);
                             vs_emit_alu_vval(a, vs, offsets, w64, k, dst, rhs);
-                            if rhs.kind == VK_IMM && (rhs.imm as! i32) == 0 { x64_test_rr(a, w64, dst, dst); }
+                            if rhs.kind == VK_IMM && (if w64 { rhs.imm == 0 } else { (rhs.imm as! u32) == 0 }) { x64_test_rr(a, w64, dst, dst); }
                             vs_free_reg(vs, dst);
                         }
                         vs_gpcache_flush(a, vs, offsets, !is_if);
@@ -10019,13 +10019,13 @@ fn vs_store_disp_idx(a: X64Asm&, vs: X64VState&, offsets: const i32[:], idx_v: V
             // Commutative: if rhs is an owned VK_REG and lhs is NOT VK_REG, reuse rhs as dst!
             if (k == 0 || k == 7 || k == 8 || k == 9) && rhs.kind == VK_REG && lhs.kind != VK_REG {
                 vs_gpcache_evict_reg(a, vs, offsets, rhs.reg);
-                let alu_noop = lhs.kind == VK_IMM && (k == 0 || k == 8 || k == 9) && (lhs.imm as! i32) == 0;
+                let alu_noop = lhs.kind == VK_IMM && (k == 0 || k == 8 || k == 9) && (if w64 { lhs.imm == 0 } else { (lhs.imm as! u32) == 0 });
                 let ub = vs_alu_ubound(k, w64, rhs, lhs, alu_noop);
                 vs_emit_alu_vval(a, vs, offsets, w64, k, rhs.reg, lhs);
                 vs.stack.push(VVal { kind: VK_REG, reg: rhs.reg, zext32: (!w64 && (!alu_noop || rhs.zext32)) || ub > 0, ubound: ub, .. });
                 return true, ip + 1;
             }
-            let alu_noop = rhs.kind == VK_IMM && (k == 0 || k == 1 || k == 8 || k == 9) && (rhs.imm as! i32) == 0;
+            let alu_noop = rhs.kind == VK_IMM && (k == 0 || k == 1 || k == 8 || k == 9) && (if w64 { rhs.imm == 0 } else { (rhs.imm as! u32) == 0 });
             let ub = vs_alu_ubound(k, w64, lhs, rhs, alu_noop);
             let dst = vs_vval_to_writable(a, vs, offsets, lhs, w64, rm);
             vs_emit_alu_vval(a, vs, offsets, w64, k, dst, rhs);
