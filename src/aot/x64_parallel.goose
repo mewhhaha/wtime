@@ -647,12 +647,13 @@ fn try_compile_x64_parallel(
         if m_out.memories[0].limits.min > mp { mp = m_out.memories[0].limits.min; }
         if (mp << sh) >= 67108864 { lazy_sparse = true; }
     }
-    let implicit_guards = !options.cdylib && !options.spectre && !sparse_host
+    let view_worker = x64_view_worker_index(m_out, options.cdylib, guards, process_lib);
+    let implicit_guards = view_worker < 0 && !options.cdylib && !options.spectre && !sparse_host
         && m_out.imported_memories == 0 && m_out.memories.len > 0
         && !m_out.memories[0].shared
         && m_out.memories[0].index_type == wtype::IndexType.I32
         && m_out.memories[0].page_size_log2 == 16;
-    let implicit_guards64 = !options.cdylib && !options.spectre && !sparse_host
+    let implicit_guards64 = view_worker < 0 && !options.cdylib && !options.spectre && !sparse_host
         && m_out.imported_memories == 0 && m_out.memories.len > 0
         && !m_out.memories[0].shared
         && m_out.memories[0].index_type == wtype::IndexType.I64

@@ -556,6 +556,22 @@ def check_compact_initializers(aot: str, conf: str, tmp: Path) -> None:
             assert call_cdylib_i32(lib, "read", index) == (0, image[index])
 
 
+def check_loop_carried_local(aot: str, conf: str, tmp: Path) -> None:
+    wasm = encode(conf, tmp, "loop_carried", """(module (memory 1)
+      (func (export "_start") (result i32) (local $i i32) (local $prev i32) (local $t i32)
+        loop
+          local.get $prev local.set $t
+          local.get $i local.set $prev
+          local.get $i i32.const 2 i32.shl
+          local.get $i i32.const 2 i32.shl i32.load i32.store
+          local.get $i i32.const 1 i32.add local.tee $i i32.const 33 i32.lt_u br_if 0
+        end local.get $t))""")
+    for cpu in ("generic", "native"):
+        exe = tmp / f"loop_carried-{cpu}"
+        run([aot, str(wasm), "--backend", "x64", "--target-cpu", cpu, "-o", str(exe)])
+        run([str(exe)], expect=31)
+
+
 def check_backward_copies(aot: str, conf: str, tmp: Path) -> None:
     # A one-byte shift requires each block to be loaded before it is stored.
     # Keep vector data live across the copy and check both untouched edges.
@@ -820,6 +836,7 @@ def main() -> int:
         check_cold_call_args(aot, conf, tmp)
         check_named_calls(aot, conf, tmp)
         check_shared_lookups(aot, conf, tmp)
+        check_loop_carried_local(aot, conf, tmp)
         check_backward_copies(aot, conf, tmp)
         check_compact_initializers(aot, conf, tmp)
         check_byte_hash(aot, conf, cli, tmp)

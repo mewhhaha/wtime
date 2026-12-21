@@ -637,21 +637,27 @@ fn a64_emit_compressed_elf64(
     a64_mov_imm64(s, 1, 0xD61F0260); // br x19
     a64_emit(s, 0xB9000401);         // str w1, [x0, #4]
 
-    // 4. Data/instruction cache maintenance over [code_vaddr .. code_vaddr + code_len + 64]
+    // 4. Data/instruction cache maintenance over the code and the 8-byte trampoline
     {
         let l_dc = a64_new_label(s);
         let l_ic = a64_new_label(s);
         a64_mov_rr(s, true, 0, 9);
-        a64_mov_imm64(s, 1, code_vaddr + code_len + 64);
+        a64_mov_imm64(s, 1, tramp_vaddr + 8);
+        a64_emit(s, 0xD53B0023); // mrs x3, ctr_el0
+        a64_emit(s, 0xD3504C64); // ubfx x4, x3, #16, #4 (DminLine)
+        a64_emit(s, 0x92400C65); // and x5, x3, #15 (IminLine)
+        a64_mov_imm64(s, 2, 4);
+        a64_lslv(s, true, 4, 2, 4);
+        a64_lslv(s, true, 5, 2, 5);
         a64_bind(s, l_dc);
         a64_emit(s, 0xD50B7B20); // dc cvau, x0
-        a64_add_imm(s, true, 0, 0, 64);
+        a64_add_rr(s, true, 0, 0, 4);
         a64_cmp(s, 0, 1, 3, l_dc);
         a64_emit(s, 0xD5033B9F); // dsb ish
         a64_mov_rr(s, true, 0, 9);
         a64_bind(s, l_ic);
         a64_emit(s, 0xD50B7520); // ic ivau, x0
-        a64_add_imm(s, true, 0, 0, 64);
+        a64_add_rr(s, true, 0, 0, 5);
         a64_cmp(s, 0, 1, 3, l_ic);
         a64_emit(s, 0xD5033B9F); // dsb ish
         a64_emit(s, 0xD5033FDF); // isb
@@ -662,11 +668,13 @@ fn a64_emit_compressed_elf64(
     a64_mov_imm64(s, 1, ro_vaddr - code_vaddr);
     a64_movz(s, true, 2, 5, 0);
     a64_syscall(s, 226);
+    a64_cbz(s, true, 0, true, l_fail);
     if ro_len > 0 {
         a64_mov_imm64(s, 0, ro_vaddr);
         a64_mov_imm64(s, 1, align_up(ro_len, 65536));
         a64_movz(s, true, 2, 1, 0);
         a64_syscall(s, 226);
+        a64_cbz(s, true, 0, true, l_fail);
     }
 
     // 6. Restore original Linux SP, set up SYS_munmap(stub_vaddr, stub_map_len), and jump to trampoline!

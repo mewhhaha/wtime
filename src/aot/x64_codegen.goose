@@ -3732,6 +3732,8 @@ fn x64_install_guard_sigsegv(a: X64Asm&, bounds_trap: i64, guard_window: u64 = 0
     x64_mov_ri32(a, RAX, 13); // SYS_rt_sigaction
     x64_syscall(a);
     x64_add_ri(a, true, RSP, 32);
+    x64_test_rr(a, true, RAX, RAX);
+    x64_jcc(a, CC_NE, bounds_trap);
     x64_jmp(a, done);
 
     x64_bind(a, restorer);
@@ -4770,9 +4772,10 @@ fn compile_x64_emit_all(
             return wtype::err_ok();
         }
     }
-    let pack = !a.signal_state && a.tls_table < 0;
+    let flat_tool = a.platform_call >= 0;
+    let pack = !flat_tool && !a.signal_state && a.tls_table < 0;
     let state_sz: u64 = if a.signal_state { 96 } else { 0 };
-    let tiny = static_is_tiny(EM_X86_64, a.code.len as u64, a.rodata.len as u64, frame, state_sz, a.tls_table >= 0, false);
+    let tiny = static_is_tiny(EM_X86_64, a.code.len as u64, a.rodata.len as u64, frame, state_sz, a.tls_table >= 0, flat_tool);
     let code_vaddr = if tiny { ELF_BASE_VADDR + ELF_TINY_CODE } else { ELF_BASE_VADDR + ELF_CODE_OFFSET };
     let ro_off = if tiny { align_up(ELF_TINY_CODE + (a.code.len as u64), 16) } else { static_ro_offset(a.code.len as u64, a.rodata.len as u64, pack) };
     let ro_vaddr = ELF_BASE_VADDR + ro_off;
@@ -4783,10 +4786,10 @@ fn compile_x64_emit_all(
     x64_patch_fixups_pic(a, code_vaddr, ro_vaddr, state);
     if dg_st {
         let _ = emit_static_elf64(EM_X86_64, a.code, a.rodata, a.labels[entry_lbl] as u64, out,dg_st.defs,frame,pack,
-            state_sz,a.tls_table >= 0);
+            state_sz,a.tls_table >= 0,flat_tool);
     } else {
         let _ = emit_static_elf64(EM_X86_64, a.code, a.rodata, a.labels[entry_lbl] as u64, out,[],frame,pack,
-            state_sz,a.tls_table >= 0);
+            state_sz,a.tls_table >= 0,flat_tool);
     }
     return wtype::err_ok();
 }
@@ -4938,6 +4941,22 @@ fn compile_x64_with_linker<Bind>(m: const wdec::Module&, cdylib: bool, guards: b
         spectre, debug_info, small, embedding, library, needs_sup, func_lbls, pblobs, session, Bind);
 }
 
+fn x64_view_worker_index(m: const wdec::Module&, cdylib: bool, guards: bool, process_lib: const u8[:]) -> i64 {
+    if guards && !cdylib && supports_memory_workers(process_lib) && m.memories.len == 1 && m.memories[0].page_size_log2 == 16 {
+        for imp in m.imports {
+            if wdec::mod_slice(m,imp.module_span) != "env" || wdec::mod_slice(m,imp.name_span) != "wt_view_spawn" { continue; }
+            for ex in m.exports {
+                if ex.kind != wtype::ExternalKind.Func || ex.index < m.imported_funcs
+                    || wdec::mod_slice(m,ex.name) != "_start" { continue; }
+                let idx,_ = wdec::mod_func_type_idx(m,ex.index);
+                let sig = m.subtypes[idx];
+                if sig.len1 == 0 && sig.len2 == 0 { return ex.index as i64; }
+            }
+        }
+    }
+    return -1;
+}
+
 fn compile_x64_with_labels<Bind>(
     a: X64Asm&, m: const wdec::Module&, cdylib: bool, guards: bool,
     support: const u8[:], process_lib: const u8[:], pgo: Pgo&?, out: u8[>..]&,
@@ -4949,21 +4968,9 @@ fn compile_x64_with_labels<Bind>(
 ) -> wtype::Error {
 
     let entry_lbl = x64_new_label(a);
-    var worker: i64 = -1;
-    var thread: i64 = -1;
-    if guards && !cdylib && m.memories.len == 1 && m.memories[0].page_size_log2 == 16 {
-        for imp in m.imports {
-            if wdec::mod_slice(m,imp.module_span) != "env" || wdec::mod_slice(m,imp.name_span) != "wt_view_spawn" { continue; }
-            for ex in m.exports {
-                if ex.kind != wtype::ExternalKind.Func || ex.index < m.imported_funcs
-                    || wdec::mod_slice(m,ex.name) != "_start" { continue; }
-                let idx,_ = wdec::mod_func_type_idx(m,ex.index);
-                let sig = m.subtypes[idx];
-                if sig.len1 == 0 && sig.len2 == 0 { worker = func_lbls[ex.index]; }
-            }
-        }
-        if worker >= 0 && supports_memory_workers(process_lib) { thread = x64_new_label(a); }
-    }
+    let worker_idx = x64_view_worker_index(m, cdylib, guards, process_lib);
+    let worker = if worker_idx >= 0 { func_lbls[worker_idx] } else { -1 };
+    let thread = if worker_idx >= 0 { x64_new_label(a) } else { -1 };
     let normal_exit = host_exit(a, !cdylib);
     let exit_lbl = if thread >= 0 { view_thread_exit(a,normal_exit) } else { normal_exit };
     let landing = if library { x64_new_label(a) } else { -1 };

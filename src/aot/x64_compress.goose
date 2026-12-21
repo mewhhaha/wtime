@@ -1125,6 +1125,8 @@ fn x64_emit_compressed_elf64(
     let l_mmap_ok = x64_new_label(s);
     x64_cmp_ri(s, true, RAX, ELF_CODE_VADDR as i32);
     x64_jcc(s, CC_E, l_mmap_ok);
+    let l_fail = x64_new_label(s);
+    x64_bind(s, l_fail);
     x64_mov_ri32(s, RAX, 231);
     x64_mov_ri32(s, RDI, 126);
     x64_syscall(s);
@@ -1508,12 +1510,16 @@ fn x64_emit_compressed_elf64(
     x64_mov_ri_opt(s, true, RSI, ro_vaddr - ELF_CODE_VADDR);
     x64_mov_ri32(s, RDX, 5);
     x64_syscall(s);
+    x64_test_rr(s, true, RAX, RAX);
+    x64_jcc(s, CC_NE, l_fail);
     if ro_len > 0 {
         x64_mov_ri32(s, RAX, 10);
         x64_mov_ri_opt(s, true, RDI, ro_vaddr);
         x64_mov_ri_opt(s, true, RSI, align_up(ro_len, 4096));
         x64_mov_ri32(s, RDX, 1);
         x64_syscall(s);
+        x64_test_rr(s, true, RAX, RAX);
+        x64_jcc(s, CC_NE, l_fail);
     }
     x64_mov_ri_opt(s, true, RAX, tramp_vaddr);
     s.code.append([0xFF, 0xE0]); // jmp rax

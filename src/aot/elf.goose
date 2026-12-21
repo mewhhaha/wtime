@@ -92,10 +92,8 @@ fn emit_static_elf64(
         binary::write_u64le(out, 4096);
         push_zeros(out, (ELF_TINY_CODE as i64) - out.len);
         out.append(code);
-        if ro_len > 0 {
-            push_zeros(out, (ro_off as i64) - out.len);
-            out.append(rodata);
-        }
+        push_zeros(out, (ro_off as i64) - out.len);
+        out.append(rodata);
         return ro_vaddr;
     }
     let ro_off = static_ro_offset(code_len,ro_len,small);

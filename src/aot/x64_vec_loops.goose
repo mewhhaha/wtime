@@ -893,6 +893,17 @@ fn vec_analyze_loop(
         if code[p].opcode == 0x0D { return plan; }
     }
 
+    // A scalar remainder restores temporary locals only if their values can
+    // be reconstructed without reading a skipped iteration's definitions.
+    for p in 1..body_end {
+        if code[p].opcode != 0x21 || (store_count == 0 && p == body_end - 1) { continue; }
+        for q in 1..p {
+            if code[q].a != code[p].a { continue; }
+            if code[q].opcode == 0x21 || code[q].opcode == 0x22 { break; }
+            if code[q].opcode == 0x20 { return plan; }
+        }
+    }
+
     // Elementwise memory-writing loop: single store right at `body_end - 1`.
     if store_count == 1 {
         let st_ins = code[body_end - 1];

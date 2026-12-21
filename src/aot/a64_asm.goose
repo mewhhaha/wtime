@@ -45,8 +45,7 @@ root struct A64Asm {
     implicit_guards64: bool = false,
     compress: bool = false,
     use_local_traps: bool = false,
-    body_word_start: i64 = 0,
-    local_trap_ids: i64[21] = [-1; 21],
+    local_trap_words: i64[21] = [-1; 21],
     store_memory: bool = false,
     long_forward: bool = false,
     long_traps_end: i64 = 0,
@@ -384,46 +383,32 @@ fn a64_bl(a: A64Asm&, lbl: i64) {
     a64_emit(a, 0x94000000);
 }
 
-fn a64_local_trap_target(a: A64Asm&, lbl: i64) -> i64 {
-    if !a.use_local_traps || a.words.len - a.body_word_start >= 200000 { return -1; }
-    if lbl == a.memory_trap && lbl >= 0 {
-        if a.local_trap_ids[20] < 0 { a.local_trap_ids[20] = a64_new_label(a); }
-        return a.local_trap_ids[20];
-    }
-    for i in 0..20 {
-        if lbl == a.traps[i] && lbl >= 0 {
-            if a.local_trap_ids[i] < 0 { a.local_trap_ids[i] = a64_new_label(a); }
-            return a.local_trap_ids[i];
+// Place a long branch at the first use and share it with subsequent sites
+// while their signed imm19 can reach it. This also handles very large bodies.
+fn a64_local_trap(a: A64Asm&, lbl: i64, branch: u32, inverse: u32) -> bool {
+    if !a.use_local_traps || lbl < 0 { return false; }
+    var slot: i64 = 20;
+    if lbl != a.memory_trap {
+        for i in 0..20 {
+            if lbl == a.traps[i] { slot = i; break; }
         }
+        if slot == 20 { return false; }
     }
-    return -1;
-}
-
-fn a64_emit_local_traps(a: A64Asm&) {
-    if a.local_trap_ids[20] >= 0 {
-        a64_bind(a, a.local_trap_ids[20]);
-        a64_b(a, a.memory_trap);
-        a.local_trap_ids[20] = -1;
+    let previous = a.local_trap_words[slot];
+    let distance = a.words.len - previous;
+    if previous >= 0 && distance <= 262144 {
+        a64_emit(a, branch | ((((-distance) as! u32) & 0x7FFFF) << 5));
+    } else {
+        a64_emit(a, inverse | (2 << 5));
+        a.local_trap_words[slot] = a.words.len;
+        a64_b(a, lbl);
     }
-    for i in 0..20 {
-        if a.local_trap_ids[i] >= 0 {
-            a64_bind(a, a.local_trap_ids[i]);
-            a64_b(a, a.traps[i]);
-            a.local_trap_ids[i] = -1;
-        }
-    }
+    return true;
 }
 
 fn a64_bcond(a: A64Asm&, cond: u8, lbl: i64) {
-    // Redirect far trap labels to a single per-body trampoline (`b.cond local` = 4B
-    // instead of `b.inv +8; b far` = 8B at every trap site!).
-    let local_t = a64_local_trap_target(a, lbl);
-    if local_t >= 0 {
-        a.fixups.push(A64Fixup { word_idx: a.words.len, label: local_t, kind: 2, cond: cond });
-        let c32: u32 = cond;
-        a64_emit(a, 0x54000000 | c32);
-        return;
-    }
+    let branch = 0x54000000 | (cond as u32);
+    if a64_local_trap(a, lbl, branch, branch ^ 1) { return; }
     // A conditional branch has only 19 displacement bits. Trap landings
     // near the beginning of a large image can require a full B immediate.
     if (a.long_traps_end > 0 && lbl < a.long_traps_end) ||
@@ -440,12 +425,8 @@ fn a64_bcond(a: A64Asm&, cond: u8, lbl: i64) {
 
 fn a64_cbz(a: A64Asm&, sf64: bool, rt: u32, nz: bool, lbl: i64) {
     let base: u32 = (if sf64 { 0xB4000000 } else { 0x34000000 }) | (if nz { 0x01000000 } else { 0 });
-    let local_t = a64_local_trap_target(a, lbl);
-    if local_t >= 0 {
-        a.fixups.push(A64Fixup { word_idx: a.words.len, label: local_t, kind: 3, cond: 0 });
-        a64_emit(a, base | (rt & 31));
-        return;
-    }
+    let branch = base | (rt & 31);
+    if a64_local_trap(a, lbl, branch, branch ^ 0x01000000) { return; }
     if (a.long_traps_end > 0 && lbl < a.long_traps_end) ||
         (a.labels[lbl] < 0 && a.long_forward) ||
         (a.labels[lbl] >= 0 && a.words.len-a.labels[lbl] > 262144) {

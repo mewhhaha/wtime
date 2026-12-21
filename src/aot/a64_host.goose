@@ -603,7 +603,7 @@ fn a64_high_bank(a: A64Asm&, m: const wdec::Module&) {
     a64_add_rr(a,true,2,21,2);
 }
 
-fn a64_install_guard_sigsegv(a: A64Asm&, bounds_trap: i64, guard_window: u64) {
+fn a64_install_guard_sigsegv(a: A64Asm&, bounds_trap: i64, guard_window: u64, setup_trap: i64) {
     let handler = a64_new_label(a);
     let after = a64_new_label(a);
     let not_guard = a64_new_label(a);
@@ -620,10 +620,13 @@ fn a64_install_guard_sigsegv(a: A64Asm&, bounds_trap: i64, guard_window: u64) {
     a64_mov_imm64(a, 3, 8);
     a64_syscall(a, 134);              // rt_sigaction
     a64_frame(a, 32, false);
+    a64_cbz(a, true, 0, true, setup_trap);
     a64_b(a, after);
 
     a64_bind(a, handler);
     // X0=sig, X1=siginfo_t* (si_addr at +16), X2=ucontext_t* (regs[19] at +336)
+    a64_emit(a, 0xB9800823); // ldrsw x3, [x1, #8] (si_code)
+    a64_cmp(a, 3, 31, 13, not_guard);
     a64_ldr64_uoff(a, 3, 1, 16);      // si_addr
     a64_ldr64_uoff(a, 4, 2, 336);     // uc_mcontext.regs[19] = mem0 base
     a64_sub_rr(a, true, 5, 3, 4);     // fault_addr - mem0_base
@@ -726,7 +729,7 @@ fn a64_init_memory(a: A64Asm&, m: const wdec::Module&, trap: i64, library: bool,
             a64_mov_imm64(a, 2, 15);  // MADV_NOHUGEPAGE
             a64_syscall(a, 233);
         }
-        a64_install_guard_sigsegv(a, a.memory_trap, guard_window);
+        a64_install_guard_sigsegv(a, a.memory_trap, guard_window, trap);
     } else if limit > 0 {
         a64_mov_imm64(a,0,0);
         a64_mov_rr(a,true,1,23);

@@ -337,7 +337,7 @@ fn x64_float_fields(a: X64Asm&, vs: X64VState&, m: const wdec::Module&, bi: i64,
 // the first check at its original site and recheck only deeper leaves.
 fn float_stack_check(a: X64Asm&, vs: X64VState&, leaf: X64NumericLeaf, trap: i64, sums: FloatSums&) {
     if leaf.reserve > sums.checked_reserve {
-        if (leaf.reserve as i32) > vs.checked_inline_reserve {
+        if (leaf.reserve as i32) > vs.checked_inline_reserve || vs.stack.len > 0 || vs.save_heights {
             numeric_stack_check(a, leaf, trap);
             if vs.stack.len == 0 && !vs.save_heights {
                 vs.checked_inline_reserve = leaf.reserve as i32;
@@ -536,6 +536,8 @@ fn x64_float_expr(a: X64Asm&, vs: X64VState&, m: const wdec::Module&, bi: i64,
         let ins = m.insns[pc];
         let op = ins.opcode;
         let idx = ins.a;
+        // A push reuses this logical slot after local.set may have popped a borrowed value.
+        if op == 0x20 || op == 0x23 || op == literal { src[top] = top; }
         if sums.field_count > 0 && op >= 0x20 && op <= 0x22 {
             let lane = float_lane(sums, idx);
             if lane >= 0 {

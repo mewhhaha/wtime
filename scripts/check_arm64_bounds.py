@@ -21,6 +21,19 @@ def main():
             subprocess.run(["build/wtime-aot", root / "trap.wasm", "--backend", "aarch64", "-o", root / "trap"], check=True)
             result = subprocess.run(["qemu-aarch64", root / "trap"], capture_output=True, timeout=10)
             assert result.returncode == 1 and b"out of bounds" in result.stderr, (name, result)
+        # Exceed the conditional branch range and the parallel compilation threshold.
+        reads = "local.get 0 i32.load local.set 0 " * 95000
+        helpers = " ".join(f"(func $f{i} (result i32) i32.const {i})" for i in range(16))
+        calls = " ".join(f"call $f{i} drop" for i in range(16))
+        (root / "long.wat").write_text(
+            f'(module (memory 1) {helpers} (func (export "_start") (local i32) {calls} {reads}))')
+        subprocess.run(["wat2wasm", root / "long.wat", "-o", root / "long.wasm"], check=True)
+        for jobs in ("0", "1"):
+            image = root / f"long-{jobs}"
+            subprocess.run(["build/wtime-aot", root / "long.wasm", "--backend", "aarch64",
+                            "--jobs", jobs, "-o", image], check=True)
+            subprocess.run(["qemu-aarch64", image], check=True, timeout=10)
+        assert (root / "long-0").read_bytes() == (root / "long-1").read_bytes()
     print(f"ARM64 trapped on all {len(cases)} out-of-bounds accesses")
 
 

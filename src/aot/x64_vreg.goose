@@ -3500,6 +3500,7 @@ fn vs_push_vval(a: X64Asm&, vs: const X64VState&, offsets: const i32[:], v: VVal
 // Spill vstack[0..count] onto [RSP] in order and remove them from vstack.
 fn vs_spill_prefix(a: X64Asm&, vs: X64VState&, offsets: const i32[:], count: i64) {
     if count <= 0 { return; }
+    vs.checked_inline_reserve = 0; // Physical RSP moves below the previously checked floor.
     let n = if count > vs.stack.len { vs.stack.len } else { count };
     for i in 0..n {
         let v = vs.stack[i];
@@ -3515,7 +3516,7 @@ fn vs_spill_prefix(a: X64Asm&, vs: X64VState&, offsets: const i32[:], count: i64
 // Flush entire virtual stack onto [RSP] and sync any dirty write-back vcache/gp_cache slots.
 // Spill vstack BEFORE flushing caches so VK_VLOCAL/VK_LOCAL items read live caches before bb-only slots drop.
 fn vs_flush(a: X64Asm&, vs: X64VState&, offsets: const i32[:], at_cf: bool = false) {
-    if vs.stack.len > 0 { vs.checked_inline_reserve = 0; vs_spill_prefix(a, vs, offsets, vs.stack.len); }
+    if vs.stack.len > 0 { vs_spill_prefix(a, vs, offsets, vs.stack.len); }
     vs_vcache_flush(a, vs, offsets, at_cf);
     vs_gpcache_flush(a, vs, offsets, at_cf);
 }
@@ -6960,6 +6961,10 @@ fn vs_store_disp_idx(a: X64Asm&, vs: X64VState&, offsets: const i32[:], idx_v: V
                     let idx_z = if m.tables[0].ty.index_type == wtype::IndexType.I32 { (1 as u32) << 4 } else { 0 };
                     vs_place_fast_args(a, vs, offsets, s_args[..5], 5, i32_m | idx_z);
                 }
+                for ai in 0..n {
+                    let av = s_args[ai];
+                    if av.kind == VK_F32 || av.kind == VK_F64 { vs_free_xmm(vs, av.reg); }
+                }
                 vs.live_mask &= ~arg_reg_mask;
                 vs_gpcache_clear(vs);
                 if idx_is_const {
@@ -6986,7 +6991,7 @@ fn vs_store_disp_idx(a: X64Asm&, vs: X64VState&, offsets: const i32[:], idx_v: V
                     x64_jcc(a, CC_AE, traps.table_bounds);
                     // One shared stack check before dispatching (safe: max_res covers all slots;
                     // keep per-slot reserve exact if reserves differ by checking inside slots only if needed).
-                    var same_res = true;
+                    var same_res = valid_cnt == tlen;
                     for k in 0..tlen {
                         if slot_fidx[k] >= 0 && a.numeric_leaves[slot_fidx[k]].reserve != max_res {
                             same_res = false; break;
@@ -9078,7 +9083,10 @@ fn vs_store_disp_idx(a: X64Asm&, vs: X64VState&, offsets: const i32[:], idx_v: V
                     let g64_v = a.implicit_guards64 && cf_v128 && loff <= MEM64_GUARD_TAIL && 16 <= MEM64_GUARD_TAIL - loff;
                     let had_boff = vs_boff_find(vs, lhs.local_idx, rhs.imm) >= (if g64_v { 1 } else { sum });
                     let eff = (rhs.imm as! i64) + (loff as i64);
-                    let can_fold = eff >= -2147483648 && eff <= 2147483647;
+                    let lane_disp = if ip + 2 < ins_end && m.insns[ip + 2].opcode == 0xFD1D {
+                        8 * (m.insns[ip + 2].a as i64)
+                    } else { 0 };
+                    let can_fold = eff >= -2147483648 && eff + lane_disp <= 2147483647;
                     let breg, bown = vs_vval_to_readonly(a, vs, offsets, lhs, true);
                     var lreg: u8 = breg;
                     var lown = bown;
@@ -11373,7 +11381,7 @@ fn vs_store_disp_idx(a: X64Asm&, vs: X64VState&, offsets: const i32[:], idx_v: V
                         if rown { vs_free_xmm(vs, rx); }
                         return true, ip + 2;
                     }
-                    if lhs.kind == VK_VLOCAL && !(rhs.kind == VK_VLOCAL && rhs.local_idx == dst_lid) {
+                    if lhs.kind == VK_VLOCAL && !vs_vec_aliases_xmm(vs, rhs, dx) {
                         let sx = vs.vlocal_reg[lhs.local_idx];
                         if sx >= 0 {
                             if (sx as! u8) != dx { x64_sse_op(a, 0x66, 0x6F, dx, sx as! u8); }

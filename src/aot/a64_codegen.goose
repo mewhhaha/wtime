@@ -462,8 +462,7 @@ fn a64_compile_one_body(
     let is_store = if store { true } else { false };
     let use_loc_traps = !is_store && !debug_info && !recording && !a.compress;
     a.use_local_traps = use_loc_traps;
-    a.body_word_start = a.words.len;
-    for ti in 0..21 { a.local_trap_ids[ti] = -1; }
+    for ti in 0..21 { a.local_trap_words[ti] = -1; }
 
     // Fast single-pass prescan for control-slot elision, pure-leaf detection, and hot scalar local pinning.
     var has_try = false;
@@ -1942,10 +1941,7 @@ fn a64_compile_one_body(
                 if a.store_memory && frame_bytes > 4096 { allocated } else { 0 });
         }
     }
-    if use_loc_traps {
-        a.use_local_traps = false;
-        a64_emit_local_traps(a);
-    }
+    a.use_local_traps = false;
     return wtype::err_ok();
 }
 
@@ -2494,7 +2490,7 @@ fn compile_aarch64_elf(m: const wdec::Module&, cdylib: bool, numbers: const u8[:
         }
     }
     let gap: u64 = if flat_tool { 0 } else { ELF_ARM_GAP };
-    let pack = a.tls_table < 0;
+    let pack = !flat_tool && a.tls_table < 0;
     if a.tls_table >= 0 { a.ro_refs[a.tls_table] = (align_up(a.rodata.len as u64,4096)+gap) as i64; }
     let ro = static_ro_offset((a.words.len*4) as u64,a.rodata.len as u64,pack);
     if !a64_patch(a,ro == ELF_PACKED_RO,0,gap) { return wtype::err_new(wtype::ErrorKind.ResourceLimit,"AArch64 relocation out of range"); }
