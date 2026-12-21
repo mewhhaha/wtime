@@ -122,6 +122,8 @@ fn inline_analyze_callee(m: const wdec::Module&, bi: i64) -> InlineCalleeInfo {
 
 fn inline_clone_module(src: const wdec::Module&, dst: wdec::Module&) {
     dst.budget = src.budget;
+    dst.bytes.append(src.bytes);
+    dst.customs.append(src.customs);
     dst.subtypes.append(src.subtypes);
     dst.type_groups.append(src.type_groups);
     dst.val_types.append(src.val_types);

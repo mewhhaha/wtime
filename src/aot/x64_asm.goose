@@ -1595,6 +1595,16 @@ fn x64_sse_rip(a: X64Asm&, op: u8, dst: u8, ro_off: i64) {
     binary::write_i32le(a.code, 0);
 }
 
+// Scalar SSE RIP-relative rodata fold: prefix 0F op dst, [rip + ro_off]
+fn x64_sse_rip_p(a: X64Asm&, prefix: u8, op: u8, dst: u8, ro_off: i64) {
+    if prefix != 0 { a.code.push(prefix); }
+    x64_rex(a, false, dst, 0, 0);
+    a.code.push(0x0F); a.code.push(op);
+    a.code.push(((dst & 7) << 3) | 5);
+    a.fixups.push(X64Fixup { pos: a.code.len, label: ro_off, kind: 2 });
+    binary::write_i32le(a.code, 0);
+}
+
 // SSSE3/SSE4.1 16-byte aligned RIP-relative rodata fold: 66 0F 38 op dst, [rip + ro_off]
 fn x64_sse38_rip(a: X64Asm&, op: u8, dst: u8, ro_off: i64) {
     a.code.push(0x66);

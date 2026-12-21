@@ -914,7 +914,7 @@ fn x64_compile_func_body(
             && !debug_info && !a.windows_abi && !inline_body && a.store_finish < 0
             && !recording && !a.recording_layout && !a.outlining && !a.splitting
             && sparse_bytes == 0
-            && v_init.pinned_locals.len == 0 && v_init.pinned_vlocals.len == 0 {
+            && v_init.pinned_locals.len == 0 && v_init.pinned_vlocals.len == 0 && v_init.pinned_flocals.len == 0 {
             var n_s_params: i64 = 0;
             for i in 0..fn_ty.len1 {
                 if offsets[i + 1] - offsets[i] == 8 { n_s_params += 1; }
@@ -923,7 +923,7 @@ fn x64_compile_func_body(
                 var all_in_regs = true;
                 for i in 0..total_locs {
                     if v_init.local_used[i] && !v_init.local_forward[i]
-                        && v_init.local_reg[i] < 0 && v_init.vlocal_reg[i] < 0 {
+                        && v_init.local_reg[i] < 0 && v_init.vlocal_reg[i] < 0 && v_init.flocal_reg[i] < 0 {
                         all_in_regs = false;
                         break;
                     }
@@ -1136,7 +1136,7 @@ fn x64_compile_func_body(
                 if offsets[i + 1] - offsets[i] == 16 {
                     let arg_x = vi as! u8;
                     vi += 1;
-                    if !a.native_gc && a.collect >= 0 && !v_pro.param_used[i] { continue; }
+                    if !a.native_gc && a.collect < 0 && !v_pro.param_used[i] { continue; }
                     let xr = v_pro.vlocal_reg[i];
                     if xr >= 0 {
                         x64_sse_op(a, 0x66, 0x6F, xr as! u8, arg_x);
@@ -1148,7 +1148,11 @@ fn x64_compile_func_body(
                         let arg_r = VS_FAST_ARGS[si];
                         if a.native_gc || a.collect >= 0 || v_pro.param_used[i] {
                             let lr = v_pro.local_reg[i];
-                            if lr >= 0 {
+                            let fxr = v_pro.flocal_reg[i];
+                            if fxr >= 0 {
+                                if v_pro.local_is_f64[i] { x64_movq_xmm_gpr(a, fxr as! u8, arg_r); }
+                                else { x64_movd_xmm_gpr(a, fxr as! u8, arg_r); }
+                            } else if lr >= 0 {
                                 let r = lr as! u8;
                                 if r == RDI {
                                     p_rdi_src = arg_r as! i8;
@@ -1204,7 +1208,10 @@ fn x64_compile_func_body(
                             let src_disp = (16 + (extra_s - 1 - ei) * 8) as! i32;
                             let dst_disp = vs_ldisp(v_pro, offsets, i as u32);
                             let lr = v_pro.local_reg[i];
-                            if lr >= 0 {
+                            let fxr = v_pro.flocal_reg[i];
+                            if fxr >= 0 {
+                                x64_sse_op_rm(a, if v_pro.local_is_f64[i] { 0xF2 } else { 0xF3 }, 0x10, fxr as! u8, RBP, src_disp);
+                            } else if lr >= 0 {
                                 let r = lr as! u8;
                                 x64_mov_rm(a, !v_pro.local_is_i32[i], r, RBP, src_disp);
                                 if v_pro.param_needs_home[i] {
@@ -1239,7 +1246,10 @@ fn x64_compile_func_body(
                     let src_disp = arg_base + incoming - offsets[i + 1];
                     let dst_disp = vs_ldisp(v_pro, offsets, i as u32);
                     let lr = v_pro.local_reg[i];
-                    if lr >= 0 {
+                    let fxr = v_pro.flocal_reg[i];
+                    if fxr >= 0 {
+                        x64_sse_op_rm(a, if v_pro.local_is_f64[i] { 0xF2 } else { 0xF3 }, 0x10, fxr as! u8, RBP, src_disp);
+                    } else if lr >= 0 {
                         let r = lr as! u8;
                         x64_mov_rm(a, !v_pro.local_is_i32[i], r, RBP, src_disp);
                         if v_pro.param_needs_home[i] {
@@ -1257,10 +1267,13 @@ fn x64_compile_func_body(
             if !a.native_gc && a.collect < 0 && !v_pro.local_needs_zero[i] { continue; }
             let lr = v_pro.local_reg[i];
             let xr = v_pro.vlocal_reg[i];
+            let fxr = v_pro.flocal_reg[i];
             if lr >= 0 {
                 x64_xor_rr(a, false, lr as! u8, lr as! u8);
             } else if xr >= 0 {
                 x64_sse_op(a, 0x66, 0xEF, xr as! u8, xr as! u8);
+            } else if fxr >= 0 {
+                x64_sse_op(a, 0x66, 0xEF, fxr as! u8, fxr as! u8);
             } else {
                 if !zeroed_rax { x64_xor_rr(a, false, RAX, RAX); zeroed_rax = true; }
                 let zd = vs_ldisp(v_pro, offsets, i as u32);
@@ -1280,7 +1293,7 @@ fn x64_compile_func_body(
             var si_c: i64 = 0;
             for i in 0..fn_ty.len1 {
                 if offsets[i + 1] - offsets[i] == 16 { continue; }
-                if si_c < 5 && v_pro.param_used[i] && v_pro.local_reg[i] < 0 {
+                if si_c < 5 && v_pro.param_used[i] && v_pro.local_reg[i] < 0 && v_pro.flocal_reg[i] < 0 {
                     let arg_r = VS_FAST_ARGS[si_c];
                     if !(arg_r == RAX && rax_clob) {
                         vs_gpcache_set(a, v_pro, offsets, arg_r, i as u32);
@@ -1424,7 +1437,7 @@ fn x64_compile_func_body(
         }
         if !hr_active && optimize && m.insns[ip].opcode == 0x03 && frame_bytes == total_locs * 8 {
             let v_lp = vs;
-            let shared_lp = v_lp && (v_lp.has_shared_regs || v_lp.frameless || v_lp.push_frame
+            let shared_lp = v_lp && (v_lp.has_shared_regs || v_lp.frameless || v_lp.push_frame || v_lp.fxmm_pinned_mask != 0
                 || a.free_r13_r14 || (v_lp.pinned_mask & (vs_reg_bit(R13) | vs_reg_bit(RDI) | vs_reg_bit(R11))) != 0);
             if !shared_lp {
                 if v_lp && vs_active { vs_flush(a, v_lp, offsets); }
@@ -1717,20 +1730,20 @@ fn x64_compile_func_body(
                 !recording && !a.recording_layout && !a.outlining && !debug_info && !inline_body &&
                 !primary64 && m.imported_memories == 0 && !first_memory.shared && fuel_trap < 0 &&
                 !a.windows_abi && v_st.stack.len == 0 && v_st.live_mask == 0 && v_st.xmm_live_mask == 0 &&
-                v_st.xmm_pinned_mask == 0 && !v_st.save_heights {
+                v_st.xmm_pinned_mask == 0 && v_st.fxmm_pinned_mask == 0 && !v_st.save_heights {
                 heap_sort_region(a, v_st, m, ip, vs_end, offsets, library_stack_trap >= 0, heap_sort_done_ip, heap_sort_done_lbl);
             }
             if op == 0x02 && no_extra_pin && heap_sort_done_ip < 0 && a.isa >= 3 && optimize && !store && !spectre && !controls && !hr_active &&
                 !recording && !a.recording_layout && !a.outlining && !debug_info && !inline_body &&
                 !primary64 && m.imported_memories == 0 && !first_memory.shared && fuel_trap < 0 &&
                 !a.windows_abi && v_st.stack.len == 0 && v_st.live_mask == 0 && v_st.xmm_live_mask == 0 &&
-                v_st.xmm_pinned_mask == 0 && !v_st.save_heights {
+                v_st.xmm_pinned_mask == 0 && v_st.fxmm_pinned_mask == 0 && !v_st.save_heights {
                 byte_filter_reduce_region(a, v_st, m, ip, vs_end, offsets, heap_sort_done_ip, heap_sort_done_lbl);
             }
             if (op == 0x20 || op == 0x2B) && library_stack_trap >= 0 && fuel_trap < 0 && !controls && !spectre && !hr_active &&
                 !recording && !a.windows_abi && blocks.len > 0 && blocks[blocks.len-1].is_loop &&
                 v_st.live_mask == 0 && v_st.xmm_live_mask == 0 &&
-                v_st.xmm_pinned_mask == 0 && !v_st.save_heights {
+                v_st.xmm_pinned_mask == 0 && v_st.fxmm_pinned_mask == 0 && !v_st.save_heights {
                 var next = ip;
                 if op == 0x20 && v_st.stack.len == 0 {
                     next = x64_float_expr(a, v_st, m, body_idx, ip, vs_end, offsets, library_stack_trap, sums);
@@ -1763,7 +1776,7 @@ fn x64_compile_func_body(
             }
             if vs_clobbers_xmm(ins, a.isa) {
                 vs_vcache_clear(v_st);
-                if v_st.pinned_vlocals.len > 0 && !dead_after_call {
+                if (v_st.pinned_vlocals.len > 0 || v_st.pinned_flocals.len > 0) && !dead_after_call {
                     vs_spill_xmm_caller(a, v_st, offsets, ip);
                     vs_reloaded_xmm = true;
                 }
@@ -1858,7 +1871,7 @@ fn x64_compile_func_body(
                 !recording && !a.recording_layout && !a.outlining && !debug_info && !inline_body &&
                 steps.len == 0 && v_st && vs_active && v_st.callee_saved_calls {
                 vs_plan_checked_loop(a,v_st.reuse,m.insns[ip..body.insns_start+body.insns_len],ip);
-                if !a.windows_abi && !v_st.save_heights && v_st.xmm_pinned_mask == 0 &&
+                if !a.windows_abi && !v_st.save_heights && v_st.xmm_pinned_mask == 0 && v_st.fxmm_pinned_mask == 0 &&
                     v_st.stack.len == 0 && sparse_active.len == 0 && fuel_trap < 0 {
                     float_sums_enter(a, v_st, m, body_idx, ip, offsets, vector_globals, sums);
                 }
@@ -1879,18 +1892,18 @@ fn x64_compile_func_body(
                 && !a.free_r13_r14 && (v_st.pinned_mask & (vs_reg_bit(R13) | vs_reg_bit(RDI) | vs_reg_bit(R11))) == 0 {
                 let rest = m.insns[ip..body.insns_start+body.insns_len];
                 if v_st.stack.len == 0 {
-                    if a.isa >= 3 && !a.windows_abi && fuel_trap < 0 && v_st.xmm_pinned_mask == 0 &&
+                    if a.isa >= 3 && !a.windows_abi && fuel_trap < 0 && v_st.xmm_pinned_mask == 0 && v_st.fxmm_pinned_mask == 0 &&
                        (library_stack_trap < 0 || (v_st.pinned_mask & vs_reg_bit(R15)) == 0) {
                         x64_gemm_loop(a, v_st, offsets, rest, library_stack_trap >= 0);
                     }
                     if !a.windows_abi && fuel_trap < 0 { x64_word_hash_loop(a, v_st, offsets, rest); }
                     x64_axpy_loop(a,v_st,offsets,rest);
                 }
-                if a.isa >= 3 && !a.windows_abi && fuel_trap < 0 && v_st.stack.len == 0 && v_st.xmm_pinned_mask == 0 {
+                if a.isa >= 3 && !a.windows_abi && fuel_trap < 0 && v_st.stack.len == 0 && v_st.xmm_pinned_mask == 0 && v_st.fxmm_pinned_mask == 0 {
                     x64_byte_loop(a,v_st,offsets,rest,library_stack_trap >= 0);
                 }
                 if a.isa >= 3 && fuel_trap < 0 && !a.windows_abi && !a.small && blocks.len == 1 &&
-                    v_st.stack.len == 0 && v_st.xmm_pinned_mask == 0 && v_st.xmm_live_mask == 0 && sums.count == 0 {
+                    v_st.stack.len == 0 && v_st.xmm_pinned_mask == 0 && v_st.fxmm_pinned_mask == 0 && v_st.xmm_live_mask == 0 && sums.count == 0 {
                     x64_escape_loop(a,v_st,offsets,m,body_idx,rest);
                 }
                 if blocks.len == 2 && blocks[1].opcode == 2 && fn_ty.len2 == 0 && ip > body.insns_start &&
@@ -2631,6 +2644,36 @@ fn x64_compile_func_body(
                     x64_cmp_ri(a, true, RCX, 64);
                     x64_jcc(a, CC_AE, fill_vec);
                     a.code.append([0xc5, 0xf8, 0x77]); // vzeroupper
+                    x64_bind(a, fill_small);
+                } else if !spectre {
+                    let fill_small = x64_new_label(a);
+                    let fill_vec = x64_new_label(a);
+                    let fill_tail = x64_new_label(a);
+                    x64_cmp_ri(a, true, RCX, 16);
+                    x64_jcc(a, CC_B, fill_small);
+                    a.code.append([0x0f, 0xb6, 0xc0]); // movzx eax, al
+                    x64_mov_ri64(a, R11, 0x0101010101010101);
+                    a.code.append([0x49, 0x0f, 0xaf, 0xc3]); // imul rax, r11
+                    x64_movq_xmm_gpr(a, 0, RAX);
+                    a.code.append([0x66, 0x0f, 0x6c, 0xc0]); // punpcklqdq xmm0, xmm0
+                    x64_cmp_ri(a, true, RCX, 64);
+                    x64_jcc(a, CC_B, fill_tail);
+                    x64_bind(a, fill_vec);
+                    a.code.append([0xf3, 0x0f, 0x7f, 0x07]);       // movdqu [rdi], xmm0
+                    a.code.append([0xf3, 0x0f, 0x7f, 0x47, 0x10]); // movdqu [rdi+16], xmm0
+                    a.code.append([0xf3, 0x0f, 0x7f, 0x47, 0x20]); // movdqu [rdi+32], xmm0
+                    a.code.append([0xf3, 0x0f, 0x7f, 0x47, 0x30]); // movdqu [rdi+48], xmm0
+                    x64_add_ri(a, true, RDI, 64);
+                    x64_sub_ri(a, true, RCX, 64);
+                    x64_cmp_ri(a, true, RCX, 64);
+                    x64_jcc(a, CC_AE, fill_vec);
+                    x64_bind(a, fill_tail);
+                    x64_cmp_ri(a, true, RCX, 16);
+                    x64_jcc(a, CC_B, fill_small);
+                    a.code.append([0xf3, 0x0f, 0x7f, 0x07]); // movdqu [rdi], xmm0
+                    x64_add_ri(a, true, RDI, 16);
+                    x64_sub_ri(a, true, RCX, 16);
+                    x64_jmp(a, fill_tail);
                     x64_bind(a, fill_small);
                 }
                 a.code.append("\xf3\xaa"); // rep stosb
