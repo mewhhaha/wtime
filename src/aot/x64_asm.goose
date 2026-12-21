@@ -55,6 +55,16 @@ root struct X64ParallelBlobs {
     canon: i32[>..] = [],
 }
 
+struct X64CmpFact {
+    lhs: u32 = 0,
+    rhs: u32 = 0,
+    imm: u64 = 0,
+    cc: u8 = 0,
+    w64: bool = false,
+    rhs_imm: bool = false,
+    active: bool = false,
+}
+
 struct X64Block {
     opcode: u16 = 0,
     start_lbl: i64 = 0,
@@ -67,6 +77,9 @@ struct X64Block {
     res_mode: u8 = 0, // 0=stack [RSP], 1=scalar in RAX, 2=v128 in XMM0
     has_else_cache: bool = false,
     restore_end_cache: bool = false,
+    if_exits_always: bool = false,
+    has_if_cmp: bool = false,
+    if_cmp: X64CmpFact = X64CmpFact {},
     else_gpc: i32[5] = [-1, -1, -1, -1, -1],
     else_vc: i32[4] = [-1, -1, -1, -1],
     is_cold_outlined: bool = false,

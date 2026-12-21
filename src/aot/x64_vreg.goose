@@ -193,6 +193,11 @@ root struct X64VState {
     in_hr: bool = false,
     // Scoped proven memory-0 headroom bounds: local[idx] + bound_val[idx] <= R13
     single_def_ip: i64[>..] = [],
+    copy_root: u32[>..] = [],
+    cmp_facts: X64CmpFact[>..] = [],
+    cmp_marks: i64[>..] = [],
+    cmp_kill_log: i64[>..] = [],
+    cmp_kill_marks: i64[>..] = [],
     bound_val: u64[>..] = [],
     bound_active: u32[>..] = [],
     bound_alias: i32[>..] = [],
@@ -935,6 +940,163 @@ fn vs_bound_clear_aliases(vs: X64VState&) {
     vs.bound_alias_list.clear();
 }
 
+fn vs_copy_root_of(vs: const X64VState&, idx: u32) -> u32 {
+    if (idx as i64) < vs.copy_root.len { return vs.copy_root[idx]; }
+    return idx;
+}
+
+fn vs_swap_cc(cc: u8) -> u8 {
+    if cc == CC_B { return CC_A; }
+    if cc == CC_A { return CC_B; }
+    if cc == CC_BE { return CC_AE; }
+    if cc == CC_AE { return CC_BE; }
+    if cc == CC_L { return CC_G; }
+    if cc == CC_G { return CC_L; }
+    if cc == CC_LE { return CC_GE; }
+    if cc == CC_GE { return CC_LE; }
+    return cc;
+}
+
+fn vs_cc_implies(known: u8, query: u8) -> i32 {
+    if query == known { return 1; }
+    if query == (known ^ 1) { return -1; }
+    if known == CC_B {
+        if query == CC_BE || query == CC_NE { return 1; }
+        if query == CC_A || query == CC_E { return -1; }
+    } else if known == CC_A {
+        if query == CC_AE || query == CC_NE { return 1; }
+        if query == CC_B || query == CC_E { return -1; }
+    } else if known == CC_E {
+        if query == CC_BE || query == CC_AE || query == CC_LE || query == CC_GE { return 1; }
+        if query == CC_B || query == CC_A || query == CC_L || query == CC_G { return -1; }
+    } else if known == CC_L {
+        if query == CC_LE || query == CC_NE { return 1; }
+        if query == CC_G || query == CC_E { return -1; }
+    } else if known == CC_G {
+        if query == CC_GE || query == CC_NE { return 1; }
+        if query == CC_L || query == CC_E { return -1; }
+    }
+    return 0;
+}
+
+fn vs_norm_imm0_cc(cc: u8) -> u8 {
+    if cc == CC_BE { return CC_E; }
+    if cc == CC_A { return CC_NE; }
+    return cc;
+}
+
+fn vs_cmp_make(vs: const X64VState&, w64: bool, cc: u8, lhs: VVal, rhs: VVal) -> X64CmpFact, bool {
+    if lhs.kind == VK_LOCAL && rhs.kind == VK_LOCAL {
+        return X64CmpFact {
+            lhs: vs_copy_root_of(vs, lhs.local_idx),
+            rhs: vs_copy_root_of(vs, rhs.local_idx),
+            cc: cc,
+            w64: w64,
+            rhs_imm: false,
+            active: true,
+            ..
+        }, true;
+    }
+    if lhs.kind == VK_LOCAL && rhs.kind == VK_IMM {
+        let imm = if w64 { rhs.imm } else { rhs.imm & 0xFFFFFFFF };
+        let ncc = if imm == 0 { vs_norm_imm0_cc(cc) } else { cc };
+        return X64CmpFact {
+            lhs: vs_copy_root_of(vs, lhs.local_idx),
+            imm: imm,
+            cc: ncc,
+            w64: w64,
+            rhs_imm: true,
+            active: true,
+            ..
+        }, true;
+    }
+    if lhs.kind == VK_IMM && rhs.kind == VK_LOCAL {
+        let imm = if w64 { lhs.imm } else { lhs.imm & 0xFFFFFFFF };
+        let scc = vs_swap_cc(cc);
+        let ncc = if imm == 0 { vs_norm_imm0_cc(scc) } else { scc };
+        return X64CmpFact {
+            lhs: vs_copy_root_of(vs, rhs.local_idx),
+            imm: imm,
+            cc: ncc,
+            w64: w64,
+            rhs_imm: true,
+            active: true,
+            ..
+        }, true;
+    }
+    return X64CmpFact {}, false;
+}
+
+fn vs_cmp_negate(f: X64CmpFact) -> X64CmpFact {
+    var r = f;
+    r.cc = f.cc ^ 1;
+    r.active = true;
+    return r;
+}
+
+fn vs_cmp_record(vs: X64VState&, f: X64CmpFact) {
+    if vs.in_hr || vs.cmp_facts.len >= 64 { return; }
+    var rec = f;
+    rec.active = true;
+    vs.cmp_facts.push(rec);
+}
+
+fn vs_cmp_query(vs: const X64VState&, q: X64CmpFact) -> i32 {
+    if vs.in_hr { return 0; }
+    if !q.rhs_imm && q.lhs == q.rhs {
+        return vs_cc_implies(CC_E, q.cc);
+    }
+    if q.rhs_imm && q.imm == 0 {
+        if q.cc == CC_B { return -1; }
+        if q.cc == CC_AE { return 1; }
+    }
+    var i = vs.cmp_facts.len - 1;
+    while i >= 0 {
+        let f = vs.cmp_facts[i];
+        if f.active && f.w64 == q.w64 && f.rhs_imm == q.rhs_imm {
+            if f.rhs_imm {
+                if f.lhs == q.lhs && f.imm == q.imm {
+                    let r = vs_cc_implies(f.cc, q.cc);
+                    if r != 0 { return r; }
+                }
+            } else {
+                if f.lhs == q.lhs && f.rhs == q.rhs {
+                    let r = vs_cc_implies(f.cc, q.cc);
+                    if r != 0 { return r; }
+                } else if f.lhs == q.rhs && f.rhs == q.lhs {
+                    let r = vs_cc_implies(f.cc, vs_swap_cc(q.cc));
+                    if r != 0 { return r; }
+                }
+            }
+        }
+        i -= 1;
+    }
+    return 0;
+}
+
+fn vs_cmp_kill_local(vs: X64VState&, idx: u32) {
+    if vs.in_hr || vs.cmp_facts.len == 0 { return; }
+    let root = vs_copy_root_of(vs, idx);
+    for i in 0..vs.cmp_facts.len {
+        let f = vs.cmp_facts[i];
+        if !f.active { continue; }
+        if f.lhs == idx || f.lhs == root || (!f.rhs_imm && (f.rhs == idx || f.rhs == root)) {
+            vs.cmp_facts[i].active = false;
+            vs.cmp_kill_log.push(i);
+        }
+    }
+}
+
+fn vs_cmp_clear_active(vs: X64VState&) {
+    if vs.in_hr || vs.cmp_facts.len == 0 { return; }
+    for i in 0..vs.cmp_facts.len {
+        if vs.cmp_facts[i].active {
+            vs.cmp_facts[i].active = false;
+            vs.cmp_kill_log.push(i);
+        }
+    }
+}
+
 fn vs_bound_reset_all(vs: X64VState&) {
     vs_gpcache_clear(vs);
     for k in vs.bound_active { vs.bound_val[k] = 0; }
@@ -959,6 +1121,10 @@ fn vs_bound_reset_all(vs: X64VState&) {
     vs.min_len_log_idx.clear();
     vs.min_len_log_old.clear();
     vs.min_len_marks.clear();
+    vs.cmp_facts.clear();
+    vs.cmp_marks.clear();
+    vs.cmp_kill_log.clear();
+    vs.cmp_kill_marks.clear();
 }
 
 fn vs_min_len_set(vs: X64VState&, idx: u32, val: u64) {
@@ -1025,6 +1191,7 @@ fn vs_bound_kill(vs: X64VState&, idx: u32) {
         if vs.stack[si].base_loc == tid_k { vs.stack[si].base_loc = -1; }
     }
     if vs.in_hr || (idx as i64) >= vs.bound_val.len { return; }
+    vs_cmp_kill_local(vs, idx);
     if vs.bound_val[idx] != 0 { vs_bound_set_val(vs, idx, 0); }
     if (idx as i64) < vs.gslack.len && vs.gslack[idx] >= 0 { vs_gslack_set(vs, idx, -1); }
     if (idx as i64) < vs.min_len.len && vs.min_len[idx] != 0 { vs_min_len_set(vs, idx, 0); }
@@ -1076,9 +1243,25 @@ fn vs_enter_block(vs: X64VState&, is_loop: bool, loop_ip: i64 = -1) {
     vs.bound_mod_marks.push(vs.bound_mods.len);
     vs.boff_marks.push(vs.boff_base.len);
     vs.min_len_marks.push(vs.min_len_log_idx.len);
+    vs.cmp_marks.push(vs.cmp_facts.len);
+    vs.cmp_kill_marks.push(vs.cmp_kill_log.len);
     if is_loop {
         vs_vcache_clear(vs);
         vs_gpcache_clear(vs);
+        for ci in 0..vs.cmp_facts.len {
+            let cf = vs.cmp_facts[ci];
+            if !cf.active { continue; }
+            let sdl = vs.single_def_ip[cf.lhs];
+            var kill_cf = sdl < 0 || (loop_ip >= 0 && sdl >= loop_ip) || (loop_ip < 0 && sdl != 0);
+            if !kill_cf && !cf.rhs_imm {
+                let sdr = vs.single_def_ip[cf.rhs];
+                kill_cf = sdr < 0 || (loop_ip >= 0 && sdr >= loop_ip) || (loop_ip < 0 && sdr != 0);
+            }
+            if kill_cf {
+                vs.cmp_facts[ci].active = false;
+                vs.cmp_kill_log.push(ci);
+            }
+        }
         for idx in vs.bound_active {
             if vs.bound_val[idx] == 0 { continue; }
             let sd = vs.single_def_ip[idx];
@@ -1169,6 +1352,20 @@ fn vs_on_else(vs: X64VState&, blk: const X64Block& = X64Block {}) {
             vs.min_len[idx] = vs.min_len_log_old.pop();
         }
     }
+    if vs.cmp_marks.len > 0 {
+        let cm = vs.cmp_marks[vs.cmp_marks.len - 1];
+        vs.cmp_facts.resize(cm, X64CmpFact {});
+    }
+    if vs.cmp_kill_marks.len > 0 {
+        let km = vs.cmp_kill_marks[vs.cmp_kill_marks.len - 1];
+        while vs.cmp_kill_log.len > km {
+            let ki = vs.cmp_kill_log.pop();
+            if ki < vs.cmp_facts.len { vs.cmp_facts[ki].active = true; }
+        }
+    }
+    if blk.has_if_cmp {
+        vs_cmp_record(vs, blk.if_cmp);
+    }
 }
 
 fn vs_seal_block_dom(vs: X64VState&, blocks: X64Block[>..<]&) {
@@ -1179,6 +1376,8 @@ fn vs_seal_block_dom(vs: X64VState&, blocks: X64Block[>..<]&) {
     if vs.gslack_marks.len > 0 { vs.gslack_marks[vs.gslack_marks.len - 1] = vs.gslack_log_idx.len; }
     if vs.boff_marks.len > 0 { vs.boff_marks[vs.boff_marks.len - 1] = vs.boff_base.len; }
     if vs.min_len_marks.len > 0 { vs.min_len_marks[vs.min_len_marks.len - 1] = vs.min_len_log_idx.len; }
+    if vs.cmp_marks.len > 0 { vs.cmp_marks[vs.cmp_marks.len - 1] = vs.cmp_facts.len; }
+    if vs.cmp_kill_marks.len > 0 { vs.cmp_kill_marks[vs.cmp_kill_marks.len - 1] = vs.cmp_kill_log.len; }
 }
 
 fn vs_is_trivial_void_block(m: const wdec::Module&, ip: i64, ins_end: i64) -> i64 {
@@ -1239,6 +1438,17 @@ fn vs_on_end(vs: X64VState&) {
             vs.min_len[idx] = vs.min_len_log_old.pop();
         }
     }
+    if vs.cmp_marks.len > 0 {
+        let cm = vs.cmp_marks.pop();
+        vs.cmp_facts.resize(cm, X64CmpFact {});
+    }
+    if vs.cmp_kill_marks.len > 0 {
+        let km = vs.cmp_kill_marks.pop();
+        while vs.cmp_kill_log.len > km {
+            let ki = vs.cmp_kill_log.pop();
+            if ki < vs.cmp_facts.len { vs.cmp_facts[ki].active = true; }
+        }
+    }
     if vs.bound_mod_marks.len > 0 {
         let mmark = vs.bound_mod_marks.pop();
         for i in mmark..vs.bound_mods.len {
@@ -1247,6 +1457,7 @@ fn vs_on_end(vs: X64VState&) {
             if (idx as i64) < vs.gslack.len && vs.gslack[idx] >= 0 { vs_gslack_set(vs, idx, -1); }
             if (idx as i64) < vs.min_len.len && vs.min_len[idx] != 0 { vs_min_len_set(vs, idx, 0); }
             vs_boff_kill(vs, idx);
+            vs_cmp_kill_local(vs, idx);
         }
         if vs.bound_mod_marks.len == 0 { vs.bound_mods.clear(); }
     }
@@ -1282,6 +1493,17 @@ fn vs_on_sc_merge(vs: X64VState&) {
             vs.min_len[idx] = vs.min_len_log_old.pop();
         }
     }
+    if vs.cmp_marks.len > 0 {
+        let cm = vs.cmp_marks[vs.cmp_marks.len - 1];
+        vs.cmp_facts.resize(cm, X64CmpFact {});
+    }
+    if vs.cmp_kill_marks.len > 0 {
+        let km = vs.cmp_kill_marks[vs.cmp_kill_marks.len - 1];
+        while vs.cmp_kill_log.len > km {
+            let ki = vs.cmp_kill_log.pop();
+            if ki < vs.cmp_facts.len { vs.cmp_facts[ki].active = true; }
+        }
+    }
     if vs.bound_mod_marks.len > 0 {
         let mmark = vs.bound_mod_marks[vs.bound_mod_marks.len - 1];
         for i in mmark..vs.bound_mods.len {
@@ -1290,6 +1512,7 @@ fn vs_on_sc_merge(vs: X64VState&) {
             if (idx as i64) < vs.gslack.len && vs.gslack[idx] >= 0 { vs_gslack_set(vs, idx, -1); }
             if (idx as i64) < vs.min_len.len && vs.min_len[idx] != 0 { vs_min_len_set(vs, idx, 0); }
             vs_boff_kill(vs, idx);
+            vs_cmp_kill_local(vs, idx);
         }
     }
 }
@@ -2656,6 +2879,8 @@ fn vs_init(
     vs.vlocal_reg.resize(total_locs, -1);
     vs.flocal_pinned_mask = 0;
     vs.single_def_ip.resize(total_locs, -1);
+    vs.copy_root.resize(total_locs, 0);
+    for i in 0..total_locs { vs.copy_root[i] = i as u32; }
     vs.bound_val.resize(total_locs, 0);
     vs.gslack.resize(total_locs, -1);
     vs.bound_alias.resize(total_locs, -1);
@@ -2687,6 +2912,8 @@ fn vs_init(
     var def_count: i64[>..] = [];
     var use_count: i64[>..] = [];
     var def_ip: i64[>..] = [];
+    var def_loop_depth: i64[>..] = [];
+    var def_copy_src: i32[>..] = [];
     var use_ip: i64[>..] = [];
     var must_def: bool[>..] = [];
     var def_log: u32[>..] = [];
@@ -2694,6 +2921,8 @@ fn vs_init(
     def_count.resize(total_locs, 0);
     use_count.resize(total_locs, 0);
     def_ip.resize(total_locs, -1);
+    def_loop_depth.resize(total_locs, -1);
+    def_copy_src.resize(total_locs, -1);
     use_ip.resize(total_locs, -1);
     must_def.resize(total_locs, false);
     for i in 0..nparams { must_def[i] = true; }
@@ -2830,6 +3059,13 @@ fn vs_init(
                 } else {
                     def_count[idx] += 1;
                     def_ip[idx] = ip;
+                    def_loop_depth[idx] = loop_depth;
+                    if ip > body.insns_start && m.insns[ip - 1].opcode == 0x20
+                        && (m.insns[ip - 1].a as i64) < total_locs && (m.insns[ip - 1].a as i64) != idx {
+                        def_copy_src[idx] = m.insns[ip - 1].a as i32;
+                    } else {
+                        def_copy_src[idx] = -1;
+                    }
                     vs.local_ro[idx] = false;
                     if !must_def[idx] {
                         must_def[idx] = true;
@@ -4103,7 +4339,8 @@ fn vs_init(
         }
     }
 
-    // Record immutable / single-def locals so proven bounds survive inner loops!
+    // Record immutable / single-def locals and transitive copy roots so proven bounds
+    // and comparisons see through inlined local copy chains.
     for i in 0..nparams {
         if vs.local_ro[i] { vs.single_def_ip[i] = 0; }
     }
@@ -4111,6 +4348,24 @@ fn vs_init(
         if def_count[i] == 1 && !vs.local_needs_zero[i] && def_ip[i] >= 0 {
             vs.single_def_ip[i] = def_ip[i];
         }
+    }
+    for i in nparams..total_locs {
+        if vs.single_def_ip[i] < 0 || vs.local_forward[i] || !vs_is_scalar_local(offsets, i as u32) { continue; }
+        if def_copy_src[i] < 0 { continue; }
+        var cur = i;
+        for _ in 0..32 {
+            let nxt = def_copy_src[cur] as i64;
+            if nxt < 0 || nxt == cur || vs.local_forward[nxt] || !vs_is_scalar_local(offsets, nxt as u32) { break; }
+            if nxt < nparams {
+                if !vs.local_ro[nxt] { break; }
+                cur = nxt;
+                break;
+            }
+            if vs.single_def_ip[nxt] < 0 || def_loop_depth[nxt] != 0 || def_ip[nxt] >= def_ip[cur] { break; }
+            cur = nxt;
+            if def_copy_src[cur] < 0 { break; }
+        }
+        if cur != i { vs.copy_root[i] = cur as u32; }
     }
 
     // Boost locals accessed on the hot top-level path of host-range SIMD scan loops so rare
@@ -6981,7 +7236,8 @@ fn vs_emit_cold_call(
 }
 
 // Emit branch for `if` at `if_ip` using `true_cc` (flags already set, vs already flushed).
-fn vs_start_if(a: X64Asm&, vs: X64VState&, m: const wdec::Module&, blocks: X64Block[>..<]&, if_ip: i64, ins_end: i64, in_hr: bool, true_cc: u8) -> i64 {
+fn vs_start_if(a: X64Asm&, vs: X64VState&, m: const wdec::Module&, blocks: X64Block[>..<]&, if_ip: i64, ins_end: i64, in_hr: bool, true_cc: u8, has_cmp: bool = false, if_cmp: X64CmpFact = X64CmpFact {}) -> i64 {
+    vs_seal_block_dom(vs, blocks);
     let rmode = vs_if_res_mode(vs, m, if_ip, ins_end, in_hr);
     let el = x64_new_label(a);
     let els = x64_new_label(a);
@@ -7009,7 +7265,7 @@ fn vs_start_if(a: X64Asm&, vs: X64VState&, m: const wdec::Module&, blocks: X64Bl
             let sop = m.insns[p].opcode;
             if sop == 0x02 || sop == 0x03 || sop == 0x04 {
                 depth += 1;
-            } else if sop == 0x1F || sop == 0x0E {
+            } else if sop == 0x1F || sop == 0x0E || sop == 0x06 {
                 ok_ne = false;
                 break;
             } else if sop == 0x05 {
@@ -7065,8 +7321,16 @@ fn vs_start_if(a: X64Asm&, vs: X64VState&, m: const wdec::Module&, blocks: X64Bl
             }
         }
         blk.has_else_cache = any_c;
-        if rmode == 0 && any_c && scan_ok_no_else && scan_terminates {
-            blk.restore_end_cache = true;
+        if has_cmp {
+            vs_cmp_record(vs, if_cmp);
+            blk.has_if_cmp = true;
+            blk.if_cmp = vs_cmp_negate(if_cmp);
+        }
+        if rmode == 0 && scan_ok_no_else && scan_terminates {
+            if any_c { blk.restore_end_cache = true; }
+            if m.insns[if_ip].imm_kind == wdec::IMM_BLOCK && (m.insns[if_ip].u64_val as! i64) == -64 {
+                blk.if_exits_always = true;
+            }
         }
     }
     if do_outline {
@@ -7163,12 +7427,16 @@ fn vs_finish_cmp(
         }
         break;
     }
+    let qfact, has_qfact = vs_cmp_make(vs, w64, cc, lhs, rhs);
+    let known: i32 = if has_qfact && !vs.in_hr && !a.recording_layout { vs_cmp_query(vs, qfact) } else { 0 };
     if nip < ins_end {
         let next = m.insns[nip];
         if next.opcode == 0x0D {
+            if known < 0 { return nip + 1; }
             if cs && !spectre {
                 let bok, bcall, bargs = vs_match_cold_br_call(m, offsets, fast_lbls, blocks, nip, ins_end);
                 if bok && vs_cold_call_stack_safe(vs, 1) {
+                    vs_seal_block_dom(vs, blocks);
                     vs_emit_cmp_vvals(a, vs, offsets, w64, lhs, rhs);
                     return vs_emit_cold_call(a, vs, m, offsets, cs, fast_lbls, traps, memory64, cc ^ 1, 1, bcall, bcall, bargs, 0, 0);
                 }
@@ -7243,6 +7511,11 @@ fn vs_finish_cmp(
                                         blocks[top_idx].has_else_cache = true;
                                         blocks[top_idx].restore_end_cache = true;
                                     }
+                                    if has_qfact {
+                                        blocks[top_idx].if_exits_always = true;
+                                        blocks[top_idx].has_if_cmp = true;
+                                        blocks[top_idx].if_cmp = qfact;
+                                    }
                                 }
                                 let exit_lbl = x64_new_label(a);
                                 x64_jcc(a, cc ^ 1, exit_lbl);
@@ -7271,7 +7544,12 @@ fn vs_finish_cmp(
             vs_emit_cmp_vvals(a, vs, offsets, w64, lhs, rhs);
             vs_gpcache_flush(a, vs, offsets, true);
             x64_jcc(a, cc, if target.is_loop { target.start_lbl } else { target.end_lbl });
+            if has_qfact && !vs.in_hr { vs_cmp_record(vs, vs_cmp_negate(qfact)); }
             return nip + 1;
+        }
+        if next.opcode == 0x04 && known < 0 {
+            let tn, _, _, _ = vs_match_cold_trap(m, nip, ins_end, cs && cs.allow_traps);
+            if tn > 0 { return nip + tn; }
         }
         if next.opcode == 0x04 && cs && vs_can_fold_trap(cs, vs, spectre) {
             let tn, tfi, targ, thas = vs_match_cold_trap(m, nip, ins_end, cs.allow_traps);
@@ -7285,6 +7563,7 @@ fn vs_finish_cmp(
                         vs_emit_cmp_vvals(a, vs, offsets, w64, lhs, rhs);
                         x64_jcc(a, cc, tlbl);
                         if lhs.imm < 0xFFFFFFFFFFFFFFFF { vs_min_len_record(vs, rhs.local_idx, lhs.imm + 1); }
+                        if has_qfact { vs_cmp_record(vs, vs_cmp_negate(qfact)); }
                         return nip + tn;
                     }
                     if lhs.kind == VK_LOCAL && rhs.kind == VK_IMM && cc == CC_BE {
@@ -7293,6 +7572,7 @@ fn vs_finish_cmp(
                         vs_emit_cmp_vvals(a, vs, offsets, w64, lhs, rhs);
                         x64_jcc(a, cc, tlbl);
                         if rhs.imm < 0xFFFFFFFFFFFFFFFF { vs_min_len_record(vs, lhs.local_idx, rhs.imm + 1); }
+                        if has_qfact { vs_cmp_record(vs, vs_cmp_negate(qfact)); }
                         return nip + tn;
                     }
                     if lhs.kind == VK_LOCAL && rhs.kind == VK_IMM && cc == CC_B {
@@ -7301,12 +7581,14 @@ fn vs_finish_cmp(
                         vs_emit_cmp_vvals(a, vs, offsets, w64, lhs, rhs);
                         x64_jcc(a, cc, tlbl);
                         vs_min_len_record(vs, lhs.local_idx, rhs.imm);
+                        if has_qfact { vs_cmp_record(vs, vs_cmp_negate(qfact)); }
                         return nip + tn;
                     }
                 }
                 let tlbl = vs_alloc_cold_trap(a, cs, func_lbls, tfi, targ, thas);
                 vs_emit_cmp_vvals(a, vs, offsets, w64, lhs, rhs);
                 x64_jcc(a, cc, tlbl);
+                if has_qfact && !vs.in_hr { vs_cmp_record(vs, vs_cmp_negate(qfact)); }
                 return nip + tn;
             }
         }
@@ -7317,25 +7599,34 @@ fn vs_finish_cmp(
                     let tn, tfi, targ, thas = vs_match_cold_trap(m, nip + 1, ins_end, cs.allow_traps);
                     if tn > 0 {
                         let _ = vs.stack.pop();
+                        if known < 0 { return nip + 1 + tn; }
                         let tlbl = vs_alloc_cold_trap(a, cs, func_lbls, tfi, targ, thas);
                         vs_emit_cmp_vvals(a, vs, offsets, w64, lhs, rhs);
                         x64_jcc(a, cc, tlbl);
+                        if has_qfact && !vs.in_hr { vs_cmp_record(vs, vs_cmp_negate(qfact)); }
                         return nip + 1 + tn;
                     }
                 }
                 let or_ok, tfi, targ, thas = vs_match_or_cold_trap(vs, m, nip + 1, ins_end, cs.allow_traps);
                 if or_ok {
+                    if known < 0 { return nip + 1; }
                     let tlbl = vs_alloc_cold_trap(a, cs, func_lbls, tfi, targ, thas);
                     vs_emit_cmp_vvals(a, vs, offsets, w64, lhs, rhs);
                     x64_jcc(a, cc, tlbl);
+                    if has_qfact && !vs.in_hr { vs_cmp_record(vs, vs_cmp_negate(qfact)); }
                     return nip + 1;
                 }
             }
             let or_ok, tfi, targ, thas = vs_match_or_cold_trap(vs, m, nip, ins_end, cs.allow_traps);
             if or_ok {
+                if known < 0 {
+                    vs.stack.push(VVal { kind: VK_IMM, is64: false, imm: 0, .. });
+                    return nip;
+                }
                 let tlbl = vs_alloc_cold_trap(a, cs, func_lbls, tfi, targ, thas);
                 vs_emit_cmp_vvals(a, vs, offsets, w64, lhs, rhs);
                 x64_jcc(a, cc, tlbl);
+                if has_qfact && !vs.in_hr { vs_cmp_record(vs, vs_cmp_negate(qfact)); }
                 vs.stack.push(VVal { kind: VK_IMM, is64: false, imm: 0, .. });
                 return nip;
             }
@@ -7370,7 +7661,7 @@ fn vs_finish_cmp(
             vs_vcache_flush(a, vs, offsets, !was_cold_if);
             vs_emit_cmp_vvals(a, vs, offsets, w64, lhs, rhs);
             vs_gpcache_flush(a, vs, offsets, !was_cold_if);
-            let res_ip = vs_start_if(a, vs, m, blocks, nip, ins_end, vs.in_hr, cc);
+            let res_ip = vs_start_if(a, vs, m, blocks, nip, ins_end, vs.in_hr, cc, has_qfact, qfact);
             if defer_vp {
                 if sv_lo.kind == VK_REG { vs_free_reg(vs, sv_lo.reg); }
                 if sv_hi.kind == VK_REG { vs_free_reg(vs, sv_hi.reg); }
@@ -7395,6 +7686,10 @@ fn vs_finish_cmp(
             vs_gpcache_flush(a, vs, offsets, true);
             return vs_finish_sc_branch(a, vs, m, blocks, nip, ins_end, vs.in_hr, cc);
         }
+    }
+    if known != 0 {
+        vs.stack.push(VVal { kind: VK_IMM, is64: false, imm: if known > 0 { 1 } else { 0 }, .. });
+        return nip;
     }
     // Guarantee a free register BEFORE cmp so spilling cannot clobber EFLAGS
     if lm == 0 && rm == 0 {
@@ -7478,6 +7773,7 @@ fn vs_finish_shift_cmp(
             if cs && !spectre && no_spill_needed {
                 let bok, bcall, bargs = vs_match_cold_br_call(m, offsets, fast_lbls, blocks, nip, ins_end);
                 if bok && vs_cold_call_stack_safe(vs, 1) {
+                    vs_seal_block_dom(vs, blocks);
                     vs_emit_shift_cmp_hi(a, vs, offsets, lhs, sh, c);
                     return vs_emit_cold_call(a, vs, m, offsets, cs, fast_lbls, traps, memory64, cc ^ 1, 1, bcall, bcall, bargs, 0, 0);
                 }
@@ -9043,6 +9339,7 @@ fn vs_store_disp_idx(a: X64Asm&, vs: X64VState&, offsets: const i32[:], idx_v: V
     if op == 0x02 && !vs_block_saves_height(vs, ip) && !a.recording_layout {
         let is_res_promoted = (vs_insn_live(vs, ip) & IL_BLOCK_RES) != 0;
         if !is_res_promoted && vs_is_trivial_void_block(m, ip, ins_end) >= 0 {
+            vs_seal_block_dom(vs, blocks);
             blocks.push(X64Block { opcode: 0x02, start_lbl: -1, else_lbl: -1, end_lbl: -1, arity: 0, is_loop: false, save_height: false, is_noop_block: true, .. });
             return true, ip + 1;
         }
@@ -9136,6 +9433,7 @@ fn vs_store_disp_idx(a: X64Asm&, vs: X64VState&, offsets: const i32[:], idx_v: V
         }
         if vs.stack.len > 0 { vs_spill_prefix(a, vs, offsets, vs.stack.len); }
         let el = x64_new_label(a);
+        vs_seal_block_dom(vs, blocks);
         vs_enter_block(vs, false);
         blocks.push(X64Block { opcode: 0x02, start_lbl: -1, else_lbl: -1, end_lbl: el, arity: 0, is_loop: false, save_height: false, res_mode: brm, kept_len: kept_n, kept_kind: k_kind, kept_loc: k_loc, kept_imm: k_imm, kept_is64: k_is64, dom_active: true, .. });
         return true, ip + 1;
@@ -9280,6 +9578,7 @@ fn vs_store_disp_idx(a: X64Asm&, vs: X64VState&, offsets: const i32[:], idx_v: V
             if nip < ins_end {
                 let next = m.insns[nip];
                 if next.opcode == 0x0D {
+                    vs_seal_block_dom(vs, blocks);
                     let target = blocks[blocks.len - 1 - (next.a as i64)];
                     vs_flush(a, vs, offsets, true);
                     vs_emit_ucomi_prepared(a, wide, lx, rhs_mode, rx, rhs_arg);
@@ -9317,6 +9616,7 @@ fn vs_store_disp_idx(a: X64Asm&, vs: X64VState&, offsets: const i32[:], idx_v: V
         if nip < ins_end {
             let next = m.insns[nip];
             if next.opcode == 0x0D {
+                vs_seal_block_dom(vs, blocks);
                 let target = blocks[blocks.len - 1 - (next.a as i64)];
                 let tlbl = if target.is_loop { target.start_lbl } else { target.end_lbl };
                 vs_flush(a, vs, offsets, true);
@@ -9337,6 +9637,7 @@ fn vs_store_disp_idx(a: X64Asm&, vs: X64VState&, offsets: const i32[:], idx_v: V
             if next.opcode == 0x04 && !vs_block_saves_height(vs, nip) {
                 let rmode = vs_if_res_mode(vs, m, nip, ins_end, vs.in_hr);
                 if rmode <= 2 {
+                    vs_seal_block_dom(vs, blocks);
                     vs_flush(a, vs, offsets);
                     let el = x64_new_label(a);
                     let els = x64_new_label(a);
@@ -10175,6 +10476,7 @@ fn vs_store_disp_idx(a: X64Asm&, vs: X64VState&, offsets: const i32[:], idx_v: V
     // When branches discard operands the main emitter records the base
     // height of each if, including those following a comparison.
     if op == 0x04 && !vs_block_saves_height(vs, ip) {
+        vs_seal_block_dom(vs, blocks);
         let cond = vs_pop_raw(a, vs, offsets);
         var was_cold_if = false;
         if cs && !spectre {
@@ -10198,6 +10500,7 @@ fn vs_store_disp_idx(a: X64Asm&, vs: X64VState&, offsets: const i32[:], idx_v: V
 
     // standalone br_if (0x0D) (including out-of-line cold barrier `br_if 0; <args>; call f; end`)
     if op == 0x0D {
+        vs_seal_block_dom(vs, blocks);
         let cond = vs_pop_raw(a, vs, offsets);
         if cs && !spectre {
             let bok, bcall, bargs = vs_match_cold_br_call(m, offsets, fast_lbls, blocks, ip, ins_end);
@@ -10219,6 +10522,7 @@ fn vs_store_disp_idx(a: X64Asm&, vs: X64VState&, offsets: const i32[:], idx_v: V
 
     // br_table (0x0E) with O(1) PIC jump table
     if op == 0x0E {
+        vs_seal_block_dom(vs, blocks);
         let idx = vs_pop_raw(a, vs, offsets);
         let n = wdec::pool_len(ins);
         let def_t = blocks[blocks.len - 1 - (ins.b as i64)];
@@ -10265,8 +10569,11 @@ fn vs_store_disp_idx(a: X64Asm&, vs: X64VState&, offsets: const i32[:], idx_v: V
         }
         if nip < ins_end {
             let next = m.insns[nip];
+            let zfact_e, has_ze = vs_cmp_make(vs, w64, CC_E, lhs, VVal { kind: VK_IMM, is64: w64, imm: 0, .. });
             if next.opcode == 0x45 {
                 // Double negation (`!= 0`): fuse with br_if, if, cold-trap, or setne
+                let zfact_ne = vs_cmp_negate(zfact_e);
+                let zknown_ne: i32 = if has_ze && !vs.in_hr && !a.recording_layout { vs_cmp_query(vs, zfact_ne) } else { 0 };
                 var nip2 = nip + 1;
                 while nip2 + 1 < ins_end && m.insns[nip2].opcode == 0x21 && vs.local_forward[m.insns[nip2].a]
                     && m.insns[nip2 + 1].opcode == 0x20 && m.insns[nip2 + 1].a == m.insns[nip2].a {
@@ -10275,6 +10582,8 @@ fn vs_store_disp_idx(a: X64Asm&, vs: X64VState&, offsets: const i32[:], idx_v: V
                 if nip2 < ins_end {
                     let n2 = m.insns[nip2];
                     if n2.opcode == 0x0D {
+                        if zknown_ne < 0 { return true, nip2 + 1; }
+                        vs_seal_block_dom(vs, blocks);
                         if cs && !spectre {
                             let bok, bcall, bargs = vs_match_cold_br_call(m, offsets, fast_lbls, blocks, nip2, ins_end);
                             if bok && vs_cold_call_stack_safe(vs, 1) {
@@ -10290,7 +10599,12 @@ fn vs_store_disp_idx(a: X64Asm&, vs: X64VState&, offsets: const i32[:], idx_v: V
                         x64_test_rr(a, w64, lr, lr);
                         if lown { vs_free_reg(vs, lr); }
                         x64_jcc(a, CC_NE, if target.is_loop { target.start_lbl } else { target.end_lbl });
+                        if has_ze && !vs.in_hr { vs_cmp_record(vs, zfact_e); }
                         return true, nip2 + 1;
+                    }
+                    if n2.opcode == 0x04 && zknown_ne < 0 {
+                        let tn, _, _, _ = vs_match_cold_trap(m, nip2, ins_end, cs && cs.allow_traps);
+                        if tn > 0 { return true, nip2 + tn; }
                     }
                     if n2.opcode == 0x04 && cs && vs_can_fold_trap(cs, vs, spectre) {
                         let tn, tfi, targ, thas = vs_match_cold_trap(m, nip2, ins_end, cs.allow_traps);
@@ -10300,10 +10614,12 @@ fn vs_store_disp_idx(a: X64Asm&, vs: X64VState&, offsets: const i32[:], idx_v: V
                             x64_test_rr(a, w64, lr, lr);
                             if lown { vs_free_reg(vs, lr); }
                             x64_jcc(a, CC_NE, tlbl);
+                            if has_ze && !vs.in_hr { vs_cmp_record(vs, zfact_e); }
                             return true, nip2 + tn;
                         }
                     }
                     if n2.opcode == 0x04 && !vs_block_saves_height(vs, nip2) {
+                        vs_seal_block_dom(vs, blocks);
                         var was_cold_if = false;
                         if cs && !spectre {
                             let ck, cend, ccall, cargs, cbase, coff = vs_match_cold_call(m, offsets, fast_lbls, nip2, ins_end);
@@ -10321,7 +10637,7 @@ fn vs_store_disp_idx(a: X64Asm&, vs: X64VState&, offsets: const i32[:], idx_v: V
                         vs_flush(a, vs, offsets, !was_cold_if);
                         x64_test_rr(a, w64, lr, lr);
                         if lown { vs_free_reg(vs, lr); }
-                        return true, vs_start_if(a, vs, m, blocks, nip2, ins_end, vs.in_hr, CC_NE);
+                        return true, vs_start_if(a, vs, m, blocks, nip2, ins_end, vs.in_hr, CC_NE, has_ze, zfact_ne);
                     }
                     if blocks.len > 0 && ((n2.opcode == 0x05 && blocks[blocks.len - 1].res_mode == 3)
                         || (n2.opcode == 0x0B && blocks[blocks.len - 1].res_mode == 4)) {
@@ -10337,6 +10653,10 @@ fn vs_store_disp_idx(a: X64Asm&, vs: X64VState&, offsets: const i32[:], idx_v: V
                     vs.stack.push(VVal { kind: VK_IMM, is64: false, imm: if nz { 1 } else { 0 }, .. });
                     return true, nip2;
                 }
+                if zknown_ne != 0 {
+                    vs.stack.push(VVal { kind: VK_IMM, is64: false, imm: if zknown_ne > 0 { 1 } else { 0 }, .. });
+                    return true, nip2;
+                }
                 let lr, lown = vs_vval_to_readonly(a, vs, offsets, lhs, w64);
                 let dst = vs_alloc_dst_or_reuse(a, vs, offsets, lr, lown);
                 x64_test_rr(a, w64, lr, lr);
@@ -10346,7 +10666,10 @@ fn vs_store_disp_idx(a: X64Asm&, vs: X64VState&, offsets: const i32[:], idx_v: V
                 vs.stack.push(VVal { kind: VK_REG, reg: dst, zext32: true, .. });
                 return true, nip2;
             }
+            let zknown_e: i32 = if has_ze && !vs.in_hr && !a.recording_layout { vs_cmp_query(vs, zfact_e) } else { 0 };
             if next.opcode == 0x0D {
+                if zknown_e < 0 { return true, nip + 1; }
+                vs_seal_block_dom(vs, blocks);
                 if cs && !spectre {
                     let bok, bcall, bargs = vs_match_cold_br_call(m, offsets, fast_lbls, blocks, nip, ins_end);
                     if bok && vs_cold_call_stack_safe(vs, 1) {
@@ -10362,7 +10685,12 @@ fn vs_store_disp_idx(a: X64Asm&, vs: X64VState&, offsets: const i32[:], idx_v: V
                 x64_test_rr(a, w64, lr, lr);
                 if lown { vs_free_reg(vs, lr); }
                 x64_jcc(a, CC_E, if target.is_loop { target.start_lbl } else { target.end_lbl });
+                if has_ze && !vs.in_hr { vs_cmp_record(vs, vs_cmp_negate(zfact_e)); }
                 return true, nip + 1;
+            }
+            if next.opcode == 0x04 && zknown_e < 0 {
+                let tn, _, _, _ = vs_match_cold_trap(m, nip, ins_end, cs && cs.allow_traps);
+                if tn > 0 { return true, nip + tn; }
             }
             if next.opcode == 0x04 && cs && vs_can_fold_trap(cs, vs, spectre) {
                 let tn, tfi, targ, thas = vs_match_cold_trap(m, nip, ins_end, cs.allow_traps);
@@ -10372,6 +10700,7 @@ fn vs_store_disp_idx(a: X64Asm&, vs: X64VState&, offsets: const i32[:], idx_v: V
                     x64_test_rr(a, w64, lr, lr);
                     if lown { vs_free_reg(vs, lr); }
                     x64_jcc(a, CC_E, tlbl);
+                    if has_ze && !vs.in_hr { vs_cmp_record(vs, vs_cmp_negate(zfact_e)); }
                     return true, nip + tn;
                 }
             }
@@ -10382,36 +10711,46 @@ fn vs_store_disp_idx(a: X64Asm&, vs: X64VState&, offsets: const i32[:], idx_v: V
                         let tn, tfi, targ, thas = vs_match_cold_trap(m, nip + 1, ins_end, cs.allow_traps);
                         if tn > 0 {
                             let _ = vs.stack.pop();
+                            if zknown_e < 0 { return true, nip + 1 + tn; }
                             let tlbl = vs_alloc_cold_trap(a, cs, func_lbls, tfi, targ, thas);
                             let lr, lown = vs_vval_to_readonly(a, vs, offsets, lhs, w64);
                             x64_test_rr(a, w64, lr, lr);
                             if lown { vs_free_reg(vs, lr); }
                             x64_jcc(a, CC_E, tlbl);
+                            if has_ze && !vs.in_hr { vs_cmp_record(vs, vs_cmp_negate(zfact_e)); }
                             return true, nip + 1 + tn;
                         }
                     }
                     let or_ok, tfi, targ, thas = vs_match_or_cold_trap(vs, m, nip + 1, ins_end, cs.allow_traps);
                     if or_ok {
+                        if zknown_e < 0 { return true, nip + 1; }
                         let tlbl = vs_alloc_cold_trap(a, cs, func_lbls, tfi, targ, thas);
                         let lr, lown = vs_vval_to_readonly(a, vs, offsets, lhs, w64);
                         x64_test_rr(a, w64, lr, lr);
                         if lown { vs_free_reg(vs, lr); }
                         x64_jcc(a, CC_E, tlbl);
+                        if has_ze && !vs.in_hr { vs_cmp_record(vs, vs_cmp_negate(zfact_e)); }
                         return true, nip + 1;
                     }
                 }
                 let or_ok, tfi, targ, thas = vs_match_or_cold_trap(vs, m, nip, ins_end, cs.allow_traps);
                 if or_ok {
+                    if zknown_e < 0 {
+                        vs.stack.push(VVal { kind: VK_IMM, is64: false, imm: 0, .. });
+                        return true, nip;
+                    }
                     let tlbl = vs_alloc_cold_trap(a, cs, func_lbls, tfi, targ, thas);
                     let lr, lown = vs_vval_to_readonly(a, vs, offsets, lhs, w64);
                     x64_test_rr(a, w64, lr, lr);
                     if lown { vs_free_reg(vs, lr); }
                     x64_jcc(a, CC_E, tlbl);
+                    if has_ze && !vs.in_hr { vs_cmp_record(vs, vs_cmp_negate(zfact_e)); }
                     vs.stack.push(VVal { kind: VK_IMM, is64: false, imm: 0, .. });
                     return true, nip;
                 }
             }
             if next.opcode == 0x04 && !vs_block_saves_height(vs, nip) {
+                vs_seal_block_dom(vs, blocks);
                 var was_cold_if = false;
                 if cs && !spectre {
                     let ck, cend, ccall, cargs, cbase, coff = vs_match_cold_call(m, offsets, fast_lbls, nip, ins_end);
@@ -10429,7 +10768,7 @@ fn vs_store_disp_idx(a: X64Asm&, vs: X64VState&, offsets: const i32[:], idx_v: V
                 vs_flush(a, vs, offsets, !was_cold_if);
                 x64_test_rr(a, w64, lr, lr);
                 if lown { vs_free_reg(vs, lr); }
-                return true, vs_start_if(a, vs, m, blocks, nip, ins_end, vs.in_hr, CC_E);
+                return true, vs_start_if(a, vs, m, blocks, nip, ins_end, vs.in_hr, CC_E, has_ze, zfact_e);
             }
             if blocks.len > 0 && ((next.opcode == 0x05 && blocks[blocks.len - 1].res_mode == 3)
                 || (next.opcode == 0x0B && blocks[blocks.len - 1].res_mode == 4)) {
@@ -10438,6 +10777,10 @@ fn vs_store_disp_idx(a: X64Asm&, vs: X64VState&, offsets: const i32[:], idx_v: V
                 x64_test_rr(a, w64, lr, lr);
                 if lown { vs_free_reg(vs, lr); }
                 return true, vs_finish_sc_branch(a, vs, m, blocks, nip, ins_end, vs.in_hr, CC_E);
+            }
+            if zknown_e != 0 {
+                vs.stack.push(VVal { kind: VK_IMM, is64: false, imm: if zknown_e > 0 { 1 } else { 0 }, .. });
+                return true, nip;
             }
         }
         if lhs.kind == VK_IMM {
@@ -10624,6 +10967,7 @@ fn vs_store_disp_idx(a: X64Asm&, vs: X64VState&, offsets: const i32[:], idx_v: V
                         let tw64 = w64 && imm_v > 0x7FFFFFFF;
                         let timm = imm_v as! i32;
                         if next.opcode == 0x0D {
+                            vs_seal_block_dom(vs, blocks);
                             if cs && !spectre {
                                 let bok, bcall, bargs = vs_match_cold_br_call(m, offsets, fast_lbls, blocks, nip, ins_end);
                                 if bok && vs_cold_call_stack_safe(vs, 1) {
@@ -10653,6 +10997,7 @@ fn vs_store_disp_idx(a: X64Asm&, vs: X64VState&, offsets: const i32[:], idx_v: V
                             }
                         }
                         if next.opcode == 0x04 && !vs_block_saves_height(vs, nip) {
+                            vs_seal_block_dom(vs, blocks);
                             var was_cold_if = false;
                             if cs && !spectre {
                                 let ck, cend, ccall, cargs, cbase, coff = vs_match_cold_call(m, offsets, fast_lbls, nip, ins_end);
@@ -10715,6 +11060,7 @@ fn vs_store_disp_idx(a: X64Asm&, vs: X64VState&, offsets: const i32[:], idx_v: V
                     let is_sc = blocks.len > 0 && ((next.opcode == 0x05 && blocks[blocks.len - 1].res_mode == 3)
                         || (next.opcode == 0x0B && blocks[blocks.len - 1].res_mode == 4));
                     if is_br || is_if || is_sc {
+                        if is_br || is_if { vs_seal_block_dom(vs, blocks); }
                         if vs.stack.len > 0 { vs_spill_prefix(a, vs, offsets, vs.stack.len); }
                         // A fused if can skip the cold-trap path that keeps
                         // cached locals live. Write them back before branching.
@@ -13078,6 +13424,7 @@ fn vs_store_disp_idx(a: X64Asm&, vs: X64VState&, offsets: const i32[:], idx_v: V
             if ip + 1 < ins_end {
                 let next = m.insns[ip + 1];
                 if next.opcode == 0x0D {
+                    vs_seal_block_dom(vs, blocks);
                     let target = blocks[blocks.len - 1 - (next.a as i64)];
                     vs_flush(a, vs, offsets);
                     x64_sse38_op(a, 0x17, sx, sx); // ptest sx, sx
@@ -13086,9 +13433,11 @@ fn vs_store_disp_idx(a: X64Asm&, vs: X64VState&, offsets: const i32[:], idx_v: V
                     return true, ip + 2;
                 }
                 if next.opcode == 0x04 && !vs_block_saves_height(vs, ip + 1) {
+                    vs_seal_block_dom(vs, blocks);
                     let el = x64_new_label(a);
                     let els = x64_new_label(a);
                     vs_flush(a, vs, offsets);
+                    vs_enter_block(vs, false);
                     x64_sse38_op(a, 0x17, sx, sx); // ptest sx, sx
                     if sown { vs_free_xmm(vs, sx); }
                     x64_jcc(a, CC_E, els);
@@ -13195,6 +13544,7 @@ fn vs_store_disp_idx(a: X64Asm&, vs: X64VState&, offsets: const i32[:], idx_v: V
             if ip + 1 < ins_end {
                 let next = m.insns[ip + 1];
                 if next.opcode == 0x0D {
+                    vs_seal_block_dom(vs, blocks);
                     let target = blocks[blocks.len - 1 - (next.a as i64)];
                     vs_flush(a, vs, offsets);
                     x64_test_rr(a, false, dst, dst);
@@ -13203,9 +13553,11 @@ fn vs_store_disp_idx(a: X64Asm&, vs: X64VState&, offsets: const i32[:], idx_v: V
                     return true, ip + 2;
                 }
                 if next.opcode == 0x04 && !vs_block_saves_height(vs, ip + 1) {
+                    vs_seal_block_dom(vs, blocks);
                     let el = x64_new_label(a);
                     let els = x64_new_label(a);
                     vs_flush(a, vs, offsets);
+                    vs_enter_block(vs, false);
                     x64_test_rr(a, false, dst, dst);
                     vs_free_reg(vs, dst);
                     x64_jcc(a, CC_E, els);

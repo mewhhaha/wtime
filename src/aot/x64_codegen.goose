@@ -1822,12 +1822,17 @@ fn x64_compile_func_body(
                 } else if op == 0x2B && memory == 0 {
                     next = x64_float_fields(a, v_st, m, body_idx, ip, vs_end, offsets, library_stack_trap, traps.bounds, memory64, sums);
                 }
-                if next > ip { skip_until = next; continue; }
+                if next > ip { vs_cmp_clear_active(v_st); skip_until = next; continue; }
             }
             let handled, next_ip = vs_step(a, v_st, m, ip, vs_end, offsets, blocks, traps, memory, memory64, extra_off, spectre, vector_globals, INTEGER_CC, guard_funcs, func_lbls, cold_stubs, fast_lbls, library_stack_trap, handler);
             if handled {
                 if next_ip > ip + 1 { skip_until = next_ip; }
                 continue;
+            }
+            if op == 0x02 || op == 0x03 || op == 0x04 || op == 0x0C || op == 0x0D || op == 0x0E
+                || op == 0x1F || op == 0x0B || op == 0xD5 || op == 0xD6
+                || op == 0xFB18 || op == 0xFB19 || op == 0xFB25 || op == 0xFB26 {
+                vs_seal_block_dom(v_st, blocks);
             }
             if op == 0x02 && !controls && !v_st.save_heights {
                 if v_st.vpair_loc >= 0 { vs_vpair_materialize(a, v_st, offsets); }
@@ -1836,9 +1841,6 @@ fn x64_compile_func_body(
                 let is_gf = op == 0x10 && (ins.a as i64) < guard_funcs.len && guard_funcs[ins.a].global_idx >= 0;
                 let flush_cf = !is_gf && (op == 0x03 || op == 0x04 || op == 0x05 || op == 0x0B
                     || op == 0x0C || op == 0x0D || op == 0x0E || op == 0x10 || op == 0x11 || op == 0x1F || op == 0x08 || op == 0x0A);
-                if op == 0x03 || op == 0x04 || op == 0x0C || op == 0x0D || op == 0x0E || op == 0x1F || op == 0x0B {
-                    vs_seal_block_dom(v_st, blocks);
-                }
                 vs_flush(a, v_st, offsets, flush_cf);
                 vs_gpcache_clear(v_st);
             }
@@ -2141,6 +2143,9 @@ fn x64_compile_func_body(
                 if v_st && vs_active && blk.restore_end_cache && !blk.save_height && !a.recording_layout {
                     vs_restore_block_cache(v_st, blk);
                 }
+                if v_st && vs_active && blk.if_exits_always && blk.has_if_cmp && !blk.save_height && !a.recording_layout {
+                    vs_cmp_record(v_st, blk.if_cmp);
+                }
                 continue;
             }
             if blk.opcode == 0x1f { handler = blk.outer_handler; }
@@ -2173,6 +2178,9 @@ fn x64_compile_func_body(
                     vs_on_end(v_st);
                     if blk.restore_end_cache && !blk.save_height && !a.recording_layout {
                         vs_restore_block_cache(v_st, blk);
+                    }
+                    if blk.if_exits_always && blk.has_if_cmp && !blk.save_height && !a.recording_layout {
+                        vs_cmp_record(v_st, blk.if_cmp);
                     }
                     for ki in 0..(blk.kept_len as i64) {
                         v_st.stack.push(VVal { kind: blk.kept_kind[ki], is64: blk.kept_is64[ki], local_idx: blk.kept_loc[ki], imm: blk.kept_imm[ki], .. });

@@ -1614,6 +1614,187 @@ def check_min_len_and_ror_peephole(aot: str, conf: str, tmp: Path) -> None:
     assert res.returncode != 0, "expected min_len invalidation after local.set $len to trap"
 
 
+def check_copy_root_and_dom_cmp(aot: str, conf: str, cli: str, tmp: Path) -> None:
+    """Verify immutable single-def copy roots and scoped dominated comparison elimination."""
+    wat = r"""(module
+      (func $mod_idx (param $i i32) (param $n i32) (result i32)
+        (if (i32.ge_u (local.get $i) (local.get $n)) (then (return (i32.const 0))))
+        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        (if (i32.ge_u (local.get $i) (local.get $n)) (then (unreachable)))
+        (local.get $i))
+      (func $mod_bound (param $i i32) (param $n i32) (result i32)
+        (if (i32.ge_u (local.get $i) (local.get $n)) (then (return (i32.const 0))))
+        (local.set $n (i32.sub (local.get $n) (i32.const 1)))
+        (if (i32.ge_u (local.get $i) (local.get $n)) (then (unreachable)))
+        (local.get $i))
+      (func $non_exit_if (param $i i32) (param $n i32) (result i32)
+        (local $d i32)
+        (if (i32.ge_u (local.get $i) (local.get $n)) (then (local.set $d (i32.const 1))))
+        (if (i32.ge_u (local.get $i) (local.get $n)) (then (unreachable)))
+        (local.get $i))
+      (func $inner_br_to_if_end (param $i i32) (param $n i32) (result i32)
+        (if (i32.ge_u (local.get $i) (local.get $n))
+          (then (block (br 1)) (return (i32.const 0))))
+        (if (i32.ge_u (local.get $i) (local.get $n)) (then (unreachable)))
+        (local.get $i))
+      (func $else_mod (param $i i32) (param $n i32) (result i32)
+        (if (i32.ge_u (local.get $i) (local.get $n))
+          (then (return (i32.const 0)))
+          (else (local.set $i (i32.add (local.get $i) (i32.const 1)))))
+        (if (i32.ge_u (local.get $i) (local.get $n)) (then (unreachable)))
+        (local.get $i))
+      (func $loop_mod_copy (param $i i32) (param $n i32) (result i32)
+        (local $src i32) (local $dst i32) (local $k i32)
+        (loop $L
+          (local.set $src (i32.add (local.get $n) (local.get $k)))
+          (if (i32.eqz (local.get $k)) (then (local.set $dst (local.get $src))))
+          (local.set $k (i32.add (local.get $k) (i32.const 1)))
+          (br_if $L (i32.lt_u (local.get $k) (i32.const 2))))
+        (if (i32.ge_u (local.get $i) (local.get $src)) (then (return (i32.const 0))))
+        (if (i32.ge_u (local.get $i) (local.get $dst)) (then (unreachable)))
+        (local.get $i))
+      (func $cond_init_copy (param $i i32) (param $n i32) (result i32)
+        (local $dst i32)
+        (if (i32.gt_u (local.get $n) (i32.const 10)) (then (local.set $dst (local.get $n))))
+        (if (i32.ge_u (local.get $i) (local.get $n)) (then (return (i32.const 0))))
+        (if (i32.ge_u (local.get $i) (local.get $dst)) (then (unreachable)))
+        (local.get $i))
+      (func $dead_copy_def (param $i i32) (param $n i32) (result i32)
+        (local $dst i32)
+        (block (br 0) (local.set $dst (local.get $n)))
+        (if (i32.ge_u (local.get $i) (local.get $n)) (then (return (i32.const 0))))
+        (if (i32.ge_u (local.get $i) (local.get $dst)) (then (unreachable)))
+        (local.get $i))
+      (func $signed_vs_unsigned (param $i i32) (param $n i32) (result i32)
+        (if (i32.ge_s (local.get $i) (local.get $n)) (then (return (i32.const 0))))
+        (if (i32.ge_u (local.get $i) (local.get $n)) (then (unreachable)))
+        (local.get $i))
+      (func $unsigned_vs_signed (param $i i32) (param $n i32) (result i32)
+        (if (i32.ge_u (local.get $i) (local.get $n)) (then (return (i32.const 0))))
+        (if (i32.ge_s (local.get $i) (local.get $n)) (then (unreachable)))
+        (local.get $i))
+      (func $pos_chain (param $i i32) (param $n i32) (result i32)
+        (local $c1 i32) (local $c2 i32)
+        (block (block (local.set $c1 (local.get $n)) (br 1)))
+        (local.set $c2 (local.get $c1))
+        (if (i32.ge_u (local.get $i) (local.get $n)) (then (return (i32.const 99))))
+        (if (i32.ge_u (local.get $i) (local.get $c2)) (then (unreachable)))
+        (if (i32.le_u (local.get $c2) (local.get $i)) (then (unreachable)))
+        (local.get $i))
+      (func $pos_eqz_zero (param $n i32) (param $unused i32) (result i32)
+        (if (i32.eqz (local.get $n)) (then (return (i32.const 99))))
+        (if (i32.ge_u (i32.const 0) (local.get $n)) (then (unreachable)))
+        (local.get $n))
+      (func $pos_dup_trap (param $i i32) (param $n i32) (result i32)
+        (if (i32.ge_u (local.get $i) (local.get $n)) (then (unreachable)))
+        (if (i32.ge_u (local.get $i) (local.get $n)) (then (unreachable)))
+        (local.get $i))
+      (func $else_restores (param $i i32) (param $n i32) (result i32)
+        (if (i32.ge_u (local.get $i) (local.get $n))
+          (then (local.set $i (i32.const 0)) (return (i32.const 55)))
+          (else (if (i32.ge_u (local.get $i) (local.get $n)) (then (unreachable)))))
+        (local.get $i))
+      (func $pos_br_if (param $i i32) (param $n i32) (result i32)
+        (block $done
+          (br_if $done (i32.ge_u (local.get $i) (local.get $n)))
+          (if (i32.ge_u (local.get $i) (local.get $n)) (then (unreachable)))
+          (return (local.get $i)))
+        (i32.const 77))
+      (func $block_eqz_br_if_no_leak (param $flag i32) (param $x i32) (result i32)
+        (local $acc i32)
+        (block $b1
+          (br_if $b1 (i32.eqz (local.get $flag)))
+          (local.set $acc (i32.add (local.get $x) (i32.const 10))))
+        (block $b2
+          (block $b3
+            (br_if $b3 (i32.eqz (local.get $flag)))
+            (return (i32.add (local.get $acc) (i32.const 100))))
+          (return (i32.add (local.get $acc) (i32.const 200))))
+        (i32.const 0))
+      (func $nested_block_outer_br_if_no_leak (param $flag i32) (param $x i32) (result i32)
+        (block $outer
+          (block $inner
+            (br_if $outer (local.get $flag)))
+          (if (i32.ge_u (local.get $x) (i32.const 5)) (then (unreachable))))
+        (if (i32.ge_u (local.get $x) (i32.const 5)) (then (return (i32.const 88))))
+        (local.get $x))
+    """
+    names = [
+        "mod_idx", "mod_bound", "non_exit_if", "inner_br_to_if_end", "else_mod",
+        "loop_mod_copy", "cond_init_copy", "dead_copy_def",
+        "signed_vs_unsigned", "unsigned_vs_signed",
+        "pos_chain", "pos_eqz_zero", "pos_dup_trap", "else_restores", "pos_br_if",
+        "block_eqz_br_if_no_leak", "nested_block_outer_br_if_no_leak",
+    ]
+    for name in names:
+        wat += f"""
+      (func (export "{name}") (param $p i32) (result i32)
+        (call ${name}
+          (i32.shr_s (i32.shl (i32.and (local.get $p) (i32.const 255)) (i32.const 24)) (i32.const 24))
+          (i32.shr_s (i32.shl (i32.and (i32.shr_u (local.get $p) (i32.const 8)) (i32.const 255)) (i32.const 24)) (i32.const 24))))
+    """
+    wat += ")\n"
+    wasm = encode(conf, tmp, "copy_dom_cmp", wat)
+    so = tmp / "copy_dom_cmp.so"
+    run([aot, str(wasm), "--backend", "x64", "--cdylib", "-o", str(so)])
+    cases = [
+        ("mod_idx", [(0, 2), (1, 2), (2, 2), (0, 0)]),
+        ("mod_bound", [(0, 2), (1, 2), (2, 2), (0, 1)]),
+        ("non_exit_if", [(0, 2), (2, 2), (3, 2)]),
+        ("inner_br_to_if_end", [(0, 2), (2, 2), (3, 2)]),
+        ("else_mod", [(0, 2), (1, 2), (2, 2)]),
+        ("loop_mod_copy", [(0, 2), (1, 2), (2, 2), (3, 2)]),
+        ("cond_init_copy", [(0, 5), (0, 11), (5, 11), (11, 11)]),
+        ("dead_copy_def", [(0, 5), (5, 5)]),
+        ("signed_vs_unsigned", [(-1, 5), (0, 5), (5, 5), (1, -1)]),
+        ("unsigned_vs_signed", [(1, -1), (0, 5), (-1, 5), (5, 5)]),
+        ("pos_chain", [(0, 5), (4, 5), (5, 5), (0, 0)]),
+        ("pos_eqz_zero", [(0, 0), (1, 0), (5, 0)]),
+        ("pos_dup_trap", [(0, 5), (5, 5), (0, 0)]),
+        ("else_restores", [(0, 5), (4, 5), (5, 5)]),
+        ("pos_br_if", [(0, 5), (4, 5), (5, 5), (0, 0)]),
+        ("block_eqz_br_if_no_leak", [(0, 3), (1, 3), (0, 0), (2, 5)]),
+        ("nested_block_outer_br_if_no_leak", [(1, 7), (1, 2), (0, 2), (0, 7)]),
+    ]
+    for fn, pairs in cases:
+        for a, b in pairs:
+            packed = (a & 0xFF) | ((b & 0xFF) << 8)
+            st, got = call_cdylib_i32(so, fn, packed)
+            interp = subprocess.run([cli, "run", str(wasm), fn, f"i32:{packed}"], capture_output=True, text=True)
+            if interp.returncode != 0:
+                assert st != 0, f"{fn}({a},{b}) should trap but returned {got}"
+            else:
+                want = int(interp.stdout.strip().split("(")[1].rstrip(")"))
+                assert st == 0 and got == want, f"{fn}({a},{b}): got {(st, got)} want {(0, want)}"
+
+    # Verify redundant dominated checks through a 2-hop copy chain are actually removed in x64 code.
+    base_wat = r"""(module
+      (func (export "run") (param $n i32) (result i32)
+        (local $c1 i32) (local $c2 i32) (local $i i32) (local $s i32)
+        (block (block (local.set $c1 (local.get $n)) (br 1)))
+        (local.set $c2 (local.get $c1))
+        (block $out
+          (loop $L
+            (if (i32.ge_u (local.get $i) (local.get $n)) (then (br $out)))
+            EXTRA
+            (local.set $s (i32.add (local.get $s) (local.get $i)))
+            (local.set $i (i32.add (local.get $i) (i32.const 1)))
+            (br $L)))
+        (local.get $s)))"""
+    w_clean = encode(conf, tmp, "dom_clean", base_wat.replace("EXTRA", ""))
+    w_extra = encode(conf, tmp, "dom_extra", base_wat.replace(
+        "EXTRA", "(if (i32.ge_u (local.get $i) (local.get $c2)) (then (unreachable)))"))
+    so_clean = tmp / "dom_clean.so"
+    so_extra = tmp / "dom_extra.so"
+    run([aot, str(w_clean), "--backend", "x64", "--cdylib", "-o", str(so_clean)])
+    run([aot, str(w_extra), "--backend", "x64", "--cdylib", "-o", str(so_extra)])
+    cmp_clean = sum(1 for l in run(["objdump", "-d", "--no-show-raw-insn", str(so_clean)]).stdout.splitlines() if "\tcmp " in l)
+    cmp_extra = sum(1 for l in run(["objdump", "-d", "--no-show-raw-insn", str(so_extra)]).stdout.splitlines() if "\tcmp " in l)
+    assert cmp_extra == cmp_clean, f"expected dominated copy-chain check to be eliminated: clean={cmp_clean}, extra={cmp_extra}"
+    st, val = call_cdylib_i32(so_extra, "run", 10)
+    assert st == 0 and val == 45, (st, val)
+
+
 def main() -> int:
     build_dir = ROOT / "build"
     if len(sys.argv) > 1:
@@ -1626,6 +1807,7 @@ def main() -> int:
         tmp = Path(td)
         check_memory64_probe_and_r14(aot, conf, tmp)
         check_min_len_and_ror_peephole(aot, conf, tmp)
+        check_copy_root_and_dom_cmp(aot, conf, cli, tmp)
         check_bb_only_self_assign(aot, conf, wgoose, tmp)
         check_ubound_sib_movzx_and_vpair(aot, conf, tmp)
         check_scalar_fp_and_sse2_fill(aot, conf, tmp)
@@ -1643,7 +1825,7 @@ def main() -> int:
         check_byte_filter_fused(aot, conf, cli, tmp)
         check_gemm_and_heap(aot, conf, cli, tmp)
         check_ecs_and_dce_and_compress(aot, conf, cli, tmp)
-    print("x64 opt regressions passed (memory64_probe_r14, min_len_ror, bb_only_self_assign, ubound_sib_movzx_vpair, scalar_fp, sse2_fill, baseline_vreg, named calls, shared lookups, backward copies, compact initializers, switches, byte_hash, word_hash, fused_filter, gemm, heapsort, ecs, dce, compressed_elf)")
+    print("x64 opt regressions passed (memory64_probe_r14, min_len_ror, copy_root_dom_cmp, bb_only_self_assign, ubound_sib_movzx_vpair, scalar_fp, sse2_fill, baseline_vreg, named calls, shared lookups, backward copies, compact initializers, switches, byte_hash, word_hash, fused_filter, gemm, heapsort, ecs, dce, compressed_elf)")
     return 0
 
 
