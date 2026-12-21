@@ -33,7 +33,7 @@ let LIB_GLOBALS: u64 = LIB_GUEST_TOP+16777216;
 struct A64Fixup {
     word_idx: i64 = 0,
     label: i64 = 0,
-    kind: u8 = 0, // 0=B imm26, 1=BL imm26, 2=B.cond imm19
+    kind: u8 = 0, // 0=B imm26, 1=BL imm26, 2=B.cond imm19, 3=CBZ/CBNZ imm19
     cond: u8 = 0,
 }
 
@@ -43,6 +43,8 @@ root struct A64Asm {
     spectre: bool = false,
     store_memory: bool = false,
     long_forward: bool = false,
+    long_traps_end: i64 = 0,
+    streaming: bool = false,
     store_elements: i64[>..] = [],
     store_mapped: bool = false,
     store_trace_only: bool = false,
@@ -132,6 +134,65 @@ fn a64_sub_rr(a: A64Asm&, sf64: bool, rd: u32, rn: u32, rm: u32) {
 fn a64_subs_rr(a: A64Asm&, sf64: bool, rd: u32, rn: u32, rm: u32) {
     let sf: u32 = if sf64 { 0x80000000 } else { 0 };
     a64_emit(a, sf | 0x6B000000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31));
+}
+
+fn a64_subs_imm(a: A64Asm&, sf64: bool, rd: u32, rn: u32, imm12: u32) {
+    let base: u32 = if sf64 { 0xF1000000 } else { 0x71000000 };
+    a64_emit(a, base | ((imm12 & 0xFFF) << 10) | ((rn & 31) << 5) | (rd & 31));
+}
+
+fn a64_lsl_imm(a: A64Asm&, sf64: bool, rd: u32, rn: u32, shift: u32) {
+    let w: u32 = if sf64 { 64 } else { 32 };
+    let s = shift & (w - 1);
+    if s == 0 {
+        if !sf64 || rd != rn { a64_mov_rr(a, sf64, rd, rn); }
+        return;
+    }
+    let base: u32 = if sf64 { 0xD3400000 } else { 0x53000000 };
+    a64_emit(a, base | (((w - s) & 63) << 16) | (((w - 1 - s) & 63) << 10) | ((rn & 31) << 5) | (rd & 31));
+}
+
+fn a64_lsr_imm(a: A64Asm&, sf64: bool, rd: u32, rn: u32, shift: u32) {
+    let w: u32 = if sf64 { 64 } else { 32 };
+    let s = shift & (w - 1);
+    if s == 0 {
+        if !sf64 || rd != rn { a64_mov_rr(a, sf64, rd, rn); }
+        return;
+    }
+    let base: u32 = if sf64 { 0xD3400000 } else { 0x53000000 };
+    a64_emit(a, base | ((s & 63) << 16) | (((w - 1) & 63) << 10) | ((rn & 31) << 5) | (rd & 31));
+}
+
+fn a64_asr_imm(a: A64Asm&, sf64: bool, rd: u32, rn: u32, shift: u32) {
+    let w: u32 = if sf64 { 64 } else { 32 };
+    let s = shift & (w - 1);
+    if s == 0 {
+        if !sf64 || rd != rn { a64_mov_rr(a, sf64, rd, rn); }
+        return;
+    }
+    let base: u32 = if sf64 { 0x93400000 } else { 0x13000000 };
+    a64_emit(a, base | ((s & 63) << 16) | (((w - 1) & 63) << 10) | ((rn & 31) << 5) | (rd & 31));
+}
+
+fn a64_ror_imm(a: A64Asm&, sf64: bool, rd: u32, rn: u32, shift: u32) {
+    let w: u32 = if sf64 { 64 } else { 32 };
+    let s = shift & (w - 1);
+    if s == 0 {
+        if !sf64 || rd != rn { a64_mov_rr(a, sf64, rd, rn); }
+        return;
+    }
+    let base: u32 = if sf64 { 0x93C00000 } else { 0x13800000 };
+    a64_emit(a, base | ((rn & 31) << 16) | ((s & 63) << 10) | ((rn & 31) << 5) | (rd & 31));
+}
+
+fn a64_stp64(a: A64Asm&, rt1: u32, rt2: u32, rn: u32, off_bytes: u32) {
+    let imm7 = (off_bytes >> 3) & 0x7F;
+    a64_emit(a, 0xA9000000 | (imm7 << 15) | ((rt2 & 31) << 10) | ((rn & 31) << 5) | (rt1 & 31));
+}
+
+fn a64_ldp64(a: A64Asm&, rt1: u32, rt2: u32, rn: u32, off_bytes: u32) {
+    let imm7 = (off_bytes >> 3) & 0x7F;
+    a64_emit(a, 0xA9400000 | (imm7 << 15) | ((rt2 & 31) << 10) | ((rn & 31) << 5) | (rt1 & 31));
 }
 
 // The shifted form of ADD/SUB can advance up to 4095 pages. Keep
@@ -263,7 +324,8 @@ fn a64_bl(a: A64Asm&, lbl: i64) {
 fn a64_bcond(a: A64Asm&, cond: u8, lbl: i64) {
     // A conditional branch has only 19 displacement bits. Trap landings
     // near the beginning of a large image can require a full B immediate.
-    if (a.labels[lbl] < 0 && a.long_forward) ||
+    if (a.long_traps_end > 0 && lbl < a.long_traps_end) ||
+        (a.labels[lbl] < 0 && a.long_forward) ||
         (a.labels[lbl] >= 0 && a.words.len-a.labels[lbl] > 262144) {
         a64_emit(a,0x54000040 | ((cond as u32)^1));
         a64_b(a,lbl);
@@ -272,6 +334,20 @@ fn a64_bcond(a: A64Asm&, cond: u8, lbl: i64) {
     a.fixups.push(A64Fixup { word_idx: a.words.len, label: lbl, kind: 2, cond: cond });
     let c32: u32 = cond;
     a64_emit(a, 0x54000000 | c32);
+}
+
+fn a64_cbz(a: A64Asm&, sf64: bool, rt: u32, nz: bool, lbl: i64) {
+    let base: u32 = (if sf64 { 0xB4000000 } else { 0x34000000 }) | (if nz { 0x01000000 } else { 0 });
+    if (a.long_traps_end > 0 && lbl < a.long_traps_end) ||
+        (a.labels[lbl] < 0 && a.long_forward) ||
+        (a.labels[lbl] >= 0 && a.words.len-a.labels[lbl] > 262144) {
+        let inv: u32 = base ^ 0x01000000;
+        a64_emit(a, inv | (2 << 5) | (rt & 31));
+        a64_b(a, lbl);
+        return;
+    }
+    a.fixups.push(A64Fixup { word_idx: a.words.len, label: lbl, kind: 3, cond: 0 });
+    a64_emit(a, base | (rt & 31));
 }
 
 // Position-independent addresses for data in the next ELF segment.
@@ -305,9 +381,9 @@ fn a64_patch(a: A64Asm&, packed: bool = false, store_code: i64 = 0, gap: u64 = 0
     }
     for fx in a.fixups {
         let target = a.labels[fx.label];
-        let range = if fx.kind == 2 { 262144 } else { 33554432 };
+        let range = if fx.kind >= 2 { 262144 } else { 33554432 };
         if target < 0 || target-fx.word_idx < -range || target-fx.word_idx >= range {
-            if fx.kind == 2 && target-fx.word_idx >= range { a.long_forward = true; }
+            if fx.kind >= 2 && target-fx.word_idx >= range { a.long_forward = true; }
             return false;
         }
         let diff = (target - fx.word_idx) as! i32;
@@ -315,8 +391,10 @@ fn a64_patch(a: A64Asm&, packed: bool = false, store_code: i64 = 0, gap: u64 = 0
             a.words[fx.word_idx] = 0x14000000 | ((diff as! u32) & 0x03FFFFFF);
         } else if fx.kind == 1 {
             a.words[fx.word_idx] = 0x94000000 | ((diff as! u32) & 0x03FFFFFF);
-        } else {
+        } else if fx.kind == 2 {
             a.words[fx.word_idx] = 0x54000000 | (((diff as! u32) & 0x7FFFF) << 5) | fx.cond;
+        } else {
+            a.words[fx.word_idx] = (a.words[fx.word_idx] & 0xFF00001F) | (((diff as! u32) & 0x7FFFF) << 5);
         }
     }
     return true;

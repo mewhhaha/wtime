@@ -185,6 +185,9 @@ fn lz_match_len_from(src: const u8[:], n: i64, a: i64, b: i64, start_k: i64) -> 
     var lim: i64 = 273;
     if a + lim > n { lim = n - a; }
     var k = start_k;
+    while k + 8 <= lim && binary::u64le(src, a + k) == binary::u64le(src, b + k) {
+        k += 8;
+    }
     while k + 4 <= lim && binary::u32le(src, a + k) == binary::u32le(src, b + k) {
         k += 4;
     }
@@ -199,7 +202,7 @@ fn lz_score(len: i64, dist: u32, is_rep: i64) -> i64 {
 }
 
 // Fast pure-Goose LZMA1 (lc=3, lp=0, pb=0, dict=4 MiB) encoder.
-fn x64_lzma_encode(src: const u8[:], out: u8[>..]&) {
+fn x64_lzma_encode(src: const u8[:], out: u8[>..]&, high_ratio: bool = false) {
     let n = src.len;
     var e = LzmaEncoder {};
     e.probs.resize(LZ_PROBS_TOTAL, 1024);
@@ -210,12 +213,20 @@ fn x64_lzma_encode(src: const u8[:], out: u8[>..]&) {
         s
     } else { 1 << 22 };
     let wmask = wsize - 1;
-    let max_chain: i64 = 4;
+    let h4_bits: u32 = if high_ratio {
+        if n < 524288 { 18 } else { 20 }
+    } else {
+        if n < 524288 { 16 } else { 18 }
+    };
+    let h4_size: i64 = (1 as i64) << (h4_bits as u64);
+    let h4_shift: u32 = 32 - h4_bits;
+    let max_chain: i64 = if high_ratio { 16 } else { 3 };
+    let ins_skip: i64 = if high_ratio { 48 } else { 16 };
 
     var head4: i32[>..] = [];
-    head4.resize(1 << 20, -1);
+    head4.resize(h4_size, -1);
     var head3: i32[>..] = [];
-    head3.resize(65536, -1);
+    if high_ratio { head3.resize(65536, -1); }
     var prev: i32[>..] = [];
     prev.resize(wsize, -1);
 
@@ -225,15 +236,25 @@ fn x64_lzma_encode(src: const u8[:], out: u8[>..]&) {
     var ins_pos: i64 = 0;
 
     while pos < n {
-        while ins_pos < pos {
-            if pos - ins_pos > 24 { ins_pos = pos - 4; }
-            if ins_pos + 4 <= n {
-                let k4 = lz_h4(src, ins_pos);
-                prev[ins_pos & wmask] = head4[k4];
-                head4[k4] = ins_pos as! i32;
-                head3[lz_h3(src, ins_pos)] = ins_pos as! i32;
+        if ins_pos < pos {
+            if pos - ins_pos > ins_skip {
+                // Insert up to 2 positions after the previous match start and up to 2 before pos.
+                if !high_ratio && ins_pos + 5 <= pos && ins_pos + 4 <= n {
+                    let ka = ((binary::u32le(src, ins_pos) * 0x9E3779B1) >> h4_shift) as i64;
+                    prev[ins_pos & wmask] = head4[ka];
+                    head4[ka] = ins_pos as! i32;
+                }
+                ins_pos = pos - (if high_ratio { 4 } else { 2 });
             }
-            ins_pos += 1;
+            while ins_pos < pos {
+                if ins_pos + 4 <= n {
+                    let k4 = ((binary::u32le(src, ins_pos) * 0x9E3779B1) >> h4_shift) as i64;
+                    prev[ins_pos & wmask] = head4[k4];
+                    head4[k4] = ins_pos as! i32;
+                    if high_ratio { head3[lz_h3(src, ins_pos)] = ins_pos as! i32; }
+                }
+                ins_pos += 1;
+            }
         }
         var best_len: i64 = 1;
         var best_rep: i64 = -1;
@@ -243,11 +264,16 @@ fn x64_lzma_encode(src: const u8[:], out: u8[>..]&) {
         // 1. Check all 4 rep distances first.
         var best_rep_len: i64 = 0;
         var best_rep_idx: i64 = -1;
+        let rep_early: i64 = if high_ratio { 128 } else { 32 };
         for r in 0..4 {
             let d = (reps[r] as i64) + 1;
             if d <= pos && src[pos - d] == src[pos] {
                 let l = lz_match_len_from(src, n, pos, pos - d, 1);
-                if l > best_rep_len { best_rep_len = l; best_rep_idx = r; }
+                if l > best_rep_len {
+                    best_rep_len = l;
+                    best_rep_idx = r;
+                    if l >= rep_early { break; }
+                }
             }
         }
         if best_rep_len >= 2 {
@@ -256,23 +282,26 @@ fn x64_lzma_encode(src: const u8[:], out: u8[>..]&) {
             best_score = lz_score(best_len, 0, if best_rep == 0 { 1 } else { 2 });
         }
 
-        // 2. Check 3-byte hash and 4-byte hash chain.
+        // 2. Check 3-byte hash (high_ratio only) and 4-byte hash chain.
         var pos_u32: u32 = 0;
         var pos_h4: i64 = 0;
         if pos + 4 <= n {
             pos_u32 = binary::u32le(src, pos);
-            pos_h4 = ((pos_u32 * 0x9E3779B1) >> 12) as i64;
+            pos_h4 = ((pos_u32 * 0x9E3779B1) >> h4_shift) as i64;
         }
-        if best_len < 64 && pos + 4 <= n {
-            let c3 = head3[lz_h3(src, pos)] as i64;
-            if c3 >= 0 && pos - c3 <= 32768 && src[c3] == src[pos] && src[c3 + 1] == src[pos + 1] && src[c3 + 2] == src[pos + 2] {
-                let l = lz_match_len_from(src, n, pos, c3, 3);
-                let sc = lz_score(l, (pos - c3 - 1) as u32, 0);
-                if sc > best_score {
-                    best_score = sc;
-                    best_len = l;
-                    best_dist = (pos - c3 - 1) as u32;
-                    best_rep = -1;
+        let early_stop: i64 = if high_ratio { 64 } else { 24 };
+        if best_len < early_stop && pos + 4 <= n {
+            if high_ratio {
+                let c3 = head3[lz_h3(src, pos)] as i64;
+                if c3 >= 0 && pos - c3 <= 32768 && src[c3] == src[pos] && src[c3 + 1] == src[pos + 1] && src[c3 + 2] == src[pos + 2] {
+                    let l = lz_match_len_from(src, n, pos, c3, 3);
+                    let sc = lz_score(l, (pos - c3 - 1) as u32, 0);
+                    if sc > best_score {
+                        best_score = sc;
+                        best_len = l;
+                        best_dist = (pos - c3 - 1) as u32;
+                        best_rep = -1;
+                    }
                 }
             }
             var cur = head4[pos_h4] as i64;
@@ -290,7 +319,7 @@ fn x64_lzma_encode(src: const u8[:], out: u8[>..]&) {
                         best_len = l;
                         best_dist = (dist - 1) as u32;
                         best_rep = -1;
-                        if l >= 64 { break; }
+                        if l >= early_stop { break; }
                     }
                 }
                 let nxt = prev[cur & wmask] as i64;
@@ -299,38 +328,50 @@ fn x64_lzma_encode(src: const u8[:], out: u8[>..]&) {
             }
         }
 
-        // Insert current position before lazy-1 peek.
+        // Insert current position before optional lazy-1 peek.
         if pos + 4 <= n {
             prev[pos & wmask] = head4[pos_h4];
             head4[pos_h4] = pos as! i32;
-            head3[lz_h3(src, pos)] = pos as! i32;
+            if high_ratio { head3[lz_h3(src, pos)] = pos as! i32; }
         }
         ins_pos = pos + 1;
 
-        // 3. Lazy-1 peek at pos + 1.
-        if best_len >= 2 && best_len < 32 && pos + 5 <= n {
+        // 3. Lazy-1 peek at pos + 1 (full in high_ratio; single-probe fast peek in default mode).
+        let lazy_lim: i64 = if high_ratio { 32 } else { 12 };
+        if best_len >= 2 && best_len < lazy_lim && pos + 5 <= n {
             let p1 = pos + 1;
             var nscore: i64 = 0;
-            for r in 0..4 {
-                let d = (reps[r] as i64) + 1;
-                if d <= p1 && src[p1 - d] == src[p1] {
-                    let l = lz_match_len_from(src, n, p1, p1 - d, 1);
+            if high_ratio {
+                for r in 0..4 {
+                    let d = (reps[r] as i64) + 1;
+                    if d <= p1 && src[p1 - d] == src[p1] {
+                        let l = lz_match_len_from(src, n, p1, p1 - d, 1);
+                        if l >= 2 {
+                            let sc = lz_score(l, 0, if r == 0 { 1 } else { 2 });
+                            if sc > nscore { nscore = sc; }
+                        }
+                    }
+                }
+                let c3p = head3[lz_h3(src, p1)] as i64;
+                if c3p >= 0 && p1 - c3p <= 16384 && src[c3p] == src[p1] && src[c3p + 1] == src[p1 + 1] && src[c3p + 2] == src[p1 + 2] {
+                    let l = lz_match_len_from(src, n, p1, c3p, 3);
+                    let sc = lz_score(l, (p1 - c3p - 1) as u32, 0);
+                    if sc > nscore { nscore = sc; }
+                }
+            } else {
+                let d0 = (reps[0] as i64) + 1;
+                if d0 <= p1 && src[p1 - d0] == src[p1] {
+                    let l = lz_match_len_from(src, n, p1, p1 - d0, 1);
                     if l >= 2 {
-                        let sc = lz_score(l, 0, if r == 0 { 1 } else { 2 });
+                        let sc = lz_score(l, 0, 1);
                         if sc > nscore { nscore = sc; }
                     }
                 }
             }
-            let c3p = head3[lz_h3(src, p1)] as i64;
-            if c3p >= 0 && p1 - c3p <= 16384 && src[c3p] == src[p1] && src[c3p + 1] == src[p1 + 1] && src[c3p + 2] == src[p1 + 2] {
-                let l = lz_match_len_from(src, n, p1, c3p, 3);
-                let sc = lz_score(l, (p1 - c3p - 1) as u32, 0);
-                if sc > nscore { nscore = sc; }
-            }
             let p1_u32 = binary::u32le(src, p1);
-            let p1_h4 = ((p1_u32 * 0x9E3779B1) >> 12) as i64;
+            let p1_h4 = ((p1_u32 * 0x9E3779B1) >> h4_shift) as i64;
             var cur = head4[p1_h4] as i64;
-            var steps = max_chain >> 1;
+            var steps = if high_ratio { max_chain >> 1 } else { 1 };
             while cur >= 0 && steps > 0 {
                 steps -= 1;
                 let dist = p1 - cur;
@@ -340,7 +381,7 @@ fn x64_lzma_encode(src: const u8[:], out: u8[>..]&) {
                     let sc = lz_score(l, (dist - 1) as u32, 0);
                     if sc > nscore {
                         nscore = sc;
-                        if l >= 32 { break; }
+                        if l >= lazy_lim { break; }
                     }
                 }
                 let nxt = prev[cur & wmask] as i64;
@@ -448,6 +489,7 @@ fn x64_emit_compressed_elf64(
     ro_vaddr: u64,
     state_bytes: u64,
     out: u8[>..]&,
+    high_ratio: bool = false,
 ) -> bool {
     let code_len: u64 = code_in.len as u64;
     let ro_len: u64 = rodata.len as u64;
@@ -466,7 +508,7 @@ fn x64_emit_compressed_elf64(
     x64_bcj_encode(payload);
     if ro_len > 0 { payload.append(rodata); }
     var comp: u8[>..] = [];
-    x64_lzma_encode(payload, comp);
+    x64_lzma_encode(payload, comp, high_ratio);
 
     // 2. Assemble the pure x86-64 decompressor stub.
     // Stack frame at R15 (14,336 B):

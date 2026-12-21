@@ -3,6 +3,9 @@ namespace waot;
 import std;
 import types.types;
 import decode.module;
+import aot.x64_heap;
+import aot.x64_sparse;
+import aot.x64_vreg;
 
 // Wasm-level small-function inliner for standalone x86-64 AOT.
 // Runs on a cloned decoded module before interprocedural analysis (can_throw,
@@ -40,7 +43,7 @@ struct InlineCalleeInfo {
     zero_mask: u64 = 0, // bit l set if declared local l (0..63) may be read before write
 }
 
-fn inline_analyze_callee(m: const wdec::Module&, bi: i64) -> InlineCalleeInfo {
+fn inline_analyze_callee(m: const wdec::Module&, bi: i64, cdylib: bool = false) -> InlineCalleeInfo {
     var info = InlineCalleeInfo {};
     let body = m.bodies[bi];
     if body.insns_len < 1 || body.insns_len > 128 { return info; }
@@ -48,6 +51,15 @@ fn inline_analyze_callee(m: const wdec::Module&, bi: i64) -> InlineCalleeInfo {
     if m.insns[end - 1].opcode != 0x0B { return info; }
     let ty = m.subtypes[m.functions[bi]];
     if ty.len2 > 1 || body.locals_len > 24 || ty.len1 + body.locals_len > 32 { return info; }
+    if cdylib && vs_library_signature(m, ty) {
+        let code = m.insns[body.insns_start..end];
+        if vs_numeric_leaf(code) || vs_guarded_leaf(code) { return info; }
+    }
+    if cdylib {
+        var h_base: i64 = 0;
+        var h_ord: u16 = 0;
+        if heap_match_sift(m, m.imported_funcs + (bi as u32), h_base, h_ord) { return info; }
+    }
     var bt: i64 = -64;
     if ty.len2 == 1 {
         let rbt, rok = inline_simple_val_bt(m.val_types[ty.start2]);
@@ -74,8 +86,9 @@ fn inline_analyze_callee(m: const wdec::Module&, bi: i64) -> InlineCalleeInfo {
         let ins = m.insns[ip];
         let op = ins.opcode;
         if op == 0x0E || op == 0x12 || op == 0x13 || op == 0x15 || op == 0x1F
+            || op == 0xFC08 || op == 0xFC0A || op == 0xFC0B
             || op == 0xD5 || op == 0xD6 || (op >= 0xE0 && op <= 0xE6)
-            || (op >= 0xFB00 && op <= 0xFBFF) {
+            || (op >= 0xFB00 && op <= 0xFBFF) || (op >= 0xFE00 && op <= 0xFEFF) {
             return info;
         }
         if op == 0x02 || op == 0x03 || op == 0x04 {
@@ -160,8 +173,15 @@ fn inline_clone_module(src: const wdec::Module&, dst: wdec::Module&) {
     dst.imported_tags = src.imported_tags;
 }
 
-fn inline_should_inline(info: InlineCalleeInfo, pass: i64, loop_depth: i64, call_cnt: i64) -> bool {
+fn inline_is_pure_push(op: u16) -> bool {
+    return op == 0x20 || op == 0x41 || op == 0x42 || op == 0x43 || op == 0x44 || op == 0xFD0C;
+}
+
+fn inline_should_inline(info: InlineCalleeInfo, pass: i64, loop_depth: i64, call_cnt: i64, small: bool = false) -> bool {
     if !info.eligible { return false; }
+    if small {
+        return info.insns_len <= 18 && info.calls == 0 && (call_cnt <= 2 || info.insns_len <= 10);
+    }
     if pass == 0 {
         if info.insns_len <= 24 && info.calls <= 2 { return true; }
         if info.insns_len <= 36 && info.calls <= 1 && (call_cnt <= 4 || loop_depth > 0) { return true; }
@@ -175,7 +195,7 @@ fn inline_should_inline(info: InlineCalleeInfo, pass: i64, loop_depth: i64, call
 
 // Run 2-pass decoded-Wasm small-function inlining into `out`.
 // Returns true if any call site was inlined (`out` is populated and ready for codegen).
-fn x64_inline_module(m: const wdec::Module&, out: wdec::Module&) -> bool {
+fn x64_inline_module(m: const wdec::Module&, out: wdec::Module&, cdylib: bool = false, small: bool = false) -> bool {
     if m.bodies.len < 2 || m.insns.len == 0 { return false; }
     let imp_n = m.imported_funcs as i64;
     let nb = m.bodies.len;
@@ -196,7 +216,7 @@ fn x64_inline_module(m: const wdec::Module&, out: wdec::Module&) -> bool {
     var any_cand = false;
     for bi in 0..nb {
         if call_counts[bi] > 0 && m.bodies[bi].insns_len <= 95 {
-            let ci = inline_analyze_callee(m, bi);
+            let ci = inline_analyze_callee(m, bi, cdylib);
             if ci.eligible { any_cand = true; break; }
         }
     }
@@ -223,7 +243,7 @@ fn x64_inline_module(m: const wdec::Module&, out: wdec::Module&) -> bool {
         var infos: InlineCalleeInfo[>..] = [];
         infos.resize(nb, InlineCalleeInfo {});
         for bi in 0..nb {
-            if call_counts[bi] > 0 { infos[bi] = inline_analyze_callee(out, bi); }
+            if call_counts[bi] > 0 { infos[bi] = inline_analyze_callee(out, bi, cdylib); }
         }
         // Snapshot current body headers so callees read stable pre-pass instructions.
         var snap: wdec::FunctionBodyRec[>..] = [];
@@ -240,6 +260,12 @@ fn x64_inline_module(m: const wdec::Module&, out: wdec::Module&) -> bool {
             let caller_nparams = caller_ty.len1;
             let orig_total_locs = caller_nparams + caller.locals_len;
             if orig_total_locs >= 80 || caller.insns_len >= 4500 { continue; }
+            // Preserve callers matched by sparse equality-filtered loop narrowing (e.g. graph_bfs).
+            if cdylib {
+                var sp = SparsePlanSet {};
+                sparse_analyze_func(out, bi, sp);
+                if sp.plans.len > 0 { continue; }
+            }
 
             // Check whether this caller has any call site we want to inline.
             var will_inline = false;
@@ -255,7 +281,7 @@ fn x64_inline_module(m: const wdec::Module&, out: wdec::Module&) -> bool {
                 } else if op == 0x10 {
                     let cbi = (ins.a as i64) - imp_n;
                     if cbi >= 0 && cbi < nb && cbi != bi
-                        && inline_should_inline(infos[cbi], pass, ld_scan, call_counts[cbi]) {
+                        && inline_should_inline(infos[cbi], pass, ld_scan, call_counts[cbi], small) {
                         will_inline = true;
                         break;
                     }
@@ -300,7 +326,7 @@ fn x64_inline_module(m: const wdec::Module&, out: wdec::Module&) -> bool {
                     var do_it = false;
                     if cbi >= 0 && cbi < nb && cbi != bi {
                         let ci = infos[cbi];
-                        if inline_should_inline(ci, pass, loop_depth, call_counts[cbi])
+                        if inline_should_inline(ci, pass, loop_depth, call_counts[cbi], small)
                             && caller_nparams + new_locs.len + ci.total_locs <= 84
                             && added_insns + ci.insns_len <= 640
                             && caller.insns_len + added_insns + ci.insns_len <= 4800
@@ -319,11 +345,31 @@ fn x64_inline_module(m: const wdec::Module&, out: wdec::Module&) -> bool {
                     for p in 0..cty.len1 { new_locs.push(out.val_types[cty.start1 + p]); }
                     for l in 0..callee.locals_len { new_locs.push(out.local_types[callee.locals_start + l]); }
                     let before_len = new_insns.len;
-                    // Bind callee params in reverse stack order.
-                    var p = cty.len1 - 1;
-                    while p >= 0 {
-                        new_insns.push(wdec::Instruction { opcode: 0x21, imm_kind: wdec::IMM_INDEX, a: (base_loc + p) as u32, .. });
-                        p -= 1;
+                    // Interleave pure 1-insn argument pushes with param local.sets so v128 copies stay adjacent for SROA.
+                    var paired = cty.len1 > 1 && new_insns.len >= cty.len1;
+                    if paired {
+                        for p in 0..cty.len1 {
+                            if !inline_is_pure_push(new_insns[new_insns.len - cty.len1 + p].opcode) {
+                                paired = false;
+                                break;
+                            }
+                        }
+                    }
+                    if paired {
+                        var arg_ins: wdec::Instruction[>..] = [];
+                        let arg_start = new_insns.len - cty.len1;
+                        for p in 0..cty.len1 { arg_ins.push(new_insns[arg_start + p]); }
+                        new_insns.resize(arg_start, wdec::Instruction {});
+                        for p in 0..cty.len1 {
+                            new_insns.push(arg_ins[p]);
+                            new_insns.push(wdec::Instruction { opcode: 0x21, imm_kind: wdec::IMM_INDEX, a: (base_loc + p) as u32, .. });
+                        }
+                    } else {
+                        var p = cty.len1 - 1;
+                        while p >= 0 {
+                            new_insns.push(wdec::Instruction { opcode: 0x21, imm_kind: wdec::IMM_INDEX, a: (base_loc + p) as u32, .. });
+                            p -= 1;
+                        }
                     }
                     // Zero-initialize any callee declared locals that may be read before write.
                     for l in 0..callee.locals_len {
@@ -393,4 +439,322 @@ fn x64_inline_module(m: const wdec::Module&, out: wdec::Module&) -> bool {
         if !pass_changed { break; }
     }
     return any_inlined;
+}
+
+// Per-body Wasm IR optimization:
+// 1. i64x2 (v128) slice scalarization (SROA) for declared v128 locals used purely as (i64, i64) pairs.
+// 2. Depth-0 single-def constant scalar local propagation.
+fn x64_scalarize_body(m: wdec::Module&, bi: i64) -> bool {
+    let body = m.bodies[bi];
+    if body.insns_len < 4 || body.insns_len > 16384 { return false; }
+    let ty = m.subtypes[m.functions[bi]];
+    let nparams = ty.len1;
+    let total_locs = nparams + body.locals_len;
+    if total_locs > 512 { return false; }
+
+    let start = body.insns_start;
+    let end = start + body.insns_len;
+    var has_v128_loc = false;
+    var has_try = false;
+    var is_v128: bool[>..] = [];
+    is_v128.resize(total_locs, false);
+    for l in 0..body.locals_len {
+        if m.local_types[body.locals_start + l].kind == wtype::ValKind.V128 {
+            is_v128[nparams + l] = true;
+            has_v128_loc = true;
+        }
+    }
+    for ip in start..end {
+        if m.insns[ip].opcode == 0x1F { has_try = true; break; }
+    }
+    if has_try { return false; }
+
+    var any_changed = false;
+
+    // --- Pass A: i64x2 slice scalarization ---
+    if has_v128_loc {
+        var elig: bool[>..] = [];
+        elig.resize(total_locs, false);
+        for i in nparams..total_locs {
+            if is_v128[i] { elig[i] = true; }
+        }
+        let nins = body.insns_len;
+        var def_kind: u8[>..] = [];
+        def_kind.resize(nins, 0);
+        var copy_src: i32[>..] = [];
+        var copy_dst: i32[>..] = [];
+
+        var ip = start;
+        while ip < end {
+            let ins = m.insns[ip];
+            let op = ins.opcode;
+            let rel = ip - start;
+            if op == 0x22 && (ins.a as i64) < total_locs && is_v128[ins.a] {
+                elig[ins.a] = false;
+            } else if op == 0x20 && (ins.a as i64) < total_locs && is_v128[ins.a] {
+                let lid = ins.a as i64;
+                if ip + 1 < end {
+                    let n1 = m.insns[ip + 1];
+                    if n1.opcode == 0xFD1D && (n1.a == 0 || n1.a == 1) {
+                    } else if n1.opcode == 0x1A {
+                    } else if n1.opcode == 0x21 && (n1.a as i64) < total_locs && is_v128[n1.a] && (n1.a as i64) >= nparams {
+                        copy_src.push(lid as i32);
+                        copy_dst.push(n1.a as i32);
+                    } else {
+                        elig[lid] = false;
+                    }
+                } else {
+                    elig[lid] = false;
+                }
+            } else if op == 0x21 && (ins.a as i64) < total_locs && is_v128[ins.a] {
+                let lid = ins.a as i64;
+                if lid < nparams {
+                    elig[lid] = false;
+                } else if rel >= 1 && m.insns[ip - 1].opcode == 0xFD0C {
+                    def_kind[rel] = 1;
+                } else if rel >= 1 && m.insns[ip - 1].opcode == 0x20
+                    && (m.insns[ip - 1].a as i64) >= nparams && is_v128[m.insns[ip - 1].a] {
+                    def_kind[rel] = 2;
+                    copy_src.push(m.insns[ip - 1].a as i32);
+                    copy_dst.push(lid as i32);
+                } else if rel >= 5 && m.insns[ip - 5].opcode == 0xFD0C
+                    && m.insns[ip - 3].opcode == 0xFD1E && m.insns[ip - 1].opcode == 0xFD1E
+                    && ((m.insns[ip - 3].a == 0 && m.insns[ip - 1].a == 1) || (m.insns[ip - 3].a == 1 && m.insns[ip - 1].a == 0))
+                    && (m.insns[ip - 4].opcode == 0x42 || m.insns[ip - 4].opcode == 0x20)
+                    && (m.insns[ip - 2].opcode == 0x42 || m.insns[ip - 2].opcode == 0x20) {
+                    def_kind[rel] = if m.insns[ip - 3].a == 0 { 3 } else { 4 };
+                } else if rel >= 3 && m.insns[ip - 3].opcode == 0xFD12
+                    && m.insns[ip - 1].opcode == 0xFD1E && m.insns[ip - 1].a == 1
+                    && (m.insns[ip - 2].opcode == 0x42 || m.insns[ip - 2].opcode == 0x20) {
+                    def_kind[rel] = 5;
+                } else {
+                    elig[lid] = false;
+                }
+            }
+            ip += 1;
+        }
+        var prop = true;
+        while prop {
+            prop = false;
+            for k in 0..copy_src.len {
+                let s = copy_src[k] as i64;
+                let d = copy_dst[k] as i64;
+                if elig[s] && !elig[d] { elig[s] = false; prop = true; }
+                else if !elig[s] && elig[d] { elig[d] = false; prop = true; }
+            }
+        }
+        var n_sroa: i64 = 0;
+        var map_lo: i32[>..] = [];
+        var map_hi: i32[>..] = [];
+        map_lo.resize(total_locs, -1);
+        map_hi.resize(total_locs, -1);
+        var next_loc = total_locs as i32;
+        for i in nparams..total_locs {
+            if elig[i] {
+                map_lo[i] = next_loc;
+                map_hi[i] = next_loc + 1;
+                next_loc += 2;
+                n_sroa += 1;
+            }
+        }
+        if n_sroa > 0 && (next_loc as i64) <= 640 {
+            let new_loc_start = m.local_types.len;
+            for l in 0..body.locals_len {
+                m.local_types.push(m.local_types[body.locals_start + l]);
+            }
+            for _ in 0..(n_sroa * 2) {
+                m.local_types.push(wtype::vt_i64());
+            }
+            var skip: u8[>..] = [];
+            skip.resize(nins, 0);
+            for rel in 0..nins {
+                let dk = def_kind[rel];
+                if dk == 0 { continue; }
+                let lid = m.insns[start + rel].a as i64;
+                if !elig[lid] { continue; }
+                if dk == 1 || dk == 2 { skip[rel - 1] = dk; }
+                else if dk == 3 || dk == 4 { skip[rel - 5] = dk; skip[rel - 4] = 9; skip[rel - 3] = 9; skip[rel - 2] = 9; skip[rel - 1] = 9; }
+                else if dk == 5 { skip[rel - 3] = 5; skip[rel - 2] = 9; skip[rel - 1] = 9; }
+            }
+            let new_ins_start = m.insns.len;
+            var rel: i64 = 0;
+            while rel < nins {
+                let sk = skip[rel];
+                if sk == 1 {
+                    let c = m.insns[start + rel];
+                    let lid = m.insns[start + rel + 1].a as i64;
+                    m.insns.push(wdec::Instruction { opcode: 0x42, imm_kind: wdec::IMM_I64, u64_val: c.u64_val, .. });
+                    m.insns.push(wdec::Instruction { opcode: 0x21, imm_kind: wdec::IMM_INDEX, a: map_lo[lid] as u32, .. });
+                    m.insns.push(wdec::Instruction { opcode: 0x42, imm_kind: wdec::IMM_I64, u64_val: c.u64_val2, .. });
+                    m.insns.push(wdec::Instruction { opcode: 0x21, imm_kind: wdec::IMM_INDEX, a: map_hi[lid] as u32, .. });
+                    rel += 2;
+                    continue;
+                }
+                if sk == 2 {
+                    let s = m.insns[start + rel].a as i64;
+                    let d = m.insns[start + rel + 1].a as i64;
+                    m.insns.push(wdec::Instruction { opcode: 0x20, imm_kind: wdec::IMM_INDEX, a: map_lo[s] as u32, .. });
+                    m.insns.push(wdec::Instruction { opcode: 0x21, imm_kind: wdec::IMM_INDEX, a: map_lo[d] as u32, .. });
+                    m.insns.push(wdec::Instruction { opcode: 0x20, imm_kind: wdec::IMM_INDEX, a: map_hi[s] as u32, .. });
+                    m.insns.push(wdec::Instruction { opcode: 0x21, imm_kind: wdec::IMM_INDEX, a: map_hi[d] as u32, .. });
+                    rel += 2;
+                    continue;
+                }
+                if sk == 3 || sk == 4 {
+                    let v_first = m.insns[start + rel + 1];
+                    let v_second = m.insns[start + rel + 3];
+                    let lid = m.insns[start + rel + 5].a as i64;
+                    let lo_v = if sk == 3 { v_first } else { v_second };
+                    let hi_v = if sk == 3 { v_second } else { v_first };
+                    m.insns.push(lo_v);
+                    m.insns.push(wdec::Instruction { opcode: 0x21, imm_kind: wdec::IMM_INDEX, a: map_lo[lid] as u32, .. });
+                    m.insns.push(hi_v);
+                    m.insns.push(wdec::Instruction { opcode: 0x21, imm_kind: wdec::IMM_INDEX, a: map_hi[lid] as u32, .. });
+                    rel += 6;
+                    continue;
+                }
+                if sk == 5 {
+                    let v1 = m.insns[start + rel + 1];
+                    let lid = m.insns[start + rel + 3].a as i64;
+                    m.insns.push(wdec::Instruction { opcode: 0x21, imm_kind: wdec::IMM_INDEX, a: map_lo[lid] as u32, .. });
+                    m.insns.push(v1);
+                    m.insns.push(wdec::Instruction { opcode: 0x21, imm_kind: wdec::IMM_INDEX, a: map_hi[lid] as u32, .. });
+                    rel += 4;
+                    continue;
+                }
+                let ins = m.insns[start + rel];
+                if ins.opcode == 0x20 && (ins.a as i64) < total_locs && elig[ins.a] {
+                    let lid = ins.a as i64;
+                    let n1 = m.insns[start + rel + 1];
+                    if n1.opcode == 0xFD1D {
+                        let mapped = if n1.a == 0 { map_lo[lid] } else { map_hi[lid] };
+                        m.insns.push(wdec::Instruction { opcode: 0x20, imm_kind: wdec::IMM_INDEX, a: mapped as u32, .. });
+                        rel += 2;
+                        continue;
+                    }
+                    if n1.opcode == 0x1A {
+                        rel += 2;
+                        continue;
+                    }
+                }
+                m.insns.push(ins);
+                rel += 1;
+            }
+            m.bodies[bi].locals_start = new_loc_start;
+            m.bodies[bi].locals_len = (next_loc as i64) - nparams;
+            m.bodies[bi].insns_start = new_ins_start;
+            m.bodies[bi].insns_len = m.insns.len - new_ins_start;
+            any_changed = true;
+        }
+    }
+
+    // --- Pass B: Single-def depth-0 constant scalar local propagation ---
+    let b2 = m.bodies[bi];
+    let s2 = b2.insns_start;
+    let e2 = s2 + b2.insns_len;
+    let tloc2 = nparams + b2.locals_len;
+    if tloc2 <= 640 {
+        var def_cnt: i32[>..] = [];
+        var def_ip: i64[>..] = [];
+        var def_op: u16[>..] = [];
+        var def_a: u32[>..] = [];
+        var def_u64: u64[>..] = [];
+        var read_before: bool[>..] = [];
+        def_cnt.resize(tloc2, 0);
+        def_ip.resize(tloc2, -1);
+        def_op.resize(tloc2, 0);
+        def_a.resize(tloc2, 0);
+        def_u64.resize(tloc2, 0);
+        read_before.resize(tloc2, false);
+        var depth: i64 = 0;
+        var seen_branch = false;
+        for ip in s2..e2 {
+            let ins = m.insns[ip];
+            let op = ins.opcode;
+            if op == 0x02 || op == 0x03 || op == 0x04 { depth += 1; seen_branch = true; }
+            else if op == 0x05 { seen_branch = true; }
+            else if op == 0x0B { if depth > 0 { depth -= 1; } }
+            else if op == 0x0C || op == 0x0D || op == 0x0E || op == 0x0F { seen_branch = true; }
+            else if op == 0x20 {
+                let lid = ins.a as i64;
+                if lid >= nparams && lid < tloc2 && def_cnt[lid] == 0 {
+                    read_before[lid] = true;
+                }
+            } else if op == 0x21 || op == 0x22 {
+                let lid = ins.a as i64;
+                if lid >= nparams && lid < tloc2 {
+                    def_cnt[lid] += 1;
+                    if def_cnt[lid] == 1 && op == 0x21 && depth == 0 && !seen_branch && ip > s2 {
+                        let prev = m.insns[ip - 1];
+                        let small_i64 = prev.opcode == 0x42
+                            && (prev.u64_val as! i64) >= -2147483648
+                            && (prev.u64_val as! i64) <= 2147483647;
+                        if prev.opcode == 0x41 || small_i64 {
+                            def_ip[lid] = ip;
+                            def_op[lid] = prev.opcode;
+                            def_a[lid] = prev.a;
+                            def_u64[lid] = prev.u64_val;
+                        }
+                    }
+                }
+            }
+        }
+        var any_const = false;
+        for lid in nparams..tloc2 {
+            if def_cnt[lid] == 1 && !read_before[lid] && def_ip[lid] >= 0 {
+                any_const = true;
+                break;
+            }
+        }
+        if any_const {
+            for ip in s2..e2 {
+                let ins = m.insns[ip];
+                if ins.opcode == 0x20 {
+                    let lid = ins.a as i64;
+                    if lid >= nparams && lid < tloc2 && def_cnt[lid] == 1 && !read_before[lid]
+                        && def_ip[lid] >= 0 && ip > def_ip[lid] {
+                        if def_op[lid] == 0x41 {
+                            m.insns[ip] = wdec::Instruction { opcode: 0x41, imm_kind: wdec::IMM_I32, a: def_a[lid], .. };
+                        } else {
+                            m.insns[ip] = wdec::Instruction { opcode: 0x42, imm_kind: wdec::IMM_I64, u64_val: def_u64[lid], .. };
+                        }
+                        any_changed = true;
+                    }
+                }
+            }
+        }
+    }
+    return any_changed;
+}
+
+// Optimize a decoded module before codegen (inlining + v128 slice SROA + const local prop).
+// Returns true if `dst` was populated with optimized bodies; false if `src` can be used directly.
+fn x64_optimize_module(src: const wdec::Module&, dst: wdec::Module&, cdylib: bool, small: bool) -> bool {
+    if src.bodies.len == 0 || src.insns.len == 0 || src.saw_gc_op || src.saw_cont_op {
+        return false;
+    }
+    var cloned = false;
+    var changed = false;
+    if x64_inline_module(src, dst, cdylib, small) {
+        cloned = true;
+        changed = true;
+    }
+    var has_v128_or_const = false;
+    if !cloned {
+        for b in src.bodies {
+            for l in 0..b.locals_len {
+                if src.local_types[b.locals_start + l].kind == wtype::ValKind.V128 {
+                    has_v128_or_const = true;
+                    break;
+                }
+            }
+            if has_v128_or_const { break; }
+        }
+        if !has_v128_or_const { return false; }
+        inline_clone_module(src, dst);
+    }
+    for bi in 0..dst.bodies.len {
+        if x64_scalarize_body(dst, bi) { changed = true; }
+    }
+    return changed;
 }

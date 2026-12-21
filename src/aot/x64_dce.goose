@@ -1,6 +1,7 @@
 namespace waot;
 
 import std;
+import binary;
 import types.types;
 import decode.module;
 
@@ -264,6 +265,147 @@ fn x64_compute_live_raw(raw: const u8[:], m: const wdec::Module&, live: u8[>..]&
         if !dce_scan_raw_body(raw, m, bi, live, work) {
             for i in 0..live.len { live[i] = 1; }
             return;
+        }
+    }
+}
+
+// Compute canonical body index for identical live Wasm bodies from raw bytes (Wasm-level ICF).
+fn x64_compute_canon_raw(raw: const u8[:], m: const wdec::Module&, live: const u8[:], canon: i32[>..]&) {
+    let nb = m.bodies.len;
+    canon.clear();
+    canon.resize(nb, -1);
+    if nb < 2 {
+        for bi in 0..nb { canon[bi] = bi as i32; }
+        return;
+    }
+    var tsz: i64 = 16;
+    while tsz < nb * 2 { tsz <<= 1; }
+    let mask = tsz - 1;
+    var tab: i32[>..] = [];
+    tab.resize(tsz, -1);
+    for bi in 0..nb {
+        canon[bi] = bi as i32;
+        if live.len == nb && live[bi] == 0 { continue; }
+        let sp = m.bodies[bi].body_span;
+        if sp.start < 0 || sp.end > raw.len || sp.end - sp.start < 4 { continue; }
+        let ti = m.functions[bi];
+        var h: u64 = 14695981039346656037 ^ (ti as u64);
+        h *= 1099511628211;
+        h ^= (sp.end - sp.start) as u64;
+        h *= 1099511628211;
+        var p = sp.start;
+        while p + 8 <= sp.end {
+            h ^= binary::u64le(raw, p);
+            h *= 1099511628211;
+            p += 8;
+        }
+        while p < sp.end {
+            h ^= raw[p] as u64;
+            h *= 1099511628211;
+            p += 1;
+        }
+        var slot = (h as! i64) & mask;
+        loop {
+            let cur = tab[slot];
+            if cur < 0 {
+                tab[slot] = bi as i32;
+                break;
+            }
+            let cbi = cur as i64;
+            let csp = m.bodies[cbi].body_span;
+            if m.functions[cbi] == ti && (csp.end - csp.start) == (sp.end - sp.start) {
+                var same = true;
+                let n = sp.end - sp.start;
+                var k: i64 = 0;
+                while k + 8 <= n {
+                    if binary::u64le(raw, sp.start + k) != binary::u64le(raw, csp.start + k) { same = false; break; }
+                    k += 8;
+                }
+                if same {
+                    while k < n {
+                        if raw[sp.start + k] != raw[csp.start + k] { same = false; break; }
+                        k += 1;
+                    }
+                }
+                if same {
+                    canon[bi] = cur;
+                    break;
+                }
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+}
+
+// Compute canonical body index for identical live decoded bodies (post-inlining safe).
+fn x64_compute_canon_decoded(m: const wdec::Module&, live: const u8[:], canon: i32[>..]&) {
+    let nb = m.bodies.len;
+    canon.clear();
+    canon.resize(nb, -1);
+    if nb < 2 {
+        for bi in 0..nb { canon[bi] = bi as i32; }
+        return;
+    }
+    var tsz: i64 = 16;
+    while tsz < nb * 2 { tsz <<= 1; }
+    let mask = tsz - 1;
+    var tab: i32[>..] = [];
+    tab.resize(tsz, -1);
+    for bi in 0..nb {
+        canon[bi] = bi as i32;
+        if live.len == nb && live[bi] == 0 { continue; }
+        let b = m.bodies[bi];
+        if b.insns_len < 2 { continue; }
+        // Skip bodies with br_table/catch/resume pool indices (rare; avoid deep pool equality).
+        var has_pool = false;
+        var h: u64 = 14695981039346656037 ^ (m.functions[bi] as u64);
+        h *= 1099511628211;
+        h ^= b.locals_len as u64;
+        h *= 1099511628211;
+        h ^= b.insns_len as u64;
+        h *= 1099511628211;
+        for ip in b.insns_start..(b.insns_start + b.insns_len) {
+            let ins = m.insns[ip];
+            if ins.opcode == 0x0E || ins.opcode == 0x1F || (ins.opcode >= 0xE3 && ins.opcode <= 0xE5) {
+                has_pool = true;
+                break;
+            }
+            h ^= (ins.opcode as u64) ^ ((ins.a as u64) << 16) ^ ((ins.b as u64) << 40) ^ ins.u64_val ^ ins.u64_val2;
+            h *= 1099511628211;
+        }
+        if has_pool { continue; }
+        var slot = (h as! i64) & mask;
+        loop {
+            let cur = tab[slot];
+            if cur < 0 {
+                tab[slot] = bi as i32;
+                break;
+            }
+            let cbi = cur as i64;
+            let cb = m.bodies[cbi];
+            if m.functions[cbi] == m.functions[bi] && cb.locals_len == b.locals_len && cb.insns_len == b.insns_len {
+                var same = true;
+                for l in 0..b.locals_len {
+                    if m.local_types[b.locals_start + l].kind != m.local_types[cb.locals_start + l].kind {
+                        same = false; break;
+                    }
+                }
+                if same {
+                    for k in 0..b.insns_len {
+                        let x = m.insns[b.insns_start + k];
+                        let y = m.insns[cb.insns_start + k];
+                        if x.opcode != y.opcode || x.a != y.a || x.b != y.b
+                            || x.u64_val != y.u64_val || x.u64_val2 != y.u64_val2 || x.aux != y.aux {
+                            same = false; break;
+                        }
+                    }
+                }
+                if same {
+                    canon[bi] = cur;
+                    break;
+                }
+            }
+            slot = (slot + 1) & mask;
         }
     }
 }

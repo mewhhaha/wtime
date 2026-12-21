@@ -1432,7 +1432,8 @@ int main(void) {
     run([str(cached)], expect=55)
     legacy_elf = tmp / "fib_legacy"
     run([aot, str(fib_wasm), "--backend", "x64", "--baseline", "-o", str(legacy_elf)])
-    assert legacy_elf.read_bytes() == fib_elf.read_bytes()
+    assert legacy_elf.read_bytes() == Path(legacy.stdout.strip()).read_bytes()
+    run([str(legacy_elf)], expect=55)
 
     # 6. --backend aarch64 ELF64 header check (EM_AARCH64 = 183)
     a64_elf = tmp / "fib_a64"

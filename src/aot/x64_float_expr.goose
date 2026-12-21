@@ -27,6 +27,7 @@ struct FloatSums {
 
 fn float_sums_enter(a: X64Asm&, vs: const X64VState&, m: const wdec::Module&, bi: i64,
                     ip: i64, offsets: const i32[:], vectors: const u32[:], sums: FloatSums&) {
+    if vs.flocal_pinned_mask != 0 { return; }
     let body = m.bodies[bi];
     let end = body.insns_start + body.insns_len;
     var stop = ip+1;

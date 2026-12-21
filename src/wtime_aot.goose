@@ -23,6 +23,7 @@ import aot.c_host_range;
 import aot.x64_parallel;
 import aot.library;
 import aot.a64_codegen;
+import aot.a64_parallel;
 import aot.c_codegen;
 
 let PROCESS_SUPPORT = embed_file("process.wasm");
@@ -233,11 +234,15 @@ fn run_aot_compile(
     let spectre = options.spectre;
     var c_opt = c_opt_in;
     let validating = clock_ns();
-    if backend == "x64" && !options.incremental && (!cdylib || !direct_exports()) && !options.debug && !spectre
+    if (backend == "x64" || backend == "aarch64") && !options.incremental && (!cdylib || !direct_exports()) && !options.debug && !spectre
         && options.generate == 0 && options.profile == 0 && raw.len >= 65536 {
         var pm = wdec::Module {};
         var partifact: u8[>..] = [];
-        let p_ok, p_err = waot::try_compile_x64_parallel(raw, options, argv, init_export, NUMBER_SUPPORT, PROCESS_SUPPORT, partifact, pm, profile);
+        let p_ok, p_err = if backend == "x64" {
+            waot::try_compile_x64_parallel(raw, options, argv, init_export, NUMBER_SUPPORT, PROCESS_SUPPORT, partifact, pm, profile)
+        } else {
+            waot::try_compile_a64_parallel(raw, options, argv, init_export, NUMBER_SUPPORT, PROCESS_SUPPORT, partifact, pm)
+        };
         if p_ok {
             if !wtype::err_is_ok(p_err) {
                 if p_err.kind == wtype::ErrorKind.Link { fail_aot(4, p_err.msg); }
@@ -350,14 +355,14 @@ fn run_aot_compile(
         if cdylib && !spectre && m.memories.len > 1 {
             waot::chr_precompute_x64_plans(m, pre_hr);
         }
-        ce = waot::compile_x64_elf(m, cdylib, guards, NUMBER_SUPPORT, PROCESS_SUPPORT, pgo, artifact, spectre, options.debug, options.small, pre_hr, profile, &inc, cdylib && direct_exports(), options.compress, options.typed_callbacks);
+        ce = waot::compile_x64_elf(m, cdylib, guards, NUMBER_SUPPORT, PROCESS_SUPPORT, pgo, artifact, spectre, options.debug, options.small, pre_hr, profile, &inc, cdylib && direct_exports(), options.compress, options.typed_callbacks, options.baseline && !options.incremental && options.profile == 0);
     } else if backend == "aarch64" {
         let pg_a64 = pgo;
         if pg_a64 {
-            ce = waot::compile_aarch64_elf(m, cdylib, NUMBER_SUPPORT, PROCESS_SUPPORT, pg_a64, artifact, options.debug, options.small, spectre);
+            ce = waot::compile_aarch64_elf(m, cdylib, NUMBER_SUPPORT, PROCESS_SUPPORT, pg_a64, artifact, options.debug, options.small, spectre, [], options.compress);
         } else {
             var empty_pgo = waot::Pgo { small: options.small, .. };
-            ce = waot::compile_aarch64_elf(m, cdylib, NUMBER_SUPPORT, PROCESS_SUPPORT, empty_pgo, artifact, options.debug, options.small, spectre);
+            ce = waot::compile_aarch64_elf(m, cdylib, NUMBER_SUPPORT, PROCESS_SUPPORT, empty_pgo, artifact, options.debug, options.small, spectre, [], options.compress);
         }
     } else if backend == "c" {
         var dir: u8[>..]=[];
@@ -565,6 +570,7 @@ fn run_with_cache(
 }
 
 fn compile_worker(slot: i64, total: i64, input: const u8[:], tag: i64, out: u8[>..]&) -> bool {
+    if (tag & waot::A64_JOB) != 0 { return waot::a64_aot_worker(slot, total, input, tag, out); }
     if (tag&waot::BASELINE_JOB) == 0 { return waot::x64_aot_worker(slot,total,input,tag,out); }
     if input.len < 36 { return false; }
     let count = binary::u32le(input,0) as i64;

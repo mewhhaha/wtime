@@ -94,6 +94,7 @@ fn a64_dispatch(a: A64Asm&, m: const wdec::Module&, funcs: const i64[:], labels:
         if label < 0 { continue; }
         a64_bind(a,label);
         for target,i in funcs {
+            if target < 0 || a.labels[target] < 0 { continue; }
             let ty,ok = wdec::mod_func_type_idx(m,i as u32);
             if !ok || !wval::defined_subtype(m,0,ty,0,t as u32) { continue; }
             let next = a64_new_label(a);

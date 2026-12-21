@@ -214,8 +214,8 @@ fn parse_options(argv: u8[:][:], start: i64, o: Options&, default_backend: const
 fn check_target(o: const Options&) {
     if o.input==0 || (o.build && o.cache==0) || (!o.build && o.output==0) { bad_syntax(o.build,""); }
     if o.baseline && o.backend!="x64" { option_error(false,2,"--baseline requires --backend x64"); }
-    if o.compress && (o.backend!="x64" || o.cdylib || o.debug || o.generate!=0 || o.profile!=0) {
-        option_error(false,2,"--compress requires standalone x64 output without debug info or PGO");
+    if o.compress && ((o.backend!="x64" && o.backend!="aarch64") || o.cdylib || o.debug || o.generate!=0 || o.profile!=0) {
+        option_error(false,2,"--compress requires standalone x64 or aarch64 output without debug info or PGO");
     }
     if o.small && o.backend!="x64" && o.backend!="aarch64" {
         option_error(false,2,"--opt-size is only supported with --backend x64 or --backend aarch64");

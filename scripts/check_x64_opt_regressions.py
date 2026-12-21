@@ -1,6 +1,7 @@
 """Regression tests for x64 AOT optimizations, DCE, and opt-in compressed ELF."""
 import ctypes
 from pathlib import Path
+import shutil
 import struct
 import sys
 import subprocess
@@ -436,7 +437,7 @@ def check_ecs_and_dce_and_compress(aot: str, conf: str, cli: str, tmp: Path) -> 
         {big_calls}
         (i32.and (local.get $s) (i32.const 127))))""")
     want_exit = int(run([cli, "run", str(big_wasm), "_start"]).stdout.strip()[4:-1])
-    for flags in (["--cdylib"], ["--debug-info"], ["--backend", "aarch64"], ["--pgo-gen", str(tmp / "profile")]):
+    for flags in (["--cdylib"], ["--debug-info"], ["--backend", "c"], ["--pgo-gen", str(tmp / "profile")]):
         run([aot, str(big_wasm), "--compress", *flags, "-o", str(tmp / "invalid")], expect=2)
     for tag, flags in [("def", []), ("guard", ["--guard-pages"]), ("spectre", ["--spectre-mitigations"]), ("small", ["--opt-size"])]:
         plain = tmp / f"plain_{tag}.elf"
@@ -454,6 +455,23 @@ def check_ecs_and_dce_and_compress(aot: str, conf: str, cli: str, tmp: Path) -> 
         # Verify strict W^X (single compressed RX PT_LOAD, never PF_W|PF_X).
         assert phnum == 1 and loads[0][0] == 1 and loads[0][1] == 5, (tag, phnum, loads)
         run([str(exe)], expect=want_exit)
+
+    # 4. Compressed standalone AArch64 ELF (single RX PT_LOAD, strictly smaller; execute under qemu-aarch64 if present).
+    plain_a64 = tmp / "plain_a64.elf"
+    comp_a64 = tmp / "comp_a64.elf"
+    run([aot, str(big_wasm), "--backend", "aarch64", "-o", str(plain_a64)])
+    run([aot, str(big_wasm), "--backend", "aarch64", "--compress", "-o", str(comp_a64)])
+    assert comp_a64.stat().st_size < plain_a64.stat().st_size
+    adata = comp_a64.read_bytes()
+    assert adata[:4] == b"\x7fELF" and struct.unpack_from("<H", adata, 18)[0] == 183
+    aphoff, = struct.unpack_from("<Q", adata, 32)
+    aphent, aphnum = struct.unpack_from("<HH", adata, 54)
+    aloads = [struct.unpack_from("<IIQQQQQQ", adata, aphoff + i * aphent) for i in range(aphnum)]
+    assert aphnum == 1 and aloads[0][0] == 1 and aloads[0][1] == 5, (aphnum, aloads)
+    qemu_a64 = shutil.which("qemu-aarch64")
+    if qemu_a64:
+        run([qemu_a64, str(plain_a64)], expect=want_exit)
+        run([qemu_a64, str(comp_a64)], expect=want_exit)
 
 
 def check_compact_initializers(aot: str, conf: str, tmp: Path) -> None:

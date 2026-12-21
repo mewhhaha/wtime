@@ -50,6 +50,8 @@ root struct X64ParallelBlobs {
     data: u8[>..] = [],
     starts: i64[>..] = [],
     ends: i64[>..] = [],
+    live: u8[>..] = [],
+    canon: i32[>..] = [],
 }
 
 struct X64Block {
@@ -150,6 +152,8 @@ root struct X64Asm {
     grow_helper: i64 = -1,
     grow_used: bool = false,
     small: bool = false,
+    small_chk_base: i64 = -1,
+    small_chk_used: u64[3] = [0, 0, 0],
     compress: bool = false,
     streaming: bool = false, // Only the current function body is decoded.
     relax_store: bool = false,
@@ -215,6 +219,7 @@ root struct X64Asm {
     optimize_store: bool = true,
     compact_store: bool = false,
     debug_info: bool = false,
+    baseline: bool = false,
     frame_push: i64 = -1,
     frame_end: i64 = 0,
     returns: ReturnSites = ReturnSites {},
@@ -510,6 +515,21 @@ fn x64_mov_mi32(a: X64Asm&, w64: bool, base: u8, disp: i32, imm: i32) {
     binary::write_i32le(a.code, imm);
 }
 
+fn x64_mov_mi16(a: X64Asm&, base: u8, disp: i32, imm: u16) {
+    a.code.push(0x66);
+    x64_rex(a, false, 0, 0, base);
+    a.code.push(0xC7);
+    x64_modrm_disp(a, 0, base, disp);
+    binary::write_u16le(a.code, imm);
+}
+
+fn x64_mov_mi8(a: X64Asm&, base: u8, disp: i32, imm: u8) {
+    x64_rex(a, false, 0, 0, base);
+    a.code.push(0xC6);
+    x64_modrm_disp(a, 0, base, disp);
+    a.code.push(imm);
+}
+
 fn x64_cmp_mi8(a: X64Asm&, w64: bool, base: u8, disp: i32, imm: i8) {
     x64_rex(a, w64, 0, 0, base);
     a.code.push(0x83);
@@ -687,6 +707,35 @@ fn x64_store_idx8_d(a: X64Asm&, base: u8, idx: u8, src: u8, disp: i32) {
     x64_rex_byte(a, false, src, idx, base);
     a.code.push(0x88);
     x64_modrm_sib_disp(a, src, base, idx, disp);
+}
+
+fn x64_store_idx64_imm32_d(a: X64Asm&, base: u8, idx: u8, imm: i32, disp: i32) {
+    x64_rex(a, true, 0, idx, base);
+    a.code.push(0xC7);
+    x64_modrm_sib_disp(a, 0, base, idx, disp);
+    binary::write_i32le(a.code, imm);
+}
+
+fn x64_store_idx32_imm32_d(a: X64Asm&, base: u8, idx: u8, imm: i32, disp: i32) {
+    x64_rex(a, false, 0, idx, base);
+    a.code.push(0xC7);
+    x64_modrm_sib_disp(a, 0, base, idx, disp);
+    binary::write_i32le(a.code, imm);
+}
+
+fn x64_store_idx16_imm16_d(a: X64Asm&, base: u8, idx: u8, imm: u16, disp: i32) {
+    a.code.push(0x66);
+    x64_rex(a, false, 0, idx, base);
+    a.code.push(0xC7);
+    x64_modrm_sib_disp(a, 0, base, idx, disp);
+    binary::write_u16le(a.code, imm);
+}
+
+fn x64_store_idx8_imm8_d(a: X64Asm&, base: u8, idx: u8, imm: u8, disp: i32) {
+    x64_rex(a, false, 0, idx, base);
+    a.code.push(0xC6);
+    x64_modrm_sib_disp(a, 0, base, idx, disp);
+    a.code.push(imm);
 }
 
 // Direct base+disp loads/stores for constant-offset memory accesses [base + disp]
@@ -1595,16 +1644,6 @@ fn x64_sse_rip(a: X64Asm&, op: u8, dst: u8, ro_off: i64) {
     binary::write_i32le(a.code, 0);
 }
 
-// Scalar SSE RIP-relative rodata fold: prefix 0F op dst, [rip + ro_off]
-fn x64_sse_rip_p(a: X64Asm&, prefix: u8, op: u8, dst: u8, ro_off: i64) {
-    if prefix != 0 { a.code.push(prefix); }
-    x64_rex(a, false, dst, 0, 0);
-    a.code.push(0x0F); a.code.push(op);
-    a.code.push(((dst & 7) << 3) | 5);
-    a.fixups.push(X64Fixup { pos: a.code.len, label: ro_off, kind: 2 });
-    binary::write_i32le(a.code, 0);
-}
-
 // SSSE3/SSE4.1 16-byte aligned RIP-relative rodata fold: 66 0F 38 op dst, [rip + ro_off]
 fn x64_sse38_rip(a: X64Asm&, op: u8, dst: u8, ro_off: i64) {
     a.code.push(0x66);
@@ -1622,6 +1661,78 @@ fn x64_sse3a_op_imm(a: X64Asm&, op: u8, dst: u8, src: u8, imm: u8) {
     a.code.push(0x0F); a.code.push(0x3A); a.code.push(op);
     x64_modrm_reg(a, dst, src);
     a.code.push(imm);
+}
+
+fn x64_add_u32_rodata(a: X64Asm&, val: u32) -> i64 {
+    while (a.rodata.len & 3) != 0 { a.rodata.push(0); }
+    let off = a.rodata.len;
+    binary::write_u32le(a.rodata, val);
+    return off;
+}
+
+fn x64_movss_idx_d(a: X64Asm&, xmm: u8, base: u8, idx: u8, disp: i32) {
+    a.code.push(0xF3);
+    x64_rex(a, false, xmm, idx, base);
+    a.code.push(0x0F); a.code.push(0x10);
+    x64_modrm_sib_disp(a, xmm, base, idx, disp);
+}
+
+fn x64_movsd_idx_d(a: X64Asm&, xmm: u8, base: u8, idx: u8, disp: i32) {
+    a.code.push(0xF2);
+    x64_rex(a, false, xmm, idx, base);
+    a.code.push(0x0F); a.code.push(0x10);
+    x64_modrm_sib_disp(a, xmm, base, idx, disp);
+}
+
+fn x64_movss_store_idx_d(a: X64Asm&, base: u8, idx: u8, xmm: u8, disp: i32) {
+    a.code.push(0xF3);
+    x64_rex(a, false, xmm, idx, base);
+    a.code.push(0x0F); a.code.push(0x11);
+    x64_modrm_sib_disp(a, xmm, base, idx, disp);
+}
+
+fn x64_movsd_store_idx_d(a: X64Asm&, base: u8, idx: u8, xmm: u8, disp: i32) {
+    a.code.push(0xF2);
+    x64_rex(a, false, xmm, idx, base);
+    a.code.push(0x0F); a.code.push(0x11);
+    x64_modrm_sib_disp(a, xmm, base, idx, disp);
+}
+
+fn x64_movss_rm(a: X64Asm&, xmm: u8, base: u8, disp: i32) {
+    a.code.push(0xF3);
+    x64_rex(a, false, xmm, 0, base);
+    a.code.push(0x0F); a.code.push(0x10);
+    x64_modrm_disp(a, xmm, base, disp);
+}
+
+fn x64_movsd_rm(a: X64Asm&, xmm: u8, base: u8, disp: i32) {
+    a.code.push(0xF2);
+    x64_rex(a, false, xmm, 0, base);
+    a.code.push(0x0F); a.code.push(0x10);
+    x64_modrm_disp(a, xmm, base, disp);
+}
+
+fn x64_movss_mr(a: X64Asm&, base: u8, disp: i32, xmm: u8) {
+    a.code.push(0xF3);
+    x64_rex(a, false, xmm, 0, base);
+    a.code.push(0x0F); a.code.push(0x11);
+    x64_modrm_disp(a, xmm, base, disp);
+}
+
+fn x64_movsd_mr(a: X64Asm&, base: u8, disp: i32, xmm: u8) {
+    a.code.push(0xF2);
+    x64_rex(a, false, xmm, 0, base);
+    a.code.push(0x0F); a.code.push(0x11);
+    x64_modrm_disp(a, xmm, base, disp);
+}
+
+fn x64_sse_scalar_rip(a: X64Asm&, prefix: u8, op: u8, dst: u8, ro_off: i64) {
+    if prefix != 0 { a.code.push(prefix); }
+    x64_rex(a, false, dst, 0, 0);
+    a.code.push(0x0F); a.code.push(op);
+    a.code.push(((dst & 7) << 3) | 5);
+    a.fixups.push(X64Fixup { pos: a.code.len, label: ro_off, kind: 2 });
+    binary::write_i32le(a.code, 0);
 }
 
 fn x64_add_v128_rodata(a: X64Asm&, lo: u64, hi: u64) -> i64 {

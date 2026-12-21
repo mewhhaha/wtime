@@ -20,6 +20,7 @@ import aot.x64_dce;
 import aot.x64_reuse;
 import aot.x64_numeric;
 import aot.x64_vreg;
+import aot.x64_inline;
 import aot.store_layout;
 import aot.store_segments;
 import aot.x64_codegen;
@@ -32,7 +33,42 @@ fn x64_lpt_before(m: const wdec::Module&, a: i32, b: i32) -> bool {
     return a < b;
 }
 
-fn x64_lpt_assign(m: const wdec::Module&, lanes: i64, owner: i32[>..]&, live: const u8[:] = []) {
+// Contiguous byte-balanced partitioning preserves original module order across
+// worker chunks, maximizing CPU cache locality during compilation and LZMA
+// match locality during --compress while keeping worker loads balanced.
+fn x64_contiguous_assign(m: const wdec::Module&, lanes: i64, owner: i32[>..]&, live: const u8[:] = [], canon: const i32[:] = []) {
+    let n = m.bodies.len;
+    owner.clear();
+    owner.resize(n, 0);
+    if lanes <= 1 || n == 0 { return; }
+    var total_w: i64 = 0;
+    for bi in 0..n {
+        let sz = m.bodies[bi].body_span.end - m.bodies[bi].body_span.start;
+        let active = (live.len == 0 || live[bi] != 0) && (canon.len == 0 || canon[bi] == (bi as i32));
+        total_w += if active { sz + 64 } else { (sz >> 4) + 8 };
+    }
+    if total_w <= 0 { return; }
+    var cur_lane: i64 = 0;
+    var cum: i64 = 0;
+    for bi in 0..n {
+        let sz = m.bodies[bi].body_span.end - m.bodies[bi].body_span.start;
+        let active = (live.len == 0 || live[bi] != 0) && (canon.len == 0 || canon[bi] == (bi as i32));
+        let w = if active { sz + 64 } else { (sz >> 4) + 8 };
+        if cur_lane + 1 < lanes {
+            let boundary = (total_w * (cur_lane + 1)) / lanes;
+            if cum >= boundary || (cum > 0 && cum + w > boundary && (cum + w - boundary) > (boundary - cum)) {
+                cur_lane += 1;
+                while cur_lane + 1 < lanes && cum >= (total_w * (cur_lane + 1)) / lanes {
+                    cur_lane += 1;
+                }
+            }
+        }
+        owner[bi] = cur_lane as! i32;
+        cum += w;
+    }
+}
+
+fn x64_lpt_assign(m: const wdec::Module&, lanes: i64, owner: i32[>..]&, live: const u8[:] = [], canon: const i32[:] = []) {
     let n = m.bodies.len;
     owner.clear();
     owner.resize(n, 0);
@@ -79,6 +115,8 @@ fn x64_lpt_assign(m: const wdec::Module&, lanes: i64, owner: i32[>..]&, live: co
         end -= 1;
     }
     var loads: i64[256] = [0; 256];
+    // Slot 0 runs immediately on the main thread while workers 1..lanes-1 are spawning.
+    loads[0] = -16384;
     for bi32 in order {
         let bi = bi32 as i64;
         var best_w: i64 = 0;
@@ -91,8 +129,8 @@ fn x64_lpt_assign(m: const wdec::Module&, lanes: i64, owner: i32[>..]&, live: co
         }
         owner[bi] = best_w as! i32;
         let sz = m.bodies[bi].body_span.end - m.bodies[bi].body_span.start;
-        let is_live = live.len == 0 || live[bi] != 0;
-        loads[best_w] += if is_live { sz + 64 } else { (sz >> 4) + 8 };
+        let active = (live.len == 0 || live[bi] != 0) && (canon.len == 0 || canon[bi] == (bi as i32));
+        loads[best_w] += if active { sz + 64 } else { (sz >> 4) + 8 };
     }
 }
 
@@ -122,6 +160,10 @@ fn x64_scan_guard_funcs_streaming(
 ) {
     out.clear();
     out.resize(wdec::mod_total_funcs(m), GuardFuncInfo {});
+    let saved_locs = m.local_types.len;
+    let saved_insns = m.insns.len;
+    let saved_u32 = m.u32_pool.len;
+    let saved_budget = m.budget;
     for bi in 0..m.bodies.len {
         let ty = m.subtypes[m.functions[bi]];
         if ty.len1 != 2 || (ty.len2 != 1 && ty.len2 != 0) { continue; }
@@ -143,20 +185,22 @@ fn x64_scan_guard_funcs_streaming(
         if raw[p] != 0x02 || raw[p + 1] != 0x40 || raw[p + 2] != 0x03 || raw[p + 3] != 0x40 || raw[p + 4] != 0x23 {
             continue;
         }
-        m.local_types.clear();
-        m.insns.clear();
-        m.u32_pool.clear();
+        m.local_types.resize(saved_locs, wtype::ValType {});
+        m.insns.resize(saved_insns, wdec::Instruction {});
+        m.u32_pool.resize(saved_u32, 0);
         m.budget = wdec::DecodeBudget {};
+        let saved_body = m.bodies[bi];
         var tmp_locs: i64 = 0;
         let ed = wdec::decode_single_body_into(raw, feats, lims, m, bi, tmp_locs);
         if wtype::err_is_ok(ed) {
             native_check_guard_body(m, bi, vector_globals, out);
         }
+        m.bodies[bi] = saved_body;
     }
-    m.local_types.clear();
-    m.insns.clear();
-    m.u32_pool.clear();
-    m.budget = wdec::DecodeBudget {};
+    m.local_types.resize(saved_locs, wtype::ValType {});
+    m.insns.resize(saved_insns, wdec::Instruction {});
+    m.u32_pool.resize(saved_u32, 0);
+    m.budget = saved_budget;
 }
 
 fn x64_patch_i32_at(buf: u8[>..]&, pos: i64, val: i32) {
@@ -211,22 +255,44 @@ fn x64_scan_library_leaves(a: X64Asm&, raw: const u8[:], feats: const wtype::Fea
 // patch all intra-chunk fixups, and serialize the chunk into `out`.
 fn x64_aot_worker(slot: i64, total_slots: i64, input: const u8[:], tag: i64, out: u8[>..]&) -> bool {
     out.clear();
-    let split = input.len - 4 - (binary::u32le(input, input.len - 4) as i64);
+    if input.len < 8 { out.push(0); return true; }
+    let meta_len = binary::u32le(input, input.len - 4) as i64;
+    if meta_len < 4 || meta_len + 4 > input.len { out.push(0); return true; }
+    let split = input.len - 4 - meta_len;
     let raw = input[..split];
-    let live_funcs = input[split..input.len - 4];
+    let meta = input[split..input.len - 4];
     let grow_guards = (tag & 1) != 0;
     let library = (tag & 0x20) != 0;
     let implicit_guards = (tag & 0x80) != 0;
+    let baseline = (tag & 0x100) != 0;
     let feats = wtype::features_all_phase3_core();
     let lims = wtype::limits_default();
     var m = wdec::Module {};
     let ed_mod = wdec::decode_module_opt(raw, feats, lims, m, true);
-    if !wtype::err_is_ok(ed_mod) || live_funcs.len != m.bodies.len {
+    if !wtype::err_is_ok(ed_mod) {
         out.push(0);
         return true;
     }
+    let nb = m.bodies.len;
+    let need_meta = nb + nb * 4 + nb * 4 + 4;
+    if meta.len < need_meta { out.push(0); return true; }
+    let live_funcs = meta[0..nb];
+    let canon_off = nb;
+    let owner_off = canon_off + nb * 4;
+    let guards_off = owner_off + nb * 4;
+    let nguards = binary::u32le(meta, guards_off) as i64;
+    if guards_off + 4 + nguards * 12 > meta.len { out.push(0); return true; }
 
-    var local_a = X64Asm { isa: ((tag & 31) >> 1) as i32, small: (tag & 0x40) != 0, streaming: true, native_program: !library, implicit_guards: implicit_guards, .. };
+    var canon: i32[>..] = [];
+    canon.resize(nb, 0);
+    var owner: i32[>..] = [];
+    owner.resize(nb, 0);
+    for bi in 0..nb {
+        canon[bi] = binary::u32le(meta, canon_off + bi * 4) as! i32;
+        owner[bi] = binary::u32le(meta, owner_off + bi * 4) as! i32;
+    }
+
+    var local_a = X64Asm { isa: ((tag & 31) >> 1) as i32, small: (tag & 0x40) != 0, streaming: true, native_program: !library, implicit_guards: implicit_guards, baseline: baseline, .. };
     if library { local_a.profile_base = 24; }
     var vectors: u32[>..] = [];
     let scalar_end = segment_base(local_a, m) + ((m.elements.len + m.data.len) as u32);
@@ -247,11 +313,24 @@ fn x64_aot_worker(slot: i64, total_slots: i64, input: const u8[:], tag: i64, out
     }
     let initial_work = state.type_work_left;
 
+    let total_funcs = wdec::mod_total_funcs(m);
     var guard_funcs: GuardFuncInfo[>..] = [];
-    x64_scan_guard_funcs_streaming(raw, feats, lims, m, vectors, guard_funcs);
-
-    var owner: i32[>..] = [];
-    x64_lpt_assign(m, total_slots, owner, live_funcs);
+    if !baseline {
+        guard_funcs.resize(total_funcs, GuardFuncInfo {});
+        for gi in 0..nguards {
+            let gp = guards_off + 4 + gi * 12;
+            let fidx = binary::u32le(meta, gp) as i64;
+            let gidx = binary::u32le(meta, gp + 4) as! i32;
+            let gfl = binary::u32le(meta, gp + 8);
+            if fidx >= 0 && fidx < total_funcs {
+                guard_funcs[fidx] = GuardFuncInfo {
+                    global_idx: gidx,
+                    is64: (gfl & 1) != 0,
+                    is_void: (gfl & 2) != 0,
+                };
+            }
+        }
+    }
 
     // Pre-allocate global symbol IDs shared with x64_merge_parallel_chunks:
     //   0..total_funcs-1:           func_lbls
@@ -259,22 +338,26 @@ fn x64_aot_worker(slot: i64, total_slots: i64, input: const u8[:], tag: i64, out
     //   base_sym + 0..7:            traps (bounds, overflow, divide, table_bounds, bad_call, unreachable, invalid_conversion, unaligned)
     //   base_sym + 8:               memcpy_lbl
     //   base_sym + 9:               memory.grow
-    //   base_sym + 10:              library stack exhaustion (cdylib only)
+    //   base_sym + 10:              memset_lbl
+    //   base_sym + 11:              memmove_lbl
+    //   base_sym + 12:              library stack exhaustion (cdylib only)
+    //   base_chk + 0..159:          small_chk_base (when local_a.small && memories > 0)
     //   base_dispatch + 0..ntypes:  dispatch[ty]
-    let total_funcs = wdec::mod_total_funcs(m);
     var func_lbls: i64[>..] = [];
     for _ in 0..total_funcs { func_lbls.push(x64_new_label(local_a)); }
     var fast_lbls: i64[>..] = [];
     for _ in 0..total_funcs { let _ = x64_new_label(local_a); }
     fast_lbls.resize(total_funcs, -1);
-    if library {
-        x64_scan_library_leaves(local_a, raw, feats, m, fast_lbls);
-    } else {
-        for bi in 0..m.bodies.len {
-            let fidx = (m.imported_funcs as i64) + bi;
-            let ty = m.subtypes[m.functions[bi]];
-            if !vs_is_fast_sig(m, ty) { continue; }
-            fast_lbls[fidx] = total_funcs + fidx;
+    if !baseline {
+        if library {
+            x64_scan_library_leaves(local_a, raw, feats, m, fast_lbls);
+        } else {
+            for bi in 0..m.bodies.len {
+                let fidx = (m.imported_funcs as i64) + bi;
+                let ty = m.subtypes[m.functions[bi]];
+                if !vs_is_fast_sig(m, ty) { continue; }
+                fast_lbls[fidx] = total_funcs + fidx;
+            }
         }
     }
     let traps = X64Traps {
@@ -289,10 +372,19 @@ fn x64_aot_worker(slot: i64, total_slots: i64, input: const u8[:], tag: i64, out
     };
     let memcpy_sym = x64_new_label(local_a);
     let mem_grow_sym = x64_new_label(local_a);
+    let memset_sym = x64_new_label(local_a);
+    let memmove_sym = x64_new_label(local_a);
     // The stack floor applies to both register and stack entries.
     let stack_trap = if library { x64_new_label(local_a) } else { -1 };
+    if local_a.small && m.memories.len > 0 {
+        local_a.small_chk_base = x64_new_label(local_a);
+        for _ in 1..VS_SMALL_CHK_COUNT { let _ = x64_new_label(local_a); }
+        local_a.small_chk_used = [0, 0, 0];
+    }
     let memcpy_lbl: i64 = if m.memories.len > 0 { memcpy_sym } else { -1 };
     let mem_grow_lbl: i64 = if m.memories.len > 0 { mem_grow_sym } else { -1 };
+    let memset_lbl: i64 = if m.memories.len > 0 { memset_sym } else { -1 };
+    let memmove_lbl: i64 = if m.memories.len > 0 { memmove_sym } else { -1 };
     var dispatch: i64[>..] = [];
     for _ in 0..m.subtypes.len { dispatch.push(x64_new_label(local_a)); }
 
@@ -300,6 +392,8 @@ fn x64_aot_worker(slot: i64, total_slots: i64, input: const u8[:], tag: i64, out
         allow_traps: !library,
         traps_unreachable: traps.unreachable,
         memcpy_lbl: memcpy_lbl,
+        memset_lbl: memset_lbl,
+        memmove_lbl: memmove_lbl,
         mem_grow_lbl: mem_grow_lbl,
         ..
     };
@@ -331,7 +425,7 @@ fn x64_aot_worker(slot: i64, total_slots: i64, input: const u8[:], tag: i64, out
             m.bodies[bi].has_deep_return = ctx.has_deep_return;
             m.bodies[bi].maximum_nesting = ctx.maximum_nesting;
             m.bodies[bi].stack_peak = ctx.stack_peak;
-            if live_funcs[bi] == 0 { continue; }
+            if live_funcs[bi] == 0 || canon[bi] != (bi as i32) { continue; }
         }
         m.local_types.clear();
         m.insns.clear();
@@ -369,8 +463,9 @@ fn x64_aot_worker(slot: i64, total_slots: i64, input: const u8[:], tag: i64, out
             m.bodies[bi].stack_peak = state.current.stack_peak;
             chunk_locals += tmp_locs;
             chunk_insns += m.budget.instructions;
-            if live_funcs[bi] == 0 { continue; }
+            if live_funcs[bi] == 0 || canon[bi] != (bi as i32) { continue; }
         }
+        if !baseline { let _ = x64_scalarize_body(m, bi); }
         let ce = x64_compile_func(local_a, m, bi, func_lbls, traps, grow_guards, dispatch, null, vectors,
             -1, -1, [], false, -1, [], segments, 0, traps.bounds, [], false, stack_trap, false,
             guard_funcs, false, &all_cold_stubs, [], fast_lbls);
@@ -416,8 +511,13 @@ fn x64_aot_worker(slot: i64, total_slots: i64, input: const u8[:], tag: i64, out
     binary::write_u64le(out, chunk_locals as u64);
     binary::write_u64le(out, chunk_insns as u64);
     let flags: u32 = (if all_cold_stubs.memcpy_used { 2 } else { 0 })
-        | (if all_cold_stubs.mem_grow_used { 4 } else { 0 });
+        | (if all_cold_stubs.mem_grow_used { 4 } else { 0 })
+        | (if all_cold_stubs.memset_used { 8 } else { 0 })
+        | (if all_cold_stubs.memmove_used { 16 } else { 0 });
     binary::write_u32le(out, flags);
+    binary::write_u64le(out, local_a.small_chk_used[0]);
+    binary::write_u64le(out, local_a.small_chk_used[1]);
+    binary::write_u64le(out, local_a.small_chk_used[2]);
     binary::write_u32le(out, body_ids.len as u32);
     binary::write_u32le(out, local_a.code.len as u32);
     binary::write_u32le(out, local_a.rodata.len as u32);
@@ -475,8 +575,10 @@ fn try_compile_x64_parallel(
     if req > 0 {
         if req < lanes { lanes = req; }
     } else {
-        var target = raw.len / 65536;
+        let cap = if avail > 8 { (avail * 3) / 4 } else { avail };
+        var target = raw.len / 131072;
         if target < 2 { target = 2; }
+        if target > cap { target = cap; }
         if target < lanes { lanes = target; }
     }
     if lanes > 16 { lanes = 16; }
@@ -545,14 +647,51 @@ fn try_compile_x64_parallel(
         && m_out.memories[0].index_type == wtype::IndexType.I32
         && m_out.memories[0].page_size_log2 == 16;
     let grow_guards = (guards || lazy_sparse || implicit_guards) && !precommit_host;
-    let tag = (if implicit_guards { 0x80 } else { 0 }) | (if options.small { 0x40 } else { 0 }) | (if options.cdylib { 0x20 } else { 0 }) | ((isa as i64) << 1) | (if grow_guards { 1 } else { 0 });
+    let baseline = options.baseline;
+    let tag = (if baseline { 0x100 } else { 0 }) | (if implicit_guards { 0x80 } else { 0 }) | (if options.small { 0x40 } else { 0 }) | (if options.cdylib { 0x20 } else { 0 }) | ((isa as i64) << 1) | (if grow_guards { 1 } else { 0 });
 
-    // Scan once, after resolving the requested initializer. Each worker
-    // receives the same reachability map and still validates its dead bodies.
-    var live: u8[>..] = [];
-    x64_compute_live_raw(raw, m_out, live);
-    m_out.bytes.append(live);
-    binary::write_u32le(m_out.bytes, live.len as u32);
+    // Precompute live, canon, owner, and guard_funcs ONCE on main thread.
+    var blobs = X64ParallelBlobs {};
+    if baseline {
+        blobs.live.resize(m_out.bodies.len, 1);
+        blobs.canon.resize(m_out.bodies.len, 0);
+        for bi in 0..m_out.bodies.len { blobs.canon[bi] = bi as! i32; }
+    } else {
+        x64_compute_live_raw(raw, m_out, blobs.live);
+        x64_compute_canon_raw(raw, m_out, blobs.live, blobs.canon);
+    }
+    var owner: i32[>..] = [];
+    if options.compress {
+        x64_contiguous_assign(m_out, lanes, owner, blobs.live, blobs.canon);
+    } else {
+        x64_lpt_assign(m_out, lanes, owner, blobs.live, blobs.canon);
+    }
+    var guard_funcs: GuardFuncInfo[>..] = [];
+    if !baseline {
+        var dummy_a = X64Asm { native_program: !options.cdylib, .. };
+        var main_vectors: u32[>..] = [];
+        let scalar_end = segment_base(dummy_a, m_out) + ((m_out.elements.len + m_out.data.len) as u32);
+        let _ = x64_global_layout(m_out, if options.cdylib { 128 } else { 1024 }, scalar_end, main_vectors);
+        x64_scan_guard_funcs_streaming(raw, feats, lims, m_out, main_vectors, guard_funcs);
+    }
+    let meta_start = m_out.bytes.len;
+    m_out.bytes.append(blobs.live);
+    for c in blobs.canon { binary::write_u32le(m_out.bytes, c as! u32); }
+    for o in owner { binary::write_u32le(m_out.bytes, o as! u32); }
+    var nguards: u32 = 0;
+    for gf in guard_funcs { if gf.global_idx >= 0 { nguards += 1; } }
+    binary::write_u32le(m_out.bytes, nguards);
+    for gf, fidx in guard_funcs {
+        if gf.global_idx >= 0 {
+            binary::write_u32le(m_out.bytes, fidx as u32);
+            binary::write_u32le(m_out.bytes, gf.global_idx as! u32);
+            let gfl: u32 = (if gf.is64 { 1 } else { 0 }) | (if gf.is_void { 2 } else { 0 });
+            binary::write_u32le(m_out.bytes, gfl);
+        }
+    }
+    let meta_len = (m_out.bytes.len - meta_start) as u32;
+    binary::write_u32le(m_out.bytes, meta_len);
+
     var workers: i64[>..] = [];
     var handle: i64 = -1;
     if lanes > 1 {
@@ -560,12 +699,11 @@ fn try_compile_x64_parallel(
         if handle <= 0 { lanes = 1; }
     }
 
-    var blobs = X64ParallelBlobs {};
     var ok0 = x64_aot_worker(0, lanes, m_out.bytes, tag, blobs.data);
     m_out.bytes.resize(raw.len, 0);
     blobs.starts.push(0);
     blobs.ends.push(blobs.data.len);
-    var ok_all = ok0 && blobs.data.len >= 37 && blobs.data[0] == 1;
+    var ok_all = ok0 && blobs.data.len >= 61 && blobs.data[0] == 1;
     if handle > 0 {
         let ok_join = wtype::join_blob_workers(workers);
         ok_all = ok_all && ok_join;
@@ -573,7 +711,7 @@ fn try_compile_x64_parallel(
             if !ok_all { break; }
             let s = blobs.data.len;
             let sz = wtype::blob_take(blobs.data, handle, slot);
-            if sz < 37 || blobs.data[s] != 1 {
+            if sz < 61 || blobs.data[s] != 1 {
                 ok_all = false;
                 break;
             }
@@ -595,7 +733,7 @@ fn try_compile_x64_parallel(
         let s = blobs.starts[ci];
         if options.cdylib {
             let end = blobs.ends[ci];
-            if end-s < 45 { return false, wtype::err_ok(); }
+            if end-s < 69 { return false, wtype::err_ok(); }
             st.type_work_left -= binary::u64le(blobs.data,end-8) as i64;
             if st.type_work_left < 0 { return false, wtype::err_ok(); }
         }
@@ -622,6 +760,6 @@ fn try_compile_x64_parallel(
     }
     if !options.cdylib { check_entry(options, m_out); }
 
-    let ce = compile_x64_elf_parallel(m_out, guards, support, process_lib, blobs, out, isa, options.cdylib, options.small, options.compress, options.typed_callbacks);
+    let ce = compile_x64_elf_parallel(m_out, guards, support, process_lib, blobs, out, isa, options.cdylib, options.small, options.compress, options.typed_callbacks, baseline);
     return true, ce;
 }

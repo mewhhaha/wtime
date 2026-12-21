@@ -1,0 +1,549 @@
+namespace waot;
+
+import std;
+import binary;
+import types.error;
+import types.features;
+import types.types;
+import types.parallel;
+import decode.module;
+import decode.decoder;
+import validate.validator;
+import validate.streaming;
+import aot.native_guards;
+import aot.options;
+import aot.standalone_imports;
+import aot.library;
+import aot.pgo;
+import aot.guest_dwarf;
+import aot.a64_asm;
+import aot.a64_codegen;
+import aot.x64_dce;
+import aot.x64_inline;
+import aot.x64_parallel;
+
+const A64_JOB: i64 = 0x20000;
+
+fn a64_patch_word_local(a: A64Asm&, fx: A64Fixup, target: i64) -> bool {
+    let range: i64 = if fx.kind >= 2 { 262144 } else { 33554432 };
+    let diff = target - fx.word_idx;
+    if diff < -range || diff >= range { return false; }
+    let d32 = (diff as! i32) as! u32;
+    if fx.kind == 0 {
+        a.words[fx.word_idx] = 0x14000000 | (d32 & 0x03FFFFFF);
+    } else if fx.kind == 1 {
+        a.words[fx.word_idx] = 0x94000000 | (d32 & 0x03FFFFFF);
+    } else if fx.kind == 2 {
+        a.words[fx.word_idx] = 0x54000000 | ((d32 & 0x7FFFF) << 5) | (fx.cond as u32);
+    } else {
+        a.words[fx.word_idx] = (a.words[fx.word_idx] & 0xFF00001F) | ((d32 & 0x7FFFF) << 5);
+    }
+    return true;
+}
+
+// Emit local trap trampolines for all traps referenced since the last island so
+// every imm19 conditional branch stays well within ±1 MiB even in huge modules.
+fn a64_emit_trap_island(
+    a: A64Asm&,
+    local_traps: i64[20]&,
+    local_mem_trap: i64&,
+    global_traps: const i64[:],
+    global_mem_trap: i64,
+    fixup_start: i64,
+    mid_chunk: bool,
+) {
+    var used_trap: u32 = 0;
+    var used_mem = false;
+    for fi in fixup_start..a.fixups.len {
+        let lbl = a.fixups[fi].label;
+        if lbl == local_mem_trap { used_mem = true; continue; }
+        for ti in 0..20 {
+            if lbl == local_traps[ti] { used_trap |= (1 as u32) << (ti as u32); break; }
+        }
+    }
+    if used_trap == 0 && !used_mem { return; }
+    var skip: i64 = -1;
+    if mid_chunk {
+        skip = a64_new_label(a);
+        a64_b(a, skip);
+    }
+    for ti in 0..20 {
+        if ((used_trap >> (ti as u32)) & 1) != 0 {
+            a64_bind(a, local_traps[ti]);
+            a64_b(a, global_traps[ti]);
+        }
+    }
+    if used_mem {
+        a64_bind(a, local_mem_trap);
+        a64_b(a, global_mem_trap);
+    }
+    if skip >= 0 { a64_bind(a, skip); }
+}
+
+// Worker routine: validate, decode body-by-body, compile AArch64 for all bodies
+// assigned to `slot`, patch all intra-chunk fixups, and serialize the chunk.
+fn a64_aot_worker(slot: i64, total_slots: i64, input: const u8[:], tag: i64, out: u8[>..]&) -> bool {
+    out.clear();
+    if input.len < 8 { out.push(0); return true; }
+    let meta_len = binary::u32le(input, input.len - 4) as i64;
+    if meta_len < 4 || meta_len + 4 > input.len { out.push(0); return true; }
+    let split = input.len - 4 - meta_len;
+    let raw = input[..split];
+    let meta = input[split..input.len - 4];
+
+    let library = (tag & 1) != 0;
+    let small = (tag & 2) != 0;
+    let compress = (tag & 4) != 0;
+    let feats = wtype::features_all_phase3_core();
+    let lims = wtype::limits_default();
+    var m = wdec::Module {};
+    let ed_mod = wdec::decode_module_opt(raw, feats, lims, m, true);
+    if !wtype::err_is_ok(ed_mod) { out.push(0); return true; }
+    let nb = m.bodies.len;
+    let need_meta = nb + nb * 4 + nb * 4 + 4;
+    if meta.len < need_meta { out.push(0); return true; }
+    let live_funcs = meta[0..nb];
+    let canon_off = nb;
+    let owner_off = canon_off + nb * 4;
+    let guards_off = owner_off + nb * 4;
+    let nguards = binary::u32le(meta, guards_off) as i64;
+    if guards_off + 4 + nguards * 12 > meta.len { out.push(0); return true; }
+
+    var canon: i32[>..] = [];
+    canon.resize(nb, 0);
+    var owner: i32[>..] = [];
+    owner.resize(nb, 0);
+    for bi in 0..nb {
+        canon[bi] = binary::u32le(meta, canon_off + bi * 4) as! i32;
+        owner[bi] = binary::u32le(meta, owner_off + bi * 4) as! i32;
+    }
+
+    let total_funcs = wdec::mod_total_funcs(m);
+    var guard_funcs: GuardFuncInfo[>..] = [];
+    guard_funcs.resize(total_funcs, GuardFuncInfo {});
+    for gi in 0..nguards {
+        let gp = guards_off + 4 + gi * 12;
+        let fidx = binary::u32le(meta, gp) as i64;
+        let gidx = binary::u32le(meta, gp + 4) as! i32;
+        let gfl = binary::u32le(meta, gp + 8);
+        if fidx >= 0 && fidx < total_funcs {
+            guard_funcs[fidx] = GuardFuncInfo {
+                global_idx: gidx,
+                is64: (gfl & 1) != 0,
+                is_void: (gfl & 2) != 0,
+            };
+        }
+    }
+
+    var ctx = wval::FastValCtx {};
+    var state = wval::ValState { collect_bounds: true, record_codegen: true, native_boxes: false, .. };
+    if library {
+        let sections = wval::validate_module_sections(m, feats, raw, state, lims);
+        if !wtype::err_is_ok(sections) { out.push(0); return true; }
+    } else {
+        wval::sv_init_tables(m, ctx);
+        ctx.vstack.resize(2048, 0);
+    }
+    let initial_work = state.type_work_left;
+
+    var local_a = A64Asm { streaming: true, .. };
+    if !library { local_a.extra_base = 8192; }
+    if library { local_a.profile_base = 72; }
+
+    // Pre-allocate global symbol IDs shared with a64_merge_parallel_chunks:
+    //   0 .. total_funcs-1:                func_lbls
+    //   total_funcs .. 2*total_funcs-1:    fast_lbls
+    //   base_sym + 0..19:                  global_traps[0..19]
+    //   base_sym + 20:                     global_mem_trap
+    //   base_sym + 21:                     copy_sym
+    //   base_sym + 22:                     fill_sym
+    //   base_sym + 23 .. +23+ntypes-1:     dispatch[ty]
+    var func_lbls: i64[>..] = [];
+    for _ in 0..total_funcs { func_lbls.push(a64_new_label(local_a)); }
+    var fast_lbls: i64[>..] = [];
+    for _ in 0..total_funcs { let _ = a64_new_label(local_a); }
+    fast_lbls.resize(total_funcs, -1);
+    for bi in 0..nb {
+        let fidx = (m.imported_funcs as i64) + bi;
+        let ft = m.subtypes[m.functions[bi]];
+        if ft.len1 <= 8 && ft.len2 <= 1
+            && a64_slots(m, ft.start1, ft.len1) == ft.len1
+            && a64_slots(m, ft.start2, ft.len2) == ft.len2 {
+            fast_lbls[fidx] = total_funcs + fidx;
+        }
+    }
+    var global_traps: i64[20] = [0; 20];
+    for ti in 0..20 { global_traps[ti] = a64_new_label(local_a); }
+    let global_mem_trap = a64_new_label(local_a);
+    var copy_sym = a64_new_label(local_a);
+    var fill_sym = a64_new_label(local_a);
+    var dispatch: i64[>..] = [];
+    for _ in 0..m.subtypes.len { dispatch.push(a64_new_label(local_a)); }
+
+    // Allocate local trap labels redirected through per-chunk trap islands,
+    // except under --compress where uniform `b.inv +8; b global_trap` makes
+    // ARM64 BCJ collapse every trap branch across the entire binary.
+    var local_traps: i64[20] = [0; 20];
+    var local_mem_trap: i64 = global_mem_trap;
+    if compress {
+        for ti in 0..20 {
+            local_traps[ti] = global_traps[ti];
+            local_a.traps[ti] = global_traps[ti];
+        }
+        local_a.memory_trap = global_mem_trap;
+        local_a.long_traps_end = global_mem_trap + 1;
+    } else {
+        for ti in 0..20 {
+            let l = a64_new_label(local_a);
+            local_traps[ti] = l;
+            local_a.traps[ti] = l;
+        }
+        local_mem_trap = a64_new_label(local_a);
+        local_a.memory_trap = local_mem_trap;
+    }
+
+    var island_word_start: i64 = 0;
+    var island_fixup_start: i64 = 0;
+
+    var tail_dispatch: i64 = -1;
+    var ignored_dbg = GuestDebug {};
+    var empty_pgo = Pgo { small: small, .. };
+    var chunk_locals: i64 = 0;
+    var chunk_insns: i64 = 0;
+    var body_ids: u32[>..] = [];
+    var body_fn_w: u32[>..] = [];
+    var body_fast_w: u32[>..] = [];
+
+    for bi in 0..nb {
+        if (owner[bi] as i64) != slot { continue; }
+        m.saw_data_count_op = false;
+        if !library {
+            let locals_before = chunk_locals;
+            let status = wval::sv_validate_body(raw, m, feats, lims, bi, ctx, chunk_locals, chunk_insns);
+            if status != wval::SV_OK || ctx.saw_tail || m.saw_data_count_op {
+                out.push(0);
+                return true;
+            }
+            let nparams = m.subtypes[m.functions[bi]].len1;
+            if nparams + (chunk_locals - locals_before) > lims.max_locals {
+                out.push(0);
+                return true;
+            }
+            m.bodies[bi].needs_stack_restore = ctx.needs_stack_restore;
+            m.bodies[bi].maximum_nesting = ctx.maximum_nesting;
+            m.bodies[bi].stack_peak = ctx.stack_peak;
+            if live_funcs[bi] == 0 || canon[bi] != (bi as i32) { continue; }
+        }
+        m.local_types.clear();
+        m.insns.clear();
+        m.insn_offsets.clear();
+        m.u32_pool.clear();
+        m.catches.clear();
+        m.resume_handlers.clear();
+        m.budget = wdec::DecodeBudget {};
+        m.saw_gc_op = false;
+        m.saw_cont_op = false;
+        m.saw_host_tail = false;
+        var tmp_locs: i64 = 0;
+        let eb = wdec::decode_single_body_into(raw, feats, lims, m, bi, tmp_locs);
+        let berr = wdec::budget_error(m.budget);
+        if !wtype::err_is_ok(eb) || !wtype::err_is_ok(berr)
+            || m.saw_gc_op || m.saw_cont_op || m.saw_host_tail {
+            out.push(0);
+            return true;
+        }
+        if library {
+            let nparams = m.subtypes[m.functions[bi]].len1;
+            if nparams + tmp_locs > lims.max_locals || m.saw_data_count_op {
+                out.push(0);
+                return true;
+            }
+            // Reject tail calls on 1-result functions in parallel cdylib so fast_lbls matches sequential.
+            if m.subtypes[m.functions[bi]].len2 == 1 {
+                for ins in m.insns {
+                    if ins.opcode == 0x12 || ins.opcode == 0x13 || ins.opcode == 0x15 {
+                        out.push(0);
+                        return true;
+                    }
+                }
+            }
+            for ins in m.insns {
+                if (ins.opcode >> 8) == 0xFE || (ins.opcode >> 8) == 0xFB {
+                    out.push(0);
+                    return true;
+                }
+            }
+            state.vector_ops.clear();
+            let checked = wval::validate_function_body(m, feats, lims, bi, state);
+            if !wtype::err_is_ok(checked) { out.push(0); return true; }
+            for ip in state.vector_ops { m.insns[ip].aux = 1; }
+            m.bodies[bi].needs_stack_restore = state.needs_stack_restore;
+            m.bodies[bi].maximum_nesting = state.current.maximum_nesting;
+            m.bodies[bi].stack_peak = state.current.stack_peak;
+            chunk_locals += tmp_locs;
+            chunk_insns += m.budget.instructions;
+            if live_funcs[bi] == 0 || canon[bi] != (bi as i32) { continue; }
+        }
+        // Check for GC/atomic/thread ops in standalone too.
+        for ins in m.insns {
+            if (ins.opcode >> 8) == 0xFE || (ins.opcode >> 8) == 0xFB {
+                out.push(0);
+                return true;
+            }
+        }
+        let _ = x64_scalarize_body(m, bi);
+        let ce = a64_compile_one_body(local_a, m, bi, func_lbls, fast_lbls, guard_funcs,
+            dispatch, tail_dispatch, copy_sym, fill_sym, 0, true, library, small,
+            ignored_dbg, false, empty_pgo, null);
+        if !wtype::err_is_ok(ce) { out.push(0); return true; }
+        let fidx = (m.imported_funcs as i64) + bi;
+        body_ids.push(bi as u32);
+        body_fn_w.push(local_a.labels[func_lbls[fidx]] as u32);
+        let fl = fast_lbls[fidx];
+        body_fast_w.push(if fl >= 0 { local_a.labels[fl] as u32 } else { 0xFFFFFFFF });
+
+        if !compress && local_a.words.len - island_word_start > 196608 {
+            a64_emit_trap_island(local_a, local_traps, local_mem_trap, global_traps, global_mem_trap, island_fixup_start, true);
+            island_word_start = local_a.words.len;
+            island_fixup_start = local_a.fixups.len;
+            for ti in 0..20 {
+                let l = a64_new_label(local_a);
+                local_traps[ti] = l;
+                local_a.traps[ti] = l;
+            }
+            local_mem_trap = a64_new_label(local_a);
+            local_a.memory_trap = local_mem_trap;
+        }
+    }
+
+    if !compress {
+        a64_emit_trap_island(local_a, local_traps, local_mem_trap, global_traps, global_mem_trap, island_fixup_start, false);
+    }
+
+    // Patch all intra-chunk fixups; export remaining cross-chunk B/BL fixups.
+    var ext_widx: u32[>..] = [];
+    var ext_sym: u32[>..] = [];
+    var ext_kind: u32[>..] = [];
+    for fx in local_a.fixups {
+        let target = local_a.labels[fx.label];
+        if target >= 0 {
+            if !a64_patch_word_local(local_a, fx, target) {
+                out.push(0);
+                return true;
+            }
+        } else {
+            if fx.kind >= 2 {
+                // Cross-chunk imm19 is not allowed (traps must go via local island).
+                out.push(0);
+                return true;
+            }
+            ext_widx.push(fx.word_idx as u32);
+            ext_sym.push(fx.label as u32);
+            ext_kind.push(fx.kind as u32);
+        }
+    }
+
+    // Serialize chunk (41B header).
+    out.push(1);
+    binary::write_u64le(out, chunk_locals as u64);
+    binary::write_u64le(out, chunk_insns as u64);
+    binary::write_u32le(out, 0);
+    binary::write_u32le(out, body_ids.len as u32);
+    binary::write_u32le(out, local_a.words.len as u32);
+    binary::write_u32le(out, local_a.rodata.len as u32);
+    binary::write_u32le(out, ext_widx.len as u32);
+    let nrorefs = local_a.ro_refs.len / 2;
+    binary::write_u32le(out, nrorefs as u32);
+    for i in 0..body_ids.len {
+        binary::write_u32le(out, body_ids[i]);
+        binary::write_u32le(out, body_fn_w[i]);
+        binary::write_u32le(out, body_fast_w[i]);
+    }
+    for i in 0..ext_widx.len {
+        binary::write_u32le(out, ext_widx[i]);
+        binary::write_u32le(out, ext_sym[i]);
+        binary::write_u32le(out, ext_kind[i]);
+    }
+    for i in 0..nrorefs {
+        binary::write_u32le(out, local_a.ro_refs[i * 2] as u32);
+        binary::write_u32le(out, local_a.ro_refs[i * 2 + 1] as u32);
+    }
+    for w in local_a.words { binary::write_u32le(out, w); }
+    out.append(local_a.rodata);
+    if library { binary::write_u64le(out, (initial_work - state.type_work_left) as u64); }
+    return true;
+}
+
+// Fast parallel validate + decode + AArch64 emit for large modules.
+fn try_compile_a64_parallel(
+    raw: const u8[:],
+    options: const Options&,
+    argv: u8[:][:],
+    init_export: const u8[:],
+    support: const u8[:],
+    process_lib: const u8[:],
+    out: u8[>..]&,
+    m_out: wdec::Module&,
+) -> bool, wtype::Error {
+    if options.debug || options.spectre
+        || options.generate != 0 || options.profile != 0 || raw.len < 65536 {
+        return false, wtype::err_ok();
+    }
+    var avail = wtype::map_available();
+    var lanes: i64 = if avail > 0 { avail } else { 1 };
+    let req = if options.jobs != 0 { x64_parse_jobs(argv[options.jobs]) } else { 0 };
+    if req > 0 {
+        if req < lanes { lanes = req; }
+    } else {
+        let cap = if avail > 8 { (avail * 3) / 4 } else { avail };
+        var target = raw.len / 131072;
+        if target < 2 { target = 2; }
+        if target > cap { target = cap; }
+        if target < lanes { lanes = target; }
+    }
+    if lanes > 16 { lanes = 16; }
+
+    let feats = wtype::features_all_phase3_core();
+    let lims = wtype::limits_default();
+    let ed = wdec::decode_module_opt(raw, feats, lims, m_out, true);
+    if !wtype::err_is_ok(ed) { return false, wtype::err_ok(); }
+    if m_out.tags.len != 0 || m_out.imported_tags != 0 || m_out.bodies.len < 16 {
+        return false, wtype::err_ok();
+    }
+    if m_out.imported_funcs != (m_out.imports.len as u32) || m_out.memories.len > 65 || m_out.globals.len > 4096 {
+        return false, wtype::err_ok();
+    }
+    if a64_needs_gc(m_out) || a64_needs_threads(m_out) { return false, wtype::err_ok(); }
+    if options.cdylib && lanes < 2 { return false, wtype::err_ok(); }
+    for el in m_out.elements {
+        if el.mode == wdec::SegmentModeKind.Passive { return false, wtype::err_ok(); }
+    }
+    for d in m_out.data {
+        if d.mode == wdec::SegmentModeKind.Passive { return false, wtype::err_ok(); }
+    }
+    if lanes > m_out.bodies.len { lanes = m_out.bodies.len; }
+    if lanes < 1 { lanes = 1; }
+
+    m_out.bytes.append(raw);
+    if init_export.len > 0 {
+        if m_out.has_start { return false, wtype::err_ok(); }
+        for ex in m_out.exports {
+            if ex.kind == wtype::ExternalKind.Func && wdec::mod_slice(m_out, ex.name) == init_export {
+                m_out.has_start = true;
+                m_out.start_func = ex.index;
+                break;
+            }
+        }
+        if !m_out.has_start { return false, wtype::err_ok(); }
+    }
+    var st = wval::ValState {};
+    let es = wval::validate_module_sections(m_out, feats, raw, st, lims);
+    if !wtype::err_is_ok(es) { return false, wtype::err_ok(); }
+
+    // Precompute live, canon, owner, and guard_funcs ONCE on main thread!
+    var blobs = A64ParallelBlobs {};
+    x64_compute_live_raw(raw, m_out, blobs.live);
+    x64_compute_canon_raw(raw, m_out, blobs.live, blobs.canon);
+    var owner: i32[>..] = [];
+    if options.compress {
+        x64_contiguous_assign(m_out, lanes, owner, blobs.live, blobs.canon);
+    } else {
+        x64_lpt_assign(m_out, lanes, owner, blobs.live, blobs.canon);
+    }
+    var guard_funcs: GuardFuncInfo[>..] = [];
+    x64_scan_guard_funcs_streaming(raw, feats, lims, m_out, [], guard_funcs);
+
+    let meta_start = m_out.bytes.len;
+    m_out.bytes.append(blobs.live);
+    for c in blobs.canon { binary::write_u32le(m_out.bytes, c as! u32); }
+    for o in owner { binary::write_u32le(m_out.bytes, o as! u32); }
+    var nguards: u32 = 0;
+    for gf in guard_funcs { if gf.global_idx >= 0 { nguards += 1; } }
+    binary::write_u32le(m_out.bytes, nguards);
+    for gf, fidx in guard_funcs {
+        if gf.global_idx >= 0 {
+            binary::write_u32le(m_out.bytes, fidx as u32);
+            binary::write_u32le(m_out.bytes, (gf.global_idx as i32) as! u32);
+            let gfl: u32 = (if gf.is64 { 1 } else { 0 }) | (if gf.is_void { 2 } else { 0 });
+            binary::write_u32le(m_out.bytes, gfl);
+        }
+    }
+    let meta_len = (m_out.bytes.len - meta_start) as u32;
+    binary::write_u32le(m_out.bytes, meta_len);
+
+    let tag = A64_JOB | (if options.cdylib { 1 } else { 0 }) | (if options.small { 2 } else { 0 }) | (if options.compress { 4 } else { 0 });
+    var workers: i64[>..] = [];
+    var handle: i64 = -1;
+    if lanes > 1 {
+        handle = wtype::spawn_blob_workers(m_out.bytes, tag, lanes, workers);
+        if handle <= 0 { lanes = 1; }
+    }
+
+    let ok0 = a64_aot_worker(0, lanes, m_out.bytes, tag, blobs.data);
+    m_out.bytes.resize(raw.len, 0);
+    blobs.starts.push(0);
+    blobs.ends.push(blobs.data.len);
+    var ok_all = ok0 && blobs.data.len >= 41 && blobs.data[0] == 1;
+    if handle > 0 {
+        let ok_join = wtype::join_blob_workers(workers);
+        ok_all = ok_all && ok_join;
+        for slot in 1..lanes {
+            if !ok_all { break; }
+            let s = blobs.data.len;
+            let sz = wtype::blob_take(blobs.data, handle, slot);
+            if sz < 41 || blobs.data[s] != 1 {
+                ok_all = false;
+                break;
+            }
+            blobs.starts.push(s);
+            blobs.ends.push(blobs.data.len);
+        }
+        let _ = wtype::blob_close(handle);
+    }
+    if !ok_all { return false, wtype::err_ok(); }
+
+    // Fold module-wide local and instruction budgets across all chunks.
+    var total_locals: i64 = 0;
+    var total_insns: i64 = m_out.budget.instructions;
+    var total_params: i64 = 0;
+    for bi in 0..m_out.bodies.len {
+        total_params += m_out.subtypes[m_out.functions[bi]].len1;
+    }
+    for ci in 0..blobs.starts.len {
+        let s = blobs.starts[ci];
+        if options.cdylib {
+            let end = blobs.ends[ci];
+            if end - s < 49 { return false, wtype::err_ok(); }
+            st.type_work_left -= binary::u64le(blobs.data, end - 8) as i64;
+            if st.type_work_left < 0 { return false, wtype::err_ok(); }
+        }
+        total_locals += binary::u64le(blobs.data, s + 1) as i64;
+        total_insns += binary::u64le(blobs.data, s + 9) as i64;
+    }
+    if total_params + total_locals > lims.max_total_locals || total_insns > lims.max_instructions {
+        return false, wtype::err_ok();
+    }
+
+    // Standard native module/export/entry admission checks.
+    check_native_module(options, m_out);
+    if options.cdylib {
+        var msg: u8[>..] = [];
+        if callback_error(options, m_out, msg) { return false, wtype::err_ok(); }
+    } else {
+        check_standalone_imports(options, m_out, process_lib);
+    }
+    for ex in m_out.exports {
+        if !options.cdylib && ex.kind == wtype::ExternalKind.Memory
+            && library_role(wdec::mod_slice(m_out, ex.name)) == VIEW_RW {
+            return false, wtype::err_ok();
+        }
+        if ex.kind == wtype::ExternalKind.Table || ex.kind == wtype::ExternalKind.Tag {
+            return false, wtype::err_ok();
+        }
+    }
+    if !options.cdylib { check_entry(options, m_out); }
+
+    var empty_pgo = Pgo { small: options.small, .. };
+    let ce = compile_aarch64_elf(m_out, options.cdylib, support, process_lib, empty_pgo, out, false, options.small, false, [], options.compress, &blobs);
+    return true, ce;
+}
