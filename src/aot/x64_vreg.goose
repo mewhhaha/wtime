@@ -2647,8 +2647,7 @@ fn vs_init(
     // - RDI and R11 are additionally volatile-pinned for non-crossing locals in fast-ABI functions
     //   without GP clobbers, giving up to 4 zero-save volatile registers [RDI, R10, RSI, R11]!
     let can_vol_r10_rsi = vol_r10_rsi && !vs.store_mode && roles.len <= 1;
-    let can_vol_rdi_r11 = !vs.has_clobbers && !vs.store_mode && roles.len <= 1 && fast_ret_kind != 0
-        && (!has_bulk_or_extra || vol_r10_rsi);
+    let can_vol_rdi_r11 = vol_r10_rsi && !vs.has_clobbers && !vs.store_mode && roles.len <= 1 && fast_ret_kind != 0;
     if can_vol_r10_rsi || can_vol_rdi_r11 {
         var first_scalar_param: i64 = -1;
         var fifth_scalar_param: i64 = -1;

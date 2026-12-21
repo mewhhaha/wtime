@@ -4,6 +4,14 @@ All notable changes to `wtime` are documented in this file.
 
 ## Unreleased
 
+## [0.18.20] - 2026-12-21
+
+### Correctness
+
+- Keep `--cdylib` AVX2/AVX-512 loop vectorizers (`escape`, `gemm`, `axpy`,
+  `byte`, `word_hash`, `heap_walk`) active when `R14`/`R15` are pinned, and
+  restrict volatile `RDI`/`R11` local pinning to standalone x64 modules.
+
 ## [0.18.19] - 2026-12-21
 
 ### Performance

@@ -1425,7 +1425,7 @@ fn x64_compile_func_body(
         if !hr_active && optimize && m.insns[ip].opcode == 0x03 && frame_bytes == total_locs * 8 {
             let v_lp = vs;
             let shared_lp = v_lp && (v_lp.has_shared_regs || v_lp.frameless || v_lp.push_frame
-                || (v_lp.pinned_mask & (vs_reg_bit(R13) | vs_reg_bit(R14) | vs_reg_bit(R15) | vs_reg_bit(RDI) | vs_reg_bit(R11))) != 0);
+                || a.free_r13_r14 || (v_lp.pinned_mask & (vs_reg_bit(R13) | vs_reg_bit(RDI) | vs_reg_bit(R11))) != 0);
             if !shared_lp {
                 if v_lp && vs_active { vs_flush(a, v_lp, offsets); }
                 let code_mark = a.code.len;
@@ -1712,7 +1712,7 @@ fn x64_compile_func_body(
             // at its end. Stop instruction fusion before that boundary.
             if ip < v_st.reuse.clear_ip && v_st.reuse.clear_ip < vs_end { vs_end = v_st.reuse.clear_ip; }
             v_st.in_hr = hr_active;
-            let no_extra_pin = (v_st.pinned_mask & (vs_reg_bit(R13) | vs_reg_bit(R14) | vs_reg_bit(R15) | vs_reg_bit(RDI) | vs_reg_bit(R11))) == 0;
+            let no_extra_pin = !a.free_r13_r14 && (v_st.pinned_mask & (vs_reg_bit(R13) | vs_reg_bit(RDI) | vs_reg_bit(R11))) == 0;
             if op == 0x20 && !a.streaming && no_extra_pin && heap_sort_done_ip < 0 && optimize && !store && !spectre && !controls && !hr_active &&
                 !recording && !a.recording_layout && !a.outlining && !debug_info && !inline_body &&
                 !primary64 && m.imported_memories == 0 && !first_memory.shared && fuel_trap < 0 &&
@@ -1876,7 +1876,7 @@ fn x64_compile_func_body(
             if op == 3 && optimize && !store && !spectre && !controls && !hr_active &&
                 !recording && !a.recording_layout && !a.outlining && !debug_info && !inline_body &&
                 !primary64 && m.imported_memories == 0 && !first_memory.shared && steps.len == 0 && v_st && vs_active
-                && (v_st.pinned_mask & (vs_reg_bit(R13) | vs_reg_bit(R14) | vs_reg_bit(R15) | vs_reg_bit(RDI) | vs_reg_bit(R11))) == 0 {
+                && !a.free_r13_r14 && (v_st.pinned_mask & (vs_reg_bit(R13) | vs_reg_bit(RDI) | vs_reg_bit(R11))) == 0 {
                 let rest = m.insns[ip..body.insns_start+body.insns_len];
                 if v_st.stack.len == 0 {
                     if a.isa >= 3 && !a.windows_abi && fuel_trap < 0 && v_st.xmm_pinned_mask == 0 &&
