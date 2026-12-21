@@ -130,6 +130,31 @@ def compare(args, directory):
             assert err.partition(b"\n")[0] == error, (name, module, err)
     print("Memory64 copies preserved both memories and trapped at invalid bounds")
 
+    # Use the default (unmetered) Store loop and read WASI writes at both
+    # ends of a newly grown page, including after a rejected second growth.
+    path = encode("bounded-wasi", EXIT + """
+        (import "wasi_snapshot_preview1" "args_sizes_get" (func $args (param i32 i32) (result i32)))
+        (memory (export "memory") 1 2)
+        (func $sum (result i32) (local $i i32) (local $acc i32)
+          (loop $next
+            (local.set $acc (i32.add (local.get $acc) (local.get $i)))
+            (local.set $i (i32.add (local.get $i) (i32.const 1)))
+            (br_if $next (i32.lt_u (local.get $i) (i32.const 101))))
+          (local.get $acc))
+        (func (export "_start")
+          (if (i32.ne (memory.grow (i32.const 1)) (i32.const 1)) (then unreachable))
+          (if (i32.ne (memory.grow (i32.const 1)) (i32.const -1)) (then unreachable))
+          (if (call $args (i32.const 131068) (i32.const 65536)) (then unreachable))
+          (if (i32.ne (i32.load (i32.const 131068)) (i32.const 1)) (then unreachable))
+          (if (i32.eqz (i32.load (i32.const 65536))) (then unreachable))
+          (if (i32.ne (call $sum) (i32.const 5050)) (then unreachable))
+          (call $exit (i32.const 29)))""")
+    subprocess.run([args.runner, "compile", path, "-o", image], check=True, timeout=15)
+    for module, flags in [(path, []), (image, ["--allow-precompiled"])]:
+        result = execute(args.runner, module, *flags)
+        assert result == (29, b"", b""), (module, result)
+    print("WASI writes after memory growth and unmetered counted loops passed")
+
     malformed = directory / "truncated.wasm"
     malformed.write_bytes(b"\0asm\1\0\0\0\1\1\3")
     invalid = encode("invalid", '(func (export "_start") i32.const 5)')

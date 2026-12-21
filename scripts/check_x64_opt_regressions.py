@@ -556,6 +556,47 @@ def check_backward_copies(aot: str, conf: str, tmp: Path) -> None:
             assert call_cdylib_i32(lib, "table", i) == (0, value), (mode, i)
 
 
+def check_fused_if_locals(aot: str, conf: str, tmp: Path) -> None:
+    # Four bodies select the optimized calling convention. Keep more locals
+    # live than fit in pinned registers across a trap that is never taken.
+    for name, condition in (
+        ("bitwise", "i32.const 0 i32.load i32.const 4 i32.load i32.or"),
+        ("float", "f64.const 1 f64.const 2 f64.gt"),
+    ):
+        wasm = encode(conf, tmp, f"fused-if-{name}", f"""(module
+          (func) (func) (func) (memory 1)
+          (func (export "_start") (local {"i32 " * 10})
+            {" ".join(f"i32.const {i + 1} local.set {i}" for i in range(10))}
+            {condition} if unreachable end
+            i32.const 0
+            {" ".join(f"local.get {i} i32.add" for i in range(10))}
+            i32.const 55 i32.ne if unreachable end))""")
+        exe = wasm.with_suffix(".elf")
+        run([aot, str(wasm), "--backend", "x64", "-o", str(exe)])
+        run([str(exe)])
+
+
+def check_cold_call_args(aot: str, conf: str, tmp: Path) -> None:
+    # br_table keeps both calls out of the inliner. The later argument
+    # must survive loading 77 into the first argument register.
+    wasm = encode(conf, tmp, "cold-args", """(module (func)
+      (func $check (param i32 i32)
+        (block i32.const 0 br_table 0)
+        local.get 0 i32.const 77 i32.ne if unreachable end
+        local.get 1 i32.const 42 i32.ne if unreachable end)
+      (func $pass (param i32) (local i32)
+        (block i32.const 0 br_table 0)
+        local.get 0 i32.const 255 i32.and local.set 1
+        block
+          local.get 1 i32.const 15 i32.eq br_if 0
+          i32.const 77 local.get 1 call $check
+        end)
+      (func (export "_start") i32.const 42 call $pass))""")
+    exe = wasm.with_suffix(".elf")
+    run([aot, str(wasm), "--backend", "x64", "-o", str(exe)])
+    run([str(exe)])
+
+
 def main() -> int:
     build_dir = ROOT / "build"
     if len(sys.argv) > 1:
@@ -565,6 +606,8 @@ def main() -> int:
     cli = str(build_dir / "wtime-cli")
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
+        check_fused_if_locals(aot, conf, tmp)
+        check_cold_call_args(aot, conf, tmp)
         check_named_calls(aot, conf, tmp)
         check_shared_lookups(aot, conf, tmp)
         check_backward_copies(aot, conf, tmp)

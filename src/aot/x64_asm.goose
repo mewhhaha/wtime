@@ -22,6 +22,7 @@ let R12: u8 = 12;
 let R13: u8 = 13;
 let R14: u8 = 14;
 let R15: u8 = 15;
+let MEM0_LEN_SLOT: i32 = 968;
 
 // Condition codes (0x80 + cc for jcc rel32, 0x90 + cc for setcc)
 let CC_O: u8 = 0x0;
@@ -65,6 +66,15 @@ struct X64Block {
     restore_end_cache: bool = false,
     else_gpc: i32[5] = [-1, -1, -1, -1, -1],
     else_vc: i32[4] = [-1, -1, -1, -1],
+    is_cold_outlined: bool = false,
+    cold_terminates: bool = false,
+    cold_saved_relax: bool = false,
+    cold_saved_first_lbl: i64 = 0,
+    cold_lbl: i64 = -1,
+    cold_code_start: i64 = 0,
+    cold_fx_start: i64 = 0,
+    cold_lbl_start: i64 = 0,
+    is_switch_case: bool = false,
 }
 
 struct X64Traps {
@@ -168,6 +178,17 @@ root struct X64Asm {
     splitting: bool = false,
     regions: X64Region[>..] = [],
     native_program: bool = false,
+    implicit_guards: bool = false,
+    free_r13_r14: bool = false,
+    cold_outlining: bool = false,
+    cold_depth: i32 = 0,
+    cold_code: u8[>..] = [],
+    cold_fixups: X64Fixup[>..] = [],
+    cold_lbl_ids: i64[>..] = [],
+    cold_lbl_offs: i64[>..] = [],
+    always_throws: bool[>..] = [],
+    f64_ro_vals: u64[>..] = [],
+    f64_ro_offs: i64[>..] = [],
     // Standalone instances use private heap state and local type indices.
     native_gc: bool = false,
     native_collect: i64 = -1,
@@ -183,6 +204,10 @@ root struct X64Asm {
     fixups: X64Fixup[>..] = [],
     // Store ABI 5 return addresses and frame-relative root displacements.
     exceptions: bool = false,
+    can_throw: bool[>..] = [],
+    tail_target: bool[>..] = [],
+    uses_r13: bool[>..] = [],
+    uses_r14: bool[>..] = [],
     exception_offset: i32 = 0,
     uncaught: i64 = -1,
     exception_full: i64 = -1,
@@ -275,7 +300,7 @@ fn x64_rex_byte(a: X64Asm&, w: bool, r: u8, x: u8, b: u8) {
     if (r & 8) != 0 { rex |= 4; }
     if (x & 8) != 0 { rex |= 2; }
     if (b & 8) != 0 { rex |= 1; }
-    a.code.push(rex);
+    if rex != 0x40 || r >= 4 || b >= 4 { a.code.push(rex); }
 }
 
 fn x64_modrm_reg(a: X64Asm&, reg: u8, rm: u8) {
@@ -785,6 +810,40 @@ fn x64_cmp_ri(a: X64Asm&, w64: bool, dst: u8, imm: i32) {
     if a.outlining && dst != RSP { a.leaf_instructions.push(X64LeafInstruction { start: start,end: a.code.len, .. }); }
 }
 
+fn x64_cmp_r16_i16(a: X64Asm&, dst: u8, imm: i32) {
+    a.code.push(0x66);
+    x64_rex(a, false, 0, 0, dst);
+    if imm >= -128 && imm <= 127 {
+        a.code.push(0x83);
+        x64_modrm_reg(a, 7, dst);
+        a.code.push(imm as! u8);
+    } else if dst == RAX {
+        a.code.push(0x3D);
+        a.code.push(imm as! u8);
+        a.code.push((imm >> 8) as! u8);
+    } else {
+        a.code.push(0x81);
+        x64_modrm_reg(a, 7, dst);
+        a.code.push(imm as! u8);
+        a.code.push((imm >> 8) as! u8);
+    }
+}
+
+fn x64_cmp_m16_i16(a: X64Asm&, base: u8, disp: i32, imm: i32) {
+    a.code.push(0x66);
+    x64_rex(a, false, 0, 0, base);
+    if imm >= -128 && imm <= 127 {
+        a.code.push(0x83);
+        x64_modrm_disp(a, 7, base, disp);
+        a.code.push(imm as! u8);
+    } else {
+        a.code.push(0x81);
+        x64_modrm_disp(a, 7, base, disp);
+        a.code.push(imm as! u8);
+        a.code.push((imm >> 8) as! u8);
+    }
+}
+
 fn x64_alu_ri(a: X64Asm&, w64: bool, sub: u8, dst: u8, imm: i32) {
     x64_rex(a, w64, 0, 0, dst);
     if imm >= -128 && imm <= 127 {
@@ -1154,10 +1213,99 @@ fn x64_shifted_pos(pos: i64, branches: const X64Branch[:], prefix: const i64[:])
     return pos - prefix[lo];
 }
 
+fn x64_splice_to_cold(a: X64Asm&, entry_lbl: i64, c0: i64, fx0: i64, lbl0: i64) {
+    let c1 = a.code.len;
+    let cold_base = a.cold_code.len;
+    if entry_lbl >= 0 {
+        a.cold_lbl_ids.push(entry_lbl);
+        a.cold_lbl_offs.push(cold_base);
+        a.labels[entry_lbl] = -1;
+    }
+    if c1 > c0 {
+        a.cold_code.append(a.code[c0..c1]);
+    }
+    for l in lbl0..a.labels.len {
+        let lp = a.labels[l];
+        if lp >= c0 && lp <= c1 {
+            a.cold_lbl_ids.push(l);
+            a.cold_lbl_offs.push(cold_base + (lp - c0));
+            a.labels[l] = -1;
+        }
+    }
+    for fi in fx0..a.fixups.len {
+        var fx = a.fixups[fi];
+        if fx.pos >= c0 && fx.pos <= c1 {
+            if fx.kind == 6 || fx.kind == 7 { fx.kind = 0; }
+            fx.pos = cold_base + (fx.pos - c0);
+            a.cold_fixups.push(fx);
+        }
+    }
+    a.code.resize(c0, 0);
+    a.fixups.resize(fx0, X64Fixup {});
+    a.last_push_end = -1;
+    a.last_label_end = -1;
+}
+
+fn x64_flush_cold(a: X64Asm&) {
+    if a.cold_code.len == 0 && a.cold_lbl_ids.len == 0 { return; }
+    let base = a.code.len;
+    a.code.append(a.cold_code);
+    for i in 0..a.cold_lbl_ids.len {
+        a.labels[a.cold_lbl_ids[i]] = base + a.cold_lbl_offs[i];
+    }
+    for i in 0..a.cold_fixups.len {
+        var fx = a.cold_fixups[i];
+        fx.pos += base;
+        a.fixups.push(fx);
+    }
+    a.cold_code.clear();
+    a.cold_fixups.clear();
+    a.cold_lbl_ids.clear();
+    a.cold_lbl_offs.clear();
+}
+
 fn x64_relax_branches(a: X64Asm&, code_start: i64, fixup_start: i64, lbl_start: i64) {
     a.last_push_end = -1;
     let code_end = a.code.len;
     let fx_end = a.fixups.len;
+    // Jump-threading: redirect local jcc/jmp fixups targeting a bare `jmp rel32` to its final local target.
+    let n_lbls = a.labels.len - lbl_start;
+    if n_lbls > 0 && fx_end > fixup_start {
+        var fwd: i64[>..] = [];
+        fwd.resize(n_lbls, -1);
+        for l in lbl_start..a.labels.len {
+            let pos = a.labels[l];
+            if pos < code_start || pos + 5 > code_end || a.code[pos] != 0xE9 { continue; }
+            let want = pos + 1;
+            var lo = fixup_start;
+            var hi = fx_end;
+            while lo < hi {
+                let mid = (lo + hi) >> 1;
+                if a.fixups[mid].pos < want { lo = mid + 1; } else { hi = mid; }
+            }
+            if lo < fx_end && a.fixups[lo].pos == want {
+                let fj = a.fixups[lo];
+                if (fj.kind == 0 || fj.kind == 7) && fj.label >= lbl_start && fj.label != l {
+                    let tpos = a.labels[fj.label];
+                    if tpos >= code_start && tpos <= code_end {
+                        fwd[l - lbl_start] = fj.label;
+                    }
+                }
+            }
+        }
+        for fi in fixup_start..fx_end {
+            let fk = a.fixups[fi].kind;
+            if fk != 6 && fk != 7 { continue; }
+            var cur = a.fixups[fi].label;
+            for _ in 0..4 {
+                if cur < lbl_start { break; }
+                let nxt = fwd[cur - lbl_start];
+                if nxt < 0 || nxt == cur { break; }
+                cur = nxt;
+            }
+            a.fixups[fi].label = cur;
+        }
+    }
     a.branches.clear();
     for fi in fixup_start..fx_end {
         let fx = a.fixups[fi];
@@ -1472,6 +1620,47 @@ fn x64_add_v128_rodata(a: X64Asm&, lo: u64, hi: u64) -> i64 {
     binary::write_u64le(a.rodata, lo);
     binary::write_u64le(a.rodata, hi);
     return off;
+}
+
+fn x64_add_u64_rodata(a: X64Asm&, val: u64) -> i64 {
+    let n = a.f64_ro_vals.len;
+    for i in 0..n {
+        if a.f64_ro_vals[i] == val { return a.f64_ro_offs[i]; }
+    }
+    while (a.rodata.len & 7) != 0 { a.rodata.push(0); }
+    let off = a.rodata.len;
+    binary::write_u64le(a.rodata, val);
+    if n < 256 {
+        a.f64_ro_vals.push(val);
+        a.f64_ro_offs.push(off);
+    }
+    return off;
+}
+
+fn x64_movsd_rip(a: X64Asm&, dst: u8, ro_off: i64) {
+    a.code.push(0xF2);
+    x64_rex(a, false, dst, 0, 0);
+    a.code.push(0x0F); a.code.push(0x10);
+    a.code.push(((dst & 7) << 3) | 5);
+    a.fixups.push(X64Fixup { pos: a.code.len, label: ro_off, kind: 2 });
+    binary::write_i32le(a.code, 0);
+}
+
+fn x64_movss_rip(a: X64Asm&, dst: u8, ro_off: i64) {
+    a.code.push(0xF3);
+    x64_rex(a, false, dst, 0, 0);
+    a.code.push(0x0F); a.code.push(0x10);
+    a.code.push(((dst & 7) << 3) | 5);
+    a.fixups.push(X64Fixup { pos: a.code.len, label: ro_off, kind: 2 });
+    binary::write_i32le(a.code, 0);
+}
+
+fn x64_ucomiss_rip(a: X64Asm&, dst: u8, ro_off: i64) {
+    x64_rex(a, false, dst, 0, 0);
+    a.code.push(0x0F); a.code.push(0x2E);
+    a.code.push(((dst & 7) << 3) | 5);
+    a.fixups.push(X64Fixup { pos: a.code.len, label: ro_off, kind: 2 });
+    binary::write_i32le(a.code, 0);
 }
 
 fn x64_ucomiss(a: X64Asm&, lhs: u8, rhs: u8) {

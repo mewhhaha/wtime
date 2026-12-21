@@ -183,6 +183,8 @@ struct FunctionBodyRec {
     maximum_nesting: i64 = 0,
     // Codegen needs a saved block height if a taken edge discards operands.
     needs_stack_restore: bool = false,
+    // Set if an explicit `return` executes with extra operands below the results.
+    has_deep_return: bool = false,
 }
 
 struct BranchHintRec {

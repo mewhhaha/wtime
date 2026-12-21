@@ -12,6 +12,7 @@ import aot.table_refs;
 // Tables use a single mapping independent of linear memory. Null is zero,
 // and function references hold a module index plus one, never a code address.
 let TABLE_BASE: i32 = 120;
+let FAST_DISP_SLOT: i32 = 960;
 
 // A length array precedes the reserved slot ranges. No pointer in this
 // mapping depends on its address, so worker snapshots can relocate it.
@@ -211,4 +212,155 @@ fn x64_dispatch(a: X64Asm&, m: const wdec::Module&, ty: u32, labels: const i64[:
         x64_jcc(a, CC_E, labels[i]);
     }
     x64_jmp(a, trap);
+}
+
+// Fast-ABI indirect dispatcher for table 0 (<= 5 scalar args, <= 4 v128 args).
+// Caller stores table-0 index at [R15 + FAST_DISP_SLOT] before `call` (0x11) or `jmp` (0x13)
+// to fast_dispatch[ty], with scalar args in VS_FAST_ARGS[0..ns-1] and v128 args in XMM0..XMM(nv-1).
+// Jumps straight to fast_lbl[f] (or an RBP-framed adapter), returning directly to caller.
+fn x64_emit_fast_dispatch(
+    a: X64Asm&,
+    m: const wdec::Module&,
+    ty: u32,
+    func_lbls: const i64[:],
+    fast_lbls: const i64[:],
+    traps: X64Traps,
+) {
+    let table0 = m.tables[0].ty;
+    let fn_ty = m.subtypes[ty];
+    var res_slots: i64 = 0;
+    for ri in 0..fn_ty.len2 {
+        res_slots += if m.val_types[fn_ty.start2 + ri].kind == wtype::ValKind.V128 { 2 } else { 1 };
+    }
+    let fast_ret_kind: u8 = if fn_ty.len2 == 0 { 1 }
+        else if fn_ty.len2 == 2 { 4 }
+        else if res_slots == 1 { 2 }
+        else { 3 };
+
+    x64_push(a, RAX);
+    x64_push(a, RCX);
+    x64_push(a, RDX);
+    x64_mov_rm(a, true, RAX, R15, FAST_DISP_SLOT); // table-0 index
+    if table0.index_type == wtype::IndexType.I32 { x64_mov_rr(a, false, RAX, RAX); }
+    x64_mov_rm(a, true, RDX, R15, TABLE_BASE);
+    x64_alu_rm(a, true, 0x3B, RAX, RDX, 0); // cmp rax, [rdx + 0] (table 0 len)
+    x64_jcc(a, CC_AE, traps.table_bounds);
+    let t0_off = table_offset(m, 0);
+    // Load 1-based function reference: mov rax, [rdx + rax*8 + t0_off]
+    x64_rex(a, true, RAX, RAX, RDX);
+    a.code.push(0x8B);
+    x64_modrm_sib_disp(a, RAX, RDX, RAX, t0_off as! i32, 3);
+
+    var matches: i64[>..] = [];
+    var target_lbls: i64[>..] = [];
+    var adapt_fidx: i64[>..] = [];
+    var adapt_lbls: i64[>..] = [];
+    for _, i in func_lbls {
+        let tid, ok = wdec::mod_func_type_idx(m, i as u32);
+        if ok && wval::defined_subtype(m, 0, tid, 0, ty) {
+            matches.push(i);
+            if i < fast_lbls.len && fast_lbls[i] >= 0 {
+                target_lbls.push(fast_lbls[i]);
+            } else {
+                let albl = x64_new_label(a);
+                target_lbls.push(albl);
+                adapt_fidx.push(i);
+                adapt_lbls.push(albl);
+            }
+        }
+    }
+    if matches.len == 0 {
+        x64_jmp(a, traps.bad_call);
+        return;
+    }
+    var used_table = false;
+    if matches.len >= 24 {
+        let first = matches[0];
+        let span = matches[matches.len - 1] - first + 1;
+        if span <= matches.len * 16 {
+            used_table = true;
+            var targets: i64[>..] = [];
+            targets.resize(span, traps.bad_call);
+            for k in 0..matches.len { targets[matches[k] - first] = target_lbls[k]; }
+            let tbl_lbl = x64_new_label(a);
+            x64_sub_ri(a, true, RAX, (first + 1) as! i32);
+            x64_cmp_ri(a, true, RAX, span as! i32);
+            x64_jcc(a, CC_AE, traps.bad_call);
+            x64_mov_rr(a, false, RAX, RAX);
+            x64_lea_rip(a, RCX, 0, tbl_lbl);
+            a.code.append([0x48, 0x8D, 0x0C, 0x81]); // lea rcx, [rcx + rax*4]
+            a.code.append([0x48, 0x63, 0x11]);       // movsxd rdx, dword [rcx]
+            x64_add_rr(a, true, RCX, RDX);
+            x64_mov_mr(a, true, R15, FAST_DISP_SLOT, RCX);
+            x64_pop(a, RDX);
+            x64_pop(a, RCX);
+            x64_pop(a, RAX);
+            x64_rex(a, false, 0, 0, R15);
+            a.code.push(0xFF);
+            x64_modrm_disp(a, 4, R15, FAST_DISP_SLOT); // jmp qword [r15 + FAST_DISP_SLOT]
+            x64_bind(a, tbl_lbl);
+            for t in targets {
+                a.fixups.push(X64Fixup { pos: a.code.len, label: t, kind: 4 });
+                binary::write_i32le(a.code, 0);
+            }
+        }
+    }
+    if !used_table {
+        let go_lbl = x64_new_label(a);
+        for k in 0..matches.len {
+            let next_cmp = x64_new_label(a);
+            x64_cmp_ri(a, true, RAX, (matches[k] + 1) as! i32);
+            x64_jcc(a, CC_NE, next_cmp);
+            x64_lea_rip(a, RCX, 0, target_lbls[k]);
+            x64_jmp(a, go_lbl);
+            x64_bind(a, next_cmp);
+        }
+        x64_jmp(a, traps.bad_call);
+        x64_bind(a, go_lbl);
+        x64_mov_mr(a, true, R15, FAST_DISP_SLOT, RCX);
+        x64_pop(a, RDX);
+        x64_pop(a, RCX);
+        x64_pop(a, RAX);
+        x64_rex(a, false, 0, 0, R15);
+        a.code.push(0xFF);
+        x64_modrm_disp(a, 4, R15, FAST_DISP_SLOT); // jmp qword [r15 + FAST_DISP_SLOT]
+    }
+    // Emit RBP-framed fast-to-stack adapters for any matching functions without fast_lbl (e.g. tail-callers).
+    for k in 0..adapt_fidx.len {
+        x64_bind(a, adapt_lbls[k]);
+        x64_push(a, RBP);
+        x64_mov_rr(a, true, RBP, RSP);
+        var si: i64 = 0;
+        var vi: i64 = 0;
+        for pi in 0..fn_ty.len1 {
+            if m.val_types[fn_ty.start1 + pi].kind == wtype::ValKind.V128 {
+                x64_sub_ri(a, true, RSP, 16);
+                x64_movdqu_mr(a, RSP, 0, vi as! u8);
+                vi += 1;
+            } else {
+                x64_push(a, VS_FAST_ARGS[si]);
+                si += 1;
+            }
+        }
+        x64_call(a, func_lbls[adapt_fidx[k]]);
+        if a.exceptions {
+            let ok = x64_new_label(a);
+            x64_test_rr(a, false, R11, R11);
+            x64_jcc(a, CC_E, ok);
+            a.code.push(0xc9); // leave
+            x64_ret(a);
+            x64_bind(a, ok);
+        }
+        if fast_ret_kind == 2 {
+            x64_pop(a, RAX);
+            if fn_ty.len2 == 1 && m.val_types[fn_ty.start2].kind == wtype::ValKind.I32 {
+                x64_mov_rr(a, false, RAX, RAX);
+            }
+        }
+        else if fast_ret_kind == 3 { x64_movdqu_rm(a, 0, RSP, 0); x64_add_ri(a, true, RSP, 16); }
+        else if fast_ret_kind == 4 { x64_pop(a, RDX); x64_pop(a, RAX); }
+        a.code.push(0xc9); // leave
+        if a.exceptions { x64_xor_rr(a, false, R11, R11); }
+        x64_ret(a);
+    }
 }

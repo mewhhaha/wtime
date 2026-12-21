@@ -55,6 +55,7 @@ root struct FastValCtx {
     fn_fast_sig: u64[>..] = [],
     sig_tags: u8[>..] = [],
     needs_stack_restore: bool = false,
+    has_deep_return: bool = false,
     saw_tail: bool = false,
     stack_peak: i64 = 0,
     maximum_nesting: i64 = 1,
@@ -761,6 +762,7 @@ fn sv_validate_body(
     ctx.locals.clear();
     ctx.blk_types.clear();
     ctx.needs_stack_restore = false;
+    ctx.has_deep_return = false;
     ctx.saw_tail = false;
     ctx.stack_peak = 0;
     ctx.maximum_nesting = 1;
@@ -1205,6 +1207,7 @@ fn sv_validate_body(
                         return SV_FALLBACK;
                     }
                 }
+                if vsp > 0 { ctx.has_deep_return = true; }
                 vsp = cur_h;
                 cur_unreach = true;
                 ctx.ctrls[csp - 1].unreach = true;

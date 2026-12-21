@@ -216,6 +216,7 @@ fn x64_aot_worker(slot: i64, total_slots: i64, input: const u8[:], tag: i64, out
     let live_funcs = input[split..input.len - 4];
     let grow_guards = (tag & 1) != 0;
     let library = (tag & 0x20) != 0;
+    let implicit_guards = (tag & 0x80) != 0;
     let feats = wtype::features_all_phase3_core();
     let lims = wtype::limits_default();
     var m = wdec::Module {};
@@ -225,7 +226,7 @@ fn x64_aot_worker(slot: i64, total_slots: i64, input: const u8[:], tag: i64, out
         return true;
     }
 
-    var local_a = X64Asm { isa: ((tag & 31) >> 1) as i32, small: (tag & 0x40) != 0, streaming: true, native_program: !library, .. };
+    var local_a = X64Asm { isa: ((tag & 31) >> 1) as i32, small: (tag & 0x40) != 0, streaming: true, native_program: !library, implicit_guards: implicit_guards, .. };
     if library { local_a.profile_base = 24; }
     var vectors: u32[>..] = [];
     let scalar_end = segment_base(local_a, m) + ((m.elements.len + m.data.len) as u32);
@@ -327,6 +328,7 @@ fn x64_aot_worker(slot: i64, total_slots: i64, input: const u8[:], tag: i64, out
                 return true;
             }
             m.bodies[bi].needs_stack_restore = ctx.needs_stack_restore;
+            m.bodies[bi].has_deep_return = ctx.has_deep_return;
             m.bodies[bi].maximum_nesting = ctx.maximum_nesting;
             m.bodies[bi].stack_peak = ctx.stack_peak;
             if live_funcs[bi] == 0 { continue; }
@@ -362,6 +364,7 @@ fn x64_aot_worker(slot: i64, total_slots: i64, input: const u8[:], tag: i64, out
             if !wtype::err_is_ok(checked) { out.push(0); return true; }
             for ip in state.vector_ops { m.insns[ip].aux = 1; }
             m.bodies[bi].needs_stack_restore = state.needs_stack_restore;
+            m.bodies[bi].has_deep_return = state.has_deep_return;
             m.bodies[bi].maximum_nesting = state.current.maximum_nesting;
             m.bodies[bi].stack_peak = state.current.stack_peak;
             chunk_locals += tmp_locs;
@@ -536,8 +539,13 @@ fn try_compile_x64_parallel(
         if m_out.memories[0].limits.min > mp { mp = m_out.memories[0].limits.min; }
         if (mp << sh) >= 67108864 { lazy_sparse = true; }
     }
-    let grow_guards = (guards || lazy_sparse) && !precommit_host;
-    let tag = (if options.small { 0x40 } else { 0 }) | (if options.cdylib { 0x20 } else { 0 }) | ((isa as i64) << 1) | (if grow_guards { 1 } else { 0 });
+    let implicit_guards = !options.cdylib && !options.spectre && !sparse_host
+        && m_out.imported_memories == 0 && m_out.memories.len > 0
+        && !m_out.memories[0].shared
+        && m_out.memories[0].index_type == wtype::IndexType.I32
+        && m_out.memories[0].page_size_log2 == 16;
+    let grow_guards = (guards || lazy_sparse || implicit_guards) && !precommit_host;
+    let tag = (if implicit_guards { 0x80 } else { 0 }) | (if options.small { 0x40 } else { 0 }) | (if options.cdylib { 0x20 } else { 0 }) | ((isa as i64) << 1) | (if grow_guards { 1 } else { 0 });
 
     // Scan once, after resolving the requested initializer. Each worker
     // receives the same reachability map and still validates its dead bodies.

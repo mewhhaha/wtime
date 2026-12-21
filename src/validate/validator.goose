@@ -40,6 +40,8 @@ root struct ValState {
     vector_ops: i64[>..] = [],
     needs_stack_restore: bool = false,
     restore_bodies: i64[>..] = [],
+    has_deep_return: bool = false,
+    deep_ret_bodies: i64[>..] = [],
     record_roots: bool = false,
     native_boxes: bool = false,
     fuel_points: bool = false,
@@ -1126,6 +1128,7 @@ fn begin_body(
 
     st.current = FunctionBounds {};
     st.needs_stack_restore = false;
+    st.has_deep_return = false;
     st.stack.clear();
     st.ctrls.clear();
     st.block_types.clear();
@@ -1786,6 +1789,7 @@ fn validate_body_ops(m: const wdec::Module&, features: const wtype::FeatureSet&,
             let root_cf = st.ctrls[0];
             let ep = pop_block_types(m, st, root_cf.results_start, root_cf.results_len);
             if !wtype::err_is_ok(ep) { return ep; }
+            if st.stack.len > 0 { st.has_deep_return = true; }
             set_unreachable(st);
         } else if op == 0x08 {
             // throw
@@ -1815,6 +1819,7 @@ fn validate_body_ops(m: const wdec::Module&, features: const wtype::FeatureSet&,
             if op == 0x12 {
                 let er = check_tail_results(m, st, cft);
                 if !wtype::err_is_ok(er) { return er; }
+                if st.stack.len > 0 { st.has_deep_return = true; }
                 set_unreachable(st);
             } else {
                 let er = push_pool_types(m, st, cft.start2, cft.len2, max_stack);
@@ -1841,6 +1846,7 @@ fn validate_body_ops(m: const wdec::Module&, features: const wtype::FeatureSet&,
             if op == 0x13 {
                 let er = check_tail_results(m, st, cft);
                 if !wtype::err_is_ok(er) { return er; }
+                if st.stack.len > 0 { st.has_deep_return = true; }
                 set_unreachable(st);
             } else {
                 let er = push_pool_types(m, st, cft.start2, cft.len2, max_stack);
@@ -2626,6 +2632,7 @@ fn validate_for_codegen(m: wdec::Module&, features: const wtype::FeatureSet&, li
         m.root_maps.append(st.root_maps);
         m.root_words.append(st.root_words);
         for bi in st.restore_bodies { m.bodies[bi].needs_stack_restore = true; }
+        for bi in st.deep_ret_bodies { m.bodies[bi].has_deep_return = true; }
         for ip in st.vector_ops { m.insns[ip].aux = 1; }
         retain_bounds(m,st.bounds);
     }
@@ -2750,6 +2757,7 @@ fn validate_active(m: const wdec::Module&, features: const wtype::FeatureSet&, l
             let eb = validate_function_body(m, features, limits, bi, st);
             if !wtype::err_is_ok(eb) { return eb; }
             if st.record_codegen && st.needs_stack_restore { st.restore_bodies.push(bi); }
+            if st.record_codegen && st.has_deep_return { st.deep_ret_bodies.push(bi); }
             if st.collect_bounds { st.bounds.push(st.current); }
         }
     } else {
@@ -2758,6 +2766,7 @@ fn validate_active(m: const wdec::Module&, features: const wtype::FeatureSet&, l
             let eb = validate_function_body(m, features, limits, bi, st);
             if !wtype::err_is_ok(eb) { return eb; }
             if st.record_codegen && st.needs_stack_restore { st.restore_bodies.push(bi); }
+            if st.record_codegen && st.has_deep_return { st.deep_ret_bodies.push(bi); }
             if st.collect_bounds { st.bounds.push(st.current); }
         }
     }

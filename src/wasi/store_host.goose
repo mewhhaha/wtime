@@ -43,8 +43,18 @@ fn native_start(m: const wdec::Module&, meta: const waot::StoreMeta&, code: cons
         error.append("cannot bind shared memory import");
         return 1;
     }
-    let invalid = map_memories(m,meta,s,frame,begin,bounds,memories,indices);
+    // A one-shot command owns this mapping until native_instance returns.
+    // Stay within the existing mirrored memory cap even on memory.grow.
+    var direct = false;
+    if lane.group == 0 && indices.len == 0 && m.memories.len == 1 && s.mems.len == 0 &&
+       !meta.gc && !meta.continuations && s.private_key == 0 && wrt::view_io(15,0,0,0) > 0 {
+        let mt = m.memories[0];
+        direct = !mt.shared && mt.index_type == wtype::IndexType.I32 && mt.page_size_log2 == 16 &&
+                 mt.limits.has_max && mt.limits.max <= (STORE_MIRROR_MAX>>16);
+    }
+    let invalid = map_memories(m,meta,s,frame,begin,bounds,memories,indices,null,direct);
     if invalid.len != 0 { error.append(invalid); return 1; }
+    if direct { s.mems[0].view_base = memories[0].base; }
     for ex in m.exports {
         if ex.kind == wtype::ExternalKind.Memory && wdec::mod_slice(m,ex.name) == "memory" {
             s.wasi_memory = indices[ex.index];
@@ -200,6 +210,9 @@ fn native_instance(m: const wdec::Module&, meta: const waot::StoreMeta&, code: c
     release_fibers(fibers);
     if frame.len >= CTX { release_exceptions(frame[native_frame_padding(frame)..]); }
     if heap > 0 { release_native_heap(null,heap); }
+    if lane.group == 0 && memories.len == 1 && s.mems[0].view_base == memories[0].base {
+        s.mems[0].view_base = 0;
+    }
     release_memories(memories);
     return status;
 }

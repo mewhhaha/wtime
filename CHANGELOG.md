@@ -4,6 +4,35 @@ All notable changes to `wtime` are documented in this file.
 
 ## Unreleased
 
+## [0.18.19] - 2026-12-21
+
+### Performance
+
+- Add a 2-pass decoded-Wasm small-function inliner (`x64_inline.goose`) for
+  standalone x86-64 AOT modules before interprocedural analysis and DCE.
+- Free `R13`/`R14` for local pinning in standalone x64 modules (storing memory-0
+  length and globals in `R15` slots), add exact backward-liveness volatile GP
+  pinning (`RDI`, `R10`, `RSI`, `R11`) alongside 5 callee-saved GP registers,
+  and track fast-ABI `i32` parameter and return zero-extension end to end.
+- Outline cold throwing `if` blocks, `stack-to-fast` trampolines, and `unwind`
+  handlers into a module-wide cold code section; add per-function jump
+  threading, iterative binary-search/jump-table switch-chain dispatch (including
+  inside `try_table`-bearing functions), and frameless unwinding for throwing
+  functions with clean stack height (`x64_throws_at_clean_rsp`).
+- Fuse `(x >> 48|32) cmp imm` checks into BMI2 `rorx` + 16/32-bit `cmp` (or
+  direct `[rbp+disp]` 16/32-bit `cmp`), elide `i32.wrap_i64` before constant
+  comparisons and ALU ops, zero-extend 32-bit `global.get` and `i64.shr_u >= 32`,
+  and speed up memory-0 `memory.copy`/`memory.fill`.
+- Enable direct bounded linear-memory mappings for single-memory one-shot native
+  WASI commands.
+
+### Correctness
+
+- Reload caller-saved pinned locals before checking call exceptions in x64
+  `try_table` frames, keep live locals flushed across fused conditional traps,
+  and add x64 regression coverage for fused `if` locals, cold-call argument
+  preservation, and post-growth WASI memory writes.
+
 ## [0.18.18] - 2026-12-21
 
 ### Performance
