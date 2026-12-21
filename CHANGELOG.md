@@ -4,6 +4,29 @@ All notable changes to `wtime` are documented in this file.
 
 ## Unreleased
 
+## [0.18.27] - 2026-12-21
+
+### Performance
+
+- Propagate unsigned value upper bounds (`ubound`) on x86-64 through narrow
+  loads, bitwise operations, shifts, and casts; elide provably in-bounds
+  memory64 checks within `min_mem0_bytes`/`MEM64_GUARD_TAIL` and fold scaled
+  table lookups into `[R12 + idx*(1<<scale) + disp32]` SIB loads
+  ([#46](https://github.com/mewhhaha/wtime/pull/46)).
+- Eliminate redundant `and` masks when `vs_bit_cover(ubound)` already fits the
+  mask and lower `& 0xFF` / `& 0xFFFF` masks to `movzx r32, r8/r16/m8/m16`.
+- Defer `i64x2` scalar-pair slice descriptors (`vpair`) in GP registers across
+  cold-outlined trapping `if` guards and consume `extract_lane` without XMM
+  round-trips, materializing cleanly before control flow, calls, SIMD ops, and
+  dynamic `memory.copy`/`memory.fill`.
+
+### Testing
+
+- Add `check_ubound_sib_movzx_and_vpair` to `scripts/check_x64_opt_regressions.py`
+  covering scales 1/2/4/8, near-page-end OOB traps, non-power-of-two bit-cover
+  preservation, deferred `vpair` across cold 3-arg panic traps, shifts, calls,
+  `block`/`br`, and dynamic `memory.fill`/`memory.copy`.
+
 ## [0.18.26] - 2026-12-21
 
 ### Performance
