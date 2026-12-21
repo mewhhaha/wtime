@@ -4,6 +4,23 @@ All notable changes to `wtime` are documented in this file.
 
 ## Unreleased
 
+## [0.18.28] - 2026-12-21
+
+### Fixed
+
+- Use width-sensitive 64-bit immediate zero checks for `alu_noop` and fused
+  zero-immediate branch tests in `src/aot/x64_vreg.goose` so 64-bit immediates
+  with zero low 32 bits and nonzero high 32 bits never preserve stale `ubound`
+  metadata across `i64.add`/`sub`/`or`/`xor`
+  ([#47](https://github.com/mewhhaha/wtime/pull/47)).
+
+### Testing
+
+- Add `high-imm-alu-noop` regressions to `scripts/check_x64_opt_regressions.py`
+  covering `i64.add`/`sub`/`or`/`xor` with `0x100000000` in both operand orders,
+  downstream `i64.and` preservation, fused branch checks, and memory64 OOB
+  traps with and without `--guard-pages`.
+
 ## [0.18.27] - 2026-12-21
 
 ### Performance
