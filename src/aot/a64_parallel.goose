@@ -41,45 +41,6 @@ fn a64_patch_word_local(a: A64Asm&, fx: A64Fixup, target: i64) -> bool {
     return true;
 }
 
-// Emit local trap trampolines for all traps referenced since the last island so
-// every imm19 conditional branch stays well within ±1 MiB even in huge modules.
-fn a64_emit_trap_island(
-    a: A64Asm&,
-    local_traps: i64[20]&,
-    local_mem_trap: i64&,
-    global_traps: const i64[:],
-    global_mem_trap: i64,
-    fixup_start: i64,
-    mid_chunk: bool,
-) {
-    var used_trap: u32 = 0;
-    var used_mem = false;
-    for fi in fixup_start..a.fixups.len {
-        let lbl = a.fixups[fi].label;
-        if lbl == local_mem_trap { used_mem = true; continue; }
-        for ti in 0..20 {
-            if lbl == local_traps[ti] { used_trap |= (1 as u32) << (ti as u32); break; }
-        }
-    }
-    if used_trap == 0 && !used_mem { return; }
-    var skip: i64 = -1;
-    if mid_chunk {
-        skip = a64_new_label(a);
-        a64_b(a, skip);
-    }
-    for ti in 0..20 {
-        if ((used_trap >> (ti as u32)) & 1) != 0 {
-            a64_bind(a, local_traps[ti]);
-            a64_b(a, global_traps[ti]);
-        }
-    }
-    if used_mem {
-        a64_bind(a, local_mem_trap);
-        a64_b(a, global_mem_trap);
-    }
-    if skip >= 0 { a64_bind(a, skip); }
-}
-
 // Worker routine: validate, decode body-by-body, compile AArch64 for all bodies
 // assigned to `slot`, patch all intra-chunk fixups, and serialize the chunk.
 fn a64_aot_worker(slot: i64, total_slots: i64, input: const u8[:], tag: i64, out: u8[>..]&) -> bool {
@@ -180,30 +141,14 @@ fn a64_aot_worker(slot: i64, total_slots: i64, input: const u8[:], tag: i64, out
     var dispatch: i64[>..] = [];
     for _ in 0..m.subtypes.len { dispatch.push(a64_new_label(local_a)); }
 
-    // Allocate local trap labels redirected through per-chunk trap islands,
-    // except under --compress where uniform `b.inv +8; b global_trap` makes
-    // ARM64 BCJ collapse every trap branch across the entire binary.
-    var local_traps: i64[20] = [0; 20];
-    var local_mem_trap: i64 = global_mem_trap;
-    if compress {
-        for ti in 0..20 {
-            local_traps[ti] = global_traps[ti];
-            local_a.traps[ti] = global_traps[ti];
-        }
-        local_a.memory_trap = global_mem_trap;
-        local_a.long_traps_end = global_mem_trap + 1;
-    } else {
-        for ti in 0..20 {
-            let l = a64_new_label(local_a);
-            local_traps[ti] = l;
-            local_a.traps[ti] = l;
-        }
-        local_mem_trap = a64_new_label(local_a);
-        local_a.memory_trap = local_mem_trap;
+    // Always emit traps via long `b.inv +8; b global_trap` (±128 MiB) so every
+    // compiled body is self-contained and relocatable into canonical `0..nb-1`
+    // order, guaranteeing bit-exact identical output for any `--jobs` / core count.
+    for ti in 0..20 {
+        local_a.traps[ti] = global_traps[ti];
     }
-
-    var island_word_start: i64 = 0;
-    var island_fixup_start: i64 = 0;
+    local_a.memory_trap = global_mem_trap;
+    local_a.long_traps_end = global_mem_trap + 1;
 
     var tail_dispatch: i64 = -1;
     var ignored_dbg = GuestDebug {};
@@ -211,8 +156,15 @@ fn a64_aot_worker(slot: i64, total_slots: i64, input: const u8[:], tag: i64, out
     var chunk_locals: i64 = 0;
     var chunk_insns: i64 = 0;
     var body_ids: u32[>..] = [];
-    var body_fn_w: u32[>..] = [];
-    var body_fast_w: u32[>..] = [];
+    var body_w_start: u32[>..] = [];
+    var body_w_len: u32[>..] = [];
+    var body_fn_rel: u32[>..] = [];
+    var body_fast_rel: u32[>..] = [];
+    var body_fx_start: u32[>..] = [];
+    var body_fx_len: u32[>..] = [];
+    var ext_widx: u32[>..] = [];
+    var ext_sym: u32[>..] = [];
+    var ext_kind: u32[>..] = [];
 
     for bi in 0..nb {
         if (owner[bi] as i64) != slot { continue; }
@@ -292,84 +244,80 @@ fn a64_aot_worker(slot: i64, total_slots: i64, input: const u8[:], tag: i64, out
             }
         }
         let _ = x64_scalarize_body(m, bi);
+        let w0 = local_a.words.len;
+        let fx_begin = local_a.fixups.len;
         let ce = a64_compile_one_body(local_a, m, bi, func_lbls, fast_lbls, guard_funcs,
             dispatch, tail_dispatch, copy_sym, fill_sym, 0, true, library, small,
             ignored_dbg, false, empty_pgo, null);
-        if !wtype::err_is_ok(ce) { out.push(0); return true; }
+        if !wtype::err_is_ok(ce) || local_a.rodata.len != 0 || local_a.ro_refs.len != 0 {
+            out.push(0);
+            return true;
+        }
+        let wlen = local_a.words.len - w0;
         let fidx = (m.imported_funcs as i64) + bi;
-        body_ids.push(bi as u32);
-        body_fn_w.push(local_a.labels[func_lbls[fidx]] as u32);
+        let fn_rel = (local_a.labels[func_lbls[fidx]] - w0) as u32;
         let fl = fast_lbls[fidx];
-        body_fast_w.push(if fl >= 0 { local_a.labels[fl] as u32 } else { 0xFFFFFFFF });
-
-        if !compress && local_a.words.len - island_word_start > 196608 {
-            a64_emit_trap_island(local_a, local_traps, local_mem_trap, global_traps, global_mem_trap, island_fixup_start, true);
-            island_word_start = local_a.words.len;
-            island_fixup_start = local_a.fixups.len;
-            for ti in 0..20 {
-                let l = a64_new_label(local_a);
-                local_traps[ti] = l;
-                local_a.traps[ti] = l;
+        let fast_rel = if fl >= 0 { (local_a.labels[fl] - w0) as u32 } else { 0xFFFFFFFF };
+        // Patch intra-body fixups immediately (PC-relative, shift-invariant); export cross-body B/BL
+        // fixups relative to `w0` so bodies can be reassembled in canonical `0..nb-1` order!
+        let ext_start = ext_widx.len as u32;
+        for fi in fx_begin..local_a.fixups.len {
+            let fx = local_a.fixups[fi];
+            let target = local_a.labels[fx.label];
+            if target >= w0 {
+                if !a64_patch_word_local(local_a, fx, target) {
+                    out.push(0);
+                    return true;
+                }
+            } else {
+                if fx.kind >= 2 {
+                    out.push(0);
+                    return true;
+                }
+                ext_widx.push((fx.word_idx - w0) as u32);
+                ext_sym.push(fx.label as u32);
+                ext_kind.push(fx.kind as u32);
             }
-            local_mem_trap = a64_new_label(local_a);
-            local_a.memory_trap = local_mem_trap;
         }
+        local_a.fixups.resize(fx_begin, A64Fixup {});
+        // Clear func/fast label bindings so subsequent bodies in this worker never patch cross-body locally.
+        local_a.labels[func_lbls[fidx]] = -1;
+        if fl >= 0 { local_a.labels[fl] = -1; }
+
+        body_ids.push(bi as u32);
+        body_w_start.push(w0 as u32);
+        body_w_len.push(wlen as u32);
+        body_fn_rel.push(fn_rel);
+        body_fast_rel.push(fast_rel);
+        body_fx_start.push(ext_start);
+        body_fx_len.push((ext_widx.len as u32) - ext_start);
     }
 
-    if !compress {
-        a64_emit_trap_island(local_a, local_traps, local_mem_trap, global_traps, global_mem_trap, island_fixup_start, false);
-    }
-
-    // Patch all intra-chunk fixups; export remaining cross-chunk B/BL fixups.
-    var ext_widx: u32[>..] = [];
-    var ext_sym: u32[>..] = [];
-    var ext_kind: u32[>..] = [];
-    for fx in local_a.fixups {
-        let target = local_a.labels[fx.label];
-        if target >= 0 {
-            if !a64_patch_word_local(local_a, fx, target) {
-                out.push(0);
-                return true;
-            }
-        } else {
-            if fx.kind >= 2 {
-                // Cross-chunk imm19 is not allowed (traps must go via local island).
-                out.push(0);
-                return true;
-            }
-            ext_widx.push(fx.word_idx as u32);
-            ext_sym.push(fx.label as u32);
-            ext_kind.push(fx.kind as u32);
-        }
-    }
-
-    // Serialize chunk (41B header).
+    // Serialize chunk (41B header; per-body 28B records for canonical-order merge).
     out.push(1);
     binary::write_u64le(out, chunk_locals as u64);
     binary::write_u64le(out, chunk_insns as u64);
     binary::write_u32le(out, 0);
     binary::write_u32le(out, body_ids.len as u32);
     binary::write_u32le(out, local_a.words.len as u32);
-    binary::write_u32le(out, local_a.rodata.len as u32);
+    binary::write_u32le(out, 0);
     binary::write_u32le(out, ext_widx.len as u32);
-    let nrorefs = local_a.ro_refs.len / 2;
-    binary::write_u32le(out, nrorefs as u32);
+    binary::write_u32le(out, 0);
     for i in 0..body_ids.len {
         binary::write_u32le(out, body_ids[i]);
-        binary::write_u32le(out, body_fn_w[i]);
-        binary::write_u32le(out, body_fast_w[i]);
+        binary::write_u32le(out, body_w_start[i]);
+        binary::write_u32le(out, body_w_len[i]);
+        binary::write_u32le(out, body_fn_rel[i]);
+        binary::write_u32le(out, body_fast_rel[i]);
+        binary::write_u32le(out, body_fx_start[i]);
+        binary::write_u32le(out, body_fx_len[i]);
     }
     for i in 0..ext_widx.len {
         binary::write_u32le(out, ext_widx[i]);
         binary::write_u32le(out, ext_sym[i]);
         binary::write_u32le(out, ext_kind[i]);
     }
-    for i in 0..nrorefs {
-        binary::write_u32le(out, local_a.ro_refs[i * 2] as u32);
-        binary::write_u32le(out, local_a.ro_refs[i * 2 + 1] as u32);
-    }
     for w in local_a.words { binary::write_u32le(out, w); }
-    out.append(local_a.rodata);
     if library { binary::write_u64le(out, (initial_work - state.type_work_left) as u64); }
     return true;
 }

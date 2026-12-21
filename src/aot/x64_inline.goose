@@ -410,7 +410,7 @@ fn x64_inline_module(m: const wdec::Module&, out: wdec::Module&, cdylib: bool = 
                     let cand_nest = cur_nest + (if ci.need_wrap { 1 } else { 0 }) + callee.maximum_nesting;
                     if cand_nest > new_max_nest { new_max_nest = cand_nest; }
                     new_stack_peak += callee.stack_peak + cty.len1 + 2;
-                    if callee.needs_stack_restore || (ci.need_wrap && callee.has_deep_return) {
+                    if callee.needs_stack_restore || ci.need_wrap {
                         new_restore = true;
                     }
                     inlined_here = true;

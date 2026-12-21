@@ -472,6 +472,24 @@ def check_ecs_and_dce_and_compress(aot: str, conf: str, cli: str, tmp: Path) -> 
     if qemu_a64:
         run([qemu_a64, str(plain_a64)], expect=want_exit)
         run([qemu_a64, str(comp_a64)], expect=want_exit)
+        # 5. AArch64 fused comparison peepholes must not treat unary i64.eqz (0x50) as a binary compare.
+        eqz_wasm = encode(conf, tmp, "a64_i64_eqz", """(module
+          (func $check (param $a i64) (param $b i64) (result i32)
+            (local $s i32) (local $i i32)
+            (loop $lp
+              (local.set $s (i32.add (local.get $s) (i64.eqz (local.get $a))))
+              (local.set $s (i32.add (local.get $s) (i64.eqz (local.get $b))))
+              (if (i64.eqz (local.get $b)) (then (local.set $s (i32.add (local.get $s) (i32.const 10)))))
+              (local.set $i (i32.add (local.get $i) (i32.const 1)))
+              (br_if $lp (i32.lt_u (local.get $i) (i32.const 3))))
+            (local.get $s))
+          (func (export "_start")
+            (if (i32.ne (call $check (i64.const 5) (i64.const 0)) (i32.const 33)) (then (unreachable)))
+            (if (i32.ne (call $check (i64.const 0) (i64.const 9)) (i32.const 3)) (then (unreachable)))))""")
+        for extra, tag in (([], "def"), (["--compress"], "comp")):
+            exe_a64 = tmp / f"a64_i64_eqz_{tag}.elf"
+            run([aot, str(eqz_wasm), "--backend", "aarch64", *extra, "-o", str(exe_a64)])
+            run([qemu_a64, str(exe_a64)])
 
 
 def check_compact_initializers(aot: str, conf: str, tmp: Path) -> None:

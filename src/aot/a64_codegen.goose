@@ -86,6 +86,10 @@ fn a64_cmp_cond(op: u16) -> u8 {
     return 2;
 }
 
+fn a64_is_int_cmp(op: u16) -> bool {
+    return (op >= 0x46 && op <= 0x4F) || (op >= 0x51 && op <= 0x5A);
+}
+
 fn a64_is_int_binop(op: u16) -> bool {
     return (op >= 0x6a && op <= 0x6c) || (op >= 0x71 && op <= 0x78) ||
         (op >= 0x7c && op <= 0x7e) || (op >= 0x83 && op <= 0x8a);
@@ -305,7 +309,7 @@ fn a64_scalar(a: A64Asm&, ins: const wdec::Instruction&, loc: const u32[:], loc_
         a64_cset(a,depth-1,0);
         return true;
     }
-    let compare = op >= 0x46 && op <= 0x5a;
+    let compare = a64_is_int_cmp(op);
     if !compare && !a64_is_int_binop(op) { return false; }
     if depth < 2 {
         if depth == 0 { a64_pop_x22(a,1); }
@@ -912,7 +916,7 @@ fn a64_compile_one_body(
                                         let j0 = m.insns[ip + 4];
                                         let j1 = m.insns[ip + 5];
                                         let j2 = m.insns[ip + 6];
-                                        let cmp_ok = (j1.opcode >= 0x46 && j1.opcode <= 0x5A)
+                                        let cmp_ok = a64_is_int_cmp(j1.opcode)
                                             && ((j1.opcode >= 0x51) == w64);
                                         if cmp_ok && j2.opcode == 0x0D {
                                             let tid = blk_ends.len - 1 - (j2.a as i64);
@@ -970,7 +974,7 @@ fn a64_compile_one_body(
                                 step += 2;
                                 continue;
                             }
-                            if o2 >= 0x46 && o2 <= 0x5A {
+                            if a64_is_int_cmp(o2) {
                                 let w64 = o2 >= 0x51;
                                 let cond = a64_cmp_cond(o2);
                                 if step + 2 < count {
@@ -1015,7 +1019,7 @@ fn a64_compile_one_body(
                             step += 1;
                             continue;
                         }
-                        if o1 >= 0x46 && o1 <= 0x5A {
+                        if a64_is_int_cmp(o1) {
                             let w64 = o1 >= 0x51;
                             let cond = a64_cmp_cond(o1);
                             let lhs = cached - 1;
@@ -1164,8 +1168,8 @@ fn a64_compile_one_body(
                         continue;
                     }
                 }
-                // 4. Fused compare (0x46..0x5A) + br_if/if -> SUBS + B.cond!
-                if op >= 0x46 && op <= 0x5A && step < count {
+                // 4. Fused compare (0x46..0x4F, 0x51..0x5A) + br_if/if -> SUBS + B.cond!
+                if a64_is_int_cmp(op) && step < count {
                     let w64 = op >= 0x51;
                     let cond = a64_cmp_cond(op);
                     let i1 = m.insns[ip + 1];
@@ -1791,54 +1795,65 @@ fn a64_merge_parallel_chunks(
     var dispatch: i64[>..] = [];
     dispatch.resize(m.subtypes.len, -1);
 
+    let nb = m.bodies.len;
+    var bi_chunk: i32[>..] = [];
+    var bi_rec: i32[>..] = [];
+    bi_chunk.resize(nb, -1);
+    bi_rec.resize(nb, -1);
+
     var total_chunk_words: i64 = 0;
     for ci in 0..blobs.starts.len {
         let chunk = blobs.data[blobs.starts[ci]..blobs.ends[ci]];
+        let nbodies = binary::u32le(chunk, 21) as i64;
         total_chunk_words += binary::u32le(chunk, 25) as i64;
+        for k in 0..nbodies {
+            let bi = binary::u32le(chunk, 41 + k * 28) as i64;
+            if bi >= 0 && bi < nb {
+                bi_chunk[bi] = ci as i32;
+                bi_rec[bi] = k as i32;
+            }
+        }
     }
     let words_start = a.words.len;
     a.words.resize(words_start + total_chunk_words, 0);
     var cur_word = words_start;
 
-    for ci in 0..blobs.starts.len {
+    // Emit compiled bodies in exact canonical `0..nb-1` order so output is
+    // 100% bit-exact regardless of worker count or scheduling!
+    for bi in 0..nb {
+        let ci = bi_chunk[bi] as i64;
+        if ci < 0 { continue; }
+        let k = bi_rec[bi] as i64;
         let chunk = blobs.data[blobs.starts[ci]..blobs.ends[ci]];
-        // Header (41B): 1B status + 8B locals + 8B insns + 4B flags + 4B nbodies + 4B nwords + 4B ro_len + 4B nfixups + 4B nrorefs
         let nbodies = binary::u32le(chunk, 21) as i64;
-        let nwords = binary::u32le(chunk, 25) as i64;
-        let ro_len = binary::u32le(chunk, 29) as i64;
         let nfixups = binary::u32le(chunk, 33) as i64;
-        let nrorefs = binary::u32le(chunk, 37) as i64;
+        let fixups_off = 41 + nbodies * 28;
+        let words_off = fixups_off + nfixups * 12;
+
+        let p = 41 + k * 28;
+        let w_start = binary::u32le(chunk, p + 4) as i64;
+        let w_len = binary::u32le(chunk, p + 8) as i64;
+        let fn_rel = binary::u32le(chunk, p + 12) as i64;
+        let fast_rel = binary::u32le(chunk, p + 16);
+        let fx_start = binary::u32le(chunk, p + 20) as i64;
+        let fx_len = binary::u32le(chunk, p + 24) as i64;
 
         let word_base = cur_word;
-        let ro_base = a.rodata.len;
-        let bodies_off: i64 = 41;
-        let fixups_off = bodies_off + nbodies * 12;
-        let rorefs_off = fixups_off + nfixups * 12;
-        let words_off = rorefs_off + nrorefs * 8;
-        let ro_off = words_off + nwords * 4;
-
-        for wi in 0..nwords {
-            a.words[word_base + wi] = binary::u32le(chunk, words_off + wi * 4);
+        for wi in 0..w_len {
+            a.words[word_base + wi] = binary::u32le(chunk, words_off + (w_start + wi) * 4);
         }
-        cur_word += nwords;
-        if ro_len > 0 { a.rodata.append(chunk[ro_off..ro_off + ro_len]); }
+        cur_word += w_len;
 
-        for k in 0..nbodies {
-            let p = bodies_off + k * 12;
-            let bi = binary::u32le(chunk, p) as i64;
-            let fn_w = binary::u32le(chunk, p + 4) as i64;
-            let fast_w = binary::u32le(chunk, p + 8);
-            let fidx = (m.imported_funcs as i64) + bi;
-            a.labels[func_lbls[fidx]] = word_base + fn_w;
-            if fast_w != 0xFFFFFFFF && fast_lbls[fidx] >= 0 {
-                a.labels[fast_lbls[fidx]] = word_base + (fast_w as i64);
-            }
+        let fidx = (m.imported_funcs as i64) + bi;
+        a.labels[func_lbls[fidx]] = word_base + fn_rel;
+        if fast_rel != 0xFFFFFFFF && fast_lbls[fidx] >= 0 {
+            a.labels[fast_lbls[fidx]] = word_base + (fast_rel as i64);
         }
-        for k in 0..nfixups {
-            let p = fixups_off + k * 12;
-            let widx = binary::u32le(chunk, p) as i64;
-            let sym = binary::u32le(chunk, p + 4) as i64;
-            let fkind = binary::u32le(chunk, p + 8) as! u8;
+        for fi in fx_start..(fx_start + fx_len) {
+            let fp = fixups_off + fi * 12;
+            let rel_widx = binary::u32le(chunk, fp) as i64;
+            let sym = binary::u32le(chunk, fp + 4) as i64;
+            let fkind = binary::u32le(chunk, fp + 8) as! u8;
             var main_lbl: i64 = -1;
             if sym < total_funcs {
                 main_lbl = func_lbls[sym];
@@ -1859,14 +1874,7 @@ fn a64_merge_parallel_chunks(
                 if dispatch[ty] < 0 { dispatch[ty] = a64_new_label(a); }
                 main_lbl = dispatch[ty];
             }
-            a.fixups.push(A64Fixup { word_idx: word_base + widx, label: main_lbl, kind: fkind, cond: 0 });
-        }
-        for k in 0..nrorefs {
-            let p = rorefs_off + k * 8;
-            let widx = binary::u32le(chunk, p) as i64;
-            let ro_off_rel = binary::u32le(chunk, p + 4) as i64;
-            a.ro_refs.push(word_base + widx);
-            a.ro_refs.push(ro_base + ro_off_rel);
+            a.fixups.push(A64Fixup { word_idx: word_base + rel_widx, label: main_lbl, kind: fkind, cond: 0 });
         }
     }
 
