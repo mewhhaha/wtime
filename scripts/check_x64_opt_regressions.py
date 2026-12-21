@@ -26,8 +26,12 @@ def encode(conf: str, tmp: Path, name: str, wat: str) -> Path:
     return dst
 
 
-def call_cdylib_i32(lib_path: Path, export: str, arg: int, setup: list[tuple[str, int]] = ()) -> tuple[int, int]:
-    """Instantiate ABI 8 cdylib, run optional 1-arg setup exports, call export(i32) -> (status, result_i32)."""
+TRAP_UNREACHABLE = 1
+TRAP_OOB = 2
+
+
+def call_cdylib_i32_trap(lib_path: Path, export: str, arg: int, setup: list[tuple[str, int]] = ()) -> tuple[int, int, str, int]:
+    """Instantiate ABI 8 cdylib, run optional 1-arg setup exports, call export(i32) -> (status, trap_code, trap_msg, result_i32)."""
     lib = ctypes.CDLL(str(lib_path))
     lib.wtime_aot_new.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint64, ctypes.POINTER(ctypes.c_uint8)]
     lib.wtime_aot_new.restype = ctypes.c_void_p
@@ -38,6 +42,8 @@ def call_cdylib_i32(lib_path: Path, export: str, arg: int, setup: list[tuple[str
         ctypes.c_uint64, ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_uint8),
     ]
     lib.wtime_aot_call_export.restype = ctypes.c_int32
+    lib.wtime_aot_trap_message.argtypes = [ctypes.c_uint8, ctypes.POINTER(ctypes.c_char_p), ctypes.POINTER(ctypes.c_size_t)]
+    lib.wtime_aot_trap_message.restype = ctypes.c_int32
     trap = ctypes.c_uint8(0)
     inst = lib.wtime_aot_new(None, None, 0, ctypes.byref(trap))
     if not inst:
@@ -50,13 +56,26 @@ def call_cdylib_i32(lib_path: Path, export: str, arg: int, setup: list[tuple[str
             if st != 0:
                 raise AssertionError(f"setup {name}({sarg}) failed: status={st} trap={trap.value}")
         b = export.encode()
+        trap = ctypes.c_uint8(0)
         st = lib.wtime_aot_call_export(inst, b, len(b), arg & 0xFFFFFFFF, ctypes.byref(res), ctypes.byref(trap))
+        msg = ""
+        if st == 1 and trap.value:
+            text_ptr = ctypes.c_char_p()
+            text_len = ctypes.c_size_t(0)
+            if lib.wtime_aot_trap_message(trap.value, ctypes.byref(text_ptr), ctypes.byref(text_len)) == 0 and text_ptr.value:
+                msg = text_ptr.value[:text_len.value].decode("utf-8", errors="replace")
         val = res.value & 0xFFFFFFFF
         if val >= 0x80000000:
             val -= 0x100000000
-        return st, val
+        return st, trap.value, msg, val
     finally:
         lib.wtime_aot_drop(inst)
+
+
+def call_cdylib_i32(lib_path: Path, export: str, arg: int, setup: list[tuple[str, int]] = ()) -> tuple[int, int]:
+    """Instantiate ABI 8 cdylib, run optional 1-arg setup exports, call export(i32) -> (status, result_i32)."""
+    st, _, _, val = call_cdylib_i32_trap(lib_path, export, arg, setup)
+    return st, val
 
 
 def check_named_calls(aot: str, conf: str, tmp: Path) -> None:
@@ -369,8 +388,10 @@ def check_ecs_and_dce_and_compress(aot: str, conf: str, cli: str, tmp: Path) -> 
         st1, g1 = call_cdylib_i32(ecs_so, "run", n, [("prepare", n)])
         st2, g2 = call_cdylib_i32(ecs_v2, "run", n, [("prepare", n)])
         assert st1 == 0 and st2 == 0 and g1 == g2, (n, st1, g1, st2, g2)
-    st_oob, _ = call_cdylib_i32(ecs_so, "run", 5000, [("prepare", 2048)])
-    assert st_oob == 1, f"expected trap (status 1) for ecs n=5000, got {st_oob}"
+    st_oob, trap_oob, msg_oob, _ = call_cdylib_i32_trap(ecs_so, "run", 5000, [("prepare", 2048)])
+    assert st_oob == 1 and trap_oob == TRAP_OOB and msg_oob == "Trap: out of bounds", (
+        f"expected OOB trap (status=1, trap={TRAP_OOB}) for ecs n=5000, got status={st_oob} trap={trap_oob} msg={msg_oob!r}"
+    )
 
     # 2. Sound DCE: indirect/start/ref.func live roots survive, and invalid dead function is still rejected.
     live_dce = encode(conf, tmp, "dce_live", """(module
@@ -1101,8 +1122,10 @@ def check_ubound_sib_movzx_and_vpair(aot: str, conf: str, tmp: Path) -> None:
     sib_so = tmp / "ubound-sib.so"
     run([aot, str(sib_wasm), "--backend", "x64", "--cdylib", "-o", str(sib_so)])
     assert call_cdylib_i32(sib_so, "oob", 0) == (0, 0)
-    rc_oob, _ = call_cdylib_i32(sib_so, "oob", 1)
-    assert rc_oob != 0, f"expected OOB trap for idx=1 near page end, got rc={rc_oob}"
+    rc_oob, trap_oob, msg_oob, _ = call_cdylib_i32_trap(sib_so, "oob", 1)
+    assert rc_oob == 1 and trap_oob == TRAP_OOB and msg_oob == "Trap: out of bounds", (
+        f"expected OOB trap for idx=1 near page end, got status={rc_oob} trap={trap_oob} msg={msg_oob!r}"
+    )
 
     # 2. Bit-cover AND soundness + movzx (& 0xFF / & 0xFFFF) for i32/i64 & high-bit values.
     and_wat = """(module
@@ -1197,9 +1220,13 @@ def check_ubound_sib_movzx_and_vpair(aot: str, conf: str, tmp: Path) -> None:
     for extra, tag in (([], "opt"), (["--guard-pages"], "gp")):
         hi_so = tmp / f"high-imm-alu-noop-{tag}.so"
         run([aot, str(high_imm_wasm), "--backend", "x64", "--cdylib", *extra, "-o", str(hi_so)])
+        miss_st, miss_trap, _, _ = call_cdylib_i32_trap(hi_so, "nonexistent_export_check", 7)
+        assert miss_st == 3 and miss_trap == 0, f"expected missing-export status=3 ({tag}), got status={miss_st} trap={miss_trap}"
         for fn_name in ("oob_add_rhs", "oob_add_lhs", "oob_sub_rhs", "oob_or_rhs", "oob_xor_lhs"):
-            rc_oob, _ = call_cdylib_i32(hi_so, fn_name, 7)
-            assert rc_oob != 0, f"expected OOB trap for {fn_name} ({tag}), got rc={rc_oob}"
+            rc_oob, trap_oob, msg_oob, _ = call_cdylib_i32_trap(hi_so, fn_name, 7)
+            assert rc_oob == 1 and trap_oob == TRAP_OOB and msg_oob == "Trap: out of bounds", (
+                f"expected OOB trap for {fn_name} ({tag}), got status={rc_oob} trap={trap_oob} msg={msg_oob!r}"
+            )
 
     # 3. Deferred i64x2 vpair across cold-terminating traps, non-last-use materialization,
     #    RCX shift eviction, call materialization, and actual cold-trap execution.
@@ -1274,8 +1301,10 @@ def check_ubound_sib_movzx_and_vpair(aot: str, conf: str, tmp: Path) -> None:
     vp_so = tmp / "vpair-cold.so"
     run([aot, str(vpair_wasm), "--backend", "x64", "--cdylib", "-o", str(vp_so)])
     assert call_cdylib_i32(vp_so, "read_sub", 8) == (0, 0x12345678)
-    rc_short, _ = call_cdylib_i32(vp_so, "read_sub", 12)
-    assert rc_short != 0, f"expected cold panic trap for short subslice (rem=4 < 8), got rc={rc_short}"
+    rc_short, trap_short, msg_short, _ = call_cdylib_i32_trap(vp_so, "read_sub", 12)
+    assert rc_short == 1 and trap_short == TRAP_UNREACHABLE and msg_short == "Trap: unreachable", (
+        f"expected unreachable trap for short subslice (rem=4 < 8), got status={rc_short} trap={trap_short} msg={msg_short!r}"
+    )
 
 
 def check_bb_only_self_assign(aot: str, conf: str, wgoose: str, tmp: Path) -> None:
