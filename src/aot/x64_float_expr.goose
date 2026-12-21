@@ -14,9 +14,24 @@ struct FloatSums {
     exit_ip: i64 = -1,
     count: i64 = 0,
     checked_reserve: u16 = 0,
+    loop_checked_reserve: u16 = 0,
     cached_call: i64 = -1,
     next_ip: i64 = -1,
     hoisted_glob: i32 = -1,
+    clamp_hoisted: bool = false,
+    clamp_lo: u64 = 0,
+    clamp_hi: u64 = 0,
+    // Optional fast-path counted loop with hoisted mem0 bounds + stack check + bottom-tested latch.
+    fast_active: bool = false,
+    fast_body_ip: i64 = -1,
+    fast_latch_ip: i64 = -1,
+    fast_loop_lbl: i64 = -1,
+    fast_slow_lbl: i64 = -1,
+    fast_exit_lbl: i64 = -1,
+    fast_idx_reg: u8 = 0,
+    fast_lim_reg: u8 = 0,
+    fast_saved_budget: i64 = 0,
+    unchecked_base: i32 = -1,
     field_count: i64 = 0,
     fields: u32[4] = [0; 4],
     field_dirty: u32 = 0, // A bit per updated pair, indexed by its low lane.
@@ -27,7 +42,8 @@ struct FloatSums {
 }
 
 fn float_sums_enter(a: X64Asm&, vs: const X64VState&, m: const wdec::Module&, bi: i64,
-                    ip: i64, offsets: const i32[:], vectors: const u32[:], sums: FloatSums&) {
+                    ip: i64, offsets: const i32[:], vectors: const u32[:],
+                    outer_end_lbl: i64, stack_trap: i64, memory64: bool, sums: FloatSums&) {
     if vs.flocal_pinned_mask != 0 { return; }
     let body = m.bodies[bi];
     let end = body.insns_start + body.insns_len;
@@ -129,6 +145,140 @@ fn float_sums_enter(a: X64Asm&, vs: const X64VState&, m: const wdec::Module&, bi
             }
         }
     }
+    // Hoist loop-invariant clamp constants (lo, hi) into XMM2/XMM3 when safe:
+    // XMM2..3 are untouched by integer ops, sum_squares (XMM0..1), clamp, and <= 32B copies.
+    sums.clamp_hoisted = false;
+    if sums.count > 0 && !vs.has_shared_regs && a.isa >= 3 {
+        var safe_xmm23 = true;
+        var found_clamp = false;
+        var clo: u64 = 0;
+        var chi: u64 = 0;
+        for pc in ip+1..stop {
+            let ins = m.insns[pc];
+            let op = ins.opcode;
+            if op == 0x10 {
+                let lf = a.numeric_leaves[ins.a];
+                if lf.xmm_len != 0 && !lf.clamp_f64 && !lf.sum_squares { safe_xmm23 = false; break; }
+                if !found_clamp && lf.clamp_f64 && pc >= ip + 3 {
+                    let i1 = m.insns[pc - 2];
+                    let i2 = m.insns[pc - 1];
+                    let e1 = (i1.u64_val >> 52) & 0x7FF;
+                    let e2 = (i2.u64_val >> 52) & 0x7FF;
+                    if i1.opcode == 0x44 && i2.opcode == 0x44 && e1 != 0 && e1 != 0x7FF && e2 != 0 && e2 != 0x7FF {
+                        found_clamp = true;
+                        clo = i1.u64_val;
+                        chi = i2.u64_val;
+                    }
+                }
+            } else if op == 0xFC0A {
+                let n_ins = m.insns[pc - 1];
+                if !(n_ins.opcode == 0x41 && n_ins.a <= 32) { safe_xmm23 = false; break; }
+            }
+        }
+        if safe_xmm23 && found_clamp {
+            let lo_ro = x64_add_v128_rodata(a, clo, clo);
+            let hi_ro = x64_add_v128_rodata(a, chi, chi);
+            x64_movdqu_rip(a, 2, lo_ro);
+            x64_movdqu_rip(a, 3, hi_ro);
+            sums.clamp_hoisted = true;
+            sums.clamp_lo = clo;
+            sums.clamp_hi = chi;
+        }
+    }
+    // Plan a hoisted-bounds, hoisted-stack-check, bottom-tested fast loop for
+    // fixed private mem0 counted loops (block { loop { i >= n br_if 1; base = i << sh; ... i += 1; br 0 } }).
+    sums.fast_active = false;
+    sums.unchecked_base = -1;
+    sums.loop_checked_reserve = 0;
+    if sums.count > 0 && outer && outer_end_lbl >= 0 && stack_trap >= 0 && !memory64 && !vs.has_shared_regs &&
+        !a.small && m.imported_memories == 0 && m.memories.len > 0 && !m.memories[0].shared &&
+        m.memories[0].limits.has_max && m.memories[0].limits.max == m.memories[0].limits.min &&
+        vs.min_mem0_bytes <= 0x7FFFFFFF && stop - ip >= 20 &&
+        m.insns[ip+1].opcode == 0x20 && m.insns[ip+2].opcode == 0x20 &&
+        m.insns[ip+3].opcode == 0x4F && m.insns[ip+4].opcode == 0x0D && m.insns[ip+4].a == 1 &&
+        m.insns[stop-1].opcode == 0x0C && m.insns[stop-1].a == 0 &&
+        m.insns[stop-2].opcode == 0x21 && m.insns[stop-3].opcode == 0x6A &&
+        m.insns[stop-4].opcode == 0x41 && m.insns[stop-4].a == 1 &&
+        m.insns[stop-5].opcode == 0x20 &&
+        m.insns[ip+5].opcode == 0x20 && m.insns[ip+6].opcode == 0x41 &&
+        m.insns[ip+7].opcode == 0x74 && m.insns[ip+8].opcode == 0x21 {
+        let idx_loc = m.insns[ip+1].a;
+        let lim_loc = m.insns[ip+2].a;
+        let sh = m.insns[ip+6].a;
+        let base_loc = m.insns[ip+8].a;
+        let idx_reg = vs.local_reg[idx_loc];
+        let lim_reg = vs.local_reg[lim_loc];
+        let base_reg = vs.local_reg[base_loc];
+        if idx_loc != lim_loc && base_loc != idx_loc && base_loc != lim_loc &&
+            m.insns[stop-5].a == idx_loc && m.insns[stop-2].a == idx_loc &&
+            m.insns[ip+5].a == idx_loc && sh >= 1 && sh <= 6 &&
+            idx_reg >= 0 && lim_reg >= 0 && base_reg >= 0 {
+            var ok_fast = true;
+            var max_end: u64 = 0;
+            var max_res: u16 = 0;
+            for pc in ip+9..stop-5 {
+                let ins = m.insns[pc];
+                let op = ins.opcode;
+                if op == 0x0C || op == 0x0D { ok_fast = false; break; }
+                if (op == 0x21 || op == 0x22) && (ins.a == idx_loc || ins.a == lim_loc || ins.a == base_loc) {
+                    ok_fast = false; break;
+                }
+                if op == 0x10 {
+                    let lf = a.numeric_leaves[ins.a];
+                    if lf.len == 0 { ok_fast = false; break; }
+                    let r = lf.reserve + 8;
+                    if r > max_res { max_res = r; }
+                } else if op == 0x6D || op == 0x6F || (op >= 0x7F && op <= 0x82) || (op >= 0xA8 && op <= 0xB1) {
+                    ok_fast = false; break;
+                } else if op == 0x6E || op == 0x70 {
+                    if !(m.insns[pc-1].opcode == 0x41 && m.insns[pc-1].a != 0) { ok_fast = false; break; }
+                } else if op >= 0x28 && op <= 0x3E {
+                    if ins.b != 0 { ok_fast = false; break; }
+                    let is_st = op >= 0x36;
+                    let apc = if is_st { pc - 2 } else { pc - 1 };
+                    if apc < ip + 9 || m.insns[apc].opcode != 0x20 || m.insns[apc].a != base_loc { ok_fast = false; break; }
+                    let e = ins.u64_val + 8;
+                    if e > max_end { max_end = e; }
+                } else if op == 0xFC0A {
+                    if ins.a != 0 || ins.b != 0 || pc < ip + 14 ||
+                        m.insns[pc-5].opcode != 0x20 || m.insns[pc-5].a != base_loc ||
+                        m.insns[pc-4].opcode != 0x41 || m.insns[pc-3].opcode != 0x6A ||
+                        m.insns[pc-2].opcode != 0x20 || m.insns[pc-2].a != base_loc ||
+                        m.insns[pc-1].opcode != 0x41 || m.insns[pc-1].a > 64 {
+                        ok_fast = false; break;
+                    }
+                    let e = (m.insns[pc-4].a as u64) + (m.insns[pc-1].a as u64);
+                    if e > max_end { max_end = e; }
+                }
+            }
+            if ok_fast && max_end > 0 && max_end < vs.min_mem0_bytes {
+                let safe_lim = ((vs.min_mem0_bytes - max_end) >> (sh as u64)) + 1;
+                if safe_lim > 0 && safe_lim <= 0x7FFFFFFF && (((safe_lim - 1) << (sh as u64)) + max_end) <= vs.min_mem0_bytes {
+                    let fast_sl = x64_new_label(a);
+                    let slow_sl = x64_new_label(a);
+                    x64_cmp_rr(a, false, idx_reg as u8, lim_reg as u8);
+                    x64_jcc(a, CC_AE, outer_end_lbl);
+                    x64_cmp_ri(a, false, lim_reg as u8, safe_lim as i32);
+                    x64_jcc(a, CC_A, slow_sl);
+                    if max_res > 0 {
+                        let fake_leaf = X64NumericLeaf { reserve: max_res, .. };
+                        numeric_stack_check(a, fake_leaf, stack_trap);
+                    }
+                    sums.fast_active = true;
+                    sums.fast_body_ip = ip + 5;
+                    sums.fast_latch_ip = stop - 5;
+                    sums.fast_loop_lbl = fast_sl;
+                    sums.fast_slow_lbl = slow_sl;
+                    sums.fast_exit_lbl = outer_end_lbl;
+                    sums.fast_idx_reg = idx_reg as u8;
+                    sums.fast_lim_reg = lim_reg as u8;
+                    sums.fast_saved_budget = vs.inline_budget;
+                    sums.unchecked_base = base_loc as i32;
+                    sums.loop_checked_reserve = max_res;
+                }
+            }
+        }
+    }
 }
 
 fn float_sums_exit(a: X64Asm&, vs: const X64VState&, offsets: const i32[:], sums: FloatSums&) {
@@ -146,6 +296,10 @@ fn float_sums_exit(a: X64Asm&, vs: const X64VState&, offsets: const i32[:], sums
     sums.count = 0;
     sums.exit_ip = -1;
     sums.hoisted_glob = -1;
+    sums.clamp_hoisted = false;
+    sums.fast_active = false;
+    sums.unchecked_base = -1;
+    sums.loop_checked_reserve = 0;
 }
 
 // The first expression has already passed the scalar checks. Match
@@ -248,7 +402,10 @@ fn x64_float_fields(a: X64Asm&, vs: X64VState&, m: const wdec::Module&, bi: i64,
     let limits = m.memories[0].limits;
     let fixed = !memory64 && limits.has_max && limits.max == limits.min &&
                 vs.min_mem0_bytes >= span && vs.min_mem0_bytes <= 0x7FFFFFFF;
-    if fixed {
+    let skip_bounds = fixed && sums.unchecked_base == (base as i32);
+    if skip_bounds {
+        // Bounds proven in pre-loop range guard for all iterations.
+    } else if fixed {
         // This private memory cannot grow. Compare the entire field group
         // with its last legal start address and retain the proof for stores.
         if vs.bound_val[base] < span {
@@ -298,8 +455,10 @@ fn x64_float_fields(a: X64Asm&, vs: X64VState&, m: const wdec::Module&, bi: i64,
         let delta = m.insns[pc+1].a as u64;
         let size = m.insns[pc+4].a as u64;
         if (size == 16 || size == 32) && size <= span && delta+size <= vs.min_mem0_bytes {
-            x64_cmp_ri(a, true, RAX, (vs.min_mem0_bytes-delta-size) as i32);
-            x64_jcc(a, CC_A, bounds);
+            if !skip_bounds {
+                x64_cmp_ri(a, true, RAX, (vs.min_mem0_bytes-delta-size) as i32);
+                x64_jcc(a, CC_A, bounds);
+            }
             x64_movdqu_store_idx_d(a, R12, RAX, 8, delta as i32);
             if size == 32 { x64_movdqu_store_idx_d(a, R12, RAX, 9, (delta+16) as i32); }
             pc += 6;
@@ -336,6 +495,7 @@ fn x64_float_fields(a: X64Asm&, vs: X64VState&, m: const wdec::Module&, bi: i64,
 // Consecutive expressions leave RSP and the stack floor unchanged. Keep
 // the first check at its original site and recheck only deeper leaves.
 fn float_stack_check(a: X64Asm&, vs: X64VState&, leaf: X64NumericLeaf, trap: i64, sums: FloatSums&) {
+    if leaf.reserve <= sums.loop_checked_reserve { return; }
     if leaf.reserve > sums.checked_reserve {
         if (leaf.reserve as i32) > vs.checked_inline_reserve || vs.stack.len > 0 || vs.save_heights {
             numeric_stack_check(a, leaf, trap);
@@ -483,13 +643,16 @@ fn x64_float_expr(a: X64Asm&, vs: X64VState&, m: const wdec::Module&, bi: i64,
                     vs.inline_budget -= (leaf.xmm_len as i64)+24;
                     float_stack_check(a, vs, leaf, trap, sums);
                     let x = 8+((lane/2) as u8);
-                    if a.isa >= 3 { x64_vex_rrr(a, 1, 1, false, 0x59, 0, x, x); }
-                    else {
+                    if a.isa >= 3 {
+                        x64_vex_rrr(a, 1, 1, false, 0x59, 0, x, x);
+                        x64_vex_rrr(a, 1, 1, false, 0x15, 1, 0, 0); // vunpckhpd xmm1, xmm0, xmm0
+                        x64_vex_rrr(a, 1, 3, false, 0x58, 0, 0, 1); // vaddsd xmm0, xmm0, xmm1
+                    } else {
                         x64_sse_op(a, 0x66, 0x6F, 0, x);
                         x64_sse_op(a, 0x66, 0x59, 0, 0);
+                        x64_sse_op(a, 0, 0x12, 1, 0);    // movhlps
+                        x64_sse_op(a, 0xF2, 0x58, 0, 1); // addsd
                     }
-                    x64_sse_op(a, 0, 0x12, 1, 0);    // movhlps
-                    x64_sse_op(a, 0xF2, 0x58, 0, 1); // addsd
                     start_ip = call+1;
                 }
             }
@@ -519,7 +682,10 @@ fn x64_float_expr(a: X64Asm&, vs: X64VState&, m: const wdec::Module&, bi: i64,
     for pc in start_ip..stop {
         if pc == skip { continue; }
         if acc != 0 && pc == stop-2 {
-            if skip == ip { x64_sse_op(a, prefix, 0x58, acc, src[4]); }
+            if skip == ip {
+                if a.isa >= 3 { x64_vex_rrr(a, 1, if pair { 1 } else if wide { 3 } else { 2 }, false, 0x58, acc, acc, src[4]); }
+                else { x64_sse_op(a, prefix, 0x58, acc, src[4]); }
+            }
             else if a.isa >= 3 { x64_vex_rrr(a, 1, if pair { 1 } else if wide { 3 } else { 2 }, false, 0x58, acc, src[4], acc); }
             else {
                 x64_sse_op(a, prefix, 0x58, 4, acc);
@@ -638,7 +804,11 @@ fn x64_float_expr(a: X64Asm&, vs: X64VState&, m: const wdec::Module&, bi: i64,
                         if safe_tx { dst_c = tx; }
                     }
                 }
-                if a.isa >= 3 {
+                if a.isa >= 3 && sums.clamp_hoisted && lo == sums.clamp_lo && hi == sums.clamp_hi {
+                    x64_vex_rrr(a, 1, 1, false, 0x5F, dst_c, src[top-1], 2);
+                    x64_vex_rrr(a, 1, 1, false, 0x5D, dst_c, dst_c, 3);
+                    src[top-1] = dst_c;
+                } else if a.isa >= 3 {
                     x64_vex_rip(a, 1, 0x5F, dst_c, src[top-1], lo_ro);
                     x64_vex_rip(a, 1, 0x5D, dst_c, dst_c, hi_ro);
                     src[top-1] = dst_c;

@@ -1770,6 +1770,31 @@ fn x64_compile_func_body(
                 v_st.xmm_pinned_mask == 0 && !v_st.save_heights {
                 byte_filter_reduce_region(a, v_st, m, ip, vs_end, offsets, heap_sort_done_ip, heap_sort_done_lbl);
             }
+            if sums.fast_active && ip == sums.fast_latch_ip && v_st && vs_active {
+                vs_flush(a, v_st, offsets, true);
+                vs_gpcache_clear(v_st);
+                x64_add_ri(a, false, sums.fast_idx_reg, 1);
+                x64_cmp_rr(a, false, sums.fast_idx_reg, sums.fast_lim_reg);
+                x64_jcc(a, CC_B, sums.fast_loop_lbl);
+                x64_jmp(a, sums.fast_exit_lbl);
+                x64_bind(a, sums.fast_slow_lbl);
+                if !relax || (!a.small && library_stack_trap >= 0) {
+                    x64_align16(a);
+                    code_start = a.code.len;
+                }
+                x64_bind(a, blocks[blocks.len - 1].start_lbl);
+                sums.fast_active = false;
+                sums.unchecked_base = -1;
+                sums.loop_checked_reserve = 0;
+                sums.checked_reserve = 0;
+                sums.cached_call = -1;
+                sums.next_ip = -1;
+                v_st.inline_budget = sums.fast_saved_budget;
+                vs_enter_block(v_st, true, sums.fast_body_ip - 5);
+                skip_until = -1;
+                step = (sums.fast_body_ip - 4) - body.insns_start;
+                continue;
+            }
             if optimize && (op == 0x20 || op == 0x2B) && library_stack_trap >= 0 && fuel_trap < 0 && !controls && !spectre && !hr_active &&
                 !recording && !a.windows_abi && blocks.len > 0 && blocks[blocks.len-1].is_loop &&
                 v_st.live_mask == 0 && v_st.xmm_live_mask == 0 &&
@@ -1904,7 +1929,8 @@ fn x64_compile_func_body(
                 vs_plan_checked_loop(a,v_st.reuse,m.insns[ip..body.insns_start+body.insns_len],ip);
                 if !a.windows_abi && !v_st.save_heights && v_st.xmm_pinned_mask == 0 &&
                     v_st.stack.len == 0 && sparse_active.len == 0 && fuel_trap < 0 {
-                    float_sums_enter(a, v_st, m, body_idx, ip, offsets, vector_globals, sums);
+                    let outer_end = if blocks.len > 0 && blocks[blocks.len - 1].opcode == 2 { blocks[blocks.len - 1].end_lbl } else { -1 };
+                    float_sums_enter(a, v_st, m, body_idx, ip, offsets, vector_globals, outer_end, library_stack_trap, primary64, sums);
                 }
             }
             if op == 3 && optimize && !store && !spectre && !controls && !hr_active &&
@@ -1925,6 +1951,16 @@ fn x64_compile_func_body(
                     x64_align16(a);
                     code_start = a.code.len;
                 }
+            }
+            if sums.fast_active && op == 0x03 {
+                x64_bind(a, sums.fast_loop_lbl);
+                if v_st && vs_active {
+                    vs_enter_block(v_st, true, ip);
+                    v_st.checked_inline_reserve = sums.loop_checked_reserve as i32;
+                }
+                blocks.push(X64Block { opcode: op, start_lbl: sl, else_lbl: -1, end_lbl: el, arity: arity, is_loop: true, save_height: save_h });
+                skip_until = sums.fast_body_ip;
+                continue;
             }
             x64_bind(a, sl);
             if v_st && vs_active { vs_enter_block(v_st, op == 0x03, ip); }
