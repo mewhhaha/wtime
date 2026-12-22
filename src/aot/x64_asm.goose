@@ -342,8 +342,7 @@ fn x64_add_rodata(a: X64Asm&, bytes: const u8[:]) -> i64 {
 }
 
 fn x64_emit_u32(out: u8[>..]&, v: u32) {
-    var b: u8[4] = [v as! u8, (v >> 8) as! u8, (v >> 16) as! u8, (v >> 24) as! u8];
-    out.append(b);
+    out.append([v as! u8, (v >> 8) as! u8, (v >> 16) as! u8, (v >> 24) as! u8]);
 }
 
 inline fn x64_emit_i32(out: u8[>..]&, v: i32) {
@@ -351,16 +350,14 @@ inline fn x64_emit_i32(out: u8[>..]&, v: i32) {
 }
 
 fn x64_emit_z32(out: u8[>..]&) {
-    var b: u8[4] = [0, 0, 0, 0];
-    out.append(b);
+    out.append([0 as u8, 0 as u8, 0 as u8, 0 as u8]);
 }
 
 fn x64_emit_u64(out: u8[>..]&, v: u64) {
-    var b: u8[8] = [
+    out.append([
         v as! u8, (v >> 8) as! u8, (v >> 16) as! u8, (v >> 24) as! u8,
         (v >> 32) as! u8, (v >> 40) as! u8, (v >> 48) as! u8, (v >> 56) as! u8,
-    ];
-    out.append(b);
+    ]);
 }
 
 fn x64_rex(a: X64Asm&, w: bool, r: u8, x: u8, b: u8) {
