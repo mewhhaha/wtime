@@ -3310,7 +3310,7 @@ fn x64_init_registers(a: X64Asm&, vs: X64VState&, m: const wdec::Module&, body_i
     } else { 0 };
     let cs_traps = cold_stubs;
     var allow_ct = false;
-    if cs_traps { allow_ct = !a.baseline && cs_traps.allow_traps && !recording && !debug_info && !spectre; }
+    if cs_traps { allow_ct = (a.native_program || !a.implicit_guards) && !a.baseline && cs_traps.allow_traps && !recording && !debug_info && !spectre; }
     let can_pin_r13 = a.free_r13_r14 || (a.implicit_guards && !primary64 && !store && !a.streaming && a.native_program && fidx < a.uses_r13.len && !a.uses_r13[fidx]);
     let can_pin_r14 = a.free_r13_r14 || a.free_r14 || (!store && !a.streaming && a.native_program && fidx < a.uses_r14.len && !a.uses_r14[fidx]);
     let vol_r10_rsi = !a.baseline && a.free_r13_r14 && callee_saved_calls && !store && !a.native_gc && a.collect < 0 && !debug_info;
@@ -4600,7 +4600,7 @@ fn compile_x64_emit_all(
         if m.memories[0].limits.min > mp { mp = m.memories[0].limits.min; }
         if (mp << sh) >= 67108864 { lazy_sparse = true; }
     }
-    let implicit_guards = !cdylib && !a.windows_abi && !spectre && !a.recording_layout
+    let implicit_guards = (!cdylib || (library && guards && !a.direct_exports)) && !a.windows_abi && !spectre && !a.recording_layout
         && !sparse_host && !direct_cli && !store_host && thread < 0
         && m.imported_memories == 0 && m.memories.len > 0
         && !m.memories[0].shared
@@ -4628,6 +4628,8 @@ fn compile_x64_emit_all(
     let fields: const u32[:] = if heap { heap.fields } else { empty_u32 };
     let pb = pblobs;
     let inc = session;
+    let first_guest = x64_new_label(a);
+    x64_bind(a,first_guest);
     let tier = pgo;
     if tier && tier.tiered {
         // Both versions share one sealed image. Route even recursive calls
@@ -4789,6 +4791,8 @@ fn compile_x64_emit_all(
         }
     }
 
+    let end_guest = x64_new_label(a);
+    x64_bind(a,end_guest);
     for label, ty in dispatch {
         if label >= 0 {
             x64_bind(a, label);
@@ -4813,6 +4817,7 @@ fn compile_x64_emit_all(
         // Save all SysV integer argument registers while initializing.
         x64_push(a, RDI); x64_push(a, RSI); x64_push(a, RDX); x64_push(a, RCX);
         x64_push(a, R8); x64_push(a, R9);
+        if a.implicit_guards { xl_install_guards(a,first_guest,end_guest,trap_lbl,allocation); }
         let te = x64_init_tables(a, m, traps.table_bounds);
         if !wtype::err_is_ok(te) { return te; }
         let _ = x64_init_memory(a, m, guards, allocation, embedding, limit_trap, too_large);

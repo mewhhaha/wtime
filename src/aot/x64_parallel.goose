@@ -712,7 +712,7 @@ fn try_compile_x64_parallel(
         if (mp << sh) >= 67108864 { lazy_sparse = true; }
     }
     let view_worker = x64_view_worker_index(m_out, options.cdylib, guards, process_lib);
-    let implicit_guards = view_worker < 0 && !options.cdylib && !options.spectre && !sparse_host
+    let implicit_guards = view_worker < 0 && (!options.cdylib || guards) && !options.spectre && !sparse_host
         && m_out.imported_memories == 0 && m_out.memories.len > 0
         && !m_out.memories[0].shared
         && m_out.memories[0].index_type == wtype::IndexType.I32
