@@ -424,13 +424,13 @@ def build_host(goosew: str, flags: list[str], entrypoint: str, *, linux: bool, a
                 dest.symlink_to(selected if selected.exists() else source)
         entry = stage / Path(entrypoint).name
         source = ROOT / "src" / entrypoint
-        if ((apple_arm and entry.name == "c_api_linux.goose") or
+        if ((tool and not windows and entry.name == "c_api_linux.goose") or
                 (linux and not system_tls and entry.name in (
                     "test_preview3_network.goose", "test_preview2_http.goose",
                     "test_preview2_concurrent.goose", "test_aggregate.goose",
                 ))):
-            # Resolve the Store directly to bound goosew v2026.6-7's data stack
-            # on the macOS ARM64 host and deep Linux test imports.
+            # Resolve the Store directly to bound goosew v2026.6-7's stack
+            # on macOS hosts and deep Linux test imports.
             entry.write_text("import runtime.store;\n" + source.read_text())
         elif windows and (entry.name == "wtime_run.goose" or entry.name.startswith("test_")):
             # Discover the Windows process imports before traversing the
