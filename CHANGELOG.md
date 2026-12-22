@@ -4,6 +4,30 @@ All notable changes to `wtime` are documented in this file.
 
 ## Unreleased
 
+## [0.18.37] - 2026-12-23
+
+### Changed
+
+- Recover guarded x64 `memory32` cdylib faults through the active ABI 8 frame
+  with atomic-init signal chaining and `DF_1_NODELETE`, and use library context
+  offsets for x64 capability probing and guarded GP allocation (`free_r13_r14`
+  on guarded cdylibs; `src/aot/x64_library.goose`, `src/aot/x64_codegen.goose`,
+  `docs/wtime-aot/x64-abi.md`).
+- Match x64 loop templates before float pinning and allocate scalar and vector
+  XMM registers by unified weight (`vs_init`), keeping float lanes in XMM
+  (`f32x4.splat`, `f32x4.replace_lane`, NaN-guard `select`) and fusing bounded
+  unsigned `i32x4.trunc_sat_f32x4_u` + `i32x4.min_u` (`src/aot/x64_vreg.goose`,
+  `src/aot/x64_asm.goose`, `src/aot/x64_simd.goose`).
+
+### Fixed
+
+- Preserve pinned `RDI` and `R11` across `sparse_emit_enter` (via per-depth
+  32-byte `RBP`-relative frame slots) and load constant/spilled limits into
+  guaranteed-scratch `RCX` in `sparse_emit_latch` (`src/aot/x64_sparse.goose`,
+  `src/aot/x64_codegen.goose`).
+- Check post-`dlclose` signal chaining only for `DF_1_NODELETE` libraries
+  (`tests/fixtures/aot/c/guard_pages.c`, `scripts/test.py`).
+
 ## [0.18.36] - 2026-12-22
 
 ### Changed
