@@ -4,6 +4,31 @@ All notable changes to `wtime` are documented in this file.
 
 ## Unreleased
 
+## [0.18.31] - 2026-12-22
+
+### Fixed
+
+- Relocate standalone (`!cdylib`) `HW_CAPS_SLOT` from `R15 + 976` to unused
+  standalone context slot `R15 + 48` so downstream Linux/HTTPS launchers retain
+  slots `952..1016` without collision ([#51](https://github.com/mewhhaha/wtime/pull/51)).
+
+### Performance
+
+- Skip inlining provably non-returning void trap stubs in `x64_inline.goose`
+  (`ty.len2 == 0 && !need_wrap && end-2 == unreachable`), preserving
+  `vs_match_cold_trap` folding, deferred `i64x2` `vpair` scalar registers, and
+  dominated bounds checks across slice reads ([#51](https://github.com/mewhhaha/wtime/pull/51)).
+- Add intra-basic-block scalar local copy propagation (`Pass C`) in
+  `x64_scalarize_body` and require `use_count > 0` before pinning GP registers
+  in `x64_vreg.goose` ([#51](https://github.com/mewhhaha/wtime/pull/51)).
+
+### Testing
+
+- Add `check_cold_trap_inline_and_copy_prop` in `scripts/check_x64_opt_regressions.py`
+  verifying `HW_CAPS_SLOT = 48`, zero `punpcklqdq` on deferred `vpair` cold traps,
+  out-of-bounds trap preservation, and differential copy-propagation soundness
+  ([#51](https://github.com/mewhhaha/wtime/pull/51)).
+
 ## [0.18.30] - 2026-12-22
 
 ### Performance
