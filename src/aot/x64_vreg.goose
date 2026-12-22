@@ -4593,7 +4593,7 @@ fn vs_init(
     // pack all 5 registers with zero extra spills even in large functions!
     var gp_cands: u32[>..] = [];
     for i in 0..total_locs {
-        if !vs.local_forward[i] && last_ip[i] >= 0 && (def_count[i] + use_count[i] >= 2 || weights[i] >= 8)
+        if !vs.local_forward[i] && last_ip[i] >= 0 && use_count[i] > 0 && (def_count[i] + use_count[i] >= 2 || weights[i] >= 8)
             && !((allow_flocal || has_special_xmm_loop) && is_float_loc[i])
             && vs_is_scalar_local(offsets, i as u32) {
             gp_cands.push(i as u32);
@@ -4623,7 +4623,7 @@ fn vs_init(
         }
         var vol_cands: u32[>..] = [];
         for i in 0..total_locs {
-            if !vs.local_forward[i] && last_ip[i] >= 0 && !((allow_flocal || has_special_xmm_loop) && is_float_loc[i]) && vs_is_scalar_local(offsets, i as u32) {
+            if !vs.local_forward[i] && last_ip[i] >= 0 && use_count[i] > 0 && !((allow_flocal || has_special_xmm_loop) && is_float_loc[i]) && vs_is_scalar_local(offsets, i as u32) {
                 if (!gp_r10_crosses[i] && can_vol_r10_rsi) || (!gp_vol_crosses[i] && can_vol_rdi_r11) {
                     vol_cands.push(i as u32);
                 }
@@ -4635,6 +4635,7 @@ fn vs_init(
         var vorder: u8[4] = [0, 0, 0, 0];
         var nv: i64 = 0;
         let p0_in_rdi = can_vol_rdi_r11 && fast_ret_kind != 0 && first_scalar_param >= 0 && !vs.local_forward[first_scalar_param]
+            && use_count[first_scalar_param] > 0
             && !((allow_flocal || has_special_xmm_loop) && is_float_loc[first_scalar_param])
             && last_ip[first_scalar_param] >= 0 && !gp_vol_crosses[first_scalar_param];
         if p0_in_rdi { vorder[nv] = RDI; nv += 1; }
@@ -4658,6 +4659,7 @@ fn vs_init(
                 slot_w += weights[first_scalar_param];
                 primary = first_scalar_param;
             } else if reg == R11 && fast_ret_kind != 0 && vol_r10_rsi && fifth_scalar_param >= 0 && !vs.local_forward[fifth_scalar_param]
+                && use_count[fifth_scalar_param] > 0
                 && !((allow_flocal || has_special_xmm_loop) && is_float_loc[fifth_scalar_param])
                 && last_ip[fifth_scalar_param] >= 0 && !gp_vol_crosses[fifth_scalar_param]
                 && vs.local_reg[fifth_scalar_param] < 0 {
