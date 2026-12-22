@@ -4,6 +4,30 @@ All notable changes to `wtime` are documented in this file.
 
 ## Unreleased
 
+## [0.18.34] - 2026-12-22
+
+### Added
+
+- Optimize the Goose register interpreter with a split hot-path `fast_exec_core`,
+  wider register frames, `v128` / float / `memory.size` / `memory.grow` / `call-slow`
+  lowering, constant deduplication, and a direct-indexed sparse `mem0` page cache
+  (`src/runtime/{engine,exec,fast,rollback,store}.goose`).
+
+### Fixed
+
+- Append `.exe` during Windows `PATH` compiler lookup, place the Windows native C
+  build cache under a private child directory, preserve `TEMP` and `TMP` for child
+  compilers, and use the platform path separator when emitting C files
+  (`src/aot/{c_codegen,desktop_driver}.goose`).
+- Prove call-tree operand-stack and control-label bounds upfront via Kahn
+  topological order instead of trapping mid-call in `fast_run`, and preserve
+  per-frame label and frame capacities across `restore_callers`.
+- Fail loudly on unreachable Fast Store register exhaustion in
+  `src/aot/x64_fast_store.goose` and verify all CRC-32 alias pairs
+  ([#54](https://github.com/mewhhaha/wtime/pull/54)).
+- Preload `runtime.store` for macOS x64 `c_api_linux.goose` builds to stay within
+  `goosew v2026.6-7`'s native call stack (`scripts/build.py`).
+
 ## [0.18.33] - 2026-12-22
 
 ### Fixed
