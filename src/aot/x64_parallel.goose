@@ -593,14 +593,14 @@ fn x64_aot_worker(slot: i64, total_slots: i64, input: const u8[:], tag: i64, out
     binary::write_u32le(out, local_a.rodata.len as u32);
     binary::write_u32le(out, ext_pos.len as u32);
     for i in 0..body_ids.len {
-        x64_emit_u32(out, body_ids[i]);
-        x64_emit_u32(out, body_fn_offs[i]);
-        x64_emit_u32(out, body_fast_offs[i]);
+        { let _u: u32 = body_ids[i]; out.append([_u as! u8, (_u >> 8) as! u8, (_u >> 16) as! u8, (_u >> 24) as! u8]); }
+        { let _u: u32 = body_fn_offs[i]; out.append([_u as! u8, (_u >> 8) as! u8, (_u >> 16) as! u8, (_u >> 24) as! u8]); }
+        { let _u: u32 = body_fast_offs[i]; out.append([_u as! u8, (_u >> 8) as! u8, (_u >> 16) as! u8, (_u >> 24) as! u8]); }
     }
     for i in 0..ext_pos.len {
-        x64_emit_u32(out, ext_pos[i]);
-        x64_emit_u32(out, ext_sym[i]);
-        x64_emit_u32(out, ext_kind[i]);
+        { let _u: u32 = ext_pos[i]; out.append([_u as! u8, (_u >> 8) as! u8, (_u >> 16) as! u8, (_u >> 24) as! u8]); }
+        { let _u: u32 = ext_sym[i]; out.append([_u as! u8, (_u >> 8) as! u8, (_u >> 16) as! u8, (_u >> 24) as! u8]); }
+        { let _u: u32 = ext_kind[i]; out.append([_u as! u8, (_u >> 8) as! u8, (_u >> 16) as! u8, (_u >> 24) as! u8]); }
     }
     out.append(local_a.code);
     out.append(local_a.rodata);
