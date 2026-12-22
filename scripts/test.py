@@ -1406,7 +1406,7 @@ int main(void) {
         run([aot, str(fixtures / f"guard{n}.wasm"), "--backend", "x64", "--cdylib",
              "--guard-pages", "--jobs", str(n + 1), "-o", str(output)])
         libraries.append(str(output))
-    run([str(driver), libraries[1], libraries[0]])
+    run([str(driver), libraries[1], libraries[0], "--nodelete"])
 
     guarded = tmp / "guarded library.so"
     run([*direct, str(add_wasm), "--backend", "x64", "--cdylib", "--guard-pages", "-o", str(guarded)])

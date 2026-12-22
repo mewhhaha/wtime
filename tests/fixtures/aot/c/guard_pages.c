@@ -105,8 +105,13 @@ int main(int argc, char **argv) {
     if (!h || call(h, "load32", 65536, &res, &trap) != 1 || trap != 2) return 46;
     g_drop(h);
     drop0(h0);
+    if (raise(SIGSEGV) || !handled) return 52;
     dlclose(dl0);
     dlclose(dl1);
-    if (raise(SIGSEGV) || !handled) return 52;
+    // Only protocol libraries with DF_1_NODELETE promise this lifetime.
+    if (argc == 4 && !strcmp(argv[3], "--nodelete")) {
+        handled = 0;
+        if (raise(SIGSEGV) || !handled) return 53;
+    }
     return 0;
 }
