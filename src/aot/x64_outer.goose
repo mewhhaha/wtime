@@ -140,14 +140,20 @@ fn escape_splat(a: X64Asm&, x: u8, reg: u8) {
 
 // Registers 0..3 form the expression stack, 4..11 hold float locals, 12 the
 // coordinates, 13 the mask or -1, 14 the counts, 15 the lane offsets.
+fn x64_match_escape(m: const wdec::Module&, bi: i64, c: const wdec::Instruction[:], p: EscapeLoop&) -> bool {
+    if c.len < 34 || c.len > 180 || (c[0].u64_val as! i64) != -64 || c[1].opcode != 0x20 ||
+       (c[2].opcode != 0xb2 && c[2].opcode != 0xb3) { return false; }
+    let t = c[c.len-ESCAPE_TAIL..];
+    p = EscapeLoop { cursor: t[13].a, sum: t[10].a, iter: t[0].a, bound: t[17].a,
+                         constant: t[17].opcode == 0x41, trips: t[4].a, .. };
+    return c[1].a == p.cursor && escape_match(m,bi,c,p);
+}
+
 fn x64_escape_loop(a: X64Asm&, vs: const X64VState&, offsets: const i32[:], m: const wdec::Module&,
                    bi: i64, c: const wdec::Instruction[:]) {
-    if c.len < 34 || c.len > 180 || (c[0].u64_val as! i64) != -64 || c[1].opcode != 0x20 ||
-       (c[2].opcode != 0xb2 && c[2].opcode != 0xb3) { return; }
+    var p = EscapeLoop { .. };
+    if !x64_match_escape(m,bi,c,p) { return; }
     let t = c[c.len-ESCAPE_TAIL..];
-    var p = EscapeLoop { cursor: t[13].a, sum: t[10].a, iter: t[0].a, bound: t[17].a,
-                         constant: t[17].opcode == 0x41, trips: t[4].a, .. };
-    if c[1].a != p.cursor || !escape_match(m,bi,c,p) { return; }
     let lanes: i32 = if a.isa >= 4 { 16 } else { 8 };
     let scalar = x64_new_label(a);
     let batch = x64_new_label(a);

@@ -1186,7 +1186,7 @@ fn x64_compile_func_body(
                                         p_r11_src = arg_r as! i8;
                                         p_r11_idx = i;
                                     } else {
-                                        let w64_p = !v_pro.local_is_i32[i];
+                                        let w64_p = !v_pro.local_is_32[i];
                                         if r != arg_r { x64_mov_rr(a, w64_p, r, arg_r); }
                                         if v_pro.param_needs_home[i] {
                                             x64_mov_mr(a, true, RBP, dst_disp, r);
@@ -1204,25 +1204,25 @@ fn x64_compile_func_body(
             // Phase 2: materialize any param pinned to RDI or R11 after all incoming arg regs were read.
             if p_rdi_idx >= 0 && p_r11_idx >= 0 && (p_rdi_src as! u8) == R11 && (p_r11_src as! u8) == RDI {
                 x64_xchg_rr(a, RDI, R11);
-                if v_pro.local_is_i32[p_rdi_idx] { x64_mov_rr(a, false, RDI, RDI); }
-                if v_pro.local_is_i32[p_r11_idx] { x64_mov_rr(a, false, R11, R11); }
+                if v_pro.local_is_32[p_rdi_idx] { x64_mov_rr(a, false, RDI, RDI); }
+                if v_pro.local_is_32[p_r11_idx] { x64_mov_rr(a, false, R11, R11); }
             } else if p_rdi_idx >= 0 && (p_rdi_src as! u8) == R11 {
-                let w64_r = !v_pro.local_is_i32[p_rdi_idx];
+                let w64_r = !v_pro.local_is_32[p_rdi_idx];
                 x64_mov_rr(a, w64_r, RDI, R11);
                 if p_r11_idx >= 0 {
                     let s11 = p_r11_src as! u8;
-                    let w64_11 = !v_pro.local_is_i32[p_r11_idx];
+                    let w64_11 = !v_pro.local_is_32[p_r11_idx];
                     if s11 != R11 { x64_mov_rr(a, w64_11, R11, s11); }
                 }
             } else {
                 if p_r11_idx >= 0 {
                     let s11 = p_r11_src as! u8;
-                    let w64_11 = !v_pro.local_is_i32[p_r11_idx];
+                    let w64_11 = !v_pro.local_is_32[p_r11_idx];
                     if s11 != R11 { x64_mov_rr(a, w64_11, R11, s11); }
                 }
                 if p_rdi_idx >= 0 {
                     let sdi = p_rdi_src as! u8;
-                    let w64_di = !v_pro.local_is_i32[p_rdi_idx];
+                    let w64_di = !v_pro.local_is_32[p_rdi_idx];
                     if sdi != RDI { x64_mov_rr(a, w64_di, RDI, sdi); }
                 }
             }
@@ -1249,7 +1249,7 @@ fn x64_compile_func_body(
                                 let lr = v_pro.local_reg[i];
                                 if lr >= 0 {
                                     let r = lr as! u8;
-                                    x64_mov_rm(a, !v_pro.local_is_i32[i], r, RBP, src_disp);
+                                    x64_mov_rm(a, !v_pro.local_is_32[i], r, RBP, src_disp);
                                     if v_pro.param_needs_home[i] {
                                         x64_mov_mr(a, true, RBP, dst_disp, r);
                                     }
@@ -1290,7 +1290,7 @@ fn x64_compile_func_body(
                         let lr = v_pro.local_reg[i];
                         if lr >= 0 {
                             let r = lr as! u8;
-                            x64_mov_rm(a, !v_pro.local_is_i32[i], r, RBP, src_disp);
+                            x64_mov_rm(a, !v_pro.local_is_32[i], r, RBP, src_disp);
                             if v_pro.param_needs_home[i] {
                                 x64_mov_mr(a, true, RBP, dst_disp, r);
                             }
@@ -1615,7 +1615,7 @@ fn x64_compile_func_body(
             if !a.baseline && !sw_active && !hr_active && sparse_active.len == 0
                 && !recording && !a.recording_layout && !a.splitting && !a.outlining && !debug_info
                 && !store && a.cold_depth == 0 && v_st.stack.len == 0
-                && op == 0x20 && vs_is_scalar_local(offsets, ins.a) && v_st.local_is_i32[ins.a]
+                && op == 0x20 && vs_is_scalar_local(offsets, ins.a) && v_st.local_is_32[ins.a]
                 && ip + 5 < body.insns_start + body.insns_len
                 && m.insns[ip + 1].opcode == 0x41 && m.insns[ip + 2].opcode == 0x46
                 && m.insns[ip + 3].opcode == 0x04 && (m.insns[ip + 3].u64_val as! i64) == -64
@@ -3275,6 +3275,51 @@ fn x64_compile_func_body(
     return wtype::err_ok();
 }
 
+fn x64_reserve_xmm(a: X64Asm&, vs: X64VState&, m: const wdec::Module&, bi: i64,
+                   loops: const i64[:], offsets: const i32[:], vectors: const u32[:], stack_trap: i64, wide: bool) -> bool {
+    if a.windows_abi || vs.save_heights { return false; }
+    let body = m.bodies[bi];
+    for ip in loops {
+        if stack_trap >= 0 && vs.callee_saved_calls {
+            var sums = FloatSums {};
+            float_sums_enter(a,vs,m,bi,ip,offsets,vectors,-1,stack_trap,wide,sums,true);
+            if sums.count != 0 { return true; }
+        }
+        if a.isa >= 3 && !wide && !a.free_r13_r14 && m.memories.len > 0 {
+            let code = m.insns[ip..body.insns_start+body.insns_len];
+            var escape = EscapeLoop { .. };
+            if !a.small && x64_match_escape(m,bi,code,escape) { return true; }
+            if x64_gemm_loop(a,vs,offsets,code,stack_trap >= 0,true) { return true; }
+        }
+    }
+    return false;
+}
+
+fn x64_init_registers(a: X64Asm&, vs: X64VState&, m: const wdec::Module&, body_idx: i64,
+    offs: const i32[:], vector_globals: const u32[:], roles: const u8[:], guard_funcs: const GuardFuncInfo[:],
+    fast_lbls: const i64[:], cold_stubs: ColdStubPool&?, library_stack_trap: i64, body_fast_ret: u8,
+    callee_saved_calls: bool, indirect_safe: bool, store: bool, recording: bool, debug_info: bool, spectre: bool) {
+    let first_memory,_ = wdec::mod_memory_type(m,0);
+    let primary64 = first_memory.index_type == wtype::IndexType.I64;
+    let fidx = (m.imported_funcs as i64) + body_idx;
+    let fn_ty = m.subtypes[m.functions[body_idx]];
+    let total_locs = offs.len - 1;
+    if a.small || a.baseline { vs.inline_budget = 0; }
+    let min_mem0: u64 = if m.memories.len > 0 && !first_memory.shared {
+        first_memory.limits.min << first_memory.page_size_log2
+    } else { 0 };
+    let cs_traps = cold_stubs;
+    var allow_ct = false;
+    if cs_traps { allow_ct = !a.baseline && cs_traps.allow_traps && !recording && !debug_info && !spectre; }
+    let can_pin_r13 = a.free_r13_r14 || (a.implicit_guards && !primary64 && !store && !a.streaming && a.native_program && fidx < a.uses_r13.len && !a.uses_r13[fidx]);
+    let can_pin_r14 = a.free_r13_r14 || a.free_r14 || (!store && !a.streaming && a.native_program && fidx < a.uses_r14.len && !a.uses_r14[fidx]);
+    let vol_r10_rsi = !a.baseline && a.free_r13_r14 && callee_saved_calls && !store && !a.native_gc && a.collect < 0 && !debug_info;
+    let allow_vol_rdi_r11 = !a.baseline && !store && !a.native_gc && a.collect < 0 && !debug_info && !recording && !a.exceptions && (vol_r10_rsi || primary64);
+    vs_init(vs, m, body_idx, total_locs, fn_ty.len1, offs, min_mem0, callee_saved_calls, roles, allow_ct, guard_funcs, fast_lbls, !store, a.pre_hr_words, !a.baseline && !a.native_gc && a.collect < 0 && !debug_info && !a.recording_layout, indirect_safe, can_pin_r13, can_pin_r14, body_fast_ret, a.isa, vol_r10_rsi, a.baseline, allow_vol_rdi_r11, a.free_r13_r14, a.free_r14) { state, loops =>
+        x64_reserve_xmm(a,state,m,body_idx,loops,offs,vector_globals,library_stack_trap,primary64)
+    }
+}
+
 fn x64_compile_func(
     a: X64Asm&,
     m: const wdec::Module&,
@@ -3458,18 +3503,8 @@ fn x64_compile_func(
         let offs = fast_offsets[..total_locs + 1];
         if use_vs {
             var vs = X64VState {};
-            if a.small || a.baseline { vs.inline_budget = 0; }
-            let min_mem0: u64 = if m.memories.len > 0 && !first_memory.shared {
-                first_memory.limits.min << first_memory.page_size_log2
-            } else { 0 };
-            let cs_traps = cold_stubs;
-            var allow_ct = false;
-            if cs_traps { allow_ct = !a.baseline && cs_traps.allow_traps && !recording && !debug_info && !spectre; }
-            let can_pin_r13 = a.free_r13_r14 || (a.implicit_guards && !primary64 && !store && !a.streaming && a.native_program && fidx < a.uses_r13.len && !a.uses_r13[fidx]);
-            let can_pin_r14 = a.free_r13_r14 || a.free_r14 || (!store && !a.streaming && a.native_program && fidx < a.uses_r14.len && !a.uses_r14[fidx]);
-            let vol_r10_rsi = !a.baseline && a.free_r13_r14 && callee_saved_calls && !store && !a.native_gc && a.collect < 0 && !debug_info;
-            let allow_vol_rdi_r11 = !a.baseline && !store && !a.native_gc && a.collect < 0 && !debug_info && !recording && !a.exceptions && (vol_r10_rsi || primary64);
-            vs_init(vs, m, body_idx, total_locs, fn_ty.len1, offs, min_mem0, callee_saved_calls, roles, allow_ct, guard_funcs, fast_lbls, !store, a.pre_hr_words, !a.baseline && !a.native_gc && a.collect < 0 && !debug_info && !a.recording_layout, indirect_safe, can_pin_r13, can_pin_r14, body_fast_ret, a.isa, vol_r10_rsi, a.baseline, allow_vol_rdi_r11, a.free_r13_r14, a.free_r14);
+            x64_init_registers(a,vs,m,body_idx,offs,vector_globals,roles,guard_funcs,fast_lbls,cold_stubs,
+                library_stack_trap,body_fast_ret,callee_saved_calls,indirect_safe,store,recording,debug_info,spectre);
             return x64_compile_func_body(a, m, body_idx, func_lbls, traps, guards, dispatch, pgo, vector_globals,
                 store_stack_trap, fuel_trap, costs, spectre, interrupt_exit, store_slots, segments, canon_count,
                 alloc_fail, field_offsets, inline_body, library_stack_trap, debug_info, guard_funcs, cold_stubs,
@@ -3500,18 +3535,8 @@ fn x64_compile_func(
     if recording && !pgo_small { pgo_unroll(m,body_idx,steps); }
     if use_vs {
         var vs = X64VState {};
-        if a.small || a.baseline { vs.inline_budget = 0; }
-        let min_mem0: u64 = if m.memories.len > 0 && !first_memory.shared {
-            first_memory.limits.min << first_memory.page_size_log2
-        } else { 0 };
-        let cs_traps2 = cold_stubs;
-        var allow_ct2 = false;
-        if cs_traps2 { allow_ct2 = !a.baseline && cs_traps2.allow_traps && !recording && !debug_info && !spectre; }
-        let can_pin_r13_2 = a.free_r13_r14 || (a.implicit_guards && !primary64 && !store && !a.streaming && a.native_program && fidx < a.uses_r13.len && !a.uses_r13[fidx]);
-        let can_pin_r14_2 = a.free_r13_r14 || a.free_r14 || (!store && !a.streaming && a.native_program && fidx < a.uses_r14.len && !a.uses_r14[fidx]);
-        let vol_r10_rsi_2 = !a.baseline && a.free_r13_r14 && callee_saved_calls && !store && !a.native_gc && a.collect < 0 && !debug_info;
-        let allow_vol_rdi_r11_2 = !a.baseline && !store && !a.native_gc && a.collect < 0 && !debug_info && !recording && !a.exceptions && (vol_r10_rsi_2 || primary64);
-        vs_init(vs, m, body_idx, total_locs, fn_ty.len1, offsets, min_mem0, callee_saved_calls, roles, allow_ct2, guard_funcs, fast_lbls, !store, a.pre_hr_words, !a.baseline && !a.native_gc && a.collect < 0 && !debug_info && !a.recording_layout, indirect_safe, can_pin_r13_2, can_pin_r14_2, body_fast_ret, a.isa, vol_r10_rsi_2, a.baseline, allow_vol_rdi_r11_2, a.free_r13_r14, a.free_r14);
+        x64_init_registers(a,vs,m,body_idx,offsets,vector_globals,roles,guard_funcs,fast_lbls,cold_stubs,
+            library_stack_trap,body_fast_ret,callee_saved_calls,indirect_safe,store,recording,debug_info,spectre);
         return x64_compile_func_body(a, m, body_idx, func_lbls, traps, guards, dispatch, pgo, vector_globals,
             store_stack_trap, fuel_trap, costs, spectre, interrupt_exit, store_slots, segments, canon_count,
             alloc_fail, field_offsets, inline_body, library_stack_trap, debug_info, guard_funcs, cold_stubs,

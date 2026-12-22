@@ -43,7 +43,7 @@ struct FloatSums {
 
 fn float_sums_enter(a: X64Asm&, vs: const X64VState&, m: const wdec::Module&, bi: i64,
                     ip: i64, offsets: const i32[:], vectors: const u32[:],
-                    outer_end_lbl: i64, stack_trap: i64, memory64: bool, sums: FloatSums&) {
+                    outer_end_lbl: i64, stack_trap: i64, memory64: bool, sums: FloatSums&, probe: bool = false) {
     if vs.flocal_pinned_mask != 0 { return; }
     let body = m.bodies[bi];
     let end = body.insns_start + body.insns_len;
@@ -101,6 +101,7 @@ fn float_sums_enter(a: X64Asm&, vs: const X64VState&, m: const wdec::Module&, bi
         sums.used[slot] = false;
         sums.high[slot] = false;
         sums.count += 1;
+        if probe { return; }
         sums.exit_ip = if outer { stop+1 } else { stop };
         let x = 10+(slot as u8);
         if reg < 0 {
