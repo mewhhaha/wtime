@@ -846,7 +846,7 @@ fn x64_compile_func_body(
         && v_sp_init && v_sp_init.active {
         sparse_analyze_func(m, body_idx, sparse_set);
     }
-    let sparse_bytes: i32 = if sparse_set.max_depth > 0 { sparse_set.max_depth * 16 } else { 0 };
+    let sparse_bytes: i32 = if sparse_set.max_depth > 0 { sparse_set.max_depth * 32 } else { 0 };
     if checked {
         if store { store_poll_interrupt(a,interrupt_exit); }
         // Mapped direct calls can reserve space for a wider tail target
