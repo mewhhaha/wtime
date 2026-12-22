@@ -93,7 +93,7 @@ fn x64_scalar_bounds(a: X64Asm&, wide: bool, offset: u64, width: u64, trap: i64,
         return;
     }
     if a.implicit_guards64 && mem0 && wide && !spectre && offset <= MEM64_GUARD_TAIL && width <= MEM64_GUARD_TAIL - offset {
-        if a.free_r13_r14 { x64_alu_rm(a, true, 0x3B, RAX, R15, MEM0_LEN_SLOT); }
+        if a.free_r13_r14 { x64_alu_rm(a, true, 0x3B, RAX, R15, a.mem0_len_slot); }
         else { x64_cmp_rr(a, true, RAX, R13); }
         x64_jcc(a, CC_AE, trap);
         if offset != 0 {
@@ -112,7 +112,7 @@ fn x64_scalar_bounds(a: X64Asm&, wide: bool, offset: u64, width: u64, trap: i64,
         x64_add_rr(a,true,RAX,RDX);
     }
     x64_lea_disp(a,RDX,RAX,(width-1) as i32);
-    if a.free_r13_r14 { x64_alu_rm(a,true,0x3B,RDX,R15,MEM0_LEN_SLOT); }
+    if a.free_r13_r14 { x64_alu_rm(a,true,0x3B,RDX,R15,a.mem0_len_slot); }
     else { x64_cmp_rr(a,true,RDX,R13); }
     x64_jcc(a,CC_AE,trap);
     x64_alu_rr(a,true,0x19,R11,R11); // sbb r11, r11
@@ -2628,7 +2628,7 @@ fn x64_compile_func_body(
                 x64_mov_rm(a,true,RDX,R14,disp);
                 x64_stack_slot(a,RDX,0,op == 0x23);
             } else if a.free_r13_r14 || a.free_r14 {
-                x64_stack_slot(a,R15,1024+disp,op == 0x23);
+                x64_stack_slot(a,R15,a.globals_offset+disp,op == 0x23);
             } else { x64_stack_slot(a,R14,disp,op == 0x23); }
         } else if op >= 0x28 && op <= 0x35 {
             x64_pop(a, RAX);
@@ -2900,7 +2900,7 @@ fn x64_compile_func_body(
                     x64_mov_rr(a, true, R11, RDI);
                     x64_add_rr(a, true, R11, RCX);
                     x64_jcc(a, CC_B, trap_lbl);
-                    if a.free_r13_r14 { x64_alu_rm(a, true, 0x3B, R11, R15, MEM0_LEN_SLOT); }
+                    if a.free_r13_r14 { x64_alu_rm(a, true, 0x3B, R11, R15, a.mem0_len_slot); }
                     else { x64_cmp_rr(a, true, R11, R13); }
                     x64_jcc(a, CC_A, trap_lbl);
                     if spectre { store_fence(a); }
@@ -2972,13 +2972,13 @@ fn x64_compile_func_body(
                     x64_mov_rr(a, true, RAX, R11);
                     x64_add_rr(a, true, RAX, RCX);
                     x64_jcc(a, CC_B, trap_lbl);
-                    if a.free_r13_r14 { x64_alu_rm(a, true, 0x3B, RAX, R15, MEM0_LEN_SLOT); }
+                    if a.free_r13_r14 { x64_alu_rm(a, true, 0x3B, RAX, R15, a.mem0_len_slot); }
                     else { x64_cmp_rr(a, true, RAX, R13); }
                     x64_jcc(a, CC_A, trap_lbl);
                     x64_mov_rr(a, true, RAX, RDI);
                     x64_add_rr(a, true, RAX, RCX);
                     x64_jcc(a, CC_B, trap_lbl);
-                    if a.free_r13_r14 { x64_alu_rm(a, true, 0x3B, RAX, R15, MEM0_LEN_SLOT); }
+                    if a.free_r13_r14 { x64_alu_rm(a, true, 0x3B, RAX, R15, a.mem0_len_slot); }
                     else { x64_cmp_rr(a, true, RAX, R13); }
                     x64_jcc(a, CC_A, trap_lbl);
                     if spectre { store_fence(a); }
@@ -3919,7 +3919,7 @@ fn x64_init_memory(a: X64Asm&, m: const wdec::Module&, guards: bool, trap_lbl: i
         x64_mov_mr(a,true,R15,XL_MEMORY,RDX);
     }
     x64_mov_ri64(a, R13, init_pages << shift);
-    if a.free_r13_r14 { x64_mov_mr(a, true, R15, MEM0_LEN_SLOT, R13); }
+    if a.free_r13_r14 { x64_mov_mr(a, true, R15, a.mem0_len_slot, R13); }
     if guards {
         if precommit_rw {
             // Lower 64 KiB PROT_NONE guard page.
@@ -4612,6 +4612,18 @@ fn compile_x64_emit_all(
         && !m.memories[0].shared
         && m.memories[0].index_type == wtype::IndexType.I64
         && m.memories[0].page_size_log2 == 16;
+    // With no imports or extra memories, guest calls never switch to a
+    // host view. Use the existing length field as the sole source of truth
+    // across grow, trap and return. The standalone layout starts at 1024.
+    let cache_session = session;
+    let incremental = if cache_session { cache_session.enabled } else { false };
+    if library && implicit_guards && m.imported_funcs == 0 && m.memories.len == 1
+        && !a.native_gc && !a.exceptions && !a.baseline && !debug_info && !a.small
+        && pgo == null && pblobs == null && !incremental {
+        a.mem0_len_slot = XL_LENGTH;
+        a.globals_offset = 128;
+        a.free_r13_r14 = true;
+    }
     a.implicit_guards = implicit_guards;
     a.implicit_guards64 = implicit_guards64;
     let grow_guards = (guards || lazy_sparse || implicit_guards || implicit_guards64) && !precommit_host;
@@ -4833,12 +4845,12 @@ fn compile_x64_emit_all(
         let pg_ci = pgo;
         if pg_ci && pg_ci.path.len != 0 { x64_profile_init(a,pg_ci,allocation,true); }
         x64_init_drop_flags(a,m);
-        x64_mov_ri32(a, RAX, 1);
-        x64_mov_mr(a, true, R15, 48, RAX);
+        if a.has_hw_caps { x64_probe_hw_caps(a); }
+        else { x64_mov_mi32(a,true,R15,HW_CAPS_SLOT,4); }
         if m.has_start {
             x64_call(a, func_lbls[m.start_func]);
             store_check_exception(a,a.uncaught);
-            x64_mov_mr(a, true, R15, 40, R13);
+            if !a.free_r13_r14 { x64_mov_mr(a, true, R15, 40, R13); }
         }
         x64_pop(a, R9); x64_pop(a, R8);
         x64_pop(a, RCX); x64_pop(a, RDX); x64_pop(a, RSI); x64_pop(a, RDI);
@@ -5159,7 +5171,7 @@ fn compile_x64_after_imports(
     if m.imported_tables != 0 { return wtype::err_new(wtype::ErrorKind.Link, "x64 requires locally defined tables"); }
     let base: u32 = if cdylib { 128 } else { 1024 };
     a.native_program = !cdylib;
-    a.has_hw_caps = !cdylib && !a.windows_abi;
+    a.has_hw_caps = !a.windows_abi && (!cdylib || (library && !a.direct_exports));
     let has_gc = x64_module_has_gc(m);
     let has_globals = m.globals.len != 0 || m.imported_globals != 0;
     let has_segs = m.elements.len != 0 || m.data.len != 0;

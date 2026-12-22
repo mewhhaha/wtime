@@ -68,7 +68,7 @@ fn host_guest_clock(a: X64Asm&, wasi: bool, wall: bool) {
         x64_mov_rr(a, true, RDX, R9);
         x64_add_ri(a, true, RDX, 8);
         x64_mov_ri32(a, RAX, 21);
-        if a.free_r13_r14 { x64_alu_rm(a, true, 0x3B, RDX, R15, MEM0_LEN_SLOT); }
+        if a.free_r13_r14 { x64_alu_rm(a, true, 0x3B, RDX, R15, a.mem0_len_slot); }
         else { x64_cmp_rr(a, true, RDX, R13); }
         x64_jcc(a, CC_A, finish);
         x64_mov_rm(a, false, RDI, RSP, 24);
@@ -521,7 +521,7 @@ fn host_range(a: X64Asm&, base: u8, size: u8, fault: i64) {
     x64_mov_rr(a, true, RAX, base);
     x64_add_rr(a, true, RAX, size);
     x64_jcc(a, CC_B, fault);
-    if a.free_r13_r14 { x64_alu_rm(a, true, 0x3B, RAX, R15, MEM0_LEN_SLOT); }
+    if a.free_r13_r14 { x64_alu_rm(a, true, 0x3B, RAX, R15, a.mem0_len_slot); }
     else { x64_cmp_rr(a, true, RAX, R13); }
     x64_jcc(a, CC_A, fault);
 }
@@ -635,7 +635,7 @@ fn host_wasi_args(a: X64Asm&, sizes: bool, wide: bool) {
     x64_bind(a, scan);
     x64_load_idx8_zx(a, RDX, RSI, RCX);
     if !sizes {
-        if a.free_r13_r14 { x64_alu_rm(a, true, 0x3B, RDI, R15, MEM0_LEN_SLOT); }
+        if a.free_r13_r14 { x64_alu_rm(a, true, 0x3B, RDI, R15, a.mem0_len_slot); }
         else { x64_cmp_rr(a, true, RDI, R13); }
         x64_jcc(a, CC_AE, fault);
         x64_store_idx8(a, R12, RDI, RDX);

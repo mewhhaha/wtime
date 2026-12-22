@@ -1796,7 +1796,7 @@ fn vs_emit_cold_stubs(a: X64Asm&, pool: const ColdStubPool&) {
     }
 }
 
-// Shared module-level fast memory.fill helper for current memory (R12=base, R13/[R15+MEM0_LEN_SLOT]=len).
+// Shared module-level fast memory.fill helper for current memory (R12=base, R13/[R15+a.mem0_len_slot]=len).
 // ABI: RDI = dst (zext if mem32), RAX = val (al), RCX = len (zext if mem32).
 // Preserves all callee-saved GP regs [RBX, R8, R9, R10, RSI, R13, R14] and XMM4..XMM15.
 fn vs_emit_fast_memset_helper(a: X64Asm&, lbl: i64, trap_lbl: i64, memory64: bool = true) {
@@ -1808,7 +1808,7 @@ fn vs_emit_fast_memset_helper(a: X64Asm&, lbl: i64, trap_lbl: i64, memory64: boo
         x64_add_rr(a, true, R11, RCX);
         x64_jcc(a, CC_B, trap_lbl);
     }
-    if a.free_r13_r14 { x64_alu_rm(a, true, 0x3B, R11, R15, MEM0_LEN_SLOT); }
+    if a.free_r13_r14 { x64_alu_rm(a, true, 0x3B, R11, R15, a.mem0_len_slot); }
     else { x64_cmp_rr(a, true, R11, R13); }
     x64_jcc(a, CC_A, trap_lbl);
     x64_add_rr(a, true, RDI, R12);
@@ -1946,14 +1946,14 @@ fn vs_emit_small_chk_helpers(a: X64Asm&, base_lbl: i64, used: const u64[3]&, tra
         let reg = VS_SMALL_CHK_REGS[idx / 16];
         let sum = VS_SMALL_CHK_SUMS[idx % 16];
         if sum == 1 {
-            if a.free_r13_r14 { x64_alu_rm(a, true, 0x3B, reg, R15, MEM0_LEN_SLOT); }
+            if a.free_r13_r14 { x64_alu_rm(a, true, 0x3B, reg, R15, a.mem0_len_slot); }
             else { x64_cmp_rr(a, true, reg, R13); }
             x64_jcc(a, CC_AE, trap_lbl);
             x64_ret(a);
         } else {
             x64_add_ri(a, true, reg, sum as! i32);
             x64_jcc(a, CC_B, trap_lbl);
-            if a.free_r13_r14 { x64_alu_rm(a, true, 0x3B, reg, R15, MEM0_LEN_SLOT); }
+            if a.free_r13_r14 { x64_alu_rm(a, true, 0x3B, reg, R15, a.mem0_len_slot); }
             else { x64_cmp_rr(a, true, reg, R13); }
             x64_jcc(a, CC_A, trap_lbl);
             x64_sub_ri(a, true, reg, sum as! i32);
@@ -1973,7 +1973,7 @@ fn vs_emit_fast_memcpy_helper(a: X64Asm&, lbl: i64, trap_lbl: i64, memory64: boo
     if !memory64 {
         // 32-bit zext R11 + zext RCX <= 0x1FFFFFFFE never overflows 64 bits.
         if a.free_r13_r14 {
-            x64_mov_rm(a, true, RDX, R15, MEM0_LEN_SLOT);
+            x64_mov_rm(a, true, RDX, R15, a.mem0_len_slot);
             x64_lea_sib_w(a, true, RAX, R11, RCX);
             x64_cmp_rr(a, true, RAX, RDX);
             x64_jcc(a, CC_A, trap_lbl);
@@ -1992,13 +1992,13 @@ fn vs_emit_fast_memcpy_helper(a: X64Asm&, lbl: i64, trap_lbl: i64, memory64: boo
         x64_mov_rr(a, true, RAX, R11);
         x64_add_rr(a, true, RAX, RCX);
         x64_jcc(a, CC_B, trap_lbl);
-        if a.free_r13_r14 { x64_alu_rm(a, true, 0x3B, RAX, R15, MEM0_LEN_SLOT); }
+        if a.free_r13_r14 { x64_alu_rm(a, true, 0x3B, RAX, R15, a.mem0_len_slot); }
         else { x64_cmp_rr(a, true, RAX, R13); }
         x64_jcc(a, CC_A, trap_lbl);
         x64_mov_rr(a, true, RAX, RDI);
         x64_add_rr(a, true, RAX, RCX);
         x64_jcc(a, CC_B, trap_lbl);
-        if a.free_r13_r14 { x64_alu_rm(a, true, 0x3B, RAX, R15, MEM0_LEN_SLOT); }
+        if a.free_r13_r14 { x64_alu_rm(a, true, 0x3B, RAX, R15, a.mem0_len_slot); }
         else { x64_cmp_rr(a, true, RAX, R13); }
         x64_jcc(a, CC_A, trap_lbl);
     }
@@ -2050,7 +2050,7 @@ fn vs_emit_fast_memcpy_helper(a: X64Asm&, lbl: i64, trap_lbl: i64, memory64: boo
     x64_ret(a);
     x64_bind(a, l_zero);
     if a.free_r13_r14 {
-        x64_mov_rm(a, true, RDX, R15, MEM0_LEN_SLOT);
+        x64_mov_rm(a, true, RDX, R15, a.mem0_len_slot);
         x64_cmp_rr(a, true, R11, RDX);
         x64_jcc(a, CC_A, trap_lbl);
         x64_cmp_rr(a, true, RDI, RDX);
@@ -2172,7 +2172,7 @@ fn vs_emit_mem0_grow_helper(a: X64Asm&, lbl: i64, memory64: bool, guards: bool,
         if page_size_log2 == 0 {
             x64_mov_rr(a, true, RSI, RDX);
         } else {
-            if a.free_r13_r14 { x64_alu_rm(a, true, 0x03, RDI, R15, MEM0_LEN_SLOT); }
+            if a.free_r13_r14 { x64_alu_rm(a, true, 0x03, RDI, R15, a.mem0_len_slot); }
             else { x64_add_rr(a, true, RDI, R13); }
             x64_mov_rr(a, true, RSI, RCX);
             x64_shift_imm(a, true, 4, RSI, 16);
@@ -2191,7 +2191,7 @@ fn vs_emit_mem0_grow_helper(a: X64Asm&, lbl: i64, memory64: bool, guards: bool,
     }
     x64_mov_mr(a, true, R15, 0, RDX);
     if page_size_log2 != 0 { x64_shift_imm(a, true, 4, RDX, 16); }
-    if a.free_r13_r14 { x64_mov_mr(a, true, R15, MEM0_LEN_SLOT, RDX); }
+    if a.free_r13_r14 { x64_mov_mr(a, true, R15, a.mem0_len_slot, RDX); }
     else { x64_mov_rr(a, true, R13, RDX); }
     if update_extra0 {
         x64_mov_mr(a, true, R15, extra0_off, RDX);
@@ -6878,7 +6878,7 @@ fn vs_emit_fast_bounds(a: X64Asm&, vs: X64VState&, offsets: const i32[:],
         }
     }
     if g64 || (offset == 0 && width == 1) {
-        if a.free_r13_r14 { x64_alu_rm(a, true, 0x3B, areg, R15, MEM0_LEN_SLOT); }
+        if a.free_r13_r14 { x64_alu_rm(a, true, 0x3B, areg, R15, a.mem0_len_slot); }
         else { x64_cmp_rr(a, true, areg, R13); }
         x64_jcc(a, CC_AE, trap_lbl);
         return;
@@ -6886,11 +6886,11 @@ fn vs_emit_fast_bounds(a: X64Asm&, vs: X64VState&, offsets: const i32[:],
     let tmp = vs_alloc_reg(a, vs, offsets, avoid_mask | vs_reg_bit(areg));
     if a.free_r13_r14 && !memory64 {
         x64_lea_disp(a, tmp, areg, sum as! i32);
-        x64_alu_rm(a, true, 0x3B, tmp, R15, MEM0_LEN_SLOT);
+        x64_alu_rm(a, true, 0x3B, tmp, R15, a.mem0_len_slot);
         x64_jcc(a, CC_A, trap_lbl);
     } else if vs.min_mem0_bytes >= sum {
         if a.free_r13_r14 {
-            x64_mov_rm(a, true, tmp, R15, MEM0_LEN_SLOT);
+            x64_mov_rm(a, true, tmp, R15, a.mem0_len_slot);
             x64_sub_ri(a, true, tmp, sum as! i32);
         } else {
             x64_lea_disp(a, tmp, R13, (0 - (sum as i64)) as! i32);
@@ -6902,7 +6902,7 @@ fn vs_emit_fast_bounds(a: X64Asm&, vs: X64VState&, offsets: const i32[:],
         x64_cmp_rr(a, true, tmp, R13);
         x64_jcc(a, CC_A, trap_lbl);
     } else {
-        if a.free_r13_r14 { x64_mov_rm(a, true, tmp, R15, MEM0_LEN_SLOT); }
+        if a.free_r13_r14 { x64_mov_rm(a, true, tmp, R15, a.mem0_len_slot); }
         else { x64_mov_rr(a, true, tmp, R13); }
         x64_sub_ri(a, true, tmp, sum as! i32);
         x64_jcc(a, CC_B, trap_lbl);
@@ -8612,7 +8612,7 @@ fn vs_step_calls(
             let resume_lbl = x64_new_label(a);
             let use_r15_g = a.free_r13_r14 || a.free_r14;
             let gbase = if use_r15_g { R15 } else { R14 };
-            let gdisp = (if use_r15_g { 1024 } else { 0 }) + gi.global_idx * 8;
+            let gdisp = (if use_r15_g { a.globals_offset } else { 0 }) + gi.global_idx * 8;
             x64_cmp_mi8(a, gi.is64, gbase, gdisp, 0);
             x64_jcc(a, CC_NE, cold_lbl);
             x64_bind(a, resume_lbl);
@@ -8701,7 +8701,7 @@ fn vs_step_calls(
         let resume_lbl = x64_new_label(a);
         let use_r15_g2 = a.free_r13_r14 || a.free_r14;
         let gbase2 = if use_r15_g2 { R15 } else { R14 };
-        let gdisp2 = (if use_r15_g2 { 1024 } else { 0 }) + gi.global_idx * 8;
+        let gdisp2 = (if use_r15_g2 { a.globals_offset } else { 0 }) + gi.global_idx * 8;
         x64_cmp_mi8(a, gi.is64, gbase2, gdisp2, 0);
         x64_jcc(a, CC_NE, cold_lbl);
         if total_add != 0 {
@@ -10546,7 +10546,7 @@ fn vs_step_bulk(
             }
             let dm = vs_reg_bit(dreg);
             if n == 0 {
-                if a.free_r13_r14 { x64_alu_rm(a, true, 0x3B, dreg, R15, MEM0_LEN_SLOT); }
+                if a.free_r13_r14 { x64_alu_rm(a, true, 0x3B, dreg, R15, a.mem0_len_slot); }
                 else { x64_cmp_rr(a, true, dreg, R13); }
                 x64_jcc(a, CC_A, ctx.traps.bounds);
                 if val_v.kind == VK_REG { vs_free_reg(vs, val_v.reg); }
@@ -10651,10 +10651,10 @@ fn vs_step_bulk(
             }
             let both = sm | vs_reg_bit(dreg);
             if n == 0 {
-                if a.free_r13_r14 { x64_alu_rm(a, true, 0x3B, sreg, R15, MEM0_LEN_SLOT); }
+                if a.free_r13_r14 { x64_alu_rm(a, true, 0x3B, sreg, R15, a.mem0_len_slot); }
                 else { x64_cmp_rr(a, true, sreg, R13); }
                 x64_jcc(a, CC_A, ctx.traps.bounds);
-                if a.free_r13_r14 { x64_alu_rm(a, true, 0x3B, dreg, R15, MEM0_LEN_SLOT); }
+                if a.free_r13_r14 { x64_alu_rm(a, true, 0x3B, dreg, R15, a.mem0_len_slot); }
                 else { x64_cmp_rr(a, true, dreg, R13); }
                 x64_jcc(a, CC_A, ctx.traps.bounds);
                 if down { vs_free_reg(vs, dreg); }
@@ -10677,13 +10677,13 @@ fn vs_step_bulk(
                 let btmp = vs_alloc_reg(a, vs, offsets, both);
                 if vs.min_mem0_bytes >= n {
                     if a.free_r13_r14 {
-                        x64_mov_rm(a, true, btmp, R15, MEM0_LEN_SLOT);
+                        x64_mov_rm(a, true, btmp, R15, a.mem0_len_slot);
                         x64_sub_ri(a, true, btmp, n as! i32);
                     } else {
                         x64_lea_disp(a, btmp, R13, (0 - (n as i64)) as! i32);
                     }
                 } else {
-                    if a.free_r13_r14 { x64_mov_rm(a, true, btmp, R15, MEM0_LEN_SLOT); }
+                    if a.free_r13_r14 { x64_mov_rm(a, true, btmp, R15, a.mem0_len_slot); }
                     else { x64_mov_rr(a, true, btmp, R13); }
                     x64_sub_ri(a, true, btmp, n as! i32);
                     x64_jcc(a, CC_B, ctx.traps.bounds);
@@ -10909,7 +10909,7 @@ fn vs_step_bulk(
             x64_add_rr(a, true, R11, RCX);
             x64_jcc(a, CC_B, ctx.traps.bounds);
         }
-        if a.free_r13_r14 { x64_alu_rm(a, true, 0x3B, R11, R15, MEM0_LEN_SLOT); }
+        if a.free_r13_r14 { x64_alu_rm(a, true, 0x3B, R11, R15, a.mem0_len_slot); }
         else { x64_cmp_rr(a, true, R11, R13); }
         x64_jcc(a, CC_A, ctx.traps.bounds);
         x64_add_rr(a, true, RDI, R12);
@@ -12406,7 +12406,7 @@ fn vs_step(
         && !(vs.store_mode && m.insns[ip].a < m.imported_globals) {
         let use_r15_g = a.free_r13_r14 || a.free_r14;
         let gbase = if use_r15_g { R15 } else { R14 };
-        let disp = (if use_r15_g { 1024 } else { 0 }) + ((m.insns[ip].a as i64) * 8) as! i32;
+        let disp = (if use_r15_g { a.globals_offset } else { 0 }) + ((m.insns[ip].a as i64) * 8) as! i32;
         if op == 0x23 {
             // An unused or no-op save/restore local snapshot of a scalar global has no side effects.
             if ip + 1 < ins_end && m.insns[ip + 1].opcode == 0x21
@@ -14438,21 +14438,21 @@ fn vs_step(
         return false, ip;
     }
     if op == 0x3F {
-    // memory.size (memory 0) + fused `memory.size << 16` -> R13 (or [R15 + MEM0_LEN_SLOT])
+    // memory.size (memory 0) + fused `memory.size << 16` -> R13 (or [R15 + a.mem0_len_slot])
     if op == 0x3F && ctx.memory == 0 && !vs.store_mode {
         if ip + 2 < ins_end {
             let n1 = m.insns[ip + 1];
             let n2 = m.insns[ip + 2];
             if ctx.memory64 && n1.opcode == 0x42 && n1.u64_val == 16 && n2.opcode == 0x86 {
                 let r = vs_alloc_reg(a, vs, offsets);
-                if a.free_r13_r14 { x64_mov_rm(a, true, r, R15, MEM0_LEN_SLOT); }
+                if a.free_r13_r14 { x64_mov_rm(a, true, r, R15, a.mem0_len_slot); }
                 else { x64_mov_rr(a, true, r, R13); }
                 vs.stack.push(VVal { kind: VK_REG, reg: r, .. });
                 return true, ip + 3;
             }
             if !ctx.memory64 && n1.opcode == 0x41 && n1.a == 16 && n2.opcode == 0x74 {
                 let r = vs_alloc_reg(a, vs, offsets);
-                if a.free_r13_r14 { x64_mov_rm(a, false, r, R15, MEM0_LEN_SLOT); }
+                if a.free_r13_r14 { x64_mov_rm(a, false, r, R15, a.mem0_len_slot); }
                 else { x64_mov_rr(a, false, r, R13); }
                 vs.stack.push(VVal { kind: VK_REG, reg: r, zext32: true, .. });
                 return true, ip + 3;

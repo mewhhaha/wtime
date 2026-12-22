@@ -793,7 +793,7 @@ fn x64_crc32_loop(
     x64_mov_rr(a, true, RAX, RDX);
     x64_add_rr(a, true, RAX, RCX);
     x64_jcc(a, CC_B, l_bail);
-    if a.free_r13_r14 { x64_alu_rm(a, true, 0x3B, RAX, R15, MEM0_LEN_SLOT); }
+    if a.free_r13_r14 { x64_alu_rm(a, true, 0x3B, RAX, R15, a.mem0_len_slot); }
     else { x64_cmp_rr(a, true, RAX, R13); }
     x64_jcc(a, CC_A, l_bail);
 
@@ -823,7 +823,7 @@ fn x64_crc32_loop(
     x64_mov_rr(a, true, R11, RAX);
     x64_add_ri(a, true, R11, 1024);
     x64_jcc(a, CC_B, l_bail);
-    if a.free_r13_r14 { x64_alu_rm(a, true, 0x3B, R11, R15, MEM0_LEN_SLOT); }
+    if a.free_r13_r14 { x64_alu_rm(a, true, 0x3B, R11, R15, a.mem0_len_slot); }
     else { x64_cmp_rr(a, true, R11, R13); }
     x64_jcc(a, CC_A, l_bail);
 

@@ -167,7 +167,7 @@ fn store_memory_init(a: X64Asm&, m: const wdec::Module&, data: u32, offsets: con
     x64_mov_rr(a,true,R8,RDI);
     x64_add_rr(a,true,R8,RCX);
     x64_jcc(a,CC_B,bounds);
-    if a.free_r13_r14 { x64_alu_rm(a,true,0x3B,R8,R15,MEM0_LEN_SLOT); }
+    if a.free_r13_r14 { x64_alu_rm(a,true,0x3B,R8,R15,a.mem0_len_slot); }
     else { x64_cmp_rr(a,true,R8,R13); }
     x64_jcc(a,CC_A,bounds);
     segment_range(a,m,seg,wtype::span_len(m.data[data].bytes) as u32,1,bounds,spectre);

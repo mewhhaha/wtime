@@ -22,9 +22,7 @@ let R12: u8 = 12;
 let R13: u8 = 13;
 let R14: u8 = 14;
 let R15: u8 = 15;
-let MEM0_LEN_SLOT: i32 = 968;
-// Standalone (!cdylib) CPU capability bitmask; slot 48 is cdylib-only otherwise
-// and avoids [952..1016] used by downstream Linux/HTTPS launchers.
+// Capability bits 0..1 share the library initialization word (bit 2).
 let HW_CAPS_SLOT: i32 = 48;
 let MEM64_GUARD_TAIL: u64 = 0x400000; // 4 MiB PROT_NONE tail for standalone memory64 guard-page BCE
 
@@ -224,6 +222,8 @@ root struct X64Asm {
     static_table0: bool = false,
     static_table0_slots: i32[>..] = [],
     free_r13_r14: bool = false,
+    mem0_len_slot: i32 = 968,
+    globals_offset: i32 = 1024,
     free_r14: bool = false,
     import_ref_state: u8 = 0, // 0=unknown, 1=false, 2=true
     cold_outlining: bool = false,
@@ -1194,6 +1194,7 @@ fn x64_probe_hw_caps(a: X64Asm&) {
     x64_jcc(a, CC_E, l_done);
     x64_alu_ri(a, false, 1, RDI, 2); // or edi, 2
     x64_bind(a, l_done);
+    if !a.native_program { x64_alu_ri(a,false,1,RDI,4); }
     x64_mov_mr(a, true, R15, HW_CAPS_SLOT, RDI);
 }
 

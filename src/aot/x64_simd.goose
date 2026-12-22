@@ -23,7 +23,7 @@ fn x64_emit_mem_bounds(a: X64Asm&, is64: bool, offset: u64, width: u64, trap_lbl
     x64_mov_rr(a, true, RDX, RAX);
     x64_add_ri(a, true, RDX, width as! i32);
     x64_jcc(a, CC_B, trap_lbl);
-    if a.free_r13_r14 { x64_alu_rm(a, true, 0x3B, RDX, R15, MEM0_LEN_SLOT); }
+    if a.free_r13_r14 { x64_alu_rm(a, true, 0x3B, RDX, R15, a.mem0_len_slot); }
     else { x64_cmp_rr(a, true, RDX, R13); }
     x64_jcc(a, CC_A, trap_lbl);
 }

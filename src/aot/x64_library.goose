@@ -386,7 +386,7 @@ fn xl_resume(a: X64Asm&) {
         x64_mov_mr(a,true,R15,a.gc_state+16,RDX);
     }
     let save = x64_new_label(a);
-    x64_mov_mr(a,true,R15,XL_LENGTH,R13);
+    if !a.free_r13_r14 { x64_mov_mr(a,true,R15,XL_LENGTH,R13); }
     x64_mov_rm(a,true,RDX,RSP,24);
     x64_mov_mr(a,true,R15,XL_HOST_SP,RDX);
     x64_mov_ri32(a,RCX,0);

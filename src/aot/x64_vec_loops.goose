@@ -1252,7 +1252,7 @@ fn vec_emit_stream_check_safe(
         x64_add_ri(a, true, R11, tail_add as! i32);
         x64_jcc(a, CC_B, scalar_lbl);
     }
-    if a.free_r13_r14 { x64_alu_rm(a, true, 0x3B, R11, R15, MEM0_LEN_SLOT); }
+    if a.free_r13_r14 { x64_alu_rm(a, true, 0x3B, R11, R15, a.mem0_len_slot); }
     else { x64_cmp_rr(a, true, R11, R13); }
     x64_jcc(a, CC_A, scalar_lbl);
 }
