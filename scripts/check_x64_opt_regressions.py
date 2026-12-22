@@ -1435,6 +1435,287 @@ def check_bb_only_self_assign(aot: str, conf: str, wgoose: str, tmp: Path) -> No
         run([str(exe)])
 
 
+def check_crc32_avx2_and_leaf_traps(aot: str, conf: str, tmp: Path) -> None:
+    """Verify runtime-guarded PCLMULQDQ CRC-32, AVX2 memory.fill/copy, and cold-trap leaf R14/RDI/R11."""
+    import zlib as _zlib
+
+    # 1. CRC-32 (memory32 + memory64): lengths across threshold 129, unaligned offsets,
+    # non-zero initial CRCs, pinned v128 preservation, mutated-table negative control, and OOB trap.
+    def s32(v: int) -> int:
+        v &= 0xFFFFFFFF
+        return v - 0x100000000 if v >= 0x80000000 else v
+
+    def s64(v: int) -> int:
+        v &= 0xFFFFFFFFFFFFFFFF
+        return v - 0x10000000000000000 if v >= 0x8000000000000000 else v
+
+    def scalar_crc(tbl: list[int], crc: int, data: bytes) -> int:
+        c = crc & 0xFFFFFFFF
+        for b in data:
+            c = tbl[(c ^ b) & 0xFF] ^ (c >> 8)
+        return c & 0xFFFFFFFF
+
+    ieee_tbl = []
+    for n in range(256):
+        c = n
+        for _ in range(8):
+            c = (0xEDB88320 ^ (c >> 1)) if (c & 1) else (c >> 1)
+        ieee_tbl.append(c)
+
+    payload = bytes((i * 73 + 19) & 0xFF for i in range(4200))
+    lengths = [0, 1, 63, 64, 128, 129, 130, 191, 192, 193, 255, 256, 257, 513, 1024, 4097]
+    inits = [0x00000000, 0x12345678, 0xDEADBEEF, 0xFFFFFFFF]
+
+    for is64 in (False, True):
+        ity = "i64" if is64 else "i32"
+        mem_decl = '(memory (export "memory") i64 2 2)' if is64 else '(memory (export "memory") 2 2)'
+        load_byte = f"(i32.load8_u ({ity}.add (local.get $ptr) (local.get $i)))"
+        # Exercise BOTH unsigned ge_u (with v128 kept live across loop) and signed ge_s.
+        crc_wat = f"""(module
+          {mem_decl}
+          (func $init_tbl (param $base {ity})
+            (local $n i32) (local $c i32) (local $k i32)
+            (block $done
+              (loop $lp
+                (br_if $done (i32.ge_u (local.get $n) (i32.const 256)))
+                (local.set $c (local.get $n))
+                (local.set $k (i32.const 0))
+                (block $bd
+                  (loop $bl
+                    (br_if $bd (i32.ge_u (local.get $k) (i32.const 8)))
+                    (if (i32.and (local.get $c) (i32.const 1))
+                      (then (local.set $c (i32.xor (i32.const {s32(0xedb88320)}) (i32.shr_u (local.get $c) (i32.const 1)))))
+                      (else (local.set $c (i32.shr_u (local.get $c) (i32.const 1)))))
+                    (local.set $k (i32.add (local.get $k) (i32.const 1)))
+                    (br $bl)))
+                (i32.store ({ity}.add (local.get $base) ({ity}.shl ({'i64.extend_i32_u (local.get $n)' if is64 else 'local.get $n'}) ({ity}.const 2))) (local.get $c))
+                (local.set $n (i32.add (local.get $n) (i32.const 1)))
+                (br $lp))))
+          (func $init_buf (param $base {ity}) (param $len {ity})
+            (local $i {ity})
+            (block $done
+              (loop $lp
+                (br_if $done ({ity}.ge_u (local.get $i) (local.get $len)))
+                (i32.store8 ({ity}.add (local.get $base) (local.get $i))
+                  (i32.and (i32.add (i32.mul ({'i32.wrap_i64 (local.get $i)' if is64 else 'local.get $i'}) (i32.const 73)) (i32.const 19)) (i32.const 255)))
+                (local.set $i ({ity}.add (local.get $i) ({ity}.const 1)))
+                (br $lp))))
+          (func $crc_u (param $tbl {ity}) (param $ptr {ity}) (param $start {ity}) (param $limit {ity}) (param $c i32) (result i32)
+            (local $i {ity}) (local $v v128) (local $v2 v128) (local $v3 v128)
+            (local.set $v (v128.const i64x2 0x1122334455667788 0x99aabbccddeeff00))
+            (local.set $v2 (v128.const i64x2 0x0102030405060708 0x090a0b0c0d0e0f10))
+            (local.set $v3 (v128.const i64x2 0xfedcba9876543210 0x0123456789abcdef))
+            (local.set $i (local.get $start))
+            (block $done
+              (loop $lp
+                (br_if $done ({ity}.ge_u (local.get $i) (local.get $limit)))
+                (local.set $c
+                  (i32.xor
+                    (i32.load ({ity}.add (local.get $tbl)
+                      ({ity}.shl {'(i64.extend_i32_u (i32.xor (i32.and (local.get $c) (i32.const 255)) ' + load_byte + '))' if is64 else '(i32.xor (i32.and (local.get $c) (i32.const 255)) ' + load_byte + ')'} ({ity}.const 2))))
+                    (i32.shr_u (local.get $c) (i32.const 8))))
+                (local.set $i ({ity}.add (local.get $i) ({ity}.const 1)))
+                (br $lp)))
+            ;; Verify XMM4..6 pinned v128 values survived PCLMULQDQ fast path intact.
+            (if (i64.ne (i64x2.extract_lane 0 (local.get $v)) (i64.const 0x1122334455667788)) (then (unreachable)))
+            (if (i64.ne (i64x2.extract_lane 1 (local.get $v)) (i64.const {s64(0x99aabbccddeeff00)})) (then (unreachable)))
+            (if (i64.ne (i64x2.extract_lane 0 (local.get $v2)) (i64.const 0x0102030405060708)) (then (unreachable)))
+            (if (i64.ne (i64x2.extract_lane 1 (local.get $v2)) (i64.const 0x090a0b0c0d0e0f10)) (then (unreachable)))
+            (if (i64.ne (i64x2.extract_lane 0 (local.get $v3)) (i64.const {s64(0xfedcba9876543210)})) (then (unreachable)))
+            (if (i64.ne (i64x2.extract_lane 1 (local.get $v3)) (i64.const 0x0123456789abcdef)) (then (unreachable)))
+            (local.get $c))
+          (func $crc_s (param $tbl {ity}) (param $ptr {ity}) (param $start {ity}) (param $limit {ity}) (param $c i32) (result i32)
+            (local $i {ity})
+            (local.set $i (local.get $start))
+            (block $done
+              (loop $lp
+                (br_if $done ({ity}.ge_s (local.get $i) (local.get $limit)))
+                (local.set $c
+                  (i32.xor
+                    (i32.shr_u (local.get $c) (i32.const 8))
+                    (i32.load ({ity}.add (local.get $tbl)
+                      ({ity}.shl {'(i64.extend_i32_u (i32.xor ' + load_byte + ' (i32.and (local.get $c) (i32.const 255))))' if is64 else '(i32.xor ' + load_byte + ' (i32.and (local.get $c) (i32.const 255)))'} ({ity}.const 2))))))
+                (local.set $i ({ity}.add (local.get $i) ({ity}.const 1)))
+                (br $lp)))
+            (local.get $c))
+          (func (export "_start")
+            (call $init_tbl ({ity}.const 1024))
+            (call $init_buf ({ity}.const 4096) ({ity}.const 4200))
+            ;; Positive cases across lengths, unaligned starts, and initial CRCs
+"""
+        checks = []
+        for idx_l, length in enumerate(lengths):
+            off = (idx_l * 3) & 15
+            init_c = inits[idx_l % len(inits)]
+            exp = scalar_crc(ieee_tbl, init_c, payload[off:off + length])
+            assert exp == (_zlib.crc32(payload[off:off + length], init_c ^ 0xFFFFFFFF) ^ 0xFFFFFFFF)
+            checks.append(
+                f"            (if (i32.ne (call $crc_u ({ity}.const 1024) ({ity}.const {4096 + off}) ({ity}.const 0) ({ity}.const {length}) (i32.const {s32(init_c)})) (i32.const {s32(exp)})) (then (unreachable)))"
+            )
+            checks.append(
+                f"            (if (i32.ne (call $crc_s ({ity}.const 1024) ({ity}.const 4096) ({ity}.const {off}) ({ity}.const {off + length}) (i32.const {s32(init_c)})) (i32.const {s32(exp)})) (then (unreachable)))"
+            )
+        # Negative controls: flip 1 bit at table index 0, index 127, and last byte (index 255, byte 1023)
+        for mut_idx, mut_mask in ((0, 1), (127, 0x80), (255, 0x80000000)):
+            mut_tbl = ieee_tbl.copy()
+            mut_tbl[mut_idx] ^= mut_mask
+            exp_m = scalar_crc(mut_tbl, 0xFFFFFFFF, payload[:4096])
+            exp_orig = scalar_crc(ieee_tbl, 0xFFFFFFFF, payload[:4096])
+            assert exp_m != exp_orig
+            checks.append(f"            (i32.store ({ity}.const {1024 + mut_idx * 4}) (i32.const {s32(mut_tbl[mut_idx])}))")
+            checks.append(
+                f"            (if (i32.ne (call $crc_u ({ity}.const 1024) ({ity}.const 4096) ({ity}.const 0) ({ity}.const 4096) (i32.const -1)) (i32.const {s32(exp_m)})) (then (unreachable)))"
+            )
+            checks.append(f"            (i32.store ({ity}.const {1024 + mut_idx * 4}) (i32.const {s32(ieee_tbl[mut_idx])}))")
+        crc_wat += "\n".join(checks) + "))"
+        tag_m = "m64" if is64 else "m32"
+        wasm_p = encode(conf, tmp, f"crc32-{tag_m}", crc_wat)
+        for extra, ftag in (([], "v2"), (["--target-cpu", "x86-64-v3"], "v3"), (["--opt-size"], "small"), (["--baseline"], "base")):
+            exe = tmp / f"crc32-{tag_m}-{ftag}.elf"
+            run([aot, str(wasm_p), "--backend", "x64", *extra, "-o", str(exe)])
+            run([str(exe)])
+
+        # OOB negative control: limit extends 1 byte past 128 KiB memory end with length >= 200.
+        oob_wat = f"""(module
+          {mem_decl}
+          (func (export "_start")
+            (local $i {ity}) (local $lim {ity}) (local $c i32) (local $ptr {ity})
+            (local.set $ptr ({ity}.const {131072 - 199}))
+            (local.set $lim ({ity}.const 200))
+            (block $done
+              (loop $lp
+                (br_if $done ({ity}.ge_u (local.get $i) (local.get $lim)))
+                (local.set $c (i32.xor
+                  (i32.load ({ity}.add ({ity}.const 1024)
+                    ({ity}.shl {'(i64.extend_i32_u (i32.xor (i32.and (local.get $c) (i32.const 255)) (i32.load8_u (' + ity + '.add (local.get $ptr) (local.get $i)))))' if is64 else '(i32.xor (i32.and (local.get $c) (i32.const 255)) (i32.load8_u (' + ity + '.add (local.get $ptr) (local.get $i))))'} ({ity}.const 2))))
+                  (i32.shr_u (local.get $c) (i32.const 8))))
+                (local.set $i ({ity}.add (local.get $i) ({ity}.const 1)))
+                (br $lp)))))"""
+        oob_wasm = encode(conf, tmp, f"crc32-oob-{tag_m}", oob_wat)
+        oob_exe = tmp / f"crc32-oob-{tag_m}.elf"
+        run([aot, str(oob_wasm), "--backend", "x64", "-o", str(oob_exe)])
+        res = subprocess.run([str(oob_exe)], capture_output=True, text=True, timeout=30)
+        if res.returncode == 0 or "out of bounds" not in res.stderr:
+            raise AssertionError(f"crc32 OOB {tag_m} expected out-of-bounds trap, got rc={res.returncode} stderr={res.stderr!r}")
+
+    # 2. Runtime AVX2 memory.fill (64B loop + 32B overlapping tail) & memory.copy (128B loop + overlap)
+    fill_lens = [0, 1, 15, 16, 31, 32, 63, 64, 65, 95, 96, 97, 127, 128, 129, 255, 256, 300, 1025]
+    for is64 in (False, True):
+        ity = "i64" if is64 else "i32"
+        mem_decl = '(memory (export "memory") i64 2 2)' if is64 else '(memory (export "memory") 2 2)'
+        body_lines = []
+        for fi, flen in enumerate(fill_lens):
+            val = (0x31 + fi * 7) & 0xFF
+            guard = (0xA5 ^ fi) & 0xFF
+            dst = 1024 + (fi & 7)
+            body_lines.append(f"(memory.fill ({ity}.const {dst - 16}) (i32.const {guard}) ({ity}.const {flen + 32}))")
+            body_lines.append(f"(call $do_fill ({ity}.const {dst}) (i32.const {val}) ({ity}.const {flen}))")
+            body_lines.append(f"(if (i32.ne (i32.load8_u ({ity}.const {dst - 1})) (i32.const {guard})) (then (unreachable)))")
+            body_lines.append(f"(if (i32.ne (i32.load8_u ({ity}.const {dst + flen})) (i32.const {guard})) (then (unreachable)))")
+            if flen > 0:
+                body_lines.append(f"(if (i32.ne (i32.load8_u ({ity}.const {dst})) (i32.const {val})) (then (unreachable)))")
+                body_lines.append(f"(if (i32.ne (i32.load8_u ({ity}.const {dst + flen - 1})) (i32.const {val})) (then (unreachable)))")
+                body_lines.append(f"(if (i32.ne (i32.load8_u ({ity}.const {dst + flen // 2})) (i32.const {val})) (then (unreachable)))")
+        # Non-overlapping, forward-overlapping (dst < src), and backward-overlapping (dst > src) copies >= 128B
+        for clen in (128, 129, 191, 256, 300, 513):
+            body_lines.append(f"(call $check_copy ({ity}.const 8192) ({ity}.const 12288) ({ity}.const {clen}))")
+            body_lines.append(f"(call $check_copy ({ity}.const 8192) ({ity}.const 8208) ({ity}.const {clen}))")
+            body_lines.append(f"(call $check_copy ({ity}.const 8208) ({ity}.const 8192) ({ity}.const {clen}))")
+        mem_wat = f"""(module
+          {mem_decl}
+          (func $do_fill (param $d {ity}) (param $v i32) (param $n {ity})
+            (memory.fill (local.get $d) (local.get $v) (local.get $n)))
+          (func $do_copy (param $d {ity}) (param $s {ity}) (param $n {ity})
+            (memory.copy (local.get $d) (local.get $s) (local.get $n)))
+          (func $check_copy (param $d {ity}) (param $s {ity}) (param $n {ity})
+            (local $i {ity}) (local $exp i32)
+            ;; Fill region [8192..13312) with deterministic byte pattern (addr * 37 + 11) & 255
+            (local.set $i ({ity}.const 8192))
+            (block $d0 (loop $l0
+              (br_if $d0 ({ity}.ge_u (local.get $i) ({ity}.const 13312)))
+              (i32.store8 (local.get $i) (i32.and (i32.add (i32.mul ({'i32.wrap_i64 (local.get $i)' if is64 else 'local.get $i'}) (i32.const 37)) (i32.const 11)) (i32.const 255)))
+              (local.set $i ({ity}.add (local.get $i) ({ity}.const 1)))
+              (br $l0)))
+            (call $do_copy (local.get $d) (local.get $s) (local.get $n))
+            ;; Verify copied bytes match original source pattern
+            (local.set $i ({ity}.const 0))
+            (block $d1 (loop $l1
+              (br_if $d1 ({ity}.ge_u (local.get $i) (local.get $n)))
+              (local.set $exp (i32.and (i32.add (i32.mul {'(i32.wrap_i64 (i64.add (local.get $s) (local.get $i)))' if is64 else '(i32.add (local.get $s) (local.get $i))'} (i32.const 37)) (i32.const 11)) (i32.const 255)))
+              (if (i32.ne (i32.load8_u ({ity}.add (local.get $d) (local.get $i))) (local.get $exp)) (then (unreachable)))
+              (local.set $i ({ity}.add (local.get $i) ({ity}.const 1)))
+              (br $l1))))
+          (func (export "_start")
+            {' '.join(body_lines)}))"""
+        tag_m = "m64" if is64 else "m32"
+        mwasm = encode(conf, tmp, f"avx2-mem-{tag_m}", mem_wat)
+        for extra, ftag in (([], "v2"), (["--target-cpu", "x86-64-v3"], "v3")):
+            mexe = tmp / f"avx2-mem-{tag_m}-{ftag}.elf"
+            run([aot, str(mwasm), "--backend", "x64", *extra, "-o", str(mexe)])
+            run([str(mexe)])
+
+    # 3. Cold-trap-only leaf R14 + RDI/R11 pinning:
+    # 8 hot scalar loop locals force RBX, R8, R9, R10, RSI, R14, RDI, R11 to all be pinned.
+    # Verify (a) normal return restores R14 so caller global.get sees intact global, and
+    # (b) taken cold trap restores R14 before calling $panic_global, which reads global -> proc_exit(42 + 17 = 59).
+    leaf_body = """(module
+      (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+      (memory (export "memory") i64 1 1)
+      (global $g (mut i32) (i32.const 17))
+      (func $panic_global (param $code i32)
+        (call $exit (i32.add (local.get $code) (global.get $g)))
+        (unreachable))
+      (func $hot_leaf (param $n i64) (param $trip i32) (result i64)
+        (local $a i64) (local $b i64) (local $c i64) (local $d i64)
+        (local $e i64) (local $f i64) (local $h i64) (local $i i64)
+        (local.set $a (i64.const 1)) (local.set $b (i64.const 2))
+        (local.set $c (i64.const 3)) (local.set $d (i64.const 4))
+        (local.set $e (i64.const 5)) (local.set $f (i64.const 6))
+        (local.set $h (i64.const 7)) (local.set $i (i64.const 0))
+        (block $done
+          (loop $lp
+            (br_if $done (i64.ge_u (local.get $i) (local.get $n)))
+            (if (i32.and (local.get $trip) (i64.eq (local.get $i) (i64.const 3)))
+              (then (i32.const 42) (call $panic_global) (unreachable)))
+            (local.set $a (i64.add (local.get $a) (local.get $b)))
+            (local.set $b (i64.xor (local.get $b) (local.get $c)))
+            (local.set $c (i64.add (local.get $c) (local.get $d)))
+            (local.set $d (i64.xor (local.get $d) (local.get $e)))
+            (local.set $e (i64.add (local.get $e) (local.get $f)))
+            (local.set $f (i64.xor (local.get $f) (local.get $h)))
+            (local.set $h (i64.add (local.get $h) (local.get $a)))
+            (local.set $i (i64.add (local.get $i) (i64.const 1)))
+            (br $lp)))
+        (i64.add (local.get $a) (i64.add (local.get $b) (i64.add (local.get $c)
+          (i64.add (local.get $d) (i64.add (local.get $e) (i64.add (local.get $f) (local.get $h))))))))"""
+    a, b, c, d, e, f, h = 1, 2, 3, 4, 5, 6, 7
+    mask64 = (1 << 64) - 1
+    for _ in range(10):
+        a = (a + b) & mask64; b ^= c; c = (c + d) & mask64; d ^= e
+        e = (e + f) & mask64; f ^= h; h = (h + a) & mask64
+    exp_sum = (a + b + c + d + e + f + h) & mask64
+
+    normal_wat = leaf_body + f"""
+      (func (export "_start")
+        (global.set $g (i32.const 23))
+        (if (i64.ne (call $hot_leaf (i64.const 10) (i32.const 0)) (i64.const {exp_sum})) (then (unreachable)))
+        (if (i32.ne (global.get $g) (i32.const 23)) (then (unreachable)))))"""
+    trap_wat = leaf_body + """
+      (func (export "_start")
+        (global.set $g (i32.const 17))
+        (drop (call $hot_leaf (i64.const 10) (i32.const 1)))))"""
+    nwasm = encode(conf, tmp, "leaf-r14-normal", normal_wat)
+    twasm = encode(conf, tmp, "leaf-r14-trap", trap_wat)
+    nexe = tmp / "leaf-r14-normal.elf"
+    texe = tmp / "leaf-r14-trap.elf"
+    run([aot, str(nwasm), "--backend", "x64", "-o", str(nexe)])
+    run([aot, str(twasm), "--backend", "x64", "-o", str(texe)])
+    run([str(nexe)])
+    tres = subprocess.run([str(texe)], capture_output=True, text=True, timeout=30)
+    if tres.returncode != 59:
+        raise AssertionError(f"leaf R14 cold-trap expected exit 59 (42+17), got {tres.returncode} stderr={tres.stderr!r}")
+
+
 def main() -> int:
     build_dir = ROOT / "build"
     if len(sys.argv) > 1:
@@ -1445,6 +1726,7 @@ def main() -> int:
     wgoose = str(build_dir / "wtime-goose")
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
+        check_crc32_avx2_and_leaf_traps(aot, conf, tmp)
         check_bb_only_self_assign(aot, conf, wgoose, tmp)
         check_ubound_sib_movzx_and_vpair(aot, conf, tmp)
         check_scalar_fp_and_sse2_fill(aot, conf, tmp)

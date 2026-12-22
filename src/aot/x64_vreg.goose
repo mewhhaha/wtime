@@ -1298,6 +1298,9 @@ fn vs_emit_cold_stubs(a: X64Asm&, pool: const ColdStubPool&) {
     }
     for t in pool.traps {
         x64_bind(a, t.cold_lbl);
+        if !a.free_r13_r14 {
+            x64_lea_disp(a, R14, R15, if a.native_program { 1024 } else { 128 });
+        }
         if t.has_arg {
             x64_push_imm32(a, t.arg0 as! i32);
         }
@@ -1389,11 +1392,18 @@ fn vs_emit_fast_memset_helper(a: X64Asm&, lbl: i64, trap_lbl: i64, memory64: boo
     else { x64_cmp_rr(a, true, R11, R13); }
     x64_jcc(a, CC_A, trap_lbl);
     x64_add_rr(a, true, RDI, R12);
-    if a.isa >= 3 {
+    if a.isa >= 3 || (a.has_hw_caps && !a.small) {
         let fill_small = x64_new_label(a);
         let fill_vec = x64_new_label(a);
+        let fill_sse = x64_new_label(a);
         x64_cmp_ri(a, true, RCX, 64);
-        x64_jcc(a, CC_B, fill_small);
+        x64_jcc(a, CC_B, if a.isa >= 3 { fill_small } else { fill_sse });
+        if a.isa < 3 {
+            a.code.append([0x41, 0xf6, 0x87]);
+            binary::write_i32le(a.code, HW_CAPS_SLOT);
+            a.code.push(2);
+            x64_jcc(a, CC_E, fill_sse);
+        }
         x64_movd_xmm_gpr(a, 0, RAX);
         a.code.append([0xc4, 0xe2, 0x7d, 0x78, 0xc0]); // vpbroadcastb ymm0, xmm0
         x64_bind(a, fill_vec);
@@ -1403,7 +1413,47 @@ fn vs_emit_fast_memset_helper(a: X64Asm&, lbl: i64, trap_lbl: i64, memory64: boo
         x64_sub_ri(a, true, RCX, 64);
         x64_cmp_ri(a, true, RCX, 64);
         x64_jcc(a, CC_AE, fill_vec);
-        a.code.append([0xc5, 0xf8, 0x77]); // vzeroupper
+        let fill_avx_tail = x64_new_label(a);
+        x64_cmp_ri(a, true, RCX, 32);
+        x64_jcc(a, CC_B, fill_avx_tail);
+        a.code.append([0xc5, 0xfe, 0x7f, 0x07]);       // vmovdqu [rdi], ymm0
+        x64_add_ri(a, true, RDI, 32);
+        x64_sub_ri(a, true, RCX, 32);
+        x64_bind(a, fill_avx_tail);
+        // Overlapping final 32 bytes (orig_len >= 64 guarantees rdi + rcx - 32 >= orig_rdi).
+        a.code.append([0xc5, 0xfe, 0x7f, 0x44, 0x0f, 0xe0]); // vmovdqu [rdi+rcx-32], ymm0
+        a.code.append([0xc5, 0xf8, 0x77]);                   // vzeroupper
+        x64_ret(a);
+        if a.isa < 3 {
+            x64_bind(a, fill_sse);
+            let fill_vec2 = x64_new_label(a);
+            let fill_tail = x64_new_label(a);
+            x64_cmp_ri(a, true, RCX, 16);
+            x64_jcc(a, CC_B, fill_small);
+            a.code.append([0x0f, 0xb6, 0xc0]); // movzx eax, al
+            x64_mov_ri64(a, R11, 0x0101010101010101);
+            a.code.append([0x49, 0x0f, 0xaf, 0xc3]); // imul rax, r11
+            x64_movq_xmm_gpr(a, 0, RAX);
+            a.code.append([0x66, 0x0f, 0x6c, 0xc0]); // punpcklqdq xmm0, xmm0
+            x64_cmp_ri(a, true, RCX, 64);
+            x64_jcc(a, CC_B, fill_tail);
+            x64_bind(a, fill_vec2);
+            a.code.append([0xf3, 0x0f, 0x7f, 0x07]);       // movdqu [rdi], xmm0
+            a.code.append([0xf3, 0x0f, 0x7f, 0x47, 0x10]); // movdqu [rdi+16], xmm0
+            a.code.append([0xf3, 0x0f, 0x7f, 0x47, 0x20]); // movdqu [rdi+32], xmm0
+            a.code.append([0xf3, 0x0f, 0x7f, 0x47, 0x30]); // movdqu [rdi+48], xmm0
+            x64_add_ri(a, true, RDI, 64);
+            x64_sub_ri(a, true, RCX, 64);
+            x64_cmp_ri(a, true, RCX, 64);
+            x64_jcc(a, CC_AE, fill_vec2);
+            x64_bind(a, fill_tail);
+            x64_cmp_ri(a, true, RCX, 16);
+            x64_jcc(a, CC_B, fill_small);
+            a.code.append([0xf3, 0x0f, 0x7f, 0x07]); // movdqu [rdi], xmm0
+            x64_add_ri(a, true, RDI, 16);
+            x64_sub_ri(a, true, RCX, 16);
+            x64_jmp(a, fill_tail);
+        }
         x64_bind(a, fill_small);
     } else {
         let fill_small = x64_new_label(a);
@@ -1622,7 +1672,36 @@ fn vs_emit_fast_memcpy_helper(a: X64Asm&, lbl: i64, trap_lbl: i64, memory64: boo
     x64_jcc(a, CC_E, l_done);
     x64_cmp_rr(a, true, RAX, RCX);
     x64_jcc(a, CC_B, l_bwd);
-    // Non-overlapping or forward-overlapping (dst < src): 64-byte XMM loop + tail dispatch
+    // Non-overlapping or forward-overlapping (dst < src):
+    // 128-byte AVX2 loop when available + 64-byte XMM loop + tail dispatch.
+    if !a.small && (a.isa >= 3 || a.has_hw_caps) {
+        let l_loop128 = x64_new_label(a);
+        x64_cmp_ri(a, true, RCX, 128);
+        x64_jcc(a, CC_B, l_loop64);
+        if a.isa < 3 {
+            a.code.append([0x41, 0xf6, 0x87]);
+            binary::write_i32le(a.code, HW_CAPS_SLOT);
+            a.code.push(2);
+            x64_jcc(a, CC_E, l_loop64);
+        }
+        x64_bind(a, l_loop128);
+        a.code.append([0xc4, 0xc1, 0x7e, 0x6f, 0x03]);       // vmovdqu ymm0, [r11]
+        a.code.append([0xc4, 0xc1, 0x7e, 0x6f, 0x4b, 0x20]); // vmovdqu ymm1, [r11+32]
+        a.code.append([0xc4, 0xc1, 0x7e, 0x6f, 0x53, 0x40]); // vmovdqu ymm2, [r11+64]
+        a.code.append([0xc4, 0xc1, 0x7e, 0x6f, 0x5b, 0x60]); // vmovdqu ymm3, [r11+96]
+        a.code.append([0xc5, 0xfe, 0x7f, 0x07]);             // vmovdqu [rdi], ymm0
+        a.code.append([0xc5, 0xfe, 0x7f, 0x4f, 0x20]);       // vmovdqu [rdi+32], ymm1
+        a.code.append([0xc5, 0xfe, 0x7f, 0x57, 0x40]);       // vmovdqu [rdi+64], ymm2
+        a.code.append([0xc5, 0xfe, 0x7f, 0x5f, 0x60]);       // vmovdqu [rdi+96], ymm3
+        x64_add_ri(a, true, R11, 128);
+        x64_add_ri(a, true, RDI, 128);
+        x64_sub_ri(a, true, RCX, 128);
+        x64_cmp_ri(a, true, RCX, 128);
+        x64_jcc(a, CC_AE, l_loop128);
+        a.code.append([0xc5, 0xf8, 0x77]); // vzeroupper
+        x64_cmp_ri(a, true, RCX, 64);
+        x64_jcc(a, CC_BE, l_dispatch);
+    }
     x64_bind(a, l_loop64);
     x64_movdqu_rm(a, 0, R11, 0);
     x64_movdqu_rm(a, 1, R11, 16);
@@ -2608,6 +2687,7 @@ fn vs_init(
     var has_bulk_or_extra = false;
     var uses_r14 = false;
     var uses_r15 = false;
+    var cold_trap_end: i64 = -1;
     let use_cold_calls = allow_cold_traps && !vs.save_heights && callee_saved_calls && fast_lbls.len > 0 && roles.len <= 1;
     let use_cold_guards = allow_cold_traps && !vs.save_heights && guard_funcs.len > 0 && roles.len <= 1;
 
@@ -2620,6 +2700,13 @@ fn vs_init(
             if op == 0x1F { has_try = true; has_any_call = true; if !baseline { vol_clob_ips.push(ip); f_kind.push(3); f_lid.push(ip); } }
             else if !baseline { f_kind.push(0); f_lid.push(-1); }
         } else if op == 0x04 {
+            if ip >= cold_trap_end && allow_cold_traps && !vs.save_heights {
+                let tn_ct, tfi_ct, _, _ = vs_match_cold_trap(m, ip, body_end, true);
+                if tn_ct > 0 {
+                    cold_trap_end = ip + tn_ct;
+                    if tfi_ct >= 0 { uses_r15 = true; }
+                }
+            }
             if loop_depth > 0 {
                 block_kind.push(2);
                 if_in_loop += 1;
@@ -2721,11 +2808,12 @@ fn vs_init(
                 }
             }
         } else {
-            if op == 0x10 || op == 0x11 || op == 0x12 || op == 0x13 || op == 0x14 || op == 0x15
-                || op == 0x08 || op == 0x0A {
+            let in_cold_trap = ip < cold_trap_end && op == 0x10;
+            if !in_cold_trap && (op == 0x10 || op == 0x11 || op == 0x12 || op == 0x13 || op == 0x14 || op == 0x15
+                || op == 0x08 || op == 0x0A) {
                 has_any_call = true;
                 if !baseline { vol_clob_ips.push(ip); }
-            } else if !baseline && (op == 0x0E || op == 0x3F || op == 0x40 || op == 0x25 || op == 0x26
+            } else if !in_cold_trap && !baseline && (op == 0x0E || op == 0x3F || op == 0x40 || op == 0x25 || op == 0x26
                 || op >= 0xFA00 || op == 0xB5 || op == 0xBA
                 || op == 0x96 || op == 0x97 || op == 0xA4 || op == 0xA5
                 || (op >= 0xAE && op <= 0xB1)
@@ -2745,7 +2833,7 @@ fn vs_init(
                 || (op >= 0xFE00 && op <= 0xFEFF) {
                 uses_r15 = true;
             }
-            if vs_clobbers(ins, m.imported_funcs, callee_saved_calls, no_store, indirect_safe, isa) {
+            if !in_cold_trap && vs_clobbers(ins, m.imported_funcs, callee_saved_calls, no_store, indirect_safe, isa) {
                 clobber_count += 1;
                 gp_clobber_ips.push(ip);
             }
@@ -3361,7 +3449,7 @@ fn vs_init(
     // - RDI and R11 are additionally volatile-pinned for non-crossing locals in fast-ABI functions
     //   without GP clobbers, giving up to 4 zero-save volatile registers [RDI, R10, RSI, R11]!
     let can_vol_r10_rsi = !baseline && vol_r10_rsi && !vs.store_mode && roles.len <= 1;
-    let can_vol_rdi_r11 = !baseline && vol_r10_rsi && !vs.has_clobbers && !vs.store_mode && roles.len <= 1 && fast_ret_kind != 0;
+    let can_vol_rdi_r11 = !baseline && (vol_r10_rsi || (!has_any_call && allow_cold_traps && callee_saved_calls && allow_pack && !vs.save_heights && !has_try)) && !vs.has_clobbers && !vs.store_mode && roles.len <= 1 && fast_ret_kind != 0;
     if can_vol_r10_rsi || can_vol_rdi_r11 {
         var first_scalar_param: i64 = -1;
         var fifth_scalar_param: i64 = -1;
@@ -7248,6 +7336,12 @@ fn vs_step(
             a.code.append(a.numeric_code[start..start+(leaf.len as i64)]);
         } else {
             vs.checked_inline_reserve = 0;
+            if !a.free_r13_r14 && !a.exceptions && a.native_program
+                && (vs.pinned_mask & vs_reg_bit(R14)) != 0
+                && ((fidx < a.always_throws.len && a.always_throws[fidx])
+                    || (ip + 1 < ins_end && m.insns[ip + 1].opcode == 0x00)) {
+                x64_lea_disp(a, R14, R15, 1024);
+            }
             x64_call(a, fast_lbls[fidx]);
         }
         if library_stack_trap >= 0 && !spectre && !vs.in_hr && !vs.save_heights &&

@@ -294,7 +294,7 @@ fn x64_aot_worker(slot: i64, total_slots: i64, input: const u8[:], tag: i64, out
         owner[bi] = binary::u32le(meta, owner_off + bi * 4) as! i32;
     }
 
-    var local_a = X64Asm { isa: ((tag & 31) >> 1) as i32, small: (tag & 0x40) != 0, streaming: true, native_program: !library, implicit_guards: implicit_guards, implicit_guards64: implicit_guards64, baseline: baseline, .. };
+    var local_a = X64Asm { isa: ((tag & 31) >> 1) as i32, has_hw_caps: (tag & 0x1000) != 0, small: (tag & 0x40) != 0, streaming: true, native_program: !library, implicit_guards: implicit_guards, implicit_guards64: implicit_guards64, baseline: baseline, .. };
     local_a.compress = (tag & 0x800) != 0;
     if library { local_a.profile_base = 24; }
     if !baseline && static_table0_ok {
@@ -657,7 +657,7 @@ fn try_compile_x64_parallel(
     let grow_guards = (guards || lazy_sparse || implicit_guards || implicit_guards64) && !precommit_host;
     let baseline = options.baseline;
     let static_t0 = !baseline && x64_table0_immutable_raw(raw, m_out);
-    let tag = (if options.compress { 0x800 } else { 0 }) | (if static_t0 { 0x400 } else { 0 }) | (if implicit_guards64 { 0x200 } else { 0 }) | (if baseline { 0x100 } else { 0 }) | (if implicit_guards { 0x80 } else { 0 }) | (if options.small { 0x40 } else { 0 }) | (if options.cdylib { 0x20 } else { 0 }) | ((isa as i64) << 1) | (if grow_guards { 1 } else { 0 });
+    let tag = (if !options.cdylib { 0x1000 } else { 0 }) | (if options.compress { 0x800 } else { 0 }) | (if static_t0 { 0x400 } else { 0 }) | (if implicit_guards64 { 0x200 } else { 0 }) | (if baseline { 0x100 } else { 0 }) | (if implicit_guards { 0x80 } else { 0 }) | (if options.small { 0x40 } else { 0 }) | (if options.cdylib { 0x20 } else { 0 }) | ((isa as i64) << 1) | (if grow_guards { 1 } else { 0 });
 
     // Precompute live, canon, owner, and guard_funcs ONCE on main thread.
     var blobs = X64ParallelBlobs {};

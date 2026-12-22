@@ -214,8 +214,9 @@ fn x64_inline_module(m: const wdec::Module&, out: wdec::Module&, cdylib: bool = 
         }
     }
     var any_cand = false;
+    let pre_max: i64 = if small { 18 } else { 95 };
     for bi in 0..nb {
-        if call_counts[bi] > 0 && m.bodies[bi].insns_len <= 95 {
+        if call_counts[bi] > 0 && m.bodies[bi].insns_len <= pre_max {
             let ci = inline_analyze_callee(m, bi, cdylib);
             if ci.eligible { any_cand = true; break; }
         }
@@ -751,7 +752,7 @@ fn x64_optimize_module(src: const wdec::Module&, dst: wdec::Module&, cdylib: boo
             if has_v128_or_const { break; }
         }
         if !has_v128_or_const { return false; }
-        inline_clone_module(src, dst);
+        if dst.bodies.len == 0 { inline_clone_module(src, dst); }
     }
     for bi in 0..dst.bodies.len {
         if x64_scalarize_body(dst, bi) { changed = true; }

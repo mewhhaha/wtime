@@ -23,6 +23,7 @@ let R13: u8 = 13;
 let R14: u8 = 14;
 let R15: u8 = 15;
 let MEM0_LEN_SLOT: i32 = 968;
+let HW_CAPS_SLOT: i32 = 976;
 let MEM64_GUARD_TAIL: u64 = 0x400000; // 4 MiB PROT_NONE tail for standalone memory64 guard-page BCE
 
 // Condition codes (0x80 + cc for jcc rel32, 0x90 + cc for setcc)
@@ -159,6 +160,8 @@ root struct X64Asm {
     windows_abi: bool = false,
     tls_table: i64 = -1,
     isa: i32 = 2,
+    has_hw_caps: bool = false,
+    crc32_ro_off: i64 = -1,
     grow_helper: i64 = -1,
     grow_used: bool = false,
     small: bool = false,
@@ -1125,6 +1128,46 @@ fn x64_require_isa(a: X64Asm&, fail: i64) {
     x64_alu_ri(a,false,4,RBX,ext as! i32);
     x64_cmp_ri(a,false,RBX,ext as! i32);
     x64_jcc(a,CC_NE,fail);
+}
+
+// Probe optional CPU features beyond baseline x86-64-v2 and save bitmask in [R15 + HW_CAPS_SLOT]:
+//   bit 0 (1): PCLMULQDQ
+//   bit 1 (2): AVX2 + OSXSAVE + XGETBV(0) XMM/YMM
+// Call right after x64_require_isa before entering guest code. Clobbers RAX, RBX, RCX, RDX, RSI, RDI.
+fn x64_probe_hw_caps(a: X64Asm&) {
+    x64_xor_rr(a, false, RDI, RDI);
+    x64_xor_rr(a, false, RAX, RAX);
+    a.code.append([0x0f, 0xa2]); // cpuid(0)
+    x64_mov_rr(a, false, RSI, RAX);
+    let l_done = x64_new_label(a);
+    let l_no_pclmul = x64_new_label(a);
+    x64_cmp_ri(a, false, RSI, 1);
+    x64_jcc(a, CC_B, l_done);
+    x64_mov_ri32(a, RAX, 1);
+    a.code.append([0x0f, 0xa2]); // cpuid(1)
+    x64_test_ri(a, false, RCX, 2); // ECX bit 1 = PCLMULQDQ
+    x64_jcc(a, CC_E, l_no_pclmul);
+    x64_alu_ri(a, false, 1, RDI, 1); // or edi, 1
+    x64_bind(a, l_no_pclmul);
+    x64_cmp_ri(a, false, RSI, 7);
+    x64_jcc(a, CC_B, l_done);
+    // OSXSAVE (bit 27) + AVX (bit 28) = 0x18000000
+    x64_alu_ri(a, false, 4, RCX, 0x18000000);
+    x64_cmp_ri(a, false, RCX, 0x18000000);
+    x64_jcc(a, CC_NE, l_done);
+    x64_xor_rr(a, false, RCX, RCX);
+    a.code.append([0x0f, 0x01, 0xd0]); // xgetbv(0)
+    x64_alu_ri(a, false, 4, RAX, 6);
+    x64_cmp_ri(a, false, RAX, 6);
+    x64_jcc(a, CC_NE, l_done);
+    x64_mov_ri32(a, RAX, 7);
+    x64_xor_rr(a, false, RCX, RCX);
+    a.code.append([0x0f, 0xa2]); // cpuid(7, 0)
+    x64_test_ri(a, false, RBX, 0x20); // EBX bit 5 = AVX2
+    x64_jcc(a, CC_E, l_done);
+    x64_alu_ri(a, false, 1, RDI, 2); // or edi, 2
+    x64_bind(a, l_done);
+    x64_mov_mr(a, true, R15, HW_CAPS_SLOT, RDI);
 }
 
 fn x64_count_zeros(a: X64Asm&, wide: bool, leading: bool, dst: u8, tmp: u8) {
