@@ -476,6 +476,10 @@ fn crc32_match_inc(
         let t1 = code[pos + 2].a;
         let t2 = code[pos + 3].a;
         let t3 = code[pos + 6].a;
+        if t1 == t2 || t1 == t3 || t2 == t3 || t1 == cursor || t2 == cursor || t3 == cursor {
+            pos = start;
+            return false;
+        }
         var q = pos + 17;
         // Skip trap body `[i32.const imm] [call f] unreachable end`
         if q < code.len && code[q].opcode == 0x41 { q += 1; }
@@ -629,6 +633,7 @@ fn crc32_match_loop(code: const wdec::Instruction[:], offsets: const i32[:], pri
         tbl_off: tbl_off,
     };
     if has_byte_tmp && crc32_temp_clashes(byte_tmp as! i32, plan) { return false; }
+    if has_byte_tmp && tee_loc == (byte_tmp as! i32) { return false; }
     if crc32_temp_clashes(tee_loc, plan) { return false; }
     if crc32_temp_clashes(it1, plan) || crc32_temp_clashes(it2, plan) || crc32_temp_clashes(it3, plan) {
         return false;
