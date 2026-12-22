@@ -128,7 +128,7 @@ fn x64_lpt_assign(m: const wdec::Module&, lanes: i64, owner: i32[>..]&, live: co
         owner[bi] = best_w as! i32;
         let sz = m.bodies[bi].body_span.end - m.bodies[bi].body_span.start;
         let active = (live.len == 0 || live[bi] != 0) && (canon.len == 0 || canon[bi] == (bi as i32));
-        loads[best_w] += if active { sz + 64 } else { (sz >> 4) + 8 };
+        loads[best_w] += if active { sz + ((sz * sz) >> 19) + 64 } else { (sz >> 4) + 8 };
     }
 }
 
@@ -234,7 +234,7 @@ fn x64_scan_library_leaves(a: X64Asm&, raw: const u8[:], feats: const wtype::Fea
         scratch.resume_handlers.clear();
         scratch.budget = wdec::DecodeBudget {};
         var locals: i64 = 0;
-        let err = wdec::decode_single_body_into(raw, feats, limits, scratch, 0, locals);
+        let err = wdec::decode_single_body_into(raw, feats, limits, scratch, 0, locals, false);
         let budget = wdec::budget_error(scratch.budget);
         if !wtype::err_is_ok(err) || !wtype::err_is_ok(budget) { continue; }
         let fidx = (m.imported_funcs as i64) + bi;
@@ -504,7 +504,7 @@ fn x64_aot_worker(slot: i64, total_slots: i64, input: const u8[:], tag: i64, out
         m.saw_cont_op = false;
         m.saw_host_tail = false;
         var tmp_locs: i64 = 0;
-        let eb = wdec::decode_single_body_into(raw, feats, lims, m, bi, tmp_locs);
+        let eb = wdec::decode_single_body_into(raw, feats, lims, m, bi, tmp_locs, false);
         let berr = wdec::budget_error(m.budget);
         if !wtype::err_is_ok(eb) || !wtype::err_is_ok(berr)
             || m.saw_gc_op || m.saw_cont_op || m.saw_host_tail {
@@ -535,7 +535,7 @@ fn x64_aot_worker(slot: i64, total_slots: i64, input: const u8[:], tag: i64, out
             chunk_insns += m.budget.instructions;
             if live_funcs[bi] == 0 || canon[bi] != (bi as i32) { continue; }
         }
-        let _ = x64_scalarize_body(m, bi, false);
+        if !baseline { let _ = x64_scalarize_body(m, bi, false); }
         let ce = x64_compile_func(local_a, m, bi, func_lbls, traps, grow_guards, dispatch, null, vectors,
             -1, -1, [], false, -1, [], segments, 0, traps.bounds, [], false, stack_trap, false,
             guard_funcs, false, &all_cold_stubs, [], fast_lbls);
@@ -593,14 +593,14 @@ fn x64_aot_worker(slot: i64, total_slots: i64, input: const u8[:], tag: i64, out
     binary::write_u32le(out, local_a.rodata.len as u32);
     binary::write_u32le(out, ext_pos.len as u32);
     for i in 0..body_ids.len {
-        binary::write_u32le(out, body_ids[i]);
-        binary::write_u32le(out, body_fn_offs[i]);
-        binary::write_u32le(out, body_fast_offs[i]);
+        x64_emit_u32(out, body_ids[i]);
+        x64_emit_u32(out, body_fn_offs[i]);
+        x64_emit_u32(out, body_fast_offs[i]);
     }
     for i in 0..ext_pos.len {
-        binary::write_u32le(out, ext_pos[i]);
-        binary::write_u32le(out, ext_sym[i]);
-        binary::write_u32le(out, ext_kind[i]);
+        x64_emit_u32(out, ext_pos[i]);
+        x64_emit_u32(out, ext_sym[i]);
+        x64_emit_u32(out, ext_kind[i]);
     }
     out.append(local_a.code);
     out.append(local_a.rodata);
@@ -645,7 +645,7 @@ fn try_compile_x64_parallel(
     if req > 0 {
         if req < lanes { lanes = req; }
     } else {
-        let cap = if avail > 10 { (if raw.len >= 1500000 { 10 } else { 8 }) } else { avail };
+        let cap = if avail > 10 { (if raw.len >= 4000000 { (if avail > 16 { 16 } else { avail }) } else if raw.len >= 1500000 { 10 } else { 8 }) } else { avail };
         var target = raw.len / 131072;
         if target < 2 { target = 2; }
         if target > cap { target = cap; }

@@ -341,25 +341,39 @@ fn x64_add_rodata(a: X64Asm&, bytes: const u8[:]) -> i64 {
     return off;
 }
 
+fn x64_emit_u32(out: u8[>..]&, v: u32) {
+    var b: u8[4] = [v as! u8, (v >> 8) as! u8, (v >> 16) as! u8, (v >> 24) as! u8];
+    out.append(b);
+}
+
+inline fn x64_emit_i32(out: u8[>..]&, v: i32) {
+    x64_emit_u32(out, v as! u32);
+}
+
+fn x64_emit_z32(out: u8[>..]&) {
+    var b: u8[4] = [0, 0, 0, 0];
+    out.append(b);
+}
+
+fn x64_emit_u64(out: u8[>..]&, v: u64) {
+    var b: u8[8] = [
+        v as! u8, (v >> 8) as! u8, (v >> 16) as! u8, (v >> 24) as! u8,
+        (v >> 32) as! u8, (v >> 40) as! u8, (v >> 48) as! u8, (v >> 56) as! u8,
+    ];
+    out.append(b);
+}
+
 fn x64_rex(a: X64Asm&, w: bool, r: u8, x: u8, b: u8) {
-    var rex: u8 = 0x40;
-    if w { rex |= 8; }
-    if (r & 8) != 0 { rex |= 4; }
-    if (x & 8) != 0 { rex |= 2; }
-    if (b & 8) != 0 { rex |= 1; }
+    let rex: u8 = (if w { 0x48 } else { 0x40 }) | ((r & 8) >> 1) | ((x & 8) >> 2) | ((b & 8) >> 3);
     if rex != 0x40 { a.code.push(rex); }
 }
 
 fn x64_rex_byte(a: X64Asm&, w: bool, r: u8, x: u8, b: u8) {
-    var rex: u8 = 0x40;
-    if w { rex |= 8; }
-    if (r & 8) != 0 { rex |= 4; }
-    if (x & 8) != 0 { rex |= 2; }
-    if (b & 8) != 0 { rex |= 1; }
+    let rex: u8 = (if w { 0x48 } else { 0x40 }) | ((r & 8) >> 1) | ((x & 8) >> 2) | ((b & 8) >> 3);
     if rex != 0x40 || r >= 4 || b >= 4 { a.code.push(rex); }
 }
 
-fn x64_modrm_reg(a: X64Asm&, reg: u8, rm: u8) {
+inline fn x64_modrm_reg(a: X64Asm&, reg: u8, rm: u8) {
     a.code.push(0xC0 | ((reg & 7) << 3) | (rm & 7));
 }
 
@@ -376,7 +390,7 @@ fn x64_modrm_disp(a: X64Asm&, reg: u8, base: u8, disp: i32) {
     } else {
         a.code.push(0x80 | r7 | b7);
         if b7 == 4 { a.code.push(0x24); }
-        binary::write_i32le(a.code, disp);
+        x64_emit_i32(a.code, disp);
     }
 }
 
@@ -411,7 +425,7 @@ fn x64_modrm_sib_disp(a: X64Asm&, reg: u8, base: u8, idx: u8, disp: i32, scale: 
     } else {
         a.code.push(0x84 | r7);
         a.code.push(sib);
-        binary::write_i32le(a.code, disp);
+        x64_emit_i32(a.code, disp);
     }
 }
 
@@ -517,16 +531,16 @@ fn x64_mov_ri64(a: X64Asm&, dst: u8, imm: u64) {
     if imm <= 0xFFFFFFFF {
         x64_rex(a, false, 0, 0, dst);
         a.code.push(0xB8 | (dst & 7));
-        binary::write_u32le(a.code, imm as! u32);
+        x64_emit_u32(a.code, imm as! u32);
     } else if ((imm as! i32) as i64 as! u64) == imm {
         x64_rex(a, true, 0, 0, dst);
         a.code.push(0xC7);
         x64_modrm_reg(a, 0, dst);
-        binary::write_i32le(a.code, imm as! i32);
+        x64_emit_i32(a.code, imm as! i32);
     } else {
         x64_rex(a, true, 0, 0, dst);
         a.code.push(0xB8 | (dst & 7));
-        binary::write_u64le(a.code, imm);
+        x64_emit_u64(a.code, imm);
     }
     if a.outlining && dst != RSP { a.leaf_instructions.push(X64LeafInstruction { start: start,end: a.code.len, .. }); }
 }
@@ -535,7 +549,7 @@ fn x64_mov_ri32(a: X64Asm&, dst: u8, imm: u32) {
     let start = a.code.len;
     x64_rex(a, false, 0, 0, dst);
     a.code.push(0xB8 | (dst & 7));
-    binary::write_u32le(a.code, imm);
+    x64_emit_u32(a.code, imm);
     if a.outlining && dst != RSP { a.leaf_instructions.push(X64LeafInstruction { start: start,end: a.code.len, .. }); }
 }
 
@@ -555,7 +569,7 @@ fn x64_push_imm32(a: X64Asm&, imm: i32) {
         a.code.push(imm as! u8);
     } else {
         a.code.push(0x68);
-        binary::write_i32le(a.code, imm);
+        x64_emit_i32(a.code, imm);
     }
 }
 
@@ -563,7 +577,7 @@ fn x64_mov_mi32(a: X64Asm&, w64: bool, base: u8, disp: i32, imm: i32) {
     x64_rex(a, w64, 0, 0, base);
     a.code.push(0xC7);
     x64_modrm_disp(a, 0, base, disp);
-    binary::write_i32le(a.code, imm);
+    x64_emit_i32(a.code, imm);
 }
 
 fn x64_mov_mi16(a: X64Asm&, base: u8, disp: i32, imm: u16) {
@@ -598,7 +612,7 @@ fn x64_lea_rip(a: X64Asm&, dst: u8, kind: u8, off: i64) {
     a.code.push(0x8D);
     a.code.push(((dst & 7) << 3) | 5);
     a.fixups.push(X64Fixup { pos: a.code.len, label: off, kind: kind });
-    binary::write_i32le(a.code, 0);
+    x64_emit_z32(a.code);
 }
 
 // Only fixed nonnegative stack slots are above the helper return
@@ -764,14 +778,14 @@ fn x64_store_idx64_imm32_d(a: X64Asm&, base: u8, idx: u8, imm: i32, disp: i32) {
     x64_rex(a, true, 0, idx, base);
     a.code.push(0xC7);
     x64_modrm_sib_disp(a, 0, base, idx, disp);
-    binary::write_i32le(a.code, imm);
+    x64_emit_i32(a.code, imm);
 }
 
 fn x64_store_idx32_imm32_d(a: X64Asm&, base: u8, idx: u8, imm: i32, disp: i32) {
     x64_rex(a, false, 0, idx, base);
     a.code.push(0xC7);
     x64_modrm_sib_disp(a, 0, base, idx, disp);
-    binary::write_i32le(a.code, imm);
+    x64_emit_i32(a.code, imm);
 }
 
 fn x64_store_idx16_imm16_d(a: X64Asm&, base: u8, idx: u8, imm: u16, disp: i32) {
@@ -860,7 +874,7 @@ fn x64_add_ri(a: X64Asm&, w64: bool, dst: u8, imm: i32) {
     } else {
         a.code.push(0x81);
         x64_modrm_reg(a, 0, dst);
-        binary::write_i32le(a.code, imm);
+        x64_emit_i32(a.code, imm);
     }
     if a.outlining && dst != RSP { a.leaf_instructions.push(X64LeafInstruction { start: start,end: a.code.len, .. }); }
 }
@@ -890,7 +904,7 @@ fn x64_sub_ri(a: X64Asm&, w64: bool, dst: u8, imm: i32) {
     } else {
         a.code.push(0x81);
         x64_modrm_reg(a, 5, dst);
-        binary::write_i32le(a.code, imm);
+        x64_emit_i32(a.code, imm);
     }
     if a.outlining && dst != RSP { a.leaf_instructions.push(X64LeafInstruction { start: start,end: a.code.len, .. }); }
 }
@@ -905,7 +919,7 @@ fn x64_cmp_ri(a: X64Asm&, w64: bool, dst: u8, imm: i32) {
     } else {
         a.code.push(0x81);
         x64_modrm_reg(a, 7, dst);
-        binary::write_i32le(a.code, imm);
+        x64_emit_i32(a.code, imm);
     }
     if a.outlining && dst != RSP { a.leaf_instructions.push(X64LeafInstruction { start: start,end: a.code.len, .. }); }
 }
@@ -953,7 +967,7 @@ fn x64_alu_ri(a: X64Asm&, w64: bool, sub: u8, dst: u8, imm: i32) {
     } else {
         a.code.push(0x81);
         x64_modrm_reg(a, sub, dst);
-        binary::write_i32le(a.code, imm);
+        x64_emit_i32(a.code, imm);
     }
 }
 
@@ -961,7 +975,7 @@ fn x64_test_ri(a: X64Asm&, w64: bool, dst: u8, imm: i32) {
     x64_rex(a, w64, 0, 0, dst);
     a.code.push(0xF7);
     x64_modrm_reg(a, 0, dst);
-    binary::write_i32le(a.code, imm);
+    x64_emit_i32(a.code, imm);
 }
 
 fn x64_alu_mi(a: X64Asm&, w64: bool, sub: u8, base: u8, disp: i32, imm: i32) {
@@ -973,7 +987,7 @@ fn x64_alu_mi(a: X64Asm&, w64: bool, sub: u8, base: u8, disp: i32, imm: i32) {
     } else {
         a.code.push(0x81);
         x64_modrm_disp(a, sub, base, disp);
-        binary::write_i32le(a.code, imm);
+        x64_emit_i32(a.code, imm);
     }
 }
 
@@ -1040,7 +1054,7 @@ fn x64_emit_br_table_pic(a: X64Asm&, targets: const i64[:], def_lbl: i64, spectr
     x64_bind(a, tbl_lbl);
     for t in targets {
         a.fixups.push(X64Fixup { pos: a.code.len, label: t, kind: 4 });
-        binary::write_i32le(a.code, 0);
+        x64_emit_z32(a.code);
     }
 }
 
@@ -1059,7 +1073,7 @@ fn x64_imul_rri(a: X64Asm&, w64: bool, dst: u8, src: u8, imm: i32) {
     } else {
         a.code.push(0x69);
         x64_modrm_reg(a, dst, src);
-        binary::write_i32le(a.code, imm);
+        x64_emit_i32(a.code, imm);
     }
 }
 
@@ -1239,7 +1253,7 @@ fn x64_vex_rip(a: X64Asm&, pp: u8, op: u8, dst: u8, v: u8, ro_off: i64) {
     a.code.push(op);
     a.code.push(((dst & 7) << 3) | 5);
     a.fixups.push(X64Fixup { pos: a.code.len, label: ro_off, kind: 2 });
-    binary::write_i32le(a.code, 0);
+    x64_emit_z32(a.code);
 }
 
 fn x64_bmi_shift(a: X64Asm&, wide: bool, sub: u8, dst: u8, count: u8) {
@@ -1284,7 +1298,7 @@ fn x64_jmp(a: X64Asm&, lbl: i64) {
     if a.relax_branches {
         a.code.push(0xE9);
         a.fixups.push(X64Fixup { pos: a.code.len, label: lbl, kind: 7 });
-        binary::write_i32le(a.code, 0);
+        x64_emit_z32(a.code);
         return;
     }
     if !a.recording_layout && !a.splitting && !a.outlining && lbl >= a.first_local_label && lbl < a.labels.len && a.labels[lbl] >= 0 {
@@ -1303,7 +1317,7 @@ fn x64_jmp(a: X64Asm&, lbl: i64) {
 fn x64_jmp_rel32(a: X64Asm&, lbl: i64) {
     a.code.push(0xE9);
     a.fixups.push(X64Fixup { pos: a.code.len, label: lbl, kind: 0 });
-    binary::write_i32le(a.code, 0);
+    x64_emit_z32(a.code);
 }
 
 fn x64_jcc(a: X64Asm&, cc: u8, lbl: i64) {
@@ -1315,7 +1329,7 @@ fn x64_jcc(a: X64Asm&, cc: u8, lbl: i64) {
         a.code.push(0x0F);
         a.code.push(0x80 | cc);
         a.fixups.push(X64Fixup { pos: a.code.len, label: target, kind: 6 });
-        binary::write_i32le(a.code, 0);
+        x64_emit_z32(a.code);
         return;
     }
     if !a.recording_layout && !a.splitting && !a.outlining && lbl >= a.first_local_label && lbl < a.labels.len && a.labels[lbl] >= 0 {
@@ -1329,7 +1343,7 @@ fn x64_jcc(a: X64Asm&, cc: u8, lbl: i64) {
     a.code.push(0x0F);
     a.code.push(0x80 | cc);
     a.fixups.push(X64Fixup { pos: a.code.len, label: lbl, kind: 0 });
-    binary::write_i32le(a.code, 0);
+    x64_emit_z32(a.code);
 }
 
 // Emit a dead-zone `jmp traps.bounds` trampoline if >= 2 nearby branches target traps.bounds.
@@ -1561,8 +1575,7 @@ fn x64_relax_branches(a: X64Asm&, code_start: i64, fixup_start: i64, lbl_start: 
     // Jump-threading: redirect local jcc/jmp fixups targeting a bare `jmp rel32` to its final local target.
     let n_lbls = a.labels.len - lbl_start;
     if n_lbls > 0 && fx_end > fixup_start {
-        a.rx_fwd.clear();
-        a.rx_fwd.resize(n_lbls, -1);
+        var any_fwd = false;
         for l in lbl_start..a.labels.len {
             let pos = a.labels[l];
             if pos < code_start || pos + 5 > code_end || a.code[pos] != 0xE9 { continue; }
@@ -1578,22 +1591,29 @@ fn x64_relax_branches(a: X64Asm&, code_start: i64, fixup_start: i64, lbl_start: 
                 if (fj.kind == 0 || fj.kind == 7) && fj.label >= lbl_start && fj.label != l {
                     let tpos = a.labels[fj.label];
                     if tpos >= code_start && tpos <= code_end {
+                        if !any_fwd {
+                            a.rx_fwd.clear();
+                            a.rx_fwd.resize(n_lbls, -1);
+                            any_fwd = true;
+                        }
                         a.rx_fwd[l - lbl_start] = fj.label;
                     }
                 }
             }
         }
-        for fi in fixup_start..fx_end {
-            let fk = a.fixups[fi].kind;
-            if fk != 6 && fk != 7 { continue; }
-            var cur = a.fixups[fi].label;
-            for _ in 0..4 {
-                if cur < lbl_start { break; }
-                let nxt = a.rx_fwd[cur - lbl_start];
-                if nxt < 0 || nxt == cur { break; }
-                cur = nxt;
+        if any_fwd {
+            for fi in fixup_start..fx_end {
+                let fk = a.fixups[fi].kind;
+                if fk != 6 && fk != 7 { continue; }
+                var cur = a.fixups[fi].label;
+                for _ in 0..4 {
+                    if cur < lbl_start { break; }
+                    let nxt = a.rx_fwd[cur - lbl_start];
+                    if nxt < 0 || nxt == cur { break; }
+                    cur = nxt;
+                }
+                a.fixups[fi].label = cur;
             }
-            a.fixups[fi].label = cur;
         }
     }
     a.branches.clear();
@@ -1617,6 +1637,8 @@ fn x64_relax_branches(a: X64Asm&, code_start: i64, fixup_start: i64, lbl_start: 
         var changed = false;
         for branch, i in a.branches {
             if branch.short { continue; }
+            let raw_d = branch.target - branch.pos;
+            if raw_d > 400 || raw_d < -400 { continue; }
             var target = branch.target;
             if pass != 0 { target = x64_shifted_pos(target, a.branches, a.rx_prefix); }
             // A forward target also moves when this instruction shrinks.
@@ -1635,10 +1657,32 @@ fn x64_relax_branches(a: X64Asm&, code_start: i64, fixup_start: i64, lbl_start: 
         }
     }
     if a.rx_prefix[count] == 0 { return; }
+    var cur_bi: i64 = 0;
     for l in lbl_start..a.labels.len {
         let pos = a.labels[l];
         if pos >= code_start && pos <= code_end {
-            a.labels[l] = x64_shifted_pos(pos, a.branches, a.rx_prefix);
+            if cur_bi > 0 && a.branches[cur_bi - 1].pos >= pos {
+                var lo: i64 = 0;
+                var hi = cur_bi;
+                while lo < hi {
+                    let mid = (lo + hi) >> 1;
+                    if a.branches[mid].pos < pos { lo = mid + 1; } else { hi = mid; }
+                }
+                cur_bi = lo;
+            } else if cur_bi < count && a.branches[cur_bi].pos < pos {
+                if cur_bi + 8 < count && a.branches[cur_bi + 8].pos < pos {
+                    var lo = cur_bi + 8;
+                    var hi = count;
+                    while lo < hi {
+                        let mid = (lo + hi) >> 1;
+                        if a.branches[mid].pos < pos { lo = mid + 1; } else { hi = mid; }
+                    }
+                    cur_bi = lo;
+                } else {
+                    while cur_bi < count && a.branches[cur_bi].pos < pos { cur_bi += 1; }
+                }
+            }
+            a.labels[l] = pos - a.rx_prefix[cur_bi];
         }
     }
 
@@ -1657,6 +1701,14 @@ fn x64_relax_branches(a: X64Asm&, code_start: i64, fixup_start: i64, lbl_start: 
                 if src == dst {
                     dst = branch.pos;
                 } else {
+                    while src + 4 <= branch.pos {
+                        a.code[dst] = a.code[src];
+                        a.code[dst + 1] = a.code[src + 1];
+                        a.code[dst + 2] = a.code[src + 2];
+                        a.code[dst + 3] = a.code[src + 3];
+                        src += 4;
+                        dst += 4;
+                    }
                     while src < branch.pos {
                         a.code[dst] = a.code[src];
                         src += 1;
@@ -1675,6 +1727,14 @@ fn x64_relax_branches(a: X64Asm&, code_start: i64, fixup_start: i64, lbl_start: 
         a.fixups[write] = fx;
         write += 1;
     }
+    while src + 4 <= code_end {
+        a.code[dst] = a.code[src];
+        a.code[dst + 1] = a.code[src + 1];
+        a.code[dst + 2] = a.code[src + 2];
+        a.code[dst + 3] = a.code[src + 3];
+        src += 4;
+        dst += 4;
+    }
     while src < code_end {
         a.code[dst] = a.code[src];
         src += 1;
@@ -1687,7 +1747,7 @@ fn x64_relax_branches(a: X64Asm&, code_start: i64, fixup_start: i64, lbl_start: 
 fn x64_call(a: X64Asm&, lbl: i64) {
     a.code.push(0xE8);
     a.fixups.push(X64Fixup { pos: a.code.len, label: lbl, kind: 0 });
-    binary::write_i32le(a.code, 0);
+    x64_emit_z32(a.code);
 }
 
 // SSE2 scalar FP helpers (XMM0, XMM1)
@@ -1835,7 +1895,7 @@ fn x64_movdqu_rip(a: X64Asm&, xmm: u8, ro_off: i64) {
     a.code.push(0x0F); a.code.push(0x6F);
     a.code.push(((xmm & 7) << 3) | 5);
     a.fixups.push(X64Fixup { pos: a.code.len, label: ro_off, kind: 2 });
-    binary::write_i32le(a.code, 0);
+    x64_emit_z32(a.code);
 }
 
 fn x64_sse_op_rm(a: X64Asm&, prefix: u8, op: u8, dst: u8, base: u8, disp: i32) {
@@ -1882,7 +1942,7 @@ fn x64_sse_rip(a: X64Asm&, op: u8, dst: u8, ro_off: i64) {
     a.code.push(0x0F); a.code.push(op);
     a.code.push(((dst & 7) << 3) | 5);
     a.fixups.push(X64Fixup { pos: a.code.len, label: ro_off, kind: 2 });
-    binary::write_i32le(a.code, 0);
+    x64_emit_z32(a.code);
 }
 
 // SSSE3/SSE4.1 16-byte aligned RIP-relative rodata fold: 66 0F 38 op dst, [rip + ro_off]
@@ -1892,7 +1952,7 @@ fn x64_sse38_rip(a: X64Asm&, op: u8, dst: u8, ro_off: i64) {
     a.code.push(0x0F); a.code.push(0x38); a.code.push(op);
     a.code.push(((dst & 7) << 3) | 5);
     a.fixups.push(X64Fixup { pos: a.code.len, label: ro_off, kind: 2 });
-    binary::write_i32le(a.code, 0);
+    x64_emit_z32(a.code);
 }
 
 // SSSE3/SSE4.1 (x86-64-v2 baseline): 66 0F 3A op dst, src, imm8
@@ -1907,7 +1967,7 @@ fn x64_sse3a_op_imm(a: X64Asm&, op: u8, dst: u8, src: u8, imm: u8) {
 fn x64_add_u32_rodata(a: X64Asm&, val: u32) -> i64 {
     while (a.rodata.len & 3) != 0 { a.rodata.push(0); }
     let off = a.rodata.len;
-    binary::write_u32le(a.rodata, val);
+    x64_emit_u32(a.rodata, val);
     return off;
 }
 
@@ -1973,14 +2033,14 @@ fn x64_sse_scalar_rip(a: X64Asm&, prefix: u8, op: u8, dst: u8, ro_off: i64) {
     a.code.push(0x0F); a.code.push(op);
     a.code.push(((dst & 7) << 3) | 5);
     a.fixups.push(X64Fixup { pos: a.code.len, label: ro_off, kind: 2 });
-    binary::write_i32le(a.code, 0);
+    x64_emit_z32(a.code);
 }
 
 fn x64_add_v128_rodata(a: X64Asm&, lo: u64, hi: u64) -> i64 {
     while (a.rodata.len & 15) != 0 { a.rodata.push(0); }
     let off = a.rodata.len;
-    binary::write_u64le(a.rodata, lo);
-    binary::write_u64le(a.rodata, hi);
+    x64_emit_u64(a.rodata, lo);
+    x64_emit_u64(a.rodata, hi);
     return off;
 }
 
@@ -1991,7 +2051,7 @@ fn x64_add_u64_rodata(a: X64Asm&, val: u64) -> i64 {
     }
     while (a.rodata.len & 7) != 0 { a.rodata.push(0); }
     let off = a.rodata.len;
-    binary::write_u64le(a.rodata, val);
+    x64_emit_u64(a.rodata, val);
     if n < 256 {
         a.f64_ro_vals.push(val);
         a.f64_ro_offs.push(off);
@@ -2005,7 +2065,7 @@ fn x64_movsd_rip(a: X64Asm&, dst: u8, ro_off: i64) {
     a.code.push(0x0F); a.code.push(0x10);
     a.code.push(((dst & 7) << 3) | 5);
     a.fixups.push(X64Fixup { pos: a.code.len, label: ro_off, kind: 2 });
-    binary::write_i32le(a.code, 0);
+    x64_emit_z32(a.code);
 }
 
 fn x64_movss_rip(a: X64Asm&, dst: u8, ro_off: i64) {
@@ -2014,7 +2074,7 @@ fn x64_movss_rip(a: X64Asm&, dst: u8, ro_off: i64) {
     a.code.push(0x0F); a.code.push(0x10);
     a.code.push(((dst & 7) << 3) | 5);
     a.fixups.push(X64Fixup { pos: a.code.len, label: ro_off, kind: 2 });
-    binary::write_i32le(a.code, 0);
+    x64_emit_z32(a.code);
 }
 
 fn x64_ucomiss_rip(a: X64Asm&, dst: u8, ro_off: i64) {
@@ -2022,7 +2082,7 @@ fn x64_ucomiss_rip(a: X64Asm&, dst: u8, ro_off: i64) {
     a.code.push(0x0F); a.code.push(0x2E);
     a.code.push(((dst & 7) << 3) | 5);
     a.fixups.push(X64Fixup { pos: a.code.len, label: ro_off, kind: 2 });
-    binary::write_i32le(a.code, 0);
+    x64_emit_z32(a.code);
 }
 
 fn x64_ucomiss(a: X64Asm&, lhs: u8, rhs: u8) {

@@ -798,7 +798,7 @@ fn fast_u64le(data: const u8[:], p: i64) -> u64 {
     return binary::u64le(data, p);
 }
 
-fn decode_expr(r: Reader&, m: Module&, max_insns: i64) -> ExprSpan, wtype::Error {
+fn decode_expr(r: Reader&, m: Module&, max_insns: i64, record_offsets: bool = true) -> ExprSpan, wtype::Error {
     let start = m.insns.len;
     let data = r.data;
     let len = data.len;
@@ -806,8 +806,13 @@ fn decode_expr(r: Reader&, m: Module&, max_insns: i64) -> ExprSpan, wtype::Error
     let mem64 = r.features.memory64;
     var pos = r.pos;
     var depth: i64 = 1;
+    var budget_over = m.budget.over_instructions || m.budget.over_declarations || m.budget.over_group || m.budget.over_locals || m.budget.over_total_locals;
     while depth > 0 {
-        let retain = account(m.budget, 1, 0, max_insns);
+        m.budget.instructions += 1;
+        if !budget_over && m.budget.instructions > max_insns {
+            m.budget.over_instructions = true;
+            budget_over = true;
+        }
         let pos0 = pos;
         let off = (base + pos0) as u32;
         var ins = Instruction {};
@@ -830,48 +835,87 @@ fn decode_expr(r: Reader&, m: Module&, max_insns: i64) -> ExprSpan, wtype::Error
                 || first == 0x12 || first == 0x14 || first == 0x15
                 || first == 0xD2 || first == 0xD5 || first == 0xD6
                 || first == 0xE0 || first == 0xE2 {
-                let idx, ok = fast_u32(data, pos);
-                if ok {
+                if pos < len && data[pos] < 0x80 {
+                    let idx: u32 = data[pos];
+                    pos += 1;
                     if first == 0xE0 || first == 0xE2 { m.saw_cont_op = true; }
                     else if (first == 0x12 && idx < m.imported_funcs) || first == 0x15 { m.saw_host_tail = true; }
                     ins.imm_kind = IMM_INDEX;
                     ins.a = idx;
                     fast_ok = true;
+                } else {
+                    let idx, ok = fast_u32(data, pos);
+                    if ok {
+                        if first == 0xE0 || first == 0xE2 { m.saw_cont_op = true; }
+                        else if (first == 0x12 && idx < m.imported_funcs) || first == 0x15 { m.saw_host_tail = true; }
+                        ins.imm_kind = IMM_INDEX;
+                        ins.a = idx;
+                        fast_ok = true;
+                    }
                 }
             } else if first == 0x41 {
-                let v, ok = fast_i32(data, pos);
-                if ok {
+                if pos < len && data[pos] < 0x80 {
+                    let b0 = data[pos];
+                    pos += 1;
+                    var v: i32 = b0;
+                    if (b0 & 0x40) != 0 { v -= 128; }
                     ins.imm_kind = IMM_I32;
-                    ins.a = v;
+                    ins.a = v as! u32;
                     fast_ok = true;
+                } else {
+                    let v, ok = fast_i32(data, pos);
+                    if ok {
+                        ins.imm_kind = IMM_I32;
+                        ins.a = v;
+                        fast_ok = true;
+                    }
                 }
             } else if first == 0x42 {
-                let v, ok = fast_i64(data, pos);
-                if ok {
+                if pos < len && data[pos] < 0x80 {
+                    let b0 = data[pos];
+                    pos += 1;
+                    var v: i64 = b0;
+                    if (b0 & 0x40) != 0 { v -= 128; }
                     ins.imm_kind = IMM_I64;
-                    ins.u64_val = v;
+                    ins.u64_val = v as! u64;
                     fast_ok = true;
+                } else {
+                    let v, ok = fast_i64(data, pos);
+                    if ok {
+                        ins.imm_kind = IMM_I64;
+                        ins.u64_val = v;
+                        fast_ok = true;
+                    }
                 }
             } else if first >= 0x28 && first <= 0x3E {
-                let flags, ok1 = fast_u32(data, pos);
-                if ok1 && flags < 64 {
-                    var off_v: u64 = 0;
-                    var ok2 = false;
-                    if mem64 {
-                        let o64, o = fast_u64(data, pos);
-                        off_v = o64;
-                        ok2 = o;
-                    } else {
-                        let o32, o = fast_u32(data, pos);
-                        off_v = o32;
-                        ok2 = o;
-                    }
-                    if ok2 {
-                        ins.imm_kind = IMM_MEMARG;
-                        ins.a = flags;
-                        ins.b = 0;
-                        ins.u64_val = off_v;
-                        fast_ok = true;
+                if pos + 1 < len && data[pos] < 64 && data[pos + 1] < 0x80 {
+                    ins.imm_kind = IMM_MEMARG;
+                    ins.a = data[pos];
+                    ins.b = 0;
+                    ins.u64_val = data[pos + 1];
+                    pos += 2;
+                    fast_ok = true;
+                } else {
+                    let flags, ok1 = fast_u32(data, pos);
+                    if ok1 && flags < 64 {
+                        var off_v: u64 = 0;
+                        var ok2 = false;
+                        if mem64 {
+                            let o64, o = fast_u64(data, pos);
+                            off_v = o64;
+                            ok2 = o;
+                        } else {
+                            let o32, o = fast_u32(data, pos);
+                            off_v = o32;
+                            ok2 = o;
+                        }
+                        if ok2 {
+                            ins.imm_kind = IMM_MEMARG;
+                            ins.a = flags;
+                            ins.b = 0;
+                            ins.u64_val = off_v;
+                            fast_ok = true;
+                        }
                     }
                 }
             } else if first >= 0x02 && first <= 0x04 {
@@ -994,10 +1038,11 @@ fn decode_expr(r: Reader&, m: Module&, max_insns: i64) -> ExprSpan, wtype::Error
             if !wtype::err_is_ok(e) { return ExprSpan {}, e; }
             ins = slow_ins;
             pos = r.pos;
+            if m.budget.over_instructions { budget_over = true; }
         }
-        if retain && !m.budget.over_instructions {
+        if !budget_over {
             m.insns.push(ins);
-            m.insn_offsets.push(off);
+            if record_offsets { m.insn_offsets.push(off); }
         }
     }
     r.pos = pos;
@@ -1127,12 +1172,13 @@ fn decode_single_body_into(
     m: Module&,
     bi: i64,
     total_locals: i64&,
+    record_offsets: bool = true,
 ) -> wtype::Error {
     let sp = m.bodies[bi].body_span;
     var b = Reader { data: bytes[sp.start..sp.end], pos: 0, base: sp.start, features: features };
     let el = decode_body_locals(b, limits, m, bi, total_locals);
     if !wtype::err_is_ok(el) { return el; }
-    let expr_sp, eexpr = decode_expr(b, m, limits.max_instructions);
+    let expr_sp, eexpr = decode_expr(b, m, limits.max_instructions, record_offsets);
     if !wtype::err_is_ok(eexpr) { return eexpr; }
     let efin = r_finish(b);
     if !wtype::err_is_ok(efin) { return efin; }

@@ -262,7 +262,7 @@ fn run_aot_compile(
                     "ns total=", end - start, "ns\n");
                 write_stderr(report);
             }
-            exit(0);
+            return;
         }
     }
     let feats = wtype::features_all_phase3_core();
@@ -435,7 +435,7 @@ fn run_aot_compile(
         }
         write_stderr(report);
     }
-    exit(0);
+    return;
 }
 
 fn run_with_cache(

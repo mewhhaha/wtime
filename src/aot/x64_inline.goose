@@ -477,10 +477,6 @@ fn x64_scalarize_body(m: wdec::Module&, bi: i64, do_const_prop: bool = true) -> 
         }
     }
     if !has_v128_loc && !do_const_prop { return false; }
-    for ip in start..end {
-        if m.insns[ip].opcode == 0x1F { has_try = true; break; }
-    }
-    if has_try { return false; }
 
     var any_changed = false;
 
@@ -505,30 +501,45 @@ fn x64_scalarize_body(m: wdec::Module&, bi: i64, do_const_prop: bool = true) -> 
 
         var ip = start;
         while ip < end {
-            let ins = m.insns[ip];
-            let op = ins.opcode;
+            let op = m.insns[ip].opcode;
+            if op < 0x20 || op > 0x22 {
+                if op == 0x1F { return false; }
+                ip += 1;
+                continue;
+            }
+            let loc_a = m.insns[ip].a;
+            if (loc_a as i64) >= total_locs || !is_v128[loc_a] {
+                ip += 1;
+                continue;
+            }
+            let lid = loc_a as i64;
             let rel = ip - start;
-            if op == 0x22 && (ins.a as i64) < total_locs && is_v128[ins.a] {
-                elig[ins.a] = false;
-            } else if op == 0x20 && (ins.a as i64) < total_locs && is_v128[ins.a] {
-                let lid = ins.a as i64;
+            if op == 0x22 {
+                elig[lid] = false;
+            } else if op == 0x20 {
                 if ip + 1 < end {
-                    let n1 = m.insns[ip + 1];
-                    if n1.opcode == 0xFD1D && (n1.a == 0 || n1.a == 1) {
-                        extract_cnt[lid] += 1;
-                    } else if n1.opcode == 0x1A {
-                    } else if n1.opcode == 0x21 && (n1.a as i64) < total_locs && is_v128[n1.a] && (n1.a as i64) >= nparams {
-                        copy_cnt[lid] += 1;
-                        copy_src.push(lid as i32);
-                        copy_dst.push(n1.a as i32);
+                    let n1op = m.insns[ip + 1].opcode;
+                    if n1op == 0xFD1D {
+                        let n1a = m.insns[ip + 1].a;
+                        if n1a == 0 || n1a == 1 { extract_cnt[lid] += 1; }
+                        else { elig[lid] = false; }
+                    } else if n1op == 0x1A {
+                    } else if n1op == 0x21 {
+                        let n1a = m.insns[ip + 1].a;
+                        if (n1a as i64) < total_locs && is_v128[n1a] && (n1a as i64) >= nparams {
+                            copy_cnt[lid] += 1;
+                            copy_src.push(lid as i32);
+                            copy_dst.push(n1a as i32);
+                        } else {
+                            elig[lid] = false;
+                        }
                     } else {
                         elig[lid] = false;
                     }
                 } else {
                     elig[lid] = false;
                 }
-            } else if op == 0x21 && (ins.a as i64) < total_locs && is_v128[ins.a] {
-                let lid = ins.a as i64;
+            } else {
                 if lid < nparams {
                     elig[lid] = false;
                 } else if rel >= 1 && m.insns[ip - 1].opcode == 0xFD0C {
