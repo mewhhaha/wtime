@@ -146,7 +146,7 @@ fn x64_guarded_leaf(a: X64Asm&, m: const wdec::Module&, bi: i64, traps: X64Traps
                     let tmp = leaf_free(locals[..count],vals[..sp-1],reg);
                     if tmp == 255 { return false; }
                     x64_lea_disp(a,tmp,reg,span as! i32);
-                    if a.free_r13_r14 { x64_alu_rm(a,true,0x3B,tmp,R15,MEM0_LEN_SLOT); }
+                    if a.free_r13_r14 { x64_alu_rm(a,true,0x3B,tmp,R15,a.mem0_len_slot); }
                     else { x64_cmp_rr(a,true,tmp,R13); }
                     x64_jcc(a,CC_A,traps.bounds);
                 }

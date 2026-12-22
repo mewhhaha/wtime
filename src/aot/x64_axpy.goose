@@ -222,18 +222,18 @@ fn gemm_load_local64(a: X64Asm&, vs: const X64VState&, offsets: const i32[:], ds
 // (C[i,j] += A[i,k] * B[k,j]) and execute it via a packed-B 4x8 AVX2
 // micro-kernel preserving exact ascending-k separate mul/add rounding.
 fn x64_gemm_loop(a: X64Asm&, vs: X64VState&, offsets: const i32[:],
-                 code: const wdec::Instruction[:], has_stack_floor: bool) {
+                 code: const wdec::Instruction[:], has_stack_floor: bool, probe: bool = false) -> bool {
     if code.len < 76 || code[0].opcode != 0x03 || (code[0].u64_val as! i64) != -64 ||
        code[1].opcode != 0x20 || code[2].opcode != 0x20 || code[3].opcode != 0x4f ||
-       code[4].opcode != 0x0d || code[4].a != 1 { return; }
+       code[4].opcode != 0x0d || code[4].a != 1 { return false; }
     let i_loc = code[1].a;
     let n_loc = code[2].a;
-    if i_loc == n_loc { return; }
+    if i_loc == n_loc { return false; }
 
     var p: i64 = 5;
     var a_base: u64 = 0;
     var a_row: u32 = 0;
-    if !gemm_match_row(code, p, i_loc, n_loc, a_base, a_row) { return; }
+    if !gemm_match_row(code, p, i_loc, n_loc, a_base, a_row) { return false; }
 
     var c_base: u64 = 0;
     var c_row: u32 = 0;
@@ -249,36 +249,36 @@ fn x64_gemm_loop(a: X64Asm&, vs: X64VState&, offsets: const i32[:],
         c_row = code[p+3].a;
         p += 4;
     } else if !gemm_match_row(code, p, i_loc, n_loc, c_base, c_row) {
-        return;
+        return false;
     }
 
     // k = 0; block; loop; if k >= n br 1;
-    if p + 9 > code.len || code[p].opcode != 0x41 || code[p].a != 0 || code[p+1].opcode != 0x21 { return; }
+    if p + 9 > code.len || code[p].opcode != 0x41 || code[p].a != 0 || code[p+1].opcode != 0x21 { return false; }
     let k_loc = code[p+1].a;
     p += 2;
     if code[p].opcode != 0x02 || (code[p].u64_val as! i64) != -64 ||
        code[p+1].opcode != 0x03 || (code[p+1].u64_val as! i64) != -64 ||
        code[p+2].opcode != 0x20 || code[p+2].a != k_loc ||
        code[p+3].opcode != 0x20 || code[p+3].a != n_loc ||
-       code[p+4].opcode != 0x4f || code[p+5].opcode != 0x0d || code[p+5].a != 1 { return; }
+       code[p+4].opcode != 0x4f || code[p+5].opcode != 0x0d || code[p+5].a != 1 { return false; }
     p += 6;
 
     // a_ik = f64.load(a_row + (k << 3))
     if p + 7 > code.len || !axpy_address(code[p..], a_row, k_loc) ||
-       !axpy_memory(code[p+5], 0x2b) || code[p+6].opcode != 0x21 { return; }
+       !axpy_memory(code[p+5], 0x2b) || code[p+6].opcode != 0x21 { return false; }
     let aik_loc = code[p+6].a;
     p += 7;
 
     // b_row = b_base + ((k * n) << 3)
     var b_base: u64 = 0;
     var b_row: u32 = 0;
-    if !gemm_match_row(code, p, k_loc, n_loc, b_base, b_row) { return; }
+    if !gemm_match_row(code, p, k_loc, n_loc, b_base, b_row) { return false; }
 
     // j = 0; block; loop(axpy)
-    if p + 35 > code.len || code[p].opcode != 0x41 || code[p].a != 0 || code[p+1].opcode != 0x21 { return; }
+    if p + 35 > code.len || code[p].opcode != 0x41 || code[p].a != 0 || code[p+1].opcode != 0x21 { return false; }
     let j_loc = code[p+1].a;
     p += 2;
-    if code[p].opcode != 0x02 || (code[p].u64_val as! i64) != -64 { return; }
+    if code[p].opcode != 0x02 || (code[p].u64_val as! i64) != -64 { return false; }
     p += 1;
     let inner = code[p..];
     if inner.len < 32 || inner[0].opcode != 0x03 || (inner[0].u64_val as! i64) != -64 ||
@@ -291,7 +291,7 @@ fn x64_gemm_loop(a: X64Asm&, vs: X64VState&, offsets: const i32[:],
        inner[23].opcode != 0xa2 || inner[24].opcode != 0xa0 || !axpy_memory(inner[25], 0x39) ||
        inner[26].opcode != 0x20 || inner[26].a != j_loc || inner[27].opcode != 0x41 || inner[27].a != 1 ||
        inner[28].opcode != 0x6a || inner[29].opcode != 0x21 || inner[29].a != j_loc ||
-       inner[30].opcode != 0x0c || inner[30].a != 0 || inner[31].opcode != 0x0b { return; }
+       inner[30].opcode != 0x0c || inner[30].a != 0 || inner[31].opcode != 0x0b { return false; }
     p += 32;
     // end inner block; k += 1; br 0; end k loop; end k block; i += 1; br 0; end i loop
     if p + 14 > code.len || code[p].opcode != 0x0b ||
@@ -300,17 +300,18 @@ fn x64_gemm_loop(a: X64Asm&, vs: X64VState&, offsets: const i32[:],
        code[p+5].opcode != 0x0c || code[p+5].a != 0 || code[p+6].opcode != 0x0b || code[p+7].opcode != 0x0b ||
        code[p+8].opcode != 0x20 || code[p+8].a != i_loc || code[p+9].opcode != 0x41 || code[p+9].a != 1 ||
        code[p+10].opcode != 0x6a || code[p+11].opcode != 0x21 || code[p+11].a != i_loc ||
-       code[p+12].opcode != 0x0c || code[p+12].a != 0 || code[p+13].opcode != 0x0b { return; }
+       code[p+12].opcode != 0x0c || code[p+12].a != 0 || code[p+13].opcode != 0x0b { return false; }
 
     let lids: u32[8] = [n_loc, i_loc, k_loc, j_loc, a_row, b_row, c_row, aik_loc];
     for ii in 8 {
-        if !vs_is_scalar_local(offsets, lids[ii]) { return; }
-        for jj in ii { if lids[ii] == lids[jj] { return; } }
+        if !vs_is_scalar_local(offsets, lids[ii]) { return false; }
+        for jj in ii { if lids[ii] == lids[jj] { return false; } }
     }
-    if a_base > 0x7fffffff || b_base > 0x7fffffff || c_base > 0x7fffffff { return; }
+    if a_base > 0x7fffffff || b_base > 0x7fffffff || c_base > 0x7fffffff { return false; }
     let max_base = if a_base >= b_base && a_base >= c_base { a_base }
                    else if b_base >= c_base { b_base } else { c_base };
-    if vs.min_mem0_bytes <= max_base { return; }
+    if vs.min_mem0_bytes <= max_base { return false; }
+    if probe { return true; }
     let cap = if vs.min_mem0_bytes > 0x7fffffff { 0x7fffffff as u64 } else { vs.min_mem0_bytes };
 
     vs_flush(a, vs, offsets, true);
@@ -657,6 +658,7 @@ fn x64_gemm_loop(a: X64Asm&, vs: X64VState&, offsets: const i32[:],
 
     x64_bind(a, fallback);
     for ii in 8 { vs_bound_kill(vs, lids[ii]); }
+    return true;
 }
 
 // Prefix-accelerate counted 64-bit word multiplicative-XOR hash loops:

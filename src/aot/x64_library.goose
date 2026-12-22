@@ -386,7 +386,7 @@ fn xl_resume(a: X64Asm&) {
         x64_mov_mr(a,true,R15,a.gc_state+16,RDX);
     }
     let save = x64_new_label(a);
-    x64_mov_mr(a,true,R15,XL_LENGTH,R13);
+    if !a.free_r13_r14 { x64_mov_mr(a,true,R15,XL_LENGTH,R13); }
     x64_mov_rm(a,true,RDX,RSP,24);
     x64_mov_mr(a,true,R15,XL_HOST_SP,RDX);
     x64_mov_ri32(a,RCX,0);
@@ -659,7 +659,7 @@ fn xl_new(a: X64Asm&, init: i64, manifest: i64, length: i64) {
     x64_mov_mr(a,true,R15,XL_USER,R12);
     x64_mov_mr(a,true,R15,XL_CALLBACK,R13);
     x64_mov_mr(a,true,R15,XL_LIMIT,R14);
-    x64_lea_disp(a,RAX,R15,XL_STACK_BASE);
+    x64_lea_disp(a,RAX,R15,XL_STACK_BASE + (if a.implicit_guards { 131072 } else { 0 }));
     x64_mov_mr(a,true,R15,XL_FLOOR,RAX);
     xl_switch(a,false);
     x64_call(a,init);
@@ -1179,7 +1179,7 @@ fn xl_worker(a: X64Asm&, m: const wdec::Module&, funcs: const i64[:], roles: con
     x64_mov_mr(a,true,R15,XL_HOST_SP,RAX);
     x64_mov_rm(a,true,RAX,R15,0);
     x64_mov_mr(a,true,R15,8,RAX);
-    x64_lea_disp(a,RAX,R15,XL_STACK_BASE);
+    x64_lea_disp(a,RAX,R15,XL_STACK_BASE + (if a.implicit_guards { 131072 } else { 0 }));
     x64_mov_mr(a,true,R15,XL_FLOOR,RAX);
     x64_mov_rr(a,false,R9,R14);
     xl_switch(a,false);
@@ -1210,4 +1210,145 @@ fn xl_worker(a: X64Asm&, m: const wdec::Module&, funcs: const i64[:], roles: con
     xl_optional(a,RDX,RAX,1);
     x64_mov_ri32(a,RAX,2);
     xl_leave(a);
+}
+
+// Guarded protocol libraries have no direct-export context. Their NODELETE
+// image owns one installation word and the previous kernel sigaction in BSS.
+// Recovery state stays in the interrupted instance, including worker copies.
+fn xl_install_guards(a: X64Asm&, first: i64, end: i64, bounds: i64, failed: i64) {
+    let claim = x64_new_label(a);
+    let install = x64_new_label(a);
+    let ready = x64_new_label(a);
+    let restorer = x64_new_label(a);
+    let handler = x64_new_label(a);
+    let chain = x64_new_label(a);
+    let wait = x64_new_label(a);
+    let reset = x64_new_label(a);
+    let ignore = x64_new_label(a);
+    let ready_ignore = x64_new_label(a);
+    x64_lea_rip(a,R8,3,0);
+    x64_bind(a,claim);
+    x64_cmp_mi8(a,false,R8,0,2);
+    x64_jcc(a,CC_E,ready);
+    x64_xor_rr(a,false,RAX,RAX);
+    x64_mov_ri32(a,RCX,1);
+    a.code.append([0xf0,0x41,0x0f,0xb1,0x08]); // lock cmpxchg [r8],ecx
+    x64_jcc(a,CC_E,install);
+    a.code.append([0xf3,0x90]); // pause
+    x64_jmp(a,claim);
+
+    x64_bind(a,install);
+    // Block SIGSEGV on the installing thread until the kernel has copied
+    // out the old action. A concurrent handler on another thread waits below.
+    x64_sub_ri(a,true,RSP,48);
+    x64_mov_mi32(a,true,RSP,32,0x400);
+    x64_xor_rr(a,false,RDI,RDI);
+    x64_lea_disp(a,RSI,RSP,32);
+    x64_lea_disp(a,RDX,RSP,40);
+    x64_mov_ri32(a,R10,8);
+    x64_mov_ri32(a,RAX,14); // rt_sigprocmask(SIG_BLOCK)
+    x64_syscall(a);
+    let fail = x64_new_label(a);
+    x64_test_rr(a,true,RAX,RAX);
+    x64_jcc(a,CC_NE,fail);
+    x64_lea_rip(a,RAX,0,handler);
+    x64_mov_mr(a,true,RSP,0,RAX);
+    x64_mov_mi32(a,true,RSP,8,0x4c000004); // NODEFER | ONSTACK | RESTORER | SIGINFO
+    x64_lea_rip(a,RAX,0,restorer);
+    x64_mov_mr(a,true,RSP,16,RAX);
+    x64_mov_mi32(a,true,RSP,24,0);
+    x64_mov_ri32(a,RDI,11);
+    x64_mov_rr(a,true,RSI,RSP);
+    x64_lea_disp(a,RDX,R8,8);
+    x64_mov_ri32(a,RAX,13); // rt_sigaction
+    x64_syscall(a);
+    x64_mov_rr(a,true,R9,RAX);
+    let restore = x64_new_label(a);
+    x64_test_rr(a,true,RAX,RAX);
+    x64_jcc(a,CC_NE,restore);
+    x64_mov_mi32(a,false,R8,0,2); // publish the previous action
+    x64_bind(a,restore);
+    x64_mov_ri32(a,RDI,2);
+    x64_lea_disp(a,RSI,RSP,40);
+    x64_xor_rr(a,false,RDX,RDX);
+    x64_mov_ri32(a,RAX,14); // rt_sigprocmask(SIG_SETMASK)
+    x64_syscall(a);
+    x64_test_rr(a,true,R9,R9);
+    x64_jcc(a,CC_NE,fail);
+    x64_add_ri(a,true,RSP,48);
+    x64_test_rr(a,true,RAX,RAX);
+    x64_jcc(a,CC_NE,failed);
+    x64_jmp(a,ready);
+    x64_bind(a,fail);
+    x64_mov_mi32(a,false,R8,0,0);
+    x64_jmp(a,failed); // constructor trap discards the guest stack
+
+    x64_bind(a,restorer);
+    x64_mov_ri32(a,RAX,15);
+    x64_syscall(a);
+    x64_ud2(a);
+
+    x64_bind(a,handler);
+    // Only protection faults in this image's guest code can own R15.
+    x64_cmp_mi8(a,false,RSI,8,2); // SEGV_ACCERR
+    x64_jcc(a,CC_NE,chain);
+    x64_mov_rm(a,true,RAX,RDX,168); // REG_RIP
+    x64_lea_rip(a,RCX,0,first);
+    x64_cmp_rr(a,true,RAX,RCX);
+    x64_jcc(a,CC_B,chain);
+    x64_lea_rip(a,RCX,0,end);
+    x64_cmp_rr(a,true,RAX,RCX);
+    x64_jcc(a,CC_AE,chain);
+    x64_mov_rm(a,true,RCX,RDX,96); // REG_R15
+    x64_cmp_mi8(a,true,RCX,XL_STATE,1);
+    x64_jcc(a,CC_NE,chain);
+    x64_cmp_mi8(a,true,RCX,XL_HOST_SP,0);
+    x64_jcc(a,CC_E,chain);
+    x64_mov_rm(a,true,RAX,RSI,16); // si_addr
+    x64_alu_rm(a,true,0x2b,RAX,RCX,XL_MEMORY);
+    x64_mov_ri64(a,R8,0x200010000);
+    x64_cmp_rr(a,true,RAX,R8);
+    x64_jcc(a,CC_AE,chain);
+    x64_lea_rip(a,RAX,0,bounds);
+    x64_mov_mr(a,true,RDX,168,RAX);
+    x64_ret(a);
+
+    // Keep the original three arguments and signal frame for the next
+    // handler. For SIG_DFL restore the action and repeat the fault.
+    x64_bind(a,chain);
+    x64_lea_rip(a,R8,3,0);
+    x64_bind(a,wait);
+    x64_cmp_mi8(a,false,R8,0,2);
+    x64_jcc(a,CC_NE,wait);
+    x64_mov_rm(a,true,RAX,R8,8);
+    x64_cmp_ri(a,true,RAX,1);
+    x64_jcc(a,CC_B,reset);
+    x64_jcc(a,CC_E,ignore);
+    a.code.append([0xff,0xe0]); // jmp rax
+    x64_bind(a,ignore);
+    x64_cmp_mi8(a,false,RSI,8,0);
+    x64_jcc(a,CC_LE,ready_ignore);
+    x64_bind(a,reset);
+    x64_sub_ri(a,true,RSP,32);
+    for i in 4 { x64_mov_mi32(a,true,RSP,(i*8) as i32,0); }
+    x64_mov_rr(a,true,RSI,RSP);
+    x64_xor_rr(a,false,RDX,RDX);
+    x64_mov_ri32(a,R10,8);
+    x64_mov_ri32(a,RAX,13);
+    x64_syscall(a);
+    x64_add_ri(a,true,RSP,32);
+    // An asynchronously delivered SIGSEGV has no faulting instruction
+    // to retry. Re-raise on the interrupted thread in either case.
+    x64_mov_ri32(a,RAX,39); // getpid
+    x64_syscall(a);
+    x64_mov_rr(a,false,RDI,RAX);
+    x64_mov_ri32(a,RAX,186); // gettid
+    x64_syscall(a);
+    x64_mov_rr(a,false,RSI,RAX);
+    x64_mov_ri32(a,RDX,11);
+    x64_mov_ri32(a,RAX,234); // tgkill
+    x64_syscall(a);
+    x64_bind(a,ready_ignore);
+    x64_ret(a);
+    x64_bind(a,ready);
 }

@@ -22,9 +22,7 @@ let R12: u8 = 12;
 let R13: u8 = 13;
 let R14: u8 = 14;
 let R15: u8 = 15;
-let MEM0_LEN_SLOT: i32 = 968;
-// Standalone (!cdylib) CPU capability bitmask; slot 48 is cdylib-only otherwise
-// and avoids [952..1016] used by downstream Linux/HTTPS launchers.
+// Capability bits 0..1 share the library initialization word (bit 2).
 let HW_CAPS_SLOT: i32 = 48;
 let MEM64_GUARD_TAIL: u64 = 0x400000; // 4 MiB PROT_NONE tail for standalone memory64 guard-page BCE
 
@@ -224,6 +222,8 @@ root struct X64Asm {
     static_table0: bool = false,
     static_table0_slots: i32[>..] = [],
     free_r13_r14: bool = false,
+    mem0_len_slot: i32 = 968,
+    globals_offset: i32 = 1024,
     free_r14: bool = false,
     import_ref_state: u8 = 0, // 0=unknown, 1=false, 2=true
     cold_outlining: bool = false,
@@ -433,6 +433,11 @@ fn x64_push_m(a: X64Asm&, base: u8, disp: i32) {
     if (base & 8) != 0 { a.code.push(0x41); }
     a.code.push(0xFF);
     x64_modrm_disp(a, 6, base, disp);
+}
+
+fn x64_global_address(a: const X64Asm&, index: i32) -> u8, i32 {
+    if a.free_r13_r14 || a.free_r14 { return R15, a.globals_offset + index*8; }
+    return R14, index*8;
 }
 
 // The address base must be independent of RSP. pop computes the
@@ -1194,6 +1199,7 @@ fn x64_probe_hw_caps(a: X64Asm&) {
     x64_jcc(a, CC_E, l_done);
     x64_alu_ri(a, false, 1, RDI, 2); // or edi, 2
     x64_bind(a, l_done);
+    if !a.native_program { x64_alu_ri(a,false,1,RDI,4); }
     x64_mov_mr(a, true, R15, HW_CAPS_SLOT, RDI);
 }
 
@@ -1940,6 +1946,14 @@ fn x64_sse3a_op_imm(a: X64Asm&, op: u8, dst: u8, src: u8, imm: u8) {
     a.code.push(0x0F); a.code.push(0x3A); a.code.push(op);
     x64_modrm_reg(a, dst, src);
     a.code.push(imm);
+}
+
+fn x64_pinsrd_mem(a: X64Asm&, dst: u8, base: u8, disp: i32, lane: u8) {
+    a.code.push(0x66);
+    x64_rex(a,false,dst,0,base);
+    a.code.append([0x0f,0x3a,0x22]);
+    x64_modrm_disp(a,dst,base,disp);
+    a.code.push(lane);
 }
 
 fn x64_add_u32_rodata(a: X64Asm&, val: u32) -> i64 {

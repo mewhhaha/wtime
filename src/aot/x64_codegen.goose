@@ -68,7 +68,7 @@ import validate.subtype;
 //         [R15 + 8]  = max memory pages (or 0xFFFFFFFFFFFFFFFF)
 //         [R15 + 16] = argc
 //         [R15 + 24] = argv pointer
-//         [R15 + 32..55] = cdylib memory and initialization state (slot 48 is HW_CAPS_SLOT in standalone !cdylib)
+//         [R15 + 32..55] = cdylib memory, initialization and hardware capability bits
 //         [R15 + 56..95] = clock policy and timestamps
 //   RBP = frame pointer; locals at [RBP - 8*(i+1)]
 //   RSP = Wasm operand stack (8-byte slots; top at [RSP])
@@ -93,7 +93,7 @@ fn x64_scalar_bounds(a: X64Asm&, wide: bool, offset: u64, width: u64, trap: i64,
         return;
     }
     if a.implicit_guards64 && mem0 && wide && !spectre && offset <= MEM64_GUARD_TAIL && width <= MEM64_GUARD_TAIL - offset {
-        if a.free_r13_r14 { x64_alu_rm(a, true, 0x3B, RAX, R15, MEM0_LEN_SLOT); }
+        if a.free_r13_r14 { x64_alu_rm(a, true, 0x3B, RAX, R15, a.mem0_len_slot); }
         else { x64_cmp_rr(a, true, RAX, R13); }
         x64_jcc(a, CC_AE, trap);
         if offset != 0 {
@@ -112,7 +112,7 @@ fn x64_scalar_bounds(a: X64Asm&, wide: bool, offset: u64, width: u64, trap: i64,
         x64_add_rr(a,true,RAX,RDX);
     }
     x64_lea_disp(a,RDX,RAX,(width-1) as i32);
-    if a.free_r13_r14 { x64_alu_rm(a,true,0x3B,RDX,R15,MEM0_LEN_SLOT); }
+    if a.free_r13_r14 { x64_alu_rm(a,true,0x3B,RDX,R15,a.mem0_len_slot); }
     else { x64_cmp_rr(a,true,RDX,R13); }
     x64_jcc(a,CC_AE,trap);
     x64_alu_rr(a,true,0x19,R11,R11); // sbb r11, r11
@@ -1186,7 +1186,7 @@ fn x64_compile_func_body(
                                         p_r11_src = arg_r as! i8;
                                         p_r11_idx = i;
                                     } else {
-                                        let w64_p = !v_pro.local_is_i32[i];
+                                        let w64_p = !v_pro.local_is_32[i];
                                         if r != arg_r { x64_mov_rr(a, w64_p, r, arg_r); }
                                         if v_pro.param_needs_home[i] {
                                             x64_mov_mr(a, true, RBP, dst_disp, r);
@@ -1204,25 +1204,25 @@ fn x64_compile_func_body(
             // Phase 2: materialize any param pinned to RDI or R11 after all incoming arg regs were read.
             if p_rdi_idx >= 0 && p_r11_idx >= 0 && (p_rdi_src as! u8) == R11 && (p_r11_src as! u8) == RDI {
                 x64_xchg_rr(a, RDI, R11);
-                if v_pro.local_is_i32[p_rdi_idx] { x64_mov_rr(a, false, RDI, RDI); }
-                if v_pro.local_is_i32[p_r11_idx] { x64_mov_rr(a, false, R11, R11); }
+                if v_pro.local_is_32[p_rdi_idx] { x64_mov_rr(a, false, RDI, RDI); }
+                if v_pro.local_is_32[p_r11_idx] { x64_mov_rr(a, false, R11, R11); }
             } else if p_rdi_idx >= 0 && (p_rdi_src as! u8) == R11 {
-                let w64_r = !v_pro.local_is_i32[p_rdi_idx];
+                let w64_r = !v_pro.local_is_32[p_rdi_idx];
                 x64_mov_rr(a, w64_r, RDI, R11);
                 if p_r11_idx >= 0 {
                     let s11 = p_r11_src as! u8;
-                    let w64_11 = !v_pro.local_is_i32[p_r11_idx];
+                    let w64_11 = !v_pro.local_is_32[p_r11_idx];
                     if s11 != R11 { x64_mov_rr(a, w64_11, R11, s11); }
                 }
             } else {
                 if p_r11_idx >= 0 {
                     let s11 = p_r11_src as! u8;
-                    let w64_11 = !v_pro.local_is_i32[p_r11_idx];
+                    let w64_11 = !v_pro.local_is_32[p_r11_idx];
                     if s11 != R11 { x64_mov_rr(a, w64_11, R11, s11); }
                 }
                 if p_rdi_idx >= 0 {
                     let sdi = p_rdi_src as! u8;
-                    let w64_di = !v_pro.local_is_i32[p_rdi_idx];
+                    let w64_di = !v_pro.local_is_32[p_rdi_idx];
                     if sdi != RDI { x64_mov_rr(a, w64_di, RDI, sdi); }
                 }
             }
@@ -1249,7 +1249,7 @@ fn x64_compile_func_body(
                                 let lr = v_pro.local_reg[i];
                                 if lr >= 0 {
                                     let r = lr as! u8;
-                                    x64_mov_rm(a, !v_pro.local_is_i32[i], r, RBP, src_disp);
+                                    x64_mov_rm(a, !v_pro.local_is_32[i], r, RBP, src_disp);
                                     if v_pro.param_needs_home[i] {
                                         x64_mov_mr(a, true, RBP, dst_disp, r);
                                     }
@@ -1290,7 +1290,7 @@ fn x64_compile_func_body(
                         let lr = v_pro.local_reg[i];
                         if lr >= 0 {
                             let r = lr as! u8;
-                            x64_mov_rm(a, !v_pro.local_is_i32[i], r, RBP, src_disp);
+                            x64_mov_rm(a, !v_pro.local_is_32[i], r, RBP, src_disp);
                             if v_pro.param_needs_home[i] {
                                 x64_mov_mr(a, true, RBP, dst_disp, r);
                             }
@@ -1615,7 +1615,7 @@ fn x64_compile_func_body(
             if !a.baseline && !sw_active && !hr_active && sparse_active.len == 0
                 && !recording && !a.recording_layout && !a.splitting && !a.outlining && !debug_info
                 && !store && a.cold_depth == 0 && v_st.stack.len == 0
-                && op == 0x20 && vs_is_scalar_local(offsets, ins.a) && v_st.local_is_i32[ins.a]
+                && op == 0x20 && vs_is_scalar_local(offsets, ins.a) && v_st.local_is_32[ins.a]
                 && ip + 5 < body.insns_start + body.insns_len
                 && m.insns[ip + 1].opcode == 0x41 && m.insns[ip + 2].opcode == 0x46
                 && m.insns[ip + 3].opcode == 0x04 && (m.insns[ip + 3].u64_val as! i64) == -64
@@ -2628,7 +2628,7 @@ fn x64_compile_func_body(
                 x64_mov_rm(a,true,RDX,R14,disp);
                 x64_stack_slot(a,RDX,0,op == 0x23);
             } else if a.free_r13_r14 || a.free_r14 {
-                x64_stack_slot(a,R15,1024+disp,op == 0x23);
+                x64_stack_slot(a,R15,a.globals_offset+disp,op == 0x23);
             } else { x64_stack_slot(a,R14,disp,op == 0x23); }
         } else if op >= 0x28 && op <= 0x35 {
             x64_pop(a, RAX);
@@ -2900,7 +2900,7 @@ fn x64_compile_func_body(
                     x64_mov_rr(a, true, R11, RDI);
                     x64_add_rr(a, true, R11, RCX);
                     x64_jcc(a, CC_B, trap_lbl);
-                    if a.free_r13_r14 { x64_alu_rm(a, true, 0x3B, R11, R15, MEM0_LEN_SLOT); }
+                    if a.free_r13_r14 { x64_alu_rm(a, true, 0x3B, R11, R15, a.mem0_len_slot); }
                     else { x64_cmp_rr(a, true, R11, R13); }
                     x64_jcc(a, CC_A, trap_lbl);
                     if spectre { store_fence(a); }
@@ -2972,13 +2972,13 @@ fn x64_compile_func_body(
                     x64_mov_rr(a, true, RAX, R11);
                     x64_add_rr(a, true, RAX, RCX);
                     x64_jcc(a, CC_B, trap_lbl);
-                    if a.free_r13_r14 { x64_alu_rm(a, true, 0x3B, RAX, R15, MEM0_LEN_SLOT); }
+                    if a.free_r13_r14 { x64_alu_rm(a, true, 0x3B, RAX, R15, a.mem0_len_slot); }
                     else { x64_cmp_rr(a, true, RAX, R13); }
                     x64_jcc(a, CC_A, trap_lbl);
                     x64_mov_rr(a, true, RAX, RDI);
                     x64_add_rr(a, true, RAX, RCX);
                     x64_jcc(a, CC_B, trap_lbl);
-                    if a.free_r13_r14 { x64_alu_rm(a, true, 0x3B, RAX, R15, MEM0_LEN_SLOT); }
+                    if a.free_r13_r14 { x64_alu_rm(a, true, 0x3B, RAX, R15, a.mem0_len_slot); }
                     else { x64_cmp_rr(a, true, RAX, R13); }
                     x64_jcc(a, CC_A, trap_lbl);
                     if spectre { store_fence(a); }
@@ -3275,6 +3275,51 @@ fn x64_compile_func_body(
     return wtype::err_ok();
 }
 
+fn x64_reserve_xmm(a: X64Asm&, vs: X64VState&, m: const wdec::Module&, bi: i64,
+                   loops: const i64[:], offsets: const i32[:], vectors: const u32[:], stack_trap: i64, wide: bool) -> bool {
+    if a.windows_abi || vs.save_heights { return false; }
+    let body = m.bodies[bi];
+    for ip in loops {
+        if stack_trap >= 0 && vs.callee_saved_calls {
+            var sums = FloatSums {};
+            float_sums_enter(a,vs,m,bi,ip,offsets,vectors,-1,stack_trap,wide,sums,true);
+            if sums.count != 0 { return true; }
+        }
+        if a.isa >= 3 && !wide && !a.free_r13_r14 && m.memories.len > 0 {
+            let code = m.insns[ip..body.insns_start+body.insns_len];
+            var escape = EscapeLoop { .. };
+            if !a.small && x64_match_escape(m,bi,code,escape) { return true; }
+            if x64_gemm_loop(a,vs,offsets,code,stack_trap >= 0,true) { return true; }
+        }
+    }
+    return false;
+}
+
+fn x64_init_registers(a: X64Asm&, vs: X64VState&, m: const wdec::Module&, body_idx: i64,
+    offs: const i32[:], vector_globals: const u32[:], roles: const u8[:], guard_funcs: const GuardFuncInfo[:],
+    fast_lbls: const i64[:], cold_stubs: ColdStubPool&?, library_stack_trap: i64, body_fast_ret: u8,
+    callee_saved_calls: bool, indirect_safe: bool, store: bool, recording: bool, debug_info: bool, spectre: bool) {
+    let first_memory,_ = wdec::mod_memory_type(m,0);
+    let primary64 = first_memory.index_type == wtype::IndexType.I64;
+    let fidx = (m.imported_funcs as i64) + body_idx;
+    let fn_ty = m.subtypes[m.functions[body_idx]];
+    let total_locs = offs.len - 1;
+    if a.small || a.baseline { vs.inline_budget = 0; }
+    let min_mem0: u64 = if m.memories.len > 0 && !first_memory.shared {
+        first_memory.limits.min << first_memory.page_size_log2
+    } else { 0 };
+    let cs_traps = cold_stubs;
+    var allow_ct = false;
+    if cs_traps { allow_ct = (a.native_program || !a.implicit_guards) && !a.baseline && cs_traps.allow_traps && !recording && !debug_info && !spectre; }
+    let can_pin_r13 = a.free_r13_r14 || (a.implicit_guards && !primary64 && !store && !a.streaming && a.native_program && fidx < a.uses_r13.len && !a.uses_r13[fidx]);
+    let can_pin_r14 = a.free_r13_r14 || a.free_r14 || (!store && !a.streaming && a.native_program && fidx < a.uses_r14.len && !a.uses_r14[fidx]);
+    let vol_r10_rsi = !a.baseline && a.free_r13_r14 && callee_saved_calls && !store && !a.native_gc && a.collect < 0 && !debug_info;
+    let allow_vol_rdi_r11 = !a.baseline && !store && !a.native_gc && a.collect < 0 && !debug_info && !recording && !a.exceptions && (vol_r10_rsi || primary64);
+    vs_init(vs, m, body_idx, total_locs, fn_ty.len1, offs, min_mem0, callee_saved_calls, roles, allow_ct, guard_funcs, fast_lbls, !store, a.pre_hr_words, !a.baseline && !a.native_gc && a.collect < 0 && !debug_info && !a.recording_layout, indirect_safe, can_pin_r13, can_pin_r14, body_fast_ret, a.isa, vol_r10_rsi, a.baseline, allow_vol_rdi_r11, a.free_r13_r14, a.free_r14) { state, loops =>
+        x64_reserve_xmm(a,state,m,body_idx,loops,offs,vector_globals,library_stack_trap,primary64)
+    }
+}
+
 fn x64_compile_func(
     a: X64Asm&,
     m: const wdec::Module&,
@@ -3458,18 +3503,8 @@ fn x64_compile_func(
         let offs = fast_offsets[..total_locs + 1];
         if use_vs {
             var vs = X64VState {};
-            if a.small || a.baseline { vs.inline_budget = 0; }
-            let min_mem0: u64 = if m.memories.len > 0 && !first_memory.shared {
-                first_memory.limits.min << first_memory.page_size_log2
-            } else { 0 };
-            let cs_traps = cold_stubs;
-            var allow_ct = false;
-            if cs_traps { allow_ct = !a.baseline && cs_traps.allow_traps && !recording && !debug_info && !spectre; }
-            let can_pin_r13 = a.free_r13_r14 || (a.implicit_guards && !primary64 && !store && !a.streaming && a.native_program && fidx < a.uses_r13.len && !a.uses_r13[fidx]);
-            let can_pin_r14 = a.free_r13_r14 || a.free_r14 || (!store && !a.streaming && a.native_program && fidx < a.uses_r14.len && !a.uses_r14[fidx]);
-            let vol_r10_rsi = !a.baseline && a.free_r13_r14 && callee_saved_calls && !store && !a.native_gc && a.collect < 0 && !debug_info;
-            let allow_vol_rdi_r11 = !a.baseline && !store && !a.native_gc && a.collect < 0 && !debug_info && !recording && !a.exceptions && (vol_r10_rsi || primary64);
-            vs_init(vs, m, body_idx, total_locs, fn_ty.len1, offs, min_mem0, callee_saved_calls, roles, allow_ct, guard_funcs, fast_lbls, !store, a.pre_hr_words, !a.baseline && !a.native_gc && a.collect < 0 && !debug_info && !a.recording_layout, indirect_safe, can_pin_r13, can_pin_r14, body_fast_ret, a.isa, vol_r10_rsi, a.baseline, allow_vol_rdi_r11, a.free_r13_r14, a.free_r14);
+            x64_init_registers(a,vs,m,body_idx,offs,vector_globals,roles,guard_funcs,fast_lbls,cold_stubs,
+                library_stack_trap,body_fast_ret,callee_saved_calls,indirect_safe,store,recording,debug_info,spectre);
             return x64_compile_func_body(a, m, body_idx, func_lbls, traps, guards, dispatch, pgo, vector_globals,
                 store_stack_trap, fuel_trap, costs, spectre, interrupt_exit, store_slots, segments, canon_count,
                 alloc_fail, field_offsets, inline_body, library_stack_trap, debug_info, guard_funcs, cold_stubs,
@@ -3500,18 +3535,8 @@ fn x64_compile_func(
     if recording && !pgo_small { pgo_unroll(m,body_idx,steps); }
     if use_vs {
         var vs = X64VState {};
-        if a.small || a.baseline { vs.inline_budget = 0; }
-        let min_mem0: u64 = if m.memories.len > 0 && !first_memory.shared {
-            first_memory.limits.min << first_memory.page_size_log2
-        } else { 0 };
-        let cs_traps2 = cold_stubs;
-        var allow_ct2 = false;
-        if cs_traps2 { allow_ct2 = !a.baseline && cs_traps2.allow_traps && !recording && !debug_info && !spectre; }
-        let can_pin_r13_2 = a.free_r13_r14 || (a.implicit_guards && !primary64 && !store && !a.streaming && a.native_program && fidx < a.uses_r13.len && !a.uses_r13[fidx]);
-        let can_pin_r14_2 = a.free_r13_r14 || a.free_r14 || (!store && !a.streaming && a.native_program && fidx < a.uses_r14.len && !a.uses_r14[fidx]);
-        let vol_r10_rsi_2 = !a.baseline && a.free_r13_r14 && callee_saved_calls && !store && !a.native_gc && a.collect < 0 && !debug_info;
-        let allow_vol_rdi_r11_2 = !a.baseline && !store && !a.native_gc && a.collect < 0 && !debug_info && !recording && !a.exceptions && (vol_r10_rsi_2 || primary64);
-        vs_init(vs, m, body_idx, total_locs, fn_ty.len1, offsets, min_mem0, callee_saved_calls, roles, allow_ct2, guard_funcs, fast_lbls, !store, a.pre_hr_words, !a.baseline && !a.native_gc && a.collect < 0 && !debug_info && !a.recording_layout, indirect_safe, can_pin_r13_2, can_pin_r14_2, body_fast_ret, a.isa, vol_r10_rsi_2, a.baseline, allow_vol_rdi_r11_2, a.free_r13_r14, a.free_r14);
+        x64_init_registers(a,vs,m,body_idx,offsets,vector_globals,roles,guard_funcs,fast_lbls,cold_stubs,
+            library_stack_trap,body_fast_ret,callee_saved_calls,indirect_safe,store,recording,debug_info,spectre);
         return x64_compile_func_body(a, m, body_idx, func_lbls, traps, guards, dispatch, pgo, vector_globals,
             store_stack_trap, fuel_trap, costs, spectre, interrupt_exit, store_slots, segments, canon_count,
             alloc_fail, field_offsets, inline_body, library_stack_trap, debug_info, guard_funcs, cold_stubs,
@@ -3894,7 +3919,7 @@ fn x64_init_memory(a: X64Asm&, m: const wdec::Module&, guards: bool, trap_lbl: i
         x64_mov_mr(a,true,R15,XL_MEMORY,RDX);
     }
     x64_mov_ri64(a, R13, init_pages << shift);
-    if a.free_r13_r14 { x64_mov_mr(a, true, R15, MEM0_LEN_SLOT, R13); }
+    if a.free_r13_r14 { x64_mov_mr(a, true, R15, a.mem0_len_slot, R13); }
     if guards {
         if precommit_rw {
             // Lower 64 KiB PROT_NONE guard page.
@@ -4575,7 +4600,7 @@ fn compile_x64_emit_all(
         if m.memories[0].limits.min > mp { mp = m.memories[0].limits.min; }
         if (mp << sh) >= 67108864 { lazy_sparse = true; }
     }
-    let implicit_guards = !cdylib && !a.windows_abi && !spectre && !a.recording_layout
+    let implicit_guards = (!cdylib || (library && guards && !a.direct_exports)) && !a.windows_abi && !spectre && !a.recording_layout
         && !sparse_host && !direct_cli && !store_host && thread < 0
         && m.imported_memories == 0 && m.memories.len > 0
         && !m.memories[0].shared
@@ -4587,6 +4612,18 @@ fn compile_x64_emit_all(
         && !m.memories[0].shared
         && m.memories[0].index_type == wtype::IndexType.I64
         && m.memories[0].page_size_log2 == 16;
+    // With no imports or extra memories, guest calls never switch to a
+    // host view. Use the existing length field as the sole source of truth
+    // across grow, trap and return. The standalone layout starts at 1024.
+    let cache_session = session;
+    let incremental = if cache_session { cache_session.enabled } else { false };
+    if library && implicit_guards && m.imported_funcs == 0 && m.memories.len == 1
+        && !a.native_gc && !a.exceptions && !a.baseline && !debug_info && !a.small
+        && pgo == null && pblobs == null && !incremental {
+        a.mem0_len_slot = XL_LENGTH;
+        a.globals_offset = 128;
+        a.free_r13_r14 = true;
+    }
     a.implicit_guards = implicit_guards;
     a.implicit_guards64 = implicit_guards64;
     let grow_guards = (guards || lazy_sparse || implicit_guards || implicit_guards64) && !precommit_host;
@@ -4603,6 +4640,8 @@ fn compile_x64_emit_all(
     let fields: const u32[:] = if heap { heap.fields } else { empty_u32 };
     let pb = pblobs;
     let inc = session;
+    let first_guest = x64_new_label(a);
+    x64_bind(a,first_guest);
     let tier = pgo;
     if tier && tier.tiered {
         // Both versions share one sealed image. Route even recursive calls
@@ -4764,6 +4803,8 @@ fn compile_x64_emit_all(
         }
     }
 
+    let end_guest = x64_new_label(a);
+    x64_bind(a,end_guest);
     for label, ty in dispatch {
         if label >= 0 {
             x64_bind(a, label);
@@ -4781,13 +4822,14 @@ fn compile_x64_emit_all(
         x64_bind(a, init_lbl);
         x64_mov_rr(a, true, R14, R15);
         x64_add_ri(a, true, R14, 128); // globals base
-        x64_mov_rm(a, true, RAX, R15, 48); // initialized flag
+        x64_mov_rm(a, true, RAX, R15, HW_CAPS_SLOT); // nonzero after initialization
         x64_test_rr(a, true, RAX, RAX);
         x64_jcc(a, CC_NE, init_ready_lbl);
 
         // Save all SysV integer argument registers while initializing.
         x64_push(a, RDI); x64_push(a, RSI); x64_push(a, RDX); x64_push(a, RCX);
         x64_push(a, R8); x64_push(a, R9);
+        if a.implicit_guards { xl_install_guards(a,first_guest,end_guest,trap_lbl,allocation); }
         let te = x64_init_tables(a, m, traps.table_bounds);
         if !wtype::err_is_ok(te) { return te; }
         let _ = x64_init_memory(a, m, guards, allocation, embedding, limit_trap, too_large);
@@ -4803,12 +4845,12 @@ fn compile_x64_emit_all(
         let pg_ci = pgo;
         if pg_ci && pg_ci.path.len != 0 { x64_profile_init(a,pg_ci,allocation,true); }
         x64_init_drop_flags(a,m);
-        x64_mov_ri32(a, RAX, 1);
-        x64_mov_mr(a, true, R15, 48, RAX);
+        if a.has_hw_caps { x64_probe_hw_caps(a); }
+        else { x64_mov_mi32(a,true,R15,HW_CAPS_SLOT,4); }
         if m.has_start {
             x64_call(a, func_lbls[m.start_func]);
             store_check_exception(a,a.uncaught);
-            x64_mov_mr(a, true, R15, 40, R13);
+            if !a.free_r13_r14 { x64_mov_mr(a, true, R15, 40, R13); }
         }
         x64_pop(a, R9); x64_pop(a, R8);
         x64_pop(a, RCX); x64_pop(a, RDX); x64_pop(a, RSI); x64_pop(a, RDI);
@@ -5129,7 +5171,7 @@ fn compile_x64_after_imports(
     if m.imported_tables != 0 { return wtype::err_new(wtype::ErrorKind.Link, "x64 requires locally defined tables"); }
     let base: u32 = if cdylib { 128 } else { 1024 };
     a.native_program = !cdylib;
-    a.has_hw_caps = !cdylib && !a.windows_abi;
+    a.has_hw_caps = !a.windows_abi && (!cdylib || (library && !a.direct_exports));
     let has_gc = x64_module_has_gc(m);
     let has_globals = m.globals.len != 0 || m.imported_globals != 0;
     let has_segs = m.elements.len != 0 || m.data.len != 0;
