@@ -23,7 +23,9 @@ let R13: u8 = 13;
 let R14: u8 = 14;
 let R15: u8 = 15;
 let MEM0_LEN_SLOT: i32 = 968;
-let HW_CAPS_SLOT: i32 = 976;
+// Standalone (!cdylib) CPU capability bitmask; slot 48 is cdylib-only otherwise
+// and avoids [952..1016] used by downstream Linux/HTTPS launchers.
+let HW_CAPS_SLOT: i32 = 48;
 let MEM64_GUARD_TAIL: u64 = 0x400000; // 4 MiB PROT_NONE tail for standalone memory64 guard-page BCE
 
 // Condition codes (0x80 + cc for jcc rel32, 0x90 + cc for setcc)

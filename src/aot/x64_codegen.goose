@@ -68,7 +68,7 @@ import validate.subtype;
 //         [R15 + 8]  = max memory pages (or 0xFFFFFFFFFFFFFFFF)
 //         [R15 + 16] = argc
 //         [R15 + 24] = argv pointer
-//         [R15 + 32..55] = cdylib memory and initialization state
+//         [R15 + 32..55] = cdylib memory and initialization state (slot 48 is HW_CAPS_SLOT in standalone !cdylib)
 //         [R15 + 56..95] = clock policy and timestamps
 //   RBP = frame pointer; locals at [RBP - 8*(i+1)]
 //   RSP = Wasm operand stack (8-byte slots; top at [RSP])

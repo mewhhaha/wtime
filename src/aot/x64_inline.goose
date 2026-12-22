@@ -123,6 +123,11 @@ fn inline_analyze_callee(m: const wdec::Module&, bi: i64, cdylib: bool = false) 
         }
     }
     if depth != 0 { return info; }
+    // Never inline non-returning trap/panic stubs: inlining them bloats callers
+    // and destroys `vs_match_cold_trap` (`if(void) { [const;] call trap; unreachable } end`).
+    if ty.len2 == 0 && !need_wrap && body.insns_len >= 2 && m.insns[end - 2].opcode == 0x00 {
+        return info;
+    }
     info.eligible = true;
     info.need_wrap = need_wrap;
     info.insns_len = body.insns_len;
@@ -770,6 +775,128 @@ fn x64_scalarize_body(m: wdec::Module&, bi: i64, do_const_prop: bool = true) -> 
                     }
                 }
             }
+        }
+    }
+
+    // --- Pass C: Intra-basic-block scalar local copy propagation ---
+    // Forwards `local.get src; local.set/tee dst` chains within straight-line blocks
+    // (skipping non-returning cold-trap `if`s), letting downstream liveness eliminate
+    // dead slice/arg copy temps and keep hot loop accumulators in registers.
+    if tloc2 <= 640 {
+        var lkind: u8[>..] = [];
+        lkind.resize(tloc2, 0);
+        for l in 0..nparams {
+            match m.val_types[ty.start1 + l].kind {
+                I32 => { lkind[l] = 1; },
+                I64 => { lkind[l] = 2; },
+                F32 => { lkind[l] = 3; },
+                F64 => { lkind[l] = 4; },
+                _ => {},
+            }
+        }
+        for l in 0..b2.locals_len {
+            match m.local_types[b2.locals_start + l].kind {
+                I32 => { lkind[nparams + l] = 1; },
+                I64 => { lkind[nparams + l] = 2; },
+                F32 => { lkind[nparams + l] = 3; },
+                F64 => { lkind[nparams + l] = 4; },
+                _ => {},
+            }
+        }
+        var alias: i32[>..] = [];
+        alias.resize(tloc2, -1);
+        var active: i32[>..] = [];
+        var prev_src: i32 = -1;
+        var ip = s2;
+        while ip < e2 {
+            let ins = m.insns[ip];
+            let op = ins.opcode;
+            if op == 0x01 {
+                ip += 1;
+                continue;
+            }
+            if op == 0x20 {
+                let lid = ins.a as i64;
+                if lid < tloc2 && lkind[lid] != 0 {
+                    let root = if alias[lid] >= 0 { alias[lid] } else { lid as i32 };
+                    if root != (lid as i32) {
+                        m.insns[ip].a = root as u32;
+                        any_changed = true;
+                    }
+                    prev_src = root;
+                } else {
+                    prev_src = -1;
+                }
+                ip += 1;
+                continue;
+            }
+            if op == 0x21 || op == 0x22 {
+                let dst = ins.a as i64;
+                let src = prev_src;
+                if dst < tloc2 {
+                    if !(src == (dst as i32) && lkind[dst] != 0) {
+                        if alias[dst] >= 0 { alias[dst] = -1; }
+                        var k: i64 = 0;
+                        while k < active.len {
+                            let al = active[k] as i64;
+                            if alias[al] < 0 || alias[al] == (dst as i32) {
+                                alias[al] = -1;
+                                active[k] = active[active.len - 1];
+                                let _ = active.pop();
+                            } else {
+                                k += 1;
+                            }
+                        }
+                        if src >= 0 && lkind[dst] != 0 && lkind[src] == lkind[dst]
+                            && src != (dst as i32) && alias[src] < 0 {
+                            alias[dst] = src;
+                            active.push(dst as i32);
+                        }
+                    }
+                }
+                if op == 0x22 && dst < tloc2 && lkind[dst] != 0 {
+                    prev_src = if alias[dst] >= 0 { alias[dst] } else { dst as i32 };
+                } else {
+                    prev_src = -1;
+                }
+                ip += 1;
+                continue;
+            }
+            // Entering `block` (0x02) has no incoming branch edge; keep aliases, reset prev_src.
+            if op == 0x02 {
+                prev_src = -1;
+                ip += 1;
+                continue;
+            }
+            // Pure non-returning cold-trap `if(void)` never reads/writes locals or merges back.
+            if op == 0x04 && ins.imm_kind == wdec::IMM_BLOCK && (ins.u64_val as! i64) == -64 {
+                if ip + 2 < e2 && m.insns[ip + 1].opcode == 0x00 && m.insns[ip + 2].opcode == 0x0B {
+                    prev_src = -1;
+                    ip += 3;
+                    continue;
+                }
+                if ip + 3 < e2 && m.insns[ip + 1].opcode == 0x10 && m.insns[ip + 2].opcode == 0x00 && m.insns[ip + 3].opcode == 0x0B {
+                    prev_src = -1;
+                    ip += 4;
+                    continue;
+                }
+                if ip + 4 < e2 && m.insns[ip + 1].opcode == 0x41 && m.insns[ip + 2].opcode == 0x10
+                    && m.insns[ip + 3].opcode == 0x00 && m.insns[ip + 4].opcode == 0x0B {
+                    prev_src = -1;
+                    ip += 5;
+                    continue;
+                }
+            }
+            if op == 0x00 || op == 0x03 || op == 0x04 || op == 0x05
+                || op == 0x08 || op == 0x0A || op == 0x0B || op == 0x0C || op == 0x0D
+                || op == 0x0E || op == 0x0F || op == 0x12 || op == 0x13 || op == 0x15
+                || op == 0x1F || op == 0xD5 || op == 0xD6
+                || (op >= 0xE0 && op <= 0xE6) || (op >= 0xFB18 && op <= 0xFB26) {
+                for al in active { alias[al] = -1; }
+                active.clear();
+            }
+            prev_src = -1;
+            ip += 1;
         }
     }
     return any_changed;

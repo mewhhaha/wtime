@@ -2076,6 +2076,147 @@ def check_copy_root_and_dom_cmp(aot: str, conf: str, cli: str, tmp: Path) -> Non
     assert st == 0 and val == 45, (st, val)
 
 
+def check_cold_trap_inline_and_copy_prop(aot: str, conf: str, cli: str, tmp: Path) -> None:
+    """Verify HW_CAPS_SLOT=48, non-inlining of cold trap stubs (preserving vpair+cold-trap folding), and intra-BB copy propagation soundness."""
+    # 1. Non-returning trap stub must NOT be inlined so `if(void) { i32.const c; call trap; unreachable } end`
+    #    keeps `vpair` in GP registers without XMM pack/unpack, and still traps on out-of-bounds.
+    trap_wat = r"""(module
+      (memory (export "memory") i64 1 2)
+      (func $panic (param i32 i32 i32) (unreachable))
+      (func $trap_bounds (param $line i32)
+        (call $panic (i32.const 100) (i32.const 16) (local.get $line))
+        (unreachable))
+      (func $sum_vpair (param $ptr i64) (param $len i64) (result i64)
+        (local $i i64) (local $acc i64)
+        (local $p2 i64) (local $l2 i64) (local $i2 i64)
+        (local $rem i64) (local $sub v128)
+        (block $done
+          (loop $lp
+            (br_if $done (i64.gt_s (i64.add (local.get $i) (i64.const 8)) (local.get $len)))
+            (local.set $p2 (local.get $ptr))
+            (local.set $l2 (local.get $len))
+            (local.set $i2 (local.get $i))
+            (if (i64.gt_u (local.get $i2) (local.get $l2))
+              (then (i32.const 11) (call $trap_bounds) (unreachable)))
+            (local.set $rem (i64.sub (local.get $l2) (local.get $i2)))
+            (if (i64.lt_s
+                  (i64x2.extract_lane 1
+                    (local.tee $sub
+                      (i64x2.replace_lane 1
+                        (i64x2.splat (i64.add (local.get $p2) (local.get $i2)))
+                        (local.get $rem))))
+                  (i64.const 8))
+              (then (i32.const 12) (call $trap_bounds) (unreachable)))
+            (local.set $acc (i64.xor (local.get $acc)
+              (i64.load (i64x2.extract_lane 0 (local.get $sub)))))
+            (local.set $i (i64.add (local.get $i) (i64.const 8)))
+            (br $lp)))
+        (local.get $acc))
+      (func $oob_call (param $bad i64) (result i64)
+        (if (i64.gt_u (local.get $bad) (i64.const 8))
+          (then (i32.const 99) (call $trap_bounds) (unreachable)))
+        (local.get $bad))
+      (func (export "_start")
+        (i64.store (i64.const 0) (i64.const 0x0102030405060708))
+        (i64.store (i64.const 8) (i64.const 0x1020304050607080))
+        (if (i64.ne (call $sum_vpair (i64.const 0) (i64.const 16))
+                    (i64.const 0x1122334455667788))
+          (then (unreachable)))
+        (if (i64.ne (call $oob_call (i64.const 8)) (i64.const 8))
+          (then (unreachable)))))"""
+    trap_wasm = encode(conf, tmp, "cold_trap_vpair", trap_wat)
+    for extra, tag in (([], "opt"), (["--guard-pages"], "gp"), (["--target-cpu", "x86-64-v2"], "v2"), (["--baseline"], "base")):
+        exe = tmp / f"cold_trap_vpair-{tag}.elf"
+        run([aot, str(trap_wasm), "--backend", "x64", *extra, "-o", str(exe)])
+        run([str(exe)])
+    # Verify default standalone ELF has zero punpcklqdq AND probes HW_CAPS_SLOT=48 (0x30(%r15)), never 0x3d0(%r15).
+    dis = run(["objdump", "-D", "-b", "binary", "-m", "i386:x86-64", "-M", "intel", str(tmp / "cold_trap_vpair-opt.elf")]).stdout
+    assert "punpcklqdq" not in dis, "expected vpair + cold-trap folding to emit zero punpcklqdq"
+    assert "[r15+0x30]" in dis, "expected standalone HW_CAPS_SLOT at [r15+0x30] (48)"
+    assert "[r15+0x3d0]" not in dis, "standalone ELF must not touch [r15+0x3d0] (976)"
+
+    # Verify cold trap actually fires when bounds check fails.
+    trap_fail_wasm = encode(conf, tmp, "cold_trap_fail", trap_wat.replace(
+        "(call $oob_call (i64.const 8))", "(call $oob_call (i64.const 9))"))
+    exe_fail = tmp / "cold_trap_fail.elf"
+    run([aot, str(trap_fail_wasm), "--backend", "x64", "-o", str(exe_fail)])
+    res = subprocess.run([str(exe_fail)], capture_output=True)
+    assert res.returncode != 0, "expected out-of-bounds cold trap to fail"
+
+    # 2. Intra-BB copy propagation soundness & differential equivalence against wtime-cli interpreter:
+    #    chains, nop/block/cold-trap passthrough, source-overwrite after copy, 3-step swap,
+    #    local.tee chains, control-flow merges, loop-carried copies, and dead write-only locals.
+    cp_wat = r"""(module
+      (func $trap_stub (param $c i32) (unreachable))
+      (func $chain_and_overwrite (param $a i32) (param $b i32) (result i32)
+        (local $c i32) (local $d i32) (local $e i32) (local $dead i32)
+        (local.set $c (local.get $a))
+        (nop)
+        (block
+          (local.set $d (local.get $c))
+          (if (i32.eq (local.get $b) (i32.const 999))
+            (then (i32.const 1) (call $trap_stub) (unreachable)))
+          (local.set $e (local.get $d)))
+        (local.set $dead (i32.add (local.get $a) (local.get $b)))
+        ;; Overwrite source $a after copy: $c and $d must keep the original $a!
+        (local.set $a (i32.add (local.get $b) (i32.const 77)))
+        (i32.add (i32.mul (local.get $e) (i32.const 10))
+          (i32.add (i32.mul (local.get $c) (i32.const 100)) (local.get $a))))
+      (func $swap_vals (param $x i32) (param $y i32) (result i32)
+        (local $t i32)
+        (local.set $t (local.get $x))
+        (local.set $x (local.get $y))
+        (local.set $y (local.get $t))
+        (i32.add (i32.mul (local.get $x) (i32.const 1000)) (local.get $y)))
+      (func $tee_and_overwrite (param $x i32) (param $y i32) (result i32)
+        (local $a i32) (local $b i32) (local $c i32)
+        (local.set $b (local.tee $a (i32.add (local.get $x) (i32.const 3))))
+        (local.set $c (local.get $b))
+        (local.set $a (local.get $y))
+        (i32.add (i32.mul (local.get $a) (i32.const 100))
+          (i32.add (i32.mul (local.get $b) (i32.const 10)) (local.get $c))))
+      (func $cf_merge (param $cond i32) (param $x i32) (result i32)
+        (local $a i32) (local $b i32)
+        (local.set $a (local.get $x))
+        (local.set $b (local.get $a))
+        (if (local.get $cond)
+          (then (local.set $b (i32.add (local.get $x) (i32.const 50))))
+          (else (local.set $a (i32.add (local.get $x) (i32.const 7)))))
+        (i32.add (i32.mul (local.get $a) (i32.const 100)) (local.get $b)))
+      (func $loop_copy (param $n i32) (param $seed i32) (result i32)
+        (local $prev i32) (local $cur i32) (local $i i32)
+        (local.set $cur (local.get $seed))
+        (block $done
+          (loop $lp
+            (br_if $done (i32.ge_s (local.get $i) (local.get $n)))
+            (local.set $prev (local.get $cur))
+            (local.set $cur (i32.add (local.get $cur) (i32.const 3)))
+            (local.set $i (i32.add (local.get $i) (i32.const 1)))
+            (br $lp)))
+        (i32.add (i32.mul (local.get $prev) (i32.const 100)) (local.get $cur)))
+      (func (export "run") (param $p i32) (result i32)
+        (local $a i32) (local $b i32)
+        (local.set $a (i32.and (local.get $p) (i32.const 15)))
+        (local.set $b (i32.and (i32.shr_u (local.get $p) (i32.const 4)) (i32.const 15)))
+        (i32.xor
+          (i32.xor (call $chain_and_overwrite (local.get $a) (local.get $b))
+                   (call $swap_vals (local.get $a) (local.get $b)))
+          (i32.xor
+            (call $tee_and_overwrite (local.get $a) (local.get $b))
+            (i32.xor (call $cf_merge (i32.and (local.get $a) (i32.const 1)) (local.get $b))
+                     (call $loop_copy (local.get $a) (local.get $b)))))))"""
+    cp_wasm = encode(conf, tmp, "copy_prop_soundness", cp_wat)
+    for extra, tag in (([], "opt"), (["--target-cpu", "x86-64-v2"], "v2"), (["--baseline"], "base")):
+        so = tmp / f"copy_prop_soundness-{tag}.so"
+        run([aot, str(cp_wasm), "--backend", "x64", "--cdylib", *extra, "-o", str(so)])
+        for p in (0, 1, 5, 16, 37, 83, 129, 255):
+            st, got = call_cdylib_i32(so, "run", p)
+            interp = subprocess.run([cli, "run", str(cp_wasm), "run", f"i32:{p}"], capture_output=True, text=True)
+            assert interp.returncode == 0
+            want = int(interp.stdout.strip().split("(")[1].rstrip(")"))
+            assert st == 0 and got == want, f"copy_prop({tag}, p={p}): got {(st, got)} want {(0, want)}"
+
+
 def main() -> int:
     build_dir = ROOT / "build"
     if len(sys.argv) > 1:
@@ -2086,6 +2227,7 @@ def main() -> int:
     wgoose = str(build_dir / "wtime-goose")
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
+        check_cold_trap_inline_and_copy_prop(aot, conf, cli, tmp)
         check_crc32_avx2_and_leaf_traps(aot, conf, tmp)
         check_memory64_probe_and_r14(aot, conf, tmp)
         check_min_len_and_ror_peephole(aot, conf, tmp)
