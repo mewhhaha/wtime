@@ -23,6 +23,7 @@ from pathlib import Path, PureWindowsPath
 
 ROOT = Path(__file__).resolve().parent.parent
 
+WASM_MEM64_FLAGS = ["--target", "wasm-direct", "--wasm-memory64", "--wasm-fixed-regions"]
 WASM_OPT_FLAGS = ["--wasm-outline", "--reachable-program", "--jobs", "2"]
 WASM_BIG_FLAGS = ["--wasm-outline", "--reachable-program", "--jobs", "3"]
 
@@ -313,8 +314,8 @@ def build_goose(goosew: str, src: str, flags: list[str], *, backend: str = "x64"
                 source = wasm_out.with_suffix(".goose")
                 source.write_bytes(b"".join((ROOT / "src/aot/support" / f"{part}.goose").read_bytes()
                                             for part in parts))
-                run([goosew, str(source), "--library", "--target", "wasm-direct",
-                     "--wasm-memory64", "--wasm-max-pages", "32", "--wasm-outline", "-O2", "-o", str(wasm_out)])
+                run([goosew, str(source), "--library", *WASM_MEM64_FLAGS,
+                     "--wasm-max-pages", "32", "--wasm-outline", "-O2", "-o", str(wasm_out)])
                 _SUPPORT_CACHE[key] = wasm_out.read_bytes()
         if src == "src/wtime_aot.goose":
             driver = "desktop_driver" if tool_os else "launcher_driver"
@@ -424,13 +425,12 @@ def build_host(goosew: str, flags: list[str], entrypoint: str, *, linux: bool, a
                 dest.symlink_to(selected if selected.exists() else source)
         entry = stage / Path(entrypoint).name
         source = ROOT / "src" / entrypoint
-        if ((tool and not windows and entry.name in ("c_api_linux.goose", "test_preview2_network.goose", "test_preview3_network.goose")) or
-                (linux and not system_tls and entry.name in (
-                    "test_preview3_network.goose", "test_preview2_http.goose",
-                    "test_preview2_concurrent.goose", "test_aggregate.goose",
-                ))):
-            # Resolve the Store directly to bound goosew v2026.6-7's stack
-            # on macOS hosts and deep Linux test imports.
+        if (linux and not system_tls and entry.name in (
+                "test_preview3_network.goose", "test_preview2_http.goose",
+                "test_preview2_concurrent.goose", "test_aggregate.goose",
+            )):
+            # Resolve the Store directly to keep deep Linux test imports
+            # within goosew's default data stack.
             entry.write_text("import runtime.store;\n" + source.read_text())
         elif windows and (entry.name == "wtime_run.goose" or entry.name.startswith("test_")):
             # Discover the Windows process imports before traversing the
@@ -460,7 +460,7 @@ def linux_linker(goosew: str, prev_aot: str, compiler_hash: str, cache_dir: Path
     wasm = linker.with_suffix(".wasm")
     linker.parent.mkdir(exist_ok=True)
     build_goose(goosew, "src/wtime_aot.goose", [
-        "--target", "wasm-direct", "--wasm-memory64", "--wasm-max-pages", AOT_PAGES,
+        *WASM_MEM64_FLAGS, "--wasm-max-pages", AOT_PAGES,
         "--cache-dir", str(cache_dir), *WASM_OPT_FLAGS, opt, "-o", str(wasm),
     ], runner=True, system_tls=system_tls)
 
@@ -535,7 +535,7 @@ def build_c_linker(goosew: str, prev_aot: str, opt: str, cache_dir: Path, stage:
     wasm = linker.with_suffix(".wasm")
     link_source = "src/c_api_arm_link.goose" if arm else "src/c_api_link.goose"
     build_goose(goosew, link_source, [
-        "--target", "wasm-direct", "--wasm-memory64", "--wasm-max-pages", AOT_PAGES,
+        *WASM_MEM64_FLAGS, "--wasm-max-pages", AOT_PAGES,
         "--cache-dir", str(cache_dir), *WASM_OPT_FLAGS, opt, "-o", str(wasm),
     ], tool_os=tool_os)
     run([prev_aot, str(wasm), "--backend", "x64", "-o", str(linker)])
@@ -553,7 +553,7 @@ def build_c_library(goosew: str, prev_aot: str, opt: str, cache_dir: Path, dest:
     # component frame arena. goosew partitions memory among region owners.
     def flags(pages: int, output: Path) -> list[str]:
         jflags = WASM_BIG_FLAGS if entrypoint == "c_api_linux.goose" else WASM_OPT_FLAGS
-        return ["--target", "wasm-direct", "--wasm-memory64", "--wasm-max-pages", str(pages),
+        return [*WASM_MEM64_FLAGS, "--wasm-max-pages", str(pages),
                 "--cache-dir", str(cache_dir), *jflags, opt, "-o", str(output)]
 
     with tempfile.TemporaryDirectory(prefix="wtime-embedding-") as tmp:
@@ -796,7 +796,7 @@ def build_all(stage: Path) -> int:
         def build_release_linker() -> None:
             linker = out_dir / "linux-release"
             module = linker.with_suffix(".wasm")
-            run([goosew, "src/linux_release.goose", "--target", "wasm-direct", "--wasm-memory64",
+            run([goosew, "src/linux_release.goose", *WASM_MEM64_FLAGS,
                  "--wasm-max-pages", "65536", "--cache-dir", str(cache_dir), *WASM_OPT_FLAGS, args.opt, "-o", str(module)])
             compile_native(prev_aot, compiler_hash, module, "x64", linker)
             linker.chmod(0o700)
@@ -804,7 +804,7 @@ def build_all(stage: Path) -> int:
         def build_tool_linker() -> Path:
             tl = cache_dir / f"{tool_os}-linker"
             build_goose(goosew, "src/tool_link.goose", [
-                "--target", "wasm-direct", "--wasm-memory64", "--wasm-max-pages", AOT_PAGES,
+                *WASM_MEM64_FLAGS, "--wasm-max-pages", AOT_PAGES,
                 "--cache-dir", str(cache_dir), *WASM_OPT_FLAGS, args.opt, "-o", str(tl.with_suffix(".wasm")),
             ], tool_os=tool_os)
             compile_native(prev_aot, compiler_hash, tl.with_suffix(".wasm"), "x64", tl)
@@ -818,9 +818,7 @@ def build_all(stage: Path) -> int:
             build_entry(
                 src,
                 [
-                    "--target",
-                    "wasm-direct",
-                    "--wasm-memory64",
+                    *WASM_MEM64_FLAGS,
                     "--wasm-max-pages",
                     # goosew partitions the virtual address space across owners.
                     # Store.locals needs room for one million active Value slots.
@@ -865,7 +863,7 @@ def build_all(stage: Path) -> int:
         def build_host_part(name: str, src: str) -> tuple[Path, bool]:
             host_wasm = out_dir / f"{name}.host.wasm"
             if name == "wtime-aot":
-                build_goose(goosew, src, ["--target", "wasm-direct", "--wasm-memory64",
+                build_goose(goosew, src, [*WASM_MEM64_FLAGS,
                             "--wasm-max-pages", AOT_PAGES, "--cache-dir", str(cache_dir),
                             *WASM_OPT_FLAGS, args.opt, "-o", str(host_wasm)], parallel=True)
             else:
@@ -876,7 +874,7 @@ def build_all(stage: Path) -> int:
                 host_pages = 1048576 if arm_store else {
                     "wtime-run": 8388608, "wtime-wasi-run": 8388608, "wtime-cli": 1048576, "wtime-goose": 1048576,
                 }.get(name, 262144)
-                build_host(goosew, ["--target", "wasm-direct", "--wasm-memory64",
+                build_host(goosew, [*WASM_MEM64_FLAGS,
                                  "--wasm-max-pages", str(host_pages), "--cache-dir", str(cache_dir),
                                  *(WASM_BIG_FLAGS if name == "wtime-run" else WASM_OPT_FLAGS), args.opt, "-o", str(host_wasm)], Path(src).name, linux=linux_x64, arm_store=arm_store,
                                  memory_views=name in ("wtime-run", "wtime-goose") and linux_x64, parallel=linux_x64 and name in ("wtime-cli", "wtime-goose"),

@@ -39,7 +39,7 @@ def build_test(tmp: Path, name: str, goosew: str, bootstrap: str) -> Path:
     # The linked Scriptw runtime needs a larger data region in the Store compiler.
     pages = {"preview3": "524288", "store_compile": "1048576"}.get(name, "262144")
     run([goosew, f"src/test_{name}.goose", "--target", "wasm-direct", "--wasm-memory64",
-         "--wasm-max-pages", pages, "-O2", "-o", str(wasm)])
+         "--wasm-fixed-regions", "--wasm-max-pages", pages, "-O2", "-o", str(wasm)])
     run([bootstrap, str(wasm), "--backend", "x64", "-o", str(elf)])
     elf.chmod(elf.stat().st_mode | stat.S_IXUSR)
     return elf
@@ -55,7 +55,7 @@ def build_linux_test(tmp: Path, name: str, goosew: str, bootstrap: str, *,
     # directories. Reserve more virtual space per Goose allocation region.
     pages = "1048576" if name == "memory_links" else "262144"
     build.build_linux_host(goosew, ["--target", "wasm-direct", "--wasm-memory64",
-                           "--wasm-max-pages", pages, "-O2", "-o", str(wasm)], f"test_{name}.goose",
+                           "--wasm-fixed-regions", "--wasm-max-pages", pages, "-O2", "-o", str(wasm)], f"test_{name}.goose",
                            memory_views=memory_views, parallel=parallel, system_tls=system_tls)
     cache = tmp / "cache"
     cache.mkdir(exist_ok=True)

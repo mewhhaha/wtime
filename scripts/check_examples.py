@@ -27,7 +27,7 @@ def main():
     for name in ("embedding", "suspension"):
         wasm = out / f"{name}.host.wasm"
         exe = out / name
-        build.build_host(goosew, ["--target", "wasm-direct", "--wasm-memory64", "--wasm-max-pages",
+        build.build_host(goosew, ["--target", "wasm-direct", "--wasm-memory64", "--wasm-fixed-regions", "--wasm-max-pages",
                                   "262144", "-O2", "-o", str(wasm)],
                          str(ROOT / "examples" / f"{name}.goose"), linux=False)
         subprocess.run([bootstrap, wasm, "--backend", "x64", "-o", exe], check=True)

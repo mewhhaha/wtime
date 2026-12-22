@@ -109,7 +109,7 @@ fn main() {
     for ex in m.exports {
         if ex.kind != wtype::ExternalKind.Func { continue; }
         let name = wdec::mod_slice(m,ex.name);
-        if name == "_start" || name == "goose.reserve" || name == "wt_c_listener" ||
+        if name == "_start" || name == "goose.reserve" || name == "goose.grown_bytes" || name == "wt_c_listener" ||
             (scalar && name == "wtime_instance_new") { continue; }
         let idx,_ = wdec::mod_func_type_idx(m,ex.index);
         let ty = m.subtypes[idx];

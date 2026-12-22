@@ -4850,7 +4850,7 @@ fn compile_x64_emit_all(
                 if library && !a.direct_exports { break; }
                 if embedding {
                     let name = wdec::mod_slice(m,ex.name);
-                    if name == "wt_c_listener" || name == "_start" || name == "goose.reserve" { continue; }
+                    if name == "wt_c_listener" || name == "_start" || name == "goose.reserve" || name == "goose.grown_bytes" { continue; }
                     // The single-argument alias belongs to the standalone
                     // Wasm module. Its name conflicts with the public C API.
                     if direct_name == "wtime_aot_abi_version" && name == "wtime_instance_new" { continue; }

@@ -8,9 +8,9 @@ on:
 
 env:
   RELEASE_TAG: v0.18.35
-  GOOSEW_VERSION: v2026.6-7
-  GOOSEW_SHA256: 42ac0899442e0c2ce5f45a7e8e16fe8de497879ae0df7d9281136a34ab9f3851
-  PREV_WTIME_VERSION: v0.17.1
+  GOOSEW_VERSION: v2026.6-18
+  GOOSEW_SHA256: 39083d4f19847448574878d76729a34098663450b2c7aaeeaa92371bdce6963c
+  PREV_WTIME_VERSION: v0.18.35
 
 jobs:
   # Start cross-compilers and their shared fixtures before filling all
@@ -34,7 +34,7 @@ jobs:
           archive="$RUNNER_TEMP/$tool.tar.gz"
           curl -fsSL --retry 4 --retry-max-time 240 -o "$archive" \
             "https://github.com/mewhhaha/wtime/releases/download/${PREV_WTIME_VERSION}/$tool-${PREV_WTIME_VERSION}-x86_64-unknown-linux-gnu.tar.gz"
-          echo "519a30f17d9cb67b3e5a09ca599949aaf8daab8eb390638099bc9f990c8a9285  $archive" | sha256sum --check
+          echo "32de7307f445377e067dcb199627be522c58c03f31776d405845effef2eabd8b  $archive" | sha256sum --check
           tar -xzf "$archive" -C "$HOME/.local/opt/prev-wtime" "$tool"
           chmod +x "$HOME/.local/opt/goose-to-wasm/bin/goosew" "$HOME/.local/opt/prev-wtime/wtime-aot"
           echo "WTIME_AOT_BIN=$HOME/.local/opt/prev-wtime/wtime-aot" >> "$GITHUB_ENV"
@@ -217,11 +217,11 @@ jobs:
           cp build/wtime-aot.wasm build/arm64/
           build/wtime-aot build/wtime-aot.wasm --backend aarch64 -o build/arm64/wtime-aot.elf
           python3 -B scripts/package_aot.py --compiler build/arm64/wtime-aot.elf build/arm64/wtime-aot
-          goosew src/test_serialized.goose --target wasm-direct --wasm-memory64 --wasm-max-pages 262144 -O2 -o build/serialized.wasm
+          goosew src/test_serialized.goose --target wasm-direct --wasm-memory64 --wasm-fixed-regions --wasm-max-pages 262144 -O2 -o build/serialized.wasm
           "$HOME/.local/opt/prev-wtime/wtime-aot" build/serialized.wasm --backend aarch64 -o build/arm64/serialized.elf
           # The reader runs on a separate machine with potentially fewer CPU features.
           "$HOME/.local/opt/prev-wtime/wtime-aot" build/serialized.wasm --backend x64 --target-cpu x86-64-v2 -o build/serialized.elf
-          goosew examples/hello.goose --target wasm-direct --wasm-memory64 --wasm-max-pages 32 -O2 -o build/arm64/hello.wasm
+          goosew examples/hello.goose --target wasm-direct --wasm-memory64 --wasm-fixed-regions --wasm-max-pages 32 -O2 -o build/arm64/hello.wasm
 
       - uses: actions/upload-artifact@v4
         with:
@@ -253,11 +253,11 @@ jobs:
             sudo apt-get install -y --no-install-recommends llvm lld
           fi
       - run: |
-          goosew src/test_store_compile.goose --target wasm-direct --wasm-memory64 --wasm-max-pages 1048576 -O2 -o compiler.wasm
+          goosew src/test_store_compile.goose --target wasm-direct --wasm-memory64 --wasm-fixed-regions --wasm-max-pages 1048576 -O2 -o compiler.wasm
           "$HOME/.local/opt/prev-wtime/wtime-aot" compiler.wasm --backend x64 -o compiler.elf
           chmod +x compiler.elf
           python3 -B scripts/check_store_targets.py --compile ./compiler.elf x86_64-linux images
-          goosew src/test_arm_store.goose --target wasm-direct --wasm-memory64 --wasm-max-pages 262144 -O2 -o arm-compiler.wasm
+          goosew src/test_arm_store.goose --target wasm-direct --wasm-memory64 --wasm-fixed-regions --wasm-max-pages 262144 -O2 -o arm-compiler.wasm
           "$HOME/.local/opt/prev-wtime/wtime-aot" arm-compiler.wasm --backend x64 -o arm-compiler.elf
           chmod +x arm-compiler.elf
           python3 -B scripts/check_store_targets.py --arm-compiler ./arm-compiler.elf x86_64-linux images

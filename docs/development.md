@@ -26,7 +26,7 @@ All `wtime` libraries and tools are organized under `src/` with dotted Goose imp
 
 ## Build & Verification
 
-CI uses `goosew` v2026.6-7 and the [v0.17.1 x86-64 Linux compiler](https://github.com/mewhhaha/wtime/releases/tag/v0.17.1). The [workflow](../.github/workflows/ci.yml) pins both archive checksums. Set `GOOSEW` and `WTIME_AOT_BIN` to the respective executables or put both on `PATH`.
+CI uses `goosew` v2026.6-18 and the [v0.18.35 x86-64 Linux compiler](https://github.com/mewhhaha/wtime/releases/tag/v0.18.35). The [workflow](../.github/workflows/ci.yml) pins both archive checksums. Set `GOOSEW` and `WTIME_AOT_BIN` to the respective executables or put both on `PATH`.
 
 ```sh
 # 1. Type-check all Goose entrypoints

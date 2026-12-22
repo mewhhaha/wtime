@@ -2,7 +2,7 @@
 
 **A WebAssembly Core 3.0 + Phase 3–5 runtime, ahead-of-time compiler, WASI host, Component Model toolkit, and conformance runner — rewritten entirely in [Goose](https://github.com/aardappel/goose), compiled with [`goosew`](https://github.com/mewhhaha/goose-to-wasm) and the previous `wtime-aot`.**
 
-Build with `goosew` and the released [Goose bootstrap compiler](https://github.com/mewhhaha/wtime/releases/tag/v0.17.1). The native compiler targets x64 and AArch64. The C backend produces library sources. `wtime-bindgen` emits Goose declarations.
+Build with `goosew` and the released [Goose bootstrap compiler](https://github.com/mewhhaha/wtime/releases/tag/v0.18.35). The native compiler targets x64 and AArch64. The C backend produces library sources. `wtime-bindgen` emits Goose declarations.
 
 The [locked conformance suites](docs/development.md#locked-conformance-suites) cover 145,760 assertions. CI also replays recorded CLI, runtime, encoding and AOT cases against the current tools.
 
