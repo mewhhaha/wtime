@@ -53,7 +53,9 @@ fn desktop_join(id: i64, cancel: bool) -> i64 {
     let job = id>>32;
     let child = id&0xffffffff;
     if cancel { let _ = wosapi::call(wosapi::WINDOWS_TerminateJobObject,job,1); }
-    var code: u8[4] = [0;4];
+    var raw: u8[11] = [0;11];
+    let off = win_align_off(raw);
+    let code = raw[off..off+4];
     let ok = (wosapi::call(wosapi::WINDOWS_WaitForSingleObject,child,if cancel { 2000 } else { 0xffffffff })&0xffffffff) == 0 &&
         (wosapi::call(wosapi::WINDOWS_GetExitCodeProcess,child,wosapi::address(code))&0xffffffff) != 0;
     wproc::close_handle(child);
@@ -62,7 +64,9 @@ fn desktop_join(id: i64, cancel: bool) -> i64 {
 }
 
 fn desktop_copy_gate(id: i64, gate: i64) -> i64 {
-    var copy: u8[8] = [0;8];
+    var raw: u8[15] = [0;15];
+    let off = win_align_off(raw);
+    let copy = raw[off..off+8];
     if (wosapi::call(wosapi::WINDOWS_DuplicateHandle,-1,gate,id&0xffffffff,
         wosapi::address(copy),0,0,2)&0xffffffff) == 0 { return -1; }
     return binary::u64le(copy,0) as! i64;
@@ -70,7 +74,9 @@ fn desktop_copy_gate(id: i64, gate: i64) -> i64 {
 
 fn worker_output(which: i64) -> i64 {
     let src = wosapi::call(wosapi::WINDOWS_GetStdHandle,which);
-    var copy: u8[8] = [0;8];
+    var raw: u8[15] = [0;15];
+    let off = win_align_off(raw);
+    let copy = raw[off..off+8];
     if src == 0 || src == -1 || (wosapi::call(wosapi::WINDOWS_DuplicateHandle,-1,src,-1,
         wosapi::address(copy),0,1,2)&0xffffffff) == 0 { return -1; }
     return binary::u64le(copy,0) as! i64;
@@ -98,11 +104,14 @@ fn worker_create(input: i64, output: i64, err: i64, marker: const u8[:], pi: u8[
     var line: u8[>..] = [];
     win_wide(line,cmd);
     binary::write_u16le(line,0);
-    var handles: u8[24] = [0;24];
+    var raw: u8[151] = [0;151]; // 24 (handles) + 8 (size) + 112 (si) + 7 (align)
+    let off = win_align_off(raw);
+    let handles = raw[off..off+24];
+    let size = raw[off+24..off+32];
+    let si = raw[off+32..off+144];
     file_word(handles,0,input as u64);
     file_word(handles,8,output as u64);
     file_word(handles,16,err as u64);
-    var size: u8[8] = [0;8];
     let _ = wosapi::call(wosapi::WINDOWS_InitializeProcThreadAttributeList,0,1,0,wosapi::address(size));
     let bytes = binary::u64le(size,0);
     if bytes == 0 || bytes > 65536 { return false; }
@@ -110,7 +119,6 @@ fn worker_create(input: i64, output: i64, err: i64, marker: const u8[:], pi: u8[
     list.resize(bytes as i64,0);
     let attrs = wosapi::address(list);
     if (wosapi::call(wosapi::WINDOWS_InitializeProcThreadAttributeList,attrs,1,0,wosapi::address(size))&0xffffffff) == 0 { return false; }
-    var si: u8[112] = [0;112];
     si[0] = 112;
     si[61] = 1;
     si[80..104].move_from(handles);
@@ -123,21 +131,26 @@ fn worker_create(input: i64, output: i64, err: i64, marker: const u8[:], pi: u8[
 }
 
 fn worker_transfer(pipe: i64, pid: i64, fd: i64) -> bool {
-    var info: u8[628] = [0;628]; // WSAPROTOCOL_INFOW
-    var wrote: u8[4] = [0;4];
+    var raw: u8[643] = [0;643]; // 628 (info) + 4 pad + 4 (wrote) + 7 (align)
+    let off = win_align_off(raw);
+    let info = raw[off..off+628];
+    let wrote = raw[off+632..off+636];
     return (wosapi::call(wosapi::WINDOWS_WSADuplicateSocketW,net_handle(fd),pid,wosapi::address(info))&0xffffffff) == 0 &&
         (wosapi::call(wosapi::WINDOWS_WriteFile,pipe,wosapi::address(info),info.len,wosapi::address(wrote),0)&0xffffffff) != 0 &&
         binary::u32le(wrote,0) == info.len;
 }
 
 fn desktop_start(control: i64, data: i64, marker: const u8[:]) -> i64 {
-    var pipe: u8[16] = [0;16];
+    var raw: u8[191] = [0;191]; // 16 (pipe) + 24 (pi) + 144 (limits) + 7 (align)
+    let off = win_align_off(raw);
+    let pipe = raw[off..off+16];
+    let pi = raw[off+16..off+40];
+    let limits = raw[off+40..off+184];
     if (wosapi::call(wosapi::WINDOWS_CreatePipe,wosapi::address(pipe),wosapi::address(pipe)+8,0,4096)&0xffffffff) == 0 { return -1; }
     let input = binary::u64le(pipe,0) as! i64;
     let writer = binary::u64le(pipe,8) as! i64;
     let out = worker_output(-11);
     let err = worker_output(-12);
-    var pi: u8[24] = [0;24];
     let launched = out > 0 && err > 0 && (wosapi::call(wosapi::WINDOWS_SetHandleInformation,input,1,1)&0xffffffff) != 0 &&
         worker_create(input,out,err,marker,pi);
     wproc::close_handle(input);
@@ -148,7 +161,6 @@ fn desktop_start(control: i64, data: i64, marker: const u8[:]) -> i64 {
     let thread = binary::u64le(pi,8) as! i64;
     let pid = binary::u32le(pi,16) as i64;
     let job = wosapi::call(wosapi::WINDOWS_CreateJobObjectW,0,0);
-    var limits: u8[144] = [0;144];
     limits[17] = 0x20; // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
     let ok = child > 0 && child <= 0xffffffff && job > 0 && job <= 0x7fffffff &&
         (wosapi::call(wosapi::WINDOWS_SetInformationJobObject,job,9,wosapi::address(limits),144)&0xffffffff) != 0 &&
@@ -165,8 +177,10 @@ fn desktop_start(control: i64, data: i64, marker: const u8[:]) -> i64 {
 }
 
 fn worker_socket(input: i64) -> i64 {
-    var info: u8[628] = [0;628];
-    var n: u8[4] = [0;4];
+    var raw: u8[643] = [0;643]; // 628 (info) + 4 pad + 4 (n) + 7 (align)
+    let off = win_align_off(raw);
+    let info = raw[off..off+628];
+    let n = raw[off+632..off+636];
     if (wosapi::call(wosapi::WINDOWS_ReadFile,input,wosapi::address(info),info.len,wosapi::address(n),0)&0xffffffff) == 0 ||
         binary::u32le(n,0) != info.len { return -1; }
     let start = win_start_socket();

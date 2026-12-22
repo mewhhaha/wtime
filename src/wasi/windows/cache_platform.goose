@@ -82,7 +82,9 @@ fn cache_owner_acl(sd: const u8[:], sid: const u8[:]) -> i64 {
 fn cache_security(fd: i64, sid: const u8[:]) -> i64 {
     var sd: u8[>..] = [];
     sd.resize(65792,0); // 16-bit ACL size, descriptor and owner SID
-    var needed: u8[4] = [0;4];
+    var raw: u8[11] = [0;11];
+    let off = win_align_off(raw);
+    let needed = raw[off..off+4];
     let rc = nt_result(wosapi::call(wosapi::WINDOWS_NtQuerySecurityObject,fd,5,
         wosapi::address(sd),sd.len,wosapi::address(needed)));
     let n = binary::u32le(needed,0) as i64;
@@ -92,7 +94,9 @@ fn cache_security(fd: i64, sid: const u8[:]) -> i64 {
 
 fn cache_directory(fd: i64, last: bool) -> i64 {
     if fd < 0 { return fd; }
-    var info: u8[56] = [0;56];
+    var raw: u8[63] = [0;63];
+    let off = win_align_off(raw);
+    let info = raw[off..off+56];
     var rc = win_info(fd,info);
     if rc == 0 {
         let flags = binary::u32le(info,0);

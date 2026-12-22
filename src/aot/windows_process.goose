@@ -69,7 +69,9 @@ fn wait_job(job: i64, child: i64, thread: i64, start: i64, limit: i64) -> i64 {
         let rc = wosapi::call(wosapi::WINDOWS_WaitForSingleObject,child,delay)&0xffffffff;
         if rc == 258 { continue; }
         if rc != 0 { break; }
-        var code: u8[4] = [0;4];
+        var raw: u8[11] = [0;11];
+        let off = wwasi::win_align_off(raw);
+        let code = raw[off..off+4];
         if (wosapi::call(wosapi::WINDOWS_GetExitCodeProcess,child,wosapi::address(code))&0xffffffff) == 0 {
             return -1;
         }
@@ -106,7 +108,11 @@ fn run(args: const u8[:], vars: const u8[:], cwd: const u8[:],
     var log: u8[>..] = [];
     wwasi::win_wide(log,if training { "NUL" } else { output });
     binary::write_u16le(log,0);
-    var sa: u8[24] = [0;24];
+    var raw: u8[159] = [0;159]; // 24 (sa) + 104 (si) + 24 (pi) + 7 (align)
+    let off = wwasi::win_align_off(raw);
+    let sa = raw[off..off+24];
+    let si = raw[off+24..off+128];
+    let pi = raw[off+128..off+152];
     sa[0] = 24;
     sa[16] = 1;
     let input = wosapi::call(wosapi::WINDOWS_CreateFileW,wosapi::address("N\x00U\x00L\x00\x00\x00"),
@@ -115,14 +121,12 @@ fn run(args: const u8[:], vars: const u8[:], cwd: const u8[:],
     let out = wosapi::call(wosapi::WINDOWS_CreateFileW,wosapi::address(log),0x40000000,
                            3,wosapi::address(sa),if training { 3 } else { 2 },0);
     if out == -1 { close_handle(input); return -1; }
-    var si: u8[104] = [0;104];
     si[0] = 104;
     si[61] = 1; // STARTF_USESTDHANDLES
     wwasi::file_word(si,80,input as! u64);
     wwasi::file_word(si,88,out as! u64);
     let err = if training { out } else { wosapi::call(wosapi::WINDOWS_GetStdHandle,-12) };
     wwasi::file_word(si,96,err as! u64);
-    var pi: u8[24] = [0;24];
     let job = wosapi::call(wosapi::WINDOWS_CreateJobObjectW,0,0);
     // CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT. Bind the process
     // to the build's job before it can create a compiler subprocess.

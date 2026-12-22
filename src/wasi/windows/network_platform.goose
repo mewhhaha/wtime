@@ -24,7 +24,9 @@ let NET_RECV = wosapi::WINDOWS_recvfrom;
 // A successful startup is held by each live socket and released by
 // native_ctl on close, including sockets accepted from a listener.
 fn win_start_socket() -> i64 {
-    var state: u8[408] = [0;408];
+    var raw: u8[415] = [0;415];
+    let off = win_align_off(raw);
+    let state = raw[off..off+408];
     return socket_errno(wosapi::call(wosapi::WINDOWS_WSAStartup,0x202,wosapi::address(state))&0xffffffff);
 }
 
@@ -34,7 +36,10 @@ fn net_handle(fd: i64) -> i64 {
 }
 
 fn win_prepare_socket(handle: i64) -> i64 {
-    var on: u8[4] = [1,0,0,0];
+    var raw: u8[11] = [0;11];
+    let off = win_align_off(raw);
+    let on = raw[off..off+4];
+    on[0] = 1;
     var rc: i64 = -24;
     if handle >= 0 && handle < wosapi::SOCKET_TAG {
         rc = socket_result(wosapi::call(wosapi::WINDOWS_ioctlsocket,handle,0x8004667e,wosapi::address(on)));
@@ -77,7 +82,9 @@ fn win_stream(fd: i64) -> i64 {
 
 fn net_available(fd: i64, kind: bool) -> i64 {
     let sock = net_handle(fd);
-    var n: u8[4] = [0;4];
+    var raw: u8[11] = [0;11];
+    let off = win_align_off(raw);
+    let n = raw[off..off+4];
     if sock >= 0 {
         if kind { return 1; }
         let rc = socket_result(wosapi::call(wosapi::WINDOWS_ioctlsocket,sock,0x4004667f,wosapi::address(n)));
@@ -178,7 +185,9 @@ fn net_poll(data: u8[:], timeout: i64) -> i64 {
 
 fn reactor_duplicate(fd: i64) -> i64 {
     let pid = wosapi::call(wosapi::WINDOWS_GetCurrentProcessId);
-    var info: u8[628] = [0;628];
+    var raw: u8[635] = [0;635];
+    let off = win_align_off(raw);
+    let info = raw[off..off+628];
     if (wosapi::call(wosapi::WINDOWS_WSADuplicateSocketW,net_handle(fd),pid,wosapi::address(info))&0xffffffff) != 0 { return -9; }
     if win_start_socket() < 0 { return -24; }
     let socket = wosapi::call(wosapi::WINDOWS_WSASocketW,-1,-1,-1,wosapi::address(info),0,0x81);

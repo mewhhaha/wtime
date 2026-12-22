@@ -72,10 +72,15 @@ fn native_socket(op: i64, fd: i64, arg: i64, data: u8[:]) -> i64 {
     if handle < 0 { return -9; }
     if op == 3 { return socket_result(wosapi::call(NET_LISTEN,handle,arg)); }
     if op == 7 { return socket_result(wosapi::call(NET_SHUTDOWN,handle,arg)); }
-    var length: u8[4] = [4,0,0,0];
+    var raw: u8[55] = [0;55]; // 4 (length) + 4 (value) + 4 (ttl) + 4 pad + 28 (addr) + 7 (align)
+    let off = (8 - (wosapi::address(raw) & 7)) & 7;
+    let length = raw[off..off+4];
+    let value = raw[off+4..off+8];
+    let ttl = raw[off+8..off+12];
+    let addr = raw[off+16..off+44];
+    length[0] = 4;
     if op == 8 || op == 14 || op == 15 {
         let level: i64 = if op == 8 { 65535 } else if op == 14 { 0 } else { 41 };
-        var value: u8[4] = [0;4];
         let rc = socket_result(wosapi::call(NET_GETOPT,handle,level,if op == 8 { 0x1007 } else { 4 },
             wosapi::address(value),wosapi::address(length)));
         if rc < 0 { return rc; }
@@ -84,10 +89,9 @@ fn native_socket(op: i64, fd: i64, arg: i64, data: u8[:]) -> i64 {
     }
     if op == 10 || op == 11 {
         if arg < 1 || arg > 255 { return -22; }
-        var ttl: u8[4] = [arg as u8,0,0,0];
+        ttl[0] = arg as u8;
         return socket_result(wosapi::call(NET_SETOPT,handle,if op == 10 { 0 } else { 41 },4,wosapi::address(ttl),4));
     }
-    var addr: u8[28] = [0;28];
     if data.len != 28 { return -22; }
     if op == 1 || op == 2 {
         let count = socket_to_host(data,addr);
@@ -110,7 +114,9 @@ fn native_send(fd: i64, data: const u8[:], to: const u8[:]) -> i64 {
     let handle = net_handle(fd);
     if handle < 0 { return -9; }
     if data.len > 0x7fffffff { return -90; }
-    var addr: u8[28] = [0;28];
+    var raw: u8[35] = [0;35];
+    let off = (8 - (wosapi::address(raw) & 7)) & 7;
+    let addr = raw[off..off+28];
     let len = if to.len == 0 { 0 } else { socket_to_host(to,addr) };
     if len < 0 { return len; }
     return socket_result(wosapi::call(NET_SEND,handle,wosapi::address(data),data.len,0,
@@ -122,8 +128,11 @@ fn native_recv(fd: i64, data: u8[:], from: u8[:]) -> i64 {
     if handle < 0 { return -9; }
     if from.len != 0 && from.len != 28 { return -22; }
     if data.len > 0x7fffffff { return -90; }
-    var addr: u8[28] = [0;28];
-    var len: u8[4] = [28,0,0,0];
+    var raw: u8[39] = [0;39]; // 28 (addr) + 4 (len) + 7 (align)
+    let off = (8 - (wosapi::address(raw) & 7)) & 7;
+    let addr = raw[off..off+28];
+    let len = raw[off+28..off+32];
+    len[0] = 28;
     let rc = socket_result(wosapi::call(NET_RECV,handle,wosapi::address(data),data.len,0,
                             if from.len == 0 { 0 } else { wosapi::address(addr) },
                             if from.len == 0 { 0 } else { wosapi::address(len) }));

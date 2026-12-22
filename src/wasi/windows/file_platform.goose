@@ -90,6 +90,13 @@ fn nt_result(result: i64) -> i64 {
     return win_error(wosapi::call(wosapi::WINDOWS_RtlNtStatusToDosError,code)&0xffffffff);
 }
 
+// Byte arrays can start at any frame offset. Align native Windows
+// structs (IO_STATUS_BLOCK, OBJECT_ATTRIBUTES, LARGE_INTEGER, HANDLE)
+// to 8 bytes before passing them to ntdll / Win32 APIs.
+fn win_align_off(raw: const u8[:]) -> i64 {
+    return (8 - (wosapi::address(raw) & 7)) & 7;
+}
+
 fn win_info(fd: i64, data: u8[:]) -> i64 {
     if data.len < 52 { return -22; }
     if wosapi::call(wosapi::WINDOWS_GetFileInformationByHandle,fd,wosapi::address(data)) == 0 { return win_last(); }
@@ -104,7 +111,9 @@ fn native_preopen(path: const u8[:]) -> i64 {
     binary::write_u16le(wide,0);
     let fd = wosapi::call(wosapi::WINDOWS_CreateFileW,wosapi::address(wide),0x80000000,7,0,3,0x02000000);
     if fd == -1 { return win_last(); }
-    var info: u8[56] = [0;56];
+    var info_raw: u8[63] = [0;63];
+    let off = win_align_off(info_raw);
+    let info = info_raw[off..off+56];
     let rc = win_info(fd,info);
     if rc < 0 || (info[0]&16) == 0 {
         let _ = native_ctl(fd,0,0);
@@ -119,18 +128,20 @@ fn nt_file(root: i64, part: const u8[:], access: i64, disposition: i64, options:
     if wide.len > 65532 { return -36; }
     let n = wide.len as u64;
     binary::write_u16le(wide,0);
-    var name: u8[16] = [0;16];
+    var raw: u8[95] = [0;95]; // 16 (name) + 48 (object) + 8 (handle) + 16 (status) + 7 (align)
+    let off = win_align_off(raw);
+    let name = raw[off..off+16];
+    let object = raw[off+16..off+64];
+    let handle = raw[off+64..off+72];
+    let status = raw[off+72..off+88];
     file_word(name,0,n,2);
     file_word(name,2,n+2,2);
     file_word(name,8,wosapi::address(wide) as! u64);
-    var object: u8[48] = [0;48];
     file_word(object,0,48,4);
     file_word(object,8,root as! u64);
     file_word(object,16,wosapi::address(name) as! u64);
     file_word(object,24,64,4);
     if security.len > 0 { file_word(object,32,wosapi::address(security) as! u64); }
-    var handle: u8[8] = [0;8];
-    var status: u8[16] = [0;16];
     // SYNCHRONIZE, FILE_SYNCHRONOUS_IO_NONALERT, FILE_OPEN_REPARSE_POINT.
     let rc = nt_result(wosapi::call(wosapi::WINDOWS_NtCreateFile,wosapi::address(handle),access|0x100000,
         wosapi::address(object),wosapi::address(status),0,if (options&1) != 0 { 16 } else { 128 },
@@ -140,13 +151,17 @@ fn nt_file(root: i64, part: const u8[:], access: i64, disposition: i64, options:
 }
 
 fn win_set(fd: i64, kind: i64, buf: const u8[:]) -> i64 {
-    var status: u8[16] = [0;16];
+    var raw: u8[23] = [0;23];
+    let off = win_align_off(raw);
+    let status = raw[off..off+16];
     return nt_result(wosapi::call(wosapi::WINDOWS_NtSetInformationFile,fd,wosapi::address(status),
         wosapi::address(buf),buf.len,kind));
 }
 
 fn win_get(fd: i64, kind: i64, buf: u8[:]) -> i64 {
-    var status: u8[16] = [0;16];
+    var raw: u8[23] = [0;23];
+    let off = win_align_off(raw);
+    let status = raw[off..off+16];
     return nt_result(wosapi::call(wosapi::WINDOWS_NtQueryInformationFile,fd,wosapi::address(status),
         wosapi::address(buf),buf.len,kind));
 }
@@ -168,8 +183,10 @@ fn win_target(text: const u8[:]) -> i64 {
 }
 
 fn win_link(fd: i64, target: u8[>..]&) -> i64 {
-    var buf: u8[16384] = [0;16384];
-    var status: u8[16] = [0;16];
+    var raw: u8[16407] = [0;16407]; // 16384 (buf) + 16 (status) + 7 (align)
+    let off = win_align_off(raw);
+    let buf = raw[off..off+16384];
+    let status = raw[off+16384..off+16400];
     let rc = nt_result(wosapi::call(wosapi::WINDOWS_NtFsControlFile,fd,0,0,0,wosapi::address(status),
         0x900a8,0,0,wosapi::address(buf),buf.len));
     if rc < 0 { return rc; }
@@ -205,7 +222,9 @@ fn platform_open(dir: i64, part: const u8[:], flags: i64, target: u8[>..]&) -> i
     let options: i64 = if (flags&0x1000) != 0 { 2 } else { 0 }; // FILE_WRITE_THROUGH
     let fd = nt_file(dir,part,access,disposition,options);
     if fd < 0 { return fd; }
-    var info: u8[56] = [0;56];
+    var info_raw: u8[63] = [0;63];
+    let off = win_align_off(info_raw);
+    let info = info_raw[off..off+56];
     var rc = win_info(fd,info);
     if rc == 0 {
         let attrs = binary::u32le(info,0);
@@ -223,13 +242,18 @@ fn platform_open(dir: i64, part: const u8[:], flags: i64, target: u8[>..]&) -> i
 }
 
 fn win_duplicate(fd: i64) -> i64 {
-    var copy: u8[8] = [0;8];
+    var raw: u8[15] = [0;15];
+    let off = win_align_off(raw);
+    let copy = raw[off..off+8];
     if wosapi::call(wosapi::WINDOWS_DuplicateHandle,-1,fd,-1,wosapi::address(copy),0,0,2) == 0 { return win_last(); }
     return binary::u64le(copy,0) as! i64;
 }
 
 fn native_ctl(fd: i64, op: i64, arg: i64) -> i64 {
-    var word: u8[8] = [0;8];
+    var raw: u8[31] = [0;31]; // 8 (word) + 16 (status) + 7 (align)
+    let off = win_align_off(raw);
+    let word = raw[off..off+8];
+    let status = raw[off+8..off+24];
     if op == 0 {
         if fd >= wosapi::SOCKET_TAG && fd <= 0x7fffffff {
             let rc = wosapi::call(wosapi::WINDOWS_closesocket,fd-wosapi::SOCKET_TAG);
@@ -246,7 +270,6 @@ fn native_ctl(fd: i64, op: i64, arg: i64) -> i64 {
         return win_set(fd,if op == 2 { 20 } else { 14 },word);
     }
     if op == 3 || op == 4 {
-        var status: u8[16] = [0;16];
         return nt_result(wosapi::call(wosapi::WINDOWS_NtFlushBuffersFile,fd,wosapi::address(status)));
     }
     if op == 5 {
@@ -265,7 +288,9 @@ let WIN_EPOCH: u64 = 116444736000000000;
 
 fn win_stat(buf: u8[:], fd: i64) -> i64 {
     if buf.len < 144 { return -22; }
-    var info: u8[56] = [0;56];
+    var info_raw: u8[63] = [0;63];
+    let off = win_align_off(info_raw);
+    let info = info_raw[off..off+56];
     let rc = win_info(fd,info);
     if rc < 0 { return rc; }
     let attrs = binary::u32le(info,0);
@@ -287,8 +312,10 @@ fn win_stat(buf: u8[:], fd: i64) -> i64 {
 }
 
 fn win_dir(buf: u8[:], fd: i64) -> i64 {
-    var data: u8[2048] = [0;2048];
-    var status: u8[16] = [0;16];
+    var raw: u8[2071] = [0;2071]; // 2048 (data) + 16 (status) + 7 (align)
+    let off = win_align_off(raw);
+    let data = raw[off..off+2048];
+    let status = raw[off+2048..off+2064];
     // FileIdBothDirectoryInformation, one entry per call. The handle
     // owns the cursor, including while a short guest buffer is retried.
     let result = wosapi::call(wosapi::WINDOWS_NtQueryDirectoryFile,fd,0,0,0,wosapi::address(status),
@@ -308,9 +335,11 @@ fn native_read(buf: u8[:], fd: i64, offset: i64, op: i64) -> i64 {
     if op == 3 { return win_stat(buf,fd); }
     if op == 1 { return win_dir(buf,fd); }
     if op != 0 || offset < 0 || buf.len > 0xffffffff { return -22; }
-    var pos: u8[8] = [0;8];
+    var raw: u8[31] = [0;31]; // 8 (pos) + 16 (status) + 7 (align)
+    let off = win_align_off(raw);
+    let pos = raw[off..off+8];
+    let status = raw[off+8..off+24];
     file_word(pos,0,offset as u64);
-    var status: u8[16] = [0;16];
     let rc = wosapi::call(wosapi::WINDOWS_NtReadFile,fd,0,0,0,wosapi::address(status),
         wosapi::address(buf),buf.len,wosapi::address(pos),0)&0xffffffff;
     if rc == 0xc0000011 { return 0; }
@@ -320,7 +349,9 @@ fn native_read(buf: u8[:], fd: i64, offset: i64, op: i64) -> i64 {
 
 fn win_times(buf: const u8[:], fd: i64) -> i64 {
     if buf.len < 32 { return -22; }
-    var times: u8[16] = [0;16];
+    var raw: u8[23] = [0;23];
+    let off = win_align_off(raw);
+    let times = raw[off..off+16];
     var access: i64 = 0;
     var write: i64 = 0;
     for i in 2 {
@@ -343,9 +374,11 @@ fn win_times(buf: const u8[:], fd: i64) -> i64 {
 fn native_write(buf: const u8[:], fd: i64, offset: i64, op: i64) -> i64 {
     if op == 2 { return win_times(buf,fd); }
     if (op != 0 && op != 1) || (op == 0 && offset < 0) || buf.len > 0xffffffff { return -22; }
-    var pos: u8[8] = [0;8];
+    var raw: u8[31] = [0;31]; // 8 (pos) + 16 (status) + 7 (align)
+    let off = win_align_off(raw);
+    let pos = raw[off..off+8];
+    let status = raw[off+8..off+24];
     file_word(pos,0,if op == 1 { 0xffffffffffffffff } else { offset as u64 });
-    var status: u8[16] = [0;16];
     let rc = nt_result(wosapi::call(wosapi::WINDOWS_NtWriteFile,fd,0,0,0,wosapi::address(status),
         wosapi::address(buf),buf.len,wosapi::address(pos),0));
     if rc < 0 { return rc; }
@@ -353,8 +386,10 @@ fn native_write(buf: const u8[:], fd: i64, offset: i64, op: i64) -> i64 {
 }
 
 fn win_remove(fd: i64) -> i64 {
-    let dispose: u8[1] = [1];
-    return win_set(fd,13,dispose);
+    var raw: u8[8] = [0;8];
+    let off = win_align_off(raw);
+    raw[off] = 1;
+    return win_set(fd,13,raw[off..off+1]);
 }
 
 fn win_symlink(dest: i64, name: const u8[:], text: const u8[:]) -> i64 {
@@ -378,7 +413,9 @@ fn win_symlink(dest: i64, name: const u8[:], text: const u8[:]) -> i64 {
     if test >= 0 { let _ = native_ctl(test,0,0); }
     let fd = nt_file(dest,name,0x10102,2,if test >= 0 { 1 } else { 64 });
     if fd < 0 { return fd; }
-    var status: u8[16] = [0;16];
+    var raw: u8[23] = [0;23];
+    let off = win_align_off(raw);
+    let status = raw[off..off+16];
     let rc = nt_result(wosapi::call(wosapi::WINDOWS_NtFsControlFile,fd,0,0,0,wosapi::address(status),
         0x900a4,wosapi::address(data),data.len,0,0));
     if rc < 0 { let _ = win_remove(fd); }
@@ -395,7 +432,9 @@ fn platform_mutate(source: i64, leaf: const u8[:], dest: i64, name: const u8[:],
     }
     let fd = nt_file(source,leaf,0x10080,1,0);
     if fd < 0 { return fd; }
-    var info: u8[56] = [0;56];
+    var info_raw: u8[63] = [0;63];
+    let off = win_align_off(info_raw);
+    let info = info_raw[off..off+56];
     var rc = win_info(fd,info);
     if rc == 0 {
         let attrs = binary::u32le(info,0);

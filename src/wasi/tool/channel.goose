@@ -12,7 +12,10 @@ import wasi.socket_io;
 // compare the completed connection's local and peer addresses before
 // making either socket available to the caller.
 fn stream_bind_local(fd: i64, addr: u8[:]) -> bool {
-    var on: u8[4] = [1,0,0,0];
+    var raw: u8[11] = [0;11];
+    let off = (8 - (wosapi::address(raw) & 7)) & 7;
+    let on = raw[off..off+4];
+    on[0] = 1;
     if wosapi::call(NET_SETOPT,net_handle(fd),65535,0xfffffffb,wosapi::address(on),4) != 0 { return false; }
     addr[0] = 2;
     addr[4] = 127;
