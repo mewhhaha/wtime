@@ -4,6 +4,32 @@ All notable changes to `wtime` are documented in this file.
 
 ## Unreleased
 
+## [0.18.30] - 2026-12-22
+
+### Performance
+
+- Add a runtime CPUID-guarded 4-way PCLMULQDQ IEEE 802.3 CRC-32 loop accelerator
+  (`src/aot/x64_crc32.goose`) for x86-64 AOT (`memory32` and `memory64`), verifying
+  the exact 1,024-byte lookup table at entry before accelerating 64-byte chunks
+  ([#50](https://github.com/mewhhaha/wtime/pull/50)).
+- Add runtime CPUID-guarded AVX2 bulk `memory.fill` (64 B/iter) and overlap-safe
+  `memory.copy` (128 B/iter) fast paths with `vzeroupper`, propagating `has_hw_caps`
+  across parallel compilation chunks ([#50](https://github.com/mewhhaha/wtime/pull/50)).
+- Exclude outlined cold-trap calls from volatile/call-clobber interference so
+  hot loops with bounds-check traps retain `RDI`/`R11` pinning while restoring
+  `R14` before taken traps when required ([#50](https://github.com/mewhhaha/wtime/pull/50)).
+
+### Fixed
+
+- Avoid an `--opt-size` double-clone panic when `x64_inline_module` rejects
+  callees exceeding the inline budget ([#50](https://github.com/mewhhaha/wtime/pull/50)).
+
+### Testing
+
+- Add x86-64 regressions covering PCLMULQDQ CRC-32 (exact/corrupted-table/unaligned),
+  AVX2 `memory.fill`/`memory.copy` overlap directions, and cold-trap volatile
+  register preservation in `scripts/check_x64_opt_regressions.py` ([#50](https://github.com/mewhhaha/wtime/pull/50)).
+
 ## [0.18.29] - 2026-12-21
 
 ### Performance
