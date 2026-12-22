@@ -424,7 +424,7 @@ def build_host(goosew: str, flags: list[str], entrypoint: str, *, linux: bool, a
                 dest.symlink_to(selected if selected.exists() else source)
         entry = stage / Path(entrypoint).name
         source = ROOT / "src" / entrypoint
-        if ((tool and not windows and entry.name == "c_api_linux.goose") or
+        if ((tool and not windows and entry.name in ("c_api_linux.goose", "test_preview2_network.goose", "test_preview3_network.goose")) or
                 (linux and not system_tls and entry.name in (
                     "test_preview3_network.goose", "test_preview2_http.goose",
                     "test_preview2_concurrent.goose", "test_aggregate.goose",
