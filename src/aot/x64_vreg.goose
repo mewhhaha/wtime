@@ -13698,6 +13698,19 @@ fn vs_store_disp_idx(a: X64Asm&, vs: X64VState&, offsets: const i32[:], idx_v: V
             return true, ip + 1;
         }
 
+        // i32x4.trunc_sat_f32x4_s/u
+        if sub == 248 || sub == 249 {
+            let v = vs_pop_vec_raw(a, vs, offsets);
+            let dst = vs_vec_to_writable(a, vs, offsets, v);
+            let tmp = vs_alloc_xmm(a, vs, offsets, vs_reg_bit(dst));
+            let limit = vs_alloc_xmm(a, vs, offsets, vs_reg_bit(dst) | vs_reg_bit(tmp));
+            x64_vec_trunc_sat_f32(a, sub == 249, dst, tmp, limit);
+            vs_free_xmm(vs, limit);
+            vs_free_xmm(vs, tmp);
+            vs.stack.push(VVal { kind: VK_XMM, reg: dst, .. });
+            return true, ip + 1;
+        }
+
         // f32x4/f64x2 ceil/floor/trunc/nearest (103..106, 116, 117, 122, 148) via SSE4.1 roundps/roundpd
         if (sub >= 103 && sub <= 106) || sub == 116 || sub == 117 || sub == 122 || sub == 148 {
             let wide = sub >= 116;

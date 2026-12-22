@@ -172,6 +172,40 @@ fn vec_pattern(a: X64Asm&, dst: u8, pattern: u64) {
     x64_sse_op(a,0x66,0x6c,dst,dst);
 }
 
+// CVTTPS2DQ returns INT_MIN on overflow. Flip those bits only for
+// positive overflow, giving INT_MAX. NaNs must already have become zero.
+fn vec_trunc_sat_signed(a: X64Asm&, x: u8, limit: u8) {
+    x64_sse_op(a, 0, 0xc2, limit, x);
+    a.code.push(2); // cmpleps 2^31 <= x
+    x64_sse_op(a, 0xf3, 0x5b, x, x); // cvttps2dq
+    x64_sse_op(a, 0x66, 0xef, x, limit); // pxor
+}
+
+fn x64_vec_trunc_sat_f32(a: X64Asm&, unsigned: bool, dst: u8, tmp: u8, limit: u8) {
+    let half: u64 = 0x4f0000004f000000;
+    x64_movdqu_rip(a, limit, x64_add_v128_rodata(a, half, half));
+    if !unsigned {
+        x64_sse_op(a, 0, 0x28, tmp, dst); // movaps
+        x64_sse_op(a, 0, 0xc2, tmp, dst);
+        a.code.push(7); // cmpordps
+        x64_sse_op(a, 0, 0x54, dst, tmp); // andps clears NaNs
+        vec_trunc_sat_signed(a, dst, limit);
+        return;
+    }
+    // MAXPS selects its second operand for NaNs. Above 2^31 the direct
+    // conversion supplies just the high bit. Subtracting 2^31 is exact
+    // in the upper half of the u32 range, so convert the low bits there.
+    x64_sse_op(a, 0, 0x57, tmp, tmp); // xorps
+    x64_sse_op(a, 0, 0x5f, dst, tmp); // maxps
+    x64_sse_op(a, 0, 0x28, tmp, dst); // movaps
+    x64_sse_op(a, 0, 0x5c, tmp, limit); // subps
+    x64_sse_op(a, 0xf3, 0x5b, dst, dst); // cvttps2dq
+    vec_trunc_sat_signed(a, tmp, limit);
+    x64_sse_op(a, 0x66, 0xef, limit, limit); // pxor
+    x64_sse38_op(a, 0x3d, tmp, limit); // pmaxsd discards negative offsets
+    x64_sse_op(a, 0x66, 0xeb, dst, tmp); // por
+}
+
 fn vec_float(a: X64Asm&, sub: u16) -> bool {
     if sub == 94 || sub == 95 {
         x64_vec_stack(a,false,0,0);
@@ -191,7 +225,13 @@ fn vec_float(a: X64Asm&, sub: u16) -> bool {
         }
         return true;
     }
-    if sub >= 248 {
+    if sub == 248 || sub == 249 {
+        x64_vec_stack(a, false, 0, 0);
+        x64_vec_trunc_sat_f32(a, sub == 249, 0, 1, 2);
+        x64_vec_stack(a, true, 0, 0);
+        return true;
+    }
+    if sub >= 250 {
         let wide = sub >= 252;
         let n: i64 = if wide { 2 } else { 4 };
         let size: i32 = if wide { 8 } else { 4 };
