@@ -4,6 +4,39 @@ All notable changes to `wtime` are documented in this file.
 
 ## Unreleased
 
+## [0.18.35] - 2026-12-22
+
+### Changed
+
+- Speed up pure-Goose x64 AOT compilation (`-O2` and `--baseline`) by cutting
+  self-hosted compile instructions 41%–45% across the virtual register allocator,
+  decoder, x64 emitter, and parallel worker:
+  - Pack `vs_step` arguments into `VsStepCtx` (7-parameter fast ABI), split cold
+    handlers (`calls`, `ctrl`, `float`, `v128_local`, `bulk`, `simd`, large
+    `br_table`) out of `vs_step`, add a `vs_step_fast_run` basic-block loop, and
+    avoid 40-byte `Instruction` copies on hot paths (`src/aot/x64_vreg.goose`,
+    `src/aot/x64_codegen.goose`).
+  - Replace whole-function Pass-5 liveness iteration with per-outermost-loop
+    local fixpoints, tag cold-trap `if`s and precompute loop weights in Pass 1,
+    bit-parallelize Pass 2/3, deduplicate and compact `bound_mods` with exact
+    nonzero fact counters in `vs_on_end`/`vs_on_else`/`vs_on_sc_merge`, and skip
+    bounds/switch-chain work in `--baseline` (`src/aot/x64_vreg.goose`).
+  - Emit 4-byte and 8-byte words via direct inline fixed-array appends, use
+    branchless `x64_rex`/`x64_rex_byte`, inline `x64_modrm_reg`, and optimize
+    `x64_relax_branches` with jump-thread skip, ±400 B distance filtering,
+    cursor-hinted label updates, and 4× unrolled compaction (`src/aot/x64_asm.goose`).
+  - Skip unused `insn_offsets` recording in AOT workers, add 1-byte LEB and
+    2-byte memarg fast paths, eliminate `Instruction` copies in
+    `x64_scalarize_body`, skip scalarization in `--baseline`, tune LPT scheduling,
+    and cap worker fan-out at 16 lanes for `>= 4 MB` modules
+    (`src/decode/decoder.goose`, `src/aot/{x64_dce,x64_inline,x64_parallel}.goose`).
+
+### Fixed
+
+- Return cleanly from `run_aot_compile` on the success path instead of calling
+  `exit(0)` so self-hosted `--pgo-gen` builds flush `WTPGO2` profiles
+  (`src/wtime_aot.goose`).
+
 ## [0.18.34] - 2026-12-22
 
 ### Added
