@@ -4,6 +4,29 @@ All notable changes to `wtime` are documented in this file.
 
 ## Unreleased
 
+## [0.18.32] - 2026-12-22
+
+### Fixed
+
+- Save and restore all seven volatile GP registers (`RAX`, `RCX`, `RDX`, `RDI`,
+  `R11`, `R10`, `RSI`) in `vs_emit_cold_stubs` and include `vs.vol_pinned_mask`
+  in `ColdGuardStub` and `ColdCallStub` `live_below` masks so lazy `VK_LOCAL`
+  values on `vs.stack` survive cold stub calls when overwritten immediately
+  afterward; tighten Phase-2 `RDI`/`R11` prologue swap zero-extension and
+  `param_needs_home` stores ([#52](https://github.com/mewhhaha/wtime/pull/52)).
+- Propagate `free_r13_r14` and `free_r14` into `vs_init` so pure leaf functions
+  that address globals via `[R15 + 1024 + g*8]` (`free_r14 || free_r13_r14`) or
+  memory0 bounds via `[R15 + MEM0_LEN_SLOT]` (`free_r13_r14`) set `uses_r15 = true`
+  and never pin a local into `R15`, and guard `x64_vec_loop` against pinned `R15`
+  ([#52](https://github.com/mewhhaha/wtime/pull/52)).
+
+### Testing
+
+- Add `check_cold_stub_vol_pinned` in `scripts/check_x64_opt_regressions.py`
+  covering chained identity `ColdGuardStub`, void `ColdGuardStub`, `ColdCallStub`,
+  and memory64/memory32 pure-leaf `R15` preservation under `free_r14`/`free_r13_r14`
+  ([#52](https://github.com/mewhhaha/wtime/pull/52)).
+
 ## [0.18.31] - 2026-12-22
 
 ### Fixed
