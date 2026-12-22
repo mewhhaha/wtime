@@ -1,18 +1,24 @@
 PUBLIC uint32_t wtime_aot_abi_version(void) { return 1; }
 PUBLIC int32_t wtime_aot_trap_message(uint8_t code, const char **text, size_t *len) {
-    if (!code || code > sizeof messages / sizeof *messages) return 1;
-    if (text) *text = messages[code-1];
-    if (len) *len = strlen(messages[code-1]);
+    const char *msg = trap_text(code);
+    if (!msg) return 1;
+    if (text) *text = msg;
+    if (len) *len = strlen(msg);
     return 0;
 }
 PUBLIC uint32_t wtime_aot_import_count(void) { return NIMP; }
 PUBLIC int32_t wtime_aot_import_name(uint32_t i, const char **m, size_t *ml, const char **s, size_t *sl) {
+#if NIMP
     if (i >= NIMP) return 1;
     if (m) *m = imports[i].module.text;
     if (ml) *ml = imports[i].module.len;
     if (s) *s = imports[i].field.text;
     if (sl) *sl = imports[i].field.len;
     return 0;
+#else
+    (void)i; (void)m; (void)ml; (void)s; (void)sl;
+    return 1;
+#endif
 }
 
 static int matches(Name n, const char *p, size_t len) {
@@ -116,7 +122,7 @@ static void wt_guard_install_once(void) {
 
 static uint8_t invoke(Ctx *ctx, Fn run, V *args) {
     if (!ctx->depth) ctx->floor = stack_floor();
-    if (ctx->depth > 16 || !room(ctx,0)) return 8;
+    if (ctx->depth > 16 || !room(ctx,512)) return 8;
     uint64_t prev = ctx->host_fp;
     ctx->host_fp = fp_get();
     ++ctx->depth;
@@ -147,10 +153,15 @@ static uint8_t invoke(Ctx *ctx, Fn run, V *args) {
     return code;
 }
 
+#if NM > 1
 static int writable(Ctx *ctx) {
     for (unsigned i=1;i<NM;i++) if (roles[i]==2 && ctx->mem[i].bound) return 1;
     return 0;
 }
+#else
+#define writable(ctx) (0)
+#endif
+#if NIMP
 uint8_t host_call(Ctx *ctx, uint32_t i, uint64_t token, uint64_t arg, V *out, int narrow, int parallel) {
     if (!ctx->callback || (parallel && writable(ctx))) return 19;
     Active ac = {ctx,ctx->mem[0].base};
@@ -171,6 +182,7 @@ uint8_t host_call(Ctx *ctx, uint32_t i, uint64_t token, uint64_t arg, V *out, in
     if (out) out->u = narrow ? (uint32_t)value : value;
     return 0;
 }
+#endif
 
 static size_t allocation(Ctx *ctx) {
 #ifdef WT_GUARD_ACTIVE
@@ -276,19 +288,19 @@ static int fixed(Ctx *ctx, int active, Fn fn, uint32_t arg, uint32_t *out, uint8
     return status(code,trap);
 }
 PUBLIC int32_t wtime_aot_call_allocate(Ctx *h,uint32_t a,uint32_t *out,uint8_t *t) {
-    return fixed(h,0,allocate_fn,a,out,t);
+    return fixed(h,0,WT_ALLOCATE_FN,a,out,t);
 }
 PUBLIC int32_t wtime_aot_call_reset(Ctx *h,uint32_t a,uint32_t *out,uint8_t *t) {
-    return fixed(h,0,reset_fn,a,out,t);
+    return fixed(h,0,WT_RESET_FN,a,out,t);
 }
 PUBLIC int32_t wtime_aot_call_finish_invocation(Ctx *h,uint32_t *out,uint8_t *t) {
-    return fixed(h,0,finish_fn,0,out,t);
+    return fixed(h,0,WT_FINISH_FN,0,out,t);
 }
 PUBLIC int32_t wtime_aot_active_allocate(Active *ac,uint32_t a,uint32_t *out,uint8_t *t) {
-    return fixed(active_context(ac),1,allocate_fn,a,out,t);
+    return fixed(active_context(ac),1,WT_ALLOCATE_FN,a,out,t);
 }
 PUBLIC int32_t wtime_aot_active_reset(Active *ac,uint32_t a,uint32_t *out,uint8_t *t) {
-    return fixed(active_context(ac),1,reset_fn,a,out,t);
+    return fixed(active_context(ac),1,WT_RESET_FN,a,out,t);
 }
 static void memory(Ctx *ctx, uint8_t **base, size_t *size) {
     if (base) *base=ctx ? ctx->mem[0].base : NULL;
@@ -303,6 +315,7 @@ PUBLIC void wtime_aot_active_mem_data(Active *ac,uint8_t **p,size_t *n) {
 PUBLIC int64_t wtime_aot_mem_grow(Ctx *ctx,uint64_t delta) {
     return ctx && !ctx->depth ? (int64_t)grow(ctx,delta) : -1;
 }
+#if NG_EXP
 static int get_global(Ctx *ctx,const char *p,size_t n,uint64_t *v,uint8_t *k) {
     if (!ctx) return 1;
     for (const Global *g=globals;g->name.text;g++) {
@@ -328,7 +341,19 @@ PUBLIC int32_t wtime_aot_set_global(Ctx *ctx,const char *p,size_t n,uint64_t v) 
     }
     return 1;
 }
+#else
+PUBLIC int32_t wtime_aot_get_global(Ctx *ctx,const char *p,size_t n,uint64_t *v,uint8_t *k) {
+    (void)ctx;(void)p;(void)n;(void)v;(void)k; return 1;
+}
+PUBLIC int32_t wtime_aot_active_get_global(Active *ac,const char *p,size_t n,uint64_t *v,uint8_t *k) {
+    (void)ac;(void)p;(void)n;(void)v;(void)k; return 1;
+}
+PUBLIC int32_t wtime_aot_set_global(Ctx *ctx,const char *p,size_t n,uint64_t v) {
+    (void)ctx;(void)p;(void)n;(void)v; return 1;
+}
+#endif
 
+#if NM > 1
 static int bind_view(Ctx *ctx,unsigned i,const uint8_t *p,size_t n,unsigned role,unsigned bind) {
     if (!ctx || ctx->depth || i>=NM || roles[i]!=role || (!p && n) || n>limits[i]) return 1;
     uintptr_t lo=(uintptr_t)p;
@@ -350,10 +375,17 @@ PUBLIC int32_t wtime_aot_bind_rw_memory(Ctx *h,uint32_t i,uint8_t *p,size_t n) {
 }
 PUBLIC int32_t wtime_aot_unbind_ro_memory(Ctx *h,uint32_t i) { return bind_view(h,i,NULL,0,1,0); }
 PUBLIC int32_t wtime_aot_unbind_rw_memory(Ctx *h,uint32_t i) { return bind_view(h,i,NULL,0,2,0); }
+#else
+PUBLIC int32_t wtime_aot_bind_ro_memory(Ctx *h,uint32_t i,const uint8_t *p,size_t n) { (void)h;(void)i;(void)p;(void)n; return 1; }
+PUBLIC int32_t wtime_aot_bind_rw_memory(Ctx *h,uint32_t i,uint8_t *p,size_t n) { (void)h;(void)i;(void)p;(void)n; return 1; }
+PUBLIC int32_t wtime_aot_unbind_ro_memory(Ctx *h,uint32_t i) { (void)h;(void)i; return 1; }
+PUBLIC int32_t wtime_aot_unbind_rw_memory(Ctx *h,uint32_t i) { (void)h;(void)i; return 1; }
+#endif
 
 PUBLIC int32_t wtime_aot_call_pure_worker(const Active *ac,uint32_t index,const uint64_t *args,uint64_t *out,uint8_t *trap) {
     if (!active_context(ac) || !args || writable(ac->ctx)) return status(19,trap);
     if (index>=NTABLE) return status(3,trap);
+#if NTABLE
     WT_SPEC_BARRIER();
     Slot s=slots[index];
     if (!s.width) return status(4,trap);
@@ -369,4 +401,7 @@ PUBLIC int32_t wtime_aot_call_pure_worker(const Active *ac,uint32_t index,const 
     release_context(ctx);
     if (!code && out) *out=a[0].u;
     return status(code,trap);
+#else
+    (void)out; return status(3,trap);
+#endif
 }

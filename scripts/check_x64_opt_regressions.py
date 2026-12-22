@@ -1716,6 +1716,366 @@ def check_crc32_avx2_and_leaf_traps(aot: str, conf: str, tmp: Path) -> None:
         raise AssertionError(f"leaf R14 cold-trap expected exit 59 (42+17), got {tres.returncode} stderr={tres.stderr!r}")
 
 
+def check_memory64_probe_and_r14(aot: str, conf: str, tmp: Path) -> None:
+    """Exercise memory64 probe loop unrolling, loop_tail deduplicated exit outlining,
+    IL_NOOP_GLOBAL per-region reuse, IL_BLOCK_RES void-block promotion, free_r14,
+    allow_vol_rdi_r11 + 12-byte memory.copy under 3 GP scratch regs, dom_active bounds,
+    and single-def constant local propagation."""
+    wat = """(module
+      (memory (export "memory") i64 1 2)
+      (global $sp (mut i64) (i64.const 4096))
+      (func $bump (param i64) (result i64)
+        (global.set $sp (i64.add (global.get $sp) (local.get 0)))
+        (global.get $sp))
+      (func $probe_bench (param $len i64) (param $iters i64) (result i64)
+        (local $save i64) (local $res i64) (local $i i64) (local $sum i64)
+        (local $key i64) (local $mask i64) (local $idx i64) (local $base i64)
+        (local $slot i64) (local $skey i64) (local $sprop i32) (local $lim i64)
+        ;; 1. Reuse $save across a real call (must NOT eliminate) AND a call-free region (eliminated).
+        (local.set $save (global.get $sp))
+        (drop (call $bump (i64.const 16)))
+        (global.set $sp (local.get $save))
+        ;; 2. Exercise 12-byte constant-length memory.copy with high register pressure (RDI+R11 pinned).
+        (i64.store (i64.const 0) (i64.const 0x0102030405060708))
+        (i32.store (i64.const 8) (i32.const 77))
+        (memory.copy (i64.const 128) (i64.const 0) (i64.const 12))
+        (if (i64.ne (i64.load (i64.const 128)) (i64.const 0x0102030405060708)) (then (unreachable)))
+        (if (i32.ne (i32.load (i64.const 136)) (i32.const 77)) (then (unreachable)))
+        ;; Populate a 4-slot table at offset 256: slots 0..2 occupied, slot 3 empty (-1)
+        (i64.store (i64.const 256) (i64.const 10)) (i32.store (i64.const 264) (i32.const 100))
+        (i64.store (i64.const 268) (i64.const 20)) (i32.store (i64.const 276) (i32.const 200))
+        (i64.store (i64.const 280) (i64.const 30)) (i32.store (i64.const 288) (i32.const 300))
+        (i64.store (i64.const 292) (i64.const 0))  (i32.store (i64.const 300) (i32.const -1))
+        (local.set $lim (i64.const 8))
+        (local.set $base (i64.const 256))
+        (local.set $i (i64.const 0))
+        (local.set $sum (i64.const 0))
+        (block $outer_done
+          (loop $outer
+            (br_if $outer_done (i64.ge_s (local.get $i) (local.get $iters)))
+            (local.set $key (i64.mul (i64.add (i64.rem_s (local.get $i) (i64.const 4)) (i64.const 1)) (i64.const 10)))
+            (block $get_done
+              (local.set $save (global.get $sp))
+              (block $non_empty
+                (br_if $non_empty (i64.ne (local.get $len) (i64.const 0)))
+                (local.set $res (i64.const -1))
+                (global.set $sp (local.get $save))
+                (br $get_done))
+              (local.set $mask (i64.sub (local.get $len) (i64.const 1)))
+              (local.set $idx (i64.and (local.get $i) (local.get $mask)))
+              (loop $probe
+                (local.set $slot (i64.add (local.get $base) (i64.mul (local.get $idx) (i64.const 12))))
+                (local.set $skey (i64.load (local.get $slot)))
+                (local.set $sprop (i32.load offset=8 (local.get $slot)))
+                (block $not_empty
+                  (br_if $not_empty (i32.ge_s (local.get $sprop) (i32.const 0)))
+                  (local.set $res (i64.const -1))
+                  (global.set $sp (local.get $save))
+                  (br $get_done))
+                (block $not_hit
+                  (br_if $not_hit (i64.ne (local.get $skey) (local.get $key)))
+                  (local.set $res (i64.extend_i32_s (local.get $sprop)))
+                  (global.set $sp (local.get $save))
+                  (br $get_done))
+                (local.set $idx (i64.and (i64.add (local.get $idx) (i64.const 1)) (local.get $mask)))
+                (br $probe))
+              (unreachable))
+            (local.set $sum (i64.add (local.get $sum) (local.get $res)))
+            (local.set $i (i64.add (local.get $i) (i64.const 1)))
+            (br $outer)))
+        ;; Verify $sp was restored to 4096 and $lim constant survived.
+        (if (i64.ne (global.get $sp) (i64.const 4096)) (then (unreachable)))
+        (i64.add (local.get $sum) (local.get $lim)))
+      (func (export "_start")
+        ;; iters=8, keys=[10,20,30,40,10,20,30,40] -> res=[100,200,300,-1,100,200,300,-1] -> sum=1198 + lim(8) = 1206
+        (if (i64.ne (call $probe_bench (i64.const 4) (i64.const 8)) (i64.const 1206)) (then (unreachable)))
+        ;; empty len=0 -> 3 * -1 + 8 = 5
+        (if (i64.ne (call $probe_bench (i64.const 0) (i64.const 3)) (i64.const 5)) (then (unreachable)))))"""
+    wasm = encode(conf, tmp, "memory64-probe-r14", wat)
+    for extra, tag in (([], "elf"), (["--baseline"], "base")):
+        exe = tmp / f"memory64-probe-r14-{tag}.elf"
+        run([aot, str(wasm), "--backend", "x64", *extra, "-o", str(exe)])
+        run([str(exe)])
+
+
+def check_min_len_and_ror_peephole(aot: str, conf: str, tmp: Path) -> None:
+    """Verify scoped min_len dominating slice-bounds elimination (pass, short trap, post-mutation invalidation) and stack-resident 0x42+0xA7 ror peephole."""
+    # 1. Valid pass + stack-resident 0x42+0xA7 ror peephole (20 locals force spills into gp_cache).
+    wat_ok = """(module
+      (memory (export "memory") i64 1)
+      (func $sum_checked (param $ptr i64) (param $len i64) (result i32)
+        (local $s i32)
+        (if (i64.ge_u (i64.const 0) (local.get $len)) (then (unreachable)))
+        (local.set $s (i32.load8_u (local.get $ptr)))
+        (if (i64.ge_u (i64.const 63) (local.get $len)) (then (unreachable)))
+        (local.set $s (i32.add (local.get $s) (i32.load8_u (i64.add (local.get $ptr) (i64.const 63)))))
+        ;; Dominated checks on 1, 15, 62 must be folded away cleanly.
+        (if (i64.ge_u (i64.const 1) (local.get $len)) (then (unreachable)))
+        (local.set $s (i32.add (local.get $s) (i32.load8_u (i64.add (local.get $ptr) (i64.const 1)))))
+        (if (i64.le_u (local.get $len) (i64.const 15)) (then (unreachable)))
+        (local.set $s (i32.add (local.get $s) (i32.load8_u (i64.add (local.get $ptr) (i64.const 15)))))
+        (if (i64.lt_u (local.get $len) (i64.const 63)) (then (unreachable)))
+        (local.set $s (i32.add (local.get $s) (i32.load8_u (i64.add (local.get $ptr) (i64.const 62)))))
+        (local.get $s))
+      (func $sigma_stack (param $x i32) (param $y i32) (result i32)
+        (local $l0 i32) (local $l1 i32) (local $l2 i32) (local $l3 i32)
+        (local $l4 i32) (local $l5 i32) (local $l6 i32) (local $l7 i32)
+        (local $l8 i32) (local $l9 i32) (local $l10 i32) (local $l11 i32)
+        (local $l12 i32) (local $l13 i32) (local $l14 i32) (local $l15 i32)
+        (local $acc i32) (local $i i32)
+        (local.set $l0 (local.get $x)) (local.set $l1 (i32.add (local.get $x) (i32.const 1)))
+        (local.set $l2 (i32.add (local.get $x) (i32.const 2))) (local.set $l3 (i32.add (local.get $x) (i32.const 3)))
+        (local.set $l4 (i32.add (local.get $x) (i32.const 4))) (local.set $l5 (i32.add (local.get $x) (i32.const 5)))
+        (local.set $l6 (i32.add (local.get $x) (i32.const 6))) (local.set $l7 (i32.add (local.get $x) (i32.const 7)))
+        (local.set $l8 (i32.add (local.get $x) (i32.const 8))) (local.set $l9 (i32.add (local.get $x) (i32.const 9)))
+        (local.set $l10 (i32.add (local.get $x) (i32.const 10))) (local.set $l11 (i32.add (local.get $x) (i32.const 11)))
+        (local.set $l12 (i32.add (local.get $x) (i32.const 12))) (local.set $l13 (i32.add (local.get $x) (i32.const 13)))
+        (local.set $l14 (i32.add (local.get $x) (i32.const 14))) (local.set $l15 (local.get $y))
+        (block $done (loop $lp
+          (br_if $done (i32.ge_u (local.get $i) (i32.const 4)))
+          ;; Three consecutive Goose-style (i64.const; i32.wrap_i64) rotates on stack-resident $l15:
+          ;; must NOT clobber gp_cache[$l15]!
+          (local.set $acc (i32.xor (local.get $acc)
+            (i32.xor
+              (i32.xor
+                (i32.or (i32.shr_u (local.get $l15) (i32.wrap_i64 (i64.const 2)))
+                        (i32.shl (local.get $l15) (i32.wrap_i64 (i64.const 30))))
+                (i32.or (i32.shr_u (local.get $l15) (i32.wrap_i64 (i64.const 13)))
+                        (i32.shl (local.get $l15) (i32.wrap_i64 (i64.const 19)))))
+              (i32.or (i32.shr_u (local.get $l15) (i32.wrap_i64 (i64.const 22)))
+                      (i32.shl (local.get $l15) (i32.wrap_i64 (i64.const 10)))))))
+          (local.set $l15 (i32.add (local.get $l15)
+            (i32.add (local.get $l0) (i32.add (local.get $l1) (i32.add (local.get $l2)
+              (i32.add (local.get $l3) (i32.add (local.get $l4) (i32.add (local.get $l5)
+                (i32.add (local.get $l6) (i32.add (local.get $l7) (i32.add (local.get $l8)
+                  (i32.add (local.get $l9) (i32.add (local.get $l10) (i32.add (local.get $l11)
+                    (i32.add (local.get $l12) (i32.add (local.get $l13) (local.get $l14)))))))))))))))))
+          (local.set $i (i32.add (local.get $i) (i32.const 1)))
+          (br $lp)))
+        (i32.add (local.get $acc) (local.get $l15)))
+      (func (export "_start")
+        (i32.store8 (i64.const 0) (i32.const 10))
+        (i32.store8 (i64.const 1) (i32.const 20))
+        (i32.store8 (i64.const 15) (i32.const 30))
+        (i32.store8 (i64.const 62) (i32.const 40))
+        (i32.store8 (i64.const 63) (i32.const 50))
+        (if (i32.ne (call $sum_checked (i64.const 0) (i64.const 64)) (i32.const 150)) (then (unreachable)))
+        ;; Exact reference value for sigma_stack(7, 0x6a09e667)
+        (if (i32.ne (call $sigma_stack (i32.const 7) (i32.const 0x6a09e667)) (i32.const 0x69977199)) (then (unreachable)))))"""
+    # Compute reference sigma_stack(7, 0x6a09e667) in Python to keep the expected constant self-evident.
+    def ror32(v: int, n: int) -> int:
+        return ((v >> n) | ((v << (32 - n)) & 0xFFFFFFFF)) & 0xFFFFFFFF
+    x, l15, acc = 7, 0x6A09E667, 0
+    step_sum = sum((x + k) & 0xFFFFFFFF for k in range(15)) & 0xFFFFFFFF
+    for _ in range(4):
+        acc = (acc ^ (ror32(l15, 2) ^ ror32(l15, 13) ^ ror32(l15, 22))) & 0xFFFFFFFF
+        l15 = (l15 + step_sum) & 0xFFFFFFFF
+    exp_sigma = (acc + l15) & 0xFFFFFFFF
+    wat_ok = wat_ok.replace("0x69977199", f"0x{exp_sigma:08x}")
+    wasm_ok = encode(conf, tmp, "minlen-ror-ok", wat_ok)
+    for extra, tag in (([], "opt"), (["--target-cpu", "x86-64-v2"], "v2"), (["--baseline"], "base")):
+        exe = tmp / f"minlen-ror-ok-{tag}.elf"
+        run([aot, str(wasm_ok), "--backend", "x64", *extra, "-o", str(exe)])
+        run([str(exe)])
+
+    # 2. Mutating $len after a dominating check must invalidate min_len so the later check traps!
+    wat_trap = """(module
+      (memory (export "memory") i64 1)
+      (func $mut_trap (param $len i64) (result i32)
+        (if (i64.ge_u (i64.const 63) (local.get $len)) (then (unreachable)))
+        (local.set $len (i64.const 10))
+        (if (i64.ge_u (i64.const 15) (local.get $len)) (then (unreachable)))
+        (i32.const 1))
+      (func (export "_start")
+        (drop (call $mut_trap (i64.const 64)))))"""
+    wasm_trap = encode(conf, tmp, "minlen-mut-trap", wat_trap)
+    exe_trap = tmp / "minlen-mut-trap.elf"
+    run([aot, str(wasm_trap), "--backend", "x64", "-o", str(exe_trap)])
+    res = subprocess.run([str(exe_trap)], capture_output=True)
+    assert res.returncode != 0, "expected min_len invalidation after local.set $len to trap"
+
+
+def check_copy_root_and_dom_cmp(aot: str, conf: str, cli: str, tmp: Path) -> None:
+    """Verify immutable single-def copy roots and scoped dominated comparison elimination."""
+    wat = r"""(module
+      (func $mod_idx (param $i i32) (param $n i32) (result i32)
+        (if (i32.ge_u (local.get $i) (local.get $n)) (then (return (i32.const 0))))
+        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        (if (i32.ge_u (local.get $i) (local.get $n)) (then (unreachable)))
+        (local.get $i))
+      (func $mod_bound (param $i i32) (param $n i32) (result i32)
+        (if (i32.ge_u (local.get $i) (local.get $n)) (then (return (i32.const 0))))
+        (local.set $n (i32.sub (local.get $n) (i32.const 1)))
+        (if (i32.ge_u (local.get $i) (local.get $n)) (then (unreachable)))
+        (local.get $i))
+      (func $non_exit_if (param $i i32) (param $n i32) (result i32)
+        (local $d i32)
+        (if (i32.ge_u (local.get $i) (local.get $n)) (then (local.set $d (i32.const 1))))
+        (if (i32.ge_u (local.get $i) (local.get $n)) (then (unreachable)))
+        (local.get $i))
+      (func $inner_br_to_if_end (param $i i32) (param $n i32) (result i32)
+        (if (i32.ge_u (local.get $i) (local.get $n))
+          (then (block (br 1)) (return (i32.const 0))))
+        (if (i32.ge_u (local.get $i) (local.get $n)) (then (unreachable)))
+        (local.get $i))
+      (func $else_mod (param $i i32) (param $n i32) (result i32)
+        (if (i32.ge_u (local.get $i) (local.get $n))
+          (then (return (i32.const 0)))
+          (else (local.set $i (i32.add (local.get $i) (i32.const 1)))))
+        (if (i32.ge_u (local.get $i) (local.get $n)) (then (unreachable)))
+        (local.get $i))
+      (func $loop_mod_copy (param $i i32) (param $n i32) (result i32)
+        (local $src i32) (local $dst i32) (local $k i32)
+        (loop $L
+          (local.set $src (i32.add (local.get $n) (local.get $k)))
+          (if (i32.eqz (local.get $k)) (then (local.set $dst (local.get $src))))
+          (local.set $k (i32.add (local.get $k) (i32.const 1)))
+          (br_if $L (i32.lt_u (local.get $k) (i32.const 2))))
+        (if (i32.ge_u (local.get $i) (local.get $src)) (then (return (i32.const 0))))
+        (if (i32.ge_u (local.get $i) (local.get $dst)) (then (unreachable)))
+        (local.get $i))
+      (func $cond_init_copy (param $i i32) (param $n i32) (result i32)
+        (local $dst i32)
+        (if (i32.gt_u (local.get $n) (i32.const 10)) (then (local.set $dst (local.get $n))))
+        (if (i32.ge_u (local.get $i) (local.get $n)) (then (return (i32.const 0))))
+        (if (i32.ge_u (local.get $i) (local.get $dst)) (then (unreachable)))
+        (local.get $i))
+      (func $dead_copy_def (param $i i32) (param $n i32) (result i32)
+        (local $dst i32)
+        (block (br 0) (local.set $dst (local.get $n)))
+        (if (i32.ge_u (local.get $i) (local.get $n)) (then (return (i32.const 0))))
+        (if (i32.ge_u (local.get $i) (local.get $dst)) (then (unreachable)))
+        (local.get $i))
+      (func $signed_vs_unsigned (param $i i32) (param $n i32) (result i32)
+        (if (i32.ge_s (local.get $i) (local.get $n)) (then (return (i32.const 0))))
+        (if (i32.ge_u (local.get $i) (local.get $n)) (then (unreachable)))
+        (local.get $i))
+      (func $unsigned_vs_signed (param $i i32) (param $n i32) (result i32)
+        (if (i32.ge_u (local.get $i) (local.get $n)) (then (return (i32.const 0))))
+        (if (i32.ge_s (local.get $i) (local.get $n)) (then (unreachable)))
+        (local.get $i))
+      (func $pos_chain (param $i i32) (param $n i32) (result i32)
+        (local $c1 i32) (local $c2 i32)
+        (block (block (local.set $c1 (local.get $n)) (br 1)))
+        (local.set $c2 (local.get $c1))
+        (if (i32.ge_u (local.get $i) (local.get $n)) (then (return (i32.const 99))))
+        (if (i32.ge_u (local.get $i) (local.get $c2)) (then (unreachable)))
+        (if (i32.le_u (local.get $c2) (local.get $i)) (then (unreachable)))
+        (local.get $i))
+      (func $pos_eqz_zero (param $n i32) (param $unused i32) (result i32)
+        (if (i32.eqz (local.get $n)) (then (return (i32.const 99))))
+        (if (i32.ge_u (i32.const 0) (local.get $n)) (then (unreachable)))
+        (local.get $n))
+      (func $pos_dup_trap (param $i i32) (param $n i32) (result i32)
+        (if (i32.ge_u (local.get $i) (local.get $n)) (then (unreachable)))
+        (if (i32.ge_u (local.get $i) (local.get $n)) (then (unreachable)))
+        (local.get $i))
+      (func $else_restores (param $i i32) (param $n i32) (result i32)
+        (if (i32.ge_u (local.get $i) (local.get $n))
+          (then (local.set $i (i32.const 0)) (return (i32.const 55)))
+          (else (if (i32.ge_u (local.get $i) (local.get $n)) (then (unreachable)))))
+        (local.get $i))
+      (func $pos_br_if (param $i i32) (param $n i32) (result i32)
+        (block $done
+          (br_if $done (i32.ge_u (local.get $i) (local.get $n)))
+          (if (i32.ge_u (local.get $i) (local.get $n)) (then (unreachable)))
+          (return (local.get $i)))
+        (i32.const 77))
+      (func $block_eqz_br_if_no_leak (param $flag i32) (param $x i32) (result i32)
+        (local $acc i32)
+        (block $b1
+          (br_if $b1 (i32.eqz (local.get $flag)))
+          (local.set $acc (i32.add (local.get $x) (i32.const 10))))
+        (block $b2
+          (block $b3
+            (br_if $b3 (i32.eqz (local.get $flag)))
+            (return (i32.add (local.get $acc) (i32.const 100))))
+          (return (i32.add (local.get $acc) (i32.const 200))))
+        (i32.const 0))
+      (func $nested_block_outer_br_if_no_leak (param $flag i32) (param $x i32) (result i32)
+        (block $outer
+          (block $inner
+            (br_if $outer (local.get $flag)))
+          (if (i32.ge_u (local.get $x) (i32.const 5)) (then (unreachable))))
+        (if (i32.ge_u (local.get $x) (i32.const 5)) (then (return (i32.const 88))))
+        (local.get $x))
+    """
+    names = [
+        "mod_idx", "mod_bound", "non_exit_if", "inner_br_to_if_end", "else_mod",
+        "loop_mod_copy", "cond_init_copy", "dead_copy_def",
+        "signed_vs_unsigned", "unsigned_vs_signed",
+        "pos_chain", "pos_eqz_zero", "pos_dup_trap", "else_restores", "pos_br_if",
+        "block_eqz_br_if_no_leak", "nested_block_outer_br_if_no_leak",
+    ]
+    for name in names:
+        wat += f"""
+      (func (export "{name}") (param $p i32) (result i32)
+        (call ${name}
+          (i32.shr_s (i32.shl (i32.and (local.get $p) (i32.const 255)) (i32.const 24)) (i32.const 24))
+          (i32.shr_s (i32.shl (i32.and (i32.shr_u (local.get $p) (i32.const 8)) (i32.const 255)) (i32.const 24)) (i32.const 24))))
+    """
+    wat += ")\n"
+    wasm = encode(conf, tmp, "copy_dom_cmp", wat)
+    so = tmp / "copy_dom_cmp.so"
+    run([aot, str(wasm), "--backend", "x64", "--cdylib", "-o", str(so)])
+    cases = [
+        ("mod_idx", [(0, 2), (1, 2), (2, 2), (0, 0)]),
+        ("mod_bound", [(0, 2), (1, 2), (2, 2), (0, 1)]),
+        ("non_exit_if", [(0, 2), (2, 2), (3, 2)]),
+        ("inner_br_to_if_end", [(0, 2), (2, 2), (3, 2)]),
+        ("else_mod", [(0, 2), (1, 2), (2, 2)]),
+        ("loop_mod_copy", [(0, 2), (1, 2), (2, 2), (3, 2)]),
+        ("cond_init_copy", [(0, 5), (0, 11), (5, 11), (11, 11)]),
+        ("dead_copy_def", [(0, 5), (5, 5)]),
+        ("signed_vs_unsigned", [(-1, 5), (0, 5), (5, 5), (1, -1)]),
+        ("unsigned_vs_signed", [(1, -1), (0, 5), (-1, 5), (5, 5)]),
+        ("pos_chain", [(0, 5), (4, 5), (5, 5), (0, 0)]),
+        ("pos_eqz_zero", [(0, 0), (1, 0), (5, 0)]),
+        ("pos_dup_trap", [(0, 5), (5, 5), (0, 0)]),
+        ("else_restores", [(0, 5), (4, 5), (5, 5)]),
+        ("pos_br_if", [(0, 5), (4, 5), (5, 5), (0, 0)]),
+        ("block_eqz_br_if_no_leak", [(0, 3), (1, 3), (0, 0), (2, 5)]),
+        ("nested_block_outer_br_if_no_leak", [(1, 7), (1, 2), (0, 2), (0, 7)]),
+    ]
+    for fn, pairs in cases:
+        for a, b in pairs:
+            packed = (a & 0xFF) | ((b & 0xFF) << 8)
+            st, got = call_cdylib_i32(so, fn, packed)
+            interp = subprocess.run([cli, "run", str(wasm), fn, f"i32:{packed}"], capture_output=True, text=True)
+            if interp.returncode != 0:
+                assert st != 0, f"{fn}({a},{b}) should trap but returned {got}"
+            else:
+                want = int(interp.stdout.strip().split("(")[1].rstrip(")"))
+                assert st == 0 and got == want, f"{fn}({a},{b}): got {(st, got)} want {(0, want)}"
+
+    # Verify redundant dominated checks through a 2-hop copy chain are actually removed in x64 code.
+    base_wat = r"""(module
+      (func (export "run") (param $n i32) (result i32)
+        (local $c1 i32) (local $c2 i32) (local $i i32) (local $s i32)
+        (block (block (local.set $c1 (local.get $n)) (br 1)))
+        (local.set $c2 (local.get $c1))
+        (block $out
+          (loop $L
+            (if (i32.ge_u (local.get $i) (local.get $n)) (then (br $out)))
+            EXTRA
+            (local.set $s (i32.add (local.get $s) (local.get $i)))
+            (local.set $i (i32.add (local.get $i) (i32.const 1)))
+            (br $L)))
+        (local.get $s)))"""
+    w_clean = encode(conf, tmp, "dom_clean", base_wat.replace("EXTRA", ""))
+    w_extra = encode(conf, tmp, "dom_extra", base_wat.replace(
+        "EXTRA", "(if (i32.ge_u (local.get $i) (local.get $c2)) (then (unreachable)))"))
+    so_clean = tmp / "dom_clean.so"
+    so_extra = tmp / "dom_extra.so"
+    run([aot, str(w_clean), "--backend", "x64", "--cdylib", "-o", str(so_clean)])
+    run([aot, str(w_extra), "--backend", "x64", "--cdylib", "-o", str(so_extra)])
+    cmp_clean = sum(1 for l in run(["objdump", "-d", "--no-show-raw-insn", str(so_clean)]).stdout.splitlines() if "\tcmp " in l)
+    cmp_extra = sum(1 for l in run(["objdump", "-d", "--no-show-raw-insn", str(so_extra)]).stdout.splitlines() if "\tcmp " in l)
+    assert cmp_extra == cmp_clean, f"expected dominated copy-chain check to be eliminated: clean={cmp_clean}, extra={cmp_extra}"
+    st, val = call_cdylib_i32(so_extra, "run", 10)
+    assert st == 0 and val == 45, (st, val)
+
+
 def main() -> int:
     build_dir = ROOT / "build"
     if len(sys.argv) > 1:
@@ -1727,6 +2087,9 @@ def main() -> int:
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
         check_crc32_avx2_and_leaf_traps(aot, conf, tmp)
+        check_memory64_probe_and_r14(aot, conf, tmp)
+        check_min_len_and_ror_peephole(aot, conf, tmp)
+        check_copy_root_and_dom_cmp(aot, conf, cli, tmp)
         check_bb_only_self_assign(aot, conf, wgoose, tmp)
         check_ubound_sib_movzx_and_vpair(aot, conf, tmp)
         check_scalar_fp_and_sse2_fill(aot, conf, tmp)
@@ -1744,7 +2107,7 @@ def main() -> int:
         check_byte_filter_fused(aot, conf, cli, tmp)
         check_gemm_and_heap(aot, conf, cli, tmp)
         check_ecs_and_dce_and_compress(aot, conf, cli, tmp)
-    print("x64 opt regressions passed (bb_only_self_assign, ubound_sib_movzx_vpair, scalar_fp, sse2_fill, baseline_vreg, named calls, shared lookups, backward copies, compact initializers, switches, byte_hash, word_hash, fused_filter, gemm, heapsort, ecs, dce, compressed_elf)")
+    print("x64 opt regressions passed (crc32_avx2_leaf_traps, memory64_probe_r14, min_len_ror, copy_root_dom_cmp, bb_only_self_assign, ubound_sib_movzx_vpair, scalar_fp, sse2_fill, baseline_vreg, named calls, shared lookups, backward copies, compact initializers, switches, byte_hash, word_hash, fused_filter, gemm, heapsort, ecs, dce, compressed_elf)")
     return 0
 
 

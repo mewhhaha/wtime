@@ -10,6 +10,7 @@ let DESKTOP = false;
 let NATIVE_HOST = true;
 
 extern fn host_cpu_mask() -> i64 = "wt_store_cpu";
+extern fn sha256_blocks_native(state: u8[:], src: const u8[:]) -> i64 = "wt_sha256_blocks";
 extern fn aot_read_native(path: const u8[:], meta: u8[:], limit: i64, out: u8[>..]&) -> i64 = "wt_aot_read";
 extern fn aot_write_native(path: const u8[:], data: const u8[:]) -> i64 = "wt_aot_write";
 extern fn aot_cache_dir_native(path: const u8[:], out: u8[>..]&, info: u8[:]) -> i64 = "wt_aot_cache_dir";
@@ -17,6 +18,10 @@ extern fn aot_cache_hit_native(dir: const u8[:], key: const u8[:], name: const u
                                sha: u8[>..]&, art: u8[>..]&) -> i64 = "wt_aot_cache_hit";
 extern fn aot_cache_publish_native(dir: const u8[:], out: u8[>..]&, info: u8[:], name: const u8[:],
                                    art: const u8[:], sha: const u8[:]) -> i64 = "wt_aot_cache_publish";
+
+fn host_sha256_blocks(state: u8[:], src: const u8[:]) -> bool {
+    return sha256_blocks_native(state, src) == 1;
+}
 
 fn list_names(path: const u8[:], out: u8[>..]&) -> bool {
     if !list_dir(path,out) { return false; }
@@ -100,8 +105,8 @@ fn cache_result(rc: i64, path: const u8[:], resolved: const u8[:], info: const u
 }
 
 fn read_cache_entry(dir: const u8[:], key: const u8[:], name: const u8[:],
-                    sha: u8[>..]&, art: u8[>..]&) -> bool {
-    return aot_cache_hit_native(dir, key, name, sha, art) == 1;
+                    sha: u8[>..]&, art: u8[>..]&) -> i64 {
+    return aot_cache_hit_native(dir, key, name, sha, art);
 }
 
 fn publish_cache_entry(dir: const u8[:], key: const u8[:], name: const u8[:],

@@ -129,8 +129,13 @@ static inline float wt_f32_bits(uint32_t x) { float v; memcpy(&v,&x,4); return v
 static inline double wt_f64_bits(uint64_t x) { double v; memcpy(&v,&x,8); return v; }
 // Materialize the result of each distinct Wasm operation even when a
 // client compiles without -ffp-contract=off.
+#if defined(WT_FP_CONTRACT_OFF)
+static inline uint32_t bits32(float v) { uint32_t x; memcpy(&x,&v,4); return x; }
+static inline uint64_t bits64(double v) { uint64_t x; memcpy(&x,&v,8); return x; }
+#else
 static inline uint32_t bits32(float v) { volatile float t=v; float r=t; uint32_t x; memcpy(&x,&r,4); return x; }
 static inline uint64_t bits64(double v) { volatile double t=v; double r=t; uint64_t x; memcpy(&x,&r,8); return x; }
+#endif
 
 static inline float wt_f32_min(float a, float b) {
     if (isnan(a) || isnan(b)) return wt_f32_bits(0x7fc00000u);

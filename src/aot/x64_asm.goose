@@ -56,6 +56,16 @@ root struct X64ParallelBlobs {
     canon: i32[>..] = [],
 }
 
+struct X64CmpFact {
+    lhs: u32 = 0,
+    rhs: u32 = 0,
+    imm: u64 = 0,
+    cc: u8 = 0,
+    w64: bool = false,
+    rhs_imm: bool = false,
+    active: bool = false,
+}
+
 struct X64Block {
     opcode: u16 = 0,
     start_lbl: i64 = 0,
@@ -68,9 +78,13 @@ struct X64Block {
     res_mode: u8 = 0, // 0=stack [RSP], 1=scalar in RAX, 2=v128 in XMM0
     has_else_cache: bool = false,
     restore_end_cache: bool = false,
+    if_exits_always: bool = false,
+    has_if_cmp: bool = false,
+    if_cmp: X64CmpFact = X64CmpFact {},
     else_gpc: i32[5] = [-1, -1, -1, -1, -1],
     else_vc: i32[4] = [-1, -1, -1, -1],
     is_cold_outlined: bool = false,
+    is_loop_tail: bool = false,
     cold_terminates: bool = false,
     cold_saved_relax: bool = false,
     cold_saved_first_lbl: i64 = 0,
@@ -88,6 +102,13 @@ struct X64Block {
     cold_vp_hi_reg: u8 = 0,
     cold_vp_hi_imm: u64 = 0,
     is_switch_case: bool = false,
+    kept_len: u8 = 0,
+    kept_kind: u8[2] = [0, 0],
+    kept_loc: u32[2] = [0, 0],
+    kept_imm: u64[2] = [0, 0],
+    kept_is64: bool[2] = [false, false],
+    is_noop_block: bool = false,
+    dom_active: bool = false,
 }
 
 struct X64Traps {
@@ -177,6 +198,7 @@ root struct X64Asm {
     rx_island_pos: i64 = -1,
     branches: X64Branch[>..] = [],
     rx_prefix: i64[>..] = [],
+    rx_fwd: i64[>..] = [],
     last_push_end: i64 = -1,
     last_push_len: u8 = 0,
     last_push_reg: u8 = 0,
@@ -200,12 +222,23 @@ root struct X64Asm {
     static_table0: bool = false,
     static_table0_slots: i32[>..] = [],
     free_r13_r14: bool = false,
+    free_r14: bool = false,
+    import_ref_state: u8 = 0, // 0=unknown, 1=false, 2=true
     cold_outlining: bool = false,
     cold_depth: i32 = 0,
     cold_code: u8[>..] = [],
     cold_fixups: X64Fixup[>..] = [],
     cold_lbl_ids: i64[>..] = [],
     cold_lbl_offs: i64[>..] = [],
+    ltail_owner: i64 = -1,
+    ltail_code: u8[>..] = [],
+    ltail_fixups: X64Fixup[>..] = [],
+    ltail_lbl_ids: i64[>..] = [],
+    ltail_lbl_offs: i64[>..] = [],
+    ltail_stub_off: i64[>..] = [],
+    ltail_stub_len: i64[>..] = [],
+    ltail_stub_fx0: i64[>..] = [],
+    ltail_stub_fxn: i64[>..] = [],
     always_throws: bool[>..] = [],
     f64_ro_vals: u64[>..] = [],
     f64_ro_offs: i64[>..] = [],
@@ -1391,6 +1424,134 @@ fn x64_flush_cold(a: X64Asm&) {
     a.cold_lbl_offs.clear();
 }
 
+fn x64_splice_to_loop_tail(a: X64Asm&, entry_lbl: i64, c0: i64, fx0: i64, lbl0: i64, saved_first_lbl: i64, saved_relax: bool) {
+    let c1 = a.code.len;
+    let slen = c1 - c0;
+    var has_inner_lbl = false;
+    for l in lbl0..a.labels.len {
+        let lp = a.labels[l];
+        if lp >= c0 && lp <= c1 { has_inner_lbl = true; break; }
+    }
+    var stub_fx: X64Fixup[>..] = [];
+    for fi in fx0..a.fixups.len {
+        var fx = a.fixups[fi];
+        if fx.pos >= c0 && fx.pos <= c1 {
+            if saved_relax && fx.kind == 0 && fx.label >= saved_first_lbl && fx.pos > c0 && a.code[fx.pos - 1] == 0xE9 {
+                fx.kind = 7;
+            }
+            fx.pos = fx.pos - c0;
+            stub_fx.push(fx);
+        }
+    }
+    if !has_inner_lbl && entry_lbl >= 0 && slen > 0 {
+        for si in 0..a.ltail_stub_off.len {
+            if a.ltail_stub_len[si] != slen || a.ltail_stub_fxn[si] != stub_fx.len { continue; }
+            let boff = a.ltail_stub_off[si];
+            var eq = true;
+            for bi in 0..slen {
+                if a.ltail_code[boff + bi] != a.code[c0 + bi] { eq = false; break; }
+            }
+            if !eq { continue; }
+            let bfx0 = a.ltail_stub_fx0[si];
+            for fxi in 0..stub_fx.len {
+                let f1 = a.ltail_fixups[bfx0 + fxi];
+                let f2 = stub_fx[fxi];
+                if f1.pos - boff != f2.pos || f1.label != f2.label || f1.kind != f2.kind {
+                    eq = false; break;
+                }
+            }
+            if eq {
+                a.ltail_lbl_ids.push(entry_lbl);
+                a.ltail_lbl_offs.push(boff);
+                a.labels[entry_lbl] = -1;
+                a.code.resize(c0, 0);
+                a.fixups.resize(fx0, X64Fixup {});
+                a.last_push_end = -1;
+                a.last_label_end = -1;
+                return;
+            }
+        }
+    }
+    let base = a.ltail_code.len;
+    let fx_base = a.ltail_fixups.len;
+    if entry_lbl >= 0 {
+        a.ltail_lbl_ids.push(entry_lbl);
+        a.ltail_lbl_offs.push(base);
+        a.labels[entry_lbl] = -1;
+    }
+    if slen > 0 {
+        a.ltail_code.append(a.code[c0..c1]);
+    }
+    if has_inner_lbl {
+        for l in lbl0..a.labels.len {
+            let lp = a.labels[l];
+            if lp >= c0 && lp <= c1 {
+                a.ltail_lbl_ids.push(l);
+                a.ltail_lbl_offs.push(base + (lp - c0));
+                a.labels[l] = -1;
+            }
+        }
+    }
+    for fx in stub_fx {
+        var nfx = fx;
+        nfx.pos = base + fx.pos;
+        a.ltail_fixups.push(nfx);
+    }
+    if !has_inner_lbl && entry_lbl >= 0 && slen > 0 {
+        a.ltail_stub_off.push(base);
+        a.ltail_stub_len.push(slen);
+        a.ltail_stub_fx0.push(fx_base);
+        a.ltail_stub_fxn.push(stub_fx.len);
+    }
+    a.code.resize(c0, 0);
+    a.fixups.resize(fx0, X64Fixup {});
+    a.last_push_end = -1;
+    a.last_label_end = -1;
+}
+
+fn x64_flush_loop_tail(a: X64Asm&, next_lbl: i64 = -1) {
+    if a.ltail_code.len == 0 && a.ltail_lbl_ids.len == 0 {
+        a.ltail_owner = -1;
+        return;
+    }
+    if next_lbl >= 0 && a.ltail_code.len >= 5 && a.ltail_fixups.len > 0 {
+        let last_fx = a.ltail_fixups[a.ltail_fixups.len - 1];
+        if last_fx.label == next_lbl && last_fx.pos == a.ltail_code.len - 4
+            && a.ltail_code[a.ltail_code.len - 5] == 0xE9
+            && (last_fx.kind == 0 || last_fx.kind == 7) {
+            var lbl_ok = true;
+            for off in a.ltail_lbl_offs {
+                if off > a.ltail_code.len - 5 { lbl_ok = false; break; }
+            }
+            if lbl_ok {
+                let _ = a.ltail_fixups.pop();
+                a.ltail_code.resize(a.ltail_code.len - 5, 0);
+            }
+        }
+    }
+    let base = a.code.len;
+    a.code.append(a.ltail_code);
+    for i in 0..a.ltail_lbl_ids.len {
+        a.labels[a.ltail_lbl_ids[i]] = base + a.ltail_lbl_offs[i];
+    }
+    for i in 0..a.ltail_fixups.len {
+        var fx = a.ltail_fixups[i];
+        fx.pos += base;
+        a.fixups.push(fx);
+    }
+    a.ltail_code.clear();
+    a.ltail_fixups.clear();
+    a.ltail_lbl_ids.clear();
+    a.ltail_lbl_offs.clear();
+    a.ltail_stub_off.clear();
+    a.ltail_stub_len.clear();
+    a.ltail_stub_fx0.clear();
+    a.ltail_stub_fxn.clear();
+    a.ltail_owner = -1;
+    a.last_push_end = -1;
+    a.last_label_end = -1;
+}
+
 fn x64_relax_branches(a: X64Asm&, code_start: i64, fixup_start: i64, lbl_start: i64) {
     a.last_push_end = -1;
     let code_end = a.code.len;
@@ -1398,8 +1559,8 @@ fn x64_relax_branches(a: X64Asm&, code_start: i64, fixup_start: i64, lbl_start: 
     // Jump-threading: redirect local jcc/jmp fixups targeting a bare `jmp rel32` to its final local target.
     let n_lbls = a.labels.len - lbl_start;
     if n_lbls > 0 && fx_end > fixup_start {
-        var fwd: i64[>..] = [];
-        fwd.resize(n_lbls, -1);
+        a.rx_fwd.clear();
+        a.rx_fwd.resize(n_lbls, -1);
         for l in lbl_start..a.labels.len {
             let pos = a.labels[l];
             if pos < code_start || pos + 5 > code_end || a.code[pos] != 0xE9 { continue; }
@@ -1415,7 +1576,7 @@ fn x64_relax_branches(a: X64Asm&, code_start: i64, fixup_start: i64, lbl_start: 
                 if (fj.kind == 0 || fj.kind == 7) && fj.label >= lbl_start && fj.label != l {
                     let tpos = a.labels[fj.label];
                     if tpos >= code_start && tpos <= code_end {
-                        fwd[l - lbl_start] = fj.label;
+                        a.rx_fwd[l - lbl_start] = fj.label;
                     }
                 }
             }
@@ -1426,7 +1587,7 @@ fn x64_relax_branches(a: X64Asm&, code_start: i64, fixup_start: i64, lbl_start: 
             var cur = a.fixups[fi].label;
             for _ in 0..4 {
                 if cur < lbl_start { break; }
-                let nxt = fwd[cur - lbl_start];
+                let nxt = a.rx_fwd[cur - lbl_start];
                 if nxt < 0 || nxt == cur { break; }
                 cur = nxt;
             }

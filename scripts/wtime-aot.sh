@@ -7,17 +7,10 @@ AOT_ELF="$DIR/wtime-aot.host.elf"
 [ -x "$AOT_ELF" ] || AOT_ELF="$DIR/wtime-aot.elf"
 host_entry=--allow-files
 # End launcher configuration
-# The bootstrap reads files by stat size, which is zero for procfs.
-unset WTIME_HOST_FLAGS WTIME_INPUT_FD
-if [ -r /proc/cpuinfo ]; then
-    while IFS= read -r line; do
-        case "$line" in flags*) WTIME_HOST_FLAGS=$line; break ;; esac
-    done < /proc/cpuinfo
-    export WTIME_HOST_FLAGS
-fi
-unset WTIME_C_STAGE WTIME_C_TOOLCHAIN
 # Fast path: the native Linux host handles regular file I/O, atomic output,
 # PGO reads, and native cache directories directly without shell supervision.
+# Native host ELFs query CPUID directly and do not need /proc/cpuinfo.
+unset WTIME_HOST_FLAGS WTIME_INPUT_FD WTIME_C_STAGE WTIME_C_TOOLCHAIN
 case "$AOT_ELF:$host_entry" in
     # Packaged x64 already dispatches native commands before entering sh.
     # Packaged ARM64 needs the staging path below to set executable modes.
@@ -37,6 +30,13 @@ case "$AOT_ELF:$host_entry" in
             fi
         fi ;;
 esac
+# The bootstrap reads files by stat size, which is zero for procfs.
+if [ -r /proc/cpuinfo ]; then
+    while IFS= read -r line; do
+        case "$line" in flags*) WTIME_HOST_FLAGS=$line; break ;; esac
+    done < /proc/cpuinfo
+    export WTIME_HOST_FLAGS
+fi
 # The compiler validates build options before any cache or toolchain
 # work. Its plan holds only flags and indices into the original argv.
 # Preserve trailing newlines in filenames through command substitution.
@@ -168,12 +168,17 @@ if [ -n "$input" ]; then
 fi
 c_toolchain() {
     printf 'large-unit-cgp=%s\n' "$skip_cgp"
+    printf 'ld-flag=%s\n' "${ld_flag-}"
     sha256sum < "$cc_path"
     sha256sum < "$AOT_ELF"
     "$cc_path" --version
     "$cc_path" -dumpmachine
     "$cc_path" -march=native -dM -E -x c /dev/null | LC_ALL=C sort
-    ld --version | head -1
+    if [ -n "${ld_flag-}" ]; then
+        ld.lld --version | head -1
+    else
+        ld --version | head -1
+    fi
 }
 
 if [ "${1-}" = build ] && [ -f "$input" ]; then
@@ -215,17 +220,40 @@ if [ "${1-}" = build ] && [ -f "$input" ]; then
     if [ "$WTIME_INPUT_SIZE" -gt 268435456 ]; then
         :
     elif [ "$backend" = c ]; then
-        # On large guests GCC can spend minutes optimizing individual
-        # functions. Use Clang when available.
+        # Prefer clang over cc within the same PATH directory while still
+        # honoring an earlier cc wrapper on PATH.
         skip_cgp=0
-        if [ "$WTIME_INPUT_SIZE" -ge 131072 ] && command -v clang >/dev/null 2>&1; then
-            cc_path=$(command -v clang)
-            # This LLVM switch is optional and varies between Clang releases.
-            if "$cc_path" -Werror -O1 -mllvm -disable-cgp -x c -c /dev/null -o /dev/null 2>/dev/null; then
-                skip_cgp=1
+        cc_path=
+        old_ifs=$IFS
+        IFS=:
+        for dir in $PATH; do
+            [ -n "$dir" ] || dir=.
+            if [ -x "$dir/clang" ] && [ ! -d "$dir/clang" ]; then
+                cc_path=$dir/clang
+                break
             fi
-        else
-            cc_path=$(command -v cc)
+            if [ -x "$dir/cc" ] && [ ! -d "$dir/cc" ]; then
+                cc_path=$dir/cc
+                break
+            fi
+        done
+        IFS=$old_ifs
+        [ -n "$cc_path" ] || cc_path=$(command -v cc)
+        case "${cc_path##*/}" in
+            clang*)
+                if [ "$WTIME_INPUT_SIZE" -ge 131072 ] && "$cc_path" -Werror -O1 -mllvm -disable-cgp -x c -c /dev/null -o /dev/null 2>/dev/null; then
+                    skip_cgp=1
+                fi ;;
+        esac
+        ld_flag=
+        if command -v ld.lld >/dev/null 2>&1; then
+            case "${cc_path##*/}" in
+                clang*) ld_flag=-fuse-ld=lld ;;
+                *)
+                    if "$cc_path" -fuse-ld=lld -Wl,--version >/dev/null 2>&1; then
+                        ld_flag=-fuse-ld=lld
+                    fi ;;
+            esac
         fi
         WTIME_C_TOOLCHAIN=$(c_toolchain)
         # New objects and their digests must stay on the cache filesystem
@@ -440,7 +468,7 @@ case "$reply" in
         mkdir -p -- "$objects"
         stage=$(mktemp -- "$dest.stage-XXXXXXXXXXXX")
         trap cleanup_c EXIT
-        set -- -std=c99 -fPIC -pthread -ffp-contract=off "-O$opt"
+        set -- -std=c99 -fPIC -pthread -ffp-contract=off -DWT_FP_CONTRACT_OFF -fno-math-errno -fno-trapping-math -fvisibility=hidden "-O$opt"
         if [ "$cpu" != generic ]; then set -- "$@" "-march=$cpu"; fi
         cet=
         case "$("$cc_path" -dumpmachine)" in
@@ -451,7 +479,7 @@ case "$reply" in
                 fi ;;
         esac
         compile_units "$@"
-        "$cc_path" -shared -pthread $cet "$WTIME_C_STAGE/rt_exports.o" "$WTIME_C_STAGE"/sc*.o "$WTIME_C_STAGE"/sh*.o -lm -o "$stage"
+        "$cc_path" -shared -pthread ${ld_flag-} $cet -Wl,-s "$WTIME_C_STAGE/rt_exports.o" "$WTIME_C_STAGE"/sc*.o "$WTIME_C_STAGE"/sh*.o -lm -o "$stage"
         current=$(c_toolchain)
         if [ "$current" != "$WTIME_C_TOOLCHAIN" ]; then
             echo 'wtime-aot build: C toolchain changed during build' >&2

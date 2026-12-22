@@ -46,6 +46,7 @@ let DESKTOP = true;
 let NATIVE_HOST = false;
 
 fn host_cpu_mask() -> i64 { return -1; }
+fn host_sha256_blocks(state: u8[:], src: const u8[:]) -> bool { let _ = state; let _ = src; return false; }
 
 fn write_buffer(fd: i64, data: const u8[:]) -> i64 {
     var pos: i64 = 0;
@@ -168,9 +169,9 @@ fn ensure_cache_dir(path: const u8[:], resolved: u8[>..]&, msg: u8[>..]&) -> boo
 }
 
 fn read_cache_entry(dir: const u8[:], key: const u8[:], name: const u8[:],
-                    sha: u8[>..]&, art: u8[>..]&) -> bool {
+                    sha: u8[>..]&, art: u8[>..]&) -> i64 {
     let _ = dir; let _ = key; let _ = name; let _ = sha; let _ = art;
-    return false;
+    return 0;
 }
 
 fn publish_cache_entry(dir: const u8[:], key: const u8[:], name: const u8[:],

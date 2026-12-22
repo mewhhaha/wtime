@@ -4,6 +4,36 @@ All notable changes to `wtime` are documented in this file.
 
 ## Unreleased
 
+## [0.18.29] - 2026-12-21
+
+### Performance
+
+- Optimize x86-64 `memory64` property-lookup and probe loops with `R14`/`RDI`/`R11`
+  register pinning, loop-tail exit outlining, dominating slice `min_len` bounds
+  elimination, immutable copy-root tracking, and scoped dominated-comparison facts
+  ([#44](https://github.com/mewhhaha/wtime/issues/44)).
+- Add a direct Linux x86-64 ELF startup path and parallel one-pass fast Store
+  compiler (`src/aot/x64_fast_store.goose`) for `wtime-goose`, with per-worker
+  local trap/helper stubs, contiguous chunking, memory64 offset-folding checks,
+  and a zero-copy single-lane fast path for small/medium modules
+  ([#25](https://github.com/mewhhaha/wtime/issues/25)).
+- Add runtime CPUID-gated pure-Goose SHA-NI acceleration and streaming zero-copy
+  pinned artifact verification for the `wtime-aot` build cache, cutting large
+  module cache-hit CPU time by ~10–12×, alongside parallel cdylib validation/leaves
+  and single-lane streaming compile tuning.
+- Hoist bounds checks, stack checks, clamp constants, and loop bounds in x86-64
+  float-sum loops (`ecs_kernel` and similar kernels).
+- Optimize `--backend c` by removing volatile FP spills, preferring `clang` +
+  `lld` when available, folding fixed memory/global slots, and emitting direct
+  internal call helpers.
+
+### Testing
+
+- Assert exact Wasm trap codes in cdylib OOB and panic regressions
+  ([#48](https://github.com/mewhhaha/wtime/pull/48)) and add x86-64 regression
+  checks for `min_len`/rotate peepholes, immutable copy roots, and dominated
+  comparisons in `scripts/check_x64_opt_regressions.py`.
+
 ## [0.18.28] - 2026-12-21
 
 ### Fixed
