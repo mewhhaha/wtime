@@ -173,7 +173,7 @@ fn vec_pattern(a: X64Asm&, dst: u8, pattern: u64) {
 }
 
 // CVTTPS2DQ returns INT_MIN on overflow. Flip those bits only for
-// positive overflow, giving INT_MAX. NaNs must already have become zero.
+// positive overflow, giving INT_MAX. The caller must mask NaNs separately.
 fn vec_trunc_sat_signed(a: X64Asm&, x: u8, limit: u8) {
     x64_sse_op(a, 0, 0xc2, limit, x);
     a.code.push(2); // cmpleps 2^31 <= x
@@ -188,8 +188,9 @@ fn x64_vec_trunc_sat_f32(a: X64Asm&, unsigned: bool, dst: u8, tmp: u8, limit: u8
         x64_sse_op(a, 0, 0x28, tmp, dst); // movaps
         x64_sse_op(a, 0, 0xc2, tmp, dst);
         a.code.push(7); // cmpordps
-        x64_sse_op(a, 0, 0x54, dst, tmp); // andps clears NaNs
+        // The ordered mask and conversion can execute independently.
         vec_trunc_sat_signed(a, dst, limit);
+        x64_sse_op(a, 0x66, 0xdb, dst, tmp); // pand clears NaNs
         return;
     }
     // MAXPS selects its second operand for NaNs. Above 2^31 the direct

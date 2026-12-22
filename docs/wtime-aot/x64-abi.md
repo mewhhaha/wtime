@@ -221,6 +221,15 @@ The [Goose compiler](../development.md#automatic-optimization) uses one automati
     `TRAP_OOB (2)` while preserving all host callee-saved registers and MXCSR;
     non-guest faults tail-chain directly to the previously installed handler
     (or restore `SIG_DFL` and re-fault).
+  - On x64 the implicit checks apply to private, standard-page memory32
+    memory 0. Byte-page memories, memory64, host views and bulk operations
+    retain software checks. Legacy direct exports also retain explicit
+    checks because they lack a recoverable host frame. The embedding host
+    must keep the chained handler installed while using guarded instances.
+    For optimized single-memory modules without imports, generated functions
+    can use R13 and R14 for locals, addressing the byte length and globals
+    at offsets 40 and 128 from R15. The constructor stores CPU capability
+    bits alongside the initialization flag at offset 48.
   - Standalone static `ET_EXEC` binaries targeting `memory32` (on both
     `--backend x64` and `--backend aarch64`) enable `8 GiB + 64 KiB` `PROT_NONE`
     guard-page BCE by default (unless `--spectre-mitigations` is set), backed

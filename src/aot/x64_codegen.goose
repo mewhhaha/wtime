@@ -68,7 +68,7 @@ import validate.subtype;
 //         [R15 + 8]  = max memory pages (or 0xFFFFFFFFFFFFFFFF)
 //         [R15 + 16] = argc
 //         [R15 + 24] = argv pointer
-//         [R15 + 32..55] = cdylib memory and initialization state (slot 48 is HW_CAPS_SLOT in standalone !cdylib)
+//         [R15 + 32..55] = cdylib memory, initialization and hardware capability bits
 //         [R15 + 56..95] = clock policy and timestamps
 //   RBP = frame pointer; locals at [RBP - 8*(i+1)]
 //   RSP = Wasm operand stack (8-byte slots; top at [RSP])
@@ -4822,7 +4822,7 @@ fn compile_x64_emit_all(
         x64_bind(a, init_lbl);
         x64_mov_rr(a, true, R14, R15);
         x64_add_ri(a, true, R14, 128); // globals base
-        x64_mov_rm(a, true, RAX, R15, 48); // initialized flag
+        x64_mov_rm(a, true, RAX, R15, HW_CAPS_SLOT); // nonzero after initialization
         x64_test_rr(a, true, RAX, RAX);
         x64_jcc(a, CC_NE, init_ready_lbl);
 

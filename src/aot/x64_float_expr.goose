@@ -141,7 +141,8 @@ fn float_sums_enter(a: X64Asm&, vs: const X64VState&, m: const wdec::Module&, bi
                 }
             }
             if !written {
-                x64_sse_op_rm(a, 0xF2, 0x12, 7, R14, ((cand as i64) * 8) as! i32);
+                let base, disp = x64_global_address(a,cand);
+                x64_sse_op_rm(a, 0xF2, 0x12, 7, base, disp);
                 sums.hoisted_glob = cand;
             }
         }
@@ -767,7 +768,8 @@ fn x64_float_expr(a: X64Asm&, vs: X64VState&, m: const wdec::Module&, bi: i64,
             } else if wide && sums.hoisted_glob == (idx as i32) {
                 x64_sse_op(a, 0x66, 0x6F, top, 7);
             } else {
-                x64_sse_op_rm(a, scalar, if pair { 0x12 } else { 0x10 }, top, R14, ((idx as i64)*8) as! i32);
+                let base, disp = x64_global_address(a,idx as! i32);
+                x64_sse_op_rm(a, scalar, if pair { 0x12 } else { 0x10 }, top, base, disp);
             }
             top += 1;
         } else if op == literal {

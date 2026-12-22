@@ -435,6 +435,11 @@ fn x64_push_m(a: X64Asm&, base: u8, disp: i32) {
     x64_modrm_disp(a, 6, base, disp);
 }
 
+fn x64_global_address(a: const X64Asm&, index: i32) -> u8, i32 {
+    if a.free_r13_r14 || a.free_r14 { return R15, a.globals_offset + index*8; }
+    return R14, index*8;
+}
+
 // The address base must be independent of RSP. pop computes the
 // destination address after advancing the stack pointer.
 fn x64_stack_slot(a: X64Asm&, base: u8, disp: i32, push: bool) {
@@ -1941,6 +1946,14 @@ fn x64_sse3a_op_imm(a: X64Asm&, op: u8, dst: u8, src: u8, imm: u8) {
     a.code.push(0x0F); a.code.push(0x3A); a.code.push(op);
     x64_modrm_reg(a, dst, src);
     a.code.push(imm);
+}
+
+fn x64_pinsrd_mem(a: X64Asm&, dst: u8, base: u8, disp: i32, lane: u8) {
+    a.code.push(0x66);
+    x64_rex(a,false,dst,0,base);
+    a.code.append([0x0f,0x3a,0x22]);
+    x64_modrm_disp(a,dst,base,disp);
+    a.code.push(lane);
 }
 
 fn x64_add_u32_rodata(a: X64Asm&, val: u32) -> i64 {

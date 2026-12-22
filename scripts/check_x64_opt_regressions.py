@@ -717,8 +717,33 @@ def check_simd_trunc_sat(aot: str, conf: str, tmp: Path) -> None:
             checks.append(f"""(if (v128.any_true (v128.xor
                 (i32x4.trunc_sat_f32x4_{suffix} (local.get $x))
                 (v128.const i32x4 {expected}))) (then unreachable))""")
+            if suffix == "u":
+                for caps in ((0, 255, 65535, 0x7fffffff), (255, 255, 255, 0xffffffff)):
+                    limits = " ".join(map(str, caps))
+                    clamped = " ".join(str(min(v, c)) for v, c in zip(values, caps))
+                    checks.append(f"""(if (v128.any_true (v128.xor
+                        (i32x4.min_u (i32x4.trunc_sat_f32x4_u (local.get $x))
+                            (v128.const i32x4 {limits}))
+                        (v128.const i32x4 {clamped}))) (then unreachable))""")
+                for lane, value in enumerate(values):
+                    checks.append(f"""(if (i32.ne (i32.trunc_sat_f32_u
+                        (f32x4.extract_lane {lane} (local.get $x)))
+                        (i32.const {value})) (then unreachable))""")
+        # Rebuilding lanes through a tee preserves all bits. Select only
+        # substitutes the fallback for NaNs, including signaling NaNs.
+        checks.append(f"""(if (v128.any_true (v128.xor (local.get $x)
+            (i64x2.replace_lane 1
+              (i64x2.splat (i64x2.extract_lane 0 (local.tee $pair (local.get $x))))
+              (i64x2.extract_lane 1 (local.get $pair))))) (then unreachable))""")
+        for lane, x in enumerate(lanes):
+            expected = bits[lane]
+            if math.isnan(x):
+                expected = 0x40400000
+            checks.append(f"""(if (i32.ne (i32.reinterpret_f32 (select
+                (local.tee $f (f32x4.extract_lane {lane} (local.get $x))) (f32.const 3)
+                (f32.eq (local.get $f) (local.get $f)))) (i32.const {expected})) (then unreachable))""")
     wasm = encode(conf, tmp, "trunc-sat", f"""(module
-      (func (export "_start") (local $x v128) {" ".join(checks)}))""")
+      (func (export "_start") (local $x v128) (local $pair v128) (local $f f32) {" ".join(checks)}))""")
     for mode, flags in (("opt", []), ("base", ["--baseline"])):
         exe = tmp / f"trunc-sat-{mode}"
         run([aot, str(wasm), "--backend", "x64", "--target-cpu", "x86-64-v2", *flags, "-o", str(exe)])
