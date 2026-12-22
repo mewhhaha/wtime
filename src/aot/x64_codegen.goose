@@ -1208,6 +1208,8 @@ fn x64_compile_func_body(
             // Phase 2: materialize any param pinned to RDI or R11 after all incoming arg regs were read.
             if p_rdi_idx >= 0 && p_r11_idx >= 0 && (p_rdi_src as! u8) == R11 && (p_r11_src as! u8) == RDI {
                 x64_xchg_rr(a, RDI, R11);
+                if v_pro.local_is_i32[p_rdi_idx] { x64_mov_rr(a, false, RDI, RDI); }
+                if v_pro.local_is_i32[p_r11_idx] { x64_mov_rr(a, false, R11, R11); }
             } else if p_rdi_idx >= 0 && (p_rdi_src as! u8) == R11 {
                 let w64_r = !v_pro.local_is_i32[p_rdi_idx];
                 x64_mov_rr(a, w64_r, RDI, R11);
@@ -1227,6 +1229,12 @@ fn x64_compile_func_body(
                     let w64_di = !v_pro.local_is_i32[p_rdi_idx];
                     if sdi != RDI { x64_mov_rr(a, w64_di, RDI, sdi); }
                 }
+            }
+            if p_rdi_idx >= 0 && v_pro.param_needs_home[p_rdi_idx] {
+                x64_mov_mr(a, true, RBP, vs_ldisp(v_pro, offsets, p_rdi_idx as u32), RDI);
+            }
+            if p_r11_idx >= 0 && v_pro.param_needs_home[p_r11_idx] {
+                x64_mov_mr(a, true, RBP, vs_ldisp(v_pro, offsets, p_r11_idx as u32), R11);
             }
             if extra_s > 0 {
                 var si2: i64 = 0;
@@ -1965,6 +1973,7 @@ fn x64_compile_func_body(
                 m.memories.len > 0 && m.imported_memories == 0 && !first_memory.shared && steps.len == 0 && v_st && vs_active &&
                 a.isa >= 3 && !a.windows_abi && !a.small && fuel_trap < 0 &&
                 (a.free_r13_r14 || (v_st.pinned_mask & vs_reg_bit(R13)) == 0) &&
+                (v_st.pinned_mask & vs_reg_bit(R15)) == 0 &&
                 v_st.stack.len == 0 && v_st.live_mask == 0 && v_st.xmm_live_mask == 0 && sums.count == 0 {
                 vs_vcache_flush(a, v_st, offsets, true);
                 vs_gpcache_flush(a, v_st, offsets, true);
@@ -3410,7 +3419,7 @@ fn x64_compile_func(
             let can_pin_r14 = a.free_r13_r14 || a.free_r14 || (!store && !a.streaming && a.native_program && fidx < a.uses_r14.len && !a.uses_r14[fidx]);
             let vol_r10_rsi = !a.baseline && a.free_r13_r14 && callee_saved_calls && !store && !a.native_gc && a.collect < 0 && !debug_info;
             let allow_vol_rdi_r11 = !a.baseline && !store && !a.native_gc && a.collect < 0 && !debug_info && !recording && !a.exceptions && (vol_r10_rsi || primary64);
-            vs_init(vs, m, body_idx, total_locs, fn_ty.len1, offs, min_mem0, callee_saved_calls, roles, allow_ct, guard_funcs, fast_lbls, !store, a.pre_hr_words, !a.baseline && !a.native_gc && a.collect < 0 && !debug_info && !a.recording_layout, indirect_safe, can_pin_r13, can_pin_r14, body_fast_ret, a.isa, vol_r10_rsi, a.baseline, allow_vol_rdi_r11);
+            vs_init(vs, m, body_idx, total_locs, fn_ty.len1, offs, min_mem0, callee_saved_calls, roles, allow_ct, guard_funcs, fast_lbls, !store, a.pre_hr_words, !a.baseline && !a.native_gc && a.collect < 0 && !debug_info && !a.recording_layout, indirect_safe, can_pin_r13, can_pin_r14, body_fast_ret, a.isa, vol_r10_rsi, a.baseline, allow_vol_rdi_r11, a.free_r13_r14, a.free_r14);
             return x64_compile_func_body(a, m, body_idx, func_lbls, traps, guards, dispatch, pgo, vector_globals,
                 store_stack_trap, fuel_trap, costs, spectre, interrupt_exit, store_slots, segments, canon_count,
                 alloc_fail, field_offsets, inline_body, library_stack_trap, debug_info, guard_funcs, cold_stubs,
@@ -3452,7 +3461,7 @@ fn x64_compile_func(
         let can_pin_r14_2 = a.free_r13_r14 || a.free_r14 || (!store && !a.streaming && a.native_program && fidx < a.uses_r14.len && !a.uses_r14[fidx]);
         let vol_r10_rsi_2 = !a.baseline && a.free_r13_r14 && callee_saved_calls && !store && !a.native_gc && a.collect < 0 && !debug_info;
         let allow_vol_rdi_r11_2 = !a.baseline && !store && !a.native_gc && a.collect < 0 && !debug_info && !recording && !a.exceptions && (vol_r10_rsi_2 || primary64);
-        vs_init(vs, m, body_idx, total_locs, fn_ty.len1, offsets, min_mem0, callee_saved_calls, roles, allow_ct2, guard_funcs, fast_lbls, !store, a.pre_hr_words, !a.baseline && !a.native_gc && a.collect < 0 && !debug_info && !a.recording_layout, indirect_safe, can_pin_r13_2, can_pin_r14_2, body_fast_ret, a.isa, vol_r10_rsi_2, a.baseline, allow_vol_rdi_r11_2);
+        vs_init(vs, m, body_idx, total_locs, fn_ty.len1, offsets, min_mem0, callee_saved_calls, roles, allow_ct2, guard_funcs, fast_lbls, !store, a.pre_hr_words, !a.baseline && !a.native_gc && a.collect < 0 && !debug_info && !a.recording_layout, indirect_safe, can_pin_r13_2, can_pin_r14_2, body_fast_ret, a.isa, vol_r10_rsi_2, a.baseline, allow_vol_rdi_r11_2, a.free_r13_r14, a.free_r14);
         return x64_compile_func_body(a, m, body_idx, func_lbls, traps, guards, dispatch, pgo, vector_globals,
             store_stack_trap, fuel_trap, costs, spectre, interrupt_exit, store_slots, segments, canon_count,
             alloc_fail, field_offsets, inline_body, library_stack_trap, debug_info, guard_funcs, cold_stubs,

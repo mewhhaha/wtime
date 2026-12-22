@@ -2217,6 +2217,186 @@ def check_cold_trap_inline_and_copy_prop(aot: str, conf: str, cli: str, tmp: Pat
             assert st == 0 and got == want, f"copy_prop({tag}, p={p}): got {(st, got)} want {(0, want)}"
 
 
+def check_cold_stub_vol_pinned(aot: str, conf: str, cli: str, tmp: Path) -> None:
+    """Verify ColdGuardStub (void & chained identity) and ColdCallStub save/restore volatile-pinned regs (RDI/R11/R10/RSI) when lazy VK_LOCAL values sit on vs.stack, and verify pure-leaf R15 pinning never clobbers R15 when free_r14/free_r13_r14 addresses globals or mem0 bounds via R15."""
+    # (A) ColdGuardStub & ColdCallStub with non-inlineable (self-recursive guard) callees
+    wat = """(module
+      (memory (export "memory") i64 2 4)
+      (global $g (mut i64) (i64.const 0))
+      (func $clobber_vol (param $a i64) (param $b i64) (param $c i64) (param $d i64) (param $e i64) (result i64)
+        (if (i64.eqz (local.get $e))
+          (then (return (call $clobber_vol (local.get $b) (local.get $a) (local.get $c) (local.get $d) (i64.const 1)))))
+        (i64.store (i64.const 8192)
+          (i64.add (i64.xor (local.get $a) (local.get $b))
+            (i64.add (i64.mul (local.get $c) (local.get $d)) (local.get $e))))
+        (local.get $a))
+      (func $id_guard (param $p i64) (param $n i64) (result i64)
+        (local $gv i64)
+        (block (loop (local.set $gv (global.get $g))
+          (loop (br_if 2 (i64.eqz (local.get $gv)))
+            (if (i64.eqz (local.get $n))
+              (then (drop (call $id_guard (local.get $p) (i64.const 1)))))
+            (drop (call $clobber_vol
+              (i64.const 0x1111222233334444) (i64.const 0x5555666677778888)
+              (local.get $p) (local.get $n) (i64.const 0x9999aaaabbbbcccc)))
+            (br 2))))
+        (local.get $p))
+      (func $void_guard (param $p i64) (param $n i64)
+        (local $gv i64)
+        (block (loop (local.set $gv (global.get $g))
+          (loop (br_if 2 (i64.eqz (local.get $gv)))
+            (if (i64.eqz (local.get $n))
+              (then (call $void_guard (local.get $p) (i64.const 1))))
+            (drop (call $clobber_vol
+              (i64.const 0xdeadbeefcafebabe) (local.get $p)
+              (local.get $n) (i64.const 7) (i64.const 13)))
+            (br 2)))))
+      (func $combine (param $orig_p i64) (param $shifted v128) (param $tag i64) (result i64)
+        (if (i64.eqz (local.get $tag))
+          (then (return (call $combine (local.get $orig_p) (local.get $shifted) (i64.const 1)))))
+        (i64.add (i64.mul (local.get $orig_p) (i64.const 1000))
+          (i64.add (i64x2.extract_lane 0 (local.get $shifted))
+            (i64.add (i64.mul (i64x2.extract_lane 1 (local.get $shifted)) (i64.const 17))
+              (local.get $tag)))))
+      ;; Exact pattern from crypto ec_zero caller: p0 stays in volatile RDI, pushed lazily as
+      ;; VK_LOCAL(0) below a chained ColdGuardStub, then overwritten by local.set 0 after the guard!
+      (func $lazy_across_id_guard (param $p i64) (param $tag i64) (result i64)
+        (local $v v128)
+        (local.get $p)
+        (local.set $p
+          (call $id_guard
+            (i64.add (call $id_guard (local.get $p) (i64.const 64)) (i64.const 16))
+            (i64.const 8)))
+        (local.set $v
+          (i64x2.replace_lane 1
+            (i64x2.splat (i64.add (local.get $p) (i64.const 1)))
+            (i64.extend_i32_u (i32.load8_u (local.get $p)))))
+        (local.get $v)
+        (local.get $tag)
+        (call $combine))
+      ;; Void ColdGuardStub with lazy VK_LOCAL(0) on vs.stack below the guard!
+      (func $lazy_across_void_guard (param $p i64) (param $tag i64) (result i64)
+        (local.get $p)
+        (call $void_guard (local.get $p) (i64.const 32))
+        (local.set $p (i64.add (local.get $tag) (i64.const 99)))
+        (i64.add (i64.mul (i64.const 10) (local.get $p))))
+      ;; ColdCallStub (if (cond) call) with lazy VK_LOCAL(0) below the branch!
+      (func $cold_side (param $x i64)
+        (if (i64.eqz (local.get $x))
+          (then (call $cold_side (i64.const 1))))
+        (drop (call $clobber_vol
+          (i64.const 0xaaaa111122223333) (local.get $x)
+          (i64.const 3) (i64.const 4) (i64.const 5))))
+      (func $lazy_across_cold_call (param $p i64) (param $flag i32) (result i64)
+        (local.get $p)
+        (if (local.get $flag)
+          (then (call $cold_side (local.get $p))))
+        (local.set $p (i64.const 7))
+        (i64.add (local.get $p)))
+      ;; Pure leaf with global.get/set and high register pressure: must NOT pin R15 under free_r14!
+      (func $leaf_globals_pressure (export "leaf_globals_pressure") (param $a i64) (param $b i64) (result i64)
+        (local $c i64) (local $d i64) (local $e i64) (local $f i64) (local $h i64) (local $k i64) (local $m i64) (local $i i64)
+        (local.set $c (i64.add (local.get $a) (i64.const 11)))
+        (local.set $d (i64.add (local.get $b) (i64.const 22)))
+        (local.set $e (i64.xor (local.get $c) (local.get $d)))
+        (local.set $f (i64.add (local.get $e) (global.get $g)))
+        (local.set $h (i64.mul (local.get $c) (i64.const 3)))
+        (local.set $k (i64.mul (local.get $d) (i64.const 5)))
+        (local.set $m (i64.add (local.get $h) (local.get $k)))
+        (local.set $i (i64.const 0))
+        (loop $lp
+          (global.set $g (i64.add (global.get $g) (i64.const 1)))
+          (local.set $m (i64.add (local.get $m) (global.get $g)))
+          (local.set $i (i64.add (local.get $i) (i64.const 1)))
+          (br_if $lp (i64.lt_u (local.get $i) (i64.const 4))))
+        (i64.add (global.get $g)
+          (i64.add (local.get $a) (i64.add (local.get $b)
+            (i64.add (local.get $c) (i64.add (local.get $d)
+              (i64.add (local.get $e) (i64.add (local.get $f)
+                (i64.add (local.get $h) (i64.add (local.get $k) (local.get $m)))))))))))
+      (func (export "_start")
+        (i32.store8 (i64.const 116) (i32.const 42))
+        ;; Hot path (guard off)
+        (global.set $g (i64.const 0))
+        ;; orig_p=100, shifted=(117, 42), tag=5 => 100000 + 117 + 714 + 5 = 100836
+        (if (i64.ne (call $lazy_across_id_guard (i64.const 100) (i64.const 5)) (i64.const 100836))
+          (then (unreachable)))
+        ;; void guard: 100 + 10*(5+99) = 1140
+        (if (i64.ne (call $lazy_across_void_guard (i64.const 100) (i64.const 5)) (i64.const 1140))
+          (then (unreachable)))
+        ;; cold call off: 100 + 7 = 107
+        (if (i64.ne (call $lazy_across_cold_call (i64.const 100) (i32.const 0)) (i64.const 107))
+          (then (unreachable)))
+        ;; Cold path (guard ON + cold call ON): must preserve volatile-pinned p0 across stub!
+        (global.set $g (i64.const 1))
+        (if (i64.ne (call $lazy_across_id_guard (i64.const 100) (i64.const 5)) (i64.const 100836))
+          (then (unreachable)))
+        (if (i64.ne (call $lazy_across_void_guard (i64.const 100) (i64.const 5)) (i64.const 1140))
+          (then (unreachable)))
+        (if (i64.ne (call $lazy_across_cold_call (i64.const 100) (i32.const 1)) (i64.const 107))
+          (then (unreachable)))
+        ;; Pure leaf with global.get/set under free_r14: g starts 1 -> 2+3+4+5 added to m (+14), final g=5 (+3 over 2) => 768+14+3 = 785
+        (if (i64.ne (call $leaf_globals_pressure (i64.const 10) (i64.const 20)) (i64.const 785))
+          (then (unreachable)))
+        (if (i64.ne (global.get $g) (i64.const 5))
+          (then (unreachable)))))"""
+    wasm = encode(conf, tmp, "cold_stub_vol_pinned", wat)
+    run([cli, "run", str(wasm), "_start"])
+    for extra, tag in (
+        ([], "opt"),
+        (["--guard-pages"], "gp"),
+        (["--target-cpu", "x86-64-v2"], "v2"),
+        (["--baseline"], "base"),
+    ):
+        exe = tmp / f"cold_stub_vol_pinned-{tag}.elf"
+        run([aot, str(wasm), "--backend", "x64", *extra, "-o", str(exe)])
+        run([str(exe)])
+    # (B) Memory32 pure leaf with loads/stores, globals, and heavy register pressure under free_r13_r14
+    wat32 = """(module
+      (memory (export "memory") 2 4)
+      (global $g (mut i32) (i32.const 7))
+      (func $leaf_m32 (export "leaf_m32") (param $p i32) (param $q i32) (result i32)
+        (local $a i32) (local $b i32) (local $c i32) (local $d i32)
+        (local $e i32) (local $f i32) (local $h i32) (local $k i32) (local $i i32)
+        (local.set $a (i32.add (local.get $p) (i32.const 1)))
+        (local.set $b (i32.add (local.get $q) (i32.const 2)))
+        (local.set $c (i32.add (local.get $a) (local.get $b)))
+        (local.set $d (i32.xor (local.get $a) (i32.const 0x55)))
+        (local.set $e (i32.xor (local.get $b) (i32.const 0xaa)))
+        (local.set $f (i32.add (local.get $c) (local.get $d)))
+        (local.set $h (i32.add (local.get $e) (global.get $g)))
+        (local.set $k (i32.const 0))
+        (local.set $i (i32.const 0))
+        (loop $lp
+          (i32.store (i32.add (local.get $p) (i32.shl (local.get $i) (i32.const 2)))
+            (i32.add (local.get $a) (i32.add (local.get $i) (global.get $g))))
+          (local.set $k (i32.add (local.get $k)
+            (i32.load (i32.add (local.get $p) (i32.shl (local.get $i) (i32.const 2))))))
+          (local.set $i (i32.add (local.get $i) (i32.const 1)))
+          (br_if $lp (i32.lt_u (local.get $i) (i32.const 8))))
+        (global.set $g (i32.add (global.get $g) (i32.const 3)))
+        (i32.add (local.get $k)
+          (i32.add (local.get $a) (i32.add (local.get $b)
+            (i32.add (local.get $c) (i32.add (local.get $d)
+              (i32.add (local.get $e) (i32.add (local.get $f) (i32.add (local.get $h) (global.get $g))))))))))
+      (func (export "_start")
+        (local $r i32)
+        (local.set $r (call $leaf_m32 (i32.const 64) (i32.const 12)))
+        (if (i32.ne (global.get $g) (i32.const 10)) (then (unreachable)))
+        (if (i32.ne (local.get $r) (i32.const 1226)) (then (unreachable)))))"""
+    wasm32 = encode(conf, tmp, "leaf_r15_m32", wat32)
+    run([cli, "run", str(wasm32), "_start"])
+    for extra, tag in (
+        ([], "opt"),
+        (["--guard-pages"], "gp"),
+        (["--target-cpu", "x86-64-v2"], "v2"),
+        (["--baseline"], "base"),
+    ):
+        exe = tmp / f"leaf_r15_m32-{tag}.elf"
+        run([aot, str(wasm32), "--backend", "x64", *extra, "-o", str(exe)])
+        run([str(exe)])
+
+
 def main() -> int:
     build_dir = ROOT / "build"
     if len(sys.argv) > 1:
@@ -2227,6 +2407,7 @@ def main() -> int:
     wgoose = str(build_dir / "wtime-goose")
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
+        check_cold_stub_vol_pinned(aot, conf, cli, tmp)
         check_cold_trap_inline_and_copy_prop(aot, conf, cli, tmp)
         check_crc32_avx2_and_leaf_traps(aot, conf, tmp)
         check_memory64_probe_and_r14(aot, conf, tmp)
