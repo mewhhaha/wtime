@@ -180,8 +180,9 @@ fn fs_flush_raw(a: waot::X64Asm&, st: FastState&, count: i32) {
             if fs_fits_i32(v.imm, true) {
                 waot::x64_push_imm32(a, v.imm as! i32);
             } else {
-                waot::x64_mov_ri64(a, waot::R10, v.imm);
-                waot::x64_push(a, waot::R10);
+                // R11 is never live across fs_flush_raw; preserves R10 for live mem addr / fs_mat_cmp / stack rhs.
+                waot::x64_mov_ri64(a, waot::R11, v.imm);
+                waot::x64_push(a, waot::R11);
             }
             st.phys_bytes += 8;
             st.vals[i] = FastVal { kind: FV_STACK, is64: v.is64, .. };
@@ -255,8 +256,9 @@ fn fs_alloc_reg(a: waot::X64Asm&, st: FastState&, avoid: u32 = 0) -> u8 {
         }
     }
     fs_flush_all(a, st);
+    let used2 = st.reg_mask | avoid;
     for cand in FS_REGS {
-        if (avoid & fs_reg_bit(cand)) == 0 {
+        if (used2 & fs_reg_bit(cand)) == 0 {
             st.reg_mask |= fs_reg_bit(cand);
             return cand;
         }
@@ -274,9 +276,10 @@ fn fs_alloc_xmm(a: waot::X64Asm&, st: FastState&, avoid: u32 = 0) -> u8 {
         }
     }
     fs_flush_all(a, st);
+    let used2 = st.xmm_mask | avoid;
     for x in 0..7 {
         let xu = x as! u8;
-        if (avoid & fs_reg_bit(xu)) == 0 {
+        if (used2 & fs_reg_bit(xu)) == 0 {
             st.xmm_mask |= fs_reg_bit(xu);
             return xu;
         }
@@ -1274,9 +1277,10 @@ fn fast_store_body(
             let rhs = fs_pop_xmm(a, st, is64, false);
             let lhs = fs_pop_xmm(a, st, is64, false);
             if k == 0 || k == 1 {
+                // Allocate destination GP register before ucomisd/ucomiss so spilling XMM values cannot clobber flags.
+                let r = fs_alloc_reg(a, st);
                 if is64 { waot::x64_ucomisd(a, lhs, rhs); } else { waot::x64_ucomiss(a, lhs, rhs); }
                 st.xmm_mask &= ~(fs_reg_bit(lhs) | fs_reg_bit(rhs));
-                let r = fs_alloc_reg(a, st);
                 if k == 0 {
                     waot::x64_setcc(a, waot::CC_E, r);
                     waot::x64_setcc(a, waot::CC_NP, waot::R10);

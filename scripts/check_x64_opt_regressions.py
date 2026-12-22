@@ -2135,13 +2135,29 @@ def check_cold_trap_inline_and_copy_prop(aot: str, conf: str, cli: str, tmp: Pat
     assert "[r15+0x30]" in dis, "expected standalone HW_CAPS_SLOT at [r15+0x30] (48)"
     assert "[r15+0x3d0]" not in dis, "standalone ELF must not touch [r15+0x3d0] (976)"
 
-    # Verify cold trap actually fires when bounds check fails.
-    trap_fail_wasm = encode(conf, tmp, "cold_trap_fail", trap_wat.replace(
-        "(call $oob_call (i64.const 8))", "(call $oob_call (i64.const 9))"))
+    # Verify cold trap actually fires when bounds check fails (without any secondary caller trap!).
+    trap_fail_wat = trap_wat.replace(
+        "(if (i64.ne (call $oob_call (i64.const 8)) (i64.const 8))\n          (then (unreachable)))",
+        "(if (i64.ne (call $oob_call (i64.const 9)) (i64.const 9))\n          (then (unreachable)))",
+    )
+    assert trap_fail_wat != trap_wat
+    trap_fail_wasm = encode(conf, tmp, "cold_trap_fail", trap_fail_wat)
     exe_fail = tmp / "cold_trap_fail.elf"
     run([aot, str(trap_fail_wasm), "--backend", "x64", "-o", str(exe_fail)])
     res = subprocess.run([str(exe_fail)], capture_output=True)
-    assert res.returncode != 0, "expected out-of-bounds cold trap to fail"
+    assert res.returncode == 1 and b"Trap: unreachable" in res.stderr, (
+        f"expected out-of-bounds cold trap rc=1 + Trap: unreachable, got rc={res.returncode} stderr={res.stderr!r}"
+    )
+    # Guard-disabled control: removing the guard from $oob_call must terminate normally with rc=0.
+    trap_unguarded_wat = trap_fail_wat.replace(
+        "(if (i64.gt_u (local.get $bad) (i64.const 8))\n          (then (i32.const 99) (call $trap_bounds) (unreachable)))",
+        "(nop)",
+    )
+    assert trap_unguarded_wat != trap_fail_wat
+    trap_unguarded_wasm = encode(conf, tmp, "cold_trap_unguarded", trap_unguarded_wat)
+    exe_ok = tmp / "cold_trap_unguarded.elf"
+    run([aot, str(trap_unguarded_wasm), "--backend", "x64", "-o", str(exe_ok)])
+    run([str(exe_ok)])
 
     # 2. Intra-BB copy propagation soundness & differential equivalence against wtime-cli interpreter:
     #    chains, nop/block/cold-trap passthrough, source-overwrite after copy, 3-step swap,
@@ -2397,6 +2413,342 @@ def check_cold_stub_vol_pinned(aot: str, conf: str, cli: str, tmp: Path) -> None
         run([str(exe)])
 
 
+def check_r22_audit_regressions(aot: str, conf: str, cli: str, wgoose: str, tmp: Path) -> None:
+    """Regressions for Round 22 audit findings:
+    1. P0-R22-1: CRC-32 checked-increment matcher must reject aliased temporaries (t1==t2, t1==t3, t2==t3, byte_tmp==tee_loc).
+    2. P0-R22-2: Fast Store spill path must preserve live R10 (mem addr / fs_mat_cmp / stack rhs), popped operand regs, and ucomi flags.
+    3. P1-R22-1: Interprocedural R14 dependency must propagate across always-trapping direct callees so ColdCallStub preserves R14 globals base."""
+    # (1) P0-R22-1: CRC-32 checked increment with aliased t1==t2 (cursor doubles!) vs distinct t1!=t2!=t3
+    crc_wat = r"""(module
+      (memory (export "memory") i64 2 4)
+      (func $trap_ovf (unreachable))
+      (func $init_tbl
+        (local $n i32) (local $c i32) (local $k i32)
+        (local.set $n (i32.const 0))
+        (loop $outer
+          (local.set $c (local.get $n))
+          (local.set $k (i32.const 0))
+          (loop $inner
+            (if (i32.and (local.get $c) (i32.const 1))
+              (then (local.set $c (i32.xor (i32.const 0xedb88320) (i32.shr_u (local.get $c) (i32.const 1)))))
+              (else (local.set $c (i32.shr_u (local.get $c) (i32.const 1)))))
+            (local.set $k (i32.add (local.get $k) (i32.const 1)))
+            (br_if $inner (i32.lt_u (local.get $k) (i32.const 8))))
+          (i32.store (i64.add (i64.const 1024) (i64.shl (i64.extend_i32_u (local.get $n)) (i64.const 2))) (local.get $c))
+          (local.set $n (i32.add (local.get $n) (i32.const 1)))
+          (br_if $outer (i32.lt_u (local.get $n) (i32.const 256)))))
+      (func $init_data
+        (local $i i64)
+        (local.set $i (i64.const 0))
+        (loop $lp
+          (i32.store8 (i64.add (i64.const 4096) (local.get $i))
+            (i32.wrap_i64 (i64.add (i64.mul (local.get $i) (i64.const 37)) (i64.const 11))))
+          (local.set $i (i64.add (local.get $i) (i64.const 1)))
+          (br_if $lp (i64.lt_u (local.get $i) (i64.const 300)))))
+      ;; Aliased increment temp t1 == t2: stores 1 into $t1 then local.tee $t1 overwrites it with $cur => $cur doubles!
+      (func $crc_alias_t1_t2 (param $ptr i64) (param $lim i64) (param $tbl i64) (result i64)
+        (local $cur i64) (local $crc i32) (local $t1 i64) (local $t3 i64)
+        (local.set $cur (i64.const 1))
+        (local.set $crc (i32.const -1))
+        (block $done
+          (loop $lp
+            (br_if $done (i64.ge_s (local.get $cur) (local.get $lim)))
+            (local.set $crc
+              (i32.xor
+                (i32.load (i64.add (local.get $tbl)
+                  (i64.shl (i64.extend_i32_u
+                    (i32.xor (i32.and (local.get $crc) (i32.const 255))
+                             (i32.load8_u (i64.add (local.get $ptr) (local.get $cur))))) (i64.const 2))))
+                (i32.shr_u (local.get $crc) (i32.const 8))))
+            (local.get $cur)
+            (i64.const 1)
+            (local.set $t1)
+            (local.tee $t1)
+            (local.get $t1)
+            (i64.add)
+            (local.set $t3)
+            (local.get $t1) (local.get $t3) (i64.xor)
+            (local.get $t1) (local.get $t3) (i64.xor)
+            (i64.and) (i64.const 0) (i64.lt_s)
+            (if (then (call $trap_ovf) (unreachable)))
+            (local.set $cur (local.get $t3))
+            (br $lp)))
+        (i64.or (i64.shl (local.get $cur) (i64.const 32)) (i64.extend_i32_u (local.get $crc))))
+      ;; Distinct increment temps t1 != t2 != t3: genuine unit increment eligible for PCLMULQDQ acceleration.
+      (func $crc_distinct (param $ptr i64) (param $lim i64) (param $tbl i64) (result i64)
+        (local $cur i64) (local $crc i32) (local $t1 i64) (local $t2 i64) (local $t3 i64)
+        (local.set $cur (i64.const 1))
+        (local.set $crc (i32.const -1))
+        (block $done
+          (loop $lp
+            (br_if $done (i64.ge_s (local.get $cur) (local.get $lim)))
+            (local.set $crc
+              (i32.xor
+                (i32.load (i64.add (local.get $tbl)
+                  (i64.shl (i64.extend_i32_u
+                    (i32.xor (i32.and (local.get $crc) (i32.const 255))
+                             (i32.load8_u (i64.add (local.get $ptr) (local.get $cur))))) (i64.const 2))))
+                (i32.shr_u (local.get $crc) (i32.const 8))))
+            (local.get $cur)
+            (i64.const 1)
+            (local.set $t1)
+            (local.tee $t2)
+            (local.get $t1)
+            (i64.add)
+            (local.set $t3)
+            (local.get $t2) (local.get $t3) (i64.xor)
+            (local.get $t1) (local.get $t3) (i64.xor)
+            (i64.and) (i64.const 0) (i64.lt_s)
+            (if (then (call $trap_ovf) (unreachable)))
+            (local.set $cur (local.get $t3))
+            (br $lp)))
+        (i64.or (i64.shl (local.get $cur) (i64.const 32)) (i64.extend_i32_u (local.get $crc))))
+      ;; Aliased byte_tmp == tee_loc: tee overwrites byte_tmp with crc before byte_tmp is read!
+      ;; Starting at crc=18 keeps index = (18&255)^18 = 0 in bounds (tbl[0]=0 -> crc stays 0),
+      ;; whereas mis-accelerating with PCLMULQDQ produces the non-zero IEEE CRC-32 of the buffer!
+      (func $crc_alias_byte_tee (param $ptr i64) (param $lim i64) (param $tbl i64) (result i64)
+        (local $cur i64) (local $crc i32) (local $b i32)
+        (local.set $cur (i64.const 0))
+        (local.set $crc (i32.const 18))
+        (block $done
+          (loop $lp
+            (br_if $done (i64.ge_s (local.get $cur) (local.get $lim)))
+            (local.set $b (i32.load8_u (i64.add (local.get $ptr) (local.get $cur))))
+            (local.set $crc
+              (i32.xor
+                (i32.load (i64.add (local.get $tbl)
+                  (i64.shl (i64.extend_i32_u
+                    (i32.xor (i32.and (local.tee $b (local.get $crc)) (i32.const 255))
+                             (local.get $b))) (i64.const 2))))
+                (i32.shr_u (local.get $crc) (i32.const 8))))
+            (local.set $cur (i64.add (local.get $cur) (i64.const 1)))
+            (br $lp)))
+        (i64.or (i64.shl (local.get $cur) (i64.const 32)) (i64.extend_i32_u (local.get $crc))))
+      (func (export "run_alias") (result i64)
+        (call $init_tbl) (call $init_data)
+        (call $crc_alias_t1_t2 (i64.const 4096) (i64.const 130) (i64.const 1024)))
+      (func (export "run_distinct") (result i64)
+        (call $init_tbl) (call $init_data)
+        (call $crc_distinct (i64.const 4096) (i64.const 130) (i64.const 1024)))
+      (func (export "run_byte_tee") (result i64)
+        (call $init_tbl) (call $init_data)
+        (call $crc_alias_byte_tee (i64.const 4096) (i64.const 200) (i64.const 1024)))
+      (func (export "_start")
+        (call $init_tbl) (call $init_data)
+        (if (i64.ne (call $crc_alias_t1_t2 (i64.const 4096) (i64.const 130) (i64.const 1024))
+                    (i64.const 0)) (then (nop)))))"""
+    crc_wasm = encode(conf, tmp, "r22_crc32_alias_ref", crc_wat)
+    want_alias = int(run([cli, "run", str(crc_wasm), "run_alias"]).stdout.strip().split("(")[1].rstrip(")")) & 0xFFFFFFFFFFFFFFFF
+    want_distinct = int(run([cli, "run", str(crc_wasm), "run_distinct"]).stdout.strip().split("(")[1].rstrip(")")) & 0xFFFFFFFFFFFFFFFF
+    want_byte_tee = int(run([cli, "run", str(crc_wasm), "run_byte_tee"]).stdout.strip().split("(")[1].rstrip(")")) & 0xFFFFFFFFFFFFFFFF
+    assert (want_alias >> 32) == 256 and (want_distinct >> 32) == 130
+    crc_check_wat = crc_wat.replace(
+        "(if (i64.ne (call $crc_alias_t1_t2 (i64.const 4096) (i64.const 130) (i64.const 1024))\n                    (i64.const 0)) (then (nop)))",
+        f"""(if (i64.ne (call $crc_alias_t1_t2 (i64.const 4096) (i64.const 130) (i64.const 1024)) (i64.const {want_alias})) (then (unreachable)))
+        (if (i64.ne (call $crc_distinct (i64.const 4096) (i64.const 130) (i64.const 1024)) (i64.const {want_distinct})) (then (unreachable)))
+        (if (i64.ne (call $crc_alias_byte_tee (i64.const 4096) (i64.const 200) (i64.const 1024)) (i64.const {want_byte_tee})) (then (unreachable)))""",
+    )
+    crc_check_wasm = encode(conf, tmp, "r22_crc32_alias", crc_check_wat)
+    for extra, tag in (([], "opt"), (["--guard-pages"], "gp"), (["--target-cpu", "x86-64-v2"], "v2"), (["--baseline"], "base")):
+        exe = tmp / f"r22_crc32_alias-{tag}.elf"
+        run([aot, str(crc_check_wasm), "--backend", "x64", *extra, "-o", str(exe)])
+        run([str(exe)])
+
+    # (2) P0-R22-2: Fast Store register-pressure spills with large 64-bit FV_IMM during i64.load, f64.load, v128.load, fs_mat_cmp, f64.eq
+    if Path(wgoose).is_file():
+        fs_wat = r"""(module
+          (import "goose" "print_i64" (func $print (param i64)))
+          (memory (export "memory") 1 2)
+          ;; Push a large >i32 FV_IMM, fill all 7 GP scratch regs with FV_REG, then i64.load from imm addr 64.
+          ;; Unfixed fs_flush_raw used R10 for the large imm spill, clobbering the bounds-checked address in R10!
+          (func $spill_i64_load (param $x i64) (result i64)
+            (i64.const 0x123456789abcdef0)
+            (i64.add (local.get $x) (i64.const 1))
+            (i64.add (local.get $x) (i64.const 2))
+            (i64.add (local.get $x) (i64.const 3))
+            (i64.add (local.get $x) (i64.const 4))
+            (i64.add (local.get $x) (i64.const 5))
+            (i64.add (local.get $x) (i64.const 6))
+            (i64.add (local.get $x) (i64.const 7))
+            (i64.load (i32.const 64))
+            (i64.add) (i64.add) (i64.add) (i64.add) (i64.add) (i64.add) (i64.add) (i64.add))
+          ;; Push a large >i32 FV_IMM, fill all 7 XMM scratch regs (xmm0..xmm6), then f64.load from imm addr 72.
+          (func $spill_f64_load (param $y f64) (result i64)
+            (local $acc f64)
+            (i64.const 0x1122334455667788)
+            (f64.add (local.get $y) (f64.const 1.0))
+            (f64.add (local.get $y) (f64.const 2.0))
+            (f64.add (local.get $y) (f64.const 3.0))
+            (f64.add (local.get $y) (f64.const 4.0))
+            (f64.add (local.get $y) (f64.const 5.0))
+            (f64.add (local.get $y) (f64.const 6.0))
+            (f64.add (local.get $y) (f64.const 7.0))
+            (f64.load (i32.const 72))
+            (f64.add) (f64.add) (f64.add) (f64.add) (f64.add) (f64.add) (f64.add)
+            (local.set $acc)
+            (i64.add (i64.reinterpret_f64 (local.get $acc))))
+          ;; Push large >i32 FV_IMM, fill all 7 XMM scratch regs, then v128.load from imm addr 80.
+          (func $spill_v128_load (param $y f64) (result i64)
+            (local $v v128)
+            (i64.const 0x2233445566778899)
+            (f64.add (local.get $y) (f64.const 1.0))
+            (f64.add (local.get $y) (f64.const 2.0))
+            (f64.add (local.get $y) (f64.const 3.0))
+            (f64.add (local.get $y) (f64.const 4.0))
+            (f64.add (local.get $y) (f64.const 5.0))
+            (f64.add (local.get $y) (f64.const 6.0))
+            (f64.add (local.get $y) (f64.const 7.0))
+            (v128.load (i32.const 80))
+            (local.set $v)
+            (f64.add) (f64.add) (f64.add) (f64.add) (f64.add) (f64.add)
+            (drop)
+            (i64.add (i64x2.extract_lane 0 (local.get $v))))
+          ;; Test fs_mat_cmp + f64.eq under full 7-GP + large-imm + XMM pressure.
+          (func $spill_cmp_and_feq (param $x i64) (param $y f64) (result i64)
+            (local $c1 i32) (local $c2 i32)
+            (i64.const 0x33445566778899aa)
+            (i64.add (local.get $x) (i64.const 1))
+            (i64.add (local.get $x) (i64.const 2))
+            (i64.add (local.get $x) (i64.const 3))
+            (i64.add (local.get $x) (i64.const 4))
+            (i64.add (local.get $x) (i64.const 5))
+            (i64.add (local.get $x) (i64.const 6))
+            (i64.add (local.get $x) (i64.const 7))
+            (f64.add (local.get $y) (f64.const 1.0))
+            (i64.eq (local.get $x) (i64.const 10))
+            (local.set $c1)
+            (f64.eq (local.get $y) (f64.const 2.5))
+            (local.set $c2)
+            (drop)
+            (i64.add) (i64.add) (i64.add) (i64.add) (i64.add) (i64.add) (i64.add)
+            (i64.add (i64.extend_i32_u (i32.add (i32.mul (local.get $c1) (i32.const 10)) (local.get $c2)))))
+          (func $compute (export "compute") (result i64)
+            (i64.store (i32.const 64) (i64.const 0x0102030405060708))
+            (f64.store (i32.const 72) (f64.const 42.5))
+            (i64.store (i32.const 80) (i64.const 0x0a0b0c0d0e0f1011))
+            (i64.store (i32.const 88) (i64.const 0x1213141516171819))
+            (i64.xor
+              (i64.xor (call $spill_i64_load (i64.const 10))
+                       (call $spill_f64_load (f64.const 2.5)))
+              (i64.xor (call $spill_v128_load (f64.const 2.5))
+                       (call $spill_cmp_and_feq (i64.const 10) (f64.const 2.5)))))
+          (func (export "_start")
+            (call $print (call $compute))))"""
+        # Interpreter oracle without goose::print_i64 import:
+        fs_ref_wat = fs_wat.replace('(import "goose" "print_i64" (func $print (param i64)))', '').replace('(call $print (call $compute))', '(drop (call $compute))')
+        fs_ref_wasm = encode(conf, tmp, "r22_fast_store_ref", fs_ref_wat)
+        want_fs = int(run([cli, "run", str(fs_ref_wasm), "compute"]).stdout.strip().split("(")[1].rstrip(")"))
+        fs_wasm = encode(conf, tmp, "r22_fast_store_spill", fs_wat)
+        res_wg = subprocess.run([wgoose, str(fs_wasm)], input="", capture_output=True, text=True, timeout=60)
+        if res_wg.returncode != 0 or res_wg.stderr or res_wg.stdout.strip() != str(want_fs):
+            raise AssertionError(
+                f"wtime-goose fast_store spill regression failed (rc={res_wg.returncode}): "
+                f"stdout={res_wg.stdout!r} expected={str(want_fs)!r} stderr={res_wg.stderr!r}"
+            )
+
+    # (3) P1-R22-1: >2000 globals (!free_r14) global-accessing always_throws callee via ColdCallStub
+    #     under heavy GP pressure in direct & transitive callers. If R14 dependency is omitted,
+    #     caller pins a small int to R14 and ColdCallStub jumps to $trap_global with bogus R14 -> SIGSEGV (-11)!
+    r14_globs = "\n".join(f"      (global $g{i} (mut i64) (i64.const {i + 7}))" for i in range(2005))
+    r14_wat = f"""(module
+      (memory (export "memory") i64 1 2)
+{r14_globs}
+      (func $trap_global (param $x i64)
+        (if (i64.eqz (local.get $x))
+          (then (call $trap_global (i64.const 1))))
+        (global.set $g2000 (i64.add (global.get $g2000) (local.get $x)))
+        (i64.store (i64.const 0) (global.get $g2000))
+        (unreachable))
+      (func $mid_caller (export "mid_caller") (param $cond i32) (param $a i64) (param $b i64) (result i64)
+        (local $l0 i64) (local $l1 i64) (local $l2 i64) (local $l3 i64)
+        (local $l4 i64) (local $l5 i64) (local $l6 i64) (local $l7 i64) (local $i i64)
+        (if (i64.eqz (local.get $a))
+          (then (return (call $mid_caller (local.get $cond) (i64.const 1) (local.get $b)))))
+        (local.set $l0 (i64.add (local.get $a) (i64.const 1)))
+        (local.set $l1 (i64.add (local.get $b) (i64.const 2)))
+        (local.set $l2 (i64.add (local.get $l0) (local.get $l1)))
+        (local.set $l3 (i64.xor (local.get $l0) (i64.const 3)))
+        (local.set $l4 (i64.xor (local.get $l1) (i64.const 4)))
+        (local.set $l5 (i64.add (local.get $l2) (local.get $l3)))
+        (local.set $l6 (i64.add (local.get $l4) (local.get $l5)))
+        (local.set $l7 (i64.add (local.get $l6) (i64.const 5)))
+        (local.set $i (i64.const 0))
+        (loop $lp
+          (local.set $l0 (i64.add (local.get $l0) (i64.const 1)))
+          (local.set $l1 (i64.add (local.get $l1) (i64.const 2)))
+          (local.set $l2 (i64.add (local.get $l2) (i64.const 3)))
+          (local.set $l3 (i64.add (local.get $l3) (i64.const 4)))
+          (local.set $l4 (i64.add (local.get $l4) (i64.const 5)))
+          (local.set $l5 (i64.add (local.get $l5) (i64.const 6)))
+          (local.set $l6 (i64.add (local.get $l6) (i64.const 7)))
+          (local.set $l7 (i64.add (local.get $l7) (i64.const 8)))
+          (if (local.get $cond)
+            (then (call $trap_global (local.get $l7))))
+          (local.set $i (i64.add (local.get $i) (i64.const 1)))
+          (br_if $lp (i64.lt_u (local.get $i) (i64.const 4))))
+        (i64.add (local.get $a) (i64.add (local.get $b)
+          (i64.add (local.get $l0) (i64.add (local.get $l1) (i64.add (local.get $l2)
+            (i64.add (local.get $l3) (i64.add (local.get $l4) (i64.add (local.get $l5)
+              (i64.add (local.get $l6) (local.get $l7)))))))))))
+      (func $outer_caller (export "outer_caller") (param $cond i32) (param $a i64) (param $b i64) (result i64)
+        (local $p0 i64) (local $p1 i64) (local $p2 i64) (local $p3 i64)
+        (local $p4 i64) (local $p5 i64) (local $p6 i64) (local $i i64)
+        (local.set $p0 (local.get $a))
+        (local.set $p1 (local.get $b))
+        (local.set $p2 (i64.add (local.get $a) (i64.const 10)))
+        (local.set $p3 (i64.add (local.get $b) (i64.const 20)))
+        (local.set $p4 (i64.add (local.get $p2) (local.get $p3)))
+        (local.set $p5 (i64.xor (local.get $p4) (i64.const 99)))
+        (local.set $p6 (i64.add (local.get $p5) (i64.const 1)))
+        (local.set $i (i64.const 0))
+        (loop $lp
+          (local.set $p0 (i64.add (local.get $p0) (call $mid_caller (local.get $cond) (local.get $p1) (local.get $p2))))
+          (local.set $p1 (i64.add (local.get $p1) (i64.const 1)))
+          (local.set $p2 (i64.add (local.get $p2) (i64.const 2)))
+          (local.set $p3 (i64.add (local.get $p3) (i64.const 3)))
+          (local.set $p4 (i64.add (local.get $p4) (i64.const 4)))
+          (local.set $p5 (i64.add (local.get $p5) (i64.const 5)))
+          (local.set $p6 (i64.add (local.get $p6) (i64.const 6)))
+          (local.set $i (i64.add (local.get $i) (i64.const 1)))
+          (br_if $lp (i64.lt_u (local.get $i) (i64.const 2))))
+        (i64.add (local.get $a) (i64.add (local.get $b)
+          (i64.add (local.get $p0) (i64.add (local.get $p1) (i64.add (local.get $p2)
+            (i64.add (local.get $p3) (i64.add (local.get $p4) (i64.add (local.get $p5) (local.get $p6))))))))))
+      (func (export "hot") (result i64) (call $outer_caller (i32.const 0) (i64.const 10) (i64.const 20)))
+      (func (export "mid_hot") (result i64) (call $mid_caller (i32.const 0) (i64.const 10) (i64.const 20)))
+      (func (export "_start")
+        (if (i64.ne (call $outer_caller (i32.const 0) (i64.const 10) (i64.const 20)) (i64.const 0))
+          (then (nop)))))"""
+    r14_ref_wasm = encode(conf, tmp, "r22_r14_ref", r14_wat)
+    want_r14 = int(run([cli, "run", str(r14_ref_wasm), "hot"]).stdout.strip().split("(")[1].rstrip(")"))
+    r14_ok_wat = r14_wat.replace(
+        "(if (i64.ne (call $outer_caller (i32.const 0) (i64.const 10) (i64.const 20)) (i64.const 0))\n          (then (nop)))",
+        f"(if (i64.ne (call $outer_caller (i32.const 0) (i64.const 10) (i64.const 20)) (i64.const {want_r14})) (then (unreachable)))",
+    )
+    r14_trap_mid_wat = r14_wat.replace(
+        "(if (i64.ne (call $outer_caller (i32.const 0) (i64.const 10) (i64.const 20)) (i64.const 0))\n          (then (nop)))",
+        "(drop (call $mid_caller (i32.const 1) (i64.const 10) (i64.const 20)))",
+    )
+    r14_trap_outer_wat = r14_wat.replace(
+        "(if (i64.ne (call $outer_caller (i32.const 0) (i64.const 10) (i64.const 20)) (i64.const 0))\n          (then (nop)))",
+        "(drop (call $mid_caller (i32.const 0) (i64.const 1) (i64.const 2))) (drop (call $outer_caller (i32.const 1) (i64.const 10) (i64.const 20)))",
+    )
+    r14_ok_wasm = encode(conf, tmp, "r22_r14_ok", r14_ok_wat)
+    r14_trap_mid_wasm = encode(conf, tmp, "r22_r14_trap_mid", r14_trap_mid_wat)
+    r14_trap_outer_wasm = encode(conf, tmp, "r22_r14_trap_outer", r14_trap_outer_wat)
+    for extra, tag in (([], "opt"), (["--guard-pages"], "gp"), (["--target-cpu", "x86-64-v2"], "v2"), (["--baseline"], "base")):
+        exe_ok = tmp / f"r22_r14_ok-{tag}.elf"
+        run([aot, str(r14_ok_wasm), "--backend", "x64", *extra, "-o", str(exe_ok)])
+        run([str(exe_ok)])
+        for tname, twasm in (("mid", r14_trap_mid_wasm), ("outer", r14_trap_outer_wasm)):
+            exe_tr = tmp / f"r22_r14_trap_{tname}-{tag}.elf"
+            run([aot, str(twasm), "--backend", "x64", *extra, "-o", str(exe_tr)])
+            res_tr = subprocess.run([str(exe_tr)], capture_output=True)
+            assert res_tr.returncode == 1 and b"Trap: unreachable" in res_tr.stderr, (
+                f"r22_r14_trap_{tname}({tag}) expected rc=1 + Trap: unreachable, got rc={res_tr.returncode} stderr={res_tr.stderr!r}"
+            )
+
+
 def main() -> int:
     build_dir = ROOT / "build"
     if len(sys.argv) > 1:
@@ -2407,6 +2759,7 @@ def main() -> int:
     wgoose = str(build_dir / "wtime-goose")
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
+        check_r22_audit_regressions(aot, conf, cli, wgoose, tmp)
         check_cold_stub_vol_pinned(aot, conf, cli, tmp)
         check_cold_trap_inline_and_copy_prop(aot, conf, cli, tmp)
         check_crc32_avx2_and_leaf_traps(aot, conf, tmp)

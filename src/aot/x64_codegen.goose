@@ -514,8 +514,6 @@ fn x64_compute_reg_usage(a: X64Asm&, m: const wdec::Module&, cdylib: bool, store
     }
     var edge_src: i64[>..] = [];
     var edge_dst: i64[>..] = [];
-    var edge_r14: bool[>..] = [];
-    let ignore_throws = !a.exceptions;
     for bi in 0..m.bodies.len {
         let f = imp_n + bi;
         let body = m.bodies[bi];
@@ -538,8 +536,6 @@ fn x64_compute_reg_usage(a: X64Asm&, m: const wdec::Module&, cdylib: bool, store
                 if callee < total && callee != f {
                     edge_src.push(f);
                     edge_dst.push(callee);
-                    let skip_r14 = ignore_throws && op == 0x10 && callee < a.always_throws.len && a.always_throws[callee];
-                    edge_r14.push(!skip_r14);
                 }
             }
             if ins.imm_kind == wdec::IMM_MEMARG || ins.imm_kind == wdec::IMM_MEMLANE {
@@ -556,7 +552,7 @@ fn x64_compute_reg_usage(a: X64Asm&, m: const wdec::Module&, cdylib: bool, store
             let s = edge_src[k];
             let d = edge_dst[k];
             if a.uses_r13[d] && !a.uses_r13[s] { a.uses_r13[s] = true; changed = true; }
-            if edge_r14[k] && a.uses_r14[d] && !a.uses_r14[s] { a.uses_r14[s] = true; changed = true; }
+            if a.uses_r14[d] && !a.uses_r14[s] { a.uses_r14[s] = true; changed = true; }
         }
     }
 }
