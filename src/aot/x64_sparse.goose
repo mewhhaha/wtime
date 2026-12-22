@@ -638,41 +638,48 @@ fn sparse_find_plan(set: const SparsePlanSet&, blk_ip: i64) -> i32 {
     return -1;
 }
 
-fn sparse_load_local32(a: X64Asm&, vs: const X64VState&, offsets: const i32[:], dst: u8, idx: u32) {
+fn sparse_load_local32(a: X64Asm&, vs: const X64VState&, offsets: const i32[:], dst: u8, idx: u32, rdi_disp: i32 = 0, r11_disp: i32 = 0) {
     let lr = vs.local_reg[idx];
     if lr >= 0 {
         let r = lr as! u8;
-        if dst != r { x64_mov_rr(a, false, dst, r); }
+        if r == RDI && rdi_disp != 0 { x64_mov_rm(a, false, dst, RBP, rdi_disp); }
+        else if r == R11 && r11_disp != 0 { x64_mov_rm(a, false, dst, RBP, r11_disp); }
+        else if dst != r { x64_mov_rr(a, false, dst, r); }
     } else {
         x64_mov_rm(a, false, dst, RBP, vs_ldisp(vs, offsets, idx));
     }
 }
 
-fn sparse_store_local32(a: X64Asm&, vs: const X64VState&, offsets: const i32[:], idx: u32, src: u8) {
+fn sparse_store_local32(a: X64Asm&, vs: const X64VState&, offsets: const i32[:], idx: u32, src: u8, rdi_disp: i32 = 0, r11_disp: i32 = 0) {
     let lr = vs.local_reg[idx];
     if lr >= 0 {
         let r = lr as! u8;
-        if r != src { x64_mov_rr(a, false, r, src); }
+        if r == RDI && rdi_disp != 0 { x64_mov_mr(a, true, RBP, rdi_disp, src); }
+        else if r == R11 && r11_disp != 0 { x64_mov_mr(a, true, RBP, r11_disp, src); }
+        else if r != src { x64_mov_rr(a, false, r, src); }
     } else {
         x64_mov_mr(a, true, RBP, vs_ldisp(vs, offsets, idx), src);
     }
 }
 
-fn sparse_load_limit32(a: X64Asm&, vs: const X64VState&, offsets: const i32[:], dst: u8, plan: const SparseLoopPlan&) {
+fn sparse_load_limit32(a: X64Asm&, vs: const X64VState&, offsets: const i32[:], dst: u8, plan: const SparseLoopPlan&, rdi_disp: i32 = 0, r11_disp: i32 = 0) {
     if plan.limit_is_const {
         x64_mov_ri_opt(a, false, dst, plan.limit_const as u64);
     } else {
-        sparse_load_local32(a, vs, offsets, dst, plan.limit_local);
+        sparse_load_local32(a, vs, offsets, dst, plan.limit_local, rdi_disp, r11_disp);
     }
 }
 
-fn sparse_limit_reg(a: X64Asm&, vs: const X64VState&, offsets: const i32[:], plan: const SparseLoopPlan&) -> u8 {
+fn sparse_limit_reg(a: X64Asm&, vs: const X64VState&, offsets: const i32[:], plan: const SparseLoopPlan&, scratch: u8 = R11, rdi_disp: i32 = 0, r11_disp: i32 = 0) -> u8 {
     if !plan.limit_is_const {
         let lr = vs.local_reg[plan.limit_local];
-        if lr >= 0 { return lr as! u8; }
+        if lr >= 0 {
+            let r = lr as! u8;
+            if (r != RDI || rdi_disp == 0) && (r != R11 || r11_disp == 0) { return r; }
+        }
     }
-    sparse_load_limit32(a, vs, offsets, R11, plan);
-    return R11;
+    sparse_load_limit32(a, vs, offsets, scratch, plan, rdi_disp, r11_disp);
+    return scratch;
 }
 
 fn sparse_store_limit_to_v(a: X64Asm&, vs: const X64VState&, offsets: const i32[:], plan: const SparseLoopPlan&) {
@@ -697,6 +704,8 @@ recursive fn sparse_emit_node(
     idx: i32,
     plan: const SparseLoopPlan&,
     traps: X64Traps,
+    rdi_disp: i32 = 0,
+    r11_disp: i32 = 0,
 ) {
     let n = nodes[idx];
     if n.kind == SN_CONST {
@@ -704,11 +713,11 @@ recursive fn sparse_emit_node(
         return;
     }
     if n.kind == SN_LOCAL {
-        sparse_load_local32(a, vs, offsets, RAX, n.val);
+        sparse_load_local32(a, vs, offsets, RAX, n.val, rdi_disp, r11_disp);
         return;
     }
     if n.kind == SN_EQZ_INV {
-        sparse_emit_node(a, vs, offsets, nodes, n.a, plan, traps);
+        sparse_emit_node(a, vs, offsets, nodes, n.a, plan, traps, rdi_disp, r11_disp);
         x64_test_rr(a, false, RAX, RAX);
         x64_setcc(a, CC_E, RAX);
         x64_movzx_r8(a, RAX, RAX);
@@ -718,7 +727,7 @@ recursive fn sparse_emit_node(
     let rn = nodes[n.b];
     let op = n.op;
     if rn.kind == SN_CONST {
-        sparse_emit_node(a, vs, offsets, nodes, n.a, plan, traps);
+        sparse_emit_node(a, vs, offsets, nodes, n.a, plan, traps, rdi_disp, r11_disp);
         let imm = rn.val as! i32;
         if op == 0x6A { if imm != 0 { x64_add_ri(a, false, RAX, imm); } return; }
         if op == 0x6B { if imm != 0 { x64_sub_ri(a, false, RAX, imm); } return; }
@@ -736,12 +745,12 @@ recursive fn sparse_emit_node(
         }
         x64_mov_ri_opt(a, false, RCX, rn.val as u64);
     } else if rn.kind == SN_LOCAL {
-        sparse_emit_node(a, vs, offsets, nodes, n.a, plan, traps);
-        sparse_load_local32(a, vs, offsets, RCX, rn.val);
+        sparse_emit_node(a, vs, offsets, nodes, n.a, plan, traps, rdi_disp, r11_disp);
+        sparse_load_local32(a, vs, offsets, RCX, rn.val, rdi_disp, r11_disp);
     } else {
-        sparse_emit_node(a, vs, offsets, nodes, n.a, plan, traps);
+        sparse_emit_node(a, vs, offsets, nodes, n.a, plan, traps, rdi_disp, r11_disp);
         x64_push(a, RAX);
-        sparse_emit_node(a, vs, offsets, nodes, n.b, plan, traps);
+        sparse_emit_node(a, vs, offsets, nodes, n.b, plan, traps, rdi_disp, r11_disp);
         x64_mov_rr(a, false, RCX, RAX);
         x64_pop(a, RAX);
     }
@@ -816,8 +825,10 @@ fn sparse_emit_enter(
 ) -> i64 {
     let plan = set.plans[plan_idx];
     let nodes = set.nodes[plan.nodes_start..plan.nodes_start + plan.nodes_len];
-    let sec_disp = slot_base_disp - depth * 16;
+    let sec_disp = slot_base_disp - depth * 32;
     let k1_disp = sec_disp - 8;
+    let rdi_disp = if (vs.pinned_mask & vs_reg_bit(RDI)) != 0 { sec_disp - 16 } else { 0 };
+    let r11_disp = if (vs.pinned_mask & vs_reg_bit(R11)) != 0 { sec_disp - 24 } else { 0 };
 
     vs_flush(a, vs, offsets, false);
     vs_vcache_clear(vs);
@@ -827,42 +838,47 @@ fn sparse_emit_enter(
     let latch_lbl = x64_new_label(a);
     let normal_exit_lbl = x64_new_label(a);
     let exit_lbl = x64_new_label(a);
+    let has_saved = rdi_disp != 0 || r11_disp != 0;
+    let early_exit_lbl = if has_saved { x64_new_label(a) } else { exit_lbl };
+    let early_normal_lbl = if has_saved { x64_new_label(a) } else { normal_exit_lbl };
+
+    if rdi_disp != 0 { x64_mov_mr(a, true, RBP, rdi_disp, RDI); }
+    if r11_disp != 0 { x64_mov_mr(a, true, RBP, r11_disp, R11); }
 
     // 1. Entry guard `init <u limit`: when false, exit immediately with `v == init`
     //    and without evaluating `k1`/`k2` (preserves exact trap semantics).
-    let lim_r = sparse_limit_reg(a, vs, offsets, plan);
+    let lim_r = sparse_limit_reg(a, vs, offsets, plan, R11, rdi_disp, r11_disp);
     if plan.init_known_zero {
         if plan.limit_is_const {
-            if plan.limit_const == 0 { x64_jmp(a, exit_lbl); }
+            if plan.limit_const == 0 { x64_jmp(a, early_exit_lbl); }
         } else {
             x64_test_rr(a, false, lim_r, lim_r);
-            x64_jcc(a, CC_E, exit_lbl);
+            x64_jcc(a, CC_E, early_exit_lbl);
         }
     } else {
-        sparse_load_local32(a, vs, offsets, RDI, plan.v_local);
+        sparse_load_local32(a, vs, offsets, RDI, plan.v_local, rdi_disp, r11_disp);
         x64_cmp_rr(a, false, RDI, lim_r);
-        x64_jcc(a, CC_AE, exit_lbl);
+        x64_jcc(a, CC_AE, early_exit_lbl);
     }
 
     // 2. Evaluate key(s) and narrow to ascending matching indices in `[init, limit)`.
     if !plan.two_keys {
-        sparse_emit_node(a, vs, offsets, nodes, plan.k1_node, plan, traps);
+        sparse_emit_node(a, vs, offsets, nodes, plan.k1_node, plan, traps, rdi_disp, r11_disp);
         if !plan.init_known_zero {
             x64_cmp_rr(a, false, RAX, RDI);
             x64_cmovcc(a, false, CC_B, RAX, lim_r);
         }
         x64_cmp_rr(a, false, RAX, lim_r);
-        x64_jcc(a, CC_AE, normal_exit_lbl);
-        sparse_store_local32(a, vs, offsets, plan.v_local, RAX);
-        x64_bind(a, body_lbl);
+        x64_jcc(a, CC_AE, early_normal_lbl);
+        sparse_store_local32(a, vs, offsets, plan.v_local, RAX, rdi_disp, r11_disp);
     } else {
-        sparse_emit_node(a, vs, offsets, nodes, plan.k1_node, plan, traps);
+        sparse_emit_node(a, vs, offsets, nodes, plan.k1_node, plan, traps, rdi_disp, r11_disp);
         if plan.init_known_zero {
             x64_mov_rr(a, false, RDI, RAX);
         } else {
             x64_mov_mr(a, true, RBP, k1_disp, RAX);
         }
-        sparse_emit_node(a, vs, offsets, nodes, plan.k2_node, plan, traps);
+        sparse_emit_node(a, vs, offsets, nodes, plan.k2_node, plan, traps, rdi_disp, r11_disp);
         if plan.init_known_zero {
             x64_mov_rr(a, false, RCX, RDI);
         } else {
@@ -890,11 +906,25 @@ fn sparse_emit_enter(
             x64_cmovcc(a, false, CC_B, RAX, lim_r);
         }
         x64_cmp_rr(a, false, RDX, lim_r);
-        x64_jcc(a, CC_AE, normal_exit_lbl);
-        sparse_store_local32(a, vs, offsets, plan.v_local, RDX);
+        x64_jcc(a, CC_AE, early_normal_lbl);
+        sparse_store_local32(a, vs, offsets, plan.v_local, RDX, rdi_disp, r11_disp);
         x64_mov_mr(a, true, RBP, sec_disp, RAX);
-        x64_bind(a, body_lbl);
     }
+
+    if has_saved {
+        if rdi_disp != 0 { x64_mov_rm(a, true, RDI, RBP, rdi_disp); }
+        if r11_disp != 0 { x64_mov_rm(a, true, R11, RBP, r11_disp); }
+        x64_jmp(a, body_lbl);
+        x64_bind(a, early_exit_lbl);
+        if rdi_disp != 0 { x64_mov_rm(a, true, RDI, RBP, rdi_disp); }
+        if r11_disp != 0 { x64_mov_rm(a, true, R11, RBP, r11_disp); }
+        x64_jmp(a, exit_lbl);
+        x64_bind(a, early_normal_lbl);
+        if rdi_disp != 0 { x64_mov_rm(a, true, RDI, RBP, rdi_disp); }
+        if r11_disp != 0 { x64_mov_rm(a, true, R11, RBP, r11_disp); }
+        x64_jmp(a, normal_exit_lbl);
+    }
+    x64_bind(a, body_lbl);
 
     // Keep exact 3-level Wasm block nesting (`block @1`, `loop @2`, `if/block @3`)
     // so every `br` inside `<match_body>` resolves to the right target.
@@ -942,7 +972,7 @@ fn sparse_emit_latch(
 
     if plan.two_keys {
         x64_mov_rm(a, false, RAX, RBP, act.sec_disp);
-        let lim_r = sparse_limit_reg(a, vs, offsets, plan);
+        let lim_r = sparse_limit_reg(a, vs, offsets, plan, RCX);
         x64_cmp_rr(a, false, RAX, lim_r);
         x64_jcc(a, CC_AE, act.normal_exit_lbl);
         sparse_store_local32(a, vs, offsets, plan.v_local, RAX);
