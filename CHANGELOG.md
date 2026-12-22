@@ -4,6 +4,31 @@ All notable changes to `wtime` are documented in this file.
 
 ## Unreleased
 
+## [0.18.33] - 2026-12-22
+
+### Fixed
+
+- Require pairwise-distinct increment temporaries (`t1 != t2 && t1 != t3 && t2 != t3`)
+  distinct from `cursor`, and reject `has_byte_tmp && tee_loc == byte_tmp`, in
+  `src/aot/x64_crc32.goose` so aliased loops never match the unit-stride PCLMULQDQ
+  accelerator ([#53](https://github.com/mewhhaha/wtime/pull/53)).
+- Use `R11` instead of `R10` for large-immediate spills in `fs_flush_raw`, re-check
+  live `st.reg_mask | avoid` and `st.xmm_mask | avoid` after `fs_flush_all` in
+  `fs_alloc_reg` / `fs_alloc_xmm`, and allocate the result GP register before
+  `ucomisd`/`ucomiss` in `src/aot/x64_fast_store.goose`
+  ([#53](https://github.com/mewhhaha/wtime/pull/53)).
+- Conservatively propagate interprocedural `R14` globals-base dependency across all
+  direct calls including `always_throws` callees in `src/aot/x64_codegen.goose`
+  ([#53](https://github.com/mewhhaha/wtime/pull/53)).
+
+### Testing
+
+- Fix the cold-trap negative control in `scripts/check_x64_opt_regressions.py` to
+  eliminate secondary caller failure and add a guard-disabled control, and add
+  `check_r22_audit_regressions` covering CRC-32 temporary aliasing, Fast Store
+  register-pressure spills, and direct/transitive `R14` cold-call traps
+  ([#53](https://github.com/mewhhaha/wtime/pull/53)).
+
 ## [0.18.32] - 2026-12-22
 
 ### Fixed
