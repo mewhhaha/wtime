@@ -4,6 +4,28 @@ All notable changes to `wtime` are documented in this file.
 
 ## Unreleased
 
+## [0.18.36] - 2026-12-22
+
+### Changed
+
+- Upgrade the pinned CI and Docker bootstrap compilers from `goosew v2026.6-7` +
+  `wtime-aot v0.17.1` to `goosew v2026.6-18` + `wtime-aot v0.18.35` with
+  explicit `--wasm-fixed-regions` on single-linear-memory builds, cutting
+  `wtime-aot` self-hosted compile wall time by 6.3% (`-O2 --jobs 1`), 7.6%
+  (`-O2 --jobs 4`), and 9.0% (`--baseline --jobs 1`) and shrinking
+  `wtime-aot` by 4.5% (`scripts/build.py`, `scripts/test.py`,
+  `scripts/check_examples.py`, `.github/workflows/ci.yml`, `Dockerfile`).
+- Filter `goose.grown_bytes` alongside `goose.reserve` in embedding C API
+  export tables (`src/aot/x64_codegen.goose`, `src/c_api_arm_link.goose`).
+
+### Fixed
+
+- 8-byte align all stack-allocated `u8[N]` native struct buffers passed to
+  Windows `ntdll` and Win32 APIs via `wosapi::address` (`win_align_off`),
+  preventing `STATUS_DATATYPE_MISALIGNMENT` when `goosew` inlines callers
+  (`src/wasi/windows/`, `src/wasi/tool/{native,channel}.goose`,
+  `src/aot/windows_process.goose`).
+
 ## [0.18.35] - 2026-12-22
 
 ### Changed
