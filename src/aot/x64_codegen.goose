@@ -39,6 +39,7 @@ import aot.store_gc;
 import aot.x64_loops;
 import aot.x64_sparse;
 import aot.x64_byte_loops;
+import aot.x64_crc32;
 import aot.x64_vec_loops;
 import aot.x64_outer;
 import aot.x64_axpy;
@@ -498,21 +499,23 @@ fn x64_compute_can_throw(m: const wdec::Module&, cdylib: bool, store: bool, out:
 // Interprocedural R13 (mem0_len) and R14 (globals) usage analysis.
 // Functions with !out_r13[f] (under implicit guards) or !out_r14[f] can safely pin R13/R14
 // as extra callee-saved GP registers without breaking any transitive callee.
-fn x64_compute_reg_usage(m: const wdec::Module&, cdylib: bool, store: bool, out_r13: bool[>..]&, out_r14: bool[>..]&) {
-    out_r13.clear();
-    out_r14.clear();
+fn x64_compute_reg_usage(a: X64Asm&, m: const wdec::Module&, cdylib: bool, store: bool) {
+    a.uses_r13.clear();
+    a.uses_r14.clear();
     if cdylib || store { return; }
     let total = wdec::mod_total_funcs(m);
     let imp_n = m.imported_funcs as i64;
     let multi_mem = m.imported_memories > 0 || m.memories.len > 1;
-    out_r13.resize(total, multi_mem);
-    out_r14.resize(total, false);
+    a.uses_r13.resize(total, multi_mem);
+    a.uses_r14.resize(total, false);
     for i in 0..imp_n {
-        out_r13[i] = true;
-        out_r14[i] = true;
+        a.uses_r13[i] = true;
+        a.uses_r14[i] = true;
     }
     var edge_src: i64[>..] = [];
     var edge_dst: i64[>..] = [];
+    var edge_r14: bool[>..] = [];
+    let ignore_throws = !a.exceptions;
     for bi in 0..m.bodies.len {
         let f = imp_n + bi;
         let body = m.bodies[bi];
@@ -535,14 +538,16 @@ fn x64_compute_reg_usage(m: const wdec::Module&, cdylib: bool, store: bool, out_
                 if callee < total && callee != f {
                     edge_src.push(f);
                     edge_dst.push(callee);
+                    let skip_r14 = ignore_throws && op == 0x10 && callee < a.always_throws.len && a.always_throws[callee];
+                    edge_r14.push(!skip_r14);
                 }
             }
             if ins.imm_kind == wdec::IMM_MEMARG || ins.imm_kind == wdec::IMM_MEMLANE {
                 if ins.b != 0 || ins.u64_val > 0x7FFFFFEF { u13 = true; }
             }
         }
-        out_r13[f] = u13;
-        out_r14[f] = u14;
+        a.uses_r13[f] = u13;
+        a.uses_r14[f] = u14;
     }
     var changed = true;
     while changed {
@@ -550,8 +555,8 @@ fn x64_compute_reg_usage(m: const wdec::Module&, cdylib: bool, store: bool, out_
         for k in 0..edge_src.len {
             let s = edge_src[k];
             let d = edge_dst[k];
-            if out_r13[d] && !out_r13[s] { out_r13[s] = true; changed = true; }
-            if out_r14[d] && !out_r14[s] { out_r14[s] = true; changed = true; }
+            if a.uses_r13[d] && !a.uses_r13[s] { a.uses_r13[s] = true; changed = true; }
+            if edge_r14[k] && a.uses_r14[d] && !a.uses_r14[s] { a.uses_r14[s] = true; changed = true; }
         }
     }
 }
@@ -1966,6 +1971,19 @@ fn x64_compile_func_body(
                 let rest_pre = m.insns[ip..body.insns_start+body.insns_len];
                 x64_vec_loop(a, v_st, offsets, m, body_idx, rest_pre, primary64, el);
             }
+            if op == 3 && optimize && !store && !spectre && !controls && !hr_active &&
+                !recording && !a.recording_layout && !a.outlining && !debug_info && !inline_body &&
+                m.memories.len > 0 && m.imported_memories == 0 && !first_memory.shared && steps.len == 0 && v_st && vs_active &&
+                a.has_hw_caps && !a.windows_abi && !a.small && fuel_trap < 0 &&
+                (a.free_r13_r14 || (v_st.pinned_mask & vs_reg_bit(R13)) == 0) &&
+                (v_st.pinned_mask & vs_reg_bit(R15)) == 0 &&
+                v_st.stack.len == 0 && v_st.live_mask == 0 && v_st.xmm_live_mask == 0 && sums.count == 0 {
+                let rest_crc = m.insns[ip..body.insns_start+body.insns_len];
+                if x64_crc32_loop(a, v_st, offsets, rest_crc, primary64) {
+                    vs_vcache_clear(v_st);
+                    vs_gpcache_clear(v_st);
+                }
+            }
             if op == 0x03 && optimize && !store && !recording && !a.outlining && !a.recording_layout {
                 // In library functions, preserve the loop alignment
                 // by compacting only the code following the last alignment.
@@ -2286,6 +2304,13 @@ fn x64_compile_func_body(
                 // A defined callee traces its own parameters. These
                 // original copies can be reused by its tail callees.
                 if ins.a >= m.imported_funcs { replaced = words as u32; }
+            }
+            let v_c14 = vs;
+            if v_c14 && !a.free_r13_r14 && !a.free_r14 && !a.exceptions && a.native_program
+                && (v_c14.pinned_mask & vs_reg_bit(R14)) != 0
+                && (((ins.a as i64) < a.always_throws.len && a.always_throws[ins.a])
+                    || (ip + 1 < body.insns_start + body.insns_len && m.insns[ip + 1].opcode == 0x00)) {
+                x64_lea_disp(a, R14, R15, 1024);
             }
             x64_call(a, func_lbls[ins.a]);
             if a.collect >= 0 { a.collect_return = a.code.len; }
@@ -4334,7 +4359,7 @@ fn compile_x64_emit_opt_bodies(
     x64_compute_always_throws(m, a.always_throws);
     let saved_cold_out = a.cold_outlining;
     a.cold_outlining = !cdylib && !a.windows_abi && !spectre && pgo == null && !debug_info && !a.recording_layout && !a.splitting && !a.outlining;
-    if !cdylib && !spectre && !a.free_r13_r14 { x64_compute_reg_usage(m, cdylib, false, a.uses_r13, a.uses_r14); }
+    if !cdylib && !spectre && !a.free_r13_r14 { x64_compute_reg_usage(a, m, cdylib, false); }
     var live_funcs: u8[>..] = [];
     let use_dce = pgo == null;
     if use_dce { x64_compute_live_decoded(m, live_funcs); }
@@ -4925,6 +4950,7 @@ fn compile_x64_emit_all(
     if (direct_cli && !store_host) || direct_goose { host_cli_options(a, direct_goose); } else { host_options(a); }
     if guards { x64_mov_mi32(a,true,R15,OWNER_CONTROL,0); }
     x64_require_isa(a,bad_isa);
+    if a.has_hw_caps { x64_probe_hw_caps(a); }
     let command = if thread >= 0 { x64_view_worker(a,m,thread,worker,stack_ctx) } else { -1 };
     let te = x64_init_tables(a, m, traps.table_bounds);
     if !wtype::err_is_ok(te) { return te; }
@@ -5044,6 +5070,7 @@ fn compile_x64_after_imports(
     if m.imported_tables != 0 { return wtype::err_new(wtype::ErrorKind.Link, "x64 requires locally defined tables"); }
     let base: u32 = if cdylib { 128 } else { 1024 };
     a.native_program = !cdylib;
+    a.has_hw_caps = !cdylib && !a.windows_abi;
     let has_gc = x64_module_has_gc(m);
     let has_globals = m.globals.len != 0 || m.imported_globals != 0;
     let has_segs = m.elements.len != 0 || m.data.len != 0;
