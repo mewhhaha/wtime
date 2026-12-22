@@ -263,6 +263,8 @@ fn fs_alloc_reg(a: waot::X64Asm&, st: FastState&, avoid: u32 = 0) -> u8 {
             return cand;
         }
     }
+    // Unreachable: fs_flush_all clears every scratch reg outside avoid; fail loudly instead of silently clobbering RAX.
+    exit(1);
     return waot::RAX;
 }
 
@@ -284,6 +286,8 @@ fn fs_alloc_xmm(a: waot::X64Asm&, st: FastState&, avoid: u32 = 0) -> u8 {
             return xu;
         }
     }
+    // Unreachable: fs_flush_all clears every XMM scratch reg outside avoid; fail loudly instead of silently clobbering XMM0.
+    exit(1);
     return 0;
 }
 
