@@ -1576,8 +1576,9 @@ fn vs_emit_cold_stubs(a: X64Asm&, pool: const ColdStubPool&) {
             if a.labels[common] >= 0 { continue; }
             x64_bind(a, common);
         }
-        // Save any live scratch regs that were below args at the call site
-        for r in VS_SCRATCH_REGS {
+        // Save any live scratch or volatile-pinned regs below args at the call site
+        let cold_save_regs: u8[7] = [RAX, RCX, RDX, RDI, R11, R10, RSI];
+        for r in cold_save_regs {
             if (stub.live_below & vs_reg_bit(r)) != 0 { x64_push(a, r); }
         }
         if stub.vcache_mask != 0 {
@@ -1619,10 +1620,10 @@ fn vs_emit_cold_stubs(a: X64Asm&, pool: const ColdStubPool&) {
                 x -= 1;
             }
         }
-        // Restore live scratch regs in reverse order
-        var idx: i64 = 4;
+        // Restore live scratch and volatile-pinned regs in reverse order
+        var idx: i64 = 6;
         while idx >= 0 {
-            let r = VS_SCRATCH_REGS[idx];
+            let r = cold_save_regs[idx];
             if (stub.live_below & vs_reg_bit(r)) != 0 { x64_pop(a, r); }
             idx -= 1;
         }
@@ -1639,9 +1640,10 @@ fn vs_emit_cold_stubs(a: X64Asm&, pool: const ColdStubPool&) {
         x64_call(a, t.func_lbl);
         x64_jmp(a, pool.traps_unreachable);
     }
+    let cold_call_regs: u8[7] = [RAX, RCX, RDX, RDI, R11, R10, RSI];
     for c in pool.calls {
         x64_bind(a, c.cold_lbl);
-        for r in VS_SCRATCH_REGS {
+        for r in cold_call_regs {
             if (c.live_below & vs_reg_bit(r)) != 0 { x64_push(a, r); }
         }
         if c.vcache_mask != 0 {
@@ -1698,9 +1700,9 @@ fn vs_emit_cold_stubs(a: X64Asm&, pool: const ColdStubPool&) {
                 x -= 1;
             }
         }
-        var idx: i64 = 4;
+        var idx: i64 = 6;
         while idx >= 0 {
-            let r = VS_SCRATCH_REGS[idx];
+            let r = cold_call_regs[idx];
             if (c.live_below & vs_reg_bit(r)) != 0 { x64_pop(a, r); }
             idx -= 1;
         }
@@ -2930,6 +2932,8 @@ fn vs_init(
     vol_r10_rsi: bool = false,
     baseline: bool = false,
     allow_vol_rdi_r11: bool = false,
+    free_r13_r14: bool = false,
+    free_r14: bool = false,
 ) {
     vs.active = true;
     vs.allow_cold_calls = allow_cold_traps;
@@ -3174,7 +3178,13 @@ fn vs_init(
                 || ((ins.imm_kind == wdec::IMM_MEMARG || ins.imm_kind == wdec::IMM_MEMLANE) && ins.b != 0)) {
                 vol_clob_ips.push(ip);
             }
-            if op == 0x23 || op == 0x24 { uses_r14 = true; }
+            if op == 0x23 || op == 0x24 {
+                uses_r14 = true;
+                if free_r13_r14 || free_r14 { uses_r15 = true; }
+            }
+            if free_r13_r14 && (ins.imm_kind == wdec::IMM_MEMARG || ins.imm_kind == wdec::IMM_MEMLANE) {
+                uses_r15 = true;
+            }
             if op == 0xFC0A || op == 0xFC0B
                 || ((ins.imm_kind == wdec::IMM_MEMARG || ins.imm_kind == wdec::IMM_MEMLANE) && ins.b != 0) {
                 has_bulk_or_extra = true;
@@ -7268,7 +7278,7 @@ fn vs_emit_cold_call(
         args_len: nargs,
         extract_lane: elane,
         ret_xmm: if fused_vloc >= 0 { target_xmm as! i8 } else { 0 },
-        live_below: vs.live_mask | gpc_mask,
+        live_below: vs.live_mask | gpc_mask | vs.vol_pinned_mask,
         vcache_mask: vc_mask,
     });
     if kind == 1 {
@@ -8240,7 +8250,7 @@ fn vs_step(
                     if vs.gp_cache[r] >= 0 { gpc_mask |= vs_reg_bit(r); }
                 }
             }
-            let live_below = (vs.live_mask & ~m0 & ~m1) | gpc_mask;
+            let live_below = (vs.live_mask & ~m0 & ~m1) | gpc_mask | vs.vol_pinned_mask;
             var vc_mask: u16 = vs.xmm_pinned_mask as! u16;
             for i in 0..vs.vcache_count {
                 if vs.vcache_locals[i] >= 0 { vc_mask |= vs_reg_bit(vs.vcache_regs[i] as! u8) as! u16; }
@@ -8325,7 +8335,7 @@ fn vs_step(
                 if vs.gp_cache[r] >= 0 && r != dst { gpc_mask |= vs_reg_bit(r); }
             }
         }
-        let live_below = (vs.live_mask & ~vs_reg_bit(dst) & ~m1) | gpc_mask;
+        let live_below = (vs.live_mask & ~vs_reg_bit(dst) & ~m1) | gpc_mask | (vs.vol_pinned_mask & ~vs_reg_bit(dst));
         var vc_mask: u16 = vs.xmm_pinned_mask as! u16;
         for i in 0..vs.vcache_count {
             if vs.vcache_locals[i] >= 0 { vc_mask |= vs_reg_bit(vs.vcache_regs[i] as! u8) as! u16; }
