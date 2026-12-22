@@ -115,6 +115,7 @@ fn lookup(paths: const u8[:], name: const u8[:], out: u8[>..]&) -> bool {
         if i != paths.len && paths[i] != wproc::PATH_SEPARATOR { continue; }
         if i > at {
             join(out,paths[at..i],name);
+            if wproc::WINDOWS { out.append(".exe"); }
             if wproc::executable(out) { return true; }
             out.clear();
         }
@@ -131,8 +132,13 @@ fn begin(s: Toolchain&, cache: const u8[:]) {
     if !random_bytes(nonce) { fail(s,"could not choose build directory"); }
     s.leaf.append(".work-");
     for b in nonce { wtype::append_hex_padded(s.leaf,b,2); }
-    let root = wwasi::native_cache_dir(cache,0);
-    if root < 0 { fail(s,"failed to open private build cache"); }
+    // The caller already created the outer directory with inherited permissions.
+    // Let Windows create the actual cache with the current user's private ACL.
+    var private_dir: u8[>..] = [];
+    if wproc::WINDOWS { join(private_dir,cache,"native"); }
+    else { private_dir.append(cache); }
+    let root = wwasi::native_cache_dir(private_dir,0);
+    if root < 0 { fail(s,str("failed to open private build cache (",root,")")); }
     if wwasi::platform_mutate(root,s.leaf,0,"",0) < 0 {
         let _ = wwasi::native_ctl(root,0,0);
         fail(s,"failed to create build directory");
@@ -198,7 +204,11 @@ fn identify(s: Toolchain&, o: const waot::Options&, cache: u8[>..]&,
     cache.append(s.root);
     if !stamp(s.compiler,s.saved) { fail(s,"failed to identify compiler"); }
     format(s.vars,"PATH=",s.paths,"\x00");
-    if wproc::WINDOWS { preserved(s.vars,"SystemRoot"); }
+    if wproc::WINDOWS {
+        preserved(s.vars,"SystemRoot");
+        preserved(s.vars,"TEMP");
+        preserved(s.vars,"TMP");
+    }
     s.identity.append(s.saved);
     s.identity.append(s.vars);
     var args: u8[>..] = [];

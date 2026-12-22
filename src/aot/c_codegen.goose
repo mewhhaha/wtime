@@ -41,7 +41,9 @@ fn c_name(out: u8[>..]&, name: const u8[:]) {
 
 fn c_file(dir: const u8[:], name: const u8[:], data: const u8[:]) -> bool {
     var path: u8[>..]=[];
-    format(path,dir,"/",name);
+    path.append(dir);
+    path.push(wpath::SEPARATOR);
+    path.append(name);
     return wpath::replace_file(path,data);
 }
 
