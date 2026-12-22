@@ -30,7 +30,7 @@ let PROCESS_SUPPORT = embed_file("process.wasm");
 let NUMBER_SUPPORT = embed_file("numbers.wasm");
 let AOT_ID = embed_file("aot.id");
 
-let WTIME_AOT_VERSION: const u8[:] = "0.18.34-goose";
+let WTIME_AOT_VERSION: const u8[:] = "0.18.35-goose";
 
 fn fail_aot(code: i32, msg: const u8[:]) {
     var out: u8[>..] = [];
@@ -262,7 +262,7 @@ fn run_aot_compile(
                     "ns total=", end - start, "ns\n");
                 write_stderr(report);
             }
-            exit(0);
+            return;
         }
     }
     let feats = wtype::features_all_phase3_core();
@@ -435,7 +435,7 @@ fn run_aot_compile(
         }
         write_stderr(report);
     }
-    exit(0);
+    return;
 }
 
 fn run_with_cache(

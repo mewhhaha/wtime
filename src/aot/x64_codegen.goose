@@ -1418,7 +1418,34 @@ fn x64_compile_func_body(
         let v_sb = vs;
         if v_sb && vs_active { v_sb.saved_blocks.append(saved_blocks); }
     }
+    var vs_ctx = VsStepCtx {
+        ins_end: body.insns_start + body.insns_len,
+        offsets: offsets,
+        traps: traps,
+        memory: 0,
+        memory64: primary64,
+        extra_off: 0,
+        spectre: spectre,
+        vector_globals: vector_globals,
+        cc_table: INTEGER_CC,
+        guard_funcs: guard_funcs,
+        func_lbls: func_lbls,
+        fast_lbls: fast_lbls,
+        library_stack_trap: library_stack_trap,
+        handler: handler,
+    };
     let count = if steps.len == 0 { body.insns_len } else { steps.len };
+    let body_end_ip = body.insns_start + body.insns_len;
+    let fast_vs_base = vs_active && steps.len == 0 && !recording && fuel_trap < 0
+        && a.native_collect < 0 && sparse_set.plans.len == 0 && !store && m.memories.len <= 1;
+    let fast_stop_block = optimize && a.isa >= 3 && !spectre && !controls
+        && !a.recording_layout && !a.outlining && !debug_info && !inline_body
+        && !primary64 && m.imported_memories == 0 && !first_memory.shared && !a.windows_abi;
+    let fast_stop_sw = !a.baseline && !a.recording_layout && !a.splitting && !a.outlining && !debug_info;
+    let fast_stop_hs = !a.streaming && optimize && !spectre && !controls
+        && !a.recording_layout && !a.outlining && !debug_info && !inline_body
+        && !primary64 && m.imported_memories == 0 && !first_memory.shared && !a.windows_abi;
+    let fast_stop_float = optimize && library_stack_trap >= 0 && !controls && !spectre && !a.windows_abi;
     var step: i64 = 0;
     while step < count {
         let cur_step = step;
@@ -1436,6 +1463,28 @@ fn x64_compile_func_body(
             heap_sort_done_lbl = -1;
         }
         if ip < skip_until { continue; }
+        if fast_vs_base && !hr_active && !sw_active && heap_sort_done_ip < 0 && unroll_rem == 0 && !sums.fast_active {
+            let v_fr = vs;
+            if v_fr {
+                var fr_end = body_end_ip;
+                if ip < v_fr.reuse.clear_ip && v_fr.reuse.clear_ip < fr_end { fr_end = v_fr.reuse.clear_ip; }
+                v_fr.in_hr = false;
+                vs_ctx.ins_end = fr_end;
+                vs_ctx.memory = 0;
+                vs_ctx.memory64 = primary64;
+                vs_ctx.extra_off = 0;
+                vs_ctx.handler = handler;
+                let end_ip = vs_step_fast_run(a, v_fr, m, ip, blocks, vs_ctx, cold_stubs,
+                    fast_stop_block && !v_fr.save_heights,
+                    fast_stop_sw,
+                    fast_stop_hs && !v_fr.save_heights,
+                    fast_stop_float && !v_fr.save_heights);
+                if end_ip > ip {
+                    step = end_ip - body.insns_start;
+                    continue;
+                }
+            }
+        }
         if sparse_active.len > 0 && ip == sparse_set.plans[sparse_active[sparse_active.len - 1].plan_idx].body_end {
             let v_sp = vs;
             if v_sp {
@@ -1563,7 +1612,7 @@ fn x64_compile_func_body(
         if v_st && vs_active && steps.len == 0 {
             // Contiguous switch-chain dispatch: transform `K >= 4` consecutive
             // `if (L == C_i) { body_i } end` tests into a compact binary-search / jump-table dispatch!
-            if !sw_active && !hr_active && sparse_active.len == 0
+            if !a.baseline && !sw_active && !hr_active && sparse_active.len == 0
                 && !recording && !a.recording_layout && !a.splitting && !a.outlining && !debug_info
                 && !store && a.cold_depth == 0 && v_st.stack.len == 0
                 && op == 0x20 && vs_is_scalar_local(offsets, ins.a) && v_st.local_is_i32[ins.a]
@@ -1833,7 +1882,12 @@ fn x64_compile_func_body(
                 }
                 if next > ip { vs_cmp_clear_active(v_st); skip_until = next; continue; }
             }
-            let handled, next_ip = vs_step(a, v_st, m, ip, vs_end, offsets, blocks, traps, memory, memory64, extra_off, spectre, vector_globals, INTEGER_CC, guard_funcs, func_lbls, cold_stubs, fast_lbls, library_stack_trap, handler);
+            vs_ctx.ins_end = vs_end;
+            vs_ctx.memory = memory;
+            vs_ctx.memory64 = memory64;
+            vs_ctx.extra_off = extra_off;
+            vs_ctx.handler = handler;
+            let handled, next_ip = vs_step(a, v_st, m, ip, blocks, vs_ctx, cold_stubs);
             if handled {
                 if next_ip > ip + 1 { skip_until = next_ip; }
                 continue;

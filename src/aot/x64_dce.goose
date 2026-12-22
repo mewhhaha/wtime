@@ -130,13 +130,37 @@ fn dce_scan_raw_body(raw: const u8[:], m: const wdec::Module&, bi: i64,
     while p < end {
         let op = raw[p];
         p += 1;
-        if op == 0x00 || op == 0x01 || op == 0x05 || op == 0x0B || op == 0x0F ||
-           op == 0x1A || op == 0x1B || (op >= 0x45 && op <= 0xC4) || op == 0xD1 {
+        if (op >= 0x45 && op <= 0xC4) || op == 0x0B || op == 0x05 || op == 0x1A
+            || op == 0x00 || op == 0x01 || op == 0x0F || op == 0x1B || op == 0xD1 {
+            continue;
+        }
+        if (op >= 0x20 && op <= 0x26) || op == 0x0C || op == 0x0D || op == 0x3F || op == 0x40 || op == 0x14 || op == 0x15 {
+            if p < end && raw[p] < 0x80 { p += 1; continue; }
+            let _, oka = dce_uleb32(raw, p, end);
+            if !oka { return false; }
+            continue;
+        }
+        if op == 0x41 || op == 0x42 {
+            if p < end && raw[p] < 0x80 { p += 1; continue; }
+            if p + 1 < end && raw[p + 1] < 0x80 { p += 2; continue; }
+            if !dce_skip_leb64(raw, p, end) { return false; }
+            continue;
+        }
+        if op >= 0x28 && op <= 0x3E {
+            if p + 1 < end && raw[p] < 0x40 && raw[p + 1] < 0x80 { p += 2; continue; }
+            if !dce_skip_memarg(raw, p, end) { return false; }
             continue;
         }
         if op == 0x10 || op == 0x12 || op == 0xD2 {
-            let fidx, okf = dce_uleb32(raw, p, end);
-            if !okf { return false; }
+            var fidx: u32 = 0;
+            if p < end && raw[p] < 0x80 {
+                fidx = raw[p];
+                p += 1;
+            } else {
+                let fv, okf = dce_uleb32(raw, p, end);
+                if !okf { return false; }
+                fidx = fv;
+            }
             if op == 0xD2 && fidx < m.imported_funcs { saw_imp_ref = true; }
             dce_mark_func(m, fidx, live, work);
             continue;
@@ -144,14 +168,9 @@ fn dce_scan_raw_body(raw: const u8[:], m: const wdec::Module&, bi: i64,
         if op == 0x02 || op == 0x03 || op == 0x04 {
             if p >= end { return false; }
             let bt = raw[p];
+            if bt < 0x80 && bt != 0x63 && bt != 0x64 { p += 1; continue; }
             if bt == 0x63 || bt == 0x64 { return false; }
             if !dce_skip_leb64(raw, p, end) { return false; }
-            continue;
-        }
-        if op == 0x0C || op == 0x0D || op == 0x14 || op == 0x15 ||
-           (op >= 0x20 && op <= 0x26) || op == 0x3F || op == 0x40 {
-            let _, oka = dce_uleb32(raw, p, end);
-            if !oka { return false; }
             continue;
         }
         if op == 0x11 || op == 0x13 {
@@ -164,6 +183,7 @@ fn dce_scan_raw_body(raw: const u8[:], m: const wdec::Module&, bi: i64,
             let cnt, okc = dce_uleb32(raw, p, end);
             if !okc { return false; }
             for _ in 0..cnt + 1 {
+                if p < end && raw[p] < 0x80 { p += 1; continue; }
                 let _, okl = dce_uleb32(raw, p, end);
                 if !okl { return false; }
             }
@@ -178,14 +198,6 @@ fn dce_scan_raw_body(raw: const u8[:], m: const wdec::Module&, bi: i64,
                 p += 1;
                 if vt == 0x63 || vt == 0x64 { return false; }
             }
-            continue;
-        }
-        if op >= 0x28 && op <= 0x3E {
-            if !dce_skip_memarg(raw, p, end) { return false; }
-            continue;
-        }
-        if op == 0x41 || op == 0x42 {
-            if !dce_skip_leb64(raw, p, end) { return false; }
             continue;
         }
         if op == 0x43 {

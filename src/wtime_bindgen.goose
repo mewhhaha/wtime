@@ -24,7 +24,7 @@ fn main() {
         let a = argv[i];
         i += 1;
         if a == "--help" || a == "-h" { write_stdout(USAGE); exit(0); }
-        else if a == "--version" || a == "-V" { write_stdout("wtime-bindgen 0.18.34\n"); exit(0); }
+        else if a == "--version" || a == "-V" { write_stdout("wtime-bindgen 0.18.35\n"); exit(0); }
         else if a == "-o" || a == "--output" {
             if i == argv.len { format(msg, "missing path argument after '", a, "'"); fail(msg, true); }
             output = i;
