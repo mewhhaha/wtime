@@ -1086,10 +1086,20 @@ fn invoke_host_body<H>(eng: const Engine&, s: Store&, fi0: FuncInst, start_stack
 // no block parameters or values below these call arguments. Every active
 // label therefore has the same stack height. Resume at the instruction
 // after each call, including any local.set folded into the register op.
+fn grow_frame_cap(current: i64, from: i64, to: i64) -> i64 {
+    var cap = current;
+    for n in from+1..to+1 {
+        if n > cap { cap = retained_capacity(cap, n); }
+    }
+    return cap;
+}
+
 fn restore_callers(eng: Engine&, s: Store&, inst: i64, cursor: FastCursor, base: i64) -> wtype::Error {
     let depth = cursor.csp;
     let pending = eng.fast_code[cursor.ip];
-    let retry = (pending & 255) == FOP_CALL_INDIRECT;
+    let pending_op = (pending & 255) as! u8;
+    let is_slow = pending_op == FOP_CALL_SLOW;
+    let retry = pending_op == FOP_CALL_INDIRECT || is_slow;
     let mod_id = s.instances[inst].mod_id;
     let me = eng.modules[mod_id];
     s.stack.resize(base,wtype::Value {});
@@ -1110,15 +1120,21 @@ fn restore_callers(eng: Engine&, s: Store&, inst: i64, cursor: FastCursor, base:
         for i in st.len1 {
             var v = wtype::val_default(eng.pool.val_types[st.start1+i]);
             v.lo = s.fast_regs[fp+i];
+            if v.kind == wtype::ValKind.V128 { v.hi = s.fast_regs[fp+i+VHI]; }
             s.stack.push(v);
         }
         let err = push_guest_frame(eng,s,addr,base);
         if !wtype::err_is_ok(err) { return err; }
         let fi = s.frames.len-1;
         let locals = s.frames[fi].locals_base;
-        for i in st.len1..s.frames[fi].locals_count { s.locals[locals+i].lo = s.fast_regs[fp+i]; }
+        for i in st.len1..s.frames[fi].locals_count {
+            s.locals[locals+i].lo = s.fast_regs[fp+i];
+            if s.locals[locals+i].kind == wtype::ValKind.V128 {
+                s.locals[locals+i].hi = s.fast_regs[fp+i+VHI];
+            }
+        }
         s.frames[fi].ip = site+1;
-        if d < depth { s.frames[fi].fast_return = ret; }
+        if d < depth || is_slow { s.frames[fi].fast_return = ret; }
         ensure_controls(eng,bi);
         var ip = s.frames[fi].entry_ip;
         while ip < site {
@@ -1130,9 +1146,25 @@ fn restore_callers(eng: Engine&, s: Store&, inst: i64, cursor: FastCursor, base:
                 let is_loop = ins.opcode == 0x03;
                 s.labels.push(LabelFrame { opcode: ins.opcode, stack_height: base,
                     arity: if is_loop { pn } else { rn }, target_ip: if is_loop { ip } else { end }, open_ip: ip });
+                s.frames[fi].label_capacity = retained_capacity(s.frames[fi].label_capacity,s.labels.len-s.frames[fi].labels_base);
             }
             ip += 1;
         }
+    }
+
+    if is_slow {
+        let func_idx = (pending >> 44) as u32;
+        let addr = store_inst_func(s,inst,func_idx);
+        let fi_callee = s.funcs[addr];
+        let st = eng_subtype(eng,fi_callee.mod_id,fi_callee.type_idx);
+        let arg = cursor.fp+(((pending >> 20) & 4095) as i64);
+        for i in st.len1 {
+            var v = wtype::val_default(eng.pool.val_types[st.start1+i]);
+            v.lo = s.fast_regs[arg+i];
+            if v.kind == wtype::ValKind.V128 { v.hi = s.fast_regs[arg+i+VHI]; }
+            s.stack.push(v);
+        }
+        return push_guest_frame(eng,s,addr,base);
     }
 
     // A table target can change between calls. Recreate just the pending
@@ -1146,6 +1178,7 @@ fn restore_callers(eng: Engine&, s: Store&, inst: i64, cursor: FastCursor, base:
         for i in st.len1 {
             var v = wtype::val_default(eng.pool.val_types[st.start1+i]);
             v.lo = s.fast_regs[arg+i];
+            if v.kind == wtype::ValKind.V128 { v.hi = s.fast_regs[arg+i+VHI]; }
             s.stack.push(v);
         }
         let selector = s.fast_regs[cursor.fp+(((pending >> 32) & 4095) as i64)];
@@ -1167,6 +1200,7 @@ fn restore_callers(eng: Engine&, s: Store&, inst: i64, cursor: FastCursor, base:
     for i in st.len1 {
         var v = wtype::val_default(eng.pool.val_types[st.start1+i]);
         v.lo = s.fast_regs[arg+i];
+        if v.kind == wtype::ValKind.V128 { v.hi = s.fast_regs[arg+i+VHI]; }
         s.stack.push(v);
     }
     return push_guest_frame(eng,s,addr,base);
@@ -1218,6 +1252,9 @@ fn invoke_prepare(eng: Engine&, s: Store&, func_addr: u32, args: const wtype::Va
                 if eng.fast_fns[entry.bi].may_defer {
                     let outcome,handled = fast_guest(eng,s,fi0.inst_id,entry,start_stack);
                     if handled { return 0, outcome; }
+                    if s.frames.len > start_frames {
+                        s.frames[start_frames].paused_caps.frames = grow_frame_cap(1,0,s.frames.len-start_frames);
+                    }
                 } else {
                     fast_entry = entry;
                     fast_cursor = FastCursor { ip: entry.ip, .. };
@@ -1378,13 +1415,7 @@ fn exec_simd(s: Store&, inst_id: i64, ins: wdec::Instruction) -> wtype::Error {
         // i8x16.shuffle
         let b = s.stack.pop();
         let a = s.stack.pop();
-        var rlo: u64 = 0;
-        var rhi: u64 = 0;
-        for k in 16 {
-            let sel = v128_get_u8(ins.u64_val, ins.u64_val2, k);
-            let byte = if sel < 16 { v128_get_u8(a.lo, a.hi, sel) } else { v128_get_u8(b.lo, b.hi, sel - 16) };
-            v128_set_u8(rlo, rhi, k, byte);
-        }
+        let rlo,rhi = vec_shuffle(a.lo,a.hi,b.lo,b.hi,ins.u64_val,ins.u64_val2);
         s.stack.push(wtype::val_v128(rlo, rhi));
     } else if !is_relaxed && sub >= 15 && sub <= 20 {
         // splats
@@ -1437,10 +1468,10 @@ fn exec_simd(s: Store&, inst_id: i64, ins: wdec::Instruction) -> wtype::Error {
         let a = s.stack.pop();
         let rlo, rhi = eval_simd_ternary(op, a.lo, a.hi, b.lo, b.hi, c.lo, c.hi);
         s.stack.push(wtype::val_v128(rlo, rhi));
-    } else if !is_relaxed && (sub == 83 || sub == 99 || sub == 100 || sub == 131 || sub == 132 || sub == 163 || sub == 164 || sub == 195 || sub == 196) {
+    } else if !is_relaxed && vec_reduction(sub) {
         let a = s.stack.pop();
         s.stack.push(wtype::val_u32(eval_simd_to_i32(op, a.lo, a.hi)));
-    } else if !is_relaxed && ((sub >= 107 && sub <= 109) || (sub >= 139 && sub <= 141) || (sub >= 171 && sub <= 173) || (sub >= 203 && sub <= 205)) {
+    } else if !is_relaxed && vec_shift(sub) {
         let sh = wtype::val_as_u32(s.stack.pop());
         let a = s.stack.pop();
         let rlo, rhi = eval_simd_shift(op, a.lo, a.hi, sh);
@@ -1696,8 +1727,8 @@ fn field_count(eng: Engine&, bi: i64, pc: i64, load: bool) -> i64 {
         let at = pc+count*3;
         if (load && eng.pool.insns[at-1].a == local) ||
             eng.pool.insns[at].opcode != 0x20 || eng.pool.insns[at].a != local ||
-            eng.pool.insns[at+1].opcode != (if load { 0x28 } else { 0x20 }) ||
-            eng.pool.insns[at+2].opcode != (if load { 0x21 } else { 0x36 }) ||
+            eng.pool.insns[at+1].opcode != eng.pool.insns[pc+1].opcode ||
+            eng.pool.insns[at+2].opcode != eng.pool.insns[pc+2].opcode ||
             eng.pool.insns[at+mem_op].b != memory ||
             eng.pool.insns[at+mem_op].u64_val != next { break; }
         count += 1;
@@ -1705,6 +1736,11 @@ fn field_count(eng: Engine&, bi: i64, pc: i64, load: bool) -> i64 {
     }
     eng.field_runs[slot] = count as u8;
     return count;
+}
+
+inline fn field_value(op: u16, word: u32) -> wtype::Value {
+    if op == 0x2a { return wtype::val_f32_bits(word); }
+    return wtype::val_u32(word);
 }
 
 // Batch only the complete words in this page. The next access may cross
@@ -1725,7 +1761,7 @@ fn sparse_fields(eng: Engine&, s: Store&, fi: i64, pc: i64, addr: u32, ea: u64, 
     if load {
         for i in count {
             let word = if page < 0 { 0 as u32 } else { binary::u32le(s.mem_chunks,start+4*i) };
-            s.locals[locals+eng.pool.insns[pc+3*i+2].a] = wtype::val_u32(word);
+            s.locals[locals+eng.pool.insns[pc+3*i+2].a] = field_value(eng.pool.insns[pc+1].opcode,word);
         }
     } else {
         for i in count {
@@ -1765,10 +1801,10 @@ fn run_operands(eng: Engine&, s: Store&, fi: i64, base: i64, capacity: i64&) -> 
                 }
                 continue;
             }
-            if (next == 0x28 || next == 0x20) && s.limits.max_stack_height-s.stack.len >= 2 {
+            if (next == 0x28 || next == 0x2a || next == 0x20) && s.limits.max_stack_height-s.stack.len >= 2 {
                 let last = eng.pool.insns[pc+2].opcode;
-                let load = next == 0x28 && (last == 0x21 || last == 0x0e);
-                if load || (next == 0x20 && last == 0x36) {
+                let load = (next == 0x28 && (last == 0x21 || last == 0x0e)) || (next == 0x2a && last == 0x21);
+                if load || (next == 0x20 && (last == 0x36 || last == 0x38)) {
                     let access = pc + (if load { 1 } else { 2 });
                     let addr = store_inst_mem(s,inst,eng.pool.insns[access].b);
                     let wide = s.mems[addr].ty.index_type == wtype::IndexType.I64;
@@ -1799,7 +1835,7 @@ fn run_operands(eng: Engine&, s: Store&, fi: i64, base: i64, capacity: i64&) -> 
                                 } else { s.stack.push(wtype::val_u32(word)); }
                                 continue;
                             }
-                            s.locals[locals+eng.pool.insns[pc+2].a] = wtype::val_u32(word);
+                            s.locals[locals+eng.pool.insns[pc+2].a] = field_value(next,word);
                         } else {
                             let err = mem_store_u32(s,addr,ea,s.locals[locals+eng.pool.insns[pc+1].a].lo as! u32);
                             if !wtype::err_is_ok(err) { pc = access; failure = err; break; }
@@ -1826,6 +1862,13 @@ fn run_operands(eng: Engine&, s: Store&, fi: i64, base: i64, capacity: i64&) -> 
             s.stack.push(wtype::val_u32(eng.pool.insns[pc].a));
         } else if op == 0x42 {
             s.stack.push(wtype::val_u64(eng.pool.insns[pc].u64_val));
+        } else if op == 0x43 {
+            s.stack.push(wtype::val_f32_bits(eng.pool.insns[pc].a));
+        } else if op == 0x44 {
+            s.stack.push(wtype::val_f64_bits(eng.pool.insns[pc].u64_val));
+        } else if (op >= 0x5b && op <= 0x66) || (op >= 0x8b && op <= 0xc4) {
+            let e = exec_float_conv(s,op);
+            if !wtype::err_is_ok(e) { failure = e; break; }
         } else if op >= 0x6a && op <= 0x6c {
             let b = s.stack.pop().lo as! u32;
             let t = s.stack.len-1;
@@ -2412,7 +2455,13 @@ fn resume_fast_caller(eng: Engine&, s: Store&, f: CallFrame) -> bool,wtype::Erro
     let bi = frame_body(eng,s,f);
     let ret = f.fast_return;
     if f.is_cont_root || ret <= 0 || ret >= eng.fast_code.len || eng.fast_fns[bi].entry < 0 ||
-        fast_body_at(eng,ret-1) != bi || s.fast_regs.len < 512 || s.fast_ret_ip.len == 0 {
+        fast_body_at(eng,ret-1) != bi || s.fast_regs.len < 4096 || s.fast_ret_ip.len == 0 {
+        return false,wtype::err_ok();
+    }
+    let depth_left = s.limits.max_call_depth - (s.frames.len - 1);
+    let stack_left = s.limits.max_stack_height - f.stack_base;
+    let labels_left = control_label_limit(s.limits) - (f.labels_base - (s.frames.len - 1));
+    if !fast_bounds_fit(eng,bi,depth_left,stack_left,labels_left) {
         return false,wtype::err_ok();
     }
     let wide,ok = fast_memory(eng.fast_fns[bi].uses_memory,s,f.inst_id);
@@ -2427,8 +2476,18 @@ fn resume_fast_caller(eng: Engine&, s: Store&, f: CallFrame) -> bool,wtype::Erro
         if !site || site != f.ip-1 { return false,wtype::err_ok(); }
     }
     if count > 0 && dst+count > eng.fast_fns[bi].nregs { return false,wtype::err_ok(); }
-    for i in f.locals_count { s.fast_regs[i] = s.locals[f.locals_base+i].lo; }
-    for i in f.stack_base..s.stack.len { s.fast_regs[dst+i-f.stack_base] = s.stack[i].lo; }
+    for i in f.locals_count {
+        let lv = s.locals[f.locals_base+i];
+        s.fast_regs[i] = lv.lo;
+        if lv.kind == wtype::ValKind.V128 { s.fast_regs[i+VHI] = lv.hi; }
+    }
+    for i in f.stack_base..s.stack.len {
+        let rv = s.stack[i];
+        s.fast_regs[dst+i-f.stack_base] = rv.lo;
+        if rv.kind == wtype::ValKind.V128 {
+            s.fast_regs[dst+i-f.stack_base+VHI] = rv.hi;
+        }
+    }
     let _ = s.frames.pop();
     s.locals.resize(f.locals_base,wtype::Value {});
     s.labels.resize(f.labels_base,LabelFrame {});
@@ -2467,7 +2526,12 @@ fn finish_fast_loop(eng: const Engine&, s: Store&, fi_idx: i64, ip: i64, end_ip:
     let step_err = out.err;
     if copy_locals && out.kind == OutcomeKind.Returned {
         let frame = s.frames[fi_idx];
-        for i in frame.locals_count { s.locals[frame.locals_base+i].lo = s.fast_regs[i]; }
+        for i in frame.locals_count {
+            s.locals[frame.locals_base+i].lo = s.fast_regs[i];
+            if s.locals[frame.locals_base+i].kind == wtype::ValKind.V128 {
+                s.locals[frame.locals_base+i].hi = s.fast_regs[i+VHI];
+            }
+        }
     }
     if lowered {
         s.frames[fi_idx].ip = end_ip+1;
@@ -3060,9 +3124,15 @@ fn step_active_frames(eng: Engine&, s: Store&, start_stack: i64, start_frames: i
             let frame = s.frames[fi_idx];
             s.frames[fi_idx].fast_return = -1;
             if quantum == 0 && !s.budget_active && !s.fuel_active && !s.cursor_request.pending && s.perf == null {
+                let prev_frames = s.frames.len - 1;
                 let resumed,err = resume_fast_caller(eng,s,frame);
                 if !wtype::err_is_ok(err) { return fail_frames(s,err,start_stack,start_frames,start_locals,start_labels); }
-                if resumed { continue; }
+                if resumed {
+                    if s.frames.len > prev_frames {
+                        caps.frames = grow_frame_cap(caps.frames,prev_frames-start_frames,s.frames.len-start_frames);
+                    }
+                    continue;
+                }
             }
         }
         var tail = LoweredOp {};
@@ -3323,10 +3393,13 @@ fn step_active_frames(eng: Engine&, s: Store&, start_stack: i64, start_frames: i
                         && (eng.fast_fns[bi].register_candidate || eng.pool.bodies[bi].insns_len >= 8) {
                         let entry = fast_prepare_invoke(eng,s,cfi,[],arg_start);
                         if entry.ip >= 0 {
+                            let prev_frames = s.frames.len;
                             let out,ran = fast_guest(eng,s,cfi.inst_id,entry,arg_start);
                             handled = ran || s.frames.len > fi_idx+1;
                             if ran {
                                 step_err = finish_fast_call(s,out,arg_start);
+                            } else if s.frames.len > prev_frames {
+                                caps.frames = grow_frame_cap(caps.frames,prev_frames-start_frames,s.frames.len-start_frames);
                             }
                         }
                     }

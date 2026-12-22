@@ -23,7 +23,7 @@ fn retire_memories(s: Store&, cp: InstantiationCheckpoint) {
     if s.mems.len == cp.mems { return; }
     for i in cp.mems..s.mems.len { s.total_mem_bytes -= s.mems[i].byte_len; }
     s.mems.resize(cp.mems, MemInst {});
-    if cp.mems == 0 { s.fast_mem0.clear(); }
+    if cp.mems == 0 { s.fast_mem0.clear(); s.mem0_pages.clear(); }
     if s.mem_pages.len == cp.chunks { return; }
     var dest: i64 = 0;
     var n: i64 = 0;
@@ -42,6 +42,10 @@ fn retire_memories(s: Store&, cp: InstantiationCheckpoint) {
     s.mem_pages.resize(n,SparsePage {0,0,0});
     s.mem_chunks.resize(dest,0);
     rebuild_mem_map(s,s.mem_buckets.len);
+    s.mem0_pages.clear();
+    for page in s.mem_pages {
+        if page.addr == 0 { mem0_page_set(s, page.index, page.start); }
+    }
 }
 
 fn retire_tables(s: Store&, cp: InstantiationCheckpoint) {

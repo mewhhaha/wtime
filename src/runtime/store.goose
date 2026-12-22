@@ -764,6 +764,7 @@ root struct Store {
     // Sparse pages are packed in allocation order. Only the last page
     // of a memory can be short. Bucket zero is empty, others hold id+1.
     fast_mem0: u32[>..] = [],
+    mem0_pages: i64[>..] = [],
     mem_chunks: u8[>..] = [],
     mem_pages: SparsePage[>..<] = [],
     mem_buckets: i64[>..<] = [],
@@ -1037,7 +1038,18 @@ fn mem_page_end(s: const Store&, id: i64) -> i64 {
     return s.mem_chunks.len;
 }
 
+fn mem0_page_set(s: Store&, index: u64, off: i64) {
+    if index >= 65536 { return; }
+    let idx = index as i64;
+    if idx >= s.mem0_pages.len { s.mem0_pages.resize(idx + 1, -1); }
+    s.mem0_pages[idx] = off;
+}
+
 fn mem_find_chunk(s: const Store&, addr: u32, index: u64) -> i64 {
+    if addr == 0 && index < 65536 {
+        let idx = index as i64;
+        return if idx < s.mem0_pages.len { s.mem0_pages[idx] } else { -1 };
+    }
     if s.mem_pages.len == 0 { return -1; }
     let id = s.mem_buckets[mem_bucket(s,addr,index)]-1;
     if id < 0 { return -1; }
@@ -1056,6 +1068,7 @@ fn mem_ensure_chunk(s: Store&, addr: u32, index: u64) -> i64 {
     s.mem_chunks.resize(off + (min(left,MEM_CHUNK_SIZE as u64) as i64),0);
     s.mem_pages.push(SparsePage {addr,index,off});
     s.mem_buckets[b] = s.mem_pages.len;
+    if addr == 0 { mem0_page_set(s, index, off); }
     return off;
 }
 
@@ -1078,7 +1091,10 @@ fn extend_sparse_tail(s: Store&, addr: u32, length: u64) {
     if end < size {
         s.mem_chunks[end+extra..].move_from(s.mem_chunks[end..size]);
         for j in end..end+extra { s.mem_chunks[j] = 0; }
-        for j in id+1..s.mem_pages.len { s.mem_pages[j].start += extra; }
+        for j in id+1..s.mem_pages.len {
+            s.mem_pages[j].start += extra;
+            if s.mem_pages[j].addr == 0 { mem0_page_set(s, s.mem_pages[j].index, s.mem_pages[j].start); }
+        }
     }
 }
 
@@ -1239,11 +1255,30 @@ fn mem_load_u16(s: const Store&, mem_addr: u32, ea: u64) -> u16, wtype::Error {
     return b0 | (b1 << 8), wtype::err_ok();
 }
 
+inline fn write_slice_u32(data: u8[:], at: i64, v: u32) {
+    let b = data[at..];
+    assert(b.len >= 4);
+    b[0] = v as! u8;
+    b[1] = (v >> 8) as! u8;
+    b[2] = (v >> 16) as! u8;
+    b[3] = (v >> 24) as! u8;
+}
+
+inline fn write_slice_u64(data: u8[:], at: i64, v: u64) {
+    let b = data[at..];
+    assert(b.len >= 8);
+    b[0] = v as! u8;
+    b[1] = (v >> 8) as! u8;
+    b[2] = (v >> 16) as! u8;
+    b[3] = (v >> 24) as! u8;
+    b[4] = (v >> 32) as! u8;
+    b[5] = (v >> 40) as! u8;
+    b[6] = (v >> 48) as! u8;
+    b[7] = (v >> 56) as! u8;
+}
+
 fn write_chunk_u32(s: Store&, p: i64, v: u32) {
-    s.mem_chunks[p] = v as! u8;
-    s.mem_chunks[p + 1] = (v >> 8) as! u8;
-    s.mem_chunks[p + 2] = (v >> 16) as! u8;
-    s.mem_chunks[p + 3] = (v >> 24) as! u8;
+    write_slice_u32(s.mem_chunks, p, v);
 }
 
 fn mem_load_u32(s: const Store&, mem_addr: u32, ea: u64) -> u32, wtype::Error {
@@ -1378,7 +1413,7 @@ fn mem_store_u64(s: Store&, mem_addr: u32, ea: u64, v: u64) -> wtype::Error {
         let base = if v == 0 { mem_find_chunk(s,mem_addr,idx) } else { mem_ensure_chunk(s,mem_addr,idx) };
         if base < 0 { return wtype::err_ok(); }
         let p = base+((ea & 65535) as i64);
-        for i in 8 { s.mem_chunks[p+i] = (v >> ((i*8) as u32)) as! u8; }
+        write_slice_u64(s.mem_chunks, p, v);
         return wtype::err_ok();
     }
     let e1 = mem_store_u32(s, mem_addr, ea, v as! u32);

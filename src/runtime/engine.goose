@@ -162,15 +162,29 @@ root struct Engine {
     fast_loops: dictionary<u64,FastLoop> = dictionary<u64,FastLoop> {},
     fast_code: u64[>..] = [],
     fast_consts: u64[>..] = [],
+    fast_const_map: dictionary<u64,i64> = dictionary<u64,i64> {},
     fast_body_order: i64[>..] = [],
     fast_fns: FastFunction[>..] = [],
     fast_calls: dictionary<u64,i64> = dictionary<u64,i64> {}, // return PC to Wasm call site
     field_runs: u8[>..] = [],
 }
 
+// Keep stack/label call-tree bounds in one fixed array rather than extra
+// struct fields so goosew's type checker stays linear on large Engine graphs.
+const FB_MAX_STACK: i64 = 0;
+const FB_MAX_LABELS: i64 = 1;
+const FB_TREE_STACK: i64 = 2;
+const FB_TREE_LABELS: i64 = 3;
+const FB_EDGE_STACK: i64 = 4;
+const FB_NODE_STACK: i64 = 5;
+const FB_EDGE_LABELS: i64 = 6;
+const FB_NODE_LABELS: i64 = 7;
+
 struct FastLoop {
     entry: i64 = -1,
     uses_memory: bool = false,
+    has_calls: bool = false,
+    bounds: i64[8] = [0, 0, 0, 0, 0, 0, 0, 0],
 }
 
 struct FastFunction {
@@ -185,7 +199,10 @@ struct FastFunction {
     nparams: i64 = 0,
     nlocals: i64 = 0,
     nresults: i64 = 0,
+    bounds: i64[8] = [0, 0, 0, 0, 0, 0, 0, 0],
     res_kind: u8 = 0,
+    has_v128: bool = false,
+    needs_zero: bool = false,
     register_candidate: bool = false,
     has_entry_tail: bool = false,
     i32_locals: bool = false,
