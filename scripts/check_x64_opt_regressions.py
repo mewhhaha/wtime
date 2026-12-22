@@ -1,5 +1,6 @@
 """Regression tests for x64 AOT optimizations, DCE, and opt-in compressed ELF."""
 import ctypes
+import math
 import os
 from pathlib import Path
 import shutil
@@ -689,6 +690,41 @@ def check_cold_call_args(aot: str, conf: str, tmp: Path) -> None:
     exe = wasm.with_suffix(".elf")
     run([aot, str(wasm), "--backend", "x64", "-o", str(exe)])
     run([str(exe)])
+
+
+def check_simd_trunc_sat(aot: str, conf: str, tmp: Path) -> None:
+    # Raw f32 bits keep both NaN signs and the adjacent values at 2^31 and 2^32.
+    cases = [
+        (0, 0x80000000, 1, 0x80000001),
+        (0x40700000, 0xc0700000, 0x3f7fffff, 0x437fffff),
+        (0x4effffff, 0x4f000000, 0x4f000001, 0x4f7fffff),
+        (0x4f800000, 0x4f800001, 0x7f7fffff, 0x7f800000),
+        (0xceffffff, 0xcf000000, 0xcf000001, 0xff800000),
+        (0x7fc01234, 0xffc01234, 0x7f800001, 0xff800001),
+    ]
+    checks = []
+    for bits in cases:
+        lanes = struct.unpack("<4f", struct.pack("<4I", *bits))
+        raw = " ".join(map(str, bits))
+        checks.append(f"(local.set $x (v128.const i32x4 {raw}))")
+        for suffix, lo, hi in (("s", -2**31, 2**31 - 1), ("u", 0, 2**32 - 1)):
+            values = []
+            for x in lanes:
+                if math.isnan(x):
+                    x = 0
+                values.append(int(max(lo, min(hi, x))))
+            expected = " ".join(map(str, values))
+            checks.append(f"""(if (v128.any_true (v128.xor
+                (i32x4.trunc_sat_f32x4_{suffix} (local.get $x))
+                (v128.const i32x4 {expected}))) (then unreachable))""")
+    wasm = encode(conf, tmp, "trunc-sat", f"""(module
+      (func (export "_start") (local $x v128) {" ".join(checks)}))""")
+    for mode, flags in (("opt", []), ("base", ["--baseline"])):
+        exe = tmp / f"trunc-sat-{mode}"
+        run([aot, str(wasm), "--backend", "x64", "--target-cpu", "x86-64-v2", *flags, "-o", str(exe)])
+        run([str(exe)])
+        asm = run(["objdump", "-D", "-b", "binary", "-m", "i386:x86-64", str(exe)]).stdout
+        assert "cvttps2dq" in asm and "cvtss2sd" not in asm, f"{mode} scalarized a packed conversion"
 
 
 def check_scalar_fp_and_sse2_fill(aot: str, conf: str, tmp: Path) -> None:
@@ -2794,6 +2830,7 @@ def main() -> int:
         check_copy_root_and_dom_cmp(aot, conf, cli, tmp)
         check_bb_only_self_assign(aot, conf, wgoose, tmp)
         check_ubound_sib_movzx_and_vpair(aot, conf, tmp)
+        check_simd_trunc_sat(aot, conf, tmp)
         check_scalar_fp_and_sse2_fill(aot, conf, tmp)
         check_baseline_vreg(aot, conf, tmp)
         check_fused_if_locals(aot, conf, tmp)

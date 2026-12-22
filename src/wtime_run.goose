@@ -1,11 +1,11 @@
 import std;
-// Load the native frame layout before the command hosts. With goosew
-// v2026.6-2, loading it after the hosts made --check over 10x slower.
+// Load the runner compiler before the command hosts. With goosew
+// v2026.6-11 the reverse order exhausted the 2 GiB type-checker stack.
+import wasi.runner_compile;
 import wasi.store_machine;
 import aot.serialized;
 import aot.compile_error;
 import wasi.command_compile;
-import wasi.runner_compile;
 import os;
 import types.error;
 import types.features;
