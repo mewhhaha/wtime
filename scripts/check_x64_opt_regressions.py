@@ -2414,13 +2414,15 @@ def check_cold_stub_vol_pinned(aot: str, conf: str, cli: str, tmp: Path) -> None
 
 
 def check_r22_audit_regressions(aot: str, conf: str, cli: str, wgoose: str, tmp: Path) -> None:
-    """Regressions for Round 22 audit findings:
-    1. P0-R22-1: CRC-32 checked-increment matcher must reject aliased temporaries (t1==t2, t1==t3, t2==t3, byte_tmp==tee_loc).
+    """Regressions for Round 22/23 audit findings:
+    1. P0-R22-1 / P3-R23-1: CRC-32 checked-increment matcher must reject all 6 alias pairs
+       (t1==t2, t1==t3, t2==t3, t1==cursor, t2==cursor, t3==cursor) and byte_tmp==tee_loc
+       (verified both semantically and via 0 pclmulqdq in disassembly), while distinct temps emit pclmulqdq.
     2. P0-R22-2: Fast Store spill path must preserve live R10 (mem addr / fs_mat_cmp / stack rhs), popped operand regs, and ucomi flags.
     3. P1-R22-1: Interprocedural R14 dependency must propagate across always-trapping direct callees so ColdCallStub preserves R14 globals base."""
-    # (1) P0-R22-1: CRC-32 checked increment with aliased t1==t2 (cursor doubles!) vs distinct t1!=t2!=t3
-    crc_wat = r"""(module
-      (memory (export "memory") i64 2 4)
+    # (1) P0-R22-1 / P3-R23-1: All 6 checked-increment alias pairs + byte_tmp==tee_loc (must NOT emit pclmulqdq)
+    #     vs distinct t1/t2/t3/cursor in a separate module (MUST emit pclmulqdq).
+    crc_helpers = r"""(memory (export "memory") i64 2 4)
       (func $trap_ovf (unreachable))
       (func $init_tbl
         (local $n i32) (local $c i32) (local $k i32)
@@ -2444,38 +2446,11 @@ def check_r22_audit_regressions(aot: str, conf: str, cli: str, wgoose: str, tmp:
           (i32.store8 (i64.add (i64.const 4096) (local.get $i))
             (i32.wrap_i64 (i64.add (i64.mul (local.get $i) (i64.const 37)) (i64.const 11))))
           (local.set $i (i64.add (local.get $i) (i64.const 1)))
-          (br_if $lp (i64.lt_u (local.get $i) (i64.const 300)))))
-      ;; Aliased increment temp t1 == t2: stores 1 into $t1 then local.tee $t1 overwrites it with $cur => $cur doubles!
-      (func $crc_alias_t1_t2 (param $ptr i64) (param $lim i64) (param $tbl i64) (result i64)
-        (local $cur i64) (local $crc i32) (local $t1 i64) (local $t3 i64)
-        (local.set $cur (i64.const 1))
-        (local.set $crc (i32.const -1))
-        (block $done
-          (loop $lp
-            (br_if $done (i64.ge_s (local.get $cur) (local.get $lim)))
-            (local.set $crc
-              (i32.xor
-                (i32.load (i64.add (local.get $tbl)
-                  (i64.shl (i64.extend_i32_u
-                    (i32.xor (i32.and (local.get $crc) (i32.const 255))
-                             (i32.load8_u (i64.add (local.get $ptr) (local.get $cur))))) (i64.const 2))))
-                (i32.shr_u (local.get $crc) (i32.const 8))))
-            (local.get $cur)
-            (i64.const 1)
-            (local.set $t1)
-            (local.tee $t1)
-            (local.get $t1)
-            (i64.add)
-            (local.set $t3)
-            (local.get $t1) (local.get $t3) (i64.xor)
-            (local.get $t1) (local.get $t3) (i64.xor)
-            (i64.and) (i64.const 0) (i64.lt_s)
-            (if (then (call $trap_ovf) (unreachable)))
-            (local.set $cur (local.get $t3))
-            (br $lp)))
-        (i64.or (i64.shl (local.get $cur) (i64.const 32)) (i64.extend_i32_u (local.get $crc))))
-      ;; Distinct increment temps t1 != t2 != t3: genuine unit increment eligible for PCLMULQDQ acceleration.
-      (func $crc_distinct (param $ptr i64) (param $lim i64) (param $tbl i64) (result i64)
+          (br_if $lp (i64.lt_u (local.get $i) (i64.const 300)))))"""
+
+    def make_checked_inc_crc(name: str, t1: str, t2: str, t3: str) -> str:
+        return f"""
+      (func ${name} (param $ptr i64) (param $lim i64) (param $tbl i64) (result i64)
         (local $cur i64) (local $crc i32) (local $t1 i64) (local $t2 i64) (local $t3 i64)
         (local.set $cur (i64.const 1))
         (local.set $crc (i32.const -1))
@@ -2491,18 +2466,38 @@ def check_r22_audit_regressions(aot: str, conf: str, cli: str, wgoose: str, tmp:
                 (i32.shr_u (local.get $crc) (i32.const 8))))
             (local.get $cur)
             (i64.const 1)
-            (local.set $t1)
-            (local.tee $t2)
-            (local.get $t1)
+            (local.set {t1})
+            (local.tee {t2})
+            (local.get {t1})
             (i64.add)
-            (local.set $t3)
-            (local.get $t2) (local.get $t3) (i64.xor)
-            (local.get $t1) (local.get $t3) (i64.xor)
+            (local.set {t3})
+            (local.get {t2}) (local.get {t3}) (i64.xor)
+            (local.get {t1}) (local.get {t3}) (i64.xor)
             (i64.and) (i64.const 0) (i64.lt_s)
             (if (then (call $trap_ovf) (unreachable)))
-            (local.set $cur (local.get $t3))
+            (local.set $cur (local.get {t3}))
             (br $lp)))
-        (i64.or (i64.shl (local.get $cur) (i64.const 32)) (i64.extend_i32_u (local.get $crc))))
+        (i64.or (i64.shl (local.get $cur) (i64.const 32)) (i64.extend_i32_u (local.get $crc))))"""
+
+    alias_specs = [
+        ("crc_alias_t1_t2", "$t1", "$t1", "$t3", 130),
+        ("crc_alias_t1_t3", "$t1", "$t2", "$t1", 130),
+        ("crc_alias_t2_t3", "$t1", "$t2", "$t2", 130),
+        ("crc_alias_t1_cur", "$cur", "$t2", "$t3", 130),
+        ("crc_alias_t2_cur", "$t1", "$cur", "$t3", 130),
+        ("crc_alias_t3_cur", "$t1", "$t2", "$cur", 130),
+    ]
+    alias_funcs = "".join(make_checked_inc_crc(n, a1, a2, a3) for n, a1, a2, a3, _ in alias_specs)
+    alias_exports = "".join(
+        f"""
+      (func (export "run_{n}") (result i64)
+        (call $init_tbl) (call $init_data)
+        (call ${n} (i64.const 4096) (i64.const {lim}) (i64.const 1024)))"""
+        for n, _, _, _, lim in alias_specs
+    )
+    alias_wat = f"""(module
+      {crc_helpers}
+      {alias_funcs}
       ;; Aliased byte_tmp == tee_loc: tee overwrites byte_tmp with crc before byte_tmp is read!
       ;; Starting at crc=18 keeps index = (18&255)^18 = 0 in bounds (tbl[0]=0 -> crc stays 0),
       ;; whereas mis-accelerating with PCLMULQDQ produces the non-zero IEEE CRC-32 of the buffer!
@@ -2524,35 +2519,66 @@ def check_r22_audit_regressions(aot: str, conf: str, cli: str, wgoose: str, tmp:
             (local.set $cur (i64.add (local.get $cur) (i64.const 1)))
             (br $lp)))
         (i64.or (i64.shl (local.get $cur) (i64.const 32)) (i64.extend_i32_u (local.get $crc))))
-      (func (export "run_alias") (result i64)
-        (call $init_tbl) (call $init_data)
-        (call $crc_alias_t1_t2 (i64.const 4096) (i64.const 130) (i64.const 1024)))
-      (func (export "run_distinct") (result i64)
-        (call $init_tbl) (call $init_data)
-        (call $crc_distinct (i64.const 4096) (i64.const 130) (i64.const 1024)))
-      (func (export "run_byte_tee") (result i64)
+      {alias_exports}
+      (func (export "run_crc_alias_byte_tee") (result i64)
         (call $init_tbl) (call $init_data)
         (call $crc_alias_byte_tee (i64.const 4096) (i64.const 200) (i64.const 1024)))
       (func (export "_start")
         (call $init_tbl) (call $init_data)
-        (if (i64.ne (call $crc_alias_t1_t2 (i64.const 4096) (i64.const 130) (i64.const 1024))
-                    (i64.const 0)) (then (nop)))))"""
-    crc_wasm = encode(conf, tmp, "r22_crc32_alias_ref", crc_wat)
-    want_alias = int(run([cli, "run", str(crc_wasm), "run_alias"]).stdout.strip().split("(")[1].rstrip(")")) & 0xFFFFFFFFFFFFFFFF
-    want_distinct = int(run([cli, "run", str(crc_wasm), "run_distinct"]).stdout.strip().split("(")[1].rstrip(")")) & 0xFFFFFFFFFFFFFFFF
-    want_byte_tee = int(run([cli, "run", str(crc_wasm), "run_byte_tee"]).stdout.strip().split("(")[1].rstrip(")")) & 0xFFFFFFFFFFFFFFFF
-    assert (want_alias >> 32) == 256 and (want_distinct >> 32) == 130
-    crc_check_wat = crc_wat.replace(
-        "(if (i64.ne (call $crc_alias_t1_t2 (i64.const 4096) (i64.const 130) (i64.const 1024))\n                    (i64.const 0)) (then (nop)))",
-        f"""(if (i64.ne (call $crc_alias_t1_t2 (i64.const 4096) (i64.const 130) (i64.const 1024)) (i64.const {want_alias})) (then (unreachable)))
-        (if (i64.ne (call $crc_distinct (i64.const 4096) (i64.const 130) (i64.const 1024)) (i64.const {want_distinct})) (then (unreachable)))
-        (if (i64.ne (call $crc_alias_byte_tee (i64.const 4096) (i64.const 200) (i64.const 1024)) (i64.const {want_byte_tee})) (then (unreachable)))""",
+        ;;PLACEHOLDER_ALIAS_CHECKS
+      ))"""
+    alias_ref_wasm = encode(conf, tmp, "r22_crc32_alias_ref", alias_wat)
+    alias_checks = []
+    for n, _, _, _, lim in alias_specs:
+        want = int(run([cli, "run", str(alias_ref_wasm), f"run_{n}"]).stdout.strip().split("(")[1].rstrip(")")) & 0xFFFFFFFFFFFFFFFF
+        if n == "crc_alias_t1_t2":
+            assert (want >> 32) == 256, f"expected doubled cursor 256, got {want >> 32}"
+        alias_checks.append(f"(if (i64.ne (call ${n} (i64.const 4096) (i64.const {lim}) (i64.const 1024)) (i64.const {want})) (then (unreachable)))")
+    want_byte_tee = int(run([cli, "run", str(alias_ref_wasm), "run_crc_alias_byte_tee"]).stdout.strip().split("(")[1].rstrip(")")) & 0xFFFFFFFFFFFFFFFF
+    alias_checks.append(f"(if (i64.ne (call $crc_alias_byte_tee (i64.const 4096) (i64.const 200) (i64.const 1024)) (i64.const {want_byte_tee})) (then (unreachable)))")
+    alias_check_wasm = encode(conf, tmp, "r22_crc32_alias_only", alias_wat.replace(";;PLACEHOLDER_ALIAS_CHECKS", "\n        ".join(alias_checks)))
+
+    distinct_wat = f"""(module
+      {crc_helpers}
+      {make_checked_inc_crc("crc_distinct", "$t1", "$t2", "$t3")}
+      (func (export "run_distinct") (result i64)
+        (call $init_tbl) (call $init_data)
+        (call $crc_distinct (i64.const 4096) (i64.const 130) (i64.const 1024)))
+      (func (export "_start")
+        (call $init_tbl) (call $init_data)
+        ;;PLACEHOLDER_DISTINCT_CHECK
+      ))"""
+    distinct_ref_wasm = encode(conf, tmp, "r22_crc32_distinct_ref", distinct_wat)
+    want_distinct = int(run([cli, "run", str(distinct_ref_wasm), "run_distinct"]).stdout.strip().split("(")[1].rstrip(")")) & 0xFFFFFFFFFFFFFFFF
+    assert (want_distinct >> 32) == 130
+    distinct_check_wasm = encode(
+        conf,
+        tmp,
+        "r22_crc32_distinct_only",
+        distinct_wat.replace(
+            ";;PLACEHOLDER_DISTINCT_CHECK",
+            f"(if (i64.ne (call $crc_distinct (i64.const 4096) (i64.const 130) (i64.const 1024)) (i64.const {want_distinct})) (then (unreachable)))",
+        ),
     )
-    crc_check_wasm = encode(conf, tmp, "r22_crc32_alias", crc_check_wat)
+
     for extra, tag in (([], "opt"), (["--guard-pages"], "gp"), (["--target-cpu", "x86-64-v2"], "v2"), (["--baseline"], "base")):
-        exe = tmp / f"r22_crc32_alias-{tag}.elf"
-        run([aot, str(crc_check_wasm), "--backend", "x64", *extra, "-o", str(exe)])
-        run([str(exe)])
+        exe_alias = tmp / f"r22_crc32_alias_only-{tag}.elf"
+        run([aot, str(alias_check_wasm), "--backend", "x64", *extra, "-o", str(exe_alias)])
+        run([str(exe_alias)])
+        exe_distinct = tmp / f"r22_crc32_distinct_only-{tag}.elf"
+        run([aot, str(distinct_check_wasm), "--backend", "x64", *extra, "-o", str(exe_distinct)])
+        run([str(exe_distinct)])
+        if tag in ("opt", "gp"):
+            rk1 = (0x154442BD4).to_bytes(8, "little")
+            dis_alias = run(["objdump", "-D", "-b", "binary", "-m", "i386:x86-64", "-M", "intel", str(exe_alias)]).stdout
+            assert rk1 not in exe_alias.read_bytes() and "pclmul" not in dis_alias, (
+                f"aliased CRC-32 loop unexpectedly emitted PCLMULQDQ ({tag})"
+            )
+            dis_distinct = run(["objdump", "-D", "-b", "binary", "-m", "i386:x86-64", "-M", "intel", str(exe_distinct)]).stdout
+            pclmul_cnt = sum(1 for l in dis_distinct.splitlines() if "pclmul" in l)
+            assert rk1 in exe_distinct.read_bytes() and pclmul_cnt >= 16, (
+                f"distinct CRC-32 loop failed to emit PCLMULQDQ ({tag}, count={pclmul_cnt})"
+            )
 
     # (2) P0-R22-2: Fast Store register-pressure spills with large 64-bit FV_IMM during i64.load, f64.load, v128.load, fs_mat_cmp, f64.eq
     if Path(wgoose).is_file():
