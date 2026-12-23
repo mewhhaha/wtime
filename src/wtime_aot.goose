@@ -24,9 +24,11 @@ import aot.x64_parallel;
 import aot.library;
 import aot.a64_codegen;
 import aot.a64_parallel;
+import aot.macos_program;
 import aot.c_codegen;
 
 let PROCESS_SUPPORT = embed_file("process.wasm");
+let MACOS_SUPPORT = embed_file("process_macos.wasm");
 let NUMBER_SUPPORT = embed_file("numbers.wasm");
 let AOT_ID = embed_file("aot.id");
 
@@ -207,6 +209,18 @@ fn direct_exports() -> bool {
     return env("WTIME_AOT_DIRECT_EXPORTS",value) && value == "1";
 }
 
+// Sign with the program's name, like a system linker. The cache gives
+// every program the same name.
+fn finish_macos(imports: const waot::MacImports&, path: const u8[:], cached: bool, artifact: u8[>..]&) {
+    var start = path.len;
+    while start > 0 && path[start-1] != '/' { start -= 1; }
+    var image: u8[>..] = [];
+    let err = waot::macho_program(imports, artifact, if cached { "program" } else { path[start..] }, image);
+    if !wtype::err_is_ok(err) { fail_aot(2, err.msg); }
+    artifact.clear();
+    artifact.append(image);
+}
+
 fn run_aot_compile(
     options: const waot::Options&,
     argv: u8[:][:],
@@ -233,6 +247,10 @@ fn run_aot_compile(
     let guards = options.guards;
     let spectre = options.spectre;
     var c_opt = c_opt_in;
+    let support = if options.macos { MACOS_SUPPORT } else { PROCESS_SUPPORT };
+    var imports = waot::MacImports {};
+    var platform: u32[>..] = [];
+    if options.macos && !waot::macos_words(imports,platform) { fail_aot(2,"invalid macOS host layer"); }
     let validating = clock_ns();
     if (backend == "x64" || backend == "aarch64") && !options.incremental && (!cdylib || !direct_exports()) && !options.debug && !spectre
         && options.generate == 0 && options.profile == 0 && raw.len >= 65536 {
@@ -241,7 +259,7 @@ fn run_aot_compile(
         let p_ok, p_err = if backend == "x64" {
             waot::try_compile_x64_parallel(raw, options, argv, init_export, NUMBER_SUPPORT, PROCESS_SUPPORT, partifact, pm, profile)
         } else {
-            waot::try_compile_a64_parallel(raw, options, argv, init_export, NUMBER_SUPPORT, PROCESS_SUPPORT, partifact, pm)
+            waot::try_compile_a64_parallel(raw, options, argv, init_export, NUMBER_SUPPORT, support, partifact, pm, platform)
         };
         if p_ok {
             if !wtype::err_is_ok(p_err) {
@@ -250,6 +268,7 @@ fn run_aot_compile(
                 wtype::format_error(msg, p_err);
                 fail_aot(2, msg);
             }
+            if options.macos { finish_macos(imports, out_path, is_build, partifact); }
             waot::check_time(options, start);
             let writing = clock_ns();
             write_artifact(out_path, partifact, is_build, launcher, inc_root, cache_key);
@@ -296,7 +315,7 @@ fn run_aot_compile(
 
     let admitting = clock_ns();
     if native { waot::check_native_module(options, m); }
-    if native && !cdylib { waot::check_standalone_imports(options,m,PROCESS_SUPPORT); }
+    if native && !cdylib { waot::check_standalone_imports(options,m,support); }
     if cdylib {
         var error: u8[>..] = [];
         if waot::callback_error(options,m,error) {
@@ -361,10 +380,10 @@ fn run_aot_compile(
     } else if backend == "aarch64" {
         let pg_a64 = pgo;
         if pg_a64 {
-            ce = waot::compile_aarch64_elf(m, cdylib, NUMBER_SUPPORT, PROCESS_SUPPORT, pg_a64, artifact, options.debug, options.small, spectre, [], options.compress);
+            ce = waot::compile_aarch64_elf(m, cdylib, NUMBER_SUPPORT, support, pg_a64, artifact, options.debug, options.small, spectre, platform, options.compress, null, options.macos);
         } else {
             var empty_pgo = waot::Pgo { small: options.small, .. };
-            ce = waot::compile_aarch64_elf(m, cdylib, NUMBER_SUPPORT, PROCESS_SUPPORT, empty_pgo, artifact, options.debug, options.small, spectre, [], options.compress);
+            ce = waot::compile_aarch64_elf(m, cdylib, NUMBER_SUPPORT, support, empty_pgo, artifact, options.debug, options.small, spectre, platform, options.compress, null, options.macos);
         }
     } else if backend == "c" {
         var dir: u8[>..]=[];
@@ -408,6 +427,7 @@ fn run_aot_compile(
         wtype::format_error(msg, ce);
         fail_aot(2, msg);
     }
+    if options.macos { finish_macos(imports, out_path, is_build, artifact); }
 
     waot::check_time(options,start);
     if inc.enabled && inc.next.len > 32 {
@@ -493,7 +513,7 @@ fn run_with_cache(
     } else if backend == "aarch64" {
         if !cdylib { "/25/" } else if spectre { "/22/" } else { "/21/" }
     } else if backend == "c" && spectre { "/9/" } else { "/8/" };
-    format(tag, WTIME_AOT_VERSION, revision, backend, "/", profile, "/", cdylib,
+    format(tag, WTIME_AOT_VERSION, revision, backend, if options.macos { "-macos" } else { "" }, "/", profile, "/", cdylib,
         "/", guards, "/", spectre, "/false/", init_export.len, "/", init_export, "/");
     if backend == "x64" && cdylib {
         if options.typed_callbacks { tag.append("typed-v1/"); }
@@ -621,7 +641,7 @@ fn main() {
     let plan=argv.len>1 && argv[1]=="--host-plan";
     let launcher=argv.len>1 && argv[1]=="--host-publish";
     var options=waot::Options {};
-    waot::parse_options(argv,if direct || launcher || plan { 2 } else { 1 },options,wbuild::DEFAULT_BACKEND);
+    waot::parse_options(argv,if direct || launcher || plan { 2 } else { 1 },options,wbuild::DEFAULT_BACKEND,wbuild::default_program());
     let is_build=options.build;
     if options.typed_callbacks && direct_exports() {
         waot::option_error(is_build,2,"--typed-callbacks is incompatible with WTIME_AOT_DIRECT_EXPORTS=1");

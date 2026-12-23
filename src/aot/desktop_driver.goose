@@ -16,6 +16,12 @@ import tool_process;
 
 let DEFAULT_BACKEND = "c";
 
+// Apple silicon runs the compiler's own executables. The other desktop
+// systems have no standalone target.
+fn default_program() -> const u8[:] {
+    return if wproc::ARM64 { "aarch64-macos" } else { DEFAULT_BACKEND };
+}
+
 // The launcher is part of the trusted host. The generated module only
 // supplies source data. Neither filenames nor flags pass through a shell.
 root struct Toolchain {

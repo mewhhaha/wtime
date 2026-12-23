@@ -558,7 +558,7 @@ fn a64_compile_one_body(
         let est_bytes = 16 + (total_locs as u32) * 16 + 80 + (if need_blk_slots { (body.maximum_nesting as u32) * 8 } else { 0 });
         var pool: u32[5] = [11, 12, 13, 14, 28];
         var pool_len: i64 = 0;
-        let allow_x28 = !cdylib && a.platform_call < 0;
+        let allow_x28 = !cdylib && (a.platform_call < 0 || a.macos);
         let allow_x14 = est_bytes < 32000;
         pool[pool_len] = 11; pool_len += 1;
         pool[pool_len] = 12; pool_len += 1;
@@ -2156,6 +2156,8 @@ fn a64_merge_parallel_chunks(
             } else if sym == stack_chk_sym {
                 if stack_chk_small < 0 { stack_chk_small = a64_new_label(a); }
                 main_lbl = stack_chk_small;
+            } else if sym == base_dispatch + m.subtypes.len {
+                main_lbl = a.platform_call;
             } else {
                 let ty = sym - base_dispatch;
                 if dispatch[ty] < 0 { dispatch[ty] = a64_new_label(a); }
@@ -2306,12 +2308,12 @@ fn a64_needs_threads(m: const wdec::Module&) -> bool {
 }
 
 fn compile_aarch64_elf(m: const wdec::Module&, cdylib: bool, numbers: const u8[:], process: const u8[:], pgo: Pgo&, out: u8[>..]&, debug_info: bool = false, small: bool = false,
-    spectre: bool = false, platform: const u32[:] = [], compress: bool = false, blobs: const A64ParallelBlobs&? = null) -> wtype::Error {
-    let can_guards = !cdylib && platform.len == 0 && !spectre && m.imported_memories == 0
+    spectre: bool = false, platform: const u32[:] = [], compress: bool = false, blobs: const A64ParallelBlobs&? = null, macos: bool = false) -> wtype::Error {
+    let can_guards = !cdylib && (platform.len == 0 || macos) && !spectre && m.imported_memories == 0
         && m.memories.len > 0 && !m.memories[0].shared && m.memories[0].page_size_log2 == 16;
     let implicit_g32 = can_guards && m.memories[0].index_type == wtype::IndexType.I32;
     let implicit_g64 = can_guards && m.memories[0].index_type == wtype::IndexType.I64;
-    var a = A64Asm { spectre: spectre, implicit_guards32: implicit_g32, implicit_guards64: implicit_g64, compress: compress, .. };
+    var a = A64Asm { spectre: spectre, implicit_guards32: implicit_g32, implicit_guards64: implicit_g64, compress: compress, macos: macos, .. };
     if platform.len != 0 {
         a.platform_call = a64_new_label(a);
         a64_bind(a,a.platform_call);

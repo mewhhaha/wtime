@@ -8,15 +8,16 @@ import decode.module;
 import aot.library;
 
 let AOT_USAGE: const u8[:] =
-    "usage: wtime-aot module.wasm -o out [--cdylib [--typed-callbacks]] [--backend x64|aarch64|c] [--baseline] [--guard-pages] [--spectre-mitigations] [--opt-size] [--compress] [--debug-info] [--pgo-gen PATH | --pgo-use PATH] [--c-opt auto|O2|O1|O0] [--target-cpu NAME] [--jobs N] [--time-limit SECONDS]\n       wtime-aot build module.wasm --cache DIR [--jobs N] [--time-limit SECONDS] [--target-cpu NAME] [--cdylib [--typed-callbacks]] [--backend x64|aarch64|c] [--baseline [--incremental]] [--guard-pages] [--spectre-mitigations] [--pgo-gen PATH | --pgo-use PATH] [--c-opt auto|O2|O1|O0]\n";
+    "usage: wtime-aot module.wasm -o out [--cdylib [--typed-callbacks]] [--backend x64|aarch64|aarch64-macos|c] [--baseline] [--guard-pages] [--spectre-mitigations] [--opt-size] [--compress] [--debug-info] [--pgo-gen PATH | --pgo-use PATH] [--c-opt auto|O2|O1|O0] [--target-cpu NAME] [--jobs N] [--time-limit SECONDS]\n       wtime-aot build module.wasm --cache DIR [--jobs N] [--time-limit SECONDS] [--target-cpu NAME] [--cdylib [--typed-callbacks]] [--backend x64|aarch64|aarch64-macos|c] [--baseline [--incremental]] [--guard-pages] [--spectre-mitigations] [--pgo-gen PATH | --pgo-use PATH] [--c-opt auto|O2|O1|O0]\n";
 let BUILD_USAGE: const u8[:] =
-    "usage: wtime-aot build module.wasm --cache DIR [--jobs N] [--time-limit SECONDS] [--target-cpu NAME] [--cdylib [--typed-callbacks]] [--backend x64|aarch64|c] [--baseline [--incremental]] [--guard-pages] [--spectre-mitigations] [--pgo-gen PATH | --pgo-use PATH] [--c-opt auto|O2|O1|O0]\n";
+    "usage: wtime-aot build module.wasm --cache DIR [--jobs N] [--time-limit SECONDS] [--target-cpu NAME] [--cdylib [--typed-callbacks]] [--backend x64|aarch64|aarch64-macos|c] [--baseline [--incremental]] [--guard-pages] [--spectre-mitigations] [--pgo-gen PATH | --pgo-use PATH] [--c-opt auto|O2|O1|O0]\n";
 
 // Keep argument indices instead of joining paths and flags into a command
 // string. The launcher can recover values verbatim, including newlines.
 root struct Options {
     build: bool = false,
     backend: u8[>..] = [],
+    macos: bool = false,
     input: i64 = 0,
     output: i64 = 0,
     cache: i64 = 0,
@@ -101,10 +102,9 @@ fn job_count(s: const u8[:]) -> bool {
     return first<s.len;
 }
 
-fn parse_options(argv: u8[:][:], start: i64, o: Options&, default_backend: const u8[:]) {
+fn parse_options(argv: u8[:][:], start: i64, o: Options&, default_backend: const u8[:], default_program: const u8[:]) {
     let build=start<argv.len && argv[start]=="build";
     o.build=build;
-    o.backend.append(default_backend);
     var i=start;
     if build { i+=1; }
     while i<argv.len {
@@ -140,7 +140,7 @@ fn parse_options(argv: u8[:][:], start: i64, o: Options&, default_backend: const
         }
         let v=argv[i];
         if a=="--backend" {
-            if v!="x64" && v!="aarch64" && v!="c" {
+            if v!="x64" && v!="aarch64" && v!="aarch64-macos" && v!="c" {
                 var msg: u8[>..]=[];
                 msg.append("invalid --backend ");
                 if !build { msg.append("Some("); }
@@ -188,6 +188,14 @@ fn parse_options(argv: u8[:][:], start: i64, o: Options&, default_backend: const
         } else if a=="--cache" { o.cache=i; }
         else if a=="-o" { o.output=i; }
         i+=1;
+    }
+    if o.backend.len==0 { o.backend.append(if o.cdylib { default_backend } else { default_program }); }
+    if o.backend=="aarch64-macos" {
+        // The same code generator with another host layer and file format.
+        o.macos=true;
+        o.backend.resize(7,0);
+        if o.cdylib { option_error(build,2,"--backend aarch64-macos builds executables. Use --backend c for a --cdylib on macOS"); }
+        if o.compress || o.debug { option_error(build,2,"--compress and --debug-info are not supported with --backend aarch64-macos"); }
     }
     let native=o.backend=="x64" || o.backend=="aarch64";
     if o.incremental && (!o.baseline || o.generate>0 || o.profile>0 || o.spectre) {
