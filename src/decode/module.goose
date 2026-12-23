@@ -246,6 +246,10 @@ root struct Module {
     saw_cont_op: bool = false,
     saw_gc_op: bool = false,
     saw_host_tail: bool = false,
+    // Native programs only: decode `return_call import` as `call import; return`.
+    // An import has no Wasm frame to replace, and one such tail call would
+    // otherwise force every function to give up callee-saved registers.
+    split_host_tail: bool = false,
 
     // Flat instruction & auxiliary pools
     insns: Instruction[>..] = [],

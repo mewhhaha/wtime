@@ -62,7 +62,8 @@ struct ColdTrapStub {
 }
 
 struct ColdCallArg {
-    mode: u8 = 0, // 0=pinned_reg, 1=imm, 2=[rbp+disp]
+    wide_param: bool = true, // false for i32, whose upper half is unspecified
+    mode: u8 = 0, // 0=pinned_reg, 1=imm, 2=[rbp+disp], 3=reg+disp
     is64: bool = true,
     reg: u8 = 0,
     disp: i32 = 0,
@@ -75,7 +76,8 @@ struct ColdCallStub {
     fast_lbl: i64 = 0,
     args_start: i32 = 0,
     args_len: u8 = 0,
-    extract_lane: i8 = -1, // -1=none, 0=lane0->RAX, 1=lane1->RAX
+    ret_lo: i8 = -1, // GP register receiving result lane 0
+    ret_hi: i8 = -1, // GP register receiving result lane 1
     ret_xmm: i8 = 0, // 0=XMM0, 4..15=move XMM0 -> ret_xmm on cold stub
     live_below: u32 = 0,
     vcache_mask: u16 = 0,
@@ -149,6 +151,8 @@ root struct X64VState {
     packed_bytes: u64 = 0,
     active: bool = false,
     allow_cold_calls: bool = false,
+    // Compressed output: the two branches of an out-of-line call cost more than the inline code.
+    inline_views: bool = false,
     save_heights: bool = false,
     has_stack_restore: bool = false,
     saved_blocks: u8[>..] = [],
@@ -630,6 +634,11 @@ fn vs_vpair_materialize(a: X64Asm&, vs: X64VState&, offsets: const i32[:]) {
         }
         return;
     }
+    if lo.kind == VK_REG && hi.kind == VK_IMM && hi.imm == 0 {
+        x64_movq_xmm_gpr(a, dx, lo.reg); // clears the high lane
+        vs_free_reg(vs, lo.reg);
+        return;
+    }
     let tx = vs_find_free_xmm(vs, vs_reg_bit(dx));
     if tx < 0 {
         let disp = vs_ldisp(vs, offsets, vid);
@@ -754,7 +763,33 @@ fn vs_emit_vpair_read_lane(a: X64Asm&, vs: X64VState&, offsets: const i32[:], vi
     }
 }
 
-fn vs_emit_vpair_extract(a: X64Asm&, vs: X64VState&, offsets: const i32[:], vid: u32, lane: i32, is_last: bool) {
+// Every later read of v128 local `vid` takes the other lane, up to its last use nearby.
+fn vs_vpair_lane_done(vs: const X64VState&, m: const wdec::Module&, from: i64, vid: u32, lane: i32) -> bool {
+    let end = if from + 48 < m.insns.len - 1 { from + 48 } else { m.insns.len - 1 };
+    var depth: i32 = 0;
+    for i in from..end {
+        let op = m.insns[i].opcode;
+        if op == 0x20 && m.insns[i].a == vid {
+            if depth != 0 || m.insns[i + 1].opcode != 0xFD1D || (m.insns[i + 1].a as! i32) == lane { return false; }
+            if (vs_insn_live(vs, i) & IL_LAST_USE) != 0 { return true; }
+        } else if op == 0x04 {
+            depth += 1; // usually an index check that ends in a trap
+        } else if op == 0x0B {
+            depth -= 1;
+            if depth < 0 { return false; }
+        } else if op == 0x03 || (op >= 0x05 && op <= 0x0F) || op == 0x02
+            || ((op == 0x21 || op == 0x22) && m.insns[i].a == vid) {
+            return false;
+        }
+    }
+    return false;
+}
+
+// Push one lane; `next_ip` follows the extract.
+fn vs_emit_vpair_extract(
+    a: X64Asm&, vs: X64VState&, m: const wdec::Module&, next_ip: i64,
+    offsets: const i32[:], vid: u32, lane: i32, is_last: bool,
+) {
     let picked = if lane == 0 { vs.vpair_lo } else { vs.vpair_hi };
     let other = if lane == 0 { vs.vpair_hi } else { vs.vpair_lo };
     if is_last {
@@ -765,6 +800,12 @@ fn vs_emit_vpair_extract(a: X64Asm&, vs: X64VState&, offsets: const i32[:], vid:
         return;
     }
     if picked.kind == VK_IMM {
+        vs.stack.push(picked);
+        return;
+    }
+    if lane == 1 && vs_vpair_lane_done(vs, m, next_ip, vid, lane) {
+        // The high lane is finished: hand over its register instead of copying it.
+        vs.vpair_hi = VVal { kind: VK_IMM, is64: true, .. };
         vs.stack.push(picked);
         return;
     }
@@ -1051,6 +1092,23 @@ fn vs_vcache_put(a: X64Asm&, vs: X64VState&, offsets: const i32[:], idx: u32, sr
             break;
         }
     }
+}
+
+// Whether a dominating check of `base + c`, c <= add_c, puts `base + add_c + reach`
+// inside memory or its guard tail. Kills cover every offset of a base, so the
+// newest zero entry hides all earlier proofs.
+fn vs_boff_guarded(vs: const X64VState&, base: u32, add_c: u64, reach: u64) -> bool {
+    if reach > MEM64_GUARD_TAIL || add_c > 0x7FFFFFFF { return false; }
+    var i = vs.boff_base.len - 1;
+    while i >= 0 {
+        if vs.boff_base[i] == base {
+            if vs.boff_val[i] == 0 { return false; }
+            let c = vs.boff_add[i];
+            if c <= add_c && add_c - c + reach <= MEM64_GUARD_TAIL { return true; }
+        }
+        i -= 1;
+    }
+    return false;
 }
 
 fn vs_boff_find(vs: const X64VState&, base: u32, add_c: u64) -> u64 {
@@ -1785,6 +1843,156 @@ fn vs_share_guards(a: X64Asm&, guards: const ColdGuardStub[:], shared: i64[>..]&
     }
 }
 
+const COLD_CALL_REGS: u8[7] = [RAX, RCX, RDX, RDI, R11, R10, RSI];
+
+// One out-of-line sequence shared by every cold call with the same callee and
+// result handling. Sites push their arguments, call it and jump back.
+struct ColdCallThunk {
+    label: i64 = -1,
+    fast_lbl: i64 = 0,
+    sites: i64 = 0,
+    wide_args: u32 = 0, // bit k: parameter k is 64-bit
+    live: u32 = 0,      // union of registers live at any site
+    vcache_mask: u32 = 0,
+    args_len: u8 = 0,
+    packed: bool = false, // see vs_cold_call_packed
+    ret_lo: i8 = -1,
+    ret_hi: i8 = -1,
+    ret_xmm: i8 = 0,
+}
+
+// `(base + disp, site)` fits one more push: base, then site << 16 | disp.
+fn vs_cold_call_packed(pool: const ColdStubPool&, c: const ColdCallStub&) -> bool {
+    if c.args_len != 2 { return false; }
+    let p = pool.call_args[c.args_start as i64];
+    let site = pool.call_args[(c.args_start as i64) + 1];
+    return p.mode == 3 && p.wide_param && p.disp >= 0 && p.disp <= 0xFFFF
+        && site.mode == 1 && !site.wide_param && (site.imm & 0xFFFFFFFF) <= 0x7FFF;
+}
+
+// Arguments travel through one 8-byte push each. Exclude the constants
+// a sign-extended 32-bit push cannot represent.
+fn vs_cold_call_pushable(pool: const ColdStubPool&, c: const ColdCallStub&) -> bool {
+    for k in 0..(c.args_len as i64) {
+        let arg = pool.call_args[(c.args_start as i64) + k];
+        if arg.mode == 1 && arg.wide_param && !vs_fits_i32(if arg.is64 { arg.imm } else { arg.imm & 0xFFFFFFFF }) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn vs_group_cold_calls(pool: const ColdStubPool&, group: i32[>..]&, thunks: ColdCallThunk[>..]&) {
+    group.resize(pool.calls.len, -1);
+    var table: i32[>..] = [];
+    table.resize(1024, -1);
+    for i in pool.calls.len {
+        let c = pool.calls[i];
+        if !vs_cold_call_pushable(pool, c) { continue; }
+        var wide_args: u32 = 0;
+        for k in 0..(c.args_len as i64) {
+            if pool.call_args[(c.args_start as i64) + k].wide_param { wide_args |= (1 as u32) << (k as u32); }
+        }
+        let packed = vs_cold_call_packed(pool, c);
+        var slot = (c.fast_lbl * 13 + (if packed { 7 } else { 0 }) + (c.ret_lo as i64) * 5 + (c.ret_hi as i64) * 37 + (c.ret_xmm as i64)) & 1023;
+        var found: i64 = -1;
+        for _ in 0..32 {
+            found = table[slot] as i64;
+            if found < 0 { break; }
+            let t = thunks[found];
+            if t.fast_lbl == c.fast_lbl && t.args_len == c.args_len && t.wide_args == wide_args && t.packed == packed
+                && t.ret_lo == c.ret_lo && t.ret_hi == c.ret_hi && t.ret_xmm == c.ret_xmm { break; }
+            found = -2;
+            slot = (slot + 1) & 1023;
+        }
+        if found == -2 { continue; }
+        if found < 0 {
+            found = thunks.len;
+            table[slot] = found as! i32;
+            thunks.push(ColdCallThunk {
+                fast_lbl: c.fast_lbl, wide_args: wide_args, args_len: c.args_len, packed: packed,
+                ret_lo: c.ret_lo, ret_hi: c.ret_hi, ret_xmm: c.ret_xmm, ..
+            });
+        }
+        thunks[found].sites += 1;
+        thunks[found].live |= c.live_below;
+        thunks[found].vcache_mask |= c.vcache_mask as u32;
+        group[i] = found as! i32;
+    }
+}
+
+fn vs_emit_cold_result(a: X64Asm&, lo: i8, hi: i8, ret_xmm: i8) {
+    if lo >= 0 { x64_movq_gpr_xmm(a, lo as! u8, 0); }
+    if hi >= 0 { x64_pextrq(a, hi as! u8, 0, 1); }
+    if ret_xmm > 0 { x64_sse_op(a, 0x66, 0x6F, ret_xmm as! u8, 0); }
+}
+
+fn vs_emit_cold_thunk(a: X64Asm&, t: const ColdCallThunk&) {
+    x64_bind(a, t.label);
+    var saved: i32 = 8; // return address
+    for r in COLD_CALL_REGS {
+        if (t.live & vs_reg_bit(r)) != 0 { x64_push(a, r); saved += 8; }
+    }
+    var vectors: i32 = 0;
+    for x in 4..16 { if (t.vcache_mask & vs_reg_bit(x as! u8)) != 0 { vectors += 16; } }
+    if vectors > 0 {
+        x64_sub_ri(a, true, RSP, vectors);
+        var at: i32 = 0;
+        for x in 4..16 {
+            if (t.vcache_mask & vs_reg_bit(x as! u8)) != 0 { x64_movdqu_mr(a, RSP, at, x as! u8); at += 16; }
+        }
+    }
+    let n = t.args_len as i32;
+    for k in 0..n {
+        x64_mov_rm(a, (t.wide_args & ((1 as u32) << (k as u32))) != 0, VS_FAST_ARGS[k], RSP, vectors + saved + 8 * (n - 1 - k));
+    }
+    if t.packed {
+        x64_movzx_r16(a, RAX, VS_FAST_ARGS[1]);
+        x64_add_rr(a, true, VS_FAST_ARGS[0], RAX);
+        x64_shift_imm(a, false, 5, VS_FAST_ARGS[1], 16);
+    }
+    x64_call(a, t.fast_lbl);
+    vs_emit_cold_result(a, t.ret_lo, t.ret_hi, t.ret_xmm);
+    if vectors > 0 {
+        var at: i32 = 0;
+        for x in 4..16 {
+            if (t.vcache_mask & vs_reg_bit(x as! u8)) != 0 { x64_movdqu_rm(a, x as! u8, RSP, at); at += 16; }
+        }
+        x64_add_ri(a, true, RSP, vectors);
+    }
+    var idx: i64 = 6;
+    while idx >= 0 {
+        let r = COLD_CALL_REGS[idx];
+        if (t.live & vs_reg_bit(r)) != 0 { x64_pop(a, r); }
+        idx -= 1;
+    }
+    if n == 0 { x64_ret(a); }
+    else { a.code.push(0xC2); a.code.push((8 * n) as! u8); a.code.push(0); }
+}
+
+// Each site pushes its argument and jumps to one tail per callee.
+fn vs_emit_cold_traps(a: X64Asm&, pool: const ColdStubPool&) {
+    var tails: ColdTrapStub[>..] = [];
+    for t in pool.traps {
+        x64_bind(a, t.cold_lbl);
+        if t.has_arg { x64_push_imm32(a, t.arg0 as! i32); }
+        var k: i64 = 0;
+        while k < tails.len && (tails[k].func_lbl != t.func_lbl || tails[k].has_arg != t.has_arg) { k += 1; }
+        if k == tails.len {
+            tails.push(ColdTrapStub { cold_lbl: x64_new_label(a), func_lbl: t.func_lbl, arg0: 0, has_arg: t.has_arg });
+        }
+        x64_jmp(a, tails[k].cold_lbl);
+    }
+    for t in tails {
+        x64_bind(a, t.cold_lbl);
+        if !a.free_r13_r14 && !a.free_r14 {
+            x64_lea_disp(a, R14, R15, if a.native_program { 1024 } else { 128 });
+        }
+        x64_call(a, t.func_lbl);
+        x64_jmp(a, pool.traps_unreachable);
+    }
+}
+
 fn vs_emit_cold_stubs(a: X64Asm&, pool: const ColdStubPool&) {
     var shared: i64[>..] = [];
     if pool.allow_traps && pool.guards.len >= 16 { vs_share_guards(a, pool.guards, shared); }
@@ -1851,21 +2059,36 @@ fn vs_emit_cold_stubs(a: X64Asm&, pool: const ColdStubPool&) {
         }
         if common >= 0 { x64_ret(a); } else { x64_jmp(a, stub.resume_lbl); }
     }
-    for t in pool.traps {
-        x64_bind(a, t.cold_lbl);
-        if !a.free_r13_r14 && !a.free_r14 {
-            x64_lea_disp(a, R14, R15, if a.native_program { 1024 } else { 128 });
-        }
-        if t.has_arg {
-            x64_push_imm32(a, t.arg0 as! i32);
-        }
-        x64_call(a, t.func_lbl);
-        x64_jmp(a, pool.traps_unreachable);
-    }
-    let cold_call_regs: u8[7] = [RAX, RCX, RDX, RDI, R11, R10, RSI];
-    for c in pool.calls {
+    vs_emit_cold_traps(a, pool);
+    var group: i32[>..] = [];
+    var thunks: ColdCallThunk[>..] = [];
+    vs_group_cold_calls(pool, group, thunks);
+    for c, ci in pool.calls {
         x64_bind(a, c.cold_lbl);
-        for r in cold_call_regs {
+        let gi = group[ci] as i64;
+        if gi >= 0 && thunks[gi].sites > 1 {
+            if thunks[gi].packed {
+                let p = pool.call_args[c.args_start as i64];
+                x64_push(a, p.reg);
+                x64_push_imm32(a, ((pool.call_args[(c.args_start as i64) + 1].imm << 16) | (p.disp as! u64)) as! i32);
+            } else {
+                for k in 0..(c.args_len as i64) {
+                    let arg = pool.call_args[(c.args_start as i64) + k];
+                    if arg.mode == 0 { x64_push(a, arg.reg); }
+                    else if arg.mode == 3 {
+                        x64_push(a, arg.reg);
+                        x64_alu_mi(a, true, 0, RSP, 0, arg.disp);
+                    }
+                    else if arg.mode == 1 { x64_push_imm32(a, (if arg.is64 { arg.imm } else { arg.imm & 0xFFFFFFFF }) as! i32); }
+                    else { x64_push_m(a, RBP, arg.disp); }
+                }
+            }
+            if thunks[gi].label < 0 { thunks[gi].label = x64_new_label(a); }
+            x64_call(a, thunks[gi].label);
+            x64_jmp(a, c.resume_lbl);
+            continue;
+        }
+        for r in COLD_CALL_REGS {
             if (c.live_below & vs_reg_bit(r)) != 0 { x64_push(a, r); }
         }
         if c.vcache_mask != 0 {
@@ -1882,7 +2105,7 @@ fn vs_emit_cold_stubs(a: X64Asm&, pool: const ColdStubPool&) {
         var zext_m: u32 = 0;
         for k in 0..n {
             let arg = pool.call_args[start + k];
-            if arg.mode == 0 {
+            if arg.mode == 0 || arg.mode == 3 {
                 src_reg[k] = arg.reg as! i8;
                 if !arg.is64 { zext_m |= (1 as u32) << (k as u32); }
             }
@@ -1891,11 +2114,12 @@ fn vs_emit_cold_stubs(a: X64Asm&, pool: const ColdStubPool&) {
         for k in 0..n {
             let arg = pool.call_args[start + k];
             let dst = VS_FAST_ARGS[k];
-            if arg.mode == 0 {
+            if arg.mode == 0 || arg.mode == 3 {
                 let bit = (1 as u32) << (k as u32);
                 if (zext_m & bit) != 0 && (did_z & bit) == 0 {
                     x64_mov_rr(a, false, dst, dst);
                 }
+                if arg.mode == 3 { x64_lea_disp(a, dst, dst, arg.disp); }
                 continue;
             }
             if arg.mode == 1 {
@@ -1905,13 +2129,7 @@ fn vs_emit_cold_stubs(a: X64Asm&, pool: const ColdStubPool&) {
             }
         }
         x64_call(a, c.fast_lbl);
-        if c.extract_lane == 0 {
-            x64_movq_gpr_xmm(a, RAX, 0);
-        } else if c.extract_lane == 1 {
-            x64_pextrq(a, RAX, 0, 1);
-        } else if c.ret_xmm > 0 {
-            x64_sse_op(a, 0x66, 0x6F, c.ret_xmm as! u8, 0);
-        }
+        vs_emit_cold_result(a, c.ret_lo, c.ret_hi, c.ret_xmm);
         if c.vcache_mask != 0 {
             var x: i64 = 15;
             while x >= 4 {
@@ -1924,12 +2142,13 @@ fn vs_emit_cold_stubs(a: X64Asm&, pool: const ColdStubPool&) {
         }
         var idx: i64 = 6;
         while idx >= 0 {
-            let r = cold_call_regs[idx];
+            let r = COLD_CALL_REGS[idx];
             if (c.live_below & vs_reg_bit(r)) != 0 { x64_pop(a, r); }
             idx -= 1;
         }
         x64_jmp(a, c.resume_lbl);
     }
+    for t in thunks { if t.label >= 0 { vs_emit_cold_thunk(a, t); } }
 }
 
 // Shared module-level fast memory.fill helper for current memory (R12=base, R13/[R15+a.mem0_len_slot]=len).
@@ -2386,28 +2605,29 @@ inline fn vs_can_peek_pinned(vs: const X64VState&, m: const wdec::Module&, next_
 // Match `if(void) { [i32.const imm; call f | call f]; unreachable } end`.
 // Returns (consumed_insns, func_idx_or_neg1, arg0, has_arg).
 fn vs_match_cold_trap(m: const wdec::Module&, ip: i64, ins_end: i64, calls: bool = true) -> i64, i64, u32, bool {
+    let insns = m.insns[..];
     if ip >= ins_end { return 0, -1, 0, false; }
-    if m.insns[ip].opcode != 0x04 || m.insns[ip].imm_kind != wdec::IMM_BLOCK || (m.insns[ip].u64_val as! i64) != -64 {
+    if insns[ip].opcode != 0x04 || insns[ip].imm_kind != wdec::IMM_BLOCK || (insns[ip].u64_val as! i64) != -64 {
         return 0, -1, 0, false;
     }
-    if ip + 2 < ins_end && m.insns[ip + 1].opcode == 0x00 && m.insns[ip + 2].opcode == 0x0B {
+    if ip + 2 < ins_end && insns[ip + 1].opcode == 0x00 && insns[ip + 2].opcode == 0x0B {
         return 3, -1, 0, false;
     }
     if !calls { return 0, -1, 0, false; }
-    if ip + 3 < ins_end && m.insns[ip + 1].opcode == 0x10 && m.insns[ip + 2].opcode == 0x00 && m.insns[ip + 3].opcode == 0x0B {
-        let fi = m.insns[ip + 1].a;
+    if ip + 3 < ins_end && insns[ip + 1].opcode == 0x10 && insns[ip + 2].opcode == 0x00 && insns[ip + 3].opcode == 0x0B {
+        let fi = insns[ip + 1].a;
         let tidx, ok = wdec::mod_func_type_idx(m, fi);
         if ok && m.subtypes[tidx].len1 == 0 && m.subtypes[tidx].len2 == 0 {
             return 4, fi as i64, 0, false;
         }
     }
-    if ip + 4 < ins_end && m.insns[ip + 1].opcode == 0x41 && m.insns[ip + 2].opcode == 0x10
-        && m.insns[ip + 3].opcode == 0x00 && m.insns[ip + 4].opcode == 0x0B {
-        let fi = m.insns[ip + 2].a;
+    if ip + 4 < ins_end && insns[ip + 1].opcode == 0x41 && insns[ip + 2].opcode == 0x10
+        && insns[ip + 3].opcode == 0x00 && insns[ip + 4].opcode == 0x0B {
+        let fi = insns[ip + 2].a;
         let tidx, ok = wdec::mod_func_type_idx(m, fi);
         if ok && m.subtypes[tidx].len1 == 1 && m.subtypes[tidx].len2 == 0
             && m.val_types[m.subtypes[tidx].start1].kind != wtype::ValKind.V128 {
-            return 5, fi as i64, m.insns[ip + 1].a, true;
+            return 5, fi as i64, insns[ip + 1].a, true;
         }
     }
     return 0, -1, 0, false;
@@ -3374,6 +3594,7 @@ fn vs_live_128(
     has_multi_mem: bool,
     isa: i32,
 ) {
+    let insns = m.insns[..];
     let nu = sc.u_list.len;
     let bstart = body.insns_start;
     let body_end = bstart + body.insns_len;
@@ -3387,7 +3608,7 @@ fn vs_live_128(
     var cf0: u64 = 0; var cf1: u64 = 0;
     let has_pre_flags = vs.insn_liveness.len > 0;
     vs.insn_liveness.resize(body.insns_len, 0);
-    let last_body_ip = if body_end > bstart && m.insns[body_end - 1].opcode == 0x0B {
+    let last_body_ip = if body_end > bstart && insns[body_end - 1].opcode == 0x0B {
         body_end - 2
     } else { body_end - 1 };
     var any_unconverged = false;
@@ -3409,11 +3630,11 @@ fn vs_live_128(
     var ol_vcfl0: u64 = 0; var ol_vcfl1: u64 = 0;
     var ip = last_body_ip;
     while ip >= bstart {
-        let op = m.insns[ip].opcode;
+        let op = insns[ip].opcode;
         if op == 0x20 {
             let rel = ip - bstart;
             if !has_pre_flags || (vs.insn_liveness[rel] & (IL_NOOP_GLOBAL | IL_BLOCK_RES)) == 0 {
-                let idx = m.insns[ip].a as i64;
+                let idx = insns[ip].a as i64;
                 if idx < total_locs {
                     let s = sc.u_slot[idx] as i64;
                     if s >= 0 {
@@ -3434,7 +3655,7 @@ fn vs_live_128(
         if op == 0x21 || op == 0x22 {
             let rel = ip - bstart;
             if !has_pre_flags || (vs.insn_liveness[rel] & (IL_NOOP_GLOBAL | IL_BLOCK_RES)) == 0 {
-                let idx = m.insns[ip].a as i64;
+                let idx = insns[ip].a as i64;
                 if idx < total_locs {
                     let s = sc.u_slot[idx] as i64;
                     if s >= 0 {
@@ -3492,7 +3713,7 @@ fn vs_live_128(
                 if ek == 3 && elid >= 0 {
                     var tv0: u64 = if tc_depth > 0 { sc.tc_u[tc_depth - 1] } else { 0 };
                     var tv1: u64 = if tc_depth > 0 { sc.tc1[tc_depth - 1] } else { 0 };
-                    let tins = m.insns[elid];
+                    let tins = insns[elid];
                     for ci in wdec::pool_start(tins)..wdec::pool_start(tins) + wdec::pool_len(tins) {
                         let d = m.catches[ci].label as i64;
                         if d < bd {
@@ -3609,7 +3830,7 @@ fn vs_live_128(
             }
             ip -= 1; continue;
         } else if op == 0x0C {
-            let d = m.insns[ip].a as i64;
+            let d = insns[ip].a as i64;
             if d >= bd { l0 = 0; l1 = 0; }
             else {
                 let t = bd - 1 - d;
@@ -3621,7 +3842,7 @@ fn vs_live_128(
             ip -= 1; continue;
         } else if op == 0x0D || op == 0xD5 || op == 0xD6
             || op == 0xFB18 || op == 0xFB19 || op == 0xFB25 || op == 0xFB26 {
-            let d = m.insns[ip].a as i64;
+            let d = insns[ip].a as i64;
             if d < bd {
                 let t = bd - 1 - d;
                 if sc.b_kind[t] == 1 { let tl = sc.b_lid[t]; l0 |= sc.loop_live_u[tl]; l1 |= sc.loop_live1[tl]; }
@@ -3632,14 +3853,14 @@ fn vs_live_128(
             if op == 0x0D { ip -= 1; continue; }
         } else if op == 0x0E {
             var t0: u64 = 0; var t1: u64 = 0;
-            let dd = m.insns[ip].b as i64;
+            let dd = insns[ip].b as i64;
             if dd < bd {
                 let t = bd - 1 - dd;
                 if sc.b_kind[t] == 1 { let tl = sc.b_lid[t]; t0 |= sc.loop_live_u[tl]; t1 |= sc.loop_live1[tl]; }
                 else { t0 |= sc.b_exit_u[t]; t1 |= sc.b_ex1[t]; }
             }
-            let npl = wdec::pool_len(m.insns[ip]);
-            let pstart = wdec::pool_start(m.insns[ip]);
+            let npl = wdec::pool_len(insns[ip]);
+            let pstart = wdec::pool_start(insns[ip]);
             for k in 0..npl {
                 let d = m.u32_pool[pstart + k] as i64;
                 if d < bd {
@@ -3663,14 +3884,14 @@ fn vs_live_128(
                 ip -= 1; continue;
             }
         } else if op == 0x10 || op == 0x11 || op == 0x14
-            || (has_xmm_clob && vs_op_may_clobber_xmm(op, isa) && vs_clobbers_xmm(m.insns[ip], isa)) {
+            || (has_xmm_clob && vs_op_may_clobber_xmm(op, isa) && vs_clobbers_xmm(insns[ip], isa)) {
             if tc_depth > 0 && (op == 0x10 || op == 0x11 || op == 0x14) {
                 l0 |= sc.tc_u[tc_depth - 1]; l1 |= sc.tc1[tc_depth - 1];
             }
-            let xc = has_xmm_clob && vs_op_may_clobber_xmm(op, isa) && vs_clobbers_xmm(m.insns[ip], isa);
+            let xc = has_xmm_clob && vs_op_may_clobber_xmm(op, isa) && vs_clobbers_xmm(insns[ip], isa);
             let is_cold_call_op = op == 0x10 && bd > 0 && sc.b_kind[bd - 1] == 4;
             let is_cold_guard_op = op == 0x10 && use_cold_guards
-                && (m.insns[ip].a as i64) < guard_funcs.len && guard_funcs[m.insns[ip].a].global_idx >= 0;
+                && (insns[ip].a as i64) < guard_funcs.len && guard_funcs[insns[ip].a].global_idx >= 0;
             let transparent = is_cold_call_op || is_cold_guard_op;
             if !transparent { cf0 = l0; cf1 = l1; }
             if xc {
@@ -3678,9 +3899,9 @@ fn vs_live_128(
                 if !transparent { vcfl0 |= l0; vcfl1 |= l1; }
             }
         }
-        if need_gp_vol && (l0 | l1) != 0 && vs_op_may_clobber_vol(op, has_multi_mem) && vs_clobbers_vol(m.insns[ip], isa) {
+        if need_gp_vol && (l0 | l1) != 0 && vs_op_may_clobber_vol(op, has_multi_mem) && vs_clobbers_vol(insns[ip], isa) {
             gv0 |= l0; gv1 |= l1;
-            if vs_clobbers_r10_rsi(m.insns[ip], isa) { gr0 |= l0; gr1 |= l1; }
+            if vs_clobbers_r10_rsi(insns[ip], isa) { gr0 |= l0; gr1 |= l1; }
         }
         ip -= 1;
     }
@@ -3748,6 +3969,8 @@ fn vs_init<ReserveXmm>(
     free_r13_r14: bool = false,
     free_r14: bool = false,
 ) {
+    // One view for the whole analysis: each `m.insns[ip]` would reload it.
+    let insns = m.insns[..];
     vs_scratch_clear(sc);
     vs.active = true;
     vs.allow_cold_calls = allow_cold_traps;
@@ -3837,9 +4060,9 @@ fn vs_init<ReserveXmm>(
     var cur_w: i64 = 4;
 
     for ip in body.insns_start..body_end {
-        let op = m.insns[ip].opcode;
+        let op = insns[ip].opcode;
         if op >= 0x20 && op <= 0x22 {
-            let idx = m.insns[ip].a as i64;
+            let idx = insns[ip].a as i64;
             if idx < total_locs {
                 if sc.first_ip[idx] < 0 { sc.first_ip[idx] = ip; }
                 sc.last_ip[idx] = ip;
@@ -3848,7 +4071,7 @@ fn vs_init<ReserveXmm>(
                 // Spilling a loop-carried result delays the next iteration.
                 if op == 0x21 && sc.loop_stack.len > 0 && sc.use_count[idx] > 0 &&
                     sc.use_ip[idx] >= sc.loop_stack[sc.loop_stack.len-1] {
-                    let prev = m.insns[ip-1].opcode;
+                    let prev = insns[ip-1].opcode;
                     if (prev >= 0x6A && prev <= 0x78) || (prev >= 0x7C && prev <= 0x8A) {
                         sc.weights[idx] += cur_w;
                     }
@@ -3861,15 +4084,15 @@ fn vs_init<ReserveXmm>(
                     sc.def_count[idx] += 1;
                     sc.def_ip[idx] = ip;
                     sc.def_loop_depth[idx] = loop_depth;
-                    if ip > body.insns_start && m.insns[ip - 1].opcode == 0x20
-                        && (m.insns[ip - 1].a as i64) < total_locs && (m.insns[ip - 1].a as i64) != idx {
-                        sc.def_copy_src[idx] = m.insns[ip - 1].a as i32;
+                    if ip > body.insns_start && insns[ip - 1].opcode == 0x20
+                        && (insns[ip - 1].a as i64) < total_locs && (insns[ip - 1].a as i64) != idx {
+                        sc.def_copy_src[idx] = insns[ip - 1].a as i32;
                     } else {
                         sc.def_copy_src[idx] = -1;
                     }
                     if track_noop_g && op == 0x21 && idx >= nparams && sc.glob_save_g[idx] < 0
-                        && ip > body.insns_start && m.insns[ip - 1].opcode == 0x23 {
-                        sc.glob_save_g[idx] = m.insns[ip - 1].a as! i32;
+                        && ip > body.insns_start && insns[ip - 1].opcode == 0x23 {
+                        sc.glob_save_g[idx] = insns[ip - 1].a as! i32;
                     }
                     vs.local_ro[idx] = false;
                     if !sc.must_def[idx] {
@@ -3892,9 +4115,9 @@ fn vs_init<ReserveXmm>(
         if op == 0x23 || op == 0x24 {
             uses_r14 = true;
             if free_r13_r14 || free_r14 { uses_r15 = true; }
-            if track_noop_g && op == 0x24 && ip > body.insns_start && m.insns[ip - 1].opcode == 0x20 {
-                let li = m.insns[ip - 1].a as i64;
-                if li >= nparams && li < total_locs && sc.glob_save_g[li] == (m.insns[ip].a as! i32) {
+            if track_noop_g && op == 0x24 && ip > body.insns_start && insns[ip - 1].opcode == 0x20 {
+                let li = insns[ip - 1].a as i64;
+                if li >= nparams && li < total_locs && sc.glob_save_g[li] == (insns[ip].a as! i32) {
                     sc.glob_restored[li] = true;
                     any_glob_restore = true;
                 }
@@ -3909,19 +4132,19 @@ fn vs_init<ReserveXmm>(
             else {
                 if !baseline {
                     sc.f_kind.push(0); sc.f_lid.push(-1);
-                    if m.insns[ip].imm_kind == wdec::IMM_BLOCK && (m.insns[ip].u64_val as! i64) == -64 {
+                    if insns[ip].imm_kind == wdec::IMM_BLOCK && (insns[ip].u64_val as! i64) == -64 {
                         n_void_blocks += 1;
                     }
                 }
             }
         } else if op == 0x04 {
             var is_cold_trap_if = false;
-            let bt_if_ok = m.insns[ip].imm_kind == wdec::IMM_BLOCK;
-            let bt_if = if bt_if_ok { m.insns[ip].u64_val as! i64 } else { 0 };
+            let bt_if_ok = insns[ip].imm_kind == wdec::IMM_BLOCK;
+            let bt_if = if bt_if_ok { insns[ip].u64_val as! i64 } else { 0 };
             if !baseline {
                 if bt_if_ok && bt_if == -64 && ip >= body.insns_start + 3
-                    && m.insns[ip - 3].opcode == 0x20 && m.insns[ip - 2].opcode == 0x41 && m.insns[ip - 1].opcode == 0x46 {
-                    sc.sw_loc_stk.push(m.insns[ip - 3].a as! i32);
+                    && insns[ip - 3].opcode == 0x20 && insns[ip - 2].opcode == 0x41 && insns[ip - 1].opcode == 0x46 {
+                    sc.sw_loc_stk.push(insns[ip - 3].a as! i32);
                     sc.sw_ip_stk.push(ip - 3);
                 } else {
                     sc.sw_loc_stk.push(-1);
@@ -3929,7 +4152,7 @@ fn vs_init<ReserveXmm>(
                 }
             }
             if ip >= cold_trap_end && allow_cold_traps && !vs.save_heights && bt_if_ok && bt_if == -64 && ip + 2 < body_end {
-                let n1op = m.insns[ip + 1].opcode;
+                let n1op = insns[ip + 1].opcode;
                 if n1op == 0x00 || n1op == 0x10 || n1op == 0x41 {
                     let tn_ct, tfi_ct, _, _ = vs_match_cold_trap(m, ip, body_end, true);
                     if tn_ct > 0 {
@@ -3956,7 +4179,7 @@ fn vs_init<ReserveXmm>(
             if !baseline {
                 var fk: u8 = 2;
                 if use_cold_calls && bt_if_ok && (bt_if == -64 || bt_if == -5 || bt_if == -2) && ip + 2 < body_end {
-                    let cc1 = m.insns[ip + 1].opcode;
+                    let cc1 = insns[ip + 1].opcode;
                     if cc1 == 0x20 || cc1 == 0x41 || cc1 == 0x42 || cc1 == 0x10 {
                         let ck, _, _, _, _, _ = vs_match_cold_call(m, offsets, fast_lbls, ip, body_end);
                         if ck != 0 { fk = 4; }
@@ -3967,7 +4190,7 @@ fn vs_init<ReserveXmm>(
                 sc.f_lid.push(-1);
             }
         } else if op == 0x03 {
-            if ip > body.insns_start && m.insns[ip - 1].opcode == 0x02 {
+            if ip > body.insns_start && insns[ip - 1].opcode == 0x02 {
                 vs.block_loop_ips.push(ip - 1);
             }
             sc.block_kind.push(1);
@@ -4003,9 +4226,9 @@ fn vs_init<ReserveXmm>(
                 let sl = sc.sw_loc_stk.pop();
                 let ss = sc.sw_ip_stk.pop();
                 if sl >= 0 && ip + 4 < body_end
-                    && m.insns[ip + 1].opcode == 0x20 && (m.insns[ip + 1].a as! i32) == sl
-                    && m.insns[ip + 2].opcode == 0x41 && m.insns[ip + 3].opcode == 0x46
-                    && m.insns[ip + 4].opcode == 0x04 {
+                    && insns[ip + 1].opcode == 0x20 && (insns[ip + 1].a as! i32) == sl
+                    && insns[ip + 2].opcode == 0x41 && insns[ip + 3].opcode == 0x46
+                    && insns[ip + 4].opcode == 0x04 {
                     vs.sw_cand_ips.push(ss);
                 }
             }
@@ -4044,9 +4267,9 @@ fn vs_init<ReserveXmm>(
             }
         } else {
             let in_cold_trap = ip < cold_trap_end && op == 0x10;
-            let ik = m.insns[ip].imm_kind;
+            let ik = insns[ip].imm_kind;
             let is_mem_op = ik == wdec::IMM_MEMARG || ik == wdec::IMM_MEMLANE;
-            let is_extra_mem = is_mem_op && m.insns[ip].b != 0;
+            let is_extra_mem = is_mem_op && insns[ip].b != 0;
             if !in_cold_trap && (op == 0x10 || op == 0x11 || op == 0x12 || op == 0x13 || op == 0x14 || op == 0x15
                 || op == 0x08 || op == 0x0A) {
                 has_any_call = true;
@@ -4061,11 +4284,11 @@ fn vs_init<ReserveXmm>(
                 uses_r15 = true;
             }
             if !in_cold_trap && (op == 0x10 || op == 0x11 || op == 0x14 || op == 0x40 || op == 0x25 || op == 0x26
-                || op >= 0x8D) && vs_clobbers(m.insns[ip], m.imported_funcs, callee_saved_calls, no_store, indirect_safe, isa) {
+                || op >= 0x8D) && vs_clobbers(insns[ip], m.imported_funcs, callee_saved_calls, no_store, indirect_safe, isa) {
                 clobber_count += 1;
                 sc.gp_clobber_ips.push(ip);
             }
-            if !baseline && vs_op_may_clobber_xmm(op, isa) && vs_clobbers_xmm(m.insns[ip], isa) {
+            if !baseline && vs_op_may_clobber_xmm(op, isa) && vs_clobbers_xmm(insns[ip], isa) {
                 let eff = if if_in_loop > 0 {
                     if loop_depth > if_in_loop { loop_depth - if_in_loop } else { 1 }
                 } else { loop_depth };
@@ -4081,7 +4304,7 @@ fn vs_init<ReserveXmm>(
     // via a bit-parallel 3-state structured-CFG backward + forward lattice (up to 8 sc.xmm_cands simultaneously in
     // two u8 bitmasks: 0=(0,0) dead/unreach, 1=(1,0) noop-only, 2=(1,1) real/modified; max = bitwise OR).
     if track_noop_g && any_glob_restore && !has_try && uses_r14 {
-        let last_b_ip = if body_end > body.insns_start && m.insns[body_end - 1].opcode == 0x0B {
+        let last_b_ip = if body_end > body.insns_start && insns[body_end - 1].opcode == 0x0B {
             body_end - 2
         } else { body_end - 1 };
         var cand_loc: i64[>..] = [];
@@ -4096,25 +4319,25 @@ fn vs_init<ReserveXmm>(
             var cur_clean = false;
             var any_clean_pair = false;
             for p in fip..lip + 1 {
-                let pop = m.insns[p].opcode;
-                if pop == 0x21 && m.insns[p].a == (i as u32) && p > body.insns_start && m.insns[p - 1].opcode == 0x23 {
-                    let g = m.insns[p - 1].a;
+                let pop = insns[p].opcode;
+                if pop == 0x21 && insns[p].a == (i as u32) && p > body.insns_start && insns[p - 1].opcode == 0x23 {
+                    let g = insns[p - 1].a;
                     if found_g < 0 {
                         let gt, gok = wdec::mod_global_type(m, g);
                         if gok && gt.value.kind != wtype::ValKind.V128 { found_g = g as i64; }
                     }
                     if found_g >= 0 && g == (found_g as u32) { cur_clean = true; }
                     else { cur_clean = false; }
-                } else if pop == 0x20 && m.insns[p].a == (i as u32) {
+                } else if pop == 0x20 && insns[p].a == (i as u32) {
                     if cur_clean && found_g >= 0 && p + 1 < body_end
-                        && m.insns[p + 1].opcode == 0x24 && m.insns[p + 1].a == (found_g as u32) {
+                        && insns[p + 1].opcode == 0x24 && insns[p + 1].a == (found_g as u32) {
                         any_clean_pair = true;
                         break;
                     }
                 } else if cur_clean && (pop == 0x10 || pop == 0x11 || pop == 0x12 || pop == 0x13
                     || pop == 0x14 || pop == 0x15
-                    || (pop == 0x24 && found_g >= 0 && m.insns[p].a == (found_g as u32)
-                        && !(p > body.insns_start && m.insns[p - 1].opcode == 0x20 && m.insns[p - 1].a == (i as u32)))) {
+                    || (pop == 0x24 && found_g >= 0 && insns[p].a == (found_g as u32)
+                        && !(p > body.insns_start && insns[p - 1].opcode == 0x20 && insns[p - 1].a == (i as u32)))) {
                     cur_clean = false;
                 }
             }
@@ -4154,17 +4377,17 @@ fn vs_init<ReserveXmm>(
                 b_he_s.clear(); b_k_s.clear(); b_lid_s.clear();
                 var ip = last_b_ip;
                 while ip >= body.insns_start {
-                    let op = m.insns[ip].opcode;
+                    let op = insns[ip].opcode;
                     if op >= 0x25 {
                         // Fast skip for all memory, constant, comparison, arithmetic, and SIMD ops.
                     } else if op == 0x20 {
-                        let a_idx = m.insns[ip].a as i64;
+                        let a_idx = insns[ip].a as i64;
                         if a_idx < total_locs {
                             let ci = loc_to_cand[a_idx] as i64;
                             if ci >= 0 {
                                 let bit = (1 as u8) << (ci as u32);
                                 let rel = ip - body.insns_start;
-                                if ip + 1 < body_end && m.insns[ip + 1].opcode == 0x24 && m.insns[ip + 1].a == cand_glob[ci] {
+                                if ip + 1 < body_end && insns[ip + 1].opcode == 0x24 && insns[ip + 1].a == cand_glob[ci] {
                                     if (s2 & bit) == 0 { s1 |= bit; use_ok[rel] = 1; }
                                     else { use_ok[rel] = 0; }
                                 } else {
@@ -4174,14 +4397,14 @@ fn vs_init<ReserveXmm>(
                             }
                         }
                     } else if op == 0x21 {
-                        let a_idx = m.insns[ip].a as i64;
+                        let a_idx = insns[ip].a as i64;
                         if a_idx < total_locs {
                             let ci = loc_to_cand[a_idx] as i64;
                             if ci >= 0 {
                                 let bit = (1 as u8) << (ci as u32);
                                 let rel = ip - body.insns_start;
                                 if ((s1 & ~s2) & bit) != 0 && ip > body.insns_start
-                                    && m.insns[ip - 1].opcode == 0x23 && m.insns[ip - 1].a == cand_glob[ci] {
+                                    && insns[ip - 1].opcode == 0x23 && insns[ip - 1].a == cand_glob[ci] {
                                     def_ok[rel] = 1;
                                 } else {
                                     def_ok[rel] = 0;
@@ -4190,7 +4413,7 @@ fn vs_init<ReserveXmm>(
                             }
                         }
                     } else if op == 0x22 {
-                        let a_idx = m.insns[ip].a as i64;
+                        let a_idx = insns[ip].a as i64;
                         if a_idx < total_locs {
                             let ci = loc_to_cand[a_idx] as i64;
                             if ci >= 0 {
@@ -4200,9 +4423,9 @@ fn vs_init<ReserveXmm>(
                             }
                         }
                     } else if op == 0x24 {
-                        let ga = m.insns[ip].a;
-                        let prev_get = ip > body.insns_start && m.insns[ip - 1].opcode == 0x20;
-                        let prev_a = if prev_get { m.insns[ip - 1].a as i64 } else { -1 };
+                        let ga = insns[ip].a;
+                        let prev_get = ip > body.insns_start && insns[ip - 1].opcode == 0x20;
+                        let prev_a = if prev_get { insns[ip - 1].a as i64 } else { -1 };
                         for ci in 0..nc {
                             if cand_glob[ci] == ga && prev_a != cand_loc[ci] {
                                 let bit = (1 as u8) << (ci as u32);
@@ -4257,7 +4480,7 @@ fn vs_init<ReserveXmm>(
                             }
                         }
                     } else if op == 0x0C {
-                        let d = m.insns[ip].a as i64;
+                        let d = insns[ip].a as i64;
                         if d >= b_ex1.len { s1 = 0; s2 = 0; }
                         else {
                             let t = b_ex1.len - 1 - d;
@@ -4265,7 +4488,7 @@ fn vs_init<ReserveXmm>(
                             else { s1 = b_ex1[t]; s2 = b_ex2[t]; }
                         }
                     } else if op == 0x0D {
-                        let d = m.insns[ip].a as i64;
+                        let d = insns[ip].a as i64;
                         if d < b_ex1.len {
                             let t = b_ex1.len - 1 - d;
                             if b_k_s[t] == 1 { let l = b_lid_s[t]; s1 |= loop_st1[l]; s2 |= loop_st2[l]; }
@@ -4273,14 +4496,14 @@ fn vs_init<ReserveXmm>(
                         }
                     } else if op == 0x0E {
                         var m1: u8 = 0; var m2: u8 = 0;
-                        let dd = m.insns[ip].b as i64;
+                        let dd = insns[ip].b as i64;
                         if dd < b_ex1.len {
                             let t = b_ex1.len - 1 - dd;
                             if b_k_s[t] == 1 { let l = b_lid_s[t]; m1 |= loop_st1[l]; m2 |= loop_st2[l]; }
                             else { m1 |= b_ex1[t]; m2 |= b_ex2[t]; }
                         }
-                        let npl = wdec::pool_len(m.insns[ip]);
-                        let pstart = wdec::pool_start(m.insns[ip]);
+                        let npl = wdec::pool_len(insns[ip]);
+                        let pstart = wdec::pool_start(insns[ip]);
                         for k in 0..npl {
                             let d = m.u32_pool[pstart + k] as i64;
                             if d < b_ex1.len {
@@ -4294,13 +4517,13 @@ fn vs_init<ReserveXmm>(
                         || op == 0x15 || op == 0x08 || op == 0x0A {
                         s1 = 0; s2 = 0;
                     } else if op == 0x10 || op == 0x11 || op == 0x14 {
-                        if !(op == 0x10 && ip + 1 < body_end && m.insns[ip + 1].opcode == 0x00) {
+                        if !(op == 0x10 && ip + 1 < body_end && insns[ip + 1].opcode == 0x00) {
                             s2 |= s1;
                         }
                     }
                     // Handle br_on_null / br_on_cast opcodes (>= 0xD5) safely (rare)
                     if op == 0xD5 || op == 0xD6 || op == 0xFB18 || op == 0xFB19 || op == 0xFB25 || op == 0xFB26 {
-                        let d = m.insns[ip].a as i64;
+                        let d = insns[ip].a as i64;
                         if d < b_ex1.len {
                             let t = b_ex1.len - 1 - d;
                             if b_k_s[t] == 1 { let l = b_lid_s[t]; s1 |= loop_st1[l]; s2 |= loop_st2[l]; }
@@ -4315,7 +4538,7 @@ fn vs_init<ReserveXmm>(
             if active_mask != 0 {
                 for rel in 0..blen {
                     if def_ok[rel] == 1 {
-                        let ci = loc_to_cand[m.insns[body.insns_start + rel].a] as i64;
+                        let ci = loc_to_cand[insns[body.insns_start + rel].a] as i64;
                         if ci >= 0 { has_def_mask |= (1 as u8) << (ci as u32); }
                     }
                 }
@@ -4345,10 +4568,10 @@ fn vs_init<ReserveXmm>(
                     f_end1.clear(); f_end2.clear(); f_ent1.clear(); f_ent2.clear();
                     f_he_s.clear(); f_k_s.clear(); f_lid_s.clear();
                     for ip in body.insns_start..last_b_ip + 1 {
-                        let op = m.insns[ip].opcode;
+                        let op = insns[ip].opcode;
                         if op >= 0x23 {
                             if op == 0xD5 || op == 0xD6 || op == 0xFB18 || op == 0xFB19 || op == 0xFB25 || op == 0xFB26 {
-                                let d = m.insns[ip].a as i64;
+                                let d = insns[ip].a as i64;
                                 if d < f_end1.len {
                                     let t = f_end1.len - 1 - d;
                                     if f_k_s[t] == 1 {
@@ -4363,7 +4586,7 @@ fn vs_init<ReserveXmm>(
                             continue;
                         }
                         if op == 0x21 {
-                            let a_idx = m.insns[ip].a as i64;
+                            let a_idx = insns[ip].a as i64;
                             if a_idx < total_locs {
                                 let ci = loc_to_cand[a_idx] as i64;
                                 if ci >= 0 {
@@ -4375,7 +4598,7 @@ fn vs_init<ReserveXmm>(
                                 }
                             }
                         } else if op == 0x22 {
-                            let a_idx = m.insns[ip].a as i64;
+                            let a_idx = insns[ip].a as i64;
                             if a_idx < total_locs {
                                 let ci = loc_to_cand[a_idx] as i64;
                                 if ci >= 0 {
@@ -4386,7 +4609,7 @@ fn vs_init<ReserveXmm>(
                         } else if op == 0x20 {
                             let rel = ip - body.insns_start;
                             if use_ok[rel] == 1 {
-                                let a_idx = m.insns[ip].a as i64;
+                                let a_idx = insns[ip].a as i64;
                                 if a_idx < total_locs {
                                     let ci = loc_to_cand[a_idx] as i64;
                                     if ci >= 0 {
@@ -4435,7 +4658,7 @@ fn vs_init<ReserveXmm>(
                                 if fk != 1 { f1 |= es1; f2 |= es2; }
                             }
                         } else if op == 0x0C || op == 0x0D {
-                            let d = m.insns[ip].a as i64;
+                            let d = insns[ip].a as i64;
                             if d < f_end1.len {
                                 let t = f_end1.len - 1 - d;
                                 if f_k_s[t] == 1 {
@@ -4448,7 +4671,7 @@ fn vs_init<ReserveXmm>(
                             }
                             if op == 0x0C { f1 = 0; f2 = 0; }
                         } else if op == 0x0E {
-                            let dd = m.insns[ip].b as i64;
+                            let dd = insns[ip].b as i64;
                             if dd < f_end1.len {
                                 let t = f_end1.len - 1 - dd;
                                 if f_k_s[t] == 1 {
@@ -4459,8 +4682,8 @@ fn vs_init<ReserveXmm>(
                                     if diff != 0 { loop_f1[tl] = n1; loop_f2[tl] = n2; ch_f_mask |= diff; }
                                 } else { f_end1[t] |= f1; f_end2[t] |= f2; }
                             }
-                            let npl = wdec::pool_len(m.insns[ip]);
-                            let pstart = wdec::pool_start(m.insns[ip]);
+                            let npl = wdec::pool_len(insns[ip]);
+                            let pstart = wdec::pool_start(insns[ip]);
                             for k in 0..npl {
                                 let d = m.u32_pool[pstart + k] as i64;
                                 if d < f_end1.len {
@@ -4486,14 +4709,14 @@ fn vs_init<ReserveXmm>(
                     if vs.insn_liveness.len == 0 { vs.insn_liveness.resize(blen, 0); }
                     for rel in 0..blen {
                         if def_ok[rel] == 1 {
-                            let ci = loc_to_cand[m.insns[body.insns_start + rel].a] as i64;
+                            let ci = loc_to_cand[insns[body.insns_start + rel].a] as i64;
                             if ci >= 0 && (final_ok & ((1 as u8) << (ci as u32))) != 0 {
                                 vs.insn_liveness[rel - 1] |= IL_NOOP_GLOBAL;
                                 vs.insn_liveness[rel] |= IL_NOOP_GLOBAL;
                             }
                         }
                         if u_clean[rel] == 1 {
-                            let ci = loc_to_cand[m.insns[body.insns_start + rel].a] as i64;
+                            let ci = loc_to_cand[insns[body.insns_start + rel].a] as i64;
                             if ci >= 0 && (final_ok & ((1 as u8) << (ci as u32))) != 0 {
                                 vs.insn_liveness[rel] |= IL_NOOP_GLOBAL;
                             }
@@ -4517,7 +4740,7 @@ fn vs_init<ReserveXmm>(
                     var oid_r: i64 = 0;
                     var bk_r: u8[>..] = [];
                     for ip in body.insns_start..body_end {
-                        let op = m.insns[ip].opcode;
+                        let op = insns[ip].opcode;
                         if op >= 0x23 { continue; }
                         if op == 0x02 || op == 0x1F { bk_r.push(0); }
                         else if op == 0x04 {
@@ -4529,7 +4752,7 @@ fn vs_init<ReserveXmm>(
                                 if k == 1 { ld_r -= 1; } else if k == 2 { iil_r -= 1; } else if k == 3 { oid_r -= 1; }
                             }
                         } else if op >= 0x20 && op <= 0x22 {
-                            let loc_i = m.insns[ip].a as i64;
+                            let loc_i = insns[ip].a as i64;
                             if loc_i < total_locs {
                                 let ci = loc_to_cand[loc_i] as i64;
                                 if ci >= 0 && (final_ok & ((1 as u8) << (ci as u32))) != 0 {
@@ -4558,11 +4781,11 @@ fn vs_init<ReserveXmm>(
     // via a single O(N) block-stack pass instead of scanning 256 instructions ahead at every 0x02.
     if n_void_blocks > 0 && !baseline && !vs.store_mode && !vs.save_heights && !has_try && body.insns_len > 0 && body.insns_len <= 8192 {
         for p in body.insns_start..body_end {
-            let op = m.insns[p].opcode;
+            let op = insns[p].opcode;
             if op > 0x0E && op != 0x1F && op < 0xD5 { continue; }
             if op >= 0xD5 && op != 0xD5 && op != 0xD6 && op != 0xFB18 && op != 0xFB19 && op != 0xFB25 && op != 0xFB26 { continue; }
             if op == 0x02 {
-                let is_void = m.insns[p].imm_kind == wdec::IMM_BLOCK && (m.insns[p].u64_val as! i64) == -64;
+                let is_void = insns[p].imm_kind == wdec::IMM_BLOCK && (insns[p].u64_val as! i64) == -64;
                 sc.vp_start.push(if is_void { p } else { -1 });
                 sc.vp_ok.push(is_void);
             } else if op == 0x03 || op == 0x04 {
@@ -4576,7 +4799,7 @@ fn vs_init<ReserveXmm>(
                 }
             } else if op == 0x0D || op == 0xD5 || op == 0xD6
                 || op == 0xFB18 || op == 0xFB19 || op == 0xFB25 || op == 0xFB26 {
-                let d = m.insns[p].a as i64;
+                let d = insns[p].a as i64;
                 if d < sc.vp_ok.len { sc.vp_ok[sc.vp_ok.len - 1 - d] = false; }
             } else if op == 0x0B {
                 if sc.vp_start.len == 0 { continue; }
@@ -4584,8 +4807,8 @@ fn vs_init<ReserveXmm>(
                 let ok_b = sc.vp_ok.pop();
                 if !ok_b || b_ip < 0 || p >= b_ip + 256 || p + 1 >= body_end { continue; }
                 let e_ip = p;
-                if m.insns[e_ip + 1].opcode != 0x20 { continue; }
-                let rl = m.insns[e_ip + 1].a as i64;
+                if insns[e_ip + 1].opcode != 0x20 { continue; }
+                let rl = insns[e_ip + 1].a as i64;
                 if rl < nparams || rl >= total_locs || sc.use_count[rl] != 1 || sc.use_ip[rl] != e_ip + 1
                     || sc.def_count[rl] < 1
                     || !vs_is_scalar_local(offsets, rl as u32) || sc.is_float_loc[rl] { continue; }
@@ -4593,31 +4816,31 @@ fn vs_init<ReserveXmm>(
                 var ok_res = true;
                 var depth: i64 = 0;
                 for q0 in (b_ip + 1)..e_ip {
-                    let qop = m.insns[q0].opcode;
+                    let qop = insns[q0].opcode;
                     if qop == 0x02 || qop == 0x03 || qop == 0x04 { depth += 1; }
                     else if qop == 0x0B { depth -= 1; }
-                    else if qop == 0x0C && (m.insns[q0].a as i64) == depth {
+                    else if qop == 0x0C && (insns[q0].a as i64) == depth {
                         var q = q0 - 1;
-                        while q >= b_ip + 2 && m.insns[q].opcode == 0x24 && m.insns[q - 1].opcode == 0x20
+                        while q >= b_ip + 2 && insns[q].opcode == 0x24 && insns[q - 1].opcode == 0x20
                             && (vs_insn_live(vs, q - 1) & IL_NOOP_GLOBAL) != 0 {
                             q -= 2;
                         }
-                        if q > b_ip && m.insns[q].opcode == 0x21 && m.insns[q].a == (rl as u32) {
+                        if q > b_ip && insns[q].opcode == 0x21 && insns[q].a == (rl as u32) {
                             sc.br_defs.push(q);
                         } else { ok_res = false; break; }
                     }
                 }
                 if !ok_res { continue; }
-                let prev_end_op = if e_ip > b_ip + 1 { m.insns[e_ip - 1].opcode } else { 0x01 };
+                let prev_end_op = if e_ip > b_ip + 1 { insns[e_ip - 1].opcode } else { 0x01 };
                 let dead_fall = prev_end_op == 0x00 || prev_end_op == 0x0C || prev_end_op == 0x0E
                     || prev_end_op == 0x0F || prev_end_op == 0x12 || prev_end_op == 0x13 || prev_end_op == 0x15;
                 if !dead_fall {
                     var q = e_ip - 1;
-                    while q >= b_ip + 2 && m.insns[q].opcode == 0x24 && m.insns[q - 1].opcode == 0x20
+                    while q >= b_ip + 2 && insns[q].opcode == 0x24 && insns[q - 1].opcode == 0x20
                         && (vs_insn_live(vs, q - 1) & IL_NOOP_GLOBAL) != 0 {
                         q -= 2;
                     }
-                    if q > b_ip && m.insns[q].opcode == 0x21 && m.insns[q].a == (rl as u32) {
+                    if q > b_ip && insns[q].opcode == 0x21 && insns[q].a == (rl as u32) {
                         sc.br_defs.push(q);
                     } else { ok_res = false; }
                 }
@@ -4654,19 +4877,19 @@ fn vs_init<ReserveXmm>(
     for i in nparams..total_locs {
         vs.local_ro[i] = false;
         if sc.last_ip[i] < 0 && spare_idx < 0 { spare_idx = i; }
-        if sc.def_count[i] == 1 && sc.use_count[i] == 1 && sc.def_ip[i] >= 0 && m.insns[sc.def_ip[i]].opcode == 0x21 {
+        if sc.def_count[i] == 1 && sc.use_count[i] == 1 && sc.def_ip[i] >= 0 && insns[sc.def_ip[i]].opcode == 0x21 {
             let dip = sc.def_ip[i];
             let uip = sc.use_ip[i];
             if uip == dip + 1 {
                 vs.local_forward[i] = true;
             } else if uip == dip + 2 {
-                let ins1 = m.insns[dip + 1];
+                let ins1 = insns[dip + 1];
                 let op1 = ins1.opcode;
                 if (op1 == 0x20 && ins1.a != (i as u32)) || (op1 >= 0x41 && op1 <= 0x44) {
                     vs.local_forward[i] = true;
                 }
             }
-        } else if sc.def_count[i] == 1 && sc.use_count[i] == 2 && sc.def_ip[i] >= 0 && m.insns[sc.def_ip[i]].opcode == 0x21 {
+        } else if sc.def_count[i] == 1 && sc.use_count[i] == 2 && sc.def_ip[i] >= 0 && insns[sc.def_ip[i]].opcode == 0x21 {
             vs.local_two_use[i] = true;
         }
     }
@@ -4725,7 +4948,7 @@ fn vs_init<ReserveXmm>(
             let has_pre_flags = vs.insn_liveness.len > 0;
             vs.insn_liveness.resize(body.insns_len, 0);
             let bstart = body.insns_start;
-            let last_body_ip = if body_end > bstart && m.insns[body_end - 1].opcode == 0x0B {
+            let last_body_ip = if body_end > bstart && insns[body_end - 1].opcode == 0x0B {
                 body_end - 2
             } else { body_end - 1 };
             var any_unconverged = false;
@@ -4747,11 +4970,11 @@ fn vs_init<ReserveXmm>(
             var ol_vcfl: u64 = 0;
             var ip = last_body_ip;
             while ip >= bstart {
-                let op = m.insns[ip].opcode;
+                let op = insns[ip].opcode;
                 if op == 0x20 {
                     let rel = ip - bstart;
                     if !has_pre_flags || (vs.insn_liveness[rel] & (IL_NOOP_GLOBAL | IL_BLOCK_RES)) == 0 {
-                        let idx = m.insns[ip].a as i64;
+                        let idx = insns[ip].a as i64;
                         if idx < total_locs {
                             let s = sc.u_slot[idx] as i64;
                             if s >= 0 {
@@ -4766,7 +4989,7 @@ fn vs_init<ReserveXmm>(
                 if op == 0x21 || op == 0x22 {
                     let rel = ip - bstart;
                     if !has_pre_flags || (vs.insn_liveness[rel] & (IL_NOOP_GLOBAL | IL_BLOCK_RES)) == 0 {
-                        let idx = m.insns[ip].a as i64;
+                        let idx = insns[ip].a as i64;
                         if idx < total_locs {
                             let s = sc.u_slot[idx] as i64;
                             if s >= 0 {
@@ -4825,7 +5048,7 @@ fn vs_init<ReserveXmm>(
                         }
                         if ek == 3 && elid >= 0 {
                             var tv: u64 = if tc_depth > 0 { sc.tc_u[tc_depth - 1] } else { 0 };
-                            let tins = m.insns[elid];
+                            let tins = insns[elid];
                             for ci in wdec::pool_start(tins)..wdec::pool_start(tins) + wdec::pool_len(tins) {
                                 let d = m.catches[ci].label as i64;
                                 if d < bd {
@@ -4943,7 +5166,7 @@ fn vs_init<ReserveXmm>(
                     }
                     ip -= 1; continue;
                 } else if op == 0x0C {
-                    let d = m.insns[ip].a as i64;
+                    let d = insns[ip].a as i64;
                     if d >= bd {
                         live_u = 0;
                     } else {
@@ -4955,7 +5178,7 @@ fn vs_init<ReserveXmm>(
                     ip -= 1; continue;
                 } else if op == 0x0D || op == 0xD5 || op == 0xD6
                     || op == 0xFB18 || op == 0xFB19 || op == 0xFB25 || op == 0xFB26 {
-                    let d = m.insns[ip].a as i64;
+                    let d = insns[ip].a as i64;
                     if d < bd {
                         let t = bd - 1 - d;
                         live_u |= if sc.b_kind[t] == 1 { sc.loop_live_u[sc.b_lid[t]] } else { sc.b_exit_u[t] };
@@ -4965,13 +5188,13 @@ fn vs_init<ReserveXmm>(
                     if op == 0x0D { ip -= 1; continue; }
                 } else if op == 0x0E {
                     var tu: u64 = 0;
-                    let dd = m.insns[ip].b as i64;
+                    let dd = insns[ip].b as i64;
                     if dd < bd {
                         let t = bd - 1 - dd;
                         tu |= if sc.b_kind[t] == 1 { sc.loop_live_u[sc.b_lid[t]] } else { sc.b_exit_u[t] };
                     }
-                    let npl = wdec::pool_len(m.insns[ip]);
-                    let pstart = wdec::pool_start(m.insns[ip]);
+                    let npl = wdec::pool_len(insns[ip]);
+                    let pstart = wdec::pool_start(insns[ip]);
                     for k in 0..npl {
                         let d = m.u32_pool[pstart + k] as i64;
                         if d < bd {
@@ -4997,14 +5220,14 @@ fn vs_init<ReserveXmm>(
                         ip -= 1; continue;
                     }
                 } else if op == 0x10 || op == 0x11 || op == 0x14
-                    || (has_xmm_clob && vs_op_may_clobber_xmm(op, isa) && vs_clobbers_xmm(m.insns[ip], isa)) {
+                    || (has_xmm_clob && vs_op_may_clobber_xmm(op, isa) && vs_clobbers_xmm(insns[ip], isa)) {
                     if tc_depth > 0 && (op == 0x10 || op == 0x11 || op == 0x14) {
                         live_u |= sc.tc_u[tc_depth - 1];
                     }
-                    let xc = has_xmm_clob && vs_op_may_clobber_xmm(op, isa) && vs_clobbers_xmm(m.insns[ip], isa);
+                    let xc = has_xmm_clob && vs_op_may_clobber_xmm(op, isa) && vs_clobbers_xmm(insns[ip], isa);
                     let is_cold_call_op = op == 0x10 && bd > 0 && sc.b_kind[bd - 1] == 4;
                     let is_cold_guard_op = op == 0x10 && use_cold_guards
-                        && (m.insns[ip].a as i64) < guard_funcs.len && guard_funcs[m.insns[ip].a].global_idx >= 0;
+                        && (insns[ip].a as i64) < guard_funcs.len && guard_funcs[insns[ip].a].global_idx >= 0;
                     let transparent = is_cold_call_op || is_cold_guard_op;
                     if !transparent { cf_live_u = live_u; }
                     if xc {
@@ -5012,9 +5235,9 @@ fn vs_init<ReserveXmm>(
                         if !transparent { v_cf_live_u |= live_u; }
                     }
                 }
-                if need_gp_vol && live_u != 0 && vs_op_may_clobber_vol(op, has_multi_mem) && vs_clobbers_vol(m.insns[ip], isa) {
+                if need_gp_vol && live_u != 0 && vs_op_may_clobber_vol(op, has_multi_mem) && vs_clobbers_vol(insns[ip], isa) {
                     gp_vol_u |= live_u;
-                    if vs_clobbers_r10_rsi(m.insns[ip], isa) { gp_r10_u |= live_u; }
+                    if vs_clobbers_r10_rsi(insns[ip], isa) { gp_r10_u |= live_u; }
                 }
                 ip -= 1;
             }
@@ -5074,7 +5297,7 @@ fn vs_init<ReserveXmm>(
             let has_pre_flags = vs.insn_liveness.len > 0;
             vs.insn_liveness.resize(body.insns_len, 0);
             let bstart = body.insns_start;
-            let last_body_ip = if body_end > bstart && m.insns[body_end - 1].opcode == 0x0B {
+            let last_body_ip = if body_end > bstart && insns[body_end - 1].opcode == 0x0B {
                 body_end - 2
             } else { body_end - 1 };
             var any_unconverged = false;
@@ -5090,11 +5313,11 @@ fn vs_init<ReserveXmm>(
             var ol_changed = false;
             var ip = last_body_ip;
             while ip >= bstart {
-                let op = m.insns[ip].opcode;
+                let op = insns[ip].opcode;
                 if op == 0x20 {
                     let rel = ip - bstart;
                     if !has_pre_flags || (vs.insn_liveness[rel] & (IL_NOOP_GLOBAL | IL_BLOCK_RES)) == 0 {
-                        let idx = m.insns[ip].a as i64;
+                        let idx = insns[ip].a as i64;
                         if idx < total_locs {
                             let s = sc.u_slot[idx] as i64;
                             if s >= 0 {
@@ -5110,7 +5333,7 @@ fn vs_init<ReserveXmm>(
                 if op == 0x21 || op == 0x22 {
                     let rel = ip - bstart;
                     if !has_pre_flags || (vs.insn_liveness[rel] & (IL_NOOP_GLOBAL | IL_BLOCK_RES)) == 0 {
-                        let idx = m.insns[ip].a as i64;
+                        let idx = insns[ip].a as i64;
                         if idx < total_locs {
                             let s = sc.u_slot[idx] as i64;
                             if s >= 0 {
@@ -5183,7 +5406,7 @@ fn vs_init<ReserveXmm>(
                             } else {
                                 for w in 0..nw { tc_w[tbase + w] = 0; }
                             }
-                            let tins = m.insns[elid];
+                            let tins = insns[elid];
                             for ci in wdec::pool_start(tins)..wdec::pool_start(tins) + wdec::pool_len(tins) {
                                 let d = m.catches[ci].label as i64;
                                 if d < bd {
@@ -5338,7 +5561,7 @@ fn vs_init<ReserveXmm>(
                     }
                     ip -= 1; continue;
                 } else if op == 0x0C {
-                    let d = m.insns[ip].a as i64;
+                    let d = insns[ip].a as i64;
                     if d >= bd {
                         for w in 0..nw { live_w[w] = 0; }
                     } else {
@@ -5358,7 +5581,7 @@ fn vs_init<ReserveXmm>(
                     ip -= 1; continue;
                 } else if op == 0x0D || op == 0xD5 || op == 0xD6
                     || op == 0xFB18 || op == 0xFB19 || op == 0xFB25 || op == 0xFB26 {
-                    let d = m.insns[ip].a as i64;
+                    let d = insns[ip].a as i64;
                     if d < bd {
                         let t = bd - 1 - d;
                         if sc.b_kind[t] == 1 {
@@ -5376,7 +5599,7 @@ fn vs_init<ReserveXmm>(
                     if op == 0x0D { ip -= 1; continue; }
                 } else if op == 0x0E {
                     for w in 0..nw { tmp_w[w] = 0; }
-                    let dd = m.insns[ip].b as i64;
+                    let dd = insns[ip].b as i64;
                     if dd < bd {
                         let t = bd - 1 - dd;
                         if sc.b_kind[t] == 1 {
@@ -5387,8 +5610,8 @@ fn vs_init<ReserveXmm>(
                             for w in 0..nw { tmp_w[w] |= b_exit[tbase + w]; }
                         }
                     }
-                    let npl = wdec::pool_len(m.insns[ip]);
-                    let pstart = wdec::pool_start(m.insns[ip]);
+                    let npl = wdec::pool_len(insns[ip]);
+                    let pstart = wdec::pool_start(insns[ip]);
                     for k in 0..npl {
                         let d = m.u32_pool[pstart + k] as i64;
                         if d < bd {
@@ -5429,15 +5652,15 @@ fn vs_init<ReserveXmm>(
                         ip -= 1; continue;
                     }
                 } else if op == 0x10 || op == 0x11 || op == 0x14
-                    || (has_xmm_clob && vs_op_may_clobber_xmm(op, isa) && vs_clobbers_xmm(m.insns[ip], isa)) {
+                    || (has_xmm_clob && vs_op_may_clobber_xmm(op, isa) && vs_clobbers_xmm(insns[ip], isa)) {
                     if tc_depth > 0 && (op == 0x10 || op == 0x11 || op == 0x14) {
                         let tbase = (tc_depth - 1) * nw;
                         for w in 0..nw { live_w[w] |= tc_w[tbase + w]; }
                     }
-                    let xc = has_xmm_clob && vs_op_may_clobber_xmm(op, isa) && vs_clobbers_xmm(m.insns[ip], isa);
+                    let xc = has_xmm_clob && vs_op_may_clobber_xmm(op, isa) && vs_clobbers_xmm(insns[ip], isa);
                     let is_cold_call_op = op == 0x10 && bd > 0 && sc.b_kind[bd - 1] == 4;
                     let is_cold_guard_op = op == 0x10 && use_cold_guards
-                        && (m.insns[ip].a as i64) < guard_funcs.len && guard_funcs[m.insns[ip].a].global_idx >= 0;
+                        && (insns[ip].a as i64) < guard_funcs.len && guard_funcs[insns[ip].a].global_idx >= 0;
                     let transparent = is_cold_call_op || is_cold_guard_op;
                     for w in 0..nw {
                         if !transparent { cf_live_w[w] = live_w[w]; }
@@ -5447,8 +5670,8 @@ fn vs_init<ReserveXmm>(
                         }
                     }
                 }
-                if need_gp_vol && vs_op_may_clobber_vol(op, has_multi_mem) && vs_clobbers_vol(m.insns[ip], isa) {
-                    let c_r10 = vs_clobbers_r10_rsi(m.insns[ip], isa);
+                if need_gp_vol && vs_op_may_clobber_vol(op, has_multi_mem) && vs_clobbers_vol(insns[ip], isa) {
+                    let c_r10 = vs_clobbers_r10_rsi(insns[ip], isa);
                     for w in 0..nw {
                         gp_vol_crosses_w[w] |= live_w[w];
                         if c_r10 { gp_r10_crosses_w[w] |= live_w[w]; }
@@ -5540,7 +5763,7 @@ fn vs_init<ReserveXmm>(
     if !baseline && roles.len > 1 {
         var ip = body.insns_start;
         while ip < body_end {
-            if m.insns[ip].opcode == 0x03 {
+            if insns[ip].opcode == 0x03 {
                 var hr = HrPlan {};
                 if hr_load_pre_plan(pre_hr_words, body_idx, ip, hr) {
                     if (hr.cursor as i64) < total_locs { sc.weights[hr.cursor] += 4096; }
@@ -5562,12 +5785,12 @@ fn vs_init<ReserveXmm>(
                                 continue;
                             }
                         }
-                        let ins = m.insns[ip + off];
+                        let ins = insns[ip + off];
                         let op = ins.opcode;
                         if op == 0x02 || op == 0x03 || op == 0x04 || op == 0x1F {
                             if op == 0x03 && rdepth <= 1 && off + 4 < hr.end {
                                 // Boost the loop-guard local of a direct inner loop (e.g. `while mask != 0`).
-                                let n1 = m.insns[ip + off + 1];
+                                let n1 = insns[ip + off + 1];
                                 if n1.opcode == 0x20 && (n1.a as i64) < total_locs
                                     && !vs.local_forward[n1.a] && !vs.local_two_use[n1.a] {
                                     sc.weights[n1.a] += 2048;
@@ -5629,8 +5852,8 @@ fn vs_init<ReserveXmm>(
                 continue;
             }
             let dip = sc.def_ip[i];
-            if dip <= body.insns_start || m.insns[dip].opcode != 0x21 { continue; }
-            let prev = m.insns[dip - 1];
+            if dip <= body.insns_start || insns[dip].opcode != 0x21 { continue; }
+            let prev = insns[dip - 1];
             if prev.opcode != 0x41 && !(prev.opcode == 0x42 && vs_fits_i32(prev.u64_val)) { continue; }
             if !any_const {
                 vs.local_is_const.resize(total_locs, false);
@@ -5990,9 +6213,9 @@ fn vs_init<ReserveXmm>(
     if (save_mask & vs_reg_bit(R13)) != 0 { vs.saved_regs.push(R13); }
     if (save_mask & vs_reg_bit(R14)) != 0 { vs.saved_regs.push(R14); }
     if (save_mask & vs_reg_bit(R15)) != 0 { vs.saved_regs.push(R15); }
-    // When frame exceeds the 128-byte disp8 window, place saved_regs at
-    // [-8 .. -save_bytes] and pack the hottest stack-resident locals next
-    // so the most frequently accessed slots use 4-byte disp8 instead of 7-byte disp32.
+    // When frame exceeds the 128-byte disp8 window, pack the most used
+    // stack-resident locals first and saved_regs behind them: those slots
+    // then use a 4-byte disp8 access instead of a 7-byte disp32 one.
     if !baseline && allow_pack && total_locs > 0 && offsets[total_locs] > 128 {
         sc.disp_order.resize(total_locs, 0);
         sc.dweights.resize(total_locs, 0);
@@ -6005,17 +6228,28 @@ fn vs_init<ReserveXmm>(
             let pinned_only = (vs.local_reg[i] >= 0 || vs.vlocal_reg[i] >= 0 || vs.flocal_reg[i] >= 0)
                 && sc.is_spill[i] == 0
                 && !(i < nparams && vs.param_needs_home[i]);
-            // Reserve short stack displacements for locals that need reloads.
-            sc.dweights[i] = if pinned_only || sc.use_count[i] == 0 || vs.local_forward[i] { 0 } else { sc.weights[i] + 1 };
+            // A displacement only changes code size, so rank by accesses in the code, not by loop depth.
+            var n = sc.use_count[i] + sc.def_count[i];
+            // A pinned local reaches memory once, or around every call when callees do not preserve it.
+            if sc.is_spill[i] != 0 { n = if callee_saved_calls { 1 } else { 1 << 20 }; }
+            else if offsets[i + 1] - offsets[i] > 8 { n = (n + 1) / 2; }
+            sc.dweights[i] = if pinned_only || sc.use_count[i] == 0 || vs.local_forward[i] { 0 } else { n * 2 };
         }
         vs_sort_sc_cands(sc, 4);
         vs.local_disp.resize(total_locs, 0);
-        var pos: i32 = (vs.saved_regs.len * 8) as! i32;
+        // Saved registers are touched only on entry and exit: they follow the locals that fill the window.
+        let save_bytes = (vs.saved_regs.len * 8) as! i32;
+        var pos: i32 = 0;
         for idx in sc.disp_order {
             let w = offsets[(idx as i64) + 1] - offsets[idx as i64];
+            if vs.save_base_disp == 0 && (pos + w > 128 || sc.dweights[idx] <= 4) {
+                vs.save_base_disp = -8 - pos;
+                pos += save_bytes;
+            }
             pos += w;
             vs.local_disp[idx] = 0 - pos;
         }
+        if vs.save_base_disp == 0 { vs.save_base_disp = -8 - pos; }
     }
     if spare_idx >= 0 { vs.reuse.spare_disp = vs_ldisp(vs, offsets, spare_idx as u32); }
 }
@@ -7894,7 +8128,7 @@ fn vs_check_mem0_bounds(a: X64Asm&, vs: X64VState&, offsets: const i32[:],
                     if g64 && bs == 0 && c + sum <= 0x7FFFFFFF { vs_bound_record(vs, b, c + sum); }
                     return;
                 }
-                if vs_boff_find(vs, b, c) >= (if g64 { 1 } else { sum }) {
+                if (g64 && vs_boff_guarded(vs, b, c, sum)) || vs_boff_find(vs, b, c) >= (if g64 { 1 } else { sum }) {
                     if g64 { vs_boff_record(vs, b, c, sum); }
                     return;
                 }
@@ -7976,8 +8210,9 @@ fn vs_block_res_mode(vs: const X64VState&, m: const wdec::Module&, ip: i64, ins_
 // Return 1 (RAX), 2 (XMM0), 3 (short-circuit `&&` into following `if`), or 4 (short-circuit `||` into following `if`)
 // when `if` at `ip` is a small single-result `if .. else .. end` with no branch targeting its `end`.
 fn vs_if_res_mode(vs: const X64VState&, m: const wdec::Module&, ip: i64, ins_end: i64, in_hr: bool = false) -> u8 {
+    let insns = m.insns[..];
     if ip >= ins_end { return 0; }
-    let ins = m.insns[ip];
+    let ins = insns[ip];
     if ins.opcode != 0x04 || ins.imm_kind != wdec::IMM_BLOCK { return 0; }
     let bt = ins.u64_val as! i64;
     let mode: u8 = if bt == -1 || bt == -2 || bt == -3 || bt == -4 { 1 }
@@ -7988,11 +8223,11 @@ fn vs_if_res_mode(vs: const X64VState&, m: const wdec::Module&, ip: i64, ins_end
     var depth: i64 = 0;
     var else_ip: i64 = -1;
     for p in (ip + 1)..lim {
-        let op = m.insns[p].opcode;
+        let op = insns[p].opcode;
         if op >= 0x20 { continue; }
         if op == 0x02 || op == 0x03 || op == 0x04 || op == 0x1F {
             if op == 0x1F {
-                let ti = m.insns[p];
+                let ti = insns[p];
                 for ci in wdec::pool_start(ti)..wdec::pool_start(ti) + wdec::pool_len(ti) {
                     if (m.catches[ci].label as i64) == depth { return 0; }
                 }
@@ -8004,12 +8239,12 @@ fn vs_if_res_mode(vs: const X64VState&, m: const wdec::Module&, ip: i64, ins_end
             if depth == 0 {
                 if else_ip < 0 { return 0; }
                 if !in_hr && bt == -1 && p + 1 < ins_end
-                    && m.insns[p + 1].opcode == 0x04 && m.insns[p + 1].imm_kind == wdec::IMM_BLOCK
+                    && insns[p + 1].opcode == 0x04 && insns[p + 1].imm_kind == wdec::IMM_BLOCK
                     && !vs_block_saves_height(vs, p + 1) {
-                    if p == else_ip + 2 && m.insns[else_ip + 1].opcode == 0x41 && m.insns[else_ip + 1].a == 0 {
+                    if p == else_ip + 2 && insns[else_ip + 1].opcode == 0x41 && insns[else_ip + 1].a == 0 {
                         return 3;
                     }
-                    if else_ip == ip + 2 && m.insns[ip + 1].opcode == 0x41 && m.insns[ip + 1].a == 1 {
+                    if else_ip == ip + 2 && insns[ip + 1].opcode == 0x41 && insns[ip + 1].a == 1 {
                         return 4;
                     }
                 }
@@ -8017,10 +8252,10 @@ fn vs_if_res_mode(vs: const X64VState&, m: const wdec::Module&, ip: i64, ins_end
             }
             depth -= 1;
         } else if op == 0x0C || op == 0x0D {
-            if (m.insns[p].a as i64) == depth { return 0; }
+            if (insns[p].a as i64) == depth { return 0; }
         } else if op == 0x0E {
-            if (m.insns[p].b as i64) == depth { return 0; }
-            let pi = m.insns[p];
+            if (insns[p].b as i64) == depth { return 0; }
+            let pi = insns[p];
             for k in 0..wdec::pool_len(pi) {
                 if (m.u32_pool[wdec::pool_start(pi) + k] as i64) == depth { return 0; }
             }
@@ -8043,8 +8278,9 @@ fn vs_match_cold_call(
     if_ip: i64,
     ins_end: i64,
 ) -> u8, i64, i64, i64, u32, u64 {
+    let insns = m.insns[..];
     if if_ip + 2 >= ins_end || fast_lbls.len == 0 { return 0, 0, 0, 0, 0, 0; }
-    let i0 = m.insns[if_ip];
+    let i0 = insns[if_ip];
     if i0.opcode != 0x04 || i0.imm_kind != wdec::IMM_BLOCK { return 0, 0, 0, 0, 0, 0; }
     let bt = i0.u64_val as! i64;
     if bt == -64 {
@@ -8052,21 +8288,21 @@ fn vs_match_cold_call(
         let lim = if if_ip + 8 < ins_end { if_ip + 8 } else { ins_end };
         var p = if_ip + 1;
         while p < lim {
-            let op = m.insns[p].opcode;
-            if (op == 0x20 && vs_is_scalar_local(offsets, m.insns[p].a)) || op == 0x41 || op == 0x42 {
+            let op = insns[p].opcode;
+            if (op == 0x20 && vs_is_scalar_local(offsets, insns[p].a)) || op == 0x41 || op == 0x42 {
                 p += 1;
             } else { break; }
         }
         let nargs = p - (if_ip + 1);
-        if nargs <= 5 && p + 1 < ins_end && m.insns[p].opcode == 0x10 {
+        if nargs <= 5 && p + 1 < ins_end && insns[p].opcode == 0x10 {
             var end_ip: i64 = -1;
-            if m.insns[p + 1].opcode == 0x0B {
+            if insns[p + 1].opcode == 0x0B {
                 end_ip = p + 1;
-            } else if p + 2 < ins_end && m.insns[p + 1].opcode == 0x05 && m.insns[p + 2].opcode == 0x0B {
+            } else if p + 2 < ins_end && insns[p + 1].opcode == 0x05 && insns[p + 2].opcode == 0x0B {
                 end_ip = p + 2;
             }
             if end_ip >= 0 {
-                let fi = m.insns[p].a as i64;
+                let fi = insns[p].a as i64;
                 if fi < fast_lbls.len && fast_lbls[fi] >= 0 {
                     let fty = m.subtypes[m.functions[fi - (m.imported_funcs as i64)]];
                     if fty.len1 == nargs && fty.len2 == 0 && !vs_has_v128_params(m, fty) {
@@ -8079,30 +8315,30 @@ fn vs_match_cold_call(
     }
     if bt == -5 && if_ip + 6 < ins_end {
         // Kind 2: then = `local.get base; v128.load off`, else = `<0..5 args>; call fast_f`
-        if m.insns[if_ip + 1].opcode == 0x20 && vs_is_scalar_local(offsets, m.insns[if_ip + 1].a)
-            && m.insns[if_ip + 2].opcode == 0xFD00 && m.insns[if_ip + 2].b == 0
-            && m.insns[if_ip + 2].u64_val <= 0x7FFFFFFF && m.insns[if_ip + 2].u64_val + 16 <= 0x7FFFFFFF
-            && m.insns[if_ip + 3].opcode == 0x05 {
+        if insns[if_ip + 1].opcode == 0x20 && vs_is_scalar_local(offsets, insns[if_ip + 1].a)
+            && insns[if_ip + 2].opcode == 0xFD00 && insns[if_ip + 2].b == 0
+            && insns[if_ip + 2].u64_val <= 0x7FFFFFFF && insns[if_ip + 2].u64_val + 16 <= 0x7FFFFFFF
+            && insns[if_ip + 3].opcode == 0x05 {
             let a_start = if_ip + 4;
             let lim = if a_start + 6 < ins_end { a_start + 6 } else { ins_end };
             var p = a_start;
             while p < lim {
-                let op = m.insns[p].opcode;
-                if (op == 0x20 && vs_is_scalar_local(offsets, m.insns[p].a)) || op == 0x41 || op == 0x42 {
+                let op = insns[p].opcode;
+                if (op == 0x20 && vs_is_scalar_local(offsets, insns[p].a)) || op == 0x41 || op == 0x42 {
                     p += 1;
                 } else { break; }
             }
             let nargs = p - a_start;
-            if nargs <= 5 && p + 1 < ins_end && m.insns[p].opcode == 0x10 && m.insns[p + 1].opcode == 0x0B {
-                let fi = m.insns[p].a as i64;
+            if nargs <= 5 && p + 1 < ins_end && insns[p].opcode == 0x10 && insns[p + 1].opcode == 0x0B {
+                let fi = insns[p].a as i64;
                 if fi < fast_lbls.len && fast_lbls[fi] >= 0 {
                     let fty = m.subtypes[m.functions[fi - (m.imported_funcs as i64)]];
                     if fty.len1 == nargs && fty.len2 == 1 && m.val_types[fty.start2].kind == wtype::ValKind.V128
                         && !vs_has_v128_params(m, fty) {
-                        if p + 2 < ins_end && m.insns[p + 2].opcode == 0xFD1D {
-                            return 6, p + 2, p, a_start, m.insns[if_ip + 1].a, m.insns[if_ip + 2].u64_val;
+                        if p + 2 < ins_end && insns[p + 2].opcode == 0xFD1D {
+                            return 6, p + 2, p, a_start, insns[if_ip + 1].a, insns[if_ip + 2].u64_val;
                         }
-                        return 2, p + 1, p, a_start, m.insns[if_ip + 1].a, m.insns[if_ip + 2].u64_val;
+                        return 2, p + 1, p, a_start, insns[if_ip + 1].a, insns[if_ip + 2].u64_val;
                     }
                 }
             }
@@ -8112,54 +8348,54 @@ fn vs_match_cold_call(
         let lim = if a_start + 6 < ins_end { a_start + 6 } else { ins_end };
         var p = a_start;
         while p < lim {
-            let op = m.insns[p].opcode;
-            if (op == 0x20 && vs_is_scalar_local(offsets, m.insns[p].a)) || op == 0x41 || op == 0x42 {
+            let op = insns[p].opcode;
+            if (op == 0x20 && vs_is_scalar_local(offsets, insns[p].a)) || op == 0x41 || op == 0x42 {
                 p += 1;
             } else { break; }
         }
         let nargs = p - a_start;
-        if nargs <= 5 && p + 4 < ins_end && m.insns[p].opcode == 0x10 && m.insns[p + 1].opcode == 0x05
-            && m.insns[p + 2].opcode == 0x20 && vs_is_scalar_local(offsets, m.insns[p + 2].a)
-            && m.insns[p + 3].opcode == 0xFD00 && m.insns[p + 3].b == 0
-            && m.insns[p + 3].u64_val <= 0x7FFFFFFF && m.insns[p + 3].u64_val + 16 <= 0x7FFFFFFF
-            && m.insns[p + 4].opcode == 0x0B {
-            let fi = m.insns[p].a as i64;
+        if nargs <= 5 && p + 4 < ins_end && insns[p].opcode == 0x10 && insns[p + 1].opcode == 0x05
+            && insns[p + 2].opcode == 0x20 && vs_is_scalar_local(offsets, insns[p + 2].a)
+            && insns[p + 3].opcode == 0xFD00 && insns[p + 3].b == 0
+            && insns[p + 3].u64_val <= 0x7FFFFFFF && insns[p + 3].u64_val + 16 <= 0x7FFFFFFF
+            && insns[p + 4].opcode == 0x0B {
+            let fi = insns[p].a as i64;
             if fi < fast_lbls.len && fast_lbls[fi] >= 0 {
                 let fty = m.subtypes[m.functions[fi - (m.imported_funcs as i64)]];
                 if fty.len1 == nargs && fty.len2 == 1 && m.val_types[fty.start2].kind == wtype::ValKind.V128
                     && !vs_has_v128_params(m, fty) {
-                    if p + 5 < ins_end && m.insns[p + 5].opcode == 0xFD1D {
-                        return 7, p + 5, p, a_start, m.insns[p + 2].a, m.insns[p + 3].u64_val;
+                    if p + 5 < ins_end && insns[p + 5].opcode == 0xFD1D {
+                        return 7, p + 5, p, a_start, insns[p + 2].a, insns[p + 3].u64_val;
                     }
-                    return 3, p + 4, p, a_start, m.insns[p + 2].a, m.insns[p + 3].u64_val;
+                    return 3, p + 4, p, a_start, insns[p + 2].a, insns[p + 3].u64_val;
                 }
             }
         }
     }
     if bt == -2 && if_ip + 7 < ins_end {
         // Kind 4: then = `local.get base; i64.load off`, else = `<0..5 args>; call fast_v128_f; i64x2.extract_lane 0|1`
-        if m.insns[if_ip + 1].opcode == 0x20 && vs_is_scalar_local(offsets, m.insns[if_ip + 1].a)
-            && m.insns[if_ip + 2].opcode == 0x29 && m.insns[if_ip + 2].b == 0
-            && m.insns[if_ip + 2].u64_val <= 0x7FFFFFFF && m.insns[if_ip + 2].u64_val + 8 <= 0x7FFFFFFF
-            && m.insns[if_ip + 3].opcode == 0x05 {
+        if insns[if_ip + 1].opcode == 0x20 && vs_is_scalar_local(offsets, insns[if_ip + 1].a)
+            && insns[if_ip + 2].opcode == 0x29 && insns[if_ip + 2].b == 0
+            && insns[if_ip + 2].u64_val <= 0x7FFFFFFF && insns[if_ip + 2].u64_val + 8 <= 0x7FFFFFFF
+            && insns[if_ip + 3].opcode == 0x05 {
             let a_start = if_ip + 4;
             let lim = if a_start + 6 < ins_end { a_start + 6 } else { ins_end };
             var p = a_start;
             while p < lim {
-                let op = m.insns[p].opcode;
-                if (op == 0x20 && vs_is_scalar_local(offsets, m.insns[p].a)) || op == 0x41 || op == 0x42 {
+                let op = insns[p].opcode;
+                if (op == 0x20 && vs_is_scalar_local(offsets, insns[p].a)) || op == 0x41 || op == 0x42 {
                     p += 1;
                 } else { break; }
             }
             let nargs = p - a_start;
-            if nargs <= 5 && p + 2 < ins_end && m.insns[p].opcode == 0x10
-                && m.insns[p + 1].opcode == 0xFD1D && m.insns[p + 2].opcode == 0x0B {
-                let fi = m.insns[p].a as i64;
+            if nargs <= 5 && p + 2 < ins_end && insns[p].opcode == 0x10
+                && insns[p + 1].opcode == 0xFD1D && insns[p + 2].opcode == 0x0B {
+                let fi = insns[p].a as i64;
                 if fi < fast_lbls.len && fast_lbls[fi] >= 0 {
                     let fty = m.subtypes[m.functions[fi - (m.imported_funcs as i64)]];
                     if fty.len1 == nargs && fty.len2 == 1 && m.val_types[fty.start2].kind == wtype::ValKind.V128
                         && !vs_has_v128_params(m, fty) {
-                        return 4, p + 2, p, a_start, m.insns[if_ip + 1].a, m.insns[if_ip + 2].u64_val;
+                        return 4, p + 2, p, a_start, insns[if_ip + 1].a, insns[if_ip + 2].u64_val;
                     }
                 }
             }
@@ -8169,24 +8405,24 @@ fn vs_match_cold_call(
         let lim = if a_start + 6 < ins_end { a_start + 6 } else { ins_end };
         var p = a_start;
         while p < lim {
-            let op = m.insns[p].opcode;
-            if (op == 0x20 && vs_is_scalar_local(offsets, m.insns[p].a)) || op == 0x41 || op == 0x42 {
+            let op = insns[p].opcode;
+            if (op == 0x20 && vs_is_scalar_local(offsets, insns[p].a)) || op == 0x41 || op == 0x42 {
                 p += 1;
             } else { break; }
         }
         let nargs = p - a_start;
-        if nargs <= 5 && p + 5 < ins_end && m.insns[p].opcode == 0x10 && m.insns[p + 1].opcode == 0xFD1D
-            && m.insns[p + 2].opcode == 0x05
-            && m.insns[p + 3].opcode == 0x20 && vs_is_scalar_local(offsets, m.insns[p + 3].a)
-            && m.insns[p + 4].opcode == 0x29 && m.insns[p + 4].b == 0
-            && m.insns[p + 4].u64_val <= 0x7FFFFFFF && m.insns[p + 4].u64_val + 8 <= 0x7FFFFFFF
-            && m.insns[p + 5].opcode == 0x0B {
-            let fi = m.insns[p].a as i64;
+        if nargs <= 5 && p + 5 < ins_end && insns[p].opcode == 0x10 && insns[p + 1].opcode == 0xFD1D
+            && insns[p + 2].opcode == 0x05
+            && insns[p + 3].opcode == 0x20 && vs_is_scalar_local(offsets, insns[p + 3].a)
+            && insns[p + 4].opcode == 0x29 && insns[p + 4].b == 0
+            && insns[p + 4].u64_val <= 0x7FFFFFFF && insns[p + 4].u64_val + 8 <= 0x7FFFFFFF
+            && insns[p + 5].opcode == 0x0B {
+            let fi = insns[p].a as i64;
             if fi < fast_lbls.len && fast_lbls[fi] >= 0 {
                 let fty = m.subtypes[m.functions[fi - (m.imported_funcs as i64)]];
                 if fty.len1 == nargs && fty.len2 == 1 && m.val_types[fty.start2].kind == wtype::ValKind.V128
                     && !vs_has_v128_params(m, fty) {
-                    return 5, p + 5, p, a_start, m.insns[p + 3].a, m.insns[p + 4].u64_val;
+                    return 5, p + 5, p, a_start, insns[p + 3].a, insns[p + 4].u64_val;
                 }
             }
         }
@@ -8198,7 +8434,7 @@ fn vs_cold_call_stack_safe(vs: const X64VState&, kind: u8) -> bool {
     if !vs.allow_cold_calls || !vs.callee_saved_calls || vs.xmm_live_mask != 0 || vs.flocal_pinned_mask != 0 || vs.in_hr || vs.save_heights {
         return false;
     }
-    if (vs.vol_pinned_mask & (vs_reg_bit(RDI) | vs_reg_bit(R11))) != 0 { return false; }
+    if vs.inline_views && (vs.vol_pinned_mask & (vs_reg_bit(RDI) | vs_reg_bit(R11))) != 0 { return false; }
     for v in vs.stack {
         if v.kind == VK_XMM || v.kind == VK_F32 || v.kind == VK_F64 { return false; }
         if v.kind == VK_LOCAL {
@@ -8284,25 +8520,25 @@ fn vs_emit_cold_call(
         if ai.opcode == 0x20 {
             let lr = vs.local_reg[ai.a];
             if lr >= 0 {
-                cs.call_args.push(ColdCallArg { mode: 0, is64: arg_is64, reg: lr as! u8, .. });
+                cs.call_args.push(ColdCallArg { wide_param: arg_is64, mode: 0, is64: arg_is64, reg: lr as! u8, .. });
             } else {
                 let ci = vs_gpconst_find(vs, ai.a);
                 if ci >= 0 {
-                    cs.call_args.push(ColdCallArg { mode: 1, is64: arg_is64 && vs.gp_const_64[ci], imm: vs.gp_const_val[ci], .. });
+                    cs.call_args.push(ColdCallArg { wide_param: arg_is64, mode: 1, is64: arg_is64 && vs.gp_const_64[ci], imm: vs.gp_const_val[ci], .. });
                 } else {
                     let cr = vs_gpcache_find(vs, ai.a, written_args_mask);
                     if cr >= 0 {
-                        cs.call_args.push(ColdCallArg { mode: 0, is64: arg_is64, reg: cr as! u8, .. });
+                        cs.call_args.push(ColdCallArg { wide_param: arg_is64, mode: 0, is64: arg_is64, reg: cr as! u8, .. });
                     } else {
                         vs_gpcache_flush_local(a, vs, offsets, ai.a);
-                        cs.call_args.push(ColdCallArg { mode: 2, is64: arg_is64, disp: vs_ldisp(vs, offsets, ai.a), .. });
+                        cs.call_args.push(ColdCallArg { wide_param: arg_is64, mode: 2, is64: arg_is64, disp: vs_ldisp(vs, offsets, ai.a), .. });
                     }
                 }
             }
         } else if ai.opcode == 0x41 {
-            cs.call_args.push(ColdCallArg { mode: 1, is64: false, imm: ai.a as u64, .. });
+            cs.call_args.push(ColdCallArg { wide_param: arg_is64, mode: 1, is64: false, imm: ai.a as u64, .. });
         } else {
-            cs.call_args.push(ColdCallArg { mode: 1, is64: arg_is64, imm: ai.u64_val, .. });
+            cs.call_args.push(ColdCallArg { wide_param: arg_is64, mode: 1, is64: arg_is64, imm: ai.u64_val, .. });
         }
         written_args_mask |= vs_reg_bit(VS_FAST_ARGS[k]);
     }
@@ -8355,7 +8591,8 @@ fn vs_emit_cold_call(
         fast_lbl: fast_lbls[m.insns[call_ip].a],
         args_start: astart,
         args_len: nargs,
-        extract_lane: elane,
+        ret_lo: if elane == 0 { RAX as! i8 } else { -1 },
+        ret_hi: if elane == 1 { RAX as! i8 } else { -1 },
         ret_xmm: if fused_vloc >= 0 { target_xmm as! i8 } else { 0 },
         live_below: vs.live_mask | gpc_mask | vs.vol_pinned_mask,
         vcache_mask: vc_mask,
@@ -8604,6 +8841,7 @@ fn vs_finish_cmp(
     lhs: VVal,
     rhs: VVal,
 ) -> i64 {
+    let insns = m.insns[..];
     let ins_end = ctx.ins_end;
     let offsets = ctx.offsets;
     let memory64 = ctx.memory64;
@@ -8613,12 +8851,12 @@ fn vs_finish_cmp(
     let rm = if rhs.kind == VK_REG { vs_reg_bit(rhs.reg) } else { 0 };
     var nip = cmp_ip + 1;
     while nip < ins_end {
-        if nip + 1 < ins_end && m.insns[nip].opcode == 0x21 && vs.local_forward[m.insns[nip].a]
-            && m.insns[nip + 1].opcode == 0x20 && m.insns[nip + 1].a == m.insns[nip].a {
+        if nip + 1 < ins_end && insns[nip].opcode == 0x21 && vs.local_forward[insns[nip].a]
+            && insns[nip + 1].opcode == 0x20 && insns[nip + 1].a == insns[nip].a {
             nip += 2;
             continue;
         }
-        if m.insns[nip].opcode == 0x45 {
+        if insns[nip].opcode == 0x45 {
             cc ^= 1;
             nip += 1;
             continue;
@@ -8634,7 +8872,7 @@ fn vs_finish_cmp(
     }
     let known: i32 = if has_qfact && !vs.in_hr && !a.recording_layout { vs_cmp_query(vs, qfact) } else { 0 };
     if nip < ins_end {
-        let next = m.insns[nip];
+        let next = insns[nip];
         if next.opcode == 0x0D {
             if known < 0 { return nip + 1; }
             if cs && !spectre && vs_may_cold_br_call(m, ctx.fast_lbls, blocks, nip, ins_end) {
@@ -8663,7 +8901,7 @@ fn vs_finish_cmp(
                         var e_end: i64 = -1;
                         var e_ok = true;
                         for p in (nip + 1)..elim {
-                            let sop = m.insns[p].opcode;
+                            let sop = insns[p].opcode;
                             if sop >= 0x20 && (sop < 0xD5 || sop >= 0xFC00) { continue; }
                             if sop == 0x0B { e_end = p; break; }
                             if sop == 0x02 || sop == 0x03 || sop == 0x04 || sop == 0x05 || sop == 0x0E
@@ -8674,16 +8912,16 @@ fn vs_finish_cmp(
                                 e_ok = false; break;
                             }
                             if sop == 0x0C {
-                                let bd = m.insns[p].a as i64;
+                                let bd = insns[p].a as i64;
                                 if bd < 1 || bd == (top_idx - li)
-                                    || !(p + 1 < elim && m.insns[p + 1].opcode == 0x0B) {
+                                    || !(p + 1 < elim && insns[p + 1].opcode == 0x0B) {
                                     e_ok = false; break;
                                 }
                             }
                         }
                         if e_ok && e_end > nip + 1
                             && !(vs.reuse.clear_ip > nip && vs.reuse.clear_ip <= e_end) {
-                            let lins = m.insns[e_end - 1];
+                            let lins = insns[e_end - 1];
                             let lop = lins.opcode;
                             let is_loop_exit = lop == 0x0F || lop == 0x00
                                 || (lop == 0x0C && (lins.a as i64) > (top_idx - li));
@@ -9597,7 +9835,8 @@ fn vs_step_calls(
     ctx: const VsStepCtx&,
     cold_stubs: ColdStubPool&?,
 ) -> bool, i64 {
-    let ins = m.insns[ip];
+    let insns = m.insns[..];
+    let ins = insns[ip];
     let op = ins.opcode;
     let ins_end = ctx.ins_end;
     let offsets = ctx.offsets;
@@ -9735,20 +9974,20 @@ fn vs_step_calls(
         var chain_len: u16 = 0;
         var total_add: i64 = 0;
         while chain_len < 32 {
-            if cur_ip + 1 < ins_end && m.insns[cur_ip].opcode == 0x42
-                && m.insns[cur_ip + 1].opcode == 0x10 && m.insns[cur_ip + 1].a == ins.a {
-                cs.chain.push(GuardChainStep { add_off: 0, arg1_imm: m.insns[cur_ip].u64_val });
+            if cur_ip + 1 < ins_end && insns[cur_ip].opcode == 0x42
+                && insns[cur_ip + 1].opcode == 0x10 && insns[cur_ip + 1].a == ins.a {
+                cs.chain.push(GuardChainStep { add_off: 0, arg1_imm: insns[cur_ip].u64_val });
                 chain_len += 1;
                 cur_ip += 2;
-            } else if cur_ip + 3 < ins_end && m.insns[cur_ip].opcode == 0x42
-                && m.insns[cur_ip + 1].opcode == 0x7C && m.insns[cur_ip + 2].opcode == 0x42
-                && m.insns[cur_ip + 3].opcode == 0x10 && m.insns[cur_ip + 3].a == ins.a
-                && vs_fits_i32(m.insns[cur_ip].u64_val) {
-                let off = (m.insns[cur_ip].u64_val as! i32) as i64;
+            } else if cur_ip + 3 < ins_end && insns[cur_ip].opcode == 0x42
+                && insns[cur_ip + 1].opcode == 0x7C && insns[cur_ip + 2].opcode == 0x42
+                && insns[cur_ip + 3].opcode == 0x10 && insns[cur_ip + 3].a == ins.a
+                && vs_fits_i32(insns[cur_ip].u64_val) {
+                let off = (insns[cur_ip].u64_val as! i32) as i64;
                 let next_total = total_add + off;
                 if next_total < -2147483648 || next_total > 2147483647 { break; }
                 total_add = next_total;
-                cs.chain.push(GuardChainStep { add_off: m.insns[cur_ip].u64_val, arg1_imm: m.insns[cur_ip + 2].u64_val });
+                cs.chain.push(GuardChainStep { add_off: insns[cur_ip].u64_val, arg1_imm: insns[cur_ip + 2].u64_val });
                 chain_len += 1;
                 cur_ip += 4;
             } else {
@@ -9914,8 +10153,8 @@ fn vs_step_calls(
                 // already be in scratch registers so no read sees the early write.
                 if inline_leaf && in_loop && !vs.in_hr && !vs.save_heights && !vs.has_shared_regs &&
                     vs.stack.len == 1 && vs.stack[0].kind == VK_REG && ip+2 < ins_end {
-                    let op2 = m.insns[ip+1].opcode;
-                    let dest = m.insns[ip+2];
+                    let op2 = insns[ip+1].opcode;
+                    let dest = insns[ip+2];
                     if (op2 == 0x6A || op2 == 0x73) && dest.opcode == 0x21 &&
                         (vs_insn_live(vs, ip+2) & IL_DEAD_DEF) == 0 &&
                         !vs.local_forward[dest.a] && vs.local_reg[dest.a] >= 0 {
@@ -9950,7 +10189,7 @@ fn vs_step_calls(
             && !vs.in_hr && !vs.store_mode && !inline_leaf
             && ip != vs.reuse.cached_ip && ip != vs.reuse.repeat_ip
             && ip + 1 < ins_end {
-            let nop_t = m.insns[ip + 1].opcode;
+            let nop_t = insns[ip + 1].opcode;
             if nop_t == 0x0F || (nop_t == 0x0B && blocks.len == 1) {
                 let c_rk: u8 = if fty.len2 == 0 { 1 }
                     else if fty.len2 == 2 { 4 }
@@ -10090,7 +10329,7 @@ fn vs_step_calls(
             if !a.free_r13_r14 && !a.free_r14 && !a.exceptions && a.native_program
                 && (vs.pinned_mask & vs_reg_bit(R14)) != 0
                 && ((fidx < a.always_throws.len && a.always_throws[fidx])
-                    || (ip + 1 < ins_end && m.insns[ip + 1].opcode == 0x00)) {
+                    || (ip + 1 < ins_end && insns[ip + 1].opcode == 0x00)) {
                 x64_lea_disp(a, R14, R15, 1024);
             }
             x64_call(a, ctx.fast_lbls[fidx]);
@@ -10102,14 +10341,14 @@ fn vs_step_calls(
                 let site = vs_pair_source(m,vs.body_start,ip);
                 vs.reuse.source = -1;
                 if site >= 0 {
-                    let fi = m.insns[site].a;
+                    let fi = insns[site].a;
                     if fi < a.stable_pairs.len && a.stable_pairs[fi] { vs.reuse.source = fi as i64; }
                 }
             }
             let target = vs_repeat_target(a,m,ip,ins_end,vs.reuse.source);
             if target >= 0 {
                 vs.reuse.repeat_ip = target;
-                vs.reuse.repeat_disp = vs_ldisp(vs, offsets,m.insns[ip+1].a);
+                vs.reuse.repeat_disp = vs_ldisp(vs, offsets,insns[ip+1].a);
                 // The tee may otherwise be kept entirely in a register.
                 x64_mov_mr(a,true,RBP,vs.reuse.repeat_disp,RAX);
             }
@@ -10121,7 +10360,7 @@ fn vs_step_calls(
             x64_jcc(a, CC_NE, ctx.handler);
         }
         if combine >= 0 {
-            if m.insns[ip+1].opcode == 0x6A { x64_add_rr(a, false, combine as u8, RAX); }
+            if insns[ip+1].opcode == 0x6A { x64_add_rr(a, false, combine as u8, RAX); }
             else { x64_xor_rr(a, false, combine as u8, RAX); }
             return true, ip+3;
         }
@@ -10690,7 +10929,8 @@ fn vs_step_ctrl(
     ctx: const VsStepCtx&,
     cold_stubs: ColdStubPool&? = null,
 ) -> bool, i64 {
-    let ins = m.insns[ip];
+    let insns = m.insns[..];
+    let ins = insns[ip];
     let op = ins.opcode;
     let ins_end = ctx.ins_end;
     let offsets = ctx.offsets;
@@ -10708,7 +10948,7 @@ fn vs_step_ctrl(
 
     // Trailing `br 0` inside a trivial no-op void block right before `end`: zero-cost!
     if op == 0x0C && ins.a == 0 && blocks.len > 0 && blocks[blocks.len - 1].is_noop_block
-        && ip + 1 < ins_end && m.insns[ip + 1].opcode == 0x0B {
+        && ip + 1 < ins_end && insns[ip + 1].opcode == 0x0B {
         return true, ip + 1;
     }
 
@@ -10728,7 +10968,7 @@ fn vs_step_ctrl(
             vs_emit_fast_ret_val(a, vs, offsets, if rm == 1 { 2 } else { 3 });
             vs_vcache_flush(a, vs, offsets, true);
             vs_gpcache_flush(a, vs, offsets, true);
-            if ins.a == 0 && ip + 1 < ins_end && m.insns[ip + 1].opcode == 0x0B {
+            if ins.a == 0 && ip + 1 < ins_end && insns[ip + 1].opcode == 0x0B {
                 let blk = blocks.pop();
                 if blk.else_lbl >= 0 { x64_bind(a, blk.else_lbl); }
                 x64_bind(a, blk.end_lbl);
@@ -10794,7 +11034,7 @@ fn vs_step_ctrl(
         let blk = blocks.pop();
         var dead_fall = false;
         if ip > vs.body_start {
-            let pop = m.insns[ip - 1].opcode;
+            let pop = insns[ip - 1].opcode;
             if pop == 0x00 || pop == 0x0C || pop == 0x0E || pop == 0x0F || pop == 0x08 || pop == 0x0A {
                 dead_fall = true;
             }
@@ -10879,7 +11119,7 @@ fn vs_step_ctrl(
                 var depth: i64 = 0;
                 var found_end = false;
                 for p in (ip + 1)..lim {
-                    let pop = m.insns[p].opcode;
+                    let pop = insns[p].opcode;
                     if !has_vol_kept && pop >= 0x23 && (pop < 0xD5 || pop >= 0xFC00) { continue; }
                     if pop == 0x02 || pop == 0x03 || pop == 0x04 {
                         depth += 1;
@@ -10891,9 +11131,9 @@ fn vs_step_ctrl(
                         depth -= 1;
                     } else if pop == 0x0C || pop == 0x0D || pop == 0xD5 || pop == 0xD6
                         || pop == 0xFB18 || pop == 0xFB19 || pop == 0xFB25 || pop == 0xFB26 {
-                        if (m.insns[p].a as i64) > depth { cand_ok = false; break; }
+                        if (insns[p].a as i64) > depth { cand_ok = false; break; }
                     } else if pop == 0x21 || pop == 0x22 {
-                        let wl = m.insns[p].a;
+                        let wl = insns[p].a;
                         let wlr = if (wl as i64) < vs.local_reg.len { vs.local_reg[wl] } else { -1 };
                         let wflr = if has_floc_k && (wl as i64) < vs.flocal_reg.len { vs.flocal_reg[wl] } else { -1 };
                         for ki in 0..vs.stack.len {
@@ -10908,7 +11148,7 @@ fn vs_step_ctrl(
                             }
                         }
                         if !cand_ok { break; }
-                    } else if has_vol_kept && vs_op_may_clobber_vol(pop, has_mm_k) && vs_clobbers_vol(m.insns[p], a.isa) {
+                    } else if has_vol_kept && vs_op_may_clobber_vol(pop, has_mm_k) && vs_clobbers_vol(insns[p], a.isa) {
                         cand_ok = false;
                         break;
                     }
@@ -11125,7 +11365,7 @@ fn vs_step_ctrl(
             if a.ltail_owner == blocks.len {
                 var dead_lt = false;
                 if ip > vs.body_start {
-                    let pop_lt = m.insns[ip - 1].opcode;
+                    let pop_lt = insns[ip - 1].opcode;
                     dead_lt = pop_lt == 0x00 || pop_lt == 0x0C || pop_lt == 0x0E
                         || pop_lt == 0x0F || pop_lt == 0x08 || pop_lt == 0x0A;
                 }
@@ -11133,7 +11373,7 @@ fn vs_step_ctrl(
                     && blocks[blocks.len - 1].opcode == 0x02 && !blocks[blocks.len - 1].is_loop
                     && blocks[blocks.len - 1].else_lbl < 0 && !blocks[blocks.len - 1].is_noop_block
                     && ip + 2 < ins_end
-                    && m.insns[ip + 1].opcode == 0x00 && m.insns[ip + 2].opcode == 0x0B;
+                    && insns[ip + 1].opcode == 0x00 && insns[ip + 2].opcode == 0x0B;
                 if defer_to_outer {
                     a.ltail_owner = blocks.len - 1;
                 } else {
@@ -11154,7 +11394,7 @@ fn vs_step_ctrl(
             vs_flush(a, vs, offsets, true);
             vs_gpcache_clear(vs);
             let bidx = blocks.len - 1;
-            let empty_else = ip + 1 < ins_end && m.insns[ip + 1].opcode == 0x0B;
+            let empty_else = ip + 1 < ins_end && insns[ip + 1].opcode == 0x0B;
             if !empty_else { x64_jmp(a, blocks[bidx].end_lbl); x64_flush_bounds_island(a); }
             x64_bind(a, blocks[bidx].else_lbl);
             vs_on_else(vs, blocks[bidx]);
@@ -11166,7 +11406,7 @@ fn vs_step_ctrl(
             vs_flush(a, vs, offsets, true);
             vs_gpcache_clear(vs);
             let target = blocks[blocks.len - 1 - (ins.a as i64)];
-            if !target.is_loop && ins.a == 0 && ip + 1 < ins_end && m.insns[ip + 1].opcode == 0x0B {
+            if !target.is_loop && ins.a == 0 && ip + 1 < ins_end && insns[ip + 1].opcode == 0x0B {
             } else {
                 x64_jmp(a, if target.is_loop { target.start_lbl } else { target.end_lbl });
                 x64_flush_bounds_island(a);
@@ -11641,21 +11881,22 @@ fn vs_step_v128_local(
     ip: i64,
     ctx: const VsStepCtx&,
 ) -> bool, i64 {
-    let ins = m.insns[ip];
+    let insns = m.insns[..];
+    let ins = insns[ip];
     let op = ins.opcode;
     let ins_end = ctx.ins_end;
     let offsets = ctx.offsets;
     // Deferred i64x2 scalar-pair local.get + i64x2.extract_lane 0/1 (zero XMM round-trip!)
     if op == 0x20 && vs_is_v128_local(offsets, ins.a) && (ins.a as i32) == vs.vpair_loc
-        && ip + 1 < ins_end && m.insns[ip + 1].opcode == 0xFD1D {
-        vs_emit_vpair_extract(a, vs, offsets, ins.a, m.insns[ip + 1].a as i32, (vs_insn_live(vs, ip) & IL_LAST_USE) != 0);
+        && ip + 1 < ins_end && insns[ip + 1].opcode == 0xFD1D {
+        vs_emit_vpair_extract(a, vs, m, ip + 2, offsets, ins.a, insns[ip + 1].a as i32, (vs_insn_live(vs, ip) & IL_LAST_USE) != 0);
         return true, ip + 2;
     }
 
     // Fused v128 local.get + i64x2.extract_lane 0/1 (when unpinned on stack; checks vcache first!)
     if op == 0x20 && vs_is_v128_local(offsets, ins.a) && vs.vlocal_reg[ins.a] < 0 && ip + 1 < ins_end
-        && m.insns[ip + 1].opcode == 0xFD1D {
-        let lane = m.insns[ip + 1].a as i32;
+        && insns[ip + 1].opcode == 0xFD1D {
+        let lane = insns[ip + 1].a as i32;
         let dst = vs_alloc_reg(a, vs, offsets);
         let cx = vs_vcache_find(vs, ins.a);
         if cx >= 0 {
@@ -11677,11 +11918,11 @@ fn vs_step_v128_local(
         let idx = ins.a;
         // A splat of lane 0 followed by replacement of lane 1 from
         // the same vector is the identity when the tee is dead afterwards.
-        if op == 0x22 && ip+5 < ins_end && m.insns[ip+1].opcode == 0xFD1D && m.insns[ip+1].a == 0
-            && m.insns[ip+2].opcode == 0xFD12 && m.insns[ip+3].opcode == 0x20 && m.insns[ip+3].a == idx
+        if op == 0x22 && ip+5 < ins_end && insns[ip+1].opcode == 0xFD1D && insns[ip+1].a == 0
+            && insns[ip+2].opcode == 0xFD12 && insns[ip+3].opcode == 0x20 && insns[ip+3].a == idx
             && (vs_insn_live(vs,ip+3) & IL_LAST_USE) != 0
-            && m.insns[ip+4].opcode == 0xFD1D && m.insns[ip+4].a == 1
-            && m.insns[ip+5].opcode == 0xFD1E && m.insns[ip+5].a == 1 {
+            && insns[ip+4].opcode == 0xFD1D && insns[ip+4].a == 1
+            && insns[ip+5].opcode == 0xFD1E && insns[ip+5].a == 1 {
             return true, ip+6;
         }
         if op == 0x20 {
@@ -11690,11 +11931,11 @@ fn vs_step_v128_local(
             return true, ip + 1;
         }
         if op == 0x21 && vs.local_forward[idx] {
-            if ip + 1 < ins_end && m.insns[ip + 1].opcode == 0x20 && m.insns[ip + 1].a == idx {
+            if ip + 1 < ins_end && insns[ip + 1].opcode == 0x20 && insns[ip + 1].a == idx {
                 return true, ip + 2;
             }
-            if ip + 2 < ins_end && m.insns[ip + 2].opcode == 0x20 && m.insns[ip + 2].a == idx {
-                let ins1 = m.insns[ip + 1];
+            if ip + 2 < ins_end && insns[ip + 2].opcode == 0x20 && insns[ip + 2].a == idx {
+                let ins1 = insns[ip + 1];
                 let op1 = ins1.opcode;
                 let val = vs_pop_vec_raw(a, vs, offsets);
                 if op1 == 0x20 {
@@ -13350,20 +13591,21 @@ fn vs_step_local(
     blocks: X64Block[>..<]&,
     ctx: const VsStepCtx&,
 ) -> bool, i64 {
-    let op = m.insns[ip].opcode;
+    let insns = m.insns[..];
+    let op = insns[ip].opcode;
     let ins_end = ctx.ins_end;
     let offsets = ctx.offsets;
     // scalar local.get / local.set / local.tee
-    if op >= 0x20 && op <= 0x22 && vs_is_scalar_local(offsets, m.insns[ip].a) {
-        let idx = m.insns[ip].a;
+    if op >= 0x20 && op <= 0x22 && vs_is_scalar_local(offsets, insns[ip].a) {
+        let idx = insns[ip].a;
         let il = vs_insn_live(vs, ip);
         // A tee consumed only by this comparison needs no home or reload.
         if op == 0x22 && ip+4 < ins_end && vs.stack.len >= 2 &&
-            m.insns[ip+1].opcode == 0x20 && m.insns[ip+2].opcode == 0x20 && m.insns[ip+4].opcode == 0x1B {
+            insns[ip+1].opcode == 0x20 && insns[ip+2].opcode == 0x20 && insns[ip+4].opcode == 0x1B {
             let first = vs.stack[vs.stack.len-2];
-            let x = m.insns[ip+1].a;
-            let y = m.insns[ip+2].a;
-            let cmp_op = m.insns[ip+3].opcode;
+            let x = insns[ip+1].a;
+            let y = insns[ip+2].a;
+            let cmp_op = insns[ip+3].opcode;
             let code = vs_strict_op(cmp_op, first.local_idx, idx, x, y);
             let use_ip = if x == idx { ip+1 } else { ip+2 };
             if code != 0 && first.kind == VK_LOCAL && first.local_idx != idx &&
@@ -13381,7 +13623,7 @@ fn vs_step_local(
             if (il & IL_BLOCK_RES) != 0 {
                 return true, ip + 1;
             }
-            if (il & IL_NOOP_GLOBAL) != 0 && ip + 1 < ins_end && m.insns[ip + 1].opcode == 0x24 {
+            if (il & IL_NOOP_GLOBAL) != 0 && ip + 1 < ins_end && insns[ip + 1].opcode == 0x24 {
                 return true, ip + 2;
             }
             if (idx as i64) < vs.local_is_const.len && vs.local_is_const[idx] {
@@ -13417,11 +13659,11 @@ fn vs_step_local(
         }
         if op == 0x21 {
             if vs.local_forward[idx] {
-                if ip + 1 < ins_end && m.insns[ip + 1].opcode == 0x20 && m.insns[ip + 1].a == idx {
+                if ip + 1 < ins_end && insns[ip + 1].opcode == 0x20 && insns[ip + 1].a == idx {
                     return true, ip + 2;
                 }
-                if ip + 2 < ins_end && m.insns[ip + 2].opcode == 0x20 && m.insns[ip + 2].a == idx {
-                    let ins1 = m.insns[ip + 1];
+                if ip + 2 < ins_end && insns[ip + 2].opcode == 0x20 && insns[ip + 2].a == idx {
+                    let ins1 = insns[ip + 1];
                     let op1 = ins1.opcode;
                     let val = vs_pop_raw(a, vs, offsets);
                     if op1 == 0x20 {
@@ -13449,16 +13691,16 @@ fn vs_step_local(
                 else if v.kind == VK_F32 || v.kind == VK_F64 { vs_free_xmm(vs, v.reg); }
                 return true, ip + 1;
             }
-            let nop1: u16 = if ip + 1 < ins_end { m.insns[ip + 1].opcode } else { 0 };
+            let nop1: u16 = if ip + 1 < ins_end { insns[ip + 1].opcode } else { 0 };
             if nop1 == 0x20 {
                 // Forward `local.set X; local.get X` whenever the immediate get is the last use of X!
-                if m.insns[ip + 1].a == idx {
+                if insns[ip + 1].a == idx {
                     if (vs_insn_live(vs, ip + 1) & IL_LAST_USE) != 0
                         && (vs.stack.len == 0 || !vs_local_below(vs, idx, vs.stack.len - 1)) {
                         return true, ip + 2;
                     }
                     // Forward `local.set X; local.get X; local.get X (IL_LAST_USE)`!
-                    if ip + 2 < ins_end && m.insns[ip + 2].opcode == 0x20 && m.insns[ip + 2].a == idx
+                    if ip + 2 < ins_end && insns[ip + 2].opcode == 0x20 && insns[ip + 2].a == idx
                         && (vs_insn_live(vs, ip + 2) & IL_LAST_USE) != 0
                         && vs.stack.len > 0 && !vs_local_below(vs, idx, vs.stack.len - 1) {
                         let tv = vs.stack[vs.stack.len - 1];
@@ -13477,8 +13719,8 @@ fn vs_step_local(
             } else if nop1 == 0x0C {
                 // Forward `local.set X; br 0; end (noop block); local.get X (IL_LAST_USE)`!
                 if ip + 3 < ins_end && blocks.len > 0 && blocks[blocks.len - 1].is_noop_block
-                    && m.insns[ip + 1].a == 0 && m.insns[ip + 2].opcode == 0x0B
-                    && m.insns[ip + 3].opcode == 0x20 && m.insns[ip + 3].a == idx
+                    && insns[ip + 1].a == 0 && insns[ip + 2].opcode == 0x0B
+                    && insns[ip + 3].opcode == 0x20 && insns[ip + 3].a == idx
                     && (vs_insn_live(vs, ip + 3) & IL_LAST_USE) != 0
                     && (vs.stack.len == 0 || !vs_local_below(vs, idx, vs.stack.len - 1)) {
                     let _ = blocks.pop();
@@ -13487,7 +13729,7 @@ fn vs_step_local(
             } else if nop1 == 0x0B {
                 // Forward `local.set X; end (noop block); local.get X (IL_LAST_USE)`!
                 if ip + 2 < ins_end && blocks.len > 0 && blocks[blocks.len - 1].is_noop_block
-                    && m.insns[ip + 2].opcode == 0x20 && m.insns[ip + 2].a == idx
+                    && insns[ip + 2].opcode == 0x20 && insns[ip + 2].a == idx
                     && (vs_insn_live(vs, ip + 2) & IL_LAST_USE) != 0
                     && (vs.stack.len == 0 || !vs_local_below(vs, idx, vs.stack.len - 1)) {
                     let _ = blocks.pop();
@@ -13496,8 +13738,8 @@ fn vs_step_local(
             } else if nop1 == 0x02 {
                 // Forward `local.set X; trivial void block; local.get X; local.get X (IL_LAST_USE)`!
                 if ip + 3 < ins_end
-                    && m.insns[ip + 2].opcode == 0x20 && m.insns[ip + 2].a == idx
-                    && m.insns[ip + 3].opcode == 0x20 && m.insns[ip + 3].a == idx
+                    && insns[ip + 2].opcode == 0x20 && insns[ip + 2].a == idx
+                    && insns[ip + 3].opcode == 0x20 && insns[ip + 3].a == idx
                     && (vs_insn_live(vs, ip + 3) & IL_LAST_USE) != 0
                     && vs.stack.len > 0 && !vs_local_below(vs, idx, vs.stack.len - 1)
                     && !vs_block_saves_height(vs, ip + 1) && !a.recording_layout
@@ -13629,7 +13871,7 @@ fn vs_step_local(
                         if s_own { vs_free_reg(vs, sr); }
                         // Forward `local.set unpinned; local.get unpinned` when source is a pinned reg!
                         if v.kind == VK_LOCAL && vs.local_reg[v.local_idx] >= 0
-                            && ip + 1 < ins_end && m.insns[ip + 1].opcode == 0x20 && m.insns[ip + 1].a == idx {
+                            && ip + 1 < ins_end && insns[ip + 1].opcode == 0x20 && insns[ip + 1].a == idx {
                             vs.stack.push(VVal { kind: VK_LOCAL, local_idx: v.local_idx, .. });
                             return true, ip + 2;
                         }
@@ -13643,7 +13885,7 @@ fn vs_step_local(
             return true, ip + 1;
         }
         // Forward `local.tee X; local.get X` when the immediate get is the last use of X!
-        if ip + 1 < ins_end && m.insns[ip + 1].opcode == 0x20 && m.insns[ip + 1].a == idx
+        if ip + 1 < ins_end && insns[ip + 1].opcode == 0x20 && insns[ip + 1].a == idx
             && (vs_insn_live(vs, ip + 1) & IL_LAST_USE) != 0
             && vs.stack.len > 0 && !vs_local_below(vs, idx, vs.stack.len - 1) {
             let tv = vs.stack[vs.stack.len - 1];
@@ -14197,12 +14439,188 @@ fn vs_step_alu_bit_branch(
     return false, ip;
 }
 
+// Goose growable-array view with its address known only as `local P + C`:
+//   local.get P; i64.const C; i64.add; local.tee T; i64.load tag; i64.eqz;
+//   if { local.get T; load } else { T/const args; call F } end
+// When T dies here, keep it as an addressing mode, test the tag in memory and
+// load the lanes the program uses straight into GP registers. `ip` is the add.
+fn vs_try_view(
+    a: X64Asm&,
+    vs: X64VState&,
+    m: const wdec::Module&,
+    ip: i64,
+    ctx: const VsStepCtx&,
+    cs: ColdStubPool&,
+    lhs: const VVal&,
+    disp: i32,
+) -> i64 {
+    let ins_end = ctx.ins_end;
+    let offsets = ctx.offsets;
+    if ip + 10 >= ins_end || m.insns[ip + 3].opcode != 0x50 || m.insns[ip + 4].opcode != 0x04 { return -1; }
+    let tidx = m.insns[ip + 1].a;
+    let tag_off = m.insns[ip + 2].u64_val;
+    if tidx == lhs.local_idx || vs_block_saves_height(vs, ip + 4) || !vs_cold_call_stack_safe(vs, 1) { return -1; }
+    let ck, cend, ccall, cargs, cbase, voff = vs_match_cold_call(m, offsets, ctx.fast_lbls, ip + 4, ins_end);
+    if (ck != 2 && ck != 4 && ck != 6) || cbase != tidx { return -1; }
+    // The hot arm reads T first. Its last use there means T is dead at `end`.
+    if (vs_insn_live(vs, ip + 5) & IL_LAST_USE) == 0 { return -1; }
+    for p in cargs..ccall {
+        if m.insns[p].opcode == 0x20 && m.insns[p].a != tidx { return -1; }
+    }
+    let vwidth: u64 = if ck == 4 { 8 } else { 16 };
+    let sum = tag_off + 8;
+    let g64 = a.implicit_guards64 && tag_off <= MEM64_GUARD_TAIL - 8 && voff <= MEM64_GUARD_TAIL - 16;
+    if !g64 && voff + vwidth > sum { return -1; }
+    let top = (disp as i64) + (if sum > voff + vwidth { sum } else { voff + vwidth }) as i64;
+    if top > 0x7FFFFFFF || (disp as i64) < -0x7FFFFFFF { return -1; }
+
+    // Pick the result form from the consumer.
+    var lane: i32 = -1;
+    var vloc: i64 = -1;
+    var tee = false;
+    var pair = false;
+    var il: u8 = 0;
+    if ck == 4 { lane = m.insns[ccall + 1].a as! i32; }
+    else if ck == 6 { lane = m.insns[cend].a as! i32; }
+    else if cend + 1 < ins_end {
+        let n1 = m.insns[cend + 1];
+        if (n1.opcode == 0x21 || n1.opcode == 0x22) && vs_is_v128_local(offsets, n1.a)
+            && !vs.local_forward[n1.a] && !vs_vlocal_below(vs, n1.a, vs.stack.len) {
+            il = vs_insn_live(vs, cend + 1);
+            tee = n1.opcode == 0x22;
+            pair = (il & IL_BB_ONLY) != 0 && (!tee || (cend + 2 < ins_end && m.insns[cend + 2].opcode == 0xFD1D));
+            if pair || vs.vlocal_reg[n1.a] >= 0 || vs.vcache_count > 0 { vloc = n1.a as i64; }
+        }
+    }
+    if lane > 1 { return -1; }
+
+    if vs.vpair_loc >= 0 {
+        if vloc == (vs.vpair_loc as i64) { vs_vpair_kill(vs); }
+        else if pair || !vs.vpair_bb_only { vs_vpair_materialize(a, vs, offsets); }
+    }
+    if pair { vs_vcache_kill(vs, vloc as! u32); }
+    if vs.stack.len > 0 { vs_detach_local(a, vs, offsets, tidx); }
+    vs_gpcache_kill_local(vs, tidx);
+    vs_bound_kill(vs, tidx);
+    let breg, bown = vs_vval_to_readonly(a, vs, offsets, lhs, true);
+    let bbit = vs_reg_bit(breg);
+    let add_c = (disp as i64) as! u64;
+    let lhs_ok = disp >= 0 && (lhs.local_idx as i64) < vs.bound_val.len && vs.bound_val[lhs.local_idx] >= 1
+        && ((g64 && add_c + sum <= MEM64_GUARD_TAIL) || vs.bound_val[lhs.local_idx] >= add_c + sum);
+    if !lhs_ok && !(g64 && vs_boff_guarded(vs, lhs.local_idx, add_c, sum))
+        && vs_boff_find(vs, lhs.local_idx, add_c) < (if g64 { 1 } else { sum }) {
+        var treg = breg;
+        if disp != 0 {
+            treg = vs_alloc_reg(a, vs, offsets, bbit);
+            x64_lea_disp(a, treg, breg, disp);
+        }
+        vs_emit_fast_bounds(a, vs, offsets, true, tag_off, 8, treg, bbit, ctx.traps.bounds);
+        if disp != 0 { vs_free_reg(vs, treg); }
+        vs_boff_record(vs, lhs.local_idx, add_c, sum);
+    }
+
+    // Every register move must precede the branch, which the stub resumes after.
+    var lo: i8 = -1;
+    var hi: i8 = -1;
+    var target_x: u8 = 0;
+    var kept = false; // breg became a result
+    if lane >= 0 || pair {
+        let first = if bown && vs.gp_cache[breg] < 0 { kept = true; breg }
+            else { vs_alloc_reg(a, vs, offsets, bbit) };
+        if pair {
+            lo = first as! i8;
+            hi = vs_alloc_reg(a, vs, offsets, bbit | vs_reg_bit(first)) as! i8;
+        } else if lane == 0 { lo = first as! i8; }
+        else { hi = first as! i8; }
+    } else if vloc >= 0 {
+        let txr = vs.vlocal_reg[vloc];
+        target_x = if txr >= 0 { txr as! u8 } else { vs_vcache_alloc(a, vs, offsets, vloc as! u32, (il & IL_BB_ONLY) != 0) };
+    }
+    var ret_mask: u32 = 0;
+    if lo >= 0 { ret_mask |= vs_reg_bit(lo as! u8); }
+    if hi >= 0 { ret_mask |= vs_reg_bit(hi as! u8); }
+
+    let cold_lbl = x64_new_label(a);
+    let resume_lbl = x64_new_label(a);
+    let astart = cs.call_args.len as! i32;
+    let c_fidx = m.insns[ccall].a as i64;
+    let c_fty = m.subtypes[m.functions[c_fidx - (m.imported_funcs as i64)]];
+    for p in cargs..ccall {
+        let ai = m.insns[p];
+        let wide = m.val_types[c_fty.start1 + p - cargs].kind != wtype::ValKind.I32;
+        if ai.opcode == 0x20 {
+            cs.call_args.push(ColdCallArg { wide_param: wide, mode: 3, is64: wide, reg: breg, disp: disp, .. });
+        } else if ai.opcode == 0x41 {
+            cs.call_args.push(ColdCallArg { wide_param: wide, mode: 1, is64: false, imm: ai.a as u64, .. });
+        } else {
+            cs.call_args.push(ColdCallArg { wide_param: wide, mode: 1, is64: wide, imm: ai.u64_val, .. });
+        }
+    }
+    var live = vs.live_mask | vs.vol_pinned_mask;
+    if vs.gp_cache_dirty {
+        for r in VS_SCRATCH_REGS { if vs.gp_cache[r] >= 0 { live |= vs_reg_bit(r); } }
+    }
+    let xskip: u32 = if target_x > 0 { vs_reg_bit(target_x) } else { 0 };
+    var vmask: u32 = vs.xmm_pinned_mask;
+    for i in 0..vs.vcache_count {
+        if vs.vcache_locals[i] >= 0 { vmask |= vs_reg_bit(vs.vcache_regs[i] as! u8); }
+    }
+    cs.calls.push(ColdCallStub {
+        cold_lbl: cold_lbl,
+        resume_lbl: resume_lbl,
+        fast_lbl: ctx.fast_lbls[c_fidx],
+        args_start: astart,
+        args_len: (ccall - cargs) as! u8,
+        ret_lo: lo,
+        ret_hi: hi,
+        ret_xmm: target_x as! i8,
+        live_below: live & ~ret_mask,
+        vcache_mask: (vmask & ~xskip) as! u16,
+    });
+    let tag_disp = ((disp as i64) + (tag_off as i64)) as! i32;
+    let val_disp = ((disp as i64) + (voff as i64)) as! i32;
+    x64_rex(a, true, 0, breg, R12);
+    a.code.push(0x83);
+    x64_modrm_sib_disp(a, 7, R12, breg, tag_disp);
+    a.code.push(0);
+    x64_jcc(a, CC_NE, cold_lbl);
+    if hi >= 0 { x64_load_idx64_d(a, hi as! u8, R12, breg, if ck == 4 { val_disp } else { val_disp + 8 }); }
+    if lo >= 0 { x64_load_idx64_d(a, lo as! u8, R12, breg, val_disp); }
+    if ret_mask == 0 { x64_movdqu_idx_d(a, target_x, R12, breg, val_disp); }
+    x64_bind(a, resume_lbl);
+    if bown && !kept { vs_free_reg(vs, breg); }
+
+    if lane >= 0 {
+        vs.stack.push(VVal { kind: VK_REG, reg: (if lo >= 0 { lo } else { hi }) as! u8, .. });
+        return cend + 1;
+    }
+    if pair {
+        vs.vpair_loc = vloc as! i32;
+        vs.vpair_bb_only = true;
+        vs.vpair_lo = VVal { kind: VK_REG, is64: true, reg: lo as! u8, .. };
+        vs.vpair_hi = VVal { kind: VK_REG, is64: true, reg: hi as! u8, .. };
+        if tee {
+            vs_emit_vpair_extract(a, vs, m, cend + 3, offsets, vloc as! u32, m.insns[cend + 2].a as! i32, false);
+            return cend + 3;
+        }
+        return cend + 2;
+    }
+    if vloc >= 0 {
+        if tee { vs.stack.push(VVal { kind: VK_VLOCAL, local_idx: vloc as! u32, .. }); }
+        return cend + 2;
+    }
+    vs.xmm_live_mask |= vs_reg_bit(0);
+    vs.stack.push(VVal { kind: VK_XMM, reg: 0, .. });
+    return cend + 1;
+}
+
 fn vs_step_alu_add_mem64(
     a: X64Asm&,
     vs: X64VState&,
     m: const wdec::Module&,
     ip: i64,
     ctx: const VsStepCtx&,
+    cs: ColdStubPool&?,
     lhs: const VVal&,
     rhs: const VVal&,
 ) -> bool, i64 {
@@ -14309,7 +14727,8 @@ fn vs_step_alu_add_mem64(
                 if loff <= 0x7FFFFFFF && loff + lw <= 0x7FFFFFFF {
                     let sum = loff + lw;
                     let g64_l = a.implicit_guards64 && loff <= MEM64_GUARD_TAIL && lw <= MEM64_GUARD_TAIL - loff;
-                    let had_boff = vs_boff_find(vs, lhs.local_idx, rhs.imm) >= (if g64_l { 1 } else { sum });
+                    let had_boff = (g64_l && vs_boff_guarded(vs, lhs.local_idx, rhs.imm, sum))
+                        || vs_boff_find(vs, lhs.local_idx, rhs.imm) >= (if g64_l { 1 } else { sum });
                     let eff = (rhs.imm as! i64) + (loff as i64);
                     let can_fold = eff >= -2147483648 && eff <= 2147483647;
                     let breg, bown = vs_vval_to_readonly(a, vs, offsets, lhs, true);
@@ -14390,7 +14809,8 @@ fn vs_step_alu_add_mem64(
                     let sum = loff + 16;
                     let cf_v128 = !(ip + 2 < ins_end && m.insns[ip + 2].opcode == 0xFD1D && m.insns[ip + 2].a == 0);
                     let g64_v = a.implicit_guards64 && cf_v128 && loff <= MEM64_GUARD_TAIL && 16 <= MEM64_GUARD_TAIL - loff;
-                    let had_boff = vs_boff_find(vs, lhs.local_idx, rhs.imm) >= (if g64_v { 1 } else { sum });
+                    let had_boff = (g64_v && vs_boff_guarded(vs, lhs.local_idx, rhs.imm, sum))
+                        || vs_boff_find(vs, lhs.local_idx, rhs.imm) >= (if g64_v { 1 } else { sum });
                     let eff = (rhs.imm as! i64) + (loff as i64);
                     let lane_disp = if ip + 2 < ins_end && m.insns[ip + 2].opcode == 0xFD1D {
                         8 * (m.insns[ip + 2].a as i64)
@@ -14466,6 +14886,10 @@ fn vs_step_alu_add_mem64(
                 let n2 = m.insns[ip + 2];
                 if n2.opcode == 0x29 && n2.b == 0 && n2.u64_val <= 0x7FFFFFFF && n2.u64_val + 8 <= 0x7FFFFFFF {
                     // `local.get param; i64.const C; i64.add; local.tee tmp; i64.load off` (slice header read!)
+                    if cs {
+                        let vnip = vs_try_view(a, vs, m, ip, ctx, cs, lhs, rhs.imm as! i32);
+                        if vnip >= 0 { return true, vnip; }
+                    }
                     let tidx = next.a;
                     let il_t = vs_insn_live(vs, ip + 1);
                     let dead_t = (il_t & IL_DEAD_DEF) != 0;
@@ -14474,7 +14898,7 @@ fn vs_step_alu_add_mem64(
                     let g64_t = a.implicit_guards64 && loff <= MEM64_GUARD_TAIL && 8 <= MEM64_GUARD_TAIL - loff;
                     let lhs_subsumes = lhs_bounded && ((g64_t && rhs.imm + sum <= MEM64_GUARD_TAIL)
                         || (rhs.imm + sum <= 0x7FFFFFFF && vs.bound_val[lhs.local_idx] >= rhs.imm + sum));
-                    let had_boff = lhs_subsumes || vs_boff_find(vs, lhs.local_idx, rhs.imm) >= (if g64_t { 1 } else { sum });
+                    let had_boff = lhs_subsumes || (g64_t && vs_boff_guarded(vs, lhs.local_idx, rhs.imm, sum)) || vs_boff_find(vs, lhs.local_idx, rhs.imm) >= (if g64_t { 1 } else { sum });
                     let breg, bown = vs_vval_to_readonly(a, vs, offsets, lhs, true);
                     if !dead_t {
                         if vs.stack.len > 0 { vs_detach_local(a, vs, offsets, tidx); }
@@ -14613,6 +15037,7 @@ fn vs_step_alu_other(
     lhs: const VVal&,
     rhs: const VVal&,
 ) -> bool, i64 {
+    let insns = m.insns[..];
     let ins_end = ctx.ins_end;
     let offsets = ctx.offsets;
     let rm = if rhs.kind == VK_REG { vs_reg_bit(rhs.reg) } else { 0 };
@@ -14628,10 +15053,10 @@ fn vs_step_alu_other(
                 let and_op: u16 = if w64 { 0x83 } else { 0x71 };
                 let or_op: u16 = if w64 { 0x84 } else { 0x72 };
                 let xor_op: u16 = if w64 { 0x85 } else { 0x73 };
-                let i1 = m.insns[ip + 1];
-                let i2 = m.insns[ip + 2];
-                let i3 = m.insns[ip + 3];
-                let i4 = m.insns[ip + 4];
+                let i1 = insns[ip + 1];
+                let i2 = insns[ip + 2];
+                let i3 = insns[ip + 3];
+                let i4 = insns[ip + 4];
                 var rot_adv: i64 = 0;
                 var c2_raw: u64 = 0;
                 if i1.opcode == 0x20 && i1.a == lhs.local_idx {
@@ -14640,14 +15065,14 @@ fn vs_step_alu_other(
                         if i3.opcode == want_op && (i4.opcode == or_op || i4.opcode == xor_op) {
                             rot_adv = 5;
                         } else if ip + 6 < ins_end && i3.opcode == const_op && i4.opcode == and_op
-                            && m.insns[ip + 5].opcode == want_op
-                            && (m.insns[ip + 6].opcode == or_op || m.insns[ip + 6].opcode == xor_op) {
+                            && insns[ip + 5].opcode == want_op
+                            && (insns[ip + 6].opcode == or_op || insns[ip + 6].opcode == xor_op) {
                             let mv = if w64 { i3.u64_val } else { i3.a as u64 };
                             if mv == mask_w { rot_adv = 7; }
                         }
                     } else if !w64 && i2.opcode == 0x42 && i3.opcode == 0xA7 && ip + 5 < ins_end {
                         c2_raw = i2.u64_val;
-                        if i4.opcode == want_op && (m.insns[ip + 5].opcode == or_op || m.insns[ip + 5].opcode == xor_op) {
+                        if i4.opcode == want_op && (insns[ip + 5].opcode == or_op || insns[ip + 5].opcode == xor_op) {
                             rot_adv = 6;
                         }
                     }
@@ -14683,7 +15108,7 @@ fn vs_step_alu_other(
                 let sh = vs_power_of_two(v);
                 // Fused `base + (idx * 2|4|8)` -> single-instruction `lea (%base, %idx, 2|4|8), %dst`!
                 if sh >= 1 && sh <= 3 && ip + 1 < ins_end
-                    && m.insns[ip + 1].opcode == (if w64 { 0x7C } else { 0x6A })
+                    && insns[ip + 1].opcode == (if w64 { 0x7C } else { 0x6A })
                     && vs.stack.len >= 1 && lhs.kind != VK_IMM && vs.stack[vs.stack.len - 1].kind != VK_IMM {
                     let base = vs.stack.pop();
                     let pr_s, plid_s, ptee_s = vs_peek_pinned_dest(vs, m, ip + 2, ins_end, offsets);
@@ -14800,10 +15225,10 @@ fn vs_step_alu_other(
                 // Fused `(x >>_s/u 48|32) cmp C` -> `cmp word/dword [rbp+disp+6|4], imm` or BMI2 `rorx + cmp r16/r32, imm`!
                 if w64 && (k == 11 || k == 12) && (sh == 48 || sh == 32)
                     && lhs.kind != VK_IMM && ip + 2 < ins_end
-                    && m.insns[ip + 1].opcode == 0x42 {
-                    let cop = m.insns[ip + 2].opcode;
+                    && insns[ip + 1].opcode == 0x42 {
+                    let cop = insns[ip + 2].opcode;
                     if cop >= 0x51 && cop <= 0x5A {
-                        let c = m.insns[ip + 1].u64_val;
+                        let c = insns[ip + 1].u64_val;
                         var sh_ok = false;
                         var sh_cc: u8 = ctx.cc_table[cop - 0x51];
                         if k == 11 {
@@ -14835,9 +15260,9 @@ fn vs_step_alu_other(
                 if w64 && ctx.memory64 && !ctx.spectre && !vs.in_hr && k == 10 && sh >= 1 && sh <= 3
                     && lhs.kind == VK_REG && lhs.ubound > 0 && lhs.reg != RSP && lhs.reg != R12 {
                     // Pattern A: `const_base` on stack; `(idx << sh); i64.add; load`
-                    if ip + 2 < ins_end && m.insns[ip + 1].opcode == 0x7C
+                    if ip + 2 < ins_end && insns[ip + 1].opcode == 0x7C
                         && vs.stack.len >= 1 && vs.stack[vs.stack.len - 1].kind == VK_IMM {
-                        let next = m.insns[ip + 2];
+                        let next = insns[ip + 2];
                         let nop = next.opcode;
                         if vs_is_gp_load(nop) && next.b == 0 && next.u64_val <= 0x7FFFFFFF {
                             let base_imm = vs.stack[vs.stack.len - 1].imm;
@@ -14849,7 +15274,7 @@ fn vs_step_alu_other(
                                 let max_end: u64 = eff_base + max_idx + lw;
                                 if max_end >= eff_base && (max_end <= vs.min_mem0_bytes || (a.implicit_guards64 && max_end <= MEM64_GUARD_TAIL)) {
                                     let _ = vs.stack.pop();
-                                    let fuse_sx = nop == 0x28 && ip + 3 < ins_end && m.insns[ip + 3].opcode == 0xAC;
+                                    let fuse_sx = nop == 0x28 && ip + 3 < ins_end && insns[ip + 3].opcode == 0xAC;
                                     let dst = vs_alloc_dst_or_reuse(a, vs, offsets, lhs.reg, true);
                                     vs_emit_gp_load_idx_d(a, nop, fuse_sx, dst, R12, lhs.reg, eff_base as! i32, sh);
                                     if lhs.reg != dst { vs_free_reg(vs, lhs.reg); }
@@ -14862,11 +15287,11 @@ fn vs_step_alu_other(
                         }
                     }
                     // Pattern B: `(idx << sh); i64.const base; i64.add; load`
-                    if ip + 3 < ins_end && m.insns[ip + 1].opcode == 0x42 && m.insns[ip + 2].opcode == 0x7C {
-                        let next = m.insns[ip + 3];
+                    if ip + 3 < ins_end && insns[ip + 1].opcode == 0x42 && insns[ip + 2].opcode == 0x7C {
+                        let next = insns[ip + 3];
                         let nop = next.opcode;
                         if vs_is_gp_load(nop) && next.b == 0 && next.u64_val <= 0x7FFFFFFF {
-                            let base_imm = m.insns[ip + 1].u64_val;
+                            let base_imm = insns[ip + 1].u64_val;
                             let lw = vs_scalar_load_width(nop);
                             let loff = next.u64_val;
                             if base_imm <= 0x7FFFFFFF && base_imm + loff <= 0x7FFFFFFF {
@@ -14874,7 +15299,7 @@ fn vs_step_alu_other(
                                 let max_idx: u64 = (lhs.ubound as u64) << (sh as u64);
                                 let max_end: u64 = eff_base + max_idx + lw;
                                 if max_end >= eff_base && (max_end <= vs.min_mem0_bytes || (a.implicit_guards64 && max_end <= MEM64_GUARD_TAIL)) {
-                                    let fuse_sx = nop == 0x28 && ip + 4 < ins_end && m.insns[ip + 4].opcode == 0xAC;
+                                    let fuse_sx = nop == 0x28 && ip + 4 < ins_end && insns[ip + 4].opcode == 0xAC;
                                     let dst = vs_alloc_dst_or_reuse(a, vs, offsets, lhs.reg, true);
                                     vs_emit_gp_load_idx_d(a, nop, fuse_sx, dst, R12, lhs.reg, eff_base as! i32, sh);
                                     if lhs.reg != dst { vs_free_reg(vs, lhs.reg); }
@@ -14887,11 +15312,11 @@ fn vs_step_alu_other(
                         }
                     }
                     // Pattern C: `gslack_base` on stack; `(idx << sh); i64.add; load` (implicit_guards64) -> `lea` + zero-check load!
-                    if a.implicit_guards64 && ip + 2 < ins_end && m.insns[ip + 1].opcode == 0x7C
+                    if a.implicit_guards64 && ip + 2 < ins_end && insns[ip + 1].opcode == 0x7C
                         && vs.stack.len >= 1 && vs.stack[vs.stack.len - 1].kind == VK_LOCAL {
                         let base_v = vs.stack[vs.stack.len - 1];
                         let bs = vs_gslack_get(vs, base_v.local_idx);
-                        let next = m.insns[ip + 2];
+                        let next = insns[ip + 2];
                         let nop = next.opcode;
                         if bs >= 0 && vs_is_gp_load(nop) && next.b == 0 && next.u64_val <= 0x7FFFFFFF {
                             let lw = vs_scalar_load_width(nop);
@@ -14900,7 +15325,7 @@ fn vs_step_alu_other(
                             if max_off <= MEM64_GUARD_TAIL {
                                 let _ = vs.stack.pop();
                                 let breg, bown = vs_vval_to_readonly(a, vs, offsets, base_v, true, vs_reg_bit(lhs.reg));
-                                let fuse_sx = nop == 0x28 && ip + 3 < ins_end && m.insns[ip + 3].opcode == 0xAC;
+                                let fuse_sx = nop == 0x28 && ip + 3 < ins_end && insns[ip + 3].opcode == 0xAC;
                                 let dst = vs_alloc_dst_or_reuse(a, vs, offsets, lhs.reg, true);
                                 x64_lea_sib_scale_w(a, true, dst, breg, lhs.reg, sh);
                                 vs_emit_gp_load_idx_d(a, nop, fuse_sx, dst, R12, dst, loff as! i32, 0);
@@ -14916,7 +15341,7 @@ fn vs_step_alu_other(
                 }
                 // Fused `base + (idx << 1|2|3)` -> single-instruction `lea (%base, %idx, 2|4|8), %dst`!
                 if k == 10 && sh >= 1 && sh <= 3 && ip + 1 < ins_end
-                    && m.insns[ip + 1].opcode == (if w64 { 0x7C } else { 0x6A })
+                    && insns[ip + 1].opcode == (if w64 { 0x7C } else { 0x6A })
                     && vs.stack.len >= 1 && lhs.kind != VK_IMM && vs.stack[vs.stack.len - 1].kind != VK_IMM {
                     let base = vs.stack.pop();
                     let pr_s, plid_s, ptee_s = vs_peek_pinned_dest(vs, m, ip + 2, ins_end, offsets);
@@ -15143,7 +15568,8 @@ fn vs_step_alu(
     ctx: const VsStepCtx&,
     cold_stubs: ColdStubPool&? = null,
 ) -> bool, i64 {
-    let op = m.insns[ip].opcode;
+    let insns = m.insns[..];
+    let op = insns[ip].opcode;
     let ins_end = ctx.ins_end;
     let offsets = ctx.offsets;
     let cs = cold_stubs;
@@ -15197,7 +15623,7 @@ fn vs_step_alu(
         if k == 7 && rhs.kind == VK_IMM && ip + 1 < ins_end {
             let want_mask: u64 = if w64 { 63 } else { 31 };
             let rbits = if w64 { rhs.imm } else { rhs.imm & 0xFFFFFFFF };
-            let nop = m.insns[ip + 1].opcode;
+            let nop = insns[ip + 1].opcode;
             if rbits == want_mask && ((w64 && nop >= 0x86 && nop <= 0x88) || (!w64 && nop >= 0x74 && nop <= 0x76)) {
                 vs.stack.push(lhs);
                 return true, ip + 1;
@@ -15206,7 +15632,7 @@ fn vs_step_alu(
 
 
     if (k == 7 || k == 8 || k == 9) && ip + 1 < ins_end {
-        let nop1 = m.insns[ip + 1].opcode;
+        let nop1 = insns[ip + 1].opcode;
         if (w64 && (nop1 == 0x50 || nop1 == 0x42))
             || (!w64 && (nop1 == 0x04 || nop1 == 0x05 || nop1 == 0x0B || nop1 == 0x0D
                 || nop1 == 0x21 || nop1 == 0x41 || nop1 == 0x45)) {
@@ -15219,9 +15645,9 @@ fn vs_step_alu(
         if (k == 0 || k == 1) && lhs.kind == VK_LOCAL
             && vs.local_reg[lhs.local_idx] >= 0 && rhs.kind == VK_IMM && (!w64 || vs_fits_i32(rhs.imm))
             && ip + 3 < ins_end {
-            let n1 = m.insns[ip + 1];
-            let n2 = m.insns[ip + 2];
-            let n3 = m.insns[ip + 3];
+            let n1 = insns[ip + 1];
+            let n2 = insns[ip + 2];
+            let n3 = insns[ip + 3];
             let k2_ok = if w64 { n2.opcode >= 0x83 && n2.opcode <= 0x85 } else { n2.opcode >= 0x71 && n2.opcode <= 0x73 };
             if k2_ok && (n3.opcode == 0x21 || n3.opcode == 0x22) && n3.a == lhs.local_idx
                 && (vs_insn_live(vs, ip + 3) & IL_DEAD_DEF) == 0
@@ -15252,8 +15678,8 @@ fn vs_step_alu(
         // In-place cached local update: local.get X; <rhs>; add/sub/and/or/xor; local.set/tee X
         if (k == 0 || k == 1 || k == 7 || k == 8 || k == 9) && lhs.kind == VK_LOCAL
             && vs.local_reg[lhs.local_idx] >= 0 && ip + 1 < ins_end
-            && (m.insns[ip + 1].opcode == 0x21 || m.insns[ip + 1].opcode == 0x22)
-            && m.insns[ip + 1].a == lhs.local_idx
+            && (insns[ip + 1].opcode == 0x21 || insns[ip + 1].opcode == 0x22)
+            && insns[ip + 1].a == lhs.local_idx
             && (vs_insn_live(vs, ip + 1) & IL_DEAD_DEF) == 0
             && !vs_local_below(vs, lhs.local_idx, vs.stack.len) {
             let dr = vs.local_reg[lhs.local_idx] as! u8;
@@ -15263,7 +15689,7 @@ fn vs_step_alu(
             } else {
                 vs_bound_kill(vs, lhs.local_idx);
             }
-            if m.insns[ip + 1].opcode == 0x22 { vs.stack.push(VVal { kind: VK_LOCAL, local_idx: lhs.local_idx, .. }); }
+            if insns[ip + 1].opcode == 0x22 { vs.stack.push(VVal { kind: VK_LOCAL, local_idx: lhs.local_idx, .. }); }
             return true, ip + 2;
         }
 
@@ -15271,7 +15697,7 @@ fn vs_step_alu(
         //   local.get X; i64.const C | reg/pinned_local; add/sub/and/or/xor; local.set X
         if (k == 0 || k == 1 || k == 7 || k == 8 || k == 9) && w64 && lhs.kind == VK_LOCAL
             && vs.local_reg[lhs.local_idx] < 0
-            && ip + 1 < ins_end && m.insns[ip + 1].opcode == 0x21 && m.insns[ip + 1].a == lhs.local_idx
+            && ip + 1 < ins_end && insns[ip + 1].opcode == 0x21 && insns[ip + 1].a == lhs.local_idx
             && !vs_local_below(vs, lhs.local_idx, vs.stack.len)
             && vs_gpcache_find(vs, lhs.local_idx, 0) < 0 {
             let il1 = vs_insn_live(vs, ip + 1);
@@ -15302,14 +15728,14 @@ fn vs_step_alu(
         // Commutative in-place update: <lhs>; local.get X; add/and/or/xor; local.set/tee X
         if (k == 0 || k == 7 || k == 8 || k == 9) && rhs.kind == VK_LOCAL
             && vs.local_reg[rhs.local_idx] >= 0 && ip + 1 < ins_end
-            && (m.insns[ip + 1].opcode == 0x21 || m.insns[ip + 1].opcode == 0x22)
-            && m.insns[ip + 1].a == rhs.local_idx
+            && (insns[ip + 1].opcode == 0x21 || insns[ip + 1].opcode == 0x22)
+            && insns[ip + 1].a == rhs.local_idx
             && (vs_insn_live(vs, ip + 1) & IL_DEAD_DEF) == 0
             && !vs_local_below(vs, rhs.local_idx, vs.stack.len) {
             let dr = vs.local_reg[rhs.local_idx] as! u8;
             vs_emit_alu_vval(a, vs, offsets, w64, k, dr, lhs);
             vs_bound_kill(vs, rhs.local_idx);
-            if m.insns[ip + 1].opcode == 0x22 { vs.stack.push(VVal { kind: VK_LOCAL, local_idx: rhs.local_idx, .. }); }
+            if insns[ip + 1].opcode == 0x22 { vs.stack.push(VVal { kind: VK_LOCAL, local_idx: rhs.local_idx, .. }); }
             return true, ip + 2;
         }
 
@@ -15317,22 +15743,22 @@ fn vs_step_alu(
     if op == 0x7C && ctx.memory64 && !ctx.spectre && !vs.in_hr && ip + 1 < ins_end
         && lhs.kind == VK_LOCAL && rhs.kind == VK_IMM && vs_fits_i32(rhs.imm)
         && (lhs.local_idx as i64) < vs.bound_val.len {
-        let nop1 = m.insns[ip + 1].opcode;
+        let nop1 = insns[ip + 1].opcode;
         if (nop1 >= 0x28 && nop1 <= 0x35) || nop1 == 0x20 || nop1 == 0x22
             || nop1 == 0x41 || nop1 == 0x42 || nop1 == 0xFD00 {
-            let ok_m64, nip_m64 = vs_step_alu_add_mem64(a, vs, m, ip, ctx, lhs, rhs);
+            let ok_m64, nip_m64 = vs_step_alu_add_mem64(a, vs, m, ip, ctx, cs, lhs, rhs);
             if ok_m64 { return true, nip_m64; }
         }
     }
         // Identity folding for `0 | x` / `x | 0`
         if k == 8 {
             if lhs.kind == VK_IMM && (if w64 { lhs.imm == 0 } else { (lhs.imm as! u32) == 0 })
-                && (w64 || (ip + 1 < ins_end && (m.insns[ip + 1].opcode == 0x04 || m.insns[ip + 1].opcode == 0x0D || m.insns[ip + 1].opcode == 0x72 || m.insns[ip + 1].opcode == 0x45))) {
+                && (w64 || (ip + 1 < ins_end && (insns[ip + 1].opcode == 0x04 || insns[ip + 1].opcode == 0x0D || insns[ip + 1].opcode == 0x72 || insns[ip + 1].opcode == 0x45))) {
                 vs.stack.push(rhs);
                 return true, ip + 1;
             }
             if rhs.kind == VK_IMM && (if w64 { rhs.imm == 0 } else { (rhs.imm as! u32) == 0 })
-                && (w64 || (ip + 1 < ins_end && (m.insns[ip + 1].opcode == 0x04 || m.insns[ip + 1].opcode == 0x0D || m.insns[ip + 1].opcode == 0x72 || m.insns[ip + 1].opcode == 0x45))) {
+                && (w64 || (ip + 1 < ins_end && (insns[ip + 1].opcode == 0x04 || insns[ip + 1].opcode == 0x0D || insns[ip + 1].opcode == 0x72 || insns[ip + 1].opcode == 0x45))) {
                 vs.stack.push(lhs);
                 return true, ip + 1;
             }
@@ -15426,14 +15852,14 @@ fn vs_step_alu(
                         return true, ip + 2;
                     }
                     // Fused `(a + b) >> sh -> pinned_local` (e.g. binary search midpoint `lea r11d, [rbx+r8]; shr r11d, 1`)
-                    if ip + 3 < ins_end && m.insns[ip + 1].opcode == (if w64 { 0x42 } else { 0x41 })
-                        && ((w64 && m.insns[ip + 2].opcode >= 0x86 && m.insns[ip + 2].opcode <= 0x88)
-                            || (!w64 && m.insns[ip + 2].opcode >= 0x74 && m.insns[ip + 2].opcode <= 0x76)) {
+                    if ip + 3 < ins_end && insns[ip + 1].opcode == (if w64 { 0x42 } else { 0x41 })
+                        && ((w64 && insns[ip + 2].opcode >= 0x86 && insns[ip + 2].opcode <= 0x88)
+                            || (!w64 && insns[ip + 2].opcode >= 0x74 && insns[ip + 2].opcode <= 0x76)) {
                         let pr_sh2, plid_sh2, ptee_sh2 = vs_peek_pinned_dest(vs, m, ip + 3, ins_end, offsets);
                         if pr_sh2 >= 0 {
                             let dr = pr_sh2 as! u8;
-                            let sop = m.insns[ip + 2].opcode;
-                            let sh2_raw = if w64 { m.insns[ip + 1].u64_val } else { m.insns[ip + 1].a as u64 };
+                            let sop = insns[ip + 2].opcode;
+                            let sh2_raw = if w64 { insns[ip + 1].u64_val } else { insns[ip + 1].a as u64 };
                             let sh2 = (sh2_raw & (if w64 { 63 } else { 31 })) as! u8;
                             let sub2: u8 = if sop == 0x74 || sop == 0x86 { 4 } else if sop == 0x75 || sop == 0x87 { 7 } else { 5 };
                             x64_lea_sib_w(a, w64, dr, lr, rr);
@@ -15520,19 +15946,20 @@ fn vs_step_eqz(
     ctx: const VsStepCtx&,
     cold_stubs: ColdStubPool&? = null,
 ) -> bool, i64 {
-    let op = m.insns[ip].opcode;
+    let insns = m.insns[..];
+    let op = insns[ip].opcode;
     let ins_end = ctx.ins_end;
     let offsets = ctx.offsets;
     let cs = cold_stubs;
         let w64 = op == 0x50;
         let lhs = vs_pop_raw(a, vs, offsets);
         var nip = ip + 1;
-        while nip + 1 < ins_end && m.insns[nip].opcode == 0x21 && vs.local_forward[m.insns[nip].a]
-            && m.insns[nip + 1].opcode == 0x20 && m.insns[nip + 1].a == m.insns[nip].a {
+        while nip + 1 < ins_end && insns[nip].opcode == 0x21 && vs.local_forward[insns[nip].a]
+            && insns[nip + 1].opcode == 0x20 && insns[nip + 1].a == insns[nip].a {
             nip += 2;
         }
         if nip < ins_end {
-            let next = m.insns[nip];
+            let next = insns[nip];
             var zfact_e = X64CmpFact {};
             var has_ze = false;
             if lhs.kind == VK_LOCAL {
@@ -15544,12 +15971,12 @@ fn vs_step_eqz(
                 let zfact_ne = vs_cmp_negate(zfact_e);
                 let zknown_ne: i32 = if has_ze && !vs.in_hr && !a.recording_layout { vs_cmp_query(vs, zfact_ne) } else { 0 };
                 var nip2 = nip + 1;
-                while nip2 + 1 < ins_end && m.insns[nip2].opcode == 0x21 && vs.local_forward[m.insns[nip2].a]
-                    && m.insns[nip2 + 1].opcode == 0x20 && m.insns[nip2 + 1].a == m.insns[nip2].a {
+                while nip2 + 1 < ins_end && insns[nip2].opcode == 0x21 && vs.local_forward[insns[nip2].a]
+                    && insns[nip2 + 1].opcode == 0x20 && insns[nip2 + 1].a == insns[nip2].a {
                     nip2 += 2;
                 }
                 if nip2 < ins_end {
-                    let n2 = m.insns[nip2];
+                    let n2 = insns[nip2];
                     if n2.opcode == 0x0D {
                         if zknown_ne < 0 { return true, nip2 + 1; }
                         vs_seal_block_dom(vs, blocks);
@@ -16105,6 +16532,7 @@ fn vs_step_fast_run(
     stop_hs: bool,
     stop_float_loop: bool,
 ) -> i64, bool {
+    let insns = m.insns[..];
     var ip = start_ip;
     let ins_end = ctx.ins_end;
     let offsets = ctx.offsets;
@@ -16114,18 +16542,18 @@ fn vs_step_fast_run(
     let has_const_locs = vs.local_is_const.len > 0;
     let check_sw = stop_sw && vs.sw_cand_ips.len > 0;
     while ip < ins_end {
-        let op = m.insns[ip].opcode;
+        let op = insns[ip].opcode;
         if op == 0x20 {
             if vs.stack.len == 0 {
                 if stop_hs { return ip, false; }
                 if stop_float_loop && blocks.len > 0 && blocks[blocks.len - 1].is_loop { return ip, false; }
                 if check_sw && a.cold_depth == 0 && ip + 5 < ins_end
-                    && m.insns[ip + 1].opcode == 0x41 && m.insns[ip + 2].opcode == 0x46
-                    && m.insns[ip + 3].opcode == 0x04 && vs_is_sw_cand(vs.sw_cand_ips, ip) {
+                    && insns[ip + 1].opcode == 0x41 && insns[ip + 2].opcode == 0x46
+                    && insns[ip + 3].opcode == 0x04 && vs_is_sw_cand(vs.sw_cand_ips, ip) {
                     return ip, false;
                 }
             }
-            let idx = m.insns[ip].a;
+            let idx = insns[ip].a;
             let idx_i = idx as i64;
             if idx_i + 1 < offsets_len && offsets[idx_i + 1] - offsets[idx_i] == 8
                 && (vs.local_reg[idx_i] >= 0 || !vs.gp_const_dirty) && (!has_const_locs || !vs.local_is_const[idx_i]) {
@@ -16138,11 +16566,11 @@ fn vs_step_fast_run(
                 }
             }
         } else if op == 0x41 || op == 0x43 {
-            vs.stack.push(VVal { kind: VK_IMM, is64: false, imm: m.insns[ip].a as u64, .. });
+            vs.stack.push(VVal { kind: VK_IMM, is64: false, imm: insns[ip].a as u64, .. });
             ip += 1;
             continue;
         } else if op == 0x42 || op == 0x44 {
-            vs.stack.push(VVal { kind: VK_IMM, is64: true, imm: m.insns[ip].u64_val, .. });
+            vs.stack.push(VVal { kind: VK_IMM, is64: true, imm: insns[ip].u64_val, .. });
             ip += 1;
             continue;
         } else if op == 0x03 {
@@ -16168,7 +16596,7 @@ fn vs_step_fast_run(
                 let h, nip = vs_step_calls(a, vs, m, ip, blocks, ctx, cold_stubs);
                 handled = h; next_ip = nip;
             } else if op == 0x1A {
-                x64_add_ri(a, true, RSP, if m.insns[ip].aux == 1 { 16 } else { 8 });
+                x64_add_ri(a, true, RSP, if insns[ip].aux == 1 { 16 } else { 8 });
                 handled = true; next_ip = ip + 1;
             } else {
                 let h, nip = vs_step_ctrl(a, vs, m, ip, blocks, ctx, cold_stubs);

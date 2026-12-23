@@ -692,6 +692,141 @@ def check_cold_call_args(aot: str, conf: str, tmp: Path) -> None:
     run([str(exe)])
 
 
+def check_tail_calls_and_views(aot: str, conf: str, tmp: Path) -> None:
+    """Tail calls keep callers' registers in serial and parallel builds; array views keep both layouts."""
+    live = range(1, 13)
+    sets = " ".join(f"(local.set {i} (i64.mul (local.get 0) (i64.const {i * 7 + 1})))" for i in live)
+    total = "(i64.const 0)"
+    for i in live:
+        total = f"(i64.add {total} (local.get {i}))"
+    want = sum(i * 7 + 1 for i in live)
+    # A view is lane 0 = data, lane 1 = length at P+16. A nonzero tag at P+40
+    # sends it through $slow instead. The site number selects the message there.
+    view = lambda p, c, site: f"""(if (result v128) (i64.eqz (i64.load offset=40
+        (local.tee $t (i64.add (local.get {p}) (i64.const {c})))))
+        (then (v128.load offset=16 (local.get $t)))
+        (else (call $slow (local.get $t) (i32.const {site}))))"""
+    reads, checks = [], []
+    for n, (c, site) in enumerate(((0, 1), (48, 2), (400, 3), (400, 40000), (70000, 5), (4096, 6))):
+        for kind, get in (("item", """(if (i64.ge_u (local.get $i) (i64x2.extract_lane 1 (local.tee $v VIEW)))
+                              (then (call $oob (i32.const 9)) (unreachable)))
+                              (i64.load (i64.add (i64x2.extract_lane 0 (local.get $v))
+                                                 (i64.shl (local.get $i) (i64.const 3))))"""),
+                          ("len", "(i64x2.extract_lane 1 VIEW)"), ("ptr", "(i64x2.extract_lane 0 VIEW)")):
+            name = f"${kind}{n}"
+            reads.append(f"""(func {name} (param $p i64) (param $i i64) (param $k i64) (result i64)
+                (local $t i64) (local $v v128)
+                (block (br_table 0 (i32.const 0)))
+                (i64.add (i64.mul (local.get $k) (local.get $p))
+                  (i64.add (local.get $i) {get.replace("VIEW", view("$p", c, site))
+                                            if kind != "item" else "(call $get" + str(n) + " (local.get $p) (local.get $i))"})))""")
+            if kind == "item":
+                reads.append(f"""(func $get{n} (param $p i64) (param $i i64) (result i64) (local $t i64) (local $v v128)
+                    {get.replace("VIEW", view("$p", c, site))})""")
+        for tag in (0, 1):
+            head = 131072 + 1024 * n
+            base = head - c
+            data = 8192 + 64 * n
+            checks.append(f"""(i64.store (i64.const {head + 40}) (i64.const {tag}))
+                (v128.store (i64.const {head + 16}) (v128.const i64x2 {data} 3))
+                (v128.store (i64.const {head + 64}) (v128.const i64x2 {data + 8} 2))
+                (i64.store (i64.const {data + 8}) (i64.const {100 + n}))
+                (i64.store (i64.const {data + 16}) (i64.const {200 + n}))""")
+            item = (200 if tag else 100) + n
+            for call, value in ((f"$item{n}", item), (f"$len{n}", 3 - tag), (f"$ptr{n}", data + 8 * tag)):
+                checks.append(f"""(if (i64.ne (call {call} (i64.const {base}) (i64.const 1) (i64.const 3))
+                    (i64.const {3 * base + 1 + value})) (then unreachable))""")
+    pad = " ".join(f"(func (param i64) (result i64) (i64.add (local.get 0) (i64.const {i})))" for i in range(20))
+    wasm = encode(conf, tmp, "tails", f"""(module
+      (import "goose" "write" (func $write (param i64 i32)))
+      (import "goose" "exit" (func $exit (param i32)))
+      (memory i64 4)
+      (data (i64.const 64) "ok\\n")
+      (func $slow (param $t i64) (param $site i32) (result v128) (local i64 i64 i64 i64)
+        (block (br_table 0 (i32.const 0)))
+        (if (i32.eqz (local.get $site)) (then unreachable))
+        (v128.load offset=64 (local.get $t)))
+      (func $oob (param i32) (call $exit (i32.add (local.get 0) (i32.const 30))))
+      {" ".join(reads)}
+      ;; The import may use any register once this frame is gone.
+      (func $say (param i64) (if (i64.ne (local.get 0) (i64.const 0))
+          (then (return_call $write (i64.const 64) (i32.const 3)))) (nop))
+      (func $even (param i64) (result i64) (if (result i64) (i64.eqz (local.get 0)) (then (i64.const 1))
+          (else (return_call $odd (i64.sub (local.get 0) (i64.const 1))))))
+      (func $odd (param i64) (result i64) (if (result i64) (i64.eqz (local.get 0)) (then (i64.const 0))
+          (else (return_call $even (i64.sub (local.get 0) (i64.const 1))))))
+      ;; Seven scalars have no register entry, so $narrow loses its own as well.
+      (func $wide (param i64 i64 i64 i64 i64 i64 i64) (result i64)
+          (if (result i64) (i64.eqz (local.get 0)) (then (local.get 6))
+            (else (return_call $narrow (i64.sub (local.get 0) (i64.const 1)) (i64.add (local.get 6) (i64.const 2))))))
+      (func $narrow (param i64 i64) (result i64)
+          (return_call $wide (local.get 0) (i64.const 1) (i64.const 2) (i64.const 3) (i64.const 4) (i64.const 5) (local.get 1)))
+      (func $calls_narrow (param i64) (result i64) (return_call $narrow (local.get 0) (i64.const 5)))
+      (func $live (param i64) (result i64) (local {"i64 " * 12})
+        {sets}
+        (call $say (local.get 0))
+        (local.set 1 (i64.add (local.get 1) (i64.sub (call $calls_narrow (i64.const 1000000)) (i64.const 2000005))))
+        (local.set 2 (i64.add (local.get 2) (i64.sub (call $even (i64.const 10000000)) (i64.const 1))))
+        {total})
+      {pad}
+      (func (export "_start")
+        {" ".join(checks)}
+        (if (i64.ne (call $live (i64.const 1)) (i64.const {want})) (then unreachable))
+        (drop (call $item0 (i64.const 131072) (i64.const 2) (i64.const 0)))
+        unreachable))""")
+    # A custom section takes the same module over the parallel threshold.
+    large = tmp / "tails-large.wasm"
+    large.write_bytes(wasm.read_bytes() + b"\0\x80\x80\x08" + bytes(131072))
+    sizes = {}
+    for src in (wasm, large):
+        for flags in ([], ["--jobs", "4"], ["--opt-size"], ["--baseline"], ["--guard-pages"], ["--spectre-mitigations"]):
+            exe = tmp / "tails.elf"
+            run([aot, str(src), "--backend", "x64", *flags, "-o", str(exe)])
+            res = run([str(exe)], expect=39)  # $oob: index 2 of the 2-item slow view
+            assert res.stdout == "ok\n", (src.name, flags, res.stdout)
+            sizes[src.name, *flags] = exe.stat().st_size
+
+    # The view's bounds check covers a base past the end of memory.
+    far = encode(conf, tmp, "view-far", """(module (memory i64 1)
+      (func $slow (param i64 i32) (result v128) (block (br_table 0 (i32.const 0))) (v128.const i64x2 0 0))
+      (func $f (param i64) (result i64) (local $t i64)
+        (block (br_table 0 (i32.const 0)))
+        (i64x2.extract_lane 1 (if (result v128) (i64.eqz (i64.load offset=40
+            (local.tee $t (i64.add (local.get 0) (i64.const 48)))))
+          (then (v128.load offset=16 (local.get $t)))
+          (else (call $slow (local.get $t) (i32.const 1))))))
+      (func (export "_start") (if (i64.ne (call $f (i64.const 65440)) (i64.const 0)) (then unreachable))
+        (drop (call $f (i64.const ADDR)))))""".replace("ADDR", "65441"))
+    for addr in (65441, 65488, 65536, 1 << 40, -48, -49):
+        text = (tmp / "view-far.wat").read_text().replace("i64.const 65441", f"i64.const {addr}")
+        src = encode(conf, tmp, "view-far-case", text)
+        for flags in ([], ["--opt-size"], ["--guard-pages"]):
+            exe = tmp / "far.elf"
+            run([aot, str(src), "--backend", "x64", *flags, "-o", str(exe)])
+            res = subprocess.run([str(exe)], capture_output=True, text=True, timeout=60)
+            # -48 wraps to address 0, which is in bounds.
+            assert (res.returncode == 0) == (addr == -48), (addr, flags, res)
+
+
+def check_large_library_limit(aot: str, conf: str, tmp: Path) -> None:
+    # A 1 TiB limit is only a reservation, so it must not be charged against RAM.
+    if Path("/proc/sys/vm/overcommit_memory").read_text().strip() == "2":
+        return
+    wasm = encode(conf, tmp, "limit", """(module (memory (export "memory") i64 2)
+        (func (export "f") (result i32) (i32.store (i64.const 100000) (i32.const 42)) (i32.load (i64.const 100000))))""")
+    for flags in ([], ["--guard-pages"]):
+        so = tmp / f"limit{len(flags)}.so"
+        run([aot, str(wasm), "--cdylib", *flags, "-o", str(so)])
+        lib = ctypes.CDLL(str(so))
+        lib.wtime_aot_new.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint64, ctypes.POINTER(ctypes.c_uint8)]
+        lib.wtime_aot_new.restype = ctypes.c_void_p
+        lib.wtime_aot_drop.argtypes = [ctypes.c_void_p]
+        trap = ctypes.c_uint8(0)
+        inst = lib.wtime_aot_new(None, None, 1 << 24, ctypes.byref(trap))
+        assert inst, (flags, trap.value)
+        lib.wtime_aot_drop(inst)
+
+
 def check_float_select(aot: str, conf: str, tmp: Path) -> None:
     funcs, checks = [], []
     for width, fmt, bits in (
@@ -2988,6 +3123,8 @@ def main() -> int:
         check_baseline_vreg(aot, conf, tmp)
         check_fused_if_locals(aot, conf, tmp)
         check_cold_call_args(aot, conf, tmp)
+        check_tail_calls_and_views(aot, conf, tmp)
+        check_large_library_limit(aot, conf, tmp)
         check_named_calls(aot, conf, tmp)
         check_shared_lookups(aot, conf, tmp)
         check_global_snapshots(aot, conf, tmp)
