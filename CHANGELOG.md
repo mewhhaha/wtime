@@ -4,6 +4,15 @@ All notable changes to `wtime` are documented in this file.
 
 ## Unreleased
 
+### Changed
+
+- Compile Wasm float-to-integer saturation and lane narrowing to single x86-64
+  instructions in the C backend. `i32x4.trunc_sat_f32x4_s/u` and the four
+  128-bit `narrow` operations use SSE4.1 where the target CPU has it, and scalar
+  `i32.trunc_sat_f32_s/u` only checks for NaN and range after converting. The
+  C compiler used to split these into separate lanes with branches
+  (`src/aot/templates/c_simd.in`).
+
 ## [0.18.40] - 2026-12-23
 
 ### Changed
