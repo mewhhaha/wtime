@@ -4,6 +4,13 @@ All notable changes to `wtime` are documented in this file.
 
 ## Unreleased
 
+### Changed
+
+- Stop returning out of an outer function in the store collector and the WASI
+  import tables. One such return makes `goosew` check for an unwind after every
+  call in the linked program and disables its scalar-replacement passes, which
+  cost Pen's embedded interpreter about 20 percent per frame.
+
 ## [0.18.39] - 2026-12-23
 
 ### Changed

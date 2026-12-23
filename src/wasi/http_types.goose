@@ -78,9 +78,10 @@ let HTTP_CLONE_OPTIONS: u32 = 253;
 fn add_http(l: wcomp::ComponentLinker&, ctx: Preview2&) -> wcomp::ComponentError {
     let g = wcomp::linker_instance(l, 0, "wasi:http/types@0.2.0");
     let handler = wcomp::linker_instance(l, 0, "wasi:http/outgoing-handler@0.2.0");
+    // The first failure is kept and stops later registrations.
+    var failed = wcomp::ComponentError {};
     fn resource(group: i64, name: const u8[:], rid: u32) {
-        let r = wcomp::linker_resource(l, group, name, rid);
-        if r.kind != wcomp::ComponentErrorKind.None { return r from add_http; }
+        if failed.kind == wcomp::ComponentErrorKind.None { failed = wcomp::linker_resource(l, group, name, rid); }
     }
     ctx.http.wait = wcomp::fresh_resource_type_id();
     resource(g, "pollable", ctx.pollable);
@@ -136,9 +137,9 @@ fn add_http(l: wcomp::ComponentLinker&, ctx: Preview2&) -> wcomp::ComponentError
     let trailers = unary_type(l, 0x6b, result_type(l, result_type(l, maybeFields, code), 0));
     let future = unary_type(l, 0x6b, result_type(l, result_type(l, own[HR_RESPONSE], code), 0));
     fn declare(group: i64, name: const u8[:], params: const i64[:], ty: i64, id: u32) {
+        if failed.kind != wcomp::ComponentErrorKind.None { return; }
         ctx.http.results[id-HTTP_ERR] = ty;
-        let e = wcomp::linker_func(l, group, name, params, ty, id);
-        if e.kind != wcomp::ComponentErrorKind.None { return e from add_http; }
+        failed = wcomp::linker_func(l, group, name, params, ty, id);
     }
     declare(g, "http-error-code", [ioerr], optErr, HTTP_ERR);
     declare(g, "[constructor]fields", unit, own[HR_FIELDS], HTTP_FIELDS);
@@ -192,7 +193,7 @@ fn add_http(l: wcomp::ComponentLinker&, ctx: Preview2&) -> wcomp::ComponentError
     declare(g, "[method]future-incoming-response.subscribe", [borrow[HR_FUTURE]], ctx.own_poll, HTTP_FUTURE_SUB);
     declare(g, "[method]future-incoming-response.get", [borrow[HR_FUTURE]], future, HTTP_FUTURE_GET);
     declare(handler, "handle", [own[HR_REQUEST], maybeOptions], started, HTTP_HANDLE);
-    return wcomp::ComponentError {};
+    return failed;
 }
 
 fn http_error_type(l: wcomp::ComponentLinker&, g: i64, text: i64, small: i64, duration: i64) -> i64 {
