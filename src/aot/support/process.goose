@@ -12,7 +12,6 @@ extern fn sys_close(fd: i64) -> i64;
 extern fn sys_random(data: u8[:], flags: i64) -> i64;
 extern fn sys_sleep(request: i64[2]&, remaining: i64[2]&) -> i64;
 extern fn sys_cwd(buf: u8[:]) -> i64;
-extern fn sys_readlink(name: u8[64]&, buf: u8[:]) -> i64;
 extern fn sys_openat2(fd: i64, path: u8[4096]&, how: i64[3]&, size: i64) -> i64;
 extern fn sys_unlinkat(fd: i64, name: u8[256]&, flags: i64) -> i64;
 extern fn sys_renameat(fd: i64, name: u8[256]&, dest: i64, new_name: u8[256]&) -> i64;
@@ -148,26 +147,6 @@ export fn gs_os_read_stdin(control: i64) {
     let _ = gs_os_read_stdin_max(control, 0x7fffffffffffffff);
 }
 
-// Resolve each granted directory through its pinned fd. Use its absolute
-// name only to choose the relative suffix for the kernel's openat2 call.
-fn descriptor_path(fd: i64, buf: u8[:]) -> i64 {
-    var link: u8[64] = [0; 64];
-    let prefix = "/proc/self/fd/";
-    for i in prefix.len { link[i] = prefix[i]; }
-    var v = fd;
-    var last = prefix.len;
-    while v >= 10 { v /= 10; last += 1; }
-    v = fd;
-    while last >= prefix.len {
-        link[last] = (48 + v % 10) as u8;
-        last -= 1;
-        v /= 10;
-    }
-    let n = sys_readlink(link, buf);
-    if n <= 0 || n >= buf.len { return -1; }
-    return n;
-}
-
 fn normalize(ptr: i64, len: i64, directory: bool, path: u8[4096]&) -> i64 {
     guest_check(ptr, len);
     if len <= 0 || len >= path.len { return -1; }
@@ -227,11 +206,8 @@ fn open_granted(path: const u8[4096]&, length: i64, flags: i64, mode: i64, paren
             for j in end - start { relative[j] = path[start + j]; }
             relative[end - start] = 0;
         }
-        for _ in 8 {
-            let opened = sys_openat2(fd, relative, how, 24);
-            if opened >= 0 { return opened; }
-            if opened != -11 { break; }
-        }
+        let opened = open_beneath(fd, relative, how);
+        if opened >= 0 { return opened; }
     }
     return -1;
 }
@@ -511,7 +487,7 @@ fn list_files(fd: i64, buf: i64, limit: i64) -> i64 {
             if n - pos < 20 { return -1; }
             let size = (data[pos + 16] as i64) + (data[pos + 17] as i64) * 256;
             if size < 20 || size > n - pos { return -1; }
-            let start = pos + 19;
+            let start = pos + DIRENT_NAME;
             pos += size;
             var end = start;
             var skip = false;

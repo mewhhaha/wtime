@@ -273,7 +273,33 @@ uses CPUID and OS vector state. These operations are private to the host.
 
 ### AOT options and entry points
 
-`wtime-aot MODULE -o FILE` emits an executable for the selected Linux build architecture. Supply a start section or an exported `_start`. Use `--backend x64` or `--backend aarch64` for an explicit target. Add `--cdylib` for [ABI 8](wtime-aot/x64-abi.md) library output. `--backend c` requires `--cdylib` and writes a source directory. Use `build` and `--cache` to compile and reuse the library.
+`wtime-aot MODULE -o FILE` emits an executable for the selected Linux build architecture, or for macOS when it runs on Apple silicon. Supply a start section or an exported `_start`. Use `--backend x64`, `--backend aarch64` or `--backend aarch64-macos` for an explicit target. Add `--cdylib` for [ABI 8](wtime-aot/x64-abi.md) library output. `--backend c` requires `--cdylib` and writes a source directory. Use `build` and `--cache` to compile and reuse the library.
+
+#### Executables for Apple silicon
+
+`--backend aarch64-macos` runs on every platform that ships `wtime-aot` and
+produces the same file on each. The [Mach-O writer](../src/aot/macho.goose)
+adds the ad-hoc signature that Apple silicon requires, so neither Xcode nor
+`codesign` is needed. The program needs macOS 12 or later. macOS quarantines
+downloaded files, so notarize a program before distributing it through a browser.
+
+```sh
+build/wtime-aot build/hello.wasm --backend aarch64-macos -o build/hello
+```
+
+Code generation is shared with Linux ARM64. A [host layer](../src/aot/macos_program.goose)
+turns each Linux system call into a libSystem call. Programs accept the same
+imports and options, including `--allow-files DIR` and `--allow-env NAME`.
+macOS lacks an equivalent of `RESOLVE_BENEATH` on its older releases. The
+[file helper](../src/aot/support/darwin_grants.goose) expands symbolic links
+itself and opens the result with `O_NOFOLLOW_ANY`, so links can't lead out of
+a granted directory. `--cdylib`, `--compress` and `--debug-info` are not
+available for this target. Use `--backend c --cdylib` for libraries.
+
+The [host service check](../scripts/check_standalone_host.py) runs one program
+and a set of traps natively on a Mac. It also accepts
+`--backend aarch64 --qemu qemu-aarch64` on Linux and expects the same output.
+QEMU must support `openat2`, as version 10 does.
 
 For numeric host imports such as Goosew memory64 buffers, use [typed x64 callbacks](wtime-aot/x64-abi.md#typed-host-callbacks-on-linux-x64) with `--backend x64 --cdylib --typed-callbacks`.
 

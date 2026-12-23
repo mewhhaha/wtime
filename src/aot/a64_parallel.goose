@@ -57,6 +57,7 @@ fn a64_aot_worker(slot: i64, total_slots: i64, input: const u8[:], tag: i64, out
     let compress = (tag & 4) != 0;
     let implicit_g32 = (tag & 8) != 0;
     let implicit_g64 = (tag & 16) != 0;
+    let macos = (tag & 32) != 0;
     let feats = wtype::features_all_phase3_core();
     let lims = wtype::limits_default();
     var m = wdec::Module {};
@@ -109,7 +110,7 @@ fn a64_aot_worker(slot: i64, total_slots: i64, input: const u8[:], tag: i64, out
     }
     let initial_work = state.type_work_left;
 
-    var local_a = A64Asm { implicit_guards32: implicit_g32, implicit_guards64: implicit_g64, compress: compress, streaming: true, .. };
+    var local_a = A64Asm { implicit_guards32: implicit_g32, implicit_guards64: implicit_g64, compress: compress, macos: macos, streaming: true, .. };
     if !library { local_a.extra_base = 8192; }
     if library { local_a.profile_base = 72; }
 
@@ -120,7 +121,9 @@ fn a64_aot_worker(slot: i64, total_slots: i64, input: const u8[:], tag: i64, out
     //   base_sym + 20:                     global_mem_trap
     //   base_sym + 21:                     copy_sym
     //   base_sym + 22:                     fill_sym
-    //   base_sym + 23 .. +23+ntypes-1:     dispatch[ty]
+    //   base_sym + 23 .. +25:              copy_mem0, fill_mem0, stack_chk
+    //   base_sym + 26 .. +26+ntypes-1:     dispatch[ty]
+    //   base_sym + 26+ntypes:              platform_call (macOS programs only)
     var func_lbls: i64[>..] = [];
     for _ in 0..total_funcs { func_lbls.push(a64_new_label(local_a)); }
     var fast_lbls: i64[>..] = [];
@@ -145,6 +148,7 @@ fn a64_aot_worker(slot: i64, total_slots: i64, input: const u8[:], tag: i64, out
     var stack_chk_sym = a64_new_label(local_a);
     var dispatch: i64[>..] = [];
     for _ in 0..m.subtypes.len { dispatch.push(a64_new_label(local_a)); }
+    if macos { local_a.platform_call = a64_new_label(local_a); }
 
     // Always emit traps via long `b.inv +8; b global_trap` (±128 MiB) so every
     // compiled body is self-contained and relocatable into canonical `0..nb-1`
@@ -337,6 +341,7 @@ fn try_compile_a64_parallel(
     process_lib: const u8[:],
     out: u8[>..]&,
     m_out: wdec::Module&,
+    platform: const u32[:] = [],
 ) -> bool, wtype::Error {
     if options.debug || options.spectre
         || options.generate != 0 || options.profile != 0 || raw.len < 65536 {
@@ -428,7 +433,8 @@ fn try_compile_a64_parallel(
         && m_out.memories.len > 0 && !m_out.memories[0].shared && m_out.memories[0].page_size_log2 == 16;
     let g32_bit: i64 = if can_guards && m_out.memories[0].index_type == wtype::IndexType.I32 { 8 } else { 0 };
     let g64_bit: i64 = if can_guards && m_out.memories[0].index_type == wtype::IndexType.I64 { 16 } else { 0 };
-    let tag = A64_JOB | g32_bit | g64_bit | (if options.cdylib { 1 } else { 0 }) | (if options.small { 2 } else { 0 }) | (if options.compress { 4 } else { 0 });
+    let tag = A64_JOB | g32_bit | g64_bit | (if options.cdylib { 1 } else { 0 }) | (if options.small { 2 } else { 0 }) | (if options.compress { 4 } else { 0 })
+        | (if options.macos { 32 } else { 0 });
     var workers: i64[>..] = [];
     var handle: i64 = -1;
     if lanes > 1 {
@@ -501,6 +507,6 @@ fn try_compile_a64_parallel(
     if !options.cdylib { check_entry(options, m_out); }
 
     var empty_pgo = Pgo { small: options.small, .. };
-    let ce = compile_aarch64_elf(m_out, options.cdylib, support, process_lib, empty_pgo, out, false, options.small, false, [], options.compress, &blobs);
+    let ce = compile_aarch64_elf(m_out, options.cdylib, support, process_lib, empty_pgo, out, false, options.small, false, platform, options.compress, &blobs, options.macos);
     return true, ce;
 }

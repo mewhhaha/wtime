@@ -1,0 +1,72 @@
+
+extern fn sys_fd_path(fd: i64, buf: u8[:]) -> i64;
+extern fn sys_readlinkat(fd: i64, name: u8[4096]&, buf: u8[:]) -> i64;
+
+let DIRENT_NAME: i64 = 21;
+
+// Resolve each granted directory through its pinned fd. Use its absolute
+// name only to choose the relative suffix for the confined lookup.
+fn descriptor_path(fd: i64, buf: u8[:]) -> i64 {
+    if buf.len < 4096 || sys_fd_path(fd, buf) < 0 { return -1; }
+    var n: i64 = 0;
+    while n < buf.len && buf[n] != 0 { n += 1; }
+    return if n == 0 || n == buf.len { -1 } else { n };
+}
+
+// Expand links relative to the grant, one component at a time. Reject
+// absolute targets and any ".." that would climb above the grant.
+fn expand_links(fd: i64, relative: u8[4096]&) -> bool {
+    var rest: u8[4096] = relative;
+    var link: u8[4096] = [0; 4096];
+    var size: i64 = 0;
+    var pos: i64 = 0;
+    var links: i64 = 0;
+    while true {
+        while rest[pos] == '/' { pos += 1; }
+        if rest[pos] == 0 { break; }
+        let start = pos;
+        while rest[pos] != '/' && rest[pos] != 0 { pos += 1; }
+        let len = pos - start;
+        if len == 1 && rest[start] == '.' { continue; }
+        if len == 2 && rest[start] == '.' && rest[start + 1] == '.' {
+            if size == 0 { return false; }
+            while size > 0 && relative[size - 1] != '/' { size -= 1; }
+            if size > 0 { size -= 1; }
+            continue;
+        }
+        let parent = size;
+        if size + len + 2 > relative.len { return false; }
+        if size > 0 { relative[size] = '/'; size += 1; }
+        for i in len { relative[size + i] = rest[start + i]; }
+        size += len;
+        relative[size] = 0;
+        let n = sys_readlinkat(fd, relative, link);
+        if n <= 0 { continue; }
+        links += 1;
+        if links > 40 || link[0] == '/' { return false; }
+        // Continue with the target followed by the unread components.
+        var end = pos;
+        while rest[end] != 0 { end += 1; }
+        let tail = end - pos;
+        if n + tail + 1 > link.len { return false; }
+        for i in tail + 1 { link[n + i] = rest[pos + i]; }
+        rest = link;
+        pos = 0;
+        size = parent;
+    }
+    if size == 0 { relative[0] = '.'; size = 1; }
+    relative[size] = 0;
+    return true;
+}
+
+// Darwin has no RESOLVE_BENEATH on every supported release. Every open
+// refuses links in any component, so a concurrent rename cannot redirect
+// an expanded name out of the grant. The caller already rejects "..".
+fn open_beneath(fd: i64, relative: u8[4096]&, how: i64[3]&) -> i64 {
+    for _ in 8 {
+        let opened = sys_openat2(fd, relative, how, 24);
+        if opened != -40 { return opened; }
+        if !expand_links(fd, relative) { return -1; }
+    }
+    return -1;
+}

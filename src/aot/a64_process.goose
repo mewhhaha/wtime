@@ -82,7 +82,8 @@ fn a64_options(a: A64Asm&) {
     a64_ldr64_uoff(a,10,25,0);
     a64_add_imm(a,true,11,25,16);
     a64_emit(a,0x8B0A0D60); // add x0,x11,x10,lsl #3
-    if a.platform_call >= 0 {
+    let tool = a.platform_call >= 0 && !a.macos;
+    if tool {
         // Private tool startup supplies envp or null after argv. Only the
         // direct Goose host requests the launcher's --allow-env '*' grant.
         let empty = a64_new_label(a);
@@ -100,7 +101,7 @@ fn a64_options(a: A64Asm&) {
     a64_str64_uoff(a,0,26,ARM_ENVP);
     a64_cmp(a,10,31,0,finish);
     a64_sub_imm(a,true,10,10,1);
-    if a.platform_call >= 0 { a64_b(a,finish); }
+    if tool { a64_b(a,finish); }
     a64_bind(a,again);
     a64_next_arg(a,finish);
     a64_option(a,"--",deny);
@@ -534,6 +535,7 @@ fn a64_primitive(a: A64Asm&, lib: const wdec::Module&, imp: wdec::ImportRec,
     else if name == "sys_utimensat" { a64_process_syscall(a,88,6); }
     else if name == "sys_linkat" { a64_process_syscall(a,37,10); }
     else if name == "sys_symlinkat" { a64_process_syscall(a,36,5); }
+    else if name == "sys_fd_path" && a.macos { a64_process_syscall(a,MAC_FD_PATH,2); }
     else if name == "sys_readlinkat" { a64_process_syscall(a,78,6); }
     else if name == "sys_fsync" { a64_syscall(a,82); }
     else if name == "sys_getdents" { a64_process_syscall(a,61,2); }
