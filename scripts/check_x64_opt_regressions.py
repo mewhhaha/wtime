@@ -3,6 +3,7 @@ import ctypes
 import math
 import os
 from pathlib import Path
+import random
 import shutil
 import struct
 import sys
@@ -891,6 +892,103 @@ def check_stdin_sizes(aot: str, conf: str, tmp: Path) -> None:
     for size in (0, 1, 24575, 24576, 24577, 50000):
         res = subprocess.run([str(exe)], input=data[:size], capture_output=True, timeout=60)
         assert res.returncode == 0 and res.stdout == data[:size], f"stdin of {size} bytes: {res.returncode} {len(res.stdout)}"
+
+
+def many_locals_module(seed: int) -> str:
+    """A random function with hundreds of i32 and f32 locals, and the result it must return."""
+    rng = random.Random(seed)
+    ints, floats = 700, 200
+    mask = 0xffffffff
+    # The end reads a fifth of the locals, so most values die in their block.
+    body = []
+    values = [0] * ints
+    reals = [0.0] * floats
+
+    def constant(value: int) -> str:
+        return f"(i32.const {value})"
+
+    def straight(count: int) -> list[str]:
+        out = []
+        near = [rng.randrange(ints) for _ in range(6)]
+        for _ in range(count):
+            a, b = rng.choice(near), rng.choice(near) if rng.random() < .7 else rng.randrange(ints)
+            to = rng.randrange(ints) if rng.random() < .5 else rng.choice(near)
+            name, fn = rng.choice([("add", lambda x, y: x + y), ("sub", lambda x, y: x - y),
+                                   ("mul", lambda x, y: x * y), ("xor", lambda x, y: x ^ y)])
+            how = rng.randrange(10)
+            if how == 0:
+                f, g = rng.randrange(floats), rng.randrange(floats)
+                k = rng.randrange(1, 99)
+                out.append(("real", f, g, k, f"(local.set {ints + f} (f32.add (f32.mul (local.get {ints + g}) "
+                            f"(f32.const 0.25)) (f32.convert_i32_u (i32.and (local.get {a}) (i32.const {k})))))", a))
+            elif how == 1:
+                # A bounds check that never fails, and one whose arm reads a local.
+                out.append(("none", f"(if (i32.gt_u (i32.and (local.get {a}) (i32.const 255)) (i32.const 255)) "
+                            "(then unreachable))"))
+                out.append(("none", f"(if (i32.gt_u (i32.and (local.get {b}) (i32.const 15)) (i32.const 15)) "
+                            f"(then (i32.store (i32.const 0) (local.get {to})) unreachable))"))
+            elif how == 2:
+                out.append(("none", "(memory.copy (i32.const 64) (i32.const 0) (i32.and (local.get "
+                            f"{a}) (i32.const 63)))"))
+            elif how == 3:
+                out.append(("int", to, a, b, lambda x, y: x * 3 + y,
+                            f"(local.set {to} (call $mix (local.get {a}) (local.get {b})))"))
+            else:
+                out.append(("int", to, a, b, fn, f"(local.set {to} (i32.{name} (local.get {a}) (local.get {b})))"))
+            near[rng.randrange(6)] = to
+        return out
+
+    def execute(steps: list) -> None:
+        for step in steps:
+            if step[0] == "int":
+                values[step[1]] = step[4](values[step[2]], values[step[3]]) & mask
+            elif step[0] == "real":
+                reals[step[1]] = struct.unpack("f", struct.pack("f", struct.unpack("f", struct.pack(
+                    "f", reals[step[2]] * .25))[0] + float(values[step[5]] & step[3])))[0]
+
+    def text(steps: list) -> str:
+        return " ".join(step[-1] if step[0] != "real" else step[4] for step in steps)
+
+    for l in range(0, ints, 3):
+        value = rng.getrandbits(32)
+        values[l] = value
+        body.append(f"(local.set {l} {constant(value)})")
+    for n in range(60):
+        first, second = straight(rng.randrange(2, 30)), straight(rng.randrange(2, 30))
+        cond = rng.randrange(ints)
+        kind = rng.randrange(3)
+        if kind == 0:
+            body.append(f"(if (i32.and (local.get {cond}) (i32.const 1)) (then {text(first)}) (else {text(second)}))")
+            execute(first if values[cond] & 1 else second)
+        elif kind == 1:
+            count, i = rng.randrange(1, 5), ints + floats
+            body.append(f"(local.set {i} (i32.const {count})) (loop $l{n} {text(first)} "
+                        f"(br_if $l{n} (local.tee {i} (i32.sub (local.get {i}) (i32.const 1)))) ) {text(second)}")
+            for _ in range(count):
+                execute(first)
+            execute(second)
+        else:
+            body.append(f"(block $b{n} {text(first)} (br_if $b{n} (i32.and (local.get {cond}) (i32.const 2))) {text(second)})")
+            execute(first)
+            if not values[cond] & 2:
+                execute(second)
+    checks = [f"(if (i32.ne (local.get {l}) {constant(values[l])}) (then unreachable))" for l in range(0, ints, 5)]
+    checks += [f"(if (i32.ne (i32.reinterpret_f32 (local.get {ints + l})) "
+               f"{constant(struct.unpack('<I', struct.pack('<f', reals[l]))[0])}) (then unreachable))" for l in range(0, floats, 4)]
+    return f"""(module (memory 1)
+        (func $mix (param i32 i32) (result i32) (local i32) (local.set 2 (i32.const 3))
+          (loop $l (local.set 1 (i32.add (local.get 1) (local.get 0)))
+            (br_if $l (local.tee 2 (i32.sub (local.get 2) (i32.const 1))))) (local.get 1))
+        (func (export "_start") (local {"i32 " * ints} {"f32 " * floats} i32) {" ".join(body)} {" ".join(checks)}))"""
+
+
+def check_many_locals(aot: str, conf: str, tmp: Path) -> None:
+    """More locals than one word of liveness holds, alive within a block and across blocks and loops."""
+    exe = tmp / "many_locals"
+    for seed in range(8):
+        wasm = encode(conf, tmp, f"many_locals_{seed}", many_locals_module(seed))
+        run([aot, str(wasm), "--backend", "x64", "-o", str(exe)])
+        run([str(exe)])
 
 
 def check_float_select(aot: str, conf: str, tmp: Path) -> None:
@@ -3183,6 +3281,7 @@ def main() -> int:
         check_ubound_sib_movzx_and_vpair(aot, conf, tmp)
         check_scalar_trunc(aot, conf, tmp)
         check_stdin_sizes(aot, conf, tmp)
+        check_many_locals(aot, conf, tmp)
         check_float_select(aot, conf, tmp)
         check_loop_pins(aot, conf, tmp)
         check_simd_constants(aot, conf, tmp)

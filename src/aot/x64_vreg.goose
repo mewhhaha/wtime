@@ -3338,6 +3338,18 @@ fn vs_clobbers(ins: const wdec::Instruction&, imports: u32, callee_saved: bool, 
         || (op >= 0x8D && op <= 0x90) || (op >= 0x9B && op <= 0x9E);
 }
 
+// The dataflow over at most this many locals needs one word per block.
+const BLOCK_LOCALS_ABOVE: i64 = 64;
+const FLOW_LOCALS: i64 = 4096;
+
+// What the backward scan of vs_live_blocks knows about one local.
+struct BlockLocal {
+    run: i32 = 0,        // the straight run of code with every access so far, or -1
+    vol: i32 = 0,        // volatile clobbers counted at the last access seen
+    r10: i32 = 0,
+    live: bool = false,  // read before the next write
+}
+
 root struct VsInitScratch {
     is_float_loc: bool[>..] = [],
     weights: i64[>..] = [],
@@ -3376,6 +3388,7 @@ root struct VsInitScratch {
     gp_r10_crosses: bool[>..] = [],
     u_slot: i32[>..] = [],
     u_list: u32[>..] = [],
+    block_locals: BlockLocal[>..] = [],
     loop_live_u: u64[>..] = [],
     loop_live1: u64[>..] = [],
     tc_u: u64[>..] = [],
@@ -3439,6 +3452,7 @@ fn vs_scratch_clear(sc: VsInitScratch&) {
     sc.gp_r10_crosses.clear();
     sc.u_slot.clear();
     sc.u_list.clear();
+    sc.block_locals.clear();
     sc.loop_live_u.clear();
     sc.loop_live1.clear();
     sc.tc_u.clear();
@@ -3574,6 +3588,101 @@ fn vs_clobbers_r10_rsi(ins: const wdec::Instruction&, isa: i32) -> bool {
     if op == 0xFC0A && ins.a == 0 && ins.b == 0 { return false; }
     if op == 0xFC0B && ins.a == 0 { return false; }
     return vs_clobbers_vol(ins, isa);
+}
+
+// Give locals that live inside one straight run of code their exact liveness.
+// They need no bit in the dataflow below, whose cost grows with the number of
+// locals and whose size is limited. Traps that never return do not end a run
+// unless their arm reads or writes a local.
+fn vs_live_blocks(vs: X64VState&, sc: VsInitScratch&, m: const wdec::Module&, body: wdec::FunctionBodyRec,
+    total_locs: i64, nparams: i64, offsets: const i32[:], need_gp_vol: bool, has_multi_mem: bool, isa: i32) {
+    let insns = m.insns[..];
+    let first = body.insns_start;
+    let body_end = first + body.insns_len;
+    let last = if body.insns_len > 0 && insns[body_end - 1].opcode == 0x0B { body_end - 2 } else { body_end - 1 };
+    sc.block_locals.resize(total_locs, BlockLocal { run: -1, .. });
+    for l in sc.u_list {
+        if (l as i64) >= nparams { sc.block_locals[l].run = 0; }
+    }
+    let has_pre_flags = vs.insn_liveness.len > 0;
+    vs.insn_liveness.resize(body.insns_len, 0);
+    // The first scan finds the locals, the second writes their flags.
+    for pass in 0..2 {
+        var run: i32 = 1;
+        var vol: i32 = 0;
+        var r10: i32 = 0;
+        var ec = sc.end_kinds.len;
+        var ip = last;
+        while ip >= first {
+            let op = insns[ip].opcode;
+            if op >= 0x20 && op <= 0x22 {
+                let rel = ip - first;
+                let idx = insns[ip].a as i64;
+                if idx < total_locs && sc.block_locals[idx].run >= 0
+                    && (!has_pre_flags || (vs.insn_liveness[rel] & (IL_NOOP_GLOBAL | IL_BLOCK_RES)) == 0) {
+                    let l = &sc.block_locals[idx];
+                    if pass == 0 {
+                        if l.run == 0 {
+                            l.run = run;
+                            l.vol = vol;
+                            l.r10 = r10;
+                        } else if l.run != run {
+                            l.run = -1;
+                        } else {
+                            if l.vol != vol { sc.gp_vol_crosses[idx] = need_gp_vol; }
+                            if l.r10 != r10 { sc.gp_r10_crosses[idx] = need_gp_vol; }
+                        }
+                    } else if op == 0x20 {
+                        vs.insn_liveness[rel] = if l.live { 0 } else { IL_LAST_USE };
+                    } else {
+                        vs.insn_liveness[rel] = if l.live { IL_BB_ONLY } else { IL_DEAD_DEF | IL_BB_ONLY };
+                    }
+                    l.live = op == 0x20;
+                }
+            } else if op < 0x20 {
+                let kind: u8 = if op == 0x0B && ec > 0 { sc.end_kinds[ec - 1] } else { 0 };
+                if op == 0x0B && ec > 0 { ec -= 1; }
+                if kind == 5 {
+                    var start = ip - 1;
+                    var plain = true;
+                    while insns[start].opcode != 0x04 {
+                        let inner = insns[start].opcode;
+                        if inner >= 0x20 && inner <= 0x22 || inner == 0x0B || inner == 0x05 { plain = false; }
+                        start -= 1;
+                    }
+                    if plain { ip = start - 1; continue; }
+                }
+                if op != 0x01 && op != 0x1A && op != 0x1B && op != 0x1C && (op != 0x02 || vs.save_heights) { run += 1; }
+            } else if op == 0xD5 || op == 0xD6 || op == 0xFB18 || op == 0xFB19 || op == 0xFB25 || op == 0xFB26
+                || (vs_op_may_clobber_xmm(op, isa) && vs_clobbers_xmm(insns[ip], isa)) {
+                run += 1;
+            } else if vs_op_may_clobber_vol(op, has_multi_mem) && vs_clobbers_vol(insns[ip], isa) {
+                vol += 1;
+                if vs_clobbers_r10_rsi(insns[ip], isa) { r10 += 1; }
+            }
+            ip -= 1;
+        }
+        if pass == 1 { break; }
+        var left: i64 = 0;
+        for k in 0..sc.u_list.len {
+            let i = sc.u_list[k];
+            let l = &sc.block_locals[i];
+            if l.run > 0 && !l.live {
+                vs.local_needs_zero[i] = false;
+                if vs_is_v128_local(offsets, i) { vs.v_bb_only[i] = true; }
+            } else {
+                if (i as i64) >= nparams {
+                    sc.gp_vol_crosses[i] = false;
+                    sc.gp_r10_crosses[i] = false;
+                }
+                l.run = -1;
+                sc.u_list[left] = i;
+                left += 1;
+            }
+            l.live = false;
+        }
+        sc.u_list.resize(left, 0);
+    }
 }
 
 // Specialized 2-word (65..128 locals) scalar-register backward liveness pass.
@@ -4916,12 +5025,15 @@ fn vs_init<ReserveXmm>(
                 sc.u_list.push(i as u32);
             }
         }
-        // Cap tracked locals at 256 (nw <= 4) on giant functions; omitted cold locals keep
+        if sc.u_list.len > BLOCK_LOCALS_ABOVE {
+            vs_live_blocks(vs, sc, m, body, total_locs, nparams, offsets, need_gp_vol, has_multi_mem, isa);
+        }
+        // Cap the tracked locals of giant functions; omitted cold locals keep
         // conservative defaults (needs_zero unchanged, crosses=true, insn_liveness=0).
         let has_xmm_clob = xmm_clobber_weight > 0;
-        if sc.u_list.len > 256 {
+        if sc.u_list.len > FLOW_LOCALS {
             vs_sort_sc_cands(sc, 0);
-            for k in 256..sc.u_list.len {
+            for k in FLOW_LOCALS..sc.u_list.len {
                 let ci = sc.u_list[k] as i64;
                 if has_xmm_clob { sc.v_crosses[ci] = true; }
                 if need_gp_vol {
@@ -4929,7 +5041,7 @@ fn vs_init<ReserveXmm>(
                     sc.gp_r10_crosses[ci] = true;
                 }
             }
-            sc.u_list.resize(256, 0);
+            sc.u_list.resize(FLOW_LOCALS, 0);
         }
         for k in 0..sc.u_list.len {
             sc.u_slot[sc.u_list[k]] = k as! i32;
@@ -5277,19 +5389,19 @@ fn vs_init<ReserveXmm>(
             let nw = (nu + 63) >> 6;
             var loop_live_in: u64[>..] = [];
             loop_live_in.resize(nloops * nw, 0);
-            var v_crosses_w: u64[4] = [0, 0, 0, 0];
-            var gp_vol_crosses_w: u64[4] = [0, 0, 0, 0];
-            var gp_r10_crosses_w: u64[4] = [0, 0, 0, 0];
-            var v_cf_live_w: u64[4] = [0, 0, 0, 0];
-            var live_w: u64[4] = [0, 0, 0, 0];
-            var cf_live_w: u64[4] = [0, 0, 0, 0];
-            var tmp_w: u64[4] = [0, 0, 0, 0];
-            var ol_live_w: u64[4] = [0, 0, 0, 0];
-            var ol_cf_live_w: u64[4] = [0, 0, 0, 0];
-            var ol_vcross_w: u64[4] = [0, 0, 0, 0];
-            var ol_gvol_w: u64[4] = [0, 0, 0, 0];
-            var ol_gr10_w: u64[4] = [0, 0, 0, 0];
-            var ol_vcfl_w: u64[4] = [0, 0, 0, 0];
+            var v_crosses_w: u64[>..] = []; v_crosses_w.resize(nw, 0);
+            var gp_vol_crosses_w: u64[>..] = []; gp_vol_crosses_w.resize(nw, 0);
+            var gp_r10_crosses_w: u64[>..] = []; gp_r10_crosses_w.resize(nw, 0);
+            var v_cf_live_w: u64[>..] = []; v_cf_live_w.resize(nw, 0);
+            var live_w: u64[>..] = []; live_w.resize(nw, 0);
+            var cf_live_w: u64[>..] = []; cf_live_w.resize(nw, 0);
+            var tmp_w: u64[>..] = []; tmp_w.resize(nw, 0);
+            var ol_live_w: u64[>..] = []; ol_live_w.resize(nw, 0);
+            var ol_cf_live_w: u64[>..] = []; ol_cf_live_w.resize(nw, 0);
+            var ol_vcross_w: u64[>..] = []; ol_vcross_w.resize(nw, 0);
+            var ol_gvol_w: u64[>..] = []; ol_gvol_w.resize(nw, 0);
+            var ol_gr10_w: u64[>..] = []; ol_gr10_w.resize(nw, 0);
+            var ol_vcfl_w: u64[>..] = []; ol_vcfl_w.resize(nw, 0);
             var tc_w: u64[>..] = [];
             var b_exit: u64[>..] = [];
             var b_cf_exit: u64[>..] = [];
