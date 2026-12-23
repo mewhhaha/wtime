@@ -4242,7 +4242,7 @@ fn x64_link_support(a: X64Asm&, bytes: const u8[:], traps: X64Traps, exit_lbl: i
         x64_mov_mr(a, true, R15, 0, RAX);
         x64_mov_mr(a, true, R15, 8, RAX);
         x64_mov_rm(a, true, RDX, RSP, SUPPORT_FRAME + 8); // saved guest context
-        for slot in [CLOCK_ORIGIN, TIMING_PATH, START_NS] {
+        for slot in [CLOCK_ORIGIN, TIMING_PATH, START_NS, HW_CAPS_SLOT] {
             x64_mov_rm(a, true, RAX, RDX, slot);
             x64_mov_mr(a, true, R15, slot, RAX);
         }
