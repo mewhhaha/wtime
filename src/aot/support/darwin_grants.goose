@@ -13,6 +13,12 @@ fn descriptor_path(fd: i64, buf: u8[:]) -> i64 {
     return if n == 0 || n == buf.len { -1 } else { n };
 }
 
+fn is_directory(fd: i64, relative: u8[4096]&) -> bool {
+    var how: i64[3] = [0x290000, 0, 8]; // O_PATH | O_DIRECTORY | O_CLOEXEC, RESOLVE_BENEATH
+    let dir = sys_openat2(fd, relative, how, 24);
+    return dir >= 0 && sys_close(dir) == 0;
+}
+
 // Expand links relative to the grant, one component at a time. Reject
 // absolute targets and any ".." that would climb above the grant. With
 // nofollow, also reject a link in the final component, as O_NOFOLLOW does.
@@ -42,7 +48,11 @@ fn expand_links(fd: i64, relative: u8[4096]&, nofollow: bool) -> bool {
         size += len;
         relative[size] = 0;
         let n = sys_readlinkat(fd, relative, link);
-        if n <= 0 { continue; }
+        if n <= 0 {
+            // A later "." or ".." must not hide a missing directory.
+            if rest[pos] == '/' && !is_directory(fd, relative) { return false; }
+            continue;
+        }
         if nofollow && rest[pos] == 0 { return false; }
         links += 1;
         if links > 40 || link[0] == '/' { return false; }

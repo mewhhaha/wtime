@@ -45,6 +45,10 @@ absolute: unreadable
 escape: unreadable
 write link no
 append link no
+write past file no
+past/three: unreadable
+absent/three: unreadable
+slash: unreadable
 escape write no
 escape dir no
 loop: unreadable
@@ -143,7 +147,8 @@ def check_program(root, exe, run):
     (root / "private").write_text("private")
     (root / "private").chmod(0)
     for link, target in {"alias": "dir", "chain": "alias/../hop", "hop": "one", "up": "many/../dir",
-                         "absolute": str(root / "one"), "escape": "../secret", "outside": "..", "loop": "loop"}.items():
+                         "absolute": str(root / "one"), "escape": "../secret", "outside": "..", "loop": "loop",
+                         "past": "one/..", "absent": "nothing/..", "slash": "one/"}.items():
         (root / link).symlink_to(target)
     data = bytes(range(256)) * 1171 + bytes(224)
     result = run(exe, "--allow-files", str(root), "--allow-env", "WT_ALLOWED", "--", "first", "--allow-files",

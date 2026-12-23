@@ -54,6 +54,10 @@ fn main() {
     show("escape");
     report("write link",write_file("hop","bad"));
     report("append link",append_file("chain","bad"));
+    report("write past file",write_file("past/three","bad"));
+    show("past/three");
+    show("absent/three");
+    show("slash");
     report("escape write",write_file("escape","bad"));
     report("escape dir",write_file("outside/new","bad"));
     show("loop");
