@@ -4,6 +4,8 @@ All notable changes to `wtime` are documented in this file.
 
 ## Unreleased
 
+## [0.18.41] - 2026-12-23
+
 ### Changed
 
 - Stop returning out of an outer function in the store collector and the WASI
