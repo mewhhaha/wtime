@@ -4,6 +4,29 @@ All notable changes to `wtime` are documented in this file.
 
 ## Unreleased
 
+## [0.18.39] - 2026-12-23
+
+### Changed
+
+- Improve x64 AOT register allocation, scalar float select lowering, VEX scalar
+  code generation, and SIMD constant/conversion folding (`#58`, `1dc044be`):
+  - Borrow idle GP pins across structured call-free loops with no escaping
+    branches, saving and restoring outer pin owners once around the loop
+    (`src/aot/x64_vreg.goose`, `src/aot/x64_codegen.goose`).
+  - Fuse strict ordered `f32`/`f64` compare + `select` (including dead
+    `local.tee` patterns) to IEEE-754 bit-exact `minss`/`maxss`/`minsd`/`maxsd`
+    and keep general scalar float `select` in XMM instead of bouncing through
+    GP registers and the stack (`src/aot/x64_vreg.goose`).
+  - Emit 128-bit VEX scalar float destinations when AVX is enabled (with
+    `vzeroupper` in wide helpers), deduplicate aligned `v128` rodata constants,
+    fold RIP-relative vector constant operands, remove redundant `pxor` in
+    lane-swapped zero shuffles, and extend capped `trunc_sat_f32x4 + min_u`
+    fusion to signed conversions (`0xFDF8`) while preserving exact NaN,
+    negative, and overflow semantics (`src/aot/x64_asm.goose`,
+    `src/aot/x64_vreg.goose`).
+  - Use implicit `memory32` guards in frameless guarded leaves without claiming
+    subsequent loads are safe (`src/aot/x64_frameless.goose`).
+
 ## [0.18.38] - 2026-12-23
 
 ### Changed
