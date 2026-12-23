@@ -267,7 +267,9 @@ fn run_aot_compile(
     }
     let feats = wtype::features_all_phase3_core();
     let lims = wtype::limits_default();
-    var m = wdec::Module {};
+    // Profiles count instructions of the original body, so keep it for them.
+    var m = wdec::Module { split_host_tail: backend == "x64" && !cdylib && !options.debug && !options.incremental
+        && options.generate == 0 && options.profile == 0, .. };
     let ed = wdec::decode_module(raw, feats, lims, m);
     if !wtype::err_is_ok(ed) {
         if tools { wbuild::cleanup(tools); }

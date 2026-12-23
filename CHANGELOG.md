@@ -4,6 +4,28 @@ All notable changes to `wtime` are documented in this file.
 
 ## Unreleased
 
+### Changed
+
+- Reduce x64 AOT compile time, output size and call overhead. On wtime-aot's own
+  Wasm the output is 8% smaller and runs 4 to 10% faster:
+  - Decode `return_call` of an import as `call` and `return` in native programs.
+    One such tail call, which goosew emits for `write` and `abort`, made every
+    function in the module spill its pinned registers around every call
+    (`src/decode/decoder.goose`, `src/validate/streaming.goose`).
+  - Compile modules with direct tail calls in parallel instead of starting over
+    on one thread (`src/aot/x64_parallel.goose`, `src/aot/x64_dce.goose`).
+  - Load the pointer and length of a Goose array view straight into registers,
+    move the slow layout out of line on memory64 again, and share one sequence
+    between slow calls with the same callee (`src/aot/x64_vreg.goose`).
+  - Share the end of cold panic stubs, and give the most used stack slots the
+    short displacements before saved registers (`src/aot/x64_vreg.goose`).
+
+### Fixed
+
+- Map library memories with `MAP_NORESERVE`. A memory limit above physical RAM
+  stopped `wtime_aot_new` with trap 12 under Linux's default overcommit setting
+  (`src/aot/x64_codegen.goose`).
+
 ## [0.18.39] - 2026-12-23
 
 ### Changed

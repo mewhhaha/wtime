@@ -58,6 +58,7 @@ root struct FastValCtx {
     needs_stack_restore: bool = false,
     has_deep_return: bool = false,
     saw_tail: bool = false,
+    saw_indirect_tail: bool = false, // return_call_indirect; saw_tail is set too
     saw_v128_poly: bool = false,
     stack_peak: i64 = 0,
     maximum_nesting: i64 = 1,
@@ -774,6 +775,7 @@ fn sv_validate_body(
     ctx.needs_stack_restore = false;
     ctx.has_deep_return = false;
     ctx.saw_tail = false;
+    ctx.saw_indirect_tail = false;
     ctx.saw_v128_poly = false;
     ctx.stack_peak = 0;
     ctx.maximum_nesting = 1;
@@ -1273,6 +1275,7 @@ fn sv_validate_body(
                 if op == 0x13 {
                     if !allow_tail { return SV_FALLBACK; }
                     ctx.saw_tail = true;
+                    ctx.saw_indirect_tail = true;
                 }
                 if pos >= end { return SV_FALLBACK; }
                 let b0 = bytes[pos]; pos += 1;
@@ -2397,6 +2400,7 @@ fn sv_validate_and_decode_body(
     ctx.needs_stack_restore = false;
     ctx.has_deep_return = false;
     ctx.saw_tail = false;
+    ctx.saw_indirect_tail = false;
     ctx.saw_v128_poly = false;
     ctx.stack_peak = 0;
     ctx.maximum_nesting = 1;
@@ -2869,10 +2873,7 @@ fn sv_validate_and_decode_body(
                 m.insns.push(wdec::Instruction { opcode: 0x0F, imm_kind: wdec::IMM_NONE, .. });
             },
             0x10, 0x12 => {
-                if op == 0x12 {
-                    if !allow_tail { return SV_FALLBACK; }
-                    ctx.saw_tail = true;
-                }
+                if op == 0x12 && !allow_tail { return SV_FALLBACK; }
                 if pos >= end { return SV_FALLBACK; }
                 let b0 = bytes[pos]; pos += 1;
                 var fidx: u32 = b0;
@@ -2913,12 +2914,19 @@ fn sv_validate_and_decode_body(
                         return SV_FALLBACK;
                     }
                 }
-                m.insns.push(wdec::Instruction { opcode: op, imm_kind: wdec::IMM_INDEX, a: fidx, .. });
+                if op == 0x12 && wdec::splits_host_tail(m, fidx) {
+                    m.insns.push(wdec::Instruction { opcode: 0x10, imm_kind: wdec::IMM_INDEX, a: fidx, .. });
+                    m.insns.push(wdec::Instruction { opcode: 0x0F, imm_kind: wdec::IMM_NONE, .. });
+                } else {
+                    if op == 0x12 { ctx.saw_tail = true; }
+                    m.insns.push(wdec::Instruction { opcode: op, imm_kind: wdec::IMM_INDEX, a: fidx, .. });
+                }
             },
             0x11, 0x13 => {
                 if op == 0x13 {
                     if !allow_tail { return SV_FALLBACK; }
                     ctx.saw_tail = true;
+                    ctx.saw_indirect_tail = true;
                 }
                 if pos >= end { return SV_FALLBACK; }
                 let b0 = bytes[pos]; pos += 1;

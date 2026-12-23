@@ -146,10 +146,13 @@ const DCE_OP_KIND: u8[256] = [
     6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6,
 ];
 
+struct TailEdge { from: i64, to: i64 }
+
 // Fast conservative raw-Wasm call/ref.func scanner for parallel compilation.
 // Returns false on any unknown/GC/exception opcode so caller marks all live.
+// `tails` collects the return_call edges between defined bodies.
 fn dce_scan_raw_body(raw: const u8[:], m: const wdec::Module&, bi: i64,
-                     live: u8[>..]&, work: i64[>..]&, saw_imp_ref: bool&) -> bool {
+                     live: u8[>..]&, work: i64[>..]&, saw_imp_ref: bool&, tails: TailEdge[>..]&) -> bool {
     let sp = m.bodies[bi].body_span;
     var p = sp.start;
     let end = sp.end;
@@ -230,6 +233,7 @@ fn dce_scan_raw_body(raw: const u8[:], m: const wdec::Module&, bi: i64,
             if op == 0xD2 && fidx < imp_funcs { saw_imp_ref = true; }
             if fidx >= imp_funcs {
                 let tbi = (fidx - imp_funcs) as i64;
+                if op == 0x12 { tails.push(TailEdge { from: bi, to: tbi }); }
                 if tbi < nbodies && live[tbi] == 0 {
                     live[tbi] = 1;
                     work.push(tbi);
@@ -516,13 +520,14 @@ fn x64_table0_immutable_raw(raw: const u8[:], m: const wdec::Module&) -> bool {
 
 // Compute reachable defined bodies (and whether any imported function is referenced via ref.func)
 // from raw Wasm bytes (for parallel mode). Must be called before m.insns is cleared.
-fn x64_compute_live_raw_imp(raw: const u8[:], m: const wdec::Module&, live: u8[>..]&, has_imp_ref: bool&) {
+// False means a body was not understood: everything is live and `tails` is incomplete.
+fn x64_compute_live_raw_imp(raw: const u8[:], m: const wdec::Module&, live: u8[>..]&, has_imp_ref: bool&, tails: TailEdge[>..]&) -> bool {
     live.clear();
     live.resize(m.bodies.len, 0);
     has_imp_ref = false;
     if m.bodies.len == 0 {
         if m.imported_funcs > 0 && m.imported_tables > 0 { has_imp_ref = true; }
-        return;
+        return true;
     }
     var work: i64[>..] = [];
     dce_seed_roots_imp(m, live, work, has_imp_ref);
@@ -530,17 +535,19 @@ fn x64_compute_live_raw_imp(raw: const u8[:], m: const wdec::Module&, live: u8[>
     while head < work.len {
         let bi = work[head];
         head += 1;
-        if !dce_scan_raw_body(raw, m, bi, live, work, has_imp_ref) {
+        if !dce_scan_raw_body(raw, m, bi, live, work, has_imp_ref, tails) {
             for i in 0..live.len { live[i] = 1; }
             if m.imported_funcs > 0 { has_imp_ref = true; }
-            return;
+            return false;
         }
     }
+    return true;
 }
 
 fn x64_compute_live_raw(raw: const u8[:], m: const wdec::Module&, live: u8[>..]&) {
     var unused = false;
-    x64_compute_live_raw_imp(raw, m, live, unused);
+    var tails: TailEdge[>..] = [];
+    let _ = x64_compute_live_raw_imp(raw, m, live, unused, tails);
 }
 
 // Compute canonical body index for identical live Wasm bodies from raw bytes (Wasm-level ICF).
