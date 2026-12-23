@@ -24,6 +24,12 @@ let R14: u8 = 14;
 let R15: u8 = 15;
 // Capability bits 0..1 share the library initialization word (bit 2).
 let HW_CAPS_SLOT: i32 = 48;
+// --function-map: fast-entry label of each wasm function, then the finished
+// "address index" lines.
+var x64_map_functions: bool = false;
+var x64_map_labels: i64[>..] = [];
+var x64_map_text: u8[>..] = [];
+var x64_trusted_memory: bool = false; // set from --unsafe-no-memory-checks before compilation
 let MEM64_GUARD_TAIL: u64 = 0x400000; // 4 MiB PROT_NONE tail for standalone memory64 guard-page BCE
 
 // Condition codes (0x80 + cc for jcc rel32, 0x90 + cc for setcc)
@@ -219,6 +225,9 @@ root struct X64Asm {
     native_program: bool = false,
     implicit_guards: bool = false,
     implicit_guards64: bool = false,
+    // --unsafe-no-memory-checks: memory64 accesses rely on the reservation
+    // faulting. An address past the reservation is not caught.
+    trusted64: bool = false,
     static_table0: bool = false,
     static_table0_slots: i32[>..] = [],
     free_r13_r14: bool = false,

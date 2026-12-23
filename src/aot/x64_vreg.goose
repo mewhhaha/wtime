@@ -7653,6 +7653,7 @@ fn vs_emit_cmp_vvals(a: X64Asm&, vs: X64VState&, offsets: const i32[:], w64: boo
 // Leaves `areg` unmodified so `[R12 + areg + offset]` can be emitted directly.
 fn vs_emit_fast_bounds(a: X64Asm&, vs: X64VState&, offsets: const i32[:],
     memory64: bool, offset: u64, width: u64, areg: u8, avoid_mask: u32, trap_lbl: i64, can_fault: bool = true) {
+    if a.trusted64 && memory64 { return; }
     let g64 = a.implicit_guards64 && can_fault && memory64 && offset <= MEM64_GUARD_TAIL && width <= MEM64_GUARD_TAIL - offset;
     let sum = if g64 { 1 as u64 } else { offset + width };
     if a.small && a.small_chk_base >= 0 && !vs.store_mode && !a.windows_abi && !a.exceptions && !a.native_gc {
@@ -7876,6 +7877,7 @@ fn vs_shift_ubound(k: u16, w64: bool, lhs: VVal, sh: u8) -> u32 {
 // or if a dominating check already proved headroom >= offset + width.
 fn vs_check_mem0_bounds(a: X64Asm&, vs: X64VState&, offsets: const i32[:],
     memory64: bool, offset: u64, width: u64, areg: u8, addr: VVal, avoid_mask: u32, trap_lbl: i64, can_fault: bool = true) {
+    if a.trusted64 && memory64 { return; }
     let sum = offset + width;
     if a.implicit_guards && can_fault && !memory64 && offset <= 0x7FFFFFFF && sum <= 0x7FFFFFFF { return; }
     let g64 = a.implicit_guards64 && can_fault && memory64 && offset <= MEM64_GUARD_TAIL && width <= MEM64_GUARD_TAIL - offset;
