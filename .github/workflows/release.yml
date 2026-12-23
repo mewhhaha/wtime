@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Tag to create and publish; must match RELEASE_TAG in ci.yml (e.g. v0.18.41)'
+        description: 'Tag to create and publish; must match RELEASE_TAG in ci.yml (e.g. v0.18.42)'
         required: true
         type: string
 

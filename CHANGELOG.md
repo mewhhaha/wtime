@@ -4,6 +4,8 @@ All notable changes to `wtime` are documented in this file.
 
 ## Unreleased
 
+## [0.18.42] - 2026-12-23
+
 ### Added
 
 - Add `--whole-program`, `--unsafe-no-memory-checks`, `--huge-pages` and
