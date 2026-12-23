@@ -130,19 +130,20 @@ export fn gs_os_read_line(control: i64) -> i32 {
 // Kept outside the call stack, because clearing it for every read would cost
 // more than the copy. On x64 it shares one 64 KiB page with that stack, and
 // the output helpers of the trusted tools need about 42 KiB of it.
-var stdin_chunk: u8[8192] = [0; 8192];
+// Reading a small file uses it too, for the same reason.
+var input_chunk: u8[8192] = [0; 8192];
 
 export fn gs_os_read_stdin_max(control: i64, maximum: i64) -> i32 {
     var total: i64 = 0;
     let limit = output_limit();
     while total < maximum {
-        let size = if maximum - total < stdin_chunk.len { maximum - total } else { stdin_chunk.len };
-        let n = sys_read(0, stdin_chunk[..size]);
+        let size = if maximum - total < input_chunk.len { maximum - total } else { input_chunk.len };
+        let n = sys_read(0, input_chunk[..size]);
         if n == -4 { continue; }
         if n <= 0 { break; }
         total += n;
         if total > limit { host_fail(); }
-        guest_append(control, stdin_chunk[..n]);
+        guest_append(control, input_chunk[..n]);
     }
     return if total > 0 { 1 } else { 0 };
 }
@@ -205,7 +206,6 @@ fn root_grant() -> i64 {
 
 // Static data is not cleared for each call, unlike a local array.
 var QUICK: u8[4096] = [0; 4096];
-var SMALL: u8[16384] = [0; 16384];
 
 // Opens an absolute path below a granted root directory in one call. Returns
 // -2 when the general case has to decide: normalize() accepts or refuses the
@@ -379,18 +379,18 @@ export fn gs_os_read_file(ptr: i64, len: i64, control: i64) -> i32 {
         append_buffer(control, 0, 0);
         return 1;
     }
-    if stat[6] <= SMALL.len && (stat[3] & 0xf000) == 0x8000 {
+    if stat[6] <= input_chunk.len && (stat[3] & 0xf000) == 0x8000 {
         // Most files fit in private memory, which costs no mapping.
         var pos: i64 = 0;
         while pos < stat[6] {
-            let n = sys_read(fd, SMALL[pos..stat[6]]);
+            let n = sys_read(fd, input_chunk[pos..stat[6]]);
             if n == -4 { continue; }
             if n < 0 { let _ = sys_close(fd); return 0; }
             if n == 0 { break; }
             pos += n;
         }
         let _ = sys_close(fd);
-        guest_append(control, SMALL[..pos]);
+        guest_append(control, input_chunk[..pos]);
         return 1;
     }
     let capacity = (stat[6] + 4096) & -4096;

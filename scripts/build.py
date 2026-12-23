@@ -36,8 +36,11 @@ _SUPPORT_CACHE: dict[tuple, bytes] = {}
 # The AOT compiler holds the guest and two independently decoded support
 # modules. goosew partitions address space among allocation regions. The
 # instruction array for the HTTP integration guest exceeds its 16 GiB build's
-# partition. Reserve 64 GiB virtually for the public and private AOT compilers.
-AOT_PAGES = "4194304"
+# partition. Reserve 64 GiB virtually for the public and private AOT compilers,
+# which is also the most that a standalone ARM64 program can have. The compiler
+# in the Linux x64 package reserves 256 GiB, for modules with larger functions.
+AOT_PAGES = "1048576"
+AOT_HOST_PAGES = "4194304"
 
 TARGETS = [
     ("wtime-cli", "src/wtime_cli.goose"),
@@ -869,7 +872,7 @@ def build_all(stage: Path) -> int:
             host_wasm = out_dir / f"{name}.host.wasm"
             if name == "wtime-aot":
                 build_goose(goosew, src, [*WASM_MEM64_FLAGS,
-                            "--wasm-max-pages", AOT_PAGES, "--cache-dir", str(cache_dir),
+                            "--wasm-max-pages", AOT_HOST_PAGES, "--cache-dir", str(cache_dir),
                             *WASM_OPT_FLAGS, args.opt, "-o", str(host_wasm)], parallel=True)
             else:
                 # goosew partitions this sparse address space into fixed regions.
