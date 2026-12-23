@@ -33,12 +33,39 @@ export fn number_integer() -> i64 {
     return (if negative { 0 - v } else { v }) as! i64;
 }
 
+// Read a letter in either case. The linker drops this module's data, so
+// compare single characters instead of string constants.
+fn expect_letter(letter: i32) {
+    if (read_byte() | 32) != letter { input_error(); }
+}
+
+fn end_of_token(c: i32) {
+    if c >= 0 && c != 32 && (c < 9 || c > 13) { input_error(); }
+}
+
 // Match standalone bench_input_f64: keep the first 18 digits, then scale
 // with individual binary64 operations. Stop when further scaling is inert.
+// `nan`, `inf` and `infinity` are accepted in either case, as in wtime-goose.
 export fn number_decimal() -> f64 {
     var c = first_byte();
     let negative = c == '-';
     if negative || c == '+' { c = read_byte(); }
+    let sign: u64 = if negative { 0x8000000000000000 } else { 0 };
+    if (c | 32) == 'n' {
+        expect_letter('a'); expect_letter('n');
+        end_of_token(read_byte());
+        return f64_of_bits(sign | 0x7ff8000000000000);
+    }
+    if (c | 32) == 'i' {
+        expect_letter('n'); expect_letter('f');
+        c = read_byte();
+        if (c | 32) == 'i' {
+            expect_letter('n'); expect_letter('i'); expect_letter('t'); expect_letter('y');
+            c = read_byte();
+        }
+        end_of_token(c);
+        return f64_of_bits(sign | 0x7ff0000000000000);
+    }
     var n: i64 = 0;
     var count: i64 = 0;
     var power: i64 = 0;

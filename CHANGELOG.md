@@ -38,6 +38,9 @@ All notable changes to `wtime` are documented in this file.
 
 - Keep all arguments of an x64 call that passes more vectors and floats than
   there are scratch registers. A later argument could overwrite an earlier one.
+- Accept `nan`, `inf` and `infinity` in `env.bench_input_f64` for x64 and ARM64
+  executables, as `wtime-goose` does. They stopped the program with
+  a host failure (`src/aot/support/numbers.goose`).
 
 ## [0.18.40] - 2026-12-23
 
