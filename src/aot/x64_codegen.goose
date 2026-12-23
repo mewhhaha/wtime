@@ -93,9 +93,11 @@ fn x64_scalar_bounds(a: X64Asm&, wide: bool, offset: u64, width: u64, trap: i64,
         return;
     }
     if a.implicit_guards64 && mem0 && wide && !spectre && offset <= MEM64_GUARD_TAIL && width <= MEM64_GUARD_TAIL - offset {
-        if a.free_r13_r14 { x64_alu_rm(a, true, 0x3B, RAX, R15, a.mem0_len_slot); }
-        else { x64_cmp_rr(a, true, RAX, R13); }
-        x64_jcc(a, CC_AE, trap);
+        if !a.trusted64 {
+            if a.free_r13_r14 { x64_alu_rm(a, true, 0x3B, RAX, R15, a.mem0_len_slot); }
+            else { x64_cmp_rr(a, true, RAX, R13); }
+            x64_jcc(a, CC_AE, trap);
+        }
         if offset != 0 {
             x64_add_ri(a, true, RAX, offset as! i32);
         }
@@ -117,6 +119,14 @@ fn x64_scalar_bounds(a: X64Asm&, wide: bool, offset: u64, width: u64, trap: i64,
     x64_jcc(a,CC_AE,trap);
     x64_alu_rr(a,true,0x19,R11,R11); // sbb r11, r11
     x64_and_rr(a,true,RAX,R11);
+}
+
+fn x64_map_record(functions: const i64[:], fast: const i64[:]) {
+    if !x64_map_functions { return; }
+    x64_map_labels.clear();
+    for label, index in functions {
+        x64_map_labels.push(if index < fast.len && fast[index] >= 0 { fast[index] } else { label });
+    }
 }
 
 fn x64_emit_trap_exit(a: X64Asm&, exit_lbl: i64) -> i64 {
@@ -4306,6 +4316,7 @@ fn x64_merge_parallel_chunks(
             fast_lbls[fidx] = x64_new_label(a);
         }
     }
+    x64_map_record(func_lbls, fast_lbls);
     let memcpy_lbl: i64 = if m.memories.len > 0 { x64_new_label(a) } else { -1 };
     let mem_grow_lbl: i64 = if m.memories.len > 0 { x64_new_label(a) } else { -1 };
     let memset_lbl: i64 = if m.memories.len > 0 { x64_new_label(a) } else { -1 };
@@ -4561,6 +4572,7 @@ fn compile_x64_emit_opt_bodies(
     let allow_fast_tail = !cdylib && !spectre && pgo == null && !a.recording_layout && !a.splitting && !a.outlining && !has_imp_ref;
     var fast_lbls: i64[>..] = [];
     vs_prepare_fast_abi(a, m, fast_lbls, stack_trap >= 0, allow_fast_tail);
+    x64_map_record(func_lbls, fast_lbls);
     var all_cold_stubs = ColdStubPool {
         allow_traps: !library && !a.exceptions,
         traps_unreachable: traps.unreachable,
@@ -4597,18 +4609,6 @@ fn compile_x64_emit_opt_bodies(
             return e;
         }
     }
-    if use_icf {
-        for bi in 0..m.bodies.len {
-            if live_funcs[bi] != 0 && canon[bi] != (bi as i32) {
-                let fidx = (m.imported_funcs as i64) + bi;
-                let cfidx = (m.imported_funcs as i64) + (canon[bi] as i64);
-                a.labels[func_lbls[fidx]] = a.labels[func_lbls[cfidx]];
-                if fast_lbls[fidx] >= 0 && fast_lbls[cfidx] >= 0 {
-                    a.labels[fast_lbls[fidx]] = a.labels[fast_lbls[cfidx]];
-                }
-            }
-        }
-    }
     for flbl, ty in all_cold_stubs.fast_dispatch {
         if flbl >= 0 {
             x64_bind(a, flbl);
@@ -4641,6 +4641,20 @@ fn compile_x64_emit_opt_bodies(
         vs_emit_cold_stubs(a, all_cold_stubs);
     }
     x64_flush_cold(a);
+    // Entry adapters can live in the cold section. Their labels are final only
+    // after the flush, so share them between identical bodies here.
+    if use_icf {
+        for bi in 0..m.bodies.len {
+            if live_funcs[bi] != 0 && canon[bi] != (bi as i32) {
+                let fidx = (m.imported_funcs as i64) + bi;
+                let cfidx = (m.imported_funcs as i64) + (canon[bi] as i64);
+                a.labels[func_lbls[fidx]] = a.labels[func_lbls[cfidx]];
+                if fast_lbls[fidx] >= 0 && fast_lbls[cfidx] >= 0 {
+                    a.labels[fast_lbls[fidx]] = a.labels[fast_lbls[cfidx]];
+                }
+            }
+        }
+    }
     a.cold_outlining = saved_cold_out;
     return wtype::err_ok();
 }
@@ -4727,6 +4741,7 @@ fn compile_x64_emit_all(
     }
     a.implicit_guards = implicit_guards;
     a.implicit_guards64 = implicit_guards64;
+    a.trusted64 = implicit_guards64 && x64_trusted_memory;
     let grow_guards = (guards || lazy_sparse || implicit_guards || implicit_guards64) && !precommit_host;
     let host_tail = vs_has_host_tail(m);
     var has_pgo_rec = false;
@@ -5158,7 +5173,9 @@ fn compile_x64_emit_all(
     if !wtype::err_is_ok(te) { return te; }
 
     let guard_window = x64_init_memory(a, m, guards, trap_lbl, sparse_host);
-    if a.implicit_guards || a.implicit_guards64 { x64_install_guard_sigsegv(a, trap_lbl, guard_window); }
+    // Without checks a wild address can miss the reservation. Report any fault.
+    let fault_window: u64 = if a.trusted64 { 0xffffffffffffffff } else { guard_window };
+    if a.implicit_guards || a.implicit_guards64 { x64_install_guard_sigsegv(a, trap_lbl, fault_window); }
     if a.snapshot_restore >= 0 {
         // An image replaces everything that initialization and _start up to
         // the wt_snapshot call would do.
@@ -5248,6 +5265,12 @@ fn compile_x64_emit_all(
         a.fixups[a.tls_table].label = (align_up(a.rodata.len as u64,4096) as i64)+(if a.signal_state { 4096 } else { 0 });
     }
     x64_patch_fixups_pic(a, code_vaddr, ro_vaddr, state);
+    for label, function in x64_map_labels {
+        if label >= 0 && a.labels[label] >= 0 {
+            wtype::append_hex_padded(x64_map_text, code_vaddr + (a.labels[label] as u64), 16);
+            format(x64_map_text, " ", function, "\n");
+        }
+    }
     if dg_st {
         let _ = emit_static_elf64(EM_X86_64, a.code, a.rodata, a.labels[entry_lbl] as u64, out,dg_st.defs,frame,pack,
             state_sz,a.tls_table >= 0,flat_tool);

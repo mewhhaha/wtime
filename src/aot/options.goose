@@ -8,7 +8,7 @@ import decode.module;
 import aot.library;
 
 let AOT_USAGE: const u8[:] =
-    "usage: wtime-aot module.wasm -o out [--cdylib [--typed-callbacks]] [--backend x64|aarch64|c] [--baseline] [--guard-pages] [--spectre-mitigations] [--opt-size] [--compress] [--debug-info] [--pgo-gen PATH | --pgo-use PATH] [--c-opt auto|O2|O1|O0] [--target-cpu NAME] [--jobs N] [--time-limit SECONDS]\n       wtime-aot build module.wasm --cache DIR [--jobs N] [--time-limit SECONDS] [--target-cpu NAME] [--cdylib [--typed-callbacks]] [--backend x64|aarch64|c] [--baseline [--incremental]] [--guard-pages] [--spectre-mitigations] [--pgo-gen PATH | --pgo-use PATH] [--c-opt auto|O2|O1|O0]\n";
+    "usage: wtime-aot module.wasm -o out [--cdylib [--typed-callbacks]] [--backend x64|aarch64|c] [--baseline] [--guard-pages] [--spectre-mitigations] [--opt-size] [--compress] [--unsafe-no-memory-checks] [--function-map] [--debug-info] [--pgo-gen PATH | --pgo-use PATH] [--c-opt auto|O2|O1|O0] [--target-cpu NAME] [--jobs N] [--time-limit SECONDS]\n       wtime-aot build module.wasm --cache DIR [--jobs N] [--time-limit SECONDS] [--target-cpu NAME] [--cdylib [--typed-callbacks]] [--backend x64|aarch64|c] [--baseline [--incremental]] [--guard-pages] [--spectre-mitigations] [--pgo-gen PATH | --pgo-use PATH] [--c-opt auto|O2|O1|O0]\n";
 let BUILD_USAGE: const u8[:] =
     "usage: wtime-aot build module.wasm --cache DIR [--jobs N] [--time-limit SECONDS] [--target-cpu NAME] [--cdylib [--typed-callbacks]] [--backend x64|aarch64|c] [--baseline [--incremental]] [--guard-pages] [--spectre-mitigations] [--pgo-gen PATH | --pgo-use PATH] [--c-opt auto|O2|O1|O0]\n";
 
@@ -36,6 +36,9 @@ root struct Options {
     debug: bool = false,
     small: bool = false,
     compress: bool = false,
+    trusted_memory: bool = false,
+    function_map: bool = false,
+    whole_program: bool = false,
     c_opt: u8 = 0,
 }
 
@@ -118,6 +121,9 @@ fn parse_options(argv: u8[:][:], start: i64, o: Options&, default_backend: const
         if a=="--spectre-mitigations" { o.spectre=true; continue; }
         if !build && a=="--debug-info" { o.debug=true; continue; }
         if !build && a=="--compress" { o.compress=true; continue; }
+        if !build && a=="--unsafe-no-memory-checks" { o.trusted_memory=true; continue; }
+        if !build && a=="--function-map" { o.function_map=true; continue; }
+        if !build && a=="--whole-program" { o.whole_program=true; continue; }
         if !build && a=="--opt-size" { o.small=true; continue; }
         if build && a=="--incremental" { o.incremental=true; continue; }
         if o.input==0 && (a.len==0 || a[0]!='-') { o.input=i-1; continue; }
@@ -216,6 +222,12 @@ fn check_target(o: const Options&) {
     if o.baseline && o.backend!="x64" { option_error(false,2,"--baseline requires --backend x64"); }
     if o.compress && ((o.backend!="x64" && o.backend!="aarch64") || o.cdylib || o.debug || o.generate!=0 || o.profile!=0) {
         option_error(false,2,"--compress requires standalone x64 or aarch64 output without debug info or PGO");
+    }
+    if o.trusted_memory && (o.backend!="x64" || o.cdylib || o.spectre) {
+        option_error(false,2,"--unsafe-no-memory-checks requires standalone --backend x64 output without Spectre mitigations");
+    }
+    if o.function_map && (o.backend!="x64" || o.cdylib || o.compress) {
+        option_error(false,2,"--function-map requires uncompressed standalone --backend x64 output");
     }
     if o.small && o.backend!="x64" && o.backend!="aarch64" {
         option_error(false,2,"--opt-size is only supported with --backend x64 or --backend aarch64");
