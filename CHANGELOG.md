@@ -4,6 +4,8 @@ All notable changes to `wtime` are documented in this file.
 
 ## Unreleased
 
+## [0.18.42] - 2026-12-23
+
 ### Added
 
 - Experimental: build native executables for Apple silicon with `wtime-aot --backend aarch64-macos`,
