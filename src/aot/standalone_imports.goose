@@ -6,6 +6,7 @@ import decode.module;
 import aot.options;
 import aot.x64_codegen;
 import aot.x64_process;
+import aot.host_module;
 import aot.number_imports;
 
 fn host_integer(kind: wtype::ValKind) -> bool {
@@ -97,15 +98,30 @@ fn standalone_signature(m: const wdec::Module&, imp: wdec::ImportRec) -> bool {
     return name == "system" && n <= 2;
 }
 
+fn host_declares(m: const wdec::Module&, imp: wdec::ImportRec) -> bool {
+    var lib = wdec::Module {};
+    let features = wtype::features_all_phase3_core();
+    let limits = wtype::limits_default();
+    let decoded = wdec::decode_module(HOST_MODULE,features,limits,lib);
+    if !wtype::err_is_ok(decoded) { return false; }
+    for ex in lib.exports {
+        if ex.kind == wtype::ExternalKind.Func && wdec::mod_slice(lib,ex.name) == wdec::mod_slice(m,imp.name_span) {
+            return host_types_match(m,imp,lib,ex.index);
+        }
+    }
+    return false;
+}
+
 fn check_standalone_imports(o: const Options&, m: const wdec::Module&, support: const u8[:]) {
     var private_linker = false;
     for imp in m.imports {
         if standalone_signature(m,imp) { continue; }
         let group = wdec::mod_slice(m,imp.module_span);
         let name = wdec::mod_slice(m,imp.name_span);
-        if group == "env" && host_import(name) { continue; }
+        let hosted = group == "env" && host_import(name);
+        if hosted && host_declares(m,imp) { continue; }
         // Only the build-time linker includes the runner's additional imports.
-        if group == "env" && process_import(name) {
+        if group == "env" && !hosted && process_import(name) {
             if !private_linker { private_linker = supports_memory_workers(support); }
             if private_linker { continue; }
         }
@@ -116,7 +132,7 @@ fn check_standalone_imports(o: const Options&, m: const wdec::Module&, support: 
         option_quote(msg,name);
         msg.append(" (");
         signature_text(msg,m,m.subtypes[imp.type_idx]);
-        msg.append(") is not supported");
+        msg.append(if hosted { ") differs from the --host module's function" } else { ") is not supported" });
         option_error(o.build,4,msg);
     }
 }

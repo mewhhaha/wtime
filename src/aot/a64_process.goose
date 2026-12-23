@@ -3,6 +3,7 @@ namespace waot;
 import std;
 import types.types;
 import decode.module;
+import aot.host_module;
 import aot.a64_asm;
 import aot.a64_host;
 import aot.a64_tls;
@@ -220,6 +221,7 @@ fn a64_process_call(a: A64Asm&, m: const wdec::Module&, imp: wdec::ImportRec,
         let idx,_ = wdec::mod_func_type_idx(lib,ex.index);
         let target = lib.subtypes[idx];
         let ty = m.subtypes[imp.type_idx];
+        if host && !host_types_match(m,imp,lib,ex.index) { return false; }
         let slices = target.len1-ty.len1;
         if ty.len1 > 9 || slices < 0 || slices > ty.len1 || ty.len2 != target.len2 { return false; }
         for i in ty.len1 {
@@ -337,6 +339,21 @@ fn a64_open_flags(a: A64Asm&) {
     a64_emit(a,0xD3504444); // ubfx x4,x2,#16,#2
     a64_emit(a,0xB3720482); // bfi x2,x4,#14,#2
     a64_emit(a,0xB37007E2); // bfc x2,#16,#2
+}
+
+// Run the host's own _start, which goosew gives a library that has globals to
+// set up. The caller is the program's entry code.
+fn a64_host_start(a: A64Asm&, start: i64) {
+    a64_frame(a,16,true);
+    a64_str64_uoff(a,30,31,0);
+    a64_context(a,0,true);
+    a64_context(a,ARM_HOST_CTX,false);
+    a64_bl(a,start);
+    a64_context(a,ARM_HOST_CTX,true);
+    a64_context(a,0,false);
+    a64_ldr64_uoff(a,30,31,0);
+    a64_frame(a,16,false);
+    a64_ret(a);
 }
 
 // Imports of a --host module, already checked by check_host_imports.

@@ -10,6 +10,7 @@ import decode.decoder;
 import types.features;
 import validate.validator;
 import aot.a64_process;
+import aot.host_module;
 import aot.number_imports;
 import aot.a64_numbers;
 import aot.a64_float;
@@ -2202,7 +2203,7 @@ fn a64_link_helper(a: A64Asm&, m: const wdec::Module&, funcs: const i64[:], byte
     let valid = wval::validate_for_codegen(lib,features,limits);
     if !wtype::err_is_ok(valid) { return valid; }
     if host {
-        let known = check_host_imports(lib);
+        let known = check_host_module(lib);
         if !wtype::err_is_ok(known) { return known; }
     }
     for i in wdec::mod_total_funcs(lib) { labels.push(a64_new_label(a)); }
@@ -2230,6 +2231,10 @@ fn a64_link_helper(a: A64Asm&, m: const wdec::Module&, funcs: const i64[:], byte
         for ex in lib.exports {
             if ex.kind != wtype::ExternalKind.Func { continue; }
             let ename = wdec::mod_slice(lib, ex.name);
+            if host && ex.index as! i64 == host_start(lib) && needed_f[ex.index] == 0 {
+                needed_f[ex.index] = 1;
+                queue.push(ex.index as i64);
+            }
             for imp in m.imports {
                 if (imp.kind == wdec::ImportKindTag.Func || imp.kind == wdec::ImportKindTag.ExactFunc)
                     && wdec::mod_slice(m, imp.module_span) == "env"
@@ -2393,9 +2398,15 @@ fn compile_aarch64_elf(m: const wdec::Module&, cdylib: bool, numbers: const u8[:
     var num_labels: i64[>..] = [];
     var extra = wdec::Module {};
     var extra_labels: i64[>..] = [];
+    var host_ready: i64 = -1;
     if !cdylib && HOST_MODULE.len > 0 {
         let linked = a64_link_helper(a,m,func_lbls,HOST_MODULE,false,extra,extra_labels,trap_lbl,true);
         if !wtype::err_is_ok(linked) { return linked; }
+        if host_start(extra) >= 0 {
+            host_ready = a64_new_label(a);
+            a64_bind(a,host_ready);
+            a64_host_start(a,extra_labels[host_start(extra)]);
+        }
     }
     for imp in m.imports {
         if cdylib { break; }
@@ -2421,6 +2432,9 @@ fn compile_aarch64_elf(m: const wdec::Module&, cdylib: bool, numbers: const u8[:
             a64_number_call(a,m,imp,num,num_labels,trap_lbl) { continue; }
         if extra_labels.len > 0 && wdec::mod_slice(m,imp.module_span) == "env" && host_import(wdec::mod_slice(m,imp.name_span)) &&
             a64_process_call(a,m,imp,extra,extra_labels,trap_lbl,true) { continue; }
+        if extra_labels.len > 0 && wdec::mod_slice(m,imp.module_span) == "env" && host_import(wdec::mod_slice(m,imp.name_span)) {
+            return wtype::err_new(wtype::ErrorKind.Link,"the program and the --host module declare a function differently");
+        }
         if labels.len > 0 && wdec::mod_slice(m,imp.module_span) == "env" &&
             a64_process_call(a,m,imp,lib,labels,trap_lbl) { continue; }
         if !a64_host_import(a,m,imp,wide,trap_lbl) {
@@ -2468,7 +2482,7 @@ fn compile_aarch64_elf(m: const wdec::Module&, cdylib: bool, numbers: const u8[:
         return wtype::err_new(wtype::ErrorKind.Link,"unsupported AArch64 process layout");
     }
     if pgo.path.len != 0 { a64_profile_init(a,pgo,trap_lbl); }
-    if !a64_tables(a,m,trap_lbl,false) || !a64_start(a,m,func_lbls,trap_lbl) {
+    if !a64_tables(a,m,trap_lbl,false) || !a64_start(a,m,func_lbls,trap_lbl,host_ready) {
         return wtype::err_new(wtype::ErrorKind.Link,"unsupported AArch64 memory or entry point");
     }
     if pgo.path.len != 0 { a64_profile_finish(a,pgo,26); }

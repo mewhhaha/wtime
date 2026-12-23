@@ -29,6 +29,19 @@ export fn page_read(ptr: i64, len: i64, at: i64) {
 }
 export fn page_add(at: i64, value: i64) -> i64 { return host_add32(at, value); }
 
+// State lasts for the life of the program, and memory no data segment sets is
+// zero even if the program used a lot of stack before.
+var calls: i64 = 0;
+var blank: i64[100] = [0; 100];
+var list: i64[>..] = [];
+export fn page_state() -> i64 {
+    for b in blank { if b != 0 { return -1; } }
+    for i in 300 { list.push(calls * 300 + i); }
+    calls += 1;
+    for v, i in list { if v != i { return -2; } }
+    return list.len;
+}
+
 // Zero when every access and each argument register behaved.
 export fn page_check(at: i64) -> i64 {
     host_store64(at, 0x1122334455667788);

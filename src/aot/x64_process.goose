@@ -3,6 +3,7 @@ namespace waot;
 import std;
 import types.types;
 import decode.module;
+import aot.host_module;
 import aot.x64_asm;
 import aot.x64_host;
 import aot.x64_tls;
@@ -42,48 +43,8 @@ fn process_import(name: const u8[:]) -> bool {
         name == "gs_find_any" || name == "gs_find_pair";
 }
 
-// The module given with --host, linked beside the program. Only its exports
-// named here are offered to the program, one name per line.
-var HOST_MODULE: u8[>..] = [];
-var HOST_NAMES: u8[>..] = [];
-
-fn host_import(name: const u8[:]) -> bool {
-    var start: i64 = 0;
-    for b, i in HOST_NAMES {
-        if b != '\n' { continue; }
-        if HOST_NAMES[start..i] == name { return true; }
-        start = i + 1;
-    }
-    return false;
-}
-
-// Argument count of each import wtime-aot offers a --host module, or -1.
-fn host_params(name: const u8[:]) -> i64 {
-    if name == "host_syscall" { return 7; }
-    if name == "host_copy" || name == "host_cas32" { return 3; }
-    if name == "host_address" || name == "guest_check" || name == "host_store32" || name == "host_store64" ||
-        name == "host_swap32" || name == "host_add32" { return 2; }
-    if name == "guest_address" || name == "host_load32" || name == "host_load64" { return 1; }
-    return -1;
-}
-
-// Every other import from env is a mistake in the host.
-fn check_host_imports(lib: const wdec::Module&) -> wtype::Error {
-    for imp in lib.imports {
-        if wdec::mod_slice(lib,imp.module_span) == "goose" { continue; }
-        let ty = lib.subtypes[imp.type_idx];
-        let name = wdec::mod_slice(lib,imp.name_span);
-        let results = if name == "guest_check" || name == "host_copy" || starts_with(name,"host_store") { 0 } else { 1 };
-        if wdec::mod_slice(lib,imp.module_span) != "env" || host_params(name) != ty.len1 || ty.len2 != results {
-            return wtype::err_new(wtype::ErrorKind.Link,"unknown import in the --host module");
-        }
-        for i in ty.len1 + ty.len2 {
-            let v = if i < ty.len1 { lib.val_types[ty.start1+i] } else { lib.val_types[ty.start2] };
-            if v.kind != wtype::ValKind.I64 { return wtype::err_new(wtype::ErrorKind.Link,"unknown import in the --host module"); }
-        }
-    }
-    return wtype::err_ok();
-}
+let HOST_STATE: i32 = 952; // in the program's context
+let HOST_SIZE: i32 = 120;  // in the host's own context
 
 // Kernel and native memory access for a --host module only.
 fn host_primitive(a: X64Asm&, name: const u8[:]) -> bool {
@@ -772,6 +733,24 @@ fn process_primitive(a: X64Asm&, name: const u8[:], reserve: i64, wide: bool, fa
     } else { x64_jmp(a, fail); }
 }
 
+// Switch to the state that x64_host_state made for a --host module. The
+// saved base and size serve its checked access to the program's memory.
+fn host_enter(a: X64Asm&) {
+    x64_push(a, R12); x64_push(a, R13); x64_push(a, R14); x64_push(a, R15);
+    x64_mov_rm(a, true, R15, R15, HOST_STATE);
+    x64_mov_mr(a, true, R15, SAVED_BASE, R12);
+    x64_mov_mr(a, true, R15, SAVED_SIZE, R13);
+    x64_lea_disp(a, R14, R15, 1024);
+    x64_lea_disp(a, R12, R15, 4096);
+    x64_mov_rm(a, true, R13, R15, HOST_SIZE);
+}
+
+fn host_leave(a: X64Asm&) {
+    x64_mov_mr(a, true, R15, HOST_SIZE, R13);
+    x64_pop(a, R15); x64_pop(a, R14); x64_pop(a, R13); x64_pop(a, R12);
+}
+
+// A negative init selects the --host module.
 fn process_call(a: X64Asm&, m: const wdec::Module&, imp: wdec::ImportRec, init: i64,
                 target: i64, argc: i64, result: bool, fail: i64) {
     let ty = m.subtypes[imp.type_idx];
@@ -792,10 +771,11 @@ fn process_call(a: X64Asm&, m: const wdec::Module&, imp: wdec::ImportRec, init: 
         let k = m.val_types[ty.start2].kind;
         if k != wtype::ValKind.I32 && k != wtype::ValKind.I64 { x64_jmp(a, fail); return; }
     }
-    support_enter(a, init);
+    let host = init < 0;
+    if host { host_enter(a); } else { support_enter(a, init); }
     for i in ty.len1 {
         let k = m.val_types[ty.start1 + i].kind;
-        let off = SUPPORT_SAVED + ((ty.len1 + (if i < slices { i } else { slices })) * 8) as i32;
+        let off = (if host { 32 } else { SUPPORT_SAVED }) + ((ty.len1 + (if i < slices { i } else { slices })) * 8) as i32;
         x64_mov_rm(a, k != wtype::ValKind.I32, RAX, RSP, off);
         if i < slices {
             x64_mov_rr(a, false, RCX, RAX);
@@ -810,6 +790,6 @@ fn process_call(a: X64Asm&, m: const wdec::Module&, imp: wdec::ImportRec, init: 
     }
     x64_call(a, target);
     if result { x64_pop(a, RAX); }
-    support_leave(a);
+    if host { host_leave(a); } else { support_leave(a); }
     host_return(a, ty.len1 as i32, result);
 }

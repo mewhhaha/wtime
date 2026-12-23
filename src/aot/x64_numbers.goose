@@ -7,6 +7,7 @@ import aot.x64_asm;
 import aot.x64_host;
 
 struct SupportCode {
+    start: i64 = -1,
     render: i64 = -1,
     integer: i64 = -1,
     decimal: i64 = -1,

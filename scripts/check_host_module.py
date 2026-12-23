@@ -58,7 +58,7 @@ def main():
 
         def goose_host(source, dest):
             run([args.goosew, source, "--library", "--target", "wasm-direct", "--wasm-memory64",
-                 "--wasm-max-pages", "32", "-O2", "-o", dest])
+                 "--wasm-fixed-regions", "--wasm-max-pages", "32", "-O2", "-o", dest])
 
         def encode(name, wat):
             source, wasm = tmp / f"{name}.wat", tmp / f"{name}.wasm"
@@ -103,6 +103,18 @@ def main():
                 (call $print (call $unmap (local.get $at))) (call $nl)""", extra=extra), *flags)
             assert run([*emulate, exe], **launch).stdout == "0\nshared page\n0\n", name
 
+        # The host's state is clean at first, even deep in the stack, and persists.
+        state = '(import "env" "page_state" (func $state (result i64)))'
+        deep = """(func $deep (param i64) (result i64)
+            (if (result i64) (i64.eqz (local.get 0)) (then (call $state))
+              (else (i64.add (i64.const 1) (call $deep (i64.sub (local.get 0) (i64.const 1)))))))"""
+        exe = build("state", program("""
+            (call $print (call $deep (i64.const 9000))) (call $nl)
+            (loop $again (drop (call $state)) (local.set $i (i64.add (local.get $i) (i64.const 1)))
+              (br_if $again (i64.lt_u (local.get $i) (i64.const 8))))
+            (call $print (call $state))""", imports=state, extra=deep))
+        assert run([*emulate, exe], **launch).stdout == "9300\n3000"
+
         # Two processes increment one counter.
         count = build("count", program("""
             (loop $again
@@ -131,6 +143,13 @@ def main():
         assert "gs_os_clock_ns, a name that wtime reserves" in run(
             [args.aot, encode("clock-program", program("")), "--backend", args.backend, "--host", tmp / "clock.wasm",
              "-o", tmp / "clock"], expect=1).stderr
+
+        # A program that declares a host function differently is refused.
+        for wrong in ("(param i64) (result i64)", "(param i64 i64)", "(param i64 f64) (result i64)"):
+            wat = f"""(module (import "env" "page_add" (func $add {wrong})) (func (export "_start")))"""
+            assert '"page_add" (' in (err := run(
+                [args.aot, encode("differs", wat), "--backend", args.backend, "--host", host, "-o", tmp / "differs"],
+                expect=4).stderr) and "differs from the --host module's function" in err
 
         # Nothing changes without a host, and a host widens only its own names.
         plain = encode("plain", program(""))

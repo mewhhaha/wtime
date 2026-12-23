@@ -369,7 +369,7 @@ The normal active-call depth and trap rules apply. See the
 host, into a standalone Linux executable for x64 or arm64. The program can then import the
 host's function exports from `env`. Write the host in Goose and compile it with
 `goosew host.goose --library --target wasm-direct --wasm-memory64
---wasm-max-pages 32 -O2 -o host.wasm`. No C compiler or loader is involved.
+--wasm-fixed-regions --wasm-max-pages 32 -O2 -o host.wasm`. No C compiler or loader is involved.
 System call numbers and some structures differ between x64 and arm64, so build
 one host for each.
 
@@ -387,9 +387,11 @@ are i64, and a slice is an offset and a length.
 | `host_swap32`, `host_add32`, `host_cas32` | Sequentially consistent atomics that return the old value, zero-extended |
 
 Call `guest_check` on every span before using `guest_address`. Native addresses
-from the program, such as a mapping it kept, are not checked. On x64 the host's
-memory is one 64 KiB scratch page that starts fresh on each call, so a host
-can't keep state in it or use large arrays. A failed check or abort in the host
+from the program, such as a mapping it kept, are not checked. The host has
+one memory of its own, which can grow and keeps its contents between calls, as
+do its globals. If the host exports `_start`, which goosew adds to set up
+globals, it runs once before the program. A host can't have tables or a start function, and its functions take
+at most nine parameters. A failed check or abort in the host
 ends the program, with `Host: host failure` on x64 and status 3 on arm64. A
 host can't export names that start with `gs_` or `wt_`, which wtime reserves.
 

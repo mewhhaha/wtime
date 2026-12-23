@@ -16,6 +16,8 @@ import aot.store_incremental;
 import aot.options;
 import build_driver;
 import aot.standalone_imports;
+import aot.host_module;
+import aot.x64_process;
 import aot.pgo;
 import aot.elf;
 import aot.x64_codegen;
@@ -160,6 +162,7 @@ fn load_host(path: const u8[:], options: const waot::Options&) {
     for ex in host.exports {
         if ex.kind != wtype::ExternalKind.Func { continue; }
         let name = wdec::mod_slice(host, ex.name);
+        if name == "_start" { continue; }
         // Programs import wtime's own functions from env under these names.
         if starts_with(name, "gs_") || starts_with(name, "wt_") || waot::process_import(name) {
             var msg: u8[>..] = [];
