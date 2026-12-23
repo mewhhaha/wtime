@@ -3119,7 +3119,16 @@ def check_fused_bounds_checks(aot: str, conf: str, tmp: Path) -> None:
             local.get $i i32x4.splat v128.const i32x4 0 1 2 3 i32x4.add local.set $v
             {guard("local.get $v i32x4.extract_lane 0 i32.const 8 i32.ge_u",
                    "local.get $v i32x4.extract_lane 3 i32.const 8 i32.ge_u")}
-            local.get $v i32x4.extract_lane 3 i32.load8_u))"""
+            local.get $v i32x4.extract_lane 3 i32.load8_u)
+          ;; The last load traps before the `if` can, as the tee moves it out
+          ;; of the memory that the first one checked.
+          (func (export "moved") (param $i i32) (result i32) (local $s i32)
+            local.get $i i32.load local.set $s
+            local.get $s i32.const 7 i32.ne
+            local.get $i i32.const 65536 i32.add local.tee $i i32.const 1 i32.eq i32.or
+            local.get $i i32.load i32.const 9 i32.eq i32.or
+            if unreachable end
+            local.get $s))"""
 
     checked = encode(conf, tmp, "fused_bounds", module(True))
     free = encode(conf, tmp, "fused_bounds_free", module(False))
@@ -3134,6 +3143,8 @@ def check_fused_bounds_checks(aot: str, conf: str, tmp: Path) -> None:
         for i in (0, 4, 5, 8, -1, -3):
             st, trap, _, val = call_cdylib_i32_trap(lib, "lane", i)
             assert (st, trap, val) == (0, 0, i + 4) if 0 <= i < 5 else (st, trap) == (1, TRAP_UNREACHABLE), (tag, i, st, trap, val)
+        st, trap, _, _ = call_cdylib_i32_trap(lib, "moved", 4)
+        assert (st, trap) == (1, TRAP_OOB), (tag, st, trap)
         if tag == "opt":
             plain = tmp / "fused_bounds_free.so"
             run([aot, str(free), "--backend", "x64", "--cdylib", "-o", str(plain)])

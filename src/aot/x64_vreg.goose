@@ -2636,13 +2636,14 @@ fn vs_match_cold_trap(m: const wdec::Module&, ip: i64, ins_end: i64, calls: bool
     return 0, -1, 0, false;
 }
 
-// Match `[cmp_result] <pure non-trapping ops> 0x72(i32.or) [<pure ops> 0x72]* <cold_trap>`.
+// Match `[cmp_result] <non-trapping ops, or a tee> 0x72(i32.or) [<pure ops> 0x72]* <cold_trap>`.
 // Returns (matched, tfi, targ, thas).
 fn vs_match_or_cold_trap(vs: const X64VState&, m: const wdec::Module&,
                          start_ip: i64, ins_end: i64, calls: bool) -> bool, i64, u32, bool {
     let lim = if start_ip + 48 < ins_end { start_ip + 48 } else { ins_end };
     var h: i64 = 1;
     var or_count: i64 = 0;
+    var teed = false;
     var p = start_ip;
     while p < lim {
         let op = m.insns[p].opcode;
@@ -2651,10 +2652,11 @@ fn vs_match_or_cold_trap(vs: const X64VState&, m: const wdec::Module&,
         } else if op >= 0x28 && op <= 0x35 && p > start_ip && m.insns[p-1].opcode == 0x20 {
             // Only skip a non-shared read already covered by a dominating
             // memory-0 check. Otherwise its trap must precede unreachable.
+            // A tee on the way may have replaced the address that was checked.
             let idx = m.insns[p-1].a;
             let load = m.insns[p];
             let width = vs_scalar_load_width(op);
-            if calls || vs.in_hr || load.b != 0 || m.memories.len == 0 || m.memories[0].shared || idx >= vs.bound_val.len ||
+            if teed || calls || vs.in_hr || load.b != 0 || m.memories.len == 0 || m.memories[0].shared || idx >= vs.bound_val.len ||
                 load.u64_val > 0x7FFFFFFF - width || vs.bound_val[idx] < load.u64_val + width {
                 return false, -1, 0, false;
             }
@@ -2663,6 +2665,7 @@ fn vs_match_or_cold_trap(vs: const X64VState&, m: const wdec::Module&,
             // A tee or a lane read keeps the height. Nothing reads the
             // locals of a frame that has trapped.
             if h < 2 { return false, -1, 0, false; }
+            if op == 0x22 { teed = true; }
         } else if op == 0x6A || op == 0x6B || op == 0x6C || (op >= 0x71 && op <= 0x76)
             || op == 0x7C || op == 0x7D || op == 0x7E || (op >= 0x83 && op <= 0x88)
             || (op >= 0x46 && op <= 0x4F) || (op >= 0x51 && op <= 0x5A)
