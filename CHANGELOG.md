@@ -24,6 +24,68 @@ All notable changes to `wtime` are documented in this file.
   one system call, and read small files without a mapping. Reading 4,000
   files takes 63 ms instead of 154 ms.
 
+## [0.18.41] - 2026-12-23
+
+### Changed
+
+- Stop returning out of an outer function in the store collector and the WASI
+  import tables. One such return makes `goosew` check for an unwind after every
+  call in the linked program and disables its scalar-replacement passes, which
+  cost Pen's embedded interpreter about 20 percent per frame.
+- Read standard input in 24 KiB chunks. A guest that receives 64 KiB messages
+  now needs three reads for each instead of sixteen.
+- Convert floats to signed 64-bit integers with one instruction and one check in
+  x64 AOT code (`src/aot/x64_vreg.goose`). Such a conversion no longer moves the
+  live registers of its function to the stack.
+- Keep more values in registers in large x64 functions. Locals that live inside
+  one straight run of code get exact liveness from a linear scan, and the
+  dataflow covers 4096 of the others instead of 256.
+- Leave arguments that arrive on the stack where they are instead of copying
+  each one into the frame of an x64 function.
+- Compile Wasm float-to-integer saturation and lane narrowing to single x86-64
+  instructions in the C backend. `i32x4.trunc_sat_f32x4_s/u` and the four
+  128-bit `narrow` operations use SSE4.1 where the target CPU has it, and scalar
+  `i32.trunc_sat_f32_s/u` only checks for NaN and range after converting. The
+  C compiler used to split these into separate lanes with branches
+  (`src/aot/templates/c_simd.in`).
+- Turn more of the bounds checks that Squid emits into direct jumps in x64
+  libraries. Two comparisons joined by `or` before a trap now fuse with a tee or
+  a lane read between them, and one branch that leaves operands behind no
+  longer turns this off for its whole function. A squid-font draw loop
+  that needs both runs 13 to 23% faster (`src/aot/x64_vreg.goose`).
+
+### Fixed
+
+- Keep all arguments of an x64 call that passes more vectors and floats than
+  there are scratch registers. A later argument could overwrite an earlier one.
+- Accept `nan`, `inf` and `infinity` in `env.bench_input_f64` for x64 and ARM64
+  executables, as `wtime-goose` does. They stopped the program with
+  a host failure (`src/aot/support/numbers.goose`).
+
+## [0.18.40] - 2026-12-23
+
+### Changed
+
+- Reduce x64 AOT compile time, output size and call overhead (`#59`). On wtime-aot's own
+  Wasm the output is 8% smaller and runs 4 to 10% faster:
+  - Decode `return_call` of an import as `call` and `return` in native programs.
+    One such tail call, which goosew emits for `write` and `abort`, made every
+    function in the module spill its pinned registers around every call
+    (`src/decode/decoder.goose`, `src/validate/streaming.goose`).
+  - Compile modules with direct tail calls in parallel instead of starting over
+    on one thread (`src/aot/x64_parallel.goose`, `src/aot/x64_dce.goose`).
+  - Load the pointer and length of a Goose array view straight into registers,
+    move the slow layout out of line on memory64 again, and share one sequence
+    between slow calls with the same callee (`src/aot/x64_vreg.goose`).
+  - Share the end of cold panic stubs, and give the most used stack slots the
+    short displacements before saved registers (`src/aot/x64_vreg.goose`).
+
+### Fixed
+
+- Map library memories with `MAP_NORESERVE`. A memory limit above physical RAM
+  stopped `wtime_aot_new` with trap 12 under Linux's default overcommit setting
+  (`src/aot/x64_codegen.goose`).
+
 ## [0.18.39] - 2026-12-23
 
 ### Changed

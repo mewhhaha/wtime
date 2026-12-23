@@ -201,6 +201,31 @@ fn x64_scan_guard_funcs_streaming(
     m.budget = saved_budget;
 }
 
+const TAILS_UNKNOWN: u32 = 0xFFFFFFFF;
+
+// Bodies that lose their register entry because of a return_call: the same
+// rule as vs_prepare_fast_abi, from the call edges alone.
+fn x64_slow_tail_bodies(m: const wdec::Module&, tails: const TailEdge[:], allow_fast_tail: bool, slow: u32[>..]&) {
+    if tails.len == 0 { return; }
+    var is_slow: bool[>..] = [];
+    is_slow.resize(m.bodies.len, false);
+    var changed = true;
+    while changed {
+        changed = false;
+        for t in tails {
+            if is_slow[t.from] { continue; }
+            var ok = allow_fast_tail && t.to < m.bodies.len;
+            if ok {
+                let from = m.subtypes[m.functions[t.from]];
+                let to = m.subtypes[m.functions[t.to]];
+                ok = !is_slow[t.to] && vs_fast_scalar_params(m, from) <= 5
+                    && vs_is_fast_sig(m, to) && vs_fast_scalar_params(m, to) <= 5;
+            }
+            if !ok { is_slow[t.from] = true; slow.push(t.from as! u32); changed = true; }
+        }
+    }
+}
+
 fn x64_patch_i32_at(buf: u8[>..]&, pos: i64, val: i32) {
     let u = val as! u32;
     buf[pos] = u as! u8;
@@ -267,7 +292,7 @@ fn x64_aot_worker(slot: i64, total_slots: i64, input: const u8[:], tag: i64, out
     let static_table0_ok = (tag & 0x400) != 0;
     let feats = wtype::features_all_phase3_core();
     let lims = wtype::limits_default();
-    var m = wdec::Module {};
+    var m = wdec::Module { split_host_tail: !library, .. };
     let ed_mod = wdec::decode_module_opt(raw, feats, lims, m, true);
     if !wtype::err_is_ok(ed_mod) {
         out.push(0);
@@ -349,6 +374,7 @@ fn x64_aot_worker(slot: i64, total_slots: i64, input: const u8[:], tag: i64, out
     var fast_lbls: i64[>..] = [];
     for _ in 0..total_funcs { let _ = x64_new_label(local_a); }
     fast_lbls.resize(total_funcs, -1);
+    var direct_tails = false; // return_call edges were resolved by the main thread
     if library {
         if !baseline {
             if mpos + 4 > meta.len { out.push(0); return true; }
@@ -415,6 +441,16 @@ fn x64_aot_worker(slot: i64, total_slots: i64, input: const u8[:], tag: i64, out
             let ty = m.subtypes[m.functions[bi]];
             if !vs_is_fast_sig(m, ty) { continue; }
             fast_lbls[fidx] = total_funcs + fidx;
+        }
+        if mpos + 4 > meta.len { out.push(0); return true; }
+        let n_slow = binary::u32le(meta, mpos); mpos += 4;
+        if n_slow != TAILS_UNKNOWN {
+            if mpos + (n_slow as i64) * 4 > meta.len { out.push(0); return true; }
+            direct_tails = true;
+            for _ in 0..n_slow {
+                let bi = binary::u32le(meta, mpos) as i64; mpos += 4;
+                if bi < m.bodies.len { fast_lbls[(m.imported_funcs as i64) + bi] = -1; }
+            }
         }
     }
     let traps = X64Traps {
@@ -491,7 +527,7 @@ fn x64_aot_worker(slot: i64, total_slots: i64, input: const u8[:], tag: i64, out
         } else {
             status = wval::sv_validate_body(raw, m, feats, lims, bi, ctx, chunk_locals, chunk_insns);
         }
-        let sv_fast_ok = status == wval::SV_OK && !ctx.saw_tail && !m.saw_data_count_op
+        let sv_fast_ok = status == wval::SV_OK && (!ctx.saw_tail || (direct_tails && !ctx.saw_indirect_tail)) && !m.saw_data_count_op
             && (!library || !ctx.saw_v128_poly);
         if sv_fast_ok {
             let nparams = m.subtypes[m.functions[bi]].len1;
@@ -756,7 +792,8 @@ fn try_compile_x64_parallel(
     // Precompute live (+ has_imp_ref), canon, owner, and guard_funcs ONCE on main thread.
     var blobs = X64ParallelBlobs {};
     var has_imp_ref = false;
-    x64_compute_live_raw_imp(raw, m_out, blobs.live, has_imp_ref);
+    var tails: TailEdge[>..] = [];
+    let tails_known = x64_compute_live_raw_imp(raw, m_out, blobs.live, has_imp_ref, tails);
     let tag = (if implicit_guards64 && x64_trusted_memory { 0x2000 } else { 0 }) | (if has_imp_ref { 0x1000 } else { 0 }) | (if options.compress { 0x800 } else { 0 }) | (if static_t0 { 0x400 } else { 0 }) | (if implicit_guards64 { 0x200 } else { 0 }) | (if baseline { 0x100 } else { 0 }) | (if implicit_guards { 0x80 } else { 0 }) | (if options.small { 0x40 } else { 0 }) | (if options.cdylib { 0x20 } else { 0 }) | ((isa as i64) << 1) | (if grow_guards { 1 } else { 0 });
     x64_compute_canon_raw(raw, m_out, blobs.live, blobs.canon);
     var owner: i32[>..] = [];
@@ -824,6 +861,12 @@ fn try_compile_x64_parallel(
         }
         binary::write_u32le(m_out.bytes, dummy_a.numeric_code.len as u32);
         if dummy_a.numeric_code.len > 0 { m_out.bytes.append(dummy_a.numeric_code); }
+    }
+    if !options.cdylib {
+        var slow: u32[>..] = [];
+        x64_slow_tail_bodies(m_out, tails, !baseline && !has_imp_ref, slow);
+        binary::write_u32le(m_out.bytes, if tails_known { slow.len as u32 } else { TAILS_UNKNOWN });
+        if tails_known { for bi in slow { binary::write_u32le(m_out.bytes, bi); } }
     }
     let meta_len = (m_out.bytes.len - meta_start) as u32;
     binary::write_u32le(m_out.bytes, meta_len);

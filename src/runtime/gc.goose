@@ -339,11 +339,17 @@ fn trace_store(s: Store&, cp: InstantiationCheckpoint, escaped: bool&, minor: bo
     var remaining = cap;
     var providers = cap;
     var registrations = cap;
-    fn charge(work: i64) {
+    // The helpers answer false to end the trace with this result. A nonlocal
+    // return here would add an unwind check after every call in the program.
+    let none = CollectionStats {};
+    var ended = wtype::err_ok();
+    fn charge(work: i64) -> bool {
         if work > remaining {
-            return CollectionStats {}, wtype::err_new(wtype::ErrorKind.ResourceLimit, "GC mark work limit") from trace_store;
+            ended = wtype::err_new(wtype::ErrorKind.ResourceLimit, "GC mark work limit");
+            return false;
         }
         remaining -= work;
+        return true;
     }
     // Rollback has one budget for roots and pending references. Count
     // attempts before deduplication, even when a prior visit marked the
@@ -352,49 +358,53 @@ fn trace_store(s: Store&, cp: InstantiationCheckpoint, escaped: bool&, minor: bo
     fn pending_ref(r: wtype::RefVal) -> bool {
         gc_ref(r) || r.kind == wtype::RefKind.Cont || r.kind == wtype::RefKind.Exn
     }
-    fn enqueue(r: wtype::RefVal) {
-        if cp.exposed && pending_ref(r) { charge(1); }
+    fn enqueue(r: wtype::RefVal) -> bool {
+        if cp.exposed && pending_ref(r) && !charge(1) { return false; }
         if cp.exposed && r.kind == wtype::RefKind.Func && r.idx >= cp.funcs {
             escaped = true;
-            return CollectionStats {}, wtype::err_ok() from trace_store;
+            return false;
         }
         if r.kind == wtype::RefKind.Extern {
             if !external_valid(s, r) {
-                return CollectionStats {}, wtype::err_new(wtype::ErrorKind.Host, "foreign or stale handle") from trace_store;
+                ended = wtype::err_new(wtype::ErrorKind.Host, "foreign or stale handle");
+                return false;
             }
-            if external[r.idx] != 0 { return; }
+            if external[r.idx] != 0 { return true; }
             external[r.idx] = 1;
             if waiting.len > 0 && waiting[objects.len+r.idx] >= 0 { pending.push(r); }
-            return;
+            return true;
         }
         if gc_ref(r) {
             let valid = gc_check(s, r);
-            if !wtype::err_is_ok(valid) { return CollectionStats {}, valid from trace_store; }
-            if objects[r.idx] != 0 { return; }
-            if !cp.exposed { charge(1); }
+            if !wtype::err_is_ok(valid) { ended = valid; return false; }
+            if objects[r.idx] != 0 { return true; }
+            if !cp.exposed && !charge(1) { return false; }
             objects[r.idx] = 1;
         } else if r.kind == wtype::RefKind.Exn {
             if !exception_valid(s, r) {
-                return CollectionStats {}, wtype::err_new(wtype::ErrorKind.Host, "foreign or stale handle") from trace_store;
+                ended = wtype::err_new(wtype::ErrorKind.Host, "foreign or stale handle");
+                return false;
             }
-            if exceptions[r.idx] != 0 { return; }
+            if exceptions[r.idx] != 0 { return true; }
             exceptions[r.idx] = 1;
         } else if r.kind == wtype::RefKind.Cont {
             if !continuation_valid(s, r) {
-                return CollectionStats {}, wtype::err_new(wtype::ErrorKind.Host, "stale continuation") from trace_store;
+                ended = wtype::err_new(wtype::ErrorKind.Host, "stale continuation");
+                return false;
             }
-            if continuations[r.idx] != 0 { return; }
-            if !cp.exposed { charge(1); }
+            if continuations[r.idx] != 0 { return true; }
+            if !cp.exposed && !charge(1) { return false; }
             continuations[r.idx] = 1;
             objects[s.conts[r.idx].gc_slot] = 1;
-        } else { return; }
+        } else { return true; }
         pending.push(r);
+        return true;
     }
-    fn child(r: wtype::RefVal) {
+    fn child(r: wtype::RefVal) -> bool {
         // A function in a root is checked immediately. A function
         // reached via a payload is a separate pending reference.
-        if cp.exposed && r.kind == wtype::RefKind.Func { charge(1); }
-        enqueue(r);
+        if cp.exposed && r.kind == wtype::RefKind.Func && !charge(1) { return false; }
+        return enqueue(r);
     }
     fn marked(r: wtype::RefVal) -> bool {
         if gc_ref(r) { return objects[r.idx] != 0; }
@@ -404,55 +414,57 @@ fn trace_store(s: Store&, cp: InstantiationCheckpoint, escaped: bool&, minor: bo
     fn mark_slot(r: wtype::RefVal) -> i64 {
         return if r.kind == wtype::RefKind.Extern { objects.len+r.idx } else { r.idx as i64 };
     }
-    fn conditional(owner: wtype::RefVal, key: wtype::RefVal, value: wtype::RefVal) {
-        if key.kind == wtype::RefKind.Null || value.kind == wtype::RefKind.Null || value.kind == wtype::RefKind.I31 { return; }
+    fn conditional(owner: wtype::RefVal, key: wtype::RefVal, value: wtype::RefVal) -> bool {
+        if key.kind == wtype::RefKind.Null || value.kind == wtype::RefKind.Null || value.kind == wtype::RefKind.I31 { return true; }
         let missing = if !marked(owner) { owner } else { key };
-        if marked(missing) { enqueue(value); return; }
+        if marked(missing) { return enqueue(value); }
         if waiting.len == 0 { waiting.resize(objects.len+external.len,-1); }
         let slot = mark_slot(missing);
         edges.push(ConditionalEdge { waiting[slot],key,value });
         waiting[slot] = edges.len-1;
+        return true;
     }
-    fn provider(v: wtype::Value) {
-        if cp.exposed { charge(1); }
-        if v.kind != wtype::ValKind.Ref { return; }
+    fn provider(v: wtype::Value) -> bool {
+        if cp.exposed && !charge(1) { return false; }
+        if v.kind != wtype::ValKind.Ref { return true; }
         if providers == 0 {
-            return CollectionStats {}, wtype::err_new(wtype::ErrorKind.ResourceLimit, "GC root provider work limit") from trace_store;
+            ended = wtype::err_new(wtype::ErrorKind.ResourceLimit, "GC root provider work limit");
+            return false;
         }
         providers -= 1;
-        enqueue(v.ref_val);
+        return enqueue(v.ref_val);
     }
-    for v in s.active_roots { provider(v); }
-    for v in s.published { provider(v); }
+    for v in s.active_roots { if !provider(v) { return none, ended; } }
+    for v in s.published { if !provider(v) { return none, ended; } }
     for root in s.roots {
         if root.object_only {
             if registrations == 0 {
-                return CollectionStats {}, wtype::err_new(wtype::ErrorKind.ResourceLimit, "GC root work limit") from trace_store;
+                return none, wtype::err_new(wtype::ErrorKind.ResourceLimit, "GC root work limit");
             }
             registrations -= 1;
-        } else { provider(root.value); }
+        } else if !provider(root.value) { return none, ended; }
     }
     let globals = if cp.exposed { cp.globals } else { s.globals.len };
     let tables = if cp.exposed { cp.tables } else { s.tables.len };
     let elems = if cp.exposed { cp.elems } else { s.elems.len };
-    for i in globals { provider(s.globals[i].val); }
+    for i in globals { if !provider(s.globals[i].val) { return none, ended; } }
     for i in tables {
         let t = s.tables[i];
-        for j in 0..t.ty.limits.min as i64 { provider(wtype::val_ref(s.table_slots[t.slots_start + j])); }
+        for j in 0..t.ty.limits.min as i64 { if !provider(wtype::val_ref(s.table_slots[t.slots_start + j])) { return none, ended; } }
     }
     for i in elems {
         let e = s.elems[i];
         if e.dropped { continue; }
-        for j in e.len { provider(wtype::val_ref(s.elem_vals[e.start + j])); }
+        for j in e.len { if !provider(wtype::val_ref(s.elem_vals[e.start + j])) { return none, ended; } }
     }
     for w in s.waiters {
-        for j in w.parked_len { provider(s.parked_values[w.parked_start + j]); }
+        for j in w.parked_len { if !provider(s.parked_values[w.parked_start + j]) { return none, ended; } }
     }
     // Only references from guest stacks and locals are active roots.
-    for v in s.stack { if v.kind == wtype::ValKind.Ref { provider(v); } }
-    for v in s.locals { if v.kind == wtype::ValKind.Ref { provider(v); } }
+    for v in s.stack { if v.kind == wtype::ValKind.Ref && !provider(v) { return none, ended; } }
+    for v in s.locals { if v.kind == wtype::ValKind.Ref && !provider(v) { return none, ended; } }
     for root in s.roots {
-        if root.object_only { charge(1); enqueue(root.value.ref_val); }
+        if root.object_only && !(charge(1) && enqueue(root.value.ref_val)) { return none, ended; }
     }
     if minor {
         for j in s.gc_promoted {
@@ -460,7 +472,7 @@ fn trace_store(s: Store&, cp: InstantiationCheckpoint, escaped: bool&, minor: bo
             let obj = s.gc_objs[idx];
             if obj.continuation { objects[idx] = 1; continue; }
             let kind = if obj.is_array { wtype::RefKind.Array } else { wtype::RefKind.Struct };
-            enqueue(wtype::RefVal { kind: kind, idx: idx, gen: obj.gen, owner: s.store_id, .. });
+            if !enqueue(wtype::RefVal { kind: kind, idx: idx, gen: obj.gen, owner: s.store_id, .. }) { return none, ended; }
         }
         // Oversized byte arrays bypass the nursery on allocation.
         for j in s.gc_promoted..s.gc_order.len {
@@ -470,14 +482,14 @@ fn trace_store(s: Store&, cp: InstantiationCheckpoint, escaped: bool&, minor: bo
         }
         for c,i in s.conts {
             if c.alive && objects[c.gc_slot] != 0 {
-                enqueue(wtype::RefVal { kind: wtype::RefKind.Cont, idx: i as u32, gen: c.gen, owner: s.store_id, .. });
+                if !enqueue(wtype::RefVal { kind: wtype::RefKind.Cont, idx: i as u32, gen: c.gen, owner: s.store_id, .. }) { return none, ended; }
             }
         }
     }
     for entry in s.weak_entries {
         if !entry.live { continue; }
-        charge(1);
-        if !entry.weak { conditional(entry.owner,entry.key,entry.value); }
+        if !charge(1) { return none, ended; }
+        if !entry.weak && !conditional(entry.owner,entry.key,entry.value) { return none, ended; }
     }
     while pending.len > 0 {
         let r = pending.pop();
@@ -488,7 +500,7 @@ fn trace_store(s: Store&, cp: InstantiationCheckpoint, escaped: bool&, minor: bo
             while head >= 0 {
                 let edge = edges[head];
                 head = edge.next;
-                conditional(r,edge.key,edge.value);
+                if !conditional(r,edge.key,edge.value) { return none, ended; }
             }
         }
         if r.kind == wtype::RefKind.Extern { continue; }
@@ -500,7 +512,7 @@ fn trace_store(s: Store&, cp: InstantiationCheckpoint, escaped: bool&, minor: bo
             }
             for j in ex.vals_len {
                 let v = s.exn_vals[ex.vals_start + j];
-                if v.kind == wtype::ValKind.Ref { child(v.ref_val); }
+                if v.kind == wtype::ValKind.Ref && !child(v.ref_val) { return none, ended; }
             }
         } else if r.kind == wtype::RefKind.Cont {
             let c = s.conts[r.idx];
@@ -516,30 +528,30 @@ fn trace_store(s: Store&, cp: InstantiationCheckpoint, escaped: bool&, minor: bo
                 }
             }
             let roots = s.gc_objs[c.gc_slot];
-            if !cp.exposed { charge(roots.fields_len); }
+            if !cp.exposed && !charge(roots.fields_len) { return none, ended; }
             for j in roots.fields_len {
                 let ref = s.gc_vals[roots.fields_start + j].ref_val;
                 // The continuation registry and its GC wrapper both
                 // expose the captured references to the rollback walk.
                 if cp.exposed {
-                    if pending_ref(ref) || ref.kind == wtype::RefKind.Func { charge(1); }
-                } else if gc_ref(ref) || ref.kind == wtype::RefKind.Cont { charge(1); }
-                child(ref);
+                    if (pending_ref(ref) || ref.kind == wtype::RefKind.Func) && !charge(1) { return none, ended; }
+                } else if (gc_ref(ref) || ref.kind == wtype::RefKind.Cont) && !charge(1) { return none, ended; }
+                if !child(ref) { return none, ended; }
             }
         } else {
             let obj = s.gc_objs[r.idx];
             if obj.byte_handle != 0 {
-                if obj.byte_handle == BYTE_GUEST && !cp.exposed { charge(obj.fields_len); }
+                if obj.byte_handle == BYTE_GUEST && !cp.exposed && !charge(obj.fields_len) { return none, ended; }
                 continue;
             }
-            if !cp.exposed { charge(obj.fields_len); }
+            if !cp.exposed && !charge(obj.fields_len) { return none, ended; }
             // The mark budget still accounts for every slot.
             if obj.numeric_array { continue; }
             if obj.weak_table {
                 maps.push(r.idx);
                 for j in (obj.fields_len/2) {
                     let pos = obj.fields_start+2*j;
-                    conditional(r,s.gc_vals[pos].ref_val,s.gc_vals[pos+1].ref_val);
+                    if !conditional(r,s.gc_vals[pos].ref_val,s.gc_vals[pos+1].ref_val) { return none, ended; }
                 }
                 continue;
             }
@@ -549,12 +561,12 @@ fn trace_store(s: Store&, cp: InstantiationCheckpoint, escaped: bool&, minor: bo
                 let kind = s.gc_vals[at].ref_val.kind;
                 if kind == wtype::RefKind.Null || kind == wtype::RefKind.I31 { continue; }
                 let child_ref = s.gc_vals[at].ref_val;
-                if !cp.exposed && (gc_ref(child_ref) || kind == wtype::RefKind.Cont) { charge(1); }
-                child(child_ref);
+                if !cp.exposed && (gc_ref(child_ref) || kind == wtype::RefKind.Cont) && !charge(1) { return none, ended; }
+                if !child(child_ref) { return none, ended; }
             }
             if obj.has_desc {
-                if !cp.exposed { charge(1); }
-                child(obj.desc_ref);
+                if !cp.exposed && !charge(1) { return none, ended; }
+                if !child(obj.desc_ref) { return none, ended; }
             }
         }
     }

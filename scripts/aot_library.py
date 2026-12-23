@@ -3,13 +3,13 @@ import ctypes
 import subprocess
 
 
-def compile_numeric(compiler, tmp, stem, source, backend="c"):
+def compile_numeric(compiler, tmp, stem, source, backend="c", flags=()):
     src = tmp / (stem + ".wat")
     wasm = tmp / (stem + ".wasm")
     src.write_text(source)
     subprocess.run(["wat2wasm", "--enable-all", src, "-o", wasm], check=True)
     lib = subprocess.check_output([compiler, "build", wasm, "--backend", backend, "--cdylib",
-                                   "--cache", tmp / "numeric-cache"], text=True, timeout=120).strip()
+                                   "--cache", tmp / "numeric-cache", *flags], text=True, timeout=120).strip()
     api = ctypes.CDLL(lib)
     ptr, byte, word = ctypes.c_void_p, ctypes.c_uint8, ctypes.c_uint64
     api.wtime_aot_new.argtypes = [ptr, ptr, word, ctypes.POINTER(byte)]

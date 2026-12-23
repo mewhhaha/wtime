@@ -96,9 +96,11 @@ fn wasi_register_imports(eng: wrt::Engine&, s: wrt::Store&) -> wtype::Error {
     let p_stat: wtype::ValType[5] = [i32_t, i32_t, i32_t, i32_t, i32_t];
     let p_times: wtype::ValType[7] = [i32_t, i32_t, i32_t, i32_t, i64_t, i64_t, i32_t];
     let modn: const u8[:] = "wasi_snapshot_preview1";
+    // The first failure is kept and stops later registrations.
+    var failed = wtype::err_ok();
     fn bind(name: const u8[:], id: u32, params: const wtype::ValType[:], results: const wtype::ValType[:]) {
-        let err = wrt::store_add_host_func(eng, s, modn, name, wrt::HOST_WASI, id, params, results);
-        if !wtype::err_is_ok(err) { return err from wasi_register_imports; }
+        if !wtype::err_is_ok(failed) { return; }
+        failed = wrt::store_add_host_func(eng, s, modn, name, wrt::HOST_WASI, id, params, results);
     }
     let p_link: wtype::ValType[7] = [i32_t, i32_t, i32_t, i32_t, i32_t, i32_t, i32_t];
     bind("proc_raise", WASI_NOSYS_BASE + 1, p1, r1);
@@ -147,7 +149,7 @@ fn wasi_register_imports(eng: wrt::Engine&, s: wrt::Store&) -> wtype::Error {
     bind("proc_exit", WASI_PROC_EXIT, p1, r0);
     bind("random_get", WASI_RANDOM_GET, p2, r1);
     bind("sched_yield", WASI_SCHED_YIELD, p0, r1);
-    return wtype::err_ok();
+    return failed;
 }
 
 fn wasi_attach_instance(s: wrt::Store&, inst_id: i64) -> wtype::Error {

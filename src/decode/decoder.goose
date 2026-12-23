@@ -282,6 +282,12 @@ fn budget_error(b: const DecodeBudget&) -> wtype::Error {
     return wtype::err_ok();
 }
 
+// An exception from the callee must not reach a handler in the caller, so
+// modules with tags keep the tail call.
+fn splits_host_tail(m: const Module&, func: u32) -> bool {
+    return m.split_host_tail && func < m.imported_funcs && m.tags.len == 0 && m.imported_tags == 0;
+}
+
 fn decode_one_insn(r: Reader&, m: Module&, depth: i64&, max_insns: i64) -> Instruction, wtype::Error {
     var ins = Instruction {};
     let first, e0 = r_byte(r);
@@ -336,7 +342,7 @@ fn decode_one_insn(r: Reader&, m: Module&, depth: i64&, max_insns: i64) -> Instr
         let idx, e = r_u32(r);
         if !wtype::err_is_ok(e) { return ins, e; }
         if first == 0xE0 || first == 0xE2 { m.saw_cont_op = true; }
-        else if (first == 0x12 && idx < m.imported_funcs) || first == 0x15 { m.saw_host_tail = true; }
+        else if (first == 0x12 && idx < m.imported_funcs && !splits_host_tail(m, idx)) || first == 0x15 { m.saw_host_tail = true; }
         ins.imm_kind = IMM_INDEX;
         ins.a = idx;
         return ins, wtype::err_ok();
@@ -839,7 +845,7 @@ fn decode_expr(r: Reader&, m: Module&, max_insns: i64, record_offsets: bool = tr
                     let idx: u32 = data[pos];
                     pos += 1;
                     if first == 0xE0 || first == 0xE2 { m.saw_cont_op = true; }
-                    else if (first == 0x12 && idx < m.imported_funcs) || first == 0x15 { m.saw_host_tail = true; }
+                    else if (first == 0x12 && idx < m.imported_funcs && !splits_host_tail(m, idx)) || first == 0x15 { m.saw_host_tail = true; }
                     ins.imm_kind = IMM_INDEX;
                     ins.a = idx;
                     fast_ok = true;
@@ -847,7 +853,7 @@ fn decode_expr(r: Reader&, m: Module&, max_insns: i64, record_offsets: bool = tr
                     let idx, ok = fast_u32(data, pos);
                     if ok {
                         if first == 0xE0 || first == 0xE2 { m.saw_cont_op = true; }
-                        else if (first == 0x12 && idx < m.imported_funcs) || first == 0x15 { m.saw_host_tail = true; }
+                        else if (first == 0x12 && idx < m.imported_funcs && !splits_host_tail(m, idx)) || first == 0x15 { m.saw_host_tail = true; }
                         ins.imm_kind = IMM_INDEX;
                         ins.a = idx;
                         fast_ok = true;
@@ -1040,7 +1046,11 @@ fn decode_expr(r: Reader&, m: Module&, max_insns: i64, record_offsets: bool = tr
             pos = r.pos;
             if m.budget.over_instructions { budget_over = true; }
         }
-        if !budget_over {
+        if !budget_over && ins.opcode == 0x12 && splits_host_tail(m, ins.a) {
+            m.insns.push(Instruction { opcode: 0x10, imm_kind: IMM_INDEX, a: ins.a, .. });
+            m.insns.push(Instruction { opcode: 0x0F, imm_kind: IMM_NONE, .. });
+            if record_offsets { m.insn_offsets.push(off); m.insn_offsets.push(off); }
+        } else if !budget_over {
             m.insns.push(ins);
             if record_offsets { m.insn_offsets.push(off); }
         }

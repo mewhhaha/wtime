@@ -128,18 +128,22 @@ export fn gs_os_read_line(control: i64) -> i32 {
     return 1;
 }
 
+// Kept outside the call stack, because clearing it for every read would cost
+// more than the copy. The deepest path helper needs 33 KiB of the 64 KiB
+// support page.
+var stdin_chunk: u8[24576] = [0; 24576];
+
 export fn gs_os_read_stdin_max(control: i64, maximum: i64) -> i32 {
-    var buf: u8[4096] = [0; 4096];
     var total: i64 = 0;
     let limit = output_limit();
     while total < maximum {
-        let size = if maximum - total < buf.len { maximum - total } else { buf.len };
-        let n = sys_read(0, buf[..size]);
+        let size = if maximum - total < stdin_chunk.len { maximum - total } else { stdin_chunk.len };
+        let n = sys_read(0, stdin_chunk[..size]);
         if n == -4 { continue; }
         if n <= 0 { break; }
         total += n;
         if total > limit { host_fail(); }
-        guest_append(control, buf[..n]);
+        guest_append(control, stdin_chunk[..n]);
     }
     return if total > 0 { 1 } else { 0 };
 }

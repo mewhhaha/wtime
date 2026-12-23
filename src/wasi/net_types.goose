@@ -57,9 +57,10 @@ fn add_sockets(l: wcomp::ComponentLinker&, ctx: Preview2&) -> wcomp::ComponentEr
     let tcp = wcomp::linker_instance(l, 0, "wasi:sockets/tcp@0.2.0");
     let udp = wcomp::linker_instance(l, 0, "wasi:sockets/udp@0.2.0");
     let dns = wcomp::linker_instance(l, 0, "wasi:sockets/ip-name-lookup@0.2.0");
+    // The first failure is kept and stops later registrations.
+    var failed = wcomp::ComponentError {};
     fn resource(group: i64, name: const u8[:], rid: u32) {
-        let r = wcomp::linker_resource(l, group, name, rid);
-        if r.kind != wcomp::ComponentErrorKind.None { return r from add_sockets; }
+        if failed.kind == wcomp::ComponentErrorKind.None { failed = wcomp::linker_resource(l, group, name, rid); }
     }
     ctx.net.network = wcomp::fresh_resource_type_id();
     ctx.net.tcp = wcomp::fresh_resource_type_id();
@@ -112,11 +113,11 @@ fn add_sockets(l: wcomp::ComponentLinker&, ctx: Preview2&) -> wcomp::ComponentEr
     ctx.net.addr = addr;
     ctx.net.ip = ip;
     fn declare(g: i64, name: const u8[:], params: const i64[:], ok: i64, id: u32) {
+        if failed.kind != wcomp::ComponentErrorKind.None { return; }
         let direct = id == NET_INSTANCE || id == TCP_IS_LISTENING || id == TCP_FAMILY || id == UDP_FAMILY || ok == ctx.own_poll;
         let ty = if direct { ok } else { result_type(l, ok, code) };
         ctx.net.results[id-NET_INSTANCE] = ty;
-        let e = wcomp::linker_func(l, g, name, params, ty, id);
-        if e.kind != wcomp::ComponentErrorKind.None { return e from add_sockets; }
+        failed = wcomp::linker_func(l, g, name, params, ty, id);
     }
     declare(instance, "instance-network", unit, own_network, NET_INSTANCE);
     declare(tc, "create-tcp-socket", [fam], own_t, TCP_CREATE);
@@ -135,6 +136,7 @@ fn add_sockets(l: wcomp::ComponentLinker&, ctx: Preview2&) -> wcomp::ComponentEr
     }
     declare(tcp, "[method]tcp-socket.subscribe", [t], ctx.own_poll, TCP_SUBSCRIBE);
     declare(tcp, "[method]tcp-socket.shutdown", [t,shutdown], 0, TCP_SHUTDOWN);
+    if failed.kind != wcomp::ComponentErrorKind.None { return failed; }
     let settings = socket_options(l, ctx, tcp, udp, t, u);
     if settings.kind != wcomp::ComponentErrorKind.None { return settings; }
     declare(udp, "[method]udp-socket.start-bind", [u,network,addr], 0, UDP_BIND);
@@ -153,7 +155,7 @@ fn add_sockets(l: wcomp::ComponentLinker&, ctx: Preview2&) -> wcomp::ComponentEr
     declare(dns, "resolve-addresses", [network,wcomp::STRING], own_resolver, NET_RESOLVE);
     declare(dns, "[method]resolve-address-stream.resolve-next-address", [resolver], next, NET_NEXT);
     declare(dns, "[method]resolve-address-stream.subscribe", [resolver], ctx.own_poll, NET_SUBSCRIBE);
-    return wcomp::ComponentError {};
+    return failed;
 }
 
 fn address_types(l: wcomp::ComponentLinker&, net: i64) -> i64, i64, i64 {
@@ -171,11 +173,12 @@ fn address_types(l: wcomp::ComponentLinker&, net: i64) -> i64, i64, i64 {
 }
 
 fn socket_options(l: wcomp::ComponentLinker&, ctx: Preview2&, tcp: i64, udp: i64, t: i64, u: i64) -> wcomp::ComponentError {
+    var failed = wcomp::ComponentError {};
     fn declare(g: i64, name: const u8[:], params: const i64[:], ok: i64, id: u32) {
+        if failed.kind != wcomp::ComponentErrorKind.None { return; }
         let ty = result_type(l, ok, ctx.net.err);
         ctx.net.results[id-NET_INSTANCE] = ty;
-        let e = wcomp::linker_func(l, g, name, params, ty, id);
-        if e.kind != wcomp::ComponentErrorKind.None { return e from socket_options; }
+        failed = wcomp::linker_func(l, g, name, params, ty, id);
     }
     let opts = ["keep-alive-enabled","keep-alive-idle-time","keep-alive-interval","keep-alive-count","hop-limit","receive-buffer-size","send-buffer-size"];
     let types = [wcomp::BOOL,wcomp::U64,wcomp::U64,wcomp::U32,wcomp::U8,wcomp::U64,wcomp::U64];
@@ -193,5 +196,5 @@ fn socket_options(l: wcomp::ComponentLinker&, ctx: Preview2&, tcp: i64, udp: i64
         declare(group, name, [ty], types[j], id);
         declare(group, set, [ty, types[j]], 0, id+1);
     }
-    return wcomp::ComponentError {};
+    return failed;
 }

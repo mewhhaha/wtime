@@ -1142,7 +1142,7 @@ fn x64_compile_func_body(
         if save_bytes > 0 {
             let v_save = vs;
             if v_save {
-                v_save.save_base_disp = if v_save.local_disp.len != 0 { -8 } else { 0 - (frame_bytes + 8) };
+                if v_save.local_disp.len == 0 { v_save.save_base_disp = 0 - (frame_bytes + 8); }
                 vs_emit_save_callee(a, v_save);
             }
         }
@@ -1152,6 +1152,22 @@ fn x64_compile_func_body(
     let no_return_pc = inline_body || a.store_finish >= 0;
     let arg_base: i32 = if no_return_pc { 8 } else { 16 };
     let v_pro = vs;
+    if v_pro && vs_active && v_pro.local_disp.len > 0 && !inline_body && a.store_finish < 0 {
+        // Arguments that arrive on the stack stay there. The callee owns them
+        // until it writes results or tail call arguments over them, and by
+        // then every value it still needs has left its local.
+        var scalars: i64 = 0;
+        for i in 0..fn_ty.len1 { if offsets[i + 1] - offsets[i] == 8 { scalars += 1; } }
+        var si: i64 = 0;
+        for i in 0..fn_ty.len1 {
+            if fast_ret_kind == 0 {
+                v_pro.local_disp[i] = arg_base + incoming - offsets[i + 1];
+            } else if offsets[i + 1] - offsets[i] == 8 {
+                if si >= 5 { v_pro.local_disp[i] = (16 + (scalars - 1 - si) * 8) as! i32; }
+                si += 1;
+            }
+        }
+    }
     if v_pro && vs_active {
         if fast_ret_kind != 0 {
             var total_s: i64 = 0;
@@ -1260,10 +1276,10 @@ fn x64_compile_func_body(
                                 if lr >= 0 {
                                     let r = lr as! u8;
                                     x64_mov_rm(a, !v_pro.local_is_32[i], r, RBP, src_disp);
-                                    if v_pro.param_needs_home[i] {
+                                    if v_pro.param_needs_home[i] && dst_disp != src_disp {
                                         x64_mov_mr(a, true, RBP, dst_disp, r);
                                     }
-                                } else {
+                                } else if dst_disp != src_disp {
                                     x64_mov_rm(a, true, RAX, RBP, src_disp);
                                     x64_mov_mr(a, true, RBP, dst_disp, RAX);
                                 }
@@ -1284,6 +1300,7 @@ fn x64_compile_func_body(
                         let d0 = offsets[i] + 8;
                         let d1 = offsets[i + 1];
                         let hd1 = vs_ldisp(v_pro, offsets, i as u32);
+                        if hd1 == arg_base + incoming - d1 { continue; }
                         x64_mov_rm(a, true, RAX, RBP, arg_base + incoming - d0);
                         x64_mov_mr(a, true, RBP, hd1 + 8, RAX);
                         x64_mov_rm(a, true, RAX, RBP, arg_base + incoming - d1);
@@ -1301,10 +1318,10 @@ fn x64_compile_func_body(
                         if lr >= 0 {
                             let r = lr as! u8;
                             x64_mov_rm(a, !v_pro.local_is_32[i], r, RBP, src_disp);
-                            if v_pro.param_needs_home[i] {
+                            if v_pro.param_needs_home[i] && dst_disp != src_disp {
                                 x64_mov_mr(a, true, RBP, dst_disp, r);
                             }
-                        } else {
+                        } else if dst_disp != src_disp {
                             x64_mov_rm(a, true, RAX, RBP, src_disp);
                             x64_mov_mr(a, true, RBP, dst_disp, RAX);
                         }
@@ -3343,6 +3360,7 @@ fn x64_init_registers(a: X64Asm&, vs: X64VState&, sc: VsInitScratch&, m: const w
     let can_pin_r14 = a.free_r13_r14 || a.free_r14 || (!store && !a.streaming && a.native_program && fidx < a.uses_r14.len && !a.uses_r14[fidx]);
     let vol_r10_rsi = !a.baseline && a.free_r13_r14 && callee_saved_calls && !store && !a.native_gc && a.collect < 0 && !debug_info;
     let allow_vol_rdi_r11 = !a.baseline && !store && !a.native_gc && a.collect < 0 && !debug_info && !recording && !a.exceptions && (vol_r10_rsi || primary64);
+    vs.inline_views = a.compress;
     vs_init(vs, sc, m, body_idx, total_locs, fn_ty.len1, offs, min_mem0, callee_saved_calls, roles, allow_ct, guard_funcs, fast_lbls, !store, a.pre_hr_words, !a.baseline && !a.native_gc && a.collect < 0 && !debug_info && !a.recording_layout, indirect_safe, can_pin_r13, can_pin_r14, body_fast_ret, a.isa, vol_r10_rsi, a.baseline, allow_vol_rdi_r11, a.free_r13_r14, a.free_r14) { state, loops =>
         x64_reserve_xmm(a,state,m,body_idx,loops,offs,vector_globals,library_stack_trap,primary64)
     }
@@ -3967,7 +3985,9 @@ fn x64_init_memory(a: X64Asm&, m: const wdec::Module&, guards: bool, trap_lbl: i
     // gigabytes of unused address space on startup.
     let precommit_rw = guards && private_host && !library && !a.implicit_guards && !a.implicit_guards64 && reserve_bytes > 0;
     let lazy_commit = !library && !precommit_rw && (guards || a.implicit_guards || a.implicit_guards64 || reserve_bytes >= 67108864);
-    let use_noreserve = private_host || (!library && (a.implicit_guards64 || reserve_bytes >= 67108864));
+    // A library reserves its caller's whole limit up front. Under the default
+    // overcommit heuristic a charged mapping larger than RAM is refused.
+    let use_noreserve = library || private_host || a.implicit_guards64 || reserve_bytes >= 67108864;
     x64_mov_ri32(a, RAX, 9);
     x64_xor_rr(a, false, RDI, RDI);
     x64_mov_ri32(a, RDX, if lazy_commit || (guards && !precommit_rw) { 0 } else { 3 });

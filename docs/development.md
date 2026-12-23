@@ -326,7 +326,7 @@ These options apply to a direct compile of a standalone Linux x64 executable.
 - `--huge-pages` asks Linux for 2 MiB pages for linear memory and for the
   program's own code. It helps programs that touch hundreds of megabytes or
   run several megabytes of code. Resident memory grows, by about 10–35% for
-  the TypeScript compiler port.
+  one large translated program.
 - `--function-map` writes `FILE.map` with one line per Wasm function: its
   address in hexadecimal and its function index. Look up the index in the
   module's name section (`goosew --wasm-names`) when reading a sampling
@@ -846,8 +846,8 @@ Guest compilation still defaults to the current host CPU. For Linux x64 run
 
 ```sh
 python3 -B scripts/build.py --target wtime-run --system-tls --out-dir build/tls
-python3 -B scripts/package_release.py --target x86_64-unknown-linux-gnu --tag v0.18.39 --tls-dir build/tls
-python3 -B scripts/check_release_archives.py --target x86_64-unknown-linux-gnu --tag v0.18.39
+python3 -B scripts/package_release.py --target x86_64-unknown-linux-gnu --tag v0.18.41 --tls-dir build/tls
+python3 -B scripts/check_release_archives.py --target x86_64-unknown-linux-gnu --tag v0.18.41
 ```
 
 The packager stages four tools, the C SDK and a SHA-256 manifest under
@@ -863,7 +863,11 @@ workflow for version tags. It checks that the tag matches the package
 version and gathers five archives each for Linux x64 and ARM64, Intel
 and ARM64 macOS and Windows x64. PR builds stage the same 25 files,
 combined checksums and Homebrew formula without publishing. Only a
-tag build can publish the GitHub release and the two Linux images.
+release run can publish the GitHub release and the two Linux images.
+Start one by pushing the tag, or by running the workflow on `main` with
+the new tag as its input. The second way creates the tag on the tested
+commit, and fails if the tag exists or differs from the version in
+`ci.yml`.
 The formula requires OpenSSL 3 for the host. Windows consumers must
 install a provider in the directory described above.
 

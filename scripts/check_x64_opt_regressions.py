@@ -3,6 +3,7 @@ import ctypes
 import math
 import os
 from pathlib import Path
+import random
 import shutil
 import struct
 import sys
@@ -690,6 +691,385 @@ def check_cold_call_args(aot: str, conf: str, tmp: Path) -> None:
     exe = wasm.with_suffix(".elf")
     run([aot, str(wasm), "--backend", "x64", "-o", str(exe)])
     run([str(exe)])
+
+
+def check_tail_calls_and_views(aot: str, conf: str, tmp: Path) -> None:
+    """Tail calls keep callers' registers in serial and parallel builds; array views keep both layouts."""
+    live = range(1, 13)
+    sets = " ".join(f"(local.set {i} (i64.mul (local.get 0) (i64.const {i * 7 + 1})))" for i in live)
+    total = "(i64.const 0)"
+    for i in live:
+        total = f"(i64.add {total} (local.get {i}))"
+    want = sum(i * 7 + 1 for i in live)
+    # A view is lane 0 = data, lane 1 = length at P+16. A nonzero tag at P+40
+    # sends it through $slow instead. The site number selects the message there.
+    view = lambda p, c, site: f"""(if (result v128) (i64.eqz (i64.load offset=40
+        (local.tee $t (i64.add (local.get {p}) (i64.const {c})))))
+        (then (v128.load offset=16 (local.get $t)))
+        (else (call $slow (local.get $t) (i32.const {site}))))"""
+    reads, checks = [], []
+    for n, (c, site) in enumerate(((0, 1), (48, 2), (400, 3), (400, 40000), (70000, 5), (4096, 6))):
+        for kind, get in (("item", """(if (i64.ge_u (local.get $i) (i64x2.extract_lane 1 (local.tee $v VIEW)))
+                              (then (call $oob (i32.const 9)) (unreachable)))
+                              (i64.load (i64.add (i64x2.extract_lane 0 (local.get $v))
+                                                 (i64.shl (local.get $i) (i64.const 3))))"""),
+                          ("len", "(i64x2.extract_lane 1 VIEW)"), ("ptr", "(i64x2.extract_lane 0 VIEW)")):
+            name = f"${kind}{n}"
+            reads.append(f"""(func {name} (param $p i64) (param $i i64) (param $k i64) (result i64)
+                (local $t i64) (local $v v128)
+                (block (br_table 0 (i32.const 0)))
+                (i64.add (i64.mul (local.get $k) (local.get $p))
+                  (i64.add (local.get $i) {get.replace("VIEW", view("$p", c, site))
+                                            if kind != "item" else "(call $get" + str(n) + " (local.get $p) (local.get $i))"})))""")
+            if kind == "item":
+                reads.append(f"""(func $get{n} (param $p i64) (param $i i64) (result i64) (local $t i64) (local $v v128)
+                    {get.replace("VIEW", view("$p", c, site))})""")
+        for tag in (0, 1):
+            head = 131072 + 1024 * n
+            base = head - c
+            data = 8192 + 64 * n
+            checks.append(f"""(i64.store (i64.const {head + 40}) (i64.const {tag}))
+                (v128.store (i64.const {head + 16}) (v128.const i64x2 {data} 3))
+                (v128.store (i64.const {head + 64}) (v128.const i64x2 {data + 8} 2))
+                (i64.store (i64.const {data + 8}) (i64.const {100 + n}))
+                (i64.store (i64.const {data + 16}) (i64.const {200 + n}))""")
+            item = (200 if tag else 100) + n
+            for call, value in ((f"$item{n}", item), (f"$len{n}", 3 - tag), (f"$ptr{n}", data + 8 * tag)):
+                checks.append(f"""(if (i64.ne (call {call} (i64.const {base}) (i64.const 1) (i64.const 3))
+                    (i64.const {3 * base + 1 + value})) (then unreachable))""")
+    pad = " ".join(f"(func (param i64) (result i64) (i64.add (local.get 0) (i64.const {i})))" for i in range(20))
+    wasm = encode(conf, tmp, "tails", f"""(module
+      (import "goose" "write" (func $write (param i64 i32)))
+      (import "goose" "exit" (func $exit (param i32)))
+      (memory i64 4)
+      (data (i64.const 64) "ok\\n")
+      (func $slow (param $t i64) (param $site i32) (result v128) (local i64 i64 i64 i64)
+        (block (br_table 0 (i32.const 0)))
+        (if (i32.eqz (local.get $site)) (then unreachable))
+        (v128.load offset=64 (local.get $t)))
+      (func $oob (param i32) (call $exit (i32.add (local.get 0) (i32.const 30))))
+      {" ".join(reads)}
+      ;; The import may use any register once this frame is gone.
+      (func $say (param i64) (if (i64.ne (local.get 0) (i64.const 0))
+          (then (return_call $write (i64.const 64) (i32.const 3)))) (nop))
+      (func $even (param i64) (result i64) (if (result i64) (i64.eqz (local.get 0)) (then (i64.const 1))
+          (else (return_call $odd (i64.sub (local.get 0) (i64.const 1))))))
+      (func $odd (param i64) (result i64) (if (result i64) (i64.eqz (local.get 0)) (then (i64.const 0))
+          (else (return_call $even (i64.sub (local.get 0) (i64.const 1))))))
+      ;; Seven scalars have no register entry, so $narrow loses its own as well.
+      (func $wide (param i64 i64 i64 i64 i64 i64 i64) (result i64)
+          (if (result i64) (i64.eqz (local.get 0)) (then (local.get 6))
+            (else (return_call $narrow (i64.sub (local.get 0) (i64.const 1)) (i64.add (local.get 6) (i64.const 2))))))
+      (func $narrow (param i64 i64) (result i64)
+          (return_call $wide (local.get 0) (i64.const 1) (i64.const 2) (i64.const 3) (i64.const 4) (i64.const 5) (local.get 1)))
+      (func $calls_narrow (param i64) (result i64) (return_call $narrow (local.get 0) (i64.const 5)))
+      (func $live (param i64) (result i64) (local {"i64 " * 12})
+        {sets}
+        (call $say (local.get 0))
+        (local.set 1 (i64.add (local.get 1) (i64.sub (call $calls_narrow (i64.const 1000000)) (i64.const 2000005))))
+        (local.set 2 (i64.add (local.get 2) (i64.sub (call $even (i64.const 10000000)) (i64.const 1))))
+        {total})
+      {pad}
+      (func (export "_start")
+        {" ".join(checks)}
+        (if (i64.ne (call $live (i64.const 1)) (i64.const {want})) (then unreachable))
+        (drop (call $item0 (i64.const 131072) (i64.const 2) (i64.const 0)))
+        unreachable))""")
+    # A custom section takes the same module over the parallel threshold.
+    large = tmp / "tails-large.wasm"
+    large.write_bytes(wasm.read_bytes() + b"\0\x80\x80\x08" + bytes(131072))
+    sizes = {}
+    for src in (wasm, large):
+        for flags in ([], ["--jobs", "4"], ["--opt-size"], ["--baseline"], ["--guard-pages"], ["--spectre-mitigations"]):
+            exe = tmp / "tails.elf"
+            run([aot, str(src), "--backend", "x64", *flags, "-o", str(exe)])
+            res = run([str(exe)], expect=39)  # $oob: index 2 of the 2-item slow view
+            assert res.stdout == "ok\n", (src.name, flags, res.stdout)
+            sizes[src.name, *flags] = exe.stat().st_size
+
+    # The view's bounds check covers a base past the end of memory.
+    far = encode(conf, tmp, "view-far", """(module (memory i64 1)
+      (func $slow (param i64 i32) (result v128) (block (br_table 0 (i32.const 0))) (v128.const i64x2 0 0))
+      (func $f (param i64) (result i64) (local $t i64)
+        (block (br_table 0 (i32.const 0)))
+        (i64x2.extract_lane 1 (if (result v128) (i64.eqz (i64.load offset=40
+            (local.tee $t (i64.add (local.get 0) (i64.const 48)))))
+          (then (v128.load offset=16 (local.get $t)))
+          (else (call $slow (local.get $t) (i32.const 1))))))
+      (func (export "_start") (if (i64.ne (call $f (i64.const 65440)) (i64.const 0)) (then unreachable))
+        (drop (call $f (i64.const ADDR)))))""".replace("ADDR", "65441"))
+    for addr in (65441, 65488, 65536, 1 << 40, -48, -49):
+        text = (tmp / "view-far.wat").read_text().replace("i64.const 65441", f"i64.const {addr}")
+        src = encode(conf, tmp, "view-far-case", text)
+        for flags in ([], ["--opt-size"], ["--guard-pages"]):
+            exe = tmp / "far.elf"
+            run([aot, str(src), "--backend", "x64", *flags, "-o", str(exe)])
+            res = subprocess.run([str(exe)], capture_output=True, text=True, timeout=60)
+            # -48 wraps to address 0, which is in bounds.
+            assert (res.returncode == 0) == (addr == -48), (addr, flags, res)
+
+
+def check_large_library_limit(aot: str, conf: str, tmp: Path) -> None:
+    # A 1 TiB limit is only a reservation, so it must not be charged against RAM.
+    if Path("/proc/sys/vm/overcommit_memory").read_text().strip() == "2":
+        return
+    wasm = encode(conf, tmp, "limit", """(module (memory (export "memory") i64 2)
+        (func (export "f") (result i32) (i32.store (i64.const 100000) (i32.const 42)) (i32.load (i64.const 100000))))""")
+    for flags in ([], ["--guard-pages"]):
+        so = tmp / f"limit{len(flags)}.so"
+        run([aot, str(wasm), "--cdylib", *flags, "-o", str(so)])
+        lib = ctypes.CDLL(str(so))
+        lib.wtime_aot_new.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint64, ctypes.POINTER(ctypes.c_uint8)]
+        lib.wtime_aot_new.restype = ctypes.c_void_p
+        lib.wtime_aot_drop.argtypes = [ctypes.c_void_p]
+        trap = ctypes.c_uint8(0)
+        inst = lib.wtime_aot_new(None, None, 1 << 24, ctypes.byref(trap))
+        assert inst, (flags, trap.value)
+        lib.wtime_aot_drop(inst)
+
+
+def check_scalar_trunc(aot: str, conf: str, tmp: Path) -> None:
+    """Conversions to signed i64 at their limits, with seven live locals around them."""
+    funcs, checks, traps = [], [], []
+    top = 1 << 63
+    keep = " ".join(f"(local.set {n} (i64.mul (local.get 1) (i64.const {n})))" for n in range(2, 9))
+    total = "(local.get 2)"
+    for n in range(3, 9):
+        total = f"(i64.add {total} (local.get {n}))"
+    for f, fmt, i, below, above in (("f64", "d", "i64", 0x43dfffffffffffff, 0xc3e0000000000001),
+                                    ("f32", "f", "i32", 0x5effffff, 0xdf000001)):
+        for op in ("trunc", "trunc_sat"):
+            funcs.append(f"""(func ${op}_{f} (param {f} i64) (result i64) {"(local i64)" * 7} {keep}
+                (i64.add (i64.{op}_{f}_s (local.get 0)) (i64.sub {total} (i64.mul (local.get 1) (i64.const 35)))))""")
+        bits = [struct.unpack("<Q" if fmt == "d" else "<I", struct.pack("<" + fmt, value))[0]
+                for value in (0.0, -0.0, 1.75, -1.75, 2.0**40, -2.0**40, 2.0**63, -2.0**63, 2.0**100,
+                              float("inf"), float("-inf"), float("nan"))] + [below, above]
+        for b in bits:
+            x = struct.unpack("<" + fmt, b.to_bytes(struct.calcsize(fmt), "little"))[0]
+            arg = f"({f}.reinterpret_{i} ({i}.const {b}))"
+            want = 0 if x != x else top - 1 if x >= top else -top if x < -top else int(x)
+            ops = ["trunc_sat"]
+            if -top <= x < top:
+                ops.append("trunc")
+            else:
+                traps.append(("invalid integer conversion" if x != x else "integer overflow",
+                              f"(module (func (export \"_start\") (drop (i64.trunc_{f}_s {arg}))))"))
+            for op in ops:
+                checks.append(f"""(if (i64.ne (call ${op}_{f} {arg} (i64.const 123456789))
+                    (i64.const {want})) (then unreachable))""")
+    wasm = encode(conf, tmp, "scalar_trunc", f"""(module {" ".join(funcs)}
+        (func (export "_start") {" ".join(checks)}))""")
+    exe = tmp / "scalar_trunc"
+    run([aot, str(wasm), "--backend", "x64", "-o", str(exe)])
+    run([str(exe)])
+    for n, (message, module) in enumerate(traps):
+        wasm = encode(conf, tmp, f"scalar_trunc_{n}", module)
+        run([aot, str(wasm), "--backend", "x64", "-o", str(exe)])
+        res = subprocess.run([str(exe)], capture_output=True, text=True, timeout=60)
+        assert res.returncode == 1 and message in res.stderr, (
+            f"expected '{message}': {res.returncode} {res.stderr!r}: {module}")
+
+
+def check_stdin_sizes(aot: str, conf: str, tmp: Path) -> None:
+    """Input around the size of one native read, copied in guest reads of 7001 bytes."""
+    wasm = encode(conf, tmp, "stdin_sizes", """(module
+        (import "wasi_snapshot_preview1" "fd_read" (func $read (param i32 i32 i32 i32) (result i32)))
+        (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
+        (memory (export "memory") 1)
+        (func (export "_start")
+          (i32.store (i32.const 0) (i32.const 64))
+          (loop $next
+            (i32.store (i32.const 4) (i32.const 7001))
+            (if (call $read (i32.const 0) (i32.const 0) (i32.const 1) (i32.const 8)) (then unreachable))
+            (if (i32.load (i32.const 8)) (then
+              (i32.store (i32.const 4) (i32.load (i32.const 8)))
+              (if (call $write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 12)) (then unreachable))
+              (if (i32.ne (i32.load (i32.const 8)) (i32.load (i32.const 12))) (then unreachable))
+              (br $next))))))""")
+    exe = tmp / "stdin_sizes"
+    run([aot, str(wasm), "--backend", "x64", "-o", str(exe)])
+    data = bytes((i * i + (i >> 8)) & 255 for i in range(50000))
+    for size in (0, 1, 24575, 24576, 24577, 50000):
+        res = subprocess.run([str(exe)], input=data[:size], capture_output=True, timeout=60)
+        assert res.returncode == 0 and res.stdout == data[:size], f"stdin of {size} bytes: {res.returncode} {len(res.stdout)}"
+
+
+def many_locals_module(seed: int) -> str:
+    """A random function with hundreds of i32 and f32 locals, and the result it must return."""
+    rng = random.Random(seed)
+    ints, floats = 700, 200
+    mask = 0xffffffff
+    # The end reads a fifth of the locals, so most values die in their block.
+    body = []
+    values = [0] * ints
+    reals = [0.0] * floats
+
+    def constant(value: int) -> str:
+        return f"(i32.const {value})"
+
+    def straight(count: int) -> list[str]:
+        out = []
+        near = [rng.randrange(ints) for _ in range(6)]
+        for _ in range(count):
+            a, b = rng.choice(near), rng.choice(near) if rng.random() < .7 else rng.randrange(ints)
+            to = rng.randrange(ints) if rng.random() < .5 else rng.choice(near)
+            name, fn = rng.choice([("add", lambda x, y: x + y), ("sub", lambda x, y: x - y),
+                                   ("mul", lambda x, y: x * y), ("xor", lambda x, y: x ^ y)])
+            how = rng.randrange(10)
+            if how == 0:
+                f, g = rng.randrange(floats), rng.randrange(floats)
+                k = rng.randrange(1, 99)
+                out.append(("real", f, g, k, f"(local.set {ints + f} (f32.add (f32.mul (local.get {ints + g}) "
+                            f"(f32.const 0.25)) (f32.convert_i32_u (i32.and (local.get {a}) (i32.const {k})))))", a))
+            elif how == 1:
+                # A bounds check that never fails, and one whose arm reads a local.
+                out.append(("none", f"(if (i32.gt_u (i32.and (local.get {a}) (i32.const 255)) (i32.const 255)) "
+                            "(then unreachable))"))
+                out.append(("none", f"(if (i32.gt_u (i32.and (local.get {b}) (i32.const 15)) (i32.const 15)) "
+                            f"(then (i32.store (i32.const 0) (local.get {to})) unreachable))"))
+            elif how == 2:
+                out.append(("none", "(memory.copy (i32.const 64) (i32.const 0) (i32.and (local.get "
+                            f"{a}) (i32.const 63)))"))
+            elif how == 3:
+                out.append(("int", to, a, b, lambda x, y: x * 3 + y,
+                            f"(local.set {to} (call $mix (local.get {a}) (local.get {b})))"))
+            else:
+                out.append(("int", to, a, b, fn, f"(local.set {to} (i32.{name} (local.get {a}) (local.get {b})))"))
+            near[rng.randrange(6)] = to
+        return out
+
+    def execute(steps: list) -> None:
+        for step in steps:
+            if step[0] == "int":
+                values[step[1]] = step[4](values[step[2]], values[step[3]]) & mask
+            elif step[0] == "real":
+                reals[step[1]] = struct.unpack("f", struct.pack("f", struct.unpack("f", struct.pack(
+                    "f", reals[step[2]] * .25))[0] + float(values[step[5]] & step[3])))[0]
+
+    def text(steps: list) -> str:
+        return " ".join(step[-1] if step[0] != "real" else step[4] for step in steps)
+
+    for l in range(0, ints, 3):
+        value = rng.getrandbits(32)
+        values[l] = value
+        body.append(f"(local.set {l} {constant(value)})")
+    for n in range(60):
+        first, second = straight(rng.randrange(2, 30)), straight(rng.randrange(2, 30))
+        cond = rng.randrange(ints)
+        kind = rng.randrange(3)
+        if kind == 0:
+            body.append(f"(if (i32.and (local.get {cond}) (i32.const 1)) (then {text(first)}) (else {text(second)}))")
+            execute(first if values[cond] & 1 else second)
+        elif kind == 1:
+            count, i = rng.randrange(1, 5), ints + floats
+            body.append(f"(local.set {i} (i32.const {count})) (loop $l{n} {text(first)} "
+                        f"(br_if $l{n} (local.tee {i} (i32.sub (local.get {i}) (i32.const 1)))) ) {text(second)}")
+            for _ in range(count):
+                execute(first)
+            execute(second)
+        else:
+            body.append(f"(block $b{n} {text(first)} (br_if $b{n} (i32.and (local.get {cond}) (i32.const 2))) {text(second)})")
+            execute(first)
+            if not values[cond] & 2:
+                execute(second)
+    checks = [f"(if (i32.ne (local.get {l}) {constant(values[l])}) (then unreachable))" for l in range(0, ints, 5)]
+    checks += [f"(if (i32.ne (i32.reinterpret_f32 (local.get {ints + l})) "
+               f"{constant(struct.unpack('<I', struct.pack('<f', reals[l]))[0])}) (then unreachable))" for l in range(0, floats, 4)]
+    return f"""(module (memory 1)
+        (func $mix (param i32 i32) (result i32) (local i32) (local.set 2 (i32.const 3))
+          (loop $l (local.set 1 (i32.add (local.get 1) (local.get 0)))
+            (br_if $l (local.tee 2 (i32.sub (local.get 2) (i32.const 1))))) (local.get 1))
+        (func (export "_start") (local {"i32 " * ints} {"f32 " * floats} i32) {" ".join(body)} {" ".join(checks)}))"""
+
+
+def check_many_locals(aot: str, conf: str, tmp: Path) -> None:
+    """More locals than one word of liveness holds, alive within a block and across blocks and loops."""
+    exe = tmp / "many_locals"
+    for seed in range(8):
+        wasm = encode(conf, tmp, f"many_locals_{seed}", many_locals_module(seed))
+        run([aot, str(wasm), "--backend", "x64", "-o", str(exe)])
+        run([str(exe)])
+
+
+def check_stack_params(aot: str, conf: str, tmp: Path) -> None:
+    """Arguments on the stack are changed in place, then results and tail call arguments take their space."""
+    mask = 0xffffffff
+
+    def wide(p: list[int], turns: int, n: int) -> list[int]:
+        count, p = len(p), list(p)
+        for _ in range(turns):
+            for k in range(count):
+                p[k] = (p[k] * 3 + p[(k + 5) % count]) & mask
+        if n > 0:
+            return wide(p[1:12] if count == 14 else p[::-1] + p[:3], 2, n - 1)
+        return [p[-1], p[0], sum(p) & mask, p[count // 2], p[1]]
+
+    funcs = []
+    for count in (11, 14):
+        n, turns, vector, real, spare = count, count + 1, count + 2, count + 3, count + 4
+        gets = [f"(local.get {k})" for k in range(count)]
+        steps = " ".join(f"(local.set {k} (i32.add (i32.mul {gets[k]} (i32.const 3)) {gets[(k + 5) % count]}))"
+                         for k in range(count))
+        # Locals that are read after the loop make the frame larger than one byte reaches.
+        keep = " ".join(f"(local.set {spare + k} (i32.add {gets[k % count]} (i32.const {k})))" for k in range(24))
+        kept = " ".join(f"(if (i32.ne (local.get {spare + k}) (i32.add (local.get {spare + k % count}) "
+                        f"(i32.const {k - k % count}))) (then unreachable))" for k in range(24))
+        args = gets[1:12] if count == 14 else gets[::-1] + gets[:3]
+        total = gets[0]
+        for get in gets[1:]:
+            total = f"(i32.add {total} {get})"
+        funcs.append(f"""(func $wide{count} (param {"i32 " * (count + 2)} v128 f64) (result i32 i32 i32 i32 i32)
+            (local {"i32 " * 24}) {keep}
+            (loop $l {steps} (br_if $l (local.tee {turns} (i32.sub (local.get {turns}) (i32.const 1)))))
+            {kept}
+            (if (i32.ne (i32x4.extract_lane 2 (local.get {vector})) (i32.const 77)) (then unreachable))
+            (if (f64.ne (local.get {real}) (f64.const 2.5)) (then unreachable))
+            (if (i32.gt_s (local.get {n}) (i32.const 0))
+              (then (return_call $wide{25 - count} {" ".join(args)} (i32.sub (local.get {n}) (i32.const 1))
+                (i32.const 2) (local.get {vector}) (local.get {real}))))
+            {gets[-1]} {gets[0]} {total} {gets[count // 2]} {gets[1]})""")
+    checks = []
+    for n in range(4):
+        given = [(k + 1) * 0x01234567 + n & mask for k in range(14)]
+        for value in reversed(wide(given, 3, n)):
+            checks.append(value)
+        call = " ".join(f"(i32.const {v})" for v in given)
+        checks[-5:] = [f"(call $wide14 {call} (i32.const {n}) (i32.const 3) (v128.const i32x4 1 2 77 4) (f64.const 2.5))"
+                       + " ".join(f"(if (i32.ne (i32.const {v})) (then unreachable))" for v in checks[-5:])]
+    wasm = encode(conf, tmp, "stack_params", f"""(module {" ".join(funcs)}
+        (func (export "_start") {" ".join(checks)}))""")
+    exe = tmp / "stack_params"
+    for flags in ([], ["--opt-size"], ["--baseline"]):
+        run([aot, str(wasm), "--backend", "x64", *flags, "-o", str(exe)])
+        run([str(exe)])
+
+
+def check_vector_args(aot: str, conf: str, tmp: Path) -> None:
+    """More vector and float arguments than there are scratch registers keep their values."""
+    exe = tmp / "vector_args"
+    kinds = {
+        "v128": (lambda k: f"(v128.const i32x4 {k} {k} {k} {k})", lambda k, get: f"(i32x4.extract_lane 0 {get})"),
+        "f64": (lambda k: f"(f64.add (local.get 0) (f64.const {k}))", lambda k, get: f"(i32.trunc_f64_s {get})"),
+        "f32": (lambda k: f"(f32.add (f32.demote_f64 (local.get 0)) (f32.const {k}))",
+                lambda k, get: f"(i32.trunc_f32_s {get})"),
+    }
+    for types in ("v128 v128 f64 f64 v128", "v128 f64 v128 f32 v128 f64", "f64 f64 f64 f64 v128 v128 v128",
+                  "v128 v128 v128 v128 f64 f32"):
+        types = types.split()
+        args = " ".join(kinds[t][0](k + 1) for k, t in enumerate(types))
+        same = " ".join(f"(if (i32.ne {kinds[t][1](k, f'(local.get {k})')} (i32.const {k + 1})) (then unreachable))"
+                        for k, t in enumerate(types))
+        wasm = encode(conf, tmp, "vector_args", f"""(module (type $t (func (param {" ".join(types)}) (result i32)))
+            (table 1 funcref) (elem (i32.const 0) func $callee)
+            (func $callee (type $t) {same} (i32.const 1))
+            (func $direct (param f64) (result i32) (call $callee {args}))
+            (func $indirect (param f64) (result i32) (call_indirect (type $t) {args} (i32.const 0)))
+            (func (export "_start")
+              (if (i32.ne (i32.add (call $direct (f64.const 0)) (call $indirect (f64.const 0))) (i32.const 2))
+                (then unreachable))))""")
+        for flags in ([], ["--opt-size"], ["--baseline"]):
+            run([aot, str(wasm), "--backend", "x64", *flags, "-o", str(exe)])
+            run([str(exe)])
 
 
 def check_float_select(aot: str, conf: str, tmp: Path) -> None:
@@ -2961,6 +3341,63 @@ def check_r22_audit_regressions(aot: str, conf: str, cli: str, wgoose: str, tmp:
             )
 
 
+def check_fused_bounds_checks(aot: str, conf: str, tmp: Path) -> None:
+    # Two `or`ed comparisons before a trap become direct jumps, also with a tee
+    # or a lane read between them, and also in a function where some branch
+    # leaves values behind on the operand stack.
+    def module(checks: bool) -> str:
+        def guard(first: str, second: str) -> str:
+            return f"{first} {second} i32.or if unreachable end" if checks else ""
+        return f"""(module (memory 1) (data (i32.const 0) "\\01\\02\\03\\04\\05\\06\\07\\08")
+          (func (export "tee") (param $i i32) (result i32) (local $end i32) (local $len i32)
+            i32.const 8 local.set $len
+            local.get $i i32.const 1 i32.add local.set $end
+            {guard("local.get $end local.get $i i32.lt_u",
+                   "local.get $i i32.const 1 i32.add local.tee $end local.get $len i32.gt_u")}
+            i32.const 100
+            block (result i32)
+              ;; Leaves 7 behind when taken.
+              i32.const 7 i32.const 5 local.get $i i32.const 3 i32.eq br_if 0 i32.add
+            end
+            i32.add local.get $i i32.load8_u i32.add local.get $end i32.add)
+          (func (export "lane") (param $i i32) (result i32) (local $v v128)
+            local.get $i i32x4.splat v128.const i32x4 0 1 2 3 i32x4.add local.set $v
+            {guard("local.get $v i32x4.extract_lane 0 i32.const 8 i32.ge_u",
+                   "local.get $v i32x4.extract_lane 3 i32.const 8 i32.ge_u")}
+            local.get $v i32x4.extract_lane 3 i32.load8_u)
+          ;; The last load traps before the `if` can, as the tee moves it out
+          ;; of the memory that the first one checked.
+          (func (export "moved") (param $i i32) (result i32) (local $s i32)
+            local.get $i i32.load local.set $s
+            local.get $s i32.const 7 i32.ne
+            local.get $i i32.const 65536 i32.add local.tee $i i32.const 1 i32.eq i32.or
+            local.get $i i32.load i32.const 9 i32.eq i32.or
+            if unreachable end
+            local.get $s))"""
+
+    checked = encode(conf, tmp, "fused_bounds", module(True))
+    free = encode(conf, tmp, "fused_bounds_free", module(False))
+    for extra, tag in (([], "opt"), (["--guard-pages"], "gp"), (["--target-cpu", "x86-64-v2"], "v2"), (["--baseline"], "base")):
+        lib = tmp / f"fused_bounds-{tag}.so"
+        run([aot, str(checked), "--backend", "x64", "--cdylib", *extra, "-o", str(lib)])
+        for i in (0, 3, 7, 8, 0x7FFFFFFF, -1):
+            ok = 0 <= i < 8
+            want = 100 + (5 if i == 3 else 12) + 2 * (i + 1)
+            st, trap, _, val = call_cdylib_i32_trap(lib, "tee", i)
+            assert (st, trap, val) == (0, 0, want) if ok else (st, trap) == (1, TRAP_UNREACHABLE), (tag, i, st, trap, val)
+        for i in (0, 4, 5, 8, -1, -3):
+            st, trap, _, val = call_cdylib_i32_trap(lib, "lane", i)
+            assert (st, trap, val) == (0, 0, i + 4) if 0 <= i < 5 else (st, trap) == (1, TRAP_UNREACHABLE), (tag, i, st, trap, val)
+        st, trap, _, _ = call_cdylib_i32_trap(lib, "moved", 4)
+        assert (st, trap) == (1, TRAP_OOB), (tag, st, trap)
+        if tag == "opt":
+            plain = tmp / "fused_bounds_free.so"
+            run([aot, str(free), "--backend", "x64", "--cdylib", "-o", str(plain)])
+            # setb, seta and setae into a register. None may come from a check.
+            sets = [sum(path.read_bytes().count(bytes([0x0F, op])) for op in (0x92, 0x93, 0x97)) for path in (lib, plain)]
+            assert sets[0] == sets[1], f"bounds checks not fused: {sets}"
+
+
 def main() -> int:
     build_dir = ROOT / "build"
     if len(sys.argv) > 1:
@@ -2980,6 +3417,11 @@ def main() -> int:
         check_copy_root_and_dom_cmp(aot, conf, cli, tmp)
         check_bb_only_self_assign(aot, conf, wgoose, tmp)
         check_ubound_sib_movzx_and_vpair(aot, conf, tmp)
+        check_scalar_trunc(aot, conf, tmp)
+        check_stdin_sizes(aot, conf, tmp)
+        check_many_locals(aot, conf, tmp)
+        check_stack_params(aot, conf, tmp)
+        check_vector_args(aot, conf, tmp)
         check_float_select(aot, conf, tmp)
         check_loop_pins(aot, conf, tmp)
         check_simd_constants(aot, conf, tmp)
@@ -2987,7 +3429,10 @@ def main() -> int:
         check_scalar_fp_and_sse2_fill(aot, conf, tmp)
         check_baseline_vreg(aot, conf, tmp)
         check_fused_if_locals(aot, conf, tmp)
+        check_fused_bounds_checks(aot, conf, tmp)
         check_cold_call_args(aot, conf, tmp)
+        check_tail_calls_and_views(aot, conf, tmp)
+        check_large_library_limit(aot, conf, tmp)
         check_named_calls(aot, conf, tmp)
         check_shared_lookups(aot, conf, tmp)
         check_global_snapshots(aot, conf, tmp)
@@ -2999,7 +3444,7 @@ def main() -> int:
         check_byte_filter_fused(aot, conf, cli, tmp)
         check_gemm_and_heap(aot, conf, cli, tmp)
         check_ecs_and_dce_and_compress(aot, conf, cli, tmp)
-    print("x64 opt regressions passed (crc32_avx2_leaf_traps, memory64_probe_r14, min_len_ror, copy_root_dom_cmp, bb_only_self_assign, ubound_sib_movzx_vpair, scalar_fp, sse2_fill, baseline_vreg, named calls, shared lookups, backward copies, compact initializers, switches, byte_hash, word_hash, fused_filter, gemm, heapsort, ecs, dce, compressed_elf)")
+    print("x64 opt regressions passed (scalar_trunc, stdin sizes, many locals, stack params, vector args, crc32_avx2_leaf_traps, memory64_probe_r14, min_len_ror, copy_root_dom_cmp, bb_only_self_assign, ubound_sib_movzx_vpair, scalar_fp, sse2_fill, baseline_vreg, named calls, shared lookups, backward copies, compact initializers, switches, byte_hash, word_hash, fused_filter, gemm, heapsort, ecs, dce, compressed_elf)")
     return 0
 
 
