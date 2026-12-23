@@ -1132,7 +1132,7 @@ fn x64_compile_func_body(
         if save_bytes > 0 {
             let v_save = vs;
             if v_save {
-                v_save.save_base_disp = if v_save.local_disp.len != 0 { -8 } else { 0 - (frame_bytes + 8) };
+                if v_save.local_disp.len == 0 { v_save.save_base_disp = 0 - (frame_bytes + 8); }
                 vs_emit_save_callee(a, v_save);
             }
         }
@@ -3333,6 +3333,7 @@ fn x64_init_registers(a: X64Asm&, vs: X64VState&, sc: VsInitScratch&, m: const w
     let can_pin_r14 = a.free_r13_r14 || a.free_r14 || (!store && !a.streaming && a.native_program && fidx < a.uses_r14.len && !a.uses_r14[fidx]);
     let vol_r10_rsi = !a.baseline && a.free_r13_r14 && callee_saved_calls && !store && !a.native_gc && a.collect < 0 && !debug_info;
     let allow_vol_rdi_r11 = !a.baseline && !store && !a.native_gc && a.collect < 0 && !debug_info && !recording && !a.exceptions && (vol_r10_rsi || primary64);
+    vs.inline_views = a.compress;
     vs_init(vs, sc, m, body_idx, total_locs, fn_ty.len1, offs, min_mem0, callee_saved_calls, roles, allow_ct, guard_funcs, fast_lbls, !store, a.pre_hr_words, !a.baseline && !a.native_gc && a.collect < 0 && !debug_info && !a.recording_layout, indirect_safe, can_pin_r13, can_pin_r14, body_fast_ret, a.isa, vol_r10_rsi, a.baseline, allow_vol_rdi_r11, a.free_r13_r14, a.free_r14) { state, loops =>
         x64_reserve_xmm(a,state,m,body_idx,loops,offs,vector_globals,library_stack_trap,primary64)
     }
