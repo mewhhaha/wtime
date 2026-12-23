@@ -955,7 +955,9 @@ fn x64_optimize_module(src: const wdec::Module&, dst: wdec::Module&, cdylib: boo
         changed = x64_tidy_module(dst, loads);
         if x64_inline_module(dst, dst, cdylib, small, true) { changed = true; }
         cloned = true;
-        for _ in 0..2 { if !x64_tidy_module(dst, loads) { break; } changed = true; }
+        if x64_tidy_module(dst, loads) { changed = true; }
+        if x64_value_module(dst, loads) { changed = true; }
+        if x64_tidy_module(dst, loads) { changed = true; }
     } else if x64_inline_module(src, dst, cdylib, small) {
         cloned = true;
         changed = true;

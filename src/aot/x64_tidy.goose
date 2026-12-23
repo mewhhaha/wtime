@@ -262,6 +262,11 @@ fn tidy_body(m: wdec::Module&, bi: i64, loads: bool, plan: u8[>..]&, dead: bool[
             continue;
         }
         if op == 0x1A { tidy_drop(out, floor, loads); continue; }
+        if loads && op >= 0x28 && op <= 0x35 && ins.b == 0 && out.len >= floor + 3 && out[out.len - 1].opcode == 0x7C
+            && out[out.len - 2].opcode == 0x42 && out[out.len - 2].u64_val < 0x1000000 && ins.u64_val < 0x1000000 {
+            ins.u64_val += out[out.len - 2].u64_val;
+            out.resize(out.len - 2, wdec::Instruction {});
+        }
         out.push(ins);
         if op == 0x05 || op == 0x0F || op == 0x00 { floor = out.len; }
     }
@@ -281,6 +286,233 @@ fn tidy_depth(shown: const bool[:], depth: u32) -> u32 {
         if at < 0 || shown[at] { result += 1; }
     }
     return result;
+}
+
+// Local value numbering. An address computation or load that a dominating copy
+// already produced, with nothing in between that could change it, becomes a
+// read of a new local. Under --unsafe-no-memory-checks a constant added to an
+// address also moves into the access.
+struct TidyValue { op: u16 = 0, weight: i64 = 0, a: i64 = -1, b: i64 = -1, imm: u64 = 0, next: i64 = -1, seen: i64 = -1 }
+struct TidyEntry { value: i64 = -1, start: i64 = -1 }
+struct TidyUse { start: i64 = 0, end: i64 = 0, value: i64 = 0, seen: i64 = 0, add: u64 = 0 }
+struct TidyScope { writes: i64 = 0, added: i64 = 0, looping: bool = false }
+root struct TidyValues {
+    values: TidyValue[>..] = [],
+    heads: i64[>..] = [],
+    locals: i64[>..] = [],
+    stack: TidyEntry[>..] = [],
+    uses: TidyUse[>..] = [],
+    scopes: TidyScope[>..] = [],
+    writes: i64[>..] = [],
+    added: i64[>..] = [],
+    slot: i64[>..] = [],
+    covered: bool[>..] = [],
+}
+fn tidy_fresh(t: TidyValues&) -> i64 { t.values.push(TidyValue {}); return t.values.len - 1; }
+fn tidy_value(t: TidyValues&, op: u16, a: i64, b: i64, imm: u64, weight: i64) -> i64 {
+    var h: u64 = (op as u64) * 0x9E3779B97F4A7C15 ^ ((a + 1) as u64) * 0xC2B2AE3D27D4EB4F ^ ((b + 1) as u64) * 0x165667B19E3779F9 ^ imm * 0xD6E8FEB86659FD93;
+    h ^= h >> 32;
+    let slot = (h & ((t.heads.len - 1) as u64)) as i64;
+    var at = t.heads[slot];
+    while at >= 0 {
+        let v = t.values[at];
+        if v.op == op && v.a == a && v.b == b && v.imm == imm { return at; }
+        at = v.next;
+    }
+    t.values.push(TidyValue { op: op, a: a, b: b, imm: imm, weight: weight, next: t.heads[slot] });
+    t.heads[slot] = t.values.len - 1;
+    return t.values.len - 1;
+}
+fn tidy_take(t: TidyValues&) -> TidyEntry {
+    if t.stack.len == 0 { return TidyEntry {}; }
+    return t.stack.pop();
+}
+fn tidy_value_of(t: TidyValues&, e: TidyEntry) -> i64 { return if e.value >= 0 { e.value } else { tidy_fresh(t) }; }
+fn tidy_weight(t: const TidyValues&, value: i64) -> i64 { return if value >= 0 { t.values[value].weight } else { 0 }; }
+fn tidy_forget_writes(t: TidyValues&, from: i64) {
+    for k in from..t.writes.len { t.locals[t.writes[k]] = tidy_fresh(t); }
+}
+fn tidy_leave(t: TidyValues&, scope: TidyScope) {
+    tidy_forget_writes(t, scope.writes);
+    while t.added.len > scope.added { t.values[t.added.pop()].seen = -1; }
+}
+// Either note the first computation of a value or plan its reuse.
+fn tidy_offer(t: TidyValues&, value: i64, start: i64, ip: i64) {
+    if t.values[value].weight < 4 { return; }
+    let seen = t.values[value].seen;
+    if seen < 0 {
+        t.values[value].seen = ip;
+        t.added.push(value);
+        return;
+    }
+    if start < 0 { return; }
+    while t.uses.len > 0 && t.uses[t.uses.len - 1].start >= start { let _ = t.uses.pop(); }
+    t.uses.push(TidyUse { start: start, end: ip, value: value, seen: seen });
+}
+fn tidy_values(m: wdec::Module&, bi: i64, loads: bool, t: TidyValues&, out: wdec::Instruction[>..]&) -> bool {
+    let body = m.bodies[bi];
+    let params = m.subtypes[m.functions[bi]].len1;
+    let locals = params + body.locals_len;
+    let start = body.insns_start;
+    let end = start + body.insns_len;
+    if body.insns_len < 8 || locals > 1500 || body.insns_len > 200000 { return false; }
+    t.values.clear(); t.locals.clear(); t.stack.clear(); t.uses.clear(); t.scopes.clear(); t.writes.clear(); t.added.clear();
+    t.heads.clear(); t.heads.resize(4096, -1);
+    for _ in 0..locals { t.locals.push(tidy_fresh(t)); }
+    var memory: u64 = 0;
+    var globals: u64 = 0;
+    for ip in start..end {
+        let ins = m.insns[ip];
+        let op = ins.opcode;
+        if op == 0x21 || op == 0x24 || op == 0x1A || op == 0x0D || op >= 0x36 && op <= 0x3E {
+            // Operands waiting below a statement no longer have a range of their own.
+            for k in 0..t.stack.len { t.stack[k].start = -1; }
+        }
+        if op == 0x20 { t.stack.push(TidyEntry { value: t.locals[ins.a], start: ip }); }
+        else if op == 0x21 || op == 0x22 {
+            var e = tidy_take(t);
+            e.value = tidy_value_of(t, e);
+            t.locals[ins.a] = e.value;
+            t.writes.push(ins.a as i64);
+            if op == 0x22 { t.stack.push(TidyEntry { value: e.value }); }
+        } else if op == 0x41 || op == 0x42 {
+            let imm = if op == 0x41 { (ins.a as u64) } else { ins.u64_val };
+            let weight: i64 = if imm + 0x80000000 > 0xFFFFFFFF { 1 } else { 0 };
+            t.stack.push(TidyEntry { value: tidy_value(t, op, -1, -1, imm, weight), start: ip });
+        } else if op == 0x23 {
+            t.stack.push(TidyEntry { value: tidy_value(t, op, ins.a as i64, -1, globals, 0), start: ip });
+        } else if op == 0x24 { let _ = tidy_take(t); globals += 1; }
+        else if op == 0x1A { let _ = tidy_take(t); }
+        else if op == 0x01 {}
+        else if op >= 0x28 && op <= 0x35 && ins.b == 0 {
+            let e = tidy_take(t);
+            var address = tidy_value_of(t, e);
+            var offset = ins.u64_val;
+            let v = t.values[address];
+            // An address held in a local that only adds a constant to one computed earlier.
+            if loads && v.op == 0x7C && e.start == ip - 1 && m.insns[ip - 1].opcode == 0x20 && t.values[v.b].op == 0x42 {
+                let more = t.values[v.b].imm;
+                if more < 0x1000000 && offset < 0x1000000 {
+                    offset += more; address = v.a;
+                    if t.values[address].seen >= 0 {
+                        t.uses.push(TidyUse { start: ip - 1, end: ip - 1, value: address, seen: t.values[address].seen, add: more });
+                    }
+                }
+            }
+            let value = tidy_value(t, op, address, memory as! i64, offset, t.values[address].weight + 4);
+            t.stack.push(TidyEntry { value: value, start: e.start });
+            tidy_offer(t, value, e.start, ip);
+        } else if op >= 0x36 && op <= 0x3E {
+            let _ = tidy_take(t); let _ = tidy_take(t); memory += 1;
+        } else if tidy_pure_unary(op, false) && op != 0xFD12 && op != 0xFD1D {
+            let e = tidy_take(t);
+            let from = tidy_value_of(t, e);
+            let value = tidy_value(t, op, from, -1, 0, t.values[from].weight + 1);
+            t.stack.push(TidyEntry { value: value, start: e.start });
+        } else if tidy_pure_binary(op) && op != 0xFD1E {
+            let r = tidy_take(t);
+            let l = tidy_take(t);
+            let right = tidy_value_of(t, r);
+            let left = tidy_value_of(t, l);
+            var weight = t.values[left].weight + t.values[right].weight + 1;
+            if op == 0x7E || op == 0x6C { weight += 1; }
+            let value = tidy_value(t, op, left, right, 0, weight);
+            let from = if l.start >= 0 && r.start >= 0 { l.start } else { -1 };
+            t.stack.push(TidyEntry { value: value, start: from });
+            if op == 0x7C || op == 0x7E || op == 0x6A || op == 0x6C { tidy_offer(t, value, from, ip); }
+        } else if op == 0x02 || op == 0x03 || op == 0x04 {
+            t.stack.clear();
+            t.scopes.push(TidyScope { writes: t.writes.len, added: t.added.len, looping: op == 0x03 });
+            if op == 0x03 {
+                memory += 1; globals += 1;
+                var depth = 0;
+                for at in ip + 1..end {
+                    let o = m.insns[at].opcode;
+                    if o == 0x02 || o == 0x03 || o == 0x04 || o == 0x1F { depth += 1; }
+                    else if o == 0x0B { if depth == 0 { break; } depth -= 1; }
+                    else if o == 0x21 || o == 0x22 { t.locals[m.insns[at].a] = tidy_fresh(t); }
+                }
+            }
+        } else if op == 0x05 || op == 0x0B {
+            t.stack.clear();
+            memory += 1; globals += 1;
+            if t.scopes.len > 0 {
+                let scope = t.scopes[t.scopes.len - 1];
+                tidy_leave(t, scope);
+                if op == 0x0B { let _ = t.scopes.pop(); }
+            }
+        } else if op == 0x0D { let _ = tidy_take(t); }
+        else if op == 0x1F || op == 0xD5 || op == 0xD6 || op >= 0xE0 && op <= 0xE6 { return false; }
+        else {
+            t.stack.clear();
+            memory += 1; globals += 1;
+        }
+    }
+    if t.uses.len == 0 { return false; }
+    // A first computation inside a reused range would disappear with it.
+    t.covered.clear(); t.covered.resize(end - start, false);
+    for u in t.uses { for ip in u.start..u.end + 1 { t.covered[ip - start] = true; } }
+    t.slot.clear(); t.slot.resize(end - start, -1);
+    var count = 0;
+    for u in t.uses {
+        if count >= 48 { break; }
+        let at = u.seen - start;
+        if t.covered[at] || t.slot[at] >= 0 { continue; }
+        t.slot[at] = locals + count; count += 1;
+    }
+    if count == 0 { return false; }
+    let first_local = m.local_types.len;
+    for l in 0..body.locals_len { m.local_types.push(m.local_types[body.locals_start + l]); }
+    m.local_types.resize(first_local + body.locals_len + count, wtype::ValType {});
+    out.clear();
+    var next = 0;
+    var ip = start;
+    while ip < end {
+        while next < t.uses.len && t.uses[next].start < ip { next += 1; }
+        if next < t.uses.len && t.uses[next].start == ip {
+            let u = t.uses[next];
+            next += 1;
+            let slot = t.slot[u.seen - start];
+            if slot >= 0 {
+                out.push(wdec::Instruction { opcode: 0x20, imm_kind: wdec::IMM_INDEX, a: slot as u32, .. });
+                ip = u.end + 1;
+                if u.add != 0 {
+                    var access = m.insns[ip];
+                    access.u64_val += u.add;
+                    out.push(access);
+                    if t.slot[ip - start] >= 0 { tidy_keep_value(m, out, first_local, params, t.slot[ip - start], access.opcode); }
+                    ip += 1;
+                }
+                continue;
+            }
+        }
+        out.push(m.insns[ip]);
+        if t.slot[ip - start] >= 0 { tidy_keep_value(m, out, first_local, params, t.slot[ip - start], m.insns[ip].opcode); }
+        ip += 1;
+    }
+    m.bodies[bi].locals_start = first_local;
+    m.bodies[bi].locals_len = body.locals_len + count;
+    m.bodies[bi].insns_len = out.len;
+    if out.len <= end - start { for k in 0..out.len { m.insns[start + k] = out[k]; } }
+    else { m.bodies[bi].insns_start = m.insns.len; m.insns.append(out); }
+    return true;
+}
+fn tidy_keep_value(m: wdec::Module&, out: wdec::Instruction[>..]&, first: i64, params: i64, slot: i64, op: u16) {
+    out.push(wdec::Instruction { opcode: 0x22, imm_kind: wdec::IMM_INDEX, a: slot as u32, .. });
+    let kind = if op == 0x2A { wtype::ValKind.F32 } else if op == 0x2B { wtype::ValKind.F64 }
+        else if op == 0x28 || op >= 0x2C && op <= 0x2F || op == 0x6A || op == 0x6C { wtype::ValKind.I32 }
+        else { wtype::ValKind.I64 };
+    m.local_types[first + slot - params] = wtype::ValType { kind: kind, .. };
+}
+
+fn x64_value_module(m: wdec::Module&, loads: bool) -> bool {
+    var t = TidyValues {};
+    var out: wdec::Instruction[>..] = [];
+    var changed = false;
+    for bi in 0..m.bodies.len {
+        if tidy_values(m, bi, loads, t, out) { changed = true; }
+    }
+    return changed;
 }
 
 fn x64_tidy_module(m: wdec::Module&, loads: bool) -> bool {
