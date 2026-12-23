@@ -6020,6 +6020,99 @@ fn vs_init<ReserveXmm>(
     if spare_idx >= 0 { vs.reuse.spare_disp = vs_ldisp(vs, offsets, spare_idx as u32); }
 }
 
+// Borrow idle pins across a structured loop. The frame has a slot even
+// for a pinned local. Save the physical register once (several disjoint
+// locals may own it), and keep the function's register masks unchanged.
+root struct LoopPins {
+    end: i64 = -1,
+    homes: u32[>..] = [],
+    locals: u32[>..] = [],
+}
+
+fn vs_pin_loop(a: X64Asm&, vs: X64VState&, pins: LoopPins&, m: const wdec::Module&,
+               bi: i64, ip: i64, end: i64, offsets: const i32[:]) {
+    let n = vs.local_reg.len;
+    if n < 8 || n > 256 || vs.pinned_mask == 0 || vs.frameless || vs.push_frame || vs.save_heights { return; }
+    var score: i32[256] = [0; 256];
+    var loop_depth: i64[4] = [0; 4];
+    var nested: i64 = 0;
+    var depth: i64 = 0;
+    var taken = vs_reg_bit(RDI) | vs_reg_bit(R11) | vs_reg_bit(R15);
+    var latch = false;
+    var stop: i64 = -1;
+    let limit = if end-ip > 1024 { ip+1024 } else { end };
+    for p in (ip+1)..limit {
+        let ins = m.insns[p];
+        let op = ins.opcode;
+        if op == 0x0B {
+            if depth == 0 { stop = p; break; }
+            if nested > 0 && loop_depth[nested-1] == depth { nested -= 1; }
+            depth -= 1;
+        } else if op >= 2 && op <= 4 {
+            depth += 1;
+            if op == 3 && nested < 4 {
+                loop_depth[nested] = depth;
+                nested += 1;
+            }
+        } else if op == 0x0C || op == 0x0D {
+            if (ins.a as i64) > depth { return; }
+            if (ins.a as i64) == depth { latch = true; }
+        } else if op >= 0x20 && op <= 0x22 {
+            let r = vs.local_reg[ins.a];
+            if r >= 0 { taken |= vs_reg_bit(r as u8); }
+            else { score[ins.a] += (1 as i32) << (nested as u32); }
+        } else if (op >= 6 && op < 0x1A) || op == 0x1F || (op >= 0xD0 && op < 0xFC00)
+            || (op >= 0xFC08 && op < 0xFD00) || op >= 0xFE00 || vs_clobbers(ins, m.imported_funcs, false, false, false, a.isa) {
+            // Calls, br_table, returns, exceptions and other nonlocal exits.
+            return;
+        } else if vs_clobbers_vol(ins, a.isa) {
+            taken |= vs.vol_pinned_mask;
+        }
+    }
+    if !latch || stop < 0 { return; }
+    let ty = m.subtypes[m.functions[bi]];
+    let body = m.bodies[bi];
+    for i in 0..n {
+        if score[i] == 0 { continue; }
+        let kind = if i < ty.len1 { m.val_types[ty.start1+i].kind }
+            else { m.local_types[body.locals_start+i-ty.len1].kind };
+        if kind != wtype::ValKind.I32 || vs.local_forward[i] ||
+            (vs.local_is_const.len > 0 && vs.local_is_const[i]) { score[i] = 0; }
+    }
+    for i in 0..n {
+        let reg = vs.local_reg[i];
+        if reg < 0 || (taken & vs_reg_bit(reg as u8)) != 0 { continue; }
+        var best: i64 = -1;
+        var weight: i32 = 1;
+        for j in 0..n {
+            if score[j] > weight { best = j; weight = score[j]; }
+        }
+        if best < 0 { break; }
+        let r = reg as u8;
+        taken |= vs_reg_bit(r);
+        score[best] = 0;
+        x64_mov_mr(a, true, RBP, vs_ldisp(vs, offsets, i as u32), r);
+        x64_mov_rm(a, false, r, RBP, vs_ldisp(vs, offsets, best as u32));
+        vs.local_reg[best] = reg;
+        pins.locals.push(best as u32);
+        pins.homes.push(i as u32);
+        pins.end = stop;
+    }
+}
+
+fn vs_unpin_loop(a: X64Asm&, vs: X64VState&, pins: LoopPins&, offsets: const i32[:]) {
+    for k in 0..pins.locals.len {
+        let idx = pins.locals[k];
+        let r = vs.local_reg[idx] as u8;
+        x64_mov_mr(a, true, RBP, vs_ldisp(vs, offsets, idx), r);
+        x64_mov_rm(a, true, r, RBP, vs_ldisp(vs, offsets, pins.homes[k]));
+        vs.local_reg[idx] = -1;
+    }
+    pins.locals.clear();
+    pins.homes.clear();
+    pins.end = -1;
+}
+
 fn vs_emit_save_callee(a: X64Asm&, vs: const X64VState&) {
     for i in 0..vs.saved_regs.len {
         x64_mov_mr(a, true, RBP, vs.save_base_disp - ((i * 8) as! i32), vs.saved_regs[i]);
@@ -9068,10 +9161,11 @@ fn vs_fval_to_xmm_rw(a: X64Asm&, vs: X64VState&, offsets: const i32[:], v: VVal,
 }
 
 // Emit scalar FP binary op `dst op= rhs` directly in XMM (using RIP-relative rodata for constants & [RBP] for unpinned locals!).
+const FLOAT_OPS: u8[6] = [0x58, 0x5C, 0x59, 0x5E, 0x5D, 0x5F]; // add, sub, mul, div, min, max
+
 fn vs_emit_fbin_rhs(a: X64Asm&, vs: X64VState&, offsets: const i32[:], wide: bool, k: u16, dst_x: u8, rhs: VVal) {
     let prefix: u8 = if wide { 0xF2 } else { 0xF3 };
-    let ops: u8[4] = [0x58, 0x5C, 0x59, 0x5E]; // add, sub, mul, div
-    let opc = ops[k];
+    let opc = FLOAT_OPS[k];
     if rhs.kind == VK_IMM {
         let bits = if wide { rhs.imm } else { rhs.imm & 0xFFFFFFFF };
         let ro = if wide { x64_add_u64_rodata(a, bits) } else { x64_add_u32_rodata(a, bits as! u32) };
@@ -10951,7 +11045,7 @@ fn vs_step_ctrl(
         return true, ip + 1;
     }
 
-    // scalar select (branchless cmov)
+    // Scalar select. Keep resident float values in XMM.
     if (op == 0x1B && ins.aux != 1) || (op == 0x1C && m.val_types[wdec::pool_start(ins)].kind != wtype::ValKind.V128) {
         let cond = vs_pop_raw(a, vs, offsets);
         let cm = if cond.kind == VK_REG { vs_reg_bit(cond.reg) } else { 0 };
@@ -10969,6 +11063,22 @@ fn vs_step_ctrl(
                 vs.stack.push(v2);
             }
             return true, ip + 1;
+        }
+        if vs_float_reg(vs, v1) >= 0 || vs_float_reg(vs, v2) >= 0 {
+            let fv = if vs_float_reg(vs, v1) >= 0 { v1 } else { v2 };
+            let wide = fv.kind == VK_F64 || (fv.kind == VK_LOCAL && vs.flocal_is64[fv.local_idx]);
+            let dx = vs_fval_to_xmm_rw(a, vs, offsets, v1, wide);
+            let sx, own = vs_fval_to_xmm_ro(a, vs, offsets, v2, wide, vs_reg_bit(dx));
+            let rc, ownc = vs_vval_to_readonly(a, vs, offsets, cond, false);
+            let done = x64_new_label(a);
+            x64_test_rr(a, false, rc, rc);
+            x64_jcc(a, CC_NE, done);
+            x64_sse_op(a, 0, 0x28, dx, sx);
+            x64_bind(a, done);
+            if ownc { vs_free_reg(vs, rc); }
+            if own { vs_free_xmm(vs, sx); }
+            vs.stack.push(VVal { kind: if wide { VK_F64 } else { VK_F32 }, reg: dx, is64: wide, .. });
+            return true, ip+1;
         }
         let d1 = vs_vval_to_writable(a, vs, offsets, v1, true, m2);
         let r2, own2 = vs_vval_to_readonly(a, vs, offsets, v2, true, cm | vs_reg_bit(d1));
@@ -11074,6 +11184,64 @@ fn vs_step_ctrl(
     return false, ip;
 }
 
+fn vs_float_reg(vs: const X64VState&, v: VVal) -> i8 {
+    if v.kind == VK_F32 || v.kind == VK_F64 { return v.reg as i8; }
+    if v.kind == VK_LOCAL && v.local_idx < vs.flocal_reg.len { return vs.flocal_reg[v.local_idx]; }
+    return -1;
+}
+
+// A pinned left input needs a new destination. VEX.L=0 leaves the upper
+// YMM half clean, and can write directly over a consumed scratch RHS.
+fn vs_float_binary(a: X64Asm&, vs: X64VState&, offsets: const i32[:], wide: bool,
+                   k: u16, lhs: VVal, rhs: VVal) {
+    let own = rhs.kind == VK_F32 || rhs.kind == VK_F64;
+    let mask = if own { vs_reg_bit(rhs.reg) } else { 0 };
+    let left = vs_float_reg(vs, lhs);
+    let right = vs_float_reg(vs, rhs);
+    var dst: u8 = 0;
+    let mem = rhs.kind == VK_LOCAL && right < 0 && vs.local_reg[rhs.local_idx] < 0 &&
+        vs_gpcache_find(vs, rhs.local_idx) < 0 && vs_gpconst_find(vs, rhs.local_idx) < 0;
+    if a.isa >= 3 && lhs.kind == VK_LOCAL && left >= 0 && (right >= 0 || rhs.kind == VK_IMM || mem) {
+        let pp: u8 = if wide { 3 } else { 2 };
+        dst = if own { rhs.reg } else { vs_alloc_xmm(a, vs, offsets) };
+        if right >= 0 {
+            x64_vex_rrr(a, 1, pp, false, FLOAT_OPS[k], dst, left as u8, right as u8);
+        } else if mem {
+            // RBP needs no B extension, so the two-byte VEX form suffices.
+            a.code.push(0xC5);
+            a.code.push((0x80 ^ ((dst & 8) << 4)) | (((left as u8) ^ 15) << 3) | pp);
+            a.code.push(FLOAT_OPS[k]);
+            x64_modrm_disp(a, dst, RBP, vs_ldisp(vs, offsets, rhs.local_idx));
+        } else {
+            let ro = if wide { x64_add_u64_rodata(a, rhs.imm) } else { x64_add_u32_rodata(a, rhs.imm as! u32) };
+            x64_vex_rip(a, pp, FLOAT_OPS[k], dst, left as u8, ro);
+        }
+    } else if (k == 0 || k == 2) && own && lhs.kind != VK_F32 && lhs.kind != VK_F64 {
+        dst = rhs.reg;
+        vs_emit_fbin_rhs(a, vs, offsets, wide, k, dst, lhs);
+    } else {
+        dst = vs_fval_to_xmm_rw(a, vs, offsets, lhs, wide, mask);
+        vs_emit_fbin_rhs(a, vs, offsets, wide, k, dst, rhs);
+    }
+    vs.stack.push(VVal { kind: if wide { VK_F64 } else { VK_F32 }, reg: dst, is64: wide, .. });
+}
+
+// MIN/MAX return the second source for ties (including opposite zero
+// signs) and unordered comparisons, exactly like a strict Wasm select.
+// Never commute the selected values, even when the comparison is reversed.
+fn vs_strict_op(op: u16, first: u32, second: u32, x: u32, y: u32) -> u16 {
+    if op != 0x5D && op != 0x5E && op != 0x63 && op != 0x64 { return 0; }
+    if first == x && second == y {
+        if op == 0x5D || op == 0x63 { return 4; }
+        return 5;
+    }
+    if first == y && second == x {
+        if op == 0x5D || op == 0x63 { return 5; }
+        return 4;
+    }
+    return 0;
+}
+
 fn vs_step_float(
     a: X64Asm&,
     vs: X64VState&,
@@ -11113,41 +11281,55 @@ fn vs_step_float(
             vs_emit_fbin_rhs(a, vs, offsets, wide, k, dx, lhs);
             return true, ip + 2;
         }
-        var dst_x: u8 = 0;
-        if comm && (rhs.kind == VK_F32 || rhs.kind == VK_F64) && lhs.kind != VK_F32 && lhs.kind != VK_F64 {
-            dst_x = rhs.reg;
-            vs_emit_fbin_rhs(a, vs, offsets, wide, k, dst_x, lhs);
-        } else {
-            dst_x = vs_fval_to_xmm_rw(a, vs, offsets, lhs, wide, rm_x);
-            vs_emit_fbin_rhs(a, vs, offsets, wide, k, dst_x, rhs);
-        }
-        vs.stack.push(VVal { kind: if wide { VK_F64 } else { VK_F32 }, reg: dst_x, is64: wide, .. });
+        vs_float_binary(a, vs, offsets, wide, k, lhs, rhs);
         return true, ip + 1;
     }
 
     // Native XMM ordered float comparison followed by scalar select.
     if ((op >= 0x5D && op <= 0x60) || (op >= 0x63 && op <= 0x66))
         && ip + 1 < ins_end && m.insns[ip + 1].opcode == 0x1B && m.insns[ip + 1].aux != 1 {
-        let wide = op >= 0x63;
-        let k = if wide { op - 0x63 } else { op - 0x5D };
-        let swap = k == 0 || k == 2;
-        let rv = vs_pop_float_raw(a, vs, offsets, wide);
-        let rm_x = if rv.kind == VK_F32 || rv.kind == VK_F64 { vs_reg_bit(rv.reg) } else { 0 };
-        let lv = vs_pop_float_raw(a, vs, offsets, wide, rm_x);
-        let lx, lown = vs_fval_to_xmm_ro(a, vs, offsets, lv, wide, rm_x);
-        let rx, rown = vs_fval_to_xmm_ro(a, vs, offsets, rv, wide, vs_reg_bit(lx));
-        let dst = vs_pop_writable(a, vs, offsets, true);
-        let first = vs_pop_raw(a, vs, offsets, vs_reg_bit(dst));
-        let src, owned = vs_vval_to_readonly(a, vs, offsets, first, true, vs_reg_bit(dst));
-        let ax = if swap { rx } else { lx };
-        let bx = if swap { lx } else { rx };
-        if wide { x64_ucomisd(a, ax, bx); } else { x64_ucomiss(a, ax, bx); }
-        x64_cmovcc(a, true, if k < 2 { CC_A } else { CC_AE }, dst, src);
-        if owned { vs_free_reg(vs, src); }
-        if rown { vs_free_xmm(vs, rx); }
-        if lown { vs_free_xmm(vs, lx); }
-        vs.stack.push(VVal { kind: VK_REG, reg: dst, .. });
-        return true, ip + 2;
+        let n = vs.stack.len;
+        if n >= 4 {
+            let first = vs.stack[n-4];
+            let second = vs.stack[n-3];
+            let x = vs.stack[n-2];
+            let y = vs.stack[n-1];
+            if first.kind == VK_LOCAL && second.kind == VK_LOCAL && x.kind == VK_LOCAL && y.kind == VK_LOCAL {
+                let code = vs_strict_op(op, first.local_idx, second.local_idx, x.local_idx, y.local_idx);
+                if code != 0 {
+                    let _ = vs.stack.pop();
+                    let _ = vs.stack.pop();
+                    let rhs = vs.stack.pop();
+                    let lhs = vs.stack.pop();
+                    vs_float_binary(a, vs, offsets, op >= 0x63, code, lhs, rhs);
+                    return true, ip + 2;
+                }
+            }
+        }
+        // Let the ordinary comparison feed the XMM select when either
+        // alternative is already resident. Otherwise fuse into CMOV.
+        if n < 4 || (vs_float_reg(vs, vs.stack[n-4]) < 0 && vs_float_reg(vs, vs.stack[n-3]) < 0) {
+            let wide = op >= 0x63;
+            let k = if wide { op - 0x63 } else { op - 0x5D };
+            let swap = k == 0 || k == 2;
+            let rv = vs_pop_float_raw(a, vs, offsets, wide);
+            let rm_x = if rv.kind == VK_F32 || rv.kind == VK_F64 { vs_reg_bit(rv.reg) } else { 0 };
+            let lv = vs_pop_float_raw(a, vs, offsets, wide, rm_x);
+            let lx, lown = vs_fval_to_xmm_ro(a, vs, offsets, lv, wide, rm_x);
+            let rx, rown = vs_fval_to_xmm_ro(a, vs, offsets, rv, wide, vs_reg_bit(lx));
+            let dst = vs_pop_writable(a, vs, offsets, true);
+            let first = vs_pop_raw(a, vs, offsets, vs_reg_bit(dst));
+            let src, owned = vs_vval_to_readonly(a, vs, offsets, first, true, vs_reg_bit(dst));
+            let ax = if swap { rx } else { lx };
+            let bx = if swap { lx } else { rx };
+            if wide { x64_ucomisd(a, ax, bx); } else { x64_ucomiss(a, ax, bx); }
+            x64_cmovcc(a, true, if k < 2 { CC_A } else { CC_AE }, dst, src);
+            if owned { vs_free_reg(vs, src); }
+            if rown { vs_free_xmm(vs, rx); }
+            if lown { vs_free_xmm(vs, lx); }
+            vs.stack.push(VVal { kind: VK_REG, reg: dst, .. });
+            return true, ip + 2;
+        }
     }
 
     // Native XMM scalar float comparisons (f32: 0x5B..0x60, f64: 0x61..0x66) with self-compare (isNaN),
@@ -12076,7 +12258,7 @@ fn vs_simd_try_replace_lane32(
 // Unsigned min with caps below 2^31 makes the conversion's
 // overflow sentinel (0x80000000) equivalent to UINT_MAX.
 // MAXPS with zero as the second operand also clears NaNs.
-fn vs_simd_try_trunc_sat_u_capped(
+fn vs_simd_try_trunc_sat_capped(
     a: X64Asm&, vs: X64VState&, m: const wdec::Module&,
     ip: i64, ins_end: i64, dst: u8, tmp: u8,
 ) -> bool {
@@ -12087,9 +12269,20 @@ fn vs_simd_try_trunc_sat_u_capped(
     if ((cap.u64_val | cap.u64_val2) & 0x8000000080000000) != 0 {
         return false;
     }
-    x64_sse_op(a, 0, 0x57, tmp, tmp);
-    x64_sse_op(a, 0, 0x5f, dst, tmp);
-    x64_sse_op(a, 0xf3, 0x5b, dst, dst);
+    if m.insns[ip].opcode == 0xFDF8 {
+        // CVTT returns INT_MIN on overflow. Like any negative integer
+        // and INT_MAX, it exceeds every allowed cap in unsigned order.
+        // Only NaNs need correction. Fractions in (-1,0) truncate to 0.
+        x64_sse_op(a, 0, 0x28, tmp, dst);
+        x64_sse_op(a, 0, 0xc2, tmp, dst);
+        a.code.push(7); // cmpordps
+        x64_sse_op(a, 0xf3, 0x5b, dst, dst);
+        x64_sse_op(a, 0x66, 0xdb, dst, tmp);
+    } else {
+        x64_sse_op(a, 0, 0x57, tmp, tmp);
+        x64_sse_op(a, 0, 0x5f, dst, tmp);
+        x64_sse_op(a, 0xf3, 0x5b, dst, dst);
+    }
     let ro = vs_add_v128_rodata(a, cap.u64_val, cap.u64_val2);
     x64_sse38_rip(a, 0x3b, dst, ro);
     vs_free_xmm(vs, tmp);
@@ -12346,6 +12539,28 @@ fn vs_step_simd(
                 let sh = m.insns[ip + 1];
                 let fused = vs_emit_shuffle(a, vs, offsets, sh.u64_val, sh.u64_val2, true, m, ip + 2, ins_end);
                 return true, ip + (if fused { 3 } else { 2 });
+            }
+            if is_zero && ip+2 < ins_end && m.insns[ip+1].opcode == 0x20 && m.insns[ip+2].opcode == 0xFD0D {
+                // Swap shuffle inputs by toggling the source bit in every lane.
+                let idx = m.insns[ip+1].a;
+                let sh = m.insns[ip+2];
+                let bit: u64 = 0x1010101010101010;
+                vs_vpair_materialize_if(a, vs, offsets, idx);
+                vs.stack.push(VVal { kind: VK_VLOCAL, local_idx: idx, .. });
+                let fused = vs_emit_shuffle(a, vs, offsets, sh.u64_val ^ bit, sh.u64_val2 ^ bit, true, m, ip+3, ins_end);
+                return true, ip + (if fused { 4 } else { 3 });
+            }
+            if ip+1 < ins_end {
+                let next = m.insns[ip+1].opcode;
+                if next == 0xFDE4 || next == 0xFDE6 || next == 0xFDB7 {
+                    let v = vs_pop_vec_raw(a, vs, offsets);
+                    let dst = vs_vec_to_writable(a, vs, offsets, v);
+                    let ro = vs_add_v128_rodata(a, ins.u64_val, ins.u64_val2);
+                    if next == 0xFDB7 { x64_sse38_rip(a, 0x3B, dst, ro); }
+                    else { x64_sse_scalar_rip(a, 0, if next == 0xFDE4 { 0x58 } else { 0x59 }, dst, ro); }
+                    vs.stack.push(VVal { kind: VK_XMM, reg: dst, .. });
+                    return true, ip+2;
+                }
             }
             let dst_x = vs_alloc_xmm(a, vs, offsets);
             if is_zero {
@@ -12796,7 +13011,7 @@ fn vs_step_simd(
             let v = vs_pop_vec_raw(a, vs, offsets);
             let dst = vs_vec_to_writable(a, vs, offsets, v);
             let tmp = vs_alloc_xmm(a, vs, offsets, vs_reg_bit(dst));
-            if sub == 249 && vs_simd_try_trunc_sat_u_capped(a, vs, m, ip, ins_end, dst, tmp) {
+            if vs_simd_try_trunc_sat_capped(a, vs, m, ip, ins_end, dst, tmp) {
                 return true, ip + 3;
             }
             let limit = vs_alloc_xmm(a, vs, offsets, vs_reg_bit(dst) | vs_reg_bit(tmp));
@@ -13142,6 +13357,23 @@ fn vs_step_local(
     if op >= 0x20 && op <= 0x22 && vs_is_scalar_local(offsets, m.insns[ip].a) {
         let idx = m.insns[ip].a;
         let il = vs_insn_live(vs, ip);
+        // A tee consumed only by this comparison needs no home or reload.
+        if op == 0x22 && ip+4 < ins_end && vs.stack.len >= 2 &&
+            m.insns[ip+1].opcode == 0x20 && m.insns[ip+2].opcode == 0x20 && m.insns[ip+4].opcode == 0x1B {
+            let first = vs.stack[vs.stack.len-2];
+            let x = m.insns[ip+1].a;
+            let y = m.insns[ip+2].a;
+            let cmp_op = m.insns[ip+3].opcode;
+            let code = vs_strict_op(cmp_op, first.local_idx, idx, x, y);
+            let use_ip = if x == idx { ip+1 } else { ip+2 };
+            if code != 0 && first.kind == VK_LOCAL && first.local_idx != idx &&
+                (vs_insn_live(vs, use_ip) & IL_LAST_USE) != 0 {
+                let rhs = vs.stack.pop();
+                let lhs = vs.stack.pop();
+                vs_float_binary(a, vs, offsets, cmp_op >= 0x63, code, lhs, rhs);
+                return true, ip+5;
+            }
+        }
         if op == 0x22 && vs_try_f32_nan_select(a, vs, offsets, m, ip, ins_end, idx) {
             return true, ip + 6;
         }

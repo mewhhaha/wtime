@@ -692,10 +692,135 @@ def check_cold_call_args(aot: str, conf: str, tmp: Path) -> None:
     run([str(exe)])
 
 
+def check_float_select(aot: str, conf: str, tmp: Path) -> None:
+    funcs, checks = [], []
+    for width, fmt, bits in (
+        (32, "f", [0, 0x80000000, 0x7fc01234, 0xff800123, 0x7f800000, 0xff800000, 0xbf800000]),
+        (64, "d", [0, 1 << 63, 0x7ff8000012345678, 0xfff0000000001234,
+                   0x7ff0000000000000, 0xfff0000000000000, 0xbff0000000000000]),
+    ):
+        f, i = f"f{width}", f"i{width}"
+        values = [struct.unpack("<" + fmt, b.to_bytes(width // 8, "little"))[0] for b in bits]
+        for op, reverse in (("lt", False), ("gt", False), ("lt", True), ("gt", True),
+                            ("le", False), ("ge", False), ("tee", False), ("flag", False)):
+            name = f"${f}_{op}_{int(reverse)}"
+            expr = "local.get 0 local.get 1"
+            if op == "flag":
+                expr = f"local.get 0 {f}.neg local.get 1 {f}.neg local.get 2"
+            elif op == "tee":
+                expr += f" local.tee 3 local.get 3 local.get 0 {f}.gt"
+            else:
+                expr += f" local.get {int(reverse)} local.get {int(not reverse)} {f}.{op}"
+            funcs.append(f"(func {name} (param {f} {f} i32) (result {i}) (local {f}) "
+                         f"{expr} select {i}.reinterpret_{f})")
+            for x, a in zip(bits, values):
+                for y, b in zip(bits, values):
+                    left, right = (b, a) if reverse else (a, b)
+                    flag = int(x != 0)
+                    cond = dict(lt=left < right, gt=left > right, le=a <= b, ge=a >= b,
+                                tee=b > a, flag=flag)[op]
+                    expected = x if cond else y
+                    if op == "flag":
+                        expected ^= 1 << (width - 1)
+                    checks.append(f"""(if ({i}.ne (call {name}
+                        ({f}.reinterpret_{i} ({i}.const {x})) ({f}.reinterpret_{i} ({i}.const {y}))
+                        (i32.const {flag})) ({i}.const {expected})) (then unreachable))""")
+        funcs.append(f"""(func $arith{width} (param {f} {f}) (result {f})
+            local.get 0 local.get 1 {f}.sub local.get 0 local.get 1 {f}.div {f}.add
+            local.get 0 local.get 1 {f}.mul {f}.add local.get 0 local.get 1 {f}.add {f}.sub)""")
+        checks.append(f"""(if ({f}.ne (call $arith{width} ({f}.const 6) ({f}.const 2))
+                              ({f}.const 11)) (then unreachable))""")
+    wasm = encode(conf, tmp, "select", f"""(module {" ".join(funcs)}
+        (func (export "_start") {" ".join(checks)}))""")
+    for cpu in ("x86-64-v2", "native", "x86-64-v3"):
+        exe = tmp / f"select-{cpu}"
+        run([aot, str(wasm), "--backend", "x64", "--target-cpu", cpu, "-o", str(exe)])
+        if cpu != "x86-64-v3":
+            run([str(exe)])
+        asm = run(["objdump", "-D", "-b", "binary", "-m", "i386:x86-64", str(exe)]).stdout
+        for suffix in ("ss", "sd"):
+            for op in ("min", "max", "add", "sub", "mul", "div"):
+                assert op + suffix in asm, (cpu, op, suffix)
+                if cpu != "native":
+                    assert ("v" + op + suffix in asm) == (cpu == "x86-64-v3"), (cpu, op, suffix)
+
+
+def check_loop_pins(aot: str, conf: str, tmp: Path) -> None:
+    # Keep eight values live around a second nest that needs their registers.
+    # An escaping branch or call must use the original allocation.
+    init = " ".join(f"local.get {j} i32.const {j} i32.add local.set {j}" for j in range(1, 9))
+    total = " ".join(f"local.get {j} i32.add" for j in range(1, 9))
+    funcs = []
+    for name, exit_op in (("nested", ""), ("jump", "br $exit"), ("cond", "i32.const 1 br_if $exit"),
+                          ("table", "local.get 0 br_table $exit $exit"), ("call", "call $tick")):
+        funcs.append(f"""(func (export "{name}") (param i32) (result i32)
+          (local i32 i32 i32 i32 i32 i32 i32 i32) (local $i i32) (local $sum i32) (local $j i32)
+          (loop $init (loop {init} {init}) local.get 1 i32.const 6 i32.lt_u br_if $init)
+          (block $exit (loop $outer
+            i32.const 2 local.set $j
+            (loop $inner
+              local.get $sum local.get $i i32.add i32.const 1 i32.add local.set $sum
+              local.get $j i32.const 1 i32.sub local.tee $j br_if $inner)
+            local.get 0 i32.load drop
+            local.get $i i32.const 1 i32.add local.tee $i i32.const 2 i32.eq
+            if {exit_op} end
+            local.get $i i32.const 4 i32.lt_u br_if $outer))
+          local.get $sum local.get $i i32.add {total})""")
+    wasm = encode(conf, tmp, "loop-pins", f"""(module (memory 1) (func $tick)
+        {" ".join(funcs)}
+        (func (export "sparse") (param i32) (result i32)
+          (local i32 i32 i32 i32 i32 i32 i32 i32) (local $i i32) (local $sum i32) (local $limit i32)
+          (loop $init (loop {init} {init}) local.get 1 i32.const 6 i32.lt_u br_if $init)
+          i32.const 100 local.set $limit
+          (block (loop
+            local.get $i local.get $limit i32.ge_u br_if 1
+            local.get $i local.get 0 i32.eq if
+              local.get $sum local.get $i i32.add local.set $sum
+              local.get $i i32.const 1 i32.store8
+            end
+            local.get $i i32.const 1 i32.add local.set $i br 0))
+          local.get $sum local.get $i i32.add {total})
+        (func (export "fields") (param i32) (result i32)
+          local.get 0 i32.load i32.eqz local.get 0 i32.load offset=4 i32.or
+          if unreachable end i32.const 1))""")
+    for mode, flags in (("checked", []), ("guard", ["--guard-pages"])):
+        lib = tmp / f"loop-pins-{mode}.so"
+        run([aot, str(wasm), "--backend", "x64", "--cdylib", *flags, "-o", str(lib)])
+        for name in ("nested", "jump", "cond", "table", "call"):
+            expected = 240 if name in ("nested", "call") else 224
+            assert call_cdylib_i32(lib, name, 0) == (0, expected), (name, mode)
+            assert call_cdylib_i32_trap(lib, name, 65533)[:2] == (1, TRAP_OOB)
+        assert call_cdylib_i32(lib, "sparse", 99) == (0, 415)
+        assert call_cdylib_i32(lib, "sparse", 100) == (0, 316)
+        assert call_cdylib_i32_trap(lib, "fields", 65532)[:2] == (1, TRAP_OOB)
+        assert call_cdylib_i32_trap(lib, "fields", 0)[:2] == (1, TRAP_UNREACHABLE)
+
+
+def check_simd_constants(aot: str, conf: str, tmp: Path) -> None:
+    shift = """(i8x16.shuffle 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27
+                   (v128.const i32x4 0 0 0 0) (local.get 0))"""
+    multiply = "(f32x4.mul (local.get 0) (v128.const f32x4 3.25 3.25 3.25 3.25))"
+    wasm = encode(conf, tmp, "simd-constants", f"""(module
+      (func $work (param v128) (result v128)
+        (f32x4.add (f32x4.add {multiply} {shift}) {multiply}))
+      (func (export "_start")
+        (if (v128.any_true (v128.xor (call $work (v128.const f32x4 2 4 6 8))
+            (v128.const f32x4 13 28 43 58))) (then unreachable))))""")
+    exe = tmp / "simd-constants"
+    run([aot, str(wasm), "--backend", "x64", "--target-cpu", "x86-64-v2", "-o", str(exe)])
+    run([str(exe)])
+    assert exe.read_bytes().count(struct.pack("<4f", *([3.25] * 4))) == 1
+    asm = run(["objdump", "-D", "-b", "binary", "-m", "i386:x86-64", str(exe)]).stdout
+    assert sum("mulps" in line and "%rip" in line for line in asm.splitlines()) == 2
+    before, shift_op, _ = asm.partition("pslldq")
+    assert shift_op and all("pxor" not in line for line in before.splitlines()[-3:])
+
+
 def check_simd_trunc_sat(aot: str, conf: str, tmp: Path) -> None:
     # Raw f32 bits keep both NaN signs and the adjacent values at 2^31 and 2^32.
     cases = [
         (0, 0x80000000, 1, 0x80000001),
+        (0xbf000000, 0xbf800000, 0xbf7fffff, 0xff800001),
         (0x40700000, 0xc0700000, 0x3f7fffff, 0x437fffff),
         (0x4effffff, 0x4f000000, 0x4f000001, 0x4f7fffff),
         (0x4f800000, 0x4f800001, 0x7f7fffff, 0x7f800000),
@@ -717,14 +842,14 @@ def check_simd_trunc_sat(aot: str, conf: str, tmp: Path) -> None:
             checks.append(f"""(if (v128.any_true (v128.xor
                 (i32x4.trunc_sat_f32x4_{suffix} (local.get $x))
                 (v128.const i32x4 {expected}))) (then unreachable))""")
+            for caps in ((0, 255, 65535, 0x7fffffff), (255, 255, 255, 0xffffffff)):
+                limits = " ".join(map(str, caps))
+                clamped = " ".join(str(min(v & 0xffffffff, c)) for v, c in zip(values, caps))
+                checks.append(f"""(if (v128.any_true (v128.xor
+                    (i32x4.min_u (i32x4.trunc_sat_f32x4_{suffix} (local.get $x))
+                        (v128.const i32x4 {limits}))
+                    (v128.const i32x4 {clamped}))) (then unreachable))""")
             if suffix == "u":
-                for caps in ((0, 255, 65535, 0x7fffffff), (255, 255, 255, 0xffffffff)):
-                    limits = " ".join(map(str, caps))
-                    clamped = " ".join(str(min(v, c)) for v, c in zip(values, caps))
-                    checks.append(f"""(if (v128.any_true (v128.xor
-                        (i32x4.min_u (i32x4.trunc_sat_f32x4_u (local.get $x))
-                            (v128.const i32x4 {limits}))
-                        (v128.const i32x4 {clamped}))) (then unreachable))""")
                 for lane, value in enumerate(values):
                     checks.append(f"""(if (i32.ne (i32.trunc_sat_f32_u
                         (f32x4.extract_lane {lane} (local.get $x)))
@@ -2855,6 +2980,9 @@ def main() -> int:
         check_copy_root_and_dom_cmp(aot, conf, cli, tmp)
         check_bb_only_self_assign(aot, conf, wgoose, tmp)
         check_ubound_sib_movzx_and_vpair(aot, conf, tmp)
+        check_float_select(aot, conf, tmp)
+        check_loop_pins(aot, conf, tmp)
+        check_simd_constants(aot, conf, tmp)
         check_simd_trunc_sat(aot, conf, tmp)
         check_scalar_fp_and_sse2_fill(aot, conf, tmp)
         check_baseline_vreg(aot, conf, tmp)

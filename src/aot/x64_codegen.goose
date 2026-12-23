@@ -1410,6 +1410,7 @@ fn x64_compile_func_body(
     var unroll_latch_ip: i64 = -1;
     var unroll_rem: i64 = 0;
     var sums = FloatSums {};
+    var pins = LoopPins {};
     var sparse_active: ActiveSparseLoop[>..] = [];
     var saved_blocks: u8[>..] = [];
     let use_saved_map = controls && !store && !a.native_gc && steps.len == 0;
@@ -1477,7 +1478,7 @@ fn x64_compile_func_body(
                 vs_ctx.memory64 = primary64;
                 vs_ctx.extra_off = 0;
                 vs_ctx.handler = handler;
-                vs_ctx.fast_ctrl = fast_ctrl_base && !v_fr.save_heights && fr_end == body_end_ip;
+                vs_ctx.fast_ctrl = fast_ctrl_base && pins.end < 0 && !v_fr.save_heights && fr_end == body_end_ip;
                 let end_ip, failed = vs_step_fast_run(a, v_fr, m, ip, blocks, vs_ctx, cold_stubs,
                     fast_stop_block && !v_fr.save_heights,
                     fast_stop_sw,
@@ -1533,7 +1534,7 @@ fn x64_compile_func_body(
                 }
             }
         }
-        if !hr_active && optimize && m.insns[ip].opcode == 0x03 && frame_bytes == total_locs * 8 {
+        if pins.end < 0 && !hr_active && optimize && m.insns[ip].opcode == 0x03 && frame_bytes == total_locs * 8 {
             let v_lp = vs;
             let shared_lp = v_lp && (v_lp.has_shared_regs || v_lp.frameless || v_lp.push_frame || v_lp.flocal_pinned_mask != 0
                 || a.free_r13_r14 || (v_lp.pinned_mask & (vs_reg_bit(R13) | vs_reg_bit(RDI) | vs_reg_bit(R11))) != 0);
@@ -2017,7 +2018,7 @@ fn x64_compile_func_body(
             let el = x64_new_label(a);
             let save_h = !use_saved_map || saved_blocks[ip - body.insns_start] != 0;
             if controls && save_h { store_save_height(a,save_slot,params); }
-            if optimize && op == 3 && library_stack_trap >= 0 && !spectre && !controls && !hr_active &&
+            if pins.end < 0 && optimize && op == 3 && library_stack_trap >= 0 && !spectre && !controls && !hr_active &&
                 !recording && !a.recording_layout && !a.outlining && !debug_info && !inline_body &&
                 steps.len == 0 && v_st && vs_active && v_st.callee_saved_calls {
                 vs_plan_checked_loop(a,v_st.reuse,m.insns[ip..body.insns_start+body.insns_len],ip);
@@ -2027,7 +2028,7 @@ fn x64_compile_func_body(
                     float_sums_enter(a, v_st, m, body_idx, ip, offsets, vector_globals, outer_end, library_stack_trap, primary64, sums);
                 }
             }
-            if op == 3 && optimize && !store && !spectre && !controls && !hr_active &&
+            if pins.end < 0 && op == 3 && optimize && !store && !spectre && !controls && !hr_active &&
                 !recording && !a.recording_layout && !a.outlining && !debug_info && !inline_body &&
                 m.memories.len > 0 && m.imported_memories == 0 && !first_memory.shared && steps.len == 0 && v_st && vs_active &&
                 a.isa >= 3 && !a.windows_abi && !a.small && fuel_trap < 0 &&
@@ -2039,7 +2040,7 @@ fn x64_compile_func_body(
                 let rest_pre = m.insns[ip..body.insns_start+body.insns_len];
                 x64_vec_loop(a, v_st, offsets, m, body_idx, rest_pre, primary64, el);
             }
-            if op == 3 && optimize && !store && !spectre && !controls && !hr_active &&
+            if pins.end < 0 && op == 3 && optimize && !store && !spectre && !controls && !hr_active &&
                 !recording && !a.recording_layout && !a.outlining && !debug_info && !inline_body &&
                 m.memories.len > 0 && m.imported_memories == 0 && !first_memory.shared && steps.len == 0 && v_st && vs_active &&
                 a.has_hw_caps && !a.windows_abi && !a.small && fuel_trap < 0 &&
@@ -2051,6 +2052,13 @@ fn x64_compile_func_body(
                     vs_vcache_clear(v_st);
                     vs_gpcache_clear(v_st);
                 }
+            }
+            // The vector fast path jumps to el, bypassing both swaps.
+            if op == 3 && pins.end < 0 && fast_vs_base && optimize && !a.baseline &&
+                !spectre && !controls && !hr_active && !sw_active && !a.exceptions &&
+                !a.recording_layout && !a.outlining && !debug_info && !inline_body &&
+                !a.windows_abi && !a.small && sums.count == 0 && v_st && vs_active {
+                vs_pin_loop(a, v_st, pins, m, body_idx, ip, body_end_ip, offsets);
             }
             if op == 0x03 && optimize && !store && !recording && !a.outlining && !a.recording_layout {
                 // In library functions, preserve the loop alignment
@@ -2123,7 +2131,7 @@ fn x64_compile_func_body(
                     }
                 }
             }
-            if op == 3 && optimize && !store && !spectre && !controls && !hr_active &&
+            if pins.end < 0 && op == 3 && optimize && !store && !spectre && !controls && !hr_active &&
                 !recording && !a.recording_layout && !a.outlining && !debug_info && !inline_body &&
                 m.memories.len > 0 && m.imported_memories == 0 && !first_memory.shared && steps.len == 0 && v_st && vs_active {
                 let rest = m.insns[ip..body.insns_start+body.insns_len];
@@ -2258,6 +2266,7 @@ fn x64_compile_func_body(
                         x64_flush_loop_tail(a, blk.end_lbl);
                     }
                 }
+                if ip == pins.end && v_st { vs_unpin_loop(a, v_st, pins, offsets); }
                 x64_bind(a, blk.end_lbl);
                 if ip == sums.exit_ip && v_st { float_sums_exit(a, v_st, offsets, sums); }
                 if v_st && vs_active {
