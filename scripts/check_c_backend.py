@@ -354,7 +354,7 @@ def check_tables(compiler, tmp):
     print("C externref isolation, indirect calls and post-trap table values passed")
 
 
-def scalar_floats(compiler, tmp):
+def scalar_floats(compiler, tmp, flags=()):
     """Use raw bits across ABI 8, including after a trapping conversion."""
     funcs = []
     calls = []
@@ -387,7 +387,23 @@ def scalar_floats(compiler, tmp):
             op = f"f{bits}.{action}"
             rhs = f"f{bits}.const -0 " if action in ("min", "max", "copysign") else ""
             add(op, f"{rhs}{op} i{bits}.reinterpret_f{bits}", bits)
-    api = compile_numeric(compiler, tmp, "scalar", "(module (memory 1) " + "\n".join(funcs) + ")")
+        if bits == 32:
+            for sign in ("s", "u"):
+                op = f"i32x4.trunc_sat_f32x4_{sign}"
+                add(op, f"f32x4.splat {op} i64x2.extract_lane 1", 64)
+    # Lanes on both sides of every saturation limit, in both operands.
+    lanes = [0, 1, 127, 128, 255, 256, 32767, 32768, 65280, 65407, 65408, 65409, 65535]
+    lanes.extend((n << 16) + low for n in (1, 0x7fff, 0x8000, 0xfffe, 0xffff) for low in (0, 0x7fff, 0x8000, 0xffff))
+    for wide, narrow in (("i16x8", "i8x16"), ("i32x4", "i16x8")):
+        for sign in ("s", "u"):
+            for half in (0, 1):
+                op = f"{narrow}.narrow_{wide}_{sign}"
+                funcs.append(f"""(func (export "{op}{half}") (param i64) (result i64)
+                    (i64x2.extract_lane {half} ({op}
+                      (i64x2.replace_lane 1 (i64x2.splat (local.get 0)) (i64.rotl (local.get 0) (i64.const 16)))
+                      (i64x2.splat (i64.xor (local.get 0) (i64.const -1))))))""")
+                calls.extend((f"{op}{half}".encode(), a << 32 | b) for a in lanes for b in lanes)
+    api = compile_numeric(compiler, tmp, "scalar", "(module (memory 1) " + "\n".join(funcs) + ")", flags=flags)
     ctx = api.wtime_aot_new(None, None, 65536, None)
     if not ctx:
         raise RuntimeError("C scalar module failed to instantiate")
@@ -416,10 +432,16 @@ def main():
             if compiler == args.bootstrap:
                 expected = numeric
             else:
-                for key, result in numeric.items():
-                    if result != expected[key]:
-                        raise AssertionError((key, result, expected[key]))
-                print(f"C scalar floats matched {len(numeric)} results and traps")
+                runs = [("baseline", numeric)]
+                if os.uname().machine == "x86_64":
+                    # SSE4.1 selects other conversions and narrowing.
+                    cpu = "x86-64-v2"
+                    runs.append((cpu, scalar_floats(compiler.resolve(), tmp, ["--target-cpu", cpu])))
+                for cpu, results in runs:
+                    for key, result in results.items():
+                        if result != expected[key]:
+                            raise AssertionError((cpu, key, result, expected[key]))
+                    print(f"C conversions and narrowing matched {len(results)} results and traps for {cpu}")
             fixtures(tmp)
             check(compiler.resolve(), tmp)
             if compiler == args.aot:

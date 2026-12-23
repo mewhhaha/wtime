@@ -868,7 +868,11 @@ workflow for version tags. It checks that the tag matches the package
 version and gathers five archives each for Linux x64 and ARM64, Intel
 and ARM64 macOS and Windows x64. PR builds stage the same 25 files,
 combined checksums and Homebrew formula without publishing. Only a
-tag build can publish the GitHub release and the two Linux images.
+release run can publish the GitHub release and the two Linux images.
+Start one by pushing the tag, or by running the workflow on `main` with
+the new tag as its input. The second way creates the tag on the tested
+commit, and fails if the tag exists or differs from the version in
+`ci.yml`.
 The formula requires OpenSSL 3 for the host. Windows consumers must
 install a provider in the directory described above.
 

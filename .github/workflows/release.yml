@@ -3,12 +3,38 @@ name: Release
 on:
   push:
     tags: ['v*']
+  # Release the head of main without pushing a tag first. GitHub only lets
+  # people with write access start this.
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Tag to create and publish; must match RELEASE_TAG in ci.yml (e.g. v0.18.40)'
+        required: true
+        type: string
 
 permissions:
   contents: read
 
+env:
+  TAG: ${{ inputs.tag || github.ref_name }}
+
 jobs:
+  check-tag:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check the branch and tag of a manual release
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          if [[ "$GITHUB_REF" != refs/heads/main ]]; then echo "::error::Start releases from main"; exit 1; fi
+          if ! grep -Fxq "  RELEASE_TAG: $TAG" .github/workflows/ci.yml; then
+            echo "::error::The tag does not match RELEASE_TAG in ci.yml"; exit 1
+          fi
+          existing=$(git ls-remote --tags origin "refs/tags/$TAG")
+          if [[ -n "$existing" ]]; then echo "::error::The tag already exists"; exit 1; fi
+
   verify:
+    needs: check-tag
     uses: ./.github/workflows/ci.yml
 
   publish:
@@ -27,12 +53,13 @@ jobs:
         run: |
           cd dist
           sha256sum --strict -c SHA256SUMS.txt
-          gh release create "$GITHUB_REF_NAME" ./* --repo "$GITHUB_REPOSITORY" \
-            --verify-tag --title "wtime $GITHUB_REF_NAME" --generate-notes
+          # A manual release has no tag yet, so create it on the tested commit.
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then ref=(--verify-tag); else ref=(--target "$GITHUB_SHA"); fi
+          gh release create "$TAG" ./* --repo "$GITHUB_REPOSITORY" \
+            "${ref[@]}" --title "wtime $TAG" --generate-notes
 
   publish-docker-arch:
     needs: publish
-    if: startsWith(github.ref, 'refs/tags/v')
     permissions:
       contents: read
       packages: write
@@ -61,8 +88,8 @@ jobs:
           cd dist
           sha256sum --strict -c SHA256SUMS.txt
           mkdir -p ../runner/out
-          tar -xf "wtime-run-$GITHUB_REF_NAME-${{ matrix.cpu }}-unknown-linux-gnu.tar.gz" -C ../runner/out
-          test "$(../runner/out/wtime-run --version)" = "wtime-run ${GITHUB_REF_NAME#v}"
+          tar -xf "wtime-run-$TAG-${{ matrix.cpu }}-unknown-linux-gnu.tar.gz" -C ../runner/out
+          test "$(../runner/out/wtime-run --version)" = "wtime-run ${TAG#v}"
       - uses: docker/login-action@v3
         with:
           registry: ghcr.io
@@ -92,7 +119,7 @@ jobs:
           docker pull --platform "$PLATFORM" "$REF"
           test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$REF")" = "$PLATFORM"
           run=(docker run --rm --read-only --network none --platform "$PLATFORM")
-          test "$("${run[@]}" "$REF" --version)" = "wtime-run ${GITHUB_REF_NAME#v}"
+          test "$("${run[@]}" "$REF" --version)" = "wtime-run ${TAG#v}"
           expected=$(sha256sum runner/out/wtime-run)
           actual=$("${run[@]}" --entrypoint sha256sum "$REF" /usr/local/bin/wtime-run)
           test "${expected%% *}" = "${actual%% *}"
@@ -109,7 +136,6 @@ jobs:
 
   publish-docker-manifest:
     needs: [publish-docker-arch]
-    if: startsWith(github.ref, 'refs/tags/v')
     permissions:
       contents: read
       packages: write
@@ -129,7 +155,6 @@ jobs:
       - name: Create and push multi-arch GHCR manifest
         run: |
           set -euo pipefail
-          TAG="${GITHUB_REF_NAME}"
           VERSION="${TAG#v}"
           OWNER="${GITHUB_REPOSITORY_OWNER,,}"
           IMAGE="ghcr.io/${OWNER}/wtime-run"
