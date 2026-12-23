@@ -4,6 +4,19 @@ All notable changes to `wtime` are documented in this file.
 
 ## Unreleased
 
+### Changed
+
+- Stop returning out of an outer function in the store collector and the WASI
+  import tables. One such return makes `goosew` check for an unwind after every
+  call in the linked program and disables its scalar-replacement passes, which
+  cost Pen's embedded interpreter about 20 percent per frame (`#60`).
+
+### Fixed
+
+- Accept `nan`, `inf` and `infinity` in `env.bench_input_f64` for x64 and ARM64
+  executables, as `wtime-goose` does. They stopped the program with
+  `Host: host failure` (`src/aot/support/numbers.goose`, `#62`).
+
 ## [0.18.40] - 2026-12-23
 
 ### Changed
