@@ -5176,6 +5176,21 @@ fn compile_x64_emit_all(
     // Without checks a wild address can miss the reservation. Report any fault.
     let fault_window: u64 = if a.trusted64 { 0xffffffffffffffff } else { guard_window };
     if a.implicit_guards || a.implicit_guards64 { x64_install_guard_sigsegv(a, trap_lbl, fault_window); }
+    if x64_stack_mib > 0 {
+        // Run the guest on a stack of its own. The context stays on the system's stack.
+        x64_xor_rr(a, false, RDI, RDI);
+        x64_mov_ri64(a, RSI, (x64_stack_mib as u64) << 20);
+        x64_mov_ri32(a, RDX, 3);
+        x64_mov_ri32(a, R10, 0x24022); // private, anonymous, no reserve, stack
+        x64_mov_ri64(a, R8, 0xffffffffffffffff);
+        x64_xor_rr(a, false, R9, R9);
+        x64_mov_ri32(a, RAX, 9);
+        x64_syscall(a);
+        x64_cmp_ri(a, true, RAX, 0);
+        x64_jcc(a, CC_L, trap_lbl);
+        x64_mov_ri64(a, RSP, (x64_stack_mib as u64) << 20);
+        x64_add_rr(a, true, RSP, RAX);
+    }
     if a.snapshot_restore >= 0 {
         // An image replaces everything that initialization and _start up to
         // the wt_snapshot call would do.

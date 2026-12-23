@@ -9,6 +9,7 @@ All notable changes to `wtime` are documented in this file.
 - Standalone x64 programs can write an executable that starts from their
   current memory (`wt_snapshot`), fork workers with `--allow-fork` (`wt_fork`
   and its message calls) and read file identities (`wt_stat`).
+- `--native-stack-mib N` gives a standalone x64 program a larger stack.
 
 ### Changed
 

@@ -109,6 +109,21 @@ def main():
             check(run(image, "--allow-files", tmp), memory + ["1", *fields, "-1"])
             check(run(image, "--allow-files", tmp, "--allow-fork"), memory + ["1", *fields, *forked])
 
+        # Recursion that takes about 150 MiB, also from an image.
+        wat.write_text("""(module
+          (import "env" "wt_snapshot" (func $snapshot (param i64 i64) (result i32)))
+          (memory i64 1)
+          (data (i64.const 0) "image")
+          (func $down (param i64) (result i64)
+            local.get 0 i64.eqz if (result i64) i64.const 0 else
+              local.get 0 i64.const 1 i64.sub call $down local.get 0 i64.add i64.const 3 i64.rotl end)
+          (func (export "wt_resume") i64.const 5000000 call $down drop)
+          (func (export "_start") i64.const 0 i64.const 5 call $snapshot drop
+            i64.const 5000000 call $down drop))""")
+        subprocess.run([args.wat2wasm, "--enable-memory64", wat, "-o", wasm], check=True)
+        subprocess.run([aot, wasm, "--backend", "x64", "-o", program, "--native-stack-mib", "2000"], check=True)
+        assert run(program, "--allow-files", tmp) == run(image) == []
+
         wat.write_text(WAT.replace('"wt_resume"', '"other"'))
         subprocess.run([args.wat2wasm, "--enable-memory64", wat, "-o", wasm], check=True)
         for backend, message in ("x64", "wt_resume"), ("aarch64", "wt_snapshot"):

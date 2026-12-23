@@ -30,6 +30,7 @@ var x64_map_functions: bool = false;
 var x64_map_labels: i64[>..] = [];
 var x64_map_text: u8[>..] = [];
 var x64_trusted_memory: bool = false; // set from --unsafe-no-memory-checks before compilation
+var x64_stack_mib: i64 = 0; // set from --native-stack-mib
 let MEM64_GUARD_TAIL: u64 = 0x400000; // 4 MiB PROT_NONE tail for standalone memory64 guard-page BCE
 
 // Condition codes (0x80 + cc for jcc rel32, 0x90 + cc for setcc)

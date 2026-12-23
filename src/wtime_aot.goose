@@ -636,6 +636,7 @@ fn main() {
     if options.profile == 0 {
         waot::check_target(options);
         waot::x64_trusted_memory = options.trusted_memory;
+    waot::x64_stack_mib = options.stack_mib;
     waot::x64_map_functions = options.function_map;
         if is_build { waot::check_time(options,start); }
         if plan { waot::launcher_plan(options); exit(0); }
@@ -688,6 +689,7 @@ fn main() {
     }
     waot::check_target(options);
     waot::x64_trusted_memory = options.trusted_memory;
+    waot::x64_stack_mib = options.stack_mib;
     waot::x64_map_functions = options.function_map;
     if is_build { waot::check_time(options,start); }
     if plan { waot::launcher_plan(options); exit(0); }

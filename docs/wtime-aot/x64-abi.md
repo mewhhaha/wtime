@@ -363,6 +363,13 @@ view and check both the offset and available byte count before copying.
 The normal active-call depth and trap rules apply. See the
 [Surf integration probe](surf.md) for a complete host example.
 
+### Native stack of standalone executables
+
+A standalone x64 program runs on the stack that the system gives the process,
+usually 8 MiB, and ends with a segmentation fault below it.
+`--native-stack-mib N` gives the guest a mapping of N MiB instead, up to
+64 GiB. Only used pages take memory.
+
 ### Program images and forked workers in standalone executables
 
 Standalone x64 executables have six more `env` imports. A Goose program
