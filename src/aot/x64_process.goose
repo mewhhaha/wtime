@@ -17,7 +17,7 @@ let SAVED_BASE: i32 = 280;
 
 // Imports that only the Linux x64 standalone target implements.
 fn x64_only_import(name: const u8[:]) -> bool {
-    return name == "wt_snapshot" || name == "wt_stat" ||
+    return name == "wt_snapshot" || name == "wt_stat" || name == "gs_os_is_terminal" ||
         name == "wt_fork" || name == "wt_fork_send" || name == "wt_fork_receive" || name == "wt_fork_wait";
 }
 

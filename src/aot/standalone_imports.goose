@@ -93,6 +93,7 @@ fn standalone_signature(m: const wdec::Module&, imp: wdec::ImportRec) -> bool {
     }
     if name == "gs_os_write_file" || name == "gs_os_write_file_atomic" || name == "gs_os_append_file" ||
        name == "gs_os_rename_file" || name == "gs_os_realpath" { return n == 2 || n == 4; }
+    if name == "gs_os_is_terminal" { return n == 1; }
     if name == "wt_snapshot" { return integer_result && (n == 1 || n == 2); }
     if name == "wt_fork" { return integer_result && n == 0; }
     if name == "wt_fork_send" { return integer_result && (n == 2 || n == 3); }
