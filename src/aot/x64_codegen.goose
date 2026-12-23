@@ -4564,18 +4564,6 @@ fn compile_x64_emit_opt_bodies(
             return e;
         }
     }
-    if use_icf {
-        for bi in 0..m.bodies.len {
-            if live_funcs[bi] != 0 && canon[bi] != (bi as i32) {
-                let fidx = (m.imported_funcs as i64) + bi;
-                let cfidx = (m.imported_funcs as i64) + (canon[bi] as i64);
-                a.labels[func_lbls[fidx]] = a.labels[func_lbls[cfidx]];
-                if fast_lbls[fidx] >= 0 && fast_lbls[cfidx] >= 0 {
-                    a.labels[fast_lbls[fidx]] = a.labels[fast_lbls[cfidx]];
-                }
-            }
-        }
-    }
     for flbl, ty in all_cold_stubs.fast_dispatch {
         if flbl >= 0 {
             x64_bind(a, flbl);
@@ -4608,6 +4596,20 @@ fn compile_x64_emit_opt_bodies(
         vs_emit_cold_stubs(a, all_cold_stubs);
     }
     x64_flush_cold(a);
+    // Entry adapters can live in the cold section. Their labels are final only
+    // after the flush, so share them between identical bodies here.
+    if use_icf {
+        for bi in 0..m.bodies.len {
+            if live_funcs[bi] != 0 && canon[bi] != (bi as i32) {
+                let fidx = (m.imported_funcs as i64) + bi;
+                let cfidx = (m.imported_funcs as i64) + (canon[bi] as i64);
+                a.labels[func_lbls[fidx]] = a.labels[func_lbls[cfidx]];
+                if fast_lbls[fidx] >= 0 && fast_lbls[cfidx] >= 0 {
+                    a.labels[fast_lbls[fidx]] = a.labels[fast_lbls[cfidx]];
+                }
+            }
+        }
+    }
     a.cold_outlining = saved_cold_out;
     return wtype::err_ok();
 }

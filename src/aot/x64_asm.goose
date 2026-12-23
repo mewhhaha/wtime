@@ -2108,6 +2108,7 @@ fn x64_patch_fixups_pic(a: X64Asm&, code_vaddr: u64, rodata_vaddr: u64, bss_vadd
     for fx in a.fixups {
         if fx.kind == 0 {
             let target = a.labels[fx.label];
+            assert(target >= 0);
             let rel = (target - (fx.pos + 4)) as! i32;
             let u = rel as! u32;
             a.code[fx.pos] = u as! u8;
