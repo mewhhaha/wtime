@@ -4,6 +4,20 @@ All notable changes to `wtime` are documented in this file.
 
 ## Unreleased
 
+### Changed
+
+- Compile Wasm float-to-integer saturation and lane narrowing to single x86-64
+  instructions in the C backend. `i32x4.trunc_sat_f32x4_s/u` and the four
+  128-bit `narrow` operations use SSE4.1 where the target CPU has it, and scalar
+  `i32.trunc_sat_f32_s/u` only checks for NaN and range after converting. The
+  C compiler used to split these into separate lanes with branches
+  (`src/aot/templates/c_simd.in`).
+- Turn more of the bounds checks that Squid emits into direct jumps in x64
+  libraries. Two comparisons joined by `or` before a trap now fuse with a tee or
+  a lane read between them, and one branch that leaves operands behind no
+  longer turns this off for its whole function. A squid-font draw loop
+  that needs both runs 13 to 23% faster (`src/aot/x64_vreg.goose`).
+
 ### Fixed
 
 - Accept `nan`, `inf` and `infinity` in `env.bench_input_f64` for x64 and ARM64

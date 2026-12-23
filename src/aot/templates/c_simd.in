@@ -10,12 +10,20 @@
 #endif
 
 static inline int32_t wt_i32_trunc_sat_f32_s(float a) {
+#if defined(__SSE2__)
+    int32_t r = _mm_cvttss_si32(_mm_set_ss(a));
+    if (r != INT32_MIN) return r;
+#endif
     if (isnan(a)) return 0;
     if (a <= -2147483648.0f) return INT32_MIN;
     if (a >= 2147483648.0f) return INT32_MAX;
     return (int32_t)a;
 }
 static inline int32_t wt_i32_trunc_sat_f32_u(float a) {
+#if defined(__SSE2__) && defined(__x86_64__)
+    int64_t r = _mm_cvttss_si64(_mm_set_ss(a));
+    if ((uint64_t)r <= UINT32_MAX) return (int32_t)(uint32_t)r;
+#endif
     if (isnan(a) || a <= 0.0f) return 0;
     if (a >= 4294967296.0f) return (int32_t)UINT32_MAX;
     return (int32_t)(uint32_t)a;
@@ -241,10 +249,27 @@ WT_ARITH(f3, f64, /)
         } \
         return wt_from_##dst(r); \
     }
+#if defined(__SSE4_1__)
+#define WT_PACK(op, pack) \
+    WT_BINARY(op) { \
+        __m128i x, y; \
+        memcpy(&x, &a, 16); \
+        memcpy(&y, &b, 16); \
+        x = pack(x, y); \
+        memcpy(&a, &x, 16); \
+        return a; \
+    }
+WT_PACK(65, _mm_packs_epi16)
+WT_PACK(66, _mm_packus_epi16)
+WT_PACK(85, _mm_packs_epi32)
+WT_PACK(86, _mm_packus_epi32)
+#undef WT_PACK
+#else
 WT_NARROW(65, i16, i8, 8, -128, 127)
 WT_NARROW(66, i16, u8, 8, 0, 255)
 WT_NARROW(85, i32, i16, 4, -32768, 32767)
 WT_NARROW(86, i32, u16, 4, 0, 65535)
+#endif
 #undef WT_NARROW
 
 #define WT_SAT(op, tag, lanes, operator, lo, hi) \
@@ -357,8 +382,35 @@ WT_FLOAT_MINMAX(f4, f5, f6, f7, f64, 2)
 
 WT_MAP(5e, f64, f32, 2, (float)x[i])
 WT_MAP(5f, f32, f64, 2, (double)x[i])
+#if defined(__SSE4_1__)
+WT_UNARY(f8) {
+    __m128 x;
+    memcpy(&x, &a, 16);
+    // Out of range converts to INT32_MIN. Flip that to INT32_MAX above the
+    // range, and clear lanes that hold a NaN.
+    __m128i high = _mm_castps_si128(_mm_cmpge_ps(x, _mm_set1_ps(2147483648.0f)));
+    __m128i number = _mm_castps_si128(_mm_cmpord_ps(x, x));
+    __m128i r = _mm_and_si128(_mm_xor_si128(_mm_cvttps_epi32(x), high), number);
+    memcpy(&a, &r, 16);
+    return a;
+}
+WT_UNARY(f9) {
+    __m128 x;
+    memcpy(&x, &a, 16);
+    // The first operand is dropped when it is a NaN.
+    x = _mm_max_ps(x, _mm_setzero_ps());
+    __m128 half = _mm_set1_ps(2147483648.0f);
+    // Convert the part below 2^31 and the rest apart; the rest saturates.
+    __m128i rest = _mm_cvttps_epi32(_mm_max_ps(_mm_sub_ps(x, half), _mm_setzero_ps()));
+    __m128i over = _mm_castps_si128(_mm_cmpge_ps(x, _mm_set1_ps(4294967296.0f)));
+    __m128i r = _mm_or_si128(_mm_add_epi32(_mm_cvttps_epi32(x), rest), over);
+    memcpy(&a, &r, 16);
+    return a;
+}
+#else
 WT_MAP(f8, f32, i32, 4, wt_i32_trunc_sat_f32_s(x[i]))
 WT_MAP(f9, f32, i32, 4, wt_i32_trunc_sat_f32_u(x[i]))
+#endif
 WT_UNARY(fa) { return wt_from_f32(__builtin_convertvector(wt_as_i32(a), wt_f32)); }
 WT_UNARY(fb) { return wt_from_f32(__builtin_convertvector(wt_as_u32(a), wt_f32)); }
 WT_MAP(fc, f64, i32, 2, wt_i32_trunc_sat_f64_s(x[i]))
