@@ -19,6 +19,14 @@ python3 -B scripts/check_reactor_threads.py "$tools" --build "$platform"
 python3 -B scripts/build.py "${flags[@]}" --system-tls --out-dir build/tls \
     --target wtime-run --target wtime-tls-policy --target wtime-tls-p2 --target wtime-tls-p3
 
+if [[ $platform == macos_arm ]]; then
+    # Inputs for the executables that the Mac compiler produces by itself.
+    goosew tests/fixtures/aot/standalone_host.goose --target wasm-direct --wasm-memory64 --wasm-fixed-regions \
+        --wasm-max-pages 4096 -O2 -o "$tools/standalone-host.wasm"
+    python3 -B scripts/build.py --target wtime-aot
+    cp build/wtime-aot.wasm "$tools/"
+fi
+
 if [[ $platform == windows ]]; then
     cp build/*.exe build/wtime-conformance.exe.json build/wtime_c_api.dll build/wtime_c_api*.lib "$tools/"
     cp build/tls/*.exe "$tools/$tls/"

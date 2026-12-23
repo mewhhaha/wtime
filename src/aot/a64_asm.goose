@@ -44,6 +44,7 @@ root struct A64Asm {
     implicit_guards32: bool = false,
     implicit_guards64: bool = false,
     compress: bool = false,
+    macos: bool = false, // a guest program for macOS, unlike the private Mac tools
     use_local_traps: bool = false,
     local_trap_words: i64[21] = [-1; 21],
     store_memory: bool = false,
@@ -491,6 +492,10 @@ fn a64_patch(a: A64Asm&, packed: bool = false, store_code: i64 = 0, gap: u64 = 0
     }
     return true;
 }
+
+// Requests from macOS programs without a Linux equivalent.
+let MAC_SIGACTION: u32 = 0x7005;
+let MAC_FD_PATH: u32 = 0x7006;
 
 fn a64_syscall(a: A64Asm&, nr: u32) {
     a64_movz(a,true,8,nr,0);

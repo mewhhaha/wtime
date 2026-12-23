@@ -12,7 +12,6 @@ extern fn sys_close(fd: i64) -> i64;
 extern fn sys_random(data: u8[:], flags: i64) -> i64;
 extern fn sys_sleep(request: i64[2]&, remaining: i64[2]&) -> i64;
 extern fn sys_cwd(buf: u8[:]) -> i64;
-extern fn sys_readlink(name: u8[64]&, buf: u8[:]) -> i64;
 extern fn sys_openat2(fd: i64, path: u8[4096]&, how: i64[3]&, size: i64) -> i64;
 extern fn sys_unlinkat(fd: i64, name: u8[256]&, flags: i64) -> i64;
 extern fn sys_renameat(fd: i64, name: u8[256]&, dest: i64, new_name: u8[256]&) -> i64;
@@ -152,26 +151,6 @@ export fn gs_os_read_stdin(control: i64) {
     let _ = gs_os_read_stdin_max(control, 0x7fffffffffffffff);
 }
 
-// Resolve each granted directory through its pinned fd. Use its absolute
-// name only to choose the relative suffix for the kernel's openat2 call.
-fn descriptor_path(fd: i64, buf: u8[:]) -> i64 {
-    var link: u8[64] = [0; 64];
-    let prefix = "/proc/self/fd/";
-    for i in prefix.len { link[i] = prefix[i]; }
-    var v = fd;
-    var last = prefix.len;
-    while v >= 10 { v /= 10; last += 1; }
-    v = fd;
-    while last >= prefix.len {
-        link[last] = (48 + v % 10) as u8;
-        last -= 1;
-        v /= 10;
-    }
-    let n = sys_readlink(link, buf);
-    if n <= 0 || n >= buf.len { return -1; }
-    return n;
-}
-
 fn normalize(ptr: i64, len: i64, directory: bool, path: u8[4096]&) -> i64 {
     guest_check(ptr, len);
     if len <= 0 || len >= path.len { return -1; }
@@ -204,38 +183,40 @@ fn normalize(ptr: i64, len: i64, directory: bool, path: u8[4096]&) -> i64 {
     return pos;
 }
 
-fn open_granted(path: const u8[4096]&, length: i64, flags: i64, mode: i64, parent: bool) -> i64 {
+// Set relative to the part of the path, or of its parent, below one grant.
+fn below_grant(fd: i64, path: const u8[4096]&, length: i64, parent: bool, relative: u8[4096]&) -> bool {
     var root: u8[4096] = [0; 4096];
+    let n = descriptor_path(fd, root);
+    if n <= 0 || length < n { return false; }
+    for j in n { if root[j] != path[j] { return false; } }
+    if length > n && n > 1 && path[n] != '/' { return false; }
+    var start = n;
+    if length > n && path[n] == '/' { start += 1; }
+    var end = length;
+    if parent {
+        if start == length { return false; }
+        while end > start && path[end - 1] != '/' { end -= 1; }
+        if end > start { end -= 1; }
+    }
+    if start == end {
+        relative[0] = '.';
+        relative[1] = 0;
+    } else {
+        for j in end - start { relative[j] = path[start + j]; }
+        relative[end - start] = 0;
+    }
+    return true;
+}
+
+fn open_granted(path: const u8[4096]&, length: i64, flags: i64, mode: i64, parent: bool) -> i64 {
     var relative: u8[4096] = [0; 4096];
     var how: i64[3] = [flags, mode, 8]; // RESOLVE_BENEATH
     for i in 32 {
         let fd = grant_fd(i);
         if fd < 0 { break; }
-        let n = descriptor_path(fd, root);
-        if n <= 0 || length < n { continue; }
-        var matched = true;
-        for j in n { if root[j] != path[j] { matched = false; break; } }
-        if !matched || (length > n && n > 1 && path[n] != '/') { continue; }
-        var start = n;
-        if length > n && path[n] == '/' { start += 1; }
-        var end = length;
-        if parent {
-            if start == length { continue; }
-            while end > start && path[end - 1] != '/' { end -= 1; }
-            if end > start { end -= 1; }
-        }
-        if start == end {
-            relative[0] = '.';
-            relative[1] = 0;
-        } else {
-            for j in end - start { relative[j] = path[start + j]; }
-            relative[end - start] = 0;
-        }
-        for _ in 8 {
-            let opened = sys_openat2(fd, relative, how, 24);
-            if opened >= 0 { return opened; }
-            if opened != -11 { break; }
-        }
+        if !below_grant(fd, path, length, parent, relative) { continue; }
+        let opened = open_beneath(fd, relative, how);
+        if opened >= 0 { return opened; }
     }
     return -1;
 }
@@ -298,13 +279,9 @@ extern fn sys_fsync(fd: i64) -> i64;
 extern fn sys_getdents(fd: i64, data: u8[:]) -> i64;
 
 fn check_kind(ptr: i64, len: i64, directory: bool) -> i32 {
-    let fd = open_path(ptr, len, directory, 0x280000, 0); // O_PATH | O_CLOEXEC
-    if fd < 0 { return 0; }
-    var stat: i64[18] = [0; 18];
-    let rc = sys_fstat(fd, stat);
-    let _ = sys_close(fd);
+    let mode = path_mode(ptr, len, directory);
     let kind: i64 = if directory { 0x4000 } else { 0x8000 };
-    return if rc == 0 && (stat[3] & 0xf000) == kind { 1 } else { 0 };
+    return if mode >= 0 && (mode & 0xf000) == kind { 1 } else { 0 };
 }
 
 export fn gs_os_file_exists(ptr: i64, len: i64) -> i32 { return check_kind(ptr, len, false); }
@@ -515,7 +492,7 @@ fn list_files(fd: i64, buf: i64, limit: i64) -> i64 {
             if n - pos < 20 { return -1; }
             let size = (data[pos + 16] as i64) + (data[pos + 17] as i64) * 256;
             if size < 20 || size > n - pos { return -1; }
-            let start = pos + 19;
+            let start = pos + DIRENT_NAME;
             pos += size;
             var end = start;
             var skip = false;
