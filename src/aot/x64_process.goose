@@ -16,6 +16,12 @@ let SAVED_GLOBALS: i32 = 264;
 let SAVED_SIZE: i32 = 272;
 let SAVED_BASE: i32 = 280;
 
+// Imports that only the Linux x64 standalone target implements.
+fn x64_only_import(name: const u8[:]) -> bool {
+    return name == "wt_snapshot" || name == "wt_stat" || name == "gs_os_is_terminal" ||
+        name == "wt_fork" || name == "wt_fork_send" || name == "wt_fork_receive" || name == "wt_fork_wait";
+}
+
 fn process_import(name: const u8[:]) -> bool {
     return name == "wt_tool_address" || name == "wt_tool_call" ||
         name == "wt_tls_pair" || name == "wt_tls_address" || name == "wt_tls_call" || name == "wt_map_open" || name == "wt_map_input" || name == "wt_map_next" || name == "wt_map_close" ||
@@ -40,7 +46,7 @@ fn process_import(name: const u8[:]) -> bool {
         name == "gs_os_file_exists" || name == "gs_os_is_dir" || name == "gs_os_read_file" ||
         name == "gs_os_write_file" || name == "gs_os_append_file" || name == "gs_os_arg_count" ||
         name == "gs_os_arg" || name == "gs_os_resource_dir" || name == "gs_os_getenv" ||
-        name == "gs_find_any" || name == "gs_find_pair";
+        name == "gs_find_any" || name == "gs_find_pair" || x64_only_import(name);
 }
 
 let HOST_STATE: i32 = 952; // in the program's context
@@ -502,7 +508,64 @@ fn process_signal_address(a: X64Asm&) {
     x64_ud2(a);
 }
 
+// Bindings of support/snapshot.goose.
+fn snapshot_primitive(a: X64Asm&, name: const u8[:], standalone: bool) -> bool {
+    if name == "guest_size" || name == "guest_globals" {
+        x64_mov_rm(a, true, RAX, R15, if name == "guest_size" { SAVED_SIZE } else { SAVED_GLOBALS });
+        host_return(a, 0, true);
+    } else if name == "guest_resize" {
+        x64_mov_rm(a, true, RAX, RSP, 8);
+        x64_mov_mr(a, true, R15, SAVED_SIZE, RAX);
+        host_return(a, 1, false);
+    } else if name == "guest_pages" || name == "fork_state" {
+        x64_mov_rm(a, true, RAX, R15, SAVED_CTX); // the page count is its first word
+        if name == "fork_state" { x64_add_ri(a, true, RAX, FORK_STATE); }
+        host_return(a, 0, true);
+    } else if name == "guest_region_meta" || name == "guest_region_count" {
+        x64_mov_ri64(a, RAX, (if name == "guest_region_meta" { a.region_meta } else { a.region_count }) as u64);
+        host_return(a, 0, true);
+    } else if name == "guest_globals_size" {
+        x64_lea_rip(a, RAX, 2, a.snapshot_slot + 16);
+        x64_mov_rm(a, true, RAX, RAX, 0);
+        host_return(a, 0, true);
+    } else if name == "snapshot_slot" {
+        x64_lea_rip(a, RAX, 2, a.snapshot_slot);
+        host_return(a, 0, true);
+    }
+    else if name == "root_cache" {
+        if standalone {
+            x64_mov_rm(a, true, RAX, R15, SAVED_CTX);
+            x64_add_ri(a, true, RAX, ROOT_GRANT);
+        } else { x64_xor_rr(a, false, RAX, RAX); }
+        host_return(a, 0, true);
+    }
+    else if name == "output_left" {
+        x64_mov_rm(a, true, RDX, R15, SAVED_CTX);
+        x64_mov_rm(a, true, RAX, RDX, OUTPUT_LIMIT);
+        x64_mov_rm(a, true, RCX, RDX, FILE_WRITTEN);
+        x64_sub_rr(a, true, RAX, RCX);
+        host_return(a, 0, true);
+    } else if name == "send_buffer" {
+        x64_mov_rm(a, true, RDI, RSP, 24);
+        x64_mov_rm(a, true, RSI, RSP, 16);
+        x64_mov_rm(a, true, RDX, RSP, 8);
+        x64_mov_ri32(a, R10, 0x4000); // MSG_NOSIGNAL
+        x64_xor_rr(a, false, R8, R8);
+        x64_xor_rr(a, false, R9, R9);
+        x64_mov_ri32(a, RAX, 44); // sendto
+        x64_syscall(a);
+        host_return(a, 3, true);
+    }
+    else if name == "sys_map" { process_syscall(a, 9, 6, 0); }
+    else if name == "sys_sendfile" { process_syscall(a, 40, 4, 0); }
+    else if name == "sys_preadv" { process_syscall(a, 295, 4, 2); }
+    else if name == "sys_dup3" { process_syscall(a, 292, 3, 0); }
+    else { return false; }
+    return true;
+}
+
 fn process_primitive(a: X64Asm&, name: const u8[:], reserve: i64, wide: bool, fail: i64, thread: i64 = -1, standalone: bool = false) {
+    if snapshot_primitive(a, name, standalone) { return; }
     if name == "guest_append" || name == "append_buffer" { process_append(a, reserve, wide, fail, name == "append_buffer"); }
     else if name == "guest_copy" || name == "guest_store" || name == "guest_check" || name == "read_guest_stdin" { process_guest_access(a, name, fail); }
     else if name == "host_tls_call" { x64_host_tls(a,fail); }

@@ -24,6 +24,14 @@ let R14: u8 = 14;
 let R15: u8 = 15;
 // Capability bits 0..1 share the library initialization word (bit 2).
 let HW_CAPS_SLOT: i32 = 48;
+// --function-map: fast-entry label of each wasm function, then the finished
+// "address index" lines.
+var x64_map_functions: bool = false;
+var x64_map_labels: i64[>..] = [];
+var x64_map_text: u8[>..] = [];
+var x64_huge_pages: bool = false; // set from --huge-pages before compilation
+var x64_trusted_memory: bool = false; // set from --unsafe-no-memory-checks before compilation
+var x64_stack_mib: i64 = 0; // set from --native-stack-mib
 let MEM64_GUARD_TAIL: u64 = 0x400000; // 4 MiB PROT_NONE tail for standalone memory64 guard-page BCE
 
 // Condition codes (0x80 + cc for jcc rel32, 0x90 + cc for setcc)
@@ -220,6 +228,9 @@ root struct X64Asm {
     native_program: bool = false,
     implicit_guards: bool = false,
     implicit_guards64: bool = false,
+    // --unsafe-no-memory-checks: memory64 accesses rely on the reservation
+    // faulting. An address past the reservation is not caught.
+    trusted64: bool = false,
     static_table0: bool = false,
     static_table0_slots: i32[>..] = [],
     free_r13_r14: bool = false,
@@ -255,6 +266,13 @@ root struct X64Asm {
     extra_end: i32 = 16384,
     profile_base: i32 = 920,
     signal_state: bool = false,
+    // Standalone executables that import env::wt_snapshot.
+    snapshot_slot: i64 = -1, // .rodata offset of { image file offset, header size, globals size }
+    snapshot_resume: i64 = -1, // function index of the wt_resume export
+    snapshot_restore: i64 = -1, // label of the startup support function
+    snapshot_init: i64 = -1,
+    region_meta: i64 = -1,
+    region_count: i64 = 0,
     code: u8[>..] = [],
     rodata: u8[>..] = [],
     labels: i64[>..] = [],
@@ -2101,6 +2119,7 @@ fn x64_patch_fixups_pic(a: X64Asm&, code_vaddr: u64, rodata_vaddr: u64, bss_vadd
     for fx in a.fixups {
         if fx.kind == 0 {
             let target = a.labels[fx.label];
+            assert(target >= 0);
             let rel = (target - (fx.pos + 4)) as! i32;
             let u = rel as! u32;
             a.code[fx.pos] = u as! u8;

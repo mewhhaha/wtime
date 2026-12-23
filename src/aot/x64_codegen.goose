@@ -94,9 +94,11 @@ fn x64_scalar_bounds(a: X64Asm&, wide: bool, offset: u64, width: u64, trap: i64,
         return;
     }
     if a.implicit_guards64 && mem0 && wide && !spectre && offset <= MEM64_GUARD_TAIL && width <= MEM64_GUARD_TAIL - offset {
-        if a.free_r13_r14 { x64_alu_rm(a, true, 0x3B, RAX, R15, a.mem0_len_slot); }
-        else { x64_cmp_rr(a, true, RAX, R13); }
-        x64_jcc(a, CC_AE, trap);
+        if !a.trusted64 {
+            if a.free_r13_r14 { x64_alu_rm(a, true, 0x3B, RAX, R15, a.mem0_len_slot); }
+            else { x64_cmp_rr(a, true, RAX, R13); }
+            x64_jcc(a, CC_AE, trap);
+        }
         if offset != 0 {
             x64_add_ri(a, true, RAX, offset as! i32);
         }
@@ -118,6 +120,14 @@ fn x64_scalar_bounds(a: X64Asm&, wide: bool, offset: u64, width: u64, trap: i64,
     x64_jcc(a,CC_AE,trap);
     x64_alu_rr(a,true,0x19,R11,R11); // sbb r11, r11
     x64_and_rr(a,true,RAX,R11);
+}
+
+fn x64_map_record(functions: const i64[:], fast: const i64[:]) {
+    if !x64_map_functions { return; }
+    x64_map_labels.clear();
+    for label, index in functions {
+        x64_map_labels.push(if index < fast.len && fast[index] >= 0 { fast[index] } else { label });
+    }
 }
 
 fn x64_emit_trap_exit(a: X64Asm&, exit_lbl: i64) -> i64 {
@@ -3950,7 +3960,7 @@ fn x64_init_memory(a: X64Asm&, m: const wdec::Module&, guards: bool, trap_lbl: i
             // need larger regions for Store images and native component frames.
             if m.memories[0].limits.has_max {
                 max_pages = m.memories[0].limits.max;
-                let cap = (if private_host { 549755813888 as u64 } else { 274877906944 as u64 })>>shift;
+                let cap = (if private_host { 549755813888 as u64 } else { 8796093022208 as u64 })>>shift;
                 if max_pages > cap { max_pages = cap; }
             }
             let init_lim: u64 = if a.implicit_guards64 { ((0xffffffffffffffff as u64) - 131072 - MEM64_GUARD_TAIL) >> shift }
@@ -4036,7 +4046,8 @@ fn x64_init_memory(a: X64Asm&, m: const wdec::Module&, guards: bool, trap_lbl: i
         x64_mov_ri32(a, RAX, 28); // SYS_madvise
         x64_mov_rr(a, true, RDI, R12);
         x64_mov_ri64(a, RSI, reserve_bytes);
-        x64_mov_ri32(a, RDX, 15); // MADV_NOHUGEPAGE
+        // --huge-pages asks for the opposite.
+        x64_mov_ri32(a, RDX, if x64_huge_pages { 14 } else { 15 }); // MADV_(NO)HUGEPAGE
         x64_syscall(a);
     } else if library && m.memories.len > 0 && m.memories[0].index_type == wtype::IndexType.I64 {
         x64_mov_ri32(a, RAX, 28); // SYS_madvise
@@ -4046,6 +4057,56 @@ fn x64_init_memory(a: X64Asm&, m: const wdec::Module&, guards: bool, trap_lbl: i
         x64_syscall(a);
     }
     return guard_window;
+}
+
+// --huge-pages: move the program's own code onto huge pages. The range ends
+// before this startup code, and a kernel without them changes nothing.
+fn x64_huge_text(a: X64Asm&) {
+    let page: u64 = 2097152;
+    let start = ELF_BASE_VADDR;
+    let end = (ELF_CODE_VADDR + (a.code.len as u64)) & ~(page - 1);
+    if end <= start { return; }
+    let len = end - start;
+    let done = x64_new_label(a);
+    x64_mov_ri32(a, RAX, 9); // SYS_mmap
+    x64_xor_rr(a, false, RDI, RDI);
+    x64_mov_ri64(a, RSI, len + page);
+    x64_mov_ri32(a, RDX, 3);
+    x64_mov_ri32(a, R10, 0x22);
+    x64_mov_ri64(a, R8, 0xFFFFFFFFFFFFFFFF);
+    x64_xor_rr(a, false, R9, R9);
+    x64_syscall(a);
+    x64_cmp_ri(a, true, RAX, -4095);
+    x64_jcc(a, CC_AE, done);
+    x64_add_ri(a, true, RAX, (page - 1) as i32);
+    x64_mov_ri64(a, RBX, ~(page - 1));
+    x64_and_rr(a, true, RBX, RAX);
+    x64_mov_rr(a, true, RDI, RBX);
+    x64_mov_ri64(a, RSI, len);
+    x64_mov_ri32(a, RDX, 14); // MADV_HUGEPAGE
+    x64_mov_ri32(a, RAX, 28);
+    x64_syscall(a);
+    x64_test_rr(a, true, RAX, RAX);
+    x64_jcc(a, CC_NE, done);
+    x64_mov_ri64(a, RSI, start);
+    x64_mov_rr(a, true, RDI, RBX);
+    x64_mov_ri64(a, RCX, len);
+    a.code.append([0xf3 as u8, 0xa4 as u8]); // rep movsb
+    x64_mov_rr(a, true, RDI, RBX);
+    x64_mov_ri64(a, RSI, len);
+    x64_mov_ri32(a, RDX, 5);
+    x64_mov_ri32(a, RAX, 10); // SYS_mprotect(PROT_READ | PROT_EXEC)
+    x64_syscall(a);
+    x64_test_rr(a, true, RAX, RAX);
+    x64_jcc(a, CC_NE, done);
+    x64_mov_rr(a, true, RDI, RBX);
+    x64_mov_ri64(a, RSI, len);
+    x64_mov_ri64(a, RDX, len);
+    x64_mov_ri32(a, R10, 3); // MREMAP_MAYMOVE | MREMAP_FIXED
+    x64_mov_ri64(a, R8, start);
+    x64_mov_ri32(a, RAX, 25); // SYS_mremap
+    x64_syscall(a);
+    x64_bind(a, done);
 }
 
 // Install Linux x86-64 SIGSEGV handler for standalone implicit guard pages.
@@ -4110,6 +4171,48 @@ fn x64_install_guard_sigsegv(a: X64Asm&, bounds_trap: i64, guard_window: u64 = 0
     x64_ret(a);
 
     x64_bind(a, done);
+}
+
+// Find what an importer of env::wt_snapshot needs, and refuse state that an
+// image does not hold: reference values, other memories and the Wasm heap.
+fn x64_plan_snapshot(a: X64Asm&, m: const wdec::Module&, profiling: bool) -> wtype::Error {
+    var used = false;
+    for imp in m.imports {
+        if wdec::mod_slice(m, imp.module_span) == "env" && wdec::mod_slice(m, imp.name_span) == "wt_snapshot" { used = true; }
+    }
+    if !used { return wtype::err_ok(); }
+    var meta: i64 = -1;
+    var count: i64 = -1;
+    for ex in m.exports {
+        let name = wdec::mod_slice(m, ex.name);
+        if ex.kind == wtype::ExternalKind.Func && name == "wt_resume" {
+            let idx, _ = wdec::mod_func_type_idx(m, ex.index);
+            if m.subtypes[idx].len1 == 0 && m.subtypes[idx].len2 == 0 { a.snapshot_resume = ex.index as i64; }
+        } else if ex.kind == wtype::ExternalKind.Global && ex.index >= m.imported_globals {
+            let g = m.globals[ex.index - m.imported_globals];
+            if name == "goose.region_meta" { meta = eval_simple_const_u64(m, g.init) as i64; }
+            if name == "goose.region_count" { count = eval_simple_const_u64(m, g.init) as i64; }
+        }
+    }
+    if a.snapshot_resume < 0 {
+        return wtype::err_new(wtype::ErrorKind.Link, "wt_snapshot needs an exported function wt_resume without parameters and results");
+    }
+    if profiling { return wtype::err_new(wtype::ErrorKind.Link, "wt_snapshot does not support --pgo-gen"); }
+    if HOST_MODULE.len > 0 { return wtype::err_new(wtype::ErrorKind.Link, "wt_snapshot does not support --host"); }
+    if m.memories.len != 1 || m.imported_memories != 0 || a.native_gc || a.exceptions || a.platform_call >= 0 ||
+        x64_module_has_gc(m) {
+        return wtype::err_new(wtype::ErrorKind.Link, "wt_snapshot supports one memory and no exceptions or garbage collection");
+    }
+    for g in m.globals {
+        let kind = g.ty.value.kind;
+        if g.ty.mutable && kind != wtype::ValKind.I32 && kind != wtype::ValKind.I64 && kind != wtype::ValKind.F32 && kind != wtype::ValKind.F64 {
+            return wtype::err_new(wtype::ErrorKind.Link, "wt_snapshot supports only number globals");
+        }
+    }
+    if meta >= 0 && count > 0 { a.region_meta = meta; a.region_count = count; }
+    let empty: u8[32] = [0; 32];
+    a.snapshot_slot = x64_add_rodata(a, empty);
+    return wtype::err_ok();
 }
 
 // Give a --host module memory of its own for the life of the program. One
@@ -4220,6 +4323,11 @@ fn x64_link_support(a: X64Asm&, bytes: const u8[:], traps: X64Traps, exit_lbl: i
                 process_call(a, m, imp, if host { -1 } else { code.init }, labels[ex.index], ty.len1, ty.len2 > 0, code.failure);
                 if needed.len > 0 { needed[ex.index] = true; }
             }
+        }
+        if process && name == "snapshot_restore" && a.snapshot_slot >= 0 {
+            a.snapshot_restore = labels[ex.index];
+            a.snapshot_init = code.init;
+            if needed.len > 0 { needed[ex.index] = true; }
         }
         if host && ex.index as! i64 == host_start(lib) {
             code.start = labels[ex.index];
@@ -4357,6 +4465,7 @@ fn x64_merge_parallel_chunks(
             fast_lbls[fidx] = x64_new_label(a);
         }
     }
+    x64_map_record(func_lbls, fast_lbls);
     let memcpy_lbl: i64 = if m.memories.len > 0 { x64_new_label(a) } else { -1 };
     let mem_grow_lbl: i64 = if m.memories.len > 0 { x64_new_label(a) } else { -1 };
     let memset_lbl: i64 = if m.memories.len > 0 { x64_new_label(a) } else { -1 };
@@ -4612,6 +4721,7 @@ fn compile_x64_emit_opt_bodies(
     let allow_fast_tail = !cdylib && !spectre && pgo == null && !a.recording_layout && !a.splitting && !a.outlining && !has_imp_ref;
     var fast_lbls: i64[>..] = [];
     vs_prepare_fast_abi(a, m, fast_lbls, stack_trap >= 0, allow_fast_tail);
+    x64_map_record(func_lbls, fast_lbls);
     var all_cold_stubs = ColdStubPool {
         allow_traps: !library && !a.exceptions,
         traps_unreachable: traps.unreachable,
@@ -4648,18 +4758,6 @@ fn compile_x64_emit_opt_bodies(
             return e;
         }
     }
-    if use_icf {
-        for bi in 0..m.bodies.len {
-            if live_funcs[bi] != 0 && canon[bi] != (bi as i32) {
-                let fidx = (m.imported_funcs as i64) + bi;
-                let cfidx = (m.imported_funcs as i64) + (canon[bi] as i64);
-                a.labels[func_lbls[fidx]] = a.labels[func_lbls[cfidx]];
-                if fast_lbls[fidx] >= 0 && fast_lbls[cfidx] >= 0 {
-                    a.labels[fast_lbls[fidx]] = a.labels[fast_lbls[cfidx]];
-                }
-            }
-        }
-    }
     for flbl, ty in all_cold_stubs.fast_dispatch {
         if flbl >= 0 {
             x64_bind(a, flbl);
@@ -4692,6 +4790,20 @@ fn compile_x64_emit_opt_bodies(
         vs_emit_cold_stubs(a, all_cold_stubs);
     }
     x64_flush_cold(a);
+    // Entry adapters can live in the cold section. Their labels are final only
+    // after the flush, so share them between identical bodies here.
+    if use_icf {
+        for bi in 0..m.bodies.len {
+            if live_funcs[bi] != 0 && canon[bi] != (bi as i32) {
+                let fidx = (m.imported_funcs as i64) + bi;
+                let cfidx = (m.imported_funcs as i64) + (canon[bi] as i64);
+                a.labels[func_lbls[fidx]] = a.labels[func_lbls[cfidx]];
+                if fast_lbls[fidx] >= 0 && fast_lbls[cfidx] >= 0 {
+                    a.labels[fast_lbls[fidx]] = a.labels[fast_lbls[cfidx]];
+                }
+            }
+        }
+    }
     a.cold_outlining = saved_cold_out;
     return wtype::err_ok();
 }
@@ -4746,7 +4858,7 @@ fn compile_x64_emit_all(
         var mp: u64 = (67108864 as u64) >> sh;
         if m.memories[0].limits.has_max {
             mp = m.memories[0].limits.max;
-            let cap = (if sparse_host { 549755813888 as u64 } else { 274877906944 as u64 }) >> sh;
+            let cap = (if sparse_host { 549755813888 as u64 } else { 8796093022208 as u64 }) >> sh;
             if mp > cap { mp = cap; }
         }
         if m.memories[0].limits.min > mp { mp = m.memories[0].limits.min; }
@@ -4778,6 +4890,7 @@ fn compile_x64_emit_all(
     }
     a.implicit_guards = implicit_guards;
     a.implicit_guards64 = implicit_guards64;
+    a.trusted64 = implicit_guards64 && x64_trusted_memory;
     let grow_guards = (guards || lazy_sparse || implicit_guards || implicit_guards64) && !precommit_host;
     let host_tail = vs_has_host_tail(m);
     var has_pgo_rec = false;
@@ -4870,7 +4983,8 @@ fn compile_x64_emit_all(
         var ran_opt = false;
         if allow_opt {
             var opt_m = wdec::Module {};
-            if x64_optimize_module(m, opt_m, cdylib, small) {
+            let loads = a.trusted64 && m.memories.len == 1 && m.memories[0].index_type == wtype::IndexType.I64;
+            if x64_optimize_module(m, opt_m, cdylib, small, !cdylib && !small, loads) {
                 ran_opt = true;
                 let ei = compile_x64_emit_opt_bodies(a, opt_m, cdylib, library, pgo, spectre, debug_info,
                     func_lbls, stack_trap, traps, allocation, roles, vectors, segments, slots, fields, grow_guards, host_tail, dispatch);
@@ -5209,7 +5323,57 @@ fn compile_x64_emit_all(
     if !wtype::err_is_ok(te) { return te; }
 
     let guard_window = x64_init_memory(a, m, guards, trap_lbl, sparse_host);
-    if a.implicit_guards || a.implicit_guards64 { x64_install_guard_sigsegv(a, trap_lbl, guard_window); }
+    if x64_huge_pages { x64_huge_text(a); }
+    // Without checks a wild address can miss the reservation. Report any fault.
+    let fault_window: u64 = if a.trusted64 { 0xffffffffffffffff } else { guard_window };
+    if a.implicit_guards || a.implicit_guards64 { x64_install_guard_sigsegv(a, trap_lbl, fault_window); }
+    if x64_stack_mib > 0 {
+        // Run the guest on a stack of its own. The context stays on the system's stack.
+        x64_xor_rr(a, false, RDI, RDI);
+        x64_mov_ri64(a, RSI, ((x64_stack_mib as u64) + 1) << 20);
+        x64_mov_ri32(a, RDX, 3);
+        x64_mov_ri32(a, R10, 0x24022); // private, anonymous, no reserve, stack
+        x64_mov_ri64(a, R8, 0xffffffffffffffff);
+        x64_xor_rr(a, false, R9, R9);
+        x64_mov_ri32(a, RAX, 9);
+        x64_syscall(a);
+        x64_cmp_ri(a, true, RAX, 0);
+        x64_jcc(a, CC_L, trap_lbl);
+        x64_mov_ri64(a, RSP, ((x64_stack_mib as u64) + 1) << 20);
+        x64_add_rr(a, true, RSP, RAX);
+        // The lowest MiB stays inaccessible, or an overflow could reach a mapping below.
+        x64_mov_rr(a, true, RDI, RAX);
+        x64_mov_ri32(a, RSI, 1 << 20);
+        x64_xor_rr(a, false, RDX, RDX);
+        x64_mov_ri32(a, RAX, 10); // mprotect
+        x64_syscall(a);
+        x64_test_rr(a, true, RAX, RAX);
+        x64_jcc(a, CC_NE, trap_lbl);
+    }
+    if a.snapshot_restore >= 0 {
+        // An image replaces everything that initialization and _start up to
+        // the wt_snapshot call would do.
+        let size = (context_bytes - 1024 + 7) & 0xfffffff8;
+        for i in 4 { a.rodata[a.snapshot_slot + 16 + i] = (size >> ((i * 8) as u32)) as u8; }
+        let fresh = x64_new_label(a);
+        x64_lea_rip(a, RAX, 2, a.snapshot_slot);
+        x64_mov_rm(a, true, RAX, RAX, 0);
+        x64_test_rr(a, true, RAX, RAX);
+        x64_jcc(a, CC_E, fresh);
+        let untimed = x64_new_label(a);
+        x64_mov_rm(a, true, RAX, R15, TIMING_PATH);
+        x64_test_rr(a, true, RAX, RAX);
+        x64_jcc(a, CC_E, untimed);
+        host_timestamp(a, START_NS);
+        x64_bind(a, untimed);
+        support_enter(a, a.snapshot_init);
+        x64_call(a, a.snapshot_restore);
+        support_leave(a);
+        x64_call(a, func_lbls[a.snapshot_resume]);
+        x64_xor_rr(a, false, RDI, RDI);
+        x64_jmp(a, exit_lbl);
+        x64_bind(a, fresh);
+    }
     x64_init_extra(a,m,roles,trap_lbl);
     x64_init_drop_flags(a,m);
 
@@ -5255,7 +5419,7 @@ fn compile_x64_emit_all(
     // Also try modest data-heavy images without running LZMA over huge blobs for tiny programs.
     let payload = a.code.len + a.rodata.len;
     let try_compress = a.code.len >= 8192 || (payload >= 1536 && payload <= 65536);
-    if a.compress && try_compress && !dg_st && frame < 0 && a.tls_table < 0 && a.platform_call < 0 {
+    if a.compress && try_compress && a.snapshot_slot < 0 && !dg_st && frame < 0 && a.tls_table < 0 && a.platform_call < 0 {
         let c_ro_vaddr = align_up(ELF_CODE_VADDR + (a.code.len as u64) + 64, 0x1000);
         let c_state: u64 = if a.signal_state { align_up(c_ro_vaddr + (a.rodata.len as u64), 0x1000) } else { 0 };
         x64_patch_fixups_pic(a, ELF_CODE_VADDR, c_ro_vaddr, c_state);
@@ -5276,6 +5440,12 @@ fn compile_x64_emit_all(
         a.fixups[a.tls_table].label = (align_up(a.rodata.len as u64,4096) as i64)+(if a.signal_state { 4096 } else { 0 });
     }
     x64_patch_fixups_pic(a, code_vaddr, ro_vaddr, state);
+    for label, function in x64_map_labels {
+        if label >= 0 && a.labels[label] >= 0 {
+            wtype::append_hex_padded(x64_map_text, code_vaddr + (a.labels[label] as u64), 16);
+            format(x64_map_text, " ", function, "\n");
+        }
+    }
     if dg_st {
         let _ = emit_static_elf64(EM_X86_64, a.code, a.rodata, a.labels[entry_lbl] as u64, out,dg_st.defs,frame,pack,
             state_sz,a.tls_table >= 0,flat_tool);
@@ -5508,8 +5678,9 @@ fn compile_x64_with_labels<Bind>(
         && m.memories[0].page_size_log2 == 16
         && m.globals.len <= 2000 && m.imported_globals == 0
         && !x64_module_has_gc(m);
-    a.free_r13_r14 = can_free_r14_nosup && m.memories[0].index_type == wtype::IndexType.I32;
-    a.free_r14 = can_free_r14_nosup && m.memories[0].index_type == wtype::IndexType.I64;
+    // Trusted memory64 code hardly reads the memory length, so R13 can hold locals.
+    a.free_r13_r14 = can_free_r14_nosup && (m.memories[0].index_type == wtype::IndexType.I32 || x64_trusted_memory);
+    a.free_r14 = can_free_r14_nosup && !a.free_r13_r14 && m.memories[0].index_type == wtype::IndexType.I64;
 
     if !library && !needs_sup {
         var numbers = SupportCode {};
@@ -5553,6 +5724,11 @@ fn compile_x64_with_labels<Bind>(
             if wdec::mod_slice(m, imp.module_span) == "env" && process_import(wdec::mod_slice(m, imp.name_span)) {
                 has_process_lib = true;
                 var os = SupportCode {};
+                if !cdylib {
+                    let profile = pgo;
+                    let es = x64_plan_snapshot(a, m, profile && profile.path.len != 0);
+                    if !wtype::err_is_ok(es) { return es; }
+                }
                 let e = x64_link_support(a, process_lib, traps, exit_lbl, os, true, m, func_lbls, wrappers,thread,!cdylib);
                 if !wtype::err_is_ok(e) { return e; }
                 break;

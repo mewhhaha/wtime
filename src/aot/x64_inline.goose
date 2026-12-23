@@ -5,6 +5,7 @@ import types.types;
 import decode.module;
 import aot.x64_heap;
 import aot.x64_sparse;
+import aot.x64_tidy;
 import aot.x64_vreg;
 
 // Wasm-level small-function inliner for standalone x86-64 AOT.
@@ -125,8 +126,15 @@ fn inline_analyze_callee(m: const wdec::Module&, bi: i64, cdylib: bool = false) 
     if depth != 0 { return info; }
     // Never inline non-returning trap/panic stubs: inlining them bloats callers
     // and destroys `vs_match_cold_trap` (`if(void) { [const;] call trap; unreachable } end`).
-    if ty.len2 == 0 && !need_wrap && body.insns_len >= 2 && m.insns[end - 2].opcode == 0x00 {
-        return info;
+    var last = end - 2;
+    while last > body.insns_start && m.insns[last].opcode == 0x0B { last -= 1; }
+    if ty.len2 == 0 && !need_wrap && last >= body.insns_start && m.insns[last].opcode == 0x00 {
+        var leaves = false;
+        for ip in body.insns_start..last {
+            let op = m.insns[ip].opcode;
+            if op >= 0x0C && op <= 0x0F || op == 0x04 { leaves = true; break; }
+        }
+        if !leaves { return info; }
     }
     info.eligible = true;
     info.need_wrap = need_wrap;
@@ -200,7 +208,7 @@ fn inline_should_inline(info: InlineCalleeInfo, pass: i64, loop_depth: i64, call
 
 // Run 2-pass decoded-Wasm small-function inlining into `out`.
 // Returns true if any call site was inlined (`out` is populated and ready for codegen).
-fn x64_inline_module(m: const wdec::Module&, out: wdec::Module&, cdylib: bool = false, small: bool = false) -> bool {
+fn x64_inline_module(m: const wdec::Module&, out: wdec::Module&, cdylib: bool = false, small: bool = false, cloned: bool = false) -> bool {
     if m.bodies.len < 2 || m.insns.len == 0 { return false; }
     let imp_n = m.imported_funcs as i64;
     let nb = m.bodies.len;
@@ -228,7 +236,7 @@ fn x64_inline_module(m: const wdec::Module&, out: wdec::Module&, cdylib: bool = 
     }
     if !any_cand { return false; }
 
-    inline_clone_module(m, out);
+    if !cloned { inline_clone_module(m, out); }
     let max_mod_growth: i64 = if m.insns.len > 6000 { (m.insns.len * 3) / 4 } else { 4500 };
     var total_added: i64 = 0;
     var any_inlined = false;
@@ -935,13 +943,22 @@ fn x64_scalarize_body(m: wdec::Module&, bi: i64, do_const_prop: bool = true) -> 
 
 // Optimize a decoded module before codegen (inlining + v128 slice SROA + const local prop).
 // Returns true if `dst` was populated with optimized bodies; false if `src` can be used directly.
-fn x64_optimize_module(src: const wdec::Module&, dst: wdec::Module&, cdylib: bool, small: bool) -> bool {
+fn x64_optimize_module(src: const wdec::Module&, dst: wdec::Module&, cdylib: bool, small: bool, tidy: bool = false, loads: bool = false) -> bool {
     if src.bodies.len == 0 || src.insns.len == 0 || src.saw_gc_op || src.saw_cont_op {
         return false;
     }
     var cloned = false;
     var changed = false;
-    if x64_inline_module(src, dst, cdylib, small) {
+    // The cleanup rewrites whole bodies. Leave libraries and size builds alone.
+    if tidy {
+        inline_clone_module(src, dst);
+        changed = x64_tidy_module(dst, loads);
+        if x64_inline_module(dst, dst, cdylib, small, true) { changed = true; }
+        cloned = true;
+        if x64_tidy_module(dst, loads) { changed = true; }
+        if x64_value_module(dst, loads) { changed = true; }
+        if x64_tidy_module(dst, loads) { changed = true; }
+    } else if x64_inline_module(src, dst, cdylib, small) {
         cloned = true;
         changed = true;
     }

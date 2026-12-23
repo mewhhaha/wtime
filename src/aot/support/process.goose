@@ -130,19 +130,20 @@ export fn gs_os_read_line(control: i64) -> i32 {
 // Kept outside the call stack, because clearing it for every read would cost
 // more than the copy. On x64 it shares one 64 KiB page with that stack, and
 // the output helpers of the trusted tools need about 42 KiB of it.
-var stdin_chunk: u8[8192] = [0; 8192];
+// Reading a small file uses it too, for the same reason.
+var input_chunk: u8[8192] = [0; 8192];
 
 export fn gs_os_read_stdin_max(control: i64, maximum: i64) -> i32 {
     var total: i64 = 0;
     let limit = output_limit();
     while total < maximum {
-        let size = if maximum - total < stdin_chunk.len { maximum - total } else { stdin_chunk.len };
-        let n = sys_read(0, stdin_chunk[..size]);
+        let size = if maximum - total < input_chunk.len { maximum - total } else { input_chunk.len };
+        let n = sys_read(0, input_chunk[..size]);
         if n == -4 { continue; }
         if n <= 0 { break; }
         total += n;
         if total > limit { host_fail(); }
-        guest_append(control, stdin_chunk[..n]);
+        guest_append(control, input_chunk[..n]);
     }
     return if total > 0 { 1 } else { 0 };
 }
@@ -181,6 +182,57 @@ fn normalize(ptr: i64, len: i64, directory: bool, path: u8[4096]&) -> i64 {
     }
     path[pos] = 0;
     return pos;
+}
+
+extern fn root_cache() -> i64; // address of a word that starts as zero, or 0 where there is none
+
+// The descriptor of a granted root directory, or -1. The answer is kept as
+// descriptor + 2, or 1 for none, for the life of the process.
+fn root_grant() -> i64 {
+    let cache = root_cache();
+    if cache == 0 { return -1; }
+    if buffer_get(cache) == 0 {
+        var name: u8[64] = [0; 64];
+        var found: i64 = 1;
+        for i in 32 {
+            let fd = grant_fd(i);
+            if fd < 0 { break; }
+            if descriptor_path(fd, name) == 1 && name[0] == '/' { found = fd + 2; break; }
+        }
+        buffer_set(cache, found);
+    }
+    return buffer_get(cache) - 2;
+}
+
+// Static data is not cleared for each call, unlike a local array.
+var QUICK: u8[4096] = [0; 4096];
+
+// Opens an absolute path below a granted root directory in one call. Returns
+// -2 when the general case has to decide: normalize() accepts or refuses the
+// path by other rules, or no root is granted.
+fn open_quick(ptr: i64, len: i64, flags: i64, mode: i64) -> i64 {
+    if len < 2 || len >= QUICK.len { return -2; }
+    let root = root_grant();
+    if root < 0 { return -2; }
+    guest_copy(ptr, QUICK[..len]);
+    if QUICK[0] != '/' || QUICK[len - 1] == '/' { return -2; }
+    // A component that starts with a dot can be a parent. Relative names
+    // start after the first slash.
+    var before: u8 = '/';
+    for i in 1..len {
+        let c = QUICK[i];
+        if c == 0 || (before == '/' && (c == '/' || (c == '.' && (i + 1 == len || QUICK[i + 1] == '.' || QUICK[i + 1] == '/')))) { return -2; }
+        QUICK[i - 1] = c;
+        before = c;
+    }
+    QUICK[len - 1] = 0;
+    var how: i64[3] = [flags, mode, 8]; // RESOLVE_BENEATH
+    for _ in 8 {
+        let opened = sys_openat2(root, QUICK, how, 24);
+        if opened >= 0 { return opened; }
+        if opened != -11 { break; }
+    }
+    return -1; // any other grant reaches no more names
 }
 
 // Set relative to the part of the path, or of its parent, below one grant.
@@ -327,6 +379,20 @@ export fn gs_os_read_file(ptr: i64, len: i64, control: i64) -> i32 {
         append_buffer(control, 0, 0);
         return 1;
     }
+    if stat[6] <= input_chunk.len && (stat[3] & 0xf000) == 0x8000 {
+        // Most files fit in private memory, which costs no mapping.
+        var pos: i64 = 0;
+        while pos < stat[6] {
+            let n = sys_read(fd, input_chunk[pos..stat[6]]);
+            if n == -4 { continue; }
+            if n < 0 { let _ = sys_close(fd); return 0; }
+            if n == 0 { break; }
+            pos += n;
+        }
+        let _ = sys_close(fd);
+        guest_append(control, input_chunk[..pos]);
+        return 1;
+    }
     let capacity = (stat[6] + 4096) & -4096;
     let buf = alloc_buffer(capacity);
     if buf <= 0 { let _ = sys_close(fd); return 0; }
@@ -380,14 +446,15 @@ extern fn sys_fchmod(fd: i64, mode: i64) -> i64;
 
 // Zero means the destination was replaced. Preserve errno in the low
 // twelve bits and distinguish create, write and commit for command tools.
-fn atomic_replace(dir: i64, name: u8[256]&, src: i64, size: i64, readonly: bool = false) -> i64 {
-    var tmp: u8[256] = [0; 256];
+// Creates a file with a random name beside another one. Returns its descriptor
+// or a negative error number.
+fn create_beside(dir: i64, name: u8[256]&, tmp: u8[256]&, mode: i64) -> i64 {
     let prefix = ".goose-tmp-";
     let digits = "0123456789abcdef";
     for i in prefix.len { tmp[i] = prefix[i]; }
     var bytes: u8[8] = [0; 8];
     for attempt in 64 {
-        if !random_fill(bytes) { return 5; }
+        if !random_fill(bytes) { return -5; }
         for i in bytes.len {
             tmp[prefix.len + i * 2] = digits[bytes[i] >> 4];
             tmp[prefix.len + i * 2 + 1] = digits[bytes[i] & 15];
@@ -397,27 +464,32 @@ fn atomic_replace(dir: i64, name: u8[256]&, src: i64, size: i64, readonly: bool 
             if tmp[i] != name[i] { same = false; break; }
         }
         if same { continue; }
-        let fd = sys_openat(dir, tmp, 0xa00c1, 384); // exclusive, private, no following symlinks
-        if fd == -17 { continue; }
-        if fd < 0 { return -fd; }
-        var rc = write_all(fd, src, size);
-        if rc == 0 {
-            rc = sys_fsync(fd);
-            while rc == -4 { rc = sys_fsync(fd); }
-            if rc == 0 && readonly { rc = sys_fchmod(fd, 292); }
-        }
-        let closed = sys_close(fd);
-        if rc == 0 { rc = closed; }
-        var stage: i64 = 0x1000;
-        if rc == 0 {
-            stage = 0x2000;
-            rc = sys_renameat(dir, tmp, dir, name);
-            if rc == 0 { return 0; }
-        }
-        let _ = sys_unlinkat(dir, tmp, 0);
-        return stage - rc;
+        let fd = sys_openat(dir, tmp, 0xa00c1, mode); // exclusive, no following symlinks
+        if fd != -17 { return fd; }
     }
-    return 0x3000 + 17; // exhausted exclusive temporary names
+    return -(0x3000 + 17); // exhausted exclusive temporary names
+}
+
+fn atomic_replace(dir: i64, name: u8[256]&, src: i64, size: i64, readonly: bool = false) -> i64 {
+    var tmp: u8[256] = [0; 256];
+    let fd = create_beside(dir, name, tmp, 384); // private
+    if fd < 0 { return -fd; }
+    var rc = write_all(fd, src, size);
+    if rc == 0 {
+        rc = sys_fsync(fd);
+        while rc == -4 { rc = sys_fsync(fd); }
+        if rc == 0 && readonly { rc = sys_fchmod(fd, 292); }
+    }
+    let closed = sys_close(fd);
+    if rc == 0 { rc = closed; }
+    var stage: i64 = 0x1000;
+    if rc == 0 {
+        stage = 0x2000;
+        rc = sys_renameat(dir, tmp, dir, name);
+        if rc == 0 { return 0; }
+    }
+    let _ = sys_unlinkat(dir, tmp, 0);
+    return stage - rc;
 }
 
 export fn gs_os_write_file_atomic(ptr: i64, len: i64, src: i64, size: i64) -> i32 {

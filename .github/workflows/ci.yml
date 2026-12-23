@@ -74,6 +74,7 @@ jobs:
           python3 -B scripts/check_host_module.py --backend aarch64
           python3 -B scripts/check_aot_numbers.py --bootstrap "$WTIME_AOT_BIN"
           python3 -B scripts/check_aot_process.py --bootstrap "$WTIME_AOT_BIN"
+          python3 -B scripts/check_aot_snapshot.py
           python3 -B scripts/check_aot_profiles.py --bootstrap "$WTIME_AOT_BIN"
           python3 -B scripts/check_x64_cpu.py --bootstrap "$WTIME_AOT_BIN" --qemu qemu-x86_64
           python3 -B scripts/package_aot.py --compiler build/wtime-aot.host.elf build/installed-aot

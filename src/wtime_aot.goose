@@ -195,6 +195,13 @@ fn read_pgo_direct(path: const u8[:], build: bool, data: u8[>..]&) {
     if msg.len > 0 { waot::option_error(build, 1, msg); }
 }
 
+fn write_function_map(path: const u8[:]) {
+    if !waot::x64_map_functions { return; }
+    var name: u8[>..] = [];
+    format(name, path, ".map");
+    if !write_file(name, waot::x64_map_text) { write_stderr("wtime-aot: cannot write the function map\n"); exit(1); }
+}
+
 fn write_artifact(path: const u8[:], artifact: const u8[:], cached: bool, stage: bool,
                   cache_dir: const u8[:] = "", cache_key: const u8[:] = "") {
     var msg: u8[>..] = [];
@@ -305,6 +312,7 @@ fn run_aot_compile(
             waot::check_time(options, start);
             let writing = clock_ns();
             write_artifact(out_path, partifact, is_build, launcher, inc_root, cache_key);
+            write_function_map(out_path);
             let end = clock_ns();
             raw.clear();
             if env("WTIME_AOT_TIMINGS", raw) && raw == "1" {
@@ -473,6 +481,7 @@ fn run_aot_compile(
     }
     let writing = clock_ns();
     write_artifact(out_path, artifact, is_build, launcher && (native || is_build), inc_root, cache_key);
+    write_function_map(out_path);
     let end = clock_ns();
     raw.clear();
     if env("WTIME_AOT_TIMINGS", raw) && raw == "1" {
@@ -681,6 +690,10 @@ fn main() {
     }
     if options.profile == 0 {
         waot::check_target(options);
+        waot::x64_trusted_memory = options.trusted_memory;
+        waot::x64_huge_pages = options.huge_pages;
+    waot::x64_stack_mib = options.stack_mib;
+    waot::x64_map_functions = options.function_map;
         if is_build { waot::check_time(options,start); }
         if plan { waot::launcher_plan(options); exit(0); }
         let backend=options.backend[..];
@@ -731,6 +744,10 @@ fn main() {
         waot::read_pgo_file(argv[options.profile],is_build,size,profile_data);
     }
     waot::check_target(options);
+    waot::x64_trusted_memory = options.trusted_memory;
+    waot::x64_huge_pages = options.huge_pages;
+    waot::x64_stack_mib = options.stack_mib;
+    waot::x64_map_functions = options.function_map;
     if is_build { waot::check_time(options,start); }
     if plan { waot::launcher_plan(options); exit(0); }
     let backend=options.backend[..];

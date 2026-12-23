@@ -4,6 +4,26 @@ All notable changes to `wtime` are documented in this file.
 
 ## Unreleased
 
+### Added
+
+- Add `--whole-program`, `--unsafe-no-memory-checks`, `--huge-pages` and
+  `--function-map` for standalone x64 programs, and let sparse memories
+  reserve 8 TiB of address space. See
+  [the options](docs/development.md#options-for-large-trusted-programs).
+- Standalone x64 programs can write an executable that starts from their
+  current memory (`wt_snapshot`), fork workers with `--allow-fork` (`wt_fork`
+  and its message calls), read file identities (`wt_stat`) and ask whether a
+  standard stream is a terminal (`gs_os_is_terminal`).
+- `--native-stack-mib N` gives a standalone x64 program a larger stack.
+
+### Changed
+
+- Clean up inlined blocks, dead writes and trap branches before x64 code
+  generation, and reuse repeated address computations and loads.
+- Standalone x64 programs with a grant for a root directory open files with
+  one system call, and read small files without a mapping. Reading 4,000
+  files takes 63 ms instead of 154 ms.
+
 ## [0.18.43] - 2026-12-23
 
 ### Added
