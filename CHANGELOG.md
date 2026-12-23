@@ -7,7 +7,7 @@ All notable changes to `wtime` are documented in this file.
 ### Changed
 
 - Reduce x64 AOT compile time, output size and call overhead. On wtime-aot's own
-  Wasm the output is 8% smaller and runs 6 to 11% faster:
+  Wasm the output is 8% smaller and runs 4 to 10% faster:
   - Decode `return_call` of an import as `call` and `return` in native programs.
     One such tail call, which goosew emits for `write` and `abort`, made every
     function in the module spill its pinned registers around every call
