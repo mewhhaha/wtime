@@ -16,3 +16,4 @@ fn identify(s: Toolchain&, o: const waot::Options&, cache: u8[>..]&,
 fn cleanup(s: Toolchain&) {}
 fn finish(s: Toolchain&, o: const waot::Options&, cpu: const u8[:], opt: u8,
           dest: const u8[:], start: i64) { exit(1); }
+fn default_program() -> const u8[:] { return DEFAULT_BACKEND; }

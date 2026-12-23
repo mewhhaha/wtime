@@ -603,6 +603,48 @@ fn a64_high_bank(a: A64Asm&, m: const wdec::Module&) {
     a64_add_rr(a,true,2,21,2);
 }
 
+// Darwin reports PROT_NONE as SIGBUS and unmapped pages as SIGSEGV.
+fn mac_guard_action(a: A64Asm&, handler: i64) {
+    a64_frame(a, 16, true);
+    if handler >= 0 { a64_adr(a, 9, handler); } else { a64_mov_imm64(a, 9, 0); } // SIG_DFL
+    a64_str64_uoff(a, 9, 31, 0);
+    a64_mov_imm64(a, 9, if handler >= 0 { 0x4000000000 } else { 0 }); // empty mask, SA_SIGINFO
+    a64_str64_uoff(a, 9, 31, 8);
+    for signal in 10..12 {
+        a64_mov_imm64(a, 0, signal as u64);
+        a64_get_sp(a, 1);
+        a64_syscall(a, MAC_SIGACTION);
+    }
+    a64_frame(a, 16, false);
+}
+
+fn mac_install_guard(a: A64Asm&, bounds_trap: i64, guard_window: u64, setup_trap: i64) {
+    let handler = a64_new_label(a);
+    let after = a64_new_label(a);
+    let not_guard = a64_new_label(a);
+    mac_guard_action(a, handler);
+    a64_cbz(a, true, 0, true, setup_trap);
+    a64_b(a, after);
+    // X1=siginfo_t* (si_addr at +24), X2=ucontext_t* (uc_mcontext at +48).
+    // The register file follows 16 bytes of exception state.
+    a64_bind(a, handler);
+    a64_ldr64_uoff(a, 3, 1, 24);
+    a64_ldr64_uoff(a, 4, 2, 48);
+    a64_ldr64_uoff(a, 4, 4, 16+19*8);
+    a64_sub_rr(a, true, 5, 3, 4);
+    a64_mov_imm64(a, 6, guard_window);
+    a64_cmp(a, 5, 6, 2, not_guard);
+    a64_b(a, bounds_trap);
+    a64_bind(a, not_guard);
+    a64_frame(a, 16, true);
+    a64_str64_uoff(a, 30, 31, 0);
+    mac_guard_action(a, -1);
+    a64_ldr64_uoff(a, 30, 31, 0);
+    a64_frame(a, 16, false);
+    a64_ret(a);
+    a64_bind(a, after);
+}
+
 fn a64_install_guard_sigsegv(a: A64Asm&, bounds_trap: i64, guard_window: u64, setup_trap: i64) {
     let handler = a64_new_label(a);
     let after = a64_new_label(a);
@@ -729,7 +771,8 @@ fn a64_init_memory(a: A64Asm&, m: const wdec::Module&, trap: i64, library: bool,
             a64_mov_imm64(a, 2, 15);  // MADV_NOHUGEPAGE
             a64_syscall(a, 233);
         }
-        a64_install_guard_sigsegv(a, a.memory_trap, guard_window, trap);
+        if a.macos { mac_install_guard(a, a.memory_trap, guard_window, trap); }
+        else { a64_install_guard_sigsegv(a, a.memory_trap, guard_window, trap); }
     } else if limit > 0 {
         a64_mov_imm64(a,0,0);
         a64_mov_rr(a,true,1,23);
@@ -787,8 +830,11 @@ fn a64_start(a: A64Asm&, m: const wdec::Module&, funcs: const i64[:], trap: i64)
     // Keep Linux argv and envp on the original stack. The Wasm operands
     // and globals have separate storage from native call frames.
     a64_get_sp(a,25);
-    a64_map(a,8388608+16777216+native_state_bytes(m),trap);
-    a64_mov_imm64(a,1,8388608);
+    // Library calls need native stack where Linux system calls need none.
+    // Keep some below the guest's limit to report its exhaustion.
+    let stack: u64 = if a.platform_call >= 0 { 8388608+65536 } else { 8388608 };
+    a64_map(a,stack+16777216+native_state_bytes(m),trap);
+    a64_mov_imm64(a,1,stack);
     a64_add_rr(a,true,27,0,1);
     a64_add_imm(a,true,31,27,0);
     a64_mov_imm64(a,1,16777216);

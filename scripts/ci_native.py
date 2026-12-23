@@ -30,6 +30,9 @@ def main(target):
             check("goose_imports", "--build", tools)
         check("reactor", "--desktop", tools, "--threads")
         check("shutdown", "--desktop", tools)
+    if target == "aarch64-macos":
+        check("standalone_host", "--aot", tools / "wtime-aot", "--encoder", tools / "wtime-conformance",
+              "--program", tools / "standalone-host.wasm", "--compiler", tools / "wtime-aot.wasm")
     check("store_targets", "--execute", runner, target, images)
     check("store_targets", "--capture", tools, target, "fixtures")
 

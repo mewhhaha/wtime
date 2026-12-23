@@ -299,15 +299,18 @@ def build_goose(goosew: str, src: str, flags: list[str], *, backend: str = "x64"
             shutil.copyfile(ROOT / "src/aot" / f"tool_{backend}.goose", stage / "tool_backend.goose")
         # Key the cache by the exact source list. Only trusted hosts get
         # the Store imports, and only the TLS runner gets the TLS imports.
-        process = ["process", "tool_path" if desktop else "linux_path"]
+        process = ["process", "linux_grants", "tool_path" if desktop else "linux_path"]
         if runner or embedding or src == "src/tool_link.goose":
             process.extend(["cli_input", "store_core", "tool_store" if desktop else "runner"])
             if runner and system_tls:
                 process.append("tls")
         elif not desktop:
             process.append("snapshot")
-        for parts in (["numbers"], process):
-            wasm_out = stage / f"{parts[0]}.wasm"
+        supports = {"numbers": ["numbers"], "process": process}
+        if src == "src/wtime_aot.goose":
+            supports["process_macos"] = ["process", "darwin_grants", "linux_path"]
+        for support, parts in supports.items():
+            wasm_out = stage / f"{support}.wasm"
             key = (ROOT, goosew, *parts)
             with _SUPPORT_LOCK:
                 if key in _SUPPORT_CACHE:
@@ -340,7 +343,7 @@ def build_goose(goosew: str, src: str, flags: list[str], *, backend: str = "x64"
             for template in sorted((ROOT / "src/aot/templates").glob("*.in")):
                 identity.update(template.name.encode() + b"\0")
                 identity.update(hashlib.sha256(template.read_bytes()).digest())
-            for file in (entry, stage / "numbers.wasm", stage / "process.wasm"):
+            for file in (entry, *(stage / f"{support}.wasm" for support in supports)):
                 identity.update(hashlib.sha256(file.read_bytes()).digest())
             identity.update(tool_os.encode())
             (stage / "aot.id").write_bytes(identity.digest())
