@@ -277,7 +277,7 @@ uses CPUID and OS vector state. These operations are private to the host.
 
 #### Executables for Apple silicon
 
-`--backend aarch64-macos` runs on every platform that ships `wtime-aot` and
+This target is experimental. `--backend aarch64-macos` runs on every platform that ships `wtime-aot` and
 produces the same file on each. The [Mach-O writer](../src/aot/macho.goose)
 adds the ad-hoc signature that Apple silicon requires, so neither Xcode nor
 `codesign` is needed. The program needs macOS 12 or later. macOS quarantines

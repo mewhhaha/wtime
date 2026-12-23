@@ -21,7 +21,7 @@ The runtime and tools in `src/` use Goose arenas (`root struct`). The runtime ma
 | **`wtime-validate`** | `src/validate/` | WebAssembly validator with recursive type groups, GC subtyping, custom descriptors, polymorphic stack checker, feature gating |
 | **`wtime-runtime`** | `src/runtime/` | Lazy 64 KiB paged linear memory (`memory32`/`memory64`/multi-memory/custom page sizes), floating-point and wide 128-bit arithmetic, software SIMD, GC heap, exceptions (`try_table`/`throw`/`throw_ref`), stack switching continuations, atomics, fuel metering |
 | **`wtime-cli`** | `src/wtime_cli.goose` | CLI for `check`, `exports`, `hints`, and `run` with `--profile`, `--fuel`, and exit codes `0..5` |
-| **`wtime-aot`** | `src/wtime_aot.goose` | Standalone AOT compiler with pure-Goose `--backend x64` (ELF64 `ET_EXEC` + `--cdylib` ABI 8), `--backend aarch64` (ELF64 `ET_EXEC` + `--cdylib`), `--backend aarch64-macos` (signed Mach-O executables), `--backend c`, and content-addressed `build --cache` |
+| **`wtime-aot`** | `src/wtime_aot.goose` | Standalone AOT compiler with pure-Goose `--backend x64` (ELF64 `ET_EXEC` + `--cdylib` ABI 8), `--backend aarch64` (ELF64 `ET_EXEC` + `--cdylib`), `--backend aarch64-macos` (signed Mach-O executables, experimental), `--backend c`, and content-addressed `build --cache` |
 | **`wtime-wasi`** | `src/wtime_wasi.goose` | WASI Preview 1 host and runner |
 | **`wtime-wasi-run`** | `src/wtime_wasi_run.goose` | Native Linux x64 and [ARM64](docs/development.md#arm64-preview-1-commands) Preview 1 command runner with environment, directory mounts, fuel and epoch deadlines |
 | **`wtime-goose`** | `src/wtime_goose.goose` | Goose-to-Wasm module host (`goose.*`, `env.gs_os_*`, WASI subset, `--timing-json`) |

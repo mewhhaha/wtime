@@ -6,7 +6,7 @@ All notable changes to `wtime` are documented in this file.
 
 ### Added
 
-- Build native executables for Apple silicon with `wtime-aot --backend aarch64-macos`,
+- Experimental: build native executables for Apple silicon with `wtime-aot --backend aarch64-macos`,
   the default for programs on those Macs. The compiler writes and signs the Mach-O file
   itself on any platform, with no Xcode or linker, and shares code generation, guard
   pages, parallel compilation and host options with Linux ARM64
