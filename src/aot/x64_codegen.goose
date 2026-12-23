@@ -4025,7 +4025,8 @@ fn x64_init_memory(a: X64Asm&, m: const wdec::Module&, guards: bool, trap_lbl: i
         x64_mov_ri32(a, RAX, 28); // SYS_madvise
         x64_mov_rr(a, true, RDI, R12);
         x64_mov_ri64(a, RSI, reserve_bytes);
-        x64_mov_ri32(a, RDX, 15); // MADV_NOHUGEPAGE
+        // --huge-pages asks for the opposite.
+        x64_mov_ri32(a, RDX, if x64_huge_pages { 14 } else { 15 }); // MADV_(NO)HUGEPAGE
         x64_syscall(a);
     } else if library && m.memories.len > 0 && m.memories[0].index_type == wtype::IndexType.I64 {
         x64_mov_ri32(a, RAX, 28); // SYS_madvise
@@ -4035,6 +4036,56 @@ fn x64_init_memory(a: X64Asm&, m: const wdec::Module&, guards: bool, trap_lbl: i
         x64_syscall(a);
     }
     return guard_window;
+}
+
+// --huge-pages: move the program's own code onto huge pages. The range ends
+// before this startup code, and a kernel without them changes nothing.
+fn x64_huge_text(a: X64Asm&) {
+    let page: u64 = 2097152;
+    let start = ELF_BASE_VADDR;
+    let end = (ELF_CODE_VADDR + (a.code.len as u64)) & ~(page - 1);
+    if end <= start { return; }
+    let len = end - start;
+    let done = x64_new_label(a);
+    x64_mov_ri32(a, RAX, 9); // SYS_mmap
+    x64_xor_rr(a, false, RDI, RDI);
+    x64_mov_ri64(a, RSI, len + page);
+    x64_mov_ri32(a, RDX, 3);
+    x64_mov_ri32(a, R10, 0x22);
+    x64_mov_ri64(a, R8, 0xFFFFFFFFFFFFFFFF);
+    x64_xor_rr(a, false, R9, R9);
+    x64_syscall(a);
+    x64_cmp_ri(a, true, RAX, -4095);
+    x64_jcc(a, CC_AE, done);
+    x64_add_ri(a, true, RAX, (page - 1) as i32);
+    x64_mov_ri64(a, RBX, ~(page - 1));
+    x64_and_rr(a, true, RBX, RAX);
+    x64_mov_rr(a, true, RDI, RBX);
+    x64_mov_ri64(a, RSI, len);
+    x64_mov_ri32(a, RDX, 14); // MADV_HUGEPAGE
+    x64_mov_ri32(a, RAX, 28);
+    x64_syscall(a);
+    x64_test_rr(a, true, RAX, RAX);
+    x64_jcc(a, CC_NE, done);
+    x64_mov_ri64(a, RSI, start);
+    x64_mov_rr(a, true, RDI, RBX);
+    x64_mov_ri64(a, RCX, len);
+    a.code.append([0xf3 as u8, 0xa4 as u8]); // rep movsb
+    x64_mov_rr(a, true, RDI, RBX);
+    x64_mov_ri64(a, RSI, len);
+    x64_mov_ri32(a, RDX, 5);
+    x64_mov_ri32(a, RAX, 10); // SYS_mprotect(PROT_READ | PROT_EXEC)
+    x64_syscall(a);
+    x64_test_rr(a, true, RAX, RAX);
+    x64_jcc(a, CC_NE, done);
+    x64_mov_rr(a, true, RDI, RBX);
+    x64_mov_ri64(a, RSI, len);
+    x64_mov_ri64(a, RDX, len);
+    x64_mov_ri32(a, R10, 3); // MREMAP_MAYMOVE | MREMAP_FIXED
+    x64_mov_ri64(a, R8, start);
+    x64_mov_ri32(a, RAX, 25); // SYS_mremap
+    x64_syscall(a);
+    x64_bind(a, done);
 }
 
 // Install Linux x86-64 SIGSEGV handler for standalone implicit guard pages.
@@ -4789,7 +4840,8 @@ fn compile_x64_emit_all(
         var ran_opt = false;
         if allow_opt {
             var opt_m = wdec::Module {};
-            if x64_optimize_module(m, opt_m, cdylib, small) {
+            let loads = a.trusted64 && m.memories.len == 1 && m.memories[0].index_type == wtype::IndexType.I64;
+            if x64_optimize_module(m, opt_m, cdylib, small, !cdylib && !small, loads) {
                 ran_opt = true;
                 let ei = compile_x64_emit_opt_bodies(a, opt_m, cdylib, library, pgo, spectre, debug_info,
                     func_lbls, stack_trap, traps, allocation, roles, vectors, segments, slots, fields, grow_guards, host_tail, dispatch);
@@ -5128,6 +5180,7 @@ fn compile_x64_emit_all(
     if !wtype::err_is_ok(te) { return te; }
 
     let guard_window = x64_init_memory(a, m, guards, trap_lbl, sparse_host);
+    if x64_huge_pages { x64_huge_text(a); }
     // Without checks a wild address can miss the reservation. Report any fault.
     let fault_window: u64 = if a.trusted64 { 0xffffffffffffffff } else { guard_window };
     if a.implicit_guards || a.implicit_guards64 { x64_install_guard_sigsegv(a, trap_lbl, fault_window); }
@@ -5434,8 +5487,9 @@ fn compile_x64_with_labels<Bind>(
         && m.memories[0].page_size_log2 == 16
         && m.globals.len <= 2000 && m.imported_globals == 0
         && !x64_module_has_gc(m);
-    a.free_r13_r14 = can_free_r14_nosup && m.memories[0].index_type == wtype::IndexType.I32;
-    a.free_r14 = can_free_r14_nosup && m.memories[0].index_type == wtype::IndexType.I64;
+    // Trusted memory64 code hardly reads the memory length, so R13 can hold locals.
+    a.free_r13_r14 = can_free_r14_nosup && (m.memories[0].index_type == wtype::IndexType.I32 || x64_trusted_memory);
+    a.free_r14 = can_free_r14_nosup && !a.free_r13_r14 && m.memories[0].index_type == wtype::IndexType.I64;
 
     if !library && !needs_sup {
         var numbers = SupportCode {};

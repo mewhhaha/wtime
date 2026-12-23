@@ -11922,8 +11922,9 @@ fn vs_step_bulk(
                 if sown { vs_free_reg(vs, sreg); }
                 return true, ip + 1;
             }
-            var need_src = true;
-            var need_dst = true;
+            // Trusted copies fault on their own when they leave the reservation.
+            var need_src = !(a.trusted64 && ctx.memory64);
+            var need_dst = need_src;
             var sidx: i64 = -1;
             var didx: i64 = -1;
             if !vs.in_hr {
