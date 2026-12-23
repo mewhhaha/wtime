@@ -4,6 +4,18 @@ All notable changes to `wtime` are documented in this file.
 
 ## Unreleased
 
+### Added
+
+- Standalone x64 programs can write an executable that starts from their
+  current memory (`wt_snapshot`), fork workers with `--allow-fork` (`wt_fork`
+  and its message calls) and read file identities (`wt_stat`).
+
+### Changed
+
+- Standalone x64 programs with a grant for a root directory open files with
+  one system call, and read small files without a mapping. Reading 4,000
+  files takes 63 ms instead of 154 ms.
+
 ## [0.18.39] - 2026-12-23
 
 ### Changed

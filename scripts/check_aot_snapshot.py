@@ -1,0 +1,121 @@
+#!/usr/bin/env python3
+"""Check program images, forked workers and file identities in Linux x64 standalone executables."""
+import argparse
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+
+# _start fills memory and globals and writes an image. wt_resume starts from it: it prints what it finds, changes it,
+# reports a file's identity and exchanges bytes with a child.
+WAT = r"""(module
+  (import "env" "wt_snapshot" (func $snapshot (param i64 i64) (result i32)))
+  (import "env" "wt_stat" (func $stat (param i64 i64 i64) (result i32)))
+  (import "env" "wt_fork" (func $fork (result i64)))
+  (import "env" "wt_fork_send" (func $send (param i64 i64 i64) (result i32)))
+  (import "env" "wt_fork_receive" (func $receive (param i64 i64 i64) (result i32)))
+  (import "env" "wt_fork_wait" (func $wait (param i64) (result i64)))
+  (import "goose" "print_i64" (func $digits (param i64)))
+  (import "goose" "write" (func $write (param i64 i64)))
+  (import "goose" "exit" (func $exit (param i32)))
+  (memory i64 1 200)
+  (data (i64.const 16) "imageinput\n")
+  (global $count (mut i64) (i64.const 0))
+  (func $print (param i64) local.get 0 call $digits i64.const 26 i64.const 1 call $write)
+  (func $sum (result i64) (local $at i64) (local $total i64)
+    loop $next
+      local.get $total local.get $at i64.load i64.add local.set $total
+      local.get $at i64.const 8 i64.add local.tee $at
+      memory.size i64.const 16 i64.shl i64.lt_u br_if $next
+    end
+    local.get $total)
+  (func (export "goose.reserve") (param i64 i64) (result i64) i64.const 512)
+  (func (export "_start")
+    i64.const 99 memory.grow drop
+    i64.const 41 global.set $count
+    i64.const 70000 i64.const 5 i64.store        ;; a page of its own
+    i64.const 1000000 i32.const 1 i64.const 400000 memory.fill
+    i64.const 16 i64.const 5 call $snapshot i64.extend_i32_u call $print)
+  (func (export "wt_resume") (local $child i64) (local $i i64)
+    global.get $count i64.const 1 i64.add global.set $count
+    global.get $count call $print
+    memory.size call $print
+    call $sum call $print
+    i64.const 70000 i64.const 6 i64.store
+    i64.const 1000000 i64.const 0 i64.store
+    i64.const 8 memory.grow call $print
+    call $sum call $print
+    i64.const 21 i64.const 5 i64.const 256 call $stat i64.extend_i32_u call $print
+    loop $field
+      i64.const 256 local.get $i i64.add i64.load call $print
+      local.get $i i64.const 8 i64.add local.tee $i
+      i64.const 48 i64.lt_u br_if $field
+    end
+    call $fork local.set $child
+    local.get $child i64.const 0 i64.lt_s if i64.const -1 call $print return end
+    local.get $child i64.eqz if
+      i64.const 0 i64.const 0 i64.const 8 call $receive drop
+      i64.const 512 i64.const 512 i64.load i64.const 2 i64.mul i64.store
+      i64.const 0 i64.const 512 i64.const 8 call $send call $exit
+    end
+    i64.const 600 i64.const 21 i64.store
+    local.get $child i64.const 600 i64.const 8 call $send i64.extend_i32_u call $print
+    local.get $child i64.const 0 i64.const 8 call $receive i64.extend_i32_u call $print
+    i64.const 512 i64.load call $print
+    ;; The child has ended: a read reports it, and its exit code is what $send returned.
+    local.get $child i64.const 0 i64.const 8 call $receive i64.extend_i32_u call $print
+    local.get $child call $wait call $print))"""
+
+
+def check(found, expected):
+    if found != expected:
+        raise AssertionError(f"found {found}, expected {expected}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--aot", type=Path, default=Path("build/wtime-aot"))
+    parser.add_argument("--wat2wasm", default="wat2wasm")
+    args = parser.parse_args()
+    aot = args.aot.resolve()
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        wat, wasm, program, image = tmp / "a.wat", tmp / "a.wasm", tmp / "program", tmp / "image"
+        wat.write_text(WAT)
+        (tmp / "input").write_bytes(b"x" * 1234)
+        subprocess.run([args.wat2wasm, "--enable-memory64", wat, "-o", wasm], check=True)
+        subprocess.run([aot, wasm, "--backend", "x64", "-o", program], check=True)
+
+        def run(exe, *flags, code=0):
+            out = subprocess.run([exe, *flags], cwd=tmp, capture_output=True, text=True, timeout=30)
+            assert out.returncode == code and not out.stderr, (exe.name, flags, out)
+            return out.stdout.split()
+
+        assert run(program) == ["0"] and not image.exists(), "an image was written without a grant"
+        assert run(program, "--allow-files", tmp) == ["1"]
+        assert os.access(image, os.X_OK)
+
+        info = (tmp / "input").stat()
+        fields = [str(v) for v in (info.st_mode, 1234, info.st_mtime_ns, info.st_ctime_ns, info.st_ino, info.st_dev)]
+        word = int.from_bytes(b"\1" * 8, "little")
+        data = int.from_bytes(b"imageinp", "little") + int.from_bytes(b"ut\n", "little")
+        total = data + 5 + 50000 * word
+        signed = lambda n: str((n + 2**63) % 2**64 - 2**63)
+        memory = ["42", "100", signed(total), "100", signed(total + 1 - word)]
+        forked = ["1", "1", "42", "0", "1"]
+        # The second round shows that a run does not change the image.
+        for _ in range(2):
+            check(run(image), memory + ["0", *["0"] * 6, "-1"])
+            check(run(image, "--allow-files", tmp), memory + ["1", *fields, "-1"])
+            check(run(image, "--allow-files", tmp, "--allow-fork"), memory + ["1", *fields, *forked])
+
+        wat.write_text(WAT.replace('"wt_resume"', '"other"'))
+        subprocess.run([args.wat2wasm, "--enable-memory64", wat, "-o", wasm], check=True)
+        for backend, message in ("x64", "wt_resume"), ("aarch64", "wt_snapshot"):
+            out = subprocess.run([aot, wasm, "--backend", backend, "-o", tmp / "none"], capture_output=True, text=True)
+            assert out.returncode and message in out.stdout + out.stderr, (backend, out)
+    print("Matched images, copy-on-write restarts, forked workers and file identities")
+
+
+if __name__ == "__main__":
+    main()
