@@ -4,8 +4,6 @@ All notable changes to `wtime` are documented in this file.
 
 ## Unreleased
 
-## [0.18.42] - 2026-12-23
-
 ### Added
 
 - Add `--whole-program`, `--unsafe-no-memory-checks`, `--huge-pages` and
@@ -17,11 +15,6 @@ All notable changes to `wtime` are documented in this file.
   and its message calls), read file identities (`wt_stat`) and ask whether a
   standard stream is a terminal (`gs_os_is_terminal`).
 - `--native-stack-mib N` gives a standalone x64 program a larger stack.
-- Experimental: build native executables for Apple silicon with `wtime-aot --backend aarch64-macos`,
-  the default for programs on those Macs. The compiler writes and signs the Mach-O file
-  itself on any platform, with no Xcode or linker, and shares code generation, guard
-  pages, parallel compilation and host options with Linux ARM64
-  (`src/aot/macho.goose`, `src/aot/macos_program.goose`).
 
 ### Changed
 
@@ -30,6 +23,16 @@ All notable changes to `wtime` are documented in this file.
 - Standalone x64 programs with a grant for a root directory open files with
   one system call, and read small files without a mapping. Reading 4,000
   files takes 63 ms instead of 154 ms.
+
+## [0.18.42] - 2026-12-23
+
+### Added
+
+- Experimental: build native executables for Apple silicon with `wtime-aot --backend aarch64-macos`,
+  the default for programs on those Macs. The compiler writes and signs the Mach-O file
+  itself on any platform, with no Xcode or linker, and shares code generation, guard
+  pages, parallel compilation and host options with Linux ARM64
+  (`src/aot/macho.goose`, `src/aot/macos_program.goose`).
 
 ### Fixed
 

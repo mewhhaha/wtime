@@ -19,6 +19,7 @@ extern fn sys_preadv(fd: i64, vectors: i64[2048]&, count: i64, offset: i64) -> i
 extern fn sys_lseek(fd: i64, offset: i64, whence: i64) -> i64;
 extern fn sys_getpid() -> i64;
 extern fn sys_getppid() -> i64;
+extern fn sys_exit_group(code: i64) -> i64;
 extern fn sys_socketpair(family: i64, kind: i64, protocol: i64, fds: u8[8]&) -> i64;
 extern fn sys_dup3(from: i64, to: i64, flags: i64) -> i64;
 extern fn sys_clone(flags: i64, stack: i64, parent: i64, child: i64, tls: i64) -> i64;
@@ -252,7 +253,8 @@ export fn wt_fork() -> i64 {
     if pid == 0 {
         // Do not outlive the parent, also when it ended before this call.
         let _ = sys_prctl(1, 9, 0, 0, 0);
-        if sys_getppid() != parent || sys_dup3(theirs, 0, 0) != 0 { host_fail(); }
+        if sys_getppid() != parent { let _ = sys_exit_group(1); }
+        if sys_dup3(theirs, 0, 0) != 0 { host_fail(); }
         let _ = sys_close(ours);
         let _ = sys_close(theirs);
         return 0;
