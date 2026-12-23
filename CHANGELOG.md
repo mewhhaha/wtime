@@ -4,6 +4,8 @@ All notable changes to `wtime` are documented in this file.
 
 ## Unreleased
 
+## [0.18.42] - 2026-12-23
+
 ### Added
 
 - Experimental: build native executables for Apple silicon with `wtime-aot --backend aarch64-macos`,
@@ -15,6 +17,13 @@ All notable changes to `wtime` are documented in this file.
   `wtime-aot program.wasm --host host.wasm -o program`. The program can import the
   functions the host exports. Only the host can call the kernel or use native memory
   ([host modules](docs/wtime-aot/x64-abi.md#host-modules-for-standalone-programs)).
+
+### Fixed
+
+- Compile again when `wtime-aot.host.elf` or `wtime-run.host.elf` runs with
+  `--allow-files` for less than the whole file system. The 24 KiB input buffer
+  of 0.18.41 left their output helpers too little stack, and they stopped with
+  a host failure. The buffer is now 8 KiB (`src/aot/support/process.goose`).
 
 ## [0.18.41] - 2026-12-23
 

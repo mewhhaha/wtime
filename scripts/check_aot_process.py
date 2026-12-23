@@ -128,6 +128,26 @@ def compare_paths(tmp: Path, build: Path, bootstrap: Path) -> None:
     print("Matched x64 cwd and canonical paths for memory32 and memory64 with and without grants")
 
 
+def compare_tools(tmp: Path, build: Path) -> None:
+    """Run the compilers without their launchers, which grant the whole file system."""
+    root = tmp / "tools"
+    root.mkdir()
+    wat, wasm = root / "tool.wat", root / "tool.wasm"
+    wat.write_text('(module (func (export "_start")))')
+    subprocess.run([build / "wtime-conformance", "encode", wat, "-o", wasm], check=True)
+    cases = [("wtime-aot", [wasm, "--backend", backend, "-o"]) for backend in ("x64", "aarch64")]
+    cases.append(("wtime-run", ["compile", wasm, "-o"]))
+    for tool, command in cases:
+        expected, actual = root / "expected", root / "actual"
+        subprocess.run([build / tool, *command, expected], check=True)
+        result = subprocess.run([build / f"{tool}.host.elf", "--allow-files", root, "--", *command, actual],
+                                capture_output=True, timeout=60)
+        if result.returncode or actual.read_bytes() != expected.read_bytes():
+            raise AssertionError((tool, command, result))
+        actual.unlink()
+    print(f"Matched {len(cases)} compilations with access to one directory only")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bootstrap", type=Path, required=True, help="bootstrap wtime-aot binary")
@@ -137,6 +157,7 @@ def main() -> None:
         compare(Path(tmp).resolve(), args.build, args.bootstrap)
         compare_paths(Path(tmp).resolve(), args.build, args.bootstrap)
         compare_writes(Path(tmp).resolve(), args.build, args.bootstrap)
+        compare_tools(Path(tmp).resolve(), args.build)
 
 
 if __name__ == "__main__":
