@@ -392,8 +392,8 @@ file of that name stays until the new one is complete.
 - Stack contents, tables, open files, output that was not flushed, arguments
   and grants are not part of the image. The new executable reads its own
   arguments and flags. Flush the output before the call.
-- Modules with more than one memory, `--compress` and `--pgo-gen` are not
-  supported.
+- Modules with more than one memory, `--compress`, `--pgo-gen` and `--host` are
+  not supported.
 - For Goose's sparse memory64 layout only the used part of each region is
   scanned. Other memories are scanned as a whole.
 
@@ -419,6 +419,46 @@ and device. It returns 0 for a path that cannot be opened.
 
 [check_aot_snapshot.py](../../scripts/check_aot_snapshot.py) covers these
 imports.
+
+### Host modules for standalone programs
+
+`wtime-aot program.wasm --host host.wasm -o program` links a second module, the
+host, into a standalone Linux executable for x64 or arm64. The program can then import the
+host's function exports from `env`. Write the host in Goose and compile it with
+`goosew host.goose --library --target wasm-direct --wasm-memory64
+--wasm-fixed-regions --wasm-max-pages 32 -O2 -o host.wasm`. No C compiler or loader is involved.
+System call numbers and some structures differ between x64 and arm64, so build
+one host for each.
+
+The host is trusted. Only it can import these functions from `env`. All values
+are i64, and a slice is an offset and a length.
+
+| Import | Effect |
+| --- | --- |
+| `host_syscall(number, a, b, c, d, e, f)` | Calls Linux and returns the raw result, a negative errno on failure |
+| `guest_check(offset, size)` | Ends the program unless the span lies in its memory 0 |
+| `guest_address(offset)` | Native address of an offset in the program's memory 0 |
+| `host_address(slice)` | Native address of a slice in the host's own memory |
+| `host_copy(to, from, size)` | Copies between native addresses |
+| `host_load32`, `host_load64`, `host_store32`, `host_store64` | Access a native address. Loads acquire and stores release |
+| `host_swap32`, `host_add32`, `host_cas32` | Sequentially consistent atomics that return the old value, zero-extended |
+
+Call `guest_check` on every span before using `guest_address`. Native addresses
+from the program, such as a mapping it kept, are not checked. The host has
+one memory of its own, which can grow and keeps its contents between calls, as
+do its globals. If the host exports `_start`, which goosew adds to set up
+globals, it runs once before the program. A host can't have tables or a start function, and its functions take
+at most nine parameters. A failed check or abort in the host
+ends the program, with `Host: host failure` on x64 and status 3 on arm64. A
+host can't export names that start with `gs_` or `wt_`, which wtime reserves.
+
+Some system calls can't work from Wasm code, and wtime doesn't stop a host from
+trying them: `vfork`, `clone3`, `clone` with `CLONE_VM`, `rt_sigreturn`, and
+`rt_sigaction` with a handler. With `--guard-pages` a bad native address may be
+reported as a Wasm memory trap.
+
+Without `--host`, unknown imports are still refused. The option can't be used
+with `--cdylib`, `build` or the `c` and `aarch64-macos` backends.
 
 ## 4. Opt-In Hardening & Multi-Tenant Controls
 

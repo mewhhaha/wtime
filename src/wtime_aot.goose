@@ -16,6 +16,8 @@ import aot.store_incremental;
 import aot.options;
 import build_driver;
 import aot.standalone_imports;
+import aot.host_module;
+import aot.x64_process;
 import aot.pgo;
 import aot.elf;
 import aot.x64_codegen;
@@ -32,7 +34,7 @@ let MACOS_SUPPORT = embed_file("process_macos.wasm");
 let NUMBER_SUPPORT = embed_file("numbers.wasm");
 let AOT_ID = embed_file("aot.id");
 
-let WTIME_AOT_VERSION: const u8[:] = "0.18.42-goose";
+let WTIME_AOT_VERSION: const u8[:] = "0.18.43-goose";
 
 fn fail_aot(code: i32, msg: const u8[:]) {
     var out: u8[>..] = [];
@@ -140,6 +142,36 @@ fn read_module(input: const u8[:], native: bool, build: bool, launcher: bool, ra
         exit(1);
     }
     if (raw.len as u64)>limit { fail_aot(if native { 4 } else { 1 },"input size exceeds maximum module limit"); }
+}
+
+// Read the --host module and offer its function exports to the program.
+fn load_host(path: const u8[:], options: const waot::Options&) {
+    if options.build || options.cdylib || options.macos || (options.backend != "x64" && options.backend != "aarch64") {
+        fail_aot(2, "--host needs a standalone executable for Linux on x64 or aarch64");
+    }
+    if !file_exists(path) || !read_file(path, waot::HOST_MODULE) || waot::HOST_MODULE.len == 0 {
+        var msg: u8[>..] = [];
+        format(msg, "failed to read the --host module ", path);
+        fail_aot(1, msg);
+    }
+    var host = wdec::Module {};
+    let feats = wtype::features_all_phase3_core();
+    let lims = wtype::limits_default();
+    let err = wdec::decode_module(waot::HOST_MODULE, feats, lims, host);
+    if !wtype::err_is_ok(err) { fail_validation("x64", false, err); }
+    for ex in host.exports {
+        if ex.kind != wtype::ExternalKind.Func { continue; }
+        let name = wdec::mod_slice(host, ex.name);
+        if name == "_start" { continue; }
+        // Programs import wtime's own functions from env under these names.
+        if starts_with(name, "gs_") || starts_with(name, "wt_") || waot::process_import(name) {
+            var msg: u8[>..] = [];
+            format(msg, "the --host module exports ", name, ", a name that wtime reserves");
+            fail_aot(1, msg);
+        }
+        waot::HOST_NAMES.append(name);
+        waot::HOST_NAMES.push('\n');
+    }
 }
 
 fn read_pgo_direct(path: const u8[:], build: bool, data: u8[>..]&) {
@@ -254,6 +286,7 @@ fn run_aot_compile(
     let guards = options.guards;
     let spectre = options.spectre;
     var c_opt = c_opt_in;
+    if options.host != 0 { load_host(argv[options.host], options); }
     let support = if options.macos { MACOS_SUPPORT } else { PROCESS_SUPPORT };
     var imports = waot::MacImports {};
     var platform: u32[>..] = [];

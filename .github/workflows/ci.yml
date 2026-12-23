@@ -13,7 +13,7 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  RELEASE_TAG: v0.18.42
+  RELEASE_TAG: v0.18.43
   GOOSEW_VERSION: v2026.6-18
   GOOSEW_SHA256: 39083d4f19847448574878d76729a34098663450b2c7aaeeaa92371bdce6963c
   PREV_WTIME_VERSION: v0.18.35
@@ -71,6 +71,7 @@ jobs:
           build/wtime-aot build/scalar-stack.wasm --backend aarch64 -o build/scalar-stack
           qemu-aarch64 build/scalar-stack
           python3 -B scripts/check_arm64_bounds.py
+          python3 -B scripts/check_host_module.py --backend aarch64
           python3 -B scripts/check_aot_numbers.py --bootstrap "$WTIME_AOT_BIN"
           python3 -B scripts/check_aot_process.py --bootstrap "$WTIME_AOT_BIN"
           python3 -B scripts/check_aot_snapshot.py
@@ -108,6 +109,7 @@ jobs:
       - *build
       - run: |
           python3 -B scripts/check_examples.py
+          python3 -B scripts/check_host_module.py
           python3 -B scripts/check_parallel.py
           python3 -B scripts/check_wat.py
           python3 -B scripts/check_cli.py

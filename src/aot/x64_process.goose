@@ -3,6 +3,7 @@ namespace waot;
 import std;
 import types.types;
 import decode.module;
+import aot.host_module;
 import aot.x64_asm;
 import aot.x64_host;
 import aot.x64_tls;
@@ -46,6 +47,48 @@ fn process_import(name: const u8[:]) -> bool {
         name == "gs_os_write_file" || name == "gs_os_append_file" || name == "gs_os_arg_count" ||
         name == "gs_os_arg" || name == "gs_os_resource_dir" || name == "gs_os_getenv" ||
         name == "gs_find_any" || name == "gs_find_pair" || x64_only_import(name);
+}
+
+let HOST_STATE: i32 = 952; // in the program's context
+let HOST_SIZE: i32 = 120;  // in the host's own context
+
+// Kernel and native memory access for a --host module only.
+fn host_primitive(a: X64Asm&, name: const u8[:]) -> bool {
+    if name == "host_syscall" {
+        let regs: u8[6] = [RDI, RSI, RDX, R10, R8, R9];
+        x64_mov_rm(a, true, RAX, RSP, 56);
+        for i in 6 { x64_mov_rm(a, true, regs[i], RSP, 48 - (i as! i32) * 8); }
+        x64_syscall(a);
+        host_return(a, 7, true);
+    } else if name == "host_address" {
+        x64_mov_rm(a, true, RAX, RSP, 16); // the length is on top
+        x64_add_rr(a, true, RAX, R12);
+        host_return(a, 2, true);
+    } else if name == "host_load32" || name == "host_load64" {
+        x64_mov_rm(a, true, RCX, RSP, 8);
+        x64_mov_rm(a, name == "host_load64", RAX, RCX, 0);
+        host_return(a, 1, true);
+    } else if name == "host_store32" || name == "host_store64" {
+        x64_mov_rm(a, true, RCX, RSP, 16);
+        x64_mov_rm(a, true, RAX, RSP, 8);
+        x64_mov_mr(a, name == "host_store64", RCX, 0, RAX);
+        host_return(a, 2, false);
+    } else if name == "host_swap32" || name == "host_add32" {
+        x64_mov_rm(a, true, RCX, RSP, 16);
+        x64_mov_rm(a, true, RAX, RSP, 8);
+        if name == "host_swap32" { a.code.append([0x87,0x01]); } // xchg [rcx],eax
+        else { a.code.append([0xf0,0x0f,0xc1,0x01]); } // lock xadd [rcx],eax
+        x64_mov_rr(a, false, RAX, RAX);
+        host_return(a, 2, true);
+    } else if name == "host_cas32" {
+        x64_mov_rm(a, true, RCX, RSP, 24);
+        x64_mov_rm(a, true, RAX, RSP, 16);
+        x64_mov_rm(a, true, RDX, RSP, 8);
+        a.code.append([0xf0,0x0f,0xb1,0x11]); // lock cmpxchg [rcx],edx
+        x64_mov_rr(a, false, RAX, RAX);
+        host_return(a, 3, true);
+    } else { return false; }
+    return true;
 }
 
 // Bind only named imports of the compiler's own trusted support module.
@@ -753,6 +796,24 @@ fn process_primitive(a: X64Asm&, name: const u8[:], reserve: i64, wide: bool, fa
     } else { x64_jmp(a, fail); }
 }
 
+// Switch to the state that x64_host_state made for a --host module. The
+// saved base and size serve its checked access to the program's memory.
+fn host_enter(a: X64Asm&) {
+    x64_push(a, R12); x64_push(a, R13); x64_push(a, R14); x64_push(a, R15);
+    x64_mov_rm(a, true, R15, R15, HOST_STATE);
+    x64_mov_mr(a, true, R15, SAVED_BASE, R12);
+    x64_mov_mr(a, true, R15, SAVED_SIZE, R13);
+    x64_lea_disp(a, R14, R15, 1024);
+    x64_lea_disp(a, R12, R15, 4096);
+    x64_mov_rm(a, true, R13, R15, HOST_SIZE);
+}
+
+fn host_leave(a: X64Asm&) {
+    x64_mov_mr(a, true, R15, HOST_SIZE, R13);
+    x64_pop(a, R15); x64_pop(a, R14); x64_pop(a, R13); x64_pop(a, R12);
+}
+
+// A negative init selects the --host module.
 fn process_call(a: X64Asm&, m: const wdec::Module&, imp: wdec::ImportRec, init: i64,
                 target: i64, argc: i64, result: bool, fail: i64) {
     let ty = m.subtypes[imp.type_idx];
@@ -773,10 +834,11 @@ fn process_call(a: X64Asm&, m: const wdec::Module&, imp: wdec::ImportRec, init: 
         let k = m.val_types[ty.start2].kind;
         if k != wtype::ValKind.I32 && k != wtype::ValKind.I64 { x64_jmp(a, fail); return; }
     }
-    support_enter(a, init);
+    let host = init < 0;
+    if host { host_enter(a); } else { support_enter(a, init); }
     for i in ty.len1 {
         let k = m.val_types[ty.start1 + i].kind;
-        let off = SUPPORT_SAVED + ((ty.len1 + (if i < slices { i } else { slices })) * 8) as i32;
+        let off = (if host { 32 } else { SUPPORT_SAVED }) + ((ty.len1 + (if i < slices { i } else { slices })) * 8) as i32;
         x64_mov_rm(a, k != wtype::ValKind.I32, RAX, RSP, off);
         if i < slices {
             x64_mov_rr(a, false, RCX, RAX);
@@ -791,6 +853,6 @@ fn process_call(a: X64Asm&, m: const wdec::Module&, imp: wdec::ImportRec, init: 
     }
     x64_call(a, target);
     if result { x64_pop(a, RAX); }
-    support_leave(a);
+    if host { host_leave(a); } else { support_leave(a); }
     host_return(a, ty.len1 as i32, result);
 }

@@ -826,7 +826,7 @@ fn a64_init_memory(a: A64Asm&, m: const wdec::Module&, trap: i64, library: bool,
     return true;
 }
 
-fn a64_start(a: A64Asm&, m: const wdec::Module&, funcs: const i64[:], trap: i64) -> bool {
+fn a64_start(a: A64Asm&, m: const wdec::Module&, funcs: const i64[:], trap: i64, before: i64 = -1) -> bool {
     // Keep Linux argv and envp on the original stack. The Wasm operands
     // and globals have separate storage from native call frames.
     a64_get_sp(a,25);
@@ -841,6 +841,7 @@ fn a64_start(a: A64Asm&, m: const wdec::Module&, funcs: const i64[:], trap: i64)
     a64_add_rr(a,true,21,27,1);
     a64_mov_rr(a,true,22,21);
     if !a64_init_memory(a,m,trap,false) { return false; }
+    if before >= 0 { a64_bl(a,before); }
     if m.has_start { a64_bl(a,funcs[m.start_func]); if m.tags.len > 0 { a64_cmp(a,15,31,1,trap); } }
     var entered = m.has_start;
     var returns_code = false;

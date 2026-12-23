@@ -24,6 +24,21 @@ All notable changes to `wtime` are documented in this file.
   one system call, and read small files without a mapping. Reading 4,000
   files takes 63 ms instead of 154 ms.
 
+## [0.18.43] - 2026-12-23
+
+### Added
+
+- Link a host module written in Goose into a standalone Linux executable (x64 or arm64) with
+  `wtime-aot program.wasm --host host.wasm -o program`. The program can import the
+  functions the host exports. Only the host can call the kernel or use native memory
+  ([host modules](docs/wtime-aot/x64-abi.md#host-modules-for-standalone-programs)).
+
+### Fixed
+
+- Tell the built-in support code of x64 programs which optional instructions the
+  CPU has. It read an uninitialized value before. No current support function
+  depended on it (`src/aot/x64_codegen.goose`).
+
 ## [0.18.42] - 2026-12-23
 
 ### Added
