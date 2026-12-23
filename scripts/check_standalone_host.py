@@ -43,6 +43,8 @@ second
 up/leaf: 4 leaf
 absolute: unreadable
 escape: unreadable
+write link no
+append link no
 escape write no
 escape dir no
 loop: unreadable
@@ -153,6 +155,7 @@ def check_program(root, exe, run):
     assert result.stdout.decode() == expected, diff(expected, result.stdout.decode())
     assert (result.returncode, result.stderr) == (7, b"to stderr\n"), result
     assert (root.parent / "secret").read_text() == "secret" and not (root.parent / "new").exists()
+    assert (root / "one").read_text() == "first\nsecond"
     denied = run(exe, cwd=root, stdin=subprocess.DEVNULL).stdout
     assert b"write no\n" in denied and b"list root no\n" in denied, denied
 

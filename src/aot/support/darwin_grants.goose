@@ -14,8 +14,9 @@ fn descriptor_path(fd: i64, buf: u8[:]) -> i64 {
 }
 
 // Expand links relative to the grant, one component at a time. Reject
-// absolute targets and any ".." that would climb above the grant.
-fn expand_links(fd: i64, relative: u8[4096]&) -> bool {
+// absolute targets and any ".." that would climb above the grant. With
+// nofollow, also reject a link in the final component, as O_NOFOLLOW does.
+fn expand_links(fd: i64, relative: u8[4096]&, nofollow: bool) -> bool {
     var rest: u8[4096] = relative;
     var link: u8[4096] = [0; 4096];
     var size: i64 = 0;
@@ -42,6 +43,7 @@ fn expand_links(fd: i64, relative: u8[4096]&) -> bool {
         relative[size] = 0;
         let n = sys_readlinkat(fd, relative, link);
         if n <= 0 { continue; }
+        if nofollow && rest[pos] == 0 { return false; }
         links += 1;
         if links > 40 || link[0] == '/' { return false; }
         // Continue with the target followed by the unread components.
@@ -66,7 +68,7 @@ fn open_beneath(fd: i64, relative: u8[4096]&, how: i64[3]&) -> i64 {
     for _ in 8 {
         let opened = sys_openat2(fd, relative, how, 24);
         if opened != -40 { return opened; }
-        if !expand_links(fd, relative) { return -1; }
+        if !expand_links(fd, relative, (how[0] & 0x20000) != 0) { return -1; }
     }
     return -1;
 }

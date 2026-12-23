@@ -52,6 +52,8 @@ fn main() {
     show("up/leaf");
     show("absolute");
     show("escape");
+    report("write link",write_file("hop","bad"));
+    report("append link",append_file("chain","bad"));
     report("escape write",write_file("escape","bad"));
     report("escape dir",write_file("outside/new","bad"));
     show("loop");
