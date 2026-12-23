@@ -311,6 +311,27 @@ if that file is as small or smaller, including page padding and constants
 packed in the header. Cached builds, shared libraries, debug info, profile generation
 and profile use do not support compression.
 
+#### Options for large trusted programs
+
+These options apply to a direct compile of a standalone Linux x64 executable.
+
+- `--whole-program` compiles the module as one unit instead of splitting it
+  between compiler jobs. Calls between any two functions can then be inlined
+  or use the private register convention. Compilation uses one core.
+- `--unsafe-no-memory-checks` omits the bounds checks of memory64 loads,
+  stores and small copies. The compiler may also drop unused loads. An access
+  outside the module's memory then crashes, or silently reads or writes other
+  data. Use it only for a module you built and tested yourself, such as
+  one from `goosew`. It rejects libraries and `--spectre-mitigations`.
+- `--huge-pages` asks Linux for 2 MiB pages for linear memory and for the
+  program's own code. It helps programs that touch hundreds of megabytes or
+  run several megabytes of code. Resident memory grows, by about 10–35% for
+  the TypeScript compiler port.
+- `--function-map` writes `FILE.map` with one line per Wasm function: its
+  address in hexadecimal and its function index. Look up the index in the
+  module's name section (`goosew --wasm-names`) when reading a sampling
+  profile.
+
 ```sh
 build/wtime-conformance encode tests/fixtures/cli/add.wat -o build/add.wasm
 build/wtime-aot build/add.wasm --backend c --cdylib -o build/add-source

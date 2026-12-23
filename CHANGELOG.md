@@ -4,6 +4,18 @@ All notable changes to `wtime` are documented in this file.
 
 ## Unreleased
 
+### Added
+
+- Add `--whole-program`, `--unsafe-no-memory-checks`, `--huge-pages` and
+  `--function-map` for standalone x64 programs, and let sparse memories
+  reserve 8 TiB of address space. See
+  [the options](docs/development.md#options-for-large-trusted-programs).
+
+### Changed
+
+- Clean up inlined blocks, dead writes and trap branches before x64 code
+  generation, and reuse repeated address computations and loads.
+
 ## [0.18.39] - 2026-12-23
 
 ### Changed
