@@ -4091,6 +4091,46 @@ fn x64_install_guard_sigsegv(a: X64Asm&, bounds_trap: i64, guard_window: u64 = 0
     x64_bind(a, done);
 }
 
+// Find what an importer of env::wt_snapshot needs, and refuse state that an
+// image does not hold: reference values, other memories and the Wasm heap.
+fn x64_plan_snapshot(a: X64Asm&, m: const wdec::Module&) -> wtype::Error {
+    var used = false;
+    for imp in m.imports {
+        if wdec::mod_slice(m, imp.module_span) == "env" && wdec::mod_slice(m, imp.name_span) == "wt_snapshot" { used = true; }
+    }
+    if !used { return wtype::err_ok(); }
+    var meta: i64 = -1;
+    var count: i64 = -1;
+    for ex in m.exports {
+        let name = wdec::mod_slice(m, ex.name);
+        if ex.kind == wtype::ExternalKind.Func && name == "wt_resume" {
+            let idx, _ = wdec::mod_func_type_idx(m, ex.index);
+            if m.subtypes[idx].len1 == 0 && m.subtypes[idx].len2 == 0 { a.snapshot_resume = ex.index as i64; }
+        } else if ex.kind == wtype::ExternalKind.Global && ex.index >= m.imported_globals {
+            let g = m.globals[ex.index - m.imported_globals];
+            if name == "goose.region_meta" { meta = eval_simple_const_u64(m, g.init) as i64; }
+            if name == "goose.region_count" { count = eval_simple_const_u64(m, g.init) as i64; }
+        }
+    }
+    if a.snapshot_resume < 0 {
+        return wtype::err_new(wtype::ErrorKind.Link, "wt_snapshot needs an exported function wt_resume without parameters and results");
+    }
+    if m.memories.len != 1 || m.imported_memories != 0 || a.native_gc || a.exceptions || a.platform_call >= 0 ||
+        x64_module_has_gc(m) {
+        return wtype::err_new(wtype::ErrorKind.Link, "wt_snapshot supports one memory and no exceptions or garbage collection");
+    }
+    for g in m.globals {
+        let kind = g.ty.value.kind;
+        if g.ty.mutable && kind != wtype::ValKind.I32 && kind != wtype::ValKind.I64 && kind != wtype::ValKind.F32 && kind != wtype::ValKind.F64 {
+            return wtype::err_new(wtype::ErrorKind.Link, "wt_snapshot supports only number globals");
+        }
+    }
+    if meta >= 0 && count > 0 { a.region_meta = meta; a.region_count = count; }
+    let empty: u8[32] = [0; 32];
+    a.snapshot_slot = x64_add_rodata(a, empty);
+    return wtype::err_ok();
+}
+
 // Use the same backend for guest code and private, separately compiled Goose
 // support code. Keep label spaces separate and expose only explicit bindings.
 fn x64_link_support(a: X64Asm&, bytes: const u8[:], traps: X64Traps, exit_lbl: i64, code: SupportCode&,
@@ -4143,6 +4183,11 @@ fn x64_link_support(a: X64Asm&, bytes: const u8[:], traps: X64Traps, exit_lbl: i
                 process_call(a, m, imp, code.init, labels[ex.index], ty.len1, ty.len2 > 0, code.failure);
                 if needed.len > 0 { needed[ex.index] = true; }
             }
+        }
+        if process && name == "snapshot_restore" && a.snapshot_slot >= 0 {
+            a.snapshot_restore = labels[ex.index];
+            a.snapshot_init = code.init;
+            if needed.len > 0 { needed[ex.index] = true; }
         }
         if name == "number_scale" { code.scale = labels[ex.index]; if !process && needed.len > 0 { needed[ex.index] = true; } }
         if name == "number_format" { code.render = labels[ex.index]; if !process && needed.len > 0 { needed[ex.index] = true; } }
@@ -5114,6 +5159,30 @@ fn compile_x64_emit_all(
 
     let guard_window = x64_init_memory(a, m, guards, trap_lbl, sparse_host);
     if a.implicit_guards || a.implicit_guards64 { x64_install_guard_sigsegv(a, trap_lbl, guard_window); }
+    if a.snapshot_restore >= 0 {
+        // An image replaces everything that initialization and _start up to
+        // the wt_snapshot call would do.
+        let size = (context_bytes - 1024 + 7) & 0xfffffff8;
+        for i in 4 { a.rodata[a.snapshot_slot + 16 + i] = (size >> ((i * 8) as u32)) as u8; }
+        let fresh = x64_new_label(a);
+        x64_lea_rip(a, RAX, 2, a.snapshot_slot);
+        x64_mov_rm(a, true, RAX, RAX, 0);
+        x64_test_rr(a, true, RAX, RAX);
+        x64_jcc(a, CC_E, fresh);
+        let untimed = x64_new_label(a);
+        x64_mov_rm(a, true, RAX, R15, TIMING_PATH);
+        x64_test_rr(a, true, RAX, RAX);
+        x64_jcc(a, CC_E, untimed);
+        host_timestamp(a, START_NS);
+        x64_bind(a, untimed);
+        support_enter(a, a.snapshot_init);
+        x64_call(a, a.snapshot_restore);
+        support_leave(a);
+        x64_call(a, func_lbls[a.snapshot_resume]);
+        x64_xor_rr(a, false, RDI, RDI);
+        x64_jmp(a, exit_lbl);
+        x64_bind(a, fresh);
+    }
     x64_init_extra(a,m,roles,trap_lbl);
     x64_init_drop_flags(a,m);
 
@@ -5158,7 +5227,7 @@ fn compile_x64_emit_all(
     // Also try modest data-heavy images without running LZMA over huge blobs for tiny programs.
     let payload = a.code.len + a.rodata.len;
     let try_compress = a.code.len >= 8192 || (payload >= 1536 && payload <= 65536);
-    if a.compress && try_compress && !dg_st && frame < 0 && a.tls_table < 0 && a.platform_call < 0 {
+    if a.compress && try_compress && a.snapshot_slot < 0 && !dg_st && frame < 0 && a.tls_table < 0 && a.platform_call < 0 {
         let c_ro_vaddr = align_up(ELF_CODE_VADDR + (a.code.len as u64) + 64, 0x1000);
         let c_state: u64 = if a.signal_state { align_up(c_ro_vaddr + (a.rodata.len as u64), 0x1000) } else { 0 };
         x64_patch_fixups_pic(a, ELF_CODE_VADDR, c_ro_vaddr, c_state);
@@ -5456,6 +5525,10 @@ fn compile_x64_with_labels<Bind>(
             if wdec::mod_slice(m, imp.module_span) == "env" && process_import(wdec::mod_slice(m, imp.name_span)) {
                 has_process_lib = true;
                 var os = SupportCode {};
+                if !cdylib {
+                    let es = x64_plan_snapshot(a, m);
+                    if !wtype::err_is_ok(es) { return es; }
+                }
                 let e = x64_link_support(a, process_lib, traps, exit_lbl, os, true, m, func_lbls, wrappers,thread,!cdylib);
                 if !wtype::err_is_ok(e) { return e; }
                 break;

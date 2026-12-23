@@ -253,6 +253,13 @@ root struct X64Asm {
     extra_end: i32 = 16384,
     profile_base: i32 = 920,
     signal_state: bool = false,
+    // Standalone executables that import env::wt_snapshot.
+    snapshot_slot: i64 = -1, // .rodata offset of { image file offset, header size, globals size }
+    snapshot_resume: i64 = -1, // function index of the wt_resume export
+    snapshot_restore: i64 = -1, // label of the startup support function
+    snapshot_init: i64 = -1,
+    region_meta: i64 = -1,
+    region_count: i64 = 0,
     code: u8[>..] = [],
     rodata: u8[>..] = [],
     labels: i64[>..] = [],
