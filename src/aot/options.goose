@@ -8,7 +8,7 @@ import decode.module;
 import aot.library;
 
 let AOT_USAGE: const u8[:] =
-    "usage: wtime-aot module.wasm -o out [--cdylib [--typed-callbacks]] [--backend x64|aarch64|aarch64-macos|c] [--baseline] [--guard-pages] [--spectre-mitigations] [--opt-size] [--compress] [--debug-info] [--pgo-gen PATH | --pgo-use PATH] [--c-opt auto|O2|O1|O0] [--target-cpu NAME] [--jobs N] [--time-limit SECONDS]\n       wtime-aot build module.wasm --cache DIR [--jobs N] [--time-limit SECONDS] [--target-cpu NAME] [--cdylib [--typed-callbacks]] [--backend x64|aarch64|aarch64-macos|c] [--baseline [--incremental]] [--guard-pages] [--spectre-mitigations] [--pgo-gen PATH | --pgo-use PATH] [--c-opt auto|O2|O1|O0]\n";
+    "usage: wtime-aot module.wasm -o out [--host HOST.wasm] [--cdylib [--typed-callbacks]] [--backend x64|aarch64|aarch64-macos|c] [--baseline] [--guard-pages] [--spectre-mitigations] [--opt-size] [--compress] [--debug-info] [--pgo-gen PATH | --pgo-use PATH] [--c-opt auto|O2|O1|O0] [--target-cpu NAME] [--jobs N] [--time-limit SECONDS]\n       wtime-aot build module.wasm --cache DIR [--jobs N] [--time-limit SECONDS] [--target-cpu NAME] [--cdylib [--typed-callbacks]] [--backend x64|aarch64|aarch64-macos|c] [--baseline [--incremental]] [--guard-pages] [--spectre-mitigations] [--pgo-gen PATH | --pgo-use PATH] [--c-opt auto|O2|O1|O0]\n";
 let BUILD_USAGE: const u8[:] =
     "usage: wtime-aot build module.wasm --cache DIR [--jobs N] [--time-limit SECONDS] [--target-cpu NAME] [--cdylib [--typed-callbacks]] [--backend x64|aarch64|aarch64-macos|c] [--baseline [--incremental]] [--guard-pages] [--spectre-mitigations] [--pgo-gen PATH | --pgo-use PATH] [--c-opt auto|O2|O1|O0]\n";
 
@@ -22,6 +22,7 @@ root struct Options {
     output: i64 = 0,
     cache: i64 = 0,
     init: i64 = 0,
+    host: i64 = 0,
     cpu: i64 = 0,
     limit: i64 = 0,
     budget_ns: i64 = 3600000000000,
@@ -124,7 +125,7 @@ fn parse_options(argv: u8[:][:], start: i64, o: Options&, default_backend: const
         let common=a=="--target-cpu" || a=="--jobs" || a=="--time-limit" || a=="--backend" ||
             a=="--pgo-gen" || a=="--pgo-use" || a=="--c-opt";
         let specific=if build { a=="--cache" }
-            else { a=="-o" || a=="--init-export" };
+            else { a=="-o" || a=="--init-export" || a=="--host" };
         if !common && !specific { bad_syntax(build,"unrecognized argument ",a); }
         if i==argv.len {
             if build || a=="--c-opt" { bad_syntax(build,a," needs a value"); }
@@ -185,7 +186,8 @@ fn parse_options(argv: u8[:][:], start: i64, o: Options&, default_backend: const
         } else if a=="--init-export" {
             if v.len==0 { option_error(false,1,"missing --init-export name"); }
             o.init=i;
-        } else if a=="--cache" { o.cache=i; }
+        } else if a=="--host" { o.host=i; }
+        else if a=="--cache" { o.cache=i; }
         else if a=="-o" { o.output=i; }
         i+=1;
     }

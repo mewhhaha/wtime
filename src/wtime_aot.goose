@@ -142,6 +142,28 @@ fn read_module(input: const u8[:], native: bool, build: bool, launcher: bool, ra
     if (raw.len as u64)>limit { fail_aot(if native { 4 } else { 1 },"input size exceeds maximum module limit"); }
 }
 
+// Read the --host module and offer its function exports to the program.
+fn load_host(path: const u8[:], options: const waot::Options&) {
+    if options.build || options.cdylib || options.macos || options.backend != "x64" {
+        fail_aot(2, "--host needs a standalone executable and --backend x64");
+    }
+    if !file_exists(path) || !read_file(path, waot::HOST_MODULE) || waot::HOST_MODULE.len == 0 {
+        var msg: u8[>..] = [];
+        format(msg, "failed to read the --host module ", path);
+        fail_aot(1, msg);
+    }
+    var host = wdec::Module {};
+    let feats = wtype::features_all_phase3_core();
+    let lims = wtype::limits_default();
+    let err = wdec::decode_module(waot::HOST_MODULE, feats, lims, host);
+    if !wtype::err_is_ok(err) { fail_validation("x64", false, err); }
+    for ex in host.exports {
+        if ex.kind != wtype::ExternalKind.Func { continue; }
+        waot::HOST_NAMES.append(wdec::mod_slice(host, ex.name));
+        waot::HOST_NAMES.push('\n');
+    }
+}
+
 fn read_pgo_direct(path: const u8[:], build: bool, data: u8[>..]&) {
     var msg: u8[>..] = [];
     var size: u64 = 0;
@@ -247,6 +269,7 @@ fn run_aot_compile(
     let guards = options.guards;
     let spectre = options.spectre;
     var c_opt = c_opt_in;
+    if options.host != 0 { load_host(argv[options.host], options); }
     let support = if options.macos { MACOS_SUPPORT } else { PROCESS_SUPPORT };
     var imports = waot::MacImports {};
     var platform: u32[>..] = [];

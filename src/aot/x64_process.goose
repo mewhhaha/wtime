@@ -42,6 +42,60 @@ fn process_import(name: const u8[:]) -> bool {
         name == "gs_find_any" || name == "gs_find_pair";
 }
 
+// The module given with --host, linked beside the program. Only its exports
+// named here are offered to the program, one name per line.
+var HOST_MODULE: u8[>..] = [];
+var HOST_NAMES: u8[>..] = [];
+
+fn host_import(name: const u8[:]) -> bool {
+    var start: i64 = 0;
+    for b, i in HOST_NAMES {
+        if b != '\n' { continue; }
+        if HOST_NAMES[start..i] == name { return true; }
+        start = i + 1;
+    }
+    return false;
+}
+
+// Kernel and native memory access for a --host module only.
+fn host_primitive(a: X64Asm&, name: const u8[:]) -> bool {
+    if name == "host_syscall" {
+        let regs: u8[6] = [RDI, RSI, RDX, R10, R8, R9];
+        x64_mov_rm(a, true, RAX, RSP, 56);
+        for i in 6 { x64_mov_rm(a, true, regs[i], RSP, 48 - (i as! i32) * 8); }
+        x64_syscall(a);
+        host_return(a, 7, true);
+    } else if name == "host_address" {
+        x64_mov_rm(a, true, RAX, RSP, 16); // the length is on top
+        x64_add_rr(a, true, RAX, R12);
+        host_return(a, 2, true);
+    } else if name == "host_load32" || name == "host_load64" {
+        x64_mov_rm(a, true, RCX, RSP, 8);
+        x64_mov_rm(a, name == "host_load64", RAX, RCX, 0);
+        host_return(a, 1, true);
+    } else if name == "host_store32" || name == "host_store64" {
+        x64_mov_rm(a, true, RCX, RSP, 16);
+        x64_mov_rm(a, true, RAX, RSP, 8);
+        x64_mov_mr(a, name == "host_store64", RCX, 0, RAX);
+        host_return(a, 2, false);
+    } else if name == "host_swap32" || name == "host_add32" {
+        x64_mov_rm(a, true, RCX, RSP, 16);
+        x64_mov_rm(a, true, RAX, RSP, 8);
+        if name == "host_swap32" { a.code.append([0x87,0x01]); } // xchg [rcx],eax
+        else { a.code.append([0xf0,0x0f,0xc1,0x01]); } // lock xadd [rcx],eax
+        x64_mov_rr(a, false, RAX, RAX);
+        host_return(a, 2, true);
+    } else if name == "host_cas32" {
+        x64_mov_rm(a, true, RCX, RSP, 24);
+        x64_mov_rm(a, true, RAX, RSP, 16);
+        x64_mov_rm(a, true, RDX, RSP, 8);
+        a.code.append([0xf0,0x0f,0xb1,0x11]); // lock cmpxchg [rcx],edx
+        x64_mov_rr(a, false, RAX, RAX);
+        host_return(a, 3, true);
+    } else { return false; }
+    return true;
+}
+
 // Bind only named imports of the compiler's own trusted support module.
 // ptrs selects which Linux syscall arguments are offsets into private memory.
 fn process_syscall(a: X64Asm&, number: u32, argc: i32, ptrs: u32) {

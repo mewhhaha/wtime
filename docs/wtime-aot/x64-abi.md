@@ -363,6 +363,37 @@ view and check both the offset and available byte count before copying.
 The normal active-call depth and trap rules apply. See the
 [Surf integration probe](surf.md) for a complete host example.
 
+### Host modules for standalone programs
+
+`wtime-aot program.wasm --host host.wasm -o program` links a second module, the
+host, into a standalone x64 Linux executable. The program can then import the
+host's function exports from `env`. Write the host in Goose and compile it with
+`goosew host.goose --library --target wasm-direct --wasm-memory64
+--wasm-max-pages 32 -O2 -o host.wasm`. No C compiler or loader is involved.
+
+The host is trusted. Only it can import these functions from `env`. All values
+are i64, and a slice is an offset and a length.
+
+| Import | Effect |
+| --- | --- |
+| `host_syscall(number, a, b, c, d, e, f)` | Calls Linux and returns the raw result, a negative errno on failure |
+| `guest_check(offset, size)` | Ends the program unless the span lies in its memory 0 |
+| `guest_address(offset)` | Native address of an offset in the program's memory 0 |
+| `host_address(slice)` | Native address of a slice in the host's own memory |
+| `host_copy(to, from, size)` | Copies between native addresses |
+| `host_load32`, `host_load64`, `host_store32`, `host_store64` | Access a native address |
+| `host_swap32`, `host_add32`, `host_cas32` | Sequentially consistent atomics that return the old value, zero-extended |
+
+Call `guest_check` on every span before using `guest_address`. Native addresses
+from the program, such as a mapping it kept, are not checked. The host's memory
+is one 64 KiB scratch page that starts fresh on each call, so it can't keep
+state or use large arrays. A failed check or abort in the host ends the program
+with `Host: host failure`. A host export takes priority over a function
+wtime provides under the same name, such as `gs_os_arg_count`.
+
+Without `--host`, unknown imports are still refused. The option can't be used
+with `--cdylib`, `build` or other backends.
+
 ## 4. Opt-In Hardening & Multi-Tenant Controls
 
 See [`docs/architecture/security-model.md`](../architecture/security-model.md) for the full dual-use

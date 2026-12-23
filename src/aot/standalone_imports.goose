@@ -103,6 +103,7 @@ fn check_standalone_imports(o: const Options&, m: const wdec::Module&, support: 
         if standalone_signature(m,imp) { continue; }
         let group = wdec::mod_slice(m,imp.module_span);
         let name = wdec::mod_slice(m,imp.name_span);
+        if group == "env" && host_import(name) { continue; }
         // Only the build-time linker includes the runner's additional imports.
         if group == "env" && process_import(name) {
             if !private_linker { private_linker = supports_memory_workers(support); }

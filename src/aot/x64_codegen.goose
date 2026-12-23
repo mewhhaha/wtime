@@ -4114,7 +4114,7 @@ fn x64_install_guard_sigsegv(a: X64Asm&, bounds_trap: i64, guard_window: u64 = 0
 // Use the same backend for guest code and private, separately compiled Goose
 // support code. Keep label spaces separate and expose only explicit bindings.
 fn x64_link_support(a: X64Asm&, bytes: const u8[:], traps: X64Traps, exit_lbl: i64, code: SupportCode&,
-                    process: bool, m: const wdec::Module&, functions: const i64[:], wrappers: i64[>..]&, thread: i64 = -1, standalone: bool = false) -> wtype::Error {
+                    process: bool, m: const wdec::Module&, functions: const i64[:], wrappers: i64[>..]&, thread: i64 = -1, standalone: bool = false, host: bool = false) -> wtype::Error {
     var lib = wdec::Module {};
     let features = wtype::features_all_phase3_core();
     let limits = wtype::limits_default();
@@ -4151,7 +4151,7 @@ fn x64_link_support(a: X64Asm&, bytes: const u8[:], traps: X64Traps, exit_lbl: i
     for ex in lib.exports {
         if ex.kind != wtype::ExternalKind.Func { continue; }
         let name = wdec::mod_slice(lib, ex.name);
-        if process && (process_import(name) || (a.platform_call >= 0 && name == "wt_cli_message")) {
+        if process && ((host && host_import(name)) || (!host && process_import(name)) || (!host && a.platform_call >= 0 && name == "wt_cli_message")) {
             let idx, _ = wdec::mod_func_type_idx(lib, ex.index);
             let ty = lib.subtypes[idx];
             for imp, i in m.imports {
@@ -4225,6 +4225,19 @@ fn x64_link_support(a: X64Asm&, bytes: const u8[:], traps: X64Traps, exit_lbl: i
         if needed.len > 0 && !needed[i] { continue; }
         x64_bind(a, labels[i]);
         if process {
+            let primitive = wdec::mod_slice(lib, imp.name_span);
+            if host {
+                if host_primitive(a, primitive) { continue; }
+                // The few checked accessors to the program's own memory.
+                // A failed check in the host ends the program.
+                if wdec::mod_slice(lib, imp.module_span) == "goose" { x64_jmp(a, code.failure); continue; }
+                if primitive != "guest_check" && primitive != "guest_address" && primitive != "host_copy" {
+                    return wtype::err_new(wtype::ErrorKind.Link, "unknown import in the --host module");
+                }
+                process_primitive(a, if primitive == "guest_address" { "store_address" } else { if primitive == "host_copy" { "store_copy" } else { primitive } },
+                    reserve, reserve_wide, code.failure, thread, standalone);
+                continue;
+            }
             process_primitive(a, wdec::mod_slice(lib, imp.name_span), reserve, reserve_wide, code.failure,thread,standalone);
         } else {
             number_primitive(a, wdec::mod_slice(lib, imp.name_span), code.failure);
@@ -4489,7 +4502,7 @@ fn x64_needs_support(m: const wdec::Module&, cdylib: bool, embedding: bool, libr
         let mod_name = wdec::mod_slice(m, imp.module_span);
         let name = wdec::mod_slice(m, imp.name_span);
         if !library && number_import(mod_name, name) { return true; }
-        if (!cdylib || embedding) && mod_name == "env" && process_import(name) { return true; }
+        if (!cdylib || embedding) && mod_name == "env" && (process_import(name) || host_import(name)) { return true; }
     }
     return false;
 }
@@ -5481,6 +5494,11 @@ fn compile_x64_with_labels<Bind>(
                 break;
             }
         }
+    }
+    if !cdylib && HOST_MODULE.len > 0 {
+        var extra = SupportCode {};
+        let e = x64_link_support(a, HOST_MODULE, traps, exit_lbl, extra, true, m, func_lbls, wrappers, thread, true, true);
+        if !wtype::err_is_ok(e) { return e; }
     }
     var shared_callbacks: i64[>..] = [];
     if library && m.imported_funcs >= 128 { shared_callbacks.resize(m.subtypes.len,-1); }
