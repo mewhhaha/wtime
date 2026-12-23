@@ -242,7 +242,7 @@ root struct X64Asm {
     ltail_stub_fx0: i64[>..] = [],
     ltail_stub_fxn: i64[>..] = [],
     always_throws: bool[>..] = [],
-    f64_ro_vals: u64[>..] = [],
+    vec_ro_offs: i64[>..] = [],
     f64_ro_offs: i64[>..] = [],
     // Standalone instances use private heap state and local type indices.
     native_gc: bool = false,
@@ -2016,23 +2016,27 @@ fn x64_sse_scalar_rip(a: X64Asm&, prefix: u8, op: u8, dst: u8, ro_off: i64) {
 }
 
 fn x64_add_v128_rodata(a: X64Asm&, lo: u64, hi: u64) -> i64 {
+    // Bound lookup cost on large modules. Only reuse aligned constants
+    // emitted here, never unrelated (possibly relocatable) data.
+    for off in a.vec_ro_offs {
+        if binary::u64le(a.rodata, off) == lo && binary::u64le(a.rodata, off+8) == hi { return off; }
+    }
     while (a.rodata.len & 15) != 0 { a.rodata.push(0); }
     let off = a.rodata.len;
     { let _u: u64 = lo; a.rodata.append([_u as! u8, (_u >> 8) as! u8, (_u >> 16) as! u8, (_u >> 24) as! u8, (_u >> 32) as! u8, (_u >> 40) as! u8, (_u >> 48) as! u8, (_u >> 56) as! u8]); }
     { let _u: u64 = hi; a.rodata.append([_u as! u8, (_u >> 8) as! u8, (_u >> 16) as! u8, (_u >> 24) as! u8, (_u >> 32) as! u8, (_u >> 40) as! u8, (_u >> 48) as! u8, (_u >> 56) as! u8]); }
+    if a.vec_ro_offs.len < 128 { a.vec_ro_offs.push(off); }
     return off;
 }
 
 fn x64_add_u64_rodata(a: X64Asm&, val: u64) -> i64 {
-    let n = a.f64_ro_vals.len;
-    for i in 0..n {
-        if a.f64_ro_vals[i] == val { return a.f64_ro_offs[i]; }
+    for off in a.f64_ro_offs {
+        if binary::u64le(a.rodata, off) == val { return off; }
     }
     while (a.rodata.len & 7) != 0 { a.rodata.push(0); }
     let off = a.rodata.len;
     { let _u: u64 = val; a.rodata.append([_u as! u8, (_u >> 8) as! u8, (_u >> 16) as! u8, (_u >> 24) as! u8, (_u >> 32) as! u8, (_u >> 40) as! u8, (_u >> 48) as! u8, (_u >> 56) as! u8]); }
-    if n < 256 {
-        a.f64_ro_vals.push(val);
+    if a.f64_ro_offs.len < 256 {
         a.f64_ro_offs.push(off);
     }
     return off;

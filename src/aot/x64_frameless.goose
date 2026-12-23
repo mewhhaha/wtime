@@ -129,9 +129,12 @@ fn x64_guarded_leaf(a: X64Asm&, m: const wdec::Module&, bi: i64, traps: X64Traps
                 if ins.b != 0 || ins.u64_val > 0x7ffffffb { return false; }
                 let mem,_ = wdec::mod_memory_type(m,0);
                 if mem.index_type != wtype::IndexType.I32 || mem.shared { return false; }
-                var span = ins.u64_val + 4;
+                // Guarded memory32 covers this zero-extended address and
+                // displacement. Do not mark later fields as checked. An OR
+                // guard must still evaluate a potentially trapping RHS load.
+                var span = if a.implicit_guards { 0 as u64 } else { ins.u64_val + 4 };
                 let prev = m.insns[ip-2];
-                if prev.opcode == 0x20 || prev.opcode == 0x22 {
+                if span > 0 && (prev.opcode == 0x20 || prev.opcode == 0x22) {
                     if state.bound_val[prev.a] >= span { span = 0; }
                     else {
                         span = vs_field_span(m,ip-1,end,prev.a,span);
