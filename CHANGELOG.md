@@ -12,8 +12,24 @@ All notable changes to `wtime` are documented in this file.
   pages, parallel compilation and host options with Linux ARM64
   (`src/aot/macho.goose`, `src/aot/macos_program.goose`).
 
+## [0.18.41] - 2026-12-23
+
 ### Changed
 
+- Stop returning out of an outer function in the store collector and the WASI
+  import tables. One such return makes `goosew` check for an unwind after every
+  call in the linked program and disables its scalar-replacement passes, which
+  cost Pen's embedded interpreter about 20 percent per frame.
+- Read standard input in 24 KiB chunks. A guest that receives 64 KiB messages
+  now needs three reads for each instead of sixteen.
+- Convert floats to signed 64-bit integers with one instruction and one check in
+  x64 AOT code (`src/aot/x64_vreg.goose`). Such a conversion no longer moves the
+  live registers of its function to the stack.
+- Keep more values in registers in large x64 functions. Locals that live inside
+  one straight run of code get exact liveness from a linear scan, and the
+  dataflow covers 4096 of the others instead of 256.
+- Leave arguments that arrive on the stack where they are instead of copying
+  each one into the frame of an x64 function.
 - Compile Wasm float-to-integer saturation and lane narrowing to single x86-64
   instructions in the C backend. `i32x4.trunc_sat_f32x4_s/u` and the four
   128-bit `narrow` operations use SSE4.1 where the target CPU has it, and scalar
@@ -25,6 +41,14 @@ All notable changes to `wtime` are documented in this file.
   a lane read between them, and one branch that leaves operands behind no
   longer turns this off for its whole function. A squid-font draw loop
   that needs both runs 13 to 23% faster (`src/aot/x64_vreg.goose`).
+
+### Fixed
+
+- Keep all arguments of an x64 call that passes more vectors and floats than
+  there are scratch registers. A later argument could overwrite an earlier one.
+- Accept `nan`, `inf` and `infinity` in `env.bench_input_f64` for x64 and ARM64
+  executables, as `wtime-goose` does. They stopped the program with
+  a host failure (`src/aot/support/numbers.goose`).
 
 ## [0.18.40] - 2026-12-23
 

@@ -28,6 +28,7 @@ let MEM64_GUARD_TAIL: u64 = 0x400000; // 4 MiB PROT_NONE tail for standalone mem
 
 // Condition codes (0x80 + cc for jcc rel32, 0x90 + cc for setcc)
 let CC_O: u8 = 0x0;
+let CC_NO: u8 = 0x1;
 let CC_B: u8 = 0x2;
 let CC_AE: u8 = 0x3;
 let CC_E: u8 = 0x4;
