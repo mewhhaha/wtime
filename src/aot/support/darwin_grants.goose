@@ -1,5 +1,6 @@
 
 extern fn sys_fd_path(fd: i64, buf: u8[:]) -> i64;
+extern fn sys_fstatat(fd: i64, name: u8[256]&, stat: i64[18]&, flags: i64) -> i64;
 extern fn sys_readlinkat(fd: i64, name: u8[4096]&, buf: u8[:]) -> i64;
 
 let DIRENT_NAME: i64 = 21;
@@ -79,6 +80,55 @@ fn open_beneath(fd: i64, relative: u8[4096]&, how: i64[3]&) -> i64 {
         let opened = sys_openat2(fd, relative, how, 24);
         if opened != -40 { return opened; }
         if !expand_links(fd, relative, (how[0] & 0x20000) != 0) { return -1; }
+    }
+    return -1;
+}
+
+// Every Darwin open of a file needs permission to read, write or execute
+// it, so ask its directory instead. The name itself must not be a link: one
+// that appears after the expansion starts another attempt.
+fn mode_beneath(fd: i64, relative: u8[4096]&) -> i64 {
+    var name: u8[256] = [0; 256];
+    var stat: i64[18] = [0; 18];
+    for _ in 8 {
+        if !expand_links(fd, relative, false) { return -1; }
+        var start: i64 = 0;
+        var end: i64 = 0;
+        while relative[end] != 0 {
+            end += 1;
+            if relative[end - 1] == '/' { start = end; }
+        }
+        if end - start >= name.len { return -1; }
+        for i in end - start { name[i] = relative[start + i]; }
+        name[end - start] = 0;
+        var dir = fd;
+        if start > 0 {
+            var how: i64[3] = [0x290000, 0, 8]; // O_PATH | O_DIRECTORY | O_CLOEXEC, RESOLVE_BENEATH
+            relative[start - 1] = 0;
+            dir = sys_openat2(fd, relative, how, 24);
+            relative[start - 1] = '/';
+            if dir == -40 { continue; }
+            if dir < 0 { return -1; }
+        }
+        let rc = sys_fstatat(dir, name, stat, 256); // AT_SYMLINK_NOFOLLOW
+        if start > 0 { let _ = sys_close(dir); }
+        if rc != 0 { return -1; }
+        if (stat[3] & 0xf000) != 0xa000 { return stat[3] & 0xffff; }
+    }
+    return -1;
+}
+
+fn path_mode(ptr: i64, len: i64, directory: bool) -> i64 {
+    var path: u8[4096] = [0; 4096];
+    var relative: u8[4096] = [0; 4096];
+    let n = normalize(ptr, len, directory, path);
+    if n < 0 { return -1; }
+    for i in 32 {
+        let fd = grant_fd(i);
+        if fd < 0 { break; }
+        if !below_grant(fd, path, n, false, relative) { continue; }
+        let mode = mode_beneath(fd, relative);
+        if mode >= 0 { return mode; }
     }
     return -1;
 }

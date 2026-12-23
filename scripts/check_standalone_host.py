@@ -56,6 +56,11 @@ loop: unreadable
 missing: unreadable
 unreadable exists yes
 private: {private}
+linked unreadable yes
+escape exists no
+missing exists no
+link is dir yes
+grant is dir yes
 big write yes
 big read yes
 list yes
@@ -148,7 +153,8 @@ def check_program(root, exe, run):
     (root / "private").chmod(0)
     for link, target in {"alias": "dir", "chain": "alias/../hop", "hop": "one", "up": "many/../dir",
                          "absolute": str(root / "one"), "escape": "../secret", "outside": "..", "loop": "loop",
-                         "past": "one/..", "absent": "nothing/..", "slash": "one/"}.items():
+                         "past": "one/..", "absent": "nothing/..", "slash": "one/",
+                         "locked": "private"}.items():
         (root / link).symlink_to(target)
     data = bytes(range(256)) * 1171 + bytes(224)
     result = run(exe, "--allow-files", str(root), "--allow-env", "WT_ALLOWED", "--", "first", "--allow-files",

@@ -65,6 +65,11 @@ fn main() {
     show("missing");
     report("unreadable exists",file_exists("private"));
     show("private");
+    report("linked unreadable",file_exists("locked"));
+    report("escape exists",file_exists("escape"));
+    report("missing exists",file_exists("missing"));
+    report("link is dir",is_dir("alias"));
+    report("grant is dir",is_dir("."));
     var big: u8[>..] = [];
     for i in 1500000 { big.push((i%251) as u8); }
     report("big write",write_file("big",big));

@@ -540,8 +540,9 @@ fn a64_primitive(a: A64Asm&, lib: const wdec::Module&, imp: wdec::ImportRec,
     else if name == "sys_fsync" { a64_syscall(a,82); }
     else if name == "sys_getdents" { a64_process_syscall(a,61,2); }
     else if name == "sys_tcgets" { a64_process_syscall(a,29,4); }
-    else if name == "sys_fstat" {
-        a64_process_syscall(a,80,2);
+    else if name == "sys_fstat" || (name == "sys_fstatat" && a.macos) {
+        if name == "sys_fstat" { a64_process_syscall(a,80,2); }
+        else { a64_process_syscall(a,79,6); a64_mov_rr(a,true,1,2); }
         // The helper reads x64 stat offsets for link count and mode.
         // ARM64 puts mode at 16 and a 32-bit link count at 20.
         a64_emit(a,0xB9401022); // ldr w2,[x1,#16]

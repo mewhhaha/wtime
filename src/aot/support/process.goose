@@ -183,33 +183,38 @@ fn normalize(ptr: i64, len: i64, directory: bool, path: u8[4096]&) -> i64 {
     return pos;
 }
 
-fn open_granted(path: const u8[4096]&, length: i64, flags: i64, mode: i64, parent: bool) -> i64 {
+// Set relative to the part of the path, or of its parent, below one grant.
+fn below_grant(fd: i64, path: const u8[4096]&, length: i64, parent: bool, relative: u8[4096]&) -> bool {
     var root: u8[4096] = [0; 4096];
+    let n = descriptor_path(fd, root);
+    if n <= 0 || length < n { return false; }
+    for j in n { if root[j] != path[j] { return false; } }
+    if length > n && n > 1 && path[n] != '/' { return false; }
+    var start = n;
+    if length > n && path[n] == '/' { start += 1; }
+    var end = length;
+    if parent {
+        if start == length { return false; }
+        while end > start && path[end - 1] != '/' { end -= 1; }
+        if end > start { end -= 1; }
+    }
+    if start == end {
+        relative[0] = '.';
+        relative[1] = 0;
+    } else {
+        for j in end - start { relative[j] = path[start + j]; }
+        relative[end - start] = 0;
+    }
+    return true;
+}
+
+fn open_granted(path: const u8[4096]&, length: i64, flags: i64, mode: i64, parent: bool) -> i64 {
     var relative: u8[4096] = [0; 4096];
     var how: i64[3] = [flags, mode, 8]; // RESOLVE_BENEATH
     for i in 32 {
         let fd = grant_fd(i);
         if fd < 0 { break; }
-        let n = descriptor_path(fd, root);
-        if n <= 0 || length < n { continue; }
-        var matched = true;
-        for j in n { if root[j] != path[j] { matched = false; break; } }
-        if !matched || (length > n && n > 1 && path[n] != '/') { continue; }
-        var start = n;
-        if length > n && path[n] == '/' { start += 1; }
-        var end = length;
-        if parent {
-            if start == length { continue; }
-            while end > start && path[end - 1] != '/' { end -= 1; }
-            if end > start { end -= 1; }
-        }
-        if start == end {
-            relative[0] = '.';
-            relative[1] = 0;
-        } else {
-            for j in end - start { relative[j] = path[start + j]; }
-            relative[end - start] = 0;
-        }
+        if !below_grant(fd, path, length, parent, relative) { continue; }
         let opened = open_beneath(fd, relative, how);
         if opened >= 0 { return opened; }
     }
@@ -274,13 +279,9 @@ extern fn sys_fsync(fd: i64) -> i64;
 extern fn sys_getdents(fd: i64, data: u8[:]) -> i64;
 
 fn check_kind(ptr: i64, len: i64, directory: bool) -> i32 {
-    let fd = open_path(ptr, len, directory, 0x280000, 0); // O_PATH | O_CLOEXEC
-    if fd < 0 { return 0; }
-    var stat: i64[18] = [0; 18];
-    let rc = sys_fstat(fd, stat);
-    let _ = sys_close(fd);
+    let mode = path_mode(ptr, len, directory);
     let kind: i64 = if directory { 0x4000 } else { 0x8000 };
-    return if rc == 0 && (stat[3] & 0xf000) == kind { 1 } else { 0 };
+    return if mode >= 0 && (mode & 0xf000) == kind { 1 } else { 0 };
 }
 
 export fn gs_os_file_exists(ptr: i64, len: i64) -> i32 { return check_kind(ptr, len, false); }

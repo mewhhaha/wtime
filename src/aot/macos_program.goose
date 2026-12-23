@@ -116,6 +116,18 @@ fn host_simple(a: A64Asm&, h: MacHost&, nr: u32, name: const u8[:], wide: bool =
     a64_bind(a,next);
 }
 
+// Copy the Darwin stat to the caller's buffer, whose address was saved at slot.
+fn host_stat(a: A64Asm&, h: MacHost&, slot: u32) {
+    a64_cbz(a,false,0,true,h.failure);
+    a64_mov_imm64(a,0,0); // an int result leaves the upper half of X0 undefined
+    a64_ldr64_uoff(a,1,31,slot);
+    a64_emit(a,0x79416be2); // ldrh w2,[sp,#180] (st_mode)
+    a64_str64_uoff(a,2,1,16);
+    a64_ldr64_uoff(a,2,31,272); // st_size
+    a64_str64_uoff(a,2,1,48);
+    a64_b(a,h.done);
+}
+
 fn macos_host(a: A64Asm&, m: MacImports&) {
     var h = MacHost {};
     h.failure = a64_new_label(a);
@@ -170,6 +182,10 @@ fn macos_host(a: A64Asm&, m: MacImports&) {
     next = host_case(a,437); // openat2, X2 = { flags, mode, resolve }
     host_directory(a,0);
     a64_ldr64_uoff(a,9,2,0);
+    // Every caller asks for RESOLVE_BENEATH. Darwin refuses O_NOFOLLOW
+    // together with O_NOFOLLOW_ANY, which already covers the last component.
+    a64_mov_imm64(a,11,0xffffffffffff7fff);
+    a64_and(a,true,9,9,11);
     host_open_flags(a);
     a64_ldr64_uoff(a,11,2,8);
     a64_str64_uoff(a,11,31,0);
@@ -213,13 +229,15 @@ fn macos_host(a: A64Asm&, m: MacImports&) {
     next = host_case(a,80); // fstat supplies the type, mode and size
     a64_add_imm(a,true,1,31,176);
     host_call(a,h,"_fstat");
-    a64_cbz(a,false,0,true,h.failure);
-    a64_ldr64_uoff(a,1,31,16);
-    a64_emit(a,0x79416be2); // ldrh w2,[sp,#180] (st_mode)
-    a64_str64_uoff(a,2,1,16);
-    a64_ldr64_uoff(a,2,31,272); // st_size
-    a64_str64_uoff(a,2,1,48);
-    a64_b(a,h.done);
+    host_stat(a,h,16);
+    a64_bind(a,next);
+
+    next = host_case(a,79); // newfstatat, always with AT_SYMLINK_NOFOLLOW
+    host_directory(a,0);
+    a64_add_imm(a,true,2,31,176);
+    a64_mov_imm64(a,3,0x20);
+    host_call(a,h,"_fstatat");
+    host_stat(a,h,24);
     a64_bind(a,next);
 
     next = host_case(a,MAC_SIGACTION);

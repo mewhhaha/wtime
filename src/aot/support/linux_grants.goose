@@ -31,3 +31,12 @@ fn open_beneath(fd: i64, relative: u8[4096]&, how: i64[3]&) -> i64 {
     }
     return -1;
 }
+
+fn path_mode(ptr: i64, len: i64, directory: bool) -> i64 {
+    let fd = open_path(ptr, len, directory, 0x280000, 0); // O_PATH | O_CLOEXEC
+    if fd < 0 { return -1; }
+    var stat: i64[18] = [0; 18];
+    let rc = sys_fstat(fd, stat);
+    let _ = sys_close(fd);
+    return if rc == 0 { stat[3] & 0xffff } else { -1 };
+}
