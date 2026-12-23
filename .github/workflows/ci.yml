@@ -71,6 +71,7 @@ jobs:
           build/wtime-aot build/scalar-stack.wasm --backend aarch64 -o build/scalar-stack
           qemu-aarch64 build/scalar-stack
           python3 -B scripts/check_arm64_bounds.py
+          python3 -B scripts/check_host_module.py --backend aarch64
           python3 -B scripts/check_aot_numbers.py --bootstrap "$WTIME_AOT_BIN"
           python3 -B scripts/check_aot_process.py --bootstrap "$WTIME_AOT_BIN"
           python3 -B scripts/check_aot_profiles.py --bootstrap "$WTIME_AOT_BIN"
@@ -107,6 +108,7 @@ jobs:
       - *build
       - run: |
           python3 -B scripts/check_examples.py
+          python3 -B scripts/check_host_module.py
           python3 -B scripts/check_parallel.py
           python3 -B scripts/check_wat.py
           python3 -B scripts/check_cli.py

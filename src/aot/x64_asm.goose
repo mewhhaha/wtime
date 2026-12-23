@@ -223,6 +223,7 @@ root struct X64Asm {
     static_table0: bool = false,
     static_table0_slots: i32[>..] = [],
     free_r13_r14: bool = false,
+    host_init: i64 = -1, // sets up a --host module's memory
     mem0_len_slot: i32 = 968,
     globals_offset: i32 = 1024,
     free_r14: bool = false,

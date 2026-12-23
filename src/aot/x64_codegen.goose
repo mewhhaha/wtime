@@ -13,6 +13,7 @@ import validate.validator;
 import aot.x64_numbers;
 import aot.number_imports;
 import aot.x64_process;
+import aot.host_module;
 import aot.elf;
 import aot.embedding_layout;
 import aot.guest_dwarf;
@@ -4111,10 +4112,59 @@ fn x64_install_guard_sigsegv(a: X64Asm&, bounds_trap: i64, guard_window: u64 = 0
     x64_bind(a, done);
 }
 
+// Give a --host module memory of its own for the life of the program. One
+// mapping holds its context, its globals and then its linear memory.
+fn x64_host_state(a: X64Asm&, lib: const wdec::Module&, start: i64, fail: i64) -> wtype::Error {
+    var pages: u64 = 0;
+    var most: u64 = 0;
+    if lib.memories.len > 0 {
+        let limits = lib.memories[0].limits;
+        pages = limits.min;
+        most = if limits.has_max && limits.max < 1048576 { limits.max } else { 1048576 }; // 64 GiB
+        if pages > most { return wtype::err_new(wtype::ErrorKind.Link, "the --host module's memory is too large"); }
+    }
+    x64_push(a, R12); x64_push(a, R13); x64_push(a, R14); x64_push(a, R15);
+    x64_mov_ri32(a, RAX, 9);
+    x64_xor_rr(a, false, RDI, RDI);
+    x64_mov_ri64(a, RSI, (most << 16) + 4096);
+    x64_mov_ri32(a, RDX, 3);
+    x64_mov_ri32(a, R10, 0x4022); // private, anonymous, no reserve
+    x64_mov_ri64(a, R8, 0xFFFFFFFFFFFFFFFF);
+    x64_xor_rr(a, false, R9, R9);
+    x64_syscall(a);
+    x64_cmp_ri(a, true, RAX, -4095);
+    x64_jcc(a, CC_AE, fail);
+    x64_mov_mr(a, true, R15, HOST_STATE, RAX);
+    x64_mov_rm(a, true, RCX, R15, HW_CAPS_SLOT);
+    x64_mov_rr(a, true, R15, RAX);
+    x64_mov_mr(a, true, R15, HW_CAPS_SLOT, RCX);
+    x64_lea_disp(a, R14, R15, 1024);
+    x64_lea_disp(a, R12, R15, 4096);
+    x64_mov_ri64(a, RAX, pages);
+    x64_mov_mr(a, true, R15, 0, RAX);
+    x64_mov_ri64(a, RAX, most);
+    x64_mov_mr(a, true, R15, 8, RAX);
+    x64_mov_ri64(a, R13, pages << 16);
+    x64_mov_mr(a, true, R15, HOST_SIZE, R13);
+    for g, i in lib.globals {
+        x64_mov_ri64(a, RAX, eval_simple_const_u64(lib, g.init));
+        x64_mov_mr(a, true, R14, (i * 8) as i32, RAX);
+    }
+    x64_init_data(a, lib, false, fail);
+    x64_pop(a, R15); x64_pop(a, R14); x64_pop(a, R13); x64_pop(a, R12);
+    if start >= 0 {
+        host_enter(a);
+        x64_call(a, start);
+        host_leave(a);
+    }
+    x64_ret(a);
+    return wtype::err_ok();
+}
+
 // Use the same backend for guest code and private, separately compiled Goose
 // support code. Keep label spaces separate and expose only explicit bindings.
 fn x64_link_support(a: X64Asm&, bytes: const u8[:], traps: X64Traps, exit_lbl: i64, code: SupportCode&,
-                    process: bool, m: const wdec::Module&, functions: const i64[:], wrappers: i64[>..]&, thread: i64 = -1, standalone: bool = false) -> wtype::Error {
+                    process: bool, m: const wdec::Module&, functions: const i64[:], wrappers: i64[>..]&, thread: i64 = -1, standalone: bool = false, host: bool = false) -> wtype::Error {
     var lib = wdec::Module {};
     let features = wtype::features_all_phase3_core();
     let limits = wtype::limits_default();
@@ -4122,6 +4172,10 @@ fn x64_link_support(a: X64Asm&, bytes: const u8[:], traps: X64Traps, exit_lbl: i
     if !wtype::err_is_ok(ed) { return ed; }
     let ev = wval::validate_for_codegen(lib, features, limits);
     if !wtype::err_is_ok(ev) { return ev; }
+    if host {
+        let known = check_host_module(lib);
+        if !wtype::err_is_ok(known) { return known; }
+    }
     var labels: i64[>..] = [];
     for _ in wdec::mod_total_funcs(lib) { labels.push(x64_new_label(a)); }
     code.failure = x64_emit_trap_stub(a, exit_lbl, "Host: host failure\n");
@@ -4151,57 +4205,69 @@ fn x64_link_support(a: X64Asm&, bytes: const u8[:], traps: X64Traps, exit_lbl: i
     for ex in lib.exports {
         if ex.kind != wtype::ExternalKind.Func { continue; }
         let name = wdec::mod_slice(lib, ex.name);
-        if process && (process_import(name) || (a.platform_call >= 0 && name == "wt_cli_message")) {
+        if process && ((host && host_import(name)) || (!host && process_import(name)) || (!host && a.platform_call >= 0 && name == "wt_cli_message")) {
             let idx, _ = wdec::mod_func_type_idx(lib, ex.index);
             let ty = lib.subtypes[idx];
             for imp, i in m.imports {
                 if imp.kind != wdec::ImportKindTag.Func && imp.kind != wdec::ImportKindTag.ExactFunc { continue; }
                 if wdec::mod_slice(m, imp.module_span) != "env" || wdec::mod_slice(m, imp.name_span) != name { continue; }
+                if host && !host_types_match(m, imp, lib, ex.index) {
+                    return wtype::err_new(wtype::ErrorKind.Link, "the program and the --host module declare a function differently");
+                }
                 if name == "wt_shutdown_control" && thread >= 0 { a.signal_state = true; }
                 wrappers[i] = x64_new_label(a);
                 x64_bind(a, wrappers[i]);
-                process_call(a, m, imp, code.init, labels[ex.index], ty.len1, ty.len2 > 0, code.failure);
+                process_call(a, m, imp, if host { -1 } else { code.init }, labels[ex.index], ty.len1, ty.len2 > 0, code.failure);
                 if needed.len > 0 { needed[ex.index] = true; }
             }
+        }
+        if host && ex.index as! i64 == host_start(lib) {
+            code.start = labels[ex.index];
+            if needed.len > 0 { needed[ex.index] = true; }
         }
         if name == "number_scale" { code.scale = labels[ex.index]; if !process && needed.len > 0 { needed[ex.index] = true; } }
         if name == "number_format" { code.render = labels[ex.index]; if !process && needed.len > 0 { needed[ex.index] = true; } }
         if name == "number_integer" { code.integer = labels[ex.index]; if !process && needed.len > 0 { needed[ex.index] = true; } }
         if name == "number_decimal" { code.decimal = labels[ex.index]; if !process && needed.len > 0 { needed[ex.index] = true; } }
     }
-    if (!process && (code.render < 0 || code.integer < 0 || code.decimal < 0 || code.scale < 0)) || lib.globals.len > 12 {
+    if (!process && (code.render < 0 || code.integer < 0 || code.decimal < 0 || code.scale < 0)) || (!host && lib.globals.len > 12) {
         return wtype::err_new(wtype::ErrorKind.Link, "invalid support library");
     }
     x64_bind(a, code.init);
-    x64_mov_ri32(a, RAX, 1);
-    x64_mov_mr(a, true, R15, 0, RAX);
-    x64_mov_mr(a, true, R15, 8, RAX);
-    x64_mov_rm(a, true, RDX, RSP, SUPPORT_FRAME + 8); // saved guest context
-    for slot in [CLOCK_ORIGIN, TIMING_PATH, START_NS] {
-        x64_mov_rm(a, true, RAX, RDX, slot);
-        x64_mov_mr(a, true, R15, slot, RAX);
-    }
-    for i in lib.globals.len {
-        x64_mov_ri64(a, RAX, eval_simple_const_u64(lib, lib.globals[i].init));
-        x64_mov_mr(a, true, R14, (i * 8) as i32, RAX);
-    }
-    if process {
-        for d in lib.data {
-            if d.mode != wdec::SegmentModeKind.Active { continue; }
-            let start = eval_simple_const_u64(lib, d.offset_expr);
-            let data = wdec::mod_slice(lib, d.bytes);
-            if start > 65536 || (data.len as u64) > 65536 - start {
-                return wtype::err_new(wtype::ErrorKind.Link, "support data exceeds scratch page");
-            }
-            let ro = x64_add_rodata(a, data);
-            x64_lea_rip(a, RSI, 2, ro);
-            x64_mov_rr(a, true, RDI, R12);
-            x64_add_ri(a, true, RDI, start as i32);
-            x64_mov_ri32(a, RCX, data.len as u32);
-            a.code.push(0xf3); a.code.push(0xa4);
+    if host {
+        let ready = x64_host_state(a, lib, code.start, code.failure);
+        if !wtype::err_is_ok(ready) { return ready; }
+    } else {
+        x64_mov_ri32(a, RAX, 1);
+        x64_mov_mr(a, true, R15, 0, RAX);
+        x64_mov_mr(a, true, R15, 8, RAX);
+        x64_mov_rm(a, true, RDX, RSP, SUPPORT_FRAME + 8); // saved guest context
+        for slot in [CLOCK_ORIGIN, TIMING_PATH, START_NS] {
+            x64_mov_rm(a, true, RAX, RDX, slot);
+            x64_mov_mr(a, true, R15, slot, RAX);
         }
+        for i in lib.globals.len {
+            x64_mov_ri64(a, RAX, eval_simple_const_u64(lib, lib.globals[i].init));
+            x64_mov_mr(a, true, R14, (i * 8) as i32, RAX);
+        }
+        if process {
+            for d in lib.data {
+                if d.mode != wdec::SegmentModeKind.Active { continue; }
+                let start = eval_simple_const_u64(lib, d.offset_expr);
+                let data = wdec::mod_slice(lib, d.bytes);
+                if start > 65536 || (data.len as u64) > 65536 - start {
+                    return wtype::err_new(wtype::ErrorKind.Link, "support data exceeds scratch page");
+                }
+                let ro = x64_add_rodata(a, data);
+                x64_lea_rip(a, RSI, 2, ro);
+                x64_mov_rr(a, true, RDI, R12);
+                x64_add_ri(a, true, RDI, start as i32);
+                x64_mov_ri32(a, RCX, data.len as u32);
+                a.code.push(0xf3); a.code.push(0xa4);
+            }
+        }
+        x64_ret(a);
     }
-    x64_ret(a);
     if needed.len > 0 {
         var queue: i64[>..] = [];
         for fi in 0..needed.len { if needed[fi] { queue.push(fi); } }
@@ -4225,6 +4291,16 @@ fn x64_link_support(a: X64Asm&, bytes: const u8[:], traps: X64Traps, exit_lbl: i
         if needed.len > 0 && !needed[i] { continue; }
         x64_bind(a, labels[i]);
         if process {
+            let primitive = wdec::mod_slice(lib, imp.name_span);
+            if host {
+                if host_primitive(a, primitive) { continue; }
+                // The few checked accessors to the program's own memory.
+                // A failed check in the host ends the program.
+                if wdec::mod_slice(lib, imp.module_span) == "goose" { x64_jmp(a, code.failure); continue; }
+                process_primitive(a, if primitive == "guest_address" { "store_address" } else { if primitive == "host_copy" { "store_copy" } else { primitive } },
+                    reserve, reserve_wide, code.failure, thread, standalone);
+                continue;
+            }
             process_primitive(a, wdec::mod_slice(lib, imp.name_span), reserve, reserve_wide, code.failure,thread,standalone);
         } else {
             number_primitive(a, wdec::mod_slice(lib, imp.name_span), code.failure);
@@ -4489,7 +4565,7 @@ fn x64_needs_support(m: const wdec::Module&, cdylib: bool, embedding: bool, libr
         let mod_name = wdec::mod_slice(m, imp.module_span);
         let name = wdec::mod_slice(m, imp.name_span);
         if !library && number_import(mod_name, name) { return true; }
-        if (!cdylib || embedding) && mod_name == "env" && process_import(name) { return true; }
+        if (!cdylib || embedding) && mod_name == "env" && (process_import(name) || host_import(name)) { return true; }
     }
     return false;
 }
@@ -5144,6 +5220,7 @@ fn compile_x64_emit_all(
     if !a.native_gc { x64_init_globals(a,m,vectors); }
 
     x64_init_data(a,m,false,trap_lbl);
+    if a.host_init >= 0 { x64_call(a, a.host_init); }
 
     // Run the start section during instantiation, then invoke the command export if present.
     let pg_st = pgo;
@@ -5481,6 +5558,12 @@ fn compile_x64_with_labels<Bind>(
                 break;
             }
         }
+    }
+    if !cdylib && HOST_MODULE.len > 0 {
+        var extra = SupportCode {};
+        let e = x64_link_support(a, HOST_MODULE, traps, exit_lbl, extra, true, m, func_lbls, wrappers, thread, true, true);
+        if !wtype::err_is_ok(e) { return e; }
+        a.host_init = extra.init;
     }
     var shared_callbacks: i64[>..] = [];
     if library && m.imported_funcs >= 128 { shared_callbacks.resize(m.subtypes.len,-1); }
