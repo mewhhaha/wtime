@@ -25,6 +25,9 @@ All notable changes to `wtime` are documented in this file.
 - Map library memories with `MAP_NORESERVE`. A memory limit above physical RAM
   stopped `wtime_aot_new` with trap 12 under Linux's default overcommit setting
   (`src/aot/x64_codegen.goose`).
+- Accept `nan`, `inf` and `infinity` in `env.bench_input_f64` for x64 and ARM64
+  executables, as `wtime-goose` does. They stopped the program with
+  `Host: host failure` (`src/aot/support/numbers.goose`).
 
 ## [0.18.39] - 2026-12-23
 
