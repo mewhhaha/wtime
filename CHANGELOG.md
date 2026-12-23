@@ -12,6 +12,13 @@ All notable changes to `wtime` are documented in this file.
   pages, parallel compilation and host options with Linux ARM64
   (`src/aot/macho.goose`, `src/aot/macos_program.goose`).
 
+### Fixed
+
+- Compile again when `wtime-aot.host.elf` or `wtime-run.host.elf` runs with
+  `--allow-files` for less than the whole file system. The 24 KiB input buffer
+  of 0.18.41 left their output helpers too little stack, and they stopped with
+  a host failure. The buffer is now 8 KiB (`src/aot/support/process.goose`).
+
 ## [0.18.41] - 2026-12-23
 
 ### Changed
