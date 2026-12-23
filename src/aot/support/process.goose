@@ -128,9 +128,8 @@ export fn gs_os_read_line(control: i64) -> i32 {
 }
 
 // Kept outside the call stack, because clearing it for every read would cost
-// more than the copy. It shares the 64 KiB support page with that stack.
-// The path and Store helpers of the trusted tools fail with 24 KiB here, so
-// leave them a wide margin.
+// more than the copy. On x64 it shares one 64 KiB page with that stack, and
+// the output helpers of the trusted tools need about 42 KiB of it.
 var stdin_chunk: u8[8192] = [0; 8192];
 
 export fn gs_os_read_stdin_max(control: i64, maximum: i64) -> i32 {
