@@ -3957,7 +3957,9 @@ fn x64_init_memory(a: X64Asm&, m: const wdec::Module&, guards: bool, trap_lbl: i
     // gigabytes of unused address space on startup.
     let precommit_rw = guards && private_host && !library && !a.implicit_guards && !a.implicit_guards64 && reserve_bytes > 0;
     let lazy_commit = !library && !precommit_rw && (guards || a.implicit_guards || a.implicit_guards64 || reserve_bytes >= 67108864);
-    let use_noreserve = private_host || (!library && (a.implicit_guards64 || reserve_bytes >= 67108864));
+    // A library reserves its caller's whole limit up front. Under the default
+    // overcommit heuristic a charged mapping larger than RAM is refused.
+    let use_noreserve = library || private_host || a.implicit_guards64 || reserve_bytes >= 67108864;
     x64_mov_ri32(a, RAX, 9);
     x64_xor_rr(a, false, RDI, RDI);
     x64_mov_ri32(a, RDX, if lazy_commit || (guards && !precommit_rw) { 0 } else { 3 });
