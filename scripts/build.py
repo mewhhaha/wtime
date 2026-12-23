@@ -37,7 +37,7 @@ _SUPPORT_CACHE: dict[tuple, bytes] = {}
 # modules. goosew partitions address space among allocation regions. The
 # instruction array for the HTTP integration guest exceeds its 16 GiB build's
 # partition. Reserve 64 GiB virtually for the public and private AOT compilers.
-AOT_PAGES = "1048576"
+AOT_PAGES = "4194304"
 
 TARGETS = [
     ("wtime-cli", "src/wtime_cli.goose"),

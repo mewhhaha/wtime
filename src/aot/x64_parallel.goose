@@ -732,7 +732,7 @@ fn try_compile_x64_parallel(
         var mp: u64 = (67108864 as u64) >> sh;
         if m_out.memories[0].limits.has_max {
             mp = m_out.memories[0].limits.max;
-            let cap = (if sparse_host { 549755813888 as u64 } else { 274877906944 as u64 }) >> sh;
+            let cap = (if sparse_host { 549755813888 as u64 } else { 8796093022208 as u64 }) >> sh;
             if mp > cap { mp = cap; }
         }
         if m_out.memories[0].limits.min > mp { mp = m_out.memories[0].limits.min; }

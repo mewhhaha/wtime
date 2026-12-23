@@ -3931,7 +3931,7 @@ fn x64_init_memory(a: X64Asm&, m: const wdec::Module&, guards: bool, trap_lbl: i
             // need larger regions for Store images and native component frames.
             if m.memories[0].limits.has_max {
                 max_pages = m.memories[0].limits.max;
-                let cap = (if private_host { 549755813888 as u64 } else { 274877906944 as u64 })>>shift;
+                let cap = (if private_host { 549755813888 as u64 } else { 8796093022208 as u64 })>>shift;
                 if max_pages > cap { max_pages = cap; }
             }
             let init_lim: u64 = if a.implicit_guards64 { ((0xffffffffffffffff as u64) - 131072 - MEM64_GUARD_TAIL) >> shift }
@@ -4650,7 +4650,7 @@ fn compile_x64_emit_all(
         var mp: u64 = (67108864 as u64) >> sh;
         if m.memories[0].limits.has_max {
             mp = m.memories[0].limits.max;
-            let cap = (if sparse_host { 549755813888 as u64 } else { 274877906944 as u64 }) >> sh;
+            let cap = (if sparse_host { 549755813888 as u64 } else { 8796093022208 as u64 }) >> sh;
             if mp > cap { mp = cap; }
         }
         if m.memories[0].limits.min > mp { mp = m.memories[0].limits.min; }
