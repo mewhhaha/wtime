@@ -461,19 +461,12 @@ fn x64_scalarize_body(m: wdec::Module&, bi: i64, do_const_prop: bool = true) -> 
     let start = body.insns_start;
     let end = start + body.insns_len;
     var has_v128_loc = false;
-    var has_try = false;
-    var is_v128: bool[>..] = [];
-    is_v128.resize(total_locs, false);
     for l in 0..nparams {
-        if m.val_types[ty.start1 + l].kind == wtype::ValKind.V128 {
-            is_v128[l] = true;
-            has_v128_loc = true;
-        }
+        if m.val_types[ty.start1 + l].kind == wtype::ValKind.V128 { has_v128_loc = true; break; }
     }
-    for l in 0..body.locals_len {
-        if m.local_types[body.locals_start + l].kind == wtype::ValKind.V128 {
-            is_v128[nparams + l] = true;
-            has_v128_loc = true;
+    if !has_v128_loc {
+        for l in 0..body.locals_len {
+            if m.local_types[body.locals_start + l].kind == wtype::ValKind.V128 { has_v128_loc = true; break; }
         }
     }
     if !has_v128_loc && !do_const_prop { return false; }
@@ -482,27 +475,37 @@ fn x64_scalarize_body(m: wdec::Module&, bi: i64, do_const_prop: bool = true) -> 
 
     // --- Pass A: i64x2 slice scalarization (including read-only v128 params & multi-extract locals) ---
     if has_v128_loc {
-        var elig: bool[>..] = [];
-        elig.resize(total_locs, false);
-        var extract_cnt: i32[>..] = [];
-        extract_cnt.resize(total_locs, 0);
-        var copy_cnt: i32[>..] = [];
-        copy_cnt.resize(total_locs, 0);
-        var has_generic_def: bool[>..] = [];
-        has_generic_def.resize(total_locs, false);
-        for i in 0..total_locs {
-            if is_v128[i] { elig[i] = true; }
+        var is_v128: bool[512] = [false; 512];
+        var elig: bool[512] = [false; 512];
+        for l in 0..nparams {
+            if m.val_types[ty.start1 + l].kind == wtype::ValKind.V128 {
+                is_v128[l] = true;
+                elig[l] = true;
+            }
         }
+        for l in 0..body.locals_len {
+            if m.local_types[body.locals_start + l].kind == wtype::ValKind.V128 {
+                is_v128[nparams + l] = true;
+                elig[nparams + l] = true;
+            }
+        }
+        var extract_cnt: i32[512] = [0; 512];
+        var copy_cnt: i32[512] = [0; 512];
+        var has_generic_def: bool[512] = [false; 512];
         let nins = body.insns_len;
-        var def_kind: u8[>..] = [];
-        def_kind.resize(nins, 0);
+        var def_rels: i32[>..] = [];
+        var def_kinds: u8[>..] = [];
         var copy_src: i32[>..] = [];
         var copy_dst: i32[>..] = [];
 
         var ip = start;
         while ip < end {
             let op = m.insns[ip].opcode;
-            if op < 0x20 || op > 0x22 {
+            if op > 0x22 {
+                ip += 1;
+                continue;
+            }
+            if op < 0x20 {
                 if op == 0x1F { return false; }
                 ip += 1;
                 continue;
@@ -543,10 +546,12 @@ fn x64_scalarize_body(m: wdec::Module&, bi: i64, do_const_prop: bool = true) -> 
                 if lid < nparams {
                     elig[lid] = false;
                 } else if rel >= 1 && m.insns[ip - 1].opcode == 0xFD0C {
-                    def_kind[rel] = 1;
+                    def_rels.push(rel as! i32);
+                    def_kinds.push(1);
                 } else if rel >= 1 && m.insns[ip - 1].opcode == 0x20
                     && is_v128[m.insns[ip - 1].a] {
-                    def_kind[rel] = 2;
+                    def_rels.push(rel as! i32);
+                    def_kinds.push(2);
                     copy_src.push(m.insns[ip - 1].a as i32);
                     copy_dst.push(lid as i32);
                 } else if rel >= 5 && m.insns[ip - 5].opcode == 0xFD0C
@@ -554,13 +559,16 @@ fn x64_scalarize_body(m: wdec::Module&, bi: i64, do_const_prop: bool = true) -> 
                     && ((m.insns[ip - 3].a == 0 && m.insns[ip - 1].a == 1) || (m.insns[ip - 3].a == 1 && m.insns[ip - 1].a == 0))
                     && (m.insns[ip - 4].opcode == 0x42 || m.insns[ip - 4].opcode == 0x20)
                     && (m.insns[ip - 2].opcode == 0x42 || m.insns[ip - 2].opcode == 0x20) {
-                    def_kind[rel] = if m.insns[ip - 3].a == 0 { 3 } else { 4 };
+                    def_rels.push(rel as! i32);
+                    def_kinds.push(if m.insns[ip - 3].a == 0 { 3 } else { 4 });
                 } else if rel >= 3 && m.insns[ip - 3].opcode == 0xFD12
                     && m.insns[ip - 1].opcode == 0xFD1E && m.insns[ip - 1].a == 1
                     && (m.insns[ip - 2].opcode == 0x42 || m.insns[ip - 2].opcode == 0x20) {
-                    def_kind[rel] = 5;
+                    def_rels.push(rel as! i32);
+                    def_kinds.push(5);
                 } else {
-                    def_kind[rel] = 6;
+                    def_rels.push(rel as! i32);
+                    def_kinds.push(6);
                     has_generic_def[lid] = true;
                 }
             }
@@ -573,31 +581,33 @@ fn x64_scalarize_body(m: wdec::Module&, bi: i64, do_const_prop: bool = true) -> 
         for i in nparams..total_locs {
             if elig[i] && has_generic_def[i] && extract_cnt[i] < 4 { elig[i] = false; }
         }
-        var prop = true;
-        while prop {
-            prop = false;
-            for k in 0..copy_src.len {
-                let s = copy_src[k] as i64;
-                let d = copy_dst[k] as i64;
-                if elig[s] && !elig[d] { elig[s] = false; prop = true; }
-                else if !elig[s] && elig[d] { elig[d] = false; prop = true; }
+        if copy_src.len > 0 {
+            var prop = true;
+            while prop {
+                prop = false;
+                for k in 0..copy_src.len {
+                    let s = copy_src[k] as i64;
+                    let d = copy_dst[k] as i64;
+                    if elig[s] && !elig[d] { elig[s] = false; prop = true; }
+                    else if !elig[s] && elig[d] { elig[d] = false; prop = true; }
+                }
             }
         }
         var n_sroa: i64 = 0;
-        var map_lo: i32[>..] = [];
-        var map_hi: i32[>..] = [];
-        map_lo.resize(total_locs, -1);
-        map_hi.resize(total_locs, -1);
-        var next_loc = total_locs as i32;
         for i in 0..total_locs {
-            if elig[i] {
-                map_lo[i] = next_loc;
-                map_hi[i] = next_loc + 1;
-                next_loc += 2;
-                n_sroa += 1;
-            }
+            if elig[i] { n_sroa += 1; }
         }
-        if n_sroa > 0 && (next_loc as i64) <= 640 {
+        if n_sroa > 0 && total_locs + n_sroa * 2 <= 640 {
+            var map_lo: i32[512] = [-1; 512];
+            var map_hi: i32[512] = [-1; 512];
+            var next_loc = total_locs as i32;
+            for i in 0..total_locs {
+                if elig[i] {
+                    map_lo[i] = next_loc;
+                    map_hi[i] = next_loc + 1;
+                    next_loc += 2;
+                }
+            }
             let new_loc_start = m.local_types.len;
             for l in 0..body.locals_len {
                 m.local_types.push(m.local_types[body.locals_start + l]);
@@ -605,17 +615,19 @@ fn x64_scalarize_body(m: wdec::Module&, bi: i64, do_const_prop: bool = true) -> 
             for _ in 0..(n_sroa * 2) {
                 m.local_types.push(wtype::vt_i64());
             }
-            var skip: u8[>..] = [];
-            skip.resize(nins, 0);
-            for rel in 0..nins {
-                let dk = def_kind[rel];
-                if dk == 0 { continue; }
-                let lid = m.insns[start + rel].a as i64;
+            var sk_pos: i32[>..] = [];
+            var sk_kind: u8[>..] = [];
+            for di in 0..def_rels.len {
+                let r = def_rels[di] as i64;
+                let dk = def_kinds[di];
+                let lid = m.insns[start + r].a as i64;
                 if !elig[lid] { continue; }
-                if dk == 1 || dk == 2 { skip[rel - 1] = dk; }
-                else if dk == 3 || dk == 4 { skip[rel - 5] = dk; skip[rel - 4] = 9; skip[rel - 3] = 9; skip[rel - 2] = 9; skip[rel - 1] = 9; }
-                else if dk == 5 { skip[rel - 3] = 5; skip[rel - 2] = 9; skip[rel - 1] = 9; }
-                else if dk == 6 { skip[rel] = 6; }
+                let sp = if dk == 1 || dk == 2 { r - 1 }
+                    else if dk == 3 || dk == 4 { r - 5 }
+                    else if dk == 5 { r - 3 }
+                    else { r };
+                sk_pos.push(sp as! i32);
+                sk_kind.push(dk);
             }
             let new_ins_start = m.insns.len;
             // Unpack scalarized read-only v128 params once at function entry.
@@ -629,78 +641,86 @@ fn x64_scalarize_body(m: wdec::Module&, bi: i64, do_const_prop: bool = true) -> 
                     m.insns.push(wdec::Instruction { opcode: 0x21, imm_kind: wdec::IMM_INDEX, a: map_hi[i] as u32, .. });
                 }
             }
+            var ski: i64 = 0;
+            let nsk = sk_pos.len;
+            var next_sk: i64 = if nsk > 0 { sk_pos[0] as i64 } else { nins };
             var rel: i64 = 0;
             while rel < nins {
-                let sk = skip[rel];
-                if sk == 6 {
+                if rel == next_sk {
+                    let sk = sk_kind[ski];
+                    ski += 1;
+                    next_sk = if ski < nsk { sk_pos[ski] as i64 } else { nins };
+                    if sk == 6 {
+                        let lid = m.insns[start + rel].a as i64;
+                        m.insns.push(wdec::Instruction { opcode: 0x22, imm_kind: wdec::IMM_INDEX, a: lid as u32, .. });
+                        m.insns.push(wdec::Instruction { opcode: 0xFD1D, imm_kind: wdec::IMM_INDEX, a: 0, .. });
+                        m.insns.push(wdec::Instruction { opcode: 0x21, imm_kind: wdec::IMM_INDEX, a: map_lo[lid] as u32, .. });
+                        m.insns.push(wdec::Instruction { opcode: 0x20, imm_kind: wdec::IMM_INDEX, a: lid as u32, .. });
+                        m.insns.push(wdec::Instruction { opcode: 0xFD1D, imm_kind: wdec::IMM_INDEX, a: 1, .. });
+                        m.insns.push(wdec::Instruction { opcode: 0x21, imm_kind: wdec::IMM_INDEX, a: map_hi[lid] as u32, .. });
+                        rel += 1;
+                        continue;
+                    }
+                    if sk == 1 {
+                        let c = m.insns[start + rel];
+                        let lid = m.insns[start + rel + 1].a as i64;
+                        m.insns.push(wdec::Instruction { opcode: 0x42, imm_kind: wdec::IMM_I64, u64_val: c.u64_val, .. });
+                        m.insns.push(wdec::Instruction { opcode: 0x21, imm_kind: wdec::IMM_INDEX, a: map_lo[lid] as u32, .. });
+                        m.insns.push(wdec::Instruction { opcode: 0x42, imm_kind: wdec::IMM_I64, u64_val: c.u64_val2, .. });
+                        m.insns.push(wdec::Instruction { opcode: 0x21, imm_kind: wdec::IMM_INDEX, a: map_hi[lid] as u32, .. });
+                        rel += 2;
+                        continue;
+                    }
+                    if sk == 2 {
+                        let s = m.insns[start + rel].a as i64;
+                        let d = m.insns[start + rel + 1].a as i64;
+                        m.insns.push(wdec::Instruction { opcode: 0x20, imm_kind: wdec::IMM_INDEX, a: map_lo[s] as u32, .. });
+                        m.insns.push(wdec::Instruction { opcode: 0x21, imm_kind: wdec::IMM_INDEX, a: map_lo[d] as u32, .. });
+                        m.insns.push(wdec::Instruction { opcode: 0x20, imm_kind: wdec::IMM_INDEX, a: map_hi[s] as u32, .. });
+                        m.insns.push(wdec::Instruction { opcode: 0x21, imm_kind: wdec::IMM_INDEX, a: map_hi[d] as u32, .. });
+                        rel += 2;
+                        continue;
+                    }
+                    if sk == 3 || sk == 4 {
+                        let v_first = m.insns[start + rel + 1];
+                        let v_second = m.insns[start + rel + 3];
+                        let lid = m.insns[start + rel + 5].a as i64;
+                        let lo_v = if sk == 3 { v_first } else { v_second };
+                        let hi_v = if sk == 3 { v_second } else { v_first };
+                        m.insns.push(lo_v);
+                        m.insns.push(wdec::Instruction { opcode: 0x21, imm_kind: wdec::IMM_INDEX, a: map_lo[lid] as u32, .. });
+                        m.insns.push(hi_v);
+                        m.insns.push(wdec::Instruction { opcode: 0x21, imm_kind: wdec::IMM_INDEX, a: map_hi[lid] as u32, .. });
+                        rel += 6;
+                        continue;
+                    }
+                    if sk == 5 {
+                        let v1 = m.insns[start + rel + 1];
+                        let lid = m.insns[start + rel + 3].a as i64;
+                        m.insns.push(wdec::Instruction { opcode: 0x21, imm_kind: wdec::IMM_INDEX, a: map_lo[lid] as u32, .. });
+                        m.insns.push(v1);
+                        m.insns.push(wdec::Instruction { opcode: 0x21, imm_kind: wdec::IMM_INDEX, a: map_hi[lid] as u32, .. });
+                        rel += 4;
+                        continue;
+                    }
+                }
+                if m.insns[start + rel].opcode == 0x20 {
                     let lid = m.insns[start + rel].a as i64;
-                    m.insns.push(wdec::Instruction { opcode: 0x22, imm_kind: wdec::IMM_INDEX, a: lid as u32, .. });
-                    m.insns.push(wdec::Instruction { opcode: 0xFD1D, imm_kind: wdec::IMM_INDEX, a: 0, .. });
-                    m.insns.push(wdec::Instruction { opcode: 0x21, imm_kind: wdec::IMM_INDEX, a: map_lo[lid] as u32, .. });
-                    m.insns.push(wdec::Instruction { opcode: 0x20, imm_kind: wdec::IMM_INDEX, a: lid as u32, .. });
-                    m.insns.push(wdec::Instruction { opcode: 0xFD1D, imm_kind: wdec::IMM_INDEX, a: 1, .. });
-                    m.insns.push(wdec::Instruction { opcode: 0x21, imm_kind: wdec::IMM_INDEX, a: map_hi[lid] as u32, .. });
-                    rel += 1;
-                    continue;
-                }
-                if sk == 1 {
-                    let c = m.insns[start + rel];
-                    let lid = m.insns[start + rel + 1].a as i64;
-                    m.insns.push(wdec::Instruction { opcode: 0x42, imm_kind: wdec::IMM_I64, u64_val: c.u64_val, .. });
-                    m.insns.push(wdec::Instruction { opcode: 0x21, imm_kind: wdec::IMM_INDEX, a: map_lo[lid] as u32, .. });
-                    m.insns.push(wdec::Instruction { opcode: 0x42, imm_kind: wdec::IMM_I64, u64_val: c.u64_val2, .. });
-                    m.insns.push(wdec::Instruction { opcode: 0x21, imm_kind: wdec::IMM_INDEX, a: map_hi[lid] as u32, .. });
-                    rel += 2;
-                    continue;
-                }
-                if sk == 2 {
-                    let s = m.insns[start + rel].a as i64;
-                    let d = m.insns[start + rel + 1].a as i64;
-                    m.insns.push(wdec::Instruction { opcode: 0x20, imm_kind: wdec::IMM_INDEX, a: map_lo[s] as u32, .. });
-                    m.insns.push(wdec::Instruction { opcode: 0x21, imm_kind: wdec::IMM_INDEX, a: map_lo[d] as u32, .. });
-                    m.insns.push(wdec::Instruction { opcode: 0x20, imm_kind: wdec::IMM_INDEX, a: map_hi[s] as u32, .. });
-                    m.insns.push(wdec::Instruction { opcode: 0x21, imm_kind: wdec::IMM_INDEX, a: map_hi[d] as u32, .. });
-                    rel += 2;
-                    continue;
-                }
-                if sk == 3 || sk == 4 {
-                    let v_first = m.insns[start + rel + 1];
-                    let v_second = m.insns[start + rel + 3];
-                    let lid = m.insns[start + rel + 5].a as i64;
-                    let lo_v = if sk == 3 { v_first } else { v_second };
-                    let hi_v = if sk == 3 { v_second } else { v_first };
-                    m.insns.push(lo_v);
-                    m.insns.push(wdec::Instruction { opcode: 0x21, imm_kind: wdec::IMM_INDEX, a: map_lo[lid] as u32, .. });
-                    m.insns.push(hi_v);
-                    m.insns.push(wdec::Instruction { opcode: 0x21, imm_kind: wdec::IMM_INDEX, a: map_hi[lid] as u32, .. });
-                    rel += 6;
-                    continue;
-                }
-                if sk == 5 {
-                    let v1 = m.insns[start + rel + 1];
-                    let lid = m.insns[start + rel + 3].a as i64;
-                    m.insns.push(wdec::Instruction { opcode: 0x21, imm_kind: wdec::IMM_INDEX, a: map_lo[lid] as u32, .. });
-                    m.insns.push(v1);
-                    m.insns.push(wdec::Instruction { opcode: 0x21, imm_kind: wdec::IMM_INDEX, a: map_hi[lid] as u32, .. });
-                    rel += 4;
-                    continue;
-                }
-                let ins = m.insns[start + rel];
-                if ins.opcode == 0x20 && (ins.a as i64) < total_locs && elig[ins.a] {
-                    let lid = ins.a as i64;
-                    let n1 = m.insns[start + rel + 1];
-                    if n1.opcode == 0xFD1D {
-                        let mapped = if n1.a == 0 { map_lo[lid] } else { map_hi[lid] };
-                        m.insns.push(wdec::Instruction { opcode: 0x20, imm_kind: wdec::IMM_INDEX, a: mapped as u32, .. });
-                        rel += 2;
-                        continue;
-                    }
-                    if n1.opcode == 0x1A {
-                        rel += 2;
-                        continue;
+                    if lid < total_locs && elig[lid] {
+                        let n1 = m.insns[start + rel + 1];
+                        if n1.opcode == 0xFD1D {
+                            let mapped = if n1.a == 0 { map_lo[lid] } else { map_hi[lid] };
+                            m.insns.push(wdec::Instruction { opcode: 0x20, imm_kind: wdec::IMM_INDEX, a: mapped as u32, .. });
+                            rel += 2;
+                            continue;
+                        }
+                        if n1.opcode == 0x1A {
+                            rel += 2;
+                            continue;
+                        }
                     }
                 }
-                m.insns.push(ins);
+                m.insns.push(m.insns[start + rel]);
                 rel += 1;
             }
             m.bodies[bi].locals_start = new_loc_start;

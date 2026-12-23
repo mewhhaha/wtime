@@ -102,7 +102,7 @@ fn compact_edges(eng: Engine&, bi: i64, c: const CompactFunction&, map: CompactM
             map.targets.push(compact_branch(labels,op.aux,n));
         } else if code == 0xe {
             let table = c.sides[op.aux];
-            for depth in c.targets[table.pool_start..table.pool_start+wdec::pool_len(table)] {
+            for depth in c.targets[wdec::pool_start(table)..wdec::pool_start(table)+wdec::pool_len(table)] {
                 map.targets.push(compact_branch(labels,depth,n));
             }
             map.targets.push(compact_branch(labels,table.b,n));

@@ -433,7 +433,7 @@ fn sparse_check_body_safe(
             if (ins.b as i64) == depth + 1 { return false; }
             let n_tbl = wdec::pool_len(ins);
             for k in 0..n_tbl {
-                if (m.u32_pool[ins.pool_start + k] as i64) == depth + 1 { return false; }
+                if (m.u32_pool[wdec::pool_start(ins) + k] as i64) == depth + 1 { return false; }
             }
         } else if op == 0x21 || op == 0x22 {
             let dst = ins.a;
@@ -605,10 +605,31 @@ fn sparse_try_match_at(
     return true;
 }
 
-fn sparse_analyze_func(m: const wdec::Module&, body_idx: i64, out: SparsePlanSet&) {
+fn sparse_analyze_func(m: const wdec::Module&, body_idx: i64, out: SparsePlanSet&, block_loop_ips: const i64[:] = [], use_hint: bool = false) {
     let body = m.bodies[body_idx];
     let fn_start = body.insns_start;
     let fn_end = fn_start + body.insns_len;
+    if use_hint {
+        if block_loop_ips.len == 0 { return; }
+        var end_stack: i64[>..] = [];
+        var min_ip = fn_start;
+        for ip in block_loop_ips {
+            if ip < min_ip || ip + 1 >= fn_end { continue; }
+            while end_stack.len > 0 && ip > end_stack[end_stack.len - 1] {
+                let _ = end_stack.pop();
+            }
+            if (end_stack.len as i32) < SPARSE_MAX_DEPTH && out.plans.len < 16 {
+                if sparse_try_match_at(m, body_idx, ip, fn_start, fn_end, out) {
+                    let p = out.plans[out.plans.len - 1];
+                    end_stack.push(p.end_blk);
+                    let d = end_stack.len as! i32;
+                    if d > out.max_depth { out.max_depth = d; }
+                    min_ip = p.body_start;
+                }
+            }
+        }
+        return;
+    }
     var ip = fn_start;
     var end_stack: i64[>..] = [];
     while ip + 1 < fn_end {

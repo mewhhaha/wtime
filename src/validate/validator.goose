@@ -147,7 +147,7 @@ fn continuation_signature(m: const wdec::Module&, ref: wtype::ValType, missing: 
 }
 
 fn validate_handlers(m: const wdec::Module&, st: const ValState&, ins: wdec::Instruction, ft: wtype::SubTypeRec) -> wtype::Error {
-    for i in ins.pool_start..ins.pool_start + wdec::pool_len(ins) {
+    for i in wdec::pool_start(ins)..wdec::pool_start(ins) + wdec::pool_len(ins) {
         let handler = m.resume_handlers[i];
         let tag, found = wdec::mod_tag_type(m, handler.tag);
         if !found { return wtype::err_new(wtype::ErrorKind.Validation, "handler tag index out of bounds"); }
@@ -1355,7 +1355,7 @@ fn validate_try_table(m: const wdec::Module&, features: const wtype::FeatureSet&
         wdec::block_ref_type(ins),
     );
     if !wtype::err_is_ok(eb) { return eb; }
-    for ci in ins.pool_start..ins.pool_start + wdec::pool_len(ins) {
+    for ci in wdec::pool_start(ins)..wdec::pool_start(ins) + wdec::pool_len(ins) {
         let c = m.catches[ci];
         if (c.label as i64) >= st.ctrls.len {
             return wtype::err_new(wtype::ErrorKind.Validation, "invalid branch depth");
@@ -1750,7 +1750,7 @@ fn validate_body_ops(m: const wdec::Module&, features: const wtype::FeatureSet&,
             }
             let def_target = st.ctrls[st.ctrls.len - 1 - (ins.b as i64)];
             let dls, dll = label_types_span(def_target);
-            for ti in ins.pool_start..ins.pool_start + wdec::pool_len(ins) {
+            for ti in wdec::pool_start(ins)..wdec::pool_start(ins) + wdec::pool_len(ins) {
                 let lbl: i64 = m.u32_pool[ti];
                 if lbl >= st.ctrls.len {
                     return wtype::err_new(wtype::ErrorKind.Validation, "invalid branch depth");
@@ -1920,7 +1920,7 @@ fn validate_body_ops(m: const wdec::Module&, features: const wtype::FeatureSet&,
             let _, ec = pop_expect(m, st, wtype::vt_i32());
             if !wtype::err_is_ok(ec) { return ec; }
             if wdec::pool_len(ins) != 1 { return wtype::err_new(wtype::ErrorKind.Validation, "select requires one type"); }
-            let vt = m.val_types[ins.pool_start];
+            let vt = m.val_types[wdec::pool_start(ins)];
             let etype = validate_value_type(m, features, vt);
             if !wtype::err_is_ok(etype) { return etype; }
             let _, e2 = pop_expect(m, st, vt);

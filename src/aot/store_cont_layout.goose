@@ -69,8 +69,8 @@ fn cont_layout(m: const wdec::Module&, ins: wdec::Instruction) -> ContLayout {
     let inputs = if op == 0xe5 { 1 } else { cont_slots(m,at,n) };
     var outputs = if op <= 0xe1 { 1 } else { cont_slots(m,out,count) };
     for i in handlers {
-        if m.resume_handlers[ins.pool_start+i].is_switch { continue; }
-        let tag,_ = wdec::mod_tag_type(m,m.resume_handlers[ins.pool_start+i].tag);
+        if m.resume_handlers[wdec::pool_start(ins)+i].is_switch { continue; }
+        let tag,_ = wdec::mod_tag_type(m,m.resume_handlers[wdec::pool_start(ins)+i].tag);
         let t = m.subtypes[tag.function];
         let words = 1+cont_slots(m,t.start1,t.len1);
         if words > outputs { outputs = words; }

@@ -293,6 +293,7 @@ root struct X64Asm {
     leaf_code: u8[>..] = [],
     leaf_fixups: X64Fixup[>..] = [],
     pre_hr_words: u64[>..] = [],
+    rx_tmp: u8[>..] = [],
 }
 
 // Branches inside a leaf retain their displacements. References to shared
@@ -1672,8 +1673,10 @@ fn x64_relax_branches(a: X64Asm&, code_start: i64, fixup_start: i64, lbl_start: 
 
     // Fixups are ordered by instruction. Move the code and the remaining
     // relocations together, keeping repeated jump-table positions intact.
+    // Batch surviving code spans via `rx_tmp.append` (AVX2 memory.copy) instead of byte loops.
     var src = code_start;
     var dst = code_start;
+    var first_dst: i64 = -1;
     var write = fixup_start;
     var next: i64 = 0;
     for fi in fixup_start..fx_end {
@@ -1682,26 +1685,17 @@ fn x64_relax_branches(a: X64Asm&, code_start: i64, fixup_start: i64, lbl_start: 
             let branch = a.branches[next];
             next += 1;
             if branch.short {
-                if src == dst {
+                if first_dst < 0 {
+                    first_dst = branch.pos;
                     dst = branch.pos;
-                } else {
-                    while src + 4 <= branch.pos {
-                        a.code[dst] = a.code[src];
-                        a.code[dst + 1] = a.code[src + 1];
-                        a.code[dst + 2] = a.code[src + 2];
-                        a.code[dst + 3] = a.code[src + 3];
-                        src += 4;
-                        dst += 4;
-                    }
-                    while src < branch.pos {
-                        a.code[dst] = a.code[src];
-                        src += 1;
-                        dst += 1;
-                    }
+                    a.rx_tmp.clear();
+                } else if branch.pos > src {
+                    a.rx_tmp.append(a.code[src..branch.pos]);
+                    dst += branch.pos - src;
                 }
                 let disp = a.labels[fx.label] - (dst + 2);
-                a.code[dst] = if branch.saved == 4 { 0x70 | (a.code[branch.pos + 1] & 15) } else { 0xEB };
-                a.code[dst + 1] = (disp as i8) as! u8;
+                a.rx_tmp.push(if branch.saved == 4 { 0x70 | (a.code[branch.pos + 1] & 15) } else { 0xEB });
+                a.rx_tmp.push((disp as i8) as! u8);
                 src = branch.pos + branch.saved + 2;
                 dst += 2;
                 continue;
@@ -1711,20 +1705,13 @@ fn x64_relax_branches(a: X64Asm&, code_start: i64, fixup_start: i64, lbl_start: 
         a.fixups[write] = fx;
         write += 1;
     }
-    while src + 4 <= code_end {
-        a.code[dst] = a.code[src];
-        a.code[dst + 1] = a.code[src + 1];
-        a.code[dst + 2] = a.code[src + 2];
-        a.code[dst + 3] = a.code[src + 3];
-        src += 4;
-        dst += 4;
+    if first_dst >= 0 {
+        if code_end > src {
+            a.rx_tmp.append(a.code[src..code_end]);
+        }
+        a.code.resize(first_dst, 0);
+        a.code.append(a.rx_tmp);
     }
-    while src < code_end {
-        a.code[dst] = a.code[src];
-        src += 1;
-        dst += 1;
-    }
-    a.code.resize(dst, 0);
     a.fixups.resize(write, X64Fixup {});
 }
 

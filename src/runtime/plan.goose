@@ -58,7 +58,7 @@ fn prepare_function_plans(eng: Engine&, m: ModuleHandle, max_work: i64 = 100000,
             let catches = ins.imm_kind == wdec::IMM_TRY_TABLE;
             eng.label_plans.push(LabelPlan {
                 source_pc: pc, params: params, results: results,
-                handlers_start: if catches { ins.pool_start } else { 0 },
+                handlers_start: if catches { wdec::pool_start(ins) } else { 0 },
                 handlers_len: if catches { wdec::pool_len(ins) } else { 0 },
             });
         }
@@ -122,5 +122,5 @@ fn handler_range(eng: const Engine&, m: ModuleHandle, body: i64, pc: i64) -> i64
     if ip < 0 { return 0,0,false; }
     let ins = eng.pool.insns[ip];
     if ins.imm_kind != wdec::IMM_TRY_TABLE && ins.imm_kind != wdec::IMM_RESUME { return 0,0,false; }
-    return ins.pool_start,wdec::pool_len(ins),true;
+    return wdec::pool_start(ins),wdec::pool_len(ins),true;
 }

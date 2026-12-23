@@ -159,7 +159,7 @@ fn compact_numeric_supported(eng: const Engine&, ins: wdec::Instruction) -> bool
     if op == 0x0e { return imm == wdec::IMM_BR_TABLE; }
     if op == 0x1c {
         return imm == wdec::IMM_TYPES && wdec::pool_len(ins) == 1 &&
-               compact_numeric_value(eng.pool.val_types[ins.pool_start]);
+               compact_numeric_value(eng.pool.val_types[wdec::pool_start(ins)]);
     }
     if op == 0x41 { return imm == wdec::IMM_I32; }
     if op == 0x42 { return imm == wdec::IMM_I64; }

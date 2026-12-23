@@ -265,7 +265,6 @@ fn x64_aot_worker(slot: i64, total_slots: i64, input: const u8[:], tag: i64, out
     let baseline = (tag & 0x100) != 0;
     let implicit_guards64 = (tag & 0x200) != 0;
     let static_table0_ok = (tag & 0x400) != 0;
-    let t_start = clock_ns();
     let feats = wtype::features_all_phase3_core();
     let lims = wtype::limits_default();
     var m = wdec::Module {};
@@ -466,13 +465,31 @@ fn x64_aot_worker(slot: i64, total_slots: i64, input: const u8[:], tag: i64, out
     var body_ids: u32[>..] = [];
     var body_fn_offs: u32[>..] = [];
     var body_fast_offs: u32[>..] = [];
+    var worker_vs = X64VState {};
+    var worker_sc = VsInitScratch {};
 
     for bi in 0..m.bodies.len {
         if (owner[bi] as i64) != slot { continue; }
         m.saw_data_count_op = false;
         let locals_before = chunk_locals;
         let insns_before = chunk_insns;
-        let status = wval::sv_validate_body(raw, m, feats, lims, bi, ctx, chunk_locals, chunk_insns);
+        let want_compile = live_funcs[bi] != 0 && canon[bi] == (bi as i32);
+        var status: u8 = wval::SV_FALLBACK;
+        if want_compile {
+            m.local_types.resize(mod_locs, wtype::ValType {});
+            m.insns.resize(mod_insns, wdec::Instruction {});
+            m.insn_offsets.resize(mod_offs, 0);
+            m.u32_pool.resize(mod_u32, 0);
+            m.catches.clear();
+            m.resume_handlers.clear();
+            m.budget = wdec::DecodeBudget {};
+            m.saw_gc_op = false;
+            m.saw_cont_op = false;
+            m.saw_host_tail = false;
+            status = wval::sv_validate_and_decode_body(raw, m, feats, lims, bi, ctx, chunk_locals, chunk_insns);
+        } else {
+            status = wval::sv_validate_body(raw, m, feats, lims, bi, ctx, chunk_locals, chunk_insns);
+        }
         let sv_fast_ok = status == wval::SV_OK && !ctx.saw_tail && !m.saw_data_count_op
             && (!library || !ctx.saw_v128_poly);
         if sv_fast_ok {
@@ -485,33 +502,31 @@ fn x64_aot_worker(slot: i64, total_slots: i64, input: const u8[:], tag: i64, out
             m.bodies[bi].has_deep_return = ctx.has_deep_return;
             m.bodies[bi].maximum_nesting = ctx.maximum_nesting;
             m.bodies[bi].stack_peak = ctx.stack_peak;
-            if live_funcs[bi] == 0 || canon[bi] != (bi as i32) { continue; }
+            if !want_compile { continue; }
         } else if !library {
             out.push(0);
             return true;
         } else {
             chunk_locals = locals_before;
             chunk_insns = insns_before;
-        }
-        m.local_types.resize(mod_locs, wtype::ValType {});
-        m.insns.resize(mod_insns, wdec::Instruction {});
-        m.insn_offsets.resize(mod_offs, 0);
-        m.u32_pool.resize(mod_u32, 0);
-        m.catches.clear();
-        m.resume_handlers.clear();
-        m.budget = wdec::DecodeBudget {};
-        m.saw_gc_op = false;
-        m.saw_cont_op = false;
-        m.saw_host_tail = false;
-        var tmp_locs: i64 = 0;
-        let eb = wdec::decode_single_body_into(raw, feats, lims, m, bi, tmp_locs, false);
-        let berr = wdec::budget_error(m.budget);
-        if !wtype::err_is_ok(eb) || !wtype::err_is_ok(berr)
-            || m.saw_gc_op || m.saw_cont_op || m.saw_host_tail {
-            out.push(0);
-            return true;
-        }
-        if library && !sv_fast_ok {
+            m.local_types.resize(mod_locs, wtype::ValType {});
+            m.insns.resize(mod_insns, wdec::Instruction {});
+            m.insn_offsets.resize(mod_offs, 0);
+            m.u32_pool.resize(mod_u32, 0);
+            m.catches.clear();
+            m.resume_handlers.clear();
+            m.budget = wdec::DecodeBudget {};
+            m.saw_gc_op = false;
+            m.saw_cont_op = false;
+            m.saw_host_tail = false;
+            var tmp_locs: i64 = 0;
+            let eb = wdec::decode_single_body_into(raw, feats, lims, m, bi, tmp_locs, false);
+            let berr = wdec::budget_error(m.budget);
+            if !wtype::err_is_ok(eb) || !wtype::err_is_ok(berr)
+                || m.saw_gc_op || m.saw_cont_op || m.saw_host_tail {
+                out.push(0);
+                return true;
+            }
             // Fallback validation for bodies with v128 drop/select or complex ops.
             if !state_ready {
                 let sections = wval::validate_module_sections(m,feats,raw,state,lims);
@@ -533,12 +548,12 @@ fn x64_aot_worker(slot: i64, total_slots: i64, input: const u8[:], tag: i64, out
             m.bodies[bi].stack_peak = state.current.stack_peak;
             chunk_locals += tmp_locs;
             chunk_insns += m.budget.instructions;
-            if live_funcs[bi] == 0 || canon[bi] != (bi as i32) { continue; }
+            if !want_compile { continue; }
         }
         if !baseline { let _ = x64_scalarize_body(m, bi, false); }
         let ce = x64_compile_func(local_a, m, bi, func_lbls, traps, grow_guards, dispatch, null, vectors,
             -1, -1, [], false, -1, [], segments, 0, traps.bounds, [], false, stack_trap, false,
-            guard_funcs, false, &all_cold_stubs, [], fast_lbls);
+            guard_funcs, false, &all_cold_stubs, [], fast_lbls, -1, &worker_vs, &worker_sc);
         if !wtype::err_is_ok(ce) {
             out.push(0);
             return true;
@@ -592,15 +607,27 @@ fn x64_aot_worker(slot: i64, total_slots: i64, input: const u8[:], tag: i64, out
     binary::write_u32le(out, local_a.code.len as u32);
     binary::write_u32le(out, local_a.rodata.len as u32);
     binary::write_u32le(out, ext_pos.len as u32);
+    let hdr_end = out.len;
+    let meta_bytes = (body_ids.len + ext_pos.len) * 12;
+    out.resize(hdr_end + meta_bytes, 0);
+    var wp = hdr_end;
     for i in 0..body_ids.len {
-        { let _u: u32 = body_ids[i]; out.append([_u as! u8, (_u >> 8) as! u8, (_u >> 16) as! u8, (_u >> 24) as! u8]); }
-        { let _u: u32 = body_fn_offs[i]; out.append([_u as! u8, (_u >> 8) as! u8, (_u >> 16) as! u8, (_u >> 24) as! u8]); }
-        { let _u: u32 = body_fast_offs[i]; out.append([_u as! u8, (_u >> 8) as! u8, (_u >> 16) as! u8, (_u >> 24) as! u8]); }
+        let u0 = body_ids[i];
+        let u1 = body_fn_offs[i];
+        let u2 = body_fast_offs[i];
+        out[wp] = u0 as! u8; out[wp + 1] = (u0 >> 8) as! u8; out[wp + 2] = (u0 >> 16) as! u8; out[wp + 3] = (u0 >> 24) as! u8;
+        out[wp + 4] = u1 as! u8; out[wp + 5] = (u1 >> 8) as! u8; out[wp + 6] = (u1 >> 16) as! u8; out[wp + 7] = (u1 >> 24) as! u8;
+        out[wp + 8] = u2 as! u8; out[wp + 9] = (u2 >> 8) as! u8; out[wp + 10] = (u2 >> 16) as! u8; out[wp + 11] = (u2 >> 24) as! u8;
+        wp += 12;
     }
     for i in 0..ext_pos.len {
-        { let _u: u32 = ext_pos[i]; out.append([_u as! u8, (_u >> 8) as! u8, (_u >> 16) as! u8, (_u >> 24) as! u8]); }
-        { let _u: u32 = ext_sym[i]; out.append([_u as! u8, (_u >> 8) as! u8, (_u >> 16) as! u8, (_u >> 24) as! u8]); }
-        { let _u: u32 = ext_kind[i]; out.append([_u as! u8, (_u >> 8) as! u8, (_u >> 16) as! u8, (_u >> 24) as! u8]); }
+        let u0 = ext_pos[i];
+        let u1 = ext_sym[i];
+        let u2 = ext_kind[i];
+        out[wp] = u0 as! u8; out[wp + 1] = (u0 >> 8) as! u8; out[wp + 2] = (u0 >> 16) as! u8; out[wp + 3] = (u0 >> 24) as! u8;
+        out[wp + 4] = u1 as! u8; out[wp + 5] = (u1 >> 8) as! u8; out[wp + 6] = (u1 >> 16) as! u8; out[wp + 7] = (u1 >> 24) as! u8;
+        out[wp + 8] = u2 as! u8; out[wp + 9] = (u2 >> 8) as! u8; out[wp + 10] = (u2 >> 16) as! u8; out[wp + 11] = (u2 >> 24) as! u8;
+        wp += 12;
     }
     out.append(local_a.code);
     out.append(local_a.rodata);

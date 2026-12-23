@@ -379,7 +379,7 @@ fn x64_mark_saved_blocks(m: const wdec::Module&, body: wdec::FunctionBodyRec, ou
         let op = ins.opcode;
         if op == 0x1F {
             out[off] = 1;
-            for ci in ins.pool_start..ins.pool_start + wdec::pool_len(ins) {
+            for ci in wdec::pool_start(ins)..wdec::pool_start(ins) + wdec::pool_len(ins) {
                 let depth = m.catches[ci].label as i64;
                 if depth < stk.len {
                     let target = stk[stk.len - 1 - depth];
@@ -403,7 +403,7 @@ fn x64_mark_saved_blocks(m: const wdec::Module&, body: wdec::FunctionBodyRec, ou
                 let target = stk[stk.len - 1 - bd];
                 if target >= 0 { out[target] = 1; }
             }
-            for ti in ins.pool_start..ins.pool_start + wdec::pool_len(ins) {
+            for ti in wdec::pool_start(ins)..wdec::pool_start(ins) + wdec::pool_len(ins) {
                 let d = m.u32_pool[ti] as i64;
                 if d < stk.len {
                     let target = stk[stk.len - 1 - d];
@@ -450,7 +450,7 @@ fn x64_compute_can_throw(m: const wdec::Module&, cdylib: bool, store: bool, out:
                 ca_stk.push(0);
             } else if op == 0x1F {
                 var catches_all: u8 = 0;
-                for ci in ins.pool_start..ins.pool_start + wdec::pool_len(ins) {
+                for ci in wdec::pool_start(ins)..wdec::pool_start(ins) + wdec::pool_len(ins) {
                     if !m.catches[ci].has_tag { catches_all = 1; break; }
                 }
                 ca_stk.push(catches_all);
@@ -590,7 +590,7 @@ fn x64_compute_always_throws(m: const wdec::Module&, out: bool[>..]&) {
                     if (ins.b as i64) >= depth { can_ret = true; break; }
                     let npl = wdec::pool_len(ins);
                     for k in 0..npl {
-                        if (m.u32_pool[ins.pool_start + k] as i64) >= depth { can_ret = true; break; }
+                        if (m.u32_pool[wdec::pool_start(ins) + k] as i64) >= depth { can_ret = true; break; }
                     }
                     if can_ret { break; }
                 }
@@ -843,8 +843,8 @@ fn x64_compile_func_body(
     let v_sp_init = vs;
     if optimize && !controls && fuel_trap < 0 && steps.len == 0 && !recording
         && !a.recording_layout && !a.outlining && !debug_info && !inline_body
-        && v_sp_init && v_sp_init.active {
-        sparse_analyze_func(m, body_idx, sparse_set);
+        && v_sp_init && v_sp_init.active && v_sp_init.block_loop_ips.len > 0 {
+        sparse_analyze_func(m, body_idx, sparse_set, v_sp_init.block_loop_ips[..], true);
     }
     let sparse_bytes: i32 = if sparse_set.max_depth > 0 { sparse_set.max_depth * 32 } else { 0 };
     if checked {
@@ -1446,6 +1446,8 @@ fn x64_compile_func_body(
         && !a.recording_layout && !a.outlining && !debug_info && !inline_body
         && !primary64 && m.imported_memories == 0 && !first_memory.shared && !a.windows_abi;
     let fast_stop_float = optimize && library_stack_trap >= 0 && !controls && !spectre && !a.windows_abi;
+    let fast_ctrl_base = !a.recording_layout && !a.exceptions && a.collect < 0
+        && a.native_collect < 0 && library_stack_trap < 0 && !controls && !store;
     var step: i64 = 0;
     while step < count {
         let cur_step = step;
@@ -1463,6 +1465,7 @@ fn x64_compile_func_body(
             heap_sort_done_lbl = -1;
         }
         if ip < skip_until { continue; }
+        var fr_step_failed = false;
         if fast_vs_base && !hr_active && !sw_active && heap_sort_done_ip < 0 && unroll_rem == 0 && !sums.fast_active {
             let v_fr = vs;
             if v_fr {
@@ -1474,15 +1477,18 @@ fn x64_compile_func_body(
                 vs_ctx.memory64 = primary64;
                 vs_ctx.extra_off = 0;
                 vs_ctx.handler = handler;
-                let end_ip = vs_step_fast_run(a, v_fr, m, ip, blocks, vs_ctx, cold_stubs,
+                vs_ctx.fast_ctrl = fast_ctrl_base && !v_fr.save_heights && fr_end == body_end_ip;
+                let end_ip, failed = vs_step_fast_run(a, v_fr, m, ip, blocks, vs_ctx, cold_stubs,
                     fast_stop_block && !v_fr.save_heights,
                     fast_stop_sw,
                     fast_stop_hs && !v_fr.save_heights,
                     fast_stop_float && !v_fr.save_heights);
+                vs_ctx.fast_ctrl = false;
                 if end_ip > ip {
                     step = end_ip - body.insns_start;
                     continue;
                 }
+                fr_step_failed = failed;
             }
         }
         if sparse_active.len > 0 && ip == sparse_set.plans[sparse_active[sparse_active.len - 1].plan_idx].body_end {
@@ -1615,7 +1621,8 @@ fn x64_compile_func_body(
             if !a.baseline && !sw_active && !hr_active && sparse_active.len == 0
                 && !recording && !a.recording_layout && !a.splitting && !a.outlining && !debug_info
                 && !store && a.cold_depth == 0 && v_st.stack.len == 0
-                && op == 0x20 && vs_is_scalar_local(offsets, ins.a) && v_st.local_is_32[ins.a]
+                && op == 0x20 && vs_is_sw_cand(v_st.sw_cand_ips, ip)
+                && vs_is_scalar_local(offsets, ins.a) && v_st.local_is_32[ins.a]
                 && ip + 5 < body.insns_start + body.insns_len
                 && m.insns[ip + 1].opcode == 0x41 && m.insns[ip + 2].opcode == 0x46
                 && m.insns[ip + 3].opcode == 0x04 && (m.insns[ip + 3].u64_val as! i64) == -64
@@ -1664,7 +1671,7 @@ fn x64_compile_func_body(
                             if (qi.b as i64) == d_sw { br0_sw = true; }
                             let npl = wdec::pool_len(qi);
                             for kk in 0..npl {
-                                if (m.u32_pool[qi.pool_start + kk] as i64) == d_sw { br0_sw = true; break; }
+                                if (m.u32_pool[wdec::pool_start(qi) + kk] as i64) == d_sw { br0_sw = true; break; }
                             }
                         }
                         q += 1;
@@ -1882,15 +1889,17 @@ fn x64_compile_func_body(
                 }
                 if next > ip { vs_cmp_clear_active(v_st); skip_until = next; continue; }
             }
-            vs_ctx.ins_end = vs_end;
-            vs_ctx.memory = memory;
-            vs_ctx.memory64 = memory64;
-            vs_ctx.extra_off = extra_off;
-            vs_ctx.handler = handler;
-            let handled, next_ip = vs_step(a, v_st, m, ip, blocks, vs_ctx, cold_stubs);
-            if handled {
-                if next_ip > ip + 1 { skip_until = next_ip; }
-                continue;
+            if !fr_step_failed {
+                vs_ctx.ins_end = vs_end;
+                vs_ctx.memory = memory;
+                vs_ctx.memory64 = memory64;
+                vs_ctx.extra_off = extra_off;
+                vs_ctx.handler = handler;
+                let handled, next_ip = vs_step(a, v_st, m, ip, blocks, vs_ctx, cold_stubs);
+                if handled {
+                    if next_ip > ip + 1 { skip_until = next_ip; }
+                    continue;
+                }
             }
             if op == 0x02 || op == 0x03 || op == 0x04 || op == 0x0C || op == 0x0D || op == 0x0E
                 || op == 0x1F || op == 0x0B || op == 0xD5 || op == 0xD6
@@ -1969,7 +1978,7 @@ fn x64_compile_func_body(
             }
             var targets: i64[>..] = [];
             if op >= 0xe3 && op <= 0xe5 {
-                for h in m.resume_handlers[ins.pool_start..ins.pool_start+wdec::pool_len(ins)] {
+                for h in m.resume_handlers[wdec::pool_start(ins)..wdec::pool_start(ins)+wdec::pool_len(ins)] {
                     if h.is_switch { targets.push(-1); continue; }
                     let target = blocks[blocks.len-1-(h.label as i64)];
                     targets.push(if target.is_loop { target.start_lbl } else { target.end_lbl });
@@ -1990,7 +1999,7 @@ fn x64_compile_func_body(
                 x64_jmp(a,sl);
                 handler = x64_new_label(a);
                 x64_bind(a,handler);
-                for i in ins.pool_start..ins.pool_start+wdec::pool_len(ins) {
+                for i in wdec::pool_start(ins)..wdec::pool_start(ins)+wdec::pool_len(ins) {
                     let c = m.catches[i];
                     let target = blocks[blocks.len-1-(c.label as i64)];
                     let dest = if target.is_loop { target.start_lbl } else { target.end_lbl };
@@ -2298,14 +2307,14 @@ fn x64_compile_func_body(
             if n_tbl >= 6 || (store && n_tbl == 5) {
                 var targets: i64[>..] = [];
                 for k in 0..n_tbl {
-                    let lbl_d = m.u32_pool[ins.pool_start + k];
+                    let lbl_d = m.u32_pool[wdec::pool_start(ins) + k];
                     let target = blocks[blocks.len - 1 - (lbl_d as i64)];
                     targets.push(if target.is_loop { target.start_lbl } else { target.end_lbl });
                 }
                 x64_emit_br_table_pic(a, targets, def_lbl, spectre, store);
             } else {
                 for k in 0..n_tbl {
-                    let lbl_d = m.u32_pool[ins.pool_start + k];
+                    let lbl_d = m.u32_pool[wdec::pool_start(ins) + k];
                     let target = blocks[blocks.len - 1 - (lbl_d as i64)];
                     x64_cmp_ri(a, false, RAX, k as! i32);
                     x64_jcc(a, CC_E, if target.is_loop { target.start_lbl } else { target.end_lbl });
@@ -2578,7 +2587,7 @@ fn x64_compile_func_body(
         } else if op == 0x1A {
             x64_add_ri(a, true, RSP, if ins.aux == 1 { 16 } else { 8 });
         } else if (op == 0x1B && ins.aux == 1) ||
-            (op == 0x1C && m.val_types[ins.pool_start].kind == wtype::ValKind.V128) {
+            (op == 0x1C && m.val_types[wdec::pool_start(ins)].kind == wtype::ValKind.V128) {
             x64_pop(a,RAX);
             x64_vec_stack(a,false,0,0);
             x64_add_ri(a,true,RSP,16);
@@ -3295,7 +3304,7 @@ fn x64_reserve_xmm(a: X64Asm&, vs: X64VState&, m: const wdec::Module&, bi: i64,
     return false;
 }
 
-fn x64_init_registers(a: X64Asm&, vs: X64VState&, m: const wdec::Module&, body_idx: i64,
+fn x64_init_registers(a: X64Asm&, vs: X64VState&, sc: VsInitScratch&, m: const wdec::Module&, body_idx: i64,
     offs: const i32[:], vector_globals: const u32[:], roles: const u8[:], guard_funcs: const GuardFuncInfo[:],
     fast_lbls: const i64[:], cold_stubs: ColdStubPool&?, library_stack_trap: i64, body_fast_ret: u8,
     callee_saved_calls: bool, indirect_safe: bool, store: bool, recording: bool, debug_info: bool, spectre: bool) {
@@ -3315,7 +3324,7 @@ fn x64_init_registers(a: X64Asm&, vs: X64VState&, m: const wdec::Module&, body_i
     let can_pin_r14 = a.free_r13_r14 || a.free_r14 || (!store && !a.streaming && a.native_program && fidx < a.uses_r14.len && !a.uses_r14[fidx]);
     let vol_r10_rsi = !a.baseline && a.free_r13_r14 && callee_saved_calls && !store && !a.native_gc && a.collect < 0 && !debug_info;
     let allow_vol_rdi_r11 = !a.baseline && !store && !a.native_gc && a.collect < 0 && !debug_info && !recording && !a.exceptions && (vol_r10_rsi || primary64);
-    vs_init(vs, m, body_idx, total_locs, fn_ty.len1, offs, min_mem0, callee_saved_calls, roles, allow_ct, guard_funcs, fast_lbls, !store, a.pre_hr_words, !a.baseline && !a.native_gc && a.collect < 0 && !debug_info && !a.recording_layout, indirect_safe, can_pin_r13, can_pin_r14, body_fast_ret, a.isa, vol_r10_rsi, a.baseline, allow_vol_rdi_r11, a.free_r13_r14, a.free_r14) { state, loops =>
+    vs_init(vs, sc, m, body_idx, total_locs, fn_ty.len1, offs, min_mem0, callee_saved_calls, roles, allow_ct, guard_funcs, fast_lbls, !store, a.pre_hr_words, !a.baseline && !a.native_gc && a.collect < 0 && !debug_info && !a.recording_layout, indirect_safe, can_pin_r13, can_pin_r14, body_fast_ret, a.isa, vol_r10_rsi, a.baseline, allow_vol_rdi_r11, a.free_r13_r14, a.free_r14) { state, loops =>
         x64_reserve_xmm(a,state,m,body_idx,loops,offs,vector_globals,library_stack_trap,primary64)
     }
 }
@@ -3350,6 +3359,8 @@ fn x64_compile_func(
     roles: const u8[:] = [],
     fast_lbls: const i64[:] = [],
     tier_label: i64 = -1,
+    reuse_vs: X64VState&? = null,
+    reuse_sc: VsInitScratch&? = null,
 ) -> wtype::Error {
     let tidx = m.functions[body_idx];
     let fn_ty = m.subtypes[tidx];
@@ -3492,8 +3503,8 @@ fn x64_compile_func(
         }
     }
     let need_outline = store && a.optimize_store && a.collect_nested >= 0;
-    if !recording && a.collect < 0 && a.native_collect < 0 && !need_outline && total_locs < 64 {
-        var fast_offsets: i32[64] = [0; 64];
+    if !recording && a.collect < 0 && a.native_collect < 0 && !need_outline && total_locs < 256 {
+        var fast_offsets: i32[256] = [0; 256];
         fast_offsets[0] = 0;
         for i in total_locs {
             let vt = if i < fn_ty.len1 { m.val_types[fn_ty.start1 + i] }
@@ -3502,8 +3513,26 @@ fn x64_compile_func(
         }
         let offs = fast_offsets[..total_locs + 1];
         if use_vs {
+            let rvs = reuse_vs;
+            let rsc = reuse_sc;
+            if rvs {
+                vs_reset(rvs);
+                if rsc {
+                    x64_init_registers(a,rvs,rsc,m,body_idx,offs,vector_globals,roles,guard_funcs,fast_lbls,cold_stubs,
+                        library_stack_trap,body_fast_ret,callee_saved_calls,indirect_safe,store,recording,debug_info,spectre);
+                } else {
+                    var lsc = VsInitScratch {};
+                    x64_init_registers(a,rvs,lsc,m,body_idx,offs,vector_globals,roles,guard_funcs,fast_lbls,cold_stubs,
+                        library_stack_trap,body_fast_ret,callee_saved_calls,indirect_safe,store,recording,debug_info,spectre);
+                }
+                return x64_compile_func_body(a, m, body_idx, func_lbls, traps, guards, dispatch, pgo, vector_globals,
+                    store_stack_trap, fuel_trap, costs, spectre, interrupt_exit, store_slots, segments, canon_count,
+                    alloc_fail, field_offsets, inline_body, library_stack_trap, debug_info, guard_funcs, cold_stubs,
+                    offs, [], rvs, null, null, [], recording, optimize, store, checked, rvs.save_heights, primary64, fn_lbl, roles, fast_lbls, body_fast_ret);
+            }
             var vs = X64VState {};
-            x64_init_registers(a,vs,m,body_idx,offs,vector_globals,roles,guard_funcs,fast_lbls,cold_stubs,
+            var lsc = VsInitScratch {};
+            x64_init_registers(a,vs,lsc,m,body_idx,offs,vector_globals,roles,guard_funcs,fast_lbls,cold_stubs,
                 library_stack_trap,body_fast_ret,callee_saved_calls,indirect_safe,store,recording,debug_info,spectre);
             return x64_compile_func_body(a, m, body_idx, func_lbls, traps, guards, dispatch, pgo, vector_globals,
                 store_stack_trap, fuel_trap, costs, spectre, interrupt_exit, store_slots, segments, canon_count,
@@ -3534,8 +3563,26 @@ fn x64_compile_func(
     var steps: i64[>..] = [];
     if recording && !pgo_small { pgo_unroll(m,body_idx,steps); }
     if use_vs {
+        let rvs = reuse_vs;
+        let rsc = reuse_sc;
+        if rvs {
+            vs_reset(rvs);
+            if rsc {
+                x64_init_registers(a,rvs,rsc,m,body_idx,offsets,vector_globals,roles,guard_funcs,fast_lbls,cold_stubs,
+                    library_stack_trap,body_fast_ret,callee_saved_calls,indirect_safe,store,recording,debug_info,spectre);
+            } else {
+                var lsc = VsInitScratch {};
+                x64_init_registers(a,rvs,lsc,m,body_idx,offsets,vector_globals,roles,guard_funcs,fast_lbls,cold_stubs,
+                    library_stack_trap,body_fast_ret,callee_saved_calls,indirect_safe,store,recording,debug_info,spectre);
+            }
+            return x64_compile_func_body(a, m, body_idx, func_lbls, traps, guards, dispatch, pgo, vector_globals,
+                store_stack_trap, fuel_trap, costs, spectre, interrupt_exit, store_slots, segments, canon_count,
+                alloc_fail, field_offsets, inline_body, library_stack_trap, debug_info, guard_funcs, cold_stubs,
+                offsets, local_roots, rvs, &flow, &helpers, steps, recording, optimize, store, checked, rvs.save_heights, primary64, fn_lbl, roles, fast_lbls, body_fast_ret);
+        }
         var vs = X64VState {};
-        x64_init_registers(a,vs,m,body_idx,offsets,vector_globals,roles,guard_funcs,fast_lbls,cold_stubs,
+        var lsc = VsInitScratch {};
+        x64_init_registers(a,vs,lsc,m,body_idx,offsets,vector_globals,roles,guard_funcs,fast_lbls,cold_stubs,
             library_stack_trap,body_fast_ret,callee_saved_calls,indirect_safe,store,recording,debug_info,spectre);
         return x64_compile_func_body(a, m, body_idx, func_lbls, traps, guards, dispatch, pgo, vector_globals,
             store_stack_trap, fuel_trap, costs, spectre, interrupt_exit, store_slots, segments, canon_count,

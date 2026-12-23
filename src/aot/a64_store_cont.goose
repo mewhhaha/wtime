@@ -90,7 +90,7 @@ fn arm_cont_call(a: A64Asm&, m: const wdec::Module&, ins: wdec::Instruction, fra
         a64_str64_uoff(a,9,31,16);
         for target,i in targets {
             let at = (24+i*16) as u32;
-            arm_cont_tag(a,m.resume_handlers[ins.pool_start+i].tag,10);
+            arm_cont_tag(a,m.resume_handlers[wdec::pool_start(ins)+i].tag,10);
             a64_str_slot(a,10,31,at);
             a64_mov_imm64(a,10,if target < 0 { 1 } else { 0 });
             a64_str_slot(a,10,31,at+8);
@@ -161,7 +161,7 @@ fn arm_cont_call(a: A64Asm&, m: const wdec::Module&, ins: wdec::Instruction, fra
             let next = a64_new_label(a);
             a64_mov_imm64(a,10,(1+i) as u64);
             a64_cmp(a,0,10,1,next);
-            let tag,_ = wdec::mod_tag_type(m,m.resume_handlers[ins.pool_start+i].tag);
+            let tag,_ = wdec::mod_tag_type(m,m.resume_handlers[wdec::pool_start(ins)+i].tag);
             let t = m.subtypes[tag.function];
             arm_cont_result(a,m,t.start1,t.len1,true);
             a64_frame(a,bytes,false);

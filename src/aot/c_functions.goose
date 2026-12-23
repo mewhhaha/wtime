@@ -880,7 +880,7 @@ fn c_ssa_emit_insn(
             for i in count + 1 {
                 if i < count { format(code, "    case ", i, ": "); }
                 else { code.append("    default: "); }
-                let distance = if i < count { m.u32_pool[ins.pool_start + i] } else { ins.b };
+                let distance = if i < count { m.u32_pool[wdec::pool_start(ins) + i] } else { ins.b };
                 let target = level - (distance as i64);
                 c_ssa_jump(code, labels[target], target, st.len, ltypes, ret_is_v, direct_sig);
                 code.push('\n');
@@ -1532,7 +1532,7 @@ fn c_function(m: const wdec::Module&, bi: i64, roles: const u8[:], spectre: bool
             for i in count+1 {
                 if i<count { format(code,"    case ",i,": "); }
                 else { code.append("    default: "); }
-                let distance=if i<count { m.u32_pool[ins.pool_start+i] } else { ins.b };
+                let distance=if i<count { m.u32_pool[wdec::pool_start(ins)+i] } else { ins.b };
                 let target=level-(distance as i64);
                 c_jump(code,labels[target],target);
                 code.push('\n');

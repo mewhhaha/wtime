@@ -592,7 +592,7 @@ fn reg_check_draft(eng: Engine&, m: ModuleHandle, adm: const RegAdmission&, draf
                 let dlen = wdec::pool_len(src);
                 if targets.len != dlen + 1 { return RegDeclined.Metadata; }
                 for j in dlen {
-                    let tgt, st = reg_ir_branch(labels, eng.pool.u32_pool[src.pool_start + j], terminal);
+                    let tgt, st = reg_ir_branch(labels, eng.pool.u32_pool[wdec::pool_start(src) + j], terminal);
                     if st != RegDeclined.Ok || targets[j] != tgt { return RegDeclined.Metadata; }
                 }
                 let dtgt, dst = reg_ir_branch(labels, src.b, terminal);

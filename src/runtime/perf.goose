@@ -76,10 +76,10 @@ fn record_dispatch(c: CounterSnapshot&, ins: const wdec::Instruction&) {
     counter_add(c.source_dispatches,1);
     counter_add(c.instruction_clone_events,1);
     var bytes: u64 = 0;
-    if ins.imm_kind == wdec::IMM_BR_TABLE { bytes = ins.u64_val2*4; }
-    else if ins.imm_kind == wdec::IMM_TYPES { bytes = ins.u64_val2*12; }
+    if ins.imm_kind == wdec::IMM_BR_TABLE { bytes = (wdec::pool_len(ins) as u64)*4; }
+    else if ins.imm_kind == wdec::IMM_TYPES { bytes = (wdec::pool_len(ins) as u64)*12; }
     else if ins.imm_kind == wdec::IMM_BYTES16 { bytes = 16; }
-    else if ins.imm_kind == wdec::IMM_TRY_TABLE { bytes = 48+ins.u64_val2*16; }
-    else if ins.imm_kind == wdec::IMM_RESUME { bytes = 40+ins.u64_val2*12; }
+    else if ins.imm_kind == wdec::IMM_TRY_TABLE { bytes = 48+(wdec::pool_len(ins) as u64)*16; }
+    else if ins.imm_kind == wdec::IMM_RESUME { bytes = 40+(wdec::pool_len(ins) as u64)*12; }
     if bytes != 0 { counter_add(c.instruction_clone_bytes,bytes); }
 }

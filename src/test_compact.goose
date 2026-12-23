@@ -70,10 +70,14 @@ fn wide() {
     var cast = wdec::Instruction {imm_kind: wdec::IMM_CAST,aux: 3,a: high,..};
     wdec::set_heap(cast,wtype::heap_exact(high));
     wdec::set_cast_target(cast,wtype::heap_defined(70000));
+    var c_ty = wdec::Instruction {imm_kind: wdec::IMM_TYPES,..};
+    wdec::set_pool(c_ty, 0, 3);
+    var c_res = wdec::Instruction {imm_kind: wdec::IMM_RESUME,aux: 1,a: high,b: high,..};
+    wdec::set_pool(c_res, 0, 2);
     let cases = [
         cast,
-        wdec::Instruction {imm_kind: wdec::IMM_TYPES,u64_val2: 3,..},
-        wdec::Instruction {imm_kind: wdec::IMM_RESUME,aux: 1,a: high,b: high,u64_val2: 2,..},
+        c_ty,
+        c_res,
         wdec::Instruction {imm_kind: wdec::IMM_MEMLANE,aux: 15,a: high,b: high,u64_val: 0xffffffffffffffff,..},
         wdec::Instruction {imm_kind: wdec::IMM_HEAP,b: high,heap_kind: wtype::HeapKind.ExactDefined,..},
         wdec::Instruction {imm_kind: wdec::IMM_BYTES16,u64_val: 0x7766554433221100,u64_val2: 0xffeeddccbbaa9988,..},

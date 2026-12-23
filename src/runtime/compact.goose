@@ -90,7 +90,7 @@ fn compact_cost(eng: const Engine&, b: wdec::FunctionBodyRec, work_limit: i64, b
         if width < 0 { return CompactStatus.Unsupported,0,0; }
         bytes += 48;
         if width > 0 {
-            if ins.u64_val2 > ((work_cap-work)/3) as u64 { return CompactStatus.Budget,0,0; }
+            if (wdec::pool_len(ins) as u64) > ((work_cap-work)/3) as u64 { return CompactStatus.Budget,0,0; }
             let n = wdec::pool_len(ins);
             work += 3*n;
             bytes += width*n;
@@ -102,18 +102,18 @@ fn compact_cost(eng: const Engine&, b: wdec::FunctionBodyRec, work_limit: i64, b
 
 fn compact_side(pool: const wdec::Module&, c: CompactFunction&, ins: wdec::Instruction) {
     var side = ins;
-    let start = ins.pool_start;
+    let start = wdec::pool_start(ins);
     if ins.imm_kind == wdec::IMM_BR_TABLE {
-        side.pool_start = c.targets.len;
+        wdec::set_pool_start(side, c.targets.len);
         c.targets.append(pool.u32_pool[start..start+wdec::pool_len(ins)]);
     } else if ins.imm_kind == wdec::IMM_TYPES {
-        side.pool_start = c.types.len;
+        wdec::set_pool_start(side, c.types.len);
         c.types.append(pool.val_types[start..start+wdec::pool_len(ins)]);
     } else if ins.imm_kind == wdec::IMM_TRY_TABLE {
-        side.pool_start = c.catches.len;
+        wdec::set_pool_start(side, c.catches.len);
         c.catches.append(pool.catches[start..start+wdec::pool_len(ins)]);
     } else if ins.imm_kind == wdec::IMM_RESUME {
-        side.pool_start = c.handlers.len;
+        wdec::set_pool_start(side, c.handlers.len);
         c.handlers.append(pool.resume_handlers[start..start+wdec::pool_len(ins)]);
     }
     c.sides.push(side);
@@ -149,18 +149,18 @@ fn verify_compact(eng: const Engine&, m: ModuleHandle, c: const CompactFunction&
         if sides >= c.sides.len { return false; }
         // Never index either pool with metadata from the candidate.
         var expected = ins;
-        let start = ins.pool_start;
+        let start = wdec::pool_start(ins);
         if ins.imm_kind == wdec::IMM_BR_TABLE {
-            expected.pool_start = targets;
+            wdec::set_pool_start(expected, targets);
             if !compact_slice(eng.pool.u32_pool,c.targets,start,wdec::pool_len(ins),targets) { return false; }
         } else if ins.imm_kind == wdec::IMM_TYPES {
-            expected.pool_start = types;
+            wdec::set_pool_start(expected, types);
             if !compact_slice(eng.pool.val_types,c.types,start,wdec::pool_len(ins),types) { return false; }
         } else if ins.imm_kind == wdec::IMM_TRY_TABLE {
-            expected.pool_start = catches;
+            wdec::set_pool_start(expected, catches);
             if !compact_slice(eng.pool.catches,c.catches,start,wdec::pool_len(ins),catches) { return false; }
         } else if ins.imm_kind == wdec::IMM_RESUME {
-            expected.pool_start = handlers;
+            wdec::set_pool_start(expected, handlers);
             if !compact_slice(eng.pool.resume_handlers,c.handlers,start,wdec::pool_len(ins),handlers) { return false; }
         }
         if c.sides[sides] != expected { return false; }

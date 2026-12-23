@@ -548,7 +548,7 @@ fn reg_translate(eng: Engine&, m: ModuleHandle, body: i64, budget: RegBudget&,
                 let sel_slot = (locals + sh) as u32;
                 let dlen = wdec::pool_len(ins);
                 for j in dlen {
-                    let depth = eng.pool.u32_pool[ins.pool_start + j] as i64;
+                    let depth = eng.pool.u32_pool[wdec::pool_start(ins) + j] as i64;
                     let target, est = reg_build_edge(pc, depth, n, locals, stack, labels, lpool, adm.results[..], edges, edge_moves);
                     if est != RegDeclined.Ok { return est; }
                     table_tgts.push(target);

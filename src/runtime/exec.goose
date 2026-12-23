@@ -361,7 +361,7 @@ fn pop_active_frame(s: Store&) {
 // ---- Helper: branch to relative label depth ----
 
 fn table_depth(eng: const Engine&, ins: const wdec::Instruction&, selector: i64) -> i64 {
-    return if selector < wdec::pool_len(ins) { eng.pool.u32_pool[ins.pool_start+selector] } else { ins.b };
+    return if selector < wdec::pool_len(ins) { eng.pool.u32_pool[wdec::pool_start(ins)+selector] } else { ins.b };
 }
 
 fn do_branch(s: Store&, frame_idx: i64, depth: i64) {
@@ -401,7 +401,7 @@ fn unwind_exception(eng: const Engine&, s: Store&, exn_idx: u32, start_frames: i
             let lbl = s.labels[li];
             if lbl.opcode == 0x1F {
                 let tins = eng.pool.insns[lbl.open_ip];
-                for ci in tins.pool_start..tins.pool_start + wdec::pool_len(tins) {
+                for ci in wdec::pool_start(tins)..wdec::pool_start(tins) + wdec::pool_len(tins) {
                     let c = eng.pool.catches[ci];
                     var matched = false;
                     if c.kind == 2 || c.kind == 3 {
@@ -533,7 +533,7 @@ fn find_prompt(eng: const Engine&, s: const Store&, start: i64, tag: u32, switch
         let f = s.frames[fi];
         if f.is_cont_root {
             let ins = eng.pool.insns[f.resume_ins_ip];
-            for i in ins.pool_start..ins.pool_start + wdec::pool_len(ins) {
+            for i in wdec::pool_start(ins)..wdec::pool_start(ins) + wdec::pool_len(ins) {
                 let h = eng.pool.resume_handlers[i];
                 if h.is_switch == switching && store_inst_tag(s, s.frames[fi - 1].inst_id, h.tag) == tag {
                     return fi, h.label;

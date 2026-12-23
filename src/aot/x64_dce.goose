@@ -110,6 +110,42 @@ fn dce_skip_memarg(raw: const u8[:], p: i64&, end: i64) -> bool {
     return dce_skip_leb64(raw, p, end);
 }
 
+// Fast opcode class lookup table for `dce_scan_raw_body`:
+//   0 = 0-byte immediate (continue)
+//   1 = 1 uleb32 immediate (local/global/table/br/memory)
+//   2 = 1 sleb64 immediate (i32.const / i64.const)
+//   3 = memarg (loads/stores 0x28..0x3E)
+//   4 = call / return_call / ref.func (0x10, 0x12, 0xD2)
+//   5 = blocktype (0x02, 0x03, 0x04)
+//   6 = special / multi-byte / prefix (0x0E, 0x11, 0x13, 0x1C, 0x43, 0x44, 0xD0, 0xFC, 0xFD, 0xFE, other)
+const DCE_OP_KIND: u8[256] = [
+    // 0x00..0x0F: 00,01=0; 02,03,04=5; 05=0; 06..0A=6; 0B=0; 0C,0D=1; 0E=6; 0F=0
+    0, 0, 5, 5, 5, 0, 6, 6, 6, 6, 6, 0, 1, 1, 6, 0,
+    // 0x10..0x1F: 10=4; 11=6; 12=4; 13=6; 14,15=1; 16..19=6; 1A,1B=0; 1C=6; 1D..1F=6
+    4, 6, 4, 6, 1, 1, 6, 6, 6, 6, 0, 0, 6, 6, 6, 6,
+    // 0x20..0x2F: 20..26=1; 27=6; 28..2F=3
+    1, 1, 1, 1, 1, 1, 1, 6, 3, 3, 3, 3, 3, 3, 3, 3,
+    // 0x30..0x3F: 30..3E=3; 3F=1
+    3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 1,
+    // 0x40..0x4F: 40=1; 41,42=2; 43,44=6; 45..4F=0
+    1, 2, 2, 6, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    // 0x50..0xBF: all 0-byte immediate numeric ops
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    // 0xC0..0xCF: C0..C4=0; C5..CF=6
+    0, 0, 0, 0, 0, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6,
+    // 0xD0..0xDF: D0=6; D1=0; D2=4; D3..DF=6
+    6, 0, 4, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6,
+    // 0xE0..0xFF: all special/unknown
+    6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6,
+    6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6,
+];
+
 // Fast conservative raw-Wasm call/ref.func scanner for parallel compilation.
 // Returns false on any unknown/GC/exception opcode so caller marks all live.
 fn dce_scan_raw_body(raw: const u8[:], m: const wdec::Module&, bi: i64,
@@ -127,33 +163,63 @@ fn dce_scan_raw_body(raw: const u8[:], m: const wdec::Module&, bi: i64,
         p += 1;
         if vt == 0x63 || vt == 0x64 { return false; }
     }
+    let imp_funcs = m.imported_funcs;
+    let nbodies = m.bodies.len;
     while p < end {
         let op = raw[p];
         p += 1;
-        if (op >= 0x45 && op <= 0xC4) || op == 0x0B || op == 0x05 || op == 0x1A
-            || op == 0x00 || op == 0x01 || op == 0x0F || op == 0x1B || op == 0xD1 {
-            continue;
-        }
-        if (op >= 0x20 && op <= 0x26) || op == 0x0C || op == 0x0D || op == 0x3F || op == 0x40 || op == 0x14 || op == 0x15 {
-            if p < end && raw[p] < 0x80 { p += 1; continue; }
+        let kind = DCE_OP_KIND[op];
+        if kind == 1 {
+            if p + 1 < end {
+                if raw[p] < 0x80 { p += 1; continue; }
+                if raw[p + 1] < 0x80 { p += 2; continue; }
+            } else if p < end && raw[p] < 0x80 {
+                p += 1; continue;
+            }
             let _, oka = dce_uleb32(raw, p, end);
             if !oka { return false; }
             continue;
         }
-        if op == 0x41 || op == 0x42 {
-            if p < end && raw[p] < 0x80 { p += 1; continue; }
-            if p + 1 < end && raw[p + 1] < 0x80 { p += 2; continue; }
+        if kind == 0 { continue; }
+        if kind == 2 {
+            if p + 2 < end {
+                if raw[p] < 0x80 { p += 1; continue; }
+                if raw[p + 1] < 0x80 { p += 2; continue; }
+                if raw[p + 2] < 0x80 { p += 3; continue; }
+            } else if p < end && raw[p] < 0x80 {
+                p += 1; continue;
+            } else if p + 1 < end && raw[p + 1] < 0x80 {
+                p += 2; continue;
+            }
             if !dce_skip_leb64(raw, p, end) { return false; }
             continue;
         }
-        if op >= 0x28 && op <= 0x3E {
-            if p + 1 < end && raw[p] < 0x40 && raw[p + 1] < 0x80 { p += 2; continue; }
+        if kind == 3 {
+            if p + 2 < end && raw[p] < 0x40 {
+                if raw[p + 1] < 0x80 { p += 2; continue; }
+                if raw[p + 2] < 0x80 { p += 3; continue; }
+            } else if p + 1 < end && raw[p] < 0x40 && raw[p + 1] < 0x80 {
+                p += 2; continue;
+            }
             if !dce_skip_memarg(raw, p, end) { return false; }
             continue;
         }
-        if op == 0x10 || op == 0x12 || op == 0xD2 {
+        if kind == 4 {
             var fidx: u32 = 0;
-            if p < end && raw[p] < 0x80 {
+            if p + 1 < end {
+                let b0 = raw[p];
+                if b0 < 0x80 {
+                    fidx = b0;
+                    p += 1;
+                } else if raw[p + 1] < 0x80 {
+                    fidx = ((b0 & 0x7F) as u32) | ((raw[p + 1] as u32) << 7);
+                    p += 2;
+                } else {
+                    let fv, okf = dce_uleb32(raw, p, end);
+                    if !okf { return false; }
+                    fidx = fv;
+                }
+            } else if p < end && raw[p] < 0x80 {
                 fidx = raw[p];
                 p += 1;
             } else {
@@ -161,17 +227,62 @@ fn dce_scan_raw_body(raw: const u8[:], m: const wdec::Module&, bi: i64,
                 if !okf { return false; }
                 fidx = fv;
             }
-            if op == 0xD2 && fidx < m.imported_funcs { saw_imp_ref = true; }
-            dce_mark_func(m, fidx, live, work);
+            if op == 0xD2 && fidx < imp_funcs { saw_imp_ref = true; }
+            if fidx >= imp_funcs {
+                let tbi = (fidx - imp_funcs) as i64;
+                if tbi < nbodies && live[tbi] == 0 {
+                    live[tbi] = 1;
+                    work.push(tbi);
+                }
+            }
             continue;
         }
-        if op == 0x02 || op == 0x03 || op == 0x04 {
+        if kind == 5 {
             if p >= end { return false; }
             let bt = raw[p];
             if bt < 0x80 && bt != 0x63 && bt != 0x64 { p += 1; continue; }
             if bt == 0x63 || bt == 0x64 { return false; }
             if !dce_skip_leb64(raw, p, end) { return false; }
             continue;
+        }
+        if op == 0xFD {
+            var sub: u32 = 0;
+            if p < end && raw[p] < 0x80 {
+                sub = raw[p];
+                p += 1;
+            } else {
+                let sv, oks = dce_uleb32(raw, p, end);
+                if !oks { return false; }
+                sub = sv;
+            }
+            if sub <= 11 || sub == 92 || sub == 93 {
+                if p + 2 < end && raw[p] < 0x40 {
+                    if raw[p + 1] < 0x80 { p += 2; continue; }
+                    if raw[p + 2] < 0x80 { p += 3; continue; }
+                } else if p + 1 < end && raw[p] < 0x40 && raw[p + 1] < 0x80 {
+                    p += 2; continue;
+                }
+                if !dce_skip_memarg(raw, p, end) { return false; }
+                continue;
+            }
+            if sub >= 21 && sub <= 34 {
+                p += 1;
+                if p > end { return false; }
+                continue;
+            }
+            if sub == 12 || sub == 13 {
+                p += 16;
+                if p > end { return false; }
+                continue;
+            }
+            if sub >= 84 && sub <= 91 {
+                if !dce_skip_memarg(raw, p, end) { return false; }
+                p += 1;
+                if p > end { return false; }
+                continue;
+            }
+            if sub <= 276 { continue; }
+            return false;
         }
         if op == 0x11 || op == 0x13 {
             let _, ok1 = dce_uleb32(raw, p, end);
@@ -230,32 +341,6 @@ fn dce_scan_raw_body(raw: const u8[:], m: const wdec::Module&, bi: i64,
                 if !ok1 { return false; }
                 continue;
             }
-            return false;
-        }
-        if op == 0xFD {
-            let sub, oks = dce_uleb32(raw, p, end);
-            if !oks { return false; }
-            if sub <= 11 || sub == 92 || sub == 93 {
-                if !dce_skip_memarg(raw, p, end) { return false; }
-                continue;
-            }
-            if sub == 12 || sub == 13 {
-                p += 16;
-                if p > end { return false; }
-                continue;
-            }
-            if sub >= 21 && sub <= 34 {
-                p += 1;
-                if p > end { return false; }
-                continue;
-            }
-            if sub >= 84 && sub <= 91 {
-                if !dce_skip_memarg(raw, p, end) { return false; }
-                p += 1;
-                if p > end { return false; }
-                continue;
-            }
-            if sub <= 276 { continue; }
             return false;
         }
         if op == 0xFE {
@@ -470,14 +555,58 @@ fn x64_compute_canon_raw(raw: const u8[:], m: const wdec::Module&, live: const u
     var tsz: i64 = 16;
     while tsz < nb * 2 { tsz <<= 1; }
     let mask = tsz - 1;
-    var tab: i32[>..] = [];
-    tab.resize(tsz, -1);
+    // Fast pre-filter: only byte-hash bodies whose (type_idx, body_len) occurs >= 2 times.
+    var pair_ti: u32[>..] = [];
+    var pair_len: i64[>..] = [];
+    var pair_cnt: u8[>..] = [];
+    pair_ti.resize(tsz, 0);
+    pair_len.resize(tsz, -1);
+    pair_cnt.resize(tsz, 0);
+    var any_dup_pair = false;
     for bi in 0..nb {
         canon[bi] = bi as i32;
         if live.len == nb && live[bi] == 0 { continue; }
         let sp = m.bodies[bi].body_span;
-        if sp.start < 0 || sp.end > raw.len || sp.end - sp.start < 4 { continue; }
+        let blen = sp.end - sp.start;
+        if sp.start < 0 || sp.end > raw.len || blen < 4 { continue; }
         let ti = m.functions[bi];
+        var ph: u64 = ((ti as u64) * 2654435761) ^ ((blen as u64) * 11400714819323198485);
+        var slot = ((ph ^ (ph >> 32)) as! i64) & mask;
+        loop {
+            if pair_len[slot] < 0 {
+                pair_ti[slot] = ti;
+                pair_len[slot] = blen;
+                pair_cnt[slot] = 1;
+                break;
+            }
+            if pair_ti[slot] == ti && pair_len[slot] == blen {
+                if pair_cnt[slot] == 1 { pair_cnt[slot] = 2; any_dup_pair = true; }
+                break;
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+    if !any_dup_pair { return; }
+    var tab: i32[>..] = [];
+    tab.resize(tsz, -1);
+    for bi in 0..nb {
+        if live.len == nb && live[bi] == 0 { continue; }
+        let sp = m.bodies[bi].body_span;
+        let blen = sp.end - sp.start;
+        if sp.start < 0 || sp.end > raw.len || blen < 4 { continue; }
+        let ti = m.functions[bi];
+        var ph: u64 = ((ti as u64) * 2654435761) ^ ((blen as u64) * 11400714819323198485);
+        var pslot = ((ph ^ (ph >> 32)) as! i64) & mask;
+        var is_dup = false;
+        loop {
+            if pair_len[pslot] < 0 { break; }
+            if pair_ti[pslot] == ti && pair_len[pslot] == blen {
+                is_dup = pair_cnt[pslot] >= 2;
+                break;
+            }
+            pslot = (pslot + 1) & mask;
+        }
+        if !is_dup { continue; }
         var h: u64 = 14695981039346656037 ^ (ti as u64);
         h *= 1099511628211;
         h ^= (sp.end - sp.start) as u64;

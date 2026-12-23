@@ -247,10 +247,10 @@ fn engine_compile_index(eng: Engine&, raw: const u8[:]) -> i64, wtype::Error {
     eng.pool.tags.append(m.tags);
     for ins in m.insns {
         var r = ins;
-        if r.imm_kind == wdec::IMM_BR_TABLE { r.pool_start += u32_base; }
-        else if r.imm_kind == wdec::IMM_TYPES { r.pool_start += vt_base; }
-        else if r.imm_kind == wdec::IMM_TRY_TABLE { r.pool_start += cat_base; }
-        else if r.imm_kind == wdec::IMM_RESUME { r.pool_start += res_base; }
+        if r.imm_kind == wdec::IMM_BR_TABLE { wdec::set_pool_start(r, wdec::pool_start(r) + u32_base); }
+        else if r.imm_kind == wdec::IMM_TYPES { wdec::set_pool_start(r, wdec::pool_start(r) + vt_base); }
+        else if r.imm_kind == wdec::IMM_TRY_TABLE { wdec::set_pool_start(r, wdec::pool_start(r) + cat_base); }
+        else if r.imm_kind == wdec::IMM_RESUME { wdec::set_pool_start(r, wdec::pool_start(r) + res_base); }
         eng.pool.insns.push(r);
     }
     eng.pool.u32_pool.append(m.u32_pool);

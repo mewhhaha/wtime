@@ -97,7 +97,7 @@ fn store_cont_call(a: X64Asm&, m: const wdec::Module&, ins: wdec::Instruction,
         x64_mov_mr(a,true,R8,16,RAX);
         for target,i in targets {
             let off = (24+16*i) as i32;
-            cont_tag(a,m.resume_handlers[ins.pool_start+i].tag,RAX);
+            cont_tag(a,m.resume_handlers[wdec::pool_start(ins)+i].tag,RAX);
             x64_mov_mr(a,true,R8,off,RAX);
             x64_mov_ri32(a,RAX,if target < 0 { 1 } else { 0 });
             x64_mov_mr(a,true,R8,off+8,RAX);
@@ -148,7 +148,7 @@ fn store_cont_call(a: X64Asm&, m: const wdec::Module&, ins: wdec::Instruction,
         let next = x64_new_label(a);
         x64_cmp_ri(a,false,RAX,(1+i) as i32);
         x64_jcc(a,CC_NE,next);
-        let tag,_ = wdec::mod_tag_type(m,m.resume_handlers[ins.pool_start+i].tag);
+        let tag,_ = wdec::mod_tag_type(m,m.resume_handlers[wdec::pool_start(ins)+i].tag);
         let t = m.subtypes[tag.function];
         let off = cont_results(a,m,t.start1,t.len1);
         x64_mov_rm(a,true,RCX,R8,off);

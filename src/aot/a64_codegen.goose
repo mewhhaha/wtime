@@ -126,7 +126,7 @@ fn a64_mark_saved_blocks(m: const wdec::Module&, body: wdec::FunctionBodyRec, ou
         if op == 0x02 || op == 0x03 || op == 0x04 || op == 0x1F {
             if op == 0x1F {
                 out[off] = 1;
-                for c in m.catches[ins.pool_start..ins.pool_start + wdec::pool_len(ins)] {
+                for c in m.catches[wdec::pool_start(ins)..wdec::pool_start(ins) + wdec::pool_len(ins)] {
                     let depth = c.label as i64;
                     if depth < stk.len {
                         let target = stk[stk.len - 1 - depth];
@@ -149,7 +149,7 @@ fn a64_mark_saved_blocks(m: const wdec::Module&, body: wdec::FunctionBodyRec, ou
                 let target = stk[stk.len - 1 - bd];
                 if target >= 0 { out[target] = 1; }
             }
-            for ti in ins.pool_start..ins.pool_start + wdec::pool_len(ins) {
+            for ti in wdec::pool_start(ins)..wdec::pool_start(ins) + wdec::pool_len(ins) {
                 let d = m.u32_pool[ti] as i64;
                 if d < stk.len {
                     let target = stk[stk.len - 1 - d];
@@ -877,7 +877,7 @@ fn a64_compile_one_body(
                 if ins.opcode >= 0xe0 && ins.opcode <= 0xe6 {
                     var targets: i64[>..] = [];
                     if ins.opcode >= 0xe3 && ins.opcode <= 0xe5 {
-                        for h in m.resume_handlers[ins.pool_start..ins.pool_start+wdec::pool_len(ins)] {
+                        for h in m.resume_handlers[wdec::pool_start(ins)..wdec::pool_start(ins)+wdec::pool_len(ins)] {
                             targets.push(if h.is_switch { -1 } else { a64_new_label(a) });
                         }
                     }
@@ -890,7 +890,7 @@ fn a64_compile_one_body(
                         for label,j in targets {
                             if label < 0 { continue; }
                             a64_bind(a,label);
-                            let tid = blk_ends.len-1-(m.resume_handlers[ins.pool_start+j].label as i64);
+                            let tid = blk_ends.len-1-(m.resume_handlers[wdec::pool_start(ins)+j].label as i64);
                             if tid != 0 { a64_unwind(a,base+(tid as u32)*8,arities[tid]); }
                             a64_b(a,if blk_loops[tid] { blk_starts[tid] } else { blk_ends[tid] });
                         }
@@ -1557,7 +1557,7 @@ fn a64_compile_one_body(
                     handlers.push(landing);
                     a64_b(a,sl);
                     a64_bind(a,landing);
-                    for c in m.catches[ins.pool_start..ins.pool_start+wdec::pool_len(ins)] {
+                    for c in m.catches[wdec::pool_start(ins)..wdec::pool_start(ins)+wdec::pool_len(ins)] {
                         let miss = a64_new_label(a);
                         if store {
                             a64_ldr64_uoff(a,9,28,144);
@@ -1648,7 +1648,7 @@ fn a64_compile_one_body(
                             a64_cmp(a,0,1,1,skip);
                         }
                     }
-                    let depth = if k < n { m.u32_pool[ins.pool_start+k] } else { ins.b };
+                    let depth = if k < n { m.u32_pool[wdec::pool_start(ins)+k] } else { ins.b };
                     let tid = blk_ends.len-1-(depth as i64);
                     if need_blk_slots && tid != 0 { a64_unwind(a,base+(tid as u32)*8,arities[tid]); }
                     a64_b(a,if blk_loops[tid] { blk_starts[tid] } else { blk_ends[tid] });
@@ -1712,7 +1712,7 @@ fn a64_compile_one_body(
             } else if op == 0x1B || op == 0x1C {
                 a64_pop_x22(a,2);
                 a64_subs_rr(a,false,31,2,31);
-                let vector = ins.aux == 1 || (op == 0x1C && m.val_types[ins.pool_start].kind == wtype::ValKind.V128);
+                let vector = ins.aux == 1 || (op == 0x1C && m.val_types[wdec::pool_start(ins)].kind == wtype::ValKind.V128);
                 a64_pop_x22(a,1);
                 if vector { a64_pop_x22(a,4); }
                 a64_pop_x22(a,0);

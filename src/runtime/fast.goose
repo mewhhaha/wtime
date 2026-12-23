@@ -747,7 +747,7 @@ fn fast_lower(eng: Engine&, me: ModuleEntry, g_bi: i64, total_locs: i64, params:
                 }
                 eng.fast_code.push(fpack(FOP_BR_TABLE,selector,src,0,count));
                 for k in 0..count+1 {
-                    let depth = if k == count { ins.b } else { eng.pool.u32_pool[ins.pool_start+k] };
+                    let depth = if k == count { ins.b } else { eng.pool.u32_pool[wdec::pool_start(ins)+k] };
                     let dst = fast_label_reg(blocks[cur_b-depth]);
                     fast_edge(eng,blocks[cur_b-depth],FOP_BR,dst);
                 }
