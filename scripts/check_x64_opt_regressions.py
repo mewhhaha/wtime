@@ -1044,6 +1044,34 @@ def check_stack_params(aot: str, conf: str, tmp: Path) -> None:
         run([str(exe)])
 
 
+def check_vector_args(aot: str, conf: str, tmp: Path) -> None:
+    """More vector and float arguments than there are scratch registers keep their values."""
+    exe = tmp / "vector_args"
+    kinds = {
+        "v128": (lambda k: f"(v128.const i32x4 {k} {k} {k} {k})", lambda k, get: f"(i32x4.extract_lane 0 {get})"),
+        "f64": (lambda k: f"(f64.add (local.get 0) (f64.const {k}))", lambda k, get: f"(i32.trunc_f64_s {get})"),
+        "f32": (lambda k: f"(f32.add (f32.demote_f64 (local.get 0)) (f32.const {k}))",
+                lambda k, get: f"(i32.trunc_f32_s {get})"),
+    }
+    for types in ("v128 v128 f64 f64 v128", "v128 f64 v128 f32 v128 f64", "f64 f64 f64 f64 v128 v128 v128",
+                  "v128 v128 v128 v128 f64 f32"):
+        types = types.split()
+        args = " ".join(kinds[t][0](k + 1) for k, t in enumerate(types))
+        same = " ".join(f"(if (i32.ne {kinds[t][1](k, f'(local.get {k})')} (i32.const {k + 1})) (then unreachable))"
+                        for k, t in enumerate(types))
+        wasm = encode(conf, tmp, "vector_args", f"""(module (type $t (func (param {" ".join(types)}) (result i32)))
+            (table 1 funcref) (elem (i32.const 0) func $callee)
+            (func $callee (type $t) {same} (i32.const 1))
+            (func $direct (param f64) (result i32) (call $callee {args}))
+            (func $indirect (param f64) (result i32) (call_indirect (type $t) {args} (i32.const 0)))
+            (func (export "_start")
+              (if (i32.ne (i32.add (call $direct (f64.const 0)) (call $indirect (f64.const 0))) (i32.const 2))
+                (then unreachable))))""")
+        for flags in ([], ["--opt-size"], ["--baseline"]):
+            run([aot, str(wasm), "--backend", "x64", *flags, "-o", str(exe)])
+            run([str(exe)])
+
+
 def check_float_select(aot: str, conf: str, tmp: Path) -> None:
     funcs, checks = [], []
     for width, fmt, bits in (
@@ -3336,6 +3364,7 @@ def main() -> int:
         check_stdin_sizes(aot, conf, tmp)
         check_many_locals(aot, conf, tmp)
         check_stack_params(aot, conf, tmp)
+        check_vector_args(aot, conf, tmp)
         check_float_select(aot, conf, tmp)
         check_loop_pins(aot, conf, tmp)
         check_simd_constants(aot, conf, tmp)
@@ -3357,7 +3386,7 @@ def main() -> int:
         check_byte_filter_fused(aot, conf, cli, tmp)
         check_gemm_and_heap(aot, conf, cli, tmp)
         check_ecs_and_dce_and_compress(aot, conf, cli, tmp)
-    print("x64 opt regressions passed (scalar_trunc, crc32_avx2_leaf_traps, memory64_probe_r14, min_len_ror, copy_root_dom_cmp, bb_only_self_assign, ubound_sib_movzx_vpair, scalar_fp, sse2_fill, baseline_vreg, named calls, shared lookups, backward copies, compact initializers, switches, byte_hash, word_hash, fused_filter, gemm, heapsort, ecs, dce, compressed_elf)")
+    print("x64 opt regressions passed (scalar_trunc, stdin sizes, many locals, stack params, vector args, crc32_avx2_leaf_traps, memory64_probe_r14, min_len_ror, copy_root_dom_cmp, bb_only_self_assign, ubound_sib_movzx_vpair, scalar_fp, sse2_fill, baseline_vreg, named calls, shared lookups, backward copies, compact initializers, switches, byte_hash, word_hash, fused_filter, gemm, heapsort, ecs, dce, compressed_elf)")
     return 0
 
 

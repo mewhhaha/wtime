@@ -21,6 +21,11 @@ All notable changes to `wtime` are documented in this file.
 - Leave arguments that arrive on the stack where they are instead of copying
   each one into the frame of an x64 function.
 
+### Fixed
+
+- Keep all arguments of an x64 call that passes more vectors and floats than
+  there are scratch registers. A later argument could overwrite an earlier one.
+
 ## [0.18.40] - 2026-12-23
 
 ### Changed

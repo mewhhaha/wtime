@@ -6800,7 +6800,15 @@ fn vs_alloc_xmm(a: X64Asm&, vs: X64VState&, offsets: const i32[:], avoid_mask: u
     if spill_idx < 0 { spill_idx = vs.stack.len - 1; }
     vs_spill_prefix(a, vs, offsets, spill_idx + 1);
     let f2 = vs_find_free_xmm(vs, avoid_mask);
-    let x = (if f2 >= 0 { f2 } else { 0 }) as! u8;
+    var x = (if f2 >= 0 { f2 } else { 0 }) as! u8;
+    if f2 < 0 {
+        // Call arguments can hold every scratch register without being on the
+        // virtual stack. Take a register that no local is pinned to.
+        let busy = vs.xmm_live_mask | vs.xmm_pinned_mask | avoid_mask;
+        for r in VS_XMM_PIN {
+            if (busy & vs_reg_bit(r)) == 0 { x = r; break; }
+        }
+    }
     vs.xmm_live_mask |= vs_reg_bit(x);
     return x;
 }
