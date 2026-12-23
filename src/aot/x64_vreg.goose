@@ -3348,6 +3348,18 @@ fn vs_clobbers(ins: const wdec::Instruction&, imports: u32, callee_saved: bool, 
         || (op >= 0x8D && op <= 0x90) || (op >= 0x9B && op <= 0x9E);
 }
 
+// The dataflow over at most this many locals needs one word per block.
+const BLOCK_LOCALS_ABOVE: i64 = 64;
+const FLOW_LOCALS: i64 = 4096;
+
+// What the backward scan of vs_live_blocks knows about one local.
+struct BlockLocal {
+    run: i32 = 0,        // the straight run of code with every access so far, or -1
+    vol: i32 = 0,        // volatile clobbers counted at the last access seen
+    r10: i32 = 0,
+    live: bool = false,  // read before the next write
+}
+
 root struct VsInitScratch {
     is_float_loc: bool[>..] = [],
     weights: i64[>..] = [],
@@ -3386,6 +3398,7 @@ root struct VsInitScratch {
     gp_r10_crosses: bool[>..] = [],
     u_slot: i32[>..] = [],
     u_list: u32[>..] = [],
+    block_locals: BlockLocal[>..] = [],
     loop_live_u: u64[>..] = [],
     loop_live1: u64[>..] = [],
     tc_u: u64[>..] = [],
@@ -3449,6 +3462,7 @@ fn vs_scratch_clear(sc: VsInitScratch&) {
     sc.gp_r10_crosses.clear();
     sc.u_slot.clear();
     sc.u_list.clear();
+    sc.block_locals.clear();
     sc.loop_live_u.clear();
     sc.loop_live1.clear();
     sc.tc_u.clear();
@@ -3543,13 +3557,13 @@ fn vs_clobbers_vol(ins: const wdec::Instruction&, isa: i32) -> bool {
         || op == 0x3F || op == 0x40 || op == 0x25 || op == 0x26
         || op == 0xB5 || op == 0xBA
         || op == 0x96 || op == 0x97 || op == 0xA4 || op == 0xA5
-        || (op >= 0xA8 && op <= 0xB1)
+        || op == 0xAF || op == 0xB1
         || (isa < 2 && ((op >= 0x8D && op <= 0x90) || (op >= 0x9B && op <= 0x9E)))
         || ((ins.imm_kind == wdec::IMM_MEMARG || ins.imm_kind == wdec::IMM_MEMLANE) && ins.b != 0) {
         return true;
     }
     if op >= 0xFA00 {
-        if op >= 0xFC00 && op <= 0xFC03 { return false; }
+        if op >= 0xFC00 && op <= 0xFC06 && op != 0xFC05 { return false; }
         return true;
     }
     return false;
@@ -3584,6 +3598,101 @@ fn vs_clobbers_r10_rsi(ins: const wdec::Instruction&, isa: i32) -> bool {
     if op == 0xFC0A && ins.a == 0 && ins.b == 0 { return false; }
     if op == 0xFC0B && ins.a == 0 { return false; }
     return vs_clobbers_vol(ins, isa);
+}
+
+// Give locals that live inside one straight run of code their exact liveness.
+// They need no bit in the dataflow below, whose cost grows with the number of
+// locals and whose size is limited. Traps that never return do not end a run
+// unless their arm reads or writes a local.
+fn vs_live_blocks(vs: X64VState&, sc: VsInitScratch&, m: const wdec::Module&, body: wdec::FunctionBodyRec,
+    total_locs: i64, nparams: i64, offsets: const i32[:], need_gp_vol: bool, has_multi_mem: bool, isa: i32) {
+    let insns = m.insns[..];
+    let first = body.insns_start;
+    let body_end = first + body.insns_len;
+    let last = if body.insns_len > 0 && insns[body_end - 1].opcode == 0x0B { body_end - 2 } else { body_end - 1 };
+    sc.block_locals.resize(total_locs, BlockLocal { run: -1, .. });
+    for l in sc.u_list {
+        if (l as i64) >= nparams { sc.block_locals[l].run = 0; }
+    }
+    let has_pre_flags = vs.insn_liveness.len > 0;
+    vs.insn_liveness.resize(body.insns_len, 0);
+    // The first scan finds the locals, the second writes their flags.
+    for pass in 0..2 {
+        var run: i32 = 1;
+        var vol: i32 = 0;
+        var r10: i32 = 0;
+        var ec = sc.end_kinds.len;
+        var ip = last;
+        while ip >= first {
+            let op = insns[ip].opcode;
+            if op >= 0x20 && op <= 0x22 {
+                let rel = ip - first;
+                let idx = insns[ip].a as i64;
+                if idx < total_locs && sc.block_locals[idx].run >= 0
+                    && (!has_pre_flags || (vs.insn_liveness[rel] & (IL_NOOP_GLOBAL | IL_BLOCK_RES)) == 0) {
+                    let l = &sc.block_locals[idx];
+                    if pass == 0 {
+                        if l.run == 0 {
+                            l.run = run;
+                            l.vol = vol;
+                            l.r10 = r10;
+                        } else if l.run != run {
+                            l.run = -1;
+                        } else {
+                            if l.vol != vol { sc.gp_vol_crosses[idx] = need_gp_vol; }
+                            if l.r10 != r10 { sc.gp_r10_crosses[idx] = need_gp_vol; }
+                        }
+                    } else if op == 0x20 {
+                        vs.insn_liveness[rel] = if l.live { 0 } else { IL_LAST_USE };
+                    } else {
+                        vs.insn_liveness[rel] = if l.live { IL_BB_ONLY } else { IL_DEAD_DEF | IL_BB_ONLY };
+                    }
+                    l.live = op == 0x20;
+                }
+            } else if op < 0x20 {
+                let kind: u8 = if op == 0x0B && ec > 0 { sc.end_kinds[ec - 1] } else { 0 };
+                if op == 0x0B && ec > 0 { ec -= 1; }
+                if kind == 5 {
+                    var start = ip - 1;
+                    var plain = true;
+                    while insns[start].opcode != 0x04 {
+                        let inner = insns[start].opcode;
+                        if inner >= 0x20 && inner <= 0x22 || inner == 0x0B || inner == 0x05 { plain = false; }
+                        start -= 1;
+                    }
+                    if plain { ip = start - 1; continue; }
+                }
+                if op != 0x01 && op != 0x1A && op != 0x1B && op != 0x1C && (op != 0x02 || vs.save_heights) { run += 1; }
+            } else if op == 0xD5 || op == 0xD6 || op == 0xFB18 || op == 0xFB19 || op == 0xFB25 || op == 0xFB26
+                || (vs_op_may_clobber_xmm(op, isa) && vs_clobbers_xmm(insns[ip], isa)) {
+                run += 1;
+            } else if vs_op_may_clobber_vol(op, has_multi_mem) && vs_clobbers_vol(insns[ip], isa) {
+                vol += 1;
+                if vs_clobbers_r10_rsi(insns[ip], isa) { r10 += 1; }
+            }
+            ip -= 1;
+        }
+        if pass == 1 { break; }
+        var left: i64 = 0;
+        for k in 0..sc.u_list.len {
+            let i = sc.u_list[k];
+            let l = &sc.block_locals[i];
+            if l.run > 0 && !l.live {
+                vs.local_needs_zero[i] = false;
+                if vs_is_v128_local(offsets, i) { vs.v_bb_only[i] = true; }
+            } else {
+                if (i as i64) >= nparams {
+                    sc.gp_vol_crosses[i] = false;
+                    sc.gp_r10_crosses[i] = false;
+                }
+                l.run = -1;
+                sc.u_list[left] = i;
+                left += 1;
+            }
+            l.live = false;
+        }
+        sc.u_list.resize(left, 0);
+    }
 }
 
 // Specialized 2-word (65..128 locals) scalar-register backward liveness pass.
@@ -4926,12 +5035,15 @@ fn vs_init<ReserveXmm>(
                 sc.u_list.push(i as u32);
             }
         }
-        // Cap tracked locals at 256 (nw <= 4) on giant functions; omitted cold locals keep
+        if sc.u_list.len > BLOCK_LOCALS_ABOVE {
+            vs_live_blocks(vs, sc, m, body, total_locs, nparams, offsets, need_gp_vol, has_multi_mem, isa);
+        }
+        // Cap the tracked locals of giant functions; omitted cold locals keep
         // conservative defaults (needs_zero unchanged, crosses=true, insn_liveness=0).
         let has_xmm_clob = xmm_clobber_weight > 0;
-        if sc.u_list.len > 256 {
+        if sc.u_list.len > FLOW_LOCALS {
             vs_sort_sc_cands(sc, 0);
-            for k in 256..sc.u_list.len {
+            for k in FLOW_LOCALS..sc.u_list.len {
                 let ci = sc.u_list[k] as i64;
                 if has_xmm_clob { sc.v_crosses[ci] = true; }
                 if need_gp_vol {
@@ -4939,7 +5051,7 @@ fn vs_init<ReserveXmm>(
                     sc.gp_r10_crosses[ci] = true;
                 }
             }
-            sc.u_list.resize(256, 0);
+            sc.u_list.resize(FLOW_LOCALS, 0);
         }
         for k in 0..sc.u_list.len {
             sc.u_slot[sc.u_list[k]] = k as! i32;
@@ -5287,19 +5399,19 @@ fn vs_init<ReserveXmm>(
             let nw = (nu + 63) >> 6;
             var loop_live_in: u64[>..] = [];
             loop_live_in.resize(nloops * nw, 0);
-            var v_crosses_w: u64[4] = [0, 0, 0, 0];
-            var gp_vol_crosses_w: u64[4] = [0, 0, 0, 0];
-            var gp_r10_crosses_w: u64[4] = [0, 0, 0, 0];
-            var v_cf_live_w: u64[4] = [0, 0, 0, 0];
-            var live_w: u64[4] = [0, 0, 0, 0];
-            var cf_live_w: u64[4] = [0, 0, 0, 0];
-            var tmp_w: u64[4] = [0, 0, 0, 0];
-            var ol_live_w: u64[4] = [0, 0, 0, 0];
-            var ol_cf_live_w: u64[4] = [0, 0, 0, 0];
-            var ol_vcross_w: u64[4] = [0, 0, 0, 0];
-            var ol_gvol_w: u64[4] = [0, 0, 0, 0];
-            var ol_gr10_w: u64[4] = [0, 0, 0, 0];
-            var ol_vcfl_w: u64[4] = [0, 0, 0, 0];
+            var v_crosses_w: u64[>..] = []; v_crosses_w.resize(nw, 0);
+            var gp_vol_crosses_w: u64[>..] = []; gp_vol_crosses_w.resize(nw, 0);
+            var gp_r10_crosses_w: u64[>..] = []; gp_r10_crosses_w.resize(nw, 0);
+            var v_cf_live_w: u64[>..] = []; v_cf_live_w.resize(nw, 0);
+            var live_w: u64[>..] = []; live_w.resize(nw, 0);
+            var cf_live_w: u64[>..] = []; cf_live_w.resize(nw, 0);
+            var tmp_w: u64[>..] = []; tmp_w.resize(nw, 0);
+            var ol_live_w: u64[>..] = []; ol_live_w.resize(nw, 0);
+            var ol_cf_live_w: u64[>..] = []; ol_cf_live_w.resize(nw, 0);
+            var ol_vcross_w: u64[>..] = []; ol_vcross_w.resize(nw, 0);
+            var ol_gvol_w: u64[>..] = []; ol_gvol_w.resize(nw, 0);
+            var ol_gr10_w: u64[>..] = []; ol_gr10_w.resize(nw, 0);
+            var ol_vcfl_w: u64[>..] = []; ol_vcfl_w.resize(nw, 0);
             var tc_w: u64[>..] = [];
             var b_exit: u64[>..] = [];
             var b_cf_exit: u64[>..] = [];
@@ -6698,7 +6810,15 @@ fn vs_alloc_xmm(a: X64Asm&, vs: X64VState&, offsets: const i32[:], avoid_mask: u
     if spill_idx < 0 { spill_idx = vs.stack.len - 1; }
     vs_spill_prefix(a, vs, offsets, spill_idx + 1);
     let f2 = vs_find_free_xmm(vs, avoid_mask);
-    let x = (if f2 >= 0 { f2 } else { 0 }) as! u8;
+    var x = (if f2 >= 0 { f2 } else { 0 }) as! u8;
+    if f2 < 0 {
+        // Call arguments can hold every scratch register without being on the
+        // virtual stack. Take a register that no local is pinned to.
+        let busy = vs.xmm_live_mask | vs.xmm_pinned_mask | avoid_mask;
+        for r in VS_XMM_PIN {
+            if (busy & vs_reg_bit(r)) == 0 { x = r; break; }
+        }
+    }
     vs.xmm_live_mask |= vs_reg_bit(x);
     return x;
 }
@@ -11825,6 +11945,39 @@ fn vs_step_float(
         return true, ip + 1;
     }
 
+    // i64.trunc[_sat]_f32/f64_s. An invalid input converts to MIN, the only
+    // result for which subtracting one overflows.
+    if op == 0xAE || op == 0xB0 || op == 0xFC04 || op == 0xFC06 {
+        let sat = op >= 0xFC00;
+        let is_f64 = op == 0xB0 || op == 0xFC06;
+        let v = vs_pop_float_raw(a, vs, offsets, is_f64);
+        let fx = vs_fval_to_xmm_rw(a, vs, offsets, v, is_f64);
+        let dst = vs_alloc_reg(a, vs, offsets);
+        let done = x64_new_label(a);
+        x64_cvttfp2si(a, true, is_f64, dst, fx);
+        x64_cmp_ri(a, true, dst, 1);
+        x64_jcc(a, CC_NO, done);
+        if !is_f64 { x64_sse_op(a, 0xF3, 0x5A, fx, fx); }
+        let limit = x64_add_u64_rodata(a, 0xc3e0000000000000); // -2^63
+        x64_sse_rip(a, 0x2E, fx, limit);
+        if !sat {
+            x64_jcc(a, CC_P, ctx.traps.invalid_conversion);
+            x64_jcc(a, CC_NE, ctx.traps.overflow);
+        } else {
+            let l_nan = x64_new_label(a);
+            x64_jcc(a, CC_P, l_nan);
+            x64_jcc(a, CC_BE, done);
+            x64_mov_ri64(a, dst, 0x7fffffffffffffff);
+            x64_jmp(a, done);
+            x64_bind(a, l_nan);
+            x64_xor_rr(a, false, dst, dst);
+        }
+        x64_bind(a, done);
+        vs_free_xmm(vs, fx);
+        vs.stack.push(VVal { kind: VK_REG, reg: dst, is64: true, .. });
+        return true, ip + 1;
+    }
+
     // Native XMM scalar float unary abs/neg (0x8B, 0x8C, 0x99, 0x9A) and sqrt (0x91, 0x9F)
     if op == 0x8B || op == 0x8C || op == 0x91 || op == 0x99 || op == 0x9A || op == 0x9F {
         let wide = op >= 0x99;
@@ -16394,7 +16547,7 @@ fn vs_step(
         if op == 0xFC0A || op == 0xFC0B {
             return vs_step_bulk(a, vs, m, ip, ctx, cold_stubs);
         }
-        if op >= 0xFC00 && op <= 0xFC03 {
+        if op >= 0xFC00 && op <= 0xFC06 && op != 0xFC05 {
             return vs_step_float(a, vs, m, ip, blocks, ctx, cold_stubs);
         }
         return vs_step_simd(a, vs, m, ip, blocks, ctx);
@@ -16636,7 +16789,7 @@ fn vs_step_fast_run(
             if op == 0xFC0A || op == 0xFC0B {
                 let h, nip = vs_step_bulk(a, vs, m, ip, ctx, cold_stubs);
                 handled = h; next_ip = nip;
-            } else if op >= 0xFC00 && op <= 0xFC03 {
+            } else if op >= 0xFC00 && op <= 0xFC06 && op != 0xFC05 {
                 let h, nip = vs_step_float(a, vs, m, ip, blocks, ctx, cold_stubs);
                 handled = h; next_ip = nip;
             } else {
