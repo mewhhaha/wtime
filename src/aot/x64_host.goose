@@ -16,7 +16,7 @@ let DIR_COUNT: i32 = 112;
 let FILE_WRITTEN: i32 = 928;
 let THREAD_CONTROL: i32 = 936;
 let OWNER_CONTROL: i32 = 944; // joined transfer of a trusted command stack
-let FORK_ALLOWED: i32 = 952;
+let FORK_STATE: i32 = 952; // see support/snapshot.goose
 let ROOT_GRANT: i32 = 984; // see support/process.goose
 let DIR_FDS: i32 = 128; // 32 pinned directory descriptors
 let ENV_COUNT: i32 = 384;
@@ -168,7 +168,7 @@ fn host_options(a: X64Asm&) {
     x64_mov_mr(a, true, R15, FILE_WRITTEN, RAX);
     x64_mov_mr(a, true, R15, ENV_COUNT, RAX);
     x64_mov_mr(a, true, R15, PROGRAM, RAX);
-    x64_mov_mr(a, true, R15, FORK_ALLOWED, RAX);
+    x64_mov_mr(a, true, R15, FORK_STATE, RAX);
     x64_mov_mr(a, true, R15, ROOT_GRANT, RAX);
     x64_mov_rr(a, true, RAX, R8);
     x64_shift_imm(a, true, 4, RAX, 3);
@@ -255,7 +255,7 @@ fn host_options(a: X64Asm&) {
     x64_mov_rm(a, true, RSI, R9, -8);
     host_option(a, "--allow-fork", owned);
     x64_mov_ri32(a, RAX, 1);
-    x64_mov_mr(a, true, R15, FORK_ALLOWED, RAX);
+    x64_mov_mr(a, true, R15, FORK_STATE, RAX);
     x64_jmp(a, next);
     // The launcher owns these limits. Consume their arguments so later
     // host options are still applied before the guest argument boundary.
@@ -342,7 +342,7 @@ fn host_cli_options(a: X64Asm&, allow_env: bool = false) {
     x64_mov_mr(a, true, R15, FILE_WRITTEN, RAX);
     x64_mov_mr(a, true, R15, ENV_COUNT, RAX);
     x64_mov_mr(a, true, R15, PROGRAM, RAX);
-    x64_mov_mr(a, true, R15, FORK_ALLOWED, RAX);
+    x64_mov_mr(a, true, R15, FORK_STATE, RAX);
     x64_mov_mr(a, true, R15, ROOT_GRANT, RAX);
     x64_mov_rr(a, true, RAX, R8);
     x64_shift_imm(a, true, 4, RAX, 3);

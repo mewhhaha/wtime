@@ -9,7 +9,9 @@ extern fn guest_globals_size() -> i64;
 extern fn guest_region_meta() -> i64; // guest offset of goosew's region table, or -1
 extern fn guest_region_count() -> i64;
 extern fn snapshot_slot() -> i64; // address of the image descriptor in .rodata
-extern fn fork_allowed() -> i64;
+extern fn fork_state() -> i64; // address of a word, see child_entry()
+extern fn output_left() -> i64; // bytes that --output-limit still permits
+extern fn send_buffer(fd: i64, buf: i64, size: i64) -> i64; // a socket write without SIGPIPE
 extern fn sys_map(addr: i64, size: i64, prot: i64, flags: i64, fd: i64, offset: i64) -> i64;
 extern fn store_protect(addr: i64, size: i64, prot: i64) -> i64;
 extern fn sys_sendfile(to: i64, from: i64, offset: i64, size: i64) -> i64;
@@ -141,6 +143,7 @@ fn write_image(fd: i64, table: i64, capacity: i64) -> bool {
     let exe = if buffer_get(slot) != 0 { buffer_get(slot) } else { stat[6] };
     let start = (exe + PAGE - 1) & -PAGE;
     let header = (IMAGE_WORDS * 8 + globals + count * 16 + PAGE - 1) & -PAGE;
+    if start + header + total > output_left() { let _ = sys_close(source); return false; }
     charge_output(start + header + total);
     var copied: i64 = 0;
     while copied < exe {
@@ -174,10 +177,15 @@ fn write_image(fd: i64, table: i64, capacity: i64) -> bool {
 
 // Writes an executable that starts from the current memory and globals by
 // calling the wt_resume export. Returns 1, or 0 if the file could not be written.
+// An older file of that name stays until the new one is complete.
 export fn wt_snapshot(ptr: i64, len: i64) -> i32 {
     guest_check(ptr, len);
-    let fd = open_path(ptr, len, false, 0xa0241, 493);
-    if fd < 0 { return 0; }
+    var name: u8[256] = [0; 256];
+    var tmp: u8[256] = [0; 256];
+    let dir = parent_fd(ptr, len, false, name);
+    if dir < 0 { return 0; }
+    let fd = create_beside(dir, name, tmp, 493);
+    if fd < 0 { let _ = sys_close(dir); return 0; }
     // The run table can need twice MAX_RUNS entries while it is sorted.
     let capacity = (IMAGE_WORDS * 8 + guest_globals_size() + MAX_RUNS * 32 + PAGE - 1) & -PAGE;
     let table = alloc_buffer(capacity);
@@ -186,7 +194,11 @@ export fn wt_snapshot(ptr: i64, len: i64) -> i32 {
         ok = write_image(fd, table, capacity);
         let _ = free_buffer(table, capacity);
     }
-    return if sys_close(fd) == 0 && ok { 1 } else { 0 };
+    if sys_close(fd) != 0 { ok = false; }
+    if ok { ok = sys_renameat(dir, tmp, dir, name) == 0; }
+    if !ok { let _ = sys_unlinkat(dir, tmp, 0); }
+    let _ = sys_close(dir);
+    return if ok { 1 } else { 0 };
 }
 
 // Startup of an executable with an image. Memory is reserved but empty.
@@ -238,12 +250,38 @@ export fn snapshot_restore() {
     let _ = sys_close(fd);
 }
 
+// Memory of this module does not survive a call. The word at fork_state() is 0
+// without --allow-fork, 1 before the first fork, and then the address of a
+// table: whether this process is a child, and for each handle the child that
+// was not waited for, as pid << 24 | descriptor, or 0. A program can therefore
+// not name other processes and descriptors.
+let MAX_CHILDREN: i64 = 64;
+
+fn child_entry(handle: i64) -> i64 { return buffer_get(fork_state()) + handle * 8; }
+
+// The descriptor for a handle, or -1.
+fn fork_fd(handle: i64) -> i64 {
+    if buffer_get(fork_state()) < 2 || handle < 0 || handle > MAX_CHILDREN { return -1; }
+    let entry = buffer_get(child_entry(handle));
+    if entry == 0 { return -1; }
+    return if handle == 0 { 0 } else { entry & 0xffffff };
+}
+
 // Returns 0 in a new child process and a handle for the child in the parent,
-// or a negative number without --allow-fork or when the system refuses. The
+// or a negative number without --allow-fork, when the system refuses or while
+// there are MAX_CHILDREN. The
 // two are connected by a socket: handle 0 is the parent, and replaces the
 // child's standard input. They share standard output and file grants.
 export fn wt_fork() -> i64 {
-    if fork_allowed() == 0 { return -1; }
+    if buffer_get(fork_state()) == 0 { return -1; }
+    if buffer_get(fork_state()) == 1 {
+        let table = alloc_buffer(PAGE); // cleared
+        if table <= 0 { return -1; }
+        buffer_set(fork_state(), table);
+    }
+    var handle: i64 = 1;
+    while handle <= MAX_CHILDREN && buffer_get(child_entry(handle)) != 0 { handle += 1; }
+    if handle > MAX_CHILDREN { return -1; }
     var pair: u8[8] = [0; 8];
     if sys_socketpair(1, 0x80001, 0, pair) != 0 { return -1; }
     let ours = (pair[0] as i64) | ((pair[1] as i64) << 8) | ((pair[2] as i64) << 16);
@@ -257,30 +295,47 @@ export fn wt_fork() -> i64 {
         if sys_dup3(theirs, 0, 0) != 0 { host_fail(); }
         let _ = sys_close(ours);
         let _ = sys_close(theirs);
+        // A copy of the parent's side would keep an older child's connection open.
+        for i in 1..MAX_CHILDREN + 1 {
+            let entry = child_entry(i);
+            if buffer_get(entry) != 0 { let _ = sys_close(buffer_get(entry) & 0xffffff); }
+            buffer_set(entry, 0);
+        }
+        buffer_set(child_entry(0), 1);
         return 0;
     }
     let _ = sys_close(theirs);
     if pid < 0 { let _ = sys_close(ours); return -1; }
-    return (pid << 24) | ours;
+    buffer_set(child_entry(handle), (pid << 24) | ours);
+    return handle;
 }
 
 // Writes all the bytes to a child, or to the parent for handle 0.
 export fn wt_fork_send(handle: i64, ptr: i64, len: i64) -> i32 {
     guest_check(ptr, len);
-    if handle < 0 || fork_allowed() == 0 { return 0; }
-    return if write_buffers(handle & 0xffffff, store_address(ptr), len) { 1 } else { 0 };
+    let fd = fork_fd(handle);
+    if fd < 0 { return 0; }
+    var pos: i64 = 0;
+    while pos < len {
+        let n = send_buffer(fd, store_address(ptr) + pos, len - pos);
+        if n == -4 { continue; }
+        if n <= 0 { return 0; }
+        pos += n;
+    }
+    return 1;
 }
 
 // Appends exactly size bytes from the other side to a Goose array. Returns
 // 0 without appending when the other side ends first.
 export fn wt_fork_receive(handle: i64, control: i64, size: i64) -> i32 {
-    if handle < 0 || size < 0 || size > output_limit() || fork_allowed() == 0 { return 0; }
+    let fd = fork_fd(handle);
+    if fd < 0 || size < 0 || size > output_limit() { return 0; }
     if size == 0 { append_buffer(control, 0, 0); return 1; }
     let buf = alloc_buffer(size);
     if buf <= 0 { return 0; }
     var pos: i64 = 0;
     while pos < size {
-        let n = read_buffer(handle & 0xffffff, buf + pos, size - pos);
+        let n = read_buffer(fd, buf + pos, size - pos);
         if n == -4 { continue; }
         if n <= 0 { break; }
         pos += n;
@@ -293,11 +348,14 @@ export fn wt_fork_receive(handle: i64, control: i64, size: i64) -> i32 {
 // Closes the connection and waits for a child to end. Returns its exit code,
 // 256 plus the signal that ended it, or -1 for a bad handle.
 export fn wt_fork_wait(handle: i64) -> i64 {
-    if handle <= 0 || fork_allowed() == 0 { return -1; }
-    let _ = sys_close(handle & 0xffffff);
+    let fd = fork_fd(handle);
+    if fd < 0 || handle == 0 { return -1; }
+    let _ = sys_close(fd);
+    let pid = buffer_get(child_entry(handle)) >> 24;
+    buffer_set(child_entry(handle), 0);
     var status: u8[8] = [0; 8];
     while true {
-        let rc = sys_wait4(handle >> 24, status, 0, 0);
+        let rc = sys_wait4(pid, status, 0, 0);
         if rc == -4 { continue; }
         if rc < 0 { return -1; }
         break;

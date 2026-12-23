@@ -4174,7 +4174,7 @@ fn x64_install_guard_sigsegv(a: X64Asm&, bounds_trap: i64, guard_window: u64 = 0
 
 // Find what an importer of env::wt_snapshot needs, and refuse state that an
 // image does not hold: reference values, other memories and the Wasm heap.
-fn x64_plan_snapshot(a: X64Asm&, m: const wdec::Module&) -> wtype::Error {
+fn x64_plan_snapshot(a: X64Asm&, m: const wdec::Module&, profiling: bool) -> wtype::Error {
     var used = false;
     for imp in m.imports {
         if wdec::mod_slice(m, imp.module_span) == "env" && wdec::mod_slice(m, imp.name_span) == "wt_snapshot" { used = true; }
@@ -4196,6 +4196,7 @@ fn x64_plan_snapshot(a: X64Asm&, m: const wdec::Module&) -> wtype::Error {
     if a.snapshot_resume < 0 {
         return wtype::err_new(wtype::ErrorKind.Link, "wt_snapshot needs an exported function wt_resume without parameters and results");
     }
+    if profiling { return wtype::err_new(wtype::ErrorKind.Link, "wt_snapshot does not support --pgo-gen"); }
     if m.memories.len != 1 || m.imported_memories != 0 || a.native_gc || a.exceptions || a.platform_call >= 0 ||
         x64_module_has_gc(m) {
         return wtype::err_new(wtype::ErrorKind.Link, "wt_snapshot supports one memory and no exceptions or garbage collection");
@@ -5252,7 +5253,7 @@ fn compile_x64_emit_all(
     if x64_stack_mib > 0 {
         // Run the guest on a stack of its own. The context stays on the system's stack.
         x64_xor_rr(a, false, RDI, RDI);
-        x64_mov_ri64(a, RSI, (x64_stack_mib as u64) << 20);
+        x64_mov_ri64(a, RSI, ((x64_stack_mib as u64) + 1) << 20);
         x64_mov_ri32(a, RDX, 3);
         x64_mov_ri32(a, R10, 0x24022); // private, anonymous, no reserve, stack
         x64_mov_ri64(a, R8, 0xffffffffffffffff);
@@ -5261,8 +5262,16 @@ fn compile_x64_emit_all(
         x64_syscall(a);
         x64_cmp_ri(a, true, RAX, 0);
         x64_jcc(a, CC_L, trap_lbl);
-        x64_mov_ri64(a, RSP, (x64_stack_mib as u64) << 20);
+        x64_mov_ri64(a, RSP, ((x64_stack_mib as u64) + 1) << 20);
         x64_add_rr(a, true, RSP, RAX);
+        // The lowest MiB stays inaccessible, or an overflow could reach a mapping below.
+        x64_mov_rr(a, true, RDI, RAX);
+        x64_mov_ri32(a, RSI, 1 << 20);
+        x64_xor_rr(a, false, RDX, RDX);
+        x64_mov_ri32(a, RAX, 10); // mprotect
+        x64_syscall(a);
+        x64_test_rr(a, true, RAX, RAX);
+        x64_jcc(a, CC_NE, trap_lbl);
     }
     if a.snapshot_restore >= 0 {
         // An image replaces everything that initialization and _start up to
@@ -5638,7 +5647,8 @@ fn compile_x64_with_labels<Bind>(
                 has_process_lib = true;
                 var os = SupportCode {};
                 if !cdylib {
-                    let es = x64_plan_snapshot(a, m);
+                    let profile = pgo;
+                    let es = x64_plan_snapshot(a, m, profile && profile.path.len != 0);
                     if !wtype::err_is_ok(es) { return es; }
                 }
                 let e = x64_link_support(a, process_lib, traps, exit_lbl, os, true, m, func_lbls, wrappers,thread,!cdylib);

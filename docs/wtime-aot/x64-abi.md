@@ -381,7 +381,9 @@ them.
 current linear memory and mutable globals. Use it to move work that every
 run repeats into the build. The module must export a function `wt_resume`
 without parameters and results: the new executable calls it instead of
-`_start`. The result is 1, or 0 when the file could not be written.
+`_start`. The result is 1, or 0 when the file could not be written or is
+larger than what `--output-limit` still permits (256 MiB by default). An older
+file of that name stays until the new one is complete.
 
 - The file is a copy of the running executable followed by the memory pages
   that are not zero. At startup short runs of pages are read, and longer runs
@@ -390,23 +392,26 @@ without parameters and results: the new executable calls it instead of
 - Stack contents, tables, open files, output that was not flushed, arguments
   and grants are not part of the image. The new executable reads its own
   arguments and flags. Flush the output before the call.
-- Modules with more than one memory, and `--compress`, are not supported.
+- Modules with more than one memory, `--compress` and `--pgo-gen` are not
+  supported.
 - For Goose's sparse memory64 layout only the used part of each region is
   scanned. Other memories are scanned as a whole.
 
 `wt_fork() -> i64` continues the program in a second process that has a
 copy-on-write view of its memory. It returns 0 in the child and a positive
 handle in the parent. It returns a negative number when the program was
-started without `--allow-fork` or the system refuses. The processes share
+started without `--allow-fork`, the system refuses or 64 children were not
+waited for. The processes share
 standard output and the file grants, so flush the output before the call.
 Handle 0 names the parent in the child. The kernel ends a child whose parent
-ends.
+ends. `--output-limit` counts for each process on its own, so give
+`--allow-fork` only to programs that you trust with more.
 
 | Import | Meaning |
 | --- | --- |
-| `wt_fork_send(handle, bytes) -> i32` | Write all the bytes. 1 on success. |
+| `wt_fork_send(handle, bytes) -> i32` | Write all the bytes. 1 on success, 0 when the other side ended. |
 | `wt_fork_receive(handle, out, size) -> i32` | Append exactly `size` bytes to a Goose array. 0 when the other side ended first. |
-| `wt_fork_wait(handle) -> i64` | Wait for a child. Returns its exit code, or 256 plus the signal that ended it. |
+| `wt_fork_wait(handle) -> i64` | Wait for a child. Returns its exit code, or 256 plus the signal that ended it, and frees the handle. |
 
 `wt_stat(path, out) -> i32` stores six `i64` values for a path below a file
 grant: mode, size, modification time and change time in nanoseconds, inode

@@ -124,6 +124,63 @@ def main():
         subprocess.run([aot, wasm, "--backend", "x64", "-o", program, "--native-stack-mib", "2000"], check=True)
         assert run(program, "--allow-files", tmp) == run(image) == []
 
+        # Past the end of that stack is a guard, not the next mapping.
+        wat.write_text(wat.read_text().replace("5000000", "50000000"))
+        subprocess.run([args.wat2wasm, "--enable-memory64", wat, "-o", wasm], check=True)
+        subprocess.run([aot, wasm, "--backend", "x64", "-o", program, "--native-stack-mib", "16"], check=True)
+        assert subprocess.run([program, "--allow-files", tmp], capture_output=True, timeout=30).returncode < 0
+
+        # The first of two children ends when its connection closes, although the second one began later. A send to a
+        # child that has ended fails. Only handles that wt_fork returned reach a descriptor.
+        wat.write_text("""(module
+          (import "env" "wt_fork" (func $fork (result i64)))
+          (import "env" "wt_fork_send" (func $send (param i64 i64 i64) (result i32)))
+          (import "env" "wt_fork_receive" (func $receive (param i64 i64 i64) (result i32)))
+          (import "env" "wt_fork_wait" (func $wait (param i64) (result i64)))
+          (import "goose" "print_i64" (func $digits (param i64)))
+          (import "goose" "write" (func $write (param i64 i64)))
+          (import "goose" "exit" (func $exit (param i32)))
+          (memory i64 1)
+          (data (i64.const 16) "\\n")
+          (func $print (param i64) local.get 0 call $digits i64.const 16 i64.const 1 call $write)
+          (func (export "goose.reserve") (param i64 i64) (result i64) i64.const 512)
+          (func $child (param $code i32) (result i64) (local $h i64)
+            call $fork local.tee $h i64.eqz if
+              i64.const 0 i64.const 0 i64.const 8 call $receive drop local.get $code call $exit end
+            local.get $h)
+          (func (export "_start") (local $a i64) (local $b i64) (local $n i64)
+            i64.const 0 i64.const 16 i64.const 1 call $send i64.extend_i32_u call $print
+            i64.const 1 i64.const 16 i64.const 1 call $send i64.extend_i32_u call $print
+            i64.const 3 call $wait call $print
+            i32.const 7 call $child local.set $a
+            i32.const 8 call $child local.set $b
+            local.get $a call $wait call $print
+            local.get $a call $wait call $print
+            local.get $b i64.const 16 i64.const 8 call $send i64.extend_i32_u call $print
+            local.get $b i64.const 0 i64.const 8 call $receive drop
+            local.get $b i64.const 16 i64.const 8 call $send i64.extend_i32_u call $print
+            local.get $b call $wait call $print
+            loop $more
+              i32.const 9 call $child i64.const 0 i64.gt_s if
+                local.get $n i64.const 1 i64.add local.set $n br $more end
+            end
+            local.get $n call $print))""")
+        subprocess.run([args.wat2wasm, "--enable-memory64", wat, "-o", wasm], check=True)
+        subprocess.run([aot, wasm, "--backend", "x64", "-o", program], check=True)
+        check(run(program, "--allow-fork"), ["0", "0", "-1", "7", "-1", "1", "0", "8", "64"])
+
+        # An image that is too large, or that cannot replace the old one, leaves that one alone.
+        wat.write_text(WAT)
+        subprocess.run([args.wat2wasm, "--enable-memory64", wat, "-o", wasm], check=True)
+        subprocess.run([aot, wasm, "--backend", "x64", "-o", program], check=True)
+        image.write_bytes(b"old")
+        assert run(program, "--allow-files", tmp, "--output-limit", "1000") == ["0"]
+        assert image.read_bytes() == b"old"
+        assert not list(tmp.glob(".goose-tmp-*"))
+        out = subprocess.run([aot, wasm, "--backend", "x64", "-o", program, "--pgo-gen", tmp / "profile"],
+                             capture_output=True, text=True)
+        assert out.returncode and "wt_snapshot" in out.stdout + out.stderr, out
+
         wat.write_text(WAT.replace('"wt_resume"', '"other"'))
         subprocess.run([args.wat2wasm, "--enable-memory64", wat, "-o", wasm], check=True)
         for backend, message in ("x64", "wt_resume"), ("aarch64", "wt_snapshot"):

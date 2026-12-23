@@ -446,14 +446,15 @@ extern fn sys_fchmod(fd: i64, mode: i64) -> i64;
 
 // Zero means the destination was replaced. Preserve errno in the low
 // twelve bits and distinguish create, write and commit for command tools.
-fn atomic_replace(dir: i64, name: u8[256]&, src: i64, size: i64, readonly: bool = false) -> i64 {
-    var tmp: u8[256] = [0; 256];
+// Creates a file with a random name beside another one. Returns its descriptor
+// or a negative error number.
+fn create_beside(dir: i64, name: u8[256]&, tmp: u8[256]&, mode: i64) -> i64 {
     let prefix = ".goose-tmp-";
     let digits = "0123456789abcdef";
     for i in prefix.len { tmp[i] = prefix[i]; }
     var bytes: u8[8] = [0; 8];
     for attempt in 64 {
-        if !random_fill(bytes) { return 5; }
+        if !random_fill(bytes) { return -5; }
         for i in bytes.len {
             tmp[prefix.len + i * 2] = digits[bytes[i] >> 4];
             tmp[prefix.len + i * 2 + 1] = digits[bytes[i] & 15];
@@ -463,27 +464,32 @@ fn atomic_replace(dir: i64, name: u8[256]&, src: i64, size: i64, readonly: bool 
             if tmp[i] != name[i] { same = false; break; }
         }
         if same { continue; }
-        let fd = sys_openat(dir, tmp, 0xa00c1, 384); // exclusive, private, no following symlinks
-        if fd == -17 { continue; }
-        if fd < 0 { return -fd; }
-        var rc = write_all(fd, src, size);
-        if rc == 0 {
-            rc = sys_fsync(fd);
-            while rc == -4 { rc = sys_fsync(fd); }
-            if rc == 0 && readonly { rc = sys_fchmod(fd, 292); }
-        }
-        let closed = sys_close(fd);
-        if rc == 0 { rc = closed; }
-        var stage: i64 = 0x1000;
-        if rc == 0 {
-            stage = 0x2000;
-            rc = sys_renameat(dir, tmp, dir, name);
-            if rc == 0 { return 0; }
-        }
-        let _ = sys_unlinkat(dir, tmp, 0);
-        return stage - rc;
+        let fd = sys_openat(dir, tmp, 0xa00c1, mode); // exclusive, no following symlinks
+        if fd != -17 { return fd; }
     }
-    return 0x3000 + 17; // exhausted exclusive temporary names
+    return -(0x3000 + 17); // exhausted exclusive temporary names
+}
+
+fn atomic_replace(dir: i64, name: u8[256]&, src: i64, size: i64, readonly: bool = false) -> i64 {
+    var tmp: u8[256] = [0; 256];
+    let fd = create_beside(dir, name, tmp, 384); // private
+    if fd < 0 { return -fd; }
+    var rc = write_all(fd, src, size);
+    if rc == 0 {
+        rc = sys_fsync(fd);
+        while rc == -4 { rc = sys_fsync(fd); }
+        if rc == 0 && readonly { rc = sys_fchmod(fd, 292); }
+    }
+    let closed = sys_close(fd);
+    if rc == 0 { rc = closed; }
+    var stage: i64 = 0x1000;
+    if rc == 0 {
+        stage = 0x2000;
+        rc = sys_renameat(dir, tmp, dir, name);
+        if rc == 0 { return 0; }
+    }
+    let _ = sys_unlinkat(dir, tmp, 0);
+    return stage - rc;
 }
 
 export fn gs_os_write_file_atomic(ptr: i64, len: i64, src: i64, size: i64) -> i32 {

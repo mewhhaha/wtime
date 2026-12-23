@@ -474,9 +474,9 @@ fn snapshot_primitive(a: X64Asm&, name: const u8[:], standalone: bool) -> bool {
         x64_mov_rm(a, true, RAX, RSP, 8);
         x64_mov_mr(a, true, R15, SAVED_SIZE, RAX);
         host_return(a, 1, false);
-    } else if name == "guest_pages" || name == "fork_allowed" {
+    } else if name == "guest_pages" || name == "fork_state" {
         x64_mov_rm(a, true, RAX, R15, SAVED_CTX); // the page count is its first word
-        if name == "fork_allowed" { x64_mov_rm(a, true, RAX, RAX, FORK_ALLOWED); }
+        if name == "fork_state" { x64_add_ri(a, true, RAX, FORK_STATE); }
         host_return(a, 0, true);
     } else if name == "guest_region_meta" || name == "guest_region_count" {
         x64_mov_ri64(a, RAX, (if name == "guest_region_meta" { a.region_meta } else { a.region_count }) as u64);
@@ -495,6 +495,23 @@ fn snapshot_primitive(a: X64Asm&, name: const u8[:], standalone: bool) -> bool {
             x64_add_ri(a, true, RAX, ROOT_GRANT);
         } else { x64_xor_rr(a, false, RAX, RAX); }
         host_return(a, 0, true);
+    }
+    else if name == "output_left" {
+        x64_mov_rm(a, true, RDX, R15, SAVED_CTX);
+        x64_mov_rm(a, true, RAX, RDX, OUTPUT_LIMIT);
+        x64_mov_rm(a, true, RCX, RDX, FILE_WRITTEN);
+        x64_sub_rr(a, true, RAX, RCX);
+        host_return(a, 0, true);
+    } else if name == "send_buffer" {
+        x64_mov_rm(a, true, RDI, RSP, 24);
+        x64_mov_rm(a, true, RSI, RSP, 16);
+        x64_mov_rm(a, true, RDX, RSP, 8);
+        x64_mov_ri32(a, R10, 0x4000); // MSG_NOSIGNAL
+        x64_xor_rr(a, false, R8, R8);
+        x64_xor_rr(a, false, R9, R9);
+        x64_mov_ri32(a, RAX, 44); // sendto
+        x64_syscall(a);
+        host_return(a, 3, true);
     }
     else if name == "sys_map" { process_syscall(a, 9, 6, 0); }
     else if name == "sys_sendfile" { process_syscall(a, 40, 4, 0); }
