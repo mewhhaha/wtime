@@ -136,6 +136,7 @@ fn add_sockets(l: wcomp::ComponentLinker&, ctx: Preview2&) -> wcomp::ComponentEr
     }
     declare(tcp, "[method]tcp-socket.subscribe", [t], ctx.own_poll, TCP_SUBSCRIBE);
     declare(tcp, "[method]tcp-socket.shutdown", [t,shutdown], 0, TCP_SHUTDOWN);
+    if failed.kind != wcomp::ComponentErrorKind.None { return failed; }
     let settings = socket_options(l, ctx, tcp, udp, t, u);
     if settings.kind != wcomp::ComponentErrorKind.None { return settings; }
     declare(udp, "[method]udp-socket.start-bind", [u,network,addr], 0, UDP_BIND);

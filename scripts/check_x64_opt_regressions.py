@@ -851,7 +851,8 @@ def check_scalar_trunc(aot: str, conf: str, tmp: Path) -> None:
             if -top <= x < top:
                 ops.append("trunc")
             else:
-                traps.append(f"(module (func (export \"_start\") (drop (i64.trunc_{f}_s {arg}))))")
+                traps.append(("invalid integer conversion" if x != x else "integer overflow",
+                              f"(module (func (export \"_start\") (drop (i64.trunc_{f}_s {arg}))))"))
             for op in ops:
                 checks.append(f"""(if (i64.ne (call ${op}_{f} {arg} (i64.const 123456789))
                     (i64.const {want})) (then unreachable))""")
@@ -860,11 +861,36 @@ def check_scalar_trunc(aot: str, conf: str, tmp: Path) -> None:
     exe = tmp / "scalar_trunc"
     run([aot, str(wasm), "--backend", "x64", "-o", str(exe)])
     run([str(exe)])
-    for n, module in enumerate(traps):
+    for n, (message, module) in enumerate(traps):
         wasm = encode(conf, tmp, f"scalar_trunc_{n}", module)
         run([aot, str(wasm), "--backend", "x64", "-o", str(exe)])
         res = subprocess.run([str(exe)], capture_output=True, text=True, timeout=60)
-        assert res.returncode != 0, f"an invalid conversion did not trap: {module}"
+        assert res.returncode == 1 and message in res.stderr, (
+            f"expected '{message}': {res.returncode} {res.stderr!r}: {module}")
+
+
+def check_stdin_sizes(aot: str, conf: str, tmp: Path) -> None:
+    """Input around the size of one native read, copied in guest reads of 7001 bytes."""
+    wasm = encode(conf, tmp, "stdin_sizes", """(module
+        (import "wasi_snapshot_preview1" "fd_read" (func $read (param i32 i32 i32 i32) (result i32)))
+        (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
+        (memory (export "memory") 1)
+        (func (export "_start")
+          (i32.store (i32.const 0) (i32.const 64))
+          (loop $next
+            (i32.store (i32.const 4) (i32.const 7001))
+            (if (call $read (i32.const 0) (i32.const 0) (i32.const 1) (i32.const 8)) (then unreachable))
+            (if (i32.load (i32.const 8)) (then
+              (i32.store (i32.const 4) (i32.load (i32.const 8)))
+              (if (call $write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 12)) (then unreachable))
+              (if (i32.ne (i32.load (i32.const 8)) (i32.load (i32.const 12))) (then unreachable))
+              (br $next))))))""")
+    exe = tmp / "stdin_sizes"
+    run([aot, str(wasm), "--backend", "x64", "-o", str(exe)])
+    data = bytes((i * i + (i >> 8)) & 255 for i in range(50000))
+    for size in (0, 1, 24575, 24576, 24577, 50000):
+        res = subprocess.run([str(exe)], input=data[:size], capture_output=True, timeout=60)
+        assert res.returncode == 0 and res.stdout == data[:size], f"stdin of {size} bytes: {res.returncode} {len(res.stdout)}"
 
 
 def check_float_select(aot: str, conf: str, tmp: Path) -> None:
@@ -3156,6 +3182,7 @@ def main() -> int:
         check_bb_only_self_assign(aot, conf, wgoose, tmp)
         check_ubound_sib_movzx_and_vpair(aot, conf, tmp)
         check_scalar_trunc(aot, conf, tmp)
+        check_stdin_sizes(aot, conf, tmp)
         check_float_select(aot, conf, tmp)
         check_loop_pins(aot, conf, tmp)
         check_simd_constants(aot, conf, tmp)
