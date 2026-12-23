@@ -27,7 +27,7 @@ All notable changes to `wtime` are documented in this file.
   (`src/aot/x64_codegen.goose`).
 - Accept `nan`, `inf` and `infinity` in `env.bench_input_f64` for x64 and ARM64
   executables, as `wtime-goose` does. They stopped the program with
-  `Host: host failure` (`src/aot/support/numbers.goose`).
+  a host failure (`src/aot/support/numbers.goose`).
 
 ## [0.18.39] - 2026-12-23
 

@@ -45,7 +45,7 @@ fn end_of_token(c: i32) {
 
 // Match standalone bench_input_f64: keep the first 18 digits, then scale
 // with individual binary64 operations. Stop when further scaling is inert.
-// `nan`, `inf` and `infinity` are accepted in either case, as in the other hosts.
+// `nan`, `inf` and `infinity` are accepted in either case, as in wtime-goose.
 export fn number_decimal() -> f64 {
     var c = first_byte();
     let negative = c == '-';
