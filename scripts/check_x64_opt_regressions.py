@@ -3096,6 +3096,63 @@ def check_r22_audit_regressions(aot: str, conf: str, cli: str, wgoose: str, tmp:
             )
 
 
+def check_fused_bounds_checks(aot: str, conf: str, tmp: Path) -> None:
+    # Two `or`ed comparisons before a trap become direct jumps, also with a tee
+    # or a lane read between them, and also in a function where some branch
+    # leaves values behind on the operand stack.
+    def module(checks: bool) -> str:
+        def guard(first: str, second: str) -> str:
+            return f"{first} {second} i32.or if unreachable end" if checks else ""
+        return f"""(module (memory 1) (data (i32.const 0) "\\01\\02\\03\\04\\05\\06\\07\\08")
+          (func (export "tee") (param $i i32) (result i32) (local $end i32) (local $len i32)
+            i32.const 8 local.set $len
+            local.get $i i32.const 1 i32.add local.set $end
+            {guard("local.get $end local.get $i i32.lt_u",
+                   "local.get $i i32.const 1 i32.add local.tee $end local.get $len i32.gt_u")}
+            i32.const 100
+            block (result i32)
+              ;; Leaves 7 behind when taken.
+              i32.const 7 i32.const 5 local.get $i i32.const 3 i32.eq br_if 0 i32.add
+            end
+            i32.add local.get $i i32.load8_u i32.add local.get $end i32.add)
+          (func (export "lane") (param $i i32) (result i32) (local $v v128)
+            local.get $i i32x4.splat v128.const i32x4 0 1 2 3 i32x4.add local.set $v
+            {guard("local.get $v i32x4.extract_lane 0 i32.const 8 i32.ge_u",
+                   "local.get $v i32x4.extract_lane 3 i32.const 8 i32.ge_u")}
+            local.get $v i32x4.extract_lane 3 i32.load8_u)
+          ;; The last load traps before the `if` can, as the tee moves it out
+          ;; of the memory that the first one checked.
+          (func (export "moved") (param $i i32) (result i32) (local $s i32)
+            local.get $i i32.load local.set $s
+            local.get $s i32.const 7 i32.ne
+            local.get $i i32.const 65536 i32.add local.tee $i i32.const 1 i32.eq i32.or
+            local.get $i i32.load i32.const 9 i32.eq i32.or
+            if unreachable end
+            local.get $s))"""
+
+    checked = encode(conf, tmp, "fused_bounds", module(True))
+    free = encode(conf, tmp, "fused_bounds_free", module(False))
+    for extra, tag in (([], "opt"), (["--guard-pages"], "gp"), (["--target-cpu", "x86-64-v2"], "v2"), (["--baseline"], "base")):
+        lib = tmp / f"fused_bounds-{tag}.so"
+        run([aot, str(checked), "--backend", "x64", "--cdylib", *extra, "-o", str(lib)])
+        for i in (0, 3, 7, 8, 0x7FFFFFFF, -1):
+            ok = 0 <= i < 8
+            want = 100 + (5 if i == 3 else 12) + 2 * (i + 1)
+            st, trap, _, val = call_cdylib_i32_trap(lib, "tee", i)
+            assert (st, trap, val) == (0, 0, want) if ok else (st, trap) == (1, TRAP_UNREACHABLE), (tag, i, st, trap, val)
+        for i in (0, 4, 5, 8, -1, -3):
+            st, trap, _, val = call_cdylib_i32_trap(lib, "lane", i)
+            assert (st, trap, val) == (0, 0, i + 4) if 0 <= i < 5 else (st, trap) == (1, TRAP_UNREACHABLE), (tag, i, st, trap, val)
+        st, trap, _, _ = call_cdylib_i32_trap(lib, "moved", 4)
+        assert (st, trap) == (1, TRAP_OOB), (tag, st, trap)
+        if tag == "opt":
+            plain = tmp / "fused_bounds_free.so"
+            run([aot, str(free), "--backend", "x64", "--cdylib", "-o", str(plain)])
+            # setb, seta and setae into a register. None may come from a check.
+            sets = [sum(path.read_bytes().count(bytes([0x0F, op])) for op in (0x92, 0x93, 0x97)) for path in (lib, plain)]
+            assert sets[0] == sets[1], f"bounds checks not fused: {sets}"
+
+
 def main() -> int:
     build_dir = ROOT / "build"
     if len(sys.argv) > 1:
@@ -3122,6 +3179,7 @@ def main() -> int:
         check_scalar_fp_and_sse2_fill(aot, conf, tmp)
         check_baseline_vreg(aot, conf, tmp)
         check_fused_if_locals(aot, conf, tmp)
+        check_fused_bounds_checks(aot, conf, tmp)
         check_cold_call_args(aot, conf, tmp)
         check_tail_calls_and_views(aot, conf, tmp)
         check_large_library_limit(aot, conf, tmp)
