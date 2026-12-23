@@ -83,7 +83,7 @@ Admitted constructs:
   (`env::gs_os_{arg_count,arg,getenv,file_exists,is_dir,read_file,write_file,
   append_file,resource_dir,realpath}`, `env::gs_find_{any,pair}`, `goose.reserve`
   callbacks, and sandbox CLI flags `--allow-files`, `--allow-env`,
-  `--output-limit`, `--memory-limit-pages`, `--timing-json`, `--time-limit`,
+  `--allow-fork`, `--output-limit`, `--memory-limit-pages`, `--timing-json`, `--time-limit`,
   `--stack-limit-mib`, `--` enforced via `openat2` + `RESOLVE_BENEATH` +
   `O_NOFOLLOW`) / benchmark `env::{bench_input, bench_input_f64}` imports (for
   standalone static `ET_EXEC` executables), and globals of `i32`, `i64`, `f32`,
@@ -362,6 +362,58 @@ the export is absent or incompatible. On success reacquire the memory
 view and check both the offset and available byte count before copying.
 The normal active-call depth and trap rules apply. See the
 [Surf integration probe](surf.md) for a complete host example.
+
+### Native stack of standalone executables
+
+A standalone x64 program runs on the stack that the system gives the process,
+usually 8 MiB, and ends with a segmentation fault below it.
+`--native-stack-mib N` gives the guest a mapping of N MiB instead, up to
+64 GiB. Only used pages take memory.
+
+### Program images and forked workers in standalone executables
+
+Standalone x64 executables have six more `env` imports. A Goose program
+declares them with `extern fn`. Compilation fails for other backends and for
+`--cdylib`. [snapshot.goose](../../src/aot/support/snapshot.goose) implements
+them.
+
+`wt_snapshot(path) -> i32` writes a new executable that starts from the
+current linear memory and mutable globals. Use it to move work that every
+run repeats into the build. The module must export a function `wt_resume`
+without parameters and results: the new executable calls it instead of
+`_start`. The result is 1, or 0 when the file could not be written.
+
+- The file is a copy of the running executable followed by the memory pages
+  that are not zero. At startup short runs of pages are read, and longer runs
+  are mapped privately. Those pages load on first use, and a write changes
+  only that process.
+- Stack contents, tables, open files, output that was not flushed, arguments
+  and grants are not part of the image. The new executable reads its own
+  arguments and flags. Flush the output before the call.
+- Modules with more than one memory, and `--compress`, are not supported.
+- For Goose's sparse memory64 layout only the used part of each region is
+  scanned. Other memories are scanned as a whole.
+
+`wt_fork() -> i64` continues the program in a second process that has a
+copy-on-write view of its memory. It returns 0 in the child and a positive
+handle in the parent. It returns a negative number when the program was
+started without `--allow-fork` or the system refuses. The processes share
+standard output and the file grants, so flush the output before the call.
+Handle 0 names the parent in the child. The kernel ends a child whose parent
+ends.
+
+| Import | Meaning |
+| --- | --- |
+| `wt_fork_send(handle, bytes) -> i32` | Write all the bytes. 1 on success. |
+| `wt_fork_receive(handle, out, size) -> i32` | Append exactly `size` bytes to a Goose array. 0 when the other side ended first. |
+| `wt_fork_wait(handle) -> i64` | Wait for a child. Returns its exit code, or 256 plus the signal that ended it. |
+
+`wt_stat(path, out) -> i32` stores six `i64` values for a path below a file
+grant: mode, size, modification time and change time in nanoseconds, inode
+and device. It returns 0 for a path that cannot be opened.
+
+[check_aot_snapshot.py](../../scripts/check_aot_snapshot.py) covers these
+imports.
 
 ## 4. Opt-In Hardening & Multi-Tenant Controls
 

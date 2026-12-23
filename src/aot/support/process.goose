@@ -200,6 +200,58 @@ fn normalize(ptr: i64, len: i64, directory: bool, path: u8[4096]&) -> i64 {
     return pos;
 }
 
+extern fn root_cache() -> i64; // address of a word that starts as zero, or 0 where there is none
+
+// The descriptor of a granted root directory, or -1. The answer is kept as
+// descriptor + 2, or 1 for none, for the life of the process.
+fn root_grant() -> i64 {
+    let cache = root_cache();
+    if cache == 0 { return -1; }
+    if buffer_get(cache) == 0 {
+        var name: u8[64] = [0; 64];
+        var found: i64 = 1;
+        for i in 32 {
+            let fd = grant_fd(i);
+            if fd < 0 { break; }
+            if descriptor_path(fd, name) == 1 && name[0] == '/' { found = fd + 2; break; }
+        }
+        buffer_set(cache, found);
+    }
+    return buffer_get(cache) - 2;
+}
+
+// Static data is not cleared for each call, unlike a local array.
+var QUICK: u8[4096] = [0; 4096];
+var SMALL: u8[16384] = [0; 16384];
+
+// Opens an absolute path below a granted root directory in one call. Returns
+// -2 when the general case has to decide: normalize() accepts or refuses the
+// path by other rules, or no root is granted.
+fn open_quick(ptr: i64, len: i64, flags: i64, mode: i64) -> i64 {
+    if len < 2 || len >= QUICK.len { return -2; }
+    let root = root_grant();
+    if root < 0 { return -2; }
+    guest_copy(ptr, QUICK[..len]);
+    if QUICK[0] != '/' || QUICK[len - 1] == '/' { return -2; }
+    // A component that starts with a dot can be a parent. Relative names
+    // start after the first slash.
+    var before: u8 = '/';
+    for i in 1..len {
+        let c = QUICK[i];
+        if c == 0 || (before == '/' && (c == '/' || (c == '.' && (i + 1 == len || QUICK[i + 1] == '.' || QUICK[i + 1] == '/')))) { return -2; }
+        QUICK[i - 1] = c;
+        before = c;
+    }
+    QUICK[len - 1] = 0;
+    var how: i64[3] = [flags, mode, 8]; // RESOLVE_BENEATH
+    for _ in 8 {
+        let opened = sys_openat2(root, QUICK, how, 24);
+        if opened >= 0 { return opened; }
+        if opened != -11 { break; }
+    }
+    return -1; // any other grant reaches no more names
+}
+
 fn open_granted(path: const u8[4096]&, length: i64, flags: i64, mode: i64, parent: bool) -> i64 {
     var root: u8[4096] = [0; 4096];
     var relative: u8[4096] = [0; 4096];
@@ -344,6 +396,20 @@ export fn gs_os_read_file(ptr: i64, len: i64, control: i64) -> i32 {
     if stat[6] == 0 {
         let _ = sys_close(fd);
         append_buffer(control, 0, 0);
+        return 1;
+    }
+    if stat[6] <= SMALL.len && (stat[3] & 0xf000) == 0x8000 {
+        // Most files fit in private memory, which costs no mapping.
+        var pos: i64 = 0;
+        while pos < stat[6] {
+            let n = sys_read(fd, SMALL[pos..stat[6]]);
+            if n == -4 { continue; }
+            if n < 0 { let _ = sys_close(fd); return 0; }
+            if n == 0 { break; }
+            pos += n;
+        }
+        let _ = sys_close(fd);
+        guest_append(control, SMALL[..pos]);
         return 1;
     }
     let capacity = (stat[6] + 4096) & -4096;

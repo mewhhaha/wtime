@@ -93,6 +93,12 @@ fn standalone_signature(m: const wdec::Module&, imp: wdec::ImportRec) -> bool {
     }
     if name == "gs_os_write_file" || name == "gs_os_write_file_atomic" || name == "gs_os_append_file" ||
        name == "gs_os_rename_file" || name == "gs_os_realpath" { return n == 2 || n == 4; }
+    if name == "wt_snapshot" { return integer_result && (n == 1 || n == 2); }
+    if name == "wt_fork" { return integer_result && n == 0; }
+    if name == "wt_fork_send" { return integer_result && (n == 2 || n == 3); }
+    if name == "wt_fork_receive" { return integer_result && n == 3; }
+    if name == "wt_fork_wait" { return integer_result && n == 1; }
+    if name == "wt_stat" { return integer_result && (n == 2 || n == 3); }
     if name == "gs_find_pair" { return n == 4 || n == 5; }
     return name == "system" && n <= 2;
 }
@@ -100,7 +106,8 @@ fn standalone_signature(m: const wdec::Module&, imp: wdec::ImportRec) -> bool {
 fn check_standalone_imports(o: const Options&, m: const wdec::Module&, support: const u8[:]) {
     var private_linker = false;
     for imp in m.imports {
-        if standalone_signature(m,imp) { continue; }
+        let known = standalone_signature(m,imp);
+        if known && (o.backend == "x64" || !x64_only_import(wdec::mod_slice(m,imp.name_span))) { continue; }
         let group = wdec::mod_slice(m,imp.module_span);
         let name = wdec::mod_slice(m,imp.name_span);
         // Only the build-time linker includes the runner's additional imports.

@@ -1,5 +1,8 @@
 
 fn open_path(ptr: i64, len: i64, directory: bool, flags: i64, mode: i64) -> i64 {
+    guest_check(ptr, len);
+    let quick = open_quick(ptr, len, flags, mode);
+    if quick != -2 { return quick; }
     var path: u8[4096] = [0; 4096];
     let n = normalize(ptr, len, directory, path);
     if n < 0 { return -1; }

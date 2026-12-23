@@ -304,6 +304,8 @@ def build_goose(goosew: str, src: str, flags: list[str], *, backend: str = "x64"
             process.extend(["cli_input", "store_core", "tool_store" if desktop else "runner"])
             if runner and system_tls:
                 process.append("tls")
+        elif not desktop:
+            process.append("snapshot")
         for parts in (["numbers"], process):
             wasm_out = stage / f"{parts[0]}.wasm"
             key = (ROOT, goosew, *parts)

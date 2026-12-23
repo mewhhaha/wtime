@@ -8,7 +8,7 @@ import decode.module;
 import aot.library;
 
 let AOT_USAGE: const u8[:] =
-    "usage: wtime-aot module.wasm -o out [--cdylib [--typed-callbacks]] [--backend x64|aarch64|c] [--baseline] [--guard-pages] [--spectre-mitigations] [--opt-size] [--compress] [--unsafe-no-memory-checks] [--whole-program] [--huge-pages] [--function-map] [--debug-info] [--pgo-gen PATH | --pgo-use PATH] [--c-opt auto|O2|O1|O0] [--target-cpu NAME] [--jobs N] [--time-limit SECONDS]\n       wtime-aot build module.wasm --cache DIR [--jobs N] [--time-limit SECONDS] [--target-cpu NAME] [--cdylib [--typed-callbacks]] [--backend x64|aarch64|c] [--baseline [--incremental]] [--guard-pages] [--spectre-mitigations] [--pgo-gen PATH | --pgo-use PATH] [--c-opt auto|O2|O1|O0]\n";
+    "usage: wtime-aot module.wasm -o out [--cdylib [--typed-callbacks]] [--backend x64|aarch64|c] [--baseline] [--guard-pages] [--spectre-mitigations] [--opt-size] [--compress] [--unsafe-no-memory-checks] [--whole-program] [--huge-pages] [--function-map] [--native-stack-mib N] [--debug-info] [--pgo-gen PATH | --pgo-use PATH] [--c-opt auto|O2|O1|O0] [--target-cpu NAME] [--jobs N] [--time-limit SECONDS]\n       wtime-aot build module.wasm --cache DIR [--jobs N] [--time-limit SECONDS] [--target-cpu NAME] [--cdylib [--typed-callbacks]] [--backend x64|aarch64|c] [--baseline [--incremental]] [--guard-pages] [--spectre-mitigations] [--pgo-gen PATH | --pgo-use PATH] [--c-opt auto|O2|O1|O0]\n";
 let BUILD_USAGE: const u8[:] =
     "usage: wtime-aot build module.wasm --cache DIR [--jobs N] [--time-limit SECONDS] [--target-cpu NAME] [--cdylib [--typed-callbacks]] [--backend x64|aarch64|c] [--baseline [--incremental]] [--guard-pages] [--spectre-mitigations] [--pgo-gen PATH | --pgo-use PATH] [--c-opt auto|O2|O1|O0]\n";
 
@@ -40,6 +40,7 @@ root struct Options {
     huge_pages: bool = false,
     function_map: bool = false,
     whole_program: bool = false,
+    stack_mib: i64 = 0, // 0: the stack that the system gives the process
     c_opt: u8 = 0,
 }
 
@@ -132,7 +133,7 @@ fn parse_options(argv: u8[:][:], start: i64, o: Options&, default_backend: const
         let common=a=="--target-cpu" || a=="--jobs" || a=="--time-limit" || a=="--backend" ||
             a=="--pgo-gen" || a=="--pgo-use" || a=="--c-opt";
         let specific=if build { a=="--cache" }
-            else { a=="-o" || a=="--init-export" };
+            else { a=="-o" || a=="--init-export" || a=="--native-stack-mib" };
         if !common && !specific { bad_syntax(build,"unrecognized argument ",a); }
         if i==argv.len {
             if build || a=="--c-opt" { bad_syntax(build,a," needs a value"); }
@@ -142,6 +143,7 @@ fn parse_options(argv: u8[:][:], start: i64, o: Options&, default_backend: const
             if a=="--target-cpu" { bad_syntax(false,"--target-cpu takes a valid CPU name"); }
             if a=="--pgo-gen" { bad_syntax(false,"--pgo-gen needs a profile output path"); }
             if a=="--pgo-use" { bad_syntax(false,"--pgo-use needs a WTPGO1 profile path"); }
+            if a=="--native-stack-mib" { bad_syntax(false,"--native-stack-mib takes a number from 1 to 65536"); }
             if a=="--init-export" { option_error(false,1,"missing --init-export name"); }
             if a=="-o" { o.output=0; }
             break;
@@ -158,6 +160,11 @@ fn parse_options(argv: u8[:][:], start: i64, o: Options&, default_backend: const
             }
             o.backend.clear();
             o.backend.append(v);
+        } else if a=="--native-stack-mib" {
+            var n: i64=0;
+            for c in v { n=if c>='0' && c<='9' && n<=65536 { n*10+((c-'0') as i64) } else { 65537 }; }
+            if n<1 || n>65536 { bad_syntax(false,"--native-stack-mib takes a number from 1 to 65536"); }
+            o.stack_mib=n;
         } else if a=="--c-opt" {
             if v=="auto" { o.c_opt='a'; }
             else if v=="O2" || v=="2" { o.c_opt='2'; }
@@ -230,6 +237,9 @@ fn check_target(o: const Options&) {
     }
     if o.huge_pages && (o.backend!="x64" || o.cdylib || o.compress) {
         option_error(false,2,"--huge-pages requires uncompressed standalone --backend x64 output");
+    }
+    if o.stack_mib>0 && (o.backend!="x64" || o.cdylib) {
+        option_error(false,2,"--native-stack-mib requires standalone --backend x64 output");
     }
     if o.function_map && (o.backend!="x64" || o.cdylib || o.compress) {
         option_error(false,2,"--function-map requires uncompressed standalone --backend x64 output");
