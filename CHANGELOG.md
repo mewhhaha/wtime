@@ -18,6 +18,12 @@ All notable changes to `wtime` are documented in this file.
   longer turns this off for its whole function. A squid-font draw loop
   that needs both runs 13 to 23% faster (`src/aot/x64_vreg.goose`).
 
+### Fixed
+
+- Accept `nan`, `inf` and `infinity` in `env.bench_input_f64` for x64 and ARM64
+  executables, as `wtime-goose` does. They stopped the program with
+  a host failure (`src/aot/support/numbers.goose`).
+
 ## [0.18.40] - 2026-12-23
 
 ### Changed
