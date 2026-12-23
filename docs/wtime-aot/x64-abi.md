@@ -366,10 +366,12 @@ The normal active-call depth and trap rules apply. See the
 ### Host modules for standalone programs
 
 `wtime-aot program.wasm --host host.wasm -o program` links a second module, the
-host, into a standalone x64 Linux executable. The program can then import the
+host, into a standalone Linux executable for x64 or arm64. The program can then import the
 host's function exports from `env`. Write the host in Goose and compile it with
 `goosew host.goose --library --target wasm-direct --wasm-memory64
 --wasm-max-pages 32 -O2 -o host.wasm`. No C compiler or loader is involved.
+System call numbers and some structures differ between x64 and arm64, so build
+one host for each.
 
 The host is trusted. Only it can import these functions from `env`. All values
 are i64, and a slice is an offset and a length.
@@ -381,18 +383,23 @@ are i64, and a slice is an offset and a length.
 | `guest_address(offset)` | Native address of an offset in the program's memory 0 |
 | `host_address(slice)` | Native address of a slice in the host's own memory |
 | `host_copy(to, from, size)` | Copies between native addresses |
-| `host_load32`, `host_load64`, `host_store32`, `host_store64` | Access a native address |
+| `host_load32`, `host_load64`, `host_store32`, `host_store64` | Access a native address. Loads acquire and stores release |
 | `host_swap32`, `host_add32`, `host_cas32` | Sequentially consistent atomics that return the old value, zero-extended |
 
 Call `guest_check` on every span before using `guest_address`. Native addresses
-from the program, such as a mapping it kept, are not checked. The host's memory
-is one 64 KiB scratch page that starts fresh on each call, so it can't keep
-state or use large arrays. A failed check or abort in the host ends the program
-with `Host: host failure`. A host export takes priority over a function
-wtime provides under the same name, such as `gs_os_arg_count`.
+from the program, such as a mapping it kept, are not checked. On x64 the host's
+memory is one 64 KiB scratch page that starts fresh on each call, so a host
+can't keep state in it or use large arrays. A failed check or abort in the host
+ends the program, with `Host: host failure` on x64 and status 3 on arm64. A
+host can't export names that start with `gs_` or `wt_`, which wtime reserves.
+
+Some system calls can't work from Wasm code, and wtime doesn't stop a host from
+trying them: `vfork`, `clone3`, `clone` with `CLONE_VM`, `rt_sigreturn`, and
+`rt_sigaction` with a handler. With `--guard-pages` a bad native address may be
+reported as a Wasm memory trap.
 
 Without `--host`, unknown imports are still refused. The option can't be used
-with `--cdylib`, `build` or other backends.
+with `--cdylib`, `build` or the `c` and `aarch64-macos` backends.
 
 ## 4. Opt-In Hardening & Multi-Tenant Controls
 

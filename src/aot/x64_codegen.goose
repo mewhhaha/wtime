@@ -4122,6 +4122,10 @@ fn x64_link_support(a: X64Asm&, bytes: const u8[:], traps: X64Traps, exit_lbl: i
     if !wtype::err_is_ok(ed) { return ed; }
     let ev = wval::validate_for_codegen(lib, features, limits);
     if !wtype::err_is_ok(ev) { return ev; }
+    if host {
+        let known = check_host_imports(lib);
+        if !wtype::err_is_ok(known) { return known; }
+    }
     var labels: i64[>..] = [];
     for _ in wdec::mod_total_funcs(lib) { labels.push(x64_new_label(a)); }
     code.failure = x64_emit_trap_stub(a, exit_lbl, "Host: host failure\n");
@@ -4231,9 +4235,6 @@ fn x64_link_support(a: X64Asm&, bytes: const u8[:], traps: X64Traps, exit_lbl: i
                 // The few checked accessors to the program's own memory.
                 // A failed check in the host ends the program.
                 if wdec::mod_slice(lib, imp.module_span) == "goose" { x64_jmp(a, code.failure); continue; }
-                if primitive != "guest_check" && primitive != "guest_address" && primitive != "host_copy" {
-                    return wtype::err_new(wtype::ErrorKind.Link, "unknown import in the --host module");
-                }
                 process_primitive(a, if primitive == "guest_address" { "store_address" } else { if primitive == "host_copy" { "store_copy" } else { primitive } },
                     reserve, reserve_wide, code.failure, thread, standalone);
                 continue;

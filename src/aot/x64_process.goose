@@ -57,6 +57,34 @@ fn host_import(name: const u8[:]) -> bool {
     return false;
 }
 
+// Argument count of each import wtime-aot offers a --host module, or -1.
+fn host_params(name: const u8[:]) -> i64 {
+    if name == "host_syscall" { return 7; }
+    if name == "host_copy" || name == "host_cas32" { return 3; }
+    if name == "host_address" || name == "guest_check" || name == "host_store32" || name == "host_store64" ||
+        name == "host_swap32" || name == "host_add32" { return 2; }
+    if name == "guest_address" || name == "host_load32" || name == "host_load64" { return 1; }
+    return -1;
+}
+
+// Every other import from env is a mistake in the host.
+fn check_host_imports(lib: const wdec::Module&) -> wtype::Error {
+    for imp in lib.imports {
+        if wdec::mod_slice(lib,imp.module_span) == "goose" { continue; }
+        let ty = lib.subtypes[imp.type_idx];
+        let name = wdec::mod_slice(lib,imp.name_span);
+        let results = if name == "guest_check" || name == "host_copy" || starts_with(name,"host_store") { 0 } else { 1 };
+        if wdec::mod_slice(lib,imp.module_span) != "env" || host_params(name) != ty.len1 || ty.len2 != results {
+            return wtype::err_new(wtype::ErrorKind.Link,"unknown import in the --host module");
+        }
+        for i in ty.len1 + ty.len2 {
+            let v = if i < ty.len1 { lib.val_types[ty.start1+i] } else { lib.val_types[ty.start2] };
+            if v.kind != wtype::ValKind.I64 { return wtype::err_new(wtype::ErrorKind.Link,"unknown import in the --host module"); }
+        }
+    }
+    return wtype::err_ok();
+}
+
 // Kernel and native memory access for a --host module only.
 fn host_primitive(a: X64Asm&, name: const u8[:]) -> bool {
     if name == "host_syscall" {

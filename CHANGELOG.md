@@ -11,7 +11,7 @@ All notable changes to `wtime` are documented in this file.
   itself on any platform, with no Xcode or linker, and shares code generation, guard
   pages, parallel compilation and host options with Linux ARM64
   (`src/aot/macho.goose`, `src/aot/macos_program.goose`).
-- Link a host module written in Goose into a standalone x64 Linux executable with
+- Link a host module written in Goose into a standalone Linux executable (x64 or arm64) with
   `wtime-aot program.wasm --host host.wasm -o program`. The program can import the
   functions the host exports. Only the host can call the kernel or use native memory
   ([host modules](docs/wtime-aot/x64-abi.md#host-modules-for-standalone-programs)).

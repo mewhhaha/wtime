@@ -144,8 +144,8 @@ fn read_module(input: const u8[:], native: bool, build: bool, launcher: bool, ra
 
 // Read the --host module and offer its function exports to the program.
 fn load_host(path: const u8[:], options: const waot::Options&) {
-    if options.build || options.cdylib || options.macos || options.backend != "x64" {
-        fail_aot(2, "--host needs a standalone executable and --backend x64");
+    if options.build || options.cdylib || options.macos || (options.backend != "x64" && options.backend != "aarch64") {
+        fail_aot(2, "--host needs a standalone executable for Linux on x64 or aarch64");
     }
     if !file_exists(path) || !read_file(path, waot::HOST_MODULE) || waot::HOST_MODULE.len == 0 {
         var msg: u8[>..] = [];
@@ -159,7 +159,14 @@ fn load_host(path: const u8[:], options: const waot::Options&) {
     if !wtype::err_is_ok(err) { fail_validation("x64", false, err); }
     for ex in host.exports {
         if ex.kind != wtype::ExternalKind.Func { continue; }
-        waot::HOST_NAMES.append(wdec::mod_slice(host, ex.name));
+        let name = wdec::mod_slice(host, ex.name);
+        // Programs import wtime's own functions from env under these names.
+        if starts_with(name, "gs_") || starts_with(name, "wt_") || waot::process_import(name) {
+            var msg: u8[>..] = [];
+            format(msg, "the --host module exports ", name, ", a name that wtime reserves");
+            fail_aot(1, msg);
+        }
+        waot::HOST_NAMES.append(name);
         waot::HOST_NAMES.push('\n');
     }
 }

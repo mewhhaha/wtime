@@ -22,6 +22,8 @@ let ARM_REMAINING: u32 = 120;
 let ARM_DIRS: u32 = 128;
 let ARM_KEYS: u32 = 384;
 let ARM_GLOBALS: u32 = 1024;
+// A --host module keeps its context and globals after the memory records.
+let ARM_HOST_CTX: u32 = 12288;
 
 fn a64_context(a: A64Asm&, slot: u32, save: bool) {
     let regs: u32[4] = [19,20,21,23];
@@ -197,8 +199,9 @@ fn a64_private_init(a: A64Asm&, lib: const wdec::Module&, slot: u32, globals: u3
 }
 
 fn a64_process_call(a: A64Asm&, m: const wdec::Module&, imp: wdec::ImportRec,
-    lib: const wdec::Module&, labels: const i64[:], trap: i64) -> bool {
+    lib: const wdec::Module&, labels: const i64[:], trap: i64, host: bool = false) -> bool {
     let name = wdec::mod_slice(m,imp.name_span);
+    let slot = if host { ARM_HOST_CTX } else { 32 };
     // Only the private linker exports wt_store_* in its embedded helper.
     let command = name == "wt_cli_input" || name == "wt_command_output" ||
         (a.platform_call >= 0 && (name == "wt_cli_message" ||
@@ -209,7 +212,7 @@ fn a64_process_call(a: A64Asm&, m: const wdec::Module&, imp: wdec::ImportRec,
         name == "wt_socket" || name == "wt_send" || name == "wt_recv" ||
         name == "wt_parallelism" || name == "wt_reactor" ||
         name == "wt_mutate" || name == "wt_read" || name == "wt_write" || name == "wt_ctl";
-    if !command && !starts_with(name,"gs_os_") && name != "gs_find_any" && name != "gs_find_pair" && name != "gs_trim_memory" {
+    if !host && !command && !starts_with(name,"gs_os_") && name != "gs_find_any" && name != "gs_find_pair" && name != "gs_trim_memory" {
         return false;
     }
     for ex in lib.exports {
@@ -218,7 +221,7 @@ fn a64_process_call(a: A64Asm&, m: const wdec::Module&, imp: wdec::ImportRec,
         let target = lib.subtypes[idx];
         let ty = m.subtypes[imp.type_idx];
         let slices = target.len1-ty.len1;
-        if slices < 0 || slices > ty.len1 || ty.len2 != target.len2 { return false; }
+        if ty.len1 > 9 || slices < 0 || slices > ty.len1 || ty.len2 != target.len2 { return false; }
         for i in ty.len1 {
             let k = m.val_types[ty.start1+i].kind;
             if k != wtype::ValKind.I64 && (i < slices || k != wtype::ValKind.I32) { return false; }
@@ -232,7 +235,7 @@ fn a64_process_call(a: A64Asm&, m: const wdec::Module&, imp: wdec::ImportRec,
         a64_frame(a,16,true);
         a64_str64_uoff(a,30,31,0);
         a64_context(a,0,true);
-        a64_context(a,32,false);
+        a64_context(a,slot,false);
         // Expand packed wasm32 slices in the first parameters.
         for i in ty.len1 { a64_pop_x22(a,(ty.len1-1-i) as u32); }
         for i in ty.len1 {
@@ -251,7 +254,7 @@ fn a64_process_call(a: A64Asm&, m: const wdec::Module&, imp: wdec::ImportRec,
             a64_push_x22(a,r);
         }
         a64_bl(a,labels[ex.index]);
-        a64_context(a,32,true);
+        a64_context(a,slot,true);
         a64_context(a,0,false);
         a64_ldr64_uoff(a,30,31,0);
         a64_frame(a,16,false);
@@ -334,6 +337,51 @@ fn a64_open_flags(a: A64Asm&) {
     a64_emit(a,0xD3504444); // ubfx x4,x2,#16,#2
     a64_emit(a,0xB3720482); // bfi x2,x4,#14,#2
     a64_emit(a,0xB37007E2); // bfc x2,#16,#2
+}
+
+// Imports of a --host module, already checked by check_host_imports.
+// Loads and stores are ordered as on x64, for memory shared with others.
+fn a64_host_primitive(a: A64Asm&, name: const u8[:], trap: i64) {
+    let params = host_params(name);
+    if params < 0 { a64_b(a,trap); return; }
+    for i in params { a64_pop_x22(a,(params-1-i) as u32); }
+    var result = true;
+    if name == "host_syscall" {
+        a64_mov_rr(a,true,8,0);
+        for i in 6 { a64_mov_rr(a,true,i as u32,(i+1) as u32); }
+        a64_svc0(a);
+    } else if name == "host_address" { a64_add_rr(a,true,0,0,19); }
+    else if name == "guest_address" {
+        a64_ldr64_uoff(a,1,26,0);
+        a64_add_rr(a,true,0,0,1);
+    } else if name == "guest_check" { a64_guest_access(a,name,trap); result = false; }
+    else if name == "host_copy" { a64_copy(a,false,false); result = false; }
+    else if name == "host_load32" || name == "host_load64" {
+        a64_emit(a,if name == "host_load64" { 0xF9400000 } else { 0xB9400000 }); // ldr x0|w0,[x0]
+        a64_emit(a,0xD50339BF); // dmb ishld
+    } else if name == "host_store32" || name == "host_store64" {
+        a64_emit(a,0xD5033BBF); // dmb ish
+        a64_emit(a,if name == "host_store64" { 0xF9000001 } else { 0xB9000001 }); // str x1|w1,[x0]
+        result = false;
+    } else {
+        // Exclusive loops, because the first ARM64 processors have no CAS.
+        // The trailing barrier also covers a comparison that fails.
+        let again = a64_new_label(a);
+        let done = a64_new_label(a);
+        a64_mov_rr(a,true,3,0);
+        a64_mov_rr(a,false,1,1);
+        a64_bind(a,again);
+        a64_emit(a,0x885FFC60); // ldaxr w0,[x3]
+        if name == "host_cas32" { a64_cmp(a,0,1,1,done); }
+        else if name == "host_swap32" { a64_mov_rr(a,false,2,1); }
+        else { a64_add_rr(a,false,2,0,1); }
+        a64_emit(a,0x8804FC62); // stlxr w4,w2,[x3]
+        a64_cmp(a,4,31,1,again);
+        a64_bind(a,done);
+        a64_emit(a,0xD5033BBF); // dmb ish
+    }
+    if result { a64_push_x22(a,0); }
+    a64_host_return(a);
 }
 
 fn a64_primitive(a: A64Asm&, lib: const wdec::Module&, imp: wdec::ImportRec,

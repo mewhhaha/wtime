@@ -2194,13 +2194,17 @@ fn a64_merge_parallel_chunks(
 }
 
 fn a64_link_helper(a: A64Asm&, m: const wdec::Module&, funcs: const i64[:], bytes: const u8[:], numbers: bool,
-    lib: wdec::Module&, labels: i64[>..]&, trap: i64) -> wtype::Error {
+    lib: wdec::Module&, labels: i64[>..]&, trap: i64, host: bool = false) -> wtype::Error {
     let features = wtype::features_all_phase3_core();
     let limits = wtype::limits_default();
     let decoded = wdec::decode_module(bytes,features,limits,lib);
     if !wtype::err_is_ok(decoded) { return decoded; }
     let valid = wval::validate_for_codegen(lib,features,limits);
     if !wtype::err_is_ok(valid) { return valid; }
+    if host {
+        let known = check_host_imports(lib);
+        if !wtype::err_is_ok(known) { return known; }
+    }
     for i in wdec::mod_total_funcs(lib) { labels.push(a64_new_label(a)); }
     var reserve: i64 = -1;
     var wide = false;
@@ -2262,6 +2266,7 @@ fn a64_link_helper(a: A64Asm&, m: const wdec::Module&, funcs: const i64[:], byte
         if needed_f.len > 0 && needed_f[i] == 0 { continue; }
         a64_bind(a,labels[i]);
         if numbers { a64_number_primitive(a,wdec::mod_slice(lib,imp.name_span),trap); }
+        else if host { a64_host_primitive(a,wdec::mod_slice(lib,imp.name_span),trap); }
         else { a64_primitive(a,lib,imp,reserve,wide,trap); }
     }
     var ignored = GuestDebug {};
@@ -2386,6 +2391,12 @@ fn compile_aarch64_elf(m: const wdec::Module&, cdylib: bool, numbers: const u8[:
     var labels: i64[>..] = [];
     var num = wdec::Module {};
     var num_labels: i64[>..] = [];
+    var extra = wdec::Module {};
+    var extra_labels: i64[>..] = [];
+    if !cdylib && HOST_MODULE.len > 0 {
+        let linked = a64_link_helper(a,m,func_lbls,HOST_MODULE,false,extra,extra_labels,trap_lbl,true);
+        if !wtype::err_is_ok(linked) { return linked; }
+    }
     for imp in m.imports {
         if cdylib { break; }
         let group = wdec::mod_slice(m,imp.module_span);
@@ -2393,7 +2404,7 @@ fn compile_aarch64_elf(m: const wdec::Module&, cdylib: bool, numbers: const u8[:
             if num_labels.len > 0 { continue; }
             let linked = a64_link_helper(a,m,func_lbls,numbers,true,num,num_labels,trap_lbl);
             if !wtype::err_is_ok(linked) { return linked; }
-        } else if group == "env" && labels.len == 0 {
+        } else if group == "env" && labels.len == 0 && !host_import(wdec::mod_slice(m,imp.name_span)) {
             let linked = a64_link_helper(a,m,func_lbls,process,false,lib,labels,trap_lbl);
             if !wtype::err_is_ok(linked) { return linked; }
         }
@@ -2408,6 +2419,8 @@ fn compile_aarch64_elf(m: const wdec::Module&, cdylib: bool, numbers: const u8[:
         }
         if num_labels.len > 0 && number_import(wdec::mod_slice(m,imp.module_span),wdec::mod_slice(m,imp.name_span)) &&
             a64_number_call(a,m,imp,num,num_labels,trap_lbl) { continue; }
+        if extra_labels.len > 0 && wdec::mod_slice(m,imp.module_span) == "env" && host_import(wdec::mod_slice(m,imp.name_span)) &&
+            a64_process_call(a,m,imp,extra,extra_labels,trap_lbl,true) { continue; }
         if labels.len > 0 && wdec::mod_slice(m,imp.module_span) == "env" &&
             a64_process_call(a,m,imp,lib,labels,trap_lbl) { continue; }
         if !a64_host_import(a,m,imp,wide,trap_lbl) {
@@ -2445,12 +2458,13 @@ fn compile_aarch64_elf(m: const wdec::Module&, cdylib: bool, numbers: const u8[:
 
     // Standalone Linux AArch64 _start
     a64_bind(a, entry_lbl);
-    a64_map(a,8192+24*(m.memories.len as u64),trap_lbl);
+    a64_map(a,if extra_labels.len > 0 { 16384 } else { 8192+24*(m.memories.len as u64) },trap_lbl);
     a64_mov_rr(a,true,26,0);
     a64_get_sp(a,25);
     a64_options(a);
     if (labels.len > 0 && !a64_private_init(a,lib,32,ARM_GLOBALS,trap_lbl)) ||
-        (num_labels.len > 0 && !a64_private_init(a,num,ARM_NUM_CTX,4096,trap_lbl)) {
+        (num_labels.len > 0 && !a64_private_init(a,num,ARM_NUM_CTX,4096,trap_lbl)) ||
+        (extra_labels.len > 0 && !a64_private_init(a,extra,ARM_HOST_CTX,ARM_HOST_CTX+64,trap_lbl)) {
         return wtype::err_new(wtype::ErrorKind.Link,"unsupported AArch64 process layout");
     }
     if pgo.path.len != 0 { a64_profile_init(a,pgo,trap_lbl); }
