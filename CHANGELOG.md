@@ -10,6 +10,8 @@ All notable changes to `wtime` are documented in this file.
   import tables. One such return makes `goosew` check for an unwind after every
   call in the linked program and disables its scalar-replacement passes, which
   cost Pen's embedded interpreter about 20 percent per frame.
+- Read standard input in 24 KiB chunks. A guest that receives 64 KiB messages
+  now needs three reads for each instead of sixteen.
 
 ## [0.18.39] - 2026-12-23
 
