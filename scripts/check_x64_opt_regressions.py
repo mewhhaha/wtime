@@ -827,6 +827,46 @@ def check_large_library_limit(aot: str, conf: str, tmp: Path) -> None:
         lib.wtime_aot_drop(inst)
 
 
+def check_scalar_trunc(aot: str, conf: str, tmp: Path) -> None:
+    """Conversions to signed i64 at their limits, with seven live locals around them."""
+    funcs, checks, traps = [], [], []
+    top = 1 << 63
+    keep = " ".join(f"(local.set {n} (i64.mul (local.get 1) (i64.const {n})))" for n in range(2, 9))
+    total = "(local.get 2)"
+    for n in range(3, 9):
+        total = f"(i64.add {total} (local.get {n}))"
+    for f, fmt, i, below, above in (("f64", "d", "i64", 0x43dfffffffffffff, 0xc3e0000000000001),
+                                    ("f32", "f", "i32", 0x5effffff, 0xdf000001)):
+        for op in ("trunc", "trunc_sat"):
+            funcs.append(f"""(func ${op}_{f} (param {f} i64) (result i64) {"(local i64)" * 7} {keep}
+                (i64.add (i64.{op}_{f}_s (local.get 0)) (i64.sub {total} (i64.mul (local.get 1) (i64.const 35)))))""")
+        bits = [struct.unpack("<Q" if fmt == "d" else "<I", struct.pack("<" + fmt, value))[0]
+                for value in (0.0, -0.0, 1.75, -1.75, 2.0**40, -2.0**40, 2.0**63, -2.0**63, 2.0**100,
+                              float("inf"), float("-inf"), float("nan"))] + [below, above]
+        for b in bits:
+            x = struct.unpack("<" + fmt, b.to_bytes(struct.calcsize(fmt), "little"))[0]
+            arg = f"({f}.reinterpret_{i} ({i}.const {b}))"
+            want = 0 if x != x else top - 1 if x >= top else -top if x < -top else int(x)
+            ops = ["trunc_sat"]
+            if -top <= x < top:
+                ops.append("trunc")
+            else:
+                traps.append(f"(module (func (export \"_start\") (drop (i64.trunc_{f}_s {arg}))))")
+            for op in ops:
+                checks.append(f"""(if (i64.ne (call ${op}_{f} {arg} (i64.const 123456789))
+                    (i64.const {want})) (then unreachable))""")
+    wasm = encode(conf, tmp, "scalar_trunc", f"""(module {" ".join(funcs)}
+        (func (export "_start") {" ".join(checks)}))""")
+    exe = tmp / "scalar_trunc"
+    run([aot, str(wasm), "--backend", "x64", "-o", str(exe)])
+    run([str(exe)])
+    for n, module in enumerate(traps):
+        wasm = encode(conf, tmp, f"scalar_trunc_{n}", module)
+        run([aot, str(wasm), "--backend", "x64", "-o", str(exe)])
+        res = subprocess.run([str(exe)], capture_output=True, text=True, timeout=60)
+        assert res.returncode != 0, f"an invalid conversion did not trap: {module}"
+
+
 def check_float_select(aot: str, conf: str, tmp: Path) -> None:
     funcs, checks = [], []
     for width, fmt, bits in (
@@ -3115,6 +3155,7 @@ def main() -> int:
         check_copy_root_and_dom_cmp(aot, conf, cli, tmp)
         check_bb_only_self_assign(aot, conf, wgoose, tmp)
         check_ubound_sib_movzx_and_vpair(aot, conf, tmp)
+        check_scalar_trunc(aot, conf, tmp)
         check_float_select(aot, conf, tmp)
         check_loop_pins(aot, conf, tmp)
         check_simd_constants(aot, conf, tmp)
@@ -3136,7 +3177,7 @@ def main() -> int:
         check_byte_filter_fused(aot, conf, cli, tmp)
         check_gemm_and_heap(aot, conf, cli, tmp)
         check_ecs_and_dce_and_compress(aot, conf, cli, tmp)
-    print("x64 opt regressions passed (crc32_avx2_leaf_traps, memory64_probe_r14, min_len_ror, copy_root_dom_cmp, bb_only_self_assign, ubound_sib_movzx_vpair, scalar_fp, sse2_fill, baseline_vreg, named calls, shared lookups, backward copies, compact initializers, switches, byte_hash, word_hash, fused_filter, gemm, heapsort, ecs, dce, compressed_elf)")
+    print("x64 opt regressions passed (scalar_trunc, crc32_avx2_leaf_traps, memory64_probe_r14, min_len_ror, copy_root_dom_cmp, bb_only_self_assign, ubound_sib_movzx_vpair, scalar_fp, sse2_fill, baseline_vreg, named calls, shared lookups, backward copies, compact initializers, switches, byte_hash, word_hash, fused_filter, gemm, heapsort, ecs, dce, compressed_elf)")
     return 0
 
 

@@ -3533,13 +3533,13 @@ fn vs_clobbers_vol(ins: const wdec::Instruction&, isa: i32) -> bool {
         || op == 0x3F || op == 0x40 || op == 0x25 || op == 0x26
         || op == 0xB5 || op == 0xBA
         || op == 0x96 || op == 0x97 || op == 0xA4 || op == 0xA5
-        || (op >= 0xA8 && op <= 0xB1)
+        || op == 0xAF || op == 0xB1
         || (isa < 2 && ((op >= 0x8D && op <= 0x90) || (op >= 0x9B && op <= 0x9E)))
         || ((ins.imm_kind == wdec::IMM_MEMARG || ins.imm_kind == wdec::IMM_MEMLANE) && ins.b != 0) {
         return true;
     }
     if op >= 0xFA00 {
-        if op >= 0xFC00 && op <= 0xFC03 { return false; }
+        if op >= 0xFC00 && op <= 0xFC06 && op != 0xFC05 { return false; }
         return true;
     }
     return false;
@@ -11815,6 +11815,39 @@ fn vs_step_float(
         return true, ip + 1;
     }
 
+    // i64.trunc[_sat]_f32/f64_s. An invalid input converts to MIN, the only
+    // result for which subtracting one overflows.
+    if op == 0xAE || op == 0xB0 || op == 0xFC04 || op == 0xFC06 {
+        let sat = op >= 0xFC00;
+        let is_f64 = op == 0xB0 || op == 0xFC06;
+        let v = vs_pop_float_raw(a, vs, offsets, is_f64);
+        let fx = vs_fval_to_xmm_rw(a, vs, offsets, v, is_f64);
+        let dst = vs_alloc_reg(a, vs, offsets);
+        let done = x64_new_label(a);
+        x64_cvttfp2si(a, true, is_f64, dst, fx);
+        x64_cmp_ri(a, true, dst, 1);
+        x64_jcc(a, CC_NO, done);
+        if !is_f64 { x64_sse_op(a, 0xF3, 0x5A, fx, fx); }
+        let limit = x64_add_u64_rodata(a, 0xc3e0000000000000); // -2^63
+        x64_sse_rip(a, 0x2E, fx, limit);
+        if !sat {
+            x64_jcc(a, CC_P, ctx.traps.invalid_conversion);
+            x64_jcc(a, CC_NE, ctx.traps.overflow);
+        } else {
+            let l_nan = x64_new_label(a);
+            x64_jcc(a, CC_P, l_nan);
+            x64_jcc(a, CC_BE, done);
+            x64_mov_ri64(a, dst, 0x7fffffffffffffff);
+            x64_jmp(a, done);
+            x64_bind(a, l_nan);
+            x64_xor_rr(a, false, dst, dst);
+        }
+        x64_bind(a, done);
+        vs_free_xmm(vs, fx);
+        vs.stack.push(VVal { kind: VK_REG, reg: dst, is64: true, .. });
+        return true, ip + 1;
+    }
+
     // Native XMM scalar float unary abs/neg (0x8B, 0x8C, 0x99, 0x9A) and sqrt (0x91, 0x9F)
     if op == 0x8B || op == 0x8C || op == 0x91 || op == 0x99 || op == 0x9A || op == 0x9F {
         let wide = op >= 0x99;
@@ -16384,7 +16417,7 @@ fn vs_step(
         if op == 0xFC0A || op == 0xFC0B {
             return vs_step_bulk(a, vs, m, ip, ctx, cold_stubs);
         }
-        if op >= 0xFC00 && op <= 0xFC03 {
+        if op >= 0xFC00 && op <= 0xFC06 && op != 0xFC05 {
             return vs_step_float(a, vs, m, ip, blocks, ctx, cold_stubs);
         }
         return vs_step_simd(a, vs, m, ip, blocks, ctx);
@@ -16626,7 +16659,7 @@ fn vs_step_fast_run(
             if op == 0xFC0A || op == 0xFC0B {
                 let h, nip = vs_step_bulk(a, vs, m, ip, ctx, cold_stubs);
                 handled = h; next_ip = nip;
-            } else if op >= 0xFC00 && op <= 0xFC03 {
+            } else if op >= 0xFC00 && op <= 0xFC06 && op != 0xFC05 {
                 let h, nip = vs_step_float(a, vs, m, ip, blocks, ctx, cold_stubs);
                 handled = h; next_ip = nip;
             } else {

@@ -12,6 +12,9 @@ All notable changes to `wtime` are documented in this file.
   cost Pen's embedded interpreter about 20 percent per frame.
 - Read standard input in 24 KiB chunks. A guest that receives 64 KiB messages
   now needs three reads for each instead of sixteen.
+- Convert floats to signed 64-bit integers with one instruction and one check in
+  x64 AOT code (`src/aot/x64_vreg.goose`). Such a conversion no longer moves the
+  live registers of its function to the stack.
 
 ## [0.18.40] - 2026-12-23
 
