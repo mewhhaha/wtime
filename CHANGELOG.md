@@ -4,6 +4,29 @@ All notable changes to `wtime` are documented in this file.
 
 ## Unreleased
 
+## [0.18.38] - 2026-12-23
+
+### Changed
+
+- Speed up x64 AOT compilation (`wtime-aot`) with 100% bit-exact ELF output
+  (`-16.6%` single-core, `-13.2%` wall / `-15.6%` CPU at `--jobs 4`, `-21.1%`
+  at `--baseline` on the 9.15 MiB 82,100-LOC `goosew` self-build Wasm):
+  - Shrink `wdec::Instruction` from 40 B to 32 B by packing `pool_start` and
+    `pool_len` into `u64_val2` (`src/decode/module.goose` and callers).
+  - Fuse streaming validation and instruction decoding into a single pass
+    (`sv_validate_and_decode_body`, `sv_scan_fast_decode`) with expanded fast
+    opcode coverage (`src/validate/streaming.goose`, `src/aot/x64_parallel.goose`).
+  - Add a 256-entry `DCE_OP_KIND` lookup table with 2-byte LEB fast paths in
+    `dce_scan_raw_body`, a `(type_idx, body_len)` uniqueness pre-filter in
+    `x64_compute_canon_raw`, and stack-allocated sparse passes in
+    `x64_scalarize_body` (`src/aot/x64_dce.goose`, `src/aot/x64_inline.goose`).
+  - Reuse worker `X64VState` and `VsInitScratch` buffers across bodies, pack
+    scope marks into `VsScopeMark`, guard cold vcache/flocal/gpconst/bound
+    checks, extract `vs_step_fast_scalar_call` and `vs_live_128`, and split
+    `vs_step` into focused sub-handlers with direct dispatch in
+    `vs_step_fast_run` (`src/aot/x64_vreg.goose`, `src/aot/x64_codegen.goose`,
+    `src/aot/x64_sparse.goose`, `src/aot/x64_asm.goose`).
+
 ## [0.18.37] - 2026-12-23
 
 ### Changed
