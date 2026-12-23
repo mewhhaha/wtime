@@ -1142,6 +1142,22 @@ fn x64_compile_func_body(
     let no_return_pc = inline_body || a.store_finish >= 0;
     let arg_base: i32 = if no_return_pc { 8 } else { 16 };
     let v_pro = vs;
+    if v_pro && vs_active && v_pro.local_disp.len > 0 && !inline_body && a.store_finish < 0 {
+        // Arguments that arrive on the stack stay there. The callee owns them
+        // until it writes results or tail call arguments over them, and by
+        // then every value it still needs has left its local.
+        var scalars: i64 = 0;
+        for i in 0..fn_ty.len1 { if offsets[i + 1] - offsets[i] == 8 { scalars += 1; } }
+        var si: i64 = 0;
+        for i in 0..fn_ty.len1 {
+            if fast_ret_kind == 0 {
+                v_pro.local_disp[i] = arg_base + incoming - offsets[i + 1];
+            } else if offsets[i + 1] - offsets[i] == 8 {
+                if si >= 5 { v_pro.local_disp[i] = (16 + (scalars - 1 - si) * 8) as! i32; }
+                si += 1;
+            }
+        }
+    }
     if v_pro && vs_active {
         if fast_ret_kind != 0 {
             var total_s: i64 = 0;
@@ -1250,10 +1266,10 @@ fn x64_compile_func_body(
                                 if lr >= 0 {
                                     let r = lr as! u8;
                                     x64_mov_rm(a, !v_pro.local_is_32[i], r, RBP, src_disp);
-                                    if v_pro.param_needs_home[i] {
+                                    if v_pro.param_needs_home[i] && dst_disp != src_disp {
                                         x64_mov_mr(a, true, RBP, dst_disp, r);
                                     }
-                                } else {
+                                } else if dst_disp != src_disp {
                                     x64_mov_rm(a, true, RAX, RBP, src_disp);
                                     x64_mov_mr(a, true, RBP, dst_disp, RAX);
                                 }
@@ -1274,6 +1290,7 @@ fn x64_compile_func_body(
                         let d0 = offsets[i] + 8;
                         let d1 = offsets[i + 1];
                         let hd1 = vs_ldisp(v_pro, offsets, i as u32);
+                        if hd1 == arg_base + incoming - d1 { continue; }
                         x64_mov_rm(a, true, RAX, RBP, arg_base + incoming - d0);
                         x64_mov_mr(a, true, RBP, hd1 + 8, RAX);
                         x64_mov_rm(a, true, RAX, RBP, arg_base + incoming - d1);
@@ -1291,10 +1308,10 @@ fn x64_compile_func_body(
                         if lr >= 0 {
                             let r = lr as! u8;
                             x64_mov_rm(a, !v_pro.local_is_32[i], r, RBP, src_disp);
-                            if v_pro.param_needs_home[i] {
+                            if v_pro.param_needs_home[i] && dst_disp != src_disp {
                                 x64_mov_mr(a, true, RBP, dst_disp, r);
                             }
-                        } else {
+                        } else if dst_disp != src_disp {
                             x64_mov_rm(a, true, RAX, RBP, src_disp);
                             x64_mov_mr(a, true, RBP, dst_disp, RAX);
                         }

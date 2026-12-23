@@ -15,6 +15,11 @@ All notable changes to `wtime` are documented in this file.
 - Convert floats to signed 64-bit integers with one instruction and one check in
   x64 AOT code (`src/aot/x64_vreg.goose`). Such a conversion no longer moves the
   live registers of its function to the stack.
+- Keep more values in registers in large x64 functions. Locals that live inside
+  one straight run of code get exact liveness from a linear scan, and the
+  dataflow covers 4096 of the others instead of 256.
+- Leave arguments that arrive on the stack where they are instead of copying
+  each one into the frame of an x64 function.
 
 ## [0.18.40] - 2026-12-23
 

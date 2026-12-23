@@ -991,6 +991,59 @@ def check_many_locals(aot: str, conf: str, tmp: Path) -> None:
         run([str(exe)])
 
 
+def check_stack_params(aot: str, conf: str, tmp: Path) -> None:
+    """Arguments on the stack are changed in place, then results and tail call arguments take their space."""
+    mask = 0xffffffff
+
+    def wide(p: list[int], turns: int, n: int) -> list[int]:
+        count, p = len(p), list(p)
+        for _ in range(turns):
+            for k in range(count):
+                p[k] = (p[k] * 3 + p[(k + 5) % count]) & mask
+        if n > 0:
+            return wide(p[1:12] if count == 14 else p[::-1] + p[:3], 2, n - 1)
+        return [p[-1], p[0], sum(p) & mask, p[count // 2], p[1]]
+
+    funcs = []
+    for count in (11, 14):
+        n, turns, vector, real, spare = count, count + 1, count + 2, count + 3, count + 4
+        gets = [f"(local.get {k})" for k in range(count)]
+        steps = " ".join(f"(local.set {k} (i32.add (i32.mul {gets[k]} (i32.const 3)) {gets[(k + 5) % count]}))"
+                         for k in range(count))
+        # Locals that are read after the loop make the frame larger than one byte reaches.
+        keep = " ".join(f"(local.set {spare + k} (i32.add {gets[k % count]} (i32.const {k})))" for k in range(24))
+        kept = " ".join(f"(if (i32.ne (local.get {spare + k}) (i32.add (local.get {spare + k % count}) "
+                        f"(i32.const {k - k % count}))) (then unreachable))" for k in range(24))
+        args = gets[1:12] if count == 14 else gets[::-1] + gets[:3]
+        total = gets[0]
+        for get in gets[1:]:
+            total = f"(i32.add {total} {get})"
+        funcs.append(f"""(func $wide{count} (param {"i32 " * (count + 2)} v128 f64) (result i32 i32 i32 i32 i32)
+            (local {"i32 " * 24}) {keep}
+            (loop $l {steps} (br_if $l (local.tee {turns} (i32.sub (local.get {turns}) (i32.const 1)))))
+            {kept}
+            (if (i32.ne (i32x4.extract_lane 2 (local.get {vector})) (i32.const 77)) (then unreachable))
+            (if (f64.ne (local.get {real}) (f64.const 2.5)) (then unreachable))
+            (if (i32.gt_s (local.get {n}) (i32.const 0))
+              (then (return_call $wide{25 - count} {" ".join(args)} (i32.sub (local.get {n}) (i32.const 1))
+                (i32.const 2) (local.get {vector}) (local.get {real}))))
+            {gets[-1]} {gets[0]} {total} {gets[count // 2]} {gets[1]})""")
+    checks = []
+    for n in range(4):
+        given = [(k + 1) * 0x01234567 + n & mask for k in range(14)]
+        for value in reversed(wide(given, 3, n)):
+            checks.append(value)
+        call = " ".join(f"(i32.const {v})" for v in given)
+        checks[-5:] = [f"(call $wide14 {call} (i32.const {n}) (i32.const 3) (v128.const i32x4 1 2 77 4) (f64.const 2.5))"
+                       + " ".join(f"(if (i32.ne (i32.const {v})) (then unreachable))" for v in checks[-5:])]
+    wasm = encode(conf, tmp, "stack_params", f"""(module {" ".join(funcs)}
+        (func (export "_start") {" ".join(checks)}))""")
+    exe = tmp / "stack_params"
+    for flags in ([], ["--opt-size"], ["--baseline"]):
+        run([aot, str(wasm), "--backend", "x64", *flags, "-o", str(exe)])
+        run([str(exe)])
+
+
 def check_float_select(aot: str, conf: str, tmp: Path) -> None:
     funcs, checks = [], []
     for width, fmt, bits in (
@@ -3282,6 +3335,7 @@ def main() -> int:
         check_scalar_trunc(aot, conf, tmp)
         check_stdin_sizes(aot, conf, tmp)
         check_many_locals(aot, conf, tmp)
+        check_stack_params(aot, conf, tmp)
         check_float_select(aot, conf, tmp)
         check_loop_pins(aot, conf, tmp)
         check_simd_constants(aot, conf, tmp)
