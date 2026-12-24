@@ -4735,7 +4735,7 @@ fn x64_sums_calls(a: const X64Asm&, m: const wdec::Module&, start: i64, end: i64
 
 // Leaves a function to the usual generator if that has much faster code for one of its loops, together with the
 // functions that such a loop calls.
-fn x64_leave_loops(a: const X64Asm&, m: const wdec::Module&, bi: i64, leave: bool[>..]&) {
+fn x64_leave_loops(a: const X64Asm&, m: const wdec::Module&, bi: i64, canon: i32[:], leave: bool[>..]&) {
     if x64_replaces_loop(a, m, bi) { leave[bi] = true; }
     let body = m.bodies[bi];
     let end = body.insns_start + body.insns_len;
@@ -4744,7 +4744,10 @@ fn x64_leave_loops(a: const X64Asm&, m: const wdec::Module&, bi: i64, leave: boo
         leave[bi] = true;
         var at = ip + 1;
         while m.insns[at].opcode != 0x0B {
-            if m.insns[at].opcode == 0x10 { leave[(m.insns[at].a as i64) - (m.imported_funcs as i64)] = true; }
+            if m.insns[at].opcode == 0x10 {
+                let callee = (m.insns[at].a as i64) - (m.imported_funcs as i64);
+                leave[if canon.len > 0 { canon[callee] as i64 } else { callee }] = true;
+            }
             at += 1;
         }
     }
@@ -4840,13 +4843,14 @@ fn compile_x64_emit_opt_bodies(
         // The usual generator replaces some loops by vector code or by nothing. Leave it the functions with such a loop.
         var leave: bool[>..] = [];
         leave.resize(m.bodies.len, false);
-        if ssa_library { for bi in m.bodies.len { if !skip[bi] { x64_leave_loops(a, m, bi, leave); } } }
+        if ssa_library { for bi in m.bodies.len { if !skip[bi] { x64_leave_loops(a, m, bi, canon, leave); } } }
         ssa_bodies(a, m, skip, leave, fast_lbls, func_lbls, traps, all_cold_stubs, stack_trap, ssa_labels, ssa_done);
         x64_map_record(func_lbls, ssa_labels);
         // Its code can use every vector register, so callers may no longer keep values there.
         for bi in m.bodies.len {
             let f = (m.imported_funcs as i64) + bi;
-            if ssa_done[bi] && f < a.numeric_leaves.len { a.numeric_leaves[f].preserves_high_xmm = false; }
+            let same = if use_icf && canon[bi] >= 0 { canon[bi] as i64 } else { bi };
+            if ssa_done[same] && f < a.numeric_leaves.len { a.numeric_leaves[f].preserves_high_xmm = false; }
         }
     }
     for ordinal in m.bodies.len {

@@ -371,7 +371,8 @@ def shapes():
     total = "(f64.const 0)"
     for k in range(6):
         total = f"(f64.add (f64.mul {total} (f64.const 1.5)) (local.get $s{k}))"
-    yield f"""{head} (func $leaf (param f64 f64 f64) (result f64) {LEAF})
+    for twin in ("", f"(func $twin (param f64 f64 f64) (result f64) {LEAF})"):  # with and without a function to fold with
+        yield f"""{head} {twin} (func $leaf (param f64 f64 f64) (result f64) {LEAF})
       (func (export "f") (param i32) (result i64) (local $p i32) {" ".join(f"(local $s{k} f64)" for k in range(6))}
         (loop $fill (f64.store (local.get $p) (f64.convert_i32_s (i32.sub (i32.rem_u (i32.mul (local.get $p) (i32.const 7919)) (i32.const 1000)) (i32.const 500))))
           (br_if $fill (i32.lt_u (local.tee $p (i32.add (local.get $p) (i32.const 8))) (i32.const 4096))))
@@ -379,6 +380,9 @@ def shapes():
         (loop $next {sums} {calls}
           (br_if $next (i32.lt_u (local.tee $p (i32.add (local.get $p) (i32.const 8))) (i32.const 3000))))
         (i64.reinterpret_f64 {total})))"""
+    yield (f'{head} (func (export "f") (param i32) (result i64) {"(local i64)" * 1500}'
+           + "".join(f"(if (i32.load8_u offset={k} (local.get 0)) (then (local.set {1 + k % 1500} (i64.add (local.get {1 + (k * 7 + 3) % 1500}) (i64.const {k})))))" for k in range(4000))
+           + "(local.get 1)" + "".join(f"(i64.xor (local.get {k + 1}))" for k in range(1, 1500)) + "))")
     yield (f'{head} (func (export "f") (param i32) (result i64) (local $x i64) (local $n i64) (local.set $x (i64.extend_i32_u (local.get 0)))'
            + "".join(f"(if (i32.and (local.get 0) (i32.const {1 << k % 5})) (then (local.set $n (i64.add (local.get $n) (i64.const {k})))))" for k in range(FAR // 9))
            + "(if (local.get 0) (then (nop)))" * FAR + "(i64.add (local.get $x) (local.get $n))))")
