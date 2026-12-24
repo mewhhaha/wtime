@@ -470,6 +470,13 @@ fn a64_host_import(a: A64Asm&, m: const wdec::Module&, imp: wdec::ImportRec, wid
         a64_clock(a,false,name == "gs_os_time_ns");
         return true;
     }
+    if group == "env" && (name == "gs_os_flush_stdout" || name == "emscripten_notify_memory_growth") {
+        // Output is never buffered here, so there is nothing to flush.
+        if ft.len1 > 1 || a64_slots(m,ft.start1,ft.len1) != ft.len1 || ft.len2 != 0 { return false; }
+        if ft.len1 == 1 { a64_pop_x22(a,0); }
+        a64_host_return(a);
+        return true;
+    }
     if group == "env" && (name == "gs_os_write_stdout" || name == "gs_os_write_stderr") {
         if ft.len2 > 1 { return false; }
         if ft.len2 == 1 && m.val_types[ft.start2].kind != wtype::ValKind.I32 &&

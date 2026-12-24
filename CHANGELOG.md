@@ -4,6 +4,15 @@ All notable changes to `wtime` are documented in this file.
 
 ## Unreleased
 
+## [0.18.47] - 2026-12-24
+
+### Fixed
+
+- Compile programs for aarch64 that flush standard output or report memory
+  growth (`gs_os_flush_stdout`, `emscripten_notify_memory_growth`).
+- Compile aarch64 programs and libraries with a branch over more than 1 MiB
+  of code. They failed with "relocation out of range".
+
 ## [0.18.46] - 2026-12-24
 
 ### Fixed
