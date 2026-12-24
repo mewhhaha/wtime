@@ -851,15 +851,26 @@ fn ssa_prepare(s: Ssa&, a: X64Asm&, m: const wdec::Module&, fast_lbls: const i64
     }
 }
 
+// Compile the functions that this generator can handle. All of them go before the other generator starts, so that the
+// arrays of the two are never open together: each array reserves its own part of the address space. A function whose skip
+// is set has no code of its own.
+fn ssa_bodies(a: X64Asm&, m: const wdec::Module&, skip: const bool[:], fast_lbls: const i64[:], func_lbls: const i64[:],
+              traps: X64Traps, stubs: ColdStubPool&, labels: i64[>..]&, done: bool[>..]&) {
+    var s = Ssa {};
+    ssa_prepare(s, a, m, fast_lbls);
+    for bi in m.bodies.len { done.push(!skip[bi] && ssa_compile(s, a, m, bi, traps, func_lbls, stubs)); }
+    labels.append(s.labels[..]);
+}
+
 // The stack entry of a function that has a register entry.
-fn ssa_stack_entry(s: const Ssa&, a: X64Asm&, m: const wdec::Module&, f: i64, stack: i64) {
+fn ssa_stack_entry(labels: const i64[:], a: X64Asm&, m: const wdec::Module&, f: i64, stack: i64) {
     let ty = m.subtypes[wdec_func_type(m, f as! u32)];
     let extra = max(ty.len1 - 5, 0);
     x64_bind(a, stack);
     a.last_push_end = -1;
     for k in 0..extra { x64_push_m(a, RSP, ((ty.len1 - 6 - k) * 8 + 8 + k * 8) as! i32); }
     for k in 0..min(ty.len1, 5) { x64_mov_rm(a, true, VS_FAST_ARGS[k], RSP, ((ty.len1 - 1 - k) * 8 + 8 + extra * 8) as! i32); }
-    x64_call(a, s.labels[f]);
+    x64_call(a, labels[f]);
     if extra > 0 { x64_add_ri(a, true, RSP, (extra * 8) as! i32); }
     // Results take the place of the arguments, below the return address.
     x64_movsd_rm(a, 15, RSP, 0);
@@ -870,9 +881,9 @@ fn ssa_stack_entry(s: const Ssa&, a: X64Asm&, m: const wdec::Module&, f: i64, st
 }
 
 // A register entry for a function that the other generator compiled with only a stack entry.
-fn ssa_register_entry(s: const Ssa&, a: X64Asm&, m: const wdec::Module&, f: i64, stack: i64) {
+fn ssa_register_entry(labels: const i64[:], a: X64Asm&, m: const wdec::Module&, f: i64, stack: i64) {
     let ty = m.subtypes[wdec_func_type(m, f as! u32)];
-    x64_bind(a, s.labels[f]);
+    x64_bind(a, labels[f]);
     a.last_push_end = -1;
     // The stack convention does not preserve these.
     for r in SSA_SAVES { if r != RBX { x64_push(a, r); } }

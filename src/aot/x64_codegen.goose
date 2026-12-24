@@ -4756,9 +4756,14 @@ fn compile_x64_emit_opt_bodies(
     let use_ssa = x64_optimize && a.native_program && a.trusted64 && !cdylib && !library && !a.exceptions && !a.native_gc && !a.baseline && !a.small
         && !spectre && !debug_info && pgo == null && !a.recording_layout && !a.splitting && !a.outlining && !a.windows_abi && !host_tail
         && stack_trap < 0 && allow_fast_tail && m.memories.len == 1 && m.imported_memories == 0 && m.tags.len == 0 && all_cold_stubs.memcpy_lbl >= 0;
-    var ssa = Ssa {};
+    var ssa_labels: i64[>..] = [];
     var ssa_done: bool[>..] = [];
-    if use_ssa { ssa_prepare(ssa, a, m, fast_lbls); ssa_done.resize(m.bodies.len, false); x64_map_record(func_lbls, ssa.labels); }
+    if use_ssa {
+        var skip: bool[>..] = [];
+        for bi in m.bodies.len { skip.push(use_dce && live_funcs[bi] == 0 || use_icf && canon[bi] != (bi as i32)); }
+        ssa_bodies(a, m, skip, fast_lbls, func_lbls, traps, all_cold_stubs, ssa_labels, ssa_done);
+        x64_map_record(func_lbls, ssa_labels);
+    }
     for ordinal in m.bodies.len {
         let pg_ord = pgo;
         let bi = if pg_ord { pgo_body(pg_ord, ordinal) } else { ordinal };
@@ -4766,16 +4771,16 @@ fn compile_x64_emit_opt_bodies(
             let dfi = (m.imported_funcs as i64) + bi;
             a.labels[func_lbls[dfi]] = a.labels[traps.unreachable];
             if fast_lbls[dfi] >= 0 { a.labels[fast_lbls[dfi]] = a.labels[traps.unreachable]; }
-            if use_ssa && ssa.labels[dfi] >= 0 { a.labels[ssa.labels[dfi]] = a.labels[traps.unreachable]; }
+            if use_ssa && ssa_labels[dfi] >= 0 { a.labels[ssa_labels[dfi]] = a.labels[traps.unreachable]; }
             continue;
         }
         if use_icf && canon[bi] != (bi as i32) {
             continue;
         }
         if use_ssa {
-            if ssa_compile(ssa, a, m, bi, traps, func_lbls, all_cold_stubs) { ssa_done[bi] = true; continue; }
+            if ssa_done[bi] { continue; }
             let sfi = (m.imported_funcs as i64) + bi;
-            if ssa.labels[sfi] >= 0 && fast_lbls[sfi] < 0 { ssa_register_entry(ssa, a, m, sfi, func_lbls[sfi]); }
+            if ssa_labels[sfi] >= 0 && fast_lbls[sfi] < 0 { ssa_register_entry(ssa_labels, a, m, sfi, func_lbls[sfi]); }
         }
         let e = x64_compile_func(a, m, bi, func_lbls, traps, grow_guards, dispatch, pgo, vectors,
             -1,-1,[],spectre,-1,slots,segments,0,allocation,fields,false,stack_trap,debug_info,guard_funcs,host_tail,&all_cold_stubs,roles,fast_lbls);
@@ -4820,7 +4825,7 @@ fn compile_x64_emit_opt_bodies(
     x64_flush_cold(a);
     if use_ssa {
         for bi in 0..m.bodies.len {
-            if ssa_done[bi] { let sfi = (m.imported_funcs as i64) + bi; ssa_stack_entry(ssa, a, m, sfi, func_lbls[sfi]); }
+            if ssa_done[bi] { let sfi = (m.imported_funcs as i64) + bi; ssa_stack_entry(ssa_labels, a, m, sfi, func_lbls[sfi]); }
         }
     }
     // Entry adapters can live in the cold section. Their labels are final only
@@ -4834,7 +4839,7 @@ fn compile_x64_emit_opt_bodies(
                 if fast_lbls[fidx] >= 0 && fast_lbls[cfidx] >= 0 {
                     a.labels[fast_lbls[fidx]] = a.labels[fast_lbls[cfidx]];
                 }
-                if use_ssa && ssa.labels[fidx] >= 0 && ssa.labels[cfidx] >= 0 { a.labels[ssa.labels[fidx]] = a.labels[ssa.labels[cfidx]]; }
+                if use_ssa && ssa_labels[fidx] >= 0 && ssa_labels[cfidx] >= 0 { a.labels[ssa_labels[fidx]] = a.labels[ssa_labels[cfidx]]; }
             }
         }
     }
