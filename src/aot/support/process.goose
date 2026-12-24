@@ -207,6 +207,18 @@ fn root_grant() -> i64 {
 // Static data is not cleared for each call, unlike a local array.
 var QUICK: u8[4096] = [0; 4096];
 
+fn path_word(b: const u8[:]) -> u64 {
+    assert(b.len >= 8);
+    return (b[0] as u64) | ((b[1] as u64) << 8) | ((b[2] as u64) << 16) | ((b[3] as u64) << 24) |
+        ((b[4] as u64) << 32) | ((b[5] as u64) << 40) | ((b[6] as u64) << 48) | ((b[7] as u64) << 56);
+}
+
+// Marks the highest bit of each byte that is c. A mark above another one can be wrong.
+inline fn marks_of(word: u64, c: u8) -> u64 {
+    let w = word ^ ((c as u64) * 0x0101010101010101);
+    return (w - 0x0101010101010101) & ~w & 0x8080808080808080;
+}
+
 // Puts an absolute path into QUICK as a name in a granted root directory, and
 // returns the descriptor of that. Returns -2 when the general case has to
 // decide: normalize() accepts or refuses the path by other rules, or no root is
@@ -215,18 +227,36 @@ fn quick_name(ptr: i64, len: i64) -> i64 {
     if len < 2 || len >= QUICK.len { return -2; }
     let root = root_grant();
     if root < 0 { return -2; }
-    guest_copy(ptr, QUICK[..len]);
-    if QUICK[0] != '/' || QUICK[len - 1] == '/' { return -2; }
-    // A component that starts with a dot can be a parent. Relative names
-    // start after the first slash.
-    var before: u8 = '/';
-    for i in 1..len {
-        let c = QUICK[i];
-        if c == 0 || (before == '/' && (c == '/' || (c == '.' && (i + 1 == len || QUICK[i + 1] == '.' || QUICK[i + 1] == '/')))) { return -2; }
-        QUICK[i - 1] = c;
-        before = c;
+    // The first byte only has to be a slash. The name starts after it.
+    guest_copy(ptr, QUICK[..1]);
+    if QUICK[0] != '/' { return -2; }
+    let n = len - 1;
+    guest_copy(ptr + 1, QUICK[..n]);
+    if QUICK[n - 1] == '/' { return -2; }
+    // A component that starts with a dot can be a parent. Take eight bytes at
+    // a time while none is zero, and no slash has a slash or a dot after it.
+    var i: i64 = 0;
+    var before: u64 = 0x80; // marks a slash before the next byte
+    while i < n {
+        if i + 8 <= n {
+            let word = path_word(QUICK[i..i + 8]);
+            let slashes = marks_of(word, '/');
+            let ends = slashes | marks_of(word, '.');
+            if (marks_of(word, 0) | (((slashes << 8) | before) & ends)) == 0 {
+                before = slashes >> 56;
+                i += 8;
+                continue;
+            }
+        }
+        let stop = if i + 8 < n { i + 8 } else { n };
+        while i < stop {
+            let c = QUICK[i];
+            if c == 0 || (before != 0 && (c == '/' || (c == '.' && (i + 1 == n || QUICK[i + 1] == '.' || QUICK[i + 1] == '/')))) { return -2; }
+            before = if c == '/' { 0x80 } else { 0 };
+            i += 1;
+        }
     }
-    QUICK[len - 1] = 0;
+    QUICK[n] = 0;
     return root;
 }
 
@@ -365,11 +395,10 @@ export fn getcwd(dst: i64, size: i64) -> i64 {
 export fn gs_os_realpath(ptr: i64, len: i64, dst: i64, size: i64) -> i64 {
     let fd = open_path(ptr, len, true, 0x280000, 0);
     if fd < 0 { return -1; }
-    var path: u8[4096] = [0; 4096];
-    let n = descriptor_path(fd, path);
+    let n = descriptor_path(fd, QUICK);
     let _ = sys_close(fd);
     if n <= 0 || n > size { return -1; }
-    guest_store(dst, path[..n]);
+    guest_store(dst, QUICK[..n]);
     return n;
 }
 
@@ -560,33 +589,32 @@ fn heap_take(heap: i64, count: i64) -> i64 {
 
 fn list_files(fd: i64, buf: i64, limit: i64) -> i64 {
     let heap = buf + (limit + 1) * 2;
-    var data: u8[4096] = [0; 4096];
     var total: i64 = 0;
     var count: i64 = 0;
     while true {
-        let n = sys_getdents(fd, data);
+        let n = sys_getdents(fd, input_chunk);
         if n == -4 { continue; }
         if n < 0 { return -1; }
         if n == 0 { break; }
         var pos: i64 = 0;
         while pos < n {
             if n - pos < 20 { return -1; }
-            let size = (data[pos + 16] as i64) + (data[pos + 17] as i64) * 256;
+            let size = (input_chunk[pos + 16] as i64) + (input_chunk[pos + 17] as i64) * 256;
             if size < 20 || size > n - pos { return -1; }
             let start = pos + DIRENT_NAME;
             pos += size;
             var end = start;
             var skip = false;
-            while end < pos && data[end] != 0 {
-                if data[end] == 10 { skip = true; }
+            while end < pos && input_chunk[end] != 0 {
+                if input_chunk[end] == 10 { skip = true; }
                 end += 1;
             }
             if end == pos { return -1; }
             let len = end - start;
             if skip || len == 0 { continue; }
-            if data[start] == 46 && (len == 1 || (len == 2 && data[start + 1] == 46)) { continue; }
+            if input_chunk[start] == 46 && (len == 1 || (len == 2 && input_chunk[start + 1] == 46)) { continue; }
             if len + 1 > limit - total { return -1; }
-            for i in len { buffer_put(buf + total + i, data[start + i]); }
+            for i in len { buffer_put(buf + total + i, input_chunk[start + i]); }
             buffer_put(buf + total + len, 0);
             heap_insert(heap, count, buf + total);
             count += 1;
