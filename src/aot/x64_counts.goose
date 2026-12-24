@@ -174,10 +174,10 @@ fn x64_map_counts(a: X64Asm&) {
     x64_syscall(a);
 }
 
-// inc dword [counter of the block]
+// lock inc dword [counter of the block]: processes share the file.
 fn x64_count_block(a: X64Asm&, ip: i64) {
     let at = (COUNT_BASE + COUNT_HEADER + ip * 4) as! u32;
-    a.code.append([0xFF as u8, 0x04, 0x25, at as! u8, (at >> 8) as! u8, (at >> 16) as! u8, (at >> 24) as! u8]);
+    a.code.append([0xF0 as u8, 0xFF, 0x04, 0x25, at as! u8, (at >> 8) as! u8, (at >> 16) as! u8, (at >> 24) as! u8]);
 }
 
 struct SsaLink { freq: f64 = 0.0, from: i64 = 0, to: i64 = 0 }

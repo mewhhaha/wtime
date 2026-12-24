@@ -21,6 +21,12 @@ All notable changes to `wtime` are documented in this file.
   A TypeScript compiler that looks up 21,000 names spends half as many
   instructions on them.
 
+### Fixed
+
+- With `--optimize`, a negative `i32` constant passed as the sixth or a later
+  argument could arrive with wrong upper bits, so that `i64.extend_i32_u` of it
+  gave another number.
+
 ## [0.18.50] - 2026-12-24
 
 ### Added
