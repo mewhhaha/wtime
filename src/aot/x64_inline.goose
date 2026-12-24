@@ -481,7 +481,7 @@ fn x64_inline_module(m: const wdec::Module&, out: wdec::Module&, cdylib: bool = 
                 out.bodies[bi].locals_len = new_locs.len;
                 out.bodies[bi].maximum_nesting = new_max_nest;
                 out.bodies[bi].stack_peak = new_stack_peak;
-                out.bodies[bi].needs_stack_restore = new_restore;
+                out.bodies[bi].needs_stack_restore = new_restore && fold_restore_needed(out, bi);
                 total_added += added_insns;
                 pass_changed = true;
                 any_inlined = true;
@@ -993,6 +993,13 @@ const X64_DEEP_BYTES: i64 = 262144;
 
 // Unpack the views of a body and simplify what that shows.
 fn x64_simplify_body(m: wdec::Module&, bi: i64, loads: bool, deep: bool, fold: FoldState&, plan: u8[>..]&, dead: bool[>..]&, out: wdec::Instruction[>..]&) -> bool {
+    let changed = x64_simplify_steps(m, bi, loads, deep, fold, plan, dead, out);
+    // Removed checks were often the only branches that left values behind.
+    if changed && m.bodies[bi].needs_stack_restore && !fold_restore_needed(m, bi) { m.bodies[bi].needs_stack_restore = false; }
+    return changed;
+}
+
+fn x64_simplify_steps(m: wdec::Module&, bi: i64, loads: bool, deep: bool, fold: FoldState&, plan: u8[>..]&, dead: bool[>..]&, out: wdec::Instruction[>..]&) -> bool {
     var changed = x64_scalarize_body(m, bi);
     let body = m.bodies[bi];
     if !deep && body.insns_len > 1500 { return changed; }

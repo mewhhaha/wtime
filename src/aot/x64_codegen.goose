@@ -2112,7 +2112,9 @@ fn x64_compile_func_body(
                 !spectre && !controls && !hr_active && !sw_active && !a.exceptions &&
                 !a.recording_layout && !a.outlining && !debug_info && !inline_body &&
                 !a.windows_abi && !a.small && sums.count == 0 && v_st && vs_active {
-                vs_pin_loop(a, v_st, pins, m, body_idx, ip, body_end_ip, offsets);
+                let kernels = !store && !recording && m.memories.len > 0 && m.imported_memories == 0 && !first_memory.shared
+                    && steps.len == 0 && !primary64 && !a.free_r13_r14;
+                vs_pin_loop(a, v_st, pins, m, body_idx, ip, body_end_ip, offsets, kernels);
             }
             if op == 0x03 && optimize && !store && !recording && !a.outlining && !a.recording_layout {
                 // In library functions, preserve the loop alignment
@@ -2320,8 +2322,9 @@ fn x64_compile_func_body(
                         x64_flush_loop_tail(a, blk.end_lbl);
                     }
                 }
-                if ip == pins.end && v_st { vs_unpin_loop(a, v_st, pins, offsets); }
+                if ip == pins.end && !pins.at_label && v_st { vs_unpin_loop(a, v_st, pins, offsets); }
                 x64_bind(a, blk.end_lbl);
+                if ip == pins.end && v_st { vs_unpin_loop(a, v_st, pins, offsets); }
                 if ip == sums.exit_ip && v_st { float_sums_exit(a, v_st, offsets, sums); }
                 if v_st && vs_active {
                     vs_on_end(v_st);

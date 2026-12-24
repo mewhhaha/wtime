@@ -3499,6 +3499,21 @@ fn vs_scratch_clear(sc: VsInitScratch&) {
     sc.is_spill.clear();
 }
 
+// How many loops repeat the code here. An `if` inside the innermost loop
+// makes it run in some iterations only, so it counts one loop less; ifs
+// around an inner loop do not make that loop cheaper.
+fn vs_weight_depth(kinds: const u8[:], loop_depth: i64) -> i64 {
+    if loop_depth == 0 { return 0; }
+    var ifs: i64 = 0;
+    var k = kinds.len;
+    while k > 0 {
+        k -= 1;
+        if kinds[k] == 1 { break; }
+        if kinds[k] == 2 { ifs += 1; }
+    }
+    return max(loop_depth - ifs, 1);
+}
+
 fn vs_sort_sc_cands(sc: VsInitScratch&, which: i32) {
     let n = if which == 0 { sc.u_list.len }
         else if which == 1 { sc.gp_cands.len }
@@ -4300,7 +4315,7 @@ fn vs_init<ReserveXmm>(
                 outer_if_depth += 1;
             }
             let bw_c: i64 = if outer_if_depth == 0 { 4 } else if outer_if_depth == 1 { 2 } else { 1 };
-            let eff_c = if if_in_loop > 0 { if loop_depth > if_in_loop { loop_depth - if_in_loop } else { 1 } } else { loop_depth };
+            let eff_c = vs_weight_depth(sc.block_kind[..], loop_depth);
             cur_w = if eff_c == 0 { bw_c }
                 else if outer_if_depth >= 3 { (1 as i64) << (if eff_c > 4 { 4 } else { eff_c as u32 }) }
                 else if outer_if_depth == 2 { (1 as i64) << (if eff_c > 4 { 8 } else { (eff_c * 2) as u32 }) }
@@ -4326,7 +4341,7 @@ fn vs_init<ReserveXmm>(
             sc.block_kind.push(1);
             loop_depth += 1;
             let bw_c: i64 = if outer_if_depth == 0 { 4 } else if outer_if_depth == 1 { 2 } else { 1 };
-            let eff_c = if if_in_loop > 0 { if loop_depth > if_in_loop { loop_depth - if_in_loop } else { 1 } } else { loop_depth };
+            let eff_c = vs_weight_depth(sc.block_kind[..], loop_depth);
             cur_w = if eff_c == 0 { bw_c }
                 else if outer_if_depth >= 3 { (1 as i64) << (if eff_c > 4 { 4 } else { eff_c as u32 }) }
                 else if outer_if_depth == 2 { (1 as i64) << (if eff_c > 4 { 8 } else { (eff_c * 2) as u32 }) }
@@ -4382,7 +4397,7 @@ fn vs_init<ReserveXmm>(
                     } else if k == 2 { if_in_loop -= 1; }
                     else if k == 3 { outer_if_depth -= 1; }
                     let bw_c: i64 = if outer_if_depth == 0 { 4 } else if outer_if_depth == 1 { 2 } else { 1 };
-                    let eff_c = if if_in_loop > 0 { if loop_depth > if_in_loop { loop_depth - if_in_loop } else { 1 } } else { loop_depth };
+                    let eff_c = vs_weight_depth(sc.block_kind[..], loop_depth);
                     cur_w = if eff_c == 0 { bw_c }
                         else if outer_if_depth >= 3 { (1 as i64) << (if eff_c > 4 { 4 } else { eff_c as u32 }) }
                         else if outer_if_depth == 2 { (1 as i64) << (if eff_c > 4 { 8 } else { (eff_c * 2) as u32 }) }
@@ -6401,21 +6416,32 @@ fn vs_init<ReserveXmm>(
 // locals may own it), and keep the function's register masks unchanged.
 root struct LoopPins {
     end: i64 = -1,
+    at_label: bool = false, // end is the block around the loop, after its label
+    written: bool[>..] = [], // whether the loop writes each borrowed local
     homes: u32[>..] = [],
     locals: u32[>..] = [],
 }
 
+// `kernels`: the vector loop kernels may still claim this loop, and they need
+// it unpinned. They all read memory.
 fn vs_pin_loop(a: X64Asm&, vs: X64VState&, pins: LoopPins&, m: const wdec::Module&,
-               bi: i64, ip: i64, end: i64, offsets: const i32[:]) {
+               bi: i64, ip: i64, end: i64, offsets: const i32[:], kernels: bool) {
     let n = vs.local_reg.len;
     if n < 8 || n > 256 || vs.pinned_mask == 0 || vs.frameless || vs.push_frame || vs.save_heights { return; }
     var score: i32[256] = [0; 256];
+    var wide: bool[256] = [false; 256];
+    var writes: bool[256] = [false; 256];
     var loop_depth: i64[4] = [0; 4];
     var nested: i64 = 0;
     var depth: i64 = 0;
     var taken = vs_reg_bit(RDI) | vs_reg_bit(R11) | vs_reg_bit(R15);
     var latch = false;
     var stop: i64 = -1;
+    // A loop that leaves through the block right around it, as in `block loop br_if 1`.
+    let wrapped = ip > m.bodies[bi].insns_start && m.insns[ip - 1].opcode == 0x02
+        && m.insns[ip - 1].imm_kind == wdec::IMM_BLOCK && (m.insns[ip - 1].u64_val as! i64) == -64;
+    var leaves = false;
+    var loads = false;
     let limit = if end-ip > 1024 { ip+1024 } else { end };
     for p in (ip+1)..limit {
         let ins = m.insns[p];
@@ -6431,12 +6457,15 @@ fn vs_pin_loop(a: X64Asm&, vs: X64VState&, pins: LoopPins&, m: const wdec::Modul
                 nested += 1;
             }
         } else if op == 0x0C || op == 0x0D {
-            if (ins.a as i64) > depth { return; }
+            if (ins.a as i64) == depth + 1 && wrapped { leaves = true; }
+            else if (ins.a as i64) > depth { return; }
             if (ins.a as i64) == depth { latch = true; }
         } else if op >= 0x20 && op <= 0x22 {
             let r = vs.local_reg[ins.a];
             if r >= 0 { taken |= vs_reg_bit(r as u8); }
-            else { score[ins.a] += (1 as i32) << (nested as u32); }
+            // A read costs a load every pass; a write that nothing reads in
+            // the loop is worth less.
+            else { let w: i32 = if op == 0x20 { 4 } else { 1 }; score[ins.a] += w << (nested as u32); if op != 0x20 { writes[ins.a] = true; } }
         } else if (op >= 6 && op < 0x1A) || op == 0x1F || (op >= 0xD0 && op < 0xFC00)
             || (op >= 0xFC08 && op < 0xFD00) || op >= 0xFE00 || vs_clobbers(ins, m.imported_funcs, false, false, false, a.isa) {
             // Calls, br_table, returns, exceptions and other nonlocal exits.
@@ -6444,35 +6473,40 @@ fn vs_pin_loop(a: X64Asm&, vs: X64VState&, pins: LoopPins&, m: const wdec::Modul
         } else if vs_clobbers_vol(ins, a.isa) {
             taken |= vs.vol_pinned_mask;
         }
+        if ins.imm_kind == wdec::IMM_MEMARG && op >= 0x28 && op <= 0x35 || op >= 0xFD00 { loads = true; }
     }
     if !latch || stop < 0 { return; }
+    if leaves && (kernels && loads || !(stop + 1 < end && m.insns[stop + 1].opcode == 0x0B)) { return; }
     let ty = m.subtypes[m.functions[bi]];
     let body = m.bodies[bi];
     for i in 0..n {
         if score[i] == 0 { continue; }
         let kind = if i < ty.len1 { m.val_types[ty.start1+i].kind }
             else { m.local_types[body.locals_start+i-ty.len1].kind };
-        if kind != wtype::ValKind.I32 || vs.local_forward[i] ||
+        wide[i] = kind == wtype::ValKind.I64;
+        if kind != wtype::ValKind.I32 && kind != wtype::ValKind.I64 || vs.local_forward[i] ||
             (vs.local_is_const.len > 0 && vs.local_is_const[i]) { score[i] = 0; }
     }
     for i in 0..n {
         let reg = vs.local_reg[i];
         if reg < 0 || (taken & vs_reg_bit(reg as u8)) != 0 { continue; }
         var best: i64 = -1;
-        var weight: i32 = 1;
+        var weight: i32 = 3; // even one read a pass costs a load each time
         for j in 0..n {
-            if score[j] > weight { best = j; weight = score[j]; }
+            if score[j] > weight && (!vs.reg_is_i32[reg] || !wide[j]) { best = j; weight = score[j]; }
         }
         if best < 0 { break; }
         let r = reg as u8;
         taken |= vs_reg_bit(r);
         score[best] = 0;
         x64_mov_mr(a, true, RBP, vs_ldisp(vs, offsets, i as u32), r);
-        x64_mov_rm(a, false, r, RBP, vs_ldisp(vs, offsets, best as u32));
+        x64_mov_rm(a, wide[best], r, RBP, vs_ldisp(vs, offsets, best as u32));
         vs.local_reg[best] = reg;
         pins.locals.push(best as u32);
         pins.homes.push(i as u32);
-        pins.end = stop;
+        pins.written.push(writes[best]);
+        pins.end = if leaves { stop + 1 } else { stop };
+        pins.at_label = leaves;
     }
 }
 
@@ -6480,13 +6514,15 @@ fn vs_unpin_loop(a: X64Asm&, vs: X64VState&, pins: LoopPins&, offsets: const i32
     for k in 0..pins.locals.len {
         let idx = pins.locals[k];
         let r = vs.local_reg[idx] as u8;
-        x64_mov_mr(a, true, RBP, vs_ldisp(vs, offsets, idx), r);
+        if pins.written[k] { x64_mov_mr(a, true, RBP, vs_ldisp(vs, offsets, idx), r); }
         x64_mov_rm(a, true, r, RBP, vs_ldisp(vs, offsets, pins.homes[k]));
         vs.local_reg[idx] = -1;
     }
     pins.locals.clear();
     pins.homes.clear();
+    pins.written.clear();
     pins.end = -1;
+    pins.at_label = false;
 }
 
 fn vs_emit_save_callee(a: X64Asm&, vs: const X64VState&) {
