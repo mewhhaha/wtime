@@ -666,6 +666,16 @@ export fn wt_lanes_close() -> i32 {
     return 1;
 }
 
+// Before a fork: clears the pages that lie in count elements of size bytes and shares them with the children, so
+// that each process reads what another one stores there.
+export fn wt_memory_share(ptr: i64, count: i64, size: i64) -> i32 {
+    guest_check(ptr, count * size);
+    let start = (store_address(ptr) + PAGE - 1) & -PAGE;
+    let end = (store_address(ptr) + count * size) & -PAGE;
+    // MAP_SHARED | MAP_FIXED | MAP_ANONYMOUS | MAP_NORESERVE
+    return if end > start && sys_map(start, end - start, 3, 0x4031, -1, 0) == start { 1 } else { 0 };
+}
+
 // Stores { mode, bytes, mtime ns, ctime ns, inode, device } for a path.
 export fn wt_stat(ptr: i64, len: i64, out: i64) -> i32 {
     guest_check(out, 48);

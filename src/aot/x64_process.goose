@@ -21,7 +21,7 @@ fn x64_only_import(name: const u8[:]) -> bool {
     return name == "wt_snapshot" || name == "wt_stat" || name == "gs_os_is_terminal" ||
         name == "wt_fork" || name == "wt_fork_send" || name == "wt_fork_receive" || name == "wt_fork_wait" ||
         name == "wt_fork_detach" || name == "wt_fork_poll" || name == "wt_lanes_open" || name == "wt_lanes_enter" || name == "wt_lanes_save" ||
-        name == "wt_lanes_close";
+        name == "wt_lanes_close" || name == "wt_memory_share";
 }
 
 fn process_import(name: const u8[:]) -> bool {

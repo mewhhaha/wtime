@@ -415,6 +415,14 @@ ends, unless the child called `wt_fork_detach`. `--output-limit` counts for each
 | `wt_fork_detach() -> i32` | In a child: go on when the parent ends, with `/dev/null` as standard output and error. 1 on success. The parent can still wait for it. |
 | `wt_fork_poll(milliseconds) -> i64` | The handle of a child that sent something or ended, or 0 when there was none for that long. A negative time has no end. |
 
+A program can keep memory in common with its children. `wt_memory_share(elements,
+size) -> i32` takes a Goose slice and the size of an element in bytes. Before a
+fork it clears the whole 4 KiB pages in the slice and shares them: the parent and
+every later child read what the others write there. It returns 1 on success, and 0
+when the slice has no whole page or the system refuses. Writes appear in the
+order in which a process makes them, and nothing else synchronizes the processes.
+An image has the values of its time.
+
 Children can also append to the program's growable arrays where the parent reads
 them in place. This needs goosew's sparse memory64 layout with regions of at
 least 256 MiB and an import of `wt_snapshot`. The upper half of each region is
