@@ -3442,8 +3442,8 @@ def check_dead_try_table(aot, conf, tmp):
     assert run([str(exe)]).stdout == "1006\n"
 
 
-def check_tail_call_registers(aot: str, conf: str, runner: str, tmp: Path):
-    """A function that tail-calls through a table, a reference or an import keeps its caller's registers."""
+def check_outside_call_registers(aot: str, conf: str, runner: str, tmp: Path):
+    """A function that calls or tail-calls outside code keeps its caller's registers."""
     n = 9
     mask = 0xFFFFFFFF
     step = " ".join(f"(local.set {i} (i32.add (i32.mul (local.get {i}) (i32.const 3)) (local.get {(i + 1) % n})))"
@@ -3454,31 +3454,38 @@ def check_tail_call_registers(aot: str, conf: str, runner: str, tmp: Path):
             values[i] = values[i] * 3 + values[(i + 1) % n] & mask
     checks = " ".join(f"(if (i32.ne (local.get {i}) (i32.const {v})) (then unreachable))" for i, v in enumerate(values))
     args = " ".join(f"(local.get {i})" for i in range(4))
-    tails = {
+    calls = {
         "table": f"(return_call_indirect (type $t) {args} (i32.const 1))",
         "reference": f"(return_call_ref $t {args} (ref.func $sum))",
         "import": f"(return_call $write {args})",
         "table-import": f"(return_call_indirect (type $t) {args} (i32.const 0))",
+        "plain-import": f"(call $write {args})",
+        "plain-table-import": f"(call_indirect (type $t) {args} (i32.const 0))",
     }
+    # Long enough that the compiler does not inline the function.
+    pad = "(global.set 0 (i32.add (global.get 0) (i32.const 1)))" * 60
     qemu = shutil.which("qemu-aarch64-static") or shutil.which("qemu-aarch64")
-    for name, tail in tails.items():
-        # The tail call writes zero vectors, so the import has no output.
-        wasm = encode(conf, tmp, f"tail_registers_{name}", f"""(module
+    for name, call in calls.items():
+        # The call writes zero vectors, so the import has no output.
+        wasm = encode(conf, tmp, f"outside_registers_{name}", f"""(module
           (type $t (func (param i32 i32 i32 i32) (result i32)))
           (import "wasi_snapshot_preview1" "fd_write" (func $write (type $t)))
           (memory (export "memory") 1) (table funcref (elem $write $sum)) (elem declare func $sum)
           (func $sum (type $t) (i32.add (i32.add (local.get 0) (local.get 1)) (i32.add (local.get 2) (local.get 3))))
-          (func $tail (type $t) {tail})
+          (global (mut i32) (i32.const 0))
+          (func $outside (type $t) {pad} {call})
+          (func $middle (type $t) {pad} (i32.add (call $outside {args}) (i32.const 1)))
           (func $live (local {"i32 " * n}) (local $n i32)
             {" ".join(f"(local.set {i} (i32.const {i + 1}))" for i in range(n))}
             (loop $l {step}
-              (drop (call $tail (i32.const 1) (i32.const 64) (i32.const 0) (i32.const 72)))
+              (drop (call $outside (i32.const 1) (i32.const 64) (i32.const 0) (i32.const 72)))
               {step}
+              (drop (call $middle (i32.const 1) (i32.const 64) (i32.const 0) (i32.const 72)))
               (br_if $l (i32.lt_u (local.tee $n (i32.add (local.get $n) (i32.const 1))) (i32.const 10))))
             {checks})
           (func (export "_start") (call $live)))""")
         run([runner, str(wasm)])
-        exe = tmp / f"tail_registers_{name}"
+        exe = tmp / f"outside_registers_{name}"
         run([aot, str(wasm), "--backend", "x64", "-o", str(exe)])
         run([str(exe)])
         if qemu:
@@ -3522,7 +3529,7 @@ def main() -> int:
         check_fused_bounds_checks(aot, conf, tmp)
         check_cold_call_args(aot, conf, tmp)
         check_tail_calls_and_views(aot, conf, tmp)
-        check_tail_call_registers(aot, conf, str(build_dir / "wtime-run"), tmp)
+        check_outside_call_registers(aot, conf, str(build_dir / "wtime-run"), tmp)
         check_large_library_limit(aot, conf, tmp)
         check_named_calls(aot, conf, tmp)
         check_shared_lookups(aot, conf, tmp)

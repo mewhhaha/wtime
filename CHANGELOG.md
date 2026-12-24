@@ -9,7 +9,8 @@ All notable changes to `wtime` are documented in this file.
 - `wtime-run` on x64 could compute wrong results after a call to a function
   that ends in a tail call through a table, a reference or an import. The
   called function did not keep the registers that hold its caller's locals.
-- Standalone aarch64 programs had the same fault for tail calls to an import.
+- Standalone aarch64 programs could compute wrong results after a call to a
+  function that calls or tail-calls an import, directly or through a table.
 
 ## [0.18.45] - 2026-12-24
 

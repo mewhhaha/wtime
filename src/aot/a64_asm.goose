@@ -45,7 +45,8 @@ root struct A64Asm {
     implicit_guards64: bool = false,
     compress: bool = false,
     macos: bool = false, // a guest program for macOS, unlike the private Mac tools
-    // A function can tail-call the host, which may change X11 to X14.
+    // A function can tail-call the host, so its callers must not keep locals
+    // in X11 to X14.
     host_tail: bool = false,
     use_local_traps: bool = false,
     local_trap_words: i64[21] = [-1; 21],

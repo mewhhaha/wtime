@@ -507,7 +507,7 @@ fn a64_compile_one_body(
             } else if op == 0x10 {
                 has_call = true;
                 leaf_safe = false;
-                if ins.a < m.imported_funcs || a.host_tail { has_clobber = true; }
+                if ins.a < m.imported_funcs { has_clobber = true; }
             } else if op == 0x11 || op == 0x14 || op == 0xFC08 || op == 0xFC0C || (op >= 0xFC0E && op <= 0xFC11) {
                 has_call = true;
                 has_clobber = true;
@@ -553,7 +553,7 @@ fn a64_compile_one_body(
     if frameless_leaf {
         if total_locs >= 1 { loc_reg[0] = 8; }
         if total_locs >= 2 { loc_reg[1] = 10; }
-    } else if registers && !is_store && m.tags.len == 0 && !has_try && !has_tail_call && total_locs > 0 && loc_score.len == total_locs {
+    } else if registers && !is_store && m.tags.len == 0 && !has_try && !has_tail_call && !a.host_tail && total_locs > 0 && loc_score.len == total_locs {
         // Choose up to 5 (standalone) or 4 (cdylib) callee-saved registers for hot scalar locals.
         // Never pin X15: a64_host_return and a64_callback zero X15 unconditionally across transitive calls.
         let est_bytes = 16 + (total_locs as u32) * 16 + 80 + (if need_blk_slots { (body.maximum_nesting as u32) * 8 } else { 0 });
@@ -582,6 +582,15 @@ fn a64_compile_one_body(
             loc_reg[best] = reg as i32;
             used_pins.push(reg);
             if reg != 28 { used_clobber_pins.push(reg); }
+        }
+    }
+    // Direct callers keep locals in X11 to X14. Code outside the module can
+    // change them, so a function that leaves the module saves all four.
+    if registers && m.tags.len == 0 && !a.host_tail && has_clobber {
+        for reg in 11..15 {
+            var saved = false;
+            for pin in used_pins { if pin == (reg as u32) { saved = true; } }
+            if !saved { used_pins.push(reg as u32); }
         }
     }
 
@@ -1658,7 +1667,7 @@ fn a64_compile_one_body(
             } else if op == 0x0F { a64_b(a,epi_lbl); }
             else if op >= 0x10 && op <= 0x15 {
                 let save_clob = has_clobber && used_clobber_pins.len > 0
-                    && ((op == 0x10 && (ins.a < m.imported_funcs || a.host_tail)) || op == 0x11 || op == 0x14);
+                    && ((op == 0x10 && ins.a < m.imported_funcs) || op == 0x11 || op == 0x14);
                 var target: i64 = -1;
                 var ty = ins.a;
                 if op == 0x10 || op == 0x12 {
