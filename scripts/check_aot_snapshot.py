@@ -356,6 +356,71 @@ def main():
             check(run(program, "--allow-fork", "--allow-files", tmp), ["1", "1", "5", "5", "0", "1", total, "7"])
             check(run(image), [total, "7"])
 
+        # Lanes that are settled become private to every process, and the others stay shared. A child can write an image
+        # while another process goes on. The image has only the settled lanes.
+        wat.write_text("""(module
+          (import "env" "wt_snapshot" (func $snapshot (param i64 i64) (result i32)))
+          (import "env" "wt_fork" (func $fork (result i64)))
+          (import "env" "wt_fork_send" (func $send (param i64 i64 i64) (result i32)))
+          (import "env" "wt_fork_receive" (func $receive (param i64 i64 i64) (result i32)))
+          (import "env" "wt_fork_wait" (func $wait (param i64) (result i64)))
+          (import "env" "wt_lanes_open" (func $open (param i64) (result i32)))
+          (import "env" "wt_lanes_settle" (func $settle (param i64) (result i32)))
+          (import "env" "wt_lanes_enter" (func $enter (param i64) (result i32)))
+          (import "env" "wt_lanes_save" (func $save (param i64) (result i32)))
+          (import "env" "wt_lanes_close" (func $close (result i32)))
+          (import "goose" "print_i64" (func $digits (param i64)))
+          (import "goose" "write" (func $write (param i64 i64)))
+          (memory i64 12289)
+          (data (i64.const 16) "image\\n")
+          (data (i64.const 1024) "HEADERS")
+          (data (i64.const 4096) "REGIONS")
+          (global (export "goose.region_meta") i64 (i64.const 4096))
+          (global (export "goose.region_count") i64 (i64.const 2))
+          (func $print (param i64) local.get 0 call $digits i64.const 21 i64.const 1 call $write)
+          (func $flag (param i32) local.get 0 i64.extend_i32_u call $print)
+          (func $push (param $value i64) (result i64) (local $at i64)
+            i64.const 4128 i64.load local.tee $at local.get $value i64.store
+            i64.const 4128 local.get $at i64.const 8 i64.add i64.store
+            i64.const 4152 local.get $at i64.const 8 i64.add i64.store
+            i64.const 1056 i64.const 1056 i64.load i64.const 1 i64.add i64.store
+            local.get $at)
+          (func $append (param $lane i64) (param $value i64) ;; and sends where
+            local.get $lane call $enter drop
+            i64.const 600 local.get $value call $push i64.store
+            local.get $lane call $save drop
+            i64.const 0 i64.const 600 i64.const 8 call $send drop)
+          (func $all
+            i64.const 700 i64.load i64.load call $print
+            i64.const 708 i64.load i64.eqz if else i64.const 708 i64.load i64.load call $print end)
+          (func (export "goose.reserve") (param i64 i64) (result i64) i64.const 512)
+          (func (export "wt_resume") call $all)
+          (func (export "_start") (local $a i64) (local $b i64) (local $c i64)
+            i64.const 4 call $push drop
+            i64.const 3 call $open call $flag
+            i64.const 3 call $settle call $flag ;; that would be all of them
+            call $fork local.tee $a i64.eqz if i64.const 0 i64.const 11 call $append return end
+            local.get $a i64.const 0 i64.const 8 call $receive drop i64.const 700 i64.const 512 i64.load i64.store
+            local.get $a call $wait call $print
+            i64.const 1 call $settle call $flag
+            i64.const 1 call $settle call $flag
+            call $close call $flag
+            call $fork local.tee $b i64.eqz if
+              i64.const 0 i64.const 0 i64.const 8 call $receive drop i64.const 708 i64.const 512 i64.load i64.store
+              i64.const 16 i64.const 5 call $snapshot call $flag return end
+            call $fork local.tee $c i64.eqz if
+              i64.const 700 i64.load i64.const 99 i64.store
+              i64.const 2 i64.const 8 call $append return end
+            local.get $c i64.const 0 i64.const 8 call $receive drop i64.const 708 i64.const 512 i64.load i64.store
+            local.get $c call $wait call $print
+            local.get $b i64.const 708 i64.const 8 call $send drop
+            local.get $b call $wait call $print
+            call $all))""".replace("HEADERS", text(headers)).replace("REGIONS", text(regions)))
+        subprocess.run([args.wat2wasm, "--enable-memory64", wat, "-o", wasm], check=True)
+        subprocess.run([aot, wasm, "--backend", "x64", "-o", program], check=True)
+        check(run(program, "--allow-fork", "--allow-files", tmp), ["1", "0", "0", "1", "0", "0", "0", "1", "0", "11", "8"])
+        check(run(image), ["11", "0"])
+
         # Whole pages of a shared part of memory are cleared and then the same in all processes. The rest stays private.
         wat.write_text("""(module
           (import "env" "wt_snapshot" (func $snapshot (param i64 i64) (result i32)))

@@ -96,7 +96,7 @@ fn standalone_signature(m: const wdec::Module&, imp: wdec::ImportRec) -> bool {
        name == "gs_os_rename_file" || name == "gs_os_realpath" { return n == 2 || n == 4; }
     if name == "gs_os_is_terminal" { return n == 1; }
     if name == "wt_snapshot" { return integer_result && (n == 1 || n == 2); }
-    if name == "wt_lanes_open" || name == "wt_lanes_enter" || name == "wt_lanes_save" { return integer_result && n == 1; }
+    if name == "wt_lanes_open" || name == "wt_lanes_settle" || name == "wt_lanes_enter" || name == "wt_lanes_save" { return integer_result && n == 1; }
     if name == "wt_fork" || name == "wt_fork_detach" || name == "wt_lanes_close" { return integer_result && n == 0; }
     if name == "wt_memory_share" { return integer_result && n == 3; }
     if name == "wt_word_cas" { return integer_result && n == 4; }

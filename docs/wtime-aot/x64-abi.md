@@ -440,12 +440,13 @@ on in the lower half or takes one too. An element has the same index in every pr
 | `wt_lanes_enter(lane) -> i32` | Append to all arrays in this lane from now on. Their lengths jump. Give each process another lane. When the parent enters one before a fork, its children read what it appends after the fork as well. They must enter their own lanes before they append anything. |
 | `wt_lanes_save(lane) -> i32` | Keep what this process appended to its lane so far. It costs a few microseconds. When a lane has grown by about 2 MiB, it also asks for a huge page for what comes next, which needs Linux 6.1. |
 | `wt_lanes_close() -> i32` | In the parent, when no child writes any more: make what was saved private memory. |
+| `wt_lanes_settle(count) -> i32` | The same for the lanes below `count`, which must not be all. The others stay shared by this process and the children that it makes from now on. What they save goes into their own images only, so one child can write an image while others go on. |
 
 - A child's writes to elements from before the fork, and to anything that is not
   an array in static data, stay its own.
 - The lengths that the parent has do not cover the lanes, so indexing them needs
   `--unsafe-no-index-checks` in goosew.
-- An image includes what the lanes had when they were closed.
+- An image includes what the lanes had when they were closed or settled.
 
 `wt_stat(path, out) -> i32` stores six `i64` values for a path below a file
 grant: mode, size, modification time and change time in nanoseconds, inode

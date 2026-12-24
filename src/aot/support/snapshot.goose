@@ -661,25 +661,47 @@ export fn wt_lanes_save(lane: i64) -> i32 {
 
 // In the parent: what the children saved becomes its own memory. They must not
 // write to it any more, and what they did not save is lost.
-export fn wt_lanes_close() -> i32 {
+export fn wt_lanes_close() -> i32 { return own_lanes(lane_count()); }
+
+// The same for the lanes below count only. The others stay shared with the
+// children that are made from now on, but what these save is only for their own
+// images, so that a child can write an image while others go on.
+export fn wt_lanes_settle(count: i64) -> i32 {
+    if count < 1 || count >= lane_count() { return 0; }
+    return own_lanes(count);
+}
+
+fn own_lanes(count: i64) -> i32 {
     if buffer_get(fork_state()) < 2 || buffer_get(child_entry(LANES_FD)) == 0 { return 0; }
     let fd = buffer_get(child_entry(LANES_FD));
     let regions = guest_region_count();
     for i in regions {
         var end: i64 = 0;
-        for lane in lane_count() {
+        for lane in count {
             let used = lane_used(i, lane);
             if used > lane_start(i, lane) { end = used; }
         }
         let start = lane_start(i, 0);
-        if i == regions - 1 { end = region_word(i, 2) + region_half() * 2; }
-        end = (end + PAGE - 1) & -PAGE;
-        // MAP_PRIVATE | MAP_FIXED | MAP_NORESERVE
-        if end > start && sys_map(store_address(start), end - start, 3, 0x4012, fd, start) != store_address(start) { host_fail(); }
+        own_memory(fd, start, (end + PAGE - 1) & -PAGE);
+    }
+    // The table too, with a copy of each page, because others can still write to the shared one.
+    let table = lane_table() - store_address(0);
+    let size = 8 + regions * (lane_count() + 2) * 8;
+    own_memory(fd, table, (table + size + PAGE - 1) & -PAGE);
+    var at: i64 = 0;
+    while at < size {
+        let word = store_address(table + at);
+        buffer_set(word, buffer_get(word));
+        at += PAGE;
     }
     let _ = sys_close(fd);
     buffer_set(child_entry(LANES_FD), 0);
     return 1;
+}
+
+fn own_memory(fd: i64, start: i64, end: i64) {
+    // MAP_PRIVATE | MAP_FIXED | MAP_NORESERVE
+    if end > start && sys_map(store_address(start), end - start, 3, 0x4012, fd, start) != store_address(start) { host_fail(); }
 }
 
 // Before a fork: clears the pages that lie in count elements of size bytes and shares them with the children, so

@@ -12,7 +12,8 @@ All notable changes to `wtime` are documented in this file.
   instructions and in 13–15% less time.
 - Processes of a standalone x64 program can build data together:
   `wt_word_cas` compares and swaps a word of shared memory in a few
-  instructions, and the parent can use a lane as well (`wt_lanes_enter`). See
+  instructions, the parent can use a lane as well (`wt_lanes_enter`), and some
+  lanes can end before the others (`wt_lanes_settle`). See
   [the x64 ABI](docs/wtime-aot/x64-abi.md).
 
 ### Changed
