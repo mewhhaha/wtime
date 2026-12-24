@@ -43,7 +43,8 @@ class Function:
         self.earlier = earlier  # functions it may call
         self.params = [rng.choice(SCALARS + ["i64", "i32", "i32"]) for _ in range(rng.choice([0, 1, 2, 3, 4, 5, 6, 7, 9]))]
         self.results = [rng.choice(SCALARS + ["i64", "i32"]) for _ in range(rng.choice([0, 1, 1, 1, 2, 3, 4, 5]))]
-        self.locals = [rng.choice(TYPES) for _ in range(rng.randint(3, 14))] + ["i32", "i64"]
+        self.small = rng.random() < 0.35  # short enough to be inlined
+        self.locals = [rng.choice(TYPES) for _ in range(rng.randint(1, 3) if self.small else rng.randint(3, 14))] + ["i32", "i64"]
         self.loops = 0
         self.labels = 0
         self.calls = 0  # each call may run many others
@@ -71,6 +72,8 @@ class Function:
 
     def value(self, kind, depth):
         rng = self.rng
+        if self.small:
+            depth = min(depth, 1)
         if depth <= 0 or rng.random() < 0.2:
             return constant(rng, kind) if rng.random() < 0.3 else self.get(kind)
         roll = rng.random()
@@ -154,9 +157,9 @@ class Function:
             target, source = self.address(1)[0], self.address(1)[0]
             length = f"(i64.const {size})" if rng.random() < 0.8 else f"(i64.and {self.value('i64', 1)} (i64.const 127))"
             return rng.choice([f"(memory.copy {target} {source} {length})", f"(memory.fill {target} {self.value('i32', 1)} {length})"])
-        if roll < 0.72 and self.earlier and self.calls < 3 and not loop:
+        if roll < 0.72 and self.earlier and self.calls < 3 and (not loop or any(callee.leaf() for callee in self.earlier)):
             self.calls += 1
-            callee = rng.choice(self.earlier)
+            callee = rng.choice([callee for callee in self.earlier if not loop or callee.leaf()])
             arguments = " ".join(self.value(kind, 2) for kind in callee.params)
             sets = " ".join(f"(local.set {rng.choice([k for k, t in enumerate(self.kinds()[:-2]) if t == kind])})" if kind in self.kinds()[:-2] else "drop"
                             for kind in reversed(callee.results))
@@ -183,8 +186,11 @@ class Function:
         other = f"(else {self.body(labels, loop)})" if rng.random() < 0.6 else ""
         return f"(if {self.condition(2)} (then {self.body(labels, loop)}) {other})"
 
+    def leaf(self):
+        return self.small and self.calls == 0
+
     def body(self, labels, loop):
-        return "\n".join(self.statement(labels, loop) for _ in range(self.rng.randint(1, 5)))
+        return "\n".join(self.statement(labels, loop) for _ in range(1 if self.small else self.rng.randint(1, 5)))
 
     def leave(self):
         return f"{' '.join(self.get(kind) for kind in self.results)} return"
@@ -192,14 +198,14 @@ class Function:
     def quick(self):
         """Ways out before any call, often enough that the function should not save registers for them."""
         text = ""
-        for _ in range(self.rng.choice([0, 0, 1, 2, 3])):
+        for _ in range(self.rng.choice([0, 1] if self.small else [0, 0, 1, 2, 3])):
             if self.rng.random() < 0.3:
                 text += self.statement([], True) + "\n"
             text += f"(if {self.condition(2)} (then {self.leave()}))\n"
         return text
 
     def text(self):
-        body = self.quick() + "\n".join(self.statement([], False) for _ in range(self.rng.randint(3, 9 if self.budget < 300 else 40)))
+        body = self.quick() + "\n".join(self.statement([], False) for _ in range(self.rng.randint(0, 2) if self.small else self.rng.randint(3, 9 if self.budget < 300 else 40)))
         return f"""(func ${self.name} (param {' '.join(self.params)}) (result {' '.join(self.results)}) (local {' '.join(self.locals)})
           {body}
           {' '.join(self.value(kind, 2) for kind in self.results)})"""
