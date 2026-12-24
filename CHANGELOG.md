@@ -4,6 +4,8 @@ All notable changes to `wtime` are documented in this file.
 
 ## Unreleased
 
+## [0.18.49] - 2026-12-24
+
 ### Added
 
 - Add `wt_memory_share` for standalone x64 programs: children made by `wt_fork`
