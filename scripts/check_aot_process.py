@@ -128,6 +128,65 @@ def compare_paths(tmp: Path, build: Path, bootstrap: Path) -> None:
     print("Matched x64 cwd and canonical paths for memory32 and memory64 with and without grants")
 
 
+def compare_names(tmp: Path, build: Path, bootstrap: Path) -> None:
+    """Resolve names with dots and slashes at each position in a word, with a grant of the root and of one directory."""
+    root = tmp / "names"
+    paths, expected = [], []
+    for pad in range(1, 18):
+        folder = root / ("d" * pad)
+        for name in (".store/a.b", "..data", ".x", "file"):
+            (folder / name).parent.mkdir(parents=True, exist_ok=True)
+            (folder / name).write_text("")
+        base = os.fsencode(folder)
+        for good in (b"/.store/a.b", b"/.store", b"/..data", b"/.x", b"/file"):
+            paths.append(base + good)
+            expected.append(base + good)
+        for equal in (b"//file", b"/./file", b"/.//file"):
+            paths.append(base + equal)
+            expected.append(base + b"/file")
+        for bad in (b"/fil", b"/.y", b"/.store/../file", b"/.."):
+            paths.append(base + bad)
+            expected.append(b"-")
+    # A zero byte stops the program.
+    paths.append(base + b"/fi\0e")
+    data = b"".join(len(path).to_bytes(4, "little") + path for path in paths) + bytes(4)
+    wat, wasm = tmp / "names.wat", tmp / "names.wasm"
+    text = "".join(f"\\{byte:02x}" for byte in data)
+    wat.write_text(f"""(module
+      (import "env" "gs_os_realpath" (func $real (param i64 i64 i64 i64) (result i64)))
+      (import "goose" "write" (func $write (param i64 i32)))
+      (memory i64 8)
+      (data (i64.const 0) "-\\0a")
+      (data (i64.const 8192) "{text}")
+      (func (export "_start") (local $at i64) (local $size i64) (local $n i64)
+        i64.const 8192 local.set $at
+        loop $next
+          local.get $at i64.load32_u local.tee $size i64.eqz if return end
+          local.get $at i64.const 4 i64.add local.get $size i64.const 2 i64.const 4096 call $real local.tee $n
+          i64.const 0 i64.gt_s
+          if
+            local.get $n i64.const 2 i64.add i32.const 10 i32.store8
+            i64.const 2 local.get $n i32.wrap_i64 i32.const 1 i32.add call $write
+          else
+            i64.const 0 i32.const 2 call $write
+          end
+          local.get $at i64.const 4 i64.add local.get $size i64.add local.set $at
+          br $next
+        end))""")
+    subprocess.run([build / "wtime-conformance", "encode", wat, "-o", wasm], check=True)
+    for compiler in (bootstrap, build / "wtime-aot"):
+        exe = tmp / "names-exe"
+        subprocess.run([compiler, wasm, "--backend", "x64", "-o", exe], check=True)
+        for grant in ("/", str(root)):
+            out = subprocess.run([exe, "--allow-files", grant], capture_output=True, timeout=15)
+            for path, want, got in zip(paths, expected, out.stdout.split(b"\n"), strict=False):
+                if want != got:
+                    raise AssertionError((compiler, grant, path, want, got))
+            if out.returncode != 1 or out.stdout.count(b"\n") != len(expected) or out.stderr != b"Host: host failure\n":
+                raise AssertionError((compiler, grant, out.returncode, len(out.stdout), out.stderr))
+    print(f"Resolved {len(paths)} names with grants of the root and of one directory")
+
+
 def compare_tools(tmp: Path, build: Path) -> None:
     """Run the compilers without their launchers, which grant the whole file system."""
     root = tmp / "tools"
@@ -156,6 +215,7 @@ def main() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         compare(Path(tmp).resolve(), args.build, args.bootstrap)
         compare_paths(Path(tmp).resolve(), args.build, args.bootstrap)
+        compare_names(Path(tmp).resolve(), args.build, args.bootstrap)
         compare_writes(Path(tmp).resolve(), args.build, args.bootstrap)
         compare_tools(Path(tmp).resolve(), args.build)
 

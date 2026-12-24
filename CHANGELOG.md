@@ -4,6 +4,13 @@ All notable changes to `wtime` are documented in this file.
 
 ## Unreleased
 
+### Changed
+
+- Linux executables with `--allow-files /` check a path eight bytes at a time,
+  and resolving a path or listing a directory no longer clears a 4 KiB buffer.
+  A TypeScript compiler that looks up 21,000 names spends half as many
+  instructions on them.
+
 ## [0.18.50] - 2026-12-24
 
 ### Added
