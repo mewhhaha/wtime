@@ -3461,11 +3461,16 @@ def check_outside_call_registers(aot: str, conf: str, runner: str, tmp: Path):
         "table-import": f"(return_call_indirect (type $t) {args} (i32.const 0))",
         "plain-import": f"(call $write {args})",
         "plain-table-import": f"(call_indirect (type $t) {args} (i32.const 0))",
+        # On aarch64, a frame of 32 KiB needs a scratch register to address its slots.
+        "large-frame": "(i32.wrap_i64 (local.get 4200))",
     }
     # Long enough that the compiler does not inline the function.
     pad = "(global.set 0 (i32.add (global.get 0) (i32.const 1)))" * 60
     qemu = shutil.which("qemu-aarch64-static") or shutil.which("qemu-aarch64")
     for name, call in calls.items():
+        large = name == "large-frame"
+        extra = f"(local {'i64 ' * 4200})" if large else ""
+        touch = "(local.set 4200 (i64.add (local.get 4199) (local.get 4201)))" if large else ""
         # The call writes zero vectors, so the import has no output.
         wasm = encode(conf, tmp, f"outside_registers_{name}", f"""(module
           (type $t (func (param i32 i32 i32 i32) (result i32)))
@@ -3473,7 +3478,7 @@ def check_outside_call_registers(aot: str, conf: str, runner: str, tmp: Path):
           (memory (export "memory") 1) (table funcref (elem $write $sum)) (elem declare func $sum)
           (func $sum (type $t) (i32.add (i32.add (local.get 0) (local.get 1)) (i32.add (local.get 2) (local.get 3))))
           (global (mut i32) (i32.const 0))
-          (func $outside (type $t) {pad} {call})
+          (func $outside (type $t) {extra} {pad} {touch} {call})
           (func $middle (type $t) {pad} (i32.add (call $outside {args}) (i32.const 1)))
           (func $live (local {"i32 " * n}) (local $n i32)
             {" ".join(f"(local.set {i} (i32.const {i + 1}))" for i in range(n))}
