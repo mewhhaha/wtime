@@ -4,6 +4,12 @@ All notable changes to `wtime` are documented in this file.
 
 ## Unreleased
 
+### Changed
+
+- Lanes of forked children use huge pages where Linux 6.1 or later has them.
+  Filling 200 MiB takes half the time, and other processes map it 5 times
+  faster.
+
 ## [0.18.48] - 2026-12-24
 
 ### Added

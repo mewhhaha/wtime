@@ -631,6 +631,17 @@ fn lane_used(region: i64, lane: i64) -> i64 {
     return if end > start && end <= start + lane_size(region) && buffer_get(lane_header(region)) != 0 { end } else { start };
 }
 
+// Asks for a huge page where the lane goes on soon. The system does not use them
+// for shared memory by itself, and small pages cost a fault each in the child
+// and more in every process that reads the lane. Without support nothing changes.
+fn lane_ahead(region: i64, lane: i64, end: i64) {
+    let page = store_address(end + HUGE_PAGE - 1) & -HUGE_PAGE;
+    if page + HUGE_PAGE > store_address(lane_start(region, lane) + lane_size(region)) { return; }
+    // It must be mapped before, and the program did not write here yet.
+    buffer_set(page, 0);
+    let _ = sys_madvise(page, HUGE_PAGE, 25); // MADV_COLLAPSE
+}
+
 // In a child: makes what it appended so far part of the images and the memory
 // that the parent keeps.
 export fn wt_lanes_save(lane: i64) -> i32 {
@@ -639,7 +650,12 @@ export fn wt_lanes_save(lane: i64) -> i32 {
     let entries = store_address(guest_region_meta());
     let ends = lane_end(0, lane);
     let step = lane_count() * 8;
-    for i in guest_region_count() { buffer_set(ends + i * step, buffer_get(entries + i * 32)); }
+    for i in guest_region_count() {
+        let end = buffer_get(entries + i * 32);
+        let before = buffer_get(ends + i * step);
+        buffer_set(ends + i * step, end);
+        if before != 0 && (before + HUGE_PAGE / 2) / HUGE_PAGE != (end + HUGE_PAGE / 2) / HUGE_PAGE { lane_ahead(i, lane, end); }
+    }
     return 1;
 }
 
