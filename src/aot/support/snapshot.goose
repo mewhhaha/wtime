@@ -21,7 +21,7 @@ extern fn sys_preadv(fd: i64, vectors: i64[2048]&, count: i64, offset: i64) -> i
 extern fn sys_lseek(fd: i64, offset: i64, whence: i64) -> i64;
 extern fn sys_madvise(addr: i64, size: i64, advice: i64) -> i64;
 extern fn sys_poll_children(fds: i64[64]&, count: i64, timeout: i64) -> i64;
-extern fn sys_memfd(name: const u8[:], flags: i64) -> i64;
+extern fn sys_memfd(name: u8[8]&, flags: i64) -> i64;
 extern fn sys_truncate(fd: i64, size: i64) -> i64;
 extern fn sys_getpid() -> i64;
 extern fn sys_getppid() -> i64;
@@ -545,7 +545,9 @@ export fn wt_lanes_open(count: i64) -> i32 {
         }
         at += 8;
     }
-    let fd = sys_memfd("lanes\0", 1); // MFD_CLOEXEC
+    var name: u8[8] = [0; 8];
+    name[0] = 'l';
+    let fd = sys_memfd(name, 1); // MFD_CLOEXEC
     let size = first + regions * stride;
     if fd < 0 || sys_truncate(fd, size) != 0 {
         if fd >= 0 { let _ = sys_close(fd); }
