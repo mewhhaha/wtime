@@ -302,7 +302,7 @@ fn x64_fold_body(m: wdec::Module&, bi: i64, t: FoldState&) -> bool {
     let locals = params + body.locals_len;
     let start = body.insns_start;
     let end = start + body.insns_len;
-    if body.insns_len < 8 || locals > 1500 || body.insns_len > 200000 { return false; }
+    if body.insns_len < 8 || locals > 10000 || body.insns_len > 200000 { return false; }
     t.values.clear(); t.locals.clear(); t.stack.clear(); t.scopes.clear(); t.writes.clear(); t.facts.clear();
     t.globals.clear(); t.effects = 0;
     var slots: i64 = 64;

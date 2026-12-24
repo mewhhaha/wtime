@@ -8,6 +8,7 @@ import aot.x64_ssa;
 import aot.x64_ssa_alloc;
 import aot.x64_library;
 import aot.x64_ssa_simd;
+import aot.x64_counts;
 
 // Machine code for x64_ssa.goose.
 
@@ -673,6 +674,8 @@ fn ssa_emit(s: Ssa&, a: X64Asm&, m: const wdec::Module&, params: i64, traps: X64
     for x in s.ra_edges { if !(s.ra_stored[x.result] && x.value == x.result && x.to == LOC_SLOT + x.value) { s.blocks[x.pos >> 1].moves = 1; } }
     // So does a block that has to store its phis.
     for v in 0..s.values.len { if s.ra_stored[v] && s.values[v].op == SO_PHI { s.blocks[s.values[v].bb].moves = 1; } }
+    // A block that counts needs its place in the code.
+    if x64_count_path.len > 0 { for b in blocks { s.blocks[b].moves = 1; } }
     var layout: i64[>..] = [];
     for b in blocks { if ssa_target(s, b) == b { layout.push(b); } }
     // Registers that a call through the stack convention may change have to be saved as well.
@@ -686,11 +689,13 @@ fn ssa_emit(s: Ssa&, a: X64Asm&, m: const wdec::Module&, params: i64, traps: X64
         for c in s.ra_code { if c.op == SO_CALL { s.ra_checked = true; break; } }
     }
     ssa_find_bare(s, params, layout);
+    ssa_chain(s, layout);
     for b in layout { if s.blocks[b].entry >= 0 { s.blocks[b].entry = x64_new_label(a); } }
     if !s.blocks[layout[0]].bare { ssa_enter(s, a); }
     s.bare = false;
     var apart: i64[>..] = []; // blocks whose entry does not stand before them
-    var next_move: i64 = 0;
+    var next_move: i64 = 0;    // in the block
+    var moved: i64 = 0;        // in all of them
     for b, bi in layout {
         let here = s.blocks[b];
         let follow = if bi + 1 < layout.len { layout[bi + 1] } else { -1 };
@@ -699,12 +704,15 @@ fn ssa_emit(s: Ssa&, a: X64Asm&, m: const wdec::Module&, params: i64, traps: X64
         s.bare = here.bare;
         x64_bind(a, here.label);
         a.last_push_end = -1;
+        if x64_count_path.len > 0 && here.first >= 0 { x64_count_block(a, s.ranges[here.first].from); }
         ssa_edge_moves(s, a, edges, b * 2);
         var phi = here.phis;
         while phi >= 0 {
             if s.values[phi].live && s.values[phi].same < 0 { ssa_keep(s, a, phi, here.from); }
             phi = s.values[phi].next;
         }
+        next_move = ssa_lower_bound(inner, here.from << 24);
+        let first_move = next_move;
         for i in here.from / 4..here.to / 4 {
             let c = s.ra_code[i];
             let pos = i * 4;
@@ -748,6 +756,12 @@ fn ssa_emit(s: Ssa&, a: X64Asm&, m: const wdec::Module&, params: i64, traps: X64
                 let no = ssa_label(s, here.s1, traps.unreachable);
                 let next = ssa_follow(s, follow, traps.unreachable);
                 var last = here.cond;
+                if s.values[last].op == SO_CONST {
+                    // Known only after the graph was made.
+                    let t = if s.values[last].imm as! u32 != 0 { yes } else { no };
+                    if t != next { x64_jmp(a, t); }
+                    continue;
+                }
                 while s.values[last].folded && s.values[last].scale == 1 && (s.values[last].op == 0x71 || s.values[last].op == 0x72) {
                     ssa_emit_joined(s, a, s.values[last].a, pos, s.values[last].op == 0x72, yes, no);
                     last = s.values[last].b;
@@ -838,8 +852,9 @@ fn ssa_emit(s: Ssa&, a: X64Asm&, m: const wdec::Module&, params: i64, traps: X64
                 }
             }
         }
+        moved += next_move - first_move;
     }
-    if next_move < inner.len { s.failed = true; }
+    if moved < inner.len { s.failed = true; }
     for b in apart {
         x64_bind(a, s.blocks[b].entry);
         ssa_enter(s, a);
@@ -870,8 +885,8 @@ fn ssa_compile(s: Ssa&, a: X64Asm&, m: const wdec::Module&, body: i64, traps: X6
     while true {
         s.blocks.clear(); s.ranges.clear(); s.frames.clear(); s.table_pool.clear();
         if !ssa_graph(s, m) { return false; }
-        ssa_thread(s, m);
-        if ssa_analyze(s) { break; }
+        if x64_count_path.len == 0 { ssa_thread(s, m); }
+        if ssa_analyze(s) { ssa_counted(s, m); break; }
         // Copies can leave a loop with two ways in.
         if !s.rotate { return false; }
         s.rotate = false;

@@ -61,6 +61,7 @@ import aot.x64_float;
 import aot.x64_tables;
 import aot.pgo;
 import aot.x64_pgo;
+import aot.x64_counts;
 import validate.subtype;
 
 // Standalone Linux x86-64 AOT compiler & cdylib ABI 8 emitter (pure Goose, zero external tools)
@@ -4801,7 +4802,7 @@ fn compile_x64_emit_opt_bodies(
     let use_dce = pgo == null;
     if use_dce { x64_compute_live_decoded(m, live_funcs); }
     var canon: i32[>..] = [];
-    let use_icf = use_dce && !debug_info && !a.recording_layout && !a.splitting && !a.outlining;
+    let use_icf = use_dce && x64_count_path.len == 0 && !debug_info && !a.recording_layout && !a.splitting && !a.outlining;
     if use_icf { x64_compute_canon_decoded(m, live_funcs, canon); }
     var guard_funcs: GuardFuncInfo[>..] = [];
     if !a.exceptions { native_detect_guard_funcs(m, vectors, guard_funcs); }
@@ -5106,7 +5107,7 @@ fn compile_x64_emit_all(
     } else if pb {
         x64_merge_parallel_chunks(a, m, func_lbls, traps, dispatch, pb, stack_trap, grow_guards);
     } else if !a.baseline && m.bodies.len >= 1 && !host_tail && (!a.exceptions || (!cdylib && !spectre)) && !a.native_gc && !has_pgo_rec && !has_pgo_mixed && !debug_info {
-        let allow_opt = !spectre && !a.native_gc && pgo == null
+        let allow_opt = !spectre && !a.native_gc && pgo == null && x64_count_path.len == 0
             && !a.recording_layout && !a.splitting && !a.outlining;
         var ran_opt = false;
         if allow_opt {
@@ -5452,6 +5453,7 @@ fn compile_x64_emit_all(
 
     let guard_window = x64_init_memory(a, m, guards, trap_lbl, sparse_host);
     if x64_huge_pages { x64_huge_text(a); }
+    x64_map_counts(a);
     // Without checks a wild address can miss the reservation. Report any fault.
     let fault_window: u64 = if a.trusted64 { 0xffffffffffffffff } else { guard_window };
     if a.implicit_guards || a.implicit_guards64 { x64_install_guard_sigsegv(a, trap_lbl, fault_window); }

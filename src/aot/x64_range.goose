@@ -347,7 +347,7 @@ fn x64_range_body(m: wdec::Module&, bi: i64, t: FoldState&, out: wdec::Instructi
     let params = m.subtypes[m.functions[bi]].len1;
     let start = body.insns_start;
     let end = start + body.insns_len;
-    if body.insns_len < 20 || params + body.locals_len > 400 || body.insns_len > 16384 { return false; }
+    if body.insns_len < 20 || params + body.locals_len > 5000 || body.insns_len > 200000 { return false; }
     var loops = false;
     for ip in start..end { if m.insns[ip].opcode == 0x03 { loops = true; break; } }
     if !loops { return false; }

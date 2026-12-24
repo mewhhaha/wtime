@@ -466,23 +466,26 @@ def main():
     with tempfile.TemporaryDirectory() as directory:
         directory = Path(directory)
         check_libraries(args, directory)
-        wat, wasm, program = directory / "m.wat", directory / "m.wasm", directory / "m"
+        wat, wasm, program, counts = directory / "m.wat", directory / "m.wasm", directory / "m", directory / "m.counts"
         lines = 0
         for seed in range(args.first, args.first + args.seeds):
             wat.write_text(module(random.Random(seed), args.functions))
             subprocess.run(["wat2wasm", "--enable-memory64", wat, "-o", wasm], check=True)
             outputs = []  # small code skips most other optimizations and is the reference
-            for options in (["--opt-size"], ["--optimize"], ["--optimize", "--target-cpu", "x86-64-v2"]):
+            # The run that counts blocks comes before the build that uses its counts.
+            for options in (["--opt-size"], ["--optimize"], ["--optimize", "--target-cpu", "x86-64-v2"],
+                            ["--optimize", "--count-blocks", counts], ["--optimize", "--block-counts", counts]):
                 subprocess.run([args.aot, wasm, "--backend", "x64", "--whole-program",
                                 "--unsafe-no-memory-checks", *options, "-o", program], check=True)
                 result = subprocess.run([program], capture_output=True, timeout=60)
                 outputs.append((result.returncode, result.stdout, result.stderr))
-            if outputs[0] != outputs[1] or outputs[0] != outputs[2]:
+            assert any(counts.read_bytes()[4096:]), "no block was counted"
+            if any(output != outputs[0] for output in outputs):
                 if args.keep:
                     args.keep.write_bytes(wat.read_bytes())
                 raise SystemExit(f"seed {seed}: --optimize changes the result")
             lines += outputs[0][1].count(b"\n")
-        print(f"{args.seeds} random modules give the same {lines} lines with and without --optimize")
+        print(f"{args.seeds} random modules give the same {lines} lines with and without --optimize and counts")
 
 
 if __name__ == "__main__":

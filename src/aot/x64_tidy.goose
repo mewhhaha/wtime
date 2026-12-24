@@ -184,7 +184,7 @@ fn tidy_body(m: wdec::Module&, bi: i64, loads: bool, plan: u8[>..]&, dead: bool[
     let start = body.insns_start;
     let end = start + body.insns_len;
     let locals = m.subtypes[m.functions[bi]].len1 + body.locals_len;
-    if locals > 2048 || !tidy_dead_writes(m, start, end, locals, dead) { return false; }
+    if locals > 10000 || !tidy_dead_writes(m, start, end, locals, dead) { return false; }
     // Plan the blocks. plan[] also marks the branches that go away.
     plan.clear();
     plan.resize(end - start, TIDY_KEEP);
@@ -377,7 +377,7 @@ fn tidy_values(m: wdec::Module&, bi: i64, loads: bool, t: TidyValues&, out: wdec
     let locals = params + body.locals_len;
     let start = body.insns_start;
     let end = start + body.insns_len;
-    if body.insns_len < 8 || locals > 1500 || body.insns_len > 200000 { return false; }
+    if body.insns_len < 8 || locals > 10000 || body.insns_len > 200000 { return false; }
     t.values.clear(); t.locals.clear(); t.stack.clear(); t.uses.clear(); t.scopes.clear(); t.writes.clear(); t.added.clear();
     t.heads.clear(); t.heads.resize(4096, -1);
     for _ in 0..locals { t.locals.push(tidy_fresh(t)); }

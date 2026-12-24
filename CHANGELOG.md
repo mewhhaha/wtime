@@ -4,8 +4,18 @@ All notable changes to `wtime` are documented in this file.
 
 ## Unreleased
 
+### Added
+
+- `--count-blocks PATH` builds a program that counts how often each block of
+  code runs, and `--block-counts PATH` lets `--optimize` use the counts. A
+  translated TypeScript compiler checks a large project with 20% fewer
+  instructions and in 13–15% less time.
+
 ### Changed
 
+- The code generator of `--optimize` orders the code of a function after its
+  registers are assigned, so that the more frequent ways need fewer jumps, and
+  no longer gives up on a function with a branch that turns out to be decided.
 - Linux executables with `--allow-files /` check a path eight bytes at a time,
   and resolving a path or listing a directory no longer clears a 4 KiB buffer.
   A TypeScript compiler that looks up 21,000 names spends half as many

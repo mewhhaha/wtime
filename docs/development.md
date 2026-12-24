@@ -332,7 +332,9 @@ where each value is computed once. Equal computations, repeated loads and
 decided branches disappear while it is built. A [linear scan](../src/aot/x64_ssa_alloc.goose)
 then gives the values registers. It splits a value's lifetime around calls,
 and reloads it only where that is needed. The [last part](../src/aot/x64_ssa_emit.goose)
-writes the instructions. If a function can return without a call, it saves
+writes the instructions, with the blocks in an order that needs few jumps on
+the frequent ways. The frequencies are estimates, or [counts of a run](../src/aot/x64_counts.goose),
+which instructions carry with them while functions are inlined and rewritten. If a function can return without a call, it saves
 registers only on the paths that need them. Both generators share one register convention, so
 each can call functions of the other. Libraries from modules of 64 KiB and more
 are split between workers and use only the other generator, unless `--whole-program` is given. It also keeps the functions
@@ -383,6 +385,21 @@ These options apply to a direct compile of a standalone Linux x64 executable.
   results are numbers, and leaves the others to the usual one. Compilation
   takes up to twice as long. It also inlines functions of up to 70
   instructions wherever they are called.
+- `--count-blocks PATH` and `--block-counts PATH` let `--optimize` learn from a
+  run. A program built with the first adds to the counters in the file at PATH
+  whenever it enters a block of code. The compiler makes that file, and several
+  runs and their child processes add up. A build of the same module
+  with the second then inlines larger functions at the calls that run often,
+  keeps their values in registers, and moves code that hardly runs out of the
+  way. A translated TypeScript compiler needs 20% fewer instructions with the
+  counts of a run on another project. Its build takes twice as long.
+
+  ```sh
+  OPTIONS="--backend x64 --whole-program --unsafe-no-memory-checks --optimize"
+  build/wtime-aot app.wasm $OPTIONS --count-blocks $PWD/app.counts -o app-counting
+  ./app-counting
+  build/wtime-aot app.wasm $OPTIONS --block-counts app.counts -o app
+  ```
 - `--huge-pages` asks Linux for 2 MiB pages for linear memory and for the
   program's own code. It helps programs that touch hundreds of megabytes or
   run several megabytes of code. Resident memory grows, by about 10–35% for
