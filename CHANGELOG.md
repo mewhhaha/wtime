@@ -12,6 +12,11 @@ All notable changes to `wtime` are documented in this file.
 
 ### Changed
 
+- Standalone x64 functions no longer save and restore the stack height at
+  every block once folding has removed the checks that left values on the
+  stack. goosew writes such a check after most inlined calls. The AES-GCM
+  video packet benchmark goes from 19.1 to 16.6 us, AES-CTR from 19.9 to
+  18.8 us.
 - Standalone x64 loops that leave through the block around them, as goosew
   writes most loops, now also borrow registers for the locals they read on
   every pass. A drawing loop built with goosew v2026.6-24 is back to its old
