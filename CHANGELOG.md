@@ -12,6 +12,11 @@ All notable changes to `wtime` are documented in this file.
 
 ### Changed
 
+- Standalone x64 loops that leave through the block around them, as goosew
+  writes most loops, now also borrow registers for the locals they read on
+  every pass. A drawing loop built with goosew v2026.6-24 is back to its old
+  speed (0.55 to 0.46 ms a frame). Ifs around an inner loop no longer make
+  its locals look rarely used when registers are handed out.
 - Lanes of forked children use huge pages where Linux 6.1 or later has them.
   Filling 200 MiB takes half the time, and other processes map it 5 times
   faster.
