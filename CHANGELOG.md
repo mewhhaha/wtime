@@ -6,21 +6,43 @@ All notable changes to `wtime` are documented in this file.
 
 ### Added
 
+- Let a forked child of a standalone x64 program finish after its parent
+  (`wt_fork_detach`), wait for any child (`wt_fork_poll`), and let children
+  fill the program's arrays in shared memory (`wt_lanes_open`).
+
+### Changed
+
+- With a grant for the root directory, standalone x64 programs also follow
+  absolute symbolic links, and ask for the kind of a path with one system call.
+- Write an image (`wt_snapshot`) without reading memory that was never touched.
+
+## [0.18.44] - 2026-12-24
+
+### Added
+
+- Link host modules into programs for Apple silicon too, with `--host` and
+  `--backend aarch64-macos`. macOS has no stable system call numbers, so such
+  a host finds C functions by name with `host_symbol` and calls them with
+  `host_call`.
 - Add `--whole-program`, `--unsafe-no-memory-checks`, `--huge-pages` and
   `--function-map` for standalone x64 programs, and let sparse memories
   reserve 8 TiB of address space. See
   [the options](docs/development.md#options-for-large-trusted-programs).
 - Standalone x64 programs can write an executable that starts from their
   current memory (`wt_snapshot`), fork workers with `--allow-fork` (`wt_fork`
-  and its message calls), let one finish after its parent (`wt_fork_detach`), wait for any of them (`wt_fork_poll`), share
-  the arrays that they fill (`wt_lanes_open`), read file identities (`wt_stat`) and ask whether a standard stream is a
-  terminal (`gs_os_is_terminal`).
+  and its message calls), read file identities (`wt_stat`) and ask whether a
+  standard stream is a terminal (`gs_os_is_terminal`).
 - `--native-stack-mib N` gives a standalone x64 program a larger stack.
 
 ### Changed
 
-- With a grant for the root directory, standalone x64 programs also follow
-  absolute symbolic links, and ask for the kind of a path with one system call.
+- Standalone x64 programs keep array views in plain registers, drop checks
+  whose answer is already known, and check the bounds of simple counted loops
+  once instead of for every element. Compared with v0.18.43, an H.264
+  encoder runs about 1.35 times as fast, filling a picture 2.3 times, and
+  SHA-256 1.2 times and BLAKE2b 1.4 times on long messages.
+  Modules over 256 KB get these passes only in small functions and loops, so
+  that they compile at most about 10% longer.
 - Clean up inlined blocks, dead writes and trap branches before x64 code
   generation, and reuse repeated address computations and loads.
 - Standalone x64 programs with a grant for a root directory open files with

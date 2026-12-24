@@ -34,7 +34,7 @@ let MACOS_SUPPORT = embed_file("process_macos.wasm");
 let NUMBER_SUPPORT = embed_file("numbers.wasm");
 let AOT_ID = embed_file("aot.id");
 
-let WTIME_AOT_VERSION: const u8[:] = "0.18.43-goose";
+let WTIME_AOT_VERSION: const u8[:] = "0.18.44-goose";
 
 fn fail_aot(code: i32, msg: const u8[:]) {
     var out: u8[>..] = [];
@@ -146,8 +146,8 @@ fn read_module(input: const u8[:], native: bool, build: bool, launcher: bool, ra
 
 // Read the --host module and offer its function exports to the program.
 fn load_host(path: const u8[:], options: const waot::Options&) {
-    if options.build || options.cdylib || options.macos || (options.backend != "x64" && options.backend != "aarch64") {
-        fail_aot(2, "--host needs a standalone executable for Linux on x64 or aarch64");
+    if options.build || options.cdylib || (options.backend != "x64" && options.backend != "aarch64") {
+        fail_aot(2, "--host needs a standalone executable for x64, aarch64 or aarch64-macos");
     }
     if !file_exists(path) || !read_file(path, waot::HOST_MODULE) || waot::HOST_MODULE.len == 0 {
         var msg: u8[>..] = [];

@@ -71,37 +71,40 @@ fn tidy_dead_writes(m: const wdec::Module&, start: i64, end: i64, locals: i64, d
     var frames: TidyFrame[>..] = [];
     // Per frame: the set live at its branch target, then the set after an else.
     var sets: u64[>..] = [];
-    // Reads inside each loop, found by a forward scan.
+    // Reads inside each loop that can see a value from before it, found by a
+    // forward scan. A write directly in the loop body covers all later reads.
     var loop_reads: u64[>..] = [];
+    var loop_writes: u64[>..] = [];
     var loop_ids: i64[>..] = [];
     var open: i64[>..] = [];
+    // The loop that a given `end` closes, -1 for other blocks.
+    var closing: i32[>..] = [];
+    closing.resize(end - start, -1);
     for ip in start..end {
         let op = m.insns[ip].opcode;
         if op == 0x02 || op == 0x04 { open.push(-1); }
         else if op == 0x03 {
             open.push(loop_ids.len);
             loop_ids.push(ip);
-            for _ in 0..words { loop_reads.push(0); }
-        } else if op == 0x0B { if open.len > 0 { let _ = open.pop(); } }
+            for _ in 0..words { loop_reads.push(0); loop_writes.push(0); }
+        } else if op == 0x0B { if open.len > 0 { closing[ip - start] = open.pop() as! i32; } }
         else if op == 0x20 {
             let l = m.insns[ip].a as i64;
-            for id in open { if id >= 0 { loop_reads[id * words + l / 64] |= (1 as u64) << ((l & 63) as u64); } }
+            let bit = (1 as u64) << ((l & 63) as u64);
+            var k = open.len - 1;
+            while k >= 0 {
+                let id = open[k];
+                if id >= 0 {
+                    if (loop_writes[id * words + l / 64] & bit) != 0 { break; }
+                    loop_reads[id * words + l / 64] |= bit;
+                }
+                k -= 1;
+            }
+        } else if (op == 0x21 || op == 0x22) && open.len > 0 && open[open.len - 1] >= 0 {
+            let l = m.insns[ip].a as i64;
+            loop_writes[open[open.len - 1] * words + l / 64] |= (1 as u64) << ((l & 63) as u64);
         } else if op == 0x1F || op == 0x08 || op == 0x0A || op == 0xD5 || op == 0xD6
             || (op >= 0xE0 && op <= 0xE6) || op >= 0xFB00 && op <= 0xFBFF { return false; }
-    }
-    var next_loop = loop_ids.len;
-    // The loop a given `end` closes is found by matching from the back, where
-    // frames nest the same way.
-    var closing: i64[>..] = [];
-    closing.resize(end - start, -1);
-    open.clear();
-    var seen = 0;
-    for ip in start..end {
-        let op = m.insns[ip].opcode;
-        if op == 0x02 || op == 0x04 { open.push(-1); }
-        else if op == 0x03 { open.push(seen); seen += 1; }
-        else if op == 0x0B && open.len > 0 { closing[ip - start] = open.pop(); }
-        else if op == 0x0B { closing[ip - start] = -2; }
     }
     var ip = end - 1;
     while ip >= start {

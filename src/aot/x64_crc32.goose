@@ -3,6 +3,7 @@ namespace waot;
 import std;
 import binary;
 import decode.module;
+import types.types;
 import aot.x64_asm;
 import aot.x64_vreg;
 
@@ -703,6 +704,26 @@ fn crc32_load_base(
             x64_mov_rm(a, true, dst, RBP, vs_ldisp(vs, offsets, loc));
         }
     }
+}
+
+// Whether the loop at ip is one that x64_crc32_loop replaces. Rewriting it
+// would hide it from the matcher.
+fn x64_is_crc32_loop(m: const wdec::Module&, bi: i64, ip: i64) -> bool {
+    if m.memories.len == 0 || m.insns[ip].opcode != 0x03 { return false; }
+    let body = m.bodies[bi];
+    let fn_ty = m.subtypes[m.functions[bi]];
+    let code = m.insns[ip..body.insns_start + body.insns_len];
+    if code.len < 20 || code[1].opcode != 0x20 || code[2].opcode != 0x20 || code[4].opcode != 0x0D { return false; }
+    var offsets: i32[>..] = [];
+    var at: i32 = 0;
+    for l in 0..fn_ty.len1 + body.locals_len {
+        offsets.push(at);
+        let kind = if l < fn_ty.len1 { m.val_types[fn_ty.start1 + l].kind } else { m.local_types[body.locals_start + l - fn_ty.len1].kind };
+        at += if kind == wtype::ValKind.V128 { 16 } else { 8 };
+    }
+    offsets.push(at);
+    var plan = Crc32Loop {};
+    return crc32_match_loop(code, offsets, m.memories[0].index_type == wtype::IndexType.I64, plan);
 }
 
 // Emit runtime-guarded PCLMULQDQ CRC-32 prefix before the scalar loop header.

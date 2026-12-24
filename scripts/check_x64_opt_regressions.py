@@ -3398,6 +3398,29 @@ def check_fused_bounds_checks(aot: str, conf: str, tmp: Path) -> None:
             assert sets[0] == sets[1], f"bounds checks not fused: {sets}"
 
 
+def check_dead_try_table(aot, conf, tmp):
+    """The folding pass must skip bodies with handlers, even in arms that never run."""
+    wat = """(module
+ (import "goose" "print_i64" (func $print (param i64)))
+ (import "goose" "newline" (func $line))
+ (memory (export "memory") i64 1 1)
+ (tag $t (param i64))
+ (func $f (param $a i64) (result i64) (local $r i64) (local $c i32)
+   (local.set $r (i64.const 5))
+   (if (i32.const 0) (then
+     (local.set $r (block $h (result i64) (try_table (result i64) (catch $t $h) (i64.const 7) (throw $t))))
+     (local.set $r (i64.add (local.get $r) (i64.const 100)))))
+   (if (i64.eq (local.get $r) (i64.const 5)) (then (local.set $r (i64.add (local.get $r) (i64.const 1))))
+   )
+   (local.set $r (i64.add (local.get $r) (local.get $a)))
+   (local.get $r))
+ (func (export "_start") (call $print (call $f (i64.const 1000))) (call $line)))"""
+    wasm = encode(conf, tmp, "dead_try_table", wat)
+    exe = tmp / "dead_try_table.elf"
+    run([aot, str(wasm), "--backend", "x64", "-o", str(exe)])
+    assert run([str(exe)]).stdout == "1006\n"
+
+
 def main() -> int:
     build_dir = ROOT / "build"
     if len(sys.argv) > 1:
@@ -3409,6 +3432,7 @@ def main() -> int:
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
         check_r22_audit_regressions(aot, conf, cli, wgoose, tmp)
+        check_dead_try_table(aot, conf, tmp)
         check_cold_stub_vol_pinned(aot, conf, cli, tmp)
         check_cold_trap_inline_and_copy_prop(aot, conf, cli, tmp)
         check_crc32_avx2_and_leaf_traps(aot, conf, tmp)
