@@ -4,6 +4,8 @@ All notable changes to `wtime` are documented in this file.
 
 ## Unreleased
 
+## [0.18.48] - 2026-12-24
+
 ### Added
 
 - Add `--optimize` for large trusted memory64 programs on standalone x64. It
