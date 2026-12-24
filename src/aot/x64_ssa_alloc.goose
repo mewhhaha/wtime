@@ -29,6 +29,8 @@ const LOC_NONE: i64 = -1;
 const USE_ANY: u8 = 0;
 const USE_REG: u8 = 1;
 
+const SSA_MAX_ENTRIES: i64 = 16;      // places where a function can make its frame
+
 struct SsaInstr {
     op: u16 = 0,           // 0 for one that became part of another
     value: i64 = -1,
@@ -183,6 +185,50 @@ fn ssa_layout(s: Ssa&) {
             s.marks[t] -= 1;
             if s.marks[t] == 0 { s.work.push(t); }
         }
+    }
+}
+
+// If the function can return without a call, puts the blocks that no call comes before first. ssa_part cuts the values
+// there, so that those blocks can do without the registers that have to be saved.
+fn ssa_calls_last(s: Ssa&) {
+    s.ra_part = -1;
+    s.marks.clear();
+    s.marks.resize(s.blocks.len, 0);
+    s.work.clear();
+    for b in s.ra_layout {
+        for i in s.blocks[b].lo..s.blocks[b].hi {
+            let op = s.values[s.list[i]].op;
+            if op == SO_CALL || op == 0xFC0A || op == 0xFC0B { s.marks[b] = 1; s.work.push(b); break; }
+        }
+    }
+    if s.work.len == 0 || s.marks[s.ra_layout[0]] != 0 { return; }
+    while s.work.len > 0 {
+        let b = s.work[s.work.len - 1];
+        s.work.pop();
+        for k in 0..ssa_succ_count(s, b) {
+            let t = ssa_succ(s, b, k);
+            if s.marks[t] == 0 { s.marks[t] = 1; s.work.push(t); }
+        }
+    }
+    var returns = false;
+    var entries: i64 = 0;
+    for b in s.ra_layout {
+        if s.marks[b] != 0 { continue; }
+        if s.blocks[b].term == SO_RET && !ssa_rare(s.blocks[b]) { returns = true; }
+        for k in 0..ssa_succ_count(s, b) { if s.marks[ssa_succ(s, b, k)] != 0 { entries++; } }
+    }
+    if !returns || entries > SSA_MAX_ENTRIES { return; }
+    for b in s.ra_layout { if s.marks[b] == 0 { s.work.push(b); } }
+    s.ra_part = s.work.len;
+    for b in s.ra_layout { if s.marks[b] != 0 { s.work.push(b); } }
+    for b, i in s.work { s.ra_layout[i] = b; }
+}
+
+fn ssa_part(s: Ssa&) {
+    if s.ra_part < 0 { return; }
+    let pos = s.blocks[s.ra_layout[s.ra_part]].from;
+    for i in 0..s.ra_intervals.len {
+        if s.ra_intervals[i].start < pos && s.ra_intervals[i].end > pos { let _ = ssa_split(s, i, pos); }
     }
 }
 

@@ -331,7 +331,8 @@ where each value is computed once. Equal computations, repeated loads and
 decided branches disappear while it is built. A [linear scan](../src/aot/x64_ssa_alloc.goose)
 then gives the values registers. It splits a value's lifetime around calls,
 and reloads it only where that is needed. The [last part](../src/aot/x64_ssa_emit.goose)
-writes the instructions. Both generators share one register convention, so
+writes the instructions. If a function can return without a call, it saves
+registers only on the paths that need them. Both generators share one register convention, so
 each can call functions of the other. The [random tests](../scripts/check_x64_optimize.py)
 compare its programs with `--opt-size` builds.
 
