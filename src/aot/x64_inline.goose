@@ -299,7 +299,7 @@ fn x64_inline_module(m: const wdec::Module&, out: wdec::Module&, cdylib: bool = 
         }
     }
     var any_cand = false;
-    let pre_max: i64 = if small { 18 } else { 95 };
+    let pre_max: i64 = if deep && x64_counts.len > 0 { INLINE_HOT } else if small { 18 } else { 95 };
     for bi in 0..nb {
         if call_counts[bi] > 0 && m.bodies[bi].insns_len <= pre_max {
             let ci = inline_analyze_callee(m, bi, cdylib, deep);
@@ -1097,7 +1097,8 @@ fn x64_optimize_module(src: const wdec::Module&, dst: wdec::Module&, cdylib: boo
     if tidy {
         inline_clone_module(src, dst);
         if x64_counts.len > 0 { apply_counts(dst); }
-        changed = x64_tidy_module(dst, loads);
+        changed = x64_counts.len > 0; // the source has no counts
+        if x64_tidy_module(dst, loads) { changed = true; }
         if x64_inline_module(dst, dst, cdylib, small, true, x64_optimize) { changed = true; }
         cloned = true;
         if x64_tidy_module(dst, loads) { changed = true; }

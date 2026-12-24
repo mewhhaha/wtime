@@ -3442,6 +3442,30 @@ def check_dead_try_table(aot, conf, tmp):
     assert run([str(exe)]).stdout == "1006\n"
 
 
+def check_stack_argument_constants(aot: str, conf: str, tmp: Path) -> None:
+    """A negative i32 constant passed on the stack has no upper bits."""
+    # Long enough that the compiler does not inline the function. The other
+    # code generator compiles its caller, which takes a vector.
+    pad = "(global.set 0 (i32.add (global.get 0) (i32.const 1)))" * 60
+    wasm = encode(conf, tmp, "stack-argument-constants", f"""(module (memory i64 1)
+      (global (mut i32) (i32.const 0))
+      (func $callee (param i64 i64 i64 i64 i64 i32 i32) (result i64) {pad}
+        (i64.add (i64.or (i64.extend_i32_u (local.get 5)) (i64.const 1)) (i64.or (i64.extend_i32_u (local.get 6)) (i64.const 1))))
+      (func $caller (param v128) (result i64) {pad}
+        (i64.sub
+          (call $callee (i64.const 1) (i64.const 2) (i64.const 3) (i64.const 4) (i64.const 5)
+            (i32.const -188) (i32.const -2147483648))
+          (call $callee (i64.const 2) (i64.const 3) (i64.const 4) (i64.const 5) (i64.const 6)
+            (i32.const 6) (i32.const 8))))
+      (func (export "_start")
+        (if (i64.ne (call $caller (v128.const i64x2 1 2)) (i64.const 6442450742)) (then unreachable))
+        (if (i64.ne (call $caller (v128.const i64x2 3 4)) (i64.const 6442450742)) (then unreachable))))""")
+    exe = tmp / "stack-argument-constants"
+    for flags in ([], ["--whole-program", "--unsafe-no-memory-checks", "--optimize"]):
+        run([aot, str(wasm), "--backend", "x64", *flags, "-o", str(exe)])
+        run([str(exe)])
+
+
 def check_outside_call_registers(aot: str, conf: str, runner: str, tmp: Path):
     """A function that calls or tail-calls outside code keeps its caller's registers."""
     n = 9
@@ -3582,6 +3606,7 @@ def main() -> int:
         check_fused_bounds_checks(aot, conf, tmp)
         check_cold_call_args(aot, conf, tmp)
         check_tail_calls_and_views(aot, conf, tmp)
+        check_stack_argument_constants(aot, conf, tmp)
         check_outside_call_registers(aot, conf, str(build_dir / "wtime-run"), tmp)
         check_aarch64_imports_and_far_branches(aot, conf, tmp)
         check_large_library_limit(aot, conf, tmp)

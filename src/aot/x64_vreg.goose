@@ -1802,6 +1802,13 @@ fn vs_on_sc_merge(vs: X64VState&) {
     }
 }
 
+// push imm32 sign-extends. This repairs the upper half for wide constants and
+// for i32 values whose bit 31 is set.
+fn x64_push_const(a: X64Asm&, bits: u64) {
+    x64_push_imm32(a, bits as! i32);
+    if !vs_fits_i32(bits) { x64_mov_mi32(a, false, RSP, 4, (bits >> 32) as! i32); }
+}
+
 fn vs_emit_cold_push_arg(a: X64Asm&, mode: u8, reg: u8, disp: i32, imm: u64, tmp: u8) {
     if mode == 0 {
         x64_push(a, reg);
@@ -2084,7 +2091,7 @@ fn vs_emit_cold_stubs(a: X64Asm&, pool: const ColdStubPool&) {
                         x64_push(a, arg.reg);
                         x64_alu_mi(a, true, 0, RSP, 0, arg.disp);
                     }
-                    else if arg.mode == 1 { x64_push_imm32(a, (if arg.is64 { arg.imm } else { arg.imm & 0xFFFFFFFF }) as! i32); }
+                    else if arg.mode == 1 { x64_push_const(a, if arg.is64 { arg.imm } else { arg.imm & 0xFFFFFFFF }); }
                     else { x64_push_m(a, RBP, arg.disp); }
                 }
             }
@@ -6633,11 +6640,7 @@ fn vs_push_vval(a: X64Asm&, vs: const X64VState&, offsets: const i32[:], v: VVal
             }
         }
     } else {
-        // push imm32 sign-extends. Repair the upper half for wide constants
-        // and for i32 values whose bit 31 is set.
-        let bits = if v.is64 { v.imm } else { v.imm & 0xFFFFFFFF };
-        x64_push_imm32(a, bits as! i32);
-        if !vs_fits_i32(bits) { x64_mov_mi32(a, false, RSP, 4, (bits >> 32) as! i32); }
+        x64_push_const(a, if v.is64 { v.imm } else { v.imm & 0xFFFFFFFF });
     }
 }
 
@@ -10486,13 +10489,7 @@ fn vs_step_calls(
                     if lr >= 0 { x64_push(a, lr as! u8); }
                     else { x64_push_m(a, RBP, vs_ldisp(vs, offsets, av.local_idx)); }
                 }
-            } else if !av.is64 || vs_fits_i32(av.imm) {
-                x64_push_imm32(a, av.imm as! i32);
-            } else {
-                x64_sub_ri(a, true, RSP, 8);
-                x64_mov_mi32(a, false, RSP, 0, av.imm as! i32);
-                x64_mov_mi32(a, false, RSP, 4, (av.imm >> 32) as! i32);
-            }
+            } else { vs_push_vval(a, vs, offsets, av); }
         }
         let n_reg_s = if ns < 5 { ns } else { 5 };
         if n_reg_s > 0 {
