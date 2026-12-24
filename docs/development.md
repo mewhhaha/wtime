@@ -376,7 +376,8 @@ These options apply to a direct compile of a standalone Linux x64 executable.
 - `--optimize` compiles functions with an optimizing code generator, and
   requires the two options above. It handles functions whose parameters and
   results are numbers, and leaves the others to the usual one. Compilation
-  takes up to twice as long.
+  takes up to twice as long. It also inlines functions of up to 70
+  instructions wherever they are called.
 - `--huge-pages` asks Linux for 2 MiB pages for linear memory and for the
   program's own code. It helps programs that touch hundreds of megabytes or
   run several megabytes of code. Resident memory grows, by about 10–35% for

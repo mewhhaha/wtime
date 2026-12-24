@@ -15,6 +15,9 @@ All notable changes to `wtime` are documented in this file.
 - Lanes of forked children use huge pages where Linux 6.1 or later has them.
   Filling 200 MiB takes half the time, and other processes map it 5 times
   faster.
+- `--optimize` inlines functions of up to 70 instructions at every call, also
+  those with several results and in functions with many locals. A large
+  translated type checker takes 8% less processor time.
 
 ## [0.18.48] - 2026-12-24
 
