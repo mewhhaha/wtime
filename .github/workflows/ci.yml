@@ -131,6 +131,7 @@ jobs:
           python3 -B scripts/check_aot_matrix.py
           python3 -B scripts/check_x64_sparse.py --bootstrap "$WTIME_AOT_BIN"
           python3 -B scripts/check_x64_loops.py --bootstrap "$WTIME_AOT_BIN"
+          python3 -B scripts/check_x64_range_loops.py
           python3 -B scripts/check_main_kernels.py --rounds 1
           python3 -B scripts/check_main_kernels.py --backend x64 --only ecs_parallel --jobs 2 --rounds 1
           python3 -B scripts/check_c_backend.py --aot build/wtime-aot --bootstrap "$WTIME_AOT_BIN"

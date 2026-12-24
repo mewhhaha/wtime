@@ -18,6 +18,13 @@ All notable changes to `wtime` are documented in this file.
 
 ### Changed
 
+- Standalone x64 programs keep array views in plain registers, drop checks
+  whose answer is already known, and check the bounds of simple counted loops
+  once instead of for every element. Compared with v0.18.43, an H.264
+  encoder runs about 1.35 times as fast, filling a picture 2.3 times, and
+  SHA-256 1.2 times and BLAKE2b 1.4 times on long messages.
+  Modules over 256 KB get these passes only in small functions and loops, so
+  that they compile at most about 10% longer.
 - Clean up inlined blocks, dead writes and trap branches before x64 code
   generation, and reuse repeated address computations and loads.
 - Standalone x64 programs with a grant for a root directory open files with
