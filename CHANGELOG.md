@@ -4,6 +4,8 @@ All notable changes to `wtime` are documented in this file.
 
 ## Unreleased
 
+## [0.18.46] - 2026-12-24
+
 ### Fixed
 
 - `wtime-run` on x64 could compute wrong results after a call to a function
