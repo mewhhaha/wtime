@@ -326,6 +326,15 @@ vector, and stores of single 32- and 64-bit lanes, into lane loads and stores. T
 [vector tests](../scripts/check_x64_vectors.py) compare random vector programs,
 including those that trap, with the C backend at each CPU level.
 
+With `--optimize`, a function first becomes a [graph of blocks and values](../src/aot/x64_ssa.goose)
+where each value is computed once. Equal computations, repeated loads and
+decided branches disappear while it is built. A [linear scan](../src/aot/x64_ssa_alloc.goose)
+then gives the values registers. It splits a value's lifetime around calls,
+and reloads it only where that is needed. The [last part](../src/aot/x64_ssa_emit.goose)
+writes the instructions. Both generators share one register convention, so
+each can call functions of the other. The [random tests](../scripts/check_x64_optimize.py)
+compare its programs with `--opt-size` builds.
+
 The x64 compiler emits repeated stores for long runs of identical eight-byte
 words in active data segments and repeated references in element segments.
 It checks each segment before writing and preserves initialization order,
@@ -363,6 +372,10 @@ These options apply to a direct compile of a standalone Linux x64 executable.
   outside the module's memory then crashes, or silently reads or writes other
   data. Use it only for a module you built and tested yourself, such as
   one from `goosew`. It rejects libraries and `--spectre-mitigations`.
+- `--optimize` compiles functions with an optimizing code generator, and
+  requires the two options above. It handles functions whose parameters and
+  results are numbers, and leaves the others to the usual one. Compilation
+  takes up to twice as long.
 - `--huge-pages` asks Linux for 2 MiB pages for linear memory and for the
   program's own code. It helps programs that touch hundreds of megabytes or
   run several megabytes of code. Resident memory grows, by about 10–35% for

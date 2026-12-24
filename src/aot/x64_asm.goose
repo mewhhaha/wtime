@@ -30,6 +30,7 @@ var x64_map_functions: bool = false;
 var x64_map_labels: i64[>..] = [];
 var x64_map_text: u8[>..] = [];
 var x64_huge_pages: bool = false; // set from --huge-pages before compilation
+var x64_optimize: bool = false; // set from --optimize before compilation
 var x64_trusted_memory: bool = false; // set from --unsafe-no-memory-checks before compilation
 var x64_stack_mib: i64 = 0; // set from --native-stack-mib
 let MEM64_GUARD_TAIL: u64 = 0x400000; // 4 MiB PROT_NONE tail for standalone memory64 guard-page BCE
@@ -484,6 +485,14 @@ fn x64_lea_disp_w(a: X64Asm&, w64: bool, dst: u8, base: u8, disp: i32) {
     x64_modrm_disp(a, dst, base, disp);
 }
 
+// dst = idx * (1 << scale) + disp. idx must not be RSP.
+fn x64_lea_scaled(a: X64Asm&, dst: u8, idx: u8, scale: u8, disp: i32) {
+    x64_rex(a, true, dst, idx, 0);
+    let bits = disp as! u32;
+    a.code.append([0x8d, 0x04 | ((dst & 7) << 3), (scale << 6) | ((idx & 7) << 3) | 5,
+                   bits as! u8, (bits >> 8) as! u8, (bits >> 16) as! u8, (bits >> 24) as! u8]);
+}
+
 fn x64_lea_sib_w(a: X64Asm&, w64: bool, dst: u8, base: u8, idx: u8) {
     x64_rex(a, w64, dst, idx, base);
     a.code.push(0x8d);
@@ -756,57 +765,57 @@ fn x64_load_idx32_sx64_d(a: X64Asm&, dst: u8, base: u8, idx: u8, disp: i32, scal
     x64_modrm_sib_disp(a, dst, base, idx, disp, scale);
 }
 
-fn x64_store_idx64_d(a: X64Asm&, base: u8, idx: u8, src: u8, disp: i32) {
+fn x64_store_idx64_d(a: X64Asm&, base: u8, idx: u8, src: u8, disp: i32, scale: u8 = 0) {
     x64_rex(a, true, src, idx, base);
     a.code.push(0x89);
-    x64_modrm_sib_disp(a, src, base, idx, disp);
+    x64_modrm_sib_disp(a, src, base, idx, disp, scale);
 }
 
-fn x64_store_idx32_d(a: X64Asm&, base: u8, idx: u8, src: u8, disp: i32) {
+fn x64_store_idx32_d(a: X64Asm&, base: u8, idx: u8, src: u8, disp: i32, scale: u8 = 0) {
     x64_rex(a, false, src, idx, base);
     a.code.push(0x89);
-    x64_modrm_sib_disp(a, src, base, idx, disp);
+    x64_modrm_sib_disp(a, src, base, idx, disp, scale);
 }
 
-fn x64_store_idx16_d(a: X64Asm&, base: u8, idx: u8, src: u8, disp: i32) {
+fn x64_store_idx16_d(a: X64Asm&, base: u8, idx: u8, src: u8, disp: i32, scale: u8 = 0) {
     a.code.push(0x66);
     x64_rex(a, false, src, idx, base);
     a.code.push(0x89);
-    x64_modrm_sib_disp(a, src, base, idx, disp);
+    x64_modrm_sib_disp(a, src, base, idx, disp, scale);
 }
 
-fn x64_store_idx8_d(a: X64Asm&, base: u8, idx: u8, src: u8, disp: i32) {
+fn x64_store_idx8_d(a: X64Asm&, base: u8, idx: u8, src: u8, disp: i32, scale: u8 = 0) {
     x64_rex_byte(a, false, src, idx, base);
     a.code.push(0x88);
-    x64_modrm_sib_disp(a, src, base, idx, disp);
+    x64_modrm_sib_disp(a, src, base, idx, disp, scale);
 }
 
-fn x64_store_idx64_imm32_d(a: X64Asm&, base: u8, idx: u8, imm: i32, disp: i32) {
+fn x64_store_idx64_imm32_d(a: X64Asm&, base: u8, idx: u8, imm: i32, disp: i32, scale: u8 = 0) {
     x64_rex(a, true, 0, idx, base);
     a.code.push(0xC7);
-    x64_modrm_sib_disp(a, 0, base, idx, disp);
+    x64_modrm_sib_disp(a, 0, base, idx, disp, scale);
     { let _u = (imm) as! u32; a.code.append([_u as! u8, (_u >> 8) as! u8, (_u >> 16) as! u8, (_u >> 24) as! u8]); }
 }
 
-fn x64_store_idx32_imm32_d(a: X64Asm&, base: u8, idx: u8, imm: i32, disp: i32) {
+fn x64_store_idx32_imm32_d(a: X64Asm&, base: u8, idx: u8, imm: i32, disp: i32, scale: u8 = 0) {
     x64_rex(a, false, 0, idx, base);
     a.code.push(0xC7);
-    x64_modrm_sib_disp(a, 0, base, idx, disp);
+    x64_modrm_sib_disp(a, 0, base, idx, disp, scale);
     { let _u = (imm) as! u32; a.code.append([_u as! u8, (_u >> 8) as! u8, (_u >> 16) as! u8, (_u >> 24) as! u8]); }
 }
 
-fn x64_store_idx16_imm16_d(a: X64Asm&, base: u8, idx: u8, imm: u16, disp: i32) {
+fn x64_store_idx16_imm16_d(a: X64Asm&, base: u8, idx: u8, imm: u16, disp: i32, scale: u8 = 0) {
     a.code.push(0x66);
     x64_rex(a, false, 0, idx, base);
     a.code.push(0xC7);
-    x64_modrm_sib_disp(a, 0, base, idx, disp);
+    x64_modrm_sib_disp(a, 0, base, idx, disp, scale);
     binary::write_u16le(a.code, imm);
 }
 
-fn x64_store_idx8_imm8_d(a: X64Asm&, base: u8, idx: u8, imm: u8, disp: i32) {
+fn x64_store_idx8_imm8_d(a: X64Asm&, base: u8, idx: u8, imm: u8, disp: i32, scale: u8 = 0) {
     x64_rex(a, false, 0, idx, base);
     a.code.push(0xC6);
-    x64_modrm_sib_disp(a, 0, base, idx, disp);
+    x64_modrm_sib_disp(a, 0, base, idx, disp, scale);
     a.code.push(imm);
 }
 
@@ -2154,32 +2163,32 @@ fn x64_add_u32_rodata(a: X64Asm&, val: u32) -> i64 {
     return off;
 }
 
-fn x64_movss_idx_d(a: X64Asm&, xmm: u8, base: u8, idx: u8, disp: i32) {
+fn x64_movss_idx_d(a: X64Asm&, xmm: u8, base: u8, idx: u8, disp: i32, scale: u8 = 0) {
     a.code.push(0xF3);
     x64_rex(a, false, xmm, idx, base);
     a.code.push(0x0F); a.code.push(0x10);
-    x64_modrm_sib_disp(a, xmm, base, idx, disp);
+    x64_modrm_sib_disp(a, xmm, base, idx, disp, scale);
 }
 
-fn x64_movsd_idx_d(a: X64Asm&, xmm: u8, base: u8, idx: u8, disp: i32) {
+fn x64_movsd_idx_d(a: X64Asm&, xmm: u8, base: u8, idx: u8, disp: i32, scale: u8 = 0) {
     a.code.push(0xF2);
     x64_rex(a, false, xmm, idx, base);
     a.code.push(0x0F); a.code.push(0x10);
-    x64_modrm_sib_disp(a, xmm, base, idx, disp);
+    x64_modrm_sib_disp(a, xmm, base, idx, disp, scale);
 }
 
-fn x64_movss_store_idx_d(a: X64Asm&, base: u8, idx: u8, xmm: u8, disp: i32) {
+fn x64_movss_store_idx_d(a: X64Asm&, base: u8, idx: u8, xmm: u8, disp: i32, scale: u8 = 0) {
     a.code.push(0xF3);
     x64_rex(a, false, xmm, idx, base);
     a.code.push(0x0F); a.code.push(0x11);
-    x64_modrm_sib_disp(a, xmm, base, idx, disp);
+    x64_modrm_sib_disp(a, xmm, base, idx, disp, scale);
 }
 
-fn x64_movsd_store_idx_d(a: X64Asm&, base: u8, idx: u8, xmm: u8, disp: i32) {
+fn x64_movsd_store_idx_d(a: X64Asm&, base: u8, idx: u8, xmm: u8, disp: i32, scale: u8 = 0) {
     a.code.push(0xF2);
     x64_rex(a, false, xmm, idx, base);
     a.code.push(0x0F); a.code.push(0x11);
-    x64_modrm_sib_disp(a, xmm, base, idx, disp);
+    x64_modrm_sib_disp(a, xmm, base, idx, disp, scale);
 }
 
 fn x64_movss_rm(a: X64Asm&, xmm: u8, base: u8, disp: i32) {

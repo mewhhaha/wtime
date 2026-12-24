@@ -1,0 +1,895 @@
+namespace waot;
+
+import std;
+import types.types;
+import decode.module;
+import aot.x64_asm;
+import aot.x64_ssa;
+import aot.x64_ssa_alloc;
+
+// Machine code for x64_ssa.goose.
+
+const SSA_SCRATCH: u8 = 15;  // XMM registers that hold no values
+const SSA_SCRATCH2: u8 = 14;
+
+inline fn ssa_is_gpr(l: i64) -> bool { return l >= 0 && l < 16; }
+inline fn ssa_is_xmm(l: i64) -> bool { return l >= 16 && l < 32; }
+inline fn ssa_is_memory(l: i64) -> bool { return l >= LOC_SLOT; }
+
+fn ssa_offset(s: const Ssa&, l: i64) -> i32 {
+    return (if l >= LOC_OUT - 65536 { l - LOC_OUT } else { s.ra_home[l - LOC_SLOT] }) as! i32;
+}
+
+// ---- Moves ----
+
+recursive fn ssa_put_const(s: const Ssa&, a: X64Asm&, c: i64, to: i64) {
+    let x = s.values[c];
+    if ssa_is_gpr(to) { x64_mov_ri_opt(a, x.imm > 0xFFFFFFFF, to as! u8, x.imm); return; }
+    if ssa_is_xmm(to) {
+        let r = (to - 16) as! u8;
+        if x.imm == 0 && (x.ty != ST_V128 || x.b == 0) { x64_sse_op(a, 0, 0x57, r, r); }
+        else if x.ty == ST_V128 { x64_movdqu_rip(a, r, x64_add_v128_rodata(a, x.imm, x.b as! u64)); }
+        else if x.ty == ST_F32 { x64_movss_rip(a, r, x64_add_u32_rodata(a, x.imm as! u32)); }
+        else { x64_movsd_rip(a, r, x64_add_u64_rodata(a, x.imm)); }
+        return;
+    }
+    let at = ssa_offset(s, to);
+    if x.ty == ST_V128 {
+        ssa_put_const(s, a, c, 16 + SSA_SCRATCH2 as i64);
+        x64_movdqu_mr(a, RSP, at, SSA_SCRATCH2);
+    } else if ssa_fits(x.imm as! i64) { x64_mov_mi32(a, true, RSP, at, x.imm as! i32); }
+    else {
+        x64_mov_mi32(a, false, RSP, at, (x.imm as! u32) as! i32);
+        x64_mov_mi32(a, false, RSP, at + 4, ((x.imm >> 32) as! u32) as! i32);
+    }
+}
+
+fn ssa_move(s: const Ssa&, a: X64Asm&, x: SsaMove) {
+    if x.from <= -10 { ssa_put_const(s, a, -10 - x.from, x.to); return; }
+    let v = s.values[x.value];
+    let wide = !v.zero;
+    if v.ty == ST_V128 {
+        if ssa_is_xmm(x.from) && ssa_is_xmm(x.to) { x64_sse_op(a, 0, 0x28, (x.to - 16) as! u8, (x.from - 16) as! u8); return; }
+        var r = SSA_SCRATCH2;
+        if ssa_is_xmm(x.from) { r = (x.from - 16) as! u8; }
+        else {
+            if ssa_is_xmm(x.to) { r = (x.to - 16) as! u8; }
+            x64_movdqu_rm(a, r, RSP, ssa_offset(s, x.from));
+        }
+        if !ssa_is_xmm(x.to) { x64_movdqu_mr(a, RSP, ssa_offset(s, x.to), r); }
+        return;
+    }
+    if ssa_is_gpr(x.from) {
+        let r = x.from as! u8;
+        if ssa_is_gpr(x.to) { x64_mov_rr(a, wide, x.to as! u8, r); }
+        else if ssa_is_xmm(x.to) { x64_movq_xmm_gpr(a, (x.to - 16) as! u8, r); }
+        else { x64_mov_mr(a, true, RSP, ssa_offset(s, x.to), r); } // all of it: a value without upper bits can be read as 64 bits
+        return;
+    }
+    if ssa_is_xmm(x.from) {
+        let r = (x.from - 16) as! u8;
+        if ssa_is_gpr(x.to) { if v.ty == ST_F32 { x64_movd_gpr_xmm(a, x.to as! u8, r); } else { x64_movq_gpr_xmm(a, x.to as! u8, r); } }
+        else if ssa_is_xmm(x.to) { x64_sse_op(a, 0, 0x28, (x.to - 16) as! u8, r); }
+        else { x64_movsd_mr(a, RSP, ssa_offset(s, x.to), r); }
+        return;
+    }
+    let from = ssa_offset(s, x.from);
+    if ssa_is_gpr(x.to) { x64_mov_rm(a, wide, x.to as! u8, RSP, from); return; }
+    let r = if ssa_is_xmm(x.to) { (x.to - 16) as! u8 } else { SSA_SCRATCH2 };
+    if wide { x64_movsd_rm(a, r, RSP, from); } else { x64_movss_rm(a, r, RSP, from); }
+    if !ssa_is_xmm(x.to) { x64_movsd_mr(a, RSP, ssa_offset(s, x.to), r); }
+}
+
+inline fn ssa_same_place(s: const Ssa&, x: i64, y: i64) -> bool {
+    if x == y { return true; }
+    return ssa_is_memory(x) && ssa_is_memory(y) && ssa_offset(s, x) == ssa_offset(s, y);
+}
+
+// Runs the moves of the batch as if at once.
+fn ssa_run(s: Ssa&, a: X64Asm&) {
+    var k: i64 = 0;
+    while k < s.ra_batch.len {
+        if ssa_same_place(s, s.ra_batch[k].from, s.ra_batch[k].to) {
+            s.ra_batch[k] = s.ra_batch[s.ra_batch.len - 1];
+            s.ra_batch.pop();
+        } else { k += 1; }
+    }
+    while s.ra_batch.len > 0 {
+        var moved = false;
+        k = 0;
+        while k < s.ra_batch.len {
+            let x = s.ra_batch[k];
+            var needed = false;
+            for y, j in s.ra_batch { if j != k && y.from > -10 && ssa_same_place(s, y.from, x.to) { needed = true; break; } }
+            if needed { k += 1; continue; }
+            // Constants last: they need no other place.
+            if x.from <= -10 && s.ra_batch.len > 1 {
+                var other = false;
+                for y in s.ra_batch { if y.from > -10 { other = true; break; } }
+                if other { k += 1; continue; }
+            }
+            ssa_move(s, a, x);
+            s.ra_batch[k] = s.ra_batch[s.ra_batch.len - 1];
+            s.ra_batch.pop();
+            moved = true;
+        }
+        if moved || s.ra_batch.len == 0 { continue; }
+        // Only cycles are left, and moves of constants.
+        k = 0;
+        while s.ra_batch[k].from <= -10 { k += 1; }
+        let x = s.ra_batch[k];
+        if ssa_is_gpr(x.from) && ssa_is_gpr(x.to) {
+            x64_xchg_rr(a, x.to as! u8, x.from as! u8);
+            for j in 0..s.ra_batch.len {
+                if j == k { continue; }
+                if s.ra_batch[j].from == x.to { s.ra_batch[j].from = x.from; }
+                else if s.ra_batch[j].from == x.from { s.ra_batch[j].from = x.to; }
+            }
+            s.ra_batch[k] = s.ra_batch[s.ra_batch.len - 1];
+            s.ra_batch.pop();
+            var q: i64 = 0;
+            while q < s.ra_batch.len {
+                if s.ra_batch[q].from == s.ra_batch[q].to { s.ra_batch[q] = s.ra_batch[s.ra_batch.len - 1]; s.ra_batch.pop(); } else { q += 1; }
+            }
+            continue;
+        }
+        // Free the destination by keeping its old content aside.
+        for j in 0..s.ra_batch.len {
+            if s.ra_batch[j].from > -10 && ssa_same_place(s, s.ra_batch[j].from, x.to) {
+                var y = s.ra_batch[j];
+                y.to = 16 + SSA_SCRATCH as i64;
+                ssa_move(s, a, y);
+                break;
+            }
+        }
+        for j in 0..s.ra_batch.len {
+            if s.ra_batch[j].from > -10 && ssa_same_place(s, s.ra_batch[j].from, x.to) { s.ra_batch[j].from = 16 + SSA_SCRATCH as i64; }
+        }
+    }
+    a.last_push_end = -1;
+}
+
+fn ssa_batch(s: Ssa&, x: SsaMove) {
+    if s.ra_stored[x.result] && x.value == x.result && x.to == LOC_SLOT + x.value && x.pos >= 0 { return; }
+    s.ra_batch.push(x);
+}
+
+// ---- Operands in memory ----
+
+fn ssa_mem(s: const Ssa&, a: X64Asm&, wide: bool, prefix: u8, escape: bool, op: u8, reg: u8, index: i64, scale: u8, disp: i64) {
+    if prefix != 0 { a.code.push(prefix); }
+    let i = if index >= 0 { index as! u8 } else { 0 };
+    if op == 0x88 && !escape { x64_rex_byte(a, wide, reg, i, R12); } else { x64_rex(a, wide, reg, i, R12); }
+    if escape { a.code.push(0x0F); }
+    a.code.push(op);
+    if index >= 0 { x64_modrm_sib_disp(a, reg, R12, i, disp as! i32, scale); }
+    else { x64_modrm_disp(a, reg, R12, disp as! i32); }
+}
+
+// The index register of a memory access, which may be a value of the function.
+fn ssa_index(s: Ssa&, v: i64, pos: i64) -> i64 {
+    if v < 0 { return -1; }
+    let l = ssa_loc(s, v, pos);
+    if !ssa_is_gpr(l) { s.failed = true; return 0; }
+    return l;
+}
+
+fn ssa_load_operand(s: Ssa&, a: X64Asm&, wide: bool, op: u8, reg: u8, load: i64, pos: i64) {
+    let x = s.values[load];
+    ssa_mem(s, a, wide, 0, false, op, reg, ssa_index(s, x.a, pos), x.scale, x.b);
+}
+
+fn ssa_imm32(a: X64Asm&, x: u64) { let u = x as! u32; a.code.append([u as! u8, (u >> 8) as! u8, (u >> 16) as! u8, (u >> 24) as! u8]); }
+
+// op reg, value where the value may be a register or a slot.
+fn ssa_alu(s: Ssa&, a: X64Asm&, wide: bool, op: u8, reg: u8, l: i64) {
+    if ssa_is_gpr(l) { x64_alu_rr(a, wide, op, reg, l as! u8); }
+    else if ssa_is_memory(l) { x64_alu_rm(a, wide, op | 2, reg, RSP, ssa_offset(s, l)); }
+    else { s.failed = true; }
+}
+
+fn ssa_to_reg(s: Ssa&, a: X64Asm&, wide: bool, reg: u8, l: i64) {
+    if ssa_is_gpr(l) { if l != reg as i64 || !wide { x64_mov_rr(a, wide, reg, l as! u8); } }
+    else if ssa_is_memory(l) { x64_mov_rm(a, wide, reg, RSP, ssa_offset(s, l)); }
+    else if l <= -10 { x64_mov_ri_opt(a, wide && s.values[-10 - l].imm > 0xFFFFFFFF, reg, s.values[-10 - l].imm); }
+    else { s.failed = true; }
+}
+
+// Compares a value that was not computed on its own with zero.
+fn ssa_zero_flags(s: Ssa&, a: X64Asm&, v: i64, pos: i64) {
+    let x = s.values[v];
+    if x.op == 0x2D { ssa_load_operand(s, a, false, 0x80, 7, v, pos); a.code.push(0); return; }
+    if x.op == 0x28 || x.op == 0x29 { ssa_load_operand(s, a, x.op == 0x29, 0x83, 7, v, pos); a.code.push(0); return; }
+    let wide = x.op == 0x83;
+    if s.values[x.b].op == SO_CONST {
+        let imm = s.values[x.b].imm;
+        if s.values[x.a].folded && s.values[x.a].op == 0x2D { ssa_load_operand(s, a, false, 0xF6, 0, x.a, pos); a.code.push(imm as! u8); }
+        else if s.values[x.a].folded { ssa_load_operand(s, a, wide, 0xF7, 0, x.a, pos); ssa_imm32(a, imm); }
+        else { x64_test_ri(a, wide, ssa_index(s, x.a, pos) as! u8, imm as! i32); }
+        return;
+    }
+    let p = ssa_index(s, x.a, pos) as! u8;
+    if s.values[x.b].folded { ssa_load_operand(s, a, wide, 0x85, p, x.b, pos); }
+    else { x64_test_rr(a, wide, p, ssa_index(s, x.b, pos) as! u8); }
+}
+
+// Sets the flags for a comparison and returns its condition code.
+fn ssa_flags(s: Ssa&, a: X64Asm&, v: i64, pos: i64) -> u8 {
+    let c = s.values[v];
+    if c.op >= 0x5B {
+        let double = c.op >= 0x61;
+        let k = if double { c.op - 0x61 } else { c.op - 0x5B };
+        var x = ssa_loc(s, c.a, pos) - 16;
+        var y = ssa_loc(s, c.b, pos) - 16;
+        if k == 2 || k == 4 { let t = x; x = y; y = t; } // a < b is b > a
+        if x < 0 || y < 0 || x > 15 || y > 15 { s.failed = true; return 0; }
+        if double { x64_ucomisd(a, x as! u8, y as! u8); } else { x64_ucomiss(a, x as! u8, y as! u8); }
+        if k == 0 { return 0xFE; }
+        if k == 1 { return 0xFD; }
+        return if k == 2 || k == 3 { CC_A } else { CC_AE };
+    }
+    let wide = c.op >= 0x51;
+    let k = c.op - (if wide { 0x51 } else { 0x46 });
+    var cc = CC_E;
+    if k == 1 { cc = CC_NE; } else if k == 2 { cc = CC_L; } else if k == 3 { cc = CC_B; } else if k == 4 { cc = CC_G; } else if k == 5 { cc = CC_A; }
+    else if k == 6 { cc = CC_LE; } else if k == 7 { cc = CC_BE; } else if k == 8 { cc = CC_GE; } else if k == 9 { cc = CC_AE; }
+    let x = s.values[c.a];
+    if s.values[c.b].op == SO_CONST {
+        let imm = s.values[c.b].imm;
+        if x.folded && imm == 0 { ssa_zero_flags(s, a, c.a, pos); return cc; }
+        if x.folded && x.op == 0x2D { ssa_load_operand(s, a, false, 0x80, 7, c.a, pos); a.code.push(imm as! u8); return cc; }
+        if x.folded {
+            let small = ssa_signed(true, imm);
+            let short = small >= -128 && small <= 127;
+            ssa_load_operand(s, a, wide, if short { 0x83 } else { 0x81 }, 7, c.a, pos);
+            if short { a.code.push(imm as! u8); } else { ssa_imm32(a, imm); }
+            return cc;
+        }
+        let l = ssa_loc(s, c.a, pos);
+        if ssa_is_gpr(l) { if imm == 0 { x64_test_rr(a, wide, l as! u8, l as! u8); } else { x64_cmp_ri(a, wide, l as! u8, imm as! i32); } }
+        else if ssa_is_memory(l) { x64_alu_mi(a, wide, 7, RSP, ssa_offset(s, l), imm as! i32); }
+        else { s.failed = true; }
+        return cc;
+    }
+    if s.values[c.b].folded { ssa_load_operand(s, a, wide, 0x3B, ssa_index(s, c.a, pos) as! u8, c.b, pos); return cc; }
+    if x.folded { ssa_load_operand(s, a, wide, 0x39, ssa_index(s, c.b, pos) as! u8, c.a, pos); return cc; }
+    let p = ssa_index(s, c.a, pos) as! u8;
+    ssa_alu(s, a, wide, 0x39, p, ssa_loc(s, c.b, pos));
+    return cc;
+}
+
+fn ssa_lea(a: X64Asm&, wide: bool, d: u8, base: u8, index: u8, scale: u8, disp: i32) {
+    x64_rex(a, wide, d, index, base);
+    a.code.push(0x8D);
+    x64_modrm_sib_disp(a, d, base, index, disp, scale);
+}
+
+fn ssa_emit_binary(s: Ssa&, a: X64Asm&, v: i64, pos: i64, traps: X64Traps) {
+    let x = s.values[v];
+    let w32 = x.op <= 0x78;
+    let wide = !w32;
+    let k = x.op - (if w32 { 0x6A } else { 0x7C });
+    let d = ssa_result_gpr(s, v, pos, k >= 13 || k >= 10 && s.values[x.b].op != SO_CONST);
+    if k >= 3 && k <= 6 {
+        let q = ssa_index(s, x.b, pos + 1) as! u8;
+        x64_test_rr(a, wide, q, q);
+        x64_jcc(a, CC_E, traps.divide);
+        if k == 3 || k == 5 {
+            // The smallest number divided by -1 does not fit.
+            let fine = x64_new_label(a);
+            let done = x64_new_label(a);
+            x64_cmp_ri(a, wide, q, -1);
+            x64_jcc(a, CC_NE, fine);
+            if k == 3 {
+                x64_alu_ri(a, wide, 0, RAX, 0);
+                x64_rex(a, wide, 0, 0, RAX); a.code.append([0xF7, 0xD8]); // neg
+                x64_jcc(a, CC_O, traps.overflow);
+            } else { x64_xor_rr(a, false, RDX, RDX); }
+            x64_jmp(a, done);
+            x64_bind(a, fine);
+            if wide { x64_cqo(a); } else { x64_cdq(a); }
+            x64_idiv(a, wide, q);
+            x64_bind(a, done);
+        } else {
+            x64_xor_rr(a, false, RDX, RDX);
+            x64_div(a, wide, q);
+        }
+        return;
+    }
+    if k >= 10 {
+        let sub: u8 = if k == 10 { 4 } else if k == 11 { 7 } else if k == 12 { 5 } else if k == 13 { 0 } else { 1 };
+        if s.values[x.b].op == SO_CONST {
+            let n = (s.values[x.b].imm & (if wide { 63 } else { 31 })) as! u8;
+            let p = ssa_loc(s, x.a, pos);
+            if k == 10 && n <= 3 && ssa_is_gpr(p) && p != d as i64 {
+                if n == 1 { ssa_lea(a, wide, d, p as! u8, p as! u8, 0, 0); return; }
+                if wide { x64_lea_scaled(a, d, p as! u8, n, 0); return; }
+            }
+            ssa_to_reg(s, a, wide, d, p);
+            if n != 0 { x64_shift_imm(a, wide, sub, d, n); }
+            return;
+        }
+        if a.isa >= 3 && k <= 12 {
+            let pp: u8 = if sub == 4 { 1 } else if sub == 7 { 2 } else { 3 };
+            x64_vex_rrr(a, 2, pp, wide, 0xf7, d, ssa_index(s, x.b, pos) as! u8, ssa_index(s, x.a, pos) as! u8);
+            return;
+        }
+        ssa_to_reg(s, a, wide, d, ssa_loc(s, x.a, pos + 1));
+        x64_shift_cl(a, wide, sub, d);
+        return;
+    }
+    var p = ssa_loc(s, x.a, pos);
+    if s.values[x.b].op == SO_CONST {
+        let imm = s.values[x.b].imm as! i32;
+        if k == 0 && ssa_is_gpr(p) && p != d as i64 { x64_lea_disp_w(a, wide, d, p as! u8, imm); return; }
+        if k == 2 {
+            if !ssa_is_gpr(p) { ssa_to_reg(s, a, wide, d, p); p = d as i64; }
+            x64_imul_rri(a, wide, d, p as! u8, imm);
+            return;
+        }
+        ssa_to_reg(s, a, wide, d, p);
+        x64_alu_ri(a, wide, if k == 0 { 0 } else if k == 1 { 5 } else if k == 7 { 4 } else if k == 8 { 1 } else { 6 }, d, imm);
+        return;
+    }
+    let op: u8 = if k == 0 { 0x01 } else if k == 1 { 0x29 } else if k == 7 { 0x21 } else if k == 8 { 0x09 } else { 0x31 };
+    if s.values[x.b].folded {
+        ssa_to_reg(s, a, wide, d, p);
+        let l = s.values[x.b];
+        let i = ssa_index(s, l.a, pos + 1);
+        if k == 2 { ssa_mem(s, a, wide, 0, true, 0xAF, d, i, l.scale, l.b); }
+        else { ssa_mem(s, a, wide, 0, false, op | 2, d, i, l.scale, l.b); }
+        return;
+    }
+    var q = ssa_loc(s, x.b, pos);
+    if q == d as i64 && p != d as i64 {
+        if k == 1 {
+            x64_rex(a, wide, 0, 0, d); a.code.push(0xF7); x64_modrm_reg(a, 3, d); // neg
+        }
+        let t = p; p = q; q = t;
+        if k == 1 { ssa_alu(s, a, wide, 0x01, d, q); return; }
+    }
+    if k == 0 && ssa_is_gpr(p) && ssa_is_gpr(q) && p != d as i64 { ssa_lea(a, wide, d, p as! u8, q as! u8, 0, 0); return; }
+    if p != d as i64 { ssa_to_reg(s, a, wide, d, p); }
+    if k == 2 {
+        if ssa_is_gpr(q) { x64_imul_rr(a, wide, d, q as! u8); }
+        else { x64_rex(a, wide, d, 0, RSP); a.code.append([0x0F, 0xAF]); x64_modrm_disp(a, d, RSP, ssa_offset(s, q)); }
+        return;
+    }
+    ssa_alu(s, a, wide, op, d, q);
+}
+
+// The register of a result. Early results have theirs before the operands are free.
+fn ssa_result_gpr(s: Ssa&, v: i64, pos: i64, early: bool = false) -> u8 {
+    let l = ssa_loc(s, v, pos + 2);
+    if s.values[v].op >= 0x6D && s.values[v].op <= 0x70 || s.values[v].op >= 0x7F && s.values[v].op <= 0x82 { return 0; }
+    if !ssa_is_gpr(l) { s.failed = true; return 0; }
+    return l as! u8;
+}
+
+fn ssa_result_xmm(s: Ssa&, v: i64, pos: i64) -> u8 {
+    let l = ssa_loc(s, v, pos + 2);
+    if !ssa_is_xmm(l) { s.failed = true; return 0; }
+    return (l - 16) as! u8;
+}
+
+fn ssa_xmm(s: Ssa&, v: i64, pos: i64) -> u8 {
+    let l = ssa_loc(s, v, pos);
+    if !ssa_is_xmm(l) { s.failed = true; return 0; }
+    return (l - 16) as! u8;
+}
+
+// Copies 4 to 64 bytes: reads everything, then writes, with the last part overlapping the one before.
+fn ssa_emit_copy(s: Ssa&, a: X64Asm&, v: i64, pos: i64) {
+    let x = s.values[v];
+    let to = ssa_index(s, x.a, pos);
+    let from = ssa_index(s, x.b, pos);
+    let to_disp = (x.imm as! u32) as! i32 as i64;
+    let from_disp = ((x.imm >> 32) as! u32) as! i32 as i64;
+    let n = x.c;
+    let unit: i64 = if n >= 16 { 16 } else if n >= 8 { 8 } else { 4 };
+    let parts = (n + unit - 1) / unit;
+    for side in 0..2 {
+        for k in 0..parts {
+            let at = min(k * unit, n - unit);
+            let r = (12 + k) as! u8;
+            let i = if side == 0 { from } else { to };
+            let scale = if side == 0 { x.scale >> 2 } else { x.scale & 3 };
+            let disp = (if side == 0 { from_disp } else { to_disp }) + at;
+            if unit == 16 { ssa_mem(s, a, false, 0, true, if side == 0 { 0x10 } else { 0x11 }, r, i, scale, disp); }
+            else if unit == 8 { if side == 0 { ssa_mem(s, a, false, 0xF3, true, 0x7E, r, i, scale, disp); } else { ssa_mem(s, a, false, 0x66, true, 0xD6, r, i, scale, disp); } }
+            else { ssa_mem(s, a, false, 0x66, true, if side == 0 { 0x6E } else { 0x7E }, r, i, scale, disp); }
+        }
+    }
+}
+
+fn ssa_emit_load(s: Ssa&, a: X64Asm&, v: i64, pos: i64) {
+    let x = s.values[v];
+    let i = ssa_index(s, x.a, pos);
+    if x.ty != ST_INT {
+        let d = ssa_result_xmm(s, v, pos);
+        if x.ty == ST_V128 { ssa_mem(s, a, false, 0, true, 0x10, d, i, x.scale, x.b); }
+        else { ssa_mem(s, a, false, if x.ty == ST_F32 { 0xF3 } else { 0xF2 }, true, 0x10, d, i, x.scale, x.b); }
+        return;
+    }
+    let d = ssa_result_gpr(s, v, pos);
+    let op = x.op;
+    if op == 0x28 || op == 0x35 { ssa_mem(s, a, false, 0, false, 0x8B, d, i, x.scale, x.b); }
+    else if op == 0x29 { ssa_mem(s, a, true, 0, false, 0x8B, d, i, x.scale, x.b); }
+    else if op == 0x34 { ssa_mem(s, a, true, 0, false, 0x63, d, i, x.scale, x.b); }
+    else {
+        let wide = op == 0x30 || op == 0x32;
+        let code: u8 = if op == 0x2C || op == 0x30 { 0xBE } else if op == 0x2D || op == 0x31 { 0xB6 } else if op == 0x2E || op == 0x32 { 0xBF } else { 0xB7 };
+        ssa_mem(s, a, wide, 0, true, code, d, i, x.scale, x.b);
+    }
+}
+
+fn ssa_emit_store(s: Ssa&, a: X64Asm&, v: i64, pos: i64) {
+    let x = s.values[v];
+    let i = ssa_index(s, x.a, pos);
+    let op = x.op;
+    let size = ssa_store_size(op);
+    let y = s.values[x.c];
+    if y.op == SO_CONST {
+        if size == 1 { ssa_mem(s, a, false, 0, false, 0xC6, 0, i, x.scale, x.b); a.code.push(y.imm as! u8); }
+        else if size == 2 { ssa_mem(s, a, false, 0x66, false, 0xC7, 0, i, x.scale, x.b); a.code.push(y.imm as! u8); a.code.push((y.imm >> 8) as! u8); }
+        else { ssa_mem(s, a, size == 8, 0, false, 0xC7, 0, i, x.scale, x.b); ssa_imm32(a, y.imm); }
+        return;
+    }
+    if y.ty != ST_INT {
+        let r = ssa_xmm(s, x.c, pos);
+        if y.ty == ST_V128 { ssa_mem(s, a, false, 0, true, 0x11, r, i, x.scale, x.b); }
+        else { ssa_mem(s, a, false, if y.ty == ST_F32 { 0xF3 } else { 0xF2 }, true, 0x11, r, i, x.scale, x.b); }
+        return;
+    }
+    let r = ssa_index(s, x.c, pos) as! u8;
+    if size == 1 { ssa_mem(s, a, false, 0, false, 0x88, r, i, x.scale, x.b); }
+    else if size == 2 { ssa_mem(s, a, false, 0x66, false, 0x89, r, i, x.scale, x.b); }
+    else { ssa_mem(s, a, size == 8, 0, false, 0x89, r, i, x.scale, x.b); }
+}
+
+fn ssa_emit_other(s: Ssa&, a: X64Asm&, v: i64, pos: i64) {
+    let x = s.values[v];
+    let op = x.op;
+    if op == 0xA7 { ssa_to_reg(s, a, false, ssa_result_gpr(s, v, pos), ssa_loc(s, x.a, pos)); return; }
+    if op == 0xAC {
+        let d = ssa_result_gpr(s, v, pos);
+        let l = ssa_loc(s, x.a, pos);
+        if ssa_is_gpr(l) { x64_movsx_r32(a, d, l as! u8); }
+        else { x64_rex(a, true, d, 0, RSP); a.code.push(0x63); x64_modrm_disp(a, d, RSP, ssa_offset(s, l)); }
+        return;
+    }
+    if op == 0xC0 || op == 0xC1 || op == 0xC2 || op == 0xC3 {
+        let d = ssa_result_gpr(s, v, pos);
+        let p = ssa_index(s, x.a, pos) as! u8;
+        if op == 0xC0 || op == 0xC2 { x64_movsx_r8(a, op == 0xC2, d, p); } else { x64_movsx_r16(a, op == 0xC3, d, p); }
+        return;
+    }
+    if op >= 0x67 && op <= 0x69 || op >= 0x79 && op <= 0x7B {
+        let wide = op >= 0x79;
+        let d = ssa_result_gpr(s, v, pos);
+        let p = ssa_index(s, x.a, pos) as! u8;
+        let k = if wide { op - 0x79 } else { op - 0x67 };
+        if k == 2 { a.code.push(0xF3); x64_rex(a, wide, d, 0, p); a.code.append([0x0F, 0xB8]); x64_modrm_reg(a, d, p); return; }
+        if a.isa >= 3 { a.code.push(0xF3); x64_rex(a, wide, d, 0, p); a.code.append([0x0F, if k == 0 { 0xBD } else { 0xBC }]); x64_modrm_reg(a, d, p); return; }
+        // The result of bsr and bsf is not defined for zero.
+        let some = x64_new_label(a);
+        let done = x64_new_label(a);
+        x64_test_rr(a, wide, p, p);
+        x64_jcc(a, CC_NE, some);
+        x64_mov_ri32(a, d, if wide { 64 } else { 32 });
+        x64_jmp(a, done);
+        x64_bind(a, some);
+        if k == 0 { x64_bsr(a, wide, d, p); x64_alu_ri(a, wide, 6, d, if wide { 63 } else { 31 }); } else { x64_bsf(a, wide, d, p); }
+        x64_bind(a, done);
+        return;
+    }
+    if op >= 0x92 && op <= 0x95 || op >= 0xA0 && op <= 0xA3 {
+        let single = op < 0xA0;
+        let prefix: u8 = if single { 0xF3 } else { 0xF2 };
+        let k = if single { op - 0x92 } else { op - 0xA0 };
+        let code: u8 = if k == 0 { 0x58 } else if k == 1 { 0x5C } else if k == 2 { 0x59 } else { 0x5E };
+        let d = ssa_result_xmm(s, v, pos);
+        let p = ssa_xmm(s, x.a, pos);
+        var q = ssa_xmm(s, x.b, pos);
+        if q == d && p != d { x64_sse_op(a, 0, 0x28, SSA_SCRATCH, q); q = SSA_SCRATCH; }
+        if p != d { x64_sse_op(a, 0, 0x28, d, p); }
+        x64_sse_op(a, prefix, code, d, q);
+        return;
+    }
+    if op == 0x91 || op == 0x9F { x64_sse_op(a, if op == 0x91 { 0xF3 } else { 0xF2 }, 0x51, ssa_result_xmm(s, v, pos), ssa_xmm(s, x.a, pos)); return; }
+    if op == 0x8C || op == 0x9A {
+        let d = ssa_result_xmm(s, v, pos);
+        let p = ssa_xmm(s, x.a, pos);
+        if op == 0x8C { x64_movss_rip(a, SSA_SCRATCH, x64_add_u32_rodata(a, 0x80000000)); } else { x64_movsd_rip(a, SSA_SCRATCH, x64_add_u64_rodata(a, 0x8000000000000000)); }
+        if p != d { x64_sse_op(a, 0, 0x28, d, p); }
+        x64_sse_op(a, 0, 0x57, d, SSA_SCRATCH);
+        return;
+    }
+    if op == 0xB2 || op == 0xB4 || op == 0xB7 || op == 0xB9 {
+        // cvtsi2sd keeps the upper part of its destination, so clear that first.
+        let d = ssa_result_xmm(s, v, pos);
+        x64_sse_op(a, 0, 0x57, d, d);
+        x64_cvtsi2fp(a, op == 0xB4 || op == 0xB9, op >= 0xB7, d, ssa_index(s, x.a, pos) as! u8);
+        return;
+    }
+    if op == 0xB6 || op == 0xBB { x64_sse_op(a, if op == 0xB6 { 0xF2 } else { 0xF3 }, 0x5A, ssa_result_xmm(s, v, pos), ssa_xmm(s, x.a, pos)); return; }
+    if op == 0xBC { x64_movd_gpr_xmm(a, ssa_result_gpr(s, v, pos), ssa_xmm(s, x.a, pos)); return; }
+    if op == 0xBD { x64_movq_gpr_xmm(a, ssa_result_gpr(s, v, pos), ssa_xmm(s, x.a, pos)); return; }
+    if op == 0xBE { x64_movd_xmm_gpr(a, ssa_result_xmm(s, v, pos), ssa_index(s, x.a, pos) as! u8); return; }
+    if op == 0xBF { x64_movq_xmm_gpr(a, ssa_result_xmm(s, v, pos), ssa_index(s, x.a, pos) as! u8); return; }
+    if op == 0xFD12 {
+        let d = ssa_result_xmm(s, v, pos);
+        x64_movq_xmm_gpr(a, d, ssa_index(s, x.a, pos) as! u8);
+        x64_sse_op(a, 0x66, 0x6C, d, d);
+        return;
+    }
+    if op == 0xFD1D {
+        let d = ssa_result_gpr(s, v, pos);
+        if x.imm == 0 { x64_movq_gpr_xmm(a, d, ssa_xmm(s, x.a, pos)); } else { x64_pextrq(a, d, ssa_xmm(s, x.a, pos), 1); }
+        return;
+    }
+    if op == 0xFD1E {
+        let d = ssa_result_xmm(s, v, pos);
+        let p = ssa_xmm(s, x.a, pos);
+        if p != d { x64_sse_op(a, 0, 0x28, d, p); }
+        x64_pinsrq(a, d, ssa_index(s, x.b, pos) as! u8, x.imm as! u8);
+        return;
+    }
+    s.failed = true;
+}
+
+// ---- The function ----
+
+const SSA_SAVES: u8[6] = [3, 5, 6, 8, 9, 10];
+
+fn ssa_leave(s: const Ssa&, a: X64Asm&) {
+    a.last_push_end = -1;
+    if s.ra_frame > 0 { x64_add_ri(a, true, RSP, s.ra_frame as! i32); }
+    var k: i64 = 5;
+    while k >= 0 { if s.ra_used >> (SSA_SAVES[k] as u32) & 1 != 0 { x64_pop(a, SSA_SAVES[k]); } k -= 1; }
+    x64_ret(a);
+}
+
+// Where a jump to a block ends up after blocks without code: -1 for a trap.
+fn ssa_target(s: const Ssa&, b: i64) -> i64 {
+    var x = b;
+    for _ in 0..32 {
+        if s.blocks[x].moves >= 0 || s.blocks[x].to - s.blocks[x].from != 4 { return x; }
+        if s.blocks[x].term == SO_TRAP { return -1; }
+        if s.blocks[x].term != SO_JUMP { return x; }
+        x = s.blocks[x].s0;
+    }
+    return b;
+}
+
+fn ssa_label(s: const Ssa&, b: i64, trap: i64) -> i64 {
+    let x = ssa_target(s, b);
+    return if x >= 0 { s.blocks[x].label } else { trap };
+}
+
+fn ssa_edge_moves(s: Ssa&, a: X64Asm&, order: const i64[:], place: i64) {
+    var k = ssa_lower_bound(order, place << 32);
+    while k < order.len && order[k] >> 32 == place { ssa_batch(s, s.ra_edges[order[k] & 0xFFFFFFFF]); k += 1; }
+    if s.ra_batch.len > 0 { ssa_run(s, a); }
+}
+
+// Stores values made at pos, or at the start of a block, that keep a copy in their slot.
+fn ssa_keep(s: Ssa&, a: X64Asm&, v: i64, pos: i64) {
+    if !s.ra_stored[v] { return; }
+    let l = ssa_loc(s, v, pos);
+    if ssa_is_memory(l) { return; }
+    ssa_move(s, a, SsaMove { from: l, to: LOC_SLOT + v, value: v, result: v, .. });
+}
+
+fn ssa_emit(s: Ssa&, a: X64Asm&, m: const wdec::Module&, params: i64, traps: X64Traps, func_lbls: const i64[:], stubs: ColdStubPool&) {
+    let blocks = s.ra_layout[..];
+    var edges: i64[>..] = [];
+    for x, i in s.ra_edges { edges.push(x.pos << 32 | i); }
+    edges.sort();
+    var inner: i64[>..] = [];
+    for x, i in s.ra_moves { inner.push(x.pos << 24 | i); }
+    inner.sort();
+    for b in blocks { s.blocks[b].moves = -1; s.blocks[b].label = x64_new_label(a); }
+    for x in s.ra_edges { if !(s.ra_stored[x.result] && x.value == x.result && x.to == LOC_SLOT + x.value) { s.blocks[x.pos >> 1].moves = 1; } }
+    // So does a block that has to store its phis.
+    for v in 0..s.values.len { if s.ra_stored[v] && s.values[v].op == SO_PHI { s.blocks[s.values[v].bb].moves = 1; } }
+    var layout: i64[>..] = [];
+    for b in blocks { if ssa_target(s, b) == b { layout.push(b); } }
+    // Registers that a call through the stack convention may change have to be saved as well.
+    for c in s.ra_code { s.ra_used |= c.clobber & SSA_PRESERVED; }
+    var pushes: i64 = 0;
+    a.last_push_end = -1;
+    for r in SSA_SAVES { if s.ra_used >> (r as u32) & 1 != 0 { x64_push(a, r); pushes += 1; } }
+    ssa_slots(s, pushes, params);
+    if s.ra_frame > 0 { x64_sub_ri(a, true, RSP, s.ra_frame as! i32); }
+    a.last_push_end = -1;
+    var next_move: i64 = 0;
+    for b, bi in layout {
+        let here = s.blocks[b];
+        let follow = if bi + 1 < layout.len { layout[bi + 1] } else { -1 };
+        x64_bind(a, here.label);
+        a.last_push_end = -1;
+        ssa_edge_moves(s, a, edges, b * 2);
+        var phi = here.phis;
+        while phi >= 0 {
+            if s.values[phi].live && s.values[phi].same < 0 { ssa_keep(s, a, phi, here.from); }
+            phi = s.values[phi].next;
+        }
+        for i in here.from / 4..here.to / 4 {
+            let c = s.ra_code[i];
+            let pos = i * 4;
+            while next_move < inner.len && inner[next_move] >> 24 < pos { next_move += 1; s.failed = true; }
+            while next_move < inner.len && inner[next_move] >> 24 == pos { ssa_batch(s, s.ra_moves[inner[next_move] & 0xFFFFFF]); next_move += 1; }
+            if s.ra_batch.len > 0 { ssa_run(s, a); }
+            if c.op == 0 { continue; }
+            // Operands that have to be in certain places, with the moves out of registers that get lost.
+            if c.op == SO_RET || c.op == SO_CALL || c.clobber != 0 || c.xmm {
+                while next_move < inner.len && inner[next_move] >> 24 == pos + 1 { ssa_batch(s, s.ra_moves[inner[next_move] & 0xFFFFFF]); next_move += 1; }
+                for u in c.uses..c.uses + c.uses_len {
+                    let x = s.ra_uses[u];
+                    if x.fixed < 0 { continue; }
+                    let to = x.fixed;
+                    s.ra_batch.push(SsaMove { pos: -1, from: ssa_loc(s, x.value, pos), to: to, value: x.value, result: x.value, .. });
+                }
+                if s.ra_batch.len > 0 { ssa_run(s, a); }
+            }
+            let v = c.value;
+            if c.op == SO_ENTRY {}
+            else if c.op == SO_CALL {
+                let f = s.values[v].imm as i64;
+                if s.labels[f] >= 0 { x64_call(a, s.labels[f]); }
+                else {
+                    x64_call(a, func_lbls[f]);
+                    let ty = m.subtypes[wdec_func_type(m, f as! u32)];
+                    let delta = (ssa_width(m, ty.start1, ty.len1) - ssa_width(m, ty.start2, ty.len2)) * 8;
+                    if delta != 0 { x64_lea_disp(a, RSP, RSP, (0 - delta) as! i32); }
+                }
+            } else if c.op == SO_RET { ssa_leave(s, a); }
+            else if c.op == SO_TRAP { x64_jmp(a, traps.unreachable); }
+            else if c.op == SO_JUMP {
+                ssa_edge_moves(s, a, edges, b * 2 + 1);
+                if ssa_label(s, here.s0, traps.unreachable) != ssa_follow(s, follow, traps.unreachable) { x64_jmp(a, ssa_label(s, here.s0, traps.unreachable)); }
+            } else if c.op == SO_BRANCH {
+                var cc = CC_NE;
+                if s.values[here.cond].folded && ssa_compares(s.values[here.cond].op) { cc = ssa_flags(s, a, here.cond, pos); }
+                else if s.values[here.cond].folded { ssa_zero_flags(s, a, here.cond, pos); }
+                else {
+                    let l = ssa_loc(s, here.cond, pos);
+                    if ssa_is_gpr(l) { x64_test_rr(a, false, l as! u8, l as! u8); }
+                    else if ssa_is_memory(l) { x64_alu_mi(a, false, 7, RSP, ssa_offset(s, l), 0); }
+                    else { s.failed = true; }
+                }
+                let yes = ssa_label(s, here.s0, traps.unreachable);
+                let no = ssa_label(s, here.s1, traps.unreachable);
+                let next = ssa_follow(s, follow, traps.unreachable);
+                if cc == 0xFE {
+                    x64_jcc(a, CC_P, no);
+                    x64_jcc(a, CC_NE, no);
+                    if yes != next { x64_jmp(a, yes); }
+                } else if cc == 0xFD {
+                    x64_jcc(a, CC_P, yes);
+                    x64_jcc(a, CC_NE, yes);
+                    if no != next { x64_jmp(a, no); }
+                } else if yes == next { if no != next { x64_jcc(a, cc ^ 1, no); } }
+                else {
+                    x64_jcc(a, cc, yes);
+                    if no != next { x64_jmp(a, no); }
+                }
+            } else if c.op == SO_TABLE {
+                var targets: i64[>..] = [];
+                for k in 0..here.table_len { targets.push(ssa_label(s, s.table_pool[here.table + k], traps.unreachable)); }
+                x64_emit_br_table_pic(a, targets[..targets.len - 1], targets[targets.len - 1], false);
+            } else if c.op == SO_MOVI {
+                let to = ssa_loc(s, v, pos + 2);
+                if to > -10 { ssa_put_const(s, a, s.values[v].a, to); }
+            }
+            else if c.op == SO_LEA {
+                let x = s.values[v];
+                var p = ssa_index(s, x.a, pos);
+                var q = ssa_index(s, x.b, pos);
+                let d = ssa_result_gpr(s, v, pos);
+                if x.scale == 0 && x.imm == 0 && p == d as i64 { x64_add_rr(a, x.c == 0, d, q as! u8); }
+                else {
+                    // RBP and R13 as the base need an extra byte.
+                    if x.scale == 0 && x.imm == 0 && p & 7 == 5 { let t = p; p = q; q = t; }
+                    ssa_lea(a, x.c == 0, d, p as! u8, q as! u8, x.scale, x.imm as! i32);
+                }
+            } else if c.op == SO_COPY { ssa_emit_copy(s, a, v, pos); }
+            else if c.op >= 0x28 && c.op <= 0x35 || c.op == 0xFD00 { ssa_emit_load(s, a, v, pos); }
+            else if c.op >= 0x36 && c.op <= 0x3E || c.op == 0xFD0B { ssa_emit_store(s, a, v, pos); }
+            else if c.op == 0x23 {
+                let base, disp = x64_global_address(a, s.values[v].imm as! i32);
+                if s.values[v].ty == ST_INT { x64_mov_rm(a, !s.values[v].zero, ssa_result_gpr(s, v, pos), base, disp); }
+                else { x64_movsd_rm(a, ssa_result_xmm(s, v, pos), base, disp); }
+            } else if c.op == 0x24 {
+                let x = s.values[v];
+                let base, disp = x64_global_address(a, x.imm as! i32);
+                if s.values[x.a].op == SO_CONST { x64_mov_mi32(a, true, base, disp, s.values[x.a].imm as! i32); }
+                else if s.values[x.a].ty == ST_INT { x64_mov_mr(a, true, base, disp, ssa_index(s, x.a, pos) as! u8); }
+                else { x64_movsd_mr(a, base, disp, ssa_xmm(s, x.a, pos)); }
+            } else if c.op == 0xFC0A { stubs.memcpy_used = true; x64_call(a, stubs.memcpy_lbl); }
+            else if c.op == 0xFC0B { stubs.memset_used = true; x64_call(a, stubs.memset_lbl); }
+            else if ssa_compares(c.op) {
+                let cc = ssa_flags(s, a, v, pos);
+                let d = ssa_result_gpr(s, v, pos);
+                if cc == 0xFE || cc == 0xFD {
+                    let done = x64_new_label(a);
+                    x64_mov_ri32(a, d, if cc == 0xFE { 0 } else { 1 });
+                    x64_jcc(a, CC_P, done);
+                    x64_setcc(a, if cc == 0xFE { CC_E } else { CC_NE }, d);
+                    x64_bind(a, done);
+                } else {
+                    x64_setcc(a, cc, d);
+                    x64_movzx_r8(a, d, d);
+                }
+            } else if c.op >= 0x6A && c.op <= 0x78 || c.op >= 0x7C && c.op <= 0x8A { ssa_emit_binary(s, a, v, pos, traps); }
+            else { ssa_emit_other(s, a, v, pos); }
+            // Results that arrive in certain places.
+            if c.defs_len > 0 {
+                for d in c.defs..c.defs + c.defs_len {
+                    let x = s.ra_defs[d];
+                    if x.fixed == -1 { continue; }
+                    s.ra_batch.push(SsaMove { pos: -1, from: x.fixed, to: ssa_loc(s, x.value, pos + 2), value: x.value, result: x.value, .. });
+                }
+                if s.ra_batch.len > 0 { ssa_run(s, a); }
+                for d in c.defs..c.defs + c.defs_len {
+                    let x = s.ra_defs[d];
+                    if c.op == SO_ENTRY && x.fixed == -1 { continue; }
+                    ssa_keep(s, a, x.value, pos + 2);
+                }
+            }
+        }
+    }
+    if next_move < inner.len { s.failed = true; }
+}
+
+fn ssa_follow(s: const Ssa&, b: i64, trap: i64) -> i64 { return if b >= 0 { ssa_label(s, b, trap) } else { -1 }; }
+
+// Compiles one function to its register entry. False if it is left to the other generator.
+fn ssa_compile(s: Ssa&, a: X64Asm&, m: const wdec::Module&, body: i64, traps: X64Traps, func_lbls: const i64[:], stubs: ColdStubPool&) -> bool {
+    let f = (m.imported_funcs as i64) + body;
+    let ty = m.subtypes[m.functions[body]];
+    let b = m.bodies[body];
+    if s.labels[f] < 0 || b.insns_len > SSA_MAX_INSNS { return false; }
+    s.blocks.clear(); s.ranges.clear(); s.frames.clear(); s.table_pool.clear();
+    s.values.clear(); s.list.clear(); s.args.clear(); s.stack.clear(); s.loads.clear(); s.load_pool.clear();
+    s.kinds.clear();
+    s.failed = false;
+    s.state = 0;
+    s.body = body;
+    s.results = ty.len2;
+    s.locals = ty.len1 + b.locals_len;
+    for p in 0..ty.len1 { s.kinds.push(ssa_kind(m.val_types[ty.start1 + p])); }
+    for l in 0..b.locals_len { s.kinds.push(ssa_kind(m.local_types[b.locals_start + l])); }
+    for k in s.kinds { if k == 9 { return false; } }
+    if !ssa_graph(s, m) { return false; }
+    ssa_thread(s, m);
+    if !ssa_analyze(s) { return false; }
+    var size: i64 = 256;
+    while size < b.insns_len { size *= 2; }
+    s.heads.clear();
+    s.heads.resize(size, -1);
+    s.def_keys.clear();
+    s.def_keys.resize(size * 2, 0);
+    s.def_values.clear();
+    s.def_values.resize(size * 2, -1);
+    s.defs = 0;
+    ssa_fill(s, m, ty.len1);
+    if s.failed { return false; }
+    ssa_mark(s);
+    ssa_layout(s);
+    ssa_lower(s, m, ty.len1, a.isa);
+    ssa_liveness(s);
+    ssa_intervals(s);
+    ssa_allocate(s);
+    if s.failed || s.values.len > 1000000 { return false; }
+    ssa_resolve(s);
+    let code_start = a.code.len;
+    let fixup_start = a.fixups.len;
+    let label_start = a.labels.len;
+    let ro_start = a.rodata.len;
+    let relax = a.relax_branches;
+    a.relax_branches = true;
+    a.rx_fixup_start = fixup_start;
+    a.rx_bounds_lbl = -1;
+    a.rx_island_lbl = -1;
+    x64_bind(a, s.labels[f]);
+    s.ra_batch.clear();
+    ssa_emit(s, a, m, ty.len1, traps, func_lbls, stubs);
+    a.relax_branches = relax;
+    if s.failed {
+        // Constants that it added stay, because later functions may look for them.
+        a.code.resize(code_start, 0);
+        a.fixups.resize(fixup_start, X64Fixup {});
+        a.labels.resize(label_start, -1);
+        a.last_push_end = -1;
+        a.last_label_end = -1;
+        return false;
+    }
+    x64_relax_branches(a, code_start, fixup_start, label_start);
+    return true;
+}
+
+// Finds the functions that may change memory or globals.
+fn ssa_find_writes(s: Ssa&, m: const wdec::Module&) {
+    let total = (m.imported_funcs as i64) + m.bodies.len;
+    s.writes.clear();
+    s.writes.resize(total, false);
+    for f in 0..m.imported_funcs as i64 { s.writes[f] = true; }
+    var from: i64[>..] = [];
+    var to: i64[>..] = [];
+    for body, i in m.bodies {
+        let f = (m.imported_funcs as i64) + i;
+        for ip in body.insns_start..body.insns_start + body.insns_len {
+            let op = m.insns[ip].opcode;
+            if op == 0x10 { from.push(f); to.push(m.insns[ip].a as i64); }
+            else if op >= 0x36 && op <= 0x3E || op == 0x24 || op == 0x40 || op == 0x11 || op == 0x12 || op == 0x13 || op == 0x14 || op == 0x15
+                || op >= 0xFC08 && op < 0xFD00 || op == 0xFD0B || op >= 0xFD54 && op <= 0xFD5B || op >= 0xFE00 { s.writes[f] = true; }
+        }
+    }
+    var changed = true;
+    while changed {
+        changed = false;
+        var k = from.len - 1;
+        while k >= 0 {
+            if s.writes[to[k]] && !s.writes[from[k]] { s.writes[from[k]] = true; changed = true; }
+            k -= 1;
+        }
+    }
+}
+
+// Gives every function that can pass everything in registers an entry of that kind.
+fn ssa_prepare(s: Ssa&, a: X64Asm&, m: const wdec::Module&, fast_lbls: const i64[:]) {
+    ssa_find_writes(s, m);
+    s.labels.clear();
+    s.labels.append(fast_lbls);
+    for body, i in m.bodies {
+        let f = (m.imported_funcs as i64) + i;
+        let ty = m.subtypes[m.functions[i]];
+        if !ssa_signature(m, ty) { s.labels[f] = -1; }
+        else if s.labels[f] < 0 && ty.len2 > 2 { s.labels[f] = x64_new_label(a); }
+    }
+}
+
+// The stack entry of a function that has a register entry.
+fn ssa_stack_entry(s: const Ssa&, a: X64Asm&, m: const wdec::Module&, f: i64, stack: i64) {
+    let ty = m.subtypes[wdec_func_type(m, f as! u32)];
+    let extra = max(ty.len1 - 5, 0);
+    x64_bind(a, stack);
+    a.last_push_end = -1;
+    for k in 0..extra { x64_push_m(a, RSP, ((ty.len1 - 6 - k) * 8 + 8 + k * 8) as! i32); }
+    for k in 0..min(ty.len1, 5) { x64_mov_rm(a, true, VS_FAST_ARGS[k], RSP, ((ty.len1 - 1 - k) * 8 + 8 + extra * 8) as! i32); }
+    x64_call(a, s.labels[f]);
+    if extra > 0 { x64_add_ri(a, true, RSP, (extra * 8) as! i32); }
+    // Results take the place of the arguments, below the return address.
+    x64_movsd_rm(a, 15, RSP, 0);
+    x64_lea_disp(a, RSP, RSP, ((ty.len1 - ty.len2) * 8) as! i32);
+    for k in 0..ty.len2 { x64_mov_mr(a, true, RSP, ((ty.len2 - 1 - k) * 8 + 8) as! i32, SSA_RESULTS[k]); }
+    x64_movsd_mr(a, RSP, 0, 15);
+    x64_ret(a);
+}
+
+// A register entry for a function that the other generator compiled with only a stack entry.
+fn ssa_register_entry(s: const Ssa&, a: X64Asm&, m: const wdec::Module&, f: i64, stack: i64) {
+    let ty = m.subtypes[wdec_func_type(m, f as! u32)];
+    x64_bind(a, s.labels[f]);
+    a.last_push_end = -1;
+    // The stack convention does not preserve these.
+    for r in SSA_SAVES { if r != RBX { x64_push(a, r); } }
+    let saved: i64 = 5 * 8;
+    for k in 0..ty.len1 {
+        if k < 5 { x64_push(a, VS_FAST_ARGS[k]); }
+        else { x64_push_m(a, RSP, (saved + 8 + (ty.len1 - 1 - k) * 8 + k * 8) as! i32); }
+    }
+    x64_call(a, stack);
+    var k = ty.len2 - 1;
+    while k >= 0 {
+        x64_pop(a, SSA_RESULTS[k]);
+        if ssa_kind(m.val_types[ty.start2 + k]) == 4 { x64_mov_rr(a, false, SSA_RESULTS[k], SSA_RESULTS[k]); }
+        k -= 1;
+    }
+    a.last_push_end = -1;
+    k = 5;
+    while k >= 1 { x64_pop(a, SSA_SAVES[k]); k -= 1; }
+    x64_ret(a);
+}
