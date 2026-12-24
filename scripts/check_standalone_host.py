@@ -158,12 +158,13 @@ def check_host(work, encoder, host, compile_wasm, run):
         (call $print (call $check (i64.const 16) (i64.const 11)))
         (call $write (i64.const 16) (i64.const 11))
         (call $print (call $check (i64.const 16) (i64.const 11)))
-        (drop (call $check (i64.const 65530) (i64.const 11)))))""")
+        (drop (call $check (i64.const 65530) (i64.const 11)))
+        (call $print (i64.const 9))))""")
     subprocess.run([encoder, "encode", wat, "-o", wasm], check=True)
     for flags in ([], ["--opt-size"], ["--jobs", "1"], ["--guard-pages"]):
         compile_wasm(wasm, exe, "--host", host, *flags)
         result = run(exe, cwd=work)
-        assert (result.returncode, result.stdout) == (0, b"0module-file102"), (flags, result)
+        assert (result.returncode, result.stdout) == (3, b"0module-file102"), (flags, result)
 
 
 def check_program(root, exe, run):

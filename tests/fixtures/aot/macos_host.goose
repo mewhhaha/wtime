@@ -29,6 +29,7 @@ var calls: i64 = 0;
 
 // Leaves a line at ptr and returns zero when everything behaved.
 export fn mac_check(ptr: i64, len: i64) -> i64 {
+    guest_check(ptr, len);
     calls += 1;
     if calls != 1 { return 100 + calls; }
     if symbol("no_such_function") != 0 || symbol("getpid") == 0 { return 1; }
@@ -56,7 +57,6 @@ export fn mac_check(ptr: i64, len: i64) -> i64 {
     if call("fchmod", fd, 0x180) != 0 || call("unlink", name) != 0 { return 11; }
     if call("write", fd, name, 16) != 16 || call("pread", fd, at, 11, 5) != 11 { return 12; }
     if call("close", fd) != 0 { return 13; }
-    guest_check(ptr, len);
     if len != 11 { return 14; }
     host_copy(guest_address(ptr), at, len);
     if call("munmap", at, 16384) != 0 { return 15; }
