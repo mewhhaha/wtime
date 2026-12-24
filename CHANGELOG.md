@@ -4,6 +4,8 @@ All notable changes to `wtime` are documented in this file.
 
 ## Unreleased
 
+## [0.18.47] - 2026-12-24
+
 ### Added
 
 - Let a forked child of a standalone x64 program finish after its parent
@@ -15,6 +17,13 @@ All notable changes to `wtime` are documented in this file.
 - With a grant for the root directory, standalone x64 programs also follow
   absolute symbolic links, and ask for the kind of a path with one system call.
 - Write an image (`wt_snapshot`) without reading memory that was never touched.
+
+### Fixed
+
+- Compile programs for aarch64 that flush standard output or report memory
+  growth (`gs_os_flush_stdout`, `emscripten_notify_memory_growth`).
+- Compile aarch64 programs and libraries with a branch over more than 1 MiB
+  of code. They failed with "relocation out of range".
 
 ## [0.18.46] - 2026-12-24
 

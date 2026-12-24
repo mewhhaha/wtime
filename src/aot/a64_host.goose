@@ -461,6 +461,13 @@ fn a64_host_import(a: A64Asm&, m: const wdec::Module&, imp: wdec::ImportRec, wid
     let group = wdec::mod_slice(m,imp.module_span);
     let name = wdec::mod_slice(m,imp.name_span);
     let ft = m.subtypes[imp.type_idx];
+    if group == "env" && (name == "gs_os_flush_stdout" || name == "emscripten_notify_memory_growth") {
+        // Output is never buffered here, so there is nothing to flush.
+        if ft.len1 > 1 || a64_slots(m,ft.start1,ft.len1) != ft.len1 || ft.len2 != 0 { return false; }
+        if ft.len1 == 1 { a64_pop_x22(a,0); }
+        a64_host_return(a);
+        return true;
+    }
     for i in ft.len1 {
         let kind = m.val_types[ft.start1+i].kind;
         if kind != wtype::ValKind.I32 && kind != wtype::ValKind.I64 { return false; }

@@ -2329,13 +2329,31 @@ fn a64_needs_threads(m: const wdec::Module&) -> bool {
     return false;
 }
 
+// Conditional branches reach 1 MiB. A forward one that turns out to need more
+// sets far, and a second pass branches around an unconditional one instead.
+fn a64_out_of_range(a: const A64Asm&, far: bool&) -> wtype::Error {
+    far = a.long_forward;
+    return wtype::err_new(wtype::ErrorKind.ResourceLimit,"AArch64 relocation out of range");
+}
+
 fn compile_aarch64_elf(m: const wdec::Module&, cdylib: bool, numbers: const u8[:], process: const u8[:], pgo: Pgo&, out: u8[>..]&, debug_info: bool = false, small: bool = false,
     spectre: bool = false, platform: const u32[:] = [], compress: bool = false, blobs: const A64ParallelBlobs&? = null, macos: bool = false) -> wtype::Error {
+    var far = false;
+    let first = compile_aarch64_pass(m,cdylib,numbers,process,pgo,out,debug_info,small,spectre,platform,compress,blobs,macos,far);
+    // Bodies from the parallel compiler are already encoded.
+    if !far || blobs { return first; }
+    out.clear();
+    pgo.next_site = 0;
+    return compile_aarch64_pass(m,cdylib,numbers,process,pgo,out,debug_info,small,spectre,platform,compress,blobs,macos,far);
+}
+
+fn compile_aarch64_pass(m: const wdec::Module&, cdylib: bool, numbers: const u8[:], process: const u8[:], pgo: Pgo&, out: u8[>..]&, debug_info: bool, small: bool,
+    spectre: bool, platform: const u32[:], compress: bool, blobs: const A64ParallelBlobs&?, macos: bool, far: bool&) -> wtype::Error {
     let can_guards = !cdylib && (platform.len == 0 || macos) && !spectre && m.imported_memories == 0
         && m.memories.len > 0 && !m.memories[0].shared && m.memories[0].page_size_log2 == 16;
     let implicit_g32 = can_guards && m.memories[0].index_type == wtype::IndexType.I32;
     let implicit_g64 = can_guards && m.memories[0].index_type == wtype::IndexType.I64;
-    var a = A64Asm { spectre: spectre, implicit_guards32: implicit_g32, implicit_guards64: implicit_g64, compress: compress, macos: macos, .. };
+    var a = A64Asm { spectre: spectre, implicit_guards32: implicit_g32, implicit_guards64: implicit_g64, compress: compress, macos: macos, long_forward: far, .. };
     if platform.len != 0 {
         a.platform_call = a64_new_label(a);
         a64_bind(a,a.platform_call);
@@ -2475,7 +2493,7 @@ fn compile_aarch64_elf(m: const wdec::Module&, cdylib: bool, numbers: const u8[:
             return wtype::err_new(wtype::ErrorKind.Link,"unsupported AArch64 library layout");
         }
         let frame = guest_frames(debug,a.rodata);
-        if !a64_patch(a,false,0,ELF_ARM_GAP) { return wtype::err_new(wtype::ErrorKind.ResourceLimit,"AArch64 relocation out of range"); }
+        if !a64_patch(a,false,0,ELF_ARM_GAP) { return a64_out_of_range(a,far); }
         var code_bytes: u8[>..] = [];
         for w in a.words { binary::write_u32le(code_bytes, w); }
         emit_cdylib_elf64(EM_AARCH64, code_bytes, a.rodata, sym_names, syms, out,false,debug.defs,frame,small);
@@ -2528,14 +2546,14 @@ fn compile_aarch64_elf(m: const wdec::Module&, cdylib: bool, numbers: const u8[:
                 a.words[w + 1] = saved_ro[i * 2 + 1];
             }
         } else {
-            return wtype::err_new(wtype::ErrorKind.ResourceLimit,"AArch64 relocation out of range");
+            return a64_out_of_range(a,far);
         }
     }
     let gap: u64 = if flat_tool { 0 } else { ELF_ARM_GAP };
     let pack = !flat_tool && a.tls_table < 0;
     if a.tls_table >= 0 { a.ro_refs[a.tls_table] = (align_up(a.rodata.len as u64,4096)+gap) as i64; }
     let ro = static_ro_offset((a.words.len*4) as u64,a.rodata.len as u64,pack);
-    if !a64_patch(a,ro == ELF_PACKED_RO,0,gap) { return wtype::err_new(wtype::ErrorKind.ResourceLimit,"AArch64 relocation out of range"); }
+    if !a64_patch(a,ro == ELF_PACKED_RO,0,gap) { return a64_out_of_range(a,far); }
     var code_bytes: u8[>..] = [];
     a64_words_to_bytes(a.words, code_bytes);
     let _ = emit_static_elf64(EM_AARCH64, code_bytes, a.rodata, (a.labels[entry_lbl] * 4) as u64, out,debug.defs,frame,pack,0,a.tls_table >= 0,flat_tool);
