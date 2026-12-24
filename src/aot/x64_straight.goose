@@ -173,8 +173,8 @@ fn straight_binary(s: Straight&, op: u8, wide: bool, a: i32, b: i32) -> i32 {
         if straight_is(s, a, STRAIGHT_CONST, ones) { return straight_push(s, STRAIGHT_NOT, wide, b, -1); }
     }
     if op == STRAIGHT_AND {
-        if s.ops[a].op == STRAIGHT_NOT && s.ops[b].op != STRAIGHT_CONST { return straight_push(s, STRAIGHT_ANDN, wide, s.ops[a].a, b); }
-        if s.ops[b].op == STRAIGHT_NOT && s.ops[a].op != STRAIGHT_CONST { return straight_push(s, STRAIGHT_ANDN, wide, s.ops[b].a, a); }
+        if s.ops[a].op == STRAIGHT_NOT && s.ops[a].wide == wide && s.ops[b].op != STRAIGHT_CONST { return straight_push(s, STRAIGHT_ANDN, wide, s.ops[a].a, b); }
+        if s.ops[b].op == STRAIGHT_NOT && s.ops[b].wide == wide && s.ops[a].op != STRAIGHT_CONST { return straight_push(s, STRAIGHT_ANDN, wide, s.ops[b].a, a); }
     }
     if op == STRAIGHT_OR {
         let x = s.ops[a];
@@ -284,6 +284,7 @@ fn straight_read(s: Straight&, vs: const X64VState&, m: const wdec::Module&, bi:
             let v = s.stack.pop();
             if op == 0xAC { s.stack.push(straight_push(s, STRAIGHT_SEXT, true, v, -1)); }
             else if op == 0xAD || !s.ops[v].wide { s.stack.push(v); }
+            else if s.ops[v].op == STRAIGHT_CONST { s.stack.push(straight_const(s, s.ops[v].imm & 0xFFFFFFFF)); }
             else { s.stack.push(straight_push(s, STRAIGHT_WRAP, false, v, -1)); }
         } else {
             if !straight_supports(op) || s.stack.len < 2 { break; }

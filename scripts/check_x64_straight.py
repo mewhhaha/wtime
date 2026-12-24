@@ -52,6 +52,10 @@ class Run:
             op = rng.choice(["shl", "shr_s", "shr_u", "rotl", "rotr"])
             n = rng.randrange(0, bits) if rng.random() < 0.9 else rng.choice([bits, bits + 3, -1])
             return f"({t}.{op} {x} ({t}.const {n}))"
+        if pick < 0.33:  # ~x & y across widths, and constants cut to 32 bits
+            if t == "i64":
+                return f"(i64.and (i64.extend_i32_u (i32.xor {self.expr('i32', depth - 1)} (i32.const -1))) {x})"
+            return f"(i32.wrap_i64 {rng.choice([const(rng, 'i64'), '(local.tee $t ' + const(rng, 'i64') + ')', '(i64.rotl ' + const(rng, 'i64') + ' (i64.const 64))'])})"
         if pick < 0.36:  # the other width
             if t == "i64":
                 return f"(i64.extend_i32_{rng.choice('us')} {self.expr('i32', depth - 1)})"
