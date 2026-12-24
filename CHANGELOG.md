@@ -4,8 +4,14 @@ All notable changes to `wtime` are documented in this file.
 
 ## Unreleased
 
+## [0.18.44] - 2026-12-24
+
 ### Added
 
+- Link host modules into programs for Apple silicon too, with `--host` and
+  `--backend aarch64-macos`. macOS has no stable system call numbers, so such
+  a host finds C functions by name with `host_symbol` and calls them with
+  `host_call`.
 - Add `--whole-program`, `--unsafe-no-memory-checks`, `--huge-pages` and
   `--function-map` for standalone x64 programs, and let sparse memories
   reserve 8 TiB of address space. See
