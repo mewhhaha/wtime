@@ -32,7 +32,8 @@ def main(target):
         check("shutdown", "--desktop", tools)
     if target == "aarch64-macos":
         check("standalone_host", "--aot", tools / "wtime-aot", "--encoder", tools / "wtime-conformance",
-              "--program", tools / "standalone-host.wasm", "--compiler", tools / "wtime-aot.wasm")
+              "--program", tools / "standalone-host.wasm", "--compiler", tools / "wtime-aot.wasm",
+              "--host", tools / "macos-host.wasm")
     check("store_targets", "--execute", runner, target, images)
     check("store_targets", "--capture", tools, target, "fixtures")
 

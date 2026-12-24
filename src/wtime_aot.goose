@@ -146,8 +146,8 @@ fn read_module(input: const u8[:], native: bool, build: bool, launcher: bool, ra
 
 // Read the --host module and offer its function exports to the program.
 fn load_host(path: const u8[:], options: const waot::Options&) {
-    if options.build || options.cdylib || options.macos || (options.backend != "x64" && options.backend != "aarch64") {
-        fail_aot(2, "--host needs a standalone executable for Linux on x64 or aarch64");
+    if options.build || options.cdylib || (options.backend != "x64" && options.backend != "aarch64") {
+        fail_aot(2, "--host needs a standalone executable for x64, aarch64 or aarch64-macos");
     }
     if !file_exists(path) || !read_file(path, waot::HOST_MODULE) || waot::HOST_MODULE.len == 0 {
         var msg: u8[>..] = [];
