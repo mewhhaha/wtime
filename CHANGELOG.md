@@ -4,6 +4,22 @@ All notable changes to `wtime` are documented in this file.
 
 ## Unreleased
 
+### Added
+
+- Add `--optimize` for large trusted memory64 programs on standalone x64. It
+  compiles most functions with a new code generator that keeps values in
+  registers across a whole function, reads the same memory only once and
+  removes tests whose outcome is known. A large translated type checker runs
+  22% faster with it. See
+  [the options](docs/development.md#options-for-large-trusted-programs).
+
+### Changed
+
+- Standalone x64 programs compute fewer addresses in instructions of their
+  own.
+- CI and the Docker image build with `goosew v2026.6-23`. v2026.6-18 ran out
+  of data stack on the macOS C API library.
+
 ## [0.18.47] - 2026-12-24
 
 ### Added

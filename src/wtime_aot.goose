@@ -692,6 +692,7 @@ fn main() {
         waot::check_target(options);
         waot::x64_trusted_memory = options.trusted_memory;
         waot::x64_huge_pages = options.huge_pages;
+    waot::x64_optimize = options.optimize;
     waot::x64_stack_mib = options.stack_mib;
     waot::x64_map_functions = options.function_map;
         if is_build { waot::check_time(options,start); }
@@ -746,6 +747,7 @@ fn main() {
     waot::check_target(options);
     waot::x64_trusted_memory = options.trusted_memory;
     waot::x64_huge_pages = options.huge_pages;
+    waot::x64_optimize = options.optimize;
     waot::x64_stack_mib = options.stack_mib;
     waot::x64_map_functions = options.function_map;
     if is_build { waot::check_time(options,start); }

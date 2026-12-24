@@ -31,6 +31,9 @@ const VK_XMM: u8 = 3;
 const VK_VLOCAL: u8 = 4;
 const VK_F32: u8 = 5;
 const VK_F64: u8 = 6;
+// An address in memory 0 that only the load or store that takes it computes:
+// reg * (1 << ubound) + imm. zext32 tells whether the entry owns the register.
+const VK_ADDRESS: u8 = 7;
 
 const VS_PIN_REGS: u8[5] = [3, 8, 9, 10, 6]; // RBX, R8, R9, R10, RSI (all callee-saved!)
 const VS_SCRATCH_REGS: u8[5] = [0, 1, 2, 7, 11]; // RAX, RCX, RDX, RDI, R11
@@ -6533,6 +6536,11 @@ fn vs_find_free_xmm(vs: const X64VState&, avoid_mask: u32 = 0) -> i32 {
 fn vs_push_vval(a: X64Asm&, vs: const X64VState&, offsets: const i32[:], v: VVal) {
     if v.kind == VK_REG {
         x64_push(a, v.reg);
+    } else if v.kind == VK_ADDRESS {
+        x64_push(a, v.reg);
+        a.code.append([0x48, 0xc1, 0x24, 0x24, v.ubound as! u8]); // shl qword [rsp], scale
+        a.code.append([0x48, 0x81, 0x04, 0x24]); // add qword [rsp], disp
+        for k in 0..4 { a.code.push(((v.imm >> ((k * 8) as u32)) & 0xff) as! u8); }
     } else if v.kind == VK_F32 || v.kind == VK_F64 {
         x64_sub_ri(a, true, RSP, 8);
         if v.kind == VK_F64 {
@@ -6590,6 +6598,8 @@ fn vs_push_vval(a: X64Asm&, vs: const X64VState&, offsets: const i32[:], v: VVal
 }
 
 // Spill vstack[0..count] onto [RSP] in order and remove them from vstack.
+fn vs_owns_reg(v: const VVal&) -> bool { return v.kind == VK_REG || (v.kind == VK_ADDRESS && v.zext32); }
+
 fn vs_spill_prefix(a: X64Asm&, vs: X64VState&, offsets: const i32[:], count: i64) {
     if count <= 0 { return; }
     vs.checked_inline_reserve = 0; // Physical RSP moves below the previously checked floor.
@@ -6597,7 +6607,7 @@ fn vs_spill_prefix(a: X64Asm&, vs: X64VState&, offsets: const i32[:], count: i64
     for i in 0..n {
         let v = vs.stack[i];
         vs_push_vval(a, vs, offsets, v);
-        if v.kind == VK_REG { vs_free_reg(vs, v.reg); }
+        if vs_owns_reg(v) { vs_free_reg(vs, v.reg); }
         else if v.kind == VK_XMM || v.kind == VK_F32 || v.kind == VK_F64 { vs_free_xmm(vs, v.reg); }
     }
     let rem = vs.stack.len - n;
@@ -6637,7 +6647,7 @@ fn vs_alloc_reg(a: X64Asm&, vs: X64VState&, offsets: const i32[:], avoid_mask: u
     // Spill up to and including the bottom-most VK_REG not in avoid_mask
     var spill_idx: i64 = -1;
     for i in 0..vs.stack.len {
-        if vs.stack[i].kind == VK_REG && (avoid_mask & vs_reg_bit(vs.stack[i].reg)) == 0 {
+        if vs_owns_reg(vs.stack[i]) && (avoid_mask & vs_reg_bit(vs.stack[i].reg)) == 0 {
             spill_idx = i;
             break;
         }
@@ -6684,7 +6694,7 @@ fn vs_evict_reg(a: X64Asm&, vs: X64VState&, offsets: const i32[:], r: u8, avoid_
         return;
     }
     for i in 0..vs.stack.len {
-        if vs.stack[i].kind == VK_REG && vs.stack[i].reg == r {
+        if vs_owns_reg(vs.stack[i]) && vs.stack[i].reg == r {
             let alt = vs_find_free_reg(vs, avoid_mask | bit);
             if alt >= 0 {
                 let nr = alt as! u8;
@@ -7835,8 +7845,23 @@ fn vs_pop_writable(a: X64Asm&, vs: X64VState&, offsets: const i32[:], w64: bool,
 }
 
 // Pop raw VVal (if stack empty, pops from [RSP] into an owned scratch reg).
+fn vs_address_disp(v: const VVal&) -> i32 { return (v.imm as! u32) as! i32; }
+
+// The address operand of a load or store, which can use a VK_ADDRESS as it is.
+fn vs_pop_address(a: X64Asm&, vs: X64VState&, offsets: const i32[:], avoid_mask: u32 = 0) -> VVal {
+    if vs.stack.len > 0 && vs.stack[vs.stack.len - 1].kind == VK_ADDRESS { return vs.stack.pop(); }
+    return vs_pop_raw(a, vs, offsets, avoid_mask);
+}
+
 fn vs_pop_raw(a: X64Asm&, vs: X64VState&, offsets: const i32[:], avoid_mask: u32 = 0) -> VVal {
-    if vs.stack.len > 0 { return vs.stack.pop(); }
+    if vs.stack.len > 0 {
+        let v = vs.stack.pop();
+        if v.kind != VK_ADDRESS { return v; }
+        let dst = vs_alloc_dst_or_reuse(a, vs, offsets, v.reg, v.zext32, avoid_mask);
+        x64_lea_scaled(a, dst, v.reg, v.ubound as! u8, vs_address_disp(v));
+        if v.zext32 && dst != v.reg { vs_free_reg(vs, v.reg); }
+        return VVal { kind: VK_REG, reg: dst, .. };
+    }
     let r = vs_alloc_reg(a, vs, offsets, avoid_mask);
     x64_pop(a, r);
     return VVal { kind: VK_REG, reg: r, .. };
@@ -14268,7 +14293,7 @@ fn vs_step_mem(
         let w = vs_scalar_load_width(op);
         let off = m.insns[ip].u64_val;
         if off <= 0x7FFFFFFF && off + w <= 0x7FFFFFFF {
-            let addr = vs_pop_raw(a, vs, offsets);
+            let addr = vs_pop_address(a, vs, offsets);
             let is_zext32 = op == 0x28 || op == 0x2A || op == 0x2C || op == 0x2D || op == 0x2E || op == 0x2F || op == 0x31 || op == 0x33 || op == 0x35;
             // Constant address statically within min_mem0_bytes -> zero bounds checks!
             if ctx.memory == 0 && addr.kind == VK_IMM {
@@ -14309,7 +14334,10 @@ fn vs_step_mem(
             }
             var areg: u8 = 0;
             var aown = false;
-            if ctx.memory64 {
+            var scale: u8 = 0;
+            if addr.kind == VK_ADDRESS {
+                areg = addr.reg; aown = addr.zext32; scale = addr.ubound as! u8;
+            } else if ctx.memory64 {
                 let r, own = vs_vval_to_readonly(a, vs, offsets, addr, true);
                 areg = r; aown = own;
             } else {
@@ -14334,11 +14362,11 @@ fn vs_step_mem(
                 bown = true;
                 x64_mov_rm(a, true, base_reg, R15, ctx.extra_off);
             }
-            let d = off as! i32;
+            let d = (off as! i32) + (if addr.kind == VK_ADDRESS { vs_address_disp(addr) } else { 0 });
             if op == 0x2A || op == 0x2B {
                 let dx = vs_alloc_xmm(a, vs, offsets);
-                if op == 0x2B { x64_movsd_idx_d(a, dx, base_reg, areg, d); }
-                else { x64_movss_idx_d(a, dx, base_reg, areg, d); }
+                if op == 0x2B { x64_movsd_idx_d(a, dx, base_reg, areg, d, scale); }
+                else { x64_movss_idx_d(a, dx, base_reg, areg, d, scale); }
                 if bown { vs_free_reg(vs, base_reg); }
                 if aown { vs_free_reg(vs, areg); }
                 vs.stack.push(VVal { kind: if op == 0x2B { VK_F64 } else { VK_F32 }, reg: dx, is64: op == 0x2B, .. });
@@ -14356,16 +14384,16 @@ fn vs_step_mem(
             let dst = if pr_l >= 0 { pr_l as! u8 }
                 else if bown && !(aown && vs.gp_cache[areg] < 0) { base_reg }
                 else { vs_alloc_dst_or_reuse(a, vs, offsets, areg, aown) };
-            if fuse_sx { x64_load_idx32_sx64_d(a, dst, base_reg, areg, d); }
-            else if op == 0x28 || op == 0x35 { x64_load_idx32_d(a, dst, base_reg, areg, d); }
-            else if op == 0x29 { x64_load_idx64_d(a, dst, base_reg, areg, d); }
-            else if op == 0x2C { x64_load_idx8_sx_d(a, false, dst, base_reg, areg, d); }
-            else if op == 0x2D || op == 0x31 { x64_load_idx8_zx_d(a, dst, base_reg, areg, d); }
-            else if op == 0x2E { x64_load_idx16_sx_d(a, false, dst, base_reg, areg, d); }
-            else if op == 0x2F || op == 0x33 { x64_load_idx16_zx_d(a, dst, base_reg, areg, d); }
-            else if op == 0x30 { x64_load_idx8_sx_d(a, true, dst, base_reg, areg, d); }
-            else if op == 0x32 { x64_load_idx16_sx_d(a, true, dst, base_reg, areg, d); }
-            else { x64_load_idx32_sx64_d(a, dst, base_reg, areg, d); }
+            if fuse_sx { x64_load_idx32_sx64_d(a, dst, base_reg, areg, d, scale); }
+            else if op == 0x28 || op == 0x35 { x64_load_idx32_d(a, dst, base_reg, areg, d, scale); }
+            else if op == 0x29 { x64_load_idx64_d(a, dst, base_reg, areg, d, scale); }
+            else if op == 0x2C { x64_load_idx8_sx_d(a, false, dst, base_reg, areg, d, scale); }
+            else if op == 0x2D || op == 0x31 { x64_load_idx8_zx_d(a, dst, base_reg, areg, d, scale); }
+            else if op == 0x2E { x64_load_idx16_sx_d(a, false, dst, base_reg, areg, d, scale); }
+            else if op == 0x2F || op == 0x33 { x64_load_idx16_zx_d(a, dst, base_reg, areg, d, scale); }
+            else if op == 0x30 { x64_load_idx8_sx_d(a, true, dst, base_reg, areg, d, scale); }
+            else if op == 0x32 { x64_load_idx16_sx_d(a, true, dst, base_reg, areg, d, scale); }
+            else { x64_load_idx32_sx64_d(a, dst, base_reg, areg, d, scale); }
             if bown && base_reg != dst { vs_free_reg(vs, base_reg); }
             if aown && areg != dst { vs_free_reg(vs, areg); }
             if pr_l >= 0 {
@@ -14389,7 +14417,7 @@ fn vs_step_mem(
         if off <= 0x7FFFFFFF && off + w <= 0x7FFFFFFF {
             let val = vs_pop_raw(a, vs, offsets);
             let vm = if val.kind == VK_REG { vs_reg_bit(val.reg) } else { 0 };
-            let addr = vs_pop_raw(a, vs, offsets, vm);
+            let addr = vs_pop_address(a, vs, offsets, vm);
             if ctx.memory == 0 && addr.kind == VK_IMM {
                 let base_a = if ctx.memory64 { addr.imm } else { addr.imm & 0xFFFFFFFF };
                 let eff = base_a + off;
@@ -14422,7 +14450,10 @@ fn vs_step_mem(
             }
             var areg: u8 = 0;
             var aown = false;
-            if ctx.memory64 {
+            var scale: u8 = 0;
+            if addr.kind == VK_ADDRESS {
+                areg = addr.reg; aown = addr.zext32; scale = addr.ubound as! u8;
+            } else if ctx.memory64 {
                 let r, own = vs_vval_to_readonly(a, vs, offsets, addr, true, vm);
                 areg = r; aown = own;
             } else {
@@ -14441,27 +14472,27 @@ fn vs_step_mem(
                 x64_mov_rm(a, true, base_reg, R15, ctx.extra_off);
             }
             let bm = if bown { vs_reg_bit(base_reg) } else { 0 };
-            let d = off as! i32;
+            let d = (off as! i32) + (if addr.kind == VK_ADDRESS { vs_address_disp(addr) } else { 0 });
             if (op == 0x38 || op == 0x39) && (val.kind == VK_F32 || val.kind == VK_F64
                 || (val.kind == VK_LOCAL && (val.local_idx as i64) < vs.flocal_reg.len && vs.flocal_reg[val.local_idx] >= 0)) {
                 let vx, vown = vs_fval_to_xmm_ro(a, vs, offsets, val, op == 0x39);
-                if op == 0x39 { x64_movsd_store_idx_d(a, base_reg, areg, vx, d); }
-                else { x64_movss_store_idx_d(a, base_reg, areg, vx, d); }
+                if op == 0x39 { x64_movsd_store_idx_d(a, base_reg, areg, vx, d, scale); }
+                else { x64_movss_store_idx_d(a, base_reg, areg, vx, d, scale); }
                 if vown { vs_free_xmm(vs, vx); }
             } else if val.kind == VK_IMM && (op == 0x3A || op == 0x3C) {
-                x64_store_idx8_imm8_d(a, base_reg, areg, (val.imm & 0xFF) as! u8, d);
+                x64_store_idx8_imm8_d(a, base_reg, areg, (val.imm & 0xFF) as! u8, d, scale);
             } else if val.kind == VK_IMM && (op == 0x3B || op == 0x3D) && (val.imm & 0xFFFF) != 0 {
-                x64_store_idx16_imm16_d(a, base_reg, areg, (val.imm & 0xFFFF) as! u16, d);
+                x64_store_idx16_imm16_d(a, base_reg, areg, (val.imm & 0xFFFF) as! u16, d, scale);
             } else if val.kind == VK_IMM && (op == 0x36 || op == 0x38 || op == 0x3E) && (val.imm as! u32) != 0 {
-                x64_store_idx32_imm32_d(a, base_reg, areg, val.imm as! i32, d);
+                x64_store_idx32_imm32_d(a, base_reg, areg, val.imm as! i32, d, scale);
             } else if val.kind == VK_IMM && (op == 0x37 || op == 0x39) && val.imm != 0 && vs_fits_i32(val.imm) {
-                x64_store_idx64_imm32_d(a, base_reg, areg, val.imm as! i32, d);
+                x64_store_idx64_imm32_d(a, base_reg, areg, val.imm as! i32, d, scale);
             } else {
                 let vreg, vown = vs_vval_to_readonly(a, vs, offsets, val, w == 8, am | bm);
-                if op == 0x36 || op == 0x38 || op == 0x3E { x64_store_idx32_d(a, base_reg, areg, vreg, d); }
-                else if op == 0x37 || op == 0x39 { x64_store_idx64_d(a, base_reg, areg, vreg, d); }
-                else if op == 0x3A || op == 0x3C { x64_store_idx8_d(a, base_reg, areg, vreg, d); }
-                else { x64_store_idx16_d(a, base_reg, areg, vreg, d); }
+                if op == 0x36 || op == 0x38 || op == 0x3E { x64_store_idx32_d(a, base_reg, areg, vreg, d, scale); }
+                else if op == 0x37 || op == 0x39 { x64_store_idx64_d(a, base_reg, areg, vreg, d, scale); }
+                else if op == 0x3A || op == 0x3C { x64_store_idx8_d(a, base_reg, areg, vreg, d, scale); }
+                else { x64_store_idx16_d(a, base_reg, areg, vreg, d, scale); }
                 if vown { vs_free_reg(vs, vreg); }
             }
             if bown { vs_free_reg(vs, base_reg); }
@@ -15786,6 +15817,69 @@ fn vs_step_alu_other(
 
 }
 
+// Whether a store takes the value on top of the stack as its address, after
+// straight code that leaves all locals alone. disp is added to its offset.
+fn vs_reaches_store(m: const wdec::Module&, from: i64, end: i64, disp: i64) -> bool {
+    var depth: i64 = 0;
+    for ip in from..min(end, from + 32) {
+        let op = m.insns[ip].opcode;
+        if op == 0x20 || op == 0x23 || (op >= 0x41 && op <= 0x44) { depth += 1; continue; }
+        if op >= 0x36 && op <= 0x3E {
+            return depth == 1 && m.insns[ip].b == 0 && vs_address_fits(m.insns[ip].u64_val, disp);
+        }
+        if (op >= 0x28 && op <= 0x35) || op == 0x45 || op == 0x50 || (op >= 0x67 && op <= 0x69) || (op >= 0x79 && op <= 0x7B) ||
+            (op >= 0x8B && op <= 0x91) || (op >= 0x99 && op <= 0x9F) || (op >= 0xA7 && op <= 0xC4) {
+            if depth < 1 { return false; }
+            continue;
+        }
+        if op < 0x46 || op > 0xA6 || depth < 2 { return false; }
+        depth -= 1;
+    }
+    return false;
+}
+
+fn vs_address_fits(offset: u64, disp: i64) -> bool {
+    return offset <= 0x7FFFFFF0 && (offset as! i64) + disp <= 0x7FFFFFF0;
+}
+
+// Without bounds checks, `(x << 0..3) + C` needs no instructions of its own when
+// a load or store uses it, since x64 addresses wrap like i64.add does.
+fn vs_step_address(a: X64Asm&, vs: X64VState&, m: const wdec::Module&, ip: i64, ctx: const VsStepCtx&,
+    k: u16, lhs: const VVal&, rhs: const VVal&) -> bool, i64 {
+    if !a.trusted64 || !ctx.memory64 || ctx.spectre || vs.in_hr || rhs.kind != VK_IMM ||
+        (lhs.kind != VK_REG && lhs.kind != VK_LOCAL) { return false, ip; }
+    var scale: u8 = 0;
+    var disp: i64 = 0;
+    if k == 10 && rhs.imm >= 1 && rhs.imm <= 3 { scale = rhs.imm as! u8; }
+    else if k == 0 && vs_fits_i32(rhs.imm) { disp = rhs.imm as! i64; }
+    else { return false, ip; }
+    var next = ip + 1;
+    while next + 2 < ctx.ins_end && m.insns[next].opcode == 0x42 && m.insns[next + 1].opcode == 0x7C {
+        let more = m.insns[next].u64_val;
+        if !vs_fits_i32(more) || !vs_fits_i32((disp + (more as! i64)) as! u64) { break; }
+        disp += more as! i64;
+        next += 2;
+    }
+    if next >= ctx.ins_end { return false, ip; }
+    let op = m.insns[next].opcode;
+    let load = op >= 0x28 && op <= 0x35 && m.insns[next].b == 0 && vs_address_fits(m.insns[next].u64_val, disp);
+    let access = load || vs_reaches_store(m, next, ctx.ins_end, disp);
+    if !access && (scale == 0 || next == ip + 1) { return false, ip; }
+    let reg, own = vs_vval_to_readonly(a, vs, ctx.offsets, lhs, true);
+    if access {
+        vs.stack.push(VVal { kind: VK_ADDRESS, reg: reg, zext32: own, imm: disp as! u64, ubound: scale as u32, .. });
+        return true, next;
+    }
+    let pinned, local, tee = vs_peek_pinned_dest(vs, m, next, ctx.ins_end, ctx.offsets);
+    let dst = if pinned >= 0 { pinned as! u8 } else { vs_alloc_dst_or_reuse(a, vs, ctx.offsets, reg, own) };
+    x64_lea_scaled(a, dst, reg, scale, disp as! i32);
+    if own && dst != reg { vs_free_reg(vs, reg); }
+    if pinned < 0 { vs.stack.push(VVal { kind: VK_REG, reg: dst, .. }); return true, next; }
+    vs_bound_kill(vs, local);
+    if tee { vs.stack.push(VVal { kind: VK_LOCAL, local_idx: local, .. }); }
+    return true, next + 1;
+}
+
 fn vs_step_alu(
     a: X64Asm&,
     vs: X64VState&,
@@ -15842,6 +15936,10 @@ fn vs_step_alu(
             return true, ip + 1;
         }
 
+    if w64 && (k == 0 || k == 10) {
+        let done, next = vs_step_address(a, vs, m, ip, ctx, k, lhs, rhs);
+        if done { return true, next; }
+    }
 
     if (k >= 2 && k <= 6) || k >= 10 {
         return vs_step_alu_other(a, vs, m, ip, blocks, ctx, cs, w64, k, lhs, rhs);

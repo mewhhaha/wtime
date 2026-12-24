@@ -8,7 +8,7 @@ import decode.module;
 import aot.library;
 
 let AOT_USAGE: const u8[:] =
-    "usage: wtime-aot module.wasm -o out [--host HOST.wasm] [--cdylib [--typed-callbacks]] [--backend x64|aarch64|aarch64-macos|c] [--baseline] [--guard-pages] [--spectre-mitigations] [--opt-size] [--compress] [--unsafe-no-memory-checks] [--whole-program] [--huge-pages] [--function-map] [--native-stack-mib N] [--debug-info] [--pgo-gen PATH | --pgo-use PATH] [--c-opt auto|O2|O1|O0] [--target-cpu NAME] [--jobs N] [--time-limit SECONDS]\n       wtime-aot build module.wasm --cache DIR [--jobs N] [--time-limit SECONDS] [--target-cpu NAME] [--cdylib [--typed-callbacks]] [--backend x64|aarch64|aarch64-macos|c] [--baseline [--incremental]] [--guard-pages] [--spectre-mitigations] [--pgo-gen PATH | --pgo-use PATH] [--c-opt auto|O2|O1|O0]\n";
+    "usage: wtime-aot module.wasm -o out [--host HOST.wasm] [--cdylib [--typed-callbacks]] [--backend x64|aarch64|aarch64-macos|c] [--baseline] [--guard-pages] [--spectre-mitigations] [--opt-size] [--compress] [--unsafe-no-memory-checks] [--whole-program] [--huge-pages] [--optimize] [--function-map] [--native-stack-mib N] [--debug-info] [--pgo-gen PATH | --pgo-use PATH] [--c-opt auto|O2|O1|O0] [--target-cpu NAME] [--jobs N] [--time-limit SECONDS]\n       wtime-aot build module.wasm --cache DIR [--jobs N] [--time-limit SECONDS] [--target-cpu NAME] [--cdylib [--typed-callbacks]] [--backend x64|aarch64|aarch64-macos|c] [--baseline [--incremental]] [--guard-pages] [--spectre-mitigations] [--pgo-gen PATH | --pgo-use PATH] [--c-opt auto|O2|O1|O0]\n";
 let BUILD_USAGE: const u8[:] =
     "usage: wtime-aot build module.wasm --cache DIR [--jobs N] [--time-limit SECONDS] [--target-cpu NAME] [--cdylib [--typed-callbacks]] [--backend x64|aarch64|aarch64-macos|c] [--baseline [--incremental]] [--guard-pages] [--spectre-mitigations] [--pgo-gen PATH | --pgo-use PATH] [--c-opt auto|O2|O1|O0]\n";
 
@@ -40,6 +40,7 @@ root struct Options {
     compress: bool = false,
     trusted_memory: bool = false,
     huge_pages: bool = false,
+    optimize: bool = false,
     function_map: bool = false,
     whole_program: bool = false,
     stack_mib: i64 = 0, // 0: the stack that the system gives the process
@@ -126,6 +127,7 @@ fn parse_options(argv: u8[:][:], start: i64, o: Options&, default_backend: const
         if !build && a=="--compress" { o.compress=true; continue; }
         if !build && a=="--unsafe-no-memory-checks" { o.trusted_memory=true; continue; }
         if !build && a=="--huge-pages" { o.huge_pages=true; continue; }
+        if !build && a=="--optimize" { o.optimize=true; continue; }
         if !build && a=="--function-map" { o.function_map=true; continue; }
         if !build && a=="--whole-program" { o.whole_program=true; continue; }
         if !build && a=="--opt-size" { o.small=true; continue; }
@@ -244,6 +246,9 @@ fn check_target(o: const Options&) {
     }
     if o.trusted_memory && (o.backend!="x64" || o.cdylib || o.spectre) {
         option_error(false,2,"--unsafe-no-memory-checks requires standalone --backend x64 output without Spectre mitigations");
+    }
+    if o.optimize && (o.backend!="x64" || o.cdylib || !o.whole_program || !o.trusted_memory) {
+        option_error(false,2,"--optimize requires standalone --backend x64 output with --whole-program and --unsafe-no-memory-checks");
     }
     if o.huge_pages && (o.backend!="x64" || o.cdylib || o.compress) {
         option_error(false,2,"--huge-pages requires uncompressed standalone --backend x64 output");
