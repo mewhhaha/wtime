@@ -2343,6 +2343,7 @@ fn compile_aarch64_elf(m: const wdec::Module&, cdylib: bool, numbers: const u8[:
     // Bodies from the parallel compiler are already encoded.
     if !far || blobs { return first; }
     out.clear();
+    pgo.next_site = 0;
     return compile_aarch64_pass(m,cdylib,numbers,process,pgo,out,debug_info,small,spectre,platform,compress,blobs,macos,far);
 }
 

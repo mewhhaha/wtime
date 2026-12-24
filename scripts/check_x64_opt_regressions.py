@@ -3511,6 +3511,7 @@ def check_aarch64_imports_and_far_branches(aot: str, conf: str, tmp: Path):
         wasm = encode(conf, tmp, f"branch_{name}", f"""(module
           (import "env" "gs_os_flush_stdout" (func $flush))
           (import "env" "emscripten_notify_memory_growth" (func $grown (param i32)))
+          (import "env" "emscripten_notify_memory_growth" (func $grown_float (param f64)))
           (memory (export "memory") 1) (global (mut i32) (i32.const 1)) {pads}
           (func $f (param i32)
             (block $done (br_if $done (i32.eqz (local.get 0)))
@@ -3518,13 +3519,31 @@ def check_aarch64_imports_and_far_branches(aot: str, conf: str, tmp: Path):
           (func (export "_start")
             (call $f (i32.const 0))
             (if (i32.ne (global.get 0) (i32.const 1)) (then unreachable))
-            (call $f (i32.const 5)) (call $flush) (call $grown (i32.const 0))
+            (call $f (i32.const 5)) (call $flush) (call $grown (i32.const 0)) (call $grown_float (f64.const 0))
             (if (i32.ne (global.get 0) (i32.const {want})) (then unreachable))))""")
         exe = tmp / f"branch_{name}"
         for flags in ([], ["--jobs", "1"], ["--compress"], ["--debug-info"]):
             run([aot, str(wasm), "--backend", "aarch64", *flags, "-o", str(exe)])
             if qemu:
                 run([qemu, str(exe)])
+
+    # The second pass has to number the profile's indirect calls from the start again.
+    profile = tmp / "branch_profile"
+    calls = "(drop (call_indirect (type $t) (i32.const 0)))" * 100
+    wasm = encode(conf, tmp, "branch_profile_far", f"""(module
+      (memory (export "memory") 1) (tag) (global (mut i32) (i32.const 1))
+      (type $t (func (result i32))) (table funcref (elem $one)) (func $one (result i32) (i32.const 1))
+      (func $f (param i32) (drop (call $one)) {step * 30000})
+      (func (export "_start") (call $f (i32.const 5)) {calls}))""")
+    exe = tmp / "branch_profile_far"
+    run([aot, str(wasm), "--backend", "aarch64", "--pgo-gen", str(profile), "-o", str(exe)])
+    if qemu:
+        run([qemu, str(exe)])
+        # A 40-byte header, one count per function, then 64 bytes per indirect call.
+        data = profile.read_bytes()
+        functions, sites = struct.unpack_from("<II", data, 8)
+        counts = [struct.unpack_from("<Q", data, 40 + functions * 8 + 64 * i)[0] for i in range(sites)]
+        assert counts == [1] * 100, counts
 
 
 def main() -> int:

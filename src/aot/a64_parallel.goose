@@ -509,7 +509,8 @@ fn try_compile_a64_parallel(
     var empty_pgo = Pgo { small: options.small, .. };
     let ce = compile_aarch64_elf(m_out, options.cdylib, support, process_lib, empty_pgo, out, false, options.small, false, platform, options.compress, &blobs, options.macos);
     if ce.kind == wtype::ErrorKind.ResourceLimit {
-        // A branch can be out of reach. Only the sequential compiler can widen it.
+        // A branch in the shared code can be out of reach. Only the sequential
+        // compiler can widen it, and it reports any other limit itself.
         out.clear();
         return false, wtype::err_ok();
     }
