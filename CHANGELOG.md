@@ -13,6 +13,15 @@ All notable changes to `wtime` are documented in this file.
 
 ### Changed
 
+- `--optimize` keeps values that move between stack slots along edges in one
+  slot, leaves a register before a loop that does not use the value, updates
+  numbers in memory with one instruction, and drops tests that an earlier
+  branch or jump table decided. This saves another 2.5% of the instructions.
+- `--optimize` keeps the address that most memory accesses are close to in a
+  register, which makes their instructions 3 to 4 bytes shorter, and orders code
+  by how often it runs. With `--block-counts` it inlines less at the calls that
+  matter less. The code of a translated TypeScript compiler is 16% smaller, and
+  the compiler takes 2–5% less time.
 - The code generator of `--optimize` orders the code of a function after its
   registers are assigned, so that the more frequent ways need fewer jumps, and
   no longer gives up on a function with a branch that turns out to be decided.

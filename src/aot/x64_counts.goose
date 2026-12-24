@@ -229,11 +229,12 @@ fn ssa_chain(s: const Ssa&, layout: i64[>..]&) {
         while k >= 0 { most = max(most, s.blocks[k].freq); k = next[k]; }
         chains.push(SsaChain { first: b, freq: if b == layout[0] { 1.0e300 } else { most } });
     }
-    // Chains that hardly run go last. The others keep their order.
+    // Chains that run less often go later, so that code that runs together shares cache lines.
+    let bounds: f64[5] = [0.4, 0.1, 0.02, 0.002, 0.0];
     layout.clear();
-    for round in 0..2 {
+    for round in 0..5 {
         for c in chains {
-            if (c.freq < 0.002) != (round == 1) { continue; }
+            if c.freq < bounds[round] || round > 0 && c.freq >= bounds[round - 1] { continue; }
             var k = c.first;
             while k >= 0 { layout.push(k); k = next[k]; }
         }

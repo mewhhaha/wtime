@@ -302,6 +302,27 @@ fn ssa_is_load(s: const Ssa&, v: i64, wide: bool) -> bool { return s.values[v].o
 
 fn ssa_use_load(s: Ssa&, v: i64) { if s.values[v].a >= 0 { ssa_emit_use(s, s.values[v].a, USE_REG); } }
 
+// Whether a store writes back what it read with one operation in between, which an instruction does in place. The operation
+// then becomes part of the store, with the other operand in b.
+fn ssa_updates(s: Ssa&, b: i64, v: i64, index: i64) -> bool {
+    let x = s.values[v];
+    let y = s.values[x.c];
+    let wide = x.op == 0x37;
+    let base: u16 = if wide { 0x7C } else { 0x6A };
+    if y.op < base || y.op > base + 9 || y.op > base + 1 && y.op < base + 7 || y.uses != 1 || y.bb != b || y.folded { return false; }
+    let swap = y.op != base + 1 && ssa_is_load(s, y.b, wide) && s.values[y.b].folded;
+    let l = if swap { y.b } else { y.a };
+    let m = s.values[l];
+    if !ssa_is_load(s, l, wide) || m.a != index || m.b != x.b || m.scale != x.scale || m.bb != b || m.uses != 1 || m.stamp != s.ra_writes { return false; }
+    let other = if swap { y.a } else { y.b };
+    if s.values[other].folded || !swap && m.folded || ssa_is_const(s, other) && !ssa_immediate(s, other, wide) { return false; }
+    if !swap && !ssa_absorb(s, b, l) { return false; }
+    if !ssa_absorb(s, b, x.c) { s.failed = true; return false; }
+    s.values[x.c].a = l;
+    s.values[x.c].b = other;
+    return true;
+}
+
 // The operands of a test for zero, or -1 if the value has to be in a register or slot.
 fn ssa_lower_zero(s: Ssa&, b: i64, x: i64) -> i64 {
     let a = s.values[x];
@@ -651,6 +672,16 @@ fn ssa_lower(s: Ssa&, m: const wdec::Module&, params: i64, isa: i32) {
             if ssa_stores(op) || op == 0x24 {
                 let p = if op == 0x24 { -1 } else { ssa_reg(s, b, x.a) };
                 var q = if op == 0x24 { x.a } else { x.c };
+                if (op == 0x36 || op == 0x37) && ssa_updates(s, b, v, p) {
+                    s.values[v].a = p;
+                    let y = s.values[q];
+                    let u = ssa_begin(s);
+                    if p >= 0 { ssa_emit_use(s, p, USE_REG); }
+                    if !ssa_is_const(s, y.b) { ssa_emit_use(s, y.b, USE_REG); }
+                    ssa_finish(s, b, op, v, u);
+                    s.ra_writes += 1;
+                    continue;
+                }
                 if !ssa_immediate(s, q, op == 0x37 || op == 0x24) { q = ssa_reg(s, b, q); }
                 if op == 0x24 { s.values[v].a = q; } else { s.values[v].a = p; s.values[v].c = q; }
                 let u = ssa_begin(s);
@@ -1039,6 +1070,25 @@ fn ssa_place(s: const Ssa&, lo: i64, hi: i64) -> i64 {
     return best;
 }
 
+// Where an interval that loses its register at pos goes to its slot: at the start of the least frequent block since its
+// last use. At the start of a loop this saves the loads on the way back.
+fn ssa_leave_at(s: const Ssa&, i: i64, pos: i64) -> i64 {
+    var lo = s.ra_intervals[i].start;
+    var p = s.ra_intervals[i].point;
+    while p >= 0 && s.ra_points[p].pos <= pos { lo = max(lo, s.ra_points[p].pos); p = s.ra_points[p].next; }
+    var best = pos;
+    var freq = 1.0e300;
+    var at = pos;
+    for _ in 0..64 {
+        let b = ssa_block_at(s, at);
+        at = s.blocks[b].from;
+        if at <= lo { break; }
+        if s.blocks[b].freq <= freq { best = at; freq = s.blocks[b].freq; }
+        at -= 4;
+    }
+    return best;
+}
+
 // Cuts an interval at pos and returns the later part.
 fn ssa_split(s: Ssa&, i: i64, pos: i64) -> i64 {
     let n = s.ra_intervals.len;
@@ -1202,6 +1252,21 @@ fn ssa_allocate(s: Ssa&) {
         if s.values[v].ty != ST_INT { ssa_try_xmm(s, i); }
         else { ssa_try_int(s, i); }
     }
+    // A part without a use that ends in the slot can be there from its start.
+    for v in 0..s.ra_first.len {
+        if s.ra_first[v] < 0 || s.values[v].op == SO_MOVI { continue; }
+        var last: i64 = -1; // of the parts with a register that something uses
+        var i = s.ra_first[v];
+        while i >= 0 {
+            let x = s.ra_intervals[i];
+            if x.reg >= 0 && (x.point >= 0 || x.next < 0 || s.ra_intervals[x.next].start != x.end) { last = i; }
+            else if x.next >= 0 && s.ra_intervals[x.next].reg < 0 {
+                var k = if last >= 0 { s.ra_intervals[last].next } else { s.ra_first[v] };
+                while k != x.next { s.ra_intervals[k].reg = -1; k = s.ra_intervals[k].next; }
+            }
+            i = x.next;
+        }
+    }
 }
 
 fn ssa_assign(s: Ssa&, i: i64, r: i64, free: i64) {
@@ -1301,7 +1366,7 @@ fn ssa_take(s: Ssa&, i: i64, lost: const i64[32]&, base: i64) {
     }
     let x = s.ra_active[best];
     if x >= 0 {
-        let at = ssa_legal(s, start);
+        let at = ssa_leave_at(s, x, ssa_legal(s, start));
         s.ra_active[best] = -1;
         ssa_spill(s, ssa_split(s, x, at), start);
     }
@@ -1397,32 +1462,120 @@ fn ssa_resolve(s: Ssa&) {
     }
 }
 
+struct SsaRoom { lo: i64 = 0, hi: i64 = 0 }
+
+// The parts of the function in which a value lives, in order.
+fn ssa_rooms(s: const Ssa&, v: i64, out: SsaRoom[>..]&) {
+    let first = out.len;
+    var i = s.ra_first[v];
+    while i >= 0 {
+        var span = s.ra_intervals[i].span;
+        while span >= 0 {
+            let x = s.ra_spans[span];
+            let lo = x.lo & ~3;
+            if out.len > first && out[out.len - 1].hi >= lo { out[out.len - 1].hi = max(out[out.len - 1].hi, x.hi); }
+            else { out.push(SsaRoom { lo: lo, hi: x.hi }); }
+            span = x.next;
+        }
+        i = s.ra_intervals[i].next;
+    }
+}
+
+const SSA_JOIN: i64 = 4000000; // the most parts of lives that ssa_join looks at in a function
+
+// Lets values that move from slot to slot along edges share one if they never live at once, the most frequent moves
+// first. Each value gets the first one of its group in s.marks.
+fn ssa_join(s: Ssa&) {
+    s.marks.clear();
+    for v in 0..s.values.len { s.marks.push(v); }
+    var moves: SsaMove[>..] = [];
+    for x in s.ra_edges {
+        if x.value == x.result || x.from != LOC_SLOT + x.value || x.to != LOC_SLOT + x.result { continue; }
+        if s.values[x.value].ty == ST_V128 || s.values[x.result].ty == ST_V128 { continue; }
+        if s.values[x.value].op == SO_PARAM && s.values[x.value].imm >= 5 { continue; }
+        moves.push(x);
+    }
+    if moves.len == 0 { return; }
+    sort(moves) { x, y => x.freq > y.freq || x.freq == y.freq && (x.result < y.result || x.result == y.result && x.value < y.value) }
+    // The rooms of the group of its first value are in pool[at[v]..to[v]].
+    var pool: SsaRoom[>..] = [];
+    var at: i64[>..] = [];
+    var to: i64[>..] = [];
+    at.resize(s.values.len, -1);
+    to.resize(s.values.len, 0);
+    for x in moves {
+        var pair: i64[2] = [x.value, x.result];
+        for k in 0..2 {
+            let v = pair[k];
+            if at[v] < 0 {
+                at[v] = pool.len;
+                ssa_rooms(s, v, pool);
+                to[v] = pool.len;
+            }
+            while s.marks[pair[k]] != pair[k] { pair[k] = s.marks[pair[k]]; }
+        }
+        let a = pair[0];
+        let b = pair[1];
+        if a == b { continue; }
+        if pool.len > SSA_JOIN { return; }
+        let first = pool.len;
+        var i = at[a];
+        var j = at[b];
+        var end: i64 = 0;
+        var fits = true;
+        while i < to[a] || j < to[b] {
+            let left = j == to[b] || i < to[a] && pool[i].lo < pool[j].lo;
+            let r = if left { pool[i] } else { pool[j] };
+            if left { i += 1; } else { j += 1; }
+            if r.lo < end { fits = false; break; }
+            end = r.hi;
+            pool.push(r);
+        }
+        if !fits { pool.resize(first, SsaRoom {}); continue; }
+        at[a] = first;
+        to[a] = pool.len;
+        s.marks[b] = a;
+    }
+}
+
 // Gives slots to values so that values that never live at once can share.
 fn ssa_slots(s: Ssa&, pushes: i64, params: i64) {
     s.ra_home.clear();
     s.ra_home.resize(s.values.len, -1);
-    s.work.clear();
-    for v in 0..s.values.len { if s.ra_slotted[v] && s.values[v].op != SO_CONST && s.ra_first[v] >= 0 { s.work.push(v); } }
+    ssa_join(s);
+    // The whole life of each group.
+    var froms: i64[>..] = [];
+    var tos: i64[>..] = [];
+    froms.resize(s.values.len, SSA_FAR);
+    tos.resize(s.values.len, 0);
+    for v in 0..s.values.len {
+        if !s.ra_slotted[v] || s.values[v].op == SO_CONST || s.ra_first[v] < 0 { continue; }
+        if s.values[v].op == SO_PARAM && s.values[v].imm >= 5 { continue; }
+        var g = v;
+        while s.marks[g] != g { g = s.marks[g]; }
+        s.marks[v] = g;
+        var i = s.ra_first[v];
+        froms[g] = min(froms[g], s.ra_intervals[i].start);
+        while s.ra_intervals[i].next >= 0 { i = s.ra_intervals[i].next; }
+        tos[g] = max(tos[g], s.ra_intervals[i].end);
+    }
     // By start of life.
     var starts: i64[>..] = [];
-    for v in s.work { starts.push(s.ra_intervals[s.ra_first[v]].start * 1048576 + v); }
+    for v in 0..s.values.len { if froms[v] != SSA_FAR { starts.push(froms[v] * 1048576 + v); } }
     starts.sort();
     var ends: i64[>..] = [];
     var offsets: i64[>..] = [];
     var top = s.ra_out_bytes;
     for x in starts {
         let v = x & 1048575;
-        if s.values[v].op == SO_PARAM && s.values[v].imm >= 5 { continue; }
-        var i = s.ra_first[v];
-        while s.ra_intervals[i].next >= 0 { i = s.ra_intervals[i].next; }
-        let end = s.ra_intervals[i].end;
         let start = x >> 20;
         var found: i64 = -1;
         if s.values[v].ty != ST_V128 { for k in 0..ends.len { if ends[k] <= start & ~3 { found = k; break; } } }
         if found < 0 { found = ends.len; ends.push(0); offsets.push(top); top += if s.values[v].ty == ST_V128 { 16 } else { 8 }; }
-        ends[found] = if s.values[v].ty == ST_V128 { SSA_FAR } else { end };
+        ends[found] = if s.values[v].ty == ST_V128 { SSA_FAR } else { tos[v] };
         s.ra_home[v] = offsets[found];
     }
+    for v in 0..s.values.len { if s.ra_home[v] < 0 && s.marks[v] != v { s.ra_home[v] = s.ra_home[s.marks[v]]; } }
     s.ra_frame = top;
     for p in 5..params {
         let v = s.list[p];

@@ -174,6 +174,10 @@ class Function:
         if roll < 0.4 or self.budget < 0:
             index = rng.randrange(len(self.kinds()) - 2)  # the last two count loops
             return f"(local.set {index} {self.value(self.kinds()[index], 3)})"
+        if roll < 0.43:
+            return self.update()
+        if roll < 0.45 and "i32" in self.kinds()[:-2]:
+            return self.cases(labels, loop)
         if roll < 0.55:
             kind = rng.choice(TYPES)
             address, offset = self.address(2)
@@ -225,6 +229,33 @@ class Function:
             return f"(block ${label} {self.body(labels + [label], loop)})"
         other = f"(else {self.body(labels, loop)})" if rng.random() < 0.6 else ""
         return f"(if {self.condition(2)} (then {self.body(labels, loop)}) {other})"
+
+    def update(self):
+        """Changes a number in memory."""
+        rng = self.rng
+        kind = rng.choice(["i32", "i64"])
+        address, offset = self.address(1)
+        old, other = f"({kind}.load offset={offset} {address})", self.value(kind, 1)
+        if rng.random() < 0.3:
+            old, other = other, old
+        return f"({kind}.store offset={offset} {address} ({kind}.{rng.choice(['add', 'sub', 'and', 'or', 'xor', 'mul'])} {old} {other}))"
+
+    def cases(self, labels, loop):
+        """A jump table whose cases compare the same number again."""
+        rng = self.rng
+        x = rng.choice([k for k, t in enumerate(self.kinds()[:-2]) if t == "i32"])
+        first, count = rng.choice([0, 1, 5, 0xFFFFFFFE]), rng.randint(2, 5)
+        self.labels += 1
+        end = f"s{self.labels}"
+        names = [f"{end}c{k}" for k in range(count)]
+        index = rng.choice([f"(i32.sub (local.get {x}) (i32.const {first}))", f"(i32.add (local.get {x}) (i32.const {-first & 0xFFFFFFFF}))"]) if first else f"(local.get {x})"
+        targets = " ".join(f"${rng.choice(names) if rng.random() < 0.2 else name}" for name in names + [end])
+        text = f"(br_table {targets} {index})"
+        for name in names:
+            near = (first + rng.randrange(-1, count + 1)) & 0xFFFFFFFF
+            same = f"(i32.{rng.choice(COMPARE)} (local.get {x}) (i32.const {near}))"
+            text = f"(block ${name} {text}) (if {same} (then {self.body(labels, loop)})) {f'(br ${end})' if rng.random() < 0.8 else ''}"
+        return f"(local.set {x} (i32.add (i32.and {self.value('i32', 1)} (i32.const 7)) (i32.const {(first - 1) & 0xFFFFFFFF}))) (block ${end} {text})"
 
     def leaf(self):
         return self.small and self.calls == 0

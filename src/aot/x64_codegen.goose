@@ -2453,7 +2453,7 @@ fn x64_compile_func_body(
                 && (v_c14.pinned_mask & vs_reg_bit(R14)) != 0
                 && (((ins.a as i64) < a.always_throws.len && a.always_throws[ins.a])
                     || (ip + 1 < body.insns_start + body.insns_len && m.insns[ip + 1].opcode == 0x00)) {
-                x64_lea_disp(a, R14, R15, 1024);
+                x64_reset_r14(a, 1024);
             }
             x64_call(a, func_lbls[ins.a]);
             if a.collect >= 0 { a.collect_return = a.code.len; }
@@ -2711,7 +2711,7 @@ fn x64_compile_func_body(
             if store && ins.a < m.imported_globals {
                 x64_mov_rm(a,true,RDX,R14,disp);
                 x64_stack_slot(a,RDX,0,op == 0x23);
-            } else if a.free_r13_r14 || a.free_r14 {
+            } else if a.free_r13_r14 || a.free_r14 || a.view != 0 {
                 x64_stack_slot(a,R15,a.globals_offset+disp,op == 0x23);
             } else { x64_stack_slot(a,R14,disp,op == 0x23); }
         } else if op >= 0x28 && op <= 0x35 {
@@ -3396,11 +3396,11 @@ fn x64_init_registers(a: X64Asm&, vs: X64VState&, sc: VsInitScratch&, m: const w
     var allow_ct = false;
     if cs_traps { allow_ct = (a.native_program || !a.implicit_guards) && !a.baseline && cs_traps.allow_traps && !recording && !debug_info && !spectre; }
     let can_pin_r13 = a.free_r13_r14 || (a.implicit_guards && !primary64 && !store && !a.streaming && a.native_program && fidx < a.uses_r13.len && !a.uses_r13[fidx]);
-    let can_pin_r14 = a.free_r13_r14 || a.free_r14 || (!store && !a.streaming && a.native_program && fidx < a.uses_r14.len && !a.uses_r14[fidx]);
+    let can_pin_r14 = a.view == 0 && (a.free_r13_r14 || a.free_r14 || (!store && !a.streaming && a.native_program && fidx < a.uses_r14.len && !a.uses_r14[fidx]));
     let vol_r10_rsi = !a.baseline && a.free_r13_r14 && callee_saved_calls && !store && !a.native_gc && a.collect < 0 && !debug_info;
     let allow_vol_rdi_r11 = !a.baseline && !store && !a.native_gc && a.collect < 0 && !debug_info && !recording && !a.exceptions && (vol_r10_rsi || primary64);
     vs.inline_views = a.compress;
-    vs_init(vs, sc, m, body_idx, total_locs, fn_ty.len1, offs, min_mem0, callee_saved_calls, roles, allow_ct, guard_funcs, fast_lbls, !store, a.pre_hr_words, !a.baseline && !a.native_gc && a.collect < 0 && !debug_info && !a.recording_layout, indirect_safe, can_pin_r13, can_pin_r14, body_fast_ret, a.isa, vol_r10_rsi, a.baseline, allow_vol_rdi_r11, a.free_r13_r14, a.free_r14) { state, loops =>
+    vs_init(vs, sc, m, body_idx, total_locs, fn_ty.len1, offs, min_mem0, callee_saved_calls, roles, allow_ct, guard_funcs, fast_lbls, !store, a.pre_hr_words, !a.baseline && !a.native_gc && a.collect < 0 && !debug_info && !a.recording_layout, indirect_safe, can_pin_r13, can_pin_r14, body_fast_ret, a.isa, vol_r10_rsi, a.baseline, allow_vol_rdi_r11, a.free_r13_r14, a.free_r14 || a.view != 0) { state, loops =>
         x64_reserve_xmm(a,state,m,body_idx,loops,offs,vector_globals,library_stack_trap,primary64)
     }
 }
@@ -4772,6 +4772,35 @@ fn x64_replaces_loop(a: const X64Asm&, m: const wdec::Module&, bi: i64) -> bool 
     return sparse.plans.len > 0;
 }
 
+// The offset in memory 0 that most instructions address with a small distance above it, or 0 if few do. Goose programs keep
+// the elements of a large array at a fixed place, and an address near R14 takes 3 or 4 bytes less than one with the offset.
+fn x64_pick_view(m: const wdec::Module&) -> i64 {
+    var offsets: i64[>..] = [];
+    for ins, i in m.insns {
+        // Compilers put the constant into the address or add it before.
+        let direct = ins.opcode >= 0x28 && ins.opcode <= 0x3E;
+        let added = ins.opcode == 0x42 && i + 1 < m.insns.len && m.insns[i + 1].opcode == 0x7C;
+        if (direct || added) && ins.u64_val >= 128 && ins.u64_val < 0x7FFFFF00 { offsets.push(ins.u64_val as! i64); }
+    }
+    offsets.sort();
+    var best: i64 = 0;
+    var most: i64 = 0;
+    var first: i64 = 0;
+    for x, i in offsets {
+        while offsets[first] < x - 127 { first += 1; }
+        if i + 1 - first > most { most = i + 1 - first; best = offsets[first]; }
+    }
+    return if most * 8 >= offsets.len && most >= 64 { best } else { 0 };
+}
+
+// Points R14 into memory 0 once the globals are set.
+fn x64_set_view(a: X64Asm&) { if a.view != 0 { x64_lea_disp(a, R14, R12, a.view as! i32); } }
+
+// Gives R14 its usual content again, before a call that does not return from a function that uses it for a local.
+fn x64_reset_r14(a: X64Asm&, globals: i32) {
+    if a.view != 0 { x64_set_view(a); } else { x64_lea_disp(a, R14, R15, globals); }
+}
+
 fn compile_x64_emit_opt_bodies(
     a: X64Asm&,
     m: const wdec::Module&,
@@ -5113,12 +5142,13 @@ fn compile_x64_emit_all(
         if allow_opt {
             var opt_m = wdec::Module {};
             let loads = a.trusted64 && m.memories.len == 1 && m.memories[0].index_type == wtype::IndexType.I64;
+            if x64_optimize && loads && thread < 0 { a.view = x64_pick_view(m); }
             if x64_optimize_module(m, opt_m, cdylib, small, !cdylib && !small, loads, cdylib && !small) {
                 ran_opt = true;
                 let ei = compile_x64_emit_opt_bodies(a, opt_m, cdylib, library, pgo, spectre, debug_info,
                     func_lbls, stack_trap, traps, allocation, roles, vectors, segments, slots, fields, grow_guards, host_tail, dispatch);
                 if !wtype::err_is_ok(ei) { return ei; }
-            }
+            } else { a.view = 0; }
         }
         if !ran_opt {
             let e0 = compile_x64_emit_opt_bodies(a, m, cdylib, library, pgo, spectre, debug_info,
@@ -5496,6 +5526,7 @@ fn compile_x64_emit_all(
         x64_jcc(a, CC_E, untimed);
         host_timestamp(a, START_NS);
         x64_bind(a, untimed);
+        x64_set_view(a);
         support_enter(a, a.snapshot_init);
         x64_call(a, a.snapshot_restore);
         support_leave(a);
@@ -5516,6 +5547,7 @@ fn compile_x64_emit_all(
     x64_init_data(a,m,false,trap_lbl);
     if a.host_init >= 0 { x64_call(a, a.host_init); }
 
+    x64_set_view(a);
     // Run the start section during instantiation, then invoke the command export if present.
     let pg_st = pgo;
     if pg_st && pg_st.path.len != 0 { x64_profile_init(a, pg_st, trap_lbl); }

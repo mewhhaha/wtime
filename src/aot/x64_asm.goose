@@ -213,6 +213,11 @@ root struct X64Asm {
     last_push_len: u8 = 0,
     last_push_reg: u8 = 0,
     last_label_end: i64 = -1,
+    zero_end: i64 = -1, // where code ends whose flags tell whether zero_reg is zero
+    zero_reg: u8 = 0,
+    zero_cc: u8 = 0, // the condition for not zero
+    zero_wide: bool = false,
+    zero_exact: bool = false, // the flags are all as after a test of zero_reg
     vex: bool = false, // Encode packed operations with three operands.
     vec: X64Vec = X64Vec {},
     // Preserve rel32 fixups when an incremental body branches into
@@ -241,6 +246,7 @@ root struct X64Asm {
     mem0_len_slot: i32 = 968,
     globals_offset: i32 = 1024,
     free_r14: bool = false,
+    view: i64 = 0, // if not 0, R14 holds the address of memory 0 plus this instead of the globals
     import_ref_state: u8 = 0, // 0=unknown, 1=false, 2=true
     cold_outlining: bool = false,
     cold_depth: i32 = 0,
@@ -461,7 +467,7 @@ fn x64_push_m(a: X64Asm&, base: u8, disp: i32) {
 }
 
 fn x64_global_address(a: const X64Asm&, index: i32) -> u8, i32 {
-    if a.free_r13_r14 || a.free_r14 { return R15, a.globals_offset + index*8; }
+    if a.free_r13_r14 || a.free_r14 || a.view != 0 { return R15, a.globals_offset + index*8; }
     return R14, index*8;
 }
 

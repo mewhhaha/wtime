@@ -16,6 +16,14 @@ let SAVED_GLOBALS: i32 = 264;
 let SAVED_SIZE: i32 = 272;
 let SAVED_BASE: i32 = 280;
 
+// The address of the program's globals. With --optimize, R14 may point into its memory instead.
+fn saved_globals(a: X64Asm&, r: u8) {
+    if x64_optimize {
+        x64_mov_rm(a, true, r, R15, SAVED_CTX);
+        x64_lea_disp(a, r, r, a.globals_offset);
+    } else { x64_mov_rm(a, true, r, R15, SAVED_GLOBALS); }
+}
+
 // Imports that only the Linux x64 standalone target implements.
 fn x64_only_import(name: const u8[:]) -> bool {
     return name == "wt_snapshot" || name == "wt_stat" || name == "gs_os_is_terminal" ||
@@ -176,7 +184,7 @@ fn process_append(a: X64Asm&, reserve: i64, wide: bool, fail: i64, external: boo
     x64_push(a, RCX);
     x64_mov_rm(a, true, R12, R15, SAVED_BASE);
     x64_mov_rm(a, true, R13, R15, SAVED_SIZE);
-    x64_mov_rm(a, true, R14, R15, SAVED_GLOBALS);
+    saved_globals(a, R14);
     x64_mov_rr(a, true, R15, RDX);
     x64_call(a, reserve);
     x64_pop(a, RDI);
@@ -513,7 +521,7 @@ fn process_signal_address(a: X64Asm&) {
 // Bindings of support/snapshot.goose.
 fn snapshot_primitive(a: X64Asm&, name: const u8[:], standalone: bool) -> bool {
     if name == "guest_size" || name == "guest_globals" {
-        x64_mov_rm(a, true, RAX, R15, if name == "guest_size" { SAVED_SIZE } else { SAVED_GLOBALS });
+        if name == "guest_size" { x64_mov_rm(a, true, RAX, R15, SAVED_SIZE); } else { saved_globals(a, RAX); }
         host_return(a, 0, true);
     } else if name == "guest_resize" {
         x64_mov_rm(a, true, RAX, RSP, 8);
