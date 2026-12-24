@@ -471,3 +471,115 @@ fn x64_fold_body(m: wdec::Module&, bi: i64, t: FoldState&) -> bool {
     m.bodies[bi].insns_len = out - start;
     return true;
 }
+
+struct FoldFrame { base: i64 = 0, params: i64 = 0, results: i64 = 0, label: i64 = 0 }
+
+// How many values an instruction takes and leaves, for the instructions that
+// `fold_restore_needed` knows. ok is false for any other.
+fn fold_stack_effect(m: const wdec::Module&, ins: const wdec::Instruction&) -> i64, i64, bool {
+    let op = ins.opcode;
+    if op == 0x01 { return 0, 0, true; }
+    if op == 0x10 || op == 0x11 {
+        var ty = ins.a;
+        if op == 0x10 {
+            let t, ok = wdec::mod_func_type_idx(m, ins.a);
+            if !ok { return 0, 0, false; }
+            ty = t;
+        }
+        if (ty as i64) >= m.subtypes.len { return 0, 0, false; }
+        let st = m.subtypes[ty];
+        return st.len1 + (if op == 0x11 { 1 } else { 0 }), st.len2, true;
+    }
+    if op == 0x1A { return 1, 0, true; }
+    if op == 0x1B || op == 0x1C { return 3, 1, true; }
+    if op == 0x20 || op == 0x23 || op == 0x3F || op >= 0x41 && op <= 0x44 || op == 0xFD0C { return 0, 1, true; }
+    if op == 0x21 || op == 0x24 { return 1, 0, true; }
+    if op == 0x22 || op >= 0x28 && op <= 0x35 || op == 0x40 || op == 0xFD00 { return 1, 1, true; }
+    if op >= 0x36 && op <= 0x3E || op == 0xFD0B { return 2, 0, true; }
+    if op == 0x45 || op == 0x50 || op >= 0x67 && op <= 0x69 || op >= 0x79 && op <= 0x7B
+        || op >= 0x8B && op <= 0x91 || op >= 0x99 && op <= 0x9F || op >= 0xA7 && op <= 0xC4 || op >= 0xFC00 && op <= 0xFC07 {
+        return 1, 1, true;
+    }
+    if op >= 0x46 && op <= 0x4F || op >= 0x51 && op <= 0x66 || op >= 0x6A && op <= 0x78
+        || op >= 0x7C && op <= 0x8A || op >= 0x92 && op <= 0x98 || op >= 0xA0 && op <= 0xA6 {
+        return 2, 1, true;
+    }
+    if op == 0xFC0A || op == 0xFC0B { return 3, 0, true; }
+    // Splats and lane reads, then lane writes.
+    if op >= 0xFD0F && op <= 0xFD14 || op == 0xFD15 || op == 0xFD16 || op == 0xFD18 || op == 0xFD19
+        || op == 0xFD1B || op == 0xFD1D || op == 0xFD1F || op == 0xFD21 {
+        return 1, 1, true;
+    }
+    if op == 0xFD17 || op == 0xFD1A || op == 0xFD1C || op == 0xFD1E || op == 0xFD20 || op == 0xFD22 { return 2, 1, true; }
+    return 0, 0, false;
+}
+
+// Whether a branch can leave values on the stack below the ones its label
+// takes. The validator answers this for the body as it was read; folding and
+// inlining often remove those branches. True when unsure.
+fn fold_restore_needed(m: const wdec::Module&, bi: i64) -> bool {
+    let body = m.bodies[bi];
+    let start = body.insns_start;
+    let end = start + body.insns_len;
+    var frames: FoldFrame[>..] = [];
+    let fty = m.subtypes[m.functions[bi]];
+    frames.push(FoldFrame { results: fty.len2, label: fty.len2 });
+    var h: i64 = 0;
+    var dead = false;
+    for ip in start..end {
+        if frames.len == 0 { return true; }
+        let ins = m.insns[ip];
+        let op = ins.opcode;
+        if dead && op != 0x0B && op != 0x05 && op != 0x00 { return true; }
+        if op == 0x02 || op == 0x03 || op == 0x04 {
+            if op == 0x04 { h -= 1; }
+            var p: i64 = 0;
+            var r: i64 = 0;
+            if ins.imm_kind == wdec::IMM_BLOCK_TYPE { r = 1; }
+            else if ins.imm_kind != wdec::IMM_BLOCK { return true; }
+            else {
+                let bt = ins.u64_val as! i64;
+                if bt >= 0 {
+                    if bt >= m.subtypes.len { return true; }
+                    p = m.subtypes[bt].len1;
+                    r = m.subtypes[bt].len2;
+                } else if bt != -64 { r = 1; }
+            }
+            if h < p { return true; }
+            frames.push(FoldFrame { base: h - p, params: p, results: r, label: if op == 0x03 { p } else { r } });
+        } else if op == 0x05 || op == 0x0B {
+            if frames.len == 0 { return true; }
+            let f = frames[frames.len - 1];
+            if !dead && h != f.base + f.results { return true; }
+            dead = false;
+            if op == 0x05 { h = f.base + f.params; }
+            else { let _ = frames.pop(); h = f.base + f.results; }
+        } else if op == 0x00 || op == 0x0F {
+            dead = true;
+        } else if op == 0x0C || op == 0x0D {
+            if op == 0x0D { h -= 1; }
+            let d = ins.a as i64;
+            if d >= frames.len { return true; }
+            let f = frames[frames.len - 1 - d];
+            if h - f.label != f.base { return true; }
+            if op == 0x0C { dead = true; }
+        } else if op == 0x0E {
+            h -= 1;
+            var ds: i64[>..] = [ins.b as i64];
+            for ti in wdec::pool_start(ins)..wdec::pool_start(ins) + wdec::pool_len(ins) { ds.push(m.u32_pool[ti] as i64); }
+            for d in ds {
+                if d >= frames.len { return true; }
+                let f = frames[frames.len - 1 - d];
+                if h - f.label != f.base { return true; }
+            }
+            dead = true;
+        } else {
+            let pops, pushes, ok = fold_stack_effect(m, ins);
+            if !ok { return true; }
+            h -= pops;
+            if h < frames[frames.len - 1].base { return true; }
+            h += pushes;
+        }
+    }
+    return frames.len != 0;
+}

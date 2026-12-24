@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Compare long runs of integer arithmetic (as in ciphers), and loops that borrow
-registers for the values they read, with unoptimized code."""
+"""Compare long runs of integer arithmetic (as in ciphers), loops that borrow
+registers for the values they read, and failure checks that leave operands
+behind, with unoptimized code."""
 
 import argparse
 from pathlib import Path
@@ -22,8 +23,9 @@ def const(rng, t):
 
 
 class Run:
-    def __init__(self, rng):
+    def __init__(self, rng, checked=False):
         self.rng = rng
+        self.checked = checked
 
     def get(self, t):
         return f"(local.get {self.rng.choice(LOCALS[t])})"
@@ -63,6 +65,9 @@ class Run:
             return f"(i32.wrap_i64 {self.expr('i64', depth - 1)})"
         if pick < 0.40:
             return f"(local.tee {rng.choice(LOCALS[t])} {x})"
+        if pick < 0.44 and self.checked:  # a failure check under a waiting operand, as Goose writes it
+            call = "(call $keep (local.get $b))" if rng.random() < 0.3 else ""
+            return f"({t}.xor {x} (block (result {t}) {call} (br_if $fail (i32.eqz (i64.eqz (global.get $flag)))) {self.expr(t, depth - 1)}))"
         op = rng.choice(["add", "sub", "mul", "and", "or", "xor", "xor", "add", "and"])
         y = self.expr(t, depth - 1) if rng.random() < 0.75 else const(self.rng, t)
         return f"({t}.{op} {x} {y})"
@@ -96,7 +101,7 @@ class Run:
 
 
 def function(rng, k):
-    run = Run(rng)
+    run = Run(rng, rng.random() < 0.5)
     body = " ".join(run.statement() if rng.random() < 0.9 else store_loop(rng) for _ in range(rng.randrange(20, 160)))
     stop = rng.choice(["(call $keep (local.get $a))", "(drop (call $same (local.get $b)))", ""])
     tail = run.tail()
@@ -106,6 +111,8 @@ def function(rng, k):
             (br_if $again (local.tee $i (i32.sub (local.get $i) (i32.const 1)))))"""
     else:
         body = f"{body} {stop} {tail}"
+    if run.checked:
+        body = f"(global.set $flag (i64.extend_i32_u (i32.eq (i32.and (local.get $p2) (i32.const 3)) (i32.const 3)))) (block $fail {body})"
     return f"""(func $f{k} (param $p0 i64) (param $p1 i64) (param $p2 i32) (param $p3 i32) (result i64)
       (local $a i64) (local $b i64) (local $c i64) (local $d i64) (local $e i64) (local $f i64) (local $g i64) (local $h i64)
       (local $t i64) (local $r i64) (local $u i32) (local $v i32) (local $w i32) (local $x i32) (local $y i32) (local $z i32) (local $i i32) (local $k i32)
@@ -148,6 +155,7 @@ def module(rng, count):
       (import "goose" "newline" (func $line))
       (memory 1)
       (global $kept (mut i64) (i64.const 0))
+      (global $flag (mut i64) (i64.const 0))
       (func $keep (param i64) (global.set $kept (i64.add (global.get $kept) (local.get 0))))
       (func $same (param i64) (result i64) (local.get 0))
       {"".join(functions)}
@@ -158,6 +166,32 @@ def module(rng, count):
           (local.set $at (i32.add (local.get $at) (i32.const 8)))
           (br_if $next (i32.lt_u (local.get $at) (i32.const 4096))))
         (call $print (local.get $h)) (call $line)))"""
+
+
+# Branches that leave operands behind, some of them spilled around a call.
+# Folding drops the second check; the first still needs the stack put back.
+WAITING = """(module
+  (import "goose" "print_i64" (func $print (param i64)))
+  (import "goose" "newline" (func $line))
+  (global $flag (mut i64) (i64.const 0))
+  (global $kept (mut i64) (i64.const 0))
+  (func $keep (param i64) (global.set $kept (i64.add (global.get $kept) (local.get 0))))
+  (func $f (param $a i64) (param $b i64) (result i64) (local $r i64)
+    (global.set $flag (i64.extend_i32_u (i64.eq (local.get $a) (i64.const 7))))
+    (block $fail
+      (local.set $r
+        (i64.add (local.get $a)
+          (i64.mul (local.get $b)
+            (i64.xor (i64.rotl (local.get $a) (i64.const 3))
+              (block (result i64) (call $keep (local.get $b)) (br_if $fail (i32.eqz (i64.eqz (global.get $flag)))) (local.get $b))))))
+      (local.set $r (i64.xor (local.get $r)
+        (block (result i64) (br_if $fail (i32.eqz (i64.eqz (global.get $flag)))) (local.get $a)))))
+    (local.get $r))
+  (func (export "_start")
+    (call $print (call $f (i64.const 3) (i64.const 5))) (call $line)
+    (call $print (call $f (i64.const 7) (i64.const 5))) (call $line)
+    (call $print (call $f (i64.const 9) (i64.const 2))) (call $line)
+    (call $print (global.get $kept)) (call $line)))"""
 
 
 def main():
@@ -172,8 +206,8 @@ def main():
                 "whole": ["--optimize", "--whole-program", "--unsafe-no-memory-checks"]}
     with tempfile.TemporaryDirectory(prefix="wtime-straight-") as directory:
         tmp = Path(directory)
-        for seed in range(args.first, args.first + args.seeds):
-            text = module(random.Random(seed), 8)
+        for seed in [-1, *range(args.first, args.first + args.seeds)]:
+            text = WAITING if seed < 0 else module(random.Random(seed), 8)
             (tmp / "m.wat").write_text(text)
             subprocess.run(["wat2wasm", tmp / "m.wat", "-o", tmp / "m.wasm"], check=True)
             results = {}
