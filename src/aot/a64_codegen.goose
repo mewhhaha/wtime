@@ -553,7 +553,7 @@ fn a64_compile_one_body(
     if frameless_leaf {
         if total_locs >= 1 { loc_reg[0] = 8; }
         if total_locs >= 2 { loc_reg[1] = 10; }
-    } else if registers && !is_store && m.tags.len == 0 && !has_try && !has_tail_call && total_locs > 0 && loc_score.len == total_locs {
+    } else if registers && !is_store && m.tags.len == 0 && !has_try && !has_tail_call && !(a.host_tail && has_call) && total_locs > 0 && loc_score.len == total_locs {
         // Choose up to 5 (standalone) or 4 (cdylib) callee-saved registers for hot scalar locals.
         // Never pin X15: a64_host_return and a64_callback zero X15 unconditionally across transitive calls.
         let est_bytes = 16 + (total_locs as u32) * 16 + 80 + (if need_blk_slots { (body.maximum_nesting as u32) * 8 } else { 0 });
@@ -582,6 +582,17 @@ fn a64_compile_one_body(
             loc_reg[best] = reg as i32;
             used_pins.push(reg);
             if reg != 28 { used_clobber_pins.push(reg); }
+        }
+    }
+    // Direct callers keep locals in X11 to X14. Code outside the module can
+    // change them, so a function that leaves the module saves all four.
+    // A frame of 32 KiB or more uses X14 to address its slots.
+    let big_frame = total_locs * 16 + (body.maximum_nesting as i64) * 8 >= 32000;
+    if registers && m.tags.len == 0 && !frameless_leaf && (big_frame || (has_clobber && !a.host_tail)) {
+        for reg in (if has_clobber { 11 } else { 14 })..15 {
+            var saved = false;
+            for pin in used_pins { if pin == (reg as u32) { saved = true; } }
+            if !saved { used_pins.push(reg as u32); }
         }
     }
 
@@ -1980,6 +1991,7 @@ fn a64_definitions(a: A64Asm&, m: const wdec::Module&, func_lbls: const i64[:], 
     }
     let recording = pgo.path.len != 0;
     let registers = !recording && !debug_info && !is_store;
+    a.host_tail = registers && vs_has_host_tail(m);
     var fast: i64[>..] = [];
     fast.resize(func_lbls.len, -1);
     var guards: GuardFuncInfo[>..] = [];
