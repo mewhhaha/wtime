@@ -20,8 +20,11 @@ import aot.x64_crc32;
 // that do not change are computed once.
 
 const RANGE_TERMS: i64 = 4;
+// Values share their parts, so a walk over them could visit one part many times.
+const RANGE_VISITS: i64 = 64;
 const RANGE_POINTER: i64 = 100; // edit slots from here on are pointers, below are hoisted values
 struct RangeSum { count: i64 = 0, terms: i64[4] = [-1, -1, -1, -1], scales: u64[4] = [0, 0, 0, 0], step: u64 = 0, add: u64 = 0 }
+struct RangePart { value: i64 = -1, scale: u64 = 0 }
 struct RangeCheck { index: RangeSum = RangeSum {}, limit: RangeSum = RangeSum {}, closed: bool = false, free: bool = false } // free: holds if nothing wraps
 struct RangeAdd { at: i64 = 0, add: u64 = 0 }
 struct RangeEdit { start: i64 = 0, end: i64 = 0, slot: i64 = -1 } // slot -1 drops a condition
@@ -51,25 +54,39 @@ fn range_block(op: u16) -> wdec::Instruction { return wdec::Instruction { opcode
 
 // Write a value as add + step * counter + scale * local + ... over locals that
 // the loop does not write.
-recursive fn range_sum(t: const FoldState&, p: const RangePlan&, v: i64, scale: u64, out: RangeSum&) -> bool {
-    let x = t.values[v];
-    if x.op == FOLD_CONST { out.add += x.imm * scale; return true; }
-    if x.op == FOLD_OFFSET { out.add += x.imm * scale; return range_sum(t, p, x.a, scale, out); }
-    if v == p.index { out.step += scale; return true; }
-    if x.holder >= 0 && t.locals[x.holder] == v && !p.written[x.holder] {
-        for k in 0..out.count { if out.terms[k] == x.holder { out.scales[k] += scale; return true; } }
-        if out.count == RANGE_TERMS { return false; }
-        out.terms[out.count] = x.holder;
-        out.scales[out.count] = scale;
-        out.count += 1;
-        return true;
+fn range_sum(t: const FoldState&, p: const RangePlan&, value: i64, out: RangeSum&) -> bool {
+    var parts: RangePart[RANGE_VISITS] = [RangePart {}; RANGE_VISITS];
+    parts[0] = RangePart { value: value, scale: 1 };
+    var count: i64 = 1;
+    for _ in 0..RANGE_VISITS - 1 {
+        if count == 0 { return true; }
+        count -= 1;
+        let v = parts[count].value;
+        let scale = parts[count].scale;
+        let x = t.values[v];
+        if x.op == FOLD_CONST { out.add += x.imm * scale; }
+        else if x.op == FOLD_OFFSET {
+            out.add += x.imm * scale;
+            parts[count] = RangePart { value: x.a, scale: scale };
+            count += 1;
+        } else if v == p.index { out.step += scale; }
+        else if x.holder >= 0 && t.locals[x.holder] == v && !p.written[x.holder] {
+            var slot: i64 = 0;
+            while slot < out.count && out.terms[slot] != x.holder { slot += 1; }
+            if slot == RANGE_TERMS { return false; }
+            if slot == out.count { out.terms[slot] = x.holder; out.count += 1; }
+            out.scales[slot] += scale;
+        } else if x.op == FOLD_SCALE {
+            if x.imm > 0xFFFF || scale > 0xFFFF { return false; }
+            parts[count] = RangePart { value: x.a, scale: scale * x.imm };
+            count += 1;
+        } else if x.op == 0x7C {
+            parts[count] = RangePart { value: x.b, scale: scale };
+            parts[count + 1] = RangePart { value: x.a, scale: scale };
+            count += 2;
+        } else { return false; }
     }
-    if x.op == FOLD_SCALE {
-        if x.imm > 0xFFFF || scale > 0xFFFF { return false; }
-        return range_sum(t, p, x.a, scale * x.imm, out);
-    }
-    if x.op == 0x7C { return range_sum(t, p, x.a, scale, out) && range_sum(t, p, x.b, scale, out); }
-    return false;
+    return count == 0;
 }
 // Small enough that a sum below 2^60 cannot wrap once the terms are bounded.
 fn range_is_small(s: const RangeSum&) -> bool {
@@ -83,15 +100,29 @@ fn range_same_base(a: const RangeSum&, b: const RangeSum&) -> bool {
     return true;
 }
 // Collect the comparisons that make a trap condition true.
-recursive fn range_condition(t: const FoldState&, p: RangePlan&, v: i64) -> bool {
-    let x = t.values[v];
-    if x.op == 0x72 { return range_condition(t, p, x.a) && range_condition(t, p, x.b); }
+fn range_condition(t: const FoldState&, p: RangePlan&, value: i64) -> bool {
+    var parts: i64[RANGE_VISITS] = [0; RANGE_VISITS];
+    parts[0] = value;
+    var count: i64 = 1;
+    for _ in 0..RANGE_VISITS - 1 {
+        if count == 0 { return true; }
+        count -= 1;
+        let x = t.values[parts[count]];
+        if x.op == 0x72 {
+            parts[count] = x.b;
+            parts[count + 1] = x.a;
+            count += 2;
+        } else if !range_compare(t, p, x) { return false; }
+    }
+    return count == 0;
+}
+fn range_compare(t: const FoldState&, p: RangePlan&, x: const FoldValue&) -> bool {
     var index = x.a;
     var limit = x.b;
     if x.op == 0x54 || x.op == 0x58 { index = x.b; limit = x.a; }
     else if x.op != 0x5A && x.op != 0x56 { return false; }
     var c = RangeCheck { closed: x.op == 0x56 || x.op == 0x54, .. };
-    if !range_sum(t, p, index, 1, c.index) || !range_sum(t, p, limit, 1, c.limit) { return false; }
+    if !range_sum(t, p, index, c.index) || !range_sum(t, p, limit, c.limit) { return false; }
     if !range_is_small(c.index) { return false; }
     if range_is_small(c.limit) && range_same_base(c.index, c.limit) && (c.limit.add > c.index.add || c.closed && c.limit.add == c.index.add) { c.free = true; }
     else if c.limit.step != 0 { return false; }
@@ -193,7 +224,7 @@ fn range_match(m: const wdec::Module&, ip: i64, end: i64, locals: i64, t: FoldSt
             let fixed = p.stack.len > 0 && p.stack[p.stack.len - 1].fixed;
             let e = range_take(t, p, fixed);
             var s = RangeSum {};
-            if ins.b == 0 && e.start >= 0 && range_sum(t, p, e.value, 1, s) && s.step > 0 && range_is_small(s) && ins.u64_val < 0x3FFFFFFF {
+            if ins.b == 0 && e.start >= 0 && range_sum(t, p, e.value, s) && s.step > 0 && range_is_small(s) && ins.u64_val < 0x3FFFFFFF {
                 var slot: i64 = -1;
                 for k in 0..p.pointers.len { if range_same_base(p.pointers[k], s) { slot = k; } }
                 if slot < 0 && p.pointers.len < 4 { slot = p.pointers.len; p.pointers.push(s); p.pointers[slot].add = 0; }

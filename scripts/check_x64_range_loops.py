@@ -150,6 +150,37 @@ def module(rng, count):
         {arms}))"""
 
 
+def shared(statements, condition):
+    """A loop whose check is built from values that use each other over and over."""
+    return f"""(module (memory (export "memory") i64 1) (func (export "_start")
+      (local $i i64) (local $n i64) (local $x i64) (local $c i32)
+      (i64.store (i64.const 0) (i64.const 50))
+      (local.set $n (i64.load (i64.const 0)))
+      (block $out (loop $again
+        (br_if $out (i64.ge_s (local.get $i) (local.get $n)))
+        (local.set $x (local.get $i))
+        {statements}
+        (if {condition} (then unreachable))
+        (i64.store8 (local.get $i) (local.get $x))
+        (local.set $i (i64.add (local.get $i) (i64.const 1)))
+        (br $again)))))"""
+
+
+def check_shared(aot, tmp):
+    outside = "(i64.ge_u (local.get $i) (local.get $n))"
+    double = "(local.set $x (i64.add (local.get $x) (local.get $x)))"
+    join = "(local.set $c (i32.or (local.get $c) (local.get $c)))"
+    negate = "(local.set $c (i32.eqz (local.get $c)))"
+    for text in (shared(double * 40, "(i64.eq (local.get $x) (i64.const 1))"),
+                 shared(double * 40, "(i64.gt_u (local.get $x) (i64.const -1))"),
+                 shared(f"(local.set $c {outside})" + join * 40, "(local.get $c)"),
+                 shared("(local.set $c (i64.eq (local.get $i) (i64.const 90)))" + negate * 20000, "(local.get $c)")):
+        (tmp / "s.wat").write_text(text)
+        subprocess.run(["wat2wasm", "--enable-memory64", tmp / "s.wat", "-o", tmp / "s.wasm"], check=True)
+        subprocess.run([aot, tmp / "s.wasm", "--backend", "x64", "-o", tmp / "s"], check=True, capture_output=True, timeout=20)
+        subprocess.run([tmp / "s"], check=True, timeout=20)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--aot", default=str(ROOT / "build/wtime-aot"))
@@ -159,6 +190,7 @@ def main():
     runs = traps = 0
     with tempfile.TemporaryDirectory(prefix="wtime-loops-") as directory:
         tmp = Path(directory)
+        check_shared(args.aot, tmp)
         for seed in range(args.first, args.first + args.seeds):
             count, text = module(random.Random(seed), 10)
             (tmp / "m.wat").write_text(text)

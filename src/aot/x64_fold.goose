@@ -19,6 +19,7 @@ const FOLD_SCALE: u16 = 3;  // a * imm
 const FOLD_UNKNOWN: i8 = -1;
 
 struct FoldValue { imm: u64 = 0, a: i32 = -1, b: i32 = -1, next: i32 = -1, holder: i32 = -1, op: u16 = 0, known: i8 = FOLD_UNKNOWN }
+struct FoldFact { value: i64 = -1, truth: bool = false }
 struct FoldEntry { value: i64 = -1, start: i64 = -1 }
 struct FoldScope { writes: i64 = 0, facts: i64 = 0, condition: i64 = -1 }
 root struct FoldState {
@@ -29,6 +30,7 @@ root struct FoldState {
     scopes: FoldScope[>..] = [],
     writes: i64[>..] = [],
     facts: i64[>..] = [],
+    pending: FoldFact[>..] = [],
 }
 
 fn fold_fresh(t: FoldState&) -> i64 { t.values.push(FoldValue {}); return t.values.len - 1; }
@@ -123,15 +125,21 @@ fn fold_known(t: const FoldState&, v: i64) -> i8 {
     return x.known;
 }
 // Note that a value is zero or not zero until the scope ends.
-recursive fn fold_learn(t: FoldState&, v: i64, truth: bool) {
-    let x = t.values[v];
-    if x.op == FOLD_CONST || x.known != FOLD_UNKNOWN { return; }
-    t.values[v].known = if truth { 1 } else { 0 };
-    t.facts.push(v);
-    if x.op == 0x45 || x.op == 0x50 { fold_learn(t, x.a, !truth); }
-    else if x.op == 0x72 && !truth || x.op == 0x71 && truth && fold_is_truth(t, x.a) && fold_is_truth(t, x.b) {
-        fold_learn(t, x.a, truth);
-        fold_learn(t, x.b, truth);
+fn fold_learn(t: FoldState&, value: i64, truth: bool) {
+    // A fact about a whole condition also holds for its parts.
+    t.pending.clear();
+    t.pending.push(FoldFact { value: value, truth: truth });
+    while t.pending.len > 0 {
+        let fact = t.pending.pop();
+        let x = t.values[fact.value];
+        if x.op == FOLD_CONST || x.known != FOLD_UNKNOWN { continue; }
+        t.values[fact.value].known = if fact.truth { 1 } else { 0 };
+        t.facts.push(fact.value);
+        if x.op == 0x45 || x.op == 0x50 { t.pending.push(FoldFact { value: x.a, truth: !fact.truth }); }
+        else if x.op == 0x72 && !fact.truth || x.op == 0x71 && fact.truth && fold_is_truth(t, x.a) && fold_is_truth(t, x.b) {
+            t.pending.push(FoldFact { value: x.b, truth: fact.truth });
+            t.pending.push(FoldFact { value: x.a, truth: fact.truth });
+        }
     }
 }
 fn fold_binary(t: FoldState&, op: u16, imm: u64, l: i64, r: i64) -> i64 {
