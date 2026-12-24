@@ -12,10 +12,8 @@ import runtime.register_control;
 // Exact Rust 64-bit layout constants verified on rust-2fe6f48.
 let REG_SIZE_LOWERED: i64 = 360;
 let REG_SIZE_LOWER_EXTRA: i64 = 64; // size_of::<LoweredFunction>() - size_of::<RegisterFunction>()
-let REG_SIZE_LOWER_LABEL: i64 = 96;
 let REG_SIZE_EDGE_REQ: i64 = 40;
 let REG_SIZE_EDGE_MOVE: i64 = 12;
-let REG_SIZE_TUPLE_3: i64 = 12;
 let REG_LOWER_PER_INSN: i64 = 284; // 16 + 40 + 96 + 2*40 + 16 + 2*4 + 2*8 + 12
 let REG_LOWER_PER_HEIGHT: i64 = 39; // 8 + 4 + 2*12 + 3*1
 
@@ -78,28 +76,6 @@ fn reg_clear_lowered(out: RegLoweredFunction&) {
     out.block_entries.clear();
     out.work = 0;
     out.retained_bytes = 0;
-}
-
-fn reg_lowered_copy_program(src: const RegLoweredFunction&, dst: RegFunction&) {
-    reg_clear_function(dst);
-    dst.engine = src.engine;
-    dst.source = src.source;
-    dst.body = src.body;
-    dst.type_index = src.type_index;
-    dst.stack_peak = src.stack_peak;
-    dst.slots = src.slots;
-    dst.adm_work = src.adm_work;
-    dst.locals.append(src.locals[..]);
-    dst.results_ty.append(src.results_ty[..]);
-    dst.operations.append(src.operations[..]);
-    dst.events.append(src.events[..]);
-    dst.stack_slots.append(src.stack_slots[..]);
-    dst.targets.append(src.targets[..]);
-    dst.constants.append(src.constants[..]);
-    dst.memory.append(src.memory[..]);
-    dst.result_slots.append(src.result_slots[..]);
-    dst.work = src.program_work;
-    dst.retained_bytes = src.program_bytes;
 }
 
 fn reg_lowered_find_edge(f: const RegLoweredFunction&, pc: i64, target: i64) -> i64 {

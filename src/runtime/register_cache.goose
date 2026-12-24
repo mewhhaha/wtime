@@ -7,7 +7,6 @@ import runtime.register_ir;
 import runtime.register_exec;
 
 let REG_CACHE_MAX_ENTRIES: i64 = 64;
-let REG_CACHE_HOT_THRESHOLD: u64 = 16;
 let REG_CACHE_COOLDOWN: u64 = 128;
 let REG_CACHE_MAX_ATTEMPTS: u8 = 2;
 

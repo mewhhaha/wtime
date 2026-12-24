@@ -46,10 +46,3 @@ fn cancel_channel(s: wrt::Store&, inst: ComponentInstance&, index: i64, read: bo
         e
     };
 }
-
-fn poll_set(s: wrt::Store&, inst: ComponentInstance&, target: WaitTarget, wait: bool) -> u32, ComponentError {
-    return poll_set_with(s, inst, target, wait) { store, instance, slot, target_read =>
-        let _, e = read_future(store,instance,slot,target_read.memory,target_read.ptr);
-        e
-    };
-}

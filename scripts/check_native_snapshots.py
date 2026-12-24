@@ -3,20 +3,8 @@ from contextlib import ExitStack
 import ctypes as c
 from hashlib import sha256
 import struct
-import subprocess
 
 from check_native_scalars import Bytes, Val, bindings, message
-
-
-def prepared_snapshots(client, fixtures):
-    guest = fixtures["prepared"].with_suffix(".cwasm")
-    grown = fixtures["prepared-growth"].with_suffix(".cwasm")
-    result = subprocess.run([client, "--allow-files", guest.parent, "--", "--allow-precompiled", guest, grown],
-                            check=True, text=True, stdout=subprocess.PIPE)
-    first = "restored 20 -> 21 result 41"
-    second = "restored 30 -> 31 result 51"
-    assert result.stdout.splitlines() == [first, second, "data dropped", first, "data dropped", second], result.stdout
-    print("prepared snapshots passed callback rebinding, image and Store checks, growth, globals and data.drop")
 
 
 def c_snapshots(libraries, image, case, decoy=None):

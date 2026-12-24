@@ -289,12 +289,6 @@ fn sha256_hex(src: const u8[:], out: u8[>..]&) {
     digest_hex(digest, out);
 }
 
-fn sha256_pair_hex(part1: const u8[:], part2: const u8[:], out: u8[>..]&) {
-    var digest: u8[>..] = [];
-    sha256_pair(part1, part2, digest);
-    digest_hex(digest, out);
-}
-
 // Rust wtime binds profiles and large artifact sidecars to an ordered
 // tree of 256 KiB leaves. Even a single leaf gets the domain and length.
 fn merkle256k(src: const u8[:], out: u8[>..]&) {

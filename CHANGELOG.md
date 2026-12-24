@@ -992,7 +992,7 @@ remain in the general interpreter.
   modules one function at a time. `ShortRun` and `FastCompile` are deprecated.
   Remove those settings or use `Speed`. Both configuration setters accept
   the old names and the engine reports `Speed`.
-- In [local measurements](docs/benchmarks.md#default-speed-for-x64-store-modules),
+- In [local measurements](https://github.com/mewhhaha/wtime/blob/v0.18.46/docs/benchmarks.md#default-speed-for-x64-store-modules),
   compile and load time fell by 27% on Goose and 32% on Gdev compared
   with the previous whole-module optimizer. Serialized images shrank by
   4% and 10%. Guest execution times were within measurement noise.
@@ -1010,7 +1010,7 @@ remain in the general interpreter.
   modules, including Memory64 (#4). It validates the whole module and
   selectively optimizes nested loops and small helpers. `Speed` remains
   the default and cdylib ABI 8 is unchanged.
-- In [local benchmarks](docs/benchmarks.md#fastcompile-for-x64-store-modules),
+- In [local benchmarks](https://github.com/mewhhaha/wtime/blob/v0.18.46/docs/benchmarks.md#fastcompile-for-x64-store-modules),
   FastCompile cut compile and load time by 50% on Gdev routes and 46% on
   Goose Memory64 compared with Speed. Route execution time was unchanged
   within measurement noise. Goose guest execution took 4% longer. Serialized
@@ -1040,7 +1040,7 @@ remain in the general interpreter.
 - The optional Linux x86-64 tiering plugin can inline small helpers that
   read memory within the same module. It preserves bounds checks. Gdev routes
   used less guest CPU after promotion, while gameplay results were mixed.
-  See the [compiler and runtime measurements](docs/benchmarks.md#scalar-decoding-and-promotion-of-memory-helpers).
+  See the [compiler and runtime measurements](https://github.com/mewhhaha/wtime/blob/v0.18.46/docs/benchmarks.md#scalar-decoding-and-promotion-of-memory-helpers).
 - Added `OptLevel::ShortRun` for eligible uncached x64 Store modules (#1).
   Fully optimized builds remain the default and cdylib ABI 8 is unchanged.
 
@@ -1056,7 +1056,7 @@ remain in the general interpreter.
 - Functions promoted in later batches can call previously optimized code
   directly. Fully optimized builds remain the default and cdylib ABI 8 is unchanged.
 - The Gdev tutorial baseline library shrank from 17.89 MB in v0.11.0 to
-  15.56 MB. See the [paired compiler measurements](docs/benchmarks.md#register-reuse-and-projected-lowering)
+  15.56 MB. See the [paired compiler measurements](https://github.com/mewhhaha/wtime/blob/v0.18.46/docs/benchmarks.md#register-reuse-and-projected-lowering)
   and [runtime results](tools/wtime-aot/host/examples/auto_tier/README.md#register-reuse-and-projected-lowering).
 - Isolated the AOT host interrupt-slot exhaustion test from concurrent stores.
 
@@ -1089,7 +1089,7 @@ remain in the general interpreter.
   API makes this strategy available to other compilers.
 - Baseline code generally runs slower and occupies more space than optimized
   code. The default compiler remains available for production builds and
-  incremental edits. See the [measurements](docs/benchmarks.md#x64-cold-builds)
+  incremental edits. See the [measurements](https://github.com/mewhhaha/wtime/blob/v0.18.46/docs/benchmarks.md#x64-cold-builds)
   and [guard-page tradeoffs](tools/wtime-aot/README.md#fast-x64-cold-builds).
 
 ### Store compatibility

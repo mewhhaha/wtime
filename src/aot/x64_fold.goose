@@ -49,7 +49,6 @@ fn fold_node(t: FoldState&, op: u16, a: i64, b: i64, imm: u64) -> i64 {
     return t.values.len - 1;
 }
 fn fold_const(t: FoldState&, imm: u64) -> i64 { return fold_node(t, FOLD_CONST, -1, -1, imm); }
-fn fold_is_const(t: const FoldState&, v: i64) -> bool { return t.values[v].op == FOLD_CONST; }
 // The base of a value, -1 for a constant, and what is added to it.
 fn fold_split(t: const FoldState&, v: i64) -> i64, u64 {
     let x = t.values[v];

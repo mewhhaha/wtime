@@ -3,7 +3,6 @@ import argparse
 import ctypes
 from pathlib import Path
 import random
-import subprocess
 import tempfile
 
 from aot_library import call_export, compile_numeric

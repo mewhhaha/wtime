@@ -2367,16 +2367,6 @@ fn fast_step_until_interrupt(eng: Engine&, s: Store&, inst_id: i64, bi: i64, cur
     }
 }
 
-fn fast_execute<H>(eng: Engine&, s: Store&, inst_id: i64, entry: FastEntry) -> RunOutcome,bool {
-    var cursor = FastCursor { ip: entry.ip, .. };
-    loop {
-        let out,handled = fast_step_until_interrupt(eng,s,inst_id,entry.bi,cursor,entry.wide);
-        if out.kind != OutcomeKind.Paused { return out,handled; }
-        let signal = H(HOST_INTERRUPT,0 as u32);
-        if signal.kind != OutcomeKind.Returned { return signal,true; }
-    }
-}
-
 // The register loop only binds private memory zero. Cache offsets, not
 // pointers, since appending a sparse page may relocate mem_chunks.
 // A zero tag is empty. Page indices have at most 48 bits.
@@ -2646,18 +2636,6 @@ fn fast_fconv_nontrap(v: u64, aux: i64) -> u64 {
     if aux == 23 { return i64_trunc_sat_f64_u(binary::f32_of_bits(v as! u32)); }
     if aux == 24 { return i64_trunc_sat_f64_s(binary::f64_of_bits(v)) as! u64; }
     return i64_trunc_sat_f64_u(binary::f64_of_bits(v));
-}
-
-fn fast_fconv_trap(v: u64, aux: i64) -> u64, wtype::Error {
-    if aux == 0 { let r, e = i32_trunc_f32_s(v as! u32); return (r as! u32) as u64, e; }
-    if aux == 1 { let r, e = i32_trunc_f32_u(v as! u32); return r as u64, e; }
-    if aux == 2 { let r, e = i32_trunc_f64_s(v); return (r as! u32) as u64, e; }
-    if aux == 3 { let r, e = i32_trunc_f64_u(v); return r as u64, e; }
-    if aux == 4 { let r, e = i64_trunc_f32_s(v as! u32); return r as! u64, e; }
-    if aux == 5 { let r, e = i64_trunc_f32_u(v as! u32); return r, e; }
-    if aux == 6 { let r, e = i64_trunc_f64_s(v); return r as! u64, e; }
-    let r, e = i64_trunc_f64_u(v);
-    return r, e;
 }
 
 // Unthrottled interpreter loop for hot unthrottled execution.
