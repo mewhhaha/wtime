@@ -404,7 +404,7 @@ started without `--allow-fork`, the system refuses or 64 children were not
 waited for. The processes share
 standard output and the file grants, so flush the output before the call.
 Handle 0 names the parent in the child. The kernel ends a child whose parent
-ends. `--output-limit` counts for each process on its own, so give
+ends, unless the child called `wt_fork_detach`. `--output-limit` counts for each process on its own, so give
 `--allow-fork` only to programs that you trust with more.
 
 | Import | Meaning |
@@ -412,6 +412,7 @@ ends. `--output-limit` counts for each process on its own, so give
 | `wt_fork_send(handle, bytes) -> i32` | Write all the bytes. 1 on success, 0 when the other side ended. |
 | `wt_fork_receive(handle, out, size) -> i32` | Append exactly `size` bytes to a Goose array. 0 when the other side ended first. |
 | `wt_fork_wait(handle) -> i64` | Wait for a child. Returns its exit code, or 256 plus the signal that ended it, and frees the handle. |
+| `wt_fork_detach() -> i32` | In a child: go on when the parent ends, with `/dev/null` as standard output and error. 1 on success. The parent can still wait for it. |
 
 `wt_stat(path, out) -> i32` stores six `i64` values for a path below a file
 grant: mode, size, modification time and change time in nanoseconds, inode

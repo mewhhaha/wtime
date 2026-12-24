@@ -12,7 +12,7 @@ All notable changes to `wtime` are documented in this file.
   [the options](docs/development.md#options-for-large-trusted-programs).
 - Standalone x64 programs can write an executable that starts from their
   current memory (`wt_snapshot`), fork workers with `--allow-fork` (`wt_fork`
-  and its message calls), read file identities (`wt_stat`) and ask whether a
+  and its message calls), let one finish after its parent (`wt_fork_detach`), read file identities (`wt_stat`) and ask whether a
   standard stream is a terminal (`gs_os_is_terminal`).
 - `--native-stack-mib N` gives a standalone x64 program a larger stack.
 

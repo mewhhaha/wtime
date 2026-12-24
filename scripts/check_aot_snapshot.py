@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+import time
 
 # _start fills memory and globals and writes an image. wt_resume starts from it: it prints what it finds, changes it,
 # reports a file's identity and exchanges bytes with a child.
@@ -168,6 +169,40 @@ def main():
         subprocess.run([args.wat2wasm, "--enable-memory64", wat, "-o", wasm], check=True)
         subprocess.run([aot, wasm, "--backend", "x64", "-o", program], check=True)
         check(run(program, "--allow-fork"), ["0", "0", "-1", "7", "-1", "1", "0", "8", "64"])
+
+        # A child that detached goes on without its parent and does not hold the parent's output open. Outside a child, the
+        # call fails. The child sends one byte when it is ready.
+        wat.write_text("""(module
+          (import "env" "wt_fork" (func $fork (result i64)))
+          (import "env" "wt_fork_detach" (func $detach (result i32)))
+          (import "env" "wt_fork_send" (func $send (param i64 i64 i64) (result i32)))
+          (import "env" "wt_fork_receive" (func $receive (param i64 i64 i64) (result i32)))
+          (import "env" "gs_os_write_file" (func $file (param i64 i64 i64 i64) (result i32)))
+          (import "goose" "print_i64" (func $digits (param i64)))
+          (import "goose" "write" (func $write (param i64 i64)))
+          (memory i64 1)
+          (data (i64.const 16) "\\n")
+          (data (i64.const 32) "DONE")
+          (func $print (param i64) local.get 0 call $digits i64.const 16 i64.const 1 call $write)
+          (func (export "goose.reserve") (param i64 i64) (result i64) i64.const 512)
+          (func (export "_start") (local $h i64) (local $n i64)
+            call $detach i64.extend_i32_u call $print
+            call $fork local.tee $h i64.eqz if
+              call $detach i64.extend_i32_u call $print
+              i64.const 0 i64.const 16 i64.const 1 call $send drop
+              loop $more local.get $n i64.const 1 i64.add local.tee $n i64.const 1000000000 i64.lt_u br_if $more end
+              i64.const 32 i64.const 4 i64.const 16 i64.const 1 call $file drop
+              return end
+            local.get $h i64.const 0 i64.const 1 call $receive i64.extend_i32_u call $print))"""
+            .replace("DONE", str(tmp / "done")).replace("i64.const 32 i64.const 4", f"i64.const 32 i64.const {len(str(tmp / 'done'))}"))
+        subprocess.run([args.wat2wasm, "--enable-memory64", wat, "-o", wasm], check=True)
+        subprocess.run([aot, wasm, "--backend", "x64", "-o", program], check=True)
+        check(run(program, "--allow-fork", "--allow-files", tmp), ["0", "1"])
+        assert not (tmp / "done").exists(), "the parent waited"
+        deadline = time.monotonic() + 30
+        while not (tmp / "done").exists():
+            assert time.monotonic() < deadline, "the detached child did not finish"
+            time.sleep(0.01)
 
         # An image that is too large, or that cannot replace the old one, leaves that one alone.
         wat.write_text(WAT)

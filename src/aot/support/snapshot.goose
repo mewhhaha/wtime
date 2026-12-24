@@ -40,11 +40,10 @@ let SMALL_RUN: i64 = 16384;
 let MAX_RUNS: i64 = 30000; // below the kernel's default limit on mappings
 let READ_VECTORS: i64 = 1024;
 
-fn open_self() -> i64 {
+fn open_system(path: const u8[:], flags: i64) -> i64 {
     var name: u8[256] = [0; 256];
-    let path = "/proc/self/exe";
     for i in path.len { name[i] = path[i]; }
-    return sys_openat(-100, name, 0x80000, 0);
+    return sys_openat(-100, name, flags | 0x80000, 0); // O_CLOEXEC
 }
 
 fn page_used(addr: i64) -> bool {
@@ -135,7 +134,7 @@ fn write_image(fd: i64, table: i64, capacity: i64) -> bool {
     for i in count * 2 { buffer_set(runs + i * 8, buffer_get(sorted + i * 8)); }
 
     let slot = snapshot_slot();
-    let source = open_self();
+    let source = open_system("/proc/self/exe", 0);
     if source < 0 { return false; }
     var stat: i64[18] = [0; 18];
     let _ = sys_fstat(source, stat);
@@ -206,7 +205,7 @@ export fn snapshot_restore() {
     let slot = snapshot_slot();
     let start = buffer_get(slot);
     let header = buffer_get(slot + 8);
-    let fd = open_self();
+    let fd = open_system("/proc/self/exe", 0);
     if fd < 0 { host_fail(); }
     // Shared, read-only pages of the file: no copy.
     let table = sys_map(0, header, 1, 0x8001, fd, start);
@@ -362,6 +361,17 @@ export fn wt_fork_wait(handle: i64) -> i64 {
     }
     let ended = (status[0] & 127) as i64;
     return if ended != 0 { 256 + ended } else { status[1] as i64 };
+}
+
+// Lets a child go on after its parent ended, without the parent's standard
+// output and error. Returns 0 outside a child and when that is not possible.
+export fn wt_fork_detach() -> i32 {
+    if fork_fd(0) < 0 { return 0; }
+    let sink = open_system("/dev/null", 2);
+    if sink < 0 { return 0; }
+    let ok = sys_dup3(sink, 1, 0) == 1 && sys_dup3(sink, 2, 0) == 2 && sys_prctl(1, 0, 0, 0, 0) == 0;
+    let _ = sys_close(sink);
+    return if ok { 1 } else { 0 };
 }
 
 // Stores { mode, bytes, mtime ns, ctime ns, inode, device } for a path.
