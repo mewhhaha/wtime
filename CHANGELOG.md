@@ -4,6 +4,12 @@ All notable changes to `wtime` are documented in this file.
 
 ## Unreleased
 
+### Added
+
+- Add `wt_memory_share` for standalone x64 programs: children made by `wt_fork`
+  and their parent read what the others write to a part of memory. See
+  [the x64 ABI](docs/wtime-aot/x64-abi.md).
+
 ### Changed
 
 - Lanes of forked children use huge pages where Linux 6.1 or later has them.

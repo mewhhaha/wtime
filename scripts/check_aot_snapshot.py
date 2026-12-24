@@ -294,6 +294,35 @@ def main():
         for flags in [], ["--allow-fork"]:
             check(run(image, *flags), ["9", *shared, "0"])
 
+        # Whole pages of a shared part of memory are cleared and then the same in all processes. The rest stays private.
+        wat.write_text("""(module
+          (import "env" "wt_snapshot" (func $snapshot (param i64 i64) (result i32)))
+          (import "env" "wt_fork" (func $fork (result i64)))
+          (import "env" "wt_fork_wait" (func $wait (param i64) (result i64)))
+          (import "env" "wt_memory_share" (func $share (param i64 i64 i64) (result i32)))
+          (import "goose" "print_i64" (func $digits (param i64)))
+          (import "goose" "write" (func $write (param i64 i64)))
+          (memory i64 2)
+          (data (i64.const 16) "image\\n")
+          (func $print (param i64) local.get 0 call $digits i64.const 21 i64.const 1 call $write)
+          (func $all i64.const 8184 i64.load call $print i64.const 8192 i64.load call $print
+            i64.const 16376 i64.load call $print i64.const 16384 i64.load call $print)
+          (func (export "wt_resume") call $all)
+          (func (export "_start") (local $child i64)
+            i64.const 8184 i64.const 1 i64.store i64.const 8192 i64.const 2 i64.store i64.const 16384 i64.const 3 i64.store
+            i64.const 8184 i64.const 511 i64.const 8 call $share i64.extend_i32_u call $print
+            i64.const 8184 i64.const 1026 i64.const 8 call $share i64.extend_i32_u call $print
+            call $fork local.tee $child i64.eqz if
+              i64.const 8184 i64.const 4 i64.store i64.const 8192 i64.const 5 i64.store
+              i64.const 16376 i64.const 6 i64.store i64.const 16384 i64.const 7 i64.store return end
+            local.get $child call $wait call $print
+            call $all
+            i64.const 16 i64.const 5 call $snapshot drop))""")
+        subprocess.run([args.wat2wasm, "--enable-memory64", wat, "-o", wasm], check=True)
+        subprocess.run([aot, wasm, "--backend", "x64", "-o", program], check=True)
+        check(run(program, "--allow-fork", "--allow-files", tmp), ["0", "1", "0", "1", "5", "6", "3"])
+        check(run(image), ["1", "5", "6", "3"])
+
         # A grant for the root directory reaches everything through links, and asks the kernel about a path at once. Any
         # other grant ends at its directory.
         (tmp / "inside").mkdir()
