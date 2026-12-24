@@ -2203,7 +2203,7 @@ fn a64_link_helper(a: A64Asm&, m: const wdec::Module&, funcs: const i64[:], byte
     let valid = wval::validate_for_codegen(lib,features,limits);
     if !wtype::err_is_ok(valid) { return valid; }
     if host {
-        let known = check_host_module(lib);
+        let known = check_host_module(lib,a.macos);
         if !wtype::err_is_ok(known) { return known; }
     }
     for i in wdec::mod_total_funcs(lib) { labels.push(a64_new_label(a)); }

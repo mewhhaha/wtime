@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check standalone Linux programs linked with a Goose host module."""
+"""Check standalone programs linked with a Goose host module."""
 
 import argparse
 import mmap
@@ -166,8 +166,16 @@ def main():
             (func (export "_start") (drop (call $map (i64.const 0)))))""")
         assert run([args.aot, only_map, "--backend", args.backend, "--host", tmp / "other.wasm", "-o", out], expect=4
                    ).stderr == FAIL + "unknown import in the --host module\n"
-        for flags in (["--backend", "x64", "--cdylib"], ["--backend", "aarch64-macos"]):
-            assert "--host needs" in run([args.aot, plain, "--host", host, *flags, "-o", out], expect=2).stderr
+        assert "--host needs" in run(
+            [args.aot, plain, "--host", host, "--backend", "x64", "--cdylib", "-o", out], expect=2).stderr
+        # Linux hosts call the kernel and macOS hosts call functions by name.
+        goose_host(ROOT / "tests/fixtures/aot/macos_host.goose", tmp / "macos.wasm")
+        wat = encode("macos-program", """(module (import "env" "mac_check" (func $check (param i64 i64) (result i64)))
+            (func (export "_start") (drop (call $check (i64.const 0) (i64.const 0)))))""")
+        run([args.aot, wat, "--backend", "aarch64-macos", "--host", tmp / "macos.wasm", "-o", tmp / "macos"])
+        for backend, module, source in ((args.backend, "macos.wasm", wat), ("aarch64-macos", "host.wasm", plain)):
+            assert run([args.aot, source, "--backend", backend, "--host", tmp / module, "-o", out], expect=4
+                       ).stderr == FAIL + "unknown import in the --host module\n"
         assert "--host module" in run([args.aot, plain, "--host", tmp / "absent", "-o", out], expect=1).stderr
         assert not out.exists()
     print(f"{args.backend} host module checks passed")
