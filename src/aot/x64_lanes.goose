@@ -16,9 +16,16 @@ fn x64_lane_body(m: wdec::Module&, bi: i64) -> bool {
     let end = start + m.bodies[bi].insns_len;
     var out = start;
     var ip = start;
+    // The local last set to a pair of i64 values. Code generation keeps such
+    // a pair in two general registers, so its lanes are stored from there.
+    var pair: i64 = -1;
     while ip < end {
         let ins = m.insns[ip];
         let op = ins.opcode;
+        if op == 0x21 || op == 0x22 {
+            if out > start && m.insns[out - 1].opcode == 0xFD1E { pair = ins.a as i64; }
+            else if pair == ins.a as i64 { pair = -1; }
+        } else if op >= 0x02 && op <= 0x11 { pair = -1; }
         if op == 0x29 && ip + 3 < end && m.insns[ip + 1].opcode == 0xFD12 && m.insns[ip + 2].opcode == 0x42
             && m.insns[ip + 2].u64_val == 0 && m.insns[ip + 3].opcode == 0xFD1E && m.insns[ip + 3].a == 1 {
             m.insns[out] = ins;
@@ -43,7 +50,8 @@ fn x64_lane_body(m: wdec::Module&, bi: i64) -> bool {
         }
         if ip + 1 < end {
             let next = m.insns[ip + 1].opcode;
-            let wide = op == 0xFD1D && next == 0x37 || op == 0xFD21 && next == 0x39;
+            let paired = out > start && m.insns[out - 1].opcode == 0x20 && m.insns[out - 1].a as i64 == pair;
+            let wide = op == 0xFD1D && next == 0x37 && !paired || op == 0xFD21 && next == 0x39;
             if wide || op == 0xFD1B && next == 0x36 || op == 0xFD1F && next == 0x38 {
                 var store = m.insns[ip + 1];
                 store.opcode = if wide { 0xFD5B } else { 0xFD5A };

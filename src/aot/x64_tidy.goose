@@ -32,20 +32,40 @@ fn tidy_pure_binary(op: u16) -> bool {
     return (op >= 0x46 && op <= 0x4F) || (op >= 0x51 && op <= 0x5A) || (op >= 0x6A && op <= 0x6C)
         || (op >= 0x71 && op <= 0x78) || (op >= 0x7C && op <= 0x7E) || (op >= 0x83 && op <= 0x8A) || op == 0xFD1E;
 }
-// Remove the producers of `count` operands from the end of `out`, or drop them.
-fn tidy_drop(out: wdec::Instruction[>..]&, floor: i64, loads: bool) {
-    var count = 1;
-    while count > 0 {
-        if out.len > floor {
-            let op = out[out.len - 1].opcode;
-            if tidy_pure_push(op) { let _ = out.pop(); count -= 1; continue; }
-            if op == 0x22 { out[out.len - 1].opcode = 0x21; count -= 1; continue; }
-            if tidy_pure_unary(op, loads) { let _ = out.pop(); continue; }
-            if tidy_pure_binary(op) { let _ = out.pop(); count += 1; continue; }
+// Remove the producers of the last operand from the end of `out`, or drop what
+// is left. `vector` tells whether the operand is a v128, which a drop has to
+// know because it takes two stack slots.
+fn tidy_drop(out: wdec::Instruction[>..]&, floor: i64, loads: bool, vector: bool) {
+    var count: i64 = 1;
+    // One bit for each operand still to remove, the top one lowest.
+    var vectors: u64 = if vector { 1 } else { 0 };
+    while count > 0 && count < 64 {
+        if out.len <= floor { break; }
+        let op = out[out.len - 1].opcode;
+        if tidy_pure_push(op) { let _ = out.pop(); count -= 1; vectors >>= 1; continue; }
+        if op == 0x22 { out[out.len - 1].opcode = 0x21; count -= 1; vectors >>= 1; continue; }
+        if tidy_pure_unary(op, loads) {
+            let _ = out.pop();
+            vectors = (vectors & ~(1 as u64)) | (if op == 0xFD1D { 1 } else { 0 });
+            continue;
+        }
+        if tidy_pure_binary(op) {
+            // Only i64x2.replace_lane takes a vector, below its scalar.
+            let _ = out.pop();
+            count += 1;
+            vectors = ((vectors >> 1) << 2) | (if op == 0xFD1E { 2 } else { 0 });
+            continue;
         }
         break;
     }
-    for _ in 0..count { out.push(wdec::Instruction { opcode: 0x1A, imm_kind: wdec::IMM_NONE, .. }); }
+    for k in 0..count {
+        out.push(wdec::Instruction { opcode: 0x1A, imm_kind: wdec::IMM_NONE, aux: ((vectors >> (k as u64)) & 1) as! u8, .. });
+    }
+}
+fn tidy_vector_local(m: const wdec::Module&, bi: i64, l: i64) -> bool {
+    let ty = m.subtypes[m.functions[bi]];
+    let kind = if l < ty.len1 { m.val_types[ty.start1 + l].kind } else { m.local_types[m.bodies[bi].locals_start + l - ty.len1].kind };
+    return kind == wtype::ValKind.V128;
 }
 fn tidy_negated(op: u16) -> u16 {
     // Integer comparisons come in complementary pairs, eq/ne first.
@@ -261,10 +281,10 @@ fn tidy_body(m: wdec::Module&, bi: i64, loads: bool, plan: u8[>..]&, dead: bool[
             continue;
         }
         if dead[ip - start] {
-            if op == 0x21 { tidy_drop(out, floor, loads); }
+            if op == 0x21 { tidy_drop(out, floor, loads, tidy_vector_local(m, bi, ins.a as i64)); }
             continue;
         }
-        if op == 0x1A { tidy_drop(out, floor, loads); continue; }
+        if op == 0x1A { tidy_drop(out, floor, loads, ins.aux == 1); continue; }
         if loads && op >= 0x28 && op <= 0x35 && ins.b == 0 && out.len >= floor + 3 && out[out.len - 1].opcode == 0x7C
             && out[out.len - 2].opcode == 0x42 && out[out.len - 2].u64_val < 0x1000000 && ins.u64_val < 0x1000000 {
             ins.u64_val += out[out.len - 2].u64_val;

@@ -4988,7 +4988,7 @@ fn compile_x64_emit_all(
         if allow_opt {
             var opt_m = wdec::Module {};
             let loads = a.trusted64 && m.memories.len == 1 && m.memories[0].index_type == wtype::IndexType.I64;
-            if x64_optimize_module(m, opt_m, cdylib, small, !cdylib && !small, loads) {
+            if x64_optimize_module(m, opt_m, cdylib, small, !cdylib && !small, loads, cdylib && !small) {
                 ran_opt = true;
                 let ei = compile_x64_emit_opt_bodies(a, opt_m, cdylib, library, pgo, spectre, debug_info,
                     func_lbls, stack_trap, traps, allocation, roles, vectors, segments, slots, fields, grow_guards, host_tail, dispatch);

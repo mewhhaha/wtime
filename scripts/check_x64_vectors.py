@@ -72,6 +72,17 @@ class Program:
             return f"(local.get $v{r.randrange(14)})"
         return self.constant()
 
+    def block(self, depth):
+        """A vector that a block, an if or a select returns."""
+        r = self.random
+        form = r.randrange(3)
+        test = f"(i32.and {self.scalar(0)} (i32.const {1 << r.randrange(8)}))"
+        if form == 0:
+            return f"(select {self.vector(depth)} {self.vector(depth)} {test})"
+        if form == 1:
+            return f"(if (result v128) {test} (then {self.vector(depth)}) (else {self.vector(depth)}))"
+        return f"(block (result v128) (drop (br_if 0 {self.vector(depth)} {test})) {self.vector(depth)})"
+
     def scalar(self, depth):
         """An i32 or i64 taken from a vector or a local."""
         r = self.random
@@ -106,6 +117,8 @@ class Program:
         if depth == 0 or form < .12:
             return self.leaf()
         depth -= 1
+        if form < .16:
+            return self.block(depth)
         if form < .45:
             a = self.vector(depth)
             b = a if r.random() < .15 else self.vector(depth)
@@ -150,6 +163,19 @@ class Program:
         r = self.random
         form = r.random()
         target = f"$v{r.randrange(14)}"
+        if form < .05:
+            return f"(drop {self.pick(self.vector(2), self.scalar(2), self.block(2))})"
+        if form < .10:
+            # Nothing reads $dead. The sum lies below it on the stack.
+            return (f"(local.set $p (i32.add (local.get $p) (block (result i32) (i32.xor (local.get $i) (i32.const 5))"
+                    f" (local.set $dead {self.block(1)}) (i32.add {self.scalar(1)}))))")
+        if form < .15:
+            op = r.choice("add sub mul min max".split())
+            value = self.pick("(f64.convert_i32_u (local.get $i))", f"(f64.promote_f32 (f32.convert_i32_s {self.scalar(1)}))",
+                              f"(f64.const {r.randrange(-9, 9)}.5)")
+            return f"(local.set $f (f64.{op} (local.get $f) {value}))"
+        if form < .18:
+            return f"(local.set {target} (call $f64x2 (f64x2.splat (local.get $f))))"
         if form < .62:
             return f"(local.set {target} {self.vector(3)})"
         if form < .70:
@@ -172,7 +198,7 @@ class Program:
         body = "\n      ".join(self.statement() for _ in range(r.randrange(4, 24)))
         start = "\n    ".join(f"(local.set $v{i} (v128.load offset={i * 16 + 8} ({self.index}.const 0)))" for i in range(14))
         end = "\n    ".join(f"(v128.store offset={i * 16 + 32768} ({self.index}.const 0) (local.get $v{i}))" for i in range(14))
-        return f"""(func (export "{name}") (param $p i32) (local $i i32) (local $q {self.index})
+        return f"""(func (export "{name}") (param $p i32) (local $i i32) (local $q {self.index}) (local $f f64) (local $dead v128)
     (local {" ".join(f"$v{i} v128) (local" for i in range(13))} $v13 v128)
     (local.set $q ({self.index}.const {r.randrange(4096)}))
     {start}
@@ -181,8 +207,10 @@ class Program:
       (br_if $again (i32.lt_u (local.tee $i (i32.add (local.get $i) (i32.const 1))) (i32.const {r.randrange(1, 40)}))))
     {end})"""
 
-    def module(self, functions):
+    def module(self, functions, large):
         kind = "i64 " if self.wide else ""
+        # Libraries over 64 KiB with at least 16 functions are compiled in parallel.
+        padding = f'(data ({self.index}.const 0) "{"x" * 40000}")' * 2 + "(func)" * 16 if large else ""
         return f"""(module (memory (export "memory") {kind}1 1)
   (func $f32x4 (param v128) (result v128)
     (v128.and (local.get 0) (f32x4.eq (local.get 0) (local.get 0))))
@@ -201,7 +229,7 @@ class Program:
         (i64.shr_u (local.get $h) (i64.const 29))) (i64.load (local.get $i))))
       (br_if $again ({self.index}.lt_u (local.tee $i ({self.index}.add (local.get $i) ({self.index}.const 8))) ({self.index}.const 65536))))
     (local.get $h))
-  """ + "\n  ".join(self.function(f"f{i}") for i in range(functions)) + ")"
+  """ + "\n  ".join(self.function(f"f{i}") for i in range(functions)) + padding + ")"
 
 
 def results(api, functions, seed):
@@ -235,10 +263,11 @@ def main():
             targets.append("x86-64-v4")
     variants = [["--target-cpu", cpu, *extra] for cpu in targets for extra in ([], ["--guard-pages"])]
     variants.append(["--target-cpu", targets[-1], "--baseline"])
+    variants.append(["--target-cpu", targets[-1], "--spectre-mitigations"])
     traps = 0
     for seed in range(args.seed, args.seed + args.modules):
         wide = seed % 3 == 2
-        source = Program(seed, wide, True).module(args.functions)
+        source = Program(seed, wide, True).module(args.functions, seed % 4 == 1)
         with tempfile.TemporaryDirectory() as folder:
             tmp = Path(folder)
             expected = results(compile_numeric(args.aot, tmp, "reference", source), args.functions, seed)
