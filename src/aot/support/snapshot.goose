@@ -486,10 +486,24 @@ let LANES_FD: i64 = 100; // where the fork table has the descriptor of the share
 
 fn region_word(region: i64, word: i64) -> i64 { return buffer_get(store_address(guest_region_meta()) + region * 32 + word * 8); }
 
-fn region_stride() -> i64 { return region_word(1, 2) - region_word(0, 2); }
+// The first region can start below its place, so that it is at a low address.
+fn region_stride() -> i64 {
+    let last = guest_region_count() - 1;
+    return region_word(last, 2) - region_word(last - 1, 2);
+}
 
 // Half of a region without what goosew leaves free at its end.
 fn region_half() -> i64 { return region_stride() / 2 - LANE_TABLE; }
+
+// Where the lanes of a region start. Elements there have an index below 2^32,
+// because programs store indexes in 32 bits.
+fn lane_middle(region: i64) -> i64 { return buffer_get(lane_table() + 8 + (guest_region_count() + region) * 8); }
+
+fn lane_middle_for(element: i64) -> i64 {
+    let half = region_half();
+    let limit = (element << 31) - LANE_TABLE;
+    return if limit < half { limit } else { half };
+}
 
 fn lane_table() -> i64 { return store_address(region_word(guest_region_count() - 1, 2) + region_half() * 2 - LANE_TABLE); }
 
@@ -503,12 +517,12 @@ fn lane_count() -> i64 {
 fn lane_header(region: i64) -> i64 { return lane_table() + 8 + region * 8; }
 
 fn lane_end(region: i64, lane: i64) -> i64 {
-    return lane_table() + 8 + (guest_region_count() + region * lane_count() + lane) * 8;
+    return lane_table() + 8 + (guest_region_count() * 2 + region * lane_count() + lane) * 8;
 }
 
-fn lane_size() -> i64 { return (region_half() - LANE_TABLE) / lane_count() & -PAGE; }
+fn lane_size(region: i64) -> i64 { return (lane_middle(region) - LANE_TABLE) / lane_count() & -PAGE; }
 
-fn lane_start(region: i64, lane: i64) -> i64 { return region_word(region, 2) + region_half() + lane * lane_size(); }
+fn lane_start(region: i64, lane: i64) -> i64 { return region_word(region, 2) + lane_middle(region) + lane * lane_size(region); }
 
 // Prepares lanes for children that are made later. Returns 0 if the program has
 // no regions of at least 256 MiB, had lanes before, or may not fork.
@@ -516,7 +530,7 @@ export fn wt_lanes_open(count: i64) -> i32 {
     let meta = guest_region_meta();
     let regions = guest_region_count();
     if buffer_get(fork_state()) == 0 || meta < 0 || regions < 2 || count < 1 || count > MAX_LANES || lane_count() > 0 ||
-        8 + regions * (count + 1) * 8 > LANE_TABLE || regions > MAX_RUNS / 4 { return 0; }
+        8 + regions * (count + 2) * 8 > LANE_TABLE || regions > MAX_RUNS / 4 { return 0; }
     let entries = store_address(meta);
     let stride = region_stride();
     if stride < 1 << 28 { return 0; }
@@ -538,7 +552,7 @@ export fn wt_lanes_open(count: i64) -> i32 {
             let region = (entry - meta) / 32;
             let length = buffer_get(store_address(at - 8));
             let used = region_word(region, 0) - region_word(region, 2);
-            if buffer_get(store_address(at - 16)) == region_word(region, 2) && used < region_half() && length > 0 && used >= length && used % length == 0 &&
+            if buffer_get(store_address(at - 16)) == region_word(region, 2) && length > 0 && used >= length && used % length == 0 && used < lane_middle_for(used / length) &&
                 buffer_get(headers + region * 8) == 0 {
                 buffer_set(headers + region * 8, at - 16);
             }
@@ -546,7 +560,7 @@ export fn wt_lanes_open(count: i64) -> i32 {
         at += 8;
     }
     let fd = sys_memfd("lanes\0", 1); // MFD_CLOEXEC
-    let size = first + regions * stride;
+    let size = region_word(regions - 1, 2) + stride;
     if fd < 0 || sys_truncate(fd, size) != 0 {
         if fd >= 0 { let _ = sys_close(fd); }
         let _ = free_buffer(headers, regions * 8);
@@ -557,11 +571,17 @@ export fn wt_lanes_open(count: i64) -> i32 {
         guest_resize(size);
         buffer_set(guest_pages(), size >> 16);
     }
-    let half = region_half();
+    let middles = alloc_buffer(regions * 8);
+    if middles <= 0 { host_fail(); }
     for i in regions {
+        var half = region_half();
+        let header = buffer_get(headers + i * 8);
+        if header != 0 { half = lane_middle_for((region_word(i, 0) - region_word(i, 2)) / buffer_get(store_address(header + 8))); }
+        buffer_set(middles + i * 8, half);
         let middle = region_word(i, 2) + half;
         buffer_set(entries + i * 32 + 8, middle);
-        if sys_map(store_address(middle), half, 3, 0x4011, fd, middle) != store_address(middle) {
+        let shared = if i == regions - 1 { region_half() * 2 - half } else { half }; // with the table
+        if sys_map(store_address(middle), shared, 3, 0x4011, fd, middle) != store_address(middle) {
             host_fail(); // MAP_SHARED | MAP_FIXED | MAP_NORESERVE
         }
         // A program that needs lanes makes large arrays. Huge pages for what only
@@ -571,7 +591,11 @@ export fn wt_lanes_open(count: i64) -> i32 {
         if large < end { let _ = sys_madvise(large, end - large, 14); } // MADV_HUGEPAGE
     }
     buffer_set(lane_table(), count);
-    for i in regions { buffer_set(lane_header(i), buffer_get(headers + i * 8)); }
+    for i in regions {
+        buffer_set(lane_header(i), buffer_get(headers + i * 8));
+        buffer_set(lane_header(regions + i), buffer_get(middles + i * 8));
+    }
+    let _ = free_buffer(middles, regions * 8);
     let _ = free_buffer(headers, regions * 8);
     buffer_set(child_entry(LANES_FD), fd);
     return 1;
@@ -591,7 +615,7 @@ export fn wt_lanes_enter(lane: i64) -> i32 {
         let start = lane_start(i, lane);
         let length = (start - base + element - 1) / element;
         buffer_set(header + 8, length);
-        buffer_set(entry + 8, start + lane_size());
+        buffer_set(entry + 8, start + lane_size(i));
         buffer_set(entry, base + length * element);
         buffer_set(entry + 24, base + length * element);
     }
@@ -602,7 +626,7 @@ export fn wt_lanes_enter(lane: i64) -> i32 {
 fn lane_used(region: i64, lane: i64) -> i64 {
     let start = lane_start(region, lane);
     let end = buffer_get(lane_end(region, lane));
-    return if end > start && end <= start + lane_size() && buffer_get(lane_header(region)) != 0 { end } else { start };
+    return if end > start && end <= start + lane_size(region) && buffer_get(lane_header(region)) != 0 { end } else { start };
 }
 
 // In a child: makes what it appended so far part of the images and the memory
@@ -630,7 +654,7 @@ export fn wt_lanes_close() -> i32 {
             if used > lane_start(i, lane) { end = used; }
         }
         let start = lane_start(i, 0);
-        if i == regions - 1 { end = start + region_half(); }
+        if i == regions - 1 { end = region_word(i, 2) + region_half() * 2; }
         end = (end + PAGE - 1) & -PAGE;
         // MAP_PRIVATE | MAP_FIXED | MAP_NORESERVE
         if end > start && sys_map(store_address(start), end - start, 3, 0x4012, fd, start) != store_address(start) { host_fail(); }
