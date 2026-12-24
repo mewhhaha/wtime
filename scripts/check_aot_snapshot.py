@@ -206,7 +206,7 @@ def main():
 
         # Children append to an array in lanes of their own, and the parent reads that in place, during and after the
         # sharing and from an image. The memory looks like goosew's: two arrays whose headers are at 1024 and whose
-        # regions the table at 4096 describes. Neither the parent nor a child sees where the other writes otherwise.
+        # regions the table at 4096 describes. The children save often, and enough for huge pages. Neither the parent nor a child sees where the other writes otherwise.
         size = 1 << 28
         regions = b"".join(n.to_bytes(8, "little") for i in (1, 2) for n in (i * size, (i + 1) * size, i * size, 0))
         headers = b"".join(n.to_bytes(8, "little") for i in (0, 1) for n in ((i + 1) * size, 0, 4096 + i * 32))
@@ -250,7 +250,8 @@ def main():
               i64.const 800 i64.const 77 i64.store            ;; not in an array: only this process sees it
               loop $more
                 i64.const 1 local.get $lane i64.const 1000000 i64.mul local.get $i i64.add call $push
-                local.get $i i64.const 1 i64.add local.tee $i i64.const 5000 i64.lt_u br_if $more
+                local.get $i i64.const 4095 i64.and i64.eqz if local.get $lane call $save drop end
+                local.get $i i64.const 1 i64.add local.tee $i i64.const 400000 i64.lt_u br_if $more
               end
               local.get $lane call $save drop
               i64.const 0 i64.const 600 i64.const 8 call $send drop
@@ -259,7 +260,7 @@ def main():
             local.get $handle)
           (func $show (param $at i64)
             i64.const 1 local.get $at i64.load call $element i64.load call $print
-            i64.const 1 local.get $at i64.load i64.const 4999 i64.add call $element i64.load call $print)
+            i64.const 1 local.get $at i64.load i64.const 399999 i64.add call $element i64.load call $print)
           (func $all
             i64.const 700 call $show i64.const 708 call $show
             i64.const 1 i64.const 1 call $element i64.load call $print
@@ -286,10 +287,10 @@ def main():
             i64.const 16 i64.const 5 call $snapshot call $flag))""".replace("HEADERS", text(headers)).replace("REGIONS", text(regions)))
         subprocess.run([args.wat2wasm, "--enable-memory64", wat, "-o", wasm], check=True)
         subprocess.run([aot, wasm, "--backend", "x64", "-o", program], check=True)
-        shared = ["4999", "1000000", "1004999", "5", "2", "0"]
+        shared = ["399999", "1000000", "1399999", "5", "2", "0"]
         check(run(program, "--allow-fork", "--allow-files", tmp),
               ["0", "1", "0", "1", "1", "1", "0", *shared, "0", "0", "1", "9", *shared, "1"])
-        assert image.stat().st_size < program.stat().st_size + 300_000, "the image has memory that nothing used"
+        assert image.stat().st_size < program.stat().st_size + 2 * 400_000 * 8 + 300_000, "the image has memory that nothing used"
         for flags in [], ["--allow-fork"]:
             check(run(image, *flags), ["9", *shared, "0"])
 

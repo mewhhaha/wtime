@@ -433,7 +433,7 @@ in the lower half. An element has the same index in every process.
 | --- | --- |
 | `wt_lanes_open(count) -> i32` | Before the forks: prepare 1 to 32 lanes. 1 on success, 0 without `--allow-fork`, for another layout, or when the program had lanes before. |
 | `wt_lanes_enter(lane) -> i32` | In a child: append to all arrays in this lane from now on. Their lengths jump. Give each child another lane. |
-| `wt_lanes_save(lane) -> i32` | In a child: keep what it appended so far. It costs a few microseconds. |
+| `wt_lanes_save(lane) -> i32` | In a child: keep what it appended so far. It costs a few microseconds. When a lane has grown by about 2 MiB, it also asks for a huge page for what comes next, which needs Linux 6.1. |
 | `wt_lanes_close() -> i32` | In the parent, when no child writes any more: make what was saved private memory. |
 
 - A child's writes to elements from before the fork, and to anything that is not
