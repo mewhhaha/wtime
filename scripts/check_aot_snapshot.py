@@ -204,6 +204,122 @@ def main():
             assert time.monotonic() < deadline, "the detached child did not finish"
             time.sleep(0.01)
 
+        # Children append to an array in lanes of their own, and the parent reads that in place, during and after the
+        # sharing and from an image. The memory looks like goosew's: two arrays whose headers are at 1024 and whose
+        # regions the table at 4096 describes. Neither the parent nor a child sees where the other writes otherwise.
+        size = 1 << 28
+        regions = b"".join(n.to_bytes(8, "little") for i in (1, 2) for n in (i * size, (i + 1) * size, i * size, 0))
+        headers = b"".join(n.to_bytes(8, "little") for i in (0, 1) for n in ((i + 1) * size, 0, 4096 + i * 32))
+        text = lambda data: "".join(f"\\{byte:02x}" for byte in data)
+        wat.write_text("""(module
+          (import "env" "wt_snapshot" (func $snapshot (param i64 i64) (result i32)))
+          (import "env" "wt_fork" (func $fork (result i64)))
+          (import "env" "wt_fork_send" (func $send (param i64 i64 i64) (result i32)))
+          (import "env" "wt_fork_receive" (func $receive (param i64 i64 i64) (result i32)))
+          (import "env" "wt_fork_poll" (func $poll (param i64) (result i64)))
+          (import "env" "wt_fork_wait" (func $wait (param i64) (result i64)))
+          (import "env" "wt_lanes_open" (func $open (param i64) (result i32)))
+          (import "env" "wt_lanes_enter" (func $enter (param i64) (result i32)))
+          (import "env" "wt_lanes_save" (func $save (param i64) (result i32)))
+          (import "env" "wt_lanes_close" (func $close (result i32)))
+          (import "goose" "print_i64" (func $digits (param i64)))
+          (import "goose" "write" (func $write (param i64 i64)))
+          (memory i64 12289)
+          (data (i64.const 16) "image\\n")
+          (data (i64.const 1024) "HEADERS")
+          (data (i64.const 4096) "REGIONS")
+          (global (export "goose.region_meta") i64 (i64.const 4096))
+          (global (export "goose.region_count") i64 (i64.const 2))
+          (func $print (param i64) local.get 0 call $digits i64.const 21 i64.const 1 call $write)
+          (func $flag (param i32) local.get 0 i64.extend_i32_u call $print)
+          (func $push (param $array i64) (param $value i64)
+            (local $header i64) (local $entry i64)
+            i64.const 1024 local.get $array i64.const 24 i64.mul i64.add local.set $header
+            local.get $header i64.load offset=16 local.set $entry
+            local.get $entry i64.load local.get $value i64.store
+            local.get $entry local.get $entry i64.load i64.const 8 i64.add i64.store
+            local.get $entry local.get $entry i64.load i64.store offset=24
+            local.get $header local.get $header i64.load offset=8 i64.const 1 i64.add i64.store offset=8)
+          (func $element (param $array i64) (param $index i64) (result i64)
+            i64.const 1024 local.get $array i64.const 24 i64.mul i64.add i64.load
+            local.get $index i64.const 8 i64.mul i64.add)
+          (func $child (param $lane i64) (result i64) (local $handle i64) (local $i i64)
+            call $fork local.tee $handle i64.eqz if
+              local.get $lane call $enter drop
+              i64.const 600 i64.const 1056 i64.load i64.store ;; the length of the second array
+              i64.const 800 i64.const 77 i64.store            ;; not in an array: only this process sees it
+              loop $more
+                i64.const 1 local.get $lane i64.const 1000000 i64.mul local.get $i i64.add call $push
+                local.get $i i64.const 1 i64.add local.tee $i i64.const 5000 i64.lt_u br_if $more
+              end
+              local.get $lane call $save drop
+              i64.const 0 i64.const 600 i64.const 8 call $send drop
+              i64.const 0 i64.const 0 i64.const 1 call $receive drop
+            end
+            local.get $handle)
+          (func $show (param $at i64)
+            i64.const 1 local.get $at i64.load call $element i64.load call $print
+            i64.const 1 local.get $at i64.load i64.const 4999 i64.add call $element i64.load call $print)
+          (func $all
+            i64.const 700 call $show i64.const 708 call $show
+            i64.const 1 i64.const 1 call $element i64.load call $print
+            i64.const 1056 i64.load call $print i64.const 800 i64.load call $print)
+          (func (export "goose.reserve") (param i64 i64) (result i64) i64.const 512)
+          (func (export "wt_resume") call $all i64.const 2 call $open call $flag)
+          (func (export "_start") (local $a i64) (local $b i64)
+            i64.const 0 i64.const 3 call $push i64.const 1 i64.const 4 call $push
+            i64.const 0 call $poll call $print
+            i64.const 2 call $open call $flag
+            i64.const 0 call $enter call $flag
+            i64.const 0 call $child local.tee $a i64.eqz if return end
+            i64.const 1 call $child local.tee $b i64.eqz if return end
+            i64.const 1 i64.const 5 call $push
+            local.get $b i64.const 0 i64.const 8 call $receive call $flag i64.const 708 i64.const 512 i64.load i64.store
+            i64.const -1 call $poll local.get $a i64.eq call $flag
+            local.get $a i64.const 0 i64.const 8 call $receive call $flag i64.const 700 i64.const 512 i64.load i64.store
+            call $all
+            local.get $a i64.const 16 i64.const 1 call $send drop local.get $a call $wait call $print
+            local.get $b i64.const 16 i64.const 1 call $send drop local.get $b call $wait call $print
+            call $close call $flag
+            i64.const 1 i64.const 700 i64.load call $element i64.const 9 i64.store
+            call $all
+            i64.const 16 i64.const 5 call $snapshot call $flag))""".replace("HEADERS", text(headers)).replace("REGIONS", text(regions)))
+        subprocess.run([args.wat2wasm, "--enable-memory64", wat, "-o", wasm], check=True)
+        subprocess.run([aot, wasm, "--backend", "x64", "-o", program], check=True)
+        shared = ["4999", "1000000", "1004999", "5", "2", "0"]
+        check(run(program, "--allow-fork", "--allow-files", tmp),
+              ["0", "1", "0", "1", "1", "1", "0", *shared, "0", "0", "1", "9", *shared, "1"])
+        assert image.stat().st_size < program.stat().st_size + 300_000, "the image has memory that nothing used"
+        for flags in [], ["--allow-fork"]:
+            check(run(image, *flags), ["9", *shared, "0"])
+
+        # A grant for the root directory reaches everything through links, and asks the kernel about a path at once. Any
+        # other grant ends at its directory.
+        (tmp / "inside").mkdir()
+        (tmp / "inside/link").symlink_to(tmp / "input")
+        (tmp / "inside/gone").symlink_to(tmp / "nothing")
+        link, gone = str(tmp / "inside/link"), str(tmp / "inside/gone")
+        wat.write_text(f"""(module
+          (import "env" "gs_os_file_exists" (func $exists (param i64 i64) (result i32)))
+          (import "env" "gs_os_read_file" (func $read (param i64 i64 i64) (result i32)))
+          (import "goose" "print_i64" (func $digits (param i64)))
+          (import "goose" "write" (func $write (param i64 i64)))
+          (memory i64 1)
+          (data (i64.const 0) "\\n")
+          (data (i64.const 1024) "{link}")
+          (data (i64.const 2048) "{gone}")
+          (func $flag (param i32) local.get 0 i64.extend_i32_u call $digits i64.const 0 i64.const 1 call $write)
+          (func (export "goose.reserve") (param i64 i64) (result i64) i64.const 4096)
+          (func (export "_start")
+            i64.const 1024 i64.const {len(link)} call $exists call $flag
+            i64.const 1024 i64.const {len(link)} i64.const 0 call $read call $flag
+            i64.const 4096 i32.load8_u call $flag
+            i64.const 2048 i64.const {len(gone)} call $exists call $flag))""")
+        subprocess.run([args.wat2wasm, "--enable-memory64", wat, "-o", wasm], check=True)
+        subprocess.run([aot, wasm, "--backend", "x64", "-o", program], check=True)
+        check(run(program, "--allow-files", "/"), ["1", "1", "120", "0"])
+        check(run(program, "--allow-files", tmp / "inside"), ["0", "0", "0", "0"])
+
         # An image that is too large, or that cannot replace the old one, leaves that one alone.
         wat.write_text(WAT)
         subprocess.run([args.wat2wasm, "--enable-memory64", wat, "-o", wasm], check=True)
@@ -221,7 +337,7 @@ def main():
         for backend, message in ("x64", "wt_resume"), ("aarch64", "wt_snapshot"):
             out = subprocess.run([aot, wasm, "--backend", backend, "-o", tmp / "none"], capture_output=True, text=True)
             assert out.returncode and message in out.stdout + out.stderr, (backend, out)
-    print("Matched images, copy-on-write restarts, forked workers and file identities")
+    print("Matched images, copy-on-write restarts, forked workers, shared lanes and file identities")
 
 
 if __name__ == "__main__":

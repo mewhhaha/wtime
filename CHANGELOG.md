@@ -12,12 +12,15 @@ All notable changes to `wtime` are documented in this file.
   [the options](docs/development.md#options-for-large-trusted-programs).
 - Standalone x64 programs can write an executable that starts from their
   current memory (`wt_snapshot`), fork workers with `--allow-fork` (`wt_fork`
-  and its message calls), let one finish after its parent (`wt_fork_detach`), read file identities (`wt_stat`) and ask whether a
-  standard stream is a terminal (`gs_os_is_terminal`).
+  and its message calls), let one finish after its parent (`wt_fork_detach`), wait for any of them (`wt_fork_poll`), share
+  the arrays that they fill (`wt_lanes_open`), read file identities (`wt_stat`) and ask whether a standard stream is a
+  terminal (`gs_os_is_terminal`).
 - `--native-stack-mib N` gives a standalone x64 program a larger stack.
 
 ### Changed
 
+- With a grant for the root directory, standalone x64 programs also follow
+  absolute symbolic links, and ask for the kind of a path with one system call.
 - Clean up inlined blocks, dead writes and trap branches before x64 code
   generation, and reuse repeated address computations and loads.
 - Standalone x64 programs with a grant for a root directory open files with

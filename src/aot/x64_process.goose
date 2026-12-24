@@ -20,7 +20,8 @@ let SAVED_BASE: i32 = 280;
 fn x64_only_import(name: const u8[:]) -> bool {
     return name == "wt_snapshot" || name == "wt_stat" || name == "gs_os_is_terminal" ||
         name == "wt_fork" || name == "wt_fork_send" || name == "wt_fork_receive" || name == "wt_fork_wait" ||
-        name == "wt_fork_detach";
+        name == "wt_fork_detach" || name == "wt_fork_poll" || name == "wt_lanes_open" || name == "wt_lanes_enter" || name == "wt_lanes_save" ||
+        name == "wt_lanes_close";
 }
 
 fn process_import(name: const u8[:]) -> bool {
@@ -559,6 +560,10 @@ fn snapshot_primitive(a: X64Asm&, name: const u8[:], standalone: bool) -> bool {
     }
     else if name == "sys_map" { process_syscall(a, 9, 6, 0); }
     else if name == "sys_sendfile" { process_syscall(a, 40, 4, 0); }
+    else if name == "sys_madvise" { process_syscall(a, 28, 3, 0); }
+    else if name == "sys_poll_children" { process_syscall(a, 7, 3, 1); }
+    else if name == "sys_memfd" { process_syscall(a, 319, 2, 1); }
+    else if name == "sys_truncate" { process_syscall(a, 77, 2, 0); }
     else if name == "sys_preadv" { process_syscall(a, 295, 4, 2); }
     else if name == "sys_dup3" { process_syscall(a, 292, 3, 0); }
     else { return false; }
@@ -689,6 +694,7 @@ fn process_primitive(a: X64Asm&, name: const u8[:], reserve: i64, wide: bool, fa
     else if name == "sys_geteuid" { process_syscall(a, 107, 0, 0); }
     else if name == "tool_mkdir" && a.platform_call >= 0 { process_syscall(a, 0x10001, 1, 1); }
     else if name == "tool_message" && a.platform_call >= 0 { process_syscall(a, 0x10000, 3, 2); }
+    else if name == "sys_fstatat" { process_syscall(a, 262, 4, 6); }
     else if name == "sys_fstat" { process_syscall(a, 5, 2, 2); }
     else if name == "sys_fsync" { process_syscall(a, 74, 1, 0); }
     else if name == "sys_getdents" { process_syscall(a, 217, 3, 2); }

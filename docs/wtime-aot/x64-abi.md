@@ -413,6 +413,26 @@ ends, unless the child called `wt_fork_detach`. `--output-limit` counts for each
 | `wt_fork_receive(handle, out, size) -> i32` | Append exactly `size` bytes to a Goose array. 0 when the other side ended first. |
 | `wt_fork_wait(handle) -> i64` | Wait for a child. Returns its exit code, or 256 plus the signal that ended it, and frees the handle. |
 | `wt_fork_detach() -> i32` | In a child: go on when the parent ends, with `/dev/null` as standard output and error. 1 on success. The parent can still wait for it. |
+| `wt_fork_poll(milliseconds) -> i64` | The handle of a child that sent something or ended, or 0 when there was none for that long. A negative time has no end. |
+
+Children can also append to the program's growable arrays where the parent reads
+them in place. This needs goosew's sparse memory64 layout with regions of at
+least 256 MiB and an import of `wt_snapshot`. The upper half of each region is
+then shared memory, divided into one lane for each child, and the parent goes on
+in the lower half. An element has the same index in every process.
+
+| Import | Meaning |
+| --- | --- |
+| `wt_lanes_open(count) -> i32` | Before the forks: prepare 1 to 32 lanes. 1 on success, 0 without `--allow-fork`, for another layout, or when the program had lanes before. |
+| `wt_lanes_enter(lane) -> i32` | In a child: append to all arrays in this lane from now on. Their lengths jump. Give each child another lane. |
+| `wt_lanes_save(lane) -> i32` | In a child: keep what it appended so far. It costs a few microseconds. |
+| `wt_lanes_close() -> i32` | In the parent, when no child writes any more: make what was saved private memory. |
+
+- A child's writes to elements from before the fork, and to anything that is not
+  an array in static data, stay its own.
+- The lengths that the parent has do not cover the lanes, so indexing them needs
+  `--unsafe-no-index-checks` in goosew.
+- An image includes what the lanes had when they were closed.
 
 `wt_stat(path, out) -> i32` stores six `i64` values for a path below a file
 grant: mode, size, modification time and change time in nanoseconds, inode

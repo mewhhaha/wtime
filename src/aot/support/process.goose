@@ -207,10 +207,11 @@ fn root_grant() -> i64 {
 // Static data is not cleared for each call, unlike a local array.
 var QUICK: u8[4096] = [0; 4096];
 
-// Opens an absolute path below a granted root directory in one call. Returns
-// -2 when the general case has to decide: normalize() accepts or refuses the
-// path by other rules, or no root is granted.
-fn open_quick(ptr: i64, len: i64, flags: i64, mode: i64) -> i64 {
+// Puts an absolute path into QUICK as a name in a granted root directory, and
+// returns the descriptor of that. Returns -2 when the general case has to
+// decide: normalize() accepts or refuses the path by other rules, or no root is
+// granted.
+fn quick_name(ptr: i64, len: i64) -> i64 {
     if len < 2 || len >= QUICK.len { return -2; }
     let root = root_grant();
     if root < 0 { return -2; }
@@ -226,7 +227,15 @@ fn open_quick(ptr: i64, len: i64, flags: i64, mode: i64) -> i64 {
         before = c;
     }
     QUICK[len - 1] = 0;
-    var how: i64[3] = [flags, mode, 8]; // RESOLVE_BENEATH
+    return root;
+}
+
+// Opens a path below a granted root directory in one call, or returns -2.
+fn open_quick(ptr: i64, len: i64, flags: i64, mode: i64) -> i64 {
+    let root = quick_name(ptr, len);
+    if root < 0 { return -2; }
+    // RESOLVE_IN_ROOT: an absolute link stays below this grant.
+    var how: i64[3] = [flags, mode, 16];
     for _ in 8 {
         let opened = sys_openat2(root, QUICK, how, 24);
         if opened >= 0 { return opened; }
