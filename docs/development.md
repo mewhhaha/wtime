@@ -946,24 +946,6 @@ uses an inherited anonymous regular file at EOF as the input, as in
 `scriptw precompile`. The launcher reopens the descriptor for each invocation
 and caps the read at the checked module size.
 
-For the linked Scriptw path, use a trusted stock Scriptw release executable and a checkout
-containing the revision in its `compiler-identity` output.
-
-The [test adapter](../tests/fixtures/scriptw/compiler.patch.in) builds a private archive
-of Scriptw and leaves the checkout and installed binaries untouched. Scriptw provides the
-JS frontend, linker and host imports. At the two module compilation sites, the adapter
-loads fresh native x64 images built by the Goose Store compiler. Its version string includes
-both compiler identities. The driver requires both ELF files, both load confirmations,
-a successful exit and identical output. Use `--extra /path/to/trusted.js` for additional
-deterministic programs. The test compiler reserves 1,048,576 virtual Wasm pages so the
-large linked runtime fits the Goose data region.
-
-On Scriptw `feba3add9`, the [mixed-feature test](../tests/fixtures/scriptw/linked.js)
-returned `92|1267650600228229401496703205418|1,234,567`. Separate array and mixed-feature
-programs returned `6820` and `torture completed`. The direct Scriptw WASI emitter can
-still reject programs that need `scriptw_host.number_pow` before passing any Wasm to wtime.
-This adapter does not change Scriptw's installed compiler or test all dynamically compiled code.
-
 #### Runner command line
 
 The runner reserves only `serve`, `compile` and `compose` as subcommands. To run a module, pass its path directly. The Goose inspection commands moved to [wtime-component](../src/wtime_component.goose). All 18 initial comparisons for files named `run`, `check` or `inspect` differed on the previous runner. All 24 now match, including missing files, literal `--` and `--version` in guest arguments.

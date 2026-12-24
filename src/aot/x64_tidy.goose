@@ -351,7 +351,6 @@ fn tidy_take(t: TidyValues&) -> TidyEntry {
     return t.stack.pop();
 }
 fn tidy_value_of(t: TidyValues&, e: TidyEntry) -> i64 { return if e.value >= 0 { e.value } else { tidy_fresh(t) }; }
-fn tidy_weight(t: const TidyValues&, value: i64) -> i64 { return if value >= 0 { t.values[value].weight } else { 0 }; }
 fn tidy_forget_writes(t: TidyValues&, from: i64) {
     for k in from..t.writes.len { t.locals[t.writes[k]] = tidy_fresh(t); }
 }

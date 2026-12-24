@@ -744,19 +744,6 @@ fn reg_bits_to_val(ty: RegNumericType, bits: u64) -> wtype::Value {
     return wtype::val_f64_bits(bits);
 }
 
-fn reg_bindings_for_fn(s: const Store&, inst_id: i64, f: const RegPreparedFn&) -> bool {
-    if inst_id < 0 || inst_id >= s.instances.len { return false; }
-    let inst = s.instances[inst_id];
-    for arg in f.memory {
-        if (arg.memory as i64) >= inst.mems_len { return false; }
-        let maddr = store_inst_mem(s, inst_id, arg.memory);
-        if (maddr as i64) >= s.mems.len { return false; }
-        let mem = s.mems[maddr];
-        if !reg_memory_eligible(mem.ty) || synchronized_access(mem) { return false; }
-    }
-    return true;
-}
-
 fn reg_bindings_admitted(s: const Store&, pm: const RegPreparedModule&, inst_id: i64, body: i64) -> bool {
     if inst_id < 0 || inst_id >= s.instances.len || body < 0 || body >= pm.slots.len || !pm.slots[body].present {
         return false;
@@ -823,33 +810,6 @@ fn reg_activate_fn(eng: const Engine&, m: ModuleHandle, f: const RegPreparedFn&,
     out.pc = 0;
     out.artifact_id = artifact_id;
     return true;
-}
-
-fn reg_materialize_fn(eng: const Engine&, m: ModuleHandle, f: const RegPreparedFn&,
-        act: const RegActivation&, locals_out: wtype::Value[>..]&, stack_out: wtype::Value[>..]&,
-        base: i64) -> wtype::Error {
-    if !act.active || !reg_prepared_fn_matches(eng, m, f, act.body) {
-        return wtype::err_trap(wtype::TrapCode.Other, "register materialization identity");
-    }
-    if act.pc < 0 || act.pc >= f.events.len {
-        return wtype::err_trap(wtype::TrapCode.Other, "register materialization identity");
-    }
-    let ev = f.events[act.pc];
-    for ty, i in f.locals {
-        if i >= act.slots.len || i >= locals_out.len {
-            return wtype::err_trap(wtype::TrapCode.Other, "register slot index");
-        }
-        locals_out[i] = reg_bits_to_val(ty, act.slots[i]);
-    }
-    stack_out.resize(base, wtype::Value {});
-    for idx in (ev.stack_start as i64)..(ev.stack_end as i64) {
-        let ss = f.stack_slots[idx];
-        if (ss.slot as i64) >= act.slots.len {
-            return wtype::err_trap(wtype::TrapCode.Other, "register slot index");
-        }
-        stack_out.push(reg_bits_to_val(ss.ty, act.slots[ss.slot]));
-    }
-    return wtype::err_ok();
 }
 
 enum RegStepKind {

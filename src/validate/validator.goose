@@ -107,16 +107,6 @@ fn pop_expect(m: const wdec::Module&, st: ValState&, expected: wtype::ValType) -
     return actual, wtype::err_ok();
 }
 
-fn pop_slice(m: const wdec::Module&, st: ValState&, types: const wtype::ValType[:]) -> wtype::Error {
-    var i = types.len - 1;
-    while i >= 0 {
-        let _, e = pop_expect(m, st, types[i]);
-        if !wtype::err_is_ok(e) { return e; }
-        i -= 1;
-    }
-    return wtype::err_ok();
-}
-
 fn pop_pool_types(m: const wdec::Module&, st: ValState&, start: i64, len: i64) -> wtype::Error {
     var i = len - 1;
     while i >= 0 {
