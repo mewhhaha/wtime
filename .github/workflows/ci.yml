@@ -132,6 +132,7 @@ jobs:
           python3 -B scripts/check_x64_sparse.py --bootstrap "$WTIME_AOT_BIN"
           python3 -B scripts/check_x64_loops.py --bootstrap "$WTIME_AOT_BIN"
           python3 -B scripts/check_x64_range_loops.py
+          python3 -B scripts/check_x64_straight.py
           python3 -B scripts/check_x64_vectors.py
           python3 -B scripts/check_x64_optimize.py
           python3 -B scripts/check_main_kernels.py --rounds 1

@@ -1013,6 +1013,15 @@ fn x64_alu_rm(a: X64Asm&, w64: bool, op: u8, dst: u8, base: u8, disp: i32) {
     x64_modrm_disp(a, dst, base, disp);
 }
 
+// dst = dst op the constant at ro_off
+fn x64_alu_rip(a: X64Asm&, w64: bool, op: u8, dst: u8, ro_off: i64) {
+    x64_rex(a, w64, dst, 0, 0);
+    a.code.push(op);
+    a.code.push(((dst & 7) << 3) | 5);
+    a.fixups.push(X64Fixup { pos: a.code.len, label: ro_off, kind: 2 });
+    a.code.append([0 as u8, 0 as u8, 0 as u8, 0 as u8]);
+}
+
 fn x64_cmovcc(a: X64Asm&, w64: bool, cc: u8, dst: u8, src: u8) {
     x64_rex(a, w64, dst, 0, src);
     a.code.push(0x0F);
