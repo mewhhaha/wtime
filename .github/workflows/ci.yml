@@ -13,7 +13,7 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  RELEASE_TAG: v0.18.49
+  RELEASE_TAG: v0.18.50
   GOOSEW_VERSION: v2026.6-23
   GOOSEW_SHA256: 53a0b3e3e104bd6852d681755c4246b6ef960a91c3e1cae66d7a8abcff6bf557
   PREV_WTIME_VERSION: v0.18.35
@@ -135,6 +135,7 @@ jobs:
           python3 -B scripts/check_x64_straight.py
           python3 -B scripts/check_x64_vectors.py
           python3 -B scripts/check_x64_optimize.py
+          python3 -B scripts/check_x64_operations.py
           python3 -B scripts/check_main_kernels.py --rounds 1
           python3 -B scripts/check_main_kernels.py --backend x64 --only ecs_parallel --jobs 2 --rounds 1
           python3 -B scripts/check_c_backend.py --aot build/wtime-aot --bootstrap "$WTIME_AOT_BIN"

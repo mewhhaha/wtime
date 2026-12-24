@@ -5,6 +5,7 @@ import types.types;
 import decode.module;
 import aot.x64_asm;
 import aot.x64_ssa;
+import aot.x64_ssa_simd;
 
 // Register allocation for x64_ssa.goose. ssa_lower chooses the machine
 // instructions and what each needs, and ssa_allocate assigns registers by a
@@ -16,9 +17,12 @@ import aot.x64_ssa;
 
 const SSA_VOLATILE: u32 = 0x887;      // RAX, RCX, RDX, RDI, R11
 const SSA_PRESERVED: u32 = 0x768;     // RBX, RBP, RSI, R8, R9, R10
-const SSA_KEPT: u32 = 0x28;           // what host functions preserve: RBX, RBP
-const SSA_PICK: u8[11] = [0, 1, 2, 7, 11, 3, 5, 6, 8, 9, 10];
-const SSA_RESULTS: u8[5] = [0, 2, 1, 7, 11];
+// A library has R13 and R14 as well, and its calls do not preserve RSI and R10.
+const SSA_LIBRARY_VOLATILE: u32 = 0xCC7;
+const SSA_LIBRARY_PRESERVED: u32 = 0x6328;
+const SSA_KEPT: u32 = 0x6028;         // what functions with a stack entry preserve: RBX, RBP, R13, R14
+const SSA_PICK: u8[13] = [0, 1, 2, 7, 6, 11, 10, 3, 5, 8, 9, 13, 14];
+const SSA_RESULTS: u8[7] = [0, 2, 1, 7, 11, 6, 10];
 const SSA_XMM_COUNT: i64 = 11;        // XMM11 to XMM15 are free for moves
 
 const LOC_XMM: i64 = 16;
@@ -73,13 +77,18 @@ struct SsaMove {
 fn ssa_operands(s: const Ssa&, v: i64, out: i64[3]&) -> i64 {
     let x = s.values[v];
     let op = x.op;
-    if op == SO_CONST || op == SO_PARAM || op == SO_PHI || op == SO_CALL || op == 0x23 { return 0; }
+    if op == SO_CONST || op == SO_PARAM || op == SO_PHI || op == SO_CALL || op == 0x23 || op == 0x3F { return 0; }
     var n: i64 = 0;
     if x.a >= 0 { out[n] = x.a; n += 1; }
-    if op == SO_RESULT || op == SO_MOVI || op >= 0x28 && op <= 0x35 || op == 0xFD00 { return n; }
-    if x.b >= 0 && !(op >= 0x36 && op <= 0x3E || op == 0xFD0B) { out[n] = x.b; n += 1; }
+    if op == SO_RESULT || op == SO_MOVI || ssa_loads(op) { return n; }
+    if x.b >= 0 && !ssa_stores(op) && !ssa_lane_loads(op) { out[n] = x.b; n += 1; }
     if x.c >= 0 && op != SO_COPY { out[n] = x.c; n += 1; }
     return n;
+}
+
+// Divisions, and the conversions that trap.
+fn ssa_can_trap(op: u16) -> bool {
+    return op >= 0x6D && op <= 0x70 || op >= 0x7F && op <= 0x82 || op >= 0xA8 && op <= 0xAB || op >= 0xAE && op <= 0xB1;
 }
 
 fn ssa_need(s: Ssa&, v: i64) {
@@ -95,8 +104,8 @@ fn ssa_mark(s: Ssa&) {
         for i in s.blocks[b].lo..s.blocks[b].hi {
             let v = s.list[i];
             let op = s.values[v].op;
-            if op == SO_CALL || op == SO_COPY || op == 0x24 || op >= 0x36 && op <= 0x3E || op == 0xFC0A || op == 0xFC0B || op == 0xFD0B
-                || op >= 0x6D && op <= 0x70 || op >= 0x7F && op <= 0x82 {
+            if op == SO_CALL || op == SO_COPY || op == 0x24 || op == 0x40 || ssa_stores(op) || op == 0xFC0A || op == 0xFC0B
+                || ssa_can_trap(op) || s.guarded && (ssa_loads(op) || ssa_lane_loads(op)) {
                 if !s.values[v].live { s.values[v].live = true; s.work.push(v); }
             }
         }
@@ -132,7 +141,7 @@ fn ssa_mark(s: Ssa&) {
         var ops: i64[3] = [-1; 3];
         let n = ssa_operands(s, v, ops);
         if n > 0 && x.a >= 0 { s.values[v].a = ssa_find(s, x.a); }
-        if n > 0 && x.b >= 0 && !(x.op >= 0x28 && x.op <= 0x3E || x.op == 0xFD00 || x.op == 0xFD0B || x.op == SO_RESULT) { s.values[v].b = ssa_find(s, x.b); }
+        if n > 0 && x.b >= 0 && !(ssa_loads(x.op) || ssa_stores(x.op) || ssa_lane_loads(x.op) || x.op == SO_RESULT) { s.values[v].b = ssa_find(s, x.b); }
         if n > 0 && x.c >= 0 && x.op != SO_COPY { s.values[v].c = ssa_find(s, x.c); }
         for k in 0..n { ssa_need(s, ssa_find(s, ops[k])); }
     }
@@ -156,7 +165,7 @@ fn ssa_layout(s: Ssa&) {
     while s.work.len > 0 {
         var best = s.work.len - 1;
         var i = best - 1;
-        while i >= 0 {
+        while i >= 0 && i >= s.work.len - 200 {
             let x = s.blocks[s.work[i]];
             let y = s.blocks[s.work[best]];
             let rare_x = ssa_rare(x);
@@ -198,7 +207,7 @@ fn ssa_calls_last(s: Ssa&) {
     for b in s.ra_layout {
         for i in s.blocks[b].lo..s.blocks[b].hi {
             let op = s.values[s.list[i]].op;
-            if op == SO_CALL || op == 0xFC0A || op == 0xFC0B { s.marks[b] = 1; s.work.push(b); break; }
+            if op == SO_CALL || op == 0x40 || op == 0xFC0A || op == 0xFC0B { s.marks[b] = 1; s.work.push(b); break; }
         }
     }
     if s.work.len == 0 || s.marks[s.ra_layout[0]] != 0 { return; }
@@ -251,7 +260,7 @@ fn ssa_finish(s: Ssa&, b: i64, op: u16, v: i64, uses: i64, clobber: u32 = 0, xmm
 }
 
 fn ssa_has_result(op: u16) -> bool {
-    return !(op == SO_CALL || op == SO_COPY || op >= SO_ENTRY && op <= SO_TRAP || op >= 0x36 && op <= 0x3E || op == 0x24 || op == 0xFC0A || op == 0xFC0B || op == 0xFD0B);
+    return !(op == SO_CALL || op == SO_COPY || op >= SO_ENTRY && op <= SO_TRAP || ssa_stores(op) || op == 0x24 || op == 0xFC0A || op == 0xFC0B);
 }
 
 // Puts a constant into a register, once for each here.
@@ -281,7 +290,7 @@ fn ssa_absorb(s: Ssa&, b: i64, v: i64) -> bool {
     if x.uses != 1 || x.bb != b || x.folded { return false; }
     let at = s.ra_at[v];
     if at < 0 || s.ra_code[at].op == 0 { return false; }
-    if (x.op >= 0x28 && x.op <= 0x35 || x.op == 0x23) && x.stamp != s.ra_writes { return false; }
+    if (ssa_loads(x.op) || x.op == 0x23) && x.stamp != s.ra_writes { return false; }
     s.ra_code[at].op = 0;
     s.ra_code[at].uses_len = 0;
     s.ra_code[at].defs_len = 0;
@@ -324,14 +333,23 @@ fn ssa_lower_compare(s: Ssa&, b: i64, v: i64) -> i64 {
     let op = s.values[v].op;
     let x = s.values[v].a;
     let y = s.values[v].b;
-    if op >= 0x5B {
+    if ssa_tests(op) {
         let p = ssa_reg(s, b, x);
-        let q = ssa_reg(s, b, y);
+        s.values[v].a = p;
+        let u = ssa_begin(s);
+        ssa_emit_use(s, p, USE_REG);
+        return u;
+    }
+    if op >= 0x5B {
+        // The operand that ucomiss reads from memory may be a constant.
+        let less = op == 0x5D || op == 0x5F || op == 0x63 || op == 0x65;
+        let p = if less && ssa_is_const(s, x) && !ssa_is_const(s, y) { x } else { ssa_reg(s, b, x) };
+        let q = if !less && ssa_is_const(s, y) { y } else { ssa_reg(s, b, y) };
         s.values[v].a = p;
         s.values[v].b = q;
         let u = ssa_begin(s);
-        ssa_emit_use(s, p, USE_REG);
-        ssa_emit_use(s, q, USE_REG);
+        if !ssa_is_const(s, p) { ssa_emit_use(s, p, USE_REG); }
+        if !ssa_is_const(s, q) { ssa_emit_use(s, q, USE_REG); }
         return u;
     }
     let wide = op >= 0x51;
@@ -377,11 +395,17 @@ fn ssa_lower_compare(s: Ssa&, b: i64, v: i64) -> i64 {
     return u;
 }
 
+// Whether v is a shift that lea does. A shift that others use too stays, but usually all of them are of this kind.
 fn ssa_scaled(s: Ssa&, b: i64, v: i64, w32: bool) -> bool {
     let x = s.values[v];
     if x.op != (if w32 { 0x74 } else { 0x86 }) || !ssa_is_const(s, x.b) { return false; }
     let n = s.values[x.b].imm;
-    return n >= 1 && n <= 3 && !ssa_is_const(s, x.a) && ssa_absorb(s, b, v);
+    if n < 1 || n > 3 || ssa_is_const(s, x.a) { return false; }
+    if ssa_absorb(s, b, v) { return true; }
+    if x.uses < 2 || x.bb != b || x.folded { return false; }
+    s.values[v].uses -= 1;
+    s.values[x.a].uses += 1;
+    return true;
 }
 
 fn ssa_lower_binary(s: Ssa&, b: i64, v: i64, isa: i32) {
@@ -512,9 +536,38 @@ fn ssa_lower_call(s: Ssa&, m: const wdec::Module&, b: i64, v: i64, i: i64) {
         s.ra_at[r] = s.ra_code.len;
         s.ra_defs.push(SsaDef { value: r, fixed: if fast { SSA_RESULTS[k] as i64 } else { LOC_OUT + (width - ssa_width(m, ty.start2, k + 1)) * 8 }, .. });
     }
+    // A call can stop the program, which later loads may not do first.
+    if s.writes[f] || s.guarded { s.ra_writes += 1; }
     s.ra_code.push(SsaInstr { op: SO_CALL, value: v, bb: b, uses: u, uses_len: s.ra_uses.len - u, defs: defs, defs_len: s.ra_defs.len - defs,
-        clobber: if fast { SSA_VOLATILE } else { (SSA_VOLATILE | SSA_PRESERVED) & ~SSA_KEPT }, xmm: true });
-    if s.writes[f] { s.ra_writes += 1; }
+        clobber: if fast { s.vol } else { (s.vol | s.pres) & ~SSA_KEPT }, xmm: true });
+}
+
+// Whether the branch at the end of b can compute a value itself.
+fn ssa_near(s: const Ssa&, b: i64, v: i64) -> bool {
+    let x = s.values[v];
+    return x.uses == 1 && !x.folded && (x.bb == b || s.blocks[x.bb].freq * 1.01 >= s.blocks[b].freq && s.blocks[x.bb].header == s.blocks[b].header);
+}
+
+// Whether all parts of a condition joined by op can be tested one after the other. With mark, they become part of the branch.
+recursive fn ssa_joins(s: Ssa&, b: i64, v: i64, op: u16, mark: bool) -> bool {
+    let x = s.values[v];
+    if x.op == SO_CONST { return false; }
+    if x.op == op && ssa_near(s, b, v) {
+        if mark { s.values[v].folded = true; s.values[v].scale = 1; }
+        return ssa_joins(s, b, x.a, op, mark) && ssa_joins(s, b, x.b, op, mark);
+    }
+    if ssa_compares(x.op) { if mark && ssa_near(s, b, v) { s.values[v].folded = true; } return true; }
+    return op == 0x72;
+}
+
+recursive fn ssa_lower_joined(s: Ssa&, b: i64, v: i64) {
+    let x = s.values[v];
+    if !x.folded { ssa_emit_use(s, v, USE_ANY); return; }
+    if ssa_compares(x.op) { let _ = ssa_lower_compare(s, b, v); return; }
+    ssa_lower_joined(s, b, x.a);
+    // A jump may come before the second part, so loads there have to happen earlier.
+    if s.guarded { s.ra_writes += 1; }
+    ssa_lower_joined(s, b, x.b);
 }
 
 fn ssa_lower(s: Ssa&, m: const wdec::Module&, params: i64, isa: i32) {
@@ -526,12 +579,25 @@ fn ssa_lower(s: Ssa&, m: const wdec::Module&, params: i64, isa: i32) {
     s.ra_out_bytes = 0;
     s.ra_writes = 0;
     s.ra_incoming.clear();
-    // Comparisons that only decide a branch are part of it.
+    // Comparisons that only decide a branch or a selection are part of it.
+    for b in s.ra_layout {
+        for i in s.blocks[b].lo..s.blocks[b].hi {
+            let v = s.values[s.list[i]];
+            if v.op != SO_SELECT || !v.live { continue; }
+            let c = s.values[v.c];
+            if c.uses == 1 && c.bb == b && ssa_compares(c.op) { s.values[v.c].folded = true; }
+        }
+    }
     for b in s.ra_layout {
         if s.blocks[b].term != SO_BRANCH { continue; }
         let c = s.blocks[b].cond;
         let x = s.values[c];
-        if x.uses == 1 && ssa_compares(x.op) && (x.bb == b || s.blocks[x.bb].freq * 1.01 >= s.blocks[b].freq && s.blocks[x.bb].header == s.blocks[b].header) { s.values[c].folded = true; }
+        if ssa_compares(x.op) { if ssa_near(s, b, c) { s.values[c].folded = true; } continue; }
+        // If one outcome is rare, comparisons joined by `or` or `and` are jumps of their own.
+        if x.op == 0x72 && ssa_rare(s.blocks[s.blocks[b].s0]) || x.op == 0x71 && ssa_rare(s.blocks[s.blocks[b].s1]) {
+            let one = ssa_near(s, b, x.a) && ssa_compares(s.values[x.a].op) || ssa_near(s, b, x.b) && ssa_compares(s.values[x.b].op);
+            if one && ssa_near(s, b, c) && ssa_joins(s, b, c, x.op, false) { let _ = ssa_joins(s, b, c, x.op, true); }
+        }
     }
     for b in s.ra_layout {
         s.blocks[b].from = s.ra_code.len * 4;
@@ -553,7 +619,8 @@ fn ssa_lower(s: Ssa&, m: const wdec::Module&, params: i64, isa: i32) {
             let op = x.op;
             if !x.live || x.folded || op == SO_RESULT || op == SO_PARAM { continue; }
             if op == SO_CALL { ssa_lower_call(s, m, b, v, i); continue; }
-            if op >= 0x28 && op <= 0x35 || op == 0xFD00 || op == 0x23 {
+            if op == 0x3F { ssa_finish(s, b, op, v, s.ra_uses.len); continue; }
+            if ssa_loads(op) || op == 0x23 {
                 s.values[v].stamp = s.ra_writes;
                 let p = if op == 0x23 { -1 } else { ssa_reg(s, b, x.a) };
                 if op != 0x23 { s.values[v].a = p; }
@@ -562,7 +629,26 @@ fn ssa_lower(s: Ssa&, m: const wdec::Module&, params: i64, isa: i32) {
                 ssa_finish(s, b, op, v, u);
                 continue;
             }
-            if op >= 0x36 && op <= 0x3E || op == 0xFD0B || op == 0x24 {
+            if ssa_lane_loads(op) {
+                let p = ssa_reg(s, b, x.a);
+                let q = ssa_reg(s, b, x.c);
+                s.values[v].a = p;
+                s.values[v].c = q;
+                let u = ssa_begin(s);
+                ssa_emit_use(s, q, USE_REG);
+                if p >= 0 { ssa_emit_use(s, p, USE_REG); }
+                ssa_finish(s, b, op, v, u);
+                s.ra_writes += 1;
+                continue;
+            }
+            if op == 0x40 {
+                let u = ssa_begin(s);
+                ssa_emit_use(s, x.a, USE_ANY, 1);
+                ssa_finish(s, b, op, v, u, SSA_VOLATILE, false, 0);
+                s.ra_writes += 1;
+                continue;
+            }
+            if ssa_stores(op) || op == 0x24 {
                 let p = if op == 0x24 { -1 } else { ssa_reg(s, b, x.a) };
                 var q = if op == 0x24 { x.a } else { x.c };
                 if !ssa_immediate(s, q, op == 0x37 || op == 0x24) { q = ssa_reg(s, b, q); }
@@ -596,7 +682,14 @@ fn ssa_lower(s: Ssa&, m: const wdec::Module&, params: i64, isa: i32) {
                 ssa_finish(s, b, op, v, u);
                 continue;
             }
-            if op >= 0x6A && op <= 0x78 || op >= 0x7C && op <= 0x8A { ssa_lower_binary(s, b, v, isa); continue; }
+            if op >= 0x6A && op <= 0x78 || op >= 0x7C && op <= 0x8A {
+                ssa_lower_binary(s, b, v, isa);
+                if s.guarded && ssa_can_trap(op) { s.ra_writes += 1; }
+                continue;
+            }
+            if op == SO_SELECT { ssa_lower_select(s, b, v, isa); continue; }
+            if op >= 0xFD00 { ssa_lower_simd(s, b, v, isa); continue; }
+            if ssa_lower_float(s, b, v) { continue; }
             let p = ssa_reg(s, b, x.a);
             let q = if x.b >= 0 { ssa_reg(s, b, x.b) } else { -1 };
             s.values[v].a = p;
@@ -610,7 +703,7 @@ fn ssa_lower(s: Ssa&, m: const wdec::Module&, params: i64, isa: i32) {
         let c = s.blocks[b].cond;
         if term == SO_BRANCH {
             var u: i64 = -1;
-            if s.values[c].folded { u = ssa_lower_compare(s, b, c); }
+            if s.values[c].folded { u = ssa_begin(s); ssa_lower_joined(s, b, c); }
             else {
                 u = ssa_lower_zero(s, b, c);
                 if u < 0 { u = ssa_begin(s); ssa_emit_use(s, c, USE_ANY); }
@@ -1077,7 +1170,7 @@ fn ssa_allocate(s: Ssa&) {
             s.ra_masks.push(c.clobber);
             s.ra_weight.push(weight);
             if c.op == SO_CALL { weight += s.blocks[c.bb].freq; }
-            if c.clobber & SSA_PRESERVED != 0 { s.ra_strong.push(i * 4 + 1); s.ra_strong_masks.push(c.clobber & SSA_PRESERVED); }
+            if c.clobber & s.pres != 0 { s.ra_strong.push(i * 4 + 1); s.ra_strong_masks.push(c.clobber & s.pres); }
         }
         if c.xmm { s.ra_crossing.push(i * 4 + 1); }
     }
@@ -1125,29 +1218,29 @@ fn ssa_assign(s: Ssa&, i: i64, r: i64, free: i64) {
     }
     s.ra_intervals[i].reg = r;
     s.ra_active[r] = i;
-    if r < 16 && SSA_PRESERVED >> (r as u32) & 1 != 0 { s.ra_used |= (1 as u32) << (r as u32); }
+    if r < 16 && s.pres >> (r as u32) & 1 != 0 { s.ra_used |= (1 as u32) << (r as u32); }
 }
 
 fn ssa_try_int(s: Ssa&, i: i64) {
     var free: i64[32] = [SSA_FAR; 32];
     let start = s.ra_intervals[i].start;
     let end = s.ra_intervals[i].end;
-    ssa_blocked(s, i, s.ra_clobbers[..], s.ra_masks[..], SSA_VOLATILE, free);
-    if s.ra_strong.len > 0 { ssa_blocked(s, i, s.ra_strong[..], s.ra_strong_masks[..], SSA_PRESERVED, free); }
+    ssa_blocked(s, i, s.ra_clobbers[..], s.ra_masks[..], s.vol, free);
+    if s.ra_strong.len > 0 { ssa_blocked(s, i, s.ra_strong[..], s.ra_strong_masks[..], s.pres, free); }
     var lost: i64[32] = free;
     for r in 0..16 { if s.ra_active[r] >= 0 { free[r] = 0; } }
     for x in s.ra_inactive { let r = s.ra_intervals[x].reg; if r < 16 { free[r] = min(free[r], ssa_meet(s, i, x)); } }
     var pick = ssa_hint(s, i, free);
     if pick >= 16 { pick = -1; }
-    if pick >= 0 && SSA_PRESERVED >> (pick as u32) & 1 != 0 && s.ra_used >> (pick as u32) & 1 == 0 { pick = -1; }
-    if pick < 0 { for r in SSA_PICK { if r < 3 || r == 7 || r == 11 { if free[r] >= end { pick = r as i64; break; } } } }
-    if pick < 0 { for r in SSA_PICK { if !(r < 3 || r == 7 || r == 11) && s.ra_used >> (r as u32) & 1 != 0 && free[r] >= end { pick = r as i64; break; } } }
+    if pick >= 0 && s.pres >> (pick as u32) & 1 != 0 && s.ra_used >> (pick as u32) & 1 == 0 { pick = -1; }
+    if pick < 0 { for r in SSA_PICK { if s.vol >> (r as u32) & 1 != 0 && free[r] >= end { pick = r as i64; break; } } }
+    if pick < 0 { for r in SSA_PICK { if s.pres >> (r as u32) & 1 != 0 && s.ra_used >> (r as u32) & 1 != 0 && free[r] >= end { pick = r as i64; break; } } }
     if pick >= 0 { ssa_assign(s, i, pick, SSA_FAR); return; }
     var most: i64 = -1;
-    for r in SSA_PICK { if (SSA_VOLATILE | s.ra_used) >> (r as u32) & 1 != 0 && (most < 0 || free[r] > free[most]) { most = r as i64; } }
+    for r in SSA_PICK { if (s.vol | s.ra_used) >> (r as u32) & 1 != 0 && (most < 0 || free[r] > free[most]) { most = r as i64; } }
     // A register that is not in use yet has to be saved and restored.
     var fresh: i64 = -1;
-    for r in SSA_PICK { if !(r < 3 || r == 7 || r == 11) && s.ra_used >> (r as u32) & 1 == 0 && free[r] >= end { fresh = r as i64; break; } }
+    for r in SSA_PICK { if s.pres >> (r as u32) & 1 != 0 && s.ra_used >> (r as u32) & 1 == 0 && free[r] >= end { fresh = r as i64; break; } }
     if fresh >= 0 && ssa_weight(s, i) + (if s.ra_first[s.ra_intervals[i].value] == i { 0.0 } else { 0.5 }) > 2.0 { ssa_assign(s, i, fresh, SSA_FAR); return; }
     let need = ssa_next_point(s, i, start, USE_REG);
     if most >= 0 && ssa_legal(s, free[most]) > start {
@@ -1187,7 +1280,7 @@ fn ssa_take(s: Ssa&, i: i64, lost: const i64[32]&, base: i64) {
     let from = if start & 3 == 1 { start } else { start & ~3 };
     var next: i64[32] = [0; 32];
     for r in base..base + 16 {
-        let allowed = if base == 0 { (SSA_VOLATILE | SSA_PRESERVED) >> (r as u32) & 1 != 0 } else { r < base + SSA_XMM_COUNT };
+        let allowed = if base == 0 { (s.vol | s.pres) >> (r as u32) & 1 != 0 } else { r < base + SSA_XMM_COUNT };
         if allowed { next[r] = SSA_FAR; }
         let x = s.ra_active[r];
         if x >= 0 { next[r] = if s.ra_intervals[x].start >= ssa_legal(s, start) { 0 } else { ssa_next_point(s, x, from, USE_ANY) }; if next[r] <= start { next[r] = 0; } }

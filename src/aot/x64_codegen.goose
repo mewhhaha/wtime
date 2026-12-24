@@ -4716,6 +4716,61 @@ fn x64_needs_support(m: const wdec::Module&, cdylib: bool, embedding: bool, libr
     return false;
 }
 
+// Whether a loop without other branches adds up floats and calls short functions that leave these sums in registers.
+fn x64_sums_calls(a: const X64Asm&, m: const wdec::Module&, start: i64, end: i64) -> bool {
+    var calls = false;
+    var sums = false;
+    for ip in start + 1..min(end, start + 256) {
+        let ins = m.insns[ip];
+        let op = ins.opcode;
+        if op == 0x0B { return calls && sums; }
+        if op >= 0x02 && op <= 0x05 { return false; }
+        if op == 0x10 {
+            if ins.a >= a.numeric_leaves.len || !a.numeric_leaves[ins.a].preserves_high_xmm { return false; }
+            calls = true;
+        } else if op == 0x21 && (m.insns[ip - 1].opcode == 0x92 || m.insns[ip - 1].opcode == 0xA0) { sums = true; }
+    }
+    return false;
+}
+
+// Leaves a function to the usual generator if that has much faster code for one of its loops, together with the
+// functions that such a loop calls.
+fn x64_leave_loops(a: const X64Asm&, m: const wdec::Module&, bi: i64, canon: i32[:], leave: bool[>..]&) {
+    if x64_replaces_loop(a, m, bi) { leave[bi] = true; }
+    let body = m.bodies[bi];
+    let end = body.insns_start + body.insns_len;
+    for ip in body.insns_start..end {
+        if m.insns[ip].opcode != 0x03 || !x64_sums_calls(a, m, ip, end) { continue; }
+        leave[bi] = true;
+        var at = ip + 1;
+        while m.insns[at].opcode != 0x0B {
+            if m.insns[at].opcode == 0x10 {
+                let callee = (m.insns[at].a as i64) - (m.imported_funcs as i64);
+                leave[if canon.len > 0 { canon[callee] as i64 } else { callee }] = true;
+            }
+            at += 1;
+        }
+    }
+}
+
+// Whether the usual generator replaces a loop of this function by much faster code.
+fn x64_replaces_loop(a: const X64Asm&, m: const wdec::Module&, bi: i64) -> bool {
+    let body = m.bodies[bi];
+    let end = body.insns_start + body.insns_len;
+    let memory64 = m.memories[0].index_type == wtype::IndexType.I64;
+    var loops = false;
+    for ip in body.insns_start..end {
+        if m.insns[ip].opcode != 0x03 { continue; }
+        loops = true;
+        if a.isa >= 3 && vec_analyze_loop(m, bi, m.insns[ip..end], memory64).kind != VEC_NONE { return true; }
+        if a.has_hw_caps && x64_is_crc32_loop(m, bi, ip) { return true; }
+    }
+    if !loops { return false; }
+    var sparse = SparsePlanSet {};
+    sparse_analyze_func(m, bi, sparse);
+    return sparse.plans.len > 0;
+}
+
 fn compile_x64_emit_opt_bodies(
     a: X64Asm&,
     m: const wdec::Module&,
@@ -4774,17 +4829,29 @@ fn compile_x64_emit_opt_bodies(
         for _ in 1..VS_SMALL_CHK_COUNT { let _ = x64_new_label(a); }
         a.small_chk_used = [0, 0, 0];
     }
-    // Trusted programs go through the optimizing compiler where it can handle a function.
-    let use_ssa = x64_optimize && a.native_program && a.trusted64 && !cdylib && !library && !a.exceptions && !a.native_gc && !a.baseline && !a.small
+    // Trusted programs and libraries with guard pages go through the optimizing compiler where it can handle a function.
+    let ssa_library = library && a.free_r13_r14 && a.implicit_guards && stack_trap >= 0;
+    let ssa_program = x64_optimize && a.native_program && a.trusted64 && !cdylib && !library && stack_trap < 0 && allow_fast_tail;
+    let use_ssa = (ssa_library || ssa_program) && !a.exceptions && !a.native_gc && !a.baseline && !a.small
         && !spectre && !debug_info && pgo == null && !a.recording_layout && !a.splitting && !a.outlining && !a.windows_abi && !host_tail
-        && stack_trap < 0 && allow_fast_tail && m.memories.len == 1 && m.imported_memories == 0 && m.tags.len == 0 && all_cold_stubs.memcpy_lbl >= 0;
+        && m.memories.len == 1 && m.imported_memories == 0 && m.tags.len == 0 && all_cold_stubs.memcpy_lbl >= 0;
     var ssa_labels: i64[>..] = [];
     var ssa_done: bool[>..] = [];
     if use_ssa {
         var skip: bool[>..] = [];
         for bi in m.bodies.len { skip.push(use_dce && live_funcs[bi] == 0 || use_icf && canon[bi] != (bi as i32)); }
-        ssa_bodies(a, m, skip, fast_lbls, func_lbls, traps, all_cold_stubs, ssa_labels, ssa_done);
+        // The usual generator replaces some loops by vector code or by nothing. Leave it the functions with such a loop.
+        var leave: bool[>..] = [];
+        leave.resize(m.bodies.len, false);
+        if ssa_library { for bi in m.bodies.len { if !skip[bi] { x64_leave_loops(a, m, bi, canon, leave); } } }
+        ssa_bodies(a, m, skip, leave, fast_lbls, func_lbls, traps, all_cold_stubs, stack_trap, ssa_labels, ssa_done);
         x64_map_record(func_lbls, ssa_labels);
+        // Its code can use every vector register, so callers may no longer keep values there.
+        for bi in m.bodies.len {
+            let f = (m.imported_funcs as i64) + bi;
+            let same = if use_icf && canon[bi] >= 0 { canon[bi] as i64 } else { bi };
+            if ssa_done[same] && f < a.numeric_leaves.len { a.numeric_leaves[f].preserves_high_xmm = false; }
+        }
     }
     for ordinal in m.bodies.len {
         let pg_ord = pgo;
@@ -4802,7 +4869,7 @@ fn compile_x64_emit_opt_bodies(
         if use_ssa {
             if ssa_done[bi] { continue; }
             let sfi = (m.imported_funcs as i64) + bi;
-            if ssa_labels[sfi] >= 0 && fast_lbls[sfi] < 0 { ssa_register_entry(ssa_labels, a, m, sfi, func_lbls[sfi]); }
+            if ssa_labels[sfi] >= 0 && fast_lbls[sfi] < 0 { ssa_register_entry(ssa_labels, a, m, sfi, func_lbls[sfi], library); }
         }
         let e = x64_compile_func(a, m, bi, func_lbls, traps, grow_guards, dispatch, pgo, vectors,
             -1,-1,[],spectre,-1,slots,segments,0,allocation,fields,false,stack_trap,debug_info,guard_funcs,host_tail,&all_cold_stubs,roles,fast_lbls);
@@ -4847,7 +4914,7 @@ fn compile_x64_emit_opt_bodies(
     x64_flush_cold(a);
     if use_ssa {
         for bi in 0..m.bodies.len {
-            if ssa_done[bi] { let sfi = (m.imported_funcs as i64) + bi; ssa_stack_entry(ssa_labels, a, m, sfi, func_lbls[sfi]); }
+            if ssa_done[bi] { let sfi = (m.imported_funcs as i64) + bi; ssa_stack_entry(ssa_labels, a, m, sfi, func_lbls[sfi], library); }
         }
     }
     // Entry adapters can live in the cold section. Their labels are final only
