@@ -19,6 +19,7 @@ import aot.standalone_imports;
 import aot.host_module;
 import aot.x64_process;
 import aot.pgo;
+import aot.x64_counts;
 import aot.elf;
 import aot.x64_codegen;
 import aot.c_host_range;
@@ -334,6 +335,14 @@ fn run_aot_compile(
     if !wtype::err_is_ok(ed) {
         if tools { wbuild::cleanup(tools); }
         fail_validation(backend, is_build, ed);
+    }
+    if options.count_blocks != 0 {
+        waot::x64_count_path.append(argv[options.count_blocks]);
+        waot::x64_count_size = m.insns.len;
+        if !waot::make_counts(raw, m.insns.len) { fail_aot(1, "--count-blocks: cannot write the file for the counts"); }
+    }
+    if options.block_counts != 0 && !waot::read_counts(argv[options.block_counts], raw, m.insns.len) {
+        fail_aot(1, "--block-counts: not a file with counts of this module");
     }
     // A Goose library needs its initializer before the first exported call.
     // Install it before validation so the normal Wasm start signature rule applies.
@@ -689,7 +698,7 @@ fn main() {
         waot::option_error(is_build,2,"--typed-callbacks is incompatible with WTIME_AOT_DIRECT_EXPORTS=1");
     }
     if options.profile == 0 {
-        waot::check_target(options);
+        waot::check_target(options,argv);
         waot::x64_trusted_memory = options.trusted_memory;
         waot::x64_huge_pages = options.huge_pages;
     waot::x64_optimize = options.optimize;
@@ -744,7 +753,7 @@ fn main() {
         }
         waot::read_pgo_file(argv[options.profile],is_build,size,profile_data);
     }
-    waot::check_target(options);
+    waot::check_target(options,argv);
     waot::x64_trusted_memory = options.trusted_memory;
     waot::x64_huge_pages = options.huge_pages;
     waot::x64_optimize = options.optimize;

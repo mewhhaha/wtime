@@ -11,6 +11,7 @@ import aot.x64_fold;
 import aot.x64_range;
 import aot.x64_crc32;
 import aot.x64_vreg;
+import aot.x64_counts;
 
 // Wasm-level small-function inliner for standalone x86-64 AOT.
 // Runs on a cloned decoded module before interprocedural analysis (can_throw,
@@ -45,6 +46,7 @@ struct InlineCalleeInfo {
     calls: i64 = 0,
     total_locs: i64 = 0,
     block_bt: u64 = 0,
+    entry: u8 = 0,      // the count of its first block, see x64_counts.goose
     zero_mask: u64 = 0, // bit l set if declared local l (0..63) may be read before write
 }
 
@@ -67,17 +69,22 @@ fn inline_result_block(m: wdec::Module&, ty: wtype::SubTypeRec) -> i64 {
 
 // The longest function that --optimize inlines at every call.
 const INLINE_DEEP: i64 = 70;
+// With counts, the longest one that it inlines at the calls that most executed
+// calls come from, at the other calls, and at those that did not run.
+const INLINE_HOT: i64 = 1200;
+const INLINE_WARM: i64 = 30;
+const INLINE_COLD: i64 = 12;
 
 // `deep`: the optimizing compiler takes functions of any size, with any number
 // of locals and up to five results.
 fn inline_analyze_callee(m: const wdec::Module&, bi: i64, cdylib: bool = false, deep: bool = false) -> InlineCalleeInfo {
     var info = InlineCalleeInfo {};
     let body = m.bodies[bi];
-    if body.insns_len < 1 || body.insns_len > 128 { return info; }
+    if body.insns_len < 1 || body.insns_len > (if deep { INLINE_HOT } else { 128 }) { return info; }
     let end = body.insns_start + body.insns_len;
     if m.insns[end - 1].opcode != 0x0B { return info; }
     let ty = m.subtypes[m.functions[bi]];
-    if ty.len2 > (if deep { 5 } else { 1 }) || body.locals_len > 24 || ty.len1 + body.locals_len > 32 { return info; }
+    if ty.len2 > (if deep { 5 } else { 1 }) || !deep && (body.locals_len > 24 || ty.len1 + body.locals_len > 32) { return info; }
     if cdylib && vs_library_signature(m, ty) {
         let code = m.insns[body.insns_start..end];
         if vs_numeric_leaf(code) || vs_guarded_leaf(code) { return info; }
@@ -118,6 +125,13 @@ fn inline_analyze_callee(m: const wdec::Module&, bi: i64, cdylib: bool = false, 
     for ip in body.insns_start..(end - 1) {
         let ins = m.insns[ip];
         let op = ins.opcode;
+        if deep && op == 0x0E {
+            for k in 0..wdec::pool_len(ins) { if (m.u32_pool[wdec::pool_start(ins) + k] as i64) == depth { need_wrap = true; } }
+            if (ins.b as i64) == depth { need_wrap = true; }
+            seen_branch = true;
+            continue;
+        }
+        if deep && (op == 0xFC0A || op == 0xFC0B) { continue; }
         if op == 0x0E || op == 0x12 || op == 0x13 || op == 0x15 || op == 0x1F
             || op == 0xFC08 || op == 0xFC0A || op == 0xFC0B
             || op == 0xD5 || op == 0xD6 || (op >= 0xE0 && op <= 0xE6)
@@ -175,6 +189,7 @@ fn inline_analyze_callee(m: const wdec::Module&, bi: i64, cdylib: bool = false, 
     info.total_locs = ty.len1 + body.locals_len;
     info.block_bt = bt as! u64;
     info.zero_mask = zero_mask;
+    info.entry = count_first(m, body.insns_start, end);
     return info;
 }
 
@@ -222,8 +237,12 @@ fn inline_is_pure_push(op: u16) -> bool {
     return op == 0x20 || op == 0x41 || op == 0x42 || op == 0x43 || op == 0x44 || op == 0xFD0C;
 }
 
-fn inline_should_inline(info: InlineCalleeInfo, pass: i64, loop_depth: i64, call_cnt: i64, small: bool = false, deep: bool = false) -> bool {
+fn inline_should_inline(info: InlineCalleeInfo, pass: i64, loop_depth: i64, call_cnt: i64, small: bool = false, deep: bool = false, site: u8 = 0, hot: u8 = 0) -> bool {
     if !info.eligible { return false; }
+    if hot != 0 {
+        if info.insns_len <= INLINE_COLD && info.calls == 0 || site >= hot { return true; }
+        return site > COUNT_ZERO && info.insns_len <= INLINE_WARM && info.calls <= 2;
+    }
     if deep && info.insns_len <= INLINE_DEEP && info.calls <= 2 { return true; }
     if small {
         return info.insns_len <= 18 && info.calls == 0 && (call_cnt <= 2 || info.insns_len <= 10);
@@ -237,6 +256,26 @@ fn inline_should_inline(info: InlineCalleeInfo, pass: i64, loop_depth: i64, call
     if info.insns_len <= 30 && info.calls <= 2 && (call_cnt <= 4 || loop_depth > 0) { return true; }
     if info.insns_len <= 115 && info.calls <= 1 && (call_cnt <= 2 || loop_depth > 0) { return true; }
     return false;
+}
+
+// The lowest level of the calls that make up nearly all executed ones, or 0 without counts.
+fn inline_hot_level(m: const wdec::Module&) -> u8 {
+    if x64_counts.len == 0 { return 0; }
+    var sums: f64[256] = [0.0; 256];
+    var total = 0.0;
+    for b in m.bodies {
+        for ip in b.insns_start..b.insns_start + b.insns_len {
+            let ins = m.insns[ip];
+            if ins.opcode != 0x10 { continue; }
+            let n = count_value(ins.aux);
+            sums[ins.aux as i64] += n;
+            total += n;
+        }
+    }
+    var level: i64 = 255;
+    var sum = sums[255];
+    while level > COUNT_ONE && sum < total * 0.97 { level -= 1; sum += sums[level]; }
+    return level as! u8;
 }
 
 // Run 2-pass decoded-Wasm small-function inlining into `out`.
@@ -270,13 +309,14 @@ fn x64_inline_module(m: const wdec::Module&, out: wdec::Module&, cdylib: bool = 
     if !any_cand { return false; }
 
     if !cloned { inline_clone_module(m, out); }
-    let max_mod_growth: i64 = if m.insns.len > 6000 { (m.insns.len * 3) / 4 } else { 4500 };
+    let hot = if deep { inline_hot_level(out) } else { 0 as u8 };
+    let max_mod_growth: i64 = if hot != 0 { m.insns.len * 3 / 2 + 4500 } else if m.insns.len > 6000 { (m.insns.len * 3) / 4 } else { 4500 };
     let max_locals: i64 = if deep { 2000 } else { 84 };
     let max_insns: i64 = if deep { 50000 } else { 4800 };
     var total_added: i64 = 0;
     var any_inlined = false;
 
-    for pass in 0..2 {
+    for pass in 0..(if hot != 0 { 3 } else { 2 }) {
         if total_added >= max_mod_growth { break; }
         for i in 0..nb { call_counts[i] = 0; }
         for bi in 0..nb {
@@ -316,7 +356,7 @@ fn x64_inline_module(m: const wdec::Module&, out: wdec::Module&, cdylib: bool = 
                 if sp.plans.len > 0 { continue; }
             }
 
-            let max_added: i64 = if deep { max(640, caller.insns_len) } else { 640 };
+            let max_added: i64 = if hot != 0 { 3000 + caller.insns_len } else if deep { max(640, caller.insns_len) } else { 640 };
 
             // Check whether this caller has any call site we want to inline.
             var will_inline = false;
@@ -332,7 +372,7 @@ fn x64_inline_module(m: const wdec::Module&, out: wdec::Module&, cdylib: bool = 
                 } else if op == 0x10 {
                     let cbi = (ins.a as i64) - imp_n;
                     if cbi >= 0 && cbi < nb && cbi != bi
-                        && inline_should_inline(infos[cbi], pass, ld_scan, call_counts[cbi], small, deep) {
+                        && inline_should_inline(infos[cbi], pass, ld_scan, call_counts[cbi], small, deep, ins.aux, hot) {
                         will_inline = true;
                         break;
                     }
@@ -377,7 +417,7 @@ fn x64_inline_module(m: const wdec::Module&, out: wdec::Module&, cdylib: bool = 
                     var do_it = false;
                     if cbi >= 0 && cbi < nb && cbi != bi {
                         let ci = infos[cbi];
-                        if inline_should_inline(ci, pass, loop_depth, call_counts[cbi], small, deep)
+                        if inline_should_inline(ci, pass, loop_depth, call_counts[cbi], small, deep, ins.aux, hot)
                             && caller_nparams + new_locs.len + ci.total_locs <= max_locals
                             && added_insns + ci.insns_len <= max_added
                             && caller.insns_len + added_insns + ci.insns_len <= max_insns
@@ -424,8 +464,7 @@ fn x64_inline_module(m: const wdec::Module&, out: wdec::Module&, cdylib: bool = 
                     }
                     // Zero-initialize any callee declared locals that may be read before write.
                     for l in 0..callee.locals_len {
-                        let bit = (1 as u64) << (l as u32);
-                        if (ci.zero_mask & bit) != 0 {
+                        if l >= 64 || (ci.zero_mask >> (l as u32) & 1) != 0 {
                             new_insns.push(inline_zero_insn(out.local_types[callee.locals_start + l]));
                             new_insns.push(wdec::Instruction { opcode: 0x21, imm_kind: wdec::IMM_INDEX, a: (base_loc + cty.len1 + l) as u32, .. });
                         }
@@ -438,6 +477,7 @@ fn x64_inline_module(m: const wdec::Module&, out: wdec::Module&, cdylib: bool = 
                     for cip in callee.insns_start..cend {
                         var cins = out.insns[cip];
                         let cop = cins.opcode;
+                        if hot != 0 && count_takes(cop) { cins.aux = count_scaled(cins.aux, ci.entry, ins.aux); }
                         if cop == 0x02 || cop == 0x03 || cop == 0x04 {
                             cdepth += 1;
                             new_insns.push(cins);
@@ -497,11 +537,11 @@ fn x64_inline_module(m: const wdec::Module&, out: wdec::Module&, cdylib: bool = 
 // 2. Depth-0 single-def constant scalar local propagation.
 fn x64_scalarize_body(m: wdec::Module&, bi: i64, do_const_prop: bool = true) -> bool {
     let body = m.bodies[bi];
-    if body.insns_len < 4 || body.insns_len > 16384 { return false; }
+    if body.insns_len < 4 || body.insns_len > 200000 { return false; }
     let ty = m.subtypes[m.functions[bi]];
     let nparams = ty.len1;
     let total_locs = nparams + body.locals_len;
-    if total_locs > 512 { return false; }
+    if total_locs > 8192 { return false; }
 
     let start = body.insns_start;
     let end = start + body.insns_len;
@@ -520,8 +560,8 @@ fn x64_scalarize_body(m: wdec::Module&, bi: i64, do_const_prop: bool = true) -> 
 
     // --- Pass A: i64x2 slice scalarization (including read-only v128 params & multi-extract locals) ---
     if has_v128_loc {
-        var is_v128: bool[512] = [false; 512];
-        var elig: bool[512] = [false; 512];
+        var is_v128: bool[>..] = []; is_v128.resize(total_locs, false);
+        var elig: bool[>..] = []; elig.resize(total_locs, false);
         for l in 0..nparams {
             if m.val_types[ty.start1 + l].kind == wtype::ValKind.V128 {
                 is_v128[l] = true;
@@ -534,9 +574,9 @@ fn x64_scalarize_body(m: wdec::Module&, bi: i64, do_const_prop: bool = true) -> 
                 elig[nparams + l] = true;
             }
         }
-        var extract_cnt: i32[512] = [0; 512];
-        var copy_cnt: i32[512] = [0; 512];
-        var has_generic_def: bool[512] = [false; 512];
+        var extract_cnt: i32[>..] = []; extract_cnt.resize(total_locs, 0);
+        var copy_cnt: i32[>..] = []; copy_cnt.resize(total_locs, 0);
+        var has_generic_def: bool[>..] = []; has_generic_def.resize(total_locs, false);
         let nins = body.insns_len;
         var def_rels: i32[>..] = [];
         var def_kinds: u8[>..] = [];
@@ -649,9 +689,9 @@ fn x64_scalarize_body(m: wdec::Module&, bi: i64, do_const_prop: bool = true) -> 
         for i in 0..total_locs {
             if elig[i] { n_sroa += 1; }
         }
-        if n_sroa > 0 && total_locs + n_sroa * 2 <= 640 {
-            var map_lo: i32[512] = [-1; 512];
-            var map_hi: i32[512] = [-1; 512];
+        if n_sroa > 0 && total_locs + n_sroa * 2 <= 10000 {
+            var map_lo: i32[>..] = []; map_lo.resize(total_locs, -1);
+            var map_hi: i32[>..] = []; map_hi.resize(total_locs, -1);
             var next_loc = total_locs as i32;
             for i in 0..total_locs {
                 if elig[i] {
@@ -1056,6 +1096,7 @@ fn x64_optimize_module(src: const wdec::Module&, dst: wdec::Module&, cdylib: boo
     // The cleanup rewrites whole bodies. Leave libraries and size builds alone.
     if tidy {
         inline_clone_module(src, dst);
+        if x64_counts.len > 0 { apply_counts(dst); }
         changed = x64_tidy_module(dst, loads);
         if x64_inline_module(dst, dst, cdylib, small, true, x64_optimize) { changed = true; }
         cloned = true;

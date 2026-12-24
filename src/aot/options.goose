@@ -8,7 +8,7 @@ import decode.module;
 import aot.library;
 
 let AOT_USAGE: const u8[:] =
-    "usage: wtime-aot module.wasm -o out [--host HOST.wasm] [--cdylib [--typed-callbacks]] [--backend x64|aarch64|aarch64-macos|c] [--baseline] [--guard-pages] [--spectre-mitigations] [--opt-size] [--compress] [--unsafe-no-memory-checks] [--whole-program] [--huge-pages] [--optimize] [--function-map] [--native-stack-mib N] [--debug-info] [--pgo-gen PATH | --pgo-use PATH] [--c-opt auto|O2|O1|O0] [--target-cpu NAME] [--jobs N] [--time-limit SECONDS]\n       wtime-aot build module.wasm --cache DIR [--jobs N] [--time-limit SECONDS] [--target-cpu NAME] [--cdylib [--typed-callbacks]] [--backend x64|aarch64|aarch64-macos|c] [--baseline [--incremental]] [--guard-pages] [--spectre-mitigations] [--pgo-gen PATH | --pgo-use PATH] [--c-opt auto|O2|O1|O0]\n";
+    "usage: wtime-aot module.wasm -o out [--host HOST.wasm] [--cdylib [--typed-callbacks]] [--backend x64|aarch64|aarch64-macos|c] [--baseline] [--guard-pages] [--spectre-mitigations] [--opt-size] [--compress] [--unsafe-no-memory-checks] [--whole-program] [--huge-pages] [--optimize] [--function-map] [--count-blocks PATH | --block-counts PATH] [--native-stack-mib N] [--debug-info] [--pgo-gen PATH | --pgo-use PATH] [--c-opt auto|O2|O1|O0] [--target-cpu NAME] [--jobs N] [--time-limit SECONDS]\n       wtime-aot build module.wasm --cache DIR [--jobs N] [--time-limit SECONDS] [--target-cpu NAME] [--cdylib [--typed-callbacks]] [--backend x64|aarch64|aarch64-macos|c] [--baseline [--incremental]] [--guard-pages] [--spectre-mitigations] [--pgo-gen PATH | --pgo-use PATH] [--c-opt auto|O2|O1|O0]\n";
 let BUILD_USAGE: const u8[:] =
     "usage: wtime-aot build module.wasm --cache DIR [--jobs N] [--time-limit SECONDS] [--target-cpu NAME] [--cdylib [--typed-callbacks]] [--backend x64|aarch64|aarch64-macos|c] [--baseline [--incremental]] [--guard-pages] [--spectre-mitigations] [--pgo-gen PATH | --pgo-use PATH] [--c-opt auto|O2|O1|O0]\n";
 
@@ -42,6 +42,8 @@ root struct Options {
     huge_pages: bool = false,
     optimize: bool = false,
     function_map: bool = false,
+    count_blocks: i64 = 0,
+    block_counts: i64 = 0,
     whole_program: bool = false,
     stack_mib: i64 = 0, // 0: the stack that the system gives the process
     c_opt: u8 = 0,
@@ -136,7 +138,8 @@ fn parse_options(argv: u8[:][:], start: i64, o: Options&, default_backend: const
         let common=a=="--target-cpu" || a=="--jobs" || a=="--time-limit" || a=="--backend" ||
             a=="--pgo-gen" || a=="--pgo-use" || a=="--c-opt";
         let specific=if build { a=="--cache" }
-            else { a=="-o" || a=="--init-export" || a=="--native-stack-mib" || a=="--host" };
+            else { a=="-o" || a=="--init-export" || a=="--native-stack-mib" || a=="--host" ||
+                a=="--count-blocks" || a=="--block-counts" };
         if !common && !specific { bad_syntax(build,"unrecognized argument ",a); }
         if i==argv.len {
             if build || a=="--c-opt" { bad_syntax(build,a," needs a value"); }
@@ -203,7 +206,9 @@ fn parse_options(argv: u8[:][:], start: i64, o: Options&, default_backend: const
         } else if a=="--init-export" {
             if v.len==0 { option_error(false,1,"missing --init-export name"); }
             o.init=i;
-        } else if a=="--host" { o.host=i; }
+        } else if a=="--count-blocks" { o.count_blocks=i; }
+        else if a=="--block-counts" { o.block_counts=i; }
+        else if a=="--host" { o.host=i; }
         else if a=="--cache" { o.cache=i; }
         else if a=="-o" { o.output=i; }
         i+=1;
@@ -238,7 +243,7 @@ fn parse_options(argv: u8[:][:], start: i64, o: Options&, default_backend: const
     }
 }
 
-fn check_target(o: const Options&) {
+fn check_target(o: const Options&, argv: u8[:][:]) {
     if o.input==0 || (o.build && o.cache==0) || (!o.build && o.output==0) { bad_syntax(o.build,""); }
     if o.baseline && o.backend!="x64" { option_error(false,2,"--baseline requires --backend x64"); }
     if o.compress && ((o.backend!="x64" && o.backend!="aarch64") || o.cdylib || o.debug || o.generate!=0 || o.profile!=0) {
@@ -249,6 +254,13 @@ fn check_target(o: const Options&) {
     }
     if o.optimize && (o.backend!="x64" || o.cdylib || !o.whole_program || !o.trusted_memory) {
         option_error(false,2,"--optimize requires standalone --backend x64 output with --whole-program and --unsafe-no-memory-checks");
+    }
+    if o.count_blocks>0 && o.block_counts>0 { option_error(false,2,"--count-blocks and --block-counts cannot be used together"); }
+    if (o.count_blocks>0 || o.block_counts>0) && (!o.optimize || o.compress || o.debug || o.generate!=0 || o.profile!=0) {
+        option_error(false,2,"--count-blocks and --block-counts require --optimize without --compress, debug info or PGO");
+    }
+    if o.count_blocks>0 && argv[o.count_blocks].len==0 || o.block_counts>0 && argv[o.block_counts].len==0 {
+        option_error(false,2,"--count-blocks and --block-counts need a path");
     }
     if o.huge_pages && (o.backend!="x64" || o.cdylib || o.compress) {
         option_error(false,2,"--huge-pages requires uncompressed standalone --backend x64 output");
