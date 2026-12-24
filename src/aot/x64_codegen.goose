@@ -4793,14 +4793,6 @@ fn x64_pick_view(m: const wdec::Module&) -> i64 {
     return if most * 8 >= offsets.len && most >= 64 { best } else { 0 };
 }
 
-// Points R14 into memory 0 once the globals are set.
-fn x64_set_view(a: X64Asm&) { if a.view != 0 { x64_lea_disp(a, R14, R12, a.view as! i32); } }
-
-// Gives R14 its usual content again, before a call that does not return from a function that uses it for a local.
-fn x64_reset_r14(a: X64Asm&, globals: i32) {
-    if a.view != 0 { x64_set_view(a); } else { x64_lea_disp(a, R14, R15, globals); }
-}
-
 fn compile_x64_emit_opt_bodies(
     a: X64Asm&,
     m: const wdec::Module&,
