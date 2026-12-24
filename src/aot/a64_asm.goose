@@ -496,6 +496,8 @@ fn a64_patch(a: A64Asm&, packed: bool = false, store_code: i64 = 0, gap: u64 = 0
 // Requests from macOS programs without a Linux equivalent.
 let MAC_SIGACTION: u32 = 0x7005;
 let MAC_FD_PATH: u32 = 0x7006;
+let MAC_SYMBOL: u32 = 0x7007;
+let MAC_CALL: u32 = 0x7008;
 
 fn a64_syscall(a: A64Asm&, nr: u32) {
     a64_movz(a,true,8,nr,0);

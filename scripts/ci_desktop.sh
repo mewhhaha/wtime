@@ -23,6 +23,8 @@ if [[ $platform == macos_arm ]]; then
     # Inputs for the executables that the Mac compiler produces by itself.
     goosew tests/fixtures/aot/standalone_host.goose --target wasm-direct --wasm-memory64 --wasm-fixed-regions \
         --wasm-max-pages 4096 -O2 -o "$tools/standalone-host.wasm"
+    goosew tests/fixtures/aot/macos_host.goose --library --target wasm-direct --wasm-memory64 --wasm-fixed-regions \
+        --wasm-max-pages 32 -O2 -o "$tools/macos-host.wasm"
     python3 -B scripts/build.py --target wtime-aot
     cp build/wtime-aot.wasm "$tools/"
 fi

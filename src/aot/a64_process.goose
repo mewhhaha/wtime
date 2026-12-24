@@ -359,7 +359,7 @@ fn a64_host_start(a: A64Asm&, start: i64) {
 // Imports of a --host module, already checked by check_host_imports.
 // Loads and stores are ordered as on x64, for memory shared with others.
 fn a64_host_primitive(a: A64Asm&, name: const u8[:], trap: i64) {
-    let params = host_params(name);
+    let params = host_params(name,a.macos);
     if params < 0 { a64_b(a,trap); return; }
     for i in params { a64_pop_x22(a,(params-1-i) as u32); }
     var result = true;
@@ -367,7 +367,9 @@ fn a64_host_primitive(a: A64Asm&, name: const u8[:], trap: i64) {
         a64_mov_rr(a,true,8,0);
         for i in 6 { a64_mov_rr(a,true,i as u32,(i+1) as u32); }
         a64_svc0(a);
-    } else if name == "host_address" { a64_add_rr(a,true,0,0,19); }
+    } else if name == "host_symbol" { a64_syscall(a,MAC_SYMBOL); }
+    else if name == "host_call" { a64_syscall(a,MAC_CALL); }
+    else if name == "host_address" { a64_add_rr(a,true,0,0,19); }
     else if name == "guest_address" {
         a64_ldr64_uoff(a,1,26,0);
         a64_add_rr(a,true,0,0,1);

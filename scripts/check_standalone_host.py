@@ -103,6 +103,7 @@ def main():
     parser.add_argument("--compiler", type=Path, help="wtime-aot.wasm, to compile and run the compiler itself")
     parser.add_argument("--backend", default="aarch64-macos")
     parser.add_argument("--qemu")
+    parser.add_argument("--host", type=Path, help="Wasm built from macos_host.goose")
     args = parser.parse_args()
     prefix = [args.qemu] if args.qemu else []
     aot, encoder = args.aot.resolve(), args.encoder.resolve()
@@ -130,6 +131,9 @@ def main():
             compile_wasm(args.program, exe, *flags)
             check_program(work / ("granted" + "".join(flags)), exe, run)
 
+        if args.host:
+            check_host(work, encoder, args.host.resolve(), compile_wasm, run)
+
         if args.compiler:
             exe, wasm = work / "compiler", args.program.resolve()
             compile_wasm(args.compiler, exe)
@@ -141,6 +145,25 @@ def main():
             assert result.returncode == 0, result
             assert direct.read_bytes() == nested.read_bytes()
     print(f"{args.backend} passed {len(TRAPS)} trap cases and all host services")
+
+
+def check_host(work, encoder, host, compile_wasm, run):
+    wat, wasm, exe = work / "host.wat", work / "host.wasm", work / "host"
+    wat.write_text("""(module
+      (import "goose" "print_i64" (func $print (param i64)))
+      (import "goose" "write" (func $write (param i64 i64)))
+      (import "env" "mac_check" (func $check (param i64 i64) (result i64)))
+      (memory (export "memory") i64 1 1)
+      (func (export "_start")
+        (call $print (call $check (i64.const 16) (i64.const 11)))
+        (call $write (i64.const 16) (i64.const 11))
+        (call $print (call $check (i64.const 16) (i64.const 11)))
+        (drop (call $check (i64.const 65530) (i64.const 11)))))""")
+    subprocess.run([encoder, "encode", wat, "-o", wasm], check=True)
+    for flags in ([], ["--opt-size"], ["--jobs", "1"], ["--guard-pages"]):
+        compile_wasm(wasm, exe, "--host", host, *flags)
+        result = run(exe, cwd=work)
+        assert (result.returncode, result.stdout) == (0, b"0module-file102"), (flags, result)
 
 
 def check_program(root, exe, run):
