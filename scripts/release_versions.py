@@ -1,3 +1,3 @@
 """Expected version of the packaged tools."""
 
-GOOSE_VERSION = "0.18.46"
+GOOSE_VERSION = "0.18.47"

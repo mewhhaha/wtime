@@ -12,17 +12,34 @@ All notable changes to `wtime` are documented in this file.
   removes tests whose outcome is known. A large translated type checker runs
   22% faster with it. See
   [the options](docs/development.md#options-for-large-trusted-programs).
+
+### Changed
+
+- Standalone x64 programs compute fewer addresses in instructions of their
+  own.
+- CI and the Docker image build with `goosew v2026.6-23`. v2026.6-18 ran out
+  of data stack on the macOS C API library.
+
+## [0.18.47] - 2026-12-24
+
+### Added
+
 - Let a forked child of a standalone x64 program finish after its parent
   (`wt_fork_detach`), wait for any child (`wt_fork_poll`), and let children
   fill the program's arrays in shared memory (`wt_lanes_open`).
 
 ### Changed
 
-- Standalone x64 programs compute fewer addresses in instructions of their
-  own.
 - With a grant for the root directory, standalone x64 programs also follow
   absolute symbolic links, and ask for the kind of a path with one system call.
 - Write an image (`wt_snapshot`) without reading memory that was never touched.
+
+### Fixed
+
+- Compile programs for aarch64 that flush standard output or report memory
+  growth (`gs_os_flush_stdout`, `emscripten_notify_memory_growth`).
+- Compile aarch64 programs and libraries with a branch over more than 1 MiB
+  of code. They failed with "relocation out of range".
 
 ## [0.18.46] - 2026-12-24
 

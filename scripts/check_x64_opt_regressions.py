@@ -3498,6 +3498,54 @@ def check_outside_call_registers(aot: str, conf: str, runner: str, tmp: Path):
             run([qemu, str(exe)])
 
 
+def check_aarch64_imports_and_far_branches(aot: str, conf: str, tmp: Path):
+    """Flushing compiles for aarch64, and so does a branch over more than 1 MiB of code."""
+    qemu = shutil.which("qemu-aarch64-static") or shutil.which("qemu-aarch64")
+    step = "(global.set 0 (i32.add (i32.mul (global.get 0) (i32.const 3)) (local.get 0)))"
+    # Enough functions for the parallel compiler, which leaves far branches to the sequential one.
+    pads = " ".join(f"(func (export \"p{i}\") (result i32) (i32.const {i}))" for i in range(40))
+    for name, count in (("near", 10), ("far", 60000)):
+        want = 1
+        for _ in range(count):
+            want = want * 3 + 5 & 0xFFFFFFFF
+        wasm = encode(conf, tmp, f"branch_{name}", f"""(module
+          (import "env" "gs_os_flush_stdout" (func $flush))
+          (import "env" "emscripten_notify_memory_growth" (func $grown (param i32)))
+          (import "env" "emscripten_notify_memory_growth" (func $grown_float (param f64)))
+          (memory (export "memory") 1) (global (mut i32) (i32.const 1)) {pads}
+          (func $f (param i32)
+            (block $done (br_if $done (i32.eqz (local.get 0)))
+              (if (local.get 0) (then {step * count}) (else unreachable))))
+          (func (export "_start")
+            (call $f (i32.const 0))
+            (if (i32.ne (global.get 0) (i32.const 1)) (then unreachable))
+            (call $f (i32.const 5)) (call $flush) (call $grown (i32.const 0)) (call $grown_float (f64.const 0))
+            (if (i32.ne (global.get 0) (i32.const {want})) (then unreachable))))""")
+        exe = tmp / f"branch_{name}"
+        for flags in ([], ["--jobs", "1"], ["--compress"], ["--debug-info"]):
+            run([aot, str(wasm), "--backend", "aarch64", *flags, "-o", str(exe)])
+            if qemu:
+                run([qemu, str(exe)])
+
+    # The second pass has to number the profile's indirect calls from the start again.
+    profile = tmp / "branch_profile"
+    calls = "(drop (call_indirect (type $t) (i32.const 0)))" * 100
+    wasm = encode(conf, tmp, "branch_profile_far", f"""(module
+      (memory (export "memory") 1) (tag) (global (mut i32) (i32.const 1))
+      (type $t (func (result i32))) (table funcref (elem $one)) (func $one (result i32) (i32.const 1))
+      (func $f (param i32) (drop (call $one)) {step * 30000})
+      (func (export "_start") (call $f (i32.const 5)) {calls}))""")
+    exe = tmp / "branch_profile_far"
+    run([aot, str(wasm), "--backend", "aarch64", "--pgo-gen", str(profile), "-o", str(exe)])
+    if qemu:
+        run([qemu, str(exe)])
+        # A 40-byte header, one count per function, then 64 bytes per indirect call.
+        data = profile.read_bytes()
+        functions, sites = struct.unpack_from("<II", data, 8)
+        counts = [struct.unpack_from("<Q", data, 40 + functions * 8 + 64 * i)[0] for i in range(sites)]
+        assert counts == [1] * 100, counts
+
+
 def main() -> int:
     build_dir = ROOT / "build"
     if len(sys.argv) > 1:
@@ -3535,6 +3583,7 @@ def main() -> int:
         check_cold_call_args(aot, conf, tmp)
         check_tail_calls_and_views(aot, conf, tmp)
         check_outside_call_registers(aot, conf, str(build_dir / "wtime-run"), tmp)
+        check_aarch64_imports_and_far_branches(aot, conf, tmp)
         check_large_library_limit(aot, conf, tmp)
         check_named_calls(aot, conf, tmp)
         check_shared_lookups(aot, conf, tmp)
