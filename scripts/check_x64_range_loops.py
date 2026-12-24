@@ -45,6 +45,15 @@ class Loop:
         self.trap += 1
         trap = f"(then (call $fail (i32.const {self.trap % 100})) unreachable)"
         index = self.index()
+        if rng.random() < 0.25:  # neighbours in one joined check that names the failing part
+            length = f"(i64x2.extract_lane 1 (local.get ${view}))"
+            last = rng.choice([1, 2, 3, 7])
+            arm = "".join(f"(if (i64.ge_u (i64.add (local.get $x) (i64.const {k})) {length}) (then (call $fail (i32.const {self.trap % 100 * 10 + k})) unreachable))"
+                          for k in range(last))
+            return f"""(if (i32.or (i64.ge_u (local.tee $x {index}) {length})
+                    (i64.ge_u (i64.add (local.get $x) (i64.const {last})) {length}))
+                  (then {arm} (call $fail (i32.const {self.trap % 100 * 10 + last})) unreachable))
+                (local.set $p (i64.add (i64x2.extract_lane 0 (local.get ${view})) (local.get $x)))"""
         if rng.random() < 0.5:  # whole elements, then the checked index
             test = rng.choice([
                 f"(i64.ge_u (local.tee $x {index}) (i64x2.extract_lane 1 (local.get ${view})))",
@@ -154,10 +163,16 @@ def main():
             count, text = module(random.Random(seed), 10)
             (tmp / "m.wat").write_text(text)
             subprocess.run(["wat2wasm", "--enable-memory64", tmp / "m.wat", "-o", tmp / "m.wasm"], check=True)
+            # Large modules skip some passes. A custom section makes one.
+            size, section = 300000, bytes([0])
+            while size > 0:
+                section += bytes([size & 127 | (128 if size > 127 else 0)])
+                size >>= 7
+            (tmp / "large.wasm").write_bytes((tmp / "m.wasm").read_bytes() + section + bytes(300000))
             # Small code skips these optimizations and is the reference.
-            variants = {"reference": ["--opt-size"], "default": [], "guards": ["--guard-pages"], "v3": ["--guard-pages", "--target-cpu", "x86-64-v3"]}
+            variants = {"reference": ["--opt-size"], "default": [], "guards": ["--guard-pages"], "v3": ["--guard-pages", "--target-cpu", "x86-64-v3"], "large": []}
             for name, flags in variants.items():
-                subprocess.run([args.aot, tmp / "m.wasm", "--backend", "x64", *flags, "-o", tmp / name], check=True, capture_output=True)
+                subprocess.run([args.aot, tmp / ("large.wasm" if name == "large" else "m.wasm"), "--backend", "x64", *flags, "-o", tmp / name], check=True, capture_output=True)
             for k in range(count):
                 results = {}
                 for name in variants:

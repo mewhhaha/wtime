@@ -158,7 +158,7 @@ fn range_match(m: const wdec::Module&, ip: i64, end: i64, locals: i64, t: FoldSt
     p.checks.clear(); p.pointers.clear(); p.hoists.clear(); p.edits.clear(); p.adds.clear(); p.stack.clear();
     for l in 0..locals {
         let v = fold_fresh(t);
-        t.values[v].holder = l;
+        t.values[v].holder = l as! i32;
         t.locals.push(v);
     }
     p.index = t.locals[p.counter];

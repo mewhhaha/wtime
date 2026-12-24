@@ -594,7 +594,7 @@ fn x64_aot_worker(slot: i64, total_slots: i64, input: const u8[:], tag: i64, out
         }
         if !baseline && (library || local_a.small) { let _ = x64_scalarize_body(m, bi, false); }
         else if !baseline {
-            let _ = x64_simplify_body(m, bi, false, fold, fold_plan, fold_dead, fold_out);
+            let _ = x64_simplify_body(m, bi, false, input.len <= X64_DEEP_BYTES, fold, fold_plan, fold_dead, fold_out);
         }
         let ce = x64_compile_func(local_a, m, bi, func_lbls, traps, grow_guards, dispatch, null, vectors,
             -1, -1, [], false, -1, [], segments, 0, traps.bounds, [], false, stack_trap, false,

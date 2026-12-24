@@ -18,12 +18,12 @@ const FOLD_OFFSET: u16 = 2; // a + imm
 const FOLD_SCALE: u16 = 3;  // a * imm
 const FOLD_UNKNOWN: i8 = -1;
 
-struct FoldValue { op: u16 = 0, known: i8 = FOLD_UNKNOWN, a: i64 = -1, b: i64 = -1, imm: u64 = 0, next: i64 = -1, holder: i64 = -1 }
+struct FoldValue { imm: u64 = 0, a: i32 = -1, b: i32 = -1, next: i32 = -1, holder: i32 = -1, op: u16 = 0, known: i8 = FOLD_UNKNOWN }
 struct FoldEntry { value: i64 = -1, start: i64 = -1 }
 struct FoldScope { writes: i64 = 0, facts: i64 = 0, condition: i64 = -1 }
 root struct FoldState {
     values: FoldValue[>..] = [],
-    heads: i64[>..] = [],
+    heads: i32[>..] = [],
     locals: i64[>..] = [],
     stack: FoldEntry[>..] = [],
     scopes: FoldScope[>..] = [],
@@ -33,17 +33,17 @@ root struct FoldState {
 
 fn fold_fresh(t: FoldState&) -> i64 { t.values.push(FoldValue {}); return t.values.len - 1; }
 fn fold_node(t: FoldState&, op: u16, a: i64, b: i64, imm: u64) -> i64 {
-    var h: u64 = (op as u64) * 0x9E3779B97F4A7C15 ^ ((a + 1) as u64) * 0xC2B2AE3D27D4EB4F ^ ((b + 1) as u64) * 0x165667B19E3779F9 ^ imm * 0xD6E8FEB86659FD93;
+    var h: u64 = ((a + 1) as u64 ^ (op as u64) << 48) * 0x9E3779B97F4A7C15 ^ (((b + 1) as u64) + imm) * 0xC2B2AE3D27D4EB4F;
     h ^= h >> 32;
     let slot = (h & ((t.heads.len - 1) as u64)) as i64;
-    var at = t.heads[slot];
+    let first = t.heads[slot];
+    var at = first as i64;
     while at >= 0 {
-        let v = t.values[at];
-        if v.op == op && v.a == a && v.b == b && v.imm == imm { return at; }
-        at = v.next;
+        if t.values[at].op == op && t.values[at].a == a && t.values[at].b == b && t.values[at].imm == imm { return at; }
+        at = t.values[at].next;
     }
-    t.values.push(FoldValue { op: op, a: a, b: b, imm: imm, next: t.heads[slot] });
-    t.heads[slot] = t.values.len - 1;
+    t.values.push(FoldValue { imm: imm, a: a as! i32, b: b as! i32, next: first, op: op });
+    t.heads[slot] = (t.values.len - 1) as! i32;
     return t.values.len - 1;
 }
 fn fold_const(t: FoldState&, imm: u64) -> i64 { return fold_node(t, FOLD_CONST, -1, -1, imm); }
@@ -200,8 +200,22 @@ fn fold_kind(op: u16) -> i64 {
     if op >= 0x45 && op <= 0x5A || op >= 0x67 && op <= 0x78 || op == 0xA7 { return 32; }
     return 0;
 }
+// Whether the pass follows an instruction. The caller checks the whole body
+// first, because the pass writes its result over the body.
+inline fn fold_supports(op: u16) -> bool {
+    return !(op == 0x1F || op == 0xD5 || op == 0xD6 || op >= 0xE0 && op <= 0xE6 || op >= 0xFB00 && op <= 0xFBFF || op == 0x08 || op == 0x0A);
+}
+inline fn fold_copy(m: wdec::Module&, out: i64&, from: i64) {
+    if out != from { m.insns[out] = m.insns[from]; }
+    out += 1;
+}
+// Write the next instruction of the result.
+inline fn fold_emit(m: wdec::Module&, out: i64&, ins: wdec::Instruction) {
+    m.insns[out] = ins;
+    out += 1;
+}
 // Put the result of an expression on the stack in its shortest form.
-fn fold_result(t: FoldState&, out: wdec::Instruction[>..]&, value: i64, start: i64, op: u16, changed: bool&) {
+fn fold_result(t: FoldState&, m: wdec::Module&, out: i64&, value: i64, start: i64, op: u16, changed: bool&) {
     var v = value;
     let kind = fold_kind(op);
     if start >= 0 && kind != 0 {
@@ -209,25 +223,38 @@ fn fold_result(t: FoldState&, out: wdec::Instruction[>..]&, value: i64, start: i
         if known == 0 || known == 1 && fold_is_truth(t, v) { v = fold_const(t, known as! u64); }
         let x = t.values[v];
         if x.op == FOLD_CONST {
-            out.resize(start, wdec::Instruction {});
-            if kind == 64 { out.push(wdec::Instruction { opcode: 0x42, imm_kind: wdec::IMM_I64, u64_val: x.imm, .. }); }
-            else { out.push(wdec::Instruction { opcode: 0x41, imm_kind: wdec::IMM_I32, a: x.imm as! u32, .. }); }
+            out = start;
             changed = true;
+            if kind == 64 { fold_emit(m, out, wdec::Instruction { opcode: 0x42, imm_kind: wdec::IMM_I64, u64_val: x.imm, .. }); }
+            else { fold_emit(m, out, wdec::Instruction { opcode: 0x41, imm_kind: wdec::IMM_I32, a: x.imm as! u32, .. }); }
         } else if x.holder >= 0 && t.locals[x.holder] == v {
-            out.resize(start, wdec::Instruction {});
-            out.push(wdec::Instruction { opcode: 0x20, imm_kind: wdec::IMM_INDEX, a: x.holder as! u32, .. });
+            out = start;
             changed = true;
+            fold_emit(m, out, wdec::Instruction { opcode: 0x20, imm_kind: wdec::IMM_INDEX, a: x.holder as! u32, .. });
         }
     }
     t.stack.push(FoldEntry { value: v, start: start });
 }
-// The length of `if trap end` at ip, or 0.
+// The length of `if trap end` at ip, or 0. Goosew may first repeat a joined
+// check in parts to name the right line: pure code and nested traps.
 fn fold_trap_length(m: const wdec::Module&, ip: i64, end: i64) -> i64 {
-    if m.insns[ip].imm_kind != wdec::IMM_BLOCK || (m.insns[ip].u64_val as! i64) != -64 { return 0; }
-    var at = ip + 1;
-    while at < end && at < ip + 4 && (m.insns[at].opcode == 0x41 || m.insns[at].opcode == 0x42 || m.insns[at].opcode == 0x20) { at += 1; }
-    if at < end && m.insns[at].opcode == 0x10 { at += 1; }
-    if at + 1 < end && m.insns[at].opcode == 0x00 && m.insns[at + 1].opcode == 0x0B { return at + 2 - ip; }
+    var depth = 0;
+    for at in ip..min(end, ip + 200) {
+        let ins = m.insns[at];
+        let op = ins.opcode;
+        if op == 0x04 {
+            if ins.imm_kind != wdec::IMM_BLOCK || (ins.u64_val as! i64) != -64 || depth == 2 { return 0; }
+            depth += 1;
+        } else if op == 0x00 {
+            if at + 1 >= end || m.insns[at + 1].opcode != 0x0B { return 0; }
+        } else if op == 0x0B {
+            if m.insns[at - 1].opcode != 0x00 { return 0; }
+            depth -= 1;
+            if depth == 0 { return at + 1 - ip; }
+        } else if op == 0x10 {
+            if at + 1 >= end || m.insns[at + 1].opcode != 0x00 { return 0; }
+        } else if op != 0x20 && op != 0x41 && op != 0x42 && !tidy_pure_unary(op, false) && !tidy_pure_binary(op) { return 0; }
+    }
     return 0;
 }
 // The `else` at depth zero, or the `end`, that follows ip.
@@ -242,7 +269,7 @@ fn fold_arm_end(m: const wdec::Module&, ip: i64, end: i64) -> i64 {
     return end;
 }
 
-fn x64_fold_body(m: wdec::Module&, bi: i64, t: FoldState&, out: wdec::Instruction[>..]&) -> bool {
+fn x64_fold_body(m: wdec::Module&, bi: i64, t: FoldState&) -> bool {
     let body = m.bodies[bi];
     let params = m.subtypes[m.functions[bi]].len1;
     let type_start = m.subtypes[m.functions[bi]].start1;
@@ -258,74 +285,75 @@ fn x64_fold_body(m: wdec::Module&, bi: i64, t: FoldState&, out: wdec::Instructio
     var skips: i64[>..] = [];
     for l in 0..locals {
         let v = fold_fresh(t);
-        t.values[v].holder = l;
+        t.values[v].holder = l as! i32;
         t.locals.push(v);
     }
-    out.clear();
+    // The result is never longer than what was read, so it replaces the body.
+    var out = start;
     var changed = false;
     var ip = start;
     while ip < end {
-        let ins = m.insns[ip];
-        let op = ins.opcode;
-        let at = out.len;
+        let op = m.insns[ip].opcode;
+        let index = m.insns[ip].a;
+        let at = out;
         if op == 0x20 {
-            let v = t.locals[ins.a];
+            let v = t.locals[index];
             let x = t.values[v];
-            out.push(ins);
-            if x.op != FOLD_CONST && x.holder >= 0 && x.holder != (ins.a as i64) && t.locals[x.holder] == v {
-                out[at].a = x.holder as! u32;
+            fold_copy(m, out, ip);
+            if x.op != FOLD_CONST && x.holder >= 0 && x.holder != (index as i64) && t.locals[x.holder] == v {
+                m.insns[at].a = x.holder as! u32;
                 changed = true;
             } else if x.op == FOLD_CONST && x.imm + 0x80000000 <= 0xFFFFFFFF {
-                let l = ins.a as i64;
+                let l = index as i64;
                 let kind = if l < params { m.val_types[type_start + l].kind } else { m.local_types[body.locals_start + l - params].kind };
-                if kind == wtype::ValKind.I64 { out[at] = wdec::Instruction { opcode: 0x42, imm_kind: wdec::IMM_I64, u64_val: x.imm, .. }; changed = true; }
-                else if kind == wtype::ValKind.I32 { out[at] = wdec::Instruction { opcode: 0x41, imm_kind: wdec::IMM_I32, a: x.imm as! u32, .. }; changed = true; }
+                if kind == wtype::ValKind.I64 { m.insns[at] = wdec::Instruction { opcode: 0x42, imm_kind: wdec::IMM_I64, u64_val: x.imm, .. }; changed = true; }
+                else if kind == wtype::ValKind.I32 { m.insns[at] = wdec::Instruction { opcode: 0x41, imm_kind: wdec::IMM_I32, a: x.imm as! u32, .. }; changed = true; }
             }
             t.stack.push(FoldEntry { value: v, start: at });
         } else if op == 0x21 || op == 0x22 {
             let e = fold_take(t);
             fold_statement(t);
-            let l = ins.a as i64;
+            let l = index as i64;
             t.locals[l] = e.value;
             t.writes.push(l);
             let holder = t.values[e.value].holder;
-            if holder < 0 || t.locals[holder] != e.value { t.values[e.value].holder = l; }
-            out.push(ins);
+            if holder < 0 || t.locals[holder] != e.value { t.values[e.value].holder = l as! i32; }
+            fold_copy(m, out, ip);
             if op == 0x22 { t.stack.push(FoldEntry { value: e.value }); }
         } else if op == 0x41 || op == 0x42 {
-            out.push(ins);
-            t.stack.push(FoldEntry { value: fold_const(t, if op == 0x41 { (ins.a as u64) } else { ins.u64_val }), start: at });
+            fold_copy(m, out, ip);
+            t.stack.push(FoldEntry { value: fold_const(t, if op == 0x41 { (index as u64) } else { m.insns[ip].u64_val }), start: at });
         } else if tidy_pure_push(op) {
-            out.push(ins);
+            fold_copy(m, out, ip);
             t.stack.push(FoldEntry { value: fold_fresh(t), start: at });
         } else if tidy_pure_unary(op, false) {
             let e = fold_take(t);
-            out.push(ins);
-            fold_result(t, out, fold_unary(t, op, ins.a as u64, e.value), e.start, op, changed);
+            fold_copy(m, out, ip);
+            fold_result(t, m, out, fold_unary(t, op, index as u64, e.value), e.start, op, changed);
         } else if tidy_pure_binary(op) {
             let r = fold_take(t);
             let l = fold_take(t);
-            out.push(ins);
-            fold_result(t, out, fold_binary(t, op, ins.a as u64, l.value, r.value), if r.start < 0 { -1 } else { l.start }, op, changed);
+            fold_copy(m, out, ip);
+            fold_result(t, m, out, fold_binary(t, op, index as u64, l.value, r.value), if r.start < 0 { -1 } else { l.start }, op, changed);
         } else if op >= 0x28 && op <= 0x35 {
             let _ = fold_take(t);
-            out.push(ins);
+            fold_copy(m, out, ip);
             t.stack.push(FoldEntry { value: fold_fresh(t) });
         } else if op >= 0x36 && op <= 0x3E || op == 0x24 || op == 0x1A {
             let _ = fold_take(t);
             if op >= 0x36 && op <= 0x3E { let _ = fold_take(t); }
             fold_statement(t);
-            out.push(ins);
+            fold_copy(m, out, ip);
         } else if op == 0x04 {
             let e = fold_take(t);
             let known = fold_known(t, e.value);
             let trap = fold_trap_length(m, ip, end);
             if trap > 0 {
                 if known == 0 && e.start >= 0 {
-                    out.resize(e.start, wdec::Instruction {});
+                    out = e.start;
                     changed = true;
                 } else {
-                    for k in 0..trap { out.push(m.insns[ip + k]); }
+                    for k in 0..trap { fold_copy(m, out, ip + k); }
                     fold_statement(t);
                     fold_learn(t, e.value, false);
                 }
@@ -334,14 +362,13 @@ fn x64_fold_body(m: wdec::Module&, bi: i64, t: FoldState&, out: wdec::Instructio
             }
             if known != FOLD_UNKNOWN && e.start >= 0 {
                 // Keep the arm in a block, so branches to its end still work.
-                out.resize(e.start, wdec::Instruction {});
+                out = e.start;
                 changed = true;
                 let other = fold_arm_end(m, ip + 1, end);
                 let has_else = other < end && m.insns[other].opcode == 0x05;
                 if known == 0 && !has_else { ip = other + 1; continue; }
-                var opened = ins;
-                opened.opcode = 0x02;
-                out.push(opened);
+                fold_copy(m, out, ip);
+                m.insns[out - 1].opcode = 0x02;
                 t.stack.clear();
                 t.scopes.push(FoldScope { writes: t.writes.len, facts: t.facts.len });
                 if known == 0 { ip = other + 1; continue; }
@@ -352,11 +379,11 @@ fn x64_fold_body(m: wdec::Module&, bi: i64, t: FoldState&, out: wdec::Instructio
             t.stack.clear();
             t.scopes.push(FoldScope { writes: t.writes.len, facts: t.facts.len, condition: e.value });
             fold_learn(t, e.value, true);
-            out.push(ins);
+            fold_copy(m, out, ip);
         } else if op == 0x02 || op == 0x03 {
             t.stack.clear();
             t.scopes.push(FoldScope { writes: t.writes.len, facts: t.facts.len });
-            out.push(ins);
+            fold_copy(m, out, ip);
             if op == 0x03 {
                 var depth = 0;
                 let first = t.values.len;
@@ -368,7 +395,7 @@ fn x64_fold_body(m: wdec::Module&, bi: i64, t: FoldState&, out: wdec::Instructio
                         let l = m.insns[k].a as i64;
                         if t.locals[l] >= first { continue; }
                         let v = fold_fresh(t);
-                        t.values[v].holder = l;
+                        t.values[v].holder = l as! i32;
                         t.locals[l] = v;
                     }
                 }
@@ -379,7 +406,7 @@ fn x64_fold_body(m: wdec::Module&, bi: i64, t: FoldState&, out: wdec::Instructio
             continue;
         } else if op == 0x05 || op == 0x0B {
             t.stack.clear();
-            out.push(ins);
+            fold_copy(m, out, ip);
             if t.scopes.len > 0 {
                 let scope = t.scopes[t.scopes.len - 1];
                 fold_leave(t, scope);
@@ -390,20 +417,16 @@ fn x64_fold_body(m: wdec::Module&, bi: i64, t: FoldState&, out: wdec::Instructio
             let e = fold_take(t);
             fold_statement(t);
             fold_learn(t, e.value, false);
-            out.push(ins);
+            fold_copy(m, out, ip);
         } else if op == 0x01 {
-            out.push(ins);
-        } else if op == 0x1F || op == 0xD5 || op == 0xD6 || op >= 0xE0 && op <= 0xE6 || op >= 0xFB00 && op <= 0xFBFF || op == 0x08 || op == 0x0A {
-            return false;
+            fold_copy(m, out, ip);
         } else {
             t.stack.clear();
-            out.push(ins);
+            fold_copy(m, out, ip);
         }
         ip += 1;
     }
     if !changed { return false; }
-    m.bodies[bi].insns_len = out.len;
-    if out.len <= end - start { for k in 0..out.len { m.insns[start + k] = out[k]; } }
-    else { m.bodies[bi].insns_start = m.insns.len; m.insns.append(out); }
+    m.bodies[bi].insns_len = out - start;
     return true;
 }

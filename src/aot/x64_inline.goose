@@ -953,21 +953,29 @@ fn x64_scalarize_body(m: wdec::Module&, bi: i64, do_const_prop: bool = true) -> 
     return any_changed;
 }
 
+// Programs up to this many Wasm bytes compile in milliseconds, so every body
+// gets all passes. In larger ones only bodies that are likely to be hot do.
+const X64_DEEP_BYTES: i64 = 262144;
+
 // Unpack the views of a body and simplify what that shows.
-fn x64_simplify_body(m: wdec::Module&, bi: i64, loads: bool, fold: FoldState&, plan: u8[>..]&, dead: bool[>..]&, out: wdec::Instruction[>..]&) -> bool {
+fn x64_simplify_body(m: wdec::Module&, bi: i64, loads: bool, deep: bool, fold: FoldState&, plan: u8[>..]&, dead: bool[>..]&, out: wdec::Instruction[>..]&) -> bool {
     var changed = x64_scalarize_body(m, bi);
     let body = m.bodies[bi];
+    if !deep && body.insns_len > 1500 { return changed; }
     var loops = false;
     for ip in body.insns_start..body.insns_start + body.insns_len {
-        if m.insns[ip].opcode != 0x03 { continue; }
+        let op = m.insns[ip].opcode;
+        if !fold_supports(op) { return changed; }
+        if op != 0x03 { continue; }
         loops = true;
         if x64_is_crc32_loop(m, bi, ip) { return changed; }
     }
-    if x64_fold_body(m, bi, fold, out) { changed = true; }
-    if tidy_body(m, bi, loads, plan, dead, out) { changed = true; }
+    if !deep && !loops && body.insns_len > 200 { return changed; }
+    if x64_fold_body(m, bi, fold) { changed = true; }
+    if deep && tidy_body(m, bi, loads, plan, dead, out) { changed = true; }
     if loops && m.memories.len > 0 && x64_range_body(m, bi, fold, out) {
         changed = true;
-        let _ = x64_fold_body(m, bi, fold, out);
+        let _ = x64_fold_body(m, bi, fold);
         let _ = tidy_body(m, bi, loads, plan, dead, out);
     }
     return changed;
@@ -1013,7 +1021,7 @@ fn x64_optimize_module(src: const wdec::Module&, dst: wdec::Module&, cdylib: boo
     var dead: bool[>..] = [];
     var out: wdec::Instruction[>..] = [];
     for bi in 0..dst.bodies.len {
-        if if tidy { x64_simplify_body(dst, bi, loads, fold, plan, dead, out) } else { x64_scalarize_body(dst, bi) } { changed = true; }
+        if if tidy { x64_simplify_body(dst, bi, loads, true, fold, plan, dead, out) } else { x64_scalarize_body(dst, bi) } { changed = true; }
     }
     return changed;
 }
