@@ -10,6 +10,10 @@ All notable changes to `wtime` are documented in this file.
   code runs, and `--block-counts PATH` lets `--optimize` use the counts. A
   translated TypeScript compiler checks a large project with 20% fewer
   instructions and in 13–15% less time.
+- Processes of a standalone x64 program can build data together:
+  `wt_word_cas` compares and swaps a word of shared memory in a few
+  instructions, and the parent can use a lane as well (`wt_lanes_enter`). See
+  [the x64 ABI](docs/wtime-aot/x64-abi.md).
 
 ### Changed
 

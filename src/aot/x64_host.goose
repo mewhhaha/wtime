@@ -611,6 +611,18 @@ fn host_wasi_io(a: X64Asm&, write: bool, wide: bool) {
     host_return(a, 4, true);
 }
 
+// Puts next in the first word of a slice if it holds old, in one step for all processes. The result is what it held.
+// Arguments: the slice's address and count, old, next.
+fn host_word_cas(a: X64Asm&, wide: bool, fault: i64) {
+    x64_mov_rm(a, wide, R8, RSP, 32);
+    x64_mov_ri32(a, RDX, 4);
+    host_range(a, R8, RDX, fault);
+    x64_mov_rm(a, false, RAX, RSP, 16);
+    x64_mov_rm(a, false, RDX, RSP, 8);
+    a.code.append([0xf0,0x43,0x0f,0xb1,0x14,0x04]); // lock cmpxchg [r12+r8],edx
+    host_return(a, 4, true);
+}
+
 fn host_wasi_args(a: X64Asm&, sizes: bool, wide: bool) {
     let fault = x64_new_label(a);
     let next = x64_new_label(a);

@@ -603,10 +603,10 @@ export fn wt_lanes_open(count: i64) -> i32 {
     return 1;
 }
 
-// In a child: what it appends to any array from now on goes to its own lane.
+// What this process appends to any array from now on goes to a lane of its own.
 // The lengths of the arrays jump there.
 export fn wt_lanes_enter(lane: i64) -> i32 {
-    if fork_fd(0) < 0 || lane < 0 || lane >= lane_count() { return 0; }
+    if lane < 0 || lane >= lane_count() { return 0; }
     let entries = store_address(guest_region_meta());
     for i in guest_region_count() {
         if buffer_get(lane_header(i)) == 0 { continue; }
@@ -642,10 +642,10 @@ fn lane_ahead(region: i64, lane: i64, end: i64) {
     let _ = sys_madvise(page, HUGE_PAGE, 25); // MADV_COLLAPSE
 }
 
-// In a child: makes what it appended so far part of the images and the memory
+// Makes what this process appended so far part of the images and the memory
 // that the parent keeps.
 export fn wt_lanes_save(lane: i64) -> i32 {
-    if fork_fd(0) < 0 || lane < 0 || lane >= lane_count() { return 0; }
+    if lane < 0 || lane >= lane_count() { return 0; }
     // Programs call this often, so keep the loop short.
     let entries = store_address(guest_region_meta());
     let ends = lane_end(0, lane);

@@ -248,6 +248,10 @@ fn x64_emit_import_stub(
         host_guest_clock(a, true, false);
         return lbl;
     }
+    if mname == "env" && iname == "wt_word_cas" && st.len1 == 4 && st.len2 == 1 {
+        host_word_cas(a, wide, trap_lbl);
+        return lbl;
+    }
     if mname == "env" && st.len1 == 0 && st.len2 == 1 &&
         (iname == "gs_os_clock_ns" || iname == "gs_os_time_ns" || iname == "bench_clock") {
         host_guest_clock(a, false, iname == "gs_os_time_ns");
