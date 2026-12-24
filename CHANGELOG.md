@@ -6,6 +6,42 @@ All notable changes to `wtime` are documented in this file.
 
 ### Added
 
+- Add `--optimize` for large trusted memory64 programs on standalone x64. It
+  compiles most functions with a new code generator that keeps values in
+  registers across a whole function, reads the same memory only once and
+  removes tests whose outcome is known. A large translated type checker runs
+  22% faster with it. See
+  [the options](docs/development.md#options-for-large-trusted-programs).
+
+### Changed
+
+- Standalone x64 programs compute fewer addresses in instructions of their
+  own.
+
+## [0.18.45] - 2026-12-24
+
+### Changed
+
+- The x64 backend uses three-operand vector instructions on x86-64-v3 and
+  newer, reads constants and stack slots as operands, and moves single lanes
+  directly between vectors and memory. Functions with vector locals in
+  shared libraries get the cleanup of repeated work that standalone programs
+  already had. Drawing a glyph from an opened font with squid-font takes 5% to
+  13% less time than with v0.18.44.
+
+### Fixed
+
+- Standalone x64 programs could compute wrong results after an unused vector
+  that a block returned: the cleanup dropped one stack slot instead of two.
+
+## [0.18.44] - 2026-12-24
+
+### Added
+
+- Link host modules into programs for Apple silicon too, with `--host` and
+  `--backend aarch64-macos`. macOS has no stable system call numbers, so such
+  a host finds C functions by name with `host_symbol` and calls them with
+  `host_call`.
 - Add `--whole-program`, `--unsafe-no-memory-checks`, `--huge-pages` and
   `--function-map` for standalone x64 programs, and let sparse memories
   reserve 8 TiB of address space. See
@@ -19,6 +55,13 @@ All notable changes to `wtime` are documented in this file.
 
 ### Changed
 
+- Standalone x64 programs keep array views in plain registers, drop checks
+  whose answer is already known, and check the bounds of simple counted loops
+  once instead of for every element. Compared with v0.18.43, an H.264
+  encoder runs about 1.35 times as fast, filling a picture 2.3 times, and
+  SHA-256 1.2 times and BLAKE2b 1.4 times on long messages.
+  Modules over 256 KB get these passes only in small functions and loops, so
+  that they compile at most about 10% longer.
 - With a grant for the root directory, standalone x64 programs also follow
   absolute symbolic links, and ask for the kind of a path with one system call.
 - Clean up inlined blocks, dead writes and trap branches before x64 code

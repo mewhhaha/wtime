@@ -444,11 +444,11 @@ imports.
 ### Host modules for standalone programs
 
 `wtime-aot program.wasm --host host.wasm -o program` links a second module, the
-host, into a standalone Linux executable for x64 or arm64. The program can then import the
-host's function exports from `env`. Write the host in Goose and compile it with
+host, into a standalone executable for Linux on x64 or arm64, or for Apple silicon.
+The program can then import the host's function exports from `env`. Write the host in Goose and compile it with
 `goosew host.goose --library --target wasm-direct --wasm-memory64
 --wasm-fixed-regions --wasm-max-pages 32 -O2 -o host.wasm`. No C compiler or loader is involved.
-System call numbers and some structures differ between x64 and arm64, so build
+System call numbers and some structures differ between platforms, so build
 one host for each.
 
 The host is trusted. Only it can import these functions from `env`. All values
@@ -456,7 +456,9 @@ are i64, and a slice is an offset and a length.
 
 | Import | Effect |
 | --- | --- |
-| `host_syscall(number, a, b, c, d, e, f)` | Calls Linux and returns the raw result, a negative errno on failure |
+| `host_syscall(number, a, b, c, d, e, f)` | Linux only. Calls the kernel and returns the raw result, a negative errno on failure |
+| `host_symbol(name)` | macOS only. Address of a C function or variable, given the native address of its zero-terminated name. Zero if there is none |
+| `host_call(function, a, b, c, d, e, f)` | macOS only. Calls a C function and returns the whole result register |
 | `guest_check(offset, size)` | Ends the program unless the span lies in its memory 0 |
 | `guest_address(offset)` | Native address of an offset in the program's memory 0 |
 | `host_address(slice)` | Native address of a slice in the host's own memory |
@@ -478,8 +480,16 @@ trying them: `vfork`, `clone3`, `clone` with `CLONE_VM`, `rt_sigreturn`, and
 `rt_sigaction` with a handler. With `--guard-pages` a bad native address may be
 reported as a Wasm memory trap.
 
+macOS keeps its system calls private, so a host for `--backend aarch64-macos`
+calls libSystem by name instead. `host_symbol` finds what `dlsym` finds in the
+libraries loaded so far, and `dlopen` can load more. Arguments and results are
+integers or addresses. The upper half of an `int` result is undefined, so sign-extend
+it. Read `errno` through `__error`. `host_call` also passes `c` to `f` on the stack,
+where variadic functions with two named parameters, such as `fcntl`, `ioctl` and
+`open`, look for the rest. Other variadic functions can't be called.
+
 Without `--host`, unknown imports are still refused. The option can't be used
-with `--cdylib`, `build` or the `c` and `aarch64-macos` backends.
+with `--cdylib`, `build` or the `c` backend.
 
 ## 4. Opt-In Hardening & Multi-Tenant Controls
 

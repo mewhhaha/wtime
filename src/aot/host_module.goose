@@ -21,8 +21,9 @@ fn host_import(name: const u8[:]) -> bool {
 }
 
 // Argument count of each import wtime-aot offers a --host module, or -1.
-fn host_params(name: const u8[:]) -> i64 {
-    if name == "host_syscall" { return 7; }
+fn host_params(name: const u8[:], macos: bool) -> i64 {
+    if name == (if macos { "host_call" } else { "host_syscall" }) { return 7; }
+    if name == "host_symbol" { return if macos { 1 } else { -1 }; }
     if name == "host_copy" || name == "host_cas32" { return 3; }
     if name == "host_address" || name == "guest_check" || name == "host_store32" || name == "host_store64" ||
         name == "host_swap32" || name == "host_add32" { return 2; }
@@ -31,7 +32,7 @@ fn host_params(name: const u8[:]) -> i64 {
 }
 
 // What both backends can link: one memory, no tables and only the imports above.
-fn check_host_module(lib: const wdec::Module&) -> wtype::Error {
+fn check_host_module(lib: const wdec::Module&, macos: bool = false) -> wtype::Error {
     if lib.memories.len > 1 {
         return wtype::err_new(wtype::ErrorKind.Link,"the --host module has several memories; compile it with --wasm-fixed-regions");
     }
@@ -51,7 +52,7 @@ fn check_host_module(lib: const wdec::Module&) -> wtype::Error {
         let ty = lib.subtypes[imp.type_idx];
         let name = wdec::mod_slice(lib,imp.name_span);
         let results = if name == "guest_check" || name == "host_copy" || starts_with(name,"host_store") { 0 } else { 1 };
-        if wdec::mod_slice(lib,imp.module_span) != "env" || host_params(name) != ty.len1 || ty.len2 != results {
+        if wdec::mod_slice(lib,imp.module_span) != "env" || host_params(name,macos) != ty.len1 || ty.len2 != results {
             return wtype::err_new(wtype::ErrorKind.Link,"unknown import in the --host module");
         }
         for i in ty.len1 + ty.len2 {

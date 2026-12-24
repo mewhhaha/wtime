@@ -312,6 +312,20 @@ the final iteration to the original loop so the exit test still runs on
 exact vector multiples. The [loop tests](../scripts/check_x64_loops.py)
 compare native and generic builds at vector boundaries and on traps.
 
+The [range pass](../src/aot/x64_range.goose) copies an innermost loop that
+counts up to a fixed bound and moves its index checks in front of the copy.
+The original loop follows it and runs when those checks fail, so a trap
+still comes after the same writes. Memory accesses keep their own checks.
+Modules over 256 KB get this pass and the [folding pass](../src/aot/x64_fold.goose)
+only in functions of up to 1,500 instructions, to keep compile times low.
+The [range tests](../scripts/check_x64_range_loops.py) run random loops
+with bounds at their edges against a build without the pass.
+
+The [lane pass](../src/aot/x64_lanes.goose) turns 64-bit loads into half a
+vector, and stores of single 32- and 64-bit lanes, into lane loads and stores. The
+[vector tests](../scripts/check_x64_vectors.py) compare random vector programs,
+including those that trap, with the C backend at each CPU level.
+
 The x64 compiler emits repeated stores for long runs of identical eight-byte
 words in active data segments and repeated references in element segments.
 It checks each segment before writing and preserves initialization order,
@@ -872,8 +886,8 @@ Guest compilation still defaults to the current host CPU. For Linux x64 run
 
 ```sh
 python3 -B scripts/build.py --target wtime-run --system-tls --out-dir build/tls
-python3 -B scripts/package_release.py --target x86_64-unknown-linux-gnu --tag v0.18.43 --tls-dir build/tls
-python3 -B scripts/check_release_archives.py --target x86_64-unknown-linux-gnu --tag v0.18.43
+python3 -B scripts/package_release.py --target x86_64-unknown-linux-gnu --tag v0.18.45 --tls-dir build/tls
+python3 -B scripts/check_release_archives.py --target x86_64-unknown-linux-gnu --tag v0.18.45
 ```
 
 The packager stages four tools, the C SDK and a SHA-256 manifest under

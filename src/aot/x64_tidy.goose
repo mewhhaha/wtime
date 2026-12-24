@@ -32,20 +32,40 @@ fn tidy_pure_binary(op: u16) -> bool {
     return (op >= 0x46 && op <= 0x4F) || (op >= 0x51 && op <= 0x5A) || (op >= 0x6A && op <= 0x6C)
         || (op >= 0x71 && op <= 0x78) || (op >= 0x7C && op <= 0x7E) || (op >= 0x83 && op <= 0x8A) || op == 0xFD1E;
 }
-// Remove the producers of `count` operands from the end of `out`, or drop them.
-fn tidy_drop(out: wdec::Instruction[>..]&, floor: i64, loads: bool) {
-    var count = 1;
-    while count > 0 {
-        if out.len > floor {
-            let op = out[out.len - 1].opcode;
-            if tidy_pure_push(op) { let _ = out.pop(); count -= 1; continue; }
-            if op == 0x22 { out[out.len - 1].opcode = 0x21; count -= 1; continue; }
-            if tidy_pure_unary(op, loads) { let _ = out.pop(); continue; }
-            if tidy_pure_binary(op) { let _ = out.pop(); count += 1; continue; }
+// Remove the producers of the last operand from the end of `out`, or drop what
+// is left. `vector` tells whether the operand is a v128, which a drop has to
+// know because it takes two stack slots.
+fn tidy_drop(out: wdec::Instruction[>..]&, floor: i64, loads: bool, vector: bool) {
+    var count: i64 = 1;
+    // One bit for each operand still to remove, the top one lowest.
+    var vectors: u64 = if vector { 1 } else { 0 };
+    while count > 0 && count < 64 {
+        if out.len <= floor { break; }
+        let op = out[out.len - 1].opcode;
+        if tidy_pure_push(op) { let _ = out.pop(); count -= 1; vectors >>= 1; continue; }
+        if op == 0x22 { out[out.len - 1].opcode = 0x21; count -= 1; vectors >>= 1; continue; }
+        if tidy_pure_unary(op, loads) {
+            let _ = out.pop();
+            vectors = (vectors & ~(1 as u64)) | (if op == 0xFD1D { 1 } else { 0 });
+            continue;
+        }
+        if tidy_pure_binary(op) {
+            // Only i64x2.replace_lane takes a vector, below its scalar.
+            let _ = out.pop();
+            count += 1;
+            vectors = ((vectors >> 1) << 2) | (if op == 0xFD1E { 2 } else { 0 });
+            continue;
         }
         break;
     }
-    for _ in 0..count { out.push(wdec::Instruction { opcode: 0x1A, imm_kind: wdec::IMM_NONE, .. }); }
+    for k in 0..count {
+        out.push(wdec::Instruction { opcode: 0x1A, imm_kind: wdec::IMM_NONE, aux: ((vectors >> (k as u64)) & 1) as! u8, .. });
+    }
+}
+fn tidy_vector_local(m: const wdec::Module&, bi: i64, l: i64) -> bool {
+    let ty = m.subtypes[m.functions[bi]];
+    let kind = if l < ty.len1 { m.val_types[ty.start1 + l].kind } else { m.local_types[m.bodies[bi].locals_start + l - ty.len1].kind };
+    return kind == wtype::ValKind.V128;
 }
 fn tidy_negated(op: u16) -> u16 {
     // Integer comparisons come in complementary pairs, eq/ne first.
@@ -71,37 +91,40 @@ fn tidy_dead_writes(m: const wdec::Module&, start: i64, end: i64, locals: i64, d
     var frames: TidyFrame[>..] = [];
     // Per frame: the set live at its branch target, then the set after an else.
     var sets: u64[>..] = [];
-    // Reads inside each loop, found by a forward scan.
+    // Reads inside each loop that can see a value from before it, found by a
+    // forward scan. A write directly in the loop body covers all later reads.
     var loop_reads: u64[>..] = [];
+    var loop_writes: u64[>..] = [];
     var loop_ids: i64[>..] = [];
     var open: i64[>..] = [];
+    // The loop that a given `end` closes, -1 for other blocks.
+    var closing: i32[>..] = [];
+    closing.resize(end - start, -1);
     for ip in start..end {
         let op = m.insns[ip].opcode;
         if op == 0x02 || op == 0x04 { open.push(-1); }
         else if op == 0x03 {
             open.push(loop_ids.len);
             loop_ids.push(ip);
-            for _ in 0..words { loop_reads.push(0); }
-        } else if op == 0x0B { if open.len > 0 { let _ = open.pop(); } }
+            for _ in 0..words { loop_reads.push(0); loop_writes.push(0); }
+        } else if op == 0x0B { if open.len > 0 { closing[ip - start] = open.pop() as! i32; } }
         else if op == 0x20 {
             let l = m.insns[ip].a as i64;
-            for id in open { if id >= 0 { loop_reads[id * words + l / 64] |= (1 as u64) << ((l & 63) as u64); } }
+            let bit = (1 as u64) << ((l & 63) as u64);
+            var k = open.len - 1;
+            while k >= 0 {
+                let id = open[k];
+                if id >= 0 {
+                    if (loop_writes[id * words + l / 64] & bit) != 0 { break; }
+                    loop_reads[id * words + l / 64] |= bit;
+                }
+                k -= 1;
+            }
+        } else if (op == 0x21 || op == 0x22) && open.len > 0 && open[open.len - 1] >= 0 {
+            let l = m.insns[ip].a as i64;
+            loop_writes[open[open.len - 1] * words + l / 64] |= (1 as u64) << ((l & 63) as u64);
         } else if op == 0x1F || op == 0x08 || op == 0x0A || op == 0xD5 || op == 0xD6
             || (op >= 0xE0 && op <= 0xE6) || op >= 0xFB00 && op <= 0xFBFF { return false; }
-    }
-    var next_loop = loop_ids.len;
-    // The loop a given `end` closes is found by matching from the back, where
-    // frames nest the same way.
-    var closing: i64[>..] = [];
-    closing.resize(end - start, -1);
-    open.clear();
-    var seen = 0;
-    for ip in start..end {
-        let op = m.insns[ip].opcode;
-        if op == 0x02 || op == 0x04 { open.push(-1); }
-        else if op == 0x03 { open.push(seen); seen += 1; }
-        else if op == 0x0B && open.len > 0 { closing[ip - start] = open.pop(); }
-        else if op == 0x0B { closing[ip - start] = -2; }
     }
     var ip = end - 1;
     while ip >= start {
@@ -258,10 +281,10 @@ fn tidy_body(m: wdec::Module&, bi: i64, loads: bool, plan: u8[>..]&, dead: bool[
             continue;
         }
         if dead[ip - start] {
-            if op == 0x21 { tidy_drop(out, floor, loads); }
+            if op == 0x21 { tidy_drop(out, floor, loads, tidy_vector_local(m, bi, ins.a as i64)); }
             continue;
         }
-        if op == 0x1A { tidy_drop(out, floor, loads); continue; }
+        if op == 0x1A { tidy_drop(out, floor, loads, ins.aux == 1); continue; }
         if loads && op >= 0x28 && op <= 0x35 && ins.b == 0 && out.len >= floor + 3 && out[out.len - 1].opcode == 0x7C
             && out[out.len - 2].opcode == 0x42 && out[out.len - 2].u64_val < 0x1000000 && ins.u64_val < 0x1000000 {
             ins.u64_val += out[out.len - 2].u64_val;

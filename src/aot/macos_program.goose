@@ -5,6 +5,7 @@ import types.error;
 import decode.module;
 import aot.a64_asm;
 import aot.a64_codegen;
+import aot.host_module;
 import aot.mac_frame;
 import aot.macho;
 import aot.pgo;
@@ -252,6 +253,28 @@ fn macos_host(a: A64Asm&, m: MacImports&) {
     host_call(a,h,"_fcntl");
     a64_b(a,h.integer);
     a64_bind(a,next);
+
+    if HOST_MODULE.len > 0 {
+        next = host_case(a,MAC_SYMBOL);
+        a64_mov_rr(a,true,1,0);
+        a64_mov_imm64(a,0,0xfffffffffffffffe); // RTLD_DEFAULT
+        host_call(a,h,"_dlsym");
+        a64_b(a,h.done);
+        a64_bind(a,next);
+
+        // The function in X0 receives X1..X6 as its arguments. Variadic
+        // functions such as fcntl, open and ioctl look for the third one and
+        // those after it on the stack, so pass these there too.
+        next = host_case(a,MAC_CALL);
+        a64_frame(a,32,true);
+        for i in 4 { a64_str64_uoff(a,(i as u32)+3,31,8*(i as u32)); }
+        a64_mov_rr(a,true,16,0);
+        for i in 6 { a64_mov_rr(a,true,i as u32,(i as u32)+1); }
+        a64_emit(a,0xd63f0200); // blr x16
+        a64_frame(a,32,false);
+        a64_b(a,h.done);
+        a64_bind(a,next);
+    }
 
     a64_mov_imm64(a,0,0xffffffffffffffda); // ENOSYS
     a64_b(a,h.done);
