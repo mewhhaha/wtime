@@ -3398,6 +3398,27 @@ def check_fused_bounds_checks(aot: str, conf: str, tmp: Path) -> None:
             assert sets[0] == sets[1], f"bounds checks not fused: {sets}"
 
 
+def check_dead_vector_block(aot: str, conf: str, tmp: Path) -> None:
+    # Dropping the vector that a block returns takes two stack slots.
+    wasm = encode(conf, tmp, "dead-vector-block", """(module
+      (func $work (param $p i32) (result i64) (local $v v128) (local $w v128)
+        (i64.add (i64.const 1000)
+          (block (result i64)
+            (i64.extend_i32_u (local.get $p))
+            (block (result v128)
+              (drop (br_if 0 (v128.const i64x2 7 9) (local.get $p)))
+              (i64x2.splat (i64.extend_i32_u (local.get $p))))
+            (local.set $v)
+            (local.set $w (v128.const i64x2 3 4))
+            (i64.add (i64x2.extract_lane 0 (local.get $w))))))
+      (func (export "_start")
+        (if (i64.ne (call $work (i32.const 0)) (i64.const 1003)) (then unreachable))
+        (if (i64.ne (call $work (i32.const 5)) (i64.const 1008)) (then unreachable))))""")
+    exe = tmp / "dead-vector-block"
+    run([aot, str(wasm), "--backend", "x64", "-o", str(exe)])
+    run([str(exe)])
+
+
 def check_dead_try_table(aot, conf, tmp):
     """The folding pass must skip bodies with handlers, even in arms that never run."""
     wat = """(module
@@ -3421,6 +3442,62 @@ def check_dead_try_table(aot, conf, tmp):
     assert run([str(exe)]).stdout == "1006\n"
 
 
+def check_outside_call_registers(aot: str, conf: str, runner: str, tmp: Path):
+    """A function that calls or tail-calls outside code keeps its caller's registers."""
+    n = 9
+    mask = 0xFFFFFFFF
+    step = " ".join(f"(local.set {i} (i32.add (i32.mul (local.get {i}) (i32.const 3)) (local.get {(i + 1) % n})))"
+                    for i in range(n))
+    values = [i + 1 for i in range(n)]
+    for _ in range(20):
+        for i in range(n):
+            values[i] = values[i] * 3 + values[(i + 1) % n] & mask
+    checks = " ".join(f"(if (i32.ne (local.get {i}) (i32.const {v})) (then unreachable))" for i, v in enumerate(values))
+    args = " ".join(f"(local.get {i})" for i in range(4))
+    calls = {
+        "table": f"(return_call_indirect (type $t) {args} (i32.const 1))",
+        "reference": f"(return_call_ref $t {args} (ref.func $sum))",
+        "import": f"(return_call $write {args})",
+        "table-import": f"(return_call_indirect (type $t) {args} (i32.const 0))",
+        "plain-import": f"(call $write {args})",
+        "plain-table-import": f"(call_indirect (type $t) {args} (i32.const 0))",
+        # On aarch64, a frame of 32 KiB needs a scratch register to address its slots.
+        "large-frame": "(i32.wrap_i64 (local.get 4200))",
+    }
+    # Long enough that the compiler does not inline the function.
+    pad = "(global.set 0 (i32.add (global.get 0) (i32.const 1)))" * 60
+    qemu = shutil.which("qemu-aarch64-static") or shutil.which("qemu-aarch64")
+    for name, call in calls.items():
+        large = name == "large-frame"
+        extra = f"(local {'i64 ' * 4200})" if large else ""
+        touch = "(local.set 4200 (i64.add (local.get 4199) (local.get 4201)))" if large else ""
+        # The call writes zero vectors, so the import has no output.
+        wasm = encode(conf, tmp, f"outside_registers_{name}", f"""(module
+          (type $t (func (param i32 i32 i32 i32) (result i32)))
+          (import "wasi_snapshot_preview1" "fd_write" (func $write (type $t)))
+          (memory (export "memory") 1) (table funcref (elem $write $sum)) (elem declare func $sum)
+          (func $sum (type $t) (i32.add (i32.add (local.get 0) (local.get 1)) (i32.add (local.get 2) (local.get 3))))
+          (global (mut i32) (i32.const 0))
+          (func $outside (type $t) {extra} {pad} {touch} {call})
+          (func $middle (type $t) {pad} (i32.add (call $outside {args}) (i32.const 1)))
+          (func $live (local {"i32 " * n}) (local $n i32)
+            {" ".join(f"(local.set {i} (i32.const {i + 1}))" for i in range(n))}
+            (loop $l {step}
+              (drop (call $outside (i32.const 1) (i32.const 64) (i32.const 0) (i32.const 72)))
+              {step}
+              (drop (call $middle (i32.const 1) (i32.const 64) (i32.const 0) (i32.const 72)))
+              (br_if $l (i32.lt_u (local.tee $n (i32.add (local.get $n) (i32.const 1))) (i32.const 10))))
+            {checks})
+          (func (export "_start") (call $live)))""")
+        run([runner, str(wasm)])
+        exe = tmp / f"outside_registers_{name}"
+        run([aot, str(wasm), "--backend", "x64", "-o", str(exe)])
+        run([str(exe)])
+        if qemu:
+            run([aot, str(wasm), "--backend", "aarch64", "-o", str(exe)])
+            run([qemu, str(exe)])
+
+
 def main() -> int:
     build_dir = ROOT / "build"
     if len(sys.argv) > 1:
@@ -3433,6 +3510,7 @@ def main() -> int:
         tmp = Path(td)
         check_r22_audit_regressions(aot, conf, cli, wgoose, tmp)
         check_dead_try_table(aot, conf, tmp)
+        check_dead_vector_block(aot, conf, tmp)
         check_cold_stub_vol_pinned(aot, conf, cli, tmp)
         check_cold_trap_inline_and_copy_prop(aot, conf, cli, tmp)
         check_crc32_avx2_and_leaf_traps(aot, conf, tmp)
@@ -3456,6 +3534,7 @@ def main() -> int:
         check_fused_bounds_checks(aot, conf, tmp)
         check_cold_call_args(aot, conf, tmp)
         check_tail_calls_and_views(aot, conf, tmp)
+        check_outside_call_registers(aot, conf, str(build_dir / "wtime-run"), tmp)
         check_large_library_limit(aot, conf, tmp)
         check_named_calls(aot, conf, tmp)
         check_shared_lookups(aot, conf, tmp)

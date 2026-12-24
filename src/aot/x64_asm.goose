@@ -212,6 +212,8 @@ root struct X64Asm {
     last_push_len: u8 = 0,
     last_push_reg: u8 = 0,
     last_label_end: i64 = -1,
+    vex: bool = false, // Encode packed operations with three operands.
+    vec: X64Vec = X64Vec {},
     // Preserve rel32 fixups when an incremental body branches into
     // another body or a shared stub. Local short jumps can move intact.
     first_local_label: i64 = 0,
@@ -444,6 +446,7 @@ fn x64_pop(a: X64Asm&, r: u8) {
         let _ = a.code.pop();
         if a.last_push_len == 2 { let _ = a.code.pop(); }
         a.last_push_end = -1;
+        a.vec.end = -1;
         return;
     }
     if (r & 8) != 0 { a.code.push(0x41); }
@@ -1245,6 +1248,139 @@ fn x64_vex_rrr(a: X64Asm&, map: u8, pp: u8, wide: bool, op: u8, dst: u8, v: u8, 
     x64_modrm_reg(a,dst,src);
 }
 
+// Packed operations with three operands. The last one emitted can still
+// change: a copy or load that only feeds the next operation becomes its
+// operand, and a result moved into a local is computed there.
+const LAST_NONE: u8 = 0;
+const LAST_OP: u8 = 1;    // result in the reg field
+const LAST_COPY: u8 = 2;  // from register `src`
+const LAST_RIP: u8 = 3;   // from the constant `src`
+const LAST_FRAME: u8 = 4; // from [rbp + src]
+const LAST_SHIFT: u8 = 5; // result in the vvvv field
+struct X64Vec { kind: u8 = 0, dst: u8 = 0, src: i64 = 0, start: i64 = 0, end: i64 = -1 }
+
+fn x64_vec_last(a: const X64Asm&, dst: u8) -> u8 {
+    if a.recording_layout || a.splitting || a.outlining || a.debug_info
+        || a.vec.end != a.code.len || a.last_label_end >= a.code.len || a.vec.dst != dst { return LAST_NONE; }
+    return a.vec.kind;
+}
+
+// Take back the last copy or load.
+fn x64_vec_undo(a: X64Asm&) -> i64 {
+    a.code.resize(a.vec.start, 0);
+    if a.vec.kind == LAST_RIP { let _ = a.fixups.pop(); }
+    a.vec.end = -1;
+    return a.vec.src;
+}
+
+// dst = op(v, operand), where the operand is a register, a constant or a frame
+// slot as told by kind. Operations with one operand pass zero for v.
+fn x64_vec_emit(a: X64Asm&, map: u8, pp: u8, op: u8, dst: u8, v: u8, kind: u8, src: i64) {
+    let start = a.code.len;
+    let high: u8 = if kind == LAST_COPY && src >= 8 { 0x20 } else { 0 };
+    let tail = ((v ^ 15) << 3) | pp;
+    if map == 1 && high == 0 {
+        a.code.push(0xC5);
+        a.code.push((0x80 ^ ((dst & 8) << 4)) | tail);
+    } else {
+        a.code.push(0xC4);
+        a.code.push((0xE0 ^ ((dst & 8) << 4) ^ high) | map);
+        a.code.push(tail);
+    }
+    a.code.push(op);
+    if kind == LAST_COPY { x64_modrm_reg(a, dst, src as! u8); }
+    else if kind == LAST_FRAME { x64_modrm_disp(a, dst, RBP, src as! i32); }
+    else {
+        a.code.push(((dst & 7) << 3) | 5);
+        a.fixups.push(X64Fixup { pos: a.code.len, label: src, kind: 2 });
+        a.code.append([0 as u8, 0 as u8, 0 as u8, 0 as u8]);
+    }
+    a.vec = X64Vec { kind: LAST_OP, dst: dst, start: start, end: a.code.len, .. };
+}
+
+fn x64_vec_commutes(map: u8, op: u8) -> bool {
+    if map == 2 { return op >= 0x38 && op <= 0x40; }
+    return op == 0x58 || op == 0x59 || op == 0xD4 || op == 0xD5 || op >= 0xDA && op <= 0xDE && op != 0xD8
+        || op == 0xE0 || op == 0xE3 || op == 0xE4 || op == 0xE5 || op >= 0xEA && op <= 0xEF && op != 0xE8
+        || op == 0xF4 || op == 0xF5 || op >= 0xFC;
+}
+
+// dst = op(l, r). dead: nothing reads r afterwards.
+fn x64_vec_op(a: X64Asm&, map: u8, pp: u8, op: u8, dst: u8, l: u8, r: u8, dead: bool = false) {
+    let from_r = x64_vec_last(a, r);
+    if from_r != LAST_NONE && r != l && (dead || r == dst) && from_r >= LAST_COPY && from_r <= LAST_FRAME {
+        let src = x64_vec_undo(a);
+        x64_vec_emit(a, map, pp, op, dst, l, from_r, src);
+        return;
+    }
+    let from_l = x64_vec_last(a, l);
+    if l == dst && from_l == LAST_COPY {
+        let src = x64_vec_undo(a);
+        x64_vec_emit(a, map, pp, op, dst, src as! u8, LAST_COPY, if r == l { src } else { r as i64 });
+        return;
+    }
+    if l == dst && r != l && (from_l == LAST_RIP || from_l == LAST_FRAME) && x64_vec_commutes(map, op) {
+        let src = x64_vec_undo(a);
+        x64_vec_emit(a, map, pp, op, dst, r, from_l, src);
+        return;
+    }
+    x64_vec_emit(a, map, pp, op, dst, l, LAST_COPY, r as i64);
+}
+
+// dst = op(r) for operations with one operand.
+fn x64_vec_unary(a: X64Asm&, map: u8, pp: u8, op: u8, dst: u8, r: u8) {
+    let from = x64_vec_last(a, r);
+    if r == dst && from >= LAST_COPY && from <= LAST_FRAME {
+        let src = x64_vec_undo(a);
+        x64_vec_emit(a, map, pp, op, dst, 0, from, src);
+        return;
+    }
+    x64_vec_emit(a, map, pp, op, dst, 0, LAST_COPY, r as i64);
+}
+
+// Load or copy into dst in a form that the next operation can absorb.
+fn x64_vec_move(a: X64Asm&, dst: u8, kind: u8, src: i64) {
+    x64_vec_emit(a, 1, if kind == LAST_COPY { 1 } else { 2 }, 0x6F, dst, 0, kind, src);
+    a.vec.kind = kind;
+    a.vec.src = src;
+}
+
+// Let the last operation write to `to` instead of `from`, whose value nothing
+// else reads.
+fn x64_vec_retarget(a: X64Asm&, from: u8, to: u8) -> bool {
+    let kind = x64_vec_last(a, from);
+    if kind == LAST_NONE { return false; }
+    let at = a.vec.start;
+    let long: i64 = if a.code[at] == 0xC4 { 1 } else { 0 };
+    if kind == LAST_SHIFT {
+        a.code[at + 1 + long] = (a.code[at + 1 + long] & 0x87) | ((to ^ 15) << 3);
+    } else {
+        a.code[at + 1] = (a.code[at + 1] & 0x7F) | (if to < 8 { 0x80 } else { 0 });
+        a.code[at + 3 + long] = (a.code[at + 3 + long] & 0xC7) | ((to & 7) << 3);
+    }
+    a.vec.dst = to;
+    return true;
+}
+
+// How a legacy packed operation reads its operands: 2 for dst = op(dst, src),
+// 1 for dst = op(src), 0 to keep the legacy encoding.
+fn x64_vec_shape(prefix: u8, op: u8) -> i32 {
+    if prefix != 0 && prefix != 0x66 {
+        return if prefix == 0xF3 && (op == 0x5B || op == 0xE6) { 1 } else { 0 };
+    }
+    if op == 0x51 || op == 0x5B { return 1; }
+    if op >= 0x54 && op <= 0x59 || op >= 0x5C && op <= 0x5F || op == 0x14 || op == 0x15 { return 2; }
+    if prefix == 0 { return 0; }
+    if op >= 0x60 && op <= 0x6D || op >= 0x74 && op <= 0x76 || op >= 0xD1 && op <= 0xD5
+        || op >= 0xD8 && op <= 0xE5 || op >= 0xE8 && op <= 0xEF || op >= 0xF1 && op <= 0xF6 || op >= 0xF8 && op <= 0xFE { return 2; }
+    return 0;
+}
+fn x64_vec_shape38(op: u8) -> i32 {
+    if op <= 0x0B || op >= 0x28 && op <= 0x29 || op == 0x2B || op >= 0x37 && op <= 0x40 { return 2; }
+    if op >= 0x1C && op <= 0x1E || op >= 0x20 && op <= 0x25 || op >= 0x30 && op <= 0x35 { return 1; }
+    return 0;
+}
+
 fn x64_vex_shift_imm(a: X64Asm&, sh_op: u8, ext: u8, dst: u8, src: u8, imm: u8) {
     x64_vex_rrr(a, 1, 1, false, sh_op, ext, dst, src);
     a.code.push(imm);
@@ -1424,6 +1560,7 @@ fn x64_splice_to_cold(a: X64Asm&, entry_lbl: i64, c0: i64, fx0: i64, lbl0: i64) 
     a.code.resize(c0, 0);
     a.fixups.resize(fx0, X64Fixup {});
     a.last_push_end = -1;
+    a.vec.end = -1;
     a.last_label_end = -1;
 }
 
@@ -1488,6 +1625,7 @@ fn x64_splice_to_loop_tail(a: X64Asm&, entry_lbl: i64, c0: i64, fx0: i64, lbl0: 
                 a.code.resize(c0, 0);
                 a.fixups.resize(fx0, X64Fixup {});
                 a.last_push_end = -1;
+                a.vec.end = -1;
                 a.last_label_end = -1;
                 return;
             }
@@ -1527,6 +1665,7 @@ fn x64_splice_to_loop_tail(a: X64Asm&, entry_lbl: i64, c0: i64, fx0: i64, lbl0: 
     a.code.resize(c0, 0);
     a.fixups.resize(fx0, X64Fixup {});
     a.last_push_end = -1;
+    a.vec.end = -1;
     a.last_label_end = -1;
 }
 
@@ -1570,11 +1709,13 @@ fn x64_flush_loop_tail(a: X64Asm&, next_lbl: i64 = -1) {
     a.ltail_stub_fxn.clear();
     a.ltail_owner = -1;
     a.last_push_end = -1;
+    a.vec.end = -1;
     a.last_label_end = -1;
 }
 
 fn x64_relax_branches(a: X64Asm&, code_start: i64, fixup_start: i64, lbl_start: i64) {
     a.last_push_end = -1;
+    a.vec.end = -1;
     let code_end = a.code.len;
     let fx_end = a.fixups.len;
     // Jump-threading: redirect local jcc/jmp fixups targeting a bare `jmp rel32` to its final local target.
@@ -1845,6 +1986,14 @@ fn x64_movmskpd(a: X64Asm&, gpr: u8, xmm: u8) {
 }
 
 fn x64_sse_shift_imm(a: X64Asm&, op: u8, ext: u8, xmm: u8, imm: u8) {
+    if a.vex {
+        let from = if x64_vec_last(a, xmm) == LAST_COPY { x64_vec_undo(a) as! u8 } else { xmm };
+        let start = a.code.len;
+        x64_vec_emit(a, 1, 1, op, ext, xmm, LAST_COPY, from as i64);
+        a.code.push(imm);
+        a.vec = X64Vec { kind: LAST_SHIFT, dst: xmm, start: start, end: a.code.len, .. };
+        return;
+    }
     a.code.push(0x66);
     x64_rex(a, false, 0, 0, xmm);
     a.code.push(0x0F); a.code.push(op);
@@ -1853,6 +2002,7 @@ fn x64_sse_shift_imm(a: X64Asm&, op: u8, ext: u8, xmm: u8, imm: u8) {
 }
 
 fn x64_movdqu_rm(a: X64Asm&, xmm: u8, base: u8, disp: i32) {
+    if a.vex && base == RBP { x64_vec_move(a, xmm, LAST_FRAME, disp as i64); return; }
     a.code.push(0xF3);
     x64_rex(a, false, xmm, 0, base);
     a.code.push(0x0F); a.code.push(0x6F);
@@ -1880,7 +2030,19 @@ fn x64_movdqu_store_idx_d(a: X64Asm&, base: u8, idx: u8, xmm: u8, disp: i32) {
     x64_modrm_sib_disp(a, xmm, base, idx, disp);
 }
 
+// [base + idx + disp] operand of an SSE instruction in map 0F, 0F38 or 0F3A.
+// The caller appends the immediate of a 0F3A instruction.
+fn x64_sse_idx_d(a: X64Asm&, prefix: u8, map: u8, op: u8, xmm: u8, base: u8, idx: u8, disp: i32) {
+    if prefix != 0 { a.code.push(prefix); }
+    x64_rex(a, false, xmm, idx, base);
+    a.code.push(0x0F);
+    if map != 0 { a.code.push(map); }
+    a.code.push(op);
+    x64_modrm_sib_disp(a, xmm, base, idx, disp);
+}
+
 fn x64_movdqu_rip(a: X64Asm&, xmm: u8, ro_off: i64) {
+    if a.vex { x64_vec_move(a, xmm, LAST_RIP, ro_off); return; }
     a.code.push(0xF3);
     x64_rex(a, false, xmm, 0, 0);
     a.code.push(0x0F); a.code.push(0x6F);
@@ -1897,6 +2059,13 @@ fn x64_sse_op_rm(a: X64Asm&, prefix: u8, op: u8, dst: u8, base: u8, disp: i32) {
 }
 
 fn x64_sse_op(a: X64Asm&, prefix: u8, op: u8, dst: u8, src: u8) {
+    if a.vex {
+        if prefix == 0x66 && op == 0x6F || prefix == 0 && op == 0x28 { x64_vec_move(a, dst, LAST_COPY, src as i64); return; }
+        let pp: u8 = if prefix == 0x66 { 1 } else if prefix == 0xF3 { 2 } else { 0 };
+        let shape = x64_vec_shape(prefix, op);
+        if shape == 2 { x64_vec_op(a, 1, pp, op, dst, dst, src); return; }
+        if shape == 1 { x64_vec_unary(a, 1, pp, op, dst, src); return; }
+    }
     if prefix != 0 { a.code.push(prefix); }
     x64_rex(a, false, dst, 0, src);
     a.code.push(0x0F); a.code.push(op);
@@ -1920,6 +2089,11 @@ fn x64_shufps(a: X64Asm&, dst: u8, src: u8, imm: u8) {
 
 // SSSE3/SSE4.1/SSE4.2 (x86-64-v2 baseline): 66 0F 38 op dst, src
 fn x64_sse38_op(a: X64Asm&, op: u8, dst: u8, src: u8) {
+    if a.vex {
+        let shape = x64_vec_shape38(op);
+        if shape == 2 { x64_vec_op(a, 2, 1, op, dst, dst, src); return; }
+        if shape == 1 { x64_vec_unary(a, 2, 1, op, dst, src); return; }
+    }
     a.code.push(0x66);
     x64_rex(a, false, dst, 0, src);
     a.code.push(0x0F); a.code.push(0x38); a.code.push(op);
@@ -1928,6 +2102,11 @@ fn x64_sse38_op(a: X64Asm&, op: u8, dst: u8, src: u8) {
 
 // SSE2 16-byte aligned RIP-relative rodata fold: 66 0F op dst, [rip + ro_off]
 fn x64_sse_rip(a: X64Asm&, op: u8, dst: u8, ro_off: i64) {
+    if a.vex && x64_vec_shape(0x66, op) == 2 {
+        let v = if x64_vec_last(a, dst) == LAST_COPY { x64_vec_undo(a) as! u8 } else { dst };
+        x64_vec_emit(a, 1, 1, op, dst, v, LAST_RIP, ro_off);
+        return;
+    }
     a.code.push(0x66);
     x64_rex(a, false, dst, 0, 0);
     a.code.push(0x0F); a.code.push(op);
@@ -1938,6 +2117,11 @@ fn x64_sse_rip(a: X64Asm&, op: u8, dst: u8, ro_off: i64) {
 
 // SSSE3/SSE4.1 16-byte aligned RIP-relative rodata fold: 66 0F 38 op dst, [rip + ro_off]
 fn x64_sse38_rip(a: X64Asm&, op: u8, dst: u8, ro_off: i64) {
+    if a.vex && x64_vec_shape38(op) == 2 {
+        let v = if x64_vec_last(a, dst) == LAST_COPY { x64_vec_undo(a) as! u8 } else { dst };
+        x64_vec_emit(a, 2, 1, op, dst, v, LAST_RIP, ro_off);
+        return;
+    }
     a.code.push(0x66);
     x64_rex(a, false, dst, 0, 0);
     a.code.push(0x0F); a.code.push(0x38); a.code.push(op);
@@ -2027,6 +2211,11 @@ fn x64_movsd_mr(a: X64Asm&, base: u8, disp: i32, xmm: u8) {
 }
 
 fn x64_sse_scalar_rip(a: X64Asm&, prefix: u8, op: u8, dst: u8, ro_off: i64) {
+    if a.vex && prefix == 0 && x64_vec_shape(0, op) == 2 {
+        let v = if x64_vec_last(a, dst) == LAST_COPY { x64_vec_undo(a) as! u8 } else { dst };
+        x64_vec_emit(a, 1, 0, op, dst, v, LAST_RIP, ro_off);
+        return;
+    }
     if prefix != 0 { a.code.push(prefix); }
     x64_rex(a, false, dst, 0, 0);
     a.code.push(0x0F); a.code.push(op);

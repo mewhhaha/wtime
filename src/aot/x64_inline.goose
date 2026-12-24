@@ -5,6 +5,7 @@ import types.types;
 import decode.module;
 import aot.x64_heap;
 import aot.x64_sparse;
+import aot.x64_lanes;
 import aot.x64_tidy;
 import aot.x64_fold;
 import aot.x64_range;
@@ -981,9 +982,32 @@ fn x64_simplify_body(m: wdec::Module&, bi: i64, loads: bool, deep: bool, fold: F
     return changed;
 }
 
+fn x64_has_vector_locals(m: const wdec::Module&, bi: i64) -> bool {
+    let b = m.bodies[bi];
+    for l in 0..b.locals_len {
+        if m.local_types[b.locals_start + l].kind == wtype::ValKind.V128 { return true; }
+    }
+    return false;
+}
+
+// Loop recognition in libraries expects scalar code as the producer wrote it,
+// so clean up only functions that already use vectors.
+fn x64_library_body(m: wdec::Module&, bi: i64, loads: bool, deep: bool, fold: FoldState&, values: TidyValues&, plan: u8[>..]&, dead: bool[>..]&, out: wdec::Instruction[>..]&) -> bool {
+    var changed = x64_scalarize_body(m, bi);
+    if deep && x64_has_vector_locals(m, bi) {
+        if tidy_body(m, bi, loads, plan, dead, out) { changed = true; }
+        if tidy_values(m, bi, loads, values, out) { changed = true; }
+        if tidy_body(m, bi, loads, plan, dead, out) { changed = true; }
+        if x64_simplify_body(m, bi, loads, true, fold, plan, dead, out) { changed = true; }
+    }
+    if x64_lane_body(m, bi) { changed = true; }
+    return changed;
+}
+
 // Optimize a decoded module before codegen (inlining + v128 slice SROA + const local prop).
+// `vectors` cleans up functions of x64 libraries that use vectors.
 // Returns true if `dst` was populated with optimized bodies; false if `src` can be used directly.
-fn x64_optimize_module(src: const wdec::Module&, dst: wdec::Module&, cdylib: bool, small: bool, tidy: bool = false, loads: bool = false) -> bool {
+fn x64_optimize_module(src: const wdec::Module&, dst: wdec::Module&, cdylib: bool, small: bool, tidy: bool = false, loads: bool = false, vectors: bool = false) -> bool {
     if src.bodies.len == 0 || src.insns.len == 0 || src.saw_gc_op || src.saw_cont_op {
         return false;
     }
@@ -1004,24 +1028,24 @@ fn x64_optimize_module(src: const wdec::Module&, dst: wdec::Module&, cdylib: boo
     }
     var has_v128_or_const = false;
     if !cloned {
-        for b in src.bodies {
-            for l in 0..b.locals_len {
-                if src.local_types[b.locals_start + l].kind == wtype::ValKind.V128 {
-                    has_v128_or_const = true;
-                    break;
-                }
-            }
-            if has_v128_or_const { break; }
+        for bi in 0..src.bodies.len {
+            if x64_has_vector_locals(src, bi) { has_v128_or_const = true; break; }
         }
         if !has_v128_or_const { return false; }
         if dst.bodies.len == 0 { inline_clone_module(src, dst); }
     }
     var fold = FoldState {};
+    var values = TidyValues {};
     var plan: u8[>..] = [];
     var dead: bool[>..] = [];
     var out: wdec::Instruction[>..] = [];
     for bi in 0..dst.bodies.len {
-        if if tidy { x64_simplify_body(dst, bi, loads, true, fold, plan, dead, out) } else { x64_scalarize_body(dst, bi) } { changed = true; }
+        if tidy {
+            if x64_simplify_body(dst, bi, loads, true, fold, plan, dead, out) { changed = true; }
+            if x64_lane_body(dst, bi) { changed = true; }
+        } else if vectors {
+            if x64_library_body(dst, bi, loads, true, fold, values, plan, dead, out) { changed = true; }
+        } else if x64_scalarize_body(dst, bi) { changed = true; }
     }
     return changed;
 }

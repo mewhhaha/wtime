@@ -16,6 +16,33 @@ All notable changes to `wtime` are documented in this file.
   absolute symbolic links, and ask for the kind of a path with one system call.
 - Write an image (`wt_snapshot`) without reading memory that was never touched.
 
+## [0.18.46] - 2026-12-24
+
+### Fixed
+
+- `wtime-run` on x64 could compute wrong results after a call to a function
+  that ends in a tail call through a table, a reference or an import. The
+  called function did not keep the registers that hold its caller's locals.
+- Standalone aarch64 programs could compute wrong results after a call to a
+  function that calls or tail-calls an import, directly or through a table, or
+  to a function with more than about 4,000 locals.
+
+## [0.18.45] - 2026-12-24
+
+### Changed
+
+- The x64 backend uses three-operand vector instructions on x86-64-v3 and
+  newer, reads constants and stack slots as operands, and moves single lanes
+  directly between vectors and memory. Functions with vector locals in
+  shared libraries get the cleanup of repeated work that standalone programs
+  already had. Drawing a glyph from an opened font with squid-font takes 5% to
+  13% less time than with v0.18.44.
+
+### Fixed
+
+- Standalone x64 programs could compute wrong results after an unused vector
+  that a block returned: the cleanup dropped one stack slot instead of two.
+
 ## [0.18.44] - 2026-12-24
 
 ### Added

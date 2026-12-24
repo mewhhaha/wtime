@@ -896,6 +896,7 @@ fn x64_compile_func_body(
                 return wtype::err_ok();
             }
             a.last_push_end = -1;
+            a.vec.end = -1;
             a.code.resize(start,0);
             a.fixups.resize(fx,X64Fixup {});
         }
@@ -912,6 +913,7 @@ fn x64_compile_func_body(
                 return wtype::err_ok();
             }
             a.last_push_end = -1;
+            a.vec.end = -1;
             a.code.resize(start,0);
         }
     }
@@ -1125,6 +1127,7 @@ fn x64_compile_func_body(
             for r in v_fl.saved_regs { x64_push(a, r); }
         }
         a.last_push_end = -1;
+        a.vec.end = -1;
     } else if push_frame {
         x64_push(a, RBP);
         x64_mov_rr(a, true, RBP, RSP);
@@ -1133,6 +1136,7 @@ fn x64_compile_func_body(
             for r in v_pf.saved_regs { x64_push(a, r); }
         }
         a.last_push_end = -1;
+        a.vec.end = -1;
     } else {
         // Prologue: save RBP, set RBP = RSP, allocate local slots + callee-saved reg slots
         x64_push(a, RBP);
@@ -1585,7 +1589,7 @@ fn x64_compile_func_body(
                     }
                     continue;
                 }
-                if vs_active { a.last_push_end = -1; a.code.resize(code_mark, 0); }
+                if vs_active { a.last_push_end = -1; a.vec.end = -1; a.code.resize(code_mark, 0); }
             }
         }
         var ins = m.insns[ip];
@@ -2391,6 +2395,14 @@ fn x64_compile_func_body(
             if store && ins.a < m.imported_funcs {
                 store_ref(a,ins.a);
                 store_tail_transfer(a,m,m.subtypes[target],incoming);
+                let v_ts = vs;
+                if v_ts && v_ts.saved_regs.len > 0 {
+                    // The host can change registers in which a direct caller
+                    // keeps locals. Return through this body's epilogue.
+                    x64_call(a,func_lbls[ins.a]);
+                    x64_jmp(a,epilogue_lbl);
+                    continue;
+                }
             }
             let argc = x64_value_slots(m,m.subtypes[target].start1,m.subtypes[target].len1);
             native_gc_leave(a,native_slot);
@@ -4984,7 +4996,7 @@ fn compile_x64_emit_all(
         if allow_opt {
             var opt_m = wdec::Module {};
             let loads = a.trusted64 && m.memories.len == 1 && m.memories[0].index_type == wtype::IndexType.I64;
-            if x64_optimize_module(m, opt_m, cdylib, small, !cdylib && !small, loads) {
+            if x64_optimize_module(m, opt_m, cdylib, small, !cdylib && !small, loads, cdylib && !small) {
                 ran_opt = true;
                 let ei = compile_x64_emit_opt_bodies(a, opt_m, cdylib, library, pgo, spectre, debug_info,
                     func_lbls, stack_trap, traps, allocation, roles, vectors, segments, slots, fields, grow_guards, host_tail, dispatch);
