@@ -4,6 +4,8 @@ All notable changes to `wtime` are documented in this file.
 
 ## Unreleased
 
+## [0.18.45] - 2026-12-24
+
 ### Changed
 
 - The x64 backend uses three-operand vector instructions on x86-64-v3 and
