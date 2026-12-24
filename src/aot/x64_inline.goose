@@ -6,6 +6,9 @@ import decode.module;
 import aot.x64_heap;
 import aot.x64_sparse;
 import aot.x64_tidy;
+import aot.x64_fold;
+import aot.x64_range;
+import aot.x64_crc32;
 import aot.x64_vreg;
 
 // Wasm-level small-function inliner for standalone x86-64 AOT.
@@ -503,6 +506,7 @@ fn x64_scalarize_body(m: wdec::Module&, bi: i64, do_const_prop: bool = true) -> 
         let nins = body.insns_len;
         var def_rels: i32[>..] = [];
         var def_kinds: u8[>..] = [];
+        var def_lanes: i8[>..] = []; // the lane that a local.tee also reads, or -1
         var copy_src: i32[>..] = [];
         var copy_dst: i32[>..] = [];
 
@@ -525,7 +529,12 @@ fn x64_scalarize_body(m: wdec::Module&, bi: i64, do_const_prop: bool = true) -> 
             }
             let lid = loc_a as i64;
             let rel = ip - start;
-            if op == 0x22 {
+            var lane: i8 = -1;
+            if op == 0x22 && ip + 1 < end && m.insns[ip + 1].opcode == 0xFD1D && m.insns[ip + 1].a <= 1 {
+                lane = m.insns[ip + 1].a as! i8;
+                extract_cnt[lid] += 1;
+            }
+            if op == 0x22 && lane < 0 {
                 elig[lid] = false;
             } else if op == 0x20 {
                 if ip + 1 < end {
@@ -579,15 +588,16 @@ fn x64_scalarize_body(m: wdec::Module&, bi: i64, do_const_prop: bool = true) -> 
                     def_kinds.push(6);
                     has_generic_def[lid] = true;
                 }
+                if def_rels.len > def_lanes.len { def_lanes.push(lane); }
             }
             ip += 1;
         }
-        // Only scalarize read-only v128 params with >= 2 extracts/copies and generic-def locals with >= 4 extracts.
+        // Only scalarize read-only v128 params with a copy or >= 2 extracts, and generic-def locals with >= 2 extracts or copies.
         for i in 0..nparams {
-            if elig[i] && extract_cnt[i] + copy_cnt[i] < 2 { elig[i] = false; }
+            if elig[i] && copy_cnt[i] == 0 && extract_cnt[i] < 2 { elig[i] = false; }
         }
         for i in nparams..total_locs {
-            if elig[i] && has_generic_def[i] && extract_cnt[i] < 4 { elig[i] = false; }
+            if elig[i] && has_generic_def[i] && extract_cnt[i] + copy_cnt[i] < 2 { elig[i] = false; }
         }
         if copy_src.len > 0 {
             var prop = true;
@@ -625,6 +635,7 @@ fn x64_scalarize_body(m: wdec::Module&, bi: i64, do_const_prop: bool = true) -> 
             }
             var sk_pos: i32[>..] = [];
             var sk_kind: u8[>..] = [];
+            var sk_lane: i8[>..] = [];
             for di in 0..def_rels.len {
                 let r = def_rels[di] as i64;
                 let dk = def_kinds[di];
@@ -636,6 +647,7 @@ fn x64_scalarize_body(m: wdec::Module&, bi: i64, do_const_prop: bool = true) -> 
                     else { r };
                 sk_pos.push(sp as! i32);
                 sk_kind.push(dk);
+                sk_lane.push(def_lanes[di]);
             }
             let new_ins_start = m.insns.len;
             // Unpack scalarized read-only v128 params once at function entry.
@@ -656,7 +668,9 @@ fn x64_scalarize_body(m: wdec::Module&, bi: i64, do_const_prop: bool = true) -> 
             while rel < nins {
                 if rel == next_sk {
                     let sk = sk_kind[ski];
+                    let lane = sk_lane[ski];
                     ski += 1;
+                    let span: i64 = if sk == 6 { 1 } else if sk <= 2 { 2 } else if sk == 5 { 4 } else { 6 };
                     next_sk = if ski < nsk { sk_pos[ski] as i64 } else { nins };
                     if sk == 6 {
                         let lid = m.insns[start + rel].a as i64;
@@ -666,8 +680,6 @@ fn x64_scalarize_body(m: wdec::Module&, bi: i64, do_const_prop: bool = true) -> 
                         m.insns.push(wdec::Instruction { opcode: 0x20, imm_kind: wdec::IMM_INDEX, a: lid as u32, .. });
                         m.insns.push(wdec::Instruction { opcode: 0xFD1D, imm_kind: wdec::IMM_INDEX, a: 1, .. });
                         m.insns.push(wdec::Instruction { opcode: 0x21, imm_kind: wdec::IMM_INDEX, a: map_hi[lid] as u32, .. });
-                        rel += 1;
-                        continue;
                     }
                     if sk == 1 {
                         let c = m.insns[start + rel];
@@ -676,8 +688,6 @@ fn x64_scalarize_body(m: wdec::Module&, bi: i64, do_const_prop: bool = true) -> 
                         m.insns.push(wdec::Instruction { opcode: 0x21, imm_kind: wdec::IMM_INDEX, a: map_lo[lid] as u32, .. });
                         m.insns.push(wdec::Instruction { opcode: 0x42, imm_kind: wdec::IMM_I64, u64_val: c.u64_val2, .. });
                         m.insns.push(wdec::Instruction { opcode: 0x21, imm_kind: wdec::IMM_INDEX, a: map_hi[lid] as u32, .. });
-                        rel += 2;
-                        continue;
                     }
                     if sk == 2 {
                         let s = m.insns[start + rel].a as i64;
@@ -686,8 +696,6 @@ fn x64_scalarize_body(m: wdec::Module&, bi: i64, do_const_prop: bool = true) -> 
                         m.insns.push(wdec::Instruction { opcode: 0x21, imm_kind: wdec::IMM_INDEX, a: map_lo[d] as u32, .. });
                         m.insns.push(wdec::Instruction { opcode: 0x20, imm_kind: wdec::IMM_INDEX, a: map_hi[s] as u32, .. });
                         m.insns.push(wdec::Instruction { opcode: 0x21, imm_kind: wdec::IMM_INDEX, a: map_hi[d] as u32, .. });
-                        rel += 2;
-                        continue;
                     }
                     if sk == 3 || sk == 4 {
                         let v_first = m.insns[start + rel + 1];
@@ -699,8 +707,6 @@ fn x64_scalarize_body(m: wdec::Module&, bi: i64, do_const_prop: bool = true) -> 
                         m.insns.push(wdec::Instruction { opcode: 0x21, imm_kind: wdec::IMM_INDEX, a: map_lo[lid] as u32, .. });
                         m.insns.push(hi_v);
                         m.insns.push(wdec::Instruction { opcode: 0x21, imm_kind: wdec::IMM_INDEX, a: map_hi[lid] as u32, .. });
-                        rel += 6;
-                        continue;
                     }
                     if sk == 5 {
                         let v1 = m.insns[start + rel + 1];
@@ -708,9 +714,15 @@ fn x64_scalarize_body(m: wdec::Module&, bi: i64, do_const_prop: bool = true) -> 
                         m.insns.push(wdec::Instruction { opcode: 0x21, imm_kind: wdec::IMM_INDEX, a: map_lo[lid] as u32, .. });
                         m.insns.push(v1);
                         m.insns.push(wdec::Instruction { opcode: 0x21, imm_kind: wdec::IMM_INDEX, a: map_hi[lid] as u32, .. });
-                        rel += 4;
-                        continue;
                     }
+                    let whole = m.insns[start + rel + span - 1].a as i64;
+                    rel += span;
+                    if lane >= 0 {
+                        // The local.tee left the view for the extract that follows.
+                        m.insns.push(wdec::Instruction { opcode: 0x20, imm_kind: wdec::IMM_INDEX, a: (if lane == 0 { map_lo[whole] } else { map_hi[whole] }) as! u32, .. });
+                        rel += 1;
+                    }
+                    continue;
                 }
                 if m.insns[start + rel].opcode == 0x20 {
                     let lid = m.insns[start + rel].a as i64;
@@ -941,6 +953,26 @@ fn x64_scalarize_body(m: wdec::Module&, bi: i64, do_const_prop: bool = true) -> 
     return any_changed;
 }
 
+// Unpack the views of a body and simplify what that shows.
+fn x64_simplify_body(m: wdec::Module&, bi: i64, loads: bool, fold: FoldState&, plan: u8[>..]&, dead: bool[>..]&, out: wdec::Instruction[>..]&) -> bool {
+    var changed = x64_scalarize_body(m, bi);
+    let body = m.bodies[bi];
+    var loops = false;
+    for ip in body.insns_start..body.insns_start + body.insns_len {
+        if m.insns[ip].opcode != 0x03 { continue; }
+        loops = true;
+        if x64_is_crc32_loop(m, bi, ip) { return changed; }
+    }
+    if x64_fold_body(m, bi, fold, out) { changed = true; }
+    if tidy_body(m, bi, loads, plan, dead, out) { changed = true; }
+    if loops && m.memories.len > 0 && x64_range_body(m, bi, fold, out) {
+        changed = true;
+        let _ = x64_fold_body(m, bi, fold, out);
+        let _ = tidy_body(m, bi, loads, plan, dead, out);
+    }
+    return changed;
+}
+
 // Optimize a decoded module before codegen (inlining + v128 slice SROA + const local prop).
 // Returns true if `dst` was populated with optimized bodies; false if `src` can be used directly.
 fn x64_optimize_module(src: const wdec::Module&, dst: wdec::Module&, cdylib: bool, small: bool, tidy: bool = false, loads: bool = false) -> bool {
@@ -976,8 +1008,12 @@ fn x64_optimize_module(src: const wdec::Module&, dst: wdec::Module&, cdylib: boo
         if !has_v128_or_const { return false; }
         if dst.bodies.len == 0 { inline_clone_module(src, dst); }
     }
+    var fold = FoldState {};
+    var plan: u8[>..] = [];
+    var dead: bool[>..] = [];
+    var out: wdec::Instruction[>..] = [];
     for bi in 0..dst.bodies.len {
-        if x64_scalarize_body(dst, bi) { changed = true; }
+        if if tidy { x64_simplify_body(dst, bi, loads, fold, plan, dead, out) } else { x64_scalarize_body(dst, bi) } { changed = true; }
     }
     return changed;
 }

@@ -21,6 +21,7 @@ import aot.x64_reuse;
 import aot.x64_numeric;
 import aot.x64_vreg;
 import aot.x64_inline;
+import aot.x64_fold;
 import aot.store_layout;
 import aot.store_segments;
 import aot.x64_codegen;
@@ -504,6 +505,10 @@ fn x64_aot_worker(slot: i64, total_slots: i64, input: const u8[:], tag: i64, out
     var body_fast_offs: u32[>..] = [];
     var worker_vs = X64VState {};
     var worker_sc = VsInitScratch {};
+    var fold = FoldState {};
+    var fold_plan: u8[>..] = [];
+    var fold_dead: bool[>..] = [];
+    var fold_out: wdec::Instruction[>..] = [];
 
     for bi in 0..m.bodies.len {
         if (owner[bi] as i64) != slot { continue; }
@@ -587,7 +592,10 @@ fn x64_aot_worker(slot: i64, total_slots: i64, input: const u8[:], tag: i64, out
             chunk_insns += m.budget.instructions;
             if !want_compile { continue; }
         }
-        if !baseline { let _ = x64_scalarize_body(m, bi, false); }
+        if !baseline && (library || local_a.small) { let _ = x64_scalarize_body(m, bi, false); }
+        else if !baseline {
+            let _ = x64_simplify_body(m, bi, false, fold, fold_plan, fold_dead, fold_out);
+        }
         let ce = x64_compile_func(local_a, m, bi, func_lbls, traps, grow_guards, dispatch, null, vectors,
             -1, -1, [], false, -1, [], segments, 0, traps.bounds, [], false, stack_trap, false,
             guard_funcs, false, &all_cold_stubs, [], fast_lbls, -1, &worker_vs, &worker_sc);
