@@ -55,6 +55,7 @@ import aot.x64_ssa_alloc;
 import aot.x64_ssa_emit;
 import aot.x64_vreg;
 import aot.x64_float_expr;
+import aot.x64_straight;
 import aot.host_range;
 import aot.x64_float;
 import aot.x64_tables;
@@ -1484,6 +1485,15 @@ fn x64_compile_func_body(
     let fast_stop_float = optimize && library_stack_trap >= 0 && !controls && !spectre && !a.windows_abi;
     let fast_ctrl_base = !a.recording_layout && !a.exceptions && a.collect < 0
         && a.native_collect < 0 && library_stack_trap < 0 && !controls && !store;
+    // Long runs of arithmetic get their own register allocation.
+    var straight = Straight {};
+    let v_run = vs;
+    if v_run && optimize && vs_active && steps.len == 0 && !recording && !store && !controls && !spectre && !inline_body && !debug_info
+        && !frameless && !push_frame && fuel_trap < 0 && !a.small && !a.baseline && !a.windows_abi && !a.recording_layout
+        && !a.outlining && !a.splitting && !a.native_gc && a.collect < 0 && !v_run.save_heights {
+        straight_plan(straight, m, body.insns_start, body_end_ip, offsets.len - 1);
+        v_run.straight_ip = straight_next(straight, body.insns_start);
+    }
     var step: i64 = 0;
     while step < count {
         let cur_step = step;
@@ -1912,6 +1922,15 @@ fn x64_compile_func_body(
                 skip_until = -1;
                 step = (sums.fast_body_ip - 4) - body.insns_start;
                 continue;
+            }
+            if ip >= v_st.straight_ip && v_st.stack.len == 0 && (op == 0x20 || op == 0x41 || op == 0x42) {
+                let run_end = min(straight.runs[straight.run + 1], vs_end);
+                if ip < run_end && !hr_active && !sw_active && pins.end < 0 && !sums.fast_active && heap_sort_done_ip < 0
+                    && v_st.live_mask == 0 && v_st.vpair_loc < 0 && v_st.reuse.repeat_ip < ip {
+                    let next = x64_straight(a, v_st, straight, m, body_idx, ip, run_end, offsets);
+                    v_st.straight_ip = straight_next(straight, if next > ip { next } else { run_end });
+                    if next > ip { vs_cmp_clear_active(v_st); skip_until = next; continue; }
+                } else { v_st.straight_ip = straight_next(straight, ip + 1); }
             }
             if optimize && (op == 0x20 || op == 0x2B) && library_stack_trap >= 0 && fuel_trap < 0 && !controls && !spectre && !hr_active &&
                 !recording && !a.windows_abi && blocks.len > 0 && blocks[blocks.len-1].is_loop &&

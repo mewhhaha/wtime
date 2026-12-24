@@ -270,6 +270,7 @@ root struct X64VState {
     param_bb_only: bool[>..] = [],
     param_needs_home: bool[>..] = [],
     body_start: i64 = 0,
+    straight_ip: i64 = 0x7FFFFFFFFFFFFFFF, // the next long run of arithmetic
     insn_liveness: u8[>..] = [],
     block_loop_ips: i64[>..] = [],
     sw_cand_ips: i64[>..] = [],
@@ -394,6 +395,7 @@ fn vs_reset(vs: X64VState&) {
     vs.param_bb_only.clear();
     vs.param_needs_home.clear();
     vs.body_start = 0;
+    vs.straight_ip = 0x7FFFFFFFFFFFFFFF;
     vs.insn_liveness.clear();
     vs.block_loop_ips.clear();
     vs.sw_cand_ips.clear();
@@ -16868,6 +16870,7 @@ fn vs_step_fast_run(
     let check_sw = stop_sw && vs.sw_cand_ips.len > 0;
     while ip < ins_end {
         let op = insns[ip].opcode;
+        if ip >= vs.straight_ip && vs.stack.len == 0 && (op == 0x20 || op == 0x41 || op == 0x42) { return ip, false; }
         if op == 0x20 {
             if vs.stack.len == 0 {
                 if stop_hs { return ip, false; }

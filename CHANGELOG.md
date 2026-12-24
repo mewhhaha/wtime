@@ -17,6 +17,12 @@ All notable changes to `wtime` are documented in this file.
 
 - Standalone x64 programs compute fewer addresses in instructions of their
   own.
+- Standalone x64 programs run long stretches of integer arithmetic, as in
+  ciphers and hashes, with their own register allocation, and recognize
+  rotates, byte swaps and `andn` there. They also stop testing the failure
+  flag of inlined Goose calls again when nothing could have set it. Against
+  the previous release, SHA-256 takes 26% less time, BLAKE2b 49%, ChaCha20
+  36% and AES-GCM 15%. Compile time is unchanged.
 - CI and the Docker image build with `goosew v2026.6-23`. v2026.6-18 ran out
   of data stack on the macOS C API library.
 

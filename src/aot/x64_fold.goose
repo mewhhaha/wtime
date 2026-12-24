@@ -21,7 +21,8 @@ const FOLD_UNKNOWN: i8 = -1;
 struct FoldValue { imm: u64 = 0, a: i32 = -1, b: i32 = -1, next: i32 = -1, holder: i32 = -1, op: u16 = 0, known: i8 = FOLD_UNKNOWN }
 struct FoldFact { value: i64 = -1, truth: bool = false }
 struct FoldEntry { value: i64 = -1, start: i64 = -1 }
-struct FoldScope { writes: i64 = 0, facts: i64 = 0, condition: i64 = -1 }
+struct FoldScope { writes: i64 = 0, facts: i64 = 0, condition: i64 = -1, effects: i64 = 0, joined: bool = true }
+struct FoldGlobal { index: u32 = 0, value: i64 = -1 }
 root struct FoldState {
     values: FoldValue[>..] = [],
     heads: i32[>..] = [],
@@ -31,6 +32,8 @@ root struct FoldState {
     writes: i64[>..] = [],
     facts: i64[>..] = [],
     pending: FoldFact[>..] = [],
+    globals: FoldGlobal[>..] = [],
+    effects: i64 = 0, // calls and writes that may change a global
 }
 
 fn fold_fresh(t: FoldState&) -> i64 { t.values.push(FoldValue {}); return t.values.len - 1; }
@@ -194,7 +197,23 @@ fn fold_take(t: FoldState&) -> FoldEntry {
     if e.value < 0 { e.value = fold_fresh(t); }
     return e;
 }
+// Until a call or a write, a global keeps the value that was read.
+fn fold_global(t: FoldState&, index: u32) -> i64 {
+    for g in t.globals { if g.index == index { return g.value; } }
+    let v = fold_fresh(t);
+    t.globals.push(FoldGlobal { index: index, value: v });
+    return v;
+}
+fn fold_effect(t: FoldState&) {
+    t.effects += 1;
+    t.globals.clear();
+}
+// A block that only its last instruction leaves for its end is straight code.
+fn fold_target(t: FoldState&, depth: i64) {
+    if depth < t.scopes.len { t.scopes[t.scopes.len - 1 - depth].joined = true; }
+}
 fn fold_leave(t: FoldState&, scope: FoldScope) {
+    if t.effects != scope.effects { t.globals.clear(); }
     for k in scope.writes..t.writes.len { t.locals[t.writes[k]] = fold_fresh(t); }
     while t.facts.len > scope.facts { t.values[t.facts.pop()].known = FOLD_UNKNOWN; }
 }
@@ -285,6 +304,7 @@ fn x64_fold_body(m: wdec::Module&, bi: i64, t: FoldState&) -> bool {
     let end = start + body.insns_len;
     if body.insns_len < 8 || locals > 1500 || body.insns_len > 200000 { return false; }
     t.values.clear(); t.locals.clear(); t.stack.clear(); t.scopes.clear(); t.writes.clear(); t.facts.clear();
+    t.globals.clear(); t.effects = 0;
     var slots: i64 = 64;
     while slots < body.insns_len && slots < 16384 { slots *= 2; }
     t.heads.clear(); t.heads.resize(slots, -1);
@@ -332,7 +352,7 @@ fn x64_fold_body(m: wdec::Module&, bi: i64, t: FoldState&) -> bool {
             t.stack.push(FoldEntry { value: fold_const(t, if op == 0x41 { (index as u64) } else { m.insns[ip].u64_val }), start: at });
         } else if tidy_pure_push(op) {
             fold_copy(m, out, ip);
-            t.stack.push(FoldEntry { value: fold_fresh(t), start: at });
+            t.stack.push(FoldEntry { value: if op == 0x23 { fold_global(t, index) } else { fold_fresh(t) }, start: at });
         } else if tidy_pure_unary(op, false) {
             let e = fold_take(t);
             fold_copy(m, out, ip);
@@ -349,6 +369,7 @@ fn x64_fold_body(m: wdec::Module&, bi: i64, t: FoldState&) -> bool {
         } else if op >= 0x36 && op <= 0x3E || op == 0x24 || op == 0x1A {
             let _ = fold_take(t);
             if op >= 0x36 && op <= 0x3E { let _ = fold_take(t); }
+            if op == 0x24 { fold_effect(t); }
             fold_statement(t);
             fold_copy(m, out, ip);
         } else if op == 0x04 {
@@ -377,20 +398,19 @@ fn x64_fold_body(m: wdec::Module&, bi: i64, t: FoldState&) -> bool {
                 fold_copy(m, out, ip);
                 m.insns[out - 1].opcode = 0x02;
                 t.stack.clear();
-                t.scopes.push(FoldScope { writes: t.writes.len, facts: t.facts.len });
+                t.scopes.push(FoldScope { writes: t.writes.len, facts: t.facts.len, effects: t.effects });
                 if known == 0 { ip = other + 1; continue; }
                 if has_else { skips.push(other); }
                 ip += 1;
                 continue;
             }
             t.stack.clear();
-            t.scopes.push(FoldScope { writes: t.writes.len, facts: t.facts.len, condition: e.value });
+            t.scopes.push(FoldScope { writes: t.writes.len, facts: t.facts.len, effects: t.effects, condition: e.value });
             fold_learn(t, e.value, true);
             fold_copy(m, out, ip);
         } else if op == 0x02 || op == 0x03 {
             t.stack.clear();
-            t.scopes.push(FoldScope { writes: t.writes.len, facts: t.facts.len });
-            fold_copy(m, out, ip);
+            var effects = false;
             if op == 0x03 {
                 var depth = 0;
                 let first = t.values.len;
@@ -398,6 +418,7 @@ fn x64_fold_body(m: wdec::Module&, bi: i64, t: FoldState&) -> bool {
                     let o = m.insns[k].opcode;
                     if o == 0x02 || o == 0x03 || o == 0x04 || o == 0x1F { depth += 1; }
                     else if o == 0x0B { if depth == 0 { break; } depth -= 1; }
+                    else if o >= 0x10 && o <= 0x15 || o == 0x24 { effects = true; }
                     else if o == 0x21 || o == 0x22 {
                         let l = m.insns[k].a as i64;
                         if t.locals[l] >= first { continue; }
@@ -407,6 +428,9 @@ fn x64_fold_body(m: wdec::Module&, bi: i64, t: FoldState&) -> bool {
                     }
                 }
             }
+            if effects { fold_effect(t); }
+            t.scopes.push(FoldScope { writes: t.writes.len, facts: t.facts.len, effects: t.effects, joined: op == 0x03 });
+            fold_copy(m, out, ip);
         } else if op == 0x05 && skips.len > 0 && skips[skips.len - 1] == ip {
             let _ = skips.pop();
             ip = fold_arm_end(m, ip + 1, end);
@@ -416,19 +440,29 @@ fn x64_fold_body(m: wdec::Module&, bi: i64, t: FoldState&) -> bool {
             fold_copy(m, out, ip);
             if t.scopes.len > 0 {
                 let scope = t.scopes[t.scopes.len - 1];
-                fold_leave(t, scope);
+                if scope.joined { fold_leave(t, scope); }
                 if op == 0x0B { let _ = t.scopes.pop(); }
                 else if scope.condition >= 0 { fold_learn(t, scope.condition, false); }
             }
         } else if op == 0x0D {
             let e = fold_take(t);
+            if fold_known(t, e.value) == 0 && e.start >= 0 {
+                out = e.start;
+                changed = true;
+                ip += 1;
+                continue;
+            }
             fold_statement(t);
+            fold_target(t, index as i64);
             fold_learn(t, e.value, false);
             fold_copy(m, out, ip);
         } else if op == 0x01 {
             fold_copy(m, out, ip);
         } else {
             t.stack.clear();
+            if op >= 0x10 && op <= 0x15 { fold_effect(t); }
+            else if op == 0x0C && !(index == 0 && ip + 1 < end && m.insns[ip + 1].opcode == 0x0B) { fold_target(t, index as i64); }
+            else if op == 0x0E { for k in 0..t.scopes.len { t.scopes[k].joined = true; } }
             fold_copy(m, out, ip);
         }
         ip += 1;
