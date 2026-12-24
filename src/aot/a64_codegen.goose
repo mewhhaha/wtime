@@ -507,7 +507,7 @@ fn a64_compile_one_body(
             } else if op == 0x10 {
                 has_call = true;
                 leaf_safe = false;
-                if ins.a < m.imported_funcs { has_clobber = true; }
+                if ins.a < m.imported_funcs || a.host_tail { has_clobber = true; }
             } else if op == 0x11 || op == 0x14 || op == 0xFC08 || op == 0xFC0C || (op >= 0xFC0E && op <= 0xFC11) {
                 has_call = true;
                 has_clobber = true;
@@ -1658,7 +1658,7 @@ fn a64_compile_one_body(
             } else if op == 0x0F { a64_b(a,epi_lbl); }
             else if op >= 0x10 && op <= 0x15 {
                 let save_clob = has_clobber && used_clobber_pins.len > 0
-                    && ((op == 0x10 && ins.a < m.imported_funcs) || op == 0x11 || op == 0x14);
+                    && ((op == 0x10 && (ins.a < m.imported_funcs || a.host_tail)) || op == 0x11 || op == 0x14);
                 var target: i64 = -1;
                 var ty = ins.a;
                 if op == 0x10 || op == 0x12 {
@@ -1980,6 +1980,7 @@ fn a64_definitions(a: A64Asm&, m: const wdec::Module&, func_lbls: const i64[:], 
     }
     let recording = pgo.path.len != 0;
     let registers = !recording && !debug_info && !is_store;
+    a.host_tail = registers && vs_has_host_tail(m);
     var fast: i64[>..] = [];
     fast.resize(func_lbls.len, -1);
     var guards: GuardFuncInfo[>..] = [];

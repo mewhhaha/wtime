@@ -6325,7 +6325,16 @@ fn vs_init<ReserveXmm>(
     // - If has_clobbers (imports, indirect calls, memory.copy/fill/grow, SIMD, float, etc.),
     //   also preserve [R8, R9] (and [R10, RSI] when not vol_r10_rsi) so callers stay intact!
     var save_mask: u32 = vs.pinned_mask & ~vs.vol_pinned_mask;
-    if callee_saved_calls && vs.has_clobbers {
+    // - A Store tail call that is not in tail position of its Store entry runs
+    //   its target through the Store ABI, which may change the same registers.
+    var store_tail = false;
+    if callee_saved_calls && vs.store_mode && !vs.has_clobbers {
+        for ip in body.insns_start..body.insns_start + body.insns_len {
+            let op = insns[ip].opcode;
+            if op == 0x13 || op == 0x15 || (op == 0x12 && insns[ip].a < m.imported_funcs) { store_tail = true; break; }
+        }
+    }
+    if callee_saved_calls && (vs.has_clobbers || store_tail) {
         if vol_r10_rsi { save_mask |= vs_reg_bit(R8) | vs_reg_bit(R9); }
         else { save_mask |= vs_reg_bit(R8) | vs_reg_bit(R9) | vs_reg_bit(R10) | vs_reg_bit(RSI); }
     }

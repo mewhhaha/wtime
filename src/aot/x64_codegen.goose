@@ -2395,6 +2395,14 @@ fn x64_compile_func_body(
             if store && ins.a < m.imported_funcs {
                 store_ref(a,ins.a);
                 store_tail_transfer(a,m,m.subtypes[target],incoming);
+                let v_ts = vs;
+                if v_ts && v_ts.saved_regs.len > 0 {
+                    // The host can change registers in which a direct caller
+                    // keeps locals. Return through this body's epilogue.
+                    x64_call(a,func_lbls[ins.a]);
+                    x64_jmp(a,epilogue_lbl);
+                    continue;
+                }
             }
             let argc = x64_value_slots(m,m.subtypes[target].start1,m.subtypes[target].len1);
             native_gc_leave(a,native_slot);
