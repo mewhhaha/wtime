@@ -189,8 +189,17 @@ class Function:
     def leave(self):
         return f"{' '.join(self.get(kind) for kind in self.results)} return"
 
+    def quick(self):
+        """Ways out before any call, often enough that the function should not save registers for them."""
+        text = ""
+        for _ in range(self.rng.choice([0, 0, 1, 2, 3])):
+            if self.rng.random() < 0.3:
+                text += self.statement([], True) + "\n"
+            text += f"(if {self.condition(2)} (then {self.leave()}))\n"
+        return text
+
     def text(self):
-        body = "\n".join(self.statement([], False) for _ in range(self.rng.randint(3, 9 if self.budget < 300 else 40)))
+        body = self.quick() + "\n".join(self.statement([], False) for _ in range(self.rng.randint(3, 9 if self.budget < 300 else 40)))
         return f"""(func ${self.name} (param {' '.join(self.params)}) (result {' '.join(self.results)}) (local {' '.join(self.locals)})
           {body}
           {' '.join(self.value(kind, 2) for kind in self.results)})"""

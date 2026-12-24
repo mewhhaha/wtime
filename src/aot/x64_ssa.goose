@@ -108,6 +108,8 @@ struct SsaBlock {
     from: i64 = 0,         // positions
     to: i64 = 0,
     label: i64 = -1,
+    bare: bool = false,    // runs before the function has saved registers or made its frame
+    entry: i64 = -1,       // the label that does that first, for jumps from such a block
     placed: bool = false,
     moves: i64 = -1,       // moves at the start or the end
 }
@@ -209,6 +211,8 @@ root struct Ssa {
     ra_incoming: i64[>..] = [],   // place of a parameter that came on the stack, or -1
     ra_out_bytes: i64 = 0,
     ra_frame: i64 = 0,
+    ra_part: i64 = -1,            // the first block of ra_layout that a call may come before, or -1
+    bare: bool = false,           // the block being emitted runs without the frame
     ra_movis: i64[>..] = [],      // constants in registers of the current block
     ra_writes: i64 = 0,
     ra_batch: SsaMove[>..] = [],

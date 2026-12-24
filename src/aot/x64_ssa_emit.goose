@@ -188,8 +188,9 @@ fn ssa_alu(s: Ssa&, a: X64Asm&, wide: bool, op: u8, reg: u8, l: i64) {
     else { s.failed = true; }
 }
 
-fn ssa_to_reg(s: Ssa&, a: X64Asm&, wide: bool, reg: u8, l: i64) {
-    if ssa_is_gpr(l) { if l != reg as i64 || !wide { x64_mov_rr(a, wide, reg, l as! u8); } }
+// For the first operand of an operation of this width. With clear, the upper half of the register is zero after it.
+fn ssa_to_reg(s: Ssa&, a: X64Asm&, wide: bool, reg: u8, l: i64, clear: bool = false) {
+    if ssa_is_gpr(l) { if l != reg as i64 || clear { x64_mov_rr(a, wide, reg, l as! u8); } }
     else if ssa_is_memory(l) { x64_mov_rm(a, wide, reg, RSP, ssa_offset(s, l)); }
     else if l <= -10 { x64_mov_ri_opt(a, wide && s.values[-10 - l].imm > 0xFFFFFFFF, reg, s.values[-10 - l].imm); }
     else { s.failed = true; }
@@ -305,7 +306,7 @@ fn ssa_emit_binary(s: Ssa&, a: X64Asm&, v: i64, pos: i64, traps: X64Traps) {
                 if n == 1 { ssa_lea(a, wide, d, p as! u8, p as! u8, 0, 0); return; }
                 if wide { x64_lea_scaled(a, d, p as! u8, n, 0); return; }
             }
-            ssa_to_reg(s, a, wide, d, p);
+            ssa_to_reg(s, a, wide, d, p, !wide && n == 0);
             if n != 0 { x64_shift_imm(a, wide, sub, d, n); }
             return;
         }
@@ -450,7 +451,7 @@ fn ssa_emit_store(s: Ssa&, a: X64Asm&, v: i64, pos: i64) {
 fn ssa_emit_other(s: Ssa&, a: X64Asm&, v: i64, pos: i64) {
     let x = s.values[v];
     let op = x.op;
-    if op == 0xA7 { ssa_to_reg(s, a, false, ssa_result_gpr(s, v, pos), ssa_loc(s, x.a, pos)); return; }
+    if op == 0xA7 { ssa_to_reg(s, a, false, ssa_result_gpr(s, v, pos), ssa_loc(s, x.a, pos), true); return; }
     if op == 0xAC {
         let d = ssa_result_gpr(s, v, pos);
         let l = ssa_loc(s, x.a, pos);
@@ -544,6 +545,7 @@ const SSA_SAVES: u8[6] = [3, 5, 6, 8, 9, 10];
 
 fn ssa_leave(s: const Ssa&, a: X64Asm&) {
     a.last_push_end = -1;
+    if s.bare { x64_ret(a); return; }
     if s.ra_frame > 0 { x64_add_ri(a, true, RSP, s.ra_frame as! i32); }
     var k: i64 = 5;
     while k >= 0 { if s.ra_used >> (SSA_SAVES[k] as u32) & 1 != 0 { x64_pop(a, SSA_SAVES[k]); } k -= 1; }
@@ -564,7 +566,75 @@ fn ssa_target(s: const Ssa&, b: i64) -> i64 {
 
 fn ssa_label(s: const Ssa&, b: i64, trap: i64) -> i64 {
     let x = ssa_target(s, b);
-    return if x >= 0 { s.blocks[x].label } else { trap };
+    if x < 0 { return trap; }
+    return if s.bare && s.blocks[x].entry >= 0 { s.blocks[x].entry } else { s.blocks[x].label };
+}
+
+fn ssa_enter(s: const Ssa&, a: X64Asm&) {
+    a.last_push_end = -1;
+    for r in SSA_SAVES { if s.ra_used >> (r as u32) & 1 != 0 { x64_push(a, r); } }
+    if s.ra_frame > 0 { x64_sub_ri(a, true, RSP, s.ra_frame as! i32); }
+    a.last_push_end = -1;
+}
+
+inline fn ssa_in_frame(l: i64) -> bool { return l >= LOC_SLOT || l >= 0 && l < 16 && SSA_PRESERVED >> (l as u32) & 1 != 0; }
+
+// Finds the blocks that need no frame because no block on the way to them, nor they themselves, writes a register
+// that the function preserves, writes a slot or calls. Only useful when the function can return from one of them.
+fn ssa_find_bare(s: Ssa&, params: i64, layout: const i64[:]) {
+    for b in s.ra_layout { s.blocks[b].bare = false; s.blocks[b].entry = -1; }
+    if s.ra_used & SSA_PRESERVED == 0 && s.ra_out_bytes == 0 && s.ra_frame == 0 || params > 5 { return; }
+    s.marks.clear();
+    s.marks.resize(s.blocks.len, 0);
+    s.work.clear();
+    for b in s.ra_layout {
+        var need = false;
+        for i in s.blocks[b].from / 4..s.blocks[b].to / 4 {
+            let c = s.ra_code[i];
+            if c.op == 0 { continue; }
+            if c.op == SO_CALL || c.op == 0xFC0A || c.op == 0xFC0B || c.clobber & SSA_PRESERVED != 0 { need = true; }
+            for d in c.defs..c.defs + c.defs_len {
+                let v = s.ra_defs[d].value;
+                if s.ra_stored[v] || ssa_in_frame(ssa_loc(s, v, i * 4 + 2)) { need = true; }
+            }
+        }
+        if need { s.marks[b] = 1; s.work.push(b); }
+    }
+    for v in 0..s.values.len {
+        if s.ra_stored[v] && s.values[v].op == SO_PHI && s.marks[s.values[v].bb] == 0 { s.marks[s.values[v].bb] = 1; s.work.push(s.values[v].bb); }
+    }
+    for x in s.ra_edges {
+        // A block without a frame makes it before the moves at its end if the next one needs it.
+        let b = if x.pos & 1 == 1 { s.blocks[x.pos >> 1].s0 } else { x.pos >> 1 };
+        if ssa_in_frame(x.to) && s.marks[b] == 0 { s.marks[b] = 1; s.work.push(b); }
+    }
+    for x in s.ra_moves {
+        let b = ssa_block_at(s, x.pos);
+        if ssa_in_frame(x.to) && s.marks[b] == 0 { s.marks[b] = 1; s.work.push(b); }
+    }
+    while s.work.len > 0 {
+        let b = s.work[s.work.len - 1];
+        s.work.pop();
+        for k in 0..ssa_succ_count(s, b) {
+            let t = ssa_succ(s, b, k);
+            if s.marks[t] == 0 { s.marks[t] = 1; s.work.push(t); }
+        }
+    }
+    // Each block that needs the frame gets one more entry for jumps from blocks without it.
+    var returns = false;
+    for b in layout {
+        if s.marks[b] != 0 { continue; }
+        if s.blocks[b].term == SO_RET && !ssa_rare(s.blocks[b]) { returns = true; }
+        if s.blocks[b].term == SO_JUMP { continue; }
+        for k in 0..ssa_succ_count(s, b) {
+            let t = ssa_target(s, ssa_succ(s, b, k));
+            if t >= 0 && s.marks[t] == 1 { s.marks[t] = 2; s.work.push(t); }
+        }
+    }
+    if returns && s.work.len <= SSA_MAX_ENTRIES {
+        for b in s.ra_layout { s.blocks[b].bare = s.marks[b] == 0; }
+        for b in s.work { s.blocks[b].entry = 0; }
+    }
 }
 
 fn ssa_edge_moves(s: Ssa&, a: X64Asm&, order: const i64[:], place: i64) {
@@ -598,15 +668,20 @@ fn ssa_emit(s: Ssa&, a: X64Asm&, m: const wdec::Module&, params: i64, traps: X64
     // Registers that a call through the stack convention may change have to be saved as well.
     for c in s.ra_code { s.ra_used |= c.clobber & SSA_PRESERVED; }
     var pushes: i64 = 0;
-    a.last_push_end = -1;
-    for r in SSA_SAVES { if s.ra_used >> (r as u32) & 1 != 0 { x64_push(a, r); pushes += 1; } }
+    for r in SSA_SAVES { if s.ra_used >> (r as u32) & 1 != 0 { pushes += 1; } }
     ssa_slots(s, pushes, params);
-    if s.ra_frame > 0 { x64_sub_ri(a, true, RSP, s.ra_frame as! i32); }
-    a.last_push_end = -1;
+    ssa_find_bare(s, params, layout);
+    for b in layout { if s.blocks[b].entry >= 0 { s.blocks[b].entry = x64_new_label(a); } }
+    if !s.blocks[layout[0]].bare { ssa_enter(s, a); }
+    s.bare = false;
+    var apart: i64[>..] = []; // blocks whose entry does not stand before them
     var next_move: i64 = 0;
     for b, bi in layout {
         let here = s.blocks[b];
         let follow = if bi + 1 < layout.len { layout[bi + 1] } else { -1 };
+        if s.bare && here.entry >= 0 { x64_bind(a, here.entry); ssa_enter(s, a); }
+        else if here.entry >= 0 { apart.push(b); }
+        s.bare = here.bare;
         x64_bind(a, here.label);
         a.last_push_end = -1;
         ssa_edge_moves(s, a, edges, b * 2);
@@ -647,6 +722,10 @@ fn ssa_emit(s: Ssa&, a: X64Asm&, m: const wdec::Module&, params: i64, traps: X64
             } else if c.op == SO_RET { ssa_leave(s, a); }
             else if c.op == SO_TRAP { x64_jmp(a, traps.unreachable); }
             else if c.op == SO_JUMP {
+                if s.bare {
+                    let t = ssa_target(s, here.s0);
+                    if t >= 0 && !s.blocks[t].bare { ssa_enter(s, a); s.bare = false; }
+                }
                 ssa_edge_moves(s, a, edges, b * 2 + 1);
                 if ssa_label(s, here.s0, traps.unreachable) != ssa_follow(s, follow, traps.unreachable) { x64_jmp(a, ssa_label(s, here.s0, traps.unreachable)); }
             } else if c.op == SO_BRANCH {
@@ -671,14 +750,17 @@ fn ssa_emit(s: Ssa&, a: X64Asm&, m: const wdec::Module&, params: i64, traps: X64
                     x64_jcc(a, CC_NE, yes);
                     if no != next { x64_jmp(a, no); }
                 } else if yes == next { if no != next { x64_jcc(a, cc ^ 1, no); } }
-                else {
+                else if no != next && s.blocks[here.s1].freq > s.blocks[here.s0].freq {
+                    x64_jcc(a, cc ^ 1, no);
+                    x64_jmp(a, yes);
+                } else {
                     x64_jcc(a, cc, yes);
                     if no != next { x64_jmp(a, no); }
                 }
             } else if c.op == SO_TABLE {
                 var targets: i64[>..] = [];
                 for k in 0..here.table_len { targets.push(ssa_label(s, s.table_pool[here.table + k], traps.unreachable)); }
-                x64_emit_br_table_pic(a, targets[..targets.len - 1], targets[targets.len - 1], false);
+                x64_emit_br_table_pic(a, targets[..targets.len - 1], targets[targets.len - 1], false, false, false, s.values[here.cond].zero);
             } else if c.op == SO_MOVI {
                 let to = ssa_loc(s, v, pos + 2);
                 if to > -10 { ssa_put_const(s, a, s.values[v].a, to); }
@@ -741,6 +823,12 @@ fn ssa_emit(s: Ssa&, a: X64Asm&, m: const wdec::Module&, params: i64, traps: X64
         }
     }
     if next_move < inner.len { s.failed = true; }
+    for b in apart {
+        x64_bind(a, s.blocks[b].entry);
+        ssa_enter(s, a);
+        x64_jmp(a, s.blocks[b].label);
+    }
+    s.bare = false;
 }
 
 fn ssa_follow(s: const Ssa&, b: i64, trap: i64) -> i64 { return if b >= 0 { ssa_label(s, b, trap) } else { -1 }; }
@@ -778,9 +866,11 @@ fn ssa_compile(s: Ssa&, a: X64Asm&, m: const wdec::Module&, body: i64, traps: X6
     if s.failed { return false; }
     ssa_mark(s);
     ssa_layout(s);
+    ssa_calls_last(s);
     ssa_lower(s, m, ty.len1, a.isa);
     ssa_liveness(s);
     ssa_intervals(s);
+    ssa_part(s);
     ssa_allocate(s);
     if s.failed || s.values.len > 1000000 { return false; }
     ssa_resolve(s);
