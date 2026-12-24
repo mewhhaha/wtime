@@ -3398,6 +3398,27 @@ def check_fused_bounds_checks(aot: str, conf: str, tmp: Path) -> None:
             assert sets[0] == sets[1], f"bounds checks not fused: {sets}"
 
 
+def check_dead_vector_block(aot: str, conf: str, tmp: Path) -> None:
+    # Dropping the vector that a block returns takes two stack slots.
+    wasm = encode(conf, tmp, "dead-vector-block", """(module
+      (func $work (param $p i32) (result i64) (local $v v128) (local $w v128)
+        (i64.add (i64.const 1000)
+          (block (result i64)
+            (i64.extend_i32_u (local.get $p))
+            (block (result v128)
+              (drop (br_if 0 (v128.const i64x2 7 9) (local.get $p)))
+              (i64x2.splat (i64.extend_i32_u (local.get $p))))
+            (local.set $v)
+            (local.set $w (v128.const i64x2 3 4))
+            (i64.add (i64x2.extract_lane 0 (local.get $w))))))
+      (func (export "_start")
+        (if (i64.ne (call $work (i32.const 0)) (i64.const 1003)) (then unreachable))
+        (if (i64.ne (call $work (i32.const 5)) (i64.const 1008)) (then unreachable))))""")
+    exe = tmp / "dead-vector-block"
+    run([aot, str(wasm), "--backend", "x64", "-o", str(exe)])
+    run([str(exe)])
+
+
 def check_dead_try_table(aot, conf, tmp):
     """The folding pass must skip bodies with handlers, even in arms that never run."""
     wat = """(module
@@ -3433,6 +3454,7 @@ def main() -> int:
         tmp = Path(td)
         check_r22_audit_regressions(aot, conf, cli, wgoose, tmp)
         check_dead_try_table(aot, conf, tmp)
+        check_dead_vector_block(aot, conf, tmp)
         check_cold_stub_vol_pinned(aot, conf, cli, tmp)
         check_cold_trap_inline_and_copy_prop(aot, conf, cli, tmp)
         check_crc32_avx2_and_leaf_traps(aot, conf, tmp)

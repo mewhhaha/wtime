@@ -321,6 +321,11 @@ only in functions of up to 1,500 instructions, to keep compile times low.
 The [range tests](../scripts/check_x64_range_loops.py) run random loops
 with bounds at their edges against a build without the pass.
 
+The [lane pass](../src/aot/x64_lanes.goose) turns 64-bit loads into half a
+vector, and stores of single 32- and 64-bit lanes, into lane loads and stores. The
+[vector tests](../scripts/check_x64_vectors.py) compare random vector programs,
+including those that trap, with the C backend at each CPU level.
+
 The x64 compiler emits repeated stores for long runs of identical eight-byte
 words in active data segments and repeated references in element segments.
 It checks each segment before writing and preserves initialization order,
