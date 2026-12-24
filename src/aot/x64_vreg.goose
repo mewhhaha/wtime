@@ -2184,6 +2184,12 @@ fn vs_emit_fast_memset_helper(a: X64Asm&, lbl: i64, trap_lbl: i64, memory64: boo
             a.code.push(2);
             x64_jcc(a, CC_E, fill_sse);
         }
+        let fill_wide = x64_new_label(a);
+        x64_cmp_ri(a, true, RCX, 2048);
+        x64_jcc(a, CC_B, fill_wide);
+        a.code.append([0xf3, 0xaa]); // rep stosb writes whole lines without reading them first
+        x64_ret(a);
+        x64_bind(a, fill_wide);
         x64_movd_xmm_gpr(a, 0, RAX);
         a.code.append([0xc4, 0xe2, 0x7d, 0x78, 0xc0]); // vpbroadcastb ymm0, xmm0
         x64_bind(a, fill_vec);

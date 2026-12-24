@@ -326,15 +326,19 @@ vector, and stores of single 32- and 64-bit lanes, into lane loads and stores. T
 [vector tests](../scripts/check_x64_vectors.py) compare random vector programs,
 including those that trap, with the C backend at each CPU level.
 
-With `--optimize`, a function first becomes a [graph of blocks and values](../src/aot/x64_ssa.goose)
+With `--optimize`, and in x64 libraries with `--guard-pages`, one memory and no
+imports, a function first becomes a [graph of blocks and values](../src/aot/x64_ssa.goose)
 where each value is computed once. Equal computations, repeated loads and
 decided branches disappear while it is built. A [linear scan](../src/aot/x64_ssa_alloc.goose)
 then gives the values registers. It splits a value's lifetime around calls,
 and reloads it only where that is needed. The [last part](../src/aot/x64_ssa_emit.goose)
 writes the instructions. If a function can return without a call, it saves
 registers only on the paths that need them. Both generators share one register convention, so
-each can call functions of the other. The [random tests](../scripts/check_x64_optimize.py)
-compare its programs with `--opt-size` builds.
+each can call functions of the other. In libraries the other generator keeps the functions
+with a loop that it replaces by vector code or skips. The [random tests](../scripts/check_x64_optimize.py)
+compare its programs with `--opt-size` builds, and its libraries, including those that trap,
+with the C backend. The [operation tests](../scripts/check_x64_operations.py) run every scalar
+and vector operation on many operands, at each CPU level.
 
 The x64 compiler emits repeated stores for long runs of identical eight-byte
 words in active data segments and repeated references in element segments.
@@ -901,8 +905,8 @@ Guest compilation still defaults to the current host CPU. For Linux x64 run
 
 ```sh
 python3 -B scripts/build.py --target wtime-run --system-tls --out-dir build/tls
-python3 -B scripts/package_release.py --target x86_64-unknown-linux-gnu --tag v0.18.48 --tls-dir build/tls
-python3 -B scripts/check_release_archives.py --target x86_64-unknown-linux-gnu --tag v0.18.48
+python3 -B scripts/package_release.py --target x86_64-unknown-linux-gnu --tag v0.18.49 --tls-dir build/tls
+python3 -B scripts/check_release_archives.py --target x86_64-unknown-linux-gnu --tag v0.18.49
 ```
 
 The packager stages four tools, the C SDK and a SHA-256 manifest under

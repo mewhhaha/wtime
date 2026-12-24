@@ -4,8 +4,16 @@ All notable changes to `wtime` are documented in this file.
 
 ## Unreleased
 
+## [0.18.49] - 2026-12-24
+
 ### Added
 
+- x64 libraries with `--guard-pages`, one memory and no imports go through the
+  code generator of `--optimize`, which keeps values in registers across a
+  whole function. It now handles floats, vectors, selects and traps of these
+  libraries. A font renderer with many vector loops draws 18% faster and is
+  level with the C backend. Compiling its 80 KiB of code takes 36 instead of
+  12 ms.
 - Add `wt_memory_share` for standalone x64 programs: children made by `wt_fork`
   and their parent read what the others write to a part of memory. See
   [the x64 ABI](docs/wtime-aot/x64-abi.md).
@@ -18,6 +26,14 @@ All notable changes to `wtime` are documented in this file.
 - `--optimize` inlines functions of up to 70 instructions at every call, also
   those with several results and in functions with many locals. A large
   translated type checker takes 8% less processor time.
+- The same generator divides by constants without a division, and repeats the
+  body of short loops four times.
+- `memory.fill` of 2 KiB and more uses `rep stosb` on x64.
+
+### Fixed
+
+- With `--optimize`, a branch on the lower half of a 64-bit value loaded from
+  memory tested the whole value.
 
 ## [0.18.48] - 2026-12-24
 

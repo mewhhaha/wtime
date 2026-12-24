@@ -6,6 +6,8 @@ import decode.module;
 import aot.x64_asm;
 import aot.x64_ssa;
 import aot.x64_ssa_alloc;
+import aot.x64_library;
+import aot.x64_ssa_simd;
 
 // Machine code for x64_ssa.goose.
 
@@ -197,11 +199,11 @@ fn ssa_to_reg(s: Ssa&, a: X64Asm&, wide: bool, reg: u8, l: i64, clear: bool = fa
 }
 
 // Compares a value that was not computed on its own with zero.
-fn ssa_zero_flags(s: Ssa&, a: X64Asm&, v: i64, pos: i64) {
+fn ssa_zero_flags(s: Ssa&, a: X64Asm&, v: i64, pos: i64, whole: bool) {
     let x = s.values[v];
     if x.op == 0x2D { ssa_load_operand(s, a, false, 0x80, 7, v, pos); a.code.push(0); return; }
-    if x.op == 0x28 || x.op == 0x29 { ssa_load_operand(s, a, x.op == 0x29, 0x83, 7, v, pos); a.code.push(0); return; }
-    let wide = x.op == 0x83;
+    if x.op == 0x28 || x.op == 0x29 { ssa_load_operand(s, a, whole && x.op == 0x29, 0x83, 7, v, pos); a.code.push(0); return; }
+    let wide = whole && x.op == 0x83;
     if s.values[x.b].op == SO_CONST {
         let imm = s.values[x.b].imm;
         if s.values[x.a].folded && s.values[x.a].op == 0x2D { ssa_load_operand(s, a, false, 0xF6, 0, x.a, pos); a.code.push(imm as! u8); }
@@ -217,14 +219,18 @@ fn ssa_zero_flags(s: Ssa&, a: X64Asm&, v: i64, pos: i64) {
 // Sets the flags for a comparison and returns its condition code.
 fn ssa_flags(s: Ssa&, a: X64Asm&, v: i64, pos: i64) -> u8 {
     let c = s.values[v];
+    if ssa_tests(c.op) { return ssa_test_flags(s, a, v, pos); }
     if c.op >= 0x5B {
         let double = c.op >= 0x61;
         let k = if double { c.op - 0x61 } else { c.op - 0x5B };
-        var x = ssa_loc(s, c.a, pos) - 16;
-        var y = ssa_loc(s, c.b, pos) - 16;
-        if k == 2 || k == 4 { let t = x; x = y; y = t; } // a < b is b > a
-        if x < 0 || y < 0 || x > 15 || y > 15 { s.failed = true; return 0; }
-        if double { x64_ucomisd(a, x as! u8, y as! u8); } else { x64_ucomiss(a, x as! u8, y as! u8); }
+        let swap = k == 2 || k == 4; // a < b is b > a
+        let x = ssa_xmm(s, if swap { c.b } else { c.a }, pos);
+        let y = if swap { c.a } else { c.b };
+        if s.values[y].op == SO_CONST {
+            if double { x64_sse_scalar_rip(a, 0x66, 0x2E, x, x64_add_u64_rodata(a, s.values[y].imm)); }
+            else { x64_ucomiss_rip(a, x, x64_add_u32_rodata(a, s.values[y].imm as! u32)); }
+        } else if double { x64_ucomisd(a, x, ssa_xmm(s, y, pos)); }
+        else { x64_ucomiss(a, x, ssa_xmm(s, y, pos)); }
         if k == 0 { return 0xFE; }
         if k == 1 { return 0xFD; }
         return if k == 2 || k == 3 { CC_A } else { CC_AE };
@@ -237,7 +243,7 @@ fn ssa_flags(s: Ssa&, a: X64Asm&, v: i64, pos: i64) -> u8 {
     let x = s.values[c.a];
     if s.values[c.b].op == SO_CONST {
         let imm = s.values[c.b].imm;
-        if x.folded && imm == 0 { ssa_zero_flags(s, a, c.a, pos); return cc; }
+        if x.folded && imm == 0 { ssa_zero_flags(s, a, c.a, pos, wide); return cc; }
         if x.folded && x.op == 0x2D { ssa_load_operand(s, a, false, 0x80, 7, c.a, pos); a.code.push(imm as! u8); return cc; }
         if x.folded {
             let small = ssa_signed(true, imm);
@@ -259,6 +265,40 @@ fn ssa_flags(s: Ssa&, a: X64Asm&, v: i64, pos: i64) -> u8 {
     return cc;
 }
 
+// The condition code for a value that is not zero.
+fn ssa_condition(s: Ssa&, a: X64Asm&, v: i64, pos: i64) -> u8 {
+    let x = s.values[v];
+    if x.folded && ssa_compares(x.op) { return ssa_flags(s, a, v, pos); }
+    if x.folded { ssa_zero_flags(s, a, v, pos, false); return CC_NE; }
+    let l = ssa_loc(s, v, pos);
+    if ssa_is_gpr(l) { x64_test_rr(a, false, l as! u8, l as! u8); }
+    else if ssa_is_memory(l) { x64_alu_mi(a, false, 7, RSP, ssa_offset(s, l), 0); }
+    else { s.failed = true; }
+    return CC_NE;
+}
+
+// Jumps to yes if any part of a condition joined by `or` holds, or to no if any part of one joined by `and` does not.
+recursive fn ssa_emit_joined(s: Ssa&, a: X64Asm&, v: i64, pos: i64, any: bool, yes: i64, no: i64) {
+    let x = s.values[v];
+    if x.folded && x.scale == 1 && (x.op == 0x71 || x.op == 0x72) {
+        ssa_emit_joined(s, a, x.a, pos, any, yes, no);
+        ssa_emit_joined(s, a, x.b, pos, any, yes, no);
+        return;
+    }
+    let cc = ssa_condition(s, a, v, pos);
+    let to = if any { yes } else { no };
+    if cc < 0xFD { x64_jcc(a, if any { cc } else { cc ^ 1 }, to); return; }
+    if (cc == 0xFD) == any {
+        x64_jcc(a, CC_P, to);
+        x64_jcc(a, CC_NE, to);
+        return;
+    }
+    let skip = x64_new_label(a);
+    x64_jcc(a, CC_P, skip);
+    x64_jcc(a, CC_E, to);
+    x64_bind(a, skip);
+}
+
 fn ssa_lea(a: X64Asm&, wide: bool, d: u8, base: u8, index: u8, scale: u8, disp: i32) {
     x64_rex(a, wide, d, index, base);
     a.code.push(0x8D);
@@ -273,9 +313,16 @@ fn ssa_emit_binary(s: Ssa&, a: X64Asm&, v: i64, pos: i64, traps: X64Traps) {
     let d = ssa_result_gpr(s, v, pos, k >= 13 || k >= 10 && s.values[x.b].op != SO_CONST);
     if k >= 3 && k <= 6 {
         let q = ssa_index(s, x.b, pos + 1) as! u8;
-        x64_test_rr(a, wide, q, q);
-        x64_jcc(a, CC_E, traps.divide);
-        if k == 3 || k == 5 {
+        var by: i64 = 0; // the divisor, if it is known
+        if s.values[x.b].op == SO_MOVI { by = ssa_signed(w32, s.values[s.values[x.b].a].imm); }
+        if by == 0 {
+            x64_test_rr(a, wide, q, q);
+            x64_jcc(a, CC_E, traps.divide);
+        }
+        if (k == 3 || k == 5) && by != 0 && by != -1 {
+            if wide { x64_cqo(a); } else { x64_cdq(a); }
+            x64_idiv(a, wide, q);
+        } else if k == 3 || k == 5 {
             // The smallest number divided by -1 does not fit.
             let fine = x64_new_label(a);
             let done = x64_new_label(a);
@@ -380,6 +427,7 @@ fn ssa_xmm(s: Ssa&, v: i64, pos: i64) -> u8 {
 }
 
 // Copies 4 to 64 bytes: reads everything, then writes, with the last part overlapping the one before.
+// The last part is written first, so that nothing is written if the end is outside memory.
 fn ssa_emit_copy(s: Ssa&, a: X64Asm&, v: i64, pos: i64) {
     let x = s.values[v];
     let to = ssa_index(s, x.a, pos);
@@ -390,7 +438,8 @@ fn ssa_emit_copy(s: Ssa&, a: X64Asm&, v: i64, pos: i64) {
     let unit: i64 = if n >= 16 { 16 } else if n >= 8 { 8 } else { 4 };
     let parts = (n + unit - 1) / unit;
     for side in 0..2 {
-        for k in 0..parts {
+        for n0 in 0..parts {
+            let k = if side == 0 { n0 } else { parts - 1 - n0 };
             let at = min(k * unit, n - unit);
             let r = (12 + k) as! u8;
             let i = if side == 0 { from } else { to };
@@ -406,6 +455,7 @@ fn ssa_emit_copy(s: Ssa&, a: X64Asm&, v: i64, pos: i64) {
 fn ssa_emit_load(s: Ssa&, a: X64Asm&, v: i64, pos: i64) {
     let x = s.values[v];
     let i = ssa_index(s, x.a, pos);
+    if x.op > 0xFD00 { ssa_emit_simd_load(s, a, v, pos); return; }
     if x.ty != ST_INT {
         let d = ssa_result_xmm(s, v, pos);
         if x.ty == ST_V128 { ssa_mem(s, a, false, 0, true, 0x10, d, i, x.scale, x.b); }
@@ -428,6 +478,7 @@ fn ssa_emit_store(s: Ssa&, a: X64Asm&, v: i64, pos: i64) {
     let x = s.values[v];
     let i = ssa_index(s, x.a, pos);
     let op = x.op;
+    if op >= 0xFD58 { ssa_emit_lane_store(s, a, v, pos); return; }
     let size = ssa_store_size(op);
     let y = s.values[x.c];
     if y.op == SO_CONST {
@@ -484,70 +535,24 @@ fn ssa_emit_other(s: Ssa&, a: X64Asm&, v: i64, pos: i64) {
         x64_bind(a, done);
         return;
     }
-    if op >= 0x92 && op <= 0x95 || op >= 0xA0 && op <= 0xA3 {
-        let single = op < 0xA0;
-        let prefix: u8 = if single { 0xF3 } else { 0xF2 };
-        let k = if single { op - 0x92 } else { op - 0xA0 };
-        let code: u8 = if k == 0 { 0x58 } else if k == 1 { 0x5C } else if k == 2 { 0x59 } else { 0x5E };
-        let d = ssa_result_xmm(s, v, pos);
-        let p = ssa_xmm(s, x.a, pos);
-        var q = ssa_xmm(s, x.b, pos);
-        if q == d && p != d { x64_sse_op(a, 0, 0x28, SSA_SCRATCH, q); q = SSA_SCRATCH; }
-        if p != d { x64_sse_op(a, 0, 0x28, d, p); }
-        x64_sse_op(a, prefix, code, d, q);
-        return;
-    }
-    if op == 0x91 || op == 0x9F { x64_sse_op(a, if op == 0x91 { 0xF3 } else { 0xF2 }, 0x51, ssa_result_xmm(s, v, pos), ssa_xmm(s, x.a, pos)); return; }
-    if op == 0x8C || op == 0x9A {
-        let d = ssa_result_xmm(s, v, pos);
-        let p = ssa_xmm(s, x.a, pos);
-        if op == 0x8C { x64_movss_rip(a, SSA_SCRATCH, x64_add_u32_rodata(a, 0x80000000)); } else { x64_movsd_rip(a, SSA_SCRATCH, x64_add_u64_rodata(a, 0x8000000000000000)); }
-        if p != d { x64_sse_op(a, 0, 0x28, d, p); }
-        x64_sse_op(a, 0, 0x57, d, SSA_SCRATCH);
-        return;
-    }
-    if op == 0xB2 || op == 0xB4 || op == 0xB7 || op == 0xB9 {
-        // cvtsi2sd keeps the upper part of its destination, so clear that first.
-        let d = ssa_result_xmm(s, v, pos);
-        x64_sse_op(a, 0, 0x57, d, d);
-        x64_cvtsi2fp(a, op == 0xB4 || op == 0xB9, op >= 0xB7, d, ssa_index(s, x.a, pos) as! u8);
-        return;
-    }
     if op == 0xB6 || op == 0xBB { x64_sse_op(a, if op == 0xB6 { 0xF2 } else { 0xF3 }, 0x5A, ssa_result_xmm(s, v, pos), ssa_xmm(s, x.a, pos)); return; }
     if op == 0xBC { x64_movd_gpr_xmm(a, ssa_result_gpr(s, v, pos), ssa_xmm(s, x.a, pos)); return; }
     if op == 0xBD { x64_movq_gpr_xmm(a, ssa_result_gpr(s, v, pos), ssa_xmm(s, x.a, pos)); return; }
     if op == 0xBE { x64_movd_xmm_gpr(a, ssa_result_xmm(s, v, pos), ssa_index(s, x.a, pos) as! u8); return; }
     if op == 0xBF { x64_movq_xmm_gpr(a, ssa_result_xmm(s, v, pos), ssa_index(s, x.a, pos) as! u8); return; }
-    if op == 0xFD12 {
-        let d = ssa_result_xmm(s, v, pos);
-        x64_movq_xmm_gpr(a, d, ssa_index(s, x.a, pos) as! u8);
-        x64_sse_op(a, 0x66, 0x6C, d, d);
-        return;
-    }
-    if op == 0xFD1D {
-        let d = ssa_result_gpr(s, v, pos);
-        if x.imm == 0 { x64_movq_gpr_xmm(a, d, ssa_xmm(s, x.a, pos)); } else { x64_pextrq(a, d, ssa_xmm(s, x.a, pos), 1); }
-        return;
-    }
-    if op == 0xFD1E {
-        let d = ssa_result_xmm(s, v, pos);
-        let p = ssa_xmm(s, x.a, pos);
-        if p != d { x64_sse_op(a, 0, 0x28, d, p); }
-        x64_pinsrq(a, d, ssa_index(s, x.b, pos) as! u8, x.imm as! u8);
-        return;
-    }
     s.failed = true;
 }
 
 // ---- The function ----
 
-const SSA_SAVES: u8[6] = [3, 5, 6, 8, 9, 10];
+const SSA_SAVES: u8[8] = [3, 5, 6, 8, 9, 10, 13, 14];
+const SSA_LOST: u8[5] = [5, 6, 10, 8, 9]; // what a function with a stack entry may change, the last two in a library
 
 fn ssa_leave(s: const Ssa&, a: X64Asm&) {
     a.last_push_end = -1;
     if s.bare { x64_ret(a); return; }
     if s.ra_frame > 0 { x64_add_ri(a, true, RSP, s.ra_frame as! i32); }
-    var k: i64 = 5;
+    var k = SSA_SAVES.len - 1;
     while k >= 0 { if s.ra_used >> (SSA_SAVES[k] as u32) & 1 != 0 { x64_pop(a, SSA_SAVES[k]); } k -= 1; }
     x64_ret(a);
 }
@@ -571,19 +576,24 @@ fn ssa_label(s: const Ssa&, b: i64, trap: i64) -> i64 {
 }
 
 fn ssa_enter(s: const Ssa&, a: X64Asm&) {
+    // The stack has room for far more than one frame below its limit.
     a.last_push_end = -1;
     for r in SSA_SAVES { if s.ra_used >> (r as u32) & 1 != 0 { x64_push(a, r); } }
     if s.ra_frame > 0 { x64_sub_ri(a, true, RSP, s.ra_frame as! i32); }
+    if s.ra_checked {
+        x64_alu_rm(a, true, 0x3B, RSP, R15, XL_FLOOR);
+        x64_jcc(a, CC_B, s.stack_trap);
+    }
     a.last_push_end = -1;
 }
 
-inline fn ssa_in_frame(l: i64) -> bool { return l >= LOC_SLOT || l >= 0 && l < 16 && SSA_PRESERVED >> (l as u32) & 1 != 0; }
+inline fn ssa_in_frame(s: const Ssa&, l: i64) -> bool { return l >= LOC_SLOT || l >= 0 && l < 16 && s.pres >> (l as u32) & 1 != 0; }
 
 // Finds the blocks that need no frame because no block on the way to them, nor they themselves, writes a register
 // that the function preserves, writes a slot or calls. Only useful when the function can return from one of them.
 fn ssa_find_bare(s: Ssa&, params: i64, layout: const i64[:]) {
     for b in s.ra_layout { s.blocks[b].bare = false; s.blocks[b].entry = -1; }
-    if s.ra_used & SSA_PRESERVED == 0 && s.ra_out_bytes == 0 && s.ra_frame == 0 || params > 5 { return; }
+    if s.ra_used & s.pres == 0 && !s.ra_checked && s.ra_out_bytes == 0 && s.ra_frame == 0 || params > 5 { return; }
     s.marks.clear();
     s.marks.resize(s.blocks.len, 0);
     s.work.clear();
@@ -592,10 +602,10 @@ fn ssa_find_bare(s: Ssa&, params: i64, layout: const i64[:]) {
         for i in s.blocks[b].from / 4..s.blocks[b].to / 4 {
             let c = s.ra_code[i];
             if c.op == 0 { continue; }
-            if c.op == SO_CALL || c.op == 0xFC0A || c.op == 0xFC0B || c.clobber & SSA_PRESERVED != 0 { need = true; }
+            if c.op == SO_CALL || c.op == 0x40 || c.op == 0xFC0A || c.op == 0xFC0B || c.clobber & s.pres != 0 { need = true; }
             for d in c.defs..c.defs + c.defs_len {
                 let v = s.ra_defs[d].value;
-                if s.ra_stored[v] || ssa_in_frame(ssa_loc(s, v, i * 4 + 2)) { need = true; }
+                if s.ra_stored[v] || ssa_in_frame(s, ssa_loc(s, v, i * 4 + 2)) { need = true; }
             }
         }
         if need { s.marks[b] = 1; s.work.push(b); }
@@ -606,11 +616,11 @@ fn ssa_find_bare(s: Ssa&, params: i64, layout: const i64[:]) {
     for x in s.ra_edges {
         // A block without a frame makes it before the moves at its end if the next one needs it.
         let b = if x.pos & 1 == 1 { s.blocks[x.pos >> 1].s0 } else { x.pos >> 1 };
-        if ssa_in_frame(x.to) && s.marks[b] == 0 { s.marks[b] = 1; s.work.push(b); }
+        if ssa_in_frame(s, x.to) && s.marks[b] == 0 { s.marks[b] = 1; s.work.push(b); }
     }
     for x in s.ra_moves {
         let b = ssa_block_at(s, x.pos);
-        if ssa_in_frame(x.to) && s.marks[b] == 0 { s.marks[b] = 1; s.work.push(b); }
+        if ssa_in_frame(s, x.to) && s.marks[b] == 0 { s.marks[b] = 1; s.work.push(b); }
     }
     while s.work.len > 0 {
         let b = s.work[s.work.len - 1];
@@ -666,10 +676,15 @@ fn ssa_emit(s: Ssa&, a: X64Asm&, m: const wdec::Module&, params: i64, traps: X64
     var layout: i64[>..] = [];
     for b in blocks { if ssa_target(s, b) == b { layout.push(b); } }
     // Registers that a call through the stack convention may change have to be saved as well.
-    for c in s.ra_code { s.ra_used |= c.clobber & SSA_PRESERVED; }
+    for c in s.ra_code { s.ra_used |= c.clobber & s.pres; }
     var pushes: i64 = 0;
     for r in SSA_SAVES { if s.ra_used >> (r as u32) & 1 != 0 { pushes += 1; } }
     ssa_slots(s, pushes, params);
+    s.ra_checked = false;
+    if s.stack_trap >= 0 {
+        s.ra_checked = s.ra_frame > 4096;
+        for c in s.ra_code { if c.op == SO_CALL { s.ra_checked = true; break; } }
+    }
     ssa_find_bare(s, params, layout);
     for b in layout { if s.blocks[b].entry >= 0 { s.blocks[b].entry = x64_new_label(a); } }
     if !s.blocks[layout[0]].bare { ssa_enter(s, a); }
@@ -729,18 +744,15 @@ fn ssa_emit(s: Ssa&, a: X64Asm&, m: const wdec::Module&, params: i64, traps: X64
                 ssa_edge_moves(s, a, edges, b * 2 + 1);
                 if ssa_label(s, here.s0, traps.unreachable) != ssa_follow(s, follow, traps.unreachable) { x64_jmp(a, ssa_label(s, here.s0, traps.unreachable)); }
             } else if c.op == SO_BRANCH {
-                var cc = CC_NE;
-                if s.values[here.cond].folded && ssa_compares(s.values[here.cond].op) { cc = ssa_flags(s, a, here.cond, pos); }
-                else if s.values[here.cond].folded { ssa_zero_flags(s, a, here.cond, pos); }
-                else {
-                    let l = ssa_loc(s, here.cond, pos);
-                    if ssa_is_gpr(l) { x64_test_rr(a, false, l as! u8, l as! u8); }
-                    else if ssa_is_memory(l) { x64_alu_mi(a, false, 7, RSP, ssa_offset(s, l), 0); }
-                    else { s.failed = true; }
-                }
                 let yes = ssa_label(s, here.s0, traps.unreachable);
                 let no = ssa_label(s, here.s1, traps.unreachable);
                 let next = ssa_follow(s, follow, traps.unreachable);
+                var last = here.cond;
+                while s.values[last].folded && s.values[last].scale == 1 && (s.values[last].op == 0x71 || s.values[last].op == 0x72) {
+                    ssa_emit_joined(s, a, s.values[last].a, pos, s.values[last].op == 0x72, yes, no);
+                    last = s.values[last].b;
+                }
+                let cc = ssa_condition(s, a, last, pos);
                 if cc == 0xFE {
                     x64_jcc(a, CC_P, no);
                     x64_jcc(a, CC_NE, no);
@@ -777,8 +789,12 @@ fn ssa_emit(s: Ssa&, a: X64Asm&, m: const wdec::Module&, params: i64, traps: X64
                     ssa_lea(a, x.c == 0, d, p as! u8, q as! u8, x.scale, x.imm as! i32);
                 }
             } else if c.op == SO_COPY { ssa_emit_copy(s, a, v, pos); }
-            else if c.op >= 0x28 && c.op <= 0x35 || c.op == 0xFD00 { ssa_emit_load(s, a, v, pos); }
-            else if c.op >= 0x36 && c.op <= 0x3E || c.op == 0xFD0B { ssa_emit_store(s, a, v, pos); }
+            else if ssa_loads(c.op) { ssa_emit_load(s, a, v, pos); }
+            else if ssa_stores(c.op) { ssa_emit_store(s, a, v, pos); }
+            else if ssa_lane_loads(c.op) { ssa_emit_lane_load(s, a, v, pos); }
+            else if c.op == SO_SELECT { ssa_emit_select(s, a, v, pos); }
+            else if c.op == 0x3F { x64_mov_rm(a, true, ssa_result_gpr(s, v, pos), R15, 0); }
+            else if c.op == 0x40 { stubs.mem_grow_used = true; x64_call(a, stubs.mem_grow_lbl); x64_mov_rr(a, s.memory64, RAX, RAX); }
             else if c.op == 0x23 {
                 let base, disp = x64_global_address(a, s.values[v].imm as! i32);
                 if s.values[v].ty == ST_INT { x64_mov_rm(a, !s.values[v].zero, ssa_result_gpr(s, v, pos), base, disp); }
@@ -805,7 +821,8 @@ fn ssa_emit(s: Ssa&, a: X64Asm&, m: const wdec::Module&, params: i64, traps: X64
                     x64_movzx_r8(a, d, d);
                 }
             } else if c.op >= 0x6A && c.op <= 0x78 || c.op >= 0x7C && c.op <= 0x8A { ssa_emit_binary(s, a, v, pos, traps); }
-            else { ssa_emit_other(s, a, v, pos); }
+            else if c.op >= 0xFD00 { ssa_emit_simd(s, a, v, pos); }
+            else if !ssa_emit_float(s, a, v, pos, traps) { ssa_emit_other(s, a, v, pos); }
             // Results that arrive in certain places.
             if c.defs_len > 0 {
                 for d in c.defs..c.defs + c.defs_len {
@@ -839,7 +856,6 @@ fn ssa_compile(s: Ssa&, a: X64Asm&, m: const wdec::Module&, body: i64, traps: X6
     let ty = m.subtypes[m.functions[body]];
     let b = m.bodies[body];
     if s.labels[f] < 0 || b.insns_len > SSA_MAX_INSNS { return false; }
-    s.blocks.clear(); s.ranges.clear(); s.frames.clear(); s.table_pool.clear();
     s.values.clear(); s.list.clear(); s.args.clear(); s.stack.clear(); s.loads.clear(); s.load_pool.clear();
     s.kinds.clear();
     s.failed = false;
@@ -850,9 +866,16 @@ fn ssa_compile(s: Ssa&, a: X64Asm&, m: const wdec::Module&, body: i64, traps: X6
     for p in 0..ty.len1 { s.kinds.push(ssa_kind(m.val_types[ty.start1 + p])); }
     for l in 0..b.locals_len { s.kinds.push(ssa_kind(m.local_types[b.locals_start + l])); }
     for k in s.kinds { if k == 9 { return false; } }
-    if !ssa_graph(s, m) { return false; }
-    ssa_thread(s, m);
-    if !ssa_analyze(s) { return false; }
+    s.rotate = true;
+    while true {
+        s.blocks.clear(); s.ranges.clear(); s.frames.clear(); s.table_pool.clear();
+        if !ssa_graph(s, m) { return false; }
+        ssa_thread(s, m);
+        if ssa_analyze(s) { break; }
+        // Copies can leave a loop with two ways in.
+        if !s.rotate { return false; }
+        s.rotate = false;
+    }
     var size: i64 = 256;
     while size < b.insns_len { size *= 2; }
     s.heads.clear();
@@ -879,6 +902,7 @@ fn ssa_compile(s: Ssa&, a: X64Asm&, m: const wdec::Module&, body: i64, traps: X6
     let label_start = a.labels.len;
     let ro_start = a.rodata.len;
     let relax = a.relax_branches;
+    a.vex = a.isa >= 3;
     a.relax_branches = true;
     a.rx_fixup_start = fixup_start;
     a.rx_bounds_lbl = -1;
@@ -887,6 +911,7 @@ fn ssa_compile(s: Ssa&, a: X64Asm&, m: const wdec::Module&, body: i64, traps: X6
     s.ra_batch.clear();
     ssa_emit(s, a, m, ty.len1, traps, func_lbls, stubs);
     a.relax_branches = relax;
+    a.vex = false;
     if s.failed {
         // Constants that it added stay, because later functions may look for them.
         a.code.resize(code_start, 0);
@@ -894,6 +919,7 @@ fn ssa_compile(s: Ssa&, a: X64Asm&, m: const wdec::Module&, body: i64, traps: X6
         a.labels.resize(label_start, -1);
         a.last_push_end = -1;
         a.last_label_end = -1;
+        a.vec.end = -1;
         return false;
     }
     x64_relax_branches(a, code_start, fixup_start, label_start);
@@ -936,30 +962,42 @@ fn ssa_prepare(s: Ssa&, a: X64Asm&, m: const wdec::Module&, fast_lbls: const i64
     for body, i in m.bodies {
         let f = (m.imported_funcs as i64) + i;
         let ty = m.subtypes[m.functions[i]];
-        if !ssa_signature(m, ty) { s.labels[f] = -1; }
-        else if s.labels[f] < 0 && ty.len2 > 2 { s.labels[f] = x64_new_label(a); }
+        if !ssa_signature(m, ty, if s.guarded { 7 } else { 5 }) { s.labels[f] = -1; }
+        else if s.labels[f] < 0 && (s.guarded || ty.len2 > 2) { s.labels[f] = x64_new_label(a); }
     }
 }
 
 // Compile the functions that this generator can handle. All of them go before the other generator starts, so that the
 // arrays of the two are never open together: each array reserves its own part of the address space. A function whose skip
-// is set has no code of its own.
-fn ssa_bodies(a: X64Asm&, m: const wdec::Module&, skip: const bool[:], fast_lbls: const i64[:], func_lbls: const i64[:],
-              traps: X64Traps, stubs: ColdStubPool&, labels: i64[>..]&, done: bool[>..]&) {
-    var s = Ssa {};
+// is set has no code of its own, and one whose leave is set gets its code from the other generator.
+fn ssa_bodies(a: X64Asm&, m: const wdec::Module&, skip: const bool[:], leave: const bool[:], fast_lbls: const i64[:], func_lbls: const i64[:],
+              traps: X64Traps, stubs: ColdStubPool&, stack_trap: i64, labels: i64[>..]&, done: bool[>..]&) {
+    let guarded = !a.trusted64;
+    var s = Ssa {
+        guarded: guarded,
+        memory64: m.memories[0].index_type == wtype::IndexType.I64,
+        stack_trap: stack_trap,
+        vol: if guarded { SSA_LIBRARY_VOLATILE } else { SSA_VOLATILE },
+        pres: if guarded { SSA_LIBRARY_PRESERVED } else { SSA_PRESERVED },
+        ..
+    };
     ssa_prepare(s, a, m, fast_lbls);
-    for bi in m.bodies.len { done.push(!skip[bi] && ssa_compile(s, a, m, bi, traps, func_lbls, stubs)); }
+    for bi in m.bodies.len { done.push(!skip[bi] && !leave[bi] && ssa_compile(s, a, m, bi, traps, func_lbls, stubs)); }
     labels.append(s.labels[..]);
 }
 
 // The stack entry of a function that has a register entry.
-fn ssa_stack_entry(labels: const i64[:], a: X64Asm&, m: const wdec::Module&, f: i64, stack: i64) {
+fn ssa_stack_entry(labels: const i64[:], a: X64Asm&, m: const wdec::Module&, f: i64, stack: i64, library: bool) {
     let ty = m.subtypes[wdec_func_type(m, f as! u32)];
     let extra = max(ty.len1 - 5, 0);
     x64_bind(a, stack);
     a.last_push_end = -1;
-    for k in 0..extra { x64_push_m(a, RSP, ((ty.len1 - 6 - k) * 8 + 8 + k * 8) as! i32); }
-    for k in 0..min(ty.len1, 5) { x64_mov_rm(a, true, VS_FAST_ARGS[k], RSP, ((ty.len1 - 1 - k) * 8 + 8 + extra * 8) as! i32); }
+    for k in 0..extra {
+        let from = ((ty.len1 - 6 - k) * 8 + 8 + k * 8) as! i32;
+        if library && ssa_kind(m.val_types[ty.start1 + 5 + k]) == 4 { x64_mov_rm(a, false, RAX, RSP, from); x64_push(a, RAX); }
+        else { x64_push_m(a, RSP, from); }
+    }
+    for k in 0..min(ty.len1, 5) { x64_mov_rm(a, !library || ssa_kind(m.val_types[ty.start1 + k]) != 4, VS_FAST_ARGS[k], RSP, ((ty.len1 - 1 - k) * 8 + 8 + extra * 8) as! i32); }
     x64_call(a, labels[f]);
     if extra > 0 { x64_add_ri(a, true, RSP, (extra * 8) as! i32); }
     // Results take the place of the arguments, below the return address.
@@ -971,13 +1009,14 @@ fn ssa_stack_entry(labels: const i64[:], a: X64Asm&, m: const wdec::Module&, f: 
 }
 
 // A register entry for a function that the other generator compiled with only a stack entry.
-fn ssa_register_entry(labels: const i64[:], a: X64Asm&, m: const wdec::Module&, f: i64, stack: i64) {
+fn ssa_register_entry(labels: const i64[:], a: X64Asm&, m: const wdec::Module&, f: i64, stack: i64, library: bool) {
     let ty = m.subtypes[wdec_func_type(m, f as! u32)];
     x64_bind(a, labels[f]);
     a.last_push_end = -1;
     // The stack convention does not preserve these.
-    for r in SSA_SAVES { if r != RBX { x64_push(a, r); } }
-    let saved: i64 = 5 * 8;
+    let lost: const u8[:] = if library { SSA_LOST[3..5] } else { SSA_LOST[..] };
+    for r in lost { x64_push(a, r); }
+    let saved = lost.len * 8;
     for k in 0..ty.len1 {
         if k < 5 { x64_push(a, VS_FAST_ARGS[k]); }
         else { x64_push_m(a, RSP, (saved + 8 + (ty.len1 - 1 - k) * 8 + k * 8) as! i32); }
@@ -990,7 +1029,7 @@ fn ssa_register_entry(labels: const i64[:], a: X64Asm&, m: const wdec::Module&, 
         k -= 1;
     }
     a.last_push_end = -1;
-    k = 5;
-    while k >= 1 { x64_pop(a, SSA_SAVES[k]); k -= 1; }
+    k = lost.len - 1;
+    while k >= 0 { x64_pop(a, lost[k]); k -= 1; }
     x64_ret(a);
 }
