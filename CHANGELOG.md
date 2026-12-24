@@ -10,10 +10,10 @@ All notable changes to `wtime` are documented in this file.
 
 - x64 libraries with `--guard-pages`, one memory and no imports go through the
   code generator of `--optimize`, which keeps values in registers across a
-  whole function. It now handles floats, vectors, selects and traps of these
-  libraries. A font renderer with many vector loops draws 18% faster and is
-  level with the C backend. Compiling its 80 KiB of code takes 36 instead of
-  12 ms.
+  whole function. Modules of 64 KiB and more need `--whole-program` for
+  it. It now handles floats, vectors, selects and traps of these libraries. A
+  font renderer with many vector loops draws 18% faster and is level with the
+  C backend. Compiling its 80 KiB of code takes 36 instead of 12 ms.
 - Add `wt_memory_share` for standalone x64 programs: children made by `wt_fork`
   and their parent read what the others write to a part of memory. See
   [the x64 ABI](docs/wtime-aot/x64-abi.md).

@@ -358,6 +358,36 @@ EDGE = f"""(module (memory (export "memory") 1 1) (data (i32.const 0) "{''.join(
             f'(func (export "from{n}") (param i32) (result i64) (memory.copy (i32.const 65420) (local.get 0) (i32.const {n})) (i64.const 0))' for n in SIZES)})"""
 
 
+LEAF = "(select (f64.mul (local.get 0) (f64.const 1.5)) (f64.sub (local.get 1) (local.get 2)) (f64.lt (local.get 1) (local.get 2)))"
+FAR = 9000
+
+
+def shapes():
+    """Libraries that are hard on the compiler: many sums across calls, many blocks, many exits, shared conditions."""
+    head = '(module (memory (export "memory") 1 1)'
+    load = lambda k: f"(f64.load offset={8 * k} (local.get $p))"
+    sums = "".join(f"(local.set $s{k} (f64.add (local.get $s{k}) (f64.mul {load(k)} (f64.const {k + 1}))))" for k in range(6))
+    calls = "".join(f"(f64.store offset={8192 + 8 * k} (local.get $p) (call $leaf {load(0)} {load(k)} {load(2)}))" for k in range(8))
+    total = "(f64.const 0)"
+    for k in range(6):
+        total = f"(f64.add (f64.mul {total} (f64.const 1.5)) (local.get $s{k}))"
+    yield f"""{head} (func $leaf (param f64 f64 f64) (result f64) {LEAF})
+      (func (export "f") (param i32) (result i64) (local $p i32) {" ".join(f"(local $s{k} f64)" for k in range(6))}
+        (loop $fill (f64.store (local.get $p) (f64.convert_i32_s (i32.sub (i32.rem_u (i32.mul (local.get $p) (i32.const 7919)) (i32.const 1000)) (i32.const 500))))
+          (br_if $fill (i32.lt_u (local.tee $p (i32.add (local.get $p) (i32.const 8))) (i32.const 4096))))
+        (local.set $p (i32.const 0))
+        (loop $next {sums} {calls}
+          (br_if $next (i32.lt_u (local.tee $p (i32.add (local.get $p) (i32.const 8))) (i32.const 3000))))
+        (i64.reinterpret_f64 {total})))"""
+    yield (f'{head} (func (export "f") (param i32) (result i64) (local $x i64) (local $n i64) (local.set $x (i64.extend_i32_u (local.get 0)))'
+           + "".join(f"(if (i32.and (local.get 0) (i32.const {1 << k % 5})) (then (local.set $n (i64.add (local.get $n) (i64.const {k})))))" for k in range(FAR // 9))
+           + "(if (local.get 0) (then (nop)))" * FAR + "(i64.add (local.get $x) (local.get $n))))")
+    yield (f'{head} (func (export "f") (param i32) (result i64) (local $x i64) (local.set $x (i64.const 5)) (block '
+           + "".join(f"(br_if 0 (i32.load8_u offset={k} (local.get 0)))" for k in range(FAR)) + ") (i64.add (local.get $x) (i64.extend_i32_u (local.get 0)))))")
+    chain = "".join(f"(local.set $a (i32.or (local.get $a) (i32.shr_u (local.get $b) (i32.const {k % 31})))) (local.set $b (i32.or (local.get $a) (local.get $b)))" for k in range(60))
+    yield f'{head} (func (export "f") (param $a i32) (result i64) (local $b i32) {chain} (if (local.get $a) (then (if (local.get $b) (then (return (i64.const 3)))))) (i64.const 4)))'
+
+
 def open_library(aot, directory, name, source, backend, options):
     api = compile_numeric(aot, directory, name, source, backend, options)
     context = api.wtime_aot_new(None, None, 0, ctypes.byref(ctypes.c_uint8()))
@@ -409,6 +439,14 @@ def check_libraries(args, directory):
                              for at in range(65536 - n - 1, 65537) for name, value in ((f"{kind}{n}".encode(), at), (b"state", 0))])
             api.wtime_aot_drop(context)
         assert outcomes[0] == outcomes[1], f"copies and fills across the end of memory differ for {cpu}"
+    for n, source in enumerate(shapes()):
+        want = None
+        for name, backend, options in [("c", "c", ["--c-opt", "O0"])] + [(cpu, "x64", ["--guard-pages", "--target-cpu", cpu]) for cpu in targets]:
+            api, context = open_library(args.aot, directory, f"shape{n}-{name}", source, backend, options)
+            results = [call_export(api, context, b"f", value) for value in (0, 1, 3, 6, 65000)]
+            api.wtime_aot_drop(context)
+            want = want or results
+            assert results == want, f"shape {n} for {name}: {results} instead of {want}"
     print(f"{args.libraries} random libraries match the C backend in {checked} calls, {traps} of them traps, on {', '.join(targets)}")
 
 

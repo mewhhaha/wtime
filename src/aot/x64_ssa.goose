@@ -28,6 +28,8 @@ const SO_PHI: u16 = 3;     // a is the first argument in args, b the count, one 
 const SO_CALL: u16 = 4;    // a is the first argument in args, b the count, imm the function
 const SO_RESULT: u16 = 5;  // result b of call a
 const SSA_UNROLL: i64 = 48; // the longest loop body that gets three copies, in instructions of the module
+const SSA_DEPTH: i64 = 4000; // the most blocks that a search for a definition goes back
+const SSA_RECALL: i64 = 1000; // the most parts of conditions that a search for a known one visits
 const SO_MOVI: u16 = 6;    // constant a in a register
 const SO_COPY: u16 = 7;    // c bytes from index b to index a, 4 to 64
 const SO_ENTRY: u16 = 8;
@@ -149,6 +151,8 @@ struct SsaAddress {
 
 root struct Ssa {
     // For the module.
+    depth: i64 = 0,            // of the search for a definition
+    steps: i64 = 0,            // left for the search for a known condition
     guarded: bool = false,     // a library: accesses to memory can trap, and R13 and R14 are free
     memory64: bool = false,
     stack_trap: i64 = -1,
@@ -1049,6 +1053,9 @@ recursive fn ssa_read(s: Ssa&, b: i64, variable: i64) -> i64 {
         ssa_define(s, b, variable, zero);
         return zero;
     }
+    // Leave a function to the other generator rather than run out of stack.
+    if s.depth > SSA_DEPTH || s.failed { s.failed = true; return ssa_const(s, 0); }
+    s.depth += 1;
     let first = s.blocks[b].pred;
     let n = s.blocks[b].preds;
     let place = s.blocks[b].rpo;
@@ -1063,6 +1070,7 @@ recursive fn ssa_read(s: Ssa&, b: i64, variable: i64) -> i64 {
         if v < 0 { v = x; } else if v != x { same = false; }
     }
     if same {
+        s.depth -= 1;
         ssa_define(s, b, variable, v);
         return v;
     }
@@ -1077,6 +1085,7 @@ recursive fn ssa_read(s: Ssa&, b: i64, variable: i64) -> i64 {
         if !s.values[x].zero { zero = false; }
         if variable >= s.locals { s.values[phi].ty = s.values[x].ty; }
     }
+    s.depth -= 1;
     if s.blocks[b].body_len > 0 { s.work.push(phi); }
     else if variable >= s.locals { s.values[phi].zero = zero; }
     return phi;
@@ -1699,14 +1708,17 @@ fn ssa_merge_loads(s: Ssa&, b: i64) {
 }
 
 // Whether a condition is always zero where another one is.
-recursive fn ssa_part_of(s: const Ssa&, whole: i64, c: i64) -> bool {
+recursive fn ssa_part_of(s: Ssa&, whole: i64, c: i64) -> bool {
     if whole == c { return true; }
+    s.steps -= 1;
+    if s.steps < 0 { return false; }
     return s.values[whole].op == 0x72 && (ssa_part_of(s, s.values[whole].a, c) || ssa_part_of(s, s.values[whole].b, c));
 }
 
 // The condition of a branch at the end of b as far as the branches on the way there leave it open.
 recursive fn ssa_recall(s: Ssa&, b: i64, c: i64) -> i64 {
-    if ssa_is_const(s, c) { return c; }
+    s.steps -= 1;
+    if s.steps < 0 || ssa_is_const(s, c) { return c; }
     let x = s.values[c];
     var at = b;
     for _ in 0..64 {
@@ -1732,7 +1744,9 @@ fn ssa_fill(s: Ssa&, m: const wdec::Module&, params: i64) {
     s.marks.clear();
     s.marks.resize(s.locals, 0);
     s.mark = 0;
+    s.depth = 0;
     for bi in 0..s.order.len {
+        if s.failed { return; }
         let b = s.order[bi];
         s.current = b;
         var reached = b == 0;
@@ -1788,6 +1802,7 @@ fn ssa_fill(s: Ssa&, m: const wdec::Module&, params: i64) {
                         if v.op == 0x46 { let t = s.blocks[b].s0; s.blocks[b].s0 = s.blocks[b].s1; s.blocks[b].s1 = t; }
                     } else { break; }
                 }
+                s.steps = SSA_RECALL;
                 c = ssa_recall(s, b, c);
                 if ssa_is_const(s, c) {
                     s.blocks[b].term = SO_JUMP;

@@ -868,7 +868,11 @@ fn ssa_shuffle_one(a: X64Asm&, lanes: const i64[16]&, d: u8, p: u8) {
 
 const SSA_MASKED: i64 = 100;
 
-fn ssa_is_zero(s: const Ssa&, v: i64) -> bool { return s.values[v].op == SO_CONST && s.values[v].imm == 0 && s.values[v].b <= 0; }
+// b is the upper half of a vector.
+fn ssa_is_zero(s: const Ssa&, v: i64) -> bool {
+    let x = s.values[v];
+    return x.op == SO_CONST && x.imm == 0 && (x.ty != ST_V128 || x.b == 0);
+}
 
 // For a shuffle with zeros: n if it moves the bytes of its other operand up by n, negative if it moves them down,
 // or SSA_MASKED if they move otherwise. 0 without zeros.

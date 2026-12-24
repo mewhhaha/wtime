@@ -123,7 +123,7 @@ CONSTANTS = {
     "i32": ["0", "1", "-1", "8", "33", "0x80000000", "0xFF", "3", "7", "10", "-2", "-8", "-7", "641", "1000000007", "0x7FFFFFFF", "0x80000001", "-2147483647", "0xFFFFFFFE"],
     "i64": ["0", "1", "-1", "16", "65", "0x8000000000000000", "0xFFFFFFFF", "7", "-2", "-8", "0x4000000000000000", "0x80000000"],
     "f32": ["0", "-0", "1", "2147483648", "nan"], "f64": ["0", "-0", "1", "9223372036854775808", "nan"],
-    "v128": ["i64x2 0 0", "i64x2 -1 -1", "i16x8 1 1 1 1 1 1 1 1", "i32x4 0x3F800000 0x3F800000 0x3F800000 0x3F800000", "i8x16 0 9 2 11 4 128 6 255 8 1 10 3 12 5 14 7"],
+    "v128": ["i64x2 0 0", "i64x2 -1 -1", "i64x2 0 0x8000000000000000", "i64x2 -1 0", "i16x8 1 1 1 1 1 1 1 1", "i32x4 0x3F800000 0x3F800000 0x3F800000 0x3F800000", "i8x16 0 9 2 11 4 128 6 255 8 1 10 3 12 5 14 7"],
 }
 MIX = {
     "i32": "(i64.extend_i32_u {})", "i64": "{}", "f32": "(i64.extend_i32_u (i32.reinterpret_f32 {}))", "f64": "(i64.reinterpret_f64 {})",
@@ -164,6 +164,9 @@ def functions(ops):
                 values = list(gets)
                 values[k] = f"({kind}.const {c})"
                 bodies.append(mix(result, apply(values)) + (mix(operands[k - 1], gets[k - 1]) if len(operands) > 1 else ""))
+        if op == "i8x16.min_u" or op == "i16x8.min_u" or op == "i32x4.min_u":  # the size of a number, or nearly
+            for c in ("0 0", "0 -1", "-1 0"):
+                bodies.append(mix(result, apply([gets[0], f"({op.split('.')[0]}.sub (v128.const i64x2 {c}) {gets[0]})"])))
         if op == "v128.bitselect":
             bodies.append(mix(result, apply([gets[0], gets[1], gets[0]])))
             bodies.append(mix(result, apply([gets[0], gets[1], gets[1]])))

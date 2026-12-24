@@ -165,7 +165,7 @@ fn ssa_layout(s: Ssa&) {
     while s.work.len > 0 {
         var best = s.work.len - 1;
         var i = best - 1;
-        while i >= 0 {
+        while i >= 0 && i >= s.work.len - 200 {
             let x = s.blocks[s.work[i]];
             let y = s.blocks[s.work[best]];
             let rare_x = ssa_rare(x);

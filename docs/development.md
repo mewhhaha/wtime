@@ -334,7 +334,8 @@ then gives the values registers. It splits a value's lifetime around calls,
 and reloads it only where that is needed. The [last part](../src/aot/x64_ssa_emit.goose)
 writes the instructions. If a function can return without a call, it saves
 registers only on the paths that need them. Both generators share one register convention, so
-each can call functions of the other. In libraries the other generator keeps the functions
+each can call functions of the other. Libraries from modules of 64 KiB and more
+are split between workers and use only the other generator, unless `--whole-program` is given. It also keeps the functions
 with a loop that it replaces by vector code or skips. The [random tests](../scripts/check_x64_optimize.py)
 compare its programs with `--opt-size` builds, and its libraries, including those that trap,
 with the C backend. The [operation tests](../scripts/check_x64_operations.py) run every scalar
