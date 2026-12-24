@@ -12,11 +12,28 @@ All notable changes to `wtime` are documented in this file.
   removes tests whose outcome is known. A large translated type checker runs
   22% faster with it. See
   [the options](docs/development.md#options-for-large-trusted-programs).
+- Let a forked child of a standalone x64 program finish after its parent
+  (`wt_fork_detach`), wait for any child (`wt_fork_poll`), and let children
+  fill the program's arrays in shared memory (`wt_lanes_open`).
 
 ### Changed
 
 - Standalone x64 programs compute fewer addresses in instructions of their
   own.
+- With a grant for the root directory, standalone x64 programs also follow
+  absolute symbolic links, and ask for the kind of a path with one system call.
+- Write an image (`wt_snapshot`) without reading memory that was never touched.
+
+## [0.18.46] - 2026-12-24
+
+### Fixed
+
+- `wtime-run` on x64 could compute wrong results after a call to a function
+  that ends in a tail call through a table, a reference or an import. The
+  called function did not keep the registers that hold its caller's locals.
+- Standalone aarch64 programs could compute wrong results after a call to a
+  function that calls or tail-calls an import, directly or through a table, or
+  to a function with more than about 4,000 locals.
 
 ## [0.18.45] - 2026-12-24
 
@@ -48,9 +65,8 @@ All notable changes to `wtime` are documented in this file.
   [the options](docs/development.md#options-for-large-trusted-programs).
 - Standalone x64 programs can write an executable that starts from their
   current memory (`wt_snapshot`), fork workers with `--allow-fork` (`wt_fork`
-  and its message calls), let one finish after its parent (`wt_fork_detach`), wait for any of them (`wt_fork_poll`), share
-  the arrays that they fill (`wt_lanes_open`), read file identities (`wt_stat`) and ask whether a standard stream is a
-  terminal (`gs_os_is_terminal`).
+  and its message calls), read file identities (`wt_stat`) and ask whether a
+  standard stream is a terminal (`gs_os_is_terminal`).
 - `--native-stack-mib N` gives a standalone x64 program a larger stack.
 
 ### Changed
@@ -62,8 +78,6 @@ All notable changes to `wtime` are documented in this file.
   SHA-256 1.2 times and BLAKE2b 1.4 times on long messages.
   Modules over 256 KB get these passes only in small functions and loops, so
   that they compile at most about 10% longer.
-- With a grant for the root directory, standalone x64 programs also follow
-  absolute symbolic links, and ask for the kind of a path with one system call.
 - Clean up inlined blocks, dead writes and trap branches before x64 code
   generation, and reuse repeated address computations and loads.
 - Standalone x64 programs with a grant for a root directory open files with
