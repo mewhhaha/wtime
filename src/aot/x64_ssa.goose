@@ -1708,12 +1708,47 @@ fn ssa_merge_loads(s: Ssa&, b: i64) {
     }
 }
 
-// Whether a condition is always zero where another one is.
-recursive fn ssa_part_of(s: Ssa&, whole: i64, c: i64) -> bool {
-    if whole == c { return true; }
+// What a condition is, if another one is known to be zero or not: 0, 1, or -1 if that does not tell.
+recursive fn ssa_implied(s: Ssa&, whole: i64, zero: bool, c: i64) -> i64 {
+    if whole == c { return if zero { 0 } else { 1 }; }
     s.steps -= 1;
-    if s.steps < 0 { return false; }
-    return s.values[whole].op == 0x72 && (ssa_part_of(s, s.values[whole].a, c) || ssa_part_of(s, s.values[whole].b, c));
+    if s.steps < 0 { return -1; }
+    let w = s.values[whole];
+    let x = s.values[c];
+    // Comparisons of floating-point numbers have no opposite.
+    if w.a == x.a && w.b == x.b && w.b >= 0 && w.op >= 0x46 && w.op <= 0x5A && x.op >= 0x46 && x.op <= 0x5A && w.op == ssa_opposite(x.op) { return if zero { 1 } else { 0 }; }
+    if w.op == (if zero { 0x72 } else { 0x71 }) {
+        let r = ssa_implied(s, w.a, zero, c);
+        return if r >= 0 { r } else { ssa_implied(s, w.b, zero, c) };
+    }
+    return -1;
+}
+
+// The constant that x equals at the start of a block, if the way into it from p tells: a case of a jump table, or a
+// comparison with the constant.
+fn ssa_settled(s: const Ssa&, p: i64, at: i64, x: i64, w32: bool) -> bool, u64 {
+    if s.blocks[p].term != SO_TABLE && s.blocks[p].term != SO_BRANCH { return false, 0; }
+    let c = s.blocks[p].cond;
+    let v = s.values[c];
+    if s.blocks[p].term == SO_TABLE {
+        let cases = s.blocks[p].table_len - 1;
+        let moved = (v.op == 0x6A || v.op == 0x6B) && v.a == x && ssa_is_const(s, v.b);
+        if !w32 || c != x && !moved || cases > 1024 || s.table_pool[s.blocks[p].table + cases] == at { return false, 0; }
+        var found: i64 = -1;
+        for k in 0..cases {
+            if s.table_pool[s.blocks[p].table + k] != at { continue; }
+            if found >= 0 { return false, 0; }
+            found = k;
+        }
+        if found < 0 { return false, 0; }
+        var n = found as! u64;
+        if c != x { n = if v.op == 0x6A { n - s.values[v.b].imm } else { n + s.values[v.b].imm }; }
+        return true, n & 0xFFFFFFFF;
+    }
+    if s.blocks[p].s0 == s.blocks[p].s1 { return false, 0; }
+    let equal: u16 = if w32 { 0x46 } else { 0x51 };
+    if v.a == x && v.op == (if s.blocks[p].s0 == at { equal } else { equal + 1 }) && ssa_is_const(s, v.b) { return true, s.values[v.b].imm; }
+    return false, 0;
 }
 
 // The condition of a branch at the end of b as far as the branches on the way there leave it open.
@@ -1722,12 +1757,21 @@ recursive fn ssa_recall(s: Ssa&, b: i64, c: i64) -> i64 {
     if s.steps < 0 || ssa_is_const(s, c) { return c; }
     let x = s.values[c];
     var at = b;
+    let compares = (x.op >= 0x46 && x.op <= 0x4F || x.op >= 0x51 && x.op <= 0x5A) && ssa_is_const(s, x.b);
     for _ in 0..64 {
         if at == 0 { break; }
         let p = s.blocks[at].idom;
+        if s.blocks[at].preds == 1 {
+            let known, n = ssa_settled(s, p, at, if compares { x.a } else { c }, !compares || x.op < 0x51);
+            if known {
+                if !compares { return ssa_const(s, if n & 0xFFFFFFFF != 0 { 1 } else { 0 }); }
+                let _, r = ssa_fold(x.op, n, s.values[x.b].imm);
+                return ssa_const(s, r);
+            }
+        }
         if s.blocks[at].preds == 1 && s.blocks[p].term == SO_BRANCH && s.blocks[p].s0 != s.blocks[p].s1 {
-            if s.blocks[p].s1 == at { if ssa_part_of(s, s.blocks[p].cond, c) { return ssa_const(s, 0); } }
-            else if s.blocks[p].cond == c { return ssa_const(s, 1); }
+            let known = ssa_implied(s, s.blocks[p].cond, s.blocks[p].s1 == at, c);
+            if known >= 0 { return ssa_const(s, known as! u64); }
         }
         at = p;
     }

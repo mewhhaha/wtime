@@ -71,9 +71,9 @@ fn inline_result_block(m: wdec::Module&, ty: wtype::SubTypeRec) -> i64 {
 const INLINE_DEEP: i64 = 70;
 // With counts, the longest one that it inlines at the calls that most executed
 // calls come from, at the other calls, and at those that did not run.
-const INLINE_HOT: i64 = 1200;
-const INLINE_WARM: i64 = 30;
-const INLINE_COLD: i64 = 12;
+const INLINE_HOT: i64 = 600;
+const INLINE_WARM: i64 = 12;
+const INLINE_COLD: i64 = 6;
 
 // `deep`: the optimizing compiler takes functions of any size, with any number
 // of locals and up to five results.
@@ -274,7 +274,7 @@ fn inline_hot_level(m: const wdec::Module&) -> u8 {
     }
     var level: i64 = 255;
     var sum = sums[255];
-    while level > COUNT_ONE && sum < total * 0.97 { level -= 1; sum += sums[level]; }
+    while level > COUNT_ONE && sum < total * 0.93 { level -= 1; sum += sums[level]; }
     return level as! u8;
 }
 

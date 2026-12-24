@@ -159,14 +159,22 @@ fn ssa_batch(s: Ssa&, x: SsaMove) {
 
 // ---- Operands in memory ----
 
+// The register for an address in memory 0, and what to add to it.
+fn ssa_base(a: const X64Asm&, disp: i64) -> u8, i32 {
+    let near = disp - a.view;
+    if a.view != 0 && near >= -128 && near < 128 { return R14, near as! i32; }
+    return R12, disp as! i32;
+}
+
 fn ssa_mem(s: const Ssa&, a: X64Asm&, wide: bool, prefix: u8, escape: bool, op: u8, reg: u8, index: i64, scale: u8, disp: i64) {
     if prefix != 0 { a.code.push(prefix); }
     let i = if index >= 0 { index as! u8 } else { 0 };
-    if op == 0x88 && !escape { x64_rex_byte(a, wide, reg, i, R12); } else { x64_rex(a, wide, reg, i, R12); }
+    let base, rest = ssa_base(a, disp);
+    if op == 0x88 && !escape { x64_rex_byte(a, wide, reg, i, base); } else { x64_rex(a, wide, reg, i, base); }
     if escape { a.code.push(0x0F); }
     a.code.push(op);
-    if index >= 0 { x64_modrm_sib_disp(a, reg, R12, i, disp as! i32, scale); }
-    else { x64_modrm_disp(a, reg, R12, disp as! i32); }
+    if index >= 0 { x64_modrm_sib_disp(a, reg, base, i, rest, scale); }
+    else { x64_modrm_disp(a, reg, base, rest); }
 }
 
 // The index register of a memory access, which may be a value of the function.
@@ -217,6 +225,35 @@ fn ssa_zero_flags(s: Ssa&, a: X64Asm&, v: i64, pos: i64, whole: bool) {
     else { x64_test_rr(a, wide, p, ssa_index(s, x.b, pos) as! u8); }
 }
 
+// The flags after the last instruction tell whether r is zero: cc holds if it is not.
+fn ssa_zero_known(a: X64Asm&, wide: bool, r: u8, cc: u8, exact: bool) {
+    a.zero_end = a.code.len;
+    a.zero_reg = r;
+    a.zero_cc = cc;
+    a.zero_wide = wide;
+    a.zero_exact = exact;
+}
+
+// Compare r with zero for the condition cc. Returns the condition to use.
+fn ssa_test_zero(a: X64Asm&, wide: bool, r: u8, cc: u8) -> u8 {
+    let equal = cc == CC_E || cc == CC_NE;
+    // A result of 32 bits has zeros above them.
+    if a.zero_end == a.code.len && a.last_label_end < a.code.len && a.zero_reg == r && (wide || !a.zero_wide) && (equal || a.zero_exact && a.zero_wide == wide) {
+        if a.zero_cc == CC_NE { return cc; }
+        return if cc == CC_NE { a.zero_cc } else { a.zero_cc ^ 1 };
+    }
+    x64_test_rr(a, wide, r, r);
+    ssa_zero_known(a, wide, r, CC_NE, true);
+    return cc;
+}
+
+// A jump that leaves the flags as they are.
+fn ssa_jcc(a: X64Asm&, cc: u8, to: i64) {
+    let known = a.zero_end == a.code.len && a.last_label_end < a.code.len;
+    x64_jcc(a, cc, to);
+    if known { a.zero_end = a.code.len; }
+}
+
 // Sets the flags for a comparison and returns its condition code.
 fn ssa_flags(s: Ssa&, a: X64Asm&, v: i64, pos: i64) -> u8 {
     let c = s.values[v];
@@ -254,7 +291,7 @@ fn ssa_flags(s: Ssa&, a: X64Asm&, v: i64, pos: i64) -> u8 {
             return cc;
         }
         let l = ssa_loc(s, c.a, pos);
-        if ssa_is_gpr(l) { if imm == 0 { x64_test_rr(a, wide, l as! u8, l as! u8); } else { x64_cmp_ri(a, wide, l as! u8, imm as! i32); } }
+        if ssa_is_gpr(l) { if imm == 0 { return ssa_test_zero(a, wide, l as! u8, cc); } else { x64_cmp_ri(a, wide, l as! u8, imm as! i32); } }
         else if ssa_is_memory(l) { x64_alu_mi(a, wide, 7, RSP, ssa_offset(s, l), imm as! i32); }
         else { s.failed = true; }
         return cc;
@@ -272,7 +309,7 @@ fn ssa_condition(s: Ssa&, a: X64Asm&, v: i64, pos: i64) -> u8 {
     if x.folded && ssa_compares(x.op) { return ssa_flags(s, a, v, pos); }
     if x.folded { ssa_zero_flags(s, a, v, pos, false); return CC_NE; }
     let l = ssa_loc(s, v, pos);
-    if ssa_is_gpr(l) { x64_test_rr(a, false, l as! u8, l as! u8); }
+    if ssa_is_gpr(l) { return ssa_test_zero(a, false, l as! u8, CC_NE); }
     else if ssa_is_memory(l) { x64_alu_mi(a, false, 7, RSP, ssa_offset(s, l), 0); }
     else { s.failed = true; }
     return CC_NE;
@@ -288,7 +325,7 @@ recursive fn ssa_emit_joined(s: Ssa&, a: X64Asm&, v: i64, pos: i64, any: bool, y
     }
     let cc = ssa_condition(s, a, v, pos);
     let to = if any { yes } else { no };
-    if cc < 0xFD { x64_jcc(a, if any { cc } else { cc ^ 1 }, to); return; }
+    if cc < 0xFD { ssa_jcc(a, if any { cc } else { cc ^ 1 }, to); return; }
     if (cc == 0xFD) == any {
         x64_jcc(a, CC_P, to);
         x64_jcc(a, CC_NE, to);
@@ -378,6 +415,7 @@ fn ssa_emit_binary(s: Ssa&, a: X64Asm&, v: i64, pos: i64, traps: X64Traps) {
         }
         ssa_to_reg(s, a, wide, d, p);
         x64_alu_ri(a, wide, if k == 0 { 0 } else if k == 1 { 5 } else if k == 7 { 4 } else if k == 8 { 1 } else { 6 }, d, imm);
+        ssa_zero_known(a, wide, d, CC_NE, k >= 7);
         return;
     }
     let op: u8 = if k == 0 { 0x01 } else if k == 1 { 0x29 } else if k == 7 { 0x21 } else if k == 8 { 0x09 } else { 0x31 };
@@ -386,7 +424,7 @@ fn ssa_emit_binary(s: Ssa&, a: X64Asm&, v: i64, pos: i64, traps: X64Traps) {
         let l = s.values[x.b];
         let i = ssa_index(s, l.a, pos + 1);
         if k == 2 { ssa_mem(s, a, wide, 0, true, 0xAF, d, i, l.scale, l.b); }
-        else { ssa_mem(s, a, wide, 0, false, op | 2, d, i, l.scale, l.b); }
+        else { ssa_mem(s, a, wide, 0, false, op | 2, d, i, l.scale, l.b); ssa_zero_known(a, wide, d, CC_NE, k >= 7); }
         return;
     }
     var q = ssa_loc(s, x.b, pos);
@@ -405,6 +443,7 @@ fn ssa_emit_binary(s: Ssa&, a: X64Asm&, v: i64, pos: i64, traps: X64Traps) {
         return;
     }
     ssa_alu(s, a, wide, op, d, q);
+    ssa_zero_known(a, wide, d, CC_NE, k >= 7);
 }
 
 // The register of a result. Early results have theirs before the operands are free.
@@ -482,6 +521,18 @@ fn ssa_emit_store(s: Ssa&, a: X64Asm&, v: i64, pos: i64) {
     if op >= 0xFD58 { ssa_emit_lane_store(s, a, v, pos); return; }
     let size = ssa_store_size(op);
     let y = s.values[x.c];
+    if y.folded {
+        let k = y.op - (if size == 8 { 0x7C } else { 0x6A });
+        let sub: u8 = if k == 0 { 0 } else if k == 1 { 5 } else if k == 7 { 4 } else if k == 8 { 1 } else { 6 };
+        if s.values[y.b].op == SO_CONST {
+            let imm = s.values[y.b].imm;
+            let small = ssa_signed(true, imm);
+            let short = small >= -128 && small <= 127;
+            ssa_mem(s, a, size == 8, 0, false, if short { 0x83 } else { 0x81 }, sub, i, x.scale, x.b);
+            if short { a.code.push(imm as! u8); } else { ssa_imm32(a, imm); }
+        } else { ssa_mem(s, a, size == 8, 0, false, sub << 3 | 1, ssa_index(s, y.b, pos) as! u8, i, x.scale, x.b); }
+        return;
+    }
     if y.op == SO_CONST {
         if size == 1 { ssa_mem(s, a, false, 0, false, 0xC6, 0, i, x.scale, x.b); a.code.push(y.imm as! u8); }
         else if size == 2 { ssa_mem(s, a, false, 0x66, false, 0xC7, 0, i, x.scale, x.b); a.code.push(y.imm as! u8); a.code.push((y.imm >> 8) as! u8); }
@@ -833,6 +884,7 @@ fn ssa_emit(s: Ssa&, a: X64Asm&, m: const wdec::Module&, params: i64, traps: X64
                 } else {
                     x64_setcc(a, cc, d);
                     x64_movzx_r8(a, d, d);
+                    ssa_zero_known(a, false, d, cc, false);
                 }
             } else if c.op >= 0x6A && c.op <= 0x78 || c.op >= 0x7C && c.op <= 0x8A { ssa_emit_binary(s, a, v, pos, traps); }
             else if c.op >= 0xFD00 { ssa_emit_simd(s, a, v, pos); }
@@ -924,6 +976,7 @@ fn ssa_compile(s: Ssa&, a: X64Asm&, m: const wdec::Module&, body: i64, traps: X6
     a.rx_island_lbl = -1;
     x64_bind(a, s.labels[f]);
     s.ra_batch.clear();
+    a.zero_end = -1;
     ssa_emit(s, a, m, ty.len1, traps, func_lbls, stubs);
     a.relax_branches = relax;
     a.vex = false;

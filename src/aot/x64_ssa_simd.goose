@@ -389,21 +389,22 @@ fn ssa_splat_rodata(a: X64Asm&, pattern: u64) -> i64 { return x64_add_v128_rodat
 // 0F, 0F38 or 0F3A instruction with an operand in Wasm memory. v is a second source where isa has one.
 fn ssa_vmem(a: X64Asm&, vex: bool, map: u8, pp: u8, wide: bool, op: u8, reg: u8, v: u8, index: i64, scale: u8, disp: i64) {
     let i = if index >= 0 { index as! u8 } else { 0 };
+    let base, rest = ssa_base(a, disp);
     if vex {
-        // The base R12 needs the inverted bit B.
+        // The base R12 or R14 needs the inverted bit B.
         a.code.push(0xC4);
         a.code.push((0xE0 ^ ((reg & 8) << 4) ^ ((i & 8) << 3) ^ 0x20) | map);
         a.code.push((if wide { 0x80 } else { 0 }) | ((v ^ 15) << 3) | pp);
     } else {
         let prefixes: u8[4] = [0, 0x66, 0xF3, 0xF2];
         if pp != 0 { a.code.push(prefixes[pp]); }
-        x64_rex(a, wide, reg, i, R12);
+        x64_rex(a, wide, reg, i, base);
         a.code.push(0x0F);
         if map == 2 { a.code.push(0x38); } else if map == 3 { a.code.push(0x3A); }
     }
     a.code.push(op);
-    if index >= 0 { x64_modrm_sib_disp(a, reg, R12, i, disp as! i32, scale); }
-    else { x64_modrm_disp(a, reg, R12, disp as! i32); }
+    if index >= 0 { x64_modrm_sib_disp(a, reg, base, i, rest, scale); }
+    else { x64_modrm_disp(a, reg, base, rest); }
 }
 
 fn ssa_emit_simd_load(s: Ssa&, a: X64Asm&, v: i64, pos: i64) {

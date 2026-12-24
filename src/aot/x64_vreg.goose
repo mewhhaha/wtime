@@ -1998,7 +1998,7 @@ fn vs_emit_cold_traps(a: X64Asm&, pool: const ColdStubPool&) {
     for t in tails {
         x64_bind(a, t.cold_lbl);
         if !a.free_r13_r14 && !a.free_r14 {
-            x64_lea_disp(a, R14, R15, if a.native_program { 1024 } else { 128 });
+            x64_reset_r14(a, if a.native_program { 1024 } else { 128 });
         }
         x64_call(a, t.func_lbl);
         x64_jmp(a, pool.traps_unreachable);
@@ -9988,7 +9988,7 @@ fn vs_step_fast_scalar_call(
             && (vs.pinned_mask & vs_reg_bit(R14)) != 0
             && ((fidx < a.always_throws.len && a.always_throws[fidx])
                 || (ip + 1 < ins_end && m.insns[ip + 1].opcode == 0x00)) {
-            x64_lea_disp(a, R14, R15, 1024);
+            x64_reset_r14(a, 1024);
         }
         x64_call(a, ctx.fast_lbls[fidx]);
     }
@@ -10537,7 +10537,7 @@ fn vs_step_calls(
                 && (vs.pinned_mask & vs_reg_bit(R14)) != 0
                 && ((fidx < a.always_throws.len && a.always_throws[fidx])
                     || (ip + 1 < ins_end && insns[ip + 1].opcode == 0x00)) {
-                x64_lea_disp(a, R14, R15, 1024);
+                x64_reset_r14(a, 1024);
             }
             x64_call(a, ctx.fast_lbls[fidx]);
         }

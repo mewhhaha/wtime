@@ -3466,6 +3466,44 @@ def check_stack_argument_constants(aot: str, conf: str, tmp: Path) -> None:
         run([str(exe)])
 
 
+def check_view_and_globals(aot: str, conf: str, tmp: Path) -> None:
+    """A function that keeps many locals in registers finds the globals when R14 points into the memory."""
+    n = 14
+    # Enough accesses to one place for R14 to point there. It only does if something can be inlined.
+    touch = " ".join(f"(i64.store offset={4096 + 8 * (k % 16)} (local.get $p) (i64.add (i64.load offset={4096 + 8 * (k % 16)} (local.get $p)) (i64.const {k})))"
+                     for k in range(80))
+    # The other code generator compiles this one, which takes a vector and calls nothing.
+    step = " ".join(f"(local.set $x{i} (i64.add (i64.mul (local.get $x{i}) (i64.const 3)) (i64.xor (local.get $x{(i + 1) % n}) (global.get $g))))"
+                    for i in range(n))
+    totals = []
+    for first in (5, 15):
+        values = [i + 1 for i in range(n)]
+        for g in range(first, first + 10):
+            for i in range(n):
+                values[i] = (values[i] * 3 + (values[(i + 1) % n] ^ g)) & 0xFFFFFFFFFFFFFFFF
+        totals.append(sum(values) & 0xFFFFFFFFFFFFFFFF)
+    wasm = encode(conf, tmp, "view-and-globals", f"""(module (memory i64 1)
+      (global $g (mut i64) (i64.const 5))
+      (func $eight (param i64) (result i64) (i64.mul (local.get 0) (i64.const 8)))
+      (func $touch (param $p i64) {touch})
+      (func $leaf (param $v v128) (result i64) {" ".join(f"(local $x{i} i64)" for i in range(n))} (local $n i64)
+        {" ".join(f"(local.set $x{i} (i64.const {i + 1}))" for i in range(n))}
+        (loop $l {step}
+          (global.set $g (i64.add (global.get $g) (i64.const 1)))
+          (br_if $l (i64.lt_u (local.tee $n (i64.add (local.get $n) (i64.const 1))) (i64.const 10))))
+        {"(i64.add " * (n - 1)} (local.get $x0) {" ".join(f"(local.get $x{i}))" for i in range(1, n))})
+      (func (export "_start")
+        (call $touch (i64.const 0)) (call $touch (call $eight (global.get $g)))
+        (if (i64.ne (call $leaf (v128.const i64x2 1 2)) (i64.const {totals[0]})) (then unreachable))
+        (if (i64.ne (call $leaf (v128.const i64x2 3 4)) (i64.const {totals[1]})) (then unreachable))
+        (if (i64.ne (i64.load (i64.const 4096)) (i64.const 160)) (then unreachable))
+        (if (i64.ne (global.get $g) (i64.const 25)) (then unreachable))))""")
+    exe = tmp / "view-and-globals"
+    for flags in ([], ["--whole-program", "--unsafe-no-memory-checks", "--optimize"]):
+        run([aot, str(wasm), "--backend", "x64", *flags, "-o", str(exe)])
+        run([str(exe)])
+
+
 def check_outside_call_registers(aot: str, conf: str, runner: str, tmp: Path):
     """A function that calls or tail-calls outside code keeps its caller's registers."""
     n = 9
@@ -3607,6 +3645,7 @@ def main() -> int:
         check_cold_call_args(aot, conf, tmp)
         check_tail_calls_and_views(aot, conf, tmp)
         check_stack_argument_constants(aot, conf, tmp)
+        check_view_and_globals(aot, conf, tmp)
         check_outside_call_registers(aot, conf, str(build_dir / "wtime-run"), tmp)
         check_aarch64_imports_and_far_branches(aot, conf, tmp)
         check_large_library_limit(aot, conf, tmp)
