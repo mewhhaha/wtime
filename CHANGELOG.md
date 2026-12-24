@@ -6,6 +6,18 @@ All notable changes to `wtime` are documented in this file.
 
 ## [0.18.47] - 2026-12-24
 
+### Added
+
+- Let a forked child of a standalone x64 program finish after its parent
+  (`wt_fork_detach`), wait for any child (`wt_fork_poll`), and let children
+  fill the program's arrays in shared memory (`wt_lanes_open`).
+
+### Changed
+
+- With a grant for the root directory, standalone x64 programs also follow
+  absolute symbolic links, and ask for the kind of a path with one system call.
+- Write an image (`wt_snapshot`) without reading memory that was never touched.
+
 ### Fixed
 
 - Compile programs for aarch64 that flush standard output or report memory

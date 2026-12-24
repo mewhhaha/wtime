@@ -32,11 +32,22 @@ fn open_beneath(fd: i64, relative: u8[4096]&, how: i64[3]&) -> i64 {
     return -1;
 }
 
-fn path_mode(ptr: i64, len: i64, directory: bool) -> i64 {
+extern fn sys_fstatat(fd: i64, name: u8[4096]&, stat: i64[18]&, flags: i64) -> i64;
+
+// Fills in what sys_fstat does for a path. It opens the path only when a grant
+// is not the whole file system.
+fn path_stat(ptr: i64, len: i64, directory: bool, stat: i64[18]&) -> bool {
+    guest_check(ptr, len);
+    let root = quick_name(ptr, len);
+    if root >= 0 { return sys_fstatat(root, QUICK, stat, 0) == 0; }
     let fd = open_path(ptr, len, directory, 0x280000, 0); // O_PATH | O_CLOEXEC
-    if fd < 0 { return -1; }
-    var stat: i64[18] = [0; 18];
+    if fd < 0 { return false; }
     let rc = sys_fstat(fd, stat);
     let _ = sys_close(fd);
-    return if rc == 0 { stat[3] & 0xffff } else { -1 };
+    return rc == 0;
+}
+
+fn path_mode(ptr: i64, len: i64, directory: bool) -> i64 {
+    var stat: i64[18] = [0; 18];
+    return if path_stat(ptr, len, directory, stat) { stat[3] & 0xffff } else { -1 };
 }
