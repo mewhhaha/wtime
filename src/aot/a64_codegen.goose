@@ -25,6 +25,7 @@ import aot.native_exceptions;
 import aot.pgo;
 import aot.a64_pgo;
 import aot.a64_host;
+import aot.a64_threads;
 import aot.a64_tables;
 import aot.a64_segments;
 import aot.a64_atomic;
@@ -2348,6 +2349,10 @@ fn compile_aarch64_pass(m: const wdec::Module&, cdylib: bool, numbers: const u8[
         a.words.append(platform);
     }
     if !cdylib { a.extra_base = 8192; }
+    if !cdylib && a64_has_workers(m,process) {
+        a.worker = a64_new_label(a);
+        a.worker_exit = a64_new_label(a);
+    }
     if cdylib { a.profile_base = 72; } // after LIB_DEPTH, before the views
     let total_funcs: i64 = wdec::mod_total_funcs(m);
     var func_lbls: i64[>..] = [];
@@ -2386,11 +2391,11 @@ fn compile_aarch64_pass(m: const wdec::Module&, cdylib: bool, numbers: const u8[
         a64_write_fd(a,2,finish);
         a64_bind(a,finish);
         a64_mov_imm64(a,0,1);
-        a64_syscall(a,94);
+        a64_exit(a);
         a64_brk(a);
         a64_bind(a,trap_lbl);
         a64_mov_imm64(a,0,3);
-        a64_syscall(a,94);
+        a64_exit(a);
         a64_brk(a);
     }
 
@@ -2489,11 +2494,33 @@ fn compile_aarch64_pass(m: const wdec::Module&, cdylib: bool, numbers: const u8[
     }
 
     // Standalone Linux AArch64 _start
+    let context: u64 = if extra_labels.len > 0 { 16384 } else { 8192+24*(m.memories.len as u64) };
     a64_bind(a, entry_lbl);
-    a64_map(a,if extra_labels.len > 0 { 16384 } else { 8192+24*(m.memories.len as u64) },trap_lbl);
-    a64_mov_rr(a,true,26,0);
     a64_get_sp(a,25);
-    a64_options(a);
+    if a.worker >= 0 {
+        let common = a64_new_label(a);
+        let fatal = a64_new_label(a);
+        let options = a64_new_label(a);
+        let ready = a64_new_label(a);
+        a64_mov_imm64(a,9,0);
+        a64_b(a,common);
+        a64_worker_enter(a,common);
+        a64_bind(a,fatal);
+        a64_mov_imm64(a,0,3);
+        a64_syscall(a,94);
+        a64_bind(a,common);
+        a64_map(a,context,fatal);
+        a64_mov_rr(a,true,26,0);
+        a64_worker_context(a,options);
+        a64_b(a,ready);
+        a64_bind(a,options);
+        a64_options(a);
+        a64_bind(a,ready);
+    } else {
+        a64_map(a,context,trap_lbl);
+        a64_mov_rr(a,true,26,0);
+        a64_options(a);
+    }
     if (labels.len > 0 && !a64_private_init(a,lib,32,ARM_GLOBALS,trap_lbl)) ||
         (num_labels.len > 0 && !a64_private_init(a,num,ARM_NUM_CTX,4096,trap_lbl)) ||
         (extra_labels.len > 0 && !a64_private_init(a,extra,ARM_HOST_CTX,ARM_HOST_CTX+64,trap_lbl)) {
@@ -2504,8 +2531,20 @@ fn compile_aarch64_pass(m: const wdec::Module&, cdylib: bool, numbers: const u8[
         return wtype::err_new(wtype::ErrorKind.Link,"unsupported AArch64 memory or entry point");
     }
     if pgo.path.len != 0 { a64_profile_finish(a,pgo,26); }
-    a64_syscall(a,94);
-    a64_brk(a);
+    if a.worker >= 0 {
+        let tail: u64 = if a.implicit_guards64 { A64_MEM64_GUARD_TAIL } else { 0 };
+        a64_worker_memory(a,tail);
+        a64_exit(a);
+        a64_brk(a);
+        var slots: u32[..2] = [];
+        if labels.len > 0 { slots.push(32); }
+        if num_labels.len > 0 { slots.push(ARM_NUM_CTX); }
+        let stack = a64_native_stack(a);
+        a64_worker_leave(a,stack,stack+16777216+native_state_bytes(m),context,slots[..],tail);
+    } else {
+        a64_syscall(a,94);
+        a64_brk(a);
+    }
     let frame = guest_frames(debug,a.rodata);
     let flat_tool = platform.len != 0;
     let payload = a64_here(a)*4 + a.rodata.len;

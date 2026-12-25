@@ -91,3 +91,17 @@ fn host_types_match(m: const wdec::Module&, imp: wdec::ImportRec, lib: const wde
     let k = m.val_types[ty.start2].kind;
     return ty.len2 == 1 && (k == wtype::ValKind.I64 || k == wtype::ValKind.I32);
 }
+
+// A public compiler may see arbitrary import names. Only the private
+// host linker includes this export in its embedded support library.
+fn supports_memory_workers(bytes: const u8[:]) -> bool {
+    var lib = wdec::Module {};
+    let features = wtype::features_all_phase3_core();
+    let limits = wtype::limits_default();
+    let ed = wdec::decode_module_opt(bytes,features,limits,lib,true);
+    if !wtype::err_is_ok(ed) { return false; }
+    for ex in lib.exports {
+        if ex.kind == wtype::ExternalKind.Func && bytes[ex.name.start..ex.name.end] == "wt_view_spawn" { return true; }
+    }
+    return false;
+}

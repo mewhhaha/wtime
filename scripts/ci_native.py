@@ -30,6 +30,8 @@ def main(target):
             check("goose_imports", "--build", tools)
         check("reactor", "--desktop", tools, "--threads")
         check("shutdown", "--desktop", tools)
+    if target in ("aarch64-macos", "aarch64-linux"):
+        check("aot_workers", "--aot", tools / "wtime-aot", "--module", tools / "wtime-aot.wasm")
     if target == "aarch64-macos":
         check("standalone_host", "--aot", tools / "wtime-aot", "--encoder", tools / "wtime-conformance",
               "--program", tools / "standalone-host.wasm", "--compiler", tools / "wtime-aot.wasm",

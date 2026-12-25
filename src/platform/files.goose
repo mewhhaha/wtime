@@ -1,7 +1,7 @@
 namespace wosapi;
 
 // Slots shared by the cross-linker and the trusted platform adapters.
-let DARWIN: const u8[:][69] = [
+let DARWIN: const u8[:][73] = [
     "_openat",
     "_close",
     "_dup",
@@ -71,6 +71,10 @@ let DARWIN: const u8[:][69] = [
     "_kevent",
     "_sigaction",
     "_sysconf",
+    "_pthread_create",
+    "_pthread_join",
+    "_pthread_attr_init",
+    "_pthread_attr_setstacksize",
 ];
 let DARWIN_openat: i64 = 0;
 let DARWIN_close: i64 = 1;
