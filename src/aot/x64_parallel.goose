@@ -284,8 +284,6 @@ fn x64_scan_library_leaves(a: X64Asm&, raw: const u8[:], feats: const wtype::Fea
     }
 }
 
-// Worker routine: validate, decode body-by-body, compile x64 for all bodies in `slot`,
-// patch all intra-chunk fixups, and serialize the chunk into `out`.
 // How many pieces a module is cut into. Every lane takes the next piece when it is done with one, and the pieces are
 // joined in module order, so neither the number of lanes nor their speed changes the output.
 const X64_PIECES: i64 = 64;
@@ -788,7 +786,9 @@ fn x64_close_pieces(blobs: X64ParallelBlobs&) {
 
 fn compile_x64_elf_parallel(m: const wdec::Module&, guards: bool, support: const u8[:], process_lib: const u8[:], blobs: X64ParallelBlobs&, out: u8[>..]&, isa: i32, library: bool, small: bool = false, compress: bool = false, typed_callbacks: bool = false, baseline: bool = false) -> wtype::Error {
     compile_x64_with_linker(m,library,guards,support,process_lib,null,out,"","",false,false,small,&blobs,[],isa,null,false,[],null,compress,typed_callbacks,baseline,x64_finish_pieces,x64_no_import)
-}fn x64_parse_jobs(s: const u8[:]) -> i64 {
+}
+
+fn x64_parse_jobs(s: const u8[:]) -> i64 {
     var i: i64 = 0;
     if s.len > 0 && s[0] == '+' { i = 1; }
     var v: i64 = 0;
