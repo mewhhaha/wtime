@@ -3699,6 +3699,38 @@ def check_entries_start_aligned(aot: str, conf: str, tmp: Path) -> None:
             raise AssertionError(f"function {function} starts at 0x{address}")
 
 
+def check_dropped_vector_width(aot: str, conf: str, wgoose: str, tmp: Path) -> None:
+    # Dropping or selecting a v128 moves the stack by 16 bytes. Bodies decoded a second time lost that width:
+    # in ARM64 programs from 64 KiB, and in Store programs with instructions that the fast compiler leaves out.
+    vector = "(i64x2.replace_lane 0 (i64x2.splat (local.get $x)) (i64.const 5))"
+    pads = " ".join(f"(func (export \"p{i}\") (result i32) (i32.const {i}))" for i in range(40))
+    padding = '(data (i32.const 1024) "' + "x" * 70000 + '")'
+    wasm = encode(conf, tmp, "dropped-vector", f"""(module
+      (import "goose" "print_i64" (func $print (param i64)))
+      (memory (export "memory") 2 2) {padding} {pads}
+      (func $drop (param $x i64) (result i64)
+        (i64.add (local.get $x) (i64.const 1)) (i64.mul (local.get $x) (i64.const 3))
+        (block (param i64) (result i64) {vector} (drop)) (i64.sub))
+      (func $select (param $x i64) (result i64)
+        (i64.add (local.get $x) (i64.const 1))
+        (block (param i64) (result i64)
+          (i64x2.extract_lane 1 (select {vector} (i64x2.splat (i64.const 7)) (i64.eqz (local.get $x)))) (i64.sub)))
+      (func (export "_start")
+        (call $print (i64.add (i64.mul (call $drop (i64.const 100)) (i64.const 1000)) (call $select (i64.const 40))))))""")
+    want = str((101 - 300) * 1000 + 41 - 7)
+    exe = tmp / "dropped-vector"
+    run([aot, str(wasm), "-o", str(exe)])
+    assert run([str(exe)]).stdout == want
+    qemu = shutil.which("qemu-aarch64-static") or shutil.which("qemu-aarch64")
+    for flags in ([], ["--jobs", "1"], ["--compress"]):
+        run([aot, str(wasm), "--backend", "aarch64", *flags, "-o", str(exe)])
+        if qemu:
+            assert run([qemu, str(exe)]).stdout == want, flags
+    if Path(wgoose).exists():
+        result = subprocess.run([wgoose, str(wasm)], input="", capture_output=True, text=True, timeout=60)
+        assert (result.returncode, result.stdout) == (0, want), result
+
+
 def main() -> int:
     build_dir = ROOT / "build"
     if len(sys.argv) > 1:
@@ -3730,6 +3762,7 @@ def main() -> int:
         check_half_vector_loads(aot, conf, tmp)
         check_single_target_table(aot, conf, tmp)
         check_entries_start_aligned(aot, conf, tmp)
+        check_dropped_vector_width(aot, conf, wgoose, tmp)
         check_simd_constants(aot, conf, tmp)
         check_simd_trunc_sat(aot, conf, tmp)
         check_scalar_fp_and_sse2_fill(aot, conf, tmp)

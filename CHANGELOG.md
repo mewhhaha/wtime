@@ -26,6 +26,12 @@ All notable changes to `wtime` are documented in this file.
   `goosew` v2026.6-25 is the first to drop such results: a server built with this
   linker connected to wrong ports. `wtime-aot` was not affected. The code
   generators now refuse a module that did not go through `validate_for_codegen`.
+- ARM64: programs of 16 KiB and more took a dropped or selected `v128` for half its
+  width too, because each worker decoded a function again after validating it. An
+  ARM64 `wtime-wasi` built with `goosew` v2026.6-25 stopped with exit status 3. In
+  `wtime-goose` and other Stores on x64, functions that the fast compiler hands to
+  the general one had the same fault.
+  ARM64 compiles of large programs also take 8 to 20% less time.
 
 ## [0.18.52] - 2026-12-25
 

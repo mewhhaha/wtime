@@ -178,9 +178,22 @@ fn a64_aot_worker(slot: i64, total_slots: i64, input: const u8[:], tag: i64, out
     for bi in 0..nb {
         if (owner[bi] as i64) != slot { continue; }
         m.saw_data_count_op = false;
+        m.local_types.clear();
+        m.insns.clear();
+        m.insn_offsets.clear();
+        m.u32_pool.clear();
+        m.catches.clear();
+        m.resume_handlers.clear();
+        m.budget = wdec::DecodeBudget {};
+        m.saw_gc_op = false;
+        m.saw_cont_op = false;
+        m.saw_host_tail = false;
         if !library {
             let locals_before = chunk_locals;
-            let status = wval::sv_validate_body(raw, m, feats, lims, bi, ctx, chunk_locals, chunk_insns);
+            let want = live_funcs[bi] != 0 && canon[bi] == (bi as i32);
+            // Decoding along the way keeps the width of dropped and selected values.
+            let status = if want { wval::sv_validate_and_decode_body(raw, m, feats, lims, bi, ctx, chunk_locals, chunk_insns) }
+                else { wval::sv_validate_body(raw, m, feats, lims, bi, ctx, chunk_locals, chunk_insns) };
             if status != wval::SV_OK || ctx.saw_tail || m.saw_data_count_op {
                 out.push(0);
                 return true;
@@ -195,25 +208,15 @@ fn a64_aot_worker(slot: i64, total_slots: i64, input: const u8[:], tag: i64, out
             m.bodies[bi].stack_peak = ctx.stack_peak;
             if live_funcs[bi] == 0 || canon[bi] != (bi as i32) { continue; }
         }
-        m.local_types.clear();
-        m.insns.clear();
-        m.insn_offsets.clear();
-        m.u32_pool.clear();
-        m.catches.clear();
-        m.resume_handlers.clear();
-        m.budget = wdec::DecodeBudget {};
-        m.saw_gc_op = false;
-        m.saw_cont_op = false;
-        m.saw_host_tail = false;
-        var tmp_locs: i64 = 0;
-        let eb = wdec::decode_single_body_into(raw, feats, lims, m, bi, tmp_locs);
-        let berr = wdec::budget_error(m.budget);
-        if !wtype::err_is_ok(eb) || !wtype::err_is_ok(berr)
-            || m.saw_gc_op || m.saw_cont_op || m.saw_host_tail {
-            out.push(0);
-            return true;
-        }
         if library {
+            var tmp_locs: i64 = 0;
+            let eb = wdec::decode_single_body_into(raw, feats, lims, m, bi, tmp_locs);
+            let berr = wdec::budget_error(m.budget);
+            if !wtype::err_is_ok(eb) || !wtype::err_is_ok(berr)
+                || m.saw_gc_op || m.saw_cont_op || m.saw_host_tail {
+                out.push(0);
+                return true;
+            }
             let nparams = m.subtypes[m.functions[bi]].len1;
             if nparams + tmp_locs > lims.max_locals || m.saw_data_count_op {
                 out.push(0);
