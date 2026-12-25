@@ -49,7 +49,7 @@ fn main() {
         }
     }
     if !m.has_start { exit(1); }
-    check(wval::validate_module(m,features,limits));
+    check(wval::validate_for_codegen(m,features,limits,false,true));
     var pgo = waot::Pgo {};
     if !waot::pgo_prepare(pgo,m,raw,"") { exit(1); }
     var out: u8[>..] = [];

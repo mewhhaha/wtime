@@ -221,6 +221,7 @@ fn inline_clone_module(src: const wdec::Module&, dst: wdec::Module&) {
     dst.saw_gc_op = src.saw_gc_op;
     dst.saw_host_tail = src.saw_host_tail;
     dst.insns.append(src.insns);
+    dst.widths_known = src.widths_known;
     dst.u32_pool.append(src.u32_pool);
     dst.catches.append(src.catches);
     dst.resume_handlers.append(src.resume_handlers);

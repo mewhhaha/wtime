@@ -4,6 +4,15 @@ All notable changes to `wtime` are documented in this file.
 
 ## Unreleased
 
+### Fixed
+
+- The linker that builds the C library, `libwtime_tier.so` and programs with their
+  own import resolver (`src/c_api_link.goose`) did not record the width of dropped
+  and selected values, so native code took a dropped `v128` for half its width.
+  `goosew` v2026.6-25 is the first to drop such results: a server built with this
+  linker connected to wrong ports. `wtime-aot` was not affected. The code
+  generators now refuse a module that did not go through `validate_for_codegen`.
+
 ## [0.18.52] - 2026-12-25
 
 ### Added

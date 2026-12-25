@@ -2588,6 +2588,13 @@ fn validate_for_runtime(m: wdec::Module&, features: const wtype::FeatureSet&, li
     return err;
 }
 
+// Native code from a module that only went through validate_module would
+// take a dropped or selected v128 for half its width.
+fn require_widths(m: const wdec::Module&) -> wtype::Error {
+    if m.widths_known { return wtype::err_ok(); }
+    return wtype::err_new(wtype::ErrorKind.Validation, "native code needs validate_for_codegen");
+}
+
 // drop and untyped select have no immediate carrying the operand's
 // width. Preserve that information for the native stack emitter.
 fn validate_for_codegen(m: wdec::Module&, features: const wtype::FeatureSet&, limits: const wtype::ResourceLimits&,
@@ -2624,6 +2631,7 @@ fn validate_for_codegen(m: wdec::Module&, features: const wtype::FeatureSet&, li
         for bi in st.restore_bodies { m.bodies[bi].needs_stack_restore = true; }
         for bi in st.deep_ret_bodies { m.bodies[bi].has_deep_return = true; }
         for ip in st.vector_ops { m.insns[ip].aux = 1; }
+        m.widths_known = true;
         retain_bounds(m,st.bounds);
     }
     return err;
