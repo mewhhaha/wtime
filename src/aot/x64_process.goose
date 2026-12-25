@@ -207,6 +207,28 @@ fn process_append(a: X64Asm&, reserve: i64, wide: bool, fail: i64, external: boo
     host_return(a, 3, false);
 }
 
+// Copies the command context into the control page for a thread that the platform starts. Returns the function to start it
+// with. That is a C function of the control page in RDI, and it never returns.
+fn view_worker_entry(a: X64Asm&, entry: i64) {
+    let start = x64_new_label(a);
+    let done = x64_new_label(a);
+    x64_mov_rm(a,true,RDI,RSP,8);
+    x64_add_ri(a,true,RDI,THREAD_CONTEXT);
+    x64_mov_rm(a,true,RSI,R15,SAVED_CTX);
+    x64_mov_ri32(a,RCX,1024);
+    a.code.append([0xf3,0xa4]); // rep movsb
+    x64_lea_rip(a,RAX,0,start);
+    x64_jmp(a,done);
+    x64_bind(a,start);
+    x64_alu_ri(a,true,4,RSP,-16);
+    x64_lea_disp(a,RAX,RDI,THREAD_CONTEXT);
+    x64_push(a,RAX);
+    x64_push(a,RDI);
+    x64_jmp(a,entry);
+    x64_bind(a,done);
+    host_return(a,1,true);
+}
+
 // Imported only by the private Linux host support module. The child
 // enters a fresh instance, never the caller's Goose stack or allocator.
 fn view_clone_thread(a: X64Asm&, entry: i64, copy_context: bool = true) {
@@ -451,6 +473,12 @@ fn store_clone_thread(a: X64Asm&) {
 fn view_thread_exit(a: X64Asm&, normal: i64) -> i64 {
     let label = x64_new_label(a);
     x64_bind(a,label);
+    if a.platform_call >= 0 {
+        x64_mov_ri32(a,RAX,PLATFORM_THREAD_EXIT);
+        x64_syscall(a);
+        x64_jmp(a,normal);
+        return label;
+    }
     x64_mov_ri32(a,RAX,186);
     x64_syscall(a);
     x64_mov_rr(a,true,RSI,RAX);
@@ -757,6 +785,7 @@ fn process_primitive(a: X64Asm&, name: const u8[:], reserve: i64, wide: bool, fa
         host_return(a,0,true);
     }
     else if name == "view_clone" && thread >= 0 { view_clone_thread(a,thread); }
+    else if name == "view_entry" && thread >= 0 { view_worker_entry(a,thread); }
     else if name == "view_tid" { process_syscall(a,186,0,0); }
     else if name == "view_clock" { process_syscall(a,228,2,2); }
     else if name == "view_futex" { process_syscall(a,202,4,8); }

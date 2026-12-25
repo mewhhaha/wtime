@@ -270,8 +270,7 @@ def build_goose(goosew: str, src: str, flags: list[str], *, backend: str = "x64"
     if not embedding and src not in ("src/wtime_aot.goose", "src/tool_link.goose"):
         run([goosew, src, *flags])
         return
-    # Threads for the Mac tools exist only on Apple silicon so far.
-    workers = parallel or (src == "src/wtime_aot.goose" and tool_os == "macos_arm")
+    workers = parallel or (src == "src/wtime_aot.goose" and tool_os != "")
     # Stage the entrypoint next to its embedded support module. Keep generated
     # files out of src/ and allow concurrent builds with separate output dirs.
     stage_key = f"wtime-support-{Path(src).stem}-{backend}-{int(runner)}-{int(system_tls)}-{int(parallel)}-{tool_os}"
@@ -307,8 +306,8 @@ def build_goose(goosew: str, src: str, flags: list[str], *, backend: str = "x64"
         process = ["process", "linux_grants", "tool_path" if desktop else "linux_path"]
         if runner or embedding or src == "src/tool_link.goose":
             process.extend(["cli_input", "store_core", *(["tool_store"] if desktop else ["runner", "lanes"])])
-            if src == "src/tool_link.goose" and tool_os == "macos_arm":
-                process.extend(["tool_threads", "lanes"])
+            if src == "src/tool_link.goose":
+                process.extend(["tool_threads", "threads_windows" if tool_os == "windows" else "threads_darwin", "lanes"])
             if runner and system_tls:
                 process.append("tls")
         elif not desktop:

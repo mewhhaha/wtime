@@ -556,6 +556,9 @@ fn x64_lea_sib_scale_w(a: X64Asm&, w64: bool, dst: u8, base: u8, idx: u8, scale:
 fn x64_ret(a: X64Asm&) { a.code.push(0xC3); }
 fn x64_nop(a: X64Asm&) { a.code.push(0x90); }
 fn x64_ud2(a: X64Asm&) { a.code.push(0x0F); a.code.push(0x0B); }
+// Ends a thread that a tool's platform started, see macos.goose and windows.goose. Returns on the main thread.
+let PLATFORM_THREAD_EXIT: u32 = 0x10007;
+
 fn x64_syscall(a: X64Asm&) {
     if a.platform_call >= 0 { x64_call(a,a.platform_call); }
     else { a.code.append([0x0f,0x05]); }

@@ -4,6 +4,11 @@ All notable changes to `wtime` are documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- `wtime-aot` compiles on several threads on Intel Macs and on Windows too. The
+  output does not depend on the number of threads.
+
 ## [0.18.55] - 2026-12-25
 
 ### Added

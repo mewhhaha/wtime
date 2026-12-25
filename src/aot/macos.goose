@@ -177,7 +177,17 @@ fn tool_prefix(a: X64Asm&, m: ToolImports&) {
     x64_mov_mi32(a,false,RDI,0,0x7fff0002);
     x64_ret(a);
     x64_bind(a,ordinary);
-    if m.embedding {
+    if !m.embedding {
+        let other = x64_new_label(a);
+        x64_cmp_ri(a,false,RAX,PLATFORM_THREAD_EXIT as i32);
+        x64_jcc(a,CC_NE,other);
+        mac_call(a,m,"_pthread_main_np");
+        x64_test_rr(a,false,RAX,RAX);
+        x64_jcc(a,CC_NE,done);
+        x64_xor_rr(a,false,RDI,RDI);
+        mac_call(a,m,"_pthread_exit");
+        x64_bind(a,other);
+    } else {
         let discard = x64_new_label(a);
         x64_cmp_ri(a,false,RAX,186);
         x64_jcc(a,CC_NE,discard);
