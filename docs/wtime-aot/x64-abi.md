@@ -423,24 +423,30 @@ when the slice has no whole page or the system refuses. Writes appear in the
 order in which a process makes them, and nothing else synchronizes the processes.
 An image has the values of its time.
 
+`wt_word_cas(elements, old: i64, next: i64) -> i64` takes a Goose slice of 32-bit
+elements. In one step for all processes that share the memory, it stores the
+lower half of `next` in the first element if that holds the lower half of `old`.
+It returns what the element held, zero-extended.
+
 Children can also append to the program's growable arrays where the parent reads
 them in place. This needs goosew's sparse memory64 layout with regions of at
 least 256 MiB and an import of `wt_snapshot`. The upper half of each region is
-then shared memory, divided into one lane for each child, and the parent goes on
-in the lower half. An element has the same index in every process.
+then shared memory, divided into lanes. Each child takes one, and the parent goes
+on in the lower half or takes one too. An element has the same index in every process.
 
 | Import | Meaning |
 | --- | --- |
-| `wt_lanes_open(count) -> i32` | Before the forks: prepare 1 to 32 lanes. 1 on success, 0 without `--allow-fork`, for another layout, or when the program had lanes before. |
-| `wt_lanes_enter(lane) -> i32` | In a child: append to all arrays in this lane from now on. Their lengths jump. Give each child another lane. |
-| `wt_lanes_save(lane) -> i32` | In a child: keep what it appended so far. It costs a few microseconds. When a lane has grown by about 2 MiB, it also asks for a huge page for what comes next, which needs Linux 6.1. |
+| `wt_lanes_open(count) -> i32` | Before the forks: prepare 1 to 32 lanes in every array that has elements. 1 on success, 0 without `--allow-fork`, for another layout, or when the program had lanes before. |
+| `wt_lanes_enter(lane) -> i32` | Append to all arrays in this lane from now on. Their lengths jump. Give each process another lane. When the parent enters one before a fork, its children read what it appends after the fork as well. They must enter their own lanes before they append anything. |
+| `wt_lanes_save(lane) -> i32` | Keep what this process appended to its lane so far. It costs a few microseconds. When a lane has grown by about 2 MiB, it also asks for a huge page for what comes next, which needs Linux 6.1. |
 | `wt_lanes_close() -> i32` | In the parent, when no child writes any more: make what was saved private memory. |
+| `wt_lanes_settle(count) -> i32` | The same for the lanes below `count`, which must not be all. The others stay shared by this process and the children that it makes from now on. What they save goes into their own images only, so one child can write an image while others go on. |
 
 - A child's writes to elements from before the fork, and to anything that is not
   an array in static data, stay its own.
 - The lengths that the parent has do not cover the lanes, so indexing them needs
   `--unsafe-no-index-checks` in goosew.
-- An image includes what the lanes had when they were closed.
+- An image includes what the lanes had when they were closed or settled.
 
 `wt_stat(path, out) -> i32` stores six `i64` values for a path below a file
 grant: mode, size, modification time and change time in nanoseconds, inode
