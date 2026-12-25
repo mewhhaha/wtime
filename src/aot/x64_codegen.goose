@@ -140,6 +140,17 @@ fn x64_emit_trap_exit(a: X64Asm&, exit_lbl: i64) -> i64 {
     x64_bind(a, lbl);
     x64_mov_ri32(a, RDI, 2);
     host_write(a);
+    // A small function may use R15 for a local. Then it is not an address a little above the stack pointer,
+    // and the exit gets a context without a path for the timing report.
+    let known = x64_new_label(a);
+    x64_mov_rr(a, true, RAX, R15);
+    x64_alu_rr(a, true, 0x29, RAX, RSP);
+    x64_shift_imm(a, true, 5, RAX, 32);
+    x64_jcc(a, CC_E, known);
+    x64_xor_rr(a, false, RAX, RAX);
+    x64_push(a, RAX);
+    x64_lea_disp(a, R15, RSP, -TIMING_PATH);
+    x64_bind(a, known);
     x64_mov_ri32(a, RDI, 1);
     x64_jmp(a, exit_lbl);
     return lbl;
@@ -553,6 +564,13 @@ fn x64_compute_reg_usage(a: X64Asm&, m: const wdec::Module&, cdylib: bool, store
                     edge_src.push(f);
                     edge_dst.push(callee);
                 }
+            }
+            if op == 0xFD1D && ins.a == 0 {
+                // Loading only the first half of a vector does not reach the guard pages wherever the whole would,
+                // so its bounds are compared.
+                var from = ip - 1;
+                while from > body.insns_start && m.insns[from].opcode == 0x0B { from -= 1; }
+                if from >= body.insns_start && m.insns[from].opcode == 0xFD00 { u13 = true; }
             }
             if ins.imm_kind == wdec::IMM_MEMARG || ins.imm_kind == wdec::IMM_MEMLANE {
                 if ins.b != 0 || ins.u64_val > 0x7FFFFFEF { u13 = true; }
@@ -4478,7 +4496,7 @@ fn compile_x64_elf(m: const wdec::Module&, cdylib: bool, guards: bool, support: 
     compile_x64_with_linker(m,cdylib,guards,support,process_lib,pgo,out,"","",spectre,debug_info,small,null,pre_hr,isa,session,direct_exports,[],null,compress,typed_callbacks,baseline) { asm, module, imp, trap, init, functions => -1 as i64 }
 }
 
-fn compile_x64_elf_parallel(m: const wdec::Module&, guards: bool, support: const u8[:], process_lib: const u8[:], blobs: const X64ParallelBlobs&, out: u8[>..]&, isa: i32, library: bool, small: bool = false, compress: bool = false, typed_callbacks: bool = false, baseline: bool = false) -> wtype::Error {
+fn compile_x64_elf_parallel(m: const wdec::Module&, guards: bool, support: const u8[:], process_lib: const u8[:], blobs: X64ParallelBlobs&, out: u8[>..]&, isa: i32, library: bool, small: bool = false, compress: bool = false, typed_callbacks: bool = false, baseline: bool = false) -> wtype::Error {
     compile_x64_with_linker(m,library,guards,support,process_lib,null,out,"","",false,false,small,&blobs,[],isa,null,false,[],null,compress,typed_callbacks,baseline) { asm, module, imp, trap, init, functions => -1 as i64 }
 }
 
@@ -4488,7 +4506,7 @@ fn x64_merge_parallel_chunks(
     func_lbls: const i64[:],
     traps: X64Traps,
     dispatch: i64[>..]&,
-    blobs: const X64ParallelBlobs&,
+    blobs: X64ParallelBlobs&,
     stack_trap: i64,
     grow_guards: bool,
 ) {
@@ -4654,6 +4672,8 @@ fn supports_memory_workers(bytes: const u8[:]) -> bool {
     return false;
 }
 
+const VIEW_PRIVATE: i64 = 512; // set in the control page by wt_view, see support/runner.goose
+
 // Emit a second entry into the standalone initializer. Only argument and
 // grant metadata cross the thread boundary. The owner joins before exit.
 fn x64_view_worker(a: X64Asm&, m: const wdec::Module&, entry: i64, target: i64, bytes: i32) -> i64 {
@@ -4694,6 +4714,17 @@ fn x64_view_worker(a: X64Asm&, m: const wdec::Module&, entry: i64, target: i64, 
     x64_mov_mr(a,true,R15,THREAD_CONTROL,RDX);
     x64_mov_mi32(a,true,R15,OWNER_CONTROL,0);
     x64_call(a,target);
+    // Unmapping the memory takes about a millisecond. A worker whose memory is private does it while others still run.
+    let done = x64_new_label(a);
+    x64_mov_rm(a,true,RDX,R15,THREAD_CONTROL);
+    x64_cmp_mi8(a,true,RDX,VIEW_PRIVATE as! i32,0);
+    x64_jcc(a,CC_E,done);
+    x64_mov_rm(a,true,RDI,RDX,48);
+    x64_mov_rm(a,true,RSI,RDX,56);
+    x64_mov_mi32(a,true,RDX,48,0);
+    x64_mov_ri32(a,RAX,11);
+    x64_syscall(a);
+    x64_bind(a,done);
     x64_xor_rr(a,false,RDI,RDI);
     x64_mov_ri32(a,RAX,60);
     x64_syscall(a);
@@ -4851,10 +4882,10 @@ fn compile_x64_emit_opt_bodies(
         for _ in 1..VS_SMALL_CHK_COUNT { let _ = x64_new_label(a); }
         a.small_chk_used = [0, 0, 0];
     }
-    // Trusted programs and libraries with guard pages go through the optimizing compiler where it can handle a function.
+    // Programs and libraries with guard pages go through the optimizing compiler where it pays and can handle a function.
     let ssa_library = library && a.free_r13_r14 && a.implicit_guards && stack_trap >= 0;
-    let ssa_program = x64_optimize && a.native_program && a.trusted64 && !cdylib && !library && stack_trap < 0 && allow_fast_tail;
-    let use_ssa = (ssa_library || ssa_program) && !a.exceptions && !a.native_gc && !a.baseline && !a.small
+    let program = !cdylib && !library && stack_trap < 0 && allow_fast_tail && ssa_program(a, m);
+    let use_ssa = (ssa_library || program) && !a.exceptions && !a.native_gc && !a.baseline && !a.small
         && !spectre && !debug_info && pgo == null && !a.recording_layout && !a.splitting && !a.outlining && !a.windows_abi && !host_tail
         && m.memories.len == 1 && m.imported_memories == 0 && m.tags.len == 0 && all_cold_stubs.memcpy_lbl >= 0;
     var ssa_labels: i64[>..] = [];
@@ -4865,9 +4896,16 @@ fn compile_x64_emit_opt_bodies(
         // The usual generator replaces some loops by vector code or by nothing. Leave it the functions with such a loop.
         var leave: bool[>..] = [];
         leave.resize(m.bodies.len, false);
-        if ssa_library { for bi in m.bodies.len { if !skip[bi] { x64_leave_loops(a, m, bi, canon, leave); } } }
-        ssa_bodies(a, m, skip, leave, fast_lbls, func_lbls, traps, all_cold_stubs, stack_trap, ssa_labels, ssa_done);
-        x64_map_record(func_lbls, ssa_labels);
+        if !x64_optimize { for bi in m.bodies.len { if !skip[bi] { x64_leave_loops(a, m, bi, canon, leave); } } }
+        if program && !x64_optimize { ssa_leave_cold(m, leave); }
+        ssa_bodies(a, m, skip, leave, fast_lbls, func_lbls, traps, all_cold_stubs, stack_trap, library, ssa_labels, ssa_done);
+        x64_map_record(func_lbls, fast_lbls);
+        if x64_map_functions {
+            for bi in m.bodies.len {
+                let f = (m.imported_funcs as i64) + bi;
+                if ssa_done[bi] { x64_map_labels[f] = ssa_labels[f]; }
+            }
+        }
         // Its code can use every vector register, so callers may no longer keep values there.
         for bi in m.bodies.len {
             let f = (m.imported_funcs as i64) + bi;
@@ -4995,7 +5033,7 @@ fn compile_x64_emit_all(
     context_bytes: u32,
     heap: StorePlan&?,
     debug: GuestDebug&?,
-    pblobs: const X64ParallelBlobs&? = null,
+    pblobs: X64ParallelBlobs&? = null,
     session: StoreSession&? = null,
 ) -> wtype::Error {
     var dispatch: i64[>..] = [];
@@ -5126,6 +5164,7 @@ fn compile_x64_emit_all(
         if inc.lane != 0 { return wtype::err_ok(); }
         a.first_local_label = 0;
     } else if pb {
+        if !x64_collect_chunks(pb) { return wtype::err_new(wtype::ErrorKind.Validation, "compile sequentially"); }
         x64_merge_parallel_chunks(a, m, func_lbls, traps, dispatch, pb, stack_trap, grow_guards);
     } else if !a.baseline && m.bodies.len >= 1 && !host_tail && (!a.exceptions || (!cdylib && !spectre)) && !a.native_gc && !has_pgo_rec && !has_pgo_mixed && !debug_info {
         let allow_opt = !spectre && !a.native_gc && pgo == null && x64_count_path.len == 0
@@ -5135,7 +5174,8 @@ fn compile_x64_emit_all(
             var opt_m = wdec::Module {};
             let loads = a.trusted64 && m.memories.len == 1 && m.memories[0].index_type == wtype::IndexType.I64;
             if x64_optimize && loads && thread < 0 { a.view = x64_pick_view(m); }
-            if x64_optimize_module(m, opt_m, cdylib, small, !cdylib && !small, loads, cdylib && !small) {
+            let lean = !x64_optimize && !cdylib && !debug_info && !host_tail && ssa_program(a, m);
+            if x64_optimize_module(m, opt_m, cdylib, small, !cdylib && !small, loads, cdylib && !small, lean) {
                 ran_opt = true;
                 let ei = compile_x64_emit_opt_bodies(a, opt_m, cdylib, library, pgo, spectre, debug_info,
                     func_lbls, stack_trap, traps, allocation, roles, vectors, segments, slots, fields, grow_guards, host_tail, dispatch);
@@ -5642,7 +5682,7 @@ fn compile_x64_after_imports(
     store_host: bool,
     direct_goose: bool,
     roles: const u8[:],
-    pblobs: const X64ParallelBlobs&? = null,
+    pblobs: X64ParallelBlobs&? = null,
     session: StoreSession&? = null,
 ) -> wtype::Error {
     if m.imported_tables != 0 { return wtype::err_new(wtype::ErrorKind.Link, "x64 requires locally defined tables"); }
@@ -5724,7 +5764,7 @@ fn compile_x64_after_imports(
 fn compile_x64_with_linker<Bind>(m: const wdec::Module&, cdylib: bool, guards: bool,
     support: const u8[:], process_lib: const u8[:], pgo: Pgo&?, out: u8[>..]&,
     direct_name: const u8[:], direct_code: const u8[:], spectre: bool, debug_info: bool = false, small: bool = false,
-    pblobs: const X64ParallelBlobs&? = null, pre_hr: const u64[:] = [], isa: i32 = 2,
+    pblobs: X64ParallelBlobs&? = null, pre_hr: const u64[:] = [], isa: i32 = 2,
     session: StoreSession&? = null, direct_exports: bool = false, platform: const u8[:] = [], object: EmbeddingObject&? = null, compress: bool = false, typed_callbacks: bool = false, baseline: bool = false) -> wtype::Error {
     let embedding = if object { cdylib } else { false };
     let library = cdylib && !embedding;
@@ -5775,12 +5815,30 @@ fn x64_view_worker_index(m: const wdec::Module&, cdylib: bool, guards: bool, pro
     return -1;
 }
 
+// Waits for the other lanes and takes their code. Linking an executable calls this when it needs that code, so that the
+// main thread compiles support code while the others finish.
+fn x64_collect_chunks(blobs: X64ParallelBlobs&) -> bool {
+    if blobs.handle <= 0 { return blobs.ok; }
+    if !wtype::join_blob_workers(blobs.workers) { blobs.ok = false; }
+    for slot in 1..blobs.lanes {
+        if !blobs.ok { break; }
+        let s = blobs.data.len;
+        let sz = wtype::blob_take(blobs.data, blobs.handle, slot);
+        if sz < 61 || blobs.data[s] != 1 { blobs.ok = false; break; }
+        blobs.starts.push(s);
+        blobs.ends.push(blobs.data.len);
+    }
+    let _ = wtype::blob_close(blobs.handle);
+    blobs.handle = -1;
+    return blobs.ok;
+}
+
 fn compile_x64_with_labels<Bind>(
     a: X64Asm&, m: const wdec::Module&, cdylib: bool, guards: bool,
     support: const u8[:], process_lib: const u8[:], pgo: Pgo&?, out: u8[>..]&,
     direct_name: const u8[:], direct_code: const u8[:], spectre: bool, debug_info: bool, small: bool,
     embedding: bool, library: bool, needs_sup: bool, func_lbls: const i64[:],
-    pblobs: const X64ParallelBlobs&? = null,
+    pblobs: X64ParallelBlobs&? = null,
     session: StoreSession&? = null,
     inline_traps: const i64[:] = [],
 ) -> wtype::Error {

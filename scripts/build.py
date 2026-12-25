@@ -871,8 +871,11 @@ def build_all(stage: Path) -> int:
         def build_host_part(name: str, src: str) -> tuple[Path, bool]:
             host_wasm = out_dir / f"{name}.host.wasm"
             if name == "wtime-aot":
+                # With all address space usable from the start, the compiler and its
+                # workers don't ask for more each time they open a region.
+                pages = ["--wasm-initial-pages", AOT_HOST_PAGES] if linux_x64 else []
                 build_goose(goosew, src, [*WASM_MEM64_FLAGS,
-                            "--wasm-max-pages", AOT_HOST_PAGES, "--cache-dir", str(cache_dir),
+                            "--wasm-max-pages", AOT_HOST_PAGES, *pages, "--cache-dir", str(cache_dir),
                             *WASM_OPT_FLAGS, args.opt, "-o", str(host_wasm)], parallel=True)
             else:
                 # goosew partitions this sparse address space into fixed regions.
