@@ -4,16 +4,20 @@ All notable changes to `wtime` are documented in this file.
 
 ## [Unreleased]
 
+## [0.18.55] - 2026-12-25
+
 ### Added
 
 - `wtime-aot` compiles on several threads on ARM64 Linux and on Apple silicon.
-  Until now it used one thread there. The output does not depend on the number of
-  threads.
+  Until now it used one thread there. Compiling `wtime-aot` itself takes 216 ms
+  instead of 623 with four ARM64 processors, and 206 ms instead of 451 on a Mac
+  with three. The output does not depend on the number of threads.
 
 ### Changed
 
 - On ARM64 Linux, the installed `wtime-aot` writes its output itself instead of
   starting several shell tools for each run.
+- Releases start from `wtime-aot` v0.18.54.
 
 ## [0.18.54] - 2026-12-25
 
