@@ -41,8 +41,10 @@ fn a64_patch_word_local(a: A64Asm&, fx: A64Fixup, target: i64) -> bool {
     return true;
 }
 
-// Worker routine: validate, decode body-by-body, compile AArch64 for all bodies
-// assigned to `slot`, patch all intra-chunk fixups, and serialize the chunk.
+// Worker routine: take pieces of the module until none is left, validate and
+// decode their bodies one by one, compile them for AArch64, patch the fixups
+// within a body, and serialize everything into one chunk. The merge puts the
+// bodies in module order, so who compiled which piece changes nothing.
 fn a64_aot_worker(slot: i64, total_slots: i64, input: const u8[:], tag: i64, out: u8[>..]&) -> bool {
     out.clear();
     if input.len < 8 { out.push(0); return true; }
@@ -50,7 +52,14 @@ fn a64_aot_worker(slot: i64, total_slots: i64, input: const u8[:], tag: i64, out
     if meta_len < 4 || meta_len + 4 > input.len { out.push(0); return true; }
     let split = input.len - 4 - meta_len;
     let raw = input[..split];
-    let meta = input[split..input.len - 4];
+    // The metadata ends with the order of the pieces, their number and the
+    // queue that the lanes share.
+    if meta_len < 12 { out.push(0); return true; }
+    let pieces = binary::u32le(input, input.len - 16) as i64;
+    let queue = binary::u64le(input, input.len - 12) as! i64;
+    if meta_len < 12 + pieces * 4 { out.push(0); return true; }
+    let order = input[input.len - 16 - pieces * 4..input.len - 16];
+    let meta = input[split..input.len - 16 - pieces * 4];
 
     let library = (tag & 1) != 0;
     let small = (tag & 2) != 0;
@@ -175,134 +184,142 @@ fn a64_aot_worker(slot: i64, total_slots: i64, input: const u8[:], tag: i64, out
     var ext_sym: u32[>..] = [];
     var ext_kind: u32[>..] = [];
 
-    for bi in 0..nb {
-        if (owner[bi] as i64) != slot { continue; }
-        m.saw_data_count_op = false;
-        m.local_types.clear();
-        m.insns.clear();
-        m.insn_offsets.clear();
-        m.u32_pool.clear();
-        m.catches.clear();
-        m.resume_handlers.clear();
-        m.budget = wdec::DecodeBudget {};
-        m.saw_gc_op = false;
-        m.saw_cont_op = false;
-        m.saw_host_tail = false;
-        if !library {
-            let locals_before = chunk_locals;
-            let want = live_funcs[bi] != 0 && canon[bi] == (bi as i32);
-            // Decoding along the way keeps the width of dropped and selected values.
-            let status = if want { wval::sv_validate_and_decode_body(raw, m, feats, lims, bi, ctx, chunk_locals, chunk_insns) }
-                else { wval::sv_validate_body(raw, m, feats, lims, bi, ctx, chunk_locals, chunk_insns) };
-            if status != wval::SV_OK || ctx.saw_tail || m.saw_data_count_op {
-                out.push(0);
-                return true;
+    var taken: i64 = 0;
+    loop {
+        var none: u64[0] = [];
+        let next = if queue > 0 { wtype::map_next(none[..], queue, -1) } else if taken < pieces { taken } else { -1 };
+        if next < 0 { break; }
+        taken += 1;
+        let piece = binary::u32le(order, next * 4) as i64;
+        for bi in 0..nb {
+            if (owner[bi] as i64) != piece { continue; }
+            m.saw_data_count_op = false;
+            m.local_types.clear();
+            m.insns.clear();
+            m.insn_offsets.clear();
+            m.u32_pool.clear();
+            m.catches.clear();
+            m.resume_handlers.clear();
+            m.budget = wdec::DecodeBudget {};
+            m.saw_gc_op = false;
+            m.saw_cont_op = false;
+            m.saw_host_tail = false;
+            if !library {
+                let locals_before = chunk_locals;
+                let want = live_funcs[bi] != 0 && canon[bi] == (bi as i32);
+                // Decoding along the way keeps the width of dropped and selected values.
+                let status = if want { wval::sv_validate_and_decode_body(raw, m, feats, lims, bi, ctx, chunk_locals, chunk_insns) }
+                    else { wval::sv_validate_body(raw, m, feats, lims, bi, ctx, chunk_locals, chunk_insns) };
+                if status != wval::SV_OK || ctx.saw_tail || m.saw_data_count_op {
+                    out.push(0);
+                    return true;
+                }
+                let nparams = m.subtypes[m.functions[bi]].len1;
+                if nparams + (chunk_locals - locals_before) > lims.max_locals {
+                    out.push(0);
+                    return true;
+                }
+                m.bodies[bi].needs_stack_restore = ctx.needs_stack_restore;
+                m.bodies[bi].maximum_nesting = ctx.maximum_nesting;
+                m.bodies[bi].stack_peak = ctx.stack_peak;
+                if live_funcs[bi] == 0 || canon[bi] != (bi as i32) { continue; }
             }
-            let nparams = m.subtypes[m.functions[bi]].len1;
-            if nparams + (chunk_locals - locals_before) > lims.max_locals {
-                out.push(0);
-                return true;
-            }
-            m.bodies[bi].needs_stack_restore = ctx.needs_stack_restore;
-            m.bodies[bi].maximum_nesting = ctx.maximum_nesting;
-            m.bodies[bi].stack_peak = ctx.stack_peak;
-            if live_funcs[bi] == 0 || canon[bi] != (bi as i32) { continue; }
-        }
-        if library {
-            var tmp_locs: i64 = 0;
-            let eb = wdec::decode_single_body_into(raw, feats, lims, m, bi, tmp_locs);
-            let berr = wdec::budget_error(m.budget);
-            if !wtype::err_is_ok(eb) || !wtype::err_is_ok(berr)
-                || m.saw_gc_op || m.saw_cont_op || m.saw_host_tail {
-                out.push(0);
-                return true;
-            }
-            let nparams = m.subtypes[m.functions[bi]].len1;
-            if nparams + tmp_locs > lims.max_locals || m.saw_data_count_op {
-                out.push(0);
-                return true;
-            }
-            // Reject tail calls on 1-result functions in parallel cdylib so fast_lbls matches sequential.
-            if m.subtypes[m.functions[bi]].len2 == 1 {
+            if library {
+                var tmp_locs: i64 = 0;
+                let eb = wdec::decode_single_body_into(raw, feats, lims, m, bi, tmp_locs);
+                let berr = wdec::budget_error(m.budget);
+                if !wtype::err_is_ok(eb) || !wtype::err_is_ok(berr)
+                    || m.saw_gc_op || m.saw_cont_op || m.saw_host_tail {
+                    out.push(0);
+                    return true;
+                }
+                let nparams = m.subtypes[m.functions[bi]].len1;
+                if nparams + tmp_locs > lims.max_locals || m.saw_data_count_op {
+                    out.push(0);
+                    return true;
+                }
+                // Reject tail calls on 1-result functions in parallel cdylib so fast_lbls matches sequential.
+                if m.subtypes[m.functions[bi]].len2 == 1 {
+                    for ins in m.insns {
+                        if ins.opcode == 0x12 || ins.opcode == 0x13 || ins.opcode == 0x15 {
+                            out.push(0);
+                            return true;
+                        }
+                    }
+                }
                 for ins in m.insns {
-                    if ins.opcode == 0x12 || ins.opcode == 0x13 || ins.opcode == 0x15 {
+                    if (ins.opcode >> 8) == 0xFE || (ins.opcode >> 8) == 0xFB {
                         out.push(0);
                         return true;
                     }
                 }
+                state.vector_ops.clear();
+                let checked = wval::validate_function_body(m, feats, lims, bi, state);
+                if !wtype::err_is_ok(checked) { out.push(0); return true; }
+                for ip in state.vector_ops { m.insns[ip].aux = 1; }
+                m.bodies[bi].needs_stack_restore = state.needs_stack_restore;
+                m.bodies[bi].maximum_nesting = state.current.maximum_nesting;
+                m.bodies[bi].stack_peak = state.current.stack_peak;
+                chunk_locals += tmp_locs;
+                chunk_insns += m.budget.instructions;
+                if live_funcs[bi] == 0 || canon[bi] != (bi as i32) { continue; }
             }
+            // Check for GC/atomic/thread ops in standalone too.
             for ins in m.insns {
                 if (ins.opcode >> 8) == 0xFE || (ins.opcode >> 8) == 0xFB {
                     out.push(0);
                     return true;
                 }
             }
-            state.vector_ops.clear();
-            let checked = wval::validate_function_body(m, feats, lims, bi, state);
-            if !wtype::err_is_ok(checked) { out.push(0); return true; }
-            for ip in state.vector_ops { m.insns[ip].aux = 1; }
-            m.bodies[bi].needs_stack_restore = state.needs_stack_restore;
-            m.bodies[bi].maximum_nesting = state.current.maximum_nesting;
-            m.bodies[bi].stack_peak = state.current.stack_peak;
-            chunk_locals += tmp_locs;
-            chunk_insns += m.budget.instructions;
-            if live_funcs[bi] == 0 || canon[bi] != (bi as i32) { continue; }
-        }
-        // Check for GC/atomic/thread ops in standalone too.
-        for ins in m.insns {
-            if (ins.opcode >> 8) == 0xFE || (ins.opcode >> 8) == 0xFB {
+            let _ = x64_scalarize_body(m, bi);
+            let w0 = local_a.words.len;
+            let fx_begin = local_a.fixups.len;
+            let ce = a64_compile_one_body(local_a, m, bi, func_lbls, fast_lbls, guard_funcs,
+                dispatch, tail_dispatch, copy_sym, fill_sym, copy_mem0_sym, fill_mem0_sym, stack_chk_sym, 0, true, library, small,
+                ignored_dbg, false, empty_pgo, null);
+            if !wtype::err_is_ok(ce) || local_a.rodata.len != 0 || local_a.ro_refs.len != 0 {
                 out.push(0);
                 return true;
             }
-        }
-        let _ = x64_scalarize_body(m, bi);
-        let w0 = local_a.words.len;
-        let fx_begin = local_a.fixups.len;
-        let ce = a64_compile_one_body(local_a, m, bi, func_lbls, fast_lbls, guard_funcs,
-            dispatch, tail_dispatch, copy_sym, fill_sym, copy_mem0_sym, fill_mem0_sym, stack_chk_sym, 0, true, library, small,
-            ignored_dbg, false, empty_pgo, null);
-        if !wtype::err_is_ok(ce) || local_a.rodata.len != 0 || local_a.ro_refs.len != 0 {
-            out.push(0);
-            return true;
-        }
-        let wlen = local_a.words.len - w0;
-        let fidx = (m.imported_funcs as i64) + bi;
-        let fn_rel = (local_a.labels[func_lbls[fidx]] - w0) as u32;
-        let fl = fast_lbls[fidx];
-        let fast_rel = if fl >= 0 { (local_a.labels[fl] - w0) as u32 } else { 0xFFFFFFFF };
-        // Patch intra-body fixups immediately (PC-relative, shift-invariant); export cross-body B/BL
-        // fixups relative to `w0` so bodies can be reassembled in canonical `0..nb-1` order!
-        let ext_start = ext_widx.len as u32;
-        for fi in fx_begin..local_a.fixups.len {
-            let fx = local_a.fixups[fi];
-            let target = local_a.labels[fx.label];
-            if target >= w0 {
-                if !a64_patch_word_local(local_a, fx, target) {
-                    out.push(0);
-                    return true;
+            let wlen = local_a.words.len - w0;
+            let fidx = (m.imported_funcs as i64) + bi;
+            let fn_rel = (local_a.labels[func_lbls[fidx]] - w0) as u32;
+            let fl = fast_lbls[fidx];
+            let fast_rel = if fl >= 0 { (local_a.labels[fl] - w0) as u32 } else { 0xFFFFFFFF };
+            // Patch intra-body fixups immediately (PC-relative, shift-invariant); export cross-body B/BL
+            // fixups relative to `w0` so bodies can be reassembled in canonical `0..nb-1` order!
+            let ext_start = ext_widx.len as u32;
+            for fi in fx_begin..local_a.fixups.len {
+                let fx = local_a.fixups[fi];
+                let target = local_a.labels[fx.label];
+                if target >= w0 {
+                    if !a64_patch_word_local(local_a, fx, target) {
+                        out.push(0);
+                        return true;
+                    }
+                } else {
+                    if fx.kind >= 2 {
+                        out.push(0);
+                        return true;
+                    }
+                    ext_widx.push((fx.word_idx - w0) as u32);
+                    ext_sym.push(fx.label as u32);
+                    ext_kind.push(fx.kind as u32);
                 }
-            } else {
-                if fx.kind >= 2 {
-                    out.push(0);
-                    return true;
-                }
-                ext_widx.push((fx.word_idx - w0) as u32);
-                ext_sym.push(fx.label as u32);
-                ext_kind.push(fx.kind as u32);
             }
-        }
-        local_a.fixups.resize(fx_begin, A64Fixup {});
-        // Clear func/fast label bindings so subsequent bodies in this worker never patch cross-body locally.
-        local_a.labels[func_lbls[fidx]] = -1;
-        if fl >= 0 { local_a.labels[fl] = -1; }
+            local_a.fixups.resize(fx_begin, A64Fixup {});
+            // Clear func/fast label bindings so subsequent bodies in this worker never patch cross-body locally.
+            local_a.labels[func_lbls[fidx]] = -1;
+            if fl >= 0 { local_a.labels[fl] = -1; }
 
-        body_ids.push(bi as u32);
-        body_w_start.push(w0 as u32);
-        body_w_len.push(wlen as u32);
-        body_fn_rel.push(fn_rel);
-        body_fast_rel.push(fast_rel);
-        body_fx_start.push(ext_start);
-        body_fx_len.push((ext_widx.len as u32) - ext_start);
+            body_ids.push(bi as u32);
+            body_w_start.push(w0 as u32);
+            body_w_len.push(wlen as u32);
+            body_fn_rel.push(fn_rel);
+            body_fast_rel.push(fast_rel);
+            body_fx_start.push(ext_start);
+            body_fx_len.push((ext_widx.len as u32) - ext_start);
+        }
     }
 
     // Serialize chunk (41B header; per-body 28B records for canonical-order merge).
@@ -406,11 +423,11 @@ fn try_compile_a64_parallel(
     x64_compute_live_raw(raw, m_out, blobs.live);
     x64_compute_canon_raw(raw, m_out, blobs.live, blobs.canon);
     var owner: i32[>..] = [];
-    if options.compress {
-        x64_contiguous_assign(m_out, lanes, owner, blobs.live, blobs.canon);
-    } else {
-        x64_lpt_assign(m_out, lanes, owner, blobs.live, blobs.canon);
-    }
+    let pieces = x64_piece_count(m_out, blobs.live, blobs.canon, false);
+    x64_contiguous_assign(m_out, pieces, owner, blobs.live, blobs.canon);
+    var order: u32[>..] = [];
+    x64_piece_order(m_out, owner, pieces, blobs.live, blobs.canon, false, order);
+    if lanes > pieces { lanes = pieces; }
     var guard_funcs: GuardFuncInfo[>..] = [];
     x64_scan_guard_funcs_streaming(raw, feats, lims, m_out, [], guard_funcs);
 
@@ -429,6 +446,18 @@ fn try_compile_a64_parallel(
             binary::write_u32le(m_out.bytes, gfl);
         }
     }
+    var queue: i64 = 0;
+    if lanes > 1 {
+        queue = wtype::map_open([], pieces, 1);
+        if queue <= 0 { lanes = 1; queue = 0; }
+    }
+    defer if queue > 0 {
+        var none: u64[0] = [];
+        let _ = wtype::map_close(none[..], queue);
+    }
+    for piece in order { binary::write_u32le(m_out.bytes, piece); }
+    binary::write_u32le(m_out.bytes, pieces as u32);
+    binary::write_u64le(m_out.bytes, queue as! u64);
     let meta_len = (m_out.bytes.len - meta_start) as u32;
     binary::write_u32le(m_out.bytes, meta_len);
 
