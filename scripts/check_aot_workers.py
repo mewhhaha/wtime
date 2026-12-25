@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import resource
 import subprocess
+import sys
 import tempfile
 import time
 
@@ -30,7 +31,8 @@ def main():
     cpus = os.cpu_count() or 1
     with tempfile.TemporaryDirectory() as tmp:
         out = Path(tmp) / "out"
-        for backend in ("aarch64", "x64"):
+        # Only the Linux compilers make x64 programs.
+        for backend in ("aarch64", "aarch64-macos" if sys.platform == "darwin" else "x64"):
             expected = None
             for jobs in (1, 2, 3, 4, 8):
                 runs = [compile_module(aot, args.module, out, backend, jobs) for _ in range(args.rounds)]
