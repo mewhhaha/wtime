@@ -294,7 +294,7 @@ fn run_aot_compile(
     if options.macos && !waot::macos_words(imports,platform) { fail_aot(2,"invalid macOS host layer"); }
     let validating = clock_ns();
     if (backend == "x64" || backend == "aarch64") && !options.incremental && (!cdylib || !direct_exports()) && !options.debug && !spectre
-        && options.generate == 0 && options.profile == 0 && raw.len >= 65536 {
+        && options.generate == 0 && options.profile == 0 && raw.len >= waot::parallel_bytes(options, backend == "x64") {
         var pm = wdec::Module {};
         var partifact: u8[>..] = [];
         let p_ok, p_err = if backend == "x64" {

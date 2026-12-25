@@ -20,7 +20,9 @@ const FOLD_UNKNOWN: i8 = -1;
 
 struct FoldValue { imm: u64 = 0, a: i32 = -1, b: i32 = -1, next: i32 = -1, holder: i32 = -1, op: u16 = 0, known: i8 = FOLD_UNKNOWN }
 struct FoldFact { value: i64 = -1, truth: bool = false }
-struct FoldEntry { value: i64 = -1, start: i64 = -1 }
+// The code from start to the next value is pure, apart from local.set and
+// local.tee, which `writes` tells. start is -1 for any other code.
+struct FoldEntry { value: i64 = -1, start: i64 = -1, writes: bool = false }
 struct FoldScope { writes: i64 = 0, facts: i64 = 0, condition: i64 = -1, effects: i64 = 0, joined: bool = true }
 struct FoldGlobal { index: u32 = 0, value: i64 = -1 }
 root struct FoldState {
@@ -32,6 +34,7 @@ root struct FoldState {
     writes: i64[>..] = [],
     facts: i64[>..] = [],
     pending: FoldFact[>..] = [],
+    keeps: bool[>..] = [],
     globals: FoldGlobal[>..] = [],
     effects: i64 = 0, // calls and writes that may change a global
 }
@@ -240,26 +243,53 @@ inline fn fold_emit(m: wdec::Module&, out: i64&, ins: wdec::Instruction) {
     m.insns[out] = ins;
     out += 1;
 }
+// Remove the code of a value, but keep what it writes to locals.
+fn fold_drop(t: FoldState&, m: wdec::Module&, out: i64&, e: FoldEntry) {
+    if !e.writes { out = e.start; return; }
+    if t.stack.len > 0 { t.stack[t.stack.len - 1].writes = true; }
+    // Walk backward. `keeps` tells for each value that is still to come,
+    // the next one last, whether something needs it.
+    t.keeps.clear();
+    t.keeps.push(false);
+    var to = out;
+    var at = out;
+    while at > e.start {
+        at -= 1;
+        let op = m.insns[at].opcode;
+        let keep = op == 0x21 || t.keeps.pop();
+        if op == 0x21 || op == 0x22 { t.keeps.push(true); }
+        else if tidy_pure_binary(op) { t.keeps.push(keep); t.keeps.push(keep); }
+        else if !tidy_pure_push(op) { t.keeps.push(keep); }
+        if !keep && op != 0x22 { continue; }
+        to -= 1;
+        if to != at { m.insns[to] = m.insns[at]; }
+        if !keep { m.insns[to].opcode = 0x21; }
+    }
+    at = e.start;
+    for k in to..out { m.insns[at] = m.insns[k]; at += 1; }
+    out = at;
+}
 // Put the result of an expression on the stack in its shortest form.
-fn fold_result(t: FoldState&, m: wdec::Module&, out: i64&, value: i64, start: i64, op: u16, changed: bool&) {
+fn fold_result(t: FoldState&, m: wdec::Module&, out: i64&, value: i64, code: FoldEntry, op: u16, changed: bool&) {
     var v = value;
     let kind = fold_kind(op);
+    let start = code.start;
     if start >= 0 && kind != 0 {
         let known = fold_known(t, v);
         if known == 0 || known == 1 && fold_is_truth(t, v) { v = fold_const(t, known as! u64); }
         let x = t.values[v];
         if x.op == FOLD_CONST {
-            out = start;
+            fold_drop(t, m, out, code);
             changed = true;
             if kind == 64 { fold_emit(m, out, wdec::Instruction { opcode: 0x42, imm_kind: wdec::IMM_I64, u64_val: x.imm, .. }); }
             else { fold_emit(m, out, wdec::Instruction { opcode: 0x41, imm_kind: wdec::IMM_I32, a: x.imm as! u32, .. }); }
         } else if x.holder >= 0 && t.locals[x.holder] == v {
-            out = start;
+            fold_drop(t, m, out, code);
             changed = true;
             fold_emit(m, out, wdec::Instruction { opcode: 0x20, imm_kind: wdec::IMM_INDEX, a: x.holder as! u32, .. });
         }
     }
-    t.stack.push(FoldEntry { value: v, start: start });
+    t.stack.push(FoldEntry { value: v, start: start, writes: code.writes });
 }
 // The length of `if trap end` at ip, or 0. Goosew may first repeat a joined
 // check in parts to name the right line: pure code and nested traps.
@@ -339,14 +369,15 @@ fn x64_fold_body(m: wdec::Module&, bi: i64, t: FoldState&) -> bool {
             t.stack.push(FoldEntry { value: v, start: at });
         } else if op == 0x21 || op == 0x22 {
             let e = fold_take(t);
-            fold_statement(t);
+            if e.start < 0 { fold_statement(t); }
+            else if op == 0x21 && t.stack.len > 0 { t.stack[t.stack.len - 1].writes = true; }
             let l = index as i64;
             t.locals[l] = e.value;
             t.writes.push(l);
             let holder = t.values[e.value].holder;
             if holder < 0 || t.locals[holder] != e.value { t.values[e.value].holder = l as! i32; }
             fold_copy(m, out, ip);
-            if op == 0x22 { t.stack.push(FoldEntry { value: e.value }); }
+            if op == 0x22 { t.stack.push(FoldEntry { value: e.value, start: e.start, writes: true }); }
         } else if op == 0x41 || op == 0x42 {
             fold_copy(m, out, ip);
             t.stack.push(FoldEntry { value: fold_const(t, if op == 0x41 { (index as u64) } else { m.insns[ip].u64_val }), start: at });
@@ -356,12 +387,13 @@ fn x64_fold_body(m: wdec::Module&, bi: i64, t: FoldState&) -> bool {
         } else if tidy_pure_unary(op, false) {
             let e = fold_take(t);
             fold_copy(m, out, ip);
-            fold_result(t, m, out, fold_unary(t, op, index as u64, e.value), e.start, op, changed);
+            fold_result(t, m, out, fold_unary(t, op, index as u64, e.value), e, op, changed);
         } else if tidy_pure_binary(op) {
             let r = fold_take(t);
             let l = fold_take(t);
             fold_copy(m, out, ip);
-            fold_result(t, m, out, fold_binary(t, op, index as u64, l.value, r.value), if r.start < 0 { -1 } else { l.start }, op, changed);
+            let code = FoldEntry { start: if r.start < 0 { -1 } else { l.start }, writes: l.writes || r.writes, .. };
+            fold_result(t, m, out, fold_binary(t, op, index as u64, l.value, r.value), code, op, changed);
         } else if op >= 0x28 && op <= 0x35 {
             let _ = fold_take(t);
             fold_copy(m, out, ip);
@@ -378,7 +410,7 @@ fn x64_fold_body(m: wdec::Module&, bi: i64, t: FoldState&) -> bool {
             let trap = fold_trap_length(m, ip, end);
             if trap > 0 {
                 if known == 0 && e.start >= 0 {
-                    out = e.start;
+                    fold_drop(t, m, out, e);
                     changed = true;
                 } else {
                     for k in 0..trap { fold_copy(m, out, ip + k); }
@@ -390,7 +422,7 @@ fn x64_fold_body(m: wdec::Module&, bi: i64, t: FoldState&) -> bool {
             }
             if known != FOLD_UNKNOWN && e.start >= 0 {
                 // Keep the arm in a block, so branches to its end still work.
-                out = e.start;
+                fold_drop(t, m, out, e);
                 changed = true;
                 let other = fold_arm_end(m, ip + 1, end);
                 let has_else = other < end && m.insns[other].opcode == 0x05;
@@ -447,7 +479,7 @@ fn x64_fold_body(m: wdec::Module&, bi: i64, t: FoldState&) -> bool {
         } else if op == 0x0D {
             let e = fold_take(t);
             if fold_known(t, e.value) == 0 && e.start >= 0 {
-                out = e.start;
+                fold_drop(t, m, out, e);
                 changed = true;
                 ip += 1;
                 continue;
