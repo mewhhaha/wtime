@@ -13,7 +13,7 @@ import aot.a64_pgo;
 import aot.a64_tables;
 
 fn a64_symbol(a: A64Asm&, names: u8[>..]&, syms: ElfSym[>..]&, name: const u8[:]) {
-    let pos = (a.words.len as u64)*4;
+    let pos = (a64_here(a) as u64)*4;
     if syms.len > 0 { syms[syms.len-1].size = pos-syms[syms.len-1].code_off; }
     syms.push(ElfSym { name_start: names.len, name_len: name.len, code_off: pos, .. });
     names.append(name);
@@ -577,7 +577,7 @@ fn a64_library(a: A64Asm&, m: const wdec::Module&, funcs: const i64[:], landing:
     a64_bind_view(a,m,roles,VIEW_RW,false);
     a64_symbol(a,names,syms,"wtime_aot_call_pure_worker");
     a64_worker(a,m,funcs,roles,release,cleanup);
-    syms[syms.len-1].size = (a.words.len as u64)*4-syms[syms.len-1].code_off;
+    syms[syms.len-1].size = (a64_here(a) as u64)*4-syms[syms.len-1].code_off;
     return true;
 }
 
