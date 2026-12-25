@@ -4,6 +4,8 @@ All notable changes to `wtime` are documented in this file.
 
 ## [Unreleased]
 
+## [0.18.54] - 2026-12-25
+
 ### Added
 
 - x64 programs: `wt_stat_all` asks for the identities of many files at once with
@@ -11,6 +13,21 @@ All notable changes to `wtime` are documented in this file.
 - x64 programs: `wt_snapshot_light` writes an image that starts without huge
   pages. With `--huge-pages`, an image with 300 MB of memory starts in 1.5 ms
   instead of 19.
+
+### Changed
+
+- `wtime-aot` on Linux uses its threads better in large programs. Each thread now
+  takes the next piece of the module when it is free, instead of a fixed share. On
+  x64 the main thread links the support code meanwhile. Compiling scriptw (12 MB
+  of Wasm) with four threads takes about 6 to 15% less time. The output does not
+  depend on the number of threads.
+- ARM64: finished code is copied once instead of four times. Compiling scriptw
+  takes about 14% less time, with one thread as with four. The output is the same.
+- x64: programs change in size by -0.3% to +1.9%, since each piece can repeat some
+  support code.
+- An executable with both a broken function and an unsupported import now always
+  reports the import. Before, that depended on the number of threads.
+- Releases are built with `goosew` v2026.6-27 and start from `wtime-aot` v0.18.53.
 
 ## [0.18.53] - 2026-12-25
 
