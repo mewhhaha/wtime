@@ -2023,6 +2023,12 @@ def main() -> int:
         profiles = build_test(tmp, "profiles", goosew, bootstrap)
         run([str(profiles), "--allow-files", "/", "--"])
         print("  [PASS] 28 feature profile cases including host calls and typed indirect calls")
+        widths = build_test(tmp, "widths", goosew, bootstrap)
+        program = tmp / "widths-program.elf"
+        run([str(widths), "--allow-files", str(tmp), "--", str(program)])
+        program.chmod(0o755)
+        run([str(program)], expect=74)
+        print("  [PASS] native code needs the widths of dropped vectors")
         workers = build_test(tmp, "workers", goosew, bootstrap)
         run([str(workers), "--allow-files", "/", "--"])
         print("  [PASS] worker joins and cancellation during execution and atomic wait")

@@ -2338,6 +2338,11 @@ fn a64_out_of_range(a: const A64Asm&, far: bool&) -> wtype::Error {
 
 fn compile_aarch64_elf(m: const wdec::Module&, cdylib: bool, numbers: const u8[:], process: const u8[:], pgo: Pgo&, out: u8[>..]&, debug_info: bool = false, small: bool = false,
     spectre: bool = false, platform: const u32[:] = [], compress: bool = false, blobs: const A64ParallelBlobs&? = null, macos: bool = false) -> wtype::Error {
+    // The parallel workers validate the bodies that they compile.
+    if !blobs {
+        let known = wval::require_widths(m);
+        if !wtype::err_is_ok(known) { return known; }
+    }
     var far = false;
     let first = compile_aarch64_pass(m,cdylib,numbers,process,pgo,out,debug_info,small,spectre,platform,compress,blobs,macos,far);
     // Bodies from the parallel compiler are already encoded.

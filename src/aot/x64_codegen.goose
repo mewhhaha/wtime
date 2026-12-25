@@ -5770,6 +5770,11 @@ fn compile_x64_with_linker<Bind>(m: const wdec::Module&, cdylib: bool, guards: b
     direct_name: const u8[:], direct_code: const u8[:], spectre: bool, debug_info: bool = false, small: bool = false,
     pblobs: X64ParallelBlobs&? = null, pre_hr: const u64[:] = [], isa: i32 = 2,
     session: StoreSession&? = null, direct_exports: bool = false, platform: const u8[:] = [], object: EmbeddingObject&? = null, compress: bool = false, typed_callbacks: bool = false, baseline: bool = false) -> wtype::Error {
+    // The parallel workers validate the bodies that they compile.
+    if !pblobs {
+        let known = wval::require_widths(m);
+        if !wtype::err_is_ok(known) { return known; }
+    }
     let embedding = if object { cdylib } else { false };
     let library = cdylib && !embedding;
     let needs_sup = x64_needs_support(m, cdylib, embedding, library);

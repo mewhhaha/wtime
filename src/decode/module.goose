@@ -258,6 +258,9 @@ root struct Module {
     catches: CatchRec[>..] = [],
     resume_handlers: ResumeHandlerRec[>..] = [],
     local_types: wtype::ValType[>..] = [],
+    // Whether drop and select carry the width of their operands in `aux`.
+    // validate_for_codegen sets it, and native code is wrong without it.
+    widths_known: bool = false,
     root_maps_complete: bool = false,
     root_maps: RootMap[>..] = [],
     root_words: u32[>..] = [],
