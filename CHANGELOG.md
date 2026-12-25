@@ -4,10 +4,19 @@ All notable changes to `wtime` are documented in this file.
 
 ## [Unreleased]
 
+## [0.18.56] - 2026-12-25
+
 ### Added
 
-- `wtime-aot` compiles on several threads on Intel Macs and on Windows too. The
-  output does not depend on the number of threads.
+- `wtime-aot` compiles for ARM64 on several threads on Intel Macs and on Windows
+  too. Compiling `wtime-aot` itself for Apple silicon with four threads takes
+  218 ms instead of 318 on Windows, and 304 ms instead of 707 on an Intel Mac.
+  The output does not depend on the number of threads.
+
+### Changed
+
+- Releases are built with `goosew` v2026.6-29 and start from `wtime-aot`
+  v0.18.55.
 
 ## [0.18.55] - 2026-12-25
 
