@@ -26,7 +26,7 @@ All `wtime` libraries and tools are organized under `src/` with dotted Goose imp
 
 ## Build & Verification
 
-CI uses `goosew` v2026.6-24 and the [v0.18.35 x86-64 Linux compiler](https://github.com/mewhhaha/wtime/releases/tag/v0.18.35). The [workflow](../.github/workflows/ci.yml) pins both archive checksums. Set `GOOSEW` and `WTIME_AOT_BIN` to the respective executables or put both on `PATH`.
+CI uses `goosew` v2026.6-25 and the [v0.18.52 x86-64 Linux compiler](https://github.com/mewhhaha/wtime/releases/tag/v0.18.52). The [workflow](../.github/workflows/ci.yml) pins both archive checksums. Set `GOOSEW` and `WTIME_AOT_BIN` to the respective executables or put both on `PATH`.
 
 ```sh
 # 1. Type-check all Goose entrypoints
@@ -927,8 +927,8 @@ Guest compilation still defaults to the current host CPU. For Linux x64 run
 
 ```sh
 python3 -B scripts/build.py --target wtime-run --system-tls --out-dir build/tls
-python3 -B scripts/package_release.py --target x86_64-unknown-linux-gnu --tag v0.18.52 --tls-dir build/tls
-python3 -B scripts/check_release_archives.py --target x86_64-unknown-linux-gnu --tag v0.18.52
+python3 -B scripts/package_release.py --target x86_64-unknown-linux-gnu --tag v0.18.53 --tls-dir build/tls
+python3 -B scripts/check_release_archives.py --target x86_64-unknown-linux-gnu --tag v0.18.53
 ```
 
 The packager stages four tools, the C SDK and a SHA-256 manifest under

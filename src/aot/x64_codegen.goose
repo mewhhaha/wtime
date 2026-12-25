@@ -3476,6 +3476,7 @@ fn x64_compile_func(
         else if fn_ty.len2 == 2 { 4 }
         else if fast_res_slots == 1 { 2 }
         else { 3 };
+    if !inline_body && fast_lbl < 0 { x64_align_entry(a); }
     x64_bind(a, fn_lbl);
     a.frame_push = -1;
     a.returns = ReturnSites {};
@@ -3537,6 +3538,7 @@ fn x64_compile_func(
                 x64_ret(a);
                 if tr_outline { x64_splice_to_cold(a, fn_lbl, tr_c0, tr_fx0, tr_lbl0); }
             }
+            x64_align_entry(a);
             x64_bind(a, fast_lbl);
         } else {
             // Thin stack-to-register trampoline at fn_lbl for exports, tables, and cold stubs.
@@ -3597,6 +3599,7 @@ fn x64_compile_func(
             if a.exceptions { x64_xor_rr(a, false, R11, R11); }
             x64_ret(a);
             if tr_outline { x64_splice_to_cold(a, fn_lbl, tr_c0, tr_fx0, tr_lbl0); }
+            x64_align_entry(a);
             x64_bind(a, fast_lbl);
         }
     }
@@ -4561,7 +4564,7 @@ fn x64_merge_parallel_chunks(
         let ro_len = binary::u32le(chunk, 53) as i64;
         let nfixups = binary::u32le(chunk, 57) as i64;
 
-        if !a.small && !a.baseline { x64_align16(a); }
+        x64_align_entry(a);
         while (a.rodata.len & 15) != 0 { a.rodata.push(0); }
         let code_base = a.code.len;
         let ro_base = a.rodata.len;

@@ -3677,6 +3677,28 @@ def check_single_target_table(aot: str, conf: str, tmp: Path) -> None:
         run([str(tmp / "single-target")])
 
 
+def check_entries_start_aligned(aot: str, conf: str, tmp: Path) -> None:
+    # A helper that fits in 32 bytes must not spread over two cache lines. These call themselves, so that none is inlined.
+    helpers = "".join(f"""
+      (func $h{i} (param $v i64) (param $n i64) (result i64)
+        (if (result i64) (i64.eqz (local.get $n))
+          (then (local.get $v))
+          (else (call $h{i} (i64.rotl (local.get $v) (i64.const {i + 1})) (i64.shr_u (local.get $n) (i64.const 1))))))""" for i in range(9))
+    calls = "".join(f"(local.set $x (call $h{i} (local.get $x) (local.get $k)))" for i in range(9))
+    wasm = encode(conf, tmp, "aligned-entries", f"""(module {helpers}
+      (func (export "_start") (local $x i64) (local $k i64)
+        (loop $l {calls}
+          (br_if $l (i64.lt_u (local.tee $k (i64.add (local.get $k) (i64.const 1))) (i64.const 100))))
+        (if (i64.ne (local.get $x) (i64.const 0)) (then unreachable))))""")
+    exe = tmp / "aligned-entries"
+    run([aot, str(wasm), "--function-map", "-o", str(exe)])
+    run([str(exe)])
+    for line in Path(f"{exe}.map").read_text().splitlines():
+        address, function = line.split()[:2]
+        if int(function) < 9 and int(address, 16) % 32 != 0:
+            raise AssertionError(f"function {function} starts at 0x{address}")
+
+
 def main() -> int:
     build_dir = ROOT / "build"
     if len(sys.argv) > 1:
@@ -3707,6 +3729,7 @@ def main() -> int:
         check_loop_pins(aot, conf, tmp)
         check_half_vector_loads(aot, conf, tmp)
         check_single_target_table(aot, conf, tmp)
+        check_entries_start_aligned(aot, conf, tmp)
         check_simd_constants(aot, conf, tmp)
         check_simd_trunc_sat(aot, conf, tmp)
         check_scalar_fp_and_sse2_fill(aot, conf, tmp)

@@ -35,7 +35,7 @@ let MACOS_SUPPORT = embed_file("process_macos.wasm");
 let NUMBER_SUPPORT = embed_file("numbers.wasm");
 let AOT_ID = embed_file("aot.id");
 
-let WTIME_AOT_VERSION: const u8[:] = "0.18.52-goose";
+let WTIME_AOT_VERSION: const u8[:] = "0.18.53-goose";
 
 fn fail_aot(code: i32, msg: const u8[:]) {
     var out: u8[>..] = [];
