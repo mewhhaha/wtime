@@ -290,8 +290,6 @@ fn x64_scan_library_leaves(a: X64Asm&, raw: const u8[:], feats: const wtype::Fea
 // joined in module order, so neither the number of lanes nor their speed changes the output.
 const X64_PIECES: i64 = 64;
 const X64_PIECE_COST: i64 = 8192;
-const X64_LANES: i64 = 16;
-const X64_PIECE_HEADER: i64 = 68;
 
 fn x64_piece_count(m: const wdec::Module&, live: const u8[:], canon: const i32[:], graphs: bool) -> i64 {
     var total: i64 = 0;
@@ -768,7 +766,29 @@ fn x64_aot_piece(piece: i64, raw: const u8[:], meta: const u8[:], tag: i64, m: w
     return true;
 }
 
-fn x64_parse_jobs(s: const u8[:]) -> i64 {
+// Compiles pieces with the other lanes until none is left. Linking an executable calls this after the support code,
+// which the main thread compiles while the others have already started.
+fn x64_finish_pieces(m: const wdec::Module&, given: X64ParallelBlobs&?) -> bool {
+    let blobs = given;
+    if !blobs { return true; }
+    if !blobs.waiting { return blobs.ok; }
+    blobs.waiting = false;
+    blobs.ok = x64_aot_lane(blobs.handle, m.bytes, blobs.tag, blobs.data, blobs.ends);
+    if blobs.workers.len > 0 && !wtype::join_blob_workers(blobs.workers) { blobs.ok = false; }
+    blobs.workers.clear();
+    return blobs.ok;
+}
+
+fn x64_close_pieces(blobs: X64ParallelBlobs&) {
+    if blobs.workers.len > 0 { let _ = wtype::join_blob_workers(blobs.workers); }
+    if blobs.handle > 0 { let _ = wtype::blob_close(blobs.handle); }
+    var none: u64[0] = [];
+    if blobs.queue > 0 { let _ = wtype::map_close(none[..], blobs.queue); }
+}
+
+fn compile_x64_elf_parallel(m: const wdec::Module&, guards: bool, support: const u8[:], process_lib: const u8[:], blobs: X64ParallelBlobs&, out: u8[>..]&, isa: i32, library: bool, small: bool = false, compress: bool = false, typed_callbacks: bool = false, baseline: bool = false) -> wtype::Error {
+    compile_x64_with_linker(m,library,guards,support,process_lib,null,out,"","",false,false,small,&blobs,[],isa,null,false,[],null,compress,typed_callbacks,baseline,x64_finish_pieces,x64_no_import)
+}fn x64_parse_jobs(s: const u8[:]) -> i64 {
     var i: i64 = 0;
     if s.len > 0 && s[0] == '+' { i = 1; }
     var v: i64 = 0;
@@ -994,7 +1014,7 @@ fn try_compile_x64_parallel(
     // So does an executable without an entry, which cannot be linked.
     var entry = m_out.has_start;
     for ex in m_out.exports { if ex.kind == wtype::ExternalKind.Func && wdec::mod_slice(m_out, ex.name) == "_start" { entry = true; } }
-    if (options.cdylib || !entry) && !x64_finish_pieces(m_out, blobs) { return false, wtype::err_ok(); }
+    if (options.cdylib || !entry) && !x64_finish_pieces(m_out, &blobs) { return false, wtype::err_ok(); }
 
     // Run standard native module/export/entry admission checks.
     check_native_module(options, m_out);
@@ -1013,7 +1033,7 @@ fn try_compile_x64_parallel(
     if !options.cdylib { check_entry(options, m_out); }
 
     let ce = compile_x64_elf_parallel(m_out, guards, support, process_lib, blobs, out, isa, options.cdylib, options.small, options.compress, options.typed_callbacks, baseline);
-    if !x64_finish_pieces(m_out, blobs) { out.clear(); return false, wtype::err_ok(); }
+    if !x64_finish_pieces(m_out, &blobs) { out.clear(); return false, wtype::err_ok(); }
     m_out.bytes.resize(raw.len, 0);
 
     // The module-wide budgets cover all pieces.

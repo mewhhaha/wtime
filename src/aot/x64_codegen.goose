@@ -4504,14 +4504,15 @@ fn x64_link_support(a: X64Asm&, bytes: const u8[:], traps: X64Traps, exit_lbl: i
     return wtype::err_ok();
 }
 
+fn x64_no_import(a: X64Asm&, m: const wdec::Module&, imp: wdec::ImportRec, trap: i64, init: i64, functions: const i64[:]) -> i64 { return -1; }
+fn x64_no_pieces(m: const wdec::Module&, blobs: X64ParallelBlobs&?) -> bool { return true; }
+
 fn compile_x64_elf(m: const wdec::Module&, cdylib: bool, guards: bool, support: const u8[:], process_lib: const u8[:], pgo: Pgo&?, out: u8[>..]&, spectre: bool = false, debug_info: bool = false, small: bool = false, pre_hr: const u64[:] = [], isa: i32 = 2,
     session: StoreSession&? = null, direct_exports: bool = false, compress: bool = false, typed_callbacks: bool = false, baseline: bool = false) -> wtype::Error {
-    compile_x64_with_linker(m,cdylib,guards,support,process_lib,pgo,out,"","",spectre,debug_info,small,null,pre_hr,isa,session,direct_exports,[],null,compress,typed_callbacks,baseline) { asm, module, imp, trap, init, functions => -1 as i64 }
+    compile_x64_with_linker(m,cdylib,guards,support,process_lib,pgo,out,"","",spectre,debug_info,small,null,pre_hr,isa,session,direct_exports,[],null,compress,typed_callbacks,baseline,x64_no_pieces,x64_no_import)
 }
 
-fn compile_x64_elf_parallel(m: const wdec::Module&, guards: bool, support: const u8[:], process_lib: const u8[:], blobs: X64ParallelBlobs&, out: u8[>..]&, isa: i32, library: bool, small: bool = false, compress: bool = false, typed_callbacks: bool = false, baseline: bool = false) -> wtype::Error {
-    compile_x64_with_linker(m,library,guards,support,process_lib,null,out,"","",false,false,small,&blobs,[],isa,null,false,[],null,compress,typed_callbacks,baseline) { asm, module, imp, trap, init, functions => -1 as i64 }
-}
+
 
 fn x64_merge_parallel_chunks(
     a: X64Asm&,
@@ -5184,7 +5185,6 @@ fn compile_x64_emit_all(
         if inc.lane != 0 { return wtype::err_ok(); }
         a.first_local_label = 0;
     } else if pb {
-        if !x64_finish_pieces(m, pb) { return wtype::err_new(wtype::ErrorKind.Validation, "compile sequentially"); }
         if !x64_merge_parallel_chunks(a, m, func_lbls, traps, dispatch, pb, stack_trap, grow_guards) {
             return wtype::err_new(wtype::ErrorKind.Validation, "compile sequentially");
         }
@@ -5783,7 +5783,8 @@ fn compile_x64_after_imports(
 
 // The build-only embedding linker supplies its own import resolver.
 // Public wtime-aot never links native C pointer operations.
-fn compile_x64_with_linker<Bind>(m: const wdec::Module&, cdylib: bool, guards: bool,
+// Bind gives the code of an import. Finish compiles the function bodies if there are `pblobs`, after the support code.
+fn compile_x64_with_linker<Finish,Bind>(m: const wdec::Module&, cdylib: bool, guards: bool,
     support: const u8[:], process_lib: const u8[:], pgo: Pgo&?, out: u8[>..]&,
     direct_name: const u8[:], direct_code: const u8[:], spectre: bool, debug_info: bool = false, small: bool = false,
     pblobs: X64ParallelBlobs&? = null, pre_hr: const u64[:] = [], isa: i32 = 2,
@@ -5816,14 +5817,14 @@ fn compile_x64_with_linker<Bind>(m: const wdec::Module&, cdylib: bool, guards: b
             fast_lbls[i] = x64_new_label(a);
         }
         return compile_x64_with_labels(a, m, cdylib, guards, support, process_lib, pgo, out, direct_name, direct_code,
-            spectre, debug_info, small, embedding, library, needs_sup, fast_lbls[..total_funcs], pblobs, session, Bind);
+            spectre, debug_info, small, embedding, library, needs_sup, fast_lbls[..total_funcs], pblobs, session, [], Finish, Bind);
     }
     var func_lbls: i64[>..] = [];
     for _ in 0..total_funcs {
         func_lbls.push(x64_new_label(a));
     }
     return compile_x64_with_labels(a, m, cdylib, guards, support, process_lib, pgo, out, direct_name, direct_code,
-        spectre, debug_info, small, embedding, library, needs_sup, func_lbls, pblobs, session, Bind);
+        spectre, debug_info, small, embedding, library, needs_sup, func_lbls, pblobs, session, [], Finish, Bind);
 }
 
 fn x64_view_worker_index(m: const wdec::Module&, cdylib: bool, guards: bool, process_lib: const u8[:]) -> i64 {
@@ -5842,25 +5843,7 @@ fn x64_view_worker_index(m: const wdec::Module&, cdylib: bool, guards: bool, pro
     return -1;
 }
 
-// Compiles pieces with the other lanes until none is left. Linking an executable calls this when it needs the code, so that
-// the main thread compiles support code while the others have already started.
-fn x64_finish_pieces(m: const wdec::Module&, blobs: X64ParallelBlobs&) -> bool {
-    if !blobs.waiting { return blobs.ok; }
-    blobs.waiting = false;
-    blobs.ok = x64_aot_lane(blobs.handle, m.bytes, blobs.tag, blobs.data, blobs.ends);
-    if blobs.workers.len > 0 && !wtype::join_blob_workers(blobs.workers) { blobs.ok = false; }
-    blobs.workers.clear();
-    return blobs.ok;
-}
-
-fn x64_close_pieces(blobs: X64ParallelBlobs&) {
-    if blobs.workers.len > 0 { let _ = wtype::join_blob_workers(blobs.workers); }
-    if blobs.handle > 0 { let _ = wtype::blob_close(blobs.handle); }
-    var none: u64[0] = [];
-    if blobs.queue > 0 { let _ = wtype::map_close(none[..], blobs.queue); }
-}
-
-fn compile_x64_with_labels<Bind>(
+fn compile_x64_with_labels<Finish,Bind>(
     a: X64Asm&, m: const wdec::Module&, cdylib: bool, guards: bool,
     support: const u8[:], process_lib: const u8[:], pgo: Pgo&?, out: u8[>..]&,
     direct_name: const u8[:], direct_code: const u8[:], spectre: bool, debug_info: bool, small: bool,
@@ -5936,6 +5919,7 @@ fn compile_x64_with_labels<Bind>(
             }
         }
             // After support libraries are not needed, compile_x64_after_imports directly.
+        if !Finish(m, pblobs) { return wtype::err_new(wtype::ErrorKind.Validation, "compile sequentially"); }
         return compile_x64_after_imports(a, m, cdylib, guards, embedding, library, pgo, out, direct_name, direct_code,
             spectre, debug_info, small, func_lbls, entry_lbl, worker, thread, exit_lbl, landing, stack_trap,
             too_large, limit_trap, trap_lbl, traps, allocation, library_init, false, false, false, false, [], pblobs, session);
@@ -6033,6 +6017,7 @@ fn compile_x64_with_labels<Bind>(
     }
 
     let direct_goose = store_host && has_blob && !has_preopen;
+    if !Finish(m, pblobs) { return wtype::err_new(wtype::ErrorKind.Validation, "compile sequentially"); }
     return compile_x64_after_imports(a, m, cdylib, guards, embedding, library, pgo, out, direct_name, direct_code,
         spectre, debug_info, small, func_lbls, entry_lbl, worker, thread, exit_lbl, landing, stack_trap,
         too_large, limit_trap, trap_lbl, traps, allocation, library_init, sparse_host, direct_cli, store_host, direct_goose, roles, pblobs, session);

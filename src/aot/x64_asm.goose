@@ -58,6 +58,9 @@ struct X64Fixup {
     kind: u8 = 0,       // 0 = rel32 code label, 1 = imm64 rodata, 2 = rip-rel32 rodata, 3 = rip-rel32 bss, 4 = inline table, 5 = Store table
 }
 
+const X64_LANES: i64 = 16;
+const X64_PIECE_HEADER: i64 = 68;
+
 // What the lanes of try_compile_x64_parallel share. Each piece ends up in its own slot of `handle`, or in `data` if there
 // is one lane.
 root struct X64ParallelBlobs {
