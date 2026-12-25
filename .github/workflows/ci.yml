@@ -13,10 +13,10 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  RELEASE_TAG: v0.18.53
-  GOOSEW_VERSION: v2026.6-25
-  GOOSEW_SHA256: ba5cd0b5590651c7c8708f4aad5e3de1ab466642d9e9b05a7cb65f87812c4d77
-  PREV_WTIME_VERSION: v0.18.52
+  RELEASE_TAG: v0.18.54
+  GOOSEW_VERSION: v2026.6-27
+  GOOSEW_SHA256: 12d86008caa5f8c1c936a0f1a5feab4066ccffeb419be3ceca2b97ef97dad640
+  PREV_WTIME_VERSION: v0.18.53
 
 jobs:
   # Start cross-compilers and their shared fixtures before filling all
@@ -40,7 +40,7 @@ jobs:
           archive="$RUNNER_TEMP/$tool.tar.gz"
           curl -fsSL --retry 4 --retry-max-time 240 -o "$archive" \
             "https://github.com/mewhhaha/wtime/releases/download/${PREV_WTIME_VERSION}/$tool-${PREV_WTIME_VERSION}-x86_64-unknown-linux-gnu.tar.gz"
-          echo "6c2a5669b9160bdf1ce2d47b8738cf2a0e42525a3524289a272e729ba62fcd28  $archive" | sha256sum --check
+          echo "843e96faff1f481a9513af1bda4ea819085a739702e15426442db4d7b966ae02  $archive" | sha256sum --check
           tar -xzf "$archive" -C "$HOME/.local/opt/prev-wtime" "$tool"
           chmod +x "$HOME/.local/opt/goose-to-wasm/bin/goosew" "$HOME/.local/opt/prev-wtime/wtime-aot"
           echo "WTIME_AOT_BIN=$HOME/.local/opt/prev-wtime/wtime-aot" >> "$GITHUB_ENV"
