@@ -2,6 +2,16 @@
 
 All notable changes to `wtime` are documented in this file.
 
+## [Unreleased]
+
+### Added
+
+- x64 programs: `wt_stat_all` asks for the identities of many files at once with
+  up to four threads. 10,000 files take 9 ms instead of 28.
+- x64 programs: `wt_snapshot_light` writes an image that starts without huge
+  pages. With `--huge-pages`, an image with 300 MB of memory starts in 1.5 ms
+  instead of 19.
+
 ## [0.18.53] - 2026-12-25
 
 ### Changed
