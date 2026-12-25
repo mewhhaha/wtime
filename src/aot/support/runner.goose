@@ -1722,6 +1722,7 @@ export fn wt_view_join(control: i64) -> i64 {
         let rc = view_futex(control,0,tid,timeout);
         if rc < 0 && rc != -4 && rc != -11 && rc != -110 { host_fail(); }
     }
+    view_fence(); // the thread's stores come before its cleared word
     let result = buffer_get(control+8);
     if buffer_get(control+48) != 0 { let _ = free_buffer(buffer_get(control+48),buffer_get(control+56)); }
     if buffer_get(control+64) != 0 { let _ = free_buffer(buffer_get(control+64),buffer_get(control+72)); }
