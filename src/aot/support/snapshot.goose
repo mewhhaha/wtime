@@ -17,6 +17,8 @@ extern fn store_protect(addr: i64, size: i64, prot: i64) -> i64;
 extern fn sys_sendfile(to: i64, from: i64, offset: i64, size: i64) -> i64;
 extern fn write_buffer(fd: i64, buf: i64, size: i64) -> i64;
 extern fn sys_pwrite(fd: i64, data: const u8[:], offset: i64) -> i64;
+extern fn huge_pages() -> i64; // whether the program was built with --huge-pages
+extern fn stat_names(table: i64, helpers: i64);
 extern fn sys_preadv(fd: i64, vectors: i64[2048]&, count: i64, offset: i64) -> i64;
 extern fn sys_lseek(fd: i64, offset: i64, whence: i64) -> i64;
 extern fn sys_madvise(addr: i64, size: i64, advice: i64) -> i64;
@@ -141,7 +143,7 @@ fn write_buffers(fd: i64, start: i64, size: i64) -> bool {
     return true;
 }
 
-fn write_image(fd: i64, table: i64, capacity: i64) -> bool {
+fn write_image(fd: i64, table: i64, capacity: i64, light: bool) -> bool {
     let size = guest_size();
     let globals = guest_globals_size();
     let runs = table + IMAGE_WORDS * 8 + globals;
@@ -224,13 +226,20 @@ fn write_image(fd: i64, table: i64, capacity: i64) -> bool {
         words[i] = (start >> ((i * 8) as u32)) as u8;
         words[i + 8] = (header >> ((i * 8) as u32)) as u8;
     }
-    return sys_pwrite(fd, words, slot - 0x400000) == 16;
+    let kind: u8[1] = [if light { 1 } else { 0 }];
+    return sys_pwrite(fd, kind, slot + 24 - 0x400000) == 1 && sys_pwrite(fd, words, slot - 0x400000) == 16;
 }
 
 // Writes an executable that starts from the current memory and globals by
 // calling the wt_resume export. Returns 1, or 0 if the file could not be written.
 // An older file of that name stays until the new one is complete.
-export fn wt_snapshot(ptr: i64, len: i64) -> i32 {
+export fn wt_snapshot(ptr: i64, len: i64) -> i32 { return snapshot(ptr, len, false); }
+
+// The same for an executable that does little and should start fast. It leaves
+// out the huge pages of --huge-pages, which take time to fill.
+export fn wt_snapshot_light(ptr: i64, len: i64) -> i32 { return snapshot(ptr, len, true); }
+
+fn snapshot(ptr: i64, len: i64, light: bool) -> i32 {
     guest_check(ptr, len);
     var name: u8[256] = [0; 256];
     var tmp: u8[256] = [0; 256];
@@ -243,7 +252,7 @@ export fn wt_snapshot(ptr: i64, len: i64) -> i32 {
     let table = alloc_buffer(capacity);
     var ok = table > 0;
     if ok {
-        ok = write_image(fd, table, capacity);
+        ok = write_image(fd, table, capacity, light);
         let _ = free_buffer(table, capacity);
     }
     if sys_close(fd) != 0 { ok = false; }
@@ -275,6 +284,8 @@ export fn snapshot_restore() {
     for i in globals / 8 { buffer_set(values + i * 8, buffer_get(table + IMAGE_WORDS * 8 + i * 8)); }
     let runs = table + IMAGE_WORDS * 8 + globals;
     var offset = start + header;
+    // Reading a few pages into each region must not fill a huge page for each.
+    let _ = sys_madvise(base, size, 15); // MADV_NOHUGEPAGE
     if small > 0 {
         var vectors: i64[2048] = [0; 2048];
         var at: i64 = 0;
@@ -298,6 +309,7 @@ export fn snapshot_restore() {
         if sys_map(addr, bytes, 3, 0x12, fd, offset) != addr { host_fail(); } // MAP_PRIVATE | MAP_FIXED
         offset += bytes;
     }
+    if buffer_get(slot + 24) == 0 && huge_pages() != 0 { let _ = sys_madvise(base, size, 14); }
     let _ = free_buffer(table, header);
     let _ = sys_close(fd);
 }
@@ -724,5 +736,47 @@ export fn wt_stat(ptr: i64, len: i64, out: i64) -> i32 {
     var bytes: u8[48] = [0; 48];
     for i in 48 { bytes[i] = (fields[i / 8] >> (((i % 8) * 8) as u32)) as u8; }
     guest_store(out, bytes);
+    return 1;
+}
+
+// The same for count names at once, which several threads ask the kernel for.
+// names has absolute paths, each with a zero byte after it, and starts the place
+// of the second character of each. The fields of a path that names nothing are
+// zero. Returns 0 without an answer when not the whole file system is granted.
+export fn wt_stat_all(ptr: i64, len: i64, starts: i64, count: i64, out: i64) -> i32 {
+    guest_check(ptr, len);
+    if len < 1 || count < 0 || count > 1 << 24 || root_grant() < 0 { return 0; }
+    guest_check(starts, count * 8);
+    guest_check(out, count * 48);
+    let base = store_address(ptr);
+    if buffer_byte(base + len - 1) != 0 { return 0; }
+    let size = (72 + count * 152 + PAGE - 1) & -PAGE;
+    let table = alloc_buffer(size); // cleared
+    if table <= 0 { return 0; }
+    let names = table + 72;
+    let stats = names + count * 8;
+    for i in count {
+        let start = buffer_get(store_address(starts) + i * 8);
+        if start < 1 || start >= len || buffer_byte(base + start - 1) != '/' { let _ = free_buffer(table, size); return 0; }
+        buffer_set(names + i * 8, base + start);
+    }
+    buffer_set(table + 8, count);
+    buffer_set(table + 16, root_grant());
+    buffer_set(table + 32, names);
+    buffer_set(table + 40, stats);
+    buffer_set(table + 56, -1);
+    stat_names(table, if count < 768 { count / 256 } else { 3 });
+    for i in count {
+        let stat = stats + i * 144;
+        let to = store_address(out) + i * 48;
+        let ok = buffer_get(stat + 136) == 0;
+        buffer_set(to, if ok { buffer_get(stat + 24) & 0xffffffff } else { 0 });
+        buffer_set(to + 8, if ok { buffer_get(stat + 48) } else { 0 });
+        buffer_set(to + 16, if ok { buffer_get(stat + 88) * 1000000000 + buffer_get(stat + 96) } else { 0 });
+        buffer_set(to + 24, if ok { buffer_get(stat + 104) * 1000000000 + buffer_get(stat + 112) } else { 0 });
+        buffer_set(to + 32, if ok { buffer_get(stat + 8) } else { 0 });
+        buffer_set(to + 40, if ok { buffer_get(stat) } else { 0 });
+    }
+    let _ = free_buffer(table, size);
     return 1;
 }

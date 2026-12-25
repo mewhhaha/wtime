@@ -142,7 +142,7 @@ Because standalone `--backend x64` and `--backend aarch64` ELFs have zero `libc`
 
 *(Add `clock_gettime` (`228` on x86-64 / `113` on AArch64) if clocks or `--timing-json` are enabled. Add `openat`, `openat2`, `close`, `fstat`, `getcwd`, `readlinkat` only when `--allow-files` or `--timing-json` is granted.)*
 
-*(On x86-64, `--allow-fork` also needs `socketpair` (53), `clone` (56), `wait4` (61), `getpid` (39), `getppid` (110), `prctl` (157) and `dup3` (292). An executable written by `wt_snapshot` needs `open`/`openat`, `close` and `preadv` (295) at startup without any grant, to read its own file. Writing one needs `sendfile` (40), `lseek` (8) and `pwrite64` (18).)*
+*(On x86-64, `--allow-fork` also needs `socketpair` (53), `clone` (56), `wait4` (61), `getpid` (39), `getppid` (110), `prctl` (157) and `dup3` (292). An executable written by `wt_snapshot` needs `open`/`openat`, `close` and `preadv` (295) at startup without any grant, to read its own file. Writing one needs `sendfile` (40), `lseek` (8) and `pwrite64` (18). `wt_stat_all` needs `newfstatat` (262), `clone` (56), `futex` (202), `rt_sigprocmask` (14) and `exit` (60). It only answers with `--allow-files /`. Its threads run fixed code of the runtime, never the program's, and end before the call returns.)*
 
 ### In-Process `Cdylib` (`.so`) Runtime Syscalls
 | Architecture | Required Syscalls |

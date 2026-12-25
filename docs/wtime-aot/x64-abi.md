@@ -389,6 +389,11 @@ file of that name stays until the new one is complete.
   that are not zero. At startup short runs of pages are read, and longer runs
   are mapped privately. Those pages load on first use, and a write changes
   only that process.
+- `wt_snapshot_light(path) -> i32` does the same for a program that should start
+  fast and does little after that, such as one that mostly checks whether its
+  image still fits. With `--huge-pages` a normal image gets huge pages for its
+  code and memory, and each first touch then fills 2 MiB. A light image does
+  without. For a program with 300 MB of memory that took 1.5 ms instead of 19 ms.
 - Stack contents, tables, open files, output that was not flushed, arguments
   and grants are not part of the image. The new executable reads its own
   arguments and flags. Flush the output before the call.
@@ -451,6 +456,15 @@ on in the lower half or takes one too. An element has the same index in every pr
 `wt_stat(path, out) -> i32` stores six `i64` values for a path below a file
 grant: mode, size, modification time and change time in nanoseconds, inode
 and device. It returns 0 for a path that cannot be opened.
+
+`wt_stat_all(names, length, starts, count, out) -> i32` does this for many
+absolute paths at once. `names` holds the paths, each with a zero byte after it,
+and `length` is the size of them all. `starts` holds one `i64` per path, the
+offset of its second character. `out` gets six `i64` values per path in the same
+order, which are all zero for a path that cannot be opened. Up to three more
+threads ask the kernel while the call runs. The result is 1, or 0 without an
+answer when the program may not read the whole file system
+(`--allow-files /`) or a path is not absolute.
 
 [check_aot_snapshot.py](../../scripts/check_aot_snapshot.py) covers these
 imports.

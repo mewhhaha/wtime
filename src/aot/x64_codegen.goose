@@ -4130,6 +4130,13 @@ fn x64_huge_text(a: X64Asm&) {
     if end <= start { return; }
     let len = end - start;
     let done = x64_new_label(a);
+    if a.snapshot_slot >= 0 {
+        // A light image does too little for it.
+        x64_lea_rip(a, RAX, 2, a.snapshot_slot + 24);
+        x64_mov_rm(a, true, RAX, RAX, 0);
+        x64_test_rr(a, true, RAX, RAX);
+        x64_jcc(a, CC_NE, done);
+    }
     x64_mov_ri32(a, RAX, 9); // SYS_mmap
     x64_xor_rr(a, false, RDI, RDI);
     x64_mov_ri64(a, RSI, len + page);
@@ -4240,7 +4247,7 @@ fn x64_install_guard_sigsegv(a: X64Asm&, bounds_trap: i64, guard_window: u64 = 0
 fn x64_plan_snapshot(a: X64Asm&, m: const wdec::Module&, profiling: bool) -> wtype::Error {
     var used = false;
     for imp in m.imports {
-        if wdec::mod_slice(m, imp.module_span) == "env" && wdec::mod_slice(m, imp.name_span) == "wt_snapshot" { used = true; }
+        if wdec::mod_slice(m, imp.module_span) == "env" && (wdec::mod_slice(m, imp.name_span) == "wt_snapshot" || wdec::mod_slice(m, imp.name_span) == "wt_snapshot_light") { used = true; }
     }
     if !used { return wtype::err_ok(); }
     var meta: i64 = -1;

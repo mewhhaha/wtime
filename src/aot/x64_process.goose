@@ -26,7 +26,7 @@ fn saved_globals(a: X64Asm&, r: u8) {
 
 // Imports that only the Linux x64 standalone target implements.
 fn x64_only_import(name: const u8[:]) -> bool {
-    return name == "wt_snapshot" || name == "wt_stat" || name == "gs_os_is_terminal" ||
+    return name == "wt_snapshot" || name == "wt_snapshot_light" || name == "wt_stat" || name == "wt_stat_all" || name == "gs_os_is_terminal" ||
         name == "wt_fork" || name == "wt_fork_send" || name == "wt_fork_receive" || name == "wt_fork_wait" ||
         name == "wt_fork_detach" || name == "wt_fork_poll" || name == "wt_lanes_open" || name == "wt_lanes_enter" || name == "wt_lanes_save" ||
         name == "wt_lanes_close" || name == "wt_lanes_settle" || name == "wt_memory_share" || name == "wt_word_cas";
@@ -518,6 +518,104 @@ fn process_signal_address(a: X64Asm&) {
     x64_ud2(a);
 }
 
+// One worker of stat_names. R8 holds the table; nothing here uses the stack.
+fn stat_loop(a: X64Asm&) {
+    let next = x64_new_label(a);
+    let done = x64_new_label(a);
+    x64_bind(a, next);
+    x64_mov_ri32(a, RAX, 1);
+    a.code.append([0xf0,0x49,0x0f,0xc1,0x00]); // lock xadd [r8],rax
+    x64_mov_rm(a, true, RCX, R8, 8);
+    x64_cmp_rr(a, true, RAX, RCX);
+    x64_jcc(a, CC_AE, done);
+    x64_mov_rm(a, true, RDI, R8, 16);
+    x64_mov_rm(a, true, RSI, R8, 32);
+    a.code.append([0x48,0x8b,0x34,0xc6]); // mov rsi,[rsi+rax*8]
+    a.code.append([0x48,0x69,0xd0,0x90,0,0,0]); // imul rdx,rax,144
+    x64_mov_rm(a, true, RCX, R8, 40);
+    x64_add_rr(a, true, RDX, RCX);
+    x64_xor_rr(a, false, R10, R10);
+    x64_mov_ri32(a, RAX, 262); // newfstatat
+    x64_syscall(a);
+    x64_mov_mr(a, true, RDX, 136, RAX); // a spare word of struct stat
+    x64_jmp(a, next);
+    x64_bind(a, done);
+}
+
+// Blocks the signals whose mask is at one place of the table and saves those
+// that were blocked before at another.
+fn stat_signals(a: X64Asm&, mask: i32, before: i32) {
+    x64_mov_ri32(a, RDI, 2); // SIG_SETMASK
+    x64_lea_disp(a, RSI, R8, mask);
+    x64_lea_disp(a, RDX, R8, before);
+    x64_mov_ri32(a, R10, 8);
+    x64_mov_ri32(a, RAX, 14); // rt_sigprocmask
+    x64_syscall(a);
+}
+
+// stat_names(table, helpers): asks for many files from several threads. The
+// table is { next index, count, directory, helpers done, names, struct stats,
+// helpers started, all signals, signal mask }. The threads end before this returns and leave alone the
+// stack, which they share.
+fn stat_names(a: X64Asm&) {
+    let spawn = x64_new_label(a);
+    let spawned = x64_new_label(a);
+    let child = x64_new_label(a);
+    let wait = x64_new_label(a);
+    let joined = x64_new_label(a);
+    x64_mov_rm(a, true, R8, RSP, 16);
+    x64_mov_rm(a, true, R9, RSP, 8);
+    // A handler that runs in a helper would write to the shared stack.
+    stat_signals(a, 56, 64);
+    x64_bind(a, spawn);
+    x64_mov_rm(a, true, RAX, R8, 48);
+    x64_cmp_rr(a, true, RAX, R9);
+    x64_jcc(a, CC_AE, spawned);
+    x64_mov_ri32(a, RDI, 0x50f00); // CLONE_VM | FS | FILES | SIGHAND | THREAD | SYSVSEM
+    x64_xor_rr(a, false, RSI, RSI);
+    x64_xor_rr(a, false, RDX, RDX);
+    x64_xor_rr(a, false, R10, R10);
+    x64_mov_ri32(a, RAX, 56);
+    x64_syscall(a);
+    x64_test_rr(a, true, RAX, RAX);
+    x64_jcc(a, CC_E, child);
+    x64_jcc(a, CC_L, spawned);
+    x64_mov_rm(a, true, RAX, R8, 48);
+    x64_add_ri(a, true, RAX, 1);
+    x64_mov_mr(a, true, R8, 48, RAX);
+    x64_jmp(a, spawn);
+
+    x64_bind(a, child);
+    stat_loop(a);
+    x64_mov_ri32(a, RAX, 1);
+    a.code.append([0xf0,0x49,0x0f,0xc1,0x40,0x18]); // lock xadd [r8+24],rax
+    x64_lea_disp(a, RDI, R8, 24);
+    x64_mov_ri32(a, RSI, 129); // FUTEX_WAKE | FUTEX_PRIVATE_FLAG
+    x64_mov_ri32(a, RDX, 1);
+    x64_mov_ri32(a, RAX, 202);
+    x64_syscall(a);
+    x64_xor_rr(a, false, RDI, RDI);
+    x64_mov_ri32(a, RAX, 60);
+    x64_syscall(a);
+
+    x64_bind(a, spawned);
+    stat_signals(a, 64, 56);
+    stat_loop(a);
+    x64_bind(a, wait);
+    x64_mov_rm(a, true, RDX, R8, 24);
+    x64_mov_rm(a, true, RAX, R8, 48);
+    x64_cmp_rr(a, true, RAX, RDX);
+    x64_jcc(a, CC_E, joined);
+    x64_lea_disp(a, RDI, R8, 24);
+    x64_mov_ri32(a, RSI, 128); // FUTEX_WAIT | FUTEX_PRIVATE_FLAG
+    x64_xor_rr(a, false, R10, R10);
+    x64_mov_ri32(a, RAX, 202);
+    x64_syscall(a);
+    x64_jmp(a, wait);
+    x64_bind(a, joined);
+    host_return(a, 2, false);
+}
+
 // Bindings of support/snapshot.goose.
 fn snapshot_primitive(a: X64Asm&, name: const u8[:], standalone: bool) -> bool {
     if name == "guest_size" || name == "guest_globals" {
@@ -537,6 +635,9 @@ fn snapshot_primitive(a: X64Asm&, name: const u8[:], standalone: bool) -> bool {
     } else if name == "guest_globals_size" {
         x64_lea_rip(a, RAX, 2, a.snapshot_slot + 16);
         x64_mov_rm(a, true, RAX, RAX, 0);
+        host_return(a, 0, true);
+    } else if name == "huge_pages" {
+        x64_mov_ri32(a, RAX, if x64_huge_pages { 1 } else { 0 });
         host_return(a, 0, true);
     } else if name == "snapshot_slot" {
         x64_lea_rip(a, RAX, 2, a.snapshot_slot);
@@ -566,6 +667,7 @@ fn snapshot_primitive(a: X64Asm&, name: const u8[:], standalone: bool) -> bool {
         x64_syscall(a);
         host_return(a, 3, true);
     }
+    else if name == "stat_names" { stat_names(a); }
     else if name == "sys_map" { process_syscall(a, 9, 6, 0); }
     else if name == "sys_sendfile" { process_syscall(a, 40, 4, 0); }
     else if name == "sys_madvise" { process_syscall(a, 28, 3, 0); }

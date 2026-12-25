@@ -110,6 +110,62 @@ def main():
             check(run(image, "--allow-files", tmp), memory + ["1", *fields, "-1"])
             check(run(image, "--allow-files", tmp, "--allow-fork"), memory + ["1", *fields, *forked])
 
+        # A light image, and many files at once: the input, nothing and a directory in turn. Without all files granted there
+        # is no answer, nor for a name that is not absolute or a list without an end.
+        names = [str(tmp / "input"), str(tmp / "nothing"), str(tmp)]
+        for count in 0, 3, 3000:
+            listed = b"".join(names[i % 3].encode() + b"\0" for i in range(count)) or b"\0"
+            starts, at = [], 1
+            for i in range(count):
+                starts.append(at)
+                at += len(names[i % 3]) + 1
+            escape = lambda data: "".join(f"\\{byte:02x}" for byte in data)
+            table = escape(b"".join(start.to_bytes(8, "little") for start in starts))
+            wat.write_text(f"""(module
+              (import "env" "wt_snapshot_light" (func $snapshot (param i64 i64) (result i32)))
+              (import "env" "wt_stat_all" (func $stat (param i64 i64 i64 i64 i64) (result i32)))
+              (import "goose" "print_i64" (func $digits (param i64)))
+              (import "goose" "write" (func $write (param i64 i64)))
+              (memory i64 100)
+              (data (i64.const 16) "image\\0a")
+              (data (i64.const 65536) "{escape(listed)}")
+              (data (i64.const 3000000) "{table}")
+              (func $print (param i64) local.get 0 call $digits i64.const 21 i64.const 1 call $write)
+              (func (export "_start") i64.const 16 i64.const 5 call $snapshot i64.extend_i32_u call $print)
+              (func (export "wt_resume") (local $i i64) (local $same i64)
+                i64.const 65536 i64.const {len(listed)} i64.const 3000000 i64.const {count} i64.const 4000000 call $stat i64.extend_i32_u call $print
+                loop $field
+                  local.get $i i64.const {min(count, 3) * 6} i64.lt_u if
+                    i64.const 4000000 local.get $i i64.const 8 i64.mul i64.add i64.load call $print
+                    local.get $i i64.const 1 i64.add local.set $i br $field
+                  end
+                end
+                i64.const 0 local.set $i
+                loop $word
+                  local.get $i i64.const {max(count - 3, 0) * 6} i64.lt_u if
+                    i64.const 4000000 local.get $i i64.const 8 i64.mul i64.add i64.load
+                    i64.const 4000144 local.get $i i64.const 8 i64.mul i64.add i64.load i64.eq i64.extend_i32_u
+                    local.get $same i64.add local.set $same
+                    local.get $i i64.const 1 i64.add local.set $i br $word
+                  end
+                end
+                local.get $same call $print
+                i64.const 65537 i64.const {len(listed)} i64.const 3000000 i64.const 1 i64.const 4000000 call $stat i64.extend_i32_u call $print
+                i64.const 65536 i64.const {max(len(listed) - 1, 0)} i64.const 3000000 i64.const 1 i64.const 4000000 call $stat i64.extend_i32_u call $print))""")
+            subprocess.run([args.wat2wasm, "--enable-memory64", wat, "-o", wasm], check=True)
+            for option in [], ["--huge-pages"]:
+                subprocess.run([aot, wasm, "--backend", "x64", "-o", program, *option], check=True)
+                assert run(program, "--allow-files", tmp) == ["1"]
+                expected = []
+                for name in names[:count]:
+                    if name.endswith("nothing"):
+                        expected += ["0"] * 6
+                    else:
+                        info = os.stat(name)
+                        expected += [str(v) for v in (info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_ino, info.st_dev)]
+                check(run(image, "--allow-files", "/"), ["1", *expected, str(max(count - 3, 0) * 6), "0", "0"])
+                assert run(image, "--allow-files", tmp)[0] == run(image)[0] == "0"
+
         # Recursion that takes about 150 MiB, also from an image.
         wat.write_text("""(module
           (import "env" "wt_snapshot" (func $snapshot (param i64 i64) (result i32)))
