@@ -4,6 +4,18 @@ All notable changes to `wtime` are documented in this file.
 
 ## Unreleased
 
+### Changed
+
+- x64 and ARM64 code splits an array view into its pointer and length also when the
+  length is computed in place, and the x64 passes drop a check with a known result
+  also when it writes a local with `local.tee`. Tools that shorten Wasm, such as
+  `wasm-opt` and the next `goosew`, write code that way. An H.264 encoder
+  compiled by that `goosew` runs 15% fewer instructions.
+- `wtime-aot` compiles programs of 8 KiB and more function by function on several
+  threads, which so far only happened from 64 KiB on (16 KiB for ARM64,
+  `--opt-size` and `--baseline`). A 27 KiB program takes 13 instead of 20 ms, and an
+  H.264 encoder of 62 KiB takes 25 instead of 43 ms. The code runs at the same speed.
+
 ## [0.18.51] - 2026-12-25
 
 ### Added

@@ -532,6 +532,26 @@ fn x64_inline_module(m: const wdec::Module&, out: wdec::Module&, cdylib: bool = 
     return any_inlined;
 }
 
+// The i64x2.splat that starts `pointer splat length replace_lane 1` before the
+// local.set at `at`, or -1.
+fn scalarize_view_start(m: const wdec::Module&, start: i64, at: i64, vectors: const bool[:]) -> i64 {
+    if at - 1 < start || m.insns[at - 1].opcode != 0xFD1E || m.insns[at - 1].a != 1 { return -1; }
+    var count: i64 = 1;
+    var ip = at - 2;
+    while ip > max(start, at - 60) {
+        let op = m.insns[ip].opcode;
+        if tidy_pure_push(op) { count -= 1; }
+        else if op == 0x21 || op == 0x22 {
+            if vectors[m.insns[ip].a] { return -1; }
+            if op == 0x21 { count += 1; }
+        } else if tidy_pure_binary(op) { count += 1; }
+        else if !tidy_pure_unary(op, true) { return -1; }
+        ip -= 1;
+        if count == 0 { return if m.insns[ip].opcode == 0xFD12 { ip } else { -1 }; }
+    }
+    return -1;
+}
+
 // Per-body Wasm IR optimization:
 // 1. i64x2 (v128) slice scalarization (SROA) for declared v128 locals used purely as (i64, i64) pairs.
 // 2. Depth-0 single-def constant scalar local propagation.
@@ -581,6 +601,7 @@ fn x64_scalarize_body(m: wdec::Module&, bi: i64, do_const_prop: bool = true) -> 
         var def_rels: i32[>..] = [];
         var def_kinds: u8[>..] = [];
         var def_lanes: i8[>..] = []; // the lane that a local.tee also reads, or -1
+        var def_starts: i32[>..] = []; // where a view of kind 7 or 9 starts
         var copy_src: i32[>..] = [];
         var copy_dst: i32[>..] = [];
 
@@ -634,6 +655,7 @@ fn x64_scalarize_body(m: wdec::Module&, bi: i64, do_const_prop: bool = true) -> 
                     elig[lid] = false;
                 }
             } else {
+                let first = scalarize_view_start(m, start, ip, is_v128);
                 if lid < nparams {
                     elig[lid] = false;
                 } else if rel >= 1 && m.insns[ip - 1].opcode == 0xFD0C {
@@ -657,12 +679,18 @@ fn x64_scalarize_body(m: wdec::Module&, bi: i64, do_const_prop: bool = true) -> 
                     && (m.insns[ip - 2].opcode == 0x42 || m.insns[ip - 2].opcode == 0x20) {
                     def_rels.push(rel as! i32);
                     def_kinds.push(5);
+                } else if first >= 0 {
+                    // Two edits: one where the view starts, one where it ends.
+                    var reads = false;
+                    for k in first..ip { if m.insns[k].opcode == 0x20 && m.insns[k].a == loc_a { reads = true; } }
+                    def_rels.push(rel as! i32); def_kinds.push(if reads { 9 } else { 7 }); def_lanes.push(-1); def_starts.push((first - start) as! i32);
+                    def_rels.push(rel as! i32); def_kinds.push(if reads { 10 } else { 8 });
                 } else {
                     def_rels.push(rel as! i32);
                     def_kinds.push(6);
                     has_generic_def[lid] = true;
                 }
-                if def_rels.len > def_lanes.len { def_lanes.push(lane); }
+                if def_rels.len > def_lanes.len { def_lanes.push(lane); def_starts.push(-1); }
             }
             ip += 1;
         }
@@ -710,6 +738,7 @@ fn x64_scalarize_body(m: wdec::Module&, bi: i64, do_const_prop: bool = true) -> 
             var sk_pos: i32[>..] = [];
             var sk_kind: u8[>..] = [];
             var sk_lane: i8[>..] = [];
+            var sk_local: i32[>..] = [];
             for di in 0..def_rels.len {
                 let r = def_rels[di] as i64;
                 let dk = def_kinds[di];
@@ -718,10 +747,13 @@ fn x64_scalarize_body(m: wdec::Module&, bi: i64, do_const_prop: bool = true) -> 
                 let sp = if dk == 1 || dk == 2 { r - 1 }
                     else if dk == 3 || dk == 4 { r - 5 }
                     else if dk == 5 { r - 3 }
+                    else if dk == 7 || dk == 9 { def_starts[di] as i64 }
+                    else if dk == 8 || dk == 10 { r - 1 }
                     else { r };
                 sk_pos.push(sp as! i32);
                 sk_kind.push(dk);
                 sk_lane.push(def_lanes[di]);
+                sk_local.push(lid as! i32);
             }
             let new_ins_start = m.insns.len;
             // Unpack scalarized read-only v128 params once at function entry.
@@ -743,8 +775,9 @@ fn x64_scalarize_body(m: wdec::Module&, bi: i64, do_const_prop: bool = true) -> 
                 if rel == next_sk {
                     let sk = sk_kind[ski];
                     let lane = sk_lane[ski];
+                    let view = sk_local[ski] as i64;
                     ski += 1;
-                    let span: i64 = if sk == 6 { 1 } else if sk <= 2 { 2 } else if sk == 5 { 4 } else { 6 };
+                    let span: i64 = if sk == 6 || sk == 7 || sk == 9 { 1 } else if sk <= 2 || sk == 8 || sk == 10 { 2 } else if sk == 5 { 4 } else { 6 };
                     next_sk = if ski < nsk { sk_pos[ski] as i64 } else { nins };
                     if sk == 6 {
                         let lid = m.insns[start + rel].a as i64;
@@ -789,11 +822,13 @@ fn x64_scalarize_body(m: wdec::Module&, bi: i64, do_const_prop: bool = true) -> 
                         m.insns.push(v1);
                         m.insns.push(wdec::Instruction { opcode: 0x21, imm_kind: wdec::IMM_INDEX, a: map_hi[lid] as u32, .. });
                     }
-                    let whole = m.insns[start + rel + span - 1].a as i64;
+                    // The pointer waits on the stack when the length reads the old view.
+                    if sk == 8 || sk == 10 { m.insns.push(wdec::Instruction { opcode: 0x21, imm_kind: wdec::IMM_INDEX, a: map_hi[view] as u32, .. }); }
+                    if sk == 7 || sk == 10 { m.insns.push(wdec::Instruction { opcode: 0x21, imm_kind: wdec::IMM_INDEX, a: map_lo[view] as u32, .. }); }
                     rel += span;
                     if lane >= 0 {
                         // The local.tee left the view for the extract that follows.
-                        m.insns.push(wdec::Instruction { opcode: 0x20, imm_kind: wdec::IMM_INDEX, a: (if lane == 0 { map_lo[whole] } else { map_hi[whole] }) as! u32, .. });
+                        m.insns.push(wdec::Instruction { opcode: 0x20, imm_kind: wdec::IMM_INDEX, a: (if lane == 0 { map_lo[view] } else { map_hi[view] }) as! u32, .. });
                         rel += 1;
                     }
                     continue;

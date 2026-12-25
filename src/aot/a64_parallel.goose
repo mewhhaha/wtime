@@ -344,7 +344,7 @@ fn try_compile_a64_parallel(
     platform: const u32[:] = [],
 ) -> bool, wtype::Error {
     if options.debug || options.spectre
-        || options.generate != 0 || options.profile != 0 || raw.len < 65536 {
+        || options.generate != 0 || options.profile != 0 || raw.len < parallel_bytes(options, false) {
         return false, wtype::err_ok();
     }
     var avail = wtype::map_available();

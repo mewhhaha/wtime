@@ -718,7 +718,15 @@ fn x64_parse_jobs(s: const u8[:]) -> i64 {
     return v;
 }
 
-// Fast single-pass parallel validate + decode + x64 emit for large standalone modules.
+// Modules from this many bytes on compile function by function on several
+// threads. That is faster on one thread too, but costs a little to set up.
+fn parallel_bytes(options: const Options&, x64: bool) -> i64 {
+    if options.cdylib { return 65536; }
+    // The optimizing generator takes the most time, so it gains the soonest.
+    return if x64 && !options.baseline && !options.small { 8192 } else { 16384 };
+}
+
+// Fast single-pass parallel validate + decode + x64 emit for standalone modules.
 // Returns (handled, err). When handled == false, caller falls back cleanly to sequential decode+validate+emit.
 fn try_compile_x64_parallel(
     raw: const u8[:],
@@ -732,7 +740,7 @@ fn try_compile_x64_parallel(
     isa: i32,
 ) -> bool, wtype::Error {
     if options.debug || options.spectre || options.whole_program
-        || options.generate != 0 || options.profile != 0 || raw.len < 65536 {
+        || options.generate != 0 || options.profile != 0 || raw.len < parallel_bytes(options, true) {
         return false, wtype::err_ok();
     }
     let graphs = !options.cdylib && !options.baseline && !options.small && raw.len <= X64_DEEP_BYTES;
@@ -916,7 +924,10 @@ fn try_compile_x64_parallel(
     blobs.ends.push(blobs.data.len);
     blobs.ok = ok0 && blobs.data.len >= 61 && blobs.data[0] == 1;
     // An executable links its support code first, see x64_collect_chunks. A library reports errors in functions before others.
-    if (options.cdylib || !blobs.ok) && !x64_collect_chunks(blobs) { return false, wtype::err_ok(); }
+    // So does an executable without an entry, which cannot be linked.
+    var entry = m_out.has_start;
+    for ex in m_out.exports { if ex.kind == wtype::ExternalKind.Func && wdec::mod_slice(m_out, ex.name) == "_start" { entry = true; } }
+    if (options.cdylib || !blobs.ok || !entry) && !x64_collect_chunks(blobs) { return false, wtype::err_ok(); }
 
     // Run standard native module/export/entry admission checks after this lane's functions have passed validation.
     check_native_module(options, m_out);

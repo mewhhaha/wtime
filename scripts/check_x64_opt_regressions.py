@@ -3504,6 +3504,45 @@ def check_view_and_globals(aot: str, conf: str, tmp: Path) -> None:
         run([str(exe)])
 
 
+def check_waiting_writes(aot: str, conf: str, tmp: Path) -> None:
+    """Known results go away without the writes inside them; computed views are split without mixing up old and new."""
+    # The body goes at the end of a loop, so every generator sees it. Each one returns its result in $r.
+    cases = {
+        # A check that cannot fail holds a tee that is needed later.
+        "check": ("""(if (i64.gt_u (i64.const 8) (i64.sub (i64.add (local.tee $a (i64.mul (local.get $p) (i64.const 5))) (i64.const 8)) (local.get $a)))
+            (then unreachable)) (local.set $r (local.get $a))""", 35),
+        # Both operands of a comparison with a known result stand around a write.
+        "between": ("""(local.set $a (local.get $p)) (local.set $r (i64.extend_i32_u
+            (i64.eq (local.get $a) (local.set $a (i64.add (local.get $a) (i64.const 9))) (local.get $p))))
+            (local.set $r (i64.add (local.get $r) (local.get $a)))""", 17),
+        # The same, and the write comes out of a check that is dropped.
+        "both": ("""(local.set $a (local.get $p)) (local.set $r (i64.extend_i32_u (i64.eq (local.get $p)
+            (if (i64.gt_u (i64.const 8) (i64.sub (i64.add (local.tee $a (i64.add (local.get $p) (i64.const 9))) (i64.const 8)) (local.get $a)))
+              (then unreachable)) (local.get $p))))
+            (local.set $r (i64.add (local.get $r) (local.get $a)))""", 17),
+        # The new length reads the old view.
+        "again": ("""(local.set $v (i64x2.replace_lane 1 (i64x2.splat (i64.add (local.get $p) (i64.const 100))) (i64.mul (local.get $p) (i64.const 3))))
+            (local.set $v (i64x2.replace_lane 1 (i64x2.splat (i64.add (i64x2.extract_lane 0 (local.get $v)) (i64.const 8)))
+              (i64.sub (i64.mul (i64x2.extract_lane 0 (local.get $v)) (i64.const 2)) (i64x2.extract_lane 1 (local.get $v)))))
+            (local.set $r (i64.sub (i64x2.extract_lane 1 (local.get $v)) (i64x2.extract_lane 0 (local.get $v))))""", 78),
+        # A tee of a computed view, whose length contains another write.
+        "tee": ("""(local.set $r (i64x2.extract_lane 1 (local.tee $v (i64x2.replace_lane 1 (i64x2.splat (i64.add (local.get $p) (i64.const 8)))
+              (i64.sub (local.tee $a (i64.mul (local.get $p) (i64.const 6))) (i64.const 8))))))
+            (local.set $r (i64.add (local.get $r) (i64.add (local.get $a) (i64x2.extract_lane 0 (local.get $v)))))""", 91),
+    }
+    funcs, calls = [], []
+    for name, (body, want) in cases.items():
+        funcs.append(f"""(func ${name} (param $p i64) (result i64) (local $a i64) (local $r i64) (local $n i64) (local $v v128)
+            (loop $l {body} (br_if $l (i64.lt_u (local.tee $n (i64.add (local.get $n) (i64.const 1))) (i64.const 3)))) (local.get $r))""")
+        calls.append(f"(if (i64.ne (call ${name} (global.get $seven)) (i64.const {want})) (then unreachable))")
+    wasm = encode(conf, tmp, "waiting-writes", f"""(module (memory 1) (global $seven (mut i64) (i64.const 7)) {" ".join(funcs)}
+        (func (export "_start") {" ".join(calls)}))""")
+    exe = tmp / "waiting-writes"
+    for flags in ([], ["--opt-size"], ["--guard-pages"], ["--whole-program", "--unsafe-no-memory-checks", "--optimize"]):
+        run([aot, str(wasm), "--backend", "x64", *flags, "-o", str(exe)])
+        run([str(exe)])
+
+
 def check_outside_call_registers(aot: str, conf: str, runner: str, tmp: Path):
     """A function that calls or tail-calls outside code keeps its caller's registers."""
     n = 9
@@ -3678,6 +3717,7 @@ def main() -> int:
         check_tail_calls_and_views(aot, conf, tmp)
         check_stack_argument_constants(aot, conf, tmp)
         check_view_and_globals(aot, conf, tmp)
+        check_waiting_writes(aot, conf, tmp)
         check_outside_call_registers(aot, conf, str(build_dir / "wtime-run"), tmp)
         check_aarch64_imports_and_far_branches(aot, conf, tmp)
         check_large_library_limit(aot, conf, tmp)
