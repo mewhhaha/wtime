@@ -1,6 +1,7 @@
 namespace waot;
 
 import std;
+import binary;
 import aot.elf;
 
 // Pure-Goose ARMv8-A (AArch64) instruction encoder & ELF64 (ET_EXEC / ET_DYN ABI 8) backend.
@@ -68,6 +69,10 @@ root struct A64Asm {
     profile_base: u32 = 976,
     memory_trap: i64 = -1,
     traps: i64[20] = [0; 20],
+    // Everything up to the bodies of the parallel compiler as bytes, in `joined`
+    // from word 0 to `joined_words`. The words after that are in `words`.
+    joined: u8[>..] = [],
+    joined_words: i64 = 0,
     words: u32[>..] = [],
     rodata: u8[>..] = [],
     ro_refs: i64[>..] = [],
@@ -82,7 +87,32 @@ fn a64_new_label(a: A64Asm&) -> i64 {
 }
 
 fn a64_bind(a: A64Asm&, lbl: i64) {
-    a.labels[lbl] = a.words.len;
+    a.labels[lbl] = a64_here(a);
+}
+
+// The index of the next word.
+inline fn a64_here(a: const A64Asm&) -> i64 { return a.joined_words + a.words.len; }
+
+fn a64_word(a: const A64Asm&, at: i64) -> u32 {
+    return if at < a.joined_words { binary::u32le(a.joined, at * 4) } else { a.words[at - a.joined_words] };
+}
+
+fn a64_set_word(a: A64Asm&, at: i64, word: u32) {
+    if at >= a.joined_words { a.words[at - a.joined_words] = word; return; }
+    let bytes = a.joined[at * 4..];
+    assert(bytes.len >= 4);
+    bytes[0] = word as! u8;
+    bytes[1] = (word >> 8) as! u8;
+    bytes[2] = (word >> 16) as! u8;
+    bytes[3] = (word >> 24) as! u8;
+}
+
+// All of the code. Nothing can be added after this.
+fn a64_code(a: A64Asm&) -> const u8[:] {
+    a.joined.append(bytes_of(a.words[..]));
+    a.joined_words += a.words.len;
+    a.words.clear();
+    return a.joined[..];
 }
 
 fn a64_emit(a: A64Asm&, w: u32) { a.words.push(w); }
@@ -177,7 +207,7 @@ fn a64_cmp_imm12_sh12(a: A64Asm&, sf64: bool, rn: u32, imm12: u32) {
 }
 
 fn a64_adr(a: A64Asm&, rd: u32, lbl: i64) {
-    a.fixups.push(A64Fixup { word_idx: a.words.len, label: lbl, kind: 4, cond: 0 });
+    a.fixups.push(A64Fixup { word_idx: a64_here(a), label: lbl, kind: 4, cond: 0 });
     a64_emit(a, 0x10000000 | (rd & 31));
 }
 
@@ -378,12 +408,12 @@ fn a64_pop_x22(a: A64Asm&, rt: u32) {
 }
 
 fn a64_b(a: A64Asm&, lbl: i64) {
-    a.fixups.push(A64Fixup { word_idx: a.words.len, label: lbl, kind: 0, cond: 0 });
+    a.fixups.push(A64Fixup { word_idx: a64_here(a), label: lbl, kind: 0, cond: 0 });
     a64_emit(a, 0x14000000);
 }
 
 fn a64_bl(a: A64Asm&, lbl: i64) {
-    a.fixups.push(A64Fixup { word_idx: a.words.len, label: lbl, kind: 1, cond: 0 });
+    a.fixups.push(A64Fixup { word_idx: a64_here(a), label: lbl, kind: 1, cond: 0 });
     a64_emit(a, 0x94000000);
 }
 
@@ -399,12 +429,12 @@ fn a64_local_trap(a: A64Asm&, lbl: i64, branch: u32, inverse: u32) -> bool {
         if slot == 20 { return false; }
     }
     let previous = a.local_trap_words[slot];
-    let distance = a.words.len - previous;
+    let distance = a64_here(a) - previous;
     if previous >= 0 && distance <= 262144 {
         a64_emit(a, branch | ((((-distance) as! u32) & 0x7FFFF) << 5));
     } else {
         a64_emit(a, inverse | (2 << 5));
-        a.local_trap_words[slot] = a.words.len;
+        a.local_trap_words[slot] = a64_here(a);
         a64_b(a, lbl);
     }
     return true;
@@ -417,12 +447,12 @@ fn a64_bcond(a: A64Asm&, cond: u8, lbl: i64) {
     // near the beginning of a large image can require a full B immediate.
     if (a.long_traps_end > 0 && lbl < a.long_traps_end) ||
         (a.labels[lbl] < 0 && a.long_forward) ||
-        (a.labels[lbl] >= 0 && a.words.len-a.labels[lbl] > 262144) {
+        (a.labels[lbl] >= 0 && a64_here(a)-a.labels[lbl] > 262144) {
         a64_emit(a,0x54000040 | ((cond as u32)^1));
         a64_b(a,lbl);
         return;
     }
-    a.fixups.push(A64Fixup { word_idx: a.words.len, label: lbl, kind: 2, cond: cond });
+    a.fixups.push(A64Fixup { word_idx: a64_here(a), label: lbl, kind: 2, cond: cond });
     let c32: u32 = cond;
     a64_emit(a, 0x54000000 | c32);
 }
@@ -433,13 +463,13 @@ fn a64_cbz(a: A64Asm&, sf64: bool, rt: u32, nz: bool, lbl: i64) {
     if a64_local_trap(a, lbl, branch, branch ^ 0x01000000) { return; }
     if (a.long_traps_end > 0 && lbl < a.long_traps_end) ||
         (a.labels[lbl] < 0 && a.long_forward) ||
-        (a.labels[lbl] >= 0 && a.words.len-a.labels[lbl] > 262144) {
+        (a.labels[lbl] >= 0 && a64_here(a)-a.labels[lbl] > 262144) {
         let inv: u32 = base ^ 0x01000000;
         a64_emit(a, inv | (2 << 5) | (rt & 31));
         a64_b(a, lbl);
         return;
     }
-    a.fixups.push(A64Fixup { word_idx: a.words.len, label: lbl, kind: 3, cond: 0 });
+    a.fixups.push(A64Fixup { word_idx: a64_here(a), label: lbl, kind: 3, cond: 0 });
     a64_emit(a, base | (rt & 31));
 }
 
@@ -451,7 +481,7 @@ fn a64_rodata(a: A64Asm&, rd: u32, data: const u8[:]) {
 }
 
 fn a64_rodata_at(a: A64Asm&, rd: u32, offset: i64) {
-    a.ro_refs.push(a.words.len);
+    a.ro_refs.push(a64_here(a));
     a.ro_refs.push(offset);
     a64_emit(a,0x90000000 | rd);
     a64_add_imm(a,true,rd,rd,0);
@@ -462,15 +492,15 @@ fn a64_patch(a: A64Asm&, packed: bool = false, store_code: i64 = 0, gap: u64 = 0
     // constants precede the text segment, regular constants follow it.
     let distance = (gap as i64)/4096;
     let ro = if store_code != 0 { -store_code/4096 } else if packed { -1-distance }
-        else { (a.words.len*4+4095)/4096+distance };
+        else { (a64_here(a)*4+4095)/4096+distance };
     for i in a.ro_refs.len/2 {
         let w = a.ro_refs[i*2];
         let offset = a.ro_refs[i*2+1] + (if packed { ELF_PACKED_RO as i64 } else { 0 });
         let pages = ro + offset/4096 - w/1024;
         if pages < -1048576 || pages >= 1048576 { return false; }
         let imm = (pages as! u32)&0x1fffff;
-        a.words[w] |= ((imm&3)<<29) | ((imm>>2)<<5);
-        a.words[w+1] |= ((offset%4096) as u32)<<10;
+        a64_set_word(a,w,a64_word(a,w) | ((imm&3)<<29) | ((imm>>2)<<5));
+        a64_set_word(a,w+1,a64_word(a,w+1) | (((offset%4096) as u32)<<10));
     }
     for fx in a.fixups {
         let target = a.labels[fx.label];
@@ -481,16 +511,16 @@ fn a64_patch(a: A64Asm&, packed: bool = false, store_code: i64 = 0, gap: u64 = 0
         }
         let diff = (target - fx.word_idx) as! i32;
         if fx.kind == 0 {
-            a.words[fx.word_idx] = 0x14000000 | ((diff as! u32) & 0x03FFFFFF);
+            a64_set_word(a,fx.word_idx,0x14000000 | ((diff as! u32) & 0x03FFFFFF));
         } else if fx.kind == 1 {
-            a.words[fx.word_idx] = 0x94000000 | ((diff as! u32) & 0x03FFFFFF);
+            a64_set_word(a,fx.word_idx,0x94000000 | ((diff as! u32) & 0x03FFFFFF));
         } else if fx.kind == 2 {
-            a.words[fx.word_idx] = 0x54000000 | (((diff as! u32) & 0x7FFFF) << 5) | fx.cond;
+            a64_set_word(a,fx.word_idx,0x54000000 | (((diff as! u32) & 0x7FFFF) << 5) | fx.cond);
         } else if fx.kind == 3 {
-            a.words[fx.word_idx] = (a.words[fx.word_idx] & 0xFF00001F) | (((diff as! u32) & 0x7FFFF) << 5);
+            a64_set_word(a,fx.word_idx,(a64_word(a,fx.word_idx) & 0xFF00001F) | (((diff as! u32) & 0x7FFFF) << 5));
         } else {
             let bdiff = ((target - fx.word_idx) * 4) as! i32 as! u32;
-            a.words[fx.word_idx] = (a.words[fx.word_idx] & 0x1F) | 0x10000000 | ((bdiff & 3) << 29) | (((bdiff >> 2) & 0x7FFFF) << 5);
+            a64_set_word(a,fx.word_idx,(a64_word(a,fx.word_idx) & 0x1F) | 0x10000000 | ((bdiff & 3) << 29) | (((bdiff >> 2) & 0x7FFFF) << 5));
         }
     }
     return true;

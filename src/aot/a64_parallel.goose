@@ -41,23 +41,45 @@ fn a64_patch_word_local(a: A64Asm&, fx: A64Fixup, target: i64) -> bool {
     return true;
 }
 
-// Worker routine: take pieces of the module until none is left, validate and
-// decode their bodies one by one, compile them for AArch64, patch the fixups
-// within a body, and serialize everything into one chunk. The merge puts the
-// bodies in module order, so who compiled which piece changes nothing.
+// Compiles pieces until none is left, for a thread that spawn_blob_workers started.
 fn a64_aot_worker(slot: i64, total_slots: i64, input: const u8[:], tag: i64, out: u8[>..]&) -> bool {
+    var none: i64[>..] = [];
     out.clear();
-    if input.len < 8 { out.push(0); return true; }
+    if !a64_aot_lane(wtype::blob_handle(), input, tag, out, none) { return false; }
+    out.push(1);
+    return true;
+}
+
+// A piece: its code, its functions, its open branches and A64_PIECE_HEADER bytes
+// with the sizes.
+fn a64_piece_bytes(out: u8[>..]&, words: const u32[:], bodies: const u32[:], open: const u32[:], locals: i64, instructions: i64, type_work: i64) {
+    out.append(bytes_of(words));
+    out.append(bytes_of(bodies));
+    out.append(bytes_of(open));
+    binary::write_u64le(out, locals as u64);
+    binary::write_u64le(out, instructions as u64);
+    binary::write_u64le(out, type_work as u64);
+    binary::write_u32le(out, (bodies.len / 3) as u32);
+    binary::write_u32le(out, words.len as u32);
+    binary::write_u32le(out, (open.len / 3) as u32);
+}
+
+// Compiles pieces until none is left: validates and decodes their bodies one by
+// one, compiles them for AArch64 and patches the branches within a body. With
+// other lanes each piece goes to its slot of `handle`. Without, all of them go to
+// `out` in module order and `ends` tells where they end.
+fn a64_aot_lane(handle: i64, input: const u8[:], tag: i64, out: u8[>..]&, ends: i64[>..]&) -> bool {
+    if input.len < 8 { return false; }
     let meta_len = binary::u32le(input, input.len - 4) as i64;
-    if meta_len < 4 || meta_len + 4 > input.len { out.push(0); return true; }
+    if meta_len < 4 || meta_len + 4 > input.len { return false; }
     let split = input.len - 4 - meta_len;
     let raw = input[..split];
     // The metadata ends with the order of the pieces, their number and the
     // queue that the lanes share.
-    if meta_len < 12 { out.push(0); return true; }
+    if meta_len < 12 { return false; }
     let pieces = binary::u32le(input, input.len - 16) as i64;
     let queue = binary::u64le(input, input.len - 12) as! i64;
-    if meta_len < 12 + pieces * 4 { out.push(0); return true; }
+    if meta_len < 12 + pieces * 4 { return false; }
     let order = input[input.len - 16 - pieces * 4..input.len - 16];
     let meta = input[split..input.len - 16 - pieces * 4];
 
@@ -71,16 +93,16 @@ fn a64_aot_worker(slot: i64, total_slots: i64, input: const u8[:], tag: i64, out
     let lims = wtype::limits_default();
     var m = wdec::Module {};
     let ed_mod = wdec::decode_module_opt(raw, feats, lims, m, true);
-    if !wtype::err_is_ok(ed_mod) { out.push(0); return true; }
+    if !wtype::err_is_ok(ed_mod) { return false; }
     let nb = m.bodies.len;
     let need_meta = nb + nb * 4 + nb * 4 + 4;
-    if meta.len < need_meta { out.push(0); return true; }
+    if meta.len < need_meta { return false; }
     let live_funcs = meta[0..nb];
     let canon_off = nb;
     let owner_off = canon_off + nb * 4;
     let guards_off = owner_off + nb * 4;
     let nguards = binary::u32le(meta, guards_off) as i64;
-    if guards_off + 4 + nguards * 12 > meta.len { out.push(0); return true; }
+    if guards_off + 4 + nguards * 12 > meta.len { return false; }
 
     var canon: i32[>..] = [];
     canon.resize(nb, 0);
@@ -112,12 +134,11 @@ fn a64_aot_worker(slot: i64, total_slots: i64, input: const u8[:], tag: i64, out
     var state = wval::ValState { collect_bounds: true, record_codegen: true, native_boxes: false, .. };
     if library {
         let sections = wval::validate_module_sections(m, feats, raw, state, lims);
-        if !wtype::err_is_ok(sections) { out.push(0); return true; }
+        if !wtype::err_is_ok(sections) { return false; }
     } else {
         wval::sv_init_tables(m, ctx);
         ctx.vstack.resize(2048, 0);
     }
-    let initial_work = state.type_work_left;
 
     var local_a = A64Asm { implicit_guards32: implicit_g32, implicit_guards64: implicit_g64, compress: compress, macos: macos, streaming: true, .. };
     if !library { local_a.extra_base = 8192; }
@@ -171,26 +192,27 @@ fn a64_aot_worker(slot: i64, total_slots: i64, input: const u8[:], tag: i64, out
     var tail_dispatch: i64 = -1;
     var ignored_dbg = GuestDebug {};
     var empty_pgo = Pgo { small: small, .. };
-    var chunk_locals: i64 = 0;
-    var chunk_insns: i64 = 0;
-    var body_ids: u32[>..] = [];
-    var body_w_start: u32[>..] = [];
-    var body_w_len: u32[>..] = [];
-    var body_fn_rel: u32[>..] = [];
-    var body_fast_rel: u32[>..] = [];
-    var body_fx_start: u32[>..] = [];
-    var body_fx_len: u32[>..] = [];
-    var ext_widx: u32[>..] = [];
-    var ext_sym: u32[>..] = [];
-    var ext_kind: u32[>..] = [];
+    let base_labels = local_a.labels.len;
+    var bodies: u32[>..] = [];
+    var open: u32[>..] = [];
+    var bytes: u8[>..] = [];
 
     var taken: i64 = 0;
     loop {
         var none: u64[0] = [];
-        let next = if queue > 0 { wtype::map_next(none[..], queue, -1) } else if taken < pieces { taken } else { -1 };
-        if next < 0 { break; }
+        // One lane compiles the pieces in module order.
+        let next = if handle > 0 { wtype::map_next(none[..], queue, -1) } else if taken < pieces { taken } else { -1 };
+        if next < 0 { return next == -1; }
         taken += 1;
-        let piece = binary::u32le(order, next * 4) as i64;
+        let piece = if handle > 0 { binary::u32le(order, next * 4) as i64 } else { next };
+        local_a.words.clear();
+        local_a.fixups.clear();
+        local_a.labels.resize(base_labels, -1);
+        bodies.clear();
+        open.clear();
+        var chunk_locals: i64 = 0;
+        var chunk_insns: i64 = 0;
+        let work_before = state.type_work_left;
         for bi in 0..nb {
             if (owner[bi] as i64) != piece { continue; }
             m.saw_data_count_op = false;
@@ -211,13 +233,11 @@ fn a64_aot_worker(slot: i64, total_slots: i64, input: const u8[:], tag: i64, out
                 let status = if want { wval::sv_validate_and_decode_body(raw, m, feats, lims, bi, ctx, chunk_locals, chunk_insns) }
                     else { wval::sv_validate_body(raw, m, feats, lims, bi, ctx, chunk_locals, chunk_insns) };
                 if status != wval::SV_OK || ctx.saw_tail || m.saw_data_count_op {
-                    out.push(0);
-                    return true;
+                    return false;
                 }
                 let nparams = m.subtypes[m.functions[bi]].len1;
                 if nparams + (chunk_locals - locals_before) > lims.max_locals {
-                    out.push(0);
-                    return true;
+                    return false;
                 }
                 m.bodies[bi].needs_stack_restore = ctx.needs_stack_restore;
                 m.bodies[bi].maximum_nesting = ctx.maximum_nesting;
@@ -230,32 +250,28 @@ fn a64_aot_worker(slot: i64, total_slots: i64, input: const u8[:], tag: i64, out
                 let berr = wdec::budget_error(m.budget);
                 if !wtype::err_is_ok(eb) || !wtype::err_is_ok(berr)
                     || m.saw_gc_op || m.saw_cont_op || m.saw_host_tail {
-                    out.push(0);
-                    return true;
+                    return false;
                 }
                 let nparams = m.subtypes[m.functions[bi]].len1;
                 if nparams + tmp_locs > lims.max_locals || m.saw_data_count_op {
-                    out.push(0);
-                    return true;
+                    return false;
                 }
                 // Reject tail calls on 1-result functions in parallel cdylib so fast_lbls matches sequential.
                 if m.subtypes[m.functions[bi]].len2 == 1 {
                     for ins in m.insns {
                         if ins.opcode == 0x12 || ins.opcode == 0x13 || ins.opcode == 0x15 {
-                            out.push(0);
-                            return true;
+                            return false;
                         }
                     }
                 }
                 for ins in m.insns {
                     if (ins.opcode >> 8) == 0xFE || (ins.opcode >> 8) == 0xFB {
-                        out.push(0);
-                        return true;
+                        return false;
                     }
                 }
                 state.vector_ops.clear();
                 let checked = wval::validate_function_body(m, feats, lims, bi, state);
-                if !wtype::err_is_ok(checked) { out.push(0); return true; }
+                if !wtype::err_is_ok(checked) { return false; }
                 for ip in state.vector_ops { m.insns[ip].aux = 1; }
                 m.bodies[bi].needs_stack_restore = state.needs_stack_restore;
                 m.bodies[bi].maximum_nesting = state.current.maximum_nesting;
@@ -267,8 +283,7 @@ fn a64_aot_worker(slot: i64, total_slots: i64, input: const u8[:], tag: i64, out
             // Check for GC/atomic/thread ops in standalone too.
             for ins in m.insns {
                 if (ins.opcode >> 8) == 0xFE || (ins.opcode >> 8) == 0xFB {
-                    out.push(0);
-                    return true;
+                    return false;
                 }
             }
             let _ = x64_scalarize_body(m, bi);
@@ -278,77 +293,38 @@ fn a64_aot_worker(slot: i64, total_slots: i64, input: const u8[:], tag: i64, out
                 dispatch, tail_dispatch, copy_sym, fill_sym, copy_mem0_sym, fill_mem0_sym, stack_chk_sym, 0, true, library, small,
                 ignored_dbg, false, empty_pgo, null);
             if !wtype::err_is_ok(ce) || local_a.rodata.len != 0 || local_a.ro_refs.len != 0 {
-                out.push(0);
-                return true;
+                return false;
             }
-            let wlen = local_a.words.len - w0;
             let fidx = (m.imported_funcs as i64) + bi;
-            let fn_rel = (local_a.labels[func_lbls[fidx]] - w0) as u32;
             let fl = fast_lbls[fidx];
-            let fast_rel = if fl >= 0 { (local_a.labels[fl] - w0) as u32 } else { 0xFFFFFFFF };
-            // Patch intra-body fixups immediately (PC-relative, shift-invariant); export cross-body B/BL
-            // fixups relative to `w0` so bodies can be reassembled in canonical `0..nb-1` order!
-            let ext_start = ext_widx.len as u32;
+            bodies.push(bi as u32);
+            bodies.push(local_a.labels[func_lbls[fidx]] as u32);
+            bodies.push(if fl >= 0 { local_a.labels[fl] as u32 } else { 0xFFFFFFFF });
+            // Branches within the body are done now. The merge gets the others.
             for fi in fx_begin..local_a.fixups.len {
                 let fx = local_a.fixups[fi];
                 let target = local_a.labels[fx.label];
                 if target >= w0 {
-                    if !a64_patch_word_local(local_a, fx, target) {
-                        out.push(0);
-                        return true;
-                    }
+                    if !a64_patch_word_local(local_a, fx, target) { return false; }
                 } else {
-                    if fx.kind >= 2 {
-                        out.push(0);
-                        return true;
-                    }
-                    ext_widx.push((fx.word_idx - w0) as u32);
-                    ext_sym.push(fx.label as u32);
-                    ext_kind.push(fx.kind as u32);
+                    if fx.kind >= 2 { return false; }
+                    open.push(fx.word_idx as u32);
+                    open.push(fx.label as u32);
+                    open.push(fx.kind as u32);
                 }
             }
             local_a.fixups.resize(fx_begin, A64Fixup {});
             // Clear func/fast label bindings so subsequent bodies in this worker never patch cross-body locally.
             local_a.labels[func_lbls[fidx]] = -1;
             if fl >= 0 { local_a.labels[fl] = -1; }
-
-            body_ids.push(bi as u32);
-            body_w_start.push(w0 as u32);
-            body_w_len.push(wlen as u32);
-            body_fn_rel.push(fn_rel);
-            body_fast_rel.push(fast_rel);
-            body_fx_start.push(ext_start);
-            body_fx_len.push((ext_widx.len as u32) - ext_start);
         }
-    }
 
-    // Serialize chunk (41B header; per-body 28B records for canonical-order merge).
-    out.push(1);
-    binary::write_u64le(out, chunk_locals as u64);
-    binary::write_u64le(out, chunk_insns as u64);
-    binary::write_u32le(out, 0);
-    binary::write_u32le(out, body_ids.len as u32);
-    binary::write_u32le(out, local_a.words.len as u32);
-    binary::write_u32le(out, 0);
-    binary::write_u32le(out, ext_widx.len as u32);
-    binary::write_u32le(out, 0);
-    for i in 0..body_ids.len {
-        binary::write_u32le(out, body_ids[i]);
-        binary::write_u32le(out, body_w_start[i]);
-        binary::write_u32le(out, body_w_len[i]);
-        binary::write_u32le(out, body_fn_rel[i]);
-        binary::write_u32le(out, body_fast_rel[i]);
-        binary::write_u32le(out, body_fx_start[i]);
-        binary::write_u32le(out, body_fx_len[i]);
+        let work = state.type_work_left;
+        bytes.clear();
+        a64_piece_bytes(if handle > 0 { &bytes } else { &out }, local_a.words, bodies, open, chunk_locals, chunk_insns, work_before - work);
+        if handle <= 0 { ends.push(out.len); }
+        else if wtype::blob_put(bytes, handle, X64_LANES + piece) != 0 { return false; }
     }
-    for i in 0..ext_widx.len {
-        binary::write_u32le(out, ext_widx[i]);
-        binary::write_u32le(out, ext_sym[i]);
-        binary::write_u32le(out, ext_kind[i]);
-    }
-    for w in local_a.words { binary::write_u32le(out, w); }
-    if library { binary::write_u64le(out, (initial_work - state.type_work_left) as u64); }
-    return true;
 }
 
 // Fast parallel validate + decode + AArch64 emit for large modules.
@@ -467,57 +443,14 @@ fn try_compile_a64_parallel(
     let g64_bit: i64 = if can_guards && m_out.memories[0].index_type == wtype::IndexType.I64 { 16 } else { 0 };
     let tag = A64_JOB | g32_bit | g64_bit | (if options.cdylib { 1 } else { 0 }) | (if options.small { 2 } else { 0 }) | (if options.compress { 4 } else { 0 })
         | (if options.macos { 32 } else { 0 });
+    blobs.pieces = pieces;
     var workers: i64[>..] = [];
-    var handle: i64 = -1;
-    if lanes > 1 {
-        handle = wtype::spawn_blob_workers(m_out.bytes, tag, lanes, workers);
-        if handle <= 0 { lanes = 1; }
-    }
-
-    let ok0 = a64_aot_worker(0, lanes, m_out.bytes, tag, blobs.data);
+    if lanes > 1 { blobs.handle = wtype::spawn_blob_workers(m_out.bytes, tag, lanes, workers, X64_LANES + pieces - lanes); }
+    defer if blobs.handle > 0 { let _ = wtype::blob_close(blobs.handle); }
+    var ok = a64_aot_lane(blobs.handle, m_out.bytes, tag, blobs.data, blobs.ends);
+    if !wtype::join_blob_workers(workers) { ok = false; }
     m_out.bytes.resize(raw.len, 0);
-    blobs.starts.push(0);
-    blobs.ends.push(blobs.data.len);
-    var ok_all = ok0 && blobs.data.len >= 41 && blobs.data[0] == 1;
-    if handle > 0 {
-        let ok_join = wtype::join_blob_workers(workers);
-        ok_all = ok_all && ok_join;
-        for slot in 1..lanes {
-            if !ok_all { break; }
-            let s = blobs.data.len;
-            let sz = wtype::blob_take(blobs.data, handle, slot);
-            if sz < 41 || blobs.data[s] != 1 {
-                ok_all = false;
-                break;
-            }
-            blobs.starts.push(s);
-            blobs.ends.push(blobs.data.len);
-        }
-        let _ = wtype::blob_close(handle);
-    }
-    if !ok_all { return false, wtype::err_ok(); }
-
-    // Fold module-wide local and instruction budgets across all chunks.
-    var total_locals: i64 = 0;
-    var total_insns: i64 = m_out.budget.instructions;
-    var total_params: i64 = 0;
-    for bi in 0..m_out.bodies.len {
-        total_params += m_out.subtypes[m_out.functions[bi]].len1;
-    }
-    for ci in 0..blobs.starts.len {
-        let s = blobs.starts[ci];
-        if options.cdylib {
-            let end = blobs.ends[ci];
-            if end - s < 49 { return false, wtype::err_ok(); }
-            st.type_work_left -= binary::u64le(blobs.data, end - 8) as i64;
-            if st.type_work_left < 0 { return false, wtype::err_ok(); }
-        }
-        total_locals += binary::u64le(blobs.data, s + 1) as i64;
-        total_insns += binary::u64le(blobs.data, s + 9) as i64;
-    }
-    if total_params + total_locals > lims.max_total_locals || total_insns > lims.max_instructions {
-        return false, wtype::err_ok();
-    }
+    if !ok { return false, wtype::err_ok(); }
 
     // Standard native module/export/entry admission checks.
     check_native_module(options, m_out);
@@ -543,6 +476,17 @@ fn try_compile_a64_parallel(
     if ce.kind == wtype::ErrorKind.ResourceLimit {
         // A branch in the shared code can be out of reach. Only the sequential
         // compiler can widen it, and it reports any other limit itself.
+        out.clear();
+        return false, wtype::err_ok();
+    }
+    // The module-wide budgets cover all pieces.
+    var total_params: i64 = 0;
+    for bi in 0..m_out.bodies.len {
+        total_params += m_out.subtypes[m_out.functions[bi]].len1;
+    }
+    if (options.cdylib && st.type_work_left < blobs.type_work)
+        || total_params + blobs.locals > lims.max_total_locals
+        || m_out.budget.instructions + blobs.instructions > lims.max_instructions {
         out.clear();
         return false, wtype::err_ok();
     }

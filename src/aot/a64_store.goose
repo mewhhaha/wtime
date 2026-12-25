@@ -306,7 +306,7 @@ fn arm_store_finish(a: A64Asm&, plan: const StorePlan&, has_start: bool, metadat
     a64_ret(a);
     if !a64_patch(a,false,code_off) { return false; }
     var text: u8[>..] = [];
-    for w in a.words { binary::write_u32le(text,w); }
+    text.append(bytes_of(a.words[..]));
     return store_elf_image(EM_AARCH64,entry,text,a.rodata,code,elf,debug_info,debug.defs,debug.frames,resident);
 }
 

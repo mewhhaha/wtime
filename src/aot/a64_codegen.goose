@@ -655,7 +655,7 @@ fn a64_compile_one_body(
             a64_bind(a, entry);
         }
     }
-    let first = a.words.len * 4;
+    let first = a64_here(a) * 4;
     if recording { a64_count(a, 40 + bi * 8); }
     if store {
         if body.stack_peak > 524288 { return wtype::err_new(wtype::ErrorKind.ResourceLimit, "AArch64 operand limit"); }
@@ -716,13 +716,13 @@ fn a64_compile_one_body(
             a64_bind(a, slow);
         }
     }
-    let alloc = a.words.len * 4;
+    let alloc = a64_here(a) * 4;
     if frameless_leaf {
         // No SP frame allocation or FP/LR save needed.
     } else if store {
         arm_store_frame(a, frame_bytes);
     } else { a64_frame(a, frame_bytes, true); }
-    let allocated = a.words.len * 4;
+    let allocated = a64_here(a) * 4;
     if !frameless_leaf {
         if debug_info {
             a64_str64_uoff(a, 29, 31, 0);
@@ -934,14 +934,14 @@ fn a64_compile_one_body(
                     if tail {
                         arm_store_poll(a,store.done);
                         a64_unwind(a,base,a64_slots(m,ty.start1,ty.len1));
-                        if debug_info { debug.exits.push(a.words.len*4); }
+                        if debug_info { debug.exits.push(a64_here(a)*4); }
                         a64_leave(a,frame_bytes);
                         if tail_dispatch < 0 { tail_dispatch = a64_new_label(a); }
                         a64_mov_rr(a,true,17,30);
                         a64_bl(a,tail_dispatch);
                         a64_mov_rr(a,true,30,17);
                         arm_store_invoke(a,m,ty,-1,store.done,store.exceptions);
-                        if debug_info { debug.exits.push(a.words.len*4); }
+                        if debug_info { debug.exits.push(a64_here(a)*4); }
                     } else {
                         // Give the ABI bridge an actual guest return PC. The
                         // Store walks from that PC across a collecting call.
@@ -1685,10 +1685,10 @@ fn a64_compile_one_body(
                 if op == 0x12 || op == 0x13 || op == 0x15 {
                     let callee = m.subtypes[ty];
                     a64_unwind(a,base,a64_slots(m,callee.start1,callee.len1));
-                    if debug_info { debug.exits.push(a.words.len*4); }
+                    if debug_info { debug.exits.push(a64_here(a)*4); }
                     a64_leave_body(a,frame_bytes,used_pins,pin_save_off,debug_info);
                     a64_b(a,target);
-                    if debug_info { debug.exits.push(a.words.len*4); }
+                    if debug_info { debug.exits.push(a64_here(a)*4); }
                 } else {
                     if save_clob { a64_save_regs(a, used_clobber_pins, clobber_save_off); }
                     var choices = ProfileTargets {};
@@ -1944,11 +1944,11 @@ fn a64_compile_one_body(
         }
         if m.tags.len > 0 || is_store { a64_mov_imm64(a, 15, 0); }
         a64_bind(a, escape);
-        let epilogue = a.words.len * 4;
+        let epilogue = a64_here(a) * 4;
         if !frameless_leaf { a64_leave_body(a, frame_bytes, used_pins, pin_save_off, debug_info); }
         a64_ret(a);
         if debug_info {
-            guest_arm_frame(debug, first, alloc, frame_bytes as i64, epilogue, a.words.len * 4,
+            guest_arm_frame(debug, first, alloc, frame_bytes as i64, epilogue, a64_here(a) * 4,
                 m.imported_funcs + (bi as u32), body.body_span.start as i64,
                 if a.store_memory && frame_bytes > 4096 { allocated } else { 0 });
         }
@@ -2045,20 +2045,29 @@ fn a64_definitions(a: A64Asm&, m: const wdec::Module&, func_lbls: const i64[:], 
     return wtype::err_ok();
 }
 
+const A64_PIECE_HEADER: i64 = 36;
+
+// The pieces of a module from the parallel compiler, each in its own slot of
+// `handle`, or all in `data` if there is one lane.
 root struct A64ParallelBlobs {
-    starts: i64[>..] = [],
-    ends: i64[>..] = [],
     data: u8[>..] = [],
+    ends: i64[>..] = [],
+    handle: i64 = -1,
+    pieces: i64 = 0,
     canon: i32[>..] = [],
     live: u8[>..] = [],
+    locals: i64 = 0,
+    instructions: i64 = 0,
+    type_work: i64 = 0,
 }
 
+// Joins the pieces in module order. False means that one is missing.
 fn a64_merge_parallel_chunks(
     a: A64Asm&,
     m: const wdec::Module&,
     func_lbls: const i64[:],
-    blobs: const A64ParallelBlobs&,
-) {
+    blobs: A64ParallelBlobs&,
+) -> bool {
     let total_funcs = wdec::mod_total_funcs(m);
     var fast_lbls: i64[>..] = [];
     fast_lbls.resize(total_funcs, -1);
@@ -2086,65 +2095,37 @@ fn a64_merge_parallel_chunks(
     var dispatch: i64[>..] = [];
     dispatch.resize(m.subtypes.len, -1);
 
-    let nb = m.bodies.len;
-    var bi_chunk: i32[>..] = [];
-    var bi_rec: i32[>..] = [];
-    bi_chunk.resize(nb, -1);
-    bi_rec.resize(nb, -1);
+    let _ = a64_code(a);
+    var records: u8[>..] = [];
+    for piece in 0..blobs.pieces {
+        let at = a.joined.len;
+        if blobs.handle > 0 { let _ = wtype::blob_take(a.joined, blobs.handle, X64_LANES + piece); }
+        else { a.joined.append(blobs.data[if piece > 0 { blobs.ends[piece - 1] } else { 0 }..blobs.ends[piece]]); }
+        let header = a.joined.len - A64_PIECE_HEADER;
+        if header < at { return false; }
+        blobs.locals += binary::u64le(a.joined, header) as i64;
+        blobs.instructions += binary::u64le(a.joined, header + 8) as i64;
+        blobs.type_work += binary::u64le(a.joined, header + 16) as i64;
+        let nbodies = binary::u32le(a.joined, header + 24) as i64;
+        let end = at + (binary::u32le(a.joined, header + 28) as i64) * 4;
+        let nfixups = binary::u32le(a.joined, header + 32) as i64;
+        // Only the code stays where it is.
+        records.clear();
+        records.append(a.joined[end..header]);
+        a.joined.resize(end, 0);
 
-    var total_chunk_words: i64 = 0;
-    for ci in 0..blobs.starts.len {
-        let chunk = blobs.data[blobs.starts[ci]..blobs.ends[ci]];
-        let nbodies = binary::u32le(chunk, 21) as i64;
-        total_chunk_words += binary::u32le(chunk, 25) as i64;
+        let word_base = at / 4;
         for k in 0..nbodies {
-            let bi = binary::u32le(chunk, 41 + k * 28) as i64;
-            if bi >= 0 && bi < nb {
-                bi_chunk[bi] = ci as i32;
-                bi_rec[bi] = k as i32;
-            }
+            let fidx = (m.imported_funcs as i64) + (binary::u32le(records, k * 12) as i64);
+            let fast = binary::u32le(records, k * 12 + 8);
+            a.labels[func_lbls[fidx]] = word_base + (binary::u32le(records, k * 12 + 4) as i64);
+            if fast != 0xFFFFFFFF && fast_lbls[fidx] >= 0 { a.labels[fast_lbls[fidx]] = word_base + (fast as i64); }
         }
-    }
-    let words_start = a.words.len;
-    a.words.resize(words_start + total_chunk_words, 0);
-    var cur_word = words_start;
-
-    // Emit compiled bodies in exact canonical `0..nb-1` order so output is
-    // 100% bit-exact regardless of worker count or scheduling!
-    for bi in 0..nb {
-        let ci = bi_chunk[bi] as i64;
-        if ci < 0 { continue; }
-        let k = bi_rec[bi] as i64;
-        let chunk = blobs.data[blobs.starts[ci]..blobs.ends[ci]];
-        let nbodies = binary::u32le(chunk, 21) as i64;
-        let nfixups = binary::u32le(chunk, 33) as i64;
-        let fixups_off = 41 + nbodies * 28;
-        let words_off = fixups_off + nfixups * 12;
-
-        let p = 41 + k * 28;
-        let w_start = binary::u32le(chunk, p + 4) as i64;
-        let w_len = binary::u32le(chunk, p + 8) as i64;
-        let fn_rel = binary::u32le(chunk, p + 12) as i64;
-        let fast_rel = binary::u32le(chunk, p + 16);
-        let fx_start = binary::u32le(chunk, p + 20) as i64;
-        let fx_len = binary::u32le(chunk, p + 24) as i64;
-
-        let word_base = cur_word;
-        for wi in 0..w_len {
-            a.words[word_base + wi] = binary::u32le(chunk, words_off + (w_start + wi) * 4);
-        }
-        cur_word += w_len;
-
-        let fidx = (m.imported_funcs as i64) + bi;
-        a.labels[func_lbls[fidx]] = word_base + fn_rel;
-        if fast_rel != 0xFFFFFFFF && fast_lbls[fidx] >= 0 {
-            a.labels[fast_lbls[fidx]] = word_base + (fast_rel as i64);
-        }
-        for fi in fx_start..(fx_start + fx_len) {
-            let fp = fixups_off + fi * 12;
-            let rel_widx = binary::u32le(chunk, fp) as i64;
-            let sym = binary::u32le(chunk, fp + 4) as i64;
-            let fkind = binary::u32le(chunk, fp + 8) as! u8;
+        for fi in 0..nfixups {
+            let fp = nbodies * 12 + fi * 12;
+            let rel_widx = binary::u32le(records, fp) as i64;
+            let sym = binary::u32le(records, fp + 4) as i64;
+            let fkind = binary::u32le(records, fp + 8) as! u8;
             var main_lbl: i64 = -1;
             if sym < total_funcs {
                 main_lbl = func_lbls[sym];
@@ -2179,6 +2160,7 @@ fn a64_merge_parallel_chunks(
             a.fixups.push(A64Fixup { word_idx: word_base + rel_widx, label: main_lbl, kind: fkind, cond: 0 });
         }
     }
+    a.joined_words = a.joined.len / 4;
 
     // Resolve ICF aliases for identical live bodies; dead bodies remain unbound (skipped by a64_dispatch).
     for bi in 0..m.bodies.len {
@@ -2204,6 +2186,7 @@ fn a64_merge_parallel_chunks(
     if fill_mem0 >= 0 { a64_bind(a, fill_mem0); a64_emit_bulk_mem0_helper(a, true, mem0_wide_p, a.traps[2]); }
     if stack_chk_small >= 0 { a64_bind(a, stack_chk_small); a64_emit_stack_chk_small(a); }
     a64_dispatch(a, m, func_lbls, dispatch, a.traps[4]);
+    return true;
 }
 
 fn a64_link_helper(a: A64Asm&, m: const wdec::Module&, funcs: const i64[:], bytes: const u8[:], numbers: bool,
@@ -2337,7 +2320,7 @@ fn a64_out_of_range(a: const A64Asm&, far: bool&) -> wtype::Error {
 }
 
 fn compile_aarch64_elf(m: const wdec::Module&, cdylib: bool, numbers: const u8[:], process: const u8[:], pgo: Pgo&, out: u8[>..]&, debug_info: bool = false, small: bool = false,
-    spectre: bool = false, platform: const u32[:] = [], compress: bool = false, blobs: const A64ParallelBlobs&? = null, macos: bool = false) -> wtype::Error {
+    spectre: bool = false, platform: const u32[:] = [], compress: bool = false, blobs: A64ParallelBlobs&? = null, macos: bool = false) -> wtype::Error {
     // The parallel workers validate the bodies that they compile.
     if !blobs {
         let known = wval::require_widths(m);
@@ -2353,7 +2336,7 @@ fn compile_aarch64_elf(m: const wdec::Module&, cdylib: bool, numbers: const u8[:
 }
 
 fn compile_aarch64_pass(m: const wdec::Module&, cdylib: bool, numbers: const u8[:], process: const u8[:], pgo: Pgo&, out: u8[>..]&, debug_info: bool, small: bool,
-    spectre: bool, platform: const u32[:], compress: bool, blobs: const A64ParallelBlobs&?, macos: bool, far: bool&) -> wtype::Error {
+    spectre: bool, platform: const u32[:], compress: bool, blobs: A64ParallelBlobs&?, macos: bool, far: bool&) -> wtype::Error {
     let can_guards = !cdylib && (platform.len == 0 || macos) && !spectre && m.imported_memories == 0
         && m.memories.len > 0 && !m.memories[0].shared && m.memories[0].page_size_log2 == 16;
     let implicit_g32 = can_guards && m.memories[0].index_type == wtype::IndexType.I32;
@@ -2479,7 +2462,9 @@ fn compile_aarch64_pass(m: const wdec::Module&, cdylib: bool, numbers: const u8[
 
     var debug = GuestDebug {};
     if blobs {
-        a64_merge_parallel_chunks(a, m, func_lbls, blobs);
+        if !a64_merge_parallel_chunks(a, m, func_lbls, blobs) {
+            return wtype::err_new(wtype::ErrorKind.ResourceLimit,"a piece of the module is missing");
+        }
     } else {
         var opt_m = wdec::Module {};
         let use_opt = !debug_info && !spectre && pgo.path.len == 0 && pgo.preferred.len == 0 && pgo.order.len == 0
@@ -2499,9 +2484,7 @@ fn compile_aarch64_pass(m: const wdec::Module&, cdylib: bool, numbers: const u8[
         }
         let frame = guest_frames(debug,a.rodata);
         if !a64_patch(a,false,0,ELF_ARM_GAP) { return a64_out_of_range(a,far); }
-        var code_bytes: u8[>..] = [];
-        for w in a.words { binary::write_u32le(code_bytes, w); }
-        emit_cdylib_elf64(EM_AARCH64, code_bytes, a.rodata, sym_names, syms, out,false,debug.defs,frame,small);
+        emit_cdylib_elf64(EM_AARCH64, a64_code(a), a.rodata, sym_names, syms, out,false,debug.defs,frame,small);
         return wtype::err_ok();
     }
 
@@ -2525,30 +2508,31 @@ fn compile_aarch64_pass(m: const wdec::Module&, cdylib: bool, numbers: const u8[
     a64_brk(a);
     let frame = guest_frames(debug,a.rodata);
     let flat_tool = platform.len != 0;
-    let payload = a.words.len*4 + a.rodata.len;
+    let payload = a64_here(a)*4 + a.rodata.len;
     let try_compress = compress && !flat_tool && !debug_info && frame < 0 && a.tls_table < 0
-        && (a.words.len*4 >= 8192 || (payload >= 1536 && payload <= 65536));
+        && (a64_here(a)*4 >= 8192 || (payload >= 1536 && payload <= 65536));
     if try_compress {
         let c_code_vaddr: u64 = 0x410000;
-        let code_len: u64 = (a.words.len * 4) as u64;
+        let code_len: u64 = (a64_here(a) * 4) as u64;
         let c_ro_vaddr = align_up(c_code_vaddr + code_len + 64, 65536);
         let c_gap = (c_ro_vaddr - c_code_vaddr) - align_up(code_len, 4096);
         var saved_ro: u32[>..] = [];
         for i in a.ro_refs.len / 2 {
             let w = a.ro_refs[i * 2];
-            saved_ro.push(a.words[w]);
-            saved_ro.push(a.words[w + 1]);
+            saved_ro.push(a64_word(a, w));
+            saved_ro.push(a64_word(a, w + 1));
         }
         if a64_patch(a, false, 0, c_gap) {
             var c_bytes: u8[>..] = [];
-            a64_words_to_bytes(a.words, c_bytes);
+            c_bytes.append(a.joined);
+            c_bytes.append(bytes_of(a.words[..]));
             if a64_emit_compressed_elf64(c_bytes, a.rodata, (a.labels[entry_lbl] * 4) as u64, c_code_vaddr, c_ro_vaddr, out, small) {
                 return wtype::err_ok();
             }
             for i in a.ro_refs.len / 2 {
                 let w = a.ro_refs[i * 2];
-                a.words[w] = saved_ro[i * 2];
-                a.words[w + 1] = saved_ro[i * 2 + 1];
+                a64_set_word(a, w, saved_ro[i * 2]);
+                a64_set_word(a, w + 1, saved_ro[i * 2 + 1]);
             }
         } else {
             return a64_out_of_range(a,far);
@@ -2557,25 +2541,10 @@ fn compile_aarch64_pass(m: const wdec::Module&, cdylib: bool, numbers: const u8[
     let gap: u64 = if flat_tool { 0 } else { ELF_ARM_GAP };
     let pack = !flat_tool && a.tls_table < 0;
     if a.tls_table >= 0 { a.ro_refs[a.tls_table] = (align_up(a.rodata.len as u64,4096)+gap) as i64; }
-    let ro = static_ro_offset((a.words.len*4) as u64,a.rodata.len as u64,pack);
+    let ro = static_ro_offset((a64_here(a)*4) as u64,a.rodata.len as u64,pack);
     if !a64_patch(a,ro == ELF_PACKED_RO,0,gap) { return a64_out_of_range(a,far); }
-    var code_bytes: u8[>..] = [];
-    a64_words_to_bytes(a.words, code_bytes);
-    let _ = emit_static_elf64(EM_AARCH64, code_bytes, a.rodata, (a.labels[entry_lbl] * 4) as u64, out,debug.defs,frame,pack,0,a.tls_table >= 0,flat_tool);
+    let _ = emit_static_elf64(EM_AARCH64, a64_code(a), a.rodata, (a.labels[entry_lbl] * 4) as u64, out,debug.defs,frame,pack,0,a.tls_table >= 0,flat_tool);
     return wtype::err_ok();
-}
-
-fn a64_words_to_bytes(words: const u32[:], out: u8[>..]&) {
-    let n = words.len;
-    out.resize(n * 4, 0);
-    for i in 0..n {
-        let w = words[i];
-        let p = i * 4;
-        out[p] = w as! u8;
-        out[p + 1] = (w >> 8) as! u8;
-        out[p + 2] = (w >> 16) as! u8;
-        out[p + 3] = (w >> 24) as! u8;
-    }
 }
 
 fn a64_message(a: A64Asm&, message: const u8[:], write: i64) -> i64 {
