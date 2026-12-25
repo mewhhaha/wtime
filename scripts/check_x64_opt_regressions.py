@@ -3608,6 +3608,36 @@ def check_aarch64_imports_and_far_branches(aot: str, conf: str, tmp: Path):
         assert counts == [1] * 100, counts
 
 
+def check_half_vector_loads(aot: str, conf: str, tmp: Path) -> None:
+    # Loading one half of a vector compares its bounds. The register with the memory size held a local here.
+    wasm = encode(conf, tmp, "half-vector", """(module
+      (import "goose" "print_i64" (func $print (param i64)))
+      (import "env" "gs_os_arg_count" (func (result i64)))
+      (memory 1 2) (table funcref (elem $pair))
+      (func $pair (param i32 i32) (result i32 i64) (i32.const 0) (i64.const 0))
+      (func $f (param i64 i32 i64 i64) (local i32 i64 i64 i32 i32 f32 i64 i64 v128 i32 i64)
+        (loop (call $pair (i32.sub (local.get 7) (local.get 8)) (i32.and (local.get 13) (local.get 4))) (local.set 2) (local.set 8))
+        (if (i64.eq (i64.const 0) (i64.const 0)) (then
+          (local.set 10 (i64.div_s (i64x2.extract_lane 0 (v128.load offset=8 (i32.const 0))) (i64.or (local.get 11) (i64.const 7))))))
+        (local.set 12 (i64x2.splat (select (i64.div_s (local.get 11) (i64.or (local.get 2) (i64.const 7))) (i64.const 2)
+          (i64.eq (local.get 11) (i64.const 0))))))
+      (func $g (param i32) (result i64) (call $f (i64.const 8) (i32.const -1) (i64.const 0) (i64.const -86)) (i64.const 0))
+      (func (export "_start") (if (i64.le_u (i64.const 0) (i64.const 14)) (then (call $print (call $g (i32.const 0)))))))""")
+    for options in ([], ["--opt-size"], ["--whole-program"]):
+        run([aot, str(wasm), *options, "-o", str(tmp / "half-vector")])
+        assert run([str(tmp / "half-vector")]).stdout == "0"
+
+
+def check_single_target_table(aot: str, conf: str, tmp: Path) -> None:
+    # The index of a jump table whose cases all go to one place must not end up in the result of that place.
+    wasm = encode(conf, tmp, "single-target", """(module (memory 1)
+      (func $f (result i32) (block (result i32) (loop (result i32) (i32.const 1)) (i32.const 2) (br_table 0 0)))
+      (func (export "_start") (if (i32.ne (call $f) (i32.const 1)) (then unreachable))))""")
+    for options in ([], ["--opt-size"], ["--whole-program"]):
+        run([aot, str(wasm), *options, "-o", str(tmp / "single-target")])
+        run([str(tmp / "single-target")])
+
+
 def main() -> int:
     build_dir = ROOT / "build"
     if len(sys.argv) > 1:
@@ -3636,6 +3666,8 @@ def main() -> int:
         check_vector_args(aot, conf, tmp)
         check_float_select(aot, conf, tmp)
         check_loop_pins(aot, conf, tmp)
+        check_half_vector_loads(aot, conf, tmp)
+        check_single_target_table(aot, conf, tmp)
         check_simd_constants(aot, conf, tmp)
         check_simd_trunc_sat(aot, conf, tmp)
         check_scalar_fp_and_sse2_fill(aot, conf, tmp)

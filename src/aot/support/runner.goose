@@ -810,6 +810,8 @@ export fn wt_view(op: i64, base: i64, n: i64, arg: i64) -> i64 {
         // and atomic waits. Only the worker resets its own flag.
         if n == 6 { return buffer_get(control+80); }
         if n == 7 { buffer_set(control+80,0); return 1; }
+        // Nobody reads this worker's memory after it ends, so it may unmap it itself, see x64_view_worker.
+        if n == 8 { buffer_set(control+VIEW_PRIVATE,1); return 1; }
         return -22;
     }
     if op == 0 {
@@ -1692,6 +1694,7 @@ extern fn view_control() -> i64;
 extern fn view_clone(control: i64, top: i64) -> i64;
 extern fn view_futex(addr: i64, operation: i64, expected: i64, timeout: i64[2]&) -> i64;
 const VIEW_THREAD_BYTES: i64 = 8388608 + 8192;
+const VIEW_PRIVATE: i64 = 512; // also in x64_view_worker
 
 export fn wt_view_spawn(job: i64, lane: i64, first: i64, second: i64) -> i64 {
     let control = alloc_buffer(VIEW_THREAD_BYTES);

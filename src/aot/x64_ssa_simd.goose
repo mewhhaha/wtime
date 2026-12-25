@@ -185,7 +185,7 @@ fn ssa_lower_simd(s: Ssa&, b: i64, v: i64, isa: i32) {
         return;
     }
     let p = if ssa_is_zero(s, x.a) && sub == 13 { x.a } else { ssa_reg(s, b, x.a) };
-    s.values[v].a = p;
+    s.values[v].a = p as! i32;
     if x.b < 0 {
         let u = ssa_begin(s);
         ssa_emit_use(s, p, USE_REG);
@@ -211,8 +211,8 @@ fn ssa_lower_simd(s: Ssa&, b: i64, v: i64, isa: i32) {
     }
     let q = ssa_operand(s, b, x.b, op != 0 || sub == 14);
     let c = if k == SV_TERNARY { ssa_reg(s, b, x.c) } else { x.c };
-    s.values[v].b = q;
-    s.values[v].c = c;
+    s.values[v].b = q as! i32;
+    s.values[v].c = c as! i32;
     let u = ssa_begin(s);
     if k == SV_REPLACE {
         ssa_emit_use(s, p, USE_REG);
@@ -246,7 +246,7 @@ fn ssa_lower_float(s: Ssa&, b: i64, v: i64) -> bool {
     }
     if op == 0xFC01 || op == 0xFC03 {
         let p = ssa_reg(s, b, x.a);
-        s.values[v].a = p;
+        s.values[v].a = p as! i32;
         let u = ssa_begin(s);
         ssa_emit_use(s, p, USE_REG);
         ssa_finish(s, b, op, v, u, 0x800, false, -1, true);
@@ -257,8 +257,8 @@ fn ssa_lower_float(s: Ssa&, b: i64, v: i64) -> bool {
         var p = x.a;
         var q = x.b;
         if (k == 0 || k == 2) && ssa_is_const(s, p) && !ssa_is_const(s, q) { let t = p; p = q; q = t; }
-        p = ssa_reg(s, b, p);
-        q = ssa_operand(s, b, q, k <= 3 || k == 8);
+        p = ssa_reg(s, b, p) as! i32;
+        q = ssa_operand(s, b, q, k <= 3 || k == 8) as! i32;
         s.values[v].a = p;
         s.values[v].b = q;
         let u = ssa_begin(s);
@@ -282,8 +282,8 @@ fn ssa_lower_select(s: Ssa&, b: i64, v: i64, isa: i32) {
     else if s.values[q].uses > 1 && s.values[p].uses == 1 || ssa_is_const(s, p) && !ssa_is_const(s, q) { let t = p; p = q; q = t; }
     let blend = x.ty != ST_INT && ssa_blends(s, v, isa);
     s.values[v].scale = if q == x.a && p != q { 1 } else { 0 };
-    p = ssa_reg(s, b, p);
-    if blend { q = ssa_reg(s, b, q); }
+    p = ssa_reg(s, b, p) as! i32;
+    if blend { q = ssa_reg(s, b, q) as! i32; }
     let swapped = s.values[v].scale == 1;
     s.values[v].a = if swapped { q } else { p };
     s.values[v].b = if swapped { p } else { q };
@@ -315,7 +315,7 @@ fn ssa_vec(s: const Ssa&, a: X64Asm&, map: u8, pp: u8, op: u8, d: u8, p: u8, q: 
     let c = s.values[q];
     if c.op == SO_CONST {
         kind = LAST_RIP;
-        src = if c.ty == ST_V128 { x64_add_v128_rodata(a, c.imm, c.b as! u64) } else if c.ty == ST_F32 { x64_add_u32_rodata(a, c.imm as! u32) } else { x64_add_u64_rodata(a, c.imm) };
+        src = if c.ty == ST_V128 { x64_add_v128_rodata(a, c.imm, s.wides[c.b]) } else if c.ty == ST_F32 { x64_add_u32_rodata(a, c.imm as! u32) } else { x64_add_u64_rodata(a, c.imm) };
     } else { src = ssa_loc(s, q, pos) - 16; }
     ssa_vec_at(a, map, pp, op, d, p, kind, src);
 }

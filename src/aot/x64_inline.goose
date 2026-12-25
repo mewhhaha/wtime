@@ -1032,14 +1032,15 @@ fn x64_scalarize_body(m: wdec::Module&, bi: i64, do_const_prop: bool = true) -> 
 const X64_DEEP_BYTES: i64 = 262144;
 
 // Unpack the views of a body and simplify what that shows.
-fn x64_simplify_body(m: wdec::Module&, bi: i64, loads: bool, deep: bool, fold: FoldState&, plan: u8[>..]&, dead: bool[>..]&, out: wdec::Instruction[>..]&) -> bool {
-    let changed = x64_simplify_steps(m, bi, loads, deep, fold, plan, dead, out);
+// `lean` leaves out what the optimizing generator does itself.
+fn x64_simplify_body(m: wdec::Module&, bi: i64, loads: bool, deep: bool, fold: FoldState&, plan: u8[>..]&, dead: bool[>..]&, out: wdec::Instruction[>..]&, lean: bool = false) -> bool {
+    let changed = x64_simplify_steps(m, bi, loads, deep, fold, plan, dead, out, lean);
     // Removed checks were often the only branches that left values behind.
     if changed && m.bodies[bi].needs_stack_restore && !fold_restore_needed(m, bi) { m.bodies[bi].needs_stack_restore = false; }
     return changed;
 }
 
-fn x64_simplify_steps(m: wdec::Module&, bi: i64, loads: bool, deep: bool, fold: FoldState&, plan: u8[>..]&, dead: bool[>..]&, out: wdec::Instruction[>..]&) -> bool {
+fn x64_simplify_steps(m: wdec::Module&, bi: i64, loads: bool, deep: bool, fold: FoldState&, plan: u8[>..]&, dead: bool[>..]&, out: wdec::Instruction[>..]&, lean: bool) -> bool {
     var changed = x64_scalarize_body(m, bi);
     let body = m.bodies[bi];
     if !deep && body.insns_len > 1500 { return changed; }
@@ -1051,11 +1052,14 @@ fn x64_simplify_steps(m: wdec::Module&, bi: i64, loads: bool, deep: bool, fold: 
         loops = true;
         if x64_is_crc32_loop(m, bi, ip) { return changed; }
     }
-    if !deep && !loops && body.insns_len > 200 { return changed; }
+    if (!deep || lean) && !loops && body.insns_len > 200 { return changed; }
+    // The values of split vectors go through locals that would hide the bounds of a loop.
+    if lean && loops && changed && tidy_body(m, bi, loads, plan, dead, out) {}
     if x64_fold_body(m, bi, fold) { changed = true; }
-    if deep && tidy_body(m, bi, loads, plan, dead, out) { changed = true; }
+    if deep && !lean && tidy_body(m, bi, loads, plan, dead, out) { changed = true; }
     if loops && m.memories.len > 0 && x64_range_body(m, bi, fold, out) {
         changed = true;
+        if lean { return true; }
         let _ = x64_fold_body(m, bi, fold);
         let _ = tidy_body(m, bi, loads, plan, dead, out);
     }
@@ -1087,7 +1091,7 @@ fn x64_library_body(m: wdec::Module&, bi: i64, loads: bool, deep: bool, fold: Fo
 // Optimize a decoded module before codegen (inlining + v128 slice SROA + const local prop).
 // `vectors` cleans up functions of x64 libraries that use vectors.
 // Returns true if `dst` was populated with optimized bodies; false if `src` can be used directly.
-fn x64_optimize_module(src: const wdec::Module&, dst: wdec::Module&, cdylib: bool, small: bool, tidy: bool = false, loads: bool = false, vectors: bool = false) -> bool {
+fn x64_optimize_module(src: const wdec::Module&, dst: wdec::Module&, cdylib: bool, small: bool, tidy: bool = false, loads: bool = false, vectors: bool = false, lean: bool = false) -> bool {
     if src.bodies.len == 0 || src.insns.len == 0 || src.saw_gc_op || src.saw_cont_op {
         return false;
     }
@@ -1101,9 +1105,11 @@ fn x64_optimize_module(src: const wdec::Module&, dst: wdec::Module&, cdylib: boo
         if x64_tidy_module(dst, loads) { changed = true; }
         if x64_inline_module(dst, dst, cdylib, small, true, x64_optimize) { changed = true; }
         cloned = true;
-        if x64_tidy_module(dst, loads) { changed = true; }
-        if x64_value_module(dst, loads) { changed = true; }
-        if x64_tidy_module(dst, loads) { changed = true; }
+        if !lean {
+            if x64_tidy_module(dst, loads) { changed = true; }
+            if x64_value_module(dst, loads) { changed = true; }
+            if x64_tidy_module(dst, loads) { changed = true; }
+        }
     } else if x64_inline_module(src, dst, cdylib, small) {
         cloned = true;
         changed = true;
@@ -1123,8 +1129,8 @@ fn x64_optimize_module(src: const wdec::Module&, dst: wdec::Module&, cdylib: boo
     var out: wdec::Instruction[>..] = [];
     for bi in 0..dst.bodies.len {
         if tidy {
-            if x64_simplify_body(dst, bi, loads, true, fold, plan, dead, out) { changed = true; }
-            if x64_lane_body(dst, bi) { changed = true; }
+            if x64_simplify_body(dst, bi, loads, true, fold, plan, dead, out, lean) { changed = true; }
+            if !lean && x64_lane_body(dst, bi) { changed = true; }
         } else if vectors {
             if x64_library_body(dst, bi, loads, true, fold, values, plan, dead, out) { changed = true; }
         } else if x64_scalarize_body(dst, bi) { changed = true; }

@@ -151,6 +151,11 @@ struct TailEdge { from: i64, to: i64 }
 // Fast conservative raw-Wasm call/ref.func scanner for parallel compilation.
 // Returns false on any unknown/GC/exception opcode so caller marks all live.
 // `tails` collects the return_call edges between defined bodies.
+// The flags of a live function: 1, LIVE_LOOP if it has a loop, and from LIVE_BLOCKS on its blocks, loops and ifs divided
+// by 8, at most 63.
+const LIVE_LOOP: u8 = 2;
+const LIVE_BLOCKS: u32 = 2;
+
 fn dce_scan_raw_body(raw: const u8[:], m: const wdec::Module&, bi: i64,
                      live: u8[>..]&, work: i64[>..]&, saw_imp_ref: bool&, tails: TailEdge[>..]&) -> bool {
     let sp = m.bodies[bi].body_span;
@@ -168,6 +173,8 @@ fn dce_scan_raw_body(raw: const u8[:], m: const wdec::Module&, bi: i64,
     }
     let imp_funcs = m.imported_funcs;
     let nbodies = m.bodies.len;
+    var blocks: i64 = 0;
+    var flags = live[bi];
     while p < end {
         let op = raw[p];
         p += 1;
@@ -243,6 +250,8 @@ fn dce_scan_raw_body(raw: const u8[:], m: const wdec::Module&, bi: i64,
         }
         if kind == 5 {
             if p >= end { return false; }
+            blocks += 1;
+            if op == 0x03 { flags |= LIVE_LOOP; }
             let bt = raw[p];
             if bt < 0x80 && bt != 0x63 && bt != 0x64 { p += 1; continue; }
             if bt == 0x63 || bt == 0x64 { return false; }
@@ -363,6 +372,8 @@ fn dce_scan_raw_body(raw: const u8[:], m: const wdec::Module&, bi: i64,
         }
         return false;
     }
+    blocks /= 8;
+    live[bi] = flags | (((if blocks > 63 { 63 } else { blocks }) << LIVE_BLOCKS) as! u8);
     return true;
 }
 

@@ -326,9 +326,12 @@ vector, and stores of single 32- and 64-bit lanes, into lane loads and stores. T
 [vector tests](../scripts/check_x64_vectors.py) compare random vector programs,
 including those that trap, with the C backend at each CPU level.
 
-With `--optimize`, and in x64 libraries with `--guard-pages`, one memory and no
+In standalone x64 executables with one memory, and in x64 libraries with `--guard-pages`, one memory and no
 imports, a function first becomes a [graph of blocks and values](../src/aot/x64_ssa.goose)
-where each value is computed once. Equal computations, repeated loads and
+where each value is computed once. To keep compile times low, executables use this
+generator only for functions with a loop and for long ones without calls. With
+`--whole-program` it also takes the functions that a loop calls, and with `--optimize`
+all of them. Equal computations, repeated loads and
 decided branches disappear while it is built. A [linear scan](../src/aot/x64_ssa_alloc.goose)
 then gives the values registers. It splits a value's lifetime around calls,
 and reloads it only where that is needed. The [last part](../src/aot/x64_ssa_emit.goose)
@@ -337,9 +340,10 @@ the frequent ways. The frequencies are estimates, or [counts of a run](../src/ao
 which instructions carry with them while functions are inlined and rewritten. If a function can return without a call, it saves
 registers only on the paths that need them. Both generators share one register convention, so
 each can call functions of the other. Libraries from modules of 64 KiB and more
-are split between workers and use only the other generator, unless `--whole-program` is given. It also keeps the functions
+are split between workers and use only the other generator, unless `--whole-program` is given. So do
+executables from modules of more than 256 KiB. The other generator also keeps the functions
 with a loop that it replaces by vector code or skips. The [random tests](../scripts/check_x64_optimize.py)
-compare its programs with `--opt-size` builds, and its libraries, including those that trap,
+compare its programs, including those that trap, with `--opt-size` builds, and its libraries
 with the C backend. The [operation tests](../scripts/check_x64_operations.py) run every scalar
 and vector operation on many operands, at each CPU level.
 
@@ -380,7 +384,7 @@ These options apply to a direct compile of a standalone Linux x64 executable.
   outside the module's memory then crashes, or silently reads or writes other
   data. Use it only for a module you built and tested yourself, such as
   one from `goosew`. It rejects libraries and `--spectre-mitigations`.
-- `--optimize` compiles functions with an optimizing code generator, and
+- `--optimize` compiles every function it can with the optimizing code generator, and
   requires the two options above. It handles functions whose parameters and
   results are numbers, and leaves the others to the usual one. Compilation
   takes up to twice as long. It also inlines functions of up to 70

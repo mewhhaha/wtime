@@ -39,6 +39,7 @@ fn dispatch_ordered_worker<Run>() -> bool {
     var result: i64 = -1;
     if size >= 0 && Run(work,input,tag) { result = 0; }
     let _ = map_control(13,0,5,result);
+    let _ = map_control(13,0,8,0); // nothing reads this memory any more
     return true;
 }
 
@@ -95,6 +96,7 @@ fn dispatch_blob_worker<Run>() -> bool {
         }
     }
     let _ = map_control(13, 0, 5, result);
+    let _ = map_control(13, 0, 8, 0); // nothing reads this memory any more
     return true;
 }
 

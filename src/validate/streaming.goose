@@ -59,7 +59,6 @@ root struct FastValCtx {
     has_deep_return: bool = false,
     saw_tail: bool = false,
     saw_indirect_tail: bool = false, // return_call_indirect; saw_tail is set too
-    saw_v128_poly: bool = false,
     stack_peak: i64 = 0,
     maximum_nesting: i64 = 1,
 }
@@ -776,7 +775,6 @@ fn sv_validate_body(
     ctx.has_deep_return = false;
     ctx.saw_tail = false;
     ctx.saw_indirect_tail = false;
-    ctx.saw_v128_poly = false;
     ctx.stack_peak = 0;
     ctx.maximum_nesting = 1;
 
@@ -1335,7 +1333,6 @@ fn sv_validate_body(
             0x1A => {
                 if vsp > cur_h {
                     vsp -= 1;
-                    if ctx.vstack[vsp] == SV_V128 { ctx.saw_v128_poly = true; }
                 }
                 else if !cur_unreach { return SV_FALLBACK; }
             },
@@ -1353,7 +1350,6 @@ fn sv_validate_body(
                 if t1 != SV_UNK && t2 != SV_UNK && t1 != t2 {
                     return SV_FALLBACK;
                 }
-                if t1 == SV_V128 || t2 == SV_V128 { ctx.saw_v128_poly = true; }
                 if vsp >= ctx.vstack.len && !sv_grow_stack(ctx.vstack, vsp + 1, max_stack) {
                     return SV_FALLBACK;
                 }
@@ -2401,7 +2397,6 @@ fn sv_validate_and_decode_body(
     ctx.has_deep_return = false;
     ctx.saw_tail = false;
     ctx.saw_indirect_tail = false;
-    ctx.saw_v128_poly = false;
     ctx.stack_peak = 0;
     ctx.maximum_nesting = 1;
 
@@ -2985,12 +2980,13 @@ fn sv_validate_and_decode_body(
                 m.insns.push(wdec::Instruction { opcode: op, imm_kind: wdec::IMM_PAIR, a: ct, b: tbl, .. });
             },
             0x1A => {
+                var vector = false;
                 if vsp > cur_h {
                     vsp -= 1;
-                    if ctx.vstack[vsp] == SV_V128 { ctx.saw_v128_poly = true; }
+                    vector = ctx.vstack[vsp] == SV_V128;
                 }
                 else if !cur_unreach { return SV_FALLBACK; }
-                m.insns.push(wdec::Instruction { opcode: 0x1A, imm_kind: wdec::IMM_NONE, .. });
+                m.insns.push(wdec::Instruction { opcode: 0x1A, imm_kind: wdec::IMM_NONE, aux: if vector { 1 } else { 0 }, .. });
             },
             0x1B => {
                 if !sv_pop1(ctx.vstack, vsp, cur_h, cur_unreach, SV_I32) {
@@ -3006,13 +3002,12 @@ fn sv_validate_and_decode_body(
                 if t1 != SV_UNK && t2 != SV_UNK && t1 != t2 {
                     return SV_FALLBACK;
                 }
-                if t1 == SV_V128 || t2 == SV_V128 { ctx.saw_v128_poly = true; }
                 if vsp >= ctx.vstack.len && !sv_grow_stack(ctx.vstack, vsp + 1, max_stack) {
                     return SV_FALLBACK;
                 }
                 ctx.vstack[vsp] = if t1 != SV_UNK { t1 } else { t2 };
                 vsp += 1;
-                m.insns.push(wdec::Instruction { opcode: 0x1B, imm_kind: wdec::IMM_NONE, .. });
+                m.insns.push(wdec::Instruction { opcode: 0x1B, imm_kind: wdec::IMM_NONE, aux: if t1 == SV_V128 || t2 == SV_V128 { 1 } else { 0 }, .. });
             },
             0x23 => {
                 if pos >= end { return SV_FALLBACK; }

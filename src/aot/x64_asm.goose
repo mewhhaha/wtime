@@ -64,6 +64,11 @@ root struct X64ParallelBlobs {
     ends: i64[>..] = [],
     live: u8[>..] = [],
     canon: i32[>..] = [],
+    // Until x64_collect_chunks has run, the chunks of the other lanes are still being compiled.
+    workers: i64[>..] = [],
+    handle: i64 = -1,
+    lanes: i64 = 1,
+    ok: bool = true,
 }
 
 struct X64CmpFact {

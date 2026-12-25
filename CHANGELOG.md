@@ -13,6 +13,15 @@ All notable changes to `wtime` are documented in this file.
 
 ### Changed
 
+- x64 executables use the code generator of `--optimize` by default for
+  functions with a loop, and for longer ones that call nothing, in modules up to
+  256 KiB. It keeps memory checks and needs no option. Against 0.18.50, drawing a
+  picture takes 279 instead of 397 µs, encoding a 960x540 H.264 frame 402 instead
+  of 484 µs and SHA-256 of 16 KiB 49.5 instead of 54 µs. Two such programs are
+  11% and 15% smaller, and compile times stay about the same.
+- With `--jobs` above 1 the compiler spreads the work by the expected time of each
+  function, compiles support code while other threads finish, and lets each
+  thread free its own memory.
 - `--optimize` keeps values that move between stack slots along edges in one
   slot, leaves a register before a loop that does not use the value, updates
   numbers in memory with one instruction, and drops tests that an earlier
@@ -35,6 +44,13 @@ All notable changes to `wtime` are documented in this file.
 - With `--optimize`, a negative `i32` constant passed as the sixth or a later
   argument could arrive with wrong upper bits, so that `i64.extend_i32_u` of it
   gave another number.
+- An untyped `select` between two `v128` values gave a wrong result in modules of
+  64 KiB and more.
+- Executables with memory checks could crash after printing a trap message, where
+  they should exit with code 1.
+- With 32-bit memory, a function that loads a vector and only uses its first half
+  could trap although the address was valid, or not trap when only the first half
+  was inside the memory.
 
 ## [0.18.50] - 2026-12-24
 

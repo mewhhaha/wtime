@@ -31,7 +31,7 @@ recursive fn ssa_put_const(s: const Ssa&, a: X64Asm&, c: i64, to: i64) {
     if ssa_is_xmm(to) {
         let r = (to - 16) as! u8;
         if x.imm == 0 && (x.ty != ST_V128 || x.b == 0) { x64_sse_op(a, 0, 0x57, r, r); }
-        else if x.ty == ST_V128 { x64_movdqu_rip(a, r, x64_add_v128_rodata(a, x.imm, x.b as! u64)); }
+        else if x.ty == ST_V128 { x64_movdqu_rip(a, r, x64_add_v128_rodata(a, x.imm, s.wides[x.b])); }
         else if x.ty == ST_F32 { x64_movss_rip(a, r, x64_add_u32_rodata(a, x.imm as! u32)); }
         else { x64_movsd_rip(a, r, x64_add_u64_rodata(a, x.imm)); }
         return;
@@ -88,14 +88,30 @@ inline fn ssa_same_place(s: const Ssa&, x: i64, y: i64) -> bool {
     return ssa_is_memory(x) && ssa_is_memory(y) && ssa_offset(s, x) == ssa_offset(s, y);
 }
 
-// Runs the moves of the batch as if at once.
-fn ssa_run(s: Ssa&, a: X64Asm&) {
+// A register that holds nothing at a position, or -1. `moves` has the registers of the moves there.
+fn ssa_spare(s: const Ssa&, pos: i64, moves: u32) -> i64 {
+    var used = moves;
+    for x in s.ra_intervals {
+        if x.reg < 0 || x.reg >= 16 || x.start > pos || x.end <= pos { continue; }
+        used |= (1 as u32) << (x.reg as! u32);
+    }
+    let free = (if s.bare { s.vol } else { s.vol | s.ra_used & s.pres }) & ~used;
+    return if free == 0 { -1 } else { ssa_lowest(free) };
+}
+
+// Runs the moves of the batch as if at once. At the edge of a block, pos says where that is.
+fn ssa_run(s: Ssa&, a: X64Asm&, pos: i64 = -1) {
     var k: i64 = 0;
     while k < s.ra_batch.len {
         if ssa_same_place(s, s.ra_batch[k].from, s.ra_batch[k].to) {
             s.ra_batch[k] = s.ra_batch[s.ra_batch.len - 1];
             s.ra_batch.pop();
         } else { k += 1; }
+    }
+    var used: u32 = 0;
+    for x in s.ra_batch {
+        if ssa_is_gpr(x.from) { used |= (1 as u32) << (x.from as! u32); }
+        if ssa_is_gpr(x.to) { used |= (1 as u32) << (x.to as! u32); }
     }
     while s.ra_batch.len > 0 {
         var moved = false;
@@ -122,6 +138,14 @@ fn ssa_run(s: Ssa&, a: X64Asm&) {
         while s.ra_batch[k].from <= -10 { k += 1; }
         let x = s.ra_batch[k];
         if ssa_is_gpr(x.from) && ssa_is_gpr(x.to) {
+            // Moves through a spare register are faster than exchanges, but do not make code smaller.
+            let spare = if pos >= 0 { ssa_spare(s, pos, used) } else { -1 };
+            if spare >= 0 {
+                x64_mov_rr(a, true, spare as! u8, x.to as! u8);
+                used |= (1 as u32) << (spare as! u32);
+                for j in 0..s.ra_batch.len { if s.ra_batch[j].from == x.to { s.ra_batch[j].from = spare; } }
+                continue;
+            }
             x64_xchg_rr(a, x.to as! u8, x.from as! u8);
             for j in 0..s.ra_batch.len {
                 if j == k { continue; }
@@ -643,9 +667,9 @@ inline fn ssa_in_frame(s: const Ssa&, l: i64) -> bool { return l >= LOC_SLOT || 
 
 // Finds the blocks that need no frame because no block on the way to them, nor they themselves, writes a register
 // that the function preserves, writes a slot or calls. Only useful when the function can return from one of them.
-fn ssa_find_bare(s: Ssa&, params: i64, layout: const i64[:]) {
+fn ssa_find_bare(s: Ssa&, layout: const i64[:]) {
     for b in s.ra_layout { s.blocks[b].bare = false; s.blocks[b].entry = -1; }
-    if s.ra_used & s.pres == 0 && !s.ra_checked && s.ra_out_bytes == 0 && s.ra_frame == 0 || params > 5 { return; }
+    if s.ra_used & s.pres == 0 && !s.ra_checked && s.ra_out_bytes == 0 && s.ra_frame == 0 || s.extra > 0 { return; }
     s.marks.clear();
     s.marks.resize(s.blocks.len, 0);
     s.work.clear();
@@ -686,7 +710,7 @@ fn ssa_find_bare(s: Ssa&, params: i64, layout: const i64[:]) {
     var returns = false;
     for b in layout {
         if s.marks[b] != 0 { continue; }
-        if s.blocks[b].term == SO_RET && !ssa_rare(s.blocks[b]) { returns = true; }
+        if s.blocks[b].term == SO_RET && !ssa_rare(s, b) { returns = true; }
         if s.blocks[b].term == SO_JUMP { continue; }
         for k in 0..ssa_succ_count(s, b) {
             let t = ssa_target(s, ssa_succ(s, b, k));
@@ -702,7 +726,7 @@ fn ssa_find_bare(s: Ssa&, params: i64, layout: const i64[:]) {
 fn ssa_edge_moves(s: Ssa&, a: X64Asm&, order: const i64[:], place: i64) {
     var k = ssa_lower_bound(order, place << 32);
     while k < order.len && order[k] >> 32 == place { ssa_batch(s, s.ra_edges[order[k] & 0xFFFFFFFF]); k += 1; }
-    if s.ra_batch.len > 0 { ssa_run(s, a); }
+    if s.ra_batch.len > 0 { ssa_run(s, a, if place & 1 == 1 { s.blocks[place >> 1].to - 1 } else { s.blocks[place >> 1].from }); }
 }
 
 // Stores values made at pos, or at the start of a block, that keep a copy in their slot.
@@ -739,7 +763,7 @@ fn ssa_emit(s: Ssa&, a: X64Asm&, m: const wdec::Module&, params: i64, traps: X64
         s.ra_checked = s.ra_frame > 4096;
         for c in s.ra_code { if c.op == SO_CALL { s.ra_checked = true; break; } }
     }
-    ssa_find_bare(s, params, layout);
+    ssa_find_bare(s, layout);
     ssa_chain(s, layout);
     for b in layout { if s.blocks[b].entry >= 0 { s.blocks[b].entry = x64_new_label(a); } }
     if !s.blocks[layout[0]].bare { ssa_enter(s, a); }
@@ -853,6 +877,12 @@ fn ssa_emit(s: Ssa&, a: X64Asm&, m: const wdec::Module&, params: i64, traps: X64
                     if x.scale == 0 && x.imm == 0 && p & 7 == 5 { let t = p; p = q; q = t; }
                     ssa_lea(a, x.c == 0, d, p as! u8, q as! u8, x.scale, x.imm as! i32);
                 }
+            } else if c.op == SO_CHECK {
+                let l = ssa_loc(s, s.values[v].a, pos);
+                if ssa_is_gpr(l) { x64_cmp_rr(a, true, l as! u8, R13); }
+                else if ssa_is_memory(l) { x64_alu_rm(a, true, 0x39, R13, RSP, ssa_offset(s, l)); }
+                else { s.failed = true; }
+                x64_jcc(a, CC_AE, traps.bounds);
             } else if c.op == SO_COPY { ssa_emit_copy(s, a, v, pos); }
             else if ssa_loads(c.op) { ssa_emit_load(s, a, v, pos); }
             else if ssa_stores(c.op) { ssa_emit_store(s, a, v, pos); }
@@ -923,13 +953,15 @@ fn ssa_compile(s: Ssa&, a: X64Asm&, m: const wdec::Module&, body: i64, traps: X6
     let ty = m.subtypes[m.functions[body]];
     let b = m.bodies[body];
     if s.labels[f] < 0 || b.insns_len > SSA_MAX_INSNS { return false; }
-    s.values.clear(); s.list.clear(); s.args.clear(); s.stack.clear(); s.loads.clear(); s.load_pool.clear();
+    s.values.clear(); s.wides.clear(); s.list.clear(); s.args.clear(); s.stack.clear(); s.loads.clear(); s.load_pool.clear();
     s.kinds.clear();
     s.failed = false;
     s.state = 0;
     s.body = body;
     s.results = ty.len2;
     s.locals = ty.len1 + b.locals_len;
+    s.places.clear();
+    s.extra = ssa_places(m, ty, s.places);
     for p in 0..ty.len1 { s.kinds.push(ssa_kind(m.val_types[ty.start1 + p])); }
     for l in 0..b.locals_len { s.kinds.push(ssa_kind(m.local_types[b.locals_start + l])); }
     for k in s.kinds { if k == 9 { return false; } }
@@ -947,11 +979,7 @@ fn ssa_compile(s: Ssa&, a: X64Asm&, m: const wdec::Module&, body: i64, traps: X6
     while size < b.insns_len { size *= 2; }
     s.heads.clear();
     s.heads.resize(size, -1);
-    s.def_keys.clear();
-    s.def_keys.resize(size * 2, 0);
-    s.def_values.clear();
-    s.def_values.resize(size * 2, -1);
-    s.defs = 0;
+    ssa_clear_definitions(s, size * 2);
     ssa_fill(s, m, ty.len1);
     if s.failed { return false; }
     ssa_mark(s);
@@ -1024,54 +1052,113 @@ fn ssa_find_writes(s: Ssa&, m: const wdec::Module&) {
 
 // Gives every function that can pass everything in registers an entry of that kind.
 fn ssa_prepare(s: Ssa&, a: X64Asm&, m: const wdec::Module&, fast_lbls: const i64[:]) {
-    ssa_find_writes(s, m);
     s.labels.clear();
     s.labels.append(fast_lbls);
     for body, i in m.bodies {
         let f = (m.imported_funcs as i64) + i;
         let ty = m.subtypes[m.functions[i]];
-        if !ssa_signature(m, ty, if s.guarded { 7 } else { 5 }) { s.labels[f] = -1; }
-        else if s.labels[f] < 0 && (s.guarded || ty.len2 > 2) { s.labels[f] = x64_new_label(a); }
+        if !ssa_signature(m, ty, if s.library { 7 } else { 5 }) { s.labels[f] = -1; }
+        else if s.labels[f] < 0 && (s.library || ty.len2 > 2) { s.labels[f] = x64_new_label(a); }
     }
+}
+
+fn ssa_start_module(s: Ssa&, a: const X64Asm&, m: const wdec::Module&, stack_trap: i64, library: bool) {
+    s.memory64 = m.memories[0].index_type == wtype::IndexType.I64;
+    s.guarded = !a.trusted64;
+    s.library = library;
+    s.checks = s.memory64 && !a.trusted64;
+    s.least = m.memories[0].limits.min << m.memories[0].page_size_log2;
+    s.stack_trap = stack_trap;
+    // With R13 and R14 free, the usual generator treats R10 and RSI as volatile.
+    let wide = library || a.free_r13_r14;
+    s.vol = if wide { SSA_LIBRARY_VOLATILE } else { SSA_VOLATILE };
+    s.pres = if wide { SSA_LIBRARY_PRESERVED } else if a.free_r14 && a.view == 0 { SSA_PRESERVED | 0x4000 } else { SSA_PRESERVED };
+}
+
+// Whether the generator can compile functions of this module at all. The rest depends on each function.
+fn ssa_program(a: const X64Asm&, m: const wdec::Module&) -> bool {
+    return a.native_program && (a.trusted64 || a.implicit_guards || a.implicit_guards64) && !a.exceptions && !a.native_gc && !a.baseline && !a.small
+        && !a.recording_layout && !a.splitting && !a.outlining && !a.windows_abi && m.memories.len == 1 && m.imported_memories == 0 && m.tags.len == 0;
+}
+
+// For one function of a program whose other functions are not decoded. It has a register entry in labels.
+fn ssa_body(s: Ssa&, a: X64Asm&, m: const wdec::Module&, bi: i64, func_lbls: const i64[:], fast_lbls: const i64[:], traps: X64Traps, stubs: ColdStubPool&) -> bool {
+    if s.writes.len == 0 {
+        ssa_start_module(s, a, m, -1, false);
+        s.writes.resize(func_lbls.len, true);
+        s.labels.append(fast_lbls);
+        for t, i in m.functions {
+            if !ssa_signature(m, m.subtypes[t], 5) { s.labels[(m.imported_funcs as i64) + i] = -1; }
+        }
+    }
+    if !ssa_compile(s, a, m, bi, traps, func_lbls, stubs) { return false; }
+    let f = (m.imported_funcs as i64) + bi;
+    ssa_stack_entry(s.labels[..], a, m, f, func_lbls[f], s.library);
+    return true;
 }
 
 // Compile the functions that this generator can handle. All of them go before the other generator starts, so that the
 // arrays of the two are never open together: each array reserves its own part of the address space. A function whose skip
 // is set has no code of its own, and one whose leave is set gets its code from the other generator.
 fn ssa_bodies(a: X64Asm&, m: const wdec::Module&, skip: const bool[:], leave: const bool[:], fast_lbls: const i64[:], func_lbls: const i64[:],
-              traps: X64Traps, stubs: ColdStubPool&, stack_trap: i64, labels: i64[>..]&, done: bool[>..]&) {
-    let guarded = !a.trusted64;
-    var s = Ssa {
-        guarded: guarded,
-        memory64: m.memories[0].index_type == wtype::IndexType.I64,
-        stack_trap: stack_trap,
-        vol: if guarded { SSA_LIBRARY_VOLATILE } else { SSA_VOLATILE },
-        pres: if guarded { SSA_LIBRARY_PRESERVED } else { SSA_PRESERVED },
-        ..
-    };
+              traps: X64Traps, stubs: ColdStubPool&, stack_trap: i64, library: bool, labels: i64[>..]&, done: bool[>..]&) {
+    var s = Ssa {};
+    ssa_start_module(s, a, m, stack_trap, library);
+    ssa_find_writes(s, m);
     ssa_prepare(s, a, m, fast_lbls);
     for bi in m.bodies.len { done.push(!skip[bi] && !leave[bi] && ssa_compile(s, a, m, bi, traps, func_lbls, stubs)); }
     labels.append(s.labels[..]);
 }
 
+// Leaves the functions that run once in a while to the usual generator, which compiles faster: those without a loop that
+// no loop calls either.
+fn ssa_leave_cold(m: const wdec::Module&, leave: bool[>..]&) {
+    var hot: bool[>..] = [];
+    hot.resize(m.bodies.len, false);
+    let imported = m.imported_funcs as! i64;
+    for body, bi in m.bodies {
+        var depth: i64 = 0;
+        var inside: i64 = -1;
+        for ip in body.insns_start..body.insns_start + body.insns_len {
+            let ins = m.insns[ip];
+            let op = ins.opcode;
+            if op == 0x03 { hot[bi] = true; if inside < 0 { inside = depth; } }
+            if op == 0x02 || op == 0x03 || op == 0x04 { depth += 1; }
+            else if op == 0x0B { depth -= 1; if depth == inside { inside = -1; } }
+            else if op == 0x10 && inside >= 0 && SSA_CALLED && ins.a as! i64 >= imported { hot[ins.a as! i64 - imported] = true; }
+        }
+    }
+    for bi in 0..m.bodies.len { if !hot[bi] { leave[bi] = true; } }
+}
+const SSA_CALLED: bool = true;
+
 // The stack entry of a function that has a register entry.
 fn ssa_stack_entry(labels: const i64[:], a: X64Asm&, m: const wdec::Module&, f: i64, stack: i64, library: bool) {
     let ty = m.subtypes[wdec_func_type(m, f as! u32)];
-    let extra = max(ty.len1 - 5, 0);
+    var places: i64[>..] = [];
+    let extra = ssa_places(m, ty, places);
+    let width = ssa_width(m, ty.start1, ty.len1);
+    let results = ssa_width(m, ty.start2, ty.len2);
     x64_bind(a, stack);
     a.last_push_end = -1;
-    for k in 0..extra {
-        let from = ((ty.len1 - 6 - k) * 8 + 8 + k * 8) as! i32;
-        if library && ssa_kind(m.val_types[ty.start1 + 5 + k]) == 4 { x64_mov_rm(a, false, RAX, RSP, from); x64_push(a, RAX); }
+    for place, k in places {
+        if place >= 0 { continue; }
+        let from = ((width - ssa_width(m, ty.start1, k + 1)) * 8 + 8 + (-1 - place) * 8) as! i32;
+        if library && ssa_kind(m.val_types[ty.start1 + k]) == 4 { x64_mov_rm(a, false, RAX, RSP, from); x64_push(a, RAX); }
         else { x64_push_m(a, RSP, from); }
     }
-    for k in 0..min(ty.len1, 5) { x64_mov_rm(a, !library || ssa_kind(m.val_types[ty.start1 + k]) != 4, VS_FAST_ARGS[k], RSP, ((ty.len1 - 1 - k) * 8 + 8 + extra * 8) as! i32); }
+    for place, k in places {
+        let from = ((width - ssa_width(m, ty.start1, k + 1)) * 8 + 8 + extra * 8) as! i32;
+        if place >= LOC_XMM { x64_movdqu_rm(a, (place - LOC_XMM) as! u8, RSP, from); }
+        else if place >= 0 { x64_mov_rm(a, !library || ssa_kind(m.val_types[ty.start1 + k]) != 4, place as! u8, RSP, from); }
+    }
     x64_call(a, labels[f]);
     if extra > 0 { x64_add_ri(a, true, RSP, (extra * 8) as! i32); }
     // Results take the place of the arguments, below the return address.
     x64_movsd_rm(a, 15, RSP, 0);
-    x64_lea_disp(a, RSP, RSP, ((ty.len1 - ty.len2) * 8) as! i32);
-    for k in 0..ty.len2 { x64_mov_mr(a, true, RSP, ((ty.len2 - 1 - k) * 8 + 8) as! i32, SSA_RESULTS[k]); }
+    x64_lea_disp(a, RSP, RSP, ((width - results) * 8) as! i32);
+    if ty.len2 == 1 && results == 2 { x64_movdqu_mr(a, RSP, 8, 0); }
+    else { for k in 0..ty.len2 { x64_mov_mr(a, true, RSP, ((ty.len2 - 1 - k) * 8 + 8) as! i32, SSA_RESULTS[k]); } }
     x64_movsd_mr(a, RSP, 0, 15);
     x64_ret(a);
 }
@@ -1079,25 +1166,39 @@ fn ssa_stack_entry(labels: const i64[:], a: X64Asm&, m: const wdec::Module&, f: 
 // A register entry for a function that the other generator compiled with only a stack entry.
 fn ssa_register_entry(labels: const i64[:], a: X64Asm&, m: const wdec::Module&, f: i64, stack: i64, library: bool) {
     let ty = m.subtypes[wdec_func_type(m, f as! u32)];
+    var places: i64[>..] = [];
+    let extra = ssa_places(m, ty, places);
     x64_bind(a, labels[f]);
     a.last_push_end = -1;
     // The stack convention does not preserve these.
     let lost: const u8[:] = if library { SSA_LOST[3..5] } else { SSA_LOST[..] };
     for r in lost { x64_push(a, r); }
-    let saved = lost.len * 8;
-    for k in 0..ty.len1 {
-        if k < 5 { x64_push(a, VS_FAST_ARGS[k]); }
-        else { x64_push_m(a, RSP, (saved + 8 + (ty.len1 - 1 - k) * 8 + k * 8) as! i32); }
+    var pushed = lost.len * 8;
+    for place in places {
+        if place >= LOC_XMM {
+            x64_sub_ri(a, true, RSP, 16);
+            x64_movdqu_mr(a, RSP, 0, (place - LOC_XMM) as! u8);
+            pushed += 16;
+            continue;
+        }
+        if place >= 0 { x64_push(a, place as! u8); }
+        else { x64_push_m(a, RSP, (pushed + 8 + (extra + place) * 8) as! i32); }
+        pushed += 8;
     }
     x64_call(a, stack);
-    var k = ty.len2 - 1;
-    while k >= 0 {
-        x64_pop(a, SSA_RESULTS[k]);
-        if ssa_kind(m.val_types[ty.start2 + k]) == 4 { x64_mov_rr(a, false, SSA_RESULTS[k], SSA_RESULTS[k]); }
-        k -= 1;
+    if ty.len2 == 1 && m.val_types[ty.start2].kind == wtype::ValKind.V128 {
+        x64_movdqu_rm(a, 0, RSP, 0);
+        x64_add_ri(a, true, RSP, 16);
+    } else {
+        var k = ty.len2 - 1;
+        while k >= 0 {
+            x64_pop(a, SSA_RESULTS[k]);
+            if ssa_kind(m.val_types[ty.start2 + k]) == 4 { x64_mov_rr(a, false, SSA_RESULTS[k], SSA_RESULTS[k]); }
+            k -= 1;
+        }
     }
     a.last_push_end = -1;
-    k = lost.len - 1;
+    var k = lost.len - 1;
     while k >= 0 { x64_pop(a, lost[k]); k -= 1; }
     x64_ret(a);
 }

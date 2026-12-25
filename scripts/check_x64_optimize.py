@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare random programs built with and without --optimize, and as libraries with the C backend."""
+"""Compare random programs built with and without --optimize and --opt-size, and as libraries with the C backend."""
 
 import argparse
 import ctypes
@@ -40,13 +40,15 @@ def constant(rng, kind):
 
 
 class Function:
-    def __init__(self, rng, name, earlier, library=False):
+    def __init__(self, rng, name, earlier, traps=False, wide=True):
         self.rng = rng
-        self.library = library  # addresses have 32 bits, and some operations trap
+        self.traps = traps  # some operations trap
+        self.wide = wide  # addresses have 64 bits
         self.name = name
         self.earlier = earlier  # functions it may call
-        self.params = [rng.choice(SCALARS + ["i64", "i32", "i32"]) for _ in range(rng.choice([0, 1, 2, 3, 4, 5, 6, 7, 9]))]
-        self.results = [rng.choice(SCALARS + ["i64", "i32"]) for _ in range(rng.choice([0, 1, 1, 1, 2, 3, 4, 5]))]
+        vectors = ["v128"] if traps and wide else []
+        self.params = [rng.choice(SCALARS + ["i64", "i32", "i32"] + vectors) for _ in range(rng.choice([0, 1, 2, 3, 4, 5, 6, 7, 9]))]
+        self.results = [rng.choice(SCALARS + ["i64", "i32"] + vectors) for _ in range(rng.choice([0, 1, 1, 1, 2, 3, 4, 5]))]
         self.small = rng.random() < 0.35  # short enough to be inlined
         self.locals = [rng.choice(TYPES) for _ in range(rng.randint(1, 3) if self.small else rng.randint(3, 14))] + ["i32", "i64"]
         self.loops = 0
@@ -63,11 +65,13 @@ class Function:
 
     def address(self, depth):
         """An address inside memory, and an offset to add to it."""
-        if not self.library:
-            return self.address64(depth)
         rng = self.rng
-        if rng.random() < 0.02:  # near the end of memory, or far after it
-            return f"(i32.or {self.value('i32', depth - 1)} (i32.const {rng.choice([65535, 65532, 65528, 65520, 0x7FFF0000])}))", rng.choice([0, 1, 8, 16, 70000, 0xFFFFFFF0])
+        kind = "i64" if self.wide else "i32"
+        if self.traps and rng.random() < 0.02:  # near the end of memory, or far after it
+            far = [65535, 65532, 65528, 65520, 0x7FFF0000] + ([1 << 32, 1 << 47, -8, -65536] if self.wide else [])
+            return f"({kind}.or {self.value(kind, depth - 1)} ({kind}.const {rng.choice(far)}))", rng.choice([0, 1, 8, 16, 70000, 0xFFFFFFF0])
+        if self.wide:
+            return self.address64(depth)
         if rng.random() < 0.4:
             index = f"(i32.and {self.value('i32', depth - 1)} (i32.const 4095))"
             return f"(i32.{rng.choice(['shl', 'mul'])} {index} (i32.const {rng.choice([0, 1, 2, 3])}))", rng.choice([0, 0, 1, 4, 8, 100, 4096])
@@ -95,6 +99,8 @@ class Function:
         roll = rng.random()
         if rng.random() < 0.1:
             return f"(select {self.value(kind, depth - 1)} {self.value(kind, depth - 1)} {self.condition(depth)})"
+        if rng.random() < 0.06:
+            return self.carried(kind, depth)
         if roll < 0.2:
             address, offset = self.address(depth)
             return f"({rng.choice(LOADS[kind])} offset={offset} {address})"
@@ -124,7 +130,7 @@ class Function:
             return self.condition(depth)
         if roll < 0.6:
             operation = rng.choice(["div_s", "div_u", "rem_s", "rem_u"])
-            if self.library and rng.random() < 0.1:
+            if self.traps and rng.random() < 0.1:
                 return f"({kind}.{operation} {self.value(kind, depth - 1)} {self.value(kind, depth - 1)})"
             divisor = f"({kind}.or {self.value(kind, depth - 1)} ({kind}.const {rng.choice([1, 1, 1, 3, 7, -1])}))"
             if operation == "div_s":  # the smallest number divided by -1 traps
@@ -132,15 +138,33 @@ class Function:
             return f"({kind}.{operation} {self.value(kind, depth - 1)} {divisor})"
         return f"({kind}.{rng.choice(BINARY)} {self.value(kind, depth - 1)} {self.value(kind, depth - 1)})"
 
+    def carried(self, kind, depth):
+        """A block that leaves a value, which some branches carry out."""
+        rng = self.rng
+        inner = lambda: self.value(kind, depth - 1)
+        self.labels += 1
+        out, near = f"v{self.labels}", f"v{self.labels}n"
+        value = rng.choice([inner, lambda: f"(loop (result {kind}) {inner()})"])()
+        shape = rng.randrange(4)
+        if shape == 0:  # sometimes all cases go to one block
+            targets = " ".join(f"${rng.choice([out, near])}" for _ in range(rng.randint(1, 3)))
+            last = f"(block ${near} (result {kind}) (br_table {targets} {value} {self.value('i32', 1)}))"
+            return f"(block ${out} (result {kind}) {last} {f'(drop) {inner()}' if rng.random() < 0.5 else ''})"
+        if shape == 1:
+            return f"(block ${out} (result {kind}) (drop (br_if ${out} {value} {self.condition(1)})) {inner()})"
+        if shape == 2:
+            return f"(if (result {kind}) {self.condition(1)} (then {value}) (else {inner()}))"
+        return value
+
     def unary(self, kind, depth):
         rng = self.rng
         inner = lambda other: self.value(other, depth - 1)
         if rng.random() < 0.15:
             source = rng.choice(["f32", "f64"])
-            saturate = "" if self.library and rng.random() < 0.1 else "sat_"
+            saturate = "" if self.traps and rng.random() < 0.1 else "sat_"
             return f"({kind}.trunc_{saturate}{source}_{rng.choice('su')} {inner(source)})"
-        if self.library and kind == "i32" and rng.random() < 0.05:
-            return rng.choice(["(memory.size)", f"(memory.grow (i32.and {inner('i32')} (i32.const 3)))"])
+        if self.traps and kind == ("i64" if self.wide else "i32") and rng.random() < 0.05:
+            return rng.choice(["(memory.size)", f"(memory.grow ({kind}.and {inner(kind)} ({kind}.const 3)))"])
         if kind == "i32":
             return rng.choice([
                 lambda: f"(i32.wrap_i64 {inner('i64')})", lambda: f"(i32.{rng.choice(['clz', 'ctz', 'popcnt', 'extend8_s', 'extend16_s'])} {inner('i32')})",
@@ -191,12 +215,10 @@ class Function:
         if roll < 0.64:
             size = rng.choice([0, 1, 3, 4, 8, 12, 15, 16, 17, 24, 31, 32, 40, 63, 64, 65, 200])
             target, source = self.address(1)[0], self.address(1)[0]
-            if self.library:
-                length = f"(i32.const {size})" if rng.random() < 0.8 else f"(i32.and {self.value('i32', 1)} (i32.const 127))"
-            else:
-                length = f"(i64.const {size})" if rng.random() < 0.8 else f"(i64.and {self.value('i64', 1)} (i64.const 127))"
-            if self.library and rng.random() < 0.1:
-                length = "(i32.const 5000)"
+            kind = "i64" if self.wide else "i32"
+            length = f"({kind}.const {size})" if rng.random() < 0.8 else f"({kind}.and {self.value(kind, 1)} ({kind}.const 127))"
+            if self.traps and rng.random() < 0.1:
+                length = f"({kind}.const 5000)"
             return rng.choice([f"(memory.copy {target} {source} {length})", f"(memory.fill {target} {self.value('i32', 1)} {length})"])
         if roll < 0.72 and self.earlier and self.calls < 3 and (not loop or any(callee.leaf() for callee in self.earlier)):
             self.calls += 1
@@ -204,7 +226,7 @@ class Function:
             arguments = " ".join(self.value(kind, 2) for kind in callee.params)
             sets = " ".join(f"(local.set {rng.choice([k for k, t in enumerate(self.kinds()[:-2]) if t == kind])})" if kind in self.kinds()[:-2] else "drop"
                             for kind in reversed(callee.results))
-            if self.library and rng.random() < 0.15:  # through the table
+            if self.traps and rng.random() < 0.15:  # through the table
                 types = f"(param {' '.join(callee.params)}) (result {' '.join(callee.results)})"
                 return f"(call_indirect {types} {arguments} (i32.const {callee.name[1:]})) {sets}"
             return f"(call ${callee.name} {arguments}) {sets}"
@@ -326,32 +348,50 @@ HELPERS = """(global $i32 (mut i32) (i32.const 7))
         (if (result f32) (f32.eq (local.get 0) (local.get 0)) (then (local.get 0)) (else (f32.const 7))))"""
 
 
-def library(rng, count):
-    """A library of random functions. Each export c0, c1, ... calls one and returns a hash of its results."""
+def exports(rng, count, wide):
+    """Random functions, some of which trap, an export c0, c1, ... for each call, and an export with a hash of all state."""
     functions = []
     for index in range(count):
-        functions.append(Function(rng, f"f{index}", functions[-8:], True))
+        functions.append(Function(rng, f"f{index}", functions[-8:], True, wide))
     texts = [function.text() for function in functions]
-    bits = {"i64": "{}", "i32": "(i64.extend_i32_u {})", "f64": "(i64.reinterpret_f64 (call $clean_f64 {}))", "f32": "(i64.extend_i32_u (i32.reinterpret_f32 (call $clean_f32 {})))"}
+    bits = {"i64": "{}", "i32": "(i64.extend_i32_u {})", "f64": "(i64.reinterpret_f64 (call $clean_f64 {}))", "f32": "(i64.extend_i32_u (i32.reinterpret_f32 (call $clean_f32 {})))",
+            "v128": "(i64x2.extract_lane 0 (i8x16.shuffle 0 1 18 19 4 5 30 31 8 9 10 11 12 13 14 15 {0} {0}))"}
     calls = []
     for number, function in enumerate(function for function in functions for _ in range(3)):
         arguments = " ".join(constant(rng, kind) for kind in function.params)
         local = " ".join(f"(local $r{k} {kind})" for k, kind in enumerate(function.results))
         sets = " ".join(f"(local.set $r{k})" for k in reversed(range(len(function.results))))
         mix = "".join(f"(local.set $h (i64.add (i64.mul (local.get $h) (i64.const 31)) {bits[kind].format(f'(local.get $r{k})')}))" for k, kind in enumerate(function.results))
-        calls.append(f'(func (export "c{number}") (param i32) (result i64) {local} (local $h i64) (call ${function.name} {arguments}) {sets} {mix} (local.get $h))')
-    return f"""(module
-      (memory (export "memory") 1 2)
+        calls.append(f'(func $c{number} (export "c{number}") (param i32) (result i64) {local} (local $h i64) (call ${function.name} {arguments}) {sets} {mix} (local.get $h))')
+    size, pages = ("i64", "(memory.size)") if wide else ("i32", "(i64.extend_i32_u (memory.size))")
+    return f"""
+      (memory (export "memory") {size} 1 2)
       (table funcref (elem {' '.join(f'${function.name}' for function in functions)}))
       {HELPERS}
-      (func (export "state") (param i32) (result i64) (local $at i32) (local $h i64)
+      (func $state (export "state") (param i32) (result i64) (local $at {size}) (local $h i64)
         (local.set $h (i64.add (i64.mul (i64.extend_i32_u (global.get $i32)) (i64.const 31)) (global.get $i64)))
-        (local.set $h (i64.add (i64.mul (local.get $h) (i64.const 31)) (i64.extend_i32_u (memory.size))))
+        (local.set $h (i64.add (i64.mul (local.get $h) (i64.const 31)) {pages}))
         (loop $next
           (local.set $h (i64.add (i64.mul (local.get $h) (i64.const 31)) (i64.load (local.get $at))))
-          (br_if $next (i32.lt_u (local.tee $at (i32.add (local.get $at) (i32.const 8))) (i32.mul (memory.size) (i32.const 65536)))))
+          (br_if $next ({size}.lt_u (local.tee $at ({size}.add (local.get $at) ({size}.const 8))) ({size}.mul (memory.size) ({size}.const 65536)))))
         (local.get $h))
-      {"".join(texts)} {"".join(calls)})"""
+      {"".join(texts)} {"".join(calls)}"""
+
+
+def library(rng, count):
+    return f"(module {exports(rng, count, False)})"
+
+
+def checked(rng, count, wide):
+    """A program that runs the calls after the first few, as many as it has arguments, until one traps."""
+    calls = " ".join(f"""(if (i64.le_u (local.get $first) (i64.const {n}))
+      (then (call $print (i64.const {n})) (call $line) (call $print (call $c{n} (i32.const 0))) (call $line) (call $print (call $state (i32.const 0))) (call $line)))""" for n in range(3 * count))
+    return f"""(module
+      (import "goose" "print_i64" (func $print (param i64)))
+      (import "goose" "newline" (func $line))
+      (import "env" "gs_os_arg_count" (func $arguments (result i64)))
+      {exports(rng, count, wide)}
+      (func (export "_start") (local $first i64) (local.set $first (i64.sub (call $arguments) (i64.const 1))) {calls}))"""
 
 
 DEEP = """(module (memory (export "memory") 1 1) (global $depth (mut i32) (i32.const 0)) (table funcref (elem $table))
@@ -485,18 +525,55 @@ def check_libraries(args, directory):
     print(f"{args.libraries} random libraries match the C backend in {checked} calls, {traps} of them traps, on {', '.join(targets)}")
 
 
+def check_programs(args, directory):
+    """Programs that keep their memory checks: what they print until they trap, and how they end."""
+    wat, wasm = directory / "p.wat", directory / "p.wasm"
+    lines = traps = 0
+    for seed in range(args.first, args.first + args.programs):
+        rng = random.Random(seed)
+        wat.write_text(checked(rng, args.functions, seed % 3 != 0))
+        subprocess.run(["wat2wasm", "--enable-memory64", wat, "-o", wasm], check=True)
+        if seed % 2:  # modules of 64 KiB and more are compiled in parallel
+            wasm.write_bytes(wasm.read_bytes() + b"\0\x84\x80\x04\x03pad" + bytes(65536))
+        programs = []
+        for name, options in [("small", ["--opt-size"]), ("usual", []), ("one", ["--jobs", "1", "--target-cpu", "x86-64-v2"]), ("whole", ["--whole-program"])]:
+            programs.append(directory / f"p-{name}")
+            subprocess.run([args.aot, wasm, "--backend", "x64", *options, "-o", programs[-1]], check=True)
+        first = 0
+        while first < 3 * args.functions:
+            results = [subprocess.run([program] + ["x"] * first, capture_output=True, timeout=60) for program in programs]
+            outcomes = [(result.returncode, result.stdout, result.stderr) for result in results]
+            for program, outcome in zip(programs, outcomes):
+                if outcome != outcomes[0]:
+                    if args.keep:
+                        args.keep.write_bytes(wat.read_bytes())
+                    raise SystemExit(f"program {seed}: {program.name} from call {first} ends with {outcome[0]} {outcome[2]} after {outcome[1][-60:]}, "
+                                     f"instead of {outcomes[0][0]} {outcomes[0][2]} after {outcomes[0][1][-60:]}")
+            code, output, _ = outcomes[0]
+            printed = output.split()
+            lines += len(printed)
+            if code == 0:
+                break
+            traps += 1
+            first = int(printed[-1 if len(printed) % 3 == 1 else -3]) + 1  # after the call that trapped
+    assert traps or args.programs < 5, "no program trapped"
+    print(f"{args.programs} random programs with memory checks print the same {lines} lines and trap {traps} times like their --opt-size builds")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--aot", default=str(ROOT / "build/wtime-aot"))
     parser.add_argument("--first", type=int, default=1)
     parser.add_argument("--seeds", type=int, default=40)
     parser.add_argument("--libraries", type=int, default=30)
+    parser.add_argument("--programs", type=int, default=30, help="how many programs that keep their memory checks")
     parser.add_argument("--functions", type=int, default=12)
     parser.add_argument("--keep", type=Path, help="write the first differing module here")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as directory:
         directory = Path(directory)
         check_libraries(args, directory)
+        check_programs(args, directory)
         wat, wasm, program, counts = directory / "m.wat", directory / "m.wasm", directory / "m", directory / "m.counts"
         lines = 0
         for seed in range(args.first, args.first + args.seeds):
