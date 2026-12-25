@@ -62,7 +62,7 @@ fn main() {
     else if !tier { waot::epoch_entry(direct,object.windows); }
     let symbol = if tier { "" } else if scalar { "wtime_aot_abi_version" } else { "wtime_engine_increment_epoch" };
     check(waot::compile_x64_with_linker(m,true,host.code.len == 0,NUMBERS,PROCESS,&pgo,out,
-        symbol,direct.code,false,false,false,null,[],2,null,false,host.code,&object,waot::c_binding));
+        symbol,direct.code,false,false,false,null,[],2,null,false,host.code,&object,waot::x64_no_pieces,waot::c_binding));
     if !write_file_atomic(argv[2],out) { exit(1); }
     if archive {
         var assembly: u8[>..] = [];

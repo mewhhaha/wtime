@@ -132,7 +132,7 @@ fn compile_x64_inline_library(m: const wdec::Module&, specs: const CrossModuleIn
     var labels: i64[>..] = [];
     for _ in wdec::mod_total_funcs(m) { labels.push(x64_new_label(a)); }
     let err = compile_x64_with_labels(a,m,true,false,"","",null,out,"","",spectre,
-                                       false,false,false,true,false,labels,null,null,pending) {
+                                       false,false,false,true,false,labels,null,null,pending,x64_no_pieces) {
         asm, module, imp, trap, init, functions => -1 as i64
     };
     if wtype::err_is_ok(err) { return true; }

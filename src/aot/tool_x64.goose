@@ -12,7 +12,7 @@ fn tool_compile(m: const wdec::Module&, numbers: const u8[:], process: const u8[
     var host = X64Asm {};
     tool_prefix(host,imports);
     return compile_x64_with_linker(m,false,false,numbers,process,null,image,
-        "","",false,false,false,null,[],2,null,false,host.code) {
+        "","",false,false,false,null,[],2,null,false,host.code,x64_no_pieces) {
         asm, module, imp, trap, init, functions =>
         let ty = module.subtypes[imp.type_idx];
         var stub: i64 = -1;

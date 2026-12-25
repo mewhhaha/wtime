@@ -4504,14 +4504,15 @@ fn x64_link_support(a: X64Asm&, bytes: const u8[:], traps: X64Traps, exit_lbl: i
     return wtype::err_ok();
 }
 
+fn x64_no_import(a: X64Asm&, m: const wdec::Module&, imp: wdec::ImportRec, trap: i64, init: i64, functions: const i64[:]) -> i64 { return -1; }
+fn x64_no_pieces(m: const wdec::Module&, blobs: X64ParallelBlobs&?) -> bool { return true; }
+
 fn compile_x64_elf(m: const wdec::Module&, cdylib: bool, guards: bool, support: const u8[:], process_lib: const u8[:], pgo: Pgo&?, out: u8[>..]&, spectre: bool = false, debug_info: bool = false, small: bool = false, pre_hr: const u64[:] = [], isa: i32 = 2,
     session: StoreSession&? = null, direct_exports: bool = false, compress: bool = false, typed_callbacks: bool = false, baseline: bool = false) -> wtype::Error {
-    compile_x64_with_linker(m,cdylib,guards,support,process_lib,pgo,out,"","",spectre,debug_info,small,null,pre_hr,isa,session,direct_exports,[],null,compress,typed_callbacks,baseline) { asm, module, imp, trap, init, functions => -1 as i64 }
+    compile_x64_with_linker(m,cdylib,guards,support,process_lib,pgo,out,"","",spectre,debug_info,small,null,pre_hr,isa,session,direct_exports,[],null,compress,typed_callbacks,baseline,x64_no_pieces,x64_no_import)
 }
 
-fn compile_x64_elf_parallel(m: const wdec::Module&, guards: bool, support: const u8[:], process_lib: const u8[:], blobs: X64ParallelBlobs&, out: u8[>..]&, isa: i32, library: bool, small: bool = false, compress: bool = false, typed_callbacks: bool = false, baseline: bool = false) -> wtype::Error {
-    compile_x64_with_linker(m,library,guards,support,process_lib,null,out,"","",false,false,small,&blobs,[],isa,null,false,[],null,compress,typed_callbacks,baseline) { asm, module, imp, trap, init, functions => -1 as i64 }
-}
+
 
 fn x64_merge_parallel_chunks(
     a: X64Asm&,
@@ -4522,7 +4523,7 @@ fn x64_merge_parallel_chunks(
     blobs: X64ParallelBlobs&,
     stack_trap: i64,
     grow_guards: bool,
-) {
+) -> bool {
     let total_funcs = wdec::mod_total_funcs(m);
     var fast_lbls: i64[>..] = [];
     fast_lbls.resize(total_funcs, -1);
@@ -4554,33 +4555,38 @@ fn x64_merge_parallel_chunks(
     var any_memmove = false;
     var any_small_chk: u64[3] = [0, 0, 0];
 
-    for ci in 0..blobs.starts.len {
-        let chunk = blobs.data[blobs.starts[ci]..blobs.ends[ci]];
-        // Header: 1B status + 8B locals + 8B insns + 4B flags + 24B small_chk_used + 4B nbodies + 4B code_len + 4B ro_len + 4B nfixups = 61B
-        let flags = binary::u32le(chunk, 17);
-        if (flags & 2) != 0 { any_memcpy = true; }
-        if (flags & 4) != 0 { any_mem_grow = true; }
-        if (flags & 8) != 0 { any_memset = true; }
-        if (flags & 16) != 0 { any_memmove = true; }
-        any_small_chk[0] |= binary::u64le(chunk, 21);
-        any_small_chk[1] |= binary::u64le(chunk, 29);
-        any_small_chk[2] |= binary::u64le(chunk, 37);
-        let nbodies = binary::u32le(chunk, 45) as i64;
-        let code_len = binary::u32le(chunk, 49) as i64;
-        let ro_len = binary::u32le(chunk, 53) as i64;
-        let nfixups = binary::u32le(chunk, 57) as i64;
-
+    var chunk: u8[>..] = [];
+    for piece in 0..blobs.pieces {
         x64_align_entry(a);
         while (a.rodata.len & 15) != 0 { a.rodata.push(0); }
         let code_base = a.code.len;
         let ro_base = a.rodata.len;
-        let bodies_off: i64 = 61;
-        let fixups_off = bodies_off + nbodies * 12;
-        let code_off = fixups_off + nfixups * 12;
-        let ro_off = code_off + code_len;
-
-        a.code.append(chunk[code_off..code_off + code_len]);
-        if ro_len > 0 { a.rodata.append(chunk[ro_off..ro_off + ro_len]); }
+        if blobs.handle > 0 { let _ = wtype::blob_take(a.code, blobs.handle, X64_LANES + piece); }
+        else { a.code.append(blobs.data[if piece > 0 { blobs.ends[piece - 1] } else { 0 }..blobs.ends[piece]]); }
+        let header = a.code.len - X64_PIECE_HEADER;
+        if header < code_base { blobs.ok = false; return false; }
+        blobs.locals += binary::u64le(a.code, header) as i64;
+        blobs.instructions += binary::u64le(a.code, header + 8) as i64;
+        blobs.type_work += binary::u64le(a.code, header + 16) as i64;
+        any_small_chk[0] |= binary::u64le(a.code, header + 24);
+        any_small_chk[1] |= binary::u64le(a.code, header + 32);
+        any_small_chk[2] |= binary::u64le(a.code, header + 40);
+        let flags = binary::u32le(a.code, header + 48);
+        if (flags & 2) != 0 { any_memcpy = true; }
+        if (flags & 4) != 0 { any_mem_grow = true; }
+        if (flags & 8) != 0 { any_memset = true; }
+        if (flags & 16) != 0 { any_memmove = true; }
+        let nbodies = binary::u32le(a.code, header + 52) as i64;
+        let code_end = code_base + (binary::u32le(a.code, header + 56) as i64);
+        let ro_len = binary::u32le(a.code, header + 60) as i64;
+        let nfixups = binary::u32le(a.code, header + 64) as i64;
+        // Only the code stays where it is.
+        a.rodata.append(a.code[code_end..code_end + ro_len]);
+        chunk.clear();
+        chunk.append(a.code[code_end + ro_len..header]);
+        a.code.resize(code_end, 0);
+        let bodies_off: i64 = 0;
+        let fixups_off = nbodies * 12;
 
         for k in 0..nbodies {
             let p = bodies_off + k * 12;
@@ -4669,6 +4675,7 @@ fn x64_merge_parallel_chunks(
             a.labels[func_lbls[fidx]] = a.labels[traps.unreachable];
         }
     }
+    return true;
 }
 
 // A public compiler may see arbitrary import names. Only the private
@@ -5178,8 +5185,9 @@ fn compile_x64_emit_all(
         if inc.lane != 0 { return wtype::err_ok(); }
         a.first_local_label = 0;
     } else if pb {
-        if !x64_collect_chunks(pb) { return wtype::err_new(wtype::ErrorKind.Validation, "compile sequentially"); }
-        x64_merge_parallel_chunks(a, m, func_lbls, traps, dispatch, pb, stack_trap, grow_guards);
+        if !x64_merge_parallel_chunks(a, m, func_lbls, traps, dispatch, pb, stack_trap, grow_guards) {
+            return wtype::err_new(wtype::ErrorKind.Validation, "compile sequentially");
+        }
     } else if !a.baseline && m.bodies.len >= 1 && !host_tail && (!a.exceptions || (!cdylib && !spectre)) && !a.native_gc && !has_pgo_rec && !has_pgo_mixed && !debug_info {
         let allow_opt = !spectre && !a.native_gc && pgo == null && x64_count_path.len == 0
             && !a.recording_layout && !a.splitting && !a.outlining;
@@ -5775,7 +5783,8 @@ fn compile_x64_after_imports(
 
 // The build-only embedding linker supplies its own import resolver.
 // Public wtime-aot never links native C pointer operations.
-fn compile_x64_with_linker<Bind>(m: const wdec::Module&, cdylib: bool, guards: bool,
+// Bind gives the code of an import. Finish compiles the function bodies if there are `pblobs`, after the support code.
+fn compile_x64_with_linker<Finish,Bind>(m: const wdec::Module&, cdylib: bool, guards: bool,
     support: const u8[:], process_lib: const u8[:], pgo: Pgo&?, out: u8[>..]&,
     direct_name: const u8[:], direct_code: const u8[:], spectre: bool, debug_info: bool = false, small: bool = false,
     pblobs: X64ParallelBlobs&? = null, pre_hr: const u64[:] = [], isa: i32 = 2,
@@ -5808,14 +5817,14 @@ fn compile_x64_with_linker<Bind>(m: const wdec::Module&, cdylib: bool, guards: b
             fast_lbls[i] = x64_new_label(a);
         }
         return compile_x64_with_labels(a, m, cdylib, guards, support, process_lib, pgo, out, direct_name, direct_code,
-            spectre, debug_info, small, embedding, library, needs_sup, fast_lbls[..total_funcs], pblobs, session, Bind);
+            spectre, debug_info, small, embedding, library, needs_sup, fast_lbls[..total_funcs], pblobs, session, [], Finish, Bind);
     }
     var func_lbls: i64[>..] = [];
     for _ in 0..total_funcs {
         func_lbls.push(x64_new_label(a));
     }
     return compile_x64_with_labels(a, m, cdylib, guards, support, process_lib, pgo, out, direct_name, direct_code,
-        spectre, debug_info, small, embedding, library, needs_sup, func_lbls, pblobs, session, Bind);
+        spectre, debug_info, small, embedding, library, needs_sup, func_lbls, pblobs, session, [], Finish, Bind);
 }
 
 fn x64_view_worker_index(m: const wdec::Module&, cdylib: bool, guards: bool, process_lib: const u8[:]) -> i64 {
@@ -5834,25 +5843,7 @@ fn x64_view_worker_index(m: const wdec::Module&, cdylib: bool, guards: bool, pro
     return -1;
 }
 
-// Waits for the other lanes and takes their code. Linking an executable calls this when it needs that code, so that the
-// main thread compiles support code while the others finish.
-fn x64_collect_chunks(blobs: X64ParallelBlobs&) -> bool {
-    if blobs.handle <= 0 { return blobs.ok; }
-    if !wtype::join_blob_workers(blobs.workers) { blobs.ok = false; }
-    for slot in 1..blobs.lanes {
-        if !blobs.ok { break; }
-        let s = blobs.data.len;
-        let sz = wtype::blob_take(blobs.data, blobs.handle, slot);
-        if sz < 61 || blobs.data[s] != 1 { blobs.ok = false; break; }
-        blobs.starts.push(s);
-        blobs.ends.push(blobs.data.len);
-    }
-    let _ = wtype::blob_close(blobs.handle);
-    blobs.handle = -1;
-    return blobs.ok;
-}
-
-fn compile_x64_with_labels<Bind>(
+fn compile_x64_with_labels<Finish,Bind>(
     a: X64Asm&, m: const wdec::Module&, cdylib: bool, guards: bool,
     support: const u8[:], process_lib: const u8[:], pgo: Pgo&?, out: u8[>..]&,
     direct_name: const u8[:], direct_code: const u8[:], spectre: bool, debug_info: bool, small: bool,
@@ -5928,6 +5919,7 @@ fn compile_x64_with_labels<Bind>(
             }
         }
             // After support libraries are not needed, compile_x64_after_imports directly.
+        if !Finish(m, pblobs) { return wtype::err_new(wtype::ErrorKind.Validation, "compile sequentially"); }
         return compile_x64_after_imports(a, m, cdylib, guards, embedding, library, pgo, out, direct_name, direct_code,
             spectre, debug_info, small, func_lbls, entry_lbl, worker, thread, exit_lbl, landing, stack_trap,
             too_large, limit_trap, trap_lbl, traps, allocation, library_init, false, false, false, false, [], pblobs, session);
@@ -6025,6 +6017,7 @@ fn compile_x64_with_labels<Bind>(
     }
 
     let direct_goose = store_host && has_blob && !has_preopen;
+    if !Finish(m, pblobs) { return wtype::err_new(wtype::ErrorKind.Validation, "compile sequentially"); }
     return compile_x64_after_imports(a, m, cdylib, guards, embedding, library, pgo, out, direct_name, direct_code,
         spectre, debug_info, small, func_lbls, entry_lbl, worker, thread, exit_lbl, landing, stack_trap,
         too_large, limit_trap, trap_lbl, traps, allocation, library_init, sparse_host, direct_cli, store_host, direct_goose, roles, pblobs, session);

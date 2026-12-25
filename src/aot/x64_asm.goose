@@ -58,17 +58,27 @@ struct X64Fixup {
     kind: u8 = 0,       // 0 = rel32 code label, 1 = imm64 rodata, 2 = rip-rel32 rodata, 3 = rip-rel32 bss, 4 = inline table, 5 = Store table
 }
 
+const X64_LANES: i64 = 16;
+const X64_PIECE_HEADER: i64 = 68;
+
+// What the lanes of try_compile_x64_parallel share. Each piece ends up in its own slot of `handle`, or in `data` if there
+// is one lane.
 root struct X64ParallelBlobs {
     data: u8[>..] = [],
-    starts: i64[>..] = [],
     ends: i64[>..] = [],
     live: u8[>..] = [],
     canon: i32[>..] = [],
-    // Until x64_collect_chunks has run, the chunks of the other lanes are still being compiled.
     workers: i64[>..] = [],
     handle: i64 = -1,
+    queue: i64 = -1, // hands out the pieces
     lanes: i64 = 1,
-    ok: bool = true,
+    pieces: i64 = 0,
+    tag: i64 = 0,
+    waiting: bool = true, // until x64_finish_pieces has run, pieces are still being compiled
+    ok: bool = false,
+    locals: i64 = 0,
+    instructions: i64 = 0,
+    type_work: i64 = 0,
 }
 
 struct X64CmpFact {
