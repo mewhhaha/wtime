@@ -25,9 +25,10 @@ if [[ $platform == macos_arm ]]; then
         --wasm-max-pages 4096 -O2 -o "$tools/standalone-host.wasm"
     goosew tests/fixtures/aot/macos_host.goose --library --target wasm-direct --wasm-memory64 --wasm-fixed-regions \
         --wasm-max-pages 32 -O2 -o "$tools/macos-host.wasm"
-    python3 -B scripts/build.py --target wtime-aot
-    cp build/wtime-aot.wasm "$tools/"
 fi
+# A module for scripts/check_aot_workers.py, among others.
+python3 -B scripts/build.py --target wtime-aot
+cp build/wtime-aot.wasm "$tools/"
 
 if [[ $platform == windows ]]; then
     cp build/*.exe build/wtime-conformance.exe.json build/wtime_c_api.dll build/wtime_c_api*.lib "$tools/"

@@ -3,22 +3,38 @@ import argparse
 import hashlib
 import os
 from pathlib import Path
-import resource
 import subprocess
 import sys
 import tempfile
 import time
 
+if os.name == "nt":
+    import ctypes
+    from ctypes import wintypes
+else:
+    import resource
+
+
+def cpu_time(process):
+    """Return the CPU time of the finished process, on Unix that of all processes up to it."""
+    if os.name != "nt":
+        usage = resource.getrusage(resource.RUSAGE_CHILDREN)
+        return usage.ru_utime + usage.ru_stime
+    times = [wintypes.FILETIME() for _ in range(4)]
+    handle = wintypes.HANDLE(int(process._handle))
+    if not ctypes.windll.kernel32.GetProcessTimes(handle, *map(ctypes.byref, times)):
+        raise ctypes.WinError()
+    return sum((t.dwHighDateTime << 32) + t.dwLowDateTime for t in times[2:]) / 1e7
+
 
 def compile_module(aot, module, out, backend, jobs):
     """Return the output's hash, the elapsed time and the CPU time."""
-    before = resource.getrusage(resource.RUSAGE_CHILDREN)
+    before = 0 if os.name == "nt" else cpu_time(None)
     start = time.perf_counter()
-    subprocess.run([aot, module, "--backend", backend, "--jobs", str(jobs), "-o", out], check=True)
+    process = subprocess.Popen([aot, module, "--backend", backend, "--jobs", str(jobs), "-o", out])
+    assert process.wait() == 0, (backend, jobs, process.returncode)
     wall = time.perf_counter() - start
-    after = resource.getrusage(resource.RUSAGE_CHILDREN)
-    cpu = after.ru_utime + after.ru_stime - before.ru_utime - before.ru_stime
-    return hashlib.sha256(out.read_bytes()).hexdigest(), wall, cpu
+    return hashlib.sha256(out.read_bytes()).hexdigest(), wall, cpu_time(process) - before
 
 
 def main():
@@ -32,7 +48,7 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         out = Path(tmp) / "out"
         # Only the Linux compilers make x64 programs.
-        for backend in ("aarch64", "aarch64-macos" if sys.platform == "darwin" else "x64"):
+        for backend in ("aarch64", "x64" if sys.platform == "linux" else "aarch64-macos"):
             expected = None
             for jobs in (1, 2, 3, 4, 8):
                 runs = [compile_module(aot, args.module, out, backend, jobs) for _ in range(args.rounds)]

@@ -15,6 +15,7 @@ let OUTPUT_LIMIT: i32 = 104;
 let DIR_COUNT: i32 = 112;
 let FILE_WRITTEN: i32 = 928;
 let THREAD_CONTROL: i32 = 936;
+let THREAD_CONTEXT: i32 = 1024; // in the control page of a tool's thread: a copy of the context
 let OWNER_CONTROL: i32 = 944; // joined transfer of a trusted command stack
 let FORK_STATE: i32 = 992; // see support/snapshot.goose
 let ROOT_GRANT: i32 = 984; // see support/process.goose

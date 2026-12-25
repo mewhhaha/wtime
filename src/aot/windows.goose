@@ -148,6 +148,33 @@ fn win_linear(a: X64Asm&, w: ToolImports&, dst: u8) {
     binary::write_u32le(a.code,0);
 }
 
+// Every thread runs an instance of its own. The first range belongs to the main thread, these to the others. A free one has
+// base 0 and end 0. While a thread fills in its range, the base is above every address.
+let THREAD_START: u32 = 520; // in the control page, see support/threads_windows.goose
+let WIN_MAIN_THREAD: i32 = 48;
+let WIN_RANGES: i32 = 2048;
+let WIN_RANGE_BYTES: i32 = 24;
+let WIN_RANGE_COUNT: i32 = 64;
+
+// Points `at` to the range for which `match` jumps to the label it gets. Goes on behind the loop if there is none.
+fn win_each_range<Match>(a: X64Asm&, w: ToolImports&, at: u8) {
+    let found = x64_new_label(a);
+    let next = x64_new_label(a);
+    win_linear(a,w,at);
+    Match(found);
+    if w.embedding { return found; } // Its threads belong to the program around it.
+    x64_add_ri(a,true,at,WIN_RANGES);
+    x64_bind(a,next);
+    Match(found);
+    x64_add_ri(a,true,at,WIN_RANGE_BYTES);
+    // The table is aligned to a page and ends below the next one.
+    x64_mov_rr(a,false,RAX,at);
+    x64_alu_ri(a,false,4,RAX,4095);
+    x64_cmp_ri(a,false,RAX,WIN_RANGES+WIN_RANGE_BYTES*WIN_RANGE_COUNT);
+    x64_jcc(a,CC_B,next);
+    found
+}
+
 // LONG CALLBACK handler(EXCEPTION_POINTERS *). Commit one Wasm page in
 // the existing reservation on a read or write. No heap, locks, logging,
 // guest callbacks or execution permission changes in the exception path.
@@ -164,11 +191,16 @@ fn win_fault(a: X64Asm&, w: ToolImports&) {
     x64_cmp_mi8(a,true,RDX,32,1); // read or write, never execute
     x64_jcc(a,CC_A,pass);
     x64_mov_rm(a,true,RCX,RDX,40);
-    win_linear(a,w,R8);
-    x64_alu_rm(a,true,0x3b,RCX,R8,0);
-    x64_jcc(a,CC_B,pass);
-    x64_alu_rm(a,true,0x3b,RCX,R8,8);
-    x64_jcc(a,CC_AE,pass);
+    let found = win_each_range(a,w,R8) { label =>
+        let outside = x64_new_label(a);
+        x64_alu_rm(a,true,0x3b,RCX,R8,0);
+        x64_jcc(a,CC_B,outside);
+        x64_alu_rm(a,true,0x3b,RCX,R8,8);
+        x64_jcc(a,CC_B,label);
+        x64_bind(a,outside);
+    };
+    x64_jmp(a,pass);
+    x64_bind(a,found);
     x64_alu_ri(a,true,4,RCX,-65536);
     x64_mov_ri32(a,RDX,65536);
     x64_mov_ri32(a,R8,0x1000); // MEM_COMMIT
@@ -408,6 +440,20 @@ fn win_dispatch(a: X64Asm&, w: ToolImports&) {
                 x64_bind(a,next);
                 continue;
             }
+            // The support module can't write a function with Windows' registers. It leaves the one to call in the control
+            // page that the new thread gets.
+            if i == wosapi::WINDOWS_CreateThread && !w.embedding {
+                let start = x64_new_label(a);
+                x64_lea_rip(a,R8,0,start);
+                win_call(a,w,name);
+                x64_jmp(a,done);
+                x64_bind(a,start);
+                x64_mov_rr(a,true,RDI,RCX);
+                a.code.append([0xff,0xa7]); // jmp [rdi+THREAD_START]
+                binary::write_u32le(a.code,THREAD_START);
+                x64_bind(a,next);
+                continue;
+            }
             let lib: u8 = if (i >= wosapi::WINDOWS_WSAStartup && i <= wosapi::WINDOWS_FreeAddrInfoExW) ||
                             i == wosapi::WINDOWS_WSADuplicateSocketW { 4 }
                           else if i >= wosapi::NTDLL && i < wosapi::NTDLL_END { 3 }
@@ -466,6 +512,18 @@ fn win_dispatch(a: X64Asm&, w: ToolImports&) {
         x64_mov_rm(a,true,RCX,RCX,24);
         win_call(a,w,"RemoveVectoredExceptionHandler");
         x64_jmp(a,boolean);
+        x64_bind(a,other);
+    }
+    if !w.embedding {
+        let other = x64_new_label(a);
+        x64_cmp_ri(a,false,RAX,PLATFORM_THREAD_EXIT as i32);
+        x64_jcc(a,CC_NE,other);
+        win_call(a,w,"GetCurrentThreadId");
+        win_linear(a,w,RCX);
+        x64_alu_rm(a,false,0x3b,RAX,RCX,WIN_MAIN_THREAD);
+        x64_jcc(a,CC_E,done);
+        x64_xor_rr(a,false,RCX,RCX);
+        win_call(a,w,"ExitThread");
         x64_bind(a,other);
     }
     let ordinary = x64_new_label(a);
@@ -593,15 +651,47 @@ fn win_dispatch(a: X64Asm&, w: ToolImports&) {
     x64_jcc(a,CC_NE,done);
     x64_cmp_ri(a,true,RSI,0x40000000);
     x64_jcc(a,CC_B,done);
+    let another = x64_new_label(a);
     win_linear(a,w,RDX);
     x64_cmp_mi8(a,true,RDX,0,0);
-    x64_jcc(a,CC_NE,done);
-    x64_mov_mr(a,true,RDX,0,RAX);
+    x64_jcc(a,CC_NE,if w.embedding { done } else { another });
     x64_mov_mr(a,true,RDX,8,RAX);
     x64_mov_rr(a,true,RCX,RAX);
     x64_add_rr(a,true,RCX,RSI);
     x64_mov_mr(a,true,RDX,16,RCX);
+    x64_mov_mr(a,true,RDX,0,RAX);
     x64_jmp(a,done);
+    if !w.embedding {
+        x64_bind(a,another);
+        x64_mov_mr(a,true,RSP,80,RAX);
+        win_call(a,w,"GetCurrentThreadId");
+        win_linear(a,w,RDX);
+        x64_alu_rm(a,false,0x3b,RAX,RDX,WIN_MAIN_THREAD);
+        let worker = x64_new_label(a);
+        x64_jcc(a,CC_NE,worker);
+        x64_mov_rm(a,true,RAX,RSP,80);
+        x64_jmp(a,done);
+        x64_bind(a,worker);
+        x64_mov_ri64(a,RCX,0xffffffffffffffff);
+        let claimed = win_each_range(a,w,RDX) { label =>
+            x64_xor_rr(a,false,RAX,RAX);
+            a.code.append([0xf0,0x48,0x0f,0xb1,0x0a]); // lock cmpxchg [rdx],rcx
+            x64_jcc(a,CC_E,label);
+        };
+        x64_mov_rm(a,true,RCX,RSP,80);
+        x64_xor_rr(a,false,RDX,RDX);
+        x64_mov_ri32(a,R8,0x8000); // MEM_RELEASE
+        win_call(a,w,"VirtualFree");
+        x64_jmp(a,fail);
+        x64_bind(a,claimed);
+        x64_mov_rm(a,true,RAX,RSP,80);
+        x64_mov_mr(a,true,RDX,8,RAX);
+        x64_mov_rr(a,true,RCX,RAX);
+        x64_add_rr(a,true,RCX,RSI);
+        x64_mov_mr(a,true,RDX,16,RCX);
+        x64_mov_mr(a,true,RDX,0,RAX);
+        x64_jmp(a,done);
+    }
     x64_bind(a,protect);
     // Initial linear-memory commitment uses PAGE_READWRITE. Store
     // images are sealed read-only before enabling execution on text.
@@ -629,9 +719,12 @@ fn win_dispatch(a: X64Asm&, w: ToolImports&) {
     x64_jmp(a,boolean);
     x64_bind(a,commit);
     let ordinary = x64_new_label(a);
-    win_linear(a,w,RDX);
-    x64_alu_rm(a,true,0x3b,R12,RDX,0);
-    x64_jcc(a,CC_NE,ordinary);
+    let own = win_each_range(a,w,RDX) { label =>
+        x64_alu_rm(a,true,0x3b,R12,RDX,0);
+        x64_jcc(a,CC_E,label);
+    };
+    x64_jmp(a,ordinary);
+    x64_bind(a,own);
     x64_alu_rm(a,true,0x3b,RDI,RDX,8);
     x64_jcc(a,CC_NE,ordinary);
     x64_test_ri(a,true,RSI,65535);
@@ -653,6 +746,18 @@ fn win_dispatch(a: X64Asm&, w: ToolImports&) {
     x64_jcc(a,CC_E,fail);
     x64_jmp(a,ok);
     x64_bind(a,release);
+    if !w.embedding {
+        let unmap = x64_new_label(a);
+        let ended = win_each_range(a,w,RDX) { label =>
+            x64_alu_rm(a,true,0x3b,RDI,RDX,0);
+            x64_jcc(a,CC_E,label);
+        };
+        x64_jmp(a,unmap);
+        x64_bind(a,ended);
+        x64_mov_mi32(a,true,RDX,8,0);
+        x64_mov_mi32(a,true,RDX,0,0);
+        x64_bind(a,unmap);
+    }
     x64_mov_rr(a,true,RCX,RDI);
     x64_xor_rr(a,false,RDX,RDX);
     x64_mov_ri32(a,R8,0x8000);
@@ -793,6 +898,9 @@ fn win_start(a: X64Asm&, w: ToolImports&) {
     win_call(a,w,"AddVectoredExceptionHandler");
     x64_test_rr(a,true,RAX,RAX);
     x64_jcc(a,CC_E,fail);
+    win_call(a,w,"GetCurrentThreadId");
+    win_linear(a,w,RCX);
+    x64_mov_mr(a,false,RCX,WIN_MAIN_THREAD,RAX);
     if w.tls { win_tls_init(a,w,fail); }
     win_call(a,w,"GetCommandLineW");
     x64_mov_rr(a,true,RCX,RAX);

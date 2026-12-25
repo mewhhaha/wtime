@@ -105,7 +105,7 @@ let DARWIN_dispatch_semaphore_wait: i64 = 24;
 let DARWIN_dispatch_semaphore_signal: i64 = 25;
 let DARWIN_dispatch_release: i64 = 26;
 
-let WINDOWS: const u8[:][76] = [
+let WINDOWS: const u8[:][77] = [
     "CreateFileW",
     "CloseHandle",
     "DuplicateHandle",
@@ -182,6 +182,7 @@ let WINDOWS: const u8[:][76] = [
     "SetEvent",
     "SetConsoleCtrlHandler",
     "GetActiveProcessorCount",
+    "CreateThread",
 ];
 let WINDOWS_CreateFileW: i64 = 0;
 let WINDOWS_CloseHandle: i64 = 1;
@@ -313,6 +314,7 @@ let WINDOWS_DeleteProcThreadAttributeList: i64 = 72;
 let WINDOWS_SetEvent: i64 = 73;
 let WINDOWS_SetConsoleCtrlHandler: i64 = 74;
 let WINDOWS_GetActiveProcessorCount: i64 = 75;
+let WINDOWS_CreateThread: i64 = 76;
 
 let DARWIN_NSGetExecutablePath: i64 = 63;
 let DARWIN_posix_spawn_file_actions_adddup2: i64 = 64;

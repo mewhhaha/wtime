@@ -4682,7 +4682,7 @@ const VIEW_PRIVATE: i64 = 512; // set in the control page by wt_view, see suppor
 
 // Emit a second entry into the standalone initializer. Only argument and
 // grant metadata cross the thread boundary. The owner joins before exit.
-fn x64_view_worker(a: X64Asm&, m: const wdec::Module&, entry: i64, target: i64, bytes: i32) -> i64 {
+fn x64_view_worker(a: X64Asm&, m: const wdec::Module&, entry: i64, target: i64, bytes: i32, guards: bool) -> i64 {
     let init = x64_new_label(a);
     let command = x64_new_label(a);
     x64_xor_rr(a,false,RAX,RAX);
@@ -4702,14 +4702,16 @@ fn x64_view_worker(a: X64Asm&, m: const wdec::Module&, entry: i64, target: i64, 
     x64_push(a,RDX);
     x64_call(a,init);
     x64_mov_rm(a,true,RDX,RSP,0);
-    // The guarded linear mapping has one extra page on either side.
-    x64_lea_disp(a,RAX,R12,-65536);
+    // A guarded linear mapping has one extra page on either side.
+    let border: i32 = if guards { 65536 } else { 0 };
+    x64_lea_disp(a,RAX,R12,-border);
     x64_mov_mr(a,true,RDX,48,RAX);
     x64_mov_rm(a,true,RAX,R15,8);
     x64_shift_imm(a,true,4,RAX,16);
-    x64_add_ri(a,true,RAX,131072);
+    x64_add_ri(a,true,RAX,2*border);
     x64_mov_mr(a,true,RDX,56,RAX);
-    if m.tables.len > 0 {
+    let tool = a.platform_call >= 0;
+    if m.tables.len > 0 && !tool {
         x64_mov_rm(a,true,RAX,R15,TABLE_BASE);
         x64_mov_mr(a,true,RDX,64,RAX);
         x64_mov_ri64(a,RAX,table_offset(m,m.tables.len));
@@ -4731,8 +4733,14 @@ fn x64_view_worker(a: X64Asm&, m: const wdec::Module&, entry: i64, target: i64, 
     x64_mov_ri32(a,RAX,11);
     x64_syscall(a);
     x64_bind(a,done);
+    if m.tables.len > 0 && tool {
+        x64_mov_rm(a,true,RDI,R15,TABLE_BASE);
+        x64_mov_ri64(a,RSI,table_offset(m,m.tables.len));
+        x64_mov_ri32(a,RAX,11);
+        x64_syscall(a);
+    }
     x64_xor_rr(a,false,RDI,RDI);
-    x64_mov_ri32(a,RAX,60);
+    x64_mov_ri32(a,RAX,if tool { PLATFORM_THREAD_EXIT } else { 60 });
     x64_syscall(a);
     x64_ud2(a);
 
@@ -5517,7 +5525,7 @@ fn compile_x64_emit_all(
     if guards { x64_mov_mi32(a,true,R15,OWNER_CONTROL,0); }
     x64_require_isa(a,bad_isa);
     if a.has_hw_caps { x64_probe_hw_caps(a); }
-    let command = if thread >= 0 { x64_view_worker(a,m,thread,worker,stack_ctx) } else { -1 };
+    let command = if thread >= 0 { x64_view_worker(a,m,thread,worker,stack_ctx,guards) } else { -1 };
     let te = x64_init_tables(a, m, traps.table_bounds);
     if !wtype::err_is_ok(te) { return te; }
 
@@ -5813,8 +5821,8 @@ fn compile_x64_with_linker<Finish,Bind>(m: const wdec::Module&, cdylib: bool, gu
         spectre, debug_info, small, embedding, library, needs_sup, func_lbls, pblobs, session, [], Finish, Bind);
 }
 
-fn x64_view_worker_index(m: const wdec::Module&, cdylib: bool, guards: bool, process_lib: const u8[:]) -> i64 {
-    if guards && !cdylib && supports_memory_workers(process_lib) && m.memories.len == 1 && m.memories[0].page_size_log2 == 16 {
+fn x64_view_worker_index(m: const wdec::Module&, cdylib: bool, private_host: bool, process_lib: const u8[:]) -> i64 {
+    if private_host && !cdylib && supports_memory_workers(process_lib) && m.memories.len == 1 && m.memories[0].page_size_log2 == 16 {
         for imp in m.imports {
             if wdec::mod_slice(m,imp.module_span) != "env" || wdec::mod_slice(m,imp.name_span) != "wt_view_spawn" { continue; }
             for ex in m.exports {
@@ -5840,7 +5848,7 @@ fn compile_x64_with_labels<Finish,Bind>(
 ) -> wtype::Error {
 
     let entry_lbl = x64_new_label(a);
-    let worker_idx = x64_view_worker_index(m, cdylib, guards, process_lib);
+    let worker_idx = x64_view_worker_index(m, cdylib, guards || a.platform_call >= 0, process_lib);
     let worker = if worker_idx >= 0 { func_lbls[worker_idx] } else { -1 };
     let thread = if worker_idx >= 0 { x64_new_label(a) } else { -1 };
     let normal_exit = host_exit(a, !cdylib);
