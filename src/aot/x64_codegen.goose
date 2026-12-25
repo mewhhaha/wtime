@@ -3537,6 +3537,7 @@ fn x64_compile_func(
                 x64_ret(a);
                 if tr_outline { x64_splice_to_cold(a, fn_lbl, tr_c0, tr_fx0, tr_lbl0); }
             }
+            x64_align_entry(a);
             x64_bind(a, fast_lbl);
         } else {
             // Thin stack-to-register trampoline at fn_lbl for exports, tables, and cold stubs.
@@ -3597,6 +3598,7 @@ fn x64_compile_func(
             if a.exceptions { x64_xor_rr(a, false, R11, R11); }
             x64_ret(a);
             if tr_outline { x64_splice_to_cold(a, fn_lbl, tr_c0, tr_fx0, tr_lbl0); }
+            x64_align_entry(a);
             x64_bind(a, fast_lbl);
         }
     }
@@ -4561,7 +4563,7 @@ fn x64_merge_parallel_chunks(
         let ro_len = binary::u32le(chunk, 53) as i64;
         let nfixups = binary::u32le(chunk, 57) as i64;
 
-        if !a.small && !a.baseline { x64_align16(a); }
+        x64_align_entry(a);
         while (a.rodata.len & 15) != 0 { a.rodata.push(0); }
         let code_base = a.code.len;
         let ro_base = a.rodata.len;
@@ -4935,6 +4937,7 @@ fn compile_x64_emit_opt_bodies(
             let sfi = (m.imported_funcs as i64) + bi;
             if ssa_labels[sfi] >= 0 && fast_lbls[sfi] < 0 { ssa_register_entry(ssa_labels, a, m, sfi, func_lbls[sfi], library); }
         }
+        if fast_lbls[(m.imported_funcs as i64) + bi] < 0 { x64_align_entry(a); }
         let e = x64_compile_func(a, m, bi, func_lbls, traps, grow_guards, dispatch, pgo, vectors,
             -1,-1,[],spectre,-1,slots,segments,0,allocation,fields,false,stack_trap,debug_info,guard_funcs,host_tail,&all_cold_stubs,roles,fast_lbls);
         if !wtype::err_is_ok(e) {

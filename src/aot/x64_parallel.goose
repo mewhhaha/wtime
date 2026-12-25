@@ -621,6 +621,7 @@ fn x64_aot_worker(slot: i64, total_slots: i64, input: const u8[:], tag: i64, out
             body_fast_offs.push(local_a.labels[fast_lbls[fidx]] as u32);
             continue;
         }
+        if fast_lbls[fidx] < 0 { x64_align_entry(local_a); }
         let ce = x64_compile_func(local_a, m, bi, func_lbls, traps, grow_guards, dispatch, null, vectors,
             -1, -1, [], false, -1, [], segments, 0, traps.bounds, [], false, stack_trap, false,
             guard_funcs, false, &all_cold_stubs, [], fast_lbls, -1, &worker_vs, &worker_sc);

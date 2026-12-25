@@ -1709,9 +1709,11 @@ fn fast_store_worker(slot: i64, total_slots: i64, input: const u8[:], tag: i64, 
             m.saw_gc_op = false;
             m.saw_cont_op = false;
             m.saw_host_tail = false;
-            var tmp_locs: i64 = 0;
-            let eb = wdec::decode_single_body_into(raw, feats, lims, m, bi, tmp_locs);
-            if !wtype::err_is_ok(eb) || m.saw_gc_op || m.saw_cont_op || m.saw_host_tail {
+            // Marks the 16-byte drops and selects, which a plain decode leaves out.
+            var again_locals: i64 = 0;
+            var again_insns: i64 = 0;
+            let decoded = wval::sv_validate_and_decode_body(raw, m, feats, lims, bi, ctx, again_locals, again_insns);
+            if decoded != wval::SV_OK || m.saw_gc_op || m.saw_cont_op || m.saw_host_tail {
                 out.push(0);
                 return true;
             }
@@ -1962,9 +1964,11 @@ fn fast_store_compile(
                 m.saw_gc_op = false;
                 m.saw_cont_op = false;
                 m.saw_host_tail = false;
-                var tmp_locs: i64 = 0;
-                let eb = wdec::decode_single_body_into(raw, feats, lims, m, bi, tmp_locs);
-                if !wtype::err_is_ok(eb) || m.saw_gc_op || m.saw_cont_op || m.saw_host_tail { return false; }
+                // Marks the 16-byte drops and selects, which a plain decode leaves out.
+                var again_locals: i64 = 0;
+                var again_insns: i64 = 0;
+                let decoded = wval::sv_validate_and_decode_body(raw, m, feats, lims, bi, ctx, again_locals, again_insns);
+                if decoded != wval::SV_OK || m.saw_gc_op || m.saw_cont_op || m.saw_host_tail { return false; }
                 for k in m.bodies[bi].insns_start..m.bodies[bi].insns_start + m.bodies[bi].insns_len {
                     let mop = m.insns[k].opcode;
                     if mop >= 0xfe00 || (mop & 0xff00) == 0xfa00 { return false; }

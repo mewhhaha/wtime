@@ -2,7 +2,21 @@
 
 All notable changes to `wtime` are documented in this file.
 
-## Unreleased
+## [0.18.53] - 2026-12-25
+
+### Changed
+
+- x64: loops that run inside an `if` of an outer loop no longer count as much as
+  loops that always run when registers are given out. Gzip compression in
+  goose-codecs takes 6 to 13% less time than with v0.18.52, as with v0.18.48.
+- x64: functions start on a 32-byte boundary, also in programs, so that a small
+  helper never spreads over two cache lines. In goose-crypto, sealing 64 bytes
+  with ChaCha20-Poly1305 takes 12 to 17% less time and HMAC-SHA256 about 10%.
+  Programs do not get larger by more than 0.4%.
+- Releases are built with `goosew` v2026.6-25, which keeps loops at `-O2` from
+  reading or writing out of bounds. Compiling its output needs `wtime-aot`
+  v0.18.51 or newer, so CI starts from v0.18.52: older ones give wrong results for
+  an untyped `select` of `v128` values.
 
 ### Fixed
 
@@ -12,6 +26,12 @@ All notable changes to `wtime` are documented in this file.
   `goosew` v2026.6-25 is the first to drop such results: a server built with this
   linker connected to wrong ports. `wtime-aot` was not affected. The code
   generators now refuse a module that did not go through `validate_for_codegen`.
+- ARM64: programs of 16 KiB and more took a dropped or selected `v128` for half its
+  width too, because each worker decoded a function again after validating it. An
+  ARM64 `wtime-wasi` built with `goosew` v2026.6-25 stopped with exit status 3. In
+  `wtime-goose` and other Stores on x64, functions that the fast compiler hands to
+  the general one had the same fault.
+  ARM64 compiles of large programs also take 8 to 20% less time.
 
 ## [0.18.52] - 2026-12-25
 

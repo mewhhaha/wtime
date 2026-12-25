@@ -992,6 +992,7 @@ fn ssa_compile(s: Ssa&, a: X64Asm&, m: const wdec::Module&, body: i64, traps: X6
     ssa_allocate(s);
     if s.failed || s.values.len > 1000000 { return false; }
     ssa_resolve(s);
+    x64_align_entry(a);
     let code_start = a.code.len;
     let fixup_start = a.fixups.len;
     let label_start = a.labels.len;

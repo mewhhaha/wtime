@@ -351,10 +351,17 @@ fn x64_bind(a: X64Asm&, lbl: i64) {
     a.last_label_end = a.code.len;
 }
 
-// Pad with canonical multi-byte NOPs so next instruction starts at a 16-byte boundary.
-fn x64_align16(a: X64Asm&) {
+// A function starts on a 32-byte boundary. One that fits in 32 bytes then never
+// spreads over two cache lines, which costs up to a third of its time.
+fn x64_align_entry(a: X64Asm&) {
+    if !a.baseline { x64_align(a, 32); }
+}
+fn x64_align16(a: X64Asm&) { x64_align(a, 16); }
+// Pad with canonical multi-byte NOPs so that the next instruction starts at a
+// multiple of `to`, a power of two.
+fn x64_align(a: X64Asm&, to: i64) {
     if a.small { return; }
-    let rem = (16 - (a.code.len & 15)) & 15;
+    let rem = -a.code.len & (to - 1);
     if rem == 0 { return; }
     var left = rem;
     while left >= 8 {

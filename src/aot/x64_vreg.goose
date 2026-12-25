@@ -3506,19 +3506,24 @@ fn vs_scratch_clear(sc: VsInitScratch&) {
     sc.is_spill.clear();
 }
 
-// How many loops repeat the code here. An `if` inside the innermost loop
-// makes it run in some iterations only, so it counts one loop less; ifs
-// around an inner loop do not make that loop cheaper.
-fn vs_weight_depth(kinds: const u8[:], loop_depth: i64) -> i64 {
-    if loop_depth == 0 { return 0; }
-    var ifs: i64 = 0;
+// How often the code here runs. A loop counts for 8 passes. An `if` inside the
+// innermost loop makes it run in some of them only, one around an inner loop
+// makes that loop start less often. `outer_ifs` counts the ifs outside loops.
+fn vs_weight(kinds: const u8[:], loops: i64, outer_ifs: i64) -> i64 {
+    let once: i64 = if outer_ifs == 0 { 4 } else if outer_ifs == 1 { 2 } else { 1 };
+    if loops == 0 { return once; }
+    var shift = loops * 3;
+    var inside = true;
     var k = kinds.len;
     while k > 0 {
         k -= 1;
-        if kinds[k] == 1 { break; }
-        if kinds[k] == 2 { ifs += 1; }
+        if kinds[k] == 1 { inside = false; }
+        if kinds[k] == 2 { shift -= if inside { 3 } else { 2 }; }
     }
-    return max(loop_depth - ifs, 1);
+    shift = clamp(shift, 3, 12);
+    if outer_ifs >= 3 { shift = shift / 3; }
+    else if outer_ifs == 2 { shift = shift * 2 / 3; }
+    return once << (shift as u32);
 }
 
 fn vs_sort_sc_cands(sc: VsInitScratch&, which: i32) {
@@ -4321,12 +4326,7 @@ fn vs_init<ReserveXmm>(
                 sc.block_kind.push(3);
                 outer_if_depth += 1;
             }
-            let bw_c: i64 = if outer_if_depth == 0 { 4 } else if outer_if_depth == 1 { 2 } else { 1 };
-            let eff_c = vs_weight_depth(sc.block_kind[..], loop_depth);
-            cur_w = if eff_c == 0 { bw_c }
-                else if outer_if_depth >= 3 { (1 as i64) << (if eff_c > 4 { 4 } else { eff_c as u32 }) }
-                else if outer_if_depth == 2 { (1 as i64) << (if eff_c > 4 { 8 } else { (eff_c * 2) as u32 }) }
-                else { bw_c << (if eff_c > 4 { 12 } else { (eff_c * 3) as u32 }) };
+            cur_w = vs_weight(sc.block_kind[..], loop_depth, outer_if_depth);
             sc.def_scope_marks.push(sc.def_log.len);
             if !baseline {
                 var fk: u8 = 2;
@@ -4347,12 +4347,7 @@ fn vs_init<ReserveXmm>(
             }
             sc.block_kind.push(1);
             loop_depth += 1;
-            let bw_c: i64 = if outer_if_depth == 0 { 4 } else if outer_if_depth == 1 { 2 } else { 1 };
-            let eff_c = vs_weight_depth(sc.block_kind[..], loop_depth);
-            cur_w = if eff_c == 0 { bw_c }
-                else if outer_if_depth >= 3 { (1 as i64) << (if eff_c > 4 { 4 } else { eff_c as u32 }) }
-                else if outer_if_depth == 2 { (1 as i64) << (if eff_c > 4 { 8 } else { (eff_c * 2) as u32 }) }
-                else { bw_c << (if eff_c > 4 { 12 } else { (eff_c * 3) as u32 }) };
+            cur_w = vs_weight(sc.block_kind[..], loop_depth, outer_if_depth);
             sc.loop_stack.push(ip);
             if !baseline {
                 sc.sw_loc_stk.push(-1);
@@ -4403,12 +4398,7 @@ fn vs_init<ReserveXmm>(
                         }
                     } else if k == 2 { if_in_loop -= 1; }
                     else if k == 3 { outer_if_depth -= 1; }
-                    let bw_c: i64 = if outer_if_depth == 0 { 4 } else if outer_if_depth == 1 { 2 } else { 1 };
-                    let eff_c = vs_weight_depth(sc.block_kind[..], loop_depth);
-                    cur_w = if eff_c == 0 { bw_c }
-                        else if outer_if_depth >= 3 { (1 as i64) << (if eff_c > 4 { 4 } else { eff_c as u32 }) }
-                        else if outer_if_depth == 2 { (1 as i64) << (if eff_c > 4 { 8 } else { (eff_c * 2) as u32 }) }
-                        else { bw_c << (if eff_c > 4 { 12 } else { (eff_c * 3) as u32 }) };
+                    cur_w = vs_weight(sc.block_kind[..], loop_depth, outer_if_depth);
                 }
             }
             if sc.def_scope_marks.len > 0 {
