@@ -100,12 +100,16 @@ fn dispatch_blob_worker<Run>() -> bool {
     return true;
 }
 
+// The slots that a worker of spawn_blob_workers can fill with blob_put.
+fn blob_handle() -> i64 { return map_control(13, 0, 3, 0); }
+
 // Spawn workers for slots 1..lanes-1 while the caller runs slot 0 directly.
 // Returns (ok, handle) where caller takes slots 1..lanes-1 via blob_take and closes handle.
-fn spawn_blob_workers(input: const u8[:], tag: i64, lanes: i64, workers: i64[>..]&) -> i64 {
+// The workers may fill `more` slots after those of the lanes, see blob_handle.
+fn spawn_blob_workers(input: const u8[:], tag: i64, lanes: i64, workers: i64[>..]&, more: i64 = 0) -> i64 {
     workers.clear();
     if lanes < 2 { return -1; }
-    let handle = blob_open(input, lanes);
+    let handle = blob_open(input, lanes + more);
     if handle <= 0 { return -1; }
     for slot in 1..lanes {
         let control = map_spawn(BLOB_JOB, (slot << 16) | lanes, handle, tag);

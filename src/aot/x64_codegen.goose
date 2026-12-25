@@ -4522,7 +4522,7 @@ fn x64_merge_parallel_chunks(
     blobs: X64ParallelBlobs&,
     stack_trap: i64,
     grow_guards: bool,
-) {
+) -> bool {
     let total_funcs = wdec::mod_total_funcs(m);
     var fast_lbls: i64[>..] = [];
     fast_lbls.resize(total_funcs, -1);
@@ -4554,33 +4554,38 @@ fn x64_merge_parallel_chunks(
     var any_memmove = false;
     var any_small_chk: u64[3] = [0, 0, 0];
 
-    for ci in 0..blobs.starts.len {
-        let chunk = blobs.data[blobs.starts[ci]..blobs.ends[ci]];
-        // Header: 1B status + 8B locals + 8B insns + 4B flags + 24B small_chk_used + 4B nbodies + 4B code_len + 4B ro_len + 4B nfixups = 61B
-        let flags = binary::u32le(chunk, 17);
-        if (flags & 2) != 0 { any_memcpy = true; }
-        if (flags & 4) != 0 { any_mem_grow = true; }
-        if (flags & 8) != 0 { any_memset = true; }
-        if (flags & 16) != 0 { any_memmove = true; }
-        any_small_chk[0] |= binary::u64le(chunk, 21);
-        any_small_chk[1] |= binary::u64le(chunk, 29);
-        any_small_chk[2] |= binary::u64le(chunk, 37);
-        let nbodies = binary::u32le(chunk, 45) as i64;
-        let code_len = binary::u32le(chunk, 49) as i64;
-        let ro_len = binary::u32le(chunk, 53) as i64;
-        let nfixups = binary::u32le(chunk, 57) as i64;
-
+    var chunk: u8[>..] = [];
+    for piece in 0..blobs.pieces {
         x64_align_entry(a);
         while (a.rodata.len & 15) != 0 { a.rodata.push(0); }
         let code_base = a.code.len;
         let ro_base = a.rodata.len;
-        let bodies_off: i64 = 61;
-        let fixups_off = bodies_off + nbodies * 12;
-        let code_off = fixups_off + nfixups * 12;
-        let ro_off = code_off + code_len;
-
-        a.code.append(chunk[code_off..code_off + code_len]);
-        if ro_len > 0 { a.rodata.append(chunk[ro_off..ro_off + ro_len]); }
+        if blobs.handle > 0 { let _ = wtype::blob_take(a.code, blobs.handle, X64_LANES + piece); }
+        else { a.code.append(blobs.data[if piece > 0 { blobs.ends[piece - 1] } else { 0 }..blobs.ends[piece]]); }
+        let header = a.code.len - X64_PIECE_HEADER;
+        if header < code_base { blobs.ok = false; return false; }
+        blobs.locals += binary::u64le(a.code, header) as i64;
+        blobs.instructions += binary::u64le(a.code, header + 8) as i64;
+        blobs.type_work += binary::u64le(a.code, header + 16) as i64;
+        any_small_chk[0] |= binary::u64le(a.code, header + 24);
+        any_small_chk[1] |= binary::u64le(a.code, header + 32);
+        any_small_chk[2] |= binary::u64le(a.code, header + 40);
+        let flags = binary::u32le(a.code, header + 48);
+        if (flags & 2) != 0 { any_memcpy = true; }
+        if (flags & 4) != 0 { any_mem_grow = true; }
+        if (flags & 8) != 0 { any_memset = true; }
+        if (flags & 16) != 0 { any_memmove = true; }
+        let nbodies = binary::u32le(a.code, header + 52) as i64;
+        let code_end = code_base + (binary::u32le(a.code, header + 56) as i64);
+        let ro_len = binary::u32le(a.code, header + 60) as i64;
+        let nfixups = binary::u32le(a.code, header + 64) as i64;
+        // Only the code stays where it is.
+        a.rodata.append(a.code[code_end..code_end + ro_len]);
+        chunk.clear();
+        chunk.append(a.code[code_end + ro_len..header]);
+        a.code.resize(code_end, 0);
+        let bodies_off: i64 = 0;
+        let fixups_off = nbodies * 12;
 
         for k in 0..nbodies {
             let p = bodies_off + k * 12;
@@ -4669,6 +4674,7 @@ fn x64_merge_parallel_chunks(
             a.labels[func_lbls[fidx]] = a.labels[traps.unreachable];
         }
     }
+    return true;
 }
 
 // A public compiler may see arbitrary import names. Only the private
@@ -5178,8 +5184,10 @@ fn compile_x64_emit_all(
         if inc.lane != 0 { return wtype::err_ok(); }
         a.first_local_label = 0;
     } else if pb {
-        if !x64_collect_chunks(pb) { return wtype::err_new(wtype::ErrorKind.Validation, "compile sequentially"); }
-        x64_merge_parallel_chunks(a, m, func_lbls, traps, dispatch, pb, stack_trap, grow_guards);
+        if !x64_finish_pieces(m, pb) { return wtype::err_new(wtype::ErrorKind.Validation, "compile sequentially"); }
+        if !x64_merge_parallel_chunks(a, m, func_lbls, traps, dispatch, pb, stack_trap, grow_guards) {
+            return wtype::err_new(wtype::ErrorKind.Validation, "compile sequentially");
+        }
     } else if !a.baseline && m.bodies.len >= 1 && !host_tail && (!a.exceptions || (!cdylib && !spectre)) && !a.native_gc && !has_pgo_rec && !has_pgo_mixed && !debug_info {
         let allow_opt = !spectre && !a.native_gc && pgo == null && x64_count_path.len == 0
             && !a.recording_layout && !a.splitting && !a.outlining;
@@ -5834,39 +5842,22 @@ fn x64_view_worker_index(m: const wdec::Module&, cdylib: bool, guards: bool, pro
     return -1;
 }
 
-// Waits for the other lanes and takes their code. Linking an executable calls this when it needs that code, so that the
-// main thread compiles support code while the others finish.
-fn x64_collect_chunks(blobs: X64ParallelBlobs&) -> bool {
-    if blobs.queue <= 0 { return blobs.ok; }
-    if !wtype::join_blob_workers(blobs.workers) { blobs.ok = false; }
-    for slot in 1..blobs.lanes {
-        if !blobs.ok { break; }
-        let s = blobs.data.len;
-        if wtype::blob_take(blobs.data, blobs.handle, slot) < 1 || !x64_add_pieces(blobs, s) { blobs.ok = false; }
-    }
-    for at in blobs.starts { if at < 0 { blobs.ok = false; } }
-    if blobs.handle > 0 { let _ = wtype::blob_close(blobs.handle); }
-    var none: u64[0] = [];
-    let _ = wtype::map_close(none[..], blobs.queue);
-    blobs.handle = -1;
-    blobs.queue = -1;
+// Compiles pieces with the other lanes until none is left. Linking an executable calls this when it needs the code, so that
+// the main thread compiles support code while the others have already started.
+fn x64_finish_pieces(m: const wdec::Module&, blobs: X64ParallelBlobs&) -> bool {
+    if !blobs.waiting { return blobs.ok; }
+    blobs.waiting = false;
+    blobs.ok = x64_aot_lane(blobs.handle, m.bytes, blobs.tag, blobs.data, blobs.ends);
+    if blobs.workers.len > 0 && !wtype::join_blob_workers(blobs.workers) { blobs.ok = false; }
+    blobs.workers.clear();
     return blobs.ok;
 }
 
-// Finds the pieces in what one lane wrote from `at` on, see x64_aot_worker.
-fn x64_add_pieces(blobs: X64ParallelBlobs&, at: i64) -> bool {
-    if at >= blobs.data.len || blobs.data[at] != 1 { return false; }
-    var pos = at + 1;
-    while pos < blobs.data.len {
-        let piece = binary::u32le(blobs.data, pos) as i64;
-        let size = binary::u32le(blobs.data, pos + 4) as i64;
-        pos += 8;
-        if piece >= blobs.starts.len || size < 61 || pos + size > blobs.data.len { return false; }
-        blobs.starts[piece] = pos;
-        pos += size;
-        blobs.ends[piece] = pos;
-    }
-    return true;
+fn x64_close_pieces(blobs: X64ParallelBlobs&) {
+    if blobs.workers.len > 0 { let _ = wtype::join_blob_workers(blobs.workers); }
+    if blobs.handle > 0 { let _ = wtype::blob_close(blobs.handle); }
+    var none: u64[0] = [];
+    if blobs.queue > 0 { let _ = wtype::map_close(none[..], blobs.queue); }
 }
 
 fn compile_x64_with_labels<Bind>(
