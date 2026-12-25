@@ -4,6 +4,8 @@ All notable changes to `wtime` are documented in this file.
 
 ## Unreleased
 
+## [0.18.51] - 2026-12-25
+
 ### Added
 
 - `--count-blocks PATH` builds a program that counts how often each block of
@@ -19,6 +21,7 @@ All notable changes to `wtime` are documented in this file.
   picture takes 279 instead of 397 µs, encoding a 960x540 H.264 frame 402 instead
   of 484 µs and SHA-256 of 16 KiB 49.5 instead of 54 µs. Two such programs are
   11% and 15% smaller, and compile times stay about the same.
+- CI and the Docker image build with `goosew v2026.6-24`.
 - With `--jobs` above 1 the compiler spreads the work by the expected time of each
   function, compiles support code while other threads finish, and lets each
   thread free its own memory.

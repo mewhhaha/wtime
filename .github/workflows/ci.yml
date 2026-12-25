@@ -13,9 +13,9 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  RELEASE_TAG: v0.18.50
-  GOOSEW_VERSION: v2026.6-23
-  GOOSEW_SHA256: 53a0b3e3e104bd6852d681755c4246b6ef960a91c3e1cae66d7a8abcff6bf557
+  RELEASE_TAG: v0.18.51
+  GOOSEW_VERSION: v2026.6-24
+  GOOSEW_SHA256: f7b77b426273f05e1e5e1770f23d1cf6910ba47cdbbda015a4072328cbe762d3
   PREV_WTIME_VERSION: v0.18.35
 
 jobs:
