@@ -5837,19 +5837,36 @@ fn x64_view_worker_index(m: const wdec::Module&, cdylib: bool, guards: bool, pro
 // Waits for the other lanes and takes their code. Linking an executable calls this when it needs that code, so that the
 // main thread compiles support code while the others finish.
 fn x64_collect_chunks(blobs: X64ParallelBlobs&) -> bool {
-    if blobs.handle <= 0 { return blobs.ok; }
+    if blobs.queue <= 0 { return blobs.ok; }
     if !wtype::join_blob_workers(blobs.workers) { blobs.ok = false; }
     for slot in 1..blobs.lanes {
         if !blobs.ok { break; }
         let s = blobs.data.len;
-        let sz = wtype::blob_take(blobs.data, blobs.handle, slot);
-        if sz < 61 || blobs.data[s] != 1 { blobs.ok = false; break; }
-        blobs.starts.push(s);
-        blobs.ends.push(blobs.data.len);
+        if wtype::blob_take(blobs.data, blobs.handle, slot) < 1 || !x64_add_pieces(blobs, s) { blobs.ok = false; }
     }
-    let _ = wtype::blob_close(blobs.handle);
+    for at in blobs.starts { if at < 0 { blobs.ok = false; } }
+    if blobs.handle > 0 { let _ = wtype::blob_close(blobs.handle); }
+    var none: u64[0] = [];
+    let _ = wtype::map_close(none[..], blobs.queue);
     blobs.handle = -1;
+    blobs.queue = -1;
     return blobs.ok;
+}
+
+// Finds the pieces in what one lane wrote from `at` on, see x64_aot_worker.
+fn x64_add_pieces(blobs: X64ParallelBlobs&, at: i64) -> bool {
+    if at >= blobs.data.len || blobs.data[at] != 1 { return false; }
+    var pos = at + 1;
+    while pos < blobs.data.len {
+        let piece = binary::u32le(blobs.data, pos) as i64;
+        let size = binary::u32le(blobs.data, pos + 4) as i64;
+        pos += 8;
+        if piece >= blobs.starts.len || size < 61 || pos + size > blobs.data.len { return false; }
+        blobs.starts[piece] = pos;
+        pos += size;
+        blobs.ends[piece] = pos;
+    }
+    return true;
 }
 
 fn compile_x64_with_labels<Bind>(
