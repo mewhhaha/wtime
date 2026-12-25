@@ -40,6 +40,8 @@ struct A64Fixup {
 
 root struct A64Asm {
     platform_call: i64 = -1,
+    worker: i64 = -1, // entry of a worker thread, see a64_threads.goose
+    worker_exit: i64 = -1,
     tls_table: i64 = -1,
     spectre: bool = false,
     implicit_guards32: bool = false,

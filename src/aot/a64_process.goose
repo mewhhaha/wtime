@@ -8,6 +8,7 @@ import aot.a64_asm;
 import aot.a64_host;
 import aot.a64_tls;
 import aot.a64_store_host;
+import aot.a64_threads;
 
 // X26 addresses a private page. The first 64 bytes hold two sets of
 // X19/X20/X21/X23 (base, live bytes, globals, capacity). Only the
@@ -212,6 +213,7 @@ fn a64_process_call(a: A64Asm&, m: const wdec::Module&, imp: wdec::ImportRec,
         name == "wt_pool" || name == "wt_cancel_worker" || name == "wt_request_worker" ||
         name == "wt_socket" || name == "wt_send" || name == "wt_recv" ||
         name == "wt_parallelism" || name == "wt_reactor" ||
+        (a.worker >= 0 && (name == "wt_view" || name == "wt_sha256_blocks" || starts_with(name,"wt_aot_") || starts_with(name,"wt_view_") || starts_with(name,"wt_map_") || starts_with(name,"wt_blob_"))) ||
         name == "wt_mutate" || name == "wt_read" || name == "wt_write" || name == "wt_ctl";
     if !host && !command && !starts_with(name,"gs_os_") && name != "gs_find_any" && name != "gs_find_pair" && name != "gs_trim_memory" {
         return false;
@@ -223,7 +225,7 @@ fn a64_process_call(a: A64Asm&, m: const wdec::Module&, imp: wdec::ImportRec,
         let ty = m.subtypes[imp.type_idx];
         if host && !host_types_match(m,imp,lib,ex.index) { return false; }
         let slices = target.len1-ty.len1;
-        if ty.len1 > 9 || slices < 0 || slices > ty.len1 || ty.len2 != target.len2 { return false; }
+        if ty.len1 > (if slices == 0 { 11 } else { 9 }) || slices < 0 || slices > ty.len1 || ty.len2 != target.len2 { return false; }
         for i in ty.len1 {
             let k = m.val_types[ty.start1+i].kind;
             if k != wtype::ValKind.I64 && (i < slices || k != wtype::ValKind.I32) { return false; }
@@ -480,6 +482,24 @@ fn a64_primitive(a: A64Asm&, lib: const wdec::Module&, imp: wdec::ImportRec,
     else if name == "store_switch" { a64_store_switch(a,trap); }
     else if name == "store_clone" { a64_store_clone(a); }
     else if name == "view_tid" { a64_syscall(a,178); }
+    else if name == "view_control" { a64_ldr64_uoff(a,0,26,ARM_THREAD); }
+    else if name == "view_clone" && a.worker >= 0 { a64_clone_worker(a); }
+    else if name == "view_entry" && a.worker >= 0 { a64_worker_address(a); }
+    else if name == "view_clock" { a64_process_syscall(a,113,2); }
+    else if name == "view_fence" { a64_emit(a,0xd5033bbf); } // dmb ish
+    else if name == "buffer_cas" {
+        // An exclusive loop, because the first ARM64 processors have no CAS.
+        let again = a64_new_label(a);
+        let done = a64_new_label(a);
+        a64_mov_rr(a,true,3,0);
+        a64_bind(a,again);
+        a64_emit(a,0xc85ffc60); // ldaxr x0,[x3]
+        a64_cmp(a,0,1,1,done);
+        a64_emit(a,0xc804fc62); // stlxr w4,x2,[x3]
+        a64_cmp(a,4,31,1,again);
+        a64_bind(a,done);
+        a64_emit(a,0xd5033bbf);
+    }
     else if name == "view_futex" { a64_process_syscall(a,98,8); }
     else if name == "sys_wait4" { a64_process_syscall(a,260,2); }
     else if name == "store_watch" { a64_store_timer(a); }

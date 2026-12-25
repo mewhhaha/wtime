@@ -23,7 +23,10 @@ def standalone(linker, image, dest, *, compiler=False):
             if not marker:
                 raise ValueError("Missing compiler launcher configuration")
             script = Path(tmp) / "launcher"
-            script.write_text("set -eu\nAOT_ELF=$0\nhost_entry=--wt-inner\n" + body)
+            # The x64 entry point runs the native host itself. On ARM64 the script does it.
+            arm = image.read_bytes()[18:20] == b"\xb7\0"
+            entry = "--wt-inner\nnative_host=1" if arm and image.name.endswith(".host.elf") else "--wt-inner"
+            script.write_text(f"set -eu\nAOT_ELF=$0\nhost_entry={entry}\n" + body)
             cmd.append(script)
         subprocess.run(cmd, check=True)
         staged.chmod(0o755)

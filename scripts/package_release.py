@@ -24,7 +24,7 @@ def tools(args, stage):
         file = name + (".exe" if windows else "")
         exe = src / file
         if "linux" in target and (name != "wtime-cli" or arm):
-            image = src / (name + (".elf" if arm and name in ("wtime-aot", "wtime-bindgen") else ".host.elf"))
+            image = src / (name + (".elf" if arm and name == "wtime-bindgen" else ".host.elf"))
             if not arm and name == "wtime-bindgen":
                 # The build-tree artifact uses the previous compiler's ELF
                 # layout. Use the same Goose linker as the other tools.

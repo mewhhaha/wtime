@@ -270,6 +270,8 @@ def build_goose(goosew: str, src: str, flags: list[str], *, backend: str = "x64"
     if not embedding and src not in ("src/wtime_aot.goose", "src/tool_link.goose"):
         run([goosew, src, *flags])
         return
+    # Threads for the Mac tools exist only on Apple silicon so far.
+    workers = parallel or (src == "src/wtime_aot.goose" and tool_os == "macos_arm")
     # Stage the entrypoint next to its embedded support module. Keep generated
     # files out of src/ and allow concurrent builds with separate output dirs.
     stage_key = f"wtime-support-{Path(src).stem}-{backend}-{int(runner)}-{int(system_tls)}-{int(parallel)}-{tool_os}"
@@ -284,7 +286,7 @@ def build_goose(goosew: str, src: str, flags: list[str], *, backend: str = "x64"
                 for source in directory.glob("*.goose"):
                     selected = directory / "linux/aot_files.goose" if source.name == "tool_files.goose" else source
                     (stage / "wasi" / source.name).symlink_to(selected)
-            elif parallel and directory.name == "types":
+            elif workers and directory.name == "types":
                 (stage / directory.name).mkdir()
                 for source in directory.glob("*.goose"):
                     selected = directory / "linux" / source.name
@@ -304,7 +306,9 @@ def build_goose(goosew: str, src: str, flags: list[str], *, backend: str = "x64"
         # the Store imports, and only the TLS runner gets the TLS imports.
         process = ["process", "linux_grants", "tool_path" if desktop else "linux_path"]
         if runner or embedding or src == "src/tool_link.goose":
-            process.extend(["cli_input", "store_core", "tool_store" if desktop else "runner"])
+            process.extend(["cli_input", "store_core", *(["tool_store"] if desktop else ["runner", "lanes"])])
+            if src == "src/tool_link.goose" and tool_os == "macos_arm":
+                process.extend(["tool_threads", "lanes"])
             if runner and system_tls:
                 process.append("tls")
         elif not desktop:
@@ -694,7 +698,7 @@ def build_all(stage: Path) -> int:
         native_hosts.clear()
     arm_store = not tool_os and args.backend == "aarch64" and sys.platform == "linux" and platform.machine() == "x86_64"
     if arm_store:
-        native_hosts.update(("wtime-cli", "wtime-wasi", "wtime-wasi-run", "wtime-run"))
+        native_hosts.update(("wtime-aot", "wtime-cli", "wtime-wasi", "wtime-wasi-run", "wtime-run"))
     if args.target:
         native_hosts.intersection_update(args.target)
     tls_hosts = {"wtime-run", "wtime-tls-policy", "wtime-tls-p2", "wtime-tls-p3"} if args.system_tls else set()
@@ -754,10 +758,10 @@ def build_all(stage: Path) -> int:
         if native_hosts:
             for name, src in selected:
                 if name in native_hosts:
-                    if arm_store:
-                        check_jobs.append(lambda n=name, s=src: build_host(goosew, ["--check"], Path(s).name, linux=False, arm_store=True, system_tls=args.system_tls and n == "wtime-run"))
-                    elif name == "wtime-aot":
+                    if name == "wtime-aot":
                         check_jobs.append(lambda s=src: build_goose(goosew, s, ["--check"], parallel=True))
+                    elif arm_store:
+                        check_jobs.append(lambda n=name, s=src: build_host(goosew, ["--check"], Path(s).name, linux=False, arm_store=True, system_tls=args.system_tls and n == "wtime-run"))
                     else:
                         check_jobs.append(lambda n=name, s=src: build_linux_host(goosew, ["--check"], Path(s).name, memory_views=n in ("wtime-run", "wtime-goose"), parallel=n in ("wtime-cli", "wtime-goose"),
                                  system_tls=args.system_tls and n == "wtime-run"))
@@ -875,7 +879,7 @@ def build_all(stage: Path) -> int:
                 # workers don't ask for more each time they open a region.
                 pages = ["--wasm-initial-pages", AOT_HOST_PAGES] if linux_x64 else []
                 build_goose(goosew, src, [*WASM_MEM64_FLAGS,
-                            "--wasm-max-pages", AOT_HOST_PAGES, *pages, "--cache-dir", str(cache_dir),
+                            "--wasm-max-pages", AOT_HOST_PAGES if linux_x64 else AOT_PAGES, *pages, "--cache-dir", str(cache_dir),
                             *WASM_OPT_FLAGS, args.opt, "-o", str(host_wasm)], parallel=True)
             else:
                 # goosew partitions this sparse address space into fixed regions.

@@ -5,6 +5,7 @@ import types.types;
 import decode.module;
 import aot.a64_asm;
 import aot.a64_store_abi;
+import aot.a64_threads;
 import aot.native_exceptions;
 import aot.library;
 
@@ -504,7 +505,7 @@ fn a64_host_import(a: A64Asm&, m: const wdec::Module&, imp: wdec::ImportRec, wid
     if (group == "wasi_snapshot_preview1" && name == "proc_exit") || (group == "goose" && name == "exit") {
         if ft.len1 != 1 || ft.len2 != 0 { return false; }
         a64_pop_x22(a,0);
-        a64_syscall(a,94);
+        a64_exit(a);
         a64_b(a,trap);
         return true;
     }
@@ -833,13 +834,14 @@ fn a64_init_memory(a: A64Asm&, m: const wdec::Module&, trap: i64, library: bool,
     return true;
 }
 
+// Library calls need native stack where Linux system calls need none.
+// Keep some below the guest's limit to report its exhaustion.
+fn a64_native_stack(a: const A64Asm&) -> u64 { return if a.platform_call >= 0 { 8388608+65536 } else { 8388608 }; }
+
 fn a64_start(a: A64Asm&, m: const wdec::Module&, funcs: const i64[:], trap: i64, before: i64 = -1) -> bool {
-    // Keep Linux argv and envp on the original stack. The Wasm operands
-    // and globals have separate storage from native call frames.
-    a64_get_sp(a,25);
-    // Library calls need native stack where Linux system calls need none.
-    // Keep some below the guest's limit to report its exhaustion.
-    let stack: u64 = if a.platform_call >= 0 { 8388608+65536 } else { 8388608 };
+    // Keep Linux argv and envp on the original stack, which X25 holds. The Wasm
+    // operands and globals have separate storage from native call frames.
+    let stack = a64_native_stack(a);
     a64_map(a,stack+16777216+native_state_bytes(m),trap);
     a64_mov_imm64(a,1,stack);
     a64_add_rr(a,true,27,0,1);

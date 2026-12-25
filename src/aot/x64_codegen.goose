@@ -4678,20 +4678,6 @@ fn x64_merge_parallel_chunks(
     return true;
 }
 
-// A public compiler may see arbitrary import names. Only the private
-// host linker includes this export in its embedded support library.
-fn supports_memory_workers(bytes: const u8[:]) -> bool {
-    var lib = wdec::Module {};
-    let features = wtype::features_all_phase3_core();
-    let limits = wtype::limits_default();
-    let ed = wdec::decode_module_opt(bytes,features,limits,lib,true);
-    if !wtype::err_is_ok(ed) { return false; }
-    for ex in lib.exports {
-        if ex.kind == wtype::ExternalKind.Func && bytes[ex.name.start..ex.name.end] == "wt_view_spawn" { return true; }
-    }
-    return false;
-}
-
 const VIEW_PRIVATE: i64 = 512; // set in the control page by wt_view, see support/runner.goose
 
 // Emit a second entry into the standalone initializer. Only argument and

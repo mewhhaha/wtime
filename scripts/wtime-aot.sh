@@ -11,10 +11,9 @@ host_entry=--allow-files
 # PGO reads, and native cache directories directly without shell supervision.
 # Native host ELFs query CPUID directly and do not need /proc/cpuinfo.
 unset WTIME_HOST_FLAGS WTIME_INPUT_FD WTIME_C_STAGE WTIME_C_TOOLCHAIN
-case "$AOT_ELF:$host_entry" in
+case "$AOT_ELF:$host_entry:${native_host-}" in
     # Packaged x64 already dispatches native commands before entering sh.
-    # Packaged ARM64 needs the staging path below to set executable modes.
-    *.host.elf:--allow-files)
+    *.host.elf:--allow-files:* | *:--wt-inner:1)
         if [ $# -gt 0 ] && [ -z "${WTIME_CACHE_REFRESH-}" ]; then
             wt_fast=1
             wt_prev=

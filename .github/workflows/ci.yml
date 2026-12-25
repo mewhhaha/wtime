@@ -302,7 +302,7 @@ jobs:
           python3 -B scripts/build.py --backend aarch64 --target wtime-conformance --target wtime-cli --target wtime-wasi \
             --target wtime-aot --target wtime-bindgen --target wtime-wasi-run --target wtime-run --target wtime-c-api --wtime-aot "$HOME/.local/opt/prev-wtime/wtime-aot"
           cp build/wtime-conformance* images/
-          cp build/wtime-cli{,.host.elf} build/wtime-wasi{,.host.elf} images/
+          cp build/wtime-cli{,.host.elf} build/wtime-wasi{,.host.elf} build/wtime-aot{,.host.elf,.wasm} images/
           cp build/wtime-wasi-run.host.elf build/wtime-run.host.elf build/wtime-run images/
           cp build/libwtime_c_api.so build/libwtime_scalar.so images/
           cp build/libwtime_c_api.a images/libwtime_c_api.a
