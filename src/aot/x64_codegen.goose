@@ -3476,7 +3476,6 @@ fn x64_compile_func(
         else if fn_ty.len2 == 2 { 4 }
         else if fast_res_slots == 1 { 2 }
         else { 3 };
-    if !inline_body && fast_lbl < 0 { x64_align_entry(a); }
     x64_bind(a, fn_lbl);
     a.frame_push = -1;
     a.returns = ReturnSites {};
@@ -4938,6 +4937,7 @@ fn compile_x64_emit_opt_bodies(
             let sfi = (m.imported_funcs as i64) + bi;
             if ssa_labels[sfi] >= 0 && fast_lbls[sfi] < 0 { ssa_register_entry(ssa_labels, a, m, sfi, func_lbls[sfi], library); }
         }
+        if fast_lbls[(m.imported_funcs as i64) + bi] < 0 { x64_align_entry(a); }
         let e = x64_compile_func(a, m, bi, func_lbls, traps, grow_guards, dispatch, pgo, vectors,
             -1,-1,[],spectre,-1,slots,segments,0,allocation,fields,false,stack_trap,debug_info,guard_funcs,host_tail,&all_cold_stubs,roles,fast_lbls);
         if !wtype::err_is_ok(e) {
