@@ -927,8 +927,8 @@ Guest compilation still defaults to the current host CPU. For Linux x64 run
 
 ```sh
 python3 -B scripts/build.py --target wtime-run --system-tls --out-dir build/tls
-python3 -B scripts/package_release.py --target x86_64-unknown-linux-gnu --tag v0.18.51 --tls-dir build/tls
-python3 -B scripts/check_release_archives.py --target x86_64-unknown-linux-gnu --tag v0.18.51
+python3 -B scripts/package_release.py --target x86_64-unknown-linux-gnu --tag v0.18.52 --tls-dir build/tls
+python3 -B scripts/check_release_archives.py --target x86_64-unknown-linux-gnu --tag v0.18.52
 ```
 
 The packager stages four tools, the C SDK and a SHA-256 manifest under
