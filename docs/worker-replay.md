@@ -3,6 +3,8 @@
 The optional `goose_host.trace` module provides the runtime for
 `goose-tools debug`. It uses the decoded interpreter and a separate, closed
 host. Standard wtime invocations and the WASI resolver are unchanged.
+For opt-in cooperative `thread_fn` scheduling, see
+[deterministic Goose worker schedules](worker-schedules.md).
 
 ## Execution
 

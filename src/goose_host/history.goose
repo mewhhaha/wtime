@@ -14,7 +14,11 @@ const CHECKPOINT_INTERVAL: i64 = 256;
 const CHECKPOINT_BUDGET: i64 = 33554432;
 
 enum Mode { Normal, Record, Replay }
-enum Op { Disabled, Point, Input, Clock, Random, Dispatch, Abort }
+enum Op {
+    Disabled, Point, Input, Clock, Random, Dispatch, Abort,
+    Spawn, Join, Hardware, Send, Receive, Poll, Load, Store, AtomicLoad,
+    Cas, Lock, Unlock, Yield, WaitJoin, WaitReceive, WaitLock, Done, Failed
+}
 
 struct Local {
     name: wtype::Span,
@@ -45,6 +49,7 @@ struct Stop {
     depth: i64,
     caller: i64,
     previous: i64,
+    tid: i64 = -1,
 }
 struct Run {
     mode: Mode,
@@ -70,6 +75,7 @@ struct Checkpoint {
     dropped: wtype::Span,
 }
 root struct Session {
+    scheduled: bool = false,
     engine_id: u64 = 0,
     bindings: Op[>..] = [],
     points: Point[>..] = [],

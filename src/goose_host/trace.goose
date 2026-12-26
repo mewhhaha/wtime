@@ -71,7 +71,7 @@ fn state_digest(d: const Session&, out: u8[>..]&) {
 }
 
 fn save_trace(raw: const u8[:], d: const Session&, out: u8[>..]&) -> wtype::Error {
-    if !d.complete || raw.len > 1048576 || d.events.len > MAX_EVENTS { return failure("cannot save recording"); }
+    if !d.complete || d.scheduled || raw.len > 1048576 || d.events.len > MAX_EVENTS { return failure("cannot save recording"); }
     var n: u32 = 0;
     for e in d.events { if e.op != Op.Dispatch { n++; } }
     out.clear();
