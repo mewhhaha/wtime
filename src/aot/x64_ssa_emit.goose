@@ -191,13 +191,14 @@ fn ssa_base(a: const X64Asm&, disp: i64) -> u8, i32 {
     return R12, disp as! i32;
 }
 
-fn ssa_mem(s: const Ssa&, a: X64Asm&, wide: bool, prefix: u8, escape: bool, op: u8, reg: u8, index: i64, scale: u8, disp: i64) {
+fn ssa_mem(s: const Ssa&, a: X64Asm&, wide: bool, prefix: u8, escape: bool, op: u8, reg: u8, index: i64, scale: u8, disp: i64, more: u8 = 0) {
     if prefix != 0 { a.code.push(prefix); }
     let i = if index >= 0 { index as! u8 } else { 0 };
     let base, rest = ssa_base(a, disp);
     if op == 0x88 && !escape { x64_rex_byte(a, wide, reg, i, base); } else { x64_rex(a, wide, reg, i, base); }
     if escape { a.code.push(0x0F); }
     a.code.push(op);
+    if more != 0 { a.code.push(more); }
     if index >= 0 { x64_modrm_sib_disp(a, reg, base, i, rest, scale); }
     else { x64_modrm_disp(a, reg, base, rest); }
 }
@@ -416,6 +417,11 @@ fn ssa_emit_binary(s: Ssa&, a: X64Asm&, v: i64, pos: i64, traps: X64Traps) {
                 if n == 1 { ssa_lea(a, wide, d, p as! u8, p as! u8, 0, 0); return; }
                 if wide { x64_lea_scaled(a, d, p as! u8, n, 0); return; }
             }
+            if a.isa >= 3 && k >= 13 && n != 0 && ssa_is_gpr(p) && p != d as i64 {
+                x64_vex_rrr(a, 3, 3, wide, 0xF0, d, 0, p as! u8); // rorx
+                a.code.push(if k == 14 { n } else { (if wide { 64 } else { 32 }) - n });
+                return;
+            }
             ssa_to_reg(s, a, wide, d, p, !wide && n == 0);
             if n != 0 { x64_shift_imm(a, wide, sub, d, n); }
             return;
@@ -491,7 +497,7 @@ fn ssa_xmm(s: Ssa&, v: i64, pos: i64) -> u8 {
     return (l - 16) as! u8;
 }
 
-// Copies 4 to 64 bytes: reads everything, then writes, with the last part overlapping the one before.
+// Copies 4 to 128 bytes: reads everything, then writes, with the last part overlapping the one before.
 // The last part is written first, so that nothing is written if the end is outside memory.
 fn ssa_emit_copy(s: Ssa&, a: X64Asm&, v: i64, pos: i64) {
     let x = s.values[v];
@@ -506,7 +512,7 @@ fn ssa_emit_copy(s: Ssa&, a: X64Asm&, v: i64, pos: i64) {
         for n0 in 0..parts {
             let k = if side == 0 { n0 } else { parts - 1 - n0 };
             let at = min(k * unit, n - unit);
-            let r = (12 + k) as! u8;
+            let r = ((if parts <= 4 { 12 } else { 8 }) + k) as! u8;
             let i = if side == 0 { from } else { to };
             let scale = if side == 0 { x.scale >> 2 } else { x.scale & 3 };
             let disp = (if side == 0 { from_disp } else { to_disp }) + at;
@@ -514,6 +520,23 @@ fn ssa_emit_copy(s: Ssa&, a: X64Asm&, v: i64, pos: i64) {
             else if unit == 8 { if side == 0 { ssa_mem(s, a, false, 0xF3, true, 0x7E, r, i, scale, disp); } else { ssa_mem(s, a, false, 0x66, true, 0xD6, r, i, scale, disp); } }
             else { ssa_mem(s, a, false, 0x66, true, if side == 0 { 0x6E } else { 0x7E }, r, i, scale, disp); }
         }
+    }
+}
+
+// Makes 4 to 128 bytes zero, the last part first.
+fn ssa_emit_clear(s: Ssa&, a: X64Asm&, v: i64, pos: i64) {
+    let x = s.values[v];
+    let to = ssa_index(s, x.a, pos);
+    let to_disp = (x.imm as! u32) as! i32 as i64;
+    let n = x.c;
+    let unit: i64 = if n >= 16 { 16 } else if n >= 8 { 8 } else { 4 };
+    x64_sse_op(a, 0, 0x57, 15, 15);
+    var k = (n + unit - 1) / unit - 1;
+    while k >= 0 {
+        let disp = to_disp + min(k * unit, n - unit);
+        if unit == 16 { ssa_mem(s, a, false, 0, true, 0x11, 15, to, x.scale, disp); }
+        else { ssa_mem(s, a, false, 0x66, true, if unit == 8 { 0xD6 } else { 0x7E }, 15, to, x.scale, disp); }
+        k -= 1;
     }
 }
 
@@ -885,10 +908,21 @@ fn ssa_emit(s: Ssa&, a: X64Asm&, m: const wdec::Module&, params: i64, traps: X64
                 else { s.failed = true; }
                 x64_jcc(a, CC_AE, traps.bounds);
             } else if c.op == SO_COPY { ssa_emit_copy(s, a, v, pos); }
+            else if c.op == SO_CLEAR { ssa_emit_clear(s, a, v, pos); }
             else if ssa_loads(c.op) { ssa_emit_load(s, a, v, pos); }
             else if ssa_stores(c.op) { ssa_emit_store(s, a, v, pos); }
             else if ssa_lane_loads(c.op) { ssa_emit_lane_load(s, a, v, pos); }
-            else if c.op == SO_SELECT { ssa_emit_select(s, a, v, pos); }
+            else if c.op == SO_SWAP {
+                let x = s.values[v];
+                let d = ssa_result_gpr(s, v, pos);
+                if s.values[x.a].folded {
+                    let l = s.values[x.a];
+                    ssa_mem(s, a, !x.zero, 0, true, 0x38, d, ssa_index(s, l.a, pos), l.scale, l.b, 0xF0); // movbe
+                } else {
+                    ssa_to_reg(s, a, !x.zero, d, ssa_loc(s, x.a, pos));
+                    x64_rex(a, !x.zero, 0, 0, d); a.code.push(0x0F); a.code.push(0xC8 + (d & 7)); // bswap
+                }
+            } else if c.op == SO_SELECT { ssa_emit_select(s, a, v, pos); }
             else if c.op == 0x3F { x64_mov_rm(a, true, ssa_result_gpr(s, v, pos), R15, 0); }
             else if c.op == 0x40 { stubs.mem_grow_used = true; x64_call(a, stubs.mem_grow_lbl); x64_mov_rr(a, s.memory64, RAX, RAX); }
             else if c.op == 0x23 {

@@ -85,7 +85,7 @@ fn ssa_operands(s: const Ssa&, v: i64, out: i64[3]&) -> i64 {
     if x.a >= 0 { out[n] = x.a; n += 1; }
     if op == SO_RESULT || op == SO_MOVI || ssa_loads(op) { return n; }
     if x.b >= 0 && !ssa_stores(op) && !ssa_lane_loads(op) { out[n] = x.b; n += 1; }
-    if x.c >= 0 && op != SO_COPY { out[n] = x.c; n += 1; }
+    if x.c >= 0 && op != SO_COPY && op != SO_CLEAR { out[n] = x.c; n += 1; }
     return n;
 }
 
@@ -110,7 +110,7 @@ fn ssa_mark(s: Ssa&) {
         for i in s.blocks[b].lo..s.blocks[b].hi {
             let v = s.list[i];
             let op = s.values[v].op;
-            if op == SO_CALL || op == SO_CHECK || op == SO_COPY || op == 0x24 || op == 0x40 || ssa_stores(op) || op == 0xFC0A || op == 0xFC0B
+            if op == SO_CALL || op == SO_CHECK || op == SO_COPY || op == SO_CLEAR || op == 0x24 || op == 0x40 || ssa_stores(op) || op == 0xFC0A || op == 0xFC0B
                 || ssa_can_trap(op) || s.guarded && (ssa_loads(op) || ssa_lane_loads(op)) {
                 if !s.values[v].live { s.values[v].live = true; s.work.push(v); }
             }
@@ -148,7 +148,7 @@ fn ssa_mark(s: Ssa&) {
         let n = ssa_operands(s, v, ops);
         if n > 0 && x.a >= 0 { s.values[v].a = ssa_find(s, x.a) as! i32; }
         if n > 0 && x.b >= 0 && !(ssa_loads(x.op) || ssa_stores(x.op) || ssa_lane_loads(x.op) || x.op == SO_RESULT) { s.values[v].b = ssa_find(s, x.b) as! i32; }
-        if n > 0 && x.c >= 0 && x.op != SO_COPY { s.values[v].c = ssa_find(s, x.c) as! i32; }
+        if n > 0 && x.c >= 0 && x.op != SO_COPY && x.op != SO_CLEAR { s.values[v].c = ssa_find(s, x.c) as! i32; }
         for k in 0..n { ssa_need(s, ssa_find(s, ops[k])); }
     }
 }
@@ -263,7 +263,7 @@ fn ssa_finish(s: Ssa&, b: i64, op: u16, v: i64, uses: i64, clobber: u32 = 0, xmm
 }
 
 fn ssa_has_result(op: u16) -> bool {
-    return !(op == SO_CALL || op == SO_CHECK || op == SO_COPY || op >= SO_ENTRY && op <= SO_TRAP || ssa_stores(op) || op == 0x24 || op == 0xFC0A || op == 0xFC0B);
+    return !(op == SO_CALL || op == SO_CHECK || op == SO_COPY || op == SO_CLEAR || op >= SO_ENTRY && op <= SO_TRAP || ssa_stores(op) || op == 0x24 || op == 0xFC0A || op == 0xFC0B);
 }
 
 // Puts a constant into a register, once for each here.
@@ -730,11 +730,11 @@ fn ssa_lower(s: Ssa&, m: const wdec::Module&, params: i64, isa: i32) {
                 ssa_finish(s, b, op, v, u);
                 continue;
             }
-            if op == SO_COPY {
+            if op == SO_COPY || op == SO_CLEAR {
                 let u = ssa_begin(s);
                 if x.a >= 0 { ssa_emit_use(s, x.a, USE_REG); }
                 if x.b >= 0 { ssa_emit_use(s, x.b, USE_REG); }
-                ssa_finish(s, b, op, v, u);
+                ssa_finish(s, b, op, v, u, 0, op == SO_COPY && x.c > 64);
                 s.ra_writes += 1;
                 continue;
             }
@@ -755,6 +755,13 @@ fn ssa_lower(s: Ssa&, m: const wdec::Module&, params: i64, isa: i32) {
             if op >= 0x6A && op <= 0x78 || op >= 0x7C && op <= 0x8A {
                 ssa_lower_binary(s, b, v, isa);
                 if s.guarded && ssa_can_trap(op) { s.ra_writes += 1; }
+                continue;
+            }
+            if op == SO_SWAP {
+                let load = isa >= 3 && ssa_is_load(s, x.a, !x.zero) && ssa_absorb(s, b, x.a);
+                let u = ssa_begin(s);
+                if load { ssa_use_load(s, x.a); } else { ssa_emit_use(s, x.a, USE_ANY); }
+                ssa_finish(s, b, op, v, u);
                 continue;
             }
             if op == SO_SELECT { ssa_lower_select(s, b, v, isa); continue; }
@@ -1126,9 +1133,31 @@ fn ssa_place(s: const Ssa&, lo: i64, hi: i64) -> i64 {
     return best;
 }
 
+// Goes to the start of the loop around pos if the interval comes into the loop and the loop reads it at most twice until
+// pos, so that it can stay in its slot in there: reading that costs less than a load on each way back.
+fn ssa_leave_loops(s: const Ssa&, i: i64, pos: i64) -> i64 {
+    var at = pos;
+    var h = s.blocks[ssa_block_at(s, pos)].header;
+    while h >= 0 {
+        let from = s.blocks[h].from;
+        if from <= s.ra_intervals[i].start || from > at { break; }
+        var uses: i64 = 0;
+        var p = s.ra_intervals[i].point;
+        while p >= 0 && s.ra_points[p].pos < at {
+            if s.ra_points[p].pos >= from { uses += if s.ra_points[p].kind == USE_ANY { 1 } else { 3 }; }
+            p = s.ra_points[p].next;
+        }
+        if uses > 2 { break; }
+        at = from;
+        h = s.blocks[h].outer;
+    }
+    return at;
+}
+
 // Where an interval that loses its register at pos goes to its slot: at the start of the least frequent block since its
 // last use. At the start of a loop this saves the loads on the way back.
-fn ssa_leave_at(s: const Ssa&, i: i64, pos: i64) -> i64 {
+fn ssa_leave_at(s: const Ssa&, i: i64, before: i64) -> i64 {
+    let pos = ssa_leave_loops(s, i, before);
     var lo = s.ra_intervals[i].start;
     var p = s.ra_intervals[i].point;
     while p >= 0 && s.ra_points[p].pos <= pos { lo = max(lo, s.ra_points[p].pos); p = s.ra_points[p].next; }
@@ -1246,8 +1275,10 @@ fn ssa_hint(s: const Ssa&, i: i64, free: const i64[32]&) -> i64 {
     }
     if at >= 0 && s.ra_intervals[i].start >> 2 == at {
         let d = s.ra_code[at];
-        if d.uses_len > 0 {
-            let r = ssa_last_reg(s, s.ra_uses[d.uses].value);
+        // Either operand, if their order does not matter.
+        let either = d.op == 0x6A || d.op == 0x6C || d.op >= 0x71 && d.op <= 0x73 || d.op == 0x7C || d.op == 0x7E || d.op >= 0x83 && d.op <= 0x85;
+        for k in 0..min(d.uses_len as i64, if either { 2 } else { 1 }) {
+            let r = ssa_last_reg(s, s.ra_uses[d.uses + k].value);
             if r >= 0 && free[r] >= end { return r; }
         }
     }
@@ -1419,6 +1450,19 @@ fn ssa_try_xmm(s: Ssa&, i: i64) {
     ssa_take(s, i, limits, LOC_XMM);
 }
 
+const CHEAP_NEAR: i64 = 4;
+const CHEAP_TIMES: i64 = 1000000;
+
+// Whether an interval can stay in its slot in the loop at h without more than a few reads of it.
+fn ssa_cheap(s: const Ssa&, i: i64, h: i64, pos: i64) -> bool {
+    let from = s.blocks[h].from;
+    if s.ra_intervals[s.ra_first[s.ra_intervals[i].value]].start >= from { return false; }
+    if s.ra_intervals[i].start < from && pos > from && ssa_leave_loops(s, i, pos) > from { return false; }
+    var p = s.ra_intervals[i].point;
+    while p >= 0 && s.ra_points[p].pos < pos { p = s.ra_points[p].next; }
+    return p < 0 || s.ra_points[p].kind == USE_ANY || !ssa_inside(s, ssa_block_at(s, s.ra_points[p].pos), h);
+}
+
 // Takes the register whose value is needed last, or leaves the interval in its slot.
 fn ssa_take(s: Ssa&, i: i64, lost: const i64[32]&, base: i64) {
     let start = s.ra_intervals[i].start;
@@ -1442,7 +1486,19 @@ fn ssa_take(s: Ssa&, i: i64, lost: const i64[32]&, base: i64) {
     var best: i64 = -1;
     for r in base..base + 16 { if next[r] > 0 && ssa_legal(s, lost[r]) > start && (best < 0 || min(next[r], lost[r]) > min(next[best], lost[best])) { best = r; } }
     let need = ssa_next_point(s, i, start, USE_REG);
-    let any = ssa_next_point(s, i, start, USE_ANY);
+    var any = ssa_next_point(s, i, start, USE_ANY);
+    let h = s.blocks[ssa_block_at(s, start)].header;
+    if h >= 0 {
+        // Better a value that the loop only reads: it is in its slot already, and instructions can read it there.
+        var cheap: i64 = -1;
+        for r in base..base + 16 {
+            if s.ra_active[r] < 0 || next[r] <= start + CHEAP_NEAR || lost[r] < next[r] && lost[r] < SSA_FAR { continue; }
+            if (cheap < 0 || next[r] > next[cheap]) && ssa_cheap(s, s.ra_active[r], h, start) { cheap = r; }
+        }
+        if cheap >= 0 && cheap != best && !ssa_cheap(s, i, h, start) {
+            if best < 0 || (next[cheap] - start) * CHEAP_TIMES >= min(next[best], lost[best]) - start { best = cheap; any = start; }
+        }
+    }
     if best < 0 || need > start + 1 && any >= min(next[best], lost[best]) {
         if need <= start { s.failed = true; return; }
         ssa_spill(s, i);
