@@ -265,11 +265,14 @@ fn check_target(o: const Options&, argv: u8[:][:]) {
     if o.huge_pages && (o.backend!="x64" || o.cdylib || o.compress) {
         option_error(false,2,"--huge-pages requires uncompressed standalone --backend x64 output");
     }
-    if o.stack_mib>0 && (o.backend!="x64" || o.cdylib) {
-        option_error(false,2,"--native-stack-mib requires standalone --backend x64 output");
+    if o.stack_mib>0 && o.backend!="x64" {
+        option_error(false,2,"--native-stack-mib requires --backend x64");
     }
-    if o.function_map && (o.backend!="x64" || o.cdylib || o.compress) {
-        option_error(false,2,"--function-map requires uncompressed standalone --backend x64 output");
+    if o.stack_mib>1024 && o.cdylib {
+        option_error(false,2,"--native-stack-mib takes at most 1024 with --cdylib");
+    }
+    if o.function_map && (o.backend!="x64" || o.compress) {
+        option_error(false,2,"--function-map requires uncompressed --backend x64 output");
     }
     if o.small && o.backend!="x64" && o.backend!="aarch64" {
         option_error(false,2,"--opt-size is only supported with --backend x64 or --backend aarch64");

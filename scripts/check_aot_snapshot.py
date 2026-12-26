@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Check program images, forked workers and file identities in Linux x64 standalone executables."""
 import argparse
+import ctypes
 import os
 from pathlib import Path
 import subprocess
@@ -225,6 +226,28 @@ def main():
         subprocess.run([args.wat2wasm, "--enable-memory64", wat, "-o", wasm], check=True)
         subprocess.run([aot, wasm, "--backend", "x64", "-o", program, "--native-stack-mib", "16"], check=True)
         assert subprocess.run([program, "--allow-files", tmp], capture_output=True, timeout=30).returncode < 0
+
+        # A library has a stack of 8 MiB, unless it asks for another. Its end is a trap that the caller gets.
+        wat.write_text("""(module
+          (func $down (export "down") (param i64) (result i64)
+            local.get 0 i64.eqz if (result i64) i64.const 0 else
+              local.get 0 i64.const 1 i64.sub call $down i64.const 1 i64.add end))""")
+        subprocess.run([args.wat2wasm, wat, "-o", wasm], check=True)
+        for flags, returns, traps in ([], 100000, 5000000), (["--native-stack-mib", "500"], 5000000, 100000000):
+            library = tmp / f"stack{returns}.so"
+            subprocess.run([aot, wasm, "--backend", "x64", "--cdylib", *flags, "-o", library], check=True)
+            api = ctypes.CDLL(str(library))
+            api.wtime_aot_new.restype = ctypes.c_void_p
+            context = ctypes.c_void_p(api.wtime_aot_new(None, None, ctypes.c_uint64(0), ctypes.byref(ctypes.c_uint8())))
+            for depth in returns, traps, returns:
+                result, trap = ctypes.c_uint64(), ctypes.c_uint8()
+                failed = api.wtime_aot_call_export(context, b"down", ctypes.c_size_t(4), ctypes.c_uint64(depth),
+                                                   ctypes.byref(result), ctypes.byref(trap))
+                assert (failed, trap.value) == (1, 8) if depth == traps else result.value == depth and not failed
+            api.wtime_aot_drop(context)
+        refused = subprocess.run([aot, wasm, "--backend", "x64", "--cdylib", "--native-stack-mib", "1025", "-o", library],
+                                 capture_output=True, text=True)
+        assert refused.returncode == 2 and "at most 1024 with --cdylib" in refused.stderr
 
         # The first of two children ends when its connection closes, although the second one began later. A send to a
         # child that has ended fails. Only handles that wt_fork returned reach a descriptor.

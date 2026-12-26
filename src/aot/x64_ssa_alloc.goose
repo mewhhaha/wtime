@@ -30,6 +30,7 @@ const SSA_XMM_COUNT: i64 = 11;        // XMM11 to XMM15 are free for moves
 const LOC_XMM: i64 = 16;
 const LOC_SLOT: i64 = 1000;           // + value: its stack slot
 const LOC_OUT: i64 = 1 << 30;         // + offset from RSP: call arguments and results
+const LOC_BACK: i64 = LOC_OUT + (1 << 28); // + offset in the caller's stack: results that do not fit into registers
 const LOC_NONE: i64 = -1;
 
 const USE_ANY: u8 = 0;
@@ -527,8 +528,16 @@ fn ssa_lower_lea(s: Ssa&, b: i64, v: i64) {
     ssa_finish(s, b, SO_LEA, v, u);
 }
 
+// Where result k of a function with a register entry is, if those that do not fit into registers start at `rest`.
+fn ssa_result_place(s: const Ssa&, v: i64, k: i64, rest: i64) -> i64 {
+    if s.values[v].ty == ST_V128 { return LOC_XMM; }
+    return if k < SSA_RESULTS.len { SSA_RESULTS[k] as i64 } else { rest + (k - SSA_RESULTS.len) * 8 };
+}
+
+// The count of these results.
+fn ssa_rest(results: i64) -> i64 { return max(results - SSA_RESULTS.len, 0); }
+
 // The stack slots that values of these types take between functions.
-fn ssa_result_place(s: const Ssa&, v: i64, k: i64) -> i64 { return if s.values[v].ty == ST_V128 { LOC_XMM } else { SSA_RESULTS[k] as i64 }; }
 
 fn ssa_width(m: const wdec::Module&, start: i64, len: i64) -> i64 {
     var n: i64 = 0;
@@ -558,7 +567,7 @@ fn ssa_lower_call(s: Ssa&, m: const wdec::Module&, b: i64, v: i64, i: i64) {
     let width = ssa_width(m, ty.start1, ty.len1);
     let own = s.places.len;
     let words = if fast { ssa_places(m, ty, s.places) } else { width };
-    let bytes = words * 8;
+    let bytes = (words + (if fast { ssa_rest(ty.len2) } else { 0 })) * 8;
     var at = width;
     s.ra_out_bytes = max(s.ra_out_bytes, bytes);
     for k in 0..x.b {
@@ -577,7 +586,7 @@ fn ssa_lower_call(s: Ssa&, m: const wdec::Module&, b: i64, v: i64, i: i64) {
         if !s.values[r].live { continue; }
         let k = s.values[r].b;
         s.ra_at[r] = s.ra_code.len;
-        let to = if fast { ssa_result_place(s, r, k) } else { LOC_OUT + (width - ssa_width(m, ty.start2, k + 1)) * 8 };
+        let to = if fast { ssa_result_place(s, r, k, LOC_OUT + words * 8) } else { LOC_OUT + (width - ssa_width(m, ty.start2, k + 1)) * 8 };
         s.ra_defs.push(SsaDef { value: r as! i32, fixed: to as! i32, .. });
     }
     // A call can stop the program, which later loads may not do first.
@@ -776,7 +785,7 @@ fn ssa_lower(s: Ssa&, m: const wdec::Module&, params: i64, isa: i32) {
             ssa_finish(s, b, term, -1, u, 7);
         } else if term == SO_RET {
             let u = ssa_begin(s);
-            for k in 0..s.results { ssa_emit_use(s, s.args[c + k], USE_ANY, ssa_result_place(s, s.args[c + k], k)); }
+            for k in 0..s.results { ssa_emit_use(s, s.args[c + k], USE_ANY, ssa_result_place(s, s.args[c + k], k, LOC_BACK)); }
             ssa_finish(s, b, term, -1, u);
         } else { ssa_finish(s, b, term, -1, s.ra_uses.len); }
         s.blocks[b].to = s.ra_code.len * 4;
@@ -1669,6 +1678,7 @@ fn ssa_slots(s: Ssa&, pushes: i64, params: i64) {
     }
     for v in 0..s.values.len { if s.ra_home[v] < 0 && s.marks[v] != v { s.ra_home[v] = s.ra_home[s.marks[v]]; } }
     s.ra_frame = top;
+    s.ra_back = top + pushes * 8 + 8 + s.extra * 8;
     for p in 0..params {
         if s.places[p] >= 0 { continue; }
         s.ra_home[s.list[p]] = top + pushes * 8 + 8 + (s.extra + s.places[p]) * 8;

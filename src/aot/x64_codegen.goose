@@ -135,6 +135,15 @@ fn x64_map_record(functions: const i64[:], fast: const i64[:]) {
     }
 }
 
+fn x64_map_write(a: const X64Asm&, code_vaddr: u64) {
+    for label, function in x64_map_labels {
+        if label >= 0 && a.labels[label] >= 0 {
+            wtype::append_hex_padded(x64_map_text, code_vaddr + (a.labels[label] as u64), 16);
+            format(x64_map_text, " ", function, "\n");
+        }
+    }
+}
+
 fn x64_emit_trap_exit(a: X64Asm&, exit_lbl: i64) -> i64 {
     let lbl = x64_new_label(a);
     x64_bind(a, lbl);
@@ -5499,6 +5508,7 @@ fn compile_x64_emit_all(
             }
         }
         x64_patch_fixups_pic(a, c_code_vaddr, c_ro_vaddr, c_bss_vaddr);
+        x64_map_write(a, c_code_vaddr);
         if dg_cd {
             emit_cdylib_elf64(EM_X86_64, a.code, a.rodata, sym_names, syms, out,library && guards,dg_cd.defs,frame,small,compact);
         } else {
@@ -5650,12 +5660,7 @@ fn compile_x64_emit_all(
         a.fixups[a.tls_table].label = (align_up(a.rodata.len as u64,4096) as i64)+(if a.signal_state { 4096 } else { 0 });
     }
     x64_patch_fixups_pic(a, code_vaddr, ro_vaddr, state);
-    for label, function in x64_map_labels {
-        if label >= 0 && a.labels[label] >= 0 {
-            wtype::append_hex_padded(x64_map_text, code_vaddr + (a.labels[label] as u64), 16);
-            format(x64_map_text, " ", function, "\n");
-        }
-    }
+    x64_map_write(a, code_vaddr);
     if dg_st {
         let _ = emit_static_elf64(EM_X86_64, a.code, a.rodata, a.labels[entry_lbl] as u64, out,dg_st.defs,frame,pack,
             state_sz,a.tls_table >= 0,flat_tool);

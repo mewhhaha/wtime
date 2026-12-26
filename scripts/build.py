@@ -38,9 +38,10 @@ _SUPPORT_CACHE: dict[tuple, bytes] = {}
 # instruction array for the HTTP integration guest exceeds its 16 GiB build's
 # partition. Reserve 64 GiB virtually for the public and private AOT compilers,
 # which is also the most that a standalone ARM64 program can have. The compiler
-# in the Linux x64 package reserves 256 GiB, for modules with larger functions.
+# in the Linux x64 package reserves 1 TiB, for modules with larger functions and
+# with up to 40 million instructions.
 AOT_PAGES = "1048576"
-AOT_HOST_PAGES = "4194304"
+AOT_HOST_PAGES = "16777216"
 
 TARGETS = [
     ("wtime-cli", "src/wtime_cli.goose"),

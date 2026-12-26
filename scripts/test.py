@@ -342,6 +342,60 @@ def test_preview2_files(tmp: Path, goosew: str, bootstrap: str) -> list[str]:
     return lines
 
 
+def test_debug_history(tmp: Path, goosew: str, bootstrap: str, encoder: Path) -> None:
+    """Supply v2 metadata independently of the companion compiler checkout."""
+    guest = tmp / "debug-loop.wasm"
+    template = (ROOT / "tests/fixtures/debug-history.wat").read_text()
+    wat = tmp / "debug-loop.wat"
+
+    def name(text: str) -> bytes:
+        data = text.encode("ascii")
+        assert len(data) < 128
+        return bytes([len(data)]) + data
+
+    section = name("goose.debug.v2")
+    for line in (1, 2, 3):
+        # Function index 3 after three imports, local slot 0, i64, symbol 1.
+        section += name("job") + bytes([line, 3]) + name("run") + bytes([line == 1]) + name("job")
+        section += bytes([1]) + name("i") + bytes([5, 1, 0])
+    assert len(section) < 128
+    tool = build_test(tmp, "debug_history", goosew, bootstrap)
+    # Exercise both the dense memory fast path and sparse page restoration.
+    for pages in (1, 256):
+        wat.write_text(template.replace("(memory 1 4)", f"(memory {pages} {pages + 3})"))
+        run([str(encoder), "encode", str(wat), "-o", str(guest)])
+        data = guest.read_bytes() + bytes([0, len(section)]) + section
+        result = subprocess.run([tool, "--"], input=data, capture_output=True, timeout=30)
+        if result.returncode or b"checkpoint and trap history passed" not in result.stdout:
+            raise AssertionError(f"worker history failed: {result.stdout!r} {result.stderr!r}")
+    print("  [PASS] worker checkpoints, deterministic trap replay and reopening a portable recording")
+
+
+def test_schedule(tmp: Path, goosew: str, bootstrap: str, encoder: Path) -> None:
+    """Supply v2 metadata for tests/fixtures/debug-schedule.wat."""
+    guest = tmp / "schedule.wasm"
+    template = (ROOT / "tests/fixtures/debug-schedule.wat").read_text()
+    wat = tmp / "schedule.wat"
+    section = b"\x0egoose.debug.v2"
+    for line in (1, 2, 3, 4):
+        # Nine imports, _start, packet allocator, worker. Local 3 is i64.
+        section += b"\x01f" + bytes([line, 9 if line == 1 else 11])
+        section += b"\x01w" + bytes([line <= 2]) + b"\x01x"
+        if line != 1:
+            section += b"\x04\x04seen\x05\x01"
+        section += b"\x00"
+    assert len(section) < 128
+    tool = build_test(tmp, "schedule", goosew, bootstrap)
+    for pages in (1, 17):
+        wat.write_text(template.replace("(memory 1 4)", f"(memory {pages} {pages})"))
+        run([str(encoder), "encode", str(wat), "-o", str(guest)])
+        data = guest.read_bytes() + bytes([0, len(section)]) + section
+        result = subprocess.run([tool, "--"], input=data, capture_output=True, timeout=30)
+        if result.returncode or b"worker schedule and replay passed" not in result.stdout:
+            raise AssertionError(f"worker schedule failed: {result.stdout!r} {result.stderr!r}")
+    print("  [PASS] scheduler, vector clocks, terminal state, group budgets and portable replay")
+
+
 def test_validation_access(tmp: Path, goosew: str) -> None:
     """Check the three ValidatedModule compile-fail contracts at the Goose callback boundary."""
     source = tmp / "validation_access.goose"
@@ -1989,6 +2043,8 @@ def main() -> int:
         print("  [PASS] Preview 3 CLI, entropy, task returns, clocks and concurrent timers")
         commands = run([sys.executable, "-B", "scripts/check_wasip3.py", "--runner", str(build_dir / "wtime-run")])
         print("  [P3] " + commands.stdout.strip())
+        test_debug_history(tmp, goosew, bootstrap, build_dir / "wtime-conformance")
+        test_schedule(tmp, goosew, bootstrap, build_dir / "wtime-conformance")
         test_validation_access(tmp, goosew)
         print("  [PASS] read-only validation callback and rejection of unchecked modules")
         incremental = build_test(tmp, "incremental", goosew, bootstrap)

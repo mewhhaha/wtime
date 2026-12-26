@@ -196,6 +196,8 @@ The [Goose compiler](../development.md#automatic-optimization) uses one automati
 ### Dedicated Guest Stack & Signals
 - `wtime_aot_new` reserves a dedicated `64 KiB PROT_NONE guard + 8 MiB RW` guest
   stack via `mmap`/`mprotect` with `stack_floor = guard_end + 128 KiB`.
+  `--native-stack-mib N` changes the 8 MiB, up to 1024 MiB with `--cdylib`.
+  Only used pages take memory.
 - Every non-elided function executes a wrap-proof prospective stack check before
   frame allocation; elided acyclic subtrees (`<= 8 KiB`) have their worst-case
   stack usage reserved in retaining callers.
