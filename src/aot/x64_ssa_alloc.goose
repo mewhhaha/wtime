@@ -238,17 +238,13 @@ fn ssa_layout(s: Ssa&) {
             if s.blocks[p].rpo < s.blocks[b].rpo && ssa_reaches(s, p, b) { s.marks[b] += 1; }
         }
     }
+    // First what runs often, of that the inner loops, and of those what came last.
+    s.ra_turns.clear();
+    s.ra_turns.push(0);
     s.work.push(0);
     while s.work.len > 0 {
-        var best = s.work.len - 1;
-        var i = best - 1;
-        while i >= 0 && i >= s.work.len - 200 {
-            if s.work[i] >> 32 > s.work[best] >> 32 { best = i; }
-            i -= 1;
-        }
-        let b = s.work[best] & 0xFFFFFFFF;
-        for k in best + 1..s.work.len { s.work[k - 1] = s.work[k]; }
-        s.work.pop();
+        let b = s.ra_turns[-s.work[0] & 0xFFFFFFFF];
+        heap_pop(s.work);
         s.ra_layout.push(b);
         let n = ssa_succ_count(s, b);
         var hot = n - 1;
@@ -265,8 +261,11 @@ fn ssa_layout(s: Ssa&) {
             }
             if again { continue; }
             s.marks[t] -= 1;
-            // First what runs often, of that the inner loops.
-            if s.marks[t] == 0 { let often: i64 = if ssa_rare(s, t) { 0 } else { 1 << 24 }; s.work.push((often + s.blocks[t].depth) << 32 | t); }
+            if s.marks[t] == 0 {
+                let often: i64 = if ssa_rare(s, t) { 0 } else { 1 << 24 };
+                heap_push(s.work, -((often + s.blocks[t].depth) << 32 | s.ra_turns.len));
+                s.ra_turns.push(t);
+            }
         }
     }
 }

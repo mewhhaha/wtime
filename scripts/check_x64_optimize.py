@@ -677,8 +677,9 @@ def check_programs(args, directory):
         rng = random.Random(seed)
         wat.write_text(checked(rng, args.functions, seed % 3 != 0))
         subprocess.run(["wat2wasm", "--enable-memory64", wat, "-o", wasm], check=True)
-        if seed % 2:  # modules of 64 KiB and more are compiled in parallel
-            wasm.write_bytes(wasm.read_bytes() + b"\0\x84\x80\x04\x03pad" + bytes(65536))
+        if seed % 2:  # modules of 8 KiB and more are compiled in parallel, those above 256 KiB with fewer optimizations
+            size = 65540 if seed % 4 == 1 else 262148
+            wasm.write_bytes(wasm.read_bytes() + bytes([0, size & 127 | 128, size >> 7 & 127 | 128, size >> 14, 3]) + b"pad" + bytes(size - 4))
         programs = []
         for name, options in [("small", ["--opt-size"]), ("usual", []), ("one", ["--jobs", "1", "--target-cpu", "x86-64-v2"]), ("whole", ["--whole-program"])]:
             programs.append(directory / f"p-{name}")

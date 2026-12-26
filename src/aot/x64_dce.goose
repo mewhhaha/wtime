@@ -148,16 +148,20 @@ const DCE_OP_KIND: u8[256] = [
 
 struct TailEdge { from: i64, to: i64 }
 
+// How much a function is likely to do: the bytes of its loops, or half of all without a loop, for each call in them. A call
+// that never returns, as to report a failed check, does not count.
+struct BusyBody { body: i64, score: i64, blocks: i64 }
+
 // Fast conservative raw-Wasm call/ref.func scanner for parallel compilation.
 // Returns false on any unknown/GC/exception opcode so caller marks all live.
 // `tails` collects the return_call edges between defined bodies.
 // The flags of a live function: 1, LIVE_LOOP if it has a loop, and from LIVE_BLOCKS on its blocks, loops and ifs divided
-// by 8, at most 63.
+// by 8, at most 63. x64_pick_busy changes LIVE_LOOP in large programs.
 const LIVE_LOOP: u8 = 2;
 const LIVE_BLOCKS: u32 = 2;
 
 fn dce_scan_raw_body(raw: const u8[:], m: const wdec::Module&, bi: i64,
-                     live: u8[>..]&, work: i64[>..]&, saw_imp_ref: bool&, tails: TailEdge[>..]&) -> bool {
+                     live: u8[>..]&, work: i64[>..]&, saw_imp_ref: bool&, tails: TailEdge[>..]&, busy: BusyBody[>..]&) -> bool {
     let sp = m.bodies[bi].body_span;
     var p = sp.start;
     let end = sp.end;
@@ -175,6 +179,12 @@ fn dce_scan_raw_body(raw: const u8[:], m: const wdec::Module&, bi: i64,
     let nbodies = m.bodies.len;
     var blocks: i64 = 0;
     var flags = live[bi];
+    var open: i64 = 0;
+    var loop_open: i64 = -1; // what was open when the outermost loop started
+    var loop_from: i64 = 0;
+    var loop_bytes: i64 = 0;
+    var calls: i64 = 0;
+    var loop_calls: i64 = 0;
     while p < end {
         let op = raw[p];
         p += 1;
@@ -190,7 +200,13 @@ fn dce_scan_raw_body(raw: const u8[:], m: const wdec::Module&, bi: i64,
             if !oka { return false; }
             continue;
         }
-        if kind == 0 { continue; }
+        if kind == 0 {
+            if op == 0x0B {
+                if open == loop_open { loop_bytes += p - loop_from; loop_open = -1; }
+                open -= 1;
+            }
+            continue;
+        }
         if kind == 2 {
             if p + 2 < end {
                 if raw[p] < 0x80 { p += 1; continue; }
@@ -238,6 +254,7 @@ fn dce_scan_raw_body(raw: const u8[:], m: const wdec::Module&, bi: i64,
                 fidx = fv;
             }
             if op == 0xD2 && fidx < imp_funcs { saw_imp_ref = true; }
+            if op != 0xD2 && (p >= end || raw[p] != 0) { calls += 1; if loop_open >= 0 { loop_calls += 1; } }
             if fidx >= imp_funcs {
                 let tbi = (fidx - imp_funcs) as i64;
                 if op == 0x12 { tails.push(TailEdge { from: bi, to: tbi }); }
@@ -251,7 +268,11 @@ fn dce_scan_raw_body(raw: const u8[:], m: const wdec::Module&, bi: i64,
         if kind == 5 {
             if p >= end { return false; }
             blocks += 1;
-            if op == 0x03 { flags |= LIVE_LOOP; }
+            open += 1;
+            if op == 0x03 {
+                flags |= LIVE_LOOP;
+                if loop_open < 0 { loop_open = open; loop_from = p; }
+            }
             let bt = raw[p];
             if bt < 0x80 && bt != 0x63 && bt != 0x64 { p += 1; continue; }
             if bt == 0x63 || bt == 0x64 { return false; }
@@ -301,6 +322,8 @@ fn dce_scan_raw_body(raw: const u8[:], m: const wdec::Module&, bi: i64,
             let _, ok1 = dce_uleb32(raw, p, end);
             let _, ok2 = dce_uleb32(raw, p, end);
             if !ok1 || !ok2 { return false; }
+            calls += 1;
+            if loop_open >= 0 { loop_calls += 1; }
             continue;
         }
         if op == 0x0E {
@@ -372,6 +395,8 @@ fn dce_scan_raw_body(raw: const u8[:], m: const wdec::Module&, bi: i64,
         }
         return false;
     }
+    let score = if flags & LIVE_LOOP != 0 { loop_bytes / (loop_calls + 1) } else { (end - sp.start) / 2 / (calls + 1) };
+    if score >= BUSY_LEAST { busy.push(BusyBody { body: bi, score: score, blocks: blocks }); }
     blocks /= 8;
     live[bi] = flags | (((if blocks > 63 { 63 } else { blocks }) << LIVE_BLOCKS) as! u8);
     return true;
@@ -532,7 +557,7 @@ fn x64_table0_immutable_raw(raw: const u8[:], m: const wdec::Module&) -> bool {
 // Compute reachable defined bodies (and whether any imported function is referenced via ref.func)
 // from raw Wasm bytes (for parallel mode). Must be called before m.insns is cleared.
 // False means a body was not understood: everything is live and `tails` is incomplete.
-fn x64_compute_live_raw_imp(raw: const u8[:], m: const wdec::Module&, live: u8[>..]&, has_imp_ref: bool&, tails: TailEdge[>..]&) -> bool {
+fn x64_compute_live_raw_imp(raw: const u8[:], m: const wdec::Module&, live: u8[>..]&, has_imp_ref: bool&, tails: TailEdge[>..]&, busy: BusyBody[>..]&) -> bool {
     live.clear();
     live.resize(m.bodies.len, 0);
     has_imp_ref = false;
@@ -546,7 +571,7 @@ fn x64_compute_live_raw_imp(raw: const u8[:], m: const wdec::Module&, live: u8[>
     while head < work.len {
         let bi = work[head];
         head += 1;
-        if !dce_scan_raw_body(raw, m, bi, live, work, has_imp_ref, tails) {
+        if !dce_scan_raw_body(raw, m, bi, live, work, has_imp_ref, tails, busy) {
             for i in 0..live.len { live[i] = 1; }
             if m.imported_funcs > 0 { has_imp_ref = true; }
             return false;
@@ -558,8 +583,24 @@ fn x64_compute_live_raw_imp(raw: const u8[:], m: const wdec::Module&, live: u8[>
 fn x64_compute_live_raw(raw: const u8[:], m: const wdec::Module&, live: u8[>..]&) {
     var unused = false;
     var tails: TailEdge[>..] = [];
-    let _ = x64_compute_live_raw_imp(raw, m, live, unused, tails);
+    var busy: BusyBody[>..] = [];
+    let _ = x64_compute_live_raw_imp(raw, m, live, unused, tails, busy);
 }
+
+// Leaves LIVE_LOOP to the functions of a program of more than X64_DEEP_BYTES that go through the optimizing generator: the
+// busiest ones, until the time for that is used up. In a smaller program that is every function with a loop.
+fn x64_pick_busy(live: u8[>..]&, busy: BusyBody[>..]&) {
+    for i in 0..live.len { live[i] &= ~LIVE_LOOP; }
+    sort(busy[..]) { a, b => a.score > b.score || a.score == b.score && a.body < b.body };
+    var left = BUSY_BLOCKS;
+    for x in busy {
+        if x.blocks > left { continue; }
+        left -= x.blocks;
+        live[x.body] |= LIVE_LOOP;
+    }
+}
+const BUSY_LEAST: i64 = 150;
+const BUSY_BLOCKS: i64 = 5000;
 
 // Compute canonical body index for identical live Wasm bodies from raw bytes (Wasm-level ICF).
 fn x64_compute_canon_raw(raw: const u8[:], m: const wdec::Module&, live: const u8[:], canon: i32[>..]&) {

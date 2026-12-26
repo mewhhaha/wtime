@@ -35,6 +35,7 @@ const SSA_UNROLL: i64 = 48; // the longest loop body that gets three copies, in 
 const SSA_DEPTH: i64 = 4000; // the most blocks that a search for a definition goes back
 const SSA_TABLE: i64 = 1 << 22; // the most entries of the table of definitions
 const SSA_SIZE: i64 = 250000; // the most blocks times locals in a library, which bounds the phis and live values
+const SSA_GATES: i64 = 32; // the most branches above a condition that a search for its value looks at
 const SSA_RECALL: i64 = 1000; // the most parts of conditions that a search for a known one visits
 const SO_MOVI: u16 = 6;    // constant a in a register
 const SO_COPY: u16 = 7;    // c bytes from index b to index a, 4 to 64, or 128 with AVX
@@ -110,6 +111,7 @@ struct SsaBlock {
     preds: i64 = 0,
     rpo: i64 = -1,
     idom: i64 = -1,
+    gate: i64 = 0,         // this block or the next above it in the dominator tree that only one side of a branch leads to
     dom_in: i64 = 0,
     dom_out: i64 = 0,
     header: i64 = -1,      // innermost loop
@@ -229,6 +231,7 @@ root struct Ssa {
     ra_uses: SsaUse[>..] = [],
     ra_defs: SsaDef[>..] = [],
     ra_layout: i64[>..] = [],
+    ra_turns: i64[>..] = [],      // the blocks in the order in which ssa_layout can place them
     ra_at: i64[>..] = [],         // instruction of a value
     ra_first: i64[>..] = [],      // first interval of a value
     ra_last: i64[>..] = [],       // interval found last for a value
@@ -2170,6 +2173,13 @@ recursive fn ssa_implied(s: Ssa&, whole: i64, zero: bool, c: i64) -> i64 {
     return -1;
 }
 
+// Whether only one side of a branch, or one or more cases of a jump table, lead to a block.
+fn ssa_gated(s: const Ssa&, b: i64) -> bool {
+    if s.blocks[b].preds != 1 { return false; }
+    let p = s.blocks[b].idom;
+    return s.blocks[p].term == SO_TABLE || s.blocks[p].term == SO_BRANCH && s.blocks[p].s0 != s.blocks[p].s1;
+}
+
 // The constant that x equals at the start of a block, if the way into it from p tells: a case of a jump table, or a
 // comparison with the constant.
 fn ssa_settled(s: const Ssa&, p: i64, at: i64, x: i64, w32: bool) -> bool, u64 {
@@ -2204,18 +2214,17 @@ recursive fn ssa_recall(s: Ssa&, b: i64, c: i64) -> i64 {
     let x = s.values[c];
     var at = b;
     let compares = (x.op >= 0x46 && x.op <= 0x4F || x.op >= 0x51 && x.op <= 0x5A) && ssa_is_const(s, x.b);
-    for _ in 0..64 {
+    for _ in 0..SSA_GATES {
+        at = s.blocks[at].gate;
         if at == 0 { break; }
         let p = s.blocks[at].idom;
-        if s.blocks[at].preds == 1 {
-            let known, n = ssa_settled(s, p, at, if compares { x.a } else { c }, !compares || x.op < 0x51);
-            if known {
-                if !compares { return ssa_const(s, if n & 0xFFFFFFFF != 0 { 1 } else { 0 }); }
-                let _, r = ssa_fold(x.op, n, s.values[x.b].imm);
-                return ssa_const(s, r);
-            }
+        let settled, n = ssa_settled(s, p, at, if compares { x.a } else { c }, !compares || x.op < 0x51);
+        if settled {
+            if !compares { return ssa_const(s, if n & 0xFFFFFFFF != 0 { 1 } else { 0 }); }
+            let _, r = ssa_fold(x.op, n, s.values[x.b].imm);
+            return ssa_const(s, r);
         }
-        if s.blocks[at].preds == 1 && s.blocks[p].term == SO_BRANCH && s.blocks[p].s0 != s.blocks[p].s1 {
+        if s.blocks[p].term == SO_BRANCH {
             let known = ssa_implied(s, s.blocks[p].cond, s.blocks[p].s1 == at, c);
             if known >= 0 { return ssa_const(s, known as! u64); }
         }
@@ -2258,6 +2267,8 @@ fn ssa_fill(s: Ssa&, m: const wdec::Module&, params: i64) {
         if ways != 1 || back { s.blocks[b].only = -1; }
         let reached = b == 0 || ways > 0;
         s.blocks[b].reached = reached;
+        // The blocks above are done, so their branches stay as they are.
+        if b != 0 { s.blocks[b].gate = if ssa_gated(s, b) { b } else { s.blocks[s.blocks[b].idom].gate }; }
         s.blocks[b].lo = s.list.len;
         s.blocks[b].hi = s.list.len;
         if !reached { continue; }
