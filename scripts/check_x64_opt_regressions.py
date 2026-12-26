@@ -3820,7 +3820,7 @@ def known_branches_module(seed: int) -> str:
     places = 7
 
     def value(depth: int, exits: list[bool]) -> str:
-        kind = rng.randrange(8 if depth > 0 else 5)
+        kind = rng.randrange(9 if depth > 0 else 5)
         if kind < 2:
             return f"(i32.const {rng.randrange(3)})"
         if kind < 5:
@@ -3828,11 +3828,16 @@ def known_branches_module(seed: int) -> str:
         if kind == 5:
             return f"(i32.add {value(depth - 1, exits)} (local.get {rng.randrange(places)}))"
         inner = exits + [True]
+        if kind == 8:
+            # The value is below everything that the block after it leaves on the stack.
+            below = inner + [False]
+            left = f"{value(0, below)} (br 0)" if rng.random() < 0.5 else ""
+            return f"(block (result i32) {value(depth - 1, inner)} (block {body(depth - 1, below)} {left}))"
         return f"(block (result i32) {body(depth - 1, inner)} {value(depth - 1, inner)})"
 
     def test() -> str:
         one = f"(local.get {rng.randrange(places)})"
-        return rng.choice((one, f"(i32.eqz {one})", f"(i32.eq {one} (i32.const {rng.randrange(3)}))",
+        return rng.choice((one, f"(i32.const {rng.randrange(2)})", f"(i32.eqz {one})", f"(i32.eq {one} (i32.const {rng.randrange(3)}))",
                            f"(i32.ne {one} (i32.const {rng.randrange(3)}))"))
 
     def leave(depth: int, exits: list[bool]) -> str:
@@ -3883,6 +3888,21 @@ def check_known_branches(aot: str, conf: str, tmp: Path, seeds: range = range(6)
             run([aot, str(wasm), "--backend", "x64", "--cdylib", *flags, "-o", str(so)])
             answers.append(run_library(so, range(4)))
         assert answers[0] == answers[1] == answers[2], (seed, answers)
+
+
+def check_value_below_branch(aot: str, conf: str, tmp: Path) -> None:
+    # The value 0 is below a constant that a jump, or a branch that is decided, leaves on the stack.
+    jump = "(block (i32.const 1) (br 0))"
+    branch = "(block (block (br 0)) (i32.const 1) (br_if 0) (local.set 0 (i32.const 9)))"
+    for name, inner in (("jump", jump), ("branch", branch)):
+        wasm = encode(conf, tmp, f"value-below-{name}", f"""(module (memory 1)
+            (func $f (param i32) (result i32)
+              (block (result i32) (i32.const 0) {inner})
+              (if (result i32) (then (i32.const 100)) (else (i32.const 200))))
+            (func (export "run") (param i32) (result i32) (call $f (local.get 0))))""")
+        so = tmp / f"value-below-{name}.so"
+        run([aot, str(wasm), "--backend", "x64", "--cdylib", "--guard-pages", "-o", str(so)])
+        assert run_library(so, (0, 1)) == [200, 200], name
 
 
 def run_library(so: Path, values) -> list[int]:
@@ -3940,6 +3960,7 @@ def main() -> int:
         check_dropped_vector_width(aot, conf, wgoose, tmp)
         check_library_results(aot, conf, tmp)
         check_known_branches(aot, conf, tmp)
+        check_value_below_branch(aot, conf, tmp)
         check_simd_constants(aot, conf, tmp)
         check_simd_trunc_sat(aot, conf, tmp)
         check_scalar_fp_and_sse2_fill(aot, conf, tmp)
