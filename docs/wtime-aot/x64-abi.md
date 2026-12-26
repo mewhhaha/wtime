@@ -446,6 +446,7 @@ on in the lower half or takes one too. An element has the same index in every pr
 | `wt_lanes_open(count) -> i32` | Before the forks: prepare 1 to 32 lanes in every array that has elements. 1 on success, 0 without `--allow-fork`, for another layout, or when the program had lanes before. |
 | `wt_lanes_enter(lane) -> i32` | Append to all arrays in this lane from now on. Their lengths jump. Give each process another lane. When the parent enters one before a fork, its children read what it appends after the fork as well. They must enter their own lanes before they append anything. |
 | `wt_lanes_save(lane) -> i32` | Keep what this process appended to its lane so far. It costs a few microseconds. When a lane has grown by about 2 MiB, it also asks for a huge page for what comes next, which needs Linux 6.1. |
+| `wt_lanes_fill(elements, size) -> i32` | Ask for huge pages for a Goose slice of elements of `size` bytes in a lane, which the processes will use in no order. The elements keep their values. 0 if the system gave none for a part of it, which changes nothing else. |
 | `wt_lanes_close() -> i32` | In the parent, when no child writes any more: make what was saved private memory. |
 | `wt_lanes_settle(count) -> i32` | The same for the lanes below `count`, which must not be all. The others stay shared by this process and the children that it makes from now on. What they save goes into their own images only, so one child can write an image while others go on. |
 

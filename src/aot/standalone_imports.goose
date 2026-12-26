@@ -98,7 +98,7 @@ fn standalone_signature(m: const wdec::Module&, imp: wdec::ImportRec) -> bool {
     if name == "wt_snapshot" || name == "wt_snapshot_light" { return integer_result && (n == 1 || n == 2); }
     if name == "wt_lanes_open" || name == "wt_lanes_settle" || name == "wt_lanes_enter" || name == "wt_lanes_save" { return integer_result && n == 1; }
     if name == "wt_fork" || name == "wt_fork_detach" || name == "wt_lanes_close" { return integer_result && n == 0; }
-    if name == "wt_memory_share" { return integer_result && n == 3; }
+    if name == "wt_memory_share" || name == "wt_lanes_fill" { return integer_result && n == 3; }
     if name == "wt_word_cas" { return integer_result && n == 4; }
     if name == "wt_fork_send" { return integer_result && (n == 2 || n == 3); }
     if name == "wt_fork_receive" { return integer_result && n == 3; }

@@ -657,6 +657,21 @@ fn lane_ahead(region: i64, lane: i64, end: i64) {
     let _ = sys_madvise(page, HUGE_PAGE, 25); // MADV_COLLAPSE
 }
 
+// Asks for huge pages for elements in a lane that the program will use in no order, so that the pages of a large table
+// do not cost a fault each in every process. The elements keep their values, also those that others store meanwhile.
+export fn wt_lanes_fill(ptr: i64, count: i64, size: i64) -> i32 {
+    guest_check(ptr, count * size);
+    var page = (store_address(ptr) + HUGE_PAGE - 1) & -HUGE_PAGE;
+    let end = store_address(ptr) + count * size;
+    var failed = false;
+    while page + HUGE_PAGE <= end {
+        let _ = sys_madvise(page, 1, 22); // MADV_POPULATE_READ, because it must be mapped before
+        if sys_madvise(page, HUGE_PAGE, 25) != 0 { failed = true; } // MADV_COLLAPSE
+        page += HUGE_PAGE;
+    }
+    return if failed { 0 } else { 1 };
+}
+
 // Makes what this process appended so far part of the images and the memory
 // that the parent keeps.
 export fn wt_lanes_save(lane: i64) -> i32 {

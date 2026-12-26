@@ -8,6 +8,8 @@ All notable changes to `wtime` are documented in this file.
 
 - `wt_list_kinds` for x86-64 programs lists a directory and says for each entry
   whether it is a file, a directory or something else, in one call.
+- `wt_lanes_fill` for x86-64 programs asks for huge pages for a large table that
+  several processes share, which saves a page fault for every 4 KiB in each.
 
 ### Changed
 

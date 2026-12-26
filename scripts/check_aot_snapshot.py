@@ -484,6 +484,7 @@ def main():
           (import "env" "wt_fork_wait" (func $wait (param i64) (result i64)))
           (import "env" "wt_lanes_open" (func $open (param i64) (result i32)))
           (import "env" "wt_lanes_settle" (func $settle (param i64) (result i32)))
+          (import "env" "wt_lanes_fill" (func $fill (param i64 i64 i64) (result i32)))
           (import "env" "wt_lanes_enter" (func $enter (param i64) (result i32)))
           (import "env" "wt_lanes_save" (func $save (param i64) (result i32)))
           (import "env" "wt_lanes_close" (func $close (result i32)))
@@ -519,6 +520,7 @@ def main():
             i64.const 3 call $settle call $flag ;; that would be all of them
             call $fork local.tee $a i64.eqz if i64.const 0 i64.const 11 call $append return end
             local.get $a i64.const 0 i64.const 8 call $receive drop i64.const 700 i64.const 512 i64.load i64.store
+            i64.const 700 i64.load i64.const 1048576 i64.const 8 call $fill drop ;; the elements stay as they are
             local.get $a call $wait call $print
             i64.const 1 call $settle call $flag
             i64.const 1 call $settle call $flag
