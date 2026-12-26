@@ -51,7 +51,10 @@ def main():
         for backend in ("aarch64", "x64" if sys.platform == "linux" else "aarch64-macos"):
             expected = None
             for jobs in (1, 2, 3, 4, 8):
-                runs = [compile_module(aot, args.module, out, backend, jobs) for _ in range(args.rounds)]
+                runs = []
+                # A busy machine may leave the threads less than one CPU for a while. One thread never gets more.
+                while len(runs) < args.rounds or min(jobs, cpus) > 1 and len(runs) < 8 * args.rounds and max(run[2] / run[1] for run in runs) <= 1.2:
+                    runs.append(compile_module(aot, args.module, out, backend, jobs))
                 hashes = {run[0] for run in runs}
                 expected = expected or hashes
                 assert len(hashes) == 1 and hashes == expected, (backend, jobs, hashes, expected)
