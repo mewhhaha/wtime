@@ -193,6 +193,30 @@ The [Goose compiler](../development.md#automatic-optimization) uses one automati
 - Allocatable: GP `Rax, Rcx, Rdx, Rsi, Rdi, R8, R9` (caller-saved) + `Rbx, Rbp`
   (callee-saved); XMM `Xmm0..Xmm7` (caller-saved) + `Xmm8..Xmm13` (callee-saved).
 
+### Internal calls in optimized x64 libraries
+
+With `--guard-pages`, the optimizing compiler can give a function a register
+entry for up to 64 parameters and 64 results. This is an internal convention.
+The exported ABI stays the same.
+
+- The first five scalar arguments use RDI, RDX, RCX, RAX and R11. Up to eight
+  vector arguments use XMM0 through XMM7 independently of the scalar count.
+  The remaining scalar arguments occupy eight-byte words in reverse order,
+  with the last one nearest the return address.
+- Scalar results use RAX, RDX, RCX, RDI, R11, RSI and R10 in order. Additional
+  results occupy eight-byte words in forward order immediately above the
+  stack arguments. A vector result must be the only result and uses XMM0.
+- The caller reserves space for both groups of words. At callee entry, with
+  `A` stack arguments, result eight goes at `RSP + 8 * (1 + A)`. For 64 scalar
+  arguments and 64 scalar results, the caller reserves 59 + 57 words (928 bytes).
+  Local spills begin above this area in the caller's frame.
+
+Stack entry adapters count each vector argument as two words on the Wasm
+stack. When returning more than seven results, the adapter saves the return
+address and copies the overflow results from temporary space below the final
+result area. The reverse adapter saves R8 and R9 across the stack call and
+pops results in reverse order into the caller's slots and registers.
+
 ### Dedicated Guest Stack & Signals
 - `wtime_aot_new` reserves a dedicated `64 KiB PROT_NONE guard + 8 MiB RW` guest
   stack via `mmap`/`mprotect` with `stack_floor = guard_end + 128 KiB`.
