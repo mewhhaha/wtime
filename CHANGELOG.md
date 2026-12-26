@@ -12,7 +12,7 @@ All notable changes to `wtime` are documented in this file.
   too, for their busiest loops. Until now they got none of it. Brotli takes 12
   to 16% less time, unpacking Zstandard 21%, packing it 6% and unpacking gzip
   12%. `wtime-aot` picks the functions that do the most for each call, until a
-  fixed amount of compile time is used up: up to 50 ms, shared by the threads.
+  fixed amount of compile time is used up: about 60 ms, shared by the threads.
   A module of 7 MB takes 6% longer to compile, one of 364 KB 16% longer, or
   twice as long with one thread.
 - `wtime-aot` for x64 uses up to 8 threads for modules of 0.3 to 1 MB when
