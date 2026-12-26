@@ -4,6 +4,8 @@ All notable changes to `wtime` are documented in this file.
 
 ## [Unreleased]
 
+## [0.18.58] - 2026-12-26
+
 ### Changed
 
 - The optimizing compiler for x64 adds the parts of long sums in the order in
