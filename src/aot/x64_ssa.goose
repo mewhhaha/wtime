@@ -174,6 +174,7 @@ root struct Ssa {
     checks: bool = false,      // addresses need a comparison with the length of memory first
     least: u64 = 0,            // the length of memory at the start
     memory64: bool = false,
+    far: i64 = 0, // where R14 points in memory 0 if that is beyond 2 GiB, see ssa_place
     isa: i32 = 0,
     stack_trap: i64 = -1,
     vol: u32 = 0,              // registers that calls change, and that they preserve
@@ -1639,24 +1640,54 @@ recursive fn ssa_wrap(s: Ssa&, x: i64) -> i64 {
 
 inline fn ssa_fits(x: i64) -> bool { return x >= -2147483648 && x <= 2147483647; }
 
+let SSA_FAR_LIMIT: i64 = 1 << 46;
+let SSA_FAR_ZERO: i64 = 1 << 30;
+
+// What to add to the index of a memory access, if that fits into an instruction. Where R14 points beyond 2 GiB, a number
+// below -SSA_FAR_ZERO / 2 stands for a place around it, -SSA_FAR_ZERO for the place itself. Such places are never next to the others,
+// so the distance between two numbers says as much about an overlap as the distance between the places.
+fn ssa_place(s: const Ssa&, disp: i64) -> bool, i64 {
+    if s.far == 0 { return ssa_fits(disp), disp; }
+    if disp >= -(1 << 28) && disp < 0x7FFF0000 { return true, disp; }
+    let near = disp - s.far;
+    if near >= -(1 << 29) && near < 1 << 29 { return true, near - SSA_FAR_ZERO; }
+    return false, 0;
+}
+
 // Splits an address into index << scale + disp. The parts of an address of 32 bits
 // can wrap around, so only its offset is apart.
 fn ssa_address(s: Ssa&, address: i64, offset: u64) -> SsaAddress {
     var v = address;
-    var disp = offset as! i64;
+    var more = offset as! i64;
     if !s.memory64 { v = ssa_wrap(s, v); }
-    if !ssa_fits(disp) {
+    var fits, disp = ssa_place(s, more);
+    if s.far == 0 && !fits {
         v = ssa_binary(s, 0x7C, v, ssa_const(s, offset));
+        more = 0;
         disp = 0;
     }
     if s.memory64 && s.values[v].op == 0x7C && ssa_is_const(s, s.values[v].b) {
         let c = s.values[s.values[v].b].imm as! i64;
-        if ssa_fits(c) && ssa_fits(c + disp) { disp += c; v = s.values[v].a; }
+        if (ssa_fits(c) || s.far != 0 && c < SSA_FAR_LIMIT && c > -SSA_FAR_LIMIT) && more >= 0 && more < SSA_FAR_LIMIT {
+            let near, all = ssa_place(s, c + more);
+            if near { fits = true; disp = all; v = s.values[v].a; }
+        }
+    }
+    if !fits && s.far != 0 {
+        v = ssa_binary(s, 0x7C, v, ssa_const(s, offset));
+        more = 0;
+        disp = 0;
     }
     let x = s.values[v];
     if x.op == SO_CONST {
         let c = x.imm as! i64;
-        if ssa_fits(c) && ssa_fits(c + disp) { return SsaAddress { disp: c + disp, .. }; }
+        if s.far == 0 {
+            if ssa_fits(c) && ssa_fits(c + disp) { return SsaAddress { disp: c + disp, .. }; }
+        } else if c == 0 { return SsaAddress { disp: disp, .. }; }
+        else if c > 0 && c < SSA_FAR_LIMIT && more >= 0 && more < SSA_FAR_LIMIT && v == address {
+            let near, all = ssa_place(s, c + more);
+            if near { return SsaAddress { disp: all, .. }; }
+        }
         return SsaAddress { index: v, disp: disp, .. };
     }
     if s.memory64 && x.op == 0x86 && ssa_is_const(s, x.b) && s.values[x.b].imm <= 3 {

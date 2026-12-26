@@ -4834,7 +4834,7 @@ fn x64_pick_view(m: const wdec::Module&) -> i64 {
         // Compilers put the constant into the address or add it before.
         let direct = ins.opcode >= 0x28 && ins.opcode <= 0x3E;
         let added = ins.opcode == 0x42 && i + 1 < m.insns.len && m.insns[i + 1].opcode == 0x7C;
-        if (direct || added) && ins.u64_val >= 128 && ins.u64_val < 0x7FFFFF00 { offsets.push(ins.u64_val as! i64); }
+        if (direct || added) && ins.u64_val >= 128 && ins.u64_val < 1 << 46 { offsets.push(ins.u64_val as! i64); }
     }
     offsets.sort();
     var best: i64 = 0;

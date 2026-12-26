@@ -690,10 +690,10 @@ fn snapshot_primitive(a: X64Asm&, name: const u8[:], standalone: bool) -> bool {
         x64_lea_rip(a, RAX, 2, a.snapshot_slot);
         host_return(a, 0, true);
     }
-    else if name == "root_cache" {
+    else if name == "root_cache" || name == "file_buffer" {
         if standalone {
             x64_mov_rm(a, true, RAX, R15, SAVED_CTX);
-            x64_add_ri(a, true, RAX, ROOT_GRANT);
+            x64_add_ri(a, true, RAX, if name == "root_cache" { ROOT_GRANT } else { FILE_BUFFER });
         } else { x64_xor_rr(a, false, RAX, RAX); }
         host_return(a, 0, true);
     }

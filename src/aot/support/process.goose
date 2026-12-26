@@ -402,6 +402,28 @@ export fn gs_os_realpath(ptr: i64, len: i64, dst: i64, size: i64) -> i64 {
     return n;
 }
 
+extern fn file_buffer() -> i64; // address of a word that starts as zero, or 0 where there is none
+
+let FILE_BUFFER_SIZE: i64 = 1 << 20;
+
+// A buffer for the contents of a file. One for files of up to 1 MiB is kept for the life of the process, because a new
+// mapping and its page faults would cost more than reading the file.
+fn take_file_buffer(size: i64) -> i64 {
+    let kept = file_buffer();
+    if kept == 0 || size > FILE_BUFFER_SIZE { return alloc_buffer(size); }
+    if buffer_get(kept) == 0 {
+        let made = alloc_buffer(FILE_BUFFER_SIZE);
+        if made <= 0 { return made; }
+        buffer_set(kept, made);
+    }
+    return buffer_get(kept);
+}
+
+fn free_file_buffer(buf: i64, size: i64) {
+    let kept = file_buffer();
+    if kept == 0 || buffer_get(kept) != buf { let _ = free_buffer(buf, size); }
+}
+
 export fn gs_os_read_file(ptr: i64, len: i64, control: i64) -> i32 {
     let fd = open_path(ptr, len, false, 0x80000, 0);
     if fd < 0 { return 0; }
@@ -432,7 +454,7 @@ export fn gs_os_read_file(ptr: i64, len: i64, control: i64) -> i32 {
         return 1;
     }
     let capacity = (stat[6] + 4096) & -4096;
-    let buf = alloc_buffer(capacity);
+    let buf = take_file_buffer(capacity);
     if buf <= 0 { let _ = sys_close(fd); return 0; }
     var size: i64 = 0;
     var ok = false;
@@ -445,7 +467,7 @@ export fn gs_os_read_file(ptr: i64, len: i64, control: i64) -> i32 {
     }
     let _ = sys_close(fd);
     if ok { append_buffer(control, buf, size); }
-    let _ = free_buffer(buf, capacity);
+    free_file_buffer(buf, capacity);
     return if ok { 1 } else { 0 };
 }
 
