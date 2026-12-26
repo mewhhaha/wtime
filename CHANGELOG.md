@@ -11,6 +11,10 @@ All notable changes to `wtime` are documented in this file.
   time and BLAKE2b 9%. It also finds byte swaps written with rotations to the
   right, and leaves out a swap that undoes another. AES-GCM takes 5 to 8% less
   time with that.
+- The optimizing compiler for x64 writes shorter code for arithmetic with long
+  numbers: a choice made with a mask is a conditional move, still without a
+  branch, and a borrow from the next part takes two instructions instead of
+  three. P-256 takes 6% less time.
 - Functions with thousands of locals compile up to 19% faster, a program of
   12 MB 10%.
 

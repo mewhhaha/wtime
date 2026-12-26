@@ -51,6 +51,7 @@ const SO_FMAX: u16 = 17;   // a if a > b, else b
 const SO_CHECK: u16 = 18;  // stops the program unless a is below the length of memory
 const SO_CLEAR: u16 = 19;  // makes c bytes at index a zero, 4 to 128
 const SO_SWAP: u16 = 20;   // a with its bytes in reverse order, or the lower four of them if zero is set
+const SO_BORROW: u16 = 21; // a minus the highest bit of b, or plus that bit if scale is 1
 
 const ST_INT: u8 = 0;
 const ST_F32: u8 = 1;
@@ -121,6 +122,7 @@ struct SsaBlock {
     reached: bool = false,
     only: i64 = -1,        // the predecessor of a block that starts with what the predecessor ended with
     cond: i64 = -1,
+    sums: bool = false,    // of a header, whether its own blocks have long sums
     lo: i64 = 0,           // values in order
     hi: i64 = 0,
     phis: i64 = -1,
@@ -1550,10 +1552,50 @@ recursive fn ssa_binary(s: Ssa&, o: u16, x: i64, y: i64) -> i64 {
         if v.op == SO_SWAP && v.zero == w32 { return ssa_same_width(s, v.a, w32); }
         return ssa_pure(s, SO_SWAP, ST_INT, w32, turned, -1, 0);
     }
+    if k == 0 || k == 8 || k == 9 {
+        let v = ssa_masked(s, a, b, w32);
+        if v >= 0 { return v; }
+    }
     let zero = w32 || k == 7 && (s.values[a].zero || s.values[b].zero) || k == 8 && s.values[a].zero && s.values[b].zero
         || k == 9 && s.values[a].zero && s.values[b].zero || k == 12 && s.values[a].zero
         || k == 12 && ssa_is_const(s, b) && s.values[b].imm % 64 >= 32;
     return ssa_pure(s, op, ST_INT, zero, a, b, 0);
+}
+
+// (p & mask) | (q & ~mask) where the mask is all zeros or all ones takes one of two values. Programs that must not
+// branch on secrets write that, and this doesn't either: such a selection is always a cmov.
+fn ssa_masked(s: Ssa&, a: i64, b: i64, w32: bool) -> i64 {
+    let both: u16 = if w32 { 0x71 } else { 0x83 };
+    let all: u64 = if w32 { 0xFFFFFFFF } else { ~(0 as u64) };
+    let x = s.values[a];
+    let y = s.values[b];
+    if x.op != both || y.op != both { return -1; }
+    for i in 0..2 {
+        let m = if i == 0 { x.a } else { x.b };
+        for j in 0..2 {
+            let n = if j == 0 { y.a } else { y.b };
+            var c: i64 = -1;
+            let turned = ssa_under(s, n, both + 2, all) == m;
+            if turned { c = ssa_mask_of(s, m, w32); }
+            else if ssa_under(s, m, both + 2, all) == n { c = ssa_mask_of(s, n, w32); }
+            if c < 0 { continue; }
+            var p: i64 = if i == 0 { x.b } else { x.a };
+            var q: i64 = if j == 0 { y.b } else { y.a };
+            if w32 { p = ssa_wrap(s, p); q = ssa_wrap(s, q); }
+            return if turned { ssa_select(s, p, q, c) } else { ssa_select(s, q, p, c) };
+        }
+    }
+    return -1;
+}
+
+// What decides whether a mask is all ones: 0 - x for a single bit x, or -1.
+fn ssa_mask_of(s: Ssa&, m: i64, w32: bool) -> i64 {
+    let v = s.values[m];
+    if v.op != (if w32 { 0x6B } else { 0x7D }) || !ssa_is_const(s, v.a) || s.values[v.a].imm != 0 { return -1; }
+    let x = s.values[v.b];
+    if ssa_compares(x.op) { return v.b; }
+    if ssa_under(s, v.b, if w32 { 0x76 } else { 0x88 }, if w32 { 31 } else { 63 }) >= 0 { return v.b; }
+    return if ssa_under(s, v.b, if w32 { 0x71 } else { 0x83 }, 1) >= 0 { ssa_wrap(s, v.b) } else { -1 };
 }
 
 // The value itself, or its lower half where the operation has 32 bits.

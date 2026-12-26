@@ -60,8 +60,10 @@ fn ssa_order_sums(s: Ssa&) {
     // A sum within a sum is known by the value it belongs to.
     s.ready.clear();
     var any = false;
+    var outside = false; // whether there are sums outside of loops
     for b in s.order {
         if !s.blocks[b].reached { continue; }
+        let h = s.blocks[b].header;
         for i in s.blocks[b].lo..s.blocks[b].hi {
             let v = s.list[i];
             let x = s.values[v];
@@ -71,15 +73,18 @@ fn ssa_order_sums(s: Ssa&) {
                 if y.op != x.op || y.uses != 1 || y.bb != x.bb { continue; }
                 if !any { any = true; s.sum_of.clear(); s.sum_of.resize(s.values.len, -1); }
                 s.sum_of[o] = v as! i32;
+                if h < 0 { outside = true; } else { s.blocks[h].sums = true; }
             }
         }
     }
     if !any { return; }
     s.ready.resize(s.values.len, 0);
-    // The first pass finds how late in a round the values for the next one are known.
+    // The first pass finds how late in a round the values for the next one are known. Times are only compared within
+    // the same loop, so the loops without long sums need none.
     for again in 0..2 {
         for b in s.order {
-            if !s.blocks[b].reached { continue; }
+            let h = s.blocks[b].header;
+            if !s.blocks[b].reached || !(if h < 0 { outside && again == 1 } else { s.blocks[h].sums }) { continue; }
             var v = s.blocks[b].phis;
             if s.blocks[b].header == b {
                 var last = SUM_EARLY;

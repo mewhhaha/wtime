@@ -486,6 +486,7 @@ fn ssa_lower_binary(s: Ssa&, b: i64, v: i64, isa: i32) {
         ssa_finish(s, b, x.op, v, u);
         return;
     }
+    if k <= 1 && ssa_lower_borrow(s, b, v, w32) { return; }
     var p = ssa_reg(s, b, x.a);
     var q = ssa_reg(s, b, x.b);
     if k == 0 {
@@ -519,6 +520,30 @@ fn ssa_lower_binary(s: Ssa&, b: i64, v: i64, isa: i32) {
     ssa_emit_use(s, p, USE_ANY);
     ssa_emit_use(s, q, USE_ANY);
     ssa_finish(s, b, x.op, v, u);
+}
+
+// Borrows between the parts of long numbers: the highest bit of one part goes to the carry flag and from there to the next.
+fn ssa_lower_borrow(s: Ssa&, b: i64, v: i64, w32: bool) -> bool {
+    let x = s.values[v];
+    let adds = x.op == 0x6A || x.op == 0x7C;
+    for side in 0..(if adds { 2 } else { 1 }) {
+        let q = if side == 0 { x.b } else { x.a };
+        let p = if side == 0 { x.a } else { x.b };
+        let y = s.values[q];
+        if y.op != (if w32 { 0x76 } else { 0x88 }) || !ssa_is_const(s, y.b) || s.values[y.b].imm != (if w32 { 31 } else { 63 })
+            || ssa_is_const(s, y.a) || ssa_is_const(s, p) || !ssa_absorb(s, b, q) { continue; }
+        s.values[v].op = SO_BORROW;
+        s.values[v].scale = if adds { 1 } else { 0 };
+        s.values[v].imm = if w32 { 31 } else { 63 };
+        s.values[v].a = p;
+        s.values[v].b = y.a;
+        let u = ssa_begin(s);
+        ssa_emit_use(s, p, USE_ANY);
+        ssa_emit_use(s, y.a, USE_ANY);
+        ssa_finish(s, b, SO_BORROW, v, u);
+        return true;
+    }
+    return false;
 }
 
 fn ssa_lower_lea(s: Ssa&, b: i64, v: i64) {
