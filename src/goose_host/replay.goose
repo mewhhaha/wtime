@@ -10,6 +10,7 @@ import decode.module;
 import runtime.store;
 import runtime.exec;
 import goose_host.history;
+import goose_host.schedule_abi;
 
 // A separate, closed host for single-threaded Goose workers. No delegation
 // to the regular Goose or WASI import resolvers, even on failure.
@@ -94,7 +95,7 @@ fn binding(module: const u8[:], name: const u8[:]) -> Op, bool {
 }
 
 // Use one fresh Engine and Session per module. No cache or native images.
-fn prepare(eng: wrt::Engine&, d: Session&, raw: const u8[:]) -> wtype::Error {
+fn prepare(eng: wrt::Engine&, d: Session&, raw: const u8[:], scheduled: bool = false) -> wtype::Error {
     if d.engine_id != 0 { return failure("expected a fresh worker session"); }
     var cfg = wtype::config_untrusted_worker();
     cfg.features.relaxed_simd = false;
@@ -110,14 +111,19 @@ fn prepare(eng: wrt::Engine&, d: Session&, raw: const u8[:]) -> wtype::Error {
     let init = wrt::engine_init(eng, cfg);
     if !wtype::err_is_ok(init) { return init; }
     d.engine_id = eng.engine_id;
+    d.scheduled = scheduled;
     let _, ec = wrt::engine_compile_single(eng, raw);
     if !wtype::err_is_ok(ec) { return ec; }
     if eng.pool.has_start { return failure("start sections are unsupported"); }
+    if scheduled && (eng.pool.memories.len != 1 || eng.pool.memories[0].index_type != wtype::IndexType.I32) {
+        return failure("scheduled workers require one private wasm32 memory");
+    }
     var seen = false;
     for c in eng.pool.customs {
         let name = wrt::eng_mod_slice(eng, 0, c.name);
         if name != "goose.debug.v1" && name != "goose.debug.v2" { continue; }
         if seen { return failure("duplicate debug map"); }
+        if scheduled && name != "goose.debug.v2" { return failure("scheduled workers require goose.debug.v2"); }
         seen = true;
         let err = read_map(eng, d, c.data, name == "goose.debug.v2");
         if !wtype::err_is_ok(err) { return err; }
@@ -125,7 +131,18 @@ fn prepare(eng: wrt::Engine&, d: Session&, raw: const u8[:]) -> wtype::Error {
     var probe = false;
     for imp in eng.pool.imports {
         if imp.kind != wdec::ImportKindTag.Func { return failure("only function imports are supported"); }
-        let op, ok = binding(wrt::eng_mod_slice(eng, 0, imp.module_span), wrt::eng_mod_slice(eng, 0, imp.name_span));
+        let module = wrt::eng_mod_slice(eng, 0, imp.module_span);
+        let name = wrt::eng_mod_slice(eng, 0, imp.name_span);
+        let op, ok = binding(module, name);
+        if scheduled && !ok {
+            let code, args, result = scheduled_import(module, name);
+            if result == 0 { return failure("unsupported scheduled worker import"); }
+            if !schedule_signature(eng, imp.type_idx, args, result) {
+                return failure("invalid scheduled worker signature");
+            }
+            d.bindings.push(code);
+            continue;
+        }
         if !ok { return failure("unsupported host import in deterministic worker"); }
         let ty = wrt::eng_subtype(eng, 0, imp.type_idx);
         if op == Op.Point || op == Op.Dispatch {
@@ -160,8 +177,8 @@ fn wasm_kind(scalar: u32) -> wtype::ValKind {
     return wtype::ValKind.I32;
 }
 
-fn visit(d: const Session&, id: u32, depth: i64, run: const Run&) -> Stop {
-    var caller = run.stop - 1;
+fn visit(d: const Session&, id: u32, depth: i64, run: const Run&, tid: i64, last: i64) -> Stop {
+    var caller = if tid < 0 { run.stop - 1 } else { last };
     var previous = -1;
     while caller >= 0 && d.stops[caller].depth > depth { caller = d.stops[caller].caller; }
     if caller >= 0 && d.stops[caller].depth == depth {
@@ -170,10 +187,10 @@ fn visit(d: const Session&, id: u32, depth: i64, run: const Run&) -> Stop {
         }
         caller = d.stops[caller].caller;
     }
-    return Stop { id, d.values.len, run.event, depth, caller, previous };
+    return Stop { id, d.values.len, run.event, depth, caller, previous, tid };
 }
 
-fn observe(s: wrt::Store&, d: Session&, run: Run&) -> wtype::Error {
+fn observe(s: wrt::Store&, d: Session&, run: Run&, tid: i64 = -1, last: i64 = -1) -> wtype::Error {
     let id = wtype::val_as_i32(s.stack.pop()) as! u32;
     if id >= d.points.len || s.frames.len == 0 { return failure("invalid debug point"); }
     if run.mode == Mode.Normal { return wtype::err_ok(); }
@@ -186,10 +203,10 @@ fn observe(s: wrt::Store&, d: Session&, run: Run&) -> wtype::Error {
     let recording = run.mode == Mode.Record;
     if recording {
         if d.values.len + row.count > MAX_VALUES { return failure("local value limit exceeded"); }
-        let stop = visit(d, id, s.frames.len, run);
+        let stop = visit(d, id, s.frames.len, run, tid, last);
         d.stops.push(stop);
     } else if run.stop >= d.stops.len || d.stops[run.stop].point != id ||
-        d.stops[run.stop].depth != s.frames.len || d.stops[run.stop].event_count != run.event {
+        d.stops[run.stop].tid != tid || d.stops[run.stop].depth != s.frames.len || d.stops[run.stop].event_count != run.event {
         return failure("source replay diverged");
     }
     let first = d.stops[run.stop].first;
@@ -208,7 +225,7 @@ fn observe(s: wrt::Store&, d: Session&, run: Run&) -> wtype::Error {
         run.paused = true;
         return failure("paused");
     }
-    if recording && run.stop % CHECKPOINT_INTERVAL == 0 && d.checkpoint_bytes < CHECKPOINT_BUDGET {
+    if recording && tid < 0 && run.stop % CHECKPOINT_INTERVAL == 0 && d.checkpoint_bytes < CHECKPOINT_BUDGET {
         s.pause_after_host = true;
     }
     return wtype::err_ok();
@@ -322,6 +339,7 @@ fn finish(s: const wrt::Store&, d: Session&, run: const Run&) -> wtype::Error {
 // Every run begins with fresh links and an instance. A seek may then
 // restore an in-process checkpoint, including the remaining fuel allowance.
 fn execute(eng: wrt::Engine&, d: Session&, run: Run&) -> wtype::Error {
+    if d.scheduled { return failure("use the scheduling host for this session"); }
     if d.engine_id == 0 || eng.engine_id != d.engine_id { return failure("wrong engine for recording"); }
     if run.stop != 0 || run.event != 0 || run.observation != 0 || run.paused || run.dispatched ||
         run.trap != wtype::TrapCode.None || run.until < -1 || (run.mode != Mode.Replay && run.until >= 0) {
@@ -338,18 +356,9 @@ fn execute(eng: wrt::Engine&, d: Session&, run: Run&) -> wtype::Error {
         if d.points.len == 0 { return failure("recompile with --wasm-debug-map -O0"); }
     }
     var s = wrt::Store {};
-    wrt::store_init(s, eng);
-    for imp, i in eng.pool.imports {
-        let module = wrt::eng_mod_slice(eng, 0, imp.module_span);
-        let name = wrt::eng_mod_slice(eng, 0, imp.name_span);
-        let _, exists = wrt::store_lookup_link(s, module, name);
-        if exists { return failure("duplicate host import"); }
-        let addr, err = wrt::store_create_module_host_func(eng, s, 0, imp.type_idx, wrt::HOST_GOOSE, i as u32);
-        if !wtype::err_is_ok(err) { return err; }
-        wrt::store_define_link(s, module, name, wrt::ExternVal { kind: wtype::ExternalKind.Func, addr: addr });
-    }
-    let inst, ei = wrt::instantiate_module(eng, s, 0);
-    if !wtype::err_is_ok(ei) { return ei; }
+    var inst: i64 = 0;
+    let err = link_worker(eng, s, d, inst);
+    if !wtype::err_is_ok(err) { return err; }
     let start, found = wrt::store_instance_export(s, inst, "_start");
     if !found || start.kind != wtype::ExternalKind.Func { return failure("missing _start"); }
     var args: wtype::Value[>..] = [];
@@ -376,4 +385,22 @@ fn execute(eng: wrt::Engine&, d: Session&, run: Run&) -> wtype::Error {
     } else if out.kind != wrt::OutcomeKind.Returned { return failure("unexpected worker termination"); }
     if run.until >= 0 { return failure("worker ended before target stop"); }
     return finish(s, d, run);
+}
+
+fn link_worker(eng: wrt::Engine&, s: wrt::Store&, d: const Session&, instance: i64&, max_bytes: u64 = 67108864) -> wtype::Error {
+    wrt::store_init(s, eng);
+    s.limits.max_store_memory_bytes = min(s.limits.max_store_memory_bytes, max_bytes);
+    for imp, i in eng.pool.imports {
+        let module = wrt::eng_mod_slice(eng, 0, imp.module_span);
+        let name = wrt::eng_mod_slice(eng, 0, imp.name_span);
+        let _, exists = wrt::store_lookup_link(s, module, name);
+        if exists { return failure("duplicate host import"); }
+        let addr, err = wrt::store_create_module_host_func(eng, s, 0, imp.type_idx, wrt::HOST_GOOSE, i as u32);
+        if !wtype::err_is_ok(err) { return err; }
+        wrt::store_define_link(s, module, name, wrt::ExternVal { kind: wtype::ExternalKind.Func, addr: addr });
+    }
+    let inst, ei = wrt::instantiate_module(eng, s, 0);
+    if !wtype::err_is_ok(ei) { return ei; }
+    instance = inst;
+    return wtype::err_ok();
 }
