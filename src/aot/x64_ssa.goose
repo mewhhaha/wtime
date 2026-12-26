@@ -8,6 +8,7 @@ import aot.x64_vreg;
 import aot.x64_ssa_alloc;
 import aot.x64_ssa_bounds;
 import aot.x64_ssa_simd;
+import aot.x64_ssa_sums;
 
 // An optimizing compiler for functions of standalone programs and of
 // libraries whose memory has guard pages. Programs that are not built with
@@ -19,7 +20,8 @@ import aot.x64_ssa_simd;
 //                    where that decides a branch or moves a loop test to the end
 //   3. ssa_analyze   order, dominators, loops and estimated frequencies
 //   4. ssa_fill      Wasm instructions become values, each computed once
-//   5. x64_ssa_alloc.goose and x64_ssa_emit.goose assign registers and write
+//   5. ssa_order_sums decides in which order the parts of long sums are added
+//   6. x64_ssa_alloc.goose and x64_ssa_emit.goose assign registers and write
 //      the machine code
 // A function that uses something this file does not know is left to the
 // one-pass generator in x64_vreg.goose. Both follow the same register ABI.
@@ -198,6 +200,8 @@ root struct Ssa {
     trap_calls: i64[>..] = [],
     values: SsaValue[>..] = [],
     wides: u64[>..] = [],      // upper halves of vector constants
+    ready: i32[>..] = [],      // about when each value is known, in cycles from the start of its loop
+    sum_of: i32[>..] = [],     // the sum that a sum is an operand of and nothing else uses
     list: i64[>..] = [],       // values except phis, in order
     args: i64[>..] = [],
     heads: i64[>..] = [],      // hash table of values
@@ -1510,6 +1514,8 @@ recursive fn ssa_binary(s: Ssa&, o: u16, x: i64, y: i64) -> i64 {
         if k == 1 { return ssa_binary(s, base, a, ssa_const(s, if w32 { (0 - c) & 0xFFFFFFFF } else { 0 - c })); }
         if c == 0 && (k <= 1 || k >= 8 && k <= 14) { return ssa_same_width(s, a, w32); }
         if c == 0 && (k == 2 || k == 7) { return ssa_const(s, 0); }
+        // A turn to the right is one to the left, so that byte swaps are found in either form.
+        if k == 14 { return ssa_binary(s, base + 13, a, ssa_const(s, if w32 { (32 - (c & 31)) & 31 } else { (64 - (c & 63)) & 63 })); }
         if k == 2 {
             if c == 1 { return ssa_same_width(s, a, w32); }
             if c & (c - 1) == 0 {
@@ -1539,7 +1545,11 @@ recursive fn ssa_binary(s: Ssa&, o: u16, x: i64, y: i64) -> i64 {
         return ssa_binary(s, op, ssa_binary(s, op, a, s.values[b].a), s.values[b].b);
     } else if a > b && (k == 0 || k == 2 || k == 7 || k == 8 || k == 9) { let t = a; a = b; b = t; }
     let turned = ssa_reversed(s, op, a, b);
-    if turned >= 0 { return ssa_pure(s, SO_SWAP, ST_INT, w32, turned, -1, 0); }
+    if turned >= 0 {
+        let v = s.values[turned];
+        if v.op == SO_SWAP && v.zero == w32 { return ssa_same_width(s, v.a, w32); }
+        return ssa_pure(s, SO_SWAP, ST_INT, w32, turned, -1, 0);
+    }
     let zero = w32 || k == 7 && (s.values[a].zero || s.values[b].zero) || k == 8 && s.values[a].zero && s.values[b].zero
         || k == 9 && s.values[a].zero && s.values[b].zero || k == 12 && s.values[a].zero
         || k == 12 && ssa_is_const(s, b) && s.values[b].imm % 64 >= 32;

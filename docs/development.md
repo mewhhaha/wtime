@@ -361,7 +361,8 @@ all of them. Equal computations, repeated loads and
 decided branches disappear while it is built. So do memory checks and branches that
 the [bounds of values](../src/aot/x64_ssa_bounds.goose) decide, among them those of loop counters.
 Copies of up to 64 bytes (128 with AVX) and fills with zero of up to 128 bytes happen in place.
-They only use XMM12 to XMM15, because programs that erase secrets rely on that. A [linear scan](../src/aot/x64_ssa_alloc.goose)
+They only use XMM12 to XMM15, because programs that erase secrets rely on that. The parts of [long sums](../src/aot/x64_ssa_sums.goose)
+are added in the order in which they are known, which shortens the chains that hash functions wait for. A [linear scan](../src/aot/x64_ssa_alloc.goose)
 then gives the values registers. It splits a value's lifetime around calls,
 and reloads it only where that is needed. A value that a loop rarely reads leaves
 its register before the loop. The [last part](../src/aot/x64_ssa_emit.goose)
