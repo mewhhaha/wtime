@@ -1031,6 +1031,7 @@ fn ssa_compile(s: Ssa&, a: X64Asm&, m: const wdec::Module&, body: i64, traps: X6
     ssa_fill(s, m, ty.len1);
     if s.failed { return false; }
     ssa_mark(s);
+    ssa_order_sums(s);
     ssa_layout(s);
     ssa_calls_last(s);
     ssa_lower(s, m, ty.len1, a.isa);

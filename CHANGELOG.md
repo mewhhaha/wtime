@@ -4,6 +4,16 @@ All notable changes to `wtime` are documented in this file.
 
 ## [Unreleased]
 
+### Changed
+
+- The optimizing compiler for x64 adds the parts of long sums in the order in
+  which they are known, which hash functions gain from: SHA-512 takes 18% less
+  time and BLAKE2b 9%. It also finds byte swaps written with rotations to the
+  right, and leaves out a swap that undoes another. AES-GCM takes 5 to 8% less
+  time with that.
+- Functions with thousands of locals compile up to 19% faster, a program of
+  12 MB 10%.
+
 ## [0.18.57] - 2026-12-26
 
 ### Changed
