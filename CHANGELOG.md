@@ -29,8 +29,15 @@ All notable changes to `wtime` are documented in this file.
   recursion.
 - On Linux x64, `wtime-aot` takes modules with up to 40 million instructions.
   The limit was 10 million, and a TypeScript compiler written in Squid has 13.
-- x86-64 programs read files of up to 1 MiB without mapping them, and
-  `wt_lanes_open` finds the headers of the regions faster.
+- `wt_lanes_open` finds the headers of the regions in x86-64 programs faster.
+- In x64 programs, functions that end with a call to another function jump to it
+  once they have restored their registers, if the optimizing compiler makes them.
+  A function that ends with a call of itself still calls.
+
+### Fixed
+
+- The optimizing compiler for x64 divided by the wrong number when both numbers
+  of a division were the same variable and that was its last use.
 
 ## [0.18.56] - 2026-12-25
 

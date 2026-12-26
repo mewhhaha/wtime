@@ -417,20 +417,18 @@ export fn gs_os_read_file(ptr: i64, len: i64, control: i64) -> i32 {
         append_buffer(control, 0, 0);
         return 1;
     }
-    if stat[6] <= 1 << 20 && (stat[3] & 0xf000) == 0x8000 {
-        // Parts in private memory cost no mapping, and no page fault for each 4096 bytes of it.
+    if stat[6] <= input_chunk.len && (stat[3] & 0xf000) == 0x8000 {
+        // Most files fit in private memory, which costs no mapping.
         var pos: i64 = 0;
         while pos < stat[6] {
-            let part = if stat[6] - pos < input_chunk.len { stat[6] - pos } else { input_chunk.len };
-            let n = sys_read(fd, input_chunk[..part]);
+            let n = sys_read(fd, input_chunk[pos..stat[6]]);
             if n == -4 { continue; }
             if n < 0 { let _ = sys_close(fd); return 0; }
             if n == 0 { break; }
-            guest_append(control, input_chunk[..n]);
             pos += n;
         }
-        if pos == 0 { append_buffer(control, 0, 0); }
         let _ = sys_close(fd);
+        guest_append(control, input_chunk[..pos]);
         return 1;
     }
     let capacity = (stat[6] + 4096) & -4096;

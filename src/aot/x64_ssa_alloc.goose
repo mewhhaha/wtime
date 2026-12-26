@@ -48,6 +48,7 @@ struct SsaInstr {
     defs_len: i32 = 0,
     clobber: u32 = 0,
     xmm: bool = false,     // changes all XMM registers
+    tail: i32 = -1,        // of SO_RET, the function to jump to
 }
 
 struct SsaUse { value: i32 = -1, kind: u8 = 0, late: bool = false, fixed: i32 = -1 }
@@ -150,6 +151,76 @@ fn ssa_mark(s: Ssa&) {
         if n > 0 && x.b >= 0 && !(ssa_loads(x.op) || ssa_stores(x.op) || ssa_lane_loads(x.op) || x.op == SO_RESULT) { s.values[v].b = ssa_find(s, x.b) as! i32; }
         if n > 0 && x.c >= 0 && x.op != SO_COPY { s.values[v].c = ssa_find(s, x.c) as! i32; }
         for k in 0..n { ssa_need(s, ssa_find(s, ops[k])); }
+    }
+}
+
+// Whether result k of a call can stay where it is as a result of this function.
+fn ssa_passes(s: const Ssa&, m: const wdec::Module&, v: i64, call: i64, k: i64) -> bool {
+    let x = s.values[v];
+    if x.op != SO_RESULT || x.a != call || x.b != k { return false; }
+    let to = ssa_kind(m.val_types[m.subtypes[m.functions[s.body]].start2 + k]);
+    let ty = m.subtypes[wdec_func_type(m, s.values[call].imm as! u32)];
+    let from = ssa_kind(m.val_types[ty.start2 + k]);
+    // An i32 has zeros above it, which an i64 whose lower half is returned may not have.
+    return from == to || from == 4 && to == ST_INT;
+}
+
+// Finds the blocks that end with a call whose results are those of the function. The call becomes a jump: the function
+// that it goes to returns to the caller of this one. A call of itself stays one, and so do all calls in code that checks
+// its stack, so that an endless recursion there ends with a trap.
+fn ssa_find_tails(s: Ssa&, m: const wdec::Module&) {
+    if s.stack_trap >= 0 || ssa_rest(s.results) > 0 { return; }
+    let own = (m.imported_funcs as i64) + s.body;
+    for b in s.order {
+        s.blocks[b].tail = -1;
+        if !s.blocks[b].reached { continue; }
+        var ret = b;
+        if s.blocks[b].term == SO_JUMP {
+            ret = s.blocks[b].s0;
+            if ret == b || s.blocks[ret].lo != s.blocks[ret].hi { continue; }
+        }
+        if s.blocks[ret].term != SO_RET { continue; }
+        // Nothing but its results may come after the call.
+        var call: i64 = -1;
+        var i = s.blocks[b].hi - 1;
+        while i >= s.blocks[b].lo {
+            let v = s.list[i];
+            let x = s.values[v];
+            if x.live && x.op == SO_CALL { call = v; }
+            if x.live && x.op != SO_RESULT && x.op != SO_CONST { break; }
+            i -= 1;
+        }
+        if call < 0 { continue; }
+        let f = s.values[call].imm as i64;
+        if f == own || s.labels[f] < 0 { continue; }
+        let ty = m.subtypes[wdec_func_type(m, f as! u32)];
+        if ssa_width(m, ty.start1, ty.len1) > ty.len1 { continue; }
+        if ty.len1 > VS_FAST_ARGS.len || ssa_rest(ty.len2) > 0 || ty.len2 < s.results { continue; }
+        var passes = true;
+        let way = if ret == b { -1 } else { ssa_pred_index(s, ret, b) };
+        for k in 0..s.results {
+            var v = s.args[s.blocks[ret].cond + k];
+            if way >= 0 && s.values[v].op == SO_PHI && s.values[v].bb == ret { v = s.args[s.values[v].a + way]; }
+            if v < 0 || !ssa_passes(s, m, v, call, k) { passes = false; break; }
+        }
+        if !passes { continue; }
+        s.blocks[b].tail = call;
+        for j in i..s.blocks[b].hi {
+            let v = s.list[j];
+            if s.values[v].op == SO_CALL || s.values[v].op == SO_RESULT && s.values[v].a == call { s.values[v].live = false; }
+        }
+        if ret == b { continue; }
+        // The block returns by itself now.
+        s.blocks[b].term = SO_RET;
+        s.blocks[b].s0 = -1;
+        var phi = s.blocks[ret].phis;
+        while phi >= 0 {
+            if s.values[phi].live && s.values[phi].same < 0 { s.args[s.values[phi].a + way] = -1; }
+            phi = s.values[phi].next;
+        }
+        var left = false;
+        for k in 0..s.blocks[ret].preds { if ssa_reaches(s, s.pred_pool[s.blocks[ret].pred + k], ret) { left = true; break; } }
+        if !left { s.blocks[ret].reached = false; }
     }
 }
 
@@ -783,6 +854,16 @@ fn ssa_lower(s: Ssa&, m: const wdec::Module&, params: i64, isa: i32) {
             let u = ssa_begin(s);
             ssa_emit_use(s, c, USE_ANY, 0);
             ssa_finish(s, b, term, -1, u, 7);
+        } else if term == SO_RET && s.blocks[b].tail >= 0 {
+            let x = s.values[s.blocks[b].tail];
+            let f = x.imm as i64;
+            let own = s.places.len;
+            let _ = ssa_places(m, m.subtypes[wdec_func_type(m, f as! u32)], s.places);
+            let u = ssa_begin(s);
+            for k in 0..x.b { ssa_emit_use(s, s.args[x.a + k], USE_ANY, s.places[own + k]); }
+            s.places.resize(own, 0);
+            ssa_finish(s, b, term, -1, u);
+            s.ra_code[s.ra_code.len - 1].tail = f as! i32;
         } else if term == SO_RET {
             let u = ssa_begin(s);
             for k in 0..s.results { ssa_emit_use(s, s.args[c + k], USE_ANY, ssa_result_place(s, s.args[c + k], k, LOC_BACK)); }
@@ -890,6 +971,7 @@ fn ssa_span(s: Ssa&, v: i64, lo: i64, hi: i64) {
     if head >= 0 && s.ra_spans[head].lo <= hi {
         s.ra_spans[head].lo = min(s.ra_spans[head].lo, lo as! i32);
         s.ra_spans[head].hi = max(s.ra_spans[head].hi, hi as! i32);
+        s.ra_intervals[i].end = max(s.ra_intervals[i].end, hi as! i32);
     } else {
         s.ra_spans.push(SsaSpan { lo: lo as! i32, hi: hi as! i32, next: head });
         s.ra_intervals[i].span = (s.ra_spans.len - 1) as! i32;
@@ -899,7 +981,14 @@ fn ssa_span(s: Ssa&, v: i64, lo: i64, hi: i64) {
 
 fn ssa_point(s: Ssa&, v: i64, pos: i64, kind: u8) {
     let i = s.ra_first[v];
-    s.ra_points.push(SsaPoint { pos: pos as! i32, kind: kind, next: s.ra_intervals[i].point });
+    // The points come from the last to the first, except for a value that one instruction uses early and late.
+    let head = s.ra_intervals[i].point;
+    if head >= 0 && s.ra_points[head].pos < pos {
+        s.ra_points.push(SsaPoint { pos: pos as! i32, kind: kind, next: s.ra_points[head].next });
+        s.ra_points[head].next = (s.ra_points.len - 1) as! i32;
+        return;
+    }
+    s.ra_points.push(SsaPoint { pos: pos as! i32, kind: kind, next: head });
     s.ra_intervals[i].point = (s.ra_points.len - 1) as! i32;
 }
 

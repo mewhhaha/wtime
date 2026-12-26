@@ -127,6 +127,7 @@ struct SsaBlock {
     entry: i64 = -1,       // the label that does that first, for jumps from such a block
     placed: bool = false,
     moves: i64 = -1,       // moves at the start or the end
+    tail: i64 = -1,        // the call that it ends with as a jump
 }
 
 struct SsaFrame {
