@@ -101,6 +101,8 @@ class Function:
             return self.summed(kind, depth - 1)
         if kind in ("i32", "i64") and rng.random() < 0.05:
             return self.masked(kind, depth - 1)
+        if kind in ("i32", "i64") and rng.random() < 0.03:
+            return self.repeated(kind, self.value(kind, depth - 1))
         if rng.random() < 0.1:
             return f"(select {self.value(kind, depth - 1)} {self.value(kind, depth - 1)} {self.condition(depth)})"
         if rng.random() < 0.06:
@@ -208,6 +210,25 @@ class Function:
         for v, m in ((x, mask), (y, other)) if rng.random() < 0.5 else ((x, other), (y, mask)):
             parts.append(f"({kind}.and {' '.join([v, m] if rng.random() < 0.5 else [m, v])})")
         return f"({kind}.{rng.choice(['or', 'or', 'xor', 'add'])} {' '.join(parts)})"
+
+    def repeated(self, kind, x):
+        """An instruction with the same number as both of its operands, or as an operand and an address, or in both of its operands."""
+        rng = self.rng
+        index = rng.choice([k for k, t in enumerate(self.kinds()) if t == kind])
+        get = f"(local.get {index})"
+        if index >= len(self.kinds()) - 2:  # these count loops
+            return get
+        if rng.random() < 0.6:
+            text, x = f"({kind}.{rng.choice(['div_u', 'div_s', 'rem_u', 'rem_s'])} {get} {get})", f"({kind}.or {x} ({kind}.const 1))"
+        elif rng.random() < 0.4:  # the length of a part, such as a[at..at + 64]
+            moved = [f"({kind}.add {get} {rng.choice([constant(rng, kind), self.get(kind)])})", rng.choice([get, f"({kind}.add {get} {constant(rng, kind)})"])]
+            text = f"({kind}.sub {' '.join(moved if rng.random() < 0.8 else moved[::-1])})"
+        elif rng.random() < 0.5:
+            text = f"({kind}.{rng.choice(['shl', 'shr_u', 'rotl', 'sub', 'mul'])} {get} {get})"
+        else:
+            address = get if kind == ("i64" if self.wide else "i32") else f"(i64.extend_i32_u {get})" if self.wide else f"(i32.wrap_i64 {get})"
+            text, x = f"({kind}.{rng.choice(['add', 'xor', 'sub'])} {get} ({kind}.load {address}))", f"({kind}.and {x} ({kind}.const 4095))"
+        return f"(block (result {kind}) (local.set {index} {x}) {text})"
 
     def swapped(self, kind, x):
         """The bytes of a number in reverse order, as goosew writes it, or something close to that."""
