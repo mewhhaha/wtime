@@ -67,7 +67,7 @@ def cases():
 def compare(tmp, goose):
     count = 0
 
-    def check(args, status, data=None):
+    def check(args, status, data=None, *, diagnostic=None):
         nonlocal count
 
         def run(exe):
@@ -77,6 +77,8 @@ def compare(tmp, goose):
         actual = run(goose)
         if actual[0] != status:
             raise AssertionError(f"{args} expected status {status}, Goose {actual}")
+        if diagnostic is not None and diagnostic not in actual[2]:
+            raise AssertionError(f"{args} expected {diagnostic!r}, Goose {actual}")
         count += 1
 
     for label, blob, status in cases():
@@ -89,16 +91,21 @@ def compare(tmp, goose):
             # A worker reopening the file would read an already drained stream.
             check(["--profile", "stable-core", "exports", "/dev/stdin"], 0, blob)
             check(["--profile", "untrusted-worker", "check", path], 0)
-    # The full decoder used to exhaust its instruction region well below
-    # the module limit. The final end opcode counts as one instruction.
+    # Each body contributes 9,999 nops and its final end. Keep the 10M
+    # full-decoder regression without materializing the compiler's ceiling.
     path = tmp / "instructions.wasm"
-    bodies = [b"\0" + b"\x01" * 9999 + b"\x0b"] * 1000
-    path.write_bytes(module(bodies))
+    body = b"\0" + b"\x01" * 9999 + b"\x0b"
+    extra = body[:-1] + b"\x01\x0b"
+    path.write_bytes(module([body] * 1000))
     check(["run", path, "last"], 0)
-    bodies[-1] = bodies[-1][:-1] + b"\x01\x0b"
-    path.write_bytes(module(bodies))
-    check(["check", path], 5)
-    check(["hints", path], 5)
+    path.write_bytes(module([body] * 999 + [extra]))
+    # The Linux x64 compiler alone admits this input. Reuse it with one
+    # compilation lane to keep peak memory bounded on larger CI runners.
+    for cmd in ("check", "hints"):
+        check([cmd, path], 5, diagnostic=b"ResourceLimit: module instruction limit")
+    subprocess.run([goose.parent / "wtime-aot", path, "--backend", "x64", "--cdylib",
+                    "--baseline", "--jobs", "1", "-o", tmp / "instructions.so"],
+                   check=True, timeout=120)
     check(["hints", goose.parent / "wtime-run.host.wasm"], 0)
     print(f"Matched {count} large-module CLI comparisons")
 
