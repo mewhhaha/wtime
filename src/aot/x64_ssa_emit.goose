@@ -928,6 +928,18 @@ fn ssa_emit(s: Ssa&, a: X64Asm&, m: const wdec::Module&, params: i64, traps: X64
             else if ssa_loads(c.op) { ssa_emit_load(s, a, v, pos); }
             else if ssa_stores(c.op) { ssa_emit_store(s, a, v, pos); }
             else if ssa_lane_loads(c.op) { ssa_emit_lane_load(s, a, v, pos); }
+            else if c.op == SO_BORROW {
+                let x = s.values[v];
+                let wide = x.imm == 63;
+                let d = ssa_result_gpr(s, v, pos);
+                let q = ssa_loc(s, x.b, pos);
+                if ssa_is_gpr(q) { x64_rex(a, wide, 0, 0, q as! u8); a.code.append([0x0F, 0xBA]); x64_modrm_reg(a, 4, q as! u8); } // bt
+                else if ssa_is_memory(q) { x64_rex(a, wide, 0, 0, RSP); a.code.append([0x0F, 0xBA]); x64_modrm_disp(a, 4, RSP, ssa_offset(s, q)); }
+                else { s.failed = true; }
+                a.code.push(x.imm as! u8);
+                ssa_to_reg(s, a, wide, d, ssa_loc(s, x.a, pos)); // a mov, which leaves the flags alone
+                x64_rex(a, wide, 0, 0, d); a.code.push(0x83); x64_modrm_reg(a, if x.scale == 1 { 2 } else { 3 }, d); a.code.push(0); // adc or sbb
+            }
             else if c.op == SO_SWAP {
                 let x = s.values[v];
                 let d = ssa_result_gpr(s, v, pos);
@@ -1034,6 +1046,7 @@ fn ssa_compile(s: Ssa&, a: X64Asm&, m: const wdec::Module&, body: i64, traps: X6
     ssa_fill(s, m, ty.len1);
     if s.failed { return false; }
     ssa_mark(s);
+    ssa_order_sums(s);
     ssa_find_tails(s, m);
     ssa_layout(s);
     ssa_calls_last(s);

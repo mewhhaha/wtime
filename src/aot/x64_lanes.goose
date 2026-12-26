@@ -20,12 +20,20 @@ fn x64_lane_body(m: wdec::Module&, bi: i64) -> bool {
     // a pair in two general registers, so its lanes are stored from there.
     var pair: i64 = -1;
     while ip < end {
+        let op = m.insns[ip].opcode;
+        // Most instructions are none of these.
+        if op != 0x21 && op != 0x22 && op != 0x29 && op < 0xFD00 {
+            if op >= 0x02 && op <= 0x11 { pair = -1; }
+            if out != ip { m.insns[out] = m.insns[ip]; }
+            out += 1;
+            ip += 1;
+            continue;
+        }
         let ins = m.insns[ip];
-        let op = ins.opcode;
         if op == 0x21 || op == 0x22 {
             if out > start && m.insns[out - 1].opcode == 0xFD1E { pair = ins.a as i64; }
             else if pair == ins.a as i64 { pair = -1; }
-        } else if op >= 0x02 && op <= 0x11 { pair = -1; }
+        }
         if op == 0x29 && ip + 3 < end && m.insns[ip + 1].opcode == 0xFD12 && m.insns[ip + 2].opcode == 0x42
             && m.insns[ip + 2].u64_val == 0 && m.insns[ip + 3].opcode == 0xFD1E && m.insns[ip + 3].a == 1 {
             m.insns[out] = ins;

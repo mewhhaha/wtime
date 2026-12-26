@@ -17,11 +17,24 @@ All notable changes to `wtime` are documented in this file.
 - In x64 programs, functions that end with a call to another function jump to it
   once they have restored their registers, if the optimizing compiler makes them.
   A function that ends with a call of itself still calls.
+- The optimizing compiler for x64 adds the parts of long sums in the order in
+  which they are known, which hash functions gain from: SHA-512 takes 18% less
+  time and BLAKE2b 9%. It also finds byte swaps written with rotations to the
+  right, and leaves out a swap that undoes another. AES-GCM takes 5 to 8% less
+  time with that.
+- The optimizing compiler for x64 writes shorter code for arithmetic with long
+  numbers: a choice made with a mask is a conditional move, still without a
+  branch, and a borrow from the next part takes two instructions instead of
+  three. P-256 takes 6% less time.
+- Functions with thousands of locals compile up to 19% faster, a program of
+  12 MB 10%.
 
 ### Fixed
 
-- The optimizing compiler for x64 divided by the wrong number when both numbers
-  of a division were the same variable and that was its last use.
+- The optimizing compiler for x64 could use a wrong register where one
+  instruction uses the same number twice, as in `x / x`. A
+  division then stopped the program with a hardware fault. Versions since
+  0.18.51 have this fault.
 
 ## [0.18.57] - 2026-12-26
 

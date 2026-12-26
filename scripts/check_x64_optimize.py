@@ -99,6 +99,12 @@ class Function:
         if depth <= 0 or rng.random() < 0.2:
             return constant(rng, kind) if rng.random() < 0.3 else self.get(kind)
         roll = rng.random()
+        if kind in ("i32", "i64") and rng.random() < 0.05:
+            return self.summed(kind, depth - 1)
+        if kind in ("i32", "i64") and rng.random() < 0.05:
+            return self.masked(kind, depth - 1)
+        if kind in ("i32", "i64") and rng.random() < 0.03:
+            return self.repeated(kind, self.value(kind, depth - 1))
         if rng.random() < 0.1:
             return f"(select {self.value(kind, depth - 1)} {self.value(kind, depth - 1)} {self.condition(depth)})"
         if rng.random() < 0.06:
@@ -178,23 +184,73 @@ class Function:
             lambda: f"(i64.{rng.choice(['clz', 'ctz', 'popcnt', 'extend8_s', 'extend16_s', 'extend32_s'])} {inner('i64')})",
             lambda: f"(i64x2.extract_lane {rng.randrange(2)} {inner('v128')})"])()
 
+    def summed(self, kind, depth):
+        """A long sum whose parts are known at different times, in any grouping."""
+        rng, op = self.rng, self.rng.choice(["add", "add", "xor"])
+        parts = [self.value(kind, depth if rng.random() < 0.3 else 0) for _ in range(rng.randint(3, 14))]
+        if rng.random() < 0.3:
+            parts[rng.randrange(len(parts))] = rng.choice(parts)
+        while len(parts) > 1:
+            at = rng.randrange(len(parts) - 1) if rng.random() < 0.3 else 0
+            parts[at:at + 2] = [f"({kind}.{op} {parts[at]} {parts[at + 1]})"]
+        return parts[0]
+
+    def masked(self, kind, depth):
+        """One of two numbers by a mask of only zeros or only ones, the borrows between parts of long numbers, or close to that."""
+        rng, bits = self.rng, 32 if kind == "i32" else 64
+        x, y, z = (self.value(kind, depth if rng.random() < 0.3 else 0) for _ in range(3))
+        near = lambda c, other: other if rng.random() < 0.06 else c
+        top = f"({kind}.shr_u {z} ({kind}.const {near(bits - 1, bits - 2)}))"
+        if rng.random() < 0.4:
+            term = [y, top] if rng.random() < 0.6 else [top, y]
+            return f"({kind}.{rng.choice(['sub', 'sub', 'add'])} {' '.join(term)})"
+        test = f"({kind}.{rng.choice(['eq', 'lt_u', 'lt_s'])} {z} {y})"
+        bit = rng.choice([top, top, f"({kind}.and {z} ({kind}.const {near(1, 2)}))", test if bits == 32 else f"(i64.extend_i32_u {test})", z])
+        mask = f"({kind}.sub ({kind}.const {near(0, 1)}) {bit})"
+        other = f"({kind}.xor {mask} ({kind}.const {near(-1, -2)}))"
+        parts = []
+        for v, m in ((x, mask), (y, other)) if rng.random() < 0.5 else ((x, other), (y, mask)):
+            parts.append(f"({kind}.and {' '.join([v, m] if rng.random() < 0.5 else [m, v])})")
+        return f"({kind}.{rng.choice(['or', 'or', 'xor', 'add'])} {' '.join(parts)})"
+
+    def repeated(self, kind, x):
+        """An instruction with the same number as both of its operands, or as an operand and an address, or in both of its operands."""
+        rng = self.rng
+        index = rng.choice([k for k, t in enumerate(self.kinds()) if t == kind])
+        get = f"(local.get {index})"
+        if index >= len(self.kinds()) - 2:  # these count loops
+            return get
+        if rng.random() < 0.6:
+            text, x = f"({kind}.{rng.choice(['div_u', 'div_s', 'rem_u', 'rem_s'])} {get} {get})", f"({kind}.or {x} ({kind}.const 1))"
+        elif rng.random() < 0.4:  # the length of a part, such as a[at..at + 64]
+            moved = [f"({kind}.add {get} {rng.choice([constant(rng, kind), self.get(kind)])})", rng.choice([get, f"({kind}.add {get} {constant(rng, kind)})"])]
+            text = f"({kind}.sub {' '.join(moved if rng.random() < 0.8 else moved[::-1])})"
+        elif rng.random() < 0.5:
+            text = f"({kind}.{rng.choice(['shl', 'shr_u', 'rotl', 'sub', 'mul'])} {get} {get})"
+        else:
+            address = get if kind == ("i64" if self.wide else "i32") else f"(i64.extend_i32_u {get})" if self.wide else f"(i32.wrap_i64 {get})"
+            text, x = f"({kind}.{rng.choice(['add', 'xor', 'sub'])} {get} ({kind}.load {address}))", f"({kind}.and {x} ({kind}.const 4095))"
+        return f"(block (result {kind}) (local.set {index} {x}) {text})"
+
     def swapped(self, kind, x):
         """The bytes of a number in reverse order, as goosew writes it, or something close to that."""
         rng = self.rng
         index = rng.choice([k for k, t in enumerate(self.kinds()) if t == kind])
         get, near = f"(local.get {index})", lambda c, bits: c ^ 1 << rng.randrange(bits) if rng.random() < 0.06 else c
+        turn = lambda bits, n: f"rotl {{}} ({kind}.const {near(n, 5)})" if rng.random() < 0.5 else f"rotr {{}} ({kind}.const {near(bits - n, 5)})"
         if kind == "i32":
-            parts = [f"(i32.rotl (i32.and {get} (i32.const {near(0x00FF00FF, 32)})) (i32.const {near(24, 5)}))", f"(i32.rotl (i32.and {get} (i32.const {near(0xFF00FF00, 32)})) (i32.const {near(8, 5)}))"]
+            parts = [f"(i32.{turn(32, 24)})".format(f"(i32.and {get} (i32.const {near(0x00FF00FF, 32)}))"), f"(i32.{turn(32, 8)})".format(f"(i32.and {get} (i32.const {near(0xFF00FF00, 32)}))")]
             text = f"(i32.or {parts[0]} {parts[1]})"
         else:
             for n, mask in ((8, 0x00FF00FF00FF00FF), (16, 0x0000FFFF0000FFFF)):
                 up = f"(i64.shl (i64.and {get} (i64.const {near(mask, 64)})) (i64.const {near(n, 6)}))"
                 down = f"(i64.and (i64.shr_u {get} (i64.const {near(n, 6)})) (i64.const {near(mask, 64)}))"
                 get = f"(i64.or {up} {down})"
-            text = f"(i64.rotl {get} (i64.const {near(32, 6)}))"
+            text = f"(i64.{turn(64, 32)})".format(get)
         if index >= len(self.kinds()) - 2:  # these count loops
             return text
-        return f"(block (result {kind}) (local.set {index} {x}) {text})"
+        again = f"(local.set {index} {text})" if rng.random() < 0.3 else ""
+        return f"(block (result {kind}) (local.set {index} {x}) {again} {text})"
 
     def condition(self, depth):
         rng = self.rng
