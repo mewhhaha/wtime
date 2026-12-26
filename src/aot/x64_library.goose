@@ -31,8 +31,8 @@ let XL_RESERVED: i32 = 104;
 let XL_WORKER_LEN: i32 = 112;
 let XL_CONTEXT: i32 = 16384;
 let XL_STACK_BASE: i32 = XL_CONTEXT+4096;
-let XL_STACK_SIZE: i32 = 8388608;
-let XL_STACK_TOP: i32 = XL_STACK_BASE+XL_STACK_SIZE;
+fn xl_stack_size() -> i32 { return if x64_stack_mib > 0 { (x64_stack_mib<<20) as i32 } else { 8388608 }; }
+fn xl_stack_top() -> i32 { return XL_STACK_BASE+xl_stack_size(); }
 
 fn xl_symbol(a: X64Asm&, names: u8[>..]&, syms: ElfSym[>..]&, name: const u8[:]) {
     let pos = a.code.len as u64;
@@ -367,7 +367,7 @@ fn xl_switch(a: X64Asm&, active: bool) {
     x64_mov_rm(a,true,R12,R15,XL_MEMORY);
     x64_mov_rm(a,true,R13,R15,XL_LENGTH);
     if active { x64_mov_rm(a,true,RSP,R10,24); }
-    else { x64_lea_disp(a,RSP,R15,XL_STACK_TOP); }
+    else { x64_lea_disp(a,RSP,R15,xl_stack_top()); }
 }
 
 // Guest returns and traps use the same path to resume a suspended callback.
@@ -510,7 +510,7 @@ fn xl_unmap(a: X64Asm&, live_length: i32 = -1, stack_gap: bool = false) {
             x64_xor_rr(a,false,RAX,RAX);
             a.code.append([0xf3,0xaa]); // rep stosb
             x64_lea_disp(a,RDI,RDX,XL_STACK_BASE);
-            x64_mov_ri32(a,RCX,XL_STACK_SIZE as u32);
+            x64_mov_ri32(a,RCX,xl_stack_size() as u32);
         } else if live_length >= 0 { x64_mov_rm(a,true,RCX,R8,live_length); }
         else { x64_mov_rr(a,true,RCX,RSI); }
         if !stack_gap { x64_mov_rr(a,true,RDX,RDI); }
@@ -587,7 +587,7 @@ fn xl_drop(a: X64Asm&, m: const wdec::Module&, guards: bool, release: i64, pgo: 
         x64_bind(a,skip);
     }
     x64_mov_rr(a,true,RDI,R8);
-    x64_mov_ri32(a,RSI,XL_STACK_TOP as u32);
+    x64_mov_ri32(a,RSI,xl_stack_top() as u32);
     xl_unmap(a,-1,true);
     x64_bind(a,done);
     x64_ret(a);
@@ -640,7 +640,7 @@ fn xl_new(a: X64Asm&, init: i64, manifest: i64, length: i64) {
     x64_require_isa(a,unsupported);
     x64_mov_ri32(a,RAX,9);
     x64_mov_ri32(a,RDI,0);
-    x64_mov_ri32(a,RSI,XL_STACK_TOP as u32);
+    x64_mov_ri32(a,RSI,xl_stack_top() as u32);
     x64_mov_ri32(a,RDX,0); // PROT_NONE until the two commitments succeed
     x64_mov_ri32(a,R10,0x22);
     x64_mov_ri64(a,R8,0xffffffffffffffff);
@@ -654,7 +654,7 @@ fn xl_new(a: X64Asm&, init: i64, manifest: i64, length: i64) {
     x64_mov_ri32(a,RSI,XL_CONTEXT as u32);
     x64_mprotect_rw(a,uncommitted);
     x64_lea_disp(a,RDI,R15,XL_STACK_BASE);
-    x64_mov_ri32(a,RSI,XL_STACK_SIZE as u32);
+    x64_mov_ri32(a,RSI,xl_stack_size() as u32);
     x64_mprotect_rw(a,uncommitted); // guest stack
     x64_mov_mr(a,true,R15,XL_USER,R12);
     x64_mov_mr(a,true,R15,XL_CALLBACK,R13);
@@ -671,7 +671,7 @@ fn xl_new(a: X64Asm&, init: i64, manifest: i64, length: i64) {
     // when the guest stack may still be inaccessible.
     x64_bind(a,uncommitted);
     x64_mov_rr(a,true,RDI,R15);
-    x64_mov_ri32(a,RSI,XL_STACK_TOP as u32);
+    x64_mov_ri32(a,RSI,xl_stack_top() as u32);
     x64_mov_ri32(a,RAX,11); // munmap
     x64_syscall(a);
     x64_bind(a,failed);
@@ -1143,7 +1143,7 @@ fn xl_worker(a: X64Asm&, m: const wdec::Module&, funcs: const i64[:], roles: con
     x64_mov_rr(a,true,RBX,RDX);
     x64_mov_rr(a,false,R14,R9);
     let reserve: u64 = if a.exceptions { (NATIVE_EXN_HEADER+NATIVE_EXN_BYTES) as u64 } else { 0 };
-    let length = (XL_STACK_TOP as u64)+table_bytes+reserve;
+    let length = (xl_stack_top() as u64)+table_bytes+reserve;
     x64_mov_ri32(a,RAX,9);
     x64_mov_ri32(a,RDI,0);
     x64_mov_ri64(a,RSI,length);
@@ -1160,7 +1160,7 @@ fn xl_worker(a: X64Asm&, m: const wdec::Module&, funcs: const i64[:], roles: con
     x64_mov_ri32(a,RCX,16384/8);
     a.code.append([0xf3,0x48,0xa5]); // rep movsq
     x64_mov_rm(a,true,RSI,R15,TABLE_BASE);
-    x64_lea_disp(a,RDI,R15,XL_STACK_TOP);
+    x64_lea_disp(a,RDI,R15,xl_stack_top());
     x64_mov_mr(a,true,R15,TABLE_BASE,RDI);
     x64_mov_ri64(a,RCX,table_bytes/8);
     a.code.append([0xf3,0x48,0xa5]);

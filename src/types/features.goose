@@ -135,7 +135,7 @@ struct ResourceLimits {
     max_rec_group_size: i64 = 10000,
     max_elements: i64 = 100000,
     max_data_segments: i64 = 100000,
-    max_instructions: i64 = 10000000,
+    max_instructions: i64 = 100000000,
     has_fuel: bool = false,
     fuel: u64 = 0,
     compile_threads: i64 = 0,
