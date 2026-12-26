@@ -36,7 +36,7 @@ fn main() {
         seek.stop == 6 && seek.event == 3 && !seek.dispatched, "seek before dispatch");
 
     var store = wrt::Store {};
-    var full = wdebug::Run { mode: wdebug::Mode.Record, input: 7, event: 64 };
+    var full = wdebug::Run { mode: wdebug::Mode.Record, input: 7, event: wdebug::MAX_EVENTS };
     for op, i in d.bindings {
         if op == wdebug::Op.Input {
             let err = wdebug::callback(store, d, full, i as u32);
