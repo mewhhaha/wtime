@@ -17,6 +17,11 @@ All notable changes to `wtime` are documented in this file.
 - In x64 programs, functions that end with a call to another function jump to it
   once they have restored their registers, if the optimizing compiler makes them.
   A function that ends with a call of itself still calls.
+
+## [0.18.58] - 2026-12-26
+
+### Changed
+
 - The optimizing compiler for x64 adds the parts of long sums in the order in
   which they are known, which hash functions gain from: SHA-512 takes 18% less
   time and BLAKE2b 9%. It also finds byte swaps written with rotations to the
