@@ -26,7 +26,7 @@ All `wtime` libraries and tools are organized under `src/` with dotted Goose imp
 
 ## Build & Verification
 
-CI uses `goosew` v2026.6-29 and the [v0.18.55 x86-64 Linux compiler](https://github.com/mewhhaha/wtime/releases/tag/v0.18.55). The [workflow](../.github/workflows/ci.yml) pins both archive checksums. Set `GOOSEW` and `WTIME_AOT_BIN` to the respective executables or put both on `PATH`.
+CI uses `goosew` v2026.6-31 and the [v0.18.56 x86-64 Linux compiler](https://github.com/mewhhaha/wtime/releases/tag/v0.18.56). The [workflow](../.github/workflows/ci.yml) pins both archive checksums. Set `GOOSEW` and `WTIME_AOT_BIN` to the respective executables or put both on `PATH`.
 
 ```sh
 # 1. Type-check all Goose entrypoints
@@ -358,9 +358,13 @@ where each value is computed once. To keep compile times low, executables use th
 generator only for functions with a loop and for long ones without calls. With
 `--whole-program` it also takes the functions that a loop calls, and with `--optimize`
 all of them. Equal computations, repeated loads and
-decided branches disappear while it is built. A [linear scan](../src/aot/x64_ssa_alloc.goose)
+decided branches disappear while it is built. So do memory checks and branches that
+the [bounds of values](../src/aot/x64_ssa_bounds.goose) decide, among them those of loop counters.
+Copies of up to 64 bytes (128 with AVX) and fills with zero of up to 128 bytes happen in place.
+They only use XMM12 to XMM15, because programs that erase secrets rely on that. A [linear scan](../src/aot/x64_ssa_alloc.goose)
 then gives the values registers. It splits a value's lifetime around calls,
-and reloads it only where that is needed. The [last part](../src/aot/x64_ssa_emit.goose)
+and reloads it only where that is needed. A value that a loop rarely reads leaves
+its register before the loop. The [last part](../src/aot/x64_ssa_emit.goose)
 writes the instructions, with the blocks in an order that needs few jumps on
 the frequent ways. The frequencies are estimates, or [counts of a run](../src/aot/x64_counts.goose),
 which instructions carry with them while functions are inlined and rewritten. If a function can return without a call, it saves
@@ -954,8 +958,8 @@ Guest compilation still defaults to the current host CPU. For Linux x64 run
 
 ```sh
 python3 -B scripts/build.py --target wtime-run --system-tls --out-dir build/tls
-python3 -B scripts/package_release.py --target x86_64-unknown-linux-gnu --tag v0.18.56 --tls-dir build/tls
-python3 -B scripts/check_release_archives.py --target x86_64-unknown-linux-gnu --tag v0.18.56
+python3 -B scripts/package_release.py --target x86_64-unknown-linux-gnu --tag v0.18.57 --tls-dir build/tls
+python3 -B scripts/check_release_archives.py --target x86_64-unknown-linux-gnu --tag v0.18.57
 ```
 
 The packager stages four tools, the C SDK and a SHA-256 manifest under
