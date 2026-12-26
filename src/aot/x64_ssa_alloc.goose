@@ -734,7 +734,7 @@ fn ssa_lower(s: Ssa&, m: const wdec::Module&, params: i64, isa: i32) {
                 let u = ssa_begin(s);
                 if x.a >= 0 { ssa_emit_use(s, x.a, USE_REG); }
                 if x.b >= 0 { ssa_emit_use(s, x.b, USE_REG); }
-                ssa_finish(s, b, op, v, u, 0, op == SO_COPY && x.c > 64);
+                ssa_finish(s, b, op, v, u);
                 s.ra_writes += 1;
                 continue;
             }

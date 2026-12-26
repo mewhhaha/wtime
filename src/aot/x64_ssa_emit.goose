@@ -499,6 +499,8 @@ fn ssa_xmm(s: Ssa&, v: i64, pos: i64) -> u8 {
 
 // Copies 4 to 128 bytes: reads everything, then writes, with the last part overlapping the one before.
 // The last part is written first, so that nothing is written if the end is outside memory.
+// XMM12 to XMM15 are enough for that. Programs that erase secrets count on it, so more than 64 bytes take their upper
+// halves too, which are zero again at the end.
 fn ssa_emit_copy(s: Ssa&, a: X64Asm&, v: i64, pos: i64) {
     let x = s.values[v];
     let to = ssa_index(s, x.a, pos);
@@ -506,21 +508,32 @@ fn ssa_emit_copy(s: Ssa&, a: X64Asm&, v: i64, pos: i64) {
     let to_disp = (x.imm as! u32) as! i32 as i64;
     let from_disp = ((x.imm >> 32) as! u32) as! i32 as i64;
     let n = x.c;
-    let unit: i64 = if n >= 16 { 16 } else if n >= 8 { 8 } else { 4 };
+    let unit: i64 = if n > 64 { 32 } else if n >= 16 { 16 } else if n >= 8 { 8 } else { 4 };
     let parts = (n + unit - 1) / unit;
     for side in 0..2 {
         for n0 in 0..parts {
             let k = if side == 0 { n0 } else { parts - 1 - n0 };
             let at = min(k * unit, n - unit);
-            let r = ((if parts <= 4 { 12 } else { 8 }) + k) as! u8;
+            let r = (12 + k) as! u8;
             let i = if side == 0 { from } else { to };
             let scale = if side == 0 { x.scale >> 2 } else { x.scale & 3 };
             let disp = (if side == 0 { from_disp } else { to_disp }) + at;
-            if unit == 16 { ssa_mem(s, a, false, 0, true, if side == 0 { 0x10 } else { 0x11 }, r, i, scale, disp); }
+            if unit == 32 { ssa_mem_wide(a, if side == 0 { 0x6F } else { 0x7F }, r, i, scale, disp); }
+            else if unit == 16 { ssa_mem(s, a, false, 0, true, if side == 0 { 0x10 } else { 0x11 }, r, i, scale, disp); }
             else if unit == 8 { if side == 0 { ssa_mem(s, a, false, 0xF3, true, 0x7E, r, i, scale, disp); } else { ssa_mem(s, a, false, 0x66, true, 0xD6, r, i, scale, disp); } }
             else { ssa_mem(s, a, false, 0x66, true, if side == 0 { 0x6E } else { 0x7E }, r, i, scale, disp); }
         }
     }
+    if unit == 32 { a.code.append([0xC5, 0xF8, 0x77]); } // vzeroupper
+}
+
+// vmovdqu with 32 bytes.
+fn ssa_mem_wide(a: X64Asm&, op: u8, reg: u8, index: i64, scale: u8, disp: i64) {
+    let i = if index >= 0 { index as! u8 } else { 0 };
+    let base, rest = ssa_base(a, disp);
+    a.code.append([0xC4, 0xE1 ^ ((reg & 8) << 4 | (i & 8) << 3 | (base & 8) << 2), 0x7E, op]);
+    if index >= 0 { x64_modrm_sib_disp(a, reg, base, i, rest, scale); }
+    else { x64_modrm_disp(a, reg, base, rest); }
 }
 
 // Makes 4 to 128 bytes zero, the last part first.
@@ -1105,6 +1118,7 @@ fn ssa_start_module(s: Ssa&, a: const X64Asm&, m: const wdec::Module&, stack_tra
     s.guarded = !a.trusted64;
     s.library = library;
     s.checks = s.memory64 && !a.trusted64;
+    s.isa = a.isa;
     s.least = m.memories[0].limits.min << m.memories[0].page_size_log2;
     s.stack_trap = stack_trap;
     // With R13 and R14 free, the usual generator treats R10 and RSI as volatile.

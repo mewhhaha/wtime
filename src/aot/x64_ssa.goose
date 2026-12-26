@@ -35,7 +35,7 @@ const SSA_TABLE: i64 = 1 << 22; // the most entries of the table of definitions
 const SSA_SIZE: i64 = 250000; // the most blocks times locals in a library, which bounds the phis and live values
 const SSA_RECALL: i64 = 1000; // the most parts of conditions that a search for a known one visits
 const SO_MOVI: u16 = 6;    // constant a in a register
-const SO_COPY: u16 = 7;    // c bytes from index b to index a, 4 to 128
+const SO_COPY: u16 = 7;    // c bytes from index b to index a, 4 to 64, or 128 with AVX
 const SO_ENTRY: u16 = 8;
 const SO_JUMP: u16 = 9;
 const SO_BRANCH: u16 = 10;
@@ -163,11 +163,13 @@ root struct Ssa {
     // For the module.
     depth: i64 = 0,            // of the search for a definition
     steps: i64 = 0,            // left for the search for a known condition
+    tries: i64 = 0,            // left for the search for the bounds of a number
     guarded: bool = false,     // accesses to memory can trap
     library: bool = false,     // functions share the registers as libraries do
     checks: bool = false,      // addresses need a comparison with the length of memory first
     least: u64 = 0,            // the length of memory at the start
     memory64: bool = false,
+    isa: i32 = 0,
     stack_trap: i64 = -1,
     vol: u32 = 0,              // registers that calls change, and that they preserve
     pres: u32 = 0,
@@ -1629,10 +1631,11 @@ recursive fn ssa_check(s: Ssa&, address: i64, offset: u64, size: i64) {
             let base = if side == 0 { y.a } else { y.b };
             var known = s.values[base].checked;
             if known < 0 { continue; }
-            s.steps = SSA_BOUND_STEPS;
+            s.tries = SSA_BOUND_STEPS;
             let more = ssa_known(s, s.current, if side == 0 { y.b } else { y.a }, 4);
             if more.lo < 0 || more.hi > MEM64_GUARD_TAIL as! i64 { continue; }
-            while known >= 0 {
+            for _ in 0..64 {
+                if known < 0 { break; }
                 let c = s.values[known];
                 let near = above + more.lo - c.imm as! i64;
                 if near >= 0 && above + more.hi - c.imm as! i64 + reach <= MEM64_GUARD_TAIL as! i64 && ssa_dominates(s, c.bb, s.current) { return; }
@@ -1866,7 +1869,7 @@ fn ssa_instruction(s: Ssa&, m: const wdec::Module&, ins: const wdec::Instruction
         let n = ssa_pop(s);
         let y = ssa_pop(s);
         let x = ssa_pop(s);
-        if op == 0xFC0A && ssa_is_const(s, n) && s.values[n].imm >= 4 && s.values[n].imm <= SSA_INLINE {
+        if op == 0xFC0A && ssa_is_const(s, n) && s.values[n].imm >= 4 && s.values[n].imm <= (if s.isa >= 3 { SSA_INLINE } else { SSA_INLINE / 2 }) {
             let size = s.values[n].imm as! i64;
             ssa_check(s, x, 0, size);
             ssa_check(s, y, 0, size);
@@ -2144,7 +2147,10 @@ recursive fn ssa_recall(s: Ssa&, b: i64, c: i64) -> i64 {
         }
         at = p;
     }
-    if x.op != 0x72 { return ssa_decide_compare(s, b, c); }
+    if x.op != 0x72 {
+        s.steps -= 20;
+        return if s.steps < 0 { c } else { ssa_decide_compare(s, b, c) };
+    }
     let p = ssa_recall(s, b, x.a);
     let q = ssa_recall(s, b, x.b);
     if ssa_is_const(s, p) && s.values[p].imm == 0 { return q; }

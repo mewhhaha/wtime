@@ -59,8 +59,8 @@ fn ssa_narrow(x: SsaBounds, op: u16, holds: bool, n: u64) -> SsaBounds {
 fn ssa_guards(s: Ssa&, b: i64, v: i64, known: SsaBounds) -> SsaBounds {
     var x = known;
     var at = b;
-    while at != 0 && s.steps > 0 {
-        s.steps -= 1;
+    while at != 0 && s.tries > 0 {
+        s.tries -= 1;
         let p = s.blocks[at].idom;
         if s.blocks[at].preds == 1 && s.blocks[p].term == SO_BRANCH && s.blocks[p].s0 != s.blocks[p].s1 {
             let holds = s.blocks[p].s0 == at;
@@ -97,8 +97,8 @@ recursive fn ssa_known(s: Ssa&, b: i64, v: i64, depth: i64) -> SsaBounds {
     if x.op == 0x31 { r.lo = 0; }
     if x.op == SO_PHI {
         if x.c >= 0 { let y = s.bounds[x.c]; r = SsaBounds { lo: max(r.lo, y.lo), hi: min(r.hi, y.hi) }; }
-    } else if depth > 0 && s.steps > 0 && (x.op >= 0x6A && x.op <= 0x76 || x.op >= 0x7C && x.op <= 0x88) && ssa_is_const(s, x.b) {
-        s.steps -= 1;
+    } else if depth > 0 && s.tries > 0 && (x.op >= 0x6A && x.op <= 0x76 || x.op >= 0x7C && x.op <= 0x88) && ssa_is_const(s, x.b) {
+        s.tries -= 1;
         let w32 = x.op <= 0x76;
         let k = x.op - (if w32 { 0x6A } else { 0x7C });
         let c = s.values[x.b].imm;
@@ -122,18 +122,18 @@ recursive fn ssa_known(s: Ssa&, b: i64, v: i64, depth: i64) -> SsaBounds {
             let n = (c & (if w32 { 31 } else { 63 })) as! u32;
             if p.lo >= 0 && p.hi < 1 << 30 && n <= 30 && (!w32 || p.hi << n <= 0xFFFFFFFF) { r = SsaBounds { lo: p.lo << n, hi: p.hi << n }; }
         }
-    } else if depth > 0 && s.steps > 0 && (x.op == 0x7C || x.op == 0x6A) {
-        s.steps -= 1;
+    } else if depth > 0 && s.tries > 0 && (x.op == 0x7C || x.op == 0x6A) {
+        s.tries -= 1;
         let y = ssa_sum(ssa_known(s, b, x.a, depth - 1), ssa_known(s, b, x.b, depth - 1));
         if x.op == 0x7C { r = SsaBounds { lo: max(r.lo, y.lo), hi: min(r.hi, y.hi) }; }
         else if y.lo >= 0 && y.hi <= 0xFFFFFFFF { r = y; }
-    } else if depth > 0 && s.steps > 0 && x.op == 0x7D {
-        s.steps -= 1;
+    } else if depth > 0 && s.tries > 0 && x.op == 0x7D {
+        s.tries -= 1;
         let y = ssa_known(s, b, x.b, depth - 1);
         let less = SsaBounds { lo: if y.hi == SSA_HIGHEST { SSA_LOWEST } else { -y.hi }, hi: if y.lo == SSA_LOWEST { SSA_HIGHEST } else { -y.lo } };
         r = ssa_sum(ssa_known(s, b, x.a, depth - 1), less);
-    } else if depth > 0 && s.steps > 0 && x.op == SO_SELECT {
-        s.steps -= 1;
+    } else if depth > 0 && s.tries > 0 && x.op == SO_SELECT {
+        s.tries -= 1;
         let y = ssa_known(s, b, x.a, depth - 1);
         let z = ssa_known(s, b, x.b, depth - 1);
         r = SsaBounds { lo: max(r.lo, min(y.lo, z.lo)), hi: min(r.hi, max(y.hi, z.hi)) };
@@ -149,7 +149,7 @@ recursive fn ssa_known(s: Ssa&, b: i64, v: i64, depth: i64) -> SsaBounds {
 fn ssa_decide_compare(s: Ssa&, b: i64, c: i64) -> i64 {
     let x = s.values[c];
     if x.op < 0x46 || x.op > 0x5A || x.op == 0x50 || !ssa_is_const(s, x.b) { return c; }
-    s.steps = SSA_BOUND_STEPS;
+    s.tries = SSA_BOUND_STEPS;
     let y = ssa_known(s, b, x.a, 4);
     if !ssa_bounded(y) && y.lo < 0 { return c; }
     if x.op < 0x51 && (y.lo < 0 || y.hi > 0x7FFFFFFF) { return c; }
@@ -182,7 +182,7 @@ fn ssa_excludes(x: SsaBounds, op: u16, holds: bool, n: u64) -> bool {
 
 // Whether an address is known to be in the part of memory that is always there.
 fn ssa_low_memory(s: Ssa&, address: i64, reach: i64) -> bool {
-    s.steps = SSA_BOUND_STEPS;
+    s.tries = SSA_BOUND_STEPS;
     let x = ssa_known(s, s.current, address, 4);
     return x.lo >= 0 && x.hi <= max(s.least, MEM64_GUARD_TAIL) as! i64 - reach;
 }
@@ -212,7 +212,7 @@ fn ssa_count_bounds(s: Ssa&, m: const wdec::Module&, header: i64, variable: i64,
         }
         if !s.pred_live[first + k] { continue; }
         let v = ssa_read(s, p, ssa_translate(s, p, header, variable));
-        s.steps = SSA_BOUND_STEPS;
+        s.tries = SSA_BOUND_STEPS;
         let y = ssa_known(s, p, v, 3);
         if y.lo != y.hi || x.lo != SSA_HIGHEST && x.lo != y.lo { exact = false; }
         x = SsaBounds { lo: min(x.lo, y.lo), hi: max(x.hi, y.hi) };
@@ -254,6 +254,7 @@ fn ssa_latch_bound(s: const Ssa&, m: const wdec::Module&, last: i64, header: i64
 fn ssa_round(s: const Ssa&, m: const wdec::Module&, header: i64, variable: i64) -> i64 {
     if s.blocks[header].body_len > 12 { return 0; }
     var step: i64 = 0;
+    var size: i64 = 0;
     for k in 0..s.blocks[header].body_len {
         let b = s.body_pool[s.blocks[header].body + k];
         var ways: i64 = 0;
@@ -261,6 +262,8 @@ fn ssa_round(s: const Ssa&, m: const wdec::Module&, header: i64, variable: i64) 
         if ways != 1 { return 0; }
         var r = s.blocks[b].first;
         while r >= 0 {
+            size += s.ranges[r].to - s.ranges[r].from;
+            if size > 400 { return 0; }
             for ip in s.ranges[r].from..s.ranges[r].to {
                 let x = m.insns[ip];
                 if (x.opcode == 0x21 || x.opcode == 0x22) && x.a as i64 == variable { step += m.insns[ip - 2].u64_val as! i64; }
