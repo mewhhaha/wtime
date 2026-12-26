@@ -435,7 +435,8 @@ These options apply to a direct compile of a standalone Linux x64 executable.
   run several megabytes of code. Resident memory grows, by about 10–35% for
   one large translated program.
 - `--function-map` writes `FILE.map` with one line per Wasm function: its
-  address in hexadecimal and its function index. Look up the index in the
+  address in hexadecimal and its function index. In a library made with
+  `--cdylib`, the addresses count from where it is loaded. Look up the index in the
   module's name section (`goosew --wasm-names`) when reading a sampling
   profile.
 

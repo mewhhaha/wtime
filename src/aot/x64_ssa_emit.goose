@@ -20,6 +20,7 @@ inline fn ssa_is_xmm(l: i64) -> bool { return l >= 16 && l < 32; }
 inline fn ssa_is_memory(l: i64) -> bool { return l >= LOC_SLOT; }
 
 fn ssa_offset(s: const Ssa&, l: i64) -> i32 {
+    if l >= LOC_BACK { return (l - LOC_BACK + s.ra_back) as! i32; }
     return (if l >= LOC_OUT - 65536 { l - LOC_OUT } else { s.ra_home[l - LOC_SLOT] }) as! i32;
 }
 
@@ -669,7 +670,7 @@ inline fn ssa_in_frame(s: const Ssa&, l: i64) -> bool { return l >= LOC_SLOT || 
 // that the function preserves, writes a slot or calls. Only useful when the function can return from one of them.
 fn ssa_find_bare(s: Ssa&, layout: const i64[:]) {
     for b in s.ra_layout { s.blocks[b].bare = false; s.blocks[b].entry = -1; }
-    if s.ra_used & s.pres == 0 && !s.ra_checked && s.ra_out_bytes == 0 && s.ra_frame == 0 || s.extra > 0 { return; }
+    if s.ra_used & s.pres == 0 && !s.ra_checked && s.ra_out_bytes == 0 && s.ra_frame == 0 || s.extra > 0 || ssa_rest(s.results) > 0 { return; }
     s.marks.clear();
     s.marks.resize(s.blocks.len, 0);
     s.work.clear();
@@ -1051,14 +1052,16 @@ fn ssa_find_writes(s: Ssa&, m: const wdec::Module&) {
     }
 }
 
-// Gives every function that can pass everything in registers an entry of that kind.
+const SSA_LIBRARY_RESULTS: i64 = 64; // also the most parameters
+
+// Gives every function that can pass everything in registers and stack words an entry for that.
 fn ssa_prepare(s: Ssa&, a: X64Asm&, m: const wdec::Module&, fast_lbls: const i64[:]) {
     s.labels.clear();
     s.labels.append(fast_lbls);
     for body, i in m.bodies {
         let f = (m.imported_funcs as i64) + i;
         let ty = m.subtypes[m.functions[i]];
-        if !ssa_signature(m, ty, if s.library { 7 } else { 5 }) { s.labels[f] = -1; }
+        if !ssa_signature(m, ty, if s.library { SSA_LIBRARY_RESULTS } else { 5 }) { s.labels[f] = -1; }
         else if s.labels[f] < 0 && (s.library || ty.len2 > 2) { s.labels[f] = x64_new_label(a); }
     }
 }
@@ -1140,20 +1143,36 @@ fn ssa_stack_entry(labels: const i64[:], a: X64Asm&, m: const wdec::Module&, f: 
     let extra = ssa_places(m, ty, places);
     let width = ssa_width(m, ty.start1, ty.len1);
     let results = ssa_width(m, ty.start2, ty.len2);
+    // Room for the results that do not fit into registers, below all places where they go in the end.
+    let rest = ssa_rest(ty.len2);
+    let room = if rest > 0 { rest + results } else { 0 };
     x64_bind(a, stack);
     a.last_push_end = -1;
+    if room > 0 { x64_sub_ri(a, true, RSP, (room * 8) as! i32); }
     for place, k in places {
         if place >= 0 { continue; }
-        let from = ((width - ssa_width(m, ty.start1, k + 1)) * 8 + 8 + (-1 - place) * 8) as! i32;
+        let from = ((width - ssa_width(m, ty.start1, k + 1)) * 8 + 8 + (room - 1 - place) * 8) as! i32;
         if library && ssa_kind(m.val_types[ty.start1 + k]) == 4 { x64_mov_rm(a, false, RAX, RSP, from); x64_push(a, RAX); }
         else { x64_push_m(a, RSP, from); }
     }
     for place, k in places {
-        let from = ((width - ssa_width(m, ty.start1, k + 1)) * 8 + 8 + extra * 8) as! i32;
+        let from = ((width - ssa_width(m, ty.start1, k + 1)) * 8 + 8 + (extra + room) * 8) as! i32;
         if place >= LOC_XMM { x64_movdqu_rm(a, (place - LOC_XMM) as! u8, RSP, from); }
         else if place >= 0 { x64_mov_rm(a, !library || ssa_kind(m.val_types[ty.start1 + k]) != 4, place as! u8, RSP, from); }
     }
     x64_call(a, labels[f]);
+    if rest > 0 {
+        x64_movsd_rm(a, 15, RSP, ((extra + room) * 8) as! i32);
+        for k in 0..rest {
+            x64_movsd_rm(a, 14, RSP, ((extra + k) * 8) as! i32);
+            x64_movsd_mr(a, RSP, ((extra + room + width - SSA_RESULTS.len - k) * 8) as! i32, 14);
+        }
+        x64_lea_disp(a, RSP, RSP, ((extra + room + width - results) * 8) as! i32);
+        for k in 0..SSA_RESULTS.len { x64_mov_mr(a, true, RSP, ((results - k) * 8) as! i32, SSA_RESULTS[k]); }
+        x64_movsd_mr(a, RSP, 0, 15);
+        x64_ret(a);
+        return;
+    }
     if extra > 0 { x64_add_ri(a, true, RSP, (extra * 8) as! i32); }
     // Results take the place of the arguments, below the return address.
     x64_movsd_rm(a, 15, RSP, 0);
@@ -1192,6 +1211,13 @@ fn ssa_register_entry(labels: const i64[:], a: X64Asm&, m: const wdec::Module&, 
         x64_add_ri(a, true, RSP, 16);
     } else {
         var k = ty.len2 - 1;
+        // Below the result on top are the others, the saved registers, the return address and the arguments.
+        while k >= SSA_RESULTS.len {
+            x64_pop(a, RAX);
+            if ssa_kind(m.val_types[ty.start2 + k]) == 4 { x64_mov_rr(a, false, RAX, RAX); }
+            x64_mov_mr(a, true, RSP, ((k + lost.len + 1 + extra + k - SSA_RESULTS.len) * 8) as! i32, RAX);
+            k -= 1;
+        }
         while k >= 0 {
             x64_pop(a, SSA_RESULTS[k]);
             if ssa_kind(m.val_types[ty.start2 + k]) == 4 { x64_mov_rr(a, false, SSA_RESULTS[k], SSA_RESULTS[k]); }

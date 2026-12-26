@@ -251,6 +251,7 @@ root struct Ssa {
     extra: i64 = 0,               // how many of them come on the stack
     ra_out_bytes: i64 = 0,
     ra_frame: i64 = 0,
+    ra_back: i64 = 0,             // offset from RSP of the results that the caller reads from the stack
     ra_checked: bool = false,     // the function looks whether the stack has room
     ra_part: i64 = -1,            // the first block of ra_layout that a call may come before, or -1
     bare: bool = false,           // the block being emitted runs without the frame
@@ -309,8 +310,9 @@ fn ssa_kind(vt: wtype::ValType) -> u8 {
 }
 
 // Whether calls to a function of this type pass everything in registers and stack words. A vector can only be the one result.
+// In a library, results after the first seven are stack words above those of the arguments.
 fn ssa_signature(m: const wdec::Module&, ty: wtype::SubTypeRec, limit: i64) -> bool {
-    if ty.len1 > 32 || ty.len2 > limit { return false; }
+    if ty.len1 > (if limit > 7 { limit } else { 32 }) || ty.len2 > limit { return false; }
     var vectors: i64 = 0;
     for i in 0..ty.len1 {
         let k = ssa_kind(m.val_types[ty.start1 + i]);
@@ -549,73 +551,119 @@ fn ssa_size(s: const Ssa&, m: const wdec::Module&, b: i64, limit: i64) -> i64 {
     return n;
 }
 
-// The constant that a block leaves in a local or stack slot, if it is easy to see.
-fn ssa_left(s: const Ssa&, m: const wdec::Module&, b: i64, local: i64) -> bool, i64 {
+// The size of a small block, where copies of locals are free because they only give values other names.
+fn ssa_small(s: const Ssa&, m: const wdec::Module&, b: i64, limit: i64) -> bool {
+    var n: i64 = 0;
+    var total: i64 = 0;
+    var copied = false;
+    var r = s.blocks[b].first;
+    while r >= 0 {
+        for ip in s.ranges[r].from..s.ranges[r].to {
+            let op = m.insns[ip].opcode;
+            if op == 0x02 || op == 0x0B { continue; }
+            if op == 0x10 || op >= 0x36 && op <= 0x3E || op == 0x24 || op == 0x40 || op >= 0xFC00 { return false; }
+            if op == 0x21 && copied { n -= 1; } else { n += 1; }
+            copied = op == 0x20;
+            total += 1;
+            if n > limit + 1 || total > SSA_COPIES { return false; }
+        }
+        r = s.ranges[r].next;
+    }
+    return n <= limit;
+}
+const SSA_COPIES: i64 = 64;
+
+// The constant that a block leaves in a local or stack slot, if it is easy to see. Only what is before `end` counts, and
+// `depth` more copies from other locals are followed.
+recursive fn ssa_left(s: const Ssa&, m: const wdec::Module&, b: i64, local: i64, end: i64 = -1, depth: i64 = 4) -> bool, i64 {
     var found = false;
     var value: i64 = 0;
     var constant = false;    // whether the last instruction left a constant
     var last: i64 = 0;
+    var source: i64 = -1;    // the local that the last instruction read
+    var from: i64 = -1;      // the local that the wanted one is a copy of, and where in the block that was
+    var at: i64 = 0;
+    var i: i64 = 0;
     var r = s.blocks[b].first;
-    while r >= 0 {
+    while r >= 0 && i != end {
+        // Where nothing moves along, what the last instruction left is not on top of the stack anymore.
+        if r != s.blocks[b].first && s.ranges[r].moved == 0 { constant = false; source = -1; }
         for ip in s.ranges[r].from..s.ranges[r].to {
+            if i == end { break; }
+            i += 1;
             let ins = m.insns[ip];
             let op = ins.opcode;
             if op == 0x02 || op == 0x0B { continue; }
-            if op == 0x41 { constant = true; last = ins.a as i64; continue; }
-            if (op == 0x21 || op == 0x22) && (ins.a as i64) == local { found = constant; value = last; }
-            if op != 0x22 { constant = false; }
+            if op == 0x41 { constant = true; last = ins.a as i64; source = -1; continue; }
+            if (op == 0x21 || op == 0x22) && (ins.a as i64) == local { found = constant; value = last; from = source; at = i - 1; }
+            if op != 0x22 { constant = false; source = -1; }
+            if op == 0x20 { source = ins.a as i64; }
         }
         r = s.ranges[r].next;
     }
     if local < 0 { return constant, last; }
+    if from >= 0 && depth > 0 { let known, x = ssa_left(s, m, b, from, at, depth - 1); return known, x; }
     return found, value;
 }
 
-// Whether the branch at the end of b is decided when it is entered from p.
-fn ssa_decided(s: const Ssa&, m: const wdec::Module&, p: i64, b: i64) -> bool {
+// Whether the branch at the end of b is decided when it is entered from p, and the condition.
+fn ssa_decided(s: const Ssa&, m: const wdec::Module&, p: i64, b: i64) -> bool, bool {
     var known: bool[4] = [false; 4];
     var value: i64[4] = [0; 4];
     var n: i64 = 0;
-    var set_local: i64 = -1;
-    var set_known = false;
-    var set_value: i64 = 0;
+    // The locals that b has set.
+    var locals: i64[SSA_SETS] = [0; SSA_SETS];
+    var set_known: bool[SSA_SETS] = [false; SSA_SETS];
+    var set_value: i64[SSA_SETS] = [0; SSA_SETS];
+    var sets: i64 = 0;
     if s.blocks[b].moved > 0 {
         known[0], value[0] = ssa_left(s, m, p, -1);
         n = 1;
-        if s.blocks[b].moved > 1 { return false; }
+        if s.blocks[b].moved > 1 { return false, false; }
     }
     var r = s.blocks[b].first;
     while r >= 0 {
+        if r != s.blocks[b].first {
+            // Only the values that move along stay on top of the stack. Those below them are not known here.
+            let moved = s.ranges[r].moved;
+            if moved > 1 || moved > n { return false, false; }
+            if moved == 1 { known[0] = known[n - 1]; value[0] = value[n - 1]; }
+            n = moved;
+        }
         for ip in s.ranges[r].from..s.ranges[r].to {
             let ins = m.insns[ip];
             let op = ins.opcode;
             if op == 0x02 || op == 0x0B { continue; }
             if op == 0x20 {
-                if n >= 4 { return false; }
-                if (ins.a as i64) == set_local { known[n] = set_known; value[n] = set_value; }
+                if n >= 4 { return false, false; }
+                var k = sets - 1;
+                while k >= 0 && locals[k] != ins.a as i64 { k -= 1; }
+                if k >= 0 { known[n] = set_known[k]; value[n] = set_value[k]; }
                 else { known[n], value[n] = ssa_left(s, m, p, ins.a as i64); }
                 n += 1;
             } else if op == 0x41 {
-                if n >= 4 { return false; }
+                if n >= 4 { return false, false; }
                 known[n] = true; value[n] = ins.a as i64; n += 1;
             } else if op == 0x21 || op == 0x22 {
-                if n < 1 || set_local >= 0 { return false; }
-                set_local = ins.a as i64; set_known = known[n - 1]; set_value = value[n - 1];
+                if n < 1 || sets == SSA_SETS { return false, false; }
+                locals[sets] = ins.a as i64; set_known[sets] = known[n - 1]; set_value[sets] = value[n - 1];
+                sets += 1;
                 if op == 0x21 { n -= 1; }
             } else if op == 0x45 {
-                if n < 1 { return false; }
+                if n < 1 { return false, false; }
                 value[n - 1] = if value[n - 1] == 0 { 1 } else { 0 };
             } else if op == 0x46 || op == 0x47 {
-                if n < 2 { return false; }
+                if n < 2 { return false, false; }
                 n -= 1;
                 known[n - 1] = known[n - 1] && known[n];
                 value[n - 1] = if (value[n - 1] == value[n]) == (op == 0x46) { 1 } else { 0 };
-            } else { return false; }
+            } else { return false, false; }
         }
         r = s.ranges[r].next;
     }
-    return n >= 1 && known[n - 1];
+    return n >= 1 && known[n - 1], n >= 1 && value[n - 1] != 0;
 }
+const SSA_SETS: i64 = 32;
 
 // Appends the ranges and the terminator of b to p, which ends with a jump to b.
 fn ssa_append(s: Ssa&, p: i64, b: i64) {
@@ -667,6 +715,36 @@ fn ssa_part_jumps(s: Ssa&, m: const wdec::Module&, p: i64) {
     }
 }
 
+const SSA_HOPS: i64 = 4;
+
+// Copies the small blocks after p up to a branch that is decided when it is entered from p, and leads p past that branch.
+// Blocks before it can only give values other names. Without such a branch nothing changes.
+fn ssa_decide(s: Ssa&, m: const wdec::Module&, p: i64) -> bool {
+    let before = s.blocks[p];
+    let count = s.ranges.len;
+    for _ in 0..SSA_HOPS {
+        let b = s.blocks[p].s0;
+        let term = s.blocks[b].term;
+        if b == p || s.blocks[b].loop_start || term != SO_JUMP && term != SO_BRANCH || !ssa_small(s, m, b, if term == SO_JUMP { 0 } else { 8 }) { break; }
+        if term == SO_JUMP { ssa_append(s, p, b); continue; }
+        let decided, holds = ssa_decided(s, m, p, b);
+        if !decided { break; }
+        ssa_append(s, p, b);
+        // The condition stays on the stack, where a value that moves along could be mistaken for it.
+        let next = if holds { s.blocks[p].s0 } else { s.blocks[p].s1 };
+        if s.blocks[next].moved == 0 {
+            s.blocks[p].term = SO_JUMP;
+            s.blocks[p].s0 = next;
+            s.blocks[p].s1 = -1;
+        }
+        return true;
+    }
+    s.ranges.resize(count, SsaRange {});
+    s.blocks[p] = before;
+    if before.last >= 0 { s.ranges[before.last].next = -1; }
+    return false;
+}
+
 fn ssa_thread(s: Ssa&, m: const wdec::Module&) {
     // Blocks that only call a function without parameters and stop are the same everywhere.
     s.trap_calls.clear();
@@ -709,10 +787,9 @@ fn ssa_thread(s: Ssa&, m: const wdec::Module&) {
                 if term == SO_RET { copy = ssa_size(s, m, b, 6) <= 6; }
                 else if term == SO_BRANCH {
                     if s.blocks[b].loop_start { copy = s.rotate && ssa_rotates(s, m, b); }
-                    else { copy = ssa_size(s, m, b, 8) <= 8 && ssa_decided(s, m, p, b); }
                 }
-                if !copy { break; }
-                ssa_append(s, p, b);
+                if copy { ssa_append(s, p, b); }
+                else if !ssa_decide(s, m, p) { break; }
                 if s.rotate { ssa_part_jumps(s, m, p); }
                 changed = true;
             }
