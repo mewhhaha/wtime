@@ -127,6 +127,16 @@ recursive fn ssa_known(s: Ssa&, b: i64, v: i64, depth: i64) -> SsaBounds {
         let y = ssa_sum(ssa_known(s, b, x.a, depth - 1), ssa_known(s, b, x.b, depth - 1));
         if x.op == 0x7C { r = SsaBounds { lo: max(r.lo, y.lo), hi: min(r.hi, y.hi) }; }
         else if y.lo >= 0 && y.hi <= 0xFFFFFFFF { r = y; }
+    } else if depth > 0 && s.steps > 0 && x.op == 0x7D {
+        s.steps -= 1;
+        let y = ssa_known(s, b, x.b, depth - 1);
+        let less = SsaBounds { lo: if y.hi == SSA_HIGHEST { SSA_LOWEST } else { -y.hi }, hi: if y.lo == SSA_LOWEST { SSA_HIGHEST } else { -y.lo } };
+        r = ssa_sum(ssa_known(s, b, x.a, depth - 1), less);
+    } else if depth > 0 && s.steps > 0 && x.op == SO_SELECT {
+        s.steps -= 1;
+        let y = ssa_known(s, b, x.a, depth - 1);
+        let z = ssa_known(s, b, x.b, depth - 1);
+        r = SsaBounds { lo: max(r.lo, min(y.lo, z.lo)), hi: min(r.hi, max(y.hi, z.hi)) };
     } else if x.op == 0x83 || x.op == 0x71 {
         // `and` with a number that is not negative.
         let p = if depth > 0 { ssa_known(s, b, x.b, depth - 1) } else { SsaBounds {} };
@@ -193,6 +203,7 @@ fn ssa_steps_up(m: const wdec::Module&, from: i64, ip: i64) -> bool {
 fn ssa_count_bounds(s: Ssa&, m: const wdec::Module&, header: i64, variable: i64, phi: i64) {
     var x = SsaBounds { lo: SSA_HIGHEST, hi: SSA_LOWEST };
     let first = s.blocks[header].pred;
+    var exact = true;
     for k in 0..s.blocks[header].preds {
         let p = s.pred_pool[first + k];
         if s.blocks[p].rpo >= s.blocks[header].rpo {
@@ -203,9 +214,15 @@ fn ssa_count_bounds(s: Ssa&, m: const wdec::Module&, header: i64, variable: i64,
         let v = ssa_read(s, p, ssa_translate(s, p, header, variable));
         s.steps = SSA_BOUND_STEPS;
         let y = ssa_known(s, p, v, 3);
+        if y.lo != y.hi || x.lo != SSA_HIGHEST && x.lo != y.lo { exact = false; }
         x = SsaBounds { lo: min(x.lo, y.lo), hi: max(x.hi, y.hi) };
     }
     if x.lo < 0 || x.lo > SSA_LARGE { return; }
+    // A counter that always starts at one number is that number plus whole rounds.
+    if exact && x.hi != SSA_HIGHEST && x.hi > x.lo {
+        let step = ssa_round(s, m, header, variable);
+        if step > 1 { x.hi -= (x.hi - x.lo) % step; }
+    }
     s.values[phi].c = s.bounds.len as! i32;
     s.bounds.push(x);
 }
@@ -231,4 +248,25 @@ fn ssa_latch_bound(s: const Ssa&, m: const wdec::Module&, last: i64, header: i64
     let op = m.insns[ip].opcode;
     if v.opcode != 0x20 && v.opcode != 0x22 || v.a as i64 != variable || c.opcode != 0x42 || op < 0x51 || op > 0x5A { return SSA_HIGHEST; }
     return ssa_narrow(SsaBounds {}, op, holds, c.u64_val).hi;
+}
+
+// How much a round of a loop adds to a local, if there is only one way through a short loop. Otherwise 0.
+fn ssa_round(s: const Ssa&, m: const wdec::Module&, header: i64, variable: i64) -> i64 {
+    if s.blocks[header].body_len > 12 { return 0; }
+    var step: i64 = 0;
+    for k in 0..s.blocks[header].body_len {
+        let b = s.body_pool[s.blocks[header].body + k];
+        var ways: i64 = 0;
+        for j in 0..ssa_succ_count(s, b) { if ssa_inside(s, ssa_succ(s, b, j), header) { ways += 1; } }
+        if ways != 1 { return 0; }
+        var r = s.blocks[b].first;
+        while r >= 0 {
+            for ip in s.ranges[r].from..s.ranges[r].to {
+                let x = m.insns[ip];
+                if (x.opcode == 0x21 || x.opcode == 0x22) && x.a as i64 == variable { step += m.insns[ip - 2].u64_val as! i64; }
+            }
+            r = s.ranges[r].next;
+        }
+    }
+    return step;
 }
