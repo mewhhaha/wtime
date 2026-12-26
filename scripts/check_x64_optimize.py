@@ -165,6 +165,8 @@ class Function:
             return f"({kind}.trunc_{saturate}{source}_{rng.choice('su')} {inner(source)})"
         if self.traps and kind == ("i64" if self.wide else "i32") and rng.random() < 0.05:
             return rng.choice(["(memory.size)", f"(memory.grow ({kind}.and {inner(kind)} ({kind}.const 3)))"])
+        if rng.random() < 0.08:
+            return self.swapped(kind, inner(kind))
         if kind == "i32":
             return rng.choice([
                 lambda: f"(i32.wrap_i64 {inner('i64')})", lambda: f"(i32.{rng.choice(['clz', 'ctz', 'popcnt', 'extend8_s', 'extend16_s'])} {inner('i32')})",
@@ -173,6 +175,24 @@ class Function:
             lambda: f"(i64.extend_i32_{rng.choice('us')} {inner('i32')})", lambda: f"(i64.extend_i32_u {inner('i32')})",
             lambda: f"(i64.{rng.choice(['clz', 'ctz', 'popcnt', 'extend8_s', 'extend16_s', 'extend32_s'])} {inner('i64')})",
             lambda: f"(i64x2.extract_lane {rng.randrange(2)} {inner('v128')})"])()
+
+    def swapped(self, kind, x):
+        """The bytes of a number in reverse order, as goosew writes it, or something close to that."""
+        rng = self.rng
+        index = rng.choice([k for k, t in enumerate(self.kinds()) if t == kind])
+        get, near = f"(local.get {index})", lambda c, bits: c ^ 1 << rng.randrange(bits) if rng.random() < 0.06 else c
+        if kind == "i32":
+            parts = [f"(i32.rotl (i32.and {get} (i32.const {near(0x00FF00FF, 32)})) (i32.const {near(24, 5)}))", f"(i32.rotl (i32.and {get} (i32.const {near(0xFF00FF00, 32)})) (i32.const {near(8, 5)}))"]
+            text = f"(i32.or {parts[0]} {parts[1]})"
+        else:
+            for n, mask in ((8, 0x00FF00FF00FF00FF), (16, 0x0000FFFF0000FFFF)):
+                up = f"(i64.shl (i64.and {get} (i64.const {near(mask, 64)})) (i64.const {near(n, 6)}))"
+                down = f"(i64.and (i64.shr_u {get} (i64.const {near(n, 6)})) (i64.const {near(mask, 64)}))"
+                get = f"(i64.or {up} {down})"
+            text = f"(i64.rotl {get} (i64.const {near(32, 6)}))"
+        if index >= len(self.kinds()) - 2:  # these count loops
+            return text
+        return f"(block (result {kind}) (local.set {index} {x}) {text})"
 
     def condition(self, depth):
         rng = self.rng
@@ -213,13 +233,13 @@ class Function:
             kind = rng.choice(["i32", "i64"])
             return f"(global.set ${kind} {self.value(kind, 2)})"
         if roll < 0.64:
-            size = rng.choice([0, 1, 3, 4, 8, 12, 15, 16, 17, 24, 31, 32, 40, 63, 64, 65, 200])
+            size = rng.choice([0, 1, 3, 4, 8, 12, 15, 16, 17, 24, 31, 32, 40, 63, 64, 65, 72, 96, 127, 128, 129, 200])
             target, source = self.address(1)[0], self.address(1)[0]
             kind = "i64" if self.wide else "i32"
             length = f"({kind}.const {size})" if rng.random() < 0.8 else f"({kind}.and {self.value(kind, 1)} ({kind}.const 127))"
             if self.traps and rng.random() < 0.1:
                 length = f"({kind}.const 5000)"
-            return rng.choice([f"(memory.copy {target} {source} {length})", f"(memory.fill {target} {self.value('i32', 1)} {length})"])
+            return rng.choice([f"(memory.copy {target} {source} {length})", f"(memory.fill {target} {self.value('i32', 1)} {length})", f"(memory.fill {target} (i32.const {rng.choice([0, 0, 256])}) {length})"])
         if roll < 0.72 and self.earlier and self.calls < 3 and (not loop or any(callee.leaf() for callee in self.earlier)):
             self.calls += 1
             callee = rng.choice([callee for callee in self.earlier if not loop or callee.leaf()])
@@ -239,6 +259,9 @@ class Function:
             return f"(if {self.condition(2)} (then {self.leave()}))"
         self.labels += 1
         label = f"l{self.labels}"
+        if roll < 0.84 and self.loops < 2 and not loop:
+            self.loops += 1
+            return self.counting(label, labels)
         if roll < 0.87 and self.loops < 2 and not loop:
             self.loops += 1
             counter, count = len(self.kinds()) - 1, rng.choice([1, 2, 5, 9])
@@ -251,6 +274,55 @@ class Function:
             return f"(block ${label} {self.body(labels + [label], loop)})"
         other = f"(else {self.body(labels, loop)})" if rng.random() < 0.6 else ""
         return f"(if {self.condition(2)} (then {self.body(labels, loop)}) {other})"
+
+    def counting(self, label, labels):
+        """A loop that counts with constants, and tests and addresses that depend on the counter."""
+        rng = self.rng
+        counter = len(self.kinds()) - 1
+        start, step = rng.choice([0, 0, 1, 3, 16, -3, 100]), rng.choice([1, 1, 1, 2, 3, 4, 16, 17])
+        limit = start + step * rng.choice([1, 2, 4, 8, 20]) + rng.choice([0, 0, 0, 1, -1])
+        near = lambda: rng.choice([start, limit]) + rng.choice([-step, -1, 0, 0, 1, step]) + rng.choice([0, 0, -3, 5])
+        get, spot = f"(local.get {counter})", rng.choice([4096, 65536 - 8 * limit, 0] if self.traps else [4096])
+
+        # An address that is often used first by itself, and then with what the loop adds to it.
+        fixed, before = f"(i64.const {spot})", ""
+        locals64 = [k for k, t in enumerate(self.kinds()[:-2]) if t == "i64"]
+        if locals64 and rng.random() < 0.6:
+            index = rng.choice(locals64)
+            fixed = f"(local.get {index})"
+            before = f"(local.set {index} (i64.add (i64.const {spot}) (i64.and {self.value('i64', 1)} (i64.const {rng.choice([24, 56])}))))"
+            if rng.random() < 0.8:
+                before += f" (global.set $i64 (i64.load {fixed if self.wide else f'(i32.wrap_i64 {fixed})'}))"
+
+        def number():
+            shift, by = rng.choice([0, 0, 1, 2]), rng.choice([0, 0, -1, -3, 1, 5, 64, 1 << 40])
+            text = rng.choice([get, get, f"(i64.shl {get} (i64.const {shift}))", f"(i64.and {self.value('i64', 1)} (i64.const {rng.choice([7, 15, 255])}))",
+                               f"(i64.shr_u {get} (i64.const {shift}))", f"(i64.extend_i32_u (i32.add (i32.wrap_i64 {get}) (i32.const {by % 2**32})))"])
+            return rng.choice([f"(i64.add {text} (i64.const {by}))", f"(i64.sub (i64.const {near()}) {text})", text, f"(i64.sub {text} (i64.const {by}))"])
+
+        def probe():
+            if rng.random() < 0.5:
+                kind = rng.choice(["i64", "i64", "i32"])
+                x, c = number(), near() if rng.random() < 0.8 else rng.choice([-1, -(1 << 63), (1 << 63) - 1, 0])
+                x, c = (x, c) if kind == "i64" else (f"(i32.wrap_i64 {x})", c % 2**32)
+                then = rng.choice([f"(br ${label}o)", self.statement(labels, True)]) if rng.random() < 0.3 else f"(global.set $i64 (i64.add (global.get $i64) (i64.const {rng.randrange(99)})))"
+                return f"(if ({kind}.{rng.choice(COMPARE)} {x} ({kind}.const {c})) (then {then}) (else (global.set $i64 (i64.rotl (global.get $i64) (i64.const 1)))))"
+            by, shift = rng.choice([0, 0, -1, -3, 1, 5]), rng.choice([0, 2, 3])
+            base = rng.choice([fixed, fixed, f"(i64.add (i64.const {spot}) (i64.and {self.value('i64', 1)} (i64.const 56)))"])
+            address = f"(i64.add {base} (i64.shl (i64.add {get} (i64.const {by})) (i64.const {shift})))"
+            if not self.wide:
+                address = f"(i32.wrap_i64 {address})"
+            return rng.choice([f"(i64.store offset={rng.choice([0, 0, 8])} {address} (global.get $i64))", f"(global.set $i64 (i64.xor (global.get $i64) (i64.load {address})))"])
+
+        body = "\n".join(rng.choice([probe, probe, probe, lambda: self.statement(labels + [label + "o"], True)])() for _ in range(rng.randint(1, 5)))
+        up = f"(local.set {counter} (i64.add {get} (i64.const {step})))"
+        below = rng.choice(["lt_s", "lt_s", "le_s"])
+        first = f"(memory.fill ({'i64' if self.wide else 'i32'}.const {spot}) (i32.const 0) ({'i64' if self.wide else 'i32'}.const {rng.choice([64, 200])}))" if rng.random() < 0.3 and spot == 4096 else ""
+        first += before
+        if rng.random() < 0.6:
+            over = "ge_s" if below == "lt_s" else "gt_s"
+            return f"{first} (local.set {counter} (i64.const {start})) (block ${label}o (loop ${label} (br_if ${label}o (i64.{over} {get} (i64.const {limit}))) {body} {up} (br ${label})))"
+        return f"{first} (local.set {counter} (i64.const {start})) (block ${label}o (loop ${label} {body} {up} (br_if ${label} (i64.{below} {get} (i64.const {limit})))))"
 
     def update(self):
         """Changes a number in memory."""
