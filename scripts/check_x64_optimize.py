@@ -99,6 +99,8 @@ class Function:
         roll = rng.random()
         if kind in ("i32", "i64") and rng.random() < 0.05:
             return self.summed(kind, depth - 1)
+        if kind in ("i32", "i64") and rng.random() < 0.05:
+            return self.masked(kind, depth - 1)
         if rng.random() < 0.1:
             return f"(select {self.value(kind, depth - 1)} {self.value(kind, depth - 1)} {self.condition(depth)})"
         if rng.random() < 0.06:
@@ -188,6 +190,24 @@ class Function:
             at = rng.randrange(len(parts) - 1) if rng.random() < 0.3 else 0
             parts[at:at + 2] = [f"({kind}.{op} {parts[at]} {parts[at + 1]})"]
         return parts[0]
+
+    def masked(self, kind, depth):
+        """One of two numbers by a mask of only zeros or only ones, the borrows between parts of long numbers, or close to that."""
+        rng, bits = self.rng, 32 if kind == "i32" else 64
+        x, y, z = (self.value(kind, depth if rng.random() < 0.3 else 0) for _ in range(3))
+        near = lambda c, other: other if rng.random() < 0.06 else c
+        top = f"({kind}.shr_u {z} ({kind}.const {near(bits - 1, bits - 2)}))"
+        if rng.random() < 0.4:
+            term = [y, top] if rng.random() < 0.6 else [top, y]
+            return f"({kind}.{rng.choice(['sub', 'sub', 'add'])} {' '.join(term)})"
+        test = f"({kind}.{rng.choice(['eq', 'lt_u', 'lt_s'])} {z} {y})"
+        bit = rng.choice([top, top, f"({kind}.and {z} ({kind}.const {near(1, 2)}))", test if bits == 32 else f"(i64.extend_i32_u {test})", z])
+        mask = f"({kind}.sub ({kind}.const {near(0, 1)}) {bit})"
+        other = f"({kind}.xor {mask} ({kind}.const {near(-1, -2)}))"
+        parts = []
+        for v, m in ((x, mask), (y, other)) if rng.random() < 0.5 else ((x, other), (y, mask)):
+            parts.append(f"({kind}.and {' '.join([v, m] if rng.random() < 0.5 else [m, v])})")
+        return f"({kind}.{rng.choice(['or', 'or', 'xor', 'add'])} {' '.join(parts)})"
 
     def swapped(self, kind, x):
         """The bytes of a number in reverse order, as goosew writes it, or something close to that."""
