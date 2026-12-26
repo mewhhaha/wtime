@@ -216,6 +216,8 @@ root struct X64VState {
     cmp_kill_log: i64[>..] = [],
     bound_val: u64[>..] = [],
     bound_active: u32[>..] = [],
+    active_seen: i64[>..] = [], // per local, the last walk of an active list that met it
+    active_walk: i64 = 0,
     bound_alias: i32[>..] = [],
     bound_alias_list: u32[>..] = [],
     bound_log_idx: u32[>..] = [],
@@ -1454,6 +1456,15 @@ fn vs_bound_add(vs: X64VState&, dst: u32, src: u32, add_c: u64) {
     }
 }
 
+// Locals with facts are in the active lists, at times more than once and with some that lost theirs. A walk keeps
+// one entry for each that still has its fact: in a large function walking all of them at every loop took a quarter
+// of the time.
+fn vs_active_walk(vs: X64VState&) -> i64 {
+    if vs.active_seen.len < vs.bound_val.len { vs.active_seen.resize(vs.bound_val.len, 0); }
+    vs.active_walk += 1;
+    return vs.active_walk;
+}
+
 fn vs_enter_block(vs: X64VState&, is_loop: bool, loop_ip: i64 = -1) {
     vs.checked_inline_reserve = 0;
     if vs.in_hr || vs.no_bounds {
@@ -1491,31 +1502,55 @@ fn vs_enter_block(vs: X64VState&, is_loop: bool, loop_ip: i64 = -1) {
             }
         }
         if vs.bound_nonzero > 0 {
-            for idx in vs.bound_active {
-                if vs.bound_val[idx] == 0 { continue; }
+            var kept: i64 = 0;
+            let walk = vs_active_walk(vs);
+            for k in 0..vs.bound_active.len {
+                let idx = vs.bound_active[k];
+                if vs.bound_val[idx] == 0 || vs.active_seen[idx] == walk { continue; }
+                vs.active_seen[idx] = walk;
                 let sd = vs.single_def_ip[idx];
                 if sd < 0 || (loop_ip >= 0 && sd >= loop_ip) || (loop_ip < 0 && sd != 0) {
                     vs_bound_set_val(vs, idx, 0);
+                } else {
+                    vs.bound_active[kept] = idx;
+                    kept += 1;
                 }
             }
+            vs.bound_active.resize(kept, 0);
         }
         if vs.min_len_nonzero > 0 {
-            for idx in vs.min_len_active {
-                if vs.min_len[idx] == 0 { continue; }
+            var kept: i64 = 0;
+            let walk = vs_active_walk(vs);
+            for k in 0..vs.min_len_active.len {
+                let idx = vs.min_len_active[k];
+                if vs.min_len[idx] == 0 || vs.active_seen[idx] == walk { continue; }
+                vs.active_seen[idx] = walk;
                 let sd = vs.single_def_ip[idx];
                 if sd < 0 || (loop_ip >= 0 && sd >= loop_ip) || (loop_ip < 0 && sd != 0) {
                     vs_min_len_set(vs, idx, 0);
+                } else {
+                    vs.min_len_active[kept] = idx;
+                    kept += 1;
                 }
             }
+            vs.min_len_active.resize(kept, 0);
         }
         if vs.gslack_nonzero > 0 {
-            for idx in vs.gslack_active {
-                if vs.gslack[idx] < 0 { continue; }
+            var kept: i64 = 0;
+            let walk = vs_active_walk(vs);
+            for k in 0..vs.gslack_active.len {
+                let idx = vs.gslack_active[k];
+                if vs.gslack[idx] < 0 || vs.active_seen[idx] == walk { continue; }
+                vs.active_seen[idx] = walk;
                 let sd = vs.single_def_ip[idx];
                 if sd < 0 || (loop_ip >= 0 && sd >= loop_ip) || (loop_ip < 0 && sd != 0) {
                     vs_gslack_set(vs, idx, -1);
+                } else {
+                    vs.gslack_active[kept] = idx;
+                    kept += 1;
                 }
             }
+            vs.gslack_active.resize(kept, 0);
         }
         let bn = vs.boff_base.len;
         for bi in 0..bn {
@@ -1568,7 +1603,7 @@ fn vs_on_else(vs: X64VState&, blk: const X64Block& = X64Block {}) {
         let idx = vs.bound_log_idx.pop();
         let old = vs.bound_log_old.pop();
         if vs.bound_val[idx] != 0 && old == 0 { vs.bound_nonzero -= 1; }
-        else if vs.bound_val[idx] == 0 && old != 0 { vs.bound_nonzero += 1; }
+        else if vs.bound_val[idx] == 0 && old != 0 { vs.bound_nonzero += 1; vs.bound_active.push(idx); }
         vs.bound_val[idx] = old;
     }
     let gmark = mk.gslack as i64;
@@ -1576,7 +1611,7 @@ fn vs_on_else(vs: X64VState&, blk: const X64Block& = X64Block {}) {
         let idx = vs.gslack_log_idx.pop();
         let old = vs.gslack_log_old.pop();
         if vs.gslack[idx] >= 0 && old < 0 { vs.gslack_nonzero -= 1; }
-        else if vs.gslack[idx] < 0 && old >= 0 { vs.gslack_nonzero += 1; }
+        else if vs.gslack[idx] < 0 && old >= 0 { vs.gslack_nonzero += 1; vs.gslack_active.push(idx); }
         vs.gslack[idx] = old;
     }
     let bm = mk.boff as i64;
@@ -1590,7 +1625,7 @@ fn vs_on_else(vs: X64VState&, blk: const X64Block& = X64Block {}) {
         let idx = vs.min_len_log_idx.pop();
         let old = vs.min_len_log_old.pop();
         if vs.min_len[idx] != 0 && old == 0 { vs.min_len_nonzero -= 1; }
-        else if vs.min_len[idx] == 0 && old != 0 { vs.min_len_nonzero += 1; }
+        else if vs.min_len[idx] == 0 && old != 0 { vs.min_len_nonzero += 1; vs.min_len_active.push(idx); }
         vs.min_len[idx] = old;
     }
     let cm = mk.cmp as i64;
@@ -1660,7 +1695,7 @@ fn vs_on_end(vs: X64VState&) {
         let idx = vs.bound_log_idx.pop();
         let old = vs.bound_log_old.pop();
         if vs.bound_val[idx] != 0 && old == 0 { vs.bound_nonzero -= 1; }
-        else if vs.bound_val[idx] == 0 && old != 0 { vs.bound_nonzero += 1; }
+        else if vs.bound_val[idx] == 0 && old != 0 { vs.bound_nonzero += 1; vs.bound_active.push(idx); }
         vs.bound_val[idx] = old;
     }
     let gmark = mk.gslack as i64;
@@ -1668,7 +1703,7 @@ fn vs_on_end(vs: X64VState&) {
         let idx = vs.gslack_log_idx.pop();
         let old = vs.gslack_log_old.pop();
         if vs.gslack[idx] >= 0 && old < 0 { vs.gslack_nonzero -= 1; }
-        else if vs.gslack[idx] < 0 && old >= 0 { vs.gslack_nonzero += 1; }
+        else if vs.gslack[idx] < 0 && old >= 0 { vs.gslack_nonzero += 1; vs.gslack_active.push(idx); }
         vs.gslack[idx] = old;
     }
     let bm = mk.boff as i64;
@@ -1682,7 +1717,7 @@ fn vs_on_end(vs: X64VState&) {
         let idx = vs.min_len_log_idx.pop();
         let old = vs.min_len_log_old.pop();
         if vs.min_len[idx] != 0 && old == 0 { vs.min_len_nonzero -= 1; }
-        else if vs.min_len[idx] == 0 && old != 0 { vs.min_len_nonzero += 1; }
+        else if vs.min_len[idx] == 0 && old != 0 { vs.min_len_nonzero += 1; vs.min_len_active.push(idx); }
         vs.min_len[idx] = old;
     }
     let cm = mk.cmp as i64;
@@ -1748,7 +1783,7 @@ fn vs_on_sc_merge(vs: X64VState&) {
         let idx = vs.bound_log_idx.pop();
         let old = vs.bound_log_old.pop();
         if vs.bound_val[idx] != 0 && old == 0 { vs.bound_nonzero -= 1; }
-        else if vs.bound_val[idx] == 0 && old != 0 { vs.bound_nonzero += 1; }
+        else if vs.bound_val[idx] == 0 && old != 0 { vs.bound_nonzero += 1; vs.bound_active.push(idx); }
         vs.bound_val[idx] = old;
     }
     let gmark = mk.gslack as i64;
@@ -1756,7 +1791,7 @@ fn vs_on_sc_merge(vs: X64VState&) {
         let idx = vs.gslack_log_idx.pop();
         let old = vs.gslack_log_old.pop();
         if vs.gslack[idx] >= 0 && old < 0 { vs.gslack_nonzero -= 1; }
-        else if vs.gslack[idx] < 0 && old >= 0 { vs.gslack_nonzero += 1; }
+        else if vs.gslack[idx] < 0 && old >= 0 { vs.gslack_nonzero += 1; vs.gslack_active.push(idx); }
         vs.gslack[idx] = old;
     }
     let bm = mk.boff as i64;
@@ -1770,7 +1805,7 @@ fn vs_on_sc_merge(vs: X64VState&) {
         let idx = vs.min_len_log_idx.pop();
         let old = vs.min_len_log_old.pop();
         if vs.min_len[idx] != 0 && old == 0 { vs.min_len_nonzero -= 1; }
-        else if vs.min_len[idx] == 0 && old != 0 { vs.min_len_nonzero += 1; }
+        else if vs.min_len[idx] == 0 && old != 0 { vs.min_len_nonzero += 1; vs.min_len_active.push(idx); }
         vs.min_len[idx] = old;
     }
     let cm = mk.cmp as i64;
