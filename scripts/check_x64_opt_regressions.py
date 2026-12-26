@@ -3810,20 +3810,100 @@ def check_library_results(aot: str, conf: str, tmp: Path) -> None:
         for flags in (["--guard-pages"], ["--guard-pages", "--whole-program"], ["--guard-pages", "--target-cpu", "x86-64-v2"], []):
             so = tmp / f"library-results-{seed}-{len(flags)}.so"
             run([aot, str(wasm), "--backend", "x64", "--cdylib", *flags, "-o", str(so)])
-            lib = ctypes.CDLL(str(so))
-            pointer, byte, word = ctypes.c_void_p, ctypes.c_uint8, ctypes.c_uint64
-            lib.wtime_aot_new.argtypes = [pointer, pointer, word, ctypes.POINTER(byte)]
-            lib.wtime_aot_new.restype = pointer
-            lib.wtime_aot_call_export.argtypes = [pointer, ctypes.c_char_p, ctypes.c_size_t, word,
-                                                  ctypes.POINTER(word), ctypes.POINTER(byte)]
-            lib.wtime_aot_drop.argtypes = [pointer]
-            trap, answer = byte(0), word(0)
-            inst = lib.wtime_aot_new(None, None, 0, ctypes.byref(trap))
-            assert inst, (seed, flags, trap.value)
-            for value in (0, 1):
-                status = lib.wtime_aot_call_export(inst, b"run", 3, value, ctypes.byref(answer), ctypes.byref(trap))
-                assert (status, answer.value) == (0, 42), (seed, flags, value, status, trap.value)
-            lib.wtime_aot_drop(inst)
+            assert run_library(so, (0, 1)) == [42, 42], (seed, flags)
+
+
+def known_branches_module(seed: int) -> str:
+    """Functions that keep small constants in locals, copy them around and branch on them, out of blocks that also give
+    values. Much of what they ask is known on some of the ways there."""
+    rng = random.Random(seed)
+    places = 7
+
+    def value(depth: int, exits: list[bool]) -> str:
+        kind = rng.randrange(8 if depth > 0 else 5)
+        if kind < 2:
+            return f"(i32.const {rng.randrange(3)})"
+        if kind < 5:
+            return f"(local.get {rng.randrange(places)})"
+        if kind == 5:
+            return f"(i32.add {value(depth - 1, exits)} (local.get {rng.randrange(places)}))"
+        inner = exits + [True]
+        return f"(block (result i32) {body(depth - 1, inner)} {value(depth - 1, inner)})"
+
+    def test() -> str:
+        one = f"(local.get {rng.randrange(places)})"
+        return rng.choice((one, f"(i32.eqz {one})", f"(i32.eq {one} (i32.const {rng.randrange(3)}))",
+                           f"(i32.ne {one} (i32.const {rng.randrange(3)}))"))
+
+    def leave(depth: int, exits: list[bool]) -> str:
+        to = rng.randrange(len(exits))
+        given = value(0, exits) if exits[-1 - to] else ""
+        if rng.random() < 0.4:
+            return f"(br {to} {given})" if given else f"(br {to})"
+        return f"(drop (br_if {to} {given} {test()}))" if given else f"(br_if {to} {test()})"
+
+    def body(depth: int, exits: list[bool]) -> str:
+        parts = []
+        for _ in range(rng.randrange(1, 5)):
+            kind = rng.randrange(10)
+            if kind < 5:
+                parts.append(f"(local.set {rng.randrange(places)} {value(depth if kind == 0 else 0, exits)})")
+            elif kind < 7 and exits:
+                parts.append(leave(depth, exits))
+            elif kind < 9 and depth > 0:
+                parts.append(f"(block {body(depth - 1, exits + [False])})")
+            elif depth > 0:
+                other = f"(else {body(depth - 1, exits + [False])})" if rng.random() < 0.5 else ""
+                parts.append(f"(if {test()} (then {body(depth - 1, exits + [False])}) {other})")
+        return " ".join(parts)
+
+    funcs = []
+    for f in range(40):
+        total = "(local.get 0)"
+        for k in range(1, places):
+            total = f"(i32.add (i32.mul {total} (i32.const 31)) (local.get {k}))"
+        funcs.append(f"""(func $f{f} (param i32 i32) (result i32) (local {"i32 " * (places - 2)} i32)
+            (local.set {places} (i32.const 3))
+            (loop {body(4, [])} (br_if 0 (local.tee {places} (i32.sub (local.get {places}) (i32.const 1)))))
+            {total})""")
+    total = "(i32.const 0)"
+    for f in range(40):
+        for k in range(3):
+            total = f"(i32.xor (i32.mul {total} (i32.const 16777619)) (call $f{f} (local.get 0) (i32.const {k})))"
+    return f"""(module (memory 1) {" ".join(funcs)} (func (export "run") (param i32) (result i32) {total}))"""
+
+
+def check_known_branches(aot: str, conf: str, tmp: Path, seeds: range = range(6)) -> None:
+    # Both generators give the same, also where the optimizing one leads a jump past branches that it knows.
+    for seed in seeds:
+        wasm = encode(conf, tmp, "known-branches", known_branches_module(seed))
+        answers = []
+        for flags in (["--guard-pages"], ["--guard-pages", "--whole-program"], ["--guard-pages", "--baseline"]):
+            so = tmp / f"known-branches-{seed}-{'-'.join(flags)}.so"
+            run([aot, str(wasm), "--backend", "x64", "--cdylib", *flags, "-o", str(so)])
+            answers.append(run_library(so, range(4)))
+        assert answers[0] == answers[1] == answers[2], (seed, answers)
+
+
+def run_library(so: Path, values) -> list[int]:
+    """What the export `run` of a library gives for each value."""
+    lib = ctypes.CDLL(str(so))
+    pointer, byte, word = ctypes.c_void_p, ctypes.c_uint8, ctypes.c_uint64
+    lib.wtime_aot_new.argtypes = [pointer, pointer, word, ctypes.POINTER(byte)]
+    lib.wtime_aot_new.restype = pointer
+    lib.wtime_aot_call_export.argtypes = [pointer, ctypes.c_char_p, ctypes.c_size_t, word,
+                                          ctypes.POINTER(word), ctypes.POINTER(byte)]
+    lib.wtime_aot_drop.argtypes = [pointer]
+    trap, answer = byte(0), word(0)
+    inst = lib.wtime_aot_new(None, None, 0, ctypes.byref(trap))
+    assert inst, (so, trap.value)
+    answers = []
+    for value in values:
+        status = lib.wtime_aot_call_export(inst, b"run", 3, value, ctypes.byref(answer), ctypes.byref(trap))
+        assert status == 0, (so, value, trap.value)
+        answers.append(answer.value & 0xFFFFFFFF)
+    lib.wtime_aot_drop(inst)
+    return answers
 
 
 def main() -> int:
@@ -3859,6 +3939,7 @@ def main() -> int:
         check_entries_start_aligned(aot, conf, tmp)
         check_dropped_vector_width(aot, conf, wgoose, tmp)
         check_library_results(aot, conf, tmp)
+        check_known_branches(aot, conf, tmp)
         check_simd_constants(aot, conf, tmp)
         check_simd_trunc_sat(aot, conf, tmp)
         check_scalar_fp_and_sse2_fill(aot, conf, tmp)

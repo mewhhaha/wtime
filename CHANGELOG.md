@@ -11,6 +11,11 @@ All notable changes to `wtime` are documented in this file.
   registers are on the stack. A TypeScript compiler written in Squid, where
   1,652 of 8,599 functions have 8 to 16 results, takes 11.7 seconds instead of
   14 for a project of 190,000 lines.
+- The optimizing compiler for x64 leads a jump past a branch whose condition is
+  known there, also when the constant went through several locals and there are
+  only copies of locals in between. This is what a compiler writes for a value
+  that is made as one case of a sum and then taken apart. The TypeScript compiler
+  is another 10% faster with it, and its code 2.5% smaller.
 - `--function-map` also works with `--cdylib --backend x64`.
 - `--native-stack-mib N` also works with `--cdylib --backend x64`, up to 1024.
   The stack of a library was always 8 MiB, too little for a program with deep
