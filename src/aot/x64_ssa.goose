@@ -71,6 +71,7 @@ struct SsaValue {
     scale: u8 = 0,
     live: bool = false,
     folded: bool = false,  // computed as part of its only user
+    rough: bool = false,   // a comparison that is only right in its lowest byte
     a: i32 = -1,
     b: i32 = -1,
     c: i32 = -1,
@@ -1785,6 +1786,12 @@ fn ssa_store(s: Ssa&, op: u16, at: SsaAddress, x: i64) {
     var value = x;
     let size = ssa_store_size(op);
     if s.values[value].ty == ST_INT && size < 8 { value = ssa_low(s, value); }
+    // The store takes only the lower bits, so a mask that keeps them does nothing.
+    while (op == 0x3A || op == 0x3B || op >= 0x3C && op <= 0x3E) && (s.values[value].op == 0x71 || s.values[value].op == 0x83) && ssa_is_const(s, s.values[value].b) {
+        let all = ((1 as u64) << (size * 8) as! u32) - 1;
+        if s.values[s.values[value].b].imm & all != all { break; }
+        value = ssa_low(s, s.values[value].a);
+    }
     let _ = ssa_add_value(s, SsaValue { op: op, scale: at.scale, a: at.index as! i32, b: at.disp as! i32, c: value as! i32, .. });
     ssa_forget(s, at, size);
     let load: u16 = if op == 0x36 { 0x28 } else if op == 0x37 { 0x29 } else if op == 0x38 { 0x2A } else if op == 0x39 { 0x2B } else if op == 0xFD0B { 0xFD00 } else { 0 };

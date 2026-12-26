@@ -10,8 +10,10 @@ import aot.x64_crc32;
 // Check an index range once instead of on every step. For an innermost loop
 //     loop  i >= n  br_if out   body   i += step   br 0  end
 // whose body is straight-line code, put a copy in front of it:
-//     if <every index that i can produce below n passes its checks>
-//         loop  body without those checks   i += step   i < n  br_if 0  end
+//     if <there are more than a few rounds>
+//         if <every index that i can produce below n passes its checks>
+//             loop  body without those checks   i += step   i < n  br_if 0  end
+//         end
 //     end
 // The original loop follows unchanged. After the copy ran it leaves at once,
 // and when the test fails it does all the work and traps where it always did.
@@ -22,6 +24,7 @@ import aot.x64_crc32;
 const RANGE_TERMS: i64 = 4;
 // Values share their parts, so a walk over them could visit one part many times.
 const RANGE_VISITS: i64 = 64;
+const RANGE_ROUNDS: u64 = 8;
 const RANGE_POINTER: i64 = 100; // edit slots from here on are pointers, below are hoisted values
 struct RangeSum { count: i64 = 0, terms: i64[4] = [-1, -1, -1, -1], scales: u64[4] = [0, 0, 0, 0], step: u64 = 0, add: u64 = 0 }
 struct RangePart { value: i64 = -1, scale: u64 = 0 }
@@ -293,6 +296,12 @@ fn range_emit(m: const wdec::Module&, ip: i64, p: const RangePlan&, base: i64, l
     var seen: bool[>..] = [];
     seen.resize(locals, false);
     var first = true;
+    // A few rounds take less time than the test does.
+    let gate = bound.opcode == 0x20;
+    if gate {
+        out.push(range_get(p.counter)); out.push(range_const(p.step * RANGE_ROUNDS)); out.push(range_op(0x7C));
+        out.push(bound); out.push(range_op(0x53)); out.push(range_block(0x04));
+    }
     out.push(range_get(p.counter)); out.push(bound); out.push(range_op(0x54)); // from zero on
     range_emit_and(out, first);
     if bound.opcode == 0x20 {
@@ -340,6 +349,7 @@ fn range_emit(m: const wdec::Module&, ip: i64, p: const RangePlan&, base: i64, l
     out.push(again);
     out.push(range_op(0x0B));
     out.push(range_op(0x0B));
+    if gate { out.push(range_op(0x0B)); }
 }
 
 fn x64_range_body(m: wdec::Module&, bi: i64, t: FoldState&, out: wdec::Instruction[>..]&) -> bool {
@@ -375,7 +385,7 @@ fn x64_range_body(m: wdec::Module&, bi: i64, t: FoldState&, out: wdec::Instructi
     for k in kinds { m.local_types.push(k); }
     m.bodies[bi].locals_start = first;
     m.bodies[bi].locals_len = body.locals_len + kinds.len;
-    m.bodies[bi].maximum_nesting += 2;
+    m.bodies[bi].maximum_nesting += 3;
     m.bodies[bi].stack_peak += 4;
     m.bodies[bi].insns_start = m.insns.len;
     m.bodies[bi].insns_len = out.len;
