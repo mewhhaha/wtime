@@ -271,6 +271,32 @@ descriptor, and publishes completed native images by renaming a temporary
 file in the destination directory. CPU selection for `--target-cpu native`
 uses CPUID and OS vector state. These operations are private to the host.
 
+The Linux x64 compiler reserves **1 TiB of virtual address space** at startup
+(16,777,216 Wasm pages of 64 KiB, both initial and maximum). This is the
+compiler's own memory, independent of the output backend and guest stack size.
+Its instruction budget is 40 million. The CLI and other compiler packages
+retain the 10 million default. The bootstrap uses a 64 GiB maximum.
+
+The sparse mapping consumes physical memory as pages are touched. A process
+needs room for a contiguous mapping plus guards, code, stacks and other
+mappings. A [virtual memory limit](https://man7.org/linux/man-pages/man2/getrlimit.2.html)
+of exactly 1 TiB is already too small. Linux [strict overcommit](https://docs.kernel.org/mm/overcommit-accounting.html)
+ignores `MAP_NORESERVE` and can refuse the writable mapping even with no
+address-space limit. Either failure can surface as `Trap: out of bounds`
+before the compiler reads the input. Check `ulimit -v` and
+`cat /proc/sys/vm/overcommit_memory` on the build host. Reducing `--jobs`
+does not reduce the initial reservation.
+
+To compare startup with and without a 512 GiB address-space cap on Linux,
+run the following after building. The second command should fail before
+reading the same small input. The cap applies only to that child process.
+
+```sh
+input=tests/fixtures/aot/heapsort_i32.wasm
+build/wtime-aot "$input" --backend x64 --cdylib -o build/heap.so
+prlimit --as=549755813888 -- build/wtime-aot "$input" --backend x64 --cdylib -o build/heap-limited.so
+```
+
 ### AOT options and entry points
 
 `wtime-aot MODULE -o FILE` emits an executable for the selected Linux build architecture, or for macOS when it runs on Apple silicon. Supply a start section or an exported `_start`. Use `--backend x64`, `--backend aarch64` or `--backend aarch64-macos` for an explicit target. Add `--cdylib` for [ABI 8](wtime-aot/x64-abi.md) library output. `--backend c` requires `--cdylib` and writes a source directory. Use `build` and `--cache` to compile and reuse the library.

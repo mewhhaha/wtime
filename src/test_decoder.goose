@@ -108,7 +108,26 @@ fn immediates() {
         && wdec::cast_target(br) == wtype::heap_defined(257), "indexed cast types and branch label");
 }
 
+// Charge the preceding instructions without allocating their records.
+// The last end fits exactly. The next one must be counted but not stored.
+fn instruction_boundary(limits: wtype::ResourceLimits, expected: i64) {
+    var m = wdec::Module {};
+    m.budget.instructions = expected - 1;
+    let ends: u8[2] = [0x0b, 0x0b];
+    var r = wdec::reader_new(ends, wtype::features_all_phase3_core());
+    let _, first = wdec::decode_expr(r, m, limits.max_instructions);
+    let at_limit = wdec::budget_error(m.budget);
+    require(wtype::err_is_ok(first) && wtype::err_is_ok(at_limit)
+        && m.budget.instructions == expected && m.insns.len == 1, "at instruction limit");
+    let _, second = wdec::decode_expr(r, m, limits.max_instructions);
+    let err = wdec::budget_error(m.budget);
+    require(wtype::err_is_ok(second) && err.kind == wtype::ErrorKind.ResourceLimit
+        && m.budget.instructions == expected + 1 && m.insns.len == 1, "over instruction limit");
+}
+
 fn main() {
+    instruction_boundary(wtype::limits_default(), 10000000);
+    instruction_boundary(wtype::limits_large_aot(), 40000000);
     reader_tests();
     immediates();
     let argv = args();

@@ -145,12 +145,9 @@ fn read_module(input: const u8[:], native: bool, build: bool, launcher: bool, ra
     if (raw.len as u64)>limit { fail_aot(if native { 4 } else { 1 },"input size exceeds maximum module limit"); }
 }
 
-// The compiler in the Linux x64 package has address space for modules with more
-// instructions than the interpreter takes. See AOT_HOST_PAGES in scripts/build.py.
 fn compiler_limits() -> wtype::ResourceLimits {
-    var limits = wtype::limits_default();
-    if wpath::NATIVE_HOST && wbuild::DEFAULT_BACKEND == "x64" { limits.max_instructions = 40000000; }
-    return limits;
+    if wpath::NATIVE_HOST && wbuild::DEFAULT_BACKEND == "x64" { return wtype::limits_large_aot(); }
+    return wtype::limits_default();
 }
 
 // Read the --host module and offer its function exports to the program.

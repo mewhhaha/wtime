@@ -153,6 +153,11 @@ fn limits_default() -> ResourceLimits {
     ResourceLimits {}
 }
 
+// The Linux x64 compiler has a larger instruction region (AOT_HOST_PAGES).
+fn limits_large_aot() -> ResourceLimits {
+    ResourceLimits { max_instructions: 40000000, .. }
+}
+
 fn limits_untrusted_worker() -> ResourceLimits {
     ResourceLimits {
         max_module_bytes: 16777216,
