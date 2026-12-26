@@ -40,6 +40,10 @@ All notable changes to `wtime` are documented in this file.
   numbers: a choice made with a mask is a conditional move, still without a
   branch, and a borrow from the next part takes two instructions instead of
   three. P-256 takes 6% less time.
+- The optimizing compiler for x64 widens a number while it reads it from memory
+  and leaves out masks that a write of one or two bytes ignores. Loops of a few
+  rounds no longer go through the test that lets longer ones check their indexes
+  only once. Packing with Brotli takes 4% fewer instructions.
 - Functions with thousands of locals compile up to 19% faster, a program of
   12 MB 10%.
 
