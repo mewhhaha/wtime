@@ -582,8 +582,8 @@ fn x64_aot_piece(piece: i64, raw: const u8[:], meta: const u8[:], tag: i64, m: w
     var fold_plan: u8[>..] = [];
     var fold_dead: bool[>..] = [];
     var fold_out: wdec::Instruction[>..] = [];
-    // Loops go through the optimizing compiler.
-    let use_ssa = !library && deep && direct_tails && ssa_program(local_a, m);
+    // Loops go through the optimizing generator, in a large program only those that are likely to take much of the time.
+    let use_ssa = !library && direct_tails && ssa_program(local_a, m);
     var ssa = Ssa {};
 
     for bi in 0..m.bodies.len {
@@ -663,17 +663,17 @@ fn x64_aot_piece(piece: i64, raw: const u8[:], meta: const u8[:], tag: i64, m: w
             chunk_insns += m.budget.instructions;
             if !want_compile { continue; }
         }
+        let lean = use_ssa && (if deep { ssa_worth(m, bi) } else { ssa_hot(m, bi, raw.len) });
         if !baseline && local_a.small { let _ = x64_scalarize_body(m, bi, false); }
         else if !baseline && library {
             let _ = x64_library_body(m, bi, false, deep, fold, fold_values, fold_plan, fold_dead, fold_out);
         }
         else if !baseline {
-            let lean = use_ssa && ssa_worth(m, bi);
-            let _ = x64_simplify_body(m, bi, false, deep, fold, fold_plan, fold_dead, fold_out, lean);
+            let _ = x64_simplify_body(m, bi, false, deep || lean, fold, fold_plan, fold_dead, fold_out, lean);
             if !lean { let _ = x64_lane_body(m, bi); }
         }
         let fidx = (m.imported_funcs as i64) + bi;
-        if use_ssa && fast_lbls[fidx] >= 0 && ssa_worth(m, bi) && !x64_replaces_loop(local_a, m, bi)
+        if lean && fast_lbls[fidx] >= 0 && !x64_replaces_loop(local_a, m, bi)
             && ssa_body(ssa, local_a, m, bi, func_lbls, fast_lbls, traps, all_cold_stubs) {
             body_ids.push(bi as u32);
             body_fn_offs.push(local_a.labels[func_lbls[fidx]] as u32);
@@ -835,7 +835,11 @@ fn try_compile_x64_parallel(
         if req < lanes { lanes = req; }
     } else {
         let cap = if avail > 10 { (if raw.len >= 4000000 { (if avail > 16 { 16 } else { avail }) } else if raw.len >= 1500000 { 10 } else { 8 }) } else { avail };
-        var target = if graphs { raw.len / 32768 + 1 } else { raw.len / 131072 };
+        // In a program with more than X64_DEEP_BYTES, the optimizing generator still takes about as long as in the largest
+        // that is not, so there is work for as many lanes.
+        let busy = !options.cdylib && !options.baseline && !options.small;
+        var target = if busy { min(raw.len, X64_DEEP_BYTES) / 32768 + 1 } else { 0 };
+        target = max(target, raw.len / 131072);
         if target < 2 { target = 2; }
         if target > cap { target = cap; }
         if target < lanes { lanes = target; }

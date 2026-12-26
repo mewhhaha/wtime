@@ -343,7 +343,8 @@ counts up to a fixed bound and moves its index checks in front of the copy.
 The original loop follows it and runs when those checks fail, so a trap
 still comes after the same writes. Memory accesses keep their own checks.
 Modules over 256 KB get this pass and the [folding pass](../src/aot/x64_fold.goose)
-only in functions of up to 1,500 instructions, to keep compile times low.
+only in functions of up to 1,500 instructions and in those that go through the
+optimizing generator, to keep compile times low.
 The [range tests](../scripts/check_x64_range_loops.py) run random loops
 with bounds at their edges against a build without the pass.
 
@@ -372,8 +373,9 @@ the frequent ways. The frequencies are estimates, or [counts of a run](../src/ao
 which instructions carry with them while functions are inlined and rewritten. If a function can return without a call, it saves
 registers only on the paths that need them. Both generators share one register convention, so
 each can call functions of the other. Libraries from modules of 64 KiB and more
-are split between workers and use only the other generator, unless `--whole-program` is given. So do
-executables from modules of more than 256 KiB. The other generator also keeps the functions
+are split between workers and use only the other generator, unless `--whole-program` is given.
+In executables from modules of more than 256 KiB, `ssa_hot` picks the functions whose loops do much
+work for each call in them, more of it the larger the module is. The other generator also keeps the functions
 with a loop that it replaces by vector code or skips. The [random tests](../scripts/check_x64_optimize.py)
 compare its programs, including those that trap, with `--opt-size` builds, and its libraries
 with the C backend. The [operation tests](../scripts/check_x64_operations.py) run every scalar
