@@ -625,13 +625,13 @@ fn ssa_emit_other(s: Ssa&, a: X64Asm&, v: i64, pos: i64) {
 const SSA_SAVES: u8[8] = [3, 5, 6, 8, 9, 10, 13, 14];
 const SSA_LOST: u8[5] = [5, 6, 10, 8, 9]; // what a function with a stack entry may change, the last two in a library
 
+// Gives the stack and the registers back to the caller.
 fn ssa_leave(s: const Ssa&, a: X64Asm&) {
     a.last_push_end = -1;
-    if s.bare { x64_ret(a); return; }
+    if s.bare { return; }
     if s.ra_frame > 0 { x64_add_ri(a, true, RSP, s.ra_frame as! i32); }
     var k = SSA_SAVES.len - 1;
     while k >= 0 { if s.ra_used >> (SSA_SAVES[k] as u32) & 1 != 0 { x64_pop(a, SSA_SAVES[k]); } k -= 1; }
-    x64_ret(a);
 }
 
 // Where a jump to a block ends up after blocks without code: -1 for a trap.
@@ -818,7 +818,10 @@ fn ssa_emit(s: Ssa&, a: X64Asm&, m: const wdec::Module&, params: i64, traps: X64
                     let delta = (ssa_width(m, ty.start1, ty.len1) - ssa_width(m, ty.start2, ty.len2)) * 8;
                     if delta != 0 { x64_lea_disp(a, RSP, RSP, (0 - delta) as! i32); }
                 }
-            } else if c.op == SO_RET { ssa_leave(s, a); }
+            } else if c.op == SO_RET {
+                ssa_leave(s, a);
+                if c.tail >= 0 { x64_jmp(a, s.labels[c.tail]); } else { x64_ret(a); }
+            }
             else if c.op == SO_TRAP { x64_jmp(a, traps.unreachable); }
             else if c.op == SO_JUMP {
                 if s.bare {
@@ -984,6 +987,7 @@ fn ssa_compile(s: Ssa&, a: X64Asm&, m: const wdec::Module&, body: i64, traps: X6
     ssa_fill(s, m, ty.len1);
     if s.failed { return false; }
     ssa_mark(s);
+    ssa_find_tails(s, m);
     ssa_layout(s);
     ssa_calls_last(s);
     ssa_lower(s, m, ty.len1, a.isa);

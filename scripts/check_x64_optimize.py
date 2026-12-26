@@ -49,6 +49,8 @@ class Function:
         vectors = ["v128"] if traps and wide else []
         self.params = [rng.choice(SCALARS + ["i64", "i32", "i32"] + vectors) for _ in range(rng.choice([0, 1, 2, 3, 4, 5, 6, 7, 9]))]
         self.results = [rng.choice(SCALARS + ["i64", "i32"] + vectors) for _ in range(rng.choice([0, 1, 1, 1, 2, 3, 4, 5]))]
+        if earlier and rng.random() < 0.3:  # so that it can end with a call
+            self.results = rng.choice(earlier).results
         self.small = rng.random() < 0.35  # short enough to be inlined
         self.locals = [rng.choice(TYPES) for _ in range(rng.randint(1, 3) if self.small else rng.randint(3, 14))] + ["i32", "i64"]
         self.loops = 0
@@ -286,7 +288,16 @@ class Function:
         return "\n".join(self.statement(labels, loop) for _ in range(1 if self.small else self.rng.randint(1, 5)))
 
     def leave(self):
-        return f"{' '.join(self.get(kind) for kind in self.results)} return"
+        return f"{self.last_call() or ' '.join(self.get(kind) for kind in self.results)} return"
+
+    def last_call(self):
+        """A call that gives the results of this function."""
+        callees = [callee for callee in self.earlier if callee.results == self.results]
+        if not callees or self.calls >= 3 or self.rng.random() < 0.5:
+            return ""
+        self.calls += 1
+        callee = self.rng.choice(callees)
+        return f"(call ${callee.name} {' '.join(self.value(kind, 2) for kind in callee.params)})"
 
     def quick(self):
         """Ways out before any call, often enough that the function should not save registers for them."""
@@ -301,7 +312,7 @@ class Function:
         body = self.quick() + "\n".join(self.statement([], False) for _ in range(self.rng.randint(0, 2) if self.small else self.rng.randint(3, 9 if self.budget < 300 else 40)))
         return f"""(func ${self.name} (param {' '.join(self.params)}) (result {' '.join(self.results)}) (local {' '.join(self.locals)})
           {body}
-          {' '.join(self.value(kind, 2) for kind in self.results)})"""
+          {self.last_call() or ' '.join(self.value(kind, 2) for kind in self.results)})"""
 
 
 def module(rng, count):
@@ -434,7 +445,7 @@ FAR = 9000
 
 
 def shapes():
-    """Libraries that are hard on the compiler: many sums across calls, many blocks, many exits, shared conditions."""
+    """Libraries that are hard on the compiler: many sums across calls, many blocks, many exits, shared conditions, x / x."""
     head = '(module (memory (export "memory") 1 1)'
     load = lambda k: f"(f64.load offset={8 * k} (local.get $p))"
     sums = "".join(f"(local.set $s{k} (f64.add (local.get $s{k}) (f64.mul {load(k)} (f64.const {k + 1}))))" for k in range(6))
@@ -461,6 +472,11 @@ def shapes():
            + "".join(f"(br_if 0 (i32.load8_u offset={k} (local.get 0)))" for k in range(FAR)) + ") (i64.add (local.get $x) (i64.extend_i32_u (local.get 0)))))")
     chain = "".join(f"(local.set $a (i32.or (local.get $a) (i32.shr_u (local.get $b) (i32.const {k % 31})))) (local.set $b (i32.or (local.get $a) (local.get $b)))" for k in range(60))
     yield f'{head} (func (export "f") (param $a i32) (result i64) (local $b i32) {chain} (if (local.get $a) (then (if (local.get $b) (then (return (i64.const 3)))))) (i64.const 4)))'
+
+    yield (f'{head} (func (export "f") (param i32) (result i64) (local $x i64) (local $n i64)'
+           "(loop $next (local.set $x (i64.rem_s (i64.const 32767) (i64.or (i64.extend_i32_u (local.get 0)) (i64.const 32769))))"
+           "(br_if $next (i64.lt_u (local.tee $n (i64.add (local.get $n) (i64.const 1))) (i64.const 9))))"
+           "(i64.div_u (local.get $x) (local.get $x))))")
 
 
 def open_library(aot, directory, name, source, backend, options):

@@ -470,6 +470,7 @@ on in the lower half or takes one too. An element has the same index in every pr
 | `wt_lanes_open(count) -> i32` | Before the forks: prepare 1 to 32 lanes in every array that has elements. 1 on success, 0 without `--allow-fork`, for another layout, or when the program had lanes before. |
 | `wt_lanes_enter(lane) -> i32` | Append to all arrays in this lane from now on. Their lengths jump. Give each process another lane. When the parent enters one before a fork, its children read what it appends after the fork as well. They must enter their own lanes before they append anything. |
 | `wt_lanes_save(lane) -> i32` | Keep what this process appended to its lane so far. It costs a few microseconds. When a lane has grown by about 2 MiB, it also asks for a huge page for what comes next, which needs Linux 6.1. |
+| `wt_lanes_fill(elements, size) -> i32` | Ask for huge pages for a Goose slice of elements of `size` bytes in a lane, which the processes will use in no order. The elements keep their values. 0 if the system gave none for a part of it, which changes nothing else. |
 | `wt_lanes_close() -> i32` | In the parent, when no child writes any more: make what was saved private memory. |
 | `wt_lanes_settle(count) -> i32` | The same for the lanes below `count`, which must not be all. The others stay shared by this process and the children that it makes from now on. What they save goes into their own images only, so one child can write an image while others go on. |
 
@@ -482,6 +483,12 @@ on in the lower half or takes one too. An element has the same index in every pr
 `wt_stat(path, out) -> i32` stores six `i64` values for a path below a file
 grant: mode, size, modification time and change time in nanoseconds, inode
 and device. It returns 0 for a path that cannot be opened.
+
+`wt_list_kinds(path, out, size) -> i64` stores a line for each entry of a
+directory below a file grant, in no order: `f` for a file, `d` for a directory
+or `?` for a link and anything else, then the name and a newline. It leaves out
+`.`, `..` and names with a newline. The result is the size of the lines, or -1
+for a path that cannot be read and when the lines need more than `size` bytes.
 
 `wt_stat_all(names, length, starts, count, out) -> i32` does this for many
 absolute paths at once. `names` holds the paths, each with a zero byte after it,

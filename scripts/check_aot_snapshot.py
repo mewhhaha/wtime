@@ -167,6 +167,45 @@ def main():
                 check(run(image, "--allow-files", "/"), ["1", *expected, str(max(count - 3, 0) * 6), "0", "0"])
                 assert run(image, "--allow-files", tmp)[0] == run(image)[0] == "0"
 
+        # The names in a directory with their kinds, in more than one part, and files of the sizes around such parts.
+        listing = tmp / "listing"
+        listing.mkdir()
+        expected = []
+        for i in range(700):
+            name = f"{i}-" + "n" * (i % 200) + "é" * (i % 3)
+            kind = "fd?"[i % 3]
+            entry = listing / name
+            if kind == "f":
+                entry.write_bytes(b"")
+            elif kind == "d":
+                entry.mkdir()
+            else:
+                entry.symlink_to("nothing")
+            expected.append(kind + name)
+        (listing / "two\nlines").write_bytes(b"")
+        (listing / ".hidden").write_bytes(b"")
+        expected.append("f.hidden")
+        (tmp / "empty").mkdir()
+        size = sum(len(line.encode()) + 1 for line in expected)
+        for name, room, result in ("listing", size, size), ("listing", size - 1, -1), ("empty", 0, 0), ("nothing", size, -1), ("input", size, -1):
+            wat.write_text(f"""(module
+              (import "env" "wt_list_kinds" (func $list (param i64 i64 i64 i64) (result i64)))
+              (import "goose" "print_i64" (func $digits (param i64)))
+              (import "goose" "write" (func $write (param i64 i64)))
+              (memory i64 10)
+              (data (i64.const 16) "{name}\\0a")
+              (func (export "_start") (local $n i64)
+                i64.const 16 i64.const {len(name)} i64.const 65536 i64.const {room} call $list local.tee $n call $digits
+                i64.const {16 + len(name)} i64.const 1 call $write
+                local.get $n i64.const 0 i64.gt_s if i64.const 65536 local.get $n call $write end))""")
+            subprocess.run([args.wat2wasm, "--enable-memory64", wat, "-o", wasm], check=True)
+            subprocess.run([aot, wasm, "--backend", "x64", "-o", program], check=True)
+            for flags, answer in (["--allow-files", tmp], result), ([], -1):
+                out = subprocess.run([program, *flags], cwd=tmp, capture_output=True, timeout=30)
+                assert out.returncode == 0 and not out.stderr, (name, flags, out)
+                first, *lines = out.stdout.decode().split("\n")
+                check([first, *sorted(lines[:-1])], [str(answer), *(sorted(expected) if answer > 0 else [])])
+
         # Recursion that takes about 150 MiB, also from an image.
         wat.write_text("""(module
           (import "env" "wt_snapshot" (func $snapshot (param i64 i64) (result i32)))
@@ -445,6 +484,7 @@ def main():
           (import "env" "wt_fork_wait" (func $wait (param i64) (result i64)))
           (import "env" "wt_lanes_open" (func $open (param i64) (result i32)))
           (import "env" "wt_lanes_settle" (func $settle (param i64) (result i32)))
+          (import "env" "wt_lanes_fill" (func $fill (param i64 i64 i64) (result i32)))
           (import "env" "wt_lanes_enter" (func $enter (param i64) (result i32)))
           (import "env" "wt_lanes_save" (func $save (param i64) (result i32)))
           (import "env" "wt_lanes_close" (func $close (result i32)))
@@ -480,6 +520,7 @@ def main():
             i64.const 3 call $settle call $flag ;; that would be all of them
             call $fork local.tee $a i64.eqz if i64.const 0 i64.const 11 call $append return end
             local.get $a i64.const 0 i64.const 8 call $receive drop i64.const 700 i64.const 512 i64.load i64.store
+            i64.const 700 i64.load i64.const 1048576 i64.const 8 call $fill drop ;; the elements stay as they are
             local.get $a call $wait call $print
             i64.const 1 call $settle call $flag
             i64.const 1 call $settle call $flag

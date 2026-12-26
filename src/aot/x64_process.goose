@@ -26,10 +26,10 @@ fn saved_globals(a: X64Asm&, r: u8) {
 
 // Imports that only the Linux x64 standalone target implements.
 fn x64_only_import(name: const u8[:]) -> bool {
-    return name == "wt_snapshot" || name == "wt_snapshot_light" || name == "wt_stat" || name == "wt_stat_all" || name == "gs_os_is_terminal" ||
+    return name == "wt_snapshot" || name == "wt_snapshot_light" || name == "wt_stat" || name == "wt_stat_all" || name == "wt_list_kinds" || name == "gs_os_is_terminal" ||
         name == "wt_fork" || name == "wt_fork_send" || name == "wt_fork_receive" || name == "wt_fork_wait" ||
         name == "wt_fork_detach" || name == "wt_fork_poll" || name == "wt_lanes_open" || name == "wt_lanes_enter" || name == "wt_lanes_save" ||
-        name == "wt_lanes_close" || name == "wt_lanes_settle" || name == "wt_memory_share" || name == "wt_word_cas";
+        name == "wt_lanes_close" || name == "wt_lanes_settle" || name == "wt_lanes_fill" || name == "wt_memory_share" || name == "wt_word_cas";
 }
 
 fn process_import(name: const u8[:]) -> bool {
@@ -657,6 +657,25 @@ fn snapshot_primitive(a: X64Asm&, name: const u8[:], standalone: bool) -> bool {
         x64_mov_rm(a, true, RAX, R15, SAVED_CTX); // the page count is its first word
         if name == "fork_state" { x64_add_ri(a, true, RAX, FORK_STATE); }
         host_return(a, 0, true);
+    } else if name == "find_word" {
+        // The address of the first word from start to end that is less than size above low, or end.
+        let next = x64_new_label(a);
+        let done = x64_new_label(a);
+        x64_mov_rm(a, true, RAX, RSP, 32);
+        x64_mov_rm(a, true, RCX, RSP, 24);
+        x64_mov_rm(a, true, RDX, RSP, 16);
+        x64_mov_rm(a, true, RSI, RSP, 8);
+        x64_bind(a, next);
+        x64_cmp_rr(a, true, RAX, RCX);
+        x64_jcc(a, CC_AE, done);
+        x64_mov_rm(a, true, RDI, RAX, 0);
+        x64_sub_rr(a, true, RDI, RDX);
+        x64_add_ri(a, true, RAX, 8);
+        x64_cmp_rr(a, true, RDI, RSI);
+        x64_jcc(a, CC_AE, next);
+        x64_sub_ri(a, true, RAX, 8);
+        x64_bind(a, done);
+        host_return(a, 4, true);
     } else if name == "guest_region_meta" || name == "guest_region_count" {
         x64_mov_ri64(a, RAX, (if name == "guest_region_meta" { a.region_meta } else { a.region_count }) as u64);
         host_return(a, 0, true);
