@@ -374,8 +374,9 @@ which instructions carry with them while functions are inlined and rewritten. If
 registers only on the paths that need them. Both generators share one register convention, so
 each can call functions of the other. Libraries from modules of 64 KiB and more
 are split between workers and use only the other generator, unless `--whole-program` is given.
-In executables from modules of more than 256 KiB, `ssa_hot` picks the functions whose loops do much
-work for each call in them, more of it the larger the module is. The other generator also keeps the functions
+In executables from modules of more than 256 KiB, `x64_pick_busy` picks the functions whose loops have the
+most code for each call in them, until `BUSY_BLOCKS` is used up, so that the time this takes does not grow with
+the module. Calls that end in `unreachable`, as after a failed check, do not count. The other generator also keeps the functions
 with a loop that it replaces by vector code or skips. The [random tests](../scripts/check_x64_optimize.py)
 compare its programs, including those that trap, with `--opt-size` builds, and its libraries
 with the C backend. The [operation tests](../scripts/check_x64_operations.py) run every scalar

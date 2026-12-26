@@ -356,24 +356,6 @@ fn ssa_worth(m: const wdec::Module&, bi: i64) -> bool {
 }
 const SSA_LEAF: i64 = 60;
 
-// The same for a program of more than X64_DEEP_BYTES, which is too large to spend that much time on. Its loops must do much
-// work for each call in them, so those that only hand out work, as a parser's do, are left out. The larger the program,
-// the more it takes, which keeps the share of the time that this generator gets small.
-fn ssa_hot(m: const wdec::Module&, bi: i64, bytes: i64) -> bool {
-    let body = m.bodies[bi];
-    var calls: i64 = 0; var work: i64 = 0; var loop_calls: i64 = 0; var depth: i64 = 0;
-    for ip in body.insns_start..body.insns_start + body.insns_len {
-        let op = m.insns[ip].opcode;
-        if op == 0x03 || depth > 0 && (op == 0x02 || op == 0x04 || op == 0x1f) { depth += 1; }
-        else if op == 0x0b && depth > 0 { depth -= 1; }
-        if depth > 0 { work += 1; }
-        if op >= 0x10 && op <= 0x15 { calls += 1; if depth > 0 { loop_calls += 1; } }
-    }
-    let least = 18 + (bytes >> 15);
-    if work == 0 { return body.insns_len >= max(SSA_LEAF, least) * (calls + 1); }
-    return work >= least * (loop_calls + 1);
-}
-
 fn ssa_new_block(s: Ssa&, h: i64, moved: i64) -> i64 {
     s.blocks.push(SsaBlock { h: h, moved: moved, .. });
     return s.blocks.len - 1;

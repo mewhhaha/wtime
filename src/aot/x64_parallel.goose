@@ -663,7 +663,7 @@ fn x64_aot_piece(piece: i64, raw: const u8[:], meta: const u8[:], tag: i64, m: w
             chunk_insns += m.budget.instructions;
             if !want_compile { continue; }
         }
-        let lean = use_ssa && (if deep { ssa_worth(m, bi) } else { ssa_hot(m, bi, raw.len) });
+        let lean = use_ssa && (if deep { ssa_worth(m, bi) } else { live_funcs[bi] & LIVE_LOOP != 0 });
         if !baseline && local_a.small { let _ = x64_scalarize_body(m, bi, false); }
         else if !baseline && library {
             let _ = x64_library_body(m, bi, false, deep, fold, fold_values, fold_plan, fold_dead, fold_out);
@@ -827,7 +827,7 @@ fn try_compile_x64_parallel(
         || options.generate != 0 || options.profile != 0 || raw.len < parallel_bytes(options, true) {
         return false, wtype::err_ok();
     }
-    let graphs = !options.cdylib && !options.baseline && !options.small && raw.len <= X64_DEEP_BYTES;
+    let graphs = !options.cdylib && !options.baseline && !options.small;
     var avail = wtype::map_available();
     var lanes: i64 = if avail > 0 { avail } else { 1 };
     let req = if options.jobs != 0 { x64_parse_jobs(argv[options.jobs]) } else { 0 };
@@ -835,10 +835,8 @@ fn try_compile_x64_parallel(
         if req < lanes { lanes = req; }
     } else {
         let cap = if avail > 10 { (if raw.len >= 4000000 { (if avail > 16 { 16 } else { avail }) } else if raw.len >= 1500000 { 10 } else { 8 }) } else { avail };
-        // In a program with more than X64_DEEP_BYTES, the optimizing generator still takes about as long as in the largest
-        // that is not, so there is work for as many lanes.
-        let busy = !options.cdylib && !options.baseline && !options.small;
-        var target = if busy { min(raw.len, X64_DEEP_BYTES) / 32768 + 1 } else { 0 };
+        // In a larger program the optimizing generator still takes about as long as in one of X64_DEEP_BYTES.
+        var target = if graphs { min(raw.len, X64_DEEP_BYTES) / 32768 + 1 } else { 0 };
         target = max(target, raw.len / 131072);
         if target < 2 { target = 2; }
         if target > cap { target = cap; }
@@ -923,7 +921,9 @@ fn try_compile_x64_parallel(
     defer x64_close_pieces(blobs);
     var has_imp_ref = false;
     var tails: TailEdge[>..] = [];
-    let tails_known = x64_compute_live_raw_imp(raw, m_out, blobs.live, has_imp_ref, tails);
+    var busy: BusyBody[>..] = [];
+    let tails_known = x64_compute_live_raw_imp(raw, m_out, blobs.live, has_imp_ref, tails, busy);
+    if raw.len > X64_DEEP_BYTES { x64_pick_busy(blobs.live, busy); }
     let tag = (if implicit_guards64 && x64_trusted_memory { 0x2000 } else { 0 }) | (if has_imp_ref { 0x1000 } else { 0 }) | (if options.compress { 0x800 } else { 0 }) | (if static_t0 { 0x400 } else { 0 }) | (if implicit_guards64 { 0x200 } else { 0 }) | (if baseline { 0x100 } else { 0 }) | (if implicit_guards { 0x80 } else { 0 }) | (if options.small { 0x40 } else { 0 }) | (if options.cdylib { 0x20 } else { 0 }) | ((isa as i64) << 1) | (if grow_guards { 1 } else { 0 });
     x64_compute_canon_raw(raw, m_out, blobs.live, blobs.canon);
     var owner: i32[>..] = [];
