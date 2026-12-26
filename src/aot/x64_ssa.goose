@@ -1494,6 +1494,23 @@ fn ssa_reversed(s: const Ssa&, op: u16, a: i64, b: i64) -> i64 {
     return -1;
 }
 
+// a - b where one contains the other, such as the length of data[at..at + 64], or -1.
+fn ssa_difference(s: Ssa&, add: u16, a: i64, b: i64) -> i64 {
+    if a == b { return ssa_const(s, 0); }
+    let x = s.values[a];
+    if x.op == add {
+        if x.a == b { return x.b; }
+        if x.b == b { return x.a; }
+    }
+    let y = s.values[b];
+    let of_x = if x.op == add && ssa_is_const(s, x.b) { x.a } else { a };
+    let of_y = if y.op == add && ssa_is_const(s, y.b) { y.a } else { b };
+    if of_x != of_y { return -1; }
+    let more = if of_x == a { 0 } else { s.values[x.b].imm };
+    let less = if of_y == b { 0 } else { s.values[y.b].imm };
+    return ssa_const(s, if add == 0x6A { (more - less) & 0xFFFFFFFF } else { more - less });
+}
+
 // Whether a value is a sum of something and a constant.
 inline fn ssa_moves_out(s: const Ssa&, v: i64) -> bool { return s.values[v].op == 0x7C && ssa_is_const(s, s.values[v].b); }
 
@@ -1546,6 +1563,10 @@ recursive fn ssa_binary(s: Ssa&, o: u16, x: i64, y: i64) -> i64 {
     } else if k == 0 && !w32 && ssa_moves_out(s, b) {
         return ssa_binary(s, op, ssa_binary(s, op, a, s.values[b].a), s.values[b].b);
     } else if a > b && (k == 0 || k == 2 || k == 7 || k == 8 || k == 9) { let t = a; a = b; b = t; }
+    if k == 1 {
+        let v = ssa_difference(s, base, a, b);
+        if v >= 0 { return ssa_same_width(s, v, w32); }
+    }
     let turned = ssa_reversed(s, op, a, b);
     if turned >= 0 {
         let v = s.values[turned];

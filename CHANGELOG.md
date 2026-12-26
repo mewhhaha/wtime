@@ -18,6 +18,13 @@ All notable changes to `wtime` are documented in this file.
 - Functions with thousands of locals compile up to 19% faster, a program of
   12 MB 10%.
 
+### Fixed
+
+- The optimizing compiler for x64 could use a wrong register where one
+  instruction uses the same number twice, as in `x / x`. A
+  division then stopped the program with a hardware fault. Versions since
+  0.18.51 have this fault.
+
 ## [0.18.57] - 2026-12-26
 
 ### Changed

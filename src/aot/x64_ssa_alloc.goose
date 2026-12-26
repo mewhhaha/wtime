@@ -922,6 +922,7 @@ fn ssa_span(s: Ssa&, v: i64, lo: i64, hi: i64) {
     if head >= 0 && s.ra_spans[head].lo <= hi {
         s.ra_spans[head].lo = min(s.ra_spans[head].lo, lo as! i32);
         s.ra_spans[head].hi = max(s.ra_spans[head].hi, hi as! i32);
+        s.ra_intervals[i].end = max(s.ra_intervals[i].end, hi as! i32); // a later use in the same instruction
     } else {
         s.ra_spans.push(SsaSpan { lo: lo as! i32, hi: hi as! i32, next: head });
         s.ra_intervals[i].span = (s.ra_spans.len - 1) as! i32;
@@ -931,8 +932,13 @@ fn ssa_span(s: Ssa&, v: i64, lo: i64, hi: i64) {
 
 fn ssa_point(s: Ssa&, v: i64, pos: i64, kind: u8) {
     let i = s.ra_first[v];
-    s.ra_points.push(SsaPoint { pos: pos as! i32, kind: kind, next: s.ra_intervals[i].point });
-    s.ra_intervals[i].point = (s.ra_points.len - 1) as! i32;
+    // An instruction such as x / x uses a value early and late.
+    var before: i64 = -1;
+    var next = s.ra_intervals[i].point;
+    while next >= 0 && s.ra_points[next].pos < pos { before = next; next = s.ra_points[next].next; }
+    s.ra_points.push(SsaPoint { pos: pos as! i32, kind: kind, next: next });
+    let point = (s.ra_points.len - 1) as! i32;
+    if before >= 0 { s.ra_points[before].next = point; } else { s.ra_intervals[i].point = point; }
 }
 
 fn ssa_start(s: Ssa&, v: i64, pos: i64) {
