@@ -251,6 +251,7 @@ root struct Ssa {
     extra: i64 = 0,               // how many of them come on the stack
     ra_out_bytes: i64 = 0,
     ra_frame: i64 = 0,
+    ra_back: i64 = 0,             // offset from RSP of the results that the caller reads from the stack
     ra_checked: bool = false,     // the function looks whether the stack has room
     ra_part: i64 = -1,            // the first block of ra_layout that a call may come before, or -1
     bare: bool = false,           // the block being emitted runs without the frame
@@ -309,8 +310,9 @@ fn ssa_kind(vt: wtype::ValType) -> u8 {
 }
 
 // Whether calls to a function of this type pass everything in registers and stack words. A vector can only be the one result.
+// In a library, results after the first seven are stack words above those of the arguments.
 fn ssa_signature(m: const wdec::Module&, ty: wtype::SubTypeRec, limit: i64) -> bool {
-    if ty.len1 > 32 || ty.len2 > limit { return false; }
+    if ty.len1 > (if limit > 7 { limit } else { 32 }) || ty.len2 > limit { return false; }
     var vectors: i64 = 0;
     for i in 0..ty.len1 {
         let k = ssa_kind(m.val_types[ty.start1 + i]);

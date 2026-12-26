@@ -6,6 +6,12 @@ All notable changes to `wtime` are documented in this file.
 
 ### Changed
 
+- In libraries for x64 with `--guard-pages`, functions with more than 7 results
+  also go through the optimizing compiler. The results that do not fit into
+  registers are on the stack. A TypeScript compiler written in Squid, where
+  1,652 of 8,599 functions have 8 to 16 results, takes 11.7 seconds instead of
+  14 for a project of 190,000 lines.
+- `--function-map` also works with `--cdylib --backend x64`.
 - `--native-stack-mib N` also works with `--cdylib --backend x64`, up to 1024.
   The stack of a library was always 8 MiB, too little for a program with deep
   recursion.

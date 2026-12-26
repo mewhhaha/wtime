@@ -3697,6 +3697,10 @@ def check_entries_start_aligned(aot: str, conf: str, tmp: Path) -> None:
         address, function = line.split()[:2]
         if int(function) < 9 and int(address, 16) % 32 != 0:
             raise AssertionError(f"function {function} starts at 0x{address}")
+    lib = tmp / "aligned-entries.so"
+    run([aot, str(wasm), "--cdylib", "--guard-pages", "--function-map", "-o", str(lib)])
+    functions = [line.split()[1] for line in Path(f"{lib}.map").read_text().splitlines()]
+    assert sorted(functions, key=int) == [str(i) for i in range(10)], functions
 
 
 def check_dropped_vector_width(aot: str, conf: str, wgoose: str, tmp: Path) -> None:
@@ -3731,6 +3735,97 @@ def check_dropped_vector_width(aot: str, conf: str, wgoose: str, tmp: Path) -> N
         assert (result.returncode, result.stdout) == (0, want), result
 
 
+def library_results_module(seed: int) -> str:
+    """Functions with many parameters and results that call each other. Every caller checks all results and traps on a
+    wrong one. Each function exists twice: in $s, where the optimizing compiler takes it, and in $t, whose table call
+    leaves it to the other generator."""
+    rng = random.Random(seed)
+    types = ("i32", "i32", "i64", "i64", "f64", "f32")
+    funcs, calls = [], []
+
+    def constant(kind: str) -> int:
+        return rng.randrange(1 << 20) if kind[0] == "f" else rng.randrange(1 << (31 if kind == "i32" else 63))
+
+    count = 14
+    shapes = []
+    for f in range(count):
+        params = [rng.choice(types) for _ in range(rng.choice((0, 1, 4, 5, 6, 9, 14, 40)))]
+        results = [rng.choice(types) for _ in range(rng.choice((6, 7, 8, 9, 13, 16, 24, 64)))]
+        # A result is a parameter plus a constant, or only a constant. What the caller gives decides what it gets.
+        gives = []
+        for kind in results:
+            same = [k for k, other in enumerate(params) if other == kind]
+            gives.append((rng.choice(same) if same and rng.random() < 0.8 else -1, constant(kind)))
+        shapes.append((params, results, gives))
+    for f, (params, results, gives) in enumerate(shapes):
+        for kind in "st":
+            values = ""
+            for k, (param, add) in enumerate(gives):
+                value = f"({results[k]}.const {add})"
+                values += f"({results[k]}.add (local.get {param}) {value})" if param >= 0 else value
+            # A way out before the first call needs no frame.
+            early = f"(if (i32.eqz (local.get 0)) (then (return {values})))" if params[:1] == ["i32"] else ""
+            body = early + ("(call_indirect (type $nothing) (i32.const 0))" if kind == "t" else "")
+            if f + 1 < count:
+                other = rng.choice("st")
+                body += checked(rng, shapes[f + 1], f"${other}{f + 1}", constant, rng.random() < 0.3)
+            text = f"(param {' '.join(params)})" if params else ""
+            funcs.append(f"(func ${kind}{f} {text} (result {' '.join(results)}) {body}{values})")
+            for direct in (True, False):
+                calls.append(checked(rng, shapes[f], f"${kind}{f}", constant, not direct))
+    names = " ".join(f"$s{f} $t{f}" for f in range(count))
+    return f"""(module (memory 1) (type $nothing (func)) (table funcref (elem $empty {names}))
+        (func $empty) {" ".join(funcs)}
+        (func $all {" ".join(calls)})
+        (func (export "run") (param i32) (result i32)
+          (if (local.get 0) (then (call_indirect (type $nothing) (i32.const 0)) (call $all)) (else (call $all)))
+          (i32.const 42)))"""
+
+
+def checked(rng: random.Random, shape: tuple, name: str, constant, indirect: bool) -> str:
+    """A call with known arguments, and a comparison of each result from the last one to the first."""
+    params, results, gives = shape
+    given = [constant(kind) for kind in params]
+    if params[:1] == ["i32"] and rng.random() < 0.5:
+        given[0] = 0
+    args = " ".join(f"({kind}.const {value})" for kind, value in zip(params, given))
+    text = f"{args} (call {name})"
+    if indirect:
+        index = 1 + 2 * int(name[2:]) + (name[1] == "t")
+        kinds = (f"(param {' '.join(params)}) " if params else "") + f"(result {' '.join(results)})"
+        text = f"{args} (call_indirect {kinds} (i32.const {index}))"
+    for k in reversed(range(len(results))):
+        param, add = gives[k]
+        value = add + (given[param] if param >= 0 else 0)
+        if results[k][0] == "i":
+            value &= (1 << int(results[k][1:])) - 1
+        text += f" (if ({results[k]}.ne ({results[k]}.const {value})) (then unreachable))"
+    return text
+
+
+def check_library_results(aot: str, conf: str, tmp: Path) -> None:
+    # Results that do not fit into registers are on the stack, between functions of both code generators.
+    for seed in range(12):
+        wasm = encode(conf, tmp, "library-results", library_results_module(seed))
+        for flags in (["--guard-pages"], ["--guard-pages", "--whole-program"], ["--guard-pages", "--target-cpu", "x86-64-v2"], []):
+            so = tmp / f"library-results-{seed}-{len(flags)}.so"
+            run([aot, str(wasm), "--backend", "x64", "--cdylib", *flags, "-o", str(so)])
+            lib = ctypes.CDLL(str(so))
+            pointer, byte, word = ctypes.c_void_p, ctypes.c_uint8, ctypes.c_uint64
+            lib.wtime_aot_new.argtypes = [pointer, pointer, word, ctypes.POINTER(byte)]
+            lib.wtime_aot_new.restype = pointer
+            lib.wtime_aot_call_export.argtypes = [pointer, ctypes.c_char_p, ctypes.c_size_t, word,
+                                                  ctypes.POINTER(word), ctypes.POINTER(byte)]
+            lib.wtime_aot_drop.argtypes = [pointer]
+            trap, answer = byte(0), word(0)
+            inst = lib.wtime_aot_new(None, None, 0, ctypes.byref(trap))
+            assert inst, (seed, flags, trap.value)
+            for value in (0, 1):
+                status = lib.wtime_aot_call_export(inst, b"run", 3, value, ctypes.byref(answer), ctypes.byref(trap))
+                assert (status, answer.value) == (0, 42), (seed, flags, value, status, trap.value)
+            lib.wtime_aot_drop(inst)
+
+
 def main() -> int:
     build_dir = ROOT / "build"
     if len(sys.argv) > 1:
@@ -3763,6 +3858,7 @@ def main() -> int:
         check_single_target_table(aot, conf, tmp)
         check_entries_start_aligned(aot, conf, tmp)
         check_dropped_vector_width(aot, conf, wgoose, tmp)
+        check_library_results(aot, conf, tmp)
         check_simd_constants(aot, conf, tmp)
         check_simd_trunc_sat(aot, conf, tmp)
         check_scalar_fp_and_sse2_fill(aot, conf, tmp)
