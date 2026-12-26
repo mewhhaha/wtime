@@ -444,7 +444,7 @@ fn xl_callback(a: X64Asm&, m: const wdec::Module&, imp: wdec::ImportRec, index: 
     }
     // Allocate ActiveCall and its result on the host stack. The suspended
     // guest SP is the upper bound of a reentrant allocator's stack.
-    x64_mov_mr(a,true,R15,XL_LENGTH,R13);
+    if !a.free_r13_r14 { x64_mov_mr(a,true,R15,XL_LENGTH,R13); }
     x64_mov_ri32(a,RDX,2);
     x64_mov_mr(a,true,R15,XL_STATE,RDX);
     x64_mov_rr(a,true,R11,RSP);
@@ -475,7 +475,7 @@ fn xl_callback(a: X64Asm&, m: const wdec::Module&, imp: wdec::ImportRec, index: 
     a.code.append([0xff,0xd0]); // call rax
     a.code.append([0x0f,0xae]); // restore guest MXCSR
     x64_modrm_disp(a,2,RSP,36+extra);
-    x64_mov_rm(a,true,R13,R15,XL_LENGTH);
+    if !a.free_r13_r14 { x64_mov_rm(a,true,R13,R15,XL_LENGTH); }
     x64_mov_rm(a,true,RCX,RSP,16);
     x64_mov_rm(a,true,RSP,RSP,24);
     x64_mov_ri32(a,RDX,1);
