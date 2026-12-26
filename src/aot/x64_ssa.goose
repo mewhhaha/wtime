@@ -586,6 +586,8 @@ recursive fn ssa_left(s: const Ssa&, m: const wdec::Module&, b: i64, local: i64,
     var i: i64 = 0;
     var r = s.blocks[b].first;
     while r >= 0 && i != end {
+        // Where nothing moves along, what the last instruction left is not on top of the stack anymore.
+        if r != s.blocks[b].first && s.ranges[r].moved == 0 { constant = false; source = -1; }
         for ip in s.ranges[r].from..s.ranges[r].to {
             if i == end { break; }
             i += 1;
@@ -621,6 +623,13 @@ fn ssa_decided(s: const Ssa&, m: const wdec::Module&, p: i64, b: i64) -> bool, b
     }
     var r = s.blocks[b].first;
     while r >= 0 {
+        if r != s.blocks[b].first {
+            // Only the values that move along stay on top of the stack. Those below them are not known here.
+            let moved = s.ranges[r].moved;
+            if moved > 1 || moved > n { return false, false; }
+            if moved == 1 { known[0] = known[n - 1]; value[0] = value[n - 1]; }
+            n = moved;
+        }
         for ip in s.ranges[r].from..s.ranges[r].to {
             let ins = m.insns[ip];
             let op = ins.opcode;
