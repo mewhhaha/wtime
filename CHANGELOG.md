@@ -4,8 +4,16 @@ All notable changes to `wtime` are documented in this file.
 
 ## [Unreleased]
 
+## [0.18.57] - 2026-12-26
+
 ### Changed
 
+- Faster x64 code from the optimizing compiler for modules of up to 256 KiB.
+  Values that a loop rarely reads leave their registers to those it needs,
+  memory checks go where the bounds of an address prove them, small copies and
+  zero fills happen in place, and byte swaps take one instruction. HMAC-SHA-1
+  takes 20% less time, Ed25519 signing 14%, an H.264 encoder 9%, AES-GCM 7%.
+  Compiling takes up to 4% longer.
 - In libraries for x64 with `--guard-pages`, functions with more than 7 results
   also go through the optimizing compiler. The results that do not fit into
   registers are on the stack. A TypeScript compiler written in Squid, where
@@ -22,6 +30,8 @@ All notable changes to `wtime` are documented in this file.
   recursion.
 - On Linux x64, `wtime-aot` takes modules with up to 40 million instructions.
   The limit was 10 million, and a TypeScript compiler written in Squid has 13.
+- Releases are built with `goosew` v2026.6-31 and start from `wtime-aot`
+  v0.18.56.
 
 ## [0.18.56] - 2026-12-25
 
