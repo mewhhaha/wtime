@@ -3735,6 +3735,78 @@ def check_dropped_vector_width(aot: str, conf: str, wgoose: str, tmp: Path) -> N
         assert (result.returncode, result.stdout) == (0, want), result
 
 
+def library_boundary_module(params: int, results: int, vectors: int = 0) -> str:
+    """Return arguments in reverse order, padding with constants or checking excess arguments in the callee."""
+    # Move floats without arithmetic. Compare the bits so -0 differs from +0 and NaN payloads must survive.
+    f32 = (0x80000000, 0x7fc01234, 1, 0xff800000, 0x7f800000, 0xff812345, 0, 0xbf400000)
+    f64 = (0xfff8000000001234, 0x8000000000000000, 1, 0x7ff0000000000000,
+           0xfff0000000000000, 0x7ff0000000012345, 0, 0xbfe8000000000000)
+    kinds, args, returns, result_checks, checks = [], [], [], [], []
+    for k in range(max(params, results)):
+        kind = ("f32", "i64", "f64", "i32")[k % 4]
+        integer = "i" + kind[1:]
+        n = k // 4
+        value = {"i32": 0x80000000 + k, "i64": 0x8123456789abcdef + k,
+                 "f32": f32[n] if n < len(f32) else 0x7fc00000 + k,
+                 "f64": f64[n] if n < len(f64) else 0xfff8000000000000 + k}[kind]
+        literal = f"({integer}.const {value})"
+        arg = literal if kind == integer else f"({kind}.reinterpret_{integer} {literal})"
+        get = f"(local.get {k})" if k < params else arg
+        # A vector takes two stack words and uses none of the five scalar argument registers.
+        if k < params and kind == "i64" and n < vectors:
+            kinds.append("v128")
+            args.append(f"(v128.const i64x2 {k} {value})")
+            checks.append(f"(if (i64.ne (i64x2.extract_lane 0 {get}) (i64.const {k})) (then unreachable))")
+            get = f"(i64x2.extract_lane 1 {get})"
+        elif k < params:
+            kinds.append(kind)
+            args.append(arg)
+        convert = f"({integer}.reinterpret_{kind})" if kind != integer else ""
+        if k >= results:
+            checks.append(f"{get} {convert} (if ({integer}.ne {literal}) (then unreachable))")
+        else:
+            returns.append((kind, get))
+            # The last result is on top. Report the first mismatched result (one-based).
+            result_checks.append(f"{convert} (if ({integer}.ne {literal}) (then (return (i32.const {results - k}))))")
+
+    signature = f"(param {' '.join(kinds)})" if kinds else ""
+    if returns:
+        signature += f" (result {' '.join(kind for kind, _ in reversed(returns))})"
+    body = " ".join(checks + [get for _, get in reversed(returns)])
+    # Only the second callee contains call_indirect, forcing the one-pass generator. Separate callers keep
+    # the direct calls eligible for SSA and exercise the adapters in both directions.
+    callers = []
+    for index, name in enumerate(("plain", "stack")):
+        for path, call in (("direct", f"(call ${name})"),
+                           ("table", f"(call_indirect (type $sig) (i32.const {index}))")):
+            # Keep a live value below the call and all its results.
+            callers.append(f"""(func ${path}_{name} (param i32) (result i32)
+                (local.get 0) {' '.join(args)} {call} {' '.join(result_checks)})""")
+    return f"""(module (memory 1) (type $sig (func {signature})) (type $empty (func))
+        (table funcref (elem $plain $stack $noop $direct_plain $table_plain $direct_stack $table_stack))
+        (func $noop)
+        (func $plain (type $sig) {body})
+        (func $stack (type $sig) (call_indirect (type $empty) (i32.const 2)) {body})
+        {' '.join(callers)}
+        (func (export "run") (param i32) (result i32)
+          (call_indirect (param i32) (result i32)
+            (i32.add (local.get 0) (i32.const 101)) (i32.add (local.get 0) (i32.const 3)))))"""
+
+
+def check_library_boundaries(aot: str, conf: str, tmp: Path) -> None:
+    # Five scalar arguments and seven results fit in registers. Exceeding either arity limit forces fallback.
+    for shape in ((4, 6), (5, 7), (6, 8), (0, 64), (0, 65), (64, 0), (64, 8), (41, 41), (63, 63), (64, 64),
+                  (65, 64), (64, 65), (64, 64, 8), (64, 64, 9)):
+        name = "library-boundary-" + "-".join(map(str, shape))
+        wasm = encode(conf, tmp, name, library_boundary_module(*shape))
+        answers = []
+        for flags in (["--baseline"], [], ["--whole-program"], ["--target-cpu", "x86-64-v2"]):
+            so = tmp / f"{name}-{'-'.join(flags)}.so"
+            run([aot, str(wasm), "--backend", "x64", "--cdylib", "--guard-pages", *flags, "-o", str(so)])
+            answers.append(run_library(so, range(4)))
+            assert answers[-1] == answers[0] == [101, 102, 103, 104], (shape, flags, answers)
+
+
 def library_results_module(seed: int) -> str:
     """Functions with many parameters and results that call each other. Every caller checks all results and traps on a
     wrong one. Each function exists twice: in $s, where the optimizing compiler takes it, and in $t, whose table call
@@ -3749,7 +3821,7 @@ def library_results_module(seed: int) -> str:
     count = 14
     shapes = []
     for f in range(count):
-        params = [rng.choice(types) for _ in range(rng.choice((0, 1, 4, 5, 6, 9, 14, 40)))]
+        params = [rng.choice(types) for _ in range(rng.choice((0, 1, 4, 5, 6, 9, 14, 40, 41, 63, 64)))]
         results = [rng.choice(types) for _ in range(rng.choice((6, 7, 8, 9, 13, 16, 24, 64)))]
         # A result is a parameter plus a constant, or only a constant. What the caller gives decides what it gets.
         gives = []
@@ -3958,6 +4030,7 @@ def main() -> int:
         check_single_target_table(aot, conf, tmp)
         check_entries_start_aligned(aot, conf, tmp)
         check_dropped_vector_width(aot, conf, wgoose, tmp)
+        check_library_boundaries(aot, conf, tmp)
         check_library_results(aot, conf, tmp)
         check_known_branches(aot, conf, tmp)
         check_value_below_branch(aot, conf, tmp)
