@@ -4,7 +4,7 @@ import std;
 import decode.reader;
 import c_api.native;
 
-let VERSION = "0.18.57\x00";
+let VERSION = "0.18.58\x00";
 let EMPTY = "\x00";
 let OOM = "failed to allocate error\x00";
 
