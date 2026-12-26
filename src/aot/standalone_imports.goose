@@ -104,6 +104,7 @@ fn standalone_signature(m: const wdec::Module&, imp: wdec::ImportRec) -> bool {
     if name == "wt_fork_receive" { return integer_result && n == 3; }
     if name == "wt_fork_wait" || name == "wt_fork_poll" { return integer_result && n == 1; }
     if name == "wt_stat_all" { return integer_result && (n == 4 || n == 5); }
+    if name == "wt_list_kinds" { return integer_result && (n == 3 || n == 4); }
     if name == "wt_stat" { return integer_result && (n == 2 || n == 3); }
     if name == "gs_find_pair" { return n == 4 || n == 5; }
     return name == "system" && n <= 2;

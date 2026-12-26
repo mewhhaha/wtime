@@ -4,6 +4,16 @@ All notable changes to `wtime` are documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- `wt_list_kinds` for x86-64 programs lists a directory and says for each entry
+  whether it is a file, a directory or something else, in one call.
+
+### Changed
+
+- x86-64 programs read files of up to 1 MiB without mapping them, and
+  `wt_lanes_open` finds the headers of the regions faster.
+
 ## [0.18.56] - 2026-12-25
 
 ### Added

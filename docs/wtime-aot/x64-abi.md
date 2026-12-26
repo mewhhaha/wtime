@@ -457,6 +457,12 @@ on in the lower half or takes one too. An element has the same index in every pr
 grant: mode, size, modification time and change time in nanoseconds, inode
 and device. It returns 0 for a path that cannot be opened.
 
+`wt_list_kinds(path, out, size) -> i64` stores a line for each entry of a
+directory below a file grant, in no order: `f` for a file, `d` for a directory
+or `?` for a link and anything else, then the name and a newline. It leaves out
+`.`, `..` and names with a newline. The result is the size of the lines, or -1
+for a path that cannot be read and when the lines need more than `size` bytes.
+
 `wt_stat_all(names, length, starts, count, out) -> i32` does this for many
 absolute paths at once. `names` holds the paths, each with a zero byte after it,
 and `length` is the size of them all. `starts` holds one `i64` per path, the
