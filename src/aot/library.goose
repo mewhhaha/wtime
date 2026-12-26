@@ -66,7 +66,16 @@ fn callback_mismatch(m: const wdec::Module&, imp: wdec::ImportRec, typed: bool =
     return "";
 }
 
+// A module can also give `squid:` in place of `wtime:`, as Squid does. The name with `wtime:` counts if it has both.
 fn library_fixed_target(m: const wdec::Module&, funcs: const i64[:], name: const u8[:], arg: bool) -> i64 {
+    let target = library_named_target(m,funcs,name,arg);
+    if target >= 0 { return target; }
+    if name == "wtime:allocate" { return library_named_target(m,funcs,"squid:allocate",arg); }
+    if name == "wtime:reset" { return library_named_target(m,funcs,"squid:reset",arg); }
+    if name == "wtime:finish_invocation" { return library_named_target(m,funcs,"squid:finish_invocation",arg); }
+    return -1;
+}
+fn library_named_target(m: const wdec::Module&, funcs: const i64[:], name: const u8[:], arg: bool) -> i64 {
     var target: i64 = -1;
     for ex in m.exports {
         if ex.kind != wtype::ExternalKind.Func || wdec::mod_slice(m,ex.name) != name { continue; }

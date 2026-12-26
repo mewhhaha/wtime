@@ -74,6 +74,13 @@ All notable changes to `wtime` are documented in this file.
   only copies of locals in between. This is what a compiler writes for a value
   that is made as one case of a sum and then taken apart. The TypeScript compiler
   is another 10% faster with it, and its code 2.5% smaller.
+- In libraries for x64 with `--guard-pages`, functions also go through the
+  optimizing compiler if the module imports host functions. Before, one import
+  was enough to turn it off for the whole module, and a TypeScript compiler
+  written in Squid took 60% longer.
+- Libraries find the allocator of a module under `squid:allocate`,
+  `squid:reset` and `squid:finish_invocation` too, which is what Squid exports.
+  A host callback of such a module could not allocate.
 - `--function-map` also works with `--cdylib --backend x64`.
 - `--native-stack-mib N` also works with `--cdylib --backend x64`, up to 1024.
   The stack of a library was always 8 MiB, too little for a program with deep
