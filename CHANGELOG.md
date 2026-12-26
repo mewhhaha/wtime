@@ -4,6 +4,20 @@ All notable changes to `wtime` are documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- `wt_list_kinds` for x86-64 programs lists a directory and says for each entry
+  whether it is a file, a directory or something else, in one call.
+- `wt_lanes_fill` for x86-64 programs asks for huge pages for a large table that
+  several processes share, which saves a page fault for every 4 KiB in each.
+
+### Changed
+
+- `wt_lanes_open` finds the headers of the regions in x86-64 programs faster.
+- In x64 programs, functions that end with a call to another function jump to it
+  once they have restored their registers, if the optimizing compiler makes them.
+  A function that ends with a call of itself still calls.
+
 ## [0.18.58] - 2026-12-26
 
 ### Changed

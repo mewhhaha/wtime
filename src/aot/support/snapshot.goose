@@ -8,6 +8,7 @@ extern fn guest_globals() -> i64;
 extern fn guest_globals_size() -> i64;
 extern fn guest_region_meta() -> i64; // guest offset of goosew's region table, or -1
 extern fn guest_region_count() -> i64;
+extern fn find_word(start: i64, end: i64, low: i64, size: i64) -> i64;
 extern fn snapshot_slot() -> i64; // address of the image descriptor in .rodata
 extern fn fork_state() -> i64; // address of a word, see child_entry()
 extern fn output_left() -> i64; // bytes that --output-limit still permits
@@ -557,16 +558,18 @@ export fn wt_lanes_open(count: i64) -> i32 {
     if headers <= 0 { return 0; }
     let first = region_word(0, 2);
     let end = if meta + regions * 32 + LANE_TABLE < first { meta + regions * 32 + LANE_TABLE } else { first };
-    var at: i64 = 16;
-    while at < end {
-        let entry = buffer_get(store_address(at));
-        if entry >= meta && entry < meta + regions * 32 && (entry - meta) % 32 == 0 {
+    var at = store_address(16);
+    while true {
+        at = find_word(at, store_address(end), meta, regions * 32);
+        if at >= store_address(end) { break; }
+        let entry = buffer_get(at);
+        if (entry - meta) % 32 == 0 {
             let region = (entry - meta) / 32;
-            let length = buffer_get(store_address(at - 8));
+            let length = buffer_get(at - 8);
             let used = region_word(region, 0) - region_word(region, 2);
-            if buffer_get(store_address(at - 16)) == region_word(region, 2) && length > 0 && used >= length && used % length == 0 && used < lane_middle_for(used / length) &&
+            if buffer_get(at - 16) == region_word(region, 2) && length > 0 && used >= length && used % length == 0 && used < lane_middle_for(used / length) &&
                 buffer_get(headers + region * 8) == 0 {
-                buffer_set(headers + region * 8, at - 16);
+                buffer_set(headers + region * 8, at - 16 - store_address(0));
             }
         }
         at += 8;
@@ -654,6 +657,21 @@ fn lane_ahead(region: i64, lane: i64, end: i64) {
     let _ = sys_madvise(page, HUGE_PAGE, 25); // MADV_COLLAPSE
 }
 
+// Asks for huge pages for elements in a lane that the program will use in no order, so that the pages of a large table
+// do not cost a fault each in every process. The elements keep their values, also those that others store meanwhile.
+export fn wt_lanes_fill(ptr: i64, count: i64, size: i64) -> i32 {
+    guest_check(ptr, count * size);
+    var page = (store_address(ptr) + HUGE_PAGE - 1) & -HUGE_PAGE;
+    let end = store_address(ptr) + count * size;
+    var failed = false;
+    while page + HUGE_PAGE <= end {
+        let _ = sys_madvise(page, 1, 22); // MADV_POPULATE_READ, because it must be mapped before
+        if sys_madvise(page, HUGE_PAGE, 25) != 0 { failed = true; } // MADV_COLLAPSE
+        page += HUGE_PAGE;
+    }
+    return if failed { 0 } else { 1 };
+}
+
 // Makes what this process appended so far part of the images and the memory
 // that the parent keeps.
 export fn wt_lanes_save(lane: i64) -> i32 {
@@ -724,6 +742,53 @@ export fn wt_memory_share(ptr: i64, count: i64, size: i64) -> i32 {
     let end = (store_address(ptr) + count * size) & -PAGE;
     // MAP_SHARED | MAP_FIXED | MAP_ANONYMOUS | MAP_NORESERVE
     return if end > start && sys_map(start, end - start, 3, 0x4031, -1, 0) == start { 1 } else { 0 };
+}
+
+// Stores a line for each name in a directory, in no order: what the entry is, then the name. f stands for a file, d for
+// a directory and ? for a link or anything else, which the caller has to ask about. Like gs_os_list_dir it leaves out
+// names with a newline. Returns the size of the lines, or -1 if the path cannot be read or the lines do not fit in size.
+export fn wt_list_kinds(ptr: i64, len: i64, out_ptr: i64, size: i64) -> i64 {
+    guest_check(out_ptr, size);
+    let fd = open_path(ptr, len, true, 0x90000, 0);
+    if fd < 0 { return -1; }
+    var ok = false;
+    var total: i64 = 0;
+    while true {
+        let n = sys_getdents(fd, input_chunk);
+        if n == -4 { continue; }
+        ok = n == 0;
+        if n <= 0 { break; }
+        // The lines go to the front of the same buffer, because a line is shorter than its entry.
+        var out: i64 = 0;
+        var pos: i64 = 0;
+        while pos < n {
+            let entry = if n - pos < 20 { 0 } else { (input_chunk[pos + 16] as i64) + (input_chunk[pos + 17] as i64) * 256 };
+            if entry < 20 || entry > n - pos { break; }
+            let kind = input_chunk[pos + DIRENT_NAME - 1];
+            let line = out;
+            var at = pos + DIRENT_NAME;
+            pos += entry;
+            input_chunk[out] = if kind == 8 { 'f' } else if kind == 4 { 'd' } else { '?' };
+            out += 1;
+            while at < pos && input_chunk[at] != 0 && input_chunk[at] != 10 {
+                input_chunk[out] = input_chunk[at];
+                out += 1;
+                at += 1;
+            }
+            let name = out - line - 1;
+            if name == 0 || at == pos || input_chunk[at] != 0 || (input_chunk[line + 1] == 46 && (name == 1 || (name == 2 && input_chunk[line + 2] == 46))) {
+                out = line;
+                continue;
+            }
+            input_chunk[out] = 10;
+            out += 1;
+        }
+        if pos < n || out > size - total { break; }
+        guest_store(out_ptr + total, input_chunk[..out]);
+        total += out;
+    }
+    let _ = sys_close(fd);
+    return if ok { total } else { -1 };
 }
 
 // Stores { mode, bytes, mtime ns, ctime ns, inode, device } for a path.
