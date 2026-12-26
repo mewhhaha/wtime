@@ -9,8 +9,8 @@ All notable changes to `wtime` are documented in this file.
 - `--native-stack-mib N` also works with `--cdylib --backend x64`, up to 1024.
   The stack of a library was always 8 MiB, too little for a program with deep
   recursion.
-- A module may have 100 million instructions. The limit was 10 million, and a
-  whole TypeScript compiler written in Squid has more.
+- On Linux x64, `wtime-aot` takes modules with up to 40 million instructions.
+  The limit was 10 million, and a TypeScript compiler written in Squid has 13.
 
 ## [0.18.56] - 2026-12-25
 

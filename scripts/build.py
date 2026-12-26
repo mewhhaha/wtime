@@ -39,7 +39,7 @@ _SUPPORT_CACHE: dict[tuple, bytes] = {}
 # partition. Reserve 64 GiB virtually for the public and private AOT compilers,
 # which is also the most that a standalone ARM64 program can have. The compiler
 # in the Linux x64 package reserves 1 TiB, for modules with larger functions and
-# with up to 100 million instructions.
+# with up to 40 million instructions.
 AOT_PAGES = "1048576"
 AOT_HOST_PAGES = "16777216"
 

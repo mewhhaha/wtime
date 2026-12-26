@@ -145,6 +145,14 @@ fn read_module(input: const u8[:], native: bool, build: bool, launcher: bool, ra
     if (raw.len as u64)>limit { fail_aot(if native { 4 } else { 1 },"input size exceeds maximum module limit"); }
 }
 
+// The compiler in the Linux x64 package has address space for modules with more
+// instructions than the interpreter takes. See AOT_HOST_PAGES in scripts/build.py.
+fn compiler_limits() -> wtype::ResourceLimits {
+    var limits = wtype::limits_default();
+    if wpath::NATIVE_HOST && wbuild::DEFAULT_BACKEND == "x64" { limits.max_instructions = 40000000; }
+    return limits;
+}
+
 // Read the --host module and offer its function exports to the program.
 fn load_host(path: const u8[:], options: const waot::Options&) {
     if options.build || options.cdylib || (options.backend != "x64" && options.backend != "aarch64") {
@@ -157,7 +165,7 @@ fn load_host(path: const u8[:], options: const waot::Options&) {
     }
     var host = wdec::Module {};
     let feats = wtype::features_all_phase3_core();
-    let lims = wtype::limits_default();
+    let lims = compiler_limits();
     let err = wdec::decode_module(waot::HOST_MODULE, feats, lims, host);
     if !wtype::err_is_ok(err) { fail_validation("x64", false, err); }
     for ex in host.exports {
@@ -327,7 +335,7 @@ fn run_aot_compile(
         }
     }
     let feats = wtype::features_all_phase3_core();
-    let lims = wtype::limits_default();
+    let lims = compiler_limits();
     // Profiles count instructions of the original body, so keep it for them.
     var m = wdec::Module { split_host_tail: backend == "x64" && !cdylib && !options.debug && !options.incremental
         && options.generate == 0 && options.profile == 0, .. };
@@ -657,7 +665,7 @@ fn compile_worker(slot: i64, total: i64, input: const u8[:], tag: i64, out: u8[>
     if count > input.len-36 { return false; }
     let raw = input[36+count..];
     let feats = wtype::features_all_phase3_core();
-    let limits = wtype::limits_default();
+    let limits = compiler_limits();
     var m = wdec::Module {};
     let ed = wdec::decode_module(raw,feats,limits,m);
     if !wtype::err_is_ok(ed) || m.bodies.len != count { return false; }
