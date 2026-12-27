@@ -63,13 +63,40 @@ def check(aot, write=False):
     if asm.count(BEGIN) != 1 or asm.count(END) != 1 or asm.index(END) < asm.index(BEGIN):
         raise ValueError("missing or duplicate x64 context block")
     expected = asm[:asm.index(BEGIN)] + render() + asm[asm.index(END)+len(END):]
+    if asm != expected and not write:
+        raise ValueError("stale x64 context, run scripts/x64_context.py --write after review")
+    check_grant_writer((aot / "x64_host.goose").read_text())
     if asm != expected:
-        if not write:
-            raise ValueError("stale x64 context, run scripts/x64_context.py --write after review")
         path.write_text(expected)
-    host = (aot / "x64_host.goose").read_text()
-    if host.count("x64_cmp_ri(a, true, R10, CTX_ENV_LIMIT);\n    x64_jcc(a, CC_AE, invalid);") != 1:
-        raise ValueError("missing or duplicate x64 grant bound")
+
+
+def check_grant_writer(host):
+    # The final valid index touches the next reservation if either the base
+    # or the stride drifts. Review this small emitter as a unit, including
+    # the count update. Ignore indentation, blank lines and line comments.
+    lines = [line.partition("//")[0].strip() for line in host.splitlines()]
+    code = [line for line in lines if line]
+    bound = "x64_cmp_ri(a, true, R10, CTX_ENV_LIMIT);"
+    store = "x64_store_idx64(a, R15, RCX, RSI);"
+    writer = [
+        'host_option(a, "--allow-env", output);',
+        "host_next_arg(a, invalid);",
+        "x64_mov_rm(a, true, R10, R15, ENV_COUNT);",
+        bound,
+        "x64_jcc(a, CC_AE, invalid);",
+        "x64_mov_rr(a, true, RCX, R10);",
+        f"x64_shift_imm(a, true, 4, RCX, {WORD.bit_length() - 1});",
+        "x64_add_ri(a, true, RCX, ENV_KEYS);",
+        store,
+        "x64_add_ri(a, true, R10, 1);",
+        "x64_mov_mr(a, true, R15, ENV_COUNT, R10);",
+        "x64_jmp(a, next);",
+    ]
+    if code.count(writer[0]) != 1 or code.count(store) != 1:
+        raise ValueError("missing or duplicate x64 grant writer")
+    start = code.index(writer[0])
+    if code.count(bound) != 1 or code[start:start + len(writer)] != writer:
+        raise ValueError("unexpected x64 grant bound or indexed store")
 
 
 if __name__ == "__main__":
