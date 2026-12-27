@@ -59,7 +59,6 @@ fn process_import(name: const u8[:]) -> bool {
         name == "gs_find_any" || name == "gs_find_pair" || x64_only_import(name);
 }
 
-let HOST_STATE: i32 = 952; // in the program's context
 let HOST_SIZE: i32 = 120;  // in the host's own context
 
 // Kernel and native memory access for a --host module only.
@@ -210,7 +209,7 @@ fn process_append(a: X64Asm&, reserve: i64, wide: bool, fail: i64, external: boo
 // After a copy of the command context: the thread must neither use the file buffer of its parent nor leave one behind.
 fn no_kept_buffer(a: X64Asm&) {
     x64_sub_ri(a,true,RCX,1); // it was 0
-    x64_mov_mr(a,true,RDI,FILE_BUFFER-1024,RCX);
+    x64_mov_mr(a,true,RDI,FILE_BUFFER-CTX_BYTES,RCX);
 }
 
 // Copies the command context into the control page for a thread that the platform starts. Returns the function to start it
@@ -221,7 +220,7 @@ fn view_worker_entry(a: X64Asm&, entry: i64) {
     x64_mov_rm(a,true,RDI,RSP,8);
     x64_add_ri(a,true,RDI,THREAD_CONTEXT);
     x64_mov_rm(a,true,RSI,R15,SAVED_CTX);
-    x64_mov_ri32(a,RCX,1024);
+    x64_mov_ri32(a,RCX,CTX_BYTES as u32);
     a.code.append([0xf3,0xa4]); // rep movsb
     no_kept_buffer(a);
     x64_lea_rip(a,RAX,0,start);
@@ -251,7 +250,7 @@ fn view_clone_thread(a: X64Asm&, entry: i64, copy_context: bool = true) {
         x64_lea_disp(a,RDI,RDX,128);
         x64_mov_mr(a,true,R8,8,RDI);
         x64_mov_rm(a,true,RSI,R15,SAVED_CTX);
-        x64_mov_ri32(a,RCX,1024);
+        x64_mov_ri32(a,RCX,CTX_BYTES as u32);
         a.code.append([0xf3,0xa4]);
         no_kept_buffer(a);
         x64_mov_rr(a,true,RSI,R8);
@@ -977,7 +976,7 @@ fn host_enter(a: X64Asm&) {
     x64_mov_rm(a, true, R15, R15, HOST_STATE);
     x64_mov_mr(a, true, R15, SAVED_BASE, R12);
     x64_mov_mr(a, true, R15, SAVED_SIZE, R13);
-    x64_lea_disp(a, R14, R15, 1024);
+    x64_lea_disp(a, R14, R15, CTX_BYTES);
     x64_lea_disp(a, R12, R15, 4096);
     x64_mov_rm(a, true, R13, R15, HOST_SIZE);
 }

@@ -658,6 +658,8 @@ def build_all(stage: Path) -> int:
     parser.add_argument("--print-bundle-id", action="store_true",
                         help="Print this source tree's Store bundle producer ID and exit")
     args = parser.parse_args()
+    from x64_context import check as check_x64_context
+    check_x64_context(ROOT / "src/aot")
     if args.print_bundle_id:
         print(bundle_build_id().hex())
         return 0

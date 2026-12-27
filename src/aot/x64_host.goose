@@ -3,28 +3,7 @@ namespace waot;
 import std;
 import aot.x64_asm;
 
-// Standalone process context. Guest clocks share one policy and origin.
-// The timing report uses raw monotonic time independently of that policy.
-let CLOCK_STEP: i32 = 56;
-let CLOCK_ORIGIN: i32 = 64;
-let TIMING_PATH: i32 = 72;
-let START_NS: i32 = 80;
-let END_NS: i32 = 88;
-let RESERVING: i32 = 96;
-let OUTPUT_LIMIT: i32 = 104;
-let DIR_COUNT: i32 = 112;
-let FILE_WRITTEN: i32 = 928;
-let THREAD_CONTROL: i32 = 936;
 let THREAD_CONTEXT: i32 = 1024; // in the control page of a tool's thread: a copy of the context
-let OWNER_CONTROL: i32 = 944; // joined transfer of a trusted command stack
-let FORK_STATE: i32 = 992; // see support/snapshot.goose
-let ROOT_GRANT: i32 = 984; // see support/process.goose
-let FILE_BUFFER: i32 = 1000; // see support/process.goose
-let DIR_FDS: i32 = 128; // 32 pinned directory descriptors
-let ENV_COUNT: i32 = 384;
-let ENV_KEYS: i32 = 392; // at most 64 explicit environment grants
-let ENVP: i32 = 904;
-let PROGRAM: i32 = 912;
 
 fn host_return(a: X64Asm&, argc: i32, result: bool, record: bool = false) {
     x64_pop(a, R11);
@@ -236,7 +215,7 @@ fn host_options(a: X64Asm&) {
     host_option(a, "--allow-env", output);
     host_next_arg(a, invalid);
     x64_mov_rm(a, true, R10, R15, ENV_COUNT);
-    x64_cmp_ri(a, true, R10, 64);
+    x64_cmp_ri(a, true, R10, CTX_ENV_LIMIT);
     x64_jcc(a, CC_AE, invalid);
     x64_mov_rr(a, true, RCX, R10);
     x64_shift_imm(a, true, 4, RCX, 3);
