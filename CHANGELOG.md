@@ -4,17 +4,6 @@ All notable changes to `wtime` are documented in this file.
 
 ## [Unreleased]
 
-## [0.18.59] - 2026-12-27
-
-### Added
-
-- `wt_list_kinds` for x86-64 programs lists a directory and says for each entry
-  whether it is a file, a directory or something else, in one call.
-- `wt_lanes_fill` for x86-64 programs asks for huge pages for a large table that
-  several processes share, which saves a page fault for every 4 KiB in each.
-- `wt_lanes_warm` for x86-64 programs prepares a huge page in another process's
-  lane.
-
 ### Changed
 
 - In x64 libraries with `--guard-pages`, the optimizing compiler also takes
@@ -30,6 +19,20 @@ All notable changes to `wtime` are documented in this file.
   access shows that it cannot trap. Fields that come from memory in one branch
   and are constants in the other become loads from an address that the branch
   chooses. Another 1% of the work of the TypeScript compiler.
+
+## [0.18.59] - 2026-12-27
+
+### Added
+
+- `wt_list_kinds` for x86-64 programs lists a directory and says for each entry
+  whether it is a file, a directory or something else, in one call.
+- `wt_lanes_fill` for x86-64 programs asks for huge pages for a large table that
+  several processes share, which saves a page fault for every 4 KiB in each.
+- `wt_lanes_warm` for x86-64 programs prepares a huge page in another process's
+  lane.
+
+### Changed
+
 - `wt_lanes_open` finds the headers of the regions in x86-64 programs faster.
 - x86-64 programs keep one buffer of 1 MiB for the files that they read, which
   saves a mapping and its page faults for each file.
