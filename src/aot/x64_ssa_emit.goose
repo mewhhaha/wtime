@@ -7,6 +7,7 @@ import decode.module;
 import validate.subtype;
 import aot.x64_asm;
 import aot.x64_ssa;
+import aot.x64_ssa_sink;
 import aot.x64_ssa_alloc;
 import aot.x64_library;
 import aot.x64_tables;
@@ -17,6 +18,7 @@ import aot.x64_counts;
 
 const SSA_SCRATCH: u8 = 15;  // XMM registers that hold no values
 const SSA_SCRATCH2: u8 = 14;
+const SSA_TABLES: i64 = 2048; // how many of the last constants are searched for a record
 
 inline fn ssa_is_gpr(l: i64) -> bool { return l >= 0 && l < 16; }
 inline fn ssa_is_xmm(l: i64) -> bool { return l >= 16 && l < 32; }
@@ -183,6 +185,17 @@ fn ssa_run(s: Ssa&, a: X64Asm&, pos: i64 = -1) {
 fn ssa_batch(s: Ssa&, x: SsaMove) {
     if s.ra_stored[x.result] && x.value == x.result && x.to == LOC_SLOT + x.value && x.pos >= 0 { return; }
     s.ra_batch.push(x);
+}
+
+// The place of a record of constants, which may be one that is there already.
+fn ssa_table(a: X64Asm&, bytes: const u8[:]) -> i64 {
+    while a.rodata.len & 7 != 0 { a.rodata.push(0); }
+    var at = max(a.rodata.len - SSA_TABLES, 0);
+    while at + bytes.len <= a.rodata.len {
+        if a.rodata[at..at + bytes.len] == bytes { return at; }
+        at += 8;
+    }
+    return x64_add_rodata(a, bytes);
 }
 
 // ---- Operands in memory ----
@@ -995,6 +1008,14 @@ fn ssa_emit(s: Ssa&, a: X64Asm&, m: const wdec::Module&, params: i64, traps: X64
                     x64_rex(a, !x.zero, 0, 0, d); a.code.push(0x0F); a.code.push(0xC8 + (d & 7)); // bswap
                 }
             } else if c.op == SO_SELECT { ssa_emit_select(s, a, v, pos); }
+            else if c.op == SO_RECORD {
+                let r = ssa_result_gpr(s, v, pos);
+                let x = s.values[v];
+                let start = (x.imm >> 32) as! i64;
+                x64_mov_rodata_addr(a, r, ssa_table(a, s.tables[start..start + (x.imm & 0xFFFFFFFF) as! i64]));
+                x64_alu_rr(a, true, 0x29, r, R12);
+                if x.c != 0 { x64_alu_ri(a, true, 5, r, x.c); }
+            }
             else if c.op == 0x3F { x64_mov_rm(a, true, ssa_result_gpr(s, v, pos), R15, 0); }
             else if c.op == 0x40 { stubs.mem_grow_used = true; x64_call(a, stubs.mem_grow_lbl); x64_mov_rr(a, s.memory64, RAX, RAX); }
             else if c.op == 0x23 {
@@ -1092,6 +1113,7 @@ fn ssa_compile(s: Ssa&, a: X64Asm&, m: const wdec::Module&, body: i64, traps: X6
     ssa_fill(s, m, ty.len1);
     if s.failed { return false; }
     ssa_mark(s);
+    ssa_sink(s);
     ssa_order_sums(s);
     ssa_find_tails(s, m);
     ssa_layout(s);

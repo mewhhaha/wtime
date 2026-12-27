@@ -21,6 +21,11 @@ All notable changes to `wtime` are documented in this file.
   halving the candidates when they are few or far apart, and only functions that
   the module exports or refers to are candidates. It compared with every function
   of the type in turn, which was 2% of the work of that compiler.
+- The optimizing compiler for x64 reads memory where the value is needed: a load
+  moves into the branch that uses it, and goes away without a user if another
+  access shows that it cannot trap. Fields that come from memory in one branch
+  and are constants in the other become loads from an address that the branch
+  chooses. Another 1% of the work of the TypeScript compiler.
 - `wt_lanes_open` finds the headers of the regions in x86-64 programs faster.
 - In x64 programs, functions that end with a call to another function jump to it
   once they have restored their registers, if the optimizing compiler makes them.

@@ -22,8 +22,9 @@ import aot.x64_tables;
 //                    where that decides a branch or moves a loop test to the end
 //   3. ssa_analyze   order, dominators, loops and estimated frequencies
 //   4. ssa_fill      Wasm instructions become values, each computed once
-//   5. ssa_order_sums decides in which order the parts of long sums are added
-//   6. x64_ssa_alloc.goose and x64_ssa_emit.goose assign registers and write
+//   5. ssa_sink      loads move to the branch that needs them
+//   6. ssa_order_sums decides in which order the parts of long sums are added
+//   7. x64_ssa_alloc.goose and x64_ssa_emit.goose assign registers and write
 //      the machine code
 // A function that uses something this file does not know is left to the
 // one-pass generator in x64_vreg.goose. Both follow the same register ABI.
@@ -55,6 +56,7 @@ const SO_FMAX: u16 = 17;   // a if a > b, else b
 const SO_CHECK: u16 = 18;  // stops the program unless a is below the length of memory
 const SO_CLEAR: u16 = 19;  // makes c bytes at index a zero, 4 to 128
 const SO_SWAP: u16 = 20;   // a with its bytes in reverse order, or the lower four of them if zero is set
+const SO_RECORD: u16 = 22; // the address of a part of `tables`, minus c. The upper half of imm is its start, the lower one its length
 const SO_BORROW: u16 = 21; // a minus the highest bit of b, or plus that bit if scale is 1
 
 const ST_INT: u8 = 0;
@@ -210,6 +212,7 @@ root struct Ssa {
     trap_calls: i64[>..] = [],
     values: SsaValue[>..] = [],
     wides: u64[>..] = [],      // upper halves of vector constants
+    tables: u8[>..] = [],      // records of constants
     ready: i32[>..] = [],      // about when each value is known, in cycles from the start of its loop
     sum_of: i32[>..] = [],     // the sum that a sum is an operand of and nothing else uses
     list: i64[>..] = [],       // values except phis, in order

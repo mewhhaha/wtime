@@ -82,7 +82,7 @@ struct SsaMove {
 fn ssa_operands(s: const Ssa&, v: i64, out: i64[3]&) -> i64 {
     let x = s.values[v];
     let op = x.op;
-    if op == SO_CONST || op == SO_PARAM || op == SO_PHI || op == SO_CALL || op == 0x23 || op == 0x3F { return 0; }
+    if op == SO_CONST || op == SO_PARAM || op == SO_PHI || op == SO_CALL || op == SO_RECORD || op == 0x23 || op == 0x3F { return 0; }
     var n: i64 = 0;
     if x.a >= 0 { out[n] = x.a; n += 1; }
     if op == SO_RESULT || op == SO_MOVI || ssa_loads(op) { return n; }
@@ -788,7 +788,7 @@ fn ssa_lower(s: Ssa&, m: const wdec::Module&, params: i64, isa: i32) {
             let op = x.op;
             if !x.live || x.folded || op == SO_RESULT || op == SO_PARAM { continue; }
             if op == SO_CALL { ssa_lower_call(s, m, b, v, i); continue; }
-            if op == 0x3F { ssa_finish(s, b, op, v, s.ra_uses.len); continue; }
+            if op == 0x3F || op == SO_RECORD { ssa_finish(s, b, op, v, s.ra_uses.len); continue; }
             if ssa_loads(op) || op == 0x23 {
                 s.values[v].stamp = s.ra_writes as! i32;
                 let p = if op == 0x23 { -1 } else { ssa_reg(s, b, x.a) };
