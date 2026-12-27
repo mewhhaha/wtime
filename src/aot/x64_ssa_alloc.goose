@@ -21,6 +21,7 @@ const SSA_PRESERVED: u32 = 0x768;     // RBX, RBP, RSI, R8, R9, R10
 // preserve RSI and R10.
 const SSA_LIBRARY_VOLATILE: u32 = 0xCC7;
 const SSA_LIBRARY_PRESERVED: u32 = 0x6328;
+const SSA_CALLEE: u8 = 6;              // RSI has the place in the table for a call through it: no argument goes there
 const SSA_KEPT: u32 = 0x6028;         // what functions with a stack entry preserve: RBX, RBP, R13, R14
 const SSA_PICK: u8[13] = [0, 1, 2, 7, 6, 11, 10, 3, 5, 8, 9, 13, 14];
 const SSA_RESULTS: u8[7] = [0, 2, 1, 7, 11, 6, 10];
@@ -191,6 +192,7 @@ fn ssa_find_tails(s: Ssa&, m: const wdec::Module&) {
             i -= 1;
         }
         if call < 0 { continue; }
+        if s.values[call].scale == 1 { continue; }
         let f = s.values[call].imm as i64;
         if f == own || s.labels[f] < 0 { continue; }
         let ty = m.subtypes[wdec_func_type(m, f as! u32)];
@@ -673,9 +675,10 @@ fn ssa_places(m: const wdec::Module&, ty: wtype::SubTypeRec, places: i64[>..]&) 
 
 fn ssa_lower_call(s: Ssa&, m: const wdec::Module&, b: i64, v: i64, i: i64) {
     let x = s.values[v];
+    let table = x.scale == 1;
     let f = x.imm as i64;
-    let ty = m.subtypes[wdec_func_type(m, f as! u32)];
-    let fast = s.labels[f] >= 0;
+    let ty = ssa_callee_type(m, x);
+    let fast = table || s.labels[f] >= 0;
     let u = ssa_begin(s);
     let width = ssa_width(m, ty.start1, ty.len1);
     let own = s.places.len;
@@ -683,7 +686,8 @@ fn ssa_lower_call(s: Ssa&, m: const wdec::Module&, b: i64, v: i64, i: i64) {
     let bytes = (words + (if fast { ssa_rest(ty.len2) } else { 0 })) * 8;
     var at = width;
     s.ra_out_bytes = max(s.ra_out_bytes, bytes);
-    for k in 0..x.b {
+    if table { ssa_emit_use(s, s.args[x.a + x.b - 1], USE_ANY, SSA_CALLEE as i64); }
+    for k in 0..ty.len1 {
         let o = s.args[x.a + k];
         at -= if s.values[o].ty == ST_V128 { 2 } else { 1 };
         if fast {
@@ -703,7 +707,7 @@ fn ssa_lower_call(s: Ssa&, m: const wdec::Module&, b: i64, v: i64, i: i64) {
         s.ra_defs.push(SsaDef { value: r as! i32, fixed: to as! i32, .. });
     }
     // A call can stop the program, which later loads may not do first.
-    if s.writes[f] || s.guarded { s.ra_writes += 1; }
+    if table || s.writes[f] || s.guarded { s.ra_writes += 1; }
     s.ra_code.push(SsaInstr { op: SO_CALL, value: v as! i32, bb: b as! i32, uses: u as! i32, uses_len: (s.ra_uses.len - u) as! i32, defs: defs as! i32, defs_len: (s.ra_defs.len - defs) as! i32,
         clobber: if fast { s.vol } else { (s.vol | s.pres) & ~SSA_KEPT }, xmm: true });
 }

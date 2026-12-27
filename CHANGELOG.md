@@ -13,6 +13,10 @@ All notable changes to `wtime` are documented in this file.
 
 ### Changed
 
+- In x64 libraries with `--guard-pages`, the optimizing compiler also takes
+  functions with `call_indirect`, and four times larger ones than before. Such a
+  call passes its arguments in registers. The TypeScript compiler written in
+  Squid does the same work with 3 to 4% fewer instructions.
 - `wt_lanes_open` finds the headers of the regions in x86-64 programs faster.
 - In x64 programs, functions that end with a call to another function jump to it
   once they have restored their registers, if the optimizing compiler makes them.
