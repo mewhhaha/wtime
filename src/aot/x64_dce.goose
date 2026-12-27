@@ -13,6 +13,38 @@ fn dce_mark_func(m: const wdec::Module&, fidx: u32, live: u8[>..]&, work: i64[>.
     work.push(bi);
 }
 
+// Whether the host of a library can give it a reference to one of its own imported functions, which it then can put in a
+// table: as an argument, as the result of an import, or in a global. Such a function changes registers that others preserve.
+fn x64_host_gives_imports(m: const wdec::Module&) -> bool {
+    if m.imported_funcs == 0 { return false; }
+    for ex in m.exports {
+        if ex.kind == wtype::ExternalKind.Global {
+            if ex.index >= m.imported_globals {
+                let ty = m.globals[ex.index - m.imported_globals].ty;
+                if ty.mutable && dce_is_funcref(ty.value) { return true; }
+            }
+            continue;
+        }
+        if ex.kind != wtype::ExternalKind.Func { continue; }
+        let tid, ok = wdec::mod_func_type_idx(m, ex.index);
+        if !ok { return true; }
+        let ty = m.subtypes[tid];
+        for i in ty.len1 { if dce_is_funcref(m.val_types[ty.start1 + i]) { return true; } }
+    }
+    for f in m.imported_funcs {
+        let tid, ok = wdec::mod_func_type_idx(m, f);
+        if !ok { return true; }
+        let ty = m.subtypes[tid];
+        for i in ty.len2 { if dce_is_funcref(m.val_types[ty.start2 + i]) { return true; } }
+    }
+    return false;
+}
+
+fn dce_is_funcref(vt: wtype::ValType) -> bool {
+    let k = vt.ref_type.heap.kind;
+    return vt.kind == wtype::ValKind.Ref && (k == wtype::HeapKind.Func || k == wtype::HeapKind.Defined || k == wtype::HeapKind.ExactDefined);
+}
+
 fn dce_scan_expr_imp(m: const wdec::Module&, sp: wdec::ExprSpan, live: u8[>..]&, work: i64[>..]&, saw_imp_ref: bool&) {
     let end = sp.start + sp.len;
     if sp.start < 0 || end > m.insns.len {
@@ -29,7 +61,7 @@ fn dce_scan_expr_imp(m: const wdec::Module&, sp: wdec::ExprSpan, live: u8[>..]&,
 }
 
 fn dce_seed_roots_imp(m: const wdec::Module&, live: u8[>..]&, work: i64[>..]&, saw_imp_ref: bool&) {
-    if m.imported_funcs > 0 && m.imported_tables > 0 { saw_imp_ref = true; }
+    if m.imported_funcs > 0 && m.imported_tables > 0 || x64_host_gives_imports(m) { saw_imp_ref = true; }
     if m.has_start { dce_mark_func(m, m.start_func, live, work); }
     for ex in m.exports {
         if ex.kind == wtype::ExternalKind.Func { dce_mark_func(m, ex.index, live, work); }

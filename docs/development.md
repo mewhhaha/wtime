@@ -383,6 +383,8 @@ with a loop that it replaces by vector code or skips. The [random tests](../scri
 compare its programs, including those that trap, with `--opt-size` builds, and its libraries
 with the C backend. The [operation tests](../scripts/check_x64_operations.py) run every scalar
 and vector operation on many operands, at each CPU level.
+The [table tests](../scripts/check_x64_table_changes.py) call through tables that instructions,
+segments and the host change, and compare with a model of the table.
 
 The x64 compiler emits repeated stores for long runs of identical eight-byte
 words in active data segments and repeated references in element segments.

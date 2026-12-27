@@ -7,6 +7,7 @@ import types.types;
 import decode.module;
 import validate.subtype;
 import aot.x64_asm;
+import aot.x64_dce;
 import aot.table_refs;
 
 // Tables use a single mapping independent of linear memory. Null is zero,
@@ -184,12 +185,13 @@ fn x64_segments(a: X64Asm&, m: const wdec::Module&, offsets: i64[>..]&, elements
     return true;
 }
 
-// Which functions a table can hold: those that a segment, a global or an instruction refers to, and the exported ones, which
-// a host can put anywhere.
+// Which functions a table can hold: those that a segment, a global or an instruction refers to, the exported ones, which
+// a host can put anywhere, and the imported ones if the host can give the module references.
 fn x64_referenced(m: const wdec::Module&, count: i64) -> bool[>..] {
     var found: bool[>..] = [];
     found.resize(count, false);
     if count == 0 { return found; }
+    if x64_host_gives_imports(m) { for f in 0..min(m.imported_funcs as i64, count) { found[f] = true; } }
     for ins in m.insns { if ins.opcode == 0xD2 && (ins.a as i64) < count { found[ins.a] = true; } }
     for ex in m.exports { if ex.kind == wtype::ExternalKind.Func && (ex.index as i64) < count { found[ex.index] = true; } }
     return found;

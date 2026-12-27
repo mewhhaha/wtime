@@ -3,11 +3,11 @@ import ctypes
 import subprocess
 
 
-def compile_numeric(compiler, tmp, stem, source, backend="c", flags=()):
+def compile_numeric(compiler, tmp, stem, source, backend="c", flags=(), features=("--enable-all",)):
     src = tmp / (stem + ".wat")
     wasm = tmp / (stem + ".wasm")
     src.write_text(source)
-    subprocess.run(["wat2wasm", "--enable-all", src, "-o", wasm], check=True)
+    subprocess.run(["wat2wasm", *features, src, "-o", wasm], check=True)
     lib = subprocess.check_output([compiler, "build", wasm, "--backend", backend, "--cdylib",
                                    "--cache", tmp / "numeric-cache", *flags], text=True, timeout=120).strip()
     api = ctypes.CDLL(lib)

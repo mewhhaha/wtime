@@ -7,6 +7,7 @@ import types.types;
 import decode.module;
 import validate.subtype;
 import aot.x64_asm;
+import aot.x64_dce;
 import aot.x64_reuse;
 import aot.x64_numeric;
 import aot.x64_simd;
@@ -3186,7 +3187,7 @@ fn vs_fast_scalar_params(m: const wdec::Module&, ty: wtype::SubTypeRec) -> i64 {
 // Direct calls can use register entries when the function has no incompatible tail calls.
 // When `allow_fast_tail` is true (standalone native without host tail), functions with <= 5
 // scalar params whose tail calls target <= 5 scalar-param fast functions also use register entries!
-fn vs_prepare_fast_abi(a: X64Asm&, m: const wdec::Module&, fast_lbls: i64[>..]&, library: bool = false, allow_fast_tail: bool = false) {
+fn vs_prepare_fast_abi(a: X64Asm&, m: const wdec::Module&, fast_lbls: i64[>..]&, library: bool = false, allow_fast_tail: bool = false, canon: const i32[:] = []) {
     fast_lbls.clear();
     let total = wdec::mod_total_funcs(m);
     fast_lbls.resize(total, -1);
@@ -3209,6 +3210,10 @@ fn vs_prepare_fast_abi(a: X64Asm&, m: const wdec::Module&, fast_lbls: i64[>..]&,
                     }
                 }
             }
+        }
+        // Identical bodies share the code of one of them, so that one needs the second entry if any of them does.
+        for same, bi in canon {
+            if same >= 0 && direct[(m.imported_funcs as i64) + bi] { direct[(m.imported_funcs as i64) + (same as i64)] = true; }
         }
     }
     var elig: bool[>..] = [];
@@ -3348,7 +3353,7 @@ inline fn vs_ldisp(vs: const X64VState&, offsets: const i32[:], idx: u32) -> i32
 // Check whether any imported function can appear in a table or funcref.
 fn vs_has_import_ref(m: const wdec::Module&) -> bool {
     if m.imported_funcs == 0 { return false; }
-    if m.imported_tables > 0 { return true; }
+    if m.imported_tables > 0 || x64_host_gives_imports(m) { return true; }
     for el in m.elements {
         for k in el.items_start..el.items_start + el.items_len {
             if k < 0 || k >= m.elem_exprs.len { return true; }
