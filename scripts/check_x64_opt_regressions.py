@@ -3977,6 +3977,35 @@ def check_value_below_branch(aot: str, conf: str, tmp: Path) -> None:
         assert run_library(so, (0, 1)) == [200, 200], name
 
 
+def check_kept_float(aot: str, conf: str, tmp: Path) -> None:
+    # The last read of $c waits in $c's register while the block runs, and the call in the block uses that register.
+    more = "".join(f"(local.set {k} (f64.add (local.get {k}) (local.get {k % 6 + 1})))" for k in range(1, 7))
+    starts = "".join(f"(local.set {k} (f64.mul (local.get 0) (f64.const {k + 1})))" for k in range(1, 7))
+    total = "(f64.const 0)" + "".join(f"(f64.add (local.get {k}))" for k in range(1, 7))
+    wasm = encode(conf, tmp, "kept-float", f"""(module
+        (func $f (param f64) (result f64) (local f64 f64 f64 f64 f64 f64 i32) {starts}
+          (loop {more} (br_if 0 (i32.lt_u (local.tee 7 (i32.add (local.get 7) (i32.const 1))) (i32.const 10)))) {total})
+        (func (export "run") (param i32) (result i32) (local $c f64) (local $r f64) (local $s f64) (local $i i32)
+          (loop $next
+            (local.set $s (f64.sub (local.get $s) (local.get $r)))
+            (local.set $c (f64.mul (f64.add (f64.convert_i32_s (local.get $i)) (f64.const 1)) (f64.const 3)))
+            (local.set $c (f64.add (local.get $c) (f64.mul (local.get $c) (local.get $c))))
+            (local.set $s (f64.add (local.get $s) (local.get $c)))
+            (local.get $c)
+            (block $done
+              (if (i32.and (local.get $i) (i32.const 1)) (then (local.set $r (f64.const 7)) (br $done)))
+              (local.set $r (f64.add (call $f (f64.convert_i32_s (local.get $i))) (f64.const 1))))
+            (f64.add (f64.mul (local.get $r) (f64.const 10)))
+            (local.set $s (f64.add (local.get $s)))
+            (br_if $next (i32.lt_s (local.tee $i (i32.add (local.get $i) (i32.const 1))) (local.get 0))))
+          (i32.trunc_sat_f64_s (local.get $s))))""")
+    so = tmp / "kept-float.so"
+    for option in ("--opt-size", "--baseline", "--guard-pages"):
+        run([aot, str(wasm), "--backend", "x64", "--cdylib", option, "-o", str(so)])
+        assert run_library(so, (1, 2, 5)) == [34, 187, 3073088], option
+        so.unlink()
+
+
 def run_library(so: Path, values) -> list[int]:
     """What the export `run` of a library gives for each value."""
     lib = ctypes.CDLL(str(so))
@@ -4034,6 +4063,7 @@ def main() -> int:
         check_library_results(aot, conf, tmp)
         check_known_branches(aot, conf, tmp)
         check_value_below_branch(aot, conf, tmp)
+        check_kept_float(aot, conf, tmp)
         check_simd_constants(aot, conf, tmp)
         check_simd_trunc_sat(aot, conf, tmp)
         check_scalar_fp_and_sse2_fill(aot, conf, tmp)

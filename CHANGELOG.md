@@ -24,6 +24,12 @@ All notable changes to `wtime` are documented in this file.
   once they have restored their registers, if the optimizing compiler makes them.
   A function that ends with a call of itself still calls.
 
+### Fixed
+
+- In x64 programs and libraries, a float that was read from a local just before a
+  block could change when the block called a function. This needed the read to be
+  the last one of that local, or the local to be set again before the next read.
+
 ## [0.18.58] - 2026-12-26
 
 ### Changed
