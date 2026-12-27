@@ -4888,7 +4888,7 @@ fn compile_x64_emit_opt_bodies(
     let use_fast_disp = (!cdylib || !a.exceptions) && !spectre && pgo == null && !a.recording_layout && !a.splitting && !a.outlining && m.tables.len > 0 && !has_imp_ref;
     let allow_fast_tail = !cdylib && !spectre && pgo == null && !a.recording_layout && !a.splitting && !a.outlining && !has_imp_ref;
     var fast_lbls: i64[>..] = [];
-    vs_prepare_fast_abi(a, m, fast_lbls, stack_trap >= 0, allow_fast_tail);
+    vs_prepare_fast_abi(a, m, fast_lbls, stack_trap >= 0, allow_fast_tail, canon);
     x64_map_record(func_lbls, fast_lbls);
     var all_cold_stubs = ColdStubPool {
         allow_traps: !library && !a.exceptions,

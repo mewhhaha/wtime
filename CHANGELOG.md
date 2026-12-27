@@ -25,6 +25,19 @@ All notable changes to `wtime` are documented in this file.
   and are constants in the other become loads from an address that the branch
   chooses. Another 1% of the work of the TypeScript compiler.
 
+### Fixed
+
+- An x64 library could crash the host in a call through a table when two
+  functions have the same type and code, and only the later one is in an element
+  segment. With a direct call of the later one, such a module could fail to
+  compile. With `--guard-pages` this only happened to modules that the optimizing
+  compiler does not take, such as those with two memories. Older versions have
+  this mistake too.
+- In x64 libraries, a host can give the module a reference to one of its own
+  imported functions, as an argument, a result or a global. A call of it through
+  a table or with `call_ref` changed values that the caller keeps in registers,
+  which could also make a loop run forever.
+
 ## [0.18.59] - 2026-12-27
 
 ### Added
