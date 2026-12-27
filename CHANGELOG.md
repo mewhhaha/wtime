@@ -4,6 +4,8 @@ All notable changes to `wtime` are documented in this file.
 
 ## [Unreleased]
 
+## [0.18.59] - 2026-12-27
+
 ### Added
 
 - `wt_list_kinds` for x86-64 programs lists a directory and says for each entry
