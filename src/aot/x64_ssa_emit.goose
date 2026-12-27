@@ -616,6 +616,10 @@ fn ssa_emit_store(s: Ssa&, a: X64Asm&, v: i64, pos: i64) {
 fn ssa_emit_other(s: Ssa&, a: X64Asm&, v: i64, pos: i64) {
     let x = s.values[v];
     let op = x.op;
+    if (op == 0xA7 || op == 0xAC) && s.values[x.a].folded {
+        ssa_load_operand(s, a, op == 0xAC, if op == 0xAC { 0x63 } else { 0x8B }, ssa_result_gpr(s, v, pos), x.a, pos);
+        return;
+    }
     if op == 0xA7 { ssa_to_reg(s, a, false, ssa_result_gpr(s, v, pos), ssa_loc(s, x.a, pos), true); return; }
     if op == 0xAC {
         let d = ssa_result_gpr(s, v, pos);
@@ -977,8 +981,10 @@ fn ssa_emit(s: Ssa&, a: X64Asm&, m: const wdec::Module&, params: i64, traps: X64
                     x64_bind(a, done);
                 } else {
                     x64_setcc(a, cc, d);
-                    x64_movzx_r8(a, d, d);
-                    ssa_zero_known(a, false, d, cc, false);
+                    if !s.values[v].rough {
+                        x64_movzx_r8(a, d, d);
+                        ssa_zero_known(a, false, d, cc, false);
+                    }
                 }
             } else if c.op >= 0x6A && c.op <= 0x78 || c.op >= 0x7C && c.op <= 0x8A { ssa_emit_binary(s, a, v, pos, traps); }
             else if c.op >= 0xFD00 { ssa_emit_simd(s, a, v, pos); }

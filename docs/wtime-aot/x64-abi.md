@@ -252,9 +252,11 @@ pops results in reverse order into the caller's slots and registers.
     retain software checks. Legacy direct exports also retain explicit
     checks because they lack a recoverable host frame. The embedding host
     must keep the chained handler installed while using guarded instances.
-    For optimized single-memory modules without imports, generated functions
-    can use R13 and R14 for locals, addressing the byte length and globals
-    at offsets 40 and 128 from R15. The constructor stores CPU capability
+    For optimized single-memory modules, with or without host callbacks,
+    generated functions can use R13 and R14 for locals, addressing the byte
+    length and globals at offsets 40 and 128 from R15. A callback keeps both
+    registers, as the C ABI asks, and the length field stays right when it
+    allocates. The constructor stores CPU capability
     bits alongside the initialization flag at offset 48.
   - Standalone static `ET_EXEC` binaries targeting `memory32` (on both
     `--backend x64` and `--backend aarch64`) enable `8 GiB + 64 KiB` `PROT_NONE`
@@ -322,6 +324,8 @@ All three cdylib backends (`x64`, `aarch64`, `c`) expose the 18 core Library Pro
   returns). Any pointer returned by `wtime_aot_mem_data` or
   `wtime_aot_active_mem_data` is valid only until the next `wtime_aot_mem_grow`,
   guest call, or `wtime_aot_drop`.
+- The allocator of a module is its export `wtime:allocate`, or `squid:allocate`
+  if it has none. The same goes for `wtime:reset` and `wtime:finish_invocation`.
 - Active callback APIs (valid only inside `host_fn`): `wtime_aot_active_mem_data`,
   `wtime_aot_active_allocate`, `wtime_aot_active_reset`,
   `wtime_aot_active_get_global`. Synchronous callback reentry is capped at

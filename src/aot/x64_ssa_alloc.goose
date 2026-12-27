@@ -238,17 +238,13 @@ fn ssa_layout(s: Ssa&) {
             if s.blocks[p].rpo < s.blocks[b].rpo && ssa_reaches(s, p, b) { s.marks[b] += 1; }
         }
     }
+    // First what runs often, of that the inner loops, and of those what came last.
+    s.ra_turns.clear();
+    s.ra_turns.push(0);
     s.work.push(0);
     while s.work.len > 0 {
-        var best = s.work.len - 1;
-        var i = best - 1;
-        while i >= 0 && i >= s.work.len - 200 {
-            if s.work[i] >> 32 > s.work[best] >> 32 { best = i; }
-            i -= 1;
-        }
-        let b = s.work[best] & 0xFFFFFFFF;
-        for k in best + 1..s.work.len { s.work[k - 1] = s.work[k]; }
-        s.work.pop();
+        let b = s.ra_turns[-s.work[0] & 0xFFFFFFFF];
+        heap_pop(s.work);
         s.ra_layout.push(b);
         let n = ssa_succ_count(s, b);
         var hot = n - 1;
@@ -265,8 +261,11 @@ fn ssa_layout(s: Ssa&) {
             }
             if again { continue; }
             s.marks[t] -= 1;
-            // First what runs often, of that the inner loops.
-            if s.marks[t] == 0 { let often: i64 = if ssa_rare(s, t) { 0 } else { 1 << 24 }; s.work.push((often + s.blocks[t].depth) << 32 | t); }
+            if s.marks[t] == 0 {
+                let often: i64 = if ssa_rare(s, t) { 0 } else { 1 << 24 };
+                heap_push(s.work, -((often + s.blocks[t].depth) << 32 | s.ra_turns.len));
+                s.ra_turns.push(t);
+            }
         }
     }
 }
@@ -503,8 +502,26 @@ fn ssa_scaled(s: Ssa&, b: i64, v: i64, w32: bool) -> bool {
     return true;
 }
 
+// Whether a value is 0 or 1 because of how it is computed.
+fn ssa_boolean(s: const Ssa&, v: i64) -> bool {
+    var x = v;
+    for i in 0..8 {
+        let y = s.values[x];
+        if ssa_compares(y.op) { return !y.rough; }
+        if y.op != 0x71 { return false; }
+        if ssa_compares(s.values[y.b].op) && !s.values[y.b].rough { return true; }
+        x = y.a;
+    }
+    return false;
+}
+
 fn ssa_lower_binary(s: Ssa&, b: i64, v: i64, isa: i32) {
     let x = s.values[v];
+    if x.op == 0x71 {
+        // One side that is 0 or 1 clears the upper bits of the other.
+        let one = if ssa_boolean(s, x.a) { x.b } else if ssa_boolean(s, x.b) { x.a } else { -1 };
+        if one >= 0 && one != x.a + x.b - one && s.values[one].uses == 1 && ssa_compares(s.values[one].op) { s.values[one].rough = true; }
+    }
     let w32 = x.op <= 0x78;
     let base: u16 = if w32 { 0x6A } else { 0x7C };
     let k = x.op - base;
@@ -863,6 +880,12 @@ fn ssa_lower(s: Ssa&, m: const wdec::Module&, params: i64, isa: i32) {
             if op == SO_SELECT { ssa_lower_select(s, b, v, isa); continue; }
             if op >= 0xFD00 { ssa_lower_simd(s, b, v, isa); continue; }
             if ssa_lower_float(s, b, v) { continue; }
+            if (op == 0xA7 || op == 0xAC) && ssa_is_load(s, x.a, op == 0xA7) && ssa_absorb(s, b, x.a) {
+                let u = ssa_begin(s);
+                ssa_use_load(s, x.a);
+                ssa_finish(s, b, op, v, u);
+                continue;
+            }
             let p = ssa_reg(s, b, x.a);
             let q = if x.b >= 0 { ssa_reg(s, b, x.b) } else { -1 };
             s.values[v].a = p as! i32;

@@ -5088,18 +5088,7 @@ fn compile_x64_emit_all(
         && !m.memories[0].shared
         && m.memories[0].index_type == wtype::IndexType.I64
         && m.memories[0].page_size_log2 == 16;
-    // With no imports or extra memories, guest calls never switch to a
-    // host view. Use the existing length field as the sole source of truth
-    // across grow, trap and return. The standalone layout starts at 1024.
-    let cache_session = session;
-    let incremental = if cache_session { cache_session.enabled } else { false };
-    if library && implicit_guards && m.imported_funcs == 0 && m.memories.len == 1
-        && !a.native_gc && !a.exceptions && !a.baseline && !debug_info && !a.small
-        && pgo == null && pblobs == null && !incremental {
-        a.mem0_len_slot = XL_LENGTH;
-        a.globals_offset = 128;
-        a.free_r13_r14 = true;
-    }
+    if library { x64_free_library_registers(a,m,guards,spectre,debug_info,thread,pgo,pblobs != null,session); }
     a.implicit_guards = implicit_guards;
     a.implicit_guards64 = implicit_guards64;
     a.trusted64 = implicit_guards64 && x64_trusted_memory;
@@ -5671,6 +5660,24 @@ fn compile_x64_emit_all(
     return wtype::err_ok();
 }
 
+// Without extra memories, guest calls never switch to a host view. Use the
+// existing length field as the sole source of truth across grow, trap, return
+// and callbacks, which keep R13 and R14 as any C function does. The import
+// stubs come before the functions and need to know this too. The standalone
+// layout starts at 1024.
+fn x64_free_library_registers(a: X64Asm&, m: const wdec::Module&, guards: bool, spectre: bool, debug_info: bool, thread: i64,
+    pgo: const Pgo&?, parallel: bool, session: StoreSession&?) {
+    let cache_session = session;
+    let incremental = if cache_session { cache_session.enabled } else { false };
+    if !guards || a.direct_exports || a.windows_abi || spectre || a.recording_layout || a.platform_call >= 0 || thread >= 0
+        || a.native_gc || a.exceptions || a.baseline || debug_info || a.small || pgo != null || parallel || incremental
+        || m.imported_memories != 0 || m.memories.len != 1 || m.memories[0].shared
+        || m.memories[0].index_type != wtype::IndexType.I32 || m.memories[0].page_size_log2 != 16 { return; }
+    a.mem0_len_slot = XL_LENGTH;
+    a.globals_offset = 128;
+    a.free_r13_r14 = true;
+}
+
 fn compile_x64_after_imports(
     a: X64Asm&,
     m: const wdec::Module&,
@@ -5963,6 +5970,7 @@ fn compile_x64_with_labels<Finish,Bind>(
         if !wtype::err_is_ok(e) { return e; }
         a.host_init = extra.init;
     }
+    if library { x64_free_library_registers(a,m,guards,spectre,debug_info,thread,pgo,pblobs != null,session); }
     var shared_callbacks: i64[>..] = [];
     if library && m.imported_funcs >= 128 { shared_callbacks.resize(m.subtypes.len,-1); }
     // Bind import stubs

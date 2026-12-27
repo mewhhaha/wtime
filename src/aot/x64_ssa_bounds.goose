@@ -58,11 +58,11 @@ fn ssa_narrow(x: SsaBounds, op: u16, holds: bool, n: u64) -> SsaBounds {
 // Uses the branches that lead to the start of a block.
 fn ssa_guards(s: Ssa&, b: i64, v: i64, known: SsaBounds) -> SsaBounds {
     var x = known;
-    var at = b;
+    var at = s.blocks[b].gate;
     while at != 0 && s.tries > 0 {
         s.tries -= 1;
         let p = s.blocks[at].idom;
-        if s.blocks[at].preds == 1 && s.blocks[p].term == SO_BRANCH && s.blocks[p].s0 != s.blocks[p].s1 {
+        if s.blocks[p].term == SO_BRANCH {
             let holds = s.blocks[p].s0 == at;
             var c = s.blocks[p].cond;
             // All parts of what `or` joins are zero if the whole is, and none of what `and` joins if the whole is not.
@@ -73,7 +73,7 @@ fn ssa_guards(s: Ssa&, b: i64, v: i64, known: SsaBounds) -> SsaBounds {
             }
             x = ssa_guard(s, c, holds, v, x);
         }
-        at = p;
+        at = s.blocks[p].gate;
     }
     return x;
 }

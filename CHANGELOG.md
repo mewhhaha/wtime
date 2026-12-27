@@ -22,6 +22,15 @@ All notable changes to `wtime` are documented in this file.
 
 ### Changed
 
+- Programs from modules of more than 256 KiB use the optimizing compiler for x64
+  too, for their busiest loops. Until now they got none of it. Brotli takes 12
+  to 16% less time, unpacking Zstandard 21%, packing it 6% and unpacking gzip
+  12%. `wtime-aot` picks the functions that do the most for each call, until a
+  fixed amount of compile time is used up: about 60 ms, shared by the threads.
+  A module of 7 MB takes 6% longer to compile, one of 364 KB 16% longer, or
+  twice as long with one thread.
+- `wtime-aot` for x64 uses up to 8 threads for modules of 0.3 to 1 MB when
+  `--jobs` is not given. It used 2 to 7.
 - The optimizing compiler for x64 adds the parts of long sums in the order in
   which they are known, which hash functions gain from: SHA-512 takes 18% less
   time and BLAKE2b 9%. It also finds byte swaps written with rotations to the
@@ -31,6 +40,10 @@ All notable changes to `wtime` are documented in this file.
   numbers: a choice made with a mask is a conditional move, still without a
   branch, and a borrow from the next part takes two instructions instead of
   three. P-256 takes 6% less time.
+- The optimizing compiler for x64 widens a number while it reads it from memory
+  and leaves out masks that a write of one or two bytes ignores. Loops of a few
+  rounds no longer go through the test that lets longer ones check their indexes
+  only once. Packing with Brotli takes 4% fewer instructions.
 - Functions with thousands of locals compile up to 19% faster, a program of
   12 MB 10%.
 
@@ -61,6 +74,13 @@ All notable changes to `wtime` are documented in this file.
   only copies of locals in between. This is what a compiler writes for a value
   that is made as one case of a sum and then taken apart. The TypeScript compiler
   is another 10% faster with it, and its code 2.5% smaller.
+- In libraries for x64 with `--guard-pages`, functions also go through the
+  optimizing compiler if the module imports host functions. Before, one import
+  was enough to turn it off for the whole module, and a TypeScript compiler
+  written in Squid took 60% longer.
+- Libraries find the allocator of a module under `squid:allocate`,
+  `squid:reset` and `squid:finish_invocation` too, which is what Squid exports.
+  A host callback of such a module could not allocate.
 - `--function-map` also works with `--cdylib --backend x64`.
 - `--native-stack-mib N` also works with `--cdylib --backend x64`, up to 1024.
   The stack of a library was always 8 MiB, too little for a program with deep

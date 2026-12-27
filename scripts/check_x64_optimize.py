@@ -40,7 +40,8 @@ def constant(rng, kind):
 
 
 class Function:
-    def __init__(self, rng, name, earlier, traps=False, wide=True):
+    def __init__(self, rng, name, earlier, traps=False, wide=True, asks=False):
+        self.asks = asks
         self.rng = rng
         self.traps = traps  # some operations trap
         self.wide = wide  # addresses have 64 bits
@@ -96,6 +97,8 @@ class Function:
         rng = self.rng
         if self.small:
             depth = min(depth, 1)
+        if self.asks and kind == "i32" and rng.random() < 0.05:
+            return f"(call $host {self.value(kind, depth - 1)})"
         if depth <= 0 or rng.random() < 0.2:
             return constant(rng, kind) if rng.random() < 0.3 else self.get(kind)
         roll = rng.random()
@@ -487,11 +490,11 @@ HELPERS = """(global $i32 (mut i32) (i32.const 7))
         (if (result f32) (f32.eq (local.get 0) (local.get 0)) (then (local.get 0)) (else (f32.const 7))))"""
 
 
-def exports(rng, count, wide):
+def exports(rng, count, wide, asks=False):
     """Random functions, some of which trap, an export c0, c1, ... for each call, and an export with a hash of all state."""
     functions = []
     for index in range(count):
-        functions.append(Function(rng, f"f{index}", functions[-8:], True, wide))
+        functions.append(Function(rng, f"f{index}", functions[-8:], True, wide, asks))
     texts = [function.text() for function in functions]
     bits = {"i64": "{}", "i32": "(i64.extend_i32_u {})", "f64": "(i64.reinterpret_f64 (call $clean_f64 {}))", "f32": "(i64.extend_i32_u (i32.reinterpret_f32 (call $clean_f32 {})))",
             "v128": "(i64x2.extract_lane 0 (i8x16.shuffle 0 1 18 19 4 5 30 31 8 9 10 11 12 13 14 15 {0} {0}))"}
@@ -517,8 +520,33 @@ def exports(rng, count, wide):
       {"".join(texts)} {"".join(calls)}"""
 
 
-def library(rng, count):
-    return f"(module {exports(rng, count, False)})"
+def library(rng, count, asks=False):
+    """With `asks`, functions call the host, which can allocate. That changes a global and the size of memory."""
+    if not asks:
+        return f"(module {exports(rng, count, False)})"
+    return f"""(module (import "env" "host" (func $host (param i32) (result i32))) {exports(rng, count, False, True)}
+      (func (export "squid:allocate") (param i32) (result i32)
+        (global.set $i32 (i32.add (global.get $i32) (local.get 0)))
+        (drop (memory.grow (i32.eqz (i32.and (local.get 0) (i32.const 7)))))
+        (i32.xor (global.get $i32) (memory.size))))"""
+
+
+HOST = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint64, ctypes.c_uint64, ctypes.POINTER(ctypes.c_uint64))
+
+
+def host_for(library):
+    """Answers with the argument, what the library allocates and how long memory is. It fails for some arguments."""
+    def answer(data, active, number, token, argument, result):
+        argument &= 0xFFFFFFFF
+        if argument % 61 == 60:
+            return 1
+        place, trap, memory, length = ctypes.c_uint32(), ctypes.c_uint8(), ctypes.c_void_p(), ctypes.c_size_t()
+        if argument % 3 == 0 and library[0].wtime_aot_active_allocate(ctypes.c_void_p(active), argument, ctypes.byref(place), ctypes.byref(trap)):
+            return 1
+        library[0].wtime_aot_active_mem_data(ctypes.c_void_p(active), ctypes.byref(memory), ctypes.byref(length))
+        result[0] = (argument * 31 + place.value + length.value) % 2**32
+        return 0
+    return HOST(answer)
 
 
 def checked(rng, count, wide):
@@ -607,9 +635,9 @@ def shapes():
            "(i64.div_u (local.get $x) (local.get $x))))")
 
 
-def open_library(aot, directory, name, source, backend, options):
+def open_library(aot, directory, name, source, backend, options, host=None):
     api = compile_numeric(aot, directory, name, source, backend, options)
-    context = api.wtime_aot_new(None, None, 0, ctypes.byref(ctypes.c_uint8()))
+    context = api.wtime_aot_new(None, host, 0, ctypes.byref(ctypes.c_uint8()))
     assert context
     return api, context
 
@@ -622,10 +650,13 @@ def check_libraries(args, directory):
         targets.append("x86-64-v4")
     checked = traps = 0
     for seed in range(args.first, args.first + args.libraries):
-        source = library(random.Random(seed), args.functions)
+        source = library(random.Random(seed), args.functions, seed % 2 == 0)
         expected = None
         for name, backend, options in [("c", "c", ["--c-opt", "O1"])] + [(cpu, "x64", ["--guard-pages", "--target-cpu", cpu]) for cpu in targets]:
-            api, context = open_library(args.aot, directory, f"s{seed}-{name}", source, backend, options)
+            opened = []
+            host = host_for(opened)
+            api, context = open_library(args.aot, directory, f"s{seed}-{name}", source, backend, options, host)
+            opened.append(api)
             results = []
             for number in range(3 * args.functions):
                 results.append(call_export(api, context, f"c{number}".encode(), 0))
@@ -677,8 +708,9 @@ def check_programs(args, directory):
         rng = random.Random(seed)
         wat.write_text(checked(rng, args.functions, seed % 3 != 0))
         subprocess.run(["wat2wasm", "--enable-memory64", wat, "-o", wasm], check=True)
-        if seed % 2:  # modules of 64 KiB and more are compiled in parallel
-            wasm.write_bytes(wasm.read_bytes() + b"\0\x84\x80\x04\x03pad" + bytes(65536))
+        if seed % 2:  # modules of 8 KiB and more are compiled in parallel, those above 256 KiB with fewer optimizations
+            size = 65540 if seed % 4 == 1 else 262148
+            wasm.write_bytes(wasm.read_bytes() + bytes([0, size & 127 | 128, size >> 7 & 127 | 128, size >> 14, 3]) + b"pad" + bytes(size - 4))
         programs = []
         for name, options in [("small", ["--opt-size"]), ("usual", []), ("one", ["--jobs", "1", "--target-cpu", "x86-64-v2"]), ("whole", ["--whole-program"])]:
             programs.append(directory / f"p-{name}")
