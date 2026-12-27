@@ -484,6 +484,7 @@ def main():
           (import "env" "wt_fork_wait" (func $wait (param i64) (result i64)))
           (import "env" "wt_lanes_open" (func $open (param i64) (result i32)))
           (import "env" "wt_lanes_settle" (func $settle (param i64) (result i32)))
+          (import "env" "wt_lanes_renew" (func $renew (param i64) (result i32)))
           (import "env" "wt_lanes_fill" (func $fill (param i64 i64 i64) (result i32)))
           (import "env" "wt_lanes_warm" (func $warm (param i64 i64 i64 i64) (result i32)))
           (import "env" "wt_lanes_enter" (func $enter (param i64) (result i32)))
@@ -514,7 +515,16 @@ def main():
             i64.const 700 i64.load i64.load call $print
             i64.const 708 i64.load i64.eqz if else i64.const 708 i64.load i64.load call $print end)
           (func (export "goose.reserve") (param i64 i64) (result i64) i64.const 512)
-          (func (export "wt_resume") call $all)
+          (func (export "wt_resume") (local $child i64)
+            call $all
+            i64.const 3 call $renew call $flag ;; there is no such lane
+            i64.const 1 call $renew call $flag
+            call $fork local.tee $child i64.eqz if
+              i64.const 700 i64.load i64.const 98 i64.store
+              i64.const 1 i64.const 9 call $append return end
+            local.get $child i64.const 0 i64.const 8 call $receive drop i64.const 708 i64.const 512 i64.load i64.store
+            local.get $child call $wait call $print
+            call $all)
           (func (export "_start") (local $a i64) (local $b i64) (local $c i64)
             i64.const 4 call $push drop
             i64.const 3 call $open call $flag
@@ -527,6 +537,7 @@ def main():
             i64.const 700 i64.load i64.const 8 i64.const 3 i64.const 0 call $warm call $flag ;; there is no such lane
             i64.const 700 i64.load i64.const 8 i64.const 0 i64.const 4096 call $warm call $flag ;; nor such a page
             local.get $a call $wait call $print
+            i64.const 1 call $renew call $flag ;; they are still shared
             i64.const 1 call $settle call $flag
             i64.const 1 call $settle call $flag
             call $close call $flag
@@ -543,8 +554,8 @@ def main():
             call $all))""".replace("HEADERS", text(headers)).replace("REGIONS", text(regions)))
         subprocess.run([args.wat2wasm, "--enable-memory64", wat, "-o", wasm], check=True)
         subprocess.run([aot, wasm, "--backend", "x64", "-o", program], check=True)
-        check(run(program, "--allow-fork", "--allow-files", tmp), ["1", "0", "0", "0", "0", "1", "0", "0", "0", "1", "0", "11", "8"])
-        check(run(image), ["11", "0"])
+        check(run(program, "--allow-fork", "--allow-files", tmp), ["1", "0", "0", "0", "0", "0", "1", "0", "0", "0", "1", "0", "11", "8"])
+        check(run(image, "--allow-fork"), ["11", "0", "0", "1", "0", "11", "9"])
 
         # Whole pages of a shared part of memory are cleared and then the same in all processes. The rest stays private.
         wat.write_text("""(module
