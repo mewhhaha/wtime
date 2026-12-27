@@ -207,12 +207,6 @@ fn root_grant() -> i64 {
 // Static data is not cleared for each call, unlike a local array.
 var QUICK: u8[4096] = [0; 4096];
 
-fn path_word(b: const u8[:]) -> u64 {
-    assert(b.len >= 8);
-    return (b[0] as u64) | ((b[1] as u64) << 8) | ((b[2] as u64) << 16) | ((b[3] as u64) << 24) |
-        ((b[4] as u64) << 32) | ((b[5] as u64) << 40) | ((b[6] as u64) << 48) | ((b[7] as u64) << 56);
-}
-
 // Marks the highest bit of each byte that is c. A mark above another one can be wrong.
 inline fn marks_of(word: u64, c: u8) -> u64 {
     let w = word ^ ((c as u64) * 0x0101010101010101);
@@ -239,7 +233,7 @@ fn quick_name(ptr: i64, len: i64) -> i64 {
     var before: u64 = 0x80; // marks a slash before the next byte
     while i < n {
         if i + 8 <= n {
-            let word = path_word(QUICK[i..i + 8]);
+            let word = buffer_get(store_address(ptr) + 1 + i) as! u64;
             let slashes = marks_of(word, '/');
             let ends = slashes | marks_of(word, '.');
             if (marks_of(word, 0) | (((slashes << 8) | before) & ends)) == 0 {
@@ -358,6 +352,7 @@ extern fn free_buffer(buf: i64, size: i64) -> i64;
 extern fn read_buffer(fd: i64, buf: i64, size: i64) -> i64;
 extern fn append_buffer(control: i64, buf: i64, size: i64);
 extern fn buffer_get(addr: i64) -> i64;
+extern fn store_address(offset: i64) -> i64;
 extern fn buffer_set(addr: i64, value: i64);
 extern fn buffer_byte(addr: i64) -> u8;
 extern fn buffer_put(addr: i64, value: u8);
