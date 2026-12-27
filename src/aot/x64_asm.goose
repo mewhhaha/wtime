@@ -22,8 +22,38 @@ let R12: u8 = 12;
 let R13: u8 = 13;
 let R14: u8 = 14;
 let R15: u8 = 15;
-// Capability bits 0..1 share the library initialization word (bit 2).
-let HW_CAPS_SLOT: i32 = 48;
+// HW_CAPS_SLOT bits 0..1 share the library initialization word (bit 2).
+// BEGIN standalone context (scripts/x64_context.py)
+const CTX_BYTES: i32 = 1024;
+const CTX_ENV_LIMIT: i32 = 64;
+const CTX_CORE: i32 = 0; // [0, 48)
+const HW_CAPS_SLOT: i32 = 48; // [48, 56)
+const CLOCK_STEP: i32 = 56; // [56, 64)
+const CLOCK_ORIGIN: i32 = 64; // [64, 72)
+const TIMING_PATH: i32 = 72; // [72, 80)
+const START_NS: i32 = 80; // [80, 88)
+const END_NS: i32 = 88; // [88, 96)
+const RESERVING: i32 = 96; // [96, 104)
+const OUTPUT_LIMIT: i32 = 104; // [104, 112)
+const DIR_COUNT: i32 = 112; // [112, 120)
+const TABLE_BASE: i32 = 120; // [120, 128)
+const DIR_FDS: i32 = 128; // [128, 384)
+const ENV_COUNT: i32 = 384; // [384, 392)
+const ENV_KEYS: i32 = 392; // [392, 904)
+const ENVP: i32 = 904; // [904, 912)
+const PROGRAM: i32 = 912; // [912, 920)
+const CTX_PROFILE: i32 = 920; // [920, 928)
+const FILE_WRITTEN: i32 = 928; // [928, 936)
+const THREAD_CONTROL: i32 = 936; // [936, 944)
+const OWNER_CONTROL: i32 = 944; // [944, 952)
+const HOST_STATE: i32 = 952; // [952, 960)
+const FAST_DISP_SLOT: i32 = 960; // [960, 968)
+const CTX_MEM0_LEN: i32 = 968; // [968, 976)
+const CTX_RESERVED: i32 = 976; // [976, 984)
+const ROOT_GRANT: i32 = 984; // [984, 992)
+const FORK_STATE: i32 = 992; // [992, 1000)
+const FILE_BUFFER: i32 = 1000; // [1000, 1008)
+// END standalone context
 // --function-map: fast-entry label of each wasm function, then the finished
 // "address index" lines.
 var x64_map_functions: bool = false;
@@ -258,8 +288,8 @@ root struct X64Asm {
     static_table0_slots: i32[>..] = [],
     free_r13_r14: bool = false,
     host_init: i64 = -1, // sets up a --host module's memory
-    mem0_len_slot: i32 = 968,
-    globals_offset: i32 = 1024,
+    mem0_len_slot: i32 = CTX_MEM0_LEN,
+    globals_offset: i32 = CTX_BYTES,
     free_r14: bool = false,
     view: i64 = 0, // if not 0, R14 holds the address of memory 0 plus this instead of the globals
     import_ref_state: u8 = 0, // 0=unknown, 1=false, 2=true
@@ -288,7 +318,7 @@ root struct X64Asm {
     gc_elements: i32 = 184,
     gc_reserve_bytes: u64 = 0,
     extra_end: i32 = 16384,
-    profile_base: i32 = 920,
+    profile_base: i32 = CTX_PROFILE,
     signal_state: bool = false,
     // Standalone executables that import env::wt_snapshot.
     snapshot_slot: i64 = -1, // .rodata offset of { image file offset, header size, globals size, whether it is light }
