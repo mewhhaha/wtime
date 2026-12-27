@@ -5,6 +5,7 @@ import argparse
 import ctypes
 from pathlib import Path
 import random
+import re
 import subprocess
 import tempfile
 
@@ -482,6 +483,38 @@ def module(rng, count):
       (func (export "_start") {" ".join(calls)}))"""
 
 
+ACCESS = re.compile(r"(\.(?:load|store)\d*(?:_[su])?) (?:offset=(\d+) )?\(")
+
+
+def distant(rng, text):
+    """Moves most loads and stores of a module beyond 2 GiB, where an instruction cannot hold the offset. Compilers put it
+    into the instruction or add it before."""
+    base = rng.choice([1 << 31, 3 << 30, 5 << 30]) + 8 * rng.randrange(4)
+    result, last = [], 0
+    for found in ACCESS.finditer(text):
+        if rng.random() < 0.2:
+            continue
+        offset, start = int(found[2] or 0), found.end() - 1
+        offset = base + (offset % 64 if rng.random() < 0.8 else offset)  # the compiler looks for a place that many use
+        result.append(text[last:found.start()] + found[1])
+        if rng.random() < 0.5:
+            result.append(f" offset={offset} ")
+            last = start
+            continue
+        depth, end = 0, start
+        while end == start or depth:
+            depth += {"(": 1, ")": -1}.get(text[end], 0)
+            end += 1
+        if ACCESS.search(text, start, end):  # an access in the address moves itself
+            result.append(f" offset={offset} ")
+            last = start
+            continue
+        result.append(f" (i64.add {text[start:end]} (i64.const {offset}))")
+        last = end
+    pages = (base >> 16) + 2
+    return ("".join(result) + text[last:]).replace('(memory (export "memory") i64 1 1)', f'(memory (export "memory") i64 {pages} {pages})')
+
+
 HELPERS = """(global $i32 (mut i32) (i32.const 7))
       (global $i64 (mut i64) (i64.const -9))
       (func $clean_f64 (param f64) (result f64)
@@ -753,7 +786,9 @@ def main():
         wat, wasm, program, counts = directory / "m.wat", directory / "m.wasm", directory / "m", directory / "m.counts"
         lines = 0
         for seed in range(args.first, args.first + args.seeds):
-            wat.write_text(module(random.Random(seed), args.functions))
+            rng = random.Random(seed)
+            text = module(rng, args.functions)
+            wat.write_text(distant(rng, text) if seed % 3 == 0 else text)
             subprocess.run(["wat2wasm", "--enable-memory64", wat, "-o", wasm], check=True)
             outputs = []  # small code skips most other optimizations and is the reference
             # The run that counts blocks comes before the build that uses its counts.

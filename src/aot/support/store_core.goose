@@ -5,7 +5,6 @@ extern fn store_cpu_mask() -> i64;
 extern fn store_switch(state: i64, resume: i64) -> i64;
 extern fn store_get_desc(entry: i64, desc: i64);
 extern fn store_protect(base: i64, size: i64, mode: i64) -> i64;
-extern fn store_address(offset: i64) -> i64;
 extern fn store_copy(dest: i64, src: i64, size: i64);
 
 export fn wt_store_cpu() -> i64 { return store_cpu_mask(); }

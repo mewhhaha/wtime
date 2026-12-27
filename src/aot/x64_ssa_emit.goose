@@ -202,6 +202,7 @@ fn ssa_table(a: X64Asm&, bytes: const u8[:]) -> i64 {
 
 // The register for an address in memory 0, and what to add to it.
 fn ssa_base(a: const X64Asm&, disp: i64) -> u8, i32 {
+    if a.view > 0x7FFFFFFF && disp < -(SSA_FAR_ZERO / 2) { return R14, (disp + SSA_FAR_ZERO) as! i32; }
     let near = disp - a.view;
     if a.view != 0 && near >= -128 && near < 128 { return R14, near as! i32; }
     return R12, disp as! i32;
@@ -1199,6 +1200,7 @@ fn ssa_prepare(s: Ssa&, a: X64Asm&, m: const wdec::Module&, fast_lbls: const i64
 }
 
 fn ssa_start_module(s: Ssa&, a: const X64Asm&, m: const wdec::Module&, stack_trap: i64, library: bool) {
+    s.far = if a.view > 0x7FFFFFFF { a.view } else { 0 };
     s.memory64 = m.memories[0].index_type == wtype::IndexType.I64;
     s.guarded = !a.trusted64;
     s.library = library;

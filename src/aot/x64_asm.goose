@@ -508,7 +508,10 @@ fn x64_lea_disp(a: X64Asm&, dst: u8, base: u8, disp: i32) {
 }
 
 // Points R14 into memory 0 once the globals are set.
-fn x64_set_view(a: X64Asm&) { if a.view != 0 { x64_lea_disp(a, R14, R12, a.view as! i32); } }
+fn x64_set_view(a: X64Asm&) {
+    if a.view > 0x7FFFFFFF { x64_mov_ri64(a, R14, a.view as! u64); x64_add_rr(a, true, R14, R12); }
+    else if a.view != 0 { x64_lea_disp(a, R14, R12, a.view as! i32); }
+}
 
 // Gives R14 its usual content again, before a call that does not return from a function that uses it for a local.
 fn x64_reset_r14(a: X64Asm&, globals: i32) {

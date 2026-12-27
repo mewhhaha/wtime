@@ -3324,6 +3324,22 @@ fn vs_clobbers_xmm(ins: const wdec::Instruction&, isa: i32 = 0) -> bool {
         || (op >= 0x8D && op <= 0x90) || (op >= 0x9B && op <= 0x9E);
 }
 
+// Whether a pinned local, read before the instruction at ip and used after it, is still in
+// its register then. Calls save a register only while its local is live, but a value that
+// waits on the virtual stack can be older than the local's last read or its next write.
+fn vs_kept_survives(vs: const X64VState&, m: const wdec::Module&, loc: u32, ip: i64, isa: i32) -> bool {
+    let ins = m.insns[ip];
+    if (loc as i64) < vs.flocal_reg.len && vs.flocal_reg[loc] >= 0 {
+        if !vs_clobbers_xmm(ins, isa) { return true; }
+        for idx, k in vs.pinned_flocals { if idx == loc { return ip > vs.fpin_first[k] && ip < vs.fpin_last[k]; } }
+        return false;
+    }
+    let reg = vs.local_reg[loc];
+    if reg < 0 || reg == (RBX as! i8) || !vs_clobbers(ins, m.imported_funcs, vs.callee_saved_calls, false, vs.indirect_safe, isa) { return true; }
+    for idx in vs.pinned_locals { if vs.local_reg[idx] == reg { return true; } }
+    return false;
+}
+
 inline fn vs_ldisp(vs: const X64VState&, offsets: const i32[:], idx: u32) -> i32 {
     if vs.local_disp.len != 0 { return vs.local_disp[idx]; }
     return 0 - offsets[(idx as i64) + 1];
@@ -11352,6 +11368,12 @@ fn vs_step_ctrl(
                 var found_end = false;
                 for p in (ip + 1)..lim {
                     let pop = insns[p].opcode;
+                    if pop < 0x20 || pop == 0x25 || pop == 0x26 || pop == 0x40 || pop >= 0x8D {
+                        for kv in vs.stack {
+                            if kv.kind == VK_LOCAL && !vs_kept_survives(vs, m, kv.local_idx, p, a.isa) { cand_ok = false; break; }
+                        }
+                        if !cand_ok { break; }
+                    }
                     if !has_vol_kept && pop >= 0x23 && (pop < 0xD5 || pop >= 0xFC00) { continue; }
                     if pop == 0x02 || pop == 0x03 || pop == 0x04 {
                         depth += 1;
