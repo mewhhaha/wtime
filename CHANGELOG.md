@@ -4,6 +4,8 @@ All notable changes to `wtime` are documented in this file.
 
 ## [Unreleased]
 
+## [0.18.59] - 2026-12-27
+
 ### Added
 
 - `wt_list_kinds` for x86-64 programs lists a directory and says for each entry
@@ -23,6 +25,12 @@ All notable changes to `wtime` are documented in this file.
 - In x64 programs, functions that end with a call to another function jump to it
   once they have restored their registers, if the optimizing compiler makes them.
   A function that ends with a call of itself still calls.
+
+### Fixed
+
+- In x64 programs and libraries, a float that was read from a local just before a
+  block could change when the block called a function. This needed the read to be
+  the last one of that local, or the local to be set again before the next read.
 
 ## [0.18.58] - 2026-12-26
 
