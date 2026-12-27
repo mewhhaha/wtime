@@ -1648,8 +1648,8 @@ let SSA_FAR_LIMIT: i64 = 1 << 46;
 let SSA_FAR_ZERO: i64 = 1 << 30;
 
 // What to add to the index of a memory access, if that fits into an instruction. Where R14 points beyond 2 GiB, a number
-// below -SSA_FAR_ZERO / 2 stands for a place around it, -SSA_FAR_ZERO for the place itself. Such places are never next to the others,
-// so the distance between two numbers says as much about an overlap as the distance between the places.
+// below -SSA_FAR_ZERO / 2 stands for a place around it, -SSA_FAR_ZERO for the place itself. Such places are never next to
+// the others, so the distance between two numbers says as much about an overlap as the distance between the places.
 fn ssa_place(s: const Ssa&, disp: i64) -> bool, i64 {
     if s.far == 0 { return ssa_fits(disp), disp; }
     if disp >= -(1 << 28) && disp < 0x7FFF0000 { return true, disp; }

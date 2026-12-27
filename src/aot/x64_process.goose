@@ -207,6 +207,12 @@ fn process_append(a: X64Asm&, reserve: i64, wide: bool, fail: i64, external: boo
     host_return(a, 3, false);
 }
 
+// After a copy of the command context: the thread must neither use the file buffer of its parent nor leave one behind.
+fn no_kept_buffer(a: X64Asm&) {
+    x64_sub_ri(a,true,RCX,1); // it was 0
+    x64_mov_mr(a,true,RDI,FILE_BUFFER-1024,RCX);
+}
+
 // Copies the command context into the control page for a thread that the platform starts. Returns the function to start it
 // with. That is a C function of the control page in RDI, and it never returns.
 fn view_worker_entry(a: X64Asm&, entry: i64) {
@@ -217,6 +223,7 @@ fn view_worker_entry(a: X64Asm&, entry: i64) {
     x64_mov_rm(a,true,RSI,R15,SAVED_CTX);
     x64_mov_ri32(a,RCX,1024);
     a.code.append([0xf3,0xa4]); // rep movsb
+    no_kept_buffer(a);
     x64_lea_rip(a,RAX,0,start);
     x64_jmp(a,done);
     x64_bind(a,start);
@@ -246,6 +253,7 @@ fn view_clone_thread(a: X64Asm&, entry: i64, copy_context: bool = true) {
         x64_mov_rm(a,true,RSI,R15,SAVED_CTX);
         x64_mov_ri32(a,RCX,1024);
         a.code.append([0xf3,0xa4]);
+        no_kept_buffer(a);
         x64_mov_rr(a,true,RSI,R8);
     } else { x64_xor_rr(a,false,R8,R8); }
     // CLONE_VM | FS | FILES | SIGHAND | THREAD | SYSVSEM |

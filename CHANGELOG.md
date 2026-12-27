@@ -10,10 +10,16 @@ All notable changes to `wtime` are documented in this file.
   whether it is a file, a directory or something else, in one call.
 - `wt_lanes_fill` for x86-64 programs asks for huge pages for a large table that
   several processes share, which saves a page fault for every 4 KiB in each.
+- `wt_lanes_warm` for x86-64 programs prepares a huge page in another process's
+  lane.
 
 ### Changed
 
 - `wt_lanes_open` finds the headers of the regions in x86-64 programs faster.
+- x86-64 programs keep one buffer of 1 MiB for the files that they read, which
+  saves a mapping and its page faults for each file.
+- In trusted memory64 programs, `--optimize` also keeps the most used place in
+  memory in a register if it is beyond 2 GiB.
 - In x64 programs, functions that end with a call to another function jump to it
   once they have restored their registers, if the optimizing compiler makes them.
   A function that ends with a call of itself still calls.

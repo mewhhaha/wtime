@@ -397,7 +397,8 @@ export fn gs_os_realpath(ptr: i64, len: i64, dst: i64, size: i64) -> i64 {
     return n;
 }
 
-extern fn file_buffer() -> i64; // address of a word that starts as zero, or 0 where there is none
+// The address of a word that starts as zero, or as -1 in a thread that must not keep a buffer. 0 where there is none.
+extern fn file_buffer() -> i64;
 
 let FILE_BUFFER_SIZE: i64 = 1 << 20;
 
@@ -405,7 +406,7 @@ let FILE_BUFFER_SIZE: i64 = 1 << 20;
 // mapping and its page faults would cost more than reading the file.
 fn take_file_buffer(size: i64) -> i64 {
     let kept = file_buffer();
-    if kept == 0 || size > FILE_BUFFER_SIZE { return alloc_buffer(size); }
+    if kept == 0 || buffer_get(kept) < 0 || size > FILE_BUFFER_SIZE { return alloc_buffer(size); }
     if buffer_get(kept) == 0 {
         let made = alloc_buffer(FILE_BUFFER_SIZE);
         if made <= 0 { return made; }
