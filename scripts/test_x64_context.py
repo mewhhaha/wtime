@@ -42,6 +42,27 @@ class Context(unittest.TestCase):
             with self.subTest(field=name, start=start, size=size), self.assertRaises(ValueError):
                 ctx.layout(56, [(name, start, size)])
 
+    def test_indexed_grant_writer(self):
+        src = Path(__file__).resolve().parents[1] / "src/aot"
+        host = (src / "x64_host.goose").read_text()
+        store = "x64_store_idx64(a, R15, RCX, RSI);"
+        ctx.check_grant_writer(host.replace(store, store + " // final pointer"))
+        with self.assertRaisesRegex(ValueError, "grant bound"):
+            ctx.check_grant_writer(host + "\nx64_cmp_ri(a, true, R10, CTX_ENV_LIMIT);\n")
+        for old, new in [
+            ("RCX, ENV_KEYS);", "RCX, 884);"),
+            ("RCX, ENV_KEYS);", "RCX, 880 + 0);"),
+            ("RCX, ENV_KEYS);", "RCX, ENV_KEYS + 8);"),
+            ("4, RCX, 3);", "4, RCX, 4);"),
+            ("CC_AE, invalid);", "CC_A, invalid);"),
+            ("R10, 1);", "R10, 2);"),
+            (store, "// " + store),
+            (store, store + "\n    " + store),
+            (store, "x64_add_ri(a, true, RCX, 8);\n    " + store),
+        ]:
+            with self.subTest(change=new), self.assertRaisesRegex(ValueError, "grant"):
+                ctx.check_grant_writer(host.replace(old, new))
+
     def test_stale_generation(self):
         with tempfile.TemporaryDirectory() as work:
             aot = Path(work)
@@ -56,8 +77,11 @@ class Context(unittest.TestCase):
             ctx.check(aot, write=True)
             ctx.check(aot)
             host.write_text(host.read_text().replace("CTX_ENV_LIMIT", "64"))
+            asm.write_text("stale\n" + ctx.BEGIN + ctx.END)
+            before = asm.read_bytes()
             with self.assertRaisesRegex(ValueError, "grant bound"):
-                ctx.check(aot)
+                ctx.check(aot, write=True)
+            self.assertEqual(asm.read_bytes(), before)
 
 
 if __name__ == "__main__":

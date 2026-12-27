@@ -22,7 +22,13 @@ python3 -B scripts/test_x64_context.py -v
 python3 -B scripts/build.py --check-only
 ```
 
-The build checks the stock block for drift. A private builder can verify the
+The build checks the stock block and the indexed environment grant writer
+before regenerating constants. Review changes to the complete sequence in
+host_options, including its stride, base, bound and count update. A 56-entry
+table with an extra eight bytes added to ENV_KEYS would overwrite byte 840
+on the final valid grant, even with the correct count check.
+
+A private builder can verify the
 stock block with check(aot) and replace render() with render(56, extensions)
 before invoking the linker helpers. Each item in extensions is a tuple of
 name, start and size. Both stock and private builds must pass the same
