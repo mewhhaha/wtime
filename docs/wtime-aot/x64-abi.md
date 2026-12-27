@@ -478,6 +478,7 @@ on in the lower half or takes one too. An element has the same index in every pr
 | `wt_lanes_warm(elements, lane, page) -> i32` | Make the huge page with this number, counted from 0, in a lane of the array that the slice belongs to. A process with nothing else to do saves the one in that lane the time. What is in the lane stays, and any process may write there meanwhile. 0 if there is no such page or the system gave none. |
 | `wt_lanes_close() -> i32` | In the parent, when no child writes any more: make what was saved private memory. |
 | `wt_lanes_settle(count) -> i32` | The same for the lanes below `count`, which must not be all. The others stay shared by this process and the children that it makes from now on. What they save goes into their own images only, so one child can write an image while others go on. |
+| `wt_lanes_renew(first) -> i32` | Make the lanes from `first` on empty and shared again, for this process and the children that it makes from now on, as after `wt_lanes_settle(first)`. Lanes that were closed or settled, or that an image has, can be used once more in this way. 0 if there are no such lanes or they are still shared. |
 
 - A child's writes to elements from before the fork, and to anything that is not
   an array in static data, stay its own.

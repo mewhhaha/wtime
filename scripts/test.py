@@ -1902,6 +1902,7 @@ def main() -> int:
     args = parser.parse_args()
 
     build_dir = ROOT / args.out_dir
+    run([sys.executable, "-B", "scripts/test_x64_context.py"])
     if not args.skip_build:
         cmd = [sys.executable, "-B", str(ROOT / "scripts/build.py"), "--out-dir", args.out_dir]
         if args.goosew:

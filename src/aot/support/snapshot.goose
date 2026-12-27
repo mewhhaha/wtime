@@ -537,6 +537,16 @@ fn lane_size(region: i64) -> i64 { return (lane_middle(region) - LANE_TABLE) / l
 
 fn lane_start(region: i64, lane: i64) -> i64 { return region_word(region, 2) + lane_middle(region) + lane * lane_size(region); }
 
+// A file in memory for lanes, or a negative number.
+fn lane_memory(size: i64) -> i64 {
+    var name: u8[8] = [0; 8];
+    name[0] = 'l';
+    let fd = sys_memfd(name, 1); // MFD_CLOEXEC
+    if fd < 0 || sys_truncate(fd, size) == 0 { return fd; }
+    let _ = sys_close(fd);
+    return -1;
+}
+
 // Prepares lanes for children that are made later. Returns 0 if the program has
 // no regions of at least 256 MiB, had lanes before, or may not fork.
 export fn wt_lanes_open(count: i64) -> i32 {
@@ -574,12 +584,9 @@ export fn wt_lanes_open(count: i64) -> i32 {
         }
         at += 8;
     }
-    var name: u8[8] = [0; 8];
-    name[0] = 'l';
-    let fd = sys_memfd(name, 1); // MFD_CLOEXEC
     let size = region_word(regions - 1, 2) + stride;
-    if fd < 0 || sys_truncate(fd, size) != 0 {
-        if fd >= 0 { let _ = sys_close(fd); }
+    let fd = lane_memory(size);
+    if fd < 0 {
         let _ = free_buffer(headers, regions * 8);
         return 0;
     }
@@ -723,6 +730,26 @@ export fn wt_lanes_close() -> i32 { return own_lanes(lane_count()); }
 export fn wt_lanes_settle(count: i64) -> i32 {
     if count < 1 || count >= lane_count() { return 0; }
     return own_lanes(count);
+}
+
+// Before a fork: the lanes from first on become empty memory that this process shares with the children made from now on,
+// as after wt_lanes_settle(first). That is also possible in a program that started from an image. Returns 0 if there are
+// no such lanes or they are still shared.
+export fn wt_lanes_renew(first: i64) -> i32 {
+    let count = lane_count();
+    if buffer_get(fork_state()) == 0 || first < 0 || first >= count { return 0; }
+    if buffer_get(fork_state()) >= 2 && buffer_get(child_entry(LANES_FD)) != 0 { return 0; }
+    let last = guest_region_count() - 1;
+    let fd = lane_memory(region_word(last, 2) + region_stride());
+    if fd < 0 { return 0; }
+    for i in last + 1 {
+        let start = lane_start(i, first);
+        let size = lane_size(i) * (count - first);
+        if sys_map(store_address(start), size, 3, 0x4011, fd, start) != store_address(start) { host_fail(); }
+        for lane in first..count { buffer_set(lane_end(i, lane), 0); }
+    }
+    let _ = sys_close(fd);
+    return 1;
 }
 
 fn own_lanes(count: i64) -> i32 {
