@@ -4,6 +4,22 @@ All notable changes to `wtime` are documented in this file.
 
 ## [Unreleased]
 
+### Changed
+
+- In x64 libraries with `--guard-pages`, the optimizing compiler also takes
+  functions with `call_indirect`, and four times larger ones than before. Such a
+  call passes its arguments in registers. The TypeScript compiler written in
+  Squid does the same work with 3 to 4% fewer instructions.
+- In x64 programs and libraries, a call through a table finds its function by
+  halving the candidates when they are few or far apart, and only functions that
+  the module exports or refers to are candidates. It compared with every function
+  of the type in turn, which was 2% of the work of that compiler.
+- The optimizing compiler for x64 reads memory where the value is needed: a load
+  moves into the branch that uses it, and goes away without a user if another
+  access shows that it cannot trap. Fields that come from memory in one branch
+  and are constants in the other become loads from an address that the branch
+  chooses. Another 1% of the work of the TypeScript compiler.
+
 ## [0.18.59] - 2026-12-27
 
 ### Added

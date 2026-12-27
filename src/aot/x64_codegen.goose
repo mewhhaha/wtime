@@ -4913,6 +4913,7 @@ fn compile_x64_emit_opt_bodies(
         && m.memories.len == 1 && m.imported_memories == 0 && m.tags.len == 0 && all_cold_stubs.memcpy_lbl >= 0;
     var ssa_labels: i64[>..] = [];
     var ssa_done: bool[>..] = [];
+    var ssa_dispatches: i64[>..] = [];
     if use_ssa {
         var skip: bool[>..] = [];
         for bi in m.bodies.len { skip.push(use_dce && live_funcs[bi] == 0 || use_icf && canon[bi] != (bi as i32)); }
@@ -4921,7 +4922,7 @@ fn compile_x64_emit_opt_bodies(
         leave.resize(m.bodies.len, false);
         if !x64_optimize { for bi in m.bodies.len { if !skip[bi] { x64_leave_loops(a, m, bi, canon, leave); } } }
         if program && !x64_optimize { ssa_leave_cold(m, leave); }
-        ssa_bodies(a, m, skip, leave, fast_lbls, func_lbls, traps, all_cold_stubs, stack_trap, library, ssa_labels, ssa_done);
+        ssa_bodies(a, m, skip, leave, fast_lbls, func_lbls, traps, all_cold_stubs, stack_trap, library, ssa_labels, ssa_done, ssa_dispatches);
         x64_map_record(func_lbls, fast_lbls);
         if x64_map_functions {
             for bi in m.bodies.len {
@@ -4999,6 +5000,13 @@ fn compile_x64_emit_opt_bodies(
     if use_ssa {
         for bi in 0..m.bodies.len {
             if ssa_done[bi] { let sfi = (m.imported_funcs as i64) + bi; ssa_stack_entry(ssa_labels, a, m, sfi, func_lbls[sfi], library); }
+        }
+        let referenced = x64_referenced(m, if ssa_dispatches.len > 0 { func_lbls.len } else { 0 });
+        for label, ty in ssa_dispatches {
+            if label >= 0 {
+                x64_bind(a, label);
+                ssa_dispatch(ssa_labels, referenced, a, m, ty as u32, traps.bad_call);
+            }
         }
     }
     // Entry adapters can live in the cold section. Their labels are final only
@@ -5276,10 +5284,11 @@ fn compile_x64_emit_all(
 
     let end_guest = x64_new_label(a);
     x64_bind(a,end_guest);
+    let referenced = x64_referenced(m, if dispatch.len > 0 { func_lbls.len } else { 0 });
     for label, ty in dispatch {
         if label >= 0 {
             x64_bind(a, label);
-            x64_dispatch(a, m, ty as u32, func_lbls, traps.bad_call, spectre);
+            x64_dispatch(a, m, ty as u32, func_lbls, referenced, traps.bad_call, spectre);
         }
     }
 

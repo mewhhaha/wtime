@@ -1,12 +1,16 @@
 namespace waot;
 
+import binary;
 import std;
 import types.types;
 import decode.module;
+import validate.subtype;
 import aot.x64_asm;
 import aot.x64_ssa;
+import aot.x64_ssa_sink;
 import aot.x64_ssa_alloc;
 import aot.x64_library;
+import aot.x64_tables;
 import aot.x64_ssa_simd;
 import aot.x64_counts;
 
@@ -14,6 +18,7 @@ import aot.x64_counts;
 
 const SSA_SCRATCH: u8 = 15;  // XMM registers that hold no values
 const SSA_SCRATCH2: u8 = 14;
+const SSA_TABLES: i64 = 2048; // how many of the last constants are searched for a record
 
 inline fn ssa_is_gpr(l: i64) -> bool { return l >= 0 && l < 16; }
 inline fn ssa_is_xmm(l: i64) -> bool { return l >= 16 && l < 32; }
@@ -182,6 +187,17 @@ fn ssa_batch(s: Ssa&, x: SsaMove) {
     s.ra_batch.push(x);
 }
 
+// The place of a record of constants, which may be one that is there already.
+fn ssa_table(a: X64Asm&, bytes: const u8[:]) -> i64 {
+    while a.rodata.len & 7 != 0 { a.rodata.push(0); }
+    var at = max(a.rodata.len - SSA_TABLES, 0);
+    while at + bytes.len <= a.rodata.len {
+        if a.rodata[at..at + bytes.len] == bytes { return at; }
+        at += 8;
+    }
+    return x64_add_rodata(a, bytes);
+}
+
 // ---- Operands in memory ----
 
 // The register for an address in memory 0, and what to add to it.
@@ -281,6 +297,23 @@ fn ssa_jcc(a: X64Asm&, cc: u8, to: i64) {
     if known { a.zero_end = a.code.len; }
 }
 
+// The result of integer comparison k, in the order of the opcodes from `i32.eq` on.
+fn ssa_compare_known(k: i64, wide: bool, x: u64, y: u64) -> bool {
+    let sx = if wide { x as! i64 } else { (x as! u32) as! i32 as i64 };
+    let sy = if wide { y as! i64 } else { (y as! u32) as! i32 as i64 };
+    let ux = if wide { x } else { x & 0xFFFFFFFF };
+    let uy = if wide { y } else { y & 0xFFFFFFFF };
+    if k == 0 { return ux == uy; }
+    if k == 1 { return ux != uy; }
+    if k == 2 { return sx < sy; }
+    if k == 3 { return ux < uy; }
+    if k == 4 { return sx > sy; }
+    if k == 5 { return ux > uy; }
+    if k == 6 { return sx <= sy; }
+    if k == 7 { return ux <= uy; }
+    return if k == 8 { sx >= sy } else { ux >= uy };
+}
+
 // Sets the flags for a comparison and returns its condition code.
 fn ssa_flags(s: Ssa&, a: X64Asm&, v: i64, pos: i64) -> u8 {
     let c = s.values[v];
@@ -320,6 +353,11 @@ fn ssa_flags(s: Ssa&, a: X64Asm&, v: i64, pos: i64) -> u8 {
         let l = ssa_loc(s, c.a, pos);
         if ssa_is_gpr(l) { if imm == 0 { return ssa_test_zero(a, wide, l as! u8, cc); } else { x64_cmp_ri(a, wide, l as! u8, imm as! i32); } }
         else if ssa_is_memory(l) { x64_alu_mi(a, wide, 7, RSP, ssa_offset(s, l), imm as! i32); }
+        else if l <= -10 {
+            // Two constants, which only the allocator could see.
+            x64_cmp_rr(a, true, RSP, RSP);
+            return if ssa_compare_known(k, wide, s.values[-10 - l].imm, imm) { CC_E } else { CC_NE };
+        }
         else { s.failed = true; }
         return cc;
     }
@@ -850,6 +888,21 @@ fn ssa_emit(s: Ssa&, a: X64Asm&, m: const wdec::Module&, params: i64, traps: X64
             }
             let v = c.value;
             if c.op == SO_ENTRY {}
+            else if c.op == SO_CALL && s.values[v].scale == 1 {
+                // The entries of a table come after the lengths of all tables.
+                let call = s.values[v];
+                if m.tables[call.c].ty.index_type == wtype::IndexType.I32 { x64_mov_rr(a, false, SSA_CALLEE, SSA_CALLEE); }
+                x64_mov_rm(a, true, R10, R15, TABLE_BASE);
+                x64_alu_rm(a, true, 0x3B, SSA_CALLEE, R10, call.c * 8);
+                x64_jcc(a, CC_AE, traps.table_bounds);
+                x64_rex(a, true, SSA_CALLEE, SSA_CALLEE, R10);
+                a.code.push(0x8B);
+                x64_modrm_sib_disp(a, SSA_CALLEE, R10, SSA_CALLEE, table_offset(m, call.c as i64) as! i32, 3);
+                let ty = call.imm as! i64;
+                if s.dispatch.len == 0 { s.dispatch.resize(m.subtypes.len, -1); }
+                if s.dispatch[ty] < 0 { s.dispatch[ty] = x64_new_label(a); }
+                x64_call(a, s.dispatch[ty]);
+            }
             else if c.op == SO_CALL {
                 let f = s.values[v].imm as i64;
                 if s.labels[f] >= 0 { x64_call(a, s.labels[f]); }
@@ -956,6 +1009,14 @@ fn ssa_emit(s: Ssa&, a: X64Asm&, m: const wdec::Module&, params: i64, traps: X64
                     x64_rex(a, !x.zero, 0, 0, d); a.code.push(0x0F); a.code.push(0xC8 + (d & 7)); // bswap
                 }
             } else if c.op == SO_SELECT { ssa_emit_select(s, a, v, pos); }
+            else if c.op == SO_RECORD {
+                let r = ssa_result_gpr(s, v, pos);
+                let x = s.values[v];
+                let start = (x.imm >> 32) as! i64;
+                x64_mov_rodata_addr(a, r, ssa_table(a, s.tables[start..start + (x.imm & 0xFFFFFFFF) as! i64]));
+                x64_alu_rr(a, true, 0x29, r, R12);
+                if x.c != 0 { x64_alu_ri(a, true, 5, r, x.c); }
+            }
             else if c.op == 0x3F { x64_mov_rm(a, true, ssa_result_gpr(s, v, pos), R15, 0); }
             else if c.op == 0x40 { stubs.mem_grow_used = true; x64_call(a, stubs.mem_grow_lbl); x64_mov_rr(a, s.memory64, RAX, RAX); }
             else if c.op == 0x23 {
@@ -1053,6 +1114,7 @@ fn ssa_compile(s: Ssa&, a: X64Asm&, m: const wdec::Module&, body: i64, traps: X6
     ssa_fill(s, m, ty.len1);
     if s.failed { return false; }
     ssa_mark(s);
+    ssa_sink(s);
     ssa_order_sums(s);
     ssa_find_tails(s, m);
     ssa_layout(s);
@@ -1178,13 +1240,14 @@ fn ssa_body(s: Ssa&, a: X64Asm&, m: const wdec::Module&, bi: i64, func_lbls: con
 // arrays of the two are never open together: each array reserves its own part of the address space. A function whose skip
 // is set has no code of its own, and one whose leave is set gets its code from the other generator.
 fn ssa_bodies(a: X64Asm&, m: const wdec::Module&, skip: const bool[:], leave: const bool[:], fast_lbls: const i64[:], func_lbls: const i64[:],
-              traps: X64Traps, stubs: ColdStubPool&, stack_trap: i64, library: bool, labels: i64[>..]&, done: bool[>..]&) {
+              traps: X64Traps, stubs: ColdStubPool&, stack_trap: i64, library: bool, labels: i64[>..]&, done: bool[>..]&, dispatch: i64[>..]&) {
     var s = Ssa {};
     ssa_start_module(s, a, m, stack_trap, library);
     ssa_find_writes(s, m);
     ssa_prepare(s, a, m, fast_lbls);
     for bi in m.bodies.len { done.push(!skip[bi] && !leave[bi] && ssa_compile(s, a, m, bi, traps, func_lbls, stubs)); }
     labels.append(s.labels[..]);
+    dispatch.append(s.dispatch[..]);
 }
 
 // Leaves the functions that run once in a while to the usual generator, which compiles faster: those without a loop that
@@ -1254,6 +1317,43 @@ fn ssa_stack_entry(labels: const i64[:], a: X64Asm&, m: const wdec::Module&, f: 
     else { for k in 0..ty.len2 { x64_mov_mr(a, true, RSP, ((ty.len2 - 1 - k) * 8 + 8) as! i32, SSA_RESULTS[k]); } }
     x64_movsd_mr(a, RSP, 0, 15);
     x64_ret(a);
+}
+
+// Where calls through a table go: jumps to the register entry of the function in RSI, if it has the type.
+fn ssa_dispatch(labels: const i64[:], referenced: const bool[:], a: X64Asm&, m: const wdec::Module&, ty: u32, trap: i64) {
+    var matches: i64[>..] = [];
+    for l, f in labels {
+        let tid, ok = wdec::mod_func_type_idx(m, f as! u32);
+        if l >= 0 && referenced[f] && ok && wval::defined_subtype(m, 0, tid, 0, ty) { matches.push(f); }
+    }
+    // References to functions start at one, and zero is null.
+    let span = if matches.len == 0 { 0 } else { matches[matches.len - 1] - matches[0] + 1 };
+    if matches.len < 6 || span > matches.len * 16 {
+        x64_search_target(a, SSA_CALLEE, matches, labels, trap);
+        return;
+    }
+    let first = matches[0];
+    let table = x64_new_label(a);
+    x64_sub_ri(a, true, SSA_CALLEE, (first + 1) as! i32);
+    x64_cmp_ri(a, true, SSA_CALLEE, span as! i32);
+    x64_jcc(a, CC_AE, trap);
+    x64_lea_rip(a, R10, 0, table);
+    x64_rex(a, true, R10, SSA_CALLEE, R10);
+    a.code.push(0x8D);
+    x64_modrm_sib_disp(a, R10, R10, SSA_CALLEE, 0, 2); // lea r10, [r10 + rsi*4]
+    x64_rex(a, true, SSA_CALLEE, 0, R10);
+    a.code.push(0x63);
+    x64_modrm_disp(a, SSA_CALLEE, R10, 0);             // movsxd rsi, dword [r10]
+    x64_add_rr(a, true, R10, SSA_CALLEE);
+    a.code.append([0x41, 0xFF, 0xE2]);                 // jmp r10
+    x64_bind(a, table);
+    var next: i64 = 0;
+    for k in 0..span {
+        let hit = next < matches.len && matches[next] == first + k;
+        a.fixups.push(X64Fixup { pos: a.code.len, label: if hit { labels[matches[next]] } else { trap }, kind: 4 });
+        if hit { next += 1; }
+        binary::write_i32le(a.code, 0);
+    }
 }
 
 // A register entry for a function that the other generator compiled with only a stack entry.

@@ -184,11 +184,43 @@ fn x64_segments(a: X64Asm&, m: const wdec::Module&, offsets: i64[>..]&, elements
     return true;
 }
 
+// Which functions a table can hold: those that a segment, a global or an instruction refers to, and the exported ones, which
+// a host can put anywhere.
+fn x64_referenced(m: const wdec::Module&, count: i64) -> bool[>..] {
+    var found: bool[>..] = [];
+    found.resize(count, false);
+    if count == 0 { return found; }
+    for ins in m.insns { if ins.opcode == 0xD2 && (ins.a as i64) < count { found[ins.a] = true; } }
+    for ex in m.exports { if ex.kind == wtype::ExternalKind.Func && (ex.index as i64) < count { found[ex.index] = true; } }
+    return found;
+}
+
+// Jumps to the label of the function whose reference is in `reg`, one of `matches` in their order. Halving them takes a few
+// comparisons where one after the other would take hundreds.
+recursive fn x64_search_target(a: X64Asm&, reg: u8, matches: const i64[:], labels: const i64[:], trap: i64) {
+    if matches.len <= 4 {
+        for f in matches {
+            x64_cmp_ri(a, true, reg, (f + 1) as! i32);
+            x64_jcc(a, CC_E, labels[f]);
+        }
+        x64_jmp(a, trap);
+        return;
+    }
+    let half = matches.len / 2;
+    let low = x64_new_label(a);
+    x64_cmp_ri(a, true, reg, (matches[half] + 1) as! i32);
+    x64_jcc(a, CC_B, low);
+    x64_search_target(a, reg, matches[half..], labels, trap);
+    x64_bind(a, low);
+    x64_search_target(a, reg, matches[..half], labels, trap);
+}
+
 // A call to a shared signature dispatcher has exactly the callee's stack
 // layout. Jump only to compatible functions and let them return to the caller.
-fn x64_dispatch(a: X64Asm&, m: const wdec::Module&, ty: u32, labels: const i64[:], trap: i64, spectre: bool) {
+fn x64_dispatch(a: X64Asm&, m: const wdec::Module&, ty: u32, labels: const i64[:], referenced: const bool[:], trap: i64, spectre: bool) {
     var matches: i64[>..] = [];
     for _, i in labels {
+        if !referenced[i] { continue; }
         let tid, ok = wdec::mod_func_type_idx(m, i as u32);
         if ok && wval::defined_subtype(m, 0, tid, 0, ty) { matches.push(i); }
     }
@@ -207,11 +239,7 @@ fn x64_dispatch(a: X64Asm&, m: const wdec::Module&, ty: u32, labels: const i64[:
             return;
         }
     }
-    for i in matches {
-        x64_cmp_ri(a, true, RAX, (i + 1) as i32);
-        x64_jcc(a, CC_E, labels[i]);
-    }
-    x64_jmp(a, trap);
+    x64_search_target(a, RAX, matches, labels, trap);
 }
 
 // Populate `a.static_table0` and `a.static_table0_slots` when table 0 is a small

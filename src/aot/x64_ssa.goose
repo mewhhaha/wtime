@@ -3,12 +3,14 @@ namespace waot;
 import std;
 import types.types;
 import decode.module;
+import validate.subtype;
 import aot.x64_asm;
 import aot.x64_vreg;
 import aot.x64_ssa_alloc;
 import aot.x64_ssa_bounds;
 import aot.x64_ssa_simd;
 import aot.x64_ssa_sums;
+import aot.x64_tables;
 
 // An optimizing compiler for functions of standalone programs and of
 // libraries whose memory has guard pages. Programs that are not built with
@@ -20,8 +22,9 @@ import aot.x64_ssa_sums;
 //                    where that decides a branch or moves a loop test to the end
 //   3. ssa_analyze   order, dominators, loops and estimated frequencies
 //   4. ssa_fill      Wasm instructions become values, each computed once
-//   5. ssa_order_sums decides in which order the parts of long sums are added
-//   6. x64_ssa_alloc.goose and x64_ssa_emit.goose assign registers and write
+//   5. ssa_sink      loads move to the branch that needs them
+//   6. ssa_order_sums decides in which order the parts of long sums are added
+//   7. x64_ssa_alloc.goose and x64_ssa_emit.goose assign registers and write
 //      the machine code
 // A function that uses something this file does not know is left to the
 // one-pass generator in x64_vreg.goose. Both follow the same register ABI.
@@ -29,12 +32,13 @@ import aot.x64_ssa_sums;
 const SO_CONST: u16 = 1;   // imm, and the place in `wides` of the upper half of a vector in b
 const SO_PARAM: u16 = 2;   // imm is the index
 const SO_PHI: u16 = 3;     // a is the first argument in args, b the count, one for each predecessor
-const SO_CALL: u16 = 4;    // a is the first argument in args, b the count, imm the function
+const SO_CALL: u16 = 4;    // a is the first argument in args, b the count, imm the function. With scale 1 the last argument is a
+                           // place in table c, and imm is the type of the function there
 const SO_RESULT: u16 = 5;  // result b of call a
 const SSA_UNROLL: i64 = 48; // the longest loop body that gets three copies, in instructions of the module
 const SSA_DEPTH: i64 = 4000; // the most blocks that a search for a definition goes back
 const SSA_TABLE: i64 = 1 << 22; // the most entries of the table of definitions
-const SSA_SIZE: i64 = 250000; // the most blocks times locals in a library, which bounds the phis and live values
+const SSA_SIZE: i64 = 1000000; // the most blocks times locals in a library, which bounds the phis and live values
 const SSA_GATES: i64 = 32; // the most branches above a condition that a search for its value looks at
 const SSA_RECALL: i64 = 1000; // the most parts of conditions that a search for a known one visits
 const SO_MOVI: u16 = 6;    // constant a in a register
@@ -52,6 +56,7 @@ const SO_FMAX: u16 = 17;   // a if a > b, else b
 const SO_CHECK: u16 = 18;  // stops the program unless a is below the length of memory
 const SO_CLEAR: u16 = 19;  // makes c bytes at index a zero, 4 to 128
 const SO_SWAP: u16 = 20;   // a with its bytes in reverse order, or the lower four of them if zero is set
+const SO_RECORD: u16 = 22; // the address of a part of `tables`, minus c. The upper half of imm is its start, the lower one its length
 const SO_BORROW: u16 = 21; // a minus the highest bit of b, or plus that bit if scale is 1
 
 const ST_INT: u8 = 0;
@@ -183,6 +188,7 @@ root struct Ssa {
     vol: u32 = 0,              // registers that calls change, and that they preserve
     pres: u32 = 0,
     labels: i64[>..] = [],     // register entries by function
+    dispatch: i64[>..] = [],   // for each type, where calls through a table go, or -1
     writes: bool[>..] = [],    // functions that may change memory or globals
     // For the function.
     body: i64 = 0,
@@ -207,6 +213,7 @@ root struct Ssa {
     trap_calls: i64[>..] = [],
     values: SsaValue[>..] = [],
     wides: u64[>..] = [],      // upper halves of vector constants
+    tables: u8[>..] = [],      // records of constants
     ready: i32[>..] = [],      // about when each value is known, in cycles from the start of its loop
     sum_of: i32[>..] = [],     // the sum that a sum is an operand of and nothing else uses
     list: i64[>..] = [],       // values except phis, in order
@@ -292,6 +299,10 @@ fn ssa_effect(m: const wdec::Module&, ins: const wdec::Instruction&) -> i64, i64
         let ty = m.subtypes[wdec_func_type(m, ins.a)];
         return ty.len1, ty.len2;
     }
+    if op == 0x11 {
+        let ty = m.subtypes[ins.a];
+        return ty.len1 + 1, ty.len2;
+    }
     if op >= 0x28 && op <= 0x3E {
         if ins.b != 0 { return -1, 0; }
         if op >= 0x36 { return 2, 0; }
@@ -316,6 +327,22 @@ fn ssa_effect(m: const wdec::Module&, ins: const wdec::Instruction&) -> i64, i64
 fn wdec_func_type(m: const wdec::Module&, f: u32) -> i64 {
     let t, _ = wdec::mod_func_type_idx(m, f);
     return t as i64;
+}
+
+// Whether a call through a table can use registers. In a library every function with parameters and results that fit has a
+// register entry, except for the imported ones.
+fn ssa_calls_table(s: const Ssa&, m: const wdec::Module&, ins: const wdec::Instruction&) -> bool {
+    if !s.library || !ssa_signature(m, m.subtypes[ins.a], SSA_LIBRARY_RESULTS) || table_offset(m, ins.b as i64) > 1 << 30 { return false; }
+    for f in 0..m.imported_funcs {
+        let tid, ok = wdec::mod_func_type_idx(m, f);
+        if ok && wval::defined_subtype(m, 0, tid, 0, ins.a) { return false; }
+    }
+    return true;
+}
+
+// The type of the function that an SO_CALL calls.
+fn ssa_callee_type(m: const wdec::Module&, x: const SsaValue&) -> wtype::SubTypeRec {
+    return m.subtypes[if x.scale == 1 { x.imm as! i64 } else { wdec_func_type(m, x.imm as! u32) }];
 }
 
 fn ssa_kind(vt: wtype::ValType) -> u8 {
@@ -540,7 +567,7 @@ fn ssa_graph(s: Ssa&, m: const wdec::Module&) -> bool {
             continue;
         }
         let pop, push = ssa_effect(m, ins);
-        if pop < 0 { return false; }
+        if pop < 0 || op == 0x11 && !ssa_calls_table(s, m, ins) { return false; }
         h += push - pop;
         ip += 1;
     }
@@ -562,7 +589,7 @@ fn ssa_size(s: const Ssa&, m: const wdec::Module&, b: i64, limit: i64) -> i64 {
         for ip in s.ranges[r].from..s.ranges[r].to {
             let op = m.insns[ip].opcode;
             if op == 0x02 || op == 0x0B { continue; }
-            if op == 0x10 || op >= 0x36 && op <= 0x3E || op == 0x24 || op == 0x40 || op >= 0xFC00 { return limit + 1; }
+            if op == 0x10 || op == 0x11 || op >= 0x36 && op <= 0x3E || op == 0x24 || op == 0x40 || op >= 0xFC00 { return limit + 1; }
             n += 1;
             if n > limit { return n; }
         }
@@ -581,7 +608,7 @@ fn ssa_small(s: const Ssa&, m: const wdec::Module&, b: i64, limit: i64) -> bool 
         for ip in s.ranges[r].from..s.ranges[r].to {
             let op = m.insns[ip].opcode;
             if op == 0x02 || op == 0x0B { continue; }
-            if op == 0x10 || op >= 0x36 && op <= 0x3E || op == 0x24 || op == 0x40 || op >= 0xFC00 { return false; }
+            if op == 0x10 || op == 0x11 || op >= 0x36 && op <= 0x3E || op == 0x24 || op == 0x40 || op >= 0xFC00 { return false; }
             if op == 0x21 && copied { n -= 1; } else { n += 1; }
             copied = op == 0x20;
             total += 1;
@@ -837,7 +864,7 @@ fn ssa_unroll(s: Ssa&, m: const wdec::Module&, b: i64) {
     var r = s.blocks[b].first;
     while r >= 0 {
         size += s.ranges[r].to - s.ranges[r].from;
-        for ip in s.ranges[r].from..s.ranges[r].to { if m.insns[ip].opcode == 0x10 { return; } }
+        for ip in s.ranges[r].from..s.ranges[r].to { if m.insns[ip].opcode == 0x10 || m.insns[ip].opcode == 0x11 { return; } }
         if size > SSA_UNROLL { return; }
         r = s.ranges[r].next;
     }
@@ -1845,14 +1872,17 @@ fn ssa_instruction(s: Ssa&, m: const wdec::Module&, ins: const wdec::Instruction
     if op == 0x43 { s.stack.push(ssa_pure(s, SO_CONST, ST_F32, false, -1, -1, ins.a as u64)); return; }
     if op == 0x44 { s.stack.push(ssa_pure(s, SO_CONST, ST_F64, false, -1, -1, ins.u64_val)); return; }
     if op == 0xFD0C { s.stack.push(ssa_pure(s, SO_CONST, ST_V128, false, -1, ssa_wide(s, ins.u64_val2), ins.u64_val)); return; }
-    if op == 0x10 {
-        let ty = m.subtypes[wdec_func_type(m, ins.a)];
+    if op == 0x10 || op == 0x11 {
+        let table = op == 0x11;
+        let ty = m.subtypes[if table { ins.a as i64 } else { wdec_func_type(m, ins.a) }];
         let first = s.args.len;
-        for _ in 0..ty.len1 { s.args.push(-1); }
-        var i = ty.len1;
+        let count = ty.len1 + (if table { 1 } else { 0 });
+        for _ in 0..count { s.args.push(-1); }
+        var i = count;
         while i > 0 { i -= 1; let v = ssa_pop(s); s.args[first + i] = v; }
-        let call = ssa_add_value(s, SsaValue { op: SO_CALL, a: first as! i32, b: ty.len1 as! i32, imm: ins.a as u64, .. });
-        if s.writes[ins.a] { s.loads.clear(); s.state += 1; }
+        let call = ssa_add_value(s, SsaValue { op: SO_CALL, scale: if table { 1 } else { 0 }, a: first as! i32, b: count as! i32,
+            c: if table { ins.b as! i32 } else { -1 }, imm: ins.a as u64, .. });
+        if table || s.writes[ins.a] { s.loads.clear(); s.state += 1; }
         for r in 0..ty.len2 {
             let k = ssa_kind(m.val_types[ty.start2 + r]);
             s.stack.push(ssa_add_value(s, SsaValue { op: SO_RESULT, ty: if k == 4 { ST_INT } else { k }, zero: k == 4, a: call as! i32, b: r as! i32, .. }));
@@ -2124,7 +2154,8 @@ fn ssa_find_live(s: Ssa&, m: const wdec::Module&) {
                         if !ssa_steps_up(m, range.from, ip) { s.var_odd[at] |= bit; }
                     }
                     else if s.var_def[at] & bit == 0 { s.var_live[at] |= bit; }
-                } else if op == 0x10 { if s.writes[m.insns[ip].a] { s.var_writes[b] = true; } }
+                } else if op == 0x11 { s.var_writes[b] = true; }
+                else if op == 0x10 { if s.writes[m.insns[ip].a] { s.var_writes[b] = true; } }
                 else if op >= 0x36 && op <= 0x3E || op == 0x24 || op == 0x40 || op == 0xFC0A || op == 0xFC0B || op >= 0xFD00 && ssa_stores(op) { s.var_writes[b] = true; }
             }
             r = range.next;
