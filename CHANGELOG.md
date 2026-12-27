@@ -4,6 +4,11 @@ All notable changes to `wtime` are documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- `wt_lanes_renew` for x86-64 programs makes lanes empty and shared again, so
+  that an executable with an image can use the ones that it was written with.
+
 ### Changed
 
 - In x64 libraries with `--guard-pages`, the optimizing compiler also takes
