@@ -17,6 +17,10 @@ All notable changes to `wtime` are documented in this file.
   functions with `call_indirect`, and four times larger ones than before. Such a
   call passes its arguments in registers. The TypeScript compiler written in
   Squid does the same work with 3 to 4% fewer instructions.
+- In x64 programs and libraries, a call through a table finds its function by
+  halving the candidates when they are few or far apart, and only functions that
+  the module exports or refers to are candidates. It compared with every function
+  of the type in turn, which was 2% of the work of that compiler.
 - `wt_lanes_open` finds the headers of the regions in x86-64 programs faster.
 - In x64 programs, functions that end with a call to another function jump to it
   once they have restored their registers, if the optimizing compiler makes them.

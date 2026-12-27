@@ -5001,10 +5001,11 @@ fn compile_x64_emit_opt_bodies(
         for bi in 0..m.bodies.len {
             if ssa_done[bi] { let sfi = (m.imported_funcs as i64) + bi; ssa_stack_entry(ssa_labels, a, m, sfi, func_lbls[sfi], library); }
         }
+        let referenced = x64_referenced(m, if ssa_dispatches.len > 0 { func_lbls.len } else { 0 });
         for label, ty in ssa_dispatches {
             if label >= 0 {
                 x64_bind(a, label);
-                ssa_dispatch(ssa_labels, a, m, ty as u32, traps.bad_call);
+                ssa_dispatch(ssa_labels, referenced, a, m, ty as u32, traps.bad_call);
             }
         }
     }
@@ -5283,10 +5284,11 @@ fn compile_x64_emit_all(
 
     let end_guest = x64_new_label(a);
     x64_bind(a,end_guest);
+    let referenced = x64_referenced(m, if dispatch.len > 0 { func_lbls.len } else { 0 });
     for label, ty in dispatch {
         if label >= 0 {
             x64_bind(a, label);
-            x64_dispatch(a, m, ty as u32, func_lbls, traps.bad_call, spectre);
+            x64_dispatch(a, m, ty as u32, func_lbls, referenced, traps.bad_call, spectre);
         }
     }
 

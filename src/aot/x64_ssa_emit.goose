@@ -1296,20 +1296,16 @@ fn ssa_stack_entry(labels: const i64[:], a: X64Asm&, m: const wdec::Module&, f: 
 }
 
 // Where calls through a table go: jumps to the register entry of the function in RSI, if it has the type.
-fn ssa_dispatch(labels: const i64[:], a: X64Asm&, m: const wdec::Module&, ty: u32, trap: i64) {
+fn ssa_dispatch(labels: const i64[:], referenced: const bool[:], a: X64Asm&, m: const wdec::Module&, ty: u32, trap: i64) {
     var matches: i64[>..] = [];
     for l, f in labels {
         let tid, ok = wdec::mod_func_type_idx(m, f as! u32);
-        if l >= 0 && ok && wval::defined_subtype(m, 0, tid, 0, ty) { matches.push(f); }
+        if l >= 0 && referenced[f] && ok && wval::defined_subtype(m, 0, tid, 0, ty) { matches.push(f); }
     }
     // References to functions start at one, and zero is null.
     let span = if matches.len == 0 { 0 } else { matches[matches.len - 1] - matches[0] + 1 };
     if matches.len < 6 || span > matches.len * 16 {
-        for f in matches {
-            x64_cmp_ri(a, true, SSA_CALLEE, (f + 1) as! i32);
-            x64_jcc(a, CC_E, labels[f]);
-        }
-        x64_jmp(a, trap);
+        x64_search_target(a, SSA_CALLEE, matches, labels, trap);
         return;
     }
     let first = matches[0];
