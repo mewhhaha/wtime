@@ -12,8 +12,6 @@ import aot.table_refs;
 
 // Tables use a single mapping independent of linear memory. Null is zero,
 // and function references hold a module index plus one, never a code address.
-let TABLE_BASE: i32 = 120;
-let FAST_DISP_SLOT: i32 = 960;
 
 // A length array precedes the reserved slot ranges. No pointer in this
 // mapping depends on its address, so worker snapshots can relocate it.

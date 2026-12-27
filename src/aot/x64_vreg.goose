@@ -2034,7 +2034,7 @@ fn vs_emit_cold_traps(a: X64Asm&, pool: const ColdStubPool&) {
     for t in tails {
         x64_bind(a, t.cold_lbl);
         if !a.free_r13_r14 && !a.free_r14 {
-            x64_reset_r14(a, if a.native_program { 1024 } else { 128 });
+            x64_reset_r14(a, if a.native_program { CTX_BYTES } else { 128 });
         }
         x64_call(a, t.func_lbl);
         x64_jmp(a, pool.traps_unreachable);
@@ -9804,23 +9804,23 @@ fn vs_emit_br_table_big(a: X64Asm&, m: const wdec::Module&, ins: const wdec::Ins
 // Store a table-0 index VVal into [R15 + 960] without clobbering any reg in `live_args_mask`.
 fn vs_store_disp_idx(a: X64Asm&, vs: X64VState&, offsets: const i32[:], idx_v: VVal, live_args_mask: u32) {
     if idx_v.kind == VK_REG {
-        x64_mov_mr(a, true, R15, 960, idx_v.reg);
+        x64_mov_mr(a, true, R15, FAST_DISP_SLOT, idx_v.reg);
     } else if idx_v.kind == VK_IMM && (!idx_v.is64 || vs_fits_i32(idx_v.imm)) {
-        x64_mov_mi32(a, true, R15, 960, idx_v.imm as! i32);
+        x64_mov_mi32(a, true, R15, FAST_DISP_SLOT, idx_v.imm as! i32);
     } else if idx_v.kind == VK_LOCAL && vs.local_reg[idx_v.local_idx] >= 0 {
-        x64_mov_mr(a, true, R15, 960, vs.local_reg[idx_v.local_idx] as! u8);
+        x64_mov_mr(a, true, R15, FAST_DISP_SLOT, vs.local_reg[idx_v.local_idx] as! u8);
     } else {
         let fr = vs_find_free_reg(vs, live_args_mask);
         if fr >= 0 {
             let r = fr as! u8;
             if idx_v.kind == VK_IMM { x64_mov_ri64(a, r, idx_v.imm); }
             else { x64_mov_rm(a, !vs.local_is_32[idx_v.local_idx], r, RBP, vs_ldisp(vs, offsets, idx_v.local_idx)); }
-            x64_mov_mr(a, true, R15, 960, r);
+            x64_mov_mr(a, true, R15, FAST_DISP_SLOT, r);
         } else {
             x64_push(a, RAX);
             if idx_v.kind == VK_IMM { x64_mov_ri64(a, RAX, idx_v.imm); }
             else { x64_mov_rm(a, !vs.local_is_32[idx_v.local_idx], RAX, RBP, vs_ldisp(vs, offsets, idx_v.local_idx)); }
-            x64_mov_mr(a, true, R15, 960, RAX);
+            x64_mov_mr(a, true, R15, FAST_DISP_SLOT, RAX);
             x64_pop(a, RAX);
         }
     }

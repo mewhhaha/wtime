@@ -405,7 +405,7 @@ fn x64_aot_piece(piece: i64, raw: const u8[:], meta: const u8[:], tag: i64, m: w
     }
     var vectors: u32[>..] = [];
     let scalar_end = segment_base(local_a, m) + ((m.elements.len + m.data.len) as u32);
-    var context_bytes = x64_global_layout(m, if library { 128 } else { 1024 }, scalar_end, vectors);
+    var context_bytes = x64_global_layout(m, if library { 128 } else { CTX_BYTES as u32 }, scalar_end, vectors);
     if m.memories.len > 1 {
         context_bytes += 24 * (m.memories.len as u32);
         local_a.extra_end = (context_bytes as i32) - 24;
@@ -936,7 +936,7 @@ fn try_compile_x64_parallel(
     var dummy_a = X64Asm { isa: isa, small: options.small, native_program: !options.cdylib, .. };
     var main_vectors: u32[>..] = [];
     let scalar_end = segment_base(dummy_a, m_out) + ((m_out.elements.len + m_out.data.len) as u32);
-    let _ = x64_global_layout(m_out, if options.cdylib { 128 } else { 1024 }, scalar_end, main_vectors);
+    let _ = x64_global_layout(m_out, if options.cdylib { 128 } else { CTX_BYTES as u32 }, scalar_end, main_vectors);
     x64_scan_guard_funcs_streaming(raw, feats, lims, m_out, main_vectors, guard_funcs);
     let meta_start = m_out.bytes.len;
     m_out.bytes.append(blobs.live);

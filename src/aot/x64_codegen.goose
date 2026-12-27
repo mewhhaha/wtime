@@ -2484,7 +2484,7 @@ fn x64_compile_func_body(
                 && (v_c14.pinned_mask & vs_reg_bit(R14)) != 0
                 && (((ins.a as i64) < a.always_throws.len && a.always_throws[ins.a])
                     || (ip + 1 < body.insns_start + body.insns_len && m.insns[ip + 1].opcode == 0x00)) {
-                x64_reset_r14(a, 1024);
+                x64_reset_r14(a, CTX_BYTES);
             }
             x64_call(a, func_lbls[ins.a]);
             if a.collect >= 0 { a.collect_return = a.code.len; }
@@ -4319,7 +4319,7 @@ fn x64_host_state(a: X64Asm&, lib: const wdec::Module&, start: i64, fail: i64) -
     x64_mov_rm(a, true, RCX, R15, HW_CAPS_SLOT);
     x64_mov_rr(a, true, R15, RAX);
     x64_mov_mr(a, true, R15, HW_CAPS_SLOT, RCX);
-    x64_lea_disp(a, R14, R15, 1024);
+    x64_lea_disp(a, R14, R15, CTX_BYTES);
     x64_lea_disp(a, R12, R15, 4096);
     x64_mov_ri64(a, RAX, pages);
     x64_mov_mr(a, true, R15, 0, RAX);
@@ -4705,9 +4705,9 @@ fn x64_view_worker(a: X64Asm&, m: const wdec::Module&, entry: i64, target: i64, 
     x64_sub_ri(a,true,RSP,bytes);
     x64_mov_rr(a,true,R15,RSP);
     x64_mov_rr(a,true,RDI,RSP);
-    x64_mov_ri32(a,RCX,1024);
+    x64_mov_ri32(a,RCX,CTX_BYTES as u32);
     a.code.append([0xf3,0xa4]); // rep movsb
-    x64_lea_disp(a,R14,R15,1024);
+    x64_lea_disp(a,R14,R15,CTX_BYTES);
     x64_push(a,RDX);
     x64_call(a,init);
     x64_mov_rm(a,true,RDX,RSP,0);
@@ -5526,7 +5526,7 @@ fn compile_x64_emit_all(
     x64_sub_ri(a,true,RSP,stack_ctx);
     x64_mov_rr(a, true, R15, RSP);       // ctx at R15
     x64_mov_rr(a, true, R14, RSP);
-    x64_add_ri(a, true, R14, 1024);      // globals at R14
+    x64_add_ri(a, true, R14, CTX_BYTES);      // globals at R14
     // The Store runner also imports the CLI reader, but its launcher passes
     // explicit host grants. Only the standalone CLI and direct Goose host take bare guest args.
     if (direct_cli && !store_host) || direct_goose { host_cli_options(a, direct_goose); } else { host_options(a); }
@@ -5569,7 +5569,7 @@ fn compile_x64_emit_all(
     if a.snapshot_restore >= 0 {
         // An image replaces everything that initialization and _start up to
         // the wt_snapshot call would do.
-        let size = (context_bytes - 1024 + 7) & 0xfffffff8;
+        let size = (context_bytes - (CTX_BYTES as u32) + 7) & 0xfffffff8;
         for i in 4 { a.rodata[a.snapshot_slot + 16 + i] = (size >> ((i * 8) as u32)) as u8; }
         let fresh = x64_new_label(a);
         x64_lea_rip(a, RAX, 2, a.snapshot_slot);
@@ -5723,7 +5723,7 @@ fn compile_x64_after_imports(
     session: StoreSession&? = null,
 ) -> wtype::Error {
     if m.imported_tables != 0 { return wtype::err_new(wtype::ErrorKind.Link, "x64 requires locally defined tables"); }
-    let base: u32 = if cdylib { 128 } else { 1024 };
+    let base: u32 = if cdylib { 128 } else { CTX_BYTES as u32 };
     a.native_program = !cdylib;
     a.has_hw_caps = !a.windows_abi && (!cdylib || (library && !a.direct_exports));
     let has_gc = x64_module_has_gc(m);
