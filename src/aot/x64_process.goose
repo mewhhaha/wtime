@@ -29,7 +29,7 @@ fn x64_only_import(name: const u8[:]) -> bool {
     return name == "wt_snapshot" || name == "wt_snapshot_light" || name == "wt_stat" || name == "wt_stat_all" || name == "wt_list_kinds" || name == "gs_os_is_terminal" ||
         name == "wt_fork" || name == "wt_fork_send" || name == "wt_fork_receive" || name == "wt_fork_wait" ||
         name == "wt_fork_detach" || name == "wt_fork_poll" || name == "wt_lanes_open" || name == "wt_lanes_enter" || name == "wt_lanes_save" ||
-        name == "wt_lanes_close" || name == "wt_lanes_settle" || name == "wt_lanes_fill" || name == "wt_memory_share" || name == "wt_word_cas";
+        name == "wt_lanes_close" || name == "wt_lanes_settle" || name == "wt_lanes_fill" || name == "wt_lanes_warm" || name == "wt_memory_share" || name == "wt_word_cas";
 }
 
 fn process_import(name: const u8[:]) -> bool {
@@ -207,6 +207,12 @@ fn process_append(a: X64Asm&, reserve: i64, wide: bool, fail: i64, external: boo
     host_return(a, 3, false);
 }
 
+// After a copy of the command context: the thread must neither use the file buffer of its parent nor leave one behind.
+fn no_kept_buffer(a: X64Asm&) {
+    x64_sub_ri(a,true,RCX,1); // it was 0
+    x64_mov_mr(a,true,RDI,FILE_BUFFER-1024,RCX);
+}
+
 // Copies the command context into the control page for a thread that the platform starts. Returns the function to start it
 // with. That is a C function of the control page in RDI, and it never returns.
 fn view_worker_entry(a: X64Asm&, entry: i64) {
@@ -217,6 +223,7 @@ fn view_worker_entry(a: X64Asm&, entry: i64) {
     x64_mov_rm(a,true,RSI,R15,SAVED_CTX);
     x64_mov_ri32(a,RCX,1024);
     a.code.append([0xf3,0xa4]); // rep movsb
+    no_kept_buffer(a);
     x64_lea_rip(a,RAX,0,start);
     x64_jmp(a,done);
     x64_bind(a,start);
@@ -246,6 +253,7 @@ fn view_clone_thread(a: X64Asm&, entry: i64, copy_context: bool = true) {
         x64_mov_rm(a,true,RSI,R15,SAVED_CTX);
         x64_mov_ri32(a,RCX,1024);
         a.code.append([0xf3,0xa4]);
+        no_kept_buffer(a);
         x64_mov_rr(a,true,RSI,R8);
     } else { x64_xor_rr(a,false,R8,R8); }
     // CLONE_VM | FS | FILES | SIGHAND | THREAD | SYSVSEM |
@@ -690,10 +698,10 @@ fn snapshot_primitive(a: X64Asm&, name: const u8[:], standalone: bool) -> bool {
         x64_lea_rip(a, RAX, 2, a.snapshot_slot);
         host_return(a, 0, true);
     }
-    else if name == "root_cache" {
+    else if name == "root_cache" || name == "file_buffer" {
         if standalone {
             x64_mov_rm(a, true, RAX, R15, SAVED_CTX);
-            x64_add_ri(a, true, RAX, ROOT_GRANT);
+            x64_add_ri(a, true, RAX, if name == "root_cache" { ROOT_GRANT } else { FILE_BUFFER });
         } else { x64_xor_rr(a, false, RAX, RAX); }
         host_return(a, 0, true);
     }
@@ -718,6 +726,7 @@ fn snapshot_primitive(a: X64Asm&, name: const u8[:], standalone: bool) -> bool {
     else if name == "sys_map" { process_syscall(a, 9, 6, 0); }
     else if name == "sys_sendfile" { process_syscall(a, 40, 4, 0); }
     else if name == "sys_madvise" { process_syscall(a, 28, 3, 0); }
+    else if name == "sys_mincore" { process_syscall(a, 27, 3, 4); }
     else if name == "sys_poll_children" { process_syscall(a, 7, 3, 1); }
     else if name == "sys_memfd" { process_syscall(a, 319, 2, 1); }
     else if name == "sys_truncate" { process_syscall(a, 77, 2, 0); }

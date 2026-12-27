@@ -1,6 +1,5 @@
 // Pre-initialized images, forked workers and file identities for Linux x64
 // standalone executables. docs/wtime-aot/x64-abi.md describes the imports.
-extern fn store_address(offset: i64) -> i64;
 extern fn guest_size() -> i64;
 extern fn guest_resize(size: i64);
 extern fn guest_pages() -> i64; // address of the current page count
@@ -23,6 +22,7 @@ extern fn stat_names(table: i64, helpers: i64);
 extern fn sys_preadv(fd: i64, vectors: i64[2048]&, count: i64, offset: i64) -> i64;
 extern fn sys_lseek(fd: i64, offset: i64, whence: i64) -> i64;
 extern fn sys_madvise(addr: i64, size: i64, advice: i64) -> i64;
+extern fn sys_mincore(addr: i64, size: i64, out: u8[8]&) -> i64;
 extern fn sys_poll_children(fds: i64[64]&, count: i64, timeout: i64) -> i64;
 extern fn sys_memfd(name: u8[8]&, flags: i64) -> i64;
 extern fn sys_truncate(fd: i64, size: i64) -> i64;
@@ -651,10 +651,32 @@ fn lane_used(region: i64, lane: i64) -> i64 {
 // and more in every process that reads the lane. Without support nothing changes.
 fn lane_ahead(region: i64, lane: i64, end: i64) {
     let page = store_address(end + HUGE_PAGE - 1) & -HUGE_PAGE;
-    if page + HUGE_PAGE > store_address(lane_start(region, lane) + lane_size(region)) { return; }
+    if page + HUGE_PAGE > store_address(lane_start(region, lane) + lane_size(region)) || is_warm(page) { return; }
     // It must be mapped before, and the program did not write here yet.
     buffer_set(page, 0);
     let _ = sys_madvise(page, HUGE_PAGE, 25); // MADV_COLLAPSE
+}
+
+// Whether wt_lanes_warm has made this huge page.
+fn is_warm(page: i64) -> bool {
+    var found: u8[8] = [0; 8];
+    return sys_mincore(page + HUGE_PAGE - PAGE, PAGE, found) == 0 && (found[0] & 1) == 1;
+}
+
+// Makes one huge page of a lane before the program gets there, so that a process that has nothing else to do saves
+// another one the time. Pages count from 0. The lane is in the array of the elements at ptr. Returns 0 if there is no
+// such page.
+export fn wt_lanes_warm(ptr: i64, count: i64, lane: i64, number: i64) -> i32 {
+    guest_check(ptr, count);
+    if lane < 0 || lane >= lane_count() || number < 0 || number > 1 << 20 { return 0; }
+    var region = guest_region_count() - 1;
+    while region > 0 && ptr < region_word(region, 2) { region -= 1; }
+    let start = lane_start(region, lane);
+    let page = ((store_address(start) + HUGE_PAGE - 1) & -HUGE_PAGE) + number * HUGE_PAGE;
+    if page + HUGE_PAGE > store_address(start + lane_size(region)) { return 0; }
+    if is_warm(page) { return 1; }
+    let _ = sys_madvise(page, 1, 22); // MADV_POPULATE_READ, because it must be mapped before
+    return if sys_madvise(page, HUGE_PAGE, 25) == 0 { 1 } else { 0 }; // MADV_COLLAPSE
 }
 
 // Asks for huge pages for elements in a lane that the program will use in no order, so that the pages of a large table
@@ -665,8 +687,10 @@ export fn wt_lanes_fill(ptr: i64, count: i64, size: i64) -> i32 {
     let end = store_address(ptr) + count * size;
     var failed = false;
     while page + HUGE_PAGE <= end {
-        let _ = sys_madvise(page, 1, 22); // MADV_POPULATE_READ, because it must be mapped before
-        if sys_madvise(page, HUGE_PAGE, 25) != 0 { failed = true; } // MADV_COLLAPSE
+        if !is_warm(page) {
+            let _ = sys_madvise(page, 1, 22); // MADV_POPULATE_READ, because it must be mapped before
+            if sys_madvise(page, HUGE_PAGE, 25) != 0 { failed = true; } // MADV_COLLAPSE
+        }
         page += HUGE_PAGE;
     }
     return if failed { 0 } else { 1 };

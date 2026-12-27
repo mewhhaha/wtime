@@ -485,6 +485,7 @@ def main():
           (import "env" "wt_lanes_open" (func $open (param i64) (result i32)))
           (import "env" "wt_lanes_settle" (func $settle (param i64) (result i32)))
           (import "env" "wt_lanes_fill" (func $fill (param i64 i64 i64) (result i32)))
+          (import "env" "wt_lanes_warm" (func $warm (param i64 i64 i64 i64) (result i32)))
           (import "env" "wt_lanes_enter" (func $enter (param i64) (result i32)))
           (import "env" "wt_lanes_save" (func $save (param i64) (result i32)))
           (import "env" "wt_lanes_close" (func $close (result i32)))
@@ -521,6 +522,10 @@ def main():
             call $fork local.tee $a i64.eqz if i64.const 0 i64.const 11 call $append return end
             local.get $a i64.const 0 i64.const 8 call $receive drop i64.const 700 i64.const 512 i64.load i64.store
             i64.const 700 i64.load i64.const 1048576 i64.const 8 call $fill drop ;; the elements stay as they are
+            i64.const 700 i64.load i64.const 8 i64.const 0 i64.const 0 call $warm drop ;; here too
+            i64.const 700 i64.load i64.const 8 i64.const 2 i64.const 1 call $warm drop
+            i64.const 700 i64.load i64.const 8 i64.const 3 i64.const 0 call $warm call $flag ;; there is no such lane
+            i64.const 700 i64.load i64.const 8 i64.const 0 i64.const 4096 call $warm call $flag ;; nor such a page
             local.get $a call $wait call $print
             i64.const 1 call $settle call $flag
             i64.const 1 call $settle call $flag
@@ -538,7 +543,7 @@ def main():
             call $all))""".replace("HEADERS", text(headers)).replace("REGIONS", text(regions)))
         subprocess.run([args.wat2wasm, "--enable-memory64", wat, "-o", wasm], check=True)
         subprocess.run([aot, wasm, "--backend", "x64", "-o", program], check=True)
-        check(run(program, "--allow-fork", "--allow-files", tmp), ["1", "0", "0", "1", "0", "0", "0", "1", "0", "11", "8"])
+        check(run(program, "--allow-fork", "--allow-files", tmp), ["1", "0", "0", "0", "0", "1", "0", "0", "0", "1", "0", "11", "8"])
         check(run(image), ["11", "0"])
 
         # Whole pages of a shared part of memory are cleared and then the same in all processes. The rest stays private.

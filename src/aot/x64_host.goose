@@ -19,6 +19,7 @@ let THREAD_CONTEXT: i32 = 1024; // in the control page of a tool's thread: a cop
 let OWNER_CONTROL: i32 = 944; // joined transfer of a trusted command stack
 let FORK_STATE: i32 = 992; // see support/snapshot.goose
 let ROOT_GRANT: i32 = 984; // see support/process.goose
+let FILE_BUFFER: i32 = 1000; // see support/process.goose
 let DIR_FDS: i32 = 128; // 32 pinned directory descriptors
 let ENV_COUNT: i32 = 384;
 let ENV_KEYS: i32 = 392; // at most 64 explicit environment grants
@@ -171,6 +172,7 @@ fn host_options(a: X64Asm&) {
     x64_mov_mr(a, true, R15, PROGRAM, RAX);
     x64_mov_mr(a, true, R15, FORK_STATE, RAX);
     x64_mov_mr(a, true, R15, ROOT_GRANT, RAX);
+    x64_mov_mr(a, true, R15, FILE_BUFFER, RAX);
     x64_mov_rr(a, true, RAX, R8);
     x64_shift_imm(a, true, 4, RAX, 3);
     x64_add_rr(a, true, RAX, R9);
@@ -345,6 +347,7 @@ fn host_cli_options(a: X64Asm&, allow_env: bool = false) {
     x64_mov_mr(a, true, R15, PROGRAM, RAX);
     x64_mov_mr(a, true, R15, FORK_STATE, RAX);
     x64_mov_mr(a, true, R15, ROOT_GRANT, RAX);
+    x64_mov_mr(a, true, R15, FILE_BUFFER, RAX);
     x64_mov_rr(a, true, RAX, R8);
     x64_shift_imm(a, true, 4, RAX, 3);
     x64_add_rr(a, true, RAX, R9);
