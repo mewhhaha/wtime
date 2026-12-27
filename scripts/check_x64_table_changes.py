@@ -2,6 +2,7 @@
 """Compare calls through tables that change while an x64 library runs with a model: instructions, segments and the host change them."""
 import argparse
 import ctypes
+import itertools
 from pathlib import Path
 import random
 import tempfile
@@ -25,10 +26,13 @@ FUNCTIONS = [
 IMPORTS = 2
 PLACES = {name: IMPORTS + n for n, (name, *_) in enumerate(FUNCTIONS)}
 KNOWN = [0] + [PLACES[name] for name, _, _, where in FUNCTIONS if where == "export"]
-TAKE = """(global $given (export "given") (mut funcref) (ref.null func))
-      (func (export "take") (param funcref) (table.set $t (i32.const 1) (local.get 0)))
-      (func (export "take_global") (table.set $t (i32.const 1) (global.get $given)))
-      (func (export "take_import") (param i64) (table.set $t (i32.const 1) (call $give (local.get 0))))"""
+# The ways in which the host can give a reference. Each one has modules of its own, as one is enough for the compiler to expect them.
+WAYS = {
+    "take": '(func (export "take") (param funcref) (table.set $t (i32.const 1) (local.get 0)))',
+    "take_global": """(global $given (export "given") (mut funcref) (ref.null func))
+      (func (export "take_global") (table.set $t (i32.const 1) (global.get $given)))""",
+    "take_import": '(func (export "take_import") (param i64) (table.set $t (i32.const 1) (call $give (local.get 0))))',
+}
 HOST = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint64, ctypes.c_uint64, ctypes.POINTER(ctypes.c_uint64))
 
 
@@ -49,8 +53,9 @@ def named(where):
     return [name for name, _, _, at in FUNCTIONS if at == where]
 
 
-def module(first, hosted):
-    """The Wasm text. `first` tells whether the table that changes is table 0, and `hosted` whether the host can give references."""
+def module(first, way, large):
+    """The Wasm text. `first` tells whether the table that changes is table 0, and `way` how the host gives references, if it does.
+    A `large` module is compiled in pieces, which excludes passive segments."""
     part = lambda k: f"(i32.wrap_i64 (i64.and (i64.shr_u (local.get $x) (i64.const {8 * k})) (i64.const 255)))"
     code = {0: "", 1: "(i64.extend_i32_u (local.get 1)) i64.add", 2: "(local.get 0)"}
     functions = "\n".join(
@@ -75,13 +80,15 @@ def module(first, hosted):
           (local.get $h))""" for t, code in call.items())
     refs = lambda names: " ".join(f"(ref.func ${name})" for name in names)
     sets = "\n".join(f'(func (export "set_{name}") (param $x i64) (table.set $t {part(0)} (ref.func ${name})))' for name in named("declare") + named("active"))
+    add = " ".join(f"(i64.store (i32.const 64) (i64.add (i64.load (i32.const 64)) (i64.const {k * 77777})))" for k in range(300))
+    more = " ".join(f'(func (export "more{n}") {add} (i64.store (i32.const 72) (i64.const {n})))' for n in range(20)) if large else ""
     return f"""(module {' '.join(f'(type $t{n} (func {t}))' for n, t in enumerate(TYPES))}
-      (import "env" "known" (func $known (type $t0))) (import "host" "give" (func $give (param i64) (result {'funcref' if hosted else 'i64'})))
+      (import "env" "known" (func $known (type $t0))) (import "host" "give" (func $give (param i64) (result {'funcref' if way == 'take_import' else 'i64'})))
       (memory (export "memory") 1 1) {' '.join(tables if first else reversed(tables))}
       (global $global (mut funcref) (ref.func $global)) 
       (elem (table $t) (i32.const 0) funcref {refs(["initial"] * SMALLEST)})
       (elem (table $t) (i32.const 2) funcref {refs(named("active"))} (ref.null func))
-      (elem $rest funcref (ref.null func) {refs(named("passive"))}) (elem declare func {' '.join('$' + name for name in named("declare"))})
+      (elem $rest {'declare' if large else ''} funcref (ref.null func) {refs(named("passive"))}) (elem declare func {' '.join('$' + name for name in named("declare"))})
       {functions} {calls} {sets}
       (func (export "global") (param $x i64) (table.set $t {part(0)} (global.get $global)))
       (func (export "swap") (param $x i64) (local $r funcref) (local.set $r (table.get $t {part(0)}))
@@ -91,18 +98,19 @@ def module(first, hosted):
       (func (export "copy") (param $x i64) (table.copy $t $t {part(0)} {part(1)} {part(2)}))
       (func (export "init") (param $x i64) (table.init $t $rest {part(0)} {part(1)} {part(2)}))
       (func (export "grow") (param $x i64) (result i64) (i64.extend_i32_s (table.grow $t (ref.func $segment) {part(0)})))
-      {TAKE if hosted else ""}
+      {WAYS.get(way, "")} {more}
       (func (export "hand") (param i64) (result funcref) (table.get $t (i32.wrap_i64 (local.get 0)))))"""
 
 
 class Model:
     """The table, with the number of a function in each place and -1 for null, as references are one more in libraries."""
 
-    def __init__(self):
+    def __init__(self, large):
         self.table = [PLACES["initial"]] * SMALLEST
         start = [PLACES[name] for name in named("active")] + [-1]
         self.table[2:2 + len(start)] = start
-        self.rest = [-1] + [PLACES[name] for name in named("passive")]
+        # A segment that only declares functions is empty when the module runs.
+        self.rest = [] if large else [-1] + [PLACES[name] for name in named("passive")]
 
     def function(self, place, t):
         """What a call returns and stores, or a trap."""
@@ -164,9 +172,9 @@ class Model:
         return 0, 0
 
 
-def check(api, seed, steps, hosted):
+def check(api, seed, steps, way, large):
     """Runs random changes and calls. Returns how many calls worked and how many trapped."""
-    rng, model, counts = random.Random(seed), Model(), [0, 0]
+    rng, model, counts = random.Random(seed), Model(large), [0, 0]
     trap = ctypes.c_uint8()
     ctx = api.wtime_aot_new(None, host, 0, ctypes.byref(trap))
     assert ctx, trap.value
@@ -178,6 +186,11 @@ def check(api, seed, steps, hosted):
         got = call_export(api, ctx, name.encode(), x)
         if got != wanted:
             raise SystemExit(f"seed {seed}: {name}({x:#x}) gives {got} instead of {wanted}, table {model.table}")
+
+    def give(reference):
+        if way == "take_global":
+            assert api.wtime_aot_set_global(ctx, b"given", 5, reference) == 0
+        expect(way, reference, (0, 0))
 
     for _ in range(steps):
         kind = rng.random()
@@ -192,7 +205,7 @@ def check(api, seed, steps, hosted):
             wanted = model.call(t, x)
             counts[wanted[0]] += 1
             expect(f"call{t}", x, wanted)
-        elif kind < 0.8 or not hosted:
+        elif kind < 0.8 or not way:
             name = rng.choice(changes)
             x = place | (rng.randrange(6) if name in ("clear", "fill", "init") else rng.randrange(len(model.table) + 1)) << 8 | rng.randrange(5) << 16
             if name == "grow":
@@ -203,17 +216,14 @@ def check(api, seed, steps, hosted):
             p = rng.randrange(len(model.table))
             expect("hand", p, (0, model.table[p] + 1))
             reference = rng.choice([1, *(f + 1 for f in KNOWN), model.table[p] + 1])
-            way = rng.choice(("take", "take_global", "take_import"))
-            if way == "take_global":
-                assert api.wtime_aot_set_global(ctx, b"given", 5, reference) == 0
-            expect(way, reference, (0, 0))
+            give(reference)
             model.table[1] = reference - 1
             for t in range(3):
                 x = 1 | 1 << 8
                 expect(f"call{t}", x, model.call(t, x))
     # No function has these references, so a call may only trap.
-    for reference in (1000, 1 << 31, (1 << 32) + KNOWN[1] + 1, MASK) if hosted else ():
-        expect("take", reference, (0, 0))
+    for reference in (1000, 1 << 31, (1 << 32) + KNOWN[1] + 1, MASK) if way else ():
+        give(reference)
         for t in range(3):
             expect(f"call{t}", 1 | 1 << 8, (1, BAD_CALL))
     api.wtime_aot_drop(ctx)
@@ -223,20 +233,23 @@ def check(api, seed, steps, hosted):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--aot", default=Path("build/wtime-aot"), type=Path)
-    parser.add_argument("--rounds", default=20, type=int)
+    parser.add_argument("--rounds", default=8, type=int)
     args = parser.parse_args()
     worked = trapped = 0
     with tempfile.TemporaryDirectory() as folder:
         for n, flags in enumerate((["--guard-pages"], ["--guard-pages", "--target-cpu", "x86-64-v2"], [], ["--spectre-mitigations"], ["--baseline"])):
-            for first, hosted in ((True, True), (False, True), (True, False), (False, False)):
+            for first, way, large in itertools.product((True, False), (None, *WAYS), (False, True)):
+                name = f"{' '.join(flags) or 'no options'}, table {0 if first else 1}, {way or 'no references of the host'}{', large' if large else ''}"
+                # A wrong jump can end the process, so say first what runs.
+                print(name, flush=True)
                 try:
-                    api = compile_numeric(args.aot, Path(folder), f"changes-{n}-{first}-{hosted}", module(first, hosted), "x64", flags, features=())
+                    api = compile_numeric(args.aot, Path(folder), f"changes-{n}-{first}-{way}-{large}", module(first, way, large), "x64", flags, features=())
                     api.wtime_aot_set_global.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_size_t, ctypes.c_uint64]
                     for seed in range(args.rounds):
-                        a, b = check(api, seed, 300, hosted)
+                        a, b = check(api, seed, 300, way, large)
                         worked, trapped = worked + a, trapped + b
                 except SystemExit as error:
-                    raise SystemExit(f"{' '.join(flags) or 'no options'}, table {0 if first else 1}{', references of the host' if hosted else ''}: {error}") from None
+                    raise SystemExit(f"{name}: {error}") from None
     assert min(worked, trapped) > 1000, (worked, trapped)
     print(f"{worked} calls through tables that change match the model, and {trapped} trap as they should")
 
