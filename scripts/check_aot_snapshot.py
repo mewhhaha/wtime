@@ -288,6 +288,27 @@ def main():
         subprocess.run([aot, wasm, "--backend", "x64", "-o", program], check=True)
         check(run(program, "--allow-fork"), ["0", "0", "-1", "7", "-1", "1", "0", "8", "64"])
 
+        # The processors that the program may use. A control group can allow less time than that.
+        wat.write_text("""(module
+          (import "env" "wt_processors" (func $processors (result i64)))
+          (import "goose" "print_i64" (func $digits (param i64)))
+          (memory i64 1)
+          (func (export "goose.reserve") (param i64 i64) (result i64) i64.const 512)
+          (func (export "_start") call $processors call $digits))""")
+        subprocess.run([args.wat2wasm, "--enable-memory64", wat, "-o", wasm], check=True)
+        subprocess.run([aot, wasm, "--backend", "x64", "-o", program], check=True)
+        allowed = os.sched_getaffinity(0)
+        for count in {1, len(allowed)}:
+            found = subprocess.run([program], capture_output=True, text=True, check=True,
+                                   preexec_fn=lambda: os.sched_setaffinity(0, sorted(allowed)[:count])).stdout
+            limit = count
+            try:
+                quota, period = Path("/sys/fs/cgroup/cpu.max").read_text().split()
+                limit = count if quota == "max" else max(1, min(count, -(-int(quota) // int(period))))
+            except OSError:
+                pass
+            assert int(found) == limit, (found, count)
+
         # A child that detached goes on without its parent and does not hold the parent's output open. Outside a child, the
         # call fails. The child sends one byte when it is ready.
         wat.write_text("""(module

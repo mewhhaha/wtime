@@ -27,6 +27,7 @@ extern fn sys_poll_children(fds: i64[64]&, count: i64, timeout: i64) -> i64;
 extern fn sys_memfd(name: u8[8]&, flags: i64) -> i64;
 extern fn sys_truncate(fd: i64, size: i64) -> i64;
 extern fn sys_getpid() -> i64;
+extern fn sys_affinity(pid: i64, size: i64, mask: u8[1024]&) -> i64;
 extern fn sys_getppid() -> i64;
 extern fn sys_exit_group(code: i64) -> i64;
 extern fn sys_socketpair(family: i64, kind: i64, protocol: i64, fds: u8[8]&) -> i64;
@@ -479,6 +480,44 @@ export fn wt_fork_detach() -> i32 {
     let ok = sys_dup3(sink, 1, 0) == 1 && sys_dup3(sink, 2, 0) == 2 && sys_prctl(1, 0, 0, 0, 0) == 0;
     let _ = sys_close(sink);
     return if ok { 1 } else { 0 };
+}
+
+fn decimal(text: const u8[:], at: i64&) -> i64 {
+    var value: i64 = 0;
+    while at < text.len && text[at] >= '0' && text[at] <= '9' && value < 1 << 40 {
+        value = value * 10 + (text[at] - '0');
+        at += 1;
+    }
+    return value;
+}
+
+// How many processors the program may keep busy: those that it may run on, or
+// fewer when its control group (version 2) limits the time. At least 1.
+export fn wt_processors() -> i64 {
+    var mask: u8[1024] = [0; 1024];
+    let size = sys_affinity(0, 1024, mask);
+    var count: i64 = 0;
+    if size > 0 && size <= 1024 {
+        for i in size {
+            var b = mask[i];
+            while b != 0 { b &= b - 1; count += 1; }
+        }
+    }
+    let fd = open_system("/sys/fs/cgroup/cpu.max", 0);
+    if fd >= 0 {
+        var text: u8[64] = [0; 64]; // "QUOTA PERIOD" in microseconds, or "max PERIOD"
+        let read = sys_read(fd, text);
+        let _ = sys_close(fd);
+        var at: i64 = 0;
+        let quota = decimal(text, at);
+        at += 1;
+        let period = decimal(text, at);
+        if read > 0 && quota > 0 && period > 0 {
+            let whole = (quota + period - 1) / period;
+            if whole < count { count = whole; }
+        }
+    }
+    return if count > 0 { count } else { 1 };
 }
 
 // Lanes let children append to the program's growable arrays where the parent
