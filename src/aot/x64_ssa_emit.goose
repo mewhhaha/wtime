@@ -1148,6 +1148,8 @@ fn ssa_compile(s: Ssa&, a: X64Asm&, m: const wdec::Module&, body: i64, traps: X6
         a.code.resize(code_start, 0);
         a.fixups.resize(fixup_start, X64Fixup {});
         a.labels.resize(label_start, -1);
+        // The other generator uses the numbers of these labels again.
+        for label, ty in s.dispatch { if label >= label_start { s.dispatch[ty] = -1; } }
         a.last_push_end = -1;
         a.last_label_end = -1;
         a.vec.end = -1;
