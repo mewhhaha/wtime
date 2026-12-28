@@ -448,6 +448,7 @@ ends, unless the child called `wt_fork_detach`. `--output-limit` counts for each
 | `wt_fork_receive(handle, out, size) -> i32` | Append exactly `size` bytes to a Goose array. 0 when the other side ended first. |
 | `wt_fork_wait(handle) -> i64` | Wait for a child. Returns its exit code, or 256 plus the signal that ended it, and frees the handle. |
 | `wt_fork_detach() -> i32` | In a child: go on when the parent ends, with `/dev/null` as standard output and error. 1 on success. The parent can still wait for it. |
+| `wt_processors() -> i64` | How many processors the program may keep busy: those that it may run on, or fewer when its control group (version 2) limits the time. At least 1. It needs no permission. |
 | `wt_fork_poll(milliseconds) -> i64` | The handle of a child that sent something or ended, or 0 when there was none for that long. A negative time has no end. |
 
 A program can keep memory in common with its children. `wt_memory_share(elements,

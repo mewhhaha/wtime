@@ -6,6 +6,8 @@ All notable changes to `wtime` are documented in this file.
 
 ### Added
 
+- `wt_processors` for x86-64 programs returns how many processors the program may
+  keep busy, so that it can choose its number of children.
 - `wt_lanes_renew` for x86-64 programs makes lanes empty and shared again, so
   that an executable with an image can use the ones that it was written with.
 
