@@ -38,7 +38,7 @@ const SO_RESULT: u16 = 5;  // result b of call a
 const SSA_UNROLL: i64 = 48; // the longest loop body that gets three copies, in instructions of the module
 const SSA_DEPTH: i64 = 4000; // the most blocks that a search for a definition goes back
 const SSA_TABLE: i64 = 1 << 22; // the most entries of the table of definitions
-const SSA_SIZE: i64 = 1000000; // the most blocks times locals in a library, which bounds the phis and live values
+const SSA_SIZE: i64 = 1000000; // the most blocks times locals in a library without counts, which bounds the phis and live values
 const SSA_GATES: i64 = 32; // the most branches above a condition that a search for its value looks at
 const SSA_RECALL: i64 = 1000; // the most parts of conditions that a search for a known one visits
 const SO_MOVI: u16 = 6;    // constant a in a register
@@ -2321,7 +2321,7 @@ fn ssa_fill(s: Ssa&, m: const wdec::Module&, params: i64) {
     ssa_find_live(s, m);
     s.pred_live.clear();
     s.pred_live.resize(s.pred_pool.len, false);
-    if s.guarded && s.order.len * s.locals > SSA_SIZE { s.failed = true; return; }
+    if s.guarded && x64_counts.len == 0 && s.order.len * s.locals > SSA_SIZE { s.failed = true; return; }
     for bi in 0..s.order.len {
         if s.failed { return; }
         let b = s.order[bi];

@@ -668,8 +668,8 @@ def shapes():
            "(i64.div_u (local.get $x) (local.get $x))))")
 
 
-def open_library(aot, directory, name, source, backend, options, host=None):
-    api = compile_numeric(aot, directory, name, source, backend, options)
+def open_library(aot, directory, name, source, backend, options, host=None, cached=True):
+    api = compile_numeric(aot, directory, name, source, backend, options, cached=cached)
     context = api.wtime_aot_new(None, host, 0, ctypes.byref(ctypes.c_uint8()))
     assert context
     return api, context
@@ -685,10 +685,15 @@ def check_libraries(args, directory):
     for seed in range(args.first, args.first + args.libraries):
         source = library(random.Random(seed), args.functions, seed % 2 == 0)
         expected = None
-        for name, backend, options in [("c", "c", ["--c-opt", "O1"])] + [(cpu, "x64", ["--guard-pages", "--target-cpu", cpu]) for cpu in targets]:
+        counts = directory / f"s{seed}.counts"
+        whole = ["--guard-pages", "--target-cpu", targets[-1], "--whole-program"]
+        # The run that counts blocks comes before the build that uses its counts.
+        builds = [("c", "c", ["--c-opt", "O1"])] + [(cpu, "x64", ["--guard-pages", "--target-cpu", cpu]) for cpu in targets]
+        builds += [("counting", "x64", [*whole, "--count-blocks", counts]), ("counted", "x64", [*whole, "--block-counts", counts])]
+        for name, backend, options in builds:
             opened = []
             host = host_for(opened)
-            api, context = open_library(args.aot, directory, f"s{seed}-{name}", source, backend, options, host)
+            api, context = open_library(args.aot, directory, f"s{seed}-{name}", source, backend, options, host, "--whole-program" not in options)
             opened.append(api)
             results = []
             for number in range(3 * args.functions):
@@ -704,13 +709,18 @@ def check_libraries(args, directory):
                     args.keep.write_text(source)
                 at = next(k for k, pair in enumerate(zip(expected, results)) if pair[0] != pair[1])
                 raise SystemExit(f"library {seed} for {name}: call c{at // 2} {'returns' if at % 2 == 0 else 'leaves'} {results[at]} instead of {expected[at]}")
+        assert any(counts.read_bytes()[4096:]), "no block of a library was counted"
     assert traps or args.libraries < 5, "no library trapped"
-    for cpu in targets:
-        api, context = open_library(args.aot, directory, f"deep-{cpu}", DEEP, "x64", ["--guard-pages", "--target-cpu", cpu])
+    counts = directory / "deep.counts"
+    for name, cpu, options in [(cpu, cpu, []) for cpu in targets] + [
+            ("counting", targets[-1], ["--whole-program", "--count-blocks", counts]),
+            ("counted", targets[-1], ["--whole-program", "--block-counts", counts])]:
+        api, context = open_library(args.aot, directory, f"deep-{name}", DEEP, "x64",
+                                    ["--guard-pages", "--target-cpu", cpu, *options], cached=not options)
         old, reference = open_library(args.aot, directory, "deep-c", DEEP, "c", [])
-        for name in (b"plain", b"large", b"table") * 3:
-            actual, want = call_export(api, context, name, 1), call_export(old, reference, name, 1)
-            assert actual == want and want[0], f"endless recursion in {name.decode()} for {cpu}: {actual} instead of {want}"
+        for export in (b"plain", b"large", b"table") * 3:
+            actual, want = call_export(api, context, export, 1), call_export(old, reference, export, 1)
+            assert actual == want and want[0], f"endless recursion in {export.decode()} for {name}: {actual} instead of {want}"
             assert call_export(api, context, b"count", 1000) == (0, 1000)
         assert call_export(api, context, b"depth", 0)[1] > 1000
         api.wtime_aot_drop(context)
@@ -730,7 +740,7 @@ def check_libraries(args, directory):
             api.wtime_aot_drop(context)
             want = want or results
             assert results == want, f"shape {n} for {name}: {results} instead of {want}"
-    print(f"{args.libraries} random libraries match the C backend in {checked} calls, {traps} of them traps, on {', '.join(targets)}")
+    print(f"{args.libraries} random libraries match the C backend in {checked} calls, {traps} of them traps, on {', '.join(targets)} and with counts")
 
 
 def check_programs(args, directory):
