@@ -18,6 +18,8 @@ TYPES = [
     # Seven that are far from each other, with the many others in between.
     (["f64"], ["i64"], 7),
     (["i32", "i32"], ["i32"], 150),
+    # Nine that are too far from each other for a list of jumps.
+    (["i64"], ["i64"], 9),
 ]
 
 
@@ -31,8 +33,9 @@ def from_i64(kind, value):
             "f64": f"(f64.convert_i64_s {value})", "v128": f"(i64x2.splat {value})"}[kind]
 
 
-def module():
-    """The Wasm text, the exports and the size of the table. Each export takes a place in the table."""
+def module(first):
+    """The Wasm text, the exports and the size of the table. Each export takes a place in the table, which is the first or
+    the second one of the module."""
     types, functions, table, exports = [], [], [], []
     order = [t for t, (_, _, count) in enumerate(TYPES) for _ in range(count)]
     # Functions of different types take turns, so that the numbers of one type have gaps.
@@ -71,8 +74,9 @@ def module():
   (local.get $h))""")
     size = len(table) + 2
     entries = " ".join("(ref.null func)" if f is None else f"(ref.func {f})" for f in table)
-    # A table in front of it, so that the entries do not start at the first place.
-    text = f"""(module {' '.join(types)} (memory (export "memory") 1 1) (table 3 funcref) (table $t {size} funcref)
+    # With a table in front of it, the entries do not start at the first place.
+    front = "" if first else "(table 3 funcref)"
+    text = f"""(module {' '.join(types)} (memory (export "memory") 1 1) {front} (table $t {size} funcref)
   (elem (table $t) (i32.const 0) funcref {entries}) {chr(10).join(functions).replace('(call_indirect ', '(call_indirect $t ')})"""
     return text, exports, size
 
@@ -92,16 +96,18 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--aot", default=Path("build/wtime-aot"), type=Path)
     args = parser.parse_args()
-    source, exports, size = module()
-    with tempfile.TemporaryDirectory() as folder:
-        tmp = Path(folder)
-        expected = results(compile_numeric(args.aot, tmp, "reference", source, "c", ["--c-opt", "O1"]), exports, size)
-        assert all(any(status == 0 for status, _ in values) and any(status != 0 for status, _ in values) for values in expected)
-        for n, flags in enumerate((["--guard-pages"], ["--guard-pages", "--target-cpu", "x86-64-v2"], [])):
-            actual = results(compile_numeric(args.aot, tmp, f"x64-{n}", source, "x64", flags), exports, size)
-            bad = [name for name, e, a in zip(exports, expected, actual) if e != a]
-            if bad:
-                raise SystemExit(f"{' '.join(flags) or 'no options'}: {' '.join(bad)} differ from the C backend")
+    for first in (False, True):
+        source, exports, size = module(first)
+        with tempfile.TemporaryDirectory() as folder:
+            tmp = Path(folder)
+            expected = results(compile_numeric(args.aot, tmp, "reference", source, "c", ["--c-opt", "O1"]), exports, size)
+            assert all(any(status == 0 for status, _ in values) and any(status != 0 for status, _ in values) for values in expected)
+            for n, flags in enumerate((["--guard-pages"], ["--guard-pages", "--target-cpu", "x86-64-v2"], [])):
+                actual = results(compile_numeric(args.aot, tmp, f"x64-{n}", source, "x64", flags), exports, size)
+                bad = [name for name, e, a in zip(exports, expected, actual) if e != a]
+                if bad:
+                    raise SystemExit(f"{' '.join(flags) or 'no options'}, table {'first' if first else 'second'}: "
+                                     f"{' '.join(bad)} differ from the C backend")
     print(f"calls through a table match the C backend for {len(TYPES)} types and {size + 4} places")
 
 

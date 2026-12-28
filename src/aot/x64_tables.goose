@@ -291,6 +291,7 @@ fn x64_emit_fast_dispatch(
     ty: u32,
     func_lbls: const i64[:],
     fast_lbls: const i64[:],
+    referenced: const bool[:],
     traps: X64Traps,
 ) {
     let table0 = m.tables[0].ty;
@@ -459,6 +460,7 @@ fn x64_emit_fast_dispatch(
     var adapt_fidx: i64[>..] = [];
     var adapt_lbls: i64[>..] = [];
     for _, i in func_lbls {
+        if !referenced[i] { continue; }
         let tid, ok = wdec::mod_func_type_idx(m, i as u32);
         if ok && wval::defined_subtype(m, 0, tid, 0, ty) {
             matches.push(i);
@@ -525,15 +527,15 @@ fn x64_emit_fast_dispatch(
     }
     if !used_table {
         let go_lbl = x64_new_label(a);
-        for k in 0..matches.len {
-            let next_cmp = x64_new_label(a);
-            x64_cmp_ri(a, true, RAX, (matches[k] + 1) as! i32);
-            x64_jcc(a, CC_NE, next_cmp);
+        var found: i64[>..] = [];
+        found.resize(func_lbls.len, -1);
+        for f in matches { found[f] = x64_new_label(a); }
+        x64_search_target(a, RAX, matches, found, traps.bad_call);
+        for f, k in matches {
+            x64_bind(a, found[f]);
             x64_lea_rip(a, if use_r11_idx { R11 } else { RCX }, 0, target_lbls[k]);
             x64_jmp(a, go_lbl);
-            x64_bind(a, next_cmp);
         }
-        x64_jmp(a, traps.bad_call);
         x64_bind(a, go_lbl);
         if use_r11_idx {
             x64_pop(a, RCX);

@@ -25,6 +25,8 @@ All notable changes to `wtime` are documented in this file.
   halving the candidates when they are few or far apart, and only functions that
   the module exports or refers to are candidates. It compared with every function
   of the type in turn, which was 2% of the work of that compiler.
+  The same now holds for calls through the first table that pass their arguments
+  in registers. There, 95,000 calls took 880 instructions each.
 - The optimizing compiler for x64 reads memory where the value is needed: a load
   moves into the branch that uses it, and goes away without a user if another
   access shows that it cannot trap. Fields that come from memory in one branch
