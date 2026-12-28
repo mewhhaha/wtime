@@ -667,6 +667,20 @@ def shapes():
            "(br_if $next (i64.lt_u (local.tee $n (i64.add (local.get $n) (i64.const 1))) (i64.const 9))))"
            "(i64.div_u (local.get $x) (local.get $x))))")
 
+    # The optimizing generator leaves this function to the other one after it has compiled the indirect call, because the
+    # counter of the loop turns out to be a constant. The other one then uses the numbers of its labels again. It has two
+    # for each popcnt, so that the number of the call's label goes to one of the arms, which are too long for short jumps.
+    counts = "".join(f"(local.set $x (i64.add (local.get $x) (i64.popcnt (i64.xor (local.get $x) (i64.const {k})))))" for k in range(10))
+    arm = lambda c: "".join(f"(local.set $x (i64.xor (i64.mul (local.get $x) (i64.const {c})) (i64.const {k})))" for k in range(20))
+    arms = "".join(f"(if (i32.and (local.get 0) (i32.const {1 << k})) (then {arm(3)}) (else {arm(5)}))" for k in range(8))
+    yield (f'{head} (table funcref (elem $callee)) (func $callee (param i64) (result i64) (i64.add (local.get 0) (i64.const 1)))'
+           ' (func (export "f") (param i32) (result i64) (local $x i64) (local $y i64) (local $n i64)'
+           " (local.set $y (call_indirect (param i64) (result i64) (i64.extend_i32_u (local.get 0)) (i32.const 0)))"
+           " (local.set $n (i64.const 100)) (block $out (loop $next (br_if $out (i64.ge_s (local.get $n) (i64.const 101)))"
+           " (local.set $x (i64.load (i32.wrap_i64 (select (local.get $x) (local.get $y) (i64.ne (i64.and (local.get $n) (local.get $n)) (i64.const 0))))))"
+           " (local.set $n (i64.add (local.get $n) (i64.const 2))) (br $next)))"
+           f" {counts} {arms} (i64.add (local.get $x) (local.get $y))))")
+
 
 def open_library(aot, directory, name, source, backend, options, host=None, cached=True):
     api = compile_numeric(aot, directory, name, source, backend, options, cached=cached)
