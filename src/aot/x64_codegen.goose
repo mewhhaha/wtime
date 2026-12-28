@@ -4965,10 +4965,11 @@ fn compile_x64_emit_opt_bodies(
             return e;
         }
     }
+    let holdable = x64_referenced(m, if all_cold_stubs.fast_dispatch.len > 0 { func_lbls.len } else { 0 });
     for flbl, ty in all_cold_stubs.fast_dispatch {
         if flbl >= 0 {
             x64_bind(a, flbl);
-            x64_emit_fast_dispatch(a, m, ty as u32, func_lbls, fast_lbls, traps);
+            x64_emit_fast_dispatch(a, m, ty as u32, func_lbls, fast_lbls, holdable, traps);
         }
     }
     if all_cold_stubs.memcpy_used {
