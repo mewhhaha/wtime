@@ -11,6 +11,7 @@ import aot.x64_asm;
 import aot.x64_host;
 import aot.store_calls;
 import aot.pgo;
+import aot.x64_counts;
 import aot.x64_pgo;
 import aot.x64_tables;
 
@@ -661,6 +662,7 @@ fn xl_new(a: X64Asm&, init: i64, manifest: i64, length: i64) {
     x64_mov_mr(a,true,R15,XL_LIMIT,R14);
     x64_lea_disp(a,RAX,R15,XL_STACK_BASE + (if a.implicit_guards { 131072 } else { 0 }));
     x64_mov_mr(a,true,R15,XL_FLOOR,RAX);
+    x64_map_counts(a);
     xl_switch(a,false);
     x64_call(a,init);
     x64_mov_rm(a,true,RSP,R15,XL_HOST_SP);

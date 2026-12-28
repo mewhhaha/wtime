@@ -4920,7 +4920,7 @@ fn compile_x64_emit_opt_bodies(
         // The usual generator replaces some loops by vector code or by nothing. Leave it the functions with such a loop.
         var leave: bool[>..] = [];
         leave.resize(m.bodies.len, false);
-        if !x64_optimize { for bi in m.bodies.len { if !skip[bi] { x64_leave_loops(a, m, bi, canon, leave); } } }
+        if !x64_optimize && x64_count_path.len == 0 { for bi in m.bodies.len { if !skip[bi] { x64_leave_loops(a, m, bi, canon, leave); } } }
         if program && !x64_optimize { ssa_leave_cold(m, leave); }
         ssa_bodies(a, m, skip, leave, fast_lbls, func_lbls, traps, all_cold_stubs, stack_trap, library, ssa_labels, ssa_done, ssa_dispatches);
         x64_map_record(func_lbls, fast_lbls);

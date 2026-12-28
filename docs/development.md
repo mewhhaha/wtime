@@ -435,7 +435,10 @@ These options apply to a direct compile of a standalone Linux x64 executable.
   with the second then inlines larger functions at the calls that run often,
   keeps their values in registers, and moves code that hardly runs out of the
   way. A translated TypeScript compiler needs 20% fewer instructions with the
-  counts of a run on another project. Its build takes twice as long.
+  counts of a run on another project. Its build takes twice as long. Instead of
+  `--optimize` and what it requires, a library made with `--cdylib` can have
+  `--guard-pages` and `--whole-program`. It keeps its checks. The library maps
+  the file with the counters at a fixed address, 0x60000000.
 
   ```sh
   OPTIONS="--backend x64 --whole-program --unsafe-no-memory-checks --optimize"

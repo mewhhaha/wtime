@@ -1146,6 +1146,12 @@ fn x64_optimize_module(src: const wdec::Module&, dst: wdec::Module&, cdylib: boo
             if x64_value_module(dst, loads) { changed = true; }
             if x64_tidy_module(dst, loads) { changed = true; }
         }
+    } else if x64_counts.len > 0 && !small {
+        inline_clone_module(src, dst);
+        apply_counts(dst);
+        let _ = x64_inline_module(dst, dst, cdylib, small, true, true);
+        cloned = true;
+        changed = true; // the source has no counts
     } else if x64_inline_module(src, dst, cdylib, small) {
         cloned = true;
         changed = true;

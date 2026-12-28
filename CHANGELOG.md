@@ -10,6 +10,10 @@ All notable changes to `wtime` are documented in this file.
   keep busy, so that it can choose its number of children.
 - `wt_lanes_renew` for x86-64 programs makes lanes empty and shared again, so
   that an executable with an image can use the ones that it was written with.
+- `--count-blocks` and `--block-counts` also work for x64 libraries made with
+  `--cdylib --guard-pages --whole-program`, which keep all of their checks. The
+  TypeScript compiler written in Squid takes 18% less time on Zod with the
+  counts of a run on its own small test files.
 
 ### Changed
 

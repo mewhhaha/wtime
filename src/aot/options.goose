@@ -256,8 +256,9 @@ fn check_target(o: const Options&, argv: u8[:][:]) {
         option_error(false,2,"--optimize requires standalone --backend x64 output with --whole-program and --unsafe-no-memory-checks");
     }
     if o.count_blocks>0 && o.block_counts>0 { option_error(false,2,"--count-blocks and --block-counts cannot be used together"); }
-    if (o.count_blocks>0 || o.block_counts>0) && (!o.optimize || o.compress || o.debug || o.generate!=0 || o.profile!=0) {
-        option_error(false,2,"--count-blocks and --block-counts require --optimize without --compress, debug info or PGO");
+    let counted_library = o.cdylib && o.backend=="x64" && o.guards && o.whole_program && !o.small;
+    if (o.count_blocks>0 || o.block_counts>0) && (!o.optimize && !counted_library || o.compress || o.debug || o.generate!=0 || o.profile!=0) {
+        option_error(false,2,"--count-blocks and --block-counts require --optimize, or --cdylib with --guard-pages and --whole-program, without --opt-size, --compress, debug info or PGO");
     }
     if o.count_blocks>0 && argv[o.count_blocks].len==0 || o.block_counts>0 && argv[o.block_counts].len==0 {
         option_error(false,2,"--count-blocks and --block-counts need a path");
