@@ -689,6 +689,10 @@ def open_library(aot, directory, name, source, backend, options, host=None, cach
     return api, context
 
 
+def replay_hint(args, group, seed):
+    return f"replay with --replay {group} --first {seed} --functions {args.functions}"
+
+
 def check_libraries(args, directory):
     """Results, kinds of traps and all of memory after each call. Memory may grow and calls may leave it."""
     flags = set(Path("/proc/cpuinfo").read_text().split("flags", 1)[1].split("\n", 1)[0].split())
@@ -722,9 +726,13 @@ def check_libraries(args, directory):
                 if args.keep:
                     args.keep.write_text(source)
                 at = next(k for k, pair in enumerate(zip(expected, results)) if pair[0] != pair[1])
-                raise SystemExit(f"library {seed} for {name}: call c{at // 2} {'returns' if at % 2 == 0 else 'leaves'} {results[at]} instead of {expected[at]}")
+                raise SystemExit(f"library {seed} for {name}: call c{at // 2} {'returns' if at % 2 == 0 else 'leaves'} {results[at]} instead of {expected[at]}\n"
+                                 f"{replay_hint(args, 'library', seed)}")
         assert any(counts.read_bytes()[4096:]), "no block of a library was counted"
     assert traps or args.libraries < 5, "no library trapped"
+    if args.replay:
+        print(f"Replayed library {args.first} against C in {checked} calls, {traps} traps, on {', '.join(targets)} and with counts")
+        return
     counts = directory / "deep.counts"
     for name, cpu, options in [(cpu, cpu, []) for cpu in targets] + [
             ("counting", targets[-1], ["--whole-program", "--count-blocks", counts]),
@@ -781,7 +789,8 @@ def check_programs(args, directory):
                     if args.keep:
                         args.keep.write_bytes(wat.read_bytes())
                     raise SystemExit(f"program {seed}: {program.name} from call {first} ends with {outcome[0]} {outcome[2]} after {outcome[1][-60:]}, "
-                                     f"instead of {outcomes[0][0]} {outcomes[0][2]} after {outcomes[0][1][-60:]}")
+                                     f"instead of {outcomes[0][0]} {outcomes[0][2]} after {outcomes[0][1][-60:]}\n"
+                                     f"{replay_hint(args, 'program', seed)}")
             code, output, _ = outcomes[0]
             printed = output.split()
             lines += len(printed)
@@ -796,17 +805,31 @@ def check_programs(args, directory):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--aot", default=str(ROOT / "build/wtime-aot"))
-    parser.add_argument("--first", type=int, default=1)
-    parser.add_argument("--seeds", type=int, default=40)
-    parser.add_argument("--libraries", type=int, default=30)
-    parser.add_argument("--programs", type=int, default=30, help="how many programs that keep their memory checks")
+    parser.add_argument("--first", type=int, default=1, help="starting seed, or the exact seed with --replay")
+    parser.add_argument("--replay", choices=("library", "program", "module"),
+                        help="run only the chosen seed and family, including its reference builds")
+    parser.add_argument("--seeds", type=int)
+    parser.add_argument("--libraries", type=int)
+    parser.add_argument("--programs", type=int, help="how many programs that keep their memory checks")
     parser.add_argument("--functions", type=int, default=12)
     parser.add_argument("--keep", type=Path, help="write the first differing module here")
     args = parser.parse_args()
+    if args.replay:
+        if any(n is not None for n in (args.libraries, args.programs, args.seeds)):
+            parser.error("--replay cannot be combined with --libraries, --programs or --seeds")
+        args.libraries = args.programs = args.seeds = 1
+    else:
+        args.libraries = 30 if args.libraries is None else args.libraries
+        args.programs = 30 if args.programs is None else args.programs
+        args.seeds = 40 if args.seeds is None else args.seeds
     with tempfile.TemporaryDirectory() as directory:
         directory = Path(directory)
-        check_libraries(args, directory)
-        check_programs(args, directory)
+        if args.replay in (None, "library"):
+            check_libraries(args, directory)
+        if args.replay in (None, "program"):
+            check_programs(args, directory)
+        if args.replay not in (None, "module"):
+            return
         wat, wasm, program, counts = directory / "m.wat", directory / "m.wasm", directory / "m", directory / "m.counts"
         lines = 0
         for seed in range(args.first, args.first + args.seeds):
@@ -816,8 +839,9 @@ def main():
             subprocess.run(["wat2wasm", "--enable-memory64", wat, "-o", wasm], check=True)
             outputs = []  # small code skips most other optimizations and is the reference
             # The run that counts blocks comes before the build that uses its counts.
-            for options in (["--opt-size"], ["--optimize"], ["--optimize", "--target-cpu", "x86-64-v2"],
-                            ["--optimize", "--count-blocks", counts], ["--optimize", "--block-counts", counts]):
+            variants = (["--opt-size"], ["--optimize"], ["--optimize", "--target-cpu", "x86-64-v2"],
+                        ["--optimize", "--count-blocks", counts], ["--optimize", "--block-counts", counts])
+            for options in variants:
                 subprocess.run([args.aot, wasm, "--backend", "x64", "--whole-program",
                                 "--unsafe-no-memory-checks", *options, "-o", program], check=True)
                 result = subprocess.run([program], capture_output=True, timeout=60)
@@ -826,7 +850,12 @@ def main():
             if any(output != outputs[0] for output in outputs):
                 if args.keep:
                     args.keep.write_bytes(wat.read_bytes())
-                raise SystemExit(f"seed {seed}: --optimize changes the result")
+                at = next(i for i, output in enumerate(outputs) if output != outputs[0])
+                fields = ("exit status", "stdout", "stderr")
+                diff = ", ".join(key for key, a, b in zip(fields, outputs[at], outputs[0]) if a != b)
+                flags = " ".join(str(flag) for flag in variants[at] if flag != counts)
+                raise SystemExit(f"seed {seed}: {flags} differs from --opt-size in {diff}\n"
+                                 f"{replay_hint(args, 'module', seed)}")
             lines += outputs[0][1].count(b"\n")
         print(f"{args.seeds} random modules give the same {lines} lines with and without --optimize and counts")
 
