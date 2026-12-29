@@ -991,6 +991,27 @@ def check_many_locals(aot: str, conf: str, tmp: Path) -> None:
         run([str(exe)])
 
 
+def check_sums_of_results(aot: str, conf: str, tmp: Path) -> None:
+    # Reordering the sum across two calls must not split the definitions
+    # of the second call. Exercise results in registers and on the stack.
+    for n in (4, 6):
+        types = "i32 " * n
+        rest = " ".join(f"i32.const {i}" for i in range(1, n))
+        adds = "i32.add " * (n - 1)
+        expected = 3 + 4 + 2 * sum(range(1, n))
+        wasm = encode(conf, tmp, "result-sum", f"""(module (memory 1)
+          (func $parts (param i32) (result {types}) local.get 0 {rest})
+          (func (export "_start")
+            i32.const 3 call $parts {adds}
+            i32.const 4 call $parts {adds}
+            i32.add i32.const {expected} i32.ne if unreachable end))""")
+        counts = tmp / "result-sum.counts"
+        exe = tmp / "result-sum"
+        for extra in ([], ["--count-blocks", counts], ["--block-counts", counts]):
+            run([aot, wasm, "--whole-program", "--unsafe-no-memory-checks", "--optimize", *extra, "-o", exe])
+            run([exe])
+
+
 def check_stack_params(aot: str, conf: str, tmp: Path) -> None:
     """Arguments on the stack are changed in place, then results and tail call arguments take their space."""
     mask = 0xffffffff
@@ -4103,6 +4124,7 @@ def main() -> int:
         check_scalar_trunc(aot, conf, tmp)
         check_stdin_sizes(aot, conf, tmp)
         check_many_locals(aot, conf, tmp)
+        check_sums_of_results(aot, conf, tmp)
         check_stack_params(aot, conf, tmp)
         check_vector_args(aot, conf, tmp)
         check_float_select(aot, conf, tmp)

@@ -165,6 +165,12 @@ fn ssa_order_sum(s: Ssa&, b: i64, v: i64, end: i64) {
             if o <= -2 { after[k] = max(after[k], after[-2 - o as i64]); continue; }
             for i in start..end { if s.list[i] == o as i64 { after[k] = max(after[k], i); break; } }
         }
+        // ssa_lower_call finds the definitions of a call by walking the
+        // results immediately after it. Keep them together even if only
+        // the first result is needed for this sum.
+        while after[k] >= start && after[k] + 1 < end && s.values[s.list[after[k] + 1]].op == SO_RESULT {
+            after[k] += 1;
+        }
     }
     s.work.clear();
     for i in start - 1..end {
