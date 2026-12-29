@@ -19,6 +19,31 @@ WAKE = 'i32.const 0 i32.const 1 i32.atomic.store i32.const 0 i32.const 1 memory.
 STATUS = 'i32.const 4 i32.atomic.load call $exit'
 
 
+def atomic_widths():
+    """Exercise each family with a full-width sentinel around the accessed bytes."""
+    for bits in (32, 64):
+        ty = f"i{bits}"
+        for width in (8, 16, 32, 64):
+            if width > bits:
+                continue
+            suffix = str(width) if width < bits else ""
+            unsigned = "_u" if suffix else ""
+            mask = (1 << width) - 1
+            for op, result in (("load", -1), ("store", 3), ("add", 2), ("sub", -4),
+                               ("and", 3), ("or", -1), ("xor", -4), ("xchg", 3), ("cmpxchg", 3)):
+                yield "i32.const 0 i64.const -1 i64.store i32.const 0"
+                if op == "cmpxchg":
+                    yield f"{ty}.const -1"
+                if op != "load":
+                    yield f"{ty}.const 3"
+                name = f"{op}{suffix}" if op in ("load", "store") else f"rmw{suffix}.{op}"
+                yield f"{ty}.atomic.{name}{unsigned if op != 'store' else ''}"
+                if op != "store":
+                    yield f"{ty}.const {mask} {ty}.ne if unreachable end"
+                expected = (result & mask) | (((1 << 64) - 1) ^ mask)
+                yield f"i32.const 0 i64.load i64.const {expected} i64.ne if unreachable end"
+
+
 def check(runner, conf, tmp, producers=()):
     raw_count = image_count = 0
 
@@ -55,6 +80,8 @@ def check(runner, conf, tmp, producers=()):
     ]:
         result = run(f"{SPAWN} {export}", "")
         assert result == (1, b"", error + detail.encode() + b"\n"), result
+
+    assert threads("", " ".join(atomic_widths())) == (0, b"", b"")
 
     # A worker sees its own initial globals, its tid and argument, and shared memory.
     child = "i32.const 4 local.get 0 local.get 1 i32.add global.get 0 i32.add i32.atomic.store"

@@ -320,12 +320,7 @@ fn natural_align_log2(op: u16) -> u32 {
     if op == 0xFD57 || op == 0xFD5B { return 3; }
     // Atomics
     if op >= 0xFE00 && op <= 0xFE4E {
-        let sub = op & 0xFF;
-        if sub == 0 || sub == 1 || sub == 16 || sub == 23 || sub == 30 || sub == 37 || sub == 44 || sub == 51 || sub == 58 || sub == 65 || sub == 72 { return 2; }
-        if sub == 2 || sub == 17 || sub == 24 || sub == 31 || sub == 38 || sub == 45 || sub == 52 || sub == 59 || sub == 66 || sub == 73 { return 3; }
-        if sub == 18 || sub == 20 || sub == 25 || sub == 27 || sub == 32 || sub == 34 || sub == 39 || sub == 41 || sub == 46 || sub == 48 || sub == 53 || sub == 55 || sub == 60 || sub == 62 || sub == 67 || sub == 69 || sub == 74 || sub == 76 { return 0; }
-        if sub == 19 || sub == 21 || sub == 26 || sub == 28 || sub == 33 || sub == 35 || sub == 40 || sub == 42 || sub == 47 || sub == 49 || sub == 54 || sub == 56 || sub == 61 || sub == 63 || sub == 68 || sub == 70 || sub == 75 || sub == 77 { return 1; }
-        return 2;
+        return wdec::atomic_align_log2(op & 0xFF);
     }
     return 0;
 }
@@ -1051,40 +1046,18 @@ fn validate_atomic_insn(
         if !wtype::err_is_ok(e3) { return e3; }
         return push_op(st, op_val(wtype::vt_i32()), max_stack);
     }
-    if sub >= 16 && sub <= 22 {
-        // atomic loads
-        let e = validate_mem_access(m, st, ins, align, true);
-        if !wtype::err_is_ok(e) { return e; }
-        let res = if sub == 17 || sub == 20 || sub == 21 || sub == 22 { wtype::vt_i64() } else { wtype::vt_i32() };
-        return push_op(st, op_val(res), max_stack);
-    }
-    if sub >= 23 && sub <= 29 {
-        // atomic stores
-        let val_t = if sub == 24 || sub == 27 || sub == 28 || sub == 29 { wtype::vt_i64() } else { wtype::vt_i32() };
-        let _, ev = pop_expect(m, st, val_t);
-        if !wtype::err_is_ok(ev) { return ev; }
-        return validate_mem_access(m, st, ins, align, true);
-    }
-    if sub >= 30 && sub <= 71 {
-        // atomic rmw
-        let idx_in_grp = (sub - 30) % 7;
-        let val_t = if idx_in_grp == 1 || idx_in_grp >= 4 { wtype::vt_i64() } else { wtype::vt_i32() };
-        let _, ev = pop_expect(m, st, val_t);
-        if !wtype::err_is_ok(ev) { return ev; }
-        let em = validate_mem_access(m, st, ins, align, true);
-        if !wtype::err_is_ok(em) { return em; }
-        return push_op(st, op_val(val_t), max_stack);
-    }
-    if sub >= 72 && sub <= 78 {
-        // atomic cmpxchg
-        let idx_in_grp = sub - 72;
-        let val_t = if idx_in_grp == 1 || idx_in_grp >= 4 { wtype::vt_i64() } else { wtype::vt_i32() };
-        let _, e1 = pop_expect(m, st, val_t);
-        if !wtype::err_is_ok(e1) { return e1; }
-        let _, e2 = pop_expect(m, st, val_t);
-        if !wtype::err_is_ok(e2) { return e2; }
-        let em = validate_mem_access(m, st, ins, align, true);
-        if !wtype::err_is_ok(em) { return em; }
+    if sub >= 16 && sub <= 78 {
+        let val_t = if wdec::atomic_value_is_i64(sub) { wtype::vt_i64() } else { wtype::vt_i32() };
+        if sub >= 72 { // cmpxchg also pops the replacement
+            let _, replacement = pop_expect(m, st, val_t);
+            if !wtype::err_is_ok(replacement) { return replacement; }
+        }
+        if sub >= 23 { // all but loads
+            let _, value = pop_expect(m, st, val_t);
+            if !wtype::err_is_ok(value) { return value; }
+        }
+        let access = validate_mem_access(m, st, ins, align, true);
+        if !wtype::err_is_ok(access) || (sub >= 23 && sub <= 29) { return access; } // stores have no result
         return push_op(st, op_val(val_t), max_stack);
     }
     return wtype::err_new(wtype::ErrorKind.Validation, "unknown atomic instruction");
