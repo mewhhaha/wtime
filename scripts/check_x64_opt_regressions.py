@@ -3677,6 +3677,33 @@ def check_single_target_table(aot: str, conf: str, tmp: Path) -> None:
         run([str(tmp / "single-target")])
 
 
+def check_import_entry(aot: str, conf: str, tmp: Path) -> None:
+    # Samples at lock cmpxchg must be in the range of the import that emits it.
+    wasm = encode(conf, tmp, "atomic-import", """(module
+      (import "env" "wt_word_cas" (func $cas (param i64 i64 i64 i64) (result i64)))
+      (memory i64 1)
+      (func (export "_start")
+        (drop (call $cas (i64.const 16) (i64.const 1) (i64.const 0) (i64.const 7)))
+        (if (i32.ne (i32.load (i64.const 16)) (i32.const 7)) (then unreachable))))""")
+    exe = tmp / "atomic-import"
+    for opts in ([], ["--whole-program", "--unsafe-no-memory-checks", "--optimize"]):
+        run([aot, str(wasm), "--function-map", *opts, "-o", str(exe)])
+        run([str(exe)])
+        entries = {int(i): int(pc, 16) for pc, i in
+                   (line.split() for line in Path(f"{exe}.map").read_text().splitlines())}
+        elf = exe.read_bytes()
+        phoff, = struct.unpack_from("<Q", elf, 32)
+        size, count = struct.unpack_from("<HH", elf, 54)
+        for i in range(count):
+            kind, flags, offset, addr, _, length = struct.unpack_from("<IIQQQQ", elf, phoff + i * size)
+            if kind == 1 and flags & 1 and addr <= entries[0] < addr + length:
+                body = elf[offset + entries[0] - addr:offset + entries[1] - addr]
+                assert bytes.fromhex("f0 43 0f b1 14 04") in body, (opts, entries, body.hex())
+                break
+        else:
+            raise AssertionError(f"unmapped import at {entries[0]:x}")
+
+
 def check_entries_start_aligned(aot: str, conf: str, tmp: Path) -> None:
     # A helper that fits in 32 bytes must not spread over two cache lines. These call themselves, so that none is inlined.
     helpers = "".join(f"""
@@ -4057,6 +4084,7 @@ def main() -> int:
         check_loop_pins(aot, conf, tmp)
         check_half_vector_loads(aot, conf, tmp)
         check_single_target_table(aot, conf, tmp)
+        check_import_entry(aot, conf, tmp)
         check_entries_start_aligned(aot, conf, tmp)
         check_dropped_vector_width(aot, conf, wgoose, tmp)
         check_library_boundaries(aot, conf, tmp)
