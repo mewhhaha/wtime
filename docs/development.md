@@ -386,6 +386,14 @@ and vector operation on many operands, at each CPU level.
 The [table tests](../scripts/check_x64_table_changes.py) call through tables that instructions,
 segments and the host change, and compare with a model of the table.
 
+To rerun one random optimizer failure, use the family and seed in the diagnostic.
+For example, `python3 -B scripts/check_x64_optimize.py --replay module --first 3`
+runs that module with its size reference, optimized variants and count profiles.
+Use `program` for a checked program or `library` for a C comparison. Preserve
+`--functions` if you changed it. Add `--keep failure.wat` to save a mismatch.
+Replay skips unrelated families and fixed library cases. Run the script without
+arguments for the full qualification used by CI.
+
 The x64 compiler emits repeated stores for long runs of identical eight-byte
 words in active data segments and repeated references in element segments.
 It checks each segment before writing and preserves initialization order,
