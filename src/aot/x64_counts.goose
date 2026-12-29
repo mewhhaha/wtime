@@ -80,14 +80,33 @@ fn count_value(level: u8) -> f64 {
 // Whether an instruction can carry a count. Some use `aux` themselves.
 fn count_takes(op: u16) -> bool { return op < 0xD0 && op != 0x1A && op != 0x1B && op != 0x1C && op != 0x1F; }
 
+// A function can have a graph even when the register generator cannot
+// compile it. Use exactly the same block boundaries for writing and
+// reading counts, including in the stack generator.
+fn count_graph(s: Ssa&, m: const wdec::Module&, bi: i64) -> bool {
+    s.blocks.clear(); s.ranges.clear(); s.frames.clear(); s.table_pool.clear();
+    s.body = bi;
+    s.results = m.subtypes[m.functions[bi]].len2;
+    return ssa_graph(s, m);
+}
+
+fn x64_count_heads(s: Ssa&, m: const wdec::Module&, bi: i64, heads: bool[>..]&) {
+    heads.clear();
+    if !count_graph(s, m, bi) { return; }
+    let body = m.bodies[bi];
+    heads.resize(body.insns_len, false);
+    for b in s.blocks {
+        if b.first < 0 { continue; }
+        let at = s.ranges[b.first].from - body.insns_start;
+        if at < heads.len { heads[at] = true; }
+    }
+}
+
 // Gives the instructions of a decoded module, before any change, the counts of their blocks.
 fn apply_counts(m: wdec::Module&) {
     var s = Ssa {};
     for bi in 0..m.bodies.len {
-        s.blocks.clear(); s.ranges.clear(); s.frames.clear(); s.table_pool.clear();
-        s.body = bi;
-        s.results = m.subtypes[m.functions[bi]].len2;
-        if !ssa_graph(s, m) { continue; }
+        if !count_graph(s, m, bi) { continue; }
         let end = m.bodies[bi].insns_start + m.bodies[bi].insns_len;
         for b in 0..s.blocks.len {
             let r = s.blocks[b].first;
