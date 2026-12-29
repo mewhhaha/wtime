@@ -318,7 +318,7 @@ fn wb_add_decl(doc: const SExprDoc&, wb: WatBuilder&, list: NameEntry[>..]&, nod
     let id = snode_child(doc,node,1);
     let attr = doc.nodes[node].debug_name;
     let start = wb.names.len;
-    if id >= 0 && starts_with(snode_text(doc,id),"$") {
+    if id >= 0 && doc.nodes[id].kind == SNodeKind.Atom && starts_with(snode_text(doc,id),"$") {
         let name = snode_text(doc,id);
         let _, duplicate = wb_find_name(wb,list,name);
         if duplicate { if wb.duplicate_decl < 0 { wb.duplicate_decl = node; } return; }
