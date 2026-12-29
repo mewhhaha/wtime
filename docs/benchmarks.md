@@ -131,6 +131,36 @@ taskset -c 0 python3 -B scripts/check_goose_workloads.py "$GOOSE_SOURCE" \
 
 Input generation runs outside the timer. To reuse prepared modules, pass `--modules DIR`. The runner checks each input against `tests/fixtures/goose-workloads.json`. It verifies example stdout, empty stderr and all eight compiler outputs against the original records. Each compilation must emit exactly the Wasm bytes of the corresponding example. Samples include process startup, wall time and CPU time. Use `--only compile-squares vm` to select cases.
 
+#### Compare two direct hosts for issue #25
+
+Use a separate Rust checkout (`RUST_TREE`) at `6946bfe6`. The reference
+host has its own Cargo workspace. Build the candidate in this checkout.
+Use the same bootstrapped `GOOSE_SOURCE` as above. Pick an available CPU
+and keep the same affinity for both hosts.
+
+```sh
+(cd "$RUST_TREE/tools/wtime-goose" && cargo build --locked --release)
+python3 -B scripts/build.py --target wtime-goose
+taskset -c 0 python3 -B scripts/check_goose_workloads.py "$GOOSE_SOURCE" \
+  --before "$RUST_TREE/tools/wtime-goose/target/release/wtime-goose" --before-revision "$(git -C "$RUST_TREE" rev-parse HEAD)" \
+  --host build/wtime-goose --revision "$(git rev-parse HEAD)" \
+  --warmups 1 --rounds 8 --report build/paired-hosts.json
+```
+
+Each round runs both hosts on the same module. The reference goes first in
+the first measured pair, then the order flips each round. Warmups also check
+outputs but contribute no samples. Each call starts a new process. A failure
+stops the run before the report is written. Use a fresh report path per run.
+
+The console shows wall medians and ranges, the median of the individual
+host/reference ratios (below 1 is faster), and the number of faster pairs.
+The JSON keeps the candidate's existing `samples` array. The same index in
+`before_samples` and `wall_ratios` identifies its paired observation.
+Revision labels are supplied by the caller. Check both worktrees and record
+the toolchains alongside the binary hashes. One pinned CPU measures serial
+behavior. Repeat with a shared multi-CPU affinity to assess parallel startup.
+These cases cover the direct host only.
+
 See the [development guide](development.md#comparing-performance) for CLI and interpreter comparisons and [Pen profiling](development.md#profiling-a-pen-game-on-linux-x64) for application measurements.
 
 ## Measurements before the Goose rewrite
