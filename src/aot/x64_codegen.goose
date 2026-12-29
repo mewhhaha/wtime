@@ -879,6 +879,7 @@ fn x64_compile_func_body(
     roles: const u8[:],
     fast_lbls: const i64[:] = [],
     fast_ret_kind: u8 = 0,
+    count_heads: const bool[:] = [],
 ) -> wtype::Error {
     let trap_lbl = traps.bounds;
     let tidx = m.functions[body_idx];
@@ -1650,6 +1651,7 @@ fn x64_compile_func_body(
                 if vs_active { a.last_push_end = -1; a.vec.end = -1; a.code.resize(code_mark, 0); }
             }
         }
+        if count_heads.len != 0 && count_heads[cur_step] { x64_count_block(a, ip); }
         var ins = m.insns[ip];
         if steps.len > 0 && ins.opcode == 0x0d && cur_step+1 < steps.len && steps[cur_step+1] != ip+1 { ins.opcode = 0x1a; }
         let fixed = fuel_trap >= 0 && ins.opcode == 0x11 && ip < a.fixed_calls.len && a.fixed_calls[ip] >= 0;
@@ -3481,6 +3483,7 @@ fn x64_compile_func(
     tier_label: i64 = -1,
     reuse_vs: X64VState&? = null,
     reuse_sc: VsInitScratch&? = null,
+    count_heads: const bool[:] = [],
 ) -> wtype::Error {
     let tidx = m.functions[body_idx];
     let fn_ty = m.subtypes[tidx];
@@ -3528,7 +3531,9 @@ fn x64_compile_func(
     // import references, so keep indirect calls conservative while a session is active.
     let indirect_safe = callee_saved_calls && !store && !vs_cached_has_import_ref(a, m) && a.first_local_label == 0;
     let controls = (managed && !use_store_vs) || body.needs_stack_restore;
-    let optimize = !a.baseline && !managed && !recording && (!pgo_mixed || pgo_hot);
+    // While counting, preserve each original block. In particular do not
+    // replace whole loops or combine branches in the virtual stack.
+    let optimize = count_heads.len == 0 && !a.baseline && !managed && !recording && (!pgo_mixed || pgo_hot);
     // The recursive scalar lowering has multiple untracked stack frames.
     if !checked && optimize && !debug_info && x64_try_scalar(a, m, body_idx) {
         if fast_lbl >= 0 {
@@ -3664,7 +3669,7 @@ fn x64_compile_func(
         let e_nv = x64_compile_func_body(a, m, body_idx, func_lbls, traps, guards, dispatch, pgo, vector_globals,
             store_stack_trap, fuel_trap, costs, spectre, interrupt_exit, store_slots, segments, canon_count,
             alloc_fail, field_offsets, inline_body, library_stack_trap, debug_info, guard_funcs, cold_stubs,
-            offs, [], null, null, null, [], recording, optimize, store, checked, controls, primary64, fn_lbl, roles, fast_lbls, 0);
+            offs, [], null, null, null, [], recording, optimize, store, checked, controls, primary64, fn_lbl, roles, fast_lbls, 0, count_heads);
         if wtype::err_is_ok(e_nv) && fast_lbl >= 0 {
             x64_emit_fast_to_stack_adapter(a, m, fn_ty, fn_lbl, fast_lbl, fast_ret_kind);
         }
@@ -3714,7 +3719,7 @@ fn x64_compile_func(
     let e_gen = x64_compile_func_body(a, m, body_idx, func_lbls, traps, guards, dispatch, pgo, vector_globals,
         store_stack_trap, fuel_trap, costs, spectre, interrupt_exit, store_slots, segments, canon_count,
         alloc_fail, field_offsets, inline_body, library_stack_trap, debug_info, guard_funcs, cold_stubs,
-        offsets, local_roots, null, &flow, &helpers, steps, recording, optimize, store, checked, controls, primary64, fn_lbl, roles, fast_lbls, 0);
+        offsets, local_roots, null, &flow, &helpers, steps, recording, optimize, store, checked, controls, primary64, fn_lbl, roles, fast_lbls, 0, count_heads);
     if wtype::err_is_ok(e_gen) && fast_lbl >= 0 {
         x64_emit_fast_to_stack_adapter(a, m, fn_ty, fn_lbl, fast_lbl, fast_ret_kind);
     }
@@ -4950,6 +4955,8 @@ fn compile_x64_emit_opt_bodies(
             if ssa_done[same] && f < a.numeric_leaves.len { a.numeric_leaves[f].preserves_high_xmm = false; }
         }
     }
+    var count_state = Ssa {};
+    var count_heads: bool[>..] = [];
     for ordinal in m.bodies.len {
         let pg_ord = pgo;
         let bi = if pg_ord { pgo_body(pg_ord, ordinal) } else { ordinal };
@@ -4969,8 +4976,12 @@ fn compile_x64_emit_opt_bodies(
             if ssa_labels[sfi] >= 0 && fast_lbls[sfi] < 0 { ssa_register_entry(ssa_labels, a, m, sfi, func_lbls[sfi], library); }
         }
         if fast_lbls[(m.imported_funcs as i64) + bi] < 0 { x64_align_entry(a); }
+        // Only guest functions have offsets in WTCOUNT1. The support
+        // module also uses x64_compile_func, with its own instruction indices.
+        if x64_count_path.len != 0 { x64_count_heads(count_state, m, bi, count_heads); }
         let e = x64_compile_func(a, m, bi, func_lbls, traps, grow_guards, dispatch, pgo, vectors,
-            -1,-1,[],spectre,-1,slots,segments,0,allocation,fields,false,stack_trap,debug_info,guard_funcs,host_tail,&all_cold_stubs,roles,fast_lbls);
+            -1,-1,[],spectre,-1,slots,segments,0,allocation,fields,false,stack_trap,debug_info,guard_funcs,host_tail,&all_cold_stubs,roles,fast_lbls,
+            -1,null,null,count_heads);
         if !wtype::err_is_ok(e) {
             a.small_chk_base = -1;
             a.small_chk_used = [0, 0, 0];

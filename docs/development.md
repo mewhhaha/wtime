@@ -439,7 +439,11 @@ These options apply to a direct compile of a standalone Linux x64 executable.
 - `--count-blocks PATH` and `--block-counts PATH` let `--optimize` learn from a
   run. A program built with the first adds to the counters in the file at PATH
   whenever it enters a block of code. The compiler makes that file, and several
-  runs and their child processes add up. A build of the same module
+  runs and their child processes add up. Both x64 generators count blocks
+  when the compiler can build the control-flow graph for a function. Functions
+  without such a graph have no counts. The stack generator skips loop
+  replacement and branch folding while counting, so use a separate executable
+  to measure time. A build of the same module
   with the second then inlines larger functions at the calls that run often,
   keeps their values in registers, and moves code that hardly runs out of the
   way. A translated TypeScript compiler needs 20% fewer instructions with the

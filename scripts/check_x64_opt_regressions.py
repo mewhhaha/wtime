@@ -3750,6 +3750,36 @@ def check_import_entry(aot: str, conf: str, tmp: Path) -> None:
             raise AssertionError(f"unmapped import at {entries[0]:x}")
 
 
+def check_fallback_counts(aot: str, conf: str, tmp: Path) -> None:
+    # Six results force the stack generator for an otherwise ordinary graph.
+    # Exercise both local-offset paths and a module without an SSA pass.
+    opts = ["--whole-program", "--unsafe-no-memory-checks", "--optimize"]
+    for memory, locals_count in [("(memory 1)", 0), ("", 256)]:
+        locals_decl = "(local " + "i32 " * locals_count + ")" if locals_count else ""
+        wasm = encode(conf, tmp, "fallback", f"""(module {memory}
+          (func $six (param i32) (result i32 i32 i32 i32 i32 i32) {locals_decl}
+            local.get 0 if
+              loop local.get 0 i32.const 1 i32.sub local.tee 0 br_if 0 end
+            else nop end
+            local.get 0 i32.const 1 i32.const 2 i32.const 3 i32.const 4 i32.const 5)
+          (func (export "_start")
+            i32.const 3 call $six drop drop drop drop drop
+            i32.const 0 call $six drop drop drop drop drop
+            i32.or if unreachable end))""")
+        counts = tmp / "fallback.counts"
+        exe = tmp / "fallback"
+        run([aot, wasm, *opts, "--count-blocks", counts, "-o", exe])
+        # Two calls, one per arm, three loop iterations, two returns.
+        expected = {0: 2, 2: 1, 3: 3, 8: 1, 9: 1, 10: 1, 12: 2, 19: 1, 37: 1}
+        for repeat in (1, 2):
+            run([exe])
+            values = struct.iter_unpack("<I", counts.read_bytes()[4096:])
+            found = {i: n for i, (n,) in enumerate(values) if n}
+            assert found == {i: repeat * n for i, n in expected.items()}, (memory, repeat, found)
+        run([aot, wasm, *opts, "--block-counts", counts, "-o", exe])
+        run([exe])
+
+
 def check_entries_start_aligned(aot: str, conf: str, tmp: Path) -> None:
     # A helper that fits in 32 bytes must not spread over two cache lines. These call themselves, so that none is inlined.
     helpers = "".join(f"""
@@ -4133,6 +4163,7 @@ def main() -> int:
         check_half_vector_loads(aot, conf, tmp)
         check_single_target_table(aot, conf, tmp)
         check_import_entry(aot, conf, tmp)
+        check_fallback_counts(aot, conf, tmp)
         check_entries_start_aligned(aot, conf, tmp)
         check_dropped_vector_width(aot, conf, wgoose, tmp)
         check_library_boundaries(aot, conf, tmp)
