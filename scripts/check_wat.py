@@ -77,6 +77,29 @@ def inputs():
     ]
 
 
+def check_data_names(target, wat, wasm):
+    # A string starting with '$' is still arbitrary bytes, even when
+    # repeated or when a later data segment has the same identifier.
+    wat.write_text(r'(module (data "$\ff") (data "\24\ff"))')
+    subprocess.run([target, "encode", wat, "-o", wasm], check=True)
+    # Two passive segments, with no synthesized name section.
+    assert wasm.read_bytes() == bytes.fromhex("0061736d01000000 0b09 02 010224ff 010224ff")
+
+    wat.write_text('''(module (memory 1) (data "$x") (data $x "A")
+      (func (export "run") (result i32)
+        (memory.init $x (i32.const 0) (i32.const 0) (i32.const 1))
+        (i32.load8_u (i32.const 0))))''')
+    subprocess.run([target, "encode", wat, "-o", wasm], check=True)
+    named = wasm.read_bytes()
+    wat.write_text(wat.read_text().replace("memory.init $x", "memory.init 1"))
+    subprocess.run([target, "encode", wat, "-o", wasm], check=True)
+    assert wasm.read_bytes() == named
+
+    wat.write_text('(module (data $x "a") (data $x "b"))')
+    result = subprocess.run([target, "encode", wat, "-o", wasm], capture_output=True)
+    assert result.returncode and b"duplicate data identifier" in result.stderr
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--target", type=Path, default=Path("build/wtime-conformance"))
@@ -86,6 +109,7 @@ def main():
     with tempfile.TemporaryDirectory() as directory:
         wat = Path(directory) / "input.wat"
         wasm = wat.with_suffix(".wasm")
+        check_data_names(args.target, wat, wasm)
         for key, source, status, stdout, stderr, digest in recorded:
             wat.write_text(next(generated) if source is None else source)
             wasm.unlink(missing_ok=True)
