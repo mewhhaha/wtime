@@ -817,8 +817,11 @@ def build_all(stage: Path) -> int:
 
         def build_tool_linker() -> Path:
             tl = cache_dir / f"{tool_os}-linker"
+            # The linker runs on Linux x64 even for foreign targets. Inlining
+            # wtime-run can exhaust the instruction partition of a 64 GiB
+            # build. Use the x64 host limit here, leaving target tools alone.
             build_goose(goosew, "src/tool_link.goose", [
-                *WASM_MEM64_FLAGS, "--wasm-max-pages", AOT_PAGES,
+                *WASM_MEM64_FLAGS, "--wasm-max-pages", AOT_HOST_PAGES,
                 "--cache-dir", str(cache_dir), *WASM_OPT_FLAGS, args.opt, "-o", str(tl.with_suffix(".wasm")),
             ], tool_os=tool_os)
             compile_native(prev_aot, compiler_hash, tl.with_suffix(".wasm"), "x64", tl)
