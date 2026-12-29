@@ -216,6 +216,19 @@ fn x64_emit_goose_write(a: X64Asm&, fd: u32, trap_lbl: i64,
     return lbl;
 }
 
+// When the import body was just emitted here, its own entry is also
+// the Wasm function's entry. A jump backwards from the end of the body
+// would put samples inside it under the preceding function in FILE.map.
+// Retain the jump for shared wrappers and forward references.
+fn x64_bind_import(a: X64Asm&, function: i64, stub: i64, start: i64) {
+    if stub >= 0 && a.labels[stub] == start && a.code.len > start {
+        a.labels[function] = start;
+    } else {
+        x64_bind(a, function);
+        x64_jmp(a, stub);
+    }
+}
+
 fn x64_emit_import_stub(
     a: X64Asm&,
     m: const wdec::Module&,
@@ -5925,12 +5938,12 @@ fn compile_x64_with_labels<Finish,Bind>(
         var imp_f_idx: i64 = 0;
         for imp in m.imports {
             if imp.kind == wdec::ImportKindTag.Func || imp.kind == wdec::ImportKindTag.ExactFunc {
+                let start = a.code.len;
                 var stub_lbl = Bind(a,m,imp,trap_lbl,library_init,func_lbls);
                 if stub_lbl < 0 {
                     stub_lbl = x64_emit_import_stub(a, m, imp, trap_lbl, exit_lbl, wasi_exit_lbl, numbers);
                 }
-                x64_bind(a, func_lbls[imp_f_idx]);
-                x64_jmp(a, stub_lbl);
+                x64_bind_import(a, func_lbls[imp_f_idx], stub_lbl, start);
                 imp_f_idx += 1;
             }
         }
@@ -6009,12 +6022,12 @@ fn compile_x64_with_labels<Finish,Bind>(
                 if name == "wt_preopen" { has_preopen = true; }
                 if name == "wt_blob_open" { has_blob = true; }
             }
+            let start = a.code.len;
             var stub_lbl = Bind(a,m,imp,trap_lbl,library_init,func_lbls);
             if stub_lbl < 0 {
                 stub_lbl = if i < wrappers.len && wrappers[i] >= 0 { wrappers[i] } else { x64_emit_import_stub(a, m, imp, trap_lbl, exit_lbl, wasi_exit_lbl, numbers) };
             }
-            x64_bind(a, func_lbls[imp_f_idx]);
-            x64_jmp(a, stub_lbl);
+            x64_bind_import(a, func_lbls[imp_f_idx], stub_lbl, start);
             imp_f_idx += 1;
         }
     }

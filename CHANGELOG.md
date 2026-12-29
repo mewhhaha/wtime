@@ -35,6 +35,10 @@ All notable changes to `wtime` are documented in this file.
 
 ### Fixed
 
+- On x64, `--function-map` could put an imported function's entry just after
+  its instructions. Profilers then charged samples in `wt_word_cas`, for
+  example, to the previous function. Calls now enter the body directly
+  when the compiler emits it at the call target.
 - An x64 library could crash the host in a call through a table when two
   functions have the same type and code, and only the later one is in an element
   segment. With a direct call of the later one, such a module could fail to
