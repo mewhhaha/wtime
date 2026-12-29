@@ -1125,6 +1125,31 @@ def check_float_select(aot: str, conf: str, tmp: Path) -> None:
                     assert ("v" + op + suffix in asm) == (cpu == "x86-64-v3"), (cpu, op, suffix)
 
 
+def check_loop_live_ranges(aot: str, conf: str, tmp: Path) -> None:
+    # The final read of $x follows a closed child loop. Its value must
+    # survive the rest of the parent, including the next sibling loop.
+    siblings = "".join(f"(loop (local.set {i} (i32.add (local.get {i}) (local.get $sum))))"
+                       for i in range(4, 132))
+    wasm = encode(conf, tmp, "loop-live-ranges", f"""(module (memory 1)
+      (func (export "run") (param $x i32) (result i32)
+        (local $sum i32) (local $i i32) (local $j i32) (local {"i32 " * 128})
+        (loop $outer
+          (local.set $j (i32.const 2))
+          (loop $inner
+            (local.set $sum (i32.add (local.get $sum) (local.get $i)))
+            (br_if $inner (local.tee $j (i32.sub (local.get $j) (i32.const 1)))))
+          (local.set $sum (i32.add (local.get $sum) (local.get $x)))
+          {siblings}
+          (br_if $outer (i32.lt_u (local.tee $i (i32.add (local.get $i) (i32.const 1))) (i32.const 5))))
+        (i32.add (local.get 4) (local.get 131))))""")
+    for mode in ("default", "baseline"):
+        so = tmp / f"loop-live-{mode}.so"
+        flags = ["--baseline"] if mode == "baseline" else []
+        run([aot, str(wasm), "--backend", "x64", "--cdylib", *flags, "-o", str(so)])
+        inputs = (0, 1, 12345, 0xffffffff)
+        assert run_library(so, inputs) == [(30 * x + 80) & 0xffffffff for x in inputs], mode
+
+
 def check_loop_pins(aot: str, conf: str, tmp: Path) -> None:
     # Keep eight values live around a second nest that needs their registers.
     # An escaping branch or call must use the original allocation.
@@ -4082,6 +4107,7 @@ def main() -> int:
         check_vector_args(aot, conf, tmp)
         check_float_select(aot, conf, tmp)
         check_loop_pins(aot, conf, tmp)
+        check_loop_live_ranges(aot, conf, tmp)
         check_half_vector_loads(aot, conf, tmp)
         check_single_target_table(aot, conf, tmp)
         check_import_entry(aot, conf, tmp)

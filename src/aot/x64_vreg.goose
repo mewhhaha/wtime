@@ -3448,10 +3448,7 @@ root struct VsInitScratch {
     def_scope_marks: i64[>..] = [],
     first_ip: i64[>..] = [],
     last_ip: i64[>..] = [],
-    loop_stack: i64[>..] = [],
-    loop_starts: i64[>..] = [],
-    loop_ends: i64[>..] = [],
-    loop_id_stack: i64[>..] = [],
+    loop_parent: i64[>..] = [],
     loop_start_by_id: i64[>..] = [],
     loop_end_by_id: i64[>..] = [],
     gp_clobber_ips: i64[>..] = [],
@@ -3512,10 +3509,7 @@ fn vs_scratch_clear(sc: VsInitScratch&) {
     sc.def_scope_marks.clear();
     sc.first_ip.clear();
     sc.last_ip.clear();
-    sc.loop_stack.clear();
-    sc.loop_starts.clear();
-    sc.loop_ends.clear();
-    sc.loop_id_stack.clear();
+    sc.loop_parent.clear();
     sc.loop_start_by_id.clear();
     sc.loop_end_by_id.clear();
     sc.gp_clobber_ips.clear();
@@ -4249,6 +4243,7 @@ fn vs_init<ReserveXmm>(
     sc.first_ip.resize(total_locs, -1);
     sc.last_ip.resize(total_locs, -1);
     var nloops: i64 = 0;
+    var current_loop: i64 = -1;
     var n_void_blocks: i64 = 0;
     var has_try = false;
     var loop_depth: i64 = 0;
@@ -4282,8 +4277,8 @@ fn vs_init<ReserveXmm>(
                 sc.weights[idx] += cur_w;
                 // Favor integer recurrences over equally frequent temporaries.
                 // Spilling a loop-carried result delays the next iteration.
-                if op == 0x21 && sc.loop_stack.len > 0 && sc.use_count[idx] > 0 &&
-                    sc.use_ip[idx] >= sc.loop_stack[sc.loop_stack.len-1] {
+                if op == 0x21 && current_loop >= 0 && sc.use_count[idx] > 0 &&
+                    sc.use_ip[idx] >= sc.loop_start_by_id[current_loop] {
                     let prev = insns[ip-1].opcode;
                     if (prev >= 0x6A && prev <= 0x78) || (prev >= 0x7C && prev <= 0x8A) {
                         sc.weights[idx] += cur_w;
@@ -4404,13 +4399,13 @@ fn vs_init<ReserveXmm>(
             sc.block_kind.push(1);
             loop_depth += 1;
             cur_w = vs_weight(sc.block_kind[..], loop_depth, outer_if_depth);
-            sc.loop_stack.push(ip);
+            sc.loop_parent.push(current_loop);
+            current_loop = nloops;
+            sc.loop_start_by_id.push(ip);
+            sc.loop_end_by_id.push(ip);
             if !baseline {
                 sc.sw_loc_stk.push(-1);
                 sc.sw_ip_stk.push(-1);
-                sc.loop_id_stack.push(nloops);
-                sc.loop_start_by_id.push(ip);
-                sc.loop_end_by_id.push(ip);
                 sc.f_kind.push(1);
                 sc.f_lid.push(nloops);
             }
@@ -4444,13 +4439,9 @@ fn vs_init<ReserveXmm>(
                 if k != 0 {
                     if k == 1 {
                         loop_depth -= 1;
-                        if sc.loop_stack.len > 0 {
-                            sc.loop_starts.push(sc.loop_stack.pop());
-                            sc.loop_ends.push(ip);
-                            if !baseline {
-                                let lid_pop = sc.loop_id_stack.pop();
-                                sc.loop_end_by_id[lid_pop] = ip;
-                            }
+                        if current_loop >= 0 {
+                            sc.loop_end_by_id[current_loop] = ip;
+                            current_loop = sc.loop_parent[current_loop];
                         }
                     } else if k == 2 { if_in_loop -= 1; }
                     else if k == 3 { outer_if_depth -= 1; }
@@ -5921,12 +5912,23 @@ fn vs_init<ReserveXmm>(
         if i < nparams || vs.local_needs_zero[i] {
             sc.first_ip[i] = body.insns_start - 1;
         }
-        for lk in 0..sc.loop_starts.len {
-            let ls = sc.loop_starts[lk];
-            let le = sc.loop_ends[lk];
-            if sc.first_ip[i] < ls && sc.last_ip[i] >= ls && le > sc.last_ip[i] {
-                sc.last_ip[i] = le;
+        // Loop IDs are in opening order. The last loop opened by the
+        // final use may already be closed, but every loop containing
+        // that use is either this loop or one of its parents.
+        let last = sc.last_ip[i];
+        var lo: i64 = 0;
+        var hi = sc.loop_start_by_id.len;
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            if sc.loop_start_by_id[mid] <= last { lo = mid + 1; }
+            else { hi = mid; }
+        }
+        var lid = lo - 1;
+        while lid >= 0 && sc.loop_start_by_id[lid] > sc.first_ip[i] {
+            if sc.loop_end_by_id[lid] > sc.last_ip[i] {
+                sc.last_ip[i] = sc.loop_end_by_id[lid];
             }
+            lid = sc.loop_parent[lid];
         }
     }
 
