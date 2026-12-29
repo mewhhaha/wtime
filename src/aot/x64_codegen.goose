@@ -5903,8 +5903,7 @@ fn compile_x64_with_labels<Finish,Bind>(
         bad_call: if library { xl_trap(a,landing,4) } else { x64_emit_trap_stub(a, exit_lbl, "Trap: indirect call type mismatch\n", trap_exit) },
         unreachable: if library { xl_trap(a,landing,1) } else { x64_emit_trap_stub(a, exit_lbl, "Trap: unreachable\n", trap_exit) },
         invalid_conversion: if library { xl_trap(a,landing,7) } else { x64_emit_trap_stub(a, exit_lbl, "Trap: invalid integer conversion\n", trap_exit) },
-        // The original executable reports protocol message 13 here.
-        unaligned: if library { xl_trap(a,landing,13) } else { x64_emit_trap_stub(a,exit_lbl,"module does not export _start\n", trap_exit) },
+        unaligned: if library { xl_trap(a,landing,13) } else { x64_emit_trap_stub(a,exit_lbl,"Trap: unaligned atomic\n", trap_exit) },
     };
     if inline_traps.len != 0 {
         // Leaf fragments are assembled before these stubs exist. Keep

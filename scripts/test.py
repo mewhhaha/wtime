@@ -1369,6 +1369,16 @@ def test_wtime_aot(build_dir: Path, tmp: Path) -> None:
         result = run([str(standalone)], expect=1)
         assert result.stderr == "Trap: out of bounds\n", result.stderr
 
+    # A narrow atomic needs only its access alignment. Report misalignment
+    # separately from an aligned access beyond the last byte.
+    for address, error in [(2, ""), (1, "Trap: unaligned atomic\n"), (65536, "Trap: out of bounds\n")]:
+        standalone_wat.write_text(f"""(module (memory 1 1 shared)
+          (func (export "_start") i32.const {address} i64.atomic.load16_u drop))""")
+        run([conf, "encode", str(standalone_wat), "-o", str(standalone_wasm)])
+        run([aot, str(standalone_wasm), "--backend", "x64", "-o", str(standalone)])
+        result = run([str(standalone)], expect=1 if error else 0)
+        assert result.stderr == error, (address, result.stderr)
+
     # 4. Compile --backend x64 --cdylib (.so) and dlopen it in-process with ctypes!
     # Also verifies persistent globals, linear memory, and active data segments across calls.
     add_so_wat = tmp / "add_so.wat"
