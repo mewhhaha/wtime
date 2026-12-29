@@ -154,16 +154,13 @@ fn store_atomic(a: X64Asm&, m: const wdec::Module&, ins: wdec::Instruction,
         x64_jmp(a,unreachable_trap);
         return;
     }
-    let widths: u8[7] = [4,8,1,2,1,2,4];
-    var width: u8 = 4;
+    let width = (1 as u8) << wdec::atomic_align_log2(sub);
     var kind: u16 = 0;
     if sub < 3 {
-        if sub == 2 { width = 8; }
         if sub != 0 { x64_pop(a,R8); } // timeout
         x64_pop(a,RCX);
     } else {
         kind = (sub-16)/7;
-        width = widths[(sub-16)%7];
         if kind != 0 { x64_pop(a,RCX); }
         if kind == 8 { x64_pop(a,R8); } // expected
     }

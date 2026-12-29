@@ -15,8 +15,7 @@ fn arm_store_atomic(a: A64Asm&, m: const wdec::Module&, ins: wdec::Instruction) 
     let mt,_ = wdec::mod_memory_type(m,ins.b);
     if (sub == 1 || sub == 2) && !mt.shared { a64_b(a,a.traps[1]); return; }
 
-    let sizes: u32[7] = [2,3,0,1,0,1,2];
-    let size: u32 = if sub >= 16 { sizes[(sub-16)%7] } else if sub == 2 { 3 } else { 2 };
+    let size = wdec::atomic_align_log2(sub);
     let kind: u16 = if sub >= 16 { (sub-16)/7 } else { 0 };
     if kind == 8 || sub == 1 || sub == 2 { a64_pop_x22(a,3); }
     if kind != 0 || sub < 3 { a64_pop_x22(a,2); }

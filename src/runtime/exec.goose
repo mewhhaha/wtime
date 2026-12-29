@@ -2783,17 +2783,9 @@ fn exec_atomics(s: Store&, inst_id: i64, ins: wdec::Instruction) -> bool, wtype:
             }
         }
     } else {
-        var grp: u32 = 0;
-        var kind: u32 = 0;
-        if sub >= 16 && sub <= 22 { kind = 0; grp = sub - 16; }
-        else if sub >= 23 && sub <= 29 { kind = 1; grp = sub - 23; }
-        else if sub >= 30 && sub <= 71 { kind = 2 + (sub - 30) / 7; grp = (sub - 30) % 7; }
-        else { kind = 8; grp = sub - 72; }
-        let is_i64_res = grp == 1 || grp >= 4;
-        var width: u64 = 4;
-        if grp == 1 { width = 8; }
-        else if grp == 2 || grp == 4 { width = 1; }
-        else if grp == 3 || grp == 5 { width = 2; }
+        let kind: u32 = (sub - 16) / 7;
+        let is_i64_res = wdec::atomic_value_is_i64(sub);
+        let width = (1 as u64) << wdec::atomic_align_log2(sub);
         var arg2: u64 = 0;
         var arg1: u64 = 0;
         if kind == 8 { arg2 = s.stack.pop().lo; arg1 = s.stack.pop().lo; }

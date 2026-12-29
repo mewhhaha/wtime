@@ -3,6 +3,20 @@ namespace wdec;
 import std;
 import types.types;
 
+// Atomic loads through cmpxchg (0x10..0x4e) repeat seven variants:
+// i32, i64, i32/8, i32/16, i64/8, i64/16, i64/32. The width of
+// the access need not be the width of the stack operand.
+fn atomic_align_log2(sub: u16) -> u32 {
+    if sub < 16 { return if sub == 2 { 3 } else { 2 }; } // wait64 vs wait32/notify
+    let sizes: u32[7] = [2,3,0,1,0,1,2];
+    return sizes[(sub - 16) % 7];
+}
+
+fn atomic_value_is_i64(sub: u16) -> bool {
+    let variant = (sub - 16) % 7;
+    return variant == 1 || variant >= 4;
+}
+
 // Immediate kind tags for Instruction
 let IMM_NONE: u8 = 0;
 let IMM_INDEX: u8 = 1;
