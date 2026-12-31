@@ -10,6 +10,7 @@ const CALLI: i64 = 9; const RESULT: i64 = 10; const PAIR: i64 = 12; const FILL: 
 const COPY: i64 = 14; const HOST: i64 = 15; // where an address is in this process
 const WIDE: i64 = 16; // several steps of the loop behind it, see vector.goose
 const SECOND: i64 = 17; // the second result of the instruction before
+const BSWAP: i64 = 18;
 const SELECT: i64 = 0x1b; const CONST: i64 = 0x41;
 
 const JMP: i64 = 1; const BR: i64 = 2; const SWITCH: i64 = 3; const RET: i64 = 4; const TRAP: i64 = 5;

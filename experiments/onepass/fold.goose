@@ -95,6 +95,32 @@ recursive fn compare(kind: i64, wide: bool, x: i64, y: i64) -> i64 {
     return gvn_find(base + k, I32, 1, a, b, 0, 0);
 }
 
+fn with_const(v: i64, op: i64, c: i64) -> i64 {
+    let x = ins[v];
+    return if x.op == op && is_const(x.b) && ins[x.b].imm == c { x.a } else { 0 };
+}
+// Neighbours of s bits change places: (x & m) << s | (x >> s) & m
+fn neighbours(v: i64, s: i64, m: i64) -> i64 {
+    let y = ins[v];
+    if y.op != 0x84 { return 0; }
+    for i in 2 {
+        let x = with_const(with_const(if i == 0 { y.a } else { y.b }, 0x86, s), 0x83, m);
+        if x != 0 && with_const(with_const(if i == 0 { y.b } else { y.a }, 0x83, m), 0x88, s) == x { return x; }
+    }
+    return 0;
+}
+// The bytes in the other order: a rotated by 32 bits, or a | b as an i32.
+fn byte_swapped(wide: bool, a: i64, b: i64) -> i64 {
+    if wide { return neighbours(neighbours(a, 16, 0x0000ffff0000ffff), 8, 0x00ff00ff00ff00ff); }
+    for i in 2 {
+        // Rotations by 24 and 8 of every second byte.
+        let l = if i == 0 { a } else { b }; let r = if i == 0 { b } else { a };
+        let x = with_const(rotated(l, 24), 0x71, 0x00ff00ff);
+        if x != 0 && with_const(rotated(r, 8), 0x71, 0xff00ff00) == x { return x; }
+    }
+    return 0;
+}
+fn rotated(v: i64, left: i64) -> i64 { return max(with_const(v, 0x77, left), with_const(v, 0x78, 32 - left)); }
 recursive fn arith(kind: i64, wide: bool, x: i64, y: i64) -> i64 {
     var k = kind; var a = x; var b = y;
     let ty = if wide { I64 } else { I32 };
@@ -157,6 +183,10 @@ recursive fn arith(kind: i64, wide: bool, x: i64, y: i64) -> i64 {
     if wide && k == 3 && !is_const(b) {
         if ins[a].op == 0x7c && is_const(ins[a].b) { return arith(3, true, arith(3, true, ins[a].a, b), ins[a].b); }
         if ins[b].op == 0x7c && is_const(ins[b].b) { return arith(3, true, arith(3, true, a, ins[b].a), ins[b].b); }
+    }
+    if (wide && k >= 16 && is_const(b) && ins[b].imm == 32) || (!wide && k == 11) {
+        let x = byte_swapped(wide, a, b);
+        if x != 0 { return gvn_find(BSWAP, ty, n, x, 0, 0, 0); }
     }
     if a == b {
         if k == 4 || k == 12 { return iconst(ty, 0); }

@@ -60,7 +60,9 @@ fn m_at(base: i64, disp: i64) { mb = base; mx = NOREG; md = disp; }
 fn m_idx(base: i64, index: i64, scale: i64, disp: i64) { mb = base; mx = index; ms = scale; md = disp; }
 
 fn m_pool(v: i64) {
-    mb = 0; mx = NOREG; md = 0; mpool = pool.len;
+    mb = 0; mx = NOREG; md = 0;
+    for i in max(pool.len - 24, 0)..pool.len { if pool[i] == v as! u64 { mpool = i; return; } }
+    mpool = pool.len;
     pool.push(v as! u64);
 }
 fn modrm(reg: i64) {

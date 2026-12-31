@@ -149,6 +149,8 @@ fn alu_rv(w: i64, k: i64, r: i64, v: i64) {
     if is_const(v) {
         let c = if w == 1 { ins[v].imm } else { sext32(ins[v].imm) };
         if fits32(c) { alu_ri(w, k, r, c); return; }
+        m_pool(c); rm(1, (k << 3) | 3, r);
+        return;
     }
     op_rv(w, (k << 3) | 3, r, v);
 }
@@ -577,15 +579,13 @@ fn emit_crc(v: i64, w: Wide, base: const i64[8]&, crc_at: i64) {
     let from = base[bytes.from];
     vrr(1, 1, 1, 0x6e, 13, 0, RCX);
     // The table takes 1024 bytes of the constants.
-    let first = pool.len + 1;
-    m_pool(0);
+    mb = 0; mx = NOREG; md = 0; mpool = pool.len;
     rm(1, 0x8d, RCX);
     for i in 256 {
         var c: u64 = i as! u64;
         for _ in 8 { c = if (c & 1) != 0 { (c >> 1) ^ 0xedb88320 } else { c >> 1 }; }
         if (i & 1) == 0 { pool.push(c); } else { pool[pool.len - 1] |= c << 32; }
     }
-    pool_uses[pool_uses.len - 1].entry = first as! u32;
     rr(0, 0x31, RAX, RAX);
     vrr(1, 1, 0, 0xef, 0, 0, 0);
     let next = at;
@@ -631,7 +631,11 @@ fn emit_crc(v: i64, w: Wide, base: const i64[8]&, crc_at: i64) {
     vrr(1, 1, 0, 0xef, 1, 1, 2);
     vrr(3, 1, 0, 0x16, 1, 0, RCX); e(1, 1);
 }
-fn pair_const(r: i64, low: i64, high: i64) { m_pool(low); vrm(1, 2, 0, 0x6f, r, 0); pool.push(high as! u64); }
+fn pair_const(r: i64, low: i64, high: i64) {
+    mb = 0; mx = NOREG; md = 0; mpool = pool.len;
+    pool.push(low as! u64); pool.push(high as! u64);
+    vrm(1, 2, 0, 0x6f, r, 0);
+}
 fn product(d: i64, a: i64, b: i64, parts: i64) { vrr(3, 1, 0, 0x44, d, a, b); e(parts as! u64, 1); }
 fn fold(x: i64, by: i64) { product(5, x, by, 0); product(x, x, by, 0x11); vrr(1, 1, 0, 0xef, x, x, 5); }
 fn emit_wide(v: i64) {
@@ -1007,6 +1011,10 @@ fn emit_value(v: i64) {
     else if op == SELECT { emit_select(v); }
     else if op == COPY || op == FILL { emit_block_move(v, op); }
     else if op == WIDE { emit_wide(v); }
+    else if op == BSWAP {
+        let d = target(v); let w: i64 = if ins[v].ty == I64 { 1 } else { 0 };
+        into(d, ins[v].a); head(w, 0xc8 | (d & 7) | E0F, 0, 0, d); done(v, d);
+    }
     else if op == SECOND { done(v, RCX); }
     else if op == PARAM || op == RESULT {}
     else if op >= 0x8b && op <= 0xa6 { emit_float(v, op); }

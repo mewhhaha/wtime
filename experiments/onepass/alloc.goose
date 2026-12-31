@@ -242,6 +242,7 @@ fn lifetimes() {
             if op == PARAM { want(v, param_loc[x.imm]); continue; }
             if is_compare(op) { use_compare(v); continue; }
             if op == SELECT { use_cond(x.c); use_here(x.a); use_here(x.b); if hint[v] == NOWHERE { hint[v] = x.b as! i32; } continue; }
+            if op == BSWAP && hint[v] == NOWHERE { hint[v] = x.a as! i32; }
             let wide = op >= 0x79;
             let k = op - (if wide { 0x79 } else { 0x67 });
             if op >= 0x67 && op <= 0x8a && k > 2 {
