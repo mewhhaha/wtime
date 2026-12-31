@@ -3,6 +3,8 @@
 import std;
 import wasm;
 import ir;
+import range;
+import fold;
 
 struct Frame {
     kind: u8, height: u32, bb: u32, edges: u32 = 0, tail: u32 = 0, count: u32 = 0,
@@ -13,9 +15,10 @@ const F_BLOCK: i64 = 0; const F_LOOP: i64 = 1; const F_IF: i64 = 2; const F_ELSE
 const F_IF_TRUE: i64 = 4; // the condition is known: only one part exists
 const F_IF_FALSE: i64 = 5;
 
-struct Lazy { bb: u32, variable: u32, start: u32, done: u32 }
+struct Lazy { bb: u32, variable: u32, start: u32, done: u32, lo: i64, hi: i64 }
 struct Pend { phi: u32, variable: i32, start: u32, next: u32 }
-struct Touch { variable: u32, before: u32 }
+struct Touch { variable: u32, before: u32, was: u32 = 0, sets: u8 = 0 }
+const UP: i64 = 1; const DOWN: i64 = 2; const ANYHOW: i64 = 4; // how a loop sets a variable
 struct Scan { depth: i64, touched: i64, loop_no: i64 }
 struct Cached { address: u32 = 0, offset: i64 = 0, op: u32 = 0, value: u32 = 0, seq: u32 = 0 }
 
@@ -37,13 +40,16 @@ var back_to: Back[>..] = [];
 var lazies: Lazy[>..] = [];
 var pends: Pend[>..] = [];
 var touches: Touch[>..] = [];
+struct Bound { variable: i64, lo: i64, hi: i64 }
+var bounds: Bound[>..] = [];
 var listed: u32[>..] = []; // the innermost frame that lists the variable
 var frame_ids: i64 = 0;
 var alive = true;
 
 var scans: Scan[>..] = [];
 var set_start: u32[>..] = []; var set_len: u32[>..] = []; var set_flags: u8[>..] = [];
-var sets: u32[>..] = [];
+var sets: u32[>..] = []; // a variable, and how it is set in the upper bits
+var touch_of: u32[>..] = [];
 var loop_no: i64 = 0;
 
 var cache: Cached[16] = [Cached {}; 16];
@@ -87,25 +93,40 @@ fn skip_immediate(op: i64) {
     else { fail("unsupported instruction", op); }
 }
 
-fn scan_touch(v: i64) {
+fn scan_touch(v: i64, how: i64) {
     let s = scans.len as! u32;
-    if listed[v] != s { touches.push(Touch { variable: v as! u32, before: listed[v] }); listed[v] = s; }
+    if listed[v] != s {
+        touches.push(Touch { variable: v as! u32, before: listed[v], was: touch_of[v] });
+        listed[v] = s; touch_of[v] = (touches.len - 1) as! u32;
+    }
+    touches[touch_of[v]].sets |= how as! u8;
 }
-fn scan_local(x: i64) {
+fn scan_local(x: i64, how: i64) {
     let v: i64 = local_var[x];
-    scan_touch(v);
-    if local_ty[x] == V128 { scan_touch(v + 1); }
+    scan_touch(v, how);
+    if local_ty[x] == V128 { scan_touch(v + 1, how); }
 }
 fn scan_loops() {
     let start = p;
     set_start.clear(); set_len.clear(); set_flags.clear(); sets.clear(); scans.clear(); touches.clear();
-    listed.clear(); listed.resize(nvars, 0);
+    listed.clear(); listed.resize(nvars, 0); touch_of.clear(); touch_of.resize(nvars, 0);
+    var from: i64 = -1; var step: i64 = 0; var count: i64 = 0; // local.get from, i64.const step, i64.add
     var depth: i64 = 0;
     while depth >= 0 {
         let op = byte();
-        if op == 0x20 { skip_leb(); }
-        else if op == 0x21 || op == 0x22 { let x = u(); if scans.len > 0 { scan_local(x); } }
-        else if op == 0x03 {
+        if op == 0x20 { from = u(); count = 1; continue; }
+        if op == 0x42 { step = sleb(); count = if count == 1 { 2 } else { 0 }; continue; }
+        if (op == 0x7c || op == 0x7d) && count == 2 { if op == 0x7d { step = 0 - step; } count = 3; continue; }
+        if op == 0x21 || op == 0x22 {
+            let x = u();
+            // Even at one step a cycle it takes years to count to 2^63.
+            let how = if count == 3 && x == from && step >= -16 && step <= 16 { if step >= 0 { UP } else { DOWN } } else { ANYHOW };
+            if scans.len > 0 { scan_local(x, how); }
+            count = 0;
+            continue;
+        }
+        count = 0;
+        if op == 0x03 {
             skip_leb();
             depth += 1;
             scans.push(Scan { depth: depth, touched: touches.len, loop_no: set_start.len });
@@ -119,9 +140,10 @@ fn scan_loops() {
                 var keep = s.touched;
                 for i in s.touched..touches.len {
                     let t = touches[i];
-                    sets.push(t.variable);
-                    if n > 1 && t.before != n - 1 { touches[keep] = t; keep += 1; listed[t.variable] = (n - 1) as! u32; }
-                    else { listed[t.variable] = t.before; }
+                    sets.push(t.variable | ((t.sets as u32) << 28));
+                    touch_of[t.variable] = t.was;
+                    if n > 1 && t.before != n - 1 { touches[keep] = t; touch_of[t.variable] = keep as! u32; keep += 1; listed[t.variable] = (n - 1) as! u32; }
+                    else { listed[t.variable] = t.before; if n > 1 { touches[t.was].sets |= t.sets; } }
                 }
                 touches.resize(keep, Touch { variable: 0, before: 0 });
                 set_len[s.loop_no] = (sets.len - set_start[s.loop_no]) as! u32;
@@ -135,8 +157,8 @@ fn scan_loops() {
                 if op == 0x10 || op == 0x11 { set_flags[no] |= 3; }
                 else if op >= 0x36 && op <= 0x3e { set_flags[no] |= 1; }
                 else if op == 0xfc || op == 0xfd { set_flags[no] |= 1; }
-                else if op == 0x40 { scan_touch(nvars - 1); }
-                else if op == 0x24 { let q = p; scan_touch(nlocals + u()); p = q; }
+                else if op == 0x40 { scan_touch(nvars - 1, ANYHOW); }
+                else if op == 0x24 { let q = p; scan_touch(nlocals + u(), ANYHOW); p = q; }
             }
             skip_immediate(op);
         }
@@ -220,6 +242,7 @@ recursive fn resolve(index: i64) -> i64 {
         if lazies[index].done != 0 { return lazies[index].done; }
         let phi = loop_phi(l, v, var_ty[v], first);
         lazies[index].done = phi as! u32;
+        note(phi, b, z.lo, z.hi);
         if loops[l].closed { close_phi(l, pends.len - 1); }
         return phi;
     }
@@ -363,7 +386,7 @@ fn join(fi: i64) {
         var value: u32 = 0;
         if v < nlocals {
             value = LAZY | (lazies.len as! u32);
-            lazies.push(Lazy { bb: b as! u32, variable: v as! u32, start: before, done: 0 });
+            lazies.push(Lazy { bb: b as! u32, variable: v as! u32, start: before, done: 0, lo: 0 - FAR, hi: FAR });
         } else {
             // Loading a global again is cheaper than a register for it.
             value = dval[def_at(before, edges[first].time)];
@@ -434,34 +457,30 @@ fn cache_store(address: i64, offset: i64, bytes: i64) {
     }
 }
 
-fn checked(v: i64) -> bool { return check_block[v] != 0 && dominates((check_block[v] as i64) - 1); }
-fn address_bits(v: i64) -> i64 {
-    let x .= ins[v];
-    var r: i64 = x.bits;
-    if r <= SAFE_BITS { return r; }
-    if checked(v) { return CHECKED_BITS; }
-    if x.op == 0x7c {
-        let a: i64 = x.a; let b: i64 = x.b;
-        var ba: i64 = ins[a].bits; var bb: i64 = ins[b].bits;
-        if checked(a) { ba = min(ba, CHECKED_BITS); }
-        if checked(b) { bb = min(bb, CHECKED_BITS); }
-        r = min(r, max(ba, bb) + 1);
-    }
-    return r;
+fn safe(v: i64) -> bool {
+    if ins[v].bits <= SAFE_BITS { return true; }
+    let lo, hi = span(v, 4);
+    return lo >= 0 && hi < (1 << SAFE_BITS);
 }
 fn check_address(v: i64) {
-    if address_bits(v) <= SAFE_BITS { return; }
+    if safe(v) { return; }
     let _ = effect(CHECK, 0, 0, v, 0, 0, 0);
-    check_block[v] = (cur + 1) as! u32;
+    note(v, cur, 0, 1 << 40);
+    if ins[v].op == 0x7c && is_const(ins[v].b) {
+        let c = ins[ins[v].b].imm;
+        if c > 0 - FAR / 2 && c < FAR / 2 { note(ins[v].a, cur, 0 - c, (1 << 40) - c); }
+    }
 }
-var addr_off: i64 = 0;
-// Moves constants into the offset where the sum can't wrap around, and makes
-// sure that the address is one that faults if it is outside of the memory.
-fn address(value: i64, offset: i64) -> i64 {
+// The memory operand base + index * 2^scale + offset. A base of 0 is the start
+// of the memory, others are HOST values if there is an index.
+struct Place { base: i64, index: i64, imm: i64, key: i64, offset: i64 }
+// Sums are for the instruction to make, but not where they could wrap around.
+// Makes sure that the address is one that faults if it is outside of the memory.
+fn address(value: i64, offset: i64) -> Place {
     var v = value; var off = offset;
     while ins[v].op == 0x7c && is_const(ins[v].b) {
         let c = ins[ins[v].b].imm;
-        if c < 0 || off + c >= 0x7fffff00 || address_bits(ins[v].a) > SAFE_BITS { break; }
+        if c < 0 || off + c >= 0x7fffff00 || !safe(ins[v].a) { break; }
         off += c;
         v = ins[v].a;
     }
@@ -471,22 +490,33 @@ fn address(value: i64, offset: i64) -> i64 {
         v = arith(3, true, v, iconst(I64, off));
         off = 0;
     }
-    addr_off = off;
-    return v;
+    if is_const(v) { return Place { base: v, index: 0, imm: off, key: v, offset: off }; }
+    // The address is right, so its parts can be anything.
+    if ins[v].op == 0x7c && is_const(ins[v].b) && fits32(off + ins[ins[v].b].imm) { off += ins[ins[v].b].imm; v = ins[v].a; }
+    var base = v; var index: i64 = 0; var scale: i64 = 0;
+    let x = ins[v];
+    if x.op == 0x7c && !is_const(x.b) {
+        // The part from outside of the loop is the base.
+        let head: i64 = loops[cur_loop].header;
+        if cur_loop != 0 && x.bb >= head {
+            if ins[x.a].bb < head { base = x.a; index = x.b; } else if ins[x.b].bb < head { base = x.b; index = x.a; }
+        }
+        if index != 0 { base = gvn_find(HOST, I64, 64, base, 0, 0, 0); }
+    } else if x.op == 0x86 && is_const(x.b) && ins[x.b].imm <= 3 { base = 0; index = v; }
+    if index != 0 && ins[index].op == 0x86 && is_const(ins[index].b) && ins[ins[index].b].imm <= 3 { scale = ins[ins[index].b].imm; index = ins[index].a; }
+    return Place { base: base, index: index, imm: (off & 0xffffffff) | (scale << 40), key: v, offset: off };
 }
 fn load(op: i64, value: i64, offset: i64) -> i64 {
     let a = address(value, offset);
-    let off = addr_off;
-    let hit = cache_find(a, off, op);
+    let hit = cache_find(a.key, a.offset, op);
     if hit != 0 { return hit; }
     let ty, _, bits = load_type(op);
-    let r = effect(op, ty, bits, a, 0, 0, off);
-    cache_put(a, off, op, r);
+    let r = effect(op, ty, bits, a.base, 0, a.index, a.imm);
+    cache_put(a.key, a.offset, op, r);
     return r;
 }
 fn store(op: i64, value: i64, offset: i64, what: i64) {
     let a = address(value, offset);
-    let off = addr_off;
     let n = store_bytes(op);
     var x = what;
     if n < 8 && op != 0x38 {
@@ -500,12 +530,12 @@ fn store(op: i64, value: i64, offset: i64, what: i64) {
             } else { break; }
         }
     }
-    let _ = effect(op, 0, 0, a, x, 0, off);
-    cache_store(a, off, n);
+    let _ = effect(op, 0, 0, a.base, x, a.index, a.imm);
+    cache_store(a.key, a.offset, n);
     let full: i64 = if op == 0x36 { 0x28 } else if op == 0x37 { 0x29 } else if op == 0x38 { 0x2a } else if op == 0x39 { 0x2b }
         else if (op == 0x3a || op == 0x3c) && ins[what].bits <= 8 { op - 0x3a + 0x2d - (if op == 0x3c { -2 } else { 0 }) }
         else { 0 };
-    if full != 0 { cache_put(a, off, full, what); }
+    if full != 0 { cache_put(a.key, a.offset, full, what); }
 }
 
 fn cond_value(v: i64) -> i64, bool {
@@ -526,7 +556,6 @@ fn known(c: i64) -> i64 {
     if fact_block[c] != 0 && dominates(fact_block[c]) { return fact_true[c]; }
     return -1;
 }
-fn learn(c: i64, truth: bool) { fact_block[c] = cur as! u32; fact_true[c] = if truth { 1 } else { 0 }; }
 
 fn pop() -> i64 { return st.pop(); }
 fn push(v: i64) { st.push(v as! u32); }
@@ -643,6 +672,17 @@ fn begin_loop() {
     let pre = cur;
     let f = push_frame(F_LOOP);
     frames[f].no = no as! u32;
+    let first: i64 = set_start[no];
+    // Counters start in front of the loop and go one way from there.
+    bounds.clear();
+    for i in set_len[no] {
+        let how = sets[first + i] >> 28;
+        if how != UP && how != DOWN { continue; }
+        let v: i64 = sets[first + i] & 0xfffffff;
+        if v >= nlocals || var_ty[v] != I64 { continue; }
+        let lo, hi = span(get_var(v), 4);
+        bounds.push(Bound { variable: v, lo: if how == UP { lo } else { 0 - FAR }, hi: if how == UP { FAR } else { hi } });
+    }
     let l = loops.len;
     loops.push(Loop { header: 0, pre: pre as! u32, parent: cur_loop as! u32, depth: loops[cur_loop].depth + 1 });
     let e = new_edge(pre);
@@ -655,12 +695,14 @@ fn begin_loop() {
     frames[f].loop_id = l as! u32;
     loops[l].writes = (set_flags[no] & 1) != 0;
     if loops[l].writes { cache_mask = 0; }
-    let first: i64 = set_start[no];
+    var k: i64 = 0;
     for i in set_len[no] {
-        let v: i64 = sets[first + i];
+        let v: i64 = sets[first + i] & 0xfffffff;
         let before = latest[v];
         if v >= nlocals { set_var(v, 0); continue; }
-        lazies.push(Lazy { bb: h as! u32, variable: v as! u32, start: before, done: 0 });
+        var lo: i64 = 0 - FAR; var hi: i64 = FAR;
+        if k < bounds.len && bounds[k].variable == v { lo = bounds[k].lo; hi = bounds[k].hi; k += 1; }
+        lazies.push(Lazy { bb: h as! u32, variable: v as! u32, start: before, done: 0, lo: lo, hi: hi });
         set_var(v, 0);
         dval[latest[v]] = LAZY | ((lazies.len - 1) as! u32);
     }
@@ -836,7 +878,7 @@ fn build(func: i64) {
     let b = bodies[func - imports.len];
     p = b.start;
     ins.clear(); uses.clear(); blocks.clear(); edges.clear(); loops.clear(); phi_ops.clear(); args.clear(); doms.clear();
-    fact_block.clear(); fact_true.clear(); check_block.clear();
+    fact_block.clear(); fact_true.clear(); fact_of.clear(); facts.clear(); facts.push(Fact { bb: 0, next: 0, lo: 0, hi: 0 });
     st.clear(); local_var.clear(); local_ty.clear(); var_ty.clear();
     latest.clear(); dval.clear(); back_to.clear(); lazies.clear(); pends.clear();
     gvn_gen += 1; cur = 0; cur_loop = 0; loop_no = 0; frame_ids = 0; cache_mask = 0; cache_seq = 0; cache_next = 0;

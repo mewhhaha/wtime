@@ -117,18 +117,30 @@ fn guest(address: i64, offset: i64, scratch: i64) {
     let r = reg_of(address, scratch);
     m_idx(R15, r, 0, offset);
 }
-fn folded_mem(v: i64, scratch: i64) { guest(ins[v].a, ins[v].imm, scratch); }
+// The memory operand of a load or store.
+fn operand(v: i64, scratch: i64) {
+    let x = ins[v];
+    let offset = sext32(x.imm); let scale = x.imm >> 40;
+    if x.c == 0 { guest(x.a, offset, scratch); return; }
+    if x.a == 0 { m_idx(R15, reg_of(x.c, scratch), scale, offset); return; }
+    let i = reg_of(x.c, scratch);
+    if is_reg(x.a) { m_idx(where(x.a), i, scale, offset); return; }
+    if i != scratch { let b = reg_of(x.a, scratch); m_idx(b, i, scale, offset); return; }
+    if scale > 0 { rr(1, 0xc1, 4, scratch); e(scale as! u64, 1); }
+    loc_mem(where(x.a)); rm(1, 0x03, scratch);
+    m_at(scratch, offset);
+}
 // The register that reading the value needs, besides its own scratch.
 fn reads(v: i64, r: i64) -> bool {
     if is_const(v) { return false; }
-    if where(v) == FOLDED { return where(ins[v].a) == r; }
+    if where(v) == FOLDED { return where(ins[v].a) == r || where(ins[v].c) == r; }
     return where(v) == r;
 }
 // op r, v for any place v is in. The opcode reads r/m.
 fn op_rv(w: i64, op: i64, r: i64, v: i64) {
     if is_const(v) { const_to(RCX, v); rr(w, op, r, RCX); return; }
     let h: i64 = where(v);
-    if h == FOLDED { folded_mem(v, RCX); rm(w, op, r); }
+    if h == FOLDED { operand(v, RCX); rm(w, op, r); }
     else if h < 32 { rr(w, op, r, h); }
     else { loc_mem(h); rm(w, op, r); }
 }
@@ -268,7 +280,7 @@ fn compare_flags(c: i64) -> i64 {
     let k = op - (if wide { 0x50 } else { 0x45 });
     if where(a) == FOLDED {
         let l: i64 = ins[a].op;
-        folded_mem(a, RCX);
+        operand(a, RCX);
         let v = if b == 0 { 0 } else if wide { ins[b].imm } else { sext32(ins[b].imm) };
         if l == 0x2d || l == 0x31 { rm(0, 0x80, 7); e(v as! u64, 1); } else { alu_mi(w, 7, v); }
         return int_cond(k);
@@ -454,7 +466,7 @@ fn emit_int(v: i64, op: i64) {
 }
 
 fn emit_load(v: i64, op: i64) {
-    guest(ins[v].a, ins[v].imm, RCX);
+    operand(v, RCX);
     if uses[v] == 0 { rm(0, 0x38 | BYTE, RAX); return; } // only faults
     let d = target(v);
     if op == 0x2a { vrm(1, 2, 0, 0x10, d - 16, 0); }
@@ -471,19 +483,19 @@ fn emit_store(v: i64, op: i64) {
     if is_const(x) {
         let c = if n == 8 { ins[x].imm } else { sext32(ins[x].imm) };
         if fits32(c) {
-            guest(ins[v].a, ins[v].imm, RCX);
+            operand(v, RCX);
             if n == 1 { rm(0, 0xc6, 0); e((c as! u64) & 255, 1); }
             else if n == 2 { rm(0, 0xc7 | P66, 0); e((c as! u64) & 65535, 2); }
             else { rm(if n == 8 { 1 } else { 0 }, 0xc7, 0); e32(c); }
             return;
         }
         mov_ri(RAX, c);
-        guest(ins[v].a, ins[v].imm, RCX);
+        operand(v, RCX);
         rm(1, 0x89, RAX);
         return;
     }
     let r = reg_of(x, if is_float(x) { XTMP } else { RAX });
-    guest(ins[v].a, ins[v].imm, RCX);
+    operand(v, RCX);
     if r >= 16 { vrm(1, if n == 4 { 2 } else { 3 }, 0, 0x11, r - 16, 0); }
     else if n == 1 { rm(0, 0x88 | BYTE, r); }
     else if n == 2 { rm(0, 0x89 | P66, r); }
@@ -797,6 +809,7 @@ fn emit_value(v: i64) {
     else if op >= 0x36 && op <= 0x3e { emit_store(v, op); }
     else if op >= 0x67 && op <= 0x8a { emit_int(v, op); }
     else if is_compare(op) { emit_compare(v); }
+    else if op == HOST { let d = target(v); let x = reg_of(ins[v].a, RAX); m_idx(R15, x, 0, 0); rm(1, 0x8d, d); done(v, d); }
     else if op == CHECK {
         let r = reg_of(ins[v].a, RAX);
         rr(1, 0x3b, r, R15);

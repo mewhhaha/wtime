@@ -108,7 +108,7 @@ fn fold_load(v: i64, op: i64) -> bool {
     let x .= ins[v];
     if x.op != op || uses[v] != 1 || x.bb != use_block || writes_before[v] != use_writes { return false; }
     home[v] = FOLDED;
-    use_here(x.a);
+    use_here(x.a); use_here(x.c);
     return true;
 }
 fn use_or_fold(v: i64, op: i64) { if !fold_load(v, op) { use_here(v); } }
