@@ -33,6 +33,7 @@ SPECIAL = [0, 1, 2, 31, 32, 0x7FFFFFFF, 0x80000000, 0x80000001, 0xFFFFFFFF, 0x3F
 class Function:
     def __init__(self, rng):
         self.rng = rng
+        self.count = rng.choice([4, 4, 18])  # more than there are registers
 
     def scalar(self, kind, depth):
         rng, pick = self.rng, self.rng.random()
@@ -69,8 +70,14 @@ class Function:
                 return f"(v128.load offset={rng.randrange(8) * 4} (i64.const {rng.randrange(4) * 8}))"
             if rng.random() < 0.2:
                 return f"({rng.choice(LOADS)} offset={rng.randrange(32)} (i64.const {rng.randrange(4) * 8}))"
-            return f"(local.get $v{rng.randrange(4)})"
+            return "(global.get $v128)" if rng.random() < 0.1 else f"(local.get $v{rng.randrange(self.count)})"
         a = self.vector(depth - 1)
+        if pick < 0.18:
+            b = self.vector(depth - 1)
+            form = rng.randrange(3)
+            if form == 0:
+                return f"(call $mix {a} {self.scalar('i32', depth - 1)} {b})"
+            return f"(select {a} {b} {self.scalar('i32', 1)})" if form == 1 else f"(if (result v128) {self.scalar('i32', 1)} (then {a}) (else {b}))"
         if pick < 0.45:
             return f"({rng.choice(INTS)} {a} {self.vector(depth - 1)})"
         if pick < 0.57:
@@ -107,7 +114,7 @@ class Function:
         for _ in range(count):
             pick = rng.random()
             if pick < 0.55:
-                parts.append(f"(local.set $v{rng.randrange(4)} {self.vector(4)})")
+                parts.append(f"({rng.choice(['local.set $v' + str(rng.randrange(self.count))] * 9 + ['global.set $v128'])} {self.vector(4)})")
             elif pick < 0.7:
                 kind = rng.choice(["i32", "i64"])
                 parts.append(f"({rng.choice(['local', 'global'])}.set ${kind} {self.scalar(kind, 3)})")
@@ -126,14 +133,18 @@ def module(rng, count):
     functions, start = [], []
     for i in range(count):
         f = Function(rng)
-        show = " ".join(f"(call $show (i64x2.extract_lane {lane} (local.get $v{v})))" for v in range(4) for lane in range(2))
-        functions.append(f"""(func $f{i} (param $i32 i32) (param $i64 i64) (local $n i32) (local $v0 v128) (local $v1 v128) (local $v2 v128) (local $v3 v128)
+        show = " ".join(f"(call $show (i64x2.extract_lane {lane} (local.get $v{v})))" for v in range(f.count) for lane in range(2))
+        functions.append(f"""(func $f{i} (param $i32 i32) (param $i64 i64) (local $n i32) {' '.join(f"(local $v{v} v128)" for v in range(f.count))}
           {f.statements(4, 1)} (loop $again {f.statements(6, 2)}
           (br_if $again (i32.lt_u (local.tee $n (i32.add (local.get $n) (i32.const 1))) (i32.const 3)))) {show})""")
         for _ in range(2):
             start.append(f"(call $f{i} (i32.const {rng.choice(SPECIAL)}) (i64.const {rng.getrandbits(64)}))")
     return f"""(module (import "goose" "print_i64" (func $print (param i64))) (import "goose" "newline" (func $line))
       (memory (export "memory") i64 1 1) (global $i32 (mut i32) (i32.const 7)) (global $i64 (mut i64) (i64.const -5))
+      (global $v128 (mut v128) (v128.const i32x4 1 2 3 4))
+      (func $mix (param v128 i32 v128) (result v128)
+        (global.set $i32 (i32.add (global.get $i32) (i32.const 1)))
+        (i32x4.add (i32x4.mul (local.get 0) (i32x4.splat (local.get 1))) (local.get 2)))
       (func $show (param i64) (call $print (local.get 0)) (call $line))
       {' '.join(functions)}
       (func (export "_start") {' '.join(start)}))"""

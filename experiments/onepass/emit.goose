@@ -20,6 +20,7 @@ const HOST_SP: i64 = -40; const FLOOR: i64 = -48; const GROWS: i64 = -56; const 
 var first_global: i64 = -24; // the next below it
 const RT: i64 = 0x40000000; // functions of the runtime instead of the module
 const RT_GROW: i64 = 0; const RT_COPY: i64 = 1; const RT_FILL: i64 = 2; const RT_TABLE: i64 = 3; const RT_INIT: i64 = 4;
+const RT_SEGMENT: i64 = RT + 64; // places of the data segments
 const RT_COPY_RAW: i64 = 5; const RT_FILL_RAW: i64 = 6; // of places that are known to be right
 
 // Conditions
@@ -692,8 +693,8 @@ fn emit_block_move(v: i64, op: i64) {
         e(0x870f, 2); oob.push(at as! u32); e(0, 4);
         alu(5, RAX, RCX);
         // From here to the segment.
-        let from = lea_at(RCX);
-        patch32(from - 4, segment_at[ins[v].imm] - from);
+        let _ = lea_at(RCX);
+        rel[rel_at] = (at - 4) as! u32; rel[rel_at + 1] = (RT_SEGMENT + ins[v].imm) as! u32; rel_at += 2;
         alu(0, RAX, RCX);
         into(RCX, n);
     }

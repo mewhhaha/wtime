@@ -57,7 +57,7 @@ fn link_calls(from: i64, to: i64, moved: i64) {
     while i < to {
         let pos = rel[i] - moved;
         let f: i64 = rel[i + 1];
-        patch32(pos, (if f >= RT { rt_at[f - RT] } else { fn_at[SHARED + f] as i64 }) - pos - 4);
+        patch32(pos, (if f >= RT_SEGMENT { segment_at[f - RT_SEGMENT] } else if f >= RT { rt_at[f - RT] } else { fn_at[SHARED + f] as i64 }) - pos - 4);
         i += 2;
     }
 }
