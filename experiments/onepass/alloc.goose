@@ -45,10 +45,10 @@ var used_regs: i64 = 0;
 var out_words: i64 = 0;
 var has_calls = false;
 
-inline fn is_float(v: i64) -> bool { let t = ins[v].ty; return t == F32 || t == F64; }
-inline fn is_effect(op: i64) -> bool { return (op >= GSET && op <= CALLI && op != MEMSIZE) || op == FILL || op == COPY || (op >= 0x28 && op <= 0x3e) || is_div(op) || (op >= 0xa8 && op <= 0xb1 && op != 0xac && op != 0xad); }
+inline fn is_effect(op: i64) -> bool { return (op >= GSET && op <= CALLI && op != MEMSIZE) || op == FILL || op == COPY || op == WIDE || (op >= 0x28 && op <= 0x3e) || is_div(op) || (op >= 0xa8 && op <= 0xb1 && op != 0xac && op != 0xad); }
 inline fn is_div(op: i64) -> bool { return (op >= 0x6d && op <= 0x70) || (op >= 0x7f && op <= 0x82); }
 
+const WIDES: i64 = 1 << 20; // counts in div_sum of what changes the float registers instead of RDX
 fn loop_weight(l: i64) -> i64 { return 1 << (3 * min(loops[l].depth as i64, 6)); }
 
 fn number() {
@@ -74,6 +74,7 @@ fn number() {
                 if b.term != TRAP { calls = min(calls + w, 0x7fffffff); has_calls = true; }
             }
             else if (op >= 0x36 && op <= 0x3e) || op == FILL || op == COPY { writes += 1; }
+            else if op == WIDE { writes += 1; divs += WIDES; }
             else if is_div(op) { divs += 1; }
             seq.push(v as! u32);
             call_sum.push(calls as! u32); div_sum.push(divs as! u32);
@@ -221,6 +222,7 @@ fn lifetimes() {
                 if op == CALLI { use_here(x.a); }
                 continue;
             }
+            if op == WIDE { for k in x.c { use_here(args[(x.b as i64) + k]); } continue; }
             if op == PARAM { want(v, param_loc[x.imm]); continue; }
             if is_compare(op) { use_compare(v); continue; }
             if op == SELECT { use_cond(x.c); use_here(x.a); use_here(x.b); if hint[v] == NOWHERE { hint[v] = x.b as! i32; } continue; }
@@ -245,7 +247,7 @@ fn lifetimes() {
         while phi != 0 { if last[phi] == 0 { uses[phi] = 0; } phi = ins[phi].next; }
     }
 }
-fn writes_memory(op: i64) -> bool { return op == CALL || op == CALLI || (op >= 0x36 && op <= 0x3e) || op == FILL || op == COPY; }
+fn writes_memory(op: i64) -> bool { return op == CALL || op == CALLI || (op >= 0x36 && op <= 0x3e) || op == FILL || op == COPY || op == WIDE; }
 fn fold_scale(v: i64, wide: bool) -> bool {
     let x .= ins[v];
     if x.op != (if wide { 0x86 } else { 0x74 }) || uses[v] != 1 || !is_const(x.b) || ins[x.b].imm > 3 || x.bb != use_block { return false; }
@@ -304,10 +306,15 @@ fn find(allowed: i64, pos: i64, value: f32, reading: bool) -> i64 {
     }
     return weakest;
 }
+// Registers that instructions behind `from` up to `end` use for themselves.
+fn changed(from: i64, end: i64) -> i64 {
+    let n = (div_sum[end] - div_sum[from]) as i64;
+    return (if n >= WIDES { 0x3fff0000 } else { 0 }) | (if n % WIDES != 0 { 4 } else { 0 });
+}
 fn registers(float: bool, from: i64, to: i64) -> i64 {
     var allowed: i64 = if float { 0x3fff0000 } else { 0x7fec };
     let end = max(to - 1, from);
-    if div_sum[end] != div_sum[from] { allowed &= ~4; }
+    allowed &= ~changed(from, end);
     if call_sum[end] != call_sum[from] { allowed &= CALLEE_SAVED; }
     return allowed;
 }
@@ -346,7 +353,7 @@ fn place(v: i64) {
     let calls = (call_sum[max(last[v] as i64 - 1, pos)] - call_sum[pos]) as i64;
     slot_of(v);
     if calls > 0 && weight[v] > (calls as f32) * 1.5 + 2.0 {
-        let allowed: i64 = if is_float(v) { 0x3fff0000 } else { if div_sum[max(last[v] as i64 - 1, pos)] != div_sum[pos] { 0xfc8 } else { 0xfcc } };
+        let allowed: i64 = (if is_float(v) { 0x3fff0000 } else { 0xfcc }) & ~changed(pos, max(last[v] as i64 - 1, pos));
         for r in 32 { if ((allowed >> r) & 1) != 0 && free_at(r, pos) { give(v, r); return; } }
     }
     home[v] = (saved[v] + SLOT - 1) as! i32;
@@ -401,6 +408,7 @@ fn allocate() {
                     else if b.term != TRAP && saved[h] != 0 { reloads.push(Reload { at: pos as! u32, reg: r as! u32, value: h }); }
                 }
             } else if is_div(op) && open[2] != 0 && busy[2] > pos { take(2, pos); }
+            else if op == WIDE { for r in 16..30 { if open[r] != 0 && busy[r] > pos { take(r, pos); } } }
             if uses[v] > 0 && ins[v].ty != 0 && home[v] == NOWHERE { place(v); }
         }
         while t > 0 && touched[t - 1].at <= now_end { reads_here(t, touched[t - 1].at); }

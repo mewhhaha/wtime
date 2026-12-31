@@ -7,6 +7,7 @@ import ir;
 import alloc;
 import refine;
 import build;
+import vector;
 
 const XTMP: i64 = 31; const XTMP2: i64 = 30;
 const BASE: i64 = 1 << 40; // of the program's memory
@@ -556,6 +557,96 @@ fn block_part(address: i64, offset: i64, part: i64, r: i64, write: bool) {
     else { vrm(1, 2, 0, if write { 0x11 } else { 0x10 }, x, 0); }
 }
 
+// 32 bytes of each array at a time. RAX counts up to RCX.
+var fails: u32[>..] = [];
+fn fail_if(c: i64) { e((0x800f | (c << 8)) as! u64, 2); fails.push(at as! u32); e(0, 4); }
+fn base_loc(v: i64) -> i64 { return if v == 0 { R15 } else { where(v) }; }
+fn emit_wide(v: i64) {
+    let w = wides[ins[v].imm];
+    let size: i64 = w.size;
+    let first: i64 = args[ins[v].b];
+    let limit_at: i64 = ins[v].b as i64 + 1; let base_at = limit_at + w.limits; let check_at = base_at + w.bases; let splat_at = check_at + w.checks;
+    fails.clear();
+    for k in w.limits {
+        let y: i64 = args[limit_at + k];
+        if k == 0 { into(RCX, y); if !is_const(y) { rr(1, 0x3b, RCX, R15); fail_if(A); } continue; }
+        let r = reg_of(y, RAX);
+        if !is_const(y) { rr(1, 0x3b, r, R15); fail_if(A); }
+        rr(1, 0x3b, RCX, r); rr(1, 0x47 | E0F, RCX, r);
+    }
+    // The end is a whole number of steps behind the start.
+    if is_const(first) && ins[first].imm == 0 { alu_ri(1, 4, RCX, 0 - 32 / size); fail_if(Z); }
+    else {
+        into(RAX, first);
+        rr(1, 0x2b, RCX, RAX); fail_if(B);
+        alu_ri(1, 4, RCX, 0 - 32 / size); fail_if(Z);
+        rr(1, 0x03, RCX, RAX);
+    }
+    for k in w.checks {
+        let y: i64 = args[check_at + k]; let more: i64 = checks_of[w.args as i64 + k];
+        if more == 0 && is_reg(y) { rr(1, 0x3b, where(y), R15); }
+        else { into(RAX, y); if more != 0 { alu_ri(1, 0, RAX, more); } rr(1, 0x3b, RAX, R15); }
+        fail_if(A);
+    }
+    for k in w.pairs {
+        let q = pairs[w.apart as i64 + k];
+        let s = base_loc(if q.store == 0 { 0 } else { args[base_at + q.store - 1] });
+        let o = base_loc(if q.other == 0 { 0 } else { args[base_at + q.other - 1] });
+        load_loc(RAX, s);
+        if o < 32 { rr(1, 0x2b, RAX, o); } else { loc_mem(o); rm(1, 0x2b, RAX); }
+        // Not 1 to 31 bytes behind, or that far away on either side.
+        let more = q.distance as i64 + (if q.both { 31 } else { -1 });
+        if more != 0 { alu_ri(1, 0, RAX, more); }
+        alu_ri(1, 7, RAX, if q.both { 62 } else { 30 }); fail_if(BE);
+    }
+    for k in w.splats {
+        let r = 15 - k;
+        let x = reg_of(args[splat_at + k], RAX);
+        vrr(1, 1, 1, 0x6e, r, 0, x);
+        let code: i64[4] = [0x78, 0x79, 0x58, 0x59];
+        vrr(2, 5, 0, code[ctz(size as! u64)], r, 0, r);
+    }
+    into(RAX, first);
+    var base: i64[8] = [R15; 8];
+    var taken: i64 = (1 << RAX) | (1 << RCX) | (1 << RSP) | (1 << R15);
+    for k in w.bases { let h = where(args[base_at + k]); if h < 32 { taken |= 1 << h; base[k + 1] = h; } else { base[k + 1] = -1; } }
+    var borrowed: i64 = 0; var n: i64 = 0;
+    for k in w.bases {
+        if base[k + 1] >= 0 { continue; }
+        var r: i64 = 2;
+        while ((taken >> r) & 1) != 0 { r += 1; }
+        taken |= 1 << r; borrowed |= 1 << r;
+        n += 1;
+        m_at(RSP, n * -8); rm(1, 0x89, r);
+        loc_mem(where(args[base_at + k])); rm(1, 0x8b, r);
+        base[k + 1] = r;
+    }
+    let top = at;
+    for k in w.count {
+        let s = steps[w.steps as i64 + k]; let op: i64 = s.op;
+        if op == V_NONE { continue; }
+        let x: i64 = s.x; let y: i64 = s.y;
+        if s.from >= 0 { m_idx(base[s.from], RAX, ctz(size as! u64), s.offset); }
+        if op == V_LOAD { vrm(1, 6, 0, 0x6f, s.d, 0); }
+        else if op == V_STORE { vrm(1, 6, 0, 0x7f, x, 0); }
+        else if shifts(op) { vrr(1, 5, 0, 0x70 + ctz(size as! u64), if op == V_SHL { 6 } else if op == V_SHR { 2 } else { 4 }, s.d, x); e(y as! u64, 1); }
+        else if s.from >= 0 { vrm(1, 5, 0, op, s.d, x); }
+        else { vrr(1, 5, 0, op, s.d, x, y); }
+    }
+    alu_ri(1, 0, RAX, 32 / size);
+    rr(1, 0x3b, RAX, RCX);
+    e(0x820f, 2); e32(top - at - 4);
+    n = 0;
+    for r in 16 { if ((borrowed >> r) & 1) != 0 { n += 1; m_at(RSP, n * -8); rm(1, 0x8b, r); } }
+    if fails.len > 0 {
+        let over = short(-1);
+        for x in fails { patch32(x, at - x - 4); }
+        into(RAX, first);
+        land(over);
+    }
+    done(v, RAX);
+}
+
 fn type_float(t: i64) -> bool { return t == F32 || t == F64; }
 fn emit_call(v: i64) {
     let x = ins[v];
@@ -834,6 +925,7 @@ fn emit_value(v: i64) {
     else if op == MEMGROW { into(RAX, ins[v].a); call_to(RT + RT_GROW); done(v, RAX); }
     else if op == SELECT { emit_select(v); }
     else if op == COPY || op == FILL { emit_block_move(v, op); }
+    else if op == WIDE { emit_wide(v); }
     else if op == PARAM || op == RESULT {}
     else if op >= 0x8b && op <= 0xa6 { emit_float(v, op); }
     else if op >= 0xe0 || (op >= 0xa8 && op <= 0xab) || (op >= 0xae && op <= 0xb1) { emit_truncate(v, op); }
@@ -995,6 +1087,7 @@ fn find_copy(pos: i64) {
 
 fn compile_function(f: i64) {
     build(f);
+    widen_loops();
     order_sums();
     number();
     lifetimes();

@@ -42,7 +42,8 @@ fn times(again: bool) {
         v = b.first;
         while v != 0 {
             let x .= ins[v];
-            ready[v] = (max(max(known(x.a, l), known(x.b, l)), known(x.c, l)) + latency(x.op)) as! i32;
+            let listed = x.op == CALL || x.op == CALLI || x.op == WIDE; // b and c are not values
+            ready[v] = (max(known(x.a, l), if listed { 0 } else { max(known(x.b, l), known(x.c, l)) }) + latency(x.op)) as! i32;
             v = x.next;
         }
     }
