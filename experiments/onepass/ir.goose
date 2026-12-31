@@ -19,7 +19,7 @@ struct Ins { op: u16, ty: u8, bits: u8, a: u32, b: u32, c: u32, next: u32, bb: u
 struct Block {
     first: u32 = 0, last: u32 = 0, phis: u32 = 0, last_phi: u32 = 0,
     term: u8 = 0, cold: bool = false, cond: u32 = 0, e0: u32 = 0, e1: u32 = 0,
-    idom: u32 = 0, depth: u32 = 0, loop_id: u32 = 0, preds: u32 = 0, edges: u32 = 0,
+    idom: u32 = 0, far: u32 = 0, depth: u32 = 0, loop_id: u32 = 0, preds: u32 = 0, edges: u32 = 0,
 }
 struct Edge { from: u32, to: u32 = 0, idx: u32 = 0, next: u32 = 0, time: u32, args: u32, mask: u32, seq: u32 }
 struct Loop {
@@ -37,7 +37,7 @@ var args: u32[>..] = [];
 var doms: u32[>..] = [];
 var fact_block: u32[>..] = []; // where the truth of a value is known
 var fact_true: u8[>..] = [];
-var check_block: u32[>..] = []; // where a value is known to be a safe address
+var check_block: u32[>..] = []; // the block that made sure of an address, plus 1
 var cur: i64 = 0;
 var cur_loop: i64 = 0;
 
@@ -68,9 +68,12 @@ inline fn dominates(b: i64) -> bool { let d = blocks[b].depth; return d <= block
 fn new_block(idom: i64) -> i64 {
     let id = blocks.len;
     let depth: i64 = blocks[idom].depth + 1;
-    blocks.push(Block { idom: idom as! u32, depth: depth as! u32, loop_id: cur_loop as! u32 });
-    if depth == doms.len { doms.push(0); }
-    // The path from here to the entry, as far as it changed.
+    let a: i64 = blocks[idom].far; let b2: i64 = blocks[a].far;
+    let far = if blocks[idom].depth + blocks[b2].depth == blocks[a].depth * 2 { b2 } else { idom };
+    blocks.push(Block { idom: idom as! u32, far: far as! u32, depth: depth as! u32, loop_id: cur_loop as! u32 });
+    // The path from here to the entry, as far as it changed. What was deeper
+    // belongs to another path.
+    doms.resize(depth + 1, 0xffffffff);
     var b = id; var d = depth;
     while d >= 0 && doms[d] != b {
         doms[d] = b as! u32;

@@ -305,6 +305,7 @@ export fn env_wt_fork_wait(h: i64) -> i64 {
 export fn env_wt_memory_share(ptr: i64, count: i64, size: i64) -> i64 {
     let from = (BASE + ptr + 4095) & -4096;
     let to = (BASE + ptr + count * size) & -4096;
+    put(BASE - 16, 1);
     return if to > from && sys(9, from, to - from, 3, 0x4031, -1) == from { 1 } else { 0 };
 }
 export fn env_wt_processors() -> i64 {

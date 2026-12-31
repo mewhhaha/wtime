@@ -30,7 +30,10 @@ var nlocals: i64 = 0; // variables of locals. Globals and the memory size follow
 var nvars: i64 = 0;
 var latest: u32[>..] = []; // the last definition of each variable
 var dval: u32[>..] = [];
-var dprev: u32[>..] = [];
+// The definition before each one of the same variable, and one far before, so
+// that finding the one at a time takes few steps however many there are.
+struct Back { prev: u32, far: u32, depth: u32 }
+var back_to: Back[>..] = [];
 var lazies: Lazy[>..] = [];
 var pends: Pend[>..] = [];
 var touches: Touch[>..] = [];
@@ -144,13 +147,19 @@ fn scan_loops() {
 fn set_var(v: i64, value: i64) {
     let before = latest[v];
     latest[v] = dval.len as! u32;
-    dval.push(value as! u32); dprev.push(before);
+    define(value as! u32, before);
     let f = frames[frames.len - 1].id;
     if listed[v] != f { touches.push(Touch { variable: v as! u32, before: listed[v] }); listed[v] = f; }
 }
+fn define(value: u32, before: u32) {
+    let a = back_to[before];
+    let b = back_to[a.far];
+    let far = if a.depth + back_to[b.far].depth == b.depth * 2 { b.far } else { before };
+    dval.push(value); back_to.push(Back { prev: before, far: far, depth: a.depth + 1 });
+}
 fn def_at(from: i64, time: i64) -> i64 {
     var d = from;
-    while d > time { d = dprev[d]; }
+    while d > time { let x = back_to[d]; d = if x.far > time { x.far } else { x.prev }; }
     return d;
 }
 recursive fn def_value(d: i64) -> i64 {
@@ -297,7 +306,7 @@ fn rewind(f: i64, time: i64) {
     for i in (frames[f].touched as i64)..touches.len {
         let v = touches[i].variable;
         let d = def_at(latest[v], time);
-        if d != latest[v] { let before = latest[v]; latest[v] = dval.len as! u32; dval.push(dval[d]); dprev.push(before); }
+        if d != latest[v] { let before = latest[v]; latest[v] = dval.len as! u32; define(dval[d], before); }
     }
 }
 fn pop_frame() {
@@ -314,7 +323,15 @@ fn pop_frame() {
 }
 fn common_dom(x: i64, y: i64) -> i64 {
     var a = x; var b = y;
-    while a != b { if blocks[a].depth >= blocks[b].depth { a = blocks[a].idom; } else { b = blocks[b].idom; } }
+    while a != b {
+        if blocks[a].depth < blocks[b].depth { let t = a; a = b; b = t; }
+        // Up from the deeper one, far while that stays below the other.
+        let d: i64 = blocks[b].depth; let far: i64 = blocks[a].far;
+        if blocks[far].depth >= d && blocks[a].depth > d { a = far; }
+        else if blocks[a].depth > d { a = blocks[a].idom; }
+        else if far != blocks[b].far { a = far; b = blocks[b].far; }
+        else { a = blocks[a].idom; b = blocks[b].idom; }
+    }
     return a;
 }
 
@@ -353,7 +370,7 @@ fn join(fi: i64) {
             e = edges[first].next;
             while e != 0 { if dval[def_at(before, edges[e].time)] != value { value = 0; } e = edges[e].next; }
         }
-        latest[v] = dval.len as! u32; dval.push(value); dprev.push(before);
+        latest[v] = dval.len as! u32; define(value, before);
     }
     for i in f.nr {
         if tys[(f.results as i64) + i] == V128 { let lo = result_phi(b, first, i, 1); let hi = result_phi(b, first, i, 2); st.push(pair(lo, hi) as! u32); }
@@ -417,16 +434,17 @@ fn cache_store(address: i64, offset: i64, bytes: i64) {
     }
 }
 
+fn checked(v: i64) -> bool { return check_block[v] != 0 && dominates((check_block[v] as i64) - 1); }
 fn address_bits(v: i64) -> i64 {
     let x .= ins[v];
     var r: i64 = x.bits;
     if r <= SAFE_BITS { return r; }
-    if check_block[v] != 0 && dominates(check_block[v]) { return CHECKED_BITS; }
+    if checked(v) { return CHECKED_BITS; }
     if x.op == 0x7c {
         let a: i64 = x.a; let b: i64 = x.b;
         var ba: i64 = ins[a].bits; var bb: i64 = ins[b].bits;
-        if check_block[a] != 0 && dominates(check_block[a]) { ba = min(ba, CHECKED_BITS); }
-        if check_block[b] != 0 && dominates(check_block[b]) { bb = min(bb, CHECKED_BITS); }
+        if checked(a) { ba = min(ba, CHECKED_BITS); }
+        if checked(b) { bb = min(bb, CHECKED_BITS); }
         r = min(r, max(ba, bb) + 1);
     }
     return r;
@@ -434,7 +452,7 @@ fn address_bits(v: i64) -> i64 {
 fn check_address(v: i64) {
     if address_bits(v) <= SAFE_BITS { return; }
     let _ = effect(CHECK, 0, 0, v, 0, 0, 0);
-    check_block[v] = cur as! u32;
+    check_block[v] = (cur + 1) as! u32;
 }
 var addr_off: i64 = 0;
 // Moves constants into the offset where the sum can't wrap around, and makes
@@ -820,7 +838,7 @@ fn build(func: i64) {
     ins.clear(); uses.clear(); blocks.clear(); edges.clear(); loops.clear(); phi_ops.clear(); args.clear(); doms.clear();
     fact_block.clear(); fact_true.clear(); check_block.clear();
     st.clear(); local_var.clear(); local_ty.clear(); var_ty.clear();
-    latest.clear(); dval.clear(); dprev.clear(); lazies.clear(); pends.clear();
+    latest.clear(); dval.clear(); back_to.clear(); lazies.clear(); pends.clear();
     gvn_gen += 1; cur = 0; cur_loop = 0; loop_no = 0; frame_ids = 0; cache_mask = 0; cache_seq = 0; cache_next = 0;
     let _ = mk(0, 0, 0, 0, 0, 0, 0, 0);
     doms.push(0);
@@ -834,7 +852,7 @@ fn build(func: i64) {
     nlocals = var_ty.len;
     nvars = nlocals + globals.len + 1;
     scan_loops();
-    for v in nvars { latest.push(v as! u32); dprev.push(0); }
+    for v in nvars { latest.push(v as! u32); back_to.push(Back { prev: 0, far: v as! u32, depth: 0 }); }
     for v in nlocals {
         if v < np {
             let ty: i64 = var_ty[v];

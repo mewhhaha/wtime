@@ -13,13 +13,18 @@ const HEADERS: i64 = 1472; // the ELF header and at most 25 segments
 const STACK: i64 = (1 << 44) + (1 << 40);
 const STACK_SIZE: i64 = 1 << 26;
 const FN_CAP: i64 = 1 << 20;
+// Processes share the whole pages of an array, so its first page isn't used.
+const SHARED: i64 = 1024;
 
 struct Segment { address: i64, start: i64, len: i64, size: i64, flags: i64 }
 var segments: Segment[>..] = [];
-var fn_at: u32[FN_CAP] = [0; FN_CAP]; // where a function is in the file, shared with the workers
+var fn_at: u32[FN_CAP] = [0; FN_CAP]; // where a function is in the file
 var rt_at: i64[4] = [0; 4];
 
-fn back(c: i64, to: i64) { e((if c < 0 { 0xeb } else { 0x70 | c }) as! u64, 1); e(((to - at - 1) as! u64) & 255, 1); }
+fn back(c: i64, to: i64) {
+    if at + 2 - to > 128 { fail("a short jump is too long"); }
+    e((if c < 0 { 0xeb } else { 0x70 | c }) as! u64, 1); e(((to - at - 1) as! u64) & 255, 1);
+}
 fn call_at(to: i64) { e(0xe8, 1); e32(to - at - 4); }
 fn lea_at(r: i64) -> i64 { head(1, 0x8d, r, 0, 0); e((((r & 7) << 3) | 5) as! u64, 1); e(0, 4); return at; }
 fn point(from: i64, to: i64) { patch32(from - 4, to - from); }
@@ -137,7 +142,10 @@ fn fill_stub() {
     alu_ri(1, 0, RDI, 32); alu_ri(1, 5, RCX, 32); alu_ri(1, 7, RCX, 32);
     back(A, again);
     block_end();
-    land(huge); e(0xaaf3, 2); block_end();
+    land(huge);
+    alu_ri(1, 7, RCX, 1 << 20); e(0x830f, 2); e(0, 4);
+    let slow = at;
+    e(0xaaf3, 2); block_end();
     land(small);
     small = size_below(16);
     m_at(RDI, 0); rm(1, 0x89, RAX); m_at(RDI, 8); rm(1, 0x89, RAX);
@@ -156,6 +164,27 @@ fn fill_stub() {
     let none = short(Z);
     m_at(RDI, 0); rm(0, 0x88, RAX);
     land(none);
+    block_end();
+    patch32(slow - 4, at - slow);
+    // A large part that becomes zero gets fresh pages from Linux, which cost
+    // nothing until they are used. That happens for every large array.
+    rr(1, 0x85, RAX, RAX); e(0x850f, 2); e32(slow - at - 4);
+    m_at(R15, SHARING); alu_mi(1, 7, 0); e(0x850f, 2); e32(slow - at - 4);
+    for r in [8, 9, 10, 11] { push_r(r); }
+    mov_rr(1, RDX, RDI); alu(0, RDX, RCX); push_r(RDX);
+    // up to the first page
+    mov_rr(1, RCX, RDI); rr(1, 0xf7, 3, RCX); alu_ri(1, 4, RCX, 4095); e(0xaaf3, 2);
+    ld(RSI, RSP, 0); alu(5, RSI, RDI); alu_ri(1, 4, RSI, -4096); push_r(RSI); push_r(RDI);
+    mov_ri(RDX, 3); mov_ri(R10, 0x4032); mov_ri(R8, -1); mov_ri(R9, 0); mov_ri(RAX, 9);
+    syscall();
+    pop_r(RDI); pop_r(RSI);
+    pop_r(RCX);
+    // what is left: everything if Linux refused, else the last part of a page
+    rr(1, 0x85, RAX, RAX); let refused = short(8);
+    alu(0, RDI, RSI);
+    land(refused);
+    alu(5, RCX, RDI); mov_ri(RAX, 0); e(0xaaf3, 2);
+    for r in [11, 10, 9, 8] { pop_r(r); }
     block_end();
 }
 var table_at: i64 = 0;
@@ -199,6 +228,7 @@ fn primitive(name: const u8[:]) -> bool {
     else if name == "here" { alu(0, RDI, R15); }
     else if name == "own_base" { mov_rr(1, RDI, R15); }
     else if name == "get" { ld(RDI, RDI, 0); }
+    else if name == "put" { m_at(RDI, 0); rm(1, 0x89, RSI); }
     else if name == "get8" { m_at(RDI, 0); rm(0, 0x1b6, RDI); }
     else if name == "move" { mov_rr(1, RCX, RDX); e(0xa4f3, 2); }
     else if name == "cas" { mov_rr(0, RAX, RSI); e(0xf0, 1); m_at(RDI, 0); rm(0, 0xb1 | E0F, RDX); mov_rr(0, RDI, RAX); }
@@ -225,7 +255,7 @@ fn write_runtime() {
     word(at - HEADERS); word(exports.len);
     for x in exports {
         word(x.name_len); blob.append(src[x.name..x.name + x.name_len]);
-        word(if x.kind == 0 { (fn_at[x.index] as i64) - HEADERS } else { 0 });
+        word(if x.kind == 0 { (fn_at[SHARED + x.index] as i64) - HEADERS } else { 0 });
     }
     let code_end = at;
     image(HOST_BASE);
@@ -272,7 +302,7 @@ fn entry(name: const u8[:]) -> i64 {
 fn import_stubs(own: bool) {
     for m, i in imports {
         while (at & 7) != 0 { e(0xcc, 1); }
-        fn_at[i] = at as! u32;
+        fn_at[SHARED + i] = at as! u32;
         let name = src[m.name..m.name + m.name_len];
         if own && primitive(name) { continue; }
         var full: u8[>..] = [];
@@ -322,10 +352,14 @@ fn start_stub() -> i64 {
     return start;
 }
 
-fn file_place(address: i64) -> i64 { return at + ((address - at) & 4095); }
+fn file_place(address: i64) -> i64 {
+    let to = at + ((address - at) & 4095);
+    for i in at..to { out[i] = 0; } // moved code may be left here
+    return to;
+}
 // The globals and the filled parts of the memory.
 fn image(base: i64) {
-    let below = 8 + globals.len * 8;
+    let below = 16 + globals.len * 8;
     var from = base - below;
     at = file_place(from);
     segments.push(Segment { address: from, start: at, len: below, size: below, flags: 6 });
@@ -334,7 +368,7 @@ fn image(base: i64) {
         if g.func { fail("a global is a function"); }
         e(g.value as! u64, 8);
     }
-    e(mem_min as! u64, 8);
+    e(0, 8); e(mem_min as! u64, 8);
     var gap: i64 = 4096;
     while true {
         var n: i64 = 0; var end: i64 = 0;

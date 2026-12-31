@@ -11,6 +11,8 @@ const XTMP: i64 = 31; const XTMP2: i64 = 30;
 const BASE: i64 = 1 << 40; // of the program's memory
 const HOST_BASE: i64 = 1 << 45; // of the runtime's own memory
 const MEMORY_SIZE: i64 = -8; // in pages, below the memory
+const SHARING: i64 = -16; // not 0 once processes share parts of the memory
+const GLOBALS: i64 = -24; // the first one, the next below it
 const RT: i64 = 0x40000000; // functions of the runtime instead of the module
 const RT_GROW: i64 = 0; const RT_COPY: i64 = 1; const RT_FILL: i64 = 2; const RT_TABLE: i64 = 3;
 
@@ -46,7 +48,7 @@ fn call_to(target: i64) {
 fn jcc(c: i64, b: i64) { e((0x800f | (c << 8)) as! u64, 2); jumps.push(Jump { pos: at as! u32, bb: b as! u32 }); e(0, 4); }
 fn jmp(b: i64) { e(0xe9, 1); jumps.push(Jump { pos: at as! u32, bb: b as! u32 }); e(0, 4); }
 fn short(c: i64) -> i64 { e((if c < 0 { 0xeb } else { 0x70 | c }) as! u64, 2); return at; }
-fn land(from: i64) { out[from - 1] = (at - from) as! u8; }
+fn land(from: i64) { if at - from > 127 { fail("a short jump is too long"); } out[from - 1] = (at - from) as! u8; fresh_at = -1; }
 
 fn fconst(r: i64, ty: i64, v: i64) {
     if v == 0 { vrr(1, 0, 0, 0x57, r - 16, r - 16, r - 16); return; }
@@ -57,10 +59,16 @@ var keep_flags = false;
 fn const_to(r: i64, v: i64) { if r >= 16 { fconst(r, ins[v].ty, ins[v].imm); } else if keep_flags { mov_ri_flags(r, ins[v].imm); } else { mov_ri(r, ins[v].imm); } }
 fn move_reg(d: i64, s: i64) {
     if d == s { return; }
-    if d >= 16 { vrr(1, 0, 0, 0x28, d - 16, 0, s - 16); } else { mov_rr(1, d, s); }
+    if d >= 16 && s >= 16 { vrr(1, 0, 0, 0x28, d - 16, 0, s - 16); }
+    else if d >= 16 { vrr(1, 1, 1, 0x6e, d - 16, 0, s); }
+    else if s >= 16 { vrr(1, 1, 1, 0x7e, s - 16, 0, d); }
+    else { mov_rr(1, d, s); }
 }
+// The instruction before this one put a register into a slot.
+var fresh_at: i64 = 0; var fresh_loc: i64 = 0; var fresh_reg: i64 = 0;
 fn load_loc(r: i64, loc: i64) {
     if loc < 32 { move_reg(r, loc); return; }
+    if fresh_at == at && fresh_loc == loc { move_reg(r, fresh_reg); return; }
     loc_mem(loc);
     if r >= 16 { vrm(1, 3, 0, 0x10, r - 16, 0); } else { rm(1, 0x8b, r); }
 }
@@ -68,6 +76,7 @@ fn store_loc(loc: i64, r: i64) {
     if loc < 32 { move_reg(loc, r); return; }
     loc_mem(loc);
     if r >= 16 { vrm(1, 3, 0, 0x11, r - 16, 0); } else { rm(1, 0x89, r); }
+    fresh_at = at; fresh_loc = loc; fresh_reg = r;
 }
 fn is_reg(v: i64) -> bool { return home[v] >= 0 && home[v] < 32; }
 // A register with the value, its own or the given one.
@@ -778,13 +787,13 @@ fn emit_value(v: i64) {
     else if op == CALL || op == CALLI { emit_call(v); }
     else if op == GGET {
         let d = target(v);
-        m_at(R15, MEMORY_SIZE - 8 - ins[v].imm * 8);
+        m_at(R15, GLOBALS - ins[v].imm * 8);
         if d >= 16 { vrm(1, 3, 0, 0x10, d - 16, 0); } else { rm(1, 0x8b, d); }
         done(v, d);
     }
     else if op == GSET {
         let x: i64 = ins[v].a;
-        let to = MEMORY_SIZE - 8 - ins[v].imm * 8;
+        let to = GLOBALS - ins[v].imm * 8;
         if is_const(x) && fits32(ins[x].imm) { m_at(R15, to); rm(1, 0xc7, 0); e32(ins[x].imm); return; }
         let r = reg_of(x, if is_float(x) { XTMP } else { RAX });
         m_at(R15, to);
@@ -906,7 +915,7 @@ fn emit_function() {
     layout();
     for b, i in order {
         let next: i64 = if i + 1 < order.len { order[i + 1] } else { -1 };
-        block_at[b] = at as! u32;
+        block_at[b] = at as! u32; fresh_at = -1;
         let first: i64 = block_seq[b];
         // Blocks move, and the list of reloads is in the order of the code.
         if reloads.len > 0 { find_reload(block_pos[b]); }

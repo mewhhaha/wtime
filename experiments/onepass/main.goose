@@ -22,30 +22,30 @@ let RUNTIME = embed_file("host.bin");
 
 struct Chunk { first: i64, count: i64, start: i64, end: i64, rel: i64 }
 var chunks: Chunk[>..] = [];
-const RESULTS: i64 = 4096;
+const RESULTS: i64 = 8192;
 var results: u32[RESULTS] = [0; RESULTS]; // the next chunk; then the code and calls of each
 
 fn compile_chunk(c: Chunk) {
     at = c.start; rel_at = c.rel;
     for f in c.first..c.first + c.count {
         while (at & 15) != 0 { e(0xcc, 1); }
-        fn_at[f] = at as! u32;
+        fn_at[SHARED + f] = at as! u32;
         compile_function(f);
         if at > c.end { fail("the code is larger than expected in function", f); }
     }
 }
 fn work() {
     while true {
-        var i: i64 = results[0];
+        var i: i64 = results[SHARED + 0];
         while true {
             if i >= chunks.len { return; }
-            let seen: i64 = wt_word_cas(results, i, i + 1);
+            let seen: i64 = wt_word_cas(results[SHARED..], i, i + 1);
             if seen == i { break; }
             i = seen;
         }
         compile_chunk(chunks[i]);
-        results[1 + i * 2] = (at - chunks[i].start) as! u32;
-        results[2 + i * 2] = (rel_at - chunks[i].rel) as! u32;
+        results[SHARED + 1 + i * 2] = (at - chunks[i].start) as! u32;
+        results[SHARED + 2 + i * 2] = (rel_at - chunks[i].rel) as! u32;
     }
 }
 fn body_size(i: i64) -> i64 { return bodies[i].end - bodies[i].start; }
@@ -54,13 +54,13 @@ fn link_calls(from: i64, to: i64, moved: i64) {
     while i < to {
         let pos = rel[i] - moved;
         let f: i64 = rel[i + 1];
-        patch32(pos, (if f >= RT { rt_at[f - RT] } else { fn_at[f] as i64 }) - pos - 4);
+        patch32(pos, (if f >= RT { rt_at[f - RT] } else { fn_at[SHARED + f] as i64 }) - pos - 4);
         i += 2;
     }
 }
 fn compile_all(jobs: i64) {
     let nf = imports.len;
-    if funcs.len != nf + bodies.len || funcs.len > FN_CAP { fail("wrong number of functions"); }
+    if funcs.len != nf + bodies.len || funcs.len > FN_CAP - 2 * SHARED { fail("wrong number of functions"); }
     var total: i64 = 0;
     for i in bodies.len { total += body_size(i); }
     while (at & 15) != 0 { e(0xcc, 1); }
@@ -69,7 +69,7 @@ fn compile_all(jobs: i64) {
     if jobs <= 1 {
         compile_chunk(Chunk { first: nf, count: bodies.len, start: at, end: OUT_CAP - 65536, rel: rel_at });
         link_calls(first_rel, rel_at, 0);
-        link_calls(0, first_rel, 0);
+        link_calls(SHARED, first_rel, 0);
         return;
     }
     let each = max(total / (jobs * 8), 8192);
@@ -82,7 +82,7 @@ fn compile_all(jobs: i64) {
         where = end; calls += size + n * 8;
         i += n;
     }
-    if where > OUT_CAP || calls > REL_CAP || chunks.len * 2 > RESULTS { fail("the program is too large"); }
+    if where > OUT_CAP || calls > REL_CAP || chunks.len * 2 > RESULTS - 2 * SHARED { fail("the program is too large"); }
     var children: i64[>..] = [];
     for _ in min(jobs, chunks.len) - 1 {
         let child = wt_fork();
@@ -95,19 +95,19 @@ fn compile_all(jobs: i64) {
     for c, k in chunks {
         while (at & 15) != 0 { e(0xcc, 1); }
         let moved = c.start - at;
-        let len: i64 = results[1 + k * 2];
+        let len: i64 = results[SHARED + 1 + k * 2];
         if moved > 0 { copy_within(out, c.start, at, len); }
-        for f in c.first..c.first + c.count { fn_at[f] -= moved as! u32; }
+        for f in c.first..c.first + c.count { fn_at[SHARED + f] -= moved as! u32; }
         at += len;
     }
     // Calls go to functions in any chunk, so all places must be known.
     var to = first_at;
     for c, k in chunks {
         to = (to + 15) & -16;
-        link_calls(c.rel, c.rel + (results[2 + k * 2] as i64), c.start - to);
-        to += results[1 + k * 2] as i64;
+        link_calls(c.rel, c.rel + (results[SHARED + 2 + k * 2] as i64), c.start - to);
+        to += results[SHARED + 1 + k * 2] as i64;
     }
-    link_calls(0, first_rel, 0);
+    link_calls(SHARED, first_rel, 0);
 }
 fn copy_within(b: u8[:], from: i64, to: i64, n: i64) {
     let k = min(from - to, n);
@@ -148,6 +148,7 @@ fn main() {
     if jobs == 0 { jobs = if src.len < 32768 || own { 1 } else { 4 }; }
     if jobs > 1 && wt_memory_share(out, 1) + wt_memory_share(rel, 4) + wt_memory_share(fn_at, 4) + wt_memory_share(results, 4) != 4 { fail("can't share memory"); }
     at = HEADERS;
+    rel_at = SHARED;
     var start: i64 = 0;
     if !own { read_runtime(RUNTIME); }
     stubs();
@@ -163,7 +164,7 @@ fn main() {
     for f, k in table {
         if f == 0 { continue; }
         let g: i64 = f - 1;
-        patch32(table_at + k * 8, (fn_at[g] as i64) - table_at);
+        patch32(table_at + k * 8, (fn_at[SHARED + g] as i64) - table_at);
         patch32(table_at + k * 8 + 4, canon[funcs[g]]);
     }
     let code_end = at;
@@ -171,7 +172,7 @@ fn main() {
     image(BASE);
     write_headers(start, code_end);
     if !write_file(output, out[..at]) { fail("can't write the output"); }
-    if map { for i in funcs.len { print(i, " ", CODE_BASE + (fn_at[i] as i64)); } }
+    if map { for i in funcs.len { print(i, " ", CODE_BASE + (fn_at[SHARED + i] as i64)); } }
     if times {
         let t3 = clock_ns();
         print("read ", (t1 - t0) / 1000, " us, compile ", (t2 - t1) / 1000, " us, write ", (t3 - t2) / 1000, " us");
