@@ -35,7 +35,7 @@ fn ready_phi(b: i64, phi: i64, again: bool) -> i64 {
     return r;
 }
 fn times(again: bool) {
-    for b, i in blocks {
+    for i in blocks.len { let b .= blocks[i];
         let l: i64 = b.loop_id;
         var v: i64 = b.phis;
         while v != 0 { ready[v] = ready_phi(i, v, again) as! i32; v = ins[v].next; }
@@ -63,20 +63,21 @@ recursive fn gather(v: i64) {
 fn order_sums() {
     let n = ins.len;
     inner.clear(); inner.resize(n, false);
-    var any = false;
+    var any: i64 = 0;
     for v in n {
         let x .= ins[v];
         if !sums(x.op) { continue; }
         for k in 2 {
             let o: i64 = if k == 0 { x.a } else { x.b };
-            if ins[o].op == x.op && uses[o] == 1 && ins[o].bb == x.bb { inner[o] = true; any = true; }
+            if ins[o].op == x.op && uses[o] == 1 && ins[o].bb == x.bb { inner[o] = true; any += 1; }
         }
     }
-    if !any { return; }
+    // It pays in loops, and in long rows of sums.
+    if any == 0 || (loops.len == 1 && any < 8) { return; }
     ready.clear(); ready.resize(n, 0);
     times(false);
     if loops.len > 1 { times(true); }
-    for b, i in blocks {
+    for i in blocks.len { let b .= blocks[i];
         let l: i64 = b.loop_id;
         var v: i64 = b.first;
         blocks[i].first = 0; blocks[i].last = 0;

@@ -23,7 +23,7 @@ fn sum(al: i64, ah: i64, bl: i64, bh: i64) -> i64, i64 {
 // The least and the most that a value can be in the block that is being made.
 // An i32 counts as the number from 0 to 2^32 - 1 that is in its register.
 recursive fn span(v: i64, steps: i64) -> i64, i64 {
-    let x = ins[v];
+    let x .= ins[v];
     if x.op == CONST { if x.imm > 0 - FAR && x.imm < FAR { return x.imm, x.imm; } return 0 - FAR, FAR; }
     var lo: i64 = 0 - FAR; var hi: i64 = FAR;
     if x.bits < 61 { lo = 0; hi = (1 << x.bits) - 1; }
@@ -71,9 +71,9 @@ recursive fn span(v: i64, steps: i64) -> i64, i64 {
 }
 // 1 or 0 if the sizes of the two numbers decide the comparison, else -1.
 fn decide(k: i64, wide: bool, a: i64, b: i64) -> i64 {
-    let al, ah = span(a, 4);
+    let al, ah = span(a, 3);
     if al <= 0 - FAR && ah >= FAR { return -1; }
-    let bl, bh = span(b, 4);
+    let bl, bh = span(b, 3);
     let signed = k >= 3 && (k & 1) == 1;
     if !signed && k > 2 && (al < 0 || bl < 0) { return -1; }
     if signed && !wide && (ah >= (1 << 31) || bh >= (1 << 31)) { return -1; }
@@ -87,7 +87,7 @@ fn decide(k: i64, wide: bool, a: i64, b: i64) -> i64 {
 // The truth of a comparison holds in this block and those it leads to alone.
 recursive fn learn(c: i64, truth: bool) {
     fact_block[c] = cur as! u32; fact_true[c] = if truth { 1 } else { 0 };
-    let x = ins[c];
+    let x .= ins[c];
     if x.op == (if truth { 0x71 } else { 0x72 }) && ins[x.a].bits <= 1 && ins[x.b].bits <= 1 { learn(x.a, truth); learn(x.b, truth); return; }
     if x.op < 0x45 || x.op > 0x5a { return; }
     let wide = x.op >= 0x50;

@@ -96,12 +96,12 @@ recursive fn compare(kind: i64, wide: bool, x: i64, y: i64) -> i64 {
 }
 
 fn with_const(v: i64, op: i64, c: i64) -> i64 {
-    let x = ins[v];
+    let x .= ins[v];
     return if x.op == op && is_const(x.b) && ins[x.b].imm == c { x.a } else { 0 };
 }
 // Neighbours of s bits change places: (x & m) << s | (x >> s) & m
 fn neighbours(v: i64, s: i64, m: i64) -> i64 {
-    let y = ins[v];
+    let y .= ins[v];
     if y.op != 0x84 { return 0; }
     for i in 2 {
         let x = with_const(with_const(if i == 0 { y.a } else { y.b }, 0x86, s), 0x83, m);
@@ -123,12 +123,12 @@ fn byte_swapped(wide: bool, a: i64, b: i64) -> i64 {
 fn rotated(v: i64, left: i64) -> i64 { return max(with_const(v, 0x77, left), with_const(v, 0x78, 32 - left)); }
 // The bit that a mask of only zeros or only ones comes from, or 0.
 fn mask_bit(m: i64) -> i64 {
-    let x = ins[m];
+    let x .= ins[m];
     if (x.op == 0x6b || x.op == 0x7d) && is_const(x.a) && ins[x.a].imm == 0 && ins[x.b].bits <= 1 { return x.b; }
     return 0;
 }
 inline fn is_load(op: i64) -> bool { return op >= 0x28 && op <= 0x35; }
-fn is_not(v: i64) -> bool { let x = ins[v]; return (x.op == 0x73 || x.op == 0x85) && is_const(x.b) && ins[x.b].imm == (if x.op == 0x85 { -1 } else { 0xffffffff }); }
+fn is_not(v: i64) -> bool { let x .= ins[v]; return (x.op == 0x73 || x.op == 0x85) && is_const(x.b) && ins[x.b].imm == (if x.op == 0x85 { -1 } else { 0xffffffff }); }
 recursive fn arith(kind: i64, wide: bool, x: i64, y: i64) -> i64 {
     var k = kind; var a = x; var b = y;
     let ty = if wide { I64 } else { I32 };
@@ -265,7 +265,7 @@ fn store_bytes(op: i64) -> i64 {
 }
 
 fn convert(op: i64, a: i64) -> i64 {
-    let x = ins[a];
+    let x .= ins[a];
     let c = x.op == CONST;
     if op == 0xa7 {
         if c { return iconst(I32, x.imm); }
@@ -310,6 +310,6 @@ recursive fn select_of(c: i64, a: i64, b: i64) -> i64 {
 fn pair(lo: i64, hi: i64) -> i64 { return mk(PAIR, V128, 64, lo, hi, 0, 0, cur); }
 fn not_negative(v: i64, n: i64) -> bool {
     if ins[v].bits < n { return true; }
-    let lo, hi = span(v, 4);
+    let lo, hi = span(v, 3);
     return lo >= 0 && (n == 64 || hi < (1 << 31));
 }

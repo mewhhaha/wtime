@@ -91,7 +91,7 @@ fn where(v: i64) -> i64 {
     if c != 0 && copies[c].at <= now && now <= copies[c].until { return copies[c].reg; }
     return SLOT - 1 + saved[v];
 }
-fn is_reg(v: i64) -> bool { return where(v) >= 0 && where(v) < 32; }
+fn is_reg(v: i64) -> bool { let h = where(v); return h >= 0 && h < 32; }
 // A register with the value, its own or the given one.
 fn reg_of(v: i64, scratch: i64) -> i64 {
     if is_const(v) { const_to(scratch, v); return scratch; }
@@ -121,7 +121,7 @@ fn guest(address: i64, offset: i64, scratch: i64) {
 }
 // The memory operand of a load or store.
 fn operand(v: i64, scratch: i64) {
-    let x = ins[v];
+    let x .= ins[v];
     let offset = sext32(x.imm); let scale = x.imm >> 40;
     if x.c == 0 { guest(x.a, offset, scratch); return; }
     if x.a == 0 { m_idx(R15, reg_of(x.c, scratch), scale, offset); return; }
@@ -439,7 +439,7 @@ fn emit_divide(v: i64, k: i64, w: i64) {
 }
 
 fn set_carry(v: i64) {
-    let x = ins[v]; let o: i64 = x.op;
+    let x .= ins[v]; let o: i64 = x.op;
     if o == 0x88 || o == 0x76 { let r = reg_of(x.a, RAX); rr(if o == 0x88 { 1 } else { 0 }, 0xba | E0F, 4, r); e(if o == 0x88 { 63 } else { 31 }, 1); return; }
     let above = o == 0x4b || o == 0x56;
     let a: i64 = if above { x.b } else { x.a }; let b: i64 = if above { x.a } else { x.b };
@@ -791,7 +791,7 @@ fn emit_wide(v: i64) {
 
 fn type_float(t: i64) -> bool { return t == F32 || t == F64; }
 fn emit_call(v: i64) {
-    let x = ins[v];
+    let x .= ins[v];
     let index: i64 = x.op;
     if index == CALLI {
         // RAX = the function's address, after its type is checked.
@@ -1029,7 +1029,7 @@ fn emit_convert(v: i64, op: i64) {
 
 fn copies_here() {
     while next_copy < copies.len && copies[next_copy].at <= now {
-        let c = copies[next_copy];
+        let c .= copies[next_copy];
         if c.load { load_loc(c.reg, SLOT - 1 + saved[c.value]); }
         copy_of[c.value] = next_copy as! u32;
         next_copy += 1;
@@ -1094,7 +1094,7 @@ fn go(id: i64, next: i64) {
     if edges[id].to != next { jmp(edges[id].to); }
 }
 fn emit_end(b: i64, next: i64) {
-    let x = blocks[b];
+    let x .= blocks[b];
     if x.term == JMP { go(x.e0, next); }
     else if x.term == BR {
         let t: i64 = x.e0; let f: i64 = x.e1;
@@ -1182,13 +1182,13 @@ fn layout() {
     var i = n;
     while i > 0 {
         i -= 1;
-        let b = blocks[i];
+        let b .= blocks[i];
         if b.loop_id == 0 { continue; }
         if b.term == JMP { goes_back[i] = stays(i, b.e0); }
         else if b.term == BR { goes_back[i] = stays(i, b.e0) || stays(i, b.e1); }
         else if b.term == SWITCH { for k in b.e1 { if stays(i, args[(b.e0 as i64) + k]) { goes_back[i] = true; break; } } }
     }
-    for b, i in blocks {
+    for i in blocks.len { let b .= blocks[i];
         row_end.push(i as! u32);
         let f = often[i];
         if b.term == JMP { way(i, b.e0, f); }
@@ -1215,7 +1215,7 @@ fn layout() {
             row_end[head] = tail as! u32; row_end[tail] = head as! u32;
         }
     }
-    for b, i in blocks {
+    for i in blocks.len { let b .= blocks[i];
         if b.cold || row_end[i] == GONE { continue; }
         var on = i;
         while before[on] != 0 { on = before[on] as i64 - 1; }
@@ -1225,7 +1225,7 @@ fn layout() {
             on = behind[on] as i64 - 1;
         }
     }
-    for b, i in blocks { if b.cold { order.push(i as! u32); } }
+    for i in blocks.len { let b .= blocks[i]; if b.cold { order.push(i as! u32); } }
 }
 
 fn emit_function() {

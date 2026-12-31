@@ -38,13 +38,13 @@ fn list(a: u32[>..]&, v: i64) -> i64 {
 }
 fn outside(v: i64) -> bool { return is_const(v) || ins[v].bb < head; }
 fn scaled(v: i64) -> i64 { // log2 of what the counter is multiplied by
-    let x = ins[v];
+    let x .= ins[v];
     if v == counter { return 0; }
     return if x.op == 0x86 && x.a == counter && is_const(x.b) { ins[x.b].imm } else { -1 };
 }
 // The limit of a test that leaves the loop, 0 if it is another test.
 fn limit_of(c: i64, goes_on: bool) -> i64 {
-    let x = ins[c];
+    let x .= ins[c];
     if x.op < 0x46 || x.op > 0x5a || x.op == 0x50 || x.a != counter || !outside(x.b) || (is_const(x.b) && ins[x.b].imm < 0) { return 0; }
     let k: i64 = x.op as i64 - (if x.op >= 0x51 { 0x50 } else { 0x45 });
     // i < n, i != n; or it leaves on i >= n, i == n
@@ -70,7 +70,7 @@ fn check(v: i64) -> bool {
     return true;
 }
 fn memory(v: i64, store: bool) -> i64, i64 { // base number, offset
-    let x = ins[v];
+    let x .= ins[v];
     var from: i64 = x.a; var scale = x.imm >> 40; var offset = sext32(x.imm); var raw = false;
     if x.c == 0 {
         let b, s, more = parts(x.a);
@@ -115,7 +115,7 @@ fn wide_op(op: i64) -> i64 {
     return 0;
 }
 fn instruction(v: i64) -> bool {
-    let x = ins[v]; let op: i64 = x.op;
+    let x .= ins[v]; let op: i64 = x.op;
     if op == CHECK { return check(x.a); }
     if op >= 0x28 && op <= 0x35 {
         if x.ty == F32 || x.ty == F64 { return false; }
@@ -160,7 +160,7 @@ fn instruction(v: i64) -> bool {
 }
 fn counts(phi: i64) -> bool {
     let again: i64 = phi_ops[ins[phi].imm + 1];
-    let x = ins[again];
+    let x .= ins[again];
     return (x.op == 0x7c || x.op == 0x6a) && x.a == phi && is_const(x.b) && ins[x.b].imm == 1;
 }
 // state = table[(state ^ byte) & 255] ^ (state >> 8), as in CRC-32. Gives the
@@ -176,7 +176,7 @@ fn crc_table(state: i64) -> i64 {
     var byte_load: i64 = 0;
     if i.op == 0x73 { byte_load = if low_byte(i.a, state) { i.b } else if low_byte(i.b, state) { i.a } else { 0 }; }
     else if i.op == 0x71 && is_const(i.b) && ins[i.b].imm == 255 && ins[i.a].op == 0x73 {
-        let y = ins[i.a];
+        let y .= ins[i.a];
         byte_load = if y.a == state { y.b } else if y.b == state { y.a } else { 0 };
     }
     if ins[byte_load].op != 0x2d && ins[byte_load].op != 0x31 { return 0; }
@@ -185,11 +185,11 @@ fn crc_table(state: i64) -> i64 {
     steps.push(Step { op: 0, from: base as! i32, offset: offset as! i32 });
     return t;
 }
-fn low_byte(v: i64, of: i64) -> bool { let x = ins[v]; return x.op == 0x71 && x.a == of && is_const(x.b) && ins[x.b].imm == 255; }
+fn low_byte(v: i64, of: i64) -> bool { let x .= ins[v]; return x.op == 0x71 && x.a == of && is_const(x.b) && ins[x.b].imm == 255; }
 fn try_loop(l: i64) {
-    let x = loops[l];
+    let x .= loops[l];
     head = x.header;
-    let h = blocks[head];
+    let h .= blocks[head];
     if h.preds != 2 || h.phis == 0 || x.last - head > 12 { return; }
     counter = h.phis;
     var state: i64 = ins[counter].next;
@@ -204,8 +204,9 @@ fn try_loop(l: i64) {
     size = 0;
     var b = head;
     while true {
-        let y = blocks[b];
+        let y .= blocks[b];
         if size == 0 { var v: i64 = y.first; while v != 0 { if ins[v].op >= 0x36 && ins[v].op <= 0x3e { size = store_bytes(ins[v].op); break; } v = ins[v].next; } }
+        if y.term != BR && y.term != JMP { return; }
         var on: i64 = edges[y.e0].to;
         if y.term == BR {
             let other: i64 = edges[y.e1].to;
@@ -215,7 +216,7 @@ fn try_loop(l: i64) {
             if n == 0 { return; }
             let _ = list(limits, n);
             if leaves { on = other; }
-        } else if y.term != JMP { return; }
+        }
         if on == head { break; }
         if blocks[on].preds != 1 || blocks[on].cold { return; }
         b = on;
@@ -234,7 +235,7 @@ fn try_loop(l: i64) {
             if !(if state != 0 { ins[v].op != CHECK || check(ins[v].a) } else { instruction(v) }) { steps.resize(from, Step { op: 0 }); pairs.resize(apart, Pair { store: 0, other: 0, distance: 0, both: false }); return; }
             v = ins[v].next;
         }
-        let y = blocks[b];
+        let y .= blocks[b];
         var on: i64 = edges[y.e0].to;
         if y.term == BR && (blocks[on].cold || on < head || on > x.last) { on = edges[y.e1].to; }
         if on == head { break; }

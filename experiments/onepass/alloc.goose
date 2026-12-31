@@ -44,6 +44,7 @@ var reloads: Reload[>..] = [];
 var holder: u32[32] = [0; 32]; var busy: u32[32] = [0; 32]; var open: u32[32] = [0; 32];
 var read_at: u32[32] = [0; 32];
 var used_regs: i64 = 0;
+var held: i64 = 0; // registers that hold something, or did before the last call
 var out_words: i64 = 0;
 
 inline fn is_effect(op: i64) -> bool { return (op >= GSET && op <= CALLI && op != MEMSIZE) || op == FILL || op == COPY || op == WIDE || (op >= 0x28 && op <= 0x3e) || is_div(op) || (op >= 0xa8 && op <= 0xb1 && op != 0xac && op != 0xad); }
@@ -59,7 +60,7 @@ fn number() {
     start.clear(); start.resize(ins.len, 0); writes_before.clear(); writes_before.resize(ins.len, 0);
     var first: i64 = 0; var tip: i64 = 0;
     var pos: i64 = 0; var calls: i64 = 0; var divs: i64 = 0; var writes: i64 = 0;
-    for b, i in blocks {
+    for i in blocks.len { let b .= blocks[i];
         block_pos.push(pos as! u32); block_seq.push(seq.len as! u32);
         call_sum.push(calls as! u32); div_sum.push(divs as! u32);
         pos += 1;
@@ -133,7 +134,7 @@ fn use_compare(c: i64) {
     if (b == 0 || (is_const(b) && ins[b].imm == 0)) {
         // x & y against 0 is one instruction.
         let k = op - (if op >= 0x50 { 0x50 } else { 0x45 });
-        let x = ins[a];
+        let x .= ins[a];
         if k <= 2 && is_and(x.op) && uses[a] == 1 && x.bb == use_block { home[a] = FOLDED; use_here(x.a); use_here(x.b); return; }
     }
     if b == 0 || is_const(b) {
@@ -146,7 +147,7 @@ fn use_compare(c: i64) {
 fn is_and(op: i64) -> bool { return op == 0x71 || op == 0x83; }
 // The conditions of a branch that takes one jump for each of its two parts.
 fn splits(c: i64) -> bool {
-    let x = ins[c];
+    let x .= ins[c];
     return (x.op == 0x71 || x.op == 0x72) && ins[x.a].bits <= 1 && ins[x.b].bits <= 1 && (is_compare(ins[x.a].op) || is_compare(ins[x.b].op));
 }
 fn joins(c: i64) -> bool { return uses[c] == 1 && (ins[c].bb == use_block || !(ins[c].bb < loops[use_loop].header)); }
@@ -206,7 +207,7 @@ fn lifetimes() {
     var bi = blocks.len;
     while bi > 0 {
         bi -= 1;
-        let b = blocks[bi];
+        let b .= blocks[bi];
         use_block = bi; use_loop = b.loop_id; use_weight = if b.term == TRAP { 0.01 } else { loop_weight(b.loop_id) as f32 };
         use_pos = block_end[bi]; use_writes = 0xffffffff;
         let first: i64 = block_seq[bi];
@@ -298,7 +299,7 @@ fn fold_scale(v: i64, wide: bool) -> bool {
 // A bit that an addition or a difference takes from the carry flag: the sign of
 // a number, or a < b without signs.
 fn fold_carry(v: i64) -> bool {
-    let x = ins[v]; let o: i64 = x.op;
+    let x .= ins[v]; let o: i64 = x.op;
     let sign = (o == 0x88 && ins[x.b].op == CONST && ins[x.b].imm == 63) || (o == 0x76 && ins[x.b].op == CONST && ins[x.b].imm == 31);
     if !sign && o != 0x49 && o != 0x4b && o != 0x54 && o != 0x56 || uses[v] != 1 || x.bb != use_block { return false; }
     home[v] = FOLDED;
@@ -317,7 +318,7 @@ fn density(v: i64) -> f32 { return weight[v] / (last[v] - start[v] + 4); }
 
 fn give(v: i64, r: i64) {
     take(r, start[v]);
-    holder[r] = v as! u32; home[v] = r as! i32; busy[r] = last[v]; open[r] = 0; used_regs |= 1 << r;
+    holder[r] = v as! u32; home[v] = r as! i32; busy[r] = last[v]; open[r] = 0; used_regs |= 1 << r; held |= 1 << r;
 }
 fn free_at(r: i64, pos: i64) -> bool { return busy[r] <= pos; }
 fn slot_of(v: i64) { if saved[v] == 0 { saved[v] = (new_slot(v) - SLOT + 1) as! u32; } }
@@ -375,7 +376,7 @@ fn copy_here(v: i64, pos: i64, load: bool) {
     let r = find(registers(is_float(v), pos, next), pos, now_weight / (next - pos + 4), load);
     if r < 0 { return; }
     take(r, if load { pos - 1 } else { pos });
-    holder[r] = v as! u32; busy[r] = next as! u32; open[r] = copies.len as! u32; used_regs |= 1 << r;
+    holder[r] = v as! u32; busy[r] = next as! u32; open[r] = copies.len as! u32; used_regs |= 1 << r; held |= 1 << r;
     read_at[r] = pos as! u32;
     copy_of[v] = copies.len as! u32;
     copies.push(Copy { at: pos as! u32, until: next as! u32, reg: r as! u32, value: v as! u32, load: load });
@@ -390,9 +391,11 @@ fn lend_edge(b: i64, e: i64) {
     if to > b { lend_until = min(lend_until, block_pos[to]); } else { lend_from = max(lend_from, to); }
 }
 fn lend(v: i64, r: i64) -> bool {
-    let h: i64 = holder[r];
+    let h: i64 = holder[r]; let o: i64 = ins[v].op;
+    // Behind a call, the old values come back into their registers.
+    if o == CALL || o == CALLI || o == RESULT { return false; }
     if last[v] != now_end_of_block || open[r] != 0 || ((lent >> r) & 1) != 0 || near[h] <= now_end || last[h] >= lend_until || ins[h].bb < lend_from { return false; }
-    lent |= 1 << r; lender[r] = h as! u32;
+    held |= 1 << r; lent |= 1 << r; lender[r] = h as! u32;
     holder[r] = v as! u32; home[v] = r as! i32; busy[r] = last[v];
     return true;
 }
@@ -446,7 +449,7 @@ fn reads_here(t: i64&, pos: i64) {
         }
     }
     for i in t..from {
-        let x = touched[i];
+        let x .= touched[i];
         let h: i64 = home[x.value]; let c: i64 = copy_of[x.value];
         if x.next == 0 || h < 32 && until[x.value] > pos || c != 0 && copies[c].until >= pos { continue; }
         copy_here(x.value, pos, true);
@@ -456,10 +459,10 @@ fn allocate() {
     saved.clear(); saved.resize(ins.len, 0); slots.clear(); reloads.clear();
     until.clear(); until.resize(ins.len, 0xffffffff); copies.clear(); copies.push(Copy { at: 0, until: 0, reg: 0, value: 0, load: false });
     copy_of.clear(); copy_of.resize(ins.len, 0);
-    used_regs = 0;
+    used_regs = 0; held = 0;
     for i in 32 { holder[i] = 0; busy[i] = 0; open[i] = 0; read_at[i] = 0; }
     var t = touched.len;
-    for b, bi in blocks {
+    for bi in blocks.len { let b .= blocks[bi];
         now_loop = b.loop_id; now_end = chain_end[bi]; now_end_of_block = block_end[bi];
         lend_until = 1 << 40; lend_from = 0;
         if b.term == JMP { lend_edge(bi, b.e0); } else if b.term == BR { lend_edge(bi, b.e0); lend_edge(bi, b.e1); } else { lend_until = 0; } now_weight = if b.term == TRAP { 0.01 } else { loop_weight(b.loop_id) as f32 };
@@ -472,9 +475,12 @@ fn allocate() {
             let pos: i64 = start[v];
             if t > 0 && touched[t - 1].at == pos { reads_here(t, pos); }
             if (op == CALL || op == CALLI) && goes_on(v) {
-                for r in 32 {
+                var m = held & ~CALLEE_SAVED;
+                while m != 0 {
+                    let r = ctz(m as! u64);
+                    m &= m - 1;
                     let h = holder[r];
-                    if h == 0 || ((CALLEE_SAVED >> r) & 1) != 0 || busy[r] <= pos { continue; }
+                    if h == 0 || busy[r] <= pos { held &= ~(1 << r); continue; }
                     if open[r] != 0 { take(r, pos); }
                     else if saved[h] != 0 { reloads.push(Reload { at: pos as! u32, reg: r as! u32, value: h }); }
                 }
@@ -483,7 +489,6 @@ fn allocate() {
             if uses[v] > 0 && ins[v].ty != 0 && home[v] == NOWHERE { place(v); }
         }
         while t > 0 && touched[t - 1].at <= block_end[bi] { reads_here(t, touched[t - 1].at); }
-        for r in 32 { if ((lent >> r) & 1) != 0 { holder[r] = lender[r]; busy[r] = last[holder[r]]; } }
-        lent = 0;
+        while lent != 0 { let r = ctz(lent as! u64); lent &= lent - 1; holder[r] = lender[r]; busy[r] = last[holder[r]]; held |= 1 << r; }
     }
 }

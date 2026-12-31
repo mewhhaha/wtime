@@ -306,7 +306,7 @@ fn end_block(term: i64, condition: i64, e0: i64, e1: i64) {
     var cond = condition;
     if term == BR && uses[cond] > 0 && !(ins[cond].bb < loops[cur_loop].header) {
         // Comparing again costs less than a register for the result.
-        let x = ins[cond];
+        let x .= ins[cond];
         if (x.op >= 0x45 && x.op <= 0x66) || ((x.op == 0x71 || x.op == 0x83) && is_const(x.b)) {
             cond = effect(x.op, x.ty, x.bits, x.a, x.b, 0, 0);
         }
@@ -467,7 +467,7 @@ fn cache_store(address: i64, offset: i64, bytes: i64) {
 
 fn safe(v: i64) -> bool {
     if ins[v].bits <= SAFE_BITS { return true; }
-    let lo, hi = span(v, 4);
+    let lo, hi = span(v, 3);
     return lo >= 0 && hi < (1 << SAFE_BITS);
 }
 fn check_address(v: i64) {
@@ -510,7 +510,7 @@ fn address(value: i64, offset: i64) -> Place {
         v = ins[v].a;
     }
     var base = v; var index: i64 = 0; var scale: i64 = 0;
-    let x = ins[v];
+    let x .= ins[v];
     if was_checked(v) {} // it is in a register for that
     else if x.op == 0x7c && !is_const(x.b) {
         // The part from outside of the loop is the base.
@@ -558,7 +558,7 @@ fn store(op: i64, value: i64, offset: i64, what: i64) {
 fn cond_value(v: i64) -> i64, bool {
     var c = v; var neg = false;
     while true {
-        let x = ins[c];
+        let x .= ins[c];
         let o: i64 = x.op;
         if o == 0x45 || o == 0x50 { c = x.a; neg = !neg; continue; }
         let k = if o >= 0x46 && o <= 0x4f { o - 0x45 } else if o >= 0x51 && o <= 0x5a { o - 0x50 } else { 0 };
