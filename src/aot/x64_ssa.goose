@@ -738,6 +738,15 @@ fn ssa_decided(s: const Ssa&, m: const wdec::Module&, p: i64, b: i64) -> bool, b
             } else if op == 0x50 {
                 if n < 1 { return false, false; }
                 value[n - 1] = if value[n - 1] == 0 { 1 } else { 0 };
+            } else if op == 0xA7 {
+                if n < 1 { return false, false; }
+                value[n - 1] = (value[n - 1] as! u32) as i64;
+            } else if op == 0xAC {
+                if n < 1 { return false, false; }
+                value[n - 1] = (value[n - 1] as! i32) as i64;
+            } else if op == 0xAD {
+                if n < 1 { return false, false; }
+                value[n - 1] = ((value[n - 1] as! u32) as u64) as! i64;
             } else if op >= 0x46 && op <= 0x4F {
                 if n < 2 { return false, false; }
                 n -= 1;
@@ -1003,7 +1012,7 @@ fn ssa_split_rets(s: Ssa&, m: const wdec::Module&) {
         for k in 0..n {
             let t = ssa_succ(s, b, k);
             if t < 0 || !framed[t] || s.blocks[t].term != SO_RET { continue; }
-            if ssa_has_call(s, m, t) || ssa_size(s, m, t, 6) > 6 { continue; }
+            if ssa_has_call(s, m, t) || ssa_size(s, m, t, 20) > 20 { continue; }
             if bare_copy[t] < 0 {
                 let c = ssa_new_block(s, s.blocks[t].h, s.blocks[t].moved);
                 if s.blocks[t].first >= 0 { ssa_append(s, c, t); }

@@ -1588,7 +1588,7 @@ fn ssa_weight(s: const Ssa&, i: i64) -> f64 {
     var w = 0.0;
     var p = s.ra_intervals[i].point;
     var n: i64 = 0;
-    while p >= 0 && n < 32 { w += s.blocks[ssa_block_at(s, s.ra_points[p].pos)].freq; p = s.ra_points[p].next; n += 1; }
+    while p >= 0 && n < 1024 { w += s.blocks[ssa_block_at(s, s.ra_points[p].pos)].freq; p = s.ra_points[p].next; n += 1; }
     return w;
 }
 
@@ -1776,7 +1776,7 @@ fn ssa_assign(s: Ssa&, i: i64, r: i64, free: i64) {
 fn ssa_in_loop(s: const Ssa&, i: i64) -> bool {
     var p = s.ra_intervals[i].point;
     var n: i64 = 0;
-    while p >= 0 && n < 32 {
+    while p >= 0 && n < 1024 {
         if s.blocks[ssa_block_at(s, s.ra_points[p].pos)].depth > 0 { return true; }
         p = s.ra_points[p].next;
         n += 1;
