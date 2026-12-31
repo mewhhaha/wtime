@@ -104,8 +104,8 @@ fn compile_all(jobs: i64) {
     var to = first_at;
     for c, k in chunks {
         to = (to + 15) & -16;
-        link_calls(c.rel, c.rel + (results[SHARED + 2 + k * 2] as i64), c.start - to);
-        to += results[SHARED + 1 + k * 2] as i64;
+        link_calls(c.rel, c.rel + results[SHARED + 2 + k * 2], c.start - to);
+        to += results[SHARED + 1 + k * 2];
     }
     link_calls(SHARED, first_rel, 0);
 }
@@ -132,7 +132,7 @@ fn main() {
         else if a == "--jobs" {
             var n: u8[>..] = [];
             arg(i, n); i += 1;
-            for c in n { jobs = jobs * 10 + (c as i64) - 48; }
+            for c in n { jobs = jobs * 10 + c - 48; }
         }
         else if a == "--runtime" { own = true; }
         else if a == "--time" { times = true; }
@@ -164,7 +164,7 @@ fn main() {
     for f, k in table {
         if f == 0 { continue; }
         let g: i64 = f - 1;
-        patch32(table_at + k * 8, (fn_at[SHARED + g] as i64) - table_at);
+        patch32(table_at + k * 8, fn_at[SHARED + g] - table_at);
         patch32(table_at + k * 8 + 4, canon[funcs[g]]);
     }
     let code_end = at;
@@ -172,7 +172,7 @@ fn main() {
     image(BASE);
     write_headers(start, code_end);
     if !write_file(output, out[..at]) { fail("can't write the output"); }
-    if map { for i in funcs.len { print(i, " ", CODE_BASE + (fn_at[SHARED + i] as i64)); } }
+    if map { for i in funcs.len { print(i, " ", CODE_BASE + fn_at[SHARED + i]); } }
     if times {
         let t3 = clock_ns();
         print("read ", (t1 - t0) / 1000, " us, compile ", (t2 - t1) / 1000, " us, write ", (t3 - t2) / 1000, " us");

@@ -69,7 +69,7 @@ fn number() {
             pos += 1;
             v = x.next;
         }
-        block_len.push((seq.len - (block_seq[i] as i64)) as! u32);
+        block_len.push((seq.len - block_seq[i]) as! u32);
         block_end.push(pos as! u32);
         call_sum.push(calls as! u32); div_sum.push(divs as! u32);
         pos += 1;
@@ -121,7 +121,7 @@ fn use_edge(e: i64) {
     var phi: i64 = blocks[to].phis;
     while phi != 0 {
         if uses[phi] > 0 {
-            let x: i64 = phi_ops[ins[phi].imm + (edges[e].idx as i64)];
+            let x: i64 = phi_ops[ins[phi].imm + edges[e].idx];
             use_here(x);
             weight[phi] += use_weight;
             if hint[x] == NOWHERE { hint[x] = phi as! i32; }
@@ -158,9 +158,9 @@ fn lifetimes() {
         use_block = bi; use_loop = b.loop_id; use_weight = if b.term == TRAP { 0.01 } else { loop_weight(b.loop_id) as f32 };
         use_pos = block_end[bi]; use_writes = 0xffffffff;
         let first: i64 = block_seq[bi];
-        var i = first + (block_len[bi] as i64);
+        var i = first + block_len[bi];
         // Writes up to the end of the block.
-        if i > first { let v = seq[i - 1]; use_writes = (writes_before[v] as i64) + (if writes_memory(ins[v].op) { 1 } else { 0 }); }
+        if i > first { let v = seq[i - 1]; use_writes = writes_before[v] + (if writes_memory(ins[v].op) { 1 } else { 0 }); }
         if b.term == JMP { use_edge(b.e0); }
         else if b.term == BR { use_cond(b.cond); use_edge(b.e0); use_edge(b.e1); }
         else if b.term == SWITCH {
@@ -244,7 +244,7 @@ fn new_slot(v: i64) -> i64 {
     slots.push(to);
     return SLOT + slots.len - 1;
 }
-fn density(v: i64) -> f32 { return weight[v] / ((last[v] - start[v] + 4) as f32); }
+fn density(v: i64) -> f32 { return weight[v] / (last[v] - start[v] + 4); }
 
 fn give(v: i64, r: i64) { holder[r] = v as! u32; home[v] = r as! i32; used_regs |= 1 << r; }
 fn free_at(r: i64, pos: i64) -> bool { let h = holder[r]; return h == 0 || last[h] <= pos; }
@@ -313,7 +313,7 @@ fn allocate() {
         var phi: i64 = b.phis;
         while phi != 0 { if uses[phi] > 0 { place(phi); } phi = ins[phi].next; }
         let first: i64 = block_seq[bi];
-        for i in first..first + (block_len[bi] as i64) {
+        for i in first..first + block_len[bi] {
             let v: i64 = seq[i];
             let op = ins[v].op;
             if op == CALL || op == CALLI {

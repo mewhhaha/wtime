@@ -1,0 +1,85 @@
+#!/usr/bin/env python3
+"""Compares random programs built by onepass and by wtime-aot.
+
+check.py [--kind module|distant|checked] [--first SEED] [--count N] [--functions N]
+Needs wat2wasm and wtime-aot in PATH, and build/onepass from build.sh.
+The programs come from scripts/check_x64_optimize.py. The checked ones trap,
+and run again after each trap from the next function on.
+"""
+import argparse
+import os
+import random
+import re
+import subprocess
+import sys
+import tempfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, "../../scripts"))
+import check_x64_optimize as programs
+
+
+def without_shuffles(text):
+    # i8x16.shuffle is not supported here.
+    return re.sub(
+        r"\(i64x2\.extract_lane 0 \(i8x16\.shuffle [\d ]+ \((local\.get \$r\d+)\) \(local\.get \$r\d+\)\)\)",
+        r"(i64.xor (i64x2.extract_lane 0 (\1)) (i64.rotl (i64x2.extract_lane 1 (\1)) (i64.const 7)))",
+        text,
+    )
+
+
+def run(program, skip):
+    try:
+        done = subprocess.run([program] + ["x"] * skip, capture_output=True, timeout=5)
+        return done.returncode, done.stdout
+    except subprocess.TimeoutExpired:
+        return "timeout", b""
+
+
+def compare(work, checked, functions):
+    skip = 0
+    while True:
+        want, got = run(work + "/wtime", skip), run(work + "/onepass", skip)
+        if want != got:
+            return f"differs after skipping {skip} functions: exit {want[0]} and {got[0]}"
+        if not checked or want[0] == 0:
+            return None
+        out = want[1].split()
+        skip = int(out[-1 if len(out) % 3 == 1 else -3]) + 1
+        if skip >= 3 * functions:
+            return None
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--kind", choices=["module", "distant", "checked"], default="module")
+    parser.add_argument("--first", type=int, default=0)
+    parser.add_argument("--count", type=int, default=50)
+    parser.add_argument("--functions", type=int, default=6)
+    args = parser.parse_args()
+    bad = 0
+    with tempfile.TemporaryDirectory() as work:
+        for seed in range(args.first, args.first + args.count):
+            rng = random.Random(seed)
+            if args.kind == "checked":
+                text = without_shuffles(programs.checked(rng, args.functions, seed % 3 != 0))
+            else:
+                text = programs.module(rng, args.functions)
+                if args.kind == "distant":
+                    text = programs.distant(rng, text)
+            with open(work + "/program.wat", "w") as file:
+                file.write(text)
+            wasm = work + "/program.wasm"
+            subprocess.run(["wat2wasm", "--enable-memory64", file.name, "-o", wasm], check=True)
+            subprocess.run(["wtime-aot", wasm, "--opt-size", "-o", work + "/wtime"], check=True)
+            jobs = "1" if seed % 4 else "3"
+            built = subprocess.run([HERE + "/build/onepass", wasm, "-o", work + "/onepass", "--jobs", jobs])
+            fault = "does not compile" if built.returncode else compare(work, args.kind == "checked", args.functions)
+            if fault:
+                bad += 1
+                print(f"{args.kind} {seed}: {fault}")
+    print(f"{args.count - bad} of {args.count} programs agree")
+    sys.exit(bad != 0)
+
+
+main()

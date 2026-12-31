@@ -124,7 +124,7 @@ fn scan_loops() {
                     else { listed[t.variable] = t.before; }
                 }
                 touches.resize(keep, Touch { variable: 0, before: 0 });
-                set_len[s.loop_no] = (sets.len - (set_start[s.loop_no] as i64)) as! u32;
+                set_len[s.loop_no] = (sets.len - set_start[s.loop_no]) as! u32;
                 scans.pop_n(1);
                 if n > 1 { set_flags[scans[n - 2].loop_no] |= set_flags[s.loop_no]; }
             }
@@ -189,7 +189,7 @@ recursive fn close_phi(l: i64, pend: i64) {
     phi_ops.push(ins[phi].a); // counted when the phi was made
     e = loops[l].edges;
     while e != 0 {
-        let x: i64 = if v >= 0 { def_value(def_at(latest[v], edges[e].time)) } else { args[(edges[e].args as i64) - v - 1] };
+        let x: i64 = if v >= 0 { def_value(def_at(latest[v], edges[e].time)) } else { args[edges[e].args - v - 1] };
         use(x);
         phi_ops.push(x as! u32);
         e = edges[e].next;
@@ -378,7 +378,7 @@ fn join(fi: i64) {
     }
 }
 fn result_part(e: i64, i: i64, part: i64) -> i64 {
-    let x: i64 = args[(edges[e].args as i64) + i];
+    let x: i64 = args[edges[e].args + i];
     return if part == 0 { x } else if part == 1 { ins[x].a } else { ins[x].b };
 }
 fn result_phi(b: i64, first: i64, i: i64, part: i64) -> i64 {
@@ -622,7 +622,7 @@ fn branch_table() {
     // Room for the edges, because making one adds to the same array.
     for _ in n + 1 { args.push(0); }
     for i in n + 1 {
-        let f = frames.len - 1 - (targets[i] as i64);
+        let f = frames.len - 1 - targets[i];
         var j: i64 = 0;
         while targets[j] != targets[i] { j += 1; }
         if j < i { args[list + i] = args[list + j]; continue; }
@@ -670,7 +670,7 @@ fn begin_loop() {
     for i in np {
         let x = st[st.len - np + i];
         if ins[x].op == PAIR { fail("a loop takes a v128 at", p); }
-        st[st.len - np + i] = loop_phi(l, -1 - i, tys[(frames[f].type_at as i64) + i], x) as! u32;
+        st[st.len - np + i] = loop_phi(l, -1 - i, tys[frames[f].type_at + i], x) as! u32;
     }
 }
 fn begin_if() {
@@ -679,7 +679,7 @@ fn begin_if() {
     if k >= 0 && neg { k = 1 - k; }
     if k >= 0 {
         let f = push_frame(if k == 1 { F_IF_TRUE } else { F_IF_FALSE });
-        frames[f].height = (st.len - (frames[f].np as i64)) as! u32;
+        frames[f].height = (st.len - frames[f].np) as! u32;
         frames[f].params = args.len as! u32;
         for i in frames[f].np { args.push(st[(frames[f].height as i64) + i]); }
         if k == 0 { alive = false; }
@@ -687,7 +687,7 @@ fn begin_if() {
     }
     let from = cur;
     let f = push_frame(F_IF);
-    frames[f].height = (st.len - (frames[f].np as i64)) as! u32;
+    frames[f].height = (st.len - frames[f].np) as! u32;
     frames[f].params = args.len as! u32;
     for i in frames[f].np { args.push(st[(frames[f].height as i64) + i]); }
     let then = new_block(from);
@@ -899,7 +899,7 @@ fn build(func: i64) {
         else if op == 0x04 { begin_if(); }
         else if op == 0x05 { begin_else(); }
         else if op == 0x0b { if frames.len == 1 { if alive { ret(); } frames.pop_n(1); } else { end_frame(); } }
-        else if op == 0x02 { let f = push_frame(F_BLOCK); frames[f].height = (st.len - (frames[f].np as i64)) as! u32; }
+        else if op == 0x02 { let f = push_frame(F_BLOCK); frames[f].height = (st.len - frames[f].np) as! u32; }
         else if op == 0x03 { begin_loop(); }
         else if op == 0x0c { branch(u()); }
         else if op == 0x0d { branch_if(u()); }

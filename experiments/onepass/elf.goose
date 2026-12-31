@@ -255,7 +255,7 @@ fn write_runtime() {
     word(at - HEADERS); word(exports.len);
     for x in exports {
         word(x.name_len); blob.append(src[x.name..x.name + x.name_len]);
-        word(if x.kind == 0 { (fn_at[SHARED + x.index] as i64) - HEADERS } else { 0 });
+        word(if x.kind == 0 { fn_at[SHARED + x.index] - HEADERS } else { 0 });
     }
     let code_end = at;
     image(HOST_BASE);

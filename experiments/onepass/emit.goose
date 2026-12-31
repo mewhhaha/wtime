@@ -89,12 +89,12 @@ fn reg_of(v: i64, scratch: i64) -> i64 {
     return scratch;
 }
 fn into(r: i64, v: i64) { let s = reg_of(v, r); move_reg(r, s); }
-fn target(v: i64) -> i64 { return if is_reg(v) { home[v] as i64 } else if is_float(v) { XTMP } else { RAX }; }
+fn target(v: i64) -> i64 { return if is_reg(v) { home[v] } else if is_float(v) { XTMP } else { RAX }; }
 fn done(v: i64, r: i64) {
     let h: i64 = home[v];
     if h < 0 { return; }
     if h != r { store_loc(h, r); }
-    if saved[v] != 0 && h < 32 { store_loc(SLOT + (saved[v] as i64) - 1, h); }
+    if saved[v] != 0 && h < 32 { store_loc(SLOT + saved[v] - 1, h); }
 }
 
 fn guest(address: i64, offset: i64, scratch: i64) {
@@ -191,7 +191,7 @@ fn edge_has_moves(id: i64) -> bool {
     var phi: i64 = blocks[to].phis;
     while phi != 0 {
         if uses[phi] > 0 {
-            let x: i64 = phi_ops[ins[phi].imm + (edges[id].idx as i64)];
+            let x: i64 = phi_ops[ins[phi].imm + edges[id].idx];
             if is_const(x) || home[x] != home[phi] || saved[phi] != 0 { return true; }
         }
         phi = ins[phi].next;
@@ -202,13 +202,13 @@ fn edge_moves(id: i64) {
     let to: i64 = edges[id].to;
     var phi: i64 = blocks[to].phis;
     while phi != 0 {
-        if uses[phi] > 0 { add_move(home[phi], phi_ops[ins[phi].imm + (edges[id].idx as i64)]); }
+        if uses[phi] > 0 { add_move(home[phi], phi_ops[ins[phi].imm + edges[id].idx]); }
         phi = ins[phi].next;
     }
     do_moves();
     phi = blocks[to].phis;
     while phi != 0 {
-        if uses[phi] > 0 && saved[phi] != 0 && home[phi] < 32 { store_loc(SLOT + (saved[phi] as i64) - 1, home[phi]); }
+        if uses[phi] > 0 && saved[phi] != 0 && home[phi] < 32 { store_loc(SLOT + saved[phi] - 1, home[phi]); }
         phi = ins[phi].next;
     }
 }
@@ -569,7 +569,7 @@ fn emit_call(v: i64) {
         do_moves();
         q = x.next;
         for i in t.nr { for _ in if tys[t.results + i] == V128 { 2 } else { 1 } {
-            if uses[q] > 0 && saved[q] != 0 && home[q] < 32 { store_loc(SLOT + (saved[q] as i64) - 1, home[q]); }
+            if uses[q] > 0 && saved[q] != 0 && home[q] < 32 { store_loc(SLOT + saved[q] - 1, home[q]); }
             q = ins[q].next;
         } }
     }
@@ -578,7 +578,7 @@ fn emit_call(v: i64) {
     while next_reload < reloads.len && reloads[next_reload].at == here {
         let r = reloads[next_reload];
         next_reload += 1;
-        if home[r.value] == (r.reg as! i32) { load_loc(r.reg, SLOT + (saved[r.value] as i64) - 1); }
+        if home[r.value] == (r.reg as! i32) { load_loc(r.reg, SLOT + saved[r.value] - 1); }
     }
 }
 
@@ -910,7 +910,7 @@ fn emit_function() {
     do_moves();
     for i in param_loc.len {
         let v: i64 = seq[i];
-        if uses[v] > 0 && saved[v] != 0 && home[v] < 32 { store_loc(SLOT + (saved[v] as i64) - 1, home[v]); }
+        if uses[v] > 0 && saved[v] != 0 && home[v] < 32 { store_loc(SLOT + saved[v] - 1, home[v]); }
     }
     layout();
     for b, i in order {
@@ -919,26 +919,26 @@ fn emit_function() {
         let first: i64 = block_seq[b];
         // Blocks move, and the list of reloads is in the order of the code.
         if reloads.len > 0 { find_reload(block_pos[b]); }
-        for k in first..first + (block_len[b] as i64) { emit_value(seq[k]); }
+        for k in first..first + block_len[b] { emit_value(seq[k]); }
         emit_end(b, next);
     }
     if oob.len > 0 {
-        for x in oob { patch32(x, at - (x as i64) - 4); }
+        for x in oob { patch32(x, at - x - 4); }
         e(0xf4, 1);
     }
-    for j in jumps { patch32(j.pos, (block_at[j.bb] as i64) - (j.pos as i64) - 4); }
+    for j in jumps { patch32(j.pos, (block_at[j.bb] as i64) - j.pos - 4); }
     if pool.len > 0 {
         while (at & 7) != 0 { e(0xcc, 1); }
         let base = at;
         for x in pool { e(x, 8); }
-        for x in pool_uses { patch32(x.pos, base + (x.entry as i64) * 8 - (x.pos as i64) - 4 - (x.behind as i64)); }
+        for x in pool_uses { patch32(x.pos, base + (x.entry as i64) * 8 - x.pos - 4 - x.behind); }
     }
     var i: i64 = 0;
     while i < tables.len {
         while (at & 3) != 0 { e(0xcc, 1); }
         let n = 0 - ((tables[i].bb as! i32) as i64);
         let base = at;
-        patch32(tables[i].pos, base - (tables[i].pos as i64) - 4);
+        patch32(tables[i].pos, base - tables[i].pos - 4);
         for k in n {
             let x = tables[i + 1 + k];
             let to: i64 = if x.pos != 0 { x.pos } else { block_at[x.bb] };
