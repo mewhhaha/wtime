@@ -15,6 +15,8 @@ const LOW: i64 = 19; // the lowest b bits of a
 const THREW: i64 = 20; // whether the call before threw an exception
 const INIT: i64 = 21; // COPY from data segment number imm
 const LANES: i64 = 22; // an instruction for vectors, on 64 bits. imm is its code
+const CHOOSE: i64 = 23; // bytes of a vector whose halves are a and b, by the indices in c
+const GATHER: i64 = 24; // the bits of a that are set in b, next to each other
 const TAIL: i64 = 1; // in the bits of a call that ends its function
 const SELECT: i64 = 0x1b; const CONST: i64 = 0x41;
 

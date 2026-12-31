@@ -171,9 +171,7 @@ a few percent of 1 says little.
 
 ## What is missing
 
-- Most SIMD instructions. There are load, store, constants, splats, lanes, bitwise
-  ones, and on four 32-bit lanes integer comparisons, shifts, sums and products and
-  the four float operations.
+- Relaxed SIMD.
 - Several memories, several tables that aren't empty, threads and atomics, GC,
   continuations, `exnref`.
 - Shared libraries (`--cdylib`), which squid-lang, pen and scriptw also use.

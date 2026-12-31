@@ -1111,11 +1111,19 @@ fn copies_here() {
         next_copy += 1;
     }
 }
-fn emit_lanes(v: i64) {
-    let code = ins[v].imm; let d = target(v);
-    vrr(1, 1, 1, 0x6e, XTMP2 - 16, 0, reg_of(ins[v].a, RAX));
-    vrr(1, 1, 1, 0x6e, XTMP - 16, 0, reg_of(ins[v].b, RAX));
-    vrr(code >> 16, (code >> 8) & 255, 0, code & 255, XTMP - 16, XTMP2 - 16, XTMP - 16);
+fn emit_lanes(v: i64, op: i64) {
+    let code = ins[v].imm; let d = target(v); let a: i64 = ins[v].a;
+    if op == GATHER { let m = reg_of(ins[v].b, RCX); let x = reg_of(a, RAX); vrr(2, 2, 1, 0xf5, d, x, m); done(v, d); return; }
+    if a != 0 { vrr(1, 1, 1, 0x6e, XTMP2 - 16, 0, reg_of(a, RAX)); }
+    if op == CHOOSE {
+        vrr(3, 1, 1, 0x22, XTMP2 - 16, XTMP2 - 16, reg_of(ins[v].b, RAX)); e(1, 1);
+        vrr(1, 1, 1, 0x6e, XTMP - 16, 0, reg_of(ins[v].c, RAX));
+        vrr(2, 1, 0, 0, XTMP - 16, XTMP2 - 16, XTMP - 16);
+    } else {
+        vrr(1, 1, 1, 0x6e, XTMP - 16, 0, reg_of(ins[v].b, RAX));
+        vrr((code >> 16) & 255, (code >> 8) & 255, 0, code & 255, XTMP - 16, if a == 0 { 0 } else { XTMP2 - 16 }, XTMP - 16);
+        if (code >> 24) != 0 { e(((code >> 24) - 1) as! u64, 1); }
+    }
     vrr(1, 1, 1, 0x7e, XTMP - 16, 0, d);
     done(v, d);
 }
@@ -1154,7 +1162,7 @@ fn emit_value(v: i64) {
     else if op == MEMGROW { into(RAX, ins[v].a); call_to(RT + RT_GROW); done(v, RAX); }
     else if op == SELECT { emit_select(v); }
     else if op == COPY || op == FILL || op == INIT { emit_block_move(v, op); }
-    else if op == LANES { emit_lanes(v); }
+    else if op == LANES || op == CHOOSE || op == GATHER { emit_lanes(v, op); }
     else if op == WIDE { emit_wide(v); }
     else if op == LOW { let d = target(v); let s = reg_of(ins[v].b, RCX); let x = reg_of(ins[v].a, RAX); vrr(2, 0, if ins[v].ty == I64 { 1 } else { 0 }, 0xf5, d, s, x); done(v, d); }
     else if op == BSWAP {

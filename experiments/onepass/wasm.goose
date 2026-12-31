@@ -8,7 +8,7 @@ const I32: i64 = 1; const I64: i64 = 2; const F32: i64 = 3; const F64: i64 = 4; 
 
 struct FType { params: i64, np: i64, results: i64, nr: i64 }
 struct Import { mod: i64, mod_len: i64, name: i64, name_len: i64, ty: i64 }
-struct Global { ty: i64, mutable: bool, value: i64 }
+struct Global { ty: i64, mutable: bool, value: i64, wide: bool = false }
 struct Export { name: i64, name_len: i64, kind: i64, index: i64 }
 struct Data { start: i64, len: i64, dest: i64 }
 struct Body { start: i64, end: i64 }
@@ -21,7 +21,8 @@ var tys: u8[>..] = [];
 var imports: Import[>..] = [];
 var funcs: u32[>..] = []; // the type of each function, imports first
 var bodies: Body[>..] = [];
-var globals: Global[>..] = [];
+var globals: Global[>..] = []; // two for a v128, and wide for the first of them
+var global_at: u32[>..] = [];
 var exports: Export[>..] = [];
 var datas: Data[>..] = [];
 var passive: Data[>..] = []; // all segments. Those that are in memory from the start have no length
@@ -84,6 +85,8 @@ fn val_type(b: i64) -> i64 {
 }
 
 // A constant expression of one instruction.
+fn global_type(g: i64) -> i64 { return if globals[g].wide { V128 } else { globals[g].ty }; }
+var const_high: i64 = 0; // the upper half of a v128
 fn const_expr(ty: i64) -> i64 {
     var v: i64 = 0; var is: i64 = 0;
     let op = byte();
@@ -92,10 +95,13 @@ fn const_expr(ty: i64) -> i64 {
     else if op == 0x43 { is = F32; v = fixed(4); }
     else if op == 0x44 { is = F64; v = fixed(8); }
     else if op == 0x23 {
-        let g = u();
-        if g >= globals.len || globals[g].mutable { fail("no such constant global at", p); }
-        is = globals[g].ty; v = globals[g].value;
+        let k = u();
+        if k >= global_at.len || globals[global_at[k]].mutable { fail("no such constant global at", p); }
+        let g: i64 = global_at[k];
+        is = global_type(g); v = globals[g].value;
+        if is == V128 { const_high = globals[g + 1].value; }
     }
+    else if op == 0xfd && u() == 12 { is = V128; v = fixed(8); const_high = fixed(8); }
     else { fail("unsupported constant at", p); }
     if is != ty { fail("a constant has the wrong type at", p); }
     if byte() != 0x0b { fail("unsupported constant at", p); }
@@ -230,14 +236,16 @@ fn read_module() {
             else if id == 5 { memory(); }
             else if id == 6 {
                 let ty = val_type(byte());
-                if ty == V128 { fail("unsupported global"); }
                 let mutable = byte();
                 if mutable > 1 { fail("bad global at", p); }
-                globals.push(Global { ty: ty, mutable: mutable == 1, value: const_expr(ty) });
+                global_at.push(globals.len as! u32);
+                let wide = ty == V128;
+                globals.push(Global { ty: if wide { I64 } else { ty }, mutable: mutable == 1, value: const_expr(ty), wide: wide });
+                if wide { globals.push(Global { ty: I64, mutable: mutable == 1, value: const_high }); }
             } else if id == 7 {
                 let na, nl = name(end);
                 let kind = byte(); let index = u();
-                let count = if kind == 0 { funcs.len } else if kind == 1 { table_count } else if kind == 2 { if has_memory { 1 } else { 0 } } else if kind == 3 { globals.len } else if kind == 4 { tags.len } else { 0 };
+                let count = if kind == 0 { funcs.len } else if kind == 1 { table_count } else if kind == 2 { if has_memory { 1 } else { 0 } } else if kind == 3 { global_at.len } else if kind == 4 { tags.len } else { 0 };
                 if index >= count { fail("nothing to export at", p); }
                 for x in exports { if x.name_len == nl && src[x.name..x.name + nl] == src[na..na + nl] { fail("two exports have the same name at", p); } }
                 exports.push(Export { name: na, name_len: nl, kind: kind, index: index });

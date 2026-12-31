@@ -89,8 +89,27 @@ def signed(value, bits):
     return bytes(out) + bytes([value & 127])
 
 
+def vector(arg, value=int):
+    """The bytes of a v128 whose lanes the script gives one by one."""
+    bits = int(arg["lane_type"][1:])
+    return b"".join((value(x) & (1 << bits) - 1).to_bytes(bits // 8, "little") for x in arg["value"])
+
+
+def check_vector(expected):
+    if "lane_type" not in expected:
+        raise Skip("reference or vector value")
+    bits = int(expected["lane_type"][1:])
+    quiet = 0x7FC00000 if bits == 32 else 0x7FF8 << 48
+    mask = {"nan:canonical": (1 << bits - 1) - 1, "nan:arithmetic": quiet}
+    kept = vector(expected, lambda x: mask.get(x, -1))
+    want = vector(expected, lambda x: quiet if x in mask else int(x))
+    return b"\xfd\x0c" + kept + b"\xfd\x4e\xfd\x0c" + want + b"\xfd\x51\xfd\x53\x04\x40\x00\x0b"
+
+
 def constant(arg):
     kind = arg["type"]
+    if kind == "v128":
+        return b"\xfd\x0c" + vector(arg)
     if kind not in ("i32", "i64", "f32", "f64"):
         raise Skip("reference or vector value")
     bits = int(kind[1:])
@@ -103,6 +122,8 @@ def constant(arg):
 def check(expected):
     """Code that takes a value and traps if it isn't the expected one."""
     kind = expected["type"]
+    if kind == "v128":
+        return check_vector(expected)
     if kind not in ("i32", "i64", "f32", "f64"):
         raise Skip("reference or vector value")
     bits, value = int(kind[1:]), expected["value"]
