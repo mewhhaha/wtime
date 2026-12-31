@@ -30,6 +30,11 @@ fn eval(k: i64, wide: bool, x: i64, y: i64) -> i64, bool {
     else if k == 13 { r = (ux << (s as! u64)) as! i64; }
     else if k == 14 { r = sx >> s; }
     else if k == 15 { r = (ux >> (s as! u64)) as! i64; }
+    else if k == 16 || k == 17 {
+        let l = if k == 16 { s } else { (n - s) & (n - 1) };
+        r = x;
+        if l != 0 { r = ((ux << (l as! u64)) | (ux >> ((n - l) as! u64))) as! i64; }
+    }
     else { return 0, false; }
     return if wide { r } else { r & 0xffffffff }, true;
 }
@@ -129,6 +134,8 @@ fn mask_bit(m: i64) -> i64 {
 }
 inline fn is_load(op: i64) -> bool { return op >= 0x28 && op <= 0x35; }
 fn is_not(v: i64) -> bool { let x .= ins[v]; return (x.op == 0x73 || x.op == 0x85) && is_const(x.b) && ins[x.b].imm == (if x.op == 0x85 { -1 } else { 0xffffffff }); }
+// If a & v can clear the bits of what v flips. An i32 v has zeros above.
+fn drops_bits(a: i64, v: i64) -> bool { return is_not(v) && (ins[v].op == 0x85 || ins[a].bits <= 32); }
 recursive fn arith(kind: i64, wide: bool, x: i64, y: i64) -> i64 {
     var k = kind; var a = x; var b = y;
     let ty = if wide { I64 } else { I32 };
@@ -208,7 +215,7 @@ recursive fn arith(kind: i64, wide: bool, x: i64, y: i64) -> i64 {
         for i in 4 {
             let l = if (i & 1) == 0 { ins[a] } else { ins[b] }; let r = if (i & 1) == 0 { ins[b] } else { ins[a] };
             let other: i64 = if i < 2 { r.b } else { r.a };
-            if !is_not(other) { continue; }
+            if ins[other].op != base + 12 || !is_not(other) { continue; }
             let m: i64 = ins[other].a; let bit = mask_bit(m);
             if bit != 0 && (l.a == m || l.b == m) { return select_of(bit, if l.a == m { l.b } else { l.a }, if i < 2 { r.a } else { r.b }); }
         }

@@ -262,8 +262,8 @@ fn lifetimes() {
             if is_compare(op) { use_compare(v); continue; }
             if op == SELECT { use_cond(x.c); use_here(x.a); use_here(x.b); if hint[v] == NOWHERE { hint[v] = x.b as! i32; } continue; }
             if (op == BSWAP || op == LOW) && hint[v] == NOWHERE { hint[v] = x.a as! i32; }
-            if (op == 0x71 || op == 0x83) && is_not(x.b) && uses[x.b] == 1 && ins[x.b].bb == use_block { home[x.b] = FOLDED; use_here(x.a); use_here(ins[x.b].a); continue; }
-            if (op == 0x71 || op == 0x83) && is_not(x.a) && uses[x.a] == 1 && ins[x.a].bb == use_block { let t = x.a; x.a = x.b; x.b = t; home[t] = FOLDED; use_here(x.a); use_here(ins[t].a); continue; }
+            if (op == 0x71 || op == 0x83) && drops_bits(x.a, x.b) && uses[x.b] == 1 && ins[x.b].bb == use_block { home[x.b] = FOLDED; use_here(x.a); use_here(ins[x.b].a); continue; }
+            if (op == 0x71 || op == 0x83) && drops_bits(x.b, x.a) && uses[x.a] == 1 && ins[x.a].bb == use_block { let t = x.a; x.a = x.b; x.b = t; home[t] = FOLDED; use_here(x.a); use_here(ins[t].a); continue; }
             let wide = op >= 0x79;
             let k = op - (if wide { 0x79 } else { 0x67 });
             if op >= 0x67 && op <= 0x8a && k > 2 {
@@ -317,7 +317,8 @@ fn new_slot(v: i64) -> i64 {
 fn density(v: i64) -> f32 { return weight[v] / (last[v] - start[v] + 4); }
 
 fn give(v: i64, r: i64) {
-    take(r, start[v]);
+    // All results of a call arrive at the call, before old values come back.
+    take(r, if ins[v].op == RESULT { now_call } else { start[v] });
     holder[r] = v as! u32; home[v] = r as! i32; busy[r] = last[v]; open[r] = 0; used_regs |= 1 << r; held |= 1 << r;
 }
 fn free_at(r: i64, pos: i64) -> bool { return busy[r] <= pos; }
@@ -338,7 +339,7 @@ fn take(r: i64, pos: i64) {
     }
     holder[r] = 0; busy[r] = 0;
 }
-var now_group: i64 = -1; var now_loop: i64 = 0; var now_weight: f32 = 1.0; var now_end: i64 = 0; var now_end_of_block: i64 = 0;
+var now_group: i64 = -1; var now_call: i64 = 0; var now_loop: i64 = 0; var now_weight: f32 = 1.0; var now_end: i64 = 0; var now_end_of_block: i64 = 0;
 // How much a register is worth to a value from here on: uses for its length.
 fn worth(v: i64, pos: i64) -> f32 {
     let next: i64 = near[v];
@@ -474,6 +475,7 @@ fn allocate() {
             let op = ins[v].op;
             let pos: i64 = start[v];
             if t > 0 && touched[t - 1].at == pos { reads_here(t, pos); }
+            if op == CALL || op == CALLI { now_call = pos; }
             if (op == CALL || op == CALLI) && goes_on(v) {
                 var m = held & ~CALLEE_SAVED;
                 while m != 0 {

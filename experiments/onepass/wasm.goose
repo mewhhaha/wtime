@@ -96,22 +96,25 @@ fn const_expr(ty: i64) -> i64 {
 fn memory() {
     if has_memory { fail("only one memory is supported"); }
     has_memory = true;
-    let flags = u();
+    let flags = byte();
     if flags > 15 { fail("bad limits at", p); }
     if (flags & 2) != 0 { fail("shared memories are unsupported"); }
     mem64 = (flags & 4) != 0;
     mem_min = u64_leb();
-    let hi = if (flags & 1) != 0 { u64_leb() } else { -1 };
+    let limited = (flags & 1) != 0;
+    let hi = if limited { u64_leb() } else { 0 };
     if (flags & 8) != 0 { mem_shift = u(); if mem_shift != 0 && mem_shift != 16 { fail("bad page size at", p); } }
     let top = (if mem64 { 1 << 40 } else { 1 << 32 }) >> mem_shift;
-    if mem_min < 0 || mem_min > top || ((flags & 1) != 0 && hi >= 0 && hi < mem_min) { fail("bad memory size at", p); }
-    mem_max = if hi < 0 || hi > top { top } else { hi };
+    if limited && (hi < mem_min || (hi > top && (!mem64 || hi > 1 << (64 - mem_shift)))) { fail("bad memory size at", p); }
+    if mem_min < 0 || mem_min > top { fail("bad or unsupported memory size at", p); }
+    mem_max = if !limited || hi > top { top } else { hi };
 }
 fn table_section() {
     if byte() != 0x70 { fail("unsupported table"); }
     if has_table { fail("only one table is supported"); }
     has_table = true;
-    let flags = u();
+    let flags = byte();
+    if flags > 7 { fail("bad limits at", p); }
     if flags > 1 { fail("unsupported table"); }
     let n = u();
     if flags == 1 && u() < n { fail("bad table size at", p); }
@@ -124,6 +127,21 @@ fn type_list() -> i64, i64 {
     if n > 1000 { fail("a type is too long at", p); }
     for _ in n { tys.push(val_type(byte()) as! u8); }
     return a, n;
+}
+// Keeps the data in order. Where segments overlap, the last one counts.
+fn add_data(d: Data) {
+    if d.len == 0 { return; }
+    let end = d.dest + d.len;
+    if datas.len == 0 || datas[datas.len - 1].dest + datas[datas.len - 1].len <= d.dest { datas.push(d); return; }
+    var kept: Data[>..] = []; var placed = false;
+    for o in datas {
+        if o.dest < d.dest { kept.push(Data { start: o.start, len: min(o.len, d.dest - o.dest), dest: o.dest }); }
+        if !placed && o.dest + o.len > d.dest { kept.push(d); placed = true; }
+        let cut = max(end - o.dest, 0);
+        if cut < o.len { kept.push(Data { start: o.start + cut, len: o.len - cut, dest: o.dest + cut }); }
+    }
+    datas.clear();
+    for x in kept { datas.push(x); }
 }
 // Jumps over so many bytes and gives their start.
 fn part(n: i64, end: i64) -> i64 {
@@ -163,7 +181,7 @@ fn read_module() {
     src.resize(size + 64, 0); // so that reading past the end is harmless until it is noticed
     for t in 1..6 { tys.push(t as! u8); } // for blocks with a single result
     p = 8;
-    var last: i64 = 0; var data_count: i64 = -1; var defined: i64 = 0;
+    var last: i64 = 0; var data_count: i64 = -1; var defined: i64 = 0; var segment_count: i64 = 0;
     let order: u8[13] = [0, 1, 2, 3, 4, 5, 7, 8, 9, 10, 12, 13, 11];
     while p < size {
         let id = byte();
@@ -199,7 +217,7 @@ fn read_module() {
             else if id == 5 { memory(); }
             else if id == 6 {
                 let ty = val_type(byte());
-                if ty == V128 { fail("a global is a v128"); }
+                if ty == V128 { fail("unsupported global"); }
                 let mutable = byte();
                 if mutable > 1 { fail("bad global at", p); }
                 globals.push(Global { ty: ty, mutable: mutable == 1, value: const_expr(ty) });
@@ -211,35 +229,47 @@ fn read_module() {
                 for x in exports { if x.name_len == nl && src[x.name..x.name + nl] == src[na..na + nl] { fail("two exports have the same name at", p); } }
                 exports.push(Export { name: na, name_len: nl, kind: kind, index: index });
             } else if id == 9 {
-                if u() != 0 { fail("unsupported element segment"); }
-                if !has_table { fail("there is no table at", p); }
-                let base = const_expr(I32);
+                // Segments with active places, or that only declare functions.
+                let flags = u();
+                let declared = (flags & 3) == 3;
+                if flags > 7 || (flags & 3) == 1 { fail("unsupported element segment"); }
+                if !declared && ((flags & 2) != 0 && u() != 0 || !has_table) { fail("there is no such table at", p); }
+                let base = if declared { 0 } else { const_expr(I32) };
+                if (flags & 3) != 0 && byte() != (if flags > 3 { 0x70 } else { 0 }) { fail("unsupported element segment"); }
                 let n = u();
                 if n > end - p { fail("a section is cut off at", p); }
-                if base + n > table.len { fail("an element segment is outside of the table"); }
+                if !declared && base + n > table.len { fail("an element segment is outside of the table"); }
                 for k in n {
-                    let f = u();
+                    var f: i64 = -1;
+                    if flags < 4 { f = u(); }
+                    else {
+                        let op = byte();
+                        if op == 0xd2 { f = u(); } else if op != 0xd0 || byte() != 0x70 { fail("unsupported constant at", p); }
+                        if byte() != 0x0b { fail("unsupported constant at", p); }
+                    }
                     if f >= funcs.len { fail("there is no such function at", p); }
-                    table[base + k] = (f + 1) as! u32;
+                    if !declared { table[base + k] = (f + 1) as! u32; }
                 }
             } else if id == 10 {
                 let n = u();
                 let start = part(n, end);
                 bodies.push(Body { start: start, end: p });
             } else if id == 11 {
-                if u() != 0 { fail("unsupported data segment"); }
-                if !has_memory { fail("there is no memory at", p); }
+                let flags = u();
+                if flags != 0 && flags != 2 { fail("unsupported data segment"); }
+                if (flags == 2 && u() != 0) || !has_memory { fail("there is no such memory at", p); }
                 let dest = const_expr(if mem64 { I64 } else { I32 });
                 let n = u();
                 let all = mem_min << mem_shift;
                 if dest < 0 || dest > all || n > all - dest { fail("a data segment is outside of the memory"); }
-                datas.push(Data { start: part(n, end), len: n, dest: dest });
+                add_data(Data { start: part(n, end), len: n, dest: dest });
+                segment_count += 1;
             }
         } }
         if p != end { fail("a section has a wrong size at", p); }
     }
     if bodies.len != defined { fail("wrong number of functions"); }
-    if data_count >= 0 && data_count != datas.len { fail("wrong number of data segments"); }
+    if data_count >= 0 && data_count != segment_count { fail("wrong number of data segments"); }
     for t, i in types {
         var same = i;
         for o, k in types[..i] {

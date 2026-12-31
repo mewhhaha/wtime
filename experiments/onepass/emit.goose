@@ -835,7 +835,8 @@ fn emit_call(v: i64) {
     while next_reload < reloads.len && reloads[next_reload].at == here {
         let r = reloads[next_reload];
         next_reload += 1;
-        if where(r.value) == r.reg { load_loc(r.reg, SLOT + saved[r.value] - 1); }
+        // A result of the call may have taken the register.
+        if where(r.value) == r.reg && until[r.value] > r.at { load_loc(r.reg, SLOT + saved[r.value] - 1); }
     }
 }
 

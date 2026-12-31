@@ -37,6 +37,8 @@ var clock_step: i64 = 0;                              // -1 for no clock
 var limit: i64 = 268435456;                           // bytes read at once or written to files
 var written: i64 = 0;
 
+// Input that can't be used.
+fn refuse() { let s = "Host: host failure\n"; let _ = sys(1, 2, here(s), s.len); quit(1); }
 fn fault() { let s = "Trap: out of bounds\n"; let _ = sys(1, 2, here(s), s.len); quit(1); }
 // The address of a part of the program's memory.
 fn part(ptr: i64, n: i64) -> i64 {
@@ -116,10 +118,22 @@ fn options() {
         if out { limit = number(next); }
     }
 }
-export fn trap(signal: i64, address: i64) {
+// Whether the division at an address has a divisor that isn't zero.
+fn overflows(at: i64, registers: i64) -> bool {
+    let rex = if get8(at) >> 4 == 4 { get8(at) } else { 0 };
+    let r = (get8(at + (if rex != 0 { 2 } else { 1 })) & 7) | ((rex & 1) << 3);
+    let places: u8[16] = [13, 14, 12, 11, 15, 10, 9, 8, 0, 1, 2, 3, 4, 5, 6, 7];
+    let v = get(registers + places[r] * 8);
+    return (if (rex & 8) != 0 { v } else { v & 0xffffffff }) != 0;
+}
+export fn trap(signal: i64, address: i64, context: i64) {
+    let registers = context + 40; let at = get(registers + 128);
+    let kind = if signal == 5 { get8(at) } else { 0 };
     if signal == 4 { show(2, "Trap: unreachable\n"); }
-    else if signal == 5 { show(2, "Trap: invalid conversion or indirect call\n"); }
-    else if signal == 8 { show(2, "Trap: integer divide by zero\n"); }
+    else if kind == 6 { show(2, "Trap: table out of bounds\n"); }
+    else if kind == 7 { show(2, "Trap: indirect call type mismatch\n"); }
+    else if signal == 5 { show(2, "Trap: invalid integer conversion\n"); }
+    else if signal == 8 { show(2, if overflows(at, registers) { "Trap: integer overflow\n" } else { "Trap: integer divide by zero\n" }); }
     else if address < stack_low && address > stack_low - 65536 { show(2, "Trap: call stack exhausted\n"); }
     else { show(2, "Trap: out of bounds\n"); }
     quit(1);
@@ -199,8 +213,8 @@ export fn env_ldexp(v: f64, power: i32) -> f64 {
 fn reserve(array: i64, n: i64) -> i64 { if reserve_fn == 0 { fault(); } return part(call_guest(reserve_fn, array, n), n); }
 fn append(array: i64, from: i64, n: i64) { if n > 0 { move(reserve(array, n), from, n); } }
 
-export fn env_gs_os_write_stdout(ptr: i64, n: i64) { let _ = write_all(1, part(ptr, n), n); }
-export fn env_gs_os_write_stderr(ptr: i64, n: i64) { let _ = write_all(2, part(ptr, n), n); }
+export fn env_gs_os_write_stdout(ptr: i64, n: i64) -> i64 { return if write_all(1, part(ptr, n), n) { 0 } else { 1 }; }
+export fn env_gs_os_write_stderr(ptr: i64, n: i64) -> i64 { return if write_all(2, part(ptr, n), n) { 0 } else { 1 }; }
 export fn env_gs_os_flush_stdout() {}
 export fn env_gs_trim_memory() -> i64 { return 0; }
 export fn env_gs_os_is_terminal(fd: i64) -> i64 {
@@ -253,7 +267,7 @@ export fn env_bench_input() -> i64 {
     var c = first_byte();
     let negative = c == '-';
     if negative || c == '+' { c = read_byte(); }
-    if c < '0' || c > '9' { fault(); }
+    if c < '0' || c > '9' { refuse(); }
     var v: u64 = 0;
     while c >= '0' && c <= '9' { v = v * 10 + ((c - 48) as u64); c = read_byte(); }
     return (if negative { 0 - v } else { v }) as! i64;
@@ -263,6 +277,14 @@ export fn env_bench_input_f64() -> f64 {
     var c = first_byte();
     let negative = c == '-';
     if negative || c == '+' { c = read_byte(); }
+    if (c | 32) == 'n' || (c | 32) == 'i' {
+        let word = if (c | 32) == 'n' { "nan" } else { "infinity" };
+        var k: i64 = 0;
+        while k < word.len && (c | 32) == word[k] { k += 1; c = read_byte(); }
+        if (k != 3 && k != word.len) || (c >= 0 && c != 32 && (c < 9 || c > 13)) { refuse(); }
+        let x: u64 = if word.len == 3 { 0x7ff8000000000000 } else { 0x7ff0000000000000 };
+        return f64_of(if negative { x + 0x8000000000000000 } else { x });
+    }
     var n: i64 = 0; var count: i64 = 0; var power: i64 = 0; var dot = false;
     while true {
         if c == '.' && !dot { dot = true; }
@@ -271,7 +293,7 @@ export fn env_bench_input_f64() -> f64 {
         else if !dot { power += 1; }
         c = read_byte();
     }
-    if count == 0 { fault(); }
+    if count == 0 { refuse(); }
     if c == 'e' || c == 'E' {
         c = read_byte();
         let minus = c == '-';
@@ -364,7 +386,7 @@ fn whole_path(ptr: i64, n: i64, directory: bool) -> i64 {
     while i < n {
         if get8(from + i) == '/' { i += 1; continue; }
         let start = i;
-        while i < n && get8(from + i) != '/' { if get8(from + i) == 0 { fault(); } i += 1; }
+        while i < n && get8(from + i) != '/' { if get8(from + i) == 0 { refuse(); } i += 1; }
         let size = i - start;
         if get8(from + start) == '.' && size == 1 { continue; }
         if get8(from + start) == '.' && size == 2 && get8(from + start + 1) == '.' { return -1; }
@@ -528,10 +550,12 @@ export fn env_gs_os_list_dir(ptr: i64, n: i64, array: i64) -> i64 {
         while lines[a + i] == lines[b + i] && lines[a + i] != 10 { i += 1; }
         lines[b + i] != 10 && (lines[a + i] == 10 || lines[a + i] < lines[b + i])
     };
+    var to = if lines.len > 0 { reserve(array, lines.len) } else { 0 };
     for at in starts {
         var end = at;
         while lines[end] != 10 { end += 1; }
-        append(array, here(lines) + at, end + 1 - at);
+        move(to, here(lines) + at, end + 1 - at);
+        to += end + 1 - at;
     }
     return 1;
 }

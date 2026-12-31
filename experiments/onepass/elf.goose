@@ -196,8 +196,10 @@ fn table_stub() {
     push_r(RDX);
     alu_ri(1, 7, RAX, table.len);
     let inside = short(B);
+    // The byte behind tells the handler which fault it is.
+    e(0x06cc, 2);
     let wrong = at;
-    e(0xcc, 1);
+    e(0x07cc, 2);
     land(inside);
     let from = lea_at(RDX);
     m_idx(RDX, RAX, 3, 4); rm(0, 0x3b, RCX);
@@ -263,6 +265,14 @@ fn shape(f: i64) -> i64 {
     var v: i64 = 1;
     for x in tys[t.params..t.params + t.np] { v = v * 4 + (if x < 3 { 1 } else { x - 1 }); }
     return v * 4 + (if t.nr == 0 { 0 } else { let x: i64 = tys[t.results]; if x < 3 { 1 } else { x - 1 } });
+}
+// If a program with a memory of 32 bits gives each slice as one i64.
+fn packed(have: i64, f: i64) -> bool {
+    let t = types[funcs[f]];
+    if mem64 || t.np == 0 || t.np > 3 { return false; }
+    var v: i64 = 1;
+    for x in tys[t.params..t.params + t.np] { if x != I64 { return false; } v = v * 16 + 5; }
+    return have / 4 == v && (t.nr == 0 || shape(f) % 4 == have % 4);
 }
 fn write_runtime() {
     word(at - HEADERS);
@@ -340,7 +350,7 @@ fn read_runtime(b: const u8[:]) {
         if to < 0 { name.append(" is not supported as an import"); fail(name); }
         // A result may be left out.
         let have = entries[to].shape; let mine = shape(i);
-        if mine != have && mine != (have & -4) { name.append(" is not supported as an import with these types"); fail(name); }
+        if mine != have && mine != (have & -4) && !packed(have, i) { name.append(" is not supported as an import with these types"); fail(name); }
         want(entries[to].piece);
     }
     k = 0;
@@ -386,8 +396,15 @@ fn import_stubs(own: bool) {
             if f < 0 { fail(full); }
             call_to(f);
         } else {
-            push_r(R15); mov_ri(R15, HOST_BASE); call_at(entry(full)); pop_r(R15);
             let t = types[m.ty];
+            if packed(entries[find_entry(RUNTIME, full)].shape, i) {
+                let regs: i64[6] = [RDI, RSI, RDX, R8, R9, R10];
+                for k in t.np {
+                    let from = regs[t.np - 1 - k]; let to = (t.np - 1 - k) * 2;
+                    mov_rr(1, regs[to + 1], from); rr(1, 0xc1, 5, regs[to + 1]); e(32, 1); mov_rr(0, regs[to], from);
+                }
+            }
+            push_r(R15); mov_ri(R15, HOST_BASE); call_at(entry(full)); pop_r(R15);
             if t.nr == 1 && tys[t.results] == I32 { mov_rr(0, RDI, RDI); }
         }
         e(0xc3, 1);
@@ -445,7 +462,6 @@ fn image(base: i64) {
     while true {
         var n: i64 = 0; var end: i64 = 0;
         for d in datas {
-            if d.dest < end { fail("data segments overlap or are out of order"); }
             if d.dest - end >= gap { n += 1; }
             end = d.dest + d.len;
         }
