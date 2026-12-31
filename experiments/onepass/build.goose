@@ -302,7 +302,15 @@ fn label_edge(f: i64, from: i64) -> i64 {
     x.tail = id as! u32;
     return id;
 }
-fn end_block(term: i64, cond: i64, e0: i64, e1: i64) {
+fn end_block(term: i64, condition: i64, e0: i64, e1: i64) {
+    var cond = condition;
+    if term == BR && uses[cond] > 0 && !(ins[cond].bb < loops[cur_loop].header) {
+        // Comparing again costs less than a register for the result.
+        let x = ins[cond];
+        if (x.op >= 0x45 && x.op <= 0x66) || ((x.op == 0x71 || x.op == 0x83) && is_const(x.b)) {
+            cond = effect(x.op, x.ty, x.bits, x.a, x.b, 0, 0);
+        }
+    }
     let b .= blocks[cur];
     b.term = term as! u8; b.cond = cond as! u32; b.e0 = e0 as! u32; b.e1 = e1 as! u32;
     if cond != 0 { use(cond); }

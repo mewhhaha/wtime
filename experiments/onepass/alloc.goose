@@ -110,7 +110,7 @@ fn use_here(v: i64) {
     weight[v] += use_weight;
     let next: i64 = near[v];
     if next != use_pos && blocks[use_block].term != TRAP {
-        touched.push(Touch2 { at: use_pos as! u32, value: v as! u32, next: if next <= chain_end[use_block] { next as! u32 } else { 0 } });
+        touched.push(Touch2 { at: use_pos as! u32, value: v as! u32, next: next as! u32 });
         near[v] = use_pos as! u32;
     }
 }
@@ -322,7 +322,7 @@ fn take(r: i64, pos: i64) {
     }
     holder[r] = 0; busy[r] = 0;
 }
-var now_group: i64 = -1; var now_loop: i64 = 0; var now_weight: f32 = 1.0; var now_end: i64 = 0;
+var now_group: i64 = -1; var now_loop: i64 = 0; var now_weight: f32 = 1.0; var now_end: i64 = 0; var now_end_of_block: i64 = 0;
 // How much a register is worth to a value from here on: uses for its length.
 fn worth(v: i64, pos: i64) -> f32 {
     let next: i64 = near[v];
@@ -334,7 +334,7 @@ fn find(allowed: i64, pos: i64, value: f32, reading: bool) -> i64 {
     var weakest: i64 = -1; var least = value;
     for i in if (allowed & 0xffff) != 0 { 12 } else { 14 } {
         let r: i64 = if (allowed & 0xffff) != 0 { INT_ORDER[i] } else { i + 16 };
-        if ((allowed >> r) & 1) == 0 || (reading && read_at[r] == pos) { continue; }
+        if (((allowed & ~lent) >> r) & 1) == 0 || (reading && read_at[r] == pos) { continue; }
         if free_at(r, pos) { return r; }
         let w = if open[r] != 0 { now_weight / (busy[r] - pos + 4) } else { worth(holder[r], pos) };
         if w < least { least = w; weakest = r; }
@@ -366,6 +366,21 @@ fn copy_here(v: i64, pos: i64, load: bool) {
     copies.push(Copy { at: pos as! u32, until: next as! u32, reg: r as! u32, value: v as! u32, load: load });
 }
 
+// A register whose value isn't read again on this path, for a value that goes
+// to a phi at the end of the block. Other paths that need the old value come
+// before the blocks that this one goes to, or a loop makes it again.
+var lent: i64 = 0; var lender: u32[32] = [0; 32]; var lend_until: i64 = 0; var lend_from: i64 = 0;
+fn lend_edge(b: i64, e: i64) {
+    let to: i64 = edges[e].to;
+    if to > b { lend_until = min(lend_until, block_pos[to]); } else { lend_from = max(lend_from, to); }
+}
+fn lend(v: i64, r: i64) -> bool {
+    let h: i64 = holder[r];
+    if last[v] != now_end_of_block || open[r] != 0 || ((lent >> r) & 1) != 0 || near[h] <= now_end || last[h] >= lend_until || ins[h].bb < lend_from { return false; }
+    lent |= 1 << r; lender[r] = h as! u32;
+    holder[r] = v as! u32; home[v] = r as! i32; busy[r] = last[v];
+    return true;
+}
 fn place(v: i64) {
     now_group = if ins[v].op == PHI || ins[v].op == PARAM || ins[v].op == RESULT { ins[v].op } else { -1 };
     let pos: i64 = start[v];
@@ -377,6 +392,7 @@ fn place(v: i64) {
         for _ in 6 { if h < 0 || home[h] != NOWHERE || hint[h] == NOWHERE || hint[h] == v { break; } h = hint[h]; }
         let r: i64 = if h < 0 { -2 - h } else { home[h] };
         if r >= 0 && r < 32 && ((best >> r) & 1) != 0 && free_at(r, pos) { give(v, r); return; }
+        if r >= 0 && r < 32 && ((best >> r) & 1) != 0 && lend(v, r) { return; }
         if !is_float(v) && ins[v].op != PHI && ins[v].a != 0 {
             let q: i64 = home[ins[v].a];
             if q >= 0 && q < 32 && ((best >> q) & 1) != 0 && free_at(q, pos) { give(v, q); return; }
@@ -391,7 +407,7 @@ fn place(v: i64) {
     slot_of(v);
     if calls > 0 && weight[v] > (calls as f32) * 1.5 + 2.0 {
         let allowed: i64 = (if is_float(v) { 0x3fff0000 } else { 0xfcc }) & ~changed(pos, max(last[v] as i64 - 1, pos));
-        for r in 32 { if ((allowed >> r) & 1) != 0 && free_at(r, pos) { give(v, r); return; } }
+        for r in 32 { if (((allowed & ~lent) >> r) & 1) != 0 && free_at(r, pos) { give(v, r); return; } }
     }
     home[v] = (saved[v] + SLOT - 1) as! i32;
     if ins[v].op != PHI && ins[v].op != PARAM && ins[v].op != RESULT && near[v] <= now_end { copy_here(v, pos, false); }
@@ -402,8 +418,9 @@ fn reads_here(t: i64&, pos: i64) {
     let from = t;
     while t > 0 && touched[t - 1].at == pos {
         t -= 1;
-        let x = touched[t];
+        var x = touched[t];
         near[x.value] = if x.next != 0 { x.next } else { 0x7fffffff };
+        if x.next > now_end { x.next = 0; touched[t].next = 0; }
         let h: i64 = home[x.value];
         if h < 32 && until[x.value] > pos { read_at[h] = pos as! u32; continue; }
         let c: i64 = copy_of[x.value];
@@ -428,7 +445,9 @@ fn allocate() {
     for i in 32 { holder[i] = 0; busy[i] = 0; open[i] = 0; read_at[i] = 0; }
     var t = touched.len;
     for b, bi in blocks {
-        now_loop = b.loop_id; now_end = chain_end[bi]; now_weight = if b.term == TRAP { 0.01 } else { loop_weight(b.loop_id) as f32 };
+        now_loop = b.loop_id; now_end = chain_end[bi]; now_end_of_block = block_end[bi];
+        lend_until = 1 << 40; lend_from = 0;
+        if b.term == JMP { lend_edge(bi, b.e0); } else if b.term == BR { lend_edge(bi, b.e0); lend_edge(bi, b.e1); } else { lend_until = 0; } now_weight = if b.term == TRAP { 0.01 } else { loop_weight(b.loop_id) as f32 };
         var phi: i64 = b.phis;
         while phi != 0 { if uses[phi] > 0 { place(phi); } phi = ins[phi].next; }
         let first: i64 = block_seq[bi];
@@ -449,5 +468,7 @@ fn allocate() {
             if uses[v] > 0 && ins[v].ty != 0 && home[v] == NOWHERE { place(v); }
         }
         while t > 0 && touched[t - 1].at <= block_end[bi] { reads_here(t, touched[t - 1].at); }
+        for r in 32 { if ((lent >> r) & 1) != 0 { holder[r] = lender[r]; busy[r] = last[holder[r]]; } }
+        lent = 0;
     }
 }

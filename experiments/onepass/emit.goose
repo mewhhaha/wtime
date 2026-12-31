@@ -1109,20 +1109,86 @@ fn emit_end(b: i64, next: i64) {
     else { e(0x0b0f, 2); }
 }
 
-// Loops get their test at the end, and paths that end in a trap go last.
+// The order of the code: the paths that run most often fall from block to block.
+// A loop runs about eight times, a branch goes each way half of the time, and never
+// to a trap. Edges join blocks to rows, the busiest edges first.
+const GONE: u32 = 0xffffffff;
+struct Way { from: u32, to: u32, next: u32 }
+var ways: Way[>..] = [];
+var ways_of: u32[64] = [0; 64]; var ways_end: u32[64] = [0; 64]; // lists of edges, by how often they run
+var often: i64[>..] = [];
+var behind: u32[>..] = []; var before: u32[>..] = []; // the neighbours in a row, plus 1
+var row_end: u32[>..] = []; // the other end of a row, for both ends
+// Whether a loop goes on from a block: some path comes back to its start.
+var goes_back: bool[>..] = [];
+fn stays(b: i64, e: i64) -> bool {
+    let l: i64 = blocks[b].loop_id; let to: i64 = edges[e].to;
+    return to == loops[l].header || to > b && to <= loops[l].last && (goes_back[to] || blocks[to].loop_id != l);
+}
+fn leaves(b: i64, e: i64) -> bool { return blocks[b].loop_id != 0 && !stays(b, e); }
+fn way(b: i64, e: i64, n: i64) {
+    let to: i64 = edges[e].to;
+    if to > b { often[to] += if loops[blocks[to].loop_id].header == to { min(n * 8, 1 << 55) } else { n }; }
+    var k = 63 - clz((n | 1) as! u64);
+    // A test at the start of a loop is best at its end.
+    if to <= b && blocks[to].term == BR && leaves(to, blocks[to].e0) != leaves(to, blocks[to].e1) { k += 1; }
+    let id = ways.len as! u32;
+    ways.push(Way { from: b as! u32, to: to as! u32, next: 0 });
+    if ways_of[k] == 0 { ways_of[k] = id; } else { ways[ways_end[k]].next = id; }
+    ways_end[k] = id;
+}
 fn layout() {
-    order.clear();
-    var waiting: u32[>..<] = [];
+    let n = blocks.len;
+    order.clear(); ways.clear(); ways.push(Way { from: 0, to: 0, next: 0 });
+    for i in 64 { ways_of[i] = 0; }
+    often.clear(); often.resize(n, 0); often[0] = 1 << 24;
+    behind.clear(); behind.resize(n, 0); before.clear(); before.resize(n, 0); row_end.clear();
+    goes_back.clear(); goes_back.resize(n, false);
+    var i = n;
+    while i > 0 {
+        i -= 1;
+        let b = blocks[i];
+        if b.loop_id == 0 { continue; }
+        if b.term == JMP { goes_back[i] = stays(i, b.e0); }
+        else if b.term == BR { goes_back[i] = stays(i, b.e0) || stays(i, b.e1); }
+        else if b.term == SWITCH { for k in b.e1 { if stays(i, args[(b.e0 as i64) + k]) { goes_back[i] = true; break; } } }
+    }
     for b, i in blocks {
-        let l: i64 = b.loop_id;
-        var kept = false;
-        if l != 0 && loops[l].header == i && b.term == BR && loops[l].last > i {
-            let t: i64 = edges[b.e0].to; let f: i64 = edges[b.e1].to;
-            let inside_t = t >= i && t <= loops[l].last; let inside_f = f >= i && f <= loops[l].last;
-            if inside_t != inside_f { waiting.push(l as! u32); kept = true; }
+        row_end.push(i as! u32);
+        let f = often[i];
+        if b.term == JMP { way(i, b.e0, f); }
+        else if b.term == BR {
+            let t: i64 = b.e0; let e: i64 = b.e1;
+            var part = f / 2;
+            if leaves(i, t) != leaves(i, e) { part = if leaves(i, t) { f / 8 } else { f - f / 8 }; }
+            if blocks[edges[t].to].cold { part = 0; } else if blocks[edges[e].to].cold { part = f; }
+            if edges[t].to < edges[e].to { way(i, t, part); way(i, e, f - part); } else { way(i, e, f - part); way(i, t, part); }
         }
-        if !b.cold && !kept { order.push(i as! u32); }
-        while waiting.len > 0 && loops[waiting[waiting.len - 1]].last <= i { order.push(loops[waiting[waiting.len - 1]].header); waiting.pop_n(1); }
+        else if b.term == SWITCH { for k in b.e1 { let e: i64 = args[(b.e0 as i64) + k]; if edges[e].to > i { often[edges[e].to] += f / b.e1; } } }
+    }
+    var k: i64 = 64;
+    while k > 0 {
+        k -= 1;
+        var w: i64 = ways_of[k];
+        while w != 0 {
+            let x = ways[w];
+            w = x.next;
+            // From the end of a row to the start of another one.
+            let from: i64 = x.from; let to: i64 = x.to; let head: i64 = row_end[from]; let tail: i64 = row_end[to];
+            if behind[from] != 0 || before[to] != 0 || head == to || blocks[to].cold || blocks[from].cold { continue; }
+            behind[from] = (to + 1) as! u32; before[to] = (from + 1) as! u32;
+            row_end[head] = tail as! u32; row_end[tail] = head as! u32;
+        }
+    }
+    for b, i in blocks {
+        if b.cold || row_end[i] == GONE { continue; }
+        var on = i;
+        while before[on] != 0 { on = before[on] as i64 - 1; }
+        while true {
+            order.push(on as! u32); row_end[on] = GONE;
+            if behind[on] == 0 { break; }
+            on = behind[on] as i64 - 1;
+        }
     }
     for b, i in blocks { if b.cold { order.push(i as! u32); } }
 }
