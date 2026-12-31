@@ -307,14 +307,14 @@ fn scan(t: FType, end: i64) {
         else if op == 0x11 {
             let ty = u();
             if ty >= types.len { bad("there is no such type at"); }
-            if !has_table { bad("there is no table at"); }
+            if table_count == 0 { bad("there is no table at"); }
             zero();
             take(I32); check_call(ty, false); flag(3);
         }
         else if op == 0x13 {
             let ty = u();
             if ty >= types.len { bad("there is no such type at"); }
-            if !has_table { bad("there is no table at"); }
+            if table_count == 0 { bad("there is no table at"); }
             zero();
             take(I32); check_call(ty, true); flag(3);
         }

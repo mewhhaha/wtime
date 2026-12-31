@@ -30,7 +30,7 @@ var tags: Tag[>..] = [];
 // way, what it carries, and how long each data segment still is.
 var cells: i64[>..] = [];
 var table: u32[>..] = []; // function + 1
-var has_table = false; var has_memory = false;
+var table_count: i64 = 0; var has_memory = false;
 var mem_min: i64 = 0; var mem_max: i64 = 0; var mem64 = false; var mem_shift: i64 = 16;
 var start_fn: i64 = -1;
 var segment_cell: i64 = 0; var needs_count = false; // whether the number of segments was told before the code
@@ -122,12 +122,12 @@ fn table_section() {
     let of = byte();
     let flags = byte();
     if flags > 7 { fail("bad limits at", p); }
-    if flags > 1 || of != (if has_table && of == 0x6f { 0x6f } else { 0x70 }) { fail("unsupported table"); }
+    if flags > 1 || of != (if table_count > 0 && of == 0x6f { 0x6f } else { 0x70 }) { fail("unsupported table"); }
     let n = u();
     if flags == 1 && u() < n { fail("bad table size at", p); }
     if n > 10000000 { fail("the table is too large"); }
-    if has_table { if n > 0 { fail("only one table is supported"); } return; }
-    has_table = true;
+    table_count += 1;
+    if table_count > 1 { if n > 0 { fail("only one table is supported"); } return; }
     table.resize(n, 0);
 }
 fn type_list() -> i64, i64 {
@@ -237,7 +237,7 @@ fn read_module() {
             } else if id == 7 {
                 let na, nl = name(end);
                 let kind = byte(); let index = u();
-                let count = if kind == 0 { funcs.len } else if kind == 1 { if has_table { 1 } else { 0 } } else if kind == 2 { if has_memory { 1 } else { 0 } } else if kind == 3 { globals.len } else if kind == 4 { tags.len } else { 0 };
+                let count = if kind == 0 { funcs.len } else if kind == 1 { table_count } else if kind == 2 { if has_memory { 1 } else { 0 } } else if kind == 3 { globals.len } else if kind == 4 { tags.len } else { 0 };
                 if index >= count { fail("nothing to export at", p); }
                 for x in exports { if x.name_len == nl && src[x.name..x.name + nl] == src[na..na + nl] { fail("two exports have the same name at", p); } }
                 exports.push(Export { name: na, name_len: nl, kind: kind, index: index });
@@ -246,7 +246,7 @@ fn read_module() {
                 let flags = u();
                 let declared = (flags & 3) == 3;
                 if flags > 7 || (flags & 3) == 1 { fail("unsupported element segment"); }
-                if !declared && ((flags & 2) != 0 && u() != 0 || !has_table) { fail("there is no such table at", p); }
+                if !declared && ((flags & 2) != 0 && u() != 0 || table_count == 0) { fail("there is no such table at", p); }
                 let base = if declared { 0 } else { const_expr(I32) };
                 if (flags & 3) != 0 && byte() != (if flags > 3 { 0x70 } else { 0 }) { fail("unsupported element segment"); }
                 let n = u();
