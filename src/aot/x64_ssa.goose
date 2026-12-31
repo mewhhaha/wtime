@@ -109,6 +109,8 @@ struct SsaBlock {
     s1: i64 = -1,
     table: i64 = 0,        // the targets of SO_TABLE in table_pool, the default last
     table_len: i64 = 0,
+    table_checked: bool = false, // dominating guards prove 0 <= cond < table_len - 1
+    table_zero: bool = false,    // cond is known to be zero-extended in [0, 2^31)
     h: i64 = 0,
     moved: i64 = 0,
     out: i64 = 0,          // height after the terminator took its operand
@@ -282,6 +284,8 @@ root struct Ssa {
     ra_moves: SsaMove[>..] = [],
     ra_edges: SsaMove[>..] = [],  // pos is the block * 2, + 1 for its end
     ra_stored: bool[>..] = [],    // values that go to their slot when they are made
+    ra_enter_vals: i64[>..] = [], // entry-block values stored once at ssa_enter
+    ra_enter_regs: i64[>..] = [],
     ra_slotted: bool[>..] = [],   // values that have a slot
     ra_out_cost: f64[>..] = [],
     ra_home: i64[>..] = [],       // offset of the slot, set after allocation
@@ -1737,6 +1741,13 @@ recursive fn ssa_binary(s: Ssa&, o: u16, x: i64, y: i64) -> i64 {
     if w32 { a = ssa_low(s, a); b = ssa_low(s, b); }
     let base: u16 = if w32 { 0x6A } else { 0x7C };
     let k = op - base;
+    if k >= 10 && k <= 14 {
+        let smask: u64 = if w32 { 31 } else { 63 };
+        let and_op: u16 = if w32 { 0x71 } else { 0x83 };
+        while s.values[b].op == and_op && ssa_is_const(s, s.values[b].b) && (s.values[s.values[b].b].imm & smask) == smask {
+            b = s.values[b].a;
+        }
+    }
     if ssa_is_const(s, a) && ssa_is_const(s, b) {
         let ok, r = ssa_fold(op, s.values[a].imm, s.values[b].imm);
         if ok { return ssa_const(s, r); }
@@ -1760,6 +1771,28 @@ recursive fn ssa_binary(s: Ssa&, o: u16, x: i64, y: i64) -> i64 {
         }
         if k == 7 && !w32 && c == 0xFFFFFFFF { return ssa_wrap(s, a); }
         if k == 7 && w32 && c == 0xFFFFFFFF { return ssa_same_width(s, a, w32); }
+        if k == 7 {
+            let av = s.values[a];
+            if (av.op == 0x2D || av.op == 0x31) && (c & 0xFF) == 0xFF { return ssa_same_width(s, a, w32); }
+            if (av.op == 0x2F || av.op == 0x33) && (c & 0xFFFF) == 0xFFFF { return ssa_same_width(s, a, w32); }
+            if ssa_compares(av.op) && (c & 1) == 1 { return ssa_same_width(s, a, w32); }
+            if av.op == 0x76 && ssa_is_const(s, av.b) {
+                let sh = (s.values[av.b].imm & 31) as u32;
+                if sh > 0 {
+                    let rem = ((1 as u64) << (32 - sh)) - 1;
+                    if (c & rem) == rem { return ssa_same_width(s, a, w32); }
+                }
+            } else if av.op == 0x88 && ssa_is_const(s, av.b) {
+                let sh = (s.values[av.b].imm & 63) as u32;
+                if sh > 0 {
+                    let rem = (~(0 as u64)) >> sh;
+                    if (c & rem) == rem { return ssa_same_width(s, a, w32); }
+                }
+            } else if w32 && av.op == 0x83 && ssa_is_const(s, av.b) {
+                let prev_m = s.values[av.b].imm & 0xFFFFFFFF;
+                if (prev_m & ~c) == 0 { return ssa_wrap(s, a); }
+            }
+        }
         let v = s.values[a];
         if (k == 0 || k == 7 || k == 8 || k == 9) && v.op == op && ssa_is_const(s, v.b) {
             let _, r = ssa_fold(op, s.values[v.b].imm, c);
@@ -2711,6 +2744,52 @@ fn ssa_fill(s: Ssa&, m: const wdec::Module&, params: i64) {
                     s.blocks[b].term = SO_JUMP;
                     if s.values[c].imm & 0xFFFFFFFF == 0 { s.blocks[b].s0 = s.blocks[b].s1; }
                     s.blocks[b].s1 = -1;
+                }
+            } else {
+                let n = s.blocks[b].table_len - 1;
+                if n > 0 {
+                    s.tries = SSA_BOUND_STEPS;
+                    var y = ssa_known(s, b, c, 4);
+                    if y.lo >= 0 && y.hi < n {
+                        s.blocks[b].table_checked = true;
+                        s.blocks[b].table_zero = true;
+                    } else if s.values[c].op == 0xA7 {
+                        let inner = s.values[c].a;
+                        s.tries = SSA_BOUND_STEPS;
+                        y = ssa_known(s, b, inner, 4);
+                        if y.lo >= 0 && y.hi < n {
+                            s.blocks[b].table_checked = true;
+                            s.blocks[b].table_zero = true;
+                            c = inner;
+                        }
+                    } else if s.values[c].op == 0x6A && ssa_is_const(s, s.values[c].b) {
+                        let ca = s.values[c].a;
+                        let ck = s.values[s.values[c].b].imm & 0xFFFFFFFF;
+                        var at = s.blocks[b].gate;
+                        for _ in 0..4 {
+                            if at == 0 { break; }
+                            let p = s.blocks[at].idom;
+                            if s.blocks[p].term == SO_BRANCH {
+                                let gw = s.values[s.blocks[p].cond];
+                                if gw.op >= 0x51 && gw.op <= 0x5A && ssa_is_const(s, gw.b) {
+                                    let cand = gw.a as i64;
+                                    let cv = s.values[cand];
+                                    if cv.op == 0x7C && ssa_is_const(s, cv.b) && (s.values[cv.b].imm & 0xFFFFFFFF) == ck
+                                        && (cv.a == ca || ssa_low(s, cv.a) == ca) {
+                                        s.tries = SSA_BOUND_STEPS;
+                                        y = ssa_known(s, b, cand, 4);
+                                        if y.lo >= 0 && y.hi < n {
+                                            s.blocks[b].table_checked = true;
+                                            s.blocks[b].table_zero = true;
+                                            c = cand;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            at = s.blocks[p].gate;
+                        }
+                    }
                 }
             }
             s.blocks[b].cond = c;

@@ -896,6 +896,11 @@ fn ssa_enter(s: const Ssa&, a: X64Asm&) {
         x64_alu_rm(a, true, 0x3B, RSP, R15, XL_FLOOR);
         x64_jcc(a, CC_B, s.stack_trap);
     }
+    for k in 0..s.ra_enter_vals.len {
+        let v = s.ra_enter_vals[k];
+        let r = s.ra_enter_regs[k] as! u8;
+        x64_mov_mr(a, true, RSP, s.ra_home[v] as! i32, r);
+    }
     a.last_push_end = -1;
 }
 
@@ -967,7 +972,7 @@ fn ssa_edge_moves(s: Ssa&, a: X64Asm&, order: const i64[:], place: i64, fwd_slot
 
 // Stores values made at pos, or at the start of a block, that keep a copy in their slot.
 fn ssa_keep(s: Ssa&, a: X64Asm&, v: i64, pos: i64, fwd_slot: i32[16]&, fwd_zero: bool[16]&) {
-    if !s.ra_stored[v] { return; }
+    if !s.ra_stored[v] || s.bare { return; }
     let l = ssa_loc(s, v, pos);
     if ssa_is_memory(l) { return; }
     ssa_move_fwd(s, a, SsaMove { from: l, to: LOC_SLOT + v, value: v, result: v, .. }, fwd_slot, fwd_zero);
@@ -1000,6 +1005,57 @@ fn ssa_emit(s: Ssa&, a: X64Asm&, m: const wdec::Module&, params: i64, traps: X64
         for c in s.ra_code { if c.op == SO_CALL { s.ra_checked = true; break; } }
     }
     ssa_find_bare(s, layout);
+    s.ra_enter_vals.clear();
+    s.ra_enter_regs.clear();
+    if s.blocks[layout[0]].bare && s.ra_frame > 0 {
+        var bare_edge_writes: u32 = 0;
+        for x in s.ra_edges {
+            if (x.pos & 1) == 1 && s.blocks[x.pos >> 1].bare && x.to >= 0 && x.to < 16 {
+                bare_edge_writes |= (1 as u32) << (x.to as! u32);
+            }
+        }
+        for v in 0..s.values.len {
+            if s.values[v].bb != 0 || s.ra_stored[v] || !s.ra_slotted[v] || s.values[v].op == SO_MOVI || s.values[v].ty != ST_INT { continue; }
+            if s.ra_out_cost[v] <= s.ra_frame_freq * 1.5 { continue; }
+            let i0 = s.ra_first[v];
+            if i0 < 0 { continue; }
+            let r = s.ra_intervals[i0].reg;
+            if r < 0 || r >= 16 || (bare_edge_writes >> (r as! u32)) & 1 != 0 { continue; }
+            var ok = true;
+            var iv = s.ra_intervals[i0].next;
+            while iv >= 0 && ok {
+                let x = s.ra_intervals[iv];
+                if x.reg != r {
+                    var sp = x.span;
+                    while sp >= 0 {
+                        let lo_b = ssa_block_at(s, s.ra_spans[sp].lo);
+                        let hi_b = ssa_block_at(s, s.ra_spans[sp].hi - 1);
+                        if s.blocks[lo_b].bare || s.blocks[hi_b].bare { ok = false; break; }
+                        sp = s.ra_spans[sp].next;
+                    }
+                }
+                iv = x.next;
+            }
+            if ok {
+                // Also verify no bare->framed edge enters a block where v was already dead and r was reused by another value.
+                for b in layout {
+                    if !s.blocks[b].bare { continue; }
+                    for k in 0..ssa_succ_count(s, b) {
+                        let t = ssa_target(s, ssa_succ(s, b, k));
+                        if t >= 0 && !s.blocks[t].bare {
+                            if ssa_loc(s, v, s.blocks[b].to - 1) != r { ok = false; break; }
+                        }
+                    }
+                    if !ok { break; }
+                }
+            }
+            if ok {
+                s.ra_stored[v] = true;
+                s.ra_enter_vals.push(v);
+                s.ra_enter_regs.push(r as i64);
+            }
+        }
+    }
     ssa_chain(s, layout);
     for b in layout { if s.blocks[b].entry >= 0 { s.blocks[b].entry = x64_new_label(a); } }
     if !s.blocks[layout[0]].bare { ssa_enter(s, a); }
@@ -1152,9 +1208,11 @@ fn ssa_emit(s: Ssa&, a: X64Asm&, m: const wdec::Module&, params: i64, traps: X64
                     x64_emit_br_table_pic(a, targets[..n], def_lbl, false, false, false, s.values[here.cond].zero);
                 } else {
                     let tbl_lbl = x64_new_label(a);
-                    x64_cmp_ri(a, false, RAX, n as! i32);
-                    x64_jcc(a, CC_AE, def_lbl);
-                    if !s.values[here.cond].zero { x64_mov_rr(a, false, RAX, RAX); }
+                    if !here.table_checked {
+                        x64_cmp_ri(a, false, RAX, n as! i32);
+                        x64_jcc(a, CC_AE, def_lbl);
+                    }
+                    if !s.values[here.cond].zero && !here.table_zero { x64_mov_rr(a, false, RAX, RAX); }
                     x64_lea_rip(a, RCX, 0, tbl_lbl);
                     // lea rcx, [rcx + rax*4]; movsxd rdx, dword [rcx]; add rcx, rdx; jmp rcx
                     a.code.append([0x48, 0x8D, 0x0C, 0x81, 0x48, 0x63, 0x11]);
@@ -1631,8 +1689,38 @@ fn ssa_bodies(a: X64Asm&, m: const wdec::Module&, skip: const bool[:], leave: co
     ssa_postorder(m, skip, leave, canon, post);
     done.resize(m.bodies.len, false);
     if x64_counts.len > 0 {
-        // Pack hottest functions contiguously at the front of .text for L1 iTLB, L2i, and startup page-fault locality,
-        // ordering callees before callers within each hotness band so interprocedural clobber summaries fire.
+        // Compile in full postorder first so interprocedural call_clobbers and call_xmm
+        // summaries fire across hotness bands, then pack functions in hotness order for
+        // L1 iTLB, L2i, and startup page-fault locality.
+        let base_code = a.code.len;
+        let base_fixup = a.fixups.len;
+        var f_cs: i64[>..] = []; f_cs.resize(m.bodies.len, -1);
+        var f_ce: i64[>..] = []; f_ce.resize(m.bodies.len, -1);
+        var f_fs: i64[>..] = []; f_fs.resize(m.bodies.len, -1);
+        var f_fe: i64[>..] = []; f_fe.resize(m.bodies.len, -1);
+        var f_ls: i64[>..] = []; f_ls.resize(m.bodies.len, -1);
+        var f_le: i64[>..] = []; f_le.resize(m.bodies.len, -1);
+        for bi in post {
+            let fs = a.fixups.len;
+            let ls = a.labels.len;
+            done[bi] = ssa_compile(s, a, m, bi, traps, func_lbls, stubs);
+            if done[bi] {
+                let f = imp + bi;
+                f_cs[bi] = a.labels[s.labels[f]];
+                f_ce[bi] = a.code.len;
+                f_fs[bi] = fs;
+                f_fe[bi] = a.fixups.len;
+                f_ls[bi] = ls;
+                f_le[bi] = a.labels.len;
+                if alias_head.len > 0 {
+                    for k in alias_head[bi]..alias_head[bi + 1] {
+                        let af = imp + alias_list[k];
+                        s.call_clobbers[af] = s.call_clobbers[f];
+                        s.call_xmm[af] = s.call_xmm[f];
+                    }
+                }
+            }
+        }
         var rank: i64[>..] = [];
         rank.resize(m.bodies.len, m.bodies.len);
         for bi, idx in post { rank[bi] = idx; }
@@ -1643,18 +1731,40 @@ fn ssa_bodies(a: X64Asm&, m: const wdec::Module&, skip: const bool[:], leave: co
             order.push(((255 - lv) << 40) | (rank[bi] << 20) | bi);
         }
         sort(order[..]);
+        var new_code: u8[>..] = [];
+        var new_fixups: X64Fixup[>..] = [];
         for entry in order {
             let bi = entry & 0xFFFFF;
-            done[bi] = ssa_compile(s, a, m, bi, traps, func_lbls, stubs);
-            if done[bi] && alias_head.len > 0 {
-                let f = imp + bi;
-                for k in alias_head[bi]..alias_head[bi + 1] {
-                    let af = imp + alias_list[k];
-                    s.call_clobbers[af] = s.call_clobbers[f];
-                    s.call_xmm[af] = s.call_xmm[f];
-                }
+            if !done[bi] { continue; }
+            if !a.baseline && !a.small {
+                let rem = -(base_code + new_code.len) & 31;
+                var left = rem;
+                while left >= 8 { new_code.append("\x0f\x1f\x84\x00\x00\x00\x00\x00"); left -= 8; }
+                while left > 0 { new_code.push(0x90); left -= 1; }
+            }
+            let new_pos = base_code + new_code.len;
+            let cs = f_cs[bi];
+            let ce = f_ce[bi];
+            let delta = new_pos - cs;
+            new_code.append(a.code[cs..ce]);
+            for fi in f_fs[bi]..f_fe[bi] {
+                var fx = a.fixups[fi];
+                if fx.kind != 5 { fx.pos += delta; }
+                new_fixups.push(fx);
+            }
+            a.labels[s.labels[imp + bi]] += delta;
+            for l in f_ls[bi]..f_le[bi] {
+                let lp = a.labels[l];
+                if lp >= cs && lp <= ce { a.labels[l] = lp + delta; }
             }
         }
+        a.code.resize(base_code, 0);
+        a.code.append(new_code);
+        a.fixups.resize(base_fixup, X64Fixup {});
+        a.fixups.append(new_fixups);
+        a.last_push_end = -1;
+        a.last_label_end = -1;
+        a.vec.end = -1;
     } else {
         for bi in post {
             done[bi] = ssa_compile(s, a, m, bi, traps, func_lbls, stubs);

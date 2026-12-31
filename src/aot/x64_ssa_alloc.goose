@@ -1782,6 +1782,31 @@ fn ssa_allocate(s: Ssa&) {
             i = x.next;
         }
     }
+    // Coalesce zero-instruction spill/XMM stubs when the adjacent intervals use the same register.
+    for v in 0..s.ra_first.len {
+        var prev = s.ra_first[v];
+        if prev < 0 || s.values[v].op == SO_MOVI { continue; }
+        while prev >= 0 {
+            let cur = s.ra_intervals[prev].next;
+            if cur < 0 { break; }
+            let nxt = s.ra_intervals[cur].next;
+            let px = s.ra_intervals[prev];
+            let cx = s.ra_intervals[cur];
+            if nxt >= 0 && px.reg >= 0 && px.reg < 16 && cx.point < 0 && cx.reg != px.reg
+                && px.end == cx.start && cx.end == s.ra_intervals[nxt].start
+                && s.ra_intervals[nxt].reg == px.reg && (cx.start & 3) == 0 && cx.end == cx.start + 1 {
+                var free_r = true;
+                for other in s.ra_intervals {
+                    if other.reg == px.reg && other.value != cx.value && other.start < cx.end && other.end > cx.start {
+                        free_r = false;
+                        break;
+                    }
+                }
+                if free_r { s.ra_intervals[cur].reg = px.reg; }
+            }
+            prev = cur;
+        }
+    }
 }
 
 fn ssa_assign(s: Ssa&, i: i64, r: i64, free: i64) {
