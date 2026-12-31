@@ -4130,6 +4130,55 @@ def run_library(so: Path, values) -> list[int]:
     return answers
 
 
+def check_inline_wide_multivalue(aot: str, conf: str, tmp: Path) -> None:
+    """Inlining handles multi-value callees with 6..16 results, including wrapped early returns."""
+    wat = """(module
+      (memory 1)
+      (func $load8 (param $p i32) (result i32 i32 i32 i32 i32 i32 i32 i32)
+        (if (i32.eqz (local.get $p))
+          (then (return (i32.const 1) (i32.const 2) (i32.const 3) (i32.const 4)
+                        (i32.const 5) (i32.const 6) (i32.const 7) (i32.const 8))))
+        (i32.load offset=0 (local.get $p))
+        (i32.load offset=4 (local.get $p))
+        (i32.load offset=8 (local.get $p))
+        (i32.load offset=12 (local.get $p))
+        (i32.load offset=16 (local.get $p))
+        (i32.load offset=20 (local.get $p))
+        (i32.load offset=24 (local.get $p))
+        (i32.load offset=28 (local.get $p)))
+      (func (export "run") (param $x i32) (result i32)
+        (local $r0 i32) (local $r1 i32) (local $r2 i32) (local $r3 i32)
+        (local $r4 i32) (local $r5 i32) (local $r6 i32) (local $r7 i32)
+        (i32.store offset=32 (i32.const 0) (i32.add (local.get $x) (i32.const 10)))
+        (i32.store offset=36 (i32.const 0) (i32.add (local.get $x) (i32.const 20)))
+        (i32.store offset=40 (i32.const 0) (i32.add (local.get $x) (i32.const 30)))
+        (i32.store offset=44 (i32.const 0) (i32.add (local.get $x) (i32.const 40)))
+        (i32.store offset=48 (i32.const 0) (i32.add (local.get $x) (i32.const 50)))
+        (i32.store offset=52 (i32.const 0) (i32.add (local.get $x) (i32.const 60)))
+        (i32.store offset=56 (i32.const 0) (i32.add (local.get $x) (i32.const 70)))
+        (i32.store offset=60 (i32.const 0) (i32.add (local.get $x) (i32.const 80)))
+        (call $load8 (select (i32.const 0) (i32.const 32) (i32.eqz (local.get $x))))
+        (local.set $r7) (local.set $r6) (local.set $r5) (local.set $r4)
+        (local.set $r3) (local.set $r2) (local.set $r1) (local.set $r0)
+        (i32.add (local.get $r0) (local.get $r7)))
+      (func (export "pad") (result i32) (i32.const 0)))"""
+    wasm = encode(conf, tmp, "inline-wide-multivalue", wat)
+    counts = tmp / "inline-wide-multivalue.counts"
+    so_prof = tmp / "inline-wide-multivalue-prof.so"
+    run([aot, str(wasm), "--backend", "x64", "--cdylib", "--guard-pages", "--whole-program", "--count-blocks", str(counts), "-o", str(so_prof)])
+    assert run_library(so_prof, (0, 5, 100)) == [9, 100, 290], "prof"
+    for tag, flags in (("pgo", ["--guard-pages", "--whole-program", "--block-counts", str(counts)]), ("plain", ["--guard-pages"])):
+        so = tmp / f"inline-wide-multivalue-{tag}.so"
+        run([aot, str(wasm), "--backend", "x64", "--cdylib", *flags, "--function-map", "-o", str(so)])
+        assert run_library(so, (0, 5, 100)) == [9, 100, 290], tag
+        if tag == "pgo":
+            mp = sorted((int(p[0], 16), int(p[1])) for line in Path(f"{so}.map").read_text().splitlines() for p in [line.split()] if len(p) == 2)
+            by_fi = {fi: (off, mp[i + 1][0] if i + 1 < len(mp) else off + 0x200) for i, (off, fi) in enumerate(mp)}
+            s, e = by_fi[1]
+            asm = run(["objdump", "-d", f"--start-address={hex(s)}", f"--stop-address={hex(e)}", str(so)]).stdout
+            assert "\tcall " not in asm, f"$load8 should inline into $run:\n{asm}"
+
+
 def main() -> int:
     build_dir = ROOT / "build"
     if len(sys.argv) > 1:
@@ -4156,6 +4205,7 @@ def main() -> int:
         check_many_locals(aot, conf, tmp)
         check_sums_of_results(aot, conf, tmp)
         check_stack_params(aot, conf, tmp)
+        check_inline_wide_multivalue(aot, conf, tmp)
         check_vector_args(aot, conf, tmp)
         check_float_select(aot, conf, tmp)
         check_loop_pins(aot, conf, tmp)
