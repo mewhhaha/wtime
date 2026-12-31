@@ -1035,7 +1035,7 @@ fn ssa_lower(s: Ssa&, m: const wdec::Module&, params: i64, isa: i32) {
                 let p = ssa_reg(s, b, x.a);
                 s.values[v].a = p as! i32;
                 let u = ssa_begin(s);
-                ssa_emit_use(s, p, USE_ANY);
+                ssa_emit_use(s, p, if s.six_abi || s.wide_abi { USE_REG } else { USE_ANY });
                 ssa_finish(s, b, op, v, u);
                 continue;
             }

@@ -939,7 +939,7 @@ fn ssa_thread(s: Ssa&, m: const wdec::Module&) {
         }
     }
     // Merge single-predecessor fallthrough blocks left after jump threading (restores true PGO counts & compare-branch folding).
-    ssa_order(s);
+    ssa_order(s, false);
     var pcnt: i32[>..] = [];
     pcnt.resize(s.blocks.len, 0);
     for b in s.order {
@@ -967,7 +967,7 @@ fn ssa_thread(s: Ssa&, m: const wdec::Module&) {
 
 // Splits small SO_RET blocks reached by both call-free and post-call paths so bare fast paths can return without building a frame.
 fn ssa_split_rets(s: Ssa&, m: const wdec::Module&) {
-    ssa_order(s);
+    ssa_order(s, false);
     let nb = s.blocks.len;
     var framed: bool[>..] = [];
     framed.resize(nb, false);
@@ -1069,13 +1069,13 @@ fn ssa_set_succ(s: Ssa&, b: i64, k: i64, t: i64) {
 }
 
 // Finds the blocks that can be reached, in reverse postorder.
-fn ssa_order(s: Ssa&) {
+fn ssa_order(s: Ssa&, collapse: bool = true) {
     s.order.clear();
     s.work.clear();
     for b in 0..s.blocks.len {
         s.blocks[b].rpo = -1;
         s.blocks[b].preds = 0;
-        if s.blocks[b].term != SO_TABLE { continue; }
+        if !collapse || s.blocks[b].term != SO_TABLE { continue; }
         let t = ssa_succ(s, b, 0);
         var only = true;
         for k in 1..s.blocks[b].table_len { if ssa_succ(s, b, k) != t { only = false; break; } }

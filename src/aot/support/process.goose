@@ -131,7 +131,7 @@ export fn gs_os_read_line(control: i64) -> i32 {
 // more than the copy. On x64 it shares one 64 KiB page with that stack, and
 // the output helpers of the trusted tools need about 42 KiB of it.
 // Reading a small file uses it too, for the same reason.
-var input_chunk: u8[32768] = [0; 32768];
+var input_chunk: u8[8192] = [0; 8192];
 
 export fn gs_os_read_stdin_max(control: i64, maximum: i64) -> i32 {
     var total: i64 = 0;

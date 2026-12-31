@@ -1146,9 +1146,14 @@ fn ssa_emit(s: Ssa&, a: X64Asm&, m: const wdec::Module&, params: i64, traps: X64
                 }
             } else if c.op == SO_CHECK {
                 let l = ssa_loc(s, s.values[v].a, pos);
-                if ssa_is_gpr(l) { x64_cmp_rr(a, true, l as! u8, R13); }
-                else if ssa_is_memory(l) { x64_alu_rm(a, true, 0x39, R13, RSP, ssa_offset(s, l)); }
-                else { s.failed = true; }
+                if a.free_r13_r14 || a.free_r13 {
+                    if ssa_is_gpr(l) { x64_alu_rm(a, true, 0x3B, l as! u8, R15, a.mem0_len_slot); }
+                    else { s.failed = true; }
+                } else {
+                    if ssa_is_gpr(l) { x64_cmp_rr(a, true, l as! u8, R13); }
+                    else if ssa_is_memory(l) { x64_alu_rm(a, true, 0x39, R13, RSP, ssa_offset(s, l)); }
+                    else { s.failed = true; }
+                }
                 x64_jcc(a, CC_AE, traps.bounds);
             } else if c.op == SO_COPY { ssa_emit_copy(s, a, v, pos); }
             else if c.op == SO_CLEAR { ssa_emit_clear(s, a, v, pos); }

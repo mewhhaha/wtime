@@ -215,7 +215,7 @@ fn process_append(a: X64Asm&, reserve: i64, wide: bool, fail: i64, external: boo
 
 // Reserves size bytes in a region-backed guest u8[>..] control via goose.reserve and returns the native destination address, or 0 if unsupported.
 fn process_reserve_guest(a: X64Asm&, reserve: i64, wide: bool, fail: i64, guest_free_r13: bool = false) {
-    if reserve < 0 || !wide {
+    if reserve < 0 || !wide || a.platform_call >= 0 || a.windows_abi {
         x64_xor_rr(a, false, RAX, RAX);
         host_return(a, 2, true);
         return;
