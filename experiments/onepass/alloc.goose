@@ -226,7 +226,7 @@ fn lifetimes() {
                 let v: i64 = args[(b.e0 as i64) + k];
                 use_here(v);
                 let loc = flat_loc(k, is_float(v), s, ni, nf, INCOMING);
-                if hint[v] == NOWHERE { want(v, loc); }
+                if hint[v] == NOWHERE && loc < 32 { hint[v] = (-2 - loc) as! i32; }
             }
         }
         while i > first {

@@ -85,6 +85,7 @@ fn store_loc(loc: i64, r: i64) {
 // Where a value is for the instruction that is being written.
 var now: i64 = 0;
 fn where(v: i64) -> i64 {
+    if early && ins[v].op == PARAM { return param_loc[ins[v].imm]; }
     let h: i64 = home[v];
     if h < 32 && now <= until[v] { return h; }
     let c: i64 = copy_of[v];
@@ -1084,12 +1085,34 @@ fn emit_value(v: i64) {
     else { fail("no code for", op); }
 }
 
+// Returns what a block returns, on the path of one of the jumps to it.
+fn ret(b: i64, idx: i64) {
+    let x .= blocks[b];
+    var s: i64 = 0; var ni: i64 = 0; var nf: i64 = 0;
+    for k in x.e1 {
+        var v: i64 = args[(x.e0 as i64) + k];
+        let float = is_float(v);
+        if idx >= 0 && ins[v].op == PHI && ins[v].bb == b { v = phi_ops[ins[v].imm + idx]; }
+        add_move(flat_loc(k, float, s, ni, nf, INCOMING), v);
+    }
+    do_moves();
+    epilogue();
+}
 fn epilogue() {
+    if early { e(0xc3, 1); return; }
     if frame > 0 { alu_ri(1, 0, RSP, frame); }
     for r in [14, 13, 12, 5, 3] { if ((used_regs >> r) & 1) != 0 { pop_r(r); } }
     e(0xc3, 1);
 }
+// A block that only returns. Jumps to it return themselves where they can.
+fn is_ret(b: i64) -> bool { return blocks[b].term == RET && block_len[b] == 0 && blocks[b].preds > 1; }
 fn go(id: i64, next: i64) {
+    let to: i64 = edges[id].to;
+    if is_ret(to) {
+        returned[to] += 1;
+        ret(to, edges[id].idx);
+        return;
+    }
     edge_moves(id);
     if edges[id].to != next { jmp(edges[id].to); }
 }
@@ -1098,6 +1121,16 @@ fn emit_end(b: i64, next: i64) {
     if x.term == JMP { go(x.e0, next); }
     else if x.term == BR {
         let t: i64 = x.e0; let f: i64 = x.e1;
+        if bare[b] != 0 {
+            // One side leaves the function, the other one goes on.
+            let out_first = bare_exit(t);
+            let out_edge = if out_first { t } else { f }; let on = if out_first { f } else { t };
+            if is_ret(edges[out_edge].to) { jump_if(x.cond, !out_first, 0); go(out_edge, -1); land_ends(0, ends.len); }
+            else { jump_if(x.cond, out_first, edges[out_edge].to); }
+            if bare[edges[on].to] == 0 { prologue(block_end[b]); }
+            go(on, next);
+            return;
+        }
         let mt = edge_has_moves(t); let mf = edge_has_moves(f);
         if !mt && edges[t].to != next || !mt && mf { jump_if(x.cond, true, edges[t].to); go(f, next); return; }
         if !mf { jump_if(x.cond, false, edges[f].to); go(t, next); return; }
@@ -1133,13 +1166,7 @@ fn emit_end(b: i64, next: i64) {
         }
     }
     else if x.term == RET {
-        var s: i64 = 0; var ni: i64 = 0; var nf: i64 = 0;
-        for k in x.e1 {
-            let v: i64 = args[(x.e0 as i64) + k];
-            add_move(flat_loc(k, is_float(v), s, ni, nf, INCOMING), v);
-        }
-        do_moves();
-        epilogue();
+        ret(b, -1);
     }
     else { e(0x0b0f, 2); }
 }
@@ -1172,6 +1199,8 @@ fn way(b: i64, e: i64, n: i64) {
     if ways_of[k] == 0 { ways_of[k] = id; } else { ways[ways_end[k]].next = id; }
     ways_end[k] = id;
 }
+// Blocks behind all others that aren't cold.
+fn apart(b: i64) -> bool { return bare[b] == 2 || is_ret(b); }
 fn layout() {
     let n = blocks.len;
     order.clear(); ways.clear(); ways.push(Way { from: 0, to: 0, next: 0 });
@@ -1210,13 +1239,13 @@ fn layout() {
             w = x.next;
             // From the end of a row to the start of another one.
             let from: i64 = x.from; let to: i64 = x.to; let head: i64 = row_end[from]; let tail: i64 = row_end[to];
-            if behind[from] != 0 || before[to] != 0 || head == to || blocks[to].cold || blocks[from].cold { continue; }
+            if behind[from] != 0 || before[to] != 0 || head == to || blocks[to].cold || blocks[from].cold || apart(to) { continue; }
             behind[from] = (to + 1) as! u32; before[to] = (from + 1) as! u32;
             row_end[head] = tail as! u32; row_end[tail] = head as! u32;
         }
     }
     for i in blocks.len { let b .= blocks[i];
-        if b.cold || row_end[i] == GONE { continue; }
+        if b.cold || row_end[i] == GONE || apart(i) { continue; }
         var on = i;
         while before[on] != 0 { on = before[on] as i64 - 1; }
         while true {
@@ -1225,14 +1254,55 @@ fn layout() {
             on = behind[on] as i64 - 1;
         }
     }
-    for i in blocks.len { let b .= blocks[i]; if b.cold { order.push(i as! u32); } }
+    for i in blocks.len { if !blocks[i].cold && apart(i) { order.push(i as! u32); } }
+    for i in blocks.len { if blocks[i].cold { order.push(i as! u32); } }
 }
 
-fn emit_function() {
-    jumps.clear(); tables.clear(); oob.clear(); pool.clear(); pool_uses.clear(); moves.clear();
-    block_at.clear(); block_at.resize(blocks.len, 0);
-    next_reload = 0;
-    pushes = 0;
+// The registers of the caller are saved behind the tests at the start of a
+// function that end it early. Until there parameters are where they arrive.
+var early = false;
+var bare: u8[>..] = []; // 1 for blocks before that, 2 for those that return
+var returned: u32[>..] = []; // jumps to a block that returned instead
+fn plain(b: i64) -> bool {
+    for k in block_len[b] {
+        let v: i64 = seq[block_seq[b] as i64 + k];
+        let op: i64 = ins[v].op;
+        if op == PARAM || op == CONST || home[v] == FOLDED { continue; }
+        if !((op >= 0x28 && op <= 0x3e) || (op >= 0x45 && op <= 0xc4 && !is_div(op)) || op == SELECT || op == GGET || op == GSET || op == BSWAP || op == LOW) { return false; }
+        if ins[v].ty == 0 || uses[v] == 0 { continue; }
+        let h: i64 = home[v];
+        if h < 0 || h >= 32 || saved[v] != 0 || ((CALLEE_SAVED >> h) & 1) != 0 { return false; }
+        for loc, i in param_loc {
+            let x: i64 = seq[i];
+            if last[x] > start[v] && (h == loc || h == home[x]) { return false; }
+        }
+    }
+    for c in copies[1..] { if c.at >= block_pos[b] && c.at <= block_end[b] { return false; } }
+    return true;
+}
+// Whether an edge leaves the function without a call.
+fn bare_exit(e: i64) -> bool {
+    let to: i64 = edges[e].to; let b .= blocks[to];
+    if is_ret(to) || (b.term == TRAP && block_len[to] == 0) { return true; }
+    return b.preds == 1 && (b.term == RET || (b.term == JMP && is_ret(edges[b.e0].to))) && plain(to);
+}
+fn find_early() {
+    bare.clear(); bare.resize(blocks.len, 0);
+    if (used_regs & CALLEE_SAVED) == 0 && out_words + slots.len == 0 { return; }
+    var b: i64 = 0;
+    while blocks[b].term == BR && blocks[b].loop_id == 0 && plain(b) {
+        let t: i64 = blocks[b].e0; let f: i64 = blocks[b].e1;
+        let first = bare_exit(t);
+        if first == bare_exit(f) { return; }
+        bare[b] = 1;
+        let out: i64 = edges[if first { t } else { f }].to;
+        if blocks[out].preds == 1 && blocks[out].term != TRAP { bare[out] = 2; }
+        b = edges[if first { f } else { t }].to;
+        if blocks[b].preds != 1 { return; }
+    }
+}
+fn prologue(from: i64) {
+    early = false; pushes = 0;
     for r in [3, 5, 12, 13, 14] { if ((used_regs >> r) & 1) != 0 { push_r(r); pushes += 1; } }
     frame = (out_words + slots.len) * 8;
     if frame > 4096 {
@@ -1242,16 +1312,29 @@ fn emit_function() {
     if frame > 0 { alu_ri(1, 5, RSP, frame); }
     for loc, i in param_loc {
         let v: i64 = seq[i];
-        if uses[v] > 0 && home[v] >= 0 && home[v] != (loc as! i32) { moves.push(Move { to: home[v] as! u32, from: loc as! i32, value: 0, done: false }); }
+        if uses[v] > 0 && last[v] >= from && home[v] >= 0 && home[v] != (loc as! i32) { moves.push(Move { to: home[v] as! u32, from: loc as! i32, value: 0, done: false }); }
     }
     do_moves();
     for i in param_loc.len {
         let v: i64 = seq[i];
-        if uses[v] > 0 && saved[v] != 0 && home[v] < 32 { store_loc(SLOT + saved[v] - 1, home[v]); }
+        if uses[v] > 0 && last[v] >= from && saved[v] != 0 && home[v] < 32 { store_loc(SLOT + saved[v] - 1, home[v]); }
     }
+}
+
+fn emit_function() {
+    jumps.clear(); tables.clear(); oob.clear(); pool.clear(); pool_uses.clear(); moves.clear();
+    block_at.clear(); block_at.resize(blocks.len, 0);
+    next_reload = 0;
+    returned.clear(); returned.resize(blocks.len, 0);
+    find_early();
+    early = bare[0] != 0;
+    if !early { prologue(0); }
     layout();
     for b, i in order {
         let next: i64 = if i + 1 < order.len { order[i + 1] } else { -1 };
+        if is_ret(b) && returned[b] == blocks[b].preds { continue; }
+        early = bare[b] != 0;
+        if early { frame = 0; pushes = 0; } else { frame = (out_words + slots.len) * 8; pushes = popcount((used_regs & CALLEE_SAVED) as! u64) as i64; }
         block_at[b] = at as! u32; fresh_at = -1; zero_at = -1;
         let first: i64 = block_seq[b];
         // Blocks move, and the list of reloads is in the order of the code.

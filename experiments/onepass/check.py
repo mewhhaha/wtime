@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Compares random programs built by onepass and by wtime-aot.
 
-check.py [--kind module|distant|checked|loops] [--first SEED] [--count N] [--functions N]
+check.py [--kind module|distant|checked|loops|leaves] [--first SEED] [--count N] [--functions N]
 Needs wat2wasm and wtime-aot in PATH, and build/onepass from build.sh.
 The programs come from scripts/check_x64_optimize.py. The checked ones trap,
 and run again after each trap from the next function on.
@@ -18,6 +18,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "../../scripts"))
 import check_x64_optimize as programs
 sys.path.insert(0, HERE)
+import leaves
 import loops
 
 
@@ -54,7 +55,7 @@ def compare(work, checked, functions):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--kind", choices=["module", "distant", "checked", "loops"], default="module")
+    parser.add_argument("--kind", choices=["module", "distant", "checked", "loops", "leaves"], default="module")
     parser.add_argument("--first", type=int, default=0)
     parser.add_argument("--count", type=int, default=50)
     parser.add_argument("--functions", type=int, default=6)
@@ -67,6 +68,8 @@ def main():
                 text = without_shuffles(programs.checked(rng, args.functions, seed % 3 != 0))
             elif args.kind == "loops":
                 text = loops.module(rng, args.functions)
+            elif args.kind == "leaves":
+                text = leaves.module(rng, args.functions)
             else:
                 text = programs.module(rng, args.functions)
                 if args.kind == "distant":
