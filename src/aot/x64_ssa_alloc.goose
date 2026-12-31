@@ -115,7 +115,7 @@ fn ssa_mark(s: Ssa&) {
         for i in s.blocks[b].lo..s.blocks[b].hi {
             let v = s.list[i];
             let op = s.values[v].op;
-            if op == SO_CALL || op == SO_CHECK || op == SO_COPY || op == SO_CLEAR || op == 0x24 || op == 0x40 || ssa_stores(op) || op == 0xFC0A || op == 0xFC0B
+            if op == SO_CALL || op == SO_CAS || op == SO_CHECK || op == SO_COPY || op == SO_CLEAR || op == 0x24 || op == 0x40 || ssa_stores(op) || op == 0xFC0A || op == 0xFC0B
                 || ssa_can_trap(op) || s.guarded && (ssa_loads(op) || ssa_lane_loads(op)) {
                 if !s.values[v].live { s.values[v].live = true; s.work.push(v); }
             }
@@ -137,9 +137,7 @@ fn ssa_mark(s: Ssa&) {
         s.work.pop();
         let x = s.values[v];
         if x.op == SO_PHI || x.op == SO_CALL {
-            let is_cas = x.op == SO_CALL && x.scale == 0 && (x.imm as i64) == s.cas_func;
             for k in 0..x.b {
-                if is_cas && k == 1 { continue; }
                 if x.op == SO_PHI {
                     let p = s.pred_pool[s.blocks[x.bb].pred + k];
                     if s.args[x.a + k] < 0 || !ssa_reaches(s, p, x.bb) { s.args[x.a + k] = -1; continue; }
@@ -747,28 +745,6 @@ fn ssa_lower_call(s: Ssa&, m: const wdec::Module&, b: i64, v: i64, i: i64) {
     let x = s.values[v];
     let table = x.scale == 1;
     let f = x.imm as i64;
-    if !table && f == s.cas_func {
-        let p = ssa_reg(s, b, s.args[x.a]);
-        let q = ssa_reg(s, b, s.args[x.a + 3]);
-        s.args[x.a] = p;
-        s.args[x.a + 3] = q;
-        let u = ssa_begin(s);
-        ssa_emit_use(s, s.args[x.a + 2], USE_ANY, 0);
-        ssa_emit_use(s, p, USE_REG, -1, true);
-        ssa_emit_use(s, q, USE_REG, -1, true);
-        let defs = s.ra_defs.len;
-        for j in i + 1..s.blocks[b].hi {
-            let r = s.list[j];
-            if s.values[r].op != SO_RESULT || s.values[r].a != v { break; }
-            if !s.values[r].live { continue; }
-            s.ra_at[r] = s.ra_code.len;
-            s.values[r].zero = true;
-            s.ra_defs.push(SsaDef { value: r as! i32, fixed: 0, .. });
-        }
-        s.ra_writes += 1;
-        s.ra_code.push(SsaInstr { op: SO_CAS, value: v as! i32, bb: b as! i32, uses: u as! i32, uses_len: (s.ra_uses.len - u) as! i32, defs: defs as! i32, defs_len: (s.ra_defs.len - defs) as! i32, clobber: 1, xmm: false });
-        return;
-    }
     let ty = ssa_callee_type(m, x);
     let fast = table || s.labels[f] >= 0;
     let u = ssa_begin(s);
@@ -1028,6 +1004,19 @@ fn ssa_lower(s: Ssa&, m: const wdec::Module&, params: i64, isa: i32) {
                 if p >= 0 { ssa_emit_use(s, p, USE_REG); }
                 if !ssa_is_const(s, q) { ssa_emit_use(s, q, USE_REG); }
                 ssa_finish(s, b, op, v, u);
+                s.ra_writes += 1;
+                continue;
+            }
+            if op == SO_CAS {
+                let idx = if x.a >= 0 { ssa_reg(s, b, x.a) } else { -1 };
+                let q = ssa_reg(s, b, x.c);
+                s.values[v].a = idx as! i32;
+                s.values[v].c = q as! i32;
+                let u = ssa_begin(s);
+                ssa_emit_use(s, x.b, USE_ANY, 0);
+                if idx >= 0 { ssa_emit_use(s, idx, USE_REG, -1, true); }
+                ssa_emit_use(s, q, USE_REG, -1, true);
+                ssa_finish(s, b, SO_CAS, v, u, 1, false, 0);
                 s.ra_writes += 1;
                 continue;
             }

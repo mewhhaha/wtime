@@ -1057,12 +1057,9 @@ fn ssa_emit(s: Ssa&, a: X64Asm&, m: const wdec::Module&, params: i64, traps: X64
             }
             else if c.op == SO_CAS {
                 let x = s.values[v];
-                let p = ssa_index(s, s.args[x.a], pos + 1) as! u8;
-                let q = ssa_index(s, s.args[x.a + 3], pos + 1) as! u8;
-                a.code.push(0xF0);
-                x64_rex(a, false, q, p, R12);
-                a.code.append([0x0F, 0xB1]);
-                x64_modrm_sib_disp(a, q, R12, p, 0, 0);
+                let idx = ssa_index(s, x.a, pos + 1);
+                let q = ssa_index(s, x.c, pos + 1) as! u8;
+                ssa_mem(s, a, false, 0xF0, true, 0xB1, q, idx, x.scale, x.imm as! i64);
             }
             else if c.op == SO_CALL && s.values[v].scale == 1 {
                 // The entries of a table come after the lengths of all tables.
