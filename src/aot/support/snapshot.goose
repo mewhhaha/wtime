@@ -535,6 +535,7 @@ let LANE_TABLE: i64 = 1 << 20;
 let MAX_LANES: i64 = 32;
 let HUGE_PAGE: i64 = 1 << 21;
 let LANES_FD: i64 = 100; // where the fork table has the descriptor of the shared memory
+let SHMEM_THP: i64 = 101; // 0 = unknown, 1 = native shmem THP (advise/always), 2 = needs MADV_COLLAPSE (never)
 
 fn region_word(region: i64, word: i64) -> i64 { return buffer_get(store_address(guest_region_meta()) + region * 32 + word * 8); }
 
@@ -572,7 +573,7 @@ fn lane_end(region: i64, lane: i64) -> i64 {
     return lane_table() + 8 + (guest_region_count() * 2 + region * lane_count() + lane) * 8;
 }
 
-fn lane_size(region: i64) -> i64 { return (lane_middle(region) - LANE_TABLE) / lane_count() & -PAGE; }
+fn lane_size(region: i64) -> i64 { return (lane_middle(region) - LANE_TABLE) / lane_count() & -HUGE_PAGE; }
 
 fn lane_start(region: i64, lane: i64) -> i64 { return region_word(region, 2) + lane_middle(region) + lane * lane_size(region); }
 
@@ -584,6 +585,29 @@ fn lane_memory(size: i64) -> i64 {
     if fd < 0 || sys_truncate(fd, size) == 0 { return fd; }
     let _ = sys_close(fd);
     return -1;
+}
+
+fn detect_shmem_thp() -> i64 {
+    let fd = open_system("/sys/kernel/mm/transparent_hugepage/shmem_enabled", 0);
+    if fd < 0 { return 0; }
+    var text: u8[128] = [0; 128];
+    let n = sys_read(fd, text);
+    let _ = sys_close(fd);
+    if n <= 0 { return 0; }
+    // Format: "always within_size advise [never] deny force"
+    var i: i64 = 0;
+    while i + 2 < n {
+        if text[i] == '[' {
+            let c = text[i + 1];
+            // 'a' = always/advise, 'w' = within_size, 'f' = force -> native shmem THP
+            if c == 'a' || c == 'w' || c == 'f' { return 1; }
+            // 'n' = never, 'd' = deny -> needs MADV_COLLAPSE
+            if c == 'n' || c == 'd' { return 2; }
+            return 0;
+        }
+        i += 1;
+    }
+    return 0;
 }
 
 // Prepares lanes for children that are made later. Returns 0 if the program has
@@ -640,16 +664,18 @@ export fn wt_lanes_open(count: i64) -> i32 {
         var half = region_half();
         let header = buffer_get(headers + i * 8);
         if header != 0 { half = lane_middle_for((region_word(i, 0) - region_word(i, 2)) / buffer_get(store_address(header + 8))); }
+        let middle = (region_word(i, 2) + half) & -HUGE_PAGE;
+        half = middle - region_word(i, 2);
         buffer_set(middles + i * 8, half);
-        let middle = region_word(i, 2) + half;
         buffer_set(entries + i * 32 + 8, middle);
-        let shared = if i == regions - 1 { region_half() * 2 - half } else { half }; // with the table
+        let shared = if i == regions - 1 { region_word(i, 2) + region_half() * 2 - middle } else { half & -HUGE_PAGE }; // with the table
         if sys_map(store_address(middle), shared, 3, 0x4011, fd, middle) != store_address(middle) {
             host_fail(); // MAP_SHARED | MAP_FIXED | MAP_NORESERVE
         }
+        let _ = sys_madvise(store_address(middle), shared, 14); // MADV_HUGEPAGE on shared memfd lanes
         // A program that needs lanes makes large arrays. Huge pages for what only
         // those reach save most of the page faults.
-        let large = (store_address(region_word(i, 0)) + HUGE_PAGE * 2 - 1) & -HUGE_PAGE;
+        let large = (store_address(region_word(i, 0)) + HUGE_PAGE - 1) & -HUGE_PAGE;
         let end = store_address(middle) & -HUGE_PAGE;
         if large < end { let _ = sys_madvise(large, end - large, 14); } // MADV_HUGEPAGE
     }
@@ -661,6 +687,7 @@ export fn wt_lanes_open(count: i64) -> i32 {
     let _ = free_buffer(middles, regions * 8);
     let _ = free_buffer(headers, regions * 8);
     buffer_set(child_entry(LANES_FD), fd);
+    buffer_set(child_entry(SHMEM_THP), detect_shmem_thp());
     return 1;
 }
 
@@ -693,17 +720,33 @@ fn lane_used(region: i64, lane: i64) -> i64 {
 }
 
 // Asks for a huge page where the lane goes on soon. The system does not use them
-// for shared memory by itself, and small pages cost a fault each in the child
+// for shared memory by itself when shmem_enabled=never, and small pages cost a fault each in the child
 // and more in every process that reads the lane. Without support nothing changes.
+// State is kept in the fork_state() table because support module linear memory does not survive calls.
+fn shmem_thp_mode() -> i64 {
+    if buffer_get(fork_state()) < 2 { return 0; }
+    return buffer_get(child_entry(SHMEM_THP));
+}
+
+fn set_shmem_thp_mode(mode: i64) {
+    if buffer_get(fork_state()) >= 2 { buffer_set(child_entry(SHMEM_THP), mode); }
+}
+
 fn lane_ahead(region: i64, lane: i64, end: i64) {
+    let mode = shmem_thp_mode();
+    if mode == 1 { return; }
     let page = store_address(end + HUGE_PAGE - 1) & -HUGE_PAGE;
     if page + HUGE_PAGE > store_address(lane_start(region, lane) + lane_size(region)) || is_warm(page) { return; }
-    // It must be mapped before, and the program did not write here yet.
-    buffer_set(page, 0);
+    if mode == 0 {
+        let _ = sys_madvise(page, 1, 23); // MADV_POPULATE_WRITE (non-destructive)
+        if is_warm(page) { set_shmem_thp_mode(1); return; }
+        set_shmem_thp_mode(2);
+    } else {
+        let _ = sys_madvise(page, 1, 22); // MADV_POPULATE_READ (non-destructive)
+    }
     let _ = sys_madvise(page, HUGE_PAGE, 25); // MADV_COLLAPSE
 }
 
-// Whether wt_lanes_warm has made this huge page.
 fn is_warm(page: i64) -> bool {
     var found: u8[8] = [0; 8];
     return sys_mincore(page + HUGE_PAGE - PAGE, PAGE, found) == 0 && (found[0] & 1) == 1;
@@ -721,7 +764,18 @@ export fn wt_lanes_warm(ptr: i64, count: i64, lane: i64, number: i64) -> i32 {
     let page = ((store_address(start) + HUGE_PAGE - 1) & -HUGE_PAGE) + number * HUGE_PAGE;
     if page + HUGE_PAGE > store_address(start + lane_size(region)) { return 0; }
     if is_warm(page) { return 1; }
-    let _ = sys_madvise(page, 1, 22); // MADV_POPULATE_READ, because it must be mapped before
+    let mode = shmem_thp_mode();
+    if mode == 1 {
+        let _ = sys_madvise(page, 1, 23); // MADV_POPULATE_WRITE allocates a 2 MiB shmem folio under shmem_enabled=advise
+        return 1;
+    }
+    if mode == 2 {
+        let _ = sys_madvise(page, 1, 22); // MADV_POPULATE_READ maps zero page cheaply before MADV_COLLAPSE
+        return if sys_madvise(page, HUGE_PAGE, 25) == 0 { 1 } else { 0 };
+    }
+    let _ = sys_madvise(page, 1, 23);
+    if is_warm(page) { set_shmem_thp_mode(1); return 1; }
+    set_shmem_thp_mode(2);
     return if sys_madvise(page, HUGE_PAGE, 25) == 0 { 1 } else { 0 }; // MADV_COLLAPSE
 }
 
@@ -732,14 +786,64 @@ export fn wt_lanes_fill(ptr: i64, count: i64, size: i64) -> i32 {
     var page = (store_address(ptr) + HUGE_PAGE - 1) & -HUGE_PAGE;
     let end = store_address(ptr) + count * size;
     var failed = false;
+    var mode = shmem_thp_mode();
     while page + HUGE_PAGE <= end {
         if !is_warm(page) {
-            let _ = sys_madvise(page, 1, 22); // MADV_POPULATE_READ, because it must be mapped before
-            if sys_madvise(page, HUGE_PAGE, 25) != 0 { failed = true; } // MADV_COLLAPSE
+            if mode == 1 {
+                let _ = sys_madvise(page, 1, 23);
+            } else if mode == 2 {
+                let _ = sys_madvise(page, 1, 22);
+                if sys_madvise(page, HUGE_PAGE, 25) != 0 { failed = true; }
+            } else {
+                let _ = sys_madvise(page, 1, 23);
+                if is_warm(page) {
+                    mode = 1;
+                    set_shmem_thp_mode(1);
+                } else {
+                    mode = 2;
+                    set_shmem_thp_mode(2);
+                    if sys_madvise(page, HUGE_PAGE, 25) != 0 { failed = true; }
+                }
+            }
         }
         page += HUGE_PAGE;
     }
     return if failed { 0 } else { 1 };
+}
+
+fn lane_collapse_existing(region: i64, lane: i64) {
+    let mode = shmem_thp_mode();
+    if mode == 1 { return; }
+    let start = lane_start(region, lane);
+    let page = (store_address(start) + HUGE_PAGE - 1) & -HUGE_PAGE;
+    if page + HUGE_PAGE > store_address(start + lane_size(region)) { return; }
+    // Never infer mode == 1 from an already-warm page: parsers may have collapsed it via wt_lanes_warm.
+    if is_warm(page) { return; }
+    if mode == 0 {
+        let _ = sys_madvise(page, 1, 23);
+        if is_warm(page) { set_shmem_thp_mode(1); return; }
+        set_shmem_thp_mode(2);
+        let _ = sys_madvise(page, HUGE_PAGE, 25); // MADV_COLLAPSE
+        return;
+    }
+    // Page 0 was already written with 4 KiB pages (shmem_enabled=never); collapse into a 2 MiB huge page.
+    let _ = sys_madvise(page, 1, 22);
+    let _ = sys_madvise(page, HUGE_PAGE, 25); // MADV_COLLAPSE
+}
+
+fn lane_ahead_page(region: i64, lane: i64, page: i64) {
+    let mode = shmem_thp_mode();
+    if mode == 1 { return; }
+    let aligned = page & -HUGE_PAGE;
+    if aligned + HUGE_PAGE > store_address(lane_start(region, lane) + lane_size(region)) || is_warm(aligned) { return; }
+    if mode == 0 {
+        let _ = sys_madvise(aligned, 1, 23); // MADV_POPULATE_WRITE (non-destructive)
+        if is_warm(aligned) { set_shmem_thp_mode(1); return; }
+        set_shmem_thp_mode(2);
+    } else {
+        let _ = sys_madvise(aligned, 1, 22); // MADV_POPULATE_READ (non-destructive)
+    }
+    let _ = sys_madvise(aligned, HUGE_PAGE, 25); // MADV_COLLAPSE
 }
 
 // Makes what this process appended so far part of the images and the memory
@@ -750,12 +854,58 @@ export fn wt_lanes_save(lane: i64) -> i32 {
     let entries = store_address(guest_region_meta());
     let ends = lane_end(0, lane);
     let step = lane_count() * 8;
+    let mode = shmem_thp_mode();
     for i in guest_region_count() {
         let end = buffer_get(entries + i * 32);
         let before = buffer_get(ends + i * step);
         buffer_set(ends + i * step, end);
-        if before != 0 && (before + HUGE_PAGE / 2) / HUGE_PAGE != (end + HUGE_PAGE / 2) / HUGE_PAGE { lane_ahead(i, lane, end); }
+        if mode == 1 { continue; }
+        let start = lane_start(i, lane);
+        if before == 0 {
+            if end - start >= 524288 {
+                lane_collapse_existing(i, lane);
+                if end - start >= HUGE_PAGE / 2 { lane_ahead(i, lane, end); }
+            }
+        } else {
+            if before - start < 524288 && end - start >= 524288 { lane_collapse_existing(i, lane); }
+            let p0 = (before + HUGE_PAGE / 2) / HUGE_PAGE;
+            let p1 = (end + HUGE_PAGE / 2) / HUGE_PAGE;
+            if p1 > p0 {
+                if p1 - p0 <= 24 {
+                    var k = p0 + 1;
+                    while k <= p1 {
+                        lane_ahead_page(i, lane, store_address(k * HUGE_PAGE));
+                        k += 1;
+                    }
+                } else {
+                    lane_ahead(i, lane, end);
+                }
+            }
+        }
     }
+    return 1;
+}
+
+// Advances the length of a 4-byte-element array inside an already-mapped zero lane without zero-filling.
+export fn wt_lanes_grow(ptr: i64, count: i64, new_len: i64) -> i32 {
+    guest_check(ptr, count);
+    if lane_count() == 0 || new_len < 0 { return 0; }
+    var region = guest_region_count() - 1;
+    while region > 0 && ptr < region_word(region, 2) { region -= 1; }
+    let hdr_off = buffer_get(lane_header(region));
+    if hdr_off == 0 { return 0; }
+    let entry = store_address(guest_region_meta()) + region * 32;
+    let header = store_address(hdr_off);
+    let cur_len = buffer_get(header + 8);
+    if new_len <= cur_len { return 1; }
+    let base = buffer_get(entry + 16);
+    if buffer_get(entry) - base != cur_len * 4 { return 0; }
+    let limit = buffer_get(entry + 8);
+    let new_end = base + new_len * 4;
+    if new_end > limit { return 0; }
+    buffer_set(header + 8, new_len);
+    buffer_set(entry, new_end);
+    buffer_set(entry + 24, new_end);
     return 1;
 }
 
@@ -785,6 +935,7 @@ export fn wt_lanes_renew(first: i64) -> i32 {
         let start = lane_start(i, first);
         let size = lane_size(i) * (count - first);
         if sys_map(store_address(start), size, 3, 0x4011, fd, start) != store_address(start) { host_fail(); }
+        let _ = sys_madvise(store_address(start), size, 14); // MADV_HUGEPAGE
         for lane in first..count { buffer_set(lane_end(i, lane), 0); }
     }
     let _ = sys_close(fd);
@@ -840,7 +991,7 @@ export fn wt_memory_share(ptr: i64, count: i64, size: i64) -> i32 {
 export fn wt_list_kinds(ptr: i64, len: i64, out_ptr: i64, size: i64) -> i64 {
     guest_check(out_ptr, size);
     let fd = open_path(ptr, len, true, 0x90000, 0);
-    if fd < 0 { return -1; }
+    if fd < 0 { return -2; }
     var ok = false;
     var total: i64 = 0;
     while true {

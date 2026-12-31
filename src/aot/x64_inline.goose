@@ -77,7 +77,7 @@ const INLINE_COLD: i64 = 6;
 
 // `deep`: the optimizing compiler takes functions of any size, with any number
 // of locals and up to five results.
-fn inline_analyze_callee(m: const wdec::Module&, bi: i64, cdylib: bool = false, deep: bool = false) -> InlineCalleeInfo {
+fn inline_analyze_callee(m: const wdec::Module&, bi: i64, cdylib: bool = false, deep: bool = false, cas_func: i64 = -1) -> InlineCalleeInfo {
     var info = InlineCalleeInfo {};
     let body = m.bodies[bi];
     if body.insns_len < 1 || body.insns_len > (if deep { INLINE_HOT } else { 128 }) { return info; }
@@ -152,7 +152,7 @@ fn inline_analyze_callee(m: const wdec::Module&, bi: i64, cdylib: bool = false, 
             seen_branch = true;
         } else if op == 0x10 {
             if (ins.a as i64) == self_fidx { return info; }
-            calls += 1;
+            if (ins.a as i64) != cas_func { calls += 1; }
         } else if op == 0x11 || op == 0x14 {
             calls += 1;
         } else if op == 0x20 {
@@ -238,11 +238,71 @@ fn inline_is_pure_push(op: u16) -> bool {
     return op == 0x20 || op == 0x41 || op == 0x42 || op == 0x43 || op == 0x44 || op == 0xFD0C;
 }
 
-fn inline_should_inline(info: InlineCalleeInfo, pass: i64, loop_depth: i64, call_cnt: i64, small: bool = false, deep: bool = false, site: u8 = 0, hot: u8 = 0) -> bool {
+fn inline_is_tail_site(m: const wdec::Module&, ip: i64, start: i64, end: i64, ret_loc: i64, lo_ep: i64, ep_pos: i64, open_stack: const i64[:], close_at: const i32[:]) -> bool {
+    var k = ip + 1;
+    while k < ep_pos && m.insns[k].opcode == 0x0B { k += 1; }
+    if k < end && m.insns[k].opcode == 0x0F { return true; }
+    if ret_loc < 0 {
+        if k == ep_pos { return true; }
+        if k < end && m.insns[k].opcode == 0x0C {
+            let d = m.insns[k].a as i64;
+            if d == open_stack.len { return true; }
+            if d < open_stack.len {
+                let op_ip = open_stack[open_stack.len - 1 - d];
+                return m.insns[op_ip].opcode != 0x03 && (close_at[op_ip - start] as i64) >= lo_ep;
+            }
+        }
+        return false;
+    }
+    if k < end && m.insns[k].opcode == 0x21 && (m.insns[k].a as i64) == ret_loc {
+        k += 1;
+        while k < ep_pos && m.insns[k].opcode == 0x0B { k += 1; }
+        if k == ep_pos { return true; }
+        if k < end && m.insns[k].opcode == 0x0C {
+            let d = m.insns[k].a as i64;
+            if d < open_stack.len {
+                let op_ip = open_stack[open_stack.len - 1 - d];
+                let cl = close_at[op_ip - start] as i64;
+                return m.insns[op_ip].opcode != 0x03 && cl >= lo_ep && cl < ep_pos;
+            }
+        }
+    }
+    return false;
+}
+
+fn inline_should_inline(info: InlineCalleeInfo, pass: i64, loop_depth: i64, call_cnt: i64, small: bool = false, deep: bool = false, site: u8 = 0, hot: u8 = 0, caller_entry: u8 = 0, caller_len: i64 = 0, is_tail: bool = false, caller_has_calls: bool = true) -> bool {
     if !info.eligible { return false; }
+    // Protect bare-leaf fast-path wrappers (callers with no non-tail non-leaf calls)
+    // from absorbing non-leaf or large tail callees (which would add callee-saved pushes
+    // and stack frames to the fast path), while keeping hot tail-call inlining for
+    // callers that already have calls.
+    if is_tail && !caller_has_calls && (info.calls > 0 || info.insns_len > 120) { return false; }
+    // Never inline large multi-call tail callees: a tail call is already a single `jmp`,
+    // whereas inlining merges giant slow-path live ranges and spills into the caller's fast path.
+    if is_tail && info.calls >= 3 && info.insns_len > 120 { return false; }
     if hot != 0 {
-        if info.insns_len <= INLINE_COLD && info.calls == 0 || site >= hot { return true; }
-        return site > COUNT_ZERO && info.insns_len <= INLINE_WARM && info.calls <= 2;
+        // Tiny leaf helpers (e.g. text_part, slice_part, getters) inline everywhere at Wasm level.
+        if info.insns_len <= 24 && info.calls == 0 { return true; }
+        // Callers never executed in training (e.g. JSX, node_modules/package.json resolution, tsconfig)
+        // have no PGO signal; fall back to conservative non-PGO inlining rather than starving them.
+        if caller_entry == COUNT_ZERO {
+            if info.insns_len <= 40 && info.calls == 0 { return true; }
+            if info.insns_len <= 32 && info.calls <= 1 && (call_cnt <= 4 || loop_depth > 0) { return true; }
+            if info.insns_len <= 60 && info.calls == 0 && (call_cnt <= 4 || loop_depth > 0) { return true; }
+            return false;
+        }
+        if site > COUNT_ZERO && info.insns_len <= 40 && info.calls == 0 { return true; }
+        if site > COUNT_ZERO && info.insns_len <= INLINE_WARM && info.calls <= 2 { return true; }
+        if site < hot { return false; }
+        // Cold tail calls (< 25% of caller entries) are already zero-overhead jumps (jmp); never bloat hot callers with them!
+        if is_tail && caller_entry > COUNT_ZERO && (site as i64) + 12 < (caller_entry as i64) { return false; }
+        // Truly cold non-tail sites (< 12.5% of caller entries): allow leaf helpers (keeps callers bare) but not large non-leaf slow paths.
+        if caller_entry > COUNT_ZERO && (site as i64) + 18 < (caller_entry as i64) {
+            return info.calls == 0 && info.insns_len <= 200;
+        }
+        // Guard large callers (> 1600 Wasm insns) from absorbing another large non-leaf callee (keeps spills & L1i tight).
+        if caller_len > 1600 && info.insns_len > 160 && info.calls > 0 { return false; }
+        return true;
     }
     if deep && info.insns_len <= INLINE_DEEP && info.calls <= 2 { return true; }
     if small {
@@ -311,6 +371,17 @@ fn x64_inline_module(m: const wdec::Module&, out: wdec::Module&, cdylib: bool = 
 
     if !cloned { inline_clone_module(m, out); }
     let hot = if deep { inline_hot_level(out) } else { 0 as u8 };
+    var cas_func: i64 = -1;
+    var imp_f: i64 = 0;
+    for imp in out.imports {
+        if imp.kind != wdec::ImportKindTag.Func && imp.kind != wdec::ImportKindTag.ExactFunc { continue; }
+        if wdec::mod_slice(out, imp.module_span) == "env" && wdec::mod_slice(out, imp.name_span) == "wt_word_cas" {
+            let st = out.subtypes[imp.type_idx];
+            if st.len1 == 4 && st.len2 == 1 { cas_func = imp_f; }
+            break;
+        }
+        imp_f += 1;
+    }
     let max_mod_growth: i64 = if hot != 0 { m.insns.len * 3 / 2 + 4500 } else if m.insns.len > 6000 { (m.insns.len * 3) / 4 } else { 4500 };
     let max_locals: i64 = if deep { 2000 } else { 84 };
     let max_insns: i64 = if deep { 50000 } else { 4800 };
@@ -333,13 +404,15 @@ fn x64_inline_module(m: const wdec::Module&, out: wdec::Module&, cdylib: bool = 
         var infos: InlineCalleeInfo[>..] = [];
         infos.resize(nb, InlineCalleeInfo {});
         for bi in 0..nb {
-            if call_counts[bi] > 0 { infos[bi] = inline_analyze_callee(out, bi, cdylib, deep); }
+            if call_counts[bi] > 0 { infos[bi] = inline_analyze_callee(out, bi, cdylib, deep, cas_func); }
         }
         // Snapshot current body headers so callees read stable pre-pass instructions.
         var snap: wdec::FunctionBodyRec[>..] = [];
         snap.append(out.bodies);
         var pass_changed = false;
         var blk_loop: u8[>..] = [];
+        var open_stack: i64[>..] = [];
+        var close_at: i32[>..] = [];
         var new_insns: wdec::Instruction[>..] = [];
         var new_locs: wtype::ValType[>..] = [];
 
@@ -357,23 +430,64 @@ fn x64_inline_module(m: const wdec::Module&, out: wdec::Module&, cdylib: bool = 
                 if sp.plans.len > 0 { continue; }
             }
 
+            let caller_entry = if hot != 0 { count_first(out, caller.insns_start, caller.insns_start + caller.insns_len) } else { 0 as u8 };
             let max_added: i64 = if hot != 0 { 3000 + caller.insns_len } else if deep { max(640, caller.insns_len) } else { 640 };
+
+            let c_start = caller.insns_start;
+            let c_end = c_start + caller.insns_len;
+            var ret_loc: i64 = -1;
+            var ep_pos = c_end - 1;
+            if caller_ty.len2 == 1 && caller.insns_len >= 3 && out.insns[c_end - 1].opcode == 0x0B && out.insns[c_end - 2].opcode == 0x20 {
+                ret_loc = out.insns[c_end - 2].a as i64;
+                ep_pos = c_end - 2;
+            }
+            var lo_ep = ep_pos;
+            while lo_ep > c_start && out.insns[lo_ep - 1].opcode == 0x0B { lo_ep -= 1; }
+            close_at.clear();
+            close_at.resize(caller.insns_len, -1);
+            open_stack.clear();
+            for ip in c_start..c_end {
+                let op = out.insns[ip].opcode;
+                if op == 0x02 || op == 0x03 || op == 0x04 || op == 0x1F { open_stack.push(ip); }
+                else if op == 0x0B && open_stack.len > 0 { close_at[open_stack.pop() - c_start] = ip as! i32; }
+            }
+
+            var caller_has_calls = false;
+            open_stack.clear();
+            for ip in c_start..c_end {
+                let ins = out.insns[ip];
+                let op = ins.opcode;
+                if op == 0x02 || op == 0x03 || op == 0x04 || op == 0x1F { open_stack.push(ip); }
+                else if op == 0x0B { if open_stack.len > 0 { open_stack.pop(); } }
+                else if op == 0x11 || op == 0x40 || op == 0xFC0A || op == 0xFC0B {
+                    caller_has_calls = true; break;
+                } else if op == 0x10 && !inline_is_tail_site(out, ip, c_start, c_end, ret_loc, lo_ep, ep_pos, open_stack, close_at) {
+                    let fi = ins.a as i64;
+                    if fi == cas_func { continue; }
+                    let cbi = fi - imp_n;
+                    if cbi < 0 || cbi >= nb || cbi == bi || !infos[cbi].eligible || infos[cbi].calls > 0 || infos[cbi].insns_len > 120 {
+                        caller_has_calls = true; break;
+                    }
+                }
+            }
 
             // Check whether this caller has any call site we want to inline.
             var will_inline = false;
             var ld_scan: i64 = 0;
             blk_loop.clear();
-            for ip in caller.insns_start..(caller.insns_start + caller.insns_len) {
+            open_stack.clear();
+            for ip in c_start..c_end {
                 let ins = out.insns[ip];
                 let op = ins.opcode;
-                if op == 0x02 || op == 0x04 || op == 0x1F { blk_loop.push(0); }
-                else if op == 0x03 { blk_loop.push(1); ld_scan += 1; }
+                if op == 0x02 || op == 0x04 || op == 0x1F { blk_loop.push(0); open_stack.push(ip); }
+                else if op == 0x03 { blk_loop.push(1); ld_scan += 1; open_stack.push(ip); }
                 else if op == 0x0B {
                     if blk_loop.len > 0 && blk_loop.pop() != 0 { ld_scan -= 1; }
+                    if open_stack.len > 0 { open_stack.pop(); }
                 } else if op == 0x10 {
                     let cbi = (ins.a as i64) - imp_n;
                     if cbi >= 0 && cbi < nb && cbi != bi
-                        && inline_should_inline(infos[cbi], pass, ld_scan, call_counts[cbi], small, deep, ins.aux, hot) {
+                        && inline_should_inline(infos[cbi], pass, ld_scan, call_counts[cbi], small, deep, ins.aux, hot, caller_entry, caller.insns_len, inline_is_tail_site(out, ip, c_start, c_end, ret_loc, lo_ep, ep_pos, open_stack, close_at), caller_has_calls) {
                         will_inline = true;
                         break;
                     }
@@ -389,36 +503,40 @@ fn x64_inline_module(m: const wdec::Module&, out: wdec::Module&, cdylib: bool = 
             var cur_nest: i64 = 1;
             var loop_depth: i64 = 0;
             blk_loop.clear();
+            open_stack.clear();
             var added_insns: i64 = 0;
             var new_max_nest = caller.maximum_nesting;
             var new_stack_peak = caller.stack_peak;
             var new_restore = caller.needs_stack_restore;
             var inlined_here = false;
 
-            for ip in caller.insns_start..(caller.insns_start + caller.insns_len) {
+            for ip in c_start..c_end {
                 let ins = out.insns[ip];
                 let op = ins.opcode;
                 if op == 0x02 || op == 0x04 || op == 0x1F {
                     cur_nest += 1;
                     blk_loop.push(0);
+                    open_stack.push(ip);
                     new_insns.push(ins);
                 } else if op == 0x03 {
                     cur_nest += 1;
                     loop_depth += 1;
                     blk_loop.push(1);
+                    open_stack.push(ip);
                     new_insns.push(ins);
                 } else if op == 0x0B {
                     if blk_loop.len > 0 {
                         cur_nest -= 1;
                         if blk_loop.pop() != 0 { loop_depth -= 1; }
                     }
+                    if open_stack.len > 0 { open_stack.pop(); }
                     new_insns.push(ins);
                 } else if op == 0x10 {
                     let cbi = (ins.a as i64) - imp_n;
                     var do_it = false;
                     if cbi >= 0 && cbi < nb && cbi != bi {
                         let ci = infos[cbi];
-                        if inline_should_inline(ci, pass, loop_depth, call_counts[cbi], small, deep, ins.aux, hot)
+                        if inline_should_inline(ci, pass, loop_depth, call_counts[cbi], small, deep, ins.aux, hot, caller_entry, caller.insns_len + added_insns, inline_is_tail_site(out, ip, c_start, c_end, ret_loc, lo_ep, ep_pos, open_stack, close_at), caller_has_calls)
                             && caller_nparams + new_locs.len + ci.total_locs <= max_locals
                             && added_insns + ci.insns_len <= max_added
                             && caller.insns_len + added_insns + ci.insns_len <= max_insns

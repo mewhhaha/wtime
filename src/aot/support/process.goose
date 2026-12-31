@@ -131,7 +131,7 @@ export fn gs_os_read_line(control: i64) -> i32 {
 // more than the copy. On x64 it shares one 64 KiB page with that stack, and
 // the output helpers of the trusted tools need about 42 KiB of it.
 // Reading a small file uses it too, for the same reason.
-var input_chunk: u8[8192] = [0; 8192];
+var input_chunk: u8[32768] = [0; 32768];
 
 export fn gs_os_read_stdin_max(control: i64, maximum: i64) -> i32 {
     var total: i64 = 0;
@@ -351,6 +351,7 @@ extern fn alloc_buffer(size: i64) -> i64;
 extern fn free_buffer(buf: i64, size: i64) -> i64;
 extern fn read_buffer(fd: i64, buf: i64, size: i64) -> i64;
 extern fn append_buffer(control: i64, buf: i64, size: i64);
+extern fn reserve_guest(control: i64, size: i64) -> i64;
 extern fn buffer_get(addr: i64) -> i64;
 extern fn store_address(offset: i64) -> i64;
 extern fn buffer_set(addr: i64, value: i64);
@@ -372,6 +373,14 @@ fn check_kind(ptr: i64, len: i64, directory: bool) -> i32 {
 
 export fn gs_os_file_exists(ptr: i64, len: i64) -> i32 { return check_kind(ptr, len, false); }
 export fn gs_os_is_dir(ptr: i64, len: i64) -> i32 { return check_kind(ptr, len, true); }
+export fn wt_path_kind(ptr: i64, len: i64) -> i32 {
+    let mode = path_mode(ptr, len, true);
+    if mode < 0 { return 0; }
+    let kind = mode & 0xf000;
+    if kind == 0x8000 { return 102; } // 'f'
+    if kind == 0x4000 { return 100; } // 'd'
+    return 0;
+}
 
 // getcwd returns the guest buffer pointer and includes the terminating NUL.
 export fn getcwd(dst: i64, size: i64) -> i64 {
@@ -434,6 +443,29 @@ export fn gs_os_read_file(ptr: i64, len: i64, control: i64) -> i32 {
         let _ = sys_close(fd);
         append_buffer(control, 0, 0);
         return 1;
+    }
+    if (stat[3] & 0xf000) == 0x8000 {
+        let dst = reserve_guest(control, stat[6]);
+        if dst > 0 {
+            var pos: i64 = 0;
+            var ok = true;
+            while pos < stat[6] {
+                let n = read_buffer(fd, dst + pos, stat[6] - pos);
+                if n == -4 { continue; }
+                if n < 0 { ok = false; break; }
+                if n == 0 { break; }
+                pos += n;
+            }
+            let _ = sys_close(fd);
+            if !ok || pos < stat[6] {
+                let drop = if ok { stat[6] - pos } else { stat[6] };
+                let ctrl = store_address(control);
+                let reg = store_address(buffer_get(ctrl + 16));
+                buffer_set(ctrl + 8, buffer_get(ctrl + 8) - drop);
+                buffer_set(reg, buffer_get(reg) - drop);
+            }
+            return if ok { 1 } else { 0 };
+        }
     }
     if stat[6] <= input_chunk.len && (stat[3] & 0xf000) == 0x8000 {
         // Most files fit in private memory, which costs no mapping.

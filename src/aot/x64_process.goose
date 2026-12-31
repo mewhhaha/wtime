@@ -26,10 +26,10 @@ fn saved_globals(a: X64Asm&, r: u8) {
 
 // Imports that only the Linux x64 standalone target implements.
 fn x64_only_import(name: const u8[:]) -> bool {
-    return name == "wt_snapshot" || name == "wt_snapshot_light" || name == "wt_stat" || name == "wt_stat_all" || name == "wt_list_kinds" || name == "gs_os_is_terminal" ||
+    return name == "wt_snapshot" || name == "wt_snapshot_light" || name == "wt_stat" || name == "wt_stat_all" || name == "wt_list_kinds" || name == "wt_path_kind" || name == "gs_os_is_terminal" ||
         name == "wt_fork" || name == "wt_fork_send" || name == "wt_fork_receive" || name == "wt_fork_wait" ||
         name == "wt_fork_detach" || name == "wt_fork_poll" || name == "wt_processors" || name == "wt_lanes_open" || name == "wt_lanes_enter" || name == "wt_lanes_save" ||
-        name == "wt_lanes_close" || name == "wt_lanes_settle" || name == "wt_lanes_renew" || name == "wt_lanes_fill" || name == "wt_lanes_warm" || name == "wt_memory_share" || name == "wt_word_cas";
+        name == "wt_lanes_close" || name == "wt_lanes_settle" || name == "wt_lanes_renew" || name == "wt_lanes_fill" || name == "wt_lanes_warm" || name == "wt_lanes_grow" || name == "wt_memory_share" || name == "wt_word_cas";
 }
 
 fn process_import(name: const u8[:]) -> bool {
@@ -128,12 +128,17 @@ fn process_syscall(a: X64Asm&, number: u32, argc: i32, ptrs: u32) {
     host_return(a, argc, true);
 }
 
-fn process_guest_access(a: X64Asm&, name: const u8[:], fail: i64) {
+fn process_guest_access(a: X64Asm&, name: const u8[:], fail: i64, guest_free_r13: bool = false) {
     let read = name == "read_guest_stdin";
     let check = name == "guest_check" || read;
     x64_mov_rm(a, true, RDI, RSP, if check { 16 } else { 24 });
     x64_mov_rm(a, true, RCX, RSP, 8);
-    x64_mov_rm(a, true, RDX, R15, SAVED_SIZE);
+    if guest_free_r13 {
+        x64_mov_rm(a, true, RDX, R15, SAVED_CTX);
+        x64_mov_rm(a, true, RDX, RDX, a.mem0_len_slot);
+    } else {
+        x64_mov_rm(a, true, RDX, R15, SAVED_SIZE);
+    }
     x64_mov_rr(a, true, RAX, RDI);
     x64_add_rr(a, true, RAX, RCX);
     x64_jcc(a, CC_B, fail);
@@ -166,7 +171,7 @@ fn process_guest_access(a: X64Asm&, name: const u8[:], fail: i64) {
 
 // Switch back to the guest for its goose.reserve callback. It may grow
 // memory, so check the returned offset against the new bound before copying.
-fn process_append(a: X64Asm&, reserve: i64, wide: bool, fail: i64, external: bool) {
+fn process_append(a: X64Asm&, reserve: i64, wide: bool, fail: i64, external: bool, guest_free_r13: bool = false) {
     if reserve < 0 { x64_jmp(a, fail); return; }
     x64_mov_rm(a, true, RSI, RSP, 16);
     x64_mov_rm(a, true, RCX, RSP, 8);
@@ -182,7 +187,8 @@ fn process_append(a: X64Asm&, reserve: i64, wide: bool, fail: i64, external: boo
     x64_push(a, RAX);
     x64_push(a, RCX);
     x64_mov_rm(a, true, R12, R15, SAVED_BASE);
-    x64_mov_rm(a, true, R13, R15, SAVED_SIZE);
+    if guest_free_r13 { x64_mov_rm(a, true, R13, RDX, a.mem0_len_slot); }
+    else { x64_mov_rm(a, true, R13, R15, SAVED_SIZE); }
     saved_globals(a, R14);
     x64_mov_rr(a, true, R15, RDX);
     x64_call(a, reserve);
@@ -190,8 +196,9 @@ fn process_append(a: X64Asm&, reserve: i64, wide: bool, fail: i64, external: boo
     if !wide { x64_mov_rr(a, false, RDI, RDI); }
     x64_xor_rr(a, false, RAX, RAX);
     x64_mov_mr(a, true, R15, RESERVING, RAX);
+    if guest_free_r13 { x64_mov_rm(a, true, R13, R15, a.mem0_len_slot); }
     x64_pop(a, R15);
-    x64_mov_mr(a, true, R15, SAVED_SIZE, R13);
+    if !guest_free_r13 { x64_mov_mr(a, true, R15, SAVED_SIZE, R13); }
     x64_mov_rm(a, true, RCX, RSP, 8);
     host_range(a, RDI, RCX, fail);
     x64_add_rr(a, true, RDI, R12);
@@ -204,6 +211,68 @@ fn process_append(a: X64Asm&, reserve: i64, wide: bool, fail: i64, external: boo
     if !external { x64_add_rr(a, true, RSI, R12); }
     a.code.push(0xf3); a.code.push(0xa4);
     host_return(a, 3, false);
+}
+
+// Reserves size bytes in a region-backed guest u8[>..] control via goose.reserve and returns the native destination address, or 0 if unsupported.
+fn process_reserve_guest(a: X64Asm&, reserve: i64, wide: bool, fail: i64, guest_free_r13: bool = false) {
+    if reserve < 0 || !wide {
+        x64_xor_rr(a, false, RAX, RAX);
+        host_return(a, 2, true);
+        return;
+    }
+    let fallback = x64_new_label(a);
+    x64_mov_rm(a, true, RAX, RSP, 16); // control
+    if guest_free_r13 {
+        x64_mov_rm(a, true, RDX, R15, SAVED_CTX);
+        x64_mov_rm(a, true, RDX, RDX, a.mem0_len_slot);
+    } else {
+        x64_mov_rm(a, true, RDX, R15, SAVED_SIZE);
+    }
+    x64_lea_disp(a, RDI, RAX, 48);
+    x64_cmp_rr(a, true, RDI, RAX);
+    x64_jcc(a, CC_B, fallback);
+    x64_cmp_rr(a, true, RDI, RDX);
+    x64_jcc(a, CC_A, fallback);
+    x64_mov_rm(a, true, RDI, R15, SAVED_BASE);
+    x64_add_rr(a, true, RDI, RAX);
+    x64_mov_rm(a, true, RDI, RDI, 40);
+    x64_test_rr(a, true, RDI, RDI);
+    x64_jcc(a, CC_NE, fallback);
+    x64_mov_rm(a, true, RCX, RSP, 8);
+    x64_mov_rm(a, true, RDX, R15, SAVED_CTX);
+    x64_mov_rm(a, true, RDI, RDX, RESERVING);
+    x64_test_rr(a, true, RDI, RDI);
+    x64_jcc(a, CC_NE, fail);
+    x64_mov_ri32(a, RDI, 1);
+    x64_mov_mr(a, true, RDX, RESERVING, RDI);
+    x64_push(a, R15);
+    x64_push(a, RAX);
+    x64_push(a, RCX);
+    x64_mov_rm(a, true, R12, R15, SAVED_BASE);
+    if guest_free_r13 { x64_mov_rm(a, true, R13, RDX, a.mem0_len_slot); }
+    else { x64_mov_rm(a, true, R13, R15, SAVED_SIZE); }
+    saved_globals(a, R14);
+    x64_mov_rr(a, true, R15, RDX);
+    x64_call(a, reserve);
+    x64_pop(a, RDI);
+    x64_xor_rr(a, false, RAX, RAX);
+    x64_mov_mr(a, true, R15, RESERVING, RAX);
+    if guest_free_r13 { x64_mov_rm(a, true, R13, R15, a.mem0_len_slot); }
+    x64_pop(a, R15);
+    if !guest_free_r13 { x64_mov_mr(a, true, R15, SAVED_SIZE, R13); }
+    x64_mov_rm(a, true, RCX, RSP, 8);
+    host_range(a, RDI, RCX, fail);
+    x64_mov_rr(a, true, RAX, RDI);
+    x64_add_rr(a, true, RAX, R12);
+    x64_mov_rr(a, true, R14, R15);
+    x64_add_ri(a, true, R14, 128);
+    x64_mov_rr(a, true, R12, R15);
+    x64_sub_ri(a, true, R12, 65536);
+    x64_mov_ri32(a, R13, 65536);
+    host_return(a, 2, true);
+    x64_bind(a, fallback);
+    x64_xor_rr(a, false, RAX, RAX);
+    host_return(a, 2, true);
 }
 
 // After a copy of the command context: the thread must neither use the file buffer of its parent nor leave one behind.
@@ -652,13 +721,21 @@ fn stat_names(a: X64Asm&) {
 }
 
 // Bindings of support/snapshot.goose.
-fn snapshot_primitive(a: X64Asm&, name: const u8[:], standalone: bool) -> bool {
+fn snapshot_primitive(a: X64Asm&, name: const u8[:], standalone: bool, guest_free_r13: bool = false) -> bool {
     if name == "guest_size" || name == "guest_globals" {
-        if name == "guest_size" { x64_mov_rm(a, true, RAX, R15, SAVED_SIZE); } else { saved_globals(a, RAX); }
+        if name == "guest_size" {
+            if guest_free_r13 {
+                x64_mov_rm(a, true, RAX, R15, SAVED_CTX);
+                x64_mov_rm(a, true, RAX, RAX, a.mem0_len_slot);
+            } else { x64_mov_rm(a, true, RAX, R15, SAVED_SIZE); }
+        } else { saved_globals(a, RAX); }
         host_return(a, 0, true);
     } else if name == "guest_resize" {
         x64_mov_rm(a, true, RAX, RSP, 8);
-        x64_mov_mr(a, true, R15, SAVED_SIZE, RAX);
+        if guest_free_r13 {
+            x64_mov_rm(a, true, RDX, R15, SAVED_CTX);
+            x64_mov_mr(a, true, RDX, a.mem0_len_slot, RAX);
+        } else { x64_mov_mr(a, true, R15, SAVED_SIZE, RAX); }
         host_return(a, 1, false);
     } else if name == "guest_pages" || name == "fork_state" {
         x64_mov_rm(a, true, RAX, R15, SAVED_CTX); // the page count is its first word
@@ -735,10 +812,11 @@ fn snapshot_primitive(a: X64Asm&, name: const u8[:], standalone: bool) -> bool {
     return true;
 }
 
-fn process_primitive(a: X64Asm&, name: const u8[:], reserve: i64, wide: bool, fail: i64, thread: i64 = -1, standalone: bool = false) {
-    if snapshot_primitive(a, name, standalone) { return; }
-    if name == "guest_append" || name == "append_buffer" { process_append(a, reserve, wide, fail, name == "append_buffer"); }
-    else if name == "guest_copy" || name == "guest_store" || name == "guest_check" || name == "read_guest_stdin" { process_guest_access(a, name, fail); }
+fn process_primitive(a: X64Asm&, name: const u8[:], reserve: i64, wide: bool, fail: i64, thread: i64 = -1, standalone: bool = false, guest_free_r13: bool = false) {
+    if snapshot_primitive(a, name, standalone, guest_free_r13) { return; }
+    if name == "guest_append" || name == "append_buffer" { process_append(a, reserve, wide, fail, name == "append_buffer", guest_free_r13); }
+    else if name == "reserve_guest" { process_reserve_guest(a, reserve, wide, fail, guest_free_r13); }
+    else if name == "guest_copy" || name == "guest_store" || name == "guest_check" || name == "read_guest_stdin" { process_guest_access(a, name, fail, guest_free_r13); }
     else if name == "host_tls_call" { x64_host_tls(a,fail); }
     else if name == "host_tool_call" && a.platform_call >= 0 { process_syscall(a,0x10003,2,0); }
     else if name == "host_tls_address" || (name == "host_tool_address" && a.platform_call >= 0) {
@@ -971,8 +1049,9 @@ fn process_primitive(a: X64Asm&, name: const u8[:], reserve: i64, wide: bool, fa
 
 // Switch to the state that x64_host_state made for a --host module. The
 // saved base and size serve its checked access to the program's memory.
-fn host_enter(a: X64Asm&) {
+fn host_enter(a: X64Asm&, guest_free_r13: bool = false) {
     x64_push(a, R12); x64_push(a, R13); x64_push(a, R14); x64_push(a, R15);
+    if guest_free_r13 { x64_mov_rm(a, true, R13, R15, a.mem0_len_slot); }
     x64_mov_rm(a, true, R15, R15, HOST_STATE);
     x64_mov_mr(a, true, R15, SAVED_BASE, R12);
     x64_mov_mr(a, true, R15, SAVED_SIZE, R13);
@@ -988,7 +1067,7 @@ fn host_leave(a: X64Asm&) {
 
 // A negative init selects the --host module.
 fn process_call(a: X64Asm&, m: const wdec::Module&, imp: wdec::ImportRec, init: i64,
-                target: i64, argc: i64, result: bool, fail: i64) {
+                target: i64, argc: i64, result: bool, fail: i64, guest_free_r13: bool = false) {
     let ty = m.subtypes[imp.type_idx];
     let name = wdec::mod_slice(m, imp.name_span);
     let slices = argc - ty.len1;
@@ -1008,7 +1087,7 @@ fn process_call(a: X64Asm&, m: const wdec::Module&, imp: wdec::ImportRec, init: 
         if k != wtype::ValKind.I32 && k != wtype::ValKind.I64 { x64_jmp(a, fail); return; }
     }
     let host = init < 0;
-    if host { host_enter(a); } else { support_enter(a, init); }
+    if host { host_enter(a, guest_free_r13); } else { support_enter(a, init); }
     for i in ty.len1 {
         let k = m.val_types[ty.start1 + i].kind;
         let off = (if host { 32 } else { SUPPORT_SAVED }) + ((ty.len1 + (if i < slices { i } else { slices })) * 8) as i32;

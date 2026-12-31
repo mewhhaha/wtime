@@ -395,7 +395,12 @@ fn ssa_sink(s: Ssa&) {
             if place != b { s.values[v].bb = place as! i32; k.moved.push(v); }
             else if sink_writes(s, v) { written = true; }
             if x.op == SO_CALL {
-                for j in 0..x.b { let o = s.args[x.a + j]; k.near[o] = sink_meet(s, k.near[o], place); }
+                let is_cas = x.scale == 0 && (x.imm as i64) == s.cas_func;
+                for j in 0..x.b {
+                    if is_cas && j == 1 { continue; }
+                    let o = s.args[x.a + j];
+                    k.near[o] = sink_meet(s, k.near[o], place);
+                }
                 continue;
             }
             var ops: i64[3] = [-1; 3];

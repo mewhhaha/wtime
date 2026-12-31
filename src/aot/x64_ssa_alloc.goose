@@ -21,10 +21,13 @@ const SSA_PRESERVED: u32 = 0x768;     // RBX, RBP, RSI, R8, R9, R10
 // preserve RSI and R10.
 const SSA_LIBRARY_VOLATILE: u32 = 0xCC7;
 const SSA_LIBRARY_PRESERVED: u32 = 0x6328;
+const SSA_SIX_VOLATILE: u32 = 0x8C7;       // RAX, RCX, RDX, RSI, RDI, R11 (6 volatile)
+const SSA_SIX_PRESERVED: u32 = 0x2728;     // RBX, RBP, R8, R9, R10, R13 (6 preserved)
 const SSA_CALLEE: u8 = 6;              // RSI has the place in the table for a call through it: no argument goes there
 const SSA_KEPT: u32 = 0x6028;         // what functions with a stack entry preserve: RBX, RBP, R13, R14
-const SSA_PICK: u8[13] = [0, 1, 2, 7, 6, 11, 10, 3, 5, 8, 9, 13, 14];
+const SSA_PICK: u8[13] = [0, 1, 2, 7, 11, 6, 3, 5, 8, 9, 10, 13, 14];
 const SSA_RESULTS: u8[7] = [0, 2, 1, 7, 11, 6, 10];
+const SSA_WIDE_ARGS: u8[7] = [7, 2, 1, 0, 11, 6, 10]; // RDI, RDX, RCX, RAX, R11, RSI, R10
 const SSA_VECTORS: i64 = 8;            // parameters in XMM0 to XMM7. The other generator takes functions with up to 4
 const SSA_XMM_COUNT: i64 = 11;        // XMM11 to XMM15 are free for moves
 
@@ -37,7 +40,7 @@ const LOC_NONE: i64 = -1;
 const USE_ANY: u8 = 0;
 const USE_REG: u8 = 1;
 
-const SSA_MAX_ENTRIES: i64 = 16;      // places where a function can make its frame
+const SSA_MAX_ENTRIES: i64 = 48;      // places where a function can make its frame
 
 struct SsaInstr {
     op: u16 = 0,           // 0 for one that became part of another
@@ -134,7 +137,9 @@ fn ssa_mark(s: Ssa&) {
         s.work.pop();
         let x = s.values[v];
         if x.op == SO_PHI || x.op == SO_CALL {
+            let is_cas = x.op == SO_CALL && x.scale == 0 && (x.imm as i64) == s.cas_func;
             for k in 0..x.b {
+                if is_cas && k == 1 { continue; }
                 if x.op == SO_PHI {
                     let p = s.pred_pool[s.blocks[x.bb].pred + k];
                     if s.args[x.a + k] < 0 || !ssa_reaches(s, p, x.bb) { s.args[x.a + k] = -1; continue; }
@@ -197,7 +202,8 @@ fn ssa_find_tails(s: Ssa&, m: const wdec::Module&) {
         if f == own || s.labels[f] < 0 { continue; }
         let ty = m.subtypes[wdec_func_type(m, f as! u32)];
         if ssa_width(m, ty.start1, ty.len1) > ty.len1 { continue; }
-        if ty.len1 > VS_FAST_ARGS.len || ssa_rest(ty.len2) > 0 || ty.len2 < s.results { continue; }
+        let arg_limit = if f < s.wide_args.len && s.wide_args[f] { if s.six_abi { 6 } else { SSA_WIDE_ARGS.len } } else { VS_FAST_ARGS.len };
+        if ty.len1 > arg_limit || ssa_rest(ty.len2) > 0 || ty.len2 < s.results { continue; }
         var passes = true;
         let way = if ret == b { -1 } else { ssa_pred_index(s, ret, b) };
         for k in 0..s.results {
@@ -281,17 +287,53 @@ fn ssa_calls_last(s: Ssa&) {
     s.work.clear();
     for b in s.ra_layout {
         for i in s.blocks[b].lo..s.blocks[b].hi {
-            let op = s.values[s.list[i]].op;
+            let x = s.values[s.list[i]];
+            if !x.live { continue; }
+            let op = x.op;
+            if op == SO_CALL && x.scale == 0 && (x.imm as i64) == s.cas_func { continue; }
             if op == SO_CALL || op == 0x40 || op == 0xFC0A || op == 0xFC0B { s.marks[b] = 1; s.work.push(b); break; }
         }
     }
-    if s.work.len == 0 || s.marks[s.ra_layout[0]] != 0 { return; }
-    while s.work.len > 0 {
-        let b = s.work[s.work.len - 1];
-        s.work.pop();
-        for k in 0..ssa_succ_count(s, b) {
-            let t = ssa_succ(s, b, k);
-            if s.marks[t] == 0 { s.marks[t] = 1; s.work.push(t); }
+    if s.work.len == 0 {
+        let entry = s.ra_layout[0];
+        let entry_freq = s.blocks[entry].freq;
+        if entry_freq <= 0.0 || s.ra_layout.len < 3 { return; }
+        // Reverse BFS from hot blocks so cold suffixes (probe loops, slow branches) move
+        // after s.ra_part while guaranteeing no edge goes from cold back to hot.
+        s.marks[entry] = 2;
+        s.work.push(entry);
+        for b in s.ra_layout {
+            if s.marks[b] == 0 && s.blocks[b].freq >= entry_freq * 0.35 {
+                s.marks[b] = 2;
+                s.work.push(b);
+            }
+        }
+        while s.work.len > 0 {
+            let t = s.work[s.work.len - 1];
+            s.work.pop();
+            for k in 0..s.blocks[t].preds {
+                let p = s.pred_pool[s.blocks[t].pred + k];
+                if s.marks[p] == 0 && ssa_reaches(s, p, t) {
+                    s.marks[p] = 2;
+                    s.work.push(p);
+                }
+            }
+        }
+        var any_cold = false;
+        for b in s.ra_layout {
+            if s.marks[b] == 2 { s.marks[b] = 0; }
+            else { s.marks[b] = 1; any_cold = true; }
+        }
+        if !any_cold { return; }
+    } else {
+        if s.marks[s.ra_layout[0]] != 0 { return; }
+        while s.work.len > 0 {
+            let b = s.work[s.work.len - 1];
+            s.work.pop();
+            for k in 0..ssa_succ_count(s, b) {
+                let t = ssa_succ(s, b, k);
+                if s.marks[t] == 0 { s.marks[t] = 1; s.work.push(t); }
+            }
         }
     }
     var returns = false;
@@ -338,8 +380,19 @@ fn ssa_has_result(op: u16) -> bool {
     return !(op == SO_CALL || op == SO_CHECK || op == SO_COPY || op == SO_CLEAR || op >= SO_ENTRY && op <= SO_TRAP || ssa_stores(op) || op == 0x24 || op == 0xFC0A || op == 0xFC0B);
 }
 
-// Puts a constant into a register, once for each here.
+// Puts a constant into a register, once for each here (or reuses a hoisted preheader movi).
 fn ssa_movi(s: Ssa&, b: i64, c: i64) -> i64 {
+    if b >= 0 && b < s.ra_hoist_to.len {
+        let dom = s.ra_hoist_to[b];
+        if dom >= 0 {
+            var k = s.ra_hoist_lo[dom];
+            let hi = s.ra_hoist_hi[dom];
+            while k < hi {
+                if s.ra_hoist_pool[k] == c && s.ra_hoist_pool[k + 1] >= 0 { return s.ra_hoist_pool[k + 1]; }
+                k += 2;
+            }
+        }
+    }
     for k in 0..s.ra_movis.len / 2 { if s.ra_movis[k * 2] == c { return s.ra_movis[k * 2 + 1]; } }
     let x = s.values[c];
     let id = s.values.len;
@@ -549,9 +602,15 @@ fn ssa_lower_binary(s: Ssa&, b: i64, v: i64, isa: i32) {
         s.values[v].a = p as! i32;
         let u = ssa_begin(s);
         if isa >= 3 && k <= 12 {
-            ssa_emit_use(s, p, USE_REG);
-            ssa_emit_use(s, x.b, USE_REG);
-            ssa_finish(s, b, x.op, v, u);
+            if ssa_is_load(s, p, !w32) && ssa_absorb(s, b, p) {
+                ssa_use_load(s, p);
+                ssa_emit_use(s, x.b, USE_REG);
+                ssa_finish(s, b, x.op, v, u);
+            } else {
+                ssa_emit_use(s, p, USE_REG);
+                ssa_emit_use(s, x.b, USE_REG);
+                ssa_finish(s, b, x.op, v, u);
+            }
         } else {
             ssa_emit_use(s, p, USE_ANY, -1, true);
             ssa_emit_use(s, x.b, USE_ANY, 1);
@@ -568,6 +627,16 @@ fn ssa_lower_binary(s: Ssa&, b: i64, v: i64, isa: i32) {
             s.values[v].imm = s.values[x.b].imm;
             s.values[v].b = inner.b;
             s.values[v].scale = 0;
+            ssa_lower_lea(s, b, v);
+            return;
+        }
+        if k == 0 && inner.op == SO_LEA && inner.c == (if w32 { 1 } else { 0 }) && ssa_fits((inner.imm as! i64) + ssa_signed(w32, s.values[x.b].imm)) && ssa_absorb(s, b, x.a) {
+            s.values[v].op = SO_LEA;
+            s.values[v].a = inner.a;
+            s.values[v].b = inner.b;
+            s.values[v].c = inner.c;
+            s.values[v].scale = inner.scale;
+            s.values[v].imm = ((inner.imm as! i64) + ssa_signed(w32, s.values[x.b].imm)) as! u64;
             ssa_lower_lea(s, b, v);
             return;
         }
@@ -662,27 +731,51 @@ fn ssa_width(m: const wdec::Module&, start: i64, len: i64) -> i64 {
 
 // Adds the place of each parameter of a function with a register entry: a register, or -1 - k for word k of those on the
 // stack, which are pushed in order. Gives the count of these.
-fn ssa_places(m: const wdec::Module&, ty: wtype::SubTypeRec, places: i64[>..]&) -> i64 {
+fn ssa_places(m: const wdec::Module&, ty: wtype::SubTypeRec, places: i64[>..]&, arg_regs: i64 = 5) -> i64 {
+    let limit: i64 = arg_regs;
     var scalars: i64 = 0;
     var vectors: i64 = 0;
     for i in 0..ty.len1 {
         if m.val_types[ty.start1 + i].kind == wtype::ValKind.V128 { places.push(LOC_XMM + vectors); vectors += 1; continue; }
-        places.push(if scalars < 5 { VS_FAST_ARGS[scalars] as i64 } else { 4 - scalars });
+        places.push(if scalars < limit { SSA_WIDE_ARGS[scalars] as i64 } else { limit - 1 - scalars });
         scalars += 1;
     }
-    return max(scalars - 5, 0);
+    return max(scalars - limit, 0);
 }
 
 fn ssa_lower_call(s: Ssa&, m: const wdec::Module&, b: i64, v: i64, i: i64) {
     let x = s.values[v];
     let table = x.scale == 1;
     let f = x.imm as i64;
+    if !table && f == s.cas_func {
+        let p = ssa_reg(s, b, s.args[x.a]);
+        let q = ssa_reg(s, b, s.args[x.a + 3]);
+        s.args[x.a] = p;
+        s.args[x.a + 3] = q;
+        let u = ssa_begin(s);
+        ssa_emit_use(s, s.args[x.a + 2], USE_ANY, 0);
+        ssa_emit_use(s, p, USE_REG, -1, true);
+        ssa_emit_use(s, q, USE_REG, -1, true);
+        let defs = s.ra_defs.len;
+        for j in i + 1..s.blocks[b].hi {
+            let r = s.list[j];
+            if s.values[r].op != SO_RESULT || s.values[r].a != v { break; }
+            if !s.values[r].live { continue; }
+            s.ra_at[r] = s.ra_code.len;
+            s.values[r].zero = true;
+            s.ra_defs.push(SsaDef { value: r as! i32, fixed: 0, .. });
+        }
+        s.ra_writes += 1;
+        s.ra_code.push(SsaInstr { op: SO_CAS, value: v as! i32, bb: b as! i32, uses: u as! i32, uses_len: (s.ra_uses.len - u) as! i32, defs: defs as! i32, defs_len: (s.ra_defs.len - defs) as! i32, clobber: 1, xmm: false });
+        return;
+    }
     let ty = ssa_callee_type(m, x);
     let fast = table || s.labels[f] >= 0;
     let u = ssa_begin(s);
     let width = ssa_width(m, ty.start1, ty.len1);
     let own = s.places.len;
-    let words = if fast { ssa_places(m, ty, s.places) } else { width };
+    let arg_regs: i64 = if !table && f < s.wide_args.len && s.wide_args[f] { if s.six_abi { 6 } else { 7 } } else { 5 };
+    let words = if fast { ssa_places(m, ty, s.places, arg_regs) } else { width };
     let bytes = (words + (if fast { ssa_rest(ty.len2) } else { 0 })) * 8;
     var at = width;
     s.ra_out_bytes = max(s.ra_out_bytes, bytes);
@@ -748,6 +841,105 @@ fn ssa_lower(s: Ssa&, m: const wdec::Module&, params: i64, isa: i32) {
     s.ra_at.resize(s.values.len, -1);
     s.ra_out_bytes = 0;
     s.ra_writes = 0;
+    // Plan loop-invariant 64-bit constant (SO_MOVI) hoisting for call-free loops.
+    let nb = s.blocks.len;
+    s.ra_hoist_to.clear();
+    s.ra_hoist_to.resize(nb, -1);
+    s.ra_hoist_lo.clear();
+    s.ra_hoist_lo.resize(nb, 0);
+    s.ra_hoist_hi.clear();
+    s.ra_hoist_hi.resize(nb, 0);
+    s.ra_hoist_pool.clear();
+    var lpos: i64[>..] = [];
+    lpos.resize(nb, -1);
+    for b, idx in s.ra_layout { lpos[b] = idx; }
+    var loop_calls: bool[>..] = [];
+    loop_calls.resize(nb, false);
+    var func_has_call = false;
+    for b in s.ra_layout {
+        var h = s.blocks[b].header;
+        var has_call = false;
+        for i in s.blocks[b].lo..s.blocks[b].hi {
+            let x = s.values[s.list[i]];
+            if !x.live { continue; }
+            if x.op == SO_CALL && x.scale == 0 && (x.imm as i64) == s.cas_func { continue; }
+            if x.op == SO_CALL || x.op == 0x40 || x.op == 0xFC0A || x.op == 0xFC0B { has_call = true; func_has_call = true; break; }
+        }
+        if has_call {
+            while h >= 0 { loop_calls[h] = true; h = s.blocks[h].outer; }
+        }
+    }
+    var any_hoist = false;
+    for b in s.ra_layout {
+        var h = s.blocks[b].header;
+        var top: i64 = -1;
+        while h >= 0 && !loop_calls[h] { top = h; h = s.blocks[h].outer; }
+        if top < 0 { continue; }
+        // Prefer a dedicated outside preheader block (after loop-entry guard branches) over idom.
+        var pre: i64 = -1;
+        var outside_preds: i64 = 0;
+        for k in 0..s.blocks[top].preds {
+            let p = s.pred_pool[s.blocks[top].pred + k];
+            if !ssa_inside(s, p, top) {
+                outside_preds += 1;
+                pre = p;
+            }
+        }
+        let dom = if outside_preds == 1 && pre >= 0 && s.blocks[pre].term == SO_JUMP && lpos[pre] >= 0 && lpos[pre] < lpos[b] { pre } else { s.blocks[top].idom };
+        if dom < 0 || lpos[dom] < 0 || lpos[dom] >= lpos[b] || s.blocks[dom].cold { continue; }
+        if dom == 0 && s.blocks[dom].term == SO_BRANCH && s.blocks[top].freq <= s.blocks[dom].freq * 1.5 { continue; }
+        if s.ra_part > 0 && lpos[dom] < s.ra_part && lpos[b] >= s.ra_part { continue; }
+        if s.blocks[b].freq <= s.blocks[dom].freq * 2.5 { continue; }
+        s.ra_hoist_to[b] = dom;
+        any_hoist = true;
+    }
+    if any_hoist {
+        let hoist_cap: i64 = if !func_has_call { 3 } else { 4 };
+        var hdoms: i64[>..] = [];
+        var hconsts: i64[>..] = [];
+        var ops: i64[3] = [0; 3];
+        for b in s.ra_layout {
+            let dom = s.ra_hoist_to[b];
+            if dom < 0 { continue; }
+            for i in s.blocks[b].lo..s.blocks[b].hi {
+                let v = s.list[i];
+                let x = s.values[v];
+                if !x.live || x.op == SO_RESULT || x.op == SO_PARAM { continue; }
+                let n = ssa_operands(s, v, ops);
+                for k in 0..n {
+                    let opv = ops[k];
+                    if opv >= 0 && ssa_is_const(s, opv) {
+                        let cx = s.values[opv];
+                        if cx.ty == ST_INT && !ssa_fits(cx.imm as! i64) {
+                            var dup = false;
+                            var cnt: i64 = 0;
+                            for j in 0..hdoms.len {
+                                if hdoms[j] == dom {
+                                    cnt += 1;
+                                    if hconsts[j] == opv { dup = true; break; }
+                                }
+                            }
+                            if !dup && cnt < hoist_cap {
+                                hdoms.push(dom);
+                                hconsts.push(opv);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for b in s.ra_layout {
+            let lo = s.ra_hoist_pool.len;
+            for j in 0..hdoms.len {
+                if hdoms[j] == b {
+                    s.ra_hoist_pool.push(hconsts[j]);
+                    s.ra_hoist_pool.push(-1);
+                }
+            }
+            s.ra_hoist_lo[b] = lo;
+            s.ra_hoist_hi[b] = s.ra_hoist_pool.len;
+        }
+    }
     // Comparisons that only decide a branch or a selection are part of it.
     for b in s.ra_layout {
         for i in s.blocks[b].lo..s.blocks[b].hi {
@@ -899,11 +1091,21 @@ fn ssa_lower(s: Ssa&, m: const wdec::Module&, params: i64, isa: i32) {
             if q >= 0 { ssa_emit_use(s, q, USE_REG); }
             ssa_finish(s, b, op, v, u);
         }
+        if s.ra_hoist_lo[b] < s.ra_hoist_hi[b] {
+            var hk = s.ra_hoist_lo[b];
+            let hhi = s.ra_hoist_hi[b];
+            while hk < hhi {
+                let hc = s.ra_hoist_pool[hk];
+                s.ra_hoist_pool[hk + 1] = ssa_movi(s, b, hc);
+                hk += 2;
+            }
+        }
         let term = s.blocks[b].term;
         let c = s.blocks[b].cond;
         if term == SO_BRANCH {
             var u: i64 = -1;
-            if s.values[c].folded { u = ssa_begin(s); ssa_lower_joined(s, b, c); }
+            if s.values[c].op == SO_CONST { u = ssa_begin(s); }
+            else if s.values[c].folded { u = ssa_begin(s); ssa_lower_joined(s, b, c); }
             else {
                 u = ssa_lower_zero(s, b, c);
                 if u < 0 { u = ssa_begin(s); ssa_emit_use(s, c, USE_ANY); }
@@ -917,7 +1119,8 @@ fn ssa_lower(s: Ssa&, m: const wdec::Module&, params: i64, isa: i32) {
             let x = s.values[s.blocks[b].tail];
             let f = x.imm as i64;
             let own = s.places.len;
-            let _ = ssa_places(m, m.subtypes[wdec_func_type(m, f as! u32)], s.places);
+            let arg_regs: i64 = if f < s.wide_args.len && s.wide_args[f] { if s.six_abi { 6 } else { 7 } } else { 5 };
+            let _ = ssa_places(m, m.subtypes[wdec_func_type(m, f as! u32)], s.places, arg_regs);
             let u = ssa_begin(s);
             for k in 0..x.b { ssa_emit_use(s, s.args[x.a + k], USE_ANY, s.places[own + k]); }
             s.places.resize(own, 0);
@@ -1257,13 +1460,18 @@ fn ssa_place(s: const Ssa&, lo: i64, hi: i64) -> i64 {
     let top = ssa_legal(s, hi);
     if top <= lo { return top; }
     var best = top;
-    var b = ssa_block_at(s, top);
+    let top_b = ssa_block_at(s, top);
+    var b = top_b;
     var freq = s.blocks[b].freq;
     var steps: i64 = 0;
     var from = s.blocks[b].from;
     while from > lo && steps < 64 {
-        let f = s.blocks[ssa_block_at(s, from)].freq;
-        if f < freq * 0.99 { best = from; freq = f; }
+        let fb = ssa_block_at(s, from);
+        let fh = s.blocks[fb].header;
+        if ssa_dominates(s, fb, top_b) && (fh < 0 || ssa_inside(s, top_b, fh)) {
+            let f = s.blocks[fb].freq;
+            if f < freq * 0.99 { best = from; freq = f; }
+        }
         if from == 0 { break; }
         b = ssa_block_at(s, from - 4);
         from = s.blocks[b].from;
@@ -1301,13 +1509,17 @@ fn ssa_leave_at(s: const Ssa&, i: i64, before: i64) -> i64 {
     var p = s.ra_intervals[i].point;
     while p >= 0 && s.ra_points[p].pos <= pos { lo = max(lo, s.ra_points[p].pos); p = s.ra_points[p].next; }
     var best = pos;
+    let end_b = ssa_block_at(s, pos);
     var freq = 1.0e300;
     var at = pos;
     for _ in 0..64 {
         let b = ssa_block_at(s, at);
         at = s.blocks[b].from;
         if at <= lo { break; }
-        if s.blocks[b].freq <= freq { best = at; freq = s.blocks[b].freq; }
+        let bh = s.blocks[b].header;
+        if ssa_dominates(s, b, end_b) && (bh < 0 || ssa_inside(s, end_b, bh)) {
+            if s.blocks[b].freq < freq { best = at; freq = s.blocks[b].freq; }
+        }
         at -= 4;
     }
     return best;
@@ -1357,10 +1569,30 @@ fn ssa_spill(s: Ssa&, i: i64, after: i64 = 0) {
     let start = max(s.ra_intervals[i].start as i64, after);
     s.ra_intervals[i].reg = -1;
     let need = ssa_next_point(s, i, s.ra_intervals[i].start, USE_REG);
-    if need == SSA_FAR { return; }
-    let at = ssa_place(s, start, need);
-    if at <= start { s.failed = true; return; }
-    ssa_push(s, ssa_split(s, i, at));
+    if need != SSA_FAR {
+        let at = ssa_place(s, start, need);
+        if at <= start { s.failed = true; return; }
+        ssa_push(s, ssa_split(s, i, at));
+    }
+    let v = s.ra_intervals[i].value;
+    if s.values[v].ty == ST_INT && s.values[v].op != SO_MOVI && s.ra_first[v] != i
+        && s.ra_intervals[i].point < 0 && s.ra_intervals[i].start >= s.ra_scan_pos
+        && (s.ra_intervals[i].next >= 0 || s.blocks[ssa_block_at(s, s.ra_intervals[i].end - 1)].depth > 0)
+        && ssa_blocked_xmm(s, i) >= s.ra_intervals[i].end {
+        var prev = s.ra_first[v];
+        while prev >= 0 && s.ra_intervals[prev].next != i { prev = s.ra_intervals[prev].next; }
+        if prev >= 0 && s.ra_intervals[prev].reg >= 0 {
+            for r in 0..SSA_XMM_COUNT {
+                let xr = LOC_XMM + r;
+                if s.ra_active[xr] >= 0 { continue; }
+                var ok = true;
+                for x in s.ra_inactive {
+                    if s.ra_intervals[x].reg == xr && ssa_meet(s, i, x) != SSA_FAR { ok = false; break; }
+                }
+                if ok { ssa_assign(s, i, xr, SSA_FAR); return; }
+            }
+        }
+    }
 }
 
 fn ssa_weight(s: const Ssa&, i: i64) -> f64 {
@@ -1481,6 +1713,20 @@ fn ssa_allocate(s: Ssa&) {
         if c.xmm { s.ra_crossing.push(i * 4 + 1); }
     }
     s.ra_weight.push(weight);
+    s.ra_frame_freq = s.blocks[0].freq;
+    if s.ra_part > 0 {
+        let cut = s.blocks[s.ra_layout[s.ra_part]].from;
+        var ff = 0.0;
+        for k in s.ra_part..s.ra_layout.len {
+            let b = s.ra_layout[k];
+            for j in 0..s.blocks[b].preds {
+                let p = s.pred_pool[s.blocks[b].pred + j];
+                if !ssa_reaches(s, p, b) { continue; }
+                if s.blocks[p].from < cut { ff += min(s.blocks[p].freq, s.blocks[b].freq); }
+            }
+        }
+        s.ra_frame_freq = min(max(ff, 0.05), s.blocks[0].freq);
+    }
     // The intervals in order of their start. The heap only has the parts that come later.
     s.ra_queue.clear();
     for x, i in s.ra_intervals { s.ra_queue.push((x.start as i64) << 32 | i); }
@@ -1494,6 +1740,7 @@ fn ssa_allocate(s: Ssa&) {
             queued += 1;
         } else { i = ssa_next(s); }
         let start = s.ra_intervals[i].start;
+        s.ra_scan_pos = start;
         let v = s.ra_intervals[i].value;
         if start >= s.ra_change { ssa_advance(s, start); }
         // A parameter that came on the stack is in its slot already.
@@ -1526,7 +1773,8 @@ fn ssa_assign(s: Ssa&, i: i64, r: i64, free: i64) {
         var last = start;
         var p = s.ra_intervals[i].point;
         while p >= 0 && s.ra_points[p].pos < free { last = max(last, s.ra_points[p].pos); p = s.ra_points[p].next; }
-        let at = ssa_place(s, max(last, start), free);
+        let raw_at = ssa_place(s, max(last, start), free);
+        let at = if raw_at > start { ssa_leave_loops(s, i, raw_at) } else { raw_at };
         if at <= start { s.failed = true; return; }
         ssa_push(s, ssa_split(s, i, at));
     }
@@ -1534,6 +1782,33 @@ fn ssa_assign(s: Ssa&, i: i64, r: i64, free: i64) {
     s.ra_active[r] = i;
     s.ra_change = min(s.ra_change, s.ra_spans[s.ra_intervals[i].span].hi as i64);
     if r < 16 && s.pres >> (r as u32) & 1 != 0 { s.ra_used |= (1 as u32) << (r as u32); }
+}
+
+fn ssa_in_loop(s: const Ssa&, i: i64) -> bool {
+    var p = s.ra_intervals[i].point;
+    var n: i64 = 0;
+    while p >= 0 && n < 32 {
+        if s.blocks[ssa_block_at(s, s.ra_points[p].pos)].depth > 0 { return true; }
+        p = s.ra_points[p].next;
+        n += 1;
+    }
+    return false;
+}
+
+// 0 if not used in loop h, 1 if only USE_ANY in h, 2 if any USE_REG in h.
+fn ssa_used_in_loop(s: const Ssa&, i: i64, h: i64) -> i64 {
+    let from = s.blocks[h].from;
+    var best: i64 = 0;
+    var p = s.ra_intervals[i].point;
+    while p >= 0 {
+        let pos = s.ra_points[p].pos;
+        if pos >= from && ssa_inside(s, ssa_block_at(s, pos), h) {
+            if s.ra_points[p].kind == USE_REG { return 2; }
+            best = 1;
+        }
+        p = s.ra_points[p].next;
+    }
+    return best;
 }
 
 fn ssa_try_int(s: Ssa&, i: i64) {
@@ -1555,15 +1830,37 @@ fn ssa_try_int(s: Ssa&, i: i64) {
     for r in SSA_PICK { if (s.vol | s.ra_used) >> (r as u32) & 1 != 0 && (most < 0 || free[r] > free[most]) { most = r as i64; } }
     // A register that is not in use yet has to be saved and restored.
     var fresh: i64 = -1;
-    for r in SSA_PICK { if s.pres >> (r as u32) & 1 != 0 && s.ra_used >> (r as u32) & 1 == 0 && free[r] >= end { fresh = r as i64; break; } }
-    if fresh >= 0 && ssa_weight(s, i) + (if s.ra_first[s.ra_intervals[i].value] == i { 0.0 } else { 0.5 }) > 2.0 { ssa_assign(s, i, fresh, SSA_FAR); return; }
+    var fresh_part: i64 = -1;
+    for r in SSA_PICK {
+        if s.pres >> (r as u32) & 1 != 0 && s.ra_used >> (r as u32) & 1 == 0 {
+            if free[r] >= end { fresh = r as i64; break; }
+            if fresh_part < 0 || free[r] > free[fresh_part] { fresh_part = r as i64; }
+        }
+    }
+    let in_bare = s.ra_part > 0 && start < s.blocks[s.ra_layout[s.ra_part]].from;
+    let ffreq = s.ra_frame_freq;
+    let in_loop = ssa_in_loop(s, i);
+    let thresh = if in_bare { if ffreq < s.blocks[0].freq * 0.65 { 12.0 * s.blocks[0].freq } else { 4.0 * s.blocks[0].freq } } else if in_loop { 0.25 * ffreq } else if s.ra_used != 0 { 1.0 * ffreq } else { 2.0 * ffreq };
+    if fresh >= 0 {
+        if ssa_weight(s, i) + (if s.ra_first[s.ra_intervals[i].value] == i { 0.0 } else { 0.5 }) > thresh { ssa_assign(s, i, fresh, SSA_FAR); return; }
+    } else if fresh_part >= 0 && ssa_legal(s, free[fresh_part]) > start && (most < 0 || free[fresh_part] > free[most]) {
+        let any_fp = ssa_next_point(s, i, start + 1, USE_ANY);
+        if any_fp < free[fresh_part] && ssa_weight(s, i) + (if s.ra_first[s.ra_intervals[i].value] == i { 0.0 } else { 0.5 }) > thresh {
+            ssa_assign(s, i, fresh_part, free[fresh_part]);
+            return;
+        }
+    }
     let need = ssa_next_point(s, i, start, USE_REG);
     if most >= 0 && ssa_legal(s, free[most]) > start {
         // Worth it only if something happens before the register is lost.
         let any = ssa_next_point(s, i, start + 1, USE_ANY);
         if any < free[most] || need <= start + 1 { ssa_assign(s, i, most, free[most]); return; }
     }
-    if fresh >= 0 && need > start + 1 { ssa_spill(s, i); return; }
+    if fresh >= 0 {
+        if need > start + 1 { ssa_spill(s, i); return; }
+        ssa_assign(s, i, fresh, SSA_FAR);
+        return;
+    }
     ssa_take(s, i, lost, 0);
 }
 
@@ -1595,8 +1892,13 @@ const CHEAP_TIMES: i64 = 1000000;
 // Whether an interval can stay in its slot in the loop at h without more than a few reads of it.
 fn ssa_cheap(s: const Ssa&, i: i64, h: i64, pos: i64) -> bool {
     let from = s.blocks[h].from;
-    if s.ra_intervals[s.ra_first[s.ra_intervals[i].value]].start >= from { return false; }
+    let v = s.ra_intervals[i].value;
+    if s.ra_intervals[s.ra_first[v]].start >= from { return false; }
     if s.ra_intervals[i].start < from && pos > from && ssa_leave_loops(s, i, pos) > from { return false; }
+    let g = s.ra_global[v];
+    if g >= 0 && ssa_bit(s.ra_live_in[h * s.ra_words..], g) {
+        return ssa_used_in_loop(s, i, h) < 2;
+    }
     var p = s.ra_intervals[i].point;
     while p >= 0 && s.ra_points[p].pos < pos { p = s.ra_points[p].next; }
     return p < 0 || s.ra_points[p].kind == USE_ANY || !ssa_inside(s, ssa_block_at(s, s.ra_points[p].pos), h);
@@ -1606,7 +1908,9 @@ fn ssa_cheap(s: const Ssa&, i: i64, h: i64, pos: i64) -> bool {
 fn ssa_take(s: Ssa&, i: i64, lost: const i64[32]&, base: i64) {
     let start = s.ra_intervals[i].start;
     let from = if start & 3 == 1 { start } else { start & ~3 };
+    let h = s.blocks[ssa_block_at(s, start)].header;
     var next: i64[32] = [0; 32];
+    var in_h: bool[32] = [false; 32];
     for r in base..base + 16 {
         let allowed = if base == 0 { (s.vol | s.pres) >> (r as u32) & 1 != 0 } else { r < base + SSA_XMM_COUNT };
         if allowed { next[r] = SSA_FAR; }
@@ -1615,6 +1919,13 @@ fn ssa_take(s: Ssa&, i: i64, lost: const i64[32]&, base: i64) {
             next[r] = ssa_next_point(s, x, from, USE_ANY);
             // An interval that starts here as well can only give its register up as a whole.
             if next[r] <= (if s.ra_intervals[x].start >= ssa_legal(s, start) { start | 3 } else { start }) { next[r] = 0; }
+            else if h >= 0 {
+                if next[r] < SSA_FAR && ssa_inside(s, ssa_block_at(s, next[r]), h) { in_h[r] = true; }
+                else {
+                    let g = s.ra_global[s.ra_intervals[x].value];
+                    if g >= 0 && ssa_bit(s.ra_live_in[h * s.ra_words..], g) && ssa_used_in_loop(s, x, h) > 0 { in_h[r] = true; }
+                }
+            }
         }
     }
     for x in s.ra_inactive {
@@ -1623,23 +1934,37 @@ fn ssa_take(s: Ssa&, i: i64, lost: const i64[32]&, base: i64) {
         next[r] = min(next[r], ssa_next_point(s, x, from, USE_ANY));
     }
     var best: i64 = -1;
-    for r in base..base + 16 { if next[r] > 0 && ssa_legal(s, lost[r]) > start && (best < 0 || min(next[r], lost[r]) > min(next[best], lost[best])) { best = r; } }
+    for r in base..base + 16 {
+        if next[r] <= 0 || ssa_legal(s, lost[r]) <= start { continue; }
+        if best < 0 { best = r; continue; }
+        if h >= 0 && in_h[r] != in_h[best] {
+            // Prefer evicting a value not used inside loop h over one used on every iteration of h.
+            if !in_h[r] && min(next[r], lost[r]) > start + CHEAP_NEAR { best = r; }
+            continue;
+        }
+        if min(next[r], lost[r]) > min(next[best], lost[best]) { best = r; }
+    }
     let need = ssa_next_point(s, i, start, USE_REG);
     var any = ssa_next_point(s, i, start, USE_ANY);
-    let h = s.blocks[ssa_block_at(s, start)].header;
     if h >= 0 {
         // Better a value that the loop only reads: it is in its slot already, and instructions can read it there.
         var cheap: i64 = -1;
         for r in base..base + 16 {
             if s.ra_active[r] < 0 || next[r] <= start + CHEAP_NEAR || lost[r] < next[r] && lost[r] < SSA_FAR { continue; }
-            if (cheap < 0 || next[r] > next[cheap]) && ssa_cheap(s, s.ra_active[r], h, start) { cheap = r; }
+            if (cheap < 0 || (!in_h[r] && in_h[cheap]) || (in_h[r] == in_h[cheap] && next[r] > next[cheap])) && ssa_cheap(s, s.ra_active[r], h, start) { cheap = r; }
         }
         if cheap >= 0 && cheap != best && !ssa_cheap(s, i, h, start) {
-            if best < 0 || (next[cheap] - start) * CHEAP_TIMES >= min(next[best], lost[best]) - start { best = cheap; any = start; }
+            if best < 0 || (!in_h[cheap] && in_h[best]) || (next[cheap] - start) * CHEAP_TIMES >= min(next[best], lost[best]) - start { best = cheap; any = start; }
         }
     }
     if best < 0 || need > start + 1 && any >= min(next[best], lost[best]) {
         if need <= start { s.failed = true; return; }
+        ssa_spill(s, i);
+        return;
+    }
+    if h >= 0 && in_h[best] && need > start + 1 && s.ra_active[best] >= 0 &&
+        s.blocks[ssa_block_at(s, start)].freq < s.blocks[h].freq * 0.5 &&
+        ssa_weight(s, i) < ssa_weight(s, s.ra_active[best]) {
         ssa_spill(s, i);
         return;
     }
@@ -1751,10 +2076,14 @@ fn ssa_resolve(s: Ssa&) {
             }
         }
     }
+    let bare_cut: i64 = if s.ra_part > 0 { s.blocks[s.ra_layout[s.ra_part]].from } else { -1 };
+    let bare_bonus: f64 = if s.ra_part > 0 { 6.0 * (s.blocks[0].freq - s.ra_frame_freq) } else { 0.0 };
     for v in 0..s.values.len {
         let i = s.ra_first[v];
         if i < 0 || !s.ra_slotted[v] || s.values[v].op == SO_MOVI { continue; }
-        if s.ra_intervals[i].reg >= 0 && s.ra_out_cost[v] >= s.blocks[s.values[v].bb].freq { s.ra_stored[v] = true; }
+        let def_freq = s.blocks[s.values[v].bb].freq;
+        if bare_cut > 0 && s.blocks[s.values[v].bb].from < bare_cut && (s.ra_frame_freq < s.blocks[0].freq * 0.95 || s.ra_out_cost[v] < def_freq + bare_bonus) { continue; }
+        if s.ra_intervals[i].reg >= 0 && s.ra_out_cost[v] >= def_freq { s.ra_stored[v] = true; }
     }
 }
 
@@ -1873,6 +2202,7 @@ fn ssa_slots(s: Ssa&, pushes: i64, params: i64) {
     }
     for v in 0..s.values.len { if s.ra_home[v] < 0 && s.marks[v] != v { s.ra_home[v] = s.ra_home[s.marks[v]]; } }
     s.ra_frame = top;
+    s.ra_bare_delta = top + pushes * 8;
     s.ra_back = top + pushes * 8 + 8 + s.extra * 8;
     for p in 0..params {
         if s.places[p] >= 0 { continue; }
