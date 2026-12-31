@@ -8,6 +8,7 @@ import ir;
 
 const NOWHERE: i32 = -1;
 const FOLDED: i32 = -2; // computed by the instruction that uses it
+const AGAIN: i32 = -3;  // another value plus a constant, computed at each use
 const SLOT: i64 = 64;
 const INCOMING: i64 = 0x100000;
 const OUTGOING: i64 = 0x200000;
@@ -33,7 +34,7 @@ var start: u32[>..] = []; var last: u32[>..] = []; var weight: f32[>..] = [];
 var home: i32[>..] = []; var hint: i32[>..] = [];
 var writes_before: u32[>..] = [];
 var saved: u32[>..] = []; // the slot of a value, if it has one, plus 1
-var until: u32[>..] = []; // where a value leaves its register for its slot
+var until: u32[>..] = []; // where a value leaves its register for its slot, or is AGAIN from there if it has none
 var near: u32[>..] = []; // its next use, if that is in the same block
 var touched: Touch2[>..] = [];
 var copies: Copy[>..] = [];
@@ -103,9 +104,11 @@ fn number() {
 }
 
 var use_pos: i64 = 0; var use_loop: i64 = 0; var use_weight: f32 = 1.0; var use_block: i64 = 0; var use_writes: i64 = 0;
+var exact: bool = false; var placed: u8[>..] = []; // values with a user that needs them in a place
 fn use_here(v: i64) {
     let x .= ins[v];
     if x.op == CONST || v == 0 { return; }
+    if exact { placed[v] = 1; }
     var end = use_pos;
     var l = use_loop;
     let b = x.bb;
@@ -207,6 +210,7 @@ fn lifetimes() {
     last.clear(); last.resize(n, 0); weight.clear(); weight.resize(n, 0.0);
     home.clear(); home.resize(n, NOWHERE); hint.clear(); hint.resize(n, NOWHERE);
     near.clear(); near.resize(n, 0x7fffffff); touched.clear();
+    placed.clear(); placed.resize(n, 0);
     out_words = 0;
     var bi = blocks.len;
     while bi > 0 {
@@ -218,13 +222,14 @@ fn lifetimes() {
         var i = first + block_len[bi];
         // Writes up to the end of the block.
         if i > first { let v = seq[i - 1]; use_writes = writes_before[v] + (if writes_memory(ins[v].op) { 1 } else { 0 }); }
+        exact = false;
         if b.cond != 0 && b.term == BR { use_branch(b.cond); }
+        if b.term == SWITCH { use_here(b.cond); }
         // The blocks on the way take care of the other edges.
         if b.via != 0 { use_edge(vias[b.via].edge); }
         else if b.term == JMP { use_edge(b.e0); }
         else if b.term == BR { use_edge(b.e0); use_edge(b.e1); }
         else if b.term == SWITCH {
-            use_here(b.cond);
             for k in b.e1 { if k == 0 || args[(b.e0 as i64) + k] != args[(b.e0 as i64) + k - 1] { use_edge(args[(b.e0 as i64) + k]); } }
         }
         else if b.term == RET {
@@ -243,6 +248,7 @@ fn lifetimes() {
             let op: i64 = x.op;
             use_pos = start[v]; use_writes = writes_before[v];
             if home[v] == FOLDED { continue; }
+            exact = !((op >= 0x28 && op <= 0x8a) || op == CALL || op == CALLI || op == CHECK || op == COPY || op == FILL || op == GSET || op == LOW);
             // Only dead values used it.
             if last[v] == 0 { uses[v] = 0; }
             if uses[v] == 0 && !is_effect(op) {
@@ -332,8 +338,24 @@ fn fold_carry(v: i64) -> bool {
     return true;
 }
 
+// The slot of a value that is a source of this one, or the other way around, saves a move.
+fn same_slot(v: i64, x: i64) -> bool {
+    if saved[x] == 0 || slots[saved[x] - 1] > start[v] { return false; }
+    slots[saved[x] - 1] = last[v]; saved[v] = saved[x];
+    return true;
+}
 fn new_slot(v: i64) -> i64 {
     let from = start[v]; let to = last[v];
+    if ins[v].op == PHI {
+        var e: i64 = blocks[ins[v].bb].edges; // none for a loop
+        for _ in 8 {
+            if same_slot(v, phi_ops[ins[v].imm + edges[e].idx]) { return SLOT - 1 + saved[v]; }
+            e = edges[e].next;
+            if e == 0 { break; }
+        }
+    }
+    let h: i64 = hint[v];
+    if h > 0 && ins[h].op == PHI && same_slot(v, h) { return SLOT - 1 + saved[v]; }
     let lo = if slots.len > 24 { slots.len - 24 } else { 0 };
     for i in lo..slots.len { if slots[i] <= from { slots[i] = to; return SLOT + i; } }
     slots.push(to);
@@ -354,6 +376,16 @@ fn give(v: i64, r: i64) {
     }
 }
 fn free_at(r: i64, pos: i64) -> bool { return busy[r] <= pos; }
+var lasting: u8[>..] = []; // 1 for values that others are computed from, 2 for those
+var lent_to: u32[>..] = []; // where a register that was lent comes back
+// Adding a constant again costs no more than reading the sum from a slot.
+fn again(v: i64, pos: i64) -> bool {
+    let x .= ins[v];
+    if x.op != 0x7c || !is_const(x.b) || !fits32(ins[x.b].imm) || saved[v] != 0 || placed[v] != 0 || lasting[v] == 1 { return false; }
+    if last[x.a] < last[v] || lasting[x.a] == 2 || lent_to[x.a] > pos { return false; }
+    lasting[v] = 2; lasting[x.a] = 1;
+    return true;
+}
 fn slot_of(v: i64) { if saved[v] == 0 { saved[v] = (new_slot(v) - SLOT + 1) as! u32; } }
 // What holds a register has it up to a position and is in its slot from there.
 fn take(r: i64, pos: i64) {
@@ -369,10 +401,10 @@ fn take(r: i64, pos: i64) {
         open[r] = 0;
     }
     else if busy[r] > pos {
-        slot_of(h);
         var from = pos; var l = now_loop;
         // A loop comes back with the value in one place, so it is that for all of the loop.
         while l != 0 && ins[h].bb < loops[l].header { from = block_pos[loops[l].header]; l = loops[l].parent; }
+        if !again(h, from) { slot_of(h); }
         until[h] = from as! u32;
         // Phis, parameters and results of a call arrive together.
         if ins[h].op == now_group { home[h] = (saved[h] + SLOT - 1) as! i32; }
@@ -433,9 +465,11 @@ fn lend_edge(b: i64, e: i64) {
 }
 fn lend(v: i64, r: i64) -> bool {
     let h: i64 = holder[r]; let o: i64 = ins[v].op;
+    if lasting[h] != 0 { return false; }
     // Behind a call, the old values come back into their registers.
     if o == CALL || o == CALLI || o == RESULT { return false; }
     if last[v] != now_end_of_block || open[r] != 0 || ((lent >> r) & 1) != 0 || near[h] <= now_end || last[h] >= lend_until || ins[h].bb < lend_from { return false; }
+    lent_to[h] = now_end_of_block as! u32;
     held |= 1 << r; lent |= 1 << r; lender[r] = h as! u32;
     holder[r] = v as! u32; home[v] = r as! i32; busy[r] = last[v];
     return true;
@@ -463,6 +497,7 @@ fn place(v: i64) {
     }
     // Reload it after every call if it is used more often than that.
     let calls = (call_sum[max(last[v] as i64 - 1, pos)] - call_sum[pos]) as i64;
+    if again(v, pos) { home[v] = AGAIN; return; }
     slot_of(v);
     if calls > 0 && weight[v] > (calls as f32) * 1.5 + 2.0 {
         let allowed: i64 = (if is_float(v) { 0x3fff0000 } else { 0xfcc }) & ~changed(pos, max(last[v] as i64 - 1, pos));
@@ -481,7 +516,8 @@ fn reads_here(t: i64&, pos: i64) {
         near[x.value] = if x.next != 0 { x.next } else { 0x7fffffff };
         if x.next > now_end { x.next = 0; touched[t].next = 0; }
         let h: i64 = home[x.value];
-        if h < 32 && until[x.value] > pos { read_at[h] = pos as! u32; continue; }
+        if h < 32 && h >= 0 && until[x.value] > pos { read_at[h] = pos as! u32; earned[x.value] += now_weight; continue; }
+        if lasting[x.value] == 2 { x.next = 0; touched[t].next = 0; continue; }
         let c: i64 = copy_of[x.value];
         if c != 0 && copies[c].until >= pos {
             let r: i64 = copies[c].reg;
@@ -496,10 +532,27 @@ fn reads_here(t: i64&, pos: i64) {
         copy_here(x.value, pos, true);
     }
 }
+// A phi that soon loses its register costs a load and a store at every jump to
+// its block. If it isn't read more often than that, it is in its slot all along.
+var earned: f32[>..] = []; var arrivals: f32[>..] = [];
+fn settle_phis() {
+    arrivals.clear(); arrivals.resize(blocks.len, 0.0);
+    for i in 1..edges.len {
+        let x .= edges[i];
+        if x.to != 0 { arrivals[x.to] += loop_weight(blocks[x.from].loop_id) as f32; }
+    }
+    for b, i in blocks {
+        var phi: i64 = b.phis;
+        while phi != 0 {
+            if saved[phi] != 0 && home[phi] >= 0 && home[phi] < 32 && earned[phi] < arrivals[i] { home[phi] = (saved[phi] + SLOT - 1) as! i32; }
+            phi = ins[phi].next;
+        }
+    }
+}
 fn allocate() {
     saved.clear(); saved.resize(ins.len, 0); slots.clear(); reloads.clear();
     until.clear(); until.resize(ins.len, 0xffffffff); copies.clear(); copies.push(Copy { at: 0, until: 0, reg: 0, value: 0, load: false });
-    copy_of.clear(); copy_of.resize(ins.len, 0);
+    copy_of.clear(); copy_of.resize(ins.len, 0); lasting.clear(); lasting.resize(ins.len, 0); lent_to.clear(); lent_to.resize(ins.len, 0); earned.clear(); earned.resize(ins.len, 0.0);
     used_regs = 0; held = 0;
     for i in 32 { holder[i] = 0; busy[i] = 0; open[i] = 0; read_at[i] = 0; }
     var t = touched.len;
@@ -535,4 +588,5 @@ fn allocate() {
         while t > 0 && touched[t - 1].at <= block_end[bi] { reads_here(t, touched[t - 1].at); }
         while lent != 0 { let r = ctz(lent as! u64); lent &= lent - 1; holder[r] = lender[r]; busy[r] = last[holder[r]]; held |= 1 << r; }
     }
+    settle_phis();
 }

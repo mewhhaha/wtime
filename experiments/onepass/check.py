@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Compares random programs built by onepass and by wtime-aot.
 
-check.py [--kind module|distant|checked|loops|leaves|calls|straight|updates|throws|vectors|arrays] [--first SEED] [--count N] [--functions N]
+check.py [--kind module|distant|checked|loops|leaves|calls|straight|updates|throws|vectors|arrays|offsets] [--first SEED] [--count N] [--functions N]
 Needs wat2wasm (for throws, vectors and arrays wasm-tools) and wtime-aot in PATH, and build/onepass from build.sh.
 The programs come from here and from two of the scripts of wtime. The checked ones trap,
 and run again after each trap from the next function on.
@@ -24,6 +24,7 @@ import leaves
 import throws
 import vectors
 import arrays
+import offsets
 import updates
 import loops
 
@@ -61,7 +62,7 @@ def compare(work, checked, functions):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--kind", choices=["module", "distant", "checked", "loops", "leaves", "calls", "straight", "updates", "throws", "vectors", "arrays"], default="module")
+    parser.add_argument("--kind", choices=["module", "distant", "checked", "loops", "leaves", "calls", "straight", "updates", "throws", "vectors", "arrays", "offsets"], default="module")
     parser.add_argument("--first", type=int, default=0)
     parser.add_argument("--count", type=int, default=50)
     parser.add_argument("--functions", type=int, default=6)
@@ -86,6 +87,8 @@ def main():
                 text = vectors.module(rng, args.functions)
             elif args.kind == "arrays":
                 text = arrays.module(rng, args.functions)
+            elif args.kind == "offsets":
+                text = offsets.module(rng, args.functions)
             elif args.kind == "straight":
                 text = straight.module(rng, args.functions)
             else:

@@ -643,6 +643,8 @@ fn branch_table() {
         } else { args[list + i] = label_edge(f, from) as! u32; }
     }
     cur = from;
+    let lo, hi = span(v, 3);
+    blocks[cur].within = lo >= 0 && hi <= n; // no need to test the number
     end_block(SWITCH, v, list, n + 1);
     alive = false;
 }

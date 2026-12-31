@@ -5,7 +5,7 @@ from scratch with less code, more predictable speed and faster compiles. It
 takes a Wasm module from goosew and writes a standalone Linux x64 program, like
 `wtime-aot module.wasm -o program`.
 
-Everything is Goose, about 6,600 lines, the runtime of the compiled programs
+Everything is Goose, about 6,700 lines, the runtime of the compiled programs
 included. wtime's x64 generator alone is 58,000 lines (`src/aot/**/x64_*.goose`),
 but does much more: see "What is missing".
 
@@ -45,7 +45,8 @@ function. Each function goes through linear passes and is then forgotten:
    each value ends.
 6. **Allocate** (`alloc.goose`), forwards: each value gets one place for its
    whole life, a register or a stack slot. The denser value keeps the register,
-   and can lend it where it isn't used itself.
+   and can lend it where it isn't used itself. Another value plus a constant
+   that gets no register is computed again at each use.
 7. **Emit** (`emit.goose`): x64 code. Blocks are ordered by how often they are
    likely to run, loop conditions go to the end of loops, and conditions with
    several parts jump once per part. A function saves registers only behind the
@@ -131,9 +132,9 @@ a few percent of 1 says little.
 
 - Still slower than wtime: SHA-256, SHA-512 and AES-GCM on long inputs by about
   5%, SHA-1 by 8 to 10%. SHA-256 and SHA-512 are level with Clang.
-- goose-surf's script engine, against wtime v0.18.59 with `--whole-program`: ten of
-  the twelve cases of its `tools/bench-js.py` are level (0.88 to 1.08), but
-  `same-value` and `choose` take 1.4 times as long. The cause isn't known yet.
+- goose-surf's script engine, against wtime v0.18.59 with `--whole-program`: eleven of
+  the twelve cases of its `tools/bench-js.py` are level (0.88 to 1.08),
+  `same-value` takes 1.12 times as long.
 - "Inside a 3 MB program" is the crypto benchmark with 30 copies of its own
   functions added, never called. wtime takes its size limits from the module, so
   its code gets slower there: Argon2 1.70 times, HMAC-SHA-1 1.62, Ed25519 signing
@@ -162,7 +163,8 @@ a few percent of 1 says little.
   weren't there.
 - 294 modules made by wtime's generator tests give the same results as in V8.
 - 2,200 random programs of eight kinds (`check.py`) agree with wtime-aot, as do 320
-  with exceptions, 105 with vector instructions and 240 with loops over arrays. Such programs found several wrong results on the way. Each new kind
+  with exceptions, 105 with vector instructions and 240 with loops over arrays and 400
+  with many addresses that lie a constant apart. Such programs found several wrong results on the way. Each new kind
   found faults that the older ones had missed, so a few are likely to be left.
 - 57,000 damaged modules: onepass accepts only what V8 accepts too, except for
   three that ask for more memory than V8 allows, and it never crashed.

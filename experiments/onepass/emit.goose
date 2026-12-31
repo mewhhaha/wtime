@@ -94,14 +94,15 @@ fn where(v: i64) -> i64 {
     if h < 32 && now <= until[v] { return h; }
     let c: i64 = copy_of[v];
     if c != 0 && copies[c].at <= now && now <= copies[c].until { return copies[c].reg; }
-    return SLOT - 1 + saved[v];
+    return if saved[v] != 0 { SLOT - 1 + saved[v] } else { AGAIN };
 }
 fn is_reg(v: i64) -> bool { let h = where(v); return h >= 0 && h < 32; }
 // A register with the value, its own or the given one.
-fn reg_of(v: i64, scratch: i64) -> i64 {
+recursive fn reg_of(v: i64, scratch: i64) -> i64 {
     if is_const(v) { const_to(scratch, v); return scratch; }
     let h: i64 = where(v);
     if h >= 0 && h < 32 { return h; }
+    if h == AGAIN { let b = reg_of(ins[v].a, scratch); m_at(b, ins[ins[v].b].imm); rm(1, 0x8d, scratch); return scratch; }
     if h < 0 { fail("a value has no place", v); }
     load_loc(scratch, h);
     return scratch;
@@ -121,6 +122,10 @@ fn guest(address: i64, offset: i64, scratch: i64) {
         if fits32(v) { m_at(R15, v); } else { mov_ri(scratch, v); m_idx(R15, scratch, 0, 0); }
         return;
     }
+    if where(address) == AGAIN {
+        let more = ins[ins[address].b].imm + offset;
+        if fits32(more) { m_idx(R15, reg_of(ins[address].a, scratch), 0, more); return; }
+    }
     let r = reg_of(address, scratch);
     m_idx(R15, r, 0, offset);
 }
@@ -134,13 +139,18 @@ fn operand(v: i64, scratch: i64) {
     if is_reg(x.a) { m_idx(where(x.a), i, scale, offset); return; }
     if i != scratch { let b = reg_of(x.a, scratch); m_idx(b, i, scale, offset); return; }
     if scale > 0 { rr(1, 0xc1, 4, scratch); e(scale as! u64, 1); }
-    loc_mem(where(x.a)); rm(1, 0x03, scratch);
+    if where(x.a) == AGAIN {
+        let y .= ins[x.a];
+        if is_reg(y.a) { rr(1, 0x03, scratch, where(y.a)); } else { loc_mem(where(y.a)); rm(1, 0x03, scratch); }
+        alu_ri(1, 0, scratch, ins[y.b].imm);
+    } else { loc_mem(where(x.a)); rm(1, 0x03, scratch); }
     m_at(scratch, offset);
 }
 // The register that reading the value needs, besides its own scratch.
 fn reads(v: i64, r: i64) -> bool {
     if is_const(v) { return false; }
     if where(v) == FOLDED { return where(ins[v].a) == r || where(ins[v].c) == r; }
+    if where(v) == AGAIN { return where(ins[v].a) == r; }
     return where(v) == r;
 }
 // op r, v for any place v is in. The opcode reads r/m.
@@ -148,6 +158,7 @@ fn op_rv(w: i64, op: i64, r: i64, v: i64) {
     if is_const(v) { const_to(RCX, v); rr(w, op, r, RCX); return; }
     let h: i64 = where(v);
     if h == FOLDED { operand(v, RCX); rm(w, op, r); }
+    else if h == AGAIN { rr(w, op, r, reg_of(v, RCX)); }
     else if h < 32 { rr(w, op, r, h); }
     else { loc_mem(h); rm(w, op, r); }
 }
@@ -169,15 +180,28 @@ fn vex_rv(pp: i64, op: i64, d: i64, a: i64, v: i64) {
     else { loc_mem(where(v)); vrm(1, pp, 0, op, d - 16, a - 16); }
 }
 
-struct Move { to: u32, from: i32, value: u32, done: bool }
+struct Move { to: u32, from: i32, value: u32, done: bool, more: i32 = 0 }
 var moves: Move[>..] = [];
+// A value with a slot is always there as well.
+fn is_at(v: i64, loc: i64) -> bool { return where(v) == loc || (saved[v] != 0 && SLOT - 1 + saved[v] == loc); }
 fn add_move(to: i64, v: i64) {
     if is_const(v) { moves.push(Move { to: to as! u32, from: -1, value: v as! u32, done: false }); return; }
-    if where(v) == to { return; }
+    if is_at(v, to) { return; }
+    if where(v) == AGAIN {
+        moves.push(Move { to: to as! u32, from: where(ins[v].a) as! i32, value: v as! u32, done: false, more: ins[ins[v].b].imm as! i32 });
+        return;
+    }
     if where(v) < 0 { fail("a moved value has no place", v); }
     moves.push(Move { to: to as! u32, from: where(v) as! i32, value: v as! u32, done: false });
 }
-fn move_one(to: i64, from: i64) {
+fn move_one(to: i64, from: i64, more: i64) {
+    if more != 0 {
+        let r = if to < 16 { to } else { RAX };
+        if from < 16 { m_at(from, more); } else { load_loc(r, from); m_at(r, more); }
+        rm(1, 0x8d, r);
+        if r != to { store_loc(to, r); }
+        return;
+    }
     if to >= 32 && from >= 32 { load_loc(RAX, from); store_loc(to, RAX); }
     else if to >= 32 { store_loc(to, from); }
     else { load_loc(to, from); }
@@ -194,7 +218,7 @@ fn do_moves() {
             var blocked = false;
             for o, j in moves { if j != i && !o.done && o.from == (m.to as! i32) { blocked = true; break; } }
             if blocked { continue; }
-            move_one(m.to, m.from);
+            move_one(m.to, m.from, m.more);
             moves[i].done = true; left -= 1; moved = true;
         }
         if moved { continue; }
@@ -233,7 +257,7 @@ fn edge_has_moves(id: i64) -> bool {
     while phi != 0 {
         if uses[phi] > 0 {
             let x: i64 = phi_ops[ins[phi].imm + edges[id].idx];
-            if is_const(x) || where(x) != home[phi] || saved[phi] != 0 { return true; }
+            if is_const(x) || !is_at(x, home[phi]) || (saved[phi] != 0 && home[phi] < 32 && !is_at(x, SLOT - 1 + saved[phi])) { return true; }
         }
         phi = ins[phi].next;
     }
@@ -249,7 +273,8 @@ fn edge_moves(id: i64) {
     do_moves();
     phi = blocks[to].phis;
     while phi != 0 {
-        if uses[phi] > 0 && saved[phi] != 0 && home[phi] < 32 { store_loc(SLOT + saved[phi] - 1, home[phi]); }
+        // Its own slot still has it.
+        if uses[phi] > 0 && saved[phi] != 0 && home[phi] < 32 && !is_at(phi_ops[ins[phi].imm + edges[id].idx], SLOT - 1 + saved[phi]) { store_loc(SLOT + saved[phi] - 1, home[phi]); }
         phi = ins[phi].next;
     }
 }
@@ -546,7 +571,7 @@ fn emit_int(v: i64, op: i64) {
     if k != 4 && !is_const(b) && is_reg(a) && where(a) != d && !is_reg(b) {
         // Loading into the result saves a move.
         y = a;
-        if where(b) == FOLDED { operand(b, RCX); rm(w, 0x8b, d); } else { load_loc(d, where(b)); }
+        if where(b) == FOLDED { operand(b, RCX); rm(w, 0x8b, d); } else { into(d, b); }
     } else if reads(b, d) && !(where(b) == d && where(a) == d) {
         if k != 4 && where(b) == d { y = a; } else { r = RAX; into(RAX, a); }
     } else if k != 4 && is_reg(a) && is_reg(b) && where(a) != d && start[a] > start[b] {
@@ -1098,7 +1123,7 @@ fn emit_value(v: i64) {
     let op: i64 = ins[v].op;
     now = start[v];
     copies_here();
-    if home[v] == FOLDED { return; }
+    if home[v] == FOLDED || home[v] == AGAIN { return; }
     if uses[v] == 0 && !is_effect(op) { return; }
     if op >= 0x28 && op <= 0x35 { emit_load(v, op); }
     else if op >= 0x36 && op <= 0x3e { emit_store(v, op); }
@@ -1208,16 +1233,19 @@ fn emit_end(b: i64, next: i64) {
     else if x.term == SWITCH {
         let n: i64 = x.e1;
         let list: i64 = x.e0;
-        let r = reg_of(x.cond, RAX);
+        var r = reg_of(x.cond, if x.within { RCX } else { RAX });
         let first = tables.len;
         // Edges with moves get a landing place behind the jump.
-        alu_ri(0, 7, r, n - 1);
-        mov_ri_flags(RCX, n - 1);
-        rr(0, 0x42 | E0F, RCX, r);
+        if !x.within {
+            alu_ri(0, 7, r, n - 1);
+            mov_ri_flags(RCX, n - 1);
+            rr(0, 0x42 | E0F, RCX, r);
+            r = RCX;
+        }
         e(0x058d48, 3); // lea rax, [rip + table]
         let base = at;
         e(0, 4);
-        m_idx(RAX, RCX, 2, 0); rm(1, 0x63, RCX);
+        m_idx(RAX, r, 2, 0); rm(1, 0x63, RCX);
         rr(1, 0x03, RAX, RCX);
         rr(0, 0xff, 4, RAX);
         tables.push(Jump { pos: base as! u32, bb: (0 - n) as! u32 });

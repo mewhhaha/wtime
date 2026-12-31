@@ -26,7 +26,7 @@ const SAFE_BITS: i64 = 43;
 struct Ins { op: u16, ty: u8, bits: u8, a: u32, b: u32, c: u32, next: u32, bb: u32, imm: i64 }
 struct Block {
     first: u32 = 0, last: u32 = 0, phis: u32 = 0, last_phi: u32 = 0,
-    term: u8 = 0, cold: bool = false, cond: u32 = 0, e0: u32 = 0, e1: u32 = 0,
+    term: u8 = 0, cold: bool = false, within: bool = false, cond: u32 = 0, e0: u32 = 0, e1: u32 = 0,
     idom: u32 = 0, far: u32 = 0, depth: u32 = 0, loop_id: u32 = 0, preds: u32 = 0, edges: u32 = 0,
     via: u32 = 0, // edges to take before the last one, see refine.goose
 }
