@@ -1763,7 +1763,35 @@ fn ssa_allocate(s: Ssa&) {
         let v = s.ra_intervals[i].value;
         if start >= s.ra_change { ssa_advance(s, start); }
         // A parameter that came on the stack is in its slot already.
-        if ssa_on_stack(s, v) && s.ra_first[v] == i { ssa_spill(s, i); continue; }
+        // If it is read inside a non-rare loop block, split before the outermost enclosing loop so
+        // the allocator can hoist the load out of the loop into a register.
+        if ssa_on_stack(s, v) && s.ra_first[v] == i {
+            if s.values[v].ty == ST_INT {
+                let need = ssa_next_point(s, i, start, USE_REG);
+                var hot = SSA_FAR;
+                var hot_b: i64 = -1;
+                var p = s.ra_intervals[i].point;
+                while p >= 0 {
+                    let pos = s.ra_points[p].pos;
+                    if pos >= need { break; }
+                    let pb = ssa_block_at(s, pos);
+                    if s.blocks[pb].depth > 0 && !ssa_rare(s, pb) { hot = pos; hot_b = pb; break; }
+                    p = s.ra_points[p].next;
+                }
+                if hot < need && hot_b >= 0 {
+                    var h = s.blocks[hot_b].header;
+                    while h >= 0 && s.blocks[h].outer >= 0 && s.blocks[s.blocks[h].outer].from > start {
+                        h = s.blocks[h].outer;
+                    }
+                    let target = if h >= 0 && s.blocks[h].from > start { s.blocks[h].from } else { hot };
+                    s.ra_intervals[i].reg = -1;
+                    let at = ssa_place(s, start, target);
+                    if at > start { ssa_push(s, ssa_split(s, i, at)); continue; }
+                }
+            }
+            ssa_spill(s, i);
+            continue;
+        }
         if s.values[v].ty != ST_INT { ssa_try_xmm(s, i); }
         else { ssa_try_int(s, i); }
     }
