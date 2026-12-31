@@ -870,9 +870,9 @@ fn ssa_decide(s: Ssa&, m: const wdec::Module&, p: i64) -> bool {
     return false;
 }
 
-// True when b is a tiny (<= 2 op) branch reading a local that p just set (e.g. from an inlined bool helper).
+// True when b is a tiny (<= 3 op) branch reading a local that p just set (e.g. from an inlined bool/cmp helper).
 fn ssa_local_branch(s: const Ssa&, m: const wdec::Module&, p: i64, b: i64) -> bool {
-    if s.blocks[b].moved != 0 || !ssa_small(s, m, b, 2) { return false; }
+    if s.blocks[b].moved != 0 || !ssa_small(s, m, b, 3) { return false; }
     var first_local: i64 = -1;
     var r = s.blocks[b].first;
     while r >= 0 {
