@@ -1,0 +1,953 @@
+// Values with places to machine code. RAX, RCX, XMM14 and XMM15 are free for
+// single instructions, R15 is the address of the memory and also its limit.
+import std;
+import asm;
+import wasm;
+import ir;
+import alloc;
+import build;
+
+const XTMP: i64 = 31; const XTMP2: i64 = 30;
+const BASE: i64 = 1 << 40; // of the program's memory
+const HOST_BASE: i64 = 1 << 45; // of the runtime's own memory
+const MEMORY_SIZE: i64 = -8; // in pages, below the memory
+const RT: i64 = 0x40000000; // functions of the runtime instead of the module
+const RT_GROW: i64 = 0; const RT_COPY: i64 = 1; const RT_FILL: i64 = 2; const RT_TABLE: i64 = 3;
+
+// Conditions
+const B: i64 = 2; const AE: i64 = 3; const Z: i64 = 4; const NZ: i64 = 5; const BE: i64 = 6; const A: i64 = 7;
+const PAR: i64 = 10; const L: i64 = 12; const GE: i64 = 13; const LE: i64 = 14; const G: i64 = 15;
+
+const REL_CAP: i64 = 67108864;
+var rel: u32[REL_CAP] = [0; REL_CAP]; // position and function, shared with the workers
+var rel_at: i64 = 0;
+struct Jump { pos: u32, bb: u32 }
+var jumps: Jump[>..] = [];
+var block_at: u32[>..] = [];
+var tables: Jump[>..] = []; // jump tables: where the address is needed, and the bb
+var order: u32[>..] = [];
+var oob: u32[>..] = [];
+var bad_number: u32[>..] = [];
+var frame: i64 = 0; var pushes: i64 = 0;
+var position: i64 = 0;
+var next_reload: i64 = 0;
+
+fn loc_mem(loc: i64) {
+    if loc >= OUTGOING { m_at(RSP, (loc - OUTGOING) * 8); }
+    else if loc >= INCOMING { m_at(RSP, frame + pushes * 8 + 8 + (loc - INCOMING) * 8); }
+    else { m_at(RSP, (out_words + loc - SLOT) * 8); }
+}
+fn call_to(target: i64) {
+    e(0xe8, 1);
+    rel[rel_at] = at as! u32; rel[rel_at + 1] = target as! u32;
+    rel_at += 2;
+    e(0, 4);
+}
+fn jcc(c: i64, b: i64) { e((0x800f | (c << 8)) as! u64, 2); jumps.push(Jump { pos: at as! u32, bb: b as! u32 }); e(0, 4); }
+fn jmp(b: i64) { e(0xe9, 1); jumps.push(Jump { pos: at as! u32, bb: b as! u32 }); e(0, 4); }
+fn short(c: i64) -> i64 { e((if c < 0 { 0xeb } else { 0x70 | c }) as! u64, 2); return at; }
+fn land(from: i64) { out[from - 1] = (at - from) as! u8; }
+
+fn fconst(r: i64, ty: i64, v: i64) {
+    if v == 0 { vrr(1, 0, 0, 0x57, r - 16, r - 16, r - 16); return; }
+    m_pool(v);
+    vrm(1, if ty == F32 { 2 } else { 3 }, 0, 0x10, r - 16, 0);
+}
+var keep_flags = false;
+fn const_to(r: i64, v: i64) { if r >= 16 { fconst(r, ins[v].ty, ins[v].imm); } else if keep_flags { mov_ri_flags(r, ins[v].imm); } else { mov_ri(r, ins[v].imm); } }
+fn move_reg(d: i64, s: i64) {
+    if d == s { return; }
+    if d >= 16 { vrr(1, 0, 0, 0x28, d - 16, 0, s - 16); } else { mov_rr(1, d, s); }
+}
+fn load_loc(r: i64, loc: i64) {
+    if loc < 32 { move_reg(r, loc); return; }
+    loc_mem(loc);
+    if r >= 16 { vrm(1, 3, 0, 0x10, r - 16, 0); } else { rm(1, 0x8b, r); }
+}
+fn store_loc(loc: i64, r: i64) {
+    if loc < 32 { move_reg(loc, r); return; }
+    loc_mem(loc);
+    if r >= 16 { vrm(1, 3, 0, 0x11, r - 16, 0); } else { rm(1, 0x89, r); }
+}
+fn is_reg(v: i64) -> bool { return home[v] >= 0 && home[v] < 32; }
+// A register with the value, its own or the given one.
+fn reg_of(v: i64, scratch: i64) -> i64 {
+    if is_const(v) { const_to(scratch, v); return scratch; }
+    let h: i64 = home[v];
+    if h >= 0 && h < 32 { return h; }
+    if h < 0 { fail("a value has no place", v); }
+    load_loc(scratch, h);
+    return scratch;
+}
+fn into(r: i64, v: i64) { let s = reg_of(v, r); move_reg(r, s); }
+fn target(v: i64) -> i64 { return if is_reg(v) { home[v] as i64 } else if is_float(v) { XTMP } else { RAX }; }
+fn done(v: i64, r: i64) {
+    let h: i64 = home[v];
+    if h < 0 { return; }
+    if h != r { store_loc(h, r); }
+    if saved[v] != 0 && h < 32 { store_loc(SLOT + (saved[v] as i64) - 1, h); }
+}
+
+fn guest(address: i64, offset: i64, scratch: i64) {
+    if is_const(address) {
+        let v = ins[address].imm + offset;
+        if fits32(v) { m_at(R15, v); } else { mov_ri(scratch, v); m_idx(R15, scratch, 0, 0); }
+        return;
+    }
+    let r = reg_of(address, scratch);
+    m_idx(R15, r, 0, offset);
+}
+fn folded_mem(v: i64, scratch: i64) { guest(ins[v].a, ins[v].imm, scratch); }
+// The register that reading the value needs, besides its own scratch.
+fn reads(v: i64, r: i64) -> bool {
+    if is_const(v) { return false; }
+    if home[v] == FOLDED { return home[ins[v].a] == r; }
+    return home[v] == r;
+}
+// op r, v for any place v is in. The opcode reads r/m.
+fn op_rv(w: i64, op: i64, r: i64, v: i64) {
+    if is_const(v) { const_to(RCX, v); rr(w, op, r, RCX); return; }
+    let h: i64 = home[v];
+    if h == FOLDED { folded_mem(v, RCX); rm(w, op, r); }
+    else if h < 32 { rr(w, op, r, h); }
+    else { loc_mem(h); rm(w, op, r); }
+}
+fn alu_rv(w: i64, k: i64, r: i64, v: i64) {
+    if is_const(v) {
+        let c = if w == 1 { ins[v].imm } else { sext32(ins[v].imm) };
+        if fits32(c) { alu_ri(w, k, r, c); return; }
+    }
+    op_rv(w, (k << 3) | 3, r, v);
+}
+fn vex_rv(pp: i64, op: i64, d: i64, a: i64, v: i64) {
+    if is_const(v) {
+        if ins[v].imm == 0 { fconst(XTMP2, F64, 0); vrr(1, pp, 0, op, d - 16, a - 16, XTMP2 - 16); }
+        else { m_pool(ins[v].imm); vrm(1, pp, 0, op, d - 16, a - 16); }
+    }
+    else if home[v] < 32 { vrr(1, pp, 0, op, d - 16, a - 16, home[v] - 16); }
+    else { loc_mem(home[v]); vrm(1, pp, 0, op, d - 16, a - 16); }
+}
+
+struct Move { to: u32, from: i32, value: u32, done: bool }
+var moves: Move[>..] = [];
+fn add_move(to: i64, v: i64) {
+    if is_const(v) { moves.push(Move { to: to as! u32, from: -1, value: v as! u32, done: false }); return; }
+    if home[v] == to { return; }
+    if home[v] < 0 { fail("a moved value has no place", v); }
+    moves.push(Move { to: to as! u32, from: home[v], value: v as! u32, done: false });
+}
+fn move_one(to: i64, from: i64) {
+    if to >= 32 && from >= 32 { load_loc(RAX, from); store_loc(to, RAX); }
+    else if to >= 32 { store_loc(to, from); }
+    else { load_loc(to, from); }
+}
+// All at once: a place that is still read is written last, and a circle goes
+// through a free register.
+fn do_moves() {
+    var left = moves.len;
+    while left > 0 {
+        var moved = false;
+        for i in moves.len {
+            let m = moves[i];
+            if m.done || m.from < 0 { continue; }
+            var blocked = false;
+            for o, j in moves { if j != i && !o.done && o.from == (m.to as! i32) { blocked = true; break; } }
+            if blocked { continue; }
+            move_one(m.to, m.from);
+            moves[i].done = true; left -= 1; moved = true;
+        }
+        if moved { continue; }
+        // Only circles and constants are left.
+        var any: i64 = -1;
+        for m, i in moves { if !m.done && m.from >= 0 { any = i; break; } }
+        if any < 0 { break; }
+        let from = moves[any].from;
+        let tmp: i64 = if from >= 32 { XTMP } else if from >= 16 { XTMP } else { RCX };
+        load_loc(tmp, from);
+        for &m in moves { if !m.done && m.from == from { m.from = tmp as! i32; } }
+    }
+    for m in moves {
+        if m.done || m.from >= 0 { continue; }
+        if m.to < 32 { const_to(m.to, m.value); }
+        else {
+            let c = ins[m.value].imm;
+            if fits32(c) { loc_mem(m.to); rm(1, 0xc7, 0); e32(c); } else { mov_ri(RAX, c); store_loc(m.to, RAX); }
+        }
+    }
+    moves.clear();
+}
+
+fn edge_has_moves(id: i64) -> bool {
+    let to: i64 = edges[id].to;
+    var phi: i64 = blocks[to].phis;
+    while phi != 0 {
+        if uses[phi] > 0 {
+            let x: i64 = phi_ops[ins[phi].imm + (edges[id].idx as i64)];
+            if is_const(x) || home[x] != home[phi] || saved[phi] != 0 { return true; }
+        }
+        phi = ins[phi].next;
+    }
+    return false;
+}
+fn edge_moves(id: i64) {
+    let to: i64 = edges[id].to;
+    var phi: i64 = blocks[to].phis;
+    while phi != 0 {
+        if uses[phi] > 0 { add_move(home[phi], phi_ops[ins[phi].imm + (edges[id].idx as i64)]); }
+        phi = ins[phi].next;
+    }
+    do_moves();
+    phi = blocks[to].phis;
+    while phi != 0 {
+        if uses[phi] > 0 && saved[phi] != 0 && home[phi] < 32 { store_loc(SLOT + (saved[phi] as i64) - 1, home[phi]); }
+        phi = ins[phi].next;
+    }
+}
+
+fn int_cond(k: i64) -> i64 {
+    let cc: i64[11] = [Z, Z, NZ, L, B, G, A, LE, BE, GE, AE];
+    return cc[k];
+}
+// Sets the flags and returns the condition that holds when the value is true.
+fn flags(c: i64) -> i64 {
+    let op: i64 = ins[c].op;
+    if home[c] != FOLDED && !is_const(c) || !is_compare(op) {
+        let r = reg_of(c, RAX);
+        rr(1, 0x85, r, r);
+        return NZ;
+    }
+    return compare_flags(c);
+}
+fn compare_flags(c: i64) -> i64 {
+    let op: i64 = ins[c].op; let a: i64 = ins[c].a; let b: i64 = ins[c].b;
+    if op >= 0x5b {
+        let double = op >= 0x61;
+        let k = op - (if double { 0x61 } else { 0x5b });
+        let pp: i64 = if double { 1 } else { 0 };
+        if k <= 1 {
+            let x = reg_of(a, XTMP);
+            mtail = 1;
+            vex_rv(if double { 3 } else { 2 }, 0xc2, XTMP, x, b);
+            mtail = 0;
+            e(if k == 0 { 0 } else { 4 }, 1);
+            vrr(1, 1, 0, 0x7e, XTMP - 16, 0, RAX);
+            rr(0, 0x85, RAX, RAX);
+            return NZ;
+        }
+        // lt gt le ge: "above" is false for NaN.
+        let swap = k == 2 || k == 4;
+        let x = reg_of(if swap { b } else { a }, XTMP);
+        let y = if swap { a } else { b };
+        if is_const(y) { let z = reg_of(y, XTMP2); vrr(1, pp, 0, 0x2e, x - 16, 0, z - 16); }
+        else if home[y] < 32 { vrr(1, pp, 0, 0x2e, x - 16, 0, home[y] - 16); }
+        else { loc_mem(home[y]); vrm(1, pp, 0, 0x2e, x - 16, 0); }
+        return if k <= 3 { A } else { AE };
+    }
+    let wide = op >= 0x50;
+    let w: i64 = if wide { 1 } else { 0 };
+    let k = op - (if wide { 0x50 } else { 0x45 });
+    if home[a] == FOLDED {
+        let l: i64 = ins[a].op;
+        folded_mem(a, RCX);
+        let v = if b == 0 { 0 } else if wide { ins[b].imm } else { sext32(ins[b].imm) };
+        if l == 0x2d || l == 0x31 { rm(0, 0x80, 7); e(v as! u64, 1); } else { alu_mi(w, 7, v); }
+        return int_cond(k);
+    }
+    let x = reg_of(a, RAX);
+    if b == 0 || (is_const(b) && ins[b].imm == 0) { rr(w, 0x85, x, x); return int_cond(k); }
+    alu_rv(w, 7, x, b);
+    return int_cond(k);
+}
+
+fn emit_compare(v: i64) {
+    let c = compare_flags(v);
+    let d = target(v);
+    head(0, 0x90 | c | E0F | BYTE, 0, 0, RAX); e(0xc0, 1);
+    rr(0, 0xb6 | E0F, d, RAX);
+    done(v, d);
+}
+fn emit_select(v: i64) {
+    let a: i64 = ins[v].a; let b: i64 = ins[v].b;
+    let c = flags(ins[v].c);
+    keep_flags = true;
+    if is_float(v) {
+        let d = target(v);
+        // Keep d free of a until the jump.
+        into(XTMP, b);
+        let over = short(c ^ 1);
+        into(XTMP, a);
+        land(over);
+        move_reg(d, XTMP);
+        done(v, d);
+        keep_flags = false;
+        return;
+    }
+    into(RAX, b);
+    if is_const(a) { const_to(RCX, a); rr(1, 0x40 | c | E0F, RAX, RCX); }
+    else if home[a] < 32 { rr(1, 0x40 | c | E0F, RAX, home[a]); }
+    else { loc_mem(home[a]); rm(1, 0x40 | c | E0F, RAX); }
+    keep_flags = false;
+    done(v, RAX);
+}
+
+// The high half of the product with the constant 2^64 * (2^l - d) / d.
+fn reciprocal(d: i64) -> u64, i64 {
+    let l = 64 - clz((d - 1) as! u64);
+    let y = d as! u64;
+    var r: u64 = if l == 64 { 0 - y } else { ((1 as u64) << (l as! u64)) - y };
+    var q: u64 = 0;
+    for _ in 64 {
+        let top = r >> 63;
+        r = r << 1;
+        q = q << 1;
+        if top != 0 || r >= y { r -= y; q |= 1; }
+    }
+    return q + 1, l;
+}
+fn emit_divide(v: i64, k: i64, w: i64) {
+    let a: i64 = ins[v].a; let b: i64 = ins[v].b;
+    let rest = k >= 8;
+    let d = target(v);
+    if (k == 7 || k == 9) && is_const(b) && ins[b].imm != 0 {
+        // RAX = quotient, the dividend stays readable.
+        let y = ins[b].imm;
+        var x = reg_of(a, RCX);
+        if x == RDX { mov_rr(1, RCX, RDX); x = RCX; }
+        if ins[a].bits <= 32 {
+            var q = 0xffffffffffffffff / (y as! u64) + 1;
+            mov_ri(RAX, q as! i64);
+            rr(1, 0xf7, 4, x);
+            mov_rr(1, RAX, RDX);
+        } else {
+            let m, l = reciprocal(y);
+            mov_ri(RAX, m as! i64);
+            rr(1, 0xf7, 4, x);
+            // ((x - high) / 2 + high) >> (l - 1). RCX may hold x.
+            mov_rr(1, RAX, x);
+            rr(1, 0x2b, RAX, RDX);
+            rr(1, 0xd1, 5, RAX);
+            rr(1, 0x03, RAX, RDX);
+            if l > 1 { rr(1, 0xc1, 5, RAX); e((l - 1) as! u64, 1); }
+        }
+        if rest {
+            // x - quotient * y
+            if fits32(y) { rr(1, 0x69, RAX, RAX); e32(y); } else { mov_ri(RDX, y); rr(1, 0xaf | E0F, RAX, RDX); }
+            mov_rr(1, RDX, x);
+            rr(1, 0x2b, RDX, RAX);
+            move_reg(d, RDX);
+        } else { move_reg(d, RAX); }
+        done(v, d);
+        return;
+    }
+    let y = if is_reg(b) && home[b] != RDX { home[b] as i64 } else { into(RCX, b); RCX };
+    into(RAX, a);
+    var over: i64 = 0;
+    if k == 8 {
+        rr(w, 0x83, 7, y); e(255, 1);
+        let go = short(NZ);
+        rr(0, 0x31, RDX, RDX);
+        over = short(-1);
+        land(go);
+    }
+    if k == 7 || k == 9 { rr(0, 0x31, RDX, RDX); rr(w, 0xf7, 6, y); }
+    else { head(w, 0x99, 0, 0, 0); rr(w, 0xf7, 7, y); }
+    if over != 0 { land(over); }
+    move_reg(d, if rest { RDX } else { RAX });
+    done(v, d);
+}
+
+fn emit_int(v: i64, op: i64) {
+    let wide = op >= 0x79;
+    let w: i64 = if wide { 1 } else { 0 };
+    let k = op - (if wide { 0x79 } else { 0x67 });
+    let a: i64 = ins[v].a; let b: i64 = ins[v].b;
+    let d = target(v);
+    if k <= 2 {
+        let code: i64[3] = [0xbd, 0xbc, 0xb8];
+        op_rv(w, code[k] | E0F | PF3, d, a);
+        done(v, d);
+        return;
+    }
+    if k >= 6 && k <= 9 { emit_divide(v, k, w); return; }
+    if k == 3 {
+        if home[b] == FOLDED && ins[b].op == (if wide { 0x86 } else { 0x74 }) {
+            let s = ins[ins[b].b].imm;
+            let y = reg_of(ins[b].a, RCX);
+            let x = reg_of(a, RAX);
+            m_idx(x, y, s, 0);
+            rm(w, 0x8d, d);
+            done(v, d);
+            return;
+        }
+        if is_reg(a) && home[a] != d {
+            if is_const(b) {
+                let c = if wide { ins[b].imm } else { sext32(ins[b].imm) };
+                if fits32(c) { m_at(home[a], c); rm(w, 0x8d, d); done(v, d); return; }
+            } else if is_reg(b) && home[b] != d { m_idx(home[a], home[b], 0, 0); rm(w, 0x8d, d); done(v, d); return; }
+        }
+    }
+    if k >= 13 {
+        if is_const(b) {
+            let s = ins[b].imm;
+            if k >= 16 {
+                let x = reg_of(a, RAX);
+                vrr(3, 3, w, 0xf0, d, 0, x);
+                e((if k == 16 { (if wide { 64 } else { 32 }) - s } else { s }) as! u64, 1);
+            } else {
+                into(d, a);
+                let sub: i64 = if k == 13 { 4 } else if k == 14 { 7 } else { 5 };
+                rr(w, 0xc1, sub, d); e(s as! u64, 1);
+            }
+        } else if k >= 16 {
+            into(RCX, b); into(RAX, a);
+            rr(w, 0xd3, k - 16, RAX);
+            move_reg(d, RAX);
+        } else {
+            let s = reg_of(b, RCX);
+            let x = reg_of(a, RAX);
+            vrr(2, if k == 13 { 1 } else if k == 14 { 2 } else { 3 }, w, 0xf7, d, s, x);
+        }
+        done(v, d);
+        return;
+    }
+    let alu: i64 = if k == 3 { 0 } else if k == 4 { 5 } else if k == 10 { 4 } else if k == 11 { 1 } else { 6 };
+    if k == 5 && is_const(b) && fits32(if wide { ins[b].imm } else { sext32(ins[b].imm) }) {
+        let c = if wide { ins[b].imm } else { sext32(ins[b].imm) };
+        let x = reg_of(a, RAX);
+        if fits8(c) { rr(w, 0x6b, d, x); e((c as! u64) & 255, 1); } else { rr(w, 0x69, d, x); e32(c); }
+        done(v, d);
+        return;
+    }
+    if k == 10 && wide && is_const(b) && ins[b].imm >= 0 && fits32(ins[b].imm) {
+        // The upper half becomes zero either way.
+        into(d, a); alu_ri(0, 4, d, ins[b].imm); done(v, d); return;
+    }
+    if k == 10 && wide && is_const(b) && ins[b].imm == 0xffffffff { let x = reg_of(a, RAX); mov_rr(0, d, x); done(v, d); return; }
+    if k == 10 && !wide && is_const(b) && ins[b].imm == 255 { let x = reg_of(a, RAX); rr(0, 0xb6 | E0F | BYTE, d, x); done(v, d); return; }
+    var r = d; var y = b;
+    if reads(b, d) && !(home[b] == d && home[a] == d) {
+        if k != 4 && home[b] == d { y = a; } else { r = RAX; into(RAX, a); }
+    } else { into(d, a); }
+    if k == 5 { op_rv(w, 0xaf | E0F, r, y); } else { alu_rv(w, alu, r, y); }
+    move_reg(d, r);
+    done(v, d);
+}
+
+fn emit_load(v: i64, op: i64) {
+    guest(ins[v].a, ins[v].imm, RCX);
+    if uses[v] == 0 { rm(0, 0x38 | BYTE, RAX); return; } // only faults
+    let d = target(v);
+    if op == 0x2a { vrm(1, 2, 0, 0x10, d - 16, 0); }
+    else if op == 0x2b { vrm(1, 3, 0, 0x10, d - 16, 0); }
+    else {
+        let code: i64[14] = [0x8b, 0x8b, 0, 0, 0x1be, 0x1b6, 0x1bf, 0x1b7, 0x1be, 0x1b6, 0x1bf, 0x1b7, 0x63, 0x8b];
+        rm(if op == 0x29 || op == 0x30 || op == 0x32 || op == 0x34 { 1 } else { 0 }, code[op - 0x28], d);
+    }
+    done(v, d);
+}
+fn emit_store(v: i64, op: i64) {
+    let x: i64 = ins[v].b;
+    let n = store_bytes(op);
+    if is_const(x) {
+        let c = if n == 8 { ins[x].imm } else { sext32(ins[x].imm) };
+        if fits32(c) {
+            guest(ins[v].a, ins[v].imm, RCX);
+            if n == 1 { rm(0, 0xc6, 0); e((c as! u64) & 255, 1); }
+            else if n == 2 { rm(0, 0xc7 | P66, 0); e((c as! u64) & 65535, 2); }
+            else { rm(if n == 8 { 1 } else { 0 }, 0xc7, 0); e32(c); }
+            return;
+        }
+        mov_ri(RAX, c);
+        guest(ins[v].a, ins[v].imm, RCX);
+        rm(1, 0x89, RAX);
+        return;
+    }
+    let r = reg_of(x, if is_float(x) { XTMP } else { RAX });
+    guest(ins[v].a, ins[v].imm, RCX);
+    if r >= 16 { vrm(1, if n == 4 { 2 } else { 3 }, 0, 0x11, r - 16, 0); }
+    else if n == 1 { rm(0, 0x88 | BYTE, r); }
+    else if n == 2 { rm(0, 0x89 | P66, r); }
+    else { rm(if n == 8 { 1 } else { 0 }, 0x89, r); }
+}
+fn emit_block_move(v: i64, op: i64) {
+    let d: i64 = ins[v].a; let s: i64 = ins[v].b; let n: i64 = ins[v].c;
+    if is_const(n) && ins[n].imm > 0 && ins[n].imm <= 64 && (op == COPY || is_const(s)) {
+        let size = ins[n].imm;
+        // Two registers that may overlap cover every size. All is read before
+        // anything is written.
+        var part: i64 = if size > 32 { 32 } else if size > 16 { 16 } else if size >= 8 { 8 } else if size >= 4 { 4 } else { 1 };
+        if part > 1 {
+            let second = if size > part { size - part } else { -1 };
+            // 17 to 32 bytes take two halves of 16, and so on.
+            if op == COPY {
+                block_part(s, 0, part, XTMP, false);
+                if second >= 0 { block_part(s, second, part, XTMP2, false); }
+            } else {
+                let byte_value = (ins[s].imm & 255) * 0x0101010101010101;
+                if byte_value == 0 { fconst(XTMP, F64, 0); }
+                else { m_pool(byte_value); vrm(1, 3, 0, 0x12, XTMP - 16, 0); if part == 32 { m_pool(byte_value); vrm2_broadcast(); } }
+            }
+            block_part(d, 0, part, XTMP, true);
+            if second >= 0 { block_part(d, second, part, if op == COPY { XTMP2 } else { XTMP }, true); }
+            return;
+        }
+        if op == FILL {
+            for i in size { guest(d, i, RCX); rm(0, 0xc6, 0); e((ins[s].imm & 255) as! u64, 1); }
+            return;
+        }
+        if size == 1 { guest(s, 0, RCX); rm(0, 0x1b6, RAX); guest(d, 0, RCX); rm(0, 0x88 | BYTE, RAX); return; }
+    }
+    // The runtime takes destination, source or byte, and size on the stack and
+    // changes no register but RAX and RCX.
+    out_push(d, 0); out_push(s, 1); out_push(n, 2);
+    m_at(RSP, -24); rm(1, 0x8d, RSP);
+    call_to(RT + (if op == COPY { RT_COPY } else { RT_FILL }));
+    m_at(RSP, 24); rm(1, 0x8d, RSP);
+}
+fn out_push(v: i64, k: i64) {
+    if is_const(v) && !fits32(ins[v].imm) { mov_ri(RAX, ins[v].imm); }
+    if is_const(v) && fits32(ins[v].imm) { m_at(RSP, k * 8 - 24); rm(1, 0xc7, 0); e32(ins[v].imm); return; }
+    let r = if is_const(v) { RAX } else { reg_of(v, RAX) };
+    m_at(RSP, k * 8 - 24);
+    rm(1, 0x89, r);
+}
+fn vrm2_broadcast() { // vbroadcastsd ymm15
+    vex(2, 5, 0, 0x19, XTMP - 16, 0, 0, 0);
+    modrm(XTMP - 16);
+}
+fn block_part(address: i64, offset: i64, part: i64, r: i64, write: bool) {
+    guest(address, offset, RCX);
+    let x = r - 16;
+    if part == 32 { vrm(1, 4, 0, if write { 0x11 } else { 0x10 }, x, 0); }
+    else if part == 16 { vrm(1, 0, 0, if write { 0x11 } else { 0x10 }, x, 0); }
+    else if part == 8 { vrm(1, 3, 0, if write { 0x11 } else { 0x10 }, x, 0); }
+    else { vrm(1, 2, 0, if write { 0x11 } else { 0x10 }, x, 0); }
+}
+
+fn type_float(t: i64) -> bool { return t == F32 || t == F64; }
+fn emit_call(v: i64) {
+    let x = ins[v];
+    let index: i64 = x.op;
+    if index == CALLI {
+        // RAX = the function's address, after its type is checked.
+        into(RAX, x.a);
+        mov_ri(RCX, canon[x.imm]);
+        call_to(RT + RT_TABLE);
+        // Setting up the arguments may use RAX.
+        m_at(RSP, -8); rm(1, 0x89, RAX);
+    }
+    var s: i64 = 0; var ni: i64 = 0; var nf: i64 = 0;
+    for k in x.c {
+        let y: i64 = args[(x.b as i64) + k];
+        add_move(flat_loc(k, is_float(y), s, ni, nf, OUTGOING), y);
+    }
+    do_moves();
+    if index == CALLI { m_at(RSP, -8); rm(0, 0xff, 2); } else { call_to(x.imm); }
+    let t = types[if index == CALL { funcs[x.imm] as i64 } else { x.imm }];
+    if t.nr == 1 && x.ty != 0 {
+        if uses[v] > 0 { let r = if is_float(v) { 16 } else { ARG_REGS[0] as i64 }; done(v, r); }
+    } else if t.nr > 0 {
+        s = 0; ni = 0; nf = 0;
+        var q: i64 = x.next;
+        for i in t.nr {
+            let ty: i64 = tys[t.results + i];
+            for _ in if ty == V128 { 2 } else { 1 } {
+                let from = flat_loc(0, type_float(ty), s, ni, nf, OUTGOING);
+                if uses[q] > 0 && home[q] >= 0 && home[q] != from { moves.push(Move { to: home[q] as! u32, from: from as! i32, value: 0, done: false }); }
+                q = ins[q].next;
+            }
+        }
+        do_moves();
+        q = x.next;
+        for i in t.nr { for _ in if tys[t.results + i] == V128 { 2 } else { 1 } {
+            if uses[q] > 0 && saved[q] != 0 && home[q] < 32 { store_loc(SLOT + (saved[q] as i64) - 1, home[q]); }
+            q = ins[q].next;
+        } }
+    }
+    let here = start[v];
+    while next_reload < reloads.len && reloads[next_reload].at < here { next_reload += 1; }
+    while next_reload < reloads.len && reloads[next_reload].at == here {
+        let r = reloads[next_reload];
+        next_reload += 1;
+        if home[r.value] == (r.reg as! i32) { load_loc(r.reg, SLOT + (saved[r.value] as i64) - 1); }
+    }
+}
+
+fn trap_unless(c: i64) { let ok = short(c); e(0xcc, 1); land(ok); }
+fn fcode(double: bool) -> i64 { return if double { 3 } else { 2 }; }
+fn emit_truncate(v: i64, op: i64) {
+    // 0xe0 to 0xe7 saturate, 0xa8 to 0xab and 0xae to 0xb1 trap.
+    let sat = op >= 0xe0;
+    let k = if sat { op - 0xe0 } else if op <= 0xab { op - 0xa8 } else { op - 0xae + 4 };
+    let double = (k & 2) != 0;
+    let unsigned = (k & 1) != 0;
+    let wide = k >= 4;
+    let pp = fcode(double);
+    let cmp_pp: i64 = if double { 1 } else { 0 };
+    let x = reg_of(ins[v].a, XTMP);
+    let d = target(v);
+    if !wide {
+        vrr(1, pp, 1, 0x2c, RAX, 0, x - 16);
+        if sat {
+            // NaN and values beyond 64 bits give the lowest number.
+            let top: i64 = if unsigned { 0xffffffff } else { 0x7fffffff };
+            let low: i64 = if unsigned { 0 } else { -2147483648 };
+            vrr(1, cmp_pp, 0, 0x2e, x - 16, 0, x - 16);
+            let number = short(PAR ^ 1);
+            rr(0, 0x31, RAX, RAX);
+            let end = short(-1);
+            land(number);
+            m_pool(if double { 0x41f0000000000000 } else { 0x4f800000 });
+            vrm(1, cmp_pp, 0, 0x2e, x - 16, 0);
+            let small = short(B);
+            mov_ri(RAX, top);
+            land(small);
+            mov_ri(RCX, top); rr(1, 0x3b, RAX, RCX); rr(1, 0x4f | E0F, RAX, RCX);
+            mov_ri(RCX, low); rr(1, 0x3b, RAX, RCX); rr(1, 0x4c | E0F, RAX, RCX);
+            land(end);
+        } else {
+            if unsigned { mov_rr(0, RCX, RAX); } else { rr(1, 0x63, RCX, RAX); }
+            rr(1, 0x3b, RCX, RAX);
+            trap_unless(Z);
+        }
+        mov_rr(0, d, RAX);
+        done(v, d);
+        return;
+    }
+    let two63: i64 = if double { 0x43e0000000000000 } else { 0x5f000000 };
+    let minus: i64 = if double { 0xc3e0000000000000 as! i64 } else { 0xdf000000 };
+    if sat {
+        vrr(1, cmp_pp, 0, 0x2e, x - 16, 0, x - 16);
+        let number = short(PAR ^ 1);
+        rr(0, 0x31, RAX, RAX);
+        let end = short(-1);
+        land(number);
+        if unsigned {
+            fconst(XTMP2, F64, 0);
+            vrr(1, pp, 0, 0x5f, XTMP2 - 16, x - 16, XTMP2 - 16); // at least 0
+            m_pool(two63); vrm(1, cmp_pp, 0, 0x2e, XTMP2 - 16, 0);
+            let big = short(AE);
+            vrr(1, pp, 1, 0x2c, RAX, 0, XTMP2 - 16);
+            let end2 = short(-1);
+            land(big);
+            m_pool(two63); vrm(1, pp, 0, 0x5c, XTMP2 - 16, XTMP2 - 16);
+            m_pool(two63); vrm(1, cmp_pp, 0, 0x2e, XTMP2 - 16, 0);
+            mov_ri(RAX, -1);
+            let end3 = short(AE);
+            vrr(1, pp, 1, 0x2c, RAX, 0, XTMP2 - 16);
+            rr(1, 0xba | E0F, 7, RAX); e(63, 1);
+            land(end2); land(end3);
+        } else {
+            m_pool(two63); vrm(1, cmp_pp, 0, 0x2e, x - 16, 0);
+            mov_ri(RAX, 0x7fffffffffffffff);
+            let end2 = short(AE);
+            vrr(1, pp, 1, 0x2c, RAX, 0, x - 16);
+            land(end2);
+        }
+        land(end);
+    } else if unsigned {
+        m_pool(two63); vrm(1, cmp_pp, 0, 0x2e, x - 16, 0);
+        let big = short(AE);
+        vrr(1, pp, 1, 0x2c, RAX, 0, x - 16); // -0.5 gives 0
+        rr(1, 0x85, RAX, RAX);
+        trap_unless(GE);
+        let end = short(-1);
+        land(big);
+        m_pool(two63); vrm(1, pp, 0, 0x5c, XTMP2 - 16, x - 16);
+        vrr(1, pp, 1, 0x2c, RAX, 0, XTMP2 - 16);
+        rr(1, 0x85, RAX, RAX);
+        trap_unless(GE);
+        rr(1, 0xba | E0F, 7, RAX); e(63, 1);
+        land(end);
+    } else {
+        vrr(1, pp, 1, 0x2c, RAX, 0, x - 16);
+        alu_ri(1, 7, RAX, 1);
+        let fine = short(1); // no overflow, so it isn't the lowest number
+        m_pool(minus); vrm(1, cmp_pp, 0, 0x2e, x - 16, 0);
+        let bad = short(NZ);
+        let good = short(PAR ^ 1);
+        land(bad);
+        e(0xcc, 1);
+        land(good); land(fine);
+    }
+    move_reg(d, RAX);
+    done(v, d);
+}
+fn emit_float(v: i64, op: i64) {
+    let double = op >= 0x99;
+    let k = op - (if double { 0x99 } else { 0x8b });
+    let pp = fcode(double);
+    let d = target(v);
+    let a: i64 = ins[v].a; let b: i64 = ins[v].b;
+    let ty = if double { F64 } else { F32 };
+    let sign: i64 = if double { 0x8000000000000000 as! i64 } else { 0x80000000 };
+    let x = reg_of(a, XTMP);
+    if k == 0 || k == 1 {
+        fconst(XTMP2, ty, if k == 0 { ~sign & (if double { -1 } else { 0xffffffff }) } else { sign });
+        vrr(1, 0, 0, if k == 0 { 0x54 } else { 0x57 }, d - 16, x - 16, XTMP2 - 16);
+    } else if k >= 2 && k <= 5 {
+        let mode: i64[4] = [10, 9, 11, 8];
+        vrr(3, 1, 0, if double { 0x0b } else { 0x0a }, d - 16, x - 16, x - 16);
+        e(mode[k - 2] as! u64, 1);
+    } else if k == 6 { vrr(1, pp, 0, 0x51, d - 16, x - 16, x - 16); }
+    else if k <= 10 {
+        let code: i64[4] = [0x58, 0x5c, 0x59, 0x5e];
+        vex_rv(pp, code[k - 7], d, x, b);
+    } else if k <= 12 {
+        // Equal operands are zeros, whose signs decide. NaN goes through add.
+        let y = reg_of(b, XTMP2);
+        vrr(1, if double { 1 } else { 0 }, 0, 0x2e, x - 16, 0, y - 16);
+        let differ = short(NZ);
+        let nan = short(PAR);
+        vrr(1, 0, 0, if k == 11 { 0x56 } else { 0x54 }, XTMP - 16, x - 16, y - 16);
+        let end = short(-1);
+        land(nan);
+        vrr(1, pp, 0, 0x58, XTMP - 16, x - 16, y - 16);
+        let end2 = short(-1);
+        land(differ);
+        vrr(1, pp, 0, if k == 11 { 0x5d } else { 0x5f }, XTMP - 16, x - 16, y - 16);
+        land(end); land(end2);
+        move_reg(d, XTMP);
+    } else {
+        let y = reg_of(b, XTMP2);
+        // The sign of y with the rest of x.
+        let bits: i64 = if double { 1 } else { 0 };
+        vrr(1, 1, bits, 0x7e, x - 16, 0, RAX);
+        vrr(1, 1, bits, 0x7e, y - 16, 0, RCX);
+        let n: i64 = if double { 63 } else { 31 };
+        rr(bits, 0xba | E0F, 6, RAX); e(n as! u64, 1);
+        rr(bits, 0xc1, 5, RCX); e(n as! u64, 1);
+        rr(bits, 0xc1, 4, RCX); e(n as! u64, 1);
+        rr(bits, 0x0b, RAX, RCX);
+        vrr(1, 1, bits, 0x6e, d - 16, 0, RAX);
+    }
+    done(v, d);
+}
+fn emit_convert(v: i64, op: i64) {
+    let a: i64 = ins[v].a;
+    let d = target(v);
+    if op == 0xa7 { op_rv(0, 0x8b, d, a); }
+    else if op == 0xac || op == 0xc4 { op_rv(1, 0x63, d, a); }
+    else if op == 0xc0 || op == 0xc2 { let x = reg_of(a, RAX); rr(if op == 0xc2 { 1 } else { 0 }, 0xbe | E0F | BYTE, d, x); }
+    else if op == 0xc1 || op == 0xc3 { let x = reg_of(a, RAX); rr(if op == 0xc3 { 1 } else { 0 }, 0xbf | E0F, d, x); }
+    else if op == 0xb6 { let x = reg_of(a, XTMP); vrr(1, 3, 0, 0x5a, d - 16, x - 16, x - 16); }
+    else if op == 0xbb { let x = reg_of(a, XTMP); vrr(1, 2, 0, 0x5a, d - 16, x - 16, x - 16); }
+    else if op == 0xbc || op == 0xbd { let x = reg_of(a, XTMP); vrr(1, 1, op - 0xbc, 0x7e, x - 16, 0, d); }
+    else if op == 0xbe || op == 0xbf { let x = reg_of(a, RAX); vrr(1, 1, op - 0xbe, 0x6e, d - 16, 0, x); }
+    else {
+        let double = op >= 0xb7;
+        let k = op - (if double { 0xb7 } else { 0xb2 });
+        let pp = fcode(double);
+        let x = reg_of(a, RAX);
+        fconst(XTMP, F64, 0);
+        if k == 0 { vrr(1, pp, 0, 0x2a, d - 16, XTMP - 16, x); }
+        else if k <= 2 || ins[a].bits < 64 { vrr(1, pp, 1, 0x2a, d - 16, XTMP - 16, x); }
+        else {
+            rr(1, 0x85, x, x);
+            let negative = short(8);
+            vrr(1, pp, 1, 0x2a, d - 16, XTMP - 16, x);
+            let end = short(-1);
+            land(negative);
+            // Half of it, with the lost bit kept for rounding.
+            if x != RAX { mov_rr(1, RAX, x); }
+            mov_rr(0, RCX, RAX);
+            alu_ri(0, 4, RCX, 1);
+            rr(1, 0xd1, 5, RAX);
+            rr(1, 0x0b, RAX, RCX);
+            vrr(1, pp, 1, 0x2a, d - 16, XTMP - 16, RAX);
+            vrr(1, pp, 0, 0x58, d - 16, d - 16, d - 16);
+            land(end);
+        }
+    }
+    done(v, d);
+}
+
+fn emit_value(v: i64) {
+    let op: i64 = ins[v].op;
+    if home[v] == FOLDED { return; }
+    if uses[v] == 0 && !is_effect(op) { return; }
+    if op >= 0x28 && op <= 0x35 { emit_load(v, op); }
+    else if op >= 0x36 && op <= 0x3e { emit_store(v, op); }
+    else if op >= 0x67 && op <= 0x8a { emit_int(v, op); }
+    else if is_compare(op) { emit_compare(v); }
+    else if op == CHECK {
+        let r = reg_of(ins[v].a, RAX);
+        rr(1, 0x3b, r, R15);
+        e(0x870f, 2); oob.push(at as! u32); e(0, 4);
+    }
+    else if op == CALL || op == CALLI { emit_call(v); }
+    else if op == GGET {
+        let d = target(v);
+        m_at(R15, MEMORY_SIZE - 8 - ins[v].imm * 8);
+        if d >= 16 { vrm(1, 3, 0, 0x10, d - 16, 0); } else { rm(1, 0x8b, d); }
+        done(v, d);
+    }
+    else if op == GSET {
+        let x: i64 = ins[v].a;
+        let to = MEMORY_SIZE - 8 - ins[v].imm * 8;
+        if is_const(x) && fits32(ins[x].imm) { m_at(R15, to); rm(1, 0xc7, 0); e32(ins[x].imm); return; }
+        let r = reg_of(x, if is_float(x) { XTMP } else { RAX });
+        m_at(R15, to);
+        if r >= 16 { vrm(1, 3, 0, 0x11, r - 16, 0); } else { rm(1, 0x89, r); }
+    }
+    else if op == MEMSIZE { let d = target(v); m_at(R15, MEMORY_SIZE); rm(1, 0x8b, d); done(v, d); }
+    else if op == MEMGROW { into(RAX, ins[v].a); call_to(RT + RT_GROW); done(v, RAX); }
+    else if op == SELECT { emit_select(v); }
+    else if op == COPY || op == FILL { emit_block_move(v, op); }
+    else if op == PARAM || op == RESULT {}
+    else if op >= 0x8b && op <= 0xa6 { emit_float(v, op); }
+    else if op >= 0xe0 || (op >= 0xa8 && op <= 0xab) || (op >= 0xae && op <= 0xb1) { emit_truncate(v, op); }
+    else if op >= 0xa7 && op <= 0xc4 { emit_convert(v, op); }
+    else { fail("no code for", op); }
+}
+
+fn epilogue() {
+    if frame > 0 { alu_ri(1, 0, RSP, frame); }
+    for r in [14, 13, 12, 5, 3] { if ((used_regs >> r) & 1) != 0 { pop_r(r); } }
+    e(0xc3, 1);
+}
+fn go(id: i64, next: i64) {
+    edge_moves(id);
+    if edges[id].to != next { jmp(edges[id].to); }
+}
+fn emit_end(b: i64, next: i64) {
+    let x = blocks[b];
+    if x.term == JMP { go(x.e0, next); }
+    else if x.term == BR {
+        let c = flags(x.cond);
+        let t: i64 = x.e0; let f: i64 = x.e1;
+        let mt = edge_has_moves(t); let mf = edge_has_moves(f);
+        if !mt && edges[t].to != next || !mt && mf { jcc(c, edges[t].to); go(f, next); return; }
+        if !mf { jcc(c ^ 1, edges[f].to); go(t, next); return; }
+        e((0x800f | ((c ^ 1) << 8)) as! u64, 2);
+        let over = at;
+        e(0, 4);
+        edge_moves(t); jmp(edges[t].to);
+        patch32(over, at - over - 4);
+        go(f, next);
+    }
+    else if x.term == SWITCH {
+        let n: i64 = x.e1;
+        let list: i64 = x.e0;
+        let r = reg_of(x.cond, RAX);
+        let first = tables.len;
+        // Edges with moves get a landing place behind the jump.
+        alu_ri(0, 7, r, n - 1);
+        mov_ri_flags(RCX, n - 1);
+        rr(0, 0x42 | E0F, RCX, r);
+        e(0x058d48, 3); // lea rax, [rip + table]
+        let base = at;
+        e(0, 4);
+        m_idx(RAX, RCX, 2, 0); rm(1, 0x63, RCX);
+        rr(1, 0x03, RAX, RCX);
+        rr(0, 0xff, 4, RAX);
+        tables.push(Jump { pos: base as! u32, bb: (0 - n) as! u32 });
+        for i in n {
+            let id: i64 = args[list + i];
+            if !edge_has_moves(id) { tables.push(Jump { pos: 0, bb: edges[id].to }); continue; }
+            var j: i64 = 0;
+            while args[list + j] != id { j += 1; }
+            if j < i { tables.push(tables[first + 1 + j]); continue; }
+            tables.push(Jump { pos: at as! u32, bb: 0 });
+            edge_moves(id); jmp(edges[id].to);
+        }
+    }
+    else if x.term == RET {
+        var s: i64 = 0; var ni: i64 = 0; var nf: i64 = 0;
+        for k in x.e1 {
+            let v: i64 = args[(x.e0 as i64) + k];
+            add_move(flat_loc(k, is_float(v), s, ni, nf, INCOMING), v);
+        }
+        do_moves();
+        epilogue();
+    }
+    else { e(0x0b0f, 2); }
+}
+
+// Loops get their test at the end, and paths that end in a trap go last.
+fn layout() {
+    order.clear();
+    var waiting: u32[>..<] = [];
+    for b, i in blocks {
+        let l: i64 = b.loop_id;
+        var kept = false;
+        if l != 0 && loops[l].header == i && b.term == BR && loops[l].last > i {
+            let t: i64 = edges[b.e0].to; let f: i64 = edges[b.e1].to;
+            let inside_t = t >= i && t <= loops[l].last; let inside_f = f >= i && f <= loops[l].last;
+            if inside_t != inside_f { waiting.push(l as! u32); kept = true; }
+        }
+        if !b.cold && !kept { order.push(i as! u32); }
+        while waiting.len > 0 && loops[waiting[waiting.len - 1]].last <= i { order.push(loops[waiting[waiting.len - 1]].header); waiting.pop_n(1); }
+    }
+    for b, i in blocks { if b.cold { order.push(i as! u32); } }
+}
+
+fn emit_function() {
+    jumps.clear(); tables.clear(); oob.clear(); pool.clear(); pool_uses.clear(); moves.clear();
+    block_at.clear(); block_at.resize(blocks.len, 0);
+    next_reload = 0;
+    pushes = 0;
+    for r in [3, 5, 12, 13, 14] { if ((used_regs >> r) & 1) != 0 { push_r(r); pushes += 1; } }
+    frame = (out_words + slots.len) * 8;
+    if frame > 4096 {
+        // Touch every page, so that a deep stack can't jump over the guard.
+        for i in frame / 4096 { m_at(RSP, 0 - (i + 1) * 4096); rm(0, 0x38 | BYTE, RAX); }
+    }
+    if frame > 0 { alu_ri(1, 5, RSP, frame); }
+    for loc, i in param_loc {
+        let v: i64 = seq[i];
+        if uses[v] > 0 && home[v] >= 0 && home[v] != (loc as! i32) { moves.push(Move { to: home[v] as! u32, from: loc as! i32, value: 0, done: false }); }
+    }
+    do_moves();
+    for i in param_loc.len {
+        let v: i64 = seq[i];
+        if uses[v] > 0 && saved[v] != 0 && home[v] < 32 { store_loc(SLOT + (saved[v] as i64) - 1, home[v]); }
+    }
+    layout();
+    for b, i in order {
+        let next: i64 = if i + 1 < order.len { order[i + 1] } else { -1 };
+        block_at[b] = at as! u32;
+        let first: i64 = block_seq[b];
+        // Blocks move, and the list of reloads is in the order of the code.
+        if reloads.len > 0 { find_reload(block_pos[b]); }
+        for k in first..first + (block_len[b] as i64) { emit_value(seq[k]); }
+        emit_end(b, next);
+    }
+    if oob.len > 0 {
+        for x in oob { patch32(x, at - (x as i64) - 4); }
+        e(0xf4, 1);
+    }
+    for j in jumps { patch32(j.pos, (block_at[j.bb] as i64) - (j.pos as i64) - 4); }
+    if pool.len > 0 {
+        while (at & 7) != 0 { e(0xcc, 1); }
+        let base = at;
+        for x in pool { e(x, 8); }
+        for x in pool_uses { patch32(x.pos, base + (x.entry as i64) * 8 - (x.pos as i64) - 4 - (x.behind as i64)); }
+    }
+    var i: i64 = 0;
+    while i < tables.len {
+        while (at & 3) != 0 { e(0xcc, 1); }
+        let n = 0 - ((tables[i].bb as! i32) as i64);
+        let base = at;
+        patch32(tables[i].pos, base - (tables[i].pos as i64) - 4);
+        for k in n {
+            let x = tables[i + 1 + k];
+            let to: i64 = if x.pos != 0 { x.pos } else { block_at[x.bb] };
+            e32(to - base);
+        }
+        i += n + 1;
+    }
+}
+fn find_reload(pos: i64) {
+    var lo: i64 = 0; var hi = reloads.len;
+    while lo < hi { let m = (lo + hi) / 2; if reloads[m].at < pos { lo = m + 1; } else { hi = m; } }
+    next_reload = lo;
+}
+
+fn compile_function(f: i64) {
+    build(f);
+    number();
+    lifetimes();
+    allocate();
+    emit_function();
+}

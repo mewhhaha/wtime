@@ -1,0 +1,331 @@
+// Gives every value one place for its whole life: a register or a stack slot.
+// A walk backwards finds lifetimes, unused values and the operands that go into
+// the instruction of their user. A walk forwards hands out the registers.
+import std;
+import asm;
+import wasm;
+import ir;
+
+const NOWHERE: i32 = -1;
+const FOLDED: i32 = -2; // computed by the instruction that uses it
+const SLOT: i64 = 64;
+const INCOMING: i64 = 0x100000;
+const OUTGOING: i64 = 0x200000;
+
+const N_ARGS: i64 = 7;
+let ARG_REGS: u8[7] = [7, 6, 2, 8, 9, 10, 11];
+let INT_ORDER: u8[12] = [7, 6, 2, 8, 9, 10, 11, 3, 5, 12, 13, 14];
+const CALLEE_SAVED: i64 = 0x7028; // rbx rbp r12 r13 r14
+
+struct Reload { at: u32, reg: u32, value: u32 }
+
+var seq: u32[>..] = []; // values in the order of the code
+var block_seq: u32[>..] = []; var block_len: u32[>..] = [];
+var block_pos: u32[>..] = []; var block_end: u32[>..] = [];
+var call_sum: u32[>..] = []; var div_sum: u32[>..] = [];
+var start: u32[>..] = []; var last: u32[>..] = []; var weight: f32[>..] = [];
+var home: i32[>..] = []; var hint: i32[>..] = [];
+var writes_before: u32[>..] = [];
+var saved: u32[>..] = []; // slot + 1 of a value that calls destroy
+var slots: u32[>..] = [];
+var reloads: Reload[>..] = [];
+var holder: u32[32] = [0; 32];
+var used_regs: i64 = 0;
+var out_words: i64 = 0;
+var has_calls = false;
+
+inline fn is_float(v: i64) -> bool { let t = ins[v].ty; return t == F32 || t == F64; }
+inline fn is_effect(op: i64) -> bool { return (op >= GSET && op <= CALLI && op != MEMSIZE) || op == FILL || op == COPY || (op >= 0x28 && op <= 0x3e) || is_div(op) || (op >= 0xa8 && op <= 0xb1 && op != 0xac && op != 0xad); }
+inline fn is_div(op: i64) -> bool { return (op >= 0x6d && op <= 0x70) || (op >= 0x7f && op <= 0x82); }
+
+fn loop_weight(l: i64) -> i64 { return 1 << (3 * min(loops[l].depth as i64, 6)); }
+
+fn number() {
+    seq.clear(); block_seq.clear(); block_len.clear(); block_pos.clear(); block_end.clear(); call_sum.clear(); div_sum.clear();
+    start.clear(); start.resize(ins.len, 0); writes_before.clear(); writes_before.resize(ins.len, 0);
+    var pos: i64 = 0; var calls: i64 = 0; var divs: i64 = 0; var writes: i64 = 0;
+    has_calls = false;
+    for b, i in blocks {
+        block_pos.push(pos as! u32); block_seq.push(seq.len as! u32);
+        call_sum.push(calls as! u32); div_sum.push(divs as! u32);
+        pos += 1;
+        var phi: i64 = b.phis;
+        while phi != 0 { start[phi] = (pos - 1) as! u32; phi = ins[phi].next; }
+        let w = loop_weight(b.loop_id);
+        var v: i64 = b.first;
+        while v != 0 {
+            let x .= ins[v];
+            let op: i64 = x.op;
+            start[v] = pos as! u32;
+            writes_before[v] = writes as! u32;
+            if op == CALL || op == CALLI {
+                writes += 1;
+                if b.term != TRAP { calls = min(calls + w, 0x7fffffff); has_calls = true; }
+            }
+            else if (op >= 0x36 && op <= 0x3e) || op == FILL || op == COPY { writes += 1; }
+            else if is_div(op) { divs += 1; }
+            seq.push(v as! u32);
+            call_sum.push(calls as! u32); div_sum.push(divs as! u32);
+            pos += 1;
+            v = x.next;
+        }
+        block_len.push((seq.len - (block_seq[i] as i64)) as! u32);
+        block_end.push(pos as! u32);
+        call_sum.push(calls as! u32); div_sum.push(divs as! u32);
+        pos += 1;
+    }
+}
+
+var use_pos: i64 = 0; var use_loop: i64 = 0; var use_weight: f32 = 1.0; var use_block: i64 = 0; var use_writes: i64 = 0;
+fn use_here(v: i64) {
+    let x .= ins[v];
+    if x.op == CONST || v == 0 { return; }
+    var end = use_pos;
+    var l = use_loop;
+    let b = x.bb;
+    while l != 0 && b < loops[l].header { end = block_end[loops[l].last]; l = loops[l].parent; }
+    if end > last[v] { last[v] = end as! u32; }
+    weight[v] += use_weight;
+}
+// A load whose only user can read memory itself.
+fn fold_load(v: i64, op: i64) -> bool {
+    let x .= ins[v];
+    if x.op != op || uses[v] != 1 || x.bb != use_block || writes_before[v] != use_writes { return false; }
+    home[v] = FOLDED;
+    use_here(x.a);
+    return true;
+}
+fn use_or_fold(v: i64, op: i64) { if !fold_load(v, op) { use_here(v); } }
+fn is_compare(op: i64) -> bool { return op >= 0x45 && op <= 0x66; }
+fn use_compare(c: i64) {
+    let op: i64 = ins[c].op; let a: i64 = ins[c].a; let b: i64 = ins[c].b;
+    if op >= 0x5b { use_here(a); use_here(b); return; }
+    let load: i64 = if op >= 0x50 { 0x29 } else { 0x28 };
+    if fold_load(b, load) { use_here(a); return; }
+    if b == 0 || is_const(b) {
+        // Bytes compare with small constants in memory.
+        if (b == 0 || (ins[b].imm >= 0 && ins[b].imm < 128)) && (fold_load(a, 0x2d) || fold_load(a, 0x31)) { return; }
+        if (b == 0 || fits32(ins[b].imm)) && fold_load(a, load) { return; }
+    }
+    use_here(a); use_here(b);
+}
+fn use_cond(c: i64) {
+    if uses[c] == 1 && is_compare(ins[c].op) && (ins[c].bb == use_block || !(ins[c].bb < loops[use_loop].header)) {
+        home[c] = FOLDED;
+        // The operands are read here, so loads can only join from this block.
+        use_compare(c);
+    } else { use_here(c); }
+}
+fn use_edge(e: i64) {
+    let to: i64 = edges[e].to;
+    var phi: i64 = blocks[to].phis;
+    while phi != 0 {
+        if uses[phi] > 0 {
+            let x: i64 = phi_ops[ins[phi].imm + (edges[e].idx as i64)];
+            use_here(x);
+            weight[phi] += use_weight;
+            if hint[x] == NOWHERE { hint[x] = phi as! i32; }
+            if hint[phi] == NOWHERE { hint[phi] = x as! i32; }
+        }
+        phi = ins[phi].next;
+    }
+}
+fn flat_loc(index: i64, float: bool, stack: i64&, ints: i64&, floats: i64&, area: i64) -> i64 {
+    if float { if floats < 8 { floats += 1; return 15 + floats; } }
+    else if ints < N_ARGS { ints += 1; return ARG_REGS[ints - 1]; }
+    stack += 1;
+    return area + stack - 1;
+}
+fn want(v: i64, loc: i64) { if loc < 32 && ins[v].op != PHI { hint[v] = (-2 - loc) as! i32; } }
+
+var param_loc: u32[>..] = [];
+fn lifetimes() {
+    let n = ins.len;
+    param_loc.clear();
+    var ps: i64 = 0; var pi: i64 = 0; var pf: i64 = 0;
+    for i in block_len[0] {
+        let v = seq[i];
+        if ins[v].op != PARAM { break; }
+        param_loc.push(flat_loc(i, is_float(v), ps, pi, pf, INCOMING) as! u32);
+    }
+    last.clear(); last.resize(n, 0); weight.clear(); weight.resize(n, 0.0);
+    home.clear(); home.resize(n, NOWHERE); hint.clear(); hint.resize(n, NOWHERE);
+    out_words = 0;
+    var bi = blocks.len;
+    while bi > 0 {
+        bi -= 1;
+        let b = blocks[bi];
+        use_block = bi; use_loop = b.loop_id; use_weight = if b.term == TRAP { 0.01 } else { loop_weight(b.loop_id) as f32 };
+        use_pos = block_end[bi]; use_writes = 0xffffffff;
+        let first: i64 = block_seq[bi];
+        var i = first + (block_len[bi] as i64);
+        // Writes up to the end of the block.
+        if i > first { let v = seq[i - 1]; use_writes = (writes_before[v] as i64) + (if writes_memory(ins[v].op) { 1 } else { 0 }); }
+        if b.term == JMP { use_edge(b.e0); }
+        else if b.term == BR { use_cond(b.cond); use_edge(b.e0); use_edge(b.e1); }
+        else if b.term == SWITCH {
+            use_here(b.cond);
+            for k in b.e1 { if k == 0 || args[(b.e0 as i64) + k] != args[(b.e0 as i64) + k - 1] { use_edge(args[(b.e0 as i64) + k]); } }
+        }
+        else if b.term == RET {
+            var s: i64 = 0; var ni: i64 = 0; var nf: i64 = 0;
+            for k in b.e1 {
+                let v: i64 = args[(b.e0 as i64) + k];
+                use_here(v);
+                let loc = flat_loc(k, is_float(v), s, ni, nf, INCOMING);
+                if hint[v] == NOWHERE { want(v, loc); }
+            }
+        }
+        while i > first {
+            i -= 1;
+            let v: i64 = seq[i];
+            let x .= ins[v];
+            let op: i64 = x.op;
+            use_pos = start[v]; use_writes = writes_before[v];
+            if home[v] == FOLDED { continue; }
+            // Only dead values used it.
+            if last[v] == 0 { uses[v] = 0; }
+            if uses[v] == 0 && !is_effect(op) {
+                uses[x.a] -= 1; uses[x.b] -= 1; uses[x.c] -= 1;
+                continue;
+            }
+            weight[v] += use_weight;
+            if op == CALL || op == CALLI {
+                var s: i64 = 0; var ni: i64 = 0; var nf: i64 = 0;
+                for k in x.c {
+                    let y: i64 = args[(x.b as i64) + k];
+                    use_here(y);
+                    let loc = flat_loc(k, is_float(y), s, ni, nf, OUTGOING);
+                    if last[y] == use_pos { want(y, loc); }
+                }
+                let t = types[if op == CALL { funcs[x.imm] as i64 } else { x.imm }];
+                out_words = max(max(out_words, s), t.nr * 2 - N_ARGS);
+                if x.ty != 0 && uses[v] > 0 && hint[v] == NOWHERE { want(v, if is_float(v) { 16 } else { ARG_REGS[0] }); }
+                if op == CALLI { use_here(x.a); }
+                continue;
+            }
+            if op == PARAM { want(v, param_loc[x.imm]); continue; }
+            if is_compare(op) { use_compare(v); continue; }
+            if op == SELECT { use_cond(x.c); use_here(x.a); use_here(x.b); if hint[v] == NOWHERE { hint[v] = x.b as! i32; } continue; }
+            let wide = op >= 0x79;
+            let k = op - (if wide { 0x79 } else { 0x67 });
+            if op >= 0x67 && op <= 0x8a && k > 2 {
+                if hint[v] == NOWHERE { hint[v] = x.a as! i32; }
+                if k == 3 && !is_const(x.b) {
+                    // x + y * 2, 4 or 8
+                    if fold_scale(x.b, wide) { use_here(x.a); continue; }
+                    if fold_scale(x.a, wide) { let t = x.a; x.a = x.b; x.b = t; use_here(x.a); continue; }
+                }
+                if k <= 5 || (k >= 10 && k <= 12) {
+                    let load: i64 = if wide { 0x29 } else { 0x28 };
+                    if fold_load(x.b, load) { use_here(x.a); continue; }
+                    if k != 4 && !is_const(x.b) && fold_load(x.a, load) { let t = x.a; x.a = x.b; x.b = t; use_here(x.a); continue; }
+                }
+            }
+            use_here(x.a); use_here(x.b); use_here(x.c);
+        }
+        var phi: i64 = b.phis;
+        while phi != 0 { if last[phi] == 0 { uses[phi] = 0; } phi = ins[phi].next; }
+    }
+}
+fn writes_memory(op: i64) -> bool { return op == CALL || op == CALLI || (op >= 0x36 && op <= 0x3e) || op == FILL || op == COPY; }
+fn fold_scale(v: i64, wide: bool) -> bool {
+    let x .= ins[v];
+    if x.op != (if wide { 0x86 } else { 0x74 }) || uses[v] != 1 || !is_const(x.b) || ins[x.b].imm > 3 || x.bb != use_block { return false; }
+    home[v] = FOLDED;
+    use_here(x.a);
+    return true;
+}
+
+fn new_slot(v: i64) -> i64 {
+    let from = start[v]; let to = last[v];
+    let lo = if slots.len > 24 { slots.len - 24 } else { 0 };
+    for i in lo..slots.len { if slots[i] <= from { slots[i] = to; return SLOT + i; } }
+    slots.push(to);
+    return SLOT + slots.len - 1;
+}
+fn density(v: i64) -> f32 { return weight[v] / ((last[v] - start[v] + 4) as f32); }
+
+fn give(v: i64, r: i64) { holder[r] = v as! u32; home[v] = r as! i32; used_regs |= 1 << r; }
+fn free_at(r: i64, pos: i64) -> bool { let h = holder[r]; return h == 0 || last[h] <= pos; }
+
+fn place(v: i64) {
+    let pos: i64 = start[v];
+    let end: i64 = last[v];
+    let float = is_float(v);
+    let to = max(end - 1, pos);
+    let calls: i64 = (call_sum[to] - call_sum[pos]) as i64;
+    let divs = div_sum[to] != div_sum[pos];
+    var allowed: i64 = if float { 0x3fff0000 } else { 0x7fec };
+    if divs { allowed &= ~4; }
+    let kept = if float { 0 } else { CALLEE_SAVED };
+    let best = if calls > 0 { allowed & kept } else { allowed };
+    // A register that saves a move.
+    let h: i64 = hint[v];
+    if h != NOWHERE {
+        let r: i64 = if h < 0 { -2 - h } else { home[h] };
+        if r >= 0 && r < 32 && ((best >> r) & 1) != 0 && free_at(r, pos) { give(v, r); return; }
+        if !float && ins[v].op != PHI && ins[v].a != 0 {
+            let q: i64 = home[ins[v].a];
+            if q >= 0 && q < 32 && ((best >> q) & 1) != 0 && free_at(q, pos) { give(v, q); return; }
+        }
+    }
+    var weakest: i64 = -1; var least = density(v);
+    if float {
+        for r in 16..30 {
+            if ((best >> r) & 1) == 0 { continue; }
+            if free_at(r, pos) { give(v, r); return; }
+            let d = density(holder[r]);
+            if d < least { least = d; weakest = r; }
+        }
+    } else {
+        for q in INT_ORDER {
+            let r: i64 = q;
+            if ((best >> r) & 1) == 0 { continue; }
+            if free_at(r, pos) { give(v, r); return; }
+            let d = density(holder[r]);
+            if d < least { least = d; weakest = r; }
+        }
+    }
+    if weakest >= 0 {
+        let loser: i64 = holder[weakest];
+        home[loser] = if saved[loser] != 0 { (saved[loser] as i32) - 1 + (SLOT as i32) } else { new_slot(loser) as! i32 };
+        give(v, weakest);
+        return;
+    }
+    // Reload it after every call if it is used more often than that.
+    if calls > 0 && weight[v] > (calls as f32) * 1.5 + 2.0 {
+        for r in 32 {
+            if (((allowed & ~kept) >> r) & 1) != 0 && free_at(r, pos) {
+                saved[v] = (new_slot(v) - SLOT + 1) as! u32;
+                give(v, r);
+                return;
+            }
+        }
+    }
+    home[v] = new_slot(v) as! i32;
+}
+fn allocate() {
+    saved.clear(); saved.resize(ins.len, 0); slots.clear(); reloads.clear();
+    used_regs = 0;
+    for i in 32 { holder[i] = 0; }
+    for b, bi in blocks {
+        var phi: i64 = b.phis;
+        while phi != 0 { if uses[phi] > 0 { place(phi); } phi = ins[phi].next; }
+        let first: i64 = block_seq[bi];
+        for i in first..first + (block_len[bi] as i64) {
+            let v: i64 = seq[i];
+            let op = ins[v].op;
+            if op == CALL || op == CALLI {
+                let pos = start[v];
+                if b.term != TRAP {
+                    for r in 32 {
+                        let h = holder[r];
+                        if h != 0 && saved[h] != 0 && last[h] > pos { reloads.push(Reload { at: pos, reg: r as! u32, value: h }); }
+                    }
+                }
+            }
+            if uses[v] > 0 && ins[v].ty != 0 && home[v] == NOWHERE { place(v); }
+        }
+    }
+}
