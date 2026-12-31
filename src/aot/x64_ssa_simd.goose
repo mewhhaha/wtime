@@ -176,7 +176,7 @@ fn ssa_lower_simd(s: Ssa&, b: i64, v: i64, isa: i32) {
         let u = ssa_begin(s);
         ssa_emit_use(s, x.a, USE_ANY, LOC_XMM);
         if x.b >= 0 { ssa_emit_use(s, x.b, USE_ANY, if k == SV_SHIFT { 7 } else { LOC_XMM + 1 }); }
-        ssa_finish(s, b, x.op, v, u, SSA_VOLATILE, true, LOC_XMM);
+        ssa_finish(s, b, x.op, v, u, SSA_VOLATILE, SSA_XMM_ALL, LOC_XMM);
         return;
     }
     if ssa_tests(x.op) {
@@ -244,7 +244,7 @@ fn ssa_lower_simd(s: Ssa&, b: i64, v: i64, isa: i32) {
         ssa_emit_use(s, p, USE_REG, -1, k != SV_TERNARY);
         ssa_use_late(s, q);
         if k == SV_TERNARY { ssa_use_late(s, c); }
-        ssa_finish(s, b, x.op, v, u, 0, false, -1, true);
+        ssa_finish(s, b, x.op, v, u, 0, 0, -1, true);
         return;
     }
     ssa_emit_use(s, p, USE_REG);
@@ -259,7 +259,7 @@ fn ssa_lower_float(s: Ssa&, b: i64, v: i64) -> bool {
     if op >= 0xA8 && op <= 0xAB || op >= 0xAE && op <= 0xB1 || op == 0xFC05 || op == 0xFC07 || op == 0xB5 || op == 0xBA {
         let u = ssa_begin(s);
         ssa_emit_use(s, x.a, USE_ANY, 0);
-        ssa_finish(s, b, op, v, u, SSA_VOLATILE, true, 0);
+        ssa_finish(s, b, op, v, u, SSA_VOLATILE, SSA_XMM_ALL, 0);
         if s.guarded && ssa_can_trap(op) { s.ra_writes += 1; }
         return true;
     }
@@ -268,7 +268,7 @@ fn ssa_lower_float(s: Ssa&, b: i64, v: i64) -> bool {
         s.values[v].a = p as! i32;
         let u = ssa_begin(s);
         ssa_emit_use(s, p, USE_REG);
-        ssa_finish(s, b, op, v, u, 0x800, false, -1, true);
+        ssa_finish(s, b, op, v, u, 0x800, 0, -1, true);
         return true;
     }
     if op == SO_FMIN || op == SO_FMAX || op >= 0x92 && op <= 0x98 || op >= 0xA0 && op <= 0xA6 {
@@ -314,7 +314,7 @@ fn ssa_lower_select(s: Ssa&, b: i64, v: i64, isa: i32) {
     else if ssa_lower_zero(s, b, x.c) < 0 { ssa_emit_use(s, x.c, USE_ANY); }
     ssa_emit_use(s, p, if x.ty == ST_INT && !blend { USE_ANY } else { USE_REG });
     if !blend { for i in rest..s.ra_uses.len { s.ra_uses[i].late = true; } }
-    ssa_finish(s, b, SO_SELECT, v, u, 0, false, -1, !blend);
+    ssa_finish(s, b, SO_SELECT, v, u, 0, 0, -1, !blend);
 }
 
 // Whether a selection of floating point numbers can use the comparison as a mask.

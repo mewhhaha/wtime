@@ -195,6 +195,8 @@ root struct Ssa {
     wide_args: bool[>..] = [], // functions that pass up to 7 scalar params in registers
     dispatch: i64[>..] = [],   // for each type, where calls through a table go, or -1
     writes: bool[>..] = [],    // functions that may change memory or globals
+    call_clobbers: u32[>..] = [], // volatile GPRs written by each compiled function's fast entry
+    call_xmm: u16[>..] = [],      // XMM0..XMM10 written by each compiled function's fast entry
     // For the function.
     body: i64 = 0,
     locals: i64 = 0,
@@ -266,7 +268,10 @@ root struct Ssa {
     ra_strong_masks: u32[>..] = [],
     ra_weight: f64[>..] = [],     // frequency of clobbers before each one
     ra_crossing: i64[>..] = [],   // of XMM registers
+    ra_crossing_masks: u16[>..] = [], // XMM0..XMM10 masks parallel to ra_crossing
     ra_used: u32 = 0,             // preserved registers in use
+    ra_emit_vol: u32 = 0,         // volatile GPRs written during ssa_emit
+    ra_emit_xmm: u16 = 0,         // XMM0..XMM10 written during ssa_emit
     ra_global: i64[>..] = [],     // number of a value that lives in several blocks
     ra_globals: i64[>..] = [],
     ra_live_in: u64[>..] = [],
