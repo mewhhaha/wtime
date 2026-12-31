@@ -4179,6 +4179,101 @@ def check_inline_wide_multivalue(aot: str, conf: str, tmp: Path) -> None:
             assert "\tcall " not in asm, f"$load8 should inline into $run:\n{asm}"
 
 
+def check_split_bare_returns(aot: str, conf: str, tmp: Path) -> None:
+    """Verify ssa_split_rets handles stores/global.set and ssa_find_bare splits clean shared SO_RET."""
+    wat = """
+    (module
+      (memory 1)
+      (global $g (mut i32) (i32.const 0))
+      (func $slow (param i32) (result i32)
+        (local $i i32)
+        (local $acc i32)
+        (local.set $acc (local.get 0))
+        (loop $l
+          (local.set $acc (i32.xor (i32.mul (local.get $acc) (i32.const 1664525)) (i32.const 1013904223)))
+          (local.set $i (i32.add (local.get $i) (i32.const 1)))
+          (br_if $l (i32.lt_u (local.get $i) (i32.const 32))))
+        (local.get $acc))
+      ;; Fast path skips $slow and joins a shared SO_RET with memory store + global.set.
+      (func $store_ret (export "store_ret") (param $x i32) (param $addr i32) (result i32)
+        (local $v i32)
+        (if (i32.gt_u (local.get $x) (i32.const 1000))
+          (then (local.set $v (call $slow (local.get $x))))
+          (else (local.set $v (i32.add (local.get $x) (i32.const 7)))))
+        (i32.store (local.get $addr) (local.get $v))
+        (global.set $g (i32.add (global.get $g) (local.get $v)))
+        (local.get $v))
+      ;; Early bare return shares the same SO_RET block with a high-pressure loop before a cold call.
+      (func $shared_ret (export "shared_ret") (param $a i32) (param $b i32) (param $c i32) (result i32)
+        (local $s1 i32) (local $s2 i32) (local $s3 i32) (local $s4 i32) (local $s5 i32) (local $i i32)
+        (block $ret
+          (br_if $ret (i32.lt_u (local.get $a) (i32.const 32)))
+          (local.set $s1 (i32.add (local.get $b) (i32.const 1)))
+          (local.set $s2 (i32.add (local.get $c) (i32.const 2)))
+          (local.set $s3 (i32.add (i32.load (i32.const 16)) (i32.const 3)))
+          (local.set $s4 (i32.xor (local.get $a) (local.get $b)))
+          (local.set $s5 (i32.xor (local.get $c) (local.get $s3)))
+          (loop $lp
+            (local.set $s1 (i32.add (local.get $s1) (local.get $s2)))
+            (local.set $s2 (i32.xor (local.get $s2) (local.get $s3)))
+            (local.set $s3 (i32.add (local.get $s3) (local.get $s4)))
+            (local.set $s4 (i32.xor (local.get $s4) (local.get $s5)))
+            (local.set $s5 (i32.add (local.get $s5) (local.get $s1)))
+            (local.set $i (i32.add (local.get $i) (i32.const 1)))
+            (br_if $lp (i32.lt_u (local.get $i) (local.get $b))))
+          (br_if $ret (i32.eqz (i32.and (local.get $s5) (i32.const 1))))
+          (return (i32.add (call $slow (local.get $s1)) (i32.add (local.get $s2) (i32.add (local.get $s3) (i32.add (local.get $s4) (local.get $s5)))))))
+        (local.get $a))
+      (func (export "run") (param $mode i32) (result i32)
+        (local $i i32)
+        (local $sum i32)
+        (i32.store (i32.const 16) (i32.const 6))
+        (if (i32.eq (local.get $mode) (i32.const 1))
+          (then
+            (local.set $sum (call $store_ret (i32.const 10) (i32.const 8)))
+            (return (i32.add (local.get $sum) (i32.add (i32.load (i32.const 8)) (global.get $g))))))
+        (if (i32.eq (local.get $mode) (i32.const 2))
+          (then
+            (local.set $sum (call $store_ret (i32.const 2000) (i32.const 12)))
+            (return (i32.xor (local.get $sum) (i32.load (i32.const 12))))))
+        (if (i32.eq (local.get $mode) (i32.const 3))
+          (then (return (call $shared_ret (i32.const 5) (i32.const 4) (i32.const 5)))))
+        (if (i32.eq (local.get $mode) (i32.const 4))
+          (then (return (call $shared_ret (i32.const 40) (i32.const 4) (i32.const 5)))))
+        (if (i32.eq (local.get $mode) (i32.const 5))
+          (then (return (call $shared_ret (i32.const 41) (i32.const 3) (i32.const 5)))))
+        (loop $t
+          (local.set $sum (i32.add (local.get $sum) (call $store_ret (i32.and (local.get $i) (i32.const 31)) (i32.const 0))))
+          (local.set $sum (i32.add (local.get $sum) (call $shared_ret (i32.and (local.get $i) (i32.const 15)) (i32.const 4) (i32.const 5))))
+          (local.set $i (i32.add (local.get $i) (i32.const 1)))
+          (br_if $t (i32.lt_u (local.get $i) (i32.const 500))))
+        ;; Exercise slow paths too.
+        (local.set $sum (i32.add (local.get $sum) (call $store_ret (i32.const 2000) (i32.const 4))))
+        (local.set $sum (i32.add (local.get $sum) (call $shared_ret (i32.const 40) (i32.const 4) (i32.const 5))))
+        (local.set $sum (i32.add (local.get $sum) (call $shared_ret (i32.const 41) (i32.const 3) (i32.const 5))))
+        (local.get $sum)))
+    """
+    wasm = encode(conf, tmp, "split_bare_returns", wat)
+    counts = tmp / "split_bare_returns.counts"
+    so_cnt = tmp / "split_bare_returns-cnt.so"
+    run([aot, str(wasm), "--backend", "x64", "--cdylib", "--guard-pages", "--whole-program", "--count-blocks", str(counts), "-o", str(so_cnt)])
+    modes = (0, 1, 2, 3, 4, 5)
+    expected = run_library(so_cnt, modes)
+    assert expected[2] == 0 and expected[3] == 5, expected
+    for tag, flags in (("pgo", ["--guard-pages", "--whole-program", "--block-counts", str(counts)]), ("plain", ["--guard-pages"])):
+        so = tmp / f"split_bare_returns-{tag}.so"
+        run([aot, str(wasm), "--backend", "x64", "--cdylib", *flags, "--function-map", "-o", str(so)])
+        assert run_library(so, modes) == expected, tag
+        if tag == "pgo":
+            mp = sorted((int(p[0], 16), int(p[1])) for line in Path(f"{so}.map").read_text().splitlines() for p in [line.split()] if len(p) == 2)
+            by_fi = {fi: (off, mp[i + 1][0] if i + 1 < len(mp) else off + 0x200) for i, (off, fi) in enumerate(mp)}
+            for fi, name in ((1, "store_ret"), (2, "shared_ret")):
+                s, e = by_fi[fi]
+                asm = run(["objdump", "-d", f"--start-address={hex(s)}", f"--stop-address={hex(min(e, s + 24))}", str(so)]).stdout
+                insns = [ln.split("\t")[-1].strip() for ln in asm.splitlines() if "\t" in ln]
+                assert insns and not insns[0].startswith("push"), f"{name} should have bare entry (no leading push):\n{asm}"
+
+
 def main() -> int:
     build_dir = ROOT / "build"
     if len(sys.argv) > 1:
@@ -4206,6 +4301,7 @@ def main() -> int:
         check_sums_of_results(aot, conf, tmp)
         check_stack_params(aot, conf, tmp)
         check_inline_wide_multivalue(aot, conf, tmp)
+        check_split_bare_returns(aot, conf, tmp)
         check_vector_args(aot, conf, tmp)
         check_float_select(aot, conf, tmp)
         check_loop_pins(aot, conf, tmp)

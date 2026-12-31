@@ -144,6 +144,7 @@ struct SsaBlock {
     label: i64 = -1,
     bare: bool = false,    // runs before the function has saved registers or made its frame
     entry: i64 = -1,       // the label that does that first, for jumps from such a block
+    bare_ret: i64 = -1,    // bare return stub for a clean SO_RET block reached by both bare and framed paths
     placed: bool = false,
     moves: i64 = -1,       // moves at the start or the end
     tail: i64 = -1,        // the call that it ends with as a jump
@@ -983,6 +984,27 @@ fn ssa_thread(s: Ssa&, m: const wdec::Module&) {
     ssa_split_rets(s, m);
 }
 
+// Counts instructions of a return block for one-time bare-path splitting.
+// Stores and global.set are allowed because each bare predecessor executes them once before returning;
+// only calls and bulk/memory-grow ops disqualify a block from bare return.
+fn ssa_ret_size(s: const Ssa&, m: const wdec::Module&, b: i64, limit: i64) -> i64 {
+    var n: i64 = 0;
+    var r = s.blocks[b].first;
+    while r >= 0 {
+        for ip in s.ranges[r].from..s.ranges[r].to {
+            let ins = m.insns[ip];
+            let op = ins.opcode;
+            if op == 0x02 || op == 0x0B { continue; }
+            if op == 0x10 && (ins.a as i64) == s.cas_func { n += 1; if n > limit { return n; } continue; }
+            if op == 0x10 || op == 0x11 || op == 0x40 || op == 0xFC0A || op == 0xFC0B { return limit + 1; }
+            n += 1;
+            if n > limit { return n; }
+        }
+        r = s.ranges[r].next;
+    }
+    return n;
+}
+
 // Splits small SO_RET blocks reached by both call-free and post-call paths so bare fast paths can return without building a frame.
 fn ssa_split_rets(s: Ssa&, m: const wdec::Module&) {
     ssa_order(s, false);
@@ -1021,7 +1043,7 @@ fn ssa_split_rets(s: Ssa&, m: const wdec::Module&) {
         for k in 0..n {
             let t = ssa_succ(s, b, k);
             if t < 0 || !framed[t] || s.blocks[t].term != SO_RET { continue; }
-            if ssa_has_call(s, m, t) || ssa_size(s, m, t, 20) > 20 { continue; }
+            if ssa_ret_size(s, m, t, 32) > 32 { continue; }
             if bare_copy[t] < 0 {
                 let c = ssa_new_block(s, s.blocks[t].h, s.blocks[t].moved);
                 if s.blocks[t].first >= 0 { ssa_append(s, c, t); }
