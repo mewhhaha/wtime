@@ -183,6 +183,9 @@ recursive fn arith(kind: i64, wide: bool, x: i64, y: i64) -> i64 {
             if s == 0 { return a; }
             if s != v { return arith(k, wide, a, iconst(ty, s)); }
             if k == 14 && ba < n { return arith(15, wide, a, b); }
+            if k == 14 && (n - s == 8 || n - s == 16 || s == 32) && with_const(a, base + 13, s) != 0 {
+                return convert((if wide { 0xc2 } else { 0xc0 }) + (if s == 32 { 2 } else { (n - s) >> 4 }), ins[a].a);
+            }
             if k == 15 && s >= ba { return iconst(ty, 0); }
             if (k == 13 || k == 15) && o == base + k && is_const(ins[a].b) {
                 let t = s + ins[ins[a].b].imm;
@@ -232,6 +235,15 @@ recursive fn arith(kind: i64, wide: bool, x: i64, y: i64) -> i64 {
     if (wide && k >= 16 && is_const(b) && ins[b].imm == 32) || (!wide && k == 11) {
         let x = byte_swapped(wide, a, b);
         if x != 0 { return gvn_find(BSWAP, ty, n, x, 0, 0, 0); }
+    }
+    if k == 11 {
+        // The two bytes of x change places: (x & 255) << 8 | x >> 8
+        for i in 2 {
+            let x = with_const(with_const(if i == 0 { a } else { b }, base + 13, 8), base + 10, 255);
+            if x != 0 && ins[x].bits <= 16 && with_const(if i == 0 { b } else { a }, base + 15, 8) == x {
+                return arith(15, false, gvn_find(BSWAP, I32, 32, x, 0, 0, 0), iconst(I32, 16));
+            }
+        }
     }
     if a == b {
         if k == 4 || k == 12 { return iconst(ty, 0); }

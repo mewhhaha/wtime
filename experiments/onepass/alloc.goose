@@ -276,6 +276,7 @@ fn lifetimes() {
             if is_compare(op) { use_compare(v); continue; }
             if op == SELECT { use_cond(x.c); use_here(x.a); use_here(x.b); if hint[v] == NOWHERE { hint[v] = x.b as! i32; } continue; }
             if (op == BSWAP || op == LOW) && hint[v] == NOWHERE { hint[v] = x.a as! i32; }
+            if (op == 0xac || (op >= 0xc0 && op <= 0xc4)) && load_signed(v) { continue; }
             if (op == 0x71 || op == 0x83) && drops_bits(x.a, x.b) && uses[x.b] == 1 && ins[x.b].bb == use_block { home[x.b] = FOLDED; use_here(x.a); use_here(ins[x.b].a); continue; }
             if (op == 0x71 || op == 0x83) && drops_bits(x.b, x.a) && uses[x.a] == 1 && ins[x.a].bb == use_block { let t = x.a; x.a = x.b; x.b = t; home[t] = FOLDED; use_here(x.a); use_here(ins[t].a); continue; }
             let wide = op >= 0x79;
@@ -304,6 +305,18 @@ fn lifetimes() {
     }
 }
 fn writes_memory(op: i64) -> bool { return op == CALL || op == CALLI || (op >= 0x36 && op <= STORE16) || op == FILL || op == COPY || op == INIT || op == WIDE; }
+// The sign extension of what was just read becomes a load of its own.
+fn load_signed(v: i64) -> bool {
+    let x .= ins[v]; let l: i64 = x.a; let o: i64 = ins[l].op;
+    let size: i64 = if x.op == 0xac || x.op == 0xc4 { 4 } else if (x.op & 1) == 0 { 1 } else { 2 };
+    if !is_load(o) || o == 0x2a || o == 0x2b { return false; }
+    let _, bytes, _2 = load_type(o);
+    if bytes != size || !fold_load(l, o) { return false; }
+    let base: i64 = if x.op >= 0xc2 || size == 4 { 0x30 } else { 0x2c };
+    x.op = (base + (if size == 4 { 4 } else if size == 2 { 2 } else { 0 })) as! u16;
+    x.a = ins[l].a; x.b = ins[l].b; x.c = ins[l].c; x.imm = ins[l].imm;
+    return true;
+}
 // A store of what was at the same address, changed by one operation.
 fn fold_update(v: i64) -> bool {
     let x .= ins[v]; let y: i64 = x.b;

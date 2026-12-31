@@ -21,8 +21,25 @@ class Function:
             return self.load(kind, self.place())
         if pick < 0.65:
             return f"(if (result {kind}) {self.test()} (then {self.value(kind, depth - 1)}) (else {self.value(kind, depth - 1)}))"
+        if pick < 0.75:
+            return self.narrow(kind, self.value(kind, depth - 1) if rng.random() < 0.4 else self.load(kind, self.place()))
         op = rng.choice(["add", "add", "sub", "xor", "and", "or", "mul", "rotl", "shr_u"])
         return f"({kind}.{op} {self.value(kind, depth - 1)} {self.value(kind, depth - 1)})"
+
+    # The sign extension of x, or two bytes of memory in the other order.
+    def narrow(self, kind, x):
+        rng = self.rng
+        bits = 64 if kind == "i64" else 32
+        pick = rng.random()
+        if pick < 0.4:
+            return f"({kind}.extend{rng.choice([8, 16] + [32] * (bits // 64))}_s {x})"
+        if pick < 0.7:
+            n = rng.choice([8, 16, 24, 32, 48, 56]) % bits
+            return f"({kind}.shr_s ({kind}.shl {x} ({kind}.const {n})) ({kind}.const {n}))"
+        place = self.place()
+        x = f"({kind}.load16_u {place[0]} {place[1]})"
+        x = f"({kind}.or ({kind}.shl ({kind}.and {x} ({kind}.const 255)) ({kind}.const 8)) ({kind}.shr_u {x} ({kind}.const 8)))"
+        return x if pick < 0.85 else f"({kind}.shr_s ({kind}.shl {x} ({kind}.const {bits - 16})) ({kind}.const {bits - 16}))"
 
     def test(self):
         kind = self.rng.choice(["i64", "i32"])
@@ -38,7 +55,7 @@ class Function:
 
     def load(self, kind, place):
         rng = self.rng
-        size = rng.choice(["load"] * 6 + ["load8_u", "load16_s", "load8_s"])
+        size = rng.choice(["load"] * 6 + ["load8_u", "load16_s", "load8_s", "load16_u"])
         return f"({kind}.{size} {place[0]} {place[1]})"
 
     def update(self):
