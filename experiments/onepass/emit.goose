@@ -480,7 +480,11 @@ fn emit_int(v: i64, op: i64) {
 
 fn emit_load(v: i64, op: i64) {
     operand(v, RCX);
-    if uses[v] == 0 { rm(0, 0x38 | BYTE, RAX); return; } // only faults
+    if uses[v] == 0 { // only faults, but on any of its bytes
+        let _, n, _ = load_type(op);
+        rm(n / 8, if n == 1 { 0x38 | BYTE } else if n == 2 { 0x39 | P66 } else { 0x39 }, RAX);
+        return;
+    }
     let d = target(v);
     if op == 0x2a { vrm(1, 2, 0, 0x10, d - 16, 0); }
     else if op == 0x2b { vrm(1, 3, 0, 0x10, d - 16, 0); }

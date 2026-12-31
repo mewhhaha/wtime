@@ -34,13 +34,14 @@ fn wide(load: bool, r: i64) { vrm(1, 6, 0, if load { 0x6f } else { 0x7f }, r, 0)
 fn narrow(load: bool, r: i64) { vrm(1, 2, 0, if load { 0x6f } else { 0x7f }, r, 0); } // xmm
 
 fn grow_stub() {
-    // Pages in RAX. Returns the old size, or -1.
+    // Pages in RAX. Returns the old size, or -1 of the size of an address.
+    let failed: i64 = if mem64 { -1 } else { 0xffffffff };
     for r in [7, 6, 2, 8, 9, 10, 11] { push_r(r); }
     ld(RDX, R15, MEMORY_SIZE);
     mov_ri(RCX, mem_max); alu(5, RCX, RDX);
     alu(7, RAX, RCX);
     let some = short(BE);
-    mov_ri(RAX, -1);
+    mov_ri(RAX, failed);
     let end = short(-1);
     land(some);
     rr(1, 0x85, RAX, RAX);
@@ -53,7 +54,7 @@ fn grow_stub() {
     pop_r(RDX); pop_r(RCX);
     rr(1, 0x85, RAX, RAX);
     let ok = short(9);
-    mov_ri(RAX, -1);
+    mov_ri(RAX, failed);
     let end2 = short(-1);
     land(ok);
     m_at(R15, MEMORY_SIZE); rm(1, 0x01, RCX);
