@@ -144,6 +144,10 @@ fn share_memory() {
 fn compile_runtime(input: const u8[:], base: i64) {
     if !read_file(input, src) { fail("can't read the input"); }
     read_module();
+    // They would need places that are known only when it is linked.
+    var fixed = table.len + tags.len;
+    for d in passive { fixed += d.len; }
+    if base == USER_BASE && fixed > 0 { fail("tables, passive data and tags are unsupported in a host module"); }
     init_sigs();
     at = HEADERS;
     rel_at = SHARED;

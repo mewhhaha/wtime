@@ -111,7 +111,7 @@ fn memory() {
     mem_min = u64_leb();
     let limited = (flags & 1) != 0;
     let hi = if limited { u64_leb() } else { 0 };
-    if (flags & 8) != 0 { mem_shift = u(); if mem_shift != 0 && mem_shift != 16 { fail("bad page size at", p); } }
+    if (flags & 8) != 0 { mem_shift = u(); if mem_shift != 0 && mem_shift != 16 { fail("bad page size at", p); } if mem_shift == 0 { fail("pages of one byte are unsupported"); } }
     let top = (if mem64 { LIMIT } else { 1 << 32 }) >> mem_shift;
     if limited && (hi < mem_min || (hi > top && (!mem64 || hi > 1 << (64 - mem_shift)))) { fail("bad memory size at", p); }
     if mem_min < 0 || mem_min > top { fail("bad or unsupported memory size at", p); }

@@ -6,6 +6,8 @@ Needs wasm-tools in PATH. Each module gets a _start that makes the script's
 calls and checks their results. A call that must trap runs in a program of its
 own, behind the calls that come before it. Imports from "spectest" become
 definitions. Modules that import from each other are left out.
+What a call wrote before it trapped is missing for the calls behind it, so a
+script that reads it could show a fault that isn't one.
 """
 import argparse
 from collections import Counter

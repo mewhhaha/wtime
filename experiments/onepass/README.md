@@ -17,7 +17,7 @@ python3 -B check.py --count 50  # random programs against wtime-aot, see --kind
 ```
 
 `check.py` prints how many programs agree, and all of them should. It ends with
-1 if one doesn't. `--kind throws` and `--kind vectors` also need `wasm-tools`.
+1 if one doesn't. `--kind throws`, `vectors` and `arrays` also need `wasm-tools`.
 
 The compiled programs need a processor with AVX2, BMI and PCLMULQDQ (x86-64-v3
 and carry-less multiplication, so about 2013 or later).
@@ -161,8 +161,8 @@ a few percent of 1 says little.
   pass, and the rest don't pass with wtime-aot's build either, or need files that
   weren't there.
 - 294 modules made by wtime's generator tests give the same results as in V8.
-- 2,200 random programs of eight kinds (`check.py`) agree with wtime-aot, and 320
-  with exceptions and 105 with vector instructions. Such programs found several wrong results on the way. Each new kind
+- 2,200 random programs of eight kinds (`check.py`) agree with wtime-aot, as do 320
+  with exceptions, 105 with vector instructions and 240 with loops over arrays. Such programs found several wrong results on the way. Each new kind
   found faults that the older ones had missed, so a few are likely to be left.
 - 57,000 damaged modules: onepass accepts only what V8 accepts too, except for
   three that ask for more memory than V8 allows, and it never crashed.
@@ -176,6 +176,8 @@ a few percent of 1 says little.
   continuations, `exnref`.
 - Shared libraries (`--cdylib`), which squid-lang, pen and scriptw also use.
   Embedding, component and Store interfaces, snapshots, debug information, profiles.
+- Host modules with a table, passive data or tags, and memories with pages of one
+  byte.
 - Of WASI only reading and writing open files, the clock, arguments and exit, and
   only with a 32-bit memory.
 - ARM64, macOS, Windows and the C backend.

@@ -47,6 +47,8 @@ fn limit_of(c: i64, goes_on: bool) -> i64 {
     let x .= ins[c];
     if x.op < 0x46 || x.op > 0x5a || x.op == 0x50 || x.a != counter || !outside(x.b) || (is_const(x.b) && ins[x.b].imm < 0) { return 0; }
     let k: i64 = x.op as i64 - (if x.op >= 0x51 { 0x50 } else { 0x45 });
+    // The test for a negative limit is one of 64 bits.
+    if x.op < 0x51 && (k == 3 || k == 9) && ins[x.b].bits > 31 { return 0; }
     // i < n, i != n; or it leaves on i >= n, i == n
     if goes_on && (k == 2 || k == 3 || k == 4) { return x.b; }
     if !goes_on && (k == 1 || k == 9 || k == 10) { return x.b; }
@@ -102,6 +104,7 @@ fn size_code(first: i64) -> i64 { return first + ctz(size as! u64); }
 fn wide_op(op: i64) -> i64 {
     let wide = op >= 0x79;
     let k = op - (if wide { 0x79 } else { 0x67 });
+    if size == 8 && !wide { return 0; }
     if k == 3 { return if size == 8 { 0xd4 } else { size_code(0xfc) }; }
     if k == 4 { return size_code(0xf8); }
     if k == 10 { return 0xdb; }
@@ -135,7 +138,7 @@ fn instruction(v: i64) -> bool {
         steps.push(Step { op: V_STORE as! u8, from: base as! i32, offset: offset as! i32, x: what as! u32 });
         return true;
     }
-    if op == 0xa7 || op == 0xac { lane[v] = lane[x.a]; return true; } // the low bytes are the same
+    if op == 0xa7 || op == 0xac { if size < 8 { lane[v] = lane[x.a]; } return true; } // the low bytes are the same
     if op >= 0x67 && op <= 0x8a {
         // Values made of the counter are for addresses alone: no step uses them.
         if lane[x.a] == 0 && lane[x.b] == 0 { return true; }
