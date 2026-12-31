@@ -18,6 +18,10 @@ let INT_ORDER: u8[12] = [7, 6, 2, 8, 9, 10, 11, 3, 5, 12, 13, 14];
 const CALLEE_SAVED: i64 = 0x7028; // rbx rbp r12 r13 r14
 
 struct Reload { at: u32, reg: u32, value: u32 }
+// A value that lives in a slot, for a part of a block also in a register.
+struct Copy { at: u32, until: u32, reg: u32, value: u32, load: bool }
+// Values that instructions read, from the last instruction to the first.
+struct Touch2 { at: u32, value: u32, next: u32 }
 
 var seq: u32[>..] = []; // values in the order of the code
 var block_seq: u32[>..] = []; var block_len: u32[>..] = [];
@@ -26,10 +30,17 @@ var call_sum: u32[>..] = []; var div_sum: u32[>..] = [];
 var start: u32[>..] = []; var last: u32[>..] = []; var weight: f32[>..] = [];
 var home: i32[>..] = []; var hint: i32[>..] = [];
 var writes_before: u32[>..] = [];
-var saved: u32[>..] = []; // slot + 1 of a value that calls destroy
+var saved: u32[>..] = []; // the slot of a value, if it has one, plus 1
+var until: u32[>..] = []; // where a value leaves its register for its slot
+var near: u32[>..] = []; // its next use, if that is in the same block
+var touched: Touch2[>..] = [];
+var copies: Copy[>..] = [];
+var copy_of: u32[>..] = [];
 var slots: u32[>..] = [];
 var reloads: Reload[>..] = [];
-var holder: u32[32] = [0; 32];
+// What each register holds, until where, and which copy it is.
+var holder: u32[32] = [0; 32]; var busy: u32[32] = [0; 32]; var open: u32[32] = [0; 32];
+var read_at: u32[32] = [0; 32];
 var used_regs: i64 = 0;
 var out_words: i64 = 0;
 var has_calls = false;
@@ -86,6 +97,11 @@ fn use_here(v: i64) {
     while l != 0 && b < loops[l].header { end = block_end[loops[l].last]; l = loops[l].parent; }
     if end > last[v] { last[v] = end as! u32; }
     weight[v] += use_weight;
+    let next: i64 = near[v];
+    if next != use_pos {
+        touched.push(Touch2 { at: use_pos as! u32, value: v as! u32, next: if next <= block_end[use_block] { next as! u32 } else { 0 } });
+        near[v] = use_pos as! u32;
+    }
 }
 // A load whose only user can read memory itself.
 fn fold_load(v: i64, op: i64) -> bool {
@@ -150,6 +166,7 @@ fn lifetimes() {
     }
     last.clear(); last.resize(n, 0); weight.clear(); weight.resize(n, 0.0);
     home.clear(); home.resize(n, NOWHERE); hint.clear(); hint.resize(n, NOWHERE);
+    near.clear(); near.resize(n, 0x7fffffff); touched.clear();
     out_words = 0;
     var bi = blocks.len;
     while bi > 0 {
@@ -246,86 +263,146 @@ fn new_slot(v: i64) -> i64 {
 }
 fn density(v: i64) -> f32 { return weight[v] / (last[v] - start[v] + 4); }
 
-fn give(v: i64, r: i64) { holder[r] = v as! u32; home[v] = r as! i32; used_regs |= 1 << r; }
-fn free_at(r: i64, pos: i64) -> bool { let h = holder[r]; return h == 0 || last[h] <= pos; }
+fn give(v: i64, r: i64) {
+    take(r, start[v]);
+    holder[r] = v as! u32; home[v] = r as! i32; busy[r] = last[v]; open[r] = 0; used_regs |= 1 << r;
+}
+fn free_at(r: i64, pos: i64) -> bool { return busy[r] <= pos; }
+fn slot_of(v: i64) { if saved[v] == 0 { saved[v] = (new_slot(v) - SLOT + 1) as! u32; } }
+// What holds a register has it up to a position and is in its slot from there.
+fn take(r: i64, pos: i64) {
+    let h: i64 = holder[r];
+    if h == 0 { return; }
+    if open[r] != 0 { let c .= copies[open[r]]; if c.until > pos { c.until = pos as! u32; } open[r] = 0; }
+    else if busy[r] > pos {
+        slot_of(h);
+        var from = pos; var l = now_loop;
+        // A loop comes back with the value in one place, so it is that for all of the loop.
+        while l != 0 && ins[h].bb < loops[l].header { from = block_pos[loops[l].header]; l = loops[l].parent; }
+        until[h] = from as! u32;
+        // Phis, parameters and results of a call arrive together.
+        if ins[h].op == now_group { home[h] = (saved[h] + SLOT - 1) as! i32; }
+    }
+    holder[r] = 0; busy[r] = 0;
+}
+var now_group: i64 = -1; var now_loop: i64 = 0; var now_weight: f32 = 1.0; var now_end: i64 = 0;
+// How much a register is worth to a value from here on: uses for its length.
+fn worth(v: i64, pos: i64) -> f32 {
+    let next: i64 = near[v];
+    let soon = now_weight / ((if next > pos { min(next, now_end) } else { now_end }) - pos + 4);
+    return if ins[v].bb < loops[now_loop].header { density(v) } else { max(soon, density(v)) };
+}
+// A register for a value that is worth this much, taken from one that is worth less. -1 if there is none.
+fn find(allowed: i64, pos: i64, value: f32, reading: bool) -> i64 {
+    var weakest: i64 = -1; var least = value;
+    for i in if (allowed & 0xffff) != 0 { 12 } else { 14 } {
+        let r: i64 = if (allowed & 0xffff) != 0 { INT_ORDER[i] } else { i + 16 };
+        if ((allowed >> r) & 1) == 0 || (reading && read_at[r] == pos) { continue; }
+        if free_at(r, pos) { return r; }
+        let w = if open[r] != 0 { now_weight / (busy[r] - pos + 4) } else { worth(holder[r], pos) };
+        if w < least { least = w; weakest = r; }
+    }
+    return weakest;
+}
+fn registers(float: bool, from: i64, to: i64) -> i64 {
+    var allowed: i64 = if float { 0x3fff0000 } else { 0x7fec };
+    let end = max(to - 1, from);
+    if div_sum[end] != div_sum[from] { allowed &= ~4; }
+    if call_sum[end] != call_sum[from] { allowed &= CALLEE_SAVED; }
+    return allowed;
+}
+// Puts a value that lives in a slot into a register as well, up to its next use.
+fn copy_here(v: i64, pos: i64, load: bool) {
+    if now_weight < 0.5 { return; }
+    let next: i64 = near[v];
+    let r = find(registers(is_float(v), pos, next), pos, now_weight / (next - pos + 4), load);
+    if r < 0 { return; }
+    take(r, if load { pos - 1 } else { pos });
+    holder[r] = v as! u32; busy[r] = next as! u32; open[r] = copies.len as! u32; used_regs |= 1 << r;
+    read_at[r] = pos as! u32;
+    copy_of[v] = copies.len as! u32;
+    copies.push(Copy { at: pos as! u32, until: next as! u32, reg: r as! u32, value: v as! u32, load: load });
+}
 
 fn place(v: i64) {
+    now_group = if ins[v].op == PHI || ins[v].op == PARAM || ins[v].op == RESULT { ins[v].op } else { -1 };
     let pos: i64 = start[v];
-    let end: i64 = last[v];
-    let float = is_float(v);
-    let to = max(end - 1, pos);
-    let calls: i64 = (call_sum[to] - call_sum[pos]) as i64;
-    let divs = div_sum[to] != div_sum[pos];
-    var allowed: i64 = if float { 0x3fff0000 } else { 0x7fec };
-    if divs { allowed &= ~4; }
-    let kept = if float { 0 } else { CALLEE_SAVED };
-    let best = if calls > 0 { allowed & kept } else { allowed };
+    let best = registers(is_float(v), pos, last[v]);
     // A register that saves a move.
     let h: i64 = hint[v];
     if h != NOWHERE {
         let r: i64 = if h < 0 { -2 - h } else { home[h] };
         if r >= 0 && r < 32 && ((best >> r) & 1) != 0 && free_at(r, pos) { give(v, r); return; }
-        if !float && ins[v].op != PHI && ins[v].a != 0 {
+        if !is_float(v) && ins[v].op != PHI && ins[v].a != 0 {
             let q: i64 = home[ins[v].a];
             if q >= 0 && q < 32 && ((best >> q) & 1) != 0 && free_at(q, pos) { give(v, q); return; }
         }
     }
-    var weakest: i64 = -1; var least = density(v);
-    if float {
-        for r in 16..30 {
-            if ((best >> r) & 1) == 0 { continue; }
-            if free_at(r, pos) { give(v, r); return; }
-            let d = density(holder[r]);
-            if d < least { least = d; weakest = r; }
-        }
-    } else {
-        for q in INT_ORDER {
-            let r: i64 = q;
-            if ((best >> r) & 1) == 0 { continue; }
-            if free_at(r, pos) { give(v, r); return; }
-            let d = density(holder[r]);
-            if d < least { least = d; weakest = r; }
-        }
-    }
-    if weakest >= 0 {
-        let loser: i64 = holder[weakest];
-        home[loser] = if saved[loser] != 0 { (saved[loser] as i32) - 1 + (SLOT as i32) } else { new_slot(loser) as! i32 };
-        give(v, weakest);
-        return;
+    if best != 0 {
+        let r = find(best, pos, worth(v, pos), false);
+        if r >= 0 { give(v, r); return; }
     }
     // Reload it after every call if it is used more often than that.
+    let calls = (call_sum[max(last[v] as i64 - 1, pos)] - call_sum[pos]) as i64;
+    slot_of(v);
     if calls > 0 && weight[v] > (calls as f32) * 1.5 + 2.0 {
-        for r in 32 {
-            if (((allowed & ~kept) >> r) & 1) != 0 && free_at(r, pos) {
-                saved[v] = (new_slot(v) - SLOT + 1) as! u32;
-                give(v, r);
-                return;
-            }
+        let allowed: i64 = if is_float(v) { 0x3fff0000 } else { if div_sum[max(last[v] as i64 - 1, pos)] != div_sum[pos] { 0xfc8 } else { 0xfcc } };
+        for r in 32 { if ((allowed >> r) & 1) != 0 && free_at(r, pos) { give(v, r); return; } }
+    }
+    home[v] = (saved[v] + SLOT - 1) as! i32;
+    if ins[v].op != PHI && ins[v].op != PARAM && ins[v].op != RESULT && near[v] <= now_end { copy_here(v, pos, false); }
+}
+// The values that the instruction here reads: brings those back into
+// registers that are read again in this block.
+fn reads_here(t: i64&, pos: i64) {
+    let from = t;
+    while t > 0 && touched[t - 1].at == pos {
+        t -= 1;
+        let x = touched[t];
+        near[x.value] = if x.next != 0 { x.next } else { 0x7fffffff };
+        let h: i64 = home[x.value];
+        if h < 32 && until[x.value] > pos { read_at[h] = pos as! u32; continue; }
+        let c: i64 = copy_of[x.value];
+        if c != 0 && copies[c].until >= pos {
+            let r: i64 = copies[c].reg;
+            read_at[r] = pos as! u32;
+            if x.next != 0 && open[r] == c { copies[c].until = x.next; busy[r] = x.next; }
         }
     }
-    home[v] = new_slot(v) as! i32;
+    for i in t..from {
+        let x = touched[i];
+        let h: i64 = home[x.value]; let c: i64 = copy_of[x.value];
+        if x.next == 0 || h < 32 && until[x.value] > pos || c != 0 && copies[c].until >= pos { continue; }
+        copy_here(x.value, pos, true);
+    }
 }
 fn allocate() {
     saved.clear(); saved.resize(ins.len, 0); slots.clear(); reloads.clear();
+    until.clear(); until.resize(ins.len, 0xffffffff); copies.clear(); copies.push(Copy { at: 0, until: 0, reg: 0, value: 0, load: false });
+    copy_of.clear(); copy_of.resize(ins.len, 0);
     used_regs = 0;
-    for i in 32 { holder[i] = 0; }
+    for i in 32 { holder[i] = 0; busy[i] = 0; open[i] = 0; read_at[i] = 0; }
+    var t = touched.len;
     for b, bi in blocks {
+        now_loop = b.loop_id; now_end = block_end[bi]; now_weight = if b.term == TRAP { 0.01 } else { loop_weight(b.loop_id) as f32 };
         var phi: i64 = b.phis;
         while phi != 0 { if uses[phi] > 0 { place(phi); } phi = ins[phi].next; }
         let first: i64 = block_seq[bi];
         for i in first..first + block_len[bi] {
             let v: i64 = seq[i];
             let op = ins[v].op;
+            let pos: i64 = start[v];
+            if t > 0 && touched[t - 1].at == pos { reads_here(t, pos); }
             if op == CALL || op == CALLI {
-                let pos = start[v];
-                if b.term != TRAP {
-                    for r in 32 {
-                        let h = holder[r];
-                        if h != 0 && saved[h] != 0 && last[h] > pos { reloads.push(Reload { at: pos, reg: r as! u32, value: h }); }
-                    }
+                for r in 32 {
+                    let h = holder[r];
+                    if h == 0 || ((CALLEE_SAVED >> r) & 1) != 0 || busy[r] <= pos { continue; }
+                    if open[r] != 0 { take(r, pos); }
+                    else if b.term != TRAP && saved[h] != 0 { reloads.push(Reload { at: pos as! u32, reg: r as! u32, value: h }); }
                 }
-            }
+            } else if is_div(op) && open[2] != 0 && busy[2] > pos { take(2, pos); }
             if uses[v] > 0 && ins[v].ty != 0 && home[v] == NOWHERE { place(v); }
         }
+        while t > 0 && touched[t - 1].at <= now_end { reads_here(t, touched[t - 1].at); }
     }
 }

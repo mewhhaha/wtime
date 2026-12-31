@@ -5,6 +5,7 @@ import asm;
 import wasm;
 import ir;
 import alloc;
+import refine;
 import build;
 
 const XTMP: i64 = 31; const XTMP2: i64 = 30;
@@ -32,6 +33,7 @@ var oob: u32[>..] = [];
 var bad_number: u32[>..] = [];
 var frame: i64 = 0; var pushes: i64 = 0;
 var position: i64 = 0;
+var next_copy: i64 = 1;
 var next_reload: i64 = 0;
 
 fn loc_mem(loc: i64) {
@@ -78,20 +80,29 @@ fn store_loc(loc: i64, r: i64) {
     if r >= 16 { vrm(1, 3, 0, 0x11, r - 16, 0); } else { rm(1, 0x89, r); }
     fresh_at = at; fresh_loc = loc; fresh_reg = r;
 }
-fn is_reg(v: i64) -> bool { return home[v] >= 0 && home[v] < 32; }
+// Where a value is for the instruction that is being written.
+var now: i64 = 0;
+fn where(v: i64) -> i64 {
+    let h: i64 = home[v];
+    if h < 32 && now <= until[v] { return h; }
+    let c: i64 = copy_of[v];
+    if c != 0 && copies[c].at <= now && now <= copies[c].until { return copies[c].reg; }
+    return SLOT - 1 + saved[v];
+}
+fn is_reg(v: i64) -> bool { return where(v) >= 0 && where(v) < 32; }
 // A register with the value, its own or the given one.
 fn reg_of(v: i64, scratch: i64) -> i64 {
     if is_const(v) { const_to(scratch, v); return scratch; }
-    let h: i64 = home[v];
+    let h: i64 = where(v);
     if h >= 0 && h < 32 { return h; }
     if h < 0 { fail("a value has no place", v); }
     load_loc(scratch, h);
     return scratch;
 }
 fn into(r: i64, v: i64) { let s = reg_of(v, r); move_reg(r, s); }
-fn target(v: i64) -> i64 { return if is_reg(v) { home[v] } else if is_float(v) { XTMP } else { RAX }; }
+fn target(v: i64) -> i64 { return if is_reg(v) { where(v) } else if is_float(v) { XTMP } else { RAX }; }
 fn done(v: i64, r: i64) {
-    let h: i64 = home[v];
+    let h: i64 = where(v);
     if h < 0 { return; }
     if h != r { store_loc(h, r); }
     if saved[v] != 0 && h < 32 { store_loc(SLOT + saved[v] - 1, h); }
@@ -110,13 +121,13 @@ fn folded_mem(v: i64, scratch: i64) { guest(ins[v].a, ins[v].imm, scratch); }
 // The register that reading the value needs, besides its own scratch.
 fn reads(v: i64, r: i64) -> bool {
     if is_const(v) { return false; }
-    if home[v] == FOLDED { return home[ins[v].a] == r; }
-    return home[v] == r;
+    if where(v) == FOLDED { return where(ins[v].a) == r; }
+    return where(v) == r;
 }
 // op r, v for any place v is in. The opcode reads r/m.
 fn op_rv(w: i64, op: i64, r: i64, v: i64) {
     if is_const(v) { const_to(RCX, v); rr(w, op, r, RCX); return; }
-    let h: i64 = home[v];
+    let h: i64 = where(v);
     if h == FOLDED { folded_mem(v, RCX); rm(w, op, r); }
     else if h < 32 { rr(w, op, r, h); }
     else { loc_mem(h); rm(w, op, r); }
@@ -133,17 +144,17 @@ fn vex_rv(pp: i64, op: i64, d: i64, a: i64, v: i64) {
         if ins[v].imm == 0 { fconst(XTMP2, F64, 0); vrr(1, pp, 0, op, d - 16, a - 16, XTMP2 - 16); }
         else { m_pool(ins[v].imm); vrm(1, pp, 0, op, d - 16, a - 16); }
     }
-    else if home[v] < 32 { vrr(1, pp, 0, op, d - 16, a - 16, home[v] - 16); }
-    else { loc_mem(home[v]); vrm(1, pp, 0, op, d - 16, a - 16); }
+    else if where(v) < 32 { vrr(1, pp, 0, op, d - 16, a - 16, where(v) - 16); }
+    else { loc_mem(where(v)); vrm(1, pp, 0, op, d - 16, a - 16); }
 }
 
 struct Move { to: u32, from: i32, value: u32, done: bool }
 var moves: Move[>..] = [];
 fn add_move(to: i64, v: i64) {
     if is_const(v) { moves.push(Move { to: to as! u32, from: -1, value: v as! u32, done: false }); return; }
-    if home[v] == to { return; }
-    if home[v] < 0 { fail("a moved value has no place", v); }
-    moves.push(Move { to: to as! u32, from: home[v], value: v as! u32, done: false });
+    if where(v) == to { return; }
+    if where(v) < 0 { fail("a moved value has no place", v); }
+    moves.push(Move { to: to as! u32, from: where(v) as! i32, value: v as! u32, done: false });
 }
 fn move_one(to: i64, from: i64) {
     if to >= 32 && from >= 32 { load_loc(RAX, from); store_loc(to, RAX); }
@@ -192,7 +203,7 @@ fn edge_has_moves(id: i64) -> bool {
     while phi != 0 {
         if uses[phi] > 0 {
             let x: i64 = phi_ops[ins[phi].imm + edges[id].idx];
-            if is_const(x) || home[x] != home[phi] || saved[phi] != 0 { return true; }
+            if is_const(x) || where(x) != home[phi] || saved[phi] != 0 { return true; }
         }
         phi = ins[phi].next;
     }
@@ -220,7 +231,7 @@ fn int_cond(k: i64) -> i64 {
 // Sets the flags and returns the condition that holds when the value is true.
 fn flags(c: i64) -> i64 {
     let op: i64 = ins[c].op;
-    if home[c] != FOLDED && !is_const(c) || !is_compare(op) {
+    if where(c) != FOLDED && !is_const(c) || !is_compare(op) {
         let r = reg_of(c, RAX);
         rr(1, 0x85, r, r);
         return NZ;
@@ -248,14 +259,14 @@ fn compare_flags(c: i64) -> i64 {
         let x = reg_of(if swap { b } else { a }, XTMP);
         let y = if swap { a } else { b };
         if is_const(y) { let z = reg_of(y, XTMP2); vrr(1, pp, 0, 0x2e, x - 16, 0, z - 16); }
-        else if home[y] < 32 { vrr(1, pp, 0, 0x2e, x - 16, 0, home[y] - 16); }
-        else { loc_mem(home[y]); vrm(1, pp, 0, 0x2e, x - 16, 0); }
+        else if where(y) < 32 { vrr(1, pp, 0, 0x2e, x - 16, 0, where(y) - 16); }
+        else { loc_mem(where(y)); vrm(1, pp, 0, 0x2e, x - 16, 0); }
         return if k <= 3 { A } else { AE };
     }
     let wide = op >= 0x50;
     let w: i64 = if wide { 1 } else { 0 };
     let k = op - (if wide { 0x50 } else { 0x45 });
-    if home[a] == FOLDED {
+    if where(a) == FOLDED {
         let l: i64 = ins[a].op;
         folded_mem(a, RCX);
         let v = if b == 0 { 0 } else if wide { ins[b].imm } else { sext32(ins[b].imm) };
@@ -293,8 +304,8 @@ fn emit_select(v: i64) {
     }
     into(RAX, b);
     if is_const(a) { const_to(RCX, a); rr(1, 0x40 | c | E0F, RAX, RCX); }
-    else if home[a] < 32 { rr(1, 0x40 | c | E0F, RAX, home[a]); }
-    else { loc_mem(home[a]); rm(1, 0x40 | c | E0F, RAX); }
+    else if where(a) < 32 { rr(1, 0x40 | c | E0F, RAX, where(a)); }
+    else { loc_mem(where(a)); rm(1, 0x40 | c | E0F, RAX); }
     keep_flags = false;
     done(v, RAX);
 }
@@ -348,7 +359,7 @@ fn emit_divide(v: i64, k: i64, w: i64) {
         done(v, d);
         return;
     }
-    let y = if is_reg(b) && home[b] != RDX { home[b] as i64 } else { into(RCX, b); RCX };
+    let y = if is_reg(b) && where(b) != RDX { where(b) as i64 } else { into(RCX, b); RCX };
     into(RAX, a);
     var over: i64 = 0;
     if k == 8 {
@@ -379,7 +390,7 @@ fn emit_int(v: i64, op: i64) {
     }
     if k >= 6 && k <= 9 { emit_divide(v, k, w); return; }
     if k == 3 {
-        if home[b] == FOLDED && ins[b].op == (if wide { 0x86 } else { 0x74 }) {
+        if where(b) == FOLDED && ins[b].op == (if wide { 0x86 } else { 0x74 }) {
             let s = ins[ins[b].b].imm;
             let y = reg_of(ins[b].a, RCX);
             let x = reg_of(a, RAX);
@@ -388,11 +399,11 @@ fn emit_int(v: i64, op: i64) {
             done(v, d);
             return;
         }
-        if is_reg(a) && home[a] != d {
+        if is_reg(a) && where(a) != d {
             if is_const(b) {
                 let c = if wide { ins[b].imm } else { sext32(ins[b].imm) };
-                if fits32(c) { m_at(home[a], c); rm(w, 0x8d, d); done(v, d); return; }
-            } else if is_reg(b) && home[b] != d { m_idx(home[a], home[b], 0, 0); rm(w, 0x8d, d); done(v, d); return; }
+                if fits32(c) { m_at(where(a), c); rm(w, 0x8d, d); done(v, d); return; }
+            } else if is_reg(b) && where(b) != d { m_idx(where(a), where(b), 0, 0); rm(w, 0x8d, d); done(v, d); return; }
         }
     }
     if k >= 13 {
@@ -434,8 +445,8 @@ fn emit_int(v: i64, op: i64) {
     if k == 10 && wide && is_const(b) && ins[b].imm == 0xffffffff { let x = reg_of(a, RAX); mov_rr(0, d, x); done(v, d); return; }
     if k == 10 && !wide && is_const(b) && ins[b].imm == 255 { let x = reg_of(a, RAX); rr(0, 0xb6 | E0F | BYTE, d, x); done(v, d); return; }
     var r = d; var y = b;
-    if reads(b, d) && !(home[b] == d && home[a] == d) {
-        if k != 4 && home[b] == d { y = a; } else { r = RAX; into(RAX, a); }
+    if reads(b, d) && !(where(b) == d && where(a) == d) {
+        if k != 4 && where(b) == d { y = a; } else { r = RAX; into(RAX, a); }
     } else { into(d, a); }
     if k == 5 { op_rv(w, 0xaf | E0F, r, y); } else { alu_rv(w, alu, r, y); }
     move_reg(d, r);
@@ -578,7 +589,7 @@ fn emit_call(v: i64) {
     while next_reload < reloads.len && reloads[next_reload].at == here {
         let r = reloads[next_reload];
         next_reload += 1;
-        if home[r.value] == (r.reg as! i32) { load_loc(r.reg, SLOT + saved[r.value] - 1); }
+        if where(r.value) == r.reg { load_loc(r.reg, SLOT + saved[r.value] - 1); }
     }
 }
 
@@ -773,6 +784,13 @@ fn emit_convert(v: i64, op: i64) {
 
 fn emit_value(v: i64) {
     let op: i64 = ins[v].op;
+    now = start[v];
+    while next_copy < copies.len && copies[next_copy].at <= now {
+        let c = copies[next_copy];
+        if c.load { load_loc(c.reg, SLOT - 1 + saved[c.value]); }
+        copy_of[c.value] = next_copy as! u32;
+        next_copy += 1;
+    }
     if home[v] == FOLDED { return; }
     if uses[v] == 0 && !is_effect(op) { return; }
     if op >= 0x28 && op <= 0x35 { emit_load(v, op); }
@@ -919,7 +937,10 @@ fn emit_function() {
         let first: i64 = block_seq[b];
         // Blocks move, and the list of reloads is in the order of the code.
         if reloads.len > 0 { find_reload(block_pos[b]); }
+        find_copy(block_pos[b]);
+        now = block_pos[b];
         for k in first..first + block_len[b] { emit_value(seq[k]); }
+        now = block_end[b];
         emit_end(b, next);
     }
     if oob.len > 0 {
@@ -953,8 +974,15 @@ fn find_reload(pos: i64) {
     next_reload = lo;
 }
 
+fn find_copy(pos: i64) {
+    var lo: i64 = 1; var hi = copies.len;
+    while lo < hi { let m = (lo + hi) / 2; if copies[m].at < pos { lo = m + 1; } else { hi = m; } }
+    next_copy = lo;
+}
+
 fn compile_function(f: i64) {
     build(f);
+    order_sums();
     number();
     lifetimes();
     allocate();
