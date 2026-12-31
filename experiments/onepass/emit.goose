@@ -353,6 +353,17 @@ fn emit_select(v: i64) {
         keep_flags = false;
         return;
     }
+    let d = target(v);
+    if d != RAX && where(a) != d && !is_const(a) {
+        into(d, b);
+        if where(a) < 32 { rr(1, 0x40 | c | E0F, d, where(a)); } else { loc_mem(where(a)); rm(1, 0x40 | c | E0F, d); }
+        keep_flags = false; done(v, d); return;
+    }
+    if d != RAX && where(b) != d && !is_const(b) {
+        into(d, a);
+        if where(b) < 32 { rr(1, 0x40 | (c ^ 1) | E0F, d, where(b)); } else { loc_mem(where(b)); rm(1, 0x40 | (c ^ 1) | E0F, d); }
+        keep_flags = false; done(v, d); return;
+    }
     into(RAX, b);
     if is_const(a) { const_to(RCX, a); rr(1, 0x40 | c | E0F, RAX, RCX); }
     else if where(a) < 32 { rr(1, 0x40 | c | E0F, RAX, where(a)); }
@@ -427,6 +438,14 @@ fn emit_divide(v: i64, k: i64, w: i64) {
     done(v, d);
 }
 
+fn set_carry(v: i64) {
+    let x = ins[v]; let o: i64 = x.op;
+    if o == 0x88 || o == 0x76 { let r = reg_of(x.a, RAX); rr(if o == 0x88 { 1 } else { 0 }, 0xba | E0F, 4, r); e(if o == 0x88 { 63 } else { 31 }, 1); return; }
+    let above = o == 0x4b || o == 0x56;
+    let a: i64 = if above { x.b } else { x.a }; let b: i64 = if above { x.a } else { x.b };
+    let r = reg_of(a, RAX);
+    alu_rv(if o >= 0x50 { 1 } else { 0 }, 7, r, b);
+}
 fn emit_int(v: i64, op: i64) {
     let wide = op >= 0x79;
     let w: i64 = if wide { 1 } else { 0 };
@@ -440,6 +459,19 @@ fn emit_int(v: i64, op: i64) {
         return;
     }
     if k >= 6 && k <= 9 { emit_divide(v, k, w); return; }
+    if k <= 4 && where(b) == FOLDED && !is_load(ins[b].op) && ins[b].op != 0x86 && ins[b].op != 0x74 {
+        set_carry(b);
+        keep_flags = true; into(d, a); keep_flags = false;
+        alu_ri(w, if k == 3 { 2 } else { 3 }, d, 0);
+        done(v, d);
+        return;
+    }
+    if k == 10 && where(b) == FOLDED && !is_load(ins[b].op) {
+        let y = reg_of(ins[b].a, RCX); let x = reg_of(a, RAX);
+        vrr(2, 0, w, 0xf2, d, y, x);
+        done(v, d);
+        return;
+    }
     if k == 3 {
         if where(b) == FOLDED && ins[b].op == (if wide { 0x86 } else { 0x74 }) {
             let s = ins[ins[b].b].imm;
@@ -498,6 +530,9 @@ fn emit_int(v: i64, op: i64) {
     var r = d; var y = b;
     if reads(b, d) && !(where(b) == d && where(a) == d) {
         if k != 4 && where(b) == d { y = a; } else { r = RAX; into(RAX, a); }
+    } else if k != 4 && is_reg(a) && is_reg(b) && where(a) != d && start[a] > start[b] {
+        // The move is for the value that was there first, the other one may be late.
+        y = a; into(d, b);
     } else { into(d, a); }
     if k == 5 { op_rv(w, 0xaf | E0F, r, y); } else { alu_rv(w, alu, r, y); if r == d { zero_at = at; zero_reg = d; } }
     move_reg(d, r);

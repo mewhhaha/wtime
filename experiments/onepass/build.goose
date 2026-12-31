@@ -879,7 +879,6 @@ fn misc() {
         skip_leb();
         if op == 10 { skip_leb(); }
         let n = pop(); let s = pop(); let d = pop();
-        if is_const(n) && ins[n].imm == 0 { return; }
         check_address(d);
         if op == 10 { check_address(s); }
         check_address(n);

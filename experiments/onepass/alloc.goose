@@ -261,10 +261,14 @@ fn lifetimes() {
             if is_compare(op) { use_compare(v); continue; }
             if op == SELECT { use_cond(x.c); use_here(x.a); use_here(x.b); if hint[v] == NOWHERE { hint[v] = x.b as! i32; } continue; }
             if (op == BSWAP || op == LOW) && hint[v] == NOWHERE { hint[v] = x.a as! i32; }
+            if (op == 0x71 || op == 0x83) && is_not(x.b) && uses[x.b] == 1 && ins[x.b].bb == use_block { home[x.b] = FOLDED; use_here(x.a); use_here(ins[x.b].a); continue; }
+            if (op == 0x71 || op == 0x83) && is_not(x.a) && uses[x.a] == 1 && ins[x.a].bb == use_block { let t = x.a; x.a = x.b; x.b = t; home[t] = FOLDED; use_here(x.a); use_here(ins[t].a); continue; }
             let wide = op >= 0x79;
             let k = op - (if wide { 0x79 } else { 0x67 });
             if op >= 0x67 && op <= 0x8a && k > 2 {
                 if hint[v] == NOWHERE { hint[v] = x.a as! i32; }
+                if k <= 4 && !is_const(x.a) && fold_carry(x.b) { use_here(x.a); continue; }
+                if k == 3 && !is_const(x.b) && fold_carry(x.a) { let t = x.a; x.a = x.b; x.b = t; use_here(x.a); continue; }
                 if k == 3 && !is_const(x.b) {
                     // x + y * 2, 4 or 8
                     if fold_scale(x.b, wide) { use_here(x.a); continue; }
@@ -288,6 +292,17 @@ fn fold_scale(v: i64, wide: bool) -> bool {
     if x.op != (if wide { 0x86 } else { 0x74 }) || uses[v] != 1 || !is_const(x.b) || ins[x.b].imm > 3 || x.bb != use_block { return false; }
     home[v] = FOLDED;
     use_here(x.a);
+    return true;
+}
+
+// A bit that an addition or a difference takes from the carry flag: the sign of
+// a number, or a < b without signs.
+fn fold_carry(v: i64) -> bool {
+    let x = ins[v]; let o: i64 = x.op;
+    let sign = (o == 0x88 && ins[x.b].op == CONST && ins[x.b].imm == 63) || (o == 0x76 && ins[x.b].op == CONST && ins[x.b].imm == 31);
+    if !sign && o != 0x49 && o != 0x4b && o != 0x54 && o != 0x56 || uses[v] != 1 || x.bb != use_block { return false; }
+    home[v] = FOLDED;
+    use_here(x.a); use_here(x.b);
     return true;
 }
 

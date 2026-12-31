@@ -121,6 +121,14 @@ fn byte_swapped(wide: bool, a: i64, b: i64) -> i64 {
     return 0;
 }
 fn rotated(v: i64, left: i64) -> i64 { return max(with_const(v, 0x77, left), with_const(v, 0x78, 32 - left)); }
+// The bit that a mask of only zeros or only ones comes from, or 0.
+fn mask_bit(m: i64) -> i64 {
+    let x = ins[m];
+    if (x.op == 0x6b || x.op == 0x7d) && is_const(x.a) && ins[x.a].imm == 0 && ins[x.b].bits <= 1 { return x.b; }
+    return 0;
+}
+inline fn is_load(op: i64) -> bool { return op >= 0x28 && op <= 0x35; }
+fn is_not(v: i64) -> bool { let x = ins[v]; return (x.op == 0x73 || x.op == 0x85) && is_const(x.b) && ins[x.b].imm == (if x.op == 0x85 { -1 } else { 0xffffffff }); }
 recursive fn arith(kind: i64, wide: bool, x: i64, y: i64) -> i64 {
     var k = kind; var a = x; var b = y;
     let ty = if wide { I64 } else { I32 };
@@ -193,6 +201,16 @@ recursive fn arith(kind: i64, wide: bool, x: i64, y: i64) -> i64 {
             if ins[m].op != base + 3 || !is_const(ins[m].b) || ins[ins[m].b].imm != (if wide { -1 } else { 0xffffffff }) { continue; }
             let one = ins[ins[m].a];
             if one.op == base + 13 && is_const(one.a) && ins[one.a].imm == 1 && (1 << ins[one.b].bits) <= n { return gvn_find(LOW, ty, ins[x].bits as i64, x, one.b, 0, 0); }
+        }
+    }
+    if k == 11 && ins[a].op == base + 10 && ins[b].op == base + 10 {
+        // x & mask | y & ~mask
+        for i in 4 {
+            let l = if (i & 1) == 0 { ins[a] } else { ins[b] }; let r = if (i & 1) == 0 { ins[b] } else { ins[a] };
+            let other: i64 = if i < 2 { r.b } else { r.a };
+            if !is_not(other) { continue; }
+            let m: i64 = ins[other].a; let bit = mask_bit(m);
+            if bit != 0 && (l.a == m || l.b == m) { return select_of(bit, if l.a == m { l.b } else { l.a }, if i < 2 { r.a } else { r.b }); }
         }
     }
     // Doubling goes last, where it can join an addition.
