@@ -25,6 +25,8 @@ struct Touch2 { at: u32, value: u32, next: u32 }
 
 var seq: u32[>..] = []; // values in the order of the code
 var block_seq: u32[>..] = []; var block_len: u32[>..] = [];
+// Blocks that only run after the one before. In between can be blocks that trap.
+var chain: u32[>..] = []; var chain_end: u32[>..] = []; // the first block, and the end of the last
 var block_pos: u32[>..] = []; var block_end: u32[>..] = [];
 var call_sum: u32[>..] = []; var div_sum: u32[>..] = [];
 var start: u32[>..] = []; var last: u32[>..] = []; var weight: f32[>..] = [];
@@ -43,7 +45,6 @@ var holder: u32[32] = [0; 32]; var busy: u32[32] = [0; 32]; var open: u32[32] = 
 var read_at: u32[32] = [0; 32];
 var used_regs: i64 = 0;
 var out_words: i64 = 0;
-var has_calls = false;
 
 inline fn is_effect(op: i64) -> bool { return (op >= GSET && op <= CALLI && op != MEMSIZE) || op == FILL || op == COPY || op == WIDE || (op >= 0x28 && op <= 0x3e) || is_div(op) || (op >= 0xa8 && op <= 0xb1 && op != 0xac && op != 0xad); }
 inline fn is_div(op: i64) -> bool { return (op >= 0x6d && op <= 0x70) || (op >= 0x7f && op <= 0x82); }
@@ -51,11 +52,13 @@ inline fn is_div(op: i64) -> bool { return (op >= 0x6d && op <= 0x70) || (op >= 
 const WIDES: i64 = 1 << 20; // counts in div_sum of what changes the float registers instead of RDX
 fn loop_weight(l: i64) -> i64 { return 1 << (3 * min(loops[l].depth as i64, 6)); }
 
+// Registers don't matter behind a call that is the last thing before a trap.
+fn goes_on(v: i64) -> bool { return ins[v].next != 0 || blocks[ins[v].bb].term != TRAP; }
 fn number() {
-    seq.clear(); block_seq.clear(); block_len.clear(); block_pos.clear(); block_end.clear(); call_sum.clear(); div_sum.clear();
+    seq.clear(); block_seq.clear(); block_len.clear(); block_pos.clear(); block_end.clear(); chain.clear(); chain_end.clear(); call_sum.clear(); div_sum.clear();
     start.clear(); start.resize(ins.len, 0); writes_before.clear(); writes_before.resize(ins.len, 0);
+    var first: i64 = 0; var tip: i64 = 0;
     var pos: i64 = 0; var calls: i64 = 0; var divs: i64 = 0; var writes: i64 = 0;
-    has_calls = false;
     for b, i in blocks {
         block_pos.push(pos as! u32); block_seq.push(seq.len as! u32);
         call_sum.push(calls as! u32); div_sum.push(divs as! u32);
@@ -71,7 +74,7 @@ fn number() {
             writes_before[v] = writes as! u32;
             if op == CALL || op == CALLI {
                 writes += 1;
-                if b.term != TRAP { calls = min(calls + w, 0x7fffffff); has_calls = true; }
+                if goes_on(v) { calls = min(calls + w, 0x7fffffff); }
             }
             else if (op >= 0x36 && op <= 0x3e) || op == FILL || op == COPY { writes += 1; }
             else if op == WIDE { writes += 1; divs += WIDES; }
@@ -85,7 +88,14 @@ fn number() {
         block_end.push(pos as! u32);
         call_sum.push(calls as! u32); div_sum.push(divs as! u32);
         pos += 1;
+        let before: i64 = b.idom;
+        let traps = b.term == TRAP;
+        if i == 0 || b.preds != 1 || !(before == tip || (traps && before >= first)) || i - first > 24 { first = i; tip = i; }
+        else if !traps { tip = i; }
+        chain.push(first as! u32); chain_end.push(0);
     }
+    var end: i64 = 0; var i = blocks.len;
+    while i > 0 { i -= 1; if end == 0 { end = block_end[i]; } chain_end[i] = end as! u32; if chain[i] == i { end = 0; } }
 }
 
 var use_pos: i64 = 0; var use_loop: i64 = 0; var use_weight: f32 = 1.0; var use_block: i64 = 0; var use_writes: i64 = 0;
@@ -99,8 +109,8 @@ fn use_here(v: i64) {
     if end > last[v] { last[v] = end as! u32; }
     weight[v] += use_weight;
     let next: i64 = near[v];
-    if next != use_pos {
-        touched.push(Touch2 { at: use_pos as! u32, value: v as! u32, next: if next <= block_end[use_block] { next as! u32 } else { 0 } });
+    if next != use_pos && blocks[use_block].term != TRAP {
+        touched.push(Touch2 { at: use_pos as! u32, value: v as! u32, next: if next <= chain_end[use_block] { next as! u32 } else { 0 } });
         near[v] = use_pos as! u32;
     }
 }
@@ -119,6 +129,12 @@ fn use_compare(c: i64) {
     if op >= 0x5b { use_here(a); use_here(b); return; }
     let load: i64 = if op >= 0x50 { 0x29 } else { 0x28 };
     if fold_load(b, load) { use_here(a); return; }
+    if (b == 0 || (is_const(b) && ins[b].imm == 0)) {
+        // x & y against 0 is one instruction.
+        let k = op - (if op >= 0x50 { 0x50 } else { 0x45 });
+        let x = ins[a];
+        if k <= 2 && (x.op == 0x71 || x.op == 0x83) && uses[a] == 1 && x.bb == use_block { home[a] = FOLDED; use_here(x.a); use_here(x.b); return; }
+    }
     if b == 0 || is_const(b) {
         // Bytes compare with small constants in memory.
         if (b == 0 || (ins[b].imm >= 0 && ins[b].imm < 128)) && (fold_load(a, 0x2d) || fold_load(a, 0x31)) { return; }
@@ -391,7 +407,7 @@ fn allocate() {
     for i in 32 { holder[i] = 0; busy[i] = 0; open[i] = 0; read_at[i] = 0; }
     var t = touched.len;
     for b, bi in blocks {
-        now_loop = b.loop_id; now_end = block_end[bi]; now_weight = if b.term == TRAP { 0.01 } else { loop_weight(b.loop_id) as f32 };
+        now_loop = b.loop_id; now_end = chain_end[bi]; now_weight = if b.term == TRAP { 0.01 } else { loop_weight(b.loop_id) as f32 };
         var phi: i64 = b.phis;
         while phi != 0 { if uses[phi] > 0 { place(phi); } phi = ins[phi].next; }
         let first: i64 = block_seq[bi];
@@ -400,17 +416,17 @@ fn allocate() {
             let op = ins[v].op;
             let pos: i64 = start[v];
             if t > 0 && touched[t - 1].at == pos { reads_here(t, pos); }
-            if op == CALL || op == CALLI {
+            if (op == CALL || op == CALLI) && goes_on(v) {
                 for r in 32 {
                     let h = holder[r];
                     if h == 0 || ((CALLEE_SAVED >> r) & 1) != 0 || busy[r] <= pos { continue; }
                     if open[r] != 0 { take(r, pos); }
-                    else if b.term != TRAP && saved[h] != 0 { reloads.push(Reload { at: pos as! u32, reg: r as! u32, value: h }); }
+                    else if saved[h] != 0 { reloads.push(Reload { at: pos as! u32, reg: r as! u32, value: h }); }
                 }
             } else if is_div(op) && open[2] != 0 && busy[2] > pos { take(2, pos); }
             else if op == WIDE { for r in 16..30 { if open[r] != 0 && busy[r] > pos { take(r, pos); } } }
             if uses[v] > 0 && ins[v].ty != 0 && home[v] == NOWHERE { place(v); }
         }
-        while t > 0 && touched[t - 1].at <= now_end { reads_here(t, touched[t - 1].at); }
+        while t > 0 && touched[t - 1].at <= block_end[bi] { reads_here(t, touched[t - 1].at); }
     }
 }

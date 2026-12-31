@@ -107,7 +107,7 @@ class Loop:
         self.temporary = False
         body = ""
         if rng.random() < 0.3:
-            body += f"(if (i64.ge_u (local.get $i) (local.get $len)) (then (call $fail) unreachable))"
+            body += f"(if (i64.ge_u (local.get $i) (local.get $len)) (then (call $show (local.get $i)) (call $show (local.get $p1)) (call $fail) unreachable))"
         if rng.random() < 0.4:
             body += f"(local.set $t{self.kind} {self.value(2)})"
             self.temporary = True
@@ -131,7 +131,7 @@ class Loop:
             bases[rng.randint(0, 2)] = rng.choice([-8, 65536 - 80, 1 << 43, -(1 << 62)])
         n = rng.choice([0, 1, 2, 3, 4, 5, 8, 9, 31, 32, 33, 64, 100, 129, 200, 2])
         n = max(n, self.low)
-        length = n if rng.random() < 0.985 else rng.choice([n - 1, n // 2, -1])
+        length = n if rng.random() < 0.97 else rng.choice([n - 1, n // 2, -1])
         words = " ".join(f"(i64.const {x})" for x in bases + [n, length, rng.getrandbits(64)])
         return f"(call $fill (i64.const {rng.getrandbits(40)})) (call $show (call ${self.name} {words} (i32.const {rng.getrandbits(32)}))) (call $state)\n"
 

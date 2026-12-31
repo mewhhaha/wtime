@@ -51,7 +51,7 @@ fn call_to(target: i64) {
 fn jcc(c: i64, b: i64) { e((0x800f | (c << 8)) as! u64, 2); jumps.push(Jump { pos: at as! u32, bb: b as! u32 }); e(0, 4); }
 fn jmp(b: i64) { e(0xe9, 1); jumps.push(Jump { pos: at as! u32, bb: b as! u32 }); e(0, 4); }
 fn short(c: i64) -> i64 { e((if c < 0 { 0xeb } else { 0x70 | c }) as! u64, 2); return at; }
-fn land(from: i64) { if at - from > 127 { fail("a short jump is too long"); } out[from - 1] = (at - from) as! u8; fresh_at = -1; }
+fn land(from: i64) { if at - from > 127 { fail("a short jump is too long"); } out[from - 1] = (at - from) as! u8; fresh_at = -1; zero_at = -1; }
 
 fn fconst(r: i64, ty: i64, v: i64) {
     if v == 0 { vrr(1, 0, 0, 0x57, r - 16, r - 16, r - 16); return; }
@@ -237,6 +237,9 @@ fn edge_moves(id: i64) {
     }
 }
 
+// The instruction before this one set the flags by this register.
+var zero_at: i64 = 0; var zero_reg: i64 = 0;
+fn test(w: i64, r: i64) { if zero_at != at || zero_reg != r { rr(w, 0x85, r, r); } }
 fn int_cond(k: i64) -> i64 {
     let cc: i64[11] = [Z, Z, NZ, L, B, G, A, LE, BE, GE, AE];
     return cc[k];
@@ -246,7 +249,7 @@ fn flags(c: i64) -> i64 {
     let op: i64 = ins[c].op;
     if where(c) != FOLDED && !is_const(c) || !is_compare(op) {
         let r = reg_of(c, RAX);
-        rr(1, 0x85, r, r);
+        test(1, r);
         return NZ;
     }
     return compare_flags(c);
@@ -279,6 +282,13 @@ fn compare_flags(c: i64) -> i64 {
     let wide = op >= 0x50;
     let w: i64 = if wide { 1 } else { 0 };
     let k = op - (if wide { 0x50 } else { 0x45 });
+    if where(a) == FOLDED && ins[a].op >= 0x71 {
+        let x = reg_of(ins[a].a, RAX); let y: i64 = ins[a].b;
+        if is_const(y) && ins[y].imm >= 0 && ins[y].imm < 128 { rr(0, 0xf6 | BYTE, 0, x); e(ins[y].imm as! u64, 1); }
+        else if is_const(y) && ins[y].imm >= 0 && ins[y].imm <= 0xffffffff { rr(0, 0xf7, 0, x); e(ins[y].imm as! u64, 4); }
+        else { op_rv(w, 0x85, x, y); }
+        return int_cond(k);
+    }
     if where(a) == FOLDED {
         let l: i64 = ins[a].op;
         operand(a, RCX);
@@ -287,7 +297,7 @@ fn compare_flags(c: i64) -> i64 {
         return int_cond(k);
     }
     let x = reg_of(a, RAX);
-    if b == 0 || (is_const(b) && ins[b].imm == 0) { rr(w, 0x85, x, x); return int_cond(k); }
+    if b == 0 || (is_const(b) && ins[b].imm == 0) { if k <= 2 { test(w, x); } else { rr(w, 0x85, x, x); } return int_cond(k); }
     alu_rv(w, 7, x, b);
     return int_cond(k);
 }
@@ -461,7 +471,7 @@ fn emit_int(v: i64, op: i64) {
     if reads(b, d) && !(where(b) == d && where(a) == d) {
         if k != 4 && where(b) == d { y = a; } else { r = RAX; into(RAX, a); }
     } else { into(d, a); }
-    if k == 5 { op_rv(w, 0xaf | E0F, r, y); } else { alu_rv(w, alu, r, y); }
+    if k == 5 { op_rv(w, 0xaf | E0F, r, y); } else { alu_rv(w, alu, r, y); if r == d { zero_at = at; zero_reg = d; } }
     move_reg(d, r);
     done(v, d);
 }
@@ -953,15 +963,18 @@ fn emit_convert(v: i64, op: i64) {
     done(v, d);
 }
 
-fn emit_value(v: i64) {
-    let op: i64 = ins[v].op;
-    now = start[v];
+fn copies_here() {
     while next_copy < copies.len && copies[next_copy].at <= now {
         let c = copies[next_copy];
         if c.load { load_loc(c.reg, SLOT - 1 + saved[c.value]); }
         copy_of[c.value] = next_copy as! u32;
         next_copy += 1;
     }
+}
+fn emit_value(v: i64) {
+    let op: i64 = ins[v].op;
+    now = start[v];
+    copies_here();
     if home[v] == FOLDED { return; }
     if uses[v] == 0 && !is_effect(op) { return; }
     if op >= 0x28 && op <= 0x35 { emit_load(v, op); }
@@ -1107,14 +1120,15 @@ fn emit_function() {
     layout();
     for b, i in order {
         let next: i64 = if i + 1 < order.len { order[i + 1] } else { -1 };
-        block_at[b] = at as! u32; fresh_at = -1;
+        block_at[b] = at as! u32; fresh_at = -1; zero_at = -1;
         let first: i64 = block_seq[b];
         // Blocks move, and the list of reloads is in the order of the code.
         if reloads.len > 0 { find_reload(block_pos[b]); }
-        find_copy(block_pos[b]);
+        find_copy(b);
         now = block_pos[b];
         for k in first..first + block_len[b] { emit_value(seq[k]); }
         now = block_end[b];
+        copies_here();
         emit_end(b, next);
     }
     if oob.len > 0 {
@@ -1148,9 +1162,12 @@ fn find_reload(pos: i64) {
     next_reload = lo;
 }
 
-fn find_copy(pos: i64) {
+// Copies from earlier blocks of the chain are still in their registers.
+fn find_copy(b: i64) {
+    let from = block_pos[chain[b]]; let pos = block_pos[b];
     var lo: i64 = 1; var hi = copies.len;
-    while lo < hi { let m = (lo + hi) / 2; if copies[m].at < pos { lo = m + 1; } else { hi = m; } }
+    while lo < hi { let m = (lo + hi) / 2; if copies[m].at < from { lo = m + 1; } else { hi = m; } }
+    while lo < copies.len && copies[lo].at < pos { if copies[lo].until >= pos { copy_of[copies[lo].value] = lo as! u32; } lo += 1; }
     next_copy = lo;
 }
 

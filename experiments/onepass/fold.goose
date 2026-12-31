@@ -149,6 +149,11 @@ recursive fn arith(kind: i64, wide: bool, x: i64, y: i64) -> i64 {
             }
         }
     }
+    // Doubling goes last, where it can join an addition.
+    if k == 5 && !is_const(b) {
+        if ins[a].op == base + 13 && is_const(ins[a].b) { return arith(13, wide, arith(5, wide, ins[a].a, b), ins[a].b); }
+        if ins[b].op == base + 13 && is_const(ins[b].b) { return arith(13, wide, arith(5, wide, a, ins[b].a), ins[b].b); }
+    }
     if wide && k == 3 && !is_const(b) {
         if ins[a].op == 0x7c && is_const(ins[a].b) { return arith(3, true, arith(3, true, ins[a].a, b), ins[a].b); }
         if ins[b].op == 0x7c && is_const(ins[b].b) { return arith(3, true, arith(3, true, a, ins[b].a), ins[b].b); }
