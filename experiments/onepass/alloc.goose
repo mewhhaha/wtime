@@ -10,6 +10,7 @@ const NOWHERE: i32 = -1;
 const FOLDED: i32 = -2; // computed by the instruction that uses it
 const AGAIN: i32 = -3;  // another value plus a constant, computed at each use
 const SLOT: i64 = 64;
+const BROAD: i64 = 0x80000; // slots of 16 bytes
 const INCOMING: i64 = 0x100000;
 const OUTGOING: i64 = 0x200000;
 
@@ -39,7 +40,7 @@ var near: u32[>..] = []; // its next use, if that is in the same block
 var touched: Touch2[>..] = [];
 var copies: Copy[>..] = [];
 var copy_of: u32[>..] = [];
-var slots: u32[>..] = [];
+var slots: u32[>..] = []; var broad: u32[>..] = []; // until where each is taken
 var reloads: Reload[>..] = [];
 // What each register holds, until where, and which copy it is.
 var holder: u32[32] = [0; 32]; var busy: u32[32] = [0; 32]; var open: u32[32] = [0; 32];
@@ -48,7 +49,7 @@ var used_regs: i64 = 0;
 var held: i64 = 0; // registers that hold something, or did before the last call
 var out_words: i64 = 0;
 
-inline fn is_effect(op: i64) -> bool { return (op >= GSET && op <= CALLI && op != MEMSIZE) || op == FILL || op == COPY || op == INIT || op == WIDE || op == TGET || op == TSET || (op >= 0x28 && op <= 0x3e) || is_div(op) || (op >= 0xa8 && op <= 0xb1 && op != 0xac && op != 0xad); }
+inline fn is_effect(op: i64) -> bool { return (op >= GSET && op <= CALLI && op != MEMSIZE) || op == FILL || op == COPY || op == INIT || op == WIDE || op == TGET || op == TSET || (op >= LOAD16 && op <= STORE16) || is_div(op) || (op >= 0xa8 && op <= 0xb1 && op != 0xac && op != 0xad); }
 inline fn is_div(op: i64) -> bool { return (op >= 0x6d && op <= 0x70) || (op >= 0x7f && op <= 0x82); }
 
 const WIDES: i64 = 1 << 20; // counts in div_sum of what changes the float registers instead of RDX
@@ -79,7 +80,7 @@ fn number() {
                 writes += 1;
                 if goes_on(v) { calls = min(calls + w, 0x7fffffff); }
             }
-            else if (op >= 0x36 && op <= 0x3e) || op == FILL || op == COPY || op == INIT { writes += 1; }
+            else if (op >= 0x36 && op <= STORE16) || op == FILL || op == COPY || op == INIT { writes += 1; }
             else if op == WIDE { writes += 1; divs += WIDES; }
             else if is_div(op) { divs += 1; }
             seq.push(v as! u32);
@@ -295,13 +296,14 @@ fn lifetimes() {
                 }
             }
             if (op == 0x36 || op == 0x37) && fold_update(v) { continue; }
+            if op == LANES && x.c == 0 && x.ty == V128 && (x.imm & (BY | BACK)) == 0 && x.imm != MOVE && fold_load(x.b, LOAD16) { use_here(x.a); continue; }
             use_here(x.a); use_here(x.b); use_here(x.c);
         }
         var phi: i64 = b.phis;
         while phi != 0 { if last[phi] == 0 { uses[phi] = 0; } phi = ins[phi].next; }
     }
 }
-fn writes_memory(op: i64) -> bool { return op == CALL || op == CALLI || (op >= 0x36 && op <= 0x3e) || op == FILL || op == COPY || op == INIT || op == WIDE; }
+fn writes_memory(op: i64) -> bool { return op == CALL || op == CALLI || (op >= 0x36 && op <= STORE16) || op == FILL || op == COPY || op == INIT || op == WIDE; }
 // A store of what was at the same address, changed by one operation.
 fn fold_update(v: i64) -> bool {
     let x .= ins[v]; let y: i64 = x.b;
@@ -340,8 +342,11 @@ fn fold_carry(v: i64) -> bool {
 
 // The slot of a value that is a source of this one, or the other way around, saves a move.
 fn same_slot(v: i64, x: i64) -> bool {
-    if saved[x] == 0 || slots[saved[x] - 1] > start[v] { return false; }
-    slots[saved[x] - 1] = last[v]; saved[v] = saved[x];
+    if saved[x] == 0 { return false; }
+    let loc = SLOT - 1 + saved[x];
+    if (if is_broad(loc) { broad[loc - BROAD] } else { slots[loc - SLOT] }) > start[v] { return false; }
+    if is_broad(loc) { broad[loc - BROAD] = last[v]; } else { slots[loc - SLOT] = last[v]; }
+    saved[v] = saved[x];
     return true;
 }
 fn new_slot(v: i64) -> i64 {
@@ -356,11 +361,17 @@ fn new_slot(v: i64) -> i64 {
     }
     let h: i64 = hint[v];
     if h > 0 && ins[h].op == PHI && same_slot(v, h) { return SLOT - 1 + saved[v]; }
-    let lo = if slots.len > 24 { slots.len - 24 } else { 0 };
-    for i in lo..slots.len { if slots[i] <= from { slots[i] = to; return SLOT + i; } }
-    slots.push(to);
-    return SLOT + slots.len - 1;
+    if ins[v].ty == V128 { return BROAD + free_slot(broad, from, to); }
+    return SLOT + free_slot(slots, from, to);
 }
+fn free_slot(all: u32[>..]&, from: i64, to: u32) -> i64 {
+    let lo = if all.len > 24 { all.len - 24 } else { 0 };
+    for i in lo..all.len { if all[i] <= from { all[i] = to; return i; } }
+    all.push(to);
+    return all.len - 1;
+}
+fn is_broad(loc: i64) -> bool { return loc >= BROAD && loc < INCOMING; }
+fn all_slots() -> i64 { return slots.len + broad.len * 2; }
 fn density(v: i64) -> f32 { return weight[v] / (last[v] - start[v] + 4); }
 
 fn give(v: i64, r: i64) {
@@ -551,7 +562,7 @@ fn settle_phis() {
     }
 }
 fn allocate() {
-    saved.clear(); saved.resize(ins.len, 0); slots.clear(); reloads.clear();
+    saved.clear(); saved.resize(ins.len, 0); slots.clear(); broad.clear(); reloads.clear();
     until.clear(); until.resize(ins.len, 0xffffffff); copies.clear(); copies.push(Copy { at: 0, until: 0, reg: 0, value: 0, load: false });
     copy_of.clear(); copy_of.resize(ins.len, 0); lasting.clear(); lasting.resize(ins.len, 0); lent_to.clear(); lent_to.resize(ins.len, 0); earned.clear(); earned.resize(ins.len, 0.0);
     used_regs = 0; held = 0;

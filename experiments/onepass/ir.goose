@@ -14,11 +14,10 @@ const BSWAP: i64 = 18;
 const LOW: i64 = 19; // the lowest b bits of a
 const THREW: i64 = 20; // whether the call before threw an exception
 const INIT: i64 = 21; // COPY from data segment number imm
-const LANES: i64 = 22; // an instruction for vectors, on 64 bits. imm is its code
-const CHOOSE: i64 = 23; // bytes of a vector whose halves are a and b, by the indices in c
-const GATHER: i64 = 24; // the bits of a that are set in b, next to each other
+const LANES: i64 = 22; // an instruction for vectors. imm is its code, see lanes.goose
 const TGET: i64 = 25; const TSET: i64 = 26; // cell imm + a, if a is below the number in the upper half of imm
 const TAIL: i64 = 1; // in the bits of a call that ends its function
+const LOAD16: i64 = 0x27; const STORE16: i64 = 0x3f; // of a v128
 const SELECT: i64 = 0x1b; const CONST: i64 = 0x41;
 
 const JMP: i64 = 1; const BR: i64 = 2; const SWITCH: i64 = 3; const RET: i64 = 4; const TRAP: i64 = 5; const UNWIND: i64 = 6; // the last two end the function without a result
@@ -100,7 +99,14 @@ fn iconst(ty: i64, v: i64) -> i64 {
     let value = if ty == I32 || ty == F32 { v & 0xffffffff } else { v };
     return gvn_find(CONST, ty, width_of(value), 0, 0, 0, value);
 }
-inline fn is_float(v: i64) -> bool { let t = ins[v].ty; return t == F32 || t == F64; }
+inline fn is_float(v: i64) -> bool { let t = ins[v].ty; return t >= F32 && t <= V128; }
+var twos: i64[>..] = []; // the v128 constants, whose number is where their halves are
+fn wide(lo: i64, hi: i64) -> i64 {
+    var i: i64 = 0;
+    while i < twos.len && (twos[i] != lo || twos[i + 1] != hi) { i += 2; }
+    if i == twos.len { twos.push(lo); twos.push(hi); }
+    return iconst(V128, i);
+}
 inline fn is_const(v: i64) -> bool { return ins[v].op == CONST; }
 
 // Finds the same value on every path to here, or makes it. A value that does

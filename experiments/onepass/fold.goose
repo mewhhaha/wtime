@@ -251,6 +251,7 @@ recursive fn arith(kind: i64, wide: bool, x: i64, y: i64) -> i64 {
 }
 
 fn load_type(op: i64) -> i64, i64, i64 { // type, bytes, bits
+    if op == LOAD16 { return V128, 16, 64; }
     if op == 0x28 { return I32, 4, 32; }
     if op == 0x29 { return I64, 8, 64; }
     if op == 0x2a { return F32, 4, 32; }
@@ -267,7 +268,7 @@ fn load_type(op: i64) -> i64, i64, i64 { // type, bytes, bits
     return I64, 4, 32;
 }
 fn store_bytes(op: i64) -> i64 {
-    let n: i64[9] = [4, 8, 4, 8, 1, 2, 1, 2, 4];
+    let n: i64[10] = [4, 8, 4, 8, 1, 2, 1, 2, 4, 16];
     return n[op - 0x36];
 }
 
@@ -313,7 +314,7 @@ recursive fn select_of(c: i64, a: i64, b: i64) -> i64 {
     return gvn_find(SELECT, ins[a].ty, max(ins[a].bits as i64, ins[b].bits as i64), a, b, c, 0);
 }
 
-// A v128 is two i64 values. It never exists as one value in the code.
+// Where a v128 is two i64 values, they are only one value here.
 fn pair(lo: i64, hi: i64) -> i64 { return mk(PAIR, V128, 64, lo, hi, 0, 0, cur); }
 fn not_negative(v: i64, n: i64) -> bool {
     if ins[v].bits < n { return true; }

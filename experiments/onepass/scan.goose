@@ -187,8 +187,10 @@ fn lane_type(op: i64) -> i64, i64 {
     return types[k], sizes[k];
 }
 fn replaces(op: i64) -> bool { return op == 23 || op == 26 || (op >= 28 && (op & 1) == 0); }
+var whole: bool = false; // a v128 is one value, because the function computes with some
 fn check_vector() {
     let op = u();
+    if op != 0 && !(op == 11 || op == 12 || op == 18 || op == 29 || op == 30 || op == 92 || op == 93) { whole = true; }
     let kind: i64 = if op < 256 { KINDS[op] } else { '.' };
     if kind == '.' { fail("unsupported vector instruction", op); }
     if kind == 'l' {
@@ -255,7 +257,7 @@ fn scan(t: FType, end: i64) {
     let start = p;
     set_start.clear(); set_len.clear(); set_flags.clear(); sets.clear(); scans.clear(); touches.clear();
     listed.clear(); listed.resize(nvars, 0); touch_of.clear(); touch_of.resize(nvars, 0);
-    labels.clear(); on.clear(); floor = 0; loose = false;
+    labels.clear(); on.clear(); floor = 0; loose = false; whole = false;
     labels.push(Label { op: 0x02, loose: false, floor: 0, params: 0, np: 0, results: t.results as! u32, nr: t.nr as! u32 });
     var from: i64 = -1; var step: i64 = 0; var count: i64 = 0; // local.get from, i64.const step, i64.add
     while labels.len > 0 {

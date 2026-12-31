@@ -46,6 +46,7 @@ var next_reload: i64 = 0;
 fn loc_mem(loc: i64) {
     if loc >= OUTGOING { m_at(RSP, (loc - OUTGOING) * 8); }
     else if loc >= INCOMING { m_at(RSP, frame + pushes * 8 + 8 + (loc - INCOMING) * 8); }
+    else if loc >= BROAD { m_at(RSP, (out_words + slots.len + (loc - BROAD) * 2) * 8); }
     else { m_at(RSP, (out_words + loc - SLOT) * 8); }
 }
 fn call_to(target: i64) { jump_to(0xe8, target); }
@@ -60,8 +61,19 @@ fn jmp(b: i64) { e(0xe9, 1); jumps.push(Jump { pos: at as! u32, bb: b as! u32 })
 fn short(c: i64) -> i64 { e((if c < 0 { 0xeb } else { 0x70 | c }) as! u64, 2); return at; }
 fn land(from: i64) { if at - from > 127 { fail("a short jump is too long"); } out[from - 1] = (at - from) as! u8; fresh_at = -1; zero_at = -1; }
 
+// The next instruction reads one of the function's v128 constants.
+fn wide_pool(i: i64) {
+    m_pool(twos[i]);
+    if mpool + 1 == pool.len { pool.push(twos[i + 1] as! u64); }
+    else if pool[mpool + 1] != twos[i + 1] as! u64 { mpool = pool.len; pool.push(twos[i] as! u64); pool.push(twos[i + 1] as! u64); }
+}
 fn fconst(r: i64, ty: i64, v: i64) {
     if v == 0 { vrr(1, 0, 0, 0x57, r - 16, r - 16, r - 16); return; }
+    if ty == V128 {
+        if (twos[v] & twos[v + 1]) == -1 { vrr(1, 1, 0, 0x76, r - 16, r - 16, r - 16); return; }
+        wide_pool(v); vrm(1, 0, 0, 0x10, r - 16, 0);
+        return;
+    }
     m_pool(v);
     vrm(1, if ty == F32 { 2 } else { 3 }, 0, 0x10, r - 16, 0);
 }
@@ -80,12 +92,12 @@ fn load_loc(r: i64, loc: i64) {
     if loc < 32 { move_reg(r, loc); return; }
     if fresh_at == at && fresh_loc == loc { move_reg(r, fresh_reg); return; }
     loc_mem(loc);
-    if r >= 16 { vrm(1, 3, 0, 0x10, r - 16, 0); } else { rm(1, 0x8b, r); }
+    if r >= 16 { vrm(1, if is_broad(loc) { 0 } else { 3 }, 0, 0x10, r - 16, 0); } else { rm(1, 0x8b, r); }
 }
 fn store_loc(loc: i64, r: i64) {
     if loc < 32 { move_reg(loc, r); return; }
     loc_mem(loc);
-    if r >= 16 { vrm(1, 3, 0, 0x11, r - 16, 0); } else { rm(1, 0x89, r); }
+    if r >= 16 { vrm(1, if is_broad(loc) { 0 } else { 3 }, 0, 0x11, r - 16, 0); } else { rm(1, 0x89, r); }
     fresh_at = at; fresh_loc = loc; fresh_reg = r;
 }
 // Where a value is for the instruction that is being written.
@@ -204,7 +216,7 @@ fn move_one(to: i64, from: i64, more: i64) {
         if r != to { store_loc(to, r); }
         return;
     }
-    if to >= 32 && from >= 32 { load_loc(RAX, from); store_loc(to, RAX); }
+    if to >= 32 && from >= 32 { let r = if is_broad(to) { XTMP2 } else { RAX }; load_loc(r, from); store_loc(to, r); }
     else if to >= 32 { store_loc(to, from); }
     else { load_loc(to, from); }
 }
@@ -236,6 +248,7 @@ fn do_moves() {
     for m in moves {
         if m.done || m.from >= 0 { continue; }
         if m.to < 32 { const_to(m.to, m.value); }
+        else if is_broad(m.to) { const_to(XTMP, m.value); store_loc(m.to, XTMP); }
         else {
             let c = ins[m.value].imm;
             if fits32(c) { loc_mem(m.to); rm(1, 0xc7, 0); e32(c); } else { mov_ri(RAX, c); store_loc(m.to, RAX); }
@@ -587,13 +600,14 @@ fn emit_int(v: i64, op: i64) {
 
 fn emit_load(v: i64, op: i64) {
     operand(v, RCX);
-    if uses[v] == 0 { // only faults, but on any of its bytes
+    if uses[v] == 0 && op != LOAD16 { // only faults, but on any of its bytes
         let _, n, _ = load_type(op);
         rm(n / 8, if n == 1 { 0x38 | BYTE } else if n == 2 { 0x39 | P66 } else { 0x39 }, RAX);
         return;
     }
     let d = target(v);
-    if op == 0x2a { vrm(1, 2, 0, 0x10, d - 16, 0); }
+    if op == LOAD16 { vrm(1, 0, 0, 0x10, d - 16, 0); }
+    else if op == 0x2a { vrm(1, 2, 0, 0x10, d - 16, 0); }
     else if op == 0x2b { vrm(1, 3, 0, 0x10, d - 16, 0); }
     else {
         let code: i64[14] = [0x8b, 0x8b, 0, 0, 0x1be, 0x1b6, 0x1bf, 0x1b7, 0x1be, 0x1b6, 0x1bf, 0x1b7, 0x63, 0x8b];
@@ -604,6 +618,7 @@ fn emit_load(v: i64, op: i64) {
 fn emit_store(v: i64, op: i64) {
     let x: i64 = ins[v].b;
     let n = store_bytes(op);
+    if n == 16 { let r = reg_of(x, XTMP); operand(v, RCX); vrm(1, 0, 0, 0x11, r - 16, 0); return; }
     if is_const(x) {
         let c = if n == 8 { ins[x].imm } else { sext32(ins[x].imm) };
         if fits32(c) {
@@ -1127,20 +1142,27 @@ fn copies_here() {
         next_copy += 1;
     }
 }
-fn emit_lanes(v: i64, op: i64) {
-    let code = ins[v].imm; let d = target(v); let a: i64 = ins[v].a;
-    if op == GATHER { let m = reg_of(ins[v].b, RCX); let x = reg_of(a, RAX); vrr(2, 2, 1, 0xf5, d, x, m); done(v, d); return; }
-    if a != 0 { vrr(1, 1, 1, 0x6e, XTMP2 - 16, 0, reg_of(a, RAX)); }
-    if op == CHOOSE {
-        vrr(3, 1, 1, 0x22, XTMP2 - 16, XTMP2 - 16, reg_of(ins[v].b, RAX)); e(1, 1);
-        vrr(1, 1, 1, 0x6e, XTMP - 16, 0, reg_of(ins[v].c, RAX));
-        vrr(2, 1, 0, 0, XTMP - 16, XTMP2 - 16, XTMP - 16);
-    } else {
-        vrr(1, 1, 1, 0x6e, XTMP - 16, 0, reg_of(ins[v].b, RAX));
-        vrr((code >> 16) & 255, (code >> 8) & 255, 0, code & 255, XTMP - 16, if a == 0 { 0 } else { XTMP2 - 16 }, XTMP - 16);
-        if (code >> 24) != 0 { e(((code >> 24) - 1) as! u64, 1); }
+fn emit_lanes(v: i64) {
+    let code = ins[v].imm; let b: i64 = ins[v].b; let c: i64 = ins[v].c; let d = target(v);
+    if code == MOVE { into(d, b); done(v, d); return; }
+    let map = (code >> 16) & 255; let pp = (code >> 8) & 255; let w = (code >> 40) & 1; let op = code & 255;
+    var last = ((code >> 24) & 511) - 1;
+    if (code & BACK) != 0 { vrr(map, pp, w, op, reg_of(b, XTMP) - 16, 0, d); }
+    else if (code & BY) != 0 { vrr(map, pp, w, op, (code >> 44) & 7, d - 16, reg_of(b, XTMP) - 16); }
+    else {
+        let to = d & 15;
+        if c != 0 { last = (reg_of(c, XTMP) - 16) << 4; }
+        let a = if ins[v].a == 0 { 0 } else { reg_of(ins[v].a, XTMP2) - 16 };
+        let pooled = d >= 16 && is_const(b) && ins[b].ty == V128 && (ins[b].imm != 0 || c != 0);
+        if home[b] == FOLDED || pooled || (d >= 16 && where(b) >= BROAD) {
+            if pooled { wide_pool(ins[b].imm); } else if home[b] == FOLDED { operand(b, RCX); } else { loc_mem(where(b)); }
+            if last >= 0 { mtail = 1; }
+            vrm(map, pp, w, op, to, a);
+            mtail = 0;
+        }
+        else { vrr(map, pp, w, op, to, a, if is_float(b) { reg_of(b, XTMP) - 16 } else { reg_of(b, RAX) }); }
     }
-    vrr(1, 1, 1, 0x7e, XTMP - 16, 0, d);
+    if last >= 0 { e(last as! u64, 1); }
     done(v, d);
 }
 fn emit_value(v: i64) {
@@ -1149,8 +1171,8 @@ fn emit_value(v: i64) {
     copies_here();
     if home[v] == FOLDED || home[v] == AGAIN { return; }
     if uses[v] == 0 && !is_effect(op) { return; }
-    if op >= 0x28 && op <= 0x35 { emit_load(v, op); }
-    else if op >= 0x36 && op <= 0x3e { emit_store(v, op); }
+    if op >= LOAD16 && op <= 0x35 { emit_load(v, op); }
+    else if op >= 0x36 && op <= STORE16 { emit_store(v, op); }
     else if op >= 0x67 && op <= 0x8a { emit_int(v, op); }
     else if is_compare(op) { emit_compare(v); }
     else if op == HOST { let d = target(v); let x = reg_of(ins[v].a, RAX); m_idx(R15, x, 0, 0); rm(1, 0x8d, d); done(v, d); }
@@ -1188,7 +1210,7 @@ fn emit_value(v: i64) {
     else if op == MEMGROW { into(RAX, ins[v].a); call_to(RT + RT_GROW); done(v, RAX); }
     else if op == SELECT { emit_select(v); }
     else if op == COPY || op == FILL || op == INIT { emit_block_move(v, op); }
-    else if op == LANES || op == CHOOSE || op == GATHER { emit_lanes(v, op); }
+    else if op == LANES { emit_lanes(v); }
     else if op == WIDE { emit_wide(v); }
     else if op == LOW { let d = target(v); let s = reg_of(ins[v].b, RCX); let x = reg_of(ins[v].a, RAX); vrr(2, 0, if ins[v].ty == I64 { 1 } else { 0 }, 0xf5, d, s, x); done(v, d); }
     else if op == BSWAP {
@@ -1420,7 +1442,7 @@ fn bare_exit(e: i64) -> bool {
 }
 fn find_early() {
     bare.clear(); bare.resize(blocks.len, 0);
-    if (used_regs & CALLEE_SAVED) == 0 && out_words + slots.len == 0 { return; }
+    if (used_regs & CALLEE_SAVED) == 0 && out_words + all_slots() == 0 { return; }
     var b: i64 = 0;
     while blocks[b].term == BR && blocks[b].via == 0 && blocks[b].loop_id == 0 && plain(b) {
         let t: i64 = blocks[b].e0; let f: i64 = blocks[b].e1;
@@ -1436,7 +1458,7 @@ fn find_early() {
 fn prologue(from: i64) {
     early = false; pushes = 0;
     for r in [3, 5, 12, 13, 14] { if ((used_regs >> r) & 1) != 0 { push_r(r); pushes += 1; } }
-    frame = (out_words + slots.len) * 8;
+    frame = (out_words + all_slots()) * 8;
     // A library runs on a stack of its own, which has no guard. A signal or a
     // small function without calls fits into what is left of it.
     if library && (frame > 4096 || out_words > 0 || call_sum[call_sum.len - 1] > 0) {
@@ -1480,7 +1502,7 @@ fn emit_function() {
         let next: i64 = if i + 1 < order.len { order[i + 1] } else { -1 };
         if is_ret(b) && returned[b] == blocks[b].preds { continue; }
         early = bare[b] != 0;
-        if early { frame = 0; pushes = 0; } else { frame = (out_words + slots.len) * 8; pushes = popcount((used_regs & CALLEE_SAVED) as! u64) as i64; }
+        if early { frame = 0; pushes = 0; } else { frame = (out_words + all_slots()) * 8; pushes = popcount((used_regs & CALLEE_SAVED) as! u64) as i64; }
         block_at[b] = at as! u32; fresh_at = -1; zero_at = -1;
         let first: i64 = block_seq[b];
         // Blocks move, and the list of reloads is in the order of the code.
@@ -1500,7 +1522,7 @@ fn emit_function() {
     }
     if thrown.len > 0 {
         for x in thrown { patch32(x, at - x - 4); }
-        early = false; frame = (out_words + slots.len) * 8;
+        early = false; frame = (out_words + all_slots()) * 8;
         unwind();
     }
     for j in jumps { patch32(j.pos, address_of(j.bb) - j.pos - 4); }
