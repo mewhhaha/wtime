@@ -3465,6 +3465,38 @@ def check_dead_vector_block(aot: str, conf: str, tmp: Path) -> None:
     run([str(exe)])
 
 
+def check_tail_call_in_try_table(aot: str, conf: str, tmp: Path) -> None:
+    """A tail call leaves the try_table around it, so what its callee throws goes to the caller."""
+    wasm = encode(conf, tmp, "tail-in-try", """(module
+      (tag $e)
+      (type $give (func (result i64)))
+      (table funcref (elem $throw))
+      (func $throw (type $give) (throw $e))
+      (func $direct (result i64)
+        (block $h (try_table (catch_all $h) (return_call $throw)))
+        (i64.const 1))
+      (func $indirect (result i64)
+        (block $h (try_table (catch_all $h) (return_call_indirect (type $give) (i32.const 0))))
+        (i64.const 1))
+      (func $ordinary (result i64)
+        (block $h (try_table (catch_all $h) (return (call $throw))))
+        (i64.const 1))
+      (func $try (param $which i32) (result i64)
+        (block $h (try_table (catch_all $h)
+          (if (i32.eqz (local.get $which)) (then (return (call $direct))))
+          (if (i32.eq (local.get $which) (i32.const 1)) (then (return (call $indirect))))
+          (return (call $ordinary))))
+        (i64.const 2))
+      (func (export "_start")
+        (if (i64.ne (call $try (i32.const 0)) (i64.const 2)) (then unreachable))
+        (if (i64.ne (call $try (i32.const 1)) (i64.const 2)) (then unreachable))
+        (if (i64.ne (call $try (i32.const 2)) (i64.const 1)) (then unreachable))))""")
+    for tag, extra in (("default", []), ("size", ["--opt-size"]), ("baseline", ["--baseline"])):
+        exe = tmp / f"tail-in-try-{tag}"
+        run([aot, str(wasm), "--backend", "x64", *extra, "-o", str(exe)])
+        run([str(exe)])
+
+
 def check_dead_try_table(aot, conf, tmp):
     """The folding pass must skip bodies with handlers, even in arms that never run."""
     wat = """(module
@@ -4192,6 +4224,7 @@ def main() -> int:
         check_r22_audit_regressions(aot, conf, cli, wgoose, tmp)
         check_dead_try_table(aot, conf, tmp)
         check_dead_vector_block(aot, conf, tmp)
+        check_tail_call_in_try_table(aot, conf, tmp)
         check_cold_stub_vol_pinned(aot, conf, cli, tmp)
         check_cold_trap_inline_and_copy_prop(aot, conf, cli, tmp)
         check_crc32_avx2_and_leaf_traps(aot, conf, tmp)

@@ -512,7 +512,8 @@ fn x64_compute_can_throw(m: const wdec::Module&, cdylib: bool, store: bool, out:
                 if ca_stk.len > 0 {
                     if ca_stk.pop() != 0 { ca_depth -= 1; }
                 }
-            } else if ca_depth == 0 {
+            } else if ca_depth == 0 || op == 0x12 || op == 0x13 || op == 0x15 {
+                // A tail call has left the try_table around it.
                 if op == 0x08 || op == 0x0A || op == 0x11 || op == 0x13 || op == 0x14 || op == 0x15 {
                     out[fidx] = true;
                 } else if op == 0x10 || op == 0x12 {
