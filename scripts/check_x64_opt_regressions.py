@@ -4130,6 +4130,88 @@ def run_library(so: Path, values) -> list[int]:
     return answers
 
 
+def check_ssa_thread_bounds_hoist(aot: str, conf: str, tmp: Path) -> None:
+    """Bitmask jump-threading, !=0 br_table bounds elimination, high-half compare, and loop stack-param hoisting."""
+    # 1. Bitmask jump-threading: OOB default 0 threads past (flags & 0x10) != 0, exposing dominance for second read.
+    bitmask_wat = """(module
+      (memory 1)
+      (data (i32.const 0) "\\10\\00\\00\\00\\07\\00\\00\\00\\00\\00\\00\\00\\09\\00\\00\\00\\14\\00\\00\\00\\2a\\00\\00\\00")
+      (func $probe (param $i i32) (param $len i32) (result i32)
+        (local $ok i32) (local $flags i32)
+        (local.set $ok (i32.lt_u (local.get $i) (local.get $len)))
+        (local.set $flags
+          (if (result i32) (local.get $ok)
+            (then (i32.load (i32.mul (local.get $i) (i32.const 8))))
+            (else (i32.const 0))))
+        (if (i32.and (local.get $flags) (i32.const 16))
+          (then
+            (if (local.get $ok)
+              (then (return (i32.load offset=4 (i32.mul (local.get $i) (i32.const 8)))))
+              (else (return (i32.const 999))))))
+        (i32.const 0))
+      (func (export "run") (param i32) (result i32)
+        (call $probe (local.get 0) (i32.const 3))))"""
+    # 2. != 0 + <= 4 narrows (x - 1) to [0, 3] for a 4-case br_table.
+    table_wat = """(module
+      (func $dispatch (param $x i32) (result i32)
+        (if (i32.eqz (local.get $x)) (then (return (i32.const 10))))
+        (if (i32.gt_u (local.get $x) (i32.const 4)) (then (return (i32.const 20))))
+        (block $d
+          (block $b3
+            (block $b2
+              (block $b1
+                (block $b0
+                  (br_table $b0 $b1 $b2 $b3 $d (i32.sub (local.get $x) (i32.const 1))))
+                (return (i32.const 101)))
+              (return (i32.const 102)))
+            (return (i32.const 103)))
+          (return (i32.const 104)))
+        (i32.const 999))
+      (func (export "run") (param i32) (result i32) (call $dispatch (local.get 0))))"""
+    # 3. High-32-bit masked i64 equality: (u & 0xFFFFFFFF00000000) == (w << 32), == (C << 32), == non-zero low.
+    high32_wat = """(module
+      (func $hi (param $x i32) (result i32)
+        (local $u i64) (local $w i64) (local $r i32)
+        (local.set $u (i64.or (i64.shl (i64.extend_i32_u (local.get $x)) (i64.const 32)) (i64.const 0x12345678)))
+        (local.set $w (i64.extend_i32_u (i32.add (local.get $x) (i32.and (local.get $x) (i32.const 1)))))
+        (local.set $r (i64.eq (i64.and (local.get $u) (i64.const -4294967296)) (i64.shl (local.get $w) (i64.const 32))))
+        (local.set $r (i32.or (i32.shl (local.get $r) (i32.const 1))
+          (i64.eq (i64.and (local.get $u) (i64.const -4294967296)) (i64.const 8589934592))))
+        (local.set $r (i32.or (i32.shl (local.get $r) (i32.const 1))
+          (i64.eq (i64.and (local.get $u) (i64.const -4294967296)) (i64.const 8589934593))))
+        (local.set $r (i32.or (i32.shl (local.get $r) (i32.const 1))
+          (i64.ne (i64.and (local.get $u) (i64.const -4294967296)) (i64.const 8589934593))))
+        (local.get $r))
+      (func (export "run") (param i32) (result i32) (call $hi (local.get 0))))"""
+    # 4. Leaf loop reading stack-passed parameters (10 i32 params).
+    hoist_wat = """(module
+      (func $loop10 (param i32 i32 i32 i32 i32 i32 i32 i32 i32 i32) (result i32)
+        (local $i i32) (local $acc i32)
+        (loop $l
+          (local.set $acc (i32.add (local.get $acc)
+            (i32.add (local.get 6) (i32.add (local.get 7) (i32.add (local.get 8) (local.get 9))))))
+          (local.set $acc (i32.add (local.get $acc) (local.get $i)))
+          (br_if $l (i32.lt_u (local.tee $i (i32.add (local.get $i) (i32.const 1))) (local.get 0))))
+        (i32.add (local.get $acc) (i32.add (local.get 1) (local.get 5))))
+      (func (export "run") (param i32) (result i32)
+        (call $loop10 (local.get 0) (i32.const 3) (i32.const 5) (i32.const 7) (i32.const 11)
+          (i32.const 13) (i32.const 17) (i32.const 19) (i32.const 23) (i32.const 29))))"""
+    cases = [
+        ("bitmask-thread", bitmask_wat, (0, 1, 2, 3, 4, 0xFFFFFFFF)),
+        ("nz-br-table", table_wat, (0, 1, 2, 3, 4, 5, 0xFFFFFFFF)),
+        ("high32-cmp", high32_wat, (0, 1, 2, 3, 4, 0xFFFFFFFF)),
+        ("hoist-stack-param", hoist_wat, (0, 1, 5, 32)),
+    ]
+    for name, wat, inputs in cases:
+        wasm = encode(conf, tmp, name, wat)
+        answers = []
+        for flags in (["--guard-pages"], ["--guard-pages", "--whole-program"], ["--guard-pages", "--baseline"]):
+            so = tmp / f"{name}-{'-'.join(flags)}.so"
+            run([aot, str(wasm), "--backend", "x64", "--cdylib", *flags, "-o", str(so)])
+            answers.append(run_library(so, inputs))
+        assert answers[0] == answers[1] == answers[2], (name, answers)
+
+
 def main() -> int:
     build_dir = ROOT / "build"
     if len(sys.argv) > 1:
@@ -4169,6 +4251,7 @@ def main() -> int:
         check_library_boundaries(aot, conf, tmp)
         check_library_results(aot, conf, tmp)
         check_known_branches(aot, conf, tmp)
+        check_ssa_thread_bounds_hoist(aot, conf, tmp)
         check_value_below_branch(aot, conf, tmp)
         check_kept_float(aot, conf, tmp)
         check_simd_constants(aot, conf, tmp)

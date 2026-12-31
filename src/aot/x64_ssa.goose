@@ -734,43 +734,43 @@ fn ssa_decided(s: const Ssa&, m: const wdec::Module&, p: i64, b: i64) -> bool, b
                 if op == 0x21 { n -= 1; }
             } else if op == 0x45 {
                 if n < 1 { return false, false; }
-                value[n - 1] = if (value[n - 1] as! u32) == 0 { 1 } else { 0 };
+                value[n - 1] = if (value[n - 1] & 0xFFFFFFFF) == 0 { 1 } else { 0 };
             } else if op == 0x50 {
                 if n < 1 { return false, false; }
                 value[n - 1] = if value[n - 1] == 0 { 1 } else { 0 };
-            } else if op >= 0x46 && op <= 0x4F {
+            } else if op == 0xA7 || op == 0xAD {
+                if n < 1 { return false, false; }
+                value[n - 1] = value[n - 1] & 0xFFFFFFFF;
+            } else if op == 0x71 || op == 0x83 {
                 if n < 2 { return false, false; }
                 n -= 1;
-                known[n - 1] = known[n - 1] && known[n];
-                let a = value[n - 1] as! u32;
-                let b = value[n] as! u32;
-                let sa = a as! i32;
-                let sb = b as! i32;
-                let r = if op == 0x46 { a == b } else if op == 0x47 { a != b }
-                    else if op == 0x48 { sa < sb } else if op == 0x49 { a < b }
-                    else if op == 0x4A { sa > sb } else if op == 0x4B { a > b }
-                    else if op == 0x4C { sa <= sb } else if op == 0x4D { a <= b }
-                    else if op == 0x4E { sa >= sb } else { a >= b };
-                value[n - 1] = if r { 1 } else { 0 };
-            } else if op >= 0x51 && op <= 0x5A {
+                let x0 = if op == 0x71 { value[n - 1] & 0xFFFFFFFF } else { value[n - 1] };
+                let x1 = if op == 0x71 { value[n] & 0xFFFFFFFF } else { value[n] };
+                if known[n - 1] && x0 == 0 || known[n] && x1 == 0 {
+                    known[n - 1] = true;
+                    value[n - 1] = 0;
+                } else if known[n - 1] && known[n] {
+                    value[n - 1] = x0 & x1;
+                } else {
+                    known[n - 1] = false;
+                }
+            } else if op >= 0x46 && op <= 0x4F || op >= 0x51 && op <= 0x5A
+                || op >= 0x6A && op <= 0x6C || op >= 0x72 && op <= 0x76
+                || op >= 0x7C && op <= 0x7E || op >= 0x84 && op <= 0x88 {
                 if n < 2 { return false, false; }
                 n -= 1;
-                known[n - 1] = known[n - 1] && known[n];
-                let sa = value[n - 1];
-                let sb = value[n];
-                let a = sa as! u64;
-                let b = sb as! u64;
-                let r = if op == 0x51 { sa == sb } else if op == 0x52 { sa != sb }
-                    else if op == 0x53 { sa < sb } else if op == 0x54 { a < b }
-                    else if op == 0x55 { sa > sb } else if op == 0x56 { a > b }
-                    else if op == 0x57 { sa <= sb } else if op == 0x58 { a <= b }
-                    else if op == 0x59 { sa >= sb } else { a >= b };
-                value[n - 1] = if r { 1 } else { 0 };
+                if known[n - 1] && known[n] {
+                    let ok, r = ssa_fold(op, value[n - 1] as! u64, value[n] as! u64);
+                    known[n - 1] = ok;
+                    value[n - 1] = r as! i64;
+                } else {
+                    known[n - 1] = false;
+                }
             } else { return false, false; }
         }
         r = s.ranges[r].next;
     }
-    return n >= 1 && known[n - 1], n >= 1 && value[n - 1] != 0;
+    return n >= 1 && known[n - 1], n >= 1 && (value[n - 1] & 0xFFFFFFFF) != 0;
 }
 const SSA_SETS: i64 = 32;
 
@@ -1572,6 +1572,30 @@ fn ssa_compare(s: Ssa&, o: u16, x: i64, y: i64) -> i64 {
         var k = op - 0x51;
         if k == 2 || k == 4 || k == 6 || k == 8 { k += 1; }
         op = 0x46 + k;
+    }
+    if op == 0x51 || op == 0x52 {
+        // (u & 0xFFFFFFFF00000000) == (w << 32) or == (C << 32) compares only the upper 32 bits.
+        for side in 0..2 {
+            let p = if side == 0 { a } else { b };
+            let q = if side == 0 { b } else { a };
+            let vp = s.values[p];
+            if vp.op == 0x83 && ssa_is_const(s, vp.b) && s.values[vp.b].imm == 0xFFFFFFFF00000000 {
+                let vq = s.values[q];
+                if vq.op == 0x86 && ssa_is_const(s, vq.b) && (s.values[vq.b].imm & 63) == 32 {
+                    op = if op == 0x51 { 0x46 } else { 0x47 };
+                    a = ssa_binary(s, 0x88, vp.a, ssa_const(s, 32));
+                    b = ssa_low(s, vq.a);
+                    break;
+                }
+                if vq.op == SO_CONST {
+                    if (vq.imm & 0xFFFFFFFF) != 0 { return ssa_const(s, if op == 0x51 { 0 } else { 1 }); }
+                    op = if op == 0x51 { 0x46 } else { 0x47 };
+                    a = ssa_binary(s, 0x88, vp.a, ssa_const(s, 32));
+                    b = ssa_const(s, vq.imm >> 32);
+                    break;
+                }
+            }
+        }
     }
     if ssa_is_const(s, a) { let t = a; a = b; b = t; op = ssa_mirror(op); }
     let w32 = op < 0x51;

@@ -7,6 +7,7 @@ import decode.module;
 import validate.subtype;
 import aot.x64_asm;
 import aot.x64_ssa;
+import aot.x64_ssa_bounds;
 import aot.x64_ssa_sink;
 import aot.x64_ssa_alloc;
 import aot.x64_library;
@@ -1128,7 +1129,10 @@ fn ssa_emit(s: Ssa&, a: X64Asm&, m: const wdec::Module&, params: i64, traps: X64
             } else if c.op == SO_TABLE {
                 var targets: i64[>..] = [];
                 for k in 0..here.table_len { targets.push(ssa_label(s, s.table_pool[here.table + k], traps.unreachable)); }
-                x64_emit_br_table_pic(a, targets[..targets.len - 1], targets[targets.len - 1], false, false, false, s.values[here.cond].zero);
+                s.tries = SSA_BOUND_STEPS;
+                let range = ssa_known(s, b, here.cond, 4);
+                let in_bounds = range.lo >= 0 && range.hi < here.table_len - 1;
+                x64_emit_br_table_pic(a, targets[..targets.len - 1], targets[targets.len - 1], false, false, false, s.values[here.cond].zero, in_bounds);
             } else if c.op == SO_MOVI {
                 let to = ssa_loc(s, v, pos + 2);
                 if to > -10 { ssa_put_const(s, a, s.values[v].a, to); }

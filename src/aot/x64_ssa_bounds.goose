@@ -40,6 +40,12 @@ fn ssa_narrow(x: SsaBounds, op: u16, holds: bool, n: u64) -> SsaBounds {
     if k == 0 { return SsaBounds { lo: c, hi: c }; }
     var lo = x.lo;
     var hi = x.hi;
+    if k == 1 {
+        if lo == c { lo = c + 1; }
+        else if hi == c { hi = c - 1; }
+        if lo > hi { return x; }
+        return ssa_bounds(lo, hi);
+    }
     if k == 3 || k == 7 {
         // Below a number that is not negative without signs: not negative either.
         if c < 0 { return x; }
@@ -79,6 +85,7 @@ fn ssa_guards(s: Ssa&, b: i64, v: i64, known: SsaBounds) -> SsaBounds {
 }
 
 inline fn ssa_guard(s: const Ssa&, c: i64, holds: bool, v: i64, x: SsaBounds) -> SsaBounds {
+    if c == v { return ssa_narrow(x, 0x47, holds, 0); }
     let w = s.values[c];
     if w.a != v as! i32 || w.op < 0x46 || w.op > 0x5A || w.op == 0x50 || !ssa_is_const(s, w.b) { return x; }
     return ssa_narrow(x, w.op, holds, s.values[w.b].imm);

@@ -1744,7 +1744,25 @@ fn ssa_allocate(s: Ssa&) {
         let v = s.ra_intervals[i].value;
         if start >= s.ra_change { ssa_advance(s, start); }
         // A parameter that came on the stack is in its slot already.
-        if ssa_on_stack(s, v) && s.ra_first[v] == i { ssa_spill(s, i); continue; }
+        // If it is read inside a loop, split before the loop so the allocator can hoist it into a register.
+        if ssa_on_stack(s, v) && s.ra_first[v] == i {
+            if s.values[v].ty == ST_INT && ssa_weight(s, i) > 2.5 {
+                let need = ssa_next_point(s, i, start, USE_REG);
+                var hot = SSA_FAR;
+                var p = s.ra_intervals[i].point;
+                while p >= 0 {
+                    if s.blocks[ssa_block_at(s, s.ra_points[p].pos)].depth > 0 { hot = s.ra_points[p].pos; break; }
+                    p = s.ra_points[p].next;
+                }
+                if hot < need {
+                    s.ra_intervals[i].reg = -1;
+                    let at = ssa_place(s, start, hot);
+                    if at > start { ssa_push(s, ssa_split(s, i, at)); continue; }
+                }
+            }
+            ssa_spill(s, i);
+            continue;
+        }
         if s.values[v].ty != ST_INT { ssa_try_xmm(s, i); }
         else { ssa_try_int(s, i); }
     }
