@@ -9,7 +9,7 @@ import ir;
 // What the instruction reads is in `args`: the start, limits, bases, checked
 // addresses and values that are the same for every element.
 struct Wide {
-    size: u8, limits: u8 = 0, bases: u8 = 0, checks: u8 = 0, splats: u8 = 0,
+    size: u8, crc: bool = false, limits: u8 = 0, bases: u8 = 0, checks: u8 = 0, splats: u8 = 0,
     args: u32 = 0, steps: u32 = 0, count: u32 = 0, apart: u32 = 0, pairs: u32 = 0,
 }
 // d = x op y. With `from` >= 0 y is memory: base number `from`, 0 is none.
@@ -146,14 +146,47 @@ fn instruction(v: i64) -> bool {
     }
     return (op >= 0x45 && op <= 0x5a) || op == SELECT || op == HOST;
 }
+fn counts(phi: i64) -> bool {
+    let again: i64 = phi_ops[ins[phi].imm + 1];
+    let x = ins[again];
+    return (x.op == 0x7c || x.op == 0x6a) && x.a == phi && is_const(x.b) && ins[x.b].imm == 1;
+}
+// state = table[(state ^ byte) & 255] ^ (state >> 8), as in CRC-32. Gives the
+// load from the table, and makes a step of the load of the byte.
+fn crc_table(state: i64) -> i64 {
+    let x = ins[phi_ops[ins[state].imm + 1]];
+    if x.op != 0x73 { return 0; }
+    var t: i64 = x.a; var s: i64 = x.b;
+    if ins[t].op != 0x28 { let y = t; t = s; s = y; }
+    if ins[t].op != 0x28 || ins[s].op != 0x76 || ins[s].a != state || !is_const(ins[s].b) || ins[ins[s].b].imm != 8 { return 0; }
+    if (ins[t].imm >> 40) != 2 || !outside(ins[t].a) { return 0; }
+    let i = ins[ins[t].c];
+    var byte_load: i64 = 0;
+    if i.op == 0x73 { byte_load = if low_byte(i.a, state) { i.b } else if low_byte(i.b, state) { i.a } else { 0 }; }
+    else if i.op == 0x71 && is_const(i.b) && ins[i.b].imm == 255 && ins[i.a].op == 0x73 {
+        let y = ins[i.a];
+        byte_load = if y.a == state { y.b } else if y.b == state { y.a } else { 0 };
+    }
+    if ins[byte_load].op != 0x2d && ins[byte_load].op != 0x31 { return 0; }
+    let base, offset = memory(byte_load, false);
+    if base < 0 { return 0; }
+    steps.push(Step { op: 0, from: base as! i32, offset: offset as! i32 });
+    return t;
+}
+fn low_byte(v: i64, of: i64) -> bool { let x = ins[v]; return x.op == 0x71 && x.a == of && is_const(x.b) && ins[x.b].imm == 255; }
 fn try_loop(l: i64) {
     let x = loops[l];
     head = x.header;
     let h = blocks[head];
-    if h.preds != 2 || h.phis == 0 || ins[h.phis].next != 0 || x.last - head > 12 { return; }
+    if h.preds != 2 || h.phis == 0 || x.last - head > 12 { return; }
     counter = h.phis;
-    let first: i64 = phi_ops[ins[counter].imm]; let again: i64 = phi_ops[ins[counter].imm + 1];
-    if (ins[again].op != 0x7c && ins[again].op != 0x6a) || ins[again].a != counter || !is_const(ins[again].b) || ins[ins[again].b].imm != 1 { return; }
+    var state: i64 = ins[counter].next;
+    if state != 0 {
+        if ins[state].next != 0 { return; }
+        if !counts(counter) { let t = counter; counter = state; state = t; }
+    }
+    if !counts(counter) { return; }
+    let first: i64 = phi_ops[ins[counter].imm];
     limits.clear(); bases.clear(); checks.clear(); check_more.clear(); splats.clear(); refs.clear();
     let from = steps.len; let apart = pairs.len;
     size = 0;
@@ -175,12 +208,18 @@ fn try_loop(l: i64) {
         if blocks[on].preds != 1 || blocks[on].cold { return; }
         b = on;
     }
-    if size == 0 || limits.len == 0 { return; }
+    if limits.len == 0 || (size == 0) == (state == 0) { return; }
+    var table: i64 = 0;
+    if state != 0 {
+        size = 1;
+        table = crc_table(state);
+        if table == 0 { return; }
+    }
     b = head;
     while true {
         var v: i64 = blocks[b].first;
         while v != 0 {
-            if !instruction(v) { steps.resize(from, Step { op: 0 }); pairs.resize(apart, Pair { store: 0, other: 0, distance: 0, both: false }); return; }
+            if !(if state != 0 { ins[v].op != CHECK || check(ins[v].a) } else { instruction(v) }) { steps.resize(from, Step { op: 0 }); pairs.resize(apart, Pair { store: 0, other: 0, distance: 0, both: false }); return; }
             v = ins[v].next;
         }
         let y = blocks[b];
@@ -189,7 +228,13 @@ fn try_loop(l: i64) {
         if on == head { break; }
         b = on;
     }
-    if !finish(from) { steps.resize(from, Step { op: 0 }); pairs.resize(apart, Pair { store: 0, other: 0, distance: 0, both: false }); return; }
+    if state == 0 && !finish(from) { steps.resize(from, Step { op: 0 }); pairs.resize(apart, Pair { store: 0, other: 0, distance: 0, both: false }); return; }
+    if state != 0 {
+        // The first step is where the bytes are, the second where the table is.
+        let t: i64 = ins[table].a;
+        steps.push(Step { op: 0, from: if t == 0 { 0 } else { (list(bases, t) + 1) as! i32 }, offset: sext32(ins[table].imm) as! i32 });
+        splats.push(phi_ops[ins[state].imm]);
+    }
     let start = args.len;
     args.push(first as! u32);
     for y in limits { args.push(y); }
@@ -200,11 +245,17 @@ fn try_loop(l: i64) {
     let c_at = checks_of.len;
     for y in check_more { checks_of.push(y); }
     let made = mk(WIDE, I64, ins[first].bits, 0, start, args.len - start, wides.len, x.pre);
-    wides.push(Wide { size: size as! u8, limits: limits.len as! u8, bases: bases.len as! u8, checks: checks.len as! u8, splats: splats.len as! u8,
+    wides.push(Wide { size: size as! u8, crc: state != 0, limits: limits.len as! u8, bases: bases.len as! u8, checks: checks.len as! u8, splats: splats.len as! u8,
         args: c_at as! u32, steps: from as! u32, count: (steps.len - from) as! u32, apart: apart as! u32, pairs: (pairs.len - apart) as! u32 });
     link(made);
     phi_ops[ins[counter].imm] = made as! u32;
     uses[made] = 1; uses[first] -= 1;
+    if state != 0 {
+        let sum = mk(SECOND, I32, 32, made, 0, 0, 0, x.pre);
+        link(sum); use(made);
+        uses[phi_ops[ins[state].imm]] -= 1; uses[sum] = 1;
+        phi_ops[ins[state].imm] = sum as! u32;
+    }
     loops[l].depth = loops[x.parent].depth; // little is left for it
 }
 fn shifts(op: i64) -> bool { return op == V_SHL || op == V_SHR || op == V_SAR; }

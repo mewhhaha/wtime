@@ -20,6 +20,42 @@ SHOW = """
   (func $fail (call $show (i64.const 77)) (call $state) unreachable)"""
 
 
+TABLE = 40000
+
+
+class Checksum:
+    """The loop of CRC-32 with a table, which is not always the right one."""
+
+    def __init__(self, rng, name):
+        self.rng, self.name = rng, name
+
+    def text(self):
+        rng = self.rng
+        byte = "(i32.load8_u (i64.add (local.get $p) (local.get $i)))"
+        low = f"(i32.xor (i32.and (local.get $c) (i32.const 255)) {byte})" if rng.random() < 0.5 else f"(i32.and (i32.xor {byte} (local.get $c)) (i32.const 255))"
+        entry = f"(i32.load (i64.add (i64.const {TABLE}) (i64.shl (i64.extend_i32_u {low}) (i64.const 2))))"
+        return f"""(func $table{self.name} (local $i i32) (local $k i32) (local $c i32)
+            (loop $next
+              (local.set $c (local.get $i)) (local.set $k (i32.const 8))
+              (loop $bit
+                (local.set $c (i32.xor (i32.shr_u (local.get $c) (i32.const 1)) (i32.mul (i32.and (local.get $c) (i32.const 1)) (i32.const {rng.choice([0xEDB88320] * 9 + [0x82F63B78])}))))
+                (br_if $bit (local.tee $k (i32.sub (local.get $k) (i32.const 1)))))
+              (i32.store offset={TABLE} (i64.extend_i32_u (i32.shl (local.get $i) (i32.const 2))) (local.get $c))
+              (br_if $next (i32.lt_u (local.tee $i (i32.add (local.get $i) (i32.const 1))) (i32.const 256)))))
+          (func ${self.name} (param $p i64) (param $i i64) (param $n i64) (param $c i32) (result i64)
+            (call $table{self.name})
+            (block $out (loop $next (br_if $out (i64.ge_s (local.get $i) (local.get $n)))
+              (local.set $c (i32.xor {entry} (i32.shr_u (local.get $c) (i32.const 8))))
+              (local.set $i (i64.add (local.get $i) (i64.const 1))) (br $next)))
+            (i64.add (i64.extend_i32_u (local.get $c)) (i64.shl (local.get $i) (i64.const 32))))"""
+
+    def call(self):
+        rng = self.rng
+        i = rng.choice([0, 0, 1, 7])
+        words = f"(i64.const {rng.randint(100, 9000)}) (i64.const {i}) (i64.const {i + rng.choice([0, 1, 63, 64, 65, 127, 128, 200, 255, 256, 1000, 5000])})"
+        return f"(call $fill (i64.const {rng.getrandbits(40)})) (call $show (call ${self.name} {words} (i32.const {rng.getrandbits(32)})))\n"
+
+
 class Loop:
     def __init__(self, rng, name):
         self.rng, self.name = rng, name
@@ -101,7 +137,7 @@ class Loop:
 
 
 def module(rng, count):
-    loops = [Loop(rng, f"f{k}") for k in range(count)]
+    loops = [(Checksum if rng.random() < 0.1 else Loop)(rng, f"f{k}") for k in range(count)]
     texts = "\n".join(loop.text() for loop in loops)
     calls = "".join(loop.call() for loop in loops for _ in range(3))
     return f"""(module {SHOW}\n{texts}\n(func (export "_start") {calls}))"""

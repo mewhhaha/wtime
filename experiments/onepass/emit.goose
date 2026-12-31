@@ -560,13 +560,94 @@ fn block_part(address: i64, offset: i64, part: i64, r: i64, write: bool) {
 // 32 bytes of each array at a time. RAX counts up to RCX.
 var fails: u32[>..] = [];
 fn fail_if(c: i64) { e((0x800f | (c << 8)) as! u64, 2); fails.push(at as! u32); e(0, 4); }
-fn base_loc(v: i64) -> i64 { return if v == 0 { R15 } else { where(v) }; }
+// CRC-32 of blocks of 64 bytes by folding with carryless products, if the
+// table is the one of Ethernet and gzip. RAX is the counter and RCX its end.
+fn emit_crc(v: i64, w: Wide, base: const i64[8]&, crc_at: i64) {
+    let bytes = steps[w.steps]; let table = steps[w.steps + 1];
+    let from = base[bytes.from];
+    vrr(1, 1, 1, 0x6e, 13, 0, RCX);
+    // The table takes 1024 bytes of the constants.
+    let first = pool.len + 1;
+    m_pool(0);
+    rm(1, 0x8d, RCX);
+    for i in 256 {
+        var c: u64 = i as! u64;
+        for _ in 8 { c = if (c & 1) != 0 { (c >> 1) ^ 0xedb88320 } else { c >> 1 }; }
+        if (i & 1) == 0 { pool.push(c); } else { pool[pool.len - 1] |= c << 32; }
+    }
+    pool_uses[pool_uses.len - 1].entry = first as! u32;
+    rr(0, 0x31, RAX, RAX);
+    vrr(1, 1, 0, 0xef, 0, 0, 0);
+    let next = at;
+    m_idx(base[table.from], RAX, 0, table.offset); vrm(1, 6, 0, 0x6f, 1, 0);
+    m_idx(RCX, RAX, 0, 0); vrm(1, 5, 0, 0xef, 1, 1);
+    vrr(1, 5, 0, 0xeb, 0, 0, 1);
+    alu_ri(1, 0, RAX, 32); alu_ri(1, 7, RAX, 1024);
+    e(0x820f, 2); e32(next - at - 4);
+    vrr(2, 5, 0, 0x17, 0, 0, 0); fail_if(NZ);
+    into(RAX, args[ins[v].b]);
+    into(RCX, args[crc_at]); vrr(1, 1, 0, 0x6e, 5, 0, RCX);
+    vrr(1, 1, 1, 0x7e, 13, 0, RCX);
+    for i in 4 { m_idx(from, RAX, 0, bytes.offset as i64 + i * 16); vrm(1, 2, 0, 0x6f, 1 + i, 0); }
+    vrr(1, 1, 0, 0xef, 1, 1, 5);
+    let start = short(-1);
+    let top = at;
+    pair_const(0, 0x154442bd4, 0x1c6e41596);
+    for i in 4 {
+        fold(1 + i, 0);
+        m_idx(from, RAX, 0, bytes.offset as i64 + i * 16); vrm(1, 1, 0, 0xef, 1 + i, 1 + i);
+    }
+    land(start);
+    alu_ri(1, 0, RAX, 64);
+    rr(1, 0x3b, RAX, RCX);
+    e(0x820f, 2); e32(top - at - 4);
+    pair_const(0, 0x1751997d0, 0x0ccaa009e);
+    for i in 3 { fold(1, 0); vrr(1, 1, 0, 0xef, 1, 1, 2 + i); }
+    // 128 bits to 64 to 32.
+    pair_const(3, 0xffffffff, 0xffffffff);
+    product(2, 1, 0, 0x10);
+    vrr(1, 1, 0, 0x73, 3, 1, 1); e(8, 1);
+    vrr(1, 1, 0, 0xef, 1, 1, 2);
+    pair_const(0, 0x163cd6124, 0);
+    vrr(1, 1, 0, 0x73, 3, 2, 1); e(4, 1);
+    vrr(1, 1, 0, 0xdb, 1, 1, 3);
+    product(1, 1, 0, 0);
+    vrr(1, 1, 0, 0xef, 1, 1, 2);
+    pair_const(0, 0x1db710641, 0x1f7011641);
+    vrr(1, 1, 0, 0xdb, 2, 1, 3);
+    product(2, 2, 0, 0x10);
+    vrr(1, 1, 0, 0xdb, 2, 2, 3);
+    product(2, 2, 0, 0);
+    vrr(1, 1, 0, 0xef, 1, 1, 2);
+    vrr(3, 1, 0, 0x16, 1, 0, RCX); e(1, 1);
+}
+fn pair_const(r: i64, low: i64, high: i64) { m_pool(low); vrm(1, 2, 0, 0x6f, r, 0); pool.push(high as! u64); }
+fn product(d: i64, a: i64, b: i64, parts: i64) { vrr(3, 1, 0, 0x44, d, a, b); e(parts as! u64, 1); }
+fn fold(x: i64, by: i64) { product(5, x, by, 0); product(x, x, by, 0x11); vrr(1, 1, 0, 0xef, x, x, 5); }
 fn emit_wide(v: i64) {
     let w = wides[ins[v].imm];
     let size: i64 = w.size;
     let first: i64 = args[ins[v].b];
     let limit_at: i64 = ins[v].b as i64 + 1; let base_at = limit_at + w.limits; let check_at = base_at + w.bases; let splat_at = check_at + w.checks;
+    let per = if w.crc { 64 } else { 32 / size };
     fails.clear();
+    // Bases that are in slots take registers for the time.
+    var base: i64[8] = [R15; 8];
+    var taken: i64 = (1 << RAX) | (1 << RCX) | (1 << RSP) | (1 << R15);
+    for k in ins[v].c { let h = where(args[ins[v].b as i64 + k]); if h >= 0 && h < 16 { taken |= 1 << h; } }
+    var borrowed: i64 = 0; var n: i64 = 0;
+    for k in w.bases {
+        let h = where(args[base_at + k]);
+        base[k + 1] = h;
+        if h < 32 { continue; }
+        var r: i64 = 2;
+        while ((taken >> r) & 1) != 0 { r += 1; }
+        taken |= 1 << r; borrowed |= 1 << r;
+        n += 1;
+        m_at(RSP, n * -8); rm(1, 0x89, r);
+        load_loc(r, h);
+        base[k + 1] = r;
+    }
     for k in w.limits {
         let y: i64 = args[limit_at + k];
         if k == 0 { into(RCX, y); if !is_const(y) { rr(1, 0x3b, RCX, R15); fail_if(A); } continue; }
@@ -575,11 +656,11 @@ fn emit_wide(v: i64) {
         rr(1, 0x3b, RCX, r); rr(1, 0x47 | E0F, RCX, r);
     }
     // The end is a whole number of steps behind the start.
-    if is_const(first) && ins[first].imm == 0 { alu_ri(1, 4, RCX, 0 - 32 / size); fail_if(Z); }
+    if is_const(first) && ins[first].imm == 0 { alu_ri(1, 4, RCX, 0 - per); fail_if(Z); }
     else {
         into(RAX, first);
         rr(1, 0x2b, RCX, RAX); fail_if(B);
-        alu_ri(1, 4, RCX, 0 - 32 / size); fail_if(Z);
+        alu_ri(1, 4, RCX, 0 - per); fail_if(Z);
         rr(1, 0x03, RCX, RAX);
     }
     for k in w.checks {
@@ -590,16 +671,13 @@ fn emit_wide(v: i64) {
     }
     for k in w.pairs {
         let q = pairs[w.apart as i64 + k];
-        let s = base_loc(if q.store == 0 { 0 } else { args[base_at + q.store - 1] });
-        let o = base_loc(if q.other == 0 { 0 } else { args[base_at + q.other - 1] });
-        load_loc(RAX, s);
-        if o < 32 { rr(1, 0x2b, RAX, o); } else { loc_mem(o); rm(1, 0x2b, RAX); }
+        mov_rr(1, RAX, base[q.store]); rr(1, 0x2b, RAX, base[q.other]);
         // Not 1 to 31 bytes behind, or that far away on either side.
         let more = q.distance as i64 + (if q.both { 31 } else { -1 });
         if more != 0 { alu_ri(1, 0, RAX, more); }
         alu_ri(1, 7, RAX, if q.both { 62 } else { 30 }); fail_if(BE);
     }
-    for k in w.splats {
+    for k in if w.crc { 0 } else { w.splats as i64 } {
         let r = 15 - k;
         let x = reg_of(args[splat_at + k], RAX);
         vrr(1, 1, 1, 0x6e, r, 0, x);
@@ -607,20 +685,8 @@ fn emit_wide(v: i64) {
         vrr(2, 5, 0, code[ctz(size as! u64)], r, 0, r);
     }
     into(RAX, first);
-    var base: i64[8] = [R15; 8];
-    var taken: i64 = (1 << RAX) | (1 << RCX) | (1 << RSP) | (1 << R15);
-    for k in w.bases { let h = where(args[base_at + k]); if h < 32 { taken |= 1 << h; base[k + 1] = h; } else { base[k + 1] = -1; } }
-    var borrowed: i64 = 0; var n: i64 = 0;
-    for k in w.bases {
-        if base[k + 1] >= 0 { continue; }
-        var r: i64 = 2;
-        while ((taken >> r) & 1) != 0 { r += 1; }
-        taken |= 1 << r; borrowed |= 1 << r;
-        n += 1;
-        m_at(RSP, n * -8); rm(1, 0x89, r);
-        loc_mem(where(args[base_at + k])); rm(1, 0x8b, r);
-        base[k + 1] = r;
-    }
+    if w.crc { emit_crc(v, w, base, splat_at); }
+    else {
     let top = at;
     for k in w.count {
         let s = steps[w.steps as i64 + k]; let op: i64 = s.op;
@@ -633,17 +699,19 @@ fn emit_wide(v: i64) {
         else if s.from >= 0 { vrm(1, 5, 0, op, s.d, x); }
         else { vrr(1, 5, 0, op, s.d, x, y); }
     }
-    alu_ri(1, 0, RAX, 32 / size);
+    alu_ri(1, 0, RAX, per);
     rr(1, 0x3b, RAX, RCX);
     e(0x820f, 2); e32(top - at - 4);
-    n = 0;
-    for r in 16 { if ((borrowed >> r) & 1) != 0 { n += 1; m_at(RSP, n * -8); rm(1, 0x8b, r); } }
+    }
     if fails.len > 0 {
         let over = short(-1);
         for x in fails { patch32(x, at - x - 4); }
         into(RAX, first);
+        if w.crc { into(RCX, args[splat_at]); }
         land(over);
     }
+    n = 0;
+    for r in 16 { if ((borrowed >> r) & 1) != 0 { n += 1; m_at(RSP, n * -8); rm(1, 0x8b, r); } }
     done(v, RAX);
 }
 
@@ -926,6 +994,7 @@ fn emit_value(v: i64) {
     else if op == SELECT { emit_select(v); }
     else if op == COPY || op == FILL { emit_block_move(v, op); }
     else if op == WIDE { emit_wide(v); }
+    else if op == SECOND { done(v, RCX); }
     else if op == PARAM || op == RESULT {}
     else if op >= 0x8b && op <= 0xa6 { emit_float(v, op); }
     else if op >= 0xe0 || (op >= 0xa8 && op <= 0xab) || (op >= 0xae && op <= 0xb1) { emit_truncate(v, op); }
