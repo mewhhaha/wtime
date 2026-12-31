@@ -119,7 +119,7 @@ fn wide_op(op: i64) -> i64 {
 }
 fn instruction(v: i64) -> bool {
     let x .= ins[v]; let op: i64 = x.op;
-    if op == CHECK { return check(x.a); }
+    if op == CHECK { return x.b == 0 && check(x.a); }
     if op >= 0x28 && op <= 0x35 {
         if x.ty == F32 || x.ty == F64 { return false; }
         let _, n, _ = load_type(op);
@@ -235,7 +235,7 @@ fn try_loop(l: i64) {
     while true {
         var v: i64 = blocks[b].first;
         while v != 0 {
-            if !(if state != 0 { ins[v].op != CHECK || check(ins[v].a) } else { instruction(v) }) { steps.resize(from, Step { op: 0 }); pairs.resize(apart, Pair { store: 0, other: 0, distance: 0, both: false }); return; }
+            if !(if state != 0 { ins[v].op != CHECK || (ins[v].b == 0 && check(ins[v].a)) } else { instruction(v) }) { steps.resize(from, Step { op: 0 }); pairs.resize(apart, Pair { store: 0, other: 0, distance: 0, both: false }); return; }
             v = ins[v].next;
         }
         let y .= blocks[b];

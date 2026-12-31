@@ -5,7 +5,7 @@ import wasm;
 
 // Numeric operations, loads and stores keep their Wasm opcode.
 const PARAM: i64 = 1; const PHI: i64 = 2; const GGET: i64 = 3; const GSET: i64 = 4;
-const MEMSIZE: i64 = 5; const MEMGROW: i64 = 6; const CHECK: i64 = 7; const CALL: i64 = 8;
+const MEMSIZE: i64 = 5; const MEMGROW: i64 = 6; const CHECK: i64 = 7; /* that a is at most b, or the limit of the memory */ const CALL: i64 = 8;
 const CALLI: i64 = 9; const RESULT: i64 = 10; const PAIR: i64 = 12; const FILL: i64 = 13;
 const COPY: i64 = 14; const HOST: i64 = 15; // where an address is in this process
 const WIDE: i64 = 16; // several steps of the loop behind it, see vector.goose
@@ -17,13 +17,11 @@ const INIT: i64 = 21; // COPY from data segment number imm
 const LANES: i64 = 22; // an instruction for vectors, on 64 bits. imm is its code
 const CHOOSE: i64 = 23; // bytes of a vector whose halves are a and b, by the indices in c
 const GATHER: i64 = 24; // the bits of a that are set in b, next to each other
+const TGET: i64 = 25; const TSET: i64 = 26; // cell imm + a, if a is below the number in the upper half of imm
 const TAIL: i64 = 1; // in the bits of a call that ends its function
 const SELECT: i64 = 0x1b; const CONST: i64 = 0x41;
 
 const JMP: i64 = 1; const BR: i64 = 2; const SWITCH: i64 = 3; const RET: i64 = 4; const TRAP: i64 = 5; const UNWIND: i64 = 6; // the last two end the function without a result
-
-// Addresses below 2^SAFE_BITS need no check: they are in memory or fault.
-const SAFE_BITS: i64 = 43;
 
 struct Ins { op: u16, ty: u8, bits: u8, a: u32, b: u32, c: u32, next: u32, bb: u32, imm: i64 }
 struct Block {

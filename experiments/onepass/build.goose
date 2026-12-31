@@ -351,30 +351,59 @@ fn cache_store(address: i64, offset: i64, bytes: i64) {
 }
 
 fn safe(v: i64) -> bool {
-    if ins[v].bits <= SAFE_BITS { return true; }
+    if ins[v].bits <= safe_bits { return true; }
     let lo, hi = span(v, 3);
-    return lo >= 0 && hi < (1 << SAFE_BITS);
+    return lo >= 0 && hi < (1 << safe_bits);
 }
 fn check_address(v: i64) {
     if safe(v) { return; }
     let _ = effect(CHECK, 0, 0, v, 0, 0, 0);
-    note(v, cur, 0, LIMIT);
+    note(v, cur, 0, limit);
     if ins[v].op == 0x7c && is_const(ins[v].b) {
         let c = ins[ins[v].b].imm;
-        if c > 0 - FAR / 2 && c < FAR / 2 { note(ins[v].a, cur, 0 - c, LIMIT - c); }
+        if c > 0 - FAR / 2 && c < FAR / 2 { note(ins[v].a, cur, 0 - c, limit - c); }
     }
 }
 fn was_checked(v: i64) -> bool {
     var f: i64 = fact_of[v];
-    while f != 0 { if facts[f].lo == 0 && facts[f].hi == LIMIT { return true; } f = facts[f].next; }
+    while f != 0 { if facts[f].lo == 0 && facts[f].hi == limit { return true; } f = facts[f].next; }
     return false;
+}
+// Which memory the instruction here uses: 0 the guest's own, others the host's.
+var which: i64 = 0;
+fn memarg() -> i64 { which = if u() >= 64 { u() } else { 0 }; return u64_leb(); }
+// Where a memory of the host is, counted from the guest's, and its length. Both
+// stay the same while the guest runs.
+fn view(k: i64, i: i64) -> i64 { return gvn_find(GGET, I64, if i == 0 { 64 } else { 33 }, 0, 0, 0, cell(views[k - 1].cell + i)); }
+fn unsigned(v: i64) -> i64 { return if ins[v].ty == I32 { convert(0xad, v) } else { v }; }
+fn view_address(value: i64, offset: i64, bytes: i64) -> Place {
+    let v = unsigned(value);
+    let _ = effect(CHECK, 0, 0, arith(3, true, v, num(offset + bytes)), view(which, 1), 0, 0);
+    let far = offset >= 0x7fffff00;
+    let base = arith(3, true, v, view(which, 0));
+    let at = if far { arith(3, true, base, num(offset)) } else { base };
+    return Place { base: at, index: 0, imm: if far { 0 } else { offset }, key: at, offset: if far { 0 } else { offset } };
+}
+// The real place of n bytes of a memory, for a copy between memories.
+fn view_part(k: i64, value: i64, n: i64) -> i64 {
+    let v = unsigned(value);
+    let end = if k > 0 { view(k, 1) } else { up(unsigned(memory_size()), mem_shift) };
+    if k == 0 && mem64 { let _ = effect(CHECK, 0, 0, v, end, 0, 0); }
+    let _ = effect(CHECK, 0, 0, arith(3, true, v, n), end, 0, 0);
+    return if k > 0 { arith(3, true, v, view(k, 0)) } else { v };
+}
+fn memory_size() -> i64 {
+    var x: i64 = dval[latest[nvars - 1]];
+    if x == 0 { x = effect(MEMSIZE, if mem64 { I64 } else { I32 }, 64 - mem_shift, 0, 0, 0, 0); set_var(nvars - 1, x); }
+    return x;
 }
 // The memory operand base + index * 2^scale + offset. A base of 0 is the start
 // of the memory, others are HOST values if there is an index.
 struct Place { base: i64, index: i64, imm: i64, key: i64, offset: i64 }
 // Sums are for the instruction to make, but not where they could wrap around.
 // Makes sure that the address is one that faults if it is outside of the memory.
-fn address(value: i64, offset: i64) -> Place {
+fn address(value: i64, offset: i64, bytes: i64) -> Place {
+    if which > 0 { return view_address(value, offset, bytes); }
     var v = value; var off = offset;
     while ins[v].op == 0x7c && is_const(ins[v].b) {
         let c = ins[ins[v].b].imm;
@@ -409,17 +438,17 @@ fn address(value: i64, offset: i64) -> Place {
     return Place { base: base, index: index, imm: (off & 0xffffffff) | (scale << 40), key: v, offset: off };
 }
 fn load(op: i64, value: i64, offset: i64) -> i64 {
-    let a = address(value, offset);
+    let ty, bytes, bits = load_type(op);
+    let a = address(value, offset, bytes);
     let hit = cache_find(a.key, a.offset, op);
     if hit != 0 { return hit; }
-    let ty, _, bits = load_type(op);
     let r = effect(op, ty, bits, a.base, 0, a.index, a.imm);
     cache_put(a.key, a.offset, op, r);
     return r;
 }
 fn store(op: i64, value: i64, offset: i64, what: i64) {
-    let a = address(value, offset);
     let n = store_bytes(op);
+    let a = address(value, offset, n);
     var x = what;
     if n < 8 && op != 0x38 {
         while true {
@@ -837,7 +866,7 @@ fn local_set(x: i64, value: i64) {
 }
 fn add_local(ty: i64) {
     local_var.push(var_ty.len as! u32); local_ty.push(ty as! u8);
-    if ty == V128 { var_ty.push(I64 as! u8); var_ty.push(I64 as! u8); } else { var_ty.push(ty as! u8); }
+    if ty == V128 { var_ty.push(I64 as! u8); var_ty.push(I64 as! u8); } else { var_ty.push((if ty == REF { I64 } else { ty }) as! u8); }
 }
 // A lane of a vector: the half it is in and where in that.
 fn get_lane(v: i64, bits: i64, lane: i64) -> i64 {
@@ -873,7 +902,7 @@ fn same_lanes(bits: i64, x: i64) {
 fn from_float(op: i64, half: i64) -> i64 { return gvn_find(0xe0 + op, I32, 32, convert(0xbf, half), 0, 0, 0); }
 fn memory_lane(op: i64) {
     let code: i64[4] = [0x31, 0x33, 0x35, 0x29]; let into: i64[4] = [0x3c, 0x3d, 0x3e, 0x37];
-    skip_leb(); let off = u64_leb();
+    let off = memarg();
     if op <= 10 || op == 92 || op == 93 {
         let k = if op >= 92 { op - 90 } else if op >= 7 { op - 7 } else { 3 };
         let a = pop();
@@ -963,9 +992,15 @@ fn misc() {
     if op == 9 { let _ = effect(GSET, 0, 0, iconst(I32, 0), 0, 0, cell(segment_cell + u())); return; }
     if op == 8 || op == 10 || op == 11 {
         let segment = if op == 8 { u() } else { 0 };
-        skip_leb();
-        if op == 10 { skip_leb(); }
+        let to = u(); let from = if op == 10 { u() } else { 0 };
         let n = pop(); let s = pop(); let d = pop();
+        if to + from > 0 {
+            let all = unsigned(n);
+            let source = if op == 10 { view_part(from, s, all) } else { s };
+            let _ = effect(if op == 10 { COPY } else { FILL }, 0, 0, view_part(to, d, all), source, all, 1);
+            cache_mask = 0;
+            return;
+        }
         check_address(d);
         if op == 10 { check_address(s); }
         check_address(n);
@@ -991,7 +1026,7 @@ fn build(func: i64) {
     edges.push(Edge { from: 0, time: 0, args: 0, mask: 0, seq: 0 });
     loops.push(Loop { header: 0, pre: 0, parent: 0, depth: 0 });
     pends.push(Pend { phi: 0, variable: 0, start: 0, next: 0 });
-    for i in t.np { add_local(tys[t.params + i]); }
+    for i in t.np { add_local(strict[t.params + i]); }
     let np = var_ty.len;
     for _ in u() {
         let n = u(); let ty = val_type(byte());
@@ -1025,8 +1060,8 @@ fn build(func: i64) {
         else if op == 0x22 { local_set(u(), st[st.len - 1]); }
         else if op == 0x41 { push(iconst(I32, sleb(32))); }
         else if op == 0x42 { push(iconst(I64, sleb(64))); }
-        else if op >= 0x28 && op <= 0x35 { skip_leb(); let off = u64_leb(); push(load(op, pop(), off)); }
-        else if op >= 0x36 && op <= 0x3e { skip_leb(); let off = u64_leb(); let v = pop(); store(op, pop(), off, v); }
+        else if op >= 0x28 && op <= 0x35 { let off = memarg(); push(load(op, pop(), off)); }
+        else if op >= 0x36 && op <= 0x3e { let off = memarg(); let v = pop(); store(op, pop(), off, v); }
         else if op >= 0x45 && op <= 0x5a {
             let wide = op >= 0x50;
             let k = op - (if wide { 0x50 } else { 0x45 });
@@ -1072,11 +1107,22 @@ fn build(func: i64) {
             let g: i64 = global_at[u()]; let x = pop();
             if globals[g].wide { global_set(g, ins[x].a); global_set(g + 1, ins[x].b); } else { global_set(g, x); }
         }
+        else if op == 0x25 || op == 0x26 {
+            let t = lists[u()];
+            let v = if op == 0x26 { pop() } else { 0 }; let i = pop();
+            var x: i64 = 0;
+            if is_const(i) && ins[i].imm < t.size {
+                if op == 0x25 { x = get_cell(t.cell + ins[i].imm, I64); }
+                else { let _ = effect(GSET, 0, 0, v, 0, 0, cell(t.cell + ins[i].imm)); }
+            }
+            else { x = effect(if op == 0x25 { TGET } else { TSET }, I64, 64, i, v, 0, cell(t.cell) | (t.size << 32)); }
+            if op == 0x25 { push(x); }
+        }
+        else if op == 0xd0 { skip_leb(); push(iconst(I64, 0)); }
+        else if op == 0xd1 { push(compare(0, true, pop(), 0)); }
         else if op == 0x3f {
-            skip_leb();
-            var x: i64 = dval[latest[nvars - 1]];
-            if x == 0 { x = effect(MEMSIZE, if mem64 { I64 } else { I32 }, 64 - mem_shift, 0, 0, 0, 0); set_var(nvars - 1, x); }
-            push(x);
+            let k = u();
+            push(if k > 0 { convert(0xa7, down(view(k, 1), 16)) } else { memory_size() });
         }
         else if op == 0x40 {
             skip_leb();

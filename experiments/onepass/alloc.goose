@@ -48,7 +48,7 @@ var used_regs: i64 = 0;
 var held: i64 = 0; // registers that hold something, or did before the last call
 var out_words: i64 = 0;
 
-inline fn is_effect(op: i64) -> bool { return (op >= GSET && op <= CALLI && op != MEMSIZE) || op == FILL || op == COPY || op == INIT || op == WIDE || (op >= 0x28 && op <= 0x3e) || is_div(op) || (op >= 0xa8 && op <= 0xb1 && op != 0xac && op != 0xad); }
+inline fn is_effect(op: i64) -> bool { return (op >= GSET && op <= CALLI && op != MEMSIZE) || op == FILL || op == COPY || op == INIT || op == WIDE || op == TGET || op == TSET || (op >= 0x28 && op <= 0x3e) || is_div(op) || (op >= 0xa8 && op <= 0xb1 && op != 0xac && op != 0xad); }
 inline fn is_div(op: i64) -> bool { return (op >= 0x6d && op <= 0x70) || (op >= 0x7f && op <= 0x82); }
 
 const WIDES: i64 = 1 << 20; // counts in div_sum of what changes the float registers instead of RDX
@@ -423,6 +423,7 @@ fn find(allowed: i64, pos: i64, value: f32, reading: bool) -> i64 {
     var weakest: i64 = -1; var least = value;
     for i in if (allowed & 0xffff) != 0 { 12 } else { 14 } {
         let r: i64 = if (allowed & 0xffff) != 0 { INT_ORDER[i] } else { i + 16 };
+        if r == ctx { continue; }
         if (((allowed & ~lent) >> r) & 1) == 0 || (reading && read_at[r] == pos) { continue; }
         if free_at(r, pos) { return r; }
         let w = if open[r] != 0 { now_weight / (busy[r] - pos + 4) } else { worth(holder[r], pos) };

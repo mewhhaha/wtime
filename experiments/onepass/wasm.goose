@@ -3,21 +3,29 @@
 import std;
 import asm;
 
-const LIMIT: i64 = 1 << 42; // the most bytes of a memory, and also where it is
-const I32: i64 = 1; const I64: i64 = 2; const F32: i64 = 3; const F64: i64 = 4; const V128: i64 = 5;
+const FULL: i64 = 1 << 42; // the most bytes of a program's memory, and also where it is
+// A shared library can have many memories, so it reserves less for each.
+var library = false;
+var limit: i64 = FULL; // the most bytes
+var safe_bits: i64 = 43; // addresses below 2^safe_bits need no check: they are in memory or fault
+const I32: i64 = 1; const I64: i64 = 2; const F32: i64 = 3; const F64: i64 = 4; const V128: i64 = 5; const REF: i64 = 6;
 
 struct FType { params: i64, np: i64, results: i64, nr: i64 }
 struct Import { mod: i64, mod_len: i64, name: i64, name_len: i64, ty: i64 }
-struct Global { ty: i64, mutable: bool, value: i64, wide: bool = false }
+struct Global { ty: i64, mutable: bool, value: i64, wide: bool = false, ref: bool = false }
 struct Export { name: i64, name_len: i64, kind: i64, index: i64 }
 struct Data { start: i64, len: i64, dest: i64 }
 struct Body { start: i64, end: i64 }
 struct Tag { ty: i64, cell: i64 }
+struct Table { size: i64, cell: i64 } // cell: -1 if it is of functions
+struct View { cell: i64, most: i64, role: i64 = 0 } // memory of the host, with three cells: see library.goose
+const READS: i64 = 1; const WRITES: i64 = 2; // the roles
 
 var src: u8[>..] = [];
 var p: i64 = 0; // the read position, in sections and in bodies
 var types: FType[>..] = [];
 var tys: u8[>..] = [];
+var strict: u8[>..] = []; // the same types, but references of the host aren't whole numbers
 var imports: Import[>..] = [];
 var funcs: u32[>..] = []; // the type of each function, imports first
 var bodies: Body[>..] = [];
@@ -31,7 +39,7 @@ var tags: Tag[>..] = [];
 // way, what it carries, and how long each data segment still is.
 var cells: i64[>..] = [];
 var table: u32[>..] = []; // function + 1
-var table_count: i64 = 0; var has_memory = false;
+var lists: Table[>..] = []; var views: View[>..] = []; var has_memory = false;
 var mem_min: i64 = 0; var mem_max: i64 = 0; var mem64 = false; var mem_shift: i64 = 16;
 var start_fn: i64 = -1;
 var segment_cell: i64 = 0; var needs_count = false; // whether the number of segments was told before the code
@@ -80,12 +88,13 @@ fn val_type(b: i64) -> i64 {
     if b == 0x7d { return F32; }
     if b == 0x7c { return F64; }
     if b == 0x7b { return V128; }
+    if b == 0x6f { return REF; }
     fail("unsupported value type", b);
     return 0;
 }
 
 // A constant expression of one instruction.
-fn global_type(g: i64) -> i64 { return if globals[g].wide { V128 } else { globals[g].ty }; }
+fn global_type(g: i64) -> i64 { return if globals[g].wide { V128 } else if globals[g].ref { REF } else { globals[g].ty }; }
 var const_high: i64 = 0; // the upper half of a v128
 fn const_expr(ty: i64) -> i64 {
     var v: i64 = 0; var is: i64 = 0;
@@ -101,6 +110,7 @@ fn const_expr(ty: i64) -> i64 {
         is = global_type(g); v = globals[g].value;
         if is == V128 { const_high = globals[g + 1].value; }
     }
+    else if op == 0xd0 && byte() == 0x6f { is = REF; }
     else if op == 0xfd && u() == 12 { is = V128; v = fixed(8); const_high = fixed(8); }
     else { fail("unsupported constant at", p); }
     if is != ty { fail("a constant has the wrong type at", p); }
@@ -108,9 +118,15 @@ fn const_expr(ty: i64) -> i64 {
     return v;
 }
 fn memory() {
-    if has_memory { fail("only one memory is supported"); }
-    has_memory = true;
     let flags = byte();
+    if has_memory {
+        let least = u();
+        if flags != 1 || least != 0 { fail("a memory of the host needs 32 bits, a minimum of 0 and a maximum"); }
+        views.push(View { cell: new_cells(3), most: u() });
+        if views.len > 100 { fail("too many memories"); }
+        return;
+    }
+    has_memory = true;
     if flags > 15 { fail("bad limits at", p); }
     if (flags & 2) != 0 { fail("shared memories are unsupported"); }
     mem64 = (flags & 4) != 0;
@@ -118,29 +134,42 @@ fn memory() {
     let limited = (flags & 1) != 0;
     let hi = if limited { u64_leb() } else { 0 };
     if (flags & 8) != 0 { mem_shift = u(); if mem_shift != 0 && mem_shift != 16 { fail("bad page size at", p); } if mem_shift == 0 { fail("pages of one byte are unsupported"); } }
-    let top = (if mem64 { LIMIT } else { 1 << 32 }) >> mem_shift;
+    let top = (if mem64 { FULL } else { 1 << 32 }) >> mem_shift;
     if limited && (hi < mem_min || (hi > top && (!mem64 || hi > 1 << (64 - mem_shift)))) { fail("bad memory size at", p); }
     if mem_min < 0 || mem_min > top { fail("bad or unsupported memory size at", p); }
     mem_max = if !limited || hi > top { top } else { hi };
 }
-// One table of functions, and more tables only as long as they are empty.
+fn new_cells(n: i64) -> i64 {
+    // The first one says which exception is on its way.
+    if cells.len == 0 { cells.push(0); }
+    let first = cells.len;
+    cells.resize(first + n, 0);
+    return first;
+}
+// The first table is of functions, and more tables are of references, or empty.
 fn table_section() {
     let of = byte();
     let flags = byte();
     if flags > 7 { fail("bad limits at", p); }
-    if flags > 1 || of != (if table_count > 0 && of == 0x6f { 0x6f } else { 0x70 }) { fail("unsupported table"); }
+    if flags > 1 || (of != 0x70 && of != 0x6f) { fail("unsupported table"); }
     let n = u();
     if flags == 1 && u() < n { fail("bad table size at", p); }
+    if of == 0x6f {
+        if n > 4096 { fail("a table of references is too large"); }
+        lists.push(Table { size: n, cell: new_cells(n) });
+        return;
+    }
     if n > 10000000 { fail("the table is too large"); }
-    table_count += 1;
-    if table_count > 1 { if n > 0 { fail("only one table is supported"); } return; }
+    if lists.len > 0 && n > 0 { fail("only one table of functions is supported"); }
+    lists.push(Table { size: n, cell: -1 });
     table.resize(n, 0);
 }
+fn add_type(t: i64) { strict.push(t as! u8); tys.push((if t == REF { I64 } else { t }) as! u8); }
 fn type_list() -> i64, i64 {
     let a = tys.len;
     let n = u();
     if n > 1000 { fail("a type is too long at", p); }
-    for _ in n { tys.push(val_type(byte()) as! u8); }
+    for _ in n { add_type(val_type(byte())); }
     return a, n;
 }
 // Keeps the data in order. Where segments overlap, the last one counts.
@@ -198,7 +227,7 @@ fn read_module() {
     let size = src.len;
     if size < 8 || src[0] != 0 || src[1] != 'a' || src[2] != 's' || src[3] != 'm' || src[4] != 1 || src[5] != 0 || src[6] != 0 || src[7] != 0 { fail("not a Wasm module"); }
     src.resize(size + 64, 0); // so that reading past the end is harmless until it is noticed
-    for t in 1..6 { tys.push(t as! u8); } // for blocks with a single result
+    for t in 1..7 { add_type(t); } // for blocks with a single result
     p = 8;
     var last: i64 = 0; var data_count: i64 = -1; var defined: i64 = 0; var segment_count: i64 = 0;
     let order: u8[14] = [0, 1, 2, 3, 4, 5, 7, 8, 9, 10, 12, 13, 11, 6];
@@ -240,21 +269,30 @@ fn read_module() {
                 if mutable > 1 { fail("bad global at", p); }
                 global_at.push(globals.len as! u32);
                 let wide = ty == V128;
-                globals.push(Global { ty: if wide { I64 } else { ty }, mutable: mutable == 1, value: const_expr(ty), wide: wide });
+                globals.push(Global { ty: if wide || ty == REF { I64 } else { ty }, mutable: mutable == 1, value: const_expr(ty), wide: wide, ref: ty == REF });
                 if wide { globals.push(Global { ty: I64, mutable: mutable == 1, value: const_high }); }
             } else if id == 7 {
                 let na, nl = name(end);
                 let kind = byte(); let index = u();
-                let count = if kind == 0 { funcs.len } else if kind == 1 { table_count } else if kind == 2 { if has_memory { 1 } else { 0 } } else if kind == 3 { global_at.len } else if kind == 4 { tags.len } else { 0 };
+                let count = if kind == 0 { funcs.len } else if kind == 1 { lists.len } else if kind == 2 { views.len + (if has_memory { 1 } else { 0 }) } else if kind == 3 { global_at.len } else if kind == 4 { tags.len } else { 0 };
                 if index >= count { fail("nothing to export at", p); }
                 for x in exports { if x.name_len == nl && src[x.name..x.name + nl] == src[na..na + nl] { fail("two exports have the same name at", p); } }
+                if kind == 2 {
+                    let role = view_role(src[na..na + nl]);
+                    if role != 0 {
+                        if index == 0 { fail("the first memory can't be the host's"); }
+                        let v .= views[index - 1];
+                        if v.role != 0 && v.role != role { fail("a memory of the host has two roles"); }
+                        v.role = role;
+                    }
+                }
                 exports.push(Export { name: na, name_len: nl, kind: kind, index: index });
             } else if id == 9 {
                 // Segments with active places, or that only declare functions.
                 let flags = u();
                 let declared = (flags & 3) == 3;
                 if flags > 7 || (flags & 3) == 1 { fail("unsupported element segment"); }
-                if !declared && ((flags & 2) != 0 && u() != 0 || table_count == 0) { fail("there is no such table at", p); }
+                if !declared && ((flags & 2) != 0 && u() != 0 || lists.len == 0 || lists[0].cell >= 0) { fail("there is no such table at", p); }
                 let base = if declared { 0 } else { const_expr(I32) };
                 if (flags & 3) != 0 && byte() != (if flags > 3 { 0x70 } else { 0 }) { fail("unsupported element segment"); }
                 let n = u();
@@ -291,26 +329,30 @@ fn read_module() {
                 if byte() != 0 { fail("bad tag at", p); }
                 let t = signature();
                 if types[t].nr > 0 { fail("a tag has a wrong type at", p); }
-                if cells.len == 0 { cells.push(0); }
-                tags.push(Tag { ty: t, cell: cells.len });
-                for i in types[t].np { if tys[types[t].params + i] == V128 { fail("an exception with a v128 is unsupported"); } cells.push(0); }
+                tags.push(Tag { ty: t, cell: new_cells(types[t].np) });
+                for i in types[t].np { if tys[types[t].params + i] == V128 { fail("an exception with a v128 is unsupported"); } }
             }
         } }
         if p != end { fail("a section has a wrong size at", p); }
     }
     if bodies.len != defined { fail("wrong number of functions"); }
     if data_count >= 0 && data_count != segment_count { fail("wrong number of data segments"); }
+    for v in views { if v.role == 0 { fail("only one memory is supported"); } }
     needs_count = data_count >= 0;
     segment_cell = cells.len;
     for d in passive { cells.push(d.len); }
     for t, i in types {
         var same = i;
         for o, k in types[..i] {
-            if o.np == t.np && o.nr == t.nr && tys[o.params..o.params + o.np] == tys[t.params..t.params + t.np] &&
-               tys[o.results..o.results + o.nr] == tys[t.results..t.results + t.nr] { same = k; break; }
+            if o.np == t.np && o.nr == t.nr && strict[o.params..o.params + o.np] == strict[t.params..t.params + t.np] &&
+               strict[o.results..o.results + o.nr] == strict[t.results..t.results + t.nr] { same = k; break; }
         }
         canon.push(same);
     }
+}
+fn view_role(name: const u8[:]) -> i64 {
+    if name.len < 13 || (name.len > 13 && name[13] != '_') { return 0; }
+    return if name[..13] == "squid:host_ro" { READS } else if name[..13] == "squid:host_rw" { WRITES } else { 0 };
 }
 fn find_export(name: const u8[:], kind: i64) -> i64 {
     for x in exports { if x.kind == kind && src[x.name..x.name + x.name_len] == name { return x.index; } }

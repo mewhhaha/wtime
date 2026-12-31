@@ -10,14 +10,17 @@ import build;
 import vector;
 
 const XTMP: i64 = 31; const XTMP2: i64 = 30;
-const BASE: i64 = LIMIT; // of the program's memory
+const BASE: i64 = FULL; // of the program's memory
 const HOST_BASE: i64 = 1 << 45; // of the runtime's own memory
 const USER_BASE: i64 = HOST_BASE + (1 << 42); // of a host module's memory
 const MEMORY_SIZE: i64 = -8; // in pages, below the memory
 const SHARING: i64 = -16; // not 0 once processes share parts of the memory
-const GLOBALS: i64 = -24; // the first one, the next below it
+const BOUND: i64 = -16; // the same in a library: the limit of the memory
+const HOST_SP: i64 = -40; const FLOOR: i64 = -48; const GROWS: i64 = -56; const ARGS: i64 = -112; // see library.goose
+var first_global: i64 = -24; // the next below it
 const RT: i64 = 0x40000000; // functions of the runtime instead of the module
 const RT_GROW: i64 = 0; const RT_COPY: i64 = 1; const RT_FILL: i64 = 2; const RT_TABLE: i64 = 3; const RT_INIT: i64 = 4;
+const RT_COPY_RAW: i64 = 5; const RT_FILL_RAW: i64 = 6; // of places that are known to be right
 
 // Conditions
 const B: i64 = 2; const AE: i64 = 3; const Z: i64 = 4; const NZ: i64 = 5; const BE: i64 = 6; const A: i64 = 7;
@@ -35,7 +38,6 @@ var order: u32[>..] = [];
 var oob: u32[>..] = [];
 var thrown: u32[>..] = []; // jumps behind calls, for exceptions that this function doesn't catch
 var segment_at: i64[>..] = []; // the addresses of the data segments for memory.init
-var bad_number: u32[>..] = [];
 var frame: i64 = 0; var pushes: i64 = 0;
 var position: i64 = 0;
 var next_copy: i64 = 1;
@@ -633,6 +635,7 @@ fn emit_store(v: i64, op: i64) {
     else if n == 2 { rm(0, 0x89 | P66, r); }
     else { rm(if n == 8 { 1 } else { 0 }, 0x89, r); }
 }
+fn lea_at(r: i64) -> i64 { head(1, 0x8d, r, 0, 0); e((((r & 7) << 3) | 5) as! u64, 1); e(0, 4); return at; }
 fn emit_block_move(v: i64, op: i64) {
     let d: i64 = ins[v].a; let s: i64 = ins[v].b; let n: i64 = ins[v].c;
     if op != INIT && is_const(n) && ins[n].imm > 0 && ins[n].imm <= 64 && (op == COPY || is_const(s)) {
@@ -670,12 +673,17 @@ fn emit_block_move(v: i64, op: i64) {
     if op == INIT {
         // The end of the source has to be in the segment.
         alu(0, RAX, RCX);
-        m_at(R15, GLOBALS - cell(segment_cell + ins[v].imm) * 8); rm(1, 0x3b, RAX);
+        m_at(ctx, first_global - cell(segment_cell + ins[v].imm) * 8); rm(1, 0x3b, RAX);
         e(0x870f, 2); oob.push(at as! u32); e(0, 4);
         alu(5, RAX, RCX);
-        alu_ri(1, 0, RAX, segment_at[ins[v].imm]);
+        // From here to the segment.
+        let from = lea_at(RCX);
+        patch32(from - 4, segment_at[ins[v].imm] - from);
+        alu(0, RAX, RCX);
+        into(RCX, n);
     }
-    call_to(RT + (if op == COPY { RT_COPY } else if op == INIT { RT_INIT } else { RT_FILL }));
+    let raw = op != INIT && ins[v].imm != 0;
+    call_to(RT + (if op == COPY { if raw { RT_COPY_RAW } else { RT_COPY } } else if op == INIT { RT_INIT } else { if raw { RT_FILL_RAW } else { RT_FILL } }));
 }
 fn vrm2_broadcast() { // vbroadcastsd ymm15
     vex(2, 5, 0, 0x19, XTMP - 16, 0, 0, 0);
@@ -692,6 +700,8 @@ fn block_part(address: i64, offset: i64, part: i64, r: i64, write: bool) {
 
 // 32 bytes of each array at a time. RAX counts up to RCX.
 var fails: u32[>..] = [];
+// Compares with the limit of the memory.
+fn at_limit(r: i64) { if library { m_at(ctx, BOUND); rm(1, 0x3b, r); } else { rr(1, 0x3b, r, R15); } }
 fn fail_if(c: i64) { e((0x800f | (c << 8)) as! u64, 2); fails.push(at as! u32); e(0, 4); }
 // CRC-32 of blocks of 64 bytes by folding with carryless products, if the
 // table is the one of Ethernet and gzip. RAX is the counter and RCX its end.
@@ -787,9 +797,9 @@ fn emit_wide(v: i64) {
     }
     for k in w.limits {
         let y: i64 = args[limit_at + k];
-        if k == 0 { into(RCX, y); if !is_const(y) { rr(1, 0x3b, RCX, R15); fail_if(A); } continue; }
+        if k == 0 { into(RCX, y); if !is_const(y) { at_limit(RCX); fail_if(A); } continue; }
         let r = reg_of(y, RAX);
-        if !is_const(y) { rr(1, 0x3b, r, R15); fail_if(A); }
+        if !is_const(y) { at_limit(r); fail_if(A); }
         rr(1, 0x3b, RCX, r); rr(1, 0x47 | E0F, RCX, r);
     }
     // The end is a whole number of steps behind the start.
@@ -802,8 +812,8 @@ fn emit_wide(v: i64) {
     }
     for k in w.checks {
         let y: i64 = args[check_at + k]; let more: i64 = checks_of[w.args as i64 + k];
-        if more == 0 && is_reg(y) { rr(1, 0x3b, where(y), R15); }
-        else { into(RAX, y); if more != 0 { alu_ri(1, 0, RAX, more); } rr(1, 0x3b, RAX, R15); }
+        if more == 0 && is_reg(y) { at_limit(where(y)); }
+        else { into(RAX, y); if more != 0 { alu_ri(1, 0, RAX, more); } at_limit(RAX); }
         fail_if(A);
     }
     for k in w.pairs {
@@ -914,7 +924,13 @@ fn emit_call(v: i64) {
     }
 }
 
-fn trap_unless(c: i64) { let ok = short(c); e(0xcc, 1); land(ok); }
+// Traps because of a number that has no whole number of this size, or is none.
+// The byte behind the trap tells the handler which.
+fn no_number(x: i64, double: bool) {
+    vrr(1, if double { 1 } else { 0 }, 0, 0x2e, x - 16, 0, x - 16);
+    let none = short(PAR); e(0x0ecc, 2); land(none); e(0xcc, 1);
+}
+fn number_unless(c: i64, x: i64, double: bool) { let ok = short(c); no_number(x, double); land(ok); }
 fn fcode(double: bool) -> i64 { return if double { 3 } else { 2 }; }
 fn emit_truncate(v: i64, op: i64) {
     // 0xe0 to 0xe7 saturate, 0xa8 to 0xab and 0xae to 0xb1 trap.
@@ -949,7 +965,7 @@ fn emit_truncate(v: i64, op: i64) {
         } else {
             if unsigned { mov_rr(0, RCX, RAX); } else { rr(1, 0x63, RCX, RAX); }
             rr(1, 0x3b, RCX, RAX);
-            trap_unless(Z);
+            number_unless(Z, x, double);
         }
         mov_rr(0, d, RAX);
         done(v, d);
@@ -991,13 +1007,13 @@ fn emit_truncate(v: i64, op: i64) {
         let big = short(AE);
         vrr(1, pp, 1, 0x2c, RAX, 0, x - 16); // -0.5 gives 0
         rr(1, 0x85, RAX, RAX);
-        trap_unless(GE);
+        number_unless(GE, x, double);
         let end = short(-1);
         land(big);
         m_pool(two63); vrm(1, pp, 0, 0x5c, XTMP2 - 16, x - 16);
         vrr(1, pp, 1, 0x2c, RAX, 0, XTMP2 - 16);
         rr(1, 0x85, RAX, RAX);
-        trap_unless(GE);
+        number_unless(GE, x, double);
         rr(1, 0xba | E0F, 7, RAX); e(63, 1);
         land(end);
     } else {
@@ -1008,7 +1024,7 @@ fn emit_truncate(v: i64, op: i64) {
         let bad = short(NZ);
         let good = short(PAR ^ 1);
         land(bad);
-        e(0xcc, 1);
+        no_number(x, double);
         land(good); land(fine);
     }
     move_reg(d, RAX);
@@ -1140,25 +1156,35 @@ fn emit_value(v: i64) {
     else if op == HOST { let d = target(v); let x = reg_of(ins[v].a, RAX); m_idx(R15, x, 0, 0); rm(1, 0x8d, d); done(v, d); }
     else if op == CHECK {
         let r = reg_of(ins[v].a, RAX);
-        rr(1, 0x3b, r, R15);
+        if ins[v].b != 0 { rr(1, 0x3b, r, reg_of(ins[v].b, RCX)); } else { at_limit(r); }
         e(0x870f, 2); oob.push(at as! u32); e(0, 4);
     }
     else if op == CALL || op == CALLI { emit_call(v); }
+    else if op == TGET || op == TSET {
+        let x = reg_of(ins[v].a, RCX);
+        alu_ri(0, 7, x, ins[v].imm >> 32);
+        let ok = short(B); e(0x06cc, 2); land(ok);
+        mov_rr(0, RAX, x); rr(1, 0xf7, 3, RAX);
+        let r = if op == TGET { target(v) } else { reg_of(ins[v].b, RCX) };
+        m_idx(ctx, RAX, 3, first_global - (ins[v].imm & 0xffffffff) * 8);
+        rm(1, if op == TGET { 0x8b } else { 0x89 }, r);
+        if op == TGET { done(v, r); }
+    }
     else if op == GGET {
         let d = target(v);
-        m_at(R15, GLOBALS - ins[v].imm * 8);
+        m_at(ctx, first_global - ins[v].imm * 8);
         if d >= 16 { vrm(1, 3, 0, 0x10, d - 16, 0); } else { rm(1, 0x8b, d); }
         done(v, d);
     }
     else if op == GSET {
         let x: i64 = ins[v].a;
-        let to = GLOBALS - ins[v].imm * 8;
-        if is_const(x) && fits32(ins[x].imm) { m_at(R15, to); rm(1, 0xc7, 0); e32(ins[x].imm); return; }
+        let to = first_global - ins[v].imm * 8;
+        if is_const(x) && fits32(ins[x].imm) { m_at(ctx, to); rm(1, 0xc7, 0); e32(ins[x].imm); return; }
         let r = reg_of(x, if is_float(x) { XTMP } else { RAX });
-        m_at(R15, to);
+        m_at(ctx, to);
         if r >= 16 { vrm(1, 3, 0, 0x11, r - 16, 0); } else { rm(1, 0x89, r); }
     }
-    else if op == MEMSIZE { let d = target(v); m_at(R15, MEMORY_SIZE); rm(1, 0x8b, d); done(v, d); }
+    else if op == MEMSIZE { let d = target(v); m_at(ctx, MEMORY_SIZE); rm(1, 0x8b, d); done(v, d); }
     else if op == MEMGROW { into(RAX, ins[v].a); call_to(RT + RT_GROW); done(v, RAX); }
     else if op == SELECT { emit_select(v); }
     else if op == COPY || op == FILL || op == INIT { emit_block_move(v, op); }
@@ -1411,7 +1437,15 @@ fn prologue(from: i64) {
     early = false; pushes = 0;
     for r in [3, 5, 12, 13, 14] { if ((used_regs >> r) & 1) != 0 { push_r(r); pushes += 1; } }
     frame = (out_words + slots.len) * 8;
-    if frame > 4096 {
+    // A library runs on a stack of its own, which has no guard. A signal or a
+    // small function without calls fits into what is left of it.
+    if library && (frame > 4096 || out_words > 0 || call_sum[call_sum.len - 1] > 0) {
+        var r = RSP;
+        if frame > 4096 { m_at(RSP, 0 - frame); rm(1, 0x8d, RAX); r = RAX; }
+        m_at(ctx, FLOOR); rm(1, 0x3b, r);
+        let ok = short(A); e(0x16cc, 2); land(ok);
+    }
+    else if frame > 4096 {
         // Touch every page, so that a deep stack can't jump over the guard.
         for i in frame / 4096 { m_at(RSP, 0 - (i + 1) * 4096); rm(0, 0x38 | BYTE, RAX); }
     }
