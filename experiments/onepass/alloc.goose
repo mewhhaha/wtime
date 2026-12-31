@@ -353,8 +353,10 @@ fn place(v: i64) {
     let pos: i64 = start[v];
     let best = registers(is_float(v), pos, last[v]);
     // A register that saves a move.
-    let h: i64 = hint[v];
+    var h: i64 = hint[v];
     if h != NOWHERE {
+        // Through values that have no place yet.
+        for _ in 6 { if h < 0 || home[h] != NOWHERE || hint[h] == NOWHERE || hint[h] == v { break; } h = hint[h]; }
         let r: i64 = if h < 0 { -2 - h } else { home[h] };
         if r >= 0 && r < 32 && ((best >> r) & 1) != 0 && free_at(r, pos) { give(v, r); return; }
         if !is_float(v) && ins[v].op != PHI && ins[v].a != 0 {

@@ -653,13 +653,15 @@ fn emit_wide(v: i64) {
     for k in w.bases {
         let h = where(args[base_at + k]);
         base[k + 1] = h;
-        if h < 32 { continue; }
+        let raw = ((w.raws >> (k + 1)) & 1) != 0;
+        if h < 32 && !raw { continue; }
         var r: i64 = 2;
         while ((taken >> r) & 1) != 0 { r += 1; }
         taken |= 1 << r; borrowed |= 1 << r;
         n += 1;
         m_at(RSP, n * -8); rm(1, 0x89, r);
-        load_loc(r, h);
+        into(r, args[base_at + k]);
+        if raw { rr(1, 0x03, r, R15); }
         base[k + 1] = r;
     }
     for k in w.limits {

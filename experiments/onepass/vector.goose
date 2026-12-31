@@ -9,7 +9,7 @@ import ir;
 // What the instruction reads is in `args`: the start, limits, bases, checked
 // addresses and values that are the same for every element.
 struct Wide {
-    size: u8, crc: bool = false, limits: u8 = 0, bases: u8 = 0, checks: u8 = 0, splats: u8 = 0,
+    size: u8, crc: bool = false, limits: u8 = 0, bases: u8 = 0, checks: u8 = 0, splats: u8 = 0, raws: u8 = 0,
     args: u32 = 0, steps: u32 = 0, count: u32 = 0, apart: u32 = 0, pairs: u32 = 0,
 }
 // d = x op y. With `from` >= 0 y is memory: base number `from`, 0 is none.
@@ -28,6 +28,7 @@ var lane: u32[>..] = []; // the step that makes a value, plus 1
 var limits: u32[>..] = []; var bases: u32[>..] = []; var checks: u32[>..] = []; var check_more: i32[>..] = [];
 var splats: u32[>..] = []; var refs: Ref[>..] = [];
 var checks_of: i32[>..] = []; // what is added to each checked address, for all loops
+var raws: i64 = 0; // bases that are addresses in the program, not HOST values
 var counter: i64 = 0; var head: i64 = 0; var size: i64 = 0;
 
 fn list(a: u32[>..]&, v: i64) -> i64 {
@@ -51,23 +52,34 @@ fn limit_of(c: i64, goes_on: bool) -> i64 {
     if !goes_on && (k == 1 || k == 9 || k == 10) { return x.b; }
     return 0;
 }
-fn check(v: i64) -> bool {
+// v = base + counter * 2^scale + more, with a base from outside of the loop.
+fn parts(v: i64) -> i64, i64, i64 { // base, scale or -1, more
     var w = v; var more: i64 = 0;
     if ins[w].op == 0x7c && is_const(ins[w].b) { more = ins[ins[w].b].imm; w = ins[w].a; }
-    if ins[w].op != 0x7c || !fits32(more) { return false; }
+    if ins[w].op != 0x7c || !fits32(more) { return 0, -1, 0; }
     var b: i64 = ins[w].a; var i: i64 = ins[w].b;
     if !outside(b) { let t = b; b = i; i = t; }
     let s = scaled(i);
-    if !outside(b) || s < 0 || s > 3 { return false; }
+    return b, if outside(b) && s <= 3 { s } else { -1 }, more;
+}
+fn check(v: i64) -> bool {
+    let b, s, more = parts(v);
+    if s < 0 { return false; }
     for x, j in checks { if x == b && check_more[j] == more { return true; } }
     checks.push(b as! u32); check_more.push(more as! i32);
     return true;
 }
 fn memory(v: i64, store: bool) -> i64, i64 { // base number, offset
     let x = ins[v];
-    if x.c != counter || (1 << (x.imm >> 40)) != size || !outside(x.a) { return -1, 0; }
-    let base: i64 = if x.a == 0 { 0 } else { list(bases, x.a) + 1 };
-    let offset = sext32(x.imm);
+    var from: i64 = x.a; var scale = x.imm >> 40; var offset = sext32(x.imm); var raw = false;
+    if x.c == 0 {
+        let b, s, more = parts(x.a);
+        from = b; scale = s; offset += more; raw = true;
+        if s < 0 || !fits32(offset) { return -1, 0; }
+    } else if x.c != counter { return -1, 0; }
+    if (1 << scale) != size || !outside(from) { return -1, 0; }
+    let base: i64 = if from == 0 { 0 } else { list(bases, from) + 1 };
+    if raw { raws |= 1 << base; }
     for r in refs {
         if !r.store && !store { continue; }
         // A step must not write what another element of it reads or writes.
@@ -187,7 +199,7 @@ fn try_loop(l: i64) {
     }
     if !counts(counter) { return; }
     let first: i64 = phi_ops[ins[counter].imm];
-    limits.clear(); bases.clear(); checks.clear(); check_more.clear(); splats.clear(); refs.clear();
+    limits.clear(); bases.clear(); checks.clear(); check_more.clear(); splats.clear(); refs.clear(); raws = 0;
     let from = steps.len; let apart = pairs.len;
     size = 0;
     var b = head;
@@ -228,7 +240,8 @@ fn try_loop(l: i64) {
         if on == head { break; }
         b = on;
     }
-    if state == 0 && !finish(from) { steps.resize(from, Step { op: 0 }); pairs.resize(apart, Pair { store: 0, other: 0, distance: 0, both: false }); return; }
+    // There are twelve registers for what it reads.
+    if limits.len + bases.len * 2 + checks.len + splats.len > (if state != 0 { 9 } else { 11 }) || (state == 0 && !finish(from)) { steps.resize(from, Step { op: 0 }); pairs.resize(apart, Pair { store: 0, other: 0, distance: 0, both: false }); return; }
     if state != 0 {
         // The first step is where the bytes are, the second where the table is.
         let t: i64 = ins[table].a;
@@ -245,7 +258,7 @@ fn try_loop(l: i64) {
     let c_at = checks_of.len;
     for y in check_more { checks_of.push(y); }
     let made = mk(WIDE, I64, ins[first].bits, 0, start, args.len - start, wides.len, x.pre);
-    wides.push(Wide { size: size as! u8, crc: state != 0, limits: limits.len as! u8, bases: bases.len as! u8, checks: checks.len as! u8, splats: splats.len as! u8,
+    wides.push(Wide { size: size as! u8, crc: state != 0, limits: limits.len as! u8, bases: bases.len as! u8, checks: checks.len as! u8, splats: splats.len as! u8, raws: raws as! u8,
         args: c_at as! u32, steps: from as! u32, count: (steps.len - from) as! u32, apart: apart as! u32, pairs: (pairs.len - apart) as! u32 });
     link(made);
     phi_ops[ins[counter].imm] = made as! u32;
@@ -262,7 +275,7 @@ fn shifts(op: i64) -> bool { return op == V_SHL || op == V_SHR || op == V_SAR; }
 // Leaves out what no store needs, joins loads with their users, and gives the
 // steps registers.
 fn finish(from: i64) -> bool {
-    if limits.len > 8 || bases.len > 6 || checks.len > 8 || splats.len > 8 || steps.len - from > 200 { return false; }
+    if steps.len - from > 200 { return false; }
     var i = steps.len;
     while i > from {
         i -= 1;

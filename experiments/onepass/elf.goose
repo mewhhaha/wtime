@@ -81,7 +81,34 @@ fn in_memory(r: i64) {
 }
 fn block_end() { pop_r(RDX); pop_r(RSI); pop_r(RDI); e(0xc3, 1); }
 fn size_below(n: i64) -> i64 { alu_ri(1, 7, RCX, n); return short(B); }
+// Sizes from n to 2n by two parts that may overlap, for the sizes of most
+// blocks. An address that is outside of the memory faults by itself.
+fn part(n: i64, r: i64, write: bool) {
+    if n == 32 { wide(!write, r); } else if n == 16 { narrow(!write, r); }
+    else if n == 8 { if write { vrm(1, 1, 0, 0xd6, r, 0); } else { vrm(1, 2, 0, 0x7e, r, 0); } }
+    else { vrm(1, 1, 0, if write { 0x7e } else { 0x6e }, r, 0); }
+}
+fn small_blocks(copy: bool) {
+    ld(RCX, RSP, 24);
+    alu_ri(1, 7, RCX, 64);
+    e(0x870f, 2); e(0, 4);
+    let large = at;
+    if !copy { m_at(RSP, 16); vrm(1, 1, 0, 0x6e, 14, 0); vrr(2, 5, 0, 0x78, 14, 0, 14); }
+    for n in [32, 16, 8, 4] {
+        let less = size_below(n);
+        if copy {
+            ld(RAX, RSP, 16); alu(0, RAX, R15);
+            m_at(RAX, 0); part(n, 14, false); m_idx(RAX, RCX, 0, 0 - n); part(n, 15, false);
+        }
+        ld(RAX, RSP, 8); alu(0, RAX, R15);
+        m_at(RAX, 0); part(n, 14, true); m_idx(RAX, RCX, 0, 0 - n); part(n, if copy { 15 } else { 14 }, true);
+        e(0xc3, 1);
+        land(less);
+    }
+    patch32(large - 4, at - large);
+}
 fn copy_stub() {
+    small_blocks(true);
     block_start();
     ld(RSI, RSP, 40); in_memory(RSI);
     var small = size_below(32);
@@ -129,6 +156,7 @@ fn copy_stub() {
     block_end();
 }
 fn fill_stub() {
+    small_blocks(false);
     block_start();
     m_at(RSP, 40); rm(0, 0x1b6, RAX);
     mov_ri(RDX, 0x0101010101010101); rr(1, 0xaf | E0F, RAX, RDX);

@@ -478,10 +478,12 @@ struct Place { base: i64, index: i64, imm: i64, key: i64, offset: i64 }
 // Makes sure that the address is one that faults if it is outside of the memory.
 fn address(value: i64, offset: i64) -> Place {
     var v = value; var off = offset;
+    var unused: i64 = 0; // uses of v by sums that nothing needs
     while ins[v].op == 0x7c && is_const(ins[v].b) {
         let c = ins[ins[v].b].imm;
         if c < 0 || off + c >= 0x7fffff00 || !safe(ins[v].a) { break; }
         off += c;
+        unused = if uses[v] == unused { 1 } else { 0 };
         v = ins[v].a;
     }
     check_address(v);
@@ -492,10 +494,15 @@ fn address(value: i64, offset: i64) -> Place {
     }
     if is_const(v) { return Place { base: v, index: 0, imm: off, key: v, offset: off }; }
     // The address is right, so its parts can be anything.
-    if ins[v].op == 0x7c && is_const(ins[v].b) && fits32(off + ins[ins[v].b].imm) { off += ins[ins[v].b].imm; v = ins[v].a; }
+    if ins[v].op == 0x7c && is_const(ins[v].b) && fits32(off + ins[ins[v].b].imm) {
+        off += ins[ins[v].b].imm;
+        unused = if uses[v] == unused { 1 } else { 0 };
+        v = ins[v].a;
+    }
     var base = v; var index: i64 = 0; var scale: i64 = 0;
     let x = ins[v];
-    if x.op == 0x7c && !is_const(x.b) {
+    if uses[v] != unused {} // it is in a register, because of a check or for something else
+    else if x.op == 0x7c && !is_const(x.b) {
         // The part from outside of the loop is the base.
         let head: i64 = loops[cur_loop].header;
         if cur_loop != 0 && x.bb >= head {
