@@ -4130,6 +4130,67 @@ def run_library(so: Path, values) -> list[int]:
     return answers
 
 
+def check_stack_param_no_store_and_leaf_wide(aot: str, conf: str, tmp: Path) -> None:
+    """Stack parameters already live in caller slots (no redundant store-back) and cdylib leaf
+    functions with 6-7 scalar params use the 7-register wide ABI."""
+    # Make $leaf7 large enough (> INLINE_DEEP=70 insns) not to inline into $run.
+    mix = " ".join(
+        f"(local.set 0 (i32.xor (i32.add (local.get 0) (local.get {k})) (i32.const {k * 17 + 3})))"
+        for k in (1, 2, 3, 4, 5, 6) * 4
+    )
+    wat = f"""(module
+      (memory 1)
+      (func $touch (param i32) (result i32)
+        (i32.store (i32.const 0) (i32.add (i32.load (i32.const 0)) (local.get 0)))
+        (i32.load (i32.const 0)))
+      (func $leaf7 (param i32 i32 i32 i32 i32 i32 i32) (result i32)
+        {mix}
+        (i32.add (local.get 0) (i32.add (local.get 5) (local.get 6))))
+      (func $nonleaf9 (param i32 i32 i32 i32 i32 i32 i32 i32 i32) (result i32)
+        (local $i i32) (local $acc i32)
+        (loop $l
+          (local.set $acc (i32.add (local.get $acc)
+            (i32.add (call $touch (local.get 5)) (i32.add (local.get 6) (i32.add (local.get 7) (local.get 8))))))
+          (local.set $i (i32.add (local.get $i) (i32.const 1)))
+          (br_if $l (i32.lt_u (local.get $i) (local.get 0))))
+        (i32.add (local.get $acc) (i32.add (local.get 1) (i32.add (local.get 2) (i32.add (local.get 3) (local.get 4))))))
+      (func (export "run") (param $x i32) (result i32)
+        (i32.add
+          (call $leaf7 (local.get $x) (i32.const 2) (i32.const 3) (i32.const 5) (i32.const 7) (i32.const 11) (i32.const 13))
+          (call $nonleaf9 (i32.const 4) (local.get $x) (i32.const 2) (i32.const 3) (i32.const 5) (i32.const 7) (i32.const 11) (i32.const 13) (i32.const 17)))))"""
+    wasm = encode(conf, tmp, "stack-param-leaf-wide", wat)
+    for flags in (["--guard-pages", "--whole-program"], ["--guard-pages"]):
+        so = tmp / f"stack-param-leaf-wide-{len(flags)}.so"
+        run([aot, str(wasm), "--backend", "x64", "--cdylib", *flags, "--function-map", "-o", str(so)])
+        expected = []
+        for x in (0, 1, 9, 42):
+            a = x
+            vals = [x, 2, 3, 5, 7, 11, 13]
+            for k in (1, 2, 3, 4, 5, 6) * 4:
+                a = ((a + vals[k]) ^ (k * 17 + 3)) & 0xFFFFFFFF
+            leaf_res = (a + 11 + 13) & 0xFFFFFFFF
+            # Each run_library call uses the same instance so memory[0] accumulates across calls!
+            expected.append(leaf_res)
+        # Recompute with persistent memory[0] across the 4 calls in run_library
+        mem0 = 0
+        want = []
+        for idx, x in enumerate((0, 1, 9, 42)):
+            acc = 0
+            for _ in range(4):
+                mem0 = (mem0 + 7) & 0xFFFFFFFF
+                acc = (acc + mem0 + 11 + 13 + 17) & 0xFFFFFFFF
+            nonleaf_res = (acc + x + 2 + 3 + 5) & 0xFFFFFFFF
+            want.append((expected[idx] + nonleaf_res) & 0xFFFFFFFF)
+        assert run_library(so, (0, 1, 9, 42)) == want, (flags, want)
+        if "--whole-program" in flags:
+            # Verify $leaf7 (func index 1) uses wide register args (zero stack-param loads from %rsp).
+            mp = sorted((int(p[0], 16), int(p[1])) for line in Path(f"{so}.map").read_text().splitlines() for p in [line.split()] if len(p) == 2)
+            by_fi = {fi: (off, mp[i + 1][0] if i + 1 < len(mp) else off + 0x200) for i, (off, fi) in enumerate(mp)}
+            s, e = by_fi[1]
+            asm = run(["objdump", "-d", f"--start-address={hex(s)}", f"--stop-address={hex(e)}", str(so)]).stdout
+            assert "(%rsp)" not in asm, f"$leaf7 should take all 7 args in registers:\n{asm}"
+
+
 def main() -> int:
     build_dir = ROOT / "build"
     if len(sys.argv) > 1:
@@ -4156,6 +4217,7 @@ def main() -> int:
         check_many_locals(aot, conf, tmp)
         check_sums_of_results(aot, conf, tmp)
         check_stack_params(aot, conf, tmp)
+        check_stack_param_no_store_and_leaf_wide(aot, conf, tmp)
         check_vector_args(aot, conf, tmp)
         check_float_select(aot, conf, tmp)
         check_loop_pins(aot, conf, tmp)

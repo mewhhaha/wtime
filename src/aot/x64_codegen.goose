@@ -4957,7 +4957,7 @@ fn compile_x64_emit_opt_bodies(
         leave.resize(m.bodies.len, false);
         if !x64_optimize && x64_count_path.len == 0 { for bi in m.bodies.len { if !skip[bi] { x64_leave_loops(a, m, bi, canon, leave); } } }
         if program && !x64_optimize { ssa_leave_cold(m, leave); }
-        if (ssa_wide_abi || ssa_six_abi) && !library {
+        if ssa_wide_abi || ssa_six_abi {
             var refd = x64_referenced(m, func_lbls.len);
             if use_icf {
                 for bi in 0..m.bodies.len {
@@ -4975,6 +4975,18 @@ fn compile_x64_emit_opt_bodies(
                 let ty = m.subtypes[m.functions[bi]];
                 if !ssa_signature(m, ty, sig_lim) { continue; }
                 if vs_fast_scalar_params(m, ty) > 5 {
+                    if library {
+                        let b = m.bodies[bi];
+                        var leaf = true;
+                        for ip in b.insns_start..b.insns_start + b.insns_len {
+                            let op = m.insns[ip].opcode;
+                            if op == 0x10 || op == 0x11 || op == 0x12 || op == 0x13 || op == 0x14 || op == 0x15 || op == 0x40 || op == 0xFC0A || op == 0xFC0B {
+                                leaf = false;
+                                break;
+                            }
+                        }
+                        if !leaf { continue; }
+                    }
                     ssa_wide_args[f] = true;
                     fast_lbls[f] = -1;
                 }
