@@ -47,10 +47,12 @@ fn skip_immediate(op: i64) {
     else if op == 0x1c { p += 2; }
     else if op == 0x43 { p += 4; }
     else if op == 0x44 { p += 8; }
-    else if op == 0xfc { let k = u(); p += if k == 10 { 2 } else if k == 11 { 1 } else { 0 }; }
+    else if op == 0x08 || op == 0x13 { skip_leb(); if op == 0x13 { skip_leb(); } }
+    else if op == 0x1f { skip_leb(); for _ in u() { if byte() == 0 { skip_leb(); } skip_leb(); } }
+    else if op == 0xfc { let k = u(); if k == 8 || k == 9 { skip_leb(); } p += if k == 10 { 2 } else if k == 8 || k == 11 { 1 } else { 0 }; }
     else if op == 0xfd {
         let k = u();
-        if k == 0 || k == 11 { skip_leb(); skip_leb(); } else if k == 12 { p += 16; } else if k == 29 || k == 30 { p += 1; }
+        if k == 0 || k == 11 { skip_leb(); skip_leb(); } else if k == 12 { p += 16; } else if k >= 21 && k <= 34 { p += 1; }
     }
 }
 
@@ -145,11 +147,24 @@ fn check_call(ty: i64, last: bool) {
 fn check_misc() {
     let op = u();
     if op <= 7 { take(if (op & 2) == 0 { F32 } else { F64 }); give(if op < 4 { I32 } else { I64 }); return; }
-    if op != 10 && op != 11 { fail("unsupported instruction 0xfc", op); }
+    if op == 8 || op == 9 {
+        if !needs_count || u() >= passive.len { bad("there is no such data segment at"); }
+        if op == 9 { return; }
+    }
+    else if op != 10 && op != 11 { fail("unsupported instruction 0xfc", op); }
     let a = address();
     zero();
     if op == 10 { zero(); }
-    take(a); take(if op == 10 { a } else { I32 }); take(a);
+    take(if op == 8 { I32 } else { a }); take(if op == 10 { a } else { I32 }); take(a);
+}
+// Instructions that work on each half of a v128 alone: the opcode for AVX2, its
+// prefix above it, then its map.
+fn lanes(op: i64) -> i64 {
+    if op == 55 { return 0x10176; }                   // i32x4.eq
+    if op == 58 || op == 62 { return 0x2013b; }        // i32x4.lt_u and le_u, from the minimum
+    if op == 174 { return 0x101fe; }                  // i32x4.add
+    if op == 177 { return 0x101fa; }                  // i32x4.sub
+    return 0;
 }
 fn check_vector() {
     let op = u();
@@ -164,8 +179,12 @@ fn check_vector() {
         give(if op == 29 { I64 } else { V128 });
     }
     else if op == 78 || op == 80 || op == 81 { take(V128); take(V128); give(V128); }
+    else if op == 17 { take(I32); give(V128); }
+    else if op == 83 { take(V128); give(I32); }
+    else if lanes(op) != 0 { take(V128); take(V128); give(V128); }
     else { fail("unsupported vector instruction", op); }
 }
+fn tag() -> FType { let t = u(); if t >= tags.len { bad("there is no such tag at"); } return types[tags[t].ty]; }
 fn local(x: i64) -> i64 { if x >= local_ty.len { bad("there is no such local at"); } return local_ty[x]; }
 
 fn touch(v: i64, how: i64) {
@@ -271,6 +290,28 @@ fn scan(t: FType, end: i64) {
             if !has_table { bad("there is no table at"); }
             zero();
             take(I32); check_call(ty, false); flag(3);
+        }
+        else if op == 0x13 {
+            let ty = u();
+            if ty >= types.len { bad("there is no such type at"); }
+            if !has_table { bad("there is no table at"); }
+            zero();
+            take(I32); check_call(ty, true); flag(3);
+        }
+        else if op == 0x08 {
+            let t = tag();
+            take_all(t.params, t.np); unreachable();
+        }
+        else if op == 0x1f {
+            open_label(op);
+            // Where an exception goes. Those labels are outside of this one.
+            for _ in u() {
+                let kind = byte();
+                if kind != 0 && kind != 2 { fail("unsupported catch at", p); }
+                let t = if kind == 0 { tag() } else { FType { params: 0, np: 0, results: 0, nr: 0 } };
+                let r, n = label_types(u() + 1);
+                if tys[t.params..t.params + t.np] != tys[r..r + n] { bad("a label takes other values than an exception carries at"); }
+            }
         }
         else if op == 0x0f { let r = labels[0]; take_all(r.results, r.nr); unreachable(); }
         else if op == 0x0e { check_table(); }

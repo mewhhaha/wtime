@@ -12,9 +12,13 @@ const WIDE: i64 = 16; // several steps of the loop behind it, see vector.goose
 const SECOND: i64 = 17; // the second result of the instruction before
 const BSWAP: i64 = 18;
 const LOW: i64 = 19; // the lowest b bits of a
+const THREW: i64 = 20; // whether the call before threw an exception
+const INIT: i64 = 21; // COPY from data segment number imm
+const LANES: i64 = 22; // an instruction for vectors, on 64 bits. imm is its code
+const TAIL: i64 = 1; // in the bits of a call that ends its function
 const SELECT: i64 = 0x1b; const CONST: i64 = 0x41;
 
-const JMP: i64 = 1; const BR: i64 = 2; const SWITCH: i64 = 3; const RET: i64 = 4; const TRAP: i64 = 5;
+const JMP: i64 = 1; const BR: i64 = 2; const SWITCH: i64 = 3; const RET: i64 = 4; const TRAP: i64 = 5; const UNWIND: i64 = 6; // the last two end the function without a result
 
 // Addresses below 2^SAFE_BITS need no check: they are in memory or fault.
 const SAFE_BITS: i64 = 43;
@@ -24,7 +28,9 @@ struct Block {
     first: u32 = 0, last: u32 = 0, phis: u32 = 0, last_phi: u32 = 0,
     term: u8 = 0, cold: bool = false, cond: u32 = 0, e0: u32 = 0, e1: u32 = 0,
     idom: u32 = 0, far: u32 = 0, depth: u32 = 0, loop_id: u32 = 0, preds: u32 = 0, edges: u32 = 0,
+    via: u32 = 0, // edges to take before the last one, see refine.goose
 }
+struct Via { edge: u32, rest: u32 }
 struct Edge { from: u32, to: u32 = 0, idx: u32 = 0, next: u32 = 0, time: u32, args: u32, mask: u32, seq: u32 }
 struct Loop {
     header: u32, pre: u32, parent: u32, last: u32 = 0, depth: u32, edges: u32 = 0, tail: u32 = 0,
@@ -35,6 +41,7 @@ var ins: Ins[>..] = [];
 var uses: u32[>..] = [];
 var blocks: Block[>..] = [];
 var edges: Edge[>..] = [];
+var vias: Via[>..] = [];
 var loops: Loop[>..] = [];
 var phi_ops: u32[>..] = [];
 var args: u32[>..] = [];
@@ -129,3 +136,5 @@ fn gvn_find(op: i64, ty: i64, bits: i64, a: i64, b: i64, c: i64, imm: i64) -> i6
 }
 
 fn sext32(v: i64) -> i64 { return (v << 32) >> 32; }
+// Blocks that no path takes any more.
+fn gone(b: i64) -> bool { return b > 0 && blocks[b].preds == 0; }

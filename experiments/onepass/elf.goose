@@ -19,7 +19,7 @@ const SHARED: i64 = 1024;
 struct Segment { address: i64, start: i64, len: i64, size: i64, flags: i64 }
 var segments: Segment[>..] = [];
 var fn_at: u32[FN_CAP] = [0; FN_CAP]; // where a function is in the file
-var rt_at: i64[4] = [0; 4];
+var rt_at: i64[5] = [0; 5];
 let RUNTIME = embed_file("host.bin");
 
 fn back(c: i64, to: i64) {
@@ -100,7 +100,7 @@ fn two_parts(n: i64, copy: bool) {
 // The source or byte is in RAX, the size in RCX and the destination just below
 // the return address. No register but those changes. Up to 64 bytes, an address
 // that is outside of the memory faults by itself.
-fn block_stub(copy: bool) {
+fn block_stub(copy: bool, inside: bool = true) {
     if !copy { rr(0, 0x1b6, RAX, RAX); vrr(1, 1, 0, 0x6e, 14, 0, RAX); vrr(2, 5, 0, 0x78, 14, 0, 14); }
     alu_ri(1, 7, RCX, 16);
     let more = far(A);
@@ -121,14 +121,14 @@ fn block_stub(copy: bool) {
     vrr(1, 1, 1, 0x7e, 15, 0, RDI);
     mov_rr(1, RSI, RAX);
     alu(5, RDI, R15); in_memory(RDI);
-    if copy { alu(5, RSI, R15); in_memory(RSI); }
+    if copy && inside { alu(5, RSI, R15); in_memory(RSI); }
     rr(1, 0x85, RCX, RCX);
     let some = short(NZ);
     block_end();
     land(some);
 }
-fn copy_stub() {
-    block_stub(true);
+fn copy_stub(inside: bool) {
+    block_stub(true, inside);
     mov_rr(1, RAX, RDI); alu(5, RAX, RSI); alu(7, RAX, RCX);
     let backward = short(B);
     alu_ri(1, 7, RCX, 2048);
@@ -215,11 +215,16 @@ fn table_stub() {
     for _ in table { e32(0); e32(-1); }
 }
 fn stubs() {
-    for i in 4 {
+    for d in passive {
+        segment_at.push(CODE_BASE + at);
+        copy_from(out[at..at + d.len], src[d.start..d.start + d.len]);
+        at += d.len;
+    }
+    for i in if passive.len > 0 { 5 } else { 4 } {
         while (at & 15) != 0 { e(0xcc, 1); }
         rt_at[i] = at;
-        if i == RT_GROW { grow_stub(); } else if i == RT_COPY { copy_stub(); }
-        else if i == RT_FILL { fill_stub(); } else { table_stub(); }
+        if i == RT_GROW { grow_stub(); } else if i == RT_COPY { copy_stub(true); }
+        else if i == RT_FILL { fill_stub(); } else if i == RT_INIT { copy_stub(false); } else { table_stub(); }
     }
 }
 
@@ -320,6 +325,7 @@ fn find_entry(b: const u8[:], name: const u8[:]) -> i64 {
 fn full_name(m: Import) -> u8[>..] {
     var s: u8[>..] = [];
     s.append(src[m.mod..m.mod + m.mod_len]);
+    if mem64 && s == "wasi_snapshot_preview1" { fail("WASI is for memories of 32 bits"); }
     s.push('_');
     s.append(src[m.name..m.name + m.name_len]);
     return s;
@@ -411,6 +417,7 @@ fn import_stubs(own: bool) {
         e(0xc3, 1);
     }
 }
+fn uncaught() { if throws() { let ok = short(AE); e(0x0b0f, 2); land(ok); } }
 fn start_stub(trust: bool) -> i64 {
     // The signal handler gets its arguments from Linux.
     let handler = at;
@@ -434,9 +441,9 @@ fn start_stub(trust: bool) -> i64 {
     mov_ri(R10, if trust { 1 } else { 0 });
     call_at(entry("begin"));
     mov_ri(R15, BASE);
-    if start_fn >= 0 { call_to(start_fn); }
+    if start_fn >= 0 { call_to(start_fn); uncaught(); }
     let main = find_export("_start", 0);
-    if main >= 0 && main != start_fn { call_to(main); }
+    if main >= 0 && main != start_fn { call_to(main); uncaught(); }
     mov_ri(R15, HOST_BASE);
     mov_ri(RDI, 0);
     call_at(entry("goose_exit"));
@@ -450,10 +457,11 @@ fn file_place(address: i64) -> i64 {
 }
 // The globals and the filled parts of the memory.
 fn image(base: i64) {
-    let below = 16 + globals.len * 8;
+    let below = 16 + (globals.len + cells.len) * 8;
     var from = base - below;
     at = file_place(from);
     segments.push(Segment { address: from, start: at, len: below, size: below, flags: 6 });
+    for i in cells.len { e(cells[cells.len - 1 - i] as! u64, 8); }
     for i in globals.len {
         let g = globals[globals.len - 1 - i];
         e(g.value as! u64, 8);

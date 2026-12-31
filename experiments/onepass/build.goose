@@ -14,6 +14,11 @@ struct Frame {
 const F_BLOCK: i64 = 0; const F_LOOP: i64 = 1; const F_IF: i64 = 2; const F_ELSE: i64 = 3;
 const F_IF_TRUE: i64 = 4; // the condition is known: only one part exists
 const F_IF_FALSE: i64 = 5;
+const F_TRY: i64 = 6;
+// A try_table around the code here: its catches in the source, and the edges of
+// what is thrown in it, up to now.
+struct Try { frame: i64, catches: i64, edges: u32 = 0, tail: u32 = 0, count: u32 = 0 }
+var tries: Try[>..] = [];
 
 struct Lazy { bb: u32, variable: u32, start: u32, done: u32, lo: i64, hi: i64 }
 struct Pend { phi: u32, variable: i32, start: u32, next: u32 }
@@ -172,11 +177,14 @@ fn label_edge(f: i64, from: i64) -> i64 {
         l.tail = id as! u32;
         return id;
     }
-    edges[id].idx = x.count;
-    x.count += 1;
-    if x.tail == 0 { x.edges = id as! u32; } else { edges[x.tail].next = id as! u32; }
-    x.tail = id as! u32;
+    add_edge(id, x.edges, x.tail, x.count);
     return id;
+}
+fn add_edge(id: i64, first: u32&, tail: u32&, count: u32&) {
+    edges[id].idx = count;
+    count += 1;
+    if tail == 0 { first = id as! u32; } else { edges[tail].next = id as! u32; }
+    tail = id as! u32;
 }
 fn end_block(term: i64, condition: i64, e0: i64, e1: i64) {
     var cond = condition;
@@ -458,7 +466,71 @@ fn flat_count(from: i64, n: i64) -> i64 {
     for i in n { if tys[from + i] == V128 { k += 1; } }
     return k;
 }
-fn call(func: i64, ty: i64) {
+fn get_cell(k: i64, ty: i64) -> i64 { return effect(GGET, ty, if ty == I32 { 32 } else { 64 }, 0, 0, 0, cell(k)); }
+fn thrown_edge() -> i64 {
+    let id = new_edge(cur);
+    let t .= tries[tries.len - 1];
+    add_edge(id, t.edges, t.tail, t.count);
+    return id;
+}
+// An exception goes to the next try_table around here, or out of the function.
+fn raise() {
+    if tries.len > 0 { end_block(JMP, 0, thrown_edge(), 0); } else { end_block(UNWIND, 0, 0, 0); blocks[cur].cold = true; }
+    alive = false;
+}
+fn throw(k: i64) {
+    let x = types[tags[k].ty];
+    for i in x.np { let _ = effect(GSET, 0, 0, st[st.len - x.np + i], 0, 0, cell(tags[k].cell + i)); }
+    let _ = effect(GSET, 0, 0, iconst(I32, k), 0, 0, cell(0));
+    raise();
+}
+// Behind the code of a try_table: finds which of its labels an exception goes to.
+fn catches(at: i64) {
+    let was = p;
+    p = at;
+    for _ in u() {
+        let all = byte() != 0;
+        let k = if all { 0 } else { u() };
+        let label = u() + 1;
+        if !alive { break; }
+        if !all && tags.len > 1 {
+            let c = compare(1, false, get_cell(0, I32), iconst(I32, k));
+            let from = cur;
+            let b = new_block(from);
+            let taken = edge_to(from, b);
+            carry(k); branch(label);
+            let next = new_block(from);
+            let go = edge_to(from, next);
+            cur = from;
+            end_block(BR, c, taken, go);
+            cur = next; alive = true;
+            continue;
+        }
+        if !all { carry(k); }
+        branch(label);
+    }
+    if alive { raise(); }
+    p = was;
+}
+fn carry(k: i64) {
+    let x = types[tags[k].ty];
+    for i in x.np { push(get_cell(tags[k].cell + i, tys[x.params + i])); }
+}
+// A call that is the last thing its function does. The function called takes
+// its place, if all arguments fit into registers.
+fn tail_call(func: i64, ty: i64) {
+    let t = types[ty];
+    var ints: i64 = 0; var floats: i64 = 0;
+    for i in t.np { let x = tys[t.params + i]; if type_float(x) { floats += 1; } else { ints += if x == V128 { 2 } else { 1 }; } }
+    if ints > 7 || floats > 8 || (func >= 0 && func < imports.len) {
+        call(func, ty, false); ret(); return;
+    }
+    let id = call_of(func, ty);
+    ins[id].ty = 0; ins[id].bits = TAIL as! u8;
+    end_block(RET, 0, 0, 0);
+    alive = false;
+}
+fn call_of(func: i64, ty: i64) -> i64 {
     let t = types[ty];
     let target = if func < 0 { pop() } else { 0 };
     let start = args.len;
@@ -474,7 +546,12 @@ fn call(func: i64, ty: i64) {
         target, start, n, if func < 0 { ty } else { func }, cur);
     if func < 0 { use(target); }
     link(id);
-    if single { push(id); }
+    return id;
+}
+fn call(func: i64, ty: i64, caught: bool) {
+    let id = call_of(func, ty);
+    let t = types[ty];
+    if ins[id].ty != 0 { push(id); }
     else {
         var k: i64 = 0;
         for i in t.nr {
@@ -487,6 +564,16 @@ fn call(func: i64, ty: i64) {
     cache_mask = 0;
     for g, i in globals { if g.mutable && dval[latest[nlocals + i]] != 0 { set_var(nlocals + i, 0); } }
     if dval[latest[nvars - 1]] != 0 { set_var(nvars - 1, 0); }
+    if caught && tries.len > 0 && !(func >= 0 && func < imports.len) {
+        let c = effect(THREW, I32, 1, 0, 0, 0, 0);
+        let from = cur;
+        let thrown = thrown_edge();
+        let next = new_block(from);
+        let go = edge_to(from, next);
+        cur = from;
+        end_block(BR, c, thrown, go);
+        cur = next;
+    }
 }
 fn ret() {
     let nr = frames[0].nr;
@@ -675,6 +762,20 @@ fn end_frame() {
         }
         return;
     }
+    if kind == F_TRY {
+        if alive { end_block(JMP, 0, label_edge(fi, cur), 0); }
+        let t = tries.pop();
+        let x .= frames[fi];
+        let first = x.edges; let count = x.count; let nr = x.nr;
+        x.edges = t.edges; x.count = t.count; x.nr = 0;
+        join(fi);
+        catches(t.catches);
+        let y .= frames[fi];
+        y.edges = first; y.count = count; y.nr = nr;
+        join(fi);
+        pop_frame();
+        return;
+    }
     if kind == F_IF {
         if alive { end_block(JMP, 0, label_edge(fi, cur), 0); }
         // Without `else` the values that came in go on.
@@ -705,7 +806,7 @@ fn skip_dead() {
     var depth: i64 = 0;
     while true {
         let op = byte();
-        if op == 0x02 || op == 0x04 { depth += 1; }
+        if op == 0x02 || op == 0x04 || op == 0x1f { depth += 1; }
         else if op == 0x03 { depth += 1; loop_no += 1; }
         else if op == 0x0b { if depth == 0 { p -= 1; return; } depth -= 1; }
         else if op == 0x05 && depth == 0 { p -= 1; return; }
@@ -725,6 +826,12 @@ fn add_local(ty: i64) {
     local_var.push(var_ty.len as! u32); local_ty.push(ty as! u8);
     if ty == V128 { var_ty.push(I64 as! u8); var_ty.push(I64 as! u8); } else { var_ty.push(ty as! u8); }
 }
+recursive fn lane_op(op: i64, a: i64, b: i64) -> i64 {
+    if op == 58 { return arith(12, true, lane_op(62, b, a), iconst(I64, -1)); }
+    let r = gvn_find(LANES, I64, 64, a, b, 0, lanes(op));
+    // a <= b if a is the smaller one
+    return if op == 62 { gvn_find(LANES, I64, 64, r, a, 0, lanes(55)) } else { r };
+}
 fn vector() {
     let op = u();
     if op == 0 { skip_leb(); let off = u64_leb(); let a = pop(); let lo = load(0x29, a, off); let hi = load(0x29, a, off + 8); push(pair(lo, hi)); }
@@ -737,6 +844,12 @@ fn vector() {
     else if op == 18 { let a = pop(); push(pair(a, a)); }
     else if op == 29 { let lane = byte(); let v = pop(); push(if lane == 0 { ins[v].a } else { ins[v].b }); }
     else if op == 30 { let lane = byte(); let x = pop(); let v = pop(); push(if lane == 0 { pair(x, ins[v].b) } else { pair(ins[v].a, x) }); }
+    else if op == 17 { let x = pop(); let y = convert(0xad, x); let z = arith(11, true, y, arith(13, true, y, iconst(I64, 32))); push(pair(z, z)); }
+    else if op == 83 { let v = pop(); push(compare(2, true, arith(11, true, ins[v].a, ins[v].b), 0)); }
+    else if lanes(op) != 0 {
+        let b = pop(); let a = pop();
+        push(pair(lane_op(op, ins[a].a, ins[b].a), lane_op(op, ins[a].b, ins[b].b)));
+    }
     else if op == 78 || op == 80 || op == 81 {
         let b = pop(); let a = pop();
         let k: i64 = if op == 78 { 10 } else if op == 80 { 11 } else { 12 };
@@ -751,14 +864,16 @@ fn misc() {
         push(gvn_find(0xe0 + op, if op < 4 { I32 } else { I64 }, if op < 4 { 32 } else { 64 }, a, 0, 0, 0));
         return;
     }
-    if op == 10 || op == 11 {
+    if op == 9 { let _ = effect(GSET, 0, 0, iconst(I32, 0), 0, 0, cell(segment_cell + u())); return; }
+    if op == 8 || op == 10 || op == 11 {
+        let segment = if op == 8 { u() } else { 0 };
         skip_leb();
         if op == 10 { skip_leb(); }
         let n = pop(); let s = pop(); let d = pop();
         check_address(d);
         if op == 10 { check_address(s); }
         check_address(n);
-        let _ = effect(if op == 10 { COPY } else { FILL }, 0, 0, d, s, n, 0);
+        let _ = effect(if op == 8 { INIT } else if op == 10 { COPY } else { FILL }, 0, 0, d, s, n, segment);
         cache_mask = 0;
         return;
     }
@@ -773,7 +888,7 @@ fn build(func: i64) {
     fact_block.clear(); fact_true.clear(); fact_of.clear(); facts.clear(); facts.push(Fact { bb: 0, next: 0, lo: 0, hi: 0 });
     st.clear(); local_var.clear(); local_ty.clear(); var_ty.clear();
     latest.clear(); dval.clear(); back_to.clear(); lazies.clear(); pends.clear();
-    gvn_gen += 1; cur = 0; cur_loop = 0; loop_no = 0; frame_ids = 0; cache_mask = 0; cache_seq = 0; cache_next = 0;
+    gvn_gen += 1; cur = 0; cur_loop = 0; tries.clear(); loop_no = 0; frame_ids = 0; cache_mask = 0; cache_seq = 0; cache_next = 0;
     let _ = mk(0, 0, 0, 0, 0, 0, 0, 0);
     doms.push(0);
     blocks.push(Block {}); // the entry holds the parameters
@@ -843,9 +958,16 @@ fn build(func: i64) {
         else if op == 0x0d { branch_if(u()); }
         else if op == 0x0e { branch_table(); }
         else if op == 0x0f { ret(); }
-        else if op == 0x10 { let f = u(); call(f, funcs[f]); }
-        else if op == 0x11 { let ty = u(); skip_leb(); call(-1, ty); }
-        else if op == 0x12 { let f = u(); call(f, funcs[f]); ret(); }
+        else if op == 0x10 { let f = u(); call(f, funcs[f], true); }
+        else if op == 0x11 { let ty = u(); skip_leb(); call(-1, ty, true); }
+        else if op == 0x12 { let f = u(); tail_call(f, funcs[f]); }
+        else if op == 0x13 { let ty = u(); skip_leb(); tail_call(-1, ty); }
+        else if op == 0x08 { throw(u()); }
+        else if op == 0x1f {
+            let f = push_frame(F_TRY); frames[f].height = (st.len - frames[f].np) as! u32;
+            tries.push(Try { frame: f, catches: p });
+            for _ in u() { if byte() == 0 { skip_leb(); } skip_leb(); }
+        }
         else if op == 0x23 {
             let g = u();
             let v = nlocals + g;

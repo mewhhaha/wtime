@@ -156,6 +156,49 @@ export fn own_abort(ptr: i64, n: i64, line: i64) {
     show(2, "\n");
     quit(1);
 }
+// WASI, for programs with a memory of 32 bits. The results are its error numbers.
+fn u32_at(ptr: i64) -> i64 { return (get(part(ptr, 4) - 4) >> 32) & 0xffffffff; }
+fn vectors(fd: i64, list: i64, n: i64, done: i64, write: bool) -> i64 {
+    var total: i64 = 0;
+    for i in n {
+        let to = u32_at(list + i * 8); let k = u32_at(list + i * 8 + 4);
+        var pos: i64 = 0;
+        while pos < k {
+            let r = sys(if write { 1 } else { 0 }, fd, part(to, k) + pos, k - pos);
+            if r == -4 { continue; }
+            if r == -14 { return 21; }
+            if r > 0 { pos += r; total += r; }
+            if r <= 0 || !write { put32(done, total); return 0; }
+        }
+    }
+    put32(done, total);
+    return 0;
+}
+export fn wasi_snapshot_preview1_fd_write(fd: i64, list: i64, n: i64, done: i64) -> i64 { return if fd != 1 && fd != 2 { 8 } else { vectors(fd, list, n, done, true) }; }
+export fn wasi_snapshot_preview1_fd_read(fd: i64, list: i64, n: i64, done: i64) -> i64 { return if fd != 0 { 8 } else { vectors(fd, list, n, done, false) }; }
+export fn wasi_snapshot_preview1_proc_exit(code: i64) { quit(code & 255); }
+export fn wasi_snapshot_preview1_clock_time_get(id: i64, precision: i64, to: i64) -> i64 {
+    if clock_step < 0 { return 2; }
+    if id != 0 && id != 1 { return 28; }
+    put(part(to, 8), told(id));
+    return 0;
+}
+export fn wasi_snapshot_preview1_args_sizes_get(count: i64, size: i64) -> i64 {
+    var n: i64 = 0;
+    for i in env_gs_os_arg_count() { n += text_len(arg_at(i)) + 1; }
+    put32(count, env_gs_os_arg_count()); put32(size, n);
+    return 0;
+}
+export fn wasi_snapshot_preview1_args_get(list: i64, texts: i64) -> i64 {
+    var to = texts;
+    for i in env_gs_os_arg_count() {
+        let n = text_len(arg_at(i)) + 1;
+        put32(list + i * 4, to);
+        move(part(to, n), arg_at(i), n);
+        to += n;
+    }
+    return 0;
+}
 export fn goose_newline() { show(1, "\n"); }
 export fn goose_print_i64(v: i64) { var s: u8[>..] = []; format(s, v); show(1, s); }
 export fn goose_print_u64(v: u64) { var s: u8[>..] = []; format(s, v); show(1, s); }
@@ -312,9 +355,10 @@ export fn env_bench_sink(v: i64) {}
 
 fn text_len(at: i64) -> i64 { var n: i64 = 0; while get8(at + n) != 0 { n += 1; } return n; }
 export fn env_gs_os_arg_count() -> i64 { return get(args_at) - first_arg + 1; }
+fn arg_at(i: i64) -> i64 { return get(args_at + 8 + (if i == 0 { 0 } else { first_arg + i - 1 }) * 8); }
 export fn env_gs_os_arg(i: i64, array: i64) {
     if i < 0 || i >= env_gs_os_arg_count() { return; }
-    let at = get(args_at + 8 + (if i == 0 { 0 } else { first_arg + i - 1 }) * 8);
+    let at = arg_at(i);
     append(array, at, text_len(at));
 }
 // Whether the text at an address starts with the program's text, and then ends in c.

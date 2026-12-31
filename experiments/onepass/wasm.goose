@@ -11,6 +11,7 @@ struct Global { ty: i64, mutable: bool, value: i64 }
 struct Export { name: i64, name_len: i64, kind: i64, index: i64 }
 struct Data { start: i64, len: i64, dest: i64 }
 struct Body { start: i64, end: i64 }
+struct Tag { ty: i64, cell: i64 }
 
 var src: u8[>..] = [];
 var p: i64 = 0; // the read position, in sections and in bodies
@@ -22,10 +23,16 @@ var bodies: Body[>..] = [];
 var globals: Global[>..] = [];
 var exports: Export[>..] = [];
 var datas: Data[>..] = [];
+var passive: Data[>..] = []; // all segments. Those that are in memory from the start have no length
+var tags: Tag[>..] = [];
+// Cells are like globals, but not the program's own: which exception is on its
+// way, what it carries, and how long each data segment still is.
+var cells: i64[>..] = [];
 var table: u32[>..] = []; // function + 1
 var has_table = false; var has_memory = false;
 var mem_min: i64 = 0; var mem_max: i64 = 0; var mem64 = false; var mem_shift: i64 = 16;
 var start_fn: i64 = -1;
+var segment_cell: i64 = 0; var needs_count = false; // whether the number of segments was told before the code
 var canon: i64[>..] = []; // equal types have equal numbers
 
 fn fail(a: const u8[:], n: i64 = -1) {
@@ -169,6 +176,10 @@ fn name(end: i64) -> i64, i64 {
     if more > 0 { fail("a name isn't UTF-8 at", p); }
     return a, n;
 }
+// All functions of a program with exceptions tell with the carry flag if they
+// return or throw.
+fn throws() -> bool { return tags.len > 0; }
+fn cell(k: i64) -> i64 { return globals.len + k; }
 fn signature() -> i64 {
     let t = u();
     if t >= types.len { fail("there is no such type at", p); }
@@ -182,14 +193,14 @@ fn read_module() {
     for t in 1..6 { tys.push(t as! u8); } // for blocks with a single result
     p = 8;
     var last: i64 = 0; var data_count: i64 = -1; var defined: i64 = 0; var segment_count: i64 = 0;
-    let order: u8[13] = [0, 1, 2, 3, 4, 5, 7, 8, 9, 10, 12, 13, 11];
+    let order: u8[14] = [0, 1, 2, 3, 4, 5, 7, 8, 9, 10, 12, 13, 11, 6];
     while p < size {
         let id = byte();
         let n = u();
         if n > size - p { fail("a section is cut off at", p); }
         let end = p + n;
         if id == 0 { let _ = name(end); p = end; continue; }
-        if id > 12 { fail("unsupported section", id); }
+        if id > 13 { fail("unsupported section", id); }
         if order[id] <= last { fail("a section is out of order at", p); }
         last = order[id];
         if id == 8 {
@@ -224,7 +235,7 @@ fn read_module() {
             } else if id == 7 {
                 let na, nl = name(end);
                 let kind = byte(); let index = u();
-                let count = if kind == 0 { funcs.len } else if kind == 1 { if has_table { 1 } else { 0 } } else if kind == 2 { if has_memory { 1 } else { 0 } } else if kind == 3 { globals.len } else { 0 };
+                let count = if kind == 0 { funcs.len } else if kind == 1 { if has_table { 1 } else { 0 } } else if kind == 2 { if has_memory { 1 } else { 0 } } else if kind == 3 { globals.len } else if kind == 4 { tags.len } else { 0 };
                 if index >= count { fail("nothing to export at", p); }
                 for x in exports { if x.name_len == nl && src[x.name..x.name + nl] == src[na..na + nl] { fail("two exports have the same name at", p); } }
                 exports.push(Export { name: na, name_len: nl, kind: kind, index: index });
@@ -256,20 +267,32 @@ fn read_module() {
                 bodies.push(Body { start: start, end: p });
             } else if id == 11 {
                 let flags = u();
-                if flags != 0 && flags != 2 { fail("unsupported data segment"); }
+                if flags > 2 { fail("unsupported data segment"); }
+                segment_count += 1;
+                if flags == 1 { let n = u(); passive.push(Data { start: part(n, end), len: n, dest: 0 }); continue; }
                 if (flags == 2 && u() != 0) || !has_memory { fail("there is no such memory at", p); }
                 let dest = const_expr(if mem64 { I64 } else { I32 });
                 let n = u();
                 let all = mem_min << mem_shift;
                 if dest < 0 || dest > all || n > all - dest { fail("a data segment is outside of the memory"); }
                 add_data(Data { start: part(n, end), len: n, dest: dest });
-                segment_count += 1;
+                passive.push(Data { start: 0, len: 0, dest: 0 });
+            } else if id == 13 {
+                if byte() != 0 { fail("bad tag at", p); }
+                let t = signature();
+                if types[t].nr > 0 { fail("a tag has a wrong type at", p); }
+                if cells.len == 0 { cells.push(0); }
+                tags.push(Tag { ty: t, cell: cells.len });
+                for i in types[t].np { if tys[types[t].params + i] == V128 { fail("an exception with a v128 is unsupported"); } cells.push(0); }
             }
         } }
         if p != end { fail("a section has a wrong size at", p); }
     }
     if bodies.len != defined { fail("wrong number of functions"); }
     if data_count >= 0 && data_count != segment_count { fail("wrong number of data segments"); }
+    needs_count = data_count >= 0;
+    segment_cell = cells.len;
+    for d in passive { cells.push(d.len); }
     for t, i in types {
         var same = i;
         for o, k in types[..i] {

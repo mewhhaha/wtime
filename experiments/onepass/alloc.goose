@@ -47,14 +47,15 @@ var used_regs: i64 = 0;
 var held: i64 = 0; // registers that hold something, or did before the last call
 var out_words: i64 = 0;
 
-inline fn is_effect(op: i64) -> bool { return (op >= GSET && op <= CALLI && op != MEMSIZE) || op == FILL || op == COPY || op == WIDE || (op >= 0x28 && op <= 0x3e) || is_div(op) || (op >= 0xa8 && op <= 0xb1 && op != 0xac && op != 0xad); }
+inline fn is_effect(op: i64) -> bool { return (op >= GSET && op <= CALLI && op != MEMSIZE) || op == FILL || op == COPY || op == INIT || op == WIDE || (op >= 0x28 && op <= 0x3e) || is_div(op) || (op >= 0xa8 && op <= 0xb1 && op != 0xac && op != 0xad); }
 inline fn is_div(op: i64) -> bool { return (op >= 0x6d && op <= 0x70) || (op >= 0x7f && op <= 0x82); }
 
 const WIDES: i64 = 1 << 20; // counts in div_sum of what changes the float registers instead of RDX
 fn loop_weight(l: i64) -> i64 { return 1 << (3 * min(loops[l].depth as i64, 6)); }
 
 // Registers don't matter behind a call that is the last thing before a trap.
-fn goes_on(v: i64) -> bool { return ins[v].next != 0 || blocks[ins[v].bb].term != TRAP; }
+// The same for the last call of a function.
+fn goes_on(v: i64) -> bool { return ins[v].next != 0 || (blocks[ins[v].bb].term < TRAP && ins[v].bits != TAIL); }
 fn number() {
     seq.clear(); block_seq.clear(); block_len.clear(); block_pos.clear(); block_end.clear(); chain.clear(); chain_end.clear(); call_sum.clear(); div_sum.clear();
     start.clear(); start.resize(ins.len, 0); writes_before.clear(); writes_before.resize(ins.len, 0);
@@ -77,7 +78,7 @@ fn number() {
                 writes += 1;
                 if goes_on(v) { calls = min(calls + w, 0x7fffffff); }
             }
-            else if (op >= 0x36 && op <= 0x3e) || op == FILL || op == COPY { writes += 1; }
+            else if (op >= 0x36 && op <= 0x3e) || op == FILL || op == COPY || op == INIT { writes += 1; }
             else if op == WIDE { writes += 1; divs += WIDES; }
             else if is_div(op) { divs += 1; }
             seq.push(v as! u32);
@@ -90,10 +91,12 @@ fn number() {
         call_sum.push(calls as! u32); div_sum.push(divs as! u32);
         pos += 1;
         let before: i64 = b.idom;
-        let traps = b.term == TRAP;
+        let traps = b.term >= TRAP;
         if i == 0 || b.preds != 1 || !(before == tip || (traps && before >= first)) || i - first > 24 { first = i; tip = i; }
         else if !traps { tip = i; }
         chain.push(first as! u32); chain_end.push(0);
+        // Nothing runs behind a block without code.
+        if gone(i) { first = i + 1; tip = -1; }
     }
     var end: i64 = 0; var i = blocks.len;
     while i > 0 { i -= 1; if end == 0 { end = block_end[i]; } chain_end[i] = end as! u32; if chain[i] == i { end = 0; } }
@@ -110,7 +113,7 @@ fn use_here(v: i64) {
     if end > last[v] { last[v] = end as! u32; }
     weight[v] += use_weight;
     let next: i64 = near[v];
-    if next != use_pos && blocks[use_block].term != TRAP {
+    if next != use_pos && blocks[use_block].term < TRAP {
         touched.push(Touch2 { at: use_pos as! u32, value: v as! u32, next: next as! u32 });
         near[v] = use_pos as! u32;
     }
@@ -161,6 +164,7 @@ recursive fn use_branch(c: i64) {
     may_fold = was;
 }
 fn use_cond(c: i64) {
+    if ins[c].op == THREW { home[c] = FOLDED; return; }
     if is_and(ins[c].op) && joins(c) && !splits(c) { home[c] = FOLDED; use_here(ins[c].a); use_here(ins[c].b); return; }
     if is_compare(ins[c].op) && joins(c) {
         home[c] = FOLDED;
@@ -208,14 +212,17 @@ fn lifetimes() {
     while bi > 0 {
         bi -= 1;
         let b .= blocks[bi];
-        use_block = bi; use_loop = b.loop_id; use_weight = if b.term == TRAP { 0.01 } else { loop_weight(b.loop_id) as f32 };
+        use_block = bi; use_loop = b.loop_id; use_weight = if b.term >= TRAP { 0.01 } else { loop_weight(b.loop_id) as f32 };
         use_pos = block_end[bi]; use_writes = 0xffffffff;
         let first: i64 = block_seq[bi];
         var i = first + block_len[bi];
         // Writes up to the end of the block.
         if i > first { let v = seq[i - 1]; use_writes = writes_before[v] + (if writes_memory(ins[v].op) { 1 } else { 0 }); }
-        if b.term == JMP { use_edge(b.e0); }
-        else if b.term == BR { use_branch(b.cond); use_edge(b.e0); use_edge(b.e1); }
+        if b.cond != 0 && b.term == BR { use_branch(b.cond); }
+        // The blocks on the way take care of the other edges.
+        if b.via != 0 { use_edge(vias[b.via].edge); }
+        else if b.term == JMP { use_edge(b.e0); }
+        else if b.term == BR { use_edge(b.e0); use_edge(b.e1); }
         else if b.term == SWITCH {
             use_here(b.cond);
             for k in b.e1 { if k == 0 || args[(b.e0 as i64) + k] != args[(b.e0 as i64) + k - 1] { use_edge(args[(b.e0 as i64) + k]); } }
@@ -288,7 +295,7 @@ fn lifetimes() {
         while phi != 0 { if last[phi] == 0 { uses[phi] = 0; } phi = ins[phi].next; }
     }
 }
-fn writes_memory(op: i64) -> bool { return op == CALL || op == CALLI || (op >= 0x36 && op <= 0x3e) || op == FILL || op == COPY || op == WIDE; }
+fn writes_memory(op: i64) -> bool { return op == CALL || op == CALLI || (op >= 0x36 && op <= 0x3e) || op == FILL || op == COPY || op == INIT || op == WIDE; }
 // A store of what was at the same address, changed by one operation.
 fn fold_update(v: i64) -> bool {
     let x .= ins[v]; let y: i64 = x.b;
@@ -499,7 +506,9 @@ fn allocate() {
     for bi in blocks.len { let b .= blocks[bi];
         now_loop = b.loop_id; now_end = chain_end[bi]; now_end_of_block = block_end[bi];
         lend_until = 1 << 40; lend_from = 0;
-        if b.term == JMP { lend_edge(bi, b.e0); } else if b.term == BR { lend_edge(bi, b.e0); lend_edge(bi, b.e1); } else { lend_until = 0; } now_weight = if b.term == TRAP { 0.01 } else { loop_weight(b.loop_id) as f32 };
+        var via = b.via;
+        while via != 0 { lend_edge(bi, vias[via].edge); via = vias[via].rest; }
+        if b.term == JMP { lend_edge(bi, b.e0); } else if b.term == BR { lend_edge(bi, b.e0); lend_edge(bi, b.e1); } else { lend_until = 0; } now_weight = if b.term >= TRAP { 0.01 } else { loop_weight(b.loop_id) as f32 };
         var phi: i64 = b.phis;
         while phi != 0 { if uses[phi] > 0 { place(phi); } phi = ins[phi].next; }
         let first: i64 = block_seq[bi];

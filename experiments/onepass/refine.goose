@@ -117,3 +117,37 @@ fn rebuild(b: i64, l: i64, root: i64) {
         sum = v;
     }
 }
+
+// Where paths meet only to branch on a value that is known on some of them, as
+// for `a && b`, each path branches by itself. The block between stays for the
+// allocator, but has no code.
+fn split_branches() {
+    vias.clear(); vias.push(Via { edge: 0, rest: 0 });
+    var b = blocks.len;
+    while b > 1 {
+        b -= 1;
+        let x = blocks[b];
+        let phi: i64 = x.cond;
+        if x.term != BR || ins[phi].op != PHI || ins[phi].bb != b || uses[phi] != 1 || x.first != 0 || x.edges == 0 { continue; }
+        var e: i64 = x.edges; var constant = false; var jumps = true;
+        while e != 0 {
+            if blocks[edges[e].from].term != JMP { jumps = false; }
+            if is_const(phi_ops[ins[phi].imm + edges[e].idx]) { constant = true; }
+            e = edges[e].next;
+        }
+        if !constant || !jumps { continue; }
+        e = x.edges;
+        uses[phi] = 0;
+        blocks[b].cond = 0; blocks[b].preds = 0;
+        blocks[edges[x.e0].to].preds -= 1; blocks[edges[x.e1].to].preds -= 1;
+        while e != 0 {
+            let v: i64 = phi_ops[ins[phi].imm + edges[e].idx];
+            let a .= blocks[edges[e].from];
+            a.via = vias.len as! u32;
+            vias.push(Via { edge: e as! u32, rest: x.via });
+            if is_const(v) { a.e0 = if ins[v].imm != 0 { x.e0 } else { x.e1 }; blocks[edges[a.e0].to].preds += 1; }
+            else { a.term = BR as! u8; a.cond = v as! u32; a.e0 = x.e0; a.e1 = x.e1; blocks[edges[x.e0].to].preds += 1; blocks[edges[x.e1].to].preds += 1; }
+            e = edges[e].next;
+        }
+    }
+}

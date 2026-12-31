@@ -16,7 +16,7 @@ const MEMORY_SIZE: i64 = -8; // in pages, below the memory
 const SHARING: i64 = -16; // not 0 once processes share parts of the memory
 const GLOBALS: i64 = -24; // the first one, the next below it
 const RT: i64 = 0x40000000; // functions of the runtime instead of the module
-const RT_GROW: i64 = 0; const RT_COPY: i64 = 1; const RT_FILL: i64 = 2; const RT_TABLE: i64 = 3;
+const RT_GROW: i64 = 0; const RT_COPY: i64 = 1; const RT_FILL: i64 = 2; const RT_TABLE: i64 = 3; const RT_INIT: i64 = 4;
 
 // Conditions
 const B: i64 = 2; const AE: i64 = 3; const Z: i64 = 4; const NZ: i64 = 5; const BE: i64 = 6; const A: i64 = 7;
@@ -32,6 +32,8 @@ var block_at: u32[>..] = [];
 var tables: Jump[>..] = []; // jump tables: where the address is needed, and the bb
 var order: u32[>..] = [];
 var oob: u32[>..] = [];
+var thrown: u32[>..] = []; // jumps behind calls, for exceptions that this function doesn't catch
+var segment_at: i64[>..] = []; // the addresses of the data segments for memory.init
 var bad_number: u32[>..] = [];
 var frame: i64 = 0; var pushes: i64 = 0;
 var position: i64 = 0;
@@ -43,8 +45,9 @@ fn loc_mem(loc: i64) {
     else if loc >= INCOMING { m_at(RSP, frame + pushes * 8 + 8 + (loc - INCOMING) * 8); }
     else { m_at(RSP, (out_words + loc - SLOT) * 8); }
 }
-fn call_to(target: i64) {
-    e(0xe8, 1);
+fn call_to(target: i64) { jump_to(0xe8, target); }
+fn jump_to(op: i64, target: i64) {
+    e(op as! u64, 1);
     rel[rel_at] = at as! u32; rel[rel_at + 1] = target as! u32;
     rel_at += 2;
     e(0, 4);
@@ -214,6 +217,15 @@ fn do_moves() {
     moves.clear();
 }
 
+fn path_has_moves(via: i64, id: i64) -> bool {
+    var x = vias[via];
+    while x.edge != 0 { if edge_has_moves(x.edge) { return true; } x = vias[x.rest]; }
+    return edge_has_moves(id);
+}
+fn path_moves(via: i64) {
+    var x = vias[via];
+    while x.edge != 0 { edge_moves(x.edge); x = vias[x.rest]; }
+}
 fn edge_has_moves(id: i64) -> bool {
     let to: i64 = edges[id].to;
     var phi: i64 = blocks[to].phis;
@@ -281,6 +293,7 @@ recursive fn jump_if(c: i64, truth: bool, to: i64) {
 // Sets the flags and returns the condition that holds when the value is true.
 fn flags(c: i64) -> i64 {
     let op: i64 = ins[c].op;
+    if op == THREW { return B; }
     if where(c) == FOLDED && is_and(op) { return test_and(c); }
     if where(c) != FOLDED && !is_const(c) || !is_compare(op) {
         let r = reg_of(c, RAX);
@@ -596,7 +609,7 @@ fn emit_store(v: i64, op: i64) {
 }
 fn emit_block_move(v: i64, op: i64) {
     let d: i64 = ins[v].a; let s: i64 = ins[v].b; let n: i64 = ins[v].c;
-    if is_const(n) && ins[n].imm > 0 && ins[n].imm <= 64 && (op == COPY || is_const(s)) {
+    if op != INIT && is_const(n) && ins[n].imm > 0 && ins[n].imm <= 64 && (op == COPY || is_const(s)) {
         let size = ins[n].imm;
         // Two registers that may overlap cover every size. All is read before
         // anything is written.
@@ -628,7 +641,15 @@ fn emit_block_move(v: i64, op: i64) {
     into(RAX, s);
     if op == COPY { alu(0, RAX, R15); }
     into(RCX, n);
-    call_to(RT + (if op == COPY { RT_COPY } else { RT_FILL }));
+    if op == INIT {
+        // The end of the source has to be in the segment.
+        alu(0, RAX, RCX);
+        m_at(R15, GLOBALS - cell(segment_cell + ins[v].imm) * 8); rm(1, 0x3b, RAX);
+        e(0x870f, 2); oob.push(at as! u32); e(0, 4);
+        alu(5, RAX, RCX);
+        alu_ri(1, 0, RAX, segment_at[ins[v].imm]);
+    }
+    call_to(RT + (if op == COPY { RT_COPY } else if op == INIT { RT_INIT } else { RT_FILL }));
 }
 fn vrm2_broadcast() { // vbroadcastsd ymm15
     vex(2, 5, 0, 0x19, XTMP - 16, 0, 0, 0);
@@ -823,7 +844,19 @@ fn emit_call(v: i64) {
         add_move(flat_loc(k, is_float(y), s, ni, nf, OUTGOING), y);
     }
     do_moves();
+    if x.bits == TAIL {
+        let up = frame + pushes * 8;
+        leave();
+        if index == CALLI { m_at(RSP, -8 - up); rm(0, 0xff, 4); } else { jump_to(0xe9, x.imm); }
+        return;
+    }
     if index == CALLI { m_at(RSP, -8); rm(0, 0xff, 2); } else { call_to(x.imm); }
+    if throws() && (index == CALLI || x.imm >= imports.len) {
+        var q: i64 = x.next;
+        while q != 0 && ins[q].op == RESULT { q = ins[q].next; }
+        // A try_table around it has a branch of its own.
+        if ins[q].op != THREW { e(0x820f, 2); thrown.push(at as! u32); e(0, 4); }
+    }
     let t = types[if index == CALL { funcs[x.imm] as i64 } else { x.imm }];
     if t.nr == 1 && x.ty != 0 {
         if uses[v] > 0 { let r = if is_float(v) { 16 } else { ARG_REGS[0] as i64 }; done(v, r); }
@@ -1052,6 +1085,14 @@ fn copies_here() {
         next_copy += 1;
     }
 }
+fn emit_lanes(v: i64) {
+    let code = ins[v].imm; let d = target(v);
+    vrr(1, 1, 1, 0x6e, XTMP2 - 16, 0, reg_of(ins[v].a, RAX));
+    vrr(1, 1, 1, 0x6e, XTMP - 16, 0, reg_of(ins[v].b, RAX));
+    vrr(code >> 16, (code >> 8) & 255, 0, code & 255, XTMP - 16, XTMP2 - 16, XTMP - 16);
+    vrr(1, 1, 1, 0x7e, XTMP - 16, 0, d);
+    done(v, d);
+}
 fn emit_value(v: i64) {
     let op: i64 = ins[v].op;
     now = start[v];
@@ -1086,7 +1127,8 @@ fn emit_value(v: i64) {
     else if op == MEMSIZE { let d = target(v); m_at(R15, MEMORY_SIZE); rm(1, 0x8b, d); done(v, d); }
     else if op == MEMGROW { into(RAX, ins[v].a); call_to(RT + RT_GROW); done(v, RAX); }
     else if op == SELECT { emit_select(v); }
-    else if op == COPY || op == FILL { emit_block_move(v, op); }
+    else if op == COPY || op == FILL || op == INIT { emit_block_move(v, op); }
+    else if op == LANES { emit_lanes(v); }
     else if op == WIDE { emit_wide(v); }
     else if op == LOW { let d = target(v); let s = reg_of(ins[v].b, RCX); let x = reg_of(ins[v].a, RAX); vrr(2, 0, if ins[v].ty == I64 { 1 } else { 0 }, 0xf5, d, s, x); done(v, d); }
     else if op == BSWAP {
@@ -1115,14 +1157,20 @@ fn ret(b: i64, idx: i64) {
     epilogue();
 }
 fn epilogue() {
-    if early { e(0xc3, 1); return; }
+    // Taking down the frame clears the carry flag.
+    if throws() && (early || frame == 0) { e(0xf8, 1); }
+    if !early { leave(); }
+    e(0xc3, 1);
+}
+fn unwind() { leave(); e(0xc3f9, 2); }
+fn leave() {
     if frame > 0 { alu_ri(1, 0, RSP, frame); }
     for r in [14, 13, 12, 5, 3] { if ((used_regs >> r) & 1) != 0 { pop_r(r); } }
-    e(0xc3, 1);
 }
 // A block that only returns. Jumps to it return themselves where they can.
 fn is_ret(b: i64) -> bool { return blocks[b].term == RET && block_len[b] == 0 && blocks[b].preds > 1; }
-fn go(id: i64, next: i64) {
+fn go(id: i64, next: i64, via: i64 = 0) {
+    path_moves(via);
     let to: i64 = edges[id].to;
     if is_ret(to) {
         returned[to] += 1;
@@ -1134,7 +1182,8 @@ fn go(id: i64, next: i64) {
 }
 fn emit_end(b: i64, next: i64) {
     let x .= blocks[b];
-    if x.term == JMP { go(x.e0, next); }
+    let via: i64 = x.via;
+    if x.term == JMP { go(x.e0, next, via); }
     else if x.term == BR {
         let t: i64 = x.e0; let f: i64 = x.e1;
         if bare[b] != 0 {
@@ -1147,13 +1196,13 @@ fn emit_end(b: i64, next: i64) {
             go(on, next);
             return;
         }
-        let mt = edge_has_moves(t); let mf = edge_has_moves(f);
-        if !mt && edges[t].to != next || !mt && mf { jump_if(x.cond, true, edges[t].to); go(f, next); return; }
-        if !mf { jump_if(x.cond, false, edges[f].to); go(t, next); return; }
+        let mt = path_has_moves(via, t); let mf = path_has_moves(via, f);
+        if !mt && edges[t].to != next || !mt && mf { jump_if(x.cond, true, edges[t].to); go(f, next, via); return; }
+        if !mf { jump_if(x.cond, false, edges[f].to); go(t, next, via); return; }
         jump_if(x.cond, false, 0);
-        edge_moves(t); jmp(edges[t].to);
+        go(t, -1, via);
         land_ends(0, ends.len);
-        go(f, next);
+        go(f, next, via);
     }
     else if x.term == SWITCH {
         let n: i64 = x.e1;
@@ -1182,8 +1231,10 @@ fn emit_end(b: i64, next: i64) {
         }
     }
     else if x.term == RET {
-        ret(b, -1);
+        // Not behind a call that took this function's place.
+        if ins[x.last].bits != TAIL || ins[x.last].op != CALL && ins[x.last].op != CALLI { ret(b, -1); }
     }
+    else if x.term == UNWIND { unwind(); }
     else { e(0x0b0f, 2); }
 }
 
@@ -1235,12 +1286,14 @@ fn layout() {
     }
     for i in blocks.len { let b .= blocks[i];
         row_end.push(i as! u32);
+        if gone(i) { continue; }
         let f = often[i];
         if b.term == JMP { way(i, b.e0, f); }
         else if b.term == BR {
             let t: i64 = b.e0; let e: i64 = b.e1;
             var part = f / 2;
             if leaves(i, t) != leaves(i, e) { part = if leaves(i, t) { f / 8 } else { f - f / 8 }; }
+            if ins[b.cond].op == THREW { part = f >> 6; }
             if blocks[edges[t].to].cold { part = 0; } else if blocks[edges[e].to].cold { part = f; }
             if edges[t].to < edges[e].to { way(i, t, part); way(i, e, f - part); } else { way(i, e, f - part); way(i, t, part); }
         }
@@ -1261,7 +1314,7 @@ fn layout() {
         }
     }
     for i in blocks.len { let b .= blocks[i];
-        if b.cold || row_end[i] == GONE || apart(i) { continue; }
+        if b.cold || row_end[i] == GONE || apart(i) || gone(i) { continue; }
         var on = i;
         while before[on] != 0 { on = before[on] as i64 - 1; }
         while true {
@@ -1270,8 +1323,8 @@ fn layout() {
             on = behind[on] as i64 - 1;
         }
     }
-    for i in blocks.len { if !blocks[i].cold && apart(i) { order.push(i as! u32); } }
-    for i in blocks.len { if blocks[i].cold { order.push(i as! u32); } }
+    for i in blocks.len { if !blocks[i].cold && apart(i) && !gone(i) { order.push(i as! u32); } }
+    for i in blocks.len { if blocks[i].cold && !gone(i) { order.push(i as! u32); } }
 }
 
 // The registers of the caller are saved behind the tests at the start of a
@@ -1306,7 +1359,7 @@ fn find_early() {
     bare.clear(); bare.resize(blocks.len, 0);
     if (used_regs & CALLEE_SAVED) == 0 && out_words + slots.len == 0 { return; }
     var b: i64 = 0;
-    while blocks[b].term == BR && blocks[b].loop_id == 0 && plain(b) {
+    while blocks[b].term == BR && blocks[b].via == 0 && blocks[b].loop_id == 0 && plain(b) {
         let t: i64 = blocks[b].e0; let f: i64 = blocks[b].e1;
         let first = bare_exit(t);
         if first == bare_exit(f) { return; }
@@ -1344,7 +1397,7 @@ fn address_of(b: i64) -> i64 {
     return block_at[to];
 }
 fn emit_function() {
-    jumps.clear(); tables.clear(); oob.clear(); pool.clear(); pool_uses.clear(); moves.clear();
+    jumps.clear(); tables.clear(); oob.clear(); thrown.clear(); pool.clear(); pool_uses.clear(); moves.clear();
     block_at.clear(); block_at.resize(blocks.len, 0); through.clear(); through.resize(blocks.len, 0);
     next_reload = 0;
     returned.clear(); returned.resize(blocks.len, 0);
@@ -1373,6 +1426,11 @@ fn emit_function() {
     if oob.len > 0 {
         for x in oob { patch32(x, at - x - 4); }
         e(0xf4, 1);
+    }
+    if thrown.len > 0 {
+        for x in thrown { patch32(x, at - x - 4); }
+        early = false; frame = (out_words + slots.len) * 8;
+        unwind();
     }
     for j in jumps { patch32(j.pos, address_of(j.bb) - j.pos - 4); }
     if pool.len > 0 {
@@ -1414,6 +1472,7 @@ fn compile_function(f: i64) {
     build(f);
     widen_loops();
     order_sums();
+    split_branches();
     number();
     lifetimes();
     allocate();
