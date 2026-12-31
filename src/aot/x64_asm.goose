@@ -263,6 +263,12 @@ root struct X64Asm {
     zero_cc: u8 = 0, // the condition for not zero
     zero_wide: bool = false,
     zero_exact: bool = false, // the flags are all as after a test of zero_reg
+    cmp_end: i64 = -1, // where code ends whose flags hold cmp cmp_a, (cmp_imm | cmp_b)
+    cmp_a: u8 = 0,
+    cmp_b: u8 = 0,
+    cmp_wide: bool = false,
+    cmp_is_imm: bool = false,
+    cmp_imm: i32 = 0,
     vex: bool = false, // Encode packed operations with three operands.
     vec: X64Vec = X64Vec {},
     // Preserve rel32 fixups when an incremental body branches into
@@ -287,6 +293,7 @@ root struct X64Asm {
     static_table0: bool = false,
     static_table0_slots: i32[>..] = [],
     free_r13_r14: bool = false,
+    free_r13: bool = false,
     host_init: i64 = -1, // sets up a --host module's memory
     mem0_len_slot: i32 = CTX_MEM0_LEN,
     globals_offset: i32 = CTX_BYTES,

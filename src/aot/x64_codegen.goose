@@ -100,7 +100,7 @@ fn x64_scalar_bounds(a: X64Asm&, wide: bool, offset: u64, width: u64, trap: i64,
     }
     if a.implicit_guards64 && mem0 && wide && !spectre && offset <= MEM64_GUARD_TAIL && width <= MEM64_GUARD_TAIL - offset {
         if !a.trusted64 {
-            if a.free_r13_r14 { x64_alu_rm(a, true, 0x3B, RAX, R15, a.mem0_len_slot); }
+            if a.free_r13_r14 || a.free_r13 { x64_alu_rm(a, true, 0x3B, RAX, R15, a.mem0_len_slot); }
             else { x64_cmp_rr(a, true, RAX, R13); }
             x64_jcc(a, CC_AE, trap);
         }
@@ -120,7 +120,7 @@ fn x64_scalar_bounds(a: X64Asm&, wide: bool, offset: u64, width: u64, trap: i64,
         x64_add_rr(a,true,RAX,RDX);
     }
     x64_lea_disp(a,RDX,RAX,(width-1) as i32);
-    if a.free_r13_r14 { x64_alu_rm(a,true,0x3B,RDX,R15,a.mem0_len_slot); }
+    if a.free_r13_r14 || a.free_r13 { x64_alu_rm(a,true,0x3B,RDX,R15,a.mem0_len_slot); }
     else { x64_cmp_rr(a,true,RDX,R13); }
     x64_jcc(a,CC_AE,trap);
     x64_alu_rr(a,true,0x19,R11,R11); // sbb r11, r11
@@ -1628,7 +1628,7 @@ fn x64_compile_func_body(
         if pins.end < 0 && !hr_active && optimize && m.insns[ip].opcode == 0x03 && frame_bytes == total_locs * 8 {
             let v_lp = vs;
             let shared_lp = v_lp && (v_lp.has_shared_regs || v_lp.frameless || v_lp.push_frame || v_lp.flocal_pinned_mask != 0
-                || a.free_r13_r14 || (v_lp.pinned_mask & (vs_reg_bit(R13) | vs_reg_bit(RDI) | vs_reg_bit(R11))) != 0);
+                || a.free_r13_r14 || a.free_r13 || (v_lp.pinned_mask & (vs_reg_bit(R13) | vs_reg_bit(RDI) | vs_reg_bit(R11))) != 0);
             if !shared_lp {
                 if v_lp && vs_active { vs_flush(a, v_lp, offsets); }
                 let code_mark = a.code.len;
@@ -1930,7 +1930,7 @@ fn x64_compile_func_body(
                 continue;
             }
             v_st.in_hr = hr_active;
-            let no_extra_pin = !a.free_r13_r14 && (v_st.pinned_mask & (vs_reg_bit(R13) | vs_reg_bit(RDI) | vs_reg_bit(R11))) == 0;
+            let no_extra_pin = !a.free_r13_r14 && !a.free_r13 && (v_st.pinned_mask & (vs_reg_bit(R13) | vs_reg_bit(RDI) | vs_reg_bit(R11))) == 0;
             if op == 0x20 && !a.streaming && no_extra_pin && heap_sort_done_ip < 0 && optimize && !store && !spectre && !controls && !hr_active &&
                 !recording && !a.recording_layout && !a.outlining && !debug_info && !inline_body &&
                 !primary64 && m.imported_memories == 0 && !first_memory.shared && fuel_trap < 0 &&
@@ -2133,7 +2133,7 @@ fn x64_compile_func_body(
                 !recording && !a.recording_layout && !a.outlining && !debug_info && !inline_body &&
                 m.memories.len > 0 && m.imported_memories == 0 && !first_memory.shared && steps.len == 0 && v_st && vs_active &&
                 a.isa >= 3 && !a.windows_abi && !a.small && fuel_trap < 0 &&
-                (a.free_r13_r14 || (v_st.pinned_mask & vs_reg_bit(R13)) == 0) &&
+                (a.free_r13_r14 || a.free_r13 || (v_st.pinned_mask & vs_reg_bit(R13)) == 0) &&
                 (v_st.pinned_mask & vs_reg_bit(R15)) == 0 &&
                 v_st.stack.len == 0 && v_st.live_mask == 0 && v_st.xmm_live_mask == 0 && sums.count == 0 {
                 vs_vcache_flush(a, v_st, offsets, true);
@@ -2145,7 +2145,7 @@ fn x64_compile_func_body(
                 !recording && !a.recording_layout && !a.outlining && !debug_info && !inline_body &&
                 m.memories.len > 0 && m.imported_memories == 0 && !first_memory.shared && steps.len == 0 && v_st && vs_active &&
                 a.has_hw_caps && !a.windows_abi && !a.small && fuel_trap < 0 &&
-                (a.free_r13_r14 || (v_st.pinned_mask & vs_reg_bit(R13)) == 0) &&
+                (a.free_r13_r14 || a.free_r13 || (v_st.pinned_mask & vs_reg_bit(R13)) == 0) &&
                 (v_st.pinned_mask & vs_reg_bit(R15)) == 0 &&
                 v_st.stack.len == 0 && v_st.live_mask == 0 && v_st.xmm_live_mask == 0 && sums.count == 0 {
                 let rest_crc = m.insns[ip..body.insns_start+body.insns_len];
@@ -2160,7 +2160,7 @@ fn x64_compile_func_body(
                 !a.recording_layout && !a.outlining && !debug_info && !inline_body &&
                 !a.windows_abi && !a.small && sums.count == 0 && v_st && vs_active {
                 let kernels = !store && !recording && m.memories.len > 0 && m.imported_memories == 0 && !first_memory.shared
-                    && steps.len == 0 && !primary64 && !a.free_r13_r14;
+                    && steps.len == 0 && !primary64 && !a.free_r13_r14 && !a.free_r13;
                 vs_pin_loop(a, v_st, pins, m, body_idx, ip, body_end_ip, offsets, kernels);
             }
             if op == 0x03 && optimize && !store && !recording && !a.outlining && !a.recording_layout {
@@ -2238,7 +2238,7 @@ fn x64_compile_func_body(
                 !recording && !a.recording_layout && !a.outlining && !debug_info && !inline_body &&
                 m.memories.len > 0 && m.imported_memories == 0 && !first_memory.shared && steps.len == 0 && v_st && vs_active {
                 let rest = m.insns[ip..body.insns_start+body.insns_len];
-                if !primary64 && !a.free_r13_r14 && (v_st.pinned_mask & (vs_reg_bit(R13) | vs_reg_bit(RDI) | vs_reg_bit(R11))) == 0 {
+                if !primary64 && !a.free_r13_r14 && !a.free_r13 && (v_st.pinned_mask & (vs_reg_bit(R13) | vs_reg_bit(RDI) | vs_reg_bit(R11))) == 0 {
                     if v_st.stack.len == 0 {
                         if a.isa >= 3 && !a.windows_abi && fuel_trap < 0 && v_st.xmm_pinned_mask == 0 &&
                            (library_stack_trap < 0 || (v_st.pinned_mask & vs_reg_bit(R15)) == 0) {
@@ -3030,7 +3030,7 @@ fn x64_compile_func_body(
                     x64_mov_rr(a, true, R11, RDI);
                     x64_add_rr(a, true, R11, RCX);
                     x64_jcc(a, CC_B, trap_lbl);
-                    if a.free_r13_r14 { x64_alu_rm(a, true, 0x3B, R11, R15, a.mem0_len_slot); }
+                    if a.free_r13_r14 || a.free_r13 { x64_alu_rm(a, true, 0x3B, R11, R15, a.mem0_len_slot); }
                     else { x64_cmp_rr(a, true, R11, R13); }
                     x64_jcc(a, CC_A, trap_lbl);
                     if spectre { store_fence(a); }
@@ -3102,13 +3102,13 @@ fn x64_compile_func_body(
                     x64_mov_rr(a, true, RAX, R11);
                     x64_add_rr(a, true, RAX, RCX);
                     x64_jcc(a, CC_B, trap_lbl);
-                    if a.free_r13_r14 { x64_alu_rm(a, true, 0x3B, RAX, R15, a.mem0_len_slot); }
+                    if a.free_r13_r14 || a.free_r13 { x64_alu_rm(a, true, 0x3B, RAX, R15, a.mem0_len_slot); }
                     else { x64_cmp_rr(a, true, RAX, R13); }
                     x64_jcc(a, CC_A, trap_lbl);
                     x64_mov_rr(a, true, RAX, RDI);
                     x64_add_rr(a, true, RAX, RCX);
                     x64_jcc(a, CC_B, trap_lbl);
-                    if a.free_r13_r14 { x64_alu_rm(a, true, 0x3B, RAX, R15, a.mem0_len_slot); }
+                    if a.free_r13_r14 || a.free_r13 { x64_alu_rm(a, true, 0x3B, RAX, R15, a.mem0_len_slot); }
                     else { x64_cmp_rr(a, true, RAX, R13); }
                     x64_jcc(a, CC_A, trap_lbl);
                     if spectre { store_fence(a); }
@@ -3415,7 +3415,7 @@ fn x64_reserve_xmm(a: X64Asm&, vs: X64VState&, m: const wdec::Module&, bi: i64,
             float_sums_enter(a,vs,m,bi,ip,offsets,vectors,-1,stack_trap,wide,sums,true);
             if sums.count != 0 { return true; }
         }
-        if a.isa >= 3 && !wide && !a.free_r13_r14 && m.memories.len > 0 {
+        if a.isa >= 3 && !wide && !a.free_r13_r14 && !a.free_r13 && m.memories.len > 0 {
             let code = m.insns[ip..body.insns_start+body.insns_len];
             var escape = EscapeLoop { .. };
             if !a.small && x64_match_escape(m,bi,code,escape) { return true; }
@@ -3441,12 +3441,13 @@ fn x64_init_registers(a: X64Asm&, vs: X64VState&, sc: VsInitScratch&, m: const w
     let cs_traps = cold_stubs;
     var allow_ct = false;
     if cs_traps { allow_ct = (a.native_program || !a.implicit_guards) && !a.baseline && cs_traps.allow_traps && !recording && !debug_info && !spectre; }
-    let can_pin_r13 = a.free_r13_r14 || (a.implicit_guards && !primary64 && !store && !a.streaming && a.native_program && fidx < a.uses_r13.len && !a.uses_r13[fidx]);
+    let can_pin_r13 = a.free_r13_r14 || a.free_r13 || (a.implicit_guards && !primary64 && !store && !a.streaming && a.native_program && fidx < a.uses_r13.len && !a.uses_r13[fidx]);
     let can_pin_r14 = a.view == 0 && (a.free_r13_r14 || a.free_r14 || (!store && !a.streaming && a.native_program && fidx < a.uses_r14.len && !a.uses_r14[fidx]));
     let vol_r10_rsi = !a.baseline && a.free_r13_r14 && callee_saved_calls && !store && !a.native_gc && a.collect < 0 && !debug_info;
-    let allow_vol_rdi_r11 = !a.baseline && !store && !a.native_gc && a.collect < 0 && !debug_info && !recording && !a.exceptions && (vol_r10_rsi || primary64);
+    let vol_rsi = !a.baseline && !a.free_r13_r14 && a.free_r13 && callee_saved_calls && !store && !a.native_gc && a.collect < 0 && !debug_info;
+    let allow_vol_rdi_r11 = !a.baseline && !store && !a.native_gc && a.collect < 0 && !debug_info && !recording && !a.exceptions && (vol_r10_rsi || vol_rsi || primary64);
     vs.inline_views = a.compress;
-    vs_init(vs, sc, m, body_idx, total_locs, fn_ty.len1, offs, min_mem0, callee_saved_calls, roles, allow_ct, guard_funcs, fast_lbls, !store, a.pre_hr_words, !a.baseline && !a.native_gc && a.collect < 0 && !debug_info && !a.recording_layout, indirect_safe, can_pin_r13, can_pin_r14, body_fast_ret, a.isa, vol_r10_rsi, a.baseline, allow_vol_rdi_r11, a.free_r13_r14, a.free_r14 || a.view != 0) { state, loops =>
+    vs_init(vs, sc, m, body_idx, total_locs, fn_ty.len1, offs, min_mem0, callee_saved_calls, roles, allow_ct, guard_funcs, fast_lbls, !store, a.pre_hr_words, !a.baseline && !a.native_gc && a.collect < 0 && !debug_info && !a.recording_layout, indirect_safe, can_pin_r13, can_pin_r14, body_fast_ret, a.isa, vol_r10_rsi, a.baseline, allow_vol_rdi_r11, a.free_r13_r14 || a.free_r13, a.free_r14 || a.view != 0, vol_rsi) { state, loops =>
         x64_reserve_xmm(a,state,m,body_idx,loops,offs,vector_globals,library_stack_trap,primary64)
     }
 }
@@ -4065,7 +4066,8 @@ fn x64_init_memory(a: X64Asm&, m: const wdec::Module&, guards: bool, trap_lbl: i
         guard_window = if a.implicit_guards64 { reserve_bytes + tail64 } else { 0x200010000 as u64 };
         x64_mov_ri64(a, RAX, max_pages);
         x64_mov_mr(a, true, R15, 8, RAX);
-        x64_mov_ri64(a, RSI, (if guards { reserve_bytes + 131072 } else { reserve_bytes }) + tail64);
+        let align_pad: u64 = if x64_huge_pages && !library { 2097152 } else { 0 };
+        x64_mov_ri64(a, RSI, (if guards { reserve_bytes + 131072 } else { reserve_bytes }) + tail64 + align_pad);
     }
     x64_mov_ri64(a, RAX, init_pages);
     x64_mov_mr(a, true, R15, 0, RAX);
@@ -4088,6 +4090,13 @@ fn x64_init_memory(a: X64Asm&, m: const wdec::Module&, guards: bool, trap_lbl: i
     x64_cmp_ri(a, true, RAX, -4095);
     x64_jcc(a, CC_AE, trap_lbl);
     x64_mov_rr(a, true, R12, RAX);
+    if x64_huge_pages && !library && !precommit_rw {
+        if guards { x64_add_ri(a, true, R12, 65536); }
+        x64_add_ri(a, true, R12, 2097151);
+        x64_mov_ri64(a, RAX, 0xFFFFFFFFFFE00000 as u64);
+        x64_and_rr(a, true, R12, RAX);
+        if guards { x64_add_ri(a, true, R12, -65536); }
+    }
     if library {
         // Record the whole mapping before mprotect or initialization can fail.
         x64_mov_mr(a,true,R15,XL_RESERVED,RSI);
@@ -4095,7 +4104,7 @@ fn x64_init_memory(a: X64Asm&, m: const wdec::Module&, guards: bool, trap_lbl: i
         x64_mov_mr(a,true,R15,XL_MEMORY,RDX);
     }
     x64_mov_ri64(a, R13, init_pages << shift);
-    if a.free_r13_r14 { x64_mov_mr(a, true, R15, a.mem0_len_slot, R13); }
+    if a.free_r13_r14 || a.free_r13 { x64_mov_mr(a, true, R15, a.mem0_len_slot, R13); }
     if guards {
         if precommit_rw {
             // Lower 64 KiB PROT_NONE guard page.
@@ -4364,6 +4373,8 @@ fn x64_host_state(a: X64Asm&, lib: const wdec::Module&, start: i64, fail: i64) -
 // support code. Keep label spaces separate and expose only explicit bindings.
 fn x64_link_support(a: X64Asm&, bytes: const u8[:], traps: X64Traps, exit_lbl: i64, code: SupportCode&,
                     process: bool, m: const wdec::Module&, functions: const i64[:], wrappers: i64[>..]&, thread: i64 = -1, standalone: bool = false, host: bool = false) -> wtype::Error {
+    let guest_free_r13 = a.free_r13;
+    a.free_r13 = false;
     var lib = wdec::Module {};
     let features = wtype::features_all_phase3_core();
     let limits = wtype::limits_default();
@@ -4416,7 +4427,7 @@ fn x64_link_support(a: X64Asm&, bytes: const u8[:], traps: X64Traps, exit_lbl: i
                 if name == "wt_shutdown_control" && thread >= 0 { a.signal_state = true; }
                 wrappers[i] = x64_new_label(a);
                 x64_bind(a, wrappers[i]);
-                process_call(a, m, imp, if host { -1 } else { code.init }, labels[ex.index], ty.len1, ty.len2 > 0, code.failure);
+                process_call(a, m, imp, if host { -1 } else { code.init }, labels[ex.index], ty.len1, ty.len2 > 0, code.failure, guest_free_r13);
                 if needed.len > 0 { needed[ex.index] = true; }
             }
         }
@@ -4502,10 +4513,10 @@ fn x64_link_support(a: X64Asm&, bytes: const u8[:], traps: X64Traps, exit_lbl: i
                 // A failed check in the host ends the program.
                 if wdec::mod_slice(lib, imp.module_span) == "goose" { x64_jmp(a, code.failure); continue; }
                 process_primitive(a, if primitive == "guest_address" { "store_address" } else { if primitive == "host_copy" { "store_copy" } else { primitive } },
-                    reserve, reserve_wide, code.failure, thread, standalone);
+                    reserve, reserve_wide, code.failure, thread, standalone, guest_free_r13);
                 continue;
             }
-            process_primitive(a, wdec::mod_slice(lib, imp.name_span), reserve, reserve_wide, code.failure,thread,standalone);
+            process_primitive(a, wdec::mod_slice(lib, imp.name_span), reserve, reserve_wide, code.failure,thread,standalone,guest_free_r13);
         } else {
             number_primitive(a, wdec::mod_slice(lib, imp.name_span), code.failure);
         }
@@ -4528,6 +4539,7 @@ fn x64_link_support(a: X64Asm&, bytes: const u8[:], traps: X64Traps, exit_lbl: i
     if sup_stubs.memcpy_used { vs_emit_fast_memcpy_helper(a, sup_stubs.memcpy_lbl, traps.bounds, sup_mem64); }
     if sup_stubs.memset_used { vs_emit_fast_memset_helper(a, sup_stubs.memset_lbl, traps.bounds, sup_mem64); }
     if sup_stubs.memmove_used { vs_emit_memmove_raw_helper(a, sup_stubs.memmove_lbl); }
+    a.free_r13 = guest_free_r13;
     return wtype::err_ok();
 }
 
@@ -4932,6 +4944,11 @@ fn compile_x64_emit_opt_bodies(
     var ssa_labels: i64[>..] = [];
     var ssa_done: bool[>..] = [];
     var ssa_dispatches: i64[>..] = [];
+    var ssa_wide_args: bool[>..] = [];
+    let ssa_wide_abi = library || a.free_r13_r14;
+    let ssa_six_abi = !ssa_wide_abi && a.free_r13;
+    let ssa_abi_mode: i64 = if ssa_wide_abi { 2 } else if ssa_six_abi { 1 } else { 0 };
+    let ssa_wide_regs: i64 = if ssa_six_abi { 6 } else { 7 };
     if use_ssa {
         var skip: bool[>..] = [];
         for bi in m.bodies.len { skip.push(use_dce && live_funcs[bi] == 0 || use_icf && canon[bi] != (bi as i32)); }
@@ -4940,7 +4957,30 @@ fn compile_x64_emit_opt_bodies(
         leave.resize(m.bodies.len, false);
         if !x64_optimize && x64_count_path.len == 0 { for bi in m.bodies.len { if !skip[bi] { x64_leave_loops(a, m, bi, canon, leave); } } }
         if program && !x64_optimize { ssa_leave_cold(m, leave); }
-        ssa_bodies(a, m, skip, leave, fast_lbls, func_lbls, traps, all_cold_stubs, stack_trap, library, ssa_labels, ssa_done, ssa_dispatches);
+        if (ssa_wide_abi || ssa_six_abi) && !library {
+            var refd = x64_referenced(m, func_lbls.len);
+            if use_icf {
+                for bi in 0..m.bodies.len {
+                    if canon[bi] >= 0 && refd[(m.imported_funcs as i64) + bi] { refd[(m.imported_funcs as i64) + (canon[bi] as i64)] = true; }
+                }
+                for bi in 0..m.bodies.len {
+                    if canon[bi] >= 0 && refd[(m.imported_funcs as i64) + (canon[bi] as i64)] { refd[(m.imported_funcs as i64) + bi] = true; }
+                }
+            }
+            let sig_lim: i64 = if ssa_six_abi { 6 } else { SSA_LIBRARY_RESULTS };
+            ssa_wide_args.resize(func_lbls.len, false);
+            for bi in 0..m.bodies.len {
+                let f = (m.imported_funcs as i64) + bi;
+                if refd[f] { continue; }
+                let ty = m.subtypes[m.functions[bi]];
+                if !ssa_signature(m, ty, sig_lim) { continue; }
+                if vs_fast_scalar_params(m, ty) > 5 {
+                    ssa_wide_args[f] = true;
+                    fast_lbls[f] = -1;
+                }
+            }
+        }
+        ssa_bodies(a, m, skip, leave, fast_lbls, func_lbls, traps, all_cold_stubs, stack_trap, library, ssa_labels, ssa_done, ssa_dispatches, ssa_wide_args);
         x64_map_record(func_lbls, fast_lbls);
         if x64_map_functions {
             for bi in m.bodies.len {
@@ -4973,7 +5013,7 @@ fn compile_x64_emit_opt_bodies(
         if use_ssa {
             if ssa_done[bi] { continue; }
             let sfi = (m.imported_funcs as i64) + bi;
-            if ssa_labels[sfi] >= 0 && fast_lbls[sfi] < 0 { ssa_register_entry(ssa_labels, a, m, sfi, func_lbls[sfi], library); }
+            if ssa_labels[sfi] >= 0 && fast_lbls[sfi] < 0 { ssa_register_entry(ssa_labels, a, m, sfi, func_lbls[sfi], library, ssa_abi_mode, if sfi < ssa_wide_args.len && ssa_wide_args[sfi] { ssa_wide_regs } else { 5 }); }
         }
         if fast_lbls[(m.imported_funcs as i64) + bi] < 0 { x64_align_entry(a); }
         // Only guest functions have offsets in WTCOUNT1. The support
@@ -5024,7 +5064,7 @@ fn compile_x64_emit_opt_bodies(
     x64_flush_cold(a);
     if use_ssa {
         for bi in 0..m.bodies.len {
-            if ssa_done[bi] { let sfi = (m.imported_funcs as i64) + bi; ssa_stack_entry(ssa_labels, a, m, sfi, func_lbls[sfi], library); }
+            if ssa_done[bi] { let sfi = (m.imported_funcs as i64) + bi; ssa_stack_entry(ssa_labels, a, m, sfi, func_lbls[sfi], library, if sfi < ssa_wide_args.len && ssa_wide_args[sfi] { ssa_wide_regs } else { 5 }); }
         }
         let referenced = x64_referenced(m, if ssa_dispatches.len > 0 { func_lbls.len } else { 0 });
         for label, ty in ssa_dispatches {
@@ -5355,7 +5395,7 @@ fn compile_x64_emit_all(
         if m.has_start {
             x64_call(a, func_lbls[m.start_func]);
             store_check_exception(a,a.uncaught);
-            if !a.free_r13_r14 { x64_mov_mr(a, true, R15, 40, R13); }
+            if !a.free_r13_r14 && !a.free_r13 { x64_mov_mr(a, true, R15, 40, R13); }
         }
         x64_pop(a, R9); x64_pop(a, R8);
         x64_pop(a, RCX); x64_pop(a, RDX); x64_pop(a, RSI); x64_pop(a, RDI);
@@ -5942,6 +5982,11 @@ fn compile_x64_with_labels<Finish,Bind>(
     // Trusted memory64 code hardly reads the memory length, so R13 can hold locals.
     a.free_r13_r14 = !x64_optimize && can_free_r14_nosup && (m.memories[0].index_type == wtype::IndexType.I32 || x64_trusted_memory);
     a.free_r14 = !x64_optimize && can_free_r14_nosup && !a.free_r13_r14 && m.memories[0].index_type == wtype::IndexType.I64;
+    a.free_r13 = !a.free_r13_r14 && x64_trusted_memory && !cdylib && !a.windows_abi && !spectre && !debug_info
+        && !a.recording_layout && pblobs == null && !has_session && pgo == null && thread < 0 && a.platform_call < 0
+        && m.imported_memories == 0 && m.memories.len == 1 && !m.memories[0].shared
+        && m.memories[0].page_size_log2 == 16 && m.globals.len <= 2000 && m.imported_globals == 0
+        && !x64_module_has_gc(m);
 
     if !library && !needs_sup {
         var numbers = SupportCode {};

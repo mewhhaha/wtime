@@ -420,7 +420,7 @@ fn a64_primitive(a: A64Asm&, lib: const wdec::Module&, imp: wdec::ImportRec,
         a64_add_rr(a,true,0,0,3);
     } else if name == "guest_append" || name == "append_buffer" {
         a64_append(a,reserve,wide,name == "append_buffer",trap);
-    } else if name == "argc" { a64_ldr64_uoff(a,0,26,ARM_ARGC); }
+    } else if name == "reserve_guest" { a64_mov_imm64(a,0,0); } else if name == "argc" { a64_ldr64_uoff(a,0,26,ARM_ARGC); }
     else if name == "env_count" { a64_ldr64_uoff(a,0,26,ARM_ENV_COUNT); }
     else if name == "env_keys" { a64_add_imm(a,true,0,26,ARM_KEYS); }
     else if name == "envp" { a64_ldr64_uoff(a,0,26,ARM_ENVP); }

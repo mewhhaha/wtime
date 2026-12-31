@@ -184,6 +184,25 @@ fn ssa_lower_simd(s: Ssa&, b: i64, v: i64, isa: i32) {
         ssa_finish(s, b, x.op, v, u);
         return;
     }
+    if !s.guarded && k == SV_EXTRACT && (sub == 29 || sub == 27) && s.values[x.a].op == 0xFD00 {
+        let load = s.values[x.a];
+        let off = (x.imm as i64) * (if sub == 29 { 8 } else { 4 });
+        let disp = (load.b as i64) + off;
+        let ok = if (load.b as i64) < -(SSA_FAR_ZERO / 2) { disp < -(SSA_FAR_ZERO / 2) } else { ssa_fits(disp) && (s.far == 0 || disp < 0x7FFF0000) };
+        if ok && ssa_absorb(s, b, x.a) {
+            let new_op: u16 = if sub == 29 { 0x29 } else { 0x28 };
+            s.values[v].op = new_op;
+            s.values[v].a = load.a;
+            s.values[v].b = disp as! i32;
+            s.values[v].scale = load.scale;
+            s.values[v].zero = sub == 27;
+            s.values[v].stamp = s.ra_writes as! i32;
+            let u = ssa_begin(s);
+            ssa_use_load(s, v);
+            ssa_finish(s, b, new_op, v, u);
+            return;
+        }
+    }
     let p = if ssa_is_zero(s, x.a) && sub == 13 { x.a } else { ssa_reg(s, b, x.a) };
     s.values[v].a = p as! i32;
     if x.b < 0 {

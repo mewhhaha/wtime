@@ -58,6 +58,7 @@ const SO_CLEAR: u16 = 19;  // makes c bytes at index a zero, 4 to 128
 const SO_SWAP: u16 = 20;   // a with its bytes in reverse order, or the lower four of them if zero is set
 const SO_RECORD: u16 = 22; // the address of a part of `tables`, minus c. The upper half of imm is its start, the lower one its length
 const SO_BORROW: u16 = 21; // a minus the highest bit of b, or plus that bit if scale is 1
+const SO_CAS: u16 = 23;    // inline lock cmpxchg [r12 + arg0], arg3 with old in RAX
 
 const ST_INT: u8 = 0;
 const ST_F32: u8 = 1;
@@ -179,15 +180,19 @@ root struct Ssa {
     tries: i64 = 0,            // left for the search for the bounds of a number
     guarded: bool = false,     // accesses to memory can trap
     library: bool = false,     // functions share the registers as libraries do
+    wide_abi: bool = false,    // RSI and R10 are volatile (library or free_r13_r14)
+    six_abi: bool = false,     // RSI is volatile, R10+R13 are preserved (free_r13 -> 6 vol / 6 pres)
     checks: bool = false,      // addresses need a comparison with the length of memory first
     least: u64 = 0,            // the length of memory at the start
     memory64: bool = false,
     far: i64 = 0, // where R14 points in memory 0 if that is beyond 2 GiB, see ssa_place
     isa: i32 = 0,
     stack_trap: i64 = -1,
+    cas_func: i64 = -1,        // env.wt_word_cas import index when !guarded
     vol: u32 = 0,              // registers that calls change, and that they preserve
     pres: u32 = 0,
     labels: i64[>..] = [],     // register entries by function
+    wide_args: bool[>..] = [], // functions that pass up to 7 scalar params in registers
     dispatch: i64[>..] = [],   // for each type, where calls through a table go, or -1
     writes: bool[>..] = [],    // functions that may change memory or globals
     // For the function.
@@ -251,6 +256,7 @@ root struct Ssa {
     ra_active: i64[32] = [-1; 32],
     ra_inactive: i64[>..] = [],
     ra_change: i64 = 0,
+    ra_scan_pos: i64 = 0,
     ra_queue: i64[>..] = [],
     ra_parted: u64[>..] = [],
     ra_cut: u64[>..] = [],
@@ -278,11 +284,17 @@ root struct Ssa {
     extra: i64 = 0,               // how many of them come on the stack
     ra_out_bytes: i64 = 0,
     ra_frame: i64 = 0,
+    ra_bare_delta: i64 = 0,       // ra_frame + pushes * 8: offset shift between framed and bare blocks
     ra_back: i64 = 0,             // offset from RSP of the results that the caller reads from the stack
     ra_checked: bool = false,     // the function looks whether the stack has room
     ra_part: i64 = -1,            // the first block of ra_layout that a call may come before, or -1
+    ra_frame_freq: f64 = 1.0,     // frequency of entering the framed part when ra_part > 0
     bare: bool = false,           // the block being emitted runs without the frame
     ra_movis: i64[>..] = [],      // constants in registers of the current block
+    ra_hoist_to: i64[>..] = [],   // preheader block where a loop block's 64-bit constants live, or -1
+    ra_hoist_lo: i64[>..] = [],   // slice range in ra_hoist_pool for each preheader block
+    ra_hoist_hi: i64[>..] = [],
+    ra_hoist_pool: i64[>..] = [], // pairs (const_value_id, movi_value_id)
     ra_writes: i64 = 0,
     ra_batch: SsaMove[>..] = [],
 }
@@ -582,20 +594,32 @@ fn ssa_close(s: Ssa&, b: i64, from: i64, to: i64, h: i64, moved: i64, out: i64) 
 // ---- Copies of small blocks ----
 
 // Counts the instructions of a block up to a limit. Calls and stores count as too many.
-fn ssa_size(s: const Ssa&, m: const wdec::Module&, b: i64, limit: i64) -> i64 {
+fn ssa_size(s: const Ssa&, m: const wdec::Module&, b: i64, limit: i64, allow_store: bool = false) -> i64 {
     var n: i64 = 0;
     var r = s.blocks[b].first;
     while r >= 0 {
         for ip in s.ranges[r].from..s.ranges[r].to {
             let op = m.insns[ip].opcode;
             if op == 0x02 || op == 0x0B { continue; }
-            if op == 0x10 || op == 0x11 || op >= 0x36 && op <= 0x3E || op == 0x24 || op == 0x40 || op >= 0xFC00 { return limit + 1; }
+            if op == 0x10 || op == 0x11 || (!allow_store && op >= 0x36 && op <= 0x3E) || op == 0x24 || op == 0x40 || op >= 0xFC00 { return limit + 1; }
             n += 1;
             if n > limit { return n; }
         }
         r = s.ranges[r].next;
     }
     return n;
+}
+
+fn ssa_has_call(s: const Ssa&, m: const wdec::Module&, b: i64) -> bool {
+    var r = s.blocks[b].first;
+    while r >= 0 {
+        for ip in s.ranges[r].from..s.ranges[r].to {
+            let op = m.insns[ip].opcode;
+            if op == 0x10 || op == 0x11 || op == 0x40 || op == 0xFC0A || op == 0xFC0B { return true; }
+        }
+        r = s.ranges[r].next;
+    }
+    return false;
 }
 
 // The size of a small block, where copies of locals are free because they only give values other names.
@@ -628,6 +652,7 @@ recursive fn ssa_left(s: const Ssa&, m: const wdec::Module&, b: i64, local: i64,
     var constant = false;    // whether the last instruction left a constant
     var last: i64 = 0;
     var source: i64 = -1;    // the local that the last instruction read
+    var source_at: i64 = 0;
     var from: i64 = -1;      // the local that the wanted one is a copy of, and where in the block that was
     var at: i64 = 0;
     var i: i64 = 0;
@@ -641,14 +666,18 @@ recursive fn ssa_left(s: const Ssa&, m: const wdec::Module&, b: i64, local: i64,
             let ins = m.insns[ip];
             let op = ins.opcode;
             if op == 0x02 || op == 0x0B { continue; }
-            if op == 0x41 { constant = true; last = ins.a as i64; source = -1; continue; }
+            if op == 0x41 { constant = true; last = (ins.a as! u32) as i64; source = -1; continue; }
+            if op == 0x42 { constant = true; last = ins.u64_val as! i64; source = -1; continue; }
             if (op == 0x21 || op == 0x22) && (ins.a as i64) == local { found = constant; value = last; from = source; at = i - 1; }
             if op != 0x22 { constant = false; source = -1; }
-            if op == 0x20 { source = ins.a as i64; }
+            if op == 0x20 { source = ins.a as i64; source_at = i - 1; }
         }
         r = s.ranges[r].next;
     }
-    if local < 0 { return constant, last; }
+    if local < 0 {
+        if !constant && source >= 0 && depth > 0 { let known, x = ssa_left(s, m, b, source, source_at, depth - 1); return known, x; }
+        return constant, last;
+    }
     if from >= 0 && depth > 0 { let known, x = ssa_left(s, m, b, from, at, depth - 1); return known, x; }
     return found, value;
 }
@@ -664,24 +693,28 @@ fn ssa_decided(s: const Ssa&, m: const wdec::Module&, p: i64, b: i64) -> bool, b
     var set_value: i64[SSA_SETS] = [0; SSA_SETS];
     var sets: i64 = 0;
     if s.blocks[b].moved > 0 {
-        known[0], value[0] = ssa_left(s, m, p, -1);
-        n = 1;
-        if s.blocks[b].moved > 1 { return false, false; }
+        let m_in = s.blocks[b].moved;
+        if m_in > 4 { return false, false; }
+        known[m_in - 1], value[m_in - 1] = ssa_left(s, m, p, -1);
+        n = m_in;
     }
     var r = s.blocks[b].first;
     while r >= 0 {
         if r != s.blocks[b].first {
             // Only the values that move along stay on top of the stack. Those below them are not known here.
             let moved = s.ranges[r].moved;
-            if moved > 1 || moved > n { return false, false; }
-            if moved == 1 { known[0] = known[n - 1]; value[0] = value[n - 1]; }
+            if moved > 4 || moved > n { return false, false; }
+            for k in 0..moved { known[k] = known[n - moved + k]; value[k] = value[n - moved + k]; }
             n = moved;
         }
         for ip in s.ranges[r].from..s.ranges[r].to {
             let ins = m.insns[ip];
             let op = ins.opcode;
             if op == 0x02 || op == 0x0B { continue; }
-            if op == 0x20 {
+            if op == 0x1A {
+                if n < 1 { return false, false; }
+                n -= 1;
+            } else if op == 0x20 {
                 if n >= 4 { return false, false; }
                 var k = sets - 1;
                 while k >= 0 && locals[k] != ins.a as i64 { k -= 1; }
@@ -690,7 +723,10 @@ fn ssa_decided(s: const Ssa&, m: const wdec::Module&, p: i64, b: i64) -> bool, b
                 n += 1;
             } else if op == 0x41 {
                 if n >= 4 { return false, false; }
-                known[n] = true; value[n] = ins.a as i64; n += 1;
+                known[n] = true; value[n] = (ins.a as! u32) as i64; n += 1;
+            } else if op == 0x42 {
+                if n >= 4 { return false, false; }
+                known[n] = true; value[n] = ins.u64_val as! i64; n += 1;
             } else if op == 0x21 || op == 0x22 {
                 if n < 1 || sets == SSA_SETS { return false, false; }
                 locals[sets] = ins.a as i64; set_known[sets] = known[n - 1]; set_value[sets] = value[n - 1];
@@ -698,12 +734,38 @@ fn ssa_decided(s: const Ssa&, m: const wdec::Module&, p: i64, b: i64) -> bool, b
                 if op == 0x21 { n -= 1; }
             } else if op == 0x45 {
                 if n < 1 { return false, false; }
+                value[n - 1] = if (value[n - 1] as! u32) == 0 { 1 } else { 0 };
+            } else if op == 0x50 {
+                if n < 1 { return false, false; }
                 value[n - 1] = if value[n - 1] == 0 { 1 } else { 0 };
-            } else if op == 0x46 || op == 0x47 {
+            } else if op >= 0x46 && op <= 0x4F {
                 if n < 2 { return false, false; }
                 n -= 1;
                 known[n - 1] = known[n - 1] && known[n];
-                value[n - 1] = if (value[n - 1] == value[n]) == (op == 0x46) { 1 } else { 0 };
+                let a = value[n - 1] as! u32;
+                let b = value[n] as! u32;
+                let sa = a as! i32;
+                let sb = b as! i32;
+                let r = if op == 0x46 { a == b } else if op == 0x47 { a != b }
+                    else if op == 0x48 { sa < sb } else if op == 0x49 { a < b }
+                    else if op == 0x4A { sa > sb } else if op == 0x4B { a > b }
+                    else if op == 0x4C { sa <= sb } else if op == 0x4D { a <= b }
+                    else if op == 0x4E { sa >= sb } else { a >= b };
+                value[n - 1] = if r { 1 } else { 0 };
+            } else if op >= 0x51 && op <= 0x5A {
+                if n < 2 { return false, false; }
+                n -= 1;
+                known[n - 1] = known[n - 1] && known[n];
+                let sa = value[n - 1];
+                let sb = value[n];
+                let a = sa as! u64;
+                let b = sb as! u64;
+                let r = if op == 0x51 { sa == sb } else if op == 0x52 { sa != sb }
+                    else if op == 0x53 { sa < sb } else if op == 0x54 { a < b }
+                    else if op == 0x55 { sa > sb } else if op == 0x56 { a > b }
+                    else if op == 0x57 { sa <= sb } else if op == 0x58 { a <= b }
+                    else if op == 0x59 { sa >= sb } else { a >= b };
+                value[n - 1] = if r { 1 } else { 0 };
             } else { return false, false; }
         }
         r = s.ranges[r].next;
@@ -727,6 +789,8 @@ fn ssa_append(s: Ssa&, p: i64, b: i64) {
     s.blocks[p].term = s.blocks[b].term;
     s.blocks[p].s0 = s.blocks[b].s0;
     s.blocks[p].s1 = s.blocks[b].s1;
+    s.blocks[p].table = s.blocks[b].table;
+    s.blocks[p].table_len = s.blocks[b].table_len;
     s.blocks[p].out = s.blocks[b].out;
 }
 
@@ -792,6 +856,36 @@ fn ssa_decide(s: Ssa&, m: const wdec::Module&, p: i64) -> bool {
     return false;
 }
 
+// True when b is a tiny (<= 2 op) branch reading a local that p just set (e.g. from an inlined bool helper).
+fn ssa_local_branch(s: const Ssa&, m: const wdec::Module&, p: i64, b: i64) -> bool {
+    if s.blocks[b].moved != 0 || !ssa_small(s, m, b, 2) { return false; }
+    var first_local: i64 = -1;
+    var r = s.blocks[b].first;
+    while r >= 0 {
+        for ip in s.ranges[r].from..s.ranges[r].to {
+            let op = m.insns[ip].opcode;
+            if op == 0x02 || op == 0x0B { continue; }
+            if op == 0x20 { first_local = m.insns[ip].a as i64; break; }
+            return false;
+        }
+        if first_local >= 0 { break; }
+        r = s.ranges[r].next;
+    }
+    if first_local < 0 { return false; }
+    var last_set: i64 = -1;
+    r = s.blocks[p].first;
+    while r >= 0 {
+        for ip in s.ranges[r].from..s.ranges[r].to {
+            let op = m.insns[ip].opcode;
+            if op == 0x02 || op == 0x0B { continue; }
+            if op == 0x21 || op == 0x22 { last_set = m.insns[ip].a as i64; }
+            else { last_set = -1; }
+        }
+        r = s.ranges[r].next;
+    }
+    return last_set == first_local;
+}
+
 fn ssa_thread(s: Ssa&, m: const wdec::Module&) {
     // Blocks that only call a function without parameters and stop are the same everywhere.
     s.trap_calls.clear();
@@ -831,9 +925,10 @@ fn ssa_thread(s: Ssa&, m: const wdec::Module&) {
                 if b == p { break; }
                 let term = s.blocks[b].term;
                 var copy = false;
-                if term == SO_RET { copy = ssa_size(s, m, b, 6) <= 6; }
+                if term == SO_RET { copy = ssa_size(s, m, b, 6) <= 6 || ssa_has_call(s, m, p) && ssa_size(s, m, b, 24, true) <= 24; }
                 else if term == SO_BRANCH {
                     if s.blocks[b].loop_start { copy = s.rotate && ssa_rotates(s, m, b); }
+                    else if s.blocks[p].first >= 0 && (s.blocks[b].moved > 0 && ssa_small(s, m, b, 2) || ssa_local_branch(s, m, p, b)) { copy = true; }
                 }
                 if copy { ssa_append(s, p, b); }
                 else if !ssa_decide(s, m, p) { break; }
@@ -843,8 +938,81 @@ fn ssa_thread(s: Ssa&, m: const wdec::Module&) {
             p += 1;
         }
     }
+    // Merge single-predecessor fallthrough blocks left after jump threading (restores true PGO counts & compare-branch folding).
+    ssa_order(s, false);
+    var pcnt: i32[>..] = [];
+    pcnt.resize(s.blocks.len, 0);
+    for b in s.order {
+        let n = ssa_succ_count(s, b);
+        for k in 0..n {
+            let t = ssa_succ(s, b, k);
+            if t >= 0 { pcnt[t] += 1; }
+        }
+    }
+    var dead: bool[>..] = [];
+    dead.resize(s.blocks.len, false);
+    for p in s.order {
+        if dead[p] || s.blocks[p].first < 0 { continue; }
+        while s.blocks[p].term == SO_JUMP {
+            let b = s.blocks[p].s0;
+            if b <= 0 || b == p || dead[b] || pcnt[b] != 1 || s.blocks[b].loop_start || s.blocks[b].term == SO_TABLE { break; }
+            ssa_append(s, p, b);
+            dead[b] = true;
+        }
+    }
     let count = s.blocks.len;
     for b in 0..count { ssa_unroll(s, m, b); }
+    ssa_split_rets(s, m);
+}
+
+// Splits small SO_RET blocks reached by both call-free and post-call paths so bare fast paths can return without building a frame.
+fn ssa_split_rets(s: Ssa&, m: const wdec::Module&) {
+    ssa_order(s, false);
+    let nb = s.blocks.len;
+    var framed: bool[>..] = [];
+    framed.resize(nb, false);
+    s.work.clear();
+    for b in s.order {
+        var r = s.blocks[b].first;
+        var has = false;
+        while r >= 0 && !has {
+            for ip in s.ranges[r].from..s.ranges[r].to {
+                let ins = m.insns[ip];
+                let op = ins.opcode;
+                if op == 0x10 && (ins.a as i64) == s.cas_func { continue; }
+                if op == 0x10 || op == 0x11 || op == 0x40 || op == 0xFC0A || op == 0xFC0B { has = true; break; }
+            }
+            r = s.ranges[r].next;
+        }
+        if has { framed[b] = true; s.work.push(b); }
+    }
+    if s.work.len == 0 || framed[0] { return; }
+    while s.work.len > 0 {
+        let b = s.work[s.work.len - 1];
+        s.work.pop();
+        for k in 0..ssa_succ_count(s, b) {
+            let t = ssa_succ(s, b, k);
+            if t >= 0 && !framed[t] { framed[t] = true; s.work.push(t); }
+        }
+    }
+    var bare_copy: i64[>..] = [];
+    bare_copy.resize(nb, -1);
+    for b in s.order {
+        if framed[b] { continue; }
+        let n = ssa_succ_count(s, b);
+        for k in 0..n {
+            let t = ssa_succ(s, b, k);
+            if t < 0 || !framed[t] || s.blocks[t].term != SO_RET { continue; }
+            if ssa_has_call(s, m, t) || ssa_size(s, m, t, 6) > 6 { continue; }
+            if bare_copy[t] < 0 {
+                let c = ssa_new_block(s, s.blocks[t].h, s.blocks[t].moved);
+                if s.blocks[t].first >= 0 { ssa_append(s, c, t); }
+                else { s.blocks[c].term = SO_RET; s.blocks[c].out = s.blocks[t].out; }
+                bare_copy[t] = c;
+            }
+            ssa_set_succ(s, b, k, bare_copy[t]);
+        }
+    }
 }
 
 // Repeats the body of a short loop without other branches, so that fewer jumps are taken. Each copy can leave the loop.
@@ -901,13 +1069,13 @@ fn ssa_set_succ(s: Ssa&, b: i64, k: i64, t: i64) {
 }
 
 // Finds the blocks that can be reached, in reverse postorder.
-fn ssa_order(s: Ssa&) {
+fn ssa_order(s: Ssa&, collapse: bool = true) {
     s.order.clear();
     s.work.clear();
     for b in 0..s.blocks.len {
         s.blocks[b].rpo = -1;
         s.blocks[b].preds = 0;
-        if s.blocks[b].term != SO_TABLE { continue; }
+        if !collapse || s.blocks[b].term != SO_TABLE { continue; }
         let t = ssa_succ(s, b, 0);
         var only = true;
         for k in 1..s.blocks[b].table_len { if ssa_succ(s, b, k) != t { only = false; break; } }
@@ -2276,6 +2444,130 @@ fn ssa_settled(s: const Ssa&, p: i64, at: i64, x: i64, w32: bool) -> bool, u64 {
     return false, 0;
 }
 
+// Extracts (target_val, mask, k, eq, is_eq_test) from a bitmask condition, or target_val = -1.
+// For (x & M) != 0: returns (x, M, 0, false, false).
+// For (x & M) == K or != K: returns (x, M, K, op==eq, true).
+fn ssa_bit_test(s: const Ssa&, c: i64) -> i64, u64, u64, bool, bool {
+    if c < 0 { return -1, 0, 0, false, false; }
+    let v = s.values[c];
+    if (v.op == 0x71 || v.op == 0x83) && v.a >= 0 && v.b >= 0 && ssa_is_const(s, v.b) {
+        let m = if v.op == 0x71 { s.values[v.b].imm & 0xFFFFFFFF } else { s.values[v.b].imm };
+        return v.a as i64, m, 0, false, false;
+    }
+    if (v.op == 0x46 || v.op == 0x47 || v.op == 0x51 || v.op == 0x52) && v.a >= 0 && v.b >= 0 && ssa_is_const(s, v.b) {
+        let w32 = v.op <= 0x47;
+        let eq = v.op == 0x46 || v.op == 0x51;
+        let k = if w32 { s.values[v.b].imm & 0xFFFFFFFF } else { s.values[v.b].imm };
+        let a = s.values[v.a];
+        if (a.op == 0x71 || a.op == 0x83) && a.a >= 0 && a.b >= 0 && ssa_is_const(s, a.b) && (!w32 || a.op == 0x71 || a.zero) {
+            let m = if a.op == 0x71 || w32 { s.values[a.b].imm & 0xFFFFFFFF } else { s.values[a.b].imm };
+            return a.a as i64, m, k, eq, true;
+        }
+    }
+    return -1, 0, 0, false, false;
+}
+
+// Applies one dominating branch condition gc (holding when holds==true) to known bitmasks of target_x.
+fn ssa_bit_gate(s: const Ssa&, gc: i64, holds: bool, target_x: i64, must_one: u64&, must_zero: u64&, ineq_m: u64[4]&, ineq_k: u64[4]&, ineq_n: i64&) {
+    if gc < 0 { return; }
+    let v = s.values[gc];
+    if (v.op == 0x46 || v.op == 0x47 || v.op == 0x51 || v.op == 0x52) && v.a as i64 == target_x && v.b >= 0 && ssa_is_const(s, v.b) {
+        let eq = (v.op == 0x46 || v.op == 0x51) == holds;
+        if eq {
+            let full: u64 = if v.op <= 0x47 { 0xFFFFFFFF } else { ~(0 as u64) };
+            let k = s.values[v.b].imm & full;
+            must_one |= k;
+            must_zero |= full & ~k;
+        }
+        return;
+    }
+    let x, m, k, eq_op, is_eq = ssa_bit_test(s, gc);
+    if x != target_x || m == 0 { return; }
+    if !is_eq {
+        if !holds { must_zero |= m; }
+        else if (m & (m - 1)) == 0 { must_one |= m; }
+        else if ineq_n < 4 { ineq_m[ineq_n] = m; ineq_k[ineq_n] = 0; ineq_n += 1; }
+        return;
+    }
+    let eq_holds = eq_op == holds;
+    if eq_holds {
+        must_one |= k & m;
+        must_zero |= m & ~k;
+    } else if (k & ~m) == 0 && ineq_n < 4 {
+        ineq_m[ineq_n] = m;
+        ineq_k[ineq_n] = k;
+        ineq_n += 1;
+    }
+}
+
+// Decides a bitmask branch condition c using dominating bitmask tests along the dominator chain.
+fn ssa_recall_bits(s: Ssa&, b: i64, c: i64) -> i64 {
+    let target_x, n, k, eq_op, is_eq = ssa_bit_test(s, c);
+    if target_x < 0 || n == 0 { return c; }
+    var must_one: u64 = 0;
+    var must_zero: u64 = 0;
+    var ineq_m: u64[4] = [0; 4];
+    var ineq_k: u64[4] = [0; 4];
+    var ineq_n: i64 = 0;
+    var at = b;
+    for _ in 0..SSA_GATES {
+        at = s.blocks[at].gate;
+        if at == 0 { break; }
+        let p = s.blocks[at].idom;
+        if s.blocks[p].term == SO_BRANCH {
+            let holds = s.blocks[p].s0 == at;
+            var gc = s.blocks[p].cond;
+            let joins: u16 = if holds { 0x71 } else { 0x72 };
+            for _ in 0..8 {
+                let w = s.values[gc];
+                if w.op == joins && w.a >= 0 && w.b >= 0 && !ssa_is_const(s, w.b) {
+                    ssa_bit_gate(s, w.a, holds, target_x, must_one, must_zero, ineq_m, ineq_k, ineq_n);
+                    gc = w.b;
+                } else { break; }
+            }
+            ssa_bit_gate(s, gc, holds, target_x, must_one, must_zero, ineq_m, ineq_k, ineq_n);
+        }
+        at = p;
+    }
+    if must_one == 0 && must_zero == 0 && ineq_n == 0 { return c; }
+    for _ in 0..2 {
+        var progress = false;
+        for i in 0..ineq_n {
+            let im = ineq_m[i];
+            let ik = ineq_k[i];
+            let known = must_one | must_zero;
+            let unk = im & ~known;
+            if unk != 0 && (unk & (unk - 1)) == 0 {
+                if (must_one & im) == (ik & ~unk) && (must_zero & im & ik) == 0 {
+                    if (ik & unk) == 0 { must_one |= unk; } else { must_zero |= unk; }
+                    progress = true;
+                }
+            }
+        }
+        if !progress { break; }
+    }
+    // Contradiction check (unreachable path): don't fold arbitrarily.
+    if (must_one & must_zero) != 0 { return c; }
+    if !is_eq {
+        if (n & must_one) != 0 { return ssa_const(s, 1); }
+        if (n & ~must_zero) == 0 { return ssa_const(s, 0); }
+        for i in 0..ineq_n {
+            if ineq_k[i] == 0 && (ineq_m[i] & n) == ineq_m[i] { return ssa_const(s, 1); }
+        }
+        return c;
+    }
+    if (k & ~n) != 0 || (n & must_one & ~k) != 0 || (n & must_zero & k) != 0 {
+        return ssa_const(s, if eq_op { 0 } else { 1 });
+    }
+    if (n & ~(must_one | must_zero)) == 0 {
+        return ssa_const(s, if eq_op { 1 } else { 0 });
+    }
+    for i in 0..ineq_n {
+        if ineq_m[i] == n && ineq_k[i] == k { return ssa_const(s, if eq_op { 0 } else { 1 }); }
+    }
+    return c;
+}
+
 // The condition of a branch at the end of b as far as the branches on the way there leave it open.
 recursive fn ssa_recall(s: Ssa&, b: i64, c: i64) -> i64 {
     s.steps -= 1;
@@ -2299,6 +2591,8 @@ recursive fn ssa_recall(s: Ssa&, b: i64, c: i64) -> i64 {
         }
         at = p;
     }
+    let bit_res = ssa_recall_bits(s, b, c);
+    if bit_res != c { return bit_res; }
     if x.op != 0x72 {
         s.steps -= 20;
         return if s.steps < 0 { c } else { ssa_decide_compare(s, b, c) };
