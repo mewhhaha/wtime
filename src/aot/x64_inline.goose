@@ -78,7 +78,7 @@ const INLINE_WARM: i64 = 12;
 const INLINE_COLD: i64 = 6;
 
 // `deep`: the optimizing compiler takes functions of any size, with any number
-// of locals and up to five results.
+// of locals and up to sixteen results.
 fn inline_analyze_callee(m: const wdec::Module&, bi: i64, cdylib: bool = false, deep: bool = false, cas_func: i64 = -1) -> InlineCalleeInfo {
     var info = InlineCalleeInfo {};
     let body = m.bodies[bi];
@@ -86,7 +86,7 @@ fn inline_analyze_callee(m: const wdec::Module&, bi: i64, cdylib: bool = false, 
     let end = body.insns_start + body.insns_len;
     if m.insns[end - 1].opcode != 0x0B { return info; }
     let ty = m.subtypes[m.functions[bi]];
-    if ty.len2 > (if deep { 5 } else { 1 }) || !deep && (body.locals_len > 24 || ty.len1 + body.locals_len > 32) { return info; }
+    if ty.len2 > (if deep { 16 } else { 1 }) || !deep && (body.locals_len > 24 || ty.len1 + body.locals_len > 32) { return info; }
     if cdylib && vs_library_signature(m, ty) {
         let code = m.insns[body.insns_start..end];
         if vs_numeric_leaf(code) || vs_guarded_leaf(code) { return info; }
