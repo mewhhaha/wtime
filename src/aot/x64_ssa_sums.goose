@@ -184,8 +184,9 @@ fn ssa_order_sum(s: Ssa&, b: i64, v: i64, end: i64) {
     for o, i in s.work { s.list[start + i] = o; }
     for k in 0..made {
         let o = inner[made - 1 - k] as i64;
-        let x = if left[k] <= -2 { inner[made + 1 + left[k]] } else { left[k] };
-        let y = if right[k] <= -2 { inner[made + 1 + right[k]] } else { right[k] };
+        var x = if left[k] <= -2 { inner[made + 1 + left[k]] } else { left[k] };
+        var y = if right[k] <= -2 { inner[made + 1 + right[k]] } else { right[k] };
+        if s.values[x].op == SO_CONST && s.values[y].op != SO_CONST { let t = x; x = y; y = t; }
         s.values[o].a = x;
         s.values[o].b = y;
         s.values[o].zero = op == 0x6A || op == 0x73 || op == 0x85 && s.values[x].zero && s.values[y].zero;

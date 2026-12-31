@@ -4130,6 +4130,243 @@ def run_library(so: Path, values) -> list[int]:
     return answers
 
 
+def check_pgo_fold_cmp_reuse_and_lea(aot: str, conf: str, tmp: Path) -> None:
+    # 1. cmp flag reuse (reg-imm and reg-reg, including swapped operands) in bare & non-bare fallthroughs,
+    #    plus and(cmp, 1) / and(load8_u, 0xff) / and(load16_u, 0xffff) folding,
+    #    plus ssa_order_sum constant canonicalization & SO_LEA matching for add(o, add/sub(a, imm)) and sub(add(a, b), imm).
+    wat = """(module
+  (memory 1)
+  (data (i32.const 0) "\\ff\\00\\34\\12\\00\\00\\00\\00")
+  (func $side (param i32) (result i32)
+    local.get 0
+    i32.const 7
+    i32.add)
+  (func (export "cmp_reuse_imm") (param i32) (result i32)
+    (local i32)
+    local.get 0
+    call $side
+    local.set 1
+    local.get 0
+    i32.const 32
+    i32.eq
+    if
+      unreachable
+    end
+    local.get 0
+    i32.const 32
+    i32.le_u
+    if
+      unreachable
+    end
+    local.get 1)
+  (func (export "cmp_reuse_bare") (param i32) (result i32)
+    local.get 0
+    i32.const 32
+    i32.eq
+    if
+      unreachable
+    end
+    local.get 0
+    i32.const 32
+    i32.le_u
+    if
+      unreachable
+    end
+    local.get 0
+    i32.const 1
+    i32.add)
+  (func (export "cmp_reuse_rr_swap") (param i32) (result i32)
+    (local $a i32) (local $b i32)
+    local.get 0
+    i32.const 16
+    i32.shr_u
+    local.set $a
+    local.get 0
+    i32.const 65535
+    i32.and
+    local.set $b
+    local.get $a
+    local.get $b
+    i32.eq
+    if
+      unreachable
+    end
+    local.get $b
+    local.get $a
+    i32.lt_u
+    if
+      unreachable
+    end
+    local.get $b
+    local.get $a
+    i32.sub)
+  (func (export "and_bool_load") (param i32) (result i32)
+    (local $v i32)
+    local.get 0
+    i32.const 5
+    i32.gt_u
+    i32.const 1
+    i32.and
+    if (result i32)
+      i32.const 0
+      i32.load8_u
+      i32.const 255
+      i32.and
+      i32.const 2
+      i32.load16_u
+      i32.const 65535
+      i32.and
+      i32.add
+    else
+      local.get 0
+      i32.const 3
+      i32.eq
+      i32.const 2
+      i32.and
+    end)
+  (func (export "lea_inner_const") (param i32) (result i32)
+    (local $s i32) (local $i i32) (local $x i32) (local $y i64)
+    i32.const 0
+    local.set $s
+    i32.const 0
+    local.set $i
+    (loop $lp
+      local.get $i
+      i32.const 1
+      i32.sub
+      local.get 0
+      i32.add
+      local.set $x
+      local.get $s
+      local.get $x
+      i32.add
+      i32.const 3
+      i32.sub
+      local.set $s
+      local.get $i
+      i32.const 1
+      i32.add
+      local.tee $i
+      i32.const 4
+      i32.lt_u
+      br_if $lp)
+    ;; 64-bit INT32_MIN subtraction must NOT overflow displacement in LEA
+    local.get 0
+    i64.extend_i32_u
+    i64.const 10
+    i64.add
+    i64.const -2147483648
+    i64.sub
+    local.set $y
+    local.get $s
+    local.get $y
+    i64.const 31
+    i64.shr_u
+    i32.wrap_i64
+    i32.add))"""
+    wasm = encode(conf, tmp, "pgo_cmp_lea", wat)
+    so = tmp / "pgo_cmp_lea.so"
+    run([aot, str(wasm), "--cdylib", "--backend", "x64", "--guard-pages", "--whole-program", "-o", str(so)])
+    assert call_cdylib_i32_trap(so, "cmp_reuse_imm", 32)[0] == 1
+    assert call_cdylib_i32_trap(so, "cmp_reuse_imm", 10)[0] == 1
+    assert call_cdylib_i32(so, "cmp_reuse_imm", 33) == (0, 40)
+    assert call_cdylib_i32_trap(so, "cmp_reuse_bare", 32)[0] == 1
+    assert call_cdylib_i32_trap(so, "cmp_reuse_bare", 5)[0] == 1
+    assert call_cdylib_i32(so, "cmp_reuse_bare", 40) == (0, 41)
+    assert call_cdylib_i32_trap(so, "cmp_reuse_rr_swap", (5 << 16) | 5)[0] == 1
+    assert call_cdylib_i32_trap(so, "cmp_reuse_rr_swap", (9 << 16) | 4)[0] == 1
+    assert call_cdylib_i32(so, "cmp_reuse_rr_swap", (4 << 16) | 9) == (0, 5)
+    assert call_cdylib_i32(so, "and_bool_load", 6) == (0, 0xFF + 0x1234)
+    assert call_cdylib_i32(so, "and_bool_load", 3) == (0, 0)
+    assert call_cdylib_i32(so, "and_bool_load", 5) == (0, 0)
+    # Verify lea_inner_const math for a=100: sum_{i=0..3} ((i-1 + 100) - 3) = 96+97+98+99 = 390;
+    # y = 110 - (-2147483648) = 2147483758 -> >>31 = 1 -> total = 391.
+    assert call_cdylib_i32(so, "lea_inner_const", 100) == (0, 391)
+    if shutil.which("objdump"):
+        dis = run(["objdump", "-d", str(so)]).stdout
+        guest = dis.split("<wtime_aot_abi_version>:")[0]
+        # cmp $0x20 appears once each in cmp_reuse_imm and cmp_reuse_bare (flag reuse across fallthrough).
+        assert guest.count("cmp    $0x20,") == 2, guest
+        assert "test   $0x1," not in guest, guest
+        assert "set" not in guest, guest
+        assert "lea    -0x3(" in guest, guest
+
+    # 2. PGO: clamped post-threading frequency enables branch folding & relative-frequency || short-circuiting.
+    pgo_wat = """(module
+  (memory 1)
+  (func (export "run") (param $n i32) (result i32)
+    (local $i i32) (local $c i32) (local $ok i32) (local $acc i32)
+    (loop $lp
+      local.get $i
+      i32.const 127
+      i32.and
+      local.set $c
+      ;; Short-circuit and chain creating a threaded merge block (pre-threading count >> last branch count)
+      local.get $c
+      i32.const 97
+      i32.ge_u
+      if (result i32)
+        local.get $c
+        i32.const 122
+        i32.le_u
+        if (result i32)
+          local.get $i
+          i32.const 7
+          i32.and
+          i32.const 3
+          i32.le_u
+        else
+          i32.const 0
+        end
+      else
+        i32.const 0
+      end
+      if
+        local.get $acc
+        i32.const 1
+        i32.add
+        local.set $acc
+      end
+      ;; Relative-frequency || inside a hot loop (exit taken < 2% of iterations)
+      local.get $c
+      i32.const 95
+      i32.eq
+      local.get $c
+      i32.const 36
+      i32.eq
+      i32.or
+      if
+        local.get $acc
+        i32.const 10
+        i32.add
+        local.set $acc
+      end
+      local.get $i
+      i32.const 1
+      i32.add
+      local.tee $i
+      local.get $n
+      i32.lt_u
+      br_if $lp)
+    local.get $acc))"""
+    pgo_wasm = encode(conf, tmp, "pgo_thread_sc", pgo_wat)
+    counts = tmp / "pgo_thread_sc.counts"
+    so_cnt = tmp / "pgo_thread_sc_cnt.so"
+    so_opt = tmp / "pgo_thread_sc_opt.so"
+    run([aot, str(pgo_wasm), "--cdylib", "--backend", "x64", "--guard-pages", "--whole-program",
+         "--count-blocks", str(counts), "-o", str(so_cnt)])
+    st, expected = call_cdylib_i32(so_cnt, "run", 1024)
+    assert st == 0
+    run([aot, str(pgo_wasm), "--cdylib", "--backend", "x64", "--guard-pages", "--whole-program",
+         "--block-counts", str(counts), "-o", str(so_opt)])
+    assert call_cdylib_i32(so_opt, "run", 1024) == (0, expected)
+    assert call_cdylib_i32(so_opt, "run", 300) == call_cdylib_i32(so_cnt, "run", 300)
+    if shutil.which("objdump"):
+        dis = run(["objdump", "-d", str(so_opt)]).stdout
+        # Both the threaded merge condition and the unlikely || should jump directly without setcc.
+        assert "sete " not in dis and "setbe " not in dis, dis
+
+
 def main() -> int:
     build_dir = ROOT / "build"
     if len(sys.argv) > 1:
@@ -4196,7 +4433,8 @@ def main() -> int:
         check_byte_filter_fused(aot, conf, cli, tmp)
         check_gemm_and_heap(aot, conf, cli, tmp)
         check_ecs_and_dce_and_compress(aot, conf, cli, tmp)
-    print("x64 opt regressions passed (scalar_trunc, stdin sizes, many locals, stack params, vector args, crc32_avx2_leaf_traps, memory64_probe_r14, min_len_ror, copy_root_dom_cmp, bb_only_self_assign, ubound_sib_movzx_vpair, scalar_fp, sse2_fill, baseline_vreg, named calls, shared lookups, backward copies, compact initializers, switches, byte_hash, word_hash, fused_filter, gemm, heapsort, ecs, dce, compressed_elf)")
+        check_pgo_fold_cmp_reuse_and_lea(aot, conf, tmp)
+    print("x64 opt regressions passed (scalar_trunc, stdin sizes, many locals, stack params, vector args, crc32_avx2_leaf_traps, memory64_probe_r14, min_len_ror, copy_root_dom_cmp, bb_only_self_assign, ubound_sib_movzx_vpair, scalar_fp, sse2_fill, baseline_vreg, named calls, shared lookups, backward copies, compact initializers, switches, byte_hash, word_hash, fused_filter, gemm, heapsort, ecs, dce, compressed_elf, pgo_fold_cmp_reuse_lea)")
     return 0
 
 

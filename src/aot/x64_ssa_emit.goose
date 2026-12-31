@@ -399,6 +399,18 @@ fn ssa_test_zero(a: X64Asm&, wide: bool, r: u8, cc: u8) -> u8 {
     return cc;
 }
 
+fn ssa_swap_cc(cc: u8) -> u8 {
+    if cc == CC_B { return CC_A; }
+    if cc == CC_A { return CC_B; }
+    if cc == CC_AE { return CC_BE; }
+    if cc == CC_BE { return CC_AE; }
+    if cc == CC_L { return CC_G; }
+    if cc == CC_G { return CC_L; }
+    if cc == CC_GE { return CC_LE; }
+    if cc == CC_LE { return CC_GE; }
+    return cc;
+}
+
 // A jump that leaves the flags as they are.
 fn ssa_jcc(a: X64Asm&, cc: u8, to: i64) {
     let known_z = a.zero_end == a.code.len && a.last_label_end < a.code.len;
@@ -489,7 +501,10 @@ fn ssa_flags(s: Ssa&, a: X64Asm&, v: i64, pos: i64) -> u8 {
     let ql = ssa_loc(s, c.b, pos);
     if ssa_is_gpr(ql) {
         let q = ql as! u8;
-        if a.cmp_end == a.code.len && a.last_label_end < a.code.len && a.cmp_wide == wide && !a.cmp_is_imm && a.cmp_a == p && a.cmp_b == q { return cc; }
+        if a.cmp_end == a.code.len && a.last_label_end < a.code.len && a.cmp_wide == wide && !a.cmp_is_imm {
+            if a.cmp_a == p && a.cmp_b == q { return cc; }
+            if a.cmp_a == q && a.cmp_b == p { return ssa_swap_cc(cc); }
+        }
         x64_alu_rr(a, wide, 0x39, p, q);
         a.cmp_end = a.code.len;
         a.cmp_a = p;
@@ -1008,14 +1023,19 @@ fn ssa_emit(s: Ssa&, a: X64Asm&, m: const wdec::Module&, params: i64, traps: X64
         let follow = if bi + 1 < layout.len { layout[bi + 1] } else { -1 };
         if s.bare && here.entry >= 0 { x64_bind(a, here.entry); ssa_enter(s, a); }
         else if here.entry >= 0 { apart.push(b); }
-        let fall = bi > 0 && here.preds == 1 && s.pred_pool[here.pred] == layout[bi - 1] && here.entry < 0
-            && here.bare == s.blocks[layout[bi - 1]].bare && s.blocks[layout[bi - 1]].term == SO_BRANCH && x64_count_path.len == 0;
-        let fwd_fall = fall || (bi > 0 && here.preds == 1 && s.pred_pool[here.pred] == layout[bi - 1] && here.entry < 0
-            && here.bare == s.blocks[layout[bi - 1]].bare && s.blocks[layout[bi - 1]].term == SO_JUMP && x64_count_path.len == 0);
+        var only = if bi > 0 { here.only } else { -1 };
+        while only >= 0 && only != layout[bi - 1] && ssa_target(s, only) == b { only = s.blocks[only].only; }
+        let fwd_fall = bi > 0 && only == layout[bi - 1] && here.entry < 0
+            && here.bare == s.blocks[only].bare && (s.blocks[only].term == SO_BRANCH || s.blocks[only].term == SO_JUMP)
+            && x64_count_path.len == 0;
+        let fall = fwd_fall && (a.zero_end == a.code.len || a.cmp_end == a.code.len);
         let prev_lbl = a.last_label_end;
         s.bare = here.bare;
         x64_bind(a, here.label);
-        if fall { a.last_label_end = prev_lbl; }
+        if fall {
+            a.vec.end = -1;
+            a.last_label_end = prev_lbl;
+        }
         if !fwd_fall { ssa_fwd_clear(fwd_slot); }
         a.last_push_end = -1;
         if x64_count_path.len > 0 && here.first >= 0 { x64_count_block(a, s.ranges[here.first].from); }
@@ -1329,6 +1349,8 @@ fn ssa_compile(s: Ssa&, a: X64Asm&, m: const wdec::Module&, body: i64, traps: X6
         for label, ty in s.dispatch { if label >= label_start { s.dispatch[ty] = -1; } }
         a.last_push_end = -1;
         a.last_label_end = -1;
+        a.zero_end = -1;
+        a.cmp_end = -1;
         a.vec.end = -1;
         return false;
     }
