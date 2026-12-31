@@ -111,7 +111,7 @@ fn ssa_spare(s: const Ssa&, pos: i64, moves: u32) -> i64 {
 // fwd_slot[r] tracks a stack offset whose 64-bit value currently matches GPR r (or -1).
 fn ssa_fwd_clear(fwd_slot: i32[16]&) { for r in 0..16 { fwd_slot[r] = -1; } }
 
-fn ssa_move_fwd(s: const Ssa&, a: X64Asm&, x: SsaMove, fwd_slot: i32[16]&, fwd_zero: bool[16]&, spare: i64 = -1) {
+fn ssa_move_fwd(s: Ssa&, a: X64Asm&, x: SsaMove, fwd_slot: i32[16]&, fwd_zero: bool[16]&, spare: i64 = -1) {
     var m = x;
     let v = if m.value >= 0 { s.values[m.value] } else { SsaValue {} };
     let wide = !v.zero;
@@ -128,6 +128,7 @@ fn ssa_move_fwd(s: const Ssa&, a: X64Asm&, x: SsaMove, fwd_slot: i32[16]&, fwd_z
             return;
         }
         if spare >= 0 {
+            s.ra_emit_vol |= (1 as u32) << (spare as! u32);
             x64_mov_rm(a, wide, spare as! u8, RSP, from_off);
             for r in 0..16 { if fwd_slot[r] == to_off { fwd_slot[r] = -1; } }
             x64_mov_mr(a, true, RSP, to_off, spare as! u8);
@@ -148,6 +149,7 @@ fn ssa_move_fwd(s: const Ssa&, a: X64Asm&, x: SsaMove, fwd_slot: i32[16]&, fwd_z
             }
         }
         if src >= 0 {
+            s.ra_emit_vol |= (1 as u32) << (dst as! u32);
             m.from = src;
             ssa_move(s, a, m);
             fwd_slot[dst] = if wide || fwd_zero[src] { off } else { -1 };
@@ -155,6 +157,8 @@ fn ssa_move_fwd(s: const Ssa&, a: X64Asm&, x: SsaMove, fwd_slot: i32[16]&, fwd_z
             return;
         }
     }
+    if ssa_is_gpr(m.to) { s.ra_emit_vol |= (1 as u32) << (m.to as! u32); }
+    else if ssa_is_xmm(m.to) && m.to < LOC_XMM + SSA_XMM_COUNT { s.ra_emit_xmm |= (1 as u16) << ((m.to - LOC_XMM) as! u32); }
     ssa_move(s, a, m);
     if ssa_is_gpr(m.to) {
         let dst = m.to as i64;
@@ -250,6 +254,7 @@ fn ssa_run(s: Ssa&, a: X64Asm&, fwd_slot: i32[16]&, fwd_zero: bool[16]&, pos: i6
             // Moves through a spare register are faster than exchanges, but do not make code smaller.
             let spare = if pos >= 0 { ssa_spare(s, pos, used) } else { -1 };
             if spare >= 0 {
+                s.ra_emit_vol |= (1 as u32) << (spare as! u32);
                 x64_mov_rr(a, true, spare as! u8, x.to as! u8);
                 fwd_slot[spare] = fwd_slot[x.to as i64];
                 fwd_zero[spare] = fwd_zero[x.to as i64];
@@ -257,6 +262,7 @@ fn ssa_run(s: Ssa&, a: X64Asm&, fwd_slot: i32[16]&, fwd_zero: bool[16]&, pos: i6
                 for j in 0..s.ra_batch.len { if s.ra_batch[j].from == x.to { s.ra_batch[j].from = spare; } }
                 continue;
             }
+            s.ra_emit_vol |= ((1 as u32) << (x.to as! u32)) | ((1 as u32) << (x.from as! u32));
             x64_xchg_rr(a, x.to as! u8, x.from as! u8);
             let ts = fwd_slot[x.to as i64]; let tz = fwd_zero[x.to as i64];
             fwd_slot[x.to as i64] = fwd_slot[x.from as i64]; fwd_zero[x.to as i64] = fwd_zero[x.from as i64];
@@ -1035,7 +1041,7 @@ fn ssa_emit(s: Ssa&, a: X64Asm&, m: const wdec::Module&, params: i64, traps: X64
             if s.ra_batch.len > 0 { ssa_run(s, a, fwd_slot, fwd_zero, pos); }
             if c.op == 0 { continue; }
             // Operands that have to be in certain places, with the moves out of registers that get lost.
-            if c.op == SO_RET || c.op == SO_CALL || c.clobber != 0 || c.xmm {
+            if c.op == SO_RET || c.op == SO_CALL || c.clobber != 0 || c.xmm != 0 {
                 while next_move < inner.len && inner[next_move] >> 24 == pos + 1 { ssa_batch(s, s.ra_moves[inner[next_move] & 0xFFFFFF]); next_move += 1; }
                 for u in c.uses..c.uses + c.uses_len {
                     let x = s.ra_uses[u];
@@ -1057,12 +1063,9 @@ fn ssa_emit(s: Ssa&, a: X64Asm&, m: const wdec::Module&, params: i64, traps: X64
             }
             else if c.op == SO_CAS {
                 let x = s.values[v];
-                let p = ssa_index(s, s.args[x.a], pos + 1) as! u8;
-                let q = ssa_index(s, s.args[x.a + 3], pos + 1) as! u8;
-                a.code.push(0xF0);
-                x64_rex(a, false, q, p, R12);
-                a.code.append([0x0F, 0xB1]);
-                x64_modrm_sib_disp(a, q, R12, p, 0, 0);
+                let idx = ssa_index(s, x.a, pos + 1);
+                let q = ssa_index(s, x.c, pos + 1) as! u8;
+                ssa_mem(s, a, false, 0xF0, true, 0xB1, q, idx, x.scale, x.imm as! i64);
             }
             else if c.op == SO_CALL && s.values[v].scale == 1 {
                 // The entries of a table come after the lengths of all tables.
@@ -1315,6 +1318,8 @@ fn ssa_compile(s: Ssa&, a: X64Asm&, m: const wdec::Module&, body: i64, traps: X6
     a.rx_island_lbl = -1;
     x64_bind(a, s.labels[f]);
     s.ra_batch.clear();
+    s.ra_emit_vol = 0;
+    s.ra_emit_xmm = 0;
     a.zero_end = -1;
     a.cmp_end = -1;
     ssa_emit(s, a, m, ty.len1, traps, func_lbls, stubs);
@@ -1331,6 +1336,43 @@ fn ssa_compile(s: Ssa&, a: X64Asm&, m: const wdec::Module&, body: i64, traps: X6
         a.last_label_end = -1;
         a.vec.end = -1;
         return false;
+    }
+    if f < s.call_clobbers.len {
+        var clob: u32 = s.ra_emit_vol;
+        var xm: u16 = s.ra_emit_xmm;
+        for iv in s.ra_intervals {
+            if iv.reg >= 0 && iv.reg < 16 { clob |= (1 as u32) << (iv.reg as! u32); }
+            else if iv.reg >= LOC_XMM && iv.reg < LOC_XMM + SSA_XMM_COUNT { xm |= (1 as u16) << ((iv.reg - LOC_XMM) as! u32); }
+        }
+        for c in s.ra_code {
+            if c.op == 0 { continue; }
+            clob |= c.clobber;
+            xm |= c.xmm;
+            if c.op == SO_RET && c.tail >= 0 {
+                let tf = c.tail as i64;
+                if tf < s.call_clobbers.len {
+                    clob |= s.call_clobbers[tf];
+                    xm |= s.call_xmm[tf];
+                } else {
+                    clob |= s.vol;
+                    xm = SSA_XMM_ALL;
+                }
+            }
+            if c.op != SO_ENTRY {
+                for d in c.defs..c.defs + c.defs_len {
+                    let fx = s.ra_defs[d].fixed;
+                    if fx >= 0 && fx < 16 { clob |= (1 as u32) << (fx as! u32); }
+                    else if fx >= LOC_XMM && fx < LOC_XMM + SSA_XMM_COUNT { xm |= (1 as u16) << ((fx - LOC_XMM) as! u32); }
+                }
+            }
+            for u in c.uses..c.uses + c.uses_len {
+                let fx = s.ra_uses[u].fixed;
+                if fx >= 0 && fx < 16 { clob |= (1 as u32) << (fx as! u32); }
+                else if fx >= LOC_XMM && fx < LOC_XMM + SSA_XMM_COUNT { xm |= (1 as u16) << ((fx - LOC_XMM) as! u32); }
+            }
+        }
+        s.call_clobbers[f] = clob & s.vol;
+        s.call_xmm[f] = xm & SSA_XMM_ALL;
     }
     x64_relax_branches(a, code_start, fixup_start, label_start);
     return true;
@@ -1438,32 +1480,151 @@ fn ssa_body(s: Ssa&, a: X64Asm&, m: const wdec::Module&, bi: i64, func_lbls: con
     return true;
 }
 
+// Iterative DFS postorder over direct calls (0x10) so callees compile before callers.
+fn ssa_postorder(m: const wdec::Module&, skip: const bool[:], leave: const bool[:], canon: const i32[:], post: i64[>..]&) {
+    let n = m.bodies.len;
+    let imp = m.imported_funcs as i64;
+    var head: i64[>..] = [];
+    head.resize(n + 1, 0);
+    for bi in 0..n {
+        if skip[bi] || leave[bi] { continue; }
+        let b = m.bodies[bi];
+        var cnt: i64 = 0;
+        for ip in b.insns_start..b.insns_start + b.insns_len {
+            if m.insns[ip].opcode == 0x10 {
+                var callee = (m.insns[ip].a as i64) - imp;
+                if callee >= 0 && callee < n {
+                    if canon.len == n && canon[callee] >= 0 { callee = canon[callee] as i64; }
+                    if callee != bi && !skip[callee] && !leave[callee] { cnt += 1; }
+                }
+            }
+        }
+        head[bi + 1] = cnt;
+    }
+    for bi in 0..n { head[bi + 1] += head[bi]; }
+    var edges: i64[>..] = [];
+    edges.resize(head[n], 0);
+    var cur: i64[>..] = [];
+    cur.append(head[..n]);
+    for bi in 0..n {
+        if skip[bi] || leave[bi] { continue; }
+        let b = m.bodies[bi];
+        for ip in b.insns_start..b.insns_start + b.insns_len {
+            if m.insns[ip].opcode == 0x10 {
+                var callee = (m.insns[ip].a as i64) - imp;
+                if callee >= 0 && callee < n {
+                    if canon.len == n && canon[callee] >= 0 { callee = canon[callee] as i64; }
+                    if callee != bi && !skip[callee] && !leave[callee] {
+                        edges[cur[bi]] = callee;
+                        cur[bi] += 1;
+                    }
+                }
+            }
+        }
+    }
+    var state: u8[>..] = [];
+    state.resize(n, 0);
+    var stk_node: i64[>..] = [];
+    var stk_pos: i64[>..] = [];
+    post.clear();
+    for root in 0..n {
+        if state[root] != 0 || skip[root] || leave[root] { continue; }
+        state[root] = 1;
+        stk_node.push(root);
+        stk_pos.push(head[root]);
+        while stk_node.len > 0 {
+            let top = stk_node.len - 1;
+            let u = stk_node[top];
+            var p = stk_pos[top];
+            let hi = head[u + 1];
+            while p < hi && state[edges[p]] != 0 { p += 1; }
+            if p < hi {
+                let v = edges[p];
+                stk_pos[top] = p + 1;
+                state[v] = 1;
+                stk_node.push(v);
+                stk_pos.push(head[v]);
+            } else {
+                stk_node.pop();
+                stk_pos.pop();
+                state[u] = 2;
+                post.push(u);
+            }
+        }
+    }
+}
+
 // Compile the functions that this generator can handle. All of them go before the other generator starts, so that the
 // arrays of the two are never open together: each array reserves its own part of the address space. A function whose skip
 // is set has no code of its own, and one whose leave is set gets its code from the other generator.
 fn ssa_bodies(a: X64Asm&, m: const wdec::Module&, skip: const bool[:], leave: const bool[:], fast_lbls: const i64[:], func_lbls: const i64[:],
-              traps: X64Traps, stubs: ColdStubPool&, stack_trap: i64, library: bool, labels: i64[>..]&, done: bool[>..]&, dispatch: i64[>..]&, wide_args: const bool[:] = []) {
+              traps: X64Traps, stubs: ColdStubPool&, stack_trap: i64, library: bool, labels: i64[>..]&, done: bool[>..]&, dispatch: i64[>..]&, wide_args: const bool[:] = [], canon: const i32[:] = []) {
     var s = Ssa {};
     ssa_start_module(s, a, m, stack_trap, library);
     s.wide_args.append(wide_args);
     ssa_find_writes(s, m);
     ssa_prepare(s, a, m, fast_lbls);
+    let imp = m.imported_funcs as i64;
+    let total_funcs = imp + m.bodies.len;
+    s.call_clobbers.resize(total_funcs, s.vol);
+    s.call_xmm.resize(total_funcs, SSA_XMM_ALL);
+    var alias_head: i64[>..] = [];
+    var alias_list: i64[>..] = [];
+    if canon.len == m.bodies.len {
+        alias_head.resize(m.bodies.len + 1, 0);
+        for bi in 0..m.bodies.len {
+            let c = canon[bi] as i64;
+            if c >= 0 && c != bi { alias_head[c + 1] += 1; }
+        }
+        for bi in 0..m.bodies.len { alias_head[bi + 1] += alias_head[bi]; }
+        alias_list.resize(alias_head[m.bodies.len], 0);
+        var acur: i64[>..] = [];
+        acur.append(alias_head[..m.bodies.len]);
+        for bi in 0..m.bodies.len {
+            let c = canon[bi] as i64;
+            if c >= 0 && c != bi { alias_list[acur[c]] = bi; acur[c] += 1; }
+        }
+    }
+    var post: i64[>..] = [];
+    ssa_postorder(m, skip, leave, canon, post);
     done.resize(m.bodies.len, false);
     if x64_counts.len > 0 {
-        // Pack hottest functions contiguously at the front of .text for L1 iTLB, L2i, and startup page-fault locality.
+        // Pack hottest functions contiguously at the front of .text for L1 iTLB, L2i, and startup page-fault locality,
+        // ordering callees before callers within each hotness band so interprocedural clobber summaries fire.
+        var rank: i64[>..] = [];
+        rank.resize(m.bodies.len, m.bodies.len);
+        for bi, idx in post { rank[bi] = idx; }
         var order: i64[>..] = [];
-        for bi in 0..m.bodies.len {
+        for bi in post {
             let b = m.bodies[bi];
             let lv = count_first(m, b.insns_start, b.insns_start + b.insns_len) as i64;
-            order.push(((255 - lv) << 32) | bi);
+            order.push(((255 - lv) << 40) | (rank[bi] << 20) | bi);
         }
         sort(order[..]);
         for entry in order {
-            let bi = entry & 0xFFFFFFFF;
-            done[bi] = !skip[bi] && !leave[bi] && ssa_compile(s, a, m, bi, traps, func_lbls, stubs);
+            let bi = entry & 0xFFFFF;
+            done[bi] = ssa_compile(s, a, m, bi, traps, func_lbls, stubs);
+            if done[bi] && alias_head.len > 0 {
+                let f = imp + bi;
+                for k in alias_head[bi]..alias_head[bi + 1] {
+                    let af = imp + alias_list[k];
+                    s.call_clobbers[af] = s.call_clobbers[f];
+                    s.call_xmm[af] = s.call_xmm[f];
+                }
+            }
         }
     } else {
-        for bi in 0..m.bodies.len { done[bi] = !skip[bi] && !leave[bi] && ssa_compile(s, a, m, bi, traps, func_lbls, stubs); }
+        for bi in post {
+            done[bi] = ssa_compile(s, a, m, bi, traps, func_lbls, stubs);
+            if done[bi] && alias_head.len > 0 {
+                let f = imp + bi;
+                for k in alias_head[bi]..alias_head[bi + 1] {
+                    let af = imp + alias_list[k];
+                    s.call_clobbers[af] = s.call_clobbers[f];
+                    s.call_xmm[af] = s.call_xmm[f];
+                }
+            }
+        }
     }
     labels.append(s.labels[..]);
     dispatch.append(s.dispatch[..]);

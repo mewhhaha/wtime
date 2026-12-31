@@ -69,12 +69,12 @@ fn sink_meet(s: const Ssa&, x: i64, y: i64) -> i64 {
 fn sink_writes(s: const Ssa&, v: i64) -> bool {
     let x = s.values[v];
     if x.op == SO_CALL { return x.scale == 1 || s.writes[x.imm as! i64]; }
-    return x.op == SO_COPY || x.op == SO_CLEAR || x.op == 0x40 || x.op == 0xFC0A || x.op == 0xFC0B || ssa_stores(x.op);
+    return x.op == SO_CAS || x.op == SO_COPY || x.op == SO_CLEAR || x.op == 0x40 || x.op == 0xFC0A || x.op == 0xFC0B || ssa_stores(x.op);
 }
 
 // Whether something outside of the function can see that an instruction was reached.
 fn sink_shows(s: const Ssa&, op: u16) -> bool {
-    return op == SO_CALL || op == SO_CHECK || op == SO_COPY || op == SO_CLEAR || op == 0x24 || op == 0x40 || op == 0xFC0A || op == 0xFC0B
+    return op == SO_CALL || op == SO_CAS || op == SO_CHECK || op == SO_COPY || op == SO_CLEAR || op == 0x24 || op == 0x40 || op == 0xFC0A || op == 0xFC0B
         || ssa_stores(op) || ssa_can_trap(op) || ssa_lane_loads(op);
 }
 

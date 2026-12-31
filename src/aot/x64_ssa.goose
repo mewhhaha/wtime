@@ -58,7 +58,7 @@ const SO_CLEAR: u16 = 19;  // makes c bytes at index a zero, 4 to 128
 const SO_SWAP: u16 = 20;   // a with its bytes in reverse order, or the lower four of them if zero is set
 const SO_RECORD: u16 = 22; // the address of a part of `tables`, minus c. The upper half of imm is its start, the lower one its length
 const SO_BORROW: u16 = 21; // a minus the highest bit of b, or plus that bit if scale is 1
-const SO_CAS: u16 = 23;    // inline lock cmpxchg [r12 + arg0], arg3 with old in RAX
+const SO_CAS: u16 = 23;    // inline lock cmpxchg [base + a<<scale + imm], c with old in b/RAX
 
 const ST_INT: u8 = 0;
 const ST_F32: u8 = 1;
@@ -195,6 +195,8 @@ root struct Ssa {
     wide_args: bool[>..] = [], // functions that pass up to 7 scalar params in registers
     dispatch: i64[>..] = [],   // for each type, where calls through a table go, or -1
     writes: bool[>..] = [],    // functions that may change memory or globals
+    call_clobbers: u32[>..] = [], // volatile GPRs written by each compiled function's fast entry
+    call_xmm: u16[>..] = [],      // XMM0..XMM10 written by each compiled function's fast entry
     // For the function.
     body: i64 = 0,
     locals: i64 = 0,
@@ -266,7 +268,10 @@ root struct Ssa {
     ra_strong_masks: u32[>..] = [],
     ra_weight: f64[>..] = [],     // frequency of clobbers before each one
     ra_crossing: i64[>..] = [],   // of XMM registers
+    ra_crossing_masks: u16[>..] = [], // XMM0..XMM10 masks parallel to ra_crossing
     ra_used: u32 = 0,             // preserved registers in use
+    ra_emit_vol: u32 = 0,         // volatile GPRs written during ssa_emit
+    ra_emit_xmm: u16 = 0,         // XMM0..XMM10 written during ssa_emit
     ra_global: i64[>..] = [],     // number of a value that lives in several blocks
     ra_globals: i64[>..] = [],
     ra_live_in: u64[>..] = [],
@@ -738,6 +743,15 @@ fn ssa_decided(s: const Ssa&, m: const wdec::Module&, p: i64, b: i64) -> bool, b
             } else if op == 0x50 {
                 if n < 1 { return false, false; }
                 value[n - 1] = if value[n - 1] == 0 { 1 } else { 0 };
+            } else if op == 0xA7 {
+                if n < 1 { return false, false; }
+                value[n - 1] = (value[n - 1] as! u32) as i64;
+            } else if op == 0xAC {
+                if n < 1 { return false, false; }
+                value[n - 1] = (value[n - 1] as! i32) as i64;
+            } else if op == 0xAD {
+                if n < 1 { return false, false; }
+                value[n - 1] = ((value[n - 1] as! u32) as u64) as! i64;
             } else if op >= 0x46 && op <= 0x4F {
                 if n < 2 { return false, false; }
                 n -= 1;
@@ -1003,7 +1017,7 @@ fn ssa_split_rets(s: Ssa&, m: const wdec::Module&) {
         for k in 0..n {
             let t = ssa_succ(s, b, k);
             if t < 0 || !framed[t] || s.blocks[t].term != SO_RET { continue; }
-            if ssa_has_call(s, m, t) || ssa_size(s, m, t, 6) > 6 { continue; }
+            if ssa_has_call(s, m, t) || ssa_size(s, m, t, 20) > 20 { continue; }
             if bare_copy[t] < 0 {
                 let c = ssa_new_block(s, s.blocks[t].h, s.blocks[t].moved);
                 if s.blocks[t].first >= 0 { ssa_append(s, c, t); }
@@ -2042,6 +2056,18 @@ fn ssa_instruction(s: Ssa&, m: const wdec::Module&, ins: const wdec::Instruction
     if op == 0xFD0C { s.stack.push(ssa_pure(s, SO_CONST, ST_V128, false, -1, ssa_wide(s, ins.u64_val2), ins.u64_val)); return; }
     if op == 0x10 || op == 0x11 {
         let table = op == 0x11;
+        if !table && (ins.a as i64) == s.cas_func {
+            let next = ssa_pop(s);
+            let old = ssa_pop(s);
+            let _count = ssa_pop(s);
+            let address = ssa_pop(s);
+            let at = ssa_address(s, address, 0);
+            let cas = ssa_add_value(s, SsaValue { op: SO_CAS, ty: ST_INT, zero: true, scale: at.scale, a: at.index as! i32, b: old as! i32, c: next as! i32, imm: at.disp as! u64, .. });
+            s.loads.clear();
+            s.state += 1;
+            s.stack.push(cas);
+            return;
+        }
         let ty = m.subtypes[if table { ins.a as i64 } else { wdec_func_type(m, ins.a) }];
         let first = s.args.len;
         let count = ty.len1 + (if table { 1 } else { 0 });

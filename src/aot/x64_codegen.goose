@@ -4980,7 +4980,7 @@ fn compile_x64_emit_opt_bodies(
                 }
             }
         }
-        ssa_bodies(a, m, skip, leave, fast_lbls, func_lbls, traps, all_cold_stubs, stack_trap, library, ssa_labels, ssa_done, ssa_dispatches, ssa_wide_args);
+        ssa_bodies(a, m, skip, leave, fast_lbls, func_lbls, traps, all_cold_stubs, stack_trap, library, ssa_labels, ssa_done, ssa_dispatches, ssa_wide_args, canon);
         x64_map_record(func_lbls, fast_lbls);
         if x64_map_functions {
             for bi in m.bodies.len {
