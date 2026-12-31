@@ -991,7 +991,7 @@ export fn wt_memory_share(ptr: i64, count: i64, size: i64) -> i32 {
 export fn wt_list_kinds(ptr: i64, len: i64, out_ptr: i64, size: i64) -> i64 {
     guest_check(out_ptr, size);
     let fd = open_path(ptr, len, true, 0x90000, 0);
-    if fd < 0 { return -2; }
+    if fd < 0 { return -1; }
     var ok = false;
     var total: i64 = 0;
     while true {
