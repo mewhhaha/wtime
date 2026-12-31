@@ -44,6 +44,7 @@ struct InlineCalleeInfo {
     need_wrap: bool = false,
     insns_len: i64 = 0,
     calls: i64 = 0,
+    hot_calls: i64 = 0, // calls executed in PGO (or all non-trap calls without PGO)
     total_locs: i64 = 0,
     block_bt: u64 = 0,
     entry: u8 = 0,      // the count of its first block, see x64_counts.goose
@@ -116,8 +117,10 @@ fn inline_analyze_callee(m: const wdec::Module&, bi: i64, cdylib: bool = false, 
         if !ok { return info; }
     }
     let self_fidx = (m.imported_funcs as i64) + bi;
+    let entry = count_first(m, body.insns_start, end);
     var depth: i64 = 0;
     var calls: i64 = 0;
+    var hot_calls: i64 = 0;
     var need_wrap = false;
     var seen_branch = false;
     var has_loop = false;
@@ -155,9 +158,16 @@ fn inline_analyze_callee(m: const wdec::Module&, bi: i64, cdylib: bool = false, 
             seen_branch = true;
         } else if op == 0x10 {
             if (ins.a as i64) == self_fidx { return info; }
-            if (ins.a as i64) != cas_func { calls += 1; }
+            if (ins.a as i64) != cas_func {
+                calls += 1;
+                let trap_call = ip + 1 < end && m.insns[ip + 1].opcode == 0x00;
+                let cold_call = x64_counts.len > 0 && (ins.aux == COUNT_ZERO || (entry > COUNT_ZERO && (ins.aux as i64) + 18 < (entry as i64)));
+                if !trap_call && !cold_call { hot_calls += 1; }
+            }
         } else if op == 0x11 || op == 0x14 {
             calls += 1;
+            let cold_call = x64_counts.len > 0 && (ins.aux == COUNT_ZERO || (entry > COUNT_ZERO && (ins.aux as i64) + 18 < (entry as i64)));
+            if !cold_call { hot_calls += 1; }
         } else if op == 0x20 {
             let idx = ins.a as i64;
             if idx >= nparams && idx - nparams < 64 {
@@ -189,11 +199,12 @@ fn inline_analyze_callee(m: const wdec::Module&, bi: i64, cdylib: bool = false, 
     info.need_wrap = need_wrap;
     info.insns_len = body.insns_len;
     info.calls = calls;
+    info.hot_calls = hot_calls;
     info.total_locs = ty.len1 + body.locals_len;
     info.block_bt = bt as! u64;
     info.zero_mask = zero_mask;
     info.has_loop = has_loop;
-    info.entry = count_first(m, body.insns_start, end);
+    info.entry = entry;
     return info;
 }
 
@@ -296,13 +307,18 @@ fn inline_should_inline(info: InlineCalleeInfo, pass: i64, loop_depth: i64, call
             return false;
         }
         if site > COUNT_ZERO && info.insns_len <= 40 && info.calls == 0 { return true; }
+        // Tiny getters & bump-allocators whose only calls are dead panic/slow paths (hot_calls == 0)
+        // inline cleanly at executed sites, unlocking dominating bit-test folding and eliminating call clobbers.
+        if site > COUNT_ZERO && !info.has_loop && info.hot_calls == 0 && info.insns_len <= 72 { return true; }
+        if site > COUNT_ZERO && !info.has_loop && info.hot_calls == 0 && info.insns_len <= 115 && (caller_entry == COUNT_ZERO || (site as i64) + 18 >= (caller_entry as i64)) { return true; }
+        if site > COUNT_ZERO && !info.has_loop && info.calls <= 1 && info.insns_len <= 28 { return true; }
         if site > COUNT_ZERO && info.insns_len <= INLINE_WARM && info.calls <= 2 { return true; }
         if site < hot { return false; }
         // Cold tail calls (< 25% of caller entries) are already zero-overhead jumps (jmp); never bloat hot callers with them!
         if is_tail && caller_entry > COUNT_ZERO && (site as i64) + 12 < (caller_entry as i64) { return false; }
-        // Truly cold non-tail sites (< 12.5% of caller entries): allow leaf helpers (keeps callers bare) but not large non-leaf slow paths.
+        // Truly cold non-tail sites (< 12.5% of caller entries): allow leaf / zero-hot-call helpers but not large non-leaf slow paths.
         if caller_entry > COUNT_ZERO && (site as i64) + 18 < (caller_entry as i64) {
-            return info.calls == 0 && info.insns_len <= 200;
+            return (info.calls == 0 && info.insns_len <= 200) || (!info.has_loop && info.hot_calls == 0 && info.insns_len <= 115);
         }
         // Guard large callers (> 1600 Wasm insns) from absorbing another large non-leaf callee (keeps spills & L1i tight).
         if caller_len > 1600 && info.insns_len > 160 && info.calls > 0 { return false; }
