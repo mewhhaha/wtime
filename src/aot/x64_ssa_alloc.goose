@@ -29,8 +29,8 @@ const SSA_PICK: u8[13] = [0, 1, 2, 7, 11, 6, 3, 5, 8, 9, 10, 13, 14];
 const SSA_RESULTS: u8[7] = [0, 2, 1, 7, 11, 6, 10];
 const SSA_WIDE_ARGS: u8[7] = [7, 2, 1, 0, 11, 6, 10]; // RDI, RDX, RCX, RAX, R11, RSI, R10
 const SSA_VECTORS: i64 = 8;            // parameters in XMM0 to XMM7. The other generator takes functions with up to 4
-const SSA_XMM_COUNT: i64 = 11;        // XMM11 to XMM15 are free for moves
-const SSA_XMM_ALL: u16 = 0x07FF;      // bitmask of XMM0..XMM10
+const SSA_XMM_COUNT: i64 = 12;        // XMM12 to XMM15 are reserved for SO_COPY, SO_CLEAR, and move scratch
+const SSA_XMM_ALL: u16 = 0x0FFF;      // bitmask of XMM0..XMM11
 
 const LOC_XMM: i64 = 16;
 const LOC_SLOT: i64 = 1000;           // + value: its stack slot
@@ -1060,7 +1060,7 @@ fn ssa_lower(s: Ssa&, m: const wdec::Module&, params: i64, isa: i32) {
                 ssa_emit_use(s, x.a, USE_ANY, 7);
                 ssa_emit_use(s, x.b, USE_ANY, if op == 0xFC0A { 11 } else { 0 });
                 ssa_emit_use(s, x.c, USE_ANY, 1);
-                ssa_finish(s, b, op, v, u, SSA_VOLATILE, SSA_XMM_ALL);
+                ssa_finish(s, b, op, v, u, SSA_VOLATILE, 0x000F);
                 s.ra_writes += 1;
                 continue;
             }
@@ -1782,29 +1782,48 @@ fn ssa_allocate(s: Ssa&) {
             i = x.next;
         }
     }
-    // Coalesce zero-instruction spill/XMM stubs when the adjacent intervals use the same register.
+    // Coalesce dead-gap / prefix spill intervals into the adjacent GPR when that GPR is completely
+    // free and unclobbered across [cur.start, cur.end), eliminating backedge spill-reload loops.
+    let bare_cut: i64 = if s.ra_part > 0 { s.blocks[s.ra_layout[s.ra_part]].from } else { -1 };
     for v in 0..s.ra_first.len {
-        var prev = s.ra_first[v];
-        if prev < 0 || s.values[v].op == SO_MOVI { continue; }
-        while prev >= 0 {
-            let cur = s.ra_intervals[prev].next;
-            if cur < 0 { break; }
+        if s.ra_first[v] < 0 || s.values[v].op == SO_MOVI || ssa_on_stack(s, v) { continue; }
+        var prev: i64 = -1;
+        var cur = s.ra_first[v];
+        while cur >= 0 {
             let nxt = s.ra_intervals[cur].next;
-            let px = s.ra_intervals[prev];
             let cx = s.ra_intervals[cur];
-            if nxt >= 0 && px.reg >= 0 && px.reg < 16 && cx.point < 0 && cx.reg != px.reg
-                && px.end == cx.start && cx.end == s.ra_intervals[nxt].start
-                && s.ra_intervals[nxt].reg == px.reg && (cx.start & 3) == 0 && cx.end == cx.start + 1 {
-                var free_r = true;
-                for other in s.ra_intervals {
-                    if other.reg == px.reg && other.value != cx.value && other.start < cx.end && other.end > cx.start {
-                        free_r = false;
-                        break;
+            if nxt >= 0 && cx.point < 0 && cx.start >= 4 && cx.end == s.ra_intervals[nxt].start {
+                let r = s.ra_intervals[nxt].reg;
+                let same_gap = prev >= 0 && s.ra_intervals[prev].reg == r && s.ra_intervals[prev].end == cx.start && cx.reg != r;
+                let prefix_spill = cx.reg < 0 && (prev < 0 || (s.ra_intervals[prev].reg >= 0 && s.ra_intervals[prev].end == cx.start));
+                if r >= 0 && r < 16 && (same_gap || prefix_spill)
+                    && !(bare_cut > 0 && (s.pres >> (r as u32)) & 1 != 0 && cx.start < bare_cut && ssa_block_at(s, cx.start as i64) != ssa_block_at(s, s.ra_intervals[nxt].start as i64)) {
+                    var free_r = true;
+                    var ck = ssa_lower_bound(s.ra_clobbers[..], cx.start as i64);
+                    while ck < s.ra_clobbers.len && s.ra_clobbers[ck] < (cx.end as i64) {
+                        if (s.ra_masks[ck] >> (r as u32)) & 1 != 0 { free_r = false; break; }
+                        ck += 1;
                     }
+                    if free_r && s.ra_strong.len > 0 {
+                        var sk = ssa_lower_bound(s.ra_strong[..], cx.start as i64);
+                        while sk < s.ra_strong.len && s.ra_strong[sk] < (cx.end as i64) {
+                            if (s.ra_strong_masks[sk] >> (r as u32)) & 1 != 0 { free_r = false; break; }
+                            sk += 1;
+                        }
+                    }
+                    if free_r {
+                        for other in s.ra_intervals {
+                            if other.reg == r && other.value != cx.value && other.start < cx.end && other.end > cx.start {
+                                free_r = false;
+                                break;
+                            }
+                        }
+                    }
+                    if free_r { s.ra_intervals[cur].reg = r; }
                 }
-                if free_r { s.ra_intervals[cur].reg = px.reg; }
             }
             prev = cur;
+            cur = nxt;
         }
     }
 }
@@ -1901,7 +1920,17 @@ fn ssa_try_int(s: Ssa&, i: i64) {
         if any < free[most] || need <= start + 1 { ssa_assign(s, i, most, free[most]); return; }
     }
     if fresh >= 0 {
-        if need > start + 1 { ssa_spill(s, i); return; }
+        var need_now = need <= start + 1;
+        if !need_now && need != SSA_FAR {
+            need_now = true;
+            var k = start >> 2;
+            let k_end = need >> 2;
+            while k < k_end {
+                if s.ra_code[k].op != 0 { need_now = false; break; }
+                k += 1;
+            }
+        }
+        if !need_now { ssa_spill(s, i); return; }
         ssa_assign(s, i, fresh, SSA_FAR);
         return;
     }
