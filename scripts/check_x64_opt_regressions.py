@@ -3025,6 +3025,102 @@ def check_cold_stub_vol_pinned(aot: str, conf: str, cli: str, tmp: Path) -> None
         run([str(exe)])
 
 
+def check_pr4_moves_flags_writes(aot: str, conf: str, tmp: Path) -> None:
+    """Verify dynamic spare-GPR mem->mem moves, shift/zero flags, LEA mul 3/5/9, and v128.load*_lane reads."""
+    wat = """(module
+      (memory 1)
+      (global $g (mut i32) (i32.const 17))
+      (func $many (param $a0 i64) (param $a1 i64) (param $a2 i64) (param $a3 i64)
+                  (param $a4 i64) (param $a5 i64) (param $a6 i64) (param $a7 i64)
+                  (param $a8 i64) (param $a9 i64) (param $a10 i64) (param $a11 i64)
+                  (result i64 i64 i64 i64)
+        (i64.add (local.get $a0) (local.get $a8))
+        (i64.add (local.get $a1) (local.get $a9))
+        (i64.add (local.get $a2) (local.get $a10))
+        (i64.add (i64.add (local.get $a3) (local.get $a11))
+          (i64.add (i64.add (local.get $a4) (local.get $a5))
+                   (i64.add (local.get $a6) (local.get $a7)))))
+      (func $caller (param $x i64) (result i64)
+        (local $r0 i64) (local $r1 i64) (local $r2 i64) (local $r3 i64)
+        (local $k0 i64) (local $k1 i64) (local $k2 i64) (local $k3 i64)
+        (local $k4 i64) (local $k5 i64) (local $k6 i64) (local $k7 i64)
+        (local $k8 i64) (local $k9 i64) (local $k10 i64) (local $k11 i64)
+        (local.set $k0 (i64.add (local.get $x) (i64.const 1)))
+        (local.set $k1 (i64.add (local.get $x) (i64.const 2)))
+        (local.set $k2 (i64.add (local.get $x) (i64.const 3)))
+        (local.set $k3 (i64.add (local.get $x) (i64.const 4)))
+        (local.set $k4 (i64.add (local.get $x) (i64.const 5)))
+        (local.set $k5 (i64.add (local.get $x) (i64.const 6)))
+        (local.set $k6 (i64.add (local.get $x) (i64.const 7)))
+        (local.set $k7 (i64.add (local.get $x) (i64.const 8)))
+        (local.set $k8 (i64.add (local.get $x) (i64.const 9)))
+        (local.set $k9 (i64.add (local.get $x) (i64.const 10)))
+        (local.set $k10 (i64.add (local.get $x) (i64.const 11)))
+        (local.set $k11 (i64.add (local.get $x) (i64.const 12)))
+        (call $many (local.get $k0) (local.get $k1) (local.get $k2) (local.get $k3)
+                    (local.get $k4) (local.get $k5) (local.get $k6) (local.get $k7)
+                    (local.get $k8) (local.get $k9) (local.get $k10) (local.get $k11))
+        (local.set $r3) (local.set $r2) (local.set $r1) (local.set $r0)
+        ;; Use all k0..k11 again after the call so they live in stack slots across the call.
+        (i64.add
+          (i64.add (i64.add (local.get $r0) (local.get $r1))
+                   (i64.add (local.get $r2) (local.get $r3)))
+          (i64.add
+            (i64.add (i64.add (local.get $k0) (local.get $k1))
+                     (i64.add (local.get $k2) (local.get $k3)))
+            (i64.add (i64.add (local.get $k8) (local.get $k9))
+                     (i64.add (local.get $k10) (local.get $k11))))))
+      (func $mul_lea (param $a i32) (param $b i64) (result i64)
+        (i64.add
+          (i64.extend_i32_u
+            (i32.add (i32.mul (local.get $a) (i32.const 3))
+              (i32.add (i32.mul (local.get $a) (i32.const 5))
+                       (i32.mul (local.get $a) (i32.const 9)))))
+          (i64.add (i64.mul (local.get $b) (i64.const 3))
+            (i64.add (i64.mul (local.get $b) (i64.const 5))
+                     (i64.mul (local.get $b) (i64.const 9))))))
+      (func $shift_flags (param $x i32) (param $y i64) (result i32)
+        (local $r i32)
+        (if (i32.eqz (i32.shl (local.get $x) (i32.const 1)))
+          (then (local.set $r (i32.add (local.get $r) (i32.const 1)))))
+        (if (i32.ne (i32.shr_u (local.get $x) (i32.const 31)) (i32.const 0))
+          (then (local.set $r (i32.add (local.get $r) (i32.const 2)))))
+        (if (i32.eqz (i32.shr_s (local.get $x) (i32.const 31)))
+          (then (local.set $r (i32.add (local.get $r) (i32.const 4)))))
+        (if (i64.eqz (i64.shl (local.get $y) (i64.const 1)))
+          (then (local.set $r (i32.add (local.get $r) (i32.const 8)))))
+        (local.get $r))
+      (func $load_lane_read (param $p i32) (result i32)
+        (i32x4.extract_lane 1
+          (v128.load32_lane 1 (local.get $p) (v128.const i32x4 0 0 0 0))))
+      (func $store_lane_write (param $p i32) (param $v i32)
+        (v128.store32_lane 0 (local.get $p) (i32x4.splat (local.get $v))))
+      (func $lane_alias (param $p i32) (result i32)
+        (local $a i32) (local $b i32) (local $c i32)
+        (i32.store (local.get $p) (i32.const 42))
+        (local.set $a (i32.load (local.get $p)))
+        (local.set $b (call $load_lane_read (local.get $p)))
+        (call $store_lane_write (local.get $p) (i32.const 99))
+        (local.set $c (i32.load (local.get $p)))
+        (i32.add (i32.add (local.get $a) (local.get $b)) (local.get $c)))
+      (func (export "_start")
+        ;; caller(10): many(11..22) -> sum(11..22) = 198; extra k0..k3+k8..k11 = 50+82 = 132 -> 330
+        (if (i64.ne (call $caller (i64.const 10)) (i64.const 330)) (then (unreachable)))
+        ;; mul_lea(0x20000001, -7): i32 wrap (0x20000001*17)=0x20000011=536870929; i64 (-7*17)=-119 -> 536870810
+        (if (i64.ne (call $mul_lea (i32.const 0x20000001) (i64.const -7)) (i64.const 536870810)) (then (unreachable)))
+        ;; shift_flags(0x80000000, 0x8000000000000000): shl 1 == 0 (+1), shr_u 31 == 1 (+2), shr_s 31 == -1 (+0), y<<1 == 0 (+8) -> 11
+        (if (i32.ne (call $shift_flags (i32.const 0x80000000) (i64.const 0x8000000000000000)) (i32.const 11)) (then (unreachable)))
+        ;; shift_flags(1, 1): shl 1 != 0, shr_u 31 == 0, shr_s 31 == 0 (+4), y<<1 != 0 -> 4
+        (if (i32.ne (call $shift_flags (i32.const 1) (i64.const 1)) (i32.const 4)) (then (unreachable)))
+        ;; lane_alias(64): a=42, b=42, store_lane_write sets 99, c=99 -> 183
+        (if (i32.ne (call $lane_alias (i32.const 64)) (i32.const 183)) (then (unreachable)))))"""
+    wasm = encode(conf, tmp, "pr4-moves-flags-writes", wat)
+    for extra, tag in (([], "opt"), (["--guard-pages"], "gp"), (["--opt-size"], "small"), (["--baseline"], "base")):
+        exe = tmp / f"pr4-mf-{tag}.elf"
+        run([aot, str(wasm), "--backend", "x64", *extra, "-o", str(exe)])
+        run([str(exe)])
+
+
 def check_r22_audit_regressions(aot: str, conf: str, cli: str, wgoose: str, tmp: Path) -> None:
     """Regressions for Round 22/23 audit findings:
     1. P0-R22-1 / P3-R23-1: CRC-32 checked-increment matcher must reject all 6 alias pairs
@@ -4140,6 +4236,7 @@ def main() -> int:
     wgoose = str(build_dir / "wtime-goose")
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
+        check_pr4_moves_flags_writes(aot, conf, tmp)
         check_r22_audit_regressions(aot, conf, cli, wgoose, tmp)
         check_dead_try_table(aot, conf, tmp)
         check_dead_vector_block(aot, conf, tmp)

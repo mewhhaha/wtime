@@ -35,7 +35,11 @@ fn ssa_offset(s: const Ssa&, l: i64) -> i32 {
 
 recursive fn ssa_put_const(s: const Ssa&, a: X64Asm&, c: i64, to: i64) {
     let x = s.values[c];
-    if ssa_is_gpr(to) { x64_mov_ri_opt(a, x.imm > 0xFFFFFFFF, to as! u8, x.imm); return; }
+    if ssa_is_gpr(to) {
+        x64_mov_ri_opt(a, x.imm > 0xFFFFFFFF, to as! u8, x.imm);
+        if x.imm == 0 { ssa_zero_known(a, false, to as! u8, CC_NE, true); }
+        return;
+    }
     if ssa_is_xmm(to) {
         let r = (to - 16) as! u8;
         if x.imm == 0 && (x.ty != ST_V128 || x.b == 0) { x64_sse_op(a, 0, 0x57, r, r); }
@@ -97,11 +101,13 @@ inline fn ssa_same_place(s: const Ssa&, x: i64, y: i64) -> bool {
 }
 
 // A register that holds nothing at a position, or -1. `moves` has the registers of the moves there.
-fn ssa_spare(s: const Ssa&, pos: i64, moves: u32) -> i64 {
+fn ssa_spare(s: const Ssa&, pos: i64, moves: u32, clobber_free: u32 = 0) -> i64 {
     var used = moves;
     for x in s.ra_intervals {
         if x.reg < 0 || x.reg >= 16 || x.start > pos || x.end <= pos { continue; }
-        used |= (1 as u32) << (x.reg as! u32);
+        let bit = (1 as u32) << (x.reg as! u32);
+        if (clobber_free & bit) != 0 { continue; }
+        used |= bit;
     }
     let free = (if s.bare { s.vol } else { s.vol | s.ra_used & s.pres }) & ~used;
     return if free == 0 { -1 } else { ssa_lowest(free) };
@@ -183,25 +189,29 @@ fn ssa_move_fwd(s: const Ssa&, a: X64Asm&, x: SsaMove, fwd_slot: i32[16]&, fwd_z
     }
 }
 
-fn ssa_run(s: Ssa&, a: X64Asm&, fwd_slot: i32[16]&, fwd_zero: bool[16]&, pos: i64 = -1) {
+fn ssa_run(s: Ssa&, a: X64Asm&, fwd_slot: i32[16]&, fwd_zero: bool[16]&, pos: i64 = -1, clobber_free: u32 = 0, pinned: u32 = 0) {
+    var written: u32 = 0;
     var k: i64 = 0;
     while k < s.ra_batch.len {
         if ssa_same_place(s, s.ra_batch[k].from, s.ra_batch[k].to) {
+            if ssa_is_gpr(s.ra_batch[k].to) { written |= (1 as u32) << (s.ra_batch[k].to as! u32); }
             s.ra_batch[k] = s.ra_batch[s.ra_batch.len - 1];
             s.ra_batch.pop();
         } else { k += 1; }
     }
-    var used: u32 = 0;
-    for x in s.ra_batch {
-        if ssa_is_gpr(x.from) { used |= (1 as u32) << (x.from as! u32); }
-        if ssa_is_gpr(x.to) { used |= (1 as u32) << (x.to as! u32); }
-    }
     while s.ra_batch.len > 0 {
         var moved = false;
-        for pass in 0..2 {
+        // Pass 0: GPR-source moves first (frees source GPRs for later mem->mem copies), preserving fwd_slot.
+        // Pass 1: mem->mem moves while destination GPRs of mem/const->GPR moves are still unclaimed.
+        // Pass 2: remaining moves preserving fwd_slot.
+        // Pass 3: any ready move.
+        for pass in 0..4 {
             k = 0;
             while k < s.ra_batch.len {
                 let x = s.ra_batch[k];
+                let is_mm = x.from > -10 && x.value >= 0 && ssa_is_memory(x.from) && ssa_is_memory(x.to) && s.values[x.value].ty == ST_INT;
+                if pass == 0 && (x.from <= -10 || !ssa_is_gpr(x.from)) { k += 1; continue; }
+                if pass == 1 && !is_mm { k += 1; continue; }
                 var needed = false;
                 for y, j in s.ra_batch { if j != k && y.from > -10 && ssa_same_place(s, y.from, x.to) { needed = true; break; } }
                 if needed { k += 1; continue; }
@@ -211,8 +221,8 @@ fn ssa_run(s: Ssa&, a: X64Asm&, fwd_slot: i32[16]&, fwd_zero: bool[16]&, pos: i6
                     for y in s.ra_batch { if y.from > -10 { other = true; break; } }
                     if other { k += 1; continue; }
                 }
-                // Pass 0: avoid clobbering the last GPR holding a stack slot that another move in the batch reads.
-                if pass == 0 && ssa_is_gpr(x.to) && fwd_slot[x.to as i64] >= 0 {
+                // Avoid clobbering the last GPR holding a stack slot that another move in the batch reads.
+                if pass < 3 && ssa_is_gpr(x.to) && fwd_slot[x.to as i64] >= 0 {
                     let off = fwd_slot[x.to as i64];
                     var dup = false;
                     for r in 0..16 { if r != (x.to as i64) && fwd_slot[r] == off { dup = true; break; } }
@@ -228,13 +238,18 @@ fn ssa_run(s: Ssa&, a: X64Asm&, fwd_slot: i32[16]&, fwd_zero: bool[16]&, pos: i6
                     }
                 }
                 var sp: i64 = -1;
-                if pos >= 0 && x.from > -10 && x.value >= 0 && ssa_is_memory(x.from) && ssa_is_memory(x.to) && s.values[x.value].ty == ST_INT {
+                if pos >= 0 && is_mm {
+                    var cur_used: u32 = pinned | written;
+                    for y in s.ra_batch {
+                        if y.from > -10 && ssa_is_gpr(y.from) { cur_used |= (1 as u32) << (y.from as! u32); }
+                    }
                     var fmask: u32 = 0;
                     for r in 0..16 { if fwd_slot[r] >= 0 { fmask |= (1 as u32) << (r as! u32); } }
-                    sp = ssa_spare(s, pos, used | fmask);
-                    if sp < 0 { sp = ssa_spare(s, pos, used); }
+                    sp = ssa_spare(s, pos, cur_used | fmask, clobber_free);
+                    if sp < 0 { sp = ssa_spare(s, pos, cur_used, clobber_free); }
                 }
                 ssa_move_fwd(s, a, x, fwd_slot, fwd_zero, sp);
+                if ssa_is_gpr(x.to) { written |= (1 as u32) << (x.to as! u32); }
                 s.ra_batch[k] = s.ra_batch[s.ra_batch.len - 1];
                 s.ra_batch.pop();
                 moved = true;
@@ -248,16 +263,21 @@ fn ssa_run(s: Ssa&, a: X64Asm&, fwd_slot: i32[16]&, fwd_zero: bool[16]&, pos: i6
         let x = s.ra_batch[k];
         if ssa_is_gpr(x.from) && ssa_is_gpr(x.to) {
             // Moves through a spare register are faster than exchanges, but do not make code smaller.
-            let spare = if pos >= 0 { ssa_spare(s, pos, used) } else { -1 };
+            var cyc_used: u32 = pinned | written;
+            for y in s.ra_batch {
+                if y.from > -10 && ssa_is_gpr(y.from) { cyc_used |= (1 as u32) << (y.from as! u32); }
+                if ssa_is_gpr(y.to) { cyc_used |= (1 as u32) << (y.to as! u32); }
+            }
+            let spare = if pos >= 0 { ssa_spare(s, pos, cyc_used, clobber_free) } else { -1 };
             if spare >= 0 {
                 x64_mov_rr(a, true, spare as! u8, x.to as! u8);
                 fwd_slot[spare] = fwd_slot[x.to as i64];
                 fwd_zero[spare] = fwd_zero[x.to as i64];
-                used |= (1 as u32) << (spare as! u32);
                 for j in 0..s.ra_batch.len { if s.ra_batch[j].from == x.to { s.ra_batch[j].from = spare; } }
                 continue;
             }
             x64_xchg_rr(a, x.to as! u8, x.from as! u8);
+            written |= (1 as u32) << (x.to as! u32);
             let ts = fwd_slot[x.to as i64]; let tz = fwd_zero[x.to as i64];
             fwd_slot[x.to as i64] = fwd_slot[x.from as i64]; fwd_zero[x.to as i64] = fwd_zero[x.from as i64];
             fwd_slot[x.from as i64] = ts; fwd_zero[x.from as i64] = tz;
@@ -270,7 +290,10 @@ fn ssa_run(s: Ssa&, a: X64Asm&, fwd_slot: i32[16]&, fwd_zero: bool[16]&, pos: i6
             s.ra_batch.pop();
             var q: i64 = 0;
             while q < s.ra_batch.len {
-                if s.ra_batch[q].from == s.ra_batch[q].to { s.ra_batch[q] = s.ra_batch[s.ra_batch.len - 1]; s.ra_batch.pop(); } else { q += 1; }
+                if s.ra_batch[q].from == s.ra_batch[q].to {
+                    if ssa_is_gpr(s.ra_batch[q].to) { written |= (1 as u32) << (s.ra_batch[q].to as! u32); }
+                    s.ra_batch[q] = s.ra_batch[s.ra_batch.len - 1]; s.ra_batch.pop();
+                } else { q += 1; }
             }
             continue;
         }
@@ -596,7 +619,10 @@ fn ssa_emit_binary(s: Ssa&, a: X64Asm&, v: i64, pos: i64, traps: X64Traps) {
                 return;
             }
             ssa_to_reg(s, a, wide, d, p, !wide && n == 0);
-            if n != 0 { x64_shift_imm(a, wide, sub, d, n); }
+            if n != 0 {
+                x64_shift_imm(a, wide, sub, d, n);
+                if k <= 12 { ssa_zero_known(a, wide, d, CC_NE, false); }
+            }
             return;
         }
         if a.isa >= 3 && k <= 12 {
@@ -628,6 +654,11 @@ fn ssa_emit_binary(s: Ssa&, a: X64Asm&, v: i64, pos: i64, traps: X64Traps) {
         if k == 0 && ssa_is_gpr(p) && p != d as i64 { x64_lea_disp_w(a, wide, d, p as! u8, imm); return; }
         if k == 2 {
             if !ssa_is_gpr(p) { ssa_to_reg(s, a, wide, d, p); p = d as i64; }
+            if imm == 3 || imm == 5 || imm == 9 {
+                let sc: u8 = if imm == 3 { 1 } else if imm == 5 { 2 } else { 3 };
+                ssa_lea(a, wide, d, p as! u8, p as! u8, sc, 0);
+                return;
+            }
             x64_imul_rri(a, wide, d, p as! u8, imm);
             return;
         }
@@ -1037,13 +1068,19 @@ fn ssa_emit(s: Ssa&, a: X64Asm&, m: const wdec::Module&, params: i64, traps: X64
             // Operands that have to be in certain places, with the moves out of registers that get lost.
             if c.op == SO_RET || c.op == SO_CALL || c.clobber != 0 || c.xmm {
                 while next_move < inner.len && inner[next_move] >> 24 == pos + 1 { ssa_batch(s, s.ra_moves[inner[next_move] & 0xFFFFFF]); next_move += 1; }
+                var pinned: u32 = 0;
                 for u in c.uses..c.uses + c.uses_len {
                     let x = s.ra_uses[u];
-                    if x.fixed < 0 { continue; }
+                    let from = ssa_loc(s, x.value, pos);
+                    if x.fixed < 0 {
+                        if ssa_is_gpr(from) { pinned |= (1 as u32) << (from as! u32); }
+                        continue;
+                    }
                     let to = x.fixed;
-                    s.ra_batch.push(SsaMove { pos: -1, from: ssa_loc(s, x.value, pos), to: to, value: x.value, result: x.value, .. });
+                    s.ra_batch.push(SsaMove { pos: -1, from: from, to: to, value: x.value, result: x.value, .. });
                 }
-                if s.ra_batch.len > 0 { ssa_run(s, a, fwd_slot, fwd_zero, pos); }
+                let clob_free = if c.op == SO_RET { s.vol | s.pres } else if c.op == SO_CALL { c.clobber } else { 0 };
+                if s.ra_batch.len > 0 { ssa_run(s, a, fwd_slot, fwd_zero, pos, clob_free, pinned); }
             }
             let v = c.value;
             if c.op == SO_ENTRY {}
@@ -1350,7 +1387,7 @@ fn ssa_find_writes(s: Ssa&, m: const wdec::Module&) {
             let op = m.insns[ip].opcode;
             if op == 0x10 { from.push(f); to.push(m.insns[ip].a as i64); }
             else if op >= 0x36 && op <= 0x3E || op == 0x24 || op == 0x40 || op == 0x11 || op == 0x12 || op == 0x13 || op == 0x14 || op == 0x15
-                || op >= 0xFC08 && op < 0xFD00 || op == 0xFD0B || op >= 0xFD54 && op <= 0xFD5B || op >= 0xFE00 { s.writes[f] = true; }
+                || op >= 0xFC08 && op < 0xFD00 || op == 0xFD0B || op >= 0xFD58 && op <= 0xFD5B || op >= 0xFE00 { s.writes[f] = true; }
         }
     }
     var changed = true;
