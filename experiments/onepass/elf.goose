@@ -64,11 +64,6 @@ fn grow_stub() {
     for r in [11, 10, 9, 8, 2, 6, 7] { pop_r(r); }
     e(0xc3, 1);
 }
-fn block_start() {
-    push_r(RDI); push_r(RSI); push_r(RDX);
-    ld(RDI, RSP, 32); ld(RCX, RSP, 48);
-    in_memory(RDI);
-}
 // The RCX bytes at the address in r are in memory. Makes r a real address.
 fn in_memory(r: i64) {
     ld(RAX, R15, MEMORY_SIZE); rr(1, 0xc1, 4, RAX); e(mem_shift as! u64, 1);
@@ -82,37 +77,56 @@ fn in_memory(r: i64) {
 }
 fn block_end() { pop_r(RDX); pop_r(RSI); pop_r(RDI); e(0xc3, 1); }
 fn size_below(n: i64) -> i64 { alu_ri(1, 7, RCX, n); return short(B); }
-// Sizes from n to 2n by two parts that may overlap, for the sizes of most
-// blocks. An address that is outside of the memory faults by itself.
+// Jumps of any length.
+fn far(cc: i64) -> i64 { e((0x800f | (cc << 8)) as! u64, 2); e(0, 4); return at; }
+fn land_far(from: i64) { patch32(from - 4, at - from); }
+// n bytes at the address made by m_at or m_idx.
 fn part(n: i64, r: i64, write: bool) {
     if n == 32 { wide(!write, r); } else if n == 16 { narrow(!write, r); }
     else if n == 8 { if write { vrm(1, 1, 0, 0xd6, r, 0); } else { vrm(1, 2, 0, 0x7e, r, 0); } }
-    else { vrm(1, 1, 0, if write { 0x7e } else { 0x6e }, r, 0); }
+    else if n == 4 { vrm(1, 1, 0, if write { 0x7e } else { 0x6e }, r, 0); }
+    else if write { vrm(3, 1, 0, if n == 2 { 0x15 } else { 0x14 }, r, 0); e(0, 1); }
+    else { vrm(if n == 2 { 1 } else { 3 }, 1, 0, if n == 2 { 0xc4 } else { 0x20 }, r, r); e(0, 1); }
 }
-fn small_blocks(copy: bool) {
-    ld(RCX, RSP, 24);
+// Blocks of n to 2n bytes by two parts that may overlap.
+fn two_parts(n: i64, copy: bool) {
+    if copy { m_at(RAX, 0); part(n, 14, false); m_idx(RAX, RCX, 0, 0 - n); part(n, 15, false); }
+    ld(RAX, RSP, -8);
+    m_at(RAX, 0); part(n, 14, true); m_idx(RAX, RCX, 0, 0 - n); part(n, if copy { 15 } else { 14 }, true);
+    e(0xc3, 1);
+}
+// The source or byte is in RAX, the size in RCX and the destination just below
+// the return address. No register but those changes. Up to 64 bytes, an address
+// that is outside of the memory faults by itself.
+fn block_stub(copy: bool) {
+    if !copy { rr(0, 0x1b6, RAX, RAX); vrr(1, 1, 0, 0x6e, 14, 0, RAX); vrr(2, 5, 0, 0x78, 14, 0, 14); }
+    alu_ri(1, 7, RCX, 16);
+    let more = far(A);
+    for n in [8, 4, 2] { let less = size_below(n); two_parts(n, copy); land(less); }
+    rr(1, 0x85, RCX, RCX);
+    let none = far(Z);
+    two_parts(1, copy);
+    land_far(more);
     alu_ri(1, 7, RCX, 64);
-    e(0x870f, 2); e(0, 4);
-    let large = at;
-    if !copy { m_at(RSP, 16); vrm(1, 1, 0, 0x6e, 14, 0); vrr(2, 5, 0, 0x78, 14, 0, 14); }
-    for n in [32, 16, 8, 4] {
-        let less = size_below(n);
-        if copy {
-            ld(RAX, RSP, 16); alu(0, RAX, R15);
-            m_at(RAX, 0); part(n, 14, false); m_idx(RAX, RCX, 0, 0 - n); part(n, 15, false);
-        }
-        ld(RAX, RSP, 8); alu(0, RAX, R15);
-        m_at(RAX, 0); part(n, 14, true); m_idx(RAX, RCX, 0, 0 - n); part(n, if copy { 15 } else { 14 }, true);
-        e(0xc3, 1);
-        land(less);
-    }
-    patch32(large - 4, at - large);
+    let large = far(A);
+    let less = size_below(32);
+    two_parts(32, copy);
+    land(less);
+    two_parts(16, copy);
+    land_far(large); land_far(none);
+    m_at(RSP, -8); part(8, 15, false);
+    push_r(RDI); push_r(RSI); push_r(RDX);
+    vrr(1, 1, 1, 0x7e, 15, 0, RDI);
+    mov_rr(1, RSI, RAX);
+    alu(5, RDI, R15); in_memory(RDI);
+    if copy { alu(5, RSI, R15); in_memory(RSI); }
+    rr(1, 0x85, RCX, RCX);
+    let some = short(NZ);
+    block_end();
+    land(some);
 }
 fn copy_stub() {
-    small_blocks(true);
-    block_start();
-    ld(RSI, RSP, 40); in_memory(RSI);
-    var small = size_below(32);
+    block_stub(true);
     mov_rr(1, RAX, RDI); alu(5, RAX, RSI); alu(7, RAX, RCX);
     let backward = short(B);
     alu_ri(1, 7, RCX, 2048);
@@ -135,33 +149,11 @@ fn copy_stub() {
     back(A, again);
     m_at(RDI, 0); wide(false, 14);
     block_end();
-    land(small);
-    small = size_below(16);
-    m_at(RSI, 0); narrow(true, 14); m_idx(RSI, RCX, 0, -16); narrow(true, 15);
-    m_at(RDI, 0); narrow(false, 14); m_idx(RDI, RCX, 0, -16); narrow(false, 15);
-    block_end();
-    for n in [8, 4, 2] {
-        land(small);
-        small = size_below(n);
-        let w: i64 = if n == 8 { 1 } else { 0 };
-        let word: i64 = if n == 2 { P66 } else { 0 };
-        m_at(RSI, 0); rm(w, 0x8b | word, RAX); m_idx(RSI, RCX, 0, 0 - n); rm(w, 0x8b | word, RDX);
-        m_at(RDI, 0); rm(w, 0x89 | word, RAX); m_idx(RDI, RCX, 0, 0 - n); rm(w, 0x89 | word, RDX);
-        block_end();
-    }
-    land(small);
-    rr(1, 0x85, RCX, RCX);
-    let none = short(Z);
-    m_at(RSI, 0); rm(0, 0x1b6, RAX); m_at(RDI, 0); rm(0, 0x88, RAX);
-    land(none);
-    block_end();
 }
 fn fill_stub() {
-    small_blocks(false);
-    block_start();
-    m_at(RSP, 40); rm(0, 0x1b6, RAX);
+    block_stub(false);
+    mov_rr(1, RAX, RSI);
     mov_ri(RDX, 0x0101010101010101); rr(1, 0xaf | E0F, RAX, RDX);
-    var small = size_below(32);
     alu_ri(1, 7, RCX, 1024);
     let huge = short(AE);
     vrr(1, 1, 1, 0x6e, 15, 0, RAX); vrr(2, 5, 0, 0x59, 15, 0, 15);
@@ -172,29 +164,10 @@ fn fill_stub() {
     back(A, again);
     block_end();
     land(huge);
-    alu_ri(1, 7, RCX, 1 << 20); e(0x830f, 2); e(0, 4);
-    let slow = at;
+    alu_ri(1, 7, RCX, 1 << 20);
+    let slow = far(AE);
     e(0xaaf3, 2); block_end();
-    land(small);
-    small = size_below(16);
-    m_at(RDI, 0); rm(1, 0x89, RAX); m_at(RDI, 8); rm(1, 0x89, RAX);
-    m_idx(RDI, RCX, 0, -16); rm(1, 0x89, RAX); m_idx(RDI, RCX, 0, -8); rm(1, 0x89, RAX);
-    block_end();
-    for n in [8, 4, 2] {
-        land(small);
-        small = size_below(n);
-        let w: i64 = if n == 8 { 1 } else { 0 };
-        let word: i64 = if n == 2 { P66 } else { 0 };
-        m_at(RDI, 0); rm(w, 0x89 | word, RAX); m_idx(RDI, RCX, 0, 0 - n); rm(w, 0x89 | word, RAX);
-        block_end();
-    }
-    land(small);
-    rr(1, 0x85, RCX, RCX);
-    let none = short(Z);
-    m_at(RDI, 0); rm(0, 0x88, RAX);
-    land(none);
-    block_end();
-    patch32(slow - 4, at - slow);
+    land_far(slow);
     // A large part that becomes zero gets fresh pages from Linux, which cost
     // nothing until they are used. That happens for every large array.
     rr(1, 0x85, RAX, RAX); e(0x850f, 2); e32(slow - at - 4);

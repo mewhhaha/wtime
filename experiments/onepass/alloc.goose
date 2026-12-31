@@ -115,9 +115,10 @@ fn use_here(v: i64) {
     }
 }
 // A load whose only user can read memory itself.
+var may_fold = true;
 fn fold_load(v: i64, op: i64) -> bool {
     let x .= ins[v];
-    if x.op != op || uses[v] != 1 || x.bb != use_block || writes_before[v] != use_writes { return false; }
+    if !may_fold || x.op != op || uses[v] != 1 || x.bb != use_block || writes_before[v] != use_writes { return false; }
     home[v] = FOLDED;
     use_here(x.a); use_here(x.c);
     return true;
@@ -133,7 +134,7 @@ fn use_compare(c: i64) {
         // x & y against 0 is one instruction.
         let k = op - (if op >= 0x50 { 0x50 } else { 0x45 });
         let x = ins[a];
-        if k <= 2 && (x.op == 0x71 || x.op == 0x83) && uses[a] == 1 && x.bb == use_block { home[a] = FOLDED; use_here(x.a); use_here(x.b); return; }
+        if k <= 2 && is_and(x.op) && uses[a] == 1 && x.bb == use_block { home[a] = FOLDED; use_here(x.a); use_here(x.b); return; }
     }
     if b == 0 || is_const(b) {
         // Bytes compare with small constants in memory.
@@ -142,8 +143,25 @@ fn use_compare(c: i64) {
     }
     use_here(a); use_here(b);
 }
+fn is_and(op: i64) -> bool { return op == 0x71 || op == 0x83; }
+// The conditions of a branch that takes one jump for each of its two parts.
+fn splits(c: i64) -> bool {
+    let x = ins[c];
+    return (x.op == 0x71 || x.op == 0x72) && ins[x.a].bits <= 1 && ins[x.b].bits <= 1 && (is_compare(ins[x.a].op) || is_compare(ins[x.b].op));
+}
+fn joins(c: i64) -> bool { return uses[c] == 1 && (ins[c].bb == use_block || !(ins[c].bb < loops[use_loop].header)); }
+recursive fn use_branch(c: i64) {
+    if !splits(c) || !joins(c) { use_cond(c); return; }
+    home[c] = FOLDED;
+    use_branch(ins[c].a);
+    // Loads always run, so they can't be behind the first jump.
+    let was = may_fold; may_fold = false;
+    use_branch(ins[c].b);
+    may_fold = was;
+}
 fn use_cond(c: i64) {
-    if uses[c] == 1 && is_compare(ins[c].op) && (ins[c].bb == use_block || !(ins[c].bb < loops[use_loop].header)) {
+    if is_and(ins[c].op) && joins(c) && !splits(c) { home[c] = FOLDED; use_here(ins[c].a); use_here(ins[c].b); return; }
+    if is_compare(ins[c].op) && joins(c) {
         home[c] = FOLDED;
         // The operands are read here, so loads can only join from this block.
         use_compare(c);
@@ -196,7 +214,7 @@ fn lifetimes() {
         // Writes up to the end of the block.
         if i > first { let v = seq[i - 1]; use_writes = writes_before[v] + (if writes_memory(ins[v].op) { 1 } else { 0 }); }
         if b.term == JMP { use_edge(b.e0); }
-        else if b.term == BR { use_cond(b.cond); use_edge(b.e0); use_edge(b.e1); }
+        else if b.term == BR { use_branch(b.cond); use_edge(b.e0); use_edge(b.e1); }
         else if b.term == SWITCH {
             use_here(b.cond);
             for k in b.e1 { if k == 0 || args[(b.e0 as i64) + k] != args[(b.e0 as i64) + k - 1] { use_edge(args[(b.e0 as i64) + k]); } }
@@ -242,7 +260,7 @@ fn lifetimes() {
             if op == PARAM { want(v, param_loc[x.imm]); continue; }
             if is_compare(op) { use_compare(v); continue; }
             if op == SELECT { use_cond(x.c); use_here(x.a); use_here(x.b); if hint[v] == NOWHERE { hint[v] = x.b as! i32; } continue; }
-            if op == BSWAP && hint[v] == NOWHERE { hint[v] = x.a as! i32; }
+            if (op == BSWAP || op == LOW) && hint[v] == NOWHERE { hint[v] = x.a as! i32; }
             let wide = op >= 0x79;
             let k = op - (if wide { 0x79 } else { 0x67 });
             if op >= 0x67 && op <= 0x8a && k > 2 {

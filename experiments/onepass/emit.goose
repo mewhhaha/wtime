@@ -27,6 +27,7 @@ var rel: u32[REL_CAP] = [0; REL_CAP]; // position and function, shared with the 
 var rel_at: i64 = 0;
 struct Jump { pos: u32, bb: u32 }
 var jumps: Jump[>..] = [];
+var ends: u32[>..] = []; // jumps to the end of a branch
 var block_at: u32[>..] = [];
 var tables: Jump[>..] = []; // jump tables: where the address is needed, and the bb
 var order: u32[>..] = [];
@@ -246,9 +247,40 @@ fn int_cond(k: i64) -> i64 {
     let cc: i64[11] = [Z, Z, NZ, L, B, G, A, LE, BE, GE, AE];
     return cc[k];
 }
+// Sets the flags for x & y.
+fn test_and(v: i64) -> i64 {
+    let x = reg_of(ins[v].a, RAX); let y: i64 = ins[v].b;
+    if is_const(y) && ins[y].imm >= 0 && ins[y].imm < 128 { rr(0, 0xf6 | BYTE, 0, x); e(ins[y].imm as! u64, 1); }
+    else if is_const(y) && ins[y].imm >= 0 && ins[y].imm <= 0xffffffff { rr(0, 0xf7, 0, x); e(ins[y].imm as! u64, 4); }
+    else { op_rv(if ins[v].op == 0x83 { 1 } else { 0 }, 0x85, x, y); }
+    return NZ;
+}
+fn land_ends(from: i64, to: i64) {
+    for i in from..to { let x: i64 = ends[i]; patch32(x - 4, at - x); }
+    for i in to..ends.len { ends[from + i - to] = ends[i]; }
+    ends.resize(ends.len - (to - from), 0);
+    zero_at = -1; fresh_at = -1;
+}
+// Jumps to a block if c is as it says, and to the end of a branch for block 0.
+recursive fn jump_if(c: i64, truth: bool, to: i64) {
+    if where(c) != FOLDED || !splits(c) {
+        let k = flags(c);
+        jcc(if truth { k } else { k ^ 1 }, to);
+        if to == 0 { jumps.pop(); ends.push(at as! u32); }
+        return;
+    }
+    if (ins[c].op == 0x72) == truth { jump_if(ins[c].a, truth, to); jump_if(ins[c].b, truth, to); return; }
+    // The first part can decide that there is no jump.
+    let n = ends.len;
+    jump_if(ins[c].a, !truth, 0);
+    let m = ends.len;
+    jump_if(ins[c].b, truth, to);
+    land_ends(n, m);
+}
 // Sets the flags and returns the condition that holds when the value is true.
 fn flags(c: i64) -> i64 {
     let op: i64 = ins[c].op;
+    if where(c) == FOLDED && is_and(op) { return test_and(c); }
     if where(c) != FOLDED && !is_const(c) || !is_compare(op) {
         let r = reg_of(c, RAX);
         test(1, r);
@@ -284,13 +316,7 @@ fn compare_flags(c: i64) -> i64 {
     let wide = op >= 0x50;
     let w: i64 = if wide { 1 } else { 0 };
     let k = op - (if wide { 0x50 } else { 0x45 });
-    if where(a) == FOLDED && ins[a].op >= 0x71 {
-        let x = reg_of(ins[a].a, RAX); let y: i64 = ins[a].b;
-        if is_const(y) && ins[y].imm >= 0 && ins[y].imm < 128 { rr(0, 0xf6 | BYTE, 0, x); e(ins[y].imm as! u64, 1); }
-        else if is_const(y) && ins[y].imm >= 0 && ins[y].imm <= 0xffffffff { rr(0, 0xf7, 0, x); e(ins[y].imm as! u64, 4); }
-        else { op_rv(w, 0x85, x, y); }
-        return int_cond(k);
-    }
+    if where(a) == FOLDED && ins[a].op >= 0x71 { let _ = test_and(a); return int_cond(k); }
     if where(a) == FOLDED {
         let l: i64 = ins[a].op;
         operand(a, RCX);
@@ -546,19 +572,12 @@ fn emit_block_move(v: i64, op: i64) {
         }
         if size == 1 { guest(s, 0, RCX); rm(0, 0x1b6, RAX); guest(d, 0, RCX); rm(0, 0x88 | BYTE, RAX); return; }
     }
-    // The runtime takes destination, source or byte, and size on the stack and
-    // changes no register but RAX and RCX.
-    out_push(d, 0); out_push(s, 1); out_push(n, 2);
-    m_at(RSP, -24); rm(1, 0x8d, RSP);
+    into(RAX, d); alu(0, RAX, R15);
+    m_at(RSP, -16); rm(1, 0x89, RAX);
+    into(RAX, s);
+    if op == COPY { alu(0, RAX, R15); }
+    into(RCX, n);
     call_to(RT + (if op == COPY { RT_COPY } else { RT_FILL }));
-    m_at(RSP, 24); rm(1, 0x8d, RSP);
-}
-fn out_push(v: i64, k: i64) {
-    if is_const(v) && !fits32(ins[v].imm) { mov_ri(RAX, ins[v].imm); }
-    if is_const(v) && fits32(ins[v].imm) { m_at(RSP, k * 8 - 24); rm(1, 0xc7, 0); e32(ins[v].imm); return; }
-    let r = if is_const(v) { RAX } else { reg_of(v, RAX) };
-    m_at(RSP, k * 8 - 24);
-    rm(1, 0x89, r);
 }
 fn vrm2_broadcast() { // vbroadcastsd ymm15
     vex(2, 5, 0, 0x19, XTMP - 16, 0, 0, 0);
@@ -1017,6 +1036,7 @@ fn emit_value(v: i64) {
     else if op == SELECT { emit_select(v); }
     else if op == COPY || op == FILL { emit_block_move(v, op); }
     else if op == WIDE { emit_wide(v); }
+    else if op == LOW { let d = target(v); let s = reg_of(ins[v].b, RCX); let x = reg_of(ins[v].a, RAX); vrr(2, 0, if ins[v].ty == I64 { 1 } else { 0 }, 0xf5, d, s, x); done(v, d); }
     else if op == BSWAP {
         let d = target(v); let w: i64 = if ins[v].ty == I64 { 1 } else { 0 };
         into(d, ins[v].a); head(w, 0xc8 | (d & 7) | E0F, 0, 0, d); done(v, d);
@@ -1042,16 +1062,13 @@ fn emit_end(b: i64, next: i64) {
     let x = blocks[b];
     if x.term == JMP { go(x.e0, next); }
     else if x.term == BR {
-        let c = flags(x.cond);
         let t: i64 = x.e0; let f: i64 = x.e1;
         let mt = edge_has_moves(t); let mf = edge_has_moves(f);
-        if !mt && edges[t].to != next || !mt && mf { jcc(c, edges[t].to); go(f, next); return; }
-        if !mf { jcc(c ^ 1, edges[f].to); go(t, next); return; }
-        e((0x800f | ((c ^ 1) << 8)) as! u64, 2);
-        let over = at;
-        e(0, 4);
+        if !mt && edges[t].to != next || !mt && mf { jump_if(x.cond, true, edges[t].to); go(f, next); return; }
+        if !mf { jump_if(x.cond, false, edges[f].to); go(t, next); return; }
+        jump_if(x.cond, false, 0);
         edge_moves(t); jmp(edges[t].to);
-        patch32(over, at - over - 4);
+        land_ends(0, ends.len);
         go(f, next);
     }
     else if x.term == SWITCH {

@@ -175,6 +175,26 @@ recursive fn arith(kind: i64, wide: bool, x: i64, y: i64) -> i64 {
             }
         }
     }
+    if k == 4 {
+        // What both sides have goes away.
+        var x1 = a; var y1 = b; var c: i64 = 0;
+        if ins[a].op == base + 3 && is_const(ins[a].b) { x1 = ins[a].a; c = ins[ins[a].b].imm; }
+        if ins[b].op == base + 3 && is_const(ins[b].b) { y1 = ins[b].a; c -= ins[ins[b].b].imm; }
+        if x1 == y1 { return iconst(ty, c); }
+        if ins[x1].op == base + 3 && ins[x1].b == y1 { return arith(3, wide, ins[x1].a, iconst(ty, c)); }
+        if ins[x1].op == base + 3 && ins[x1].a == y1 { return arith(3, wide, ins[x1].b, iconst(ty, c)); }
+    }
+    if k == 3 && ins[a].op == base + 4 && ins[a].b == b { return ins[a].a; }
+    if k == 3 && ins[b].op == base + 4 && ins[b].b == a { return ins[b].a; }
+    if k == 10 {
+        // x & ((1 << n) - 1)
+        for i in 2 {
+            let x = if i == 0 { a } else { b }; let m = if i == 0 { b } else { a };
+            if ins[m].op != base + 3 || !is_const(ins[m].b) || ins[ins[m].b].imm != (if wide { -1 } else { 0xffffffff }) { continue; }
+            let one = ins[ins[m].a];
+            if one.op == base + 13 && is_const(one.a) && ins[one.a].imm == 1 && (1 << ins[one.b].bits) <= n { return gvn_find(LOW, ty, ins[x].bits as i64, x, one.b, 0, 0); }
+        }
+    }
     // Doubling goes last, where it can join an addition.
     if k == 5 && !is_const(b) {
         if ins[a].op == base + 13 && is_const(ins[a].b) { return arith(13, wide, arith(5, wide, ins[a].a, b), ins[a].b); }
