@@ -21,8 +21,6 @@ extern fn wt_memory_share(x: u8[:], size: i64) -> i32;
 extern fn wt_memory_share(x: u32[:], size: i64) -> i32;
 extern fn wt_word_cas(x: u32[:], old: i64, new: i64) -> i64;
 
-let RUNTIME = embed_file("host.bin");
-
 struct Chunk { first: i64, count: i64, start: i64, end: i64, rel: i64 }
 var chunks: Chunk[>..] = [];
 const RESULTS: i64 = 8192;
@@ -61,7 +59,9 @@ fn link_calls(from: i64, to: i64, moved: i64) {
         i += 2;
     }
 }
-fn compile_all(jobs: i64) {
+// Compiles all functions, puts them next to each other, adds what they need of
+// the runtime behind them, and links it all. Gives the program's start.
+fn compile_all(jobs: i64, own: bool, trust: bool) -> i64 {
     let nf = imports.len;
     if funcs.len > FN_CAP - 2 * SHARED { fail("too many functions"); }
     var total: i64 = 0;
@@ -69,23 +69,18 @@ fn compile_all(jobs: i64) {
     while (at & 15) != 0 { e(0xcc, 1); }
     let first_rel = rel_at;
     let first_at = at;
-    if jobs <= 1 {
-        compile_chunk(Chunk { first: nf, count: bodies.len, start: at, end: OUT_CAP - 65536, rel: rel_at });
-        link_calls(first_rel, rel_at, 0);
-        link_calls(SHARED, first_rel, 0);
-        return;
-    }
-    let each = max(total / (jobs * 8), 8192);
-    var i: i64 = 0; var where = at; var calls = rel_at;
+    let each = if jobs <= 1 { src.len } else { max(total / (jobs * 8), 8192) };
+    // The first pages may not be shared, so the functions move there later.
+    var i: i64 = 0; var where = if jobs <= 1 { at } else { max(at, 8192) }; var rels = rel_at;
     while i < bodies.len {
         var n: i64 = 0; var size: i64 = 0;
         while i + n < bodies.len && size < each { size += body_size(i + n); n += 1; }
-        let end = (where + size * 8 + n * 64 + 4096) & -16;
-        chunks.push(Chunk { first: nf + i, count: n, start: where, end: end, rel: calls });
-        where = end; calls += size + n * 8;
+        let end = if jobs <= 1 { OUT_CAP - (1 << 20) } else { (where + size * 8 + n * 64 + 4096) & -16 };
+        chunks.push(Chunk { first: nf + i, count: n, start: where, end: end, rel: rels });
+        where = end; rels += size + n * 8;
         i += n;
     }
-    if where > OUT_CAP || calls > REL_CAP || chunks.len * 2 > RESULTS - 2 * SHARED { fail("the program is too large"); }
+    if where > OUT_CAP || rels > REL_CAP || chunks.len * 2 > RESULTS - 2 * SHARED { fail("the program is too large"); }
     var children: i64[>..] = [];
     for _ in min(jobs, chunks.len) - 1 {
         let child = wt_fork();
@@ -102,6 +97,18 @@ fn compile_all(jobs: i64) {
         if moved > 0 { copy_within(out, c.start, at, len); }
         for f in c.first..c.first + c.count { fn_at[SHARED + f] -= moved as! u32; }
         at += len;
+        rel_at = c.rel + results[SHARED + 2 + k * 2];
+    }
+    let last_rel = rel_at;
+    var start: i64 = 0;
+    if !own {
+        for _ in imports { used.push(false); }
+        for c, k in chunks { for q in results[SHARED + 2 + k * 2] / 2 { use_import(rel[c.rel + q * 2 + 1]); } }
+        for f in table { use_import(f as i64 - 1); }
+        use_import(start_fn);
+        read_runtime(RUNTIME);
+        import_stubs(false);
+        start = start_stub(trust);
     }
     // Calls go to functions in any chunk, so all places must be known.
     var to = first_at;
@@ -111,6 +118,8 @@ fn compile_all(jobs: i64) {
         to += results[SHARED + 1 + k * 2];
     }
     link_calls(SHARED, first_rel, 0);
+    link_calls(last_rel, rel_at, 0);
+    return start;
 }
 fn copy_within(b: u8[:], from: i64, to: i64, n: i64) {
     let k = min(from - to, n);
@@ -153,12 +162,9 @@ fn main() {
     if jobs > 1 && wt_memory_share(out, 1) + wt_memory_share(rel, 4) + wt_memory_share(fn_at, 4) + wt_memory_share(results, 4) != 4 { fail("can't share memory"); }
     at = HEADERS;
     rel_at = SHARED;
-    var start: i64 = 0;
-    if !own { read_runtime(RUNTIME); }
     stubs();
-    import_stubs(own);
-    if !own { start = start_stub(trust); }
-    compile_all(jobs);
+    if own { import_stubs(true); }
+    let start = compile_all(jobs, own, trust);
     let t2 = clock_ns();
     if own {
         write_runtime();
