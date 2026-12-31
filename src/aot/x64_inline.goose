@@ -491,8 +491,9 @@ fn x64_inline_module(m: const wdec::Module&, out: wdec::Module&, cdylib: bool = 
                 } else if op == 0x10 && !inline_is_tail_site(out, ip, c_start, c_end, ret_loc, lo_ep, ep_pos, open_stack, close_at) {
                     let fi = ins.a as i64;
                     if fi == cas_func { continue; }
+                    if ip + 1 < c_end && out.insns[ip + 1].opcode == 0x00 { continue; }
                     let cbi = fi - imp_n;
-                    if cbi < 0 || cbi >= nb || cbi == bi || !infos[cbi].eligible || infos[cbi].calls > 0 || infos[cbi].insns_len > 120 {
+                    if cbi < 0 || cbi >= nb || cbi == bi || !infos[cbi].eligible || infos[cbi].hot_calls > 0 || infos[cbi].insns_len > 120 {
                         caller_has_calls = true; break;
                     }
                 }
