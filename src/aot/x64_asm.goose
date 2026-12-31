@@ -324,7 +324,7 @@ root struct X64Asm {
     gc_state: i32 = 144,
     gc_elements: i32 = 184,
     gc_reserve_bytes: u64 = 0,
-    extra_end: i32 = 16384,
+    extra_end: i32 = 16368,
     profile_base: i32 = CTX_PROFILE,
     signal_state: bool = false,
     // Standalone executables that import env::wt_snapshot.
