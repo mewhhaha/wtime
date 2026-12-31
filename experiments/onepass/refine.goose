@@ -76,7 +76,8 @@ fn order_sums() {
     if any == 0 || (loops.len == 1 && any < 8) { return; }
     ready.clear(); ready.resize(n, 0);
     times(false);
-    if loops.len > 1 { times(true); }
+    // Round after round, so that what depends on the round before gets later than what only counts.
+    if loops.len > 1 { for _ in 6 { times(true); } }
     for i in blocks.len { let b .= blocks[i];
         let l: i64 = b.loop_id;
         var v: i64 = b.first;

@@ -79,9 +79,9 @@ Compile time in ms, best of 6, and size of the program:
 |---|--:|--:|--:|--:|--:|--:|--:|
 | sieve | 5 KB | 11.0 | 3.7 | 10.7 | 3.8 | 29 KB | 29 KB |
 | tour | 19 KB | 18.6 | 4.9 | 16.9 | 4.6 | 51 KB | 55 KB |
-| goose-crypto's benchmark | 108 KB | 53 | 13 | 26 | 6.8 | 283 KB | 147 KB |
-| goose-codecs' benchmark | 384 KB | 123 | 33 | 46 | 12 | 615 KB | 469 KB |
-| goosew | 6.9 MB | 932 | 472 | 297 | 176 | 10.7 MB | 9.1 MB |
+| goose-crypto's benchmark | 108 KB | 53 | 13 | 26 | 6.8 | 283 KB | 144 KB |
+| goose-codecs' benchmark | 384 KB | 123 | 33 | 46 | 12 | 615 KB | 465 KB |
+| goosew | 6.9 MB | 932 | 472 | 297 | 176 | 10.7 MB | 9.2 MB |
 | scriptw | 14.1 MB | 1,000 | 956 | 451 | 313 | 21.6 MB | 21.2 MB |
 
 Both check the module first. Peak memory for goosew with one job is 21 MB
@@ -92,20 +92,20 @@ Run time, onepass divided by the other (above 1 is slower):
 | | wtime | Clang -O2, x86-64-v3 |
 |---|--:|--:|
 | goose-crypto, 22 benchmarks, average | 0.98 | 1.05 |
-| best and worst of them | 0.79 to 1.10 | 0.92 to 1.29 |
+| best and worst of them | 0.81 to 1.08 | 0.96 to 1.19 |
 | the same inside a 3 MB program | 0.83 | not measured |
-| gzip pack, unpack | 0.91, 1.00 | 0.81, 0.52 |
-| Brotli pack, unpack | 1.08, 0.98 | 1.31, 1.10 |
-| Zstandard pack, unpack | 0.91, 0.98 | 1.07, 1.03 |
-| goosew compiling itself | 0.92 | not measured |
-| 11 small general benchmarks, average | 1.00 | not measured |
-| best and worst of them | 0.93 to 1.11 | not measured |
+| gzip pack, unpack | 0.93, 1.00 | 0.83, 0.53 |
+| Brotli pack, unpack | 0.98, 0.97 | 1.20, 1.10 |
+| Zstandard pack, unpack | 0.90, 0.97 | 1.07, 1.03 |
+| goosew compiling itself | 0.85 to 0.98 | not measured |
+| 11 small general benchmarks, average | 0.99 | not measured |
+| best and worst of them | 0.90 to 1.07 | not measured |
 
 Timings on this machine vary by 5 to 20% from run to run, so a single row within
 a few percent of 1 says little.
 
-- Still slower than wtime: Brotli packing, and SHA-2 on long inputs. For a
-  SHA-256 loop wtime unrolls the rounds, which onepass never does.
+- Still slower than wtime: SHA-256, SHA-512 and AES-GCM on long inputs by 3 to
+  5%, SHA-1 by 8%. SHA-256 and SHA-512 are level with Clang.
 - "Inside a 3 MB program" is the crypto benchmark with 30 copies of its own
   functions added, never called. wtime takes its size limits from the module, so
   its code gets slower there: Argon2 1.70 times, HMAC-SHA-1 1.62, Ed25519 signing
@@ -114,18 +114,26 @@ a few percent of 1 says little.
 ## Checks
 
 - 1,443 Goose programs from the tests of goosew and the Goose libraries, compiled
-  with both and run with and without permissions: 1,428 do the same. In 11 of the other 15 wtime
+  with both and run with and without permissions: 1,429 do the same. In 11 of the other 14 wtime
   returns 0 from `bench_barrier` in standalone programs, so their benchmarks do
   nothing there. The rest print clock readings, or differ in the wording of a
   trap.
 - The codecs and the crypto benchmark give the same results.
 - onepass compiles itself, and goosew built by onepass compiles itself, to the
   same bytes that wtime's builds of them make.
-- 3,000 random programs of five kinds (`check.py`) agree with wtime-aot after the
-  last fix. Such programs found several wrong results on the way. Each new kind
+- wtime's own `scripts/test.py` passes with its tools and its 44 test programs
+  built by onepass, except for `test_resolver`, which also times out there with
+  wtime's own build. wtime's compiler and its conformance runner, built by
+  onepass, give the same output as before.
+- WebAssembly's test scripts (`spec.py`): 36,892 calls give the right result and
+  1,160 trap as they should. The only two faults are rules that a newer version of
+  Wasm changed. Many scripts of the newest version are refused for what is missing below.
+- 294 modules made by wtime's generator tests give the same results as in V8.
+- 2,200 random programs of eight kinds (`check.py`) agree with wtime-aot after the
+  last change. Such programs found several wrong results on the way. Each new kind
   found faults that the older ones had missed, so a few are likely to be left.
-- 46,000 damaged modules: onepass accepts only what V8 accepts too, except for
-  two that ask for more memory than V8 allows, and it never crashed.
+- 52,000 damaged modules: onepass accepts only what V8 accepts too, except for
+  three that ask for more memory than V8 allows, and it never crashed.
 
 ## What is missing
 
@@ -138,4 +146,4 @@ a few percent of 1 says little.
 - ARM64, macOS, Windows and the C backend.
 - In the runtime: `--timing-json`, sending work between forks, reading a part of
   a file, waiting for input. A program that imports something missing is refused.
-- wtime's own test suite hasn't been run against it.
+- wtime's tests of all of these haven't been run against it.

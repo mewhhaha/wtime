@@ -93,7 +93,8 @@ fn part(n: i64, r: i64, write: bool) {
 fn two_parts(n: i64, copy: bool) {
     if copy { m_at(RAX, 0); part(n, 14, false); m_idx(RAX, RCX, 0, 0 - n); part(n, 15, false); }
     ld(RAX, RSP, -8);
-    m_at(RAX, 0); part(n, 14, true); m_idx(RAX, RCX, 0, 0 - n); part(n, if copy { 15 } else { 14 }, true);
+    // The start last: what reads the first fields next then finds them in one write.
+    m_idx(RAX, RCX, 0, 0 - n); part(n, if copy { 15 } else { 14 }, true); m_at(RAX, 0); part(n, 14, true);
     e(0xc3, 1);
 }
 // The source or byte is in RAX, the size in RCX and the destination just below

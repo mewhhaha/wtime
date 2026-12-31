@@ -281,6 +281,7 @@ fn lifetimes() {
                     if k != 4 && !is_const(x.b) && fold_load(x.a, load) { let t = x.a; x.a = x.b; x.b = t; use_here(x.a); continue; }
                 }
             }
+            if (op == 0x36 || op == 0x37) && fold_update(v) { continue; }
             use_here(x.a); use_here(x.b); use_here(x.c);
         }
         var phi: i64 = b.phis;
@@ -288,6 +289,23 @@ fn lifetimes() {
     }
 }
 fn writes_memory(op: i64) -> bool { return op == CALL || op == CALLI || (op >= 0x36 && op <= 0x3e) || op == FILL || op == COPY || op == WIDE; }
+// A store of what was at the same address, changed by one operation.
+fn fold_update(v: i64) -> bool {
+    let x .= ins[v]; let y: i64 = x.b;
+    let wide = x.op == 0x37;
+    let k = ins[y].op as i64 - (if wide { 0x79 } else { 0x67 });
+    if k != 3 && k != 4 && (k < 10 || k > 12) || uses[y] != 1 || ins[y].bb != use_block { return false; }
+    for i in if k == 4 { 1 } else { 2 } {
+        let l: i64 = if i == 0 { ins[y].a } else { ins[y].b }; let o: i64 = if i == 0 { ins[y].b } else { ins[y].a };
+        let m .= ins[l];
+        if m.op != (if wide { 0x29 } else { 0x28 }) || uses[l] != 1 || m.bb != use_block || writes_before[l] != use_writes || m.a != x.a || m.c != x.c || m.imm != x.imm { continue; }
+        ins[y].a = l as! u32; ins[y].b = o as! u32;
+        home[l] = FOLDED; home[y] = FOLDED;
+        use_here(o); use_here(x.a); use_here(x.c);
+        return true;
+    }
+    return false;
+}
 fn fold_scale(v: i64, wide: bool) -> bool {
     let x .= ins[v];
     if x.op != (if wide { 0x86 } else { 0x74 }) || uses[v] != 1 || !is_const(x.b) || ins[x.b].imm > 3 || x.bb != use_block { return false; }
@@ -320,6 +338,13 @@ fn give(v: i64, r: i64) {
     // All results of a call arrive at the call, before old values come back.
     take(r, if ins[v].op == RESULT { now_call } else { start[v] });
     holder[r] = v as! u32; home[v] = r as! i32; busy[r] = last[v]; open[r] = 0; used_regs |= 1 << r; held |= 1 << r;
+    // The first value that goes to a phi decides where the others and the phi would like to be.
+    var h: i64 = hint[v];
+    for _ in 6 {
+        if h < 0 || ins[h].op != PHI || home[h] != NOWHERE { break; }
+        let up: i64 = hint[h];
+        hint[h] = (-2 - r) as! i32; h = up;
+    }
 }
 fn free_at(r: i64, pos: i64) -> bool { return busy[r] <= pos; }
 fn slot_of(v: i64) { if saved[v] == 0 { saved[v] = (new_slot(v) - SLOT + 1) as! u32; } }
@@ -327,7 +352,15 @@ fn slot_of(v: i64) { if saved[v] == 0 { saved[v] = (new_slot(v) - SLOT + 1) as! 
 fn take(r: i64, pos: i64) {
     let h: i64 = holder[r];
     if h == 0 { return; }
-    if open[r] != 0 { let c .= copies[open[r]]; if c.until > pos { c.until = pos as! u32; } open[r] = 0; }
+    if open[r] != 0 {
+        let c .= copies[open[r]];
+        if c.until > pos {
+            c.until = pos as! u32;
+            // Not read again in time: the first reader uses the slot instead.
+            if c.load && read_at[r] == c.at { c.until = c.at - 1; }
+        }
+        open[r] = 0;
+    }
     else if busy[r] > pos {
         slot_of(h);
         var from = pos; var l = now_loop;

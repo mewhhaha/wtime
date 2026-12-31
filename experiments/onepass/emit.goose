@@ -529,7 +529,11 @@ fn emit_int(v: i64, op: i64) {
     if k == 10 && wide && is_const(b) && ins[b].imm == 0xffffffff { let x = reg_of(a, RAX); mov_rr(0, d, x); done(v, d); return; }
     if k == 10 && !wide && is_const(b) && ins[b].imm == 255 { let x = reg_of(a, RAX); rr(0, 0xb6 | E0F | BYTE, d, x); done(v, d); return; }
     var r = d; var y = b;
-    if reads(b, d) && !(where(b) == d && where(a) == d) {
+    if k != 4 && !is_const(b) && is_reg(a) && where(a) != d && !is_reg(b) {
+        // Loading into the result saves a move.
+        y = a;
+        if where(b) == FOLDED { operand(b, RCX); rm(w, 0x8b, d); } else { load_loc(d, where(b)); }
+    } else if reads(b, d) && !(where(b) == d && where(a) == d) {
         if k != 4 && where(b) == d { y = a; } else { r = RAX; into(RAX, a); }
     } else if k != 4 && is_reg(a) && is_reg(b) && where(a) != d && start[a] > start[b] {
         // The move is for the value that was there first, the other one may be late.
@@ -573,6 +577,16 @@ fn emit_store(v: i64, op: i64) {
         rm(1, 0x89, RAX);
         return;
     }
+    if home[x] == FOLDED {
+        let o: i64 = ins[x].b; let w: i64 = if n == 8 { 1 } else { 0 };
+        let k = ins[x].op as i64 - (if n == 8 { 0x79 } else { 0x67 });
+        let alu: i64 = if k == 3 { 0 } else if k == 4 { 5 } else if k == 10 { 4 } else if k == 11 { 1 } else { 6 };
+        let c = if n == 8 { ins[o].imm } else { sext32(ins[o].imm) };
+        if is_const(o) && fits32(c) { operand(v, RCX); alu_mi(w, alu, c); return; }
+        let r = reg_of(o, RAX);
+        operand(v, RCX); rm(w, (alu << 3) | 1, r);
+        return;
+    }
     let r = reg_of(x, if is_float(x) { XTMP } else { RAX });
     operand(v, RCX);
     if r >= 16 { vrm(1, if n == 4 { 2 } else { 3 }, 0, 0x11, r - 16, 0); }
@@ -598,8 +612,9 @@ fn emit_block_move(v: i64, op: i64) {
                 if byte_value == 0 { fconst(XTMP, F64, 0); }
                 else { m_pool(byte_value); vrm(1, 3, 0, 0x12, XTMP - 16, 0); if part == 32 { m_pool(byte_value); vrm2_broadcast(); } }
             }
-            block_part(d, 0, part, XTMP, true);
+            // The start last: what reads the first fields next then finds them in one write.
             if second >= 0 { block_part(d, second, part, if op == COPY { XTMP2 } else { XTMP }, true); }
+            block_part(d, 0, part, XTMP, true);
             return;
         }
         if op == FILL {
@@ -1032,7 +1047,7 @@ fn emit_convert(v: i64, op: i64) {
 fn copies_here() {
     while next_copy < copies.len && copies[next_copy].at <= now {
         let c .= copies[next_copy];
-        if c.load { load_loc(c.reg, SLOT - 1 + saved[c.value]); }
+        if c.load && c.until >= c.at { load_loc(c.reg, SLOT - 1 + saved[c.value]); }
         copy_of[c.value] = next_copy as! u32;
         next_copy += 1;
     }
@@ -1322,9 +1337,15 @@ fn prologue(from: i64) {
     }
 }
 
+var through: u32[>..] = [];
+fn address_of(b: i64) -> i64 {
+    var to = b;
+    for _ in 4 { if through[to] == 0 { break; } to = through[to]; }
+    return block_at[to];
+}
 fn emit_function() {
     jumps.clear(); tables.clear(); oob.clear(); pool.clear(); pool_uses.clear(); moves.clear();
-    block_at.clear(); block_at.resize(blocks.len, 0);
+    block_at.clear(); block_at.resize(blocks.len, 0); through.clear(); through.resize(blocks.len, 0);
     next_reload = 0;
     returned.clear(); returned.resize(blocks.len, 0);
     find_early();
@@ -1346,12 +1367,14 @@ fn emit_function() {
         now = block_end[b];
         copies_here();
         emit_end(b, next);
+        // Nothing but a jump: others can go where it leads.
+        if jumps.len > 0 && at == block_at[b] as i64 + 5 && jumps[jumps.len - 1].pos == block_at[b] + 1 { through[b] = jumps[jumps.len - 1].bb; }
     }
     if oob.len > 0 {
         for x in oob { patch32(x, at - x - 4); }
         e(0xf4, 1);
     }
-    for j in jumps { patch32(j.pos, (block_at[j.bb] as i64) - j.pos - 4); }
+    for j in jumps { patch32(j.pos, address_of(j.bb) - j.pos - 4); }
     if pool.len > 0 {
         while (at & 7) != 0 { e(0xcc, 1); }
         let base = at;
@@ -1366,7 +1389,7 @@ fn emit_function() {
         patch32(tables[i].pos, base - tables[i].pos - 4);
         for k in n {
             let x = tables[i + 1 + k];
-            let to: i64 = if x.pos != 0 { x.pos } else { block_at[x.bb] };
+            let to: i64 = if x.pos != 0 { x.pos } else { address_of(x.bb) };
             e32(to - base);
         }
         i += n + 1;
