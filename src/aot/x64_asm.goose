@@ -298,6 +298,7 @@ root struct X64Asm {
     mem0_len_slot: i32 = CTX_MEM0_LEN,
     globals_offset: i32 = CTX_BYTES,
     free_r14: bool = false,
+    callback: i64 = -1, // with --optimize, where imports enter goose.reserve. They are written before view is known
     view: i64 = 0, // if not 0, R14 holds the address of memory 0 plus this instead of the globals
     import_ref_state: u8 = 0, // 0=unknown, 1=false, 2=true
     cold_outlining: bool = false,

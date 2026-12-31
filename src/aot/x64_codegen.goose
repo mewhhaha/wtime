@@ -4406,6 +4406,10 @@ fn x64_link_support(a: X64Asm&, bytes: const u8[:], traps: X64Traps, exit_lbl: i
                 }
             }
         }
+        if x64_optimize && reserve >= 0 {
+            if a.callback < 0 { a.callback = x64_new_label(a); }
+            reserve = a.callback;
+        }
         wrappers.resize(m.imports.len, -1);
     }
     var needed: bool[>..] = [];
@@ -5695,6 +5699,14 @@ fn compile_x64_emit_all(
     }
     if pg_st && pg_st.path.len != 0 { x64_profile_finish(a, pg_st); }
     x64_jmp(a, exit_lbl);
+    if a.callback >= 0 {
+        // An import comes back with the globals in R14, and only R12 as for the program.
+        x64_bind(a, a.callback);
+        x64_set_view(a);
+        for ex in m.exports {
+            if ex.kind == wtype::ExternalKind.Func && wdec::mod_slice(m, ex.name) == "goose.reserve" { x64_jmp(a, func_lbls[ex.index]); break; }
+        }
+    }
 
     // Compute rodata vaddr, patch all fixups, and emit final ELF64
     let dg_st = debug;
