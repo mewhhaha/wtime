@@ -161,27 +161,47 @@ fn check_misc() {
 // prefix above it, then its map.
 fn lanes(op: i64) -> i64 {
     if op == 55 { return 0x10176; }                   // i32x4.eq
-    if op == 58 || op == 62 { return 0x2013b; }        // i32x4.lt_u and le_u, from the minimum
-    if op == 174 { return 0x101fe; }                  // i32x4.add
-    if op == 177 { return 0x101fa; }                  // i32x4.sub
+    if op == 59 { return 0x10166; }                   // gt_s
+    if op == 62 { return 0x2013b; }                   // le_u, from the minimum
+    if op == 171 { return 0x101f2; }                  // shl
+    if op == 172 { return 0x101e2; }                  // shr_s
+    if op == 173 { return 0x101d2; }                  // shr_u
+    if op == 174 { return 0x101fe; }                  // add
+    if op == 177 { return 0x101fa; }                  // sub
+    if op == 181 { return 0x20140; }                  // mul
+    if op == 228 { return 0x10058; }                  // f32x4.add
+    if op == 229 { return 0x1005c; }                  // sub
+    if op == 230 { return 0x10059; }                  // mul
+    if op == 231 { return 0x1005e; }                  // div
     return 0;
 }
+// One lane of 32 or 64 bits: its type if the instruction reads or sets one.
+fn lane_type(op: i64) -> i64 {
+    if op == 27 || op == 28 { return I32; }
+    if op == 29 || op == 30 { return I64; }
+    if op == 31 || op == 32 { return F32; }
+    if op == 33 || op == 34 { return F64; }
+    return 0;
+}
+fn splat_type(op: i64) -> i64 { return if op >= 17 && op <= 20 { op - 16 } else { 0 }; }
 fn check_vector() {
     let op = u();
     if op == 0 { let a = address(); alignment(4); take(a); give(V128); }
     else if op == 11 { let a = address(); alignment(4); take(V128); take(a); }
     else if op == 12 { p += 16; give(V128); }
-    else if op == 18 { take(I64); give(V128); }
-    else if op == 29 || op == 30 {
-        if byte() > 1 { bad("there is no such lane at"); }
-        if op == 30 { take(I64); }
+    else if splat_type(op) != 0 { take(splat_type(op)); give(V128); }
+    else if lane_type(op) != 0 {
+        let ty = lane_type(op);
+        if byte() >= (if op < 29 || op == 31 || op == 32 { 4 } else { 2 }) { bad("there is no such lane at"); }
+        if (op & 1) == 0 { take(ty); }
         take(V128);
-        give(if op == 29 { I64 } else { V128 });
+        give(if (op & 1) == 0 { V128 } else { ty });
     }
-    else if op == 78 || op == 80 || op == 81 { take(V128); take(V128); give(V128); }
-    else if op == 17 { take(I32); give(V128); }
+    else if op == 77 { take(V128); give(V128); }
+    else if op == 82 { take(V128); take(V128); take(V128); give(V128); }
     else if op == 83 { take(V128); give(I32); }
-    else if lanes(op) != 0 { take(V128); take(V128); give(V128); }
+    else if op >= 171 && op <= 173 { take(I32); take(V128); give(V128); }
+    else if (op >= 55 && op <= 64) || (op >= 78 && op <= 81) || lanes(op) != 0 { take(V128); take(V128); give(V128); }
     else { fail("unsupported vector instruction", op); }
 }
 fn tag() -> FType { let t = u(); if t >= tags.len { bad("there is no such tag at"); } return types[tags[t].ty]; }

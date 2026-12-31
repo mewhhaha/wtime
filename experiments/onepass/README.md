@@ -49,7 +49,7 @@ function. Each function goes through linear passes and is then forgotten:
 
 Other choices that keep it small:
 
-- The memory is always at address 2^40, so its base is also the limit that
+- The memory is always at address 2^42, so its base is also the limit that
   addresses are compared with. An access needs a check only if the address may
   be 2^43 or more. What lies past the end faults.
 - Faults are traps. `ud2`, `hlt`, `int3` and a failed division each mean one

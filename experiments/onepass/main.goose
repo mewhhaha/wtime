@@ -1,5 +1,5 @@
 // onepass: compiles one Wasm module to one Linux x64 executable.
-//   onepass program.wasm -o program [--trust] [--jobs N] [--time] [--map]
+//   onepass program.wasm -o program [--host HOST.wasm] [--trust] [--jobs N] [--time] [--map]
 // A program gets permissions from the options in front of its arguments, like
 // those of wtime-aot, or for a trusted one here.
 //   onepass --runtime host.wasm -o host.bin    the runtime, which is built in
@@ -61,7 +61,7 @@ fn link_calls(from: i64, to: i64, moved: i64) {
 }
 // Compiles all functions, puts them next to each other, adds what they need of
 // the runtime behind them, and links it all. Gives the program's start.
-fn compile_all(jobs: i64, own: bool, trust: bool) -> i64 {
+fn compile_all(jobs: i64, own: bool, trust: bool, module: const u8[:]) -> i64 {
     let nf = imports.len;
     if funcs.len > FN_CAP - 2 * SHARED { fail("too many functions"); }
     var total: i64 = 0;
@@ -106,8 +106,13 @@ fn compile_all(jobs: i64, own: bool, trust: bool) -> i64 {
         for c, k in chunks { for q in results[SHARED + 2 + k * 2] / 2 { use_import(rel[c.rel + q * 2 + 1]); } }
         for f in table { use_import(f as i64 - 1); }
         use_import(start_fn);
-        read_runtime(RUNTIME);
-        import_stubs(false);
+        read_runtime(RUNTIME, "", HOST_BASE);
+        if module.len > 0 {
+            if mem_shift != 16 { fail("a host module needs a program with pages of 64 KiB"); }
+            read_runtime(module, "env_", USER_BASE);
+        }
+        copy_runtime();
+        import_stubs(false, false);
         start = start_stub(trust);
     }
     // Calls go to functions in any chunk, so all places must be known.
@@ -132,8 +137,37 @@ fn copy_within(b: u8[:], from: i64, to: i64, n: i64) {
     }
 }
 
+fn share_memory() {
+    if wt_memory_share(out, 1) + wt_memory_share(rel, 4) + wt_memory_share(fn_at, 4) + wt_memory_share(results, 4) != 4 { fail("can't share memory"); }
+}
+// Compiles the functions of a runtime or a host module, to be linked later.
+fn compile_runtime(input: const u8[:], base: i64) {
+    if !read_file(input, src) { fail("can't read the input"); }
+    read_module();
+    init_sigs();
+    at = HEADERS;
+    rel_at = SHARED;
+    stubs();
+    import_stubs(true, base == USER_BASE);
+    let _ = compile_all(1, true, false, []);
+    write_runtime(base);
+}
+const PARCEL: i64 = 1 << 20; // where another process puts the compiled host module
+fn compile_host(path: const u8[:], to: u8[>..]&) {
+    let child = wt_fork();
+    if child == 0 {
+        compile_runtime(path, USER_BASE);
+        copy_from(out[PARCEL..PARCEL + blob.len], blob);
+        results[SHARED] = blob.len as! u32;
+        exit(0);
+    }
+    if child < 0 || wt_fork_wait(child) != 0 { exit(1); }
+    to.append(out[PARCEL..PARCEL + results[SHARED]]);
+    results[SHARED] = 0;
+}
+
 fn main() {
-    var input: u8[>..] = []; var output: u8[>..] = [];
+    var input: u8[>..] = []; var output: u8[>..] = []; var host: u8[>..] = []; var module: u8[>..] = [];
     var jobs: i64 = 0; var own = false; var times = false; var map = false; var trust = false;
     var i: i64 = 1;
     while i < arg_count() {
@@ -141,6 +175,7 @@ fn main() {
         arg(i, a);
         i += 1;
         if a == "-o" { arg(i, output); i += 1; }
+        else if a == "--host" { arg(i, host); i += 1; }
         else if a == "--jobs" {
             var n: u8[>..] = [];
             arg(i, n); i += 1;
@@ -152,25 +187,25 @@ fn main() {
         else if a == "--map" { map = true; }
         else { input.append(a); }
     }
-    if input.len == 0 || output.len == 0 { fail("usage: onepass program.wasm -o program [--trust] [--jobs N] [--time] [--map]"); }
+    if input.len == 0 || output.len == 0 { fail("usage: onepass program.wasm -o program [--host HOST.wasm] [--trust] [--jobs N] [--time] [--map]"); }
     let t0 = clock_ns();
+    if own {
+        compile_runtime(input, HOST_BASE);
+        if !write_file(output, blob) { fail("can't write the output"); }
+        return;
+    }
+    if host.len > 0 { share_memory(); compile_host(host, module); }
     if !read_file(input, src) { fail("can't read the input"); }
     read_module();
     init_sigs();
     let t1 = clock_ns();
-    if jobs == 0 { jobs = if src.len < 32768 || own { 1 } else { 4 }; }
-    if jobs > 1 && wt_memory_share(out, 1) + wt_memory_share(rel, 4) + wt_memory_share(fn_at, 4) + wt_memory_share(results, 4) != 4 { fail("can't share memory"); }
+    if jobs == 0 { jobs = if src.len < 32768 { 1 } else { 4 }; }
+    if jobs > 1 && host.len == 0 { share_memory(); }
     at = HEADERS;
     rel_at = SHARED;
     stubs();
-    if own { import_stubs(true); }
-    let start = compile_all(jobs, own, trust);
+    let start = compile_all(jobs, false, trust, module);
     let t2 = clock_ns();
-    if own {
-        write_runtime();
-        if !write_file(output, blob) { fail("can't write the output"); }
-        return;
-    }
     for f, k in table {
         if f == 0 { continue; }
         let g: i64 = f - 1;
@@ -178,7 +213,8 @@ fn main() {
         patch32(table_at + k * 8 + 4, canon[funcs[g]]);
     }
     let code_end = at;
-    runtime_segments(RUNTIME);
+    runtime_segments(RUNTIME, segments_at[0]);
+    if module.len > 0 { runtime_segments(module, segments_at[1]); }
     image(BASE);
     write_headers(start, code_end);
     if !write_file(output, out[..at]) { fail("can't write the output"); }

@@ -357,15 +357,15 @@ fn safe(v: i64) -> bool {
 fn check_address(v: i64) {
     if safe(v) { return; }
     let _ = effect(CHECK, 0, 0, v, 0, 0, 0);
-    note(v, cur, 0, 1 << 40);
+    note(v, cur, 0, LIMIT);
     if ins[v].op == 0x7c && is_const(ins[v].b) {
         let c = ins[ins[v].b].imm;
-        if c > 0 - FAR / 2 && c < FAR / 2 { note(ins[v].a, cur, 0 - c, (1 << 40) - c); }
+        if c > 0 - FAR / 2 && c < FAR / 2 { note(ins[v].a, cur, 0 - c, LIMIT - c); }
     }
 }
 fn was_checked(v: i64) -> bool {
     var f: i64 = fact_of[v];
-    while f != 0 { if facts[f].lo == 0 && facts[f].hi == (1 << 40) { return true; } f = facts[f].next; }
+    while f != 0 { if facts[f].lo == 0 && facts[f].hi == LIMIT { return true; } f = facts[f].next; }
     return false;
 }
 // The memory operand base + index * 2^scale + offset. A base of 0 is the start
@@ -826,12 +826,31 @@ fn add_local(ty: i64) {
     local_var.push(var_ty.len as! u32); local_ty.push(ty as! u8);
     if ty == V128 { var_ty.push(I64 as! u8); var_ty.push(I64 as! u8); } else { var_ty.push(ty as! u8); }
 }
+// What a vector instruction does with one half of its operands.
 recursive fn lane_op(op: i64, a: i64, b: i64) -> i64 {
-    if op == 58 { return arith(12, true, lane_op(62, b, a), iconst(I64, -1)); }
+    if op >= 78 && op <= 81 { return arith(if op < 80 { 10 } else { op - 69 }, true, a, if op == 79 { invert(b) } else { b }); }
+    if op == 57 || op == 63 { return if op == 57 { lane_op(59, b, a) } else { invert(lane_op(59, b, a)) }; }
+    if op == 58 || op == 60 { return invert(if op == 58 { lane_op(62, b, a) } else { lane_op(62, a, b) }); }
+    if op == 56 || op == 61 { return invert(lane_op(if op == 56 { 55 } else { 59 }, a, b)); }
+    if op == 64 { return lane_op(62, b, a); }
     let r = gvn_find(LANES, I64, 64, a, b, 0, lanes(op));
     // a <= b if a is the smaller one
     return if op == 62 { gvn_find(LANES, I64, 64, r, a, 0, lanes(55)) } else { r };
 }
+fn invert(v: i64) -> i64 { return arith(12, true, v, iconst(I64, -1)); }
+// The bits of a lane in the low end of an i64, and back.
+fn lane_bits(v: i64, ty: i64) -> i64 {
+    if ty == I64 { return v; }
+    if ty == F64 { return convert(0xbd, v); }
+    return convert(0xad, if ty == F32 { convert(0xbc, v) } else { v });
+}
+fn lane_value(v: i64, ty: i64) -> i64 {
+    if ty == I64 { return v; }
+    if ty == F64 { return convert(0xbf, v); }
+    let low = convert(0xa7, v);
+    return if ty == F32 { convert(0xbe, low) } else { low };
+}
+fn shifted(v: i64, by: i64) -> i64 { return arith(13, true, v, iconst(I64, by)); }
 fn vector() {
     let op = u();
     if op == 0 { skip_leb(); let off = u64_leb(); let a = pop(); let lo = load(0x29, a, off); let hi = load(0x29, a, off + 8); push(pair(lo, hi)); }
@@ -841,19 +860,40 @@ fn vector() {
         store(0x37, a, off, ins[v].a); store(0x37, a, off + 8, ins[v].b);
     }
     else if op == 12 { let lo = fixed(8); let hi = fixed(8); push(pair(iconst(I64, lo), iconst(I64, hi))); }
-    else if op == 18 { let a = pop(); push(pair(a, a)); }
-    else if op == 29 { let lane = byte(); let v = pop(); push(if lane == 0 { ins[v].a } else { ins[v].b }); }
-    else if op == 30 { let lane = byte(); let x = pop(); let v = pop(); push(if lane == 0 { pair(x, ins[v].b) } else { pair(ins[v].a, x) }); }
-    else if op == 17 { let x = pop(); let y = convert(0xad, x); let z = arith(11, true, y, arith(13, true, y, iconst(I64, 32))); push(pair(z, z)); }
-    else if op == 83 { let v = pop(); push(compare(2, true, arith(11, true, ins[v].a, ins[v].b), 0)); }
-    else if lanes(op) != 0 {
+    else if splat_type(op) != 0 {
+        let ty = splat_type(op);
+        let x = lane_bits(pop(), ty);
+        let y = if ty == I32 || ty == F32 { arith(11, true, x, shifted(x, 32)) } else { x };
+        push(pair(y, y));
+    }
+    else if lane_type(op) != 0 {
+        let ty = lane_type(op);
+        let small = ty == I32 || ty == F32;
+        let lane = byte();
+        let x = if (op & 1) == 0 { lane_bits(pop(), ty) } else { 0 };
+        let v = pop();
+        let high = lane >= (if small { 2 } else { 1 }); // the half it is in, and where
+        let up = small && (lane & 1) != 0;
+        let half: i64 = if high { ins[v].b } else { ins[v].a };
+        if (op & 1) != 0 { push(lane_value(if up { arith(15, true, half, iconst(I64, 32)) } else { half }, ty)); return; }
+        let kept = if small { arith(10, true, half, iconst(I64, if up { 0xffffffff } else { (-1) << 32 })) } else { 0 };
+        let y = if small { arith(11, true, kept, if up { shifted(x, 32) } else { x }) } else { x };
+        push(if high { pair(ins[v].a, y) } else { pair(y, ins[v].b) });
+    }
+    else if op == 77 { let v = pop(); push(pair(invert(ins[v].a), invert(ins[v].b))); }
+    else if op == 82 {
+        let c = pop(); let b = pop(); let a = pop();
+        let lo = lane_op(81, lane_op(78, lane_op(81, ins[a].a, ins[b].a), ins[c].a), ins[b].a);
+        push(pair(lo, lane_op(81, lane_op(78, lane_op(81, ins[a].b, ins[b].b), ins[c].b), ins[b].b)));
+    }
+    else if op == 83 { let v = pop(); push(compare(2, true, arith(11, true, ins[v].a, ins[v].b), iconst(I64, 0))); }
+    else if op >= 171 && op <= 173 {
+        let n = convert(0xad, arith(10, false, pop(), iconst(I32, 31))); let v = pop();
+        push(pair(lane_op(op, ins[v].a, n), lane_op(op, ins[v].b, n)));
+    }
+    else if (op >= 55 && op <= 64) || (op >= 78 && op <= 81) || lanes(op) != 0 {
         let b = pop(); let a = pop();
         push(pair(lane_op(op, ins[a].a, ins[b].a), lane_op(op, ins[a].b, ins[b].b)));
-    }
-    else if op == 78 || op == 80 || op == 81 {
-        let b = pop(); let a = pop();
-        let k: i64 = if op == 78 { 10 } else if op == 80 { 11 } else { 12 };
-        push(pair(arith(k, true, ins[a].a, ins[b].a), arith(k, true, ins[a].b, ins[b].b)));
     }
     else { fail("unsupported vector instruction", op); }
 }

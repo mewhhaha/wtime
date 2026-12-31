@@ -3,6 +3,7 @@
 import std;
 import asm;
 
+const LIMIT: i64 = 1 << 42; // the most bytes of a memory, and also where it is
 const I32: i64 = 1; const I64: i64 = 2; const F32: i64 = 3; const F64: i64 = 4; const V128: i64 = 5;
 
 struct FType { params: i64, np: i64, results: i64, nr: i64 }
@@ -111,21 +112,22 @@ fn memory() {
     let limited = (flags & 1) != 0;
     let hi = if limited { u64_leb() } else { 0 };
     if (flags & 8) != 0 { mem_shift = u(); if mem_shift != 0 && mem_shift != 16 { fail("bad page size at", p); } }
-    let top = (if mem64 { 1 << 40 } else { 1 << 32 }) >> mem_shift;
+    let top = (if mem64 { LIMIT } else { 1 << 32 }) >> mem_shift;
     if limited && (hi < mem_min || (hi > top && (!mem64 || hi > 1 << (64 - mem_shift)))) { fail("bad memory size at", p); }
     if mem_min < 0 || mem_min > top { fail("bad or unsupported memory size at", p); }
     mem_max = if !limited || hi > top { top } else { hi };
 }
+// One table of functions, and more tables only as long as they are empty.
 fn table_section() {
-    if byte() != 0x70 { fail("unsupported table"); }
-    if has_table { fail("only one table is supported"); }
-    has_table = true;
+    let of = byte();
     let flags = byte();
     if flags > 7 { fail("bad limits at", p); }
-    if flags > 1 { fail("unsupported table"); }
+    if flags > 1 || of != (if has_table && of == 0x6f { 0x6f } else { 0x70 }) { fail("unsupported table"); }
     let n = u();
     if flags == 1 && u() < n { fail("bad table size at", p); }
     if n > 10000000 { fail("the table is too large"); }
+    if has_table { if n > 0 { fail("only one table is supported"); } return; }
+    has_table = true;
     table.resize(n, 0);
 }
 fn type_list() -> i64, i64 {

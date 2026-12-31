@@ -6,8 +6,8 @@
 import std;
 import decimal;
 
-const BASE: i64 = 1 << 40;
-const MOST: i64 = 1 << 40; // what lies past the memory's end faults
+const BASE: i64 = 1 << 42;
+const MOST: i64 = 1 << 42; // what lies past the memory's end faults
 
 // Primitives, a few instructions each (elf.goose).
 extern fn sys(n: i64, a: i64, b: i64 = 0, c: i64 = 0, d: i64 = 0, e: i64 = 0, f: i64 = 0) -> i64;
@@ -131,6 +131,7 @@ export fn trap(signal: i64, address: i64, context: i64) {
     let kind = if signal == 5 { get8(at) } else { 0 };
     if signal == 4 { show(2, "Trap: unreachable\n"); }
     else if kind == 6 { show(2, "Trap: table out of bounds\n"); }
+    else if kind == 8 { show(2, "Host: host failure\n"); }
     else if kind == 7 { show(2, "Trap: indirect call type mismatch\n"); }
     else if signal == 5 { show(2, "Trap: invalid integer conversion\n"); }
     else if signal == 8 { show(2, if overflows(at, registers) { "Trap: integer overflow\n" } else { "Trap: integer divide by zero\n" }); }

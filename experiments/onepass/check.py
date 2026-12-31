@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Compares random programs built by onepass and by wtime-aot.
 
-check.py [--kind module|distant|checked|loops|leaves|calls|straight|updates|throws] [--first SEED] [--count N] [--functions N]
-Needs wat2wasm (for throws wasm-tools) and wtime-aot in PATH, and build/onepass from build.sh.
+check.py [--kind module|distant|checked|loops|leaves|calls|straight|updates|throws|vectors] [--first SEED] [--count N] [--functions N]
+Needs wat2wasm (for throws and vectors wasm-tools) and wtime-aot in PATH, and build/onepass from build.sh.
 The programs come from here and from two of the scripts of wtime. The checked ones trap,
 and run again after each trap from the next function on.
 """
@@ -22,6 +22,7 @@ sys.path.insert(0, HERE)
 import calls
 import leaves
 import throws
+import vectors
 import updates
 import loops
 
@@ -59,7 +60,7 @@ def compare(work, checked, functions):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--kind", choices=["module", "distant", "checked", "loops", "leaves", "calls", "straight", "updates", "throws"], default="module")
+    parser.add_argument("--kind", choices=["module", "distant", "checked", "loops", "leaves", "calls", "straight", "updates", "throws", "vectors"], default="module")
     parser.add_argument("--first", type=int, default=0)
     parser.add_argument("--count", type=int, default=50)
     parser.add_argument("--functions", type=int, default=6)
@@ -80,6 +81,8 @@ def main():
                 text = updates.module(rng, args.functions)
             elif args.kind == "throws":
                 text = throws.module(rng, args.functions)
+            elif args.kind == "vectors":
+                text = vectors.module(rng, args.functions)
             elif args.kind == "straight":
                 text = straight.module(rng, args.functions)
             else:
@@ -89,7 +92,7 @@ def main():
             with open(work + "/program.wat", "w") as file:
                 file.write(text)
             wasm = work + "/program.wasm"
-            assemble = ["wasm-tools", "parse"] if args.kind == "throws" else ["wat2wasm", "--enable-memory64"]
+            assemble = ["wasm-tools", "parse"] if args.kind in ("throws", "vectors") else ["wat2wasm", "--enable-memory64"]
             subprocess.run([*assemble, file.name, "-o", wasm], check=True)
             subprocess.run(["wtime-aot", wasm, "--opt-size", "-o", work + "/wtime"], check=True)
             jobs = "1" if seed % 4 else "3"

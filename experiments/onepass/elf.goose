@@ -228,9 +228,10 @@ fn stubs() {
     }
 }
 
+fn host_failure() { e(0x08cc, 2); }
 // What the runtime itself is made of. Arguments arrive like in any function.
 fn primitive(name: const u8[:]) -> bool {
-    if name == "sys" {
+    if name == "sys" || name == "host_syscall" {
         mov_rr(1, RAX, RDI); mov_rr(1, RDI, RSI); mov_rr(1, RSI, RDX); mov_rr(1, RDX, R8);
         mov_rr(1, R8, R10); mov_rr(1, R10, R9); mov_rr(1, R9, R11);
         syscall();
@@ -238,15 +239,30 @@ fn primitive(name: const u8[:]) -> bool {
     }
     else if name == "here" { alu(0, RDI, R15); }
     else if name == "own_base" { mov_rr(1, RDI, R15); }
-    else if name == "get" { ld(RDI, RDI, 0); }
-    else if name == "put" { m_at(RDI, 0); rm(1, 0x89, RSI); }
+    else if name == "get" || name == "host_load64" { ld(RDI, RDI, 0); }
+    else if name == "put" || name == "host_store64" { m_at(RDI, 0); rm(1, 0x89, RSI); }
     else if name == "get8" { m_at(RDI, 0); rm(0, 0x1b6, RDI); }
-    else if name == "move" { mov_rr(1, RCX, RDX); e(0xa4f3, 2); }
-    else if name == "cas" { mov_rr(0, RAX, RSI); e(0xf0, 1); m_at(RDI, 0); rm(0, 0xb1 | E0F, RDX); mov_rr(0, RDI, RAX); }
+    else if name == "move" || name == "host_copy" { mov_rr(1, RCX, RDX); e(0xa4f3, 2); }
+    else if name == "cas" || name == "host_cas32" { mov_rr(0, RAX, RSI); e(0xf0, 1); m_at(RDI, 0); rm(0, 0xb1 | E0F, RDX); mov_rr(0, RDI, RAX); }
     else if name == "call_guest" {
         push_r(R15); mov_ri(R15, BASE); mov_rr(1, RAX, RDI); mov_rr(1, RDI, RSI); mov_rr(1, RSI, RDX);
         rr(0, 0xff, 2, RAX); pop_r(R15);
     }
+    else if name == "host_address" { alu(0, RDI, R15); }
+    else if name == "guest_address" { mov_ri(RAX, BASE); alu(0, RDI, RAX); }
+    else if name == "guest_check" {
+        mov_ri(RAX, BASE + MEMORY_SIZE); ld(RAX, RAX, 0); rr(1, 0xc1, 4, RAX); e(16, 1);
+        alu(5, RAX, RDI);
+        let past = short(B);
+        alu(7, RAX, RSI);
+        let ok = short(AE);
+        land(past); host_failure();
+        land(ok);
+    }
+    else if name == "host_load32" { m_at(RDI, 0); rm(0, 0x8b, RDI); }
+    else if name == "host_store32" { m_at(RDI, 0); rm(0, 0x89, RSI); }
+    else if name == "host_swap32" { m_at(RDI, 0); rm(0, 0x87, RSI); mov_rr(0, RDI, RSI); }
+    else if name == "host_add32" { e(0xf0, 1); m_at(RDI, 0); rm(0, 0xc1 | E0F, RSI); mov_rr(0, RDI, RSI); }
     else { return false; }
     e(0xc3, 1);
     return true;
@@ -257,6 +273,7 @@ fn primitive(name: const u8[:]) -> bool {
 var blob: u8[>..] = [];
 fn word(x: i64) { for i in 8 { blob.push((x >> (i * 8)) as! u8); } }
 var from_blob: i64 = 0; // the read position
+var segments_at: i64[>..] = [];
 fn read_word(b: const u8[:]) -> i64 {
     var v: i64 = 0;
     for i in 8 { v |= (b[from_blob + i] as i64) << (i * 8); }
@@ -267,7 +284,7 @@ fn read_word(b: const u8[:]) -> i64 {
 // f64. The result is in the lowest two bits.
 fn shape(f: i64) -> i64 {
     let t = types[funcs[f]];
-    if t.np > 30 || t.nr > 1 { return -1; }
+    if t.np > 7 || t.nr > 1 { return -1; }
     var v: i64 = 1;
     for x in tys[t.params..t.params + t.np] { v = v * 4 + (if x < 3 { 1 } else { x - 1 }); }
     return v * 4 + (if t.nr == 0 { 0 } else { let x: i64 = tys[t.results]; if x < 3 { 1 } else { x - 1 } });
@@ -280,7 +297,7 @@ fn packed(have: i64, f: i64) -> bool {
     for x in tys[t.params..t.params + t.np] { if x != I64 { return false; } v = v * 16 + 5; }
     return have / 4 == v && (t.nr == 0 || shape(f) % 4 == have % 4);
 }
-fn write_runtime() {
+fn write_runtime(base: i64) {
     word(at - HEADERS);
     word(funcs.len + 1);
     word(0); // the small routines before the functions
@@ -298,14 +315,16 @@ fn write_runtime() {
         word(if x.kind == 0 { shape(x.index) } else { 0 });
     }
     let code_end = at;
-    image(HOST_BASE);
+    image(base);
     word(segments.len);
     for s in segments { word(s.address); word(s.size); word(s.len); blob.append(out[s.start..s.start + s.len]); }
     blob.append(out[HEADERS..code_end]);
 }
 struct Piece { start: i64, calls: i64, to: i64 = 0 } // to: where it is in the program, or 0
 struct Call { pos: i64, to: i64 }
-struct Entry { name: i64, len: i64, piece: i64, shape: i64 }
+struct Entry { name: i64, len: i64, piece: i64, shape: i64, base: i64 }
+var names: u8[>..] = [];
+var texts: u8[>..] = []; // the code of the runtime and of the host module
 var pieces: Piece[>..] = [];
 var calls: Call[>..] = [];
 var wanted: i64[>..] = [];
@@ -318,8 +337,8 @@ fn piece_at(pos: i64) -> i64 {
     return lo;
 }
 fn want(k: i64) { if pieces[k].to == 0 { pieces[k].to = 1; wanted.push(k); } }
-fn find_entry(b: const u8[:], name: const u8[:]) -> i64 {
-    for x, i in entries { if b[x.name..x.name + x.len] == name { return i; } }
+fn find_entry(name: const u8[:]) -> i64 {
+    for x, i in entries { if names[x.name..x.name + x.len] == name { return i; } }
     return -1;
 }
 fn full_name(m: Import) -> u8[>..] {
@@ -330,42 +349,51 @@ fn full_name(m: Import) -> u8[>..] {
     s.append(src[m.name..m.name + m.name_len]);
     return s;
 }
-// Copies the functions of the runtime that the program can reach.
-fn read_runtime(b: const u8[:]) {
+// Adds a compiled runtime, or a host module, whose functions are in "env".
+fn read_runtime(b: const u8[:], prefix: const u8[:], base: i64) {
+    from_blob = 0;
     let size = read_word(b);
-    let code = b.len - size;
-    for _ in read_word(b) { pieces.push(Piece { start: read_word(b), calls: 0 }); }
-    pieces.push(Piece { start: size, calls: 0 });
-    var k: i64 = 0;
+    let shift = texts.len; let first = pieces.len;
+    texts.append(b[b.len - size..]);
+    for _ in read_word(b) { pieces.push(Piece { start: shift + read_word(b), calls: 0 }); }
+    pieces.push(Piece { start: shift + size, calls: 0 });
+    var k = first;
     for _ in read_word(b) {
-        let c = Call { pos: read_word(b), to: read_word(b) };
+        let c = Call { pos: shift + read_word(b), to: shift + read_word(b) };
         while k < pieces.len && pieces[k].start <= c.pos { pieces[k].calls = calls.len; k += 1; }
         calls.push(c);
     }
     while k < pieces.len { pieces[k].calls = calls.len; k += 1; }
     for _ in read_word(b) {
         let n = read_word(b);
-        let name = from_blob;
+        let name = names.len;
+        names.append(prefix); names.append(b[from_blob..from_blob + n]);
         from_blob += n;
-        entries.push(Entry { name: name, len: n, piece: read_word(b), shape: read_word(b) });
+        entries.push(Entry { name: name, len: names.len - name, piece: first + read_word(b), shape: read_word(b), base: base });
     }
-    for name in ["_start", "begin", "trap", "goose_exit"] { want(entries[find_entry(b, name)].piece); }
+    segments_at.push(from_blob);
+}
+// Copies the functions of the runtime that the program can reach.
+fn copy_runtime() {
+    for name in ["_start", "begin", "trap", "goose_exit"] { want(entries[find_entry(name)].piece); }
+    let start = find_entry("env__start");
+    if start >= 0 { want(entries[start].piece); }
     for m, i in imports {
         if !used[i] { continue; }
         var name = full_name(m);
-        let to = find_entry(b, name);
+        let to = find_entry(name);
         if to < 0 { name.append(" is not supported as an import"); fail(name); }
         // A result may be left out.
         let have = entries[to].shape; let mine = shape(i);
-        if mine != have && mine != (have & -4) && !packed(have, i) { name.append(" is not supported as an import with these types"); fail(name); }
+        if mine < 0 || mine != have && mine != (have & -4) && !packed(have, i) { name.append(" is not supported as an import with these types"); fail(name); }
         want(entries[to].piece);
     }
-    k = 0;
+    var k: i64 = 0;
     while k < wanted.len {
         let x = pieces[wanted[k]]; let next = pieces[wanted[k] + 1];
         while (at & 15) != 0 { e(0xcc, 1); }
         pieces[wanted[k]].to = at;
-        copy_from(out[at..at + next.start - x.start], b[code + x.start..code + next.start]);
+        copy_from(out[at..at + next.start - x.start], texts[x.start..next.start]);
         at += next.start - x.start;
         for c in calls[x.calls..next.calls] { want(piece_at(c.to)); }
         k += 1;
@@ -379,7 +407,8 @@ fn read_runtime(b: const u8[:]) {
         }
     }
 }
-fn runtime_segments(b: const u8[:]) {
+fn runtime_segments(b: const u8[:], from: i64) {
+    from_blob = from;
     for _ in read_word(b) {
         let address = read_word(b); let size = read_word(b); let len = read_word(b);
         let start = file_place(address);
@@ -389,9 +418,9 @@ fn runtime_segments(b: const u8[:]) {
         segments.push(Segment { address: address, start: start, len: len, size: size, flags: 6 });
     }
 }
-fn entry(name: const u8[:]) -> i64 { return pieces[entries[find_entry(RUNTIME, name)].piece].to; }
+fn entry(name: const u8[:]) -> i64 { return pieces[entries[find_entry(name)].piece].to; }
 
-fn import_stubs(own: bool) {
+fn import_stubs(own: bool, module: bool) {
     for m, i in imports {
         if !own && !used[i] { continue; }
         while (at & 7) != 0 { e(0xcc, 1); }
@@ -399,19 +428,22 @@ fn import_stubs(own: bool) {
         if own && primitive(src[m.name..m.name + m.name_len]) { continue; }
         let full = full_name(m);
         if own {
+            // A host module can't print and has nothing to end but the program.
+            if module { host_failure(); continue; }
             let f = find_export(if full == "goose_abort" { "own_abort" } else { full[..] }, 0);
             if f < 0 { fail(full); }
             call_to(f);
         } else {
             let t = types[m.ty];
-            if packed(entries[find_entry(RUNTIME, full)].shape, i) {
+            let x = entries[find_entry(full)];
+            if packed(x.shape, i) {
                 let regs: i64[6] = [RDI, RSI, RDX, R8, R9, R10];
                 for k in t.np {
                     let from = regs[t.np - 1 - k]; let to = (t.np - 1 - k) * 2;
                     mov_rr(1, regs[to + 1], from); rr(1, 0xc1, 5, regs[to + 1]); e(32, 1); mov_rr(0, regs[to], from);
                 }
             }
-            push_r(R15); mov_ri(R15, HOST_BASE); call_at(entry(full)); pop_r(R15);
+            push_r(R15); mov_ri(R15, x.base); call_at(pieces[x.piece].to); pop_r(R15);
             if t.nr == 1 && tys[t.results] == I32 { mov_rr(0, RDI, RDI); }
         }
         e(0xc3, 1);
@@ -440,6 +472,7 @@ fn start_stub(trust: bool) -> i64 {
     mov_ri(R9, STACK);
     mov_ri(R10, if trust { 1 } else { 0 });
     call_at(entry("begin"));
+    if find_entry("env__start") >= 0 { mov_ri(R15, USER_BASE); call_at(entry("env__start")); }
     mov_ri(R15, BASE);
     if start_fn >= 0 { call_to(start_fn); uncaught(); }
     let main = find_export("_start", 0);

@@ -10,8 +10,9 @@ import build;
 import vector;
 
 const XTMP: i64 = 31; const XTMP2: i64 = 30;
-const BASE: i64 = 1 << 40; // of the program's memory
+const BASE: i64 = LIMIT; // of the program's memory
 const HOST_BASE: i64 = 1 << 45; // of the runtime's own memory
+const USER_BASE: i64 = HOST_BASE + (1 << 42); // of a host module's memory
 const MEMORY_SIZE: i64 = -8; // in pages, below the memory
 const SHARING: i64 = -16; // not 0 once processes share parts of the memory
 const GLOBALS: i64 = -24; // the first one, the next below it
