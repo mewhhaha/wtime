@@ -6,7 +6,7 @@ takes a Wasm module from goosew and writes a standalone Linux x64 program, like
 `wtime-aot module.wasm -o program`.
 
 Everything is Goose, about 4,000 lines, the runtime of the compiled programs
-included. wtime's x64 generator alone is 57,000 lines (`src/aot/**/x64_*.goose`),
+included. wtime's x64 generator alone is 58,000 lines (`src/aot/**/x64_*.goose`),
 but does much more: see "What is missing".
 
 ```
@@ -51,47 +51,48 @@ Other choices that keep it small:
 
 ## Numbers
 
-Against wtime-aot v0.18.59 on a cloud machine with 4 cores (2026-12-31).
-onepass is compiled by itself.
+Against wtime-aot built from main at 6ea8dce (2026-12-31, newer than v0.18.59)
+on a cloud machine with 4 cores. onepass is compiled by itself.
 
-Compile time in ms, best of 5 or more, and size of the program:
+Compile time in ms, best of 4 to 7, and size of the program:
 
 | Program | Wasm | wtime, 1 job | onepass, 1 job | wtime, 4 jobs | onepass, 4 jobs | wtime size | onepass size |
 |---|--:|--:|--:|--:|--:|--:|--:|
-| sieve | 5 KB | 8.4 | 1.8 | 8.1 | 2.0 | 29 KB | 46 KB |
-| tour | 19 KB | 15.6 | 2.9 | 14.0 | 2.7 | 51 KB | 63 KB |
-| goose-crypto's benchmark | 104 KB | 40.6 | 8.5 | 23.6 | 4.6 | 163 KB | 172 KB |
-| goose-codecs' benchmark | 384 KB | 108 | 21.4 | 43.7 | 8.5 | 590 KB | 523 KB |
-| goosew | 7.0 MB | 852 | 429 | 310 | 137 | 10.7 MB | 10.1 MB |
-| scriptw | 14.1 MB | 1,429 | 845 | 469 | 261 | 21.6 MB | 23.2 MB |
+| sieve | 5 KB | 9.7 | 1.7 | 9.6 | 1.8 | 29 KB | 46 KB |
+| tour | 19 KB | 18.0 | 2.8 | 16.0 | 2.5 | 51 KB | 63 KB |
+| goose-crypto's benchmark | 104 KB | 44.8 | 7.0 | 23.2 | 3.9 | 163 KB | 172 KB |
+| goose-codecs' benchmark | 384 KB | 103 | 17.7 | 42.4 | 8.0 | 615 KB | 523 KB |
+| goosew | 7.0 MB | 965 | 432 | 282 | 136 | 10.8 MB | 10.1 MB |
+| scriptw | 14.1 MB | 1,452 | 879 | 472 | 255 | 21.6 MB | 23.2 MB |
 
-Per byte of Wasm that is 56 to 82 ns for the four larger ones with onepass, and
-101 to 390 ns with wtime. Peak memory for goosew with one job is 21 MB against
-65 MB. Building onepass from its source takes about 50 ms:
-goosew needs about 40 and onepass, with four jobs, 6.
+With one job that is 46 to 67 ns per byte of Wasm for the four larger ones with
+onepass, and 103 to 430 ns with wtime. wtime also validates the module, which
+onepass doesn't. Peak memory for goosew with one job is 21 MB against 65 MB.
+Building onepass from its source takes about 50 ms: goosew needs about 40 and
+onepass, with four jobs, 6.
 
 Run time, onepass divided by the other (above 1 is slower):
 
 | | wtime | Clang -O2, x86-64-v3 |
 |---|--:|--:|
-| goose-crypto, 23 benchmarks, average | 1.19 | 1.26 |
-| best and worst of them | 0.86 to 1.80 | 0.86 to 2.00 |
-| the same inside a 3 MB program | 1.02 | not measured |
-| gzip pack, unpack | 1.32, 1.94 | 1.19, 1.08 |
-| Brotli pack, unpack | 1.06, 1.23 | 1.45, 1.32 |
-| Zstandard pack, unpack | 1.10, 1.12 | 1.27, 1.26 |
-| goosew compiling itself | 0.96 | not measured |
+| goose-crypto, 23 benchmarks, average | 1.2 | 1.26 |
+| best and worst of them | 0.86 to 1.90 | 0.86 to 2.00 |
+| the same inside a 3 MB program | 0.93 | not measured |
+| gzip pack, unpack | 1.43, 2.44 | 1.26, 1.22 |
+| Brotli pack, unpack | 1.23, 1.30 | 1.49, 1.37 |
+| Zstandard pack, unpack | 1.33, 1.50 | 1.38, 1.54 |
+| goosew compiling itself | 0.99 | not measured |
 
 Timings on this machine vary by about 10% from run to run.
 
-- wtime's lead comes mostly from loops that it recognizes: CRC-32 one byte at a
-  time (gzip unpack), and loops over arrays that it runs with vectors (Argon2,
-  the tables in Ed25519 signing). The rest of the code is close.
+- wtime's largest leads come from loops that it recognizes: CRC-32 one byte at
+  a time (gzip), and loops over arrays that it runs with vectors (Argon2, the
+  tables in Ed25519 signing).
 - "Inside a 3 MB program" is the crypto benchmark with 30 copies of its own
   functions added, never called. wtime takes its size limits from the module, so
-  Argon2 then runs 1.69 times slower than before, HMAC-SHA-1 1.33 and Ed25519
-  signing 1.18, although wtime leaves the copies out of the program. onepass
-  makes the same code either way.
+  HMAC-SHA-1 then runs 1.78 times slower than before, Argon2 1.63 and ChaCha20
+  1.35, although wtime leaves the copies out of the program. onepass makes the
+  same code either way.
 
 ## Checks
 
