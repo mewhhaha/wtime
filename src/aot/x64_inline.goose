@@ -498,7 +498,7 @@ fn x64_inline_module(m: const wdec::Module&, out: wdec::Module&, cdylib: bool = 
                 } else if op == 0x10 {
                     let cbi = (ins.a as i64) - imp_n;
                     if cbi >= 0 && cbi < nb && cbi != bi
-                        && inline_should_inline(infos[cbi], pass, ld_scan, call_counts[cbi], small, deep, ins.aux, hot, caller_entry, caller.insns_len, inline_is_tail_site(out, ip, c_start, c_end, ret_loc, lo_ep, ep_pos, open_stack, close_at), caller_has_calls) {
+                        && inline_should_inline(infos[cbi], pass, ld_scan, call_counts[cbi], small, deep, ins.aux, hot, caller_entry, caller.insns_len, inline_is_tail_site(out, ip, c_start, c_end, ret_loc, lo_ep, ep_pos, open_stack, close_at), caller_has_calls, hot_counts[cbi]) {
                         will_inline = true;
                         break;
                     }

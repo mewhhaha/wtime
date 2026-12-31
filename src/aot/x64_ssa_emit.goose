@@ -1005,6 +1005,10 @@ fn ssa_emit(s: Ssa&, a: X64Asm&, m: const wdec::Module&, params: i64, traps: X64
     if !s.blocks[layout[0]].bare { ssa_enter(s, a); }
     s.bare = false;
     var apart: i64[>..] = []; // blocks whose entry does not stand before them
+    var tbl_lbls: i64[>..] = [];
+    var tbl_starts: i64[>..] = [];
+    var tbl_lens: i64[>..] = [];
+    var tbl_targets: i64[>..] = [];
     var next_move: i64 = 0;    // in the block
     var moved: i64 = 0;        // in all of them
     var fwd_slot: i32[16] = [-1; 16];
@@ -1131,7 +1135,36 @@ fn ssa_emit(s: Ssa&, a: X64Asm&, m: const wdec::Module&, params: i64, traps: X64
             } else if c.op == SO_TABLE {
                 var targets: i64[>..] = [];
                 for k in 0..here.table_len { targets.push(ssa_label(s, s.table_pool[here.table + k], traps.unreachable)); }
-                x64_emit_br_table_pic(a, targets[..targets.len - 1], targets[targets.len - 1], false, false, false, s.values[here.cond].zero);
+                let n = targets.len - 1;
+                let def_lbl = targets[n];
+                var sparse = false;
+                if n >= 128 {
+                    var runs: i64 = 1;
+                    var exceptions: i64 = 0;
+                    for k in 0..n {
+                        if k > 0 && targets[k] != targets[k - 1] { runs += 1; }
+                        if targets[k] != def_lbl { exceptions += 1; }
+                        if min(runs, exceptions) > 16 { break; }
+                    }
+                    sparse = min(runs, exceptions) <= 16;
+                }
+                if sparse {
+                    x64_emit_br_table_pic(a, targets[..n], def_lbl, false, false, false, s.values[here.cond].zero);
+                } else {
+                    let tbl_lbl = x64_new_label(a);
+                    x64_cmp_ri(a, false, RAX, n as! i32);
+                    x64_jcc(a, CC_AE, def_lbl);
+                    if !s.values[here.cond].zero { x64_mov_rr(a, false, RAX, RAX); }
+                    x64_lea_rip(a, RCX, 0, tbl_lbl);
+                    // lea rcx, [rcx + rax*4]; movsxd rdx, dword [rcx]; add rcx, rdx; jmp rcx
+                    a.code.append([0x48, 0x8D, 0x0C, 0x81, 0x48, 0x63, 0x11]);
+                    x64_add_rr(a, true, RCX, RDX);
+                    a.code.append([0xFF, 0xE1]);
+                    tbl_lbls.push(tbl_lbl);
+                    tbl_starts.push(tbl_targets.len);
+                    tbl_lens.push(n);
+                    for k in 0..n { tbl_targets.push(targets[k]); }
+                }
             } else if c.op == SO_MOVI {
                 let to = ssa_loc(s, v, pos + 2);
                 if to > -10 { ssa_put_const(s, a, s.values[v].a, to); }
@@ -1250,6 +1283,15 @@ fn ssa_emit(s: Ssa&, a: X64Asm&, m: const wdec::Module&, params: i64, traps: X64
         x64_bind(a, s.blocks[b].entry);
         ssa_enter(s, a);
         x64_jmp(a, s.blocks[b].label);
+    }
+    for ti in 0..tbl_lbls.len {
+        x64_bind(a, tbl_lbls[ti]);
+        let st = tbl_starts[ti];
+        let ln = tbl_lens[ti];
+        for k in 0..ln {
+            a.fixups.push(X64Fixup { pos: a.code.len, label: tbl_targets[st + k], kind: 4 });
+            a.code.append([0 as u8, 0 as u8, 0 as u8, 0 as u8]);
+        }
     }
     s.bare = false;
 }
