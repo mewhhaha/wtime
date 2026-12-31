@@ -1,10 +1,13 @@
 // onepass: compiles one Wasm module to one Linux x64 executable.
-//   onepass program.wasm -o program [--jobs N] [--time] [--map]
+//   onepass program.wasm -o program [--trust] [--jobs N] [--time] [--map]
+// A program gets permissions from the options in front of its arguments, like
+// those of wtime-aot, or for a trusted one here.
 //   onepass --runtime host.wasm -o host.bin    the runtime, which is built in
 import std;
 import os;
 import asm;
 import wasm;
+import scan;
 import ir;
 import build;
 import alloc;
@@ -60,7 +63,7 @@ fn link_calls(from: i64, to: i64, moved: i64) {
 }
 fn compile_all(jobs: i64) {
     let nf = imports.len;
-    if funcs.len != nf + bodies.len || funcs.len > FN_CAP - 2 * SHARED { fail("wrong number of functions"); }
+    if funcs.len > FN_CAP - 2 * SHARED { fail("too many functions"); }
     var total: i64 = 0;
     for i in bodies.len { total += body_size(i); }
     while (at & 15) != 0 { e(0xcc, 1); }
@@ -122,7 +125,7 @@ fn copy_within(b: u8[:], from: i64, to: i64, n: i64) {
 
 fn main() {
     var input: u8[>..] = []; var output: u8[>..] = [];
-    var jobs: i64 = 0; var own = false; var times = false; var map = false;
+    var jobs: i64 = 0; var own = false; var times = false; var map = false; var trust = false;
     var i: i64 = 1;
     while i < arg_count() {
         var a: u8[>..] = [];
@@ -134,16 +137,17 @@ fn main() {
             arg(i, n); i += 1;
             for c in n { jobs = jobs * 10 + c - 48; }
         }
+        else if a == "--trust" { trust = true; }
         else if a == "--runtime" { own = true; }
         else if a == "--time" { times = true; }
         else if a == "--map" { map = true; }
         else { input.append(a); }
     }
-    if input.len == 0 || output.len == 0 { fail("usage: onepass program.wasm -o program [--jobs N] [--time] [--map]"); }
+    if input.len == 0 || output.len == 0 { fail("usage: onepass program.wasm -o program [--trust] [--jobs N] [--time] [--map]"); }
     let t0 = clock_ns();
     if !read_file(input, src) { fail("can't read the input"); }
     read_module();
-    init_imm();
+    init_sigs();
     let t1 = clock_ns();
     if jobs == 0 { jobs = if src.len < 32768 || own { 1 } else { 4 }; }
     if jobs > 1 && wt_memory_share(out, 1) + wt_memory_share(rel, 4) + wt_memory_share(fn_at, 4) + wt_memory_share(results, 4) != 4 { fail("can't share memory"); }
@@ -153,7 +157,7 @@ fn main() {
     if !own { read_runtime(RUNTIME); }
     stubs();
     import_stubs(own);
-    if !own { start = start_stub(); }
+    if !own { start = start_stub(trust); }
     compile_all(jobs);
     let t2 = clock_ns();
     if own {

@@ -1,7 +1,7 @@
-// Wasm bytes to values, in one pass over the body. A short scan before it finds
-// what each loop changes, so that values can move out of loops at once.
+// Wasm bytes to values, in one pass over the body, after the scan.
 import std;
 import wasm;
+import scan;
 import ir;
 import range;
 import fold;
@@ -17,20 +17,13 @@ const F_IF_FALSE: i64 = 5;
 
 struct Lazy { bb: u32, variable: u32, start: u32, done: u32, lo: i64, hi: i64 }
 struct Pend { phi: u32, variable: i32, start: u32, next: u32 }
-struct Touch { variable: u32, before: u32, was: u32 = 0, sets: u8 = 0 }
-const UP: i64 = 1; const DOWN: i64 = 2; const ANYHOW: i64 = 4; // how a loop sets a variable
-struct Scan { depth: i64, touched: i64, loop_no: i64 }
 struct Cached { address: u32 = 0, offset: i64 = 0, op: u32 = 0, value: u32 = 0, seq: u32 = 0 }
 
 const LAZY: u32 = 0x80000000;
 
 var st: u32[>..] = [];
 var frames: Frame[>..] = [];
-var local_var: u32[>..] = [];
-var local_ty: u8[>..] = [];
 var var_ty: u8[>..] = [];
-var nlocals: i64 = 0; // variables of locals. Globals and the memory size follow
-var nvars: i64 = 0;
 var latest: u32[>..] = []; // the last definition of each variable
 var dval: u32[>..] = [];
 // The definition before each one of the same variable, and one far before, so
@@ -39,132 +32,15 @@ struct Back { prev: u32, far: u32, depth: u32 }
 var back_to: Back[>..] = [];
 var lazies: Lazy[>..] = [];
 var pends: Pend[>..] = [];
-var touches: Touch[>..] = [];
 struct Bound { variable: i64, lo: i64, hi: i64 }
 var bounds: Bound[>..] = [];
-var listed: u32[>..] = []; // the innermost frame that lists the variable
 var frame_ids: i64 = 0;
 var alive = true;
 
-var scans: Scan[>..] = [];
-var set_start: u32[>..] = []; var set_len: u32[>..] = []; var set_flags: u8[>..] = [];
-var sets: u32[>..] = []; // a variable, and how it is set in the upper bits
-var touch_of: u32[>..] = [];
 var loop_no: i64 = 0;
 
 var cache: Cached[16] = [Cached {}; 16];
 var cache_mask: i64 = 0; var cache_seq: i64 = 0; var cache_next: i64 = 0;
-
-var imm: u8[256] = [0; 256];
-fn init_imm() {
-    for i in 256 { imm[i] = 255; }
-    for i in 0x45..0xc5 { imm[i] = 0; }
-    for i in 0x28..0x3f { imm[i] = 2; }
-    let none: u8[6] = [0, 1, 0x05, 0x0b, 0x0f, 0x1a];
-    for x in none { imm[x] = 0; }
-    imm[0x1b] = 0; imm[0xd1] = 0;
-    let one: u8[17] = [0x0c, 0x0d, 0x10, 0x12, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x3f, 0x40, 0x41, 0x42, 0xd2, 0xd0];
-    for x in one { imm[x] = 1; }
-    imm[2] = 3; imm[3] = 3; imm[4] = 3; imm[0x0e] = 4; imm[0x11] = 5; imm[0x13] = 5;
-    imm[0x43] = 6; imm[0x44] = 7; imm[0xfc] = 8; imm[0xfd] = 9; imm[0x1c] = 10;
-}
-fn skip_simd() {
-    let op = u();
-    if op <= 11 || op == 92 || op == 93 { skip_leb(); skip_leb(); }
-    else if op == 12 || op == 13 { p += 16; }
-    else if op >= 21 && op <= 34 { p += 1; }
-    else if op >= 84 && op <= 91 { skip_leb(); skip_leb(); p += 1; }
-}
-fn skip_immediate(op: i64) {
-    let k = imm[op];
-    if k == 0 { return; }
-    if k == 1 || k == 3 { skip_leb(); }
-    else if k == 2 || k == 5 { skip_leb(); skip_leb(); }
-    else if k == 4 { for _ in u() + 1 { skip_leb(); } }
-    else if k == 6 { p += 4; }
-    else if k == 7 { p += 8; }
-    else if k == 8 {
-        let sub = u();
-        if sub == 8 || sub == 10 || sub == 12 || sub == 14 { skip_leb(); skip_leb(); }
-        else if sub == 9 || sub == 11 || sub == 13 || sub >= 15 { skip_leb(); }
-    }
-    else if k == 9 { skip_simd(); }
-    else if k == 10 { for _ in u() { byte(); } }
-    else { fail("unsupported instruction", op); }
-}
-
-fn scan_touch(v: i64, how: i64) {
-    let s = scans.len as! u32;
-    if listed[v] != s {
-        touches.push(Touch { variable: v as! u32, before: listed[v], was: touch_of[v] });
-        listed[v] = s; touch_of[v] = (touches.len - 1) as! u32;
-    }
-    touches[touch_of[v]].sets |= how as! u8;
-}
-fn scan_local(x: i64, how: i64) {
-    let v: i64 = local_var[x];
-    scan_touch(v, how);
-    if local_ty[x] == V128 { scan_touch(v + 1, how); }
-}
-fn scan_loops() {
-    let start = p;
-    set_start.clear(); set_len.clear(); set_flags.clear(); sets.clear(); scans.clear(); touches.clear();
-    listed.clear(); listed.resize(nvars, 0); touch_of.clear(); touch_of.resize(nvars, 0);
-    var from: i64 = -1; var step: i64 = 0; var count: i64 = 0; // local.get from, i64.const step, i64.add
-    var depth: i64 = 0;
-    while depth >= 0 {
-        let op = byte();
-        if op == 0x20 { from = u(); count = 1; continue; }
-        if op == 0x42 { step = sleb(); count = if count == 1 { 2 } else { 0 }; continue; }
-        if (op == 0x7c || op == 0x7d) && count == 2 { if op == 0x7d { step = 0 - step; } count = 3; continue; }
-        if op == 0x21 || op == 0x22 {
-            let x = u();
-            // Even at one step a cycle it takes years to count to 2^63.
-            let how = if count == 3 && x == from && step >= -16 && step <= 16 { if step >= 0 { UP } else { DOWN } } else { ANYHOW };
-            if scans.len > 0 { scan_local(x, how); }
-            count = 0;
-            continue;
-        }
-        count = 0;
-        if op == 0x03 {
-            skip_leb();
-            depth += 1;
-            scans.push(Scan { depth: depth, touched: touches.len, loop_no: set_start.len });
-            set_start.push(0); set_len.push(0); set_flags.push(0);
-        } else if op == 0x02 || op == 0x04 { skip_leb(); depth += 1; }
-        else if op == 0x0b {
-            if scans.len > 0 && scans[scans.len - 1].depth == depth {
-                let s = scans[scans.len - 1];
-                let n = scans.len;
-                set_start[s.loop_no] = sets.len as! u32;
-                var keep = s.touched;
-                for i in s.touched..touches.len {
-                    let t = touches[i];
-                    sets.push(t.variable | ((t.sets as u32) << 28));
-                    touch_of[t.variable] = t.was;
-                    if n > 1 && t.before != n - 1 { touches[keep] = t; touch_of[t.variable] = keep as! u32; keep += 1; listed[t.variable] = (n - 1) as! u32; }
-                    else { listed[t.variable] = t.before; if n > 1 { touches[t.was].sets |= t.sets; } }
-                }
-                touches.resize(keep, Touch { variable: 0, before: 0 });
-                set_len[s.loop_no] = (sets.len - set_start[s.loop_no]) as! u32;
-                scans.pop_n(1);
-                if n > 1 { set_flags[scans[n - 2].loop_no] |= set_flags[s.loop_no]; }
-            }
-            depth -= 1;
-        } else {
-            if scans.len > 0 {
-                let no = scans[scans.len - 1].loop_no;
-                if op == 0x10 || op == 0x11 { set_flags[no] |= 3; }
-                else if op >= 0x36 && op <= 0x3e { set_flags[no] |= 1; }
-                else if op == 0xfc || op == 0xfd { set_flags[no] |= 1; }
-                else if op == 0x40 { scan_touch(nvars - 1, ANYHOW); }
-                else if op == 0x24 { let q = p; scan_touch(nlocals + u(), ANYHOW); p = q; }
-            }
-            skip_immediate(op);
-        }
-    }
-    p = start;
-}
 
 fn set_var(v: i64, value: i64) {
     let before = latest[v];
@@ -317,7 +193,7 @@ fn end_block(term: i64, condition: i64, e0: i64, e1: i64) {
 }
 
 fn block_type(f: Frame&) {
-    let t = sleb();
+    let t = sleb(33);
     if t == -64 { return; }
     if t >= 0 { let x = types[t]; f.type_at = x.params as! u32; f.np = x.np as! u32; f.results = x.results as! u32; f.nr = x.nr as! u32; return; }
     let ty = val_type(t & 127);
@@ -851,9 +727,9 @@ fn add_local(ty: i64) {
 }
 fn vector() {
     let op = u();
-    if op == 0 { let _ = u(); let off = u(); let a = pop(); let lo = load(0x29, a, off); let hi = load(0x29, a, off + 8); push(pair(lo, hi)); }
+    if op == 0 { skip_leb(); let off = u64_leb(); let a = pop(); let lo = load(0x29, a, off); let hi = load(0x29, a, off + 8); push(pair(lo, hi)); }
     else if op == 11 {
-        let _ = u(); let off = u();
+        skip_leb(); let off = u64_leb();
         let v = pop(); let a = pop();
         store(0x37, a, off, ins[v].a); store(0x37, a, off + 8, ins[v].b);
     }
@@ -906,10 +782,14 @@ fn build(func: i64) {
     pends.push(Pend { phi: 0, variable: 0, start: 0, next: 0 });
     for i in t.np { add_local(tys[t.params + i]); }
     let np = var_ty.len;
-    for _ in u() { let n = u(); let ty = val_type(byte()); for _ in n { add_local(ty); } }
+    for _ in u() {
+        let n = u(); let ty = val_type(byte());
+        if local_ty.len + n > 50000 { fail("too many locals at", p); }
+        for _ in n { add_local(ty); }
+    }
     nlocals = var_ty.len;
     nvars = nlocals + globals.len + 1;
-    scan_loops();
+    scan(t, b.end);
     for v in nvars { latest.push(v as! u32); back_to.push(Back { prev: 0, far: v as! u32, depth: 0 }); }
     for v in nlocals {
         if v < np {
@@ -919,7 +799,7 @@ fn build(func: i64) {
         } else { dval.push(iconst(var_ty[v], 0) as! u32); }
     }
     for g in globals {
-        if !g.mutable && !g.func && g.ty != V128 { dval.push(iconst(g.ty, g.value) as! u32); } else { dval.push(0); }
+        if !g.mutable && g.ty != V128 { dval.push(iconst(g.ty, g.value) as! u32); } else { dval.push(0); }
     }
     dval.push(0);
     listed.clear(); listed.resize(nvars, 0); touches.clear(); frames.clear();
@@ -932,10 +812,10 @@ fn build(func: i64) {
         if op == 0x20 { local_get(u()); }
         else if op == 0x21 { local_set(u(), pop()); }
         else if op == 0x22 { local_set(u(), st[st.len - 1]); }
-        else if op == 0x41 { push(iconst(I32, sleb())); }
-        else if op == 0x42 { push(iconst(I64, sleb())); }
-        else if op >= 0x28 && op <= 0x35 { skip_leb(); let off = u(); push(load(op, pop(), off)); }
-        else if op >= 0x36 && op <= 0x3e { skip_leb(); let off = u(); let v = pop(); store(op, pop(), off, v); }
+        else if op == 0x41 { push(iconst(I32, sleb(32))); }
+        else if op == 0x42 { push(iconst(I64, sleb(64))); }
+        else if op >= 0x28 && op <= 0x35 { skip_leb(); let off = u64_leb(); push(load(op, pop(), off)); }
+        else if op >= 0x36 && op <= 0x3e { skip_leb(); let off = u64_leb(); let v = pop(); store(op, pop(), off, v); }
         else if op >= 0x45 && op <= 0x5a {
             let wide = op >= 0x50;
             let k = op - (if wide { 0x50 } else { 0x45 });
@@ -1016,5 +896,4 @@ fn build(func: i64) {
         else if op == 0xfd { vector(); }
         else { fail("unsupported instruction", op); }
     }
-    if p != b.end { fail("function has a wrong size", func); }
 }

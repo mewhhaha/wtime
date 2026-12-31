@@ -7,7 +7,7 @@ const I32: i64 = 1; const I64: i64 = 2; const F32: i64 = 3; const F64: i64 = 4; 
 
 struct FType { params: i64, np: i64, results: i64, nr: i64 }
 struct Import { mod: i64, mod_len: i64, name: i64, name_len: i64, ty: i64 }
-struct Global { ty: i64, mutable: bool, value: i64, high: i64, func: bool }
+struct Global { ty: i64, mutable: bool, value: i64 }
 struct Export { name: i64, name_len: i64, kind: i64, index: i64 }
 struct Data { start: i64, len: i64, dest: i64 }
 struct Body { start: i64, end: i64 }
@@ -23,6 +23,7 @@ var globals: Global[>..] = [];
 var exports: Export[>..] = [];
 var datas: Data[>..] = [];
 var table: u32[>..] = []; // function + 1
+var has_table = false; var has_memory = false;
 var mem_min: i64 = 0; var mem_max: i64 = 0; var mem64 = false; var mem_shift: i64 = 16;
 var start_fn: i64 = -1;
 var canon: i64[>..] = []; // equal types have equal numbers
@@ -38,32 +39,25 @@ fn fail(a: const u8[:], n: i64 = -1) {
 extern fn complain(s: const u8[:]) = "gs_os_write_stderr";
 
 inline fn byte() -> i64 { let b = src[p]; p += 1; return b; }
-fn leb_more(first: i64) -> i64 {
+// A number of at most so many bits. The last byte may not have more.
+fn leb_more(first: i64, bits: i64, signed: bool) -> i64 {
     var v = first & 127;
     var s: i64 = 7;
     while true {
         let b = byte();
         v |= (b & 127) << s;
+        if s + 7 >= bits {
+            let top = b >> (bits - s - (if signed { 1 } else { 0 }));
+            if b >= 128 || (top != 0 && !(signed && top == 127 >> (bits - s - 1))) { fail("a number is too large at", p); }
+        }
         s += 7;
-        if b < 128 { break; }
-        if s > 63 { fail("bad number at", p); }
+        if b < 128 { if signed && s < 64 && (b & 64) != 0 { v |= (-1) << s; } break; }
     }
     return v;
 }
-inline fn u() -> i64 { let b = byte(); return if b < 128 { b } else { leb_more(b) }; }
-fn sleb_more(first: i64) -> i64 {
-    var v = first & 127;
-    var s: i64 = 7;
-    while true {
-        let b = byte();
-        v |= (b & 127) << s;
-        s += 7;
-        if b < 128 { if s < 64 && (b & 64) != 0 { v |= (-1) << s; } break; }
-        if s > 63 { fail("bad number at", p); }
-    }
-    return v;
-}
-inline fn sleb() -> i64 { let b = byte(); return if b < 128 { (b << 57) >> 57 } else { sleb_more(b) }; }
+inline fn u() -> i64 { let b = byte(); return if b < 128 { b } else { leb_more(b, 32, false) }; }
+inline fn u64_leb() -> i64 { let b = byte(); return if b < 128 { b } else { leb_more(b, 64, false) }; }
+inline fn sleb(bits: i64) -> i64 { let b = byte(); return if b < 128 { (b << 57) >> 57 } else { leb_more(b, bits, true) }; }
 inline fn skip_leb() { while byte() >= 128 {} }
 fn fixed(n: i64) -> i64 {
     var v: i64 = 0;
@@ -77,113 +71,175 @@ fn val_type(b: i64) -> i64 {
     if b == 0x7d { return F32; }
     if b == 0x7c { return F64; }
     if b == 0x7b { return V128; }
-    if b == 0x70 { return I64; }
     fail("unsupported value type", b);
     return 0;
 }
 
-// A constant expression: its value, the upper half of a v128, and whether the
-// value is a function.
-fn const_expr() -> i64, i64, bool {
-    var v: i64 = 0; var high: i64 = 0; var func = false;
-    while true {
-        let op = byte();
-        if op == 0x0b { break; }
-        if op == 0x41 { v = sleb() & 0xffffffff; }
-        else if op == 0x42 { v = sleb(); }
-        else if op == 0x43 { v = fixed(4); }
-        else if op == 0x44 { v = fixed(8); }
-        else if op == 0x23 { let g = globals[u()]; v = g.value; high = g.high; func = g.func; }
-        else if op == 0xd0 { skip_leb(); v = 0; }
-        else if op == 0xd2 { v = u(); func = true; }
-        else if op == 0xfd { if u() != 12 { fail("unsupported constant at", p); } v = fixed(8); high = fixed(8); }
-        else { fail("unsupported constant at", p); }
+// A constant expression of one instruction.
+fn const_expr(ty: i64) -> i64 {
+    var v: i64 = 0; var is: i64 = 0;
+    let op = byte();
+    if op == 0x41 { is = I32; v = sleb(32) & 0xffffffff; }
+    else if op == 0x42 { is = I64; v = sleb(64); }
+    else if op == 0x43 { is = F32; v = fixed(4); }
+    else if op == 0x44 { is = F64; v = fixed(8); }
+    else if op == 0x23 {
+        let g = u();
+        if g >= globals.len || globals[g].mutable { fail("no such constant global at", p); }
+        is = globals[g].ty; v = globals[g].value;
     }
-    return v, high, func;
-}
-
-fn limits() -> i64, i64, i64, i64 {
-    let flags = u();
-    let lo = u();
-    let hi = if (flags & 1) != 0 { u() } else { -1 };
-    let shift = if (flags & 8) != 0 { u() } else { 16 };
-    if (flags & 2) != 0 { fail("shared memories are unsupported"); }
-    return flags, lo, hi, shift;
+    else { fail("unsupported constant at", p); }
+    if is != ty { fail("a constant has the wrong type at", p); }
+    if byte() != 0x0b { fail("unsupported constant at", p); }
+    return v;
 }
 fn memory() {
-    if mem_max != 0 { fail("only one memory is supported"); }
-    let flags, lo, hi, shift = limits();
+    if has_memory { fail("only one memory is supported"); }
+    has_memory = true;
+    let flags = u();
+    if flags > 15 { fail("bad limits at", p); }
+    if (flags & 2) != 0 { fail("shared memories are unsupported"); }
     mem64 = (flags & 4) != 0;
-    mem_shift = shift;
-    let top = if mem64 { (1 << 40) >> shift } else { (1 << 32) >> shift };
-    mem_min = lo;
+    mem_min = u64_leb();
+    let hi = if (flags & 1) != 0 { u64_leb() } else { -1 };
+    if (flags & 8) != 0 { mem_shift = u(); if mem_shift != 0 && mem_shift != 16 { fail("bad page size at", p); } }
+    let top = (if mem64 { 1 << 40 } else { 1 << 32 }) >> mem_shift;
+    if mem_min < 0 || mem_min > top || ((flags & 1) != 0 && hi >= 0 && hi < mem_min) { fail("bad memory size at", p); }
     mem_max = if hi < 0 || hi > top { top } else { hi };
+}
+fn table_section() {
+    if byte() != 0x70 { fail("unsupported table"); }
+    if has_table { fail("only one table is supported"); }
+    has_table = true;
+    let flags = u();
+    if flags > 1 { fail("unsupported table"); }
+    let n = u();
+    if flags == 1 && u() < n { fail("bad table size at", p); }
+    if n > 10000000 { fail("the table is too large"); }
+    table.resize(n, 0);
+}
+fn type_list() -> i64, i64 {
+    let a = tys.len;
+    let n = u();
+    if n > 1000 { fail("a type is too long at", p); }
+    for _ in n { tys.push(val_type(byte()) as! u8); }
+    return a, n;
+}
+// Jumps over so many bytes and gives their start.
+fn part(n: i64, end: i64) -> i64 {
+    if n > end - p { fail("a section is cut off at", p); }
+    p += n;
+    return p - n;
+}
+fn name(end: i64) -> i64, i64 {
+    let n = u();
+    let a = part(n, end);
+    var more: i64 = 0; var lo: i64 = 0; var least: i64 = 0; // of the letter in UTF-8
+    for i in a..a + n {
+        let c: i64 = src[i];
+        if more > 0 {
+            if (c & 0xc0) != 0x80 { fail("a name isn't UTF-8 at", i); }
+            lo = (lo << 6) | (c & 63); more -= 1;
+            if more == 0 && (lo < least || lo > 0x10ffff || (lo >> 11) == 27) { fail("a name isn't UTF-8 at", i); }
+        }
+        else if c < 0x80 {}
+        else if c >= 0xc0 && c < 0xe0 { more = 1; lo = c & 31; least = 0x80; }
+        else if c >= 0xe0 && c < 0xf0 { more = 2; lo = c & 15; least = 0x800; }
+        else if c >= 0xf0 && c < 0xf8 { more = 3; lo = c & 7; least = 0x10000; }
+        else { fail("a name isn't UTF-8 at", i); }
+    }
+    if more > 0 { fail("a name isn't UTF-8 at", p); }
+    return a, n;
+}
+fn signature() -> i64 {
+    let t = u();
+    if t >= types.len { fail("there is no such type at", p); }
+    return t;
 }
 
 fn read_module() {
-    if src.len < 8 || src[0] != 0 || src[1] != 'a' || src[2] != 's' || src[3] != 'm' { fail("not a Wasm module"); }
+    let size = src.len;
+    if size < 8 || src[0] != 0 || src[1] != 'a' || src[2] != 's' || src[3] != 'm' || src[4] != 1 || src[5] != 0 || src[6] != 0 || src[7] != 0 { fail("not a Wasm module"); }
+    src.resize(size + 64, 0); // so that reading past the end is harmless until it is noticed
     for t in 1..6 { tys.push(t as! u8); } // for blocks with a single result
     p = 8;
-    while p < src.len {
+    var last: i64 = 0; var data_count: i64 = -1; var defined: i64 = 0;
+    let order: u8[13] = [0, 1, 2, 3, 4, 5, 7, 8, 9, 10, 12, 13, 11];
+    while p < size {
         let id = byte();
-        let size = u();
-        let end = p + size;
-        if end > src.len { fail("section is cut off at", p); }
-        if id == 0 { p = end; continue; }
-        if id == 8 { start_fn = u(); continue; }
-        if id == 12 { p = end; continue; }
-        for i in u() {
+        let n = u();
+        if n > size - p { fail("a section is cut off at", p); }
+        let end = p + n;
+        if id == 0 { let _ = name(end); p = end; continue; }
+        if id > 12 { fail("unsupported section", id); }
+        if order[id] <= last { fail("a section is out of order at", p); }
+        last = order[id];
+        if id == 8 {
+            start_fn = u();
+            if start_fn >= funcs.len { fail("there is no such start function"); }
+            let t = types[funcs[start_fn]];
+            if t.np + t.nr > 0 { fail("the start function has a wrong type"); }
+        } else if id == 12 { data_count = u(); }
+        else { for _ in u() {
+            if p >= end { fail("a section is cut off at", p); }
             if id == 1 {
                 if byte() != 0x60 { fail("unsupported type at", p); }
-                let a = tys.len;
-                let np = u();
-                for _ in np { tys.push(val_type(byte()) as! u8); }
-                let r = tys.len;
-                let nr = u();
-                for _ in nr { tys.push(val_type(byte()) as! u8); }
+                let a, np = type_list();
+                let r, nr = type_list();
                 types.push(FType { params: a, np: np, results: r, nr: nr });
             } else if id == 2 {
-                let ml = u(); let ma = p; p += ml;
-                let nl = u(); let na = p; p += nl;
+                let ma, ml = name(end);
+                let na, nl = name(end);
                 if byte() != 0 { fail("only functions can be imported"); }
-                let t = u();
+                let t = signature();
                 imports.push(Import { mod: ma, mod_len: ml, name: na, name_len: nl, ty: t });
                 funcs.push(t as! u32);
-            } else if id == 3 { funcs.push(u() as! u32); }
-            else if id == 4 {
-                if byte() != 0x70 { fail("unsupported table"); }
-                let _, lo, _, _ = limits();
-                if i > 0 { fail("only one table is supported"); }
-                table.resize(lo, 0);
-            } else if id == 5 { memory(); }
+            } else if id == 3 { funcs.push(signature() as! u32); defined += 1; }
+            else if id == 4 { table_section(); }
+            else if id == 5 { memory(); }
             else if id == 6 {
                 let ty = val_type(byte());
-                let mutable = byte() == 1;
-                let v, high, func = const_expr();
-                globals.push(Global { ty: ty, mutable: mutable, value: v, high: high, func: func });
+                if ty == V128 { fail("a global is a v128"); }
+                let mutable = byte();
+                if mutable > 1 { fail("bad global at", p); }
+                globals.push(Global { ty: ty, mutable: mutable == 1, value: const_expr(ty) });
             } else if id == 7 {
-                let nl = u(); let na = p; p += nl;
-                let kind = byte();
-                exports.push(Export { name: na, name_len: nl, kind: kind, index: u() });
+                let na, nl = name(end);
+                let kind = byte(); let index = u();
+                let count = if kind == 0 { funcs.len } else if kind == 1 { if has_table { 1 } else { 0 } } else if kind == 2 { if has_memory { 1 } else { 0 } } else if kind == 3 { globals.len } else { 0 };
+                if index >= count { fail("nothing to export at", p); }
+                for x in exports { if x.name_len == nl && src[x.name..x.name + nl] == src[na..na + nl] { fail("two exports have the same name at", p); } }
+                exports.push(Export { name: na, name_len: nl, kind: kind, index: index });
             } else if id == 9 {
                 if u() != 0 { fail("unsupported element segment"); }
-                let base, _, _ = const_expr();
-                for k in u() { table[base + k] = (u() + 1) as! u32; }
+                if !has_table { fail("there is no table at", p); }
+                let base = const_expr(I32);
+                let n = u();
+                if n > end - p { fail("a section is cut off at", p); }
+                if base + n > table.len { fail("an element segment is outside of the table"); }
+                for k in n {
+                    let f = u();
+                    if f >= funcs.len { fail("there is no such function at", p); }
+                    table[base + k] = (f + 1) as! u32;
+                }
             } else if id == 10 {
                 let n = u();
-                bodies.push(Body { start: p, end: p + n });
-                p += n;
+                let start = part(n, end);
+                bodies.push(Body { start: start, end: p });
             } else if id == 11 {
-                let mode = u();
-                if mode != 0 { fail("unsupported data segment"); }
-                let dest, _, _ = const_expr();
+                if u() != 0 { fail("unsupported data segment"); }
+                if !has_memory { fail("there is no memory at", p); }
+                let dest = const_expr(if mem64 { I64 } else { I32 });
                 let n = u();
-                datas.push(Data { start: p, len: n, dest: dest });
-                p += n;
-            } else { fail("unknown section", id); }
-        }
-        if p != end { fail("section has a wrong size at", p); }
+                let all = mem_min << mem_shift;
+                if dest < 0 || dest > all || n > all - dest { fail("a data segment is outside of the memory"); }
+                datas.push(Data { start: part(n, end), len: n, dest: dest });
+            }
+        } }
+        if p != end { fail("a section has a wrong size at", p); }
     }
+    if bodies.len != defined { fail("wrong number of functions"); }
+    if data_count >= 0 && data_count != datas.len { fail("wrong number of data segments"); }
     for t, i in types {
         var same = i;
         for o, k in types[..i] {

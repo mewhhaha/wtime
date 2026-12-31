@@ -19,8 +19,8 @@ if ! cmp -s build/host.bin host.bin; then
     wasm
     wtime-aot build/onepass.wasm -o build/first
 fi
-build/first --allow-files / --allow-fork build/onepass.wasm -o build/second
+build/first --allow-files / --allow-fork --trust build/onepass.wasm -o build/second
 chmod +x build/second
 if [[ -n "${FIRST:-}" ]]; then exit; fi
-build/second build/onepass.wasm -o build/onepass
+build/second --trust build/onepass.wasm -o build/onepass
 cmp build/second build/onepass

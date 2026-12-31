@@ -253,11 +253,21 @@ fn read_word(from: const u8[:], pos: i64&) -> i64 {
     pos += 8;
     return v;
 }
+// The kinds of a function's parameters and its result: whole numbers, f32 and
+// f64. The result is in the lowest two bits.
+fn shape(f: i64) -> i64 {
+    let t = types[funcs[f]];
+    if t.np > 30 || t.nr > 1 { return -1; }
+    var v: i64 = 1;
+    for x in tys[t.params..t.params + t.np] { v = v * 4 + (if x < 3 { 1 } else { x - 1 }); }
+    return v * 4 + (if t.nr == 0 { 0 } else { let x: i64 = tys[t.results]; if x < 3 { 1 } else { x - 1 } });
+}
 fn write_runtime() {
     word(at - HEADERS); word(exports.len);
     for x in exports {
         word(x.name_len); blob.append(src[x.name..x.name + x.name_len]);
         word(if x.kind == 0 { fn_at[SHARED + x.index] - HEADERS } else { 0 });
+        word(if x.kind == 0 { shape(x.index) } else { 0 });
     }
     let code_end = at;
     image(HOST_BASE);
@@ -265,7 +275,7 @@ fn write_runtime() {
     for s in segments { word(s.address); word(s.size); word(s.len); blob.append(out[s.start..s.start + s.len]); }
     blob.append(out[HEADERS..code_end]);
 }
-struct Entry { name: i64, len: i64, at: i64 }
+struct Entry { name: i64, len: i64, at: i64, shape: i64 }
 var entries: Entry[>..] = [];
 var entry_names: u8[>..] = [];
 fn read_runtime(from: const u8[:]) {
@@ -278,7 +288,8 @@ fn read_runtime(from: const u8[:]) {
         let name = entry_names.len;
         entry_names.append(from[q..q + k]);
         q += k;
-        entries.push(Entry { name: name, len: k, at: blob_code + read_word(from, q) });
+        let start = blob_code + read_word(from, q);
+        entries.push(Entry { name: name, len: k, at: start, shape: read_word(from, q) });
     }
     let start = from.len - code_len;
     copy_from(out[at..at + code_len], from[start..]);
@@ -286,7 +297,7 @@ fn read_runtime(from: const u8[:]) {
 }
 fn runtime_segments(from: const u8[:]) {
     var q: i64 = 8;
-    for _ in read_word(from, q) { let k = read_word(from, q); q += k + 8; }
+    for _ in read_word(from, q) { let k = read_word(from, q); q += k + 16; }
     for _ in read_word(from, q) {
         let address = read_word(from, q); let size = read_word(from, q); let len = read_word(from, q);
         let start = file_place(address);
@@ -296,10 +307,11 @@ fn runtime_segments(from: const u8[:]) {
         segments.push(Segment { address: address, start: start, len: len, size: size, flags: 6 });
     }
 }
-fn entry(name: const u8[:]) -> i64 {
-    for x in entries { if entry_names[x.name..x.name + x.len] == name { return x.at; } }
+fn find_entry(name: const u8[:]) -> i64 {
+    for x, i in entries { if entry_names[x.name..x.name + x.len] == name { return i; } }
     return -1;
 }
+fn entry(name: const u8[:]) -> i64 { return entries[find_entry(name)].at; }
 
 fn import_stubs(own: bool) {
     for m, i in imports {
@@ -316,14 +328,18 @@ fn import_stubs(own: bool) {
             if f < 0 { fail(full); }
             call_to(f);
         } else {
-            let to = entry(full);
+            let to = find_entry(full);
             if to < 0 { full.append(" is not supported as an import"); fail(full); }
-            push_r(R15); mov_ri(R15, HOST_BASE); call_at(to); pop_r(R15);
+            // A result may be left out.
+            let have = entries[to].shape; let want = shape(i);
+            if want != have && want != (have & -4) { full.append(" is not supported as an import with these types"); fail(full); }
+            push_r(R15); mov_ri(R15, HOST_BASE); call_at(entries[to].at); pop_r(R15);
+            if want == have && (want & 3) == 1 && tys[types[m.ty].results] == I32 { mov_rr(0, RDI, RDI); }
         }
         e(0xc3, 1);
     }
 }
-fn start_stub() -> i64 {
+fn start_stub(trust: bool) -> i64 {
     // The signal handler gets its arguments from Linux.
     let handler = at;
     ld(RSI, RSI, 16); mov_ri(R15, HOST_BASE); call_at(entry("trap"));
@@ -343,6 +359,7 @@ fn start_stub() -> i64 {
         rel[rel_at] = (at - 4) as! u32; rel[rel_at + 1] = reserve as! u32; rel_at += 2;
     }
     mov_ri(R9, STACK);
+    mov_ri(R10, if trust { 1 } else { 0 });
     call_at(entry("begin"));
     mov_ri(R15, BASE);
     if start_fn >= 0 { call_to(start_fn); }
@@ -367,7 +384,6 @@ fn image(base: i64) {
     segments.push(Segment { address: from, start: at, len: below, size: below, flags: 6 });
     for i in globals.len {
         let g = globals[globals.len - 1 - i];
-        if g.func { fail("a global is a function"); }
         e(g.value as! u64, 8);
     }
     e(0, 8); e(mem_min as! u64, 8);
@@ -379,7 +395,6 @@ fn image(base: i64) {
             if d.dest - end >= gap { n += 1; }
             end = d.dest + d.len;
         }
-        if end > (mem_min << mem_shift) { fail("a data segment is outside of the memory"); }
         if n < 12 { break; }
         gap *= 2;
     }
