@@ -21,6 +21,15 @@ def main():
             subprocess.run(["build/wtime-aot", root / "trap.wasm", "--backend", "aarch64", "-o", root / "trap"], check=True)
             result = subprocess.run(["qemu-aarch64", root / "trap"], capture_output=True, timeout=10)
             assert result.returncode == 1 and b"out of bounds" in result.stderr, (name, result)
+        # A declared maximum can exceed 64 GiB, and the last page is usable.
+        (root / "large.wat").write_text("""(module (memory i64 1 2097152)
+          (func (export "_start") (result i32)
+            i64.const 2097151 memory.grow drop
+            i64.const 137438953464 i64.const 42 i64.store
+            i64.const 137438953464 i32.load8_u))""")
+        subprocess.run(["wat2wasm", "--enable-all", root / "large.wat", "-o", root / "large.wasm"], check=True)
+        subprocess.run(["build/wtime-aot", root / "large.wasm", "--backend", "aarch64", "-o", root / "large"], check=True)
+        assert subprocess.run(["qemu-aarch64", root / "large"], timeout=10).returncode == 42
         # Exceed the conditional branch range and the parallel compilation threshold.
         reads = "local.get 0 i32.load local.set 0 " * 95000
         helpers = " ".join(f"(func $f{i} (result i32) i32.const {i})" for i in range(16))
