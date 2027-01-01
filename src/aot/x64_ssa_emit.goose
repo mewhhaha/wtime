@@ -142,6 +142,19 @@ fn ssa_fwd_set_reg(fwd: SsaFwd&, d: i64, v: i64, vzero: bool) {
     fwd.vzero2[d] = false;
 }
 
+fn ssa_fwd_loc(s: const Ssa&, fwd: const SsaFwd&, v: i64, pos: i64) -> i64 {
+    let l = ssa_loc(s, v, pos);
+    if l < LOC_SLOT || l >= LOC_OUT || s.values[v].ty != ST_INT { return l; }
+    let off = ssa_offset(s, l);
+    let wide = !s.values[v].zero;
+    for r in 0..16 {
+        if (fwd.slot[r] == off && (wide || fwd.zero[r])) || ssa_fwd_has(fwd, r, v, wide) {
+            return r;
+        }
+    }
+    return l;
+}
+
 fn ssa_move_fwd(s: Ssa&, a: X64Asm&, x: SsaMove, fwd: SsaFwd&, spare: i64 = -1) {
     var m = x;
     let v = if m.value >= 0 { s.values[m.value] } else { SsaValue {} };
@@ -429,6 +442,7 @@ fn ssa_run(s: Ssa&, a: X64Asm&, fwd: SsaFwd&, pos: i64 = -1, clobber_free: u32 =
     if phi_overflow {
         ssa_fwd_clear(fwd);
     } else if phi_cn > 0 {
+        let pre = fwd;
         // Clear any stale pre-edge PHI values (including const/mem PHIs) and publish post-edge GPR PHI values.
         for p in 0..phi_cn {
             let res = phi_clear[p];
@@ -442,7 +456,7 @@ fn ssa_run(s: Ssa&, a: X64Asm&, fwd: SsaFwd&, pos: i64 = -1, clobber_free: u32 =
             let pv = phi_val[p];
             let vz = s.values[res as i64].zero;
             for r in 0..16 {
-                if ssa_fwd_has(fwd, r, pv as i64, !vz) {
+                if ssa_fwd_has(pre, r, pv as i64, !vz) {
                     if fwd.val[r] < 0 { fwd.val[r] = res; fwd.vzero[r] = vz; }
                     else if fwd.val[r] != res && fwd.val2[r] < 0 { fwd.val2[r] = res; fwd.vzero2[r] = vz; }
                 }
@@ -606,7 +620,7 @@ fn ssa_compare_known(k: i64, wide: bool, x: u64, y: u64) -> bool {
 }
 
 // Sets the flags for a comparison and returns its condition code.
-fn ssa_flags(s: Ssa&, a: X64Asm&, v: i64, pos: i64) -> u8 {
+fn ssa_flags(s: Ssa&, a: X64Asm&, v: i64, pos: i64, fwd: const SsaFwd&) -> u8 {
     let c = s.values[v];
     if ssa_tests(c.op) { return ssa_test_flags(s, a, v, pos); }
     if c.op >= 0x5B {
@@ -641,7 +655,7 @@ fn ssa_flags(s: Ssa&, a: X64Asm&, v: i64, pos: i64) -> u8 {
             if short { a.code.push(imm as! u8); } else { ssa_imm32(a, imm); }
             return cc;
         }
-        let l = ssa_loc(s, c.a, pos);
+        let l = ssa_fwd_loc(s, fwd, c.a, pos);
         if ssa_is_gpr(l) {
             if imm == 0 { return ssa_test_zero(a, wide, l as! u8, cc); }
             let r = l as! u8;
@@ -666,7 +680,7 @@ fn ssa_flags(s: Ssa&, a: X64Asm&, v: i64, pos: i64) -> u8 {
     if s.values[c.b].folded { ssa_load_operand(s, a, wide, 0x3B, ssa_index(s, c.a, pos) as! u8, c.b, pos); return cc; }
     if x.folded { ssa_load_operand(s, a, wide, 0x39, ssa_index(s, c.b, pos) as! u8, c.a, pos); return cc; }
     let p = ssa_index(s, c.a, pos) as! u8;
-    let ql = ssa_loc(s, c.b, pos);
+    let ql = ssa_fwd_loc(s, fwd, c.b, pos);
     if ssa_is_gpr(ql) {
         let q = ql as! u8;
         if a.cmp_end == a.code.len && a.last_label_end < a.code.len && a.cmp_wide == wide && !a.cmp_is_imm {
@@ -686,11 +700,11 @@ fn ssa_flags(s: Ssa&, a: X64Asm&, v: i64, pos: i64) -> u8 {
 }
 
 // The condition code for a value that is not zero.
-fn ssa_condition(s: Ssa&, a: X64Asm&, v: i64, pos: i64) -> u8 {
+fn ssa_condition(s: Ssa&, a: X64Asm&, v: i64, pos: i64, fwd: const SsaFwd&) -> u8 {
     let x = s.values[v];
-    if x.folded && ssa_compares(x.op) { return ssa_flags(s, a, v, pos); }
+    if x.folded && ssa_compares(x.op) { return ssa_flags(s, a, v, pos, fwd); }
     if x.folded { ssa_zero_flags(s, a, v, pos, false); return CC_NE; }
-    let l = ssa_loc(s, v, pos);
+    let l = ssa_fwd_loc(s, fwd, v, pos);
     if ssa_is_gpr(l) { return ssa_test_zero(a, false, l as! u8, CC_NE); }
     else if ssa_is_memory(l) { x64_alu_mi(a, false, 7, RSP, ssa_offset(s, l), 0); }
     else { s.failed = true; }
@@ -698,14 +712,14 @@ fn ssa_condition(s: Ssa&, a: X64Asm&, v: i64, pos: i64) -> u8 {
 }
 
 // Jumps to yes if any part of a condition joined by `or` holds, or to no if any part of one joined by `and` does not.
-recursive fn ssa_emit_joined(s: Ssa&, a: X64Asm&, v: i64, pos: i64, any: bool, yes: i64, no: i64) {
+recursive fn ssa_emit_joined(s: Ssa&, a: X64Asm&, v: i64, pos: i64, any: bool, yes: i64, no: i64, fwd: const SsaFwd&) {
     let x = s.values[v];
     if x.folded && x.scale == 1 && (x.op == 0x71 || x.op == 0x72) {
-        ssa_emit_joined(s, a, x.a, pos, any, yes, no);
-        ssa_emit_joined(s, a, x.b, pos, any, yes, no);
+        ssa_emit_joined(s, a, x.a, pos, any, yes, no, fwd);
+        ssa_emit_joined(s, a, x.b, pos, any, yes, no, fwd);
         return;
     }
-    let cc = ssa_condition(s, a, v, pos);
+    let cc = ssa_condition(s, a, v, pos, fwd);
     let to = if any { yes } else { no };
     if cc < 0xFD { ssa_jcc(a, if any { cc } else { cc ^ 1 }, to); return; }
     if (cc == 0xFD) == any {
@@ -725,7 +739,7 @@ fn ssa_lea(a: X64Asm&, wide: bool, d: u8, base: u8, index: u8, scale: u8, disp: 
     x64_modrm_sib_disp(a, d, base, index, disp, scale);
 }
 
-fn ssa_emit_binary(s: Ssa&, a: X64Asm&, v: i64, pos: i64, traps: X64Traps) {
+fn ssa_emit_binary(s: Ssa&, a: X64Asm&, v: i64, pos: i64, traps: X64Traps, fwd: const SsaFwd&) {
     let x = s.values[v];
     let w32 = x.op <= 0x78;
     let wide = !w32;
@@ -768,7 +782,7 @@ fn ssa_emit_binary(s: Ssa&, a: X64Asm&, v: i64, pos: i64, traps: X64Traps) {
         let sub: u8 = if k == 10 { 4 } else if k == 11 { 7 } else if k == 12 { 5 } else if k == 13 { 0 } else { 1 };
         if s.values[x.b].op == SO_CONST {
             let n = (s.values[x.b].imm & (if wide { 63 } else { 31 })) as! u8;
-            let p = ssa_loc(s, x.a, pos);
+            let p = ssa_fwd_loc(s, fwd, x.a, pos);
             if k == 10 && n <= 3 && ssa_is_gpr(p) && p != d as i64 {
                 if n == 1 { ssa_lea(a, wide, d, p as! u8, p as! u8, 0, 0); return; }
                 if wide { x64_lea_scaled(a, d, p as! u8, n, 0); return; }
@@ -804,11 +818,11 @@ fn ssa_emit_binary(s: Ssa&, a: X64Asm&, v: i64, pos: i64, traps: X64Traps) {
             x64_vex_rrr(a, 2, pp, wide, 0xf7, d, cnt, ssa_index(s, x.a, pos) as! u8);
             return;
         }
-        ssa_to_reg(s, a, wide, d, ssa_loc(s, x.a, pos + 1));
+        ssa_to_reg(s, a, wide, d, ssa_fwd_loc(s, fwd, x.a, pos + 1));
         x64_shift_cl(a, wide, sub, d);
         return;
     }
-    var p = ssa_loc(s, x.a, pos);
+    var p = ssa_fwd_loc(s, fwd, x.a, pos);
     if s.values[x.b].op == SO_CONST {
         let imm = s.values[x.b].imm as! i32;
         if k == 0 && ssa_is_gpr(p) && p != d as i64 { x64_lea_disp_w(a, wide, d, p as! u8, imm); return; }
@@ -836,7 +850,7 @@ fn ssa_emit_binary(s: Ssa&, a: X64Asm&, v: i64, pos: i64, traps: X64Traps) {
         else { ssa_mem(s, a, wide, 0, false, op | 2, d, i, l.scale, l.b); ssa_zero_known(a, wide, d, CC_NE, k >= 7); }
         return;
     }
-    var q = ssa_loc(s, x.b, pos);
+    var q = ssa_fwd_loc(s, fwd, x.b, pos);
     if q == d as i64 && p != d as i64 {
         if k == 1 {
             x64_rex(a, wide, 0, 0, d); a.code.push(0xF7); x64_modrm_reg(a, 3, d); // neg
@@ -990,17 +1004,17 @@ fn ssa_emit_store(s: Ssa&, a: X64Asm&, v: i64, pos: i64) {
     else { ssa_mem(s, a, size == 8, 0, false, 0x89, r, i, x.scale, x.b); }
 }
 
-fn ssa_emit_other(s: Ssa&, a: X64Asm&, v: i64, pos: i64) {
+fn ssa_emit_other(s: Ssa&, a: X64Asm&, v: i64, pos: i64, fwd: const SsaFwd&) {
     let x = s.values[v];
     let op = x.op;
     if (op == 0xA7 || op == 0xAC) && s.values[x.a].folded {
         ssa_load_operand(s, a, op == 0xAC, if op == 0xAC { 0x63 } else { 0x8B }, ssa_result_gpr(s, v, pos), x.a, pos);
         return;
     }
-    if op == 0xA7 { ssa_to_reg(s, a, false, ssa_result_gpr(s, v, pos), ssa_loc(s, x.a, pos), true); return; }
+    if op == 0xA7 { ssa_to_reg(s, a, false, ssa_result_gpr(s, v, pos), ssa_fwd_loc(s, fwd, x.a, pos), true); return; }
     if op == 0xAC {
         let d = ssa_result_gpr(s, v, pos);
-        let l = ssa_loc(s, x.a, pos);
+        let l = ssa_fwd_loc(s, fwd, x.a, pos);
         if ssa_is_gpr(l) { x64_movsx_r32(a, d, l as! u8); }
         else { x64_rex(a, true, d, 0, RSP); a.code.push(0x63); x64_modrm_disp(a, d, RSP, ssa_offset(s, l)); }
         return;
@@ -1329,10 +1343,10 @@ fn ssa_emit_ops(
             var early = false; // whether the next block is also reached with the flags of an earlier part
             while s.values[last].folded && s.values[last].scale == 1 && (s.values[last].op == 0x71 || s.values[last].op == 0x72) {
                 if (if s.values[last].op == 0x72 { yes } else { no }) == next { early = true; }
-                ssa_emit_joined(s, a, s.values[last].a, pos, s.values[last].op == 0x72, yes, no);
+                ssa_emit_joined(s, a, s.values[last].a, pos, s.values[last].op == 0x72, yes, no, fwd);
                 last = s.values[last].b;
             }
-            let cc = ssa_condition(s, a, last, pos);
+            let cc = ssa_condition(s, a, last, pos, fwd);
             if cc == 0xFE {
                 x64_jcc(a, CC_P, no);
                 x64_jcc(a, CC_NE, no);
@@ -1401,7 +1415,7 @@ fn ssa_emit_ops(
                 ssa_lea(a, x.c == 0, d, p as! u8, q as! u8, x.scale, x.imm as! i32);
             }
         } else if c.op == SO_CHECK {
-            let l = ssa_loc(s, s.values[v].a, pos);
+            let l = ssa_fwd_loc(s, fwd, s.values[v].a, pos);
             if a.free_r13_r14 || a.free_r13 {
                 if ssa_is_gpr(l) { x64_alu_rm(a, true, 0x3B, l as! u8, R15, a.mem0_len_slot); }
                 else { s.failed = true; }
@@ -1421,16 +1435,16 @@ fn ssa_emit_ops(
             let wide = x.imm == 63;
             let d = ssa_result_gpr(s, v, pos);
             if x.scale == 2 {
-                ssa_to_reg(s, a, wide, d, ssa_loc(s, x.a, pos));
+                ssa_to_reg(s, a, wide, d, ssa_fwd_loc(s, fwd, x.a, pos));
                 x64_alu_ri(a, wide, 0, d, 1); // add d, 1 (CF=1 iff wrapped to 0)
                 x64_rex(a, wide, 0, 0, d); a.code.push(0x83); x64_modrm_reg(a, 2, d); a.code.push(0); // adc d, 0
             } else {
-                let q = ssa_loc(s, x.b, pos);
+                let q = ssa_fwd_loc(s, fwd, x.b, pos);
                 if ssa_is_gpr(q) { x64_rex(a, wide, 0, 0, q as! u8); a.code.append([0x0F, 0xBA]); x64_modrm_reg(a, 4, q as! u8); } // bt
                 else if ssa_is_memory(q) { x64_rex(a, wide, 0, 0, RSP); a.code.append([0x0F, 0xBA]); x64_modrm_disp(a, 4, RSP, ssa_offset(s, q)); }
                 else { s.failed = true; }
                 a.code.push(x.imm as! u8);
-                ssa_to_reg(s, a, wide, d, ssa_loc(s, x.a, pos)); // a mov, which leaves the flags alone
+                ssa_to_reg(s, a, wide, d, ssa_fwd_loc(s, fwd, x.a, pos)); // a mov, which leaves the flags alone
                 x64_rex(a, wide, 0, 0, d); a.code.push(0x83); x64_modrm_reg(a, if x.scale == 1 { 2 } else { 3 }, d); a.code.push(0); // adc or sbb
             }
         }
@@ -1441,10 +1455,10 @@ fn ssa_emit_ops(
                 let l = s.values[x.a];
                 ssa_mem(s, a, !x.zero, 0, true, 0x38, d, ssa_index(s, l.a, pos), l.scale, l.b, 0xF0); // movbe
             } else {
-                ssa_to_reg(s, a, !x.zero, d, ssa_loc(s, x.a, pos));
+                ssa_to_reg(s, a, !x.zero, d, ssa_fwd_loc(s, fwd, x.a, pos));
                 x64_rex(a, !x.zero, 0, 0, d); a.code.push(0x0F); a.code.push(0xC8 + (d & 7)); // bswap
             }
-        } else if c.op == SO_SELECT { ssa_emit_select(s, a, v, pos); }
+        } else if c.op == SO_SELECT { ssa_emit_select(s, a, v, pos, fwd); }
         else if c.op == SO_RECORD {
             let r = ssa_result_gpr(s, v, pos);
             let x = s.values[v];
@@ -1468,7 +1482,7 @@ fn ssa_emit_ops(
         } else if c.op == 0xFC0A { stubs.memcpy_used = true; x64_call(a, stubs.memcpy_lbl); }
         else if c.op == 0xFC0B { stubs.memset_used = true; x64_call(a, stubs.memset_lbl); }
         else if ssa_compares(c.op) {
-            let cc = ssa_flags(s, a, v, pos);
+            let cc = ssa_flags(s, a, v, pos, fwd);
             let d = ssa_result_gpr(s, v, pos);
             if cc == 0xFE || cc == 0xFD {
                 let done = x64_new_label(a);
@@ -1483,9 +1497,9 @@ fn ssa_emit_ops(
                     ssa_zero_known(a, false, d, cc, false);
                 }
             }
-        } else if c.op >= 0x6A && c.op <= 0x78 || c.op >= 0x7C && c.op <= 0x8A { ssa_emit_binary(s, a, v, pos, traps); }
+        } else if c.op >= 0x6A && c.op <= 0x78 || c.op >= 0x7C && c.op <= 0x8A { ssa_emit_binary(s, a, v, pos, traps, fwd); }
         else if c.op >= 0xFD00 { ssa_emit_simd(s, a, v, pos); }
-        else if !ssa_emit_float(s, a, v, pos, traps) { ssa_emit_other(s, a, v, pos); }
+        else if !ssa_emit_float(s, a, v, pos, traps) { ssa_emit_other(s, a, v, pos, fwd); }
         if c.op == SO_ENTRY || c.op == SO_JUMP || c.op == SO_BRANCH || c.op == SO_CHECK || c.op == 0x24 || (ssa_stores(c.op) && c.op < 0xFD58) {
             // Preserves all GPRs and stack slots.
         } else if c.op == SO_MOVI {
@@ -1497,7 +1511,7 @@ fn ssa_emit_ops(
                 for r in 0..16 { if fwd.slot[r] == off { fwd.slot[r] = -1; } }
             }
         } else if c.clobber == 0 && c.defs_len <= 1 && (c.defs_len == 0 || s.ra_defs[c.defs].fixed == -1) && (
-            c.op == SO_LEA || (ssa_loads(c.op) && c.op <= 0xFD00) || c.op == 0x23 || ssa_compares(c.op)
+            c.op == SO_LEA || c.op == SO_BORROW || c.op == SO_SWAP || (ssa_loads(c.op) && c.op <= 0xFD00) || c.op == 0x23 || ssa_compares(c.op)
             || ((c.op >= 0x6A && c.op <= 0x78 && !(c.op >= 0x6D && c.op <= 0x70))
                 || (c.op >= 0x7C && c.op <= 0x8A && !(c.op >= 0x7F && c.op <= 0x82)))
             || c.op == 0xA7 || c.op == 0xAC || (c.op >= 0xC0 && c.op <= 0xC3)
@@ -1509,7 +1523,57 @@ fn ssa_emit_ops(
                 if ssa_is_gpr(d) {
                     if ssa_compares(c.op) && s.values[v].rough { ssa_fwd_set_reg(fwd, d, -1, false); }
                     else { ssa_fwd_set_reg(fwd, d, v, s.values[v].zero); }
-                } else { ssa_fwd_clear(fwd); }
+                } else if c.op == SO_CALL && (s.values[v].scale == 1 || s.labels[s.values[v].imm as i64] >= 0) {
+            // Fast calls preserve callee-saved GPRs and never touch caller spill slots (>= ra_out_bytes).
+            var kill: u32 = s.vol;
+            if s.values[v].scale == 0 {
+                let cf = s.values[v].imm as i64;
+                if cf < s.call_clobbers.len { kill = s.call_clobbers[cf]; }
+            }
+            for d in c.defs..c.defs + c.defs_len {
+                let fx = s.ra_defs[d].fixed;
+                if fx >= 0 && fx < 16 { kill |= (1 as u32) << (fx as! u32); }
+            }
+            for r in 0..16 {
+                if ((kill >> (r as u32)) & 1) != 0 {
+                    ssa_fwd_set_reg(fwd, r, -1, false);
+                } else if fwd.slot[r] >= 0 && (fwd.slot[r] as i64) < s.ra_out_bytes {
+                    fwd.slot[r] = -1;
+                    fwd.zero[r] = false;
+                }
+            }
+            for d in c.defs..c.defs + c.defs_len {
+                let dx = s.ra_defs[d];
+                if dx.fixed >= 0 && dx.fixed < 16 && s.values[dx.value].ty == ST_INT {
+                    ssa_fwd_set_reg(fwd, dx.fixed, dx.value, s.values[dx.value].zero);
+                }
+            }
+        } else { ssa_fwd_clear(fwd); }
+            }
+        } else if c.op == SO_CALL && (s.values[v].scale == 1 || s.labels[s.values[v].imm as i64] >= 0) {
+            // Fast calls preserve callee-saved GPRs and never touch caller spill slots (>= ra_out_bytes).
+            var kill: u32 = s.vol;
+            if s.values[v].scale == 0 {
+                let cf = s.values[v].imm as i64;
+                if cf < s.call_clobbers.len { kill = s.call_clobbers[cf]; }
+            }
+            for d in c.defs..c.defs + c.defs_len {
+                let fx = s.ra_defs[d].fixed;
+                if fx >= 0 && fx < 16 { kill |= (1 as u32) << (fx as! u32); }
+            }
+            for r in 0..16 {
+                if ((kill >> (r as u32)) & 1) != 0 {
+                    ssa_fwd_set_reg(fwd, r, -1, false);
+                } else if fwd.slot[r] >= 0 && (fwd.slot[r] as i64) < s.ra_out_bytes {
+                    fwd.slot[r] = -1;
+                    fwd.zero[r] = false;
+                }
+            }
+            for d in c.defs..c.defs + c.defs_len {
+                let dx = s.ra_defs[d];
+                if dx.fixed >= 0 && dx.fixed < 16 && s.values[dx.value].ty == ST_INT {
+                    ssa_fwd_set_reg(fwd, dx.fixed, dx.value, s.values[dx.value].zero);
+                }
             }
         } else { ssa_fwd_clear(fwd); }
         // Results that arrive in certain places.
@@ -1775,14 +1839,29 @@ fn ssa_compile(s: Ssa&, a: X64Asm&, m: const wdec::Module&, body: i64, traps: X6
     if f < s.call_clobbers.len {
         var clob: u32 = s.ra_emit_vol;
         var xm: u16 = s.ra_emit_xmm;
-        for iv in s.ra_intervals {
+        for iv, idx in s.ra_intervals {
+            let val = s.values[iv.value];
+            if val.op == SO_PARAM && idx == s.ra_first[iv.value] && iv.reg == s.places[val.imm as! i64] {
+                continue;
+            }
             if iv.reg >= 0 && iv.reg < 16 { clob |= (1 as u32) << (iv.reg as! u32); }
             else if iv.reg >= LOC_XMM && iv.reg < LOC_XMM + SSA_XMM_COUNT { xm |= (1 as u16) << ((iv.reg - LOC_XMM) as! u32); }
         }
         for c in s.ra_code {
             if c.op == 0 { continue; }
-            clob |= c.clobber;
-            xm |= c.xmm;
+            if c.op == SO_CALL && s.values[c.value].scale == 0 {
+                let cf = s.values[c.value].imm as i64;
+                if s.labels[cf] >= 0 && cf < s.call_clobbers.len {
+                    clob |= s.call_clobbers[cf];
+                    xm |= s.call_xmm[cf];
+                } else {
+                    clob |= s.vol;
+                    xm = SSA_XMM_ALL;
+                }
+            } else {
+                clob |= c.clobber;
+                xm |= c.xmm;
+            }
             if c.op == SO_RET && c.tail >= 0 {
                 let tf = c.tail as i64;
                 if tf < s.call_clobbers.len {
@@ -1799,11 +1878,6 @@ fn ssa_compile(s: Ssa&, a: X64Asm&, m: const wdec::Module&, body: i64, traps: X6
                     if fx >= 0 && fx < 16 { clob |= (1 as u32) << (fx as! u32); }
                     else if fx >= LOC_XMM && fx < LOC_XMM + SSA_XMM_COUNT { xm |= (1 as u16) << ((fx - LOC_XMM) as! u32); }
                 }
-            }
-            for u in c.uses..c.uses + c.uses_len {
-                let fx = s.ra_uses[u].fixed;
-                if fx >= 0 && fx < 16 { clob |= (1 as u32) << (fx as! u32); }
-                else if fx >= LOC_XMM && fx < LOC_XMM + SSA_XMM_COUNT { xm |= (1 as u16) << ((fx - LOC_XMM) as! u32); }
             }
         }
         s.call_clobbers[f] = clob & s.vol;

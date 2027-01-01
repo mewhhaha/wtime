@@ -283,6 +283,8 @@ fn ssa_calls_last(s: Ssa&) {
     s.ra_part = -1;
     s.marks.clear();
     s.marks.resize(s.blocks.len, 0);
+    var own_call: bool[>..] = [];
+    own_call.resize(s.blocks.len, false);
     s.work.clear();
     for b in s.ra_layout {
         for i in s.blocks[b].lo..s.blocks[b].hi {
@@ -290,7 +292,12 @@ fn ssa_calls_last(s: Ssa&) {
             if !x.live { continue; }
             let op = x.op;
             if op == SO_CALL && x.scale == 0 && (x.imm as i64) == s.cas_func { continue; }
-            if op == SO_CALL || op == 0x40 || op == 0xFC0A || op == 0xFC0B { s.marks[b] = 1; s.work.push(b); break; }
+            if op == SO_CALL || op == 0x40 || op == 0xFC0A || op == 0xFC0B {
+                s.marks[b] = 1;
+                own_call[b] = true;
+                s.work.push(b);
+                break;
+            }
         }
     }
     if s.work.len == 0 {
@@ -335,12 +342,46 @@ fn ssa_calls_last(s: Ssa&) {
             }
         }
     }
+    // Match ssa_find_bare's clean shared SO_RET handling and deduplicate transition targets
+    // so wide switch tables jumping to one slow block don't inflate entries past SSA_MAX_ENTRIES.
+    var clean_ret: bool[>..] = [];
+    clean_ret.resize(s.blocks.len, false);
+    for b in s.ra_layout {
+        if s.marks[b] == 1 && !own_call[b] && s.blocks[b].term == SO_RET && s.blocks[b].phis < 0 && (s.blocks[b].hi - s.blocks[b].lo) <= 16 {
+            clean_ret[b] = true;
+        }
+    }
+    var seen_entry: bool[>..] = [];
+    seen_entry.resize(s.blocks.len, false);
     var returns = false;
     var entries: i64 = 0;
+    let bare_min = max(0.002, s.blocks[0].freq * 0.05);
     for b in s.ra_layout {
         if s.marks[b] != 0 { continue; }
         if s.blocks[b].term == SO_RET && !ssa_rare(s, b) { returns = true; }
-        for k in 0..ssa_succ_count(s, b) { if s.marks[ssa_succ(s, b, k)] != 0 { entries++; } }
+        for k in 0..ssa_succ_count(s, b) {
+            let raw_t = ssa_succ(s, b, k);
+            if s.marks[raw_t] == 0 { continue; }
+            var t = raw_t;
+            for _ in 0..16 {
+                if s.blocks[t].term != SO_JUMP || s.blocks[t].phis >= 0 || s.blocks[t].lo != s.blocks[t].hi { break; }
+                let nxt = s.blocks[t].s0;
+                if nxt == t { break; }
+                t = nxt;
+            }
+            if clean_ret[t] {
+                var ef = if raw_t != t { s.blocks[raw_t].freq } else { s.blocks[b].freq };
+                if raw_t == t && s.blocks[b].term == SO_BRANCH {
+                    let other = ssa_succ(s, b, 1 - k);
+                    if other >= 0 && other != t { ef = max(0.0, s.blocks[b].freq - s.blocks[other].freq); }
+                }
+                if !s.blocks[b].cold && ef >= bare_min { returns = true; }
+                if !seen_entry[t] { seen_entry[t] = true; entries += 1; }
+            } else if !seen_entry[raw_t] {
+                seen_entry[raw_t] = true;
+                entries += 1;
+            }
+        }
     }
     if !returns || entries > SSA_MAX_ENTRIES { return; }
     for b in s.ra_layout { if s.marks[b] == 0 { s.work.push(b); } }
