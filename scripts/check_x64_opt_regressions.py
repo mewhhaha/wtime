@@ -4895,6 +4895,8 @@ def check_pgo_fold_cmp_reuse_and_lea(aot: str, conf: str, tmp: Path) -> None:
     assert call_cdylib_i32(so, "lea_inner_const", 100) == (0, 391)
     if shutil.which("objdump"):
         dis = run(["objdump", "-d", str(so)]).stdout
+        # The first lines name the temporary directory, which can contain "set".
+        dis = dis[dis.index("Disassembly of section"):]
         guest = dis.split("<wtime_aot_abi_version>:")[0]
         # cmp $0x20 appears once each in cmp_reuse_imm and cmp_reuse_bare (flag reuse across fallthrough).
         assert guest.count("cmp    $0x20,") == 2, guest
