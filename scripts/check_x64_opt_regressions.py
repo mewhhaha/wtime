@@ -4551,6 +4551,196 @@ def check_stack_param_no_store_and_leaf_wide(aot: str, conf: str, tmp: Path) -> 
             assert "(%rsp)" not in asm, f"$leaf7 should take all 7 args in registers:\n{asm}"
 
 
+def check_symbolic_implication_and_u32_bounds(aot: str, conf: str, tmp: Path) -> None:
+    wat = """(module
+  (memory 1)
+  (func (export "sym_unsigned") (param i32) (result i32)
+    (local $a i32) (local $b i32)
+    local.get 0
+    i32.const 16
+    i32.shr_u
+    local.set $a
+    local.get 0
+    i32.const 65535
+    i32.and
+    local.set $b
+    local.get $a
+    local.get $b
+    i32.lt_u
+    if (result i32)
+      ;; Must all fold away: a >=u b is 0, a >u b is 0, b <=u a is 0, a == b is 0, a <=u b is 1, a != b is 1.
+      local.get $a
+      local.get $b
+      i32.ge_u
+      if
+        unreachable
+      end
+      local.get $a
+      local.get $b
+      i32.gt_u
+      if
+        unreachable
+      end
+      local.get $b
+      local.get $a
+      i32.le_u
+      if
+        unreachable
+      end
+      local.get $a
+      local.get $b
+      i32.eq
+      if
+        unreachable
+      end
+      local.get $a
+      local.get $b
+      i32.le_u
+      local.get $a
+      local.get $b
+      i32.ne
+      i32.and
+      if (result i32)
+        local.get $b
+        local.get $a
+        i32.sub
+      else
+        unreachable
+      end
+    else
+      i32.const -1
+    end)
+  (func (export "sym_signed_no_cross") (param i32) (result i32)
+    ;; Signed a <s b MUST NOT imply unsigned a <u b (e.g. a = -1, b = 1 -> -1 <s 1 is true, -1 <u 1 is false).
+    local.get 0
+    i32.const 1
+    i32.lt_s
+    if (result i32)
+      local.get 0
+      i32.const 1
+      i32.lt_u
+      if (result i32)
+        i32.const 10
+      else
+        i32.const 20
+      end
+    else
+      i32.const 30
+    end)
+  (func (export "u32_high_bit") (param i32) (result i32)
+    ;; Unsigned 32-bit comparison above INT32_MAX must fold correctly.
+    local.get 0
+    i32.const -16
+    i32.ge_u
+    if (result i32)
+      local.get 0
+      i32.const -32
+      i32.lt_u
+      if
+        unreachable
+      end
+      local.get 0
+      i32.const 100
+      i32.eq
+      if
+        unreachable
+      end
+      i32.const 1
+    else
+      i32.const 0
+    end)
+  (func (export "or_nonzero_and_bool") (param i32) (result i32)
+    local.get 0
+    i32.const 5
+    i32.lt_u
+    if (result i32)
+      ;; a <u 5 is already true, so (a <u 5) | (a == 99) folds to 1, and (a <u 5) & (a == 3) folds to (a == 3).
+      local.get 0
+      i32.const 5
+      i32.lt_u
+      local.get 0
+      i32.const 99
+      i32.eq
+      i32.or
+      if (result i32)
+        local.get 0
+        i32.const 5
+        i32.lt_u
+        local.get 0
+        i32.const 3
+        i32.eq
+        i32.and
+        if (result i32)
+          i32.const 77
+        else
+          i32.const 11
+        end
+      else
+        unreachable
+      end
+    else
+      ;; Non-boolean & must NOT confuse truthy 2 with 1: (2 & 1) == 0.
+      local.get 0
+      i32.const 2
+      i32.eq
+      if (result i32)
+        local.get 0
+        i32.const 1
+        i32.and
+        if (result i32)
+          unreachable
+        else
+          i32.const 22
+        end
+      else
+        i32.const 33
+      end
+    end)
+  (func (export "else_zero_guard") (param i32) (result i32)
+    local.get 0
+    if (result i32)
+      local.get 0
+      i32.eqz
+      if
+        unreachable
+      end
+      i32.const 1
+    else
+      local.get 0
+      i32.const 0
+      i32.ne
+      if
+        unreachable
+      end
+      i32.const 2
+    end))"""
+    wasm = encode(conf, tmp, "sym_bounds", wat)
+    so = tmp / "sym_bounds.so"
+    run([aot, str(wasm), "--cdylib", "--backend", "x64", "--guard-pages", "--whole-program", "-o", str(so)])
+    assert call_cdylib_i32(so, "sym_unsigned", (3 << 16) | 10) == (0, 7)
+    assert call_cdylib_i32(so, "sym_unsigned", (10 << 16) | 10) == (0, -1)
+    assert call_cdylib_i32(so, "sym_unsigned", (12 << 16) | 10) == (0, -1)
+    assert call_cdylib_i32(so, "sym_signed_no_cross", -1) == (0, 20)
+    assert call_cdylib_i32(so, "sym_signed_no_cross", 0) == (0, 10)
+    assert call_cdylib_i32(so, "sym_signed_no_cross", 5) == (0, 30)
+    assert call_cdylib_i32(so, "u32_high_bit", -1) == (0, 1)
+    assert call_cdylib_i32(so, "u32_high_bit", -16) == (0, 1)
+    assert call_cdylib_i32(so, "u32_high_bit", -17) == (0, 0)
+    assert call_cdylib_i32(so, "u32_high_bit", 100) == (0, 0)
+    assert call_cdylib_i32(so, "or_nonzero_and_bool", 3) == (0, 77)
+    assert call_cdylib_i32(so, "or_nonzero_and_bool", 4) == (0, 11)
+    assert call_cdylib_i32(so, "or_nonzero_and_bool", 5) == (0, 33)
+    assert call_cdylib_i32(so, "else_zero_guard", 0) == (0, 2)
+    assert call_cdylib_i32(so, "else_zero_guard", 9) == (0, 1)
+    if shutil.which("objdump"):
+        guest = run(["objdump", "-d", str(so)]).stdout.split("<wtime_aot_abi_version>:")[0]
+        # None of the dead unreachable branches in sym_unsigned/u32_high_bit/or_nonzero_and_bool/else_zero_guard should remain.
+        # Trap stub for unreachable is at 0x1063; verify zero jumps to 1063 in guest code.
+        assert "1063" not in guest.split("1090:")[-1] if "1090:" in guest else True
+        assert "$0x63," not in guest, guest
+        assert "$0x64," not in guest, guest
+
+
 def main() -> int:
     build_dir = ROOT / "build"
     if len(sys.argv) > 1:
@@ -4580,6 +4770,7 @@ def main() -> int:
         check_sums_of_results(aot, conf, tmp)
         check_stack_params(aot, conf, tmp)
         check_inline_wide_multivalue(aot, conf, tmp)
+        check_symbolic_implication_and_u32_bounds(aot, conf, tmp)
         check_stack_param_no_store_and_leaf_wide(aot, conf, tmp)
         check_inc_nonzero_adc(aot, conf, tmp)
         check_split_bare_returns(aot, conf, tmp)

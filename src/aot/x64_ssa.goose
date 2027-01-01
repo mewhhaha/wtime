@@ -2510,6 +2510,34 @@ fn ssa_merge_loads(s: Ssa&, b: i64) {
     }
 }
 
+// What integer comparison target_k must be when known_k holds on the same (a, b) at the same width.
+fn ssa_implied_pair(known_k: u16, target_k: u16) -> i64 {
+    if known_k == target_k { return 1; }
+    if known_k == 0 { return if target_k == 6 || target_k == 7 || target_k == 8 || target_k == 9 { 1 } else { 0 }; }
+    if known_k == 1 { return if target_k == 0 { 0 } else { -1 }; }
+    if known_k == 2 {
+        if target_k == 1 || target_k == 6 { return 1; }
+        return if target_k == 0 || target_k == 4 || target_k == 8 { 0 } else { -1 };
+    }
+    if known_k == 3 {
+        if target_k == 1 || target_k == 7 { return 1; }
+        return if target_k == 0 || target_k == 5 || target_k == 9 { 0 } else { -1 };
+    }
+    if known_k == 4 {
+        if target_k == 1 || target_k == 8 { return 1; }
+        return if target_k == 0 || target_k == 2 || target_k == 6 { 0 } else { -1 };
+    }
+    if known_k == 5 {
+        if target_k == 1 || target_k == 9 { return 1; }
+        return if target_k == 0 || target_k == 3 || target_k == 7 { 0 } else { -1 };
+    }
+    if known_k == 6 { return if target_k == 4 { 0 } else { -1 }; }
+    if known_k == 7 { return if target_k == 5 { 0 } else { -1 }; }
+    if known_k == 8 { return if target_k == 2 { 0 } else { -1 }; }
+    if known_k == 9 { return if target_k == 3 { 0 } else { -1 }; }
+    return -1;
+}
+
 // What a condition is, if another one is known to be zero or not: 0, 1, or -1 if that does not tell.
 recursive fn ssa_implied(s: Ssa&, whole: i64, zero: bool, c: i64) -> i64 {
     if whole == c { return if zero { 0 } else { 1 }; }
@@ -2518,7 +2546,19 @@ recursive fn ssa_implied(s: Ssa&, whole: i64, zero: bool, c: i64) -> i64 {
     let w = s.values[whole];
     let x = s.values[c];
     // Comparisons of floating-point numbers have no opposite.
-    if w.a == x.a && w.b == x.b && w.b >= 0 && w.op >= 0x46 && w.op <= 0x5A && x.op >= 0x46 && x.op <= 0x5A && w.op == ssa_opposite(x.op) { return if zero { 1 } else { 0 }; }
+    let w_cmp = w.op >= 0x46 && w.op <= 0x4F || w.op >= 0x51 && w.op <= 0x5A;
+    let x_cmp = x.op >= 0x46 && x.op <= 0x4F || x.op >= 0x51 && x.op <= 0x5A;
+    if w_cmp && x_cmp && (w.op < 0x51) == (x.op < 0x51) && w.b >= 0 {
+        let base: u16 = if x.op < 0x51 { 0x46 } else { 0x51 };
+        let known_op = if zero { ssa_opposite(w.op) } else { w.op };
+        if w.a == x.a && w.b == x.b {
+            let r = ssa_implied_pair(known_op - base, x.op - base);
+            if r >= 0 { return r; }
+        } else if w.a == x.b && w.b == x.a {
+            let r = ssa_implied_pair(ssa_mirror(known_op) - base, x.op - base);
+            if r >= 0 { return r; }
+        }
+    }
     if w.op == (if zero { 0x72 } else { 0x71 }) {
         let r = ssa_implied(s, w.a, zero, c);
         return if r >= 0 { r } else { ssa_implied(s, w.b, zero, c) };
@@ -2528,8 +2568,8 @@ recursive fn ssa_implied(s: Ssa&, whole: i64, zero: bool, c: i64) -> i64 {
 
 // Whether only one side of a branch, or one or more cases of a jump table, lead to a block.
 fn ssa_gated(s: const Ssa&, b: i64) -> bool {
-    if s.blocks[b].preds != 1 { return false; }
-    let p = s.blocks[b].idom;
+    let p = s.blocks[b].only;
+    if p < 0 { return false; }
     return s.blocks[p].term == SO_TABLE || s.blocks[p].term == SO_BRANCH && s.blocks[p].s0 != s.blocks[p].s1;
 }
 
@@ -2555,6 +2595,7 @@ fn ssa_settled(s: const Ssa&, p: i64, at: i64, x: i64, w32: bool) -> bool, u64 {
         return true, n & 0xFFFFFFFF;
     }
     if s.blocks[p].s0 == s.blocks[p].s1 { return false, 0; }
+    if w32 && c == x && s.blocks[p].s1 == at { return true, 0; }
     let equal: u16 = if w32 { 0x46 } else { 0x51 };
     if v.a == x && v.op == (if s.blocks[p].s0 == at { equal } else { equal + 1 }) && ssa_is_const(s, v.b) { return true, s.values[v.b].imm; }
     return false, 0;
@@ -2629,7 +2670,7 @@ fn ssa_recall_bits(s: Ssa&, b: i64, c: i64) -> i64 {
     for _ in 0..SSA_GATES {
         at = s.blocks[at].gate;
         if at == 0 { break; }
-        let p = s.blocks[at].idom;
+        let p = s.blocks[at].only;
         if s.blocks[p].term == SO_BRANCH {
             let holds = s.blocks[p].s0 == at;
             var gc = s.blocks[p].cond;
@@ -2694,7 +2735,7 @@ recursive fn ssa_recall(s: Ssa&, b: i64, c: i64) -> i64 {
     for _ in 0..SSA_GATES {
         at = s.blocks[at].gate;
         if at == 0 { break; }
-        let p = s.blocks[at].idom;
+        let p = s.blocks[at].only;
         let settled, n = ssa_settled(s, p, at, if compares { x.a } else { c }, !compares || x.op < 0x51);
         if settled {
             if !compares { return ssa_const(s, if n & 0xFFFFFFFF != 0 { 1 } else { 0 }); }
@@ -2709,12 +2750,22 @@ recursive fn ssa_recall(s: Ssa&, b: i64, c: i64) -> i64 {
     }
     let bit_res = ssa_recall_bits(s, b, c);
     if bit_res != c { return bit_res; }
+    if x.op == 0x71 && ssa_compares(s.values[x.a].op) && ssa_compares(s.values[x.b].op) {
+        let p = ssa_recall(s, b, x.a);
+        let q = ssa_recall(s, b, x.b);
+        if ssa_is_const(s, p) && s.values[p].imm == 0 || ssa_is_const(s, q) && s.values[q].imm == 0 { return ssa_const(s, 0); }
+        if ssa_is_const(s, p) && s.values[p].imm != 0 { return q; }
+        if ssa_is_const(s, q) && s.values[q].imm != 0 { return p; }
+        if p != x.a || q != x.b { return ssa_binary(s, 0x71, p, q); }
+        return c;
+    }
     if x.op != 0x72 {
         s.steps -= 20;
         return if s.steps < 0 { c } else { ssa_decide_compare(s, b, c) };
     }
     let p = ssa_recall(s, b, x.a);
     let q = ssa_recall(s, b, x.b);
+    if ssa_is_const(s, p) && s.values[p].imm != 0 || ssa_is_const(s, q) && s.values[q].imm != 0 { return ssa_const(s, 1); }
     if ssa_is_const(s, p) && s.values[p].imm == 0 { return q; }
     if ssa_is_const(s, q) && s.values[q].imm == 0 { return p; }
     if p != x.a || q != x.b { return ssa_binary(s, 0x72, p, q); }
@@ -2761,7 +2812,10 @@ fn ssa_fill(s: Ssa&, m: const wdec::Module&, params: i64) {
         let reached = b == 0 || ways > 0;
         s.blocks[b].reached = reached;
         // The blocks above are done, so their branches stay as they are.
-        if b != 0 { s.blocks[b].gate = if ssa_gated(s, b) { b } else { s.blocks[s.blocks[b].idom].gate }; }
+        if b != 0 {
+            let dom = if s.blocks[b].only >= 0 { s.blocks[b].only } else { s.blocks[b].idom };
+            s.blocks[b].gate = if ssa_gated(s, b) { b } else { s.blocks[dom].gate };
+        }
         s.blocks[b].lo = s.list.len;
         s.blocks[b].hi = s.list.len;
         if !reached { continue; }

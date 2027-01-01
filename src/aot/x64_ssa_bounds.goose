@@ -61,7 +61,7 @@ fn ssa_guards(s: Ssa&, b: i64, v: i64, known: SsaBounds) -> SsaBounds {
     var at = s.blocks[b].gate;
     while at != 0 && s.tries > 0 {
         s.tries -= 1;
-        let p = s.blocks[at].idom;
+        let p = s.blocks[at].only;
         if s.blocks[p].term == SO_BRANCH {
             let holds = s.blocks[p].s0 == at;
             var c = s.blocks[p].cond;
@@ -79,6 +79,11 @@ fn ssa_guards(s: Ssa&, b: i64, v: i64, known: SsaBounds) -> SsaBounds {
 }
 
 inline fn ssa_guard(s: const Ssa&, c: i64, holds: bool, v: i64, x: SsaBounds) -> SsaBounds {
+    if c == v && x.lo >= 0 && x.hi <= 0xFFFFFFFF {
+        if !holds { return SsaBounds { lo: 0, hi: 0 }; }
+        if x.lo == 0 && x.hi >= 1 { return SsaBounds { lo: 1, hi: x.hi }; }
+        return x;
+    }
     let w = s.values[c];
     if w.a != v as! i32 || w.op < 0x46 || w.op > 0x5A || w.op == 0x50 || !ssa_is_const(s, w.b) { return x; }
     return ssa_narrow(x, w.op, holds, s.values[w.b].imm);
@@ -167,7 +172,10 @@ fn ssa_decide_compare(s: Ssa&, b: i64, c: i64) -> i64 {
     s.tries = SSA_BOUND_STEPS;
     let y = ssa_known(s, b, x.a, 4);
     if !ssa_bounded(y) && y.lo < 0 { return c; }
-    if x.op < 0x51 && (y.lo < 0 || y.hi > 0x7FFFFFFF) { return c; }
+    let w32 = x.op < 0x51;
+    let k = x.op - (if w32 { 0x46 } else { 0x51 });
+    let signed32 = w32 && (k == 2 || k == 4 || k == 6 || k == 8);
+    if w32 && (y.lo < 0 || y.hi > (if signed32 { 0x7FFFFFFF } else { 0xFFFFFFFF })) { return c; }
     // What the comparison would add if it held, or if it did not.
     let n = s.values[x.b].imm;
     if ssa_excludes(y, x.op, true, n) { return ssa_const(s, 0); }
@@ -179,7 +187,7 @@ fn ssa_decide_compare(s: Ssa&, b: i64, c: i64) -> i64 {
 fn ssa_excludes(x: SsaBounds, op: u16, holds: bool, n: u64) -> bool {
     let w32 = op < 0x51;
     let k = (if holds { op } else { ssa_opposite(op) }) - (if w32 { 0x46 } else { 0x51 });
-    let c = ssa_signed(w32, n);
+    let c = if w32 && !(k == 2 || k == 4 || k == 6 || k == 8) { (n & 0xFFFFFFFF) as! i64 } else { ssa_signed(w32, n) };
     if k == 0 { return c < x.lo || c > x.hi; }
     if k == 1 { return x.lo == x.hi && x.lo == c; }
     if k == 2 { return x.lo >= c && x.lo != SSA_LOWEST; }
