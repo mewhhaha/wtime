@@ -126,7 +126,7 @@ static uint8_t invoke(Ctx *ctx, Fn run, V *args) {
     uint64_t prev = ctx->host_fp;
     ctx->host_fp = fp_get();
     ++ctx->depth;
-    fp_set(GUEST_MODE);
+    if (fp_guest(ctx->host_fp) != ctx->host_fp) fp_set(fp_guest(ctx->host_fp));
     Fn volatile callee = run;
 #ifdef WT_GUARD_ACTIVE
     WtGuardFrame prev_g = wt_guard_tls;
@@ -147,7 +147,7 @@ static uint8_t invoke(Ctx *ctx, Fn run, V *args) {
 #else
     uint8_t code = callee(ctx,args);
 #endif
-    fp_set(ctx->host_fp);
+    fp_use(ctx->host_fp);
     --ctx->depth;
     ctx->host_fp = prev;
     return code;
@@ -166,7 +166,7 @@ uint8_t host_call(Ctx *ctx, uint32_t i, uint64_t token, uint64_t arg, V *out, in
     if (!ctx->callback || (parallel && writable(ctx))) return 19;
     Active ac = {ctx,ctx->mem[0].base};
     uint64_t value=0;
-    fp_set(ctx->host_fp);
+    fp_use(ctx->host_fp);
 #ifdef WT_GUARD_ACTIVE
     sig_atomic_t prev_ga = wt_guard_tls.active;
     wt_guard_tls.active = 0;
@@ -177,7 +177,7 @@ uint8_t host_call(Ctx *ctx, uint32_t i, uint64_t token, uint64_t arg, V *out, in
     __asm__ __volatile__("" ::: "memory");
     wt_guard_tls.active = prev_ga;
 #endif
-    fp_set(GUEST_MODE);
+    fp_use(fp_guest(ctx->host_fp));
     if (rc) return 19;
     if (out) out->u = narrow ? (uint32_t)value : value;
     return 0;

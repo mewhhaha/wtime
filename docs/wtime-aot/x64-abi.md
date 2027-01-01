@@ -333,11 +333,13 @@ All three cdylib backends (`x64`, `aarch64`, `c`) expose the 18 core Library Pro
   `wtime_aot_active_get_global`. Synchronous callback reentry is capped at
   `MAX_ACTIVE_REENTRY_DEPTH = 16` on `--backend x64` (`TRAP_CALL_STACK = 8`).
 - **MXCSR isolation**: both x86-64 cdylib backends (`x64`, `c`) save host MXCSR on entry, execute Wasm
-  under canonical `0x1f80` (subnormals preserved, round-to-nearest-even), restore
-  host MXCSR around `host_fn` callbacks, and restore host MXCSR on normal or
-  trapping return. For fully decoded x64 libraries without function imports,
-  the compiler can omit the save and restore when all bodies use only integer
-  operations that leave the host floating-point environment untouched.
+  under canonical `0x1f80` (subnormals preserved, round-to-nearest-even) with the
+  host's exception flags, restore host MXCSR around `host_fn` callbacks, and restore
+  host MXCSR on normal or trapping return. Wasm can't observe the flags. Writing
+  MXCSR can stall the processor, so calls only write it where it differs. For fully
+  decoded x64 libraries without function imports, the compiler can omit the save and
+  restore when all bodies use only integer operations that leave the host
+  floating-point environment untouched.
 - **No cross-frame unwinding**: panics, C++ exceptions, and `longjmp` must never
   unwind across generated frames.
 
