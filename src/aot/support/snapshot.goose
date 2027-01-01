@@ -792,8 +792,28 @@ export fn wt_lanes_fill(ptr: i64, count: i64, size: i64) -> i32 {
             if mode == 1 {
                 let _ = sys_madvise(page, 1, 23);
             } else if mode == 2 {
+                let run_start = page;
+                var run_end = page + HUGE_PAGE;
                 let _ = sys_madvise(page, 1, 22);
-                if sys_madvise(page, HUGE_PAGE, 25) != 0 { failed = true; }
+                var run_pages: i64 = 1;
+                while run_pages < 16 && run_end + HUGE_PAGE <= end && !is_warm(run_end) {
+                    let _ = sys_madvise(run_end, 1, 22);
+                    run_end += HUGE_PAGE;
+                    run_pages += 1;
+                }
+                if sys_madvise(run_start, run_end - run_start, 25) != 0 {
+                    if run_pages > 1 {
+                        var p = run_start;
+                        while p < run_end {
+                            if sys_madvise(p, HUGE_PAGE, 25) != 0 { failed = true; }
+                            p += HUGE_PAGE;
+                        }
+                    } else {
+                        failed = true;
+                    }
+                }
+                page = run_end;
+                continue;
             } else {
                 let _ = sys_madvise(page, 1, 23);
                 if is_warm(page) {

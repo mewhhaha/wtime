@@ -1990,6 +1990,7 @@ fn ssa_take(s: Ssa&, i: i64, lost: const i64[32]&, base: i64) {
     let h = s.blocks[ssa_block_at(s, start)].header;
     var next: i64[32] = [0; 32];
     var in_h: bool[32] = [false; 32];
+    var cold_next: bool[32] = [false; 32];
     for r in base..base + 16 {
         let allowed = if base == 0 { (s.vol | s.pres) >> (r as u32) & 1 != 0 } else { r < base + SSA_XMM_COUNT };
         if allowed { next[r] = SSA_FAR; }
@@ -2012,6 +2013,9 @@ fn ssa_take(s: Ssa&, i: i64, lost: const i64[32]&, base: i64) {
         if next[r] == 0 || ssa_meet(s, i, x) == SSA_FAR { continue; }
         next[r] = min(next[r], ssa_next_point(s, x, from, USE_ANY));
     }
+    for r in base..base + 16 {
+        if next[r] > 0 && next[r] < SSA_FAR && ssa_rare(s, ssa_block_at(s, next[r])) { cold_next[r] = true; }
+    }
     var best: i64 = -1;
     for r in base..base + 16 {
         if next[r] <= 0 || ssa_legal(s, lost[r]) <= start { continue; }
@@ -2019,6 +2023,12 @@ fn ssa_take(s: Ssa&, i: i64, lost: const i64[32]&, base: i64) {
         if h >= 0 && in_h[r] != in_h[best] {
             // Prefer evicting a value not used inside loop h over one used on every iteration of h.
             if !in_h[r] && min(next[r], lost[r]) > start + CHEAP_NEAR { best = r; }
+            continue;
+        }
+        let cr = cold_next[r] && min(next[r], lost[r]) > start + CHEAP_NEAR;
+        let cb = cold_next[best] && min(next[best], lost[best]) > start + CHEAP_NEAR;
+        if cr != cb {
+            if cr { best = r; }
             continue;
         }
         if min(next[r], lost[r]) > min(next[best], lost[best]) { best = r; }
@@ -2044,6 +2054,12 @@ fn ssa_take(s: Ssa&, i: i64, lost: const i64[32]&, base: i64) {
     if h >= 0 && in_h[best] && need > start + 1 && s.ra_active[best] >= 0 &&
         s.blocks[ssa_block_at(s, start)].freq < s.blocks[h].freq * 0.5 &&
         ssa_weight(s, i) < ssa_weight(s, s.ra_active[best]) {
+        ssa_spill(s, i);
+        return;
+    }
+    if h < 0 && need > start + 1 && s.ra_active[best] >= 0 && !cold_next[best] &&
+        s.blocks[ssa_block_at(s, start)].freq < s.blocks[0].freq * 0.25 &&
+        ssa_weight(s, i) * 2.0 < ssa_weight(s, s.ra_active[best]) {
         ssa_spill(s, i);
         return;
     }
