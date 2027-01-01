@@ -4,6 +4,18 @@ All notable changes to `wtime` are documented in this file.
 
 ## [Unreleased]
 
+### Changed
+
+- The optimizing compiler for x64 makes shorter code: parameters that arrive on
+  the stack stay in registers through loops, more functions return early without
+  a stack frame, conditions that an earlier branch has decided are left out, and
+  comparisons share their flags. With block counts, programs run 1.4% fewer
+  instructions on average.
+- x64 libraries keep the memory of `wtime_aot_call_pure_worker` for the next
+  call instead of mapping and releasing it each time, and workers share function
+  tables that the module never changes. With `--spectre-mitigations` each call
+  still gets fresh memory.
+
 ## [0.18.61] - 2027-01-01
 
 ### Changed
