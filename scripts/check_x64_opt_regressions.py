@@ -5156,6 +5156,126 @@ def check_flags_of_joined_conditions(aot: str, conf: str, tmp: Path) -> None:
         assert run_library(so, (1, 3, 17, 64, 500)) == [760000, 1520000, 14585436, 43506040, 304507208], tag
 
 
+def check_hot_latch_spill_recovery(aot: str, conf: str, tmp: Path) -> None:
+    """Recover a GPR across a hot loop latch after cold eviction instead of spilling and reloading on every iteration."""
+    wat = """(module
+      (memory 2)
+      (func $find (export "find")
+        (param $tbl_hdr i32) (param $pool_hdr i32)
+        (param $k0 i32) (param $k1 i32) (param $k2 i32) (param $h i32)
+        (result i32)
+        (local $tbl i32) (local $cap i32) (local $plen i32) (local $k3 i32)
+        (local $mask i32) (local $idx i32) (local $entry i64)
+        (local $off i32) (local $end i32) (local $lo i32) (local $p i32)
+        (local.set $tbl (i32.load (local.get $tbl_hdr)))
+        (local.set $cap (i32.load offset=4 (local.get $tbl_hdr)))
+        (local.set $plen (i32.load offset=4 (local.get $pool_hdr)))
+        (local.set $k3 (i32.load offset=8 (local.get $pool_hdr)))
+        (local.set $mask (i32.sub (local.get $cap) (i32.const 1)))
+        (local.set $idx (i32.and (local.get $h) (local.get $mask)))
+        (block $ret0
+          (loop $probe
+            (br_if $ret0 (i32.ge_u (local.get $idx) (local.get $cap)))
+            (local.set $entry (i64.load (i32.add (local.get $tbl) (i32.shl (local.get $idx) (i32.const 3)))))
+            (br_if $ret0 (i64.eqz (local.get $entry)))
+            (block $next
+              (if (i32.eq (i32.wrap_i64 (i64.shr_u (local.get $entry) (i64.const 32))) (local.get $h))
+                (then
+                  (local.set $off (i32.wrap_i64 (local.get $entry)))
+                  (local.set $end (select (i32.add (local.get $off) (i32.const 6)) (local.get $plen)
+                    (i32.lt_u (i32.add (local.get $off) (i32.const 6)) (local.get $plen))))
+                  (local.set $lo (select (local.get $off) (local.get $end)
+                    (i32.lt_u (local.get $off) (local.get $end))))
+                  (if (i32.gt_u (local.get $lo) (local.get $end)) (then (unreachable)))
+                  (if (i32.gt_u (local.get $end) (local.get $plen)) (then (unreachable)))
+                  (br_if $next (i32.ne (i32.sub (local.get $end) (local.get $lo)) (i32.const 6)))
+                  (local.set $p (i32.add (i32.load (local.get $pool_hdr)) (i32.shl (local.get $lo) (i32.const 2))))
+                  (br_if $next (i32.ne (i32.load offset=4 (local.get $p)) (i32.const 4)))
+                  (br_if $next (i32.ne (i32.load offset=8 (local.get $p)) (local.get $k0)))
+                  (br_if $next (i32.ne (i32.load offset=12 (local.get $p)) (local.get $k1)))
+                  (br_if $next (i32.ne (i32.load offset=16 (local.get $p)) (local.get $k2)))
+                  (br_if $next (i32.ne (i32.load offset=20 (local.get $p)) (local.get $k3)))
+                  (return (local.get $off)))))
+            (local.set $idx (i32.and (i32.add (local.get $idx) (i32.const 1)) (local.get $mask)))
+            (br $probe)))
+        (i32.const 0))
+      (func (export "run") (param $mode i32) (result i32)
+        (local $j i32)
+        (i32.store (i32.const 64) (i32.const 256))
+        (i32.store (i32.const 68) (i32.const 64))
+        (i32.store (i32.const 80) (i32.const 1024))
+        (i32.store (i32.const 84) (i32.const 64))
+        (i32.store (i32.const 88) (i32.const 40))
+        ;; Slots 3..34: 32 hash mismatches (hot probe loop path)
+        (local.set $j (i32.const 3))
+        (loop $fl
+          (i64.store (i32.add (i32.const 256) (i32.shl (local.get $j) (i32.const 3)))
+            (i64.or (i64.shl (i64.const 99) (i64.const 32)) (i64.const 1)))
+          (local.set $j (i32.add (local.get $j) (i32.const 1)))
+          (br_if $fl (i32.lt_u (local.get $j) (i32.const 35))))
+        ;; off=6 (1048): tag mismatch; off=14: k0; off=22: k1; off=30: k2; off=38: k3; off=46: match
+        (i32.store (i32.const 1052) (i32.const 9)) (i32.store (i32.const 1056) (i32.const 10))
+        (i32.store (i32.const 1060) (i32.const 20)) (i32.store (i32.const 1064) (i32.const 30)) (i32.store (i32.const 1068) (i32.const 40))
+        (i32.store (i32.const 1084) (i32.const 4)) (i32.store (i32.const 1088) (i32.const 99))
+        (i32.store (i32.const 1092) (i32.const 20)) (i32.store (i32.const 1096) (i32.const 30)) (i32.store (i32.const 1100) (i32.const 40))
+        (i32.store (i32.const 1116) (i32.const 4)) (i32.store (i32.const 1120) (i32.const 10))
+        (i32.store (i32.const 1124) (i32.const 99)) (i32.store (i32.const 1128) (i32.const 30)) (i32.store (i32.const 1132) (i32.const 40))
+        (i32.store (i32.const 1148) (i32.const 4)) (i32.store (i32.const 1152) (i32.const 10))
+        (i32.store (i32.const 1156) (i32.const 20)) (i32.store (i32.const 1160) (i32.const 99)) (i32.store (i32.const 1164) (i32.const 40))
+        (i32.store (i32.const 1180) (i32.const 4)) (i32.store (i32.const 1184) (i32.const 10))
+        (i32.store (i32.const 1188) (i32.const 20)) (i32.store (i32.const 1192) (i32.const 30)) (i32.store (i32.const 1196) (i32.const 99))
+        (i32.store (i32.const 1212) (i32.const 4)) (i32.store (i32.const 1216) (i32.const 10))
+        (i32.store (i32.const 1220) (i32.const 20)) (i32.store (i32.const 1224) (i32.const 30)) (i32.store (i32.const 1228) (i32.const 40))
+        (if (i32.eqz (local.get $mode))
+          (then
+            ;; Training / fast case: 32 hash mismatches, 1 false positive (k2), 1 exact match.
+            (i64.store (i32.const 536) (i64.or (i64.shl (i64.const 3) (i64.const 32)) (i64.const 22)))
+            (i64.store (i32.const 544) (i64.or (i64.shl (i64.const 3) (i64.const 32)) (i64.const 46)))
+            (i64.store (i32.const 552) (i64.const 0))
+            (return (call $find (i32.const 64) (i32.const 80) (i32.const 10) (i32.const 20) (i32.const 30) (i32.const 3)))))
+        ;; Exhaustive cold-exit case: slots 35..40 exercise every mismatch branch (len, k0..k4), slot 41 matches.
+        (i64.store (i32.const 536) (i64.or (i64.shl (i64.const 3) (i64.const 32)) (i64.const 61)))
+        (i64.store (i32.const 544) (i64.or (i64.shl (i64.const 3) (i64.const 32)) (i64.const 6)))
+        (i64.store (i32.const 552) (i64.or (i64.shl (i64.const 3) (i64.const 32)) (i64.const 14)))
+        (i64.store (i32.const 560) (i64.or (i64.shl (i64.const 3) (i64.const 32)) (i64.const 22)))
+        (i64.store (i32.const 568) (i64.or (i64.shl (i64.const 3) (i64.const 32)) (i64.const 30)))
+        (i64.store (i32.const 576) (i64.or (i64.shl (i64.const 3) (i64.const 32)) (i64.const 38)))
+        (i64.store (i32.const 584) (i64.or (i64.shl (i64.const 3) (i64.const 32)) (i64.const 46)))
+        (i64.store (i32.const 592) (i64.const 0))
+        (if (result i32) (i32.eq (local.get $mode) (i32.const 1))
+          (then (call $find (i32.const 64) (i32.const 80) (i32.const 10) (i32.const 20) (i32.const 30) (i32.const 3)))
+          (else (call $find (i32.const 64) (i32.const 80) (i32.const 10) (i32.const 20) (i32.const 31) (i32.const 3))))))"""
+    wasm = encode(conf, tmp, "hot-latch-spill", wat)
+    counts = tmp / "hot-latch-spill.counts"
+    so_prof = tmp / "hot-latch-spill-prof.so"
+    run([aot, str(wasm), "--backend", "x64", "--cdylib", "--guard-pages", "--whole-program", "--count-blocks", str(counts), "-o", str(so_prof)])
+    assert run_library(so_prof, (0,)) == [46], "prof"
+    for tag, flags in (("pgo", ["--guard-pages", "--whole-program", "--block-counts", str(counts)]), ("plain", ["--guard-pages"])):
+        so = tmp / f"hot-latch-spill-{tag}.so"
+        run([aot, str(wasm), "--backend", "x64", "--cdylib", *flags, "--function-map", "-o", str(so)])
+        assert run_library(so, (0, 1, 2)) == [46, 46, 0], tag
+        if tag == "pgo" and shutil.which("objdump"):
+            mp = sorted((int(p[0], 16), int(p[1])) for line in Path(f"{so}.map").read_text().splitlines() for p in [line.split()] if len(p) == 2)
+            by_fi = {fi: (off, mp[i + 1][0] if i + 1 < len(mp) else off + 0x200) for i, (off, fi) in enumerate(mp)}
+            s, e = by_fi[0]
+            asm = run(["objdump", "-d", f"--start-address={hex(s)}", f"--stop-address={hex(e)}", str(so)]).stdout
+            lines = asm.splitlines()
+            # Follow the hot hash-mismatch path from `shr $0x20; cmp; je/jne` through the loop latch
+            # back to the probe load (`lea ...8)`): no spill/reload of `(%rsp)` should occur on it.
+            shr_idx = next(i for i, l in enumerate(lines) if "\tshr " in l and "$0x20" in l)
+            br_idx = shr_idx + 2
+            br = lines[br_idx]
+            if "\tjne " in br:
+                tgt = br.split("\tjne ")[1].strip().split()[0]
+                t_idx = next(i for i, l in enumerate(lines) if l.lstrip().startswith(f"{tgt}:"))
+                end_idx = next(i for i in range(t_idx, len(lines)) if "\tlea " in lines[i] or "\tjb " in lines[i] or "\tjmp " in lines[i])
+                hot_path = lines[t_idx:end_idx + 1]
+            else:
+                assert "\tje " in br, br
+                end_idx = next(i for i in range(br_idx + 1, len(lines)) if "\tjb " in lines[i] or "\tjmp " in lines[i])
+                hot_path = lines[br_idx + 1:end_idx + 1]
+            spills = [l for l in hot_path if "(%rsp)" in l and "\tmov " in l]
+            assert not spills, "expected zero spill/reload moves in hot probe latch:\n" + "\n".join(hot_path)
 def check_spill_into_operand(aot: str, conf: str, tmp: Path) -> None:
     """An unsigned conversion needs scratch registers. A value that gives one up must not move to the XMM register that
     the conversion still reads."""
@@ -5263,6 +5383,7 @@ def main() -> int:
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
         check_phi_swap_fwd(aot, conf, cli, tmp)
+        check_hot_latch_spill_recovery(aot, conf, tmp)
         check_pr4_moves_flags_writes(aot, conf, tmp)
         check_r22_audit_regressions(aot, conf, cli, wgoose, tmp)
         check_dead_try_table(aot, conf, tmp)
