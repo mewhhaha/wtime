@@ -215,7 +215,7 @@ static int32_t callback(void *user, void *active, uint32_t index, uint64_t token
     // Flags the guest raised before the call don't show, and a mode that the
     // callback leaves behind doesn't reach the guest.
     *out = _mm_getcsr() == host;
-    _mm_setcsr(0x7fff);
+    _mm_setcsr(0x5fff);
     return 0;
 }
 
@@ -228,7 +228,7 @@ int main(int argc, char **argv) {
     // Clear flags, one of them, all, other rounding, subnormals off, and unmasked.
     const unsigned modes[] = {0x1f80, 0x1fa0, 0x1fbf, 0x5f80, 0x7fbf, 0x9fc0, 0x9fe0, 0x0000, 0x003f};
     const struct { const char *name; uint32_t want; int trap; } cases[] = {
-        {"round", 0x3f800000, 0}, {"small", 0x00400000, 0}, {"zero", 0x7f800000, 0}, {"calm", 7, 0},
+        {"round", 0x3f800000, 0}, {"small", 0x00400000, 0}, {"tiny", 0x00c00000, 0}, {"zero", 0x7f800000, 0}, {"calm", 7, 0},
         {"bad", 0, 1}, {"round", 0x3f800000, 0}, {"back", 0x3f800001, 0}, {"round", 0x3f800000, 0},
     };
     for (size_t m = 0; m < sizeof modes / sizeof *modes; m++) {
@@ -263,11 +263,13 @@ def check_float_mode(args, root):
     add = "(i32.reinterpret_f32 (f32.add (f32.const 1) (local.get $x)))"
     wat, wasm = root / "mode.wat", root / "mode.wasm"
     wat.write_text(f"""(module (import "env" "host" (func $host (param i32) (result i32)))
-      (memory (export "memory") 1) (data (i32.const 0) "\\00\\00\\80\\33\\00\\00\\80\\00")
+      (memory (export "memory") 1) (data (i32.const 0) "\\00\\00\\80\\33\\00\\00\\80\\00\\00\\00\\00\\00\\00\\00\\40\\00")
       (func (export "round") (result i32) (local $x f32)
         (local.set $x (f32.load (i32.const 0))) {add})
       (func (export "small") (result i32)
         (i32.reinterpret_f32 (f32.mul (f32.load (i32.const 4)) (f32.const 0.5))))
+      (func (export "tiny") (result i32)
+        (i32.reinterpret_f32 (f32.mul (f32.load (i32.const 12)) (f32.const 3))))
       (func (export "zero") (result i32)
         (i32.reinterpret_f32 (f32.div (f32.const 1) (f32.load (i32.const 8)))))
       (func (export "calm") (result i32) (i32.const 7))

@@ -334,15 +334,15 @@ fn xl_enter(a: X64Asm&, result: u8, trap: u8, kind: u32) {
     x64_sub_ri(a,true,RSP,if a.native_gc { 56 } else { 40 });
     if !a.integer_library {
         a.code.append([0x0f,0xae,0x1c,0x24]); // stmxcsr [rsp]
-        // Wasm can't observe the exception flags, so the guest keeps the
-        // host's. Changing them would stall the processor on every call.
+        x64_mov_ri32(a,RAX,0x1f80);
+        x64_mov_mr(a,false,RSP,4,RAX);
+        // Clearing exception flags stalls the processor. Wasm can't observe
+        // them, so stay in the host's mode if it only differs in those.
         let same = x64_new_label(a);
         x64_mov_rm(a,false,RAX,RSP,0);
-        x64_alu_ri(a,false,4,RAX,0x3f); // and
-        x64_alu_ri(a,false,1,RAX,0x1f80); // or
-        x64_mov_mr(a,false,RSP,4,RAX);
-        x64_alu_rm(a,false,0x3b,RAX,RSP,0);
-        x64_jcc(a,CC_E,same);
+        x64_sub_ri(a,false,RAX,0x1f81);
+        x64_cmp_ri(a,false,RAX,0x3f);
+        x64_jcc(a,CC_B,same);
         a.code.append([0x0f,0xae,0x54,0x24,4]); // ldmxcsr [rsp+4]
         x64_bind(a,same);
     }
@@ -354,14 +354,7 @@ fn xl_enter(a: X64Asm&, result: u8, trap: u8, kind: u32) {
 
 fn xl_leave(a: X64Asm&) {
     if !a.integer_library {
-        // The guest or a callback may have raised flags the host had clear.
-        let same = x64_new_label(a);
-        a.code.append([0x0f,0xae,0x5c,0x24,4]); // stmxcsr [rsp+4]
-        x64_mov_rm(a,false,RCX,RSP,4);
-        x64_alu_rm(a,false,0x3b,RCX,RSP,0);
-        x64_jcc(a,CC_E,same);
         a.code.append([0x0f,0xae,0x14,0x24]); // ldmxcsr [rsp]
-        x64_bind(a,same);
     }
     x64_add_ri(a,true,RSP,if a.native_gc { 56 } else { 40 });
     x64_pop(a,R15); x64_pop(a,R14); x64_pop(a,R13); x64_pop(a,R12);

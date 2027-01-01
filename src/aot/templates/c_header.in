@@ -65,10 +65,9 @@ static inline void fp_set(uint64_t mode) { __asm__ volatile ("msr fpcr, %0" :: "
 #error "Unsupported floating point environment"
 #endif
 
-// Writing the mode can stall the processor, so write it only when it differs.
-static inline void fp_use(uint64_t mode) { if (fp_get() != mode) fp_set(mode); }
-// Wasm can't observe the exception flags, so the guest keeps the host's.
-static inline uint64_t fp_guest(uint64_t host) { return GUEST_MODE | (host & FP_FLAGS); }
+// Whether the host's mode only differs from the guest's in exception flags. Wasm
+// can't observe those, and clearing them stalls the processor.
+static inline int fp_fits(uint64_t host) { return host - GUEST_MODE - 1 < FP_FLAGS; }
 
 #ifdef WT_SPECTRE_MITIGATIONS
 #if defined(__x86_64__)
