@@ -1056,10 +1056,7 @@ fn ssa_emit_float(s: Ssa&, a: X64Asm&, v: i64, pos: i64, traps: X64Traps) -> boo
     if op == 0xFC05 || op == 0xFC07 { x64_fp_to_int(a, op - 0xFC00, true, -1, -1); return true; }
     if op == 0xB5 || op == 0xBA { x64_u64_to_fp(a, op == 0xBA); return true; }
     if op == 0xB2 || op == 0xB3 || op == 0xB4 || op == 0xB7 || op == 0xB8 || op == 0xB9 {
-        // cvtsi2sd keeps the upper part of its destination, so clear that first.
-        let d = ssa_result_xmm(s, v, pos);
-        x64_sse_op(a, 0, 0x57, d, d);
-        x64_cvtsi2fp(a, op != 0xB2 && op != 0xB7, op >= 0xB7, d, ssa_index(s, x.a, pos) as! u8);
+        x64_cvtsi2fp(a, op != 0xB2 && op != 0xB7, op >= 0xB7, ssa_result_xmm(s, v, pos), ssa_index(s, x.a, pos) as! u8);
         return true;
     }
     if op >= 0xFC00 && op <= 0xFC07 {

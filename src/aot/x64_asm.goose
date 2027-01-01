@@ -2397,7 +2397,10 @@ fn x64_ucomisd(a: X64Asm&, lhs: u8, rhs: u8) {
     x64_modrm_reg(a, lhs, rhs);
 }
 
+// The conversion keeps the upper part of its destination. Clear that first, or
+// it waits for whatever wrote the register last.
 fn x64_cvtsi2fp(a: X64Asm&, w64: bool, is_f64: bool, xmm_dst: u8, gpr_src: u8) {
+    x64_sse_op(a, 0, 0x57, xmm_dst, xmm_dst);
     a.code.push(if is_f64 { 0xF2 } else { 0xF3 });
     x64_rex(a, w64, xmm_dst, 0, gpr_src);
     a.code.push(0x0F); a.code.push(0x2A);
