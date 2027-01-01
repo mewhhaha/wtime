@@ -131,18 +131,19 @@ fn done(v: i64, r: i64) {
     if saved[v] != 0 && h < 32 { store_loc(SLOT + saved[v] - 1, h); }
 }
 
+var checked_at: i64 = 0; var checked: i64 = 0; // what the check before this instruction left in RAX
 fn guest(address: i64, offset: i64, scratch: i64) {
     if is_const(address) {
         let v = ins[address].imm + offset;
         if fits32(v) { m_at(R15, v); } else { mov_ri(scratch, v); m_idx(R15, scratch, 0, 0); }
         return;
     }
+    if checked_at == at && checked == address { m_idx(R15, RAX, 0, offset); return; }
     if where(address) == AGAIN {
         let more = ins[ins[address].b].imm + offset;
         if fits32(more) { m_idx(R15, reg_of(ins[address].a, scratch), 0, more); return; }
     }
-    let r = if fresh_at == at && where(address) == fresh_loc { fresh_reg } else { reg_of(address, scratch) };
-    m_idx(R15, r, 0, offset);
+    m_idx(R15, reg_of(address, scratch), 0, offset);
 }
 // The memory operand of a load or store.
 fn operand(v: i64, scratch: i64) {
@@ -319,6 +320,8 @@ fn land_ends(from: i64, to: i64) {
 // Jumps to a block if c is as it says, and to the end of a branch for block 0.
 recursive fn jump_if(c: i64, truth: bool, to: i64) {
     if where(c) != FOLDED || !splits(c) {
+        let o: i64 = ins[c].op;
+        if where(c) == FOLDED && (o == 0x5b || o == 0x5c || o == 0x61 || o == 0x62) { jump_equal(c, (o == 0x5b || o == 0x61) == truth, to); return; }
         let k = flags(c);
         let same = cmp_at == at;
         jcc(if truth { k } else { k ^ 1 }, to);
@@ -333,6 +336,18 @@ recursive fn jump_if(c: i64, truth: bool, to: i64) {
     let m = ends.len;
     jump_if(ins[c].b, truth, to);
     land_ends(n, m);
+}
+fn jump_out(k: i64, to: i64) { jcc(k, to); if to == 0 { jumps.pop(); ends.push(at as! u32); } }
+// Floats are also not equal where one of them is no number.
+fn jump_equal(c: i64, equal: bool, to: i64) {
+    let x = reg_of(ins[c].a, XTMP); let y = ins[c].b;
+    if is_const(y) { let z = reg_of(y, XTMP2); vrr(1, if ins[c].op >= 0x61 { 1 } else { 0 }, 0, 0x2e, x - 16, 0, z - 16); }
+    else { vex_rv(if ins[c].op >= 0x61 { 1 } else { 0 }, 0x2e, x, 16, y); }
+    if !equal { jump_out(NZ, to); jump_out(PAR, to); return; }
+    let n = ends.len;
+    jump_out(PAR, 0);
+    jump_out(Z, to);
+    land_ends(n, n + 1);
 }
 // Sets the flags and returns the condition that holds when the value is true.
 fn flags(c: i64) -> i64 {
@@ -612,6 +627,8 @@ fn emit_int(v: i64, op: i64) {
         // Loading into the result saves a move.
         y = a;
         if where(b) == FOLDED { operand(b, RCX); rm(w, 0x8b, d); } else { into(d, b); }
+    } else if k == 4 && where(b) == d && where(a) != d && !is_const(a) && d != RAX {
+        rr(w, 0xf7, 3, d); op_rv(w, 3, d, a); done(v, d); return;
     } else if reads(b, d) && !(where(b) == d && where(a) == d) {
         if k != 4 && where(b) == d { y = a; } else { r = RAX; into(RAX, a); }
     } else if k != 4 && is_reg(a) && is_reg(b) && where(a) != d && start[a] > start[b] {
@@ -1166,7 +1183,11 @@ fn emit_convert(v: i64, op: i64) {
 fn copies_here() {
     while next_copy < copies.len && copies[next_copy].at <= now {
         let c .= copies[next_copy];
-        if c.load && c.until >= c.at { load_loc(c.reg, SLOT - 1 + saved[c.value]); }
+        if c.load && c.until >= c.at {
+            let same = cmp_at == at;
+            load_loc(c.reg, SLOT - 1 + saved[c.value]);
+            if same { cmp_at = at; } // loads keep the flags
+        }
         copy_of[c.value] = next_copy as! u32;
         next_copy += 1;
     }
@@ -1209,7 +1230,7 @@ fn emit_value(v: i64) {
         let r = reg_of(ins[v].a, RAX);
         if ins[v].b != 0 { rr(1, 0x3b, r, reg_of(ins[v].b, RCX)); } else { at_limit(r); }
         e(0x870f, 2); oob.push(at as! u32); e(0, 4);
-        if r == RAX && where(ins[v].a) >= 32 { fresh_at = at; fresh_loc = where(ins[v].a); fresh_reg = RAX; }
+        if r == RAX { checked_at = at; checked = ins[v].a; }
     }
     else if op == CALL || op == CALLI { emit_call(v); }
     else if op == TGET || op == TSET {
@@ -1370,7 +1391,7 @@ fn stays(b: i64, e: i64) -> bool {
     return to == loops[l].header || to > b && to <= loops[l].last && (goes_back[to] || blocks[to].loop_id != l);
 }
 // Blocks that do nothing are for the rare case more often than not.
-fn short_way(e: i64) -> bool { let b .= blocks[edges[e].to]; return b.first == 0 && b.preds == 1 && b.term == JMP; }
+fn short_way(e: i64) -> bool { let b .= blocks[edges[e].to]; return b.first == 0 && b.term == JMP; }
 fn leaves(b: i64, e: i64) -> bool { return blocks[b].loop_id != 0 && !stays(b, e); }
 fn way(b: i64, e: i64, n: i64) {
     let to: i64 = edges[e].to;
@@ -1537,7 +1558,7 @@ fn emit_function() {
         early = bare[b] != 0;
         if early { frame = 0; pushes = 0; } else { frame = (out_words + all_slots()) * 8; pushes = popcount((used_regs & CALLEE_SAVED) as! u64) as i64; }
         block_at[b] = at as! u32; fresh_at = -1; zero_at = -1;
-        if blocks[b].preds != 1 { cmp_at = -1; }
+        if blocks[b].preds != 1 { cmp_at = -1; checked_at = -1; }
         let first: i64 = block_seq[b];
         // Blocks move, and the list of reloads is in the order of the code.
         if reloads.len > 0 { find_reload(block_pos[b]); }
