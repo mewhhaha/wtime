@@ -4,7 +4,26 @@ All notable changes to `wtime` are documented in this file.
 
 ## [Unreleased]
 
+## [0.18.61] - 2027-01-01
+
+### Changed
+
+- In x64 programs, arrays that goosew passes as one vector of start and length
+  stay in two ordinary registers, also through loops. Functions with a loop and
+  more than four vector parameters, or with more than two results, now get the
+  optimizing compiler in large programs too. goose-text's outlines of variable
+  TrueType fonts take about 7% less time.
+- On x64, exchanging the two bytes of a 16-bit number is one instruction, and
+  sign extension is part of the read.
+
+### Fixed
+
+- `wtime-aot` stopped with "array index out of bounds" on valid programs for x64
+  in which a vector variable is used that was never set.
+
 ## [0.18.60] - 2027-01-01
+
+Skip this version and use 0.18.61: its compiler crashes on some valid programs.
 
 ### Added
 
