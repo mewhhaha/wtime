@@ -4,6 +4,8 @@ All notable changes to `wtime` are documented in this file.
 
 ## [Unreleased]
 
+## [0.18.63] - 2027-01-01
+
 ### Changed
 
 - x64 conversions from integers to floats clear the register they write first.
