@@ -90,19 +90,19 @@ Other choices that keep it small:
 
 ## Numbers
 
-Against wtime-aot built from main at dfa6d7d (2026-12-31, newer than v0.18.59)
+Against wtime-aot built from main at fa47be8f (2027-01-01, newer than v0.18.59)
 on a cloud machine with 4 cores. onepass is compiled by itself.
 
 Compile time in ms, best of 6, and size of the program:
 
 | Program | Wasm | wtime, 1 job | onepass, 1 job | wtime, 4 jobs | onepass, 4 jobs | wtime size | onepass size |
 |---|--:|--:|--:|--:|--:|--:|--:|
-| sieve | 5 KB | 11.0 | 3.7 | 10.7 | 3.8 | 29 KB | 29 KB |
-| tour | 19 KB | 18.6 | 4.9 | 16.9 | 4.6 | 51 KB | 55 KB |
-| goose-crypto's benchmark | 108 KB | 53 | 13 | 26 | 6.8 | 283 KB | 144 KB |
-| goose-codecs' benchmark | 384 KB | 123 | 33 | 46 | 12 | 615 KB | 465 KB |
-| goosew | 6.9 MB | 932 | 472 | 297 | 176 | 10.7 MB | 9.2 MB |
-| scriptw | 14.1 MB | 1,000 | 956 | 451 | 313 | 21.6 MB | 21.2 MB |
+| sieve | 5 KB | 7.8 | 2.4 | 7.3 | 2.3 | 28 KB | 28 KB |
+| tour | 19 KB | 14 | 3.9 | 14 | 3.2 | 49 KB | 49 KB |
+| goose-crypto's benchmark | 108 KB | 47 | 12 | 23 | 5.3 | 275 KB | 139 KB |
+| goose-codecs' benchmark | 384 KB | 119 | 34 | 42 | 12 | 600 KB | 446 KB |
+| goosew | 7.0 MB | 825 | 580 | 298 | 172 | 10.5 MB | 8.9 MB |
+| scriptw | 14.1 MB | 1,248 | 1,165 | 462 | 330 | 21.1 MB | 20.7 MB |
 
 goose-surf's programs, with their host module and two processors (ms, the flags of
 its build script):
