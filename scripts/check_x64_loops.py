@@ -10,6 +10,13 @@ import tempfile
 from check_x64_sparse import DRIVER_C, run_driver, sec
 
 
+def disassemble(library, *options):
+    """Leave out objdump's first lines: they name the temporary directory,
+    whose random name can contain the letters that a check looks for."""
+    listing = subprocess.check_output(["objdump", "-d", *options, library], text=True)
+    return listing[listing.index("Disassembly of section"):]
+
+
 def variant(template, src, dst, start, divisor):
     # Also expose the final loop locals, and force wrapping in the reduction.
     wat = template.replace('(export "prepare")', '$prepare (export "prepare")')
@@ -80,7 +87,7 @@ def check_heap(args, root, driver):
             library = root / (name + ".so")
             subprocess.run([tool, wasm, "--backend", "x64", "--cdylib", *flags, "-o", library], check=True)
             if name == 'goose':
-                asm = subprocess.check_output(["objdump", "-d", library], text=True)
+                asm = disassemble(library)
                 assert ("0x4(%rbx,%rcx,8)" in asm) == (not extra), (order, base, extra)
             lines = run_driver(driver, library, commands)
             assert len(lines) == commands.count("\n")
@@ -183,7 +190,7 @@ def check_export_calls(args, root, driver):
           (func (export "bad") unreachable))''')
         subprocess.run(["wat2wasm", wat, "-o", wasm], check=True)
         subprocess.run([args.compiler, wasm, "--backend", "x64", "--cdylib", "-o", lib], check=True)
-        asm = subprocess.check_output(["objdump", "-d", lib], text=True)
+        asm = disassemble(lib)
         assert ("stmxcsr" in asm) == mixed and ("ldmxcsr" in asm) == mixed
         rows = run_driver(driver, lib, commands + "get 0\nbad 0\nget 0\n")
         for (name, value), row in zip(cases, rows[:-4], strict=True):
@@ -256,7 +263,7 @@ def check_post_scans(args, root, driver):
             library = root / f"scan-{cpu}.so"
             subprocess.run([args.compiler, wasm, "--backend", "x64", "--cdylib",
                             "--target-cpu", cpu, "-o", library], check=True)
-            asm = subprocess.check_output(["objdump", "-d", library], text=True)
+            asm = disassemble(library)
             if cpu != "native":
                 vector = eligible and cpu != "generic"
                 assert ("vpsadbw" in asm) == vector, (cpu, offsets, needles)
@@ -307,7 +314,7 @@ def check_loop_stride(args, root, driver):
 
     # Look between the cold-call guard and the loop bound. No local should
     # need reloading from the frame, regardless of which register holds it.
-    asm = subprocess.check_output(["objdump", "-d", library], text=True)
+    asm = disassemble(library)
     loop = asm.split("$0x2f,", 1)[1].split("$0xfde8,", 1)
     assert len(loop) == 2 and "call" in loop[0] and "(%rbp)" not in loop[0], loop[0]
     print("Single-use stride stayed in a register across the x64 loop")
@@ -591,7 +598,7 @@ def check_scalar_calls(args, root, driver):
         subprocess.run([tool, source, "--backend", "x64", "--cdylib", "--jobs", str(jobs),
                         "--target-cpu", cpu, "-o", library], check=True)
         if source is older:
-            asm = subprocess.check_output(["objdump", "-d", library], text=True)
+            asm = disassemble(library)
             # The masks occur only in the inlined select. Ordinary calls
             # use ucomis and cmov, so scalar fallback alone cannot pass.
             assert "cmpltss" in asm and "cmplesd" in asm, name
@@ -734,7 +741,7 @@ def check_constant_division(args, root, driver):
         assert len(rows) == len(cases)
         for case, row in zip(cases, rows):
             assert f"rc=0 tr=0 res={case[2]:08x}" in row, (jobs, case, row)
-        asm = subprocess.check_output(["objdump", "-d", library], text=True)
+        asm = disassemble(library)
         assert not re.search(r"\bdiv[lq]?\s", asm), jobs
         # The multiply by 79 must appear in both the leaf and its caller.
         assert source is wasm or len(re.findall(r"\bimull?\s+\$0x4f,", asm)) == 2, jobs
@@ -801,7 +808,7 @@ def check_copy_forwarding(args, root, driver):
                     continue
                 # Private memory needs prefix loads only for the two short
                 # tails and three invalidations. Shared memory always reloads.
-                asm = subprocess.check_output(["objdump", "-d", lib], text=True)
+                asm = disassemble(lib)
                 prefixes = re.findall(r"\bmovdqu\s+\(%r12,[^)]+\),%xmm", asm)
                 assert len(prefixes) == (len(cases) if shared else 5), (width, shared, mode, prefixes)
     print("Memory32, memory64 and shared copies matched overlaps, traps and intervening writes")
@@ -878,7 +885,7 @@ def check_float_fields(args, root, driver):
             else:
                 for left, right in zip(expected, rows):
                     assert left == right, (width, shared, mode, left, right)
-                asm = subprocess.check_output(["objdump", "-d", lib], text=True)
+                asm = disassemble(lib)
                 loads = re.findall(r"\bmovdqu\s+[^\n]*\(%r12,[^)]+\),%xmm[89]\b", asm)
                 writes = re.findall(r"\bmovdqu\s+%xmm[89],[^\n]*\(%r12,", asm)
                 assert bool(loads) == bool(writes) == (not shared), (width, shared, mode, loads, writes)
@@ -1004,7 +1011,7 @@ def check_leaf_frames(args, root, driver):
         if mode in ("serial", "parallel"):
             # Locate the checked helper by its mask. A fallback prologue
             # would hide a regression in the frameless path.
-            asm = subprocess.check_output(["objdump", "-d", "--no-show-raw-insn", lib], text=True)
+            asm = disassemble(lib, "--no-show-raw-insn")
             prefix, marker, suffix = asm.partition("$0xabc00000")
             entry = prefix.rsplit("ret", 1)[-1]
             assert marker and "%rsp" in entry and "%rbp" not in entry, mode
@@ -1172,7 +1179,7 @@ def check_axpy(args, root, driver):
         flags = [] if cpu == "bootstrap" else ["--target-cpu", cpu]
         subprocess.run([compiler, wasm, "--backend", "x64", "--cdylib", *flags,
                         "-o", library], check=True)
-        asm = subprocess.check_output(["objdump", "-d", library], text=True)
+        asm = disassemble(library)
         if cpu != "bootstrap":
             packed = [line for line in asm.splitlines() if "mulpd" in line]
             assert len(packed) == len(cases) and "addpd" in asm, (cpu, packed)
@@ -1230,7 +1237,7 @@ def check_escape(args, root, driver):
             if cpu == "bootstrap":
                 expected = run_driver(driver, lib, commands)
                 continue
-            asm = subprocess.check_output(["objdump", "-d", lib], text=True)
+            asm = disassemble(lib)
             assert "(bad)" not in asm, (index, cpu)
             vector = "vcvtdq2ps" in asm and ("vptest" in asm or "kortestw" in asm)
             if cpu == "x86-64-v4" and index < len(variants):
@@ -1294,7 +1301,7 @@ def check(args, root):
             cmd = [args.bootstrap] if cpu == "bootstrap" else [args.compiler, "--target-cpu", cpu]
             subprocess.run([cmd[0], wasm, "--backend", "x64", "--cdylib", *cmd[1:], "-o", library], check=True)
             if cpu != "bootstrap":
-                asm = subprocess.check_output(["objdump", "-d", library], text=True)
+                asm = disassemble(library)
                 if cpu == "native":
                     can_run_v3 = "vpsadbw" in asm
                 elif cpu == "generic":
