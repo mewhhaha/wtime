@@ -150,13 +150,15 @@ fn x64_emit_trap_exit(a: X64Asm&, exit_lbl: i64) -> i64 {
     x64_mov_ri32(a, RDI, 2);
     host_write(a);
     // A small function may use R15 for a local. Then it is not an address a little above the stack pointer,
-    // and the exit gets a context without a path for the timing report.
+    // and the exit gets a context without a path for the timing report and without children.
     let known = x64_new_label(a);
     x64_mov_rr(a, true, RAX, R15);
     x64_alu_rr(a, true, 0x29, RAX, RSP);
     x64_shift_imm(a, true, 5, RAX, 32);
     x64_jcc(a, CC_E, known);
     x64_xor_rr(a, false, RAX, RAX);
+    x64_push(a, RAX);
+    x64_lea_disp(a, RSP, RSP, TIMING_PATH + 8 - FORK_STATE);
     x64_push(a, RAX);
     x64_lea_disp(a, R15, RSP, -TIMING_PATH);
     x64_bind(a, known);
@@ -4176,7 +4178,8 @@ fn x64_init_memory(a: X64Asm&, m: const wdec::Module&, guards: bool, trap_lbl: i
 fn x64_huge_text(a: X64Asm&) {
     let page: u64 = 2097152;
     let start = ELF_BASE_VADDR;
-    let end = (ELF_CODE_VADDR + (a.code.len as u64)) & ~(page - 1);
+    var end = (ELF_CODE_VADDR + (a.code.len as u64)) & ~(page - 1);
+    if x64_hot_code > 0 { end = min(end, (ELF_CODE_VADDR + (x64_hot_code as u64) + page - 1) & ~(page - 1)); }
     if end <= start { return; }
     let len = end - start;
     let done = x64_new_label(a);
@@ -6060,7 +6063,9 @@ fn compile_x64_with_labels<Finish,Bind>(
     let worker_idx = x64_view_worker_index(m, cdylib, guards || a.platform_call >= 0, process_lib);
     let worker = if worker_idx >= 0 { func_lbls[worker_idx] } else { -1 };
     let thread = if worker_idx >= 0 { x64_new_label(a) } else { -1 };
-    let normal_exit = host_exit(a, !cdylib);
+    var forks = false;
+    for imp in m.imports { if wdec::mod_slice(m, imp.name_span) == "wt_fork" { forks = true; } }
+    let normal_exit = host_exit(a, !cdylib, forks);
     let exit_lbl = if thread >= 0 { view_thread_exit(a,normal_exit) } else { normal_exit };
     let landing = if library { x64_new_label(a) } else { -1 };
     let stack_trap = if library { xl_trap(a,landing,8) } else { -1 };

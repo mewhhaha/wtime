@@ -48,6 +48,7 @@ struct InlineCalleeInfo {
     total_locs: i64 = 0,
     block_bt: u64 = 0,
     entry: u8 = 0,      // the count of its first block, see x64_counts.goose
+    entered: i64 = 0,   // with all digits
     zero_mask: u64 = 0, // bit l set if declared local l (0..63) may be read before write
     has_loop: bool = false,
 }
@@ -210,6 +211,7 @@ fn inline_analyze_callee(m: const wdec::Module&, bi: i64, cdylib: bool = false, 
     info.zero_mask = zero_mask;
     info.has_loop = has_loop;
     info.entry = entry;
+    info.entered = count_entry(m, body.insns_start, end);
     return info;
 }
 
@@ -629,7 +631,7 @@ fn x64_inline_module(m: const wdec::Module&, out: wdec::Module&, cdylib: bool = 
                     for cip in callee.insns_start..cend {
                         var cins = out.insns[cip];
                         let cop = cins.opcode;
-                        if hot != 0 && count_takes(cop) { cins.aux = count_scaled(cins.aux, ci.entry, ins.aux); }
+                        if hot != 0 && count_takes(cop) { count_scale(cins, ci.entered, count_of(ins)); }
                         if cop == 0x02 || cop == 0x03 || cop == 0x04 {
                             cdepth += 1;
                             new_insns.push(cins);

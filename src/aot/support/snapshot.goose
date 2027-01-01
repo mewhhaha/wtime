@@ -35,6 +35,10 @@ extern fn sys_dup3(from: i64, to: i64, flags: i64) -> i64;
 extern fn sys_clone(flags: i64, stack: i64, parent: i64, child: i64, tls: i64) -> i64;
 extern fn sys_wait4(pid: i64, status: u8[8]&, flags: i64, usage: i64) -> i64;
 extern fn sys_prctl(option: i64, value: i64, c: i64, d: i64, e: i64) -> i64;
+extern fn sys_close_range(first: i64, last: i64, flags: i64) -> i64;
+extern fn view_futex(addr: i64, operation: i64, expected: i64, timeout: i64[2]&) -> i64;
+extern fn sys_getattr(pid: i64, attr: i64[6]&, size: i64, flags: i64) -> i64;
+extern fn sys_setattr(pid: i64, attr: i64[6]&, flags: i64) -> i64;
 
 // The image is appended to a copy of the running executable, page aligned:
 //   header: guest size, page count, globals size, small runs, large runs, 3 spare words
@@ -536,6 +540,8 @@ let MAX_LANES: i64 = 32;
 let HUGE_PAGE: i64 = 1 << 21;
 let LANES_FD: i64 = 100; // where the fork table has the descriptor of the shared memory
 let SHMEM_THP: i64 = 101; // 0 = unknown, 1 = native shmem THP (advise/always), 2 = needs MADV_COLLAPSE (never)
+let HELPED: i64 = 102; // the address of the helper's table
+let HELPER_PID: i64 = 103;
 
 fn region_word(region: i64, word: i64) -> i64 { return buffer_get(store_address(guest_region_meta()) + region * 32 + word * 8); }
 
@@ -610,13 +616,37 @@ fn detect_shmem_thp() -> i64 {
     return 0;
 }
 
+// Notes where the headers in static data are whose arrays have elements, until none is missing. Returns how many still are.
+fn find_headers(headers: i64, missing: i64, start: i64, end: i64) -> i64 {
+    let meta = guest_region_meta();
+    var left = missing;
+    var at = store_address(start);
+    while left > 0 {
+        at = find_word(at, store_address(end), meta, guest_region_count() * 32);
+        if at >= store_address(end) { break; }
+        let entry = buffer_get(at);
+        if (entry - meta) % 32 == 0 {
+            let region = (entry - meta) / 32;
+            let length = buffer_get(at - 8);
+            let used = region_word(region, 0) - region_word(region, 2);
+            if buffer_get(at - 16) == region_word(region, 2) && length > 0 && used >= length && used % length == 0 && used < lane_middle_for(used / length) &&
+                buffer_get(headers + region * 8) == 0 {
+                buffer_set(headers + region * 8, at - 16 - store_address(0));
+                left -= 1;
+            }
+        }
+        at += 8;
+    }
+    return left;
+}
+
 // Prepares lanes for children that are made later. Returns 0 if the program has
 // no regions of at least 256 MiB, had lanes before, or may not fork.
 export fn wt_lanes_open(count: i64) -> i32 {
     let meta = guest_region_meta();
     let regions = guest_region_count();
     if buffer_get(fork_state()) == 0 || meta < 0 || regions < 2 || count < 1 || count > MAX_LANES || lane_count() > 0 ||
-        8 + regions * (count + 2) * 8 > LANE_TABLE || regions > MAX_RUNS / 4 { return 0; }
+        64 + regions * (count + 2) * 8 > LANE_TABLE / 2 || regions > MAX_RUNS / 4 { return 0; }
     let entries = store_address(meta);
     let stride = region_stride();
     if stride < 1 << 28 { return 0; }
@@ -629,24 +659,16 @@ export fn wt_lanes_open(count: i64) -> i32 {
     // The header of an array has the region's start, the length and the region's entry.
     let headers = alloc_buffer(regions * 8);
     if headers <= 0 { return 0; }
+    // They lie at both ends of the static data, which can be megabytes, with unused memory after it. So look right
+    // after the table first and stop when each array that has elements is there.
+    var missing: i64 = 0;
+    for i in regions { if region_word(i, 0) > region_word(i, 2) { missing += 1; } }
     let first = region_word(0, 2);
     let end = if meta + regions * 32 + LANE_TABLE < first { meta + regions * 32 + LANE_TABLE } else { first };
-    var at = store_address(16);
-    while true {
-        at = find_word(at, store_address(end), meta, regions * 32);
-        if at >= store_address(end) { break; }
-        let entry = buffer_get(at);
-        if (entry - meta) % 32 == 0 {
-            let region = (entry - meta) / 32;
-            let length = buffer_get(at - 8);
-            let used = region_word(region, 0) - region_word(region, 2);
-            if buffer_get(at - 16) == region_word(region, 2) && length > 0 && used >= length && used % length == 0 && used < lane_middle_for(used / length) &&
-                buffer_get(headers + region * 8) == 0 {
-                buffer_set(headers + region * 8, at - 16 - store_address(0));
-            }
-        }
-        at += 8;
-    }
+    let near = if meta + regions * 32 + PAGE < end { meta + regions * 32 + PAGE } else { end };
+    missing = find_headers(headers, missing, meta, near);
+    missing = find_headers(headers, missing, 16, meta);
+    let _ = find_headers(headers, missing, near, end);
     let size = region_word(regions - 1, 2) + stride;
     let fd = lane_memory(size);
     if fd < 0 {
@@ -688,7 +710,113 @@ export fn wt_lanes_open(count: i64) -> i32 {
     let _ = free_buffer(headers, regions * 8);
     buffer_set(child_entry(LANES_FD), fd);
     buffer_set(child_entry(SHMEM_THP), detect_shmem_thp());
+    if shmem_thp_mode() == 2 {
+        let helped = alloc_buffer(regions * count * 8);
+        if helped > 0 {
+            buffer_set(child_entry(HELPED), helped);
+            start_helper();
+        }
+    }
     return 1;
+}
+
+// MADV_COLLAPSE has every processor empty its queues of pages and waits for that, so a process that makes its own huge
+// pages sleeps several times longer than the page takes, and the clearing of the page comes on top. A helper does both
+// for all lanes while the programs go on. It sleeps until a lane has filled a quarter of its last page. If it comes too
+// late, or there is none, the system uses small pages, or the processes make the pages themselves.
+//
+// It shares words in the second half of the lane table, which images leave out. They only matter for speed, so that
+// it does no harm if processes miss what others store there.
+let HELPER: i64 = LANE_TABLE / 2;
+let HELPER_RUNS: i64 = HELPER; // 1 while there is one
+let HELPER_SLEEPS: i64 = HELPER + 8;
+
+fn helper_word(at: i64) -> i64 { return lane_table() + at; }
+
+// How many pages a lane should have when it has so many bytes: always one more than it uses, and two from the first
+// quarter of a page on.
+fn pages_for(used: i64) -> i64 { return if used < 524288 { 0 } else { (used + HUGE_PAGE / 4 * 3) / HUGE_PAGE + 1 }; }
+
+fn has_helper() -> bool { return buffer_get(helper_word(HELPER_RUNS)) == 1; }
+
+fn wake_helper() {
+    if buffer_get(helper_word(HELPER_SLEEPS)) == 0 { return; }
+    buffer_set(helper_word(HELPER_SLEEPS), 0);
+    var none: i64[2] = [0; 2];
+    let _ = view_futex(helper_word(HELPER_SLEEPS), 1, 1, none); // FUTEX_WAKE
+}
+
+fn start_helper() {
+    if wt_processors() < 2 { return; }
+    let owner = sys_getpid();
+    buffer_set(helper_word(HELPER_RUNS), 1);
+    let pid = sys_clone(0, 0, 0, 0, 0);
+    if pid < 0 { buffer_set(helper_word(HELPER_RUNS), 0); }
+    if pid > 0 { buffer_set(child_entry(HELPER_PID), pid); }
+    if pid != 0 { return; }
+    // It ends with its owner, and holds no file or connection open.
+    let _ = sys_prctl(1, 9, 0, 0, 0);
+    if sys_getppid() != owner { let _ = sys_exit_group(0); }
+    let _ = sys_close_range(0, 0xffffffff, 0);
+    // It works for some microseconds at a time and then waits for the system. With a short slice, 0.1 ms, it starts at
+    // once if all processors are busy, and not when one of the others has used up its own slice of some milliseconds.
+    var attr: i64[6] = [0; 6];
+    if sys_getattr(0, attr, 48, 0) == 0 {
+        attr[3] = 100000;
+        let _ = sys_setattr(0, attr, 0);
+    }
+    while has_helper() {
+        buffer_set(helper_word(HELPER_SLEEPS), 1);
+        if help_lanes() { continue; }
+        var moment: i64[2] = [0, 20000000];
+        let _ = view_futex(helper_word(HELPER_SLEEPS), 0, 1, moment); // FUTEX_WAIT
+    }
+    let _ = sys_exit_group(0);
+}
+
+fn stop_helper() {
+    if lane_count() == 0 || !has_helper() { return; }
+    buffer_set(helper_word(HELPER_RUNS), 0);
+    wake_helper();
+    var status: u8[8] = [0; 8];
+    while sys_wait4(buffer_get(child_entry(HELPER_PID)), status, 0x40000000, 0) == -4 {} // __WALL: it ends without a signal
+}
+
+// Makes the next pages of all lanes that need them, and reports whether there was one.
+fn help_lanes() -> bool {
+    let lanes = lane_count();
+    var found = false;
+    for i in guest_region_count() {
+        if buffer_get(lane_header(i)) == 0 { continue; }
+        for lane in lanes {
+            let used = buffer_get(lane_end(i, lane)) - lane_start(i, lane);
+            if help_lane(i, lane, pages_for(used)) { found = true; }
+        }
+    }
+    return found;
+}
+
+// Makes the first count pages of a lane, as far as they are missing. The helper's own table has how many it made.
+fn help_lane(region: i64, lane: i64, count: i64) -> bool {
+    let done = child_entry(HELPED) + (region * lane_count() + lane) * 8;
+    var at = buffer_get(done);
+    if at >= count { return false; }
+    let first = (store_address(lane_start(region, lane)) + HUGE_PAGE - 1) & -HUGE_PAGE;
+    let limit = store_address(lane_start(region, lane) + lane_size(region));
+    let end = if count * HUGE_PAGE + first < limit { count * HUGE_PAGE + first } else { limit };
+    buffer_set(done, if end >= limit { 1 << 40 } else { (end - first) / HUGE_PAGE });
+    var page = first + at * HUGE_PAGE;
+    while page < end {
+        if is_warm(page) { page += HUGE_PAGE; continue; }
+        var run = page;
+        while run < end && (run == page || !is_warm(run)) {
+            let _ = sys_madvise(run, 1, if shmem_thp_mode() == 1 { 23 } else { 22 }); // MADV_POPULATE_WRITE or _READ
+            run += HUGE_PAGE;
+        }
+        if shmem_thp_mode() != 1 { let _ = sys_madvise(page, run - page, 25); } // MADV_COLLAPSE
+        page = run;
+    }
+    return true;
 }
 
 // What this process appends to any array from now on goes to a lane of its own.
@@ -875,12 +1003,18 @@ export fn wt_lanes_save(lane: i64) -> i32 {
     let ends = lane_end(0, lane);
     let step = lane_count() * 8;
     let mode = shmem_thp_mode();
+    let helper = mode == 2 && has_helper();
+    var need = false;
     for i in guest_region_count() {
         let end = buffer_get(entries + i * 32);
         let before = buffer_get(ends + i * step);
         buffer_set(ends + i * step, end);
         if mode == 1 { continue; }
         let start = lane_start(i, lane);
+        if helper {
+            if pages_for(end - start) > pages_for(before - start) { need = true; }
+            continue;
+        }
         if before == 0 {
             if end - start >= 524288 {
                 lane_collapse_existing(i, lane);
@@ -903,6 +1037,7 @@ export fn wt_lanes_save(lane: i64) -> i32 {
             }
         }
     }
+    if need { wake_helper(); }
     return 1;
 }
 
@@ -964,6 +1099,7 @@ export fn wt_lanes_renew(first: i64) -> i32 {
 
 fn own_lanes(count: i64) -> i32 {
     if buffer_get(fork_state()) < 2 || buffer_get(child_entry(LANES_FD)) == 0 { return 0; }
+    stop_helper(); // this process gets a table of its own
     let fd = buffer_get(child_entry(LANES_FD));
     let regions = guest_region_count();
     for i in regions {
@@ -995,12 +1131,29 @@ fn own_memory(fd: i64, start: i64, end: i64) {
     if end > start && sys_map(store_address(start), end - start, 3, 0x4012, fd, start) != store_address(start) { host_fail(); }
 }
 
+// Whether the bytes are in a lane that this process, which has had no parent, shares with its children.
+fn in_open_lane(ptr: i64, size: i64) -> bool {
+    if lane_count() == 0 || buffer_get(fork_state()) < 2 || buffer_get(child_entry(LANES_FD)) == 0 { return false; }
+    var region = guest_region_count() - 1;
+    while region > 0 && ptr < region_word(region, 2) { region -= 1; }
+    return buffer_get(lane_header(region)) != 0 && ptr >= lane_start(region, 0) && ptr + size <= lane_start(region, 0) + lane_count() * lane_size(region);
+}
+
 // Before a fork: clears the pages that lie in count elements of size bytes and shares them with the children, so
 // that each process reads what another one stores there.
 export fn wt_memory_share(ptr: i64, count: i64, size: i64) -> i32 {
     guest_check(ptr, count * size);
     let start = (store_address(ptr) + PAGE - 1) & -PAGE;
     let end = (store_address(ptr) + count * size) & -PAGE;
+    if in_open_lane(ptr, count * size) {
+        // All processes have these already. A mapping of their own would split the huge page around them in each one.
+        var at = start;
+        while at < end {
+            if buffer_get(at) != 0 { buffer_set(at, 0); }
+            at += 8;
+        }
+        return if end > start { 1 } else { 0 };
+    }
     // MAP_SHARED | MAP_FIXED | MAP_ANONYMOUS | MAP_NORESERVE
     return if end > start && sys_map(start, end - start, 3, 0x4031, -1, 0) == start { 1 } else { 0 };
 }

@@ -453,8 +453,10 @@ These options apply to a direct compile of a standalone Linux x64 executable.
   replacement and branch folding while counting, so use a separate executable
   to measure time. A build of the same module
   with the second then inlines larger functions at the calls that run often,
-  keeps their values in registers, and moves code that hardly runs out of the
-  way. A translated TypeScript compiler needs 20% fewer instructions with the
+  keeps their values in registers, and gives a way through several branches a
+  copy of them when it decides them. Code that hardly ran goes behind all
+  functions, and only the part of the code that ran gets huge pages. So count
+  a run that looks like the real work. A translated TypeScript compiler needs 20% fewer instructions with the
   counts of a run on another project. Its build takes twice as long. Instead of
   `--optimize` and what it requires, a library made with `--cdylib` can have
   `--guard-pages` and `--whole-program`. It keeps its checks. The library maps

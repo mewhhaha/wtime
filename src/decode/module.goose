@@ -49,6 +49,7 @@ struct Instruction {
     heap_kind: wtype::HeapKind = wtype::HeapKind.Func,
     cast_kind: wtype::HeapKind = wtype::HeapKind.Func,
     nullable: bool = false,
+    fine: u8 = 0,          // with an execution count in aux, more of its digits
     u64_val: u64 = 0,
     u64_val2: u64 = 0,
 }

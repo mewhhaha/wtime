@@ -60,6 +60,7 @@ var x64_map_functions: bool = false;
 var x64_map_labels: i64[>..] = [];
 var x64_map_text: u8[>..] = [];
 var x64_huge_pages: bool = false; // set from --huge-pages before compilation
+var x64_hot_code: i64 = 0; // with --block-counts, where the code ends that nearly all time goes to
 var x64_optimize: bool = false; // set from --optimize before compilation
 var x64_trusted_memory: bool = false; // set from --unsafe-no-memory-checks before compilation
 var x64_stack_mib: i64 = 0; // set from --native-stack-mib
@@ -251,6 +252,7 @@ root struct X64Asm {
     rx_bounds_lbl: i64 = -1,
     rx_island_lbl: i64 = -1,
     rx_island_pos: i64 = -1,
+    rx_split: i64 = -1,
     branches: X64Branch[>..] = [],
     rx_prefix: i64[>..] = [],
     rx_fwd: i64[>..] = [],
@@ -1877,6 +1879,8 @@ fn x64_relax_branches(a: X64Asm&, code_start: i64, fixup_start: i64, lbl_start: 
         if fx.label < lbl_start { continue; }
         let target = a.labels[fx.label];
         if target < code_start || target > code_end { continue; }
+        // The part after the split goes somewhere else.
+        if a.rx_split >= 0 && (fx.pos < a.rx_split) != (target < a.rx_split) { continue; }
         let saved: i64 = if fx.kind == 6 { 4 } else { 3 };
         let pos = fx.pos + 2 - saved;
         if pos < code_start { continue; }

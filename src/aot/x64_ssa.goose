@@ -100,6 +100,7 @@ struct SsaRange {
     to: i64 = 0,
     h: i64 = 0,
     moved: i64 = 0,
+    out: i64 = -1,         // of one from another block, the height of the stack after what stands before it
     next: i64 = -1,
 }
 
@@ -132,6 +133,8 @@ struct SsaBlock {
     body_len: i64 = 0,
     cold: bool = false,
     freq: f64 = 0.0,
+    count: f64 = -1.0,     // how often it ran, see ssa_weigh. Every change of the graph keeps that up to date
+    share: f64 = 0.5,      // of a branch, the part that goes to s0
     reached: bool = false,
     only: i64 = -1,        // the predecessor of a block that starts with what the predecessor ended with
     cond: i64 = -1,
@@ -304,6 +307,7 @@ root struct Ssa {
     ra_part: i64 = -1,            // the first block of ra_layout that a call may come before, or -1
     ra_frame_freq: f64 = 1.0,     // frequency of entering the framed part when ra_part > 0
     bare: bool = false,           // the block being emitted runs without the frame
+    split: i64 = -1,              // the label where its rare blocks start, which ssa_bodies puts behind all functions
     ra_movis: i64[>..] = [],      // constants in registers of the current block
     ra_hoist_to: i64[>..] = [],   // preheader block where a loop block's 64-bit constants live, or -1
     ra_hoist_lo: i64[>..] = [],   // slice range in ra_hoist_pool for each preheader block
@@ -797,24 +801,58 @@ fn ssa_decided(s: const Ssa&, m: const wdec::Module&, p: i64, b: i64) -> bool, b
 }
 const SSA_SETS: i64 = 32;
 
+// How often the block b went to its successor k.
+fn ssa_flow(s: const Ssa&, b: i64, k: i64) -> f64 {
+    let x = s.blocks[b];
+    if x.count < 0.0 { return -1.0; }
+    if x.term == SO_BRANCH { return x.count * (if k == 0 { x.share } else { 1.0 - x.share }); }
+    if x.term != SO_TABLE { return x.count; }
+    var all = 0.0;
+    for j in 0..x.table_len {
+        var again = false;
+        for i in 0..j { if s.table_pool[x.table + i] == s.table_pool[x.table + j] { again = true; break; } }
+        if !again { all += max(s.blocks[s.table_pool[x.table + j]].count, 0.0); }
+    }
+    let to = max(s.blocks[s.table_pool[x.table + k]].count, 0.0);
+    return if all > 0.0 { min(x.count * to / all, to) } else { 0.0 };
+}
+
+// The executions of b that came from p do not pass it anymore. They went to the successor `side`, or to either if that is -1.
+fn ssa_bypass(s: Ssa&, p: i64, b: i64, side: i64 = -1) {
+    let n = s.blocks[p].count;
+    let x = s.blocks[b];
+    if n < 0.0 || x.count < 0.0 { return; }
+    if side < 0 || x.term != SO_BRANCH { s.blocks[b].count = max(x.count - n, 0.0); return; }
+    let f = max(x.count * x.share - (if side == 0 { n } else { 0.0 }), 0.0);
+    let g = max(x.count * (1.0 - x.share) - (if side == 1 { n } else { 0.0 }), 0.0);
+    s.blocks[b].count = f + g;
+    if f + g > 0.0 { s.blocks[b].share = f / (f + g); }
+}
+
 // Appends the ranges and the terminator of b to p, which ends with a jump to b.
 fn ssa_append(s: Ssa&, p: i64, b: i64) {
     var r = s.blocks[b].first;
-    if r < 0 { ssa_add_range(s, p, SsaRange { h: s.blocks[b].h, moved: s.blocks[b].moved, .. }); }
+    let out = s.blocks[p].out;
+    if r < 0 { ssa_add_range(s, p, SsaRange { h: s.blocks[b].h, moved: s.blocks[b].moved, out: out, .. }); }
     while r >= 0 {
         var copy = s.ranges[r];
         let next = copy.next;
         copy.next = -1;
-        if r == s.blocks[b].first { copy.h = s.blocks[b].h; copy.moved = s.blocks[b].moved; }
+        if r == s.blocks[b].first { copy.h = s.blocks[b].h; copy.moved = s.blocks[b].moved; copy.out = out; }
         ssa_add_range(s, p, copy);
         r = next;
     }
     s.blocks[p].term = s.blocks[b].term;
+    s.blocks[p].share = s.blocks[b].share;
     s.blocks[p].s0 = s.blocks[b].s0;
     s.blocks[p].s1 = s.blocks[b].s1;
     s.blocks[p].table = s.blocks[b].table;
     s.blocks[p].table_len = s.blocks[b].table_len;
     s.blocks[p].out = s.blocks[b].out;
+    if s.blocks[b].term != SO_TABLE { return; }
+    // ssa_set_succ changes the ways out of one of them only.
+    s.blocks[p].table = s.table_pool.len;
+    for k in 0..s.blocks[b].table_len { let t = s.table_pool[s.blocks[b].table + k]; s.table_pool.push(t); }
 }
 
 // Whether a loop starts with a small test that can leave it.
@@ -841,7 +879,9 @@ fn ssa_part_jumps(s: Ssa&, m: const wdec::Module&, p: i64) {
     for k in 0..ssa_succ_count(s, p) {
         let b = ssa_succ(s, p, k);
         if !ssa_rotates(s, m, b) { continue; }
+        let n = ssa_flow(s, p, k);
         let e = ssa_new_block(s, s.blocks[b].h, 0);
+        s.blocks[e].count = n;
         s.blocks[e].term = SO_JUMP;
         s.blocks[e].s0 = b;
         s.blocks[e].out = s.blocks[b].h;
@@ -856,13 +896,17 @@ const SSA_HOPS: i64 = 4;
 fn ssa_decide(s: Ssa&, m: const wdec::Module&, p: i64) -> bool {
     let before = s.blocks[p];
     let count = s.ranges.len;
-    for _ in 0..SSA_HOPS {
+    var passed: i64[SSA_HOPS] = [0; SSA_HOPS];
+    for hop in 0..SSA_HOPS {
         let b = s.blocks[p].s0;
         let term = s.blocks[b].term;
         if b == p || s.blocks[b].loop_start || term != SO_JUMP && term != SO_BRANCH || !ssa_small(s, m, b, if term == SO_JUMP { 0 } else { 8 }) { break; }
+        passed[hop] = b;
         if term == SO_JUMP { ssa_append(s, p, b); continue; }
         let decided, holds = ssa_decided(s, m, p, b);
         if !decided { break; }
+        for k in 0..hop { ssa_bypass(s, p, passed[k]); }
+        ssa_bypass(s, p, b, if holds { 0 } else { 1 });
         ssa_append(s, p, b);
         // The condition stays on the stack, where a value that moves along could be mistaken for it.
         let next = if holds { s.blocks[p].s0 } else { s.blocks[p].s1 };
@@ -953,7 +997,7 @@ fn ssa_thread(s: Ssa&, m: const wdec::Module&) {
                     if s.blocks[b].loop_start { copy = s.rotate && ssa_rotates(s, m, b); }
                     else if s.blocks[p].first >= 0 && (s.blocks[b].moved > 0 && ssa_small(s, m, b, 2) || ssa_local_branch(s, m, p, b)) { copy = true; }
                 }
-                if copy { ssa_append(s, p, b); }
+                if copy { ssa_bypass(s, p, b); ssa_append(s, p, b); }
                 else if !ssa_decide(s, m, p) { break; }
                 if s.rotate { ssa_part_jumps(s, m, p); }
                 changed = true;
@@ -1050,10 +1094,14 @@ fn ssa_split_rets(s: Ssa&, m: const wdec::Module&) {
             if ssa_ret_size(s, m, t, 32) > 32 { continue; }
             if bare_copy[t] < 0 {
                 let c = ssa_new_block(s, s.blocks[t].h, s.blocks[t].moved);
+                s.blocks[c].count = 0.0;
                 if s.blocks[t].first >= 0 { ssa_append(s, c, t); }
                 else { s.blocks[c].term = SO_RET; s.blocks[c].out = s.blocks[t].out; }
                 bare_copy[t] = c;
             }
+            let n = max(ssa_flow(s, b, k), 0.0);
+            s.blocks[bare_copy[t]].count += n;
+            s.blocks[t].count = max(s.blocks[t].count - n, 0.0);
             ssa_set_succ(s, b, k, bare_copy[t]);
         }
     }
@@ -1081,10 +1129,14 @@ fn ssa_unroll(s: Ssa&, m: const wdec::Module&, b: i64) {
         r = s.ranges[r].next;
     }
     let back = ssa_succ(s, b, side);
+    // Each copy runs as often as the one before it goes on.
+    let on = if side == 0 { s.blocks[b].share } else { 1.0 - s.blocks[b].share };
+    if s.blocks[b].count >= 0.0 { s.blocks[b].count = s.blocks[b].count / (1.0 + on + on * on + on * on * on); }
     var last = b;
     for _ in 0..3 {
         let copy = ssa_new_block(s, s.blocks[b].h, s.blocks[b].moved);
         ssa_append(s, copy, b);
+        s.blocks[copy].count = if s.blocks[b].count >= 0.0 { s.blocks[last].count * on } else { -1.0 };
         ssa_set_succ(s, copy, side, back);
         ssa_set_succ(s, last, side, copy);
         last = copy;
@@ -1170,7 +1222,9 @@ fn ssa_analyze(s: Ssa&) -> bool {
         for k in 0..n {
             let t = ssa_succ(s, b, k);
             if s.blocks[t].preds < 2 { continue; }
+            let flow = ssa_flow(s, b, k);
             let e = ssa_new_block(s, s.blocks[t].h, s.blocks[t].moved);
+            s.blocks[e].count = flow;
             s.blocks[e].term = SO_JUMP;
             s.blocks[e].s0 = t;
             s.blocks[e].out = s.blocks[t].h;
@@ -2878,6 +2932,8 @@ fn ssa_fill(s: Ssa&, m: const wdec::Module&, params: i64) {
         while r >= 0 {
             let range = s.ranges[r];
             if !first {
+                // The condition of a branch that became a jump is still there.
+                if range.out >= 0 && s.stack.len > range.out { s.stack.resize(range.out, -1); }
                 let from = s.stack.len - range.moved;
                 let to = range.h - range.moved;
                 for k in 0..range.moved {

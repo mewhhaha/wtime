@@ -803,6 +803,7 @@ fn snapshot_primitive(a: X64Asm&, name: const u8[:], standalone: bool, guest_fre
     else if name == "sys_sendfile" { process_syscall(a, 40, 4, 0); }
     else if name == "sys_madvise" { process_syscall(a, 28, 3, 0); }
     else if name == "sys_mincore" { process_syscall(a, 27, 3, 4); }
+    else if name == "sys_close_range" { process_syscall(a, 436, 3, 0); }
     else if name == "sys_poll_children" { process_syscall(a, 7, 3, 1); }
     else if name == "sys_memfd" { process_syscall(a, 319, 2, 1); }
     else if name == "sys_truncate" { process_syscall(a, 77, 2, 0); }
@@ -906,6 +907,8 @@ fn process_primitive(a: X64Asm&, name: const u8[:], reserve: i64, wide: bool, fa
     else if name == "sys_getpid" { process_syscall(a, 39, 0, 0); }
     else if name == "sys_getppid" { process_syscall(a, 110, 0, 0); }
     else if name == "sys_prctl" { process_syscall(a, 157, 5, 0); }
+    else if name == "sys_setattr" { process_syscall(a, 314, 3, 2); }
+    else if name == "sys_getattr" { process_syscall(a, 315, 4, 2); }
     else if name == "signal_address" { process_signal_address(a); }
     else if name == "sys_sigaction" { process_syscall(a, 13, 4, 6); }
     else if name == "sys_getaction" { process_syscall(a, 13, 4, 4); }
