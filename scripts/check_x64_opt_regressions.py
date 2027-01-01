@@ -4978,6 +4978,184 @@ def check_pgo_fold_cmp_reuse_and_lea(aot: str, conf: str, tmp: Path) -> None:
         assert "sete " not in dis and "setbe " not in dis, dis
 
 
+def check_pure_worker_pool(aot: str, conf: str, tmp: Path) -> None:
+    """Verify pure-worker arena pooling, immutable-table sharing, trap recovery,
+    mutable-table isolation, and the --spectre-mitigations unpooled scrub path."""
+    import concurrent.futures
+
+    ptr, byte, word = ctypes.c_void_p, ctypes.c_uint8, ctypes.c_uint64
+    out = ctypes.POINTER(word)
+    args_t = word * 4
+
+    def load_lib(so: Path):
+        api = ctypes.CDLL(str(so))
+        api.wtime_aot_new.argtypes = [ptr, ptr, word, ptr]
+        api.wtime_aot_new.restype = ptr
+        api.wtime_aot_call_export.argtypes = [ptr, ptr, word, word, out, ptr]
+        api.wtime_aot_call_pure_worker.argtypes = [ptr, ctypes.c_uint32, ptr, out, ptr]
+        api.wtime_aot_drop.argtypes = [ptr]
+        api.wtime_aot_drop.restype = None
+        return api
+
+    # 1. Immutable function table + concurrent pooled reuse + trap recovery + Spectre scrub path.
+    immut_wat = """(module
+      (import "env" "dispatch" (func $dispatch (param i32) (result i32)))
+      (memory 1)
+      (global $g (mut i32) (i32.const 10))
+      (type $fn (func (param i32) (result i32)))
+      (type $worker (func (param i32 i32 i32 i32) (result i32)))
+      (table 4 funcref)
+      (elem (i32.const 0) $add $worker_ok $worker_trap)
+      (func $add (type $fn) (param $x i32) (result i32)
+        (i32.add (local.get $x) (global.get $g)))
+      (func $worker_ok (type $worker) (param $a i32) (param $b i32) (param $c i32) (param $d i32) (result i32)
+        (local $r i32)
+        (local.set $r (call_indirect (type $fn) (local.get $a) (i32.const 0)))
+        (global.set $g (i32.const 9999))
+        (i32.add (local.get $r)
+          (i32.add (i32.mul (local.get $b) (i32.const 2))
+            (i32.add (i32.mul (local.get $c) (i32.const 3))
+                     (i32.mul (local.get $d) (i32.const 4))))))
+      (func $worker_trap (type $worker) (param $kind i32) (param i32) (param i32) (param i32) (result i32)
+        (if (i32.eqz (local.get $kind)) (then (unreachable)))
+        (i32.load (i32.const 131072)))
+      (func (export "run") (param $mode i32) (result i32)
+        (local $res i32)
+        (global.set $g (i32.add (i32.const 100) (local.get $mode)))
+        (local.set $res (call $dispatch (local.get $mode)))
+        (i32.add (i32.mul (global.get $g) (i32.const 1000)) (local.get $res))))"""
+    immut_wasm = encode(conf, tmp, "pure-worker-immut", immut_wat)
+    for tag, flags in (("pooled", ["--guard-pages"]), ("unreg", []), ("spectre", ["--spectre-mitigations"])):
+        so = tmp / f"pure-worker-{tag}.so"
+        run([aot, str(immut_wasm), "--backend", "x64", "--cdylib", *flags, "-o", str(so)])
+        api = load_lib(so)
+        errors: list[str] = []
+
+        @ctypes.CFUNCTYPE(ctypes.c_int, ptr, ptr, ctypes.c_uint32, word, word, out)
+        def host(user, active, index, token, mode, result):
+            gval = 100 + int(mode)
+            def run_one(k: int) -> int:
+                if mode == 1 and (k % 3) != 0:
+                    a = args_t(0 if (k % 3) == 1 else 1, 0, 0, 0)
+                    ans, tr = word(0), byte(0)
+                    st = api.wtime_aot_call_pure_worker(active, 2, a, ctypes.byref(ans), ctypes.byref(tr))
+                    if st != 1 or tr.value == 0:
+                        errors.append(f"{tag} trap k={k} st={st} tr={tr.value}")
+                    return 1
+                a = args_t(k, k + 1, k + 2, k + 3)
+                ans, tr = word(0), byte(0)
+                st = api.wtime_aot_call_pure_worker(active, 1, a, ctypes.byref(ans), ctypes.byref(tr))
+                expected = (k + gval) + (k + 1) * 2 + (k + 2) * 3 + (k + 3) * 4
+                if st != 0 or (ans.value & 0xFFFFFFFF) != expected:
+                    errors.append(f"{tag} ok mode={mode} k={k} st={st} tr={tr.value} got={ans.value} exp={expected}")
+                return 1
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+                total = sum(pool.map(run_one, range(32)))
+            result[0] = total
+            return 0
+
+        ctx = api.wtime_aot_new(None, host, 0, ctypes.byref(byte()))
+        assert ctx, tag
+        try:
+            for mode in (0, 1, 2):
+                ans, tr = word(0), byte(0)
+                st = api.wtime_aot_call_export(ctx, b"run", 3, mode, ctypes.byref(ans), ctypes.byref(tr))
+                assert st == 0 and not errors, (tag, mode, st, tr.value, errors)
+                assert (ans.value & 0xFFFFFFFF) == (100 + mode) * 1000 + 32, (tag, mode, ans.value)
+        finally:
+            api.wtime_aot_drop(ctx)
+
+    # 2. Mutable auxiliary table (table 1): worker table.set must not leak to parent or subsequent pooled workers.
+    mut_wat = """(module
+      (import "env" "dispatch" (func $dispatch (param i32) (result i32)))
+      (memory 1)
+      (type $fn (func (result i32)))
+      (type $worker (func (param i32 i32 i32 i32) (result i32)))
+      (table $workers 2 funcref)
+      (table $aux 2 funcref)
+      (elem (table $workers) (i32.const 0) func $worker_mut)
+      (elem (table $aux) (i32.const 0) func $f0 $f1)
+      (elem declare func $f1)
+      (func $f0 (type $fn) (i32.const 10))
+      (func $f1 (type $fn) (i32.const 20))
+      (func $worker_mut (type $worker) (param $mut i32) (param i32) (param i32) (param i32) (result i32)
+        (local $before i32)
+        (local.set $before (call_indirect $aux (type $fn) (i32.const 0)))
+        (if (local.get $mut) (then (table.set $aux (i32.const 0) (ref.func $f1))))
+        (i32.add (i32.mul (local.get $before) (i32.const 100))
+                 (call_indirect $aux (type $fn) (i32.const 0))))
+      (func (export "run") (param i32) (result i32)
+        (i32.add (i32.mul (call $dispatch (i32.const 0)) (i32.const 100))
+                 (call_indirect $aux (type $fn) (i32.const 0)))))"""
+    mut_wasm = encode(conf, tmp, "pure-worker-mut", mut_wat)
+    mut_so = tmp / "pure-worker-mut.so"
+    run([aot, str(mut_wasm), "--backend", "x64", "--cdylib", "--guard-pages", "-o", str(mut_so)])
+    mut_api = load_lib(mut_so)
+    mut_seen: list[int] = []
+
+    @ctypes.CFUNCTYPE(ctypes.c_int, ptr, ptr, ctypes.c_uint32, word, word, out)
+    def mut_host(user, active, index, token, value, result):
+        for flag in (1, 0, 1, 0):
+            a = args_t(flag, 0, 0, 0)
+            ans, tr = word(0), byte(0)
+            st = mut_api.wtime_aot_call_pure_worker(active, 0, a, ctypes.byref(ans), ctypes.byref(tr))
+            assert st == 0, (flag, st, tr.value)
+            mut_seen.append(ans.value & 0xFFFFFFFF)
+        result[0] = 7
+        return 0
+
+    mut_ctx = mut_api.wtime_aot_new(None, mut_host, 0, ctypes.byref(byte()))
+    assert mut_ctx
+    try:
+        ans, tr = word(0), byte(0)
+        st = mut_api.wtime_aot_call_export(mut_ctx, b"run", 3, 0, ctypes.byref(ans), ctypes.byref(tr))
+        assert st == 0, (st, tr.value)
+        assert mut_seen == [1020, 1010, 1020, 1010], mut_seen
+        assert (ans.value & 0xFFFFFFFF) == 710, ans.value
+    finally:
+        mut_api.wtime_aot_drop(mut_ctx)
+
+
+def check_flags_of_joined_conditions(aot: str, conf: str, tmp: Path) -> None:
+    """The block after `a == 5 || b == 7` is reached with the flags of either comparison, so it compares b with 7 again."""
+    wat = """(module (memory 1)
+     (func $f (param $n i32) (result i32) (local $r i32) (local $a i32) (local $b i32) (local $i i32)
+      (block $done
+      (loop $l
+        (br_if $done (i32.ge_u (local.get $i) (local.get $n)))
+        (local.set $a (i32.and (i32.shr_u (local.get $i) (i32.const 4)) (i32.const 31)))
+        (local.set $b (i32.and (local.get $i) (i32.const 15)))
+        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        (br_if $l (i32.eqz (i32.or (i32.eq (local.get $a) (i32.const 5)) (i32.eq (local.get $b) (i32.const 7)))))
+        (if (i32.lt_u (local.get $b) (i32.const 7)) (then (local.set $r (i32.add (local.get $r) (i32.const 1))) (br $l)))
+        (if (i32.gt_u (local.get $b) (i32.const 7)) (then (local.set $r (i32.add (local.get $r) (i32.const 100))) (br $l)))
+        (local.set $r (i32.add (local.get $r) (i32.const 10000)))
+        (br $l)))
+      (local.get $r))
+     (func $g (param $n i32) (result i32) (local $r i32) (local $a i32) (local $b i32) (local $i i32)
+      (block $done
+      (loop $l
+        (br_if $done (i32.ge_u (local.get $i) (local.get $n)))
+        (local.set $a (i32.and (i32.shr_u (local.get $i) (i32.const 4)) (i32.const 31)))
+        (local.set $b (i32.and (local.get $i) (i32.const 15)))
+        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        (br_if $l (i32.and (i32.ne (local.get $a) (i32.const 5)) (i32.ne (local.get $b) (i32.const 7))))
+        (if (i32.lt_u (local.get $b) (i32.const 7)) (then (local.set $r (i32.add (local.get $r) (i32.const 1))) (br $l)))
+        (local.set $r (i32.add (local.get $r) (i32.const 10000)))
+        (br $l)))
+      (local.get $r))
+     (func (export "run") (param i32) (result i32) 
+       (i32.xor (call $f (i32.mul (local.get 0) (i32.const 10))) (i32.mul (call $g (i32.mul (local.get 0) (i32.const 10))) (i32.const 77)))))"""
+    wasm = encode(conf, tmp, "joined-flags", wat)
+    counts = tmp / "joined-flags.counts"
+    whole = ["--guard-pages", "--whole-program"]
+    for tag, flags in (("count", [*whole, "--count-blocks", str(counts)]), ("pgo", [*whole, "--block-counts", str(counts)]), ("plain", [])):
+        so = tmp / f"joined-flags-{tag}.so"
+        run([aot, str(wasm), "--backend", "x64", "--cdylib", *flags, "-o", str(so)])
+        assert run_library(so, (1, 3, 17, 64, 500)) == [760000, 1520000, 14585436, 43506040, 304507208], tag
+
+
 def main() -> int:
     build_dir = ROOT / "build"
     if len(sys.argv) > 1:
@@ -5007,6 +5185,8 @@ def main() -> int:
         check_sums_of_results(aot, conf, tmp)
         check_stack_params(aot, conf, tmp)
         check_inline_wide_multivalue(aot, conf, tmp)
+        check_flags_of_joined_conditions(aot, conf, tmp)
+        check_pure_worker_pool(aot, conf, tmp)
         check_pgo_fold_cmp_reuse_and_lea(aot, conf, tmp)
         check_symbolic_implication_and_u32_bounds(aot, conf, tmp)
         check_stack_param_no_store_and_leaf_wide(aot, conf, tmp)

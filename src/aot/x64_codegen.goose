@@ -5442,10 +5442,10 @@ fn compile_x64_emit_all(
             let pg_lib = pgo;
             a.scrub_library = spectre;
             if pg_lib {
-                xl_library(a,m,func_lbls,guards,init_lbl,landing,exit_lbl,roles,sym_names,syms,pg_lib);
+                xl_library(a,m,func_lbls,guards,init_lbl,landing,exit_lbl,roles,sym_names,syms,pg_lib,context_bytes);
             } else {
                 var empty_pgo = Pgo {};
-                xl_library(a,m,func_lbls,guards,init_lbl,landing,exit_lbl,roles,sym_names,syms,empty_pgo);
+                xl_library(a,m,func_lbls,guards,init_lbl,landing,exit_lbl,roles,sym_names,syms,empty_pgo,context_bytes);
             }
         }
 
@@ -5830,7 +5830,7 @@ fn compile_x64_after_imports(
             context_bytes += 24*(m.memories.len as u32);
             a.extra_end = (context_bytes as i32)-24;
         }
-        let context_limit = if roles.len > 1 { xl_view_offset((roles.len-1) as u32) } else { 16384 };
+        let context_limit = if roles.len > 1 { xl_view_offset((roles.len-1) as u32) } else { XL_WORKER_LOCK };
         if cdylib && (context_bytes as i64) > context_limit { return wtype::err_new(wtype::ErrorKind.ResourceLimit,"x64 library global area too large"); }
         return compile_x64_emit_all(a, m, cdylib, guards, embedding, library, pgo, out, direct_name, direct_code,
             spectre, debug_info, small, func_lbls, entry_lbl, worker, thread, exit_lbl, landing, stack_trap,
@@ -5868,7 +5868,7 @@ fn compile_x64_after_imports(
         context_bytes += 24*(m.memories.len as u32);
         a.extra_end = (context_bytes as i32)-24;
     }
-    let context_limit = if roles.len > 1 { xl_view_offset((roles.len-1) as u32) } else { 16384 };
+    let context_limit = if roles.len > 1 { xl_view_offset((roles.len-1) as u32) } else { XL_WORKER_LOCK };
     if cdylib && (context_bytes as i64) > context_limit { return wtype::err_new(wtype::ErrorKind.ResourceLimit,"x64 library global area too large"); }
     for i in m.imported_globals {
         if vectors[i] != 0 { return wtype::err_new(wtype::ErrorKind.Link,"vector global import requires a Store"); }

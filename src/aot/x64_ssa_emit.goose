@@ -1187,7 +1187,9 @@ fn ssa_emit_ops(
                 if t != next { x64_jmp(a, t); }
                 continue;
             }
+            var early = false; // whether the next block is also reached with the flags of an earlier part
             while s.values[last].folded && s.values[last].scale == 1 && (s.values[last].op == 0x71 || s.values[last].op == 0x72) {
+                if (if s.values[last].op == 0x72 { yes } else { no }) == next { early = true; }
                 ssa_emit_joined(s, a, s.values[last].a, pos, s.values[last].op == 0x72, yes, no);
                 last = s.values[last].b;
             }
@@ -1208,6 +1210,7 @@ fn ssa_emit_ops(
                 ssa_jcc(a, cc, yes);
                 if no != next { x64_jmp(a, no); }
             }
+            if early { a.zero_end = -1; a.cmp_end = -1; }
         } else if c.op == SO_TABLE {
             var targets: i64[>..] = [];
             for k in 0..here.table_len { targets.push(ssa_label(s, s.table_pool[here.table + k], traps.unreachable)); }
