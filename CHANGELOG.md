@@ -15,6 +15,10 @@ All notable changes to `wtime` are documented in this file.
   TrueType fonts take about 7% less time.
 - On x64, exchanging the two bytes of a 16-bit number is one instruction, and
   sign extension is part of the read.
+- The optimizing compiler for x64 prefers to give up registers whose next use is
+  on a rare path, and knows more value ranges behind sign extension and
+  narrowing, so that fewer address checks are left.
+- `wt_lanes_fill` asks Linux for up to 16 huge pages at once.
 
 ### Fixed
 
