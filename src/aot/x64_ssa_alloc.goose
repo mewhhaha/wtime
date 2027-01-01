@@ -1913,6 +1913,142 @@ fn ssa_allocate(s: Ssa&) {
             cur = nxt;
         }
     }
+    // Split off a hot tail of a dead spilled interval back into the preceding GPR `r` when `r`
+    // is completely free and unclobbered across the tail and the weighted edge-move cost strictly
+    // drops (for example, a loop-latch block after cold side-paths that evict `r`).
+    let words = s.ra_words;
+    if words > 0 {
+        for v in 0..s.ra_first.len {
+            let g = s.ra_global[v];
+            if g < 0 || s.ra_first[v] < 0 || s.values[v].ty != ST_INT
+                || s.values[v].op == SO_MOVI || ssa_on_stack(s, v) { continue; }
+            var prev: i64 = -1;
+            var cur = s.ra_first[v];
+            while cur >= 0 {
+                let nxt = s.ra_intervals[cur].next;
+                let cx = s.ra_intervals[cur];
+                if prev >= 0 && cx.reg < 0 && cx.point < 0 && cx.start >= 4 && cx.end - cx.start >= 8 {
+                    let r = s.ra_intervals[prev].reg;
+                    if r >= 0 && r < 16 {
+                        var max_hi: i64 = cx.start as i64;
+                        var ck = ssa_lower_bound(s.ra_clobbers[..], cx.start as i64);
+                        while ck < s.ra_clobbers.len && s.ra_clobbers[ck] < (cx.end as i64) {
+                            if (s.ra_masks[ck] >> (r as u32)) & 1 != 0 {
+                                max_hi = max(max_hi, s.ra_clobbers[ck] + 1);
+                                if max_hi >= (cx.end as i64) { break; }
+                            }
+                            ck += 1;
+                        }
+                        if max_hi < (cx.end as i64) {
+                            for other in s.ra_intervals {
+                                if other.reg == r && other.value != cx.value
+                                    && other.start < cx.end && other.end > cx.start {
+                                    max_hi = max(max_hi, other.end as i64);
+                                    if max_hi >= (cx.end as i64) { break; }
+                                }
+                            }
+                        }
+                        let end_b = ssa_block_at(s, (cx.end as i64) - 1);
+                        if max_hi < (cx.end as i64) && s.blocks[end_b].to == (cx.end as i64) {
+                            // Find the earliest block boundary >= max_hi inside [cx.start, cx.end).
+                            var split_at: i64 = -1;
+                            if max_hi <= (cx.start as i64) {
+                                let start_b = ssa_block_at(s, cx.start as i64);
+                                if s.blocks[start_b].from == (cx.start as i64) { split_at = cx.start as i64; }
+                            } else {
+                                var bi = end_b;
+                                while bi >= 0 && s.blocks[bi].from >= max_hi {
+                                    split_at = s.blocks[bi].from;
+                                    if split_at <= (cx.start as i64) { split_at = -1; break; }
+                                    let prev_bi = ssa_block_at(s, split_at - 4);
+                                    if prev_bi == bi { break; }
+                                    bi = prev_bi;
+                                }
+                            }
+                            // Match the exact tail start that ssa_split will produce.
+                            var tail_start: i64 = -1;
+                            if split_at == (cx.start as i64) {
+                                tail_start = cx.start as i64;
+                            } else if split_at > (cx.start as i64) && split_at < (cx.end as i64) {
+                                var sp = cx.span;
+                                while sp >= 0 && (s.ra_spans[sp].hi as i64) <= split_at { sp = s.ra_spans[sp].next; }
+                                if sp >= 0 {
+                                    let ts = max(split_at, s.ra_spans[sp].lo as i64);
+                                    if ts < (cx.end as i64) && s.blocks[ssa_block_at(s, ts)].from == ts {
+                                        tail_start = ts;
+                                    }
+                                }
+                            }
+                            if tail_start >= (cx.start as i64) && tail_start < (cx.end as i64)
+                                && !(bare_cut > 0 && ((s.pres >> (r as u32)) & 1) != 0 && tail_start < bare_cut) {
+                                var delta = 0.0;
+                                var pos = tail_start;
+                                while pos < (cx.end as i64) {
+                                    let b = ssa_block_at(s, pos);
+                                    let b_to = s.blocks[b].to;
+                                    if b_to <= pos { break; }
+                                    if ssa_bit(s.ra_live_in[b * words..], g) {
+                                        for k in 0..s.blocks[b].preds {
+                                            let p = s.pred_pool[s.blocks[b].pred + k];
+                                            if !ssa_reaches(s, p, b) { continue; }
+                                            let p_end = s.blocks[p].to - 1;
+                                            if p_end >= tail_start && p_end < (cx.end as i64) { continue; }
+                                            let single = ssa_succ_count(s, p) == 1;
+                                            let ef = s.blocks[if single { p } else { b }].freq;
+                                            let ploc = ssa_loc(s, v, p_end);
+                                            if ploc == r { delta -= ef; }
+                                            else if ploc >= LOC_SLOT { delta += ef; }
+                                        }
+                                    }
+                                    let out_v = ssa_leaves(s, b, v);
+                                    let sc = ssa_succ_count(s, b);
+                                    for k in 0..sc {
+                                        let t = ssa_succ(s, b, k);
+                                        let t_from = s.blocks[t].from;
+                                        let ef = s.blocks[if sc == 1 { b } else { t }].freq;
+                                        let t_in_tail = t_from >= tail_start && t_from < (cx.end as i64);
+                                        if !t_in_tail && out_v && ssa_bit(s.ra_live_in[t * words..], g) {
+                                            let tloc = ssa_loc(s, v, t_from);
+                                            if tloc == r { delta -= ef; }
+                                            else if tloc >= LOC_SLOT { delta += ef; }
+                                        }
+                                        var phi = s.blocks[t].phis;
+                                        if phi >= 0 {
+                                            let pi = ssa_pred_index(s, t, b);
+                                            while phi >= 0 {
+                                                let px = s.values[phi];
+                                                if px.live && px.same < 0 && pi >= 0 && s.args[px.a + pi] == v {
+                                                    let tloc = ssa_loc(s, phi, t_from);
+                                                    if tloc == r { delta -= ef; }
+                                                    else if tloc >= LOC_SLOT { delta += ef; }
+                                                }
+                                                phi = px.next;
+                                            }
+                                        }
+                                    }
+                                    pos = b_to;
+                                }
+                                if delta < -0.01 {
+                                    if split_at == (cx.start as i64) {
+                                        s.ra_intervals[cur].reg = r;
+                                        prev = cur;
+                                    } else {
+                                        let tail = ssa_split(s, cur, split_at);
+                                        s.ra_intervals[tail].reg = r;
+                                        prev = tail;
+                                    }
+                                    cur = nxt;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
+                prev = cur;
+                cur = nxt;
+            }
+        }
+    }
 }
 
 fn ssa_assign(s: Ssa&, i: i64, r: i64, free: i64) {
