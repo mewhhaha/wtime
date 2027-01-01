@@ -133,6 +133,8 @@ fn mask_bit(m: i64) -> i64 {
     return 0;
 }
 inline fn is_load(op: i64) -> bool { return op >= 0x28 && op <= 0x35; }
+// What only gives a value: it can't trap and changes nothing.
+fn only_value(o: i64) -> bool { return o == SELECT || o == BSWAP || o == LOW || o == HOST || (o >= 0x45 && o <= 0x6c) || (o >= 0x71 && o <= 0x7e) || (o >= 0x83 && o <= 0xa7) || o == 0xac || o == 0xad || (o >= 0xb2 && o <= 0xc4); }
 fn is_not(v: i64) -> bool { let x .= ins[v]; return (x.op == 0x73 || x.op == 0x85) && is_const(x.b) && ins[x.b].imm == (if x.op == 0x85 { -1 } else { 0xffffffff }); }
 // If a & v can clear the bits of what v flips. An i32 v has zeros above.
 fn drops_bits(a: i64, v: i64) -> bool { return is_not(v) && (ins[v].op == 0x85 || ins[a].bits <= 32); }

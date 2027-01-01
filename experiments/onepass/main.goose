@@ -154,6 +154,7 @@ fn compile_runtime(input: const u8[:], base: i64) {
     var fixed = table.len + tags.len;
     for d in passive { fixed += d.len; }
     if base == USER_BASE && fixed > 0 { fail("tables, passive data and tags are unsupported in a host module"); }
+    if base == USER_BASE && start_fn >= 0 { fail("a start function is unsupported in a host module"); }
     init_sigs();
     at = HEADERS;
     rel_at = SHARED;

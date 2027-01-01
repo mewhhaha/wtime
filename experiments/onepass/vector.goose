@@ -139,6 +139,7 @@ fn instruction(v: i64) -> bool {
         return true;
     }
     if op == 0xa7 || op == 0xac { if size < 8 { lane[v] = lane[x.a]; } return true; } // the low bytes are the same
+    if !only_value(op) { return false; }
     if op >= 0x67 && op <= 0x8a {
         // Values made of the counter are for addresses alone: no step uses them.
         if lane[x.a] == 0 && lane[x.b] == 0 { return true; }
@@ -168,6 +169,7 @@ fn counts(phi: i64) -> bool {
 }
 // state = table[(state ^ byte) & 255] ^ (state >> 8), as in CRC-32. Gives the
 // load from the table, and makes a step of the load of the byte.
+var crc_byte: i64 = 0; // the load of the byte
 fn crc_table(state: i64) -> i64 {
     let x = ins[phi_ops[ins[state].imm + 1]];
     if x.op != 0x73 { return 0; }
@@ -186,6 +188,7 @@ fn crc_table(state: i64) -> i64 {
     let base, offset = memory(byte_load, false);
     if base < 0 { return 0; }
     steps.push(Step { op: 0, from: base as! i32, offset: offset as! i32 });
+    crc_byte = byte_load;
     return t;
 }
 fn low_byte(v: i64, of: i64) -> bool { let x .= ins[v]; return x.op == 0x71 && x.a == of && is_const(x.b) && ins[x.b].imm == 255; }
@@ -235,7 +238,7 @@ fn try_loop(l: i64) {
     while true {
         var v: i64 = blocks[b].first;
         while v != 0 {
-            if !(if state != 0 { ins[v].op != CHECK || (ins[v].b == 0 && check(ins[v].a)) } else { instruction(v) }) { steps.resize(from, Step { op: 0 }); pairs.resize(apart, Pair { store: 0, other: 0, distance: 0, both: false }); return; }
+            if !(if state == 0 { instruction(v) } else if ins[v].op == CHECK { ins[v].b == 0 && check(ins[v].a) } else { v == table || v == crc_byte || only_value(ins[v].op) }) { steps.resize(from, Step { op: 0 }); pairs.resize(apart, Pair { store: 0, other: 0, distance: 0, both: false }); return; }
             v = ins[v].next;
         }
         let y .= blocks[b];
@@ -284,6 +287,7 @@ fn finish(from: i64) -> bool {
     while i > from {
         i -= 1;
         let s = steps[i]; let op: i64 = s.op;
+        if op == V_LOAD && s.users == 0 { return false; } // it could trap
         if op != V_STORE && s.users == 0 { steps[i].op = V_NONE as! u8; continue; }
         if op == V_LOAD { continue; }
         if s.x < SPLAT { need(s.x, i); }
