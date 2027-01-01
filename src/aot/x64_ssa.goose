@@ -1839,6 +1839,12 @@ recursive fn ssa_binary(s: Ssa&, o: u16, x: i64, y: i64) -> i64 {
         if k == 9 && c == 1 && ssa_compares(v.op) && v.op < 0x5B {
             return ssa_pure(s, ssa_opposite(if v.op == 0x45 { 0x46 } else { v.op }), ST_INT, true, v.a, v.b, 0);
         }
+        if w32 && k == 7 && ssa_compares(v.op) {
+            return if c & 1 != 0 { a } else { ssa_const(s, 0) };
+        }
+        if w32 && k == 7 && (v.op == 0x2D && (c & 0xFF) == 0xFF || v.op == 0x2F && (c & 0xFFFF) == 0xFFFF) {
+            return a;
+        }
         b = ssa_const(s, c);
     } else if k == 0 && !w32 && ssa_moves_out(s, a) {
         return ssa_binary(s, op, ssa_binary(s, op, s.values[a].a, b), s.values[a].b);

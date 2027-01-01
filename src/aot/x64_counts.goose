@@ -163,6 +163,20 @@ fn ssa_counted(s: Ssa&, m: const wdec::Module&) {
         if s.blocks[b].term == SO_JUMP && s.blocks[s.blocks[b].s0].freq >= 0.0 { f = min(f, s.blocks[s.blocks[b].s0].freq); }
         s.blocks[b].freq = f;
     }
+    // After jump threading, a merge block can keep its pre-threading count even
+    // though predecessors bypassed it. Bound non-header blocks by incoming flow.
+    for b in s.order {
+        if b == 0 || s.blocks[b].body_len > 0 { continue; }
+        var bound = 0.0;
+        var acyclic = true;
+        for k in 0..s.blocks[b].preds {
+            let p = s.pred_pool[s.blocks[b].pred + k];
+            if s.blocks[p].rpo < 0 { continue; }
+            if s.blocks[p].rpo >= s.blocks[b].rpo { acyclic = false; break; }
+            bound += max(s.blocks[p].freq, 0.0);
+        }
+        if acyclic && s.blocks[b].freq > bound { s.blocks[b].freq = bound; }
+    }
     for b in s.order { s.blocks[b].freq = max(s.blocks[b].freq, 0.00001); }
 }
 

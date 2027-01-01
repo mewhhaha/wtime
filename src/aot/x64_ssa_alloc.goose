@@ -619,11 +619,12 @@ fn ssa_lower_binary(s: Ssa&, b: i64, v: i64, isa: i32) {
     }
     if ssa_immediate(s, x.b, !w32) {
         let inner = s.values[x.a];
-        if k == 0 && inner.op == x.op && !ssa_is_const(s, inner.b) && !ssa_is_const(s, inner.a) && !s.values[inner.b].folded && ssa_absorb(s, b, x.a) {
+        let sub_ok = k == 1 && inner.op == base && (w32 || ssa_signed(true, s.values[x.b].imm) != -2147483648);
+        if (k == 0 && inner.op == x.op || sub_ok) && !ssa_is_const(s, inner.b) && !ssa_is_const(s, inner.a) && !s.values[inner.b].folded && !s.values[inner.a].folded && ssa_absorb(s, b, x.a) {
             s.values[v].op = SO_LEA;
             s.values[v].a = inner.a;
             s.values[v].c = if w32 { 1 } else { 0 };
-            s.values[v].imm = s.values[x.b].imm;
+            s.values[v].imm = if k == 0 { s.values[x.b].imm } else { (0 as u64) - s.values[x.b].imm };
             s.values[v].b = inner.b;
             s.values[v].scale = 0;
             ssa_lower_lea(s, b, v);
@@ -658,6 +659,19 @@ fn ssa_lower_binary(s: Ssa&, b: i64, v: i64, isa: i32) {
                 s.values[v].a = o as! i32;
                 s.values[v].b = s.values[i].a;
                 s.values[v].scale = s.values[s.values[i].b].imm as! u8;
+                ssa_lower_lea(s, b, v);
+                return;
+            }
+            let inner = s.values[i];
+            let add_imm = inner.op == base;
+            let sub_imm = inner.op == base + 1 && ssa_immediate(s, inner.b, !w32) && (w32 || ssa_signed(true, s.values[inner.b].imm) != -2147483648);
+            if (add_imm && ssa_immediate(s, inner.b, !w32) || sub_imm) && !ssa_is_const(s, inner.a) && !s.values[inner.a].folded && !s.values[o].folded && ssa_absorb(s, b, i) {
+                s.values[v].op = SO_LEA;
+                s.values[v].c = if w32 { 1 } else { 0 };
+                s.values[v].imm = if add_imm { s.values[inner.b].imm } else { (0 as u64) - s.values[inner.b].imm };
+                s.values[v].a = o as! i32;
+                s.values[v].b = inner.a;
+                s.values[v].scale = 0;
                 ssa_lower_lea(s, b, v);
                 return;
             }
@@ -841,7 +855,13 @@ fn ssa_lower_call(s: Ssa&, m: const wdec::Module&, b: i64, v: i64, i: i64) {
 // Whether the branch at the end of b can compute a value itself.
 fn ssa_near(s: const Ssa&, b: i64, v: i64) -> bool {
     let x = s.values[v];
-    return x.uses == 1 && !x.folded && (x.bb == b || s.blocks[x.bb].freq * 1.01 >= s.blocks[b].freq && s.blocks[x.bb].header == s.blocks[b].header);
+    return x.uses == 1 && !x.folded && (x.bb == b || s.blocks[x.bb].header == s.blocks[b].header && (s.blocks[x.bb].freq * 1.01 >= s.blocks[b].freq || s.blocks[b].only == x.bb));
+}
+
+// Whether an early exit from block b to `exit` is unlikely compared to falling through to `fall`.
+inline fn ssa_unlikely(s: const Ssa&, b: i64, exit: i64, fall: i64) -> bool {
+    if ssa_rare(s, exit) || s.blocks[exit].freq < s.blocks[b].freq * 0.20 { return true; }
+    return s.blocks[fall].preds == 1 && s.blocks[fall].freq > s.blocks[b].freq * 0.80;
 }
 
 // Whether all parts of a condition joined by op can be tested one after the other. With mark, they become part of the branch.
@@ -987,8 +1007,8 @@ fn ssa_lower(s: Ssa&, m: const wdec::Module&, params: i64, isa: i32) {
         let c = s.blocks[b].cond;
         let x = s.values[c];
         if ssa_compares(x.op) { if ssa_near(s, b, c) { s.values[c].folded = true; } continue; }
-        // If one outcome is rare, comparisons joined by `or` or `and` are jumps of their own.
-        if x.op == 0x72 && ssa_rare(s, s.blocks[b].s0) || x.op == 0x71 && ssa_rare(s, s.blocks[b].s1) {
+        // If one outcome is unlikely, comparisons joined by `or` or `and` are jumps of their own.
+        if x.op == 0x72 && ssa_unlikely(s, b, s.blocks[b].s0, s.blocks[b].s1) || x.op == 0x71 && ssa_unlikely(s, b, s.blocks[b].s1, s.blocks[b].s0) {
             let one = ssa_near(s, b, x.a) && ssa_compares(s.values[x.a].op) || ssa_near(s, b, x.b) && ssa_compares(s.values[x.b].op);
             if one && ssa_near(s, b, c) && ssa_joins(s, b, c, x.op, false) { let _ = ssa_joins(s, b, c, x.op, true); }
         }
