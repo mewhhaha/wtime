@@ -5182,6 +5182,76 @@ def check_spill_into_operand(aot: str, conf: str, tmp: Path) -> None:
         assert run_library(so, (0,)) == [expected & 0xFFFFFFFF], count
 
 
+def check_phi_swap_fwd(aot: str, conf: str, cli: str, tmp: Path) -> None:
+    # Parallel PHI swap reloaded from stack slots into loop-header GPRs must track
+    # pre-edge m.value, never post-edge m.result, in SsaFwd.val, and publish aliases
+    # against a pre-edge snapshot so cycles do not cross-alias registers.
+    wat = """(module
+      (memory 1)
+      (func (export "run") (param $n i32) (result i32)
+        (local $a i32) (local $b i32) (local $c i32) (local $d i32)
+        (local $i i32) (local $j i32) (local $acc i32)
+        (local $k0 i32) (local $k1 i32) (local $k2 i32) (local $k3 i32)
+        (local $k4 i32) (local $k5 i32) (local $k6 i32) (local $k7 i32)
+        (local $k8 i32) (local $k9 i32) (local $k10 i32) (local $k11 i32)
+        (local $t i32)
+        (local.set $a (i32.const 11))
+        (local.set $b (i32.const 29))
+        (local.set $c (i32.const 43))
+        (local.set $d (i32.const 71))
+        (local.set $k0 (i32.add (local.get $n) (i32.const 1)))
+        (local.set $k1 (i32.add (local.get $n) (i32.const 2)))
+        (local.set $k2 (i32.add (local.get $n) (i32.const 3)))
+        (local.set $k3 (i32.add (local.get $n) (i32.const 4)))
+        (local.set $k4 (i32.add (local.get $n) (i32.const 5)))
+        (local.set $k5 (i32.add (local.get $n) (i32.const 6)))
+        (local.set $k6 (i32.add (local.get $n) (i32.const 7)))
+        (local.set $k7 (i32.add (local.get $n) (i32.const 8)))
+        (local.set $k8 (i32.add (local.get $n) (i32.const 9)))
+        (local.set $k9 (i32.add (local.get $n) (i32.const 10)))
+        (local.set $k10 (i32.add (local.get $n) (i32.const 11)))
+        (local.set $k11 (i32.add (local.get $n) (i32.const 12)))
+        (block $done (loop $outer
+          (local.set $acc (i32.add (i32.mul (local.get $acc) (i32.const 31))
+            (i32.add (i32.add (i32.mul (local.get $a) (i32.const 3)) (i32.mul (local.get $b) (i32.const 5)))
+                     (i32.add (i32.mul (local.get $c) (i32.const 7)) (i32.mul (local.get $d) (i32.const 11))))))
+          (i32.store (i32.const 0) (i32.add (local.get $a) (local.get $c)))
+          (i32.store (i32.const 4) (i32.add (local.get $b) (local.get $d)))
+          (local.set $j (i32.const 0))
+          (block $in_done (loop $inner
+            (br_if $in_done (i32.ge_u (local.get $j) (local.get $n)))
+            (local.set $k0 (i32.xor (local.get $k0) (local.get $j)))
+            (local.set $k1 (i32.add (local.get $k1) (local.get $k0)))
+            (local.set $k2 (i32.xor (local.get $k2) (local.get $k1)))
+            (local.set $k3 (i32.add (local.get $k3) (local.get $k2)))
+            (local.set $k4 (i32.xor (local.get $k4) (local.get $k3)))
+            (local.set $k5 (i32.add (local.get $k5) (local.get $k4)))
+            (local.set $k6 (i32.xor (local.get $k6) (local.get $k5)))
+            (local.set $k7 (i32.add (local.get $k7) (local.get $k6)))
+            (local.set $k8 (i32.xor (local.get $k8) (local.get $k7)))
+            (local.set $k9 (i32.add (local.get $k9) (local.get $k8)))
+            (local.set $k10 (i32.xor (local.get $k10) (local.get $k9)))
+            (local.set $k11 (i32.add (local.get $k11) (local.get $k10)))
+            (local.set $j (i32.add (local.get $j) (i32.const 1)))
+            (br $inner)))
+          (local.set $i (i32.add (local.get $i) (i32.const 1)))
+          (br_if $done (i32.ge_u (local.get $i) (local.get $n)))
+          (local.set $t (local.get $a)) (local.set $a (local.get $b)) (local.set $b (local.get $t))
+          (local.set $t (local.get $c)) (local.set $c (local.get $d)) (local.set $d (local.get $t))
+          (br $outer)))
+        (i32.xor (local.get $acc)
+          (i32.xor (i32.xor (local.get $k0) (local.get $k11))
+                   (i32.add (local.get $a) (local.get $c))))))"""
+    wasm = encode(conf, tmp, "phi_swap_fwd", wat)
+    wants = {n: int(run([cli, "run", str(wasm), "run", f"i32:{n}"]).stdout.strip()[4:-1]) for n in (1, 2, 3, 5, 8)}
+    for tag, flags in (("plain", []), ("guard", ["--guard-pages"]), ("whole", ["--guard-pages", "--whole-program"])):
+        so = tmp / f"phi_swap_fwd_{tag}.so"
+        run([aot, str(wasm), "--backend", "x64", "--cdylib", *flags, "-o", str(so)])
+        for n, want in wants.items():
+            st, got = call_cdylib_i32(so, "run", n)
+            assert st == 0 and got == want, (tag, n, st, got, want)
+
+
 def main() -> int:
     build_dir = ROOT / "build"
     if len(sys.argv) > 1:
@@ -5192,6 +5262,7 @@ def main() -> int:
     wgoose = str(build_dir / "wtime-goose")
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
+        check_phi_swap_fwd(aot, conf, cli, tmp)
         check_pr4_moves_flags_writes(aot, conf, tmp)
         check_r22_audit_regressions(aot, conf, cli, wgoose, tmp)
         check_dead_try_table(aot, conf, tmp)

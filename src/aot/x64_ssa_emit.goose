@@ -429,6 +429,7 @@ fn ssa_run(s: Ssa&, a: X64Asm&, fwd: SsaFwd&, pos: i64 = -1, clobber_free: u32 =
     if phi_overflow {
         ssa_fwd_clear(fwd);
     } else if phi_cn > 0 {
+        let pre = fwd;
         // Clear any stale pre-edge PHI values (including const/mem PHIs) and publish post-edge GPR PHI values.
         for p in 0..phi_cn {
             let res = phi_clear[p];
@@ -442,7 +443,7 @@ fn ssa_run(s: Ssa&, a: X64Asm&, fwd: SsaFwd&, pos: i64 = -1, clobber_free: u32 =
             let pv = phi_val[p];
             let vz = s.values[res as i64].zero;
             for r in 0..16 {
-                if ssa_fwd_has(fwd, r, pv as i64, !vz) {
+                if ssa_fwd_has(pre, r, pv as i64, !vz) {
                     if fwd.val[r] < 0 { fwd.val[r] = res; fwd.vzero[r] = vz; }
                     else if fwd.val[r] != res && fwd.val2[r] < 0 { fwd.val2[r] = res; fwd.vzero2[r] = vz; }
                 }
